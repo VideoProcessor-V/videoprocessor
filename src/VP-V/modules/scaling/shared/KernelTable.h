@@ -110,6 +110,7 @@ namespace ScalerKernels
 			add("bilinear", Kind::Bilinear, 1, 0.0, 0.0, true);
 			add("hermite", Kind::Hermite, 2, 0.0, 0.0, false);
 			add("ewa_lanczossharp", Kind::EwaLanczosSharp, 0, 0.0, 0.0, false);
+			add("mitchell", Kind::Bicubic, 2, 1.0 / 3.0, 1.0 / 3.0, false);
 			return v;
 		}();
 		return list;
@@ -121,6 +122,12 @@ namespace ScalerKernels
 		for (size_t i = 0; i < t.size(); ++i) if (t[i].name == name) return static_cast<int>(i);
 		return -1;
 	}
+
+	// Shared Config token parser and alias-safe default (defined in ScalerPass.cpp to avoid header TU growth).
+	bool ParseToken(const std::string& token, Spec& out);
+	bool IsAliasSafeKind(const Spec& s);
+	constexpr const char* kDefaultAliasSafeToken = "hermite";
+	Spec DefaultAliasSafe();
 
 	// The 2x upscale phase filter at source offset `s` (-0.25 / +0.25: KernelInverse's two phases): taps
 	// 2 * radius + 3 starting at first = -radius - 1, normalised, as KernelInverse::Make().

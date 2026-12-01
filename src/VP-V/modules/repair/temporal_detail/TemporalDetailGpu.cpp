@@ -560,10 +560,10 @@ if (g.x < TD_BW * TD_K && g.y < TD_BH) imageStore(mot_out, g, vec4(0.0));
 			if (!run("VideoProcessor temporal detail: validation", baseG + Shaders::kMot + slots + Shaders::kReduce, Shaders::kEvalBody, kbw, g.bh, redShmem))
 				return fail("validation pass failed");
 			// 3: TRACK (state 0 -> 1)
-			d = { Sampled("st_in", m.state[0]), Storage("st_out", m.state[1]), Sampled("meas", m.meas), Sampled("tab_old", m.tab[tabOld]),
-				Sampled("ev_b", m.evB), Storage("work_out", m.work) };
+			withGrain({ Sampled("st_in", m.state[0]), Storage("st_out", m.state[1]), Sampled("meas", m.meas), Sampled("tab_old", m.tab[tabOld]),
+				Sampled("ev_b", m.evB), Storage("work_out", m.work) });
 			if (params.quality) d.push_back(Sampled("quality", params.quality));
-			if (!run("VideoProcessor temporal detail: trackers", base + Shaders::kStateLoad + Shaders::kStateStore, Shaders::kTrackBody, bgx, bgy, 0))
+			if (!run("VideoProcessor temporal detail: trackers", baseG + Shaders::kStateLoad + Shaders::kStateStore, Shaders::kTrackBody, bgx, bgy, 0))
 				return fail("tracker pass failed");
 			// 4: ADMIT
 			d = { Sampled("work", m.work), Sampled("st_in", m.state[1]), Sampled("tab_old", m.tab[tabOld]), Storage("tab_out", m.tab[tabNew]) };
@@ -611,11 +611,11 @@ if (g.x < TD_BW * TD_K && g.y < TD_BH) imageStore(mot_out, g, vec4(0.0));
 				if (!run("VideoProcessor temporal detail: store slot maps", hdr, Shaders::kCopyBlkBody, bgx, bgy, 0)) return fail("slot map pass failed");
 			}
 			// 7: WEIGHT (state 1 -> 0)
-			d = { Sampled("st_in", m.state[1]), Storage("st_out", m.state[0]), Sampled("work", m.work), Sampled("tab_new", m.tab[tabNew]),
+			withGrain({ Sampled("st_in", m.state[1]), Storage("st_out", m.state[0]), Sampled("work", m.work), Sampled("tab_new", m.tab[tabNew]),
 				Sampled("meas", m.meas), Sampled("ev_a", m.evA), Sampled("ev_b", m.evB), Sampled("slot_blk", m.slotBlk), Sampled("mot", m.mot[motNew]),
-				Storage("coef_out", m.coef), Storage("cw_out", m.cw) };
+				Storage("coef_out", m.coef), Storage("cw_out", m.cw) });
 			if (bgTex) d.push_back(Sampled("bgates", bgTex));
-			if (!run("VideoProcessor temporal detail: weights", base + Shaders::kStateLoad + Shaders::kStateStore + Shaders::kMot + Shaders::kOrder,
+			if (!run("VideoProcessor temporal detail: weights", baseG + Shaders::kStateLoad + Shaders::kStateStore + Shaders::kMot + Shaders::kOrder,
 				Shaders::kWeightBody, bgx, bgy, 0))
 				return fail("weight pass failed");
 			// 8: PROJ

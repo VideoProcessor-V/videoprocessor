@@ -8,15 +8,18 @@
 
 namespace GrainSplit
 {
+	// Converts source analysis codes (native depth bits) to 8-bit codes: 255 / ((1 << depth) - 1).
+	// Single canonical definition shared by LevelGpu (P10gFacts.h) and LevelCpu (P10gCpu.h).
+	// POD2-H1 fix: 12-bit sources use 255/4095 (not 10-bit 255/1023), 8-bit sources use 255/255 = 1.0.
+	inline double CodeToEightBitOf(int sourceBits)
+	{
+		const int bits = (sourceBits >= 1 && sourceBits <= 16) ? sourceBits : 10;
+		return 255.0 / static_cast<double>((1u << bits) - 1u);
+	}
+
 	namespace LevelGpu
 	{
-		// Converts source analysis codes (native depth bits) to 8-bit codes: 255 / ((1 << depth) - 1).
-		// POD2-H1 fix: 12-bit sources use 255/4095 (not 10-bit 255/1023), 8-bit sources use 255/255 = 1.0.
-		inline double CodeToEightBitOf(int sourceBits)
-		{
-			const int bits = (sourceBits >= 1 && sourceBits <= 16) ? sourceBits : 10;
-			return 255.0 / static_cast<double>((1u << bits) - 1u);
-		}
+		using GrainSplit::CodeToEightBitOf;
 
 		// Metadata carried on kP10gGrainLevel GPU AcquireResult via textureSet tag + keepAlive (same idiom as P3FieldFill.h).
 		struct P10gFacts

@@ -12,9 +12,60 @@
 #include <libplacebo/shaders/custom.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <string>
+
+namespace ScalerKernels
+{
+	bool ParseToken(const std::string& token, Spec& out)
+	{
+		size_t a = 0;
+		while (a < token.size() && std::isspace(static_cast<unsigned char>(token[a])))
+			++a;
+		size_t b = token.size();
+		while (b > a && std::isspace(static_cast<unsigned char>(token[b - 1])))
+			--b;
+		std::string v;
+		v.reserve(b - a);
+		for (size_t i = a; i < b; ++i)
+			v.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(token[i]))));
+		const char* tableName = nullptr;
+		if (v == "lanczos2") tableName = "lanczos2";
+		else if (v == "lanczos3") tableName = "lanczos3";
+		else if (v == "lanczos4") tableName = "lanczos4";
+		else if (v == "ewa_lanczossharp") tableName = "ewa_lanczossharp";
+		else if (v == "hermite") tableName = "hermite";
+		else if (v == "bilinear") tableName = "bilinear";
+		else if (v == "mitchell") tableName = "mitchell";
+		else if (v == "bicubic" || v == "catmull_rom") tableName = "bicubic C0.5 (Catmull-Rom)";
+		else return false;
+		const int idx = Find(tableName);
+		if (idx < 0 || static_cast<size_t>(idx) >= Table().size())
+			return false;
+		out = Table()[static_cast<size_t>(idx)].spec;
+		if (v == "catmull_rom")
+			out.kind = Kind::CatmullRom;
+		return true;
+	}
+
+	bool IsAliasSafeKind(const Spec& s)
+	{
+		return s.kind == Kind::CatmullRom || s.kind == Kind::Hermite || s.kind == Kind::Bilinear ||
+			(s.kind == Kind::Bicubic &&
+				((std::fabs(s.B - 1.0 / 3.0) < 1e-9 && std::fabs(s.C - 1.0 / 3.0) < 1e-9) ||
+				 (std::fabs(s.B) < 1e-9 && std::fabs(s.C - 0.5) < 1e-9)));
+	}
+
+	Spec DefaultAliasSafe()
+	{
+		Spec s;
+		const bool ok = ParseToken(kDefaultAliasSafeToken, s);
+		(void)ok;
+		return s;
+	}
+}
 
 namespace ScalerPass
 {

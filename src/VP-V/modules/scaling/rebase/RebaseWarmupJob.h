@@ -181,7 +181,7 @@ namespace VpRebaseWarmup
 				}
 			} owned(*this);
 
-			pl_d3d11_params p{};
+			pl_d3d11_params p = pl_d3d11_default_params;
 			p.adapter_luid = adapter;
 			p.no_compute = noCompute;
 			p.min_feature_level = p.max_feature_level = featureLevel;

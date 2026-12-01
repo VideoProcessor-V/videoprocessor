@@ -24,21 +24,27 @@ namespace GrainSplit
 {
 	namespace Guard
 	{
-		constexpr uint32_t kUnitVersion = 1;
+		constexpr uint32_t kUnitVersion = 2;
 		constexpr double kStatsSeconds = 0.25;      // EMA time constant of the tile sums
 		constexpr double kDropTrip = 0.04;          // current-grain loss (projection or level) that trips
 		constexpr double kRiseTrip = 0.05;          // output grain level above the input's that trips
 		constexpr double kFreezeTrip = 0.03;        // lag-1 grain correlation increase that trips
 		constexpr double kRelease = 0.5;            // hysteresis: released below this share of the trip level
+		constexpr double kNonFiniteViolation = 2.0; // fail-closed violation sentinel (> 1.0 trip & > kRelease; halves weight smoothly)
 		constexpr double kFallSeconds = 0.1, kRiseSeconds = 2.0;   // weight rate limits (slow recovery: no trip/release cycling)
 		constexpr double kAddBackMin = 0.01;        // measured current-grain loss below this is not added back
 		constexpr double kMaxShare = 0.2;           // statistics use grain-dominated pixels only (Wiener share f below this)
 		constexpr double kTemplateShare = 0.25;     // a template transfer is excluded where T^2 > this x the block level N
 		constexpr int kSums = 7;
 
-		// Violation of one pooled set of sums (law above). 0 when the block holds no grain.
+		// Violation of one pooled set of sums (law above). 0 when the block holds no grain; fail-closed kNonFiniteViolation
+		// if any sum is non-finite or any squared-energy sum (s[0], s[1], s[5], s[6]) is negative.
 		inline double Violation(const double* o)
 		{
+			if (!o) return kNonFiniteViolation;
+			for (int i = 0; i < kSums; ++i)
+				if (!std::isfinite(o[i])) return kNonFiniteViolation;
+			if (o[0] < 0.0 || o[1] < 0.0 || o[5] < 0.0 || o[6] < 0.0) return kNonFiniteViolation;
 			double v = 0.0;
 			if (o[0] > 1e-9)
 			{
@@ -54,26 +60,43 @@ namespace GrainSplit
 					v = v > r3 ? v : r3;
 				}
 			}
-			return v;
+			return std::isfinite(v) ? v : kNonFiniteViolation;
 		}
 
 		// Immediate add-back share of one pooled set of sums: the measured missing current-frame grain, or 0.
 		inline double AddBack(const double* o)
 		{
-			const double k = o[0] > 1e-9 ? -o[2] / o[0] : 0.0;
+			if (!o || !std::isfinite(o[0]) || !std::isfinite(o[2]) || !(o[0] > 1e-9)) return 0.0;
+			const double k = -o[2] / o[0];
+			if (!std::isfinite(k)) return 0.0;
 			return k > kAddBackMin ? (k < 1.0 ? k : 1.0) : 0.0;
 		}
 
 		// One weight step: trip / release with hysteresis, then the rate-limited move toward the target. Returns true on a trip.
+		// Non-finite violation trips fail-closed toward target = 0; non-finite weight resets to 0; output weight clamped to [0, 1].
 		inline bool Step(double v, double fall, double rise, bool& on, double& weight)
 		{
+			const double f = (std::isfinite(fall) && fall > 0.0) ? fall : 0.0;
+			const double r = (std::isfinite(rise) && rise > 0.0) ? rise : 0.0;
+			if (!std::isfinite(weight)) weight = 0.0;
 			bool trip = false;
-			if (!on && v > 1.0) { on = true; trip = true; }
-			else if (on && v < kRelease) on = false;
-			const double target = on ? (v > 1.0 ? weight / v : weight) : 1.0;
+			double target = 1.0;
+			if (!std::isfinite(v))
+			{
+				if (!on) { on = true; trip = true; }
+				target = 0.0;
+			}
+			else
+			{
+				if (!on && v > 1.0) { on = true; trip = true; }
+				else if (on && v < kRelease) on = false;
+				target = on ? (v > 1.0 ? weight / v : weight) : 1.0;
+			}
 			double dlt = target - weight;
-			dlt = dlt < -fall ? -fall : (dlt > rise ? rise : dlt);
+			dlt = dlt < -f ? -f : (dlt > r ? r : dlt);
 			weight += dlt;
+			if (!std::isfinite(weight) || weight < 0.0) weight = 0.0;
+			else if (weight > 1.0) weight = 1.0;
 			return trip;
 		}
 	}

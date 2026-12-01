@@ -6,6 +6,8 @@
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/repair/grain_split/BandMemo.h>
+#include <VP-V/modules/repair/grain_split/GrainNode.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
 
 #include <libplacebo/dispatch.h>
 
@@ -187,6 +189,16 @@ if (t.x < ts.x && t.y < ts.y) {
             float area = float(max(0, ox) * max(0, oy));
             if (!(area > 0.0)) continue;
             ivec2 q = clamp(ivec2(bx, by), ivec2(0), p11_grid - ivec2(1));
+#ifdef FROM_P10_BLOCKS
+            // B7 M-2 / RP-04: post-rebase / active-picture P10 blocks = (N, e3, e1, e2) in plane codes^2.
+            vec4 blk = texelFetch(p10_blocks, q, 0);
+            bool badN = (floatBitsToUint(blk.x) & 0x7f800000u) == 0x7f800000u || blk.x < 0.0;
+            if (!badN) {
+                e_acc += area * max(vec3(blk.z, blk.w, blk.y), vec3(0.0));
+                n_acc += area * blk.x;
+                a_acc += area;
+            }
+#else
             vec4 s2 = texelFetch(p11_s2, q, 0);
 #ifdef HAVE_P11_S4
             float nb = texelFetch(p11_s4, q, 0).w;
@@ -198,6 +210,7 @@ if (t.x < ts.x && t.y < ts.y) {
 #else
             e_acc += area * max(s2.xyz, vec3(0.0));
             a_acc += area;
+#endif
 #endif
         }
     }
@@ -431,7 +444,7 @@ if (p.x < sz.x && p.y < sz.y) {
 				return "#define PIC_LO(hi) ivec2(0)\n#define PIC_HI(hi) (hi)\n"
 					"#define PIC_HLO(hi) ivec2(0)\n#define PIC_HHI(hi) (hi)\n#define PIC_IN(p) true\n";
 			const int hx0 = b[0] / 2, hy0 = b[1] / 2, hx1 = b[2] / 2, hy1 = b[3] / 2;
-			return "#define PIC_LO(hi) ivec2(" + std::to_string(b[0]) + "," + std::to_string(b[1]) + ")\n"
+			return "#define PICT 1\n#define PIC_LO(hi) ivec2(" + std::to_string(b[0]) + "," + std::to_string(b[1]) + ")\n"
 				"#define PIC_HI(hi) ivec2(" + std::to_string(b[2]) + "," + std::to_string(b[3]) + ")\n"
 				"#define PIC_HLO(hi) ivec2(" + std::to_string(hx0) + "," + std::to_string(hy0) + ")\n"
 				"#define PIC_HHI(hi) ivec2(" + std::to_string(hx1) + "," + std::to_string(hy1) + ")\n"
@@ -632,6 +645,40 @@ if (p.x < sz.x && p.y < sz.y) {
 			texOut = bt;
 			p11BlockOut = p11B;
 			return true;
+		}
+
+		// B7 M-2 / RP-04 (REPAIR #33): when P11 cannot serve a cropped or rebased plane, acquire post-rebase /
+		// active-picture P10 (kP10GrainSplit) whose blocks texture already carries (N, e3, e1, e2) with zero duplicate band pass.
+		bool TryAcquireP10Blocks(const Params& params, int w, int h, double scale, double cu, bool upstreamModified,
+			VpSkeleton::AcquireResult& pin, const GrainSplit::Gpu::Frame*& p10Out)
+		{
+			p10Out = nullptr;
+			if (upstreamModified || params.memo == nullptr || params.sequence == 0u)
+				return false;
+			auto tryScale = [&](double candScale) -> bool {
+				const int candB = GrainSplit::Gpu::BlockFor(candScale);
+				const VpSkeleton::VariantKey key = GrainSplit::Gpu::VariantFor(w, h, candScale, params.colorDepth);
+				VpSkeleton::AcquireResult res = params.memo->Acquire(
+					VpSkeleton::kP10GrainSplit, params.sequence, VpSkeleton::AcquireForm::Gpu, key);
+				if (!res.Ok() || res.gpu.resource == nullptr)
+					return false;
+				const GrainSplit::Gpu::Frame* f = GrainSplit::Gpu::FrameOf(res);
+				if (GrainSplit::Gpu::CheckFit(f, w, h, candB, candScale, cu, 0, params.sequence) != GrainSplit::Gpu::FitResult::Fits)
+					return false;
+				if (f->blocks == nullptr || f->blocks->params.w != f->bw || f->blocks->params.h != f->bh)
+					return false;
+				pin = std::move(res);
+				p10Out = f;
+				return true;
+			};
+			const double laneScale = static_cast<double>(RegionEvidence::BlockSizeFor(h)) / 16.0;
+			if (params.memo->LaneBound() && tryScale(laneScale))
+				return true;
+			if (tryScale(scale))
+				return true;
+			if (!params.memo->LaneBound() && laneScale != scale && tryScale(laneScale))
+				return true;
+			return false;
 		}
 	}
 
@@ -872,16 +919,26 @@ if (p.x < sz.x && p.y < sz.y) {
 		const bool sameSize = m.have && w == m.w && h == m.h && T == m.tile;
 		const bool repeat = sameSize && !m.forget && params.sequence != 0 && params.sequence == m.sequence;
 		const bool restartAll = !repeat && (!m.have || !sameSize || m.forget || params.sequence == 0 || params.sequence != m.sequence + 1);
-		// W6-CARBON BLOCKER-01: acquire shared P11 (with re_s4) BEFORE allocating any textures or dispatching any GPU passes.
-		// When shared P11 is unavailable/declined, gate off cleanly (0 GPU passes, preserve m.have/ref state across transient misses).
+		// One code of the signal in the plane texture's normalised units (shared VpvGpu::CodeUnit).
+		const double cu = VpvGpu::CodeUnit(luma, source.repr.bits, params.colorDepth);
+		// W6-CARBON BLOCKER-01 + B7 M-2 (REPAIR #33): acquire shared P11 (with re_s4) or, on cropped/rebased planes
+		// where P11 does not span the plane, post-rebase/active-picture P10 (kP10GrainSplit blocks) BEFORE allocating
+		// any textures or dispatching any GPU passes. When neither is available, gate off cleanly (0 GPU passes).
 		VpSkeleton::AcquireResult memoP11;
 		VpLaneProducts::P11BandTextures p11Tex;
+		const GrainSplit::Gpu::Frame* p10Frame = nullptr;
 		int p11Block = 0;
 		std::string p11Why;
 		if (!repeat)
 		{
 			const bool useP11 = TryAcquireP11Bands(params, w, h, upstreamModified, memoP11, p11Tex, p11Block, p11Why);
+			bool useP10 = false;
 			if (!useP11 || p11Tex.s4 == nullptr)
+			{
+				memoP11 = VpSkeleton::AcquireResult();
+				useP10 = TryAcquireP10Blocks(params, w, h, scale, cu, upstreamModified, memoP11, p10Frame);
+			}
+			if ((!useP11 || p11Tex.s4 == nullptr) && !useP10)
 			{
 				++p11EnergyFallbacks;
 				lastP11EnergyFallback = useP11 ? "P11 re_s4 absent: inactive (neutral gain; shared P11 unavailable)" : p11Why;
@@ -931,12 +988,6 @@ if (p.x < sz.x && p.y < sz.y) {
 			!Ensure(gpu, m.gains, tw, th, f4))
 			return fail("no float texture for the tile statistics");
 		// (A repeat implies m.have: `repeat` needs sameSize, which needs m.have, and `fail` returns.)
-
-		// One code of the signal in the plane texture's normalised units (as VpDebander).
-		const int sampleDepth = source.repr.bits.sample_depth > 0 ? source.repr.bits.sample_depth : luma->params.format->component_depth[0];
-		const double cu = luma->params.format->type == PL_FMT_FLOAT ?
-			1.0 / (std::pow(2.0, params.colorDepth) - 1.0) :
-			std::pow(2.0, source.repr.bits.bit_shift) / (std::pow(2.0, sampleDepth) - 1.0);
 
 		const double fineSigma = VpUnit::BandFromBase::kSigmaFine * scale;
 		const int r1 = VpUnit::BandFromBase::BandRadius(fineSigma);
@@ -1025,38 +1076,49 @@ if (p.x < sz.x && p.y < sz.y) {
 			const std::string fieldDef = useField ? "#define FIELD 1\n" : "";
 			const std::string lowDef = "#define LOWN " + Num(kLowChangeNoise) + "\n";
 
-			// 4-5: Band energies and grain level N from shared P11 (kP11RegionBlockStats: re_s2 + re_s4),
-			// pre-validated before any GPU pass at Apply entry (W6-CARBON BLOCKER-01).
+			// 4-5: Band energies and grain level N from shared P11 (kP11RegionBlockStats: re_s2 + re_s4) or
+			// post-rebase/active-picture P10 (kP10GrainSplit blocks), pre-validated before any GPU pass.
 			{
 				++p11EnergyHits;
 				lastP11EnergyFallback.clear();
+				const bool fromP10 = (p10Frame != nullptr);
 				const int planeSz[2] = { w, h };
-				const int p11Grid[2] = { p11Tex.s2->params.w, p11Tex.s2->params.h };
-				const double codeStep = cu * std::pow(2.0, params.colorDepth - 10);
+				const int p11Grid[2] = { fromP10 ? p10Frame->bw : p11Tex.s2->params.w, fromP10 ? p10Frame->bh : p11Tex.s2->params.h };
+				const int blkSize = fromP10 ? p10Frame->B : p11Block;
+				const double codeStep = fromP10 ? p10Frame->codeUnit : (cu * std::pow(2.0, params.colorDepth - 10));
 				const float p11EScale = static_cast<float>(codeStep * codeStep);
 				float n1Share = 0.0f, n2Share = 0.0f;
 				BandWhiteShares(scale, n1Share, n2Share);
 				const std::string header = tileDef + fieldDef + (restartAll ? "" : "#define PREV 1\n")
-					+ "#define HAVE_P11_S4 1\n" + picDef + LOW_PREV_FIELD_GLSL;
+					+ "#define HAVE_P11_S4 1\n" + (fromP10 ? "#define FROM_P10_BLOCKS 1\n" : "")
+					+ picDef + LOW_PREV_FIELD_GLSL;
 				pl_shader_desc d[7];
 				int nd = 0;
-				d[nd++] = Sampled("p11_s2", p11Tex.s2);
+				if (fromP10)
+				{
+					d[nd++] = Sampled("p10_blocks", p10Frame->blocks);
+				}
+				else
+				{
+					d[nd++] = Sampled("p11_s2", p11Tex.s2);
+					d[nd++] = Sampled("p11_s4", p11Tex.s4);
+				}
 				d[nd++] = Sampled("low", low);
 				d[nd++] = Storage("stats_a", m.statsA);
 				d[nd++] = Storage("grain_out", m.grain);
-				d[nd++] = Sampled("p11_s4", p11Tex.s4);
 				if (!restartAll) d[nd++] = Sampled("low_prev", m.low[m.cur]);
 				if (useField) d[nd++] = Sampled("field", params.field);
 				pl_shader_var v[7];
 				int nv = 0;
 				v[nv++] = { pl_var_ivec2("plane_sz"), planeSz, true };
 				v[nv++] = { pl_var_ivec2("p11_grid"), p11Grid, true };
-				v[nv++] = { pl_var_int("p11_block"), &p11Block, true };
+				v[nv++] = { pl_var_int("p11_block"), &blkSize, true };
 				v[nv++] = { pl_var_float("p11_e_scale"), &p11EScale, true };
 				v[nv++] = { pl_var_float("n1_share"), &n1Share, true };
 				v[nv++] = { pl_var_float("n2_share"), &n2Share, true };
 				if (useField) v[nv++] = { pl_var_vec2("to_field"), toField, true };
-				if (!Pass(dispatch, "VideoProcessor texture restore: P11 band energies", header, P11_INGEST_BODY, d, nd, v, nv,
+				if (!Pass(dispatch, fromP10 ? "VideoProcessor texture restore: P10 band energies" : "VideoProcessor texture restore: P11 band energies",
+					header, P11_INGEST_BODY, d, nd, v, nv,
 					(tw + 15) / 16, (th + 15) / 16, 0))
 					return fail("the P11 band energy pass failed");
 			}

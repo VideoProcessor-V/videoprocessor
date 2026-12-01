@@ -8,6 +8,7 @@
 
 #include <VP-V/core/Products.h>
 #include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/modules/repair/grain_split/P10gFacts.h>
 
 #include <cmath>
 #include <cstddef>
@@ -23,11 +24,7 @@ namespace GrainSplit
 	{
 		static_assert(VpSkeleton::kP10gGrainLevel == 35, "kP10gGrainLevel fixed ProductId 35");
 
-		inline double CodeToEightBitOf(int sourceBits)
-		{
-			const int bits = (sourceBits >= 1 && sourceBits <= 16) ? sourceBits : 10;
-			return 255.0 / static_cast<double>((1u << bits) - 1u);
-		}
+		using GrainSplit::CodeToEightBitOf;
 
 		struct Meta
 		{

@@ -987,14 +987,14 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 				{
 					const double planeCu = VpvGpu::CodeUnit(in, source.repr.bits, safeDepth);
 					const int expectedB = GrainSplit::Gpu::BlockFor(splitScale);
-					auto tryAcquireP10 = [&](VpSkeleton::ProductId grainProd, const VpSkeleton::VariantKey& gKey, int comp,
+					auto tryAcquireP10 = [&](VpSkeleton::ProductId grainProd, const VpSkeleton::VariantKey& gKey, double candScale, int candB, int comp,
 						const char* prodName, VpSkeleton::AcquireResult& slotRes, const GrainSplit::Gpu::Frame*& outFrame, float& outCu) -> bool {
 						slotRes = params.memo->Acquire(grainProd, params.sequence, VpSkeleton::AcquireForm::Gpu, gKey);
 						if (slotRes.Ok() && slotRes.gpu.resource != nullptr)
 						{
 							const GrainSplit::Gpu::Frame* candidate = GrainSplit::Gpu::FrameOf(slotRes);
 							const GrainSplit::Gpu::FitResult fit = GrainSplit::Gpu::CheckFit(
-								candidate, w, h, expectedB, splitScale, planeCu, comp, params.sequence);
+								candidate, w, h, candB, candScale, planeCu, comp, params.sequence);
 							const bool floatPlaneCompact = (candidate != nullptr
 								&& candidate->storage == GrainSplit::Storage::Compact
 								&& in->params.format != nullptr && in->params.format->type == PL_FMT_FLOAT);
@@ -1026,18 +1026,25 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 					if (inComps == 1 && plane <= 2)
 					{
 						const VpSkeleton::ProductId grainProd = (plane == 0) ? VpSkeleton::kP10GrainSplit : VpSkeleton::kP10cGrainSplitChroma;
+						// B7 M-5 (PROD-BUG-10): when the analysis lane is bound, lane kP10GrainSplit uses
+						// BlockSizeFor(h) / 16.0 (2.0 at 4K vs GrainScale(2160) = 1.0). Match the lane's key
+						// on luma so 4K deband reuses the lane's single P10 grain split with zero duplicate compute.
+						const double p10Scale = (plane == 0 && params.memo->LaneBound())
+							? static_cast<double>(RegionEvidence::BlockSizeFor(h)) / 16.0
+							: splitScale;
+						const int p10B = GrainSplit::Gpu::BlockFor(p10Scale);
 						const VpSkeleton::VariantKey gKey = (plane == 0)
-							? GrainSplit::Gpu::VariantFor(w, h, splitScale, params.colorDepth)
+							? GrainSplit::Gpu::VariantFor(w, h, p10Scale, params.colorDepth)
 							: GrainSplit::Gpu::ChromaVariantFor(plane, w, h, splitScale, params.colorDepth);
-						tryAcquireP10(grainProd, gKey, 0, plane == 0 ? "kP10GrainSplit" : "kP10cGrainSplitChroma", memoGrain, p10Frame, p10Cu);
+						tryAcquireP10(grainProd, gKey, p10Scale, p10B, 0, plane == 0 ? "kP10GrainSplit" : "kP10cGrainSplitChroma", memoGrain, p10Frame, p10Cu);
 					}
 					else if (semiPlanarCbCr)
 					{
 						// P010/P210 2-component CbCr plane: acquire both Cb (plane 1, comp 0) and Cr (plane 2, comp 1) from kP10cGrainSplitChroma.
 						const VpSkeleton::VariantKey cbKey = GrainSplit::Gpu::ChromaVariantFor(1, w, h, splitScale, params.colorDepth);
 						const VpSkeleton::VariantKey crKey = GrainSplit::Gpu::ChromaVariantFor(2, w, h, splitScale, params.colorDepth);
-						const bool cbOk = tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, cbKey, 0, "kP10cGrainSplitChroma(Cb)", memoGrain, p10Frame, p10Cu);
-						const bool crOk = cbOk && tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, crKey, 1, "kP10cGrainSplitChroma(Cr)", memoGrainCr, p10FrameCr, p10CuCr);
+						const bool cbOk = tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, cbKey, splitScale, expectedB, 0, "kP10cGrainSplitChroma(Cb)", memoGrain, p10Frame, p10Cu);
+						const bool crOk = cbOk && tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, crKey, splitScale, expectedB, 1, "kP10cGrainSplitChroma(Cr)", memoGrainCr, p10FrameCr, p10CuCr);
 						if (!crOk)
 						{
 							p10Frame = nullptr;

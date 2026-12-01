@@ -738,7 +738,7 @@ namespace TemporalDetail
 					for (size_t k = 0; k < PP; ++k) cross[k] += (X1[k] + X2[k]) * Xm[k];
 					++M;
 				}
-				const double N = (std::max)(0.0, A.N[bi]);
+				const double N = Finite(A.N[bi]) ? (std::max)(0.0, A.N[bi]) : 0.0;
 				for (size_t k = 0; k < PP; ++k)
 				{
 					const double X0 = X1[k] + X2[k], V0 = N * cb.hs[k] * wf2;
@@ -1256,8 +1256,11 @@ namespace TemporalDetail
 						}
 					}
 				}
+				// W6B2-TD-NONFINITE-SPREAD: a non-finite grain level N closes this block locally without requesting
+				// a frame-global slot refresh/admission (freezing its slot lifecycle so neighbors are never poisoned).
+				const bool badN = !Finite(A.N[i]);
 				// refresh request: no reference, or q has caught up with the decayed reference level and the block is not soft by the guard
-				if (!st.retired)
+				if (!st.retired && !badN)
 				{
 					if (wk.pastId < 0) wk.refresh = true;
 					else
@@ -1269,7 +1272,7 @@ namespace TemporalDetail
 				// measurement only (Tuning::typeAdmission, test/td-real-vectors): admission from the TRUE coded frame type,
 				// which live VP over HDMI never has: I frames always become the reference, B frames never (while a reference
 				// exists), P frames by the q rule above.
-				if (m_tune.typeAdmission && in.codedType && wk.pastId >= 0 && !st.retired)
+				if (m_tune.typeAdmission && in.codedType && wk.pastId >= 0 && !st.retired && !badN)
 				{
 					if (in.codedType == 'I') wk.refresh = true;
 					else if (in.codedType == 'B') wk.refresh = false;
@@ -1323,6 +1326,7 @@ namespace TemporalDetail
 				s.id = curId = m_nextId++;
 				s.seq = in.seq;
 				s.s1 = A.s1; s.s2 = A.s2; s.s = A.s; s.grain = A.grain; s.N = A.N; s.base = A.base; s.F = A.F; s.q = A.q;
+				for (double& nv : s.N) nv = Finite(nv) ? (std::max)(0.0, nv) : 0.0;
 				s.cx.assign(static_cast<size_t>(nb), 0.0); s.cy.assign(static_cast<size_t>(nb), 0.0); s.u.assign(static_cast<size_t>(nb), 0.0);
 				m_slots.push_back(std::move(s));
 				admitted = true;
@@ -1380,6 +1384,7 @@ namespace TemporalDetail
 		{
 			BlockState& st = m_blocks[static_cast<size_t>(i)];
 			Work& wk = work[static_cast<size_t>(i)];
+			const bool badN = !Finite(A.N[static_cast<size_t>(i)]);
 			const bool refreshNow = wk.refresh && admitted;
 			double soft = 0.0, hardTarget = 0.0;
 			const Eval* chosen = nullptr;
@@ -1408,14 +1413,17 @@ namespace TemporalDetail
 					hardTarget = chosen->hard * refereeGate;
 					soft = m_set.strength * Bg(static_cast<size_t>(i), 3) * wk.evidence * chosen->ageGate * chosen->strongerGate * (st.retired ? 0.0 : 1.0);
 					st.tHold = soft;
-					// the guard's veto run (the focus / high-band-loss guard against a past reference)
-					if (!useFuture && wk.pastId >= 0 && chosen->hbGate * chosen->focusGate < 0.1) st.vetoRun = (std::min)(st.vetoRun + 1, kRunSaturate); else st.vetoRun = 0;
+					// the guard's veto run (the focus / high-band-loss guard against a past reference); frozen on badN
+					if (!badN)
+					{
+						if (!useFuture && wk.pastId >= 0 && chosen->hbGate * chosen->focusGate < 0.1) st.vetoRun = (std::min)(st.vetoRun + 1, kRunSaturate); else st.vetoRun = 0;
+					}
 					d.referee[static_cast<size_t>(i)] = refereeGate;
 				}
 				else { soft = 0.0; hardTarget = 0.0; st.vetoRun = 0; }
 			}
 			// retire: monotonic softening, or the guard vetoing the reference for Frames(0.2 s)
-			if (!st.retired && wk.pastId >= 0 && !(m_tune.gatesOff & Tuning::kGateRetire) && (st.softRun >= fRun || st.vetoRun >= fRun))
+			if (!badN && !st.retired && wk.pastId >= 0 && !(m_tune.gatesOff & Tuning::kGateRetire) && (st.softRun >= fRun || st.vetoRun >= fRun))
 			{
 				st.retired = true;
 				++d.retires;
@@ -1463,8 +1471,8 @@ namespace TemporalDetail
 			Contribution& c = contrib[static_cast<size_t>(i)];
 			// the output-vs-input grain guard (step 10) scales what this block may contribute
 			const double guard = m_tune.guard ? st.guard : 1.0;
-			c.w = refreshNow ? 0.0 : ((m_tune.forceWeight > 0.0 && chosen) ? m_tune.forceWeight : weight) * guard;
-			c.boost = boost * guard;
+			c.w = (refreshNow || badN) ? 0.0 : ((m_tune.forceWeight > 0.0 && chosen) ? m_tune.forceWeight : weight) * guard;
+			c.boost = badN ? 0.0 : boost * guard;
 			if (!refreshNow && chosen)
 			{
 				if (useFuture) { c.a = wk.fut; c.prev = nullptr; c.xf = 1.0; }
@@ -1634,7 +1642,8 @@ namespace TemporalDetail
 				dv += -m_tune.forceDrop * wpix * A.grain.at(x, y) + m_tune.forceFreeze * frozen;
 				delta[pi] = dv;
 				const double tval = wpix > 0.0 ? tv / wpix : 0.0;
-				const bool structural = m_tune.guardTemplateShare > 0.0 && tval * tval > m_tune.guardTemplateShare * A.N[static_cast<size_t>(y / B) * bw + (x / B)];
+				const double blkN = A.N[static_cast<size_t>(y / B) * bw + (x / B)];
+				const bool structural = m_tune.guardTemplateShare > 0.0 && Finite(blkN) && tval * tval > m_tune.guardTemplateShare * (std::max)(0.0, blkN);
 				gdel[pi] = structural ? dv - dT : dv;
 			}
 

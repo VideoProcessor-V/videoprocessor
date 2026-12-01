@@ -125,6 +125,29 @@ namespace AdaptiveDownscaleStage
 			return out;
 		}
 
+		// SC-06 / PROD-BUG-3 (refs/123 N1.2): resolve upscale_sharp, upscale_safe, and upscale_sharp_antiring
+		// through the shared ScalerKernels::ParseToken + ScalerPass::FilterConfig tables.
+		void ParseBranches(const AdaptiveDownscale::Settings& a, ScalerKernels::Spec& sharp, ScalerKernels::Spec& safe,
+			std::string& sharpName, std::string& safeName, std::string& note)
+		{
+			note.clear();
+			sharpName = a.upscaleSharp;
+			safeName = a.upscaleSafe;
+			if (!ScalerKernels::ParseToken(a.upscaleSharp, sharp))
+			{
+				(void)ScalerKernels::ParseToken("lanczos3", sharp);
+				note = "upscale_sharp '" + a.upscaleSharp + "' unknown: lanczos3 used";
+				sharpName = "lanczos3";
+			}
+			if (!ScalerKernels::ParseToken(a.upscaleSafe, safe))
+			{
+				safe = ScalerKernels::DefaultAliasSafe();
+				note += std::string(note.empty() ? "" : "; ") + "upscale_safe '" + a.upscaleSafe +
+					"' unknown: " + ScalerKernels::kDefaultAliasSafeToken + " used";
+				safeName = ScalerKernels::kDefaultAliasSafeToken;
+			}
+		}
+
 		// CF-2 switch-over: the grain term's single seam. kP10gGrainLevel (id 35, "grain.level", the repair.grain_split owner
 		// fill; RGBA32F, one texel per 16 x 16 source-luma block, x = N_b) through the skeleton: published = the module reads it;
 		// anything else = grain_floor (no private grain term), with the cause. One ask per upscale frame.
@@ -302,8 +325,18 @@ namespace AdaptiveDownscaleStage
 		// the skeleton's SceneOf, also with frame_analysis_store off; never re-classified here); the module asks it once per new source frame.
 		if (!module.HasCutSource())
 			module.SetCutSource(AdaptiveDownscale::SceneCutSource());
+		sharpOverride = false;
+		branchNote.clear();
 		if (upscaleBlend)
 		{
+			ScalerKernels::Spec sharpSpec, safeSpec;
+			ParseBranches(adaptiveNow, sharpSpec, safeSpec, sharpName, safeName, branchNote);
+			sharpConfig = ScalerPass::FilterConfig(sharpSpec);
+			const double clampedAr = std::isfinite(adaptiveNow.upscaleSharpAntiring)
+				? (std::max)(0.0, (std::min)(1.0, adaptiveNow.upscaleSharpAntiring)) : 0.5;
+			sharpConfig.antiring = static_cast<float>(clampedAr);
+			sharpOverride = true;
+
 			module.SetFrame(adaptiveNow, frame.sourceSequence, FramePeriod(frame, host));
 			AdaptiveDownscale::Upscale up;
 			up.on = true;
@@ -312,6 +345,8 @@ namespace AdaptiveDownscaleStage
 			up.nativeHeight = sourceCropH;
 			up.nativeWidth = sourceCropW;
 			up.oneAxis = oneAxis;
+			up.hasSafeFilter = true;
+			up.safeFilter = safeSpec;
 			// M1#1: upscale motion comes through Acquire(kP3AnalysisField, AcquireForm::Gpu) once per upscale frame
 			// when !oneAxis && vectorsRun && !nlsUnknown (never falling back to host.motion().field). Discontinuity
 			// verdicts (motion vectors off, NLS active, resync, dropped source frames) and repeated-frame persistence
@@ -550,6 +585,13 @@ namespace AdaptiveDownscaleStage
 		// and quality!=fast (Original pathway or slot-off leaves upstream hermite untouched).
 		if (light.slotRuns && light.vpvDefaultDownscaler)
 			params.downscaler = &pl_filter_lanczos;
+		// SC-06 / PROD-BUG-3: honor upscale_sharp and upscale_sharp_antiring on the sharp branch when
+		// adaptive_upscale owns the upscale (upscale_route == off).
+		if (upscaleThisFrame && light.slotRuns && sharpOverride)
+		{
+			params.upscaler = &sharpConfig;
+			params.antiringing_strength = sharpConfig.antiring;
+		}
 		// 8b: both branches in one light domain: linear (no sigmoid) or gamma.
 		if (upscaleThisFrame && light.slotRuns)
 		{
@@ -590,6 +632,8 @@ namespace AdaptiveDownscaleStage
 			in.edgeMapStatus = module.EdgeMapStatus();
 			in.motionExternalView = upscaleMotionExternalView;
 			const FallbackCatalog::Decision up = UpscaleScalingFallback(in);
+			if (!up.engaged && requested && !branchNote.empty())
+				return FallbackCatalog::Engaged("output scaling", "adaptive upscale: " + branchNote);
 			if (!up.engaged && requested && module.HalfFloatPictureFallback())
 				return FallbackCatalog::Engaged("output scaling", "adaptive scaler: 16-bit float picture (32-bit float not available)");
 			return up;
@@ -612,10 +656,5 @@ namespace AdaptiveDownscaleStage
 					"adaptive downscale: no grain level, alias-safe grain weight (" + downscaleGrainCause + ")");
 		}
 		return base;
-	}
-
-	FallbackCatalog::Decision Stage::GrainSourceFallback() const
-	{
-		return FallbackCatalog::Released("product.adaptive_downscale");
 	}
 }

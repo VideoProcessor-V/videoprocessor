@@ -110,6 +110,10 @@ namespace AdaptiveDownscale
 		float motionSpeedHi = 0.4f;      // picture heights per second: the floor above
 		float motionFloor = 0.0f;        // the factor on fast / untrusted motion (0 = faithful only)
 		float motionSmoothMs = 250.0f;
+		// SC-06 / refs/123 N1.2: shared hybrid branch settings (mirrored by VpvRendererSettings).
+		std::string upscaleSharp = "lanczos3";
+		std::string upscaleSafe = ScalerKernels::kDefaultAliasSafeToken;
+		double upscaleSharpAntiring = 0.5;
 	};
 
 	inline bool operator==(const Settings& a, const Settings& b)
@@ -122,7 +126,10 @@ namespace AdaptiveDownscale
 			a.residualGrainGuard == b.residualGrainGuard &&
 			a.float32Picture == b.float32Picture &&
 			a.motionStrength == b.motionStrength && a.motionSpeedLo == b.motionSpeedLo && a.motionSpeedHi == b.motionSpeedHi &&
-			a.motionFloor == b.motionFloor && a.motionSmoothMs == b.motionSmoothMs;
+			a.motionFloor == b.motionFloor && a.motionSmoothMs == b.motionSmoothMs &&
+			a.upscaleSharp == b.upscaleSharp &&
+			a.upscaleSafe == b.upscaleSafe &&
+			a.upscaleSharpAntiring == b.upscaleSharpAntiring;
 	}
 
 	// 8-3: the de-judder's field for the source frame being rendered.
@@ -136,39 +143,6 @@ namespace AdaptiveDownscale
 		// pixels of the whole frame) and, with NLS, the NLS map over it.
 		pl_rect2df sourceCrop{};
 		NlsMaskMapping::Mapping nls{};
-	};
-
-	// X5-GRAIN-P10: the frame's grain energy derived from the shared products instead of the private Laplacian
-	// partial sums: P10's grain level N per block (p10Blocks, .x), P11's block mean luma (p11Stats0, .x) and flat
-	// coverage (p11Stats4: .x picture share x .y off-edge share), all on one block grid of blockPx source pixels.
-	// No source (any null texture): the private Laplacian estimate stays as the VISIBLE fallback (Stage status line).
-	struct GrainSource
-	{
-		pl_tex p10Blocks = nullptr;    // GrainSplit::Gpu view: gs_blocks(b).x = N (codes^2 in the product's code unit)
-		pl_tex p11Stats0 = nullptr;    // RegionEvidence S0: meanY in codes (the product's code unit)
-		pl_tex p11Stats4 = nullptr;    // RegionEvidence S4: coverage, offShare
-		int blockPx = 16;              // source pixels per block edge
-		float codeToEightBit = 1.0f;   // 255 / the code unit's white: N and meanY to the 8-bit codes the thresholds use
-		pl_rect2df sourceCrop{};       // the source crop libplacebo scales, in the blocks' source pixels (blocks centred in it count)
-		// Gate cb-u1 r1 SHOULD 5: the three textures must share ONE block grid, or the per-block reads would misalign.
-		// Null-safe (r2 NIT): any missing texture is no shared grid.
-		bool SameGrid() const
-		{
-			return p10Blocks && p11Stats0 && p11Stats4 &&
-				p10Blocks->params.w == p11Stats0->params.w && p10Blocks->params.h == p11Stats0->params.h &&
-				p10Blocks->params.w == p11Stats4->params.w && p10Blocks->params.h == p11Stats4->params.h;
-		}
-		bool Valid() const { return p10Blocks && p11Stats0 && p11Stats4 && blockPx > 0 && codeToEightBit > 0.0f && SameGrid(); }
-	};
-
-	// Which grain estimate the last scalar pass used (no silent fallbacks; gate cb-u1 r1 MUST 5 / 6).
-	enum class GrainSourceUse : uint8_t
-	{
-		NotSupplied,     // no valid GrainSource this frame: the private estimate
-		MeasureDomain,   // supplied, but the measure domain is linear / HDR, so P10 N (source codes) is not in the ramp's units
-		NoUsableBlock,   // bound, but the last read-back frame had no usable block (all vetoed or outside the crop)
-		Shared,          // the last read-back frame's energy came from P10 / P11
-		Pending,         // bound now, but no read-back yet of a frame that bound them (r2 NIT): the outcome is not known yet
 	};
 
 	// One Gaussian-noise sigma in the mean-|Laplacian| energy units the grain ramp is defined in: the discrete
@@ -245,13 +219,11 @@ namespace AdaptiveDownscale
 	float MotionSanitizeUnit(float x);
 	float MotionSmoothstep(float lo, float hi, float x);
 	float MotionTarget(bool frameTrusted, float speed, float shearSpeed, float confidence, const Settings& s);
-	float MotionTarget(bool frameTrusted, bool blockTrusted, float speed, float confidence, const Settings& s);
 	float MotionSpeed(float vx, float vy, float cropHeight, float frameSeconds);
 	float MotionShearSpeed(const float* fieldRgba, int bw, int bh, int bx, int by, float cropHeight, float frameSeconds);
 	float MotionAdvectBilinear(const float* map, int bw, int bh, float pcX, float pcY, int stride = 1);
 	void MotionAttackReleaseAlphas(float frameSeconds, float smoothMs, float& alphaAttack, float& alphaRelease);
 	float MotionStepAsymmetric(float previousAlongVector, float target, float alphaAttack, float alphaRelease, bool reset);
-	float MotionStep(float previousAlongVector, float target, float alpha, bool reset);
 
 	// Matcher error (mean absolute residual of half-resolution luma between
 	// two frames) to the scalar's Laplacian energy units, for white noise of
@@ -306,6 +278,9 @@ namespace AdaptiveDownscale
 		// CF-2 B1 (N1.4): the vectors of this frame are absent or invalid (no live estimate, a resync, a drop, NLS, motion off):
 		// with adaptive_motion on, the motion term is motion_floor (the alias-safe lean), never the plain factor 1.
 		bool vectorsInvalid = false;
+		// SC-06: alias-safe ScalerPass kernel selected by AdaptiveDownscaleStage from upscale_safe.
+		bool hasSafeFilter = false;
+		ScalerKernels::Spec safeFilter = ScalerKernels::DefaultAliasSafe();
 	};
 
 	// CF-2 switch-over: kP10gGrainLevel (id 35, "grain.level") for the upscale form's grain term, acquired by the stage once per
@@ -329,15 +304,18 @@ namespace AdaptiveDownscale
 	}
 
 	// The prescale ratio of PRE_KERNEL to the source crop the measure accepts: 1 (the source), 2 (a doubler's exact 2x), 0 (not
-	// applied: another ratio, or nothing upscaled). Independent of the output ratio (any destination size). Pure (tests).
+	// applied: another ratio, or nothing upscaled). Derived half-texel (<= 0.5 px) quantization tolerance matching HALVE_BODY's
+	// exact integer 2*q decimation (SC-20 / PROD-BUG-4). Independent of the output ratio (any destination size). Pure (tests).
 	inline int UpscaleBaseRatioOf(float nativeW, float nativeH, float preW, float preH, int dw, int dh)
 	{
-		const float rh = nativeH > 0.0f ? preH / nativeH : 0.0f;
-		const float rw = nativeW > 0.0f ? preW / nativeW : rh;
-		const int ratio = std::fabs(rh - 1.0f) < 0.01f && std::fabs(rw - 1.0f) < 0.01f ? 1 :
-			(std::fabs(rh - 2.0f) < 0.01f && std::fabs(rw - 2.0f) < 0.01f ? 2 : 0);
+		if (!(nativeH > 0.0f) || !(preH > 0.0f) || !(preW > 0.0f))
+			return 0;
+		const bool hasW = nativeW > 0.0f;
+		const bool is1x = std::fabs(preH - nativeH) <= 0.5f && (!hasW || std::fabs(preW - nativeW) <= 0.5f);
+		const bool is2x = std::fabs(preH - 2.0f * nativeH) <= 0.5f && (!hasW || std::fabs(preW - 2.0f * nativeW) <= 0.5f);
+		const int ratio = is1x ? 1 : (is2x ? 2 : 0);
 		const bool upscales = nativeH + 0.5f < static_cast<float>(dh) ||
-			(nativeW > 0.0f && nativeW + 0.5f < static_cast<float>(dw));
+			(hasW && nativeW + 0.5f < static_cast<float>(dw));
 		return upscales ? ratio : 0;
 	}
 
@@ -413,6 +391,8 @@ namespace AdaptiveDownscale
 		const std::string& AplCause() const { return aplCause; }
 		// GEM-W1B V3 MUST-6: the faithful picture was asked in 32-bit float and the GPU gave 16-bit (visible, never silent).
 		bool HalfFloatPictureFallback() const { return halfFloatPicture; }
+		// W6B2-SCALE-LIGHTDOMAIN: true when libplacebo's POST_KERNEL blend input/output FBO is < 32-bit float (e.g. rgba16f).
+		bool BlendHalfFloatPicture() const { return blendHalfFloatPicture; }
 		// The SSIM shader's condition for this frame: the source crop is
 		// taller than the destination rectangle.
 		void SetSourceDownscales(bool value) { sourceDownscales = value; }
@@ -436,11 +416,6 @@ namespace AdaptiveDownscale
 		// scalar). Call every frame; the textures are the matcher's.
 		void SetGrainField(const GrainField& field) { grainField = field; }
 		void ClearGrainField() { grainField = GrainField(); }
-		// G9: retired legacy scalar P10/P11 grain-source setters (retained as no-op shims for caller compatibility;
-		// both upscale and downscale now read kP10gGrainLevel via SetGrainLevel).
-		void SetGrainSource(const GrainSource&) {}
-		void ClearGrainSource() {}
-		GrainSourceUse LastGrainSourceUse() const;
 		bool LastGrainFromSharedProducts() const { return publishedGrainUsed; }
 		// Stage 12 §2c / S8-1: after SetFrame, the motion for this source frame
 		// (call every frame; ClearMotion when there is none or NLS is active).
@@ -502,6 +477,7 @@ namespace AdaptiveDownscale
 		bool cutResolvedValue = false;
 		bool cutAvailable = true;
 		bool halfFloatPicture = false;      // see HalfFloatPictureFallback()
+		bool blendHalfFloatPicture = false; // see BlendHalfFloatPicture()
 		bool pictureWas32 = true;           // the last frame's float32Picture: a switch off recreates the picture textures once
 		std::string cutCause;
 		unsigned long long cutUnavailableFrames = 0;
