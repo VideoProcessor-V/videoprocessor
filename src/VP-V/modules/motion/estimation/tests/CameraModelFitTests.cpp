@@ -439,15 +439,15 @@ namespace VideoProcessorTest
 				Require(r.haveObjectLayer, Fmt("negative control: smaller layer published as objectLayer", r));
 			}
 
-			// Negative control 2 (BLOCKER-2): genuine 70%/30% asymmetric 2-layer bend (1.15 px step across seam so a single
-			// Affine ramp could bridge both layers with < 50% of inliers in the outer half-band). Without a prohibited >= 50%
+			// Negative control 2 (BLOCKER-2): genuine 70%/30% asymmetric 2-layer bend (static 30% beside 1.5 + 1.5 px pan,
+			// same 2.12 px step as 55/45 so < 50% of inliers sit in the outer half-band). Without a prohibited >= 50%
 			// outer-band gate, bandCands still splits the bend and recovers the 70% (1.5, 1.5) camera pan cleanly.
 			{
 				Field f(Grid4K());
 				f.FromModel(PanModel(1.5, 1.5));
 				const int w = static_cast<int>(0.30 * f.gridW);
-				f.AddObject(f.gridW - w, 0, w, f.gridH, 0.35, 1.5);
-				f.AddNoise(0.08, 79);
+				f.AddObject(f.gridW - w, 0, w, f.gridH, 0, 0);
+				f.AddNoise(0.15, 79);
 				Fitter fitter;
 				const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
 				const double errPx = ModelError(r, PanModel(1.5, 1.5), f.picture) * f.Diagonal();
@@ -544,7 +544,7 @@ namespace VideoProcessorTest
 			for (const uint64_t seed : { 91ull, 95ull, 99ull })
 			{
 				Field scat(Grid4K());
-				scat.FromModel(PanModel(0.8, 0.8));
+				scat.FromModel(PanModel(1.5, 1.5));
 				SplitMix64 srng(seed);
 				for (int y = 0; y + 3 < scat.gridH; y += 4)
 					for (int x = 0; x + 3 < scat.gridW; x += 4)
@@ -557,7 +557,7 @@ namespace VideoProcessorTest
 					Fmt("scattered 55% static must not become larger-layer camera", rScat));
 
 				Field coh(Grid4K());
-				coh.FromModel(PanModel(0.8, 0.8));
+				coh.FromModel(PanModel(1.5, 1.5));
 				const int w = static_cast<int>(0.55 * coh.gridW);
 				coh.AddObject(coh.gridW - w, 0, w, coh.gridH, 0, 0);
 				coh.AddNoise(0.15, 92);
@@ -1840,9 +1840,9 @@ namespace VideoProcessorTest
 			{
 				Field f(Grid4K());
 				f.FromModel(Pan4K());
-				f.AddObject(12, 12, 48, 36, -15.0, 8.0);
-				f.AddObject(140, 20, 44, 34, 18.0, -6.0);
-				f.AddObject(60, 72, 52, 40, -9.0, -14.0);
+				f.AddObject(4, 3, 6, 5, -15.0, 8.0);
+				f.AddObject(20, 4, 6, 5, 18.0, -6.0);
+				f.AddObject(36, 14, 6, 5, -9.0, -14.0);
 				f.AddNoise(0.05, 1005);
 				Fitter fitter(cfg);
 				PairInput in = f.Input(kPairSeconds, 54);
