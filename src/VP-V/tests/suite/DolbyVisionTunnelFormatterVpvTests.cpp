@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include <DebugLog.h>
 
@@ -1514,6 +1515,28 @@ namespace Tests
             session.Reset(mtx);
             Assert::IsFalse(session.UnpackPicture(mtx, picture.input.data(), VideoFrameEncoding::R210,
                 picture.state->BytesPerRow(), 130, 128, true, unpacked), L"Reset drops active formatter state");
+        }
+
+        TEST_METHOD(DvSenderReExportsBillCanonicalPrimitives)
+        {
+            // Exact function-pointer identity proves Bill's 18 unmodified tests in DolbyVisionTunnelFormatterTests.cpp
+            // execute Bill's canonical ::DolbyVisionTestSender code rather than a shadowed VP-V copy.
+            Assert::IsTrue(&Tests::DvSender::SenderCrc == &::DolbyVisionTestSender::SenderCrc,
+                L"DvSender::SenderCrc must alias Bill's canonical SenderCrc");
+            Assert::IsTrue(&Tests::DvSender::FinishPacket == &::DolbyVisionTestSender::FinishPacket,
+                L"DvSender::FinishPacket must alias Bill's canonical FinishPacket");
+            Assert::IsTrue(&Tests::DvSender::DmBody == &::DolbyVisionTestSender::DmBody,
+                L"DvSender::DmBody must alias Bill's canonical DmBody");
+            Assert::IsTrue(&Tests::DvSender::Packetize == &::DolbyVisionTestSender::Packetize,
+                L"DvSender::Packetize must alias Bill's canonical Packetize");
+            static_assert(std::is_base_of<::DolbyVisionTestSender::SenderPicture, Tests::DvSender::SenderPicture>::value,
+                "DvSender::SenderPicture must derive from Bill's canonical SenderPicture");
+
+            // Bit-exact R210 default output parity against Bill's canonical SenderPicture:
+            ::DolbyVisionTestSender::SenderPicture billPic(true);
+            Tests::DvSender::SenderPicture vpvPic(true);
+            Assert::IsTrue(billPic.input == vpvPic.input,
+                L"default R210 SenderPicture bytes must match Bill bit-for-bit");
         }
     };
 }

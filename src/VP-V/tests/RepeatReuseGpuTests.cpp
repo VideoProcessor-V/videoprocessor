@@ -1,0 +1,579 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// WP-24 captured-repeat render reuse: compiled GpuWarp byte-identity, non-vacuity,
+// perturbed-cache negative control, and null-cache refusal tests.
+#include "pch.h"
+#include "CppUnitTest.h"
+
+#include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <VP-V/modules/motion/consumers/RenderedWarp.h>
+#include <VP-V/modules/output/presentation/RepeatReuseAdapter.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+namespace VideoProcessorTest
+{
+	namespace
+	{
+		struct TexGuard
+		{
+			pl_gpu g = nullptr;
+			pl_tex t = nullptr;
+			TexGuard() = default;
+			TexGuard(pl_gpu gpu, pl_tex tex) : g(gpu), t(tex) {}
+			~TexGuard()
+			{
+				if (g && t)
+					pl_tex_destroy(g, &t);
+			}
+			TexGuard(const TexGuard&) = delete;
+			TexGuard& operator=(const TexGuard&) = delete;
+			void Reset(pl_gpu gpu, pl_tex tex)
+			{
+				if (g && t)
+					pl_tex_destroy(g, &t);
+				g = gpu;
+				t = tex;
+			}
+		};
+
+		struct RendererGuard
+		{
+			pl_renderer r = nullptr;
+			explicit RendererGuard(pl_renderer renderer = nullptr) : r(renderer) {}
+			~RendererGuard()
+			{
+				if (r)
+					pl_renderer_destroy(&r);
+			}
+			RendererGuard(const RendererGuard&) = delete;
+			RendererGuard& operator=(const RendererGuard&) = delete;
+		};
+
+		struct LutGuard
+		{
+			pl_custom_lut* lut = nullptr;
+			~LutGuard()
+			{
+				if (lut)
+					pl_lut_free(&lut);
+			}
+			LutGuard(const LutGuard&) = delete;
+			LutGuard& operator=(const LutGuard&) = delete;
+			LutGuard() = default;
+		};
+
+		struct CacheGuard
+		{
+			DejudderRendered::Cache cache;
+			~CacheGuard() { cache.Release(); }
+			CacheGuard() = default;
+			CacheGuard(const CacheGuard&) = delete;
+			CacheGuard& operator=(const CacheGuard&) = delete;
+		};
+
+		struct AdapterGuard
+		{
+			VpRepeatReuse::Adapter adapter;
+			~AdapterGuard() { adapter.Release(); }
+			AdapterGuard() = default;
+			AdapterGuard(const AdapterGuard&) = delete;
+			AdapterGuard& operator=(const AdapterGuard&) = delete;
+		};
+
+		struct RepeatCase
+		{
+			const char* name;
+			int targetW;
+			int targetH;
+			bool hdrSource;
+			bool lut;
+			bool fractionalCrop;
+			bool overlay;
+			bool sigmaDelta;
+			bool fbo32;
+		};
+
+		const char* const kSwapRgCube =
+			"TITLE \"VP repeat reuse 3D LUT\"\n"
+			"LUT_3D_SIZE 2\n"
+			"0.0 0.0 0.0\n"
+			"0.0 1.0 0.0\n"
+			"1.0 0.0 0.0\n"
+			"1.0 1.0 0.0\n"
+			"0.0 0.0 1.0\n"
+			"0.0 1.0 1.0\n"
+			"1.0 0.0 1.0\n"
+			"1.0 1.0 1.0\n";
+
+		pl_fmt FindRgb10A2TargetFmt(pl_gpu gpu)
+		{
+			const auto caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE);
+			for (int i = 0; i < gpu->num_formats; ++i)
+			{
+				pl_fmt f = gpu->formats[i];
+				if (f->type == PL_FMT_UNORM && f->num_components == 4 && f->component_depth[0] == 10 &&
+					f->texel_size == 4 && (f->caps & caps) == caps && f->host_bits[0] == 10)
+					return f;
+			}
+			return nullptr;
+		}
+
+		pl_frame MakeP010Frame(pl_gpu gpu, int w, int h, bool hdr, int phaseOffset,
+			TexGuard& yGuard, TexGuard& uvGuard)
+		{
+			const auto caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR);
+			pl_fmt yFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16, caps);
+			pl_fmt uvFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 2, 16, 16, caps);
+			Assert::IsNotNull(yFmt, L"No linear-sampleable R16 UNORM format");
+			Assert::IsNotNull(uvFmt, L"No linear-sampleable RG16 UNORM format");
+
+			std::vector<uint16_t> yData(static_cast<size_t>(w) * h);
+			for (int y = 0; y < h; ++y)
+			{
+				for (int x = 0; x < w; ++x)
+				{
+					const double fx = static_cast<double>(x + phaseOffset * 5) / static_cast<double>(w);
+					const double fy = static_cast<double>(y + phaseOffset * 3) / static_cast<double>(h);
+					const double wave = 0.5 + 0.35 * std::sin(fx * 9.0 + 0.4) * std::cos(fy * 7.0 + 0.2) +
+						0.12 * std::sin((fx + fy) * 19.0);
+					const double clamped = (std::min)(1.0, (std::max)(0.0, wave));
+					const uint16_t code10 = static_cast<uint16_t>(96 + std::lround(clamped * 800.0));
+					yData[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(code10 << 6);
+				}
+			}
+
+			const int cw = w / 2;
+			const int ch = h / 2;
+			std::vector<uint16_t> uvData(static_cast<size_t>(cw) * ch * 2);
+			for (int y = 0; y < ch; ++y)
+			{
+				for (int x = 0; x < cw; ++x)
+				{
+					const double fx = static_cast<double>(x + phaseOffset * 3) / static_cast<double>(cw);
+					const double fy = static_cast<double>(y + phaseOffset * 2) / static_cast<double>(ch);
+					const uint16_t cb10 = static_cast<uint16_t>(512 + std::lround(190.0 * std::sin(fx * 6.0 + fy * 4.0)));
+					const uint16_t cr10 = static_cast<uint16_t>(512 + std::lround(190.0 * std::cos(fx * 5.0 - fy * 6.0)));
+					const size_t idx = (static_cast<size_t>(y) * cw + x) * 2;
+					uvData[idx + 0] = static_cast<uint16_t>(cb10 << 6);
+					uvData[idx + 1] = static_cast<uint16_t>(cr10 << 6);
+				}
+			}
+
+			pl_tex_params yp{};
+			yp.w = w;
+			yp.h = h;
+			yp.format = yFmt;
+			yp.sampleable = true;
+			yp.initial_data = yData.data();
+			yGuard.Reset(gpu, pl_tex_create(gpu, &yp));
+			Assert::IsNotNull(yGuard.t, L"Failed to create P010 Y texture");
+
+			pl_tex_params uvp{};
+			uvp.w = cw;
+			uvp.h = ch;
+			uvp.format = uvFmt;
+			uvp.sampleable = true;
+			uvp.initial_data = uvData.data();
+			uvGuard.Reset(gpu, pl_tex_create(gpu, &uvp));
+			Assert::IsNotNull(uvGuard.t, L"Failed to create P010 UV texture");
+
+			pl_frame f{};
+			f.num_planes = 2;
+			f.planes[0].texture = yGuard.t;
+			f.planes[0].components = 1;
+			f.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			f.planes[1].texture = uvGuard.t;
+			f.planes[1].components = 2;
+			f.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+			f.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+			f.repr = hdr ? pl_color_repr_uhdtv : pl_color_repr_hdtv;
+			f.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			f.repr.bits.sample_depth = 16;
+			f.repr.bits.color_depth = 10;
+			f.repr.bits.bit_shift = 0;
+			f.color = hdr ? pl_color_space_hdr10 : pl_color_space_bt709;
+			f.crop = { 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h) };
+			return f;
+		}
+
+		pl_frame MakeTarget(pl_gpu gpu, int w, int h, pl_custom_lut* lut, TexGuard& texGuard)
+		{
+			pl_fmt fmt = FindRgb10A2TargetFmt(gpu);
+			Assert::IsNotNull(fmt, L"No host-readable RGB10A2 target format");
+			pl_tex_params tp{};
+			tp.w = w;
+			tp.h = h;
+			tp.format = fmt;
+			tp.renderable = true;
+			tp.host_readable = true;
+			texGuard.Reset(gpu, pl_tex_create(gpu, &tp));
+			Assert::IsNotNull(texGuard.t, L"Failed to create target texture");
+
+			pl_frame f{};
+			f.num_planes = 1;
+			f.planes[0].texture = texGuard.t;
+			f.planes[0].components = 3;
+			f.planes[0].component_mapping[0] = PL_CHANNEL_R;
+			f.planes[0].component_mapping[1] = PL_CHANNEL_G;
+			f.planes[0].component_mapping[2] = PL_CHANNEL_B;
+			f.repr = pl_color_repr_rgb;
+			f.repr.levels = PL_COLOR_LEVELS_FULL;
+			f.repr.bits.sample_depth = 10;
+			f.repr.bits.color_depth = 10;
+			f.repr.bits.bit_shift = 0;
+			f.color = pl_color_space_bt709;
+			f.crop = { 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h) };
+			if (lut)
+			{
+				f.lut = lut;
+				f.lut_type = PL_LUT_NORMALIZED;
+			}
+			return f;
+		}
+
+		void MakeOverlayTexture(pl_gpu gpu, int w, int h, TexGuard& texGuard)
+		{
+			const auto caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR);
+			pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8, caps);
+			Assert::IsNotNull(fmt, L"No RGBA8 overlay format");
+			std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4);
+			for (int y = 0; y < h; ++y)
+			{
+				for (int x = 0; x < w; ++x)
+				{
+					const size_t i = (static_cast<size_t>(y) * w + x) * 4;
+					rgba[i + 0] = static_cast<uint8_t>((x * 255) / (std::max)(1, w - 1));
+					rgba[i + 1] = static_cast<uint8_t>((y * 255) / (std::max)(1, h - 1));
+					rgba[i + 2] = static_cast<uint8_t>(((x + y) * 127) / (std::max)(1, w + h - 2));
+					rgba[i + 3] = 200;
+				}
+			}
+			pl_tex_params tp{};
+			tp.w = w;
+			tp.h = h;
+			tp.format = fmt;
+			tp.sampleable = true;
+			tp.initial_data = rgba.data();
+			texGuard.Reset(gpu, pl_tex_create(gpu, &tp));
+			Assert::IsNotNull(texGuard.t, L"Failed to create overlay texture");
+		}
+
+		std::vector<uint8_t> DownloadTarget(pl_gpu gpu, pl_tex tex)
+		{
+			pl_gpu_finish(gpu);
+			const size_t bytes = static_cast<size_t>(tex->params.w) * tex->params.h * tex->params.format->texel_size;
+			std::vector<uint8_t> out(bytes, 0);
+			pl_tex_transfer_params dl{};
+			dl.tex = tex;
+			dl.ptr = out.data();
+			Assert::IsTrue(pl_tex_download(gpu, &dl), L"pl_tex_download failed");
+			return out;
+		}
+
+		void SetHookFloatParam(const pl_hook* hook, const char* name, float value)
+		{
+			if (!hook)
+				return;
+			for (int i = 0; i < hook->num_parameters; ++i)
+			{
+				const pl_hook_par& par = hook->parameters[i];
+				if (par.name && par.data && par.type == PL_VAR_FLOAT && std::strcmp(par.name, name) == 0)
+					par.data->f = value;
+			}
+		}
+
+		void BuildSigmaDeltaChain(int srcW, int srcH, int targetW, int targetH,
+			CustomHookChain::Chain& chain, std::vector<const pl_hook*>& hooks)
+		{
+			ConfiguredShaderRule sigma;
+			sigma.name = "sigma_delta";
+			sigma.filename = "Temporal sigma-delta.glsl";
+			sigma.stageOrder = 90;
+			sigma.parameters = {
+				{ "enabled", "1" },
+				{ "levels_full", "1" },
+				{ "swapchain_bits", "10" },
+				{ "noise_amplitude", "0.15" },
+				{ "motion_threshold", "1" },
+				{ "motion_compensation", "0" },
+				{ "instance_tag", "1" },
+				{ "static_refresh", "0" }
+			};
+			chain.Configure({ sigma });
+			CustomHookChain::TemplateValues values;
+			values.sourceWidth = srcW;
+			values.sourceHeight = srcH;
+			values.outputWidth = targetW;
+			values.outputHeight = targetH;
+			values.refreshHz = 60.0;
+			values.sourceFps = 24.0;
+			chain.Ensure(values);
+			hooks.clear();
+			chain.Collect(false, hooks);
+			Assert::AreEqual(size_t{ 1 }, hooks.size(), L"libplacebo rejected sigma-delta hook");
+		}
+	}
+
+	TEST_CLASS(RepeatReuseGpuTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(ReusedRepeatIsByteIdenticalAcrossAllSevenModes)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ReusedRepeatIsByteIdenticalAcrossAllSevenModes)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu g = fixture.Gpu();
+			std::string log;
+			fixture.CaptureLog(&log);
+
+			const bool hw = ExtendedRangeGpuProbe::OnHardwareGpu();
+			const int srcW = hw ? 3840 : 384;
+			const int srcH = hw ? 2160 : 216;
+			const int w1610 = hw ? 2560 : 256;
+			const int h1610 = hw ? 1600 : 160;
+			const int w169 = hw ? 3840 : 384;
+			const int h169 = hw ? 2160 : 216;
+
+			const RepeatCase cases[] = {
+				{ "sdr 16:10",        w1610, h1610, false, false, false, false, false, true  },
+				{ "hdr->sdr 16:10",   w1610, h1610, true,  false, false, false, false, true  },
+				{ "lut",              w1610, h1610, false, true,  false, false, false, true  },
+				{ "fractional crop",  w1610, h1610, false, false, true,  false, false, true  },
+				{ "overlay",          w1610, h1610, false, false, false, true,  false, true  },
+				{ "sigma-delta",      w1610, h1610, false, false, false, false, true,  true  },
+				{ "fp16 fbo",         w169,  h169,  true,  false, true,  false, true,  false },
+			};
+
+			const float black[3] = { 0.0f, 0.0f, 0.0f };
+
+			for (const RepeatCase& c : cases)
+			{
+				const std::wstring wname = ExtendedRangeGpuProbe::ToWide(c.name);
+				TexGuard srcY, srcUV, targetFullTex, targetReuseTex, overlayTex;
+				LutGuard lutGuard;
+				TemporaryFile lutFile;
+				if (c.lut)
+				{
+					lutFile.Write(kSwapRgCube);
+					LibplaceboDisplayLut::LoadResult loaded = LibplaceboDisplayLut::Load(fixture.Log(), lutFile.Path());
+					Assert::IsTrue(loaded.status == LibplaceboDisplayLut::Status::ACTIVE && loaded.lut != nullptr,
+						(L"Failed to load 3D LUT for " + wname).c_str());
+					lutGuard.lut = loaded.lut;
+				}
+
+				pl_frame source = MakeP010Frame(g, srcW, srcH, c.hdrSource, 0, srcY, srcUV);
+				pl_frame targetFull = MakeTarget(g, c.targetW, c.targetH, lutGuard.lut, targetFullTex);
+				pl_frame targetReuse = MakeTarget(g, c.targetW, c.targetH, lutGuard.lut, targetReuseTex);
+
+				pl_overlay_part ovPart{};
+				pl_overlay ov{};
+				if (c.overlay)
+				{
+					const int ovW = hw ? 300 : 32;
+					const int ovH = hw ? 60 : 16;
+					MakeOverlayTexture(g, ovW, ovH, overlayTex);
+					ovPart.src = { 0.0f, 0.0f, static_cast<float>(ovW), static_cast<float>(ovH) };
+					const float ox = hw ? 100.0f : 16.0f;
+					const float oy = hw ? 1400.0f : 120.0f;
+					ovPart.dst = { ox, oy, ox + static_cast<float>(ovW), oy + static_cast<float>(ovH) };
+					ov.tex = overlayTex.t;
+					ov.mode = PL_OVERLAY_NORMAL;
+					ov.coords = PL_OVERLAY_COORDS_DST_FRAME;
+					ov.repr = pl_color_repr_rgb;
+					ov.repr.alpha = PL_ALPHA_INDEPENDENT;
+					ov.color = pl_color_space_bt709;
+					ov.parts = &ovPart;
+					ov.num_parts = 1;
+					targetFull.overlays = targetReuse.overlays = &ov;
+					targetFull.num_overlays = targetReuse.num_overlays = 1;
+				}
+
+				if (c.fractionalCrop)
+				{
+					const float mx = hw ? 10.4f : 4.4f;
+					const float my = hw ? 6.6f : 3.6f;
+					targetFull.crop = { mx, my, c.targetW - (mx - 0.7f), c.targetH - (my - 1.4f) };
+					targetReuse.crop = targetFull.crop;
+				}
+
+				auto makeChain = [g]() {
+					return CustomHookChain::Chain({
+						[](const std::string& file, std::string& outSource, std::string& reason) {
+							outSource = LoadBundledShader(file.c_str());
+							reason = "bundled shader not found";
+							return !outSource.empty();
+						},
+						[g](const std::string& src) -> const pl_hook* {
+							return pl_mpv_user_shader_parse(g, src.data(), src.size());
+						},
+						[](const pl_hook*& hook) { pl_mpv_user_shader_destroy(&hook); }
+					});
+				};
+
+				CustomHookChain::Chain chainFull = makeChain();
+				CustomHookChain::Chain chainReuse = makeChain();
+				std::vector<const pl_hook*> hooksFull, hooksReuse;
+				if (c.sigmaDelta)
+				{
+					BuildSigmaDeltaChain(srcW, srcH, c.targetW, c.targetH, chainFull, hooksFull);
+					BuildSigmaDeltaChain(srcW, srcH, c.targetW, c.targetH, chainReuse, hooksReuse);
+				}
+
+				pl_render_params params = pl_render_default_params;
+				params.peak_detect_params = nullptr;
+				if (c.sigmaDelta)
+				{
+					params.dither_params = nullptr;
+					params.error_diffusion = nullptr;
+				}
+#if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+				params.output_fbo_float32 = c.fbo32;
+#endif
+
+				RendererGuard rFull(pl_renderer_create(fixture.Log(), g));
+				RendererGuard rReuse(pl_renderer_create(fixture.Log(), g));
+				Assert::IsTrue(rFull.r != nullptr && rReuse.r != nullptr, L"Failed to create renderers");
+
+				CacheGuard cacheGuard;
+				cacheGuard.cache.Arm(1);
+				std::vector<const pl_hook*> firstHooksFull = hooksFull;
+				firstHooksFull.push_back(cacheGuard.cache.Hook());
+				pl_render_params p1Full = params;
+				p1Full.hooks = firstHooksFull.data();
+				p1Full.num_hooks = static_cast<int>(firstHooksFull.size());
+
+				pl_frame_clear(g, &targetFull, black);
+				Assert::IsTrue(pl_render_image(rFull.r, &source, &targetFull, &p1Full),
+					(L"R1 first present failed: " + wname).c_str());
+				Assert::IsNotNull(cacheGuard.cache.Texture(1),
+					(L"R1 cache not captured: " + wname).c_str());
+
+				// Refresh 2 (a): full re-render on rFull.
+				if (c.sigmaDelta)
+					SetHookFloatParam(hooksFull[0], "static_refresh", 1.0f);
+				pl_render_params p2Full = params;
+				p2Full.hooks = hooksFull.empty() ? nullptr : hooksFull.data();
+				p2Full.num_hooks = static_cast<int>(hooksFull.size());
+				pl_frame_clear(g, &targetFull, black);
+				Assert::IsTrue(pl_render_image(rFull.r, &source, &targetFull, &p2Full),
+					(L"R1 full re-render failed: " + wname).c_str());
+
+				// Refresh 1 on rReuse (phase-aligns libplacebo dither and sigma-delta state identically to rFull).
+				pl_render_params p1Reuse = params;
+				p1Reuse.hooks = hooksReuse.empty() ? nullptr : hooksReuse.data();
+				p1Reuse.num_hooks = static_cast<int>(hooksReuse.size());
+				pl_frame_clear(g, &targetReuse, black);
+				Assert::IsTrue(pl_render_image(rReuse.r, &source, &targetReuse, &p1Reuse),
+					(L"R1 phase-aligning render failed: " + wname).c_str());
+
+				// Refresh 2 (b): repeat reuse draw on rReuse from captured PRE_OUTPUT cache.
+				if (c.sigmaDelta)
+					SetHookFloatParam(hooksReuse[0], "static_refresh", 1.0f);
+				const DejudderRendered::Rects rounded = DejudderRendered::Rounded(
+					source.crop, targetReuse.crop,
+					static_cast<float>(c.targetW), static_cast<float>(c.targetH));
+				AdapterGuard adapterGuard;
+				adapterGuard.adapter.Init(g);
+				pl_frame_clear(g, &targetReuse, black);
+				Assert::IsTrue(adapterGuard.adapter.DrawFromCache(
+					rReuse.r, cacheGuard.cache.Texture(1), cacheGuard.cache.Repr(), cacheGuard.cache.Color(),
+					rounded.target, params, hooksReuse, {}, nullptr, targetReuse),
+					(L"R1 reuse draw failed: " + wname).c_str());
+
+				const std::vector<uint8_t> a = DownloadTarget(g, targetFullTex.t);
+				const std::vector<uint8_t> b = DownloadTarget(g, targetReuseTex.t);
+				Assert::AreEqual(a.size(), b.size(), (L"Target byte sizes differ: " + wname).c_str());
+				Assert::IsFalse(a.empty(), (L"Downloaded buffer is empty: " + wname).c_str());
+
+				uint8_t minByte = 255, maxByte = 0;
+				size_t differing = 0;
+				for (size_t i = 0; i < a.size(); ++i)
+				{
+					if (a[i] < minByte) minByte = a[i];
+					if (a[i] > maxByte) maxByte = a[i];
+					if (a[i] != b[i]) ++differing;
+				}
+				Assert::IsTrue(minByte < maxByte,
+					(L"Non-triviality failed (flat/black buffer): " + wname).c_str());
+				Assert::AreEqual(size_t{ 0 }, differing,
+					(L"R1 reuse differs from full re-render: " + wname + L" (" + std::to_wstring(differing) + L" bytes)").c_str());
+
+				// Same-input negative control (Rule 3): draw from a cache captured on a phase-shifted
+				// source frame (phaseOffset = 17) into the exact same pipeline and target -> must differ.
+				TexGuard negSrcY, negSrcUV, negScratchTex;
+				pl_frame negSource = MakeP010Frame(g, srcW, srcH, c.hdrSource, 17, negSrcY, negSrcUV);
+				pl_frame negScratch = MakeTarget(g, c.targetW, c.targetH, lutGuard.lut, negScratchTex);
+				negScratch.crop = targetFull.crop;
+				CacheGuard negCacheGuard;
+				negCacheGuard.cache.Arm(2);
+				const pl_hook* negHookArr[1] = { negCacheGuard.cache.Hook() };
+				pl_render_params pNegCap = params;
+				pNegCap.hooks = negHookArr;
+				pNegCap.num_hooks = 1;
+				RendererGuard rNeg(pl_renderer_create(fixture.Log(), g));
+				Assert::IsNotNull(rNeg.r);
+				pl_frame_clear(g, &negScratch, black);
+				Assert::IsTrue(pl_render_image(rNeg.r, &negSource, &negScratch, &pNegCap),
+					(L"Negative-control cache capture failed: " + wname).c_str());
+				Assert::IsNotNull(negCacheGuard.cache.Texture(2),
+					(L"Negative-control cache not captured: " + wname).c_str());
+
+				pl_frame_clear(g, &targetReuse, black);
+				Assert::IsTrue(adapterGuard.adapter.DrawFromCache(
+					rReuse.r, negCacheGuard.cache.Texture(2), negCacheGuard.cache.Repr(), negCacheGuard.cache.Color(),
+					rounded.target, params, hooksReuse, {}, nullptr, targetReuse),
+					(L"Negative-control reuse draw failed: " + wname).c_str());
+				const std::vector<uint8_t> negBytes = DownloadTarget(g, targetReuseTex.t);
+				Assert::AreEqual(a.size(), negBytes.size());
+				size_t differingNeg = 0;
+				for (size_t i = 0; i < a.size(); ++i)
+					if (a[i] != negBytes[i]) ++differingNeg;
+				Assert::IsTrue(differingNeg > 0,
+					(L"Negative control failed: shifted-cache draw must differ from unshifted render: " + wname).c_str());
+			}
+
+			fixture.CaptureLog(nullptr);
+			TargetLutGpuFixture::AssertCleanLibplaceboLog(log, "RepeatReuseGpuTests");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ReuseRefusesNullCacheTextureCleanly)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ReuseRefusesNullCacheTextureCleanly)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu g = fixture.Gpu();
+
+			TexGuard targetTex;
+			pl_frame target = MakeTarget(g, 64, 64, nullptr, targetTex);
+			const pl_rect2df crop{ 0.0f, 0.0f, 64.0f, 64.0f };
+			const pl_render_params params = pl_render_default_params;
+
+			AdapterGuard adapterGuard;
+			adapterGuard.adapter.Init(g);
+
+			Assert::IsFalse(adapterGuard.adapter.DrawFromCache(
+				fixture.Renderer(), nullptr, pl_color_repr_rgb, pl_color_space_bt709,
+				crop, params, {}, {}, nullptr, target),
+				L"DrawFromCache must refuse nullptr cache texture cleanly");
+
+			Assert::IsFalse(adapterGuard.adapter.DrawFromCache(
+				nullptr, targetTex.t, pl_color_repr_rgb, pl_color_space_bt709,
+				crop, params, {}, {}, nullptr, target),
+				L"DrawFromCache must refuse nullptr renderer cleanly");
+		}
+	};
+}
