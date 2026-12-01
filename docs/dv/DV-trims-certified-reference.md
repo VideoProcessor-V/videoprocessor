@@ -79,9 +79,10 @@ against the Apple TV's certified LLDV picture of the same title, in this order (
 2. `dv_l1_authority` with `peak_detection` as configured (changes highlights; watch a title with bright specular
    highlights - an under-reported L1 max clips them with the switch on).
 3. `dv_l1_cie_y`, then `dv_scene_refresh_reset` (cut behaviour; ingress line shows resets and suppressed resets).
-4. `dv_l8_targets` (+ `dv_l8_gamut_match`) on a CM v4.0 title, `dv_trims_ictcp_hue`, `dv_trims_tone_chroma` (Dolby-style
-   curve only), `dv_ms_weight`, `dv_l3_scene_min` (Dolby-style curve only), `dv_l5_bounds` (LED APL at the start of
-   a letterboxed title), `dv_l11_whitepoint` (appearance on), `dv_resync_relatch` (resync on).
+4. `dv_l8_targets` (+ `dv_l8_gamut_match`) on a CM v4.0 title, `dv_trims_ictcp_hue` (Dolby-style curve only),
+   `dv_trims_tone_chroma` (Dolby-style curve only), `dv_ms_weight`, `dv_l3_scene_min` (Dolby-style curve only),
+   `dv_l5_bounds` (LED APL at the start of a letterboxed title), `dv_l11_whitepoint` (appearance on),
+   `dv_resync_relatch` (resync on).
 
 Capture procedure per switch (about 10 min per switch once the chain is set up; owner present):
 
@@ -113,7 +114,8 @@ Additions from the independent opus review (2026-11-28) - each one is part of th
 - **Random blind order.** Per title, a random A/B order that the owner does not see; "off" is always one of the two.
 - **Profile parity.** Render with the owner's live profile and tier (the VideoProcessor.cfg in use), not the harness
   defaults.
-- **Dependent switches.** dv_l1_authority needs peak_detection on to mean anything; dv_l3_scene_min, dv_ms_weight and
-  dv_trims_tone_chroma need dv_tone_mapping dolby_style; judge dv_l1_cie_y after dv_l1_authority's verdict.
+- **Dependent switches.** `dv_l1_authority` needs `peak_detection` on to mean anything; `dv_l3_scene_min`, `dv_ms_weight`,
+  `dv_trims_ictcp_hue` and `dv_trims_tone_chroma` need `dv_tone_mapping dolby_style` (if `dv_trims_ictcp_hue` is enabled
+  under `dv_tone_mapping libplacebo`, Ctrl+I visibly notes it is inactive); judge `dv_l1_cie_y` after `dv_l1_authority`'s verdict.
 - **Title choice.** For dv_l9_primaries at least one title with saturated P3 colours.
 - **Time.** About 20-30 min per switch for three titles (two GPU renders and a compare per title), not 10.
