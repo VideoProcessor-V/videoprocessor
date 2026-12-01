@@ -112,6 +112,9 @@ namespace KernelInverseTest
 			Assert::IsFalse(KernelInverse::Accept(fit, floor10), L"native: no kernel fits");
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(RealUpscalesAreIdentifiedAndRecovered)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(RealUpscalesAreIdentifiedAndRecovered)
 		{
 			// tools: ffmpeg x265 1080p decodes upscaled 2x by ffmpeg (VP_TEST_KERNELID_DIR, e.g.

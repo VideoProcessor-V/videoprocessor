@@ -3822,6 +3822,7 @@ namespace Tests
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(C8OwnSearchSplitShaderMatchesTheOriginalFile)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(C8OwnSearchSplitShaderMatchesTheOriginalFile)
 		{
@@ -5036,6 +5037,7 @@ namespace Tests
 		// (e.g. "[vprenderer.Default]\nsdr_target_nits: 1000\nsdr_black_nits: 0.005\ntarget_primaries: bt2020").
 		BEGIN_TEST_METHOD_ATTRIBUTE(DvAutotestGpuRendersTunnelCorpusForLldvCompare)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DvAutotestGpuRendersTunnelCorpusForLldvCompare)
 		{
@@ -5322,6 +5324,7 @@ namespace Tests
 		//       [captures=t1,t2,...] settings=<profile lines, "\n" for new lines>   (settings last)
 		BEGIN_TEST_METHOD_ATTRIBUTE(DvSynthGpuRendersJobs)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DvSynthGpuRendersJobs)
 		{
@@ -5481,6 +5484,7 @@ namespace Tests
 		// DvSynthGpuAlignmentAtCutsFullPipeline.
 		BEGIN_TEST_METHOD_ATTRIBUTE(DvSynthGpuAlignmentAtCuts)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DvSynthGpuAlignmentAtCuts)
 		{
@@ -5489,6 +5493,7 @@ namespace Tests
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(DvSynthGpuAlignmentAtCutsFullPipeline)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DvSynthGpuAlignmentAtCutsFullPipeline)
 		{
@@ -5646,6 +5651,7 @@ namespace Tests
 		// black on DM loss and the picture restored; every fallback under "Fallbacks engaged".
 		BEGIN_TEST_METHOD_ATTRIBUTE(DvSynthGpuRobustnessThroughTheRenderer)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DvSynthGpuRobustnessThroughTheRenderer)
 		{
@@ -5731,6 +5737,7 @@ namespace Tests
 		// each route; frames dropped, queue and exit latency, and the presentation timing line.
 		BEGIN_TEST_METHOD_ATTRIBUTE(DvSynthGpuUnpackPerformance4K)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DvSynthGpuUnpackPerformance4K)
 		{
@@ -6181,6 +6188,7 @@ namespace Tests
 		// timeline pictures equal the plain frame; fails only on a missing capture.
 		BEGIN_TEST_METHOD_ATTRIBUTE(NearBlackTimelineVsPlainProbe)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(NearBlackTimelineVsPlainProbe)
 		{
@@ -6281,6 +6289,7 @@ namespace Tests
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(ComputeOnceRealClipAcceptance)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(ComputeOnceRealClipAcceptance)
 		{
@@ -6378,6 +6387,7 @@ namespace Tests
 		// ComputeOnceRealClipAcceptance so allow-listing the pre-existing B4 hidden-U3 defect never masks Leg 0 (shipping-default) or Leg 2.
 		BEGIN_TEST_METHOD_ATTRIBUTE(ComputeOnceRealClipAcceptance_LaneOnDefaultChain)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(ComputeOnceRealClipAcceptance_LaneOnDefaultChain)
 		{
@@ -6425,6 +6435,7 @@ namespace Tests
 		// Emits `== ldet-replay ...` rows for tools/check_ldet_replay.py.
 		BEGIN_TEST_METHOD_ATTRIBUTE(LDETRealClipReplaySuite)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(LDETRealClipReplaySuite)
 		{
@@ -6701,6 +6712,7 @@ namespace Tests
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(EntranceOnceRealClipAcceptance)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(EntranceOnceRealClipAcceptance)
 		{
@@ -7151,6 +7163,10 @@ namespace Tests
 		// automatic crop on the scope screen and the classic subtitles, queue target 5: the key
 		// absent (automatic: 4 frames) against an explicit 0. Reports lookahead_avg_ms /
 		// lookahead_max_ms from the renderer's pre-render timing lines; asserts only that both ran.
+		BEGIN_TEST_METHOD_ATTRIBUTE(H3LookaheadCostCropSubtitle4K)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(H3LookaheadCostCropSubtitle4K)
 		{
 			const HarnessScope harnessScope;
@@ -7206,6 +7222,10 @@ namespace Tests
 		// (interpolation off, the owner's set-up), gaps early (frames 90 and 150-151 at 5/6 of the
 		// display rate: the gate's old positions, 1.8 s and 3.1 s) and late (5.0 s and 6.5 s), each
 		// twice. Reports the gap pairs made of the two gaps; asserts that the late gaps are repaired.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GateVerifyGapFillEarlyAndSteady)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GateVerifyGapFillEarlyAndSteady)
 		{
 			const HarnessScope harnessScope;
@@ -7257,6 +7277,10 @@ namespace Tests
 		// times after start: the picture's extent on the screen, the source frame captured and the
 		// crop's first application. A layout other than the settled one before the crop arrives is
 		// what a viewer sees at start-up.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GateVerifyCropLayoutAtStartUp)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GateVerifyCropLayoutAtStartUp)
 		{
 			const HarnessScope harnessScope;

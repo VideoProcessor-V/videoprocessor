@@ -438,6 +438,9 @@ namespace VideoProcessorTest
 
         // Pruning 2026-10-17: older shipped configurations (VP_TEST_OLD_CONFIGS = a folder of
         // .cfg files, e.g. VideoProcessor.cfg from earlier releases) still load. Skipped when unset.
+        BEGIN_TEST_METHOD_ATTRIBUTE(OlderShippedConfigurationsLoad)
+            TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+        END_TEST_METHOD_ATTRIBUTE()
         TEST_METHOD(OlderShippedConfigurationsLoad)
         {
             char folder[MAX_PATH] = {};

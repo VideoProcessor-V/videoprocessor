@@ -917,6 +917,9 @@ namespace VideoProcessorTest
 		// only the rows the signature samples are read. Real grain must never
 		// hash equal between film frames, the lock comes within FramesToLock +
 		// one cycle and holds, and only exact repeats are dropped.
+		BEGIN_TEST_METHOD_ATTRIBUTE(RealFootageTelecined)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(RealFootageTelecined)
 		{
 			const std::string folder = EnvValue("VP_TEST_REAL_FOOTAGE");

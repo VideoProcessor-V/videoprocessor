@@ -642,6 +642,9 @@ namespace VideoProcessorTest
 		// genuine frame reads native; every uncoded upscale reads its ratio
 		// within 0.01; coded upscales read their ratio or native. CSV in
 		// VP_TEST_CORPUS_DIR when set.
+		BEGIN_TEST_METHOD_ATTRIBUTE(RealFootageReadings)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(RealFootageReadings)
 		{
 			const std::string folder = EnvValue("VP_TEST_REAL_FOOTAGE");
@@ -825,6 +828,9 @@ namespace VideoProcessorTest
 		// upscaled by the player, and a 1080 master upscaled then coded at 4K - and decodes
 		// P/B frames to raw 10-bit 4:2:0. Gate: no native frame reads lower; an upscale
 		// reads its height or native, never a wrong height. The share read is reported.
+		BEGIN_TEST_METHOD_ATTRIBUTE(RealCodecReadings)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(RealCodecReadings)
 		{
 			const std::string folder = EnvValue("VP_TEST_CODEC_CORPUS");

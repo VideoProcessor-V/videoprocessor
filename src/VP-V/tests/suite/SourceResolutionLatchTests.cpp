@@ -1193,6 +1193,9 @@ namespace VideoProcessorTest
 
 		// Native 4K on both axes (SVT clips): clean, heavy grain, low bitrate (coded at 4K), defocused
 		// (fog / sky: almost no detail), dark - never engages, never declares, on any axis.
+		BEGIN_TEST_METHOD_ATTRIBUTE(NativeFourKNeverEngages)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(NativeFourKNeverEngages)
 		{
 			using namespace SrcLatch;
@@ -1240,6 +1243,9 @@ namespace VideoProcessorTest
 		// The UVG clips are 4K wide but soft vertically (scaled vertically at capture): the uniform
 		// re-base must never engage; the per-axis trackers' reading is logged (a vertical re-base of a
 		// vertically upscaled picture is faithful by the owner's per-axis rule).
+		BEGIN_TEST_METHOD_ATTRIBUTE(UvgFourKUniformNeverEngages)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(UvgFourKUniformNeverEngages)
 		{
 			using namespace SrcLatch;
@@ -1272,6 +1278,10 @@ namespace VideoProcessorTest
 		// True upscales from 1080 / 1440 / 720 with several kernels, coding and grain at the source
 		// size: engages, only at a cut, within a measured time of the first eligible cut; the class
 		// is right; the kernel is identified at 2:1.
+		BEGIN_TEST_METHOD_ATTRIBUTE(UpscalesEngageAtACutWithTheirClassAndKernel)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Slow")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(UpscalesEngageAtACutWithTheirClassAndKernel)
 		{
 			using namespace SrcLatch;
@@ -1335,6 +1345,9 @@ namespace VideoProcessorTest
 		// Efficiency 2026-10-24: the kernel fit at a 2:1 reading runs with the monitor's lock
 		// released - a Read() from another thread (the render thread's AutoFactor / overlay)
 		// returns while a fit is pending. The decisions are the ones the test above checks.
+		BEGIN_TEST_METHOD_ATTRIBUTE(KernelFitDoesNotHoldTheReadLock)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(KernelFitDoesNotHoldTheReadLock)
 		{
 			using namespace SrcLatch;
@@ -1367,6 +1380,9 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0, blocked.load());
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(CutFromNativeToUpscaleAndBack)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(CutFromNativeToUpscaleAndBack)
 		{
 			using namespace SrcLatch;
@@ -1409,6 +1425,9 @@ namespace VideoProcessorTest
 
 		// Fades through black between upscaled shots, then a long dark scene: engagement on the black
 		// (or a cut), never in the dark scene's middle; no flapping.
+		BEGIN_TEST_METHOD_ATTRIBUTE(FadeThroughBlackAndLongDarkScene)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(FadeThroughBlackAndLongDarkScene)
 		{
 			using namespace SrcLatch;
@@ -1463,6 +1482,9 @@ namespace VideoProcessorTest
 		// After an engaged upscale, a cut to a defocused native 4K shot (fog, very little detail
 		// above 1080) and then to sharp native: the unlatch on the soft shot (if any) is measured; the
 		// sharp shot unlatches at once.
+		BEGIN_TEST_METHOD_ATTRIBUTE(SoftNativeShotAfterAnEngagedUpscale)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(SoftNativeShotAfterAnEngagedUpscale)
 		{
 			using namespace SrcLatch;
@@ -1497,6 +1519,10 @@ namespace VideoProcessorTest
 		// Mixed screens over an engaged 1080 upscale: a native menu (unlatch at once, no re-base
 		// while it shows), subtitles (stay engaged), a transport bar, credits; then picture-in-picture
 		// from cold (native PiP over upscaled video; upscaled PiP over native video): never engaged.
+		BEGIN_TEST_METHOD_ATTRIBUTE(MixedScreenGuardOverAnEngagedUpscale)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Slow")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(MixedScreenGuardOverAnEngagedUpscale)
 		{
 			using namespace SrcLatch;
@@ -1587,6 +1613,9 @@ namespace VideoProcessorTest
 
 		// A native menu over an engaged upscale, then the film again: how long until the re-base
 		// resumes (the tracker's 120 s window holds the menu's native frames).
+		BEGIN_TEST_METHOD_ATTRIBUTE(MixedScreenResumeTime)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(MixedScreenResumeTime)
 		{
 			using namespace SrcLatch;
@@ -1628,6 +1657,9 @@ namespace VideoProcessorTest
 
 		// Letterbox (bars in the stream, upscaled with it), a mid-shot change from full frame to
 		// letterbox, and a 4:3 picture whose bars the player adds at 4K (sharp edges).
+		BEGIN_TEST_METHOD_ATTRIBUTE(LetterboxAndPillarbox)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(LetterboxAndPillarbox)
 		{
 			using namespace SrcLatch;
@@ -1698,6 +1730,9 @@ namespace VideoProcessorTest
 		// unlatched within N frames; then back to 1080 mid-shot: the rendition-change rule (F12)
 		// declares from time alone and the re-base waits for the next cut. At 24, 50 and 60 fps: the
 		// times agree (time-based, not frame-based).
+		BEGIN_TEST_METHOD_ATTRIBUTE(LadderSwitchMidShotAt24_50_60)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(LadderSwitchMidShotAt24_50_60)
 		{
 			using namespace SrcLatch;
@@ -1757,6 +1792,9 @@ namespace VideoProcessorTest
 
 		// The class changes at a cut: 1080 -> 1440 (raised at once: detail above the re-based height)
 		// and 1080 -> 720 (stays at 1080 - the safe direction - while the 1080 frames are in the window).
+		BEGIN_TEST_METHOD_ATTRIBUTE(ClassChangeAtACut)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(ClassChangeAtACut)
 		{
 			using namespace SrcLatch;
@@ -1795,6 +1833,9 @@ namespace VideoProcessorTest
 
 		// A still: exact repeats (a paused player) and a still with per-frame dither (a capture of a
 		// paused screen): never engages from cold; once engaged, a pause neither unlatches nor flaps.
+		BEGIN_TEST_METHOD_ATTRIBUTE(StaticStill)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(StaticStill)
 		{
 			using namespace SrcLatch;
@@ -1832,6 +1873,9 @@ namespace VideoProcessorTest
 		// Noise and jitter: frame-clock jitter, 15% of the tile copies lost, per-frame dither (coding
 		// jitter): an upscale still engages once with no flapping; native 4K under the same conditions
 		// never engages; a clock gap over 2 s is a discontinuity (native at once).
+		BEGIN_TEST_METHOD_ATTRIBUTE(NoiseAndJitterInTheReadings)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(NoiseAndJitterInTheReadings)
 		{
 			using namespace SrcLatch;
@@ -1883,6 +1927,9 @@ namespace VideoProcessorTest
 
 		// The look-ahead: with frames queued ahead, the re-base switches exactly on the cut frame,
 		// verified against the next shot; a native next shot cancels it.
+		BEGIN_TEST_METHOD_ATTRIBUTE(LookAheadEngagesOnTheCutFrame)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(LookAheadEngagesOnTheCutFrame)
 		{
 			using namespace SrcLatch;
@@ -1924,6 +1971,9 @@ namespace VideoProcessorTest
 		// Real-codec decodes (coded\: x264 / x265 / AV1 film-grain synthesis at 4K; 1080 streams coded
 		// and upscaled by ffmpeg bicubic / lanczos): native never engages (grain-heavy and low bitrate
 		// included); the 1080 streams engage at 0.5.
+		BEGIN_TEST_METHOD_ATTRIBUTE(RealCodecStreams)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(RealCodecStreams)
 		{
 			using namespace SrcLatch;
@@ -2115,6 +2165,9 @@ namespace VideoProcessorTest
 
 		// A long take (no cut, black, pan or dark moment): confirmed by time alone (10 s), then a
 		// crossfade after source_resolution_engage_max_wait_s; the same times at 24, 50 and 60 fps.
+		BEGIN_TEST_METHOD_ATTRIBUTE(LongTakeCrossfadesAfterTheWait)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(LongTakeCrossfadesAfterTheWait)
 		{
 			using namespace SrcLatch;
@@ -2152,6 +2205,9 @@ namespace VideoProcessorTest
 		}
 
 		// A fast pan in a long take (the motion hint): the switch happens during it, at once.
+		BEGIN_TEST_METHOD_ATTRIBUTE(FastPanSwitchesInALongTake)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(FastPanSwitchesInALongTake)
 		{
 			using namespace SrcLatch;
@@ -2181,6 +2237,9 @@ namespace VideoProcessorTest
 
 		// Fades and flashes inside shots (a uniform brightness change, no cut) are not cuts; the
 		// engagement waits for a real cut.
+		BEGIN_TEST_METHOD_ATTRIBUTE(FadesAndFlashesAreNotCuts)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(FadesAndFlashesAreNotCuts)
 		{
 			using namespace SrcLatch;
@@ -2217,6 +2276,9 @@ namespace VideoProcessorTest
 
 		// After an engaged upscale, cuts to dark native 4K and to UVG (vertically soft) native 4K: the
 		// level-aware native test must not slow their unlatch (real detail first).
+		BEGIN_TEST_METHOD_ATTRIBUTE(DarkAndSoftNativeUnlatchQuickly)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DarkAndSoftNativeUnlatchQuickly)
 		{
 			using namespace SrcLatch;
@@ -2264,6 +2326,9 @@ namespace VideoProcessorTest
 
 		// A 1080 source (made from the 4K clips): the tile is a fraction of the height (128 px), the
 		// dense grid covers it; native 1080 never engages; a 720 upscale engages at its class at a cut.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Source1080UsesHeightRelativeTiles)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Source1080UsesHeightRelativeTiles)
 		{
 			using namespace SrcLatch;
@@ -2328,6 +2393,9 @@ namespace VideoProcessorTest
 
 		// The level-aware native test and the shape-aware cut test on single frames: the readings
 		// behind their settings (logged), with the margins asserted.
+		BEGIN_TEST_METHOD_ATTRIBUTE(LatchFixesCalibration)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(LatchFixesCalibration)
 		{
 			using namespace SrcLatch;
@@ -2477,6 +2545,9 @@ namespace VideoProcessorTest
 		// shape test) and off (the old tile-mean jump). Each step is written to <file>.cuts.csv
 		// (step, decorrelation, share, jump, cut with fixes, cut without) for comparison with the
 		// film's real cuts (ffmpeg scene detection on the full-rate film, scored outside the test).
+		BEGIN_TEST_METHOD_ATTRIBUTE(RealFilmCutDecisions)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(RealFilmCutDecisions)
 		{
 			using namespace SrcLatch;

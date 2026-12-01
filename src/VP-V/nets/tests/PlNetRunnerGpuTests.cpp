@@ -423,6 +423,10 @@ namespace NetRunnerTestsNs
 			Log("ran " + std::to_string(ran) + " cases on the GPU");
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(PostKernelHookEntryRunsD)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(PostKernelHookEntryRunsD)
 		{
 			RefCase c;
@@ -593,6 +597,10 @@ namespace NetRunnerTestsNs
 
 		// Timing: exported passes vs fused (direct / Winograd, fp32 / fp16) for D at the projector
 		// size (2160 source -> 2560x1600). Hardware GPU only (VP_TEST_GPU=hardware), short.
+		BEGIN_TEST_METHOD_ATTRIBUTE(FusedTimingVsExportedPasses)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(FusedTimingVsExportedPasses)
 		{
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
