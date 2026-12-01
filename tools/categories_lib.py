@@ -26,6 +26,10 @@ CLASS_RE = re.compile(r'\bTEST_CLASS\s*\(\s*(\w+)\s*\)')
 METHOD_RE = re.compile(r'\bTEST_METHOD\s*\(\s*(\w+)\s*\)')
 BEGIN_RE = re.compile(r'\bBEGIN_TEST_METHOD_ATTRIBUTE\s*\(\s*(\w+)\s*\)')
 CAT_RE = re.compile(r'TEST_METHOD_ATTRIBUTE\s*\(\s*L"Category"\s*,\s*L"(\w+)"\s*\)')
+REQUIRE_KIND_RE = re.compile(
+    r'\bRequireOrSkip\s*\(\s*(?:[\w:]+::)?Kind::(Footage|Corpus|Bench)\b'
+)
+HELPER_DEF_RE = re.compile(r'\b([A-Za-z_]\w*)\s*\([^;{}]*\)\s*(?:(?:const|noexcept|override|final)\s*)*\{')
 
 # Bill's own tests that a later Bill (upstream) commit made stale, with Bill's code unchanged in
 # VP-V on both pathways: kept out of the CPU run (like every excluded category, they stay in the
@@ -182,9 +186,48 @@ def strip_defines(text):
         plist = [p.strip() for p in params[1:-1].split(',')]
         tm = METHOD_RE.search(body)
         if tm and tm.group(1) in plist:
-            cat = CAT_RE.search(body)
-            wrappers[name] = (plist.index(tm.group(1)), cat.group(1) if cat else None, bool(GPU_PATTERNS.search(body)))
+            cats = CAT_RE.findall(body)
+            blank_body = blank_comments_and_strings(body)
+            req = sorted(set(REQUIRE_KIND_RE.findall(blank_body)))
+            wrappers[name] = (
+                plist.index(tm.group(1)),
+                cats[0] if cats else None,
+                bool(GPU_PATTERNS.search(body)),
+                cats,
+                req,
+                blank_body,
+            )
     return ''.join(out), wrappers
+
+
+def _brace_block_end(code, open_brace):
+    """Index just past the matching '}' for code[open_brace] == '{', or len(code)."""
+    depth = 0
+    for i in range(open_brace, len(code)):
+        ch = code[i]
+        if ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return len(code)
+
+
+def _helper_require_kinds(code):
+    """Map file-local helper function names (non-TEST_METHOD) to RequireOrSkip(Footage|Corpus|Bench) kinds."""
+    skip_names = {'TEST_CLASS', 'TEST_METHOD', 'if', 'for', 'while', 'switch', 'catch'}
+    helpers = {}
+    for m in HELPER_DEF_RE.finditer(code):
+        fname = m.group(1)
+        if fname in skip_names:
+            continue
+        brace = m.end() - 1
+        end = _brace_block_end(code, brace)
+        kinds = set(REQUIRE_KIND_RE.findall(code[brace:end]))
+        if kinds:
+            helpers.setdefault(fname, set()).update(kinds)
+    return helpers
 
 
 def scan_text(text, path='<text>'):
@@ -207,6 +250,7 @@ def scan_text(text, path='<text>'):
     cls = None
     cls_gpu = False
     attrs = {}
+    helper_kinds = _helper_require_kinds(code)
     out = []
     for i, (pos, kind, name, spec) in enumerate(events):
         end = events[i + 1][0] if i + 1 < len(events) else len(text)
@@ -221,17 +265,35 @@ def scan_text(text, path='<text>'):
                     break
             cls_gpu = name_says_gpu(cls) or bool(GPU_PATTERNS.search(text[pos:pre_end]))
         elif kind == 'begin':
-            cat = CAT_RE.search(text, pos, end)
-            if cat:
-                attrs[name] = cat.group(1)
+            cats = CAT_RE.findall(text, pos, end)
+            if cats:
+                attrs[name] = cats
         else:
             if PLACEHOLDER_RE.match(name):
                 raise ScanError(f'{path}: test method name {name!r} is an ALL-CAPS placeholder (a macro parameter?): '
                                 'a Name~ clause on it would match every test whose name contains it, in any case')
             body = text[pos:end]
-            category = spec[1] if spec is not None and spec[1] else attrs.get(name)
+            # Bound method body to its matching '}' when present so trailing helpers do not bleed in;
+            # wrapper-macro invocations scan their blanked #define body instead of the call site.
+            if spec is not None:
+                body_code = spec[5]
+            else:
+                brace = code.find('{', pos, end)
+                body_code = code[pos:_brace_block_end(code, brace)] if brace >= 0 else code[pos:end]
+            categories = list(spec[3]) if (spec is not None and spec[3]) else list(attrs.get(name, []))
+            category = categories[0] if categories else None
             gpu = cls_gpu or bool(GPU_PATTERNS.search(body)) or name_says_gpu(name) or bool(spec is not None and spec[2])
-            out.append({'cls': cls, 'method': name, 'category': category, 'gpu': gpu, 'pos': pos})
+            req_kinds = set(REQUIRE_KIND_RE.findall(body_code))
+            if spec is not None:
+                req_kinds.update(spec[4])
+            for hname, hkinds in helper_kinds.items():
+                if re.search(r'\b' + re.escape(hname) + r'\s*\(', body_code):
+                    req_kinds.update(hkinds)
+            out.append({
+                'cls': cls, 'method': name, 'category': category,
+                'categories': categories, 'gpu': gpu,
+                'require_kinds': sorted(req_kinds), 'pos': pos,
+            })
     return out
 
 

@@ -33,14 +33,22 @@ def main():
                     used.add(i)
             best = lib.best_entry(manifest['entries'], cls, method)   # the most specific entry wins, not the first (TQ-RG-C4)
             mapped = best['category'] if best else None
-            if t['category'] and t['category'] not in lib.KNOWN_CATEGORIES:
-                problems.append(f'{rel}: {cls}::{method} has an unknown Category attribute {t["category"]}')
+            cats = t.get('categories') or ([t['category']] if t['category'] else [])
+            for c in cats:
+                if c not in lib.KNOWN_CATEGORIES:
+                    problems.append(f'{rel}: {cls}::{method} has an unknown Category attribute {c}')
             if t['gpu']:
                 gpu += 1
-                if not t['category'] and not mapped:
+                if not cats and not mapped:
                     problems.append(f'{rel}: {cls}::{method} uses the GPU and has no category (attribute or manifest entry)')
-            if t['category'] and mapped and t['category'] != mapped:
-                problems.append(f'{rel}: {cls}::{method} attribute {t["category"]} disagrees with the manifest ({mapped})')
+            if cats and mapped and mapped not in cats:
+                problems.append(f'{rel}: {cls}::{method} attribute {cats} disagrees with the manifest ({mapped})')
+            for rk in t.get('require_kinds', ()):
+                if rk not in cats:
+                    problems.append(
+                        f'{rel}: {cls}::{method} calls RequireOrSkip(Kind::{rk}) without '
+                        f'TEST_METHOD_ATTRIBUTE(L"Category", L"{rk}")'
+                    )
     for i, e in enumerate(manifest['entries']):
         if e['category'] not in lib.KNOWN_CATEGORIES:
             problems.append(f'manifest entry {e["value"]}: unknown category {e["category"]}')

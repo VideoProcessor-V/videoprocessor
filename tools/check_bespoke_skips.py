@@ -42,6 +42,7 @@ CALL_RE = re.compile(r"\bLogger::WriteMessage\s*\(")
 SKIP_WORDS = re.compile(r"\bskip(?:s|ped|ping)?\b|not run\b|nothing run\b|cannot run\b", re.I)
 MARKER = re.compile(r"SKIP-[A-Z]")
 BAIL_RE = re.compile(r"\s*(?:return|continue)\s*;")
+FORK_SKIP_RE = re.compile(r"\bVP_FORK_ONLY_[A-Z0-9_]+_OR_RETURN\s*\(")
 
 
 def _call_end(code, open_paren):
@@ -79,6 +80,16 @@ def scan_text(rel, text):
                 owner = t
         key = "%s::%s::%s" % (rel, owner["cls"], owner["method"]) if owner else "%s::<file>" % rel
         hits.append({"file": key, "line": text.count("\n", 0, m.start()) + 1, "text": " ".join(message.split())[:140]})
+    if not rel.startswith("src/VideoProcessor-BetaTests/"):
+        for m in FORK_SKIP_RE.finditer(code):
+            end = _call_end(code, m.end() - 1)
+            snippet = text[m.start():end] if end is not None else text[m.start():m.end()]
+            owner = None
+            for t in tests:
+                if t["pos"] <= m.start():
+                    owner = t
+            key = "%s::%s::%s" % (rel, owner["cls"], owner["method"]) if owner else "%s::<file>" % rel
+            hits.append({"file": key, "line": text.count("\n", 0, m.start()) + 1, "text": " ".join(snippet.split())[:140]})
     return hits
 
 
@@ -92,15 +103,20 @@ def scan(root):
 
 
 SELFTEST_BAD = 'TEST_CLASS(C)\n{\n\tTEST_METHOD(Skips)\n\t{\n\t\tif (!x) { Logger::WriteMessage("clip missing: skipped\\n"); return; }\n\t}\n};\n'
+SELFTEST_FORK_BAD = 'TEST_CLASS(C)\n{\n\tTEST_METHOD(ForkSkip)\n\t{\n\t\tVP_FORK_ONLY_PL0004_OR_RETURN(L"C::ForkSkip");\n\t}\n};\n'
 SELFTEST_GOOD = ('TEST_CLASS(C)\n{\n\tTEST_METHOD(Marked)\n\t{\n\t\tif (!x) { Logger::WriteMessage("SKIP-NO-FOOTAGE Marked: skipped\\n"); return; }\n\t}\n'
                  '\tTEST_METHOD(Reports)\n\t{\n\t\tLogger::WriteMessage("3 reels run, 1 skipped");\n\t\tAssert::IsTrue(ok);\n\t}\n'
-                 '\t// Logger::WriteMessage("commented skipped"); return;\n};\n')
+                 '\t// Logger::WriteMessage("commented skipped"); return;\n'
+                 '\t// VP_FORK_ONLY_PL0004_OR_RETURN(L"C::Commented");\n};\n')
 
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if "--selftest" in argv:
+        fork_hits = scan_text("src/VP-V/a.cpp", SELFTEST_FORK_BAD)
         ok = (len(scan_text("a.cpp", SELFTEST_BAD)) == 1 and scan_text("a.cpp", SELFTEST_BAD)[0]["file"] == "a.cpp::C::Skips"
+              and len(fork_hits) == 1 and fork_hits[0]["file"] == "src/VP-V/a.cpp::C::ForkSkip"
+              and not scan_text("src/VideoProcessor-BetaTests/a.cpp", SELFTEST_FORK_BAD)
               and not scan_text("a.cpp", SELFTEST_GOOD))
         return C.selftest_ok("bespoke-skips", ok)
     return C.run_ratchet("TQ-X3 bespoke-skips", scan, argv, BASELINE,

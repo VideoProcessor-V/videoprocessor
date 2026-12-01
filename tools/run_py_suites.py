@@ -9,12 +9,13 @@ Usage: python -I tools/run_py_suites.py [--root P] [--only DIR[,DIR]] [--no-skip
 
 A directory FAILS when its run exits non-zero, runs 0 tests, times out, or prints no "Ran N tests" line. With
 --no-skips a skipped test also fails it (the lane runner passes it: a skipped test proved nothing, rule 11(d)). The
-exit code is 0 only when every directory passes, 1 on any failure, 2 on a usage error. The lane has no by-name
-exclusion list: a file that is not a suite is renamed out of test_* (tools/test_py_suite_guard.py fails any
-test_*.py that does not import cleanly or defines no TestCase).
+exit code is 0 only when every directory passes, 1 on any failure, 2 on a usage error. Only the fixed set of 9
+Bill-owned CLI scripts restored at top-level tools/ (BILL_CLI_SCRIPTS) is excluded so Bill files remain byte-identical;
+any other test_*.py that does not import cleanly or defines 0 TestCases fails closed (tools/test_py_suite_guard.py
+enforces the same rule).
 
-Run it after the x64 Release build: tools/test_libplacebo_variants.py loads the packaged renderers and FAILS (never
-skips) when the build is missing. VP_BUILD_ROOT overrides the build folder.
+Run it after the x64 Release build: tools/test_vpv_libplacebo_variants.py loads the packaged renderers via Bill's
+tools/test_libplacebo_variants.py and FAILS (never skips) when the build is missing. VP_BUILD_ROOT overrides the build folder.
 """
 import argparse
 import json
@@ -29,6 +30,55 @@ ROOT = os.path.dirname(TOOLS)
 RAN_RE = re.compile(r"^Ran (\d+) tests? in ([\d.]+)s", re.M)
 SKIPPED_RE = re.compile(r"skipped=(\d+)")
 SKIP_DIRS = {"__pycache__", "testclips", "td-cli", "3rdparty"}
+# Fixed set of Bill-owned (a591ad3b5) CLI scripts restored under top-level tools/ by c5230b534.
+# They are standalone CLI runners (0 unittest.TestCase classes; top-level argparse/cv2) and must
+# never be renamed or edited under the Bill-file rule. Only excluded in top-level "tools"; any
+# new or broken VP-V test_*.py fails closed.
+BILL_CLI_SCRIPTS = frozenset({
+    "test_libplacebo_variants.py",
+    "test_subtitle_bbox_corpus.py",
+    "test_subtitle_gap_diagnostics.py",
+    "test_subtitle_large_font.py",
+    "test_subtitle_near_bar_recording.py",
+    "test_subtitle_recorded_output.py",
+    "test_subtitle_recording.py",
+    "test_subtitle_rendered_loops.py",
+    "test_subtitle_worker_recording.py",
+})
+
+_LOAD_MODULES_CODE = (
+    "import sys, unittest\n"
+    "d = sys.argv[1]\n"
+    "mods = sys.argv[2:]\n"
+    "sys.path.insert(0, d)\n"
+    "loader = unittest.TestLoader()\n"
+    "suite = unittest.TestSuite()\n"
+    "empty = []\n"
+    "for m in mods:\n"
+    "    s = loader.loadTestsFromName(m)\n"
+    "    if s.countTestCases() == 0:\n"
+    "        empty.append(m)\n"
+    "    suite.addTests(s)\n"
+    "if empty:\n"
+    "    sys.stderr.write('EMPTY SUITE (0 TestCases): ' + ', '.join(empty) + '\\n')\n"
+    "    sys.exit(1)\n"
+    "res = unittest.TextTestRunner(verbosity=1).run(suite)\n"
+    "sys.exit(0 if res.wasSuccessful() else 1)\n"
+)
+
+
+def suite_files(root, rel):
+    """Sorted test_*.py filenames directly inside <root>/<rel>, excluding BILL_CLI_SCRIPTS at tools/."""
+    full = os.path.join(root, rel)
+    if not os.path.isdir(full):
+        return []
+    excluded = BILL_CLI_SCRIPTS if rel == "tools" else frozenset()
+    return sorted(
+        f for f in os.listdir(full)
+        if f.startswith("test_") and f.endswith(".py")
+        and f not in excluded
+        and os.path.isfile(os.path.join(full, f))
+    )
 
 
 def suite_dirs(root=ROOT):
@@ -36,8 +86,9 @@ def suite_dirs(root=ROOT):
     found = []
     for base, dirs, files in os.walk(os.path.join(root, "tools")):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-        if any(f.startswith("test_") and f.endswith(".py") for f in files):
-            found.append(os.path.relpath(base, root).replace("\\", "/"))
+        rel = os.path.relpath(base, root).replace("\\", "/")
+        if suite_files(root, rel):
+            found.append(rel)
     return sorted(found)
 
 
@@ -52,7 +103,13 @@ def parse_run(text):
 
 def run_dir(root, rel, no_skips=False, timeout=900):
     """Run one directory; returns {dir, status, tests, skipped, rc, note, tail}."""
-    cmd = [sys.executable, "-I", "-m", "unittest", "discover", "-s", os.path.join(root, rel), "-p", "test_*.py"]
+    files = suite_files(root, rel)
+    if not files:
+        return {"dir": rel, "status": "FAIL", "tests": 0, "skipped": 0, "rc": 1,
+                "note": "0 runnable test_*.py files", "tail": []}
+    dir_path = os.path.join(root, rel)
+    mods = [os.path.splitext(f)[0] for f in files]
+    cmd = [sys.executable, "-I", "-c", _LOAD_MODULES_CODE, dir_path] + mods
     t0 = time.time()
     try:
         done = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=timeout)
@@ -61,7 +118,7 @@ def run_dir(root, rel, no_skips=False, timeout=900):
     text = (done.stdout or "") + (done.stderr or "")
     tests, skipped, _secs = parse_run(text)
     status, note = "PASS", "%.0f s" % (time.time() - t0)
-    if tests == 0 or "NO TESTS RAN" in text:
+    if tests == 0 or "NO TESTS RAN" in text or "EMPTY SUITE (0 TestCases):" in text:
         status, note = "FAIL", "0 tests ran"
     elif done.returncode != 0:
         status, note = "FAIL", "rc %d" % done.returncode
@@ -108,7 +165,34 @@ def main(argv=None):
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args(argv)
     if a.selftest:
+        import shutil
+        import tempfile
         ok = parse_run("Ran 3 tests in 0.5s\n\nOK (skipped=1)") == (3, 1, 0.5) and parse_run("no summary")[0] is None
+        tmp = tempfile.mkdtemp()
+        try:
+            tdir = os.path.join(tmp, "tools")
+            os.makedirs(tdir)
+            # 1. Bill CLI script crashing on import must be skipped cleanly at tools/
+            with open(os.path.join(tdir, "test_subtitle_recording.py"), "w", encoding="utf-8") as fh:
+                fh.write("import sys; sys.exit(2)\n")
+            # 2. Genuine VP-V unittest suite must run and pass
+            with open(os.path.join(tdir, "test_vpv_sample.py"), "w", encoding="utf-8") as fh:
+                fh.write("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): self.assertEqual(1, 1)\n")
+            r_ok = run_dir(tmp, "tools")
+            ok = ok and r_ok["status"] == "PASS" and r_ok["tests"] == 1
+            # 3. Negative control: an unlisted crashing VP-V test_*.py MUST fail closed
+            with open(os.path.join(tdir, "test_unlisted_crash.py"), "w", encoding="utf-8") as fh:
+                fh.write("import sys; sys.exit(2)\n")
+            r_bad = run_dir(tmp, "tools")
+            ok = ok and r_bad["status"] == "FAIL"
+            os.remove(os.path.join(tdir, "test_unlisted_crash.py"))
+            # 4. Negative control: an empty VP-V test_*.py (0 TestCases) MUST fail closed
+            with open(os.path.join(tdir, "test_empty_vpv.py"), "w", encoding="utf-8") as fh:
+                fh.write("import unittest\nclass Empty(unittest.TestCase):\n    pass\n")
+            r_empty = run_dir(tmp, "tools")
+            ok = ok and r_empty["status"] == "FAIL"
+        finally:
+            shutil.rmtree(tmp, True)
         print("selftest run_py_suites %s" % ("ok" if ok else "FAIL"))
         return 0 if ok else 2
     if a.list:

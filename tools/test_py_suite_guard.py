@@ -1,44 +1,64 @@
 # Copyright(C) 2026 VP-V contributors
 # SPDX-License-Identifier: GPL-3.0-only
-"""TQ-RG-P2 guard (PY lane): every tools/**/test_*.py must import without SystemExit (or any exception) and define at
-least one unittest.TestCase. A manual script or a library named test_* (argparse at import, 0 tests) crashes or empties
-`unittest discover`; rename it out of test_* (eval_*, *_lib) instead of excluding it by name in the runner."""
+"""TQ-RG-P2 guard (PY lane): every VP-V tools/**/test_*.py must import without SystemExit (or any exception) and define at
+least one unittest.TestCase. Only the exact 9 Bill-owned CLI scripts restored at top-level tools/ (run_py_suites.BILL_CLI_SCRIPTS)
+are skipped; any other manual script or library named test_* fails closed."""
 import importlib.util
 import os
+import sys
 import tempfile
 import unittest
 
 _dir = os.path.dirname(os.path.abspath(__file__))
 SKIP_DIRS = {"__pycache__", "testclips", "td-cli", "3rdparty"}
 
+_rps_spec = importlib.util.spec_from_file_location("run_py_suites", os.path.join(_dir, "run_py_suites.py"))
+_rps = importlib.util.module_from_spec(_rps_spec)
+_rps_spec.loader.exec_module(_rps)
+BILL_CLI_SCRIPTS = _rps.BILL_CLI_SCRIPTS
+
 
 def suite_files(root=_dir):
     out = []
+    top = os.path.abspath(root)
     for base, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-        out.extend(os.path.join(base, f) for f in sorted(files) if f.startswith("test_") and f.endswith(".py"))
+        excluded = BILL_CLI_SCRIPTS if os.path.abspath(base) == top else frozenset()
+        out.extend(
+            os.path.join(base, f)
+            for f in sorted(files)
+            if f.startswith("test_") and f.endswith(".py") and f not in excluded
+        )
     return out
 
 
 def problem(path, index=0):
     """Why this test_*.py is not a suite (None when it imports cleanly and defines a TestCase)."""
-    spec = importlib.util.spec_from_file_location("guarded_suite_%d" % index, path)
-    module = importlib.util.module_from_spec(spec)
+    parent = os.path.dirname(os.path.abspath(path))
+    added = parent not in sys.path
+    if added:
+        sys.path.insert(0, parent)
     try:
-        spec.loader.exec_module(module)
-    except SystemExit as e:
-        return "SystemExit(%r) at import (a script that parses arguments at import?)" % (e.code,)
-    except BaseException as e:   # an import error is as fatal to discovery as a SystemExit
-        return "%s at import: %s" % (type(e).__name__, e)
-    cases = [v for v in vars(module).values()
-             if isinstance(v, type) and issubclass(v, unittest.TestCase) and v is not unittest.TestCase]
-    return None if cases else "defines no unittest.TestCase"
+        spec = importlib.util.spec_from_file_location("guarded_suite_%d" % index, path)
+        module = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(module)
+        except SystemExit as e:
+            return "SystemExit(%r) at import (a script that parses arguments at import?)" % (e.code,)
+        except BaseException as e:   # an import error is as fatal to discovery as a SystemExit
+            return "%s at import: %s" % (type(e).__name__, e)
+        cases = [v for v in vars(module).values()
+                 if isinstance(v, type) and issubclass(v, unittest.TestCase) and v is not unittest.TestCase]
+        return None if cases else "defines no unittest.TestCase"
+    finally:
+        if added and parent in sys.path:
+            sys.path.remove(parent)
 
 
 class EveryTestFileIsASuite(unittest.TestCase):
     def test_every_test_py_imports_and_defines_a_test_case(self):
         files = suite_files()
-        self.assertGreater(len(files), 30)
+        self.assertGreaterEqual(len(files), 40)
         bad = []
         for i, path in enumerate(files):
             why = problem(path, i)
@@ -47,13 +67,17 @@ class EveryTestFileIsASuite(unittest.TestCase):
         self.assertEqual(bad, [], "\n".join(bad))
 
     def test_the_known_non_suites_are_renamed_out_of_test_star(self):
-        names = {os.path.basename(p) for p in suite_files()}
-        for gone in ("test_categories_lib.py", "test_subtitle_bbox_corpus.py", "test_subtitle_near_bar_recording.py",
-                     "test_subtitle_worker_recording.py", "test_subtitle_gap_diagnostics.py", "test_subtitle_large_font.py",
-                     "test_subtitle_recorded_output.py", "test_subtitle_recording.py", "test_subtitle_rendered_loops.py"):
-            self.assertNotIn(gone, names)
-        for kept in ("test_libplacebo_variants.py", "test_check_test_categories.py", "test_check_module_manifests.py",
-                     "test_check_pure_move.py"):
+        files = suite_files()
+        self.assertGreaterEqual(len(files), 40)
+        top_names = _rps.suite_files(_rps.ROOT, "tools")
+        self.assertGreaterEqual(len(top_names), 35)
+        names = {os.path.basename(p) for p in files}
+        self.assertNotIn("test_categories_lib.py", names)
+        for bill in BILL_CLI_SCRIPTS:
+            self.assertNotIn(bill, top_names)
+            self.assertNotIn(bill, names)
+        for kept in ("test_vpv_libplacebo_variants.py", "test_check_test_categories.py",
+                     "test_check_module_manifests.py", "test_check_pure_move.py"):
             self.assertIn(kept, names)
 
 
@@ -82,6 +106,22 @@ class GuardLogic(unittest.TestCase):
 
     def test_an_import_error_is_a_problem(self):
         self.assertIn("ModuleNotFoundError", self._problem("import no_such_module_anywhere\n"))
+
+    def test_bill_cli_exclusion_is_top_level_only_and_unlisted_crash_is_caught(self):
+        with tempfile.TemporaryDirectory() as d:
+            sub = os.path.join(d, "sub")
+            os.makedirs(sub)
+            with open(os.path.join(d, "test_subtitle_recording.py"), "w", encoding="utf-8") as f:
+                f.write("import sys; sys.exit(2)\n")
+            with open(os.path.join(sub, "test_subtitle_recording.py"), "w", encoding="utf-8") as f:
+                f.write("import sys; sys.exit(2)\n")
+            with open(os.path.join(d, "test_unlisted_crash.py"), "w", encoding="utf-8") as f:
+                f.write("import sys; sys.exit(2)\n")
+            rels = [os.path.relpath(p, d).replace("\\", "/") for p in suite_files(d)]
+            self.assertNotIn("test_subtitle_recording.py", rels)
+            self.assertIn("sub/test_subtitle_recording.py", rels)
+            self.assertIn("test_unlisted_crash.py", rels)
+            self.assertIn("SystemExit", problem(os.path.join(d, "test_unlisted_crash.py"), 998))
 
 
 if __name__ == "__main__":

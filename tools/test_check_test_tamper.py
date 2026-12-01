@@ -421,5 +421,66 @@ class GitTests(unittest.TestCase):
             self.assertIn("bill-files in range: 1", out2)
 
 
+class TestGateBypassHardening(unittest.TestCase):
+    def _f(self, path, status="M", added=(), removed=()):
+        return {"path": path, "status": status, "added": list(added), "removed": list(removed)}
+
+    def test_categories_manifest_any_edit_flagged(self):
+        # Adding an exclusion entry, editing, or deleting a GpuWarp entry must ALL require a waiver.
+        for added, removed in (
+            (['{"kind": "class", "value": "FooTests", "category": "UpstreamStale"}'], []),
+            (['"category": "GpuHardware"'], ['"category": "Cpu"']),
+            ([], ['{"kind": "class", "value": "WarpTests", "category": "GpuWarp"}']),
+        ):
+            viol, _notes, waived = T.judge(
+                [self._f("tools/test-categories.json", added=added, removed=removed)], "no waiver"
+            )
+            self.assertEqual([v[0] for v in viol], ["checker"])
+            self.assertFalse(waived)
+
+    def test_runner_and_filter_scripts_flagged_as_checker(self):
+        for rel in (
+            "tools/run_chain_gate.ps1",
+            "tools/run_ldet_replay.ps1",
+            "tools/categories_lib.py",
+            "tools/gen_test_filters.py",
+            "tools/run_py_suites.py",
+            "tools/producer_chain.py",
+            "tools/gen_vpv_tiers.py",
+            "tools/vpv_tests/slot_matrix.py",
+        ):
+            viol, _notes, _w = T.judge([self._f(rel, added=["# tweak"])], "no waiver")
+            self.assertEqual([v[0] for v in viol], ["checker"], rel)
+            viol_w, _n, waived = T.judge(
+                [self._f(rel, added=["# tweak"])], "tweak\n\nWAIVER-TEST-1: gated\n"
+            )
+            self.assertEqual(viol_w, [])
+            self.assertTrue(waived)
+
+    def test_pairwise_matrix_deletion_or_edit_flagged_add_only_noted(self):
+        del_viol, _n, _w = T.judge(
+            [self._f("tests/vpv/pairwise.txt", removed=["row-42 ..."])], "drop failing row"
+        )
+        self.assertEqual([v[0] for v in del_viol], ["test"])
+
+        edit_viol, _n, _w = T.judge(
+            [self._f("tests/vpv/pairwise.txt", added=["row-42 easy"], removed=["row-42 hard"])], "soften row"
+        )
+        self.assertEqual([v[0] for v in edit_viol], ["test"])
+
+        add_viol, notes, _w = T.judge(
+            [self._f("tests/vpv/pairwise.txt", added=["row-999 new"])], "add new combo"
+        )
+        self.assertEqual(add_viol, [])
+        self.assertTrue(any("test-adding only" in n for n in notes))
+
+    def test_ordinary_prod_header_stays_other_negative_control(self):
+        self.assertEqual(T.classify("src/VP-V/core/X.h"), "other")
+        self.assertEqual(
+            T.judge([self._f("src/VP-V/core/X.h", added=["int a;"], removed=["int b;"])], "ordinary prod edit"),
+            ([], [], False),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

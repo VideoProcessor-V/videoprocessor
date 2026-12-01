@@ -120,5 +120,124 @@ class MostSpecificEntryWins(unittest.TestCase):
         self.assertEqual(L.best_entry(entries, "KindTests", "TheTest")["value"], "TheTe")
         self.assertEqual(L.best_entry(entries, "KindTests", "Other")["value"], "KindTests")
         self.assertIsNone(L.best_entry(entries, "Unrelated", "Other"))
+def run_checker_source(source, entries=()):
+    """(rc, output) of check_test_categories.main on an arbitrary synthetic C++ test source."""
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "KindTests.cpp")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(source)
+        real_sources, real_manifest, real_root = L.test_sources, L.load_manifest, L.repo_root
+        L.repo_root = lambda: d   # relpath needs the source and the root on one drive
+        L.test_sources = lambda _root: iter([p])
+        L.load_manifest = lambda path=None: {"entries": list(entries)}
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                rc = C.main()
+        finally:
+            L.test_sources, L.load_manifest, L.repo_root = real_sources, real_manifest, real_root
+        return rc, out.getvalue()
+
+
+class RequireOrSkipTraitEnforcement(unittest.TestCase):
+    """Pack 3: fail closed when RequireOrSkip(Kind::Footage|Corpus|Bench) lacks matching Category trait."""
+
+    def test_direct_require_or_skip_missing_trait_fails_and_tagged_passes(self):
+        for kind in ("Footage", "Corpus", "Bench"):
+            with self.subTest(kind=kind):
+                untagged = (
+                    "TEST_CLASS(ReqTests)\n{\npublic:\n\tTEST_METHOD(Foo)\n\t{\n"
+                    f"\t\tif (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::{kind}, \"Foo\", false, \"no\")) return;\n"
+                    "\t}\n};\n"
+                )
+                rc_bad, out_bad = run_checker_source(untagged)
+                self.assertEqual(rc_bad, 1, out_bad)
+                self.assertIn(f"calls RequireOrSkip(Kind::{kind}) without", out_bad)
+
+                tagged = (
+                    "TEST_CLASS(ReqTests)\n{\npublic:\n"
+                    "\tBEGIN_TEST_METHOD_ATTRIBUTE(Foo)\n"
+                    f'\t\tTEST_METHOD_ATTRIBUTE(L"Category", L"{kind}")\n'
+                    "\tEND_TEST_METHOD_ATTRIBUTE()\n"
+                    "\tTEST_METHOD(Foo)\n\t{\n"
+                    f"\t\tif (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::{kind}, \"Foo\", false, \"no\")) return;\n"
+                    "\t}\n};\n"
+                )
+                rc_ok, out_ok = run_checker_source(tagged)
+                self.assertEqual(rc_ok, 0, out_ok)
+
+    def test_gpu_hardware_only_with_corpus_fails_and_multi_attribute_passes(self):
+        base = (
+            "TEST_CLASS(GpuCorpusTests)\n{\npublic:\n"
+            "\tBEGIN_TEST_METHOD_ATTRIBUTE(RunIt)\n"
+            '\t\tTEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")\n'
+            "%s"
+            "\tEND_TEST_METHOD_ATTRIBUTE()\n"
+            "\tTEST_METHOD(RunIt)\n\t{\n"
+            '\t\tif (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus, "RunIt", false, "no")) return;\n'
+            "\t}\n};\n"
+        )
+        rc_bad, out_bad = run_checker_source(base % "")
+        self.assertEqual(rc_bad, 1, out_bad)
+        self.assertIn("RequireOrSkip(Kind::Corpus)", out_bad)
+
+        rc_ok, out_ok = run_checker_source(base % '\t\tTEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")\n')
+        self.assertEqual(rc_ok, 0, out_ok)
+
+    def test_one_hop_helper_propagation_fails_without_trait_and_passes_with_trait(self):
+        helper = (
+            "static void DvSynthAlignment()\n{\n"
+            '\tif (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus, "x", false, "no")) return;\n'
+            "}\n"
+        )
+        untagged = helper + "TEST_CLASS(HelperTests)\n{\npublic:\n\tTEST_METHOD(Caller) { DvSynthAlignment(); }\n};\n"
+        rc_bad, out_bad = run_checker_source(untagged)
+        self.assertEqual(rc_bad, 1, out_bad)
+        self.assertIn("RequireOrSkip(Kind::Corpus)", out_bad)
+
+        tagged = (
+            helper
+            + "TEST_CLASS(HelperTests)\n{\npublic:\n"
+            + "\tBEGIN_TEST_METHOD_ATTRIBUTE(Caller)\n"
+            + '\t\tTEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")\n'
+            + "\tEND_TEST_METHOD_ATTRIBUTE()\n"
+            + "\tTEST_METHOD(Caller) { DvSynthAlignment(); }\n};\n"
+        )
+        rc_ok, out_ok = run_checker_source(tagged)
+        self.assertEqual(rc_ok, 0, out_ok)
+
+    def test_wrapper_macro_calling_one_hop_helper_enforces_trait(self):
+        tmpl = (
+            "static void RunD8Row()\n{\n"
+            '\tif (!HP::RequireOrSkip(HP::Kind::Footage, "x", false, "no")) return;\n'
+            "}\n"
+            "#define ROW_M(NAME) \\\n"
+            "\tBEGIN_TEST_METHOD_ATTRIBUTE(NAME) \\\n"
+            '\t\tTEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware") \\\n'
+            "%s"
+            "\tEND_TEST_METHOD_ATTRIBUTE() \\\n"
+            "\tTEST_METHOD(NAME) { RunD8Row(); }\n"
+            "TEST_CLASS(D8Tests)\n{\npublic:\n\tROW_M(RowOne)\n};\n"
+        )
+        rc_bad, out_bad = run_checker_source(tmpl % "")
+        self.assertEqual(rc_bad, 1, out_bad)
+        self.assertIn("RequireOrSkip(Kind::Footage)", out_bad)
+
+        rc_ok, out_ok = run_checker_source(tmpl % '\t\tTEST_METHOD_ATTRIBUTE(L"Category", L"Footage") \\\n')
+        self.assertEqual(rc_ok, 0, out_ok)
+
+    def test_comment_and_string_negative_control_does_not_false_positive(self):
+        src = (
+            "TEST_CLASS(CommentNegTests)\n{\npublic:\n"
+            "\tTEST_METHOD(PlainCpu)\n\t{\n"
+            "\t\t// HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, ...)\n"
+            '\t\tconst char* doc = "RequireOrSkip(Kind::Corpus)";\n'
+            "\t\t(void)doc;\n"
+            "\t}\n};\n"
+        )
+        rc, out = run_checker_source(src)
+        self.assertEqual(rc, 0, out)
+
+
 if __name__ == "__main__":
     unittest.main()

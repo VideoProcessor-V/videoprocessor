@@ -75,9 +75,14 @@ import subprocess
 import sys
 
 WAIVER_RX = re.compile(r"^WAIVER-[A-Za-z0-9_.\-]+(\s*:.*)?\s*$", re.M)
-CHECKER_GLOBS = ["tools/check_*.py", "tools/run_compliance.py", "tools/run_chain_gate.ps1", "tools/compliance_lib.py", "tools/ctlscan.py",
-                 "tools/test_ctlscan.py", "tools/test_check_test_tamper.py", "tools/test_check_test_tamper_*.py",
-                 "tools/vp_footprint.py", "tools/vpv_tests/pairwise.py"]
+CHECKER_GLOBS = [
+    "tools/check_*.py", "tools/run_compliance.py", "tools/run_chain_gate.ps1", "tools/compliance_lib.py", "tools/ctlscan.py",
+    "tools/test_ctlscan.py", "tools/test_check_test_tamper.py", "tools/test_check_test_tamper_*.py",
+    "tools/vp_footprint.py", "tools/vpv_tests/*.py",
+    "tools/test-categories.json", "tools/categories_lib.py", "tools/gen_test_filters.py",
+    "tools/run_py_suites.py", "tools/run_ldet_replay.ps1",
+    "tools/producer_chain.py", "tools/gen_vpv_tiers.py",
+]
 PY_TEST_RX = re.compile(r"^tools/(?:.+/)?test_[^/]+\.py$")
 PY_SELFTEST_RX = re.compile(r"\bassert\b|\bassert[A-Z]\w*\s*\(|\bselftest\b")
 BASELINE_GLOBS = ["tools/*baseline*.json", "tools/private_copies_declared.json", "docs/audit/*baseline*.json",
@@ -115,7 +120,9 @@ def classify(path):
         return "checker"
     if any(fnmatch.fnmatch(path, g) for g in BASELINE_GLOBS):
         return "baseline"
-    if "/tests/" in path or path.endswith(("Tests.cpp", "Test.cpp", "Tests.inl", "Test.inl", "Tests.inc", "Test.inc")) or "/VideoProcessor-Test/" in path:
+    if (path.startswith("tests/") or "/tests/" in path
+            or path.endswith(("Tests.cpp", "Test.cpp", "Tests.inl", "Test.inl", "Tests.inc", "Test.inc"))
+            or "/VideoProcessor-Test/" in path):
         return "test"
     if PY_TEST_RX.match(path):
         return "test"
@@ -1001,12 +1008,19 @@ def selftest_failures():
     classes = {
         "tools/check_x.py": "checker", "tools/run_compliance.py": "checker", "tools/run_chain_gate.ps1": "checker",
         "tools/compliance_lib.py": "checker", "tools/ctlscan.py": "checker", "tools/test_ctlscan.py": "checker",
-        "tools/test_check_test_tamper.py": "checker", "tools/vp_footprint.py": "checker", "tools/vpv_tests/pairwise.py": "checker",
+        "tools/test_check_test_tamper.py": "checker", "tools/test_check_test_tamper_register.py": "checker",
+        "tools/vp_footprint.py": "checker", "tools/vpv_tests/pairwise.py": "checker",
+        "tools/vpv_tests/slot_matrix.py": "checker",
+        "tools/test-categories.json": "checker", "tools/categories_lib.py": "checker",
+        "tools/gen_test_filters.py": "checker", "tools/run_py_suites.py": "checker",
+        "tools/run_ldet_replay.ps1": "checker", "tools/producer_chain.py": "checker",
+        "tools/gen_vpv_tiers.py": "checker",
         "tools/x-baseline.json": "baseline", "tools/private_copies_declared.json": "baseline",
         "docs/audit/a-baseline.json": "baseline", "docs/audit/b-budget.json": "baseline",
         "tools/timing-budget.json": "baseline", "docs/audit/waiver-ledger.json": "baseline",
-        "docs/audit/waiver-register.json": "baseline", "tools/test_check_test_tamper_register.py": "checker",
+        "docs/audit/waiver-register.json": "baseline",
         "src/VP-V/m/tests/FooTests.cpp": "test", "src/VideoProcessor-Test/Bar.cpp": "test", "src/x/BazTest.cpp": "test",
+        "tests/vpv/pairwise.txt": "test",
         "tools/looprig/test_looprig.py": "test", "tools/eval/test_light_eval.py": "test",
         "src/VP-V/core/X.h": "other", "docs/readme.md": "other"}
     for path, want in classes.items():

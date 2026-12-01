@@ -44,7 +44,8 @@ def attribute_names(manifest, cats):
     names = []
     for path in lib.test_sources(lib.repo_root()):
         for t in lib.scan_file(path):
-            if t['category'] not in cats:
+            t_cats = t.get('categories') or ([t['category']] if t['category'] else [])
+            if not any(c in cats for c in t_cats):
                 continue
             if any(e['category'] in cats and lib.entry_matches(e, t['cls'], t['method'])
                    for e in manifest['entries']):
@@ -97,8 +98,12 @@ def shadowed_in_warp_classes(manifest):
             if not any(lib.entry_matches(e, cls, method) for e in warp_classes):
                 continue
             best = lib.best_entry(entries, cls, method)
-            effective = best['category'] if best and best['kind'] in ('method', 'methodPrefix') else t['category']
-            if effective in lib.EXCLUDED_FROM_CPU and (cls, method) not in [(c, m) for c, m, _ in out]:
+            t_cats = t.get('categories') or ([t['category']] if t['category'] else [])
+            if best and best['kind'] in ('method', 'methodPrefix'):
+                effective_excluded = best['category'] in lib.EXCLUDED_FROM_CPU
+            else:
+                effective_excluded = any(c in lib.EXCLUDED_FROM_CPU for c in t_cats)
+            if effective_excluded and (cls, method) not in [(c, m) for c, m, _ in out]:
                 out.append((cls, method, best))
     return out
 

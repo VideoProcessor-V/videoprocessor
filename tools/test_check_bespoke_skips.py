@@ -73,6 +73,17 @@ class Detection(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(B.main(["--selftest"]), 0)
 
+    def test_fork_only_or_return_flagged_outside_beta_tests(self):
+        body = 'VP_FORK_ONLY_PL0004_OR_RETURN(L"Ns::KindTests::TheTest");\n'
+        found = B.scan_text("src/VP-V/tests/KindTests.cpp", HEAD + body + TAIL)
+        self.assertEqual(len(found), 1, found)
+        self.assertEqual(found[0]["file"], "src/VP-V/tests/KindTests.cpp::KindTests::TheTest")
+        # Negative controls: BetaTests path is allowed; comments and #define lines are ignored.
+        self.assertEqual(B.scan_text("src/VideoProcessor-BetaTests/KindTests.cpp", HEAD + body + TAIL), [])
+        self.assertEqual(hits('// VP_FORK_ONLY_PL0004_OR_RETURN(L"commented");\n'), [])
+        define_src = "#define VP_FORK_ONLY_PL0004_OR_RETURN(x) ((void)0)\n" + HEAD + TAIL
+        self.assertEqual(B.scan_text("src/VP-V/tests/KindTests.cpp", define_src), [])
+
 
 class Ratchet(unittest.TestCase):
     """The per-method ceilings against a baseline: a new hit fails, a lower count passes, an unlisted method has ceiling 0."""
