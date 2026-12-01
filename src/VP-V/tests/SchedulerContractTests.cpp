@@ -199,7 +199,8 @@ namespace SchedulerContractTest
 			Assert::IsTrue(feed.RenderBudgetUnit().Measured(), L"a new rendered frame");
 		}
 
-		// T2d: the Original pathway never feeds a budget and never writes the Presenter (R9).
+		// T2d (W23-SK-H4): the Original pathway never feeds a budget, never fires spare work, reports
+		// SpareOutcome::Off, and clears any previously published Presenter::spareSlotMs on a live switch (R9).
 		TEST_METHOD(TheOriginalPathwayIsNotBudgeted)
 		{
 			SpareHost host;
@@ -211,12 +212,30 @@ namespace SchedulerContractTest
 			for (int i = 1; i <= 5; ++i)
 			{
 				const SpareReport r = feed.OnAfterPresent(host, Present(uint64_t(i), false, 10.0, 24.0), &p);
-				Assert::IsTrue(r.outcome == SpareOutcome::NoBudget, L"never budgeted");
+				Assert::IsTrue(r.outcome == SpareOutcome::Off, L"W23-SK-H4: Original pathway reports SpareOutcome::Off");
 			}
 			Assert::AreEqual(0, w.runs);
 			Assert::IsTrue(feed.BudgetFeeds() == 0u, L"SetBudget never called");
 			Assert::AreEqual(0.0, p.spareSlotMs.load(), L"the Presenter is not written");
 			Assert::IsTrue(feed.StatusLine().find("Original pathway") != std::string::npos, L"visible");
+
+			// Negative control + live VP-V -> Original switch proof: on VP-V the exact same input budgets,
+			// runs spare work, and publishes spareSlotMs > 0; switching back to Original immediately returns
+			// Off, runs zero further work, and clears spareSlotMs back to 0.0 (zero leaked spare state).
+			p.originalPathway = false;
+			const SpareReport vpv = feed.OnAfterPresent(host, Present(6, false, 10.0, 24.0), &p);
+			Assert::IsTrue(vpv.outcome == SpareOutcome::Ran, L"negative control: VP-V pathway budgets and runs spare work");
+			Assert::AreEqual(1, w.runs);
+			Assert::IsTrue(feed.BudgetFeeds() == 1u);
+			Assert::IsTrue(p.spareSlotMs.load() > 0.0, L"negative control: VP-V publishes non-zero spareSlotMs");
+
+			p.originalPathway = true;
+			const SpareReport afterSwitch = feed.OnAfterPresent(host, Present(7, false, 10.0, 24.0), &p);
+			Assert::IsTrue(afterSwitch.outcome == SpareOutcome::Off, L"live VP-V -> Original returns SpareOutcome::Off");
+			Assert::AreEqual(1, w.runs, L"live switch to Original fires zero spare work");
+			Assert::IsTrue(feed.BudgetFeeds() == 1u, L"live switch to Original performs zero budget feeds");
+			Assert::AreEqual(0.0, p.spareSlotMs.load(), L"W23-SK-H4: live switch to Original clears published spareSlotMs");
+			Assert::IsTrue(feed.StatusLine().find("Original pathway") != std::string::npos, L"visible after live switch");
 		}
 
 		// T3: the slot's use per source frame (EWMA) plus the declared TD slice goes to Presenter::spareSlotMs, and the gate sees it.

@@ -122,7 +122,7 @@ namespace ShortcutObserverStatusTest
 				noticesShown += static_cast<int>(notices.Take(heading).size());
 			}
 			Assert::AreEqual(1, noticesShown);
-			Assert::AreEqual(3, r.reads);             // read every tick: the [shortcuts] keys are followed (the pathway: FileFactsReader, once)
+			Assert::AreEqual(3, r.reads);             // read every tick: both pathway and [shortcuts] keys are evaluated live (Owner Option A, 498741102)
 			Assert::AreEqual(1, r.observer.starts);   // started once: the plan did not change
 		}
 
@@ -307,7 +307,7 @@ namespace ShortcutObserverStatusTest
 			Assert::AreEqual(static_cast<int>(FCONTROL | FSHIFT), static_cast<int>(r.observer.started.modifiers));
 			Assert::AreEqual(static_cast<int>(VK_F9), static_cast<int>(r.observer.started.key));
 			Assert::IsTrue(r.extension.PlanInForce() == r.observer.started);
-			// An explicit empty value (none): stopped at once (a pathway switch waits for the next start: FileFactsReader).
+			// An explicit empty value (none): stopped at once.
 			r.facts.defaultApplies = false;
 			DialogExtension::OnTimer();
 			Assert::IsFalse(r.observer.running);
@@ -335,8 +335,9 @@ namespace ShortcutObserverStatusTest
 			Assert::IsTrue(r.extension.PlanInForce().wanted);
 		}
 
-		// The executable's reader (FileFactsReader): the pathway in force is read once, from the first readable
-		// file (a [vpv] change takes effect at the next start); the [shortcuts] keys follow the file.
+		// Owner Option A (498741102): the executable's reader (FileFactsReader) evaluates both
+		// pipeline_original_pathway and [shortcuts] on every tick so live VP-V <-> Original switches
+		// stop/start the VP-V default report-key hook immediately with zero Original-pathway leak.
 		TEST_METHOD(ThePathwayInForceIsReadOnce)
 		{
 			std::string text = "[shortcuts]\nshow_profiles: Ctrl+P\n";   // a VP-V pathway, global_actions absent
@@ -349,31 +350,47 @@ namespace ShortcutObserverStatusTest
 					return true;
 				});
 			ShortcutObserverStatus::Facts facts;
-			Assert::IsFalse(read(facts), L"not readable: no facts, and no pathway read yet");
+			Assert::IsFalse(read(facts), L"not readable: no facts");
 			readable = true;
 			Assert::IsTrue(read(facts));
-			Assert::IsTrue(facts.defaultApplies);
-			// A switch to the Original pathway is saved: it takes effect at the next start.
+			Assert::IsTrue(facts.defaultApplies, L"VP-V pathway with absent global_actions applies default");
+			// Live switch VP-V -> Original takes effect immediately (zero Original-pathway hook leak).
 			text = "[vpv]\npipeline_original_pathway: on\n";
 			Assert::IsTrue(read(facts));
-			Assert::IsTrue(facts.defaultApplies, L"the pathway in force is still a VP-V pathway");
-			// An explicit value applies at once.
-			text = "[vpv]\npipeline_original_pathway: on\n[shortcuts]\nglobal_actions:\n";
+			Assert::IsFalse(facts.defaultApplies, L"498741102: live switch to Original disables VP-V default immediately");
+			// Live switch Original -> VP-V restores the default immediately.
+			text = "[vpv]\npipeline_original_pathway: off\n";
 			Assert::IsTrue(read(facts));
-			Assert::IsFalse(facts.defaultApplies);
-			// A process that started in the Original pathway gets no default hook before its next start.
+			Assert::IsTrue(facts.defaultApplies, L"498741102: live switch back to VP-V restores default immediately");
+			// Negative control: an explicit [shortcuts] global_actions overrides the VP-V pathway default.
+			text = "[vpv]\npipeline_original_pathway: off\n[shortcuts]\nglobal_actions:\n";
+			Assert::IsTrue(read(facts));
+			Assert::IsFalse(facts.defaultApplies, L"explicit empty global_actions still wins over VP-V default");
+			// Cold start in Original gets no default hook; live switch to VP-V enables it; back to Original stops it.
 			text = "[vpv]\npipeline_original_pathway: on\n";
-			ShortcutObserverStatus::FileFactsReader original([&](ConfigFile& config)
+			ShortcutObserverStatus::FileFactsReader liveReader([&](ConfigFile& config)
 				{
 					config = LoadText(text);
 					return true;
 				});
-			Assert::IsTrue(original(facts));
-			Assert::IsFalse(facts.defaultApplies);
+			FakeObserver observer;
+			observer.startWorks = true;
+			std::string note;
+			ShortcutObserverStatus::Extension ext(liveReader, observer, note);
+			ext.OnTimer();
+			Assert::IsFalse(observer.running, L"cold Original start never starts VP-V hook");
+			Assert::AreEqual(0, observer.starts);
+			Assert::IsTrue(note.empty());
 			text = "[vpv]\npipeline_original_pathway: off\n";
-			Assert::IsTrue(original(facts));
-			Assert::IsFalse(facts.defaultApplies, L"Original == Bill until the next start");
-			// FromConfig: the two-argument form takes the pathway in force, the one-argument form the file's own.
+			ext.OnTimer();
+			Assert::IsTrue(observer.running, L"live switch Original -> VP-V starts VP-V hook on next tick");
+			Assert::AreEqual(1, observer.starts);
+			text = "[vpv]\npipeline_original_pathway: on\n";
+			ext.OnTimer();
+			Assert::IsFalse(observer.running, L"live switch VP-V -> Original stops VP-V hook on next tick");
+			Assert::AreEqual(1, observer.starts);
+			Assert::IsTrue(note.empty());
+			// FromConfig: the two-argument form takes the explicit pathway argument, the one-argument form the file's own.
 			Assert::IsTrue(ShortcutObserverStatus::FromConfig(LoadText("[vpv]\npipeline_original_pathway: on\n"), false).defaultApplies);
 			Assert::IsFalse(ShortcutObserverStatus::FromConfig(LoadText("[shortcuts]\nshow_profiles: Ctrl+P\n"), true).defaultApplies);
 			Assert::IsFalse(ShortcutObserverStatus::FromConfig(LoadText("[vpv]\npipeline_original_pathway: on\n")).defaultApplies);
