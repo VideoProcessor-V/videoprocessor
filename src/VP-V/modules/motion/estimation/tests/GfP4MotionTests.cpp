@@ -242,14 +242,28 @@ namespace GfP4MotionTest
 			const std::string estimate = ReadSource("src\\VP-V\\modules\\motion\\estimation\\VectorEngineEstimate.inl");
 			Assert::IsFalse(runner.empty() || timeline.empty() || estimate.empty(), L"the three sources are found from __FILE__");
 
-			// The release is the very statement the ReleaseBranch test guards (no condition or block in between).
+			// The release is the first unconditional statement inside the ReleaseBranch branch
+			// (accepting optional compound-statement braces '{', with zero intervening conditions or exits).
+			auto isUnconditionalReleaseHeader = [](const std::string& collapsed, const std::string& g) -> bool {
+				return collapsed == (g + ") SyncFallback(FallbackCatalog::") ||
+					   collapsed == (g + ") { SyncFallback(FallbackCatalog::");
+			};
+			// In-test negative controls: prove a nested guard or closed block before SyncFallback is rejected.
 			const std::string guard = "outcome == VpMotion::DecisionOutcome::ReleaseBranch";
+			Assert::IsFalse(isUnconditionalReleaseHeader(
+				guard + ") { if (hadWarp) SyncFallback(FallbackCatalog::", guard),
+				L"negative control: nested if-guard before release must fail");
+			Assert::IsFalse(isUnconditionalReleaseHeader(
+				guard + ") { } SyncFallback(FallbackCatalog::", guard),
+				L"negative control: closed block before release must fail");
+
 			const size_t branch = runner.find(guard);
 			Assert::IsTrue(branch != std::string::npos, L"the ReleaseBranch outcome is tested");
 			const size_t release = runner.find("Released(\"product.motion_warp\")", branch);
 			Assert::IsTrue(release != std::string::npos);
-			Assert::AreEqual(std::string(guard + ") SyncFallback(FallbackCatalog::"), Collapsed(runner.substr(branch, release - branch)),
-				L"released unconditionally on the ReleaseBranch outcome");
+			const std::string span = Collapsed(runner.substr(branch, release - branch));
+			Assert::IsTrue(isUnconditionalReleaseHeader(span, guard),
+				L"released unconditionally as the first statement of the ReleaseBranch outcome");
 
 			// Every non-PairCheck outcome returns, so RunDejudderEstimate (the only engage site) is not reached.
 			const size_t pairCheck = runner.find("outcome != VpMotion::DecisionOutcome::PairCheck", release);

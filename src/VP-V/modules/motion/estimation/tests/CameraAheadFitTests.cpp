@@ -1062,7 +1062,12 @@ namespace VideoProcessorTest
 			Assert::AreEqual(2, photometric, L"both photometric decisions are collected");
 			std::vector<std::string> lines;
 			core.CollectStatus(lines);
-			Assert::IsFalse(Has(lines, "ahead"));
+			// Match the exact ahead-fit status markers pinned by TheAheadPollTakesPairsInOrderAndStopsAtTheFirstMissing
+			// and DeterministicModeTakesTheBridgePathOnly (avoiding bare "ahead" collision with GEM-127's epoch-reset
+			// wording "ahead marks and render position reset" in CameraFitStatus.h:245).
+			Assert::IsFalse(Has(lines, "camera ahead fit:"), L"no ahead-fit counter line while ahead fit is off");
+			Assert::IsFalse(Has(lines, "on-time target:"), L"no ahead-fit on-time target line while ahead fit is off");
+			Assert::IsFalse(Has(lines, CameraLink::kAheadDeterministicText), L"no ahead-fit deterministic notice while ahead fit is off");
 			Assert::IsTrue(core.Pool()->Ring() < 32, L"the pool is not enlarged (only the ahead fit needs the longer record life)");
 		}
 

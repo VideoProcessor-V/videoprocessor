@@ -155,36 +155,45 @@ namespace VideoProcessorTest
 		// (zero static //!TYPE float shader-recompile hazards), and vp_cam16_appearance.glsl uses an FXC-safe finite guard.
 		TEST_METHOD(AllFivePerFrameMutatedShadersUseDynamicParamsAndFxcSafeFiniteGuard)
 		{
-			auto countStaticAndDynamic = [](const std::string& lf, int& staticCount, int& dynamicCount) {
-				staticCount = 0;
-				dynamicCount = 0;
+			auto countParamsAndTypes = [](const std::string& lf, int& paramCount, int& staticTypeCount, int& dynamicTypeCount) {
+				paramCount = 0;
+				staticTypeCount = 0;
+				dynamicTypeCount = 0;
 				size_t pos = 0;
 				while (pos < lf.size())
 				{
 					size_t end = lf.find('\n', pos);
 					if (end == std::string::npos) end = lf.size();
-					const std::string line = lf.substr(pos, end - pos);
-					if (line == "//!TYPE float") ++staticCount;
-					else if (line == "//!TYPE DYNAMIC float") ++dynamicCount;
+					std::string line = lf.substr(pos, end - pos);
+					while (!line.empty() && (line.back() == ' ' || line.back() == '\t'))
+						line.pop_back();
+					if (line.rfind("//!PARAM ", 0) == 0) ++paramCount;
+					else if (line.rfind("//!TYPE DYNAMIC ", 0) == 0) ++dynamicTypeCount;
+					else if (line.rfind("//!TYPE ", 0) == 0) ++staticTypeCount;
 					pos = end + 1;
 				}
 			};
-			struct ShaderSpec { const char* file; int expectedDynamic; };
-			const ShaderSpec specs[] = {
-				{ "vp_cam16_appearance.glsl", 48 },
-				{ "DV trims.glsl", 49 },
-				{ "LED compensation.glsl", 13 },
-				{ "SDR tone shape.glsl", 5 },
-				{ "Temporal sigma-delta.glsl", 22 },
+			// Derived POD1-H4/HIGH-4 contract: 100% of //!PARAM blocks in every per-frame mutated shader
+			// must carry //!TYPE DYNAMIC (zero static //!TYPE recompile hazards), verified against each
+			// shader's own //!PARAM count rather than a brittle magic integer (e.g., vp_cam16_appearance.glsl
+			// legitimately gained its 49th //!TYPE DYNAMIC float param `apx_use_lut` in commit 321a5b66b,
+			// W4-6.6 T2#3 CAM16 33^3 tetrahedral 3D LUT cache).
+			const char* const kPerFrameShaders[] = {
+				"vp_cam16_appearance.glsl",
+				"DV trims.glsl",
+				"LED compensation.glsl",
+				"SDR tone shape.glsl",
+				"Temporal sigma-delta.glsl",
 			};
-			for (const ShaderSpec& s : specs)
+			for (const char* file : kPerFrameShaders)
 			{
-				const std::string lf = ToLf(ReadRepoShader(s.file));
-				Assert::IsFalse(lf.empty(), std::wstring(s.file, s.file + std::strlen(s.file)).c_str());
-				int st = 0, dyn = 0;
-				countStaticAndDynamic(lf, st, dyn);
-				Assert::AreEqual(0, st, L"POD1-H4/HIGH-4: zero static //!TYPE float declarations allowed");
-				Assert::AreEqual(s.expectedDynamic, dyn, L"all per-frame params must be //!TYPE DYNAMIC float");
+				const std::string lf = ToLf(ReadRepoShader(file));
+				Assert::IsFalse(lf.empty(), std::wstring(file, file + std::strlen(file)).c_str());
+				int params = 0, st = 0, dyn = 0;
+				countParamsAndTypes(lf, params, st, dyn);
+				Assert::IsTrue(params > 0, L"POD1-H4/HIGH-4: shader must declare per-frame //!PARAM blocks");
+				Assert::AreEqual(0, st, L"POD1-H4/HIGH-4: zero static //!TYPE declarations allowed");
+				Assert::AreEqual(params, dyn, L"POD1-H4/HIGH-4: every //!PARAM must declare //!TYPE DYNAMIC");
 			}
 
 			// Negative control: reverting one //!TYPE DYNAMIC float -> //!TYPE float in a local copy is immediately caught.
@@ -192,9 +201,10 @@ namespace VideoProcessorTest
 			const size_t at = mutated.find("//!TYPE DYNAMIC float");
 			Assert::AreNotEqual(std::string::npos, at);
 			mutated.replace(at, std::strlen("//!TYPE DYNAMIC float"), "//!TYPE float");
-			int mutSt = 0, mutDyn = 0;
-			countStaticAndDynamic(mutated, mutSt, mutDyn);
+			int mutParams = 0, mutSt = 0, mutDyn = 0;
+			countParamsAndTypes(mutated, mutParams, mutSt, mutDyn);
 			Assert::AreEqual(1, mutSt, L"negative control: static //!TYPE float regression is caught");
+			Assert::AreEqual(mutParams - 1, mutDyn, L"negative control: dynamic count drops below //!PARAM count");
 
 			// POD2-L11: vp_cam16_appearance.glsl origFinite uses FXC-safe bounded range comparison (not isnan/isinf).
 			const std::string cam16 = ToLf(ReadRepoShader("vp_cam16_appearance.glsl"));

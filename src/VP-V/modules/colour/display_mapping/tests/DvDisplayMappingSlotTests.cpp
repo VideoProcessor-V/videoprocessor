@@ -157,7 +157,7 @@ namespace Tests
 			// "auto" with appearance active resolves to "vp".
 			{
 				VpvRenderer::Fields explicitVp;
-				explicitVp.calibrationLutStage = "vp";
+				explicitVp.calibrationLutStageConfigured = "vp";
 				(void)VpvRendererSettings::PostLoad(explicitVp, false);
 				Assert::AreEqual(std::string("vp"), explicitVp.calibrationLutStageConfigured);
 				Assert::AreEqual(std::string("vp"), explicitVp.calibrationLutStage);
@@ -165,14 +165,14 @@ namespace Tests
 				Assert::IsTrue(planVp.next.Runs(PipelineSlots::Id::OutputCalibrationLut));
 
 				VpvRenderer::Fields autoIdle;
-				autoIdle.calibrationLutStage = "auto";
+				autoIdle.calibrationLutStageConfigured = "auto";
 				(void)VpvRendererSettings::PostLoad(autoIdle, false);
 				Assert::AreEqual(std::string("auto"), autoIdle.calibrationLutStageConfigured);
 				Assert::AreEqual(std::string("libplacebo"), autoIdle.calibrationLutStage,
 					L"negative control: auto without active steps resolves to libplacebo");
 
 				VpvRenderer::Fields autoAppearance;
-				autoAppearance.calibrationLutStage = "auto";
+				autoAppearance.calibrationLutStageConfigured = "auto";
 				autoAppearance.appearance = true;
 				autoAppearance.appearanceStrength = 0.6;
 				(void)VpvRendererSettings::PostLoad(autoAppearance, false);
@@ -201,11 +201,11 @@ namespace Tests
 #if defined(_WIN64)
 			// M2 behavioral live-apply delta + CopyLive check (replacing LibplaceboVideoRenderer.cpp text grep):
 			VpvRenderer::Fields before;
-			before.calibrationLutStage = "auto";
+			before.calibrationLutStageConfigured = "auto";
 			(void)VpvRendererSettings::PostLoad(before, false);
 
 			VpvRenderer::Fields after = before;
-			after.calibrationLutStage = "vp";
+			after.calibrationLutStageConfigured = "vp";
 			(void)VpvRendererSettings::PostLoad(after, false);
 
 			std::vector<const char*> delta;
@@ -221,6 +221,8 @@ namespace Tests
 			VpvRenderer::Fields orig = after;
 			orig.pipelineOriginalPathway = true;
 			(void)VpvRendererSettings::PostLoad(orig, false);
+			Assert::AreEqual(std::string("libplacebo"), orig.calibrationLutStage,
+				L"Original pathway resolves calibrationLutStage back to libplacebo");
 			const OutputSegments::PipelineSlotsPlan origPlan = OutputSegments::BuildPipelineSlotsPlan(orig);
 			Assert::IsFalse(origPlan.next.Runs(PipelineSlots::Id::OutputCalibrationLut));
 #endif

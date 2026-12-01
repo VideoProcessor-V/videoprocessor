@@ -510,11 +510,23 @@ namespace VideoProcessorTest
 			CameraModel::LabelGridMirror(kReal, pfReal.data(), paReal.data(), cfgGpu.overlayZeroClusterMin, mirrorReal);
 			const std::vector<uint8_t> bandReal = NearThresholdBand(kReal, fR2f, mirrorReal);
 
-			// Negative control on the exact same real Fitter output: drop rec.blocks->absThresholdPx to 0.
-			CameraModel::CameraMotion recGpuNoR2f = recGpu;
-			auto bdNoR2f = std::make_shared<CameraModel::BlockData>(*recGpu.blocks);
-			bdNoR2f->absThresholdPx = 0.0f;
-			recGpuNoR2f.blocks = bdNoR2f;
+			// W23-NEON-M2 positive sub-check: zeroing only rec.blocks->absThresholdPx still preserves the R2F
+			// threshold via MakeLabelConstants' rec.absThresholdPx fallback.
+			CameraModel::CameraMotion recGpuFallback = recGpu;
+			auto bdFallback = std::make_shared<CameraModel::BlockData>(*recGpu.blocks);
+			bdFallback->absThresholdPx = 0.0f;
+			recGpuFallback.blocks = bdFallback;
+			const CameraModel::LabelConstants kFallback = CameraModel::MakeLabelConstants(recGpuFallback, cfgGpu, inR2f);
+			Assert::AreEqual(recCpu.blocks->absThresholdPx, kFallback.absThr, 1e-6f,
+				L"W23-NEON-M2: MakeLabelConstants falls back to rec.absThresholdPx when blocks->absThresholdPx == 0");
+
+			// Negative control on the exact same real Fitter output: clear BOTH rec.blocks->absThresholdPx and
+			// rec.absThresholdPx so MakeLabelConstants genuinely drops to the NVOF quantum floor (3 / sqrt(12)).
+			CameraModel::CameraMotion recGpuNoR2f = recGpuFallback;
+			recGpuNoR2f.absThresholdPx = 0.0;
+			const CameraModel::LabelConstants kNoR2f = CameraModel::MakeLabelConstants(recGpuNoR2f, cfgGpu, inR2f);
+			Assert::AreEqual(expectedQuantumThr, kNoR2f.absThr, 1e-5f,
+				L"negative control: clearing both R2F threshold fields drops absThr to quantum floor");
 			Assert::IsTrue(prod.Produce(recGpuNoR2f, &copyR2f, t1), L"GPU compute negative control without R2F absThresholdPx");
 			const std::vector<float> gotRealNoR2f = Download(gpu, prod.TextureOf(t1), 120, 68);
 

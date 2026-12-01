@@ -729,8 +729,10 @@ namespace Tests
 
 			const int T = 64;
 			const int W = 2 * T, H = T;
-			const std::vector<float> tileA = SidSynth::NoisyTile(T, 3.5, 1111u);
-			const std::vector<float> tileB = SidSynth::NoisyTile(T, 0.25, 2222u);
+			constexpr double kAmpA = 3.5;
+			constexpr double kAmpB = 0.25;
+			const std::vector<float> tileA = SidSynth::NoisyTile(T, kAmpA, 1111u);
+			const std::vector<float> tileB = SidSynth::NoisyTile(T, kAmpB, 2222u);
 
 			// Pack Tile A at (0, 0) and Tile B at (T, 0) inside a single real W x H frame.
 			std::vector<float> fullFrame(static_cast<size_t>(W) * H, 0.0f);
@@ -772,7 +774,22 @@ namespace Tests
 			Assert::AreEqual(uint64_t(4), counters->fills.load(), L"two distinct tiles x two sigmas execute 4 fills on same seq");
 			Assert::AreEqual(refA.sigma, resA.sigma, 1e-3, L"Tile A sigma matches independent tile computation");
 			Assert::AreEqual(refB.sigma, resB.sigma, 1e-3, L"Tile B sigma matches independent tile computation");
-			Assert::IsTrue(resA.sigma > 2.0 && resB.sigma < 0.6, L"Tile A (noisy) and Tile B (quiet) stay cleanly separated on same seq");
+			// Derived uniform-noise bounds: input RMS = A / sqrt(3), 2D sigma=1 Gaussian high-pass
+			// L2 gain = sqrt(1 - 3/(4*pi)) ~= 0.8725, 30th-percentile 7x7 window RMS factor
+			// sqrt(chi2_{49,0.30}/49) ~= 0.942. Homogeneous scaling yields sigmaA / sigmaB ~= A_A / A_B = 14.
+			const double kRmsA = kAmpA / std::sqrt(3.0);
+			const double kRmsB = kAmpB / std::sqrt(3.0);
+			const double kHpGain = std::sqrt(1.0 - 3.0 / (4.0 * 3.14159265358979323846));
+			constexpr double kP30WindowFactor = 0.942;
+			const double kMinNoisySigma = 0.85 * kP30WindowFactor * kHpGain * kRmsA;   // ~= 1.41 (8-bit codes)
+			const double kMaxNoisySigma = 1.15 * kRmsA;                              // ~= 2.32 (8-bit codes)
+			const double kMaxQuietSigma = 2.0 * kRmsB;                               // ~= 0.289 (tighter than prior 0.6)
+			Assert::IsTrue(resA.sigma > kMinNoisySigma && resA.sigma < kMaxNoisySigma,
+				L"Tile A sigma lies within derived uniform + high-pass + p30 bounds");
+			Assert::IsTrue(resB.sigma > 0.0 && resB.sigma < kMaxQuietSigma,
+				L"Tile B sigma lies within derived quiet-tile bound");
+			Assert::IsTrue(resA.sigma / resB.sigma > 0.5 * (kAmpA / kAmpB),
+				L"Tile A / Tile B sigma ratio preserves >= 50% of 14x amplitude separation (zero aliasing)");
 
 			// Repeat Tile B reuses cached bands without a 5th fill.
 			const FrameQuality::TileNoise resB2 = FrameQuality::MeasureNoise(tileB.data(), T, &memo, kSeq, originB);
