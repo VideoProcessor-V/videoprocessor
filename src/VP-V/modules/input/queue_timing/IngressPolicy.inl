@@ -156,9 +156,10 @@ bool LibplaceboVideoRenderer::IngressPulldown(RendererExtension::IngressContext&
 	// (its own m_pulldownSignature and toggle edge are unchanged), and the capture bit rides the same cadence facts.
 	const bool hasMode = frameState->displayMode != nullptr;
 	const bool pulldownOn = hasMode && m_pulldownDetection.load(std::memory_order_relaxed);
+	Vpv::Resync::PulldownStep pulldownResync{};
 	if (pulldownOn)
 	{
-		const Vpv::Resync::PulldownStep pulldownResync = Vpv::Resync::PulldownResyncStep(
+		pulldownResync = Vpv::Resync::PulldownResyncStep(
 			m_impl.get(),
 			m_pulldownResetRequested.exchange(false, std::memory_order_acq_rel)); // VPV-HOOK: resync cursor (on: FULL resets, timing re-latches)
 		m_pulldown.SetTimingRelatch(pulldownResync.driving); // VPV-HOOK
