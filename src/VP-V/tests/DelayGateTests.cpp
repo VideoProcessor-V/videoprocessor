@@ -20,8 +20,8 @@
 // above the planned frames, so the total differed across rates (266-315 ms for 250 ms).
 // B2 wiring (skeleton lead, 2026-10-24): the queue now realises DelayBudget's hold - target =
 // queueTargetFrames, the sub-frame rest via the steering (holdFraction) - and the gate measures
-// the total directly. VP_DELAY_GATE_STRICT=1: render_ahead off must give the same total at
-// every rate (within one refresh) and equal the budget; render_ahead on is reported (PENDING-RA).
+// the total directly. On 60 Hz, render_ahead off is strictly gated so every rate holds the same
+// total (within one refresh) and equals the budget; render_ahead on is reported (PENDING-RA).
 // Parameters (owner decision pending on the exact value, so nothing is fixed here):
 //   VP_DELAY_BUDGETS_MS   extra budgets to gate, e.g. "200,250" (the 4/3/2 ladder always runs)
 //   VP_DELAY_DISPLAY_HZ   the display refresh (default 60, the FL35 mode)

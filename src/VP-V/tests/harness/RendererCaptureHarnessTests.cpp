@@ -7409,16 +7409,25 @@ namespace Tests
 							std::to_string(settled.x0) + ".." + std::to_string(settled.x1) + "); ";
 					if ((settled.y1 - settled.y0) < (settled.h * 95) / 100)
 						failures += mode + ": settled capture vertical extent too short; ";
-					// Every post-crop capture (captured >= cropped) must match the settled layout within <= 2 px (no startup flash).
+					// Every post-crop capture (captured >= cropped) must write a valid 4K capture and match
+					// the settled layout within <= 2 px (fail closed on missing/malformed post-crop PNGs).
 					for (const ExtentRec& rec : recs[i])
 					{
-						if (rec.cropped >= 0 && rec.captured >= rec.cropped && rec.w == settled.w && rec.h == settled.h)
+						if (rec.cropped >= 0 && rec.captured >= rec.cropped)
 						{
-							const int dMax = (std::max)((std::max)(std::abs(rec.x0 - settled.x0), std::abs(rec.x1 - settled.x1)),
-														(std::max)(std::abs(rec.y0 - settled.y0), std::abs(rec.y1 - settled.y1)));
-							if (dMax > 2)
-								failures += mode + " @" + std::to_string(rec.at) + "s: post-crop layout moved " +
-									std::to_string(dMax) + " px vs settled; ";
+							if (rec.w != settled.w || rec.h != settled.h || rec.x0 < 0 || rec.x1 <= rec.x0 || rec.y0 < 0 || rec.y1 <= rec.y0)
+							{
+								failures += mode + " @" + std::to_string(rec.at) + "s: post-crop capture missing or wrong size (" +
+									std::to_string(rec.w) + "x" + std::to_string(rec.h) + "); ";
+							}
+							else
+							{
+								const int dMax = (std::max)((std::max)(std::abs(rec.x0 - settled.x0), std::abs(rec.x1 - settled.x1)),
+															(std::max)(std::abs(rec.y0 - settled.y0), std::abs(rec.y1 - settled.y1)));
+								if (dMax > 2)
+									failures += mode + " @" + std::to_string(rec.at) + "s: post-crop layout moved " +
+										std::to_string(dMax) + " px vs settled; ";
+							}
 						}
 					}
 				}
@@ -7431,6 +7440,33 @@ namespace Tests
 												 (std::max)(std::abs(n.y0 - r1080.y0), std::abs(n.y1 - r1080.y1)));
 				if (crossMove > 2)
 					failures += "native vs 1080 settled layout diverged by " + std::to_string(crossMove) + " px; ";
+			}
+			// Same-input negative control (Rule 3): with automatic_crop disabled on the exact same 276-row letterboxed
+			// native source at 5.0 s, the letterbox bars MUST remain intact ((y1 - y0) < 85% of height, not zoomed >= 95%).
+			{
+				FramePlan negPlan;
+				negPlan.captureAtSeconds = 5.0;
+				negPlan.retryRefusedCapture = true;
+				negPlan.step = [](int) { return FrameStep{ true, 0, 0 }; };
+				const std::string negExtra = std::string(resolutions[0]) + "[vprenderer.Default]\ndithering: off\ndeband: off\n"
+					"[vprenderer.viewport]\nscreen_aspect: 2.35:1\nautomatic_crop: false\n";
+				const RunResult nr = Run(VideoFrameEncoding::V210, "gpu", 6.0, false, negExtra, false, &negPlan);
+				int nw = 0, nh = 0, nx0 = -1, nx1 = -1, ny0 = -1, ny1 = -1;
+				if (!nr.captureMetadata.empty())
+				{
+					const std::vector<int> shot = load(nr.captureMetadata, nw, nh);
+					if (!shot.empty()) extent(shot, nw, nh, nx0, nx1, ny0, ny1);
+				}
+				char nline[240];
+				snprintf(nline, sizeof(nline), "  neg-control (automatic_crop=false) @5.0s: presented=%d picture x %d-%d y %d-%d of %dx%d\n",
+					nr.presented ? 1 : 0, nx0, nx1, ny0, ny1, nw, nh);
+				summary += nline;
+				Logger::WriteMessage(nline);
+				if (!nr.presented || nw != 3840 || nh != 2160 || ny0 < 0 || ny1 <= ny0)
+					failures += "neg-control (automatic_crop=false): capture missing or wrong size; ";
+				else if ((ny1 - ny0) >= (nh * 85) / 100)
+					failures += "neg-control (automatic_crop=false): letterbox bars unexpectedly zoomed out (y=" +
+						std::to_string(ny0) + ".." + std::to_string(ny1) + "); ";
 			}
 			Logger::WriteMessage(summary.c_str());
 			Assert::IsTrue(failures.empty(), HarnessWide(failures + "\n" + summary).c_str());

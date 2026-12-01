@@ -282,14 +282,19 @@ namespace VideoProcessorTest
 
 		void SetHookFloatParam(const pl_hook* hook, const char* name, float value)
 		{
-			if (!hook)
-				return;
+			Assert::IsNotNull(hook, L"SetHookFloatParam called with null hook");
+			bool found = false;
 			for (int i = 0; i < hook->num_parameters; ++i)
 			{
 				const pl_hook_par& par = hook->parameters[i];
 				if (par.name && par.data && par.type == PL_VAR_FLOAT && std::strcmp(par.name, name) == 0)
+				{
 					par.data->f = value;
+					found = true;
+				}
 			}
+			Assert::IsTrue(found,
+				(L"Hook float parameter not found: " + ExtendedRangeGpuProbe::ToWide(name ? name : "<null>")).c_str());
 		}
 
 		void BuildSigmaDeltaChain(int srcW, int srcH, int targetW, int targetH,
@@ -408,22 +413,20 @@ namespace VideoProcessorTest
 					targetReuse.crop = targetFull.crop;
 				}
 
-				auto makeChain = [g]() {
-					return CustomHookChain::Chain({
-						[](const std::string& file, std::string& outSource, std::string& reason) {
-							outSource = LoadBundledShader(file.c_str());
-							reason = "bundled shader not found";
-							return !outSource.empty();
-						},
-						[g](const std::string& src) -> const pl_hook* {
-							return pl_mpv_user_shader_parse(g, src.data(), src.size());
-						},
-						[](const pl_hook*& hook) { pl_mpv_user_shader_destroy(&hook); }
-					});
+				CustomHookChain::Loader chainLoader{
+					[](const std::string& file, std::string& outSource, std::string& reason) {
+						outSource = LoadBundledShader(file.c_str());
+						reason = "bundled shader not found";
+						return !outSource.empty();
+					},
+					[g](const std::string& src) -> const pl_hook* {
+						return pl_mpv_user_shader_parse(g, src.data(), src.size());
+					},
+					[](const pl_hook*& hook) { pl_mpv_user_shader_destroy(&hook); }
 				};
 
-				CustomHookChain::Chain chainFull = makeChain();
-				CustomHookChain::Chain chainReuse = makeChain();
+				CustomHookChain::Chain chainFull(chainLoader);
+				CustomHookChain::Chain chainReuse(chainLoader);
 				std::vector<const pl_hook*> hooksFull, hooksReuse;
 				if (c.sigmaDelta)
 				{
@@ -545,7 +548,7 @@ namespace VideoProcessorTest
 			}
 
 			fixture.CaptureLog(nullptr);
-			TargetLutGpuFixture::AssertCleanLibplaceboLog(log, "RepeatReuseGpuTests");
+			AssertCleanLibplaceboLog(log, "RepeatReuseGpuTests");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(ReuseRefusesNullCacheTextureCleanly)
