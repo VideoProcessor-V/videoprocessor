@@ -13,8 +13,6 @@
 #include <string>
 #include <type_traits>
 
-namespace DvFidelity { struct Switches; }
-
 namespace VpvSettingsDump
 {
 	// C++14: tag dispatch instead of if constexpr (the renderer projects set no LanguageStandard).
@@ -29,8 +27,6 @@ namespace VpvSettingsDump
 		PutValue(o, v, std::is_enum<T>());
 		o << '\n';
 	}
-
-	void PutDvFidelity(std::ostream& o, const DvFidelity::Switches& f);
 }
 
 inline void VpvDumpRendererSettings(const RendererSettings& s, std::ostream& o)
@@ -191,7 +187,9 @@ inline void VpvDumpRendererSettings(const RendererSettings& s, std::ostream& o)
 	Put(o, "dvToneMapping", s.dvToneMapping);
 	Put(o, "dvCompareCaptureFolder", s.dvCompareCaptureFolder);
 	Put(o, "dvTunnelFixes", s.dvTunnelFixes);
-	VpvSettingsDump::PutDvFidelity(o, s.dvFidelity);
+	// Declared at file scope in VpvRendererSettings.h (this header is included inside an anonymous namespace
+	// in LibplaceboVideoRenderer.cpp, so out-of-line helpers must not be declared here).
+	::VpvRendererSettings::PutDvFidelity(o, s.dvFidelity);
 	Put(o, "dejudderPulldown", s.dejudderPulldown);
 	Put(o, "dejudderPixelTrustLo", s.dejudderPixelTrustLo);
 	Put(o, "dejudderPixelTrustHi", s.dejudderPixelTrustHi);

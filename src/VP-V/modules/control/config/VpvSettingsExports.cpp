@@ -3,14 +3,14 @@
 
 #include <pch.h>
 
-#include <VP-V/modules/input/signal/DvFidelitySwitches.h>
+#include "VpvRendererSettings.h"
 
 #include <algorithm>
 #include <cstring>
 #include <ostream>
 #include <string>
 
-namespace VpvSettingsDump
+namespace VpvRendererSettings
 {
 	void PutDvFidelity(std::ostream& o, const DvFidelity::Switches& f)
 	{

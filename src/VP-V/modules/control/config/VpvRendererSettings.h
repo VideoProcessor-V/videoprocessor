@@ -12,6 +12,7 @@
 #include "VpvRendererFields.h"
 #include <VP-V/modules/motion/estimation/MatcherSettings.h>
 
+#include <iosfwd>
 #include <string>
 #include <vector>
 
@@ -62,6 +63,9 @@ namespace VpvRendererSettings
 	// Settings test export body: key=value lines (see VideoProcessorLibplaceboDescribeSettingsForTest).
 	std::string Describe(const VpvRenderer::Fields& s, const std::string& motionFingerprint, const Dejudder::Settings& m,
 		const std::string& rule);
+
+	// Identity-kit dump helper for the 14 DV metadata switches (called from VpvSettingsDump.h inside an anonymous namespace).
+	void PutDvFidelity(std::ostream& o, const DvFidelity::Switches& f);
 
 	// @@HEADER-END
 }
