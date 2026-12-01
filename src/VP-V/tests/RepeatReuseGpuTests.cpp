@@ -200,7 +200,7 @@ namespace VideoProcessorTest
 			f.repr.levels = PL_COLOR_LEVELS_LIMITED;
 			f.repr.bits.sample_depth = 16;
 			f.repr.bits.color_depth = 10;
-			f.repr.bits.bit_shift = 0;
+			f.repr.bits.bit_shift = 6;
 			f.color = hdr ? pl_color_space_hdr10 : pl_color_space_bt709;
 			f.crop = { 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h) };
 			return f;
@@ -515,18 +515,35 @@ namespace VideoProcessorTest
 				const std::vector<uint8_t> a = DownloadTarget(g, targetFullTex.t);
 				const std::vector<uint8_t> b = DownloadTarget(g, targetReuseTex.t);
 				Assert::AreEqual(a.size(), b.size(), (L"Target byte sizes differ: " + wname).c_str());
-				Assert::IsFalse(a.empty(), (L"Downloaded buffer is empty: " + wname).c_str());
+				Assert::IsTrue(!a.empty() && (a.size() % sizeof(uint32_t)) == 0,
+					(L"Downloaded RGB10A2 buffer is empty or misaligned: " + wname).c_str());
 
-				uint8_t minByte = 255, maxByte = 0;
 				size_t differing = 0;
 				for (size_t i = 0; i < a.size(); ++i)
-				{
-					if (a[i] < minByte) minByte = a[i];
-					if (a[i] > maxByte) maxByte = a[i];
 					if (a[i] != b[i]) ++differing;
+
+				// Unpack 10-bit RGB10A2 pixels for honest non-triviality (a solid white 0x3FFFFFFF frame
+				// has minByte != maxByte on raw bytes, so check unpacked R/G/B ranges and distinct pixel count).
+				const size_t pixelCount = a.size() / sizeof(uint32_t);
+				std::vector<uint32_t> pixels(pixelCount);
+				std::memcpy(pixels.data(), a.data(), a.size());
+				uint32_t minR = 1023u, maxR = 0u, minG = 1023u, maxG = 0u, minB = 1023u, maxB = 0u;
+				for (uint32_t px : pixels)
+				{
+					const uint32_t rv = px & 0x3FFu;
+					const uint32_t gv = (px >> 10) & 0x3FFu;
+					const uint32_t bv = (px >> 20) & 0x3FFu;
+					if (rv < minR) minR = rv;
+					if (rv > maxR) maxR = rv;
+					if (gv < minG) minG = gv;
+					if (gv > maxG) maxG = gv;
+					if (bv < minB) minB = bv;
+					if (bv > maxB) maxB = bv;
 				}
-				Assert::IsTrue(minByte < maxByte,
-					(L"Non-triviality failed (flat/black buffer): " + wname).c_str());
+				std::sort(pixels.begin(), pixels.end());
+				const size_t distinctPixels = static_cast<size_t>(std::unique(pixels.begin(), pixels.end()) - pixels.begin());
+				Assert::IsTrue(minR < maxR && minG < maxG && minB < maxB && distinctPixels > 100,
+					(L"Non-triviality failed (clipped/flat RGB10A2 buffer): " + wname).c_str());
 				Assert::AreEqual(size_t{ 0 }, differing,
 					(L"R1 reuse differs from full re-render: " + wname + L" (" + std::to_wstring(differing) + L" bytes)").c_str());
 
