@@ -280,7 +280,7 @@ $markerPattern = 'SKIP-[A-Z0-9-]+[ :]+[A-Za-z0-9_]+|SKIPPED[ :][^\r\n<]{0,80}'
 $markers = @(
     $results | Where-Object { $_.outcome -eq "Passed" } | ForEach-Object {
         if ($_.Output) {
-            foreach ($stream in @($_.Output.StdOut, $_.Output.DebugTrace)) {
+            foreach ($stream in @($_.Output.StdOut, $_.Output.DebugTrace, $_.Output.StdErr)) {
                 $txt = if ($stream -is [System.Xml.XmlNode]) { $stream.InnerText } else { [string]$stream }
                 if ($txt) {
                     [regex]::Matches($txt, $markerPattern) | ForEach-Object {
