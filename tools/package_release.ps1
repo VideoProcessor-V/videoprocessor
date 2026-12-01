@@ -168,11 +168,12 @@ if ($expected.Contains('CONFIGURATION.html') -or
 $shaderDestinations = @($copyPlan | Where-Object {
     $_.RelativeDestination -like 'shaders\*'
 })
-if ($shaderDestinations.Count -ne 16 -or
+$repoShaderFiles = @(Get-ChildItem -LiteralPath (Join-Path $repositoryRoot 'shaders') -File)
+if ($repoShaderFiles.Count -eq 0 -or $shaderDestinations.Count -ne $repoShaderFiles.Count -or
     @($copyPlan | Where-Object {
         $_.RelativeDestination -like 'vprenderer\shaders\*'
     }).Count -ne 0) {
-    throw 'The release must contain exactly one sixteen-file shader tree at the application root.'
+    throw "The release must contain exactly one complete shader tree ($($repoShaderFiles.Count) files) at the application root (found $($shaderDestinations.Count))."
 }
 # W6 fix B13: the subtitle and face detectors load ONNX Runtime, DirectML and their models
 # from the exe directory, so all of them (with their licences) sit at the release root.
