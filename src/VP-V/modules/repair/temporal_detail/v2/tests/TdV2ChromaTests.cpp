@@ -6068,20 +6068,32 @@ namespace Tests
 				const double qNaN = std::numeric_limits<double>::quiet_NaN();
 				const CellMotionField stillMf = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
 
-				TdV2Plane masterCb(cW, cH, 0.0), masterCr(cW, cH, 0.0);
-				TdV2Plane curCb(cW, cH, 0.0), curCr(cW, cH, 0.0);
+				// Periodic 8x8 coded cell tile (16x16 luma cell) repeated across all 8x8 cells so every finite cell
+				// has identical statistics; excluding 1 poisoned cell from A2e/EB keeps the 63-cell prior algebraically
+				// identical to the 64-cell finite baseline (exact 0.0 diff on distant cells if zero leak occurs!).
+				TdV2Plane tileCb(8, 8, 0.0), tileCr(8, 8, 0.0), noiseCb(8, 8, 0.0), noiseCr(8, 8, 0.0);
 				std::mt19937 rng(8842u);
 				std::normal_distribution<double> nd(0.0, 8.0);
+				for (int y = 0; y < 8; ++y)
+				{
+					for (int x = 0; x < 8; ++x)
+					{
+						tileCb.at(x, y) = 520.0 + 45.0 * std::sin(2.0 * kPi * x / 8.0) * std::cos(2.0 * kPi * y / 8.0);
+						tileCr.at(x, y) = 490.0 + 38.0 * std::cos(2.0 * kPi * x / 8.0) * std::sin(2.0 * kPi * y / 8.0);
+						noiseCb.at(x, y) = nd(rng);
+						noiseCr.at(x, y) = nd(rng);
+					}
+				}
+				TdV2Plane masterCb(cW, cH, 0.0), masterCr(cW, cH, 0.0);
+				TdV2Plane curCb(cW, cH, 0.0), curCr(cW, cH, 0.0);
 				for (int y = 0; y < cH; ++y)
 				{
 					for (int x = 0; x < cW; ++x)
 					{
-						const double cb = 520.0 + 45.0 * std::sin(2.0 * kPi * x / 17.0) * std::cos(2.0 * kPi * y / 19.0);
-						const double cr = 490.0 + 38.0 * std::cos(2.0 * kPi * x / 13.0) * std::sin(2.0 * kPi * y / 15.0);
-						masterCb.at(x, y) = cb;
-						masterCr.at(x, y) = cr;
-						curCb.at(x, y) = cb + nd(rng);
-						curCr.at(x, y) = cr + nd(rng);
+						masterCb.at(x, y) = tileCb.at(x & 7, y & 7);
+						masterCr.at(x, y) = tileCr.at(x & 7, y & 7);
+						curCb.at(x, y) = masterCb.at(x, y) + noiseCb.at(x & 7, y & 7);
+						curCr.at(x, y) = masterCr.at(x, y) + noiseCr.at(x & 7, y & 7);
 					}
 				}
 				const std::vector<double> baseGrain(static_cast<size_t>(cw * ch), 2.0);

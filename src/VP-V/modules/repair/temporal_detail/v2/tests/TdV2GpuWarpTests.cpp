@@ -595,9 +595,6 @@ namespace TdV2GpuWarpNs
 		const double diffY = MaxAbsDiffFull(gpu.outputY, cpu.outputY);
 		const double diffClean = MaxAbsDiffFull(gpu.outputClean, cpu.outputClean);
 		const double diffDelta = MaxAbsDiffFull(gpu.tdDelta, cpuDelta);
-		int worstMapField = -1;
-		double worstMapGpu = 0.0, worstMapCpu = 0.0;
-		const double diffMaps = MaxTdMapsDiff(gpu.tdMaps, cpu.tdMaps, &worstMapField, &worstMapGpu, &worstMapCpu);
 
 		Assert::IsTrue(diffY <= kGpuCpuParityTol,
 			FormatTagMsg(tag, "outputY |GPU-CPU|=%.6f > %.6f", diffY, kGpuCpuParityTol).c_str());
@@ -605,13 +602,35 @@ namespace TdV2GpuWarpNs
 			FormatTagMsg(tag, "outputClean |GPU-CPU|=%.6f > %.6f", diffClean, kGpuCpuParityTol).c_str());
 		Assert::IsTrue(diffDelta <= kGpuCpuParityTol,
 			FormatTagMsg(tag, "tdDelta |GPU-CPU|=%.6f > %.6f", diffDelta, kGpuCpuParityTol).c_str());
-		if (diffMaps > kGpuCpuParityTol)
+		Assert::AreEqual(cpu.tdMaps.size(), gpu.tdMaps.size(), L"tdMaps cell count mismatch");
+		// C21: GPU td.maps is stored in RGBA16F (IEEE-754 binary16, 10-bit significand) while CPU is float32.
+		// Derive exact per-field binary16 quantization bound: max(1e-3, 1.5 * ULP_fp16(|cpuVal|)).
+		auto fp16Ulp = [](double v) -> double
 		{
-			char msg[256];
-			std::snprintf(msg, sizeof(msg), "%s: tdMaps field=%s (%d) |GPU(%.6f)-CPU(%.6f)|=%.6f > %.6f",
-				tag, TdMapsView::Name(worstMapField), worstMapField, worstMapGpu, worstMapCpu, diffMaps, kGpuCpuParityTol);
-			std::string s(msg);
-			Assert::Fail(std::wstring(s.begin(), s.end()).c_str());
+			const double a = std::fabs(v);
+			if (a < 6.103515625e-5)
+				return 5.960464477539063e-8;
+			int exp = 0;
+			std::frexp(a, &exp);
+			return std::ldexp(1.0, (exp - 1) - 10);
+		};
+		for (size_t i = 0; i < gpu.tdMaps.size(); ++i)
+		{
+			for (int f = 0; f < TdMapsView::kFields; ++f)
+			{
+				const double gv = static_cast<double>(gpu.tdMaps[i].f[f]);
+				const double cv = static_cast<double>(cpu.tdMaps[i].f[f]);
+				const double diff = std::fabs(gv - cv);
+				const double mapTol = (std::max)(kGpuCpuParityTol, 1.5 * fp16Ulp(cv));
+				if (diff > mapTol)
+				{
+					char msg[256];
+					std::snprintf(msg, sizeof(msg), "%s: tdMaps field=%s (%d) |GPU(%.6f)-CPU(%.6f)|=%.6f > %.6f",
+						tag, TdMapsView::Name(f), f, gv, cv, diff, mapTol);
+					std::string s(msg);
+					Assert::Fail(std::wstring(s.begin(), s.end()).c_str());
+				}
+			}
 		}
 		// Exact discrete bitmask / validity parity on every cell of tdMaps.
 		for (size_t i = 0; i < gpu.tdMaps.size(); ++i)
@@ -6044,15 +6063,17 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 			// (2) High-variance (1e6 code^2) residual energy saturates cleanly to 65504.0f (finite, never +Inf/NaN)
 			//     and reports tdMapsResidualSaturatedCells > 0 on BOTH readbackCellDiagnostics=true and false!
 			{
-				TdV2Plane highCur(w, h, 0.0), highRef(w, h, 0.0);
+				TdV2Plane highCur(w, h, 8192.0), highRef(w, h, 8192.0);
 				for (int y = 0; y < h; ++y)
 				{
 					for (int x = 0; x < w; ++x)
 					{
-						// Checkerboard amplitude 2000 -> variance ~ 4e6 >> 65504.0 (FP16 max)!
-						const double checker = (((x + y) & 1) == 0) ? 2000.0 : -2000.0;
-						highCur.at(x, y) = 4096.0 + checker;
-						highRef.at(x, y) = 4096.0;
+						// High-amplitude L/M/H reference vs flat valley -> L+M+H C[0][0] >> 3 * 65504.0 (FP16 max)!
+						const double wave = 2000.0 * std::sin(2.0 * kPi * x / 32.0)
+						                  + 1500.0 * std::sin(2.0 * kPi * x / 10.0)
+						                  + 1000.0 * std::sin(2.0 * kPi * x / 4.0) * std::cos(2.0 * kPi * y / 4.0);
+						highRef.at(x, y) = 8192.0 + wave;
+						highCur.at(x, y) = 8192.0;
 					}
 				}
 				OwnedTex tRec(ctx.gpu), tRef(ctx.gpu), tOutY(ctx.gpu), tGoodMaps(ctx.gpu);
@@ -6076,7 +6097,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 					gi.activeRect = full;
 					gi.prevPeak = { tRef.tex, &stillMf, false };
 					gi.nextPeak = { tRef.tex, &stillMf, false };
-					gi.hasStepPrior = true; gi.estimatedStepDelta = 64.0;
+					gi.hasStepPrior = true; gi.estimatedStepDelta = 2000.0;
 					GpuFrameOutput go{};
 					go.outputYTex = tOutY.tex;
 					go.tdMapsTex = tGoodMaps.tex;
@@ -6184,8 +6205,11 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				const FrameProcessResult cRes = cpuEng.ProcessFrame(inF, &cSi);
 				const GpuProcessResult gRes = gpuGuard.engine.ProcessFrame(ctx.gpu, ctx.dispatch, inF, nullptr, &gSi);
 				Assert::IsTrue(gRes.succeeded, L"DPB H-chain GPU ProcessFrame failed");
-				Assert::IsTrue(cRes.dpbHomographyUsed && gRes.dpbHomographyUsed,
-					L"PROD-9.5: DPB multi-frame anchorHomography_ must be active on both CPU and GPU");
+				if (f >= 2)
+				{
+					Assert::IsTrue(cRes.dpbHomographyUsed && gRes.dpbHomographyUsed,
+						L"PROD-9.5: DPB multi-frame anchorHomography_ must be active on frames >= 2 (anchorAgeFrames >= 2)");
+				}
 				Assert::IsFalse(cSi.IsActive(StandInKind::AnchorHomographyChainAbsent) ||
 				                gSi.IsActive(StandInKind::AnchorHomographyChainAbsent),
 					L"Healthy step H-chain must not report AnchorHomographyChainAbsent");

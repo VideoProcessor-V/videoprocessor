@@ -444,10 +444,22 @@ namespace TdV2Sota1StepScaleNs
 				const float cnDef = gResDef.tdMaps[0].f[TdMapsView::kCodingNoise];
 				const float cnDark = gResScaled.tdMaps[0].f[TdMapsView::kCodingNoise];
 				const float cnTight = gResScaled.tdMaps[numCells - 1u].f[TdMapsView::kCodingNoise];
-				Assert::AreEqual(static_cast<double>(cnDef) * darkScale, static_cast<double>(cnDark), 1e-4,
-					L"TdMaps::kCodingNoise on dark cell must scale linearly by darkScale");
-				Assert::AreEqual(static_cast<double>(cnDef) * tightScale, static_cast<double>(cnTight), 1e-4,
-					L"TdMaps::kCodingNoise on tight cell must scale linearly by tightScale");
+				// C21: td.maps is RGBA16F (IEEE-754 binary16, 10-bit significand); derive exact 1.5-ULP tolerance.
+				auto fp16Ulp = [](double v) -> double
+				{
+					const double a = std::fabs(v);
+					if (a < 6.103515625e-5)
+						return 5.960464477539063e-8;
+					int exp = 0;
+					std::frexp(a, &exp);
+					return std::ldexp(1.0, (exp - 1) - 10);
+				};
+				const double expDark = static_cast<double>(cnDef) * darkScale;
+				const double expTight = static_cast<double>(cnDef) * tightScale;
+				Assert::AreEqual(expDark, static_cast<double>(cnDark), (std::max)(1e-3, 1.5 * fp16Ulp(expDark)),
+					L"TdMaps::kCodingNoise on dark cell must scale linearly by darkScale (within RGBA16F ULP)");
+				Assert::AreEqual(expTight, static_cast<double>(cnTight), (std::max)(1e-3, 1.5 * fp16Ulp(expTight)),
+					L"TdMaps::kCodingNoise on tight cell must scale linearly by tightScale (within RGBA16F ULP)");
 
 				// (c) High-AQ dark cell (scale > 1.0) unlocks STRICTLY larger lawful recovery than scale == 1.0 negative control!
 				const double rawDarkErr = RmsDiffRect(curClean, master, highAqRect);

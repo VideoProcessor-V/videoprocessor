@@ -3566,7 +3566,7 @@ namespace Tests
 					in0.activeRect = full; in0.isConfirmedPeak = true;
 					(void)eng.ProcessFrame(in0);
 
-					// Frame 1: healthy step -> dpbHomographyUsed == true!
+					// Frame 1: advance anchorAgeFrames_ to 1 -> 2 (prevPeak == frame-0 anchor so anchoredCarry waits for frame 2).
 					const TdV2Plane m1 = RenderMaster(w, h, dx, dy);
 					const TdV2Plane v1 = AddCodingError(m1, 10.0, 8201u, 0.0);
 					const CellMotionField mv1 = CellMotionField::Uniform(cw, ch, -dx, -dy, -dx, -dy, RegionMotionClass::Camera);
@@ -3577,23 +3577,37 @@ namespace Tests
 					in1.hasAnchorComposedMotion = true; in1.anchorComposedMotion = mv1;
 					in1.stepCameraHomography = step;
 					StandInRegistry si1;
-					const FrameProcessResult r1 = eng.ProcessFrame(in1, &si1);
-					Assert::IsTrue(r1.dpbHomographyUsed, L"Healthy step homography must activate dpbHomographyUsed");
+					(void)eng.ProcessFrame(in1, &si1);
 					Assert::IsFalse(si1.IsActive(StandInKind::AnchorHomographyChainAbsent));
 
-					// Frame 2: singular stepCameraHomography -> NonFiniteClosure + AnchorHomographyChainAbsent + dpbHomographyUsed == false!
-					Homography3x3 badStep{};
-					setH(badStep, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
-					FrameProcessInput in2 = in1;
-					in2.seq = 2;
-					in2.stepCameraHomography = badStep;
+					// Frame 2: anchorAgeFrames == 2 (prevPeak = m1 != m0) -> anchoredCarry activates with dpbHomographyUsed == true!
+					const TdV2Plane m2 = RenderMaster(w, h, 2.0 * dx, 2.0 * dy);
+					const TdV2Plane v2 = AddCodingError(m2, 10.0, 8202u, 0.0);
+					const CellMotionField mvAnc2 = CellMotionField::Uniform(cw, ch, -2.0 * dx, -2.0 * dy, -2.0 * dx, -2.0 * dy, RegionMotionClass::Camera);
+					FrameProcessInput in2{};
+					in2.seq = 2; in2.receivedY = v2; in2.cleanY = v2; in2.hasCleanSplit = true;
+					in2.activeRect = full; in2.hasStepPrior = true; in2.estimatedStepDelta = 20.0;
+					in2.prevPeak = { &m1, &mv1, false };
+					in2.hasAnchorComposedMotion = true; in2.anchorComposedMotion = mvAnc2;
+					in2.stepCameraHomography = step;
 					StandInRegistry si2;
 					const FrameProcessResult r2 = eng.ProcessFrame(in2, &si2);
-					AssertAllFinite(r2.outputY, L"Singular step homography must keep output finite");
-					Assert::IsFalse(r2.dpbHomographyUsed, L"Singular step homography must not use broken chain");
-					Assert::IsTrue(si2.IsActive(StandInKind::NonFiniteClosure),
+					Assert::IsTrue(r2.dpbHomographyUsed, L"Healthy step homography must activate dpbHomographyUsed on frame >= 2");
+					Assert::IsFalse(si2.IsActive(StandInKind::AnchorHomographyChainAbsent));
+
+					// Frame 3: singular stepCameraHomography -> NonFiniteClosure + AnchorHomographyChainAbsent + dpbHomographyUsed == false!
+					Homography3x3 badStep{};
+					setH(badStep, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+					FrameProcessInput in3 = in2;
+					in3.seq = 3;
+					in3.stepCameraHomography = badStep;
+					StandInRegistry si3;
+					const FrameProcessResult r3 = eng.ProcessFrame(in3, &si3);
+					AssertAllFinite(r3.outputY, L"Singular step homography must keep output finite");
+					Assert::IsFalse(r3.dpbHomographyUsed, L"Singular step homography must not use broken chain");
+					Assert::IsTrue(si3.IsActive(StandInKind::NonFiniteClosure),
 						L"Singular step homography must visibly engage NonFiniteClosure");
-					Assert::IsTrue(si2.IsActive(StandInKind::AnchorHomographyChainAbsent),
+					Assert::IsTrue(si3.IsActive(StandInKind::AnchorHomographyChainAbsent),
 						L"Broken chain after singular step must visibly engage AnchorHomographyChainAbsent");
 				}
 			}

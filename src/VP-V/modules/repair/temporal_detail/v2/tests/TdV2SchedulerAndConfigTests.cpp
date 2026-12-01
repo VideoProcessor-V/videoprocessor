@@ -1714,6 +1714,7 @@ namespace TdV2SchedulerConfigNs
 						if (key == "td_quality_signal") return "legacy_laplacian";
 						if (key == "td_stats_pooling") return "legacy_1x1";
 						if (key == "td_chroma_weights") return "reuse_luma";
+						if (key == "td_bokeh_match_delta") return "0.25";
 						if (key == "td_smooth_warp" || key == "td_hard_fb_gate" || key == "td_smooth_grain_guard") return "off";
 						return "on"; // default-off boolean toggles
 					};

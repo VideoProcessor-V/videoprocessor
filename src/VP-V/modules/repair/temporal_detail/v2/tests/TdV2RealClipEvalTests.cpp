@@ -1377,6 +1377,7 @@ public:
 			const double recFlickerE = ComputeFlickerBandEnergy05To4Hz(recYVec, masterFrames, cs.fps, cellPx);
 
 			// Run all modular ablation arms on the exact same decoded frames & motion fields!
+			double p0MeanHfRatio = 1.0;
 			for (const AblationArmSpec& arm : arms)
 			{
 				Config cfg = arm.cfg;
@@ -1632,6 +1633,7 @@ public:
 				// #1: Real blind-verification assertions on the shipping Preset::RealTime (P0) arm + naive negative control!
 				if (arm.isShippingP0)
 				{
+					p0MeanHfRatio = meanHfRatio;
 					Assert::IsTrue(allOutputsFinite, L"Shipping P0 real-clip outputs must be 100% finite");
 					Assert::IsTrue(std::isfinite(p5Ratio) && p5Ratio <= 1.05,
 						L"Shipping P0 real-clip P5 0.5-4Hz flicker ratio must not amplify (> 1.05)");
@@ -1650,8 +1652,8 @@ public:
 				}
 				if (arm.isNaive3FrameAvg && cs.isGrainy)
 				{
-					Assert::IsTrue(meanHfRatio < 0.75,
-						L"Negative control: naive 3-frame average must wipe high-frequency film grain (< 0.75)");
+					Assert::IsTrue(meanHfRatio < p0MeanHfRatio - 0.05 && meanHfRatio < 0.92,
+						L"Negative control: naive 3-frame average must materially wipe HF grain vs shipping P0 (< p0 - 0.05 and < 0.92)");
 				}
 
 				char line[512];

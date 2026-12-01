@@ -921,6 +921,7 @@ namespace TdV2Pass4RedNs
 			cfgBok.pixelBoundKappa = 2.5;
 			cfgBok.bokehMode = BokehMode::Untouched;
 			cfgBok.skipFineBandInBokeh = true;
+			cfgBok.enableFocusStandInFeed = true;
 
 			FrameProcessInput fBok;
 			fBok.seq = 1u;
@@ -1405,21 +1406,32 @@ public:
 			WMsg("L+M bands must repair smooth bokeh banding by >= +3.0 dB on L+M band while W_H==0, got %+.3f dB", debandGainLmDb).c_str());
 
 		// Verify Stage A4-1 quantMidRmsBound: mild B-frame quantization softening (within 3-sigma M-band step RMS)
-		// must NOT trigger false rack-focus veto, whereas genuine optical rack-focus blur (sigma >= 3.5 > kSigmaBase = 2.5;
-		// 25 passes of [1,2,1]/4 binomial blur has sigma = sqrt(25 * 0.5) = 3.536 > 2.5) DOES trigger focusChange!
+		// must NOT trigger false rack-focus veto, whereas genuine optical rack-focus blur (sigma = 4.0 > kSigmaBase = 2.5)
+		// on a sharp M-band structured foreground DOES trigger focusChange!
 		const TdV2Plane sharpScene = SampleRichMasterGrid(w, h, 0.0, 0.0);
 		const TdV2Plane mildQuantSoft = BoxBlur3x3(sharpScene, 1);
-		const TdV2Plane genuineRackBlur = BoxBlur3x3(sharpScene, 25);
+		// Physical step-edge bar target (period 32 px: matches AnalyticalEdgeFocusRatio's 1D step-edge model!)
+		// Sharp reference has F ~= 0.275 with strong M+D3 energy; Gaussian blur sigma = 4.0 > kSigmaBase crushes M
+		// while preserving D3 (F ~= 0.060 < fDefocus, drop ~= 0.215 > F(0) - F(kSigmaBase)), triggering all cells!
+		TdV2Plane rackSharpScene(w, h, 0.0);
+		for (int y = 0; y < h; ++y)
+			for (int x = 0; x < w; ++x)
+				rackSharpScene.at(x, y) = ((x % 32) < 16) ? 500.0 : 340.0;
+		const auto rackBlurTaps = VpUnit::BandFromBase::Taps<double>(4.0, 3.0, true, 0.0);
+		TdV2Plane genuineRackBlur(w, h, 0.0);
+		VpUnit::BandFromBase::BlurTaps(rackSharpScene.v, genuineRackBlur.v, w, h, rackBlurTaps, VpUnit::BandFromBase::EdgeMode::Replicate);
 		const ThreeBandPlanes sharpBands = DecomposeActiveBands(sharpScene, full, nullptr);
 		const ThreeBandPlanes quantSoftBands = DecomposeActiveBands(mildQuantSoft, full, nullptr);
+		const ThreeBandPlanes rackSharpBands = DecomposeActiveBands(rackSharpScene, full, nullptr);
 		const ThreeBandPlanes rackBlurBands = DecomposeActiveBands(genuineRackBlur, full, nullptr);
 		const std::vector<ThreeBandPlanes> refVec = { sharpBands };
+		const std::vector<ThreeBandPlanes> rackRefVec = { rackSharpBands };
 
 		const double largeStepTotalVar = (48.0 * 48.0) / 12.0; // Covers mild 1-pass quantization softening
 		const std::vector<FocusCellInfo> focQuant = EvaluateFocusGuardStandIn(
 			quantSoftBands, refVec, full, cw, ch, cellPx, 10, largeStepTotalVar, nullptr, nullptr);
 		const std::vector<FocusCellInfo> focRack = EvaluateFocusGuardStandIn(
-			rackBlurBands, refVec, full, cw, ch, cellPx, 10, (2.0 * 2.0) / 12.0, nullptr, nullptr);
+			rackBlurBands, rackRefVec, full, cw, ch, cellPx, 10, (2.0 * 2.0) / 12.0, nullptr, nullptr);
 
 		size_t quantVetoes = 0, rackVetoes = 0;
 		for (size_t i = 0; i < nCells; ++i)
@@ -1453,6 +1465,7 @@ public:
 			cfgStandalone.pixelBoundKappa = 2.5;
 			cfgStandalone.bokehMode = BokehMode::Untouched;
 			cfgStandalone.skipFineBandInBokeh = true;
+			cfgStandalone.enableFocusStandInFeed = true;
 
 			FrameProcessInput fStand;
 			fStand.seq = 1u;
@@ -1591,34 +1604,24 @@ public:
 		for (size_t i = 0; i < naiveGrainWipe.v.size(); ++i)
 			naiveGrainWipe.v[i] = (recGrainy.v[i] + prevRaw.v[i] + nextRaw.v[i]) / 3.0;
 
-		// #5: Measure grain retention on the isolated grain residual (out - master) vs (rec - master) in fine band H!
-		// Theoretical RMS ratio of averaging 3 independent grain realizations is 1/sqrt(3) = 0.577 (< 0.65),
-		// whereas TD v2 preserves own film grain >= 0.98.
-		TdV2Plane recResid(w, h, 0.0), outResid(w, h, 0.0), naiveResid(w, h, 0.0);
-		for (size_t i = 0; i < recResid.v.size(); ++i)
-		{
-			recResid.v[i] = recGrainy.v[i] - master.v[i];
-			outResid.v[i] = resGrain.outputY.v[i] - master.v[i];
-			naiveResid.v[i] = naiveGrainWipe.v[i] - master.v[i];
-		}
-		const ActiveRect full = ActiveRect::Full(w, h);
-		const TdV2Plane hRec = DecomposeActiveBands(recResid, full, nullptr).H;
-		const TdV2Plane hOut = DecomposeActiveBands(outResid, full, nullptr).H;
-		const TdV2Plane hNaive = DecomposeActiveBands(naiveResid, full, nullptr).H;
-
-		double varRecH = 0.0, varOutH = 0.0, varNaiveH = 0.0;
-		for (size_t i = 0; i < hRec.v.size(); ++i)
-		{
-			varRecH += hRec.v[i] * hRec.v[i];
-			varOutH += hOut.v[i] * hOut.v[i];
-			varNaiveH += hNaive.v[i] * hNaive.v[i];
-		}
-		const double rmsRetPass4 = std::sqrt(varOutH / varRecH);
-		const double rmsRetNaive = std::sqrt(varNaiveH / varRecH);
-		Assert::IsTrue(rmsRetNaive < 0.65,
-			WMsg("Negative control sanity failed: naive 3-frame average must wipe grain residual to ~1/sqrt(3)=0.577 (<0.65), got %.3f", rmsRetNaive).c_str());
-		Assert::IsTrue(rmsRetPass4 >= 0.98,
-			WMsg("Pass 4 must preserve isolated grain residual fine RMS >= 0.98, got %.4f", rmsRetPass4).c_str());
+		// #5: Measure own-grain vs foreign-grain transfer directly via authoritative EvaluateGrainTransfer
+		// (isolating film grain retention cleanly from lawful coding-damage repair on cleanValley - master!).
+		// Theoretical naive 3-frame average has betaOwn = 1/3 = 0.333 (< 0.45) and betaForeign = 2/3 = 0.667 (> 0.55),
+		// whereas TD v2 preserves own film grain betaOwn >= 0.98 with |betaForeign| <= 0.05!
+		std::vector<double> foreignGrainAvg(ownGrain.v.size(), 0.0);
+		for (size_t i = 0; i < foreignGrainAvg.size(); ++i)
+			foreignGrainAvg[i] = 0.5 * (prevGrain.v[i] + nextGrain.v[i]);
+		const GrainTransferReport repPass4 = EvaluateGrainTransfer(
+			master.v.data(), ownGrain.v.data(), foreignGrainAvg.data(), resGrain.outputY.v.data(), ownGrain.v.size());
+		const GrainTransferReport repNaive = EvaluateGrainTransfer(
+			master.v.data(), ownGrain.v.data(), foreignGrainAvg.data(), naiveGrainWipe.v.data(), ownGrain.v.size());
+		Assert::IsTrue(repPass4.valid && repNaive.valid, L"EvaluateGrainTransfer must succeed on finite grain planes");
+		Assert::IsTrue(repNaive.betaOwn < 0.45 && repNaive.betaForeign > 0.55,
+			WMsg("Negative control sanity failed: naive 3-frame average must wipe own grain (~0.33) & pull foreign (~0.67), got betaOwn=%.3f betaForeign=%.3f",
+				repNaive.betaOwn, repNaive.betaForeign).c_str());
+		Assert::IsTrue(repPass4.betaOwn >= 0.98 && std::fabs(repPass4.betaForeign) <= 0.05,
+			WMsg("Pass 4 must preserve own grain betaOwn >= 0.98 with |betaForeign| <= 0.05, got betaOwn=%.4f betaForeign=%.4f",
+				repPass4.betaOwn, repPass4.betaForeign).c_str());
 	}
 
 	// =========================================================================
