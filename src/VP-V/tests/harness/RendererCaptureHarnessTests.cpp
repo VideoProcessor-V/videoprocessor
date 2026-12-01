@@ -664,6 +664,7 @@ namespace
 			try { Release(); }
 			catch (...) {}
 		}
+		void SetModule(HMODULE module) { dll = module; }
 		void SetWindow(HWND window) { hwnd = window; }
 		void SetRenderer(IVideoRenderer* created, Destroy destroyFunction) { renderer = created; destroy = destroyFunction; }
 		void Started() { started = true; }
@@ -685,9 +686,13 @@ namespace
 			if (hwnd)
 				DestroyWindow(hwnd);
 			hwnd = nullptr;
+			if (dll)
+				FreeLibrary(dll);
+			dll = nullptr;
 		}
 
 	private:
+		HMODULE dll = nullptr;
 		IVideoRenderer* renderer = nullptr;
 		Destroy destroy = nullptr;
 		bool started = false;
@@ -724,7 +729,8 @@ namespace
 		if (json.size() < 5)
 			return codes;
 		const std::string png = json.substr(0, json.size() - 5) + ".png";
-		CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		struct ComGuard { bool uninit; ~ComGuard() { if (uninit) CoUninitialize(); } } comGuard{ SUCCEEDED(comHr) };
 		CComPtr<IWICImagingFactory> factory;
 		if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return codes;
 		CComPtr<IWICBitmapDecoder> decoder;
@@ -759,7 +765,8 @@ namespace
 		if (json.size() < 5)
 			return codes;
 		const std::string png = json.substr(0, json.size() - 5) + ".png";
-		CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		struct ComGuard { bool uninit; ~ComGuard() { if (uninit) CoUninitialize(); } } comGuard{ SUCCEEDED(comHr) };
 		CComPtr<IWICImagingFactory> factory;
 		if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return codes;
 		CComPtr<IWICBitmapDecoder> decoder;
@@ -828,7 +835,11 @@ namespace
 			"VP_TEST_HARNESS_BETA") == 0 && v && v[0] == '1'; std::free(v); return on; }();
 		const std::string dllPath = !g_harnessRendererDll.empty() ? g_harnessRendererDll :
 			folder + (betaFlavour ? "vprenderer-beta\\VideoProcessorVPRendererBeta.dll" : "vprenderer\\VideoProcessorVPRenderer.dll");
+		Callback callback;
+		Clock clock;
+		RunResources resources;
 		HMODULE dll = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+		resources.SetModule(dll);
 		Assert::IsNotNull(dll, (L"cannot load " + std::wstring(dllPath.begin(), dllPath.end())).c_str());
 		using Create = IVideoRenderer* (__cdecl*)(IRendererCallback*, uint32_t, HWND, ITimingClock*, bool, size_t,
 			VideoConversionOverride, const char*, VideoProcessorLibplaceboLogSink);
@@ -878,7 +889,6 @@ namespace
 		const bool fullscreen = onScreen && (g_harnessFullscreen >= 0 ? g_harnessFullscreen == 1 : fullscreenEnv);
 		// Fullscreen: an ordinary activated window (foreground, covering the
 		// screen) so presentation can bypass composition and report statistics.
-		RunResources resources;
 		HWND hwnd = CreateWindowExA(fullscreen ? WS_EX_TOPMOST : (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | (onScreen ? WS_EX_TOPMOST : 0)), wc.lpszClassName,
 			"VP capture harness", WS_POPUP, fullscreen ? 0 : onScreen ? screenW - 660 : -4000, fullscreen ? 0 : onScreen ? screenH - 420 : -4000,
 			fullscreen ? screenW : g_harnessWindowWidth, fullscreen ? screenH : g_harnessWindowHeight, nullptr, nullptr, wc.hInstance, nullptr);
@@ -887,8 +897,6 @@ namespace
 		ShowWindow(hwnd, fullscreen ? SW_SHOW : SW_SHOWNOACTIVATE);
 		if (fullscreen)
 			SetForegroundWindow(hwnd);
-		Callback callback;
-		Clock clock;
 		IVideoRenderer* renderer = create(&callback, 1, hwnd, &clock, true, g_harnessQueueCapacity,
 			VideoConversionOverride::VIDEOCONVERSION_NONE, configPath.c_str(), &CaptureLog);
 		result.created = renderer != nullptr;
@@ -2036,9 +2044,66 @@ namespace Tests
 			const ScratchCaptureFolder shots(L"vp-original-vs-bill");
 			const std::string ours = std::string(kStillPictureSettings) + "[vpv]\npipeline_original_pathway: on\n";
 			const std::string theirs = StripVpOnlyConfig(ours);
-			struct Case { const char* name; VideoFrameEncoding encoding; bool film; };
-			const Case cases[] = { { "v210 59.94", VideoFrameEncoding::V210, false },
-				{ "v210 23.976", VideoFrameEncoding::V210, true } };
+			struct Case
+			{
+				const char* name;
+				VideoFrameEncoding encoding;
+				bool film;
+				bool moving;
+				double pqNits;
+				bool applySnapshot;
+			};
+			// CC-02: preserve original static V210 SDR cases and expand with moving cadence (24 moving frames
+			// settling to deterministic content=24 across the capture window), P010 HDR10 PQ, and applySnapshot=true.
+			const Case cases[] = {
+				{ "v210 59.94", VideoFrameEncoding::V210, false, false, 0.0, false },
+				{ "v210 23.976", VideoFrameEncoding::V210, true, false, 0.0, false },
+				{ "v210 23.976 moving", VideoFrameEncoding::V210, true, true, 0.0, false },
+				{ "p010 hdr10 pq 59.94", VideoFrameEncoding::P010, false, false, 1000.0, false },
+				{ "v210 59.94 snapshot", VideoFrameEncoding::V210, false, false, 0.0, true }
+			};
+			// Non-triviality helper: computes R10 normalized pixel standard deviation from the exact captured PNG
+			// (derived bound: > 1.0 / 1023.0 = at least 1 ten-bit code of spatial contrast).
+			auto captureHashAndStdDev = [&](const Case& c, const std::string& extra, double& outStdDev) -> std::string {
+				outStdDev = 0.0;
+				FramePlan plan;
+				plan.captureAtSeconds = 2.5;
+				plan.retryRefusedCapture = true;
+				if (c.moving)
+					plan.step = [](int n) { return FrameStep{ true, n < 24 ? n : 24, 0 }; };
+				else
+					plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
+				g_harnessPqSourceNits = c.pqNits;
+				g_harnessApplySnapshot = c.applySnapshot;
+				RunResult r = Run(c.encoding, "standard", 5.0, c.film, extra, false, &plan);
+				std::string hash = CaptureHash(r);
+				if (hash.empty())
+				{
+					Logger::WriteMessage("RETRY original-vs-bill: no capture in the first run, running once more\n");
+					r = Run(c.encoding, "standard", 5.0, c.film, extra, false, &plan);
+					hash = CaptureHash(r);
+				}
+				if (!hash.empty() && !r.captureMetadata.empty())
+				{
+					int cw = 0, ch = 0;
+					const std::vector<int> codes = LoadCaptureCodesExact(r.captureMetadata, cw, ch);
+					if (cw > 0 && ch > 0 && !codes.empty())
+					{
+						double sum = 0.0, sumSq = 0.0;
+						for (int v : codes)
+						{
+							const double x = static_cast<double>(v) / 1023.0;
+							sum += x;
+							sumSq += x * x;
+						}
+						const double mean = sum / static_cast<double>(codes.size());
+						const double var = (std::max)(0.0, sumSq / static_cast<double>(codes.size()) - mean * mean);
+						outStdDev = std::sqrt(var);
+					}
+				}
+				return hash;
+			};
+			constexpr double kMinTenBitContrastStdDev = 1.0 / 1023.0;
 			g_harnessPlainConfig = true;   // restored by HarnessScope
 			// DIV-ORIG-01 (CLOSED 2026-11-11), owner decision R14-49: a SAME-ADAPTER comparison on the Windows
 			// default adapter. VP_TEST_ADAPTER is honoured only by VP-V's renderer and Bill's build has no adapter
@@ -2057,6 +2122,7 @@ namespace Tests
 			} envRestore;
 			_putenv_s("VP_TEST_ADAPTER", "");
 			std::string failures;
+			std::string v210BillHash;
 			for (const Case& c : cases)
 			{
 				// Bill first, then ours, both with the variable cleared (default adapter).
@@ -2064,16 +2130,21 @@ namespace Tests
 				_putenv_s("VP_TEST_ENTRANCE_ONCE", "");
 				_putenv_s("VP_TEST_ADAPTER", "");
 				g_harnessRendererDll = bill;
-				const std::string b = StillPictureHash(c.encoding, "standard", c.film, theirs);
+				double billStdDev = 0.0;
+				const std::string b = captureHashAndStdDev(c, theirs, billStdDev);
 				std::string adapterBill;
 				const bool billParsed = LastRunAdapterName(adapterBill);
 				g_harnessRendererDll.clear();
 				_putenv_s("VP_TEST_ENTRANCE_ONCE", envRestore.once.c_str());
 				_putenv_s("VP_TEST_ADAPTER", "");
-				const std::string a = StillPictureHash(c.encoding, "standard", c.film, ours);
+				double oursStdDev = 0.0;
+				const std::string a = captureHashAndStdDev(c, ours, oursStdDev);
 				std::string adapterOurs;
 				const bool oursParsed = LastRunAdapterName(adapterOurs);
-				Logger::WriteMessage((std::string("== ") + c.name + ": ours (original) " + a + ", bill " + b + "\n").c_str());
+				if (std::string(c.name) == "v210 59.94")
+					v210BillHash = b;
+				Logger::WriteMessage((std::string("== ") + c.name + ": ours (original) " + a + " (std=" + std::to_string(oursStdDev) +
+					"), bill " + b + " (std=" + std::to_string(billStdDev) + ")\n").c_str());
 				Logger::WriteMessage((std::string("   adapter: ours ") + (oursParsed ? adapterOurs : std::string("(not logged)")) +
 					", bill " + (billParsed ? adapterBill : std::string("(not logged)")) + "\n").c_str());
 				if (!envRestore.adapter.empty())
@@ -2095,8 +2166,35 @@ namespace Tests
 				const std::string vsBill = std::string(c.name) + " vs bill";
 				if (a.empty() || b.empty())
 					failures += std::string(c.name) + ": a capture is missing; ";
-				else if (a != b && !allowed(vsBill))
-					failures += vsBill + ": the Original pathway output differs (" + a + " vs " + b + "); ";
+				else
+				{
+					if (oursStdDev <= kMinTenBitContrastStdDev || billStdDev <= kMinTenBitContrastStdDev)
+						failures += std::string(c.name) + ": degenerate uniform capture (std ours=" +
+							std::to_string(oursStdDev) + ", bill=" + std::to_string(billStdDev) + "); ";
+					if (a != b && !allowed(vsBill))
+						failures += vsBill + ": the Original pathway output differs (" + a + " vs " + b + "); ";
+				}
+			}
+			// CC-02 mandatory in-test negative control: on the exact same V210 59.94 stimulus, running VP-V
+			// with pipeline_original_pathway off and a deterministic active VP-V stage (sdr_tone_shape knee
+			// + white headroom) MUST produce a different capture hash than Bill (vpvHash != billHash).
+			{
+				g_harnessRendererDll.clear();
+				_putenv_s("VP_TEST_ENTRANCE_ONCE", "");
+				_putenv_s("VP_TEST_ADAPTER", "");
+				const std::string vpvActive = std::string(kStillPictureSettings) +
+					"sdr_tone_shape: knee\nsdr_knee_start: 0.5\nsdr_knee_strength: 1.0\nsdr_white_headroom: 0.2\n"
+					"[vpv]\npipeline_original_pathway: off\n";
+				double vpvStdDev = 0.0;
+				const std::string vpvHash = captureHashAndStdDev(cases[0], vpvActive, vpvStdDev);
+				Logger::WriteMessage((std::string("== negative control (VP-V active vs Bill): vpv ") + vpvHash +
+					" (std=" + std::to_string(vpvStdDev) + "), bill " + v210BillHash + "\n").c_str());
+				if (vpvHash.empty())
+					failures += "negative control (VP-V active): capture missing; ";
+				else if (vpvStdDev <= kMinTenBitContrastStdDev)
+					failures += "negative control (VP-V active): degenerate uniform capture; ";
+				else if (!v210BillHash.empty() && vpvHash == v210BillHash)
+					failures += "negative control (VP-V active): vpvHash unexpectedly equals billHash; ";
 			}
 			Assert::IsTrue(failures.empty(), WideOf(failures).c_str());
 		}
@@ -2649,363 +2747,8 @@ namespace Tests
 			Assert::IsTrue(r.presented, (L"cold: frames presented\n" + r.Tail()).c_str());
 		}
 
-		TEST_METHOD(EveryProfileKeyChangesTheLiveSettingsFingerprint)
-		{
-			const HarnessScope harnessScope;
-			// Planner Q4 (2026-10-16): a profile edit is applied live only when it changes the
-			// renderer's effective-settings fingerprint. Structural: every key of an applied profile
-			// enters it, so the keys once missed (source_range, capture_upload, the Stage 12 keys) and
-			// a key not invented yet all change it; the same file twice gives the same fingerprint.
-			const std::string folder = Here();
-			HMODULE dll = LoadLibraryExA((folder + "vprenderer\\VideoProcessorVPRenderer.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-			Assert::IsNotNull(dll, L"the renderer DLL");
-			using Fingerprint = int(__cdecl*)(const char*, char*, int);
-			const auto fingerprintOf = reinterpret_cast<Fingerprint>(GetProcAddress(dll, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
-			Assert::IsNotNull(reinterpret_cast<void*>(fingerprintOf), L"the test export");
-			static std::atomic<int> freshConfig{ 0 };
-			// ConfigFile caches a load by file index, size and file times, so a same-size rewrite of one path inside a
-			// file-time tick can return the previous parse: write a fresh path per call and delete it after use.
-			auto fingerprint = [&](const std::string& extra) {
-				const std::string path = folder + "vp-fingerprint-test-" + std::to_string(freshConfig++) + ".cfg";
-				{
-					std::ofstream config(path, std::ios::trunc);
-					config << "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n" << extra;
-				}
-				std::vector<char> buffer(1 << 20);
-				const int length = fingerprintOf(path.c_str(), buffer.data(), static_cast<int>(buffer.size()));
-				DeleteFileA(path.c_str());
-				Assert::IsTrue(length > 0, L"fingerprint computed");
-				// Bill's merge (1940d790) put the file's content identity and its path first in the
-				// fingerprint. The path differs per call here (fresh file), and the identity alone would
-				// make any edit differ: compare the settings after both, so every key must still enter
-				// the settings part (structural check) and the same content gives the same settings.
-				const std::string full(buffer.data());
-				const size_t identityEnd = full.find('|');
-				const size_t pathEnd = identityEnd == std::string::npos ? std::string::npos : full.find('|', identityEnd + 1);
-				Assert::IsTrue(pathEnd != std::string::npos, L"fingerprint starts with identity|path|");
-				return std::make_pair(full.substr(0, identityEnd), full.substr(pathEnd + 1));
-			};
-			const auto baseFull = fingerprint("");
-			const std::string base = baseFull.second;
-			const auto again = fingerprint("");
-			Assert::AreEqual(baseFull.first, again.first, L"the same content gives the same content identity");
-			Assert::AreEqual(base, again.second, L"the same file gives the same fingerprint");
-			const char* const changes[] = { "source_range: full\n", "capture_upload: early\n", "source_resolution: 1080\n",
-				"source_resolution_auto_min_confidence: 0.9\n", "source_resolution_text_guard: off\n", "source_resolution_evidence_shots: 5\n", "source_resolution_evidence_seconds: 30\n", "optical_flow_global: off\n", "temporal_dither: off\n", "deband_vp: auto\n", "low_bitrate_handling: off\n",
-				"cnn_residual_stabilise: off\n", "ssim_residual_stabilise: off\n", "ssim_bitrate_aware: off\n",
-				"ssim_bitrate_floor: 0.5\n", "dejudder_strength: 0.25\n", "dejudder_object_strength: 0.5\n",
-				// Integration 2026-10-17: the engine's extras, the grain switches, dv_tunnel_fixes.
-				"optical_flow_global_fallback: off\n", "optical_flow_cost_trust: on\n", "optical_flow_fb_check: on\n",
-				"interpolation_grain: blend\n", "dejudder_source_warp_filter: bilinear\n", "deband_vp_grain_guard: off\n",
-				"deband_grain: on\n", "residual_stabilise_grain_guard: off\n", "dv_tunnel_fixes: off\n",
-				"deband_vp_grain_guard: veto\n", "deband_vp_exclusive: off\n",
-				"queue_timing_fixes: off\n", "cadence_class_fixes: off\n", "motion_history_fixes: off\n",   // hunt 2 group 5
-				"detail_pulse_stabilise: off\n", "detail_pulse_cap: 1.2\n", "texture_restore: statistical\n", "texture_restore_cap: 1.8\n",
-				"general_rate_fixes: off\n",   // fixed-constant batch 2026-10-18
-				"detail_pulse_fast: off\n",
-				"a_key_not_invented_yet: 1\n" };
-			for (const char* change : changes)
-				Assert::AreNotEqual(base, fingerprint(change).second,
-					(L"no fingerprint change for: " + std::wstring(change, change + strlen(change))).c_str());
-		}
-
-		// W2-C5b: optical_flow_on_demand parses on / off, keeps the default (auto) for an invalid value, and on / off change the
-		// live-apply fingerprint (an Apply reaches the renderer's PlanProducer block).
-		TEST_METHOD(OnDemandSettingParsesOnOffAndKeepsAutoForAnInvalidValue)
-		{
-			const HarnessScope harnessScope;
-			const std::string folder = Here();
-			HMODULE dll = LoadLibraryExA((folder + "vprenderer\\VideoProcessorVPRenderer.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-			Assert::IsNotNull(dll, L"the renderer DLL");
-			using Export = int(__cdecl*)(const char*, char*, int);
-			const auto fingerprintOf = reinterpret_cast<Export>(GetProcAddress(dll, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
-			const auto describe = reinterpret_cast<Export>(GetProcAddress(dll, "VideoProcessorLibplaceboDescribeSettingsForTest"));
-			Assert::IsNotNull(reinterpret_cast<void*>(fingerprintOf), L"the fingerprint export");
-			Assert::IsNotNull(reinterpret_cast<void*>(describe), L"the describe export");
-			static std::atomic<int> freshConfig{ 0 };
-			auto call = [&](Export function, const std::string& text) {
-				const std::string path = folder + "vp-on-demand-key-test-" + std::to_string(freshConfig++) + ".cfg";
-				{
-					std::ofstream config(path, std::ios::trunc | std::ios::binary);
-					config << text;
-				}
-				std::vector<char> buffer(1 << 20);
-				const int length = function(path.c_str(), buffer.data(), static_cast<int>(buffer.size()));
-				DeleteFileA(path.c_str());
-				Assert::IsTrue(length > 0, L"the export ran");
-				return std::string(buffer.data());
-			};
-			// the fingerprint starts with the content identity and the (fresh) config path, which differ on every call:
-			// compare only the settings part after identity|path|, as EveryProfileKeyChangesTheLiveSettingsFingerprint does
-			auto settingsPart = [](const std::string& full) {
-				const size_t identityEnd = full.find('|');
-				const size_t pathEnd = identityEnd == std::string::npos ? std::string::npos : full.find('|', identityEnd + 1);
-				Assert::IsTrue(pathEnd != std::string::npos, L"fingerprint starts with identity|path|");
-				return full.substr(pathEnd + 1);
-			};
-			auto value = [](const std::string& dump) {
-				const std::string key = "\noptical_flow_on_demand=";
-				const size_t at = dump.find(key);
-				if (at == std::string::npos) return std::string("(missing)");
-				const size_t start = at + key.size();
-				return dump.substr(start, dump.find('\n', start) - start);
-			};
-			const std::string head = "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n";
-			const std::string baseFingerprint = settingsPart(call(fingerprintOf, head));
-			Assert::AreEqual(std::string("auto"), value(call(describe, head)), L"the default");
-			Assert::AreEqual(std::string("on"), value(call(describe, head + "optical_flow_on_demand: on\n")));
-			Assert::AreEqual(std::string("off"), value(call(describe, head + "optical_flow_on_demand: off\n")));
-			Assert::AreEqual(std::string("on"), value(call(describe, head + "optical_flow_on_demand: ON\n")), L"names are normalised");
-			Assert::AreEqual(std::string("auto"), value(call(describe, head + "optical_flow_on_demand: sometimes\n")),
-				L"an invalid value keeps the default");
-			// (the invalid value is checked through the parsed value above, as the other key tests do; on / off must
-			// change the settings part of the fingerprint)
-			Assert::AreNotEqual(baseFingerprint, settingsPart(call(fingerprintOf, head + "optical_flow_on_demand: on\n")), L"on reaches the renderer");
-			Assert::AreNotEqual(baseFingerprint, settingsPart(call(fingerprintOf, head + "optical_flow_on_demand: off\n")), L"off reaches the renderer");
-		}
-
-		// Integration 2026-10-17: the keys the merge brought (the engine's extras, the
-		// grain switches, dv_tunnel_fixes) are parsed, dumped and change the live and the
-		// rebuild-independent settings; at profile defaults the interpolator keeps grain
-		// (preserve) and the source warp is Catmull-Rom; the sample configuration's
-		// [vprenderer.motion.Default] reaches the motion settings.
-		TEST_METHOD(IntegrationKeysReachTheSettingsAndTheirDefaultsAreFaithful)
-		{
-			const HarnessScope harnessScope;
-			const std::string folder = Here();
-			HMODULE dll = LoadLibraryExA((folder + "vprenderer\\VideoProcessorVPRenderer.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-			Assert::IsNotNull(dll, L"the renderer DLL");
-			using Export = int(__cdecl*)(const char*, char*, int);
-			const auto fingerprintOf = reinterpret_cast<Export>(GetProcAddress(dll, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
-			const auto describe = reinterpret_cast<Export>(GetProcAddress(dll, "VideoProcessorLibplaceboDescribeSettingsForTest"));
-			Assert::IsNotNull(reinterpret_cast<void*>(fingerprintOf), L"the fingerprint export");
-			Assert::IsNotNull(reinterpret_cast<void*>(describe), L"the describe export");
-			static std::atomic<int> freshConfig{ 0 };
-			// ConfigFile caches a load by file index, size and file times, so a same-size rewrite of one path inside a
-			// file-time tick can return the previous parse: write a fresh path per call and delete it after use.
-			auto call = [&](Export function, const std::string& text) {
-				const std::string path = folder + "vp-integration-keys-test-" + std::to_string(freshConfig++) + ".cfg";
-				{
-					std::ofstream config(path, std::ios::trunc | std::ios::binary);
-					config << text;
-				}
-				std::vector<char> buffer(1 << 20);
-				const int length = function(path.c_str(), buffer.data(), static_cast<int>(buffer.size()));
-				DeleteFileA(path.c_str());
-				Assert::IsTrue(length > 0, L"the export ran");
-				return std::string(buffer.data());
-			};
-			const std::string head = "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n";
-			const std::string baseDump = call(describe, head);
-			const std::string baseFingerprint = call(fingerprintOf, head);
-			auto line = [](const std::string& dump, const std::string& key) {
-				const size_t at = dump.find("\n" + key + "=");
-				if (at == std::string::npos) return std::string();
-				const size_t start = at + key.size() + 2;
-				return dump.substr(start, dump.find('\n', start) - start);
-			};
-			// Profile defaults: the faithful grain paths and the restore switches on.
-			const std::pair<const char*, const char*> defaults[] = {
-				{ "interpolation_grain", "preserve" }, { "dejudder_source_warp_filter", "catmull" },
-				{ "deband_vp_grain_guard", "on" }, { "deband_grain", "off" }, { "residual_stabilise_grain_guard", "on" },
-				{ "deband_vp_exclusive", "on" },
-				{ "optical_flow_global_fallback", "on" }, { "optical_flow_cost_trust", "off" }, { "optical_flow_fb_check", "off" },
-				{ "dv_tunnel_fixes", "on" }, { "queue_timing_fixes", "on" }, { "general_rate_fixes", "on" }, { "efficiency_fixes", "on" } };
-			for (const auto& entry : defaults)
-				Assert::AreEqual(std::string(entry.second), line(baseDump, entry.first),
-					(L"default of " + std::wstring(entry.first, entry.first + strlen(entry.first))).c_str());
-			// Each key flipped: its dump line and the fingerprint change.
-			const std::pair<const char*, const char*> flips[] = {
-				{ "interpolation_grain", "blend" }, { "dejudder_source_warp_filter", "bilinear" },
-				{ "deband_vp_grain_guard", "off" }, { "deband_grain", "on" }, { "residual_stabilise_grain_guard", "off" },
-				{ "deband_vp_grain_guard", "veto" }, { "deband_vp_exclusive", "off" },
-				{ "optical_flow_global_fallback", "off" }, { "optical_flow_cost_trust", "on" }, { "optical_flow_fb_check", "on" },
-				{ "dv_tunnel_fixes", "off" }, { "queue_timing_fixes", "off" }, { "general_rate_fixes", "off" }, { "efficiency_fixes", "off" } };
-			for (const auto& flip : flips)
-			{
-				const std::string text = head + flip.first + ": " + flip.second + "\n";
-				const std::wstring name(flip.first, flip.first + strlen(flip.first));
-				Assert::AreEqual(std::string(flip.second), line(call(describe, text), flip.first), (L"parsed: " + name).c_str());
-				Assert::AreNotEqual(baseFingerprint, call(fingerprintOf, text), (L"fingerprint: " + name).c_str());
-			}
-			// The sample's renamed motion section reaches the motion settings (a value
-			// changed from the default so the read is visible).
-			std::string repository = __FILE__;
-			std::replace(repository.begin(), repository.end(), '/', '\\');
-			repository.resize(repository.rfind("\\src\\VP-V\\tests\\"));
-			std::ifstream sampleFile(repository + "\\VideoProcessor.cfg", std::ios::binary);
-			std::string sample((std::istreambuf_iterator<char>(sampleFile)), std::istreambuf_iterator<char>());
-			Assert::IsFalse(sample.empty(), L"the sample configuration");
-			const std::string sampleDump = call(describe, sample);
-			Assert::IsFalse(line(sampleDump, "motion").empty(), L"motion settings dumped");
-			const std::string motionSection = "[vprenderer.motion.Default]";
-			const size_t at = sample.find(motionSection);
-			Assert::IsTrue(at != std::string::npos, L"the sample's motion profile");
-			std::string changed = sample;
-			const size_t smooth = changed.find("smooth_motion: off", at);
-			Assert::IsTrue(smooth != std::string::npos, L"the sample's smooth_motion");
-			changed.replace(smooth, strlen("smooth_motion: off"), "smooth_motion: always");
-			const std::string motion = line(call(describe, changed), "motion");
-			Assert::IsTrue(motion.find("|always|") != std::string::npos,
-				(L"the motion profile's smooth_motion was read: " + std::wstring(motion.begin(), motion.end())).c_str());
-		}
-
-		// Hunt 2 (picture C): nls_sampling and source_coding_fixes are parsed and dumped, default
-		// to the faithful / fixed paths, and change the fingerprint (applied live).
-		TEST_METHOD(Hunt2PictureKeysReachTheSettings)
-		{
-			const HarnessScope harnessScope;
-			const std::string folder = Here();
-			HMODULE dll = LoadLibraryExA((folder + "vprenderer\\VideoProcessorVPRenderer.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-			Assert::IsNotNull(dll, L"the renderer DLL");
-			using Export = int(__cdecl*)(const char*, char*, int);
-			const auto fingerprintOf = reinterpret_cast<Export>(GetProcAddress(dll, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
-			const auto describe = reinterpret_cast<Export>(GetProcAddress(dll, "VideoProcessorLibplaceboDescribeSettingsForTest"));
-			Assert::IsNotNull(reinterpret_cast<void*>(fingerprintOf), L"the fingerprint export");
-			Assert::IsNotNull(reinterpret_cast<void*>(describe), L"the describe export");
-			static std::atomic<int> freshConfig{ 0 };
-			// ConfigFile caches a load by file index, size and file times, so a same-size rewrite of one path inside a
-			// file-time tick can return the previous parse: write a fresh path per call and delete it after use.
-			auto call = [&](Export function, const std::string& text) {
-				const std::string path = folder + "vp-hunt2-picture-keys-test-" + std::to_string(freshConfig++) + ".cfg";
-				{
-					std::ofstream config(path, std::ios::trunc | std::ios::binary);
-					config << text;
-				}
-				std::vector<char> buffer(1 << 20);
-				const int length = function(path.c_str(), buffer.data(), static_cast<int>(buffer.size()));
-				DeleteFileA(path.c_str());
-				Assert::IsTrue(length > 0, L"the export ran");
-				return std::string(buffer.data());
-			};
-			auto line = [](const std::string& dump, const std::string& key) {
-				const size_t at = dump.find("\n" + key + "=");
-				if (at == std::string::npos) return std::string();
-				const size_t start = at + key.size() + 2;
-				return dump.substr(start, dump.find('\n', start) - start);
-			};
-			const std::string head = "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n";
-			const std::string baseDump = call(describe, head);
-			const std::string baseFingerprint = call(fingerprintOf, head);
-			Assert::AreEqual(std::string("catmull"), line(baseDump, "nls_sampling"), L"nls_sampling defaults to Catmull-Rom");
-			Assert::AreEqual(std::string("on"), line(baseDump, "source_coding_fixes"), L"source_coding_fixes defaults on");
-			const std::pair<const char*, const char*> flips[] = { { "nls_sampling", "bilinear" }, { "source_coding_fixes", "off" } };
-			for (const auto& flip : flips)
-			{
-				const std::string text = head + flip.first + ": " + flip.second + "\n";
-				const std::wstring name(flip.first, flip.first + strlen(flip.first));
-				Assert::AreEqual(std::string(flip.second), line(call(describe, text), flip.first), (L"parsed: " + name).c_str());
-				Assert::AreNotEqual(baseFingerprint, call(fingerprintOf, text), (L"fingerprint: " + name).c_str());
-			}
-		}
-
-		// SID r2 (owner 2026-11-11): source_geometry_detect round-trips through the profile read and the settings dump,
-		// defaults to all (wide recognition), keeps a list as written, and changes the fingerprint.
-		TEST_METHOD(SourceGeometryDetectReachesTheSettings)
-		{
-			const HarnessScope harnessScope;
-			const std::string folder = Here();
-			HMODULE dll = LoadLibraryExA((folder + "vprenderer\\VideoProcessorVPRenderer.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-			Assert::IsNotNull(dll, L"the renderer DLL");
-			using Export = int(__cdecl*)(const char*, char*, int);
-			const auto fingerprintOf = reinterpret_cast<Export>(GetProcAddress(dll, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
-			const auto describe = reinterpret_cast<Export>(GetProcAddress(dll, "VideoProcessorLibplaceboDescribeSettingsForTest"));
-			Assert::IsNotNull(reinterpret_cast<void*>(fingerprintOf), L"the fingerprint export");
-			Assert::IsNotNull(reinterpret_cast<void*>(describe), L"the describe export");
-			static std::atomic<int> freshConfig{ 0 };
-			auto call = [&](Export function, const std::string& text) {
-				const std::string path = folder + "vp-geometry-detect-test-" + std::to_string(freshConfig++) + ".cfg";
-				{
-					std::ofstream config(path, std::ios::trunc | std::ios::binary);
-					config << text;
-				}
-				std::vector<char> buffer(1 << 20);
-				const int length = function(path.c_str(), buffer.data(), static_cast<int>(buffer.size()));
-				DeleteFileA(path.c_str());
-				Assert::IsTrue(length > 0, L"the export ran");
-				return std::string(buffer.data());
-			};
-			auto line = [](const std::string& dump, const std::string& key) {
-				const size_t at = dump.find("\n" + key + "=");
-				if (at == std::string::npos) return std::string("<missing>");
-				const size_t start = at + key.size() + 2;
-				return dump.substr(start, dump.find('\n', start) - start);
-			};
-			const std::string head = "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n";
-			const std::string baseFingerprint = call(fingerprintOf, head);
-			Assert::AreEqual(std::string("all"), line(call(describe, head), "source_geometry_detect"), L"default: all (wide)");
-			const char* values[] = { "conventional", "hdv_1440x1080, dvcprohd_960x720", "all" };
-			for (const char* v : values)
-			{
-				const std::string text = head + "source_geometry_detect: " + v + "\n";
-				const std::wstring name(v, v + strlen(v));
-				Assert::AreEqual(std::string(v), line(call(describe, text), "source_geometry_detect"), (L"round trip: " + name).c_str());
-				if (std::string(v) != "all")
-					Assert::AreNotEqual(baseFingerprint, call(fingerprintOf, text), (L"fingerprint: " + name).c_str());
-			}
-		}
-
-		// docs/VP-detail-restore.md (2026-10-17): detail_pulse_stabilise / detail_pulse_cap /
-		// texture_restore / texture_restore_cap are parsed, dumped and change the fingerprint
-		// (applied live); the defaults are on / 1.35 / off / 1.5; out-of-range caps keep the default.
-		TEST_METHOD(DetailRestoreKeysReachTheSettings)
-		{
-			const HarnessScope harnessScope;
-			const std::string folder = Here();
-			HMODULE dll = LoadLibraryExA((folder + "vprenderer\\VideoProcessorVPRenderer.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-			Assert::IsNotNull(dll, L"the renderer DLL");
-			using Export = int(__cdecl*)(const char*, char*, int);
-			const auto fingerprintOf = reinterpret_cast<Export>(GetProcAddress(dll, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
-			const auto describe = reinterpret_cast<Export>(GetProcAddress(dll, "VideoProcessorLibplaceboDescribeSettingsForTest"));
-			Assert::IsNotNull(reinterpret_cast<void*>(fingerprintOf), L"the fingerprint export");
-			Assert::IsNotNull(reinterpret_cast<void*>(describe), L"the describe export");
-			static std::atomic<int> freshConfig{ 0 };
-			// ConfigFile caches a load by file index, size and file times, so a same-size rewrite of one path inside a
-			// file-time tick can return the previous parse: write a fresh path per call and delete it after use.
-			auto call = [&](Export function, const std::string& text) {
-				const std::string path = folder + "vp-detail-restore-keys-test-" + std::to_string(freshConfig++) + ".cfg";
-				{
-					std::ofstream config(path, std::ios::trunc | std::ios::binary);
-					config << text;
-				}
-				std::vector<char> buffer(1 << 20);
-				const int length = function(path.c_str(), buffer.data(), static_cast<int>(buffer.size()));
-				DeleteFileA(path.c_str());
-				Assert::IsTrue(length > 0, L"the export ran");
-				return std::string(buffer.data());
-			};
-			auto line = [](const std::string& dump, const std::string& key) {
-				const size_t at = dump.find("\n" + key + "=");
-				if (at == std::string::npos) return std::string();
-				const size_t start = at + key.size() + 2;
-				return dump.substr(start, dump.find('\n', start) - start);
-			};
-			const std::string head = "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n";
-			const std::string baseDump = call(describe, head);
-			const std::string baseFingerprint = call(fingerprintOf, head);
-			const std::pair<const char*, const char*> defaults[] = {
-				// DPTR-OFF: detail_pulse_stabilise default on -> off (owner 2026-11-11 19:39; doc 91 :106; decision log 11-11 evening).
-				{ "detail_pulse_stabilise", "off" }, { "detail_pulse_cap", "1.35" }, { "texture_restore", "off" }, { "texture_restore_cap", "1.5" },
-				{ "detail_pulse_fast", "on" } };
-			for (const auto& entry : defaults)
-				Assert::AreEqual(std::string(entry.second), line(baseDump, entry.first),
-					(L"default of " + std::wstring(entry.first, entry.first + strlen(entry.first))).c_str());
-			const std::pair<const char*, const char*> flips[] = {
-				// DPTR-OFF: the flip must differ from the (new) default, so it is now "on" (same decision).
-				{ "detail_pulse_stabilise", "on" }, { "detail_pulse_cap", "1.2" }, { "texture_restore", "statistical" }, { "texture_restore_cap", "1.8" },
-				{ "detail_pulse_fast", "off" } };
-			for (const auto& flip : flips)
-			{
-				const std::string text = head + flip.first + ": " + flip.second + "\n";
-				const std::wstring name(flip.first, flip.first + strlen(flip.first));
-				Assert::AreEqual(std::string(flip.second), line(call(describe, text), flip.first), (L"parsed: " + name).c_str());
-				Assert::AreNotEqual(baseFingerprint, call(fingerprintOf, text), (L"fingerprint: " + name).c_str());
-			}
-			// Out of range / not a choice: the default is kept.
-			Assert::AreEqual(std::string("1.35"), line(call(describe, head + "detail_pulse_cap: 1.9\n"), "detail_pulse_cap"), L"cap above the range");
-			Assert::AreEqual(std::string("1.5"), line(call(describe, head + "texture_restore_cap: 0.5\n"), "texture_restore_cap"), L"cap below the range");
-			Assert::AreEqual(std::string("off"), line(call(describe, head + "texture_restore: neural\n"), "texture_restore"), L"not a choice");
-		}
+		// CC-10: the 6 pure-CPU DLL-export settings tests moved to src/VP-V/tests/RendererHarnessSettingsCpuTests.cpp
+		// so they run in the default Cpu lane without Cpu exemptions.
 
 		// For the lead's lead (never run by the plumbing agent): the source-resolution monitor reads the
 		// original frame, so its reading is the same with both stages on and off. The same still 4K
@@ -3309,14 +3052,12 @@ namespace Tests
 				// so the same still picture gave one of two codes in either mode (off and on swapped them
 				// run to run). The occlusion mask alone keeps the estimate on film (B uploaded, the reuse
 				// path exercised) without extras: every present is a main one.
-				// WAIVER-FIXA-EF-01 (2026-11-15, premise only; assertions unchanged): since W2-C1 C1-4 (3472fd439, VectorDemand.h
-				// "the occlusion mask alone, with no starter running, is a refused start"; DejudderPolicy::Decide reads
-				// occlusionMaskServed) the mask alone no longer runs the estimate, so neither run estimated and the first
-				// assertion below failed at base 8b8883528 and at C4. The estimate gets the de-judder's standing demand
-				// (dejudder_strength 0.25, as T-TH-SM-01 9056bddea did for the same W2-C1 cause). Gate r3's concern: the run is
-				// off screen (onScreen false: never fullscreen), where the extras hold for want of display timing ("timing not
-				// known: display rate"), and render_ahead is pinned off (no open-loop extras), so every present is a main one.
-				// If a machine does present extras off screen (r3 saw it at strength 1.0), the identity assertion below shows it.
+				// W2-C1 C1-4 (3472fd439, VectorDemand.h: "the occlusion mask alone, with no starter running, is a refused start";
+				// DejudderPolicy::Decide reads occlusionMaskServed): the mask alone no longer runs the estimate, so the estimate
+				// gets the de-judder's standing demand (dejudder_strength 0.25, as T-TH-SM-01 9056bddea did). Gate r3's concern:
+				// the run is off screen (onScreen false: never fullscreen), where the extras hold for want of display timing
+				// ("timing not known: display rate"), and render_ahead is pinned off (no open-loop extras), so every present is
+				// a main one. If a machine does present extras off screen (r3 saw it at strength 1.0), the identity assertion below shows it.
 				const std::string extra = std::string("dejudder_strength: 0.25\nocclusion_mask: on\nrender_ahead: off\nefficiency_fixes: ") + (fixes ? "on" : "off") +
 					"\n[vprenderer.Default]\ndithering: off\ndeband: off\n";
 				const RunResult r = Run(VideoFrameEncoding::V210, capturePath, 4.5, true, extra, false, &plan);
@@ -6090,6 +5831,48 @@ namespace Tests
 			Assert::IsTrue(failures.empty(), std::wstring(failures.begin(), failures.end()).c_str());
 		}
 
+		// CC-16: dedicated on-screen leg for closed-loop source-warp extras (runs under run_chain_gate.ps1 -OnScreen).
+		// Fails closed when display timing is absent (SKIP-NO-DISPLAY-TIMING fails -OnScreen) and asserts real
+		// processed-A extras with zero history breaks plus a same-input pipeline_entrance_once: off negative control.
+		BEGIN_TEST_METHOD_ATTRIBUTE(EntranceOnceClosedLoopSourceWarpExtrasOnScreen)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuOnScreen")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EntranceOnceClosedLoopSourceWarpExtrasOnScreen)
+		{
+			const HarnessScope harnessScope;
+			if (!OnScreenOptIn("EntranceOnceClosedLoopSourceWarpExtrasOnScreen")) return;
+			if (!RequireHardwareOrSkip("EntranceOnceClosedLoopSourceWarpExtrasOnScreen")) return;
+			g_harnessQueueTarget = 5;
+			const std::string stages = "source_resolution: 720\ndeband_vp: on\n";
+			const std::string baseExtra = "dejudder_strength: 0.25\ndejudder_warp_stage: source\n" + stages;
+			FramePlan plan = RatePlan(24000.0 / 1001.0);
+			plan.rateNumerator = 24000;
+			plan.rateDenominator = 1001;
+			const RunResult onRun = Run(VideoFrameEncoding::V210, "gpu", 7.0, true,
+				baseExtra + "[vpv]\npipeline_entrance_once: on\n", true, &plan);
+			bool displayRateKnown = false;
+			for (const std::string& line : onRun.log)
+			{
+				const size_t at = line.find("De-judder phase: cadence");
+				const size_t hz = at == std::string::npos ? std::string::npos : line.find(", display ", at);
+				if (hz != std::string::npos && std::atof(line.c_str() + hz + 10) > 0.0)
+					displayRateKnown = true;
+			}
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::DisplayTiming,
+				"EntranceOnceClosedLoopSourceWarpExtrasOnScreen", displayRateKnown, onRun.dejudderStatus))
+				return;
+			const EntranceOnceCounters kOn = ReadEntranceOnce(onRun);
+			Assert::IsTrue(onRun.presented, (L"on-screen closed-loop run presented\n" + onRun.Tail()).c_str());
+			Assert::IsTrue(kOn.found && kOn.pictures > 0, (L"closed-loop source-warp extras rendered from processed A\n" + onRun.Tail()).c_str());
+			Assert::AreEqual(0ull, kOn.breaks, (L"zero stateful history breaks\n" + onRun.Tail()).c_str());
+			// Same-input negative control: pipeline_entrance_once: off must not emit B3 counters.
+			const RunResult offRun = Run(VideoFrameEncoding::V210, "gpu", 7.0, true,
+				baseExtra + "[vpv]\npipeline_entrance_once: off\n", true, &plan);
+			const EntranceOnceCounters kOff = ReadEntranceOnce(offRun);
+			Assert::IsTrue(offRun.presented, (L"negative control run presented\n" + offRun.Tail()).c_str());
+			Assert::IsFalse(kOff.found, (L"negative control: B3 counters absent when pipeline_entrance_once is off\n" + offRun.Tail()).c_str());
+		}
+
 		// ---- B3 real-clip acceptance (ADR-0024) ------------------------------------------------
 		// A real clip's frames (yuv422p10le from ffmpeg, letterboxed into 1920x1080) as v210 buffers
 		// for the harness's picture list (g_harnessDvFrames: one raw frame per content index).
@@ -6253,18 +6036,20 @@ namespace Tests
 				return text.substr(from, to == std::string::npos ? std::string::npos : to - from); };
 			int pw = 0, ph = 0;
 			const std::vector<int> reference = plain.empty() ? std::vector<int>() : LoadCaptureCodesExact(plain.back(), pw, ph);
+			auto countDiffering = [](const std::vector<int>& a, const std::vector<int>& b) -> size_t {
+				if (a.size() != b.size() || a.empty()) return static_cast<size_t>(-1);
+				size_t differing = 0;
+				for (size_t i = 0; i + 2 < a.size(); i += 3)
+					differing += (a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2]) ? 1 : 0;
+				return differing;
+			};
 			size_t worst = 0;
 			std::string counts;
 			for (const std::string& json : timeline)
 			{
 				int w = 0, h = 0;
 				const std::vector<int> rgb = LoadCaptureCodesExact(json, w, h);
-				size_t differing = 0;
-				if (w > 0 && w == pw && h == ph && rgb.size() == reference.size())
-					for (size_t i = 0; i + 2 < rgb.size(); i += 3)
-						differing += (rgb[i] != reference[i] || rgb[i + 1] != reference[i + 1] || rgb[i + 2] != reference[i + 2]) ? 1 : 0;
-				else
-					differing = static_cast<size_t>(-1);
+				const size_t differing = (w > 0 && w == pw && h == ph) ? countDiffering(rgb, reference) : static_cast<size_t>(-1);
 				worst = (std::max)(worst, differing);
 				counts += std::to_string(differing) + " ";
 				Logger::WriteMessage(("   capture " + std::to_string(differing) + " px: " + drawDebugOf(json) + "\n").c_str());
@@ -6275,16 +6060,18 @@ namespace Tests
 				counts + "\n").c_str());
 			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
 			Assert::IsFalse(plain.empty() || timeline.empty(), L"captures");
-			// KNOWN GAP (docs/design 3.8c, 2026-10-24): some timeline pictures land on a second
-			// deterministic near-black state (1757 or 2670 differing pixels, the same count as the
-			// start-up settling of the plain draws) - a dark-level stage keyed by the picture type, not
-			// the vectors. Until it is found the threshold is reported, not asserted; VP_TEST_NEAR_BLACK_STRICT=1
-			// asserts it (the regression test once the stage is fixed).
-			char strict[8] = {};
-			if (GetEnvironmentVariableA("VP_TEST_NEAR_BLACK_STRICT", strict, sizeof(strict)) > 0 && std::string(strict) == "1")
-				Assert::IsTrue(worst <= 64, (L"timeline pictures differ from the plain draw in " + std::to_wstring(worst) + L" pixels (at most 64)").c_str());
-			else if (worst > 64)
-				Logger::WriteMessage(("   KNOWN-GAP near-black: " + std::to_string(worst) + " pixels (threshold 64 not asserted)\n").c_str());
+			Assert::IsTrue(pw == 1920 && ph == 1080, L"reference capture must be 1920x1080");
+			Assert::IsTrue(worst != static_cast<size_t>(-1), L"every timeline capture must match reference dimensions");
+			// CC-07 in-test negative control: perturbing 65 pixels by >1 code must trip the >64 threshold.
+			{
+				std::vector<int> perturbed = reference;
+				for (size_t px = 0; px < 65 && px * 3 < perturbed.size(); ++px)
+					perturbed[px * 3] = (perturbed[px * 3] + 2) & 1023;
+				Assert::AreEqual<size_t>(65, countDiffering(perturbed, reference),
+					L"negative control: 65 perturbed pixels must exceed the 64-pixel bar");
+			}
+			// CC-07: unconditionally enforce worst <= 64 (removed VP_TEST_NEAR_BLACK_STRICT opt-in gate).
+			Assert::IsTrue(worst <= 64, (L"timeline pictures differ from the plain draw in " + std::to_wstring(worst) + L" pixels (at most 64)").c_str());
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(ComputeOnceRealClipAcceptance)
@@ -7172,10 +6959,11 @@ namespace Tests
 			const HarnessScope harnessScope;
 			char* opt = nullptr;
 			size_t optLength = 0;
-			const bool optIn = _dupenv_s(&opt, &optLength, "VP_TEST_H3_LOOKAHEAD") == 0 && opt && std::string(opt) == "1";
+			const bool legacyOpt = _dupenv_s(&opt, &optLength, "VP_TEST_H3_LOOKAHEAD") == 0 && opt && std::string(opt) == "1";
 			std::free(opt);
+			const bool optIn = HardwarePrerequisites::BenchOptedIn() || legacyOpt;
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
-				"H3LookaheadCostCropSubtitle4K", optIn, "set VP_TEST_H3_LOOKAHEAD=1")) return;
+				"H3LookaheadCostCropSubtitle4K", optIn, "set VP_TEST_BENCH=1 (or VP_TEST_H3_LOOKAHEAD=1)")) return;
 			if (!RequireHardwareOrSkip("H3LookaheadCostCropSubtitle4K")) return;
 			g_harnessWidth = 3840;
 			g_harnessHeight = 2160;
@@ -7187,8 +6975,16 @@ namespace Tests
 				const size_t at = line.find(key + "=");
 				return at == std::string::npos ? -1.0 : std::atof(line.c_str() + at + key.size() + 1);
 			};
+			struct PassStats
+			{
+				bool presented = false;
+				int lookaheadDepth = 0;
+				int windows = 0;
+				double avgMs = 0.0;
+				double maxMs = 0.0;
+			};
+			PassStats stats[2];
 			std::string summary = "H3-F7 active-picture look-ahead cost (4K 59.94 P010, crop + subtitles, target 5):\n";
-			bool bothRan = true;
 			for (int pass = 0; pass < 2; ++pass)
 			{
 				const bool automatic = pass == 0;
@@ -7205,19 +7001,35 @@ namespace Tests
 						if (avg >= 0.0) { avgSum += avg; ++windows; }
 						if (peak > maxMs) maxMs = peak;
 					}
+				stats[pass].presented = r.presented;
+				stats[pass].lookaheadDepth = g_harnessActivePictureLookahead;
+				stats[pass].windows = windows;
+				stats[pass].avgMs = windows ? avgSum / windows : 0.0;
+				stats[pass].maxMs = maxMs;
 				char line[260];
 				snprintf(line, sizeof(line), "  key %s (look-ahead %d): lookaheadMs avg %.3f (over %d windows), max %.3f, presented %d\n",
-					automatic ? "absent" : "0", g_harnessActivePictureLookahead, windows ? avgSum / windows : 0.0, windows, maxMs,
+					automatic ? "absent" : "0", stats[pass].lookaheadDepth, stats[pass].avgMs, windows, maxMs,
 					r.presented ? 1 : 0);
 				summary += line;
 				Logger::WriteMessage(line);
-				bothRan = bothRan && r.presented;
 			}
 			Logger::WriteMessage(summary.c_str());
-			Assert::IsTrue(bothRan, HarnessWide("both runs presented\n" + summary).c_str());
+			// CC-03: derived 59.94 Hz source frame period ceiling (1001 / 60 ms = 16.6833 ms).
+			constexpr double kSourceFramePeriodMs = 1001.0 / 60.0;
+			Assert::IsTrue(stats[0].presented && stats[1].presented, HarnessWide("both runs presented\n" + summary).c_str());
+			Assert::IsTrue(stats[0].lookaheadDepth > 0, HarnessWide("automatic pass resolved lookaheadDepth > 0\n" + summary).c_str());
+			Assert::IsTrue(stats[0].windows > 0, HarnessWide("automatic pass must log > 0 pre-render timing windows\n" + summary).c_str());
+			Assert::IsTrue(std::isfinite(stats[0].avgMs) && stats[0].avgMs >= 0.0 && stats[0].avgMs < kSourceFramePeriodMs,
+				HarnessWide("automatic pass avgMs must be finite and within one 59.94 Hz frame period\n" + summary).c_str());
+			Assert::IsTrue(std::isfinite(stats[0].maxMs) && stats[0].maxMs >= stats[0].avgMs,
+				HarnessWide("automatic pass maxMs must be finite and >= avgMs\n" + summary).c_str());
+			// Negative control (look-ahead = 0): no look-ahead depth and bounded cost.
+			Assert::AreEqual(0, stats[1].lookaheadDepth, HarnessWide("explicit 0 pass lookaheadDepth == 0\n" + summary).c_str());
+			Assert::IsTrue(std::isfinite(stats[1].avgMs) && stats[1].avgMs >= 0.0 && stats[1].avgMs < kSourceFramePeriodMs,
+				HarnessWide("explicit 0 pass avgMs must be finite and within one 59.94 Hz frame period\n" + summary).c_str());
 		}
 
-		// Gate verify 2026-10-17 (opt-in, VP_TEST_GATE_VERIFY=1): hiccup repair early and in steady
+		// Gate verify 2026-10-17 (opt-in, VP_TEST_BENCH=1 or VP_TEST_GATE_VERIFY=1): hiccup repair early and in steady
 		// state, with the persistent harness shader cache warm. Interpolation auto and standalone
 		// (interpolation off, the owner's set-up), gaps early (frames 90 and 150-151 at 5/6 of the
 		// display rate: the gate's old positions, 1.8 s and 3.1 s) and late (5.0 s and 6.5 s), each
@@ -7231,10 +7043,11 @@ namespace Tests
 			const HarnessScope harnessScope;
 			char* opt = nullptr;
 			size_t optLength = 0;
-			const bool optIn = _dupenv_s(&opt, &optLength, "VP_TEST_GATE_VERIFY") == 0 && opt && std::string(opt) == "1";
+			const bool legacyOpt = _dupenv_s(&opt, &optLength, "VP_TEST_GATE_VERIFY") == 0 && opt && std::string(opt) == "1";
 			std::free(opt);
+			const bool optIn = HardwarePrerequisites::BenchOptedIn() || legacyOpt;
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
-				"GateVerifyGapFillEarlyAndSteady", optIn, "set VP_TEST_GATE_VERIFY=1")) return;
+				"GateVerifyGapFillEarlyAndSteady", optIn, "set VP_TEST_BENCH=1 (or VP_TEST_GATE_VERIFY=1)")) return;
 			if (!RequireHardwareOrSkip("GateVerifyGapFillEarlyAndSteady")) return;
 			const double source = HarnessMonitorHz() * 5.0 / 6.0;
 			struct Case { const char* name; const char* extra; bool early; };
@@ -7244,6 +7057,7 @@ namespace Tests
 				{ "standalone (interpolation off), early gaps", "interpolation: off\ninterpolation_fill_gaps: on\n", true },
 				{ "standalone (interpolation off), late gaps", "interpolation: off\ninterpolation_fill_gaps: on\n", false } };
 			int lateMissing = 0;
+			int notPresented = 0;
 			std::string summary = "GATE-VERIFY gap fill (source " + std::to_string(source) + " Hz):\n";
 			for (int repeat = 0; repeat < 2; ++repeat)
 				for (const Case& c : cases)
@@ -7266,9 +7080,11 @@ namespace Tests
 						repeat + 1, c.name, gapA, gapB, gapB + 1, pairs, missed, flushes, compiles, r.presented ? 1 : 0);
 					summary += line;
 					Logger::WriteMessage(line);
+					if (!r.presented) ++notPresented;
 					if (!c.early && pairs < 2) ++lateMissing;
 				}
 			Logger::WriteMessage(summary.c_str());
+			Assert::AreEqual(0, notPresented, HarnessWide("every gap-fill case presented\n" + summary).c_str());
 			Assert::AreEqual(0, lateMissing, HarnessWide("steady-state gaps repaired\n" + summary).c_str());
 		}
 

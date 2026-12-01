@@ -459,6 +459,7 @@ namespace Tests
             const std::string folder = Here();
             HMODULE dll = LoadLibraryExA((folder + "vprenderer\\VideoProcessorVPRenderer.dll").c_str(), nullptr,
                 LOAD_WITH_ALTERED_SEARCH_PATH);
+            struct DllGuard { HMODULE h; ~DllGuard() { if (h) FreeLibrary(h); } } dllGuard{ dll };
             Assert::IsNotNull(dll, L"the renderer DLL next to the tests");
             using Export = int(__cdecl*)(const char*, char*, int);
             const auto describe = reinterpret_cast<Export>(GetProcAddress(dll, "VideoProcessorLibplaceboDescribeSettingsForTest"));
@@ -549,6 +550,7 @@ namespace Tests
             const std::string folder = Here();
             HMODULE dll = LoadLibraryExA((folder + "vprenderer\\VideoProcessorVPRenderer.dll").c_str(), nullptr,
                 LOAD_WITH_ALTERED_SEARCH_PATH);
+            struct DllGuard { HMODULE h; ~DllGuard() { if (h) FreeLibrary(h); } } dllGuard{ dll };
             Assert::IsNotNull(dll, L"the renderer DLL next to the tests");
             using Export = int(__cdecl*)(const char*, char*, int);
             const auto describe = reinterpret_cast<Export>(GetProcAddress(dll, "VideoProcessorLibplaceboDescribeSettingsForTest"));

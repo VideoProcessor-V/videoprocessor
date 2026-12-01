@@ -13,6 +13,8 @@
 #include <VP-V/modules/motion/estimation/longpair/LongPairService.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -123,6 +125,8 @@ namespace VideoProcessorTest
 			};
 			MakeDir(dir + "\\out");
 			int nvofPairs = 0, fallbackPairs = 0;
+			std::map<std::pair<int, int>, double> epeNoHintByPair, epeHintByPair;
+			int largeDispPairs = 0, hintBetterOrEqualLargeDisp = 0;
 			for (const char* mode : { "nohint", "hint" })
 			{
 				MakeDir(dir + "\\out\\" + mode);
@@ -135,7 +139,7 @@ namespace VideoProcessorTest
 				{
 					VpLongPair::HintField hf;
 					bool useHint = std::string(mode) == "hint";
-					if (useHint)
+					// Always load hint for EPE comparison on both modes (nohint is the unseeded negative control).
 					{
 						char name[96];
 						snprintf(name, sizeof(name), "\\hint\\h_%d_%d.bin", p.first, p.second);
@@ -152,6 +156,36 @@ namespace VideoProcessorTest
 					}
 					const VpLongPair::Result r = svc.RunNow(frame(p.first).data(), frame(p.second).data(), w, h, useHint ? &hf : nullptr);
 					Assert::IsTrue(r.ok, L"no path produced a field");
+					Assert::IsTrue(r.field.gridW > 0 && r.field.gridH > 0, L"non-empty field grid");
+					const size_t cells = static_cast<size_t>(r.field.gridW) * static_cast<size_t>(r.field.gridH);
+					Assert::IsTrue(r.field.forward.size() >= cells * 2, L"field contains forward vectors");
+					double epeSum = 0.0, meanHintMag = 0.0;
+					const size_t nCmp = (std::min)(cells, hf.vx.size());
+					for (size_t i = 0; i < nCmp; ++i)
+					{
+						const double vx = VpLongPair::FromS105(r.field.forward[i * 2]);
+						const double vy = VpLongPair::FromS105(r.field.forward[i * 2 + 1]);
+						Assert::IsTrue(std::isfinite(vx) && std::isfinite(vy), L"field vectors must be finite");
+						epeSum += std::hypot(vx - hf.vx[i], vy - hf.vy[i]);
+						meanHintMag += std::hypot(hf.vx[i], hf.vy[i]);
+					}
+					const double meanEpe = nCmp > 0 ? epeSum / static_cast<double>(nCmp) : 0.0;
+					meanHintMag = nCmp > 0 ? meanHintMag / static_cast<double>(nCmp) : 0.0;
+					Assert::IsTrue(std::isfinite(meanEpe) && meanEpe >= 0.0, L"finite non-negative EPE");
+					if (useHint)
+					{
+						epeHintByPair[p] = meanEpe;
+						if (meanHintMag > 32.0)
+						{
+							++largeDispPairs;
+							if (meanEpe <= epeNoHintByPair[p])
+								++hintBetterOrEqualLargeDisp;
+						}
+					}
+					else
+					{
+						epeNoHintByPair[p] = meanEpe;
+					}
 					last = r.path;
 					(r.path == VpLongPair::Path::SeededSearch ? fallbackPairs : nvofPairs) += 1;
 					char name[96];
@@ -162,8 +196,13 @@ namespace VideoProcessorTest
 				}
 				std::ofstream(dir + "\\out\\" + mode + "\\path.txt") << VpLongPair::PathName(last) << "\n";
 			}
+			// F-20: verify NVOF actually ran and seeded hints do not degrade large-displacement pairs vs unseeded control.
+			Assert::IsTrue(nvofPairs > 0, L"LongPairBenchDump must exercise NVOF pairs (nvofPairs > 0)");
+			if (largeDispPairs > 0)
+				Assert::AreEqual(largeDispPairs, hintBetterOrEqualLargeDisp, L"seeded hints must not worsen large-displacement (>32 px) EPE vs unseeded control");
 			char msg[160];
-			snprintf(msg, sizeof(msg), "LONGPAIR_BENCH pairs=%zu nvof=%d seeded_fallback=%d\n", list.size(), nvofPairs, fallbackPairs);
+			snprintf(msg, sizeof(msg), "LONGPAIR_BENCH pairs=%zu nvof=%d seeded_fallback=%d large_disp=%d/%d\n",
+				list.size(), nvofPairs, fallbackPairs, hintBetterOrEqualLargeDisp, largeDispPairs);
 			Logger::WriteMessage(msg);
 		}
 	};

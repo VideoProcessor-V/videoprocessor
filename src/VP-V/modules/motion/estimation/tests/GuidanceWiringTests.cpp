@@ -28,6 +28,7 @@
 #include <future>
 #include <map>
 #include <memory>
+#include <process.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1099,7 +1100,23 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(TheBenchRowOfAGuidedPairCarriesTheEstimateMilliseconds)
 		{
-			const std::filesystem::path p = std::filesystem::temp_directory_path() / "camera-k4prep-bench-test.csv";
+			struct TempFileGuard
+			{
+				std::filesystem::path path;
+				~TempFileGuard()
+				{
+					std::error_code ec;
+					if (!path.empty())
+						std::filesystem::remove(path, ec);
+				}
+			};
+			static std::atomic<uint64_t> csvSeq{ 0 };
+			const TempFileGuard guard{
+				std::filesystem::temp_directory_path() /
+				("camera-k4prep-bench-test-" + std::to_string(_getpid()) + "-" +
+				 std::to_string(csvSeq.fetch_add(1, std::memory_order_relaxed) + 1) + ".csv")
+			};
+			const std::filesystem::path& p = guard.path;
 			{
 				WireLink link;
 				link.AddPan(3);
@@ -1119,7 +1136,6 @@ namespace VideoProcessorTest
 			std::getline(in, row);
 			std::getline(in, none);
 			in.close();
-			std::filesystem::remove(p);
 			Assert::IsTrue(row.size() > 7 && row.compare(row.size() - 7, 7, ",1.5000") == 0, L"the gpu_ms cell holds the noted figure");
 			Assert::IsTrue(none.empty(), L"one row for the guided pair");
 		}

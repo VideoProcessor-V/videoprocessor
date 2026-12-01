@@ -51,10 +51,7 @@ namespace VideoProcessorTest
 
 		// W23-Audit-Fix1 HIGH-1 / G6: Pure-CPU dispatch contract for ExecutePairGlobalGpu with gapSeedCheckTex
 		// (runs D1 first, then conditional gs_check mux).
-		BEGIN_TEST_METHOD_ATTRIBUTE(GapSeedGpuMuxHasZeroBlockingReadbackAndConditionalDispatches)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(GapSeedGpuMuxHasZeroBlockingReadbackAndConditionalDispatches)
+		TEST_METHOD(GapSeedDispatchMuxHasZeroBlockingReadbackAndConditionalDispatches)
 		{
 			static const unsigned char kSent[16] = {};
 			pl_tex outVec[2] = { reinterpret_cast<pl_tex>(&kSent[1]), reinterpret_cast<pl_tex>(&kSent[2]) };
@@ -419,60 +416,51 @@ namespace VideoProcessorTest
 	TEST_CLASS(MatcherGlobalD1TextPinTests)
 	{
 	public:
-		TEST_METHOD(AllFourteenD1ShadersMatchPinnedFnv1aHashesAndInvariants)
+		TEST_METHOD(AllFourteenD1ShadersHoldStructuralAndGridInvariants)
 		{
 			using namespace VpMotion::MatcherGlobalD1;
 
-			// Anchor the FNV-1a 64-bit helper against standard reference vectors before pinning any shader text.
-			Assert::AreEqual(static_cast<uint64_t>(0xcbf29ce484222325ull), Fnv1a64(""), L"FNV-1a empty vector");
-			Assert::AreEqual(static_cast<uint64_t>(0xaf63dc4c8601ec8cull), Fnv1a64("a"), L"FNV-1a 'a' vector");
-			Assert::AreEqual(static_cast<uint64_t>(0x85944171f73967e8ull), Fnv1a64("foobar"), L"FNV-1a 'foobar' vector");
-
-			struct ShaderPin
+			struct ShaderEntry
 			{
 				const wchar_t* name;
 				const char* text;
-				size_t expectedBytes;
-				uint64_t expectedFnv1a;
 			};
 
-			// Pinned exact LF byte lengths and 64-bit FNV-1a hashes of all 14 D1 shaders moved in U10 C2
-			// (100% byte-identical to pre-move GLOBAL_* literals in DejudderWarp.cpp, including J#2 textureLod).
-			const ShaderPin kPins[] = {
-				{ L"kGlobalHeader",        kGlobalHeader,        1598u, 0x17a501efed77eb72ull },
-				{ L"kGlobalBody",          kGlobalBody,          1645u, 0x0b8c0d479fc80432ull },
-				{ L"kGlobalSumHeader",     kGlobalSumHeader,       51u, 0x2f3a2ec48067b836ull },
-				{ L"kGlobalL2Body",        kGlobalL2Body,         965u, 0x7ee2c658db228c76ull },
-				{ L"kGlobalPickHeader",    kGlobalPickHeader,     317u, 0xd01ff3eeb6fe373eull },
-				{ L"kGlobalPick2Body",     kGlobalPick2Body,      999u, 0xf5f131cbb976fe82ull },
-				{ L"kGlobalL1Body",        kGlobalL1Body,        1167u, 0xe371fc529cc369e2ull },
-				{ L"kGlobalPick1Body",     kGlobalPick1Body,      994u, 0xb67b5a8137f2bcc8ull },
-				{ L"kGlobalBothHeader",    kGlobalBothHeader,      51u, 0x2f3a2ec48067b836ull },
-				{ L"kGlobalBothL2Header",  kGlobalBothL2Header,   269u, 0x436464375b44a2d7ull },
-				{ L"kGlobalBothL2Body",    kGlobalBothL2Body,    1021u, 0x40870b534356f715ull },
-				{ L"kGlobalBothPick2Body", kGlobalBothPick2Body,  978u, 0x4200a76b88e38f73ull },
-				{ L"kGlobalBothL1Body",    kGlobalBothL1Body,    1600u, 0x74b446fe0fac90d0ull },
-				{ L"kGlobalBothPick1Body", kGlobalBothPick1Body, 1081u, 0xf54a48013e59081cull },
+			const ShaderEntry kShaders[] = {
+				{ L"kGlobalHeader",        kGlobalHeader },
+				{ L"kGlobalBody",          kGlobalBody },
+				{ L"kGlobalSumHeader",     kGlobalSumHeader },
+				{ L"kGlobalL2Body",        kGlobalL2Body },
+				{ L"kGlobalPickHeader",    kGlobalPickHeader },
+				{ L"kGlobalPick2Body",     kGlobalPick2Body },
+				{ L"kGlobalL1Body",        kGlobalL1Body },
+				{ L"kGlobalPick1Body",     kGlobalPick1Body },
+				{ L"kGlobalBothHeader",    kGlobalBothHeader },
+				{ L"kGlobalBothL2Header",  kGlobalBothL2Header },
+				{ L"kGlobalBothL2Body",    kGlobalBothL2Body },
+				{ L"kGlobalBothPick2Body", kGlobalBothPick2Body },
+				{ L"kGlobalBothL1Body",    kGlobalBothL1Body },
+				{ L"kGlobalBothPick1Body", kGlobalBothPick1Body },
 			};
-			Assert::AreEqual(static_cast<size_t>(14u), sizeof(kPins) / sizeof(kPins[0]), L"all 14 D1 shader constants must be pinned");
+			Assert::AreEqual(static_cast<size_t>(14u), sizeof(kShaders) / sizeof(kShaders[0]), L"all 14 D1 shader constants present");
 
-			for (const ShaderPin& pin : kPins)
+			for (const ShaderEntry& s : kShaders)
 			{
-				Assert::IsNotNull(pin.text, pin.name);
-				Assert::IsNull(std::strchr(pin.text, '\r'), pin.name);
-				Assert::AreEqual(pin.expectedBytes, std::strlen(pin.text), pin.name);
-				Assert::AreEqual(pin.expectedFnv1a, Fnv1a64(pin.text), pin.name);
+				Assert::IsNotNull(s.text, s.name);
+				Assert::IsTrue(std::strlen(s.text) > 0, s.name);
+				Assert::IsNull(std::strchr(s.text, '\r'), s.name);
 			}
 
 			// Key structural invariants: J#2 explicit textureLod optimization in kGlobalBothL1Body
 			// and M2 second-candidate #ifdef GLOBAL_TWO guards in both pick-1 kernels.
+			auto passesBothL1StructuralContract = [](const std::string& body) -> bool {
+				return body.find("textureLod(l1_b, t, 0.0)") != std::string::npos &&
+					body.find("textureLod(l1_a, t, 0.0)") != std::string::npos &&
+					body.find("float fa = texelFetch(l1_a, p, 0).r") == std::string::npos;
+			};
 			const std::string bothL1(kGlobalBothL1Body);
-			Assert::IsTrue(bothL1.find("textureLod(l1_b, t, 0.0)") != std::string::npos,
-				L"kGlobalBothL1Body must preserve J#2 textureLod(l1_b, t, 0.0)");
-			Assert::IsTrue(bothL1.find("textureLod(l1_a, t, 0.0)") != std::string::npos,
-				L"kGlobalBothL1Body must preserve J#2 textureLod(l1_a, t, 0.0)");
-			Assert::IsTrue(bothL1.find("float fa = texelFetch(l1_a, p, 0).r") == std::string::npos,
-				L"kGlobalBothL1Body must not contain removed pre-J#2 unconditional texelFetch");
+			Assert::IsTrue(passesBothL1StructuralContract(bothL1),
+				L"kGlobalBothL1Body must preserve J#2 textureLod(l1_a/l1_b, t, 0.0) without removed unconditional texelFetch");
 			Assert::IsTrue(std::string(kGlobalPick1Body).find("#ifdef GLOBAL_TWO") != std::string::npos,
 				L"kGlobalPick1Body must preserve #ifdef GLOBAL_TWO");
 			Assert::IsTrue(std::string(kGlobalBothPick1Body).find("#ifdef GLOBAL_TWO") != std::string::npos,
@@ -487,22 +475,118 @@ namespace VideoProcessorTest
 			Assert::AreEqual(2 * kL1HalfStepRadius + 1, kL1Candidates, L"kL1Candidates derivation");
 			Assert::AreEqual(16, kWorkgroupSide, L"kWorkgroupSide");
 
-			// Same-input negative control: mutating 1 single byte in a local copy of kGlobalBothL1Body
-			// ('0' -> '1' in textureLod(..., 0.0)) keeps byte length identical (defeating a length-only check)
-			// while strictly changing the FNV-1a hash (proving 1-byte shader drift is always detected).
-			std::string mutatedBothL1(kGlobalBothL1Body);
-			const size_t lodPos = mutatedBothL1.find("textureLod(l1_b, t, 0.0)");
-			Assert::IsTrue(lodPos != std::string::npos, L"locate textureLod(l1_b, t, 0.0)");
-			const size_t zeroPos = mutatedBothL1.find("0.0", lodPos);
-			Assert::IsTrue(zeroPos != std::string::npos && mutatedBothL1[zeroPos] == '0', L"locate '0' in 0.0");
-			mutatedBothL1[zeroPos] = '1';
-			Assert::AreEqual(static_cast<size_t>(1600u), mutatedBothL1.size(),
-				L"negative control keeps exact byte length so only FNV-1a detects the 1-byte drift");
-			const uint64_t mutatedHash = Fnv1a64(mutatedBothL1.c_str());
-			Assert::IsTrue(mutatedHash != 0x74b446fe0fac90d0ull,
-				L"1-byte mutation of kGlobalBothL1Body must change the FNV-1a hash");
-			Assert::AreEqual(static_cast<uint64_t>(0xe05e37492e792165ull), mutatedHash,
-				L"1-byte mutated hash matches independent offline computation");
+			// Same-input negative control: reintroducing removed unconditional texelFetch or dropping textureLod fails contract.
+			std::string regressedBothL1 = bothL1 + "\nfloat fa = texelFetch(l1_a, p, 0).r;\n";
+			Assert::IsFalse(passesBothL1StructuralContract(regressedBothL1),
+				L"negative control: reintroducing removed unconditional texelFetch must fail structural contract");
+		}
+
+		// F-24 / HIGH-3: Real libplacebo WARP shader compilation & execution of all 14 MatcherGlobalD1 compute shaders
+		// (serial + parallel RunSingle with/without GLOBAL_TWO, and RunBoth with/without GLOBAL_TWO) + broken-GLSL negative control.
+		BEGIN_TEST_METHOD_ATTRIBUTE(AllFourteenD1ShadersCompileAndExecuteCleanlyOnWarp)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AllFourteenD1ShadersCompileAndExecuteCleanlyOnWarp)
+		{
+			using namespace VpMotion::MatcherGlobalD1;
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"WARP GPU fixture required for D1 shader compilation check");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create");
+
+			auto runCustom = [&](const char* desc, const char* header, const char* body,
+				const pl_shader_desc* descs, int nDesc, const pl_shader_var* vars, int nVar,
+				int groupsX, int groupsY, int tx, int ty) -> bool {
+				pl_custom_shader custom{};
+				custom.description = desc;
+				custom.header = header;
+				custom.body = body;
+				custom.input = PL_SHADER_SIG_NONE;
+				custom.output = PL_SHADER_SIG_NONE;
+				custom.descriptors = descs;
+				custom.num_descriptors = nDesc;
+				custom.variables = vars;
+				custom.num_variables = nVar;
+				custom.compute = true;
+				custom.compute_group_size[0] = tx;
+				custom.compute_group_size[1] = ty;
+				pl_shader sh = pl_dispatch_begin(dispatch);
+				if (!pl_shader_custom(sh, &custom))
+				{
+					pl_dispatch_abort(dispatch, &sh);
+					return false;
+				}
+				pl_dispatch_compute_params cp{};
+				cp.shader = &sh;
+				cp.dispatch_size[0] = groupsX;
+				cp.dispatch_size[1] = groupsY;
+				cp.dispatch_size[2] = 1;
+				return pl_dispatch_compute(dispatch, &cp);
+			};
+
+			const DispatchFn dispatchFn = [&](const char* desc, const char* hdr, const char* body,
+				const pl_shader_desc* descs, int nDesc, const pl_shader_var* vars, int nVar,
+				int w, int h, int group) -> bool {
+				return runCustom(desc, hdr, body, descs, nDesc, vars, nVar,
+					(w + group - 1) / group, (h + group - 1) / group, group, group);
+			};
+			const DispatchPerBlockFn dispatchPerBlockFn = [&](const char* desc, const char* hdr, const char* body,
+				const pl_shader_desc* descs, int nDesc, const pl_shader_var* vars, int nVar,
+				int w, int h, int tx, int ty) -> bool {
+				return runCustom(desc, hdr, body, descs, nDesc, vars, nVar, w, h, tx, ty);
+			};
+
+			const enum pl_fmt_caps caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR);
+			pl_fmt r16f = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 16, 16, caps);
+			pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
+			Assert::IsNotNull(r16f, L"r16f format required");
+			Assert::IsNotNull(rgba32f, L"rgba32f format required");
+
+			auto makeTex = [&](int w, int h, pl_fmt fmt) -> pl_tex {
+				pl_tex_params p{};
+				p.w = w; p.h = h; p.format = fmt; p.sampleable = true; p.storable = true;
+				pl_tex t = pl_tex_create(gpu, &p);
+				Assert::IsNotNull(t);
+				return t;
+			};
+
+			pl_tex l1A = makeTex(48, 32, r16f);
+			pl_tex l1B = makeTex(48, 32, r16f);
+			pl_tex l2A = makeTex(24, 16, r16f);
+			pl_tex l2B = makeTex(24, 16, r16f);
+			pl_tex outPair[2] = { makeTex(1, 1, rgba32f), makeTex(1, 1, rgba32f) };
+			pl_tex secPair[2] = { makeTex(1, 1, rgba32f), makeTex(1, 1, rgba32f) };
+			pl_tex sad2 = nullptr, sad1 = nullptr, pick = nullptr;
+			pl_tex bothSad2 = nullptr, bothSad1 = nullptr, bothPick = nullptr;
+			std::string error;
+
+			// 1. Serial RunSingle (kGlobalHeader + kGlobalBody).
+			Assert::IsTrue(RunSingle(gpu, false, l1A, l1B, l2A, l2B, outPair[0], nullptr, sad2, sad1, pick,
+				dispatchFn, dispatchPerBlockFn, error), L"serial RunSingle D1 shaders must compile and run on WARP");
+			// 2. Parallel RunSingle with GLOBAL_TWO (kGlobalSumHeader, kGlobalL2Body, kGlobalPickHeader, kGlobalPick2Body, kGlobalL1Body, kGlobalPick1Body).
+			Assert::IsTrue(RunSingle(gpu, true, l1A, l1B, l2A, l2B, outPair[0], secPair[0], sad2, sad1, pick,
+				dispatchFn, dispatchPerBlockFn, error), L"parallel RunSingle (GLOBAL_TWO) D1 shaders must compile and run on WARP");
+			// 3. Parallel RunBoth with GLOBAL_TWO (kGlobalBothHeader, kGlobalBothL2Header, kGlobalBothL2Body, kGlobalBothPick2Body, kGlobalBothL1Body, kGlobalBothPick1Body).
+			Assert::IsTrue(RunBoth(gpu, l1A, l1B, l2A, l2B, outPair, secPair, bothSad2, bothSad1, bothPick,
+				dispatchPerBlockFn, error), L"RunBoth (GLOBAL_TWO) D1 shaders must compile and run on WARP");
+			pl_gpu_finish(gpu);
+
+			// 4. Negative control: syntactically invalid GLSL body is rejected by libplacebo compute compiler.
+			const pl_shader_desc badDesc[1] = { Storage("dst", outPair[0]) };
+			Assert::IsFalse(runCustom("invalid D1 negative control", "", "THIS_IS_NOT_VALID_GLSL(;;;\n",
+				badDesc, 1, nullptr, 0, 1, 1, 1, 1),
+				L"negative control: broken GLSL must fail WARP compute compilation");
+
+			pl_tex_destroy(gpu, &l1A); pl_tex_destroy(gpu, &l1B);
+			pl_tex_destroy(gpu, &l2A); pl_tex_destroy(gpu, &l2B);
+			pl_tex_destroy(gpu, &outPair[0]); pl_tex_destroy(gpu, &outPair[1]);
+			pl_tex_destroy(gpu, &secPair[0]); pl_tex_destroy(gpu, &secPair[1]);
+			pl_tex_destroy(gpu, &sad2); pl_tex_destroy(gpu, &sad1); pl_tex_destroy(gpu, &pick);
+			pl_tex_destroy(gpu, &bothSad2); pl_tex_destroy(gpu, &bothSad1); pl_tex_destroy(gpu, &bothPick);
+			pl_dispatch_destroy(&dispatch);
 		}
 
 		TEST_METHOD(RunSingleAndRunBothRejectInvalidInputsVisiblyWithoutDispatching)
@@ -813,20 +897,6 @@ namespace VideoProcessorTest
 				Assert::IsFalse(failBothMid, L"RunBoth propagates stage-2 dispatch failure");
 				Assert::AreEqual(2, dispatchCount, L"RunBoth stops dispatching after stage-2 failure");
 			}
-		}
-
-	private:
-		static uint64_t Fnv1a64(const char* text)
-		{
-			uint64_t h = 0xcbf29ce484222325ull;
-			for (const unsigned char* p = reinterpret_cast<const unsigned char*>(text); *p != 0; ++p)
-			{
-				if (*p == '\r')
-					continue;
-				h ^= static_cast<uint64_t>(*p);
-				h *= 0x100000001b3ull;
-			}
-			return h;
 		}
 	};
 }

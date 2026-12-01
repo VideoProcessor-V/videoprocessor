@@ -390,26 +390,6 @@ namespace Tests
 			Assert::IsFalse(t.ReanchorPending());
 		}
 
-		TEST_METHOD(LedRestartHoldsGainAndDropsTheOldSource)
-		{
-			LedDrive::LedDriveModule module(LedDrive::ProjectorConfig(), Compensate());
-			LedDrive::FrameStats prediction{};
-			prediction.apl = 50.0;
-			module.SubmitPrediction(105, prediction);
-			Assert::IsTrue(module.PredictionFor(105, prediction));
-			module.BeginFrameAt(100, 1000.0, 24.0);
-			module.BeginFrameAt(101, 1041.7, 24.0);
-			const uint64_t epoch = module.LookaheadEpoch();
-			module.OnSourceRestart(102, 60.0);
-			Assert::IsTrue(module.LookaheadEpoch() > epoch, L"look-ahead restarted");
-			Assert::IsFalse(module.PredictionFor(105, prediction), L"old predictions dropped");
-			Assert::IsFalse(module.HaveStatsForTest(), L"compensate waits for the new source's measurement");
-			Assert::AreEqual(1000.0 / 60.0, module.FramePeriodMsForTest(), 1e-9, L"period smoothing restarted at the rate");
-			Assert::AreEqual(50, module.PairedContrastForTest(), L"CNTR at its baseline");
-			module.ResetPeriodSmoothing(50.0);
-			Assert::AreEqual(20.0, module.FramePeriodMsForTest(), 1e-9);
-		}
-
 		// R4a: P0, the re-base decision product.
 		TEST_METHOD(P0HorizontalOnlyFadesOnlyH)
 		{

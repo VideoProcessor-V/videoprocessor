@@ -81,7 +81,7 @@ if (p.x < size.x && p.y < size.y) {
 		}
 	}
 
-	TEST_CLASS(P1GpuPyramidTextPinTests)
+	TEST_CLASS(P1PyramidShaderTextPinTests)
 	{
 	public:
 		TEST_METHOD(TheHalfBodyIsTheFormerMatcherBodyWithoutItsFadeBlocks)
@@ -117,7 +117,7 @@ if (p.x < size.x && p.y < size.y) {
 		}
 	};
 
-	TEST_CLASS(P1GpuPyramidVariantTests)
+	TEST_CLASS(P1PyramidVariantContractTests)
 	{
 	public:
 		TEST_METHOD(TheKeyIsCanonicalAndTheOnlySpellingOfALevel)

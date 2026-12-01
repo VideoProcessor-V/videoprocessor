@@ -50,9 +50,9 @@ namespace VideoProcessorTest
 				Dejudder::MotionWarp warp(fixture.Log(), gpu, settings);
 				warp.SetExternalFlow(pair(512, 256));
 				Assert::IsTrue(warp.Estimate(a1.planes, b1.planes), std::wstring(warp.LastError().begin(), warp.LastError().end()).c_str());
-				if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "OpticalFlowEngineSurvivesResizeAndTeardownAndReplacesTheSearches",
-						warp.ExternalFlowUsed(), "the pair's D3D11 textures cannot be made on this device: " + warp.OpticalFlowError()))
-					return;
+				// F-14: ExternalFlowUsed() must succeed on WARP; hard assert prevents silent skip-pass regressions.
+				Assert::IsTrue(warp.ExternalFlowUsed(),
+					(L"external ahead flow must be consumed on WARP: " + std::wstring(warp.OpticalFlowError().begin(), warp.OpticalFlowError().end())).c_str());
 				warp.SetExternalFlow(pair(768, 384));
 				Assert::IsTrue(warp.Estimate(a2.planes, b2.planes), L"the pair across a size change");
 				Assert::IsTrue(warp.ExternalFlowUsed(), L"the pair taken after the size change");
@@ -168,13 +168,15 @@ namespace VideoProcessorTest
 					if (mode == 1)
 						warp.SetExternalFlow(SyntheticAheadFlow(width, height, dx / 2, 10, 0, 0, 0, 0));
 					Assert::IsTrue(warp.Estimate(pa.planes, pb.planes), std::wstring(warp.LastError().begin(), warp.LastError().end()).c_str());
-					if (mode == 1 && !HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "EngineGlobalMatchesTheSearchOnKnownPans",
-							warp.ExternalFlowUsed(), "the pair's D3D11 textures cannot be made on this device: " + warp.OpticalFlowError()))
-					{ engine = false; break; }
-					if (mode == 1) Assert::IsTrue(warp.GlobalFromEngine(), L"the engine's global was used");
+					if (mode == 1)
+					{
+						Assert::IsTrue(warp.ExternalFlowUsed(),
+							(L"external ahead flow must be consumed on WARP: " + std::wstring(warp.OpticalFlowError().begin(), warp.OpticalFlowError().end())).c_str());
+						Assert::IsTrue(warp.GlobalFromEngine(), L"the engine's global was used");
+					}
 					readGlobal(warp, g[mode]);
 				}
-				if (!engine) return;
+				(void)engine;
 				char line[240];
 				snprintf(line, sizeof(line), "pan %2d px: search (%.2f, %.2f) px z %.2f; engine (%.2f, %.2f) px z %.2f\n",
 					dx, g[0][0] * 8.0f, g[0][1] * 8.0f, g[0][2], g[1][0] * 8.0f, g[1][1] * 8.0f, g[1][2]);
@@ -221,9 +223,7 @@ namespace VideoProcessorTest
 			};
 			bool used[4] = {}, weighted[4] = {};
 			const DejudderField off = run(Off, used[0], weighted[0]);
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "EngineCostLowersTrustAndSwitchOffIsIdentical", used[0],
-					"the pair computed ahead was not taken here (no D3D11 textures for it)"))
-				return;
+			Assert::IsTrue(used[0], L"external ahead flow must be consumed on WARP (F-14)");
 			const DejudderField sure = run(OnSure, used[1], weighted[1]);
 			const DejudderField unsure = run(OnUnsure, used[2], weighted[2]);
 			const DejudderField noPair = run(OnNoPair, used[3], weighted[3]);
@@ -311,9 +311,8 @@ namespace VideoProcessorTest
 						for (int d = 0; d < 2; ++d) flow->global[d][2] = 1.0f;   // not clear (too few cells agree)
 					warp.SetExternalFlow(flow);
 					Assert::IsTrue(warp.Estimate(pa.planes, pb.planes), std::wstring(warp.LastError().begin(), warp.LastError().end()).c_str());
-					if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "EngineGlobalFallsBackToTheSearchWhenUnclear", warp.ExternalFlowUsed(),
-							"the pair computed ahead was not taken here (no D3D11 textures for it)"))
-						return;
+					Assert::IsTrue(warp.ExternalFlowUsed(),
+						(L"external ahead flow must be consumed on WARP: " + std::wstring(warp.OpticalFlowError().begin(), warp.OpticalFlowError().end())).c_str());
 					const bool expectEngine = clear || !fallback;
 					Assert::AreEqual(expectEngine, warp.GlobalFromEngine(), clear ? L"clear: the engine's camera" :
 						fallback ? L"unclear: the global search" : L"fallback off: the engine's value as before");

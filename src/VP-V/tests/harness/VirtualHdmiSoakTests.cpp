@@ -757,7 +757,11 @@ namespace
 			}
 			hwnd = nullptr;
 			ownsHwnd = true;
-			// Keep DLL loaded by OS (same pattern as RendererCaptureHarnessTests)
+			if (dll)
+			{
+				FreeLibrary(dll);
+				dll = nullptr;
+			}
 		}
 
 		bool Open(const std::string& configPath, int windowWidth, int windowHeight, size_t queueCapacity,

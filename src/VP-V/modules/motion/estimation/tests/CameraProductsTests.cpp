@@ -646,7 +646,7 @@ namespace CameraProductsTestsNs
 					continue;
 				const std::string path = e.path().string();
 				const std::string ext = Lower(e.path().extension().string());
-				if (ext != ".h" && ext != ".cpp")
+				if (ext != ".h" && ext != ".cpp" && ext != ".inl")
 					continue;
 				const std::string low = Lower(path);
 				const std::string name = Lower(e.path().filename().string());
@@ -673,6 +673,9 @@ namespace CameraProductsTestsNs
 			}
 			Assert::IsTrue(scanned > 100, L"the scan walked the source tree");
 			Assert::AreEqual(std::string(), offenders);
+			// Negative control: prove the regex catches an illicit .inl call site.
+			Assert::IsTrue(std::regex_search(std::string("\tstore.PublishCamera(seq, rec);"), call),
+				L"negative control: detector must flag a PublishCamera(...) call in .inl/.cpp/.h");
 		}
 	};
 }

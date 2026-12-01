@@ -97,6 +97,11 @@ namespace SettingsTestSupport
 		{
 			for (const std::string& path : written_) DeleteFileA(path.c_str());
 			if (!folder_.empty()) RemoveDirectoryA(folder_.c_str());
+			if (module_)
+			{
+				FreeLibrary(module_);
+				module_ = nullptr;
+			}
 		}
 		Renderer(const Renderer&) = delete;
 		Renderer& operator=(const Renderer&) = delete;

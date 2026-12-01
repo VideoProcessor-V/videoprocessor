@@ -1,20 +1,27 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// GF-P4 (test spec lead20\testspec-P4.md): pins of the P4 production fixes that are source facts or seams of their own.
+// GF-P4 (test spec lead20\testspec-P4.md): behavioural pins of the P4 production fixes and seams.
 // Built without the test project's precompiled header: keep windows.h from defining min/max.
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <VP-V/modules/motion/estimation/P2CpuForm.h>   // FIRST VP include on purpose: the header must stand alone
+#include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
 #include <VP-V/modules/motion/estimation/MotionValidity.h>
+#include <VP-V/modules/input/source_analysis/P1AcquireSource.h>
+#include <VP-V/modules/motion/consumers/tests/DejudderDecisionRunnerHost.h>
+#include <VP-V/core/ComputeOnce.h>
+#include <VP-V/core/FallbackCatalog.h>
 
 #include "CppUnitTest.h"
 
-#include "../../../../tests/SettingsTestSupport.h"
-
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -23,60 +30,6 @@ namespace GfP4MotionTest
 {
 	namespace
 	{
-		// A source file of the tree, found from __FILE__ (SettingsTestSupport::RepoRoot), line ends normalised to "\n".
-		std::string ReadSource(const char* relativePath)
-		{
-			std::string text = SettingsTestSupport::ReadFile(SettingsTestSupport::RepoRoot() + relativePath);
-			std::string out;
-			out.reserve(text.size());
-			for (const char c : text)
-				if (c != '\r')
-					out.push_back(c);
-			return out;
-		}
-
-		// From `startMarker` to the next line that is exactly `endLine` (the body of a function whose closing line has no indent).
-		// Empty when a marker is not found.
-		std::string BodyBetween(const std::string& text, const std::string& startMarker, const std::string& endLine)
-		{
-			const size_t begin = text.find(startMarker);
-			if (begin == std::string::npos)
-				return std::string();
-			const std::string needle = "\n" + endLine + "\n";
-			const size_t end = text.find(needle, begin);
-			if (end == std::string::npos)
-				return std::string();
-			return text.substr(begin, end - begin);
-		}
-
-		size_t CountOf(const std::string& text, const std::string& part)
-		{
-			size_t n = 0;
-			for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + part.size()))
-				++n;
-			return n;
-		}
-
-		// The same text with every run of white space collapsed to one space (a statement broken over lines reads as one).
-		std::string Collapsed(const std::string& text)
-		{
-			std::string out;
-			bool space = false;
-			for (const char c : text)
-			{
-				if (c == ' ' || c == '\t' || c == '\n')
-				{
-					space = true;
-					continue;
-				}
-				if (space && !out.empty())
-					out.push_back(' ');
-				space = false;
-				out.push_back(c);
-			}
-			return out;
-		}
-
 		// The process-wide confirmed-cut seam, set for one scope and restored (the seam is shared by every test).
 		struct ConfirmedCutScope
 		{
@@ -92,6 +45,71 @@ namespace GfP4MotionTest
 		};
 
 		bool CutAtTen(uint64_t seq) { return seq == 10; }
+
+		struct ComputeOnceScope
+		{
+			bool before;
+			ComputeOnceScope() : before(::ComputeOnce::Enabled())
+			{
+				::ComputeOnce::SetEnabled(true);
+				::ComputeOnce::Global().Reset();
+			}
+			~ComputeOnceScope()
+			{
+				::ComputeOnce::Global().Reset();
+				::ComputeOnce::SetEnabled(before);
+			}
+			ComputeOnceScope(const ComputeOnceScope&) = delete;
+			ComputeOnceScope& operator=(const ComputeOnceScope&) = delete;
+		};
+
+		AnalysisLumaSource MakeP010Frame(int w, int h, uint16_t code10)
+		{
+			const size_t rowBytes = static_cast<size_t>(w) * 2;
+			const size_t lumaBytes = rowBytes * static_cast<size_t>(h);
+			const size_t chromaBytes = rowBytes * static_cast<size_t>(h / 2);
+			auto buf = std::make_shared<std::vector<uint8_t>>(lumaBytes + chromaBytes, uint8_t(0));
+			uint16_t* p16 = reinterpret_cast<uint16_t*>(buf->data());
+			for (int i = 0; i < w * h; ++i)
+				p16[i] = static_cast<uint16_t>((code10 & 1023u) << 6);
+			AnalysisLumaSource src;
+			src.data = buf->data();
+			src.dataBytes = buf->size();
+			src.width = w;
+			src.height = h;
+			src.rowBytes = rowBytes;
+			src.chromaRowBytes = rowBytes;
+			src.format = AnalysisLumaFormat::P010;
+			src.encoding = VideoFrameEncoding::P010;
+			src.backingOwner = buf;
+			return src;
+		}
+
+		// Configurable IP1Source test double for Producer::LumaAtTarget behavioural testing.
+		struct StubP1Source : VpSkeleton::IP1Source
+		{
+			std::atomic<int> mode{ 0 };   // 0 = LanePublished (shared), 1 = Released, 2 = None (miss -> private decode)
+			bool ReadEngine8(uint64_t, const AnalysisLumaSource& source, std::vector<uint8_t>& out, int& hw, int& hh,
+				VpSkeleton::P1ReadKind& how) override
+			{
+				const int m = mode.load(std::memory_order_acquire);
+				if (m == 0)
+				{
+					hw = (source.width + 1) / 2;
+					hh = (source.height + 1) / 2;
+					out.assign(static_cast<size_t>(hw) * hh, uint8_t(128));
+					how = VpSkeleton::P1ReadKind::LanePublished;
+					return true;
+				}
+				if (m == 1)
+				{
+					how = VpSkeleton::P1ReadKind::Released;
+					return false;
+				}
+				how = VpSkeleton::P1ReadKind::None;
+				return false;
+			}
+		};
 
 		// Every pure virtual answered "absent"; P2RecordEndingAt declines with a fixed reason and counts its calls, and the
 		// P2 CPU form's read count is kept (the same fake shape as P2CpuFormHeaderTests).
@@ -135,25 +153,26 @@ namespace GfP4MotionTest
 	TEST_CLASS(GfP4MotionTests)
 	{
 	public:
-		// GF-P4 MUST-11 (source pin): RunDejudderEstimate asks the pair test ONCE (PairServes counts the confirmed-cut refusal and
-		// the unjudged pair there), and the on-demand gate reuses that answer; no second PairValidAt in the function.
-		TEST_METHOD(RunDejudderEstimateAsksPairServesOnce)
+		// GF-P4 MUST-11 (behaviour): PairServes accepts valid same-epoch adjacent pairs, refuses confirmed cuts and
+		// cross-epoch pairs, and counts each confirmed-cut refusal exactly once per ask.
+		TEST_METHOD(PairServesAcceptsValidPairAndRefusesCutOrEpochMismatch)
 		{
-			const std::string text = ReadSource("src\\VP-V\\modules\\motion\\estimation\\VectorEngineEstimate.inl");
-			Assert::IsFalse(text.empty(), L"VectorEngineEstimate.inl found from __FILE__");
-			const std::string body = BodyBetween(text, "bool LibplaceboVideoRenderer::Impl::RunDejudderEstimate(", "}");
-			Assert::IsFalse(body.empty(), L"the body of RunDejudderEstimate was found");
-			Assert::AreEqual<size_t>(1, CountOf(body, "PairServes("), L"exactly one PairServes( ask per estimate");
-			Assert::AreEqual<size_t>(0, CountOf(body, "PairValidAt("), L"no separate PairValidAt( ask");
-
-			const size_t gate = body.find("const bool onDemandAllowed");
-			Assert::IsTrue(gate != std::string::npos, L"the on-demand gate is there");
-			const size_t semicolon = body.find(';', gate);
-			Assert::IsTrue(semicolon != std::string::npos);
-			const std::string statement = Collapsed(body.substr(gate, semicolon - gate));
-			const std::string tail = ": pairServes";
-			Assert::IsTrue(statement.size() > tail.size() && statement.compare(statement.size() - tail.size(), tail.size(), tail) == 0,
-				L"the adjacent branch of onDemandAllowed is the answer already asked (pairServes)");
+			const ConfirmedCutScope scope(&CutAtTen);
+			::MotionValidity::State state;
+			state.NoteKept(8);
+			state.NoteKept(9);
+			const uint64_t epoch89 = state.Epoch();
+			Assert::IsTrue(state.PairServes(8, 9, state.EpochOfLastKept(), epoch89),
+				L"valid same-epoch adjacent pair (8->9) must be served");
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(state.ConfirmedCutRefusals()),
+				L"valid pair must not increment cut refusals");
+			Assert::IsFalse(state.PairServes(8, 9, epoch89 + 1, epoch89),
+				L"negative control: mismatched epoch must be refused");
+			state.NoteKept(10);
+			Assert::IsFalse(state.PairServes(9, 10, state.EpochOfLastKept(), state.Epoch()),
+				L"pair ending on confirmed cut (10) must be refused");
+			Assert::AreEqual(1ull, static_cast<unsigned long long>(state.ConfirmedCutRefusals()),
+				L"one cut ask must count exactly one refusal");
 		}
 
 		// GF-P4 MUST-11 (behaviour): one PairServes ask over a pair whose end is a confirmed cut is refused and counted ONCE.
@@ -169,117 +188,165 @@ namespace GfP4MotionTest
 			Assert::AreEqual(1ull, static_cast<unsigned long long>(state.ConfirmedCutRefusals()), L"one ask, one counted refusal");
 		}
 
-		// GF-P4 MUST-12 (source pin): the U3 private-copy count is made in ONE place, inside Producer::LumaAtTarget after the
-		// producer's own HalfLuma8 decode (a shared P1 read is not a private copy), and every LumaAtTarget caller names its site.
-		// The behavioural U3 count is covered by the compute-once detectors in the union / real-clip run.
-		TEST_METHOD(U3PrivateCountOnlyInsideTheHalfLuma8Branch)
+		// GF-P4 MUST-12 (behaviour): MotionAhead::Producer::LumaAtTarget records ZERO U3 private copies when P1 is
+		// served via IP1Source (LanePublished) or skipped cleanly (Released), and records a real U3 private:motion_ahead
+		// copy + p1OwnReads increment ONLY on the negative control when P1 misses (None -> private HalfLuma8).
+		TEST_METHOD(ProducerLumaAtTargetCountsU3PrivateOnlyOnP1MissNotSharedOrReleased)
 		{
-			const std::string text = ReadSource("src\\VP-V\\modules\\motion\\estimation\\MotionAheadProducer.cpp");
-			Assert::IsFalse(text.empty(), L"MotionAheadProducer.cpp found from __FILE__");
-			Assert::AreEqual<size_t>(1, CountOf(text, "VPV_COMPUTE_ONCE_PRIVATE_AT(\"U3\","), L"one U3 private count in the file");
-
-			const std::string body = BodyBetween(text, "bool Producer::LumaAtTarget(", "\t}");
-			Assert::IsFalse(body.empty(), L"the body of Producer::LumaAtTarget was found");
-			const size_t count = body.find("VPV_COMPUTE_ONCE_PRIVATE_AT(\"U3\",");
-			Assert::IsTrue(count != std::string::npos, L"the one U3 count lies inside LumaAtTarget");
-			const size_t decode = body.find("HalfLuma8(luma, buffer");
-			Assert::IsTrue(decode != std::string::npos, L"the producer's own decode is in LumaAtTarget");
-			Assert::IsTrue(decode < count, L"the count comes after the HalfLuma8 decode");
-			Assert::IsTrue(body.substr(decode, count - decode).find('}') == std::string::npos,
-				L"the U3 count lies inside the HalfLuma8 branch's braces");
-
-			// The calls (not the definition): in the file's order the job, then the two request calls.
-			std::vector<std::string> calls;
-			size_t at = 0;
-			while ((at = text.find("LumaAtTarget(", at)) != std::string::npos)
-			{
-				const size_t lineBegin = text.rfind('\n', at) == std::string::npos ? 0 : text.rfind('\n', at) + 1;
-				const size_t lineEnd = text.find('\n', at);
-				const std::string line = text.substr(lineBegin, lineEnd == std::string::npos ? std::string::npos : lineEnd - lineBegin);
-				if (line.find("Producer::LumaAtTarget(") == std::string::npos)
-					calls.push_back(line);
-				at += 13;
-			}
-			Assert::AreEqual<size_t>(3, calls.size(), L"three LumaAtTarget calls");
-			Assert::IsTrue(calls[0].find("\"motion_ahead\")") != std::string::npos, L"the job path names motion_ahead");
-			Assert::IsTrue(calls[1].find("\"motion_ahead_request\")") != std::string::npos, L"the request's to-frame names motion_ahead_request");
-			Assert::IsTrue(calls[2].find("\"motion_ahead_request\")") != std::string::npos, L"the request's from-frame names motion_ahead_request");
-		}
-
-		// GF-P4 S4 (source pin): the product.motion_warp fallback row is released on the settled-off branch of the de-judder policy
-		// and in ReleaseDejudder, never left engaged when no estimate (and so no matcher pyramid of its own) runs.
-		TEST_METHOD(MotionWarpReleasedOnSettledOffAndRelease)
-		{
-			const char* released = "Released(\"product.motion_warp\")";
-
-			const std::string runner = ReadSource("src\\VP-V\\modules\\motion\\consumers\\DejudderPolicyRunner.inl");
-			Assert::IsFalse(runner.empty(), L"DejudderPolicyRunner.inl found from __FILE__");
-			const size_t branch = runner.find("outcome == VpMotion::DecisionOutcome::ReleaseBranch");
-			Assert::IsTrue(branch != std::string::npos, L"the ReleaseBranch outcome is tested");
-			const size_t release = runner.find(released, branch);
-			Assert::IsTrue(release != std::string::npos, L"the row is released after the ReleaseBranch test");
-			const size_t pairCheck = runner.find("outcome != VpMotion::DecisionOutcome::PairCheck", branch);
-			Assert::IsTrue(pairCheck != std::string::npos, L"the PairCheck early return follows");
-			Assert::IsTrue(release < pairCheck, L"released BEFORE the early return for every outcome but PairCheck");
-
-			const std::string timeline = ReadSource("src\\VP-V\\modules\\motion\\consumers\\PhaseTimeline.inl");
-			Assert::IsFalse(timeline.empty(), L"PhaseTimeline.inl found from __FILE__");
-			const std::string body = BodyBetween(timeline, "void LibplaceboVideoRenderer::Impl::ReleaseDejudder()", "}");
-			Assert::IsFalse(body.empty(), L"the body of ReleaseDejudder was found");
-			const size_t reset = body.find("dejudder.reset();");
-			Assert::IsTrue(reset != std::string::npos, L"the matcher is reset in ReleaseDejudder");
-			Assert::IsTrue(body.find(released, reset) != std::string::npos, L"the row is released after dejudder.reset();");
-		}
-
-		// GF-P4 S4 (GC S-3), SOURCE SCAN ONLY (the renderer's Impl cannot be driven in a unit test): with de-judder off the policy
-		// decision is the ReleaseBranch outcome on every frame, the row is released there UNCONDITIONALLY (nothing between the
-		// outcome test and the release), and the only site that can (re-)engage product.motion_warp is RunDejudderEstimate, which the
-		// policy runner never reaches after a non-PairCheck outcome. So the row stays released over the following frames.
-		TEST_METHOD(MotionWarpStaysReleasedAfterDejudderOff)
-		{
-			const std::string runner = ReadSource("src\\VP-V\\modules\\motion\\consumers\\DejudderPolicyRunner.inl");
-			const std::string timeline = ReadSource("src\\VP-V\\modules\\motion\\consumers\\PhaseTimeline.inl");
-			const std::string estimate = ReadSource("src\\VP-V\\modules\\motion\\estimation\\VectorEngineEstimate.inl");
-			Assert::IsFalse(runner.empty() || timeline.empty() || estimate.empty(), L"the three sources are found from __FILE__");
-
-			// The release is the first unconditional statement inside the ReleaseBranch branch
-			// (accepting optional compound-statement braces '{', with zero intervening conditions or exits).
-			auto isUnconditionalReleaseHeader = [](const std::string& collapsed, const std::string& g) -> bool {
-				return collapsed == (g + ") SyncFallback(FallbackCatalog::") ||
-					   collapsed == (g + ") { SyncFallback(FallbackCatalog::");
+			ComputeOnceScope coScope;
+			auto p1 = std::make_shared<StubP1Source>();
+			std::atomic<int> jobsDone{ 0 };
+			auto engine = std::make_shared<MotionAhead::Producer::TestEngine>();
+			engine->job = [&jobsDone](uint64_t, uint64_t) {
+				jobsDone.fetch_add(1, std::memory_order_release);
+				return true;
 			};
-			// In-test negative controls: prove a nested guard or closed block before SyncFallback is rejected.
-			const std::string guard = "outcome == VpMotion::DecisionOutcome::ReleaseBranch";
-			Assert::IsFalse(isUnconditionalReleaseHeader(
-				guard + ") { if (hadWarp) SyncFallback(FallbackCatalog::", guard),
-				L"negative control: nested if-guard before release must fail");
-			Assert::IsFalse(isUnconditionalReleaseHeader(
-				guard + ") { } SyncFallback(FallbackCatalog::", guard),
-				L"negative control: closed block before release must fail");
 
-			const size_t branch = runner.find(guard);
-			Assert::IsTrue(branch != std::string::npos, L"the ReleaseBranch outcome is tested");
-			const size_t release = runner.find("Released(\"product.motion_warp\")", branch);
-			Assert::IsTrue(release != std::string::npos);
-			const std::string span = Collapsed(runner.substr(branch, release - branch));
-			Assert::IsTrue(isUnconditionalReleaseHeader(span, guard),
-				L"released unconditionally as the first statement of the ReleaseBranch outcome");
+			MotionAhead::Producer producer;
+			producer.SetP1Source(p1);
+			Assert::IsTrue(producer.StartForTest(engine), L"StartForTest");
 
-			// Every non-PairCheck outcome returns, so RunDejudderEstimate (the only engage site) is not reached.
-			const size_t pairCheck = runner.find("outcome != VpMotion::DecisionOutcome::PairCheck", release);
-			Assert::IsTrue(pairCheck != std::string::npos);
-			const size_t early = runner.find("return;", pairCheck);
-			Assert::IsTrue(early != std::string::npos);
-			Assert::AreEqual(std::string("outcome != VpMotion::DecisionOutcome::PairCheck)"), Collapsed(runner.substr(pairCheck, early - pairCheck)),
-				L"a non-PairCheck outcome returns at once");
+			auto waitJobs = [&](int expected) {
+				for (int i = 0; i < 400 && jobsDone.load(std::memory_order_acquire) < expected; ++i)
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				Assert::AreEqual(expected, jobsDone.load(std::memory_order_acquire), L"producer processed submitted frames");
+			};
+			auto countU3Private = []() -> uint64_t {
+				uint64_t total = 0;
+				for (const auto& row : ::ComputeOnce::Global().Rows())
+					if (row.unit == "U3" && row.variant == "private:motion_ahead")
+						total += row.calls;
+				return total;
+			};
 
-			// The engage form, ProductFallback("product.motion_warp", ...), exists only in RunDejudderEstimate.
-			const std::string engage = "ProductFallback(\"product.motion_warp\"";
-			Assert::AreEqual<size_t>(0, CountOf(runner, engage), L"the policy runner never engages the row");
-			Assert::AreEqual<size_t>(0, CountOf(timeline, engage), L"ReleaseDejudder never engages the row");
-			const std::string body = BodyBetween(estimate, "bool LibplaceboVideoRenderer::Impl::RunDejudderEstimate(", "}");
-			Assert::AreEqual<size_t>(1, CountOf(body, engage), L"the one engage site is inside RunDejudderEstimate");
-			Assert::AreEqual<size_t>(1, CountOf(estimate, engage), L"and nowhere else in the estimate file");
+			const AnalysisLumaSource frame = MakeP010Frame(32, 16, 400);
+			Assert::IsTrue(frame.IsValid(), L"premise: synthetic P010 AnalysisLumaSource must be valid");
+
+			// 1. Shared P1 hit (LanePublished): p1Reads increments, 0 p1OwnReads, 0 U3 private copies.
+			p1->mode.store(0, std::memory_order_release);
+			producer.Submit(1, 1, frame);
+			producer.Submit(2, 1, frame);
+			waitJobs(2);
+			{
+				const auto rs = producer.GetRequestStats();
+				Assert::AreEqual(2ull, rs.p1Reads, L"shared P1 hits counted");
+				Assert::AreEqual(0ull, rs.p1OwnReads, L"shared P1 hits must not count own reads");
+				Assert::AreEqual(0ull, rs.p1Released, L"no released frames yet");
+				Assert::AreEqual(0ull, static_cast<unsigned long long>(countU3Private()),
+					L"shared P1 reads must record zero U3 private copies");
+			}
+
+			// 2. Released P1 frame (R22): p1Released increments, 0 p1OwnReads, 0 U3 private copies.
+			p1->mode.store(1, std::memory_order_release);
+			producer.Submit(3, 1, frame);
+			waitJobs(3);
+			{
+				const auto rs = producer.GetRequestStats();
+				Assert::AreEqual(1ull, rs.p1Released, L"released P1 frame counted visibly");
+				Assert::AreEqual(0ull, rs.p1OwnReads, L"released frame must skip without private decode");
+				Assert::AreEqual(0ull, static_cast<unsigned long long>(countU3Private()),
+					L"released frame must record zero U3 private copies");
+			}
+
+			// 3. Negative control: wired P1 misses (None) -> private HalfLuma8 runs -> p1OwnReads == 1 and U3 private == 1.
+			p1->mode.store(2, std::memory_order_release);
+			producer.Submit(4, 1, frame);
+			waitJobs(4);
+			{
+				const auto rs = producer.GetRequestStats();
+				Assert::AreEqual(1ull, rs.p1OwnReads, L"negative control: P1 miss increments p1OwnReads");
+				Assert::AreEqual(1ull, static_cast<unsigned long long>(countU3Private()),
+					L"negative control: P1 miss records U3 private:motion_ahead copy");
+			}
+
+			producer.Stop();
+
+			// 4. Bug 4A / HIGH-2 fail-closed check on real P1AcquireSource: AcquireCause::WrongThread maps to
+			// P1ReadKind::Released (same as FrameReleased) so MotionAhead::Producer NEVER falls through to private U3.
+			{
+				VpFrameAnalysis::P1AcquireSource wrongThreadSrc([](uint64_t) {
+					VpSkeleton::AcquireResult r;
+					r.status = VpSkeleton::AcquireStatus::Unavailable;
+					r.cause = VpSkeleton::AcquireCause::WrongThread;
+					return r;
+				});
+				std::vector<uint8_t> out;
+				int hw = 0, hh = 0;
+				VpSkeleton::P1ReadKind how = VpSkeleton::P1ReadKind::None;
+				Assert::IsFalse(wrongThreadSrc.ReadEngine8(5, frame, out, hw, hh, how),
+					L"WrongThread must return false from P1AcquireSource");
+				Assert::IsTrue(how == VpSkeleton::P1ReadKind::Released,
+					L"Bug 4A: WrongThread must map to P1ReadKind::Released (fail closed, no private U3 decode)");
+			}
+		}
+
+		// GF-P4 S4 (behaviour): RunDejudderDecision + production SyncPolicyMotionWarpRelease (the exact function
+		// called by DejudderPolicyRunner.inl) preserve product.motion_warp on PairCheck, unconditionally release
+		// product.motion_warp / motion.u7_scene / motion.pair_global_unavailable on ReleaseBranch, and stay SettledOff
+		// (never reaching PairCheck) on subsequent off frames.
+		TEST_METHOD(DejudderPolicyReleaseBranchAndSettledOffKeepMotionWarpReleased)
+		{
+			using DejudderDecisionLegacy::Facts;
+			using DejudderDecisionLegacy::Outcome;
+
+			auto toPolicyOutcome = [](Outcome o) -> VpMotion::DecisionOutcome {
+				switch (o)
+				{
+				case Outcome::SettledOff: return VpMotion::DecisionOutcome::SettledOff;
+				case Outcome::ReleaseBranch: return VpMotion::DecisionOutcome::ReleaseBranch;
+				case Outcome::NoEstimate: return VpMotion::DecisionOutcome::NoEstimate;
+				default: return VpMotion::DecisionOutcome::PairCheck;
+				}
+			};
+
+			FallbackStatus::Registry reg;
+			auto syncReg = [&reg](const FallbackCatalog::Decision& d) { FallbackCatalog::Sync(reg, d); };
+
+			// 1. Active 24->60 de-judder reaches PairCheck; production SyncPolicyMotionWarpRelease leaves row engaged.
+			Facts active;
+			active.activeSettings.dejudderStrength = 0.5;
+			active.sourceHz = 23.976;
+			active.measuredDisplayHz = 60.0;
+			active.haveNext = true;
+			active.nextMatches = true;
+			const auto obsActive = DejudderDecisionRunner::RunRow(active);
+			Assert::IsTrue(obsActive.outcome == Outcome::PairCheck, L"active de-judder reaches PairCheck");
+			Assert::IsTrue(FallbackCatalog::Sync(reg, FallbackCatalog::ProductFallback("product.motion_warp", "matcher fallback")));
+			Assert::IsTrue(FallbackCatalog::Sync(reg, FallbackCatalog::Engaged("motion.u7_scene", "scene fallback")));
+			Assert::IsTrue(FallbackCatalog::Sync(reg, FallbackCatalog::PairGlobalUnavailable(true, "test")));
+			VpMotion::SyncPolicyMotionWarpRelease(toPolicyOutcome(obsActive.outcome), syncReg);
+			Assert::IsTrue(reg.Engaged("product.motion_warp"),
+				L"negative control: PairCheck must NOT release product.motion_warp");
+
+			// 2. De-judder switched off while matcher still held -> ReleaseBranch -> production SyncPolicyMotionWarpRelease
+			// unconditionally clears all estimate-scoped fallback rows.
+			Facts turningOff;
+			turningOff.activeSettings.dejudderStrength = 0.0;
+			turningOff.activeSettings.interpolationFillGaps = false;
+			turningOff.dejudder = true;
+			turningOff.dejudderReason = DejudderPolicy::Reason::Active;
+			const auto obsRelease = DejudderDecisionRunner::RunRow(turningOff);
+			Assert::IsTrue(obsRelease.outcome == Outcome::ReleaseBranch,
+				L"turning off with held matcher must take ReleaseBranch");
+			Assert::IsTrue(obsRelease.released, L"ReleaseBranch invokes ReleaseDejudder");
+			VpMotion::SyncPolicyMotionWarpRelease(toPolicyOutcome(obsRelease.outcome), syncReg);
+			Assert::IsFalse(reg.Engaged("product.motion_warp"), L"SyncPolicyMotionWarpRelease released product.motion_warp");
+			Assert::IsFalse(reg.Engaged("motion.u7_scene"), L"SyncPolicyMotionWarpRelease released motion.u7_scene");
+			Assert::IsFalse(reg.Engaged("motion.pair_global_unavailable"),
+				L"SyncPolicyMotionWarpRelease released motion.pair_global_unavailable");
+
+			// 3. Subsequent frames with de-judder off stay SettledOff (never PairCheck), keeping rows released.
+			Facts settledOff;
+			settledOff.activeSettings.dejudderStrength = 0.0;
+			settledOff.dejudder = false;
+			settledOff.dejudderReason = DejudderPolicy::Reason::Off;
+			for (int frame = 0; frame < 5; ++frame)
+			{
+				const auto obsOff = DejudderDecisionRunner::RunRow(settledOff);
+				Assert::IsTrue(obsOff.outcome == Outcome::SettledOff, L"subsequent off frames stay SettledOff");
+				VpMotion::SyncPolicyMotionWarpRelease(toPolicyOutcome(obsOff.outcome), syncReg);
+				Assert::IsFalse(reg.Engaged("product.motion_warp"), L"product.motion_warp stays released while off");
+			}
 		}
 
 		// GF-P4 S7 (a): the interface's DEFAULT ReadP2Record (a fake directory that only knows EngineFor) forwards to the engine's

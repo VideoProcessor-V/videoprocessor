@@ -281,6 +281,9 @@ namespace VideoProcessorTest
 			Assert::IsTrue(FieldVector(on, s2, r2.get(), 0, 0, true, -19.5f, 0.0f, ox, oy) == Choice::Model, L"relative term: agrees");
 		}
 
+		// F-04 (GEM-124): non-usable reasons (Cut/Flash/DeadlineMissed/NoInput/GenerationReset/Disabled) force
+		// immediate zeroing (w1 == 0.0) so pre-cut camera motion never bleeds across cuts; negative control:
+		// Reason::Ok with confidence 0.0 decays gradually by at most rateLimit per step.
 		TEST_METHOD(ReasonsCutFlashDeadlineGiveTargetZero)
 		{
 			using namespace CameraTestSupport;
@@ -296,11 +299,25 @@ namespace VideoProcessorTest
 				auto bad = PanRecord(0.95);
 				bad->reason = reason;
 				const double w1 = state.Update(on, bad.get());
-				Assert::IsTrue(w1 < 1.0 && 1.0 - w1 <= on.rateLimit + 1e-12, L"first update falls by at most rateLimit");
-				Settle(state, on, bad.get());
-				Assert::AreEqual(0.0, state.Weight(), L"target 0 for the reason");
+				Assert::AreEqual(0.0, w1, 0.0, L"non-usable reason forces immediate zero weight (ForcesZero)");
+				Assert::AreEqual(0.0, state.Weight(), 0.0, L"state weight zero immediately");
 			}
-			// Ok-like reasons (LowConfidence is judged by confidence, not forced).
+			// Same-input negative control: Reason::Ok with confidence at policy.floor (<= threshold - hysteresis,
+			// so target == 0.0 without tripping the < floor hard fallback) decays gradually via rateLimit.
+			{
+				BlendState state;
+				auto good = PanRecord(0.95);
+				Settle(state, on, good.get());
+				Assert::AreEqual(1.0, state.Weight());
+				auto low = PanRecord(on.floor);
+				low->reason = Reason::Ok;
+				const double w1 = state.Update(on, low.get());
+				Assert::IsTrue(w1 > 0.0 && w1 < 1.0 && 1.0 - w1 <= on.rateLimit + 1e-12,
+					L"usable floor-level confidence record decays gradually by at most rateLimit");
+				Settle(state, on, low.get());
+				Assert::AreEqual(0.0, state.Weight(), L"rate-limited decay reaches 0 after settling");
+			}
+			// Ok-like reasons (PostCutSeeded is usable and accepted).
 			BlendState state;
 			auto seeded = PanRecord(0.95);
 			seeded->reason = Reason::PostCutSeeded;

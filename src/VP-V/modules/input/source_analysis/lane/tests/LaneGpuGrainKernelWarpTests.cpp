@@ -228,7 +228,7 @@ namespace VideoProcessorTest
 			job.ringSlot = 0;
 			job.source = &view;
 			const uint32_t steps = VpLaneProducts::StepsFor(kP10GrainSplit, d);
-			Assert::IsTrue(steps == VpLaneProducts::TapBands(d) + 1u + 7u, L"bands + extend + 7 (WAIVER-P10V5-01: unit 5 REDUCE)");
+			Assert::IsTrue(steps == VpLaneProducts::TapBands(d) + 1u + 7u, L"bands + extend + 7 (unit 5 REDUCE)");
 			for (uint32_t i = 0; i < steps; ++i)
 				Assert::IsTrue(disp.Dispatch(job, i, steps), L"lane chunk");
 			disp.SetLiveSourceForTesting([&codes, d](uint64_t seq, SourceFrameView* out) {
@@ -274,7 +274,9 @@ namespace VideoProcessorTest
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(PassTextFingerprintIsPinned)
 		{
-			// WAIVER-P10V3-01: 0x41cef8707edf809d (v2) -> 0x8949becef0aab5c9 (v3). WAIVER-P10V4-01 (refs/116b): -> 0x7fe213d86466cc12 (unit 4: LEVEL pass, NLF cap, depth scale). WAIVER-P10V5-01 (refs/127 A1): -> 0xf33e0215cda77a66 (unit 5: STATS per 16x16 chunk + REDUCE). WAIVER-W23-P2M9 (GS-155 + POD2-M9 LEVEL_BODY NaN/+Inf guard): -> 0x25867c1fa10f515b. WAIVER-W23-P2M9-NAN-BITS (commit 19d10c929: STATS integer bounds + REDUCE/LEVEL bit-exact IEEE-754 NaN/Inf propagation immune to FXC fast-math): -> 0xc36376ebb10388d7. WAIVER-W23-POSTSEAL-REDTEAM (POD2-H1 432818710 + W23-NEON-B1/M2 3ad95bc94): -> 0xf87972fcfd6ff22c.
+			// Shader fingerprint history: 0x41cef8707edf809d (v2) -> 0x8949becef0aab5c9 (v3) -> 0x7fe213d86466cc12 (v4 LEVEL/NLF/depth)
+			// -> 0xf33e0215cda77a66 (v5 STATS/REDUCE) -> 0x25867c1fa10f515b (GS-155 NaN/+Inf guard) -> 0xc36376ebb10388d7 (19d10c929)
+			// -> 0xf87972fcfd6ff22c (432818710 + 3ad95bc94).
 			constexpr uint64_t kPinned = 0xf87972fcfd6ff22cull;
 			Assert::IsTrue(GrainSplit::Gpu::FullShaderFingerprint() == kPinned, L"Full pass GLSL fingerprint");
 		}
@@ -282,7 +284,7 @@ namespace VideoProcessorTest
 
 	// 70b: the private working memory the governor does not see (CPU only; no device). v3 (refs/116): two half-size rg32f planes
 	// plus the block grid, the same for both layouts; the lane form doubles it (a second Splitter), the live set is always counted.
-	TEST_CLASS(LaneGpuGrainPrivateBytesTests)
+	TEST_CLASS(LaneGrainPrivateBytesTests)
 	{
 	public:
 		TEST_METHOD(WorkingSetsAreCountedPerSplitter)
@@ -293,14 +295,10 @@ namespace VideoProcessorTest
 			const uint64_t blocks = ((d.width + B - 1) / B) * ((d.height + B - 1) / B);
 			VpLaneProducts::GrainSplitKernel full(GrainSplit::Storage::Full);
 			VpLaneProducts::GrainSplitKernel compact(GrainSplit::Storage::Compact);
-			// WAIVER-P10V3-01 (working-set formula of the approved law change). Old: Full = px*16 + blocks*16, Compact = 2*px*16 +
-			// blocks*16. New (both layouts): 2 half-size rg32f planes (8 B per half px) + the rgba32f block grid (16 B per block).
-			// At 3840x2160: halfPx = 1920*1080 = 2,073,600; B = 32 -> 120*68 = 8,160 blocks;
-			// 2*2,073,600*8 + 8,160*16 = 33,177,600 + 130,560 = 33,308,160 B (old Full 132,710,400 + 130,560).
-			// WAIVER-P10V5-01 (unit 5 adds the private rgba32f `part` texture of the chunked STATS pass; corrected value, not a
-			// loosened one): part = (bw*sub*span) x (bh*sub*span) texels at 16 B, sub = Params().subBlocks = 4, chunk CH =
-			// min(B, 16) = 16, a sub-block is B / sub = 8 px wide and never crosses a chunk, so span = 1:
-			// (120*4*1) x (68*4*1) = 480 x 272 = 130,560 texels * 16 = 2,088,960 B.
+			// Working-set formula (v3 refs/116 + v5 unit 5 STATS chunked `part` texture):
+			// 2 half-size rg32f planes (8 B/px) + private rgba32f `part` texture ((bw*sub*span)*(bh*sub*span)*16 B) + rgba32f block grid (16 B/block).
+			// At 3840x2160: halfPx = 1920*1080 = 2,073,600 (33,177,600 B); B = 32 -> 120*68 = 8,160 blocks (130,560 B);
+			// sub = 4, chunk CH = min(B, 16) = 16 -> span = 1 -> 480*272 = 130,560 texels (2,088,960 B).
 			// one = 33,177,600 + 2,088,960 + 130,560 = 35,397,120 B (lane form 70,794,240 B).
 			const uint64_t halfPx = ((uint64_t(d.width) + 1u) / 2u) * ((uint64_t(d.height) + 1u) / 2u);
 			const uint64_t bw = (d.width + B - 1) / B, bh = (d.height + B - 1) / B;

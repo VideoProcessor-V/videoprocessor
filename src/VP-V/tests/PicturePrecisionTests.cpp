@@ -109,30 +109,92 @@ namespace PicturePrecisionTest
 			Assert::IsFalse(registry.Engaged("picture precision"));
 		}
 
-		// Source pin (audit SHOULD 2): the wiring in CoreSegments.inl. fbo_float32 comes from the setting alone (no scaling.output
-		// slot), and both entries are synced in CollectFrameHooks (every pathway), never inside the pure-move ReportRenderErrors.
+		static std::string StripComments(const std::string& text)
+		{
+			std::string out;
+			out.reserve(text.size());
+			const size_t n = text.size();
+			size_t i = 0;
+			while (i < n)
+			{
+				if (text[i] == '/' && i + 1 < n && text[i + 1] == '/')
+				{
+					while (i < n && text[i] != '\n') ++i;
+					continue;
+				}
+				if (text[i] == '/' && i + 1 < n && text[i + 1] == '*')
+				{
+					i += 2;
+					while (i + 1 < n && !(text[i] == '*' && text[i + 1] == '/'))
+					{
+						if (text[i] == '\n') out.push_back('\n');
+						++i;
+					}
+					if (i + 1 < n) i += 2;
+					out.push_back(' ');
+					continue;
+				}
+				if (text[i] == '"')
+				{
+					out.push_back(text[i++]);
+					while (i < n && text[i] != '"' && text[i] != '\n')
+					{
+						if (text[i] == '\\' && i + 1 < n) { out.push_back(text[i++]); out.push_back(text[i++]); }
+						else out.push_back(text[i++]);
+					}
+					if (i < n && text[i] == '"') out.push_back(text[i++]);
+					continue;
+				}
+				out.push_back(text[i++]);
+			}
+			return out;
+		}
+		static std::string FunctionBody(const std::string& code, const std::string& signature)
+		{
+			const size_t at = code.find(signature);
+			if (at == std::string::npos) return std::string();
+			const size_t open = code.find('{', at);
+			if (open == std::string::npos) return std::string();
+			int depth = 0;
+			for (size_t i = open; i < code.size(); ++i)
+			{
+				if (code[i] == '{') ++depth;
+				else if (code[i] == '}')
+				{
+					--depth;
+					if (depth == 0)
+						return code.substr(open, i + 1 - open);
+				}
+			}
+			return std::string();
+		}
+
+		// Source pin (audit SHOULD 2, hardened CC-14): strip comments and bound to balanced-brace function bodies
+		// so commented-out wiring or code outside CollectFrameHooks cannot satisfy the pin.
 		TEST_METHOD(TheCollectFrameHooksWiringIsPinned)
 		{
-			const std::string body = ReadText(RepositoryRoot() + "\\src\\VP-V\\segments\\CoreSegments.inl");
-			Assert::IsFalse(body.empty(), L"CoreSegments.inl");
-			const size_t collect = body.find("Vpv::HostAccess::CollectFrameHooks(");
-			Assert::IsTrue(collect != std::string::npos);
-			const std::string tail = body.substr(collect);
-			const size_t assign = tail.find("frameParams.fbo_float32 = PicturePrecision::FboFloat32(h.activeSettings.fboFloat32);");
+			const std::string raw = ReadText(RepositoryRoot() + "\\src\\VP-V\\segments\\CoreSegments.inl");
+			Assert::IsFalse(raw.empty(), L"CoreSegments.inl");
+			const std::string code = StripComments(raw);
+			// Negative control: StripComments drops commented-out wiring lines.
+			Assert::IsTrue(StripComments("// frameParams.fbo_float32 = PicturePrecision::FboFloat32(x);\n").find("fbo_float32") == std::string::npos,
+				L"negative control: StripComments removes commented-out assignments");
+			const std::string collectBody = FunctionBody(code, "Vpv::HostAccess::CollectFrameHooks(");
+			Assert::IsFalse(collectBody.empty(), L"CollectFrameHooks balanced body found");
+			const size_t assign = collectBody.find("frameParams.fbo_float32 = PicturePrecision::FboFloat32(h.activeSettings.fboFloat32);");
 			Assert::IsTrue(assign != std::string::npos, L"fbo_float32 from the setting alone");
-			const size_t slot = tail.find("ScalingOutput", assign);
+			const size_t slot = collectBody.find("ScalingOutput", assign);
 			Assert::IsTrue(slot == std::string::npos || slot - assign > 200, L"no scaling.output slot in the assignment");
-			const size_t errors = tail.find("h.SyncFallback(LibplaceboErrors::Latched(static_cast<int>(h.s3Frame.renderErrors.errors), h.pipelineSlots.OriginalPathway()));");
-			const size_t precision = tail.find("h.SyncFallback(PicturePrecision::Precision(h.pipelineSlots.OriginalPathway(), laneHasFloat32Fbo, h.activeSettings.fboFloat32));");
+			const size_t errors = collectBody.find("h.SyncFallback(LibplaceboErrors::Latched(static_cast<int>(h.s3Frame.renderErrors.errors), h.pipelineSlots.OriginalPathway()));");
+			const size_t precision = collectBody.find("h.SyncFallback(PicturePrecision::Precision(h.pipelineSlots.OriginalPathway(), laneHasFloat32Fbo, h.activeSettings.fboFloat32));");
 			Assert::IsTrue(errors != std::string::npos, L"libplacebo errors synced");
 			Assert::IsTrue(precision != std::string::npos, L"picture precision synced");
 			Assert::IsTrue(errors < assign && precision < assign, L"both syncs precede the render parameters");
-			const size_t read = tail.find("h.s3Frame.renderErrors = pl_renderer_get_errors(h.renderer);");
+			const size_t read = collectBody.find("h.s3Frame.renderErrors = pl_renderer_get_errors(h.renderer);");
 			Assert::IsTrue(read != std::string::npos && read < errors, L"renderErrors is read before it is used");
 			// ReportRenderErrors stays a pure move: no pathway check, no precision sync.
-			const size_t report = body.find("LibplaceboVideoRenderer::Impl::ReportRenderErrors()");
-			Assert::IsTrue(report != std::string::npos && report < collect);
-			const std::string reportBody = body.substr(report, collect - report);
+			const std::string reportBody = FunctionBody(code, "LibplaceboVideoRenderer::Impl::ReportRenderErrors()");
+			Assert::IsFalse(reportBody.empty(), L"ReportRenderErrors balanced body found");
 			Assert::IsTrue(reportBody.find("PicturePrecision") == std::string::npos && reportBody.find("LibplaceboErrors") == std::string::npos);
 		}
 

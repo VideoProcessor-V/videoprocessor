@@ -79,21 +79,6 @@ namespace Tests
 	TEST_CLASS(ResyncShadowQ0CursorTests)
 	{
 	public:
-		TEST_METHOD(CursorOnlyGrowsAndResets)
-		{
-			Shadow s;
-			Assert::AreEqual(uint64_t(0), s.PulldownCursorSeq());
-			s.NoteEnqueued(5);
-			s.NoteEnqueued(3);
-			Assert::AreEqual(uint64_t(5), s.PulldownCursorSeq());
-			s.NoteEnqueued(9);
-			Assert::AreEqual(uint64_t(9), s.PulldownCursorSeq());
-			s.ResetCursor();
-			Assert::AreEqual(uint64_t(0), s.PulldownCursorSeq());
-			s.NoteEnqueued(2);
-			Assert::AreEqual(uint64_t(2), s.PulldownCursorSeq());
-		}
-
 		TEST_METHOD(RestartResetsTheCursor)
 		{
 			Shadow s;

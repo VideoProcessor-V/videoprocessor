@@ -300,7 +300,52 @@ namespace VideoProcessorTest
 			Assert::IsTrue(unopened.LastCause() == ELG::Cause::KernelOpenFailed, L"open failure names its cause");
 		}
 
-		TEST_METHOD(GpuTwinFormatRuleAndFallbackCounters)
+		TEST_METHOD(GpuTwinReadsTheOneEarlyUploadOnTheReaderDevice)
+		{
+			// Owner O3: the frame is uploaded once (EarlyUpload, on its own upload device), the render device and the
+			// producer's device both read that slot; the producer's twin on its own device equals the CPU law.
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			EarlyUpload early;
+			Assert::IsTrue(early.Open(fixture.Device(), fixture.Gpu(), 2), Wide(early.LastError()).c_str());
+			CComPtr<ID3D11Device> device = DeviceOnAdapterOf(fixture.Device());
+			Assert::IsNotNull(device.p);
+			CComPtr<ID3D11DeviceContext> context;
+			device->GetImmediateContext(&context);
+			Assert::IsTrue(early.AttachReader(device), Wide(early.LastError()).c_str());
+			ELG::Kernel kernel;
+			Assert::IsTrue(kernel.Open(device), Wide(kernel.LastError()).c_str());
+			uint32_t seed = 0x0dd5eedu;
+			const TwinFormat formats[] = { TwinFormat::V210, TwinFormat::P010 };
+			for (TwinFormat f : formats)
+			{
+				TwinFrame frame = MakeFrame(f, 1918, 1080, 0, seed);
+				EarlyUpload::SlotHandle slot = early.Upload(frame.bytes->data(), frame.rowBytes, 1080);
+				Assert::IsTrue(slot != nullptr, L"a free slot");
+				Assert::IsNotNull(early.Acquire(*slot), Wide(early.LastError()).c_str());   // the render side reads it too
+				early.Used(*slot);
+				ID3D11Texture2D* raw = early.AcquireReader(*slot);
+				Assert::IsNotNull(raw, Wide(early.LastError()).c_str());
+				int cw = 0, ch = 0;
+				const std::vector<uint8_t> want = CpuEngineLuma(frame.source, true, cw, ch);
+				CComPtr<ID3D11Texture2D> out = EngineTexture(device, cw, ch);
+				Assert::IsTrue(kernel.Run(context, raw, PackingOf(f), 1918, 1080, true, out), Wide(kernel.LastError()).c_str());
+				early.UsedReader(*slot);
+				const std::vector<uint8_t> got = ReadR8(device, context, out, cw, ch);
+				Assert::IsTrue(got == want, Wide(std::string(NameOf(f)) + " via EarlyUpload: GPU twin differs" + FirstDifference(want, got, cw)).c_str());
+			}
+			early.DetachReader();
+			const EarlyUpload::Stats stats = early.GetStats();
+			Assert::IsTrue(stats.failures == 0 && stats.readerDetachTimeouts == 0, L"stats");
+			early.Close();
+		}
+	};
+
+	// Pure-CPU format rule and fallback counter tests split out of EngineLumaGpuTwinTests (0 Cpu exemptions).
+	TEST_CLASS(EngineLumaTwinContractTests)
+	{
+	public:
+		TEST_METHOD(FormatRuleAndFallbackCounters)
 		{
 			// O2 / C9, the rule in the unit: only limited-range P010 / P210 / v210 / UYVY / HDYC; RGB, DV, the SDR
 			// tunnel and full range are refused with their cause.
@@ -352,46 +397,6 @@ namespace VideoProcessorTest
 			Assert::IsTrue(counters.Last() == ELG::Cause::DetachTimeout);
 			for (uint32_t i = 0; i < static_cast<uint32_t>(ELG::Cause::Count); ++i)
 				Assert::IsTrue(std::strcmp(ELG::CauseName(static_cast<ELG::Cause>(i)), "unknown") != 0, L"every cause has a name");
-		}
-
-		TEST_METHOD(GpuTwinReadsTheOneEarlyUploadOnTheReaderDevice)
-		{
-			// Owner O3: the frame is uploaded once (EarlyUpload, on its own upload device), the render device and the
-			// producer's device both read that slot; the producer's twin on its own device equals the CPU law.
-			TargetLutGpuFixture fixture;
-			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
-			EarlyUpload early;
-			Assert::IsTrue(early.Open(fixture.Device(), fixture.Gpu(), 2), Wide(early.LastError()).c_str());
-			CComPtr<ID3D11Device> device = DeviceOnAdapterOf(fixture.Device());
-			Assert::IsNotNull(device.p);
-			CComPtr<ID3D11DeviceContext> context;
-			device->GetImmediateContext(&context);
-			Assert::IsTrue(early.AttachReader(device), Wide(early.LastError()).c_str());
-			ELG::Kernel kernel;
-			Assert::IsTrue(kernel.Open(device), Wide(kernel.LastError()).c_str());
-			uint32_t seed = 0x0dd5eedu;
-			const TwinFormat formats[] = { TwinFormat::V210, TwinFormat::P010 };
-			for (TwinFormat f : formats)
-			{
-				TwinFrame frame = MakeFrame(f, 1918, 1080, 0, seed);
-				EarlyUpload::SlotHandle slot = early.Upload(frame.bytes->data(), frame.rowBytes, 1080);
-				Assert::IsTrue(slot != nullptr, L"a free slot");
-				Assert::IsNotNull(early.Acquire(*slot), Wide(early.LastError()).c_str());   // the render side reads it too
-				early.Used(*slot);
-				ID3D11Texture2D* raw = early.AcquireReader(*slot);
-				Assert::IsNotNull(raw, Wide(early.LastError()).c_str());
-				int cw = 0, ch = 0;
-				const std::vector<uint8_t> want = CpuEngineLuma(frame.source, true, cw, ch);
-				CComPtr<ID3D11Texture2D> out = EngineTexture(device, cw, ch);
-				Assert::IsTrue(kernel.Run(context, raw, PackingOf(f), 1918, 1080, true, out), Wide(kernel.LastError()).c_str());
-				early.UsedReader(*slot);
-				const std::vector<uint8_t> got = ReadR8(device, context, out, cw, ch);
-				Assert::IsTrue(got == want, Wide(std::string(NameOf(f)) + " via EarlyUpload: GPU twin differs" + FirstDifference(want, got, cw)).c_str());
-			}
-			early.DetachReader();
-			const EarlyUpload::Stats stats = early.GetStats();
-			Assert::IsTrue(stats.failures == 0 && stats.readerDetachTimeouts == 0, L"stats");
-			early.Close();
 		}
 	};
 }

@@ -57,6 +57,7 @@ namespace HardwarePrerequisites
 		case Kind::Baseline:
 		case Kind::BaselineIncompatible: return EnvIsOne("VP_TEST_REQUIRE_HARDWARE");
 		case Kind::PqOutput: return EnvIsOne("VP_TEST_REQUIRE_HARDWARE");
+		case Kind::DisplayTiming: return EnvIsOne("VP_TEST_HARNESS_ONSCREEN");
 		}
 		return false;
 	}
@@ -76,6 +77,7 @@ namespace HardwarePrerequisites
 		case Kind::Baseline: return "SKIP-NO-BASELINE"; // run_chain_gate.ps1 lists it under $gpuEvidence (fails the gate)
 		case Kind::BaselineIncompatible: return "SKIP-INCOMPATIBLE-BASELINE"; // likewise
 		case Kind::PqOutput: return "SKIP-NO-PQ-OUTPUT"; // fails under VP_TEST_REQUIRE_HARDWARE; the gate lists the leg as a known failure
+		case Kind::DisplayTiming: return "SKIP-NO-DISPLAY-TIMING"; // on-screen runs without DXGI display timing fail under VP_TEST_HARNESS_ONSCREEN=1
 		}
 		return "SKIP";
 	}
@@ -95,6 +97,7 @@ namespace HardwarePrerequisites
 		case Kind::Baseline:
 		case Kind::BaselineIncompatible: return "VP_TEST_REQUIRE_HARDWARE";
 		case Kind::PqOutput: return "VP_TEST_REQUIRE_HARDWARE";
+		case Kind::DisplayTiming: return "VP_TEST_HARNESS_ONSCREEN";
 		}
 		return "VP_TEST_REQUIRE_ALL";
 	}

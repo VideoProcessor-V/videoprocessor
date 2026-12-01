@@ -409,6 +409,11 @@ namespace CpuDeterminismTest
 			usedClock.Reset();
 			const std::string replay = RunPulldown(used, usedClock, steps);
 			Assert::IsTrue(first == replay, L"reset-then-replay differs from a fresh detector");
+			// CC-18 negative control: a distinct cadence/seed sequence must produce distinct decisions.
+			Pulldown::Detector other;
+			Pulldown::FilmClock otherClock;
+			const std::string diff = RunPulldown(other, otherClock, MakeSteps(20261032u, 4000));
+			Assert::IsTrue(first != diff, L"negative control: distinct cadence seed must produce distinct decisions");
 		}
 
 		TEST_METHOD(DelayBudgetPlanSameInputGivesIdenticalBytes)
@@ -419,6 +424,9 @@ namespace CpuDeterminismTest
 			Assert::IsTrue(!first.empty());
 			Assert::IsTrue(first.size() == second.size() && std::memcmp(first.data(), second.data(), first.size()) == 0,
 				L"the delay plan is not bit-identical across two runs");
+			// CC-18 negative control: distinct rate/budget cases must produce distinct plan bytes.
+			const std::string diff = RunBudget(MakeBudgetCases(424243u, 400));
+			Assert::IsTrue(first != diff, L"negative control: distinct rate/budget seed must produce distinct plan bytes");
 		}
 
 		TEST_METHOD(NetSettingsHashesSameInputGiveIdenticalHashes)

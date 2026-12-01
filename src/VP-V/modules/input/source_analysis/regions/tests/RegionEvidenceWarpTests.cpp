@@ -212,9 +212,11 @@ namespace VideoProcessorTest
 						if (err > worst) { worst = err; worstChannel = c; }
 						if (err > (trans ? 2e-3 : 1e-4))
 						{
-							// A pixel within an ulp of the off-edge threshold may flip (GPU contraction): tolerated twice.
-							if (c == kOffLap || c == kOffShare) ++offFlips;
-							else ++bad;
+							// Only a block with a pixel inside the derived float32 threshold-uncertainty margin may flip.
+							if (IsDerivedOffEdgeBoundaryFlip(luma.data(), kW, kH, kB, pic, g.gw, i, c, gv, ref))
+								++offFlips;
+							else
+								++bad;
 						}
 					}
 				bool repeat = true;
@@ -224,8 +226,8 @@ namespace VideoProcessorTest
 				snprintf(msg, sizeof(msg), "REGION_STATS_GPU transfer=%d split=%d blocks=%zu bad=%d off_flips=%d worst=%.2e (channel %d) repeat=%d\n",
 					transfer, haveSplit, g.Count(), bad, offFlips, worst, worstChannel, repeat ? 1 : 0);
 				Logger::WriteMessage(msg);
-				Check(bad == 0 && offFlips <= 4, "stats pass differs from the float mirror on " + std::to_string(bad) + " channels (" +
-					std::to_string(offFlips) + " off-edge flips)");
+				Check(bad == 0, "stats pass differs from the float mirror on " + std::to_string(bad) + " channels (" +
+					std::to_string(offFlips) + " derived threshold-boundary off-edge flips)");
 				Check(repeat, "the stats pass is not bit-identical across runs");
 				pl_tex_destroy(gpu, &src);
 				pl_tex_destroy(gpu, &bandTex);

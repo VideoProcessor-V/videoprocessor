@@ -4,6 +4,7 @@
 // VP-V GPU hook tests (moved out of Bill's LibplaceboLutParserTests.cpp; test names unchanged).
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 
 namespace VideoProcessorTest
 {
@@ -156,11 +157,19 @@ namespace VideoProcessorTest
 			AssertCleanLibplaceboLog(cleanLog);
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(Stage12PassCostsAt4K)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Stage12PassCostsAt4K)
 		{
 			// Planner gate (2026-10-16): the GPU cost of the Stage 12 passes at 4K on this GPU
-			// (wall clock, GPU drained, mean of 20 after a warm-up). Report only; the 3090
-			// numbers come from the cinema PC.
+			// (wall clock, GPU drained, mean of 20 after a warm-up). CC-11: dedicated Bench + GpuHardware
+			// lane only (never 207 4K passes on WARP CPU CI) with explicit output-texture verification.
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
+				"Stage12PassCostsAt4K", HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
+				"Stage12PassCostsAt4K", ExtendedRangeGpuProbe::OnHardwareGpu(), "set VP_TEST_GPU=hardware")) return;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
@@ -217,6 +226,8 @@ namespace VideoProcessorTest
 			Assert::IsTrue(out.planes[0].texture && out.planes[0].texture->params.w == W && out.planes[0].texture->params.h == H / 2,
 				L"1D height rebase output dimensions");
 			timed("re-base 1440 (polar luma + separable chroma)", [&] { return rebase.Apply(gpu, dispatch, source, 1440.0 / 2160.0, out); });
+			Assert::IsTrue(out.planes[0].texture && out.planes[0].texture->params.w == 2560 && out.planes[0].texture->params.h == 1440,
+				L"1440p rebase output dimensions (2560x1440)");
 			VpDebander::Params params;
 			params.thresholdCodes = VpDebander::Strength(8.0, 10, 1.0, true);
 			params.colorDepth = 10;
@@ -225,13 +236,22 @@ namespace VideoProcessorTest
 			pl_frame lumaOnly = source;
 			lumaOnly.num_planes = 1;
 			timed("VP debander (luma, 4K), grain split (default)", [&] { return deband.Apply(gpu, dispatch, lumaOnly, params, out); });
+			Assert::IsTrue(out.planes[0].texture && out.planes[0].texture != lumaTex &&
+				out.planes[0].texture->params.w == W && out.planes[0].texture->params.h == H,
+				L"VP debander (grain split) produced a 4K output texture");
 			{
 				VpDebander::Params veto = params;
 				veto.grainSplit = false;
 				timed("VP debander (luma, 4K), spatial-share veto", [&] { return deband.Apply(gpu, dispatch, lumaOnly, veto, out); });
+				Assert::IsTrue(out.planes[0].texture && out.planes[0].texture != lumaTex &&
+					out.planes[0].texture->params.w == W && out.planes[0].texture->params.h == H,
+					L"VP debander (veto) produced a 4K output texture");
 				VpDebander::Params none = params;
 				none.grainGuard = false;
 				timed("VP debander (luma, 4K), no guard", [&] { return deband.Apply(gpu, dispatch, lumaOnly, none, out); });
+				Assert::IsTrue(out.planes[0].texture && out.planes[0].texture != lumaTex &&
+					out.planes[0].texture->params.w == W && out.planes[0].texture->params.h == H,
+					L"VP debander (no guard) produced a 4K output texture");
 			}
 			// The monitor's GPU side: its 8 tile copies into the readback buffer (2 Hz in use).
 			SourceResolutionMonitor::Monitor monitor;
@@ -670,18 +690,66 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			std::string cleanLog;
 			fixture.CaptureLog(&cleanLog);
-			fixture.RenderCoordinateField(nullptr);
+			// CC-11: capture identity coordinate field as in-test negative control and assert every
+			// bundled NLS shader actively warps along its configured axis while keeping center symmetry invariant.
+			// Note: for power curve mapped_radius - r = (ratio - 1) * (r - r^2), peak displacement sits at r = 0.5
+			// (quarter-frame coordinates W/4, 3*W/4 horizontally or H/4, 3*H/4 vertically): for ratio=1.125,
+			// |delta| = 0.5 * 0.125 * 0.25 * 255 = 3.98 codes (>= 3 codes).
+			constexpr int W = 64, H = 64;
+			const std::vector<RgbaPixel> id = fixture.RenderCoordinateField(nullptr, W, H);
+			Assert::AreEqual<size_t>(static_cast<size_t>(W) * H, id.size(), L"identity coordinate field size");
+			auto assertWarpsCoordinates = [&](const std::vector<RgbaPixel>& warped, bool verticalAxis, bool singleAxis, const wchar_t* label) {
+				Assert::AreEqual(id.size(), warped.size(), label);
+				// Center pixel (x=32, y=32): NLS stretch is symmetric around center (<= 4 codes = 1 grid step of 255/63).
+				const size_t centerIdx = static_cast<size_t>(H / 2) * W + (W / 2);
+				const int centerDiffR = std::abs(static_cast<int>(warped[centerIdx].r) - static_cast<int>(id[centerIdx].r));
+				const int centerDiffG = std::abs(static_cast<int>(warped[centerIdx].g) - static_cast<int>(id[centerIdx].g));
+				Assert::IsTrue(centerDiffR <= 4 && centerDiffG <= 4,
+					(std::wstring(label) + L": center coordinate must remain near identity").c_str());
+				// Peak-warp quarter positions (r = 0.5): horizontal uses r-channel at (W/4, H/2) & (3*W/4, H/2);
+				// vertical (warp_axis = 1.0) uses g-channel at (W/2, H/4) & (W/2, 3*H/4).
+				const size_t loIdx = verticalAxis
+					? (static_cast<size_t>(H / 4) * W + (W / 2))
+					: (static_cast<size_t>(H / 2) * W + (W / 4));
+				const size_t hiIdx = verticalAxis
+					? (static_cast<size_t>(3 * H / 4) * W + (W / 2))
+					: (static_cast<size_t>(H / 2) * W + (3 * W / 4));
+				const int loDiff = verticalAxis
+					? std::abs(static_cast<int>(warped[loIdx].g) - static_cast<int>(id[loIdx].g))
+					: std::abs(static_cast<int>(warped[loIdx].r) - static_cast<int>(id[loIdx].r));
+				const int hiDiff = verticalAxis
+					? std::abs(static_cast<int>(warped[hiIdx].g) - static_cast<int>(id[hiIdx].g))
+					: std::abs(static_cast<int>(warped[hiIdx].r) - static_cast<int>(id[hiIdx].r));
+				Assert::IsTrue(loDiff >= 3 && hiDiff >= 3,
+					(std::wstring(label) + L": quarter-frame coordinate along warp axis must measurably diverge from identity (>= 3 codes)").c_str());
+				if (singleAxis)
+				{
+					// Orthogonal axis must remain unwarped on single-axis NLS configurations.
+					const int orthoLo = verticalAxis
+						? std::abs(static_cast<int>(warped[loIdx].r) - static_cast<int>(id[loIdx].r))
+						: std::abs(static_cast<int>(warped[loIdx].g) - static_cast<int>(id[loIdx].g));
+					const int orthoHi = verticalAxis
+						? std::abs(static_cast<int>(warped[hiIdx].r) - static_cast<int>(id[hiIdx].r))
+						: std::abs(static_cast<int>(warped[hiIdx].g) - static_cast<int>(id[hiIdx].g));
+					Assert::IsTrue(orthoLo <= 1 && orthoHi <= 1,
+						(std::wstring(label) + L": orthogonal axis must remain unwarped on single-axis NLS").c_str());
+				}
+			};
 			const pl_hook* balanced = ParseBundledNlsShader(fixture.Gpu(), "NLSPlus.glsl", 0.25, 0.8);
 			BindNlsShader(balanced, 1.32f, 0.0f);
-			fixture.RenderCoordinateField(balanced);
+			const std::vector<RgbaPixel> bal = fixture.RenderCoordinateField(balanced, W, H);
+			assertWarpsCoordinates(bal, false, false, L"NLSPlus balanced 1.32");
 			const pl_hook* oneAxisPlus = ParseBundledNlsShader(fixture.Gpu(), "NLSPlus.glsl", 0.0);
 			const pl_hook* established = ParseBundledNlsShader(fixture.Gpu(), "NLS.glsl", 0.0);
 			BindNlsShader(oneAxisPlus, 1.32f, 0.0f);
 			BindNlsShader(established, 1.32f, 0.0f);
-			fixture.RenderCoordinateField(oneAxisPlus);
-			fixture.RenderCoordinateField(established);
+			const std::vector<RgbaPixel> oneAx = fixture.RenderCoordinateField(oneAxisPlus, W, H);
+			const std::vector<RgbaPixel> est0 = fixture.RenderCoordinateField(established, W, H);
+			assertWarpsCoordinates(oneAx, false, true, L"NLSPlus oneAxis 1.32");
+			assertWarpsCoordinates(est0, false, true, L"NLS established 1.32");
 			BindNlsShader(established, 1.125f, 1.0f);
-			fixture.RenderCoordinateField(established);
+			const std::vector<RgbaPixel> est1 = fixture.RenderCoordinateField(established, W, H);
+			assertWarpsCoordinates(est1, true, true, L"NLS established 1.125 vertical");
 			pl_mpv_user_shader_destroy(&balanced);
 			pl_mpv_user_shader_destroy(&oneAxisPlus);
 			pl_mpv_user_shader_destroy(&established);

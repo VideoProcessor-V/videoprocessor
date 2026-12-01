@@ -320,9 +320,16 @@ namespace VideoProcessorTest
 				Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(new Vpv::Capture::CaptureExtension()));
 				RE::ConvertContext cc;
 				Assert::IsTrue(RE::OnConvertedFrame(&key, cc), L"capture still takes the frame");
+				// Negative control: before AfterPublish runs, neither the before-observer nor the second publish has fired.
+				Assert::AreEqual(0, beforePublishes, L"observer publish count stays 0 until AfterPublish");
+				Assert::AreEqual(1, c.publish, L"host publish count stays at 1 until second AfterPublish");
+				RE::PublishView pv;
+				RE::AfterPublish(&key, pv);
 			}
 			Assert::AreEqual(1, beforeConverts, L"an observer before capture sees the frame");
+			Assert::AreEqual(1, beforePublishes, L"AfterPublish reaches an observer registered before capture");
 			Assert::AreEqual(2, c.convert);
+			Assert::AreEqual(2, c.publish, L"host receives AfterPublish on both hubs");
 		}
 
 		// Audit F3: a handled frame's error text survives the hub, and the host's rethrow fails it with that text; a

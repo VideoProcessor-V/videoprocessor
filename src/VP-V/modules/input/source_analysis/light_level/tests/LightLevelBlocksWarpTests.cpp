@@ -214,8 +214,10 @@ namespace VideoProcessorTest
 						if (lutChannel) worst = std::max(worst, err);
 						if (err > (lutChannel ? 2e-4 : 1e-4))
 						{
-							if (c == RE::kOffLap || c == RE::kOffShare) ++offFlips;
-							else ++bad;
+							if (IsDerivedOffEdgeBoundaryFlip(luma.data(), kW, kH, kB, s.pic, g.gw, i, c, gv, ref))
+								++offFlips;
+							else
+								++bad;
 						}
 					}
 				bool repeat = true;
@@ -225,7 +227,8 @@ namespace VideoProcessorTest
 				snprintf(msg, sizeof(msg), "LIGHT_STATS_GPU kind=%d blocks=%zu bad=%d off_flips=%d lut_worst=%.2e repeat=%d\n",
 					static_cast<int>(kind), g.Count(), bad, offFlips, worst, repeat ? 1 : 0);
 				Logger::WriteMessage(msg);
-				Check(bad == 0 && offFlips <= 4, "LUT stats pass differs from the float mirror on " + std::to_string(bad) + " channels");
+				Check(bad == 0, "LUT stats pass differs from the float mirror on " + std::to_string(bad) + " channels (" +
+					std::to_string(offFlips) + " derived threshold-boundary off-edge flips)");
 				Check(repeat, "the LUT stats pass is not bit-identical across runs");
 				pl_tex_destroy(gpu, &src);
 				pl_tex_destroy(gpu, &bandTex);

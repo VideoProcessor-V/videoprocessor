@@ -25,7 +25,7 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 namespace VideoProcessorTest
 {
-	TEST_CLASS(P1GpuFillTests)
+	TEST_CLASS(P1EngineFillMathTests)
 	{
 	public:
 		TEST_METHOD(Unorm16KernelEqualsTheCpuLawAtEveryBitDepth)
@@ -68,13 +68,12 @@ namespace VideoProcessorTest
 		}
 	};
 
-	// WAIVER-C5-GF-T6 (GF-P1 MUST-1, gating): the production P1 GPU module declares the matcher's structural read ahead
+	// GF-P1 MUST-1 (gating): the production P1 GPU module declares the matcher's structural read ahead
 	// (kMatcherStructuralAhead = 2: the render pair B = N + 1 and the EstimateAhead pair C = N + 2) ONLY while the matcher is an
 	// active consumer: 2 from a matcher offer, 0 once no offer has come for more than kAheadCeiling Entrance frames (owner OD
 	// 2026-11-14: ahead cap 6, derived from active consumers), 2 again at the next offer. The skeleton is a fake IExternalDemand that
 	// captures RegisterOwnerFill; the module is the production one (RegisterP1GpuModule), driven through the hub's NoteP1GpuSourceLuma
-	// and Entrance phase. The body needs no GPU object (the Entrance image names a plain texture struct); the category puts it on
-	// the GPU gate with the other P1 GPU lines.
+	// and Entrance phase. Pure CPU (runs in default CPU tier).
 	namespace P1GpuModuleAheadSupport
 	{
 		struct Registration
@@ -172,14 +171,11 @@ namespace VideoProcessorTest
 		};
 	}
 
-	TEST_CLASS(P1GpuModuleAheadTests)
+	TEST_CLASS(P1EngineModuleAheadTests)
 	{
 	public:
 		// A matcher offer registers the (kP1HalfLuma, Gpu) fill with the structural ahead (2) and the per-frame working set as its
 		// reserve.
-		BEGIN_TEST_METHOD_ATTRIBUTE(MatcherOfferDeclaresTheStructuralAhead)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(MatcherOfferDeclaresTheStructuralAhead)
 		{
 			P1GpuModuleAheadSupport::HubRig rig;
@@ -198,9 +194,6 @@ namespace VideoProcessorTest
 
 		// Entrance frames with no offers: after kAheadCeiling + 1 of them the fill is re-registered with 0, once; a new offer
 		// restores 2.
-		BEGIN_TEST_METHOD_ATTRIBUTE(QuietMatcherDeclaresZero)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(QuietMatcherDeclaresZero)
 		{
 			P1GpuModuleAheadSupport::HubRig rig;

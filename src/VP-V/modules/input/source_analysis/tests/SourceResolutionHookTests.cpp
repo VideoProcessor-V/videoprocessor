@@ -7,7 +7,8 @@
 
 namespace VideoProcessorTest
 {
-	TEST_CLASS(SourceResolutionHookTests)
+	// Pure-CPU source-resolution monitor & look-ahead contract tests (split out of GpuWarp SourceResolutionHookTests).
+	TEST_CLASS(SourceResolutionMonitorContractTests)
 	{
 	public:
 
@@ -205,7 +206,11 @@ namespace VideoProcessorTest
 				Assert::AreEqual(0.5, f, 1e-9, L"engaged on the black frame, verified by the shot after it");
 			}
 		}
+	};
 
+	TEST_CLASS(SourceResolutionHookTests)
+	{
+	public:
 		TEST_METHOD(SourceResolutionMonitorDeclaresAutoEngagesAtACutAndDisengagesAtOnce)
 		{
 			// Stage 12 step B + auto (owner 2026-10-15). Simulated time (the

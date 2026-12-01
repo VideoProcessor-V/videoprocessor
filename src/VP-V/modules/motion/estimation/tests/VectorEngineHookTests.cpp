@@ -100,11 +100,25 @@ namespace VectorEngineHookTest
 		struct FakeView : IMatcherView
 		{
 			pl_tex field = nullptr;
+			pl_tex trust = nullptr;
+			pl_tex bwd = nullptr;
 			uint64_t from = 0;
 			bool global = false;
+			pl_tex snapField = nullptr;
+			pl_tex snapTrust = nullptr;
+			pl_tex snapBwd = nullptr;
+			uint64_t snapFrom = 0;
+			uint64_t snapTo = 0;
 			pl_tex LiveField() const override { return field; }
 			uint64_t LiveFieldFrom() const override { return from; }
 			bool MatcherGlobalFromEngine() const override { return global; }
+			pl_tex LiveTrust() const override { return trust; }
+			pl_tex LiveBwd() const override { return bwd; }
+			pl_tex SnapFieldAt(int slot) const override { return slot == 0 ? snapField : nullptr; }
+			uint64_t SnapFieldFromAt(int slot) const override { return slot == 0 ? snapFrom : 0; }
+			uint64_t SnapFieldToAt(int slot) const override { return slot == 0 ? snapTo : 0; }
+			pl_tex SnapTrustAt(int slot) const override { return slot == 0 ? snapTrust : nullptr; }
+			pl_tex SnapBwdAt(int slot) const override { return slot == 0 ? snapBwd : nullptr; }
 		};
 
 		// F2: a matcher view whose last Estimate was (or was not) seeded by the optical-flow engine.
@@ -838,6 +852,64 @@ namespace VectorEngineHookTest
 				Assert::IsFalse(engine.SeedFieldOf(6, seed));
 				engine.BindMatcher(nullptr);
 			}
+		}
+
+		// B4 M1 / M4 / L2: confirmed U7 cut refuses FieldOf, SeedFieldOf, and EngineGlobal through PairServes;
+		// FieldOf populates VerifiedField::trust and bwd and rejects snapshot slot `to` mismatch.
+		TEST_METHOD(ConfirmedCutRefusesFieldSeedAndGlobalAndTrustBwdPopulated)
+		{
+			VectorEngine engine;
+			FakeMatcher matcher;
+			SeedView view;
+			pl_tex_t liveTex{}, trustTex{}, bwdTex{}, seedF{}, seedB{};
+			liveTex.params.w = 120; liveTex.params.h = 68;
+			seedF.params.w = 120; seedF.params.h = 68;
+			seedB.params.w = 120; seedB.params.h = 68;
+			view.field = &liveTex;
+			view.trust = &trustTex;
+			view.bwd = &bwdTex;
+			view.from = 5;
+			view.seeded = true;
+			view.seed.fwd = &seedF;
+			view.seed.bwd = &seedB;
+			view.seed.gridW = 120; view.seed.gridH = 68;
+			view.seed.liveGridW = 120; view.seed.liveGridH = 68;
+			view.seed.halvings = 0;
+			view.seed.tolerance = 0.25f;
+			view.seed.consistencyPx = 2.0f;
+			view.seed.weightPenalty = 0.1f;
+			engine.BindMatcher(&view);
+
+			const float usable[4] = { 1.0f, -0.5f, 0.2f, 1.0f };
+			RunOne(engine, matcher, true, true, 5, 6);
+			engine.NoteEngineGlobal(5, 6, usable, 0);
+
+			// Negative control (no cut): FieldOf (with trust + bwd), SeedFieldOf, and EngineGlobal all serve.
+			VerifiedField vf;
+			SeedField sf;
+			GlobalVec gv;
+			Assert::IsTrue(engine.FieldOf(6, vf), L"no cut: FieldOf serves");
+			Assert::IsTrue(vf.fwd == &liveTex && vf.trust == &trustTex && vf.bwd == &bwdTex,
+				L"B4 M4: FieldOf populates fwd, trust, and bwd from matcher view");
+			Assert::IsTrue(engine.SeedFieldOf(6, sf), L"no cut: SeedFieldOf serves");
+			Assert::IsTrue(engine.EngineGlobal(6, gv) && gv.valid, L"no cut: EngineGlobal serves");
+
+			// Inject a confirmed U7 cut at seq 6: all three readers must refuse via PairServes and increment cut refusals.
+			struct CutReaderGuard
+			{
+				MotionValidity::State::ConfirmedCutFn prev;
+				CutReaderGuard(MotionValidity::State::ConfirmedCutFn fn)
+					: prev(MotionValidity::State::ConfirmedCutReader().exchange(fn, std::memory_order_acq_rel)) {}
+				~CutReaderGuard() { MotionValidity::State::ConfirmedCutReader().store(prev, std::memory_order_release); }
+			} cutGuard([](uint64_t seq) { return seq == 6; });
+
+			const uint64_t beforeRefusals = engine.motionValidity.ConfirmedCutRefusals();
+			Assert::IsFalse(engine.FieldOf(6, vf), L"B4 M1: confirmed cut refuses FieldOf");
+			Assert::IsFalse(engine.SeedFieldOf(6, sf), L"B4 M1: confirmed cut refuses SeedFieldOf");
+			Assert::IsFalse(engine.EngineGlobal(6, gv), L"B4 M1: confirmed cut refuses EngineGlobal");
+			Assert::IsTrue(engine.motionValidity.ConfirmedCutRefusals() >= beforeRefusals + 3,
+				L"all three readers must ask PairServes and record cut refusals");
+			engine.BindMatcher(nullptr);
 		}
 	};
 }

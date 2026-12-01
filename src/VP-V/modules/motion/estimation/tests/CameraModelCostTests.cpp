@@ -4,6 +4,7 @@
 #include <VP-V/modules/motion/estimation/global_model/GlobalModelFit.h>
 #include <VP-V/modules/motion/estimation/global_model/GlobalModelGeometry.h>
 #include "SyntheticCameraFields.h"
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 #include "CppUnitTest.h"
 
 #include <algorithm>
@@ -151,8 +152,29 @@ namespace VideoProcessorTest
 	TEST_CLASS(CameraCostTests)
 	{
 	public:
+		// F-21: deterministic 1-iteration 4K/8K validity check in Cpu; timed multi-iter benchmarks move to Bench.
+		TEST_METHOD(Fit4KAnd8KProduceValidModels)
+		{
+			for (const GridSpec g : { Grid4K(), Grid8K() })
+			{
+				Field f(g);
+				const double s = g.blockSize;
+				f.FromModel(PanModel(0.77 * s, -0.29 * s));
+				f.AddNoise(0.05, 701);
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+				Require(r.valid && ReasonUsable(r.reason) && r.confidence >= 0.5, "4K/8K fit valid: " + Describe(r));
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Cost4K)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Cost4K)
 		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "Cost4K",
+				HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1 to run 4K camera cost benchmark"))
+				return;
 			const GridSpec g = Grid4K();
 			const Stats typical = Typical(g), cut = WorstCut(g), hom = WorstHomographyObjects(g);
 			Report("typical_4k", g, typical);
@@ -163,8 +185,14 @@ namespace VideoProcessorTest
 			Assert::IsTrue(hom.median <= 20.0, L"4K homography+objects median over 20 ms");
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(Cost8K)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Cost8K)
 		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "Cost8K",
+				HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1 to run 8K camera cost benchmark"))
+				return;
 			const GridSpec g = Grid8K();
 			const Stats typical = Typical(g), cut = WorstCut(g), hom = WorstHomographyObjects(g);
 			Report("typical_8k", g, typical);

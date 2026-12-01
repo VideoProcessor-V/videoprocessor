@@ -197,10 +197,12 @@ namespace Tests
 		TEST_METHOD(CursorCompareExchangeIsMonotonic)
 		{
 			VpResync::Shadow s;
+			Assert::AreEqual(uint64_t(0), s.PulldownCursorSeq());
 			s.NoteEnqueued(9);
 			s.NoteEnqueued(4);
 			Assert::AreEqual(uint64_t(9), s.PulldownCursorSeq());
 			s.ResetCursor();
+			Assert::AreEqual(uint64_t(0), s.PulldownCursorSeq());
 			s.NoteEnqueued(3);
 			Assert::AreEqual(uint64_t(3), s.PulldownCursorSeq());
 		}

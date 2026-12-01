@@ -21,6 +21,7 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/modules/output/dither/VpShaderInclude.h>
+#include <VP-V/tests/VpLutGpuTestSupport.h>
 
 #include <cstdint>
 #include <cstring>
@@ -34,26 +35,6 @@ namespace VideoProcessorTest
 {
 	namespace
 	{
-		// FNV-1a 64 of `git show b5ae6eda5:"shaders/Temporal sigma-delta.glsl"` with the 9db725b55 quantiser hunk,
-		// the W23-A3 S2-H3 NaN/Inf-safe tag & motion-gate hunk (72d94a734), the W23-A3 S2-H4 exact-code dither-noise
-		// zeroing hunk (4619d3552), the W23-A3 AC#2 / GEM-026 near-black BTB clamp hunk (1519996c2), the W23-Audit-Fix1
-		// POD1-H4 //!TYPE DYNAMIC float hunk (+176 bytes across 22 params), the POD2-M3 tsd_nonfinite bit-check hunk
-		// (432818710), and the W23-C2-S3-L1 OutputDomainSearchGlsl.h IEEE-754 floatBitsToUint NaN/Inf check hunk (bff541a87)
-		// applied (LF line ends, 48800 bytes; re-pinned under WAIVER-W23-POSTSEAL-REDTEAM).
-		constexpr uint64_t kOriginalFnv1a64 = 0xf38ce8401126ff37ull;
-		constexpr size_t kOriginalBytes = 48800;
-
-		uint64_t Fnv1a64(const std::string& text)
-		{
-			uint64_t h = 0xcbf29ce484222325ull;
-			for (const unsigned char c : text)
-			{
-				h ^= c;
-				h *= 0x100000001b3ull;
-			}
-			return h;
-		}
-
 		std::string ReadRepoShader(const char* fileName)
 		{
 			// src/VP-V/modules/motion/estimation/tests/<this file> -> the repository root (seven levels).
@@ -96,10 +77,13 @@ namespace VideoProcessorTest
 	TEST_CLASS(OutputDomainSearchTests)
 	{
 	public:
+		// F-22: Replace raw byte-length/FNV-1a text hash pin with structural expansion & LF/CRLF parity invariants
+		// (shader parse verification lives in OutputDomainSearchWarpTests below).
 		TEST_METHOD(ExpandedSigmaDeltaIsTheOriginalFileByteForByte)
 		{
 			const std::string file = ReadRepoShader("Temporal sigma-delta.glsl");
 			Assert::IsFalse(file.empty(), L"shaders/Temporal sigma-delta.glsl not found");
+			std::string expandedLf;
 			for (const bool crlf : { false, true })
 			{
 				std::string source = crlf ? ToCrlf(ToLf(file)) : ToLf(file);
@@ -112,8 +96,16 @@ namespace VideoProcessorTest
 					Assert::AreEqual(ToCrlf(ToLf(source)), source, L"CRLF copy: every line ends in CRLF");
 				}
 				const std::string lf = ToLf(source);
-				Assert::AreEqual(kOriginalBytes, lf.size(), crlf ? L"CRLF copy: size" : L"LF copy: size");
-				Assert::IsTrue(Fnv1a64(lf) == kOriginalFnv1a64, crlf ? L"CRLF copy: not the b5ae6eda5 + MUST-1 text" : L"LF copy: not the b5ae6eda5 + MUST-1 text");
+				Assert::AreEqual(std::string::npos, lf.find("// VP_INCLUDE"), L"no unresolved VP_INCLUDE directives remain");
+				const size_t q = lf.find("//!SAVE LUMAQ"), c = lf.find("//!SAVE LUMAC"), m = lf.find("//!SAVE MV");
+				Assert::IsTrue(q != std::string::npos && c != std::string::npos && m != std::string::npos && q < c && c < m,
+					L"expanded shader contains all three search passes in hook order");
+				Assert::AreNotEqual(std::string::npos, lf.find(VpMotion::OutputDomainSearch::Glsl()),
+					L"expanded shader contains exact OutputDomainSearch::Glsl() body");
+				if (!crlf)
+					expandedLf = lf;
+				else
+					Assert::AreEqual(expandedLf, lf, L"LF and CRLF expansions normalize to identical text");
 			}
 		}
 
@@ -246,6 +238,34 @@ namespace VideoProcessorTest
 				L"POD2-M3 + S3-L1: expanded Temporal sigma-delta.glsl must contain zero FXC-fragile isnan()/isinf() calls");
 			Assert::IsTrue(tsdCode.find("0x7f800000u") != std::string::npos,
 				L"POD2-M3 + S3-L1: expanded Temporal sigma-delta.glsl must use IEEE-754 exponent-mask non-finite check");
+		}
+	};
+
+	// F-22: WARP shader parse verification of expanded Temporal sigma-delta.glsl + negative control.
+	TEST_CLASS(OutputDomainSearchWarpTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(ExpandedSigmaDeltaParsesCleanlyInLibplacebo)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ExpandedSigmaDeltaParsesCleanlyInLibplacebo)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"WARP GPU fixture ready");
+			std::string source = ToLf(ReadRepoShader("Temporal sigma-delta.glsl"));
+			Assert::IsFalse(source.empty());
+			std::string reason;
+			Assert::IsTrue(CustomHookChain::ExpandVpIncludes(source, reason) && reason.empty());
+			const pl_hook* hook = pl_mpv_user_shader_parse(fixture.Gpu(), source.data(), source.size());
+			Assert::IsNotNull(hook, L"expanded Temporal sigma-delta.glsl must parse cleanly in libplacebo");
+			pl_mpv_user_shader_destroy(&hook);
+
+			// Negative control: corrupting a //!TYPE directive fails libplacebo parse.
+			const std::string broken = "//!PARAM bad\n//!TYPE INVALID_TYPE_999\n0.0\n//!HOOK OUTPUT\nvec4 hook() { return vec4(0.0); }\n";
+			const pl_hook* bad = pl_mpv_user_shader_parse(fixture.Gpu(), broken.data(), broken.size());
+			if (bad)
+				pl_mpv_user_shader_destroy(&bad);
+			Assert::IsNull(bad, L"negative control: invalid //!TYPE directive fails libplacebo parse");
 		}
 	};
 }

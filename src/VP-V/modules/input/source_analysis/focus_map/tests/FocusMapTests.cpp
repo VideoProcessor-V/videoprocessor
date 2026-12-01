@@ -1,7 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// input.source_analysis/focus_map (S18 F1, WAIVER-FOCUS-EDGEMAP-ONLY): v2 edge-map-only CPU reference
+// input.source_analysis/focus_map (S18 F1): v2 edge-map-only CPU reference
 // (DefocusBlockEdge ramp, rack-focus clip, change along motion, camera stand-in, visible fallbacks, packed form)
 // and the lag >= 1 owner fill (ZERO lag-0 kEdgeMap CPU requests, ZERO v1 interim fallback, non-latched
 // ReadbackPending propagation, lag-2 retention vs FrameReleased, kHasGpuMirror == false). CPU only.
@@ -13,6 +13,7 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 #include <VP-V/modules/input/source_analysis/focus_map/FocusMapGlsl.h>
 #include <VP-V/modules/input/source_analysis/regions/BusyEdge.h>
 #include <VP-V/modules/input/source_analysis/regions/EdgeMapFill.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include <atomic>
 #include <chrono>
@@ -139,7 +140,7 @@ namespace VideoProcessorTest
 	TEST_CLASS(FocusMapTests)
 	{
 		public:
-			// WAIVER-FOCUS-EDGEMAP-ONLY: migrated from deleted v1 DefocusBlock to v2 DefocusBlockEdge.
+			// S18 F1 v2 edge-map law (DefocusBlockEdge):
 			// Synthetic edge-gradient ramp: peak |G| rising monotonically drives defocus monotonically from 1 to 0;
 			// uncovered / flat blocks carry zero confidence; unserved EdgeInput in ComputeGrid produces zero valid blocks (no v1 fallback).
 			TEST_METHOD(DefocusRampIsMonotone)
@@ -189,7 +190,7 @@ namespace VideoProcessorTest
 					"negative control: ComputeGrid with unserved EdgeInput emits zero valid blocks (no v1 interim fallback)");
 			}
 
-			// WAIVER-FOCUS-EDGEMAP-ONLY: migrated to v2 edge law (ComputeGrid + EdgeSums).
+			// S18 F1 v2 edge law (ComputeGrid + EdgeSums):
 			// Rack focus: the left half goes from crisp to soft (and back). Exactly those blocks are flagged; the right half is not.
 			TEST_METHOD(RackFocusFlagsTheChangedRegion)
 			{
@@ -225,7 +226,7 @@ namespace VideoProcessorTest
 				Check(Count(out, kNoSplit) == static_cast<int>(g.Blocks()), "no split is visible on every block");
 			}
 
-			// WAIVER-FOCUS-EDGEMAP-ONLY: migrated to v2 edge law (ComputeGrid + EdgeSums).
+			// S18 F1 v2 edge law (ComputeGrid + EdgeSums):
 			// The same sharp object panned by two blocks: with P2 vectors (or P7 camera) nothing changed; without motion
 			// the object's old and new positions falsely look like focus changes (mandatory same-input negative control).
 			TEST_METHOD(ChangeFollowsTheMotion)
@@ -267,7 +268,7 @@ namespace VideoProcessorTest
 					&& r.flags == b.flags, "the 8-byte form round-trips");
 			}
 
-			// WAIVER-FOCUS-EDGEMAP-ONLY: every input is acquired at lag >= 1 (NEVER lag 0 for kEdgeMap CPU),
+			// S18 F1 v2 edge-map contract: every input is acquired at lag >= 1 (NEVER lag 0 for kEdgeMap CPU),
 			// each input is built ONCE however many readers there are, frame 0 declines visibly (no lag >= 1 edge map),
 			// and an unavailable P2 falls back visibly to P7.
 			TEST_METHOD(AcquireBuildsEveryInputOnce)
@@ -362,7 +363,7 @@ namespace VideoProcessorTest
 				Check(cfg.stats->fills == 2 && cfg.stats->edgeLaw == 2, "the edge-law fill ran once per served frame");
 			}
 
-			// WAIVER-FOCUS-EDGEMAP-ONLY (replaces WithoutAnEdgeMapTheFillIsTheInterimLawBitForBit):
+			// S18 F1 v2 edge-map contract (replaces v1 interim fallback):
 			// S18 F1 deleted the v1 interim fallback. Without a valid kEdgeMap CPU form (missing owner OR wrong byte size),
 			// Acquire(kFocusMap) declines visibly (OwnerDeclined), increments edgeUnavailable, and engages product.focus_map
 			// on the Fallbacks list. Positive control on a fresh memo with valid kEdgeMap succeeds and releases the decision.
@@ -821,7 +822,7 @@ namespace VideoProcessorTest
 				}
 			}
 
-			// WAIVER-FOCUS-EDGEMAP-ONLY: lag >= 1 rack focus driven by the EDGE MAP (P11 constant across frames):
+			// S18 F1 v2 edge-map contract: lag >= 1 rack focus driven by the EDGE MAP (P11 constant across frames):
 			// kEdgeMap loses gradient in the left half at frame 4 (lag-1 of focus frame 5); focus frame 5 flags that half,
 			// with ZERO lag-0 edge-map calls. Negative control without kEdgeMap declines visibly (zero interim fallback).
 			TEST_METHOD(EdgeMapDrivesTheFocusChangeThroughAcquire)
@@ -883,7 +884,7 @@ namespace VideoProcessorTest
 				}
 			}
 
-			// WAIVER-FOCUS-EDGEMAP-ONLY: lag-1 edge map (frame 4) served, lag-2 edge map (frame 3) declined ->
+			// S18 F1 v2 edge-map contract: lag-1 edge map (frame 4) served, lag-2 edge map (frame 3) declined ->
 			// focus frame 5 runs v2 edge law on frame 4 with kNoPrevious on every block (never a mixed or fabricated delta).
 			TEST_METHOD(EdgeLawNeverComparesAcrossTwoLaws)
 			{
@@ -918,7 +919,7 @@ namespace VideoProcessorTest
 				Check(defocused == 8 * 12, "the soft half is defocused under the edge law: " + std::to_string(defocused));
 			}
 
-			// WAIVER-FOCUS-EDGEMAP-ONLY (lag-2 retention for lag-1 focus_map):
+			// S18 F1 v2 edge-map contract (lag-2 retention for lag-1 focus_map):
 			// At OnSeal(6), Acquire(kFocusMap, 6) reads lag-1 = frame 5 and lag-2 = frame 4.
 			// With keepFrames = 2, frame 4 survives OnSeal(6) and focus_map(6) has its delta reference.
 			// With keepFrames = 1 (insufficient for lag-2), frame 4 is FrameReleased at OnSeal(6): every block sets
@@ -974,10 +975,18 @@ namespace VideoProcessorTest
 				Check(StatusDecision(nullptr, false, "already registered").engaged, "an unregistered fill engages the line");
 			}
 
-			// WAIVER-FOCUS-EDGEMAP-ONLY: benchmark updated for v2 edge-map-only law (isolated ComputeGrid with EdgeInput
-			// and live Acquire with kEdgeMap + P11 + P2 at lag >= 1). Measured, never time-gated.
+			// IN-19: opt-in Bench-only 4K focus_map v2 edge-law benchmark (isolated ComputeGrid + live Acquire).
+			BEGIN_TEST_METHOD_ATTRIBUTE(BenchCpuFormAt4k)
+				TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+			END_TEST_METHOD_ATTRIBUTE()
 			TEST_METHOD(BenchCpuFormAt4k)
 			{
+				if (!HardwarePrerequisites::RequireOrSkip(
+					HardwarePrerequisites::Kind::Bench,
+					"BenchCpuFormAt4k",
+					HardwarePrerequisites::BenchOptedIn(),
+					"set VP_TEST_BENCH=1 to run the 4K focus_map benchmark"))
+					return;
 				using namespace VpSkeleton;
 				using Clock = std::chrono::steady_clock;
 				const Geometry g = Geometry::Make(3840, 2160);

@@ -9,6 +9,7 @@
 #endif
 #include "CppUnitTest.h"
 
+#include <DebugLog.h>
 #include <VP-V/core/FallbackStatus.h>
 #include <VP-V/core/FramesInFlight.h>
 #include <VP-V/core/StatusText.h>
@@ -17,6 +18,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -274,12 +276,13 @@ namespace Tests
 					ic.measuredRateHz = 59.94;
 					ext.OnIngress(ic);
 				}
-				Assert::AreEqual(59.94, r.resync.WindowedRateHz(), 0.05, L"windowed rate populated at 59.94 Hz");
+				constexpr double kExactNtscHz = 60000.0 / 1001.0;
+				Assert::AreEqual(kExactNtscHz, r.resync.WindowedRateHz(), 1e-9, L"windowed rate populated at exact 60000/1001 Hz");
 				Assert::AreEqual(29.97, ext.OnResolve(RE::Resolve::SourceSignalRate, c, 29.97), 1e-12,
 					L"shadow still returns Bill's fallback rate when window is populated");
 				Apply(ext, &r, "on");
-				Assert::AreEqual(59.94, ext.OnResolve(RE::Resolve::SourceSignalRate, c, 29.97), 0.05,
-					L"driving returns the populated windowed rate");
+				Assert::AreEqual(kExactNtscHz, ext.OnResolve(RE::Resolve::SourceSignalRate, c, 29.97), 1e-9,
+					L"driving returns the populated exact 60000/1001 Hz windowed rate");
 			}
 
 			TEST_METHOD(PulldownStepKeepsTodaysRules)
@@ -383,16 +386,21 @@ namespace Tests
 				Begin(ext, &r, 1);
 				Assert::IsTrue(sealing(), L"seal demand enables Sealing under resync_event=off");
 				Assert::IsFalse(r.resync.Driving(), L"BLK-01: seal demand must NOT promote Driving under resync_event=off");
+				Assert::IsFalse(r.resync.Active(), L"B10 M-1: seal demand must NOT activate Shadow under resync_event=off");
 				Assert::IsFalse(Vpv::Resync::PulldownResyncStep(&r, false).driving);
 				const std::vector<std::string> offLines = StatusLines(ext, &r, RE::StatusKind::Lines);
-				Assert::IsFalse(offLines.empty());
-				Assert::IsTrue(offLines[0].find("(seal raised by analysis_lane)") != std::string::npos,
-					L"BLK-01: status must disclose (seal raised by analysis_lane)");
+				Assert::AreEqual<size_t>(1u, offLines.size(), L"B10 M-1: seal-only mode emits status disclosure only, no resync_events");
+				Assert::IsTrue(offLines[0].find("off (seal raised by analysis_lane)") != std::string::npos,
+					L"BLK-01 / B10 M-1: status must disclose off (seal raised by analysis_lane)");
 
 				Apply(ext, &r, "shadow");
 				Begin(ext, &r, 2);
 				Assert::IsTrue(sealing(), L"BLK-01: resync_event=shadow keeps Sealing active");
+				Assert::IsTrue(r.resync.Active(), L"explicit resync_event=shadow activates Shadow");
 				Assert::IsFalse(r.resync.Driving(), L"BLK-01: resync_event=shadow must NOT drive");
+				Assert::IsNull(r.resyncDrive.Registered().get(), L"shadow seal-only must not register ResyncDrive");
+				Assert::AreEqual<uint64_t>(0u, r.resync.GetIndicator()->LastSealed(),
+					L"shadow seal-only uses dedicated seal-only Indicator so Shadow Indicator stays unobserved for later -> on");
 				const std::vector<std::string> shadowLines = StatusLines(ext, &r, RE::StatusKind::Lines);
 				Assert::IsFalse(shadowLines.empty());
 				Assert::IsTrue(shadowLines[0].find("(seal raised by analysis_lane)") != std::string::npos);
@@ -402,25 +410,157 @@ namespace Tests
 				Assert::IsTrue(sealing());
 				Assert::IsTrue(r.resync.Driving(), L"explicit resync_event=on drives resync readers");
 				Assert::IsTrue(Vpv::Resync::PulldownResyncStep(&r, false).driving);
+				Assert::IsTrue(r.resyncDrive.Registered() == r.resync.GetIndicator(), L"shadow -> on binds ResyncDrive");
+				Assert::IsTrue(r.resyncDrive.ReaderIndex(VpResync::Reader::LedDrive) >= 0,
+					L"shadow (with seal demand) -> on must register ResyncDrive readers without rejection");
+				Assert::AreEqual<uint32_t>(0u, r.resync.GetIndicator()->RejectedReaders(),
+					L"zero rejected readers on shadow -> on transition");
+
+				// Trigger a live FULL while Driving(): RenderAhead consumes it, LedDrive leaves it pending.
+				RE::IngressContext cOn = Frame(&r, 4);
+				cOn.queueGeneration = 2;
+				ext.OnIngress(cOn);
+				Begin(ext, &r, 4);
+				Assert::IsTrue((r.resyncDrive.Take(VpResync::Reader::RenderAhead) & VpIndicator::Bit(VpIndicator::kFull)) != 0u,
+					L"Driving() delivers live kFull to ResyncDrive");
+
+				// Live transition on -> shadow detaches ResyncDrive (drops pending masks & stops delivery) while keeping Sealing().
+				Apply(ext, &r, "shadow");
+				Assert::IsFalse(r.resync.Driving(), L"on -> shadow stops Driving");
+				Assert::IsTrue(r.resync.Active(), L"on -> shadow keeps Shadow active");
+				Assert::IsFalse(Vpv::Resync::PulldownResyncStep(&r, false).driving);
+				Assert::AreEqual<VpIndicator::CounterMask>(0u, r.resyncDrive.Take(VpResync::Reader::LedDrive),
+					L"on -> shadow Detach() must drop unconsumed pending resync masks");
+
+				// Another live FULL during shadow must NOT be delivered to ResyncDrive even though FrameSeal keeps sealing.
+				RE::IngressContext cSh = Frame(&r, 5);
+				cSh.queueGeneration = 3;
+				ext.OnIngress(cSh);
+				Begin(ext, &r, 5);
+				Assert::IsTrue(sealing(), L"shadow with seal demand keeps sealing");
+				Assert::AreEqual<VpIndicator::CounterMask>(0u, r.resyncDrive.Take(VpResync::Reader::RenderAhead),
+					L"shadow must NOT deliver live kFull to ResyncDrive");
 
 				ResyncExtension::SetSealDemand(&r, false);
 				Apply(ext, &r, "off");
-				Begin(ext, &r, 4);
+				Begin(ext, &r, 6);
 				Assert::IsFalse(sealing());
+				Assert::IsFalse(r.resync.Active());
 				Assert::IsFalse(r.resync.Driving());
 			}
 
-			// Slice 6 MED-01 (Rule 3): 10x quiet + 10x under-load concurrent SetSealDemand vs render-thread
-			// OnFrame(Begin) + OnIngress + Take must never race or fault.
+			// B10 M-1: resync_event=off with analysis_lane seal demand seals FrameSeal on a dedicated Indicator
+			// with ZERO Shadow::OnEnqueue activity and ZERO shadow log lines; same-input negative control with
+			// resync_event=shadow DOES enqueue and emit shadow log lines.
+			TEST_METHOD(OffWithSealDemandSealsWithoutShadowEnqueueOrLogs)
+			{
+				struct LogCapture
+				{
+					static std::mutex& Mutex() { static std::mutex m; return m; }
+					static std::vector<std::string>& Lines() { static std::vector<std::string> v; return v; }
+					static void __cdecl Sink(const char* msg)
+					{
+						if (!msg) return;
+						std::lock_guard<std::mutex> lock(Mutex());
+						Lines().emplace_back(msg);
+					}
+					LogCapture()
+					{
+						{ std::lock_guard<std::mutex> lock(Mutex()); Lines().clear(); }
+						DebugLog::SetExternalSink(&Sink);
+					}
+					~LogCapture()
+					{
+						DebugLog::SetExternalSink(nullptr);
+					}
+					size_t CountContaining(const char* needle) const
+					{
+						std::lock_guard<std::mutex> lock(Mutex());
+						size_t n = 0;
+						for (const std::string& s : Lines())
+							if (s.find(needle) != std::string::npos)
+								++n;
+						return n;
+					}
+					void Clear()
+					{
+						std::lock_guard<std::mutex> lock(Mutex());
+						Lines().clear();
+					}
+				};
+
+				LogCapture capture;
+				ResyncExtension ext;
+				FakeRenderer r;
+				int laneProviderCalls = 0;
+				uint64_t laneSubscriberSeals = 0;
+				VpSeal::FrameSeal* seal = ResyncExtension::SealFor(&r);
+				Assert::IsNotNull(seal);
+				seal->AddProvider("test-lane", [&](const std::shared_ptr<VpIndicator::Indicator>& ind) {
+					if (ind) ++laneProviderCalls;
+				});
+				seal->Subscribe("test-lane", [&](const std::shared_ptr<VpIndicator::Indicator>&, uint64_t, VpIndicator::CounterMask) {
+					++laneSubscriberSeals;
+				});
+
+				// Under resync_event=off + sealDemanded=true: FrameSeal runs, Shadow stays Off (0 OnEnqueue, 0 logs).
+				Apply(ext, &r, "off");
+				ResyncExtension::SetSealDemand(&r, true, true);
+				for (int64_t s = 1; s <= 6; ++s)
+				{
+					RE::IngressContext ic = Frame(&r, s, s == 4);
+					ext.OnIngress(ic);
+					Begin(ext, &r, s);
+				}
+				Assert::IsTrue(ResyncExtension::For(&r)->Sealing(), L"seal-only mode must seal");
+				Assert::IsFalse(r.resync.Active(), L"B10 M-1: resync_event=off must keep Shadow inactive");
+				Assert::IsFalse(r.resync.Driving(), L"B10 M-1: resync_event=off must not drive");
+				Assert::AreEqual<uint64_t>(0ull, r.resync.PulldownCursorSeq(), L"B10 M-1: Off must not run OnIngress/NoteEnqueued");
+				std::string offEvents;
+				Assert::IsFalse(r.resync.EventLines(offEvents), L"B10 M-1: Off must record zero shadow events");
+				Assert::AreEqual<size_t>(0u, capture.CountContaining("Resync"), L"B10 M-1: Off with seal demand must emit 0 Resync log lines");
+				Assert::AreEqual<uint64_t>(6ull, seal->Seals(), L"FrameSeal must seal every frame in seal-only mode");
+				Assert::AreEqual(1, laneProviderCalls, L"lane provider must be registered on seal-only Indicator");
+				Assert::AreEqual<uint64_t>(6ull, laneSubscriberSeals, L"lane subscriber must receive every seal");
+
+				// Same-input negative control (Rule 3): switching ONLY to resync_event=shadow activates Shadow & logs.
+				capture.Clear();
+				Apply(ext, &r, "shadow");
+				for (int64_t s = 7; s <= 12; ++s)
+				{
+					RE::IngressContext ic = Frame(&r, s, s == 10);
+					ext.OnIngress(ic);
+					Begin(ext, &r, s);
+				}
+				Assert::IsTrue(r.resync.Active(), L"negative control: shadow mode activates Shadow");
+				Assert::IsTrue(r.resync.PulldownCursorSeq() >= 12ull, L"negative control: shadow runs OnIngress");
+				std::string shadowEvents;
+				Assert::IsTrue(r.resync.EventLines(shadowEvents) && !shadowEvents.empty(), L"negative control: shadow records events");
+				Assert::IsTrue(capture.CountContaining("Resync") > 0u, L"negative control: shadow emits Resync log lines");
+				Assert::AreEqual<uint64_t>(12ull, seal->Seals(), L"FrameSeal continues across off -> shadow");
+				Assert::AreEqual(1, laneProviderCalls, L"off -> shadow stays on dedicated seal-only Indicator (no premature Shadow observe)");
+				Assert::AreEqual<uint64_t>(0ull, r.resync.GetIndicator()->LastSealed(), L"Shadow Indicator stays unobserved during shadow");
+
+				// Transitioning shadow -> on swaps FrameSeal onto Shadow's unobserved Indicator and re-registers lane provider cleanly.
+				Apply(ext, &r, "on");
+				Begin(ext, &r, 13);
+				Assert::AreEqual<uint64_t>(13ull, seal->Seals(), L"FrameSeal continues across shadow -> on era swap");
+				Assert::AreEqual(2, laneProviderCalls, L"shadow -> on era swap re-registers lane provider cleanly");
+				Assert::AreEqual<uint32_t>(0u, r.resync.GetIndicator()->RejectedReaders(), L"shadow -> on registers readers with 0 rejections");
+			}
+
+			// Slice 6 MED-01 / IN-12 (Rule 3): 10x quiet + 10x under-load concurrent SetSealDemand vs render-thread
+			// OnFrame(Begin) + OnIngress + Take must never race or fault and must hold exact post-join invariants.
 			TEST_METHOD(ConcurrentSetSealDemandAndFrameBeginRaceFreeQuietAndUnderLoad)
 			{
 				const unsigned long long faultsBefore = ResyncExtension::ContainedFaults(nullptr);
 				for (int pass = 0; pass < 20; ++pass)
 				{
 					const bool underLoad = pass >= 10;
+					const bool driveMode = (pass % 2) == 1;
 					ResyncExtension ext;
 					FakeRenderer r;
-					Apply(ext, &r, "off");
+					Apply(ext, &r, driveMode ? "on" : "off");
 					std::atomic<bool> stop{ false };
 					std::atomic<uint64_t> sink{ 0 };
 					std::vector<std::thread> loadThreads;
@@ -445,17 +585,44 @@ namespace Tests
 							ext.OnIngress(ic);
 						}
 					});
+					uint64_t driveTakes = 0;
 					for (int64_t s = 1; s <= 200; ++s)
 					{
 						Begin(ext, &r, s);
 						if (r.resync.Driving())
+						{
 							(void)r.resyncDrive.Take(VpResync::Reader::SceneDetector);
+							++driveTakes;
+						}
 					}
 					demandThread.join();
 					ingressThread.join();
 					stop.store(true, std::memory_order_release);
 					for (std::thread& lt : loadThreads) lt.join();
 					Assert::AreEqual(0ull, ResyncExtension::ContainedFaults(&r));
+
+					// Post-join deterministic invariants on every pass (quiet and under load).
+					if (driveMode)
+					{
+						Assert::AreEqual<uint64_t>(200ull, driveTakes, L"on leg must exercise Driving() + Take() every frame");
+						Assert::IsTrue(r.resync.Driving());
+						Assert::IsTrue(ResyncExtension::SealFor(&r)->Seals() >= 200ull);
+						Assert::AreEqual<uint32_t>(0u, ResyncExtension::SealFor(&r)->LateProviders());
+					}
+					else
+					{
+						Assert::AreEqual<uint64_t>(0ull, driveTakes, L"off leg must never enter Driving()");
+						ResyncExtension::SetSealDemand(&r, true);
+						Begin(ext, &r, 201);
+						Assert::IsTrue(ResyncExtension::For(&r)->Sealing(), L"post-join SetSealDemand(true) must engage Sealing()");
+						Assert::IsFalse(r.resync.Driving(), L"post-join off mode must not drive");
+						Assert::IsFalse(r.resync.Active(), L"post-join off mode must keep Shadow inactive");
+						Assert::IsTrue(ResyncExtension::SealFor(&r)->Seals() > 0ull, L"post-join FrameSeal must have sealed");
+						Assert::AreEqual<uint32_t>(0u, ResyncExtension::SealFor(&r)->LateProviders());
+						ResyncExtension::SetSealDemand(&r, false);
+						Begin(ext, &r, 202);
+						Assert::IsFalse(ResyncExtension::For(&r)->Sealing(), L"post-join SetSealDemand(false) must release Sealing()");
+					}
 				}
 				Assert::AreEqual(faultsBefore, ResyncExtension::ContainedFaults(nullptr));
 			}

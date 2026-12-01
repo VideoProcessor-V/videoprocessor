@@ -488,9 +488,6 @@ namespace VideoProcessorTest
 		// W5-3 CE-R3-GPU-FORM (CPU + Rule 4 negative control): camera defaults stay strictly OFF; camera-OFF and ineligible-luma
 		// runs create 0 PhotometricRefinerGpu instances; forced device Unavailable visibly increments failure/fallback counters,
 		// engages kIdPhotometricGpuFailed, switches status line to "cpu fallback", and refines accurately via CPU reference.
-		BEGIN_TEST_METHOD_ATTRIBUTE(CameraOffAndInactiveLumaCreateZeroRefinersWhileUnavailableFallsBackVisibly)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(CameraOffAndInactiveLumaCreateZeroRefinersWhileUnavailableFallsBackVisibly)
 		{
 			// Hard Wave 5 invariant: camera defaults remain strictly OFF.

@@ -25,10 +25,11 @@
 
 namespace VideoProcessorTest
 {
-	TEST_CLASS(NvofOneEngineGuardTests)
+	// F-36: Renamed from NvofOneEngineGuardTests / SessionTableCountsPerGpuAndFlagsASecondEngine (0 Cpu exemptions).
+	TEST_CLASS(OneEngineGuardTests)
 	{
 	public:
-		TEST_METHOD(SessionTableCountsPerGpuAndFlagsASecondEngine)
+		TEST_METHOD(SessionTableCountsPerAdapterAndFlagsASecondEngine)
 		{
 			using NvOpticalFlow::Sessions;
 			using NvOpticalFlow::SessionKind;
@@ -288,24 +289,26 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0ull, producer.GetStats().hintedPairs, L"no pair, none hinted");
 		}
 
-		// Camfix audit MUST 1: the scheduled path and the on-demand Chain path decide through the one HintsApply, so the state
-		// Ctrl+I shows (TemporalHints) is the state both paths use: ON follows the chain continuity, OFF never hints.
+		// Camfix R1: the one hints decision (HintsApply) governs both the scheduled and on-demand paths, and follows the active stream's class.
 		TEST_METHOD(ScheduledAndOnDemandPathsAgreeOnTheHintsState)
 		{
 			using HC = MotionAhead::Producer::HintConsumer;
 			MotionAhead::Producer producer;
 			producer.SetCameraConsumes(true);
-			producer.SetTemporalHints(HC::Camera, true);
-			Assert::IsTrue(producer.HintsApply(true), L"on + continuous chain: hinted");
-			Assert::IsFalse(producer.HintsApply(false), L"on + broken chain: not hinted");
 			producer.SetTemporalHints(HC::Camera, false);
-			Assert::IsFalse(producer.HintsApply(true), L"off + continuous chain: not hinted (scheduled and on-demand)");
-			Assert::IsFalse(producer.HintsApply(false), L"off + broken chain: not hinted");
+			Assert::IsFalse(producer.HintsApply(true), L"camera active + default off: neither scheduled nor on-demand hints");
+			Assert::IsFalse(producer.HintsApply(false));
+			producer.SetTemporalHints(HC::Camera, true);
+			Assert::IsTrue(producer.HintsApply(true), L"camera opt-in on + continuous chain: hinted");
+			Assert::IsFalse(producer.HintsApply(false), L"camera opt-in on + broken chain: not hinted");
+			producer.SetCameraConsumes(false);
+			producer.SetTemporalHints(HC::Other, false);
+			Assert::IsFalse(producer.HintsApply(true), L"everyday off: not hinted (scheduled and on-demand)");
+			Assert::IsFalse(producer.HintsApply(false), L"everyday off + broken chain: not hinted");
 		}
 
-		// Shared-stream rule: there is ONE NVOF pair stream, so HintsApply gives every consumer the same answer. While the camera fit is
-		// active (consuming) every consumer gets hints OFF by default and the camera opt-in turns them on; with the camera off all get
-		// hints ON by default; a broken chain never hints; the Other setting is its own.
+		// Interim ruling (register 115 #40): ONE shared pair stream, so HintsApply resolves to Camera while CameraConsumes() is true
+		// (camera default OFF governs every consumer, never running camera on hinted flow) and to Other otherwise (default ON).
 		TEST_METHOD(HintsResolvePerConsumerClassThroughHintsApply)
 		{
 			using HC = MotionAhead::Producer::HintConsumer;
@@ -315,7 +318,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(producer.HintsApply(true), L"others: hints ON by default on a continuous chain");
 			Assert::IsFalse(producer.HintsApply(false), L"others: a broken chain never hints");
 			producer.SetCameraConsumes(true);
-			Assert::IsFalse(producer.HintsApply(true), L"camera fit active: the shared pair stream has hints OFF for every consumer by default");
+			Assert::IsFalse(producer.HintsApply(true), L"camera active: default OFF governs the shared stream");
 			producer.SetTemporalHints(HC::Camera, true);
 			Assert::IsTrue(producer.HintsApply(true), L"camera opt-in: hints ON (shown on Ctrl+I)");
 			Assert::IsTrue(producer.HintsInForce());

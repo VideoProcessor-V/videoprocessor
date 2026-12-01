@@ -18,6 +18,7 @@
 #include <VP-V/modules/motion/estimation/global_model/link/AheadFlow.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLinkCore.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraSettings.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include <atomic>
 #include <chrono>
@@ -433,11 +434,37 @@ namespace VideoProcessorTest
 			}
 		}
 
-		// W1-C3 cost line: the camera's per-pair copy + prior at the engine grids of a 1080p source (240 x 135 cells) and a 2160p source
-		// (480 x 270): the vote recomputed (before) and read from the producer's extras (after); the trust is a copy of the memo in both.
-		// Logged, never gated (timing).
+		// F-29: Deterministic 1-pass parity & producer-vote reuse check stays in Cpu; 20-rep timing loop moves to Bench.
+		TEST_METHOD(CameraCopyAndPriorBeforeAndAfterParity)
+		{
+			const int sizes[2][2] = { { 960, 540 }, { 1920, 1080 } };
+			for (int s = 0; s < 2; ++s)
+			{
+				Pair p(sizes[s][0], sizes[s][1], 2.0);
+				Randomise(p, 4242u + static_cast<uint32_t>(s));
+				const MotionAhead::Flow f = FlowOfPair(p, true);
+				const VpMotion::FlowView plainView = p.View(3), extrasView = ViewWithExtras(p, f, 3);
+				CameraLink::AheadCopy aBefore, aAfter;
+				Assert::IsTrue(CameraLink::CopyAhead(plainView, 3, 1.5f, aBefore) == CameraLink::AheadRefusal::None);
+				Assert::IsTrue(CameraLink::CopyAhead(extrasView, 3, 1.5f, aAfter) == CameraLink::AheadRefusal::None);
+				Assert::IsFalse(aBefore.trust.empty() || aAfter.trust.empty());
+				Assert::IsFalse(aBefore.haveProducerGlobal, L"plain view has no producer vote (before)");
+				Assert::IsTrue(aAfter.haveProducerGlobal, L"extras view carries producer vote (after)");
+				float gBefore[4] = {}, second[4] = {};
+				MotionAhead::FlowGlobal(aBefore.forward, aBefore.forwardCost, aBefore.gridW, aBefore.gridH, gBefore, second);
+				for (int k = 0; k < 4; ++k)
+					Assert::AreEqual(gBefore[k], aAfter.producerGlobal[k], 1e-6f, L"recomputed vote equals producer vote");
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(CostLineCameraCopyAndPriorBeforeAndAfter)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(CostLineCameraCopyAndPriorBeforeAndAfter)
 		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "CostLineCameraCopyAndPriorBeforeAndAfter",
+				HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1 to run camera copy/prior timing benchmark"))
+				return;
 			const int sizes[2][2] = { { 960, 540 }, { 1920, 1080 } };
 			for (int s = 0; s < 2; ++s)
 			{

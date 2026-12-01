@@ -397,6 +397,10 @@ namespace Tests
 			config.mode = LedDrive::Mode::Compensate;
 			config.cntrAssist = false;
 			LedDrive::LedDriveModule module(LedDrive::ProjectorConfig(), config);
+			LedDrive::FrameStats prediction{};
+			prediction.apl = 50.0;
+			module.SubmitPrediction(105, prediction);
+			Assert::IsTrue(module.PredictionFor(105, prediction));
 			module.BeginFrameAt(100, 1000.0, 24.0);
 			module.BeginFrameAt(101, 1041.7, 24.0);
 			const uint64_t epoch = module.LookaheadEpoch();
@@ -404,9 +408,12 @@ namespace Tests
 			Assert::AreEqual(epoch, module.LookaheadEpoch());
 			Assert::IsTrue(VpResync::ApplyFullToLed(module, Bit(VpIndicator::kFull), 102, 60.0));
 			Assert::IsTrue(module.LookaheadEpoch() > epoch);
+			Assert::IsFalse(module.PredictionFor(105, prediction), L"old predictions dropped on restart");
 			Assert::IsFalse(module.HaveStatsForTest());
 			Assert::AreEqual(50, module.PairedContrastForTest());
 			Assert::AreEqual(1000.0 / 60.0, module.FramePeriodMsForTest(), 1e-9);
+			module.ResetPeriodSmoothing(50.0);
+			Assert::AreEqual(20.0, module.FramePeriodMsForTest(), 1e-9);
 		}
 	};
 }

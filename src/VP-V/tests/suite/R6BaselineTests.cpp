@@ -134,12 +134,15 @@ namespace R6BaselineTest
 		{
 			char path[MAX_PATH] = {};
 			char dir[MAX_PATH] = {};
-			GetTempPathA(MAX_PATH, dir);
-			GetTempFileNameA(dir, "r6d", 0, path);
-			std::ofstream(path) << text;
+			Assert::IsTrue(GetTempPathA(MAX_PATH, dir) != 0);
+			Assert::IsTrue(GetTempFileNameA(dir, "r6d", 0, path) != 0);
+			struct TempFileGuard { std::string p; ~TempFileGuard() { if (!p.empty()) DeleteFileA(p.c_str()); } } guard{ path };
+			{
+				std::ofstream out(path, std::ios::trunc | std::ios::binary);
+				out << text;
+			}
 			ConfigFile config;
 			Assert::IsTrue(config.Load(path));
-			DeleteFileA(path);
 			return RendererProfileConfig::DefaultSectionNotAppliedWarning(config, applied);
 		}
 		TEST_METHOD(WarnsWhenAMinimalFileDropsIt)

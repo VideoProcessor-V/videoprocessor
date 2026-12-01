@@ -11,6 +11,7 @@
 #include "RegionEvidenceSynthetic.h"
 
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include "CppUnitTest.h"
@@ -326,13 +327,33 @@ namespace VideoProcessorTest
 					const double ref = a.pre.data[i * kPrecursorChannels + c], got = mirror[i * kStatsChannels + c];
 					if (std::fabs(got - ref) > 1e-3 * std::max(std::fabs(ref), 1.0))
 					{
-						// A pixel within an ulp of the off-edge threshold may flip (one pixel of the block): tolerated twice.
-						if (c == kOffLap || c == kOffShare) ++offFlips;
-						else ++bad;
+						// Only a block with a pixel inside the derived float32 threshold-uncertainty margin may flip.
+						if (IsDerivedOffEdgeBoundaryFlip(luma.data(), kW, kH, kB, a.pre.picture, a.pre.grid.gw, i, c, got, ref))
+							++offFlips;
+						else
+							++bad;
 					}
 				}
-			Require(bad == 0 && offFlips <= 4, "float mirror vs double reference: " + std::to_string(bad) + " channels differ, " +
-				std::to_string(offFlips) + " off-edge flips");
+			Require(bad == 0, "float mirror vs double reference: " + std::to_string(bad) + " channels differ (" +
+				std::to_string(offFlips) + " derived threshold-boundary off-edge flips)");
+
+			// Negative controls for IsDerivedOffEdgeBoundaryFlip:
+			// (1) Flat block (g2max == 0) must never admit off-edge flips for kOffLap or kOffShare.
+			const std::vector<float> flat(static_cast<size_t>(kB) * kB, 400.0f);
+			const Rect flatPic = R(0, 0, kB, kB);
+			Require(!IsDerivedOffEdgeBoundaryFlip(flat.data(), kB, kB, kB, flatPic, 1, 0, kOffLap, 1.0, 0.0),
+				"flat block must reject kOffLap flip");
+			Require(!IsDerivedOffEdgeBoundaryFlip(flat.data(), kB, kB, kB, flatPic, 1, 0, kOffShare, 0.5, 0.0),
+				"flat block must reject kOffShare flip");
+			// (2) Corrupted kOffLap (wild outlier or NaN) must be rejected on every active block.
+			for (size_t i = 0; i < a.pre.grid.Count(); ++i)
+			{
+				Require(!IsDerivedOffEdgeBoundaryFlip(luma.data(), kW, kH, kB, a.pre.picture, a.pre.grid.gw, i, kOffLap, 1.0e9, 0.0),
+					"corrupted kOffLap outlier must never pass boundary flip check");
+				Require(!IsDerivedOffEdgeBoundaryFlip(luma.data(), kW, kH, kB, a.pre.picture, a.pre.grid.gw, i, kOffLap,
+					std::numeric_limits<double>::quiet_NaN(), 0.0),
+					"non-finite kOffLap must never pass boundary flip check");
+			}
 		}
 
 		TEST_METHOD(AccessorIsNeutralOutsideAndMapsPixelsToBlocks)

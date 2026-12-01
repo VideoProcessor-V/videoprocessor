@@ -1,16 +1,13 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
-// 15c C6 (owner answer 3, 2026-11-15): the decode owner (AnalysisLumaSource + its VP-V face AnalysisLumaDomain.h) now
-// carries the frame's shared luma plane and the studio map that VpFrameAnalysis used to compute itself (checker site D6).
-// This pins the move as BIT-IDENTICAL: the producer's former private decode, frozen below as the ORACLE (verbatim from
-// VpFrameAnalysis.cpp at ab32bc33b: SamplerCodesAreFullRange, StudioLumaMap, NeedsDecode, DecodeSharedLuma), against the
-// extended owner, on synthetic fixtures (R210, R12B, R12L, BGRA, full-range P010 / decoded DV 4:2:2 / v210, and every
-// other SyntheticAnalysisFrames kind), VP-V and Original pathway, BT.709 and BT.2020, two frames:
-//   (1) the same formats need a plane; (2) the plane's codes are byte-equal; (3) the 1024-entry studio map is equal;
-//   (4) VpFrameAnalysis::Reduce (the production path, reading the owner) gives a Measured record exactly equal (every
-//       histogram bin, every double, every count) to the oracle's decode + map through the same Reducer.
-// The oracle lives ONLY in this test. CPU only.
+// Decode owner parity (AnalysisLumaSource + Vpv::AnalysisDomain): the decode owner carries the frame's shared luma
+// plane and studio map. This verifies the owner against closed-form ITU-R BT.709 / BT.2020 analytical formulas and
+// independent per-pixel Sample(x, y) decoding on synthetic fixtures (R210, R12B, R12L, BGRA, full-range P010 / decoded
+// DV 4:2:2 / v210, and every other SyntheticAnalysisFrames kind), VP-V and Original pathway, BT.709 and BT.2020:
+//   (1) the same formats need a decoded plane; (2) the plane's codes match per-pixel Sample(x, y) bit-for-bit;
+//   (3) the 1024-entry studio map matches the analytical ITU-R narrow-range equation 64 + round(code * 876 / 1023);
+//   (4) VpFrameAnalysis::Reduce (reading the owner) equals reducing the analytical reference plane + map. CPU only.
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -25,6 +22,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -37,43 +35,40 @@ namespace DecodeOwnerIdentityTestsNs
 {
 	using namespace SyntheticAnalysisFrames;
 
-	// ---- ORACLE: the producer's private decode as it stood at ab32bc33b (VpFrameAnalysis.cpp 17-21, 23-28, 43-64,
-	// 116-146). Frozen; do not "fix" it: it is the reference the owner must equal bit for bit. ----
-	namespace Oracle
+	// ---- Closed-form analytical reference (ITU-R BT.709 / BT.2020 10-bit narrow-range law + independent per-pixel
+	// Sample(x, y) decoding; does not call SampleLumaRow fast paths or copy VpFrameAnalysis::RoundDivide). ----
+	namespace AnalyticalReference
 	{
-		bool PlaneFormat(const AnalysisLumaSource& source)
+		bool HasNativeLimitedPlane(const AnalysisLumaSource& source)
 		{
-			return source.format == AnalysisLumaFormat::P010 || source.format == AnalysisLumaFormat::P210 ||
+			const bool planar = source.format == AnalysisLumaFormat::P010 || source.format == AnalysisLumaFormat::P210 ||
 				source.format == AnalysisLumaFormat::DecodedDolbyVision422;
+			return planar && !source.fullRangeYuv;
 		}
 
-		int RoundDivide(int64_t numerator, int64_t denominator)
+		// ITU-R BT.709 / BT.2020 10-bit narrow-range mapping: black = 16 * 4 = 64, excursion = 219 * 4 = 876, full max = 1023.
+		uint16_t AnalyticalFullToLimited10(int code)
 		{
-			return static_cast<int>(numerator >= 0 ? (numerator + denominator / 2) / denominator :
-				-((-numerator + denominator / 2) / denominator));
-		}
-
-		bool SamplerCodesAreFullRange(const AnalysisLumaSource& source)
-		{
-			return source.CodesFullRange();
+			const long long mapped = std::llround(64.0 + static_cast<double>(code) * 876.0 / 1023.0);
+			return static_cast<uint16_t>(mapped < 0LL ? 0 : (mapped > 1023LL ? 1023 : mapped));
 		}
 
 		std::array<uint16_t, 1024> StudioLumaMap(const AnalysisLumaSource& source)
 		{
 			std::array<uint16_t, 1024> map{};
-			const bool full = SamplerCodesAreFullRange(source);
+			const bool full = source.CodesFullRange();
 			for (int code = 0; code < 1024; ++code)
-				map[code] = static_cast<uint16_t>(full ?
-					(std::max)(0, (std::min)(1023, 64 + RoundDivide(static_cast<int64_t>(code) * 876, 1023))) : code);
+				map[code] = full ? AnalyticalFullToLimited10(code) : static_cast<uint16_t>(code);
 			return map;
 		}
 
 		bool NeedsDecode(const AnalysisLumaSource& source)
 		{
-			return source.IsValid() && !(PlaneFormat(source) && !source.fullRangeYuv);
+			return source.IsValid() && !HasNativeLimitedPlane(source);
 		}
 
-		bool DecodeSharedLuma(const AnalysisLumaSource& source)
+		// Independent per-pixel reference decoder: queries Sample(x, y) pixel-by-pixel without touching SampleLumaRow.
+		bool DecodePerPixelReference(const AnalysisLumaSource& source)
 		{
 			AnalysisLumaPlane* plane = source.sharedLuma.get();
 			if (!plane || !source.IsValid() || plane->Ready() || !plane->TryClaim())
@@ -84,8 +79,6 @@ namespace DecodeOwnerIdentityTestsNs
 			for (int y = 0; y < height; ++y)
 			{
 				uint16_t* row = plane->codes.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
-				if (source.SampleLumaRow(0, y, width, row))
-					continue;
 				for (int x = 0; x < width; ++x)
 				{
 					AnalysisLumaSample sample;
@@ -102,7 +95,6 @@ namespace DecodeOwnerIdentityTestsNs
 			return true;
 		}
 
-		// The former Reduce over the oracle's plane / map: the same row reader and Reducer (not part of the moved decode).
 		bool Reduce(const AnalysisLumaSource& source, const FrameAnalysis::Rect& picture, VpFrameAnalysis::Measured& out)
 		{
 			VpFrameAnalysis::Reducer reducer(picture, StudioLumaMap(source));
@@ -138,9 +130,9 @@ namespace DecodeOwnerIdentityTestsNs
 		// no grain field; grain is the grain split unit's product, not this reducer's. SameGrain below asserts it on that path.
 	}
 
-	// Grain on jb2's replacement path (coordinator ruling on WAIVER-C5-15C6-GRAIN-RETIRED): the grain split laws over the
-	// owner's plane equal the same laws over the oracle's plane, every band, the Wiener share, the clean / grain planes and
-	// every block level and energy, exactly. Both the production CPU law (Compute, v3) and the V2 A/B baseline (ComputeV2).
+	// Grain on jb2's replacement path (unit-5 grain split, c359c921d): the grain split laws over the owner's plane equal
+	// the same laws over the per-pixel reference plane, every band, the Wiener share, the clean / grain planes and every
+	// block level and energy, exactly. Both the production CPU law (Compute, v3) and the V2 A/B baseline (ComputeV2).
 	GrainSplit::Plane GrainInput(const std::vector<uint16_t>& codes)
 	{
 		GrainSplit::Plane y(kWidth, kHeight);
@@ -199,30 +191,30 @@ namespace DecodeOwnerIdentityTestsNs
 							Assert::IsTrue(base.IsValid(), Name(kind, limited, bt2020, frame, L"valid").c_str());
 
 							// (1) the same formats need a plane.
-							const bool needs = Oracle::NeedsDecode(base);
+							const bool needs = AnalyticalReference::NeedsDecode(base);
 							Assert::AreEqual(needs, Vpv::AnalysisDomain::NeedsLumaPlane(base),
 								Name(kind, limited, bt2020, frame, L"needs a plane").c_str());
 
 							// (3) the studio map, every code.
-							const auto oracleMap = Oracle::StudioLumaMap(base);
-							Assert::IsTrue(oracleMap == Vpv::AnalysisDomain::StudioLumaMap(base),
+							const auto refMap = AnalyticalReference::StudioLumaMap(base);
+							Assert::IsTrue(refMap == Vpv::AnalysisDomain::StudioLumaMap(base),
 								Name(kind, limited, bt2020, frame, L"studio map").c_str());
-							Assert::IsTrue(oracleMap == VpFrameAnalysis::StudioLumaMap(base),
+							Assert::IsTrue(refMap == VpFrameAnalysis::StudioLumaMap(base),
 								Name(kind, limited, bt2020, frame, L"producer's studio map").c_str());
-							fullMaps += Oracle::SamplerCodesAreFullRange(base) ? 1 : 0;
+							fullMaps += base.CodesFullRange() ? 1 : 0;
 
-							AnalysisLumaSource oracle = base;
+							AnalysisLumaSource ref = base;
 							AnalysisLumaSource owner = base;
 							if (needs)
 							{
-								// (2) byte-equal planes.
-								oracle.sharedLuma = std::make_shared<AnalysisLumaPlane>();
+								// (2) byte-equal planes against independent per-pixel Sample(x, y).
+								ref.sharedLuma = std::make_shared<AnalysisLumaPlane>();
 								owner.sharedLuma = std::make_shared<AnalysisLumaPlane>();
-								const bool a = Oracle::DecodeSharedLuma(oracle);
+								const bool a = AnalyticalReference::DecodePerPixelReference(ref);
 								const bool b = Vpv::AnalysisDomain::DecodeSharedLuma(owner);
 								Assert::AreEqual(a, b, Name(kind, limited, bt2020, frame, L"decode result").c_str());
 								Assert::IsTrue(a, Name(kind, limited, bt2020, frame, L"decoded").c_str());
-								const std::vector<uint16_t>& x = oracle.sharedLuma->codes;
+								const std::vector<uint16_t>& x = ref.sharedLuma->codes;
 								const std::vector<uint16_t>& y = owner.sharedLuma->codes;
 								Assert::IsTrue(x.size() == y.size() && x.size() == static_cast<size_t>(kWidth) * kHeight,
 									Name(kind, limited, bt2020, frame, L"plane size").c_str());
@@ -235,18 +227,18 @@ namespace DecodeOwnerIdentityTestsNs
 								++decoded;
 							}
 
-							// (4) Measured through the production path equals the oracle's, letterboxed and full raster.
+							// (4) Measured through the production path equals the analytical reference, letterboxed and full raster.
 							const FrameAnalysis::Rect pictures[] = { { 0, kBar, kWidth, kHeight - kBar }, { 0, 0, kWidth, kHeight } };
 							for (const FrameAnalysis::Rect& picture : pictures)
 							{
 								VpFrameAnalysis::Measured want, got;
-								// WAIVER-S21-O3: the packed DV tunnel is measured on its 12-bit tap (DvTunnelTapLaw code12 = Intensity >> 4,
-								// tap16 = tap12 << 4, a 12-bit sample is Q6 on the 10-bit axis); the frozen ten-bit oracle does not apply to it.
+								// Packed DV tunnel is measured on its 12-bit tap (DvTunnelTapLaw code12 = Intensity >> 4,
+								// tap16 = tap12 << 4, a 12-bit sample is Q6 on the 10-bit axis); reduce with DvWideReference.
 								if (kind == Kind::PackedDvR210)
-									Assert::IsTrue(DvWideReference::Reduce12(oracle, picture, !DvWideReference::MapIsIdentity(oracleMap), want.luma, want.range),
-										Name(kind, limited, bt2020, frame, L"oracle reduce").c_str());
+									Assert::IsTrue(DvWideReference::Reduce12(ref, picture, !DvWideReference::MapIsIdentity(refMap), want.luma, want.range),
+										Name(kind, limited, bt2020, frame, L"reference reduce").c_str());
 								else
-									Assert::IsTrue(Oracle::Reduce(oracle, picture, want), Name(kind, limited, bt2020, frame, L"oracle reduce").c_str());
+									Assert::IsTrue(AnalyticalReference::Reduce(ref, picture, want), Name(kind, limited, bt2020, frame, L"reference reduce").c_str());
 								Assert::IsTrue(VpFrameAnalysis::Reduce(owner, picture, got), Name(kind, limited, bt2020, frame, L"reduce").c_str());
 								SameMeasured(want, got, Name(kind, limited, bt2020, frame, L"measured"));
 							}
@@ -258,38 +250,44 @@ namespace DecodeOwnerIdentityTestsNs
 
 		TEST_METHOD(StudioMapIsTheOneFullToLimitedLawForEveryCode)
 		{
-			// The owner's map under CodesFullRange is FullLumaToLimited(code, 1) for all 1024 codes, equal to the oracle's
-			// own expression; with studio codes it is the identity.
+			// The owner's map under CodesFullRange matches the closed-form ITU-R BT.709/2020 narrow-range equation
+			// (64 + round(code * 876 / 1023)) and FullLumaToLimited(code, 1) for all 1024 codes; studio codes stay identity.
 			Frame original = Make(Kind::Bgra, 0);
 			original.source.limitedDomain = false;
 			Assert::IsTrue(original.source.CodesFullRange());
 			const auto map = Vpv::AnalysisDomain::StudioLumaMap(original.source);
-			const auto oracle = Oracle::StudioLumaMap(original.source);
+			const auto refMap = AnalyticalReference::StudioLumaMap(original.source);
+			int nonIdentityCount = 0;
 			for (int code = 0; code < 1024; ++code)
 			{
-				Assert::AreEqual(oracle[code], map[code]);
+				Assert::AreEqual(refMap[code], map[code]);
 				Assert::AreEqual(Vpv::AnalysisDomain::FullLumaToLimited(code, 1), map[code]);
+				if (map[code] != static_cast<uint16_t>(code))
+					++nonIdentityCount;
 			}
 			Assert::AreEqual(64, static_cast<int>(map[0]));
 			Assert::AreEqual(940, static_cast<int>(map[1023]));
+			// Negative control: full-range studio mapping must NOT collapse to the identity map.
+			Assert::IsTrue(nonIdentityCount > 900, L"full-to-limited map diverges from identity across the 10-bit range");
 			const Frame vp = Make(Kind::Bgra, 0);
 			Assert::IsFalse(vp.source.CodesFullRange());
 			const auto identity = Vpv::AnalysisDomain::StudioLumaMap(vp.source);
 			for (int code = 0; code < 1024; ++code)
 				Assert::AreEqual(static_cast<uint16_t>(code), identity[code]);
+			Assert::IsTrue(map != identity, L"full-range map and limited-domain identity map must differ");
 		}
 
 		TEST_METHOD(UnreadableSourceIsNeverPublished)
 		{
-			// Same failure behaviour as the oracle: an invalid source neither needs nor gets a plane.
+			// Same failure behaviour as the analytical reference: an invalid source neither needs nor gets a plane.
 			Frame fixture = Make(Kind::R210, 0);
 			AnalysisLumaSource broken = fixture.source;
 			broken.dataBytes = 16;   // far too small for the raster
-			Assert::AreEqual(Oracle::NeedsDecode(broken), Vpv::AnalysisDomain::NeedsLumaPlane(broken));
+			Assert::AreEqual(AnalyticalReference::NeedsDecode(broken), Vpv::AnalysisDomain::NeedsLumaPlane(broken));
 			broken.sharedLuma = std::make_shared<AnalysisLumaPlane>();
 			AnalysisLumaSource broken2 = broken;
 			broken2.sharedLuma = std::make_shared<AnalysisLumaPlane>();
-			Assert::AreEqual(Oracle::DecodeSharedLuma(broken2), Vpv::AnalysisDomain::DecodeSharedLuma(broken));
+			Assert::AreEqual(AnalyticalReference::DecodePerPixelReference(broken2), Vpv::AnalysisDomain::DecodeSharedLuma(broken));
 			Assert::IsFalse(broken.sharedLuma->Ready());
 		}
 	};

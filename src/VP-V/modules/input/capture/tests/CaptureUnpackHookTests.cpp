@@ -4,6 +4,7 @@
 // VP-V GPU hook tests (moved out of Bill's LibplaceboLutParserTests.cpp; test names unchanged).
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 
 namespace VideoProcessorTest
 {
@@ -115,28 +116,17 @@ namespace VideoProcessorTest
 				std::to_string(stats.noFreeSlot) + " with no free slot, " + std::to_string(stats.slotsMade) + " textures\n").c_str());
 		}
 
+		// IN-17: compact GpuWarp correctness check for pointer & host-mapped upload (bit-exact round-trip,
+		// non-blocking pl_buf_poll idle after pl_gpu_finish, and 1-byte mutation negative control).
+		// 4K timing loop moved to CaptureUnpackBenchTests::PinnedUpload4KTimingBench (Category=Bench).
 		TEST_METHOD(PinnedUploadCapabilitiesAndTiming)
 		{
-			// Pinned memory (roadmap, owner 2026-10-15): what this GPU's libplacebo
-			// D3D11 backend offers for host-mapped upload buffers, and a 4K raw
-			// frame's upload timed three ways (report; nothing asserted beyond
-			// the uploads succeeding and matching):
-			//   pointer      pl_tex_upload from a plain pointer (today)
-			//   mapped host  a host-mapped pl_buf (PL_BUF_MEM_HOST): the copy into
-			//                it timed apart, then pl_tex_upload from the buffer
-			//   mapped vram  the same from PL_BUF_MEM_DEVICE when offered
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
 			const pl_gpu_limits& lim = gpu->limits;
-			char line[512];
-			std::snprintf(line, sizeof(line),
-				"Pinned upload: thread_safe %d callbacks %d buf_transfer %d max_buf %zu MB max_mapped %zu MB max_mapped_vram %zu MB host_cached %d align_host_ptr %zu\n",
-				lim.thread_safe, lim.callbacks, lim.buf_transfer, lim.max_buf_size >> 20, lim.max_mapped_size >> 20,
-				lim.max_mapped_vram >> 20, lim.host_cached, lim.align_host_ptr);
-			Logger::WriteMessage(line);
-			const int width = 3840, height = 2160;
-			const size_t rowBytes = static_cast<size_t>(width) * 36 / 8;   // R12B, the largest capture format
+			const int width = 256, height = 64;
+			const size_t rowBytes = static_cast<size_t>(width) * 4u;
 			const size_t bytes = rowBytes * height;
 			std::vector<uint8_t> frame(bytes);
 			uint32_t seed = 0x12345u;
@@ -144,7 +134,7 @@ namespace VideoProcessorTest
 			pl_fmt rgba8 = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8, static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_HOST_READABLE));
 			Assert::IsNotNull(rgba8);
 			pl_tex_params tp{};
-			tp.w = static_cast<int>(rowBytes / 4);
+			tp.w = width;
 			tp.h = height;
 			tp.format = rgba8;
 			tp.sampleable = true;
@@ -152,41 +142,31 @@ namespace VideoProcessorTest
 			tp.host_readable = true;
 			pl_tex tex = pl_tex_create(gpu, &tp);
 			Assert::IsNotNull(tex);
-			auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b)
-			{ return std::chrono::duration<double, std::milli>(b - a).count(); };
-			auto check = [&](const wchar_t* what)
+			auto download = [&]()
 			{
-				std::vector<uint8_t> back(bytes);
+				std::vector<uint8_t> back(bytes, 0);
 				pl_tex_transfer_params d{};
 				d.tex = tex;
 				d.ptr = back.data();
 				d.row_pitch = rowBytes;
-				Assert::IsTrue(pl_tex_download(gpu, &d), what);
-				Assert::IsTrue(back == frame, what);
+				Assert::IsTrue(pl_tex_download(gpu, &d), L"download failed");
+				return back;
 			};
-			double pointerMs = 1e30, pointerCallMs = 1e30;
-			for (int run = 0; run < 6; ++run)
+
+			// Pointer upload round-trip bit-exact.
 			{
-				pl_gpu_finish(gpu);
-				const auto t0 = std::chrono::steady_clock::now();
 				pl_tex_transfer_params u{};
 				u.tex = tex;
 				u.ptr = frame.data();
 				u.row_pitch = rowBytes;
-				Assert::IsTrue(pl_tex_upload(gpu, &u));
-				const auto tCall = std::chrono::steady_clock::now();
+				Assert::IsTrue(pl_tex_upload(gpu, &u), L"pointer upload");
 				pl_gpu_finish(gpu);
-				pointerMs = std::min(pointerMs, ms(t0, std::chrono::steady_clock::now()));
-				pointerCallMs = std::min(pointerCallMs, ms(t0, tCall));
+				Assert::IsTrue(download() == frame, L"pointer upload bit-exact match");
 			}
-			check(L"pointer upload");
-			std::snprintf(line, sizeof(line), "Pinned upload 4K R12B (%zu MB) pointer upload: the call blocks %.2f ms, with the GPU transfer %.2f ms (%.1f GB/s)\n",
-				bytes >> 20, pointerCallMs, pointerMs, bytes / (pointerMs * 1e6));
-			Logger::WriteMessage(line);
+
 			int mappedTested = 0;
 			for (const enum pl_buf_mem_type mem : { PL_BUF_MEM_HOST, PL_BUF_MEM_DEVICE })
 			{
-				const char* name = mem == PL_BUF_MEM_HOST ? "mapped host" : "mapped vram";
 				pl_buf_params bp{};
 				bp.size = bytes;
 				bp.host_mapped = true;
@@ -195,49 +175,29 @@ namespace VideoProcessorTest
 					pl_buf_create(gpu, &bp) : nullptr;
 				if (!buf || !buf->data)
 				{
-					std::snprintf(line, sizeof(line), "Pinned upload: %s buffer of %zu MB not available\n", name, bytes >> 20);
-					Logger::WriteMessage(line);
 					pl_buf_destroy(gpu, &buf);
 					continue;
 				}
 				++mappedTested;
-				double copyMs = 1e30, uploadMs = 1e30;
-				for (int run = 0; run < 6; ++run)
-				{
-					pl_gpu_finish(gpu);
-					const auto t0 = std::chrono::steady_clock::now();
-					std::memcpy(buf->data, frame.data(), bytes);   // the card would write here directly
-					const auto t1 = std::chrono::steady_clock::now();
-					pl_tex_transfer_params u{};
-					u.tex = tex;
-					u.buf = buf;
-					u.row_pitch = rowBytes;
-					Assert::IsTrue(pl_tex_upload(gpu, &u));
-					pl_gpu_finish(gpu);
-					const auto t2 = std::chrono::steady_clock::now();
-					copyMs = std::min(copyMs, ms(t0, t1));
-					uploadMs = std::min(uploadMs, ms(t1, t2));
-				}
-				check(mem == PL_BUF_MEM_HOST ? L"mapped host upload" : L"mapped vram upload");
-				// Non-blocking reuse: right after an upload is queued, is the
-				// buffer reported busy, and free once the GPU is done?
+				std::memcpy(buf->data, frame.data(), bytes);
 				pl_tex_transfer_params u{};
 				u.tex = tex;
 				u.buf = buf;
 				u.row_pitch = rowBytes;
-				Assert::IsTrue(pl_tex_upload(gpu, &u), L"reuse upload must succeed");
-				const bool busyAfterQueue = pl_buf_poll(gpu, buf, 0);
+				Assert::IsTrue(pl_tex_upload(gpu, &u), L"mapped upload");
 				pl_gpu_finish(gpu);
-				const bool busyAfterFinish = pl_buf_poll(gpu, buf, 0);
-				Assert::IsFalse(busyAfterFinish, L"mapped upload buffer must be idle after pl_gpu_finish");
-				std::snprintf(line, sizeof(line),
-					"Pinned upload 4K R12B (%zu MB): %s copy-in %.2f ms + upload from buffer %.2f ms (pointer upload %.2f ms); busy after queue %d, after finish %d\n",
-					bytes >> 20, name, copyMs, uploadMs, pointerMs, busyAfterQueue, busyAfterFinish);
-				Logger::WriteMessage(line);
+				Assert::IsTrue(download() == frame, L"mapped upload bit-exact match");
+				Assert::IsFalse(pl_buf_poll(gpu, buf, 0), L"mapped upload buffer must be idle after pl_gpu_finish");
+
+				// Same-input negative control (Rule 3): mutating 1 byte in the upload buffer must diverge on readback.
+				static_cast<uint8_t*>(buf->data)[bytes / 2] ^= 0xFFu;
+				Assert::IsTrue(pl_tex_upload(gpu, &u), L"mutated upload");
+				pl_gpu_finish(gpu);
+				Assert::IsTrue(download() != frame, L"negative control: 1-byte mutation must diverge from original frame");
 				pl_buf_destroy(gpu, &buf);
 			}
-			if (mappedTested == 0)
-				Logger::WriteMessage("Pinned upload: device exposes no 4K host-mapped buffers (pointer upload verified)\n");
+			if (lim.max_mapped_size >= bytes)
+				Assert::IsTrue(mappedTested > 0, L"device reports host-mapped support >= raster size; at least one mapped upload must run");
 			pl_tex_destroy(gpu, &tex);
 		}
 
@@ -391,48 +351,6 @@ namespace VideoProcessorTest
 				L"an R12 width not a multiple of 8 must be refused");
 			Assert::IsFalse(GpuRgbUnpack::Supports(VideoFrameEncoding::V210) || GpuRgbUnpack::Supports(VideoFrameEncoding::UYVY),
 				L"only the RGB formats take this pass");
-			// Efficiency (report): 3840x2160, the CPU conversion it replaces
-			// against the raw upload + GPU pass (wall, GPU drained) and the pass
-			// alone (timer).
-			for (const VideoFrameEncoding encoding : { VideoFrameEncoding::R12B, VideoFrameEncoding::R210, VideoFrameEncoding::ARGB_8BIT })
-			{
-				const int width = 3840, height = 2160;
-				VideoStateComPtr state = new VideoState();
-				state->valid = true;
-				state->displayMode = std::make_shared<DisplayMode>(width, height, false, 24000, 1001);
-				state->videoFrameEncoding = encoding;
-				state->colorspace = ColorSpace::REC_709;
-				std::vector<BYTE> source(static_cast<size_t>(state->BytesPerFrame()));
-				for (BYTE& b : source) b = static_cast<BYTE>(next());
-				std::unique_ptr<IVideoFrameFormatter> cpu;
-				if (GpuRgbUnpack::Is8Bit(encoding)) cpu = std::make_unique<CARGBtoP010VideoFrameFormatter>();
-				else cpu = std::make_unique<CDeckLinkRGBToP010VideoFrameFormatter>();
-				cpu->OnVideoState(state);
-				std::vector<BYTE> out(static_cast<size_t>(cpu->GetOutFrameSize()));
-				const VideoFrame frame(source.data(), 1, 0, nullptr);
-				pl_timer timer = pl_timer_create(gpu);
-				unpack.SetTimerForTest(timer);
-				double cpuMs = 1e30, gpuWallMs = 1e30, passMs = 1e30;
-				for (int run = 0; run < 8; ++run)
-				{
-					auto t0 = std::chrono::steady_clock::now();
-					cpu->FormatVideoFrame(frame, out.data());
-					cpuMs = std::min(cpuMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-					pl_gpu_finish(gpu);
-					t0 = std::chrono::steady_clock::now();
-					Assert::IsTrue(unpack.Unpack(encoding, false, source.data(), static_cast<size_t>(state->BytesPerRow()), width, height, rgb, luma));
-					pl_gpu_finish(gpu);
-					gpuWallMs = std::min(gpuWallMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-					const uint64_t ns = pl_timer_query(gpu, timer);
-					if (ns > 0)
-						passMs = std::min(passMs, ns / 1e6);
-				}
-				unpack.SetTimerForTest(nullptr);
-				pl_timer_destroy(gpu, &timer);
-				Logger::WriteMessage(("GpuRgbUnpack 4K " + std::string(encoding == VideoFrameEncoding::R12B ? "R12B" :
-					encoding == VideoFrameEncoding::R210 ? "r210" : "ARGB") + ": CPU conversion " + std::to_string(cpuMs) +
-					" ms; raw upload + GPU pass " + std::to_string(gpuWallMs) + " ms (pass alone " + std::to_string(passMs) + " ms)\n").c_str());
-			}
 			pl_tex_destroy(gpu, &rgb);
 			pl_tex_destroy(gpu, &luma);
 			AssertCleanLibplaceboLog(log);
@@ -521,78 +439,210 @@ namespace VideoProcessorTest
 							L": " + std::wstring(what.begin(), what.end())).c_str());
 					}
 				}
-			// Efficiency (report): 3840x2160, the GPU pass (timer) and the CPU
-			// conversion it replaces.
-			for (const VideoFrameEncoding encoding : { VideoFrameEncoding::V210, VideoFrameEncoding::UYVY })
-			{
-				const int width = 3840, height = 2160;
-				VideoStateComPtr state = makeState(encoding, width, height);
-				std::vector<BYTE> source(static_cast<size_t>(state->BytesPerFrame()));
-				for (BYTE& b : source) b = static_cast<BYTE>(next());
-				std::unique_ptr<IVideoFrameFormatter> cpu;
-				if (encoding == VideoFrameEncoding::V210) cpu = std::make_unique<CV210toP210VideoFrameFormatter>();
-				else cpu = std::make_unique<CUYVYtoP210VideoFrameFormatter>();
-				cpu->OnVideoState(state);
-				std::vector<BYTE> out(static_cast<size_t>(cpu->GetOutFrameSize()));
-				const VideoFrame frame(source.data(), 1, 0, nullptr);
-				double cpuMs = 1e30, uploadAndPassMs = 1e30, passMs = 1e30, standardUploadMs = 1e30;
-				pl_tex standard[2] = { nullptr, nullptr };
-				pl_timer timer = pl_timer_create(gpu);
-				unpack.SetTimerForTest(timer);
-				for (int run = 0; run < 8; ++run)
-				{
-					auto t0 = std::chrono::steady_clock::now();
-					cpu->FormatVideoFrame(frame, out.data());
-					cpuMs = std::min(cpuMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-					// Today's path after the conversion: the P210 planes' upload (as RenderLocked).
-					{
-						pl_plane_data planesData[2]{};
-						planesData[0].type = PL_FMT_UNORM;
-						planesData[0].width = width;
-						planesData[0].height = height;
-						planesData[0].component_size[0] = 16;
-						planesData[0].component_map[0] = PL_CHANNEL_Y;
-						planesData[0].pixel_stride = sizeof(uint16_t);
-						planesData[0].row_stride = static_cast<size_t>(width) * 2;
-						planesData[0].pixels = out.data();
-						planesData[1] = planesData[0];
-						planesData[1].width = width / 2;
-						planesData[1].component_size[1] = 16;
-						planesData[1].component_map[0] = PL_CHANNEL_CB;
-						planesData[1].component_map[1] = PL_CHANNEL_CR;
-						planesData[1].pixel_stride = sizeof(uint16_t) * 2;
-						planesData[1].pixels = out.data() + static_cast<size_t>(width) * height * 2;
-						pl_gpu_finish(gpu);
-						const auto u0 = std::chrono::steady_clock::now();
-						pl_plane uploaded[2]{};
-						for (int i = 0; i < 2; ++i)
-							Assert::IsTrue(pl_upload_plane(gpu, &uploaded[i], &standard[i], &planesData[i]));
-						pl_gpu_finish(gpu);
-						standardUploadMs = std::min(standardUploadMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - u0).count());
-					}
-					pl_gpu_finish(gpu);
-					t0 = std::chrono::steady_clock::now();
-					Assert::IsTrue(unpack.Unpack(encoding, source.data(), static_cast<size_t>(state->BytesPerRow()), width, height, planes));
-					pl_gpu_finish(gpu);
-					uploadAndPassMs = std::min(uploadAndPassMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-					for (uint64_t ns = pl_timer_query(gpu, timer); ns; ns = pl_timer_query(gpu, timer))
-						passMs = std::min(passMs, ns / 1e6);
-				}
-				unpack.SetTimerForTest(nullptr);
-				pl_timer_destroy(gpu, &timer);
-				pl_tex_destroy(gpu, &standard[0]);
-				pl_tex_destroy(gpu, &standard[1]);
-				char line[320];
-				std::snprintf(line, sizeof(line), "GPU capture unpack %s 3840x2160: standard = CPU conversion %.2f + P210 upload %.2f = %.2f ms; "
-					"gpu = raw upload + pass %.2f ms (pass alone %.3f ms)",
-					encoding == VideoFrameEncoding::V210 ? "V210" : "UYVY", cpuMs, standardUploadMs, cpuMs + standardUploadMs,
-					uploadAndPassMs, passMs < 1e29 ? passMs : -1.0);
-				Logger::WriteMessage(line);
-			}
 			pl_tex_destroy(gpu, &planes[0]);
 			pl_tex_destroy(gpu, &planes[1]);
 			} catch (const std::exception& e) { const std::string w = where + ": " + e.what(); Assert::Fail(std::wstring(w.begin(), w.end()).c_str()); }
 			catch (...) { Assert::Fail(L"non-std exception"); }
+		}
+	};
+
+	// IN-17 + IN-19: opt-in Bench-only 4K pinned upload and capture/RGB unpack timing benchmarks.
+	TEST_CLASS(CaptureUnpackBenchTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(PinnedUpload4KTimingBench)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PinnedUpload4KTimingBench)
+		{
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Bench,
+				"PinnedUpload4KTimingBench",
+				HardwarePrerequisites::BenchOptedIn(),
+				"set VP_TEST_BENCH=1 to run the 4K pinned-upload timing benchmark"))
+				return;
+			std::string hwReason;
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Gpu,
+				"PinnedUpload4KTimingBench",
+				HardwarePrerequisites::HardwareD3D11Renderer(hwReason),
+				hwReason))
+				return;
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			const pl_gpu_limits& lim = gpu->limits;
+			const int width = 3840, height = 2160;
+			const size_t rowBytes = static_cast<size_t>(width) * 36 / 8;
+			const size_t bytes = rowBytes * height;
+			std::vector<uint8_t> frame(bytes);
+			uint32_t seed = 0x12345u;
+			for (uint8_t& b : frame) { seed = seed * 1664525u + 1013904223u; b = static_cast<uint8_t>(seed >> 24); }
+			pl_fmt rgba8 = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8, static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsNotNull(rgba8);
+			pl_tex_params tp{};
+			tp.w = static_cast<int>(rowBytes / 4);
+			tp.h = height;
+			tp.format = rgba8;
+			tp.sampleable = true;
+			tp.host_writable = true;
+			tp.host_readable = true;
+			pl_tex tex = pl_tex_create(gpu, &tp);
+			Assert::IsNotNull(tex);
+			auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b)
+			{ return std::chrono::duration<double, std::milli>(b - a).count(); };
+			double pointerMs = 1e30;
+			for (int run = 0; run < 6; ++run)
+			{
+				pl_gpu_finish(gpu);
+				const auto t0 = std::chrono::steady_clock::now();
+				pl_tex_transfer_params u{};
+				u.tex = tex;
+				u.ptr = frame.data();
+				u.row_pitch = rowBytes;
+				Assert::IsTrue(pl_tex_upload(gpu, &u));
+				pl_gpu_finish(gpu);
+				pointerMs = std::min(pointerMs, ms(t0, std::chrono::steady_clock::now()));
+			}
+			int mappedTested = 0;
+			for (const enum pl_buf_mem_type mem : { PL_BUF_MEM_HOST, PL_BUF_MEM_DEVICE })
+			{
+				pl_buf_params bp{};
+				bp.size = bytes;
+				bp.host_mapped = true;
+				bp.memory_type = mem;
+				pl_buf buf = (lim.max_mapped_size >= bytes && (mem == PL_BUF_MEM_HOST || lim.max_mapped_vram >= bytes)) ?
+					pl_buf_create(gpu, &bp) : nullptr;
+				if (!buf || !buf->data)
+				{
+					pl_buf_destroy(gpu, &buf);
+					continue;
+				}
+				++mappedTested;
+				double copyMs = 1e30, uploadMs = 1e30;
+				for (int run = 0; run < 6; ++run)
+				{
+					pl_gpu_finish(gpu);
+					const auto t0 = std::chrono::steady_clock::now();
+					std::memcpy(buf->data, frame.data(), bytes);
+					const auto t1 = std::chrono::steady_clock::now();
+					pl_tex_transfer_params u{};
+					u.tex = tex;
+					u.buf = buf;
+					u.row_pitch = rowBytes;
+					Assert::IsTrue(pl_tex_upload(gpu, &u));
+					pl_gpu_finish(gpu);
+					const auto t2 = std::chrono::steady_clock::now();
+					copyMs = std::min(copyMs, ms(t0, t1));
+					uploadMs = std::min(uploadMs, ms(t1, t2));
+				}
+				char line[320];
+				std::snprintf(line, sizeof(line), "Pinned upload 4K R12B (%zu MB): %s copy %.2f ms + upload %.2f ms (pointer %.2f ms)\n",
+					bytes >> 20, mem == PL_BUF_MEM_HOST ? "host" : "vram", copyMs, uploadMs, pointerMs);
+				Logger::WriteMessage(line);
+				pl_buf_destroy(gpu, &buf);
+			}
+			Assert::IsTrue(mappedTested > 0, L"hardware GPU benchmark must exercise at least one 4K host-mapped upload buffer");
+			pl_tex_destroy(gpu, &tex);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuRgbAndCaptureUnpack4KTimingBench)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GpuRgbAndCaptureUnpack4KTimingBench)
+		{
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Bench,
+				"GpuRgbAndCaptureUnpack4KTimingBench",
+				HardwarePrerequisites::BenchOptedIn(),
+				"set VP_TEST_BENCH=1 to run the 4K GPU unpack timing benchmark"))
+				return;
+			std::string hwReason;
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Gpu,
+				"GpuRgbAndCaptureUnpack4KTimingBench",
+				HardwarePrerequisites::HardwareD3D11Renderer(hwReason),
+				hwReason))
+				return;
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			uint32_t seed = 0x9e3779b9u;
+			auto next = [&seed]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
+
+			// 4K RGB unpack timing (R12B, R210, ARGB_8BIT).
+			{
+				GpuRgbUnpack unpack(fixture.Log(), gpu);
+				pl_tex rgb = nullptr, luma = nullptr;
+				for (const VideoFrameEncoding encoding : { VideoFrameEncoding::R12B, VideoFrameEncoding::R210, VideoFrameEncoding::ARGB_8BIT })
+				{
+					const int width = 3840, height = 2160;
+					VideoStateComPtr state = new VideoState();
+					state->valid = true;
+					state->displayMode = std::make_shared<DisplayMode>(width, height, false, 24000, 1001);
+					state->videoFrameEncoding = encoding;
+					state->colorspace = ColorSpace::REC_709;
+					std::vector<BYTE> source(static_cast<size_t>(state->BytesPerFrame()));
+					for (BYTE& b : source) b = static_cast<BYTE>(next());
+					pl_timer timer = pl_timer_create(gpu);
+					unpack.SetTimerForTest(timer);
+					double gpuWallMs = 1e30, passMs = 1e30;
+					for (int run = 0; run < 8; ++run)
+					{
+						pl_gpu_finish(gpu);
+						const auto t0 = std::chrono::steady_clock::now();
+						Assert::IsTrue(unpack.Unpack(encoding, false, source.data(), static_cast<size_t>(state->BytesPerRow()), width, height, rgb, luma));
+						pl_gpu_finish(gpu);
+						gpuWallMs = std::min(gpuWallMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+						const uint64_t ns = pl_timer_query(gpu, timer);
+						if (ns > 0) passMs = std::min(passMs, ns / 1e6);
+					}
+					unpack.SetTimerForTest(nullptr);
+					pl_timer_destroy(gpu, &timer);
+					Logger::WriteMessage(("GpuRgbUnpack 4K bench: wall " + std::to_string(gpuWallMs) + " ms (pass " + std::to_string(passMs) + " ms)\n").c_str());
+				}
+				pl_tex_destroy(gpu, &rgb);
+				pl_tex_destroy(gpu, &luma);
+			}
+
+			// 4K YUV capture unpack timing (V210, UYVY).
+			{
+				GpuCaptureUnpack unpack(fixture.Log(), gpu);
+				pl_tex planes[2] = { nullptr, nullptr };
+				for (const VideoFrameEncoding encoding : { VideoFrameEncoding::V210, VideoFrameEncoding::UYVY })
+				{
+					const int width = 3840, height = 2160;
+					VideoStateComPtr state = new VideoState();
+					state->valid = true;
+					state->displayMode = std::make_shared<DisplayMode>(width, height, false, 60000, 1001);
+					state->videoFrameEncoding = encoding;
+					state->colorspace = ColorSpace::REC_709;
+					std::vector<BYTE> source(static_cast<size_t>(state->BytesPerFrame()));
+					for (BYTE& b : source) b = static_cast<BYTE>(next());
+					pl_timer timer = pl_timer_create(gpu);
+					unpack.SetTimerForTest(timer);
+					double uploadAndPassMs = 1e30, passMs = 1e30;
+					for (int run = 0; run < 8; ++run)
+					{
+						pl_gpu_finish(gpu);
+						const auto t0 = std::chrono::steady_clock::now();
+						Assert::IsTrue(unpack.Unpack(encoding, source.data(), static_cast<size_t>(state->BytesPerRow()), width, height, planes));
+						pl_gpu_finish(gpu);
+						uploadAndPassMs = std::min(uploadAndPassMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+						for (uint64_t ns = pl_timer_query(gpu, timer); ns; ns = pl_timer_query(gpu, timer))
+							passMs = std::min(passMs, ns / 1e6);
+					}
+					unpack.SetTimerForTest(nullptr);
+					pl_timer_destroy(gpu, &timer);
+					Logger::WriteMessage(("GpuCaptureUnpack 4K bench: wall " + std::to_string(uploadAndPassMs) + " ms (pass " + std::to_string(passMs) + " ms)\n").c_str());
+				}
+				pl_tex_destroy(gpu, &planes[0]);
+				pl_tex_destroy(gpu, &planes[1]);
+			}
 		}
 	};
 }

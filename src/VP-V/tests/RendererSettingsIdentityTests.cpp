@@ -78,7 +78,14 @@ namespace RendererSettingsIdentityTest
 					for (int i = 0; i < counter_; ++i) DeleteFileA((folder_ + "c" + std::to_string(i) + ".cfg").c_str());
 					RemoveDirectoryA(folder_.c_str());
 				}
+				if (module_)
+				{
+					FreeLibrary(module_);
+					module_ = nullptr;
+				}
 			}
+			DumpRenderer(const DumpRenderer&) = delete;
+			DumpRenderer& operator=(const DumpRenderer&) = delete;
 			bool Ready() const { return module_ && dump_; }
 
 			// "" when the configuration did not load.
@@ -143,12 +150,44 @@ namespace RendererSettingsIdentityTest
 			return p;
 		}
 
+		std::string KeyOfDumpLine(const std::string& line)
+		{
+			const size_t eq = line.find('=');
+			return eq == std::string::npos ? line : line.substr(0, eq);
+		}
+
+		// CC-13: Symmetric diff helper. Emits "- <baseline line>" whenever a baseline key is completely
+		// dropped from a non-baseline case (0 lines changed on healthy goldens where every key is present
+		// with either its baseline or updated value), and "+ <line>" for every added/changed line.
+		std::vector<std::string> BuildCaseDiffLines(
+			const std::vector<std::string>& baselineOrder,
+			const std::set<std::string>& baselineSet,
+			const std::vector<std::string>& currentLines)
+		{
+			std::set<std::string> currentKeys;
+			for (const std::string& line : currentLines)
+				currentKeys.insert(KeyOfDumpLine(line));
+			std::vector<std::string> diff;
+			for (const std::string& baseLine : baselineOrder)
+			{
+				if (!currentKeys.count(KeyOfDumpLine(baseLine)))
+					diff.push_back("- " + baseLine);
+			}
+			for (const std::string& line : currentLines)
+			{
+				if (!baselineSet.count(line))
+					diff.push_back("+ " + line);
+			}
+			return diff;
+		}
+
 		std::string BuildGolden(DumpRenderer& renderer)
 		{
 			const std::vector<Case> cases = LoadCorpus();
 			Assert::IsTrue(cases.size() > 100, L"the settings identity corpus");
 			std::ostringstream out;
 			out << "# settings identity golden (RendererSettingsIdentityTests); regenerate with VP_TEST_REGOLDEN=1 after review\n";
+			std::vector<std::string> baselineOrder;
 			std::set<std::string> baseline;
 			std::map<std::string, int> liveGroups, restartGroups;
 			bool first = true;
@@ -163,13 +202,14 @@ namespace RendererSettingsIdentityTest
 				out << "fp live=g" << liveGroup << " restart=g" << restartGroup << "\n";
 				if (first)
 				{
+					baselineOrder = p.lines;
 					baseline.insert(p.lines.begin(), p.lines.end());
 					for (const std::string& line : p.lines) out << line << "\n";
 					first = false;
 					continue;
 				}
-				for (const std::string& line : p.lines)
-					if (!baseline.count(line)) out << "+ " << line << "\n";
+				for (const std::string& diffLine : BuildCaseDiffLines(baselineOrder, baseline, p.lines))
+					out << diffLine << "\n";
 			}
 			return out.str();
 		}
@@ -178,6 +218,24 @@ namespace RendererSettingsIdentityTest
 	TEST_CLASS(RendererSettingsIdentityTests)
 	{
 	public:
+		// CC-13: unit test + negative control proving symmetric "- <line>" key-deletion detection.
+		TEST_METHOD(CaseDiffDetectsDroppedBaselineKeyWithoutBreakingValueChanges)
+		{
+			const std::vector<std::string> baselineOrder = { "alpha=off", "beta=1", "gamma=auto" };
+			const std::set<std::string> baselineSet(baselineOrder.begin(), baselineOrder.end());
+
+			// Positive control: value change emits "+ alpha=on" only (preserves existing golden format).
+			const std::vector<std::string> valueChanged = { "alpha=on", "beta=1", "gamma=auto" };
+			const std::vector<std::string> changedDiff = BuildCaseDiffLines(baselineOrder, baselineSet, valueChanged);
+			Assert::AreEqual<size_t>(1, changedDiff.size());
+			Assert::AreEqual(std::string("+ alpha=on"), changedDiff[0]);
+
+			// Negative control: silently dropping "beta=1" from a non-baseline case MUST emit "- beta=1".
+			const std::vector<std::string> keyDropped = { "alpha=off", "gamma=auto" };
+			const std::vector<std::string> droppedDiff = BuildCaseDiffLines(baselineOrder, baselineSet, keyDropped);
+			Assert::AreEqual<size_t>(1, droppedDiff.size(), L"dropped baseline key must produce an explicit deletion line");
+			Assert::AreEqual(std::string("- beta=1"), droppedDiff[0]);
+		}
 		TEST_METHOD(SettingsDumpAndFingerprintPartitionMatchTheGolden)
 		{
 			DumpRenderer renderer;

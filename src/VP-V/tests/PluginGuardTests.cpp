@@ -14,6 +14,7 @@
 #include <vprenderer/LibplaceboRendererPluginApi.h>
 #include <vprenderer/OptionalRendererLayout.h>
 
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -145,9 +146,9 @@ namespace PluginGuardTestsNs
 
 		// A host that never attaches (Bill's executable) must get nullptr from the factory, never a renderer of this
 		// DLL's extended layouts. The factory logs which refusal it made, which tells it from the null-callback path
-		// without ever building a renderer. Process-global DLL state: when an earlier test of this process already
-		// attached, the unattached branch cannot be shown again and the test says so (the gate itself is covered by
-		// TheGateIsClosedUntilAttachedWithTheMatchingNumber).
+		// without ever building a renderer. CC-06: isolate the unattached-load probe using a uniquely named temp copy
+		// + AddDllDirectory(pluginDir) so Windows always maps a fresh, unattached DLL image regardless of test execution
+		// order or whether an earlier test already pinned VideoProcessorVPRenderer.dll in-process.
 		TEST_METHOD(ANonVpHostThatNeverAttachesGetsNoRenderer)
 		{
 			HMODULE testModule = nullptr;
@@ -157,26 +158,49 @@ namespace PluginGuardTestsNs
 			GetModuleFileNameW(testModule, modulePath, MAX_PATH);
 			const std::wstring fullPath(modulePath);
 			const std::wstring root = fullPath.substr(0, fullPath.find_last_of(L"\\/"));
+			wchar_t tempDir[MAX_PATH] = {};
+			Assert::IsTrue(GetTempPathW(MAX_PATH, tempDir) != 0, L"GetTempPathW failed");
+			static std::atomic<uint64_t> s_probeSeq{ 0 };
 			for (const bool beta : { false, true })
 			{
 				const std::wstring pluginPath = OptionalRendererLayout::PluginPath(root, beta);
-				Assert::IsNull(GetModuleHandleW(pluginPath.c_str()),
-					L"renderer DLL must not already be pinned in-process before probing the unattached branch");
-				HMODULE plugin = LoadLibraryExW(pluginPath.c_str(), nullptr,
-					LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-				Assert::IsNotNull(plugin, L"Build the Release renderer DLLs before this test");
+				const std::wstring pluginDir = pluginPath.substr(0, pluginPath.find_last_of(L"\\/"));
+				const std::wstring probePath = std::wstring(tempDir) + L"vp-pluginguard-probe-" +
+					std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(++s_probeSeq) +
+					(beta ? L"-beta.dll" : L"-stable.dll");
+				struct ProbeGuard
+				{
+					HMODULE plugin = nullptr;
+					DLL_DIRECTORY_COOKIE dirCookie = nullptr;
+					std::wstring tempFile;
+					~ProbeGuard()
+					{
+						if (plugin) FreeLibrary(plugin);
+						if (dirCookie) RemoveDllDirectory(dirCookie);
+						if (!tempFile.empty()) DeleteFileW(tempFile.c_str());
+					}
+				} guard;
+				guard.tempFile = probePath;
+				Assert::IsTrue(CopyFileW(pluginPath.c_str(), probePath.c_str(), FALSE) != FALSE,
+					L"Build the Release renderer DLLs before this test (CopyFileW failed)");
+				guard.dirCookie = AddDllDirectory(pluginDir.c_str());
+				Assert::IsNotNull(guard.dirCookie, L"AddDllDirectory failed for renderer plugin folder");
+				Assert::IsNull(GetModuleHandleW(probePath.c_str()),
+					L"fresh probe DLL copy must not already be loaded before probing the unattached branch");
+				guard.plugin = LoadLibraryExW(probePath.c_str(), nullptr,
+					LOAD_LIBRARY_SEARCH_USER_DIRS | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+				Assert::IsNotNull(guard.plugin, L"Build the Release renderer DLLs before this test");
 				const auto create = reinterpret_cast<VideoProcessorLibplaceboCreateRendererFn>(
-					GetProcAddress(plugin, VP_LIBPLACEBO_CREATE_EXPORT));
-				const auto attach = reinterpret_cast<Vpv::VpvAttachFn>(GetProcAddress(plugin, Vpv::kVpvAttachExport));
+					GetProcAddress(guard.plugin, VP_LIBPLACEBO_CREATE_EXPORT));
+				const auto attach = reinterpret_cast<Vpv::VpvAttachFn>(GetProcAddress(guard.plugin, Vpv::kVpvAttachExport));
 				Assert::IsTrue(create != nullptr && attach != nullptr, L"the DLL exports the factory and the attach");
-				// A wrong number is refused whatever the state.
+				// Negative controls: wrong ABI numbers are refused and unattached create() always returns nullptr.
 				Assert::IsFalse(attach(Vpv::kVpvExtensionAbi + 1));
 				Assert::IsFalse(attach(0));
 				// Probe: a null callback never builds anything; the log tells which gate answered.
 				g_factoryLog.clear();
 				Assert::IsNull(create(nullptr, 1, nullptr, nullptr, true, 4, VideoConversionOverride::VIDEOCONVERSION_NONE, "", &CollectFactoryLog));
-				const bool unattached = Contains(g_factoryLog, "did not attach");
-				Assert::IsTrue(unattached, L"a freshly loaded unattached DLL must report did not attach");
+				Assert::IsTrue(Contains(g_factoryLog, "did not attach"), L"a freshly loaded unattached DLL must report did not attach");
 				// The host passes a (dummy) callback: still no renderer, the factory never touches it.
 				char dummy = 0;
 				g_factoryLog.clear();
@@ -184,8 +208,13 @@ namespace PluginGuardTestsNs
 					VideoConversionOverride::VIDEOCONVERSION_NONE, "", &CollectFactoryLog),
 					L"an unattached DLL builds no renderer");
 				Assert::IsTrue(Contains(g_factoryLog, "did not attach"));
+				// Positive control: attaching with kVpvExtensionAbi opens the gate (null-callback refusal replaces "did not attach").
+				Assert::IsTrue(attach(Vpv::kVpvExtensionAbi), L"positive control: matching ABI attaches");
+				g_factoryLog.clear();
+				Assert::IsNull(create(nullptr, 1, nullptr, nullptr, true, 4, VideoConversionOverride::VIDEOCONVERSION_NONE, "", &CollectFactoryLog));
+				Assert::IsFalse(Contains(g_factoryLog, "did not attach"), L"attached DLL must pass the attach gate");
+				Assert::IsTrue(Contains(g_factoryLog, "rejected a null renderer callback"), L"attached DLL reaches null-callback check");
 				create(nullptr, 1, nullptr, nullptr, true, 4, VideoConversionOverride::VIDEOCONVERSION_NONE, "", nullptr);   // drop the test's log sink
-				FreeLibrary(plugin);
 			}
 		}
 

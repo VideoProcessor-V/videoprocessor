@@ -12,8 +12,10 @@
 // one 64-row hash at 4K.
 
 #include <VP-V/modules/input/queue_timing/CadenceFeed.h>
+#include <VP-V/modules/input/queue_timing/IngressPulldownStep.h>
 #include <VP-V/modules/repair/grain_split/GrainLevel.h>
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include <chrono>
 #include <cstdint>
@@ -46,9 +48,8 @@ namespace CaptureRepeatBitNs
 	}
 	inline uint64_t Sig(uint32_t picture) { const std::vector<uint8_t> f = MakeFrame(picture); return Pulldown::Signature(f.data(), kRow, kRows); }
 
-	// The ingress per-frame step, as IngressPolicy.inl runs it: ONE signature, the always-on capture compare, and (when on) the
-	// pulldown's own compare against its own stored signature (m_pulldownSignature).
-	struct Ingress
+	// IN-13: drives the production Vpv::Ingress::StepSignatureAndPulldown helper shared with IngressPolicy.inl.
+	struct ProductionIngressDriver
 	{
 		Vpv::Ingress::CaptureSignature capture;
 		uint64_t pulldownSignature = 0;
@@ -57,13 +58,7 @@ namespace CaptureRepeatBitNs
 		{
 			const uint64_t sig = Sig(picture);
 			Vpv::Ingress::CadenceFacts facts;
-			facts.captureValid = true; facts.valid = true;
-			facts.captureRepeat = capture.Step(sig);
-			if (pulldownOn)
-			{
-				pulldownRepeat = sig != 0 && sig == pulldownSignature;
-				pulldownSignature = sig;
-			}
+			pulldownRepeat = Vpv::Ingress::StepSignatureAndPulldown(sig, capture, pulldownSignature, pulldownOn, facts);
 			return facts;
 		}
 	};
@@ -73,7 +68,7 @@ namespace CaptureRepeatBitNs
 	public:
 		TEST_METHOD(TheBitIsKeptOnUnlockedQueuedFrames)
 		{
-			Ingress in;
+			ProductionIngressDriver in;
 			const Pulldown::Decision unlocked;   // not locked: the frame is queued, a repeat included
 			const Vpv::Ingress::CadenceFacts a = in.Frame(1, true), b = in.Frame(1, true), c = in.Frame(2, true);
 			const FrameAnalysis::Cadence ra = Vpv::Ingress::ToRecord(Vpv::Ingress::FactsOf(unlocked, a));
@@ -90,18 +85,27 @@ namespace CaptureRepeatBitNs
 		{
 			// 3:2 cadence in 60 Hz: pictures 1 1 2 2 2 3 3 4 4 4 ...
 			const uint32_t pics[] = { 1, 1, 2, 2, 2, 3, 3, 4, 4, 4, 5, 5, 6, 6, 6 };
-			Ingress on, off;
+			ProductionIngressDriver on, off;
 			for (uint32_t p : pics)
 			{
 				const bool bitOn = on.Frame(p, true).captureRepeat, bitOff = off.Frame(p, false).captureRepeat;
 				Require(bitOn == bitOff, "the capture bit is identical with pulldown on or off");
 				Require(on.pulldownRepeat == bitOn, "pulldown repeat (the drop input) is the unchanged compare");
 			}
+			// Negative control: distinct pictures 1, 2, 3 must never report captureRepeat or pulldownRepeat.
+			ProductionIngressDriver distinct;
+			for (uint32_t p : { 1u, 2u, 3u })
+			{
+				const Vpv::Ingress::CadenceFacts df = distinct.Frame(p, true);
+				Require(df.captureValid && !df.captureRepeat && !distinct.pulldownRepeat, "negative control: distinct frames never repeat");
+			}
 			// toggle edge: pulldown off for a stretch keeps its stored signature (m_pulldownSignature semantics unchanged),
 			// while the capture compare keeps tracking every frame.
-			Ingress t;
+			ProductionIngressDriver t;
 			t.Frame(10, true);
+			const uint64_t savedPdSig = t.pulldownSignature;
 			t.Frame(11, false); t.Frame(12, false);       // pulldown off: its signature stays at picture 10
+			Require(t.pulldownSignature == savedPdSig, "pulldown off must leave pulldownSignature untouched");
 			const Vpv::Ingress::CadenceFacts f = t.Frame(12, true);
 			Require(f.captureRepeat, "capture compare tracked through the off stretch: 12 repeats 12");
 			Require(!t.pulldownRepeat, "pulldown compares against its old stored signature exactly as before (not a repeat)");
@@ -152,9 +156,42 @@ namespace CaptureRepeatBitNs
 			Require(FallbackCatalog::GrainSepRepeatDiagLine(true, 12, 0, 0, 0).find("off") != std::string::npos, "off");
 		}
 
-		// Measurement (R14-59 item 5): one 64-row hash of a 4K frame, the always-on cost. Reported in the TRX output.
+		// Deterministic 4K hash sanity check (CPU tier): non-zero, reproducible, and sensitive to 1-byte mutation
+		// on rows covered by Pulldown::Signature's centered 64-row sampling grid: y(r) = ((2r + 1) * height) / (2 * 64).
+		TEST_METHOD(HashAt4KIsDeterministicAndSensitive)
+		{
+			const size_t rowBytes = 3840 * 4, height = 2160, sampleRows = 64;
+			std::vector<uint8_t> buf(rowBytes * height, 0x5A);
+			for (size_t i = 0; i < buf.size(); i += 4099) buf[i] = static_cast<uint8_t>(i);
+			const uint64_t h1 = Pulldown::Signature(buf.data(), rowBytes, height);
+			const uint64_t h2 = Pulldown::Signature(buf.data(), rowBytes, height);
+			Require(h1 != 0 && h1 == h2, "4K signature must be non-zero and deterministic");
+
+			// Mutating the first sampled row (r = 0 -> y = 16) must change the signature.
+			const size_t firstSampledRow = (1 * height) / (sampleRows * 2);
+			buf[firstSampledRow * rowBytes] ^= 0xFFu;
+			const uint64_t hFirst = Pulldown::Signature(buf.data(), rowBytes, height);
+			Require(hFirst != h1, "negative control: mutating first sampled row (y=16) must change 4K signature");
+
+			// Mutating the last sampled row (r = 63 -> y = 2143) must also change the signature.
+			const size_t lastSampledRow = ((sampleRows * 2 - 1) * height) / (sampleRows * 2);
+			buf[lastSampledRow * rowBytes + rowBytes - 8] ^= 0xFFu;
+			const uint64_t hLast = Pulldown::Signature(buf.data(), rowBytes, height);
+			Require(hLast != hFirst, "negative control: mutating last sampled row (y=2143) must change 4K signature");
+		}
+
+		// Measurement (R14-59 item 5 / IN-19): opt-in Bench-only 4K hash throughput check.
+		BEGIN_TEST_METHOD_ATTRIBUTE(HashCostAt4KIsMeasured)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(HashCostAt4KIsMeasured)
 		{
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Bench,
+				"HashCostAt4KIsMeasured",
+				HardwarePrerequisites::BenchOptedIn(),
+				"set VP_TEST_BENCH=1 to run the 4K hash timing benchmark"))
+				return;
 			const size_t rowBytes = 3840 * 4, height = 2160;   // 8-bit BGRA-sized rows, the widest common row
 			std::vector<uint8_t> buf(rowBytes * height, 0x5A);
 			for (size_t i = 0; i < buf.size(); i += 4099) buf[i] = static_cast<uint8_t>(i);

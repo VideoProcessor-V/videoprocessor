@@ -78,14 +78,61 @@ namespace BillIdenticalSchemaTest
 			return text.substr(open + 1, i - open - 2);
 		}
 
-		// A function body from `marker` to the first line "\t}" that closes it.
+		// CC-14: Comment/string-aware balanced-brace function extractor (replaces brittle "\n\t}\n" tab-slicer).
 		std::string FunctionAfter(const std::string& text, const std::string& marker)
 		{
 			const size_t begin = text.find(marker);
 			if (begin == std::string::npos) return std::string();
-			const size_t end = text.find("\n\t}\n", begin);
-			if (end == std::string::npos) return std::string();
-			return text.substr(begin, end + 4 - begin);
+			const size_t n = text.size();
+			size_t i = begin;
+			size_t open = std::string::npos;
+			int depth = 0;
+			while (i < n)
+			{
+				const char c = text[i];
+				if (c == '/' && i + 1 < n && text[i + 1] == '/')
+				{
+					while (i < n && text[i] != '\n') ++i;
+					continue;
+				}
+				if (c == '/' && i + 1 < n && text[i + 1] == '*')
+				{
+					i += 2;
+					while (i + 1 < n && !(text[i] == '*' && text[i + 1] == '/')) ++i;
+					if (i + 1 < n) i += 2;
+					continue;
+				}
+				if (c == '"')
+				{
+					++i;
+					while (i < n && text[i] != '"' && text[i] != '\n')
+						i += (text[i] == '\\' && i + 1 < n) ? 2 : 1;
+					if (i < n && text[i] == '"') ++i;
+					continue;
+				}
+				if (c == '\'')
+				{
+					if (i > 0 && text[i - 1] >= '0' && text[i - 1] <= '9') { ++i; continue; }
+					++i;
+					while (i < n && text[i] != '\'' && text[i] != '\n')
+						i += (text[i] == '\\' && i + 1 < n) ? 2 : 1;
+					if (i < n && text[i] == '\'') ++i;
+					continue;
+				}
+				if (c == '{')
+				{
+					if (open == std::string::npos) open = i;
+					++depth;
+				}
+				else if (c == '}' && open != std::string::npos)
+				{
+					--depth;
+					if (depth == 0)
+						return text.substr(begin, i + 1 - begin);
+				}
+				++i;
+			}
+			return std::string();
 		}
 
 		std::string Src(const char* relative) { return NormaliseLf(ReadFile(RepoRoot() + relative)); }
@@ -230,10 +277,29 @@ namespace BillIdenticalSchemaTest
 				evaluator.Main("[ambient]\nzzz_unknown: 1\n"));
 			Assert::AreEqual(std::string("[decklink] key 'ycbcr_12bit_capture' must be one of: rgb12, v210, off; got 'zzz'"),
 				evaluator.Main("[decklink]\nycbcr_12bit_capture: zzz\n"));
-			// Two VP-V faults: the first in the VP-V group's own order, as before.
+			// CC-14: Two VP-V faults: pin the exact deterministic first fault ([queue] precedes [logging] in ValidateHostChecks).
 			const std::string two = evaluator.Main("[logging]\nauto_report: zzz\n[queue]\nlow_latency_path: zzz\n");
-			Assert::IsTrue(two.find("key 'low_latency_path'") != std::string::npos ||
-				two.find("key 'auto_report'") != std::string::npos, W(two).c_str());
+			Assert::AreEqual(std::string("[queue] key 'low_latency_path' must be one of: on, off; got 'zzz'"), two);
+		}
+
+		// CC-14 negative control: balanced-brace FunctionAfter must not truncate on inner "\n\t}\n" or braces in strings/comments.
+		TEST_METHOD(FunctionAfterBalancedBraceScannerHandlesInnerBlocksAndLiterals)
+		{
+			const std::string sample =
+				"inline void Demo()\n"
+				"{\n"
+				"\tif (true)\n"
+				"\t{\n"
+				"\t\tconst char* s = \"}\"; // }\n"
+				"\t}\n"
+				"\tafterInnerBlock();\n"
+				"}\n"
+				"void Trailing() {}\n";
+			const std::string extracted = FunctionAfter(sample, "inline void Demo()");
+			Assert::IsTrue(extracted.find("afterInnerBlock();") != std::string::npos,
+				L"inner \\n\\t}\\n and literal braces must not truncate FunctionAfter");
+			Assert::IsTrue(extracted.find("Trailing") == std::string::npos,
+				L"FunctionAfter must stop at the function's matching closing brace");
 		}
 
 		// Valid VP-V keys are accepted wherever they were.
@@ -446,7 +512,8 @@ namespace BillIdenticalSchemaTest
 			Assert::IsTrue(host.find("SchemaHooks::OwnsSection") == std::string::npos);
 			const size_t wrapper = mainH.find("inline bool Validate(const ConfigFile& config, std::string& error)");
 			Assert::IsTrue(wrapper != std::string::npos && wrapper > mainH.find("inline bool ValidateHostChecks("));
-			const std::string body = mainH.substr(wrapper, mainH.find("\n\t}\n", wrapper) - wrapper);
+			const std::string body = FunctionAfter(mainH, "inline bool Validate(const ConfigFile& config, std::string& error)");
+			Assert::IsFalse(body.empty(), L"Validate wrapper function found");
 			const size_t hostRun = body.find("ValidateHostChecks(config, error)");
 			const size_t vpvRun = body.find("SchemaHooks::Validate(config, error)");
 			const size_t scope = body.find("HostOnlyScope");

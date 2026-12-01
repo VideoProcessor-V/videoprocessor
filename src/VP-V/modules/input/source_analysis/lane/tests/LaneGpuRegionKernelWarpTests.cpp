@@ -19,6 +19,7 @@
 #include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidenceGlsl.h>
+#include "../../regions/tests/RegionEvidenceSynthetic.h"
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 
 #include <libplacebo/dispatch.h>
@@ -352,7 +353,8 @@ namespace VideoProcessorTest
 					worst = (std::max)(worst, err);
 					if (err > (trans ? 2e-3 : 1e-4))
 					{
-						if (c == kOffLap || c == kOffShare)
+						// Only a block with a pixel inside the derived float32 threshold-uncertainty margin may flip.
+						if (RegionSynth::IsDerivedOffEdgeBoundaryFlip(f.luma.data(), kW, kH, f.grid.B, pic, f.grid.gw, i, c, gv, ref))
 							++offFlips;
 						else
 							++bad;
@@ -367,7 +369,6 @@ namespace VideoProcessorTest
 				offFlips, auxBad, worst);
 			Logger::WriteMessage(msg);
 			Assert::IsTrue(bad == 0, (std::wstring(L"the kernel differs from the float mirror: ") + std::wstring(label, label + strlen(label))).c_str());
-			Assert::IsTrue(offFlips <= 4, L"too many off-edge flips");
 			Assert::IsTrue(auxBad == 0, L"the aux texel must be zeros");
 		}
 	}
@@ -635,24 +636,37 @@ namespace VideoProcessorTest
 				Assert::AreEqual(grid.Count() * 4u, s2.size());
 				Assert::AreEqual(grid.Count() * 4u, s4.size());
 
-				double worstRel = 0.0, sumRel = 0.0;
+				// Derived storage-precision bounds:
+				// - e1, e2, e3 (re_s2.xyz) are pure float32 (rg32f/rgba32f intermediates and blocks) across 16x16 = 256
+				//   squared samples + separable Gaussian + bilinear V3LowAt: relative error bound <= 5e-4 (mean <= 1e-4).
+				// - N (re_s4.w) passes through GrainSplitGpu's LEVEL 3-mantissa-bit log-float histogram (>> 20 | 1<<19),
+				//   whose half-bin quantization width is 1/32 = 3.125% (tightened here to < 2.5e-2 max, < 5e-3 mean).
+				double worstBandRel = 0.0, sumBandRel = 0.0;
+				double worstNRel = 0.0, sumNRel = 0.0;
 				for (size_t i = 0; i < grid.Count(); ++i)
 				{
 					const double refs[4] = { cpuSplit.e1[i], cpuSplit.e2[i], cpuSplit.e3[i], cpuSplit.N[i] };
 					const double gots[4] = { s2[i * 4 + 0], s2[i * 4 + 1], s2[i * 4 + 2], s4[i * 4 + 3] };
-					for (int ch = 0; ch < 4; ++ch)
+					for (int ch = 0; ch < 3; ++ch)
 					{
 						const double rel = std::fabs(gots[ch] - refs[ch]) / (std::max)(std::fabs(refs[ch]), 1.0);
-						worstRel = (std::max)(worstRel, rel);
-						sumRel += rel;
+						worstBandRel = (std::max)(worstBandRel, rel);
+						sumBandRel += rel;
 					}
+					const double relN = std::fabs(gots[3] - refs[3]) / (std::max)(std::fabs(refs[3]), 1.0);
+					worstNRel = (std::max)(worstNRel, relN);
+					sumNRel += relN;
 				}
-				const double meanRel = sumRel / double(grid.Count() * 4u);
-				char msg[180];
-				snprintf(msg, sizeof(msg), "P11_BAND_PARITY mode=%s worstRel=%.4e meanRel=%.4e\n",
-					compact ? "compact" : "full", worstRel, meanRel);
+				const double meanBandRel = sumBandRel / double(grid.Count() * 3u);
+				const double meanNRel = sumNRel / double(grid.Count());
+				char msg[220];
+				snprintf(msg, sizeof(msg), "P11_BAND_PARITY mode=%s worstBandRel=%.4e meanBandRel=%.4e worstNRel=%.4e meanNRel=%.4e\n",
+					compact ? "compact" : "full", worstBandRel, meanBandRel, worstNRel, meanNRel);
 				Logger::WriteMessage(msg);
-				Assert::IsTrue(worstRel < 2.5e-2 && meanRel < 5e-3, L"P11 re_s2.(e1,e2,e3) and re_s4.N match CPU GrainSplit::Compute");
+				Assert::IsTrue(worstBandRel < 5e-4 && meanBandRel < 1e-4,
+					L"P11 re_s2.(e1,e2,e3) match CPU GrainSplit::Compute within derived float32 precision");
+				Assert::IsTrue(worstNRel < 2.5e-2 && meanNRel < 5e-3,
+					L"P11 re_s4.N matches CPU GrainSplit::Compute within LEVEL log-histogram quantization");
 
 				if (compact)
 				{
@@ -668,7 +682,8 @@ namespace VideoProcessorTest
 							maxModeDiff = (std::max)(maxModeDiff, double(std::fabs(s2[i * 4 + ch] - compactS2[i * 4 + ch])));
 						maxModeDiff = (std::max)(maxModeDiff, double(std::fabs(s4[i * 4 + 3] - compactS4[i * 4 + 3])));
 					}
-					Assert::IsTrue(maxModeDiff < 1e-3, L"Compact and Full P10 produce identical P11 band energies");
+					// Both Compact and Full store P10 blocks in rgba32f, so P11 band energies agree to float32 precision.
+					Assert::IsTrue(maxModeDiff < 1e-5, L"Compact and Full P10 produce identical P11 band energies");
 				}
 
 				// 3. ExtractP11BandTextures works from both GpuProductTextures and standalone handles (and fails closed when !Ok).

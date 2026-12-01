@@ -760,7 +760,7 @@ namespace Tests
 			{
 				const double t = 10.0 + 0.5 * i;
 				if (i % 2 == 0)
-					geo.Publish(GeoFx::MakeRecord(seq, SidGate::Us(t - 0.1), GeoFx::AppliedAxis(720, 3840, 5), GeoFx::AppliedAxis(2160, 2160, -1)));
+					geo.Publish(GeoFx::MakeRecord(seq, SidGate::Us(t - 0.1), GeoFx::AppliedAxis(1920, 3840, 5), GeoFx::AppliedAxis(2160, 2160, -1)));
 				SidGate::Analyse(m, t, seq++);
 			}
 			std::string why;
@@ -769,15 +769,21 @@ namespace Tests
 			m.AutoFactors(3840, 2160, 0.8, why, fx, fy, 16.1, seq);
 			const std::string before = m.Read().conventionNote;
 			Logger::WriteMessage(("fresh: " + before + "\n").c_str());
-			// Long after the last record (not fresh) and with no per-axis reading (neither branch runs).
+			Assert::IsTrue(SidConv::Has(before, "single-axis"), SidConv::W16("fresh record must latch single-axis hold: " + before).c_str());
+			Assert::IsTrue(m.ConventionHoldFallback().engaged, L"single-axis hold fallback must be engaged while record is fresh");
+			// Negative control: while still inside the freshness window (t = 16.2), the hold stays alive.
 			SidConv::Snap none = SidGate::CleanSnapshot(2, false);
 			none.reading = false;
 			m.InjectResultForTest(none, seq);
-			m.AutoFactors(3840, 2160, 0.8, why, fx, fy, 200.0, seq + 1);
+			m.AutoFactors(3840, 2160, 0.8, why, fx, fy, 16.2, seq + 1);
+			const std::string stillFresh = m.Read().conventionNote;
+			Assert::IsTrue(SidConv::Has(stillFresh, "single-axis"), SidConv::W16("negative control: fresh record keeps single-axis hold: " + stillFresh).c_str());
+			// Long after the last record (not fresh) and with no per-axis reading (neither branch runs).
+			m.InjectResultForTest(none, seq + 1);
+			m.AutoFactors(3840, 2160, 0.8, why, fx, fy, 200.0, seq + 2);
 			const std::string after = m.Read().conventionNote;
 			Assert::IsFalse(SidConv::Has(after, "single-axis"), SidConv::W16(before + " -> " + after).c_str());
-			if (!SidConv::Has(before, "single-axis"))
-				Logger::WriteMessage("the consensus did not hold a single axis here (the stale clear is exercised without a prior hold)\n");
+			Assert::IsFalse(m.ConventionHoldFallback().engaged, L"stale record must release single-axis hold fallback");
 		}
 
 		// F4: a raster width <= 0 through AutoFactors holds on the uniform path as on the per-axis path (the list cannot be checked);
@@ -862,18 +868,13 @@ namespace Tests
 			Assert::AreEqual(c0.o.fx, c.o.fx, 0.0);
 			Assert::AreEqual(c0.o.why2, c.o.why2, L"the same reasons as with the restriction off");
 			Assert::IsTrue(c.note.empty());
-			// 2700x1512 (0.703 x 0.700) is not listed: held, shown, never applied, whether the consensus latched it or refused it upstream.
+			// 2700x1512 (0.703 x 0.700) is not listed: consensus latches it and the Monitor unconditionally holds it.
 			const Out n = run(2700, 1512, true), n0 = run(2700, 1512, false);
 			Assert::AreEqual(1.0, n.o.fx, 1e-9, SidConv::W16(n.o.why1 + " | " + n.o.why2).c_str());
 			Assert::AreEqual(1.0, n.o.fy, 1e-9);
-			if (n.latched)
-			{
-				Logger::WriteMessage("the consensus latched the non-listed pair; the Monitor held it\n");
-				Assert::IsTrue(SidConv::Has(n.note, "re-base held (non-standard size"), SidConv::W16(n.note).c_str());
-				Assert::IsTrue(n0.o.fx < 1.0, L"fixture: the restriction off applies the latched pair");
-			}
-			else
-				Logger::WriteMessage("the consensus did not latch the non-listed pair (refused upstream); nothing applied\n");
+			Assert::IsTrue(n.latched, L"fixture: the consensus must latch the non-listed 2700x1512 pair");
+			Assert::IsTrue(SidConv::Has(n.note, "re-base held (non-standard size"), SidConv::W16(n.note).c_str());
+			Assert::IsTrue(n0.o.fx < 1.0 && n0.o.fy < 1.0, L"negative control: restriction off applies the latched non-listed pair");
 		}
 	};
 

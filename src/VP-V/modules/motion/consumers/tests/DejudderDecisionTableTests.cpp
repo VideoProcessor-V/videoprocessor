@@ -172,23 +172,6 @@ namespace DejudderDecisionTableTest
 				Assert::AreEqual(sequences[i].name, std::string(kSequences[i].name), L"sequence order");
 		}
 
-		TEST_METHOD(LegacyCopyReproducesEveryRecordedRow)
-		{
-			for (const Row& row : kRows)
-			{
-				Facts f;
-				row.setup(f);
-				CheckRow(row, DejudderDecisionLegacy::RunRowLegacy(f), L"copy");
-			}
-		}
-
-		TEST_METHOD(LegacyCopyReproducesEveryRecordedSequence)
-		{
-			const std::vector<DejudderDecisionLegacy::Sequence> sequences = DejudderDecisionLegacy::Sequences();
-			for (size_t i = 0; i < sequences.size() && i < sizeof(kSequences) / sizeof(kSequences[0]); ++i)
-				CheckSequence(kSequences[i], DejudderDecisionLegacy::RunSequenceLegacy(sequences[i].base, sequences[i].steps), L"copy");
-		}
-
 		// M2 P5b-3: the MOVED decision (DejudderPolicyRunner.h, the product template) over the same Facts.
 		TEST_METHOD(NewRunnerReproducesEveryRecordedRow)
 		{

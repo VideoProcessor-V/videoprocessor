@@ -170,10 +170,11 @@ namespace Tests
 				f.measuredRateHz = 59.94;
 				shadow.OnEnqueue(f, static_cast<double>(i) * 1001.0 / 60000.0);
 			}
-			Assert::AreEqual(59.94, shadow.WindowedRateHz(), 0.01, L"windowed rate populated at 59.94 Hz");
+			constexpr double kExactNtscHz = 60000.0 / 1001.0;
+			Assert::AreEqual(kExactNtscHz, shadow.WindowedRateHz(), 1e-9, L"windowed rate populated at exact 60000/1001 Hz");
 			Assert::AreEqual(50.0, PulldownSignalHz(shadow, 50.0), 1e-12, L"shadow still returns fallback even when window is full");
 			shadow.Configure(Shadow::Mode::On, 32);
-			Assert::AreEqual(59.94, PulldownSignalHz(shadow, 50.0), 0.01, L"driving uses the populated windowed rate");
+			Assert::AreEqual(kExactNtscHz, PulldownSignalHz(shadow, 50.0), 1e-9, L"driving uses the populated exact 60000/1001 Hz windowed rate");
 		}
 	};
 }

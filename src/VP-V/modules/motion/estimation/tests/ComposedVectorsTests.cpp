@@ -9,6 +9,7 @@
 
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/modules/motion/estimation/composed/ComposedVectors.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include <algorithm>
 #include <chrono>
@@ -579,8 +580,26 @@ namespace ComposedVectorsTest
 				Assert::IsTrue(pl->degraded);
 			}
 			Assert::AreEqual((uint64_t)21, q.GetStats().planesComputed, L"BEFORE: 1 + 2 + ... + 6 computes");
+		}
 
-			// The measurement: counts for one frame, and the time of 1000 frames each way (the log lines are the evidence).
+		// F-30: 1000-frame 27,000-compute wall-clock timing loop moved out of Cpu into dedicated Bench lane.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ReverseAbsentChainCostBench)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ReverseAbsentChainCostBench)
+		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "ReverseAbsentChainCostBench",
+				HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1 to run 1000-frame composed-vector timing benchmark"))
+				return;
+			FakeSource src;
+			for (uint64_t k = 1; k <= 6; ++k)
+				src.missing[std::make_pair(100 + k, 99 + k)] = true;
+			auto setup = [](Product& product) {
+				product.SetSourceSize(kW, kH);
+				product.Activate(Reader::P10gGrainLevel, true);
+				product.Activate(Reader::TemporalDetail, true);
+				product.SetWindow(10, 0);
+			};
 			const int rounds = 1000;
 			Product timedAfter(&src);
 			setup(timedAfter);
@@ -598,8 +617,7 @@ namespace ComposedVectorsTest
 					timedBefore.Acquire(100, Dir::Ahead, k, pl);
 				}
 			const double beforeMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - beforeStart).count();
-			const std::string line = "GF-P4 S9 measurement: planes computed per frame AFTER " + std::to_string(p.GetStats().planesComputed) +
-				", BEFORE " + std::to_string(q.GetStats().planesComputed) + "; 1000 frames AFTER " + std::to_string(afterMs) + " ms (" +
+			const std::string line = "GF-P4 S9 bench: 1000 frames AFTER " + std::to_string(afterMs) + " ms (" +
 				std::to_string(timedAfter.GetStats().planesComputed) + " planes), BEFORE " + std::to_string(beforeMs) + " ms (" +
 				std::to_string(timedBefore.GetStats().planesComputed) + " planes)\n";
 			Logger::WriteMessage(line.c_str());

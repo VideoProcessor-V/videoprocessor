@@ -887,16 +887,10 @@ namespace VideoProcessorTest
 			using CreateFn = IVideoRenderer* (__cdecl*)(IRendererCallback*, uint32_t, HWND, ITimingClock*, bool, size_t,
 				VideoConversionOverride, const char*, VideoProcessorLibplaceboLogSink);
 			using DestroyFn = void(__cdecl*)(IVideoRenderer*);
-			const CreateFn createFn = reinterpret_cast<CreateFn>(GetProcAddress(dll, "VideoProcessorLibplaceboCreateRenderer"));
-			const DestroyFn destroyFn = reinterpret_cast<DestroyFn>(GetProcAddress(dll, "VideoProcessorLibplaceboDestroyRenderer"));
-			Assert::IsTrue(createFn != nullptr && destroyFn != nullptr, L"Missing renderer DLL exports");
-
-			std::string attachReason;
-			Assert::IsTrue(Vpv::PluginGuard::Check(dll, attachReason) && Vpv::PluginGuard::Attach(dll, attachReason),
-				std::wstring(attachReason.begin(), attachReason.end()).c_str());
 
 			struct SessionCleanup
 			{
+				HMODULE dll = nullptr;
 				HWND hwnd = nullptr;
 				IVideoRenderer* renderer = nullptr;
 				DestroyFn destroyFn = nullptr;
@@ -911,12 +905,23 @@ namespace VideoProcessorTest
 						if (destroyFn) destroyFn(renderer);
 					}
 					if (hwnd) DestroyWindow(hwnd);
+					if (dll) FreeLibrary(dll);
 					if (!cfgPath.empty()) DeleteFileA(cfgPath.c_str());
 					Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
 				}
 			} session;
-			session.destroyFn = destroyFn;
+			session.dll = dll;
 			session.cfgPath = cfgPath;
+
+			const CreateFn createFn = reinterpret_cast<CreateFn>(GetProcAddress(dll, "VideoProcessorLibplaceboCreateRenderer"));
+			const DestroyFn destroyFn = reinterpret_cast<DestroyFn>(GetProcAddress(dll, "VideoProcessorLibplaceboDestroyRenderer"));
+			Assert::IsTrue(createFn != nullptr && destroyFn != nullptr, L"Missing renderer DLL exports");
+
+			std::string attachReason;
+			Assert::IsTrue(Vpv::PluginGuard::Check(dll, attachReason) && Vpv::PluginGuard::Attach(dll, attachReason),
+				std::wstring(attachReason.begin(), attachReason.end()).c_str());
+
+			session.destroyFn = destroyFn;
 
 			WNDCLASSA wc{};
 			wc.lpfnWndProc = DefWindowProcA;

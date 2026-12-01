@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
-// WAIVER-S21-O3 test reference: a packed DV tunnel source (Kind::PackedDvR210) is measured by VpFrameAnalysis::Reduce on its 12-bit
+// 12-bit DV tunnel analysis reference (DvTunnelTapLaw): a packed DV tunnel source (Kind::PackedDvR210) is measured by VpFrameAnalysis::Reduce on its 12-bit
 // tap, not on the ten-bit Sample().luma. This is the independent reference for that read, written from the in-force law and not from the
 // Reducer: DvTunnelTapLaw code12 = Intensity >> 4 (SourceTap12), tap16 = tap12 << 4, and "a 12-bit sample is Q6 on the 10-bit axis"
 // (q6 = code12 << 4; one histogram bin per whole axis code = q6 >> 6 = code12 >> 2, clamped to 1023). Mean, min and max are exact in Q6;

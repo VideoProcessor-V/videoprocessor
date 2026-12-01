@@ -430,8 +430,43 @@ namespace VideoProcessorTest
 			Logger::WriteMessage(text);
 		}
 
+		// F-26: deterministic 1-call convergence check stays in Cpu; multi-iteration ns/unit wall-clock timing moves to Bench.
+		TEST_METHOD(RefineConvergesAcrossFormats)
+		{
+			struct Case { const char* name; int frameW, frameH; double s; bool r16; double stepLimit; };
+			const Case cases[3] = { { "1080 half 8-bit", 1920, 1080, 2.0, false, 0.02 }, { "4K quarter 8-bit", 3840, 2160, 4.0, false, 0.04 },
+				{ "4K half R16", 3840, 2160, 2.0, true, 0.04 } };
+			for (int ci = 0; ci < 3; ++ci)
+			{
+				const Case& cs = cases[ci];
+				const int si = static_cast<int>(cs.s);
+				const int w = (cs.frameW + si - 1) / si, h = (cs.frameH + si - 1) / si;
+				const double tx = 1.25 * cs.s;
+				const std::vector<Wave> waves = MakeWaves(81 + ci, cs.s, 90.0);
+				const std::vector<double> Ad = RenderD(w, h, cs.s, std::vector<Layer>(1, Shifted(waves, 0, 0)), 1.0, 0.0, 12, 1.0);
+				const std::vector<double> Bd = RenderD(w, h, cs.s, std::vector<Layer>(1, Shifted(waves, tx, 0)), 1.0, 0.0, 13, 1.0);
+				const std::vector<uint8_t> A8 = To8(Ad), B8 = To8(Bd);
+				const std::vector<uint16_t> A16 = To16(Ad), B16 = To16(Bd);
+				LumaPairView v;
+				if (cs.r16) { v.from.data16 = A16.data(); v.to.data16 = B16.data(); v.codeScale = 255.0 / 65535.0; }
+				else { v.from.data8 = A8.data(); v.to.data8 = B8.data(); }
+				v.from.width = v.to.width = w; v.from.height = v.to.height = h; v.from.stride = v.to.stride = w;
+				v.sourcePxPerPixel = cs.s;
+				PhotometricRefiner ref;
+				const RefineResult r = ref.Refine(Translation(tx + 0.4 * cs.s, 0.0), v, Pic(cs.frameW, cs.frameH), InlierMask());
+				Assert::IsTrue(r.status == RefineStatus::Refined);
+				CheckConvergence(cs.name, r.iterations, r.lastStepPx, cs.stepLimit);
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(CostLine)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(CostLine)
 		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "CostLine",
+				HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1 to run photometric refine cost benchmark"))
+				return;
 			// ms per call (median of 5) at 1080 half luma (960x540, s 2), 4K quarter luma (960x540, s 4) and 4K R16 half
 			// luma (1920x1080, s 2). QUALITY 2 plausibility: ns per unit of work (one selection pixel, or one sampled
 			// pixel-iteration counted as 16 taps), must lie in a sane CPU band.

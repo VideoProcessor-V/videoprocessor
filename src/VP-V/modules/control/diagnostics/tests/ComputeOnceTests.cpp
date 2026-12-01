@@ -11,6 +11,7 @@
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/control/diagnostics/ComputeOnceModule.h>
 #include <VP-V/modules/control/diagnostics/ComputeOnceReport.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include <windows.h>
 
@@ -226,10 +227,7 @@ namespace ComputeOnceTestsNs
 			Assert::AreEqual<uint32_t>(1, rows[0].maxPerFrame);
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(GpuPassesAreAttributedOrListedWithTheirCost)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")   // registry only: no GPU device
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(GpuPassesAreAttributedOrListedWithTheirCost)
+		TEST_METHOD(PassAttributionTableListsUnattributedWithCost)
 		{
 			EnabledScope on;
 			GpuAttribution::Registry& g = GpuAttribution::Global();
@@ -260,9 +258,6 @@ namespace ComputeOnceTestsNs
 			Assert::IsTrue(AnyLineStarts(lines, "Compute-once gpu owner camera_model passes 1 "));
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(ExternalPassesRecordSubmitCountAndResolvedTime)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")   // registry only: no GPU device
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(ExternalPassesRecordSubmitCountAndResolvedTime)
 		{
 			EnabledScope on;
@@ -297,10 +292,7 @@ namespace ComputeOnceTestsNs
 			Assert::IsTrue(AnyLineStarts(lines, "Compute-once gpu owner motion_engine_nvof passes 1 ms 3.200"));
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(GpuRulesFirstVpOwnerWinsAndPrivateCopiesAreListed)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")   // registry only: no GPU device
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(GpuRulesFirstVpOwnerWinsAndPrivateCopiesAreListed)
+		TEST_METHOD(AttributionRulesFirstVpOwnerWinsAndPrivateCopiesAreListed)
 		{
 			EnabledScope on;
 			GpuAttribution::Registry g;
@@ -365,10 +357,30 @@ namespace ComputeOnceTestsNs
 			Assert::IsTrue(reply.find("Compute-once summary ") != std::string::npos);
 		}
 
-		// Near-zero cost when off: one relaxed load and a branch per entry point. Measured against an empty call.
-		TEST_METHOD(CostWhenOff)
+		// Deterministic pure-CPU contract check split from CostWhenOff (CC-10): off records 0 rows, on records > 0.
+		TEST_METHOD(OffEntryLeavesZeroRows)
 		{
 			ComputeOnce::SetEnabled(false);
+			ComputeOnce::Global().Reset();
+			EntryOff(0);
+			Assert::AreEqual<size_t>(0, ComputeOnce::Global().Rows().size(), L"off entry leaves 0 rows");
+			// Negative control: enabling ComputeOnce on the exact same entry records a row.
+			EnabledScope on;
+			EntryOff(0);
+			Assert::IsTrue(!ComputeOnce::Global().Rows().empty(), L"negative control: enabled entry records rows");
+		}
+
+		// Near-zero cost when off: one relaxed load and a branch per entry point. Measured against an empty call.
+		// CC-10: wall-clock timing loop runs in dedicated Bench lane only (RequireOrSkip Kind::Bench).
+		BEGIN_TEST_METHOD_ATTRIBUTE(CostWhenOff)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CostWhenOff)
+		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
+				"CostWhenOff", HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1")) return;
+			ComputeOnce::SetEnabled(false);
+			ComputeOnce::Global().Reset();
 			const int n = 20000000;
 			auto time = [](void (*fn)(int), int count) {
 				const auto t0 = std::chrono::steady_clock::now();
@@ -424,9 +436,6 @@ namespace ComputeOnceTestsNs
 			Assert::IsTrue(summaryMatches, L"summary line carries exact not-instrumented count");
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(CrossfadeSignalDomainMixStepAttributesToCrossfadeMix)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(CrossfadeSignalDomainMixStepAttributesToCrossfadeMix)
 		{
 			EnabledScope on;

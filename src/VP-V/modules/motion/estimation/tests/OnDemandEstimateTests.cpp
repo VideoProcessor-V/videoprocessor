@@ -760,7 +760,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(producer->StartForTest(Seam(trace)));
 			engine.PublishProducer(producer);
 			NoPairCause cause = NoPairCause::None;
-			for (const auto reason : { VectorDemand::MotionEngineReason::VectorDemandOff, VectorDemand::MotionEngineReason::NoStarter,
+			for (const auto reason : { VectorDemand::MotionEngineReason::VectorDemandOff, VectorDemand::MotionEngineReason::Interlaced,
 				VectorDemand::MotionEngineReason::VramRelease })
 			{
 				engine.motionEngineStatus.state = VectorDemand::MotionEngineState::Off;

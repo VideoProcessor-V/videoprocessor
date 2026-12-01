@@ -66,103 +66,6 @@ struct GpuFixture {
         pl_tex_transfer_params upload{};upload.tex=source;upload.ptr=pixels.data();
         Assert::IsTrue(pl_tex_upload(device->gpu,&upload));
     }
-    void CreateP010AlternatingChroma(bool impulse=false){
-        std::vector<uint16_t> y(64*64,uint16_t(500<<6));
-        std::vector<uint16_t> uv(32*32*2);
-        for(int row=0;row<32;++row)for(int col=0;col<32;++col){
-            const size_t o=(row*32+col)*2;
-            const int u=impulse?(row==16?900:512):(row%2?300:700);
-            const int v=impulse?(row==16?100:512):(row%2?700:300);
-            uv[o]=uint16_t(u<<6);uv[o+1]=uint16_t(v<<6);
-        }
-        pl_tex_params p{};p.w=p.h=64;p.sampleable=true;p.blit_src=true;p.blit_dst=true;
-        p.format=pl_find_fmt(device->gpu,PL_FMT_UNORM,1,16,16,
-            static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE|PL_FMT_CAP_BLITTABLE));
-        Assert::IsTrue(p.format!=nullptr,L"P010 luma format unavailable");
-        p.initial_data=y.data();luma=pl_tex_create(device->gpu,&p);
-        Assert::IsTrue(luma!=nullptr,L"P010 luma texture unavailable");
-        p.w=p.h=32;
-        p.format=pl_find_fmt(device->gpu,PL_FMT_UNORM,2,16,16,
-            static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE|PL_FMT_CAP_BLITTABLE));
-        Assert::IsTrue(p.format!=nullptr,L"P010 chroma format unavailable");
-        p.initial_data=uv.data();chroma=pl_tex_create(device->gpu,&p);
-        Assert::IsTrue(chroma!=nullptr,L"P010 chroma texture unavailable");
-        p010Input.num_planes=2;
-        p010Input.planes[0].texture=luma;p010Input.planes[0].components=1;
-        p010Input.planes[0].component_mapping[0]=0;
-        p010Input.planes[1].texture=chroma;p010Input.planes[1].components=2;
-        p010Input.planes[1].component_mapping[0]=1;
-        p010Input.planes[1].component_mapping[1]=2;
-        p010Input.repr.sys=PL_COLOR_SYSTEM_BT_2020_NC;
-        p010Input.repr.levels=PL_COLOR_LEVELS_LIMITED;
-        p010Input.repr.alpha=PL_ALPHA_NONE;
-        p010Input.repr.bits.sample_depth=16;p010Input.repr.bits.color_depth=10;
-        p010Input.repr.bits.bit_shift=6;
-        p010Input.color=pl_color_space_srgb;
-        p010Input.color.transfer=PL_COLOR_TRC_PQ;
-        p010Input.color.primaries=PL_COLOR_PRIM_BT_2020;
-        p010Input.color.hdr.min_luma=0.005f;p010Input.color.hdr.max_luma=1000.0f;
-        p010Input.crop={0,0,64,64};
-    }
-    void UploadFloatPixels(pl_tex texture,std::vector<float>& values){
-        const pl_fmt format=texture->params.format;
-        Assert::IsTrue(format->num_components==4,L"Expected a four-channel texture");
-        pl_tex_transfer_params upload{};upload.tex=texture;
-        if(format->texel_size==16 && format->host_bits[0]==32){
-            upload.ptr=values.data();
-            Assert::IsTrue(pl_tex_upload(device->gpu,&upload),L"Float32 host upload failed");
-        }else if(format->texel_size==8 && format->host_bits[0]==16){
-            std::vector<uint16_t> half(values.size());
-            for(size_t i=0;i<values.size();++i)half[i]=values[i]>=1.0f?uint16_t(0x3c00):uint16_t(0);
-            upload.ptr=half.data();
-            Assert::IsTrue(pl_tex_upload(device->gpu,&upload),L"Float16 host upload failed");
-        }else Assert::Fail(L"Unsupported RGBA16F host transfer layout");
-    }
-    void UploadComposition(bool white,int glyphColor){
-        std::vector<float> background(64*64*4);
-        std::vector<float> subtitle(64*64*4);
-        for(int y=0;y<64;++y)for(int x=0;x<64;++x){
-            const size_t o=(y*64+x)*4;
-            background[o]=background[o+1]=background[o+2]=white?1.0f:0.0f;
-            background[o+3]=1.0f;
-            if(x>=24&&x<40&&y>=24&&y<40&&glyphColor){
-                subtitle[o+(glyphColor==1?0:2)]=1.0f;
-                subtitle[o+3]=1.0f;
-            }
-        }
-        UploadFloatPixels(clean,background);
-        UploadFloatPixels(layer,subtitle);
-    }
-    void UploadFieldComposition(){
-        std::vector<float> background(64*64*4);
-        for(int y=0;y<64;++y)for(int x=0;x<64;++x){
-            const size_t o=(y*64+x)*4;
-            background[o+(y%2?2:0)]=1.0f;
-            background[o+3]=1.0f;
-        }
-        UploadFloatPixels(clean,background);
-    }
-    std::vector<unsigned char> ReadPixels(){
-        std::vector<unsigned char> pixels(64*64*4);
-        pl_tex_transfer_params read{};read.tex=target;read.ptr=pixels.data();
-        Assert::IsTrue(pl_tex_download(device->gpu,&read));
-        return pixels;
-    }
-    std::array<int,3> Read(int x,int y){
-        std::vector<unsigned char> pixels(64*64*4);pl_tex_transfer_params read{};read.tex=target;read.ptr=pixels.data();
-        Assert::IsTrue(pl_tex_download(device->gpu,&read));const size_t o=(y*64+x)*4;
-        return {pixels[o],pixels[o+1],pixels[o+2]};
-    }
-    static std::wstring PixelText(const std::array<int,3>& p){
-        return L"R="+std::to_wstring(p[0])+L" G="+std::to_wstring(p[1])+L" B="+std::to_wstring(p[2]);
-    }
-    std::array<int,3> Draw(){
-        auto params=pl_render_default_params;params.dither_params=nullptr;params.deband_params=nullptr;params.peak_detect_params=nullptr;
-        Assert::IsTrue(temporal.Render(renderer,input,output,params),L"Motion render failed");
-        std::vector<unsigned char> pixels(64*64*4);pl_tex_transfer_params read{};read.tex=target;read.ptr=pixels.data();
-        Assert::IsTrue(pl_tex_download(device->gpu,&read));const size_t o=(32*64+32)*4;
-        return {pixels[o],pixels[o+1],pixels[o+2]};
-    }
 };
 }
 TEST_CLASS(MotionRendererTestsVpv){public:
@@ -216,24 +119,6 @@ TEST_CLASS(MotionRendererTestsVpv){public:
             Assert::IsTrue(std::abs(changedOverride[c]-directGamma28[c])<=1,L"changing prepared colour override must take effect");
             Assert::IsTrue(std::abs(changedOverride[c]-firstOverride[c])>=20,L"override change must visibly alter output");
             Assert::IsTrue(std::abs(noOverride[c]-directLinear[c])>=20,L"nullptr override must stay distinguishable from prepared colour");
-        }
-    }
-    TEST_METHOD(DeinterlacedHistoryIsConvertedOnceWithThePreparedColour){
-        GpuFixture g;MotionConfig::Settings settings;settings.deinterlace="force";settings.algorithm="bob";settings.cadence="frame";
-        for(uint64_t i=0;i<3;++i){g.Upload(128);g.temporal.Begin(settings,30,60,false,1,1,i+1,double(i)/30,false);Assert::IsTrue(g.temporal.Capture(g.device->gpu,g.input,i+1));}
-        Assert::IsTrue(g.temporal.Active()&&!g.temporal.Mixing());
-        auto params=pl_render_default_params;params.dither_params=nullptr;params.deband_params=nullptr;params.peak_detect_params=nullptr;
-        auto read=[&]{std::vector<unsigned char> pixels(64*64*4);pl_tex_transfer_params r{};r.tex=g.target;r.ptr=pixels.data();
-            Assert::IsTrue(pl_tex_download(g.device->gpu,&r));const size_t o=(32*64+32)*4;return std::array<int,3>{pixels[o],pixels[o+1],pixels[o+2]};};
-        // The current frame relabelled after Capture (as ExtendedRange::Prepare does): linear light.
-        pl_frame relabelled=g.input;relabelled.color.transfer=PL_COLOR_TRC_LINEAR;
-        Assert::IsTrue(pl_render_image(g.renderer,&relabelled,&g.output,&params));const auto direct=read();
-        g.temporal.outputPts=1./30;
-        Assert::IsTrue(g.temporal.Render(g.renderer,relabelled,g.output,params,0,&relabelled.color));const auto once=read();
-        Assert::IsTrue(g.temporal.Render(g.renderer,relabelled,g.output,params));const auto captured=read();
-        for(int c=0;c<3;++c){
-            Assert::IsTrue(std::abs(once[c]-direct[c])<=1,L"history frame not drawn with the prepared colour");
-            Assert::IsTrue(std::abs(captured[c]-direct[c])>=20,L"fixture does not distinguish the labels");
         }
     }
     // Hunt 2 (08 #1) with the real Extended Range hooks: gamma 2.4 source on a

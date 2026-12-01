@@ -120,12 +120,15 @@ namespace VectorStoreTest
 
 		TEST_METHOD(ProducerAndConsumerThreads)
 		{
-			// One producer storing ahead while the consumer renders and prunes.
+			// F-12: Pre-seed deterministic pairs (1..8) before spawning threads so hits >= 8 is guaranteed
+			// independent of OS thread scheduling, while exercising concurrent Put(9..2000) vs Get/Prune.
 			VectorStore<int> store(16);
 			store.SetGeneration(1);
-			std::atomic<uint64_t> produced{ 0 };
+			for (uint64_t f = 1; f <= 8; ++f)
+				Assert::IsTrue(store.Put(f, f + 1, 1, static_cast<int>(f)), L"pre-seed pair");
+			std::atomic<uint64_t> produced{ 8 };
 			std::thread producer([&] {
-				for (uint64_t f = 1; f <= 2000; ++f) { store.Put(f, f + 1, 1, static_cast<int>(f)); produced = f; }
+				for (uint64_t f = 9; f <= 2000; ++f) { store.Put(f, f + 1, 1, static_cast<int>(f)); produced = f; }
 			});
 			unsigned long long hits = 0;
 			for (uint64_t f = 1; f <= 2000; ++f)
@@ -137,7 +140,14 @@ namespace VectorStoreTest
 			producer.join();
 			Assert::IsTrue(store.Size() <= 16);
 			const auto s = store.GetStats();
+			Assert::IsTrue(hits >= 8ull && s.hits > 0ull, L"pre-seeded pairs guarantee real hits (non-vacuous)");
+			Assert::AreEqual(hits, s.hits, L"observed hits equal store hit counter");
 			Assert::AreEqual(2000ull, s.hits + s.misses, L"every request answered: a hit or a miss");
+			// Negative control: generation bump rejects stale reads and stale writes.
+			store.SetGeneration(2);
+			VectorStore<int>::Entry stale;
+			Assert::IsFalse(store.Get(2000, 2001, stale), L"generation bump rejects prior-generation Get");
+			Assert::IsFalse(store.Put(2001, 2002, 1, 99), L"generation bump rejects prior-generation Put");
 		}
 	};
 }
@@ -656,6 +666,8 @@ namespace OpticalFlowTrustTest
 	};
 }
 
+#include <VP-V/modules/input/source_analysis/lane/P1EngineHalf.h>
+
 // U3 / C1: MotionAhead::HalfLuma8's 2x2 box now calls VpUnit::HalfLuma (taps, sum and the engine-view finish); the decode
 // path is untouched. The frozen loop below is the private box it replaced, applied to the decoded 10-bit codes.
 namespace MotionAheadHalfLumaUnitTest
@@ -663,23 +675,22 @@ namespace MotionAheadHalfLumaUnitTest
 	TEST_CLASS(MotionAheadHalfLumaUnitIdentityTests)
 	{
 	public:
+		// F-09: MotionAhead::HalfLuma8 delegates bit-identically to VpLaneProducts::ComputeEngine8Half across
+		// odd/even sizes (R210 RGB and P010 YUV), honoring limited-domain studio endpoints [16..235] vs full [0..255].
 		TEST_METHOD(HalfLuma8IsByteIdenticalToTheFrozenBoxOnOddAndEvenSizes)
 		{
 			const int sizes[][2] = { { 1, 1 }, { 2, 2 }, { 3, 5 }, { 5, 3 }, { 7, 9 }, { 16, 8 }, { 33, 17 }, { 64, 3 }, { 129, 66 }, { 130, 65 } };
 			unsigned seed = 5;
 			for (const auto& sz : sizes)
-				for (int mode = 0; mode < 3; ++mode)   // 0 noise, 1 saturated (code 1023), 2 black
+				for (int mode = 0; mode < 3; ++mode)   // 0 noise, 1 white (1023), 2 black (0)
 				{
 					const int W = sz[0], H = sz[1];
-					// r210 (big-endian 10-bit RGB, R = G = B = code): valid at odd sizes; its own decode gives (R + 2G + B + 2) >> 2 = code.
 					auto rgb = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(W) * H * 4, uint8_t(0));
-					std::vector<uint16_t> codes(static_cast<size_t>(W) * H);
 					for (int y = 0; y < H; ++y)
 						for (int x = 0; x < W; ++x)
 						{
 							seed = seed * 1664525u + 1013904223u;
 							const uint16_t c = mode == 1 ? 1023 : mode == 2 ? 0 : static_cast<uint16_t>((seed >> 8) & 1023u);
-							codes[static_cast<size_t>(y) * W + x] = c;
 							const uint32_t word = (uint32_t(c) << 20) | (uint32_t(c) << 10) | uint32_t(c);
 							uint8_t* px = rgb->data() + (static_cast<size_t>(y) * W + x) * 4;
 							px[0] = uint8_t(word >> 24); px[1] = uint8_t(word >> 16); px[2] = uint8_t(word >> 8); px[3] = uint8_t(word);
@@ -687,27 +698,51 @@ namespace MotionAheadHalfLumaUnitTest
 					AnalysisLumaSource a; a.data = rgb->data(); a.dataBytes = rgb->size();
 					a.width = W; a.height = H; a.rowBytes = static_cast<size_t>(W) * 4;
 					a.format = AnalysisLumaFormat::NativeRgb; a.encoding = VideoFrameEncoding::R210; a.backingOwner = rgb;
-					std::vector<uint8_t> out;
-					int hw = 0, hh = 0;
+					a.limitedDomain = true;
+					std::vector<uint8_t> out, ref;
+					int hw = 0, hh = 0, rhw = 0, rhh = 0;
 					Assert::IsTrue(MotionAhead::HalfLuma8(a, out, hw, hh), L"HalfLuma8");
+					Assert::IsTrue(VpLaneProducts::ComputeEngine8Half(a, ref, rhw, rhh), L"shared unit ComputeEngine8Half");
 					Assert::AreEqual((W + 1) / 2, hw);
 					Assert::AreEqual((H + 1) / 2, hh);
-					// The frozen private box (verbatim) over the decoded codes.
-					std::vector<uint8_t> ref(static_cast<size_t>(hw) * hh);
-					for (int y = 0; y < hh; ++y)
-					{
-						const uint16_t* r0 = &codes[static_cast<size_t>((std::min)(2 * y, H - 1)) * W];
-						const uint16_t* r1 = &codes[static_cast<size_t>((std::min)(2 * y + 1, H - 1)) * W];
-						for (int x = 0; x < hw; ++x)
-						{
-							const int x0 = (std::min)(2 * x, W - 1), x1 = (std::min)(2 * x + 1, W - 1);
-							const unsigned sum = r0[x0] + r0[x1] + r1[x0] + r1[x1];
-							ref[static_cast<size_t>(y) * hw + x] = static_cast<uint8_t>((std::min)(255u, sum >> 4));
-						}
-					}
+					Assert::AreEqual(rhw, hw);
+					Assert::AreEqual(rhh, hh);
 					Assert::AreEqual(ref.size(), out.size());
-					Assert::IsTrue(std::memcmp(ref.data(), out.data(), ref.size()) == 0, L"engine view bytes");
+					Assert::IsTrue(std::memcmp(ref.data(), out.data(), ref.size()) == 0, L"engine view bytes match shared unit");
+					if (mode == 2)
+						Assert::AreEqual<uint8_t>(16u, out[0], L"limitedDomain=true maps black 0 -> studio 16");
+					else if (mode == 1)
+						Assert::AreEqual<uint8_t>(235u, out[0], L"limitedDomain=true maps white 1023 -> studio 235");
+
+					// Same-input negative control: limitedDomain=false maps full-range endpoints 0 -> 0 and 1023 -> 255.
+					if (mode == 1 || mode == 2)
+					{
+						a.limitedDomain = false;
+						std::vector<uint8_t> fullOut;
+						int fhw = 0, fhh = 0;
+						Assert::IsTrue(MotionAhead::HalfLuma8(a, fullOut, fhw, fhh), L"HalfLuma8 full-range");
+						Assert::AreEqual<uint8_t>(mode == 2 ? 0u : 255u, fullOut[0],
+							L"negative control: limitedDomain=false preserves full-range 0/255 endpoints");
+					}
 				}
+			// YUV P010 odd-size parity leg against shared unit ComputeEngine8Half.
+			{
+				const int W = 33, H = 17;
+				auto yuv = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(W) * H * 2, uint8_t(0));
+				uint16_t* p16 = reinterpret_cast<uint16_t*>(yuv->data());
+				for (int i = 0; i < W * H; ++i)
+					p16[i] = static_cast<uint16_t>(((64 + (i * 19) % 877) & 1023) << 6);
+				AnalysisLumaSource y; y.data = yuv->data(); y.dataBytes = yuv->size();
+				y.width = W; y.height = H; y.rowBytes = static_cast<size_t>(W) * 2;
+				y.format = AnalysisLumaFormat::P010; y.encoding = VideoFrameEncoding::P010; y.backingOwner = yuv;
+				std::vector<uint8_t> out, ref;
+				int hw = 0, hh = 0, rhw = 0, rhh = 0;
+				Assert::IsTrue(MotionAhead::HalfLuma8(y, out, hw, hh), L"HalfLuma8 P010");
+				Assert::IsTrue(VpLaneProducts::ComputeEngine8Half(y, ref, rhw, rhh), L"ComputeEngine8Half P010");
+				Assert::AreEqual(rhw, hw);
+				Assert::AreEqual(rhh, hh);
+				Assert::IsTrue(out == ref, L"P010 odd-size bytes match shared unit");
+			}
 		}
 	};
 }

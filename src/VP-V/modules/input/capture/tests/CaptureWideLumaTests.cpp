@@ -3,7 +3,7 @@
 //
 // S-2a GPU twin parity: GpuRgbUnpack's opt-in wide R12 matcher luma (Q6 fractions on the 10-bit axis, AnalysisAxis10.h
 // au_axis_q6_scale) against the CPU law (Luma12FromRgb12 + AxisQ6 Scale), and the default-off path staying the legacy
-// ten-bit luma (<< 6) with the wide path within one ten-bit code of it. New file: CaptureUnpackHookTests is not edited.
+// ten-bit luma (<< 6) within the exact derived worst-case Q6 rounding envelope (<= 73 Q6 units). New file: CaptureUnpackHookTests is not edited.
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/modules/input/source_analysis/AnalysisAxis10.h>
@@ -56,6 +56,15 @@ namespace VideoProcessorTest
 					const std::vector<uint16_t> on = download(wideLuma);
 					unpack.SetWideLuma(false);   // the default again
 					const int64_t* cy = bt2020 ? rec2020 : bt709;
+					// Exact algebraic worst-case Q6 gap between wide AxisQ6(y12, 4095, Scale) and legacy (y10 << 6):
+					//   - Wide path: y12 rounds (cy.p)/65536 (<= 0.5 12-bit code = <= 8 Q6), AxisQ6 rounds (<= 0.5 Q6) -> <= 8.5 Q6.
+					//   - Legacy path (GpuRgbUnpack): each channel rounds t = (p*1023+2047)/4095 (<= 0.5 10-bit), matrix rounds y10
+					//     (<= 0.5 10-bit); with BT.2020 coeff sum 65548/65536 this is <= 1.0002 ten-bit code = <= 64.01 Q6.
+					//   - Triangle inequality ceiling: ceil(8.5 + 64.01) = 73 Q6 units.
+					static constexpr int kMaxDerivedQ6Gap = 73;
+					auto withinGap = [](uint16_t wide, uint16_t legacy) {
+						return std::abs(static_cast<int>(wide) - static_cast<int>(legacy)) <= kMaxDerivedQ6Gap;
+					};
 					for (size_t i = 0; i < static_cast<size_t>(width) * height; ++i)
 					{
 						// The picture holds the 12-bit value << 4: recover p exactly and run the CPU law.
@@ -66,10 +75,14 @@ namespace VideoProcessorTest
 							Assert::Fail((std::wstring(L"wide luma differs from the CPU axis law at ") + std::to_wstring(i) + L": " +
 								std::to_wstring(on[i]) + L" vs " + std::to_wstring(want)).c_str());
 						Assert::AreEqual(static_cast<uint32_t>(0), static_cast<uint32_t>(off[i] & 63u));   // legacy: whole ten-bit codes
-						const int gap = static_cast<int>(on[i]) - static_cast<int>(off[i]);
-						Assert::IsTrue(gap > -130 && gap < 130);   // wide is the same luma to within two ten-bit codes
+						Assert::IsTrue(withinGap(on[i], off[i]), L"wide luma must stay within derived 73 Q6 rounding bound of legacy");
 						if ((on[i] & 63u) != 0u) sawFraction = true;
 					}
+					// Negative control: corrupting a pixel by kMaxDerivedQ6Gap + 1 Q6 units violates the derived bound.
+					const uint16_t corrupted = (off[0] + static_cast<uint16_t>(kMaxDerivedQ6Gap + 1) <= 65535u)
+						? static_cast<uint16_t>(off[0] + kMaxDerivedQ6Gap + 1)
+						: static_cast<uint16_t>(off[0] - (kMaxDerivedQ6Gap + 1));
+					Assert::IsFalse(withinGap(corrupted, off[0]), L"negative control: perturbation beyond kMaxDerivedQ6Gap must fail");
 					pl_tex_destroy(gpu, &rgb);
 					pl_tex_destroy(gpu, &legacyLuma);
 					pl_tex_destroy(gpu, &wideLuma);

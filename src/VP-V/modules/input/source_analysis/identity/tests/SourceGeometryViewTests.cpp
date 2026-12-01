@@ -37,7 +37,24 @@ namespace Tests
 			static_assert(!std::is_convertible<G::ConfidentGeometry, G::ProvisionalGeometry>::value, "no implicit conversion");
 			static_assert(!std::is_convertible<G::ProvisionalGeometry, G::ConfidentGeometry>::value, "no implicit conversion");
 			static_assert(!std::is_same<G::ConfidentAxis, G::ProvisionalAxis>::value, "different axis types");
-			Assert::IsTrue(true);
+
+			// Runtime defaults: unpopulated ConfidentGeometry and ProvisionalGeometry make no claim and default to 1.0 ratio.
+			const G::ConfidentGeometry defaultConfident;
+			const G::ProvisionalGeometry defaultProvisional;
+			Assert::IsFalse(defaultConfident.fromRecord);
+			Assert::IsFalse(defaultConfident.AnyConfident());
+			Assert::AreEqual(1.0, defaultConfident.axis[0].ratio, 0.0);
+			Assert::AreEqual(1.0, defaultConfident.axis[1].ratio, 0.0);
+			Assert::IsFalse(defaultProvisional.fromRecord);
+			Assert::IsFalse(defaultProvisional.AnyKnown());
+			Assert::AreEqual(1.0, defaultProvisional.axis[0].ratio, 0.0);
+			Assert::AreEqual(1.0, defaultProvisional.axis[1].ratio, 0.0);
+
+			// Negative / populated control: a fresh applied record populates distinct runtime values.
+			const G::Record populated = MakeRecord(5, 10000000, AppliedAxis(1920, 3840, 5), AppliedAxis(1080, 2160, 5));
+			const G::ConfidentGeometry liveConfident = G::Confident(&populated, DeliveredUhd(), 10000000);
+			Assert::IsTrue(liveConfident.fromRecord && liveConfident.AnyConfident());
+			Assert::AreEqual(0.5, liveConfident.axis[0].ratio, 0.0);
 		}
 
 		TEST_METHOD(AFreshRecordGivesTheAppliedValuesToConfidentAndTheMeasuredOnesToProvisional)

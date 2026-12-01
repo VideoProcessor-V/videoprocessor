@@ -11,6 +11,7 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/core/AnalysisLane.h>
+#include <VP-V/core/SkeletonAcquireLane.h>
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/FallbackStatus.h>
 #include <VP-V/modules/input/source_analysis/SourceAheadWalk.h>
@@ -543,8 +544,8 @@ namespace LookAheadWalkTest
 			Assert::IsTrue(host.fallbacks.Engaged("vector producer"));
 			Assert::IsFalse(host.fallbacks.Engaged("motion engine"), L"default status: nothing affected");
 			host.status.state = VectorDemand::MotionEngineState::Off;
-			host.status.reason = VectorDemand::MotionEngineReason::NoStarter;
-			host.status.reasons = 1u << static_cast<int>(VectorDemand::MotionEngineReason::NoStarter);
+			host.status.reason = VectorDemand::MotionEngineReason::Interlaced;
+			host.status.reasons = 1u << static_cast<int>(VectorDemand::MotionEngineReason::Interlaced);
 			host.status.affected = 1u << static_cast<int>(VectorDemand::Consumer::DetailPulse);
 			VectorEngineFallbackSync::Sync(host, host);
 			Assert::IsTrue(host.fallbacks.Engaged("motion engine"), L"W2-C1: the engine state is synced with the group");
@@ -895,6 +896,191 @@ namespace LookAheadWalkTest
 			const auto offAct = MotionAhead::EvaluateP1Gate(&hostTag, 1ull, false, maxPasses, &waitSeq, &waitPasses, &outWaited);
 			Assert::IsTrue(offAct == MotionAhead::P1GateAction::SubmitClean,
 				L"negative control: LaneExpected==false must return SubmitClean immediately");
+		}
+
+		// Bug 4A (A2 hidden U3 copy fix):
+		//  1. When a frame's P1 slot has already been overwritten by a newer ring wrap (w.seq > mine), EvaluateP1Gate
+		//     immediately returns SkipBypass (never wastes deferral passes or submits a stale frame to private U3).
+		//  2. Off-thread SkeletonMemo::Acquire on a pruned SlotState::Live slot (after 2-slot Live pool recycled without
+		//     a CarriedCpu entry) returns FrameReleased (NOT WrongThread!) so Producer skips cleanly with 0 private U3.
+		//  3. End-to-end AnalysisLane::LiveFillOf populates CarriedCpuCache so an off-thread SkeletonMemo::Acquire still
+		//     reads frame 1's live-filled P1 bytes even after frames 2..4 recycle the 2-slot Live pool.
+		TEST_METHOD(Bug4AOverwrittenSlotSkipsAndLiveFillCarriesPastPoolRecycle)
+		{
+			struct LeaseDemand final : public Vpv::Hub::ISkeletonModule, public Vpv::Skeleton::IExternalDemand
+			{
+				const void* host = nullptr;
+				VpSkeleton::LaneLease lease;
+				const char* Name() const override { return "test.bug4a_p1_gate"; }
+				void* Query(const char* id) override
+				{
+					return (id && std::string(id) == Vpv::Skeleton::kExternalDemandQueryId)
+						? static_cast<Vpv::Skeleton::IExternalDemand*>(this) : nullptr;
+				}
+				void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&, const std::vector<VpSkeleton::ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				VpSkeleton::LaneLease LeaseFor(const void* h, VpSkeleton::ProductId id) override
+				{
+					return (h == host && id == VpSkeleton::kP1HalfLuma) ? lease : VpSkeleton::LaneLease();
+				}
+			};
+
+			// Part 1 & 2: small ring (4) + 2-slot live pool to force ring wrap (w.seq > mine) and Live-pool recycle.
+			VpIndicator::Indicator ind(7, 64);
+			VpSkeleton::Graph g;
+			VpSkeleton::Node n;
+			n.id = VpSkeleton::kP1HalfLuma;
+			n.backend = VpSkeleton::Backend::Cpu;
+			n.ring = 4;
+			n.livePool = 2;
+			n.bufferBytes = 16;
+			g.nodes.push_back(n);
+			g.valid = true;
+
+			auto table = std::make_shared<VpSkeleton::SlotTable>(g);
+			auto bufs = std::make_shared<VpSkeleton::CpuBuffers>(n);
+			VpSkeleton::SlotSet* set = table->Find(VpSkeleton::kP1HalfLuma);
+			Assert::IsNotNull(set);
+			set->SeedFrom(1);
+			set->SetLaneGranted(true);
+
+			// Advance slot 1 cleanly (Claim/Publish/Seal/Release seq 1) then overwrite it with seq 5 (ring=4 -> w.seq > mine for seq 1).
+			{
+				VpSkeleton::LaneTicket t1;
+				Assert::IsTrue(set->Claim(1, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &t1) == VpSkeleton::ClaimResult::Claimed);
+				Assert::IsTrue(set->StartWriting(t1));
+				std::memset(bufs->Ring(t1.slot), 0x11, bufs->Bytes());
+				VpSkeleton::Header h1{};
+				h1.seq = 1;
+				set->LaneHeader(t1) = h1;
+				Assert::IsTrue(set->Publish(t1, 0, ~uint64_t(0)) == VpSkeleton::PublishResult::Published);
+				const VpSkeleton::SealResult sr1 = set->Seal(1, [](const VpSkeleton::Header&) { return VpSkeleton::SealReason::Accepted; });
+				Assert::IsTrue(sr1.outcome == VpSkeleton::SealOutcome::Sealed);
+				Assert::IsTrue(set->Release(1, 0));
+			}
+			VpSkeleton::LaneTicket t5;
+			Assert::IsTrue(set->Claim(5, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &t5) == VpSkeleton::ClaimResult::Claimed);
+			Assert::IsTrue(set->StartWriting(t5));
+			std::memset(bufs->Ring(t5.slot), 0x55, bufs->Bytes());
+			VpSkeleton::Header h5{};
+			h5.seq = 5;
+			set->LaneHeader(t5) = h5;
+			Assert::IsTrue(set->Publish(t5, 0, ~uint64_t(0)) == VpSkeleton::PublishResult::Published);
+
+			int hostTag = 0;
+			LeaseDemand* mod = new LeaseDemand();
+			mod->host = &hostTag;
+			mod->lease.hold = table;
+			mod->lease.table = table.get();
+			mod->lease.bytes = bufs.get();
+			mod->lease.generation = 1;
+			mod->lease.indicator = &ind;
+			Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(mod));
+			struct HubResetGuard { ~HubResetGuard() { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); } } hubGuard;
+
+			uint64_t waitSeq = 0;
+			unsigned long long waitPasses = 0, outWaited = 0;
+			const auto actStale = MotionAhead::EvaluateP1Gate(&hostTag, 1ull, false, 12, &waitSeq, &waitPasses, &outWaited);
+			Assert::IsTrue(actStale == MotionAhead::P1GateAction::SkipBypass,
+				L"overwritten ring slot (w.seq > mine) must return SkipBypass immediately");
+			Assert::AreEqual(0ull, outWaited, L"overwritten ring slot must waste 0 deferral passes");
+			const auto actFresh = MotionAhead::EvaluateP1Gate(&hostTag, 5ull, false, 12, &waitSeq, &waitPasses, &outWaited);
+			Assert::IsTrue(actFresh == MotionAhead::P1GateAction::SubmitClean,
+				L"negative control: published slot (seq 5) returns SubmitClean");
+
+			// Part 2: pruned SlotState::Live (live pool recycled, absent from CarriedCpuCache) -> FrameReleased (NOT WrongThread).
+			auto liveSeal = [&](uint64_t seq, uint8_t fillByte) {
+				const VpSkeleton::SealResult sr = set->Seal(seq, [](const VpSkeleton::Header&) { return VpSkeleton::SealReason::Accepted; });
+				Assert::IsTrue(sr.outcome == VpSkeleton::SealOutcome::NeedsLive);
+				const int idx = set->BeginLive(seq);
+				Assert::IsTrue(idx >= 0);
+				std::memset(bufs->Live(size_t(idx)), fillByte, bufs->Bytes());
+				VpSkeleton::Header h{};
+				h.seq = seq;
+				Assert::IsTrue(set->CommitLive(seq, h));
+			};
+			liveSeal(2, 0x22);
+			Assert::IsTrue(set->Release(2, 0), L"release seq 2 so its live pool slot can recycle");
+			liveSeal(3, 0x33);
+			liveSeal(4, 0x44);
+
+			VpSkeleton::AnalysisLane emptyLane(&ind, []() -> uint64_t { return 0; });
+			VpSkeleton::SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());
+			VpSkeleton::LaneLease leaseCopy = mod->lease;
+			VpSkeleton::BindLaneToMemo(emptyLane, memo, VpSkeleton::LaneGpuHandleOf(),
+				[leaseCopy](VpSkeleton::ProductId id) { return id == VpSkeleton::kP1HalfLuma ? leaseCopy : VpSkeleton::LaneLease(); });
+
+			VpSkeleton::AcquireCause offCausePruned = VpSkeleton::AcquireCause::None;
+			bool offOkPruned = true;
+			std::thread workerPruned([&] {
+				auto r = memo.Acquire(VpSkeleton::kP1HalfLuma, 2, VpSkeleton::AcquireForm::Cpu);
+				offOkPruned = r.Ok();
+				offCausePruned = r.cause;
+			});
+			workerPruned.join();
+			Assert::IsFalse(offOkPruned, L"released Live slot without carried copy cannot be served");
+			Assert::IsTrue(offCausePruned == VpSkeleton::AcquireCause::FrameReleased,
+				L"Bug 4A: released/pruned Live slot must map to FrameReleased (never WrongThread -> private U3)");
+			VpSkeleton::UnbindLaneFromMemo(emptyLane, memo);
+
+			// Part 3: real AnalysisLane::LiveFillOf populates CarriedCpuCache so off-thread Acquire hits Present
+			// for frame 1 even after frame 1 retires (SlotState::Released) and frame 2 overwrites Live[0]!
+			VpIndicator::Indicator liveInd(9, 64);
+			std::atomic<uint64_t> clk{ 0 };
+			uint64_t activeSeq = 0;
+			VpSkeleton::AnalysisLane liveLane(&liveInd, [&clk]() { return clk.fetch_add(3) + 3; });
+			liveLane.RegisterCpuLiveCompute(VpSkeleton::kP1HalfLuma,
+				[&activeSeq](const VpSkeleton::Node&, const VpSkeleton::SourceFrameView*,
+				   const std::array<const uint8_t*, VpSkeleton::kMaxInputs>&, uint8_t* dst, size_t bytes) {
+					std::memset(dst, static_cast<int>(0xA0u + activeSeq), bytes);
+					return true;
+				});
+			VpSkeleton::LaneSettings ls;
+			ls.mode = VpSkeleton::LaneSettings::Mode::On;
+			VpSkeleton::GraphSettings gs;
+			gs.dims.width = 64; gs.dims.height = 48;
+			gs.renderAhead = 0; gs.laneLead = 1; gs.queueDepth = 4; gs.lookAheadWalk = 0; gs.ofaPresent = true;
+			VpSkeleton::CardProfile card;
+			card.vramBudgetBytes = 1ull << 30; card.systemRamFreeBytes = 1ull << 30;
+			card.uploadGBps = 10.0; card.computeScale = 1.0; card.ofaPresent = true; card.ofaMsPerPairRef = 2.0;
+			VpSkeleton::TierInput tier;
+			tier.framePeriodMs = 40.0;
+			VpSkeleton::ConsumerDecl c;
+			c.id = 1;
+			c.name = "motion";
+			VpSkeleton::AddConsume(c, VpSkeleton::kP1HalfLuma);
+			liveLane.Configure(ls, VpSkeleton::FirstProducts(), { c }, gs, card, tier, 1, false);
+
+			VpSkeleton::SkeletonMemo liveMemo;
+			liveMemo.SetRenderThread(std::this_thread::get_id());
+			VpSkeleton::BindLaneToMemo(liveLane, liveMemo);
+			activeSeq = 1;
+			liveLane.OnRenderStart(1, 0);
+			liveLane.OnFrameRetired(1, 0);
+			activeSeq = 2;
+			liveLane.OnRenderStart(2, 0);
+			liveLane.OnFrameRetired(2, 0);   // kP1HalfLuma has history=1: retiring seq 2 runs ReleaseThrough(1) -> SlotState::Released
+
+			// Verify frame 1's slot itself is Released (ReadPublishedBytes returns Absent), so only CarriedCpuCache can serve it.
+			const VpSkeleton::LaneLease liveLease = liveLane.Lease(VpSkeleton::kP1HalfLuma);
+			Assert::IsTrue(liveLease.Valid());
+			Assert::IsTrue(liveLease.table->Find(VpSkeleton::kP1HalfLuma)->StateOf(1) == VpSkeleton::SlotState::Released,
+				L"premise: frame 1 slot is Released after OnFrameRetired(2) (kP1HalfLuma history=1)");
+
+			bool offOkCarried = false;
+			uint8_t firstByte = 0;
+			std::thread workerCarried([&] {
+				auto r = liveMemo.Acquire(VpSkeleton::kP1HalfLuma, 1, VpSkeleton::AcquireForm::Cpu);
+				offOkCarried = r.Ok() && r.cpu != nullptr && r.cpuBytes > 0;
+				if (offOkCarried)
+					firstByte = r.cpu[0];
+			});
+			workerCarried.join();
+			Assert::IsTrue(offOkCarried && firstByte == 0xA1,
+				L"Bug 4A: AnalysisLane::LiveFillOf CarriedCpuCache must serve frame 1 (0xA1) off-thread after slot Release & Live[0] reuse");
+			VpSkeleton::UnbindLaneFromMemo(liveLane, liveMemo);
 		}
 	};
 }

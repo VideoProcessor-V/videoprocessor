@@ -6,6 +6,7 @@
 #include "pch.h"
 #include "CameraLinkTestSupport.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/core/FrameAnalysisStore.h>
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLabelProducer.h>
@@ -174,6 +175,7 @@ namespace VideoProcessorTest
 			pl_tex_destroy(gpu, &bwd);
 		}
 
+		// F-31: deterministic drop + non-blocking poll before finish + exact drain + empty follow-up negative control.
 		BEGIN_TEST_METHOD_ATTRIBUTE(FullRingDropsAndPollNeverWaits)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -186,22 +188,24 @@ namespace VideoProcessorTest
 			pl_tex fwd = MakeField(gpu, w, h, KnownTexels(w, h));
 			{
 				CameraLink::FieldReadbackRing ring(gpu, 3, fixture.Log());
-				using clock = std::chrono::steady_clock;
 				for (uint64_t s = 0; s < 3; ++s)
 					Assert::IsTrue(ring.Request(MakeVerified(fwd, nullptr, w, h, s, 1.0f)));
-				const auto t0 = clock::now();
 				Assert::IsFalse(ring.Request(MakeVerified(fwd, nullptr, w, h, 3, 1.0f)), L"a full ring must drop");
-				Assert::IsTrue(clock::now() - t0 < std::chrono::milliseconds(50), L"Request waited");
-				Assert::IsTrue(ring.Stats().dropped == 1);
+				Assert::AreEqual<uint64_t>(1ull, ring.Stats().dropped, L"full ring drop recorded deterministically");
 				std::vector<std::shared_ptr<CameraLink::FieldCopy>> ready;
+				ring.Poll(ready);   // poll BEFORE pl_gpu_finish must never block or corrupt state
+				pl_gpu_finish(gpu);
 				for (int i = 0; i < 2000 && ready.size() < 3; ++i)
 				{
-					const auto p0 = clock::now();
 					ring.Poll(ready);
-					(void)p0;   // Poll is non-blocking by construction (Map DO_NOT_WAIT, which is also the readiness probe: NativeTexReadback::Poll); WARP defers its work to Map, so no timing bound is asserted here
-					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					if (ready.size() < 3)
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
 				}
 				Assert::AreEqual(static_cast<size_t>(3), ready.size());
+				// Negative control: follow-up Poll on drained ring returns empty.
+				std::vector<std::shared_ptr<CameraLink::FieldCopy>> extra;
+				ring.Poll(extra);
+				Assert::AreEqual(static_cast<size_t>(0), extra.size(), L"negative control: drained ring yields 0 extra copies");
 				Assert::IsTrue(ring.Request(MakeVerified(fwd, nullptr, w, h, 4, 1.0f)), L"a drained ring accepts again");
 			}
 			pl_tex_destroy(gpu, &fwd);
@@ -361,11 +365,134 @@ namespace VideoProcessorTest
 		// (populated with full-range raw IEEE-754 binary16 bit patterns: subnormals, +/-0, +/-65504, negatives, fine fractions)
 		// through Create(..., fp16=false) and Create(..., fp16=true), comparing exact byte equality and median/min timing,
 		// plus FieldReadbackRing 0 steady-state allocation verification.
-		BEGIN_TEST_METHOD_ATTRIBUTE(McReadbackFp32VsFp16AbEqualityAndTimingPin)
+		// F-28: Deterministic fp32-vs-fp16 byte-equality & zero-realloc test in GpuWarp; 15-iter timing loop moves to Bench.
+		BEGIN_TEST_METHOD_ATTRIBUTE(McReadbackFp32VsFp16AbEquality)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(McReadbackFp32VsFp16AbEqualityAndTimingPin)
+		TEST_METHOD(McReadbackFp32VsFp16AbEquality)
 		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_fmt fmt16 = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 16,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsNotNull(fmt16, L"no rgba16f format");
+
+			auto makeFullRangeHalfBits = [](size_t count, uint64_t seed) -> std::vector<uint16_t>
+			{
+				const uint16_t edges[] = {
+					0x0000u, 0x8000u, 0x0001u, 0x8001u, 0x03FFu, 0x83FFu, 0x0400u, 0x8400u,
+					0x3C00u, 0xBC00u, 0x3C01u, 0xBC01u, 0x7BFFu, 0xFBFFu
+				};
+				std::vector<uint16_t> out(count);
+				uint64_t st = seed;
+				auto next64 = [&]() -> uint64_t
+				{
+					st += 0x9E3779B97F4A7C15ull;
+					uint64_t z = st;
+					z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+					z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+					return z ^ (z >> 31);
+				};
+				const size_t nEdges = sizeof(edges) / sizeof(edges[0]);
+				for (size_t i = 0; i < count; ++i)
+				{
+					if (i < nEdges) out[i] = edges[i];
+					else
+					{
+						const uint64_t r = next64();
+						out[i] = static_cast<uint16_t>(((r & 1ull) << 15) | (((r >> 1) % 31u) << 10) | ((r >> 16) & 0x03FFu));
+					}
+				}
+				return out;
+			};
+			auto uploadRawHalf = [&](int w, int h, const std::vector<uint16_t>& halfs) -> pl_tex
+			{
+				pl_tex_params params{};
+				params.w = w; params.h = h; params.format = fmt16;
+				params.sampleable = true; params.host_writable = true; params.host_readable = true;
+				pl_tex tex = pl_tex_create(gpu, &params);
+				Assert::IsNotNull(tex, L"cannot create rgba16f texture");
+				pl_tex_transfer_params up{};
+				up.tex = tex; up.ptr = const_cast<uint16_t*>(halfs.data());
+				Assert::IsTrue(pl_tex_upload(gpu, &up), L"rgba16f upload failed");
+				return tex;
+			};
+
+			struct Case { int w; int h; };
+			const Case cases[2] = { { 240, 135 }, { 480, 270 } };
+			for (const Case& cs : cases)
+			{
+				const size_t planeElems = static_cast<size_t>(cs.w) * cs.h * 4;
+				const std::vector<uint16_t> rawA = makeFullRangeHalfBits(planeElems, 0xA11CE001ull + static_cast<uint64_t>(cs.w));
+				const std::vector<uint16_t> rawB = makeFullRangeHalfBits(planeElems, 0xB0B00002ull + static_cast<uint64_t>(cs.h));
+				pl_tex fwd = uploadRawHalf(cs.w, cs.h, rawA);
+				pl_tex bwd = uploadRawHalf(cs.w, cs.h, rawB);
+				auto readOnce = [&](bool fp16, std::vector<float>& outBuf)
+				{
+					CameraLink::NativeCopyReadback rb;
+					Assert::IsTrue(rb.Create(fixture.Log(), gpu, 4, cs.w, cs.h, 2, fp16));
+					Assert::AreEqual(fp16, rb.IsFp16());
+					outBuf.assign(planeElems * 2, 0.0f);
+					Assert::IsTrue(rb.Start(0, fwd, bwd));
+					pl_gpu_finish(gpu);
+					bool ok = false;
+					for (int tries = 0; tries < 2000 && !ok; ++tries) ok = rb.Read(0, outBuf.data());
+					Assert::IsTrue(ok);
+					rb.Release();
+				};
+				std::vector<float> bufFp32, bufFp16;
+				readOnce(false, bufFp32);
+				readOnce(true, bufFp16);
+				Assert::AreEqual(bufFp32.size(), bufFp16.size());
+				Assert::AreEqual(0, std::memcmp(bufFp32.data(), bufFp16.data(), bufFp32.size() * sizeof(float)),
+					L"fp16-staged readback must be byte-equal to fp32-staged readback");
+				{
+					CameraLink::FieldReadbackRing ring(gpu, 4, fixture.Log());
+					std::vector<std::shared_ptr<CameraLink::FieldCopy>> ready;
+					auto runRing = [&](uint64_t seq)
+					{
+						ready.clear();
+						Assert::IsTrue(ring.Request(MakeVerified(fwd, bwd, cs.w, cs.h, seq, 1.0f)));
+						pl_gpu_finish(gpu);
+						for (int tries = 0; tries < 2000 && ready.empty(); ++tries) ring.Poll(ready);
+						Assert::AreEqual<size_t>(1, ready.size());
+					};
+					runRing(1);
+					Assert::IsTrue(ring.NativeIsFp16ForTest());
+					const uint64_t allocsAfterWarmup = ring.ScratchReallocationsForTest();
+					Assert::AreEqual<uint64_t>(1, allocsAfterWarmup);
+					const size_t n = static_cast<size_t>(cs.w) * cs.h;
+					const CameraLink::FieldCopy& c = *ready[0];
+					for (size_t i = 0; i < n; ++i)
+					{
+						uint32_t ax = 0, ay = 0, at = 0, bx = 0, by = 0, bt = 0;
+						uint32_t rx = 0, ry = 0, rt = 0, rbx = 0, rby = 0, rbt = 0;
+						std::memcpy(&ax, &bufFp32[i * 4 + 0], 4); std::memcpy(&rx, &c.fwdX[i], 4);
+						std::memcpy(&ay, &bufFp32[i * 4 + 1], 4); std::memcpy(&ry, &c.fwdY[i], 4);
+						std::memcpy(&at, &bufFp32[i * 4 + 2], 4); std::memcpy(&rt, &c.fwdTrust[i], 4);
+						std::memcpy(&bx, &bufFp32[planeElems + i * 4 + 0], 4); std::memcpy(&rbx, &c.bwdX[i], 4);
+						std::memcpy(&by, &bufFp32[planeElems + i * 4 + 1], 4); std::memcpy(&rby, &c.bwdY[i], 4);
+						std::memcpy(&bt, &bufFp32[planeElems + i * 4 + 2], 4); std::memcpy(&rbt, &c.bwdTrust[i], 4);
+						Assert::AreEqual(ax, rx); Assert::AreEqual(ay, ry); Assert::AreEqual(at, rt);
+						Assert::AreEqual(bx, rbx); Assert::AreEqual(by, rby); Assert::AreEqual(bt, rbt);
+					}
+					runRing(2);
+					Assert::AreEqual(allocsAfterWarmup, ring.ScratchReallocationsForTest(), L"0 steady-state scratch allocs");
+				}
+				pl_tex_destroy(gpu, &fwd);
+				pl_tex_destroy(gpu, &bwd);
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(McReadbackFp32VsFp16TimingBench)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(McReadbackFp32VsFp16TimingBench)
+		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "McReadbackFp32VsFp16TimingBench",
+				HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1 to run readback fp32-vs-fp16 timing benchmark"))
+				return;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();

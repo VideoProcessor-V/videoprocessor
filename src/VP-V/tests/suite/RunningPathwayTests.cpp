@@ -41,24 +41,28 @@ namespace VideoProcessorTest
 		};
 
 		// A fresh working directory in %TEMP% holding VideoProcessor.cfg with `text` (none when null); the previous
-		// working directory is restored and the folder removed afterwards.
+		// working directory is restored and the folder removed afterwards. CC-19: use PID + monotonic atomic counter
+		// (never coarse 15.6 ms GetTickCount64()) so back-to-back scopes cannot collide.
 		struct StartupFolder
 		{
 			std::string previous, folder, file;
 			explicit StartupFolder(const char* text)
 			{
+				static std::atomic<uint64_t> s_seq{ 0 };
 				char current[MAX_PATH]{}, temp[MAX_PATH]{};
 				Assert::IsTrue(GetCurrentDirectoryA(MAX_PATH, current) != 0);
 				Assert::IsTrue(GetTempPathA(MAX_PATH, temp) != 0);
 				previous = current;
 				folder = std::string(temp) + "vp-running-pathway-" + std::to_string(GetCurrentProcessId()) + "-" +
-					std::to_string(GetTickCount64());
+					std::to_string(++s_seq);
 				Assert::IsTrue(CreateDirectoryA(folder.c_str(), nullptr) != 0, L"the start-up folder cannot be made");
 				file = folder + "\\VideoProcessor.cfg";
 				if (text)
 					std::ofstream(file, std::ios::trunc) << text;
 				Assert::IsTrue(SetCurrentDirectoryA(folder.c_str()) != 0);
 			}
+			StartupFolder(const StartupFolder&) = delete;
+			StartupFolder& operator=(const StartupFolder&) = delete;
 			~StartupFolder()
 			{
 				SetCurrentDirectoryA(previous.c_str());

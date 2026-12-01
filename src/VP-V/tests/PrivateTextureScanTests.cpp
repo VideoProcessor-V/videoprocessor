@@ -39,10 +39,45 @@ namespace PrivateTextureScanTestsNs
 		// BasicChromaGpu::Module::m_out: the stage's OUTPUT texture, handed to the caller and kept across frames (not a per-call temporary).
 		{ "src/VP-V/modules/scaling/chroma_upscale/basic/BasicChromaGpu.cpp", "src/VP-V/modules/scaling/chroma_upscale/README.md" },
 		// ScalerPass::Module: the per-slot OUTPUT textures (handed to the caller, kept across frames) and the per-slot two-pass temporary.
-		// EXPIRES when the first B1 caller of ScalerPass lands (102b row SCALERPASS-ARENA: caller-supplied out/temp textures from the arena or product store).
+		// Active 102b row SCALERPASS-ARENA: migrate to caller-supplied arena/product-store textures when ScalerPass arena work lands.
 		{ "src/VP-V/modules/scaling/shared/ScalerPass.cpp", "src/VP-V/modules/scaling/shared/README.md" },
 		// Route4k::Module: per-slot OUTPUT blendTex[slot] handed to the caller across frames (migrates alongside ScalerPass).
 		{ "src/VP-V/modules/scaling/route_4k/Route4k.cpp", "src/VP-V/modules/scaling/route_4k/README.md" },
+	};
+
+	// CC-12: shrink-only allow-list for direct GPU texture allocations (pl_tex_create / pl_tex_recreate / CreateTexture2D)
+	// across ALL remaining src/VP-V/ directories (colour, control, drive, input/capture, input/signal, motion, output,
+	// segments, core, nets). Every entry is verified active by EveryAllowListEntryIsJustified; any new private texture
+	// allocation anywhere under src/VP-V/ fails NoPrivateTexturesOutsideTheAllowList.
+	struct ExtendedAllowed { const char* file; const char* reason; };
+	static const ExtendedAllowed kExtendedAllowList[] = {
+		{ "src/VP-V/modules/colour/appearance/Cam16LutCache.cpp", "persistent CAM16 3D LUT texture cache" },
+		{ "src/VP-V/modules/colour/extended_range/ExtendedRange.cpp", "extended-range carry texture" },
+		{ "src/VP-V/modules/control/skeleton/GpuProductTexBackend.h", "skeleton product store GPU texture backend" },
+		{ "src/VP-V/modules/control/skeleton/PlTexBackend.h", "shared ScratchArena libplacebo texture backend" },
+		{ "src/VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.cpp", "skeleton lane GPU dispatcher textures" },
+		{ "src/VP-V/modules/drive/led_measure/NativeReadback.h", "D3D11 staging readback texture for LED metering" },
+		{ "src/VP-V/modules/input/capture/EarlyUpload.cpp", "D3D11 early capture upload staging texture" },
+		{ "src/VP-V/modules/input/capture/GpuCaptureUnpack.cpp", "capture GPU unpack output planes" },
+		{ "src/VP-V/modules/input/capture/GpuRgbUnpack.cpp", "native RGB GPU unpack output plane" },
+		{ "src/VP-V/modules/input/capture/SourceUnpackGpu.cpp", "source unpack GPU planes" },
+		{ "src/VP-V/modules/input/signal/GpuDolbyVisionTunnelUnpack.cpp", "Dolby Vision tunnel GPU unpack output" },
+		{ "src/VP-V/modules/motion/consumers/FrameInterpolator.cpp", "interpolator warp/blend textures" },
+		{ "src/VP-V/modules/motion/consumers/MotionHostHelpers.cpp", "motion host helper textures" },
+		{ "src/VP-V/modules/motion/consumers/RenderedWarp.cpp", "rendered warp cached frame texture" },
+		{ "src/VP-V/modules/motion/estimation/MotionAheadProducer.cpp", "D3D11 NVOF input luma surface" },
+		{ "src/VP-V/modules/motion/estimation/global_model/CameraModelGpu.cpp", "camera model GPU work textures" },
+		{ "src/VP-V/modules/motion/estimation/global_model/MatcherGlobalD1.h", "matcher global D1 work texture" },
+		{ "src/VP-V/modules/motion/estimation/global_model/PhotometricRefineGpu.cpp", "D3D11 photometric refine staging texture" },
+		{ "src/VP-V/modules/motion/estimation/global_model/link/CameraLabelProducer.cpp", "camera label GPU texture" },
+		{ "src/VP-V/modules/motion/estimation/longpair/LongPairService.cpp", "long-pair D3D11 surface" },
+		{ "src/VP-V/modules/motion/estimation/matcher/DejudderWarp.cpp", "motion warp/flow textures" },
+		{ "src/VP-V/modules/output/calibration_lut/CalibrationLutHost.cpp", "persistent calibration 3D LUT texture" },
+		{ "src/VP-V/modules/output/calibration_lut/CalibrationLutStage.cpp", "persistent calibration LUT stage texture" },
+		{ "src/VP-V/modules/output/dither/DitherNeedGpu.h", "per-block dither-need map texture" },
+		{ "src/VP-V/nets/PlNetRunner.cpp", "neural network layer tensors" },
+		{ "src/VP-V/segments/EntranceSegment.cpp", "entrance processed-frame ring textures" },
+		{ "src/VP-V/segments/OutputSegments.cpp", "output segment work textures" },
 	};
 
 	static const char* const kScanDirs[] = {
@@ -51,9 +86,20 @@ namespace PrivateTextureScanTestsNs
 		"src/VP-V/modules/input/source_analysis",
 	};
 
+	static const char* const kAllVpvScanDirs[] = {
+		"src/VP-V/modules",
+		"src/VP-V/segments",
+		"src/VP-V/core",
+		"src/VP-V/nets",
+	};
+
 	static const char* const kSentence = "migrates in SA6/SA7/SA8/SA12";
 
 	bool IsIdentChar(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
+
+	// Forward declaration of the offset-preserving CodeOnly stripper defined below (blanks comments,
+	// string/raw-string/char literals, and #include headers).
+	std::string CodeOnly(const std::string& text);
 
 	// A call of the bare wrapper name `name(` (Ensure / EnsureFloat), alone or qualified (VpvGpu::Ensure), but not
 	// a longer identifier (EnsureSize, MyEnsure).
@@ -65,13 +111,24 @@ namespace PrivateTextureScanTestsNs
 		return false;
 	}
 
+	// Direct GPU texture creation (libplacebo pl_tex_create / pl_tex_recreate or D3D11 CreateTexture2D) in CodeOnly text.
+	bool CreatesTextureDirectly(const std::string& text)
+	{
+		const std::string code = CodeOnly(text);
+		return code.find("pl_tex_create") != std::string::npos
+			|| code.find("pl_tex_recreate") != std::string::npos
+			|| CallsWrapper(code, "CreateTexture2D");
+	}
+
 	// Pure scanner: does the text create a texture privately (directly or through the Ensure / EnsureFloat wrappers
 	// around pl_tex_recreate that the repair and scaling modules define)?
 	bool CreatesTexturePrivately(const std::string& text)
 	{
-		return text.find("pl_tex_create") != std::string::npos
-			|| text.find("pl_tex_recreate") != std::string::npos
-			|| CallsWrapper(text, "Ensure") || CallsWrapper(text, "EnsureFloat");
+		const std::string code = CodeOnly(text);
+		return code.find("pl_tex_create") != std::string::npos
+			|| code.find("pl_tex_recreate") != std::string::npos
+			|| CallsWrapper(code, "CreateTexture2D")
+			|| CallsWrapper(code, "Ensure") || CallsWrapper(code, "EnsureFloat");
 	}
 
 	std::string RepoRoot()
@@ -426,6 +483,12 @@ namespace PrivateTextureScanTestsNs
 	public:
 		TEST_METHOD(NoPrivateTexturesOutsideTheAllowList)
 		{
+			auto inExtended = [](const std::string& rel) {
+				for (const ExtendedAllowed& e : kExtendedAllowList)
+					if (rel == e.file) return true;
+				return false;
+			};
+			// Strict scan (incl. Ensure / EnsureFloat wrappers) across repair, scaling, input/source_analysis:
 			std::vector<std::string> files;
 			for (const char* dir : kScanDirs) Walk(dir, files);
 			Assert::IsTrue(!files.empty(), L"the scan found no source files: repository root is wrong");
@@ -436,6 +499,18 @@ namespace PrivateTextureScanTestsNs
 				const std::wstring message = Widen(rel)
 					+ L": private texture creation: use the shared scratch arena (src/VP-V/core/ScratchArena.h)"
 					  L" or add the file to the allow-list with a README justification";
+				Assert::Fail(message.c_str());
+			}
+			// CC-12: full src/VP-V/ scan for direct GPU texture allocations (pl_tex_create / pl_tex_recreate / CreateTexture2D).
+			std::vector<std::string> allFiles;
+			for (const char* dir : kAllVpvScanDirs) Walk(dir, allFiles);
+			Assert::IsTrue(allFiles.size() > files.size(), L"full src/VP-V scan must cover directories beyond repair/scaling/source_analysis");
+			for (const std::string& rel : allFiles)
+			{
+				if (!CreatesTextureDirectly(SettingsTestSupport::ReadFile(Native(rel)))) continue;
+				if (InAllowList(rel) || inExtended(rel)) continue;
+				const std::wstring message = Widen(rel)
+					+ L": undocumented direct GPU texture creation outside src/VP-V allow-list (pl_tex_create / pl_tex_recreate / CreateTexture2D)";
 				Assert::Fail(message.c_str());
 			}
 		}
@@ -455,14 +530,29 @@ namespace PrivateTextureScanTestsNs
 				Assert::IsTrue(text.find(kSentence) != std::string::npos,
 					(readme + L": README lacks the sentence \"migrates in SA6/SA7/SA8/SA12\"").c_str());
 			}
+			// CC-12 shrink-only ratchet: every extended allow-list entry must still directly allocate textures.
+			for (const ExtendedAllowed& e : kExtendedAllowList)
+			{
+				const std::wstring file = Widen(e.file);
+				const std::string source = SettingsTestSupport::ReadFile(Native(e.file));
+				Assert::IsTrue(!source.empty(), (file + L": extended allow-listed file is missing").c_str());
+				Assert::IsTrue(CreatesTextureDirectly(source),
+					(file + L": no longer directly allocates GPU textures: remove the stale extended allow-list entry").c_str());
+				Assert::IsTrue(e.reason && e.reason[0] != '\0', (file + L": extended allow-list entry requires a reason").c_str());
+			}
 		}
 
 		TEST_METHOD(ScannerFlagsAnInjectedFile)
 		{
 			Assert::IsTrue(CreatesTexturePrivately("auto t = pl_tex_create(gpu, &params);"));
 			Assert::IsTrue(CreatesTexturePrivately("pl_tex_recreate(gpu, &tex, &params);"));
+			Assert::IsTrue(CreatesTexturePrivately("device->CreateTexture2D(&desc, nullptr, &tex);"));
+			Assert::IsTrue(CreatesTextureDirectly("device->CreateTexture2D(&desc, nullptr, &tex);"));
 			Assert::IsFalse(CreatesTexturePrivately("auto t = arena.Acquire(width, height, format);"));
 			Assert::IsFalse(CreatesTexturePrivately(""));
+			// CC-12 negative controls: comments and string literals must NOT trigger false positives.
+			Assert::IsFalse(CreatesTexturePrivately("// pl_tex_create(gpu, &params); CreateTexture2D(&d, 0, &t);"));
+			Assert::IsFalse(CreatesTexturePrivately("/* pl_tex_recreate(gpu, &t, &p); */ const char* s = \"pl_tex_create\";"));
 			// the wrappers are caught, longer identifiers are not
 			Assert::IsTrue(CreatesTexturePrivately("if (!VpvGpu::Ensure(gpu, m_rows, w, h, fmt)) return;"));
 			Assert::IsTrue(CreatesTexturePrivately("Ensure(gpu, tex, 1, 1, f);"));

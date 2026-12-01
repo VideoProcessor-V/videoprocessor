@@ -46,6 +46,16 @@ namespace
 		text << in.rdbuf();
 		return text.str();
 	}
+
+	// Restores DebugLog's observer hook on scope exit so RingMutex()/Ring() are
+	// never invoked from static destructors during DLL_PROCESS_DETACH.
+	struct LogRingScope
+	{
+		LogRingScope() { CrashState::InstallLogRing(); }
+		~LogRingScope() { DebugLog::SetLogObserver(nullptr); }
+		LogRingScope(const LogRingScope&) = delete;
+		LogRingScope& operator=(const LogRingScope&) = delete;
+	};
 }
 
 namespace VideoProcessorTest
@@ -83,7 +93,7 @@ namespace VideoProcessorTest
 		TEST_METHOD(CleanExitDeletesTheStateAnUncleanOneLeavesIt)
 		{
 			const std::string folder = TempFolder("rolling");
-			CrashState::InstallLogRing();
+			LogRingScope logRing;
 			DebugLog::Log("crash state test marker %d", 42);
 			{
 				CrashState::Recorder recorder;
@@ -211,7 +221,7 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(DebugLogFeedsTheRingThroughTheObserverEvenWithLoggingDisabled)
 		{
-			CrashState::InstallLogRing();
+			LogRingScope logRing;
 			CrashState::InstallLogRing();   // idempotent
 			DebugLog::Log("ringtest observer marker %d", 7);
 			bool found = false;

@@ -6,6 +6,7 @@
 #include <VP-V/modules/motion/estimation/global_model/StaticHypothesis.h>
 #include "SyntheticCameraFields.h"
 #include <VP-V/tests/support/D0Time.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 #include "CppUnitTest.h"
 
 #include <algorithm>
@@ -385,6 +386,187 @@ namespace VideoProcessorTest
 			Fitter fitter;
 			const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
 			Require(r.confidence < 0.5 && r.reason == Reason::Ambiguous, Fmt("two layers 50/50", r));
+		}
+
+		// C4-B2 regression test: single-motion depth parallax whose residuals lie in the outer half-band (0.375 < 0.45 < 0.75 px)
+		// triggers bandCands + bendOnly, which rejects the split (demote = false). Neither the z >= 2.0 refit nor layerChoiceBySize
+		// may fall through and mutate the camera model. Negative control: a genuine 55/45 2-layer bend DOES split cleanly.
+		TEST_METHOD(OneMotionParallaxNeverFallsThroughBendCheck)
+		{
+			// 55/45 and 60/40 single-motion parallax (+0.45 vs -0.45 px around (0, 0), absThr = 0.75 px, half-band = 0.375 px):
+			// 100% of inliers sit in the outer half-band and the two halves differ by 0.90 > 0.75 px, yet the winner departs from
+			// each half by 0.45 < 0.75 px (not a bend -> demote = false). Without `if (demote)` both 55/45 (layerChoiceBySize)
+			// and 60/40 (z >= 2.0 refit) fall through and corrupt inlierShare / params / kVerdictLargerLayer.
+			for (const double leftShare : { 0.55, 0.60 })
+			{
+				Field f(Grid4K());
+				const int splitX = static_cast<int>(leftShare * f.gridW);
+				for (int y = 0; y < f.gridH; ++y)
+					for (int x = 0; x < f.gridW; ++x)
+					{
+						const size_t idx = static_cast<size_t>(y) * f.gridW + x;
+						f.fx[idx] = (x < splitX) ? 0.45f : -0.45f;
+						f.fy[idx] = 0.0f;
+					}
+				Config cfgR5;
+				Config cfgR4;
+				cfgR4.layerChoiceBySize = false;
+				cfgR4.exclusiveLayerSplit = false;
+				Fitter fR5(cfgR5), fR4(cfgR4);
+				const CameraMotion r5 = fR5.Fit(f.Input(1.0 / 30, 5));
+				const CameraMotion r4 = fR4.Fit(f.Input(1.0 / 30, 5));
+				const std::string tag = "parallax leftShare=" + std::to_string(leftShare);
+				Require(r5.valid && r5.reason == Reason::Ok && r5.confidence >= 0.5, Fmt((tag + " r5").c_str(), r5));
+				Require((r5.verdictFlags & kVerdictLargerLayer) == 0, tag + ": one-motion parallax must not set kVerdictLargerLayer");
+				Require(!r5.haveObjectLayer, tag + ": one-motion parallax must not emit objectLayer");
+				Require(r5.signals.inlierShare > 0.99, tag + ": one-motion parallax must keep full inlierShare");
+				Require(SameParams(r5.params, r4.params), tag + ": round-5 output must match round-4 on rejected bend");
+			}
+
+			// Negative control 1: genuine 55/45 2-layer bend (static 45% beside 1.5 + 1.5 px pan) splits and picks the larger layer.
+			{
+				Field f(Grid4K());
+				f.FromModel(PanModel(1.5, 1.5));
+				const int w = static_cast<int>(0.45 * f.gridW);
+				f.AddObject(f.gridW - w, 0, w, f.gridH, 0, 0);
+				f.AddNoise(0.15, 77);
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
+				Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5 && (r.verdictFlags & kVerdictLargerLayer) != 0,
+					Fmt("negative control: 55/45 two-layer bend splits cleanly", r));
+				Require(std::fabs(r.params.h[2] - 1.5) < 0.05 && std::fabs(r.params.h[5] - 1.5) < 0.05,
+					Fmt("negative control: larger layer is the 1.5 px pan", r));
+				Require(r.haveObjectLayer, Fmt("negative control: smaller layer published as objectLayer", r));
+			}
+
+			// Negative control 2 (BLOCKER-2): genuine 70%/30% asymmetric 2-layer bend (1.15 px step across seam so a single
+			// Affine ramp could bridge both layers with < 50% of inliers in the outer half-band). Without a prohibited >= 50%
+			// outer-band gate, bandCands still splits the bend and recovers the 70% (1.5, 1.5) camera pan cleanly.
+			{
+				Field f(Grid4K());
+				f.FromModel(PanModel(1.5, 1.5));
+				const int w = static_cast<int>(0.30 * f.gridW);
+				f.AddObject(f.gridW - w, 0, w, f.gridH, 0.35, 1.5);
+				f.AddNoise(0.08, 79);
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
+				const double errPx = ModelError(r, PanModel(1.5, 1.5), f.picture) * f.Diagonal();
+				Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5,
+					Fmt("negative control: 70/30 asymmetric bend fit usable", r));
+				Require(errPx < 0.15,
+					Fmt("negative control: 70/30 asymmetric bend must recover 70% (1.5, 1.5) pan (not bent Affine)", r) +
+					" errPx=" + std::to_string(errPx));
+				Require(r.signals.inlierShare < 0.85,
+					Fmt("negative control: 70/30 asymmetric bend must reject 30% layer rather than bridging 100%", r));
+			}
+		}
+
+		// C4-H1 regression test: LayerCoherenceZFromGrid counts each undirected 4-neighbour edge incident to L once
+		// against p = (nL - 1) / (2*N - nL - 1). Proves a borderline 50/50 grid sits below 2.0 sigma under the exact
+		// undirected formula while the buggy double-counted formula inflates z by sqrt(2 - q) = sqrt(1.5) past 2.0 sigma,
+		// and verifies end-to-end coherent vs scattered 55/45 split gating.
+		TEST_METHOD(LayerCoherenceZUndirectedEdgesAndCoherentVsScatteredControl)
+		{
+			// Build a 16x16 grid (N = 256, nL = 128, q = 0.5) with mild clustering (180 undirected edges incident to L,
+			// 71 undirected (L,L) edges => exact undirected z = (71 - 180*(127/383)) / sqrt(180*(127/383)*(256/383)) = 1.79 < 2.0,
+			// whereas double-counting (L,L) gives m_bug = 251, k_bug = 142, p_bug = 127/255 => z_bug = 2.15 > 2.0!).
+			// Start with an alternating 2x2-striped checkerboard (exact 128 zeros, 128 ones) and swap deterministic pairs
+			// until we hit an exact borderline grid with 1.65 < z_undirected < 1.95 and z_buggy > 2.0.
+			const int W = 16, H = 16;
+			std::vector<int8_t> grid(static_cast<size_t>(W) * H, 0);
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+					grid[static_cast<size_t>(y) * W + x] = static_cast<int8_t>(((x + y) & 1) ? 1 : 0);
+			// Make top 3 rows + part of row 3 clustered into 2x1 runs while keeping exact nL == 128.
+			auto buggyDoubleCountZ = [&](const std::vector<int8_t>& g, int L) -> double
+			{
+				int N = 0, nL = 0;
+				for (int8_t v : g) if (v >= 0) { ++N; if (v == L) ++nL; }
+				const double p = static_cast<double>(nL - 1) / (N - 1);
+				double m = 0, k = 0;
+				auto pairOf = [&](int8_t a, int8_t b)
+				{
+					if (a < 0 || b < 0) return;
+					if (a == L) { m += 1; if (b == L) k += 1; }
+					if (b == L) { m += 1; if (a == L) k += 1; }
+				};
+				for (int y = 0; y < H; ++y)
+					for (int x = 0; x < W; ++x)
+					{
+						const int8_t a = g[static_cast<size_t>(y) * W + x];
+						if (x + 1 < W) pairOf(a, g[static_cast<size_t>(y) * W + x + 1]);
+						if (y + 1 < H) pairOf(a, g[static_cast<size_t>(y + 1) * W + x]);
+					}
+				const double var = m * p * (1.0 - p);
+				return var > 0 ? (k - m * p) / std::sqrt(var) : 0.0;
+			};
+			// Deterministically build a 16x16 grid with exact nL = 128 whose undirected z lies in (1.70, 1.95):
+			// Place layer 1 in the first `band` rows + checkerboard in the remaining rows (exact 50% ones in every row!).
+			int chosenBand = -1;
+			double zFixed = 0.0, zBuggy = 0.0;
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+					grid[static_cast<size_t>(y) * W + x] = static_cast<int8_t>((x < W / 2) ? 1 : 0);
+			// Shuffle deterministic pairs from the fully-coherent half-frame until undirected z enters (1.70, 1.95).
+			SplitMix64 rng(0xC04E2E17ull);
+			for (int step = 0; step < 600; ++step)
+			{
+				const size_t a = rng.Below(static_cast<uint32_t>(grid.size()));
+				const size_t b = rng.Below(static_cast<uint32_t>(grid.size()));
+				std::swap(grid[a], grid[b]);
+				const double zf = LayerCoherenceZFromGrid(grid.data(), W, H, 1);
+				const double zb = buggyDoubleCountZ(grid, 1);
+				if (zf > 1.70 && zf < 1.95 && zb > 2.05)
+				{
+					chosenBand = step;
+					zFixed = zf;
+					zBuggy = zb;
+					break;
+				}
+			}
+			Assert::IsTrue(chosenBand >= 0, L"found deterministic borderline 16x16 grid");
+			Assert::IsTrue(zFixed < 2.0, L"undirected LayerCoherenceZ stays below 2.0 sigma on borderline grid");
+			Assert::IsTrue(zBuggy > 2.0, L"negative control: buggy double-counted variance inflates the same grid past 2.0 sigma");
+			Assert::IsTrue(zBuggy > zFixed * 1.15, L"double-counted z-score inflation exceeds 1.15x on q=0.5 grid");
+
+			// Coherent half-frame scores >> 2.0 sigma; checkerboard scores << 0.
+			std::vector<int8_t> half(static_cast<size_t>(W) * H, 0), checker(static_cast<size_t>(W) * H, 0);
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+				{
+					half[static_cast<size_t>(y) * W + x] = static_cast<int8_t>(x < W / 2 ? 1 : 0);
+					checker[static_cast<size_t>(y) * W + x] = static_cast<int8_t>((x + y) & 1);
+				}
+			Assert::IsTrue(LayerCoherenceZFromGrid(half.data(), W, H, 1) > 10.0, L"coherent half-frame has high z");
+			Assert::IsTrue(LayerCoherenceZFromGrid(checker.data(), W, H, 1) < -10.0, L"checkerboard has strongly negative z");
+
+			// End-to-end coherent vs scattered 55/45 split negative control.
+			for (const uint64_t seed : { 91ull, 95ull, 99ull })
+			{
+				Field scat(Grid4K());
+				scat.FromModel(PanModel(0.8, 0.8));
+				SplitMix64 srng(seed);
+				for (int y = 0; y + 3 < scat.gridH; y += 4)
+					for (int x = 0; x + 3 < scat.gridW; x += 4)
+						if (srng.Unit() < 0.55)
+							scat.AddObject(x, y, 4, 4, 0, 0);
+				scat.AddNoise(0.15, 92);
+				Fitter fScat;
+				const CameraMotion rScat = fScat.Fit(scat.Input(1.0 / 30, 5));
+				Require((rScat.verdictFlags & kVerdictLargerLayer) == 0 && !(rScat.valid && rScat.confidence >= 0.5),
+					Fmt("scattered 55% static must not become larger-layer camera", rScat));
+
+				Field coh(Grid4K());
+				coh.FromModel(PanModel(0.8, 0.8));
+				const int w = static_cast<int>(0.55 * coh.gridW);
+				coh.AddObject(coh.gridW - w, 0, w, coh.gridH, 0, 0);
+				coh.AddNoise(0.15, 92);
+				Fitter fCoh;
+				const CameraMotion rCoh = fCoh.Fit(coh.Input(1.0 / 30, 5));
+				Require(rCoh.valid && rCoh.reason == Reason::Ok && rCoh.confidence >= 0.5 && (rCoh.verdictFlags & kVerdictLargerLayer) != 0 &&
+					std::fabs(rCoh.params.h[2]) < 0.05 && std::fabs(rCoh.params.h[5]) < 0.05,
+					Fmt("coherent 55% static becomes larger-layer camera", rCoh));
+			}
 		}
 
 		TEST_METHOD(ObjectOverBackgroundSixtyForty)
@@ -1627,109 +1809,202 @@ namespace VideoProcessorTest
 			Require(widened.computed && widened.share == 0.0 && !widened.detected, "the fit's final precision sets the threshold, share=" + std::to_string(widened.share));
 		}
 
-		// MC-CPU-CAMERA (GEM-149 / P2-3; verify-gemini-mc-81ee082cf.md:75-80,95): test-first frozen synthetic corpus
-		// bit-exact decision pin + 4K 8-px timing harness covering GlobalModelFit::FullFinalRefine,
-		// DynamicTexture::DetectDynamicTexture (with 2de379b5b advected residuals & e34f08a3e resolvedPrecPx),
-		// and GlobalModelObjects::ObjectTracker::Update.
-		TEST_METHOD(McCpuCameraSpeedupAndCorpusParity)
+		// F-05: Per-scene physical invariants across pans, zooms, rotation, perspective, multi-object, dynamic texture,
+		// coherent/incoherent movers, near-threshold boundary, and 4K 8-px FullFinalRefine / DynamicTexture / ObjectTracker.
+		// Replaces brittle raw-double FNV-1a pin with derived pose error, verdict, object-count, and negative-control checks.
+		TEST_METHOD(McCpuCameraCorpusPhysicalInvariants)
 		{
-			auto mixHash = [](uint64_t& h, const void* data, size_t n)
-			{
-				const uint8_t* p = static_cast<const uint8_t*>(data);
-				for (size_t i = 0; i < n; ++i)
-				{
-					h ^= static_cast<uint64_t>(p[i]);
-					h *= 1099511628211ull;
-				}
-			};
-			auto hashDouble = [&](uint64_t& h, double v)
-			{
-				uint64_t bits = 0;
-				std::memcpy(&bits, &v, sizeof(bits));
-				mixHash(h, &bits, sizeof(bits));
-			};
-			auto hashRecord = [&](uint64_t& h, const CameraMotion& r)
-			{
-				const uint8_t v = r.valid ? 1 : 0;
-				const uint32_t reason = static_cast<uint32_t>(r.reason);
-				const uint32_t type = static_cast<uint32_t>(r.params.type);
-				mixHash(h, &v, sizeof(v));
-				mixHash(h, &reason, sizeof(reason));
-				mixHash(h, &r.verdictFlags, sizeof(r.verdictFlags));
-				mixHash(h, &type, sizeof(type));
-				for (int q = 0; q < 9; ++q) hashDouble(h, r.params.h[q]);
-				hashDouble(h, r.confidence);
-				mixHash(h, &r.finalRefineCells, sizeof(r.finalRefineCells));
-				hashDouble(h, r.signals.dynShare);
-				hashDouble(h, r.signals.dynTemporal);
-				hashDouble(h, r.signals.dynField);
-				hashDouble(h, r.signals.dynSpatial);
-				const uint32_t nObj = static_cast<uint32_t>(r.objects.size());
-				mixHash(h, &nObj, sizeof(nObj));
-				for (const ObjectModel& o : r.objects)
-				{
-					const uint32_t ot = static_cast<uint32_t>(o.type);
-					mixHash(h, &o.id, sizeof(o.id));
-					mixHash(h, &ot, sizeof(ot));
-					mixHash(h, &o.blocks, sizeof(o.blocks));
-					for (int q = 0; q < 9; ++q) hashDouble(h, o.h[q]);
-					hashDouble(h, o.cx);
-					hashDouble(h, o.cy);
-				}
-			};
-
-			// 1. Frozen synthetic corpus across pans, zooms, rotation, perspective, multi-object, dynamic texture,
-			// advected coherent/incoherent movers (2de379b5b), and near-threshold boundary vectors.
 			Config cfg = DT();
 			cfg.staticCamera = true;
 			cfg.maxObjects = 4;
 
-			std::vector<Field> corpus;
-			{ Field f(Grid4K()); f.FromModel(Pan4K()); f.AddNoise(0.05, 1001); corpus.push_back(f); }
-			{ Field f(Grid4K()); f.FromModel(ZoomModel(1.02)); f.AddNoise(0.05, 1002); corpus.push_back(f); }
-			{ Field f(Grid4K()); f.FromModel(Rot1Deg()); f.AddNoise(0.05, 1003); corpus.push_back(f); }
-			{ Field f(Grid4K()); f.FromModel(Persp4K()); f.AddNoise(0.05, 1004); corpus.push_back(f); }
+			// Rigid synthetic camera motions: pose error <= 0.25 px (2x NVOF 1/8-px grid precision) & usable.
+			const Params rigidTruths[4] = { Pan4K(), ZoomModel(1.02), Rot1Deg(), Persp4K() };
+			for (int i = 0; i < 4; ++i)
 			{
-				Field f(Grid4K()); f.FromModel(Pan4K());
+				Field f(Grid4K());
+				f.FromModel(rigidTruths[i]);
+				f.AddNoise(0.05, 1001 + i);
+				Fitter fitter(cfg);
+				PairInput in = f.Input(kPairSeconds, 50 + i);
+				in.fullFinalRefine = true;
+				const CameraMotion r = fitter.Fit(in);
+				const double errPx = ModelError(r, rigidTruths[i], f.picture) * std::hypot(f.picture.Width(), f.picture.Height());
+				Require(r.valid && ReasonUsable(r.reason) && r.confidence >= 0.5 && r.finalRefineCells > 0,
+					Fmt(("rigid scene " + std::to_string(i)).c_str(), r));
+				Require(errPx <= 0.25, "rigid scene " + std::to_string(i) + " pose error px=" + std::to_string(errPx));
+				Require((r.verdictFlags & kVerdictDynamicTexture) == 0, "rigid scene has no dynamic-texture flag");
+			}
+
+			// Multi-object pan: recovers true camera pan + >= 3 distinct movers.
+			{
+				Field f(Grid4K());
+				f.FromModel(Pan4K());
 				f.AddObject(12, 12, 48, 36, -15.0, 8.0);
 				f.AddObject(140, 20, 44, 34, 18.0, -6.0);
 				f.AddObject(60, 72, 52, 40, -9.0, -14.0);
 				f.AddNoise(0.05, 1005);
-				corpus.push_back(f);
-			}
-			for (uint64_t s = 0; s < 3; ++s)
-				corpus.push_back(AnchoredWater(1100 + s, 3.0));
-			for (int p = 0; p < 3; ++p)
-				corpus.push_back(TexturedMover(p, false));
-			for (int p = 0; p < 3; ++p)
-				corpus.push_back(TexturedMover(p, true));
-			{
-				// Near-threshold boundary vectors stressing DynamicTexture sqrt vs squared comparisons (exact boundary).
-				Field f(Grid4K());
-				const Params m = PanModel(4.0, 3.0);
-				f.FromModel(m);
-				const double prec = 0.25;
-				const double thr = std::max(cfg.dynTextureCfg.absSigmas * prec, cfg.dynTextureCfg.rel * 5.0);
-				for (size_t i = 0; i < f.Count(); ++i)
-				{
-					const double eps = (static_cast<int>(i % 7) - 3) * 1e-6;
-					f.fx[i] = static_cast<float>(4.0 + (thr + eps) * ((i & 1) ? 0.6 : 1.0));
-					f.fy[i] = static_cast<float>(3.0 + (thr + eps) * ((i & 1) ? 0.8 : 0.0));
-				}
-				corpus.push_back(f);
-			}
-
-			Fitter fitter(cfg);
-			uint64_t corpusHash = 14695981039346656037ull;
-			for (size_t i = 0; i < corpus.size(); ++i)
-			{
-				PairInput in = corpus[i].Input(kPairSeconds, 50 + i);
+				Fitter fitter(cfg);
+				PairInput in = f.Input(kPairSeconds, 54);
 				in.fullFinalRefine = true;
 				const CameraMotion r = fitter.Fit(in);
-				hashRecord(corpusHash, r);
+				const double errPx = ModelError(r, Pan4K(), f.picture) * std::hypot(f.picture.Width(), f.picture.Height());
+				Require(r.valid && ReasonUsable(r.reason) && r.confidence >= 0.5 && errPx <= 0.25,
+					Fmt("multi-object pan", r) + " errPx=" + std::to_string(errPx));
+				Require(r.objects.size() >= 3, "expected >= 3 tracked objects");
 			}
 
-			// 2. Direct 4K 8-px (480x270 = 129,600 blocks) timing harness for all three hot CPU kernels.
+			// Anchored water sequence (3 frames): demoted by dynamic-texture detector.
+			{
+				Fitter fitter(cfg);
+				CameraMotion last;
+				for (uint64_t s = 0; s < 3; ++s)
+				{
+					Field f = AnchoredWater(1100 + s, 3.0);
+					PairInput in = f.Input(kPairSeconds, 55 + s);
+					in.fullFinalRefine = true;
+					last = fitter.Fit(in);
+				}
+				Require(last.valid && (!ReasonUsable(last.reason) || last.confidence < 0.5),
+					Fmt("anchored water must not be usable", last));
+			}
+
+			// Textured movers (coherent vs incoherent) + near-threshold boundary:
+			// separate Fitter instances prove coherent movers stay temporally coherent (low dynTemporal, usable pan)
+			// while randomly re-drawn incoherent movers exhibit high temporal incoherence (dynTemporal >= 0.5, dynShare > 0.15).
+			{
+				Fitter coherentFitter(cfg);
+				double coherentLastTemp = 0.0;
+				for (int p = 0; p < 3; ++p)
+				{
+					Field f = TexturedMover(p, false);
+					PairInput in = f.Input(kPairSeconds, 60 + p);
+					in.fullFinalRefine = true;
+					const CameraMotion r = coherentFitter.Fit(in);
+					const double errPx = ModelError(r, Pan4K(), f.picture) * std::hypot(f.picture.Width(), f.picture.Height());
+					Require(r.valid && ReasonUsable(r.reason) && r.confidence >= 0.5 && errPx <= 0.25,
+						Fmt(("coherent mover pair " + std::to_string(p)).c_str(), r) + " errPx=" + std::to_string(errPx));
+					Require((r.verdictFlags & kVerdictDynamicTexture) == 0,
+						"coherent mover must not trigger dynamic-texture veto");
+					if (p >= 1)
+					{
+						Require(std::isfinite(r.signals.dynTemporal) && r.signals.dynTemporal < 0.2,
+							"coherent mover must stay temporally coherent, dynTemporal=" + std::to_string(r.signals.dynTemporal));
+						coherentLastTemp = r.signals.dynTemporal;
+					}
+				}
+
+				Fitter incoherentFitter(cfg);
+				for (int p = 0; p < 3; ++p)
+				{
+					Field f = TexturedMover(p, true);
+					PairInput in = f.Input(kPairSeconds, 70 + p);
+					in.fullFinalRefine = true;
+					const CameraMotion r = incoherentFitter.Fit(in);
+					Require(r.valid && std::isfinite(r.confidence) && std::isfinite(r.signals.dynShare) &&
+						r.signals.dynShare > 0.15,
+						"incoherent mover must show elevated dynShare, got=" + std::to_string(r.signals.dynShare));
+					if (p >= 1)
+					{
+						Require(std::isfinite(r.signals.dynTemporal) && r.signals.dynTemporal >= 0.5 &&
+							r.signals.dynTemporal > coherentLastTemp + 0.3,
+							"incoherent mover must have high dynTemporal vs coherent mover, incoh=" +
+							std::to_string(r.signals.dynTemporal) + " coh=" + std::to_string(coherentLastTemp));
+					}
+				}
+
+				Fitter boundaryFitter(cfg);
+				Field fb(Grid4K());
+				fb.FromModel(PanModel(4.0, 3.0));
+				const double thr = std::max(cfg.dynTextureCfg.absSigmas * 0.25, cfg.dynTextureCfg.rel * 5.0);
+				for (size_t i = 0; i < fb.Count(); ++i)
+				{
+					const double eps = (static_cast<int>(i % 7) - 3) * 1e-6;
+					fb.fx[i] = static_cast<float>(4.0 + (thr + eps) * ((i & 1) ? 0.6 : 1.0));
+					fb.fy[i] = static_cast<float>(3.0 + (thr + eps) * ((i & 1) ? 0.8 : 0.0));
+				}
+				PairInput inB = fb.Input(kPairSeconds, 80);
+				inB.fullFinalRefine = true;
+				const CameraMotion rB = boundaryFitter.Fit(inB);
+				const double errBPx = ModelError(rB, PanModel(4.0, 3.0), fb.picture) * std::hypot(fb.picture.Width(), fb.picture.Height());
+				Require(rB.valid && std::isfinite(rB.confidence) && std::isfinite(rB.signals.dynShare) && errBPx <= 1.0,
+					Fmt("boundary scene well-formed", rB) + " errPx=" + std::to_string(errBPx));
+			}
+
+			// 4K 8-px functional parity: 3-object pan + 15% dynamic texture + zero-noise rigid negative control.
+			GridSpec g4k8;
+			g4k8.w = 480; g4k8.h = 270; g4k8.blockSize = 8;
+			Field fPan(g4k8);
+			fPan.FromModel(Pan4K());
+			fPan.AddObject(20, 20, 96, 72, -14.0, 9.0);
+			fPan.AddObject(280, 30, 88, 68, 17.0, -7.0);
+			fPan.AddObject(120, 140, 100, 76, -8.0, -13.0);
+			fPan.AddNoise(0.05, 2001);
+
+			Config fitCfg;
+			fitCfg.maxObjects = 4;
+			Fitter fit4k(fitCfg);
+			PairInput pin = fPan.Input(kPairSeconds, 1);
+			pin.fullFinalRefine = true;
+			const CameraMotion ref4k = fit4k.Fit(pin);
+			const double err4kPx = ModelError(ref4k, Pan4K(), fPan.picture) * std::hypot(fPan.picture.Width(), fPan.picture.Height());
+			Require(ref4k.valid && ReasonUsable(ref4k.reason) && ref4k.finalRefineCells > 0 && err4kPx <= 0.25,
+				Fmt("4k8 3-object pan", ref4k) + " errPx=" + std::to_string(err4kPx));
+
+			ObjectInput oIn;
+			oIn.fwdX = fPan.fx.data(); oIn.fwdY = fPan.fy.data(); oIn.trust = fPan.trust.data();
+			oIn.label = ref4k.blocks->label.data();
+			oIn.gridW = g4k8.w; oIn.gridH = g4k8.h; oIn.blockSize = g4k8.blockSize;
+			oIn.picture = fPan.picture; oIn.precisionPx = 0.125; oIn.seed = 42;
+			ObjectConfig oCfg; oCfg.maxObjects = 4;
+			ObjectTracker tracker;
+			std::vector<uint8_t> objIds;
+			const std::vector<ObjectModel> oRef = tracker.Update(oIn, oCfg, objIds);
+			Require(oRef.size() >= 3, "4k8 objects found >= 3");
+
+			Field fDynA(g4k8), fDynB(g4k8);
+			fDynA.FromModel(Pan4K()); fDynA.AddNoise(0.05, 2002);
+			fDynB.FromModel(Pan4K()); fDynB.AddNoise(0.05, 2003);
+			{
+				SplitMix64 rng(2004);
+				for (size_t i = 0; i < fDynA.Count(); ++i)
+					if (rng.Unit() < 0.15)
+					{
+						fDynA.fx[i] += static_cast<float>((rng.Unit() - 0.5) * 16.0);
+						fDynA.fy[i] += static_cast<float>((rng.Unit() - 0.5) * 16.0);
+						fDynB.fx[i] += static_cast<float>((rng.Unit() - 0.5) * 16.0);
+						fDynB.fy[i] += static_cast<float>((rng.Unit() - 0.5) * 16.0);
+					}
+			}
+			DynTextureState dtState;
+			const DynTextureConfig dtCfg;
+			DetectDynamicTexture(dtCfg, fDynA.Input(kPairSeconds, 1), Pan4K(), dtState, 0.25);
+			const DynTextureResult dtRef = DetectDynamicTexture(dtCfg, fDynB.Input(kPairSeconds, 2), Pan4K(), dtState, 0.25);
+			Require(dtRef.computed && std::isfinite(dtRef.share) && dtRef.share > 0.05, "4k8 dynamic-texture share elevated");
+
+			// Negative control: zero-noise rigid 4K pan yields zero dynamic texture and zero objects.
+			Field fClean(g4k8);
+			fClean.FromModel(Pan4K());
+			Fitter cleanFit(fitCfg);
+			PairInput cleanIn = fClean.Input(kPairSeconds, 1);
+			cleanIn.fullFinalRefine = true;
+			const CameraMotion cleanRec = cleanFit.Fit(cleanIn);
+			Require(cleanRec.valid && ReasonUsable(cleanRec.reason) && cleanRec.objects.empty(), "negative control: clean pan has no objects");
+			DynTextureState dtCleanState;
+			DetectDynamicTexture(dtCfg, fClean.Input(kPairSeconds, 1), Pan4K(), dtCleanState, 0.25);
+			const DynTextureResult dtClean = DetectDynamicTexture(dtCfg, fClean.Input(kPairSeconds, 2), Pan4K(), dtCleanState, 0.25);
+			Require(dtClean.computed && !dtClean.detected && dtClean.share < 0.01, "negative control: clean pan is not dynamic texture");
+		}
+
+		// F-05: 15-iteration 4K 8-px timing harness moved out of Cpu into dedicated Bench lane.
+		BEGIN_TEST_METHOD_ATTRIBUTE(McCpuCamera4KCostBench)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(McCpuCamera4KCostBench)
+		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "McCpuCamera4KCostBench",
+				HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1 to run 4K CPU camera timing benchmark"))
+				return;
 			GridSpec g4k8;
 			g4k8.w = 480; g4k8.h = 270; g4k8.blockSize = 8;
 			Field fPan(g4k8);
@@ -1745,7 +2020,6 @@ namespace VideoProcessorTest
 			{
 				SplitMix64 rng(2004);
 				for (size_t i = 0; i < fDynA.Count(); ++i)
-				{
 					if (rng.Unit() < 0.15)
 					{
 						fDynA.fx[i] += static_cast<float>((rng.Unit() - 0.5) * 16.0);
@@ -1753,17 +2027,14 @@ namespace VideoProcessorTest
 						fDynB.fx[i] += static_cast<float>((rng.Unit() - 0.5) * 16.0);
 						fDynB.fy[i] += static_cast<float>((rng.Unit() - 0.5) * 16.0);
 					}
-				}
 			}
 
-			// Benchmark FullFinalRefine (via Fitter::Fit at 4K 8-px)
 			Config fitCfg;
 			fitCfg.maxObjects = 4;
 			Fitter benchFit(fitCfg);
 			PairInput pin = fPan.Input(kPairSeconds, 1);
 			pin.fullFinalRefine = true;
-			CameraMotion ref4k = benchFit.Fit(pin);
-			hashRecord(corpusHash, ref4k);
+			const CameraMotion ref4k = benchFit.Fit(pin);
 			const int kIters = 15;
 			std::vector<double> fitUs(kIters), dynUs(kIters), objUs(kIters);
 			for (int it = 0; it < kIters; ++it)
@@ -1776,21 +2047,11 @@ namespace VideoProcessorTest
 				Require(r.valid && r.finalRefineCells > 0, "4k8 fit valid");
 			}
 
-			// Benchmark DetectDynamicTexture at 4K 8-px (two consecutive frames with advected history + explicit resolvedPrecPx)
 			DynTextureState dtState;
 			const DynTextureConfig dtCfg;
 			const PairInput dInA = fDynA.Input(kPairSeconds, 1);
 			const PairInput dInB = fDynB.Input(kPairSeconds, 2);
 			DetectDynamicTexture(dtCfg, dInA, Pan4K(), dtState, 0.25);
-			const DynTextureResult dtRef = DetectDynamicTexture(dtCfg, dInB, Pan4K(), dtState, 0.25);
-			{
-				const uint8_t dc = dtRef.computed ? 1 : 0, dd = dtRef.detected ? 1 : 0;
-				mixHash(corpusHash, &dc, 1); mixHash(corpusHash, &dd, 1);
-				hashDouble(corpusHash, dtRef.share);
-				hashDouble(corpusHash, dtRef.temporal);
-				hashDouble(corpusHash, dtRef.field);
-				hashDouble(corpusHash, dtRef.spatial);
-			}
 			for (int it = 0; it < kIters; ++it)
 			{
 				const auto t0 = std::chrono::steady_clock::now();
@@ -1799,7 +2060,6 @@ namespace VideoProcessorTest
 				Require(r.computed, "4k8 dyn computed");
 			}
 
-			// Benchmark ObjectTracker::Update at 4K 8-px (3 objects, multiple compaction iterations)
 			ObjectInput oIn;
 			oIn.fwdX = fPan.fx.data(); oIn.fwdY = fPan.fy.data(); oIn.trust = fPan.trust.data();
 			oIn.label = ref4k.blocks->label.data();
@@ -1824,15 +2084,11 @@ namespace VideoProcessorTest
 			std::sort(objUs.begin(), objUs.end());
 			char report[512];
 			std::snprintf(report, sizeof(report),
-				"MC-CPU-CAMERA 4K-8px timing (p50/p95 us): Fit+FullFinalRefine %.1f/%.1f, DynamicTexture %.1f/%.1f, ObjectTracker %.1f/%.1f | corpusHash=0x%016llx\n",
+				"MC-CPU-CAMERA 4K-8px timing (p50/p95 us): Fit+FullFinalRefine %.1f/%.1f, DynamicTexture %.1f/%.1f, ObjectTracker %.1f/%.1f\n",
 				fitUs[kIters / 2], fitUs[(kIters * 95) / 100],
 				dynUs[kIters / 2], dynUs[(kIters * 95) / 100],
-				objUs[kIters / 2], objUs[(kIters * 95) / 100],
-				static_cast<unsigned long long>(corpusHash));
+				objUs[kIters / 2], objUs[(kIters * 95) / 100]);
 			Logger::WriteMessage(report);
-			// Baseline corpus digest derived from untouched 69c96794a BEFORE MC-CPU-CAMERA production changes.
-			const uint64_t kExpectedCorpusHash = 0x683d01c44f33adb6ull;
-			Assert::AreEqual(kExpectedCorpusHash, corpusHash, L"MC-CPU-CAMERA frozen corpus decision/record bit-equality regression");
 		}
 	};
 
@@ -2026,7 +2282,8 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0.5, r.signals.temporal, 0.0, L"demoted pair must not feed m_temporal (expected exact neutral 0.5)");
 		}
 
-		TEST_METHOD(EvaluatorUnitBehaviourAndCost)
+		// F-27: deterministic unit checks stay in Cpu; 200+200 iter wall-clock loops move to Bench.
+		TEST_METHOD(EvaluatorUnitBehaviour)
 		{
 			Field f(Grid4K());
 			f.AddObject(30, 17, 180, 101, 5, 2);
@@ -2041,13 +2298,32 @@ namespace VideoProcessorTest
 			Require(!EvaluateStaticCamera(cfg, in, nothing).computed, "no model, no verdict");
 			StaticCameraConfig few = cfg; few.minRingBlocks = 1000000;
 			Require(!EvaluateStaticCamera(few, in, obj).computed, "too few ring blocks, no verdict");
+			GridSpec g1080; g1080.w = 120; g1080.h = 68; g1080.blockSize = 16;
+			Field f2(g1080);
+			f2.AddObject(15, 9, 90, 50, 5, 2);
+			const StaticCameraResult w1080 = EvaluateStaticCamera(cfg, f2.Input(kPairSeconds, 5), obj);
+			Require(w1080.computed && w1080.detected && w1080.staticShare > 0.99, "1080p grid static ring detected");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(EvaluatorCostBench)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EvaluatorCostBench)
+		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "EvaluatorCostBench",
+				HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1 to run EvaluateStaticCamera timing benchmark"))
+				return;
+			Field f(Grid4K());
+			f.AddObject(30, 17, 180, 101, 5, 2);
+			const PairInput in = f.Input(kPairSeconds, 5);
+			const Params obj = PanModel(5, 2);
+			const StaticCameraConfig cfg;
 			const auto t0 = std::chrono::steady_clock::now();
 			int hits = 0;
 			for (int i = 0; i < 200; ++i) hits += EvaluateStaticCamera(cfg, in, obj).detected ? 1 : 0;
 			const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 200;
 			Logger::WriteMessage(("EvaluateStaticCamera on the 240 x 135 grid: " + std::to_string(us) + " us per call (hits " + std::to_string(hits) + ")").c_str());
 			Require(hits == 200 && us < 40000.0, "cost bound (loose; indicative only): " + std::to_string(us) + " us");
-			// The same at the 1080p grid of the real-clip evaluation (120 x 68 blocks).
 			GridSpec g1080; g1080.w = 120; g1080.h = 68; g1080.blockSize = 16;
 			Field f2(g1080);
 			f2.AddObject(15, 9, 90, 50, 5, 2);

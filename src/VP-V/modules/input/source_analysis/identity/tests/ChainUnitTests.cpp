@@ -20,6 +20,7 @@
 #include <VP-V/modules/input/source_analysis/identity/chain/LineSampler.h>
 #include <VP-V/modules/input/source_analysis/identity/chain/PolyphaseProposer.h>
 #include <VP-V/modules/input/source_analysis/identity/chain/PowerProbe.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include <chrono>
 #include <cstdint>
@@ -1978,10 +1979,18 @@ namespace Tests
 	TEST_CLASS(ChainTimingTests)
 	{
 	public:
-		// Logs milliseconds for ONE evaluation (both axes) at 3840x2160 with 1 and with 3 candidates per axis, cold and
-		// warm operator cache; no timing assertion (the budget is measured at C2). The scene is small (5 octaves).
+		// IN-19: opt-in Bench-only UHD evaluation cost measurement (1 and 3 candidates per axis, cold and warm).
+		BEGIN_TEST_METHOD_ATTRIBUTE(LogsTheCostOfOneEvaluationAtUltraHd)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(LogsTheCostOfOneEvaluationAtUltraHd)
 		{
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Bench,
+				"LogsTheCostOfOneEvaluationAtUltraHd",
+				HardwarePrerequisites::BenchOptedIn(),
+				"set VP_TEST_BENCH=1 to run the UHD chain evaluation benchmark"))
+				return;
 			using namespace ChainSynth;
 			using Clock = std::chrono::steady_clock;
 			Image latent = Scene(1080, 1920, kHf, 1101u, kGrain, 5);
@@ -2051,13 +2060,18 @@ namespace Tests
 			}
 		}
 
-		// SID-OPT: the cost of a real acquiring evaluation. 8 candidates per axis (the proposer's cap; real reels average 7.8), both axes of a
-		// 3840x2160 picture plus the power probe, 20 evaluations of the same lines, timed with the governor's own clock (the verifier hook =
-		// the steady clock the estimator's governor reads; "wall" is the same span measured around the whole evaluation, as the evaluation
-		// harness's lastEvalMs does). Cold = fresh verifiers for every evaluation (every operator built); warm = the verifiers of the first
-		// evaluation kept (the first of the 20 is cold). No timing assertion: the numbers go to the log for the measurement script.
+		// IN-19 / SID-OPT: opt-in Bench-only 20-evaluation UHD multi-candidate cost measurement.
+		BEGIN_TEST_METHOD_ATTRIBUTE(LogsMedianAndP95OfTwentyMultiCandidateEvaluationsAtUltraHd)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(LogsMedianAndP95OfTwentyMultiCandidateEvaluationsAtUltraHd)
 		{
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Bench,
+				"LogsMedianAndP95OfTwentyMultiCandidateEvaluationsAtUltraHd",
+				HardwarePrerequisites::BenchOptedIn(),
+				"set VP_TEST_BENCH=1 to run the 20-eval UHD chain benchmark"))
+				return;
 			using namespace ChainSynth;
 			using Clock = std::chrono::steady_clock;
 			Image latent = Scene(1080, 1920, kHf, 1101u, kGrain, 5);
@@ -2268,8 +2282,7 @@ namespace Tests
 				if (est.Wants())
 				{
 					const Image& lines = black ? blk : (native ? nat : up);
-					// WAIVER-SID-E2-01 (coordinator, fixture only): a cut at every 6th evaluation (about 6 s shots at the 1 s acquiring cadence). It was every
-					// 2nd (about 2 s shots), which the E2 minimum shot dwell (3 s) correctly treats as rapid cuts that add no evidence; no assertion changed.
+					// SID-E2 fixture: cut every 6th evaluation (~6 s shots at 1 s cadence) so the E2 3 s minimum shot dwell accepts evidence.
 					Assert::IsTrue(SubmitEvaluation(est, lines, seq, t, r.evaluations % 6 == 0), L"fixture: the lines were captured");
 					++r.evaluations;
 					if (native) ++r.nativeEvaluations;

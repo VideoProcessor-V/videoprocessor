@@ -208,6 +208,16 @@ namespace Tests
 							const SourceResolutionMonitor::Snapshot s = on.monitor.Read();
 							SourceIdentity::Record rec;
 							const bool have = on.monitor.SourceIdRecord(rec);
+							Assert::IsTrue(std::isfinite(s.frameQuality) && std::isfinite(s.frameNoise) &&
+								std::isfinite(s.bitrateQuality) && std::isfinite(s.declaredRatio) && std::isfinite(s.confidence),
+								L"IN-16: streaming eval monitor snapshot metrics must stay finite");
+							if (have)
+							{
+								Assert::IsTrue(std::isfinite(rec.ratioH) && rec.ratioH > 0.0f && rec.ratioH <= 1.0f + 1e-6f,
+									L"IN-16: consensus ratioH must stay finite in (0, 1]");
+								Assert::IsTrue(std::isfinite(rec.ratioV) && rec.ratioV > 0.0f && rec.ratioV <= 1.0f + 1e-6f,
+									L"IN-16: consensus ratioV must stay finite in (0, 1]");
+							}
 							frames << reel.id << ',' << t << ',' << s.frameQuality << ',' << s.frameNoise << ',' << s.bitrateQuality << ','
 								<< (have ? rec.tier : -2) << ',' << (have ? rec.level : -1.0f) << ',' << (have ? rec.ratioH : -1.0f) << ','
 								<< (have ? rec.ratioV : -1.0f) << ',' << (have ? rec.consensusGen : 0ull) << ','
@@ -229,6 +239,10 @@ namespace Tests
 							std::string why;
 							double nx = 1.0, ny = 1.0;
 							l.monitor.AutoFactors(reel.width, reel.height, 0.8, why, nx, ny, t, seq);
+							Assert::IsTrue(std::isfinite(nx) && nx > 0.0 && nx <= 1.0 + 1e-9, L"IN-16: AutoFactors fx must stay finite in (0, 1]");
+							Assert::IsTrue(std::isfinite(ny) && ny > 0.0 && ny <= 1.0 + 1e-9, L"IN-16: AutoFactors fy must stay finite in (0, 1]");
+							if (reel.id.find("native") != std::string::npos)
+								Assert::IsTrue(nx >= 1.0 - 1e-9 && ny >= 1.0 - 1e-9, L"IN-16: native ABR rung must produce zero false upscale latches");
 							if (std::fabs(nx - l.fx) > 1e-9 || std::fabs(ny - l.fy) > 1e-9)
 							{
 								engages << reel.id << ',' << (i == 0 ? "off" : "on") << ',' << t << ',' << l.fy << ',' << ny << ",\"" << why << "\"\n";

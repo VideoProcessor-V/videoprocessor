@@ -446,6 +446,53 @@ namespace AnalysisWideningConsumerTestsNs
 			Assert::AreEqual(a.bandEdgesRobust, b.bandEdgesRobust);
 			Assert::AreEqual(a.gradient * 4.0, b.gradient, 1e-9);
 			Assert::AreEqual(a.blockiness, b.blockiness, 1e-9);
+
+			// IN-11: GridBlockiness requires n1 >= 64 (n = 128) so P = 8.0 executes and exercises the
+			// 12-bit floorCodes = axisScale / 4.0 scaling law on blockinessRobust and blockPeriod.
+			static constexpr int kGridN = 128;
+			auto codedGrid = [](int bits) {
+				const int scale = bits == 12 ? 4 : 1;
+				const float maxCode = bits == 12 ? 4095.0f : 1023.0f;
+				std::vector<float> tile(static_cast<size_t>(kGridN) * kGridN, 0.0f);
+				for (int y = 0; y < kGridN; ++y)
+					for (int x = 0; x < kGridN; ++x)
+					{
+						const int block = (((x / 8) ^ (y / 8)) & 1) ? 16 : 0;
+						const int code = (240 + block) * scale;
+						tile[static_cast<size_t>(y) * kGridN + x] = static_cast<float>(code) / maxCode;
+					}
+				return tile;
+			};
+			const std::vector<float> g10 = codedGrid(10), g12 = codedGrid(12);
+			const VpUnit::CodingEvidence::TileMeasure ga = VpUnit::CodingEvidence::MeasureTile(g10.data(), kGridN, kGridN, 1023);
+			const VpUnit::CodingEvidence::TileMeasure gb = VpUnit::CodingEvidence::MeasureTile(g12.data(), kGridN, kGridN, 4095);
+			Assert::IsTrue(ga.blockinessRobust > 1.5, L"8x8 coded grid at n=128 must exceed blockinessRobust > 1.5");
+			Assert::AreEqual(8.0, ga.blockPeriod, 1e-9, L"8x8 coded grid must report period 8.0");
+			Assert::AreEqual(ga.blockPeriod, gb.blockPeriod, 1e-9, L"10-bit and 12-bit grid blockPeriod must match");
+			Assert::AreEqual(ga.blockinessRobust, gb.blockinessRobust, 1e-9, L"10-bit and 12-bit blockinessRobust must match");
+
+			// Negative control 1: smooth unblocked ramp at n=128 stays at blockinessRobust == 1.0 in both bit depths.
+			for (int bits : { 10, 12 })
+			{
+				const int maxCode = bits == 12 ? 4095 : 1023;
+				const int scale = bits == 12 ? 4 : 1;
+				std::vector<float> ramp(static_cast<size_t>(kGridN) * kGridN, 0.0f);
+				for (int y = 0; y < kGridN; ++y)
+					for (int x = 0; x < kGridN; ++x)
+						ramp[static_cast<size_t>(y) * kGridN + x] = static_cast<float>((128 + x) * scale) / static_cast<float>(maxCode);
+				const VpUnit::CodingEvidence::TileMeasure rm = VpUnit::CodingEvidence::MeasureTile(ramp.data(), kGridN, kGridN, maxCode);
+				Assert::AreEqual(1.0, rm.blockinessRobust, 1e-9, L"negative control: smooth ramp must report blockinessRobust == 1.0");
+			}
+
+			// Negative control 2: scaling g12 codes by 4x without scaling floorCodes (passing maxCode=1023 on 4x-scaled values
+			// vs true maxCode=4095) must diverge on blockinessRobust, proving 12-bit floor scaling is active.
+			std::vector<float> g12UnscaledFloor(static_cast<size_t>(kGridN) * kGridN, 0.0f);
+			for (size_t i = 0; i < g12.size(); ++i)
+				g12UnscaledFloor[i] = g12[i] * (4095.0f / 1023.0f);
+			const VpUnit::CodingEvidence::TileMeasure wrongFloor =
+				VpUnit::CodingEvidence::MeasureTile(g12UnscaledFloor.data(), kGridN, kGridN, 1023);
+			Assert::IsTrue(std::fabs(wrongFloor.blockinessRobust - gb.blockinessRobust) > 1.0,
+				L"negative control: unscaled quarter-code floor on 12-bit grid must diverge from scaled 12-bit blockinessRobust");
 		}
 	};
 

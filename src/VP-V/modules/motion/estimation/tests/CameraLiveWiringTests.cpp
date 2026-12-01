@@ -321,22 +321,33 @@ namespace VideoProcessorTest
 			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Lines), "off in deterministic mode"), L"shown");
 		}
 
-		// GUIDANCE LOCK (owner, reset 1): a guidance switch set with the camera live leaves guidance off, registers no hook and says so.
+		// F-03: Default production guidance is unlocked (negative control); explicit SetGuidanceLockForTesting(true)
+		// locks guidance, suppresses adapter/hook registration, and reports CameraExtension::kGuidanceLockedText.
 		TEST_METHOD(GuidanceIsLockedThisResetASetSwitchRegistersNoHookAndIsShown)
 		{
+			// Negative control (production default): guidance is unlocked without SetGuidanceLockForTesting(true).
+			{
+				Rig unlocked(std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\ncamera_meas_model_global=on\n");
+				Assert::IsFalse(unlocked.ext.GuidanceLocked(), L"production default guidance must be unlocked");
+				unlocked.Start(6);
+				Assert::IsNotNull(unlocked.ext.AdapterOf(unlocked.Host()), L"unlocked default attaches guidance adapter");
+				Assert::IsTrue(unlocked.engine.hook != nullptr, L"unlocked default registers pre-estimate hook");
+			}
 			Rig rig(std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\ncamera_meas_model_global=on\n");
-			rig.ext.SetGuidanceLockForTesting(true);   // the shipped default (the rig unlocks for the wiring tests)
+			rig.ext.SetGuidanceLockForTesting(true);
 			Assert::IsTrue(rig.ext.GuidanceLocked());
 			rig.Start(6);
 			Assert::IsTrue(rig.ext.FitWanted(rig.Host()), L"the fit itself still runs");
 			Assert::IsNull(rig.ext.AdapterOf(rig.Host()), L"no guidance adapter");
 			Assert::IsTrue(rig.engine.hook == nullptr, L"no pre-estimate hook registered");
+			const std::string wantText(Vpv::Camera::CameraExtension::kGuidanceLockedText);
+			const std::string wantFallback = "camera_guidance: " + wantText;
 			bool line = false, entry = false;
 			for (const std::string& l : rig.Lines(RE::StatusKind::Lines))
-				line = line || l.find("camera guidance locked: the d=0 rule is built") != std::string::npos;
+				line = line || l.find(wantText) != std::string::npos;
 			for (const std::string& l : rig.Lines(RE::StatusKind::Fallbacks))
-				entry = entry || l.find("camera_guidance: camera guidance locked: the d=0 rule is built") != std::string::npos;
-			Assert::IsTrue(line && entry, L"shown in Ctrl+I / Config status and Fallbacks");
+				entry = entry || l.find(wantFallback) != std::string::npos;
+			Assert::IsTrue(line && entry, L"shown in Ctrl+I / Config status and Fallbacks with kGuidanceLockedText");
 		}
 
 		TEST_METHOD(LinkOnModelOnWithGlobalAttachesTheAdapterAndRegistersTheHook)

@@ -123,21 +123,32 @@ namespace VideoProcessorTest
 			{
 				CameraLink::GuidanceCountsRing ring(gpu, 3, fixture.Log());
 				Assert::IsTrue(ring.Request(41, tex));
-				pl_gpu_finish(gpu);   // test only: make sure the data is complete before judging the values
+				// F-19: Poll BEFORE pl_gpu_finish to verify real non-blocking behavior on in-flight work.
 				std::vector<CameraLink::IGuidanceCountsSource::Done> done;
-				for (int i = 0; i < 2000 && done.empty(); ++i)
+				ring.Poll(done);
+				if (!done.empty())
 				{
-					const auto t0 = std::chrono::steady_clock::now();
-					ring.Poll(done);
-					const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-					(void)ms;   // see FieldReadbackRingWarpTests: WARP defers work to Map
-					if (done.empty())
-						std::this_thread::sleep_for(std::chrono::milliseconds(2));
+					Assert::AreEqual(size_t(1), done.size());
+					Assert::AreEqual(uint64_t(41), done[0].pairSeq);
+				}
+				else
+				{
+					pl_gpu_finish(gpu);
+					for (int i = 0; i < 2000 && done.empty(); ++i)
+					{
+						ring.Poll(done);
+						if (done.empty())
+							std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					}
 				}
 				Assert::AreEqual(size_t(1), done.size());
 				Assert::AreEqual(uint64_t(41), done[0].pairSeq);
 				for (int i = 0; i < 4; ++i)
 					Assert::IsTrue(done[0].v[i] == want[i]);
+				// Negative control: a second Poll with no new submission yields no duplicate delivery.
+				std::vector<CameraLink::IGuidanceCountsSource::Done> again;
+				ring.Poll(again);
+				Assert::AreEqual(size_t(0), again.size(), L"negative control: second Poll with no new Request returns empty");
 				// Teardown with a copy in flight.
 				Assert::IsTrue(ring.Request(42, tex));
 			}

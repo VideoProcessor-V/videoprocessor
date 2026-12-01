@@ -326,9 +326,12 @@ namespace VideoProcessorTest
 						Assert::IsTrue(warp.Estimate(planes[static_cast<size_t>(f)].planes, planes[static_cast<size_t>(f + 1)].planes),
 							std::wstring(warp.LastError().begin(), warp.LastError().end()).c_str());
 					}
-					if (mode == 1 && !HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "RolloffFollowsTheTruePanSpeedAt4K",
-							warp.GlobalFromEngine(), "the pair's D3D11 textures cannot be made on this device"))
-					{ engineSeen = false; continue; }
+					// F-16: synthetic ahead flow must drive engine global on WARP (no silent skip-pass);
+					// negative control: mode == 0 (opticalFlowGlobal == false) uses search D1 (!GlobalFromEngine).
+					if (mode == 1)
+						Assert::IsTrue(warp.GlobalFromEngine(), L"WARP synthetic ahead flow must drive engine global");
+					else
+						Assert::IsFalse(warp.GlobalFromEngine(), L"negative control: opticalFlowGlobal=false uses search D1");
 					pl_tex trust = warp.FrameTrust();
 					std::vector<uint8_t> raw(trust->params.format->texel_size);
 					pl_tex_transfer_params d{}; d.tex = trust; d.ptr = raw.data();

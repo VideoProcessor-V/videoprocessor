@@ -555,6 +555,15 @@ namespace Tests
 						std::string why;
 						double nx = 1.0, ny = 1.0;
 						l.monitor.AutoFactors(W, H, 0.8, why, nx, ny, t, seq);
+						Assert::IsTrue(std::isfinite(nx) && nx > 0.0 && nx <= 1.0 + 1e-9, L"IN-15: AutoFactors fx must be finite in (0, 1]");
+						Assert::IsTrue(std::isfinite(ny) && ny > 0.0 && ny <= 1.0 + 1e-9, L"IN-15: AutoFactors fy must be finite in (0, 1]");
+						const bool isNativeOnlyReel = !reel.segs.empty() && std::all_of(reel.segs.begin(), reel.segs.end(),
+							[](const SegInfo& s) { return s.regime == "native" || s.regime == "native_4k" || s.regime == "native_1080"; });
+						if (isNativeOnlyReel)
+						{
+							Assert::IsTrue(nx >= 1.0 - 1e-9 && ny >= 1.0 - 1e-9,
+								L"IN-15: native-only identity reel must produce zero false upscale latches");
+						}
 						if (std::fabs(nx - l.fx) > 1e-9 || std::fabs(ny - l.fy) > 1e-9)
 						{
 							events << reel.id << ',' << l.name << ',' << t << ",," << g << ',' << seg << ",engage," << l.fy << ',' << ny << ',' << CsvText(why) << '\n';
