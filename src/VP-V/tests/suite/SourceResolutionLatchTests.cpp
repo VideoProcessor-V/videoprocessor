@@ -1969,6 +1969,9 @@ namespace VideoProcessorTest
 		}
 
 		// Single-frame readings behind the findings of the scenarios above (logged, no time).
+		BEGIN_TEST_METHOD_ATTRIBUTE(LatchDiagnostics)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(LatchDiagnostics)
 		{
 			using namespace SrcLatch;
@@ -2018,9 +2021,12 @@ namespace VideoProcessorTest
 			// 4. Kernel fits on a 1080 Catmull-Rom upscale coded q3 (not identified in the scenario).
 			const int cat = AddUpscale(st, c.yacht, 80, 0.5, kCatmull, 3.0);
 			const int cat0 = AddUpscale(st, c.yacht, 80, 0.5, kCatmull, 0.0);
-			int cat0Accepted = 0, cat0Tied = 0, cat0Tiles = 0;   // W6 fix B2 (waiver-full part 00 item 1, ce118a926)
+			int cat0Accepted = 0, cat0Tied = 0, cat0Tiles = 0, cat0WrongKernelRejected = 0;   // W6 fix B2 / SHOULD-4
 			const int catmullRom = KernelInverse::Find("bicubic C0.5 (Catmull-Rom)");
+			const int bilinear = KernelInverse::Find("bilinear");
+			const double floor10 = KernelInverse::FloorCodes(10, 10);
 			Assert::IsTrue(catmullRom >= 0, L"the Catmull-Rom candidate exists");
+			Assert::IsTrue(bilinear >= 0, L"the bilinear wrong-kernel negative-control candidate exists");
 			for (const int id : { cat, cat0 })
 			{
 				int base = 0;
@@ -2036,37 +2042,43 @@ namespace VideoProcessorTest
 					for (double r : fit.residuals) { char b[16]; snprintf(b, sizeof(b), " %.3f", r); res += b; }
 					snprintf(line, sizeof(line), "DIAG kernel fit %s tile %zu: best %s %.3f, second %.3f, accept %d (floor %.3f); residuals%s\n",
 						st.contents[static_cast<size_t>(id)].name.c_str(), p, fit.best >= 0 ? KernelInverse::Candidates()[static_cast<size_t>(fit.best)].name.c_str() : "none",
-						fit.bestResidual, fit.secondResidual, KernelInverse::Accept(fit, KernelInverse::FloorCodes(10, 10)) ? 1 : 0, KernelInverse::FloorCodes(10, 10), res.c_str());
+						fit.bestResidual, fit.secondResidual, KernelInverse::Accept(fit, floor10) ? 1 : 0, floor10, res.c_str());
 					Logger::WriteMessage(line);
 					Assert::IsTrue(fit.residuals.size() == KernelInverse::Candidates().size(), L"a kernel fit reports one residual per candidate");
 					// Restored (72e5ff074, dropped by ce118a926): best <= runner-up holds on every fit, ties included.
 					Assert::IsTrue(fit.best >= 0 && fit.bestResidual <= fit.secondResidual, L"a kernel fit names a best candidate no worse than the runner-up");
 					// Kernels may tie at the floor (soft pictures), so an unaccepted fit says nothing; an accepted one names Catmull-Rom.
-					if (KernelInverse::Accept(fit, KernelInverse::FloorCodes(10, 10)))
+					if (KernelInverse::Accept(fit, floor10))
 					{
-						Assert::AreEqual(KernelInverse::Find("bicubic C0.5 (Catmull-Rom)"), fit.best, L"an accepted fit of a Catmull-Rom upscale names Catmull-Rom");
+						Assert::AreEqual(catmullRom, fit.best, L"an accepted fit of a Catmull-Rom upscale names Catmull-Rom");
 						if (id == cat0) ++cat0Accepted;
 					}
 					if (id == cat0)
 					{
-						// Non-vacuity on the uncoded Catmull-Rom upscale: every tile's fit has Catmull-Rom among its best, i.e. within
-						// the acceptance margin (KernelInverse::Accept's default 1.1) of the best residual. A tie (several kernels inside
-						// that margin, which is what keeps Accept false on a soft picture) is allowed; a different kernel clearly
-						// winning, or Catmull-Rom's residual moving away, is not.
+						// Non-vacuity on the uncoded Catmull-Rom upscale (SHOULD-4): every tile's Catmull-Rom residual must
+						// sit at or below the 10-bit quantisation floor AND within the acceptance margin (1.1x) of the best
+						// residual (an all-high-residual broken fitter fails crResidual <= floor10). A wrong kernel (bilinear)
+						// must exceed floor10 or 1.1x best on sharp tiles (negative control against uniform-residual collapse).
 						++cat0Tiles;
 						const double crResidual = fit.residuals[static_cast<size_t>(catmullRom)];
+						const double wrongResidual = fit.residuals[static_cast<size_t>(bilinear)];
+						Assert::IsTrue(crResidual <= floor10,
+							L"the uncoded Catmull-Rom upscale fits Catmull-Rom at or below the 10-bit quantisation floor");
 						Assert::IsTrue(crResidual <= fit.bestResidual * 1.1,
 							L"the uncoded Catmull-Rom upscale fits Catmull-Rom within the acceptance margin of the best kernel");
-						if (!KernelInverse::Accept(fit, KernelInverse::FloorCodes(10, 10))) ++cat0Tied;
+						if (fit.bestResidual <= floor10 && !KernelInverse::Accept(fit, floor10)) ++cat0Tied;
+						if (wrongResidual > floor10 || wrongResidual > fit.bestResidual * 1.1) ++cat0WrongKernelRejected;
 					}
 				}
 			}
 			// The measured tie rate that keeps the accepted-fit rule conditional (triage alternative: record it).
-			char cat0Line[200];
-			snprintf(cat0Line, sizeof(cat0Line), "DIAG kernel fit cat0: %d tiles, %d accepted, %d tied at the floor (tie rate %.2f)\n",
-				cat0Tiles, cat0Accepted, cat0Tied, cat0Tiles ? static_cast<double>(cat0Tied) / cat0Tiles : 0.0);
+			char cat0Line[240];
+			snprintf(cat0Line, sizeof(cat0Line), "DIAG kernel fit cat0: %d tiles, %d accepted, %d tied at the floor (tie rate %.2f), %d rejected wrong kernel (bilinear)\n",
+				cat0Tiles, cat0Accepted, cat0Tied, cat0Tiles ? static_cast<double>(cat0Tied) / cat0Tiles : 0.0, cat0WrongKernelRejected);
 			Logger::WriteMessage(cat0Line);
 			Assert::IsTrue(cat0Tiles >= 1, L"the uncoded Catmull-Rom tiles were fitted (non-vacuity)");
+			Assert::IsTrue(cat0WrongKernelRejected >= 1,
+				L"wrong-kernel negative control: bilinear must be rejected (> floor10 or > 1.1x best) on at least one sharp cat0 tile");
 		}
 
 

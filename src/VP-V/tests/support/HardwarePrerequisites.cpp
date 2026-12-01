@@ -143,16 +143,18 @@ namespace HardwarePrerequisites
 			return std::string("set ") + envName + " to the reference VideoProcessorVPRenderer.dll";
 		if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES)
 			return std::string(envName) + " names a missing file: " + path;
-		uint32_t api = 0;
 		HMODULE probe = LoadLibraryExA(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-		if (probe)
-		{
-			using GetApi = uint32_t(__cdecl*)();
-			const auto getApi = reinterpret_cast<GetApi>(GetProcAddress(probe, "VideoProcessorLibplaceboGetApiVersion"));
-			if (getApi) api = getApi();
-			FreeLibrary(probe);
-		}
 		kind = Kind::BaselineIncompatible;
+		if (!probe)
+		{
+			const DWORD err = GetLastError();
+			return "cannot load baseline DLL " + path + " (Win32 error " + std::to_string(err) + ")";
+		}
+		uint32_t api = 0;
+		using GetApi = uint32_t(__cdecl*)();
+		const auto getApi = reinterpret_cast<GetApi>(GetProcAddress(probe, "VideoProcessorLibplaceboGetApiVersion"));
+		if (getApi) api = getApi();
+		FreeLibrary(probe);
 		if (api != expectedApi)
 			return "incompatible baseline DLL " + path + " (renderer API " + std::to_string(api) + ", harness " +
 				std::to_string(expectedApi) + ")";

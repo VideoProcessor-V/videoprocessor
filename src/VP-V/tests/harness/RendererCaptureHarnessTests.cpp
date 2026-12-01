@@ -1308,6 +1308,183 @@ namespace
 	const char* const kStillPictureSettings = "[vprenderer.Default]\ndithering: off\ndeband: off\n";
 
 	std::wstring WideOf(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+
+	// The adapter the last render used, from g_log: "libplacebo DXGI adapter: name=<gpu> luid=..."
+	// (Bill's build logs only this one), else VP-V's "libplacebo initialized: D3D11 on <gpu>, ..." line.
+	// Returns false (name empty) when neither line is present: a parse failure is never a match.
+	bool LastRunAdapterName(std::string& name)
+	{
+		const std::string dxgiKey = "libplacebo DXGI adapter: name=";
+		const std::string initKey = "libplacebo initialized: D3D11 on ";
+		name.clear();
+		std::lock_guard<std::mutex> guard(g_logMutex);
+		for (const std::string& line : g_log)
+		{
+			const size_t at = line.find(dxgiKey);
+			if (at == std::string::npos) continue;
+			const size_t from = at + dxgiKey.size();
+			const size_t end = line.find(" luid=", from);
+			name = line.substr(from, end == std::string::npos ? std::string::npos : end - from);
+			return !name.empty();
+		}
+		for (const std::string& line : g_log)
+		{
+			const size_t at = line.find(initKey);
+			if (at == std::string::npos) continue;
+			const size_t from = at + initKey.size();
+			const size_t comma = line.find(',', from);
+			name = line.substr(from, comma == std::string::npos ? std::string::npos : comma - from);
+			return !name.empty();
+		}
+		return false;
+	}
+
+	// Logs both renders' DXGI/D3D11 adapters (matching a1-gpu-identity.ps1's regex) and appends
+	// any parse failure, cross-adapter mismatch, or VP_TEST_ADAPTER mismatch to `failures`.
+	void VerifyAdapterPair(const std::string& label, const std::string& tagA, const std::string& adapterA, bool parsedA,
+		const std::string& tagB, const std::string& adapterB, bool parsedB,
+		const std::string& wantAdapter, std::string& failures)
+	{
+		if (parsedA)
+			Logger::WriteMessage(("   D3D11 on " + adapterA + "\n").c_str());
+		if (parsedB)
+			Logger::WriteMessage(("   D3D11 on " + adapterB + "\n").c_str());
+		Logger::WriteMessage(("   adapter: " + tagA + " " + (parsedA ? adapterA : std::string("(not logged)")) +
+			", " + tagB + " " + (parsedB ? adapterB : std::string("(not logged)")) + "\n").c_str());
+		if (!parsedA)
+		{
+			Logger::WriteMessage(("   ADAPTER-NOT-PARSED " + tagA + ": " + label + "\n").c_str());
+			failures += label + ": " + tagA + " adapter was not logged (unverified); ";
+		}
+		if (!parsedB)
+		{
+			Logger::WriteMessage(("   ADAPTER-NOT-PARSED " + tagB + ": " + label + "\n").c_str());
+			failures += label + ": " + tagB + " adapter was not logged (unverified); ";
+		}
+		if (parsedA && parsedB && adapterA != adapterB)
+			failures += label + ": the two renders used different adapters (" + tagA + " " + adapterA +
+				", " + tagB + " " + adapterB + "); ";
+		if (!wantAdapter.empty())
+		{
+			if (parsedA && adapterA.find(wantAdapter) == std::string::npos)
+				failures += label + ": " + tagA + " adapter '" + adapterA + "' does not match VP_TEST_ADAPTER='" + wantAdapter + "'; ";
+			if (parsedB && adapterB.find(wantAdapter) == std::string::npos)
+				failures += label + ": " + tagB + " adapter '" + adapterB + "' does not match VP_TEST_ADAPTER='" + wantAdapter + "'; ";
+		}
+	}
+
+	// Returns true when `unit` (e.g. "U6") has a counted row in the final Compute-once report of `log`.
+	bool ComputeOnceUnitSeenInLastReport(const std::vector<std::string>& log, const std::string& unit)
+	{
+		size_t from = log.size();
+		for (size_t i = 0; i < log.size(); ++i)
+			if (log[i].find("Compute-once report (") != std::string::npos)
+				from = i;
+		const std::string needle = "Compute-once unit " + unit + " variant ";
+		for (size_t i = from; i < log.size(); ++i)
+			if (log[i].find(needle) != std::string::npos)
+				return true;
+		return false;
+	}
+
+	struct ComputeOnceEnvGuard
+	{
+		bool active = true;
+		ComputeOnceEnvGuard()
+		{
+			const std::wstring one = L"1";
+			SetHarnessEnvironment(L"VP_DEBUG_COMPUTE_ONCE", &one);
+			ComputeOnce::RefreshFromEnvironment();
+		}
+		void Clear()
+		{
+			if (active)
+			{
+				SetHarnessEnvironment(L"VP_DEBUG_COMPUTE_ONCE", nullptr);
+				ComputeOnce::RefreshFromEnvironment();
+				active = false;
+			}
+		}
+		~ComputeOnceEnvGuard() { Clear(); }
+	};
+
+	void ParseAndAssertComputeOnceLeg(const RunResult& r, const char* legTag, const std::string& expect,
+		const std::string& expectLogLine, bool isBaseline)
+	{
+		// The last report in the log (an earlier periodic one is superseded).
+		size_t from = r.log.size();
+		for (size_t i = 0; i < r.log.size(); ++i)
+			if (r.log[i].find("Compute-once report (") != std::string::npos)
+				from = i;
+		std::string summary;
+		int printed = 0;
+		for (size_t i = from; i < r.log.size(); ++i)
+		{
+			const std::string& l = r.log[i];
+			if (l.find("Compute-once summary ") != std::string::npos)
+				summary = l;
+			if (l.find("Compute-once DUPLICATE ") != std::string::npos || l.find("Compute-once HIDDEN-COPY ") != std::string::npos
+				|| l.find("Compute-once gap ") != std::string::npos || l.find("Compute-once gpu UNATTRIBUTED ") != std::string::npos
+				|| l.find("Compute-once gpu HIDDEN-COPY ") != std::string::npos || l.find("Compute-once gpu owner ") != std::string::npos
+				|| l.find("Compute-once unit ") != std::string::npos || l.find("Compute-once not-instrumented ") != std::string::npos
+				|| l.find("Compute-once gpu rule-unmatched ") != std::string::npos)
+			{
+				Logger::WriteMessage(("   " + l + (l.empty() || l.back() != '\n' ? "\n" : "")).c_str());
+				++printed;
+			}
+		}
+		const std::string tagPrefix = (legTag && *legTag) ? (std::string("[") + legTag + "] ") : std::string();
+		const std::wstring wTagPrefix(tagPrefix.begin(), tagPrefix.end());
+		Logger::WriteMessage(("== compute-once " + tagPrefix + "real clip: presented " + std::string(r.presented ? "yes" : "NO") + ", " + std::to_string(printed)
+			+ " report rows; " + (summary.empty() ? std::string("NO SUMMARY\n") : summary + (summary.back() != '\n' ? "\n" : ""))).c_str());
+		Logger::WriteMessage(("   " + r.fallbacksStatus + "\n").c_str());
+		Assert::IsTrue(r.presented, (wTagPrefix + L"the clip was presented").c_str());
+		Assert::IsFalse(summary.empty(), (wTagPrefix + L"no compute-once report in the log (was VP_DEBUG_COMPUTE_ONCE read before this test?)").c_str());
+		auto field = [&summary](const char* name) {
+			const std::string key = std::string(" ") + name + " ";
+			const size_t at = summary.find(key);
+			return at == std::string::npos ? -1LL : std::atoll(summary.c_str() + at + key.size());
+		};
+		const long long duplicates = field("duplicates"), unattributed = field("gpu-unattributed"), passes = field("gpu-passes");
+		const long long gaps = field("gaps"), hidden = field("hidden-copies"), gpuHidden = field("gpu-hidden-copies");
+		const long long rulesMatched = field("gpu-rules-matched"), privateRulesMatched = field("gpu-private-rules-matched");
+		Logger::WriteMessage(expectLogLine.c_str());
+		std::string missing;
+		for (size_t at = 0; at <= expect.size();)
+		{
+			size_t end = expect.find(',', at);
+			if (end == std::string::npos)
+				end = expect.size();
+			const std::string unit = expect.substr(at, end - at);
+			at = end + 1;
+			if (unit.empty())
+				continue;
+			bool seen = false;
+			for (size_t i = from; i < r.log.size() && !seen; ++i)
+				seen = r.log[i].find("Compute-once unit " + unit + " variant ") != std::string::npos;
+			if (!seen)
+				missing += (missing.empty() ? "" : " ") + unit;
+		}
+		Logger::WriteMessage(("== compute-once " + tagPrefix + std::string(isBaseline ? "BEFORE (baseline)" : "AFTER") + ": hidden-copies cpu "
+			+ std::to_string(hidden) + " gpu " + std::to_string(gpuHidden) + ", gaps " + std::to_string(gaps) + ", gpu rules matched "
+			+ std::to_string(rulesMatched) + " (private " + std::to_string(privateRulesMatched) + "), expected units missing: "
+			+ (missing.empty() ? std::string("none") : missing) + "\n").c_str());
+		Assert::IsTrue(passes > 0, (wTagPrefix + L"the GPU attribution saw no pass").c_str());
+		Assert::IsTrue(rulesMatched > 0, (wTagPrefix + L"no seeded GPU rule matched a pass (the attribution rules see nothing)").c_str());
+		Assert::IsTrue(missing.empty(), (wTagPrefix + L"expected units never counted (mis-keyed or not run): "
+			+ std::wstring(missing.begin(), missing.end())).c_str());
+		Assert::AreEqual(0LL, gaps, (wTagPrefix + L"units noted without a source frame (seq < 0): see the gap lines").c_str());
+		if (isBaseline)
+		{
+			// BEFORE: the known private copies must be SEEN, so the AFTER zero is not vacuous. Reported, not hidden.
+			Assert::IsTrue(hidden + gpuHidden > 0, L"BEFORE run: no hidden copy detected (the private-copy rows see nothing)");
+			return;
+		}
+		Assert::AreEqual(0LL, duplicates, (wTagPrefix + L"shared units computed more than once per (frame, variant): see the DUPLICATE lines").c_str());
+		Assert::AreEqual(0LL, unattributed, (wTagPrefix + L"GPU passes without an owner: see the gpu UNATTRIBUTED lines").c_str());
+		Assert::AreEqual(0LL, hidden, (wTagPrefix + L"CPU hidden copies of shared units: see the HIDDEN-COPY lines").c_str());
+		Assert::AreEqual(0LL, gpuHidden, (wTagPrefix + L"GPU hidden copies of shared units: see the gpu HIDDEN-COPY lines").c_str());
+	}
 }
 
 namespace Tests
@@ -1693,11 +1870,8 @@ namespace Tests
 			if (!HardwarePrerequisites::BaselineRendererOrSkip("ByteIdenticalToTheR6BaselineWithThePlaceholdersOff",
 				"VP_TEST_BASELINE_RENDERER_DLL", VP_LIBPLACEBO_PLUGIN_API_VERSION, baseline))
 				return;
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			const std::wstring shots = std::wstring(tempPath) + L"vp-byte-identity";
-			CreateDirectoryW(shots.c_str(), nullptr);
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			const ScratchCaptureFolder shots(L"vp-byte-identity");
+			const std::string wantAdapter = HarnessEnvText("VP_TEST_ADAPTER");
 			FramePlan plan;
 			plan.captureAtSeconds = 2.5;
 			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
@@ -1712,13 +1886,21 @@ namespace Tests
 			{
 				g_harnessRendererDll.clear();
 				const RunResult ours = Run(c.encoding, c.path, 3.5, c.film, extra, false, &plan);
+				std::string adapterOurs;
+				const bool oursParsed = LastRunAdapterName(adapterOurs);
 				const RunResult oursPreB3 = Run(c.encoding, c.path, 3.5, c.film, preB3, false, &plan);
+				std::string adapterPreB3;
+				const bool preB3Parsed = LastRunAdapterName(adapterPreB3);
 				g_harnessRendererDll = baseline;
 				const RunResult theirs = Run(c.encoding, c.path, 3.5, c.film, extra, false, &plan);
+				std::string adapterTheirs;
+				const bool theirsParsed = LastRunAdapterName(adapterTheirs);
 				g_harnessRendererDll.clear();
 				const std::string a = CaptureHash(ours), a0 = CaptureHash(oursPreB3), b = CaptureHash(theirs);
 				Logger::WriteMessage((std::string("== ") + c.name + ": skeleton (B3 default) " + a + ", skeleton (B3 off) " + a0 +
 					", r6 " + b + "\n").c_str());
+				VerifyAdapterPair(c.name, "after", adapterOurs, oursParsed, "before", adapterTheirs, theirsParsed, wantAdapter, failures);
+				VerifyAdapterPair(std::string(c.name) + " (B3 off)", "after", adapterPreB3, preB3Parsed, "before", adapterTheirs, theirsParsed, wantAdapter, failures);
 				if (a.empty() || a0.empty() || b.empty())
 					failures += std::string(c.name) + ": a capture is missing; ";
 				else
@@ -1747,11 +1929,16 @@ namespace Tests
 					const std::string text = extra + k.text;
 					g_harnessRendererDll.clear();
 					const std::string after = CaptureHash(Run(c.encoding, c.path, 3.5, c.film, text, false, &plan));
+					std::string adapterAfter;
+					const bool afterParsed = LastRunAdapterName(adapterAfter);
 					g_harnessRendererDll = baseline;
 					const std::string before = CaptureHash(Run(c.encoding, c.path, 3.5, c.film, text, false, &plan));
+					std::string adapterBefore;
+					const bool beforeParsed = LastRunAdapterName(adapterBefore);
 					g_harnessRendererDll.clear();
 					const std::string label = std::string(c.name) + " " + k.name;
 					Logger::WriteMessage(("== extraction " + label + ": after " + after + ", before " + before + "\n").c_str());
+					VerifyAdapterPair("extraction " + label, "after", adapterAfter, afterParsed, "before", adapterBefore, beforeParsed, wantAdapter, failures);
 					if (after.empty() || before.empty())
 						failures += label + ": a capture is missing; ";
 					else if (after != before)
@@ -1764,7 +1951,6 @@ namespace Tests
 					}
 				}
 			}
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
 			Assert::IsTrue(failures.empty(), std::wstring(failures.begin(), failures.end()).c_str());
 		}
 
@@ -1780,6 +1966,7 @@ namespace Tests
 			// collected and asserted once. A second pass with the drain off only REPORTS differences.
 			// VP_TEST_DETERMINISM_SUBSET=1: the default, the Original pathway and the first 2 slots.
 			if (!RequireHardwareOrSkip("DeterminismRunTwiceEverySlotConfigurationWithTheDrain")) return;
+			const std::string wantAdapter = HarnessEnvText("VP_TEST_ADAPTER");
 			struct Config { std::string name, vpv; };
 			std::vector<Config> configs = { { "default", "" }, { "original pathway", "pipeline_original_pathway: on\n" } };
 			std::vector<std::string> slots = SwitchableSlotNames();
@@ -1795,8 +1982,13 @@ namespace Tests
 			for (const Config& c : configs)
 			{
 				const std::string a = StillPictureHash(VideoFrameEncoding::V210, "gpu", true, extraFor(c, "finish"));
+				std::string adapterA;
+				const bool parsedA = LastRunAdapterName(adapterA);
 				const std::string b = StillPictureHash(VideoFrameEncoding::V210, "gpu", true, extraFor(c, "finish"));
+				std::string adapterB;
+				const bool parsedB = LastRunAdapterName(adapterB);
 				Logger::WriteMessage(("== drain finish " + c.name + ": " + a + " vs " + b + "\n").c_str());
+				VerifyAdapterPair("drain finish " + c.name, "after", adapterA, parsedA, "before", adapterB, parsedB, wantAdapter, failures);
 				if (a.empty() || b.empty())
 					failures += c.name + ": a capture is missing; ";
 				else if (a != b)
@@ -1864,34 +2056,6 @@ namespace Tests
 				}
 			} envRestore;
 			_putenv_s("VP_TEST_ADAPTER", "");
-			// The adapter each render used, from that render's own log: "libplacebo DXGI adapter: name=<gpu> luid=..."
-			// (Bill's build logs only this one), else VP-V's "libplacebo initialized: D3D11 on <gpu>, ..." line.
-			// Returns false (name empty) when neither line is present: a parse failure is never a match.
-			auto adapterLine = [](std::string& name) {
-				const std::string dxgiKey = "libplacebo DXGI adapter: name=";
-				const std::string initKey = "libplacebo initialized: D3D11 on ";
-				name.clear();
-				std::lock_guard<std::mutex> guard(g_logMutex);
-				for (const std::string& line : g_log)
-				{
-					const size_t at = line.find(dxgiKey);
-					if (at == std::string::npos) continue;
-					const size_t from = at + dxgiKey.size();
-					const size_t end = line.find(" luid=", from);
-					name = line.substr(from, end == std::string::npos ? std::string::npos : end - from);
-					return !name.empty();
-				}
-				for (const std::string& line : g_log)
-				{
-					const size_t at = line.find(initKey);
-					if (at == std::string::npos) continue;
-					const size_t from = at + initKey.size();
-					const size_t comma = line.find(',', from);
-					name = line.substr(from, comma == std::string::npos ? std::string::npos : comma - from);
-					return !name.empty();
-				}
-				return false;
-			};
 			std::string failures;
 			for (const Case& c : cases)
 			{
@@ -1902,13 +2066,13 @@ namespace Tests
 				g_harnessRendererDll = bill;
 				const std::string b = StillPictureHash(c.encoding, "standard", c.film, theirs);
 				std::string adapterBill;
-				const bool billParsed = adapterLine(adapterBill);
+				const bool billParsed = LastRunAdapterName(adapterBill);
 				g_harnessRendererDll.clear();
 				_putenv_s("VP_TEST_ENTRANCE_ONCE", envRestore.once.c_str());
 				_putenv_s("VP_TEST_ADAPTER", "");
 				const std::string a = StillPictureHash(c.encoding, "standard", c.film, ours);
 				std::string adapterOurs;
-				const bool oursParsed = adapterLine(adapterOurs);
+				const bool oursParsed = LastRunAdapterName(adapterOurs);
 				Logger::WriteMessage((std::string("== ") + c.name + ": ours (original) " + a + ", bill " + b + "\n").c_str());
 				Logger::WriteMessage((std::string("   adapter: ours ") + (oursParsed ? adapterOurs : std::string("(not logged)")) +
 					", bill " + (billParsed ? adapterBill : std::string("(not logged)")) + "\n").c_str());
@@ -1960,6 +2124,10 @@ namespace Tests
 			std::string failures;
 			for (const std::string& slot : slots)
 			{
+				// OD 11-15 12:20 (A2): preserve_extended_range is retired, so colour.extended_range has no
+				// user-writable off key; skip the retired-key written-override comparison here (allOff == original below still covers it).
+				if (slot == "colour.extended_range")
+					continue;
 				const std::string name = "slot " + slot;
 				const SlotOverrideLayout::Layout layout = SlotOverrideLayout::ForSlot(slot, "gpu", "finish");
 				const std::string slotOff = StillPictureHash(VideoFrameEncoding::V210, "gpu", true,
@@ -6117,18 +6285,18 @@ namespace Tests
 		TEST_METHOD(ComputeOnceRealClipAcceptance)
 		{
 			const HarnessScope harnessScope;
-			// COMPUTE-ONCE acceptance (refs/129 addendum 2026-11-13, iface-L-DET section 3): a real film clip in two
-			// isolated legs (ComputeOnceModule::OnLifecycle(GpuCreated) resets ComputeOnce::Global() and
+			// COMPUTE-ONCE acceptance (refs/129 addendum 2026-11-13, iface-L-DET section 3): a real film clip in isolated
+			// legs (ComputeOnceModule::OnLifecycle(GpuCreated) resets ComputeOnce::Global() and
 			// GpuAttribution::Global() at the start of each Run()) with the detectors on (VP_DEBUG_COMPUTE_ONCE=1, read
 			// by the renderer DLL's own copy of ComputeOnce.h when it first checks the flag: run this test in its own
 			// vstest process):
-			//   Leg 1 (default-chain, skipped in baseline mode): only analysis_lane=on (OD 11-29 (1): the lane is off by
-			//     default until camera acceptance, so the S-3a lane chain is stated explicitly; P-11 demand-raises
-			//     frame_analysis_store + resync FrameSeal; skeleton_gpu_gap stays off); verifies U3,U8,U10 counted with
-			//     zero duplicates/gaps/unattributed/hidden-copies.
+			//   Leg 0 (shipping-default, skipped in baseline mode): zero overrides (analysis_lane=off per OD 11-29 (1));
+			//     verifies U3,U8,U10 counted, lane-only units U6/U7 absent, and zero duplicates/gaps/unattributed/hidden-copies.
 			//   Leg 2 (lane-on): enables analysis_lane/frame_analysis_store/resync_event/skeleton_gpu_gap to exercise the
 			//     full shared lane (U3,U4,U6,U7,U8,U9,U10) with zero duplicates, zero gpu-unattributed, zero gaps, and zero
 			//     CPU/GPU hidden copies.
+			// (Leg 1 default-chain with analysis_lane=on lives in ComputeOnceRealClipAcceptance_LaneOnDefaultChain so
+			// tracking its pre-existing B4 hidden-U3 defect never masks Leg 0 shipping-default or Leg 2.)
 			// VP_COMPUTE_ONCE_BASELINE=1 is the BEFORE run (Leg 2 only): the hidden copies must be non-zero (reported).
 			// Every DUPLICATE / HIDDEN-COPY / gap / UNATTRIBUTED line is printed with its callers.
 			if (!RequireHardwareOrSkip("ComputeOnceRealClipAcceptance")) return;
@@ -6137,26 +6305,7 @@ namespace Tests
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
 				"ComputeOnceRealClipAcceptance", LoadClipV210("tos_1920x800_24p", 72, clip, error), error))
 				return;
-			struct ComputeOnceEnvGuard
-			{
-				bool active = true;
-				ComputeOnceEnvGuard()
-				{
-					const std::wstring one = L"1";
-					SetHarnessEnvironment(L"VP_DEBUG_COMPUTE_ONCE", &one);
-					ComputeOnce::RefreshFromEnvironment();
-				}
-				void Clear()
-				{
-					if (active)
-					{
-						SetHarnessEnvironment(L"VP_DEBUG_COMPUTE_ONCE", nullptr);
-						ComputeOnce::RefreshFromEnvironment();
-						active = false;
-					}
-				}
-				~ComputeOnceEnvGuard() { Clear(); }
-			} computeOnceEnv;
+			ComputeOnceEnvGuard computeOnceEnv;
 			g_harnessWindowWidth = 1920;
 			g_harnessWindowHeight = 1080;
 			g_harnessDvFrames = clip;
@@ -6168,86 +6317,9 @@ namespace Tests
 			plan.captureTimes = { 4.0 };
 			const bool baseline = RealClip::Env("VP_COMPUTE_ONCE_BASELINE") == "1";
 
-			auto parseAndAssertLeg = [](const RunResult& r, const char* legTag, const std::string& expect,
-				const std::string& expectLogLine, bool isBaseline) {
-				// The last report in the log (an earlier periodic one is superseded).
-				size_t from = r.log.size();
-				for (size_t i = 0; i < r.log.size(); ++i)
-					if (r.log[i].find("Compute-once report (") != std::string::npos)
-						from = i;
-				std::string summary;
-				int printed = 0;
-				for (size_t i = from; i < r.log.size(); ++i)
-				{
-					const std::string& l = r.log[i];
-					if (l.find("Compute-once summary ") != std::string::npos)
-						summary = l;
-					if (l.find("Compute-once DUPLICATE ") != std::string::npos || l.find("Compute-once HIDDEN-COPY ") != std::string::npos
-						|| l.find("Compute-once gap ") != std::string::npos || l.find("Compute-once gpu UNATTRIBUTED ") != std::string::npos
-						|| l.find("Compute-once gpu HIDDEN-COPY ") != std::string::npos || l.find("Compute-once gpu owner ") != std::string::npos
-						|| l.find("Compute-once unit ") != std::string::npos || l.find("Compute-once not-instrumented ") != std::string::npos
-						|| l.find("Compute-once gpu rule-unmatched ") != std::string::npos)
-					{
-						Logger::WriteMessage(("   " + l + (l.empty() || l.back() != '\n' ? "\n" : "")).c_str());
-						++printed;
-					}
-				}
-				const std::string tagPrefix = (legTag && *legTag) ? (std::string("[") + legTag + "] ") : std::string();
-				const std::wstring wTagPrefix(tagPrefix.begin(), tagPrefix.end());
-				Logger::WriteMessage(("== compute-once " + tagPrefix + "real clip: presented " + std::string(r.presented ? "yes" : "NO") + ", " + std::to_string(printed)
-					+ " report rows; " + (summary.empty() ? std::string("NO SUMMARY\n") : summary + (summary.back() != '\n' ? "\n" : ""))).c_str());
-				Logger::WriteMessage(("   " + r.fallbacksStatus + "\n").c_str());
-				Assert::IsTrue(r.presented, (wTagPrefix + L"the clip was presented").c_str());
-				Assert::IsFalse(summary.empty(), (wTagPrefix + L"no compute-once report in the log (was VP_DEBUG_COMPUTE_ONCE read before this test?)").c_str());
-				auto field = [&summary](const char* name) {
-					const std::string key = std::string(" ") + name + " ";
-					const size_t at = summary.find(key);
-					return at == std::string::npos ? -1LL : std::atoll(summary.c_str() + at + key.size());
-				};
-				const long long duplicates = field("duplicates"), unattributed = field("gpu-unattributed"), passes = field("gpu-passes");
-				const long long gaps = field("gaps"), hidden = field("hidden-copies"), gpuHidden = field("gpu-hidden-copies");
-				const long long rulesMatched = field("gpu-rules-matched"), privateRulesMatched = field("gpu-private-rules-matched");
-				Logger::WriteMessage(expectLogLine.c_str());
-				std::string missing;
-				for (size_t at = 0; at <= expect.size();)
-				{
-					size_t end = expect.find(',', at);
-					if (end == std::string::npos)
-						end = expect.size();
-					const std::string unit = expect.substr(at, end - at);
-					at = end + 1;
-					if (unit.empty())
-						continue;
-					bool seen = false;
-					for (size_t i = from; i < r.log.size() && !seen; ++i)
-						seen = r.log[i].find("Compute-once unit " + unit + " variant ") != std::string::npos;
-					if (!seen)
-						missing += (missing.empty() ? "" : " ") + unit;
-				}
-				Logger::WriteMessage(("== compute-once " + tagPrefix + std::string(isBaseline ? "BEFORE (baseline)" : "AFTER") + ": hidden-copies cpu "
-					+ std::to_string(hidden) + " gpu " + std::to_string(gpuHidden) + ", gaps " + std::to_string(gaps) + ", gpu rules matched "
-					+ std::to_string(rulesMatched) + " (private " + std::to_string(privateRulesMatched) + "), expected units missing: "
-					+ (missing.empty() ? std::string("none") : missing) + "\n").c_str());
-				Assert::IsTrue(passes > 0, (wTagPrefix + L"the GPU attribution saw no pass").c_str());
-				Assert::IsTrue(rulesMatched > 0, (wTagPrefix + L"no seeded GPU rule matched a pass (the attribution rules see nothing)").c_str());
-				Assert::IsTrue(missing.empty(), (wTagPrefix + L"expected units never counted (mis-keyed or not run): "
-					+ std::wstring(missing.begin(), missing.end())).c_str());
-				Assert::AreEqual(0LL, gaps, (wTagPrefix + L"units noted without a source frame (seq < 0): see the gap lines").c_str());
-				if (isBaseline)
-				{
-					// BEFORE: the known private copies must be SEEN, so the AFTER zero is not vacuous. Reported, not hidden.
-					Assert::IsTrue(hidden + gpuHidden > 0, L"BEFORE run: no hidden copy detected (the private-copy rows see nothing)");
-					return;
-				}
-				Assert::AreEqual(0LL, duplicates, (wTagPrefix + L"shared units computed more than once per (variant, source frame): see the DUPLICATE lines").c_str());
-				Assert::AreEqual(0LL, unattributed, (wTagPrefix + L"GPU passes without an owner: see the gpu UNATTRIBUTED lines").c_str());
-				Assert::AreEqual(0LL, hidden, (wTagPrefix + L"CPU hidden copies of shared units: see the HIDDEN-COPY lines").c_str());
-				Assert::AreEqual(0LL, gpuHidden, (wTagPrefix + L"GPU hidden copies of shared units: see the gpu HIDDEN-COPY lines").c_str());
-			};
-
 			// Leg 0 - the SHIPPING configuration, zero overrides (skipped in baseline mode; A2 grant audit condition 1).
 			// OD 11-29 (1): analysis_lane, frame_analysis_store, resync_event and skeleton_gpu_gap are all off. Required units
-			// (each must be counted; parseAndAssertLeg checks presence, plus zero duplicates / gaps / unattributed / hidden
+			// (each must be counted; ParseAndAssertComputeOnceLeg checks presence, plus zero duplicates / gaps / unattributed / hidden
 			// copies over EVERY unit counted), derived from the slots that run at the shipping defaults (not from a run):
 			//   U10 global_motion - motion.estimation: optical_flow on (VpvRendererFields.h:173), motion look-ahead at
 			//       MotionAhead::kDefaultDepth (:171) -> MotionAheadProducer notes U10 per pair (MotionAheadProducer.cpp:412/452);
@@ -6263,20 +6335,14 @@ namespace Tests
 			if (!baseline)
 			{
 				const RunResult rShipping = Run(VideoFrameEncoding::V210, "gpu", 8.0, false, "", false, &plan);
-				parseAndAssertLeg(rShipping, "shipping-default", "U3,U8,U10",
+				ParseAndAssertComputeOnceLeg(rShipping, "shipping-default", "U3,U8,U10",
 					"== compute-once [shipping-default] expected units: U3,U8,U10 (zero overrides; lane off per OD 11-29 (1); U3 via the no-lane P1CpuFill owner fill)\n",
 					false);
-			}
-
-			// Leg 1 - S-3a lane chain over the defaults (skipped in baseline mode). OD 11-29 (1): analysis_lane is OFF by
-			// default until camera acceptance, so this leg states analysis_lane=on (its only override); P-11 then
-			// demand-raises frame_analysis_store + ResyncExtension FrameSeal while skeleton_gpu_gap stays OFF.
-			if (!baseline)
-			{
-				const RunResult rDefault = Run(VideoFrameEncoding::V210, "gpu", 8.0, false, "[vpv.skeleton]\nanalysis_lane: on\n", false, &plan);
-				parseAndAssertLeg(rDefault, "default-chain", "U3,U8,U10",
-					"== compute-once [default-chain] expected units: U3,U8,U10 (defaults + analysis_lane=on (OD 11-29 (1)) via S-3a + P-11 demand-raising; skeleton_gpu_gap=off)\n",
-					false);
+				// SHOULD-10: verify analysis_lane genuinely stayed OFF in Leg 0 (U6/U7 have zero callers outside SkeletonModule).
+				Assert::IsFalse(ComputeOnceUnitSeenInLastReport(rShipping.log, "U6"),
+					L"[shipping-default] analysis_lane defaults OFF: lane-only unit U6 must not run");
+				Assert::IsFalse(ComputeOnceUnitSeenInLastReport(rShipping.log, "U7"),
+					L"[shipping-default] analysis_lane defaults OFF: lane-only unit U7 must not run");
 			}
 
 			// Leg 2 - Lane-On Chain.
@@ -6305,14 +6371,58 @@ namespace Tests
 			// WAIVER-LDET-1 condition: the run reports the expected-unit set it used (a narrowed set needs its own waiver).
 			const std::string expectLogLine = "== compute-once expected units: " + expect
 				+ (expectFromEnv ? " (from VP_COMPUTE_ONCE_EXPECT, NOT the default set)\n" : " (default set, VP_COMPUTE_ONCE_EXPECT unset)\n");
-			parseAndAssertLeg(rLaneOn, "", expect, expectLogLine, baseline);
+			ParseAndAssertComputeOnceLeg(rLaneOn, "", expect, expectLogLine, baseline);
+		}
+
+		// B4 split (audit T1 Condition #1): Leg 1 (S-3a default-chain with explicit analysis_lane: on) separated from
+		// ComputeOnceRealClipAcceptance so allow-listing the pre-existing B4 hidden-U3 defect never masks Leg 0 (shipping-default) or Leg 2.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ComputeOnceRealClipAcceptance_LaneOnDefaultChain)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ComputeOnceRealClipAcceptance_LaneOnDefaultChain)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("ComputeOnceRealClipAcceptance_LaneOnDefaultChain")) return;
+			std::vector<std::vector<BYTE>> clip;
+			std::string error;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
+				"ComputeOnceRealClipAcceptance_LaneOnDefaultChain", LoadClipV210("tos_1920x800_24p", 72, clip, error), error))
+				return;
+			if (RealClip::Env("VP_COMPUTE_ONCE_BASELINE") == "1")
+				return;
+			ComputeOnceEnvGuard computeOnceEnv;
+			g_harnessWindowWidth = 1920;
+			g_harnessWindowHeight = 1080;
+			g_harnessDvFrames = clip;
+			const int frames = static_cast<int>(clip.size());
+			FramePlan plan;
+			plan.rateNumerator = 24000;
+			plan.rateDenominator = 1001;
+			plan.step = [frames](int n) { FrameStep f; f.content = n % frames; return f; };
+			plan.captureTimes = { 4.0 };
+
+			// Leg 1 - S-3a lane chain over the defaults. OD 11-29 (1): analysis_lane is OFF by default until camera
+			// acceptance, so this leg states analysis_lane=on (its only override); P-11 then demand-raises
+			// frame_analysis_store + ResyncExtension FrameSeal while skeleton_gpu_gap stays OFF.
+			const RunResult rDefault = Run(VideoFrameEncoding::V210, "gpu", 8.0, false, "[vpv.skeleton]\nanalysis_lane: on\n", false, &plan);
+			computeOnceEnv.Clear();
+			// SHOULD-10: verify analysis_lane genuinely started under analysis_lane: on (U6/U7 counted).
+			Assert::IsTrue(rDefault.presented, L"[default-chain] the clip was presented");
+			Assert::IsTrue(ComputeOnceUnitSeenInLastReport(rDefault.log, "U6"),
+				L"[default-chain] analysis_lane: on must start the lane and count lane-only unit U6");
+			Assert::IsTrue(ComputeOnceUnitSeenInLastReport(rDefault.log, "U7"),
+				L"[default-chain] analysis_lane: on must start the lane and count lane-only unit U7");
+			ParseAndAssertComputeOnceLeg(rDefault, "default-chain", "U3,U8,U10",
+				"== compute-once [default-chain] expected units: U3,U8,U10 (defaults + analysis_lane=on (OD 11-29 (1)) via S-3a + P-11 demand-raising; skeleton_gpu_gap=off)\n",
+				false);
 		}
 
 		// W6-2 (L-DET multi-clip real-clip replay suite): exercises real encoded clips from the
 		// configured real-clip manifest (RealClip::Manifest) across 24p film, dark animation, 59.94p
-		// native video, 3:2 pulldown, and 4K HDR10 PQ under scheduler default ON (empty config ""),
-		// asserting computed <= 1 per (frame, variant) (duplicates == 0) AND gpu-unattributed == 0,
-		// plus zero gaps / hidden copies. Emits `== ldet-replay ...` rows for tools/check_ldet_replay.py.
+		// native video, 3:2 pulldown, and 4K HDR10 PQ under explicit analysis_lane: on (OD 11-29 (1):
+		// lane is off by default until camera acceptance), asserting computed <= 1 per (frame, variant)
+		// (duplicates == 0) AND gpu-unattributed == 0, plus zero gaps / hidden copies.
+		// Emits `== ldet-replay ...` rows for tools/check_ldet_replay.py.
 		BEGIN_TEST_METHOD_ATTRIBUTE(LDETRealClipReplaySuite)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -6487,8 +6597,9 @@ namespace Tests
 				plan.step = [frames](int n) { FrameStep f; f.content = n % frames; return f; };
 				plan.captureTimes = { c.seconds * 0.5 };
 
-				// True default config "": exercises W6-1 scheduler default ON + P-11 demand-raising.
-				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", c.seconds, false, "", false, &plan);
+				// Explicit analysis_lane=on (OD 11-29 (1): lane defaults OFF until camera acceptance): exercises
+				// W6-1 S-3a lane chain + P-11 demand-raising for U3,U6,U7,U8,U10.
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", c.seconds, false, "[vpv.skeleton]\nanalysis_lane: on\n", false, &plan);
 				g_harnessDvFrames.clear();
 				++executed;
 

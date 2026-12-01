@@ -156,6 +156,12 @@ namespace VideoProcessorTest
 			pl_render_params params = pl_render_fast_params;
 			params.dither_params = nullptr;
 			params.error_diffusion = nullptr;
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+			params.fbo_float32 = true;
+#endif
+#if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+			params.output_fbo_float32 = true;
+#endif
 			if (hook)
 			{
 				params.hooks = &hook;
@@ -743,32 +749,29 @@ namespace VideoProcessorTest
 			const std::array<double, 3> refWholeWtw = CpuReferenceAppearancePixel(
 				in, d, { { pixels[idxWholeWtw][0], pixels[idxWholeWtw][1], pixels[idxWholeWtw][2] } });
 			const std::array<double, 3> refWhite = CpuReferenceAppearancePixel(in, d, { { 1.0, 1.0, 1.0 } });
-			// W6 fix B2 (triage S5; eab9e033b moved the WTW excess check from == input within 1e-5 to the CPU reference within 2e-3).
-			// The wholly-WTW pixel is the adapted white (the in-range part (1,1,1) runs the same shader arithmetic as the grey 1.0
-			// pixel of this strip) plus its exact excess, so the excess is checked GPU against GPU, which removes the CAM16 chain
-			// error, and its only error is the storage of the two outputs. DERIVED bar: one half-ULP of the storage format at each
-			// value. The format is read from the pixels themselves: if every output of the strip is exactly representable in
-			// binary16, the PRE_OUTPUT intermediate was rgba16f (half-ULP 2^-11 in [1, 2), 2^-12 in [0.5, 1)); otherwise rgba32f
-			// (half-ULP 2^-24 |v|, plus 2^-24 |v| for the shader's own add). The CPU-reference form of the same law is exact in double.
+			// W6 fix B2 / SHOULD-2 & SHOULD-3 (triage S5):
+			// The wholly-WTW pixel is the adapted white (same shader arithmetic as grey 1.0) plus its exact dyadic excess
+			// (0.0625, 0.03125, 0.09375 = integer multiples of ulp16([1, 2)) = 2^-10). Checking GPU against GPU cancels
+			// the CAM16 chain error, leaving only FBO storage rounding. Storage precision comes from the compile-time
+			// libplacebo FBO capability (never inferred from SUT pixels):
+			//   - Standard libplacebo (rgba16f): for any A >= 0.5 and dyadic excess k * 2^-10, |fl16(A + e) - fl16(A) - e|
+			//     is bounded by ONE half-ULP of [1, 2) = 2^-11 = 4.883e-4 under BOTH RNE and RTZ (so a 1e-3 WTW clip fails
+			//     on RNE hardware GPUs as well as RTZ WARP).
+			//   - Beta libplacebo (rgba32f): halfUlp(wtw) + halfUlp(white) (~2^-22).
 			const size_t idxWhite = idxGreyBegin + 5;   // the grey 1.0 pixel
-			auto fp16Exact = [](float v) -> bool {
-				const float a = std::fabs(v);
-				if (a == 0.0f) return true;
-				int e = 0;
-				std::frexp(a, &e);   // a in [2^(e-1), 2^e)
-				const double spacing = std::ldexp(1.0, (std::max)(e - 1, -14) - 10);
-				const double q = static_cast<double>(a) / spacing;
-				return q == std::floor(q);
-			};
-			bool storedAsFp16 = true;
-			for (const auto& px : gpu)
-				for (int c = 0; c < 3; ++c)
-					storedAsFp16 = storedAsFp16 && fp16Exact(px[c]);
-			auto halfUlp = [storedAsFp16](double v) -> double {
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32) && defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+			static constexpr bool storedAsFp16 = false;
+#else
+			static constexpr bool storedAsFp16 = true;
+#endif
+			auto halfUlp = [](double v) -> double {
 				const double a = std::fabs(v);
-				if (!storedAsFp16) return 2.0 * std::ldexp(a, -24);
+				if (!storedAsFp16)
+					return a == 0.0 ? (0.5 * static_cast<double>(std::numeric_limits<float>::denorm_min())) : (2.0 * std::ldexp(a, -24));
+				if (a == 0.0)
+					return std::ldexp(1.0, -25);   // binary16 subnormal half-ULP = 0.5 * 2^-24 = 2^-25
 				int e = 0;
-				std::frexp(a, &e);
+				std::frexp(a, &e);                 // a in [2^(e-1), 2^e)
 				return 0.5 * std::ldexp(1.0, (std::max)(e - 1, -14) - 10);
 			};
 			for (int c = 0; c < 3; ++c)
@@ -781,13 +784,15 @@ namespace VideoProcessorTest
 				Assert::AreEqual(excess, refWholeWtw[c] - refWhite[c], 1e-9,
 					L"CPU reference form: the wholly-WTW pixel is the adapted white plus its exact excess");
 				const double gpuExcess = static_cast<double>(gpu[idxWholeWtw][c]) - static_cast<double>(gpu[idxWhite][c]);
-				const double bar = halfUlp(gpu[idxWholeWtw][c]) + halfUlp(gpu[idxWhite][c]);
+				const double bar = storedAsFp16
+					? halfUlp(gpu[idxWholeWtw][c])
+					: (halfUlp(gpu[idxWholeWtw][c]) + halfUlp(gpu[idxWhite][c]));
 				char line[220];
 				std::snprintf(line, sizeof line, "S5 WTW excess ch %d: GPU %.9f, expected %.9f, |diff| %.3g, derived bar %.3g (%s storage)\n",
 					c, gpuExcess, excess, std::fabs(gpuExcess - excess), bar, storedAsFp16 ? "binary16" : "binary32");
 				Logger::WriteMessage(line);
 				Assert::IsTrue(std::fabs(gpuExcess - excess) <= bar,
-					L"W23-NEON-H3: Wholly-WTW pixel must preserve its exact WTW excess over the adapted white (one storage half-ULP each)");
+					L"W23-NEON-H3: Wholly-WTW pixel must preserve its exact WTW excess over the adapted white (<= 2^-11 in binary16, catches 1e-3 clip on RNE and RTZ)");
 			}
 			// W6 fix B2 (waiver-full part 02 item 5, e69297000): an ANALYTIC peak-white case, independent of the CPU reference's
 			// no-in-range-M fallback (which follows the display-clip rule; see CpuReferenceAppearancePixel). The reference white is

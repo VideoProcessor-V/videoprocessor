@@ -279,18 +279,14 @@ namespace VideoProcessorTest
 					L"Live mode must never yield/block present on in-flight analysis");
 				Assert::AreEqual<unsigned long long>(0, liveMon.WaitsMissed());
 
-				// W6 fix B2 (triage S3; was elapsed < 25 ms, raised to 200 ms in d479cf77b, removed in e52e607db). The counters above see
-				// only waits routed through WaitForReadyDeterministic; a mutex, condition or fence wait on the in-flight job elsewhere in
-				// the present path is invisible to them. This bound sees every blocking primitive. Derivation (owner rules: never drop,
-				// core P2 never shed, latency 200-250 ms is the whole budget, none of it for present to wait on analysis): one bound
-				// frame's front + decision must finish inside ONE source frame period of the fastest standard source rate VP takes,
-				// 59.94p = 1001 / 60 ms = 16.68 ms; a present that waits longer than that has already repeated or dropped a frame. The
-				// in-flight job (seq 10) never completes, so any wait on it lasts its full timeout. Jitter: the MINIMUM over kCalls
-				// calls is compared (the uncontended call is microseconds; a scheduler stall cannot hit all of them), so a loaded
-				// machine cannot make the check flake, while a real wait, which every call pays, cannot hide.
+				// W6 fix B2 / SHOULD-8 (triage S3): one bound frame's front + decision must finish inside ONE source
+				// frame period of the fastest standard source rate VP takes (59.94p = 1001 / 60 ms = 16.68 ms).
+				// Assert the 90th percentile (durations[28] of 32 = at least 29/32 calls non-blocking) so a single
+				// OS preemption cannot flake the test while any persistent or intermittent blocking bug is caught.
 				constexpr int kCalls = 32;
 				constexpr double kSourceFramePeriodMs = 1001.0 / 60.0;
-				double minCallMs = 1e9, maxCallMs = 0.0;
+				std::vector<double> durations;
+				durations.reserve(kCalls);
 				for (int i = 0; i < kCalls; ++i)
 				{
 					const uint64_t seq = 15 + static_cast<uint64_t>(i);
@@ -298,16 +294,22 @@ namespace VideoProcessorTest
 					liveMon.FrameFrontForTest(seq, static_cast<double>(seq));
 					liveMon.AutoFactors(kW, kH, 0.5, why, fx, fy, static_cast<double>(seq), seq);
 					const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
-					minCallMs = (std::min)(minCallMs, ms);
-					maxCallMs = (std::max)(maxCallMs, ms);
+					durations.push_back(ms);
 				}
+				std::sort(durations.begin(), durations.end());
+				const double minCallMs = durations.front();
+				const double p50CallMs = durations[15];
+				const double p90CallMs = durations[28];
+				const double maxCallMs = durations.back();
 				Assert::IsFalse(liveMon.ReadyFor(15 + kCalls), L"precondition: the in-flight job is still not ready, so a wait would block");
-				const std::wstring timing = L"live present-path call min " + std::to_wstring(minCallMs) + L" ms, max " +
+				const std::wstring timing = L"live present-path call min " + std::to_wstring(minCallMs) + L" ms, p50 " +
+					std::to_wstring(p50CallMs) + L" ms, p90 " + std::to_wstring(p90CallMs) + L" ms, max " +
 					std::to_wstring(maxCallMs) + L" ms over " + std::to_wstring(kCalls) + L" calls; bound one 59.94p frame period " +
 					std::to_wstring(kSourceFramePeriodMs) + L" ms";
 				Logger::WriteMessage((timing + L"\n").c_str());
-				Assert::IsTrue(minCallMs < kSourceFramePeriodMs, (L"Live mode must never block present on in-flight analysis: " + timing).c_str());
+				Assert::IsTrue(p90CallMs < kSourceFramePeriodMs, (L"Live mode must never block present on in-flight analysis (p90): " + timing).c_str());
 				Assert::AreEqual<unsigned long long>(0, liveMon.DeterministicWaitCalls(), L"and still no deterministic wait");
+				Assert::AreEqual<unsigned long long>(0, liveMon.WaitsMissed(), L"and still zero missed waits after the 32-call loop");
 			}
 
 			// Opposing control A: deterministic mode on the exact same in-flight sequence 10 enters bounded wait

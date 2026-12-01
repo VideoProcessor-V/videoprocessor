@@ -98,10 +98,12 @@ namespace VideoProcessorTest
 		//   add / sub / multiply / divide: u |v|, u = 2^-24 (round to nearest); a non-dyadic constant: u |c x| more;
 		//   log2 (pow lowers to exp2(y log2 x)): t max(1, |log2 x|) absolute; exp2: t |v| relative; t = kTransUlp x 2^-23,
 		//   kTransUlp = 4 (2^-21 relative: the 21-bit accuracy D3D10+ requires of exp2 / log2; the upper end of the 2-4 ULP this test
-		//   quoted for D3D11 / FXC). Storage around the hook is read from the pictures themselves: when the active = 0 RGB pass-through
-		//   (the shader returns its input) is not bit-exact and every value of it is exactly representable in binary16, the picture
-		//   reaches the hook through an rgba16f intermediate, so each input channel carries one binary16 rounding (half-ULP at its
-		//   value); likewise the output store is a binary16 rounding when every output value is binary16-exact, else fp32 (u |v|).
+		//   quoted for D3D11 / FXC). Whether the pipeline stores intermediate FBOs in rgba32f or rgba16f is fixed by the
+		//   compile-time libplacebo FBO capability (PL_RENDER_PARAMS_FBO_FLOAT32 & PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32), never
+		//   inferred from SUT pixels. Sub-test B compares active=1 output against the active=0 pass-through rgbPass (which is
+		//   separately asserted bit-exact against rgbIn in fp32, or whole-frame consistent binary16 RNE/RTZ when rgba16f FBOs
+		//   are active), removing input upload rounding from the shader drift while modelling the single output store as
+		//   HalfUlpBinary16 (0.5 ULP under RNE), 2 * HalfUlpBinary16 (1.0 ULP under D3D11 RTZ), or fp32 (u |v|).
 		// Each value carries its sensitivity to every event (forward-mode, signed), so the inverse matrices of the round trip cancel
 		// as they do in the arithmetic; the bound is sum_i |d Ct / d eps_i| (likewise Cp). Nothing in it comes from a measurement.
 		// Magnitude (why it is far above the old 1e-5): the PQ encode multiplies a relative error of linear light by up to
@@ -194,35 +196,38 @@ namespace VideoProcessorTest
 			for (int r = 0; r < 3; ++r) rgb[r] = ELinToPq(ev, m, lin[r]);
 		}
 		inline double EBound(const ErrVal& x) { double s = 0.0; for (double g : x.g) s += std::fabs(g); return s; }
-		// The bound on |Ct_out - Ct_in| and |Cp_out - Cp_in| of one RGB-mode pixel: rgbIn is the fp32 input (exact), iOut the debanded
-		// intensity the shader wrote (its own mix: one rounding event of 3 u |I|).
+		// The bound on |Ct_out - Ct_pass| and |Cp_out - Cp_pass| of one RGB-mode pixel: rgbPass is the exact stored input
+		// entering the hook (checked bit-exact against rgbIn in fp32 or whole-frame RNE/RTZ binary16), iOut the debanded
+		// intensity the shader wrote (its own mix: one rounding event of 3 u |I|). When output16 is true (rgba16f FBO),
+		// the output store error is HalfUlpBinary16 (0.5 ULP, RNE) or 2 * HalfUlpBinary16 (1.0 ULP, D3D11 RTZ).
 		inline double HalfUlpBinary16(double v)
 		{
+			if (v == 0.0) return std::ldexp(1.0, -25);   // binary16 subnormal half-ULP = 0.5 * 2^-24
 			int e = 0;
-			std::frexp((std::max)(std::fabs(v), 1e-30), &e);   // |v| in [2^(e-1), 2^e)
+			std::frexp(std::fabs(v), &e);   // |v| in [2^(e-1), 2^e)
 			return 0.5 * std::ldexp(1.0, (std::max)(e - 1, -14) - 10);
 		}
-		inline bool Binary16Exact(float v)
+		inline float ToBinary16(float v, bool nearestEven)
 		{
-			if (v == 0.0f) return true;
+			if (v == 0.0f) return v;
 			int e = 0;
 			std::frexp(std::fabs(v), &e);
-			const double q = static_cast<double>(std::fabs(v)) / std::ldexp(1.0, (std::max)(e - 1, -14) - 10);
-			return q == std::floor(q);
+			const double spacing = std::ldexp(1.0, (std::max)(e - 1, -14) - 10);
+			const double q = static_cast<double>(v) / spacing;
+			return static_cast<float>((nearestEven ? std::nearbyint(q) : std::trunc(q)) * spacing);
 		}
-		inline std::array<double, 2> RgbModeChromaDriftBound(const double rgbIn[3], double iOut, bool input16, bool output16)
+		inline std::array<double, 2> RgbModeChromaDriftBound(const double rgbPass[3], double iOut, bool output16, bool outputRtz)
 		{
 			EEvents ev;
-			ErrVal in[3] = { { rgbIn[0], {} }, { rgbIn[1], {} }, { rgbIn[2], {} } };
-			if (input16)
-				for (ErrVal& c : in) c = ENew(ev, c.v, &c, 1.0, nullptr, 0.0, HalfUlpBinary16(c.v));
+			ErrVal in[3] = { { rgbPass[0], {} }, { rgbPass[1], {} }, { rgbPass[2], {} } };
 			ErrVal fwd[3];
 			ERgbToIctcp(ev, kGpuFp32, in, fwd);
 			const ErrVal iv{ iOut, {} };
 			const ErrVal back[3] = { ENew(ev, iOut, &iv, 1.0, nullptr, 0.0, 3.0 * kGpuFp32.u * std::fabs(iOut)), fwd[1], fwd[2] };
 			ErrVal out[3];
 			EIctcpToRgb(ev, kGpuFp32, back, out);
-			for (ErrVal& o : out) o = ENew(ev, o.v, &o, 1.0, nullptr, 0.0, output16 ? HalfUlpBinary16(o.v) : kGpuFp32.u * std::fabs(o.v));   // the store
+			const double b16Mul = outputRtz ? 2.0 : 1.0;   // RTZ: 1.0 ULP = 2 * HalfUlpBinary16; RNE: 0.5 ULP
+			for (ErrVal& o : out) o = ENew(ev, o.v, &o, 1.0, nullptr, 0.0, output16 ? (b16Mul * HalfUlpBinary16(o.v)) : kGpuFp32.u * std::fabs(o.v));   // the store
 			ErrVal measured[3];
 			ERgbToIctcp(ev, kExact, out, measured);
 			return { { EBound(measured[1]), EBound(measured[2]) } };
@@ -1067,34 +1072,47 @@ namespace VideoProcessorTest
 					}
 				}
 
-				// W6 fix B2: does the pipeline re-encode the picture around the hook? An active = 0 RGB pass-through answers it: the
-				// shader then returns its input, so any difference is the pipeline's (it decides the bound's input model below).
+				// SHOULD-1 & SHOULD-3: FBO precision comes from the compile-time libplacebo capability (matching lines 761 & 825),
+				// never inferred from SUT pixels (so an rgba32f -> rgba16f regression on Beta builds fails immediately).
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32) && defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+				static constexpr bool kBinary16Fbo = false;
+#else
+				static constexpr bool kBinary16Fbo = true;
+#endif
+				// Run active = 0 pass-through first: verify bit-exact fp32 (Beta) or whole-frame consistent binary16 RNE/RTZ
+				// (Standard), and use rgbPass as the exact stored input entering the hook so input upload rounding is separated
+				// cleanly from shader round-trip + output store drift.
 				BindPreDebandUniforms(debandHook.hook, false, kThrNorm, kRadius, true, false);
 				const std::vector<float> rgbPass = RenderRgba32fWithHook(
 					fixture, kW, kH, rgbIn, debandHook.hook, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
-				size_t passChanged = 0;
-				float passWorst = 0.0f;
-				bool pass16 = true;
+				float passDiffFp32 = 0.0f, passDiffRne = 0.0f, passDiffRtz = 0.0f;
 				for (size_t i = 0; i + 3 < rgbIn.size(); i += 4)
 					for (size_t c = 0; c < 3; ++c)
 					{
-						const float d = std::fabs(rgbPass[i + c] - rgbIn[i + c]);
-						if (d != 0.0f) ++passChanged;
-						passWorst = (std::max)(passWorst, d);
-						pass16 = pass16 && Binary16Exact(rgbPass[i + c]);
+						const float in = rgbIn[i + c], out = rgbPass[i + c];
+						passDiffFp32 = (std::max)(passDiffFp32, std::fabs(out - in));
+						if (kBinary16Fbo)
+						{
+							passDiffRne = (std::max)(passDiffRne, std::fabs(out - ToBinary16(in, true)));
+							passDiffRtz = (std::max)(passDiffRtz, std::fabs(out - ToBinary16(in, false)));
+						}
 					}
-				const bool input16 = passChanged > 0 && pass16;
-				Logger::WriteMessage((L"RGB-mode active = 0 pass-through: " + std::to_wstring(passChanged) + L" channel values changed, worst " +
-					std::to_wstring(passWorst) + (input16 ? L" (all binary16-exact: rgba16f storage before the hook)\n" :
-					passChanged > 0 ? L" (changed but not binary16: storage unmodelled, bound is the shader-only one)\n" : L" (bit-exact)\n")).c_str());
+				const bool outputRtz = kBinary16Fbo && (passDiffRtz == 0.0f && passDiffRne > 0.0f);
+				Logger::WriteMessage((L"RGB-mode active = 0 pass-through: fp32 diff=" + std::to_wstring(passDiffFp32) +
+					(kBinary16Fbo
+						? (L", rne diff=" + std::to_wstring(passDiffRne) + L", rtz diff=" + std::to_wstring(passDiffRtz) +
+							(outputRtz ? L" (rgba16f RTZ)\n" : L" (rgba16f RNE)\n"))
+						: L" (rgba32f FBO)\n")).c_str());
+				if (!kBinary16Fbo)
+					Assert::AreEqual(0.0f, passDiffFp32, 0.0f, L"Beta rgba32f FBO active=0 pass-through must be bit-exact fp32");
+				else
+					Assert::AreEqual(0.0f, (std::min)(passDiffRne, passDiffRtz), 0.0f,
+						L"Standard rgba16f FBO active=0 pass-through must match one consistent binary16 rounding mode (all RNE or all RTZ)");
+
 				BindPreDebandUniforms(debandHook.hook, true, kThrNorm, kRadius, true, false);
 				const std::vector<float> rgbOut = RenderRgba32fWithHook(
 					fixture, kW, kH, rgbIn, debandHook.hook, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
 				AssertAllRgbFinite(rgbOut, L"RGB mode active deband");
-				bool output16 = true;
-				for (size_t i = 0; i + 3 < rgbOut.size(); i += 4)
-					for (size_t c = 0; c < 3; ++c)
-						output16 = output16 && Binary16Exact(rgbOut[i + c]);
 
 				double bandedMaeRgb = 0.0;
 				double debandedMaeRgb = 0.0;
@@ -1109,29 +1127,30 @@ namespace VideoProcessorTest
 					for (int x = 0; x < kW; ++x)
 					{
 						const size_t idx = (static_cast<size_t>(y) * kW + static_cast<size_t>(x)) * 4u;
-						const double inPx[3] = { rgbIn[idx + 0], rgbIn[idx + 1], rgbIn[idx + 2] };
+						const double passPx[3] = { rgbPass[idx + 0], rgbPass[idx + 1], rgbPass[idx + 2] };
 						const double outPx[3] = { rgbOut[idx + 0], rgbOut[idx + 1], rgbOut[idx + 2] };
-						double inIctcp[3] = {};
+						double passIctcp[3] = {};
 						double outIctcp[3] = {};
-						Bt2020PqRgbToIctcp(inPx, inIctcp);
+						Bt2020PqRgbToIctcp(passPx, passIctcp);
 						Bt2020PqRgbToIctcp(outPx, outIctcp);
 
-						maxDiffCtRgb = (std::max)(maxDiffCtRgb, std::fabs(outIctcp[1] - inIctcp[1]));
-						maxDiffCpRgb = (std::max)(maxDiffCpRgb, std::fabs(outIctcp[2] - inIctcp[2]));
-						// W6 fix B2: the per-pixel derived bound (RgbModeChromaDriftBound above).
-						const std::array<double, 2> bound = RgbModeChromaDriftBound(inPx, outIctcp[0], input16, output16);
+						maxDiffCtRgb = (std::max)(maxDiffCtRgb, std::fabs(outIctcp[1] - passIctcp[1]));
+						maxDiffCpRgb = (std::max)(maxDiffCpRgb, std::fabs(outIctcp[2] - passIctcp[2]));
+						// W6 fix B2 / SHOULD-1: per-pixel derived bound against rgbPass (exact hook input) with
+						// output store modelled as fp32 (Beta), HalfUlpBinary16 (RNE), or FullUlpBinary16 = 2*HalfUlp (RTZ).
+						const std::array<double, 2> bound = RgbModeChromaDriftBound(passPx, outIctcp[0], kBinary16Fbo, outputRtz);
 						maxBoundCt = (std::max)(maxBoundCt, bound[0]);
 						maxBoundCp = (std::max)(maxBoundCp, bound[1]);
-						const double ratio = (std::max)(std::fabs(outIctcp[1] - inIctcp[1]) / bound[0], std::fabs(outIctcp[2] - inIctcp[2]) / bound[1]);
+						const double ratio = (std::max)(std::fabs(outIctcp[1] - passIctcp[1]) / bound[0], std::fabs(outIctcp[2] - passIctcp[2]) / bound[1]);
 						if (ratio > 1.0) ++overBound;
 						if (ratio > worstRatio) { worstRatio = ratio; worstX = x; worstY = y; }
 
 						if (x >= kMargin && x < kW - kMargin && y >= kMargin && y < kH - kMargin)
 						{
 							const double gt = smoothI(x);
-							bandedMaeRgb += std::fabs(inIctcp[0] - gt);
+							bandedMaeRgb += std::fabs(passIctcp[0] - gt);
 							debandedMaeRgb += std::fabs(outIctcp[0] - gt);
-							maxDiffIRgb = (std::max)(maxDiffIRgb, std::fabs(outIctcp[0] - inIctcp[0]));
+							maxDiffIRgb = (std::max)(maxDiffIRgb, std::fabs(outIctcp[0] - passIctcp[0]));
 							++rgbInteriorCount;
 						}
 					}
@@ -1173,37 +1192,31 @@ namespace VideoProcessorTest
 				Assert::IsTrue(std::fabs(naiveIctcp[1] - origIctcp[1]) > 0.01,
 					L"Negative control: naive RGB blur across chroma edge must distort Ct > 0.01");
 
-				// Active = 0.0 negative control on the exact same RGB frame.
+				// Active = 0.0 negative control on the exact same RGB frame (SHOULD-1: whole-frame rounding-mode
+				// consistency across all channels — never per-channel RNE/RTZ mixing).
 				BindPreDebandUniforms(debandHook.hook, false, kThrNorm, kRadius, true, false);
 				const std::vector<float> rgbOff = RenderRgba32fWithHook(
 					fixture, kW, kH, rgbIn, debandHook.hook, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
-				// W6 fix B2 (S6): byte-identical to the input AS STORED. With the rgba16f intermediate detected above (input16) the
-				// pass-through is the input converted to binary16. D3D11 lets that float32 -> float16 conversion round to nearest even
-				// OR toward zero (D3D11.3 functional spec, 16-bit float rules; the counts of each are logged): each value must be
-				// EXACTLY one of those two conversions of its own input (no tolerance); otherwise (no binary16 storage) the input itself.
-				auto toBinary16 = [](float v, bool nearestEven) -> float {
-					if (v == 0.0f) return v;
-					int e = 0;
-					std::frexp(std::fabs(v), &e);
-					const double spacing = std::ldexp(1.0, (std::max)(e - 1, -14) - 10);
-					const double q = static_cast<double>(v) / spacing;
-					return static_cast<float>((nearestEven ? std::nearbyint(q) : std::trunc(q)) * spacing);
-				};
-				float maxRgbOffDiff = 0.0f;
-				size_t asNearest = 0, asTruncated = 0;
+				float maxDiffFp32 = 0.0f, maxDiffRne = 0.0f, maxDiffRtz = 0.0f;
 				for (size_t i = 0; i + 3 < rgbIn.size(); i += 4)
 					for (int c = 0; c < 3; ++c)
 					{
 						const float in = rgbIn[i + static_cast<size_t>(c)], out = rgbOff[i + static_cast<size_t>(c)];
-						if (!input16) { maxRgbOffDiff = (std::max)(maxRgbOffDiff, std::fabs(out - in)); continue; }
-						const float rne = toBinary16(in, true), rtz = toBinary16(in, false);
-						if (out == rne) ++asNearest;
-						else if (out == rtz) ++asTruncated;
-						maxRgbOffDiff = (std::max)(maxRgbOffDiff, (std::min)(std::fabs(out - rne), std::fabs(out - rtz)));
+						if (!kBinary16Fbo)
+							maxDiffFp32 = (std::max)(maxDiffFp32, std::fabs(out - in));
+						else
+						{
+							maxDiffRne = (std::max)(maxDiffRne, std::fabs(out - ToBinary16(in, true)));
+							maxDiffRtz = (std::max)(maxDiffRtz, std::fabs(out - ToBinary16(in, false)));
+						}
 					}
-				Logger::WriteMessage((L"RGB-mode active = 0 control: " + std::to_wstring(asNearest) + L" values = nearest-even binary16, " +
-					std::to_wstring(asTruncated) + L" = truncated binary16 only (input16 " + (input16 ? L"yes" : L"no") + L")\n").c_str());
-				Assert::AreEqual(0.0f, maxRgbOffDiff, 0.0f, L"Negative control: RGB mode active=0 must be byte-identical to the input as stored");
+				const float maxRgbOffDiff = kBinary16Fbo ? (std::min)(maxDiffRne, maxDiffRtz) : maxDiffFp32;
+				Logger::WriteMessage((L"RGB-mode active = 0 control: " +
+					(kBinary16Fbo
+						? (L"maxDiffRne=" + std::to_wstring(maxDiffRne) + L", maxDiffRtz=" + std::to_wstring(maxDiffRtz) + L" (rgba16f FBO)\n")
+						: (L"maxDiffFp32=" + std::to_wstring(maxDiffFp32) + L" (rgba32f FBO)\n"))).c_str());
+				Assert::AreEqual(0.0f, maxRgbOffDiff, 0.0f,
+					L"Negative control: RGB mode active=0 must be bit-exact fp32 (Beta) or whole-frame consistent binary16 RNE/RTZ (Standard)");
 			}
 
 			fixture.CaptureLog(nullptr);

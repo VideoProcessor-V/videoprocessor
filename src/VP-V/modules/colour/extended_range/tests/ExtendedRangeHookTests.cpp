@@ -3,9 +3,14 @@
 //
 // VP-V GPU hook tests (moved out of Bill's LibplaceboLutParserTests.cpp; test names unchanged).
 #include "pch.h"
+#include <VP-V/core/StatusText.h>
+#include <VP-V/tests/SettingsTestSupport.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/modules/colour/extended_range/ExtendedRangeStage.h>
 #include <vprenderer/PassTimerHook.h>
+
+#include <chrono>
+#include <thread>
 
 namespace VideoProcessorTest
 {
@@ -34,8 +39,10 @@ namespace VideoProcessorTest
 			ExtendedRangeStage::Stage stage;
 			std::vector<const pl_hook*> hooks;
 			pl_color_space source = space(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24);
-			stage.Prepare(f, source, target, hooks);
-			Assert::IsTrue(stage.StatusShown(&timers).empty(), L"nothing published before the timer was bound");
+			// First/paused Ctrl+I open (statusTimers still nullptr during Prepare): non-cost status publishes immediately.
+			Assert::IsTrue(stage.Prepare(f, source, target, hooks), L"an SDR power-gamma frame is carried");
+			Assert::AreEqual(std::string("kept (cost not measured yet)"), stage.StatusShown(&timers),
+				L"first/paused Ctrl+I open must show non-cost status even before statusTimers is bound");
 			source = space(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24);
 			hooks.clear();
 			Assert::IsTrue(stage.Prepare(f, source, target, hooks), L"an SDR power-gamma frame is carried");
@@ -50,9 +57,76 @@ namespace VideoProcessorTest
 			source = space(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24);
 			hooks.clear();
 			measured.Prepare(f, source, target, hooks);
+			const std::string expectedCost = "kept (GPU 0.600 ms avg per timed frame over 2 passes, 1 in 4 sampled)";
 			const std::string kept = measured.StatusShown(&timers);
-			Assert::AreEqual(std::string("kept (GPU 0.600 ms avg per timed frame over 2 passes, 1 in 4 sampled)"), kept,
-				std::wstring(kept.begin(), kept.end()).c_str());
+			Assert::AreEqual(expectedCost, kept, std::wstring(kept.begin(), kept.end()).c_str());
+
+			// SHOULD-7: 30 s PassTimerHook::DueReadout() clears acc; once the 1 s readout throttle expires,
+			// PublishStatus must retain the last measured costText instead of flickering back to unmeasured.
+			timers.acc.Clear();
+			{
+				// Negative control: a fresh stage querying the cleared accumulator sees no sample.
+				ExtendedRangeStage::Stage freshAfterClear;
+				freshAfterClear.StatusShown(&timers);
+				pl_color_space negSrc = space(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24);
+				std::vector<const pl_hook*> negHooks;
+				freshAfterClear.Prepare(f, negSrc, target, negHooks);
+				Assert::AreEqual(std::string("kept (cost not measured yet)"), freshAfterClear.StatusShown(&timers),
+					L"negative control: cleared accumulator genuinely has no measured cost");
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(1050));
+			source = space(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24);
+			hooks.clear();
+			measured.Prepare(f, source, target, hooks);
+			const std::string retained = measured.StatusShown(&timers);
+			Assert::AreEqual(expectedCost, retained,
+				L"clearing passTimerHook.acc (30 s DueReadout) must retain the last measured costText");
+
+			// SHOULD-7: Release() clears shown, published, costText, costNextSeconds, and statusTimers.
+			measured.Release();
+			Assert::IsTrue(measured.StatusShown(&timers).empty(), L"Release() must clear published BTB/WTW status");
+			source = space(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24);
+			hooks.clear();
+			measured.Prepare(f, source, target, hooks);
+			Assert::AreEqual(std::string("kept (cost not measured yet)"), measured.StatusShown(&timers),
+				L"after Release(), costText must be cleared so a fresh empty timer reports unmeasured");
+
+			// MUST-1: live VP-V -> Original switch while paused (no new Prepare) must be silent on Original
+			// and never emit a stale btb_wtw value or empty btb_wtw= key on the status wire.
+			{
+				const std::string methods = SettingsTestSupport::ReadFile(
+					SettingsTestSupport::RepoRoot() + "src\\VP-V\\modules\\control\\diagnostics\\StatusMethods.inl");
+				Assert::IsFalse(methods.empty(), L"StatusMethods.inl must be readable from repository root");
+				Assert::IsTrue(
+					methods.find("if (m_impl && !m_impl->pipelineSlots.OriginalPathway()) lines.btbWtw.Set(") != std::string::npos,
+					L"StatusMethods.inl must gate lines.btbWtw on !OriginalPathway() matching lines.appearance");
+
+				// Negative control: without the !OriginalPathway() gate, a paused switch leaks stale VP-V text
+				// and a cold Original start leaks an empty btb_wtw= wire entry.
+				const std::string stale = stage.StatusShown(&timers);
+				Assert::IsFalse(stale.empty(), L"negative control: stage retains VP-V status when paused without a new frame");
+				VpStatusText::RendererLines<char> unguardedPaused;
+				unguardedPaused.btbWtw.Set(true, stale);
+				Assert::IsTrue(VpStatusText::ComposeRendererModule(unguardedPaused).find("btb_wtw=kept") != std::string::npos,
+					L"negative control: unguarded paused switch leaks stale btb_wtw onto Original");
+				VpStatusText::RendererLines<char> unguardedCold;
+				unguardedCold.btbWtw.Set(true, "");
+				Assert::AreEqual(std::string("btb_wtw="), VpStatusText::ComposeRendererModule(unguardedCold),
+					L"negative control: unguarded cold Original emits empty btb_wtw= wire key");
+
+				// Guarded Original pathway (!OriginalPathway() is false): lines.btbWtw stays unknown -> absent on wire & Ctrl+I.
+				VpStatusText::RendererLines<char> guardedOriginal;
+				const std::string wire = VpStatusText::ComposeRendererModule(guardedOriginal);
+				Assert::IsTrue(wire.find("btb_wtw") == std::string::npos,
+					L"guarded Original pathway must omit btb_wtw completely from the status wire");
+				const VpStatusText::RendererLines<char> parsed = VpStatusText::ReadRendererModule(wire);
+				Assert::IsFalse(parsed.btbWtw.known);
+				VpStatusText::CtrlILines<char> ctrlI;
+				ctrlI.btbWtw = parsed.btbWtw.text;
+				const VpStatusText::CtrlIRows<char> rows = VpStatusText::BuildCtrlIRows(ctrlI);
+				for (const auto& row : rows.afterShaders)
+					Assert::IsTrue(row.label != "BTB/WTW:", L"Original pathway must not display a BTB/WTW Ctrl+I row");
+			}
 
 			ExtendedRangeStage::Stage hdr;
 			hdr.StatusShown(&timers);

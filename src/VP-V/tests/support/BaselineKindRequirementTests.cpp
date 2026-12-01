@@ -12,6 +12,7 @@
 #include <windows.h>
 
 #include <cstdlib>
+#include <fstream>
 #include <string>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -111,6 +112,35 @@ namespace Tests
 			// Positive control: the same DLL is accepted when the expected API equals what it reports (0).
 			Assert::IsTrue(HardwarePrerequisites::BaselineRendererProblem(kProbeEnv, 0, path, kind).empty(), L"matching API -> runs");
 			Assert::AreEqual(kernel, path, L"path returned");
+
+			// SHOULD-9: an unloadable/corrupt file must fail with Kind::BaselineIncompatible and the Win32 error
+			// from LoadLibraryExA even when expectedApi == 0 (never swallowed as API 0).
+			struct ScopedTempFile
+			{
+				std::string file;
+				~ScopedTempFile() { if (!file.empty()) DeleteFileA(file.c_str()); }
+			};
+			ScopedTempFile corrupt{ std::string(temp) + "vp-a1-corrupt-baseline-" + std::to_string(GetCurrentProcessId()) + ".dll" };
+			{
+				std::ofstream out(corrupt.file, std::ios::binary | std::ios::trunc);
+				out << "not a valid PE image";
+			}
+			probe.Set(corrupt.file.c_str());
+			kind = HP::Hardware;
+			const std::string loadErrZero = HardwarePrerequisites::BaselineRendererProblem(kProbeEnv, 0, path, kind);
+			Assert::IsTrue(kind == HP::BaselineIncompatible, L"unloadable file -> Kind::BaselineIncompatible");
+			Assert::IsTrue(loadErrZero.find("cannot load baseline DLL ") != std::string::npos,
+				std::wstring(loadErrZero.begin(), loadErrZero.end()).c_str());
+			Assert::IsTrue(loadErrZero.find("(Win32 error ") != std::string::npos,
+				std::wstring(loadErrZero.begin(), loadErrZero.end()).c_str());
+			Assert::IsTrue(loadErrZero.find("renderer API 0") == std::string::npos,
+				L"LoadLibraryExA failure must not be misreported as renderer API 0");
+			kind = HP::Hardware;
+			const std::string loadErr34 = HardwarePrerequisites::BaselineRendererProblem(kProbeEnv, 34, path, kind);
+			Assert::IsTrue(kind == HP::BaselineIncompatible);
+			Assert::IsTrue(loadErr34.find("cannot load baseline DLL ") != std::string::npos &&
+				loadErr34.find("(Win32 error ") != std::string::npos,
+				std::wstring(loadErr34.begin(), loadErr34.end()).c_str());
 		}
 
 		TEST_METHOD(BaselineRendererOrSkipReturnsFalseWithoutTheRequirement)

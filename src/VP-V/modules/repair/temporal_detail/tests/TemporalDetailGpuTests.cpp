@@ -638,7 +638,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 	// over 3 x 3 blocks and interpolates them bilinearly (a wider support again), so the exact claim runs with it off.
 	std::vector<Plane> RunTdPlantedN(GpuDevice& dev, const std::vector<Plane>& frames, bool tamper, float value, int bx, int by,
 		std::vector<float>* hardAtBlock = nullptr, int* slots = nullptr, int channel = 0, std::vector<float>* evAAtBlock = nullptr,
-		std::vector<float>* evBAtBlock = nullptr, int radius = 0, bool guard = true)
+		std::vector<float>* evBAtBlock = nullptr, int radius = 0, bool guard = true, double grainBudget = kGrainBudget)
 	{
 		pl_gpu gpu = dev.Gpu();
 		pl_tex bwdTex = UploadPair(gpu, MotionPair::Uniform(kW, kH, 16.0, -0.3, 0.0));
@@ -673,6 +673,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 			gp.planeLines = 1080.0;
 			gp.backward.tex = bwdTex;
 			gp.guard = guard;
+			gp.grainBudget = grainBudget;
 			gp.grain = RegionEvidence::GrainView(&shared);
 			pl_frame o{};
 			Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(tex), gp, o), Wide(module.LastError()).c_str());
@@ -1837,6 +1838,12 @@ namespace VideoProcessorTest
 			const double controlNoGuardBlock = WorstInBlock(controlNoGuard, frames, bestX, bestY, false, 0);
 			LogF("control, guard off: the block changes by up to %.4f codes", controlNoGuardBlock);
 			Assert::IsTrue(controlNoGuardBlock > 0.25, L"control, guard off: the transfer changes the block (the support claim is not vacuous)");
+			// Precompute the CPU grain-free structure bands (GrainSplit::Compute) so the kTransferBody TD_PIXEL_CAP
+			// bound below is derived directly from the input stream's structure amplitude (zero magic numbers).
+			std::vector<GrainSplit::Split> frameSplits;
+			frameSplits.reserve(frames.size());
+			for (const Plane& fr : frames)
+				frameSplits.push_back(GrainSplit::Compute(fr, 1.0, 16));
 			const float values[3] = { std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity() };
 			const char* const names[3] = { "NaN", "+inf", "-inf" };
 			for (int k = 0; k < 3; ++k)
@@ -1879,37 +1886,105 @@ namespace VideoProcessorTest
 				LogF((std::string("N = ") + names[k] + ": %.0f pixels on a new rail; worst excess over the control %.4f codes at block (%.0f, %.0f)").c_str(),
 					static_cast<double>(railHits), excess, static_cast<double>(exX), static_cast<double>(exY));
 				Assert::IsTrue(railHits == 0, Wide(std::string("N = ") + names[k] + ": no pixel anywhere goes wrong (no output on a rail its input is not on)").c_str());
-				// W6 fix B2 (waiver-full part 01 item 2, cddc39314; TD lead 6 cleared 11-29): where a closed block may change the picture
-				// at all, DERIVED from kTransferBody's support. A pixel p reads exactly its four nearest blocks (g = (p + 0.5) / B - 0.5,
-				// nb = floor(g) + {0, 1}), and the renormalisation (beta = min(1, budget / amp), the pixel cap on P = pred / wpix) runs
-				// over those four only. So with the guard off a pixel whose four blocks exclude the planted block (x outside
-				// [16 (bx - 1) + 8, 16 (bx + 1) + 8), likewise y) is bit-exact the control, on every frame; the renormalised rise is
-				// confined to the planted block and the halves of its 8 neighbours next to it. With the guard on, its add-back pools
-				// 3 x 3 tile sums and reads them bilinearly, so the support widens by one block on each side (a 5 x 5 window).
-				// Anything outside these supports (a NaN / inf that leaks into a frame-wide sum, a global renormalisation) fails.
-				const std::vector<Plane> plantedNoGuard = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false);
+				// W6 fix B2 / T1 MUST-6 (TD lead 6 cleared 11-29):
+				// 1. Spatial locality (guard off): in kTransferBody, each pixel p reads its 4 bilinear blocks
+				//    g = (p + 0.5) / 16 - 0.5, nb = floor(g) + {0, 1}, so pixels outside
+				//    inBilinear = [16*(bx-1)+8, 16*(bx+1)+8) x [16*(by-1)+8, 16*(by+1)+8) are bit-exact controlNoGuard.
+				// 2. Per-pixel amplitude law inside inBilinear (guard off, boost off):
+				//    (a) Pixel cap (kTransferBody:892-895): planted block has weight 0, so open blocks have
+				//        wpix <= (1 - omB(x, y)) * strength (strength = 1). Since dv = (clamp(P + tr, -cap, cap) - P) * wpix
+				//        with cap = kPixelCap * max(|P|, refMax) and |P|, refMax <= kGainHi * 1.25 * maxPatch(|s1|+|s2|)
+				//        (1.25 = 1D Catmull-Rom L1 norm; vy == 0, patch radius covers 8x8 DCT + 4 px pan),
+				//        |dv| <= (kPixelCap + 1) * (1 - omB) * kGainHi * 1.25 * maxPatch(|s1|+|s2|) + 0.5/64.
+				//    (b) Grain budget renormalisation (kTransferBody:889-891): beta = min(1, kGrainBudget / amp) in [0, 1].
+				//        With guard off, grainBudget feeds ONLY beta (zero cross-frame state feedback). Comparing against
+				//        plantedNoBudget (grainBudget = 0 -> beta = 1, exact same planted input): because |P| <= cap,
+				//        |clamp(P + beta*tr, -cap, cap) - P| <= |clamp(P + tr, -cap, cap) - P| at every pixel, so
+				//        |dv_budgeted| <= |dv_noBudget| + 1/64 everywhere AND worstInsidePlanted < worstInsideNoBudget
+				//        (deleting beta makes plantedNoGuard == plantedNoBudget and immediately fails this assertion).
+				// 3. Exact causal guard support (guard on):
+				//    On frames t < t0 (before the planted block's transfer opens), planted[t] == control[t] everywhere.
+				//    On the first affected frame t0 (m = 0): delta changes in inBilinear (blocks bx+-1) -> gsum in bx+-1 ->
+				//    kGuardEmaBody pools +-1 so kback changes in bx+-2, kGuardPoolBody updates st.guard in bx+-2 ->
+				//    kApplyBody reads kback bilinearly into [16*(bx-3)+8, 16*(bx+3)+8).
+				//    By induction on m = t - t0 >= 0 (including TD_LAG prevg Catmull-Rom +-2 px + 0.3 px pan, which stays
+				//    strictly within block bx+-(2m+1) since 8-3=5>=0 and 8+3=11<16): at frame t0 + m, kApplyBody's exact
+				//    causal support is [16*(bx-(2m+3))+8, 16*(bx+(2m+3))+8) x [16*(by-(2m+3))+8, 16*(by+(2m+3))+8).
+				const std::vector<Plane> plantedNoGuard = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, kGrainBudget);
+				const std::vector<Plane> plantedNoBudget = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, 0.0);
+				size_t firstAffectedFrame = planted.size();
+				for (size_t t = 0; t < plantedNoGuard.size() && firstAffectedFrame == planted.size(); ++t)
+					for (int y = 0; y < kH && firstAffectedFrame == planted.size(); ++y)
+						for (int x = 0; x < kW; ++x)
+							if (plantedNoGuard[t].at(x, y) != controlNoGuard[t].at(x, y))
+							{
+								firstAffectedFrame = t;
+								break;
+							}
 				int outsideNoGuard = 0, outsideGuard = 0, insideChanged = 0;
-				double worstInsideRise = 0.0;
+				int pixelCapViolations = 0, budgetMonotonicViolations = 0;
+				double worstInsideRise = 0.0, worstInsidePlanted = 0.0, worstInsideNoBudget = 0.0;
+				double worstPixelCapRatio = 0.0;
 				for (size_t t = 0; t < planted.size(); ++t)
 					for (int y = 0; y < kH; ++y)
 						for (int x = 0; x < kW; ++x)
 						{
 							const bool inBilinear = x >= 16 * (bestX - 1) + 8 && x < 16 * (bestX + 1) + 8 && y >= 16 * (bestY - 1) + 8 && y < 16 * (bestY + 1) + 8;
-							const bool inGuardWindow = x / 16 >= bestX - 2 && x / 16 <= bestX + 2 && y / 16 >= bestY - 2 && y / 16 <= bestY + 2;
 							const double dNoGuard = plantedNoGuard[t].at(x, y) - controlNoGuard[t].at(x, y);
 							if (!inBilinear && dNoGuard != 0.0) ++outsideNoGuard;
 							if (inBilinear && dNoGuard != 0.0) ++insideChanged;
-							if (!inGuardWindow && planted[t].at(x, y) != control[t].at(x, y)) ++outsideGuard;
+							bool inCausalGuard = false;
+							if (firstAffectedFrame < planted.size() && t >= firstAffectedFrame)
+							{
+								const int m = static_cast<int>(t - firstAffectedFrame);
+								const int r = 2 * m + 3;
+								inCausalGuard = x >= 16 * (bestX - r) + 8 && x < 16 * (bestX + r) + 8 &&
+									y >= 16 * (bestY - r) + 8 && y < 16 * (bestY + r) + 8;
+							}
+							if (!inCausalGuard && planted[t].at(x, y) != control[t].at(x, y)) ++outsideGuard;
 							if (inBilinear)
-								worstInsideRise = (std::max)(worstInsideRise,
-									std::fabs(plantedNoGuard[t].at(x, y) - frames[t].at(x, y)) - std::fabs(controlNoGuard[t].at(x, y) - frames[t].at(x, y)));
+							{
+								const double absPlanted = std::fabs(plantedNoGuard[t].at(x, y) - frames[t].at(x, y));
+								const double absNoBudget = std::fabs(plantedNoBudget[t].at(x, y) - frames[t].at(x, y));
+								const double absControl = std::fabs(controlNoGuard[t].at(x, y) - frames[t].at(x, y));
+								worstInsideRise = (std::max)(worstInsideRise, absPlanted - absControl);
+								worstInsidePlanted = (std::max)(worstInsidePlanted, absPlanted);
+								worstInsideNoBudget = (std::max)(worstInsideNoBudget, absNoBudget);
+								if (absPlanted > absNoBudget + 1.0 / 64.0)
+									++budgetMonotonicViolations;
+								const double gx = (x + 0.5) / 16.0 - 0.5;
+								const double gy = (y + 0.5) / 16.0 - 0.5;
+								const double omB = (std::max)(0.0, 1.0 - std::fabs(gx - bestX)) * (std::max)(0.0, 1.0 - std::fabs(gy - bestY));
+								double patchStructMax = 0.0;
+								const int x0 = (std::max)(0, x - 12), x1 = (std::min)(kW - 1, x + 8);
+								const int y0 = (std::max)(0, y - 8), y1 = (std::min)(kH - 1, y + 8);
+								for (size_t s = 0; s < t; ++s)
+									for (int yy = y0; yy <= y1; ++yy)
+										for (int xx = x0; xx <= x1; ++xx)
+										{
+											const double mag = std::fabs(frameSplits[s].s1.at(xx, yy)) + std::fabs(frameSplits[s].s2.at(xx, yy));
+											if (mag > patchStructMax) patchStructMax = mag;
+										}
+								const double pixelCapBound = (kPixelCap + 1.0) * (1.0 - omB) * kGainHi * 1.25 * patchStructMax + 0.5 / 64.0;
+								if (pixelCapBound > 0.0)
+									worstPixelCapRatio = (std::max)(worstPixelCapRatio, absPlanted / pixelCapBound);
+								if (absPlanted > pixelCapBound || absNoBudget > pixelCapBound)
+									++pixelCapViolations;
+							}
 						}
-				LogF((std::string("N = ") + names[k] + ": guard off, %.0f pixels changed outside the bilinear support (%.0f inside, worst rise %.4f codes); "
-					"guard on, %.0f changed outside the 5 x 5 window").c_str(), static_cast<double>(outsideNoGuard), static_cast<double>(insideChanged),
-					worstInsideRise, static_cast<double>(outsideGuard));
-				Assert::IsTrue(insideChanged > 0, Wide(std::string("N = ") + names[k] + ": non-vacuity: closing the block changes its bilinear support").c_str());
+				LogF((std::string("N = ") + names[k] + ": guard off, %.0f outside bilinear (%.0f inside, first frame %.0f, worst rise %.4f); guard on, %.0f outside causal").c_str(),
+					static_cast<double>(outsideNoGuard), static_cast<double>(insideChanged),
+					static_cast<double>(firstAffectedFrame), worstInsideRise, static_cast<double>(outsideGuard));
+				LogF((std::string("N = ") + names[k] + ": inside amplitude %.4f vs unbudgeted %.4f codes (max pixel-cap ratio %.3f)").c_str(),
+					worstInsidePlanted, worstInsideNoBudget, worstPixelCapRatio);
+				Assert::IsTrue(insideChanged > 0 && firstAffectedFrame < planted.size(),
+					Wide(std::string("N = ") + names[k] + ": non-vacuity: closing the block changes its bilinear support").c_str());
 				Assert::AreEqual(0, outsideNoGuard, Wide(std::string("N = ") + names[k] + ": guard off, the closed block changes nothing outside its four-block bilinear support").c_str());
-				Assert::AreEqual(0, outsideGuard, Wide(std::string("N = ") + names[k] + ": guard on, the closed block changes nothing outside the guard's 5 x 5 block window").c_str());
+				Assert::AreEqual(0, pixelCapViolations, Wide(std::string("N = ") + names[k] + ": every pixel inside inBilinear obeys kTransferBody's TD_PIXEL_CAP * (1 - omB) bound").c_str());
+				Assert::AreEqual(0, budgetMonotonicViolations, Wide(std::string("N = ") + names[k] + ": grain_budget beta <= 1 never exceeds unbudgeted transfer").c_str());
+				Assert::IsTrue(worstInsidePlanted < worstInsideNoBudget,
+					Wide(std::string("N = ") + names[k] + ": kGrainBudget renormalisation strictly bounds inBilinear amplitude below the unbudgeted negative control (deleting beta fails)").c_str());
+				Assert::AreEqual(0, outsideGuard, Wide(std::string("N = ") + names[k] + ": guard on, the closed block changes nothing outside the exact causal support [16*(b-(2m+3))+8, 16*(b+(2m+3))+8)").c_str());
 			}
 		}
 
