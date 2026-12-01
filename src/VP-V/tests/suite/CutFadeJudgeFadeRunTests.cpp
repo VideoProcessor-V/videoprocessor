@@ -589,7 +589,7 @@ namespace CutFadeJudgeFadeRunTestsNs
 	TEST_CLASS(CutFadeJudgeFadeRunTests)
 	{
 	public:
-		TEST_METHOD(UnitVersionIsFive)
+		TEST_METHOD(UnitVersionIsSix)
 		{
 			Assert::AreEqual(6u, VpUnit::CutFadeJudge::kUnitVersion, L"U7 v6 U7_FADE_CONFIRMED confirmed-fade lag-gate parity with FadeFit (6, after v5 D4/D5/D6/D8 rules, v4 576-cell spatial affine fade law, v3 multi-frame fade, and v2 T2 sequence law)");
 		}

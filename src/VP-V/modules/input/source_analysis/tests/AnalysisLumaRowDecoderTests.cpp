@@ -10,7 +10,6 @@
 
 #include <AnalysisFrame.h>
 #include <AnalysisLumaSource.h>
-#include <vprenderer/DolbyVisionTunnelUnpackReference.h>
 
 #include <algorithm>
 #include <array>
@@ -251,10 +250,10 @@ namespace Tests
 	TEST_CLASS(AnalysisLumaRowDecoderTests)
 	{
 	public:
-		// Primary RED -> GREEN + same-input negative control (Rule 3):
-		// On the Original pathway (limitedDomain == false), YCbCr formats MUST NOT remap codes even if
-		// fullRangeYuv == true; flipping ONLY limitedDomain = true on the exact same pixel buffer MUST remap.
-		TEST_METHOD(OriginalPathwayNeverRemapsYuvEvenWhenFullRangeYuvFlagIsSet)
+		// Direct YCbCr SampleLumaRow / PlaneLuma / SampleLuma parity with Sample() across fullRangeYuv={false,true},
+		// including limitedDomain=false (the LedDriveMeasurementTests / Bill AnalysisLumaSource caller pattern),
+		// with a same-input negative control flipping ONLY fullRangeYuv (Rule 3).
+		TEST_METHOD(YuvFullRangeRemapMatchesSampleEvenWhenLimitedDomainIsFalse)
 		{
 			constexpr int W = 6, H = 2;
 			const std::vector<uint16_t> codes = {
@@ -310,40 +309,53 @@ namespace Tests
 				src.encoding = c.enc;
 				src.colorspace = ColorSpace::REC_709;
 				src.range = AnalysisLumaRange::Full;
-				src.fullRangeYuv = true;
+				src.fullRangeYuv = false;
 				src.limitedDomain = false;
 
 				const uint16_t rawWhite = c.isEightBit ? 1020u : 1023u;
 				const uint16_t mappedWhite = c.isEightBit ? FullLumaToLimited(1020, 1) : 940u;
 
-				// Original pathway (limitedDomain == false): unmapped codes preserved bit-exact.
+				// Unmapped full-range YCbCr (fullRangeYuv == false): raw codes preserved bit-exact and match Sample().
 				Assert::IsFalse(src.MapsToLimitedDomain(), c.name);
 				Assert::IsTrue(src.CodesFullRange(), c.name);
 				Assert::IsTrue(src.CodesRange() == AnalysisLumaRange::Full, c.name);
 
-				uint16_t rowOrig[3] = { 0xFFFFu, 0xFFFFu, 0xFFFFu };
-				Assert::IsTrue(src.SampleLumaRow(0, 0, 3, rowOrig), c.name);
-				Assert::AreEqual<unsigned>(0u, rowOrig[0], c.name);
-				Assert::AreEqual<unsigned>(512u, rowOrig[1], c.name);
-				Assert::AreEqual<unsigned>(rawWhite, rowOrig[2], c.name);
+				uint16_t rowUnmapped[3] = { 0xFFFFu, 0xFFFFu, 0xFFFFu };
+				Assert::IsTrue(src.SampleLumaRow(0, 0, 3, rowUnmapped), c.name);
+				Assert::AreEqual<unsigned>(0u, rowUnmapped[0], c.name);
+				Assert::AreEqual<unsigned>(512u, rowUnmapped[1], c.name);
+				Assert::AreEqual<unsigned>(rawWhite, rowUnmapped[2], c.name);
+				for (int i = 0; i < 3; ++i)
+				{
+					AnalysisLumaSample s{};
+					Assert::IsTrue(src.Sample(i, 0, s), c.name);
+					Assert::AreEqual<unsigned>(s.luma, rowUnmapped[i], c.name);
+				}
 				Assert::AreEqual<unsigned>(0u, src.PlaneLuma(0), c.name);
 				Assert::AreEqual<unsigned>(512u, src.PlaneLuma(512), c.name);
 				Assert::AreEqual<unsigned>(1023u, src.PlaneLuma(1023), c.name);
 
-				// Same-input negative control (Rule 3): flip ONLY limitedDomain = true on exact same buffer.
-				src.limitedDomain = true;
+				// Same-input negative control (Rule 3): flip ONLY fullRangeYuv = true (keeping limitedDomain = false)
+				// on the exact same pixel buffer; SampleLumaRow/PlaneLuma MUST remap identically to Sample().
+				src.fullRangeYuv = true;
 				Assert::IsTrue(src.MapsToLimitedDomain(), c.name);
 				Assert::IsFalse(src.CodesFullRange(), c.name);
 				Assert::IsTrue(src.CodesRange() == AnalysisLumaRange::Limited, c.name);
 
-				uint16_t rowLimited[3] = { 0xFFFFu, 0xFFFFu, 0xFFFFu };
-				Assert::IsTrue(src.SampleLumaRow(0, 0, 3, rowLimited), c.name);
-				Assert::AreEqual<unsigned>(64u, rowLimited[0], c.name);
-				Assert::AreEqual<unsigned>(502u, rowLimited[1], c.name);
-				Assert::AreEqual<unsigned>(mappedWhite, rowLimited[2], c.name);
-				Assert::AreNotEqual<unsigned>(rowOrig[0], rowLimited[0], L"negative control: limitedDomain must remap black");
-				Assert::AreNotEqual<unsigned>(rowOrig[1], rowLimited[1], L"negative control: limitedDomain must remap mid");
-				Assert::AreNotEqual<unsigned>(rowOrig[2], rowLimited[2], L"negative control: limitedDomain must remap white");
+				uint16_t rowMapped[3] = { 0xFFFFu, 0xFFFFu, 0xFFFFu };
+				Assert::IsTrue(src.SampleLumaRow(0, 0, 3, rowMapped), c.name);
+				Assert::AreEqual<unsigned>(64u, rowMapped[0], c.name);
+				Assert::AreEqual<unsigned>(502u, rowMapped[1], c.name);
+				Assert::AreEqual<unsigned>(mappedWhite, rowMapped[2], c.name);
+				for (int i = 0; i < 3; ++i)
+				{
+					AnalysisLumaSample s{};
+					Assert::IsTrue(src.Sample(i, 0, s), c.name);
+					Assert::AreEqual<unsigned>(s.luma, rowMapped[i], c.name);
+				}
+				Assert::AreNotEqual<unsigned>(rowUnmapped[0], rowMapped[0], L"negative control: fullRangeYuv must remap black");
+				Assert::AreNotEqual<unsigned>(rowUnmapped[1], rowMapped[1], L"negative control: fullRangeYuv must remap mid");
+				Assert::AreNotEqual<unsigned>(rowUnmapped[2], rowMapped[2], L"negative control: fullRangeYuv must remap white");
 				Assert::AreEqual<unsigned>(64u, src.PlaneLuma(0), c.name);
 				Assert::AreEqual<unsigned>(502u, src.PlaneLuma(512), c.name);
 				Assert::AreEqual<unsigned>(940u, src.PlaneLuma(1023), c.name);
@@ -382,7 +394,7 @@ namespace Tests
 							s.colorspace = cs;
 							s.range = isFull ? AnalysisLumaRange::Full : AnalysisLumaRange::Limited;
 							s.limitedDomain = lim != 0;
-							s.fullRangeYuv = (lim != 0) && (isFull != 0);
+							s.fullRangeYuv = isFull != 0;
 							VerifySourceRowParity(s, L"Planar16");
 						}
 			}
@@ -408,7 +420,7 @@ namespace Tests
 							s.colorspace = cs;
 							s.range = isFull ? AnalysisLumaRange::Full : AnalysisLumaRange::Limited;
 							s.limitedDomain = lim != 0;
-							s.fullRangeYuv = (lim != 0) && (isFull != 0);
+							s.fullRangeYuv = isFull != 0;
 							VerifySourceRowParity(s, L"NativeYuv422");
 						}
 			}
@@ -548,7 +560,7 @@ namespace Tests
 							}
 			}
 
-			// 15: PackedDolbyVision422 (R210, alignment 1 & 2, valid prepared invariant fullRangeYuv = limitedDomain && isFull)
+			// 15: PackedDolbyVision422 (R210, alignment 1 & 2, fullRangeYuv independent of limitedDomain)
 			{
 				std::vector<uint8_t> bytes(static_cast<size_t>(W) * 4 * H, 0);
 				uint32_t seed = 0x12345678u;
@@ -574,7 +586,7 @@ namespace Tests
 								s.rgbBitAlignment = align;
 								s.range = isFull ? AnalysisLumaRange::Full : AnalysisLumaRange::Limited;
 								s.limitedDomain = lim != 0;
-								s.fullRangeYuv = (lim != 0) && (isFull != 0);
+								s.fullRangeYuv = isFull != 0;
 								VerifySourceRowParity(s, L"PackedDolbyVision422");
 							}
 			}
@@ -638,10 +650,9 @@ namespace Tests
 			// PlaneLuma masks upper 6 bits (0xFC00) to 10 bits in both unmapped and limited-mapped modes.
 			AnalysisLumaSource maskSrc{};
 			maskSrc.format = AnalysisLumaFormat::P010;
-			maskSrc.fullRangeYuv = true;
-			for (int lim = 0; lim < 2; ++lim)
+			for (int mapFull = 0; mapFull < 2; ++mapFull)
 			{
-				maskSrc.limitedDomain = lim != 0;
+				maskSrc.fullRangeYuv = mapFull != 0;
 				for (uint16_t code = 0; code < 1024; ++code)
 					Assert::AreEqual<unsigned>(maskSrc.PlaneLuma(code), maskSrc.PlaneLuma(static_cast<uint16_t>(0xFC00u | code)));
 			}
@@ -651,7 +662,13 @@ namespace Tests
 		{
 			constexpr int W = 16, H = 2;
 			auto nativeBuf = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(W) * 4 * H, 0);
+			// Populate distinct non-zero 10-bit words so SampleLumaRow() produces different luma codes
+			// between Original (unmapped full-range) and VP-V limited-domain remapping.
+			for (size_t i = 0; i < nativeBuf->size(); i += 4)
+				WriteBigEndian32(nativeBuf->data() + i, (i % 8 == 0) ? 0x00000000u : 0x3fffffffu);
 
+			uint16_t origFullRow[W] = {};
+			uint16_t vpvFullRow[W] = {};
 			for (int vpLim = 0; vpLim < 2; ++vpLim)
 			{
 				for (int dvFull = 0; dvFull < 2; ++dvFull)
@@ -690,8 +707,29 @@ namespace Tests
 						L"backing.MapsToLimitedDomain() must agree with vpLimitedDomain && dolby.fullRange");
 					Assert::AreEqual(!expectLimited && expectFull, backing.CodesFullRange(),
 						L"CodesFullRange() must stay true only when Original pathway + full-range DV");
+					Assert::IsTrue(backing.CodesRange() == (backing.MapsToLimitedDomain() ? AnalysisLumaRange::Limited : expectRange),
+						L"CodesRange() must reflect effective analysis range");
+
+					uint16_t row[W] = {};
+					Assert::IsTrue(backing.SampleLumaRow(0, 0, W, row), L"prepared backing must decode cleanly");
+					for (int x = 0; x < W; ++x)
+					{
+						AnalysisLumaSample s{};
+						Assert::IsTrue(backing.Sample(x, 0, s));
+						Assert::AreEqual<unsigned>(s.luma, row[x], L"prepared backing SampleLumaRow must match Sample()");
+					}
+					if (expectFull)
+						std::memcpy(expectLimited ? vpvFullRow : origFullRow, row, sizeof(row));
 				}
 			}
+
+			// Same-input negative control (Rule 3): flipping ONLY input.vpLimitedDomain on full-range DV
+			// changes decoded SampleLumaRow output from unmapped full-range to limited-domain mapped codes.
+			bool anyRemapDiff = false;
+			for (int x = 0; x < W; ++x)
+				if (origFullRow[x] != vpvFullRow[x])
+					anyRemapDiff = true;
+			Assert::IsTrue(anyRemapDiff, L"negative control: vpLimitedDomain flip must change full-range DV decoded luma");
 		}
 	};
 }

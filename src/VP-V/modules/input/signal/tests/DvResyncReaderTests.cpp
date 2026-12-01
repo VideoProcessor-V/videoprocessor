@@ -399,6 +399,30 @@ namespace Tests
 				Assert::IsFalse(r.holder.Fallback().engaged);
 			}
 
+			// Leg 2b: Reverse mode-switch ordering (FULL observed BEFORE SetMode(Hdr10) -> Lldv) also clears carried loss.
+			{
+				DvResync::Rig r;
+				r.holder.SetRate(24.0, 2.0);
+				r.holder.SetMode(Mode::Tunnel);
+				r.Run(5);
+				r.holder.OnPicture(nullptr, 100);
+				r.holder.OnPicture(nullptr, 110);
+				Assert::IsTrue(r.holder.Lost(), L"setup: active loss in Tunnel mode");
+
+				r.ind->Advance(VpIndicator::kFull, Cause::SourceFormatChanged, 120);
+				r.ind->SealAndObserve(120);
+				r.holder.SetMode(Mode::Hdr10);
+				r.holder.OnPicture(nullptr, 120);
+				Assert::IsFalse(r.holder.Lost(), L"Hdr10 carries no DV metadata after reverse-ordered FULL");
+
+				r.holder.SetMode(Mode::Lldv);
+				const auto firstLldv = r.holder.OnPicture(nullptr, 200);
+				Assert::AreEqual<uint32_t>(1, r.holder.LostFrames(), L"fresh Lldv session starts at 1 lost frame after reverse-ordered switch");
+				Assert::IsFalse(firstLldv.lost, L"carried loss must not leak after FULL-before-SetMode(Hdr10)");
+				Assert::IsFalse(r.holder.Lost());
+				Assert::IsFalse(r.holder.Fallback().engaged);
+			}
+
 			// Same-input negative control (Rule 3): healthy stream (no prior loss) + FULL + single rejected frame
 			// MUST NOT spuriously engage Lost() or Fallback().
 			{

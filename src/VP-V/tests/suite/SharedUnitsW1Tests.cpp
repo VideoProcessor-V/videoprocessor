@@ -235,7 +235,7 @@ namespace SharedUnitsW1TestsNs2
 		TEST_METHOD(UnitVersionsAreStampedAndMatchTheCatalog)
 		{
 			Assert::AreEqual(VpSkeleton::Catalog::kExpectedStatsUnit, VpUnit::SourceStats::kUnitVersion);
-			Assert::AreEqual(6u, VpUnit::CutFadeJudge::kUnitVersion);   // 2 = T2 sequence law; 3 = multi-frame fade + partial reset; 4 = 576-cell spatial affine fade law; 5 = D4/D5/D6/D8 derived fade & veto rules; 6 = U7_FADE_CONFIRMED confirmed-fade lag-gate parity with FadeFit (3ad95bc94)
+			Assert::AreEqual(6u, VpUnit::CutFadeJudge::kUnitVersion);   // 2 = T2 sequence law (WAIVER-U7ACC-STATS-V2); 3 = multi-frame fade + partial reset (WAIVER-U7FADE-V3); 4 = 576-cell spatial affine fade law; 5 = D4/D5/D6/D8 derived fade & veto rules (WAIVER-W23-U7-V5); 6 = U7_FADE_CONFIRMED confirmed-fade lag-gate parity with FadeFit (3ad95bc94)
 			Assert::AreEqual(1u, VpUnit::PictureRect::kUnitVersion);
 			Assert::AreEqual(1u, VpUnit::SourceQuality::kUnitVersion);
 			Assert::AreEqual(VpUnit::SourceStats::kUnitVersion, VpUnit::SourceStats::kRecordVersion);
