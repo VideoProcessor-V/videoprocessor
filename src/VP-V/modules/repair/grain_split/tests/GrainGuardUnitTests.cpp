@@ -266,7 +266,7 @@ namespace VideoProcessorTest
 			facts->codeToEightBit = GrainSplit::CodeToEightBitOf(12);
 
 			VpSkeleton::AcquireResult good;
-			good.status = VpSkeleton::AcquireStatus::Present;
+			good.status = VpSkeleton::AcquireStatus::Reused;
 			good.cause = VpSkeleton::AcquireCause::None;
 			good.gpu.textureSet = GrainSplit::LevelGpu::P10gFactsTag();
 			good.gpu.keepAlive = facts;

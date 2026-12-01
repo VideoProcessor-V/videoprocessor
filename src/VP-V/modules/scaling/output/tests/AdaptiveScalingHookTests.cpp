@@ -11,7 +11,7 @@
 #include <VP-V/modules/input/source_analysis/regions/EdgeMapDispatch.h>
 #include <VP-V/modules/input/source_analysis/regions/EdgeMapFill.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
-#include <VP-V/modules/input/source_analysis/lane/LaneProducts.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneGpuProducts.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/control/skeleton/GpuProductTexBackend.h>
 #include <VP-V/modules/control/skeleton/SkeletonAccess.h>

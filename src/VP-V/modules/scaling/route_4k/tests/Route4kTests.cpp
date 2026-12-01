@@ -1304,7 +1304,7 @@ namespace Route4kTestsNs
 		{
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"Could not create WARP libplacebo device");
-			pl_gpu gpu = dev.gpu;
+			pl_gpu gpu = dev.Gpu();
 
 			const int sw = 64, sh = 64, dw = 128, dh = 128;
 			pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
@@ -1409,7 +1409,7 @@ namespace Route4kTestsNs
 		{
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"Could not create WARP libplacebo device");
-			pl_gpu gpu = dev.gpu;
+			pl_gpu gpu = dev.Gpu();
 
 			const int sw = 64, sh = 64, dw = 128, dh = 128;
 			pl_fmt r32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32,
@@ -1489,7 +1489,7 @@ namespace Route4kTestsNs
 		{
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"Could not create WARP libplacebo device");
-			pl_gpu gpu = dev.gpu;
+			pl_gpu gpu = dev.Gpu();
 
 			const int sw = 64, sh = 64, dw = 128, dh = 128;
 			const int bw = sw / 16, bh = sh / 16;
@@ -1600,7 +1600,7 @@ namespace Route4kTestsNs
 		{
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"Could not create WARP libplacebo device");
-			pl_gpu gpu = dev.gpu;
+			pl_gpu gpu = dev.Gpu();
 
 			const int sw = 64, sh = 64, dw = 128, dh = 128;
 			const int bw = sw / 16, bh = sh / 16;
