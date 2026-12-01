@@ -91,22 +91,31 @@ namespace DmCurve
 	}
 
 	// ---- contrast recovery from the need --------------------------------------------------------------------------
-	constexpr int kMsWeightUnspecified = -1, kMsWeightNeutral = 2048, kMsWeightMax = 4095;
+	constexpr int kMsWeightUnspecified = -1;
+	constexpr int kMsWeightNeutral = 2048;
+	constexpr int kMsWeightMax = 4095;
 	inline bool ValidMsWeight(int msWeight) { return msWeight >= 0 && msWeight <= kMsWeightMax; }
+
 	struct Recovery
 	{
-		double value = 0.0; bool needed = true; std::string status;   // libplacebo's value; the need says it helps; "" or the classical-quality wording
+		double value = 0.0;           // the contrast_recovery to give libplacebo for this DV picture
+		bool needed = true;           // the need product says the picture benefits
+		std::string status;           // "" = nothing to report; else the visible classical-quality wording
 	};
-	// `configured` = the profile's contrast_recovery; the need comes only from the view (R2-FIX-DVFID H5: authoritative).
-	// A valid ms_weight (dv_ms_weight on only) may then only LOWER the value (DvFidelity::ScaleContrastRecovery), never raise it.
+
+	// `configured` is the profile's contrast_recovery (libplacebo's own value). The need comes only from the view
+	// (R2-FIX-DVFID H5: authoritative). A valid ms_weight (dv_ms_weight on only) may then only LOWER the value
+	// (DvFidelity::ScaleContrastRecovery), never raise it.
 	inline Recovery RecoveryFromNeed(const SourceIdentity::QualityView& view, double configured, int msWeight = kMsWeightUnspecified)
 	{
 		Recovery r;
 		r.status = SourceIdentity::ConsumerStatus(view, SourceIdentity::QualityConsumer::ContrastRecovery);
 		r.needed = SourceIdentity::ContrastRecoveryActive(view);
 		r.value = r.needed ? configured : 0.0;
-		bool scaledNeeded = true; double scaled = r.value;
-		if (r.needed && ValidMsWeight(msWeight) && DvFidelity::ScaleContrastRecovery(msWeight, r.value, scaledNeeded, scaled)) r.value = scaled;
+		bool scaledNeeded = true;
+		double scaled = r.value;
+		if (r.needed && ValidMsWeight(msWeight) && DvFidelity::ScaleContrastRecovery(msWeight, r.value, scaledNeeded, scaled))
+			r.value = scaled;
 		return r;
 	}
 }

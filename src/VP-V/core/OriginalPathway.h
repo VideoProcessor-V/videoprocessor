@@ -40,10 +40,20 @@ namespace OriginalPathway
 			{ "dv_tone_mapping", "libplacebo", "colour.dm_curve" },   // feat/dv-l8
 			{ "dv_display_mapping", "original", "colour.dm_curve" },   // CF-1 P3: the either/or master (vp | original)
 			{ "dv_post_decode_deband", "off", "colour.dm_pre" },   // CF-DV P5: post-decode I-only DV debander
-			{ "dv_l1_authority", "off", "colour.dm_curve" }, { "dv_l1_cie_y", "off", "colour.dm_curve" }, { "dv_l3_scene_min", "off", "colour.dm_curve" }, { "dv_l9_primaries", "off", "colour.dm_curve" },   // R2-FIX-DVFID H1: the DV metadata switches
-			{ "dv_scene_refresh_reset", "off", "colour.dm_curve" }, { "dv_l5_bounds", "off", "colour.dm_curve" }, { "dv_ms_weight", "off", "colour.dm_curve" }, { "dv_l8_targets", "off", "colour.dm_trims" },
-			{ "dv_l8_gamut_match", "off", "colour.dm_trims" }, { "dv_l254_trim_level", "off", "colour.dm_trims" }, { "dv_trims_ictcp_hue", "off", "colour.dm_trims" }, { "dv_trims_tone_chroma", "off", "colour.dm_trims" },
-			{ "dv_l11_whitepoint", "off", "colour.appearance" }, { "dv_resync_relatch", "off", "colour.dm_curve" },
+			{ "dv_l1_authority", "off", "colour.dm_curve" },   // R2-FIX-DVFID H1: the DV metadata switches
+			{ "dv_l1_cie_y", "off", "colour.dm_curve" },
+			{ "dv_l3_scene_min", "off", "colour.dm_curve" },
+			{ "dv_l9_primaries", "off", "colour.dm_curve" },
+			{ "dv_scene_refresh_reset", "off", "colour.dm_curve" },
+			{ "dv_l5_bounds", "off", "colour.dm_curve" },
+			{ "dv_ms_weight", "off", "colour.dm_curve" },
+			{ "dv_l8_targets", "off", "colour.dm_trims" },
+			{ "dv_l8_gamut_match", "off", "colour.dm_trims" },
+			{ "dv_l254_trim_level", "off", "colour.dm_trims" },
+			{ "dv_trims_ictcp_hue", "off", "colour.dm_trims" },
+			{ "dv_trims_tone_chroma", "off", "colour.dm_trims" },
+			{ "dv_l11_whitepoint", "off", "colour.appearance" },
+			{ "dv_resync_relatch", "off", "colour.dm_curve" },
 			{ "queue_timing_fixes", "off", "input.queue_timing" },
 			{ "pulldown_fixes", "off", "input.queue_timing" },
 			{ "timing_continuity_fixes", "off", "input.queue_timing" },

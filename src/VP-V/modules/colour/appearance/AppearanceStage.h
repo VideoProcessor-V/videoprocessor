@@ -249,11 +249,17 @@ namespace AppearanceStage
 		ui.screenSurround = d.room.surround;
 		ui.veilNits = d.room.veilNits;
 		ui.strength = in.strength;
-		WhiteXyz(in.rgbToXyz, ui.whiteXyz);
-		const int wpCct = (in.honourL11 && in.l11Whitepoint > 0) ? DvFidelity::L11WhitepointCct(in.l11Whitepoint) : 0; ui.hasReferenceWhiteXyz = wpCct > 0 && DvFidelity::L11WhitepointXyz(in.l11Whitepoint, ui.referenceWhiteXyz);
-		d.uniforms = Cam16::PackUniforms(ui); d.huntGain = HuntChromaGain(ui, in.rgbToXyz); d.huntScale = HuntScale(in.trimApplied, in.trimSaturationGain, d.huntGain);
-		d.parameters = ShaderParameters(d.uniforms, in, d.huntScale); d.active = d.uniforms.strength > 0.0f;
-		d.status = std::string("appearance on: ") + d.room.status + (ui.hasReferenceWhiteXyz ? (" (L11 whitepoint " + std::to_string(wpCct) + "K)") : "") + (in.screenWhiteMeasured ? "" : " (screen white not measured)");
+		WhiteXyz(in.rgbToXyz, ui.whiteXyz);   // FIX1 SHOULD 3: the output's own white
+		const int wpCct = (in.honourL11 && in.l11Whitepoint > 0) ? DvFidelity::L11WhitepointCct(in.l11Whitepoint) : 0;
+		ui.hasReferenceWhiteXyz = wpCct > 0 && DvFidelity::L11WhitepointXyz(in.l11Whitepoint, ui.referenceWhiteXyz);
+		d.uniforms = Cam16::PackUniforms(ui);
+		d.huntGain = HuntChromaGain(ui, in.rgbToXyz);
+		d.huntScale = HuntScale(in.trimApplied, in.trimSaturationGain, d.huntGain);
+		d.parameters = ShaderParameters(d.uniforms, in, d.huntScale);
+		d.active = d.uniforms.strength > 0.0f;
+		d.status = std::string("appearance on: ") + d.room.status
+			+ (ui.hasReferenceWhiteXyz ? (" (L11 whitepoint " + std::to_string(wpCct) + "K)") : "")
+			+ (in.screenWhiteMeasured ? "" : " (screen white not measured)");
 		return d;
 	}
 }

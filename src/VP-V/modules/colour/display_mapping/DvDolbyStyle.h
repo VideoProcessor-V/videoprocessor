@@ -167,7 +167,10 @@ namespace DvDolbyStyle
 		double sMax = dm.sourceMaxPq / 4095.0, sAvg = 0.0;
 		const DvFidelity::EffectiveL1 eff = DvSignalLevels::ComputeEffectiveL1(dm, sceneMin ? ext : nullptr);
 		if (sceneMin ? (eff.valid && eff.maxPq > eff.minPq) : (dm.hasSceneMetadata && dm.sceneMaxPq > dm.sceneMinPq))
-		{ sMax = (sceneMin ? eff.maxPq : dm.sceneMaxPq) / 4095.0; sAvg = (sceneMin ? eff.avgPq : dm.sceneAvgPq) / 4095.0; }
+		{
+			sMax = (sceneMin ? eff.maxPq : dm.sceneMaxPq) / 4095.0;
+			sAvg = (sceneMin ? eff.avgPq : dm.sceneAvgPq) / 4095.0;
+		}
 		return Build(sMin, sAvg, sMax, DolbyVisionTrims::PqFromNits(targetMinNits), DolbyVisionTrims::PqFromNits(targetMaxNits));
 	}
 
@@ -270,10 +273,16 @@ namespace DvDolbyStyle
 		const double I2 = t2 * peakPq;
 		double hueSat = 1.0, deltaRad = 0.0;
 		const bool sat = !DvTrimSelection::SatVectorNeutral(p), rotate = !DvTrimSelection::HueVectorNeutral(p);
-		if (ictcpHue) DvFidelity::IctcpHueEval(ictcp[1], ictcp[2], p.saturation, p.hueDegrees, sat, rotate, hueSat, deltaRad);
-		else DvHostFidelity::RgbHexagonHueEval(pos, s.kr, s.kg, s.kb, p.saturation, p.hueDegrees, sat, rotate, hueSat, deltaRad);
+		if (ictcpHue)
+			DvFidelity::IctcpHueEval(ictcp[1], ictcp[2], p.saturation, p.hueDegrees, sat, rotate, hueSat, deltaRad);
+		else
+			DvHostFidelity::RgbHexagonHueEval(pos, s.kr, s.kg, s.kb, p.saturation, p.hueDegrees, sat, rotate, hueSat, deltaRad);
 		double ratio = I2 / ictcp[0];
-		if (toneCurve) { const DvFidelity::ToneCurveParams tc = toneCurve->ToToneCurveParams(); ratio = DvFidelity::ChromaWeightRatio(ictcp[0], I2, &tc); }
+		if (toneCurve)
+		{
+			const DvFidelity::ToneCurveParams tc = toneCurve->ToToneCurveParams();
+			ratio = DvFidelity::ChromaWeightRatio(ictcp[0], I2, &tc);
+		}
 		const double gain = DolbyVisionTrims::Clamp(p.base.saturationGain * hueSat *
 			(p.base.chromaWeight == 0.0 ? 1.0 : std::pow(ratio > 1e-6 ? ratio : 1e-6, p.base.chromaWeight)), 0.0, 2.0);
 		const double ca = std::cos(deltaRad), sa = std::sin(deltaRad);

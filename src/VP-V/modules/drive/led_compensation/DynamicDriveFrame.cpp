@@ -168,6 +168,7 @@ namespace LedDrive
 		}
 		frameModule = led;
 		frameBoostExponent = boostExponent;
+		frameUsedL5 = false;
 		frameBlock = led || boostExponent != 1.0 || shadowLift.load(std::memory_order_acquire) > 0.0;
 		if (!frameBlock)
 			return;
@@ -234,6 +235,8 @@ namespace LedDrive
 			const bool actValid = DvFidelity::ResolveActivePictureBounds(trusted.available,
 				trusted.left, trusted.top, trusted.right, trusted.bottom,
 				in.dvMetadata, in.sourceWidth, in.sourceHeight, actL, actT, actR, actB);
+			frameUsedL5 = actValid && !trusted.available && in.dvMetadata != nullptr
+				&& in.dvMetadata->valid && in.dvMetadata->hasActiveArea;
 			// GEM-201 (PERF-4): POD measurement settings instead of deep-copying LedDriveConfig's vectors/strings every frame.
 			const LedDriveModule::MeasurementSettings config = led->MeasurementConfig();
 			measurement.SetFrame(ActivePictureRect(actValid, actL, actT, actR, actB,

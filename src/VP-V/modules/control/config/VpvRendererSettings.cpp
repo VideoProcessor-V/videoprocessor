@@ -1580,6 +1580,7 @@ namespace VpvRendererSettings
 		currentTransport.dvTunnelGpuUnpack = next.dvTunnelGpuUnpack;
 		currentTransport.dvTrims = next.dvTrims;
 		currentTransport.dvTunnelFixes = next.dvTunnelFixes;
+		currentTransport.dvFidelity = next.dvFidelity;
 		currentTransport.sourceRange = next.sourceRange;
 		currentTransport.sourceResolution = next.sourceResolution;
 		currentTransport.dvToneMapping = next.dvToneMapping;

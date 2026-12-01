@@ -322,8 +322,14 @@ namespace Vpv
 		void ResyncExtension::SetDvRelatchWired(const void* host, bool wired)
 		{
 			const std::shared_ptr<HostResync> h = SnapshotFor(host);
-			if (h)
-				h->dvRelatchWired.store(wired, std::memory_order_release);
+			if (!h)
+				return;
+			if (h->dvRelatchWired.exchange(wired, std::memory_order_acq_rel) != wired)
+			{
+				std::lock_guard<std::mutex> stateLock(h->stateMutex);
+				if (h->shadow.Driving())
+					RefreshDriveStatus(*h);
+			}
 		}
 
 		VpDvResync::Reader::Pending ResyncExtension::TakeDvPending(const void* host)

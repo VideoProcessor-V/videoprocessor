@@ -14,15 +14,27 @@
 #include <utility>
 #include <vector>
 
+namespace DvTrimSelection { struct ExtParams; }
+
 namespace DvHostFidelity
 {
 	struct FrameState
 	{
-		bool authoritativeDvL1 = false, lastFrameSceneRefresh = false, hasSceneRefreshSequence = false;
+		bool authoritativeDvL1 = false;
+		bool lastFrameSceneRefresh = false;
+		bool hasSceneRefreshSequence = false;
 		uint64_t lastSceneRefreshSequence = 0;
 		pl_peak_detect_params peakDetectScratch = {};
-		bool haveLastReset = false; std::chrono::steady_clock::time_point lastReset; uint64_t resets = 0, resetsSuppressed = 0;   // M2
-		bool heldByTemporal = false, l5Used = false; int l9Unusable = -1, l9Index = -1; const char* l9Applied = nullptr;   // M3 / M1 / L9 status
+		bool haveLastReset = false;
+		std::chrono::steady_clock::time_point lastReset;
+		uint64_t resets = 0;
+		uint64_t resetsSuppressed = 0;   // M2
+		bool heldByTemporal = false;
+		bool l5Used = false;
+		bool ictcpHueNeedsDolbyStyle = false;
+		int l9Unusable = -1;
+		int l9Index = -1;
+		const char* l9Applied = nullptr;   // M3 / M1 / L9 status
 	};
 
 	struct ColorMapSwitchState
@@ -34,14 +46,47 @@ namespace DvHostFidelity
 		bool appliedDynamicTarget = false;
 		float configuredFilmStrength = 0.3f;
 		float appliedFilmStrength = 0.0f;
-		bool dolbyOverridden = false, filmStrengthZeroWithRecovery = false;
+		bool dolbyOverridden = false;
+		bool filmStrengthZeroWithRecovery = false;
 	};
 
 	struct FrameInputs
 	{
-		const DolbyVisionTunnelFrameMetadata* dm = nullptr; const DvFidelity::FrameExtension* ext = nullptr; DvFidelity::Switches switches;
-		bool dolbyStyleWanted = false, isFreshFrame = true, temporalActive = false; uint64_t sourceSequence = 0; pl_renderer processingRenderer = nullptr;
+		const DolbyVisionTunnelFrameMetadata* dm = nullptr;
+		const DvFidelity::FrameExtension* ext = nullptr;
+		DvFidelity::Switches switches;
+		bool dolbyStyleWanted = false;
+		bool isFreshFrame = true;
+		bool temporalActive = false;
+		uint64_t sourceSequence = 0;
+		pl_renderer processingRenderer = nullptr;
 	};
+
+	struct PrimariesCache
+	{
+		bool valid = false;
+		pl_color_primaries primaries = PL_COLOR_PRIM_UNKNOWN;
+		bool ictcp = false;
+		double kr = 0.0;
+		double kb = 0.0;
+		std::vector<std::pair<const char*, double>> ictcpParams;
+	};
+
+	struct TrimsFrameParams
+	{
+		const DvTrimSelection::ExtParams* extParams = nullptr;
+		const PrimariesCache* primaries = nullptr;
+		bool pq = false;
+		double outputGamma = 2.4;
+		int trcKind = 0;
+		double trcParam = 0.0;
+		double peakNits = 0.0;
+		bool toneChroma = false;
+		bool toneDolbyRunning = false;
+		DvFidelity::ToneCurveParams toneCurve;
+		bool ictcpHue = false;
+	};
+
 	constexpr double kSceneResetMinSeconds = 0.5;   // M2 rate guard
 
 	DvFidelity::GamutClass GamutFromPlPrimaries(enum pl_color_primaries prim);
@@ -49,8 +94,10 @@ namespace DvHostFidelity
 	void ApplyColorMapSwitch(ColorMapSwitchState& st, pl_color_map_params& params, bool wantCieY, bool wantDolbyStyle);
 	void ResetColorMapSwitch(ColorMapSwitchState& st);
 	void AppendToneCurveParams(const DvFidelity::ToneCurveParams& tc, std::vector<std::pair<const char*, double>>& out);
+	void RefreshPrimariesCache(PrimariesCache& cache, enum pl_color_primaries primaries, bool ictcp);
+	void AppendTrimsFrameParams(const TrimsFrameParams& in, std::vector<std::pair<const char*, double>>& out);
 	const DolbyVisionTunnelFrameMetadata* EffectiveDvMetadataForStage(bool originalPathway, bool dvVpMapping, const DolbyVisionTunnelFrameMetadata* dm);
-	void ApplyL5PeakDetectCrop(bool trustedAvailable, int trustedLeft, int trustedTop, int trustedRight, int trustedBottom, const DolbyVisionTunnelFrameMetadata* dm, int width, int height, pl_peak_detect_params& scratch, pl_render_params& frameParams, const pl_rect2df* imageCrop);
+	bool ApplyL5PeakDetectCrop(bool trustedAvailable, int trustedLeft, int trustedTop, int trustedRight, int trustedBottom, const DolbyVisionTunnelFrameMetadata* dm, int width, int height, pl_peak_detect_params& scratch, pl_render_params& frameParams, const pl_rect2df* imageCrop);
 	void OnDvResyncRelatch(FrameState& st, ColorMapSwitchState& sw, pl_renderer processingRenderer);
 	std::string StatusText(const DvFidelity::Switches& sw, const FrameState& st, const ColorMapSwitchState& cm);
 	std::string HeldSwitches(const DvFidelity::Switches& sw);   // review M-3: the switches the temporal hold holds

@@ -1,11 +1,8 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 
-// Pure C++14 implementation of VP-V Dolby Vision fidelity helpers (Tier 1: T1.1-T1.5).
-// Also compiles the shared display-mapping / signal / capture-payload headers in a VP-V
-// production translation unit (zero libplacebo dependency).
+// Pure C++14 implementation of VP-V Dolby Vision fidelity helpers (Tier 1: T1.1-T1.5; Tier 2: T2.1-T2.4).
 #include <VP-V/modules/input/signal/DvFidelityMetadata.h>
-#include <VP-V/modules/input/signal/DvSignalLevels.h>
 #include <VP-V/modules/input/capture/CapturePayload.h>
 #include <VP-V/modules/colour/display_mapping/DvMath.h>
 

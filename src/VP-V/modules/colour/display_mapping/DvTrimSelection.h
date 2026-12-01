@@ -163,51 +163,85 @@ namespace DvTrimSelection
 		return p;
 	}
 
-	// 12-bit PQ of a predefined target (-1 unknown): base index 1 (100 nits) only; cmv40 = dv_l8_targets (level8.rs).
-	inline int PredefinedTargetMaxPq(uint8_t index, bool cmv40 = false) { return cmv40 ? DvFidelity::PredefinedTargetMaxPq(index) : (index == 1 ? 2081 : -1); }
-	inline DvFidelity::GamutClass PredefinedTargetPrimaries(uint8_t index) { return DvFidelity::PredefinedTargetPrimaries(index); }
+	// The predefined CM v4.0 target displays VP assumes (12-bit PQ of the target peak; -1 =
+	// unknown). Base: only index 1 (100-nit default target) is built in; cmv40 (dv_l8_targets)
+	// resolves the published dovi_tool level8.rs preset list.
+	inline int PredefinedTargetMaxPq(uint8_t index, bool cmv40 = false)
+	{
+		return cmv40 ? DvFidelity::PredefinedTargetMaxPq(index) : (index == 1 ? 2081 : -1);
+	}
+
+	inline DvFidelity::GamutClass PredefinedTargetPrimaries(uint8_t index)
+	{
+		return DvFidelity::PredefinedTargetPrimaries(index);
+	}
 
 	// The 12-bit PQ peak an L8 block's target refers to (-1 = unknown); `from` names the source.
 	inline int ResolveL8TargetPq(const DolbyVisionTunnelFrameMetadata& dm, uint8_t index, const char** from = nullptr, bool cmv40 = false)
 	{
-		if (const auto* t = DvSignalLevels::FindTarget(dm, index)) { if (from) *from = "L10"; return t->maxPq; }
+		if (const auto* t = DvSignalLevels::FindTarget(dm, index))
+		{
+			if (from)
+				*from = "L10";
+			return t->maxPq;
+		}
 		const int predefined = PredefinedTargetMaxPq(index, cmv40);
-		if (from) *from = predefined >= 0 ? "predefined" : "unknown";
+		if (from)
+			*from = predefined >= 0 ? "predefined" : "unknown";
 		return predefined;
 	}
+
 	inline DvFidelity::GamutClass ResolveL8TargetPrimaries(const DolbyVisionTunnelFrameMetadata& dm, uint8_t index)
 	{
-		if (const auto* t = DvSignalLevels::FindTarget(dm, index)) return DvFidelity::GamutFromL10PrimaryIndex(t->primaryIndex);
+		if (const auto* t = DvSignalLevels::FindTarget(dm, index))
+			return DvFidelity::GamutFromL10PrimaryIndex(t->primaryIndex);
 		return PredefinedTargetPrimaries(index);
 	}
 
 	struct Candidate
 	{
-		int trimIndex = -1;
-		int targetPq = 0;
+		int trimIndex = -1;         // dm.trims[] index
+		int targetPq = 0;           // 12-bit PQ code of the target peak
 		DvFidelity::GamutClass targetGamut = DvFidelity::GamutClass::Unknown;
 		int msWeight = -1;
 		ExtParams params;
 	};
+
 	struct Selection
 	{
-		bool apply = false;
-		Level level = Level::None;
+		bool apply = false;          // a non-neutral trim was chosen
+		Level level = Level::None;   // the level the trim came from
 		ExtParams params;
-		int lowerIndex = -1, upperIndex = -1;
-		double weight = 0.0, displayPq = 0.0, targetMaxNits = 0.0;
+		int lowerIndex = -1;         // dm.trims[] index at or below the display (-1 none)
+		int upperIndex = -1;         // dm.trims[] index at or above the display
+		double weight = 0.0;         // toward upper (0 = lower only)
+		double displayPq = 0.0;      // 12-bit PQ code of the display peak
+		double targetMaxNits = 0.0;  // W23-DV-H1: authored target peak nits of the chosen/interpolated trim
 		int msWeight = -1;
 		bool l8FromExtension = false;
-		bool l8Cmv40 = false;   // dv_l8_targets
-		int l8Present = 0, l8Unresolved = 0, firstUnresolvedIndex = -1;
-		bool l8CoveredWorse = false;
+		bool l8Cmv40 = false;        // dv_l8_targets
+		int l8Present = 0;           // valid L8 blocks in the DM
+		int l8Unresolved = 0;        // ... of which the target is unknown (skipped)
+		int firstUnresolvedIndex = -1;
+		bool l8CoveredWorse = false; // usable L8 present, but L2's targets cover the display better
 		const char* reason = "";
 	};
+
+	// GEM-016 (Gemini colour-dv-hdr PERF-6, as written): the candidates on the stack, Candidate[kMaxCandidates]
+	// (no heap vector per level per frame). Same order, same contents.
 	struct CandidateList
 	{
-		static constexpr int kMaxCandidates = DvFidelity::FrameExtension::kMaxL8Trims > DolbyVisionTunnelFrameMetadata::kMaxTrims ? DvFidelity::FrameExtension::kMaxL8Trims : DolbyVisionTunnelFrameMetadata::kMaxTrims;
-		Candidate items[kMaxCandidates]; int count = 0;
-		void push_back(const Candidate& c) { if (count < kMaxCandidates) items[count++] = c; }
+		static constexpr int kMaxCandidates =
+			DvFidelity::FrameExtension::kMaxL8Trims > DolbyVisionTunnelFrameMetadata::kMaxTrims
+			? DvFidelity::FrameExtension::kMaxL8Trims
+			: DolbyVisionTunnelFrameMetadata::kMaxTrims;
+		Candidate items[kMaxCandidates];
+		int count = 0;
+		void push_back(const Candidate& c)
+		{
+			if (count < kMaxCandidates)
+				items[count++] = c;
+		}
 		size_t size() const { return static_cast<size_t>(count); }
 		bool empty() const { return count == 0; }
 		const Candidate& operator[](int k) const { return items[k]; }
@@ -216,10 +250,13 @@ namespace DvTrimSelection
 	};
 
 	// The usable trims of one level, in DM order (Level::L8 prefers dedicated ext->l8Trims[] so L2 never crowds out L8, T1.3).
-	inline CandidateList Candidates(const DolbyVisionTunnelFrameMetadata& dm, Level level, int* l8Present = nullptr, int* l8Unresolved = nullptr, int* firstUnresolved = nullptr, const DvFidelity::FrameExtension* ext = nullptr, const DvFidelity::Switches* sw = nullptr)
+	inline CandidateList Candidates(const DolbyVisionTunnelFrameMetadata& dm, Level level,
+		int* l8Present = nullptr, int* l8Unresolved = nullptr, int* firstUnresolved = nullptr,
+		const DvFidelity::FrameExtension* ext = nullptr, const DvFidelity::Switches* sw = nullptr)
 	{
 		CandidateList out;
-		const bool cmv40 = sw != nullptr && sw->l8Targets, gamut = sw != nullptr && sw->l8GamutMatch;   // R2-FIX-DVFID: off = the base
+		const bool cmv40 = sw != nullptr && sw->l8Targets;   // R2-FIX-DVFID: off = the base
+		const bool gamut = sw != nullptr && sw->l8GamutMatch;
 		const bool useExtL8 = level == Level::L8 && cmv40 && ext != nullptr && ext->l8TrimCount > 0;
 		const Trim* srcTrims = useExtL8 ? ext->l8Trims : dm.trims;
 		const int srcCount = useExtL8
@@ -228,14 +265,31 @@ namespace DvTrimSelection
 		for (int i = 0; i < srcCount; ++i)
 		{
 			const Trim& t = srcTrims[i];
-			Candidate c; c.trimIndex = i; c.msWeight = (t.msWeight >= 0 && t.msWeight <= 4095) ? static_cast<int>(t.msWeight) : -1;
-			if (level == Level::L2) { if (!DolbyVisionTrims::Valid(t)) continue; c.targetPq = t.targetMaxPq; c.params = FromL2(t); }
+			Candidate c;
+			c.trimIndex = i;
+			c.msWeight = (t.msWeight >= 0 && t.msWeight <= 4095) ? static_cast<int>(t.msWeight) : -1;
+			if (level == Level::L2)
+			{
+				if (!DolbyVisionTrims::Valid(t))
+					continue;
+				c.targetPq = t.targetMaxPq;
+				c.params = FromL2(t);
+			}
 			else
 			{
-				if (!ValidL8(t)) continue;
-				if (l8Present) ++*l8Present;
+				if (!ValidL8(t))
+					continue;
+				if (l8Present)
+					++*l8Present;
 				c.targetPq = ResolveL8TargetPq(dm, t.targetDisplayIndex, nullptr, cmv40);
-				if (c.targetPq < 0) { if (l8Unresolved) ++*l8Unresolved; if (firstUnresolved && *firstUnresolved < 0) *firstUnresolved = t.targetDisplayIndex; continue; }
+				if (c.targetPq < 0)
+				{
+					if (l8Unresolved)
+						++*l8Unresolved;
+					if (firstUnresolved && *firstUnresolved < 0)
+						*firstUnresolved = t.targetDisplayIndex;
+					continue;
+				}
 				c.targetGamut = gamut ? ResolveL8TargetPrimaries(dm, t.targetDisplayIndex) : DvFidelity::GamutClass::Unknown;
 				c.params = DecodeL8(t);
 			}

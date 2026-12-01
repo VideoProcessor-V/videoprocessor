@@ -473,7 +473,7 @@ namespace
 					DvSignalLevels::ParseL3(dm + extension + 5, payloadLength, parsedFidelity);
 				else if (level == 254)
 					DvFidelity::ParseL254Block(dm + extension + 5, payloadLength, parsedFidelity);
-				else if (level == 9 && !l9Seen)
+				else if (level == 9 && !l9Seen && (payloadLength == 1 || payloadLength == 17))
 				{
 					l9Seen = true;
 					DvFidelity::RawPrimaries custom;
@@ -1849,7 +1849,8 @@ DvFidelity::FrameExtension VpvDolbyVisionTunnelFormatter::GetDolbyVisionFidelity
 }
 
 VpvDvTunnelSession::AnalyzeOutcome VpvDvTunnelSession::AnalyzeFrame(
-	std::mutex& formatterMutex, VideoStateComPtr& state, const VideoFrame& frame)
+	std::mutex& formatterMutex, VideoStateComPtr& state, const VideoFrame& frame,
+	bool* outHasFidelity)
 {
 	AnalyzeOutcome out;
 	std::lock_guard<std::mutex> guard(formatterMutex);
@@ -1863,14 +1864,17 @@ VpvDvTunnelSession::AnalyzeOutcome VpvDvTunnelSession::AnalyzeFrame(
 	out.highAligned = dv.PlanesHighAligned();
 	out.contract = dv.GetOutputContract();
 	out.dolby = dv.GetDolbyVisionTunnelMetadata();
-	if (FidelityWanted())
+	const bool wantFidelity = FidelityWanted();
+	if (wantFidelity)
 		out.dolbyFidelity = dv.GetDolbyVisionFidelityMetadata();
+	if (outHasFidelity)
+		*outHasFidelity = wantFidelity;
 	return out;
 }
 
 VpvDvTunnelSession::FormatOutcome VpvDvTunnelSession::FormatFrame(
 	std::mutex& formatterMutex, VideoStateComPtr& state, const VideoFrame& frame,
-	std::vector<BYTE>& pixels)
+	std::vector<BYTE>& pixels, bool* outHasFidelity)
 {
 	FormatOutcome out;
 	std::lock_guard<std::mutex> guard(formatterMutex);
@@ -1883,8 +1887,11 @@ VpvDvTunnelSession::FormatOutcome VpvDvTunnelSession::FormatFrame(
 		throw std::runtime_error("frame conversion failed");
 	out.contract = dv.GetOutputContract();
 	out.dolby = dv.GetDolbyVisionTunnelMetadata();
-	if (FidelityWanted())
+	const bool wantFidelity = FidelityWanted();
+	if (wantFidelity)
 		out.dolbyFidelity = dv.GetDolbyVisionFidelityMetadata();
+	if (outHasFidelity)
+		*outHasFidelity = wantFidelity;
 	return out;
 }
 

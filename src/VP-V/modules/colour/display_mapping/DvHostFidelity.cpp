@@ -18,8 +18,11 @@
 #pragma warning(push)
 #pragma warning(disable: 4244)
 #include <VP-V/modules/colour/display_mapping/DvHostFidelity.h>
+#include <libplacebo/tone_mapping.h>
 #pragma warning(pop)
+#include <VP-V/core/LumaWeights.h>
 #include <VP-V/core/Ramp.h>
+#include <VP-V/modules/colour/display_mapping/DvDolbyStyle.h>
 #include <VP-V/modules/colour/display_mapping/DvTrimSelection.h>
 #include <algorithm>
 #include <cmath>
@@ -44,6 +47,7 @@ namespace DvHostFidelity
 		st.authoritativeDvL1 = false;
 		st.lastFrameSceneRefresh = false;
 		st.heldByTemporal = false;
+		st.ictcpHueNeedsDolbyStyle = false;
 		st.l9Applied = nullptr;
 		st.l9Unusable = -1;
 		st.l9Index = -1;
@@ -109,6 +113,14 @@ namespace DvHostFidelity
 		}
 		if (sceneMin && eff.valid)
 		{
+			// HIGH-2: when dv_l3_scene_min is ON alone (dv_l1_authority off), still write L3 max/avg offsets
+			// into hdr.max_pq_y / avg_pq_y without setting authoritativeDvL1 or suppressing peak_detect,
+			// matching DvDolbyStyle::ForDm and the documented switch behaviour.
+			if (!sw.l1Authority && ext && ext->hasL3)
+			{
+				renderImage.color.hdr.max_pq_y = static_cast<float>(eff.maxPq) / 4095.0f;
+				renderImage.color.hdr.avg_pq_y = static_cast<float>(eff.avgPq) / 4095.0f;
+			}
 			// T1.4: bounded per-scene min_pq into min_luma (capped at the ITU-R BT.2035 0.05-nit floor).
 			const double boundedMinPq = DvFidelity::ComputeBoundedSceneMinPq(*dm, ext);
 			const float minNits = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, static_cast<float>(boundedMinPq));
@@ -233,6 +245,52 @@ namespace DvHostFidelity
 		out.emplace_back("dv_tm_slope_max", tc.slopeMax);
 	}
 
+	// GEM-016 (Gemini colour-dv-hdr PERF-6): cache kr / kb and output RGB <-> LMS ICtCp parameters by display primaries.
+	void RefreshPrimariesCache(PrimariesCache& cache, enum pl_color_primaries primaries, bool ictcp)
+	{
+		if (cache.valid && cache.primaries == primaries && cache.ictcp == ictcp)
+			return;
+		const pl_raw_primaries* prim = pl_raw_primaries_get(primaries);
+		double kr = LumaCoeff::kBt709Kr;
+		double kg = LumaCoeff::kBt709Kg;
+		double kb = LumaCoeff::kBt709Kb;
+		if (prim)
+		{
+			const double red[2] = { prim->red.x, prim->red.y };
+			const double green[2] = { prim->green.x, prim->green.y };
+			const double blue[2] = { prim->blue.x, prim->blue.y };
+			const double white[2] = { prim->white.x, prim->white.y };
+			DolbyVisionTrims::LuminanceWeights(red, green, blue, white, kr, kg, kb);
+		}
+		cache.valid = true;
+		cache.primaries = primaries;
+		cache.ictcp = ictcp;
+		cache.kr = kr;
+		cache.kb = kb;
+		cache.ictcpParams = DvDolbyStyle::ShaderParameters(ictcp, prim);   // dv_space + output RGB -> LMS
+	}
+
+	// Pack all DV trims shader parameters in the host's canonical order into the reused buffer.
+	void AppendTrimsFrameParams(const TrimsFrameParams& in, std::vector<std::pair<const char*, double>>& out)
+	{
+		DvTrimSelection::AppendShaderParameters(*in.extParams, out);
+		const auto& ictcp = in.primaries->ictcpParams;
+		out.insert(out.end(), ictcp.begin(), ictcp.end());
+		out.push_back({ "dv_signal_pq", in.pq ? 1.0 : 0.0 });
+		out.push_back({ "dv_gamma", in.outputGamma });
+		out.push_back({ "dv_trc_kind", static_cast<double>(in.trcKind) });   // GEM-008: 0 power, 1 BT.1886, 2 sRGB
+		out.push_back({ "dv_trc_param", in.trcParam });                      // GEM-008: BT.1886 black offset b
+		out.push_back({ "dv_peak_nits", in.peakNits });
+		// GEM-012 (AMEND): per-pixel constants once per frame on the CPU, from the CPU reference's own maths.
+		out.push_back({ "dv_peak_pq", DvMath::PqFromNits(in.peakNits) });
+		out.push_back({ "dv_near_black_nits", DvMath::NitsFromPq(DolbyVisionTrims::kNearBlackPq) });
+		out.push_back({ "dv_kr", in.primaries->kr });
+		out.push_back({ "dv_kb", in.primaries->kb });
+		// R2-FIX-DVFID H1: T2.1 / T2.2 shader paths only with their switches (0 = the base's maths).
+		AppendToneCurveParams((in.toneChroma && in.toneDolbyRunning) ? in.toneCurve : DvFidelity::ToneCurveParams(), out);
+		out.push_back({ "dv_hue_ictcp", in.ictcpHue ? 1.0 : 0.0 });
+	}
+
 	// Gate DV host-stage metadata consumers (LED APL L5 bounds, peak_detect L5 analysis_crop) on both
 	// !OriginalPathway and dvVpMapping so dv_display_mapping="original" stays 100% untouched.
 	const DolbyVisionTunnelFrameMetadata* EffectiveDvMetadataForStage(bool originalPathway, bool dvVpMapping,
@@ -245,16 +303,17 @@ namespace DvHostFidelity
 	// immediately from L5 active-area bounds (intersected with trusted picture bounds if available),
 	// normalized relative to the active presentation crop (renderImage.crop) and intersected with any
 	// pre-existing tighter analysis_crop (e.g. hdrPeakAnalysisPictureOnly top-band subtitle guard).
-	void ApplyL5PeakDetectCrop(bool trustedAvailable, int trustedLeft, int trustedTop, int trustedRight,
+	// Returns true when L5 active-area bounds actually seeded analysis_crop at cold start (!trustedAvailable).
+	bool ApplyL5PeakDetectCrop(bool trustedAvailable, int trustedLeft, int trustedTop, int trustedRight,
 		int trustedBottom, const DolbyVisionTunnelFrameMetadata* dm, int width, int height,
 		pl_peak_detect_params& scratch, pl_render_params& frameParams, const pl_rect2df* imageCrop)
 	{
 		if (!frameParams.peak_detect_params || !dm || !dm->valid || !dm->hasActiveArea || width <= 0 || height <= 0)
-			return;
+			return false;
 		int l = 0, t = 0, r = width, b = height;
 		if (!DvFidelity::ResolveActivePictureBounds(trustedAvailable, trustedLeft, trustedTop, trustedRight,
 			trustedBottom, dm, width, height, l, t, r, b))
-			return;
+			return false;
 
 		double px0 = 0.0, py0 = 0.0;
 		double px1 = static_cast<double>(width), py1 = static_cast<double>(height);
@@ -276,7 +335,7 @@ namespace DvHostFidelity
 		double nx1 = RampMath::Clamp01((static_cast<double>(r) - px0) / pw);
 		double ny1 = RampMath::Clamp01((static_cast<double>(b) - py0) / ph);
 		if (!(nx1 > nx0) || !(ny1 > ny0))
-			return;
+			return false;
 
 		const pl_rect2df cur = frameParams.peak_detect_params->analysis_crop;
 		const bool curFinite = std::isfinite(cur.x0) && std::isfinite(cur.y0) &&
@@ -291,14 +350,14 @@ namespace DvHostFidelity
 			nx1 = (std::min)(nx1, static_cast<double>(cur.x1));
 			ny1 = (std::min)(ny1, static_cast<double>(cur.y1));
 			if (!(nx1 > nx0) || !(ny1 > ny0))
-				return;
+				return false;
 			if (static_cast<float>(nx0) == cur.x0 && static_cast<float>(ny0) == cur.y0 &&
 				static_cast<float>(nx1) == cur.x1 && static_cast<float>(ny1) == cur.y1)
-				return;
+				return false;
 		}
 		else if (nx0 <= 0.0 && ny0 <= 0.0 && nx1 >= 1.0 && ny1 >= 1.0)
 		{
-			return;
+			return false;
 		}
 
 		scratch = *frameParams.peak_detect_params;
@@ -307,6 +366,7 @@ namespace DvHostFidelity
 		scratch.analysis_crop.x1 = static_cast<float>(nx1);
 		scratch.analysis_crop.y1 = static_cast<float>(ny1);
 		frameParams.peak_detect_params = &scratch;
+		return !trustedAvailable;
 	}
 
 	// T2.4: clean DV fidelity state relatch on mid-stream VpDvResync FULL / output-settings transitions.
@@ -363,6 +423,8 @@ namespace DvHostFidelity
 				(st.resetsSuppressed ? " (" + std::to_string(st.resetsSuppressed) + " suppressed by the rate guard)" : std::string());
 		if (sw.l5Bounds && st.l5Used)
 			t += "; L5 active area seeds the measurement (cold start)";
+		if (sw.ictcpHue && st.ictcpHueNeedsDolbyStyle)
+			t += "; dv_trims_ictcp_hue inactive (requires dv_tone_mapping: dolby_style)";
 		if (cm.filmStrengthZeroWithRecovery)
 			t += "; film_strength 0: contrast recovery has no effect";
 		return t;

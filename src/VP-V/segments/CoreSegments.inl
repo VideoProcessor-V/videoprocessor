@@ -197,9 +197,21 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
     // R2-FIX-DVFID H1: the DV metadata switches (DvFidelitySwitches.h), each off until the owner judges it; all off on Original / dv_display_mapping original.
     const DvFidelity::Switches dvSwitches = (!h.pipelineSlots.OriginalPathway() && dvVpMapping) ? h.activeSettings.dvFidelity : DvFidelity::Switches();
     Vpv::Resync::ResyncExtension::SetDvRelatchWired(&h, dvSwitches.resyncRelatch);   // L4: the DV relatch on a resync FULL only with dv_resync_relatch
-    if (dvSwitches.resyncRelatch) { const VpDvResync::Reader::Pending dvPending = Vpv::Resync::ResyncExtension::TakeDvPending(&h); const bool fullRelatch = dvPending.relatch && (dvPending.counters & VpIndicator::Bit(VpIndicator::kFull)) != 0; if (fullRelatch) h.dvUnpack.Tunnel().Reset(h.formatterMutex); if (dvPending.relatch) h.dvStage.OnDvResyncRelatch(fullRelatch ? h.temporalRenderer.ProcessingRenderer(h.renderer) : nullptr); }
+    if (dvSwitches.resyncRelatch)
+    {
+        const VpDvResync::Reader::Pending dvPending = Vpv::Resync::ResyncExtension::TakeDvPending(&h);
+        const bool fullRelatch = dvPending.relatch && (dvPending.counters & VpIndicator::Bit(VpIndicator::kFull)) != 0;
+        if (fullRelatch)
+            h.dvUnpack.Tunnel().Reset(h.formatterMutex);
+        if (dvPending.relatch)
+            h.dvStage.OnDvResyncRelatch(fullRelatch ? h.temporalRenderer.ProcessingRenderer(h.renderer) : nullptr);
+    }
     const DvFidelity::FrameExtension* dvFidelity = (dvSwitches.Any() && convertedPayload) ? DvFidelity::ExtensionFromPayloadSlot(convertedPayload->extension) : nullptr;
-    h.dvStage.PrepareDvFidelityFrame(renderImage, { (dvSwitches.Any() && convertedPayload) ? &convertedPayload->dolby : nullptr, dvFidelity, dvSwitches, dvNeedsView && !target.lut, !cadenceRepeat, h.temporalRenderer.Active(), sourceSequence, h.temporalRenderer.ProcessingRenderer(h.renderer) });   // M3: temporal = held
+    const bool dolbyStyleWanted = dvNeedsView && !target.lut &&
+        DvDolbyStyle::OutputSupported(target.color.transfer) && !(h.activeSettings.dvTrims && h.dvStage.TrimsShaderMissing());
+    h.dvStage.PrepareDvFidelityFrame(renderImage, { (dvSwitches.Any() && convertedPayload) ? &convertedPayload->dolby : nullptr,
+        dvFidelity, dvSwitches, dolbyStyleWanted, !cadenceRepeat, h.temporalRenderer.Active(),
+        sourceSequence, h.temporalRenderer.ProcessingRenderer(h.renderer) });   // M3: temporal = held
     colourFrame.dv.swap(h.dvStage.TrimsParameterBuffer());   // GEM-016: last frame's list capacity (PrepareToneAndTrims clears it)
     h.dvStage.PrepareToneAndTrims({ dvVpMapping ? h.activeSettings.dvToneMapping : dvOriginalTone, dvVpMapping && h.activeSettings.dvTrims, h.activeSettings.toneMapping,
         h.activeSettings.dvCompareCaptureFolder, h.pipelineSlots.Runs(PipelineSlots::Id::ColourDmCurve), renderImage, target,
@@ -585,9 +597,20 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
     }
     frameParams = h.renderParams;
     // R2-FIX-DVFID H1: dv_l1_authority removes peak detection while L1 drives the curve; dv_l5_bounds seeds its crop from L5 at cold start.
-    if (dvSwitches.l1Authority && h.dvStage.HasAuthoritativeDvL1()) frameParams.peak_detect_params = nullptr;
-    else if (const DolbyVisionTunnelFrameMetadata* l5Dm = DvHostFidelity::EffectiveDvMetadataForStage(h.pipelineSlots.OriginalPathway() || !dvSwitches.l5Bounds, dvVpMapping, convertedPayload ? &convertedPayload->dolby : nullptr)) h.dvStage.ApplyL5PeakDetectCrop(hdrTrustedPicture.available, hdrTrustedPicture.left, hdrTrustedPicture.top, hdrTrustedPicture.right, hdrTrustedPicture.bottom, l5Dm, width, height, frameParams, &renderImage.crop);
-    h.dvStage.NoteL5Used(dvSwitches.l5Bounds && !hdrTrustedPicture.available && convertedPayload && convertedPayload->dolby.valid && convertedPayload->dolby.hasActiveArea);
+    bool l5PeakUsed = false;
+    if (dvSwitches.l1Authority && h.dvStage.HasAuthoritativeDvL1())
+    {
+        frameParams.peak_detect_params = nullptr;
+    }
+    else if (const DolbyVisionTunnelFrameMetadata* l5Dm = DvHostFidelity::EffectiveDvMetadataForStage(
+        h.pipelineSlots.OriginalPathway() || !dvSwitches.l5Bounds, dvVpMapping,
+        convertedPayload ? &convertedPayload->dolby : nullptr))
+    {
+        l5PeakUsed = h.dvStage.ApplyL5PeakDetectCrop(hdrTrustedPicture.available,
+            hdrTrustedPicture.left, hdrTrustedPicture.top, hdrTrustedPicture.right, hdrTrustedPicture.bottom,
+            l5Dm, width, height, frameParams, &renderImage.crop);
+    }
+    h.dvStage.NoteL5Used(h.dynamicDrive.LastFrameUsedL5() || l5PeakUsed);
     // CF1-FIN SHOULD B: saturation is replaced only while appearance is ACTIVE this frame. PostLoad forced the step off for a
     // configured appearance; a frame where the pass is not active (a calibration LUT before it) gets the user's saturation
     // back, and the Fallbacks row follows the frame. Never on the Original pathway (saturationReplaced is false there).

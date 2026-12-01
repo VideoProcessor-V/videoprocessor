@@ -239,11 +239,14 @@ public:
 		DvFidelity::FrameExtension dolbyFidelity;   // R2-FIX-DVFID L2: filled only while FidelityWanted()
 	};
 
-	void ApplySettings(bool dvTunnelFixes, std::mutex& formatterMutex); void ApplyFidelity(bool anySwitchOn); bool FidelityWanted() const;   // R2-FIX-DVFID L2
+	void ApplySettings(bool dvTunnelFixes, std::mutex& formatterMutex);
+	void ApplyFidelity(bool anySwitchOn);
+	bool FidelityWanted() const;   // R2-FIX-DVFID L2
 	void Reset(std::mutex& formatterMutex);
-	AnalyzeOutcome AnalyzeFrame(std::mutex& formatterMutex, VideoStateComPtr& state, const VideoFrame& frame);
+	AnalyzeOutcome AnalyzeFrame(std::mutex& formatterMutex, VideoStateComPtr& state, const VideoFrame& frame,
+		bool* outHasFidelity = nullptr);
 	FormatOutcome FormatFrame(std::mutex& formatterMutex, VideoStateComPtr& state, const VideoFrame& frame,
-		std::vector<BYTE>& pixels);
+		std::vector<BYTE>& pixels, bool* outHasFidelity = nullptr);
 	bool UnpackPicture(std::mutex& formatterMutex, const void* rawData, VideoFrameEncoding rawEncoding,
 		size_t rawRowBytes, int width, int height, bool highAligned, std::vector<BYTE>& pixels);
 

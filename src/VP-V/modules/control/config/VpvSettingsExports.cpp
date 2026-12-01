@@ -3,9 +3,33 @@
 
 #include <pch.h>
 
+#include <VP-V/modules/input/signal/DvFidelitySwitches.h>
+
 #include <algorithm>
 #include <cstring>
+#include <ostream>
 #include <string>
+
+namespace VpvSettingsDump
+{
+	void PutDvFidelity(std::ostream& o, const DvFidelity::Switches& f)
+	{
+		o << "dvFidelity.l1Authority=" << (f.l1Authority ? 1 : 0) << '\n';
+		o << "dvFidelity.l1CieY=" << (f.l1CieY ? 1 : 0) << '\n';
+		o << "dvFidelity.l3SceneMin=" << (f.l3SceneMin ? 1 : 0) << '\n';
+		o << "dvFidelity.l9Primaries=" << (f.l9Primaries ? 1 : 0) << '\n';
+		o << "dvFidelity.sceneRefreshReset=" << (f.sceneRefreshReset ? 1 : 0) << '\n';
+		o << "dvFidelity.l5Bounds=" << (f.l5Bounds ? 1 : 0) << '\n';
+		o << "dvFidelity.msWeight=" << (f.msWeight ? 1 : 0) << '\n';
+		o << "dvFidelity.l8Targets=" << (f.l8Targets ? 1 : 0) << '\n';
+		o << "dvFidelity.l8GamutMatch=" << (f.l8GamutMatch ? 1 : 0) << '\n';
+		o << "dvFidelity.l254Level=" << (f.l254Level ? 1 : 0) << '\n';
+		o << "dvFidelity.ictcpHue=" << (f.ictcpHue ? 1 : 0) << '\n';
+		o << "dvFidelity.toneChroma=" << (f.toneChroma ? 1 : 0) << '\n';
+		o << "dvFidelity.l11Whitepoint=" << (f.l11Whitepoint ? 1 : 0) << '\n';
+		o << "dvFidelity.resyncRelatch=" << (f.resyncRelatch ? 1 : 0) << '\n';
+	}
+}
 
 // Tests only: defined in LibplaceboVideoRenderer.cpp, which alone can see the
 // renderer's settings struct.

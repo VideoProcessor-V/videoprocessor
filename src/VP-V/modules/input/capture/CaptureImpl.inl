@@ -204,22 +204,33 @@ bool LibplaceboVideoRenderer::Impl::CaptureConvert(RendererExtension::ConvertCon
 			else if (vpDvCpu)   // OQ1(a): VP-V DV reader CPU unpack (Original took Bill's formatter above)
 			{
 				converted = host->AcquireConversionPayload();
+				bool hasFidelity = false;
 				const VpvDvTunnelSession::FormatOutcome out =
-					dvUnpack.Tunnel().FormatFrame(formatterMutex, state, frame, converted->pixels);
+					dvUnpack.Tunnel().FormatFrame(formatterMutex, state, frame, converted->pixels, &hasFidelity);
 				converted->contract = out.contract;
 				converted->dolby = out.dolby;   // R2-FIX-DVFID L2: the DV-FID sidecar only while a switch is on (default: the base's slot)
-				if (dvUnpack.Tunnel().FidelityWanted()) { auto cap = std::make_shared<Vpv::Capture::PayloadExtension>(); cap->hasDvFidelity = true; cap->dvFidelity = out.dolbyFidelity; converted->extension = std::move(cap); }
+				if (hasFidelity)
+				{
+					auto cap = std::make_shared<Vpv::Capture::PayloadExtension>();
+					cap->hasDvFidelity = true;
+					cap->dvFidelity = out.dolbyFidelity;
+					converted->extension = std::move(cap);
+				}
 			}
 			else   // ConvertRoute::DvAnalyse
 			{
+				bool hasFidelity = false;
 				const VpvDvTunnelSession::AnalyzeOutcome out =
-					dvUnpack.Tunnel().AnalyzeFrame(formatterMutex, state, frame);
+					dvUnpack.Tunnel().AnalyzeFrame(formatterMutex, state, frame, &hasFidelity);
 				if (out.result == VpvDolbyVisionTunnelFormatter::FrameResult::PICTURE)
 				{
 					std::shared_ptr<Vpv::Capture::PayloadExtension> capture;
 					auto raw = makeRaw(capture);
 					capture->dvTunnelRaw = true;
-					capture->dvTunnelHighAligned = out.highAligned; capture->hasDvFidelity = dvUnpack.Tunnel().FidelityWanted(); if (capture->hasDvFidelity) capture->dvFidelity = out.dolbyFidelity;   // R2-FIX-DVFID L2
+					capture->dvTunnelHighAligned = out.highAligned;
+					capture->hasDvFidelity = hasFidelity;
+					if (hasFidelity)
+						capture->dvFidelity = out.dolbyFidelity;   // R2-FIX-DVFID L2
 					capture->rawFullRange = out.contract.sampleRange == VideoFrameSampleRange::FULL;
 					capture->rawBt2020 = true;
 					raw->extension = std::move(capture);
