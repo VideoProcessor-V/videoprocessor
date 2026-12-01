@@ -462,24 +462,37 @@ namespace VideoProcessorTest
 					(L"R1 first present failed: " + wname).c_str());
 				Assert::IsNotNull(cacheGuard.cache.Texture(1),
 					(L"R1 cache not captured: " + wname).c_str());
+				Assert::AreEqual(1ull, cacheGuard.cache.Copies(),
+					(L"R1 first present must record exactly 1 cache copy: " + wname).c_str());
 
-				// Refresh 2 (a): full re-render on rFull.
+				// Refresh 2 (a): full re-render on rFull with the cache hook disarmed (returns PL_HOOK_SIG_NONE:
+				// zero re-caching, full re-render from P010, identical PRE_OUTPUT FBO boundary as refresh 1).
+				cacheGuard.cache.Disarm();
 				if (c.sigmaDelta)
 					SetHookFloatParam(hooksFull[0], "static_refresh", 1.0f);
+				std::vector<const pl_hook*> p2FullHooks = hooksFull;
+				p2FullHooks.push_back(cacheGuard.cache.Hook());
 				pl_render_params p2Full = params;
-				p2Full.hooks = hooksFull.empty() ? nullptr : hooksFull.data();
-				p2Full.num_hooks = static_cast<int>(hooksFull.size());
+				p2Full.hooks = p2FullHooks.data();
+				p2Full.num_hooks = static_cast<int>(p2FullHooks.size());
 				pl_frame_clear(g, &targetFull, black);
 				Assert::IsTrue(pl_render_image(rFull.r, &source, &targetFull, &p2Full),
 					(L"R1 full re-render failed: " + wname).c_str());
+				Assert::AreEqual(1ull, cacheGuard.cache.Copies(),
+					(L"Disarmed refresh 2 full re-render must not re-cache: " + wname).c_str());
 
-				// Refresh 1 on rReuse (phase-aligns libplacebo dither and sigma-delta state identically to rFull).
+				// Refresh 1 on rReuse (phase-aligns libplacebo dither and sigma-delta state identically to rFull,
+				// using the same disarmed PRE_OUTPUT hook boundary so sigma-delta state matches refresh 1 bit-for-bit).
+				std::vector<const pl_hook*> p1ReuseHooks = hooksReuse;
+				p1ReuseHooks.push_back(cacheGuard.cache.Hook());
 				pl_render_params p1Reuse = params;
-				p1Reuse.hooks = hooksReuse.empty() ? nullptr : hooksReuse.data();
-				p1Reuse.num_hooks = static_cast<int>(hooksReuse.size());
+				p1Reuse.hooks = p1ReuseHooks.data();
+				p1Reuse.num_hooks = static_cast<int>(p1ReuseHooks.size());
 				pl_frame_clear(g, &targetReuse, black);
 				Assert::IsTrue(pl_render_image(rReuse.r, &source, &targetReuse, &p1Reuse),
 					(L"R1 phase-aligning render failed: " + wname).c_str());
+				Assert::AreEqual(1ull, cacheGuard.cache.Copies(),
+					(L"Disarmed phase-aligning render must not re-cache: " + wname).c_str());
 
 				// Refresh 2 (b): repeat reuse draw on rReuse from captured PRE_OUTPUT cache.
 				if (c.sigmaDelta)

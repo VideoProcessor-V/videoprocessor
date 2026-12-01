@@ -346,22 +346,24 @@ namespace SchedulerNeverDropsTestsNs
 					VpSkeleton::AnalysisLane* lane = sk.LaneOf(host);
 					Assert::IsNotNull(lane, fc.label);
 
+					// Keep CPU product kP4SourceStats in the live lane's optional Fill-class list across any
+					// EnsureGraph rebuilds (e.g. TdStepDown), while SkeletonModule::OnAfterPresent remains the
+					// sole controller of optionalFillsAllowed_, so both ApplyRegulator (shedOptional) and
+					// RunAheadNowAt (FillOff decline) are exercised by real CPU job execution on every frame
+					// while core kP1HalfLuma keeps running.
+					lane->SetOptionalFillProducts({
+						VpSkeleton::kP10GrainSplit,
+						VpSkeleton::kP11RegionBlockStats,
+						VpSkeleton::kP12LightLevel,
+						VpSkeleton::kP4SourceStats
+					});
+
 					if (seq == 1)
 					{
 						// Verify real Bundle at full 1080p / 4K dimensions.
 						const VpSkeleton::Dims d = sk.DimsOf(host);
 						Assert::AreEqual(fc.width, d.width, fc.label);
 						Assert::AreEqual(fc.height, d.height, fc.label);
-
-						// Mark CPU product kP4SourceStats as an optional Fill-class job alongside the GPU Fill products
-						// on the live lane so both ApplyRegulator (shedOptional) and RunAheadNowAt (FillOff decline)
-						// are exercised by real CPU job execution on every frame while core kP1HalfLuma keeps running.
-						lane->SetOptionalFillProducts({
-							VpSkeleton::kP10GrainSplit,
-							VpSkeleton::kP11RegionBlockStats,
-							VpSkeleton::kP12LightLevel,
-							VpSkeleton::kP4SourceStats
-						});
 
 						std::vector<std::string> lines, fallbacks;
 						RE::Context sc; sc.host = host;

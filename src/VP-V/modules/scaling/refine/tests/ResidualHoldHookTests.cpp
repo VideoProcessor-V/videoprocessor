@@ -407,6 +407,7 @@ namespace VideoProcessorTest
 					pl_render_params params = pl_render_default_params;
 					params.dither_params = nullptr;
 					params.error_diffusion = nullptr;
+					params.disable_linear_scaling = true;
 					params.downscaler = &pl_filter_mitchell;
 					const pl_hook* hooks[3] = { module.Measure(), ssim, module.Blend() };
 					params.hooks = hooks;
