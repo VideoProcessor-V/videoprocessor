@@ -84,6 +84,20 @@ class Detection(unittest.TestCase):
         define_src = "#define VP_FORK_ONLY_PL0004_OR_RETURN(x) ((void)0)\n" + HEAD + TAIL
         self.assertEqual(B.scan_text("src/VP-V/tests/KindTests.cpp", define_src), [])
 
+    def test_five_line_cleanup_window_and_not_available_or_pending_flagged(self):
+        shapes = [
+            'if (!x) {\n\tLogger::WriteMessage("feature not available\\n");\n\tstd::free(p);\n\treturn;\n}\n',
+            'if (!x) {\n\tLogger::WriteMessage("PENDING hardware gate\\n");\n\tpl_tex_destroy(g, &t);\n\treturn;\n}\n',
+            'if (!x) {\n\tLogger::WriteMessage("device skipped\\n");\n\tLogger::WriteMessage("cleanup\\n");\n\treturn;\n}\n',
+        ]
+        for body in shapes:
+            with self.subTest(body=body):
+                found = hits(body)
+                self.assertEqual(len(found), 1, found)
+        # Negative controls: marker exempts; work/Assert before return is not a bespoke skip.
+        self.assertEqual(hits('if (!x) {\n\tLogger::WriteMessage("SKIP-NO-GPU not available\\n");\n\tstd::free(p);\n\treturn;\n}\n'), [])
+        self.assertEqual(hits('Logger::WriteMessage("PENDING note");\nAssert::IsTrue(ok);\nreturn;\n'), [])
+
 
 class Ratchet(unittest.TestCase):
     """The per-method ceilings against a baseline: a new hit fails, a lower count passes, an unlisted method has ceiling 0."""

@@ -39,10 +39,38 @@ def _compliance():
 C = _compliance()
 BASELINE = "tools/bespoke-skips-baseline.json"
 CALL_RE = re.compile(r"\bLogger::WriteMessage\s*\(")
-SKIP_WORDS = re.compile(r"\bskip(?:s|ped|ping)?\b|not run\b|nothing run\b|cannot run\b", re.I)
+SKIP_WORDS = re.compile(
+    r"\bskip(?:s|ped|ping)?\b|not run\b|nothing run\b|cannot run\b|not available\b|\bPENDING\b",
+    re.I,
+)
 MARKER = re.compile(r"SKIP-[A-Z]")
 BAIL_RE = re.compile(r"\s*(?:return|continue)\s*;")
+# Cleanup/logging statements allowed between a bespoke skip log and a bare return;/continue; within 5 lines (Blueprint 5a).
+CLEANUP_STMT_RE = re.compile(
+    r"^(?:(?:std::)?free|CloseHandle|DeleteFile[AW]?|DestroyWindow|Logger::WriteMessage|"
+    r"pl_\w+_destroy|\w+(?:->|\.)(?:Release|Destroy|Close|Reset|Clear))\s*\([^;{}]*\)\s*$"
+)
 FORK_SKIP_RE = re.compile(r"\bVP_FORK_ONLY_[A-Z0-9_]+_OR_RETURN\s*\(")
+
+
+def _bails_within_five_lines(after_semi):
+    """True when after_semi reaches return;/continue; immediately or within 5 lines across cleanup/log lines only."""
+    if BAIL_RE.match(after_semi):
+        return True
+    window = "\n".join(after_semi.splitlines()[:5])
+    m = re.search(r"\b(?:return|continue)\s*;", window)
+    if not m:
+        return False
+    between = window[:m.start()]
+    if "{" in between or "}" in between or "Assert::" in between:
+        return False
+    for stmt in between.split(";"):
+        s = stmt.strip()
+        if not s:
+            continue
+        if not CLEANUP_STMT_RE.match(s):
+            return False
+    return True
 
 
 def _call_end(code, open_paren):
@@ -72,7 +100,7 @@ def scan_text(rel, text):
             continue
         after = code[end:]
         semi = re.match(r"\s*;", after)
-        if not semi or not BAIL_RE.match(after[semi.end():]):
+        if not semi or not _bails_within_five_lines(after[semi.end():]):
             continue
         owner = None
         for t in tests:
@@ -102,7 +130,12 @@ def scan(root):
     return hits
 
 
-SELFTEST_BAD = 'TEST_CLASS(C)\n{\n\tTEST_METHOD(Skips)\n\t{\n\t\tif (!x) { Logger::WriteMessage("clip missing: skipped\\n"); return; }\n\t}\n};\n'
+SELFTEST_BAD = (
+    'TEST_CLASS(C)\n{\n'
+    '\tTEST_METHOD(Skips)\n\t{\n\t\tif (!x) { Logger::WriteMessage("clip missing: skipped\\n"); return; }\n\t}\n'
+    '\tTEST_METHOD(NotAvailableWindow)\n\t{\n\t\tif (!x) {\n\t\t\tLogger::WriteMessage("feature not available\\n");\n'
+    '\t\t\tstd::free(p);\n\t\t\treturn;\n\t\t}\n\t}\n};\n'
+)
 SELFTEST_FORK_BAD = 'TEST_CLASS(C)\n{\n\tTEST_METHOD(ForkSkip)\n\t{\n\t\tVP_FORK_ONLY_PL0004_OR_RETURN(L"C::ForkSkip");\n\t}\n};\n'
 SELFTEST_GOOD = ('TEST_CLASS(C)\n{\n\tTEST_METHOD(Marked)\n\t{\n\t\tif (!x) { Logger::WriteMessage("SKIP-NO-FOOTAGE Marked: skipped\\n"); return; }\n\t}\n'
                  '\tTEST_METHOD(Reports)\n\t{\n\t\tLogger::WriteMessage("3 reels run, 1 skipped");\n\t\tAssert::IsTrue(ok);\n\t}\n'
@@ -113,8 +146,10 @@ SELFTEST_GOOD = ('TEST_CLASS(C)\n{\n\tTEST_METHOD(Marked)\n\t{\n\t\tif (!x) { Lo
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if "--selftest" in argv:
+        bad_hits = scan_text("a.cpp", SELFTEST_BAD)
         fork_hits = scan_text("src/VP-V/a.cpp", SELFTEST_FORK_BAD)
-        ok = (len(scan_text("a.cpp", SELFTEST_BAD)) == 1 and scan_text("a.cpp", SELFTEST_BAD)[0]["file"] == "a.cpp::C::Skips"
+        ok = (len(bad_hits) == 2
+              and [h["file"] for h in bad_hits] == ["a.cpp::C::Skips", "a.cpp::C::NotAvailableWindow"]
               and len(fork_hits) == 1 and fork_hits[0]["file"] == "src/VP-V/a.cpp::C::ForkSkip"
               and not scan_text("src/VideoProcessor-BetaTests/a.cpp", SELFTEST_FORK_BAD)
               and not scan_text("a.cpp", SELFTEST_GOOD))

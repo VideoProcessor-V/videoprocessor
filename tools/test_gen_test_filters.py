@@ -123,8 +123,10 @@ class RepositoryFilters(unittest.TestCase):
         path = os.path.join(L.repo_root(), "src", "VP-V", "modules", "repair", "texture_restore", "tests",
                             "D8SceneJudgeAgreementTests.cpp")
         rows = [t for t in L.scan_file(path) if t["cls"] == "D8SceneJudgeAgreementTests"]
-        self.assertEqual(len(rows), 15)
-        self.assertTrue(all(t["method"].startswith("D8_") and t["category"] == "GpuHardware" for t in rows))
+        self.assertEqual(len(rows), 17)
+        d8_rows = [t for t in rows if t["method"].startswith("D8_")]
+        self.assertEqual(len(d8_rows), 15)
+        self.assertTrue(all(t["category"] == "GpuHardware" and "Footage" in t.get("categories", []) for t in d8_rows))
 
     def test_generator_exits_non_zero_on_a_placeholder(self):
         with tempfile.TemporaryDirectory() as d:

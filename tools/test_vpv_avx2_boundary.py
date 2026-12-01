@@ -18,16 +18,17 @@ NS = {"m": "http://schemas.microsoft.com/developer/msbuild/2003"}
 PROPS_DIR = ROOT / "src/VP-V/build"
 
 # VideoProcessor-Lib baseline is /arch:AVX (AVX1); pure AVX1 float/double intrinsics guarded by
-# #if defined(__AVX__) are valid on AVX1 CPUs, whereas any other _mm256_* intrinsic is AVX2-only.
+# #if defined(__AVX__) (or F16C/AVX1 inside a runtime __cpuid+_xgetbv __declspec(noinline) helper)
+# are valid on AVX1/F16C CPUs, whereas any other _mm256_* intrinsic is AVX2-only.
 AVX1_PS_PD_ALLOWLIST = re.compile(
     r"^_mm256_(?:loadu?|storeu?|set(?:1|zero|r)?|add|sub|mul|div|hadd|hsub|sqrt|rcp|rsqrt|"
     r"min|max|and|andnot|or|xor|cmp|blendv?|shuffle|permute(?:2f128)?|unpacklo|unpackhi|"
-    r"movemask|testz|testc|testnzc|round|floor|ceil|dp|broadcast|extractf128|insertf128)_p[sd]$"
+    r"movemask|testz|testc|testnzc|round|floor|ceil|dp|broadcast|extractf128|insertf128|cvtph)_p[sd]$"
 )
 
 
 def _project_dir_for_props(props_path: Path) -> Path:
-    stem = props_path.name.replace(".items.props", "")
+    stem = props_path.name.replace(".vcxproj.items.props", "").replace(".items.props", "")
     mapping = {
         "VideoProcessor-Lib": ROOT / "src/VideoProcessor-Lib",
         "VideoProcessor-Test": ROOT / "src/VideoProcessor-Test",
@@ -35,13 +36,36 @@ def _project_dir_for_props(props_path: Path) -> Path:
         "VideoProcessor-VPRendererBeta": ROOT / "src/VideoProcessor-VPRenderer",
         "VideoProcessor-BetaTests": ROOT / "src/VideoProcessor-BetaTests",
         "VideoProcessor-BetaTestsHost": ROOT / "src/VideoProcessor-BetaTests",
+        "VideoProcessor-Config": ROOT / "src/VideoProcessor-Config",
         "VideoProcessor-ConfigTests": ROOT / "src/VideoProcessor-ConfigTests",
+        "VideoProcessor-GUI": ROOT / "src/VideoProcessor-GUI",
     }
     return mapping.get(stem, props_path.parent)
 
 
 def _strip_comments(text: str) -> str:
     return re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.S)
+
+
+def _in_runtime_cpuid_noinline(text: str, pos: int) -> bool:
+    """True when `pos` sits inside a __declspec(noinline) function in a TU with __cpuid + _xgetbv gating."""
+    if "__cpuid" not in text or "_xgetbv" not in text:
+        return False
+    for m in re.finditer(r"__declspec\s*\(\s*noinline\s*\)[^{;]*\{", text):
+        if m.end() > pos:
+            break
+        depth = 0
+        for i in range(m.end() - 1, len(text)):
+            ch = text[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    if m.end() <= pos < i:
+                        return True
+                    break
+    return False
 
 
 def _has_avx_guard(text: str, pos: int) -> bool:
@@ -55,7 +79,7 @@ def _has_avx_guard(text: str, pos: int) -> bool:
             depth += 1
         elif depth > 0:
             depth += 1
-    return depth > 0
+    return depth > 0 or _in_runtime_cpuid_noinline(text, pos)
 
 
 def check_props_file(path: Path) -> list[str]:
@@ -124,10 +148,30 @@ class VpvAvx2BoundaryTests(unittest.TestCase):
         self.assertEqual(violations, [], "\n".join(violations))
 
     def test_no_avx2_intrinsics_in_vpv_lib_baseline_sources(self):
-        lib_props = PROPS_DIR / "VideoProcessor-Lib.items.props"
-        self.assertTrue(lib_props.is_file(), str(lib_props))
-        scanned, violations = check_sources_from_props(lib_props)
-        self.assertGreater(scanned, 0)
+        props_files = sorted(PROPS_DIR.glob("*.items.props"))
+        self.assertGreater(len(props_files), 0, "expected src/VP-V/build/*.items.props")
+        total_scanned = 0
+        violations: list[str] = []
+        seen: set[Path] = set()
+        for props in props_files:
+            scanned, viols = check_sources_from_props(props)
+            self.assertGreater(scanned, 0, str(props))
+            total_scanned += scanned
+            for v in viols:
+                if v not in violations:
+                    violations.append(v)
+        # Also scan every VP-V header (.h / .inl) so AVX2 intrinsics cannot slip in via inline headers.
+        vpv_root = ROOT / "src/VP-V"
+        header_count = 0
+        for ext in ("*.h", "*.inl"):
+            for hdr in sorted(vpv_root.rglob(ext)):
+                if hdr in seen:
+                    continue
+                seen.add(hdr)
+                header_count += 1
+                violations.extend(check_source_file(hdr))
+        self.assertGreater(total_scanned, 0)
+        self.assertGreater(header_count, 0)
         self.assertEqual(violations, [], "\n".join(violations))
 
     def test_positive_control_avx2_tu_and_guarded_avx1_pass(self):
@@ -178,6 +222,13 @@ class VpvAvx2BoundaryTests(unittest.TestCase):
             violations_g = check_source_file(bad_guarded)
             self.assertEqual(len(violations_g), 1, violations_g)
             self.assertIn("AVX2 intrinsic _mm256_setzero_si256", violations_g[0])
+
+            # AVX2 intrinsic inside an inline header (.h) must also be rejected.
+            bad_hdr = root / "BadAvx2Header.h"
+            bad_hdr.write_text("inline __m256i f() { return _mm256_setzero_si256(); }\n", encoding="utf-8")
+            violations_h = check_source_file(bad_hdr)
+            self.assertEqual(len(violations_h), 1, violations_h)
+            self.assertIn("AVX2 intrinsic _mm256_setzero_si256", violations_h[0])
 
     def test_negative_control_unguarded_avx1_intrinsic_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
