@@ -2157,7 +2157,8 @@ FadeOut FadeFit(const FadeIn& in, const FadeParams& p)
     const bool scaled = std::fabs(1.0f - g) > kFadeScaleEps && black > p.minBlack && black < p.maxBlack;
     const float ad = std::fabs(d), ap = std::fabs(in.previousStep);
     const bool sameSign = (d > 0.0f) == (in.previousStep > 0.0f) && (d < 0.0f) == (in.previousStep < 0.0f);
-    o.fading = scaled && ad > p.minStepCodes && ad < p.maxStepCodes && ap > p.minStepCodes && sameSign &&
+    const bool prevOk = p.u7FadeConfirmed || (ap > p.minStepCodes && sameSign);
+    o.fading = scaled && ad > p.minStepCodes && ad < p.maxStepCodes && prevOk &&
         in.spreadA > kFadeMinSpread && in.spreadB > kFadeMinSpread;
     o.gain = (std::min)((std::max)(in.spreadA / (std::max)(in.spreadB, kFadeDivGuard), kFadeGainMin), kFadeGainMax);
     o.offset = in.meanA - o.gain * in.meanB;

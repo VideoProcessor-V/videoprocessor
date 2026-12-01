@@ -440,6 +440,7 @@ namespace Calibration
 				SpotreadErrorKind::TooDark : SpotreadErrorKind::Misread;
 			out.push_back(e);
 			promptLatched.clear();
+			recent.clear();
 			return;
 		}
 		if (Contains(lower, "usage:") || Contains(lower, "read print spot values") || Contains(lower, "-c listno"))
@@ -461,17 +462,22 @@ namespace Calibration
 		if (recent.size() > 12) recent.erase(recent.begin());
 	}
 
-	void SpotreadParser::CheckPrompt(std::vector<SpotreadEvent>& out)
+	void SpotreadParser::CheckPrompt(std::vector<SpotreadEvent>& out, bool includePending)
 	{
 		// The pending (unterminated) line plus the last complete lines.
 		std::string window;
 		for (const std::string& line : recent)
 			window += Lower(line) + "\n";
-		window += Lower(terminal.Pending());
+		if (includePending)
+			window += Lower(terminal.Pending());
 		const PromptKind kind = DetectPrompt(window);
 		if (kind == PromptKind::None) return;
 		const std::string latch = kind == PromptKind::Ready ? "ready" : "calibration";
-		if (promptLatched == latch) return;
+		if (promptLatched == latch)
+		{
+			if (!includePending) recent.clear();
+			return;
+		}
 		promptLatched = latch;
 		SpotreadEvent e;
 		if (kind == PromptKind::Calibration)
@@ -480,8 +486,11 @@ namespace Calibration
 			std::string text;
 			for (const std::string& line : recent)
 				text += (text.empty() ? "" : "\n") + line;
-			const std::string pending = TrimText(terminal.Pending());
-			if (!pending.empty()) text += (text.empty() ? "" : "\n") + pending;
+			if (includePending)
+			{
+				const std::string pending = TrimText(terminal.Pending());
+				if (!pending.empty()) text += (text.empty() ? "" : "\n") + pending;
+			}
 			e.text = text;
 			calibrationPending = true;
 		}
@@ -498,14 +507,20 @@ namespace Calibration
 	{
 		std::vector<SpotreadEvent> events;
 		terminal.Append(chunk);
+		bool sawFatal = false;
 		for (const std::string& line : terminal.TakeLines())
 		{
 			ClassifyLine(line, events);
 			// A prompt may end on a complete line too.
-			if (!events.empty() && events.back().kind == SpotreadEventKind::FatalError) continue;
-			CheckPrompt(events);
+			if (!events.empty() && events.back().kind == SpotreadEventKind::FatalError)
+			{
+				sawFatal = true;
+				continue;
+			}
+			CheckPrompt(events, false);
 		}
-		CheckPrompt(events);
+		if (!sawFatal)
+			CheckPrompt(events, true);
 		return events;
 	}
 

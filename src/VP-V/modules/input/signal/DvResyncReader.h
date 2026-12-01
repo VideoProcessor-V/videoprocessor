@@ -272,8 +272,7 @@ public:
     void SetMode(Mode mode)
     {
         m_mode = mode;
-        if (!ModeCarriesMetadata(mode))
-            m_lostFrames = 0;
+        if (!ModeCarriesMetadata(mode)) { m_lostFrames = 0; m_lossCarriedAcrossRelatch = false; m_hold.Reset(); }
     }
     Mode GetMode() const { return m_mode; }
 
@@ -283,12 +282,11 @@ public:
         reader.SetHooks([this](const Reader::Act& a) { OnRelatch(a); }, [this](const Reader::Act& a) { OnHold(a); });
     }
 
-    // FULL / output settings: drop the held metadata and the tunnel detection, restart the hold run.
-    // KEPT: the HDR inference epoch, the signal mode, the lost-picture count (a loss in progress stays
-    // visible) and the retained rate.
+    // FULL / output settings: drop held metadata & tunnel detection, restart hold run; keep HDR epoch, mode, lost count, retained rate.
     void OnRelatch(const Reader::Act&)
     {
         m_sealThread = std::this_thread::get_id();
+        m_lossCarriedAcrossRelatch = ModeCarriesMetadata(m_mode) && (m_lossCarriedAcrossRelatch || SpanLost());
         m_have = false;
         m_dm = Metadata();
         m_tunnelDetected = false;
@@ -324,7 +322,7 @@ public:
                 ++m_relatched;
             }
             m_hold.OnPicture(true, true, counter);
-            m_lostFrames = 0;
+            m_lostFrames = 0; m_lossCarriedAcrossRelatch = false;
             s.haveMetadata = true;
             s.metadata = m_dm;
             return s;
@@ -364,10 +362,10 @@ public:
     bool AwaitingRelatch() const { return m_awaitingRelatch; }
     uint32_t LostFrames() const { return m_lostFrames; }
     bool Lost() const { return ModeCarriesMetadata(m_mode) && SpanLost(); }
-    // GEM-007 (Gemini colour-dv-hdr SHOULD-2, as written): lost = the static phase, or a rejected run longer than the hold.
+    // GEM-007 + OnRelatch: static phase, counter-span > hold, cumulative lost > hold, or loss carried across relatch in a metadata mode.
     bool SpanLost() const
     {
-        return m_hold.CurrentPhase() == DvMetadataHold::Phase::Static || m_hold.RunSpan() > m_hold.HoldPictures();
+        return m_lossCarriedAcrossRelatch || m_hold.CurrentPhase() == DvMetadataHold::Phase::Static || m_hold.RunSpan() > m_hold.HoldPictures() || m_lostFrames > m_hold.HoldPictures();
     }
     uint64_t RelatchCount() const { return m_relatchCount; }    // reader acts: held metadata dropped
     uint64_t Relatched() const { return m_relatched; }          // re-latched from a valid picture afterwards
@@ -400,6 +398,7 @@ private:
     bool m_tunnelDetected = false;
     bool m_awaitingRelatch = false;
     bool m_rateKnown = false;
+    bool m_lossCarriedAcrossRelatch = false;
     Mode m_mode = Mode::Tunnel;
     uint32_t m_lostFrames = 0;
     uint32_t m_hdrEpoch = 0;

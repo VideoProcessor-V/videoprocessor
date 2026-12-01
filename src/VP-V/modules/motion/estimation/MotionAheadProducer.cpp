@@ -496,8 +496,10 @@ namespace MotionAhead
 			}
 			else
 			{
-				if (item.publishToSlot && !item.forceOffChain &&
-					publishGate.Accept(item.generation, item.fromSeq, item.toSeq))
+				// On-demand requests (Adopt / OffChain / Chain) may sit ahead of or behind the walk:
+				// publish directly into P2 (slot->Publish enforces generation == current && to > from)
+				// without advancing the walk's OrderedPublishGate::lastTo_ watermark.
+				if (item.publishToSlot && !item.forceOffChain)
 					slot->Publish(item.fromSeq, item.toSeq, item.generation, item.flow);
 				engineReady = true;
 				if (item.hinted)
@@ -1635,8 +1637,9 @@ namespace MotionAhead
 			if (rq.Adjacent() && !forceOffChain)
 			{
 				FlushR6ExtrasIfStarted();
-				if (publishGate.Accept(rq.generation, rq.from, rq.to))
-					slot->Publish(rq.from, rq.to, rq.generation, flow);
+				// On-demand requests publish without advancing the sequential walk's OrderedPublishGate::lastTo_
+				// watermark; slot->Publish enforces generation match and to > from atomically.
+				slot->Publish(rq.from, rq.to, rq.generation, flow);
 			}
 			engineReady = true;
 			result.flow = flow;

@@ -24,7 +24,7 @@ namespace VpUnit
 namespace CutFadeJudge
 {
 // Bump on ANY change of a threshold, a rule above or the meaning of an output.
-constexpr uint32_t kUnitVersion = 5;
+constexpr uint32_t kUnitVersion = 6;
 
 constexpr double kCutHistFrac = 0.50;          // normalised L1 distance / 2 above this: a different picture
 constexpr double kCutPossibleHistFrac = 0.25;  // above this (or a continuity slip): a cut is possible
@@ -333,7 +333,7 @@ inline bool GridHistCut(float grid, float histogram, const GridHistThresholds& t
 
 // ---- the fade fit (M4) -------------------------------------------------------------------------------------------------
 struct FadeParams {
-    bool enabled = true;
+    bool enabled = true, u7FadeConfirmed = false; // u7FadeConfirmed matches #ifdef U7_FADE_CONFIRMED in FadeKernelBody()
     float minStepCodes = kFadeMinStepCodes;
     float maxStepCodes = kFadeMaxStepCodes;
     float minBlack = kFadeMinBlack;

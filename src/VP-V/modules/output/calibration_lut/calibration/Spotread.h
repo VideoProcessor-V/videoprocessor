@@ -112,7 +112,7 @@ namespace Calibration
 
 	private:
 		void ClassifyLine(const std::string& line, std::vector<SpotreadEvent>& out);
-		void CheckPrompt(std::vector<SpotreadEvent>& out);
+		void CheckPrompt(std::vector<SpotreadEvent>& out, bool includePending);
 		void AppendTranscript(const std::string& line);
 
 		TerminalText terminal;

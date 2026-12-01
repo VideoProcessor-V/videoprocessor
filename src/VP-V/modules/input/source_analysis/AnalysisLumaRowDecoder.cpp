@@ -244,10 +244,10 @@ bool AnalysisLumaSource::FullRangeLevels() const
 
 bool AnalysisLumaSource::MapsToLimitedDomain() const
 {
-	// VP-V DIV-AN-01: RGB under limitedDomain; YCbCr planes flagged fullRangeYuv.
+	// VP-V DIV-AN-01: RGB under limitedDomain; YCbCr planes flagged fullRangeYuv under limitedDomain.
 	if (format == AnalysisLumaFormat::NativeRgb || format == AnalysisLumaFormat::SdrTunnelRgb)
 		return limitedDomain && FullRangeLevels();
-	return fullRangeYuv;
+	return limitedDomain && fullRangeYuv;
 }
 
 bool AnalysisLumaSource::CodesFullRange() const
@@ -321,13 +321,14 @@ bool AnalysisLumaSource::SampleLumaRow(int x0, int y, int count, uint16_t* out) 
 			table[code] = FullLumaToLimited(code, 1);
 		return table;
 	}();
+	const bool mapYuv = MapsToLimitedDomain();
 	if (format == AnalysisLumaFormat::P010 || format == AnalysisLumaFormat::P210 ||
 		format == AnalysisLumaFormat::DecodedDolbyVision422)
 	{
 		// The upper ten bits of each little-endian 16-bit lane (P010Code and
 		// DecodedDolbyVisionCode alike).
 		const uint8_t* row = data + static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x0) * 2;
-		if (fullRangeYuv)
+		if (mapYuv)
 			for (int i = 0; i < count; ++i)
 				out[i] = fullToLimited[P010Code(row + static_cast<size_t>(i) * 2)];
 		else
@@ -343,7 +344,7 @@ bool AnalysisLumaSource::SampleLumaRow(int x0, int y, int count, uint16_t* out) 
 		{
 			const int x = x0 + i;
 			const uint16_t code = static_cast<uint16_t>(row[static_cast<size_t>(x / 2) * 4 + ((x & 1) ? 3 : 1)]) << 2;
-			out[i] = fullRangeYuv ? fullToLimited[code] : code;
+			out[i] = mapYuv ? fullToLimited[code] : code;
 		}
 		return true;
 	}
@@ -359,7 +360,7 @@ bool AnalysisLumaSource::SampleLumaRow(int x0, int y, int count, uint16_t* out) 
 			const uint8_t* group = row + static_cast<size_t>(x / 6) * 16;
 			const uint16_t code = static_cast<uint16_t>(
 				(ReadLittleEndian32(group + lumaWord[k] * 4) >> lumaShift[k]) & 0x3ff);
-			out[i] = fullRangeYuv ? fullToLimited[code] : code;
+			out[i] = mapYuv ? fullToLimited[code] : code;
 		}
 		return true;
 	}
@@ -474,7 +475,7 @@ const uint16_t* AnalysisLumaSource::LumaPlaneRow(int y) const
 uint16_t AnalysisLumaSource::PlaneLuma(uint16_t code) const
 {
 	code &= 0x3ff;
-	return fullRangeYuv ? FullLumaToLimited(code, 1) : code;
+	return MapsToLimitedDomain() ? FullLumaToLimited(code, 1) : code;
 }
 
 bool AnalysisFrameSupportsDvContainer(VideoFrameEncoding encoding)
@@ -506,6 +507,8 @@ bool PreparePackedDolbyVisionAnalysisFrame(
 		input.encoding, input.colorspace, input.sourceGeneration
 	};
 	backing.rgbBitAlignment = input.dolbyTunnelPackedAlignment;
+	backing.range = input.dolby.fullRange ? AnalysisLumaRange::Full : AnalysisLumaRange::Limited;
+	backing.limitedDomain = input.vpLimitedDomain;
 	backing.fullRangeYuv = input.vpLimitedDomain && input.dolby.fullRange;
 	result.domain = AnalysisFrameDomain::DecodedDolbyVision422;
 	result.sourceOwner = input.nativeOwner;
