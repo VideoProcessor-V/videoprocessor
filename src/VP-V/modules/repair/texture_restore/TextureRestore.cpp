@@ -346,9 +346,19 @@ if (t.x < ts.x && t.y < ts.y) {
             float f1 = qE1 / qBest;
             float f2 = qE2 / qBest;
             float sNSum = sN.x + sN.y;
-            sN.x = min(sN.x, sNSum * f1);
-            sN.y = max(sN.y, sNSum * f2);
             g2_local = max(gt.y, (gt.x + gt.y) * f2);
+            // Only adapt band grain levels when the quietest 5x5 tile is grain-dominated (qBest <= EXCESS * sNSum),
+            // scaling by the Cauchy-Schwarz D1/D2 cross-covariance ratio so textured neighborhoods never inflate sN.y.
+            if (sNSum > 0.0 && qBest <= EXCESS * sNSum) {
+                float w1 = sN.x / sNSum;
+                float w2 = sN.y / sNSum;
+                float covScale = min(1.0, (1.0 + sqrt(w1 * w2)) / (1.0 + sqrt(f1 * f2)));
+                float nBand = min(sNSum * covScale, qBest);
+                sN.x = min(sN.x, nBand * f1);
+                sN.y = max(sN.y, nBand * f2);
+            } else {
+                sN.x = min(sN.x, qE1);
+            }
         }
         float T1 = max(0.0, sE.x - EXCESS * sN.x);
         float T2 = max(0.0, sE.y - EXCESS * sN.y);
