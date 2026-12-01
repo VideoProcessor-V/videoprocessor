@@ -307,9 +307,9 @@
   {
    "kind": "method",
    "value": "TextureRestoreGpuTests::TextureRestoreGpuTiming",
-   "category": "GpuHardware",
+   "category": "Bench",
    "file": "src/VP-V/tests/suite/TextureRestoreTests.cpp",
-   "note": "Timing; runs only with VP_TEST_GPU=hardware."
+   "note": "Timing; opt-in Bench (VP_TEST_BENCH=1) on hardware GPU (VP_TEST_GPU=hardware)."
   },
   {
    "kind": "class",
