@@ -505,14 +505,18 @@ namespace TextureRestoreModel
 			std::vector<double> tileQBest(static_cast<size_t>(tw) * th, -1.0);
 			std::vector<double> tileQE1(static_cast<size_t>(tw) * th, 0.0);
 			std::vector<double> tileQE2(static_cast<size_t>(tw) * th, 0.0);
+			std::vector<double> tileQN(static_cast<size_t>(tw) * th, -1.0);
 			std::vector<double> tileG2Local(static_cast<size_t>(tw) * th, 0.0);
 			for (int ty = 0; ty < th; ++ty)
 				for (int tx = 0; tx < tw; ++tx)
 				{
-					double qBest = -1.0, qE1 = 0.0, qE2 = 0.0;
+					double qBest = -1.0, qE1 = 0.0, qE2 = 0.0, qN = -1.0;
 					for (int dy = -kGrainNeighbourhood; dy <= kGrainNeighbourhood; ++dy)
 						for (int dx = -kGrainNeighbourhood; dx <= kGrainNeighbourhood; ++dx)
 						{
+							const Vec4& qg = grain.get(tx + dx, ty + dy);
+							const double qns = qg.x + qg.y;
+							if (qN < 0.0 || qns < qN) qN = qns;
 							const Vec4& s = a.get(tx + dx, ty + dy);
 							const double qs = s.x + s.y;
 							if (qBest < 0.0 || qs < qBest) { qBest = qs; qE1 = s.x; qE2 = s.y; }
@@ -522,6 +526,7 @@ namespace TextureRestoreModel
 					tileQBest[idx] = qBest;
 					tileQE1[idx] = qE1;
 					tileQE2[idx] = qE2;
+					tileQN[idx] = qN;
 					if (qBest > 0.0)
 						tileG2Local[idx] = (std::max)(gt.y, (gt.x + gt.y) * (qE2 / qBest));
 					else
@@ -602,16 +607,20 @@ namespace TextureRestoreModel
 						const double qBest = tileQBest[tidx];
 						if (qBest > 0.0)
 						{
-							const double qE1 = tileQE1[tidx], qE2 = tileQE2[tidx];
+							const double qE1 = tileQE1[tidx], qE2 = tileQE2[tidx], qN = tileQN[tidx];
 							const double f1 = qE1 / qBest, f2 = qE2 / qBest;
 							const double sNSum = sN1 + sN2;
+							const double sNBase = qN >= 0.0 ? (std::min)(sNSum, qN) : sNSum;
 							if (sNSum > 0.0 && qBest <= kGrainExcess * sNSum)
 							{
 								const double w1 = sN1 / sNSum, w2 = sN2 / sNSum;
 								const double covScale = (std::min)(1.0, (1.0 + std::sqrt(w1 * w2)) / (1.0 + std::sqrt(f1 * f2)));
-								const double nBand = (std::min)(sNSum * covScale, qBest);
-								sN1 = (std::min)(sN1, nBand * f1);
-								sN2 = (std::max)(sN2, nBand * f2);
+								sN1 = (std::min)(sN1, (std::min)(sNBase * covScale, qBest) * f1);
+								sN2 = (std::max)(sN2, (std::min)(sNSum, qBest) * f2);
+							}
+							else if (sNSum > 0.0)
+							{
+								sN1 = (std::min)(sN1, (std::min)(sNBase * (sN1 / sNSum), qE1));
 							}
 							else
 							{
@@ -983,12 +992,15 @@ namespace TextureRestoreModel
 						sE1 /= wSum; sE2 /= wSum; sE3 /= wSum;
 						sN1 /= wSum; sN2 /= wSum;
 					}
-					float qBest = -1.0f, qE1 = 0.0f, qE2 = 0.0f;
+					float qBest = -1.0f, qE1 = 0.0f, qE2 = 0.0f, qN = -1.0f;
 					for (int dy = -kGrainNeighbourhood; dy <= kGrainNeighbourhood; ++dy)
 						for (int dx = -kGrainNeighbourhood; dx <= kGrainNeighbourhood; ++dx)
 						{
-							if (grain.get(tx + dx, ty + dy).x >= 0.0f)
+							const FVec4& qg = grain.get(tx + dx, ty + dy);
+							if (qg.x >= 0.0f)
 							{
+								const float qns = qg.x + qg.y;
+								if (qN < 0.0f || qns < qN) qN = qns;
 								const FVec4& qs = a.get(tx + dx, ty + dy);
 								const float sum = qs.x + qs.y;
 								if (qBest < 0.0f || sum < qBest) { qBest = sum; qE1 = qs.x; qE2 = qs.y; }
@@ -1000,15 +1012,19 @@ namespace TextureRestoreModel
 						const float f1 = qE1 / qBest;
 						const float f2 = qE2 / qBest;
 						const float sNSum = sN1 + sN2;
+						const float sNBase = qN >= 0.0f ? (std::min)(sNSum, qN) : sNSum;
 						g2Local = (std::max)(gt.y, (gt.x + gt.y) * f2);
 						if (sNSum > 0.0f && qBest <= static_cast<float>(kGrainExcess) * sNSum)
 						{
 							const float w1 = sN1 / sNSum;
 							const float w2 = sN2 / sNSum;
 							const float covScale = (std::min)(1.0f, (1.0f + std::sqrt(w1 * w2)) / (1.0f + std::sqrt(f1 * f2)));
-							const float nBand = (std::min)(sNSum * covScale, qBest);
-							sN1 = (std::min)(sN1, nBand * f1);
-							sN2 = (std::max)(sN2, nBand * f2);
+							sN1 = (std::min)(sN1, (std::min)(sNBase * covScale, qBest) * f1);
+							sN2 = (std::max)(sN2, (std::min)(sNSum, qBest) * f2);
+						}
+						else if (sNSum > 0.0f)
+						{
+							sN1 = (std::min)(sN1, (std::min)(sNBase * (sN1 / sNSum), qE1));
 						}
 						else
 						{
