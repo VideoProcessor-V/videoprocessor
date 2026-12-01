@@ -36,6 +36,7 @@
 #include <VP-V/core/Products.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
+#include <VP-V/modules/control/config/VpvTdV2Settings.h>
 #include <VP-V/modules/control/config/config_pages/VpvOrganisation.h>
 #include <VP-V/modules/motion/estimation/LaneAheadPolicy.h>
 #include <VP-V/modules/repair/temporal_detail/products/TdProductContracts.h>
@@ -1696,13 +1697,83 @@ namespace TdV2SchedulerConfigNs
 				Assert::IsTrue(fpOnlyTd != fpOnlyMode && fpOnlyMode != fpOnlyOverlay && fpOnlyTd != fpOnlyOverlay,
 					L"Distinct TD field edits produce distinct Fingerprints");
 
-				const std::string tailToken = "|on|strict|maps|1|active_set|aligned_a2e|band_shrink|off|on|on|independent|on|off|off|off|off|off|off";
-				const size_t tailPosNoLive = fpModNoLive.rfind(tailToken);
-				Assert::IsTrue(tailPosNoLive != std::string::npos && tailPosNoLive + tailToken.size() == fpModNoLive.size(),
-					L"TD keys must appear at the end of VpvRendererSettings::Fingerprint(false)");
-				const size_t tailPosLive = fpModLive.rfind(tailToken);
-				Assert::IsTrue(tailPosLive != std::string::npos,
-					L"TD keys must appear in VpvRendererSettings::Fingerprint(true)");
+				// Table-driven per-key Fingerprint sensitivity across ALL 18 keys in VpvTdV2Settings::Fields
+				// (replaces brittle positional 19-token string check):
+				{
+					size_t fieldCount = 0;
+					const VpvTdV2Settings::FieldRef* fields = VpvTdV2Settings::Fields(fieldCount);
+					Assert::AreEqual(static_cast<size_t>(18u), fieldCount, L"VpvTdV2Settings::Fields must list all 18 TD v2 keys");
+
+					auto nonDefaultSample = [](const std::string& key) -> std::string
+					{
+						if (key == "temporal_detail") return "on";
+						if (key == "td_limit_kappa") return "2.25";
+						if (key == "td_mode") return "strict";
+						if (key == "td_overlay") return "maps";
+						if (key == "td_solver") return "legacy_clip";
+						if (key == "td_quality_signal") return "legacy_laplacian";
+						if (key == "td_stats_pooling") return "legacy_1x1";
+						if (key == "td_chroma_weights") return "reuse_luma";
+						if (key == "td_smooth_warp" || key == "td_hard_fb_gate" || key == "td_smooth_grain_guard") return "off";
+						return "on"; // default-off boolean toggles
+					};
+
+					std::vector<std::string> mutatedFps;
+					mutatedFps.reserve(fieldCount);
+					for (size_t i = 0; i < fieldCount; ++i)
+					{
+						VpvRenderer::Fields f = defFields;
+						std::string problem;
+						const std::string alt = nonDefaultSample(fields[i].key);
+						Assert::IsTrue(VpvTdV2Settings::Assign(f, fields[i], alt, problem),
+							L"VpvTdV2Settings::Assign failed on valid non-default sample");
+						const std::string fpNoLive = VpvRendererSettings::Fingerprint(f, false);
+						const std::string fpLive   = VpvRendererSettings::Fingerprint(f, true);
+						Assert::IsTrue(fpNoLive != fpDefNoLive, L"Each TD key must independently change Fingerprint(false)");
+						Assert::IsTrue(fpLive   != fpDefLive,   L"Each TD key must independently change Fingerprint(true)");
+						for (const std::string& prev : mutatedFps)
+							Assert::IsTrue(fpNoLive != prev, L"Every TD key edit must produce a unique Fingerprint");
+						mutatedFps.push_back(fpNoLive);
+					}
+
+					// VpvTdV2Settings::Assign normalization, ToTdV2RuntimeSettings, ToTdV2Config, and negative controls:
+					VpvRenderer::Fields rtFields = defFields;
+					std::string prob;
+					const auto* fMode = VpvTdV2Settings::Find("/temporal_detail");
+					const auto* fSolver = VpvTdV2Settings::Find("-td_solver");
+					const auto* fKappa = VpvTdV2Settings::Find("td_limit_kappa");
+					Assert::IsTrue(fMode != nullptr && fSolver != nullptr && fKappa != nullptr);
+					Assert::IsTrue(VpvTdV2Settings::Assign(rtFields, *fMode, "/on", prob));
+					Assert::IsTrue(VpvTdV2Settings::Assign(rtFields, *fSolver, "-legacy_clip", prob));
+					Assert::IsTrue(VpvTdV2Settings::Assign(rtFields, *fKappa, "2.5", prob));
+					Assert::AreEqual(std::string("on"), rtFields.temporalDetail);
+					Assert::AreEqual(std::string("legacy_clip"), rtFields.tdSolver);
+					Assert::AreEqual(2.5, rtFields.tdLimitKappa, 1e-12);
+
+					// Negative controls: invalid negative kappa ("-1.0") and bogus choice MUST fail without mutating fields!
+					prob.clear();
+					Assert::IsFalse(VpvTdV2Settings::Assign(rtFields, *fKappa, "-1.0", prob),
+						L"Negative td_limit_kappa (-1.0) must be rejected (leading '-' must not be stripped on numeric keys)");
+					Assert::IsFalse(prob.empty());
+					Assert::AreEqual(2.5, rtFields.tdLimitKappa, 1e-12, L"Rejected kappa must leave field unmutated");
+
+					prob.clear();
+					Assert::IsFalse(VpvTdV2Settings::Assign(rtFields, *fSolver, "bogus_solver", prob),
+						L"Unknown td_solver choice must be rejected");
+					Assert::IsFalse(prob.empty());
+					Assert::AreEqual(std::string("legacy_clip"), rtFields.tdSolver, L"Rejected choice must leave field unmutated");
+
+					// Round-trip to Config (non-Original vs Original pathway override):
+					std::string rtProbs;
+					const Config cfgActive = VpvTdV2Settings::ToTdV2Config(rtFields, false, &rtProbs);
+					Assert::IsTrue(rtProbs.empty(), L"Valid VpvTdV2Settings round-trip must have zero problems");
+					Assert::IsTrue(cfgActive.mode == Mode::On);
+					Assert::IsTrue(cfgActive.solverMode == SolverMode::LegacyClipRescale);
+					Assert::AreEqual(2.5, cfgActive.pixelBoundKappa, 1e-12);
+
+					const Config cfgOrig = VpvTdV2Settings::ToTdV2Config(rtFields, true, &rtProbs);
+					Assert::IsTrue(cfgOrig.mode == Mode::Off, L"Original pathway override must force Mode::Off");
+				}
 
 				// 2. CopyLive: copies temporalDetail, tdMode, tdOverlay cleanly to transport struct.
 				VpvRenderer::Fields transport;

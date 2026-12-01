@@ -489,11 +489,12 @@ namespace TdV2Sota8HomographyNs
 				const GpuProcessResult gMis = gpuMis.engine.ProcessFrame(wc.gpu, wc.dispatch, inMislabeled, &arena, nullptr);
 				Assert::IsTrue(gNoH.succeeded && gWithH.succeeded && gMis.succeeded);
 
-				// 1. CPU vs WARP GPU parity on Reference preset.
-				if (cfg.preset == Preset::Reference)
+				// 1. CPU vs WARP GPU parity on BOTH Reference and RealTime presets (PROD-9.3 SC-05).
 				{
-					Assert::IsTrue(RmsDiffFull(cWithH.outputY, gWithH.outputY) < 2e-3,
-						FmtMsg("Luma homography CPU vs GPU diff=%.5f", RmsDiffFull(cWithH.outputY, gWithH.outputY)).c_str());
+					const double rmsDiff = RmsDiffFull(cWithH.outputY, gWithH.outputY);
+					Assert::IsTrue(rmsDiff <= 1e-3,
+						FmtMsg("Luma homography CPU vs GPU diff=%.6f (preset=%d)",
+							rmsDiff, static_cast<int>(cfg.preset)).c_str());
 				}
 
 				// 2. Camera background RMSE: per-pixel homography dramatically beats cell-constant MVs AND raw degraded input!

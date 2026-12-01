@@ -38,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -83,8 +84,9 @@ namespace TdV2RealClipEvalNs
 	};
 
 	// Decode an exact CTU-aligned (64-px boundary) native-pixel crop of `numFrames` frames from `videoPath`
-	// as 10-bit YUV420p10le strictly in memory via ffmpeg pipe (zero temporary files, zero resampling).
-	static bool DecodeYuv420p10CropViaFfmpeg(
+	// at its native bit depth (8-bit yuv420p or 10-bit yuv420p10le) strictly in memory via ffmpeg pipe
+	// (zero temporary files, zero bit-depth promotion or spatial resampling).
+	static bool DecodeYuv420NativeCropViaFfmpeg(
 		const std::string& ffmpegExe,
 		const std::string& videoPath,
 		int fullW,
@@ -94,12 +96,15 @@ namespace TdV2RealClipEvalNs
 		int cropW,
 		int cropH,
 		int numFrames,
+		int sourceBits,
 		std::vector<DecodedYuv420Frame10>& outFrames)
 	{
 		outFrames.clear();
 		if (!FileExistsReadOnly(videoPath) || cropW <= 0 || cropH <= 0 || (cropW % 2) != 0 || (cropH % 2) != 0)
 			return false;
 
+		const bool is8Bit = (sourceBits <= 8);
+		const std::string pixFmt = is8Bit ? "yuv420p" : "yuv420p10le";
 		const std::string vfArg =
 			(cropX == 0 && cropY == 0 && cropW == fullW && cropH == fullH)
 				? ""
@@ -111,7 +116,7 @@ namespace TdV2RealClipEvalNs
 		const std::string cmd =
 			"\"\"" + ffmpegExe + "\" -hide_banner -loglevel error -nostdin -i \"" + videoPath +
 			"\" -map 0:v:0 -fps_mode passthrough" +
-			vfArg + " -frames:v " + std::to_string(numFrames) + " -pix_fmt yuv420p10le -f rawvideo -\"";
+			vfArg + " -frames:v " + std::to_string(numFrames) + " -pix_fmt " + pixFmt + " -f rawvideo -\"";
 
 		FILE* pipe = _popen(cmd.c_str(), "rb");
 		if (pipe == nullptr)
@@ -121,34 +126,104 @@ namespace TdV2RealClipEvalNs
 		const int cW = cropW / 2;
 		const int cH = cropH / 2;
 		const size_t cSamples = static_cast<size_t>(cW) * static_cast<size_t>(cH);
-		std::vector<uint16_t> yBuf(ySamples);
-		std::vector<uint16_t> uBuf(cSamples);
-		std::vector<uint16_t> vBuf(cSamples);
+		std::vector<uint8_t> yBuf8(is8Bit ? ySamples : 0u);
+		std::vector<uint8_t> uBuf8(is8Bit ? cSamples : 0u);
+		std::vector<uint8_t> vBuf8(is8Bit ? cSamples : 0u);
+		std::vector<uint16_t> yBuf16(is8Bit ? 0u : ySamples);
+		std::vector<uint16_t> uBuf16(is8Bit ? 0u : cSamples);
+		std::vector<uint16_t> vBuf16(is8Bit ? 0u : cSamples);
 
 		outFrames.reserve(static_cast<size_t>(numFrames));
 		for (int f = 0; f < numFrames; ++f)
 		{
-			if (std::fread(yBuf.data(), sizeof(uint16_t), ySamples, pipe) != ySamples ||
-			    std::fread(uBuf.data(), sizeof(uint16_t), cSamples, pipe) != cSamples ||
-			    std::fread(vBuf.data(), sizeof(uint16_t), cSamples, pipe) != cSamples)
-			{
-				break;
-			}
 			DecodedYuv420Frame10 fr;
 			fr.y = TdV2Plane(cropW, cropH, 0.0);
 			fr.cb = TdV2Plane(cW, cH, 0.0);
 			fr.cr = TdV2Plane(cW, cH, 0.0);
-			for (size_t i = 0; i < ySamples; ++i)
-				fr.y.v[i] = static_cast<double>(yBuf[i] & 0x03FFu);
-			for (size_t i = 0; i < cSamples; ++i)
+			if (is8Bit)
 			{
-				fr.cb.v[i] = static_cast<double>(uBuf[i] & 0x03FFu);
-				fr.cr.v[i] = static_cast<double>(vBuf[i] & 0x03FFu);
+				if (std::fread(yBuf8.data(), sizeof(uint8_t), ySamples, pipe) != ySamples ||
+				    std::fread(uBuf8.data(), sizeof(uint8_t), cSamples, pipe) != cSamples ||
+				    std::fread(vBuf8.data(), sizeof(uint8_t), cSamples, pipe) != cSamples)
+				{
+					break;
+				}
+				for (size_t i = 0; i < ySamples; ++i)
+					fr.y.v[i] = static_cast<double>(yBuf8[i]);
+				for (size_t i = 0; i < cSamples; ++i)
+				{
+					fr.cb.v[i] = static_cast<double>(uBuf8[i]);
+					fr.cr.v[i] = static_cast<double>(vBuf8[i]);
+				}
+			}
+			else
+			{
+				if (std::fread(yBuf16.data(), sizeof(uint16_t), ySamples, pipe) != ySamples ||
+				    std::fread(uBuf16.data(), sizeof(uint16_t), cSamples, pipe) != cSamples ||
+				    std::fread(vBuf16.data(), sizeof(uint16_t), cSamples, pipe) != cSamples)
+				{
+					break;
+				}
+				for (size_t i = 0; i < ySamples; ++i)
+					fr.y.v[i] = static_cast<double>(yBuf16[i] & 0x03FFu);
+				for (size_t i = 0; i < cSamples; ++i)
+				{
+					fr.cb.v[i] = static_cast<double>(uBuf16[i] & 0x03FFu);
+					fr.cr.v[i] = static_cast<double>(vBuf16[i] & 0x03FFu);
+				}
 			}
 			outFrames.push_back(std::move(fr));
 		}
 		_pclose(pipe);
 		return static_cast<int>(outFrames.size()) == numFrames;
+	}
+
+	// Compose multi-hop motion trail independently by chaining adjacent frame motion fields (t -> t-1 -> ... -> anchorIdx),
+	// avoiding the kDrift == 0 tautology of copying directPeakToPeakMotion into anchorComposedMotion!
+	static CellMotionField ComposeAdjacentMotionChain(
+		const std::vector<CellMotionField>& adjMv,
+		int fromIdx,
+		int toIdx,
+		int cellPx)
+	{
+		if (fromIdx <= toIdx || toIdx < 0 || fromIdx >= static_cast<int>(adjMv.size()))
+			return CellMotionField{};
+		CellMotionField acc = adjMv[static_cast<size_t>(fromIdx)];
+		const int cw = acc.cellsW;
+		const int ch = acc.cellsH;
+		for (int step = fromIdx - 1; step > toIdx; --step)
+		{
+			const CellMotionField& hop = adjMv[static_cast<size_t>(step)];
+			if (!hop.IsWellFormed(cw, ch))
+			{
+				acc.valid.assign(static_cast<size_t>(cw * ch), 0u);
+				return acc;
+			}
+			for (int cy = 0; cy < ch; ++cy)
+			{
+				for (int cx = 0; cx < cw; ++cx)
+				{
+					const size_t i = static_cast<size_t>(cy * cw + cx);
+					if (acc.valid[i] == 0u)
+						continue;
+					const int nx = (std::max)(0, (std::min)(cw - 1, static_cast<int>(std::lround(static_cast<double>(cx) + acc.vx[i] / static_cast<double>(cellPx)))));
+					const int ny = (std::max)(0, (std::min)(ch - 1, static_cast<int>(std::lround(static_cast<double>(cy) + acc.vy[i] / static_cast<double>(cellPx)))));
+					const size_t ni = static_cast<size_t>(ny * cw + nx);
+					if (hop.valid[ni] == 0u)
+					{
+						acc.valid[i] = 0u;
+						continue;
+					}
+					acc.vx[i] += hop.vx[ni];
+					acc.vy[i] += hop.vy[ni];
+					acc.camVx[i] += hop.camVx[ni];
+					acc.camVy[i] += hop.camVy[ni];
+					acc.fbErrorPx[i] += hop.fbErrorPx[ni];
+					acc.confidence[i] = (std::min)(acc.confidence[i], hop.confidence[ni]);
+				}
+			}
+		}
+		return acc;
 	}
 
 	struct EncoderFrameCsvEntry
@@ -422,13 +497,15 @@ namespace TdV2RealClipEvalNs
 		return mf;
 	}
 
-	// Build pixel-domain W1..W4 & trackable masks strictly from master frame geometry and temporal motion trust.
+	// Build pixel-domain W1..W4 & trackable masks strictly from master frame geometry (scaled for native sourceBits).
 	static std::vector<uint8_t> BuildClipWorstAreaMask(
 		const DecodedYuv420Frame10& master,
 		const CellMotionField* mf,
 		bool isValleyBetweenPeaks,
-		int cellPx)
+		int cellPx,
+		int sourceBits)
 	{
+		const double dScale = DepthScale(sourceBits);
 		const int w = master.y.w;
 		const int h = master.y.h;
 		const size_t nPx = static_cast<size_t>(w) * static_cast<size_t>(h);
@@ -468,9 +545,9 @@ namespace TdV2RealClipEvalNs
 				const double meanY = cnt > 0 ? (sumY / static_cast<double>(cnt)) : 0.0;
 				const double meanGrad = cnt > 0 ? (sumGrad / static_cast<double>(cnt)) : 0.0;
 
-				// W1 smooth gradient/sky: bright/mid-tone low local gradient; W2 dark still: meanY < 160 codes & still.
-				const bool isW1 = (meanY >= 160.0 && meanGrad <= 3.0);
-				const bool isW2 = (meanY < 160.0 && stillCell);
+				// W1 smooth gradient/sky: bright/mid-tone low local gradient; W2 dark still: meanY < 160*dScale & still.
+				const bool isW1 = (meanY >= 160.0 * dScale && meanGrad <= 3.0 * dScale);
+				const bool isW2 = (meanY < 160.0 * dScale && stillCell);
 
 				for (int y = y0; y < y1; ++y)
 				{
@@ -491,7 +568,7 @@ namespace TdV2RealClipEvalNs
 							std::fabs(master.cb.at(ux, uy1) - master.cb.at(ux, uy)) +
 							std::fabs(master.cr.at(ux1, uy) - master.cr.at(ux, uy)) +
 							std::fabs(master.cr.at(ux, uy1) - master.cr.at(ux, uy));
-						if (cGrad >= 6.0)
+						if (cGrad >= 6.0 * dScale)
 							bits |= kMaskW4ChromaEdges;
 						mask[static_cast<size_t>(y) * w + x] = bits;
 					}
@@ -501,7 +578,8 @@ namespace TdV2RealClipEvalNs
 		return mask;
 	}
 
-	// Compute P5 0.5-4.0 Hz temporal DFT energy of 16x16 cell-mean luminance residuals relative to master.
+	// #16: Delegate P5 0.5-4.0 Hz temporal DFT energy to single production TdV2Metrics.h implementation;
+	// propagates quiet_NaN on non-finite or invalid input (never silently returns 0.0).
 	static double ComputeFlickerBandEnergy05To4Hz(
 		const std::vector<TdV2Plane>& planes,
 		const std::vector<DecodedYuv420Frame10>& masters,
@@ -510,63 +588,18 @@ namespace TdV2RealClipEvalNs
 	{
 		const size_t T = planes.size();
 		if (T < 8u || masters.size() < T || fps <= 0.0)
-			return 0.0;
-		const int w = planes[0].w;
-		const int h = planes[0].h;
-		const int cw = (w + cellPx - 1) / cellPx;
-		const int ch = (h + cellPx - 1) / cellPx;
-		const size_t nCells = static_cast<size_t>(cw) * static_cast<size_t>(ch);
-
-		std::vector<double> cellSeries(T * nCells, 0.0);
+			return std::numeric_limits<double>::quiet_NaN();
+		std::vector<const double*> planePtrs(T), masterPtrs(T);
 		for (size_t t = 0; t < T; ++t)
 		{
-			for (int cy = 0; cy < ch; ++cy)
-			{
-				const int y0 = cy * cellPx;
-				const int y1 = (std::min)(h, y0 + cellPx);
-				for (int cx = 0; cx < cw; ++cx)
-				{
-					const int x0 = cx * cellPx;
-					const int x1 = (std::min)(w, x0 + cellPx);
-					double sumDiff = 0.0;
-					size_t cnt = 0;
-					for (int y = y0; y < y1; ++y)
-					{
-						for (int x = x0; x < x1; ++x)
-						{
-							sumDiff += (planes[t].at(x, y) - masters[t].y.at(x, y));
-							++cnt;
-						}
-					}
-					cellSeries[t * nCells + static_cast<size_t>(cy) * cw + cx] =
-						cnt > 0 ? (sumDiff / static_cast<double>(cnt)) : 0.0;
-				}
-			}
+			planePtrs[t] = planes[t].v.data();
+			masterPtrs[t] = masters[t].y.v.data();
 		}
-
-		double totalPower = 0.0;
-		size_t activeBins = 0;
-		for (size_t k = 1; k <= T / 2; ++k)
-		{
-			const double freqHz = (static_cast<double>(k) * fps) / static_cast<double>(T);
-			if (freqHz < 0.5 - 1e-6 || freqHz > 4.0 + 1e-6)
-				continue;
-			++activeBins;
-			for (size_t c = 0; c < nCells; ++c)
-			{
-				double re = 0.0;
-				double im = 0.0;
-				for (size_t t = 0; t < T; ++t)
-				{
-					const double ang = (2.0 * kEvalPi * static_cast<double>(k * t)) / static_cast<double>(T);
-					const double v = cellSeries[t * nCells + c];
-					re += v * std::cos(ang);
-					im -= v * std::sin(ang);
-				}
-				totalPower += (re * re + im * im) / static_cast<double>(T * T);
-			}
-		}
-		return (activeBins > 0 && nCells > 0) ? (totalPower / static_cast<double>(nCells)) : 0.0;
+		const FlickerBandReport rep = ComputeFlickerBandEnergyOfPlanes(
+			planePtrs.data(), masterPtrs.data(), T, planes[0].w, planes[0].h, cellPx, fps);
+		if (!rep.valid || rep.nonFiniteCount > 0u)
+			return std::numeric_limits<double>::quiet_NaN();
+		return rep.energy;
 	}
 
 	// Oracle A4 upper-bound reference arm: uses the exact production BandFromBase split, bicubic warp,
@@ -767,6 +800,8 @@ namespace TdV2RealClipEvalNs
 		int fullH;
 		double fps;
 		int defaultFrames;
+		int sourceBits;
+		bool isGrainy;
 	};
 
 	struct AblationArmSpec
@@ -774,6 +809,8 @@ namespace TdV2RealClipEvalNs
 		const char* name;
 		bool isOff = false;
 		bool isOracleA4 = false;
+		bool isShippingP0 = false;
+		bool isNaive3FrameAvg = false;
 		Config cfg;
 		bool feedNonBlockStepPrior = false;
 		bool feedLegacy8pxStepPrior = false;
@@ -848,22 +885,62 @@ public:
 	{
 		using namespace TdV2RealClipEvalNs;
 		const std::string ffmpegExe = "D:\\tools\\ffmpeg\\bin\\ffmpeg.exe";
-		const bool runRequested =
-			HardwarePrerequisites::EnvIsOne("VP_TD_EVAL") ||
-			HardwarePrerequisites::EnvIsOne("VP_TEST_FOOTAGE") ||
-			HardwarePrerequisites::Required(HardwarePrerequisites::Kind::Footage);
-		const bool footagePresent =
-			FileExistsReadOnly("D:\\testclips\\td-oracle2\\masters\\sol150.mkv") &&
-			FileExistsReadOnly("D:\\testclips\\td-oracle2\\enc\\sol150__x265_low.mp4") &&
-			FileExistsReadOnly(ffmpegExe);
+
+		const std::vector<RealClipSpec> clips = {
+			{
+				"sol150_x264_low", "H.264 8b 2Mbps",
+				"D:\\testclips\\td-oracle2\\masters\\sol150.mkv",
+				"D:\\testclips\\td-oracle2\\enc\\sol150__x264_low.mp4",
+				"",
+				1920, 1080, 24.0, 24, 8, false
+			},
+			{
+				"sol150_x265_low", "HEVC 8b 1.4Mbps",
+				"D:\\testclips\\td-oracle2\\masters\\sol150.mkv",
+				"D:\\testclips\\td-oracle2\\enc\\sol150__x265_low.mp4",
+				"D:\\testclips\\td-oracle2\\enc\\sol150__x265_low.csv",
+				1920, 1080, 24.0, 24, 8, false
+			},
+			{
+				"noct120_x265_low", "HEVC 8b Grain 2.5Mbps",
+				"D:\\testclips\\td-oracle2\\masters\\noct120.mkv",
+				"D:\\testclips\\td-oracle2\\enc\\noct120__x265_low.mp4",
+				"D:\\testclips\\td-oracle2\\enc\\noct120__x265_low.csv",
+				1920, 1080, 60.0, 24, 8, true
+			},
+			{
+				"mer_dark_x265_low", "HEVC 8b Dark 2.5Mbps",
+				"D:\\testclips\\td-oracle2\\masters\\mer_dark.mkv",
+				"D:\\testclips\\td-oracle2\\enc\\mer_dark__x265_low.mp4",
+				"D:\\testclips\\td-oracle2\\enc\\mer_dark__x265_low.csv",
+				1920, 1080, 59.94, 24, 8, false
+			},
+			{
+				"r3_merdark_x265_10b", "HEVC 10b 4K OpenGOP",
+				"D:\\testclips\\round3\\masters\\r3_merdark.mkv",
+				"D:\\testclips\\round3\\enc\\r3_merdark__x265_10bit_open.mp4",
+				"D:\\testclips\\round3\\enc\\r3_merdark__x265_10bit_open.csv",
+				3840, 2160, 59.94, 24, 10, false
+			},
+			{
+				"r3_merdark_av1_low", "SVT-AV1 10b 4K CRF-Low",
+				"D:\\testclips\\round3\\masters\\r3_merdark.mkv",
+				"D:\\testclips\\round3\\enc\\r3_merdark__svtav1_crf_low.mkv",
+				"",
+				3840, 2160, 59.94, 24, 10, false
+			}
+		};
+
+		// #18: Route footage availability directly to RequireOrSkip(Kind::Footage) without an extra VP_TD_EVAL gate!
+		bool allFootagePresent = FileExistsReadOnly(ffmpegExe);
+		for (const RealClipSpec& cs : clips)
+			allFootagePresent = allFootagePresent && FileExistsReadOnly(cs.masterPath) && FileExistsReadOnly(cs.encodedPath);
 
 		if (!HardwarePrerequisites::RequireOrSkip(
 				HardwarePrerequisites::Kind::Footage,
 				"TdV2RealClipEvalTests::RealClipDiagnosticAndModularAblations",
-				runRequested && footagePresent,
-				!footagePresent
-					? "missing D:\\testclips\\td-oracle2 or D:\\tools\\ffmpeg\\bin\\ffmpeg.exe"
-					: "opt-in TD-U0 real-clip diagnostic harness (set VP_TD_EVAL=1)"))
+				allFootagePresent,
+				"missing D:\\testclips\\td-oracle2 / round3 clips or D:\\tools\\ffmpeg\\bin\\ffmpeg.exe"))
 		{
 			return;
 		}
@@ -873,55 +950,9 @@ public:
 		const bool fullFrame = HardwarePrerequisites::EnvIsOne("VP_TD_EVAL_FULL");
 		const int maxFramesOverride = ReadEnvIntOrDefault("VP_TD_EVAL_FRAMES", 0, 0, 120);
 
-		const std::vector<RealClipSpec> clips = {
-			{
-				"sol150_x264_low", "H.264 8b 2Mbps",
-				"D:\\testclips\\td-oracle2\\masters\\sol150.mkv",
-				"D:\\testclips\\td-oracle2\\enc\\sol150__x264_low.mp4",
-				"",
-				1920, 1080, 24.0, 24
-			},
-			{
-				"sol150_x265_low", "HEVC 8b 1.4Mbps",
-				"D:\\testclips\\td-oracle2\\masters\\sol150.mkv",
-				"D:\\testclips\\td-oracle2\\enc\\sol150__x265_low.mp4",
-				"D:\\testclips\\td-oracle2\\enc\\sol150__x265_low.csv",
-				1920, 1080, 24.0, 24
-			},
-			{
-				"noct120_x265_low", "HEVC 8b Grain 2.5Mbps",
-				"D:\\testclips\\td-oracle2\\masters\\noct120.mkv",
-				"D:\\testclips\\td-oracle2\\enc\\noct120__x265_low.mp4",
-				"D:\\testclips\\td-oracle2\\enc\\noct120__x265_low.csv",
-				1920, 1080, 60.0, 24
-			},
-			{
-				"mer_dark_x265_low", "HEVC 8b Dark 2.5Mbps",
-				"D:\\testclips\\td-oracle2\\masters\\mer_dark.mkv",
-				"D:\\testclips\\td-oracle2\\enc\\mer_dark__x265_low.mp4",
-				"D:\\testclips\\td-oracle2\\enc\\mer_dark__x265_low.csv",
-				1920, 1080, 59.94, 24
-			},
-			{
-				"r3_merdark_x265_10b", "HEVC 10b 4K OpenGOP",
-				"D:\\testclips\\round3\\masters\\r3_merdark.mkv",
-				"D:\\testclips\\round3\\enc\\r3_merdark__x265_10bit_open.mp4",
-				"D:\\testclips\\round3\\enc\\r3_merdark__x265_10bit_open.csv",
-				3840, 2160, 59.94, 24
-			},
-			{
-				"r3_merdark_av1_low", "SVT-AV1 10b 4K CRF-Low",
-				"D:\\testclips\\round3\\masters\\r3_merdark.mkv",
-				"D:\\testclips\\round3\\enc\\r3_merdark__svtav1_crf_low.mkv",
-				"",
-				3840, 2160, 59.94, 24
-			}
-		};
-
 		auto makeBaseCfg = []() -> Config
 		{
 			Config c = MakePreset(Preset::Reference, Mode::On);
-			c.sourceBits = 10;
 			c.pixelBoundKappa = 1.0;
 			c.solverMode = SolverMode::ActiveSetExact;
 			c.qualitySignalMode = QualitySignalMode::AlignedSharpnessA2e;
@@ -938,91 +969,97 @@ public:
 
 		std::vector<AblationArmSpec> arms;
 		{
-			AblationArmSpec offArm{ "0_Off", true, false, MakePreset(Preset::Reference, Mode::Off), false, false };
+			AblationArmSpec offArm{ "0_Off", true, false, false, false, MakePreset(Preset::Reference, Mode::Off), false, false };
 			arms.push_back(offArm);
 
-			AblationArmSpec defK1{ "1_D1_D7_Default_k1", false, false, makeBaseCfg(), false, false };
+			// #1: Shipping Preset::RealTime (P0) blind-verification arm — asserted on every clip!
+			Config shippingP0 = MakePreset(Preset::RealTime, Mode::On);
+			arms.push_back(AblationArmSpec{ "0b_Shipping_RealTime_P0", false, false, true, false, shippingP0, false, false });
+
+			// #1: Naive 3-frame temporal average negative control (proves unguarded temporal averaging wipes film grain!).
+			arms.push_back(AblationArmSpec{ "0c_NegCtrl_Naive3FrameAvg", false, false, false, true, MakePreset(Preset::RealTime, Mode::Off), false, false });
+
+			AblationArmSpec defK1{ "1_D1_D7_Default_k1", false, false, false, false, makeBaseCfg(), false, false };
 			arms.push_back(defK1);
 
 			Config k2 = makeBaseCfg();
 			k2.pixelBoundKappa = 2.0;
-			arms.push_back(AblationArmSpec{ "2_AlignedA2e_A3_k2", false, false, k2, false, false });
+			arms.push_back(AblationArmSpec{ "2_AlignedA2e_A3_k2", false, false, false, false, k2, false, false });
 
 			Config k3 = makeBaseCfg();
 			k3.pixelBoundKappa = 3.0;
-			arms.push_back(AblationArmSpec{ "3_AlignedA2e_A3_k3", false, false, k3, false, false });
+			arms.push_back(AblationArmSpec{ "3_AlignedA2e_A3_k3", false, false, false, false, k3, false, false });
 
 			Config a1Only = k2;
 			a1Only.estimator = VarianceEstimator::A1_ThreeCorneredHat;
-			arms.push_back(AblationArmSpec{ "4_Blind_A1_k2", false, false, a1Only, false, false });
+			arms.push_back(AblationArmSpec{ "4_Blind_A1_k2", false, false, false, false, a1Only, false, false });
 
 			Config a2eOnly = k2;
 			a2eOnly.estimator = VarianceEstimator::A2_RoundingCells;
-			arms.push_back(AblationArmSpec{ "5_Blind_A2e_k2", false, false, a2eOnly, false, false });
+			arms.push_back(AblationArmSpec{ "5_Blind_A2e_k2", false, false, false, false, a2eOnly, false, false });
 
 			Config nonBlock = k2;
 			nonBlock.qualitySignalMode = QualitySignalMode::NonBlockPictureStep;
 			nonBlock.enableA2eEmpiricalPrior = false;
-			arms.push_back(AblationArmSpec{ "6_NonBlockStep_k2", false, false, nonBlock, true, false });
+			arms.push_back(AblationArmSpec{ "6_NonBlockStep_k2", false, false, false, false, nonBlock, true, false });
 
 			Config leg8 = k2;
 			leg8.qualitySignalMode = QualitySignalMode::LegacyBlockEdge8px;
 			leg8.enableA2eEmpiricalPrior = false;
-			arms.push_back(AblationArmSpec{ "7_Legacy8px_k2", false, false, leg8, false, true });
+			arms.push_back(AblationArmSpec{ "7_Legacy8px_k2", false, false, false, false, leg8, false, true });
 
 			Config legSolver = k2;
 			legSolver.solverMode = SolverMode::LegacyClipRescale;
-			arms.push_back(AblationArmSpec{ "8_LegacySolver_k2", false, false, legSolver, false, false });
+			arms.push_back(AblationArmSpec{ "8_LegacySolver_k2", false, false, false, false, legSolver, false, false });
 
 			Config leg1x1 = k2;
 			leg1x1.enableBandDependentPool = false;
 			leg1x1.enableEmpiricalBayesShrinkage = false;
 			leg1x1.momentPoolRadiusCells = 0;
-			arms.push_back(AblationArmSpec{ "9_Legacy1x1Stats_k2", false, false, leg1x1, false, false });
+			arms.push_back(AblationArmSpec{ "9_Legacy1x1Stats_k2", false, false, false, false, leg1x1, false, false });
 
 			Config twoFrame = k2;
 			twoFrame.enableTwoFrameSameRoleStatsPool = true;
-			arms.push_back(AblationArmSpec{ "10_TwoFrameRole_k2", false, false, twoFrame, false, false });
+			arms.push_back(AblationArmSpec{ "10_TwoFrameRole_k2", false, false, false, false, twoFrame, false, false });
 
 			Config ancCarry = k2;
 			ancCarry.enableAnchoredCarry = true;
-			arms.push_back(AblationArmSpec{ "11_AnchoredCarry_k2", false, false, ancCarry, false, false });
+			arms.push_back(AblationArmSpec{ "11_AnchoredCarry_k2", false, false, false, false, ancCarry, false, false });
 
 			Config reuseChroma = k2;
 			reuseChroma.chromaReuseLumaWeights = true;
-			arms.push_back(AblationArmSpec{ "12_ChromaReuseLuma_k2", false, false, reuseChroma, false, false });
+			arms.push_back(AblationArmSpec{ "12_ChromaReuseLuma_k2", false, false, false, false, reuseChroma, false, false });
 
 			Config oracleCfg = k3;
-			arms.push_back(AblationArmSpec{ "13_Oracle_A4_Ceiling", false, true, oracleCfg, false, false });
+			arms.push_back(AblationArmSpec{ "13_Oracle_A4_Ceiling", false, true, false, false, oracleCfg, false, false });
 
 			Config a41k1 = makeBaseCfg();
 			a41k1.enableRegionTailoring = true;
 			a41k1.bokehMatchDelta = kBokehMatchDeltaNormal;
 			a41k1.enableRegionDeband = true;
-			arms.push_back(AblationArmSpec{ "14_Blind_A4_1_k1", false, false, a41k1, false, false });
+			arms.push_back(AblationArmSpec{ "14_Blind_A4_1_k1", false, false, false, false, a41k1, false, false });
 
 			Config a41k2 = k2;
 			a41k2.enableRegionTailoring = true;
 			a41k2.bokehMatchDelta = kBokehMatchDeltaNormal;
 			a41k2.enableRegionDeband = true;
-			arms.push_back(AblationArmSpec{ "15_Blind_A4_1_k2", false, false, a41k2, false, false });
+			arms.push_back(AblationArmSpec{ "15_Blind_A4_1_k2", false, false, false, false, a41k2, false, false });
 
 			Config a41k3 = k3;
 			a41k3.enableRegionTailoring = true;
 			a41k3.bokehMatchDelta = kBokehMatchDeltaNormal;
 			a41k3.enableRegionDeband = true;
-			arms.push_back(AblationArmSpec{ "16_Blind_A4_1_k3", false, false, a41k3, false, false });
+			arms.push_back(AblationArmSpec{ "16_Blind_A4_1_k3", false, false, false, false, a41k3, false, false });
 
 			Config p4DpbK2 = k2;
 			p4DpbK2.enableAnchoredCarry = true;
 			p4DpbK2.enableDpbDetailBankV2 = true;
-			arms.push_back(AblationArmSpec{ "17_Blind_Pass4_DPB_k2", false, false, p4DpbK2, false, false });
+			arms.push_back(AblationArmSpec{ "17_Blind_Pass4_DPB_k2", false, false, false, false, p4DpbK2, false, false });
 
 			Config p4RtLmK2 = MakePreset(Preset::RealTime, Mode::On);
-			p4RtLmK2.sourceBits = 10;
 			p4RtLmK2.pixelBoundKappa = 2.0;
 			p4RtLmK2.realTimeLmOnly = true;
-			arms.push_back(AblationArmSpec{ "18_RealTime_Pass4_LmOnly_k2", false, false, p4RtLmK2, false, false });
+			arms.push_back(AblationArmSpec{ "18_RealTime_Pass4_LmOnly_k2", false, false, false, false, p4RtLmK2, false, false });
 		}
 
 		std::ostringstream report;
@@ -1054,44 +1091,51 @@ public:
 			std::vector<DecodedYuv420Frame10> masterFrames;
 			std::vector<DecodedYuv420Frame10> recFrames;
 			Assert::IsTrue(
-				DecodeYuv420p10CropViaFfmpeg(ffmpegExe, cs.masterPath, cs.fullW, cs.fullH, cropX, cropY, cropW, cropH, nFrames, masterFrames),
+				DecodeYuv420NativeCropViaFfmpeg(ffmpegExe, cs.masterPath, cs.fullW, cs.fullH, cropX, cropY, cropW, cropH, nFrames, cs.sourceBits, masterFrames),
 				(std::wstring(L"Failed to decode master clip: ") + std::wstring(cs.id, cs.id + std::strlen(cs.id))).c_str());
 			Assert::IsTrue(
-				DecodeYuv420p10CropViaFfmpeg(ffmpegExe, cs.encodedPath, cs.fullW, cs.fullH, cropX, cropY, cropW, cropH, nFrames, recFrames),
+				DecodeYuv420NativeCropViaFfmpeg(ffmpegExe, cs.encodedPath, cs.fullW, cs.fullH, cropX, cropY, cropW, cropH, nFrames, cs.sourceBits, recFrames),
 				(std::wstring(L"Failed to decode encoded clip: ") + std::wstring(cs.id, cs.id + std::strlen(cs.id))).c_str());
 			++evaluatedClips;
 
+			const int clipBits = cs.sourceBits;
+			const double clipPeakCode = PeakCodeForBits(clipBits);
 			const int cellPx = kCanonicalBlockPx;
 			const int cw = (cropW + cellPx - 1) / cellPx;
 			const int ch = (cropH + cellPx - 1) / cellPx;
 			const size_t nCells = static_cast<size_t>(cw) * static_cast<size_t>(ch);
 
-			// Run authoritative CPU GrainSplit::Compute once per received frame.
+			// Run authoritative CPU GrainSplit::Compute on Y, Cb, and Cr at each clip's native sourceBits!
 			GrainSplit::Params gsParams = GrainSplit::DefaultParams();
-			gsParams.sourceBits = 10;
+			gsParams.sourceBits = clipBits;
 			std::vector<TdV2Plane> recCleanY(static_cast<size_t>(nFrames));
+			std::vector<TdV2Plane> recCleanCb(static_cast<size_t>(nFrames));
+			std::vector<TdV2Plane> recCleanCr(static_cast<size_t>(nFrames));
 			std::vector<std::vector<double>> recRetainedGrainVar(static_cast<size_t>(nFrames));
+			std::vector<std::vector<double>> recRetainedGrainVarCb(static_cast<size_t>(nFrames));
+			std::vector<std::vector<double>> recRetainedGrainVarCr(static_cast<size_t>(nFrames));
 			std::vector<ThreeBandPlanes> recCleanBands(static_cast<size_t>(nFrames));
-			for (int t = 0; t < nFrames; ++t)
+			auto runSplit = [&](const TdV2Plane& src, int splitCellPx, TdV2Plane& dstClean, std::vector<double>& dstVar)
 			{
-				GrainSplit::Plane gp(cropW, cropH);
-				gp.v = recFrames[t].y.v;
-				const GrainSplit::Split sp = GrainSplit::Compute(gp, 1.0, cellPx, gsParams);
-				recCleanY[t] = TdV2Plane(cropW, cropH);
-				recCleanY[t].v = sp.clean.v;
-				recRetainedGrainVar[t].assign(nCells, 0.0);
-				for (int cy = 0; cy < ch; ++cy)
+				GrainSplit::Plane gp(src.w, src.h);
+				gp.v = src.v;
+				const GrainSplit::Split sp = GrainSplit::Compute(gp, 1.0, splitCellPx, gsParams);
+				dstClean = TdV2Plane(src.w, src.h);
+				dstClean.v = sp.clean.v;
+				const int scw = (src.w + splitCellPx - 1) / splitCellPx;
+				const int sch = (src.h + splitCellPx - 1) / splitCellPx;
+				dstVar.assign(static_cast<size_t>(scw * sch), 0.0);
+				for (int cy = 0; cy < sch; ++cy)
 				{
-					for (int cx = 0; cx < cw; ++cx)
+					for (int cx = 0; cx < scw; ++cx)
 					{
-						const int gx = (std::min)(sp.bw - 1, MapCellToGrainGrid(cx, cellPx, sp.B));
-						const int gy = (std::min)(sp.bh - 1, MapCellToGrainGrid(cy, cellPx, sp.B));
-						// Leaked grain variance proxy in clean = N_block * mean(f^2) over cell.
+						const int gx = (std::min)(sp.bw - 1, MapCellToGrainGrid(cx, splitCellPx, sp.B));
+						const int gy = (std::min)(sp.bh - 1, MapCellToGrainGrid(cy, splitCellPx, sp.B));
 						double sumF2 = 0.0;
 						size_t cnt = 0;
-						for (int y = cy * cellPx; y < (std::min)(cropH, (cy + 1) * cellPx); ++y)
+						for (int y = cy * splitCellPx; y < (std::min)(src.h, (cy + 1) * splitCellPx); ++y)
 						{
-							for (int x = cx * cellPx; x < (std::min)(cropW, (cx + 1) * cellPx); ++x)
+							for (int x = cx * splitCellPx; x < (std::min)(src.w, (cx + 1) * splitCellPx); ++x)
 							{
 								const double fv = sp.f.at(x, y);
 								sumF2 += fv * fv;
@@ -1099,10 +1143,16 @@ public:
 							}
 						}
 						const double meanF2 = cnt > 0 ? (sumF2 / static_cast<double>(cnt)) : 0.0;
-						recRetainedGrainVar[t][static_cast<size_t>(cy) * cw + cx] =
-							sp.N[static_cast<size_t>(gy) * sp.bw + gx] * meanF2;
+						dstVar[static_cast<size_t>(cy * scw + cx)] =
+							sp.N[static_cast<size_t>(gy * sp.bw + gx)] * meanF2;
 					}
 				}
+			};
+			for (int t = 0; t < nFrames; ++t)
+			{
+				runSplit(recFrames[t].y, cellPx, recCleanY[t], recRetainedGrainVar[t]);
+				runSplit(recFrames[t].cb, cellPx / 2, recCleanCb[t], recRetainedGrainVarCb[t]);
+				runSplit(recFrames[t].cr, cellPx / 2, recCleanCr[t], recRetainedGrainVarCr[t]);
 				recCleanBands[t] = DecomposeActiveBands(recCleanY[t], ActiveRect::Full(cropW, cropH), nullptr);
 			}
 
@@ -1133,9 +1183,9 @@ public:
 				const double* p1 = (t >= 1) ? recFrames[t - 1].y.v.data() : nullptr;
 				const double* p2 = (t >= 2) ? recFrames[t - 2].y.v.data() : nullptr;
 				nonBlockSummaries[t] = nonBlockEst.MeasureWithOverlay(
-					recFrames[t].y.v.data(), p1, p2, cropW, cropH, 10, nullptr, cellPx, nullptr);
+					recFrames[t].y.v.data(), p1, p2, cropW, cropH, clipBits, nullptr, cellPx, nullptr);
 				leg8Summaries[t] = leg8Est.Measure(
-					recFrames[t].y.v.data(), p1, p2, cropW, cropH, 10, nullptr);
+					recFrames[t].y.v.data(), p1, p2, cropW, cropH, clipBits, nullptr);
 
 				AlignedSharpnessSummary asSum;
 				asSum.exactCopyFracPrev1 = nonBlockSummaries[t].exactCopyFracPrev1;
@@ -1184,16 +1234,16 @@ public:
 						if (adjMv[t].fbErrorPx[i] > 1.0) motTrust[i] = 0u;
 					asSum = MeasureAlignedSharpnessFromCellEnergies(
 						curM, curH, prvM, prvH, adjMv[t].vx, adjMv[t].vy, motTrust,
-						nullptr, &recRetainedGrainVar[t], 10,
+						nullptr, &recRetainedGrainVar[t], clipBits,
 						nonBlockSummaries[t].exactCopyFracPrev1, nonBlockSummaries[t].exactCopyFracPrev2);
 				}
 				const FrameRoleEvidence evAligned = sharpTracker.PushPairAndBuildEvidence(
-					static_cast<uint64_t>(t), asSum, nullptr, false, false, 10);
+					static_cast<uint64_t>(t), asSum, nullptr, false, false, clipBits);
 				recordDecision(rolesAligned, detAligned.PushAndClassify(evAligned));
 				recordDecision(rolesNonBlock, detNonBlock.PushAndClassify(
-					FrameRoleEvidence::FromCodingGrid(static_cast<uint64_t>(t), nonBlockSummaries[t], false, false, 10)));
+					FrameRoleEvidence::FromCodingGrid(static_cast<uint64_t>(t), nonBlockSummaries[t], false, false, clipBits)));
 				recordDecision(rolesLeg8, detLeg8.PushAndClassify(
-					FrameRoleEvidence::FromCodingGrid(static_cast<uint64_t>(t), leg8Summaries[t], false, false, 10)));
+					FrameRoleEvidence::FromCodingGrid(static_cast<uint64_t>(t), leg8Summaries[t], false, false, clipBits)));
 			}
 			for (const auto& fd : detAligned.FlushEndOfStream())
 				if (fd.produced && fd.record.seq < rolesAligned.size()) rolesAligned[static_cast<size_t>(fd.record.seq)] = fd.record;
@@ -1255,9 +1305,9 @@ public:
 					const double* prevRw = (t >= 1) ? recFrames[t - 1].y.v.data() : nullptr;
 					const ForensicFrameSignals fSig = ComputeForensicFrameSignals(
 						fCfgP4, recFrames[t].y.v.data(), prevRw, recCleanY[t].v.data(), prevCl, nextCl,
-						cropW, cropH, recRetainedGrainVar[t].data(), 0.0, cellPx, 10);
+						cropW, cropH, recRetainedGrainVar[t].data(), 0.0, cellPx, clipBits);
 					FrameRoleEvidence evP4 = sharpTrackerP4.PushPairAndBuildEvidence(
-						static_cast<uint64_t>(t), asP4, nullptr, false, false, 10);
+						static_cast<uint64_t>(t), asP4, nullptr, false, false, clipBits);
 					evP4.qualityScore = static_cast<double>(rolesAligned[t].score) / 65535.0;
 					evP4.alignedSharpnessScore = evP4.qualityScore;
 					evP4.hasAlignedSharpness = (t >= 1);
@@ -1270,7 +1320,7 @@ public:
 				evalRoleMode("ForensicPeakV2_Pass4", rolesForensicP4);
 			}
 
-			// Select detected peak indices from AlignedSharpnessA2e (always seeding frame 0 as initial anchor peak).
+			// #2: Select detected peak indices strictly from TdV2FrameRoleDetector (seed frame 0 only; no forced 8-frame fake peaks!).
 			std::vector<bool> isPeakFrame(static_cast<size_t>(nFrames), false);
 			isPeakFrame[0] = true;
 			for (int t = 1; t < nFrames; ++t)
@@ -1278,23 +1328,13 @@ public:
 				if (static_cast<QualityPattern::FrameRole>(rolesAligned[t].role) == QualityPattern::FrameRole::Peak)
 					isPeakFrame[t] = true;
 			}
-			// Ensure bounded span (<= kContractBackRefs = 8) by promoting best-scoring frame if any gap > 8 occurs.
-			int lastP = 0;
-			for (int t = 1; t < nFrames; ++t)
-			{
-				if (isPeakFrame[t]) { lastP = t; continue; }
-				if (t - lastP >= kContractBackRefs)
-				{
-					isPeakFrame[t] = true;
-					lastP = t;
-				}
-			}
 
-			// Precompute motion fields from every non-peak frame to its bracketing prevPeak & nextPeak ONCE per clip!
+			// Precompute direct peak motion AND independent chained adjacent motion (avoiding kDrift == 0 tautology!).
 			std::vector<int> prevPeakIdx(static_cast<size_t>(nFrames), -1);
 			std::vector<int> nextPeakIdx(static_cast<size_t>(nFrames), -1);
 			std::vector<CellMotionField> prevPeakMv(static_cast<size_t>(nFrames));
 			std::vector<CellMotionField> nextPeakMv(static_cast<size_t>(nFrames));
+			std::vector<CellMotionField> anchorChainedMv(static_cast<size_t>(nFrames));
 			int curPrev = 0;
 			for (int t = 0; t < nFrames; ++t)
 			{
@@ -1323,7 +1363,10 @@ public:
 			for (int t = 1; t < nFrames; ++t)
 			{
 				if (prevPeakIdx[t] >= 0)
+				{
 					prevPeakMv[t] = EstimateForwardBackwardMotionField(recCleanY[t], recCleanY[prevPeakIdx[t]], cellPx, 20);
+					anchorChainedMv[t] = ComposeAdjacentMotionChain(adjMv, t, prevPeakIdx[t], cellPx);
+				}
 				if (nextPeakIdx[t] >= 0)
 					nextPeakMv[t] = EstimateForwardBackwardMotionField(recCleanY[t], recCleanY[nextPeakIdx[t]], cellPx, 20);
 			}
@@ -1337,6 +1380,7 @@ public:
 			for (const AblationArmSpec& arm : arms)
 			{
 				Config cfg = arm.cfg;
+				cfg.sourceBits = clipBits;
 				cfg.sourceHz = cs.fps;
 				TdV2ReferenceEngine lumaEng(cfg);
 				TdV2ChromaEngine chromaEng(cfg);
@@ -1345,6 +1389,7 @@ public:
 				double sumGlobalDeltaDb = 0.0, sumW3DeltaDb = 0.0, sumWorst5Db = 0.0, sumWorsened = 0.0;
 				double sumW1Db = 0.0, sumW1Step = 0.0, sumW2Db = 0.0, sumPanRet = 0.0, sumHfRatio = 0.0, sumW4ChromaDb = 0.0;
 				size_t cntGlobal = 0, cntW3 = 0, cntW1 = 0, cntW2 = 0, cntPan = 0, cntHf = 0, cntW4 = 0;
+				bool allOutputsFinite = true;
 
 				for (int t = 0; t < nFrames; ++t)
 				{
@@ -1352,7 +1397,15 @@ public:
 					TdV2Plane outCb = recFrames[t].cb;
 					TdV2Plane outCr = recFrames[t].cr;
 
-					if (!arm.isOff && arm.isOracleA4)
+					if (arm.isNaive3FrameAvg)
+					{
+						if (t > 0 && t + 1 < nFrames)
+						{
+							for (size_t i = 0; i < outY.v.size(); ++i)
+								outY.v[i] = (recFrames[t - 1].y.v[i] + recFrames[t].y.v[i] + recFrames[t + 1].y.v[i]) / 3.0;
+						}
+					}
+					else if (!arm.isOff && arm.isOracleA4)
 					{
 						if (!isPeakFrame[t])
 						{
@@ -1379,17 +1432,18 @@ public:
 							fIn.prevPeak.cleanPlane = &recCleanY[prevPeakIdx[t]];
 							fIn.prevPeak.motion = &prevPeakMv[t];
 							fIn.prevPeak.frameSpan = t - prevPeakIdx[t];
-							if (cfg.enableAnchoredCarry)
+							if (cfg.enableAnchoredCarry && anchorChainedMv[t].IsWellFormed(cw, ch))
 							{
 								fIn.hasAnchorComposedMotion = true;
-								fIn.anchorComposedMotion = prevPeakMv[t];
+								fIn.anchorComposedMotion = anchorChainedMv[t];
 								fIn.anchorFrameSpan = t - prevPeakIdx[t];
 							}
 						}
-						else if (isPeakFrame[t] && t > 0 && prevPeakIdx[t] >= 0 && cfg.enableAnchoredCarry)
+						else if (isPeakFrame[t] && t > 0 && prevPeakIdx[t] >= 0 && cfg.enableAnchoredCarry &&
+						         anchorChainedMv[t].IsWellFormed(cw, ch))
 						{
 							fIn.hasAnchorComposedMotion = true;
-							fIn.anchorComposedMotion = prevPeakMv[t];
+							fIn.anchorComposedMotion = anchorChainedMv[t];
 							fIn.anchorFrameSpan = t - prevPeakIdx[t];
 							fIn.hasDirectPeakToPeakMotion = true;
 							fIn.directPeakToPeakMotion = prevPeakMv[t];
@@ -1416,7 +1470,7 @@ public:
 						if (!isPeakFrame[t])
 							outY = lRes.outputY;
 
-						// Run production coded-grid chroma recovery on non-peak frames.
+						// Run production coded-grid chroma recovery on non-peak frames using GrainSplit-cleaned Cb/Cr!
 						if (!isPeakFrame[t])
 						{
 							ChromaProcessInput cIn;
@@ -1429,18 +1483,23 @@ public:
 							cIn.receivedY = recFrames[t].y;
 							cIn.receivedCb = recFrames[t].cb;
 							cIn.receivedCr = recFrames[t].cr;
+							cIn.hasCleanSplit = true;
+							cIn.cleanCb = recCleanCb[t];
+							cIn.cleanCr = recCleanCr[t];
+							cIn.retainedGrainVarCb = recRetainedGrainVarCb[t];
+							cIn.retainedGrainVarCr = recRetainedGrainVarCr[t];
 							cIn.frameRole = fIn.frameRole;
 							if (prevPeakIdx[t] >= 0)
 							{
-								cIn.prevPeak.cleanCb = &recFrames[prevPeakIdx[t]].cb;
-								cIn.prevPeak.cleanCr = &recFrames[prevPeakIdx[t]].cr;
+								cIn.prevPeak.cleanCb = &recCleanCb[prevPeakIdx[t]];
+								cIn.prevPeak.cleanCr = &recCleanCr[prevPeakIdx[t]];
 								cIn.prevPeak.lumaMotion = &prevPeakMv[t];
 								cIn.prevPeak.frameSpan = t - prevPeakIdx[t];
 							}
 							if (nextPeakIdx[t] >= 0)
 							{
-								cIn.nextPeak.cleanCb = &recFrames[nextPeakIdx[t]].cb;
-								cIn.nextPeak.cleanCr = &recFrames[nextPeakIdx[t]].cr;
+								cIn.nextPeak.cleanCb = &recCleanCb[nextPeakIdx[t]];
+								cIn.nextPeak.cleanCr = &recCleanCr[nextPeakIdx[t]];
 								cIn.nextPeak.lumaMotion = &nextPeakMv[t];
 								cIn.nextPeak.frameSpan = nextPeakIdx[t] - t;
 							}
@@ -1460,15 +1519,18 @@ public:
 						}
 					}
 
+					for (double v : outY.v) if (!std::isfinite(v)) allOutputsFinite = false;
+					for (double v : outCb.v) if (!std::isfinite(v)) allOutputsFinite = false;
+					for (double v : outCr.v) if (!std::isfinite(v)) allOutputsFinite = false;
 					outYFrames[t] = outY;
 
 					// Evaluate W1-W4, worst-5%, speed-bin sharpness, HF grain ratio, and W4 chroma edge PSNR on valley frames.
 					const bool isValley = !isPeakFrame[t];
 					const CellMotionField* evalMv = (prevPeakIdx[t] >= 0) ? &prevPeakMv[t] : (t >= 1 ? &adjMv[t] : nullptr);
-					const std::vector<uint8_t> mask = BuildClipWorstAreaMask(masterFrames[t], evalMv, isValley, cellPx);
+					const std::vector<uint8_t> mask = BuildClipWorstAreaMask(masterFrames[t], evalMv, isValley, cellPx, clipBits);
 					const WorstAreaReport wa = EvaluateWorstAreaMasks(
 						masterFrames[t].y.v.data(), recFrames[t].y.v.data(), outY.v.data(),
-						mask.data(), cropW, cropH, cellPx, 1023.0);
+						mask.data(), cropW, cropH, cellPx, clipPeakCode);
 					if (wa.valid)
 					{
 						sumGlobalDeltaDb += wa.global.deltaDb;
@@ -1505,7 +1567,7 @@ public:
 						}
 						const SpeedBinReport sb = EvaluateSpeedBins(
 							masterFrames[t].y.v.data(), recFrames[t].y.v.data(), outY.v.data(),
-							objSpd.data(), camSpd.data(), camBg.data(), cropW, cropH, 1023.0);
+							objSpd.data(), camSpd.data(), camBg.data(), cropW, cropH, clipPeakCode);
 						if (sb.cameraPan.valid) { sumPanRet += sb.cameraPan.sharpnessRetention; ++cntPan; }
 					}
 
@@ -1549,8 +1611,8 @@ public:
 						if (w4Cnt > 0)
 						{
 							double dbB = 0.0, dbO = 0.0;
-							if (ComputePsnrDb(baseCbCrErr / static_cast<double>(w4Cnt), 1023.0, dbB) &&
-							    ComputePsnrDb(outCbCrErr / static_cast<double>(w4Cnt), 1023.0, dbO))
+							if (ComputePsnrDb(baseCbCrErr / static_cast<double>(w4Cnt), clipPeakCode, dbB) &&
+							    ComputePsnrDb(outCbCrErr / static_cast<double>(w4Cnt), clipPeakCode, dbO))
 							{
 								sumW4ChromaDb += (dbO - dbB);
 								++cntW4;
@@ -1560,7 +1622,37 @@ public:
 				}
 
 				const double outFlickerE = ComputeFlickerBandEnergy05To4Hz(outYFrames, masterFrames, cs.fps, cellPx);
-				const double p5Ratio = (recFlickerE > 1e-12) ? (outFlickerE / recFlickerE) : 1.0;
+				const double p5Ratio = (std::isfinite(recFlickerE) && std::isfinite(outFlickerE) && recFlickerE > 1e-12)
+					? (outFlickerE / recFlickerE)
+					: (std::isfinite(outFlickerE) ? 1.0 : std::numeric_limits<double>::quiet_NaN());
+				const double meanW3 = cntW3 ? (sumW3DeltaDb / cntW3) : 0.0;
+				const double meanWorst5 = cntGlobal ? (sumWorst5Db / cntGlobal) : 0.0;
+				const double meanHfRatio = cntHf ? (sumHfRatio / cntHf) : 1.0;
+
+				// #1: Real blind-verification assertions on the shipping Preset::RealTime (P0) arm + naive negative control!
+				if (arm.isShippingP0)
+				{
+					Assert::IsTrue(allOutputsFinite, L"Shipping P0 real-clip outputs must be 100% finite");
+					Assert::IsTrue(std::isfinite(p5Ratio) && p5Ratio <= 1.05,
+						L"Shipping P0 real-clip P5 0.5-4Hz flicker ratio must not amplify (> 1.05)");
+					Assert::IsTrue(meanWorst5 >= -0.05,
+						L"Shipping P0 real-clip worst-5% trackable delta-dB must not regress below -0.05 dB");
+					if (cs.isGrainy)
+					{
+						Assert::IsTrue(meanHfRatio >= 0.96,
+							L"Shipping P0 must preserve high-frequency grain ratio >= 0.96 on grainy footage");
+					}
+					else if (cntW3 > 0u)
+					{
+						Assert::IsTrue(meanW3 > 0.0,
+							L"Shipping P0 must achieve positive valley W3 delta-dB on clean compressed footage");
+					}
+				}
+				if (arm.isNaive3FrameAvg && cs.isGrainy)
+				{
+					Assert::IsTrue(meanHfRatio < 0.75,
+						L"Negative control: naive 3-frame average must wipe high-frequency film grain (< 0.75)");
+				}
 
 				char line[512];
 				std::snprintf(
@@ -1569,21 +1661,22 @@ public:
 					cs.id,
 					arm.name,
 					cntGlobal ? (sumGlobalDeltaDb / cntGlobal) : 0.0,
-					cntW3 ? (sumW3DeltaDb / cntW3) : 0.0,
-					cntGlobal ? (sumWorst5Db / cntGlobal) : 0.0,
+					meanW3,
+					meanWorst5,
 					cntGlobal ? (sumWorsened / cntGlobal) : 0.0,
 					cntW1 ? (sumW1Db / cntW1) : 0.0,
 					cntW1 ? (sumW1Step / cntW1) : 0.0,
 					cntW2 ? (sumW2Db / cntW2) : 0.0,
 					p5Ratio,
 					cntPan ? (sumPanRet / cntPan) : 1.0,
-					cntHf ? (sumHfRatio / cntHf) : 1.0,
+					meanHfRatio,
 					cntW4 ? (sumW4ChromaDb / cntW4) : 0.0);
 				ablationTable << line;
 			}
 		}
 
-		Assert::IsTrue(evaluatedClips >= 4u, L"Expected at least 4 real encoded clips evaluated in TD-U0");
+		// #18: Assert EVERY clip in the manifest was evaluated (not a partial >= 4 subset!).
+		Assert::AreEqual(clips.size(), evaluatedClips, L"Every clip in TD-U0 real-clip manifest must be evaluated");
 		report << roleReport.str() << ablationTable.str();
 		Logger::WriteMessage(report.str().c_str());
 	}

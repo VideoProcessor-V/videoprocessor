@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <random>
 #include <string>
@@ -5759,6 +5760,417 @@ namespace Tests
 								(std::wstring(gc.label) + L": Opus LOW-5 undersized faceMask MUST leave trailing cells 1..15 outputCr == received").c_str());
 						}
 					}
+				}
+			}
+
+			// =========================================================================
+			// #13: Pure-CPU M1 Re-Audit Cleanup Verification (moved from TdV2GpuWarpTests)
+			// =========================================================================
+			TEST_METHOD(M1ReAuditCleanupDeliveredRefNanMalformedSplatAndRgbGuards)
+			{
+				const double kNaN  = std::numeric_limits<double>::quiet_NaN();
+				const double kPInf = std::numeric_limits<double>::infinity();
+
+				auto formatMsg = [](const char* fmt, double a = 0.0, double b = 0.0) -> std::wstring
+				{
+					char buf[256];
+					std::snprintf(buf, sizeof(buf), fmt, a, b);
+					std::string s(buf);
+					return std::wstring(s.begin(), s.end());
+				};
+				auto maxAbsDiffRect = [](const TdV2Plane& a, const TdV2Plane& b, const ActiveRect& r) -> double
+				{
+					double m = 0.0;
+					for (int y = r.y0; y < r.y1; ++y)
+						for (int x = r.x0; x < r.x1; ++x)
+							m = (std::max)(m, std::fabs(a.at(x, y) - b.at(x, y)));
+					return m;
+				};
+				auto maxAbsPlane = [](const TdV2Plane& a, const ActiveRect& r) -> double
+				{
+					double m = 0.0;
+					for (int y = r.y0; y < r.y1; ++y)
+						for (int x = r.x0; x < r.x1; ++x)
+							m = (std::max)(m, std::fabs(a.at(x, y)));
+					return m;
+				};
+
+				// Part A: Delivered-grid peak ref with NaN on 4:2:0-coded delivered as 4:2:2 & RGB 4:4:4
+				{
+					const int lumaW = 64, lumaH = 64;
+					const ActiveRect active = ActiveRect::Full(lumaW, lumaH);
+					const double trueCbVal = 660.0, trueCrVal = 370.0;
+
+					TdV2Plane delivRefCb422(32, 64, trueCbVal);
+					TdV2Plane delivRefCr422(32, 64, trueCrVal);
+					delivRefCb422.at(10, 20) = kNaN;
+					delivRefCr422.at(10, 20) = kPInf;
+
+					StandInRegistry redSi;
+					const TdV2Plane codedRefCb = ReduceToCodedGrid(
+						delivRefCb422, lumaW, lumaH, DeliveredChromaFormat::Yuv422, ChromaSubsampling::Yuv420,
+						SitingSpec::Left(), active, &redSi);
+					Assert::IsTrue(redSi.IsActive(StandInKind::NonFiniteClosure),
+						L"ReduceToCodedGrid must engage NonFiniteClosure on delivered NaN");
+					Assert::IsFalse(std::isfinite(codedRefCb.at(10, 10)),
+						L"ReduceToCodedGrid must preserve NaN at affected coded sample (NOT substitute 0.0!)");
+
+					const double naiveZeroSubstErr = std::fabs(0.0 - trueCbVal);
+					Assert::IsTrue(naiveZeroSubstErr > 100.0,
+						formatMsg("Negative control: 0.0-substitution error=%.1f <= 100.0", naiveZeroSubstErr).c_str());
+
+					Config cfg = MakePreset(Preset::Reference, Mode::On);
+					cfg.estimator = VarianceEstimator::A2_RoundingCells;
+
+					TdV2Plane curCb422(32, 64, trueCbVal), curCr422(32, 64, trueCrVal);
+					std::mt19937 rng(9123u);
+					std::normal_distribution<double> nd(0.0, 6.0);
+					for (size_t i = 0; i < curCb422.v.size(); ++i)
+					{
+						curCb422.v[i] += nd(rng);
+						curCr422.v[i] += nd(rng);
+					}
+
+					TdV2Plane peakNanCb422(32, 64, trueCbVal), peakNanCr422(32, 64, trueCrVal);
+					TdV2Plane peakZeroSubstCb422(32, 64, trueCbVal), peakZeroSubstCr422(32, 64, trueCrVal);
+					for (int y = 20; y < 24; ++y)
+						for (int x = 10; x < 12; ++x)
+						{
+							peakNanCb422.at(x, y) = kNaN;
+							peakZeroSubstCb422.at(x, y) = 0.0;
+						}
+
+					const CellMotionField stillMf = CellMotionField::Uniform(4, 4, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+					ChromaProcessInput cIn422;
+					cIn422.deliveredFormat = DeliveredChromaFormat::Yuv422;
+					cIn422.codedSubsampling = ChromaSubsampling::Yuv420;
+					cIn422.gridStatus = ChromaGridStatus::Identified;
+					cIn422.siting = SitingSpec::Left();
+					cIn422.lumaW = lumaW; cIn422.lumaH = lumaH;
+					cIn422.receivedCb = curCb422; cIn422.receivedCr = curCr422;
+					cIn422.prevPeak.cleanCb = &peakNanCb422; cIn422.prevPeak.cleanCr = &peakNanCr422;
+					cIn422.prevPeak.lumaMotion = &stillMf;
+					cIn422.hasStepPrior = true; cIn422.estimatedStepDelta = 12.0;
+
+					TdV2ChromaEngine chEng(cfg);
+					StandInRegistry chSi;
+					const ChromaProcessResult chRes422 = chEng.ProcessFrame(cIn422, &chSi);
+					AssertPlaneAllFinite(chRes422.outputCb, L"4:2:2 delivered-ref NaN outputCb must be 100% finite");
+					AssertPlaneAllFinite(chRes422.outputCr, L"4:2:2 delivered-ref NaN outputCr must be 100% finite");
+					Assert::IsTrue(chRes422.nonFiniteCells > 0u, L"4:2:2 delivered-ref NaN must increment res.nonFiniteCells > 0");
+					Assert::IsTrue(chSi.IsActive(StandInKind::NonFiniteClosure), L"4:2:2 delivered-ref NaN must engage NonFiniteClosure");
+
+					const TdV2Plane truthCb422(32, 64, trueCbVal);
+					const double maxErrNearNan422 = maxAbsDiffRect(chRes422.outputCb, truthCb422, ActiveRect{ 8, 16, 14, 28 });
+					Assert::IsTrue(maxErrNearNan422 < 25.0,
+						formatMsg("4:2:2 NaN peak ref leaked spike error=%.2f >= 25.0 codes", maxErrNearNan422).c_str());
+
+					{
+						const TdV2Plane codedZeroSubst = ReduceToCodedGrid(
+							peakZeroSubstCb422, lumaW, lumaH, DeliveredChromaFormat::Yuv422, ChromaSubsampling::Yuv420,
+							SitingSpec::Left(), active, nullptr);
+						const double naiveBlendErr = std::fabs(0.5 * (trueCbVal + codedZeroSubst.at(10, 10)) - trueCbVal);
+						Assert::IsTrue(naiveBlendErr > 100.0,
+							formatMsg("Negative control: 0.0-substituted ref blend error=%.2f <= 100.0", naiveBlendErr).c_str());
+
+						ChromaProcessInput cInZero = cIn422;
+						cInZero.prevPeak.cleanCb = &peakZeroSubstCb422;
+						cInZero.prevPeak.cleanCr = &peakZeroSubstCr422;
+						TdV2ChromaEngine chEngZero(cfg);
+						StandInRegistry zeroSi;
+						const ChromaProcessResult zeroRes = chEngZero.ProcessFrame(cInZero, &zeroSi);
+						Assert::AreEqual(static_cast<size_t>(0u), zeroRes.nonFiniteCells,
+							L"Negative control: 0.0-substituted ref silently reports 0 nonFiniteCells");
+						Assert::IsFalse(zeroSi.IsActive(StandInKind::NonFiniteClosure),
+							L"Negative control: 0.0-substituted ref silently misses NonFiniteClosure");
+					}
+
+					{
+						const YCbCrMatrixSpec mat = YCbCrMatrixSpec::Bt709();
+						TdV2Plane recR(lumaW, lumaH, 0.0), recG(lumaW, lumaH, 0.0), recB(lumaW, lumaH, 0.0);
+						for (int y = 0; y < lumaH; ++y)
+						{
+							for (int x = 0; x < lumaW; ++x)
+							{
+								const double yv = 500.0;
+								const double dcb = (trueCbVal + nd(rng)) - 512.0;
+								const double dcr = (trueCrVal + nd(rng)) - 512.0;
+								double r = yv, g = yv, b = yv;
+								mat.ApplySignedChromaDeltaToRgb(yv, yv, yv, dcb, dcr, r, g, b, nullptr);
+								recR.at(x, y) = r; recG.at(x, y) = g; recB.at(x, y) = b;
+							}
+						}
+						TdV2Plane peakRgbCb(lumaW, lumaH, trueCbVal), peakRgbCr(lumaW, lumaH, trueCrVal);
+						peakRgbCb.at(20, 20) = kNaN;
+						peakRgbCr.at(28, 28) = kPInf;
+
+						ChromaProcessInput cInRgb;
+						cInRgb.deliveredFormat = DeliveredChromaFormat::Rgb444;
+						cInRgb.codedSubsampling = ChromaSubsampling::Yuv420;
+						cInRgb.gridStatus = ChromaGridStatus::Identified;
+						cInRgb.siting = SitingSpec::TopLeftType2();
+						cInRgb.matrix = mat;
+						cInRgb.lumaW = lumaW; cInRgb.lumaH = lumaH;
+						cInRgb.receivedR = recR; cInRgb.receivedG = recG; cInRgb.receivedB = recB;
+						cInRgb.prevPeak.cleanCb = &peakRgbCb; cInRgb.prevPeak.cleanCr = &peakRgbCr;
+						cInRgb.prevPeak.lumaMotion = &stillMf;
+						cInRgb.hasStepPrior = true; cInRgb.estimatedStepDelta = 12.0;
+
+						TdV2ChromaEngine rgbEng(cfg);
+						StandInRegistry rgbSi;
+						const ChromaProcessResult rgbRes = rgbEng.ProcessFrame(cInRgb, &rgbSi);
+						AssertPlaneAllFinite(rgbRes.outputR, L"RGB delivered-ref NaN outputR must be 100% finite");
+						AssertPlaneAllFinite(rgbRes.outputG, L"RGB delivered-ref NaN outputG must be 100% finite");
+						AssertPlaneAllFinite(rgbRes.outputB, L"RGB delivered-ref NaN outputB must be 100% finite");
+						Assert::IsTrue(rgbRes.nonFiniteCells > 0u, L"RGB delivered-ref NaN must increment nonFiniteCells > 0");
+						Assert::IsTrue(rgbSi.IsActive(StandInKind::NonFiniteClosure), L"RGB delivered-ref NaN must engage NonFiniteClosure");
+						Assert::IsTrue(maxAbsPlane(rgbRes.deliveredDeltaCb, ActiveRect{ 16, 16, 26, 26 }) < 30.0,
+							L"RGB delivered-ref NaN must NOT inject a -512 spike in Cb delta");
+					}
+				}
+
+				// Part B: Malformed splatMotion in TdV2ChromaAnchorCanvas::AccumulateAnchorFrame
+				{
+					const int lumaW = 64, lumaH = 64, cellPx = 16;
+					const ActiveRect active = ActiveRect::Full(lumaW, lumaH);
+					TdV2Plane codedCb(32, 32, 540.0), codedCr(32, 32, 480.0), cleanY(lumaW, lumaH, 0.0);
+					for (int y = 0; y < lumaH; ++y)
+						for (int x = 0; x < lumaW; ++x)
+							cleanY.at(x, y) = 460.0 + 85.0 * std::sin(2.0 * kPi * x / 67.0) * std::cos(2.0 * kPi * y / 59.0);
+					for (int y = 0; y < 32; ++y)
+						for (int x = 0; x < 32; ++x)
+						{
+							codedCb.at(x, y) = 480.0 + 0.15 * cleanY.at(x * 2, y * 2);
+							codedCr.at(x, y) = 540.0 - 0.12 * cleanY.at(x * 2, y * 2);
+						}
+
+					TdV2ChromaAnchorCanvas canvas;
+					StandInRegistry canvasSi;
+					const CellMotionField goodMf = CellMotionField::Uniform(4, 4, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+
+					Assert::IsTrue(canvas.AccumulateAnchorFrame(
+						codedCb, codedCr, &cleanY, lumaW, lumaH, ChromaSubsampling::Yuv420,
+						SitingSpec::Left(), active, &goodMf, cellPx, 10, &canvasSi));
+					Assert::IsTrue(canvas.HasData() && canvas.HasCfl());
+					Assert::AreEqual(static_cast<size_t>(1u), canvas.AccumulatedFrames());
+
+					const std::vector<double> snapWeights = canvas.WeightPlane().v;
+					const std::vector<AnchorCflCell> snapCfl = canvas.CflCells();
+
+					const CellMotionField wrongDimsMf = CellMotionField::Uniform(2, 2, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+					canvasSi.Reset();
+					Assert::IsFalse(canvas.AccumulateAnchorFrame(
+						codedCb, codedCr, &cleanY, lumaW, lumaH, ChromaSubsampling::Yuv420,
+						SitingSpec::Left(), active, &wrongDimsMf, cellPx, 10, &canvasSi));
+					Assert::IsTrue(canvasSi.IsActive(StandInKind::MotionFieldStandIn));
+					Assert::AreEqual(static_cast<size_t>(1u), canvas.AccumulatedFrames());
+					Assert::AreEqual(0, std::memcmp(snapWeights.data(), canvas.WeightPlane().v.data(), snapWeights.size() * sizeof(double)));
+
+					CellMotionField truncatedMf = goodMf;
+					truncatedMf.vx.pop_back();
+					canvasSi.Reset();
+					Assert::IsFalse(canvas.AccumulateAnchorFrame(
+						codedCb, codedCr, &cleanY, lumaW, lumaH, ChromaSubsampling::Yuv420,
+						SitingSpec::Left(), active, &truncatedMf, cellPx, 10, &canvasSi));
+					Assert::IsTrue(canvasSi.IsActive(StandInKind::MotionFieldStandIn));
+					Assert::AreEqual(static_cast<size_t>(1u), canvas.AccumulatedFrames());
+					Assert::AreEqual(snapCfl.size(), canvas.CflCells().size());
+					for (size_t i = 0; i < snapCfl.size(); ++i)
+					{
+						Assert::AreEqual(snapCfl[i].aCb, canvas.CflCells()[i].aCb);
+						Assert::AreEqual(snapCfl[i].bCb, canvas.CflCells()[i].bCb);
+						Assert::AreEqual(snapCfl[i].valid, canvas.CflCells()[i].valid);
+					}
+
+					canvasSi.Reset();
+					Assert::IsTrue(canvas.AccumulateAnchorFrame(
+						codedCb, codedCr, &cleanY, lumaW, lumaH, ChromaSubsampling::Yuv420,
+						SitingSpec::Left(), active, &goodMf, cellPx, 10, &canvasSi));
+					Assert::AreEqual(static_cast<size_t>(2u), canvas.AccumulatedFrames());
+
+					TdV2ChromaAnchorCanvas nullMotCanvas;
+					StandInRegistry nullMotSi;
+					Assert::IsTrue(nullMotCanvas.AccumulateAnchorFrame(
+						codedCb, codedCr, &cleanY, lumaW, lumaH, ChromaSubsampling::Yuv420,
+						SitingSpec::Left(), active, nullptr, cellPx, 10, &nullMotSi));
+					Assert::AreEqual(static_cast<size_t>(1u), nullMotCanvas.AccumulatedFrames());
+					Assert::IsFalse(nullMotSi.IsActive(StandInKind::MotionFieldStandIn));
+
+					Assert::IsFalse(nullMotCanvas.AccumulateAnchorFrame(
+						codedCb, codedCr, &cleanY, lumaW, lumaH, ChromaSubsampling::Yuv420,
+						SitingSpec::Left(), active, nullptr, cellPx, 10, &nullMotSi));
+					Assert::AreEqual(static_cast<size_t>(1u), nullMotCanvas.AccumulatedFrames());
+					Assert::IsTrue(nullMotSi.IsActive(StandInKind::MissingMotionNoWholeBlend));
+					Assert::IsTrue(nullMotSi.IsActive(StandInKind::MotionFieldStandIn));
+				}
+
+				// Part C: YCbCrMatrixSpec::ApplySignedChromaDeltaToRgb Guards
+				{
+					const double r0 = 320.0, g0 = 512.0, b0 = 740.0;
+					auto checkRgbGuardRejects = [&](const YCbCrMatrixSpec& mat, double r, double g, double b,
+					                                double dCb, double dCr, const wchar_t* label)
+					{
+						StandInRegistry si;
+						double outR = -999.0, outG = -999.0, outB = -999.0;
+						const bool ok = mat.ApplySignedChromaDeltaToRgb(r, g, b, dCb, dCr, outR, outG, outB, &si);
+						Assert::IsFalse(ok, label);
+						Assert::IsTrue(si.IsActive(StandInKind::NonFiniteClosure), label);
+						Assert::AreEqual(r, outR, label);
+						Assert::AreEqual(g, outG, label);
+						Assert::AreEqual(b, outB, label);
+					};
+
+					YCbCrMatrixSpec matKgZero = YCbCrMatrixSpec::Bt709(); matKgZero.kg = 0.0;
+					checkRgbGuardRejects(matKgZero, r0, g0, b0, 10.0, -8.0, L"kg==0 must return false and preserve RGB");
+					YCbCrMatrixSpec matKgNeg = YCbCrMatrixSpec::Bt709(); matKgNeg.kg = -0.25;
+					checkRgbGuardRejects(matKgNeg, r0, g0, b0, 10.0, -8.0, L"kg<0 must return false and preserve RGB");
+
+					const YCbCrMatrixSpec bt709 = YCbCrMatrixSpec::Bt709();
+					checkRgbGuardRejects(bt709, r0, g0, b0, kNaN, -5.0, L"NaN dCb must return false and preserve RGB");
+					checkRgbGuardRejects(bt709, r0, g0, b0, 5.0, kNaN,  L"NaN dCr must return false and preserve RGB");
+					checkRgbGuardRejects(bt709, r0, g0, b0, kPInf, 0.0, L"+Inf dCb must return false and preserve RGB");
+
+					YCbCrMatrixSpec matNanKr = bt709; matNanKr.kr = kNaN;
+					checkRgbGuardRejects(matNanKr, r0, g0, b0, 6.0, -6.0, L"NaN kr must return false and preserve RGB");
+					YCbCrMatrixSpec matNanKb = bt709; matNanKb.kb = kNaN;
+					checkRgbGuardRejects(matNanKb, r0, g0, b0, 6.0, -6.0, L"NaN kb must return false and preserve RGB");
+					YCbCrMatrixSpec matNanKg = bt709; matNanKg.kg = kNaN;
+					checkRgbGuardRejects(matNanKg, r0, g0, b0, 6.0, -6.0, L"NaN kg must return false and preserve RGB");
+					checkRgbGuardRejects(bt709, 1e308, 512.0, 512.0, 0.0, 1e308,
+						L"+Inf overflow must return false and preserve RGB");
+
+					{
+						StandInRegistry okSi;
+						double outR = 0.0, outG = 0.0, outB = 0.0;
+						Assert::IsTrue(bt709.ApplySignedChromaDeltaToRgb(r0, g0, b0, 10.0, -8.0, outR, outG, outB, &okSi));
+						Assert::IsFalse(okSi.IsActive(StandInKind::NonFiniteClosure));
+						Assert::IsTrue(std::fabs(outR - r0) > 5.0 && std::fabs(outB - b0) > 5.0);
+					}
+					{
+						volatile double vKgZero = 0.0;
+						const double naiveG = g0 - (bt709.kr * 2.0 * (1.0 - bt709.kr) / vKgZero) * (-8.0);
+						Assert::IsFalse(std::isfinite(naiveG));
+						volatile double vHuge = 1e308;
+						const double naiveOverflow = vHuge + 2.0 * (1.0 - bt709.kr) * vHuge;
+						Assert::IsFalse(std::isfinite(naiveOverflow));
+					}
+				}
+			}
+
+			// =========================================================================
+			// PROD-9.1 / #8: Chroma Paired Finite-Baseline Non-Finite Blast-Radius Isolation
+			// Covers prevPeak.cleanCb, retainedGrainVarCb, and lumaMotion with A2e+EB active!
+			// =========================================================================
+			TEST_METHOD(ChromaNonFiniteBlastRadiusIsolationPairedBaseline)
+			{
+				const int lumaW = 128, lumaH = 128, cw = 8, ch = 8;
+				const int cW = lumaW / 2, cH = lumaH / 2;
+				const double qNaN = std::numeric_limits<double>::quiet_NaN();
+				const CellMotionField stillMf = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+
+				TdV2Plane masterCb(cW, cH, 0.0), masterCr(cW, cH, 0.0);
+				TdV2Plane curCb(cW, cH, 0.0), curCr(cW, cH, 0.0);
+				std::mt19937 rng(8842u);
+				std::normal_distribution<double> nd(0.0, 8.0);
+				for (int y = 0; y < cH; ++y)
+				{
+					for (int x = 0; x < cW; ++x)
+					{
+						const double cb = 520.0 + 45.0 * std::sin(2.0 * kPi * x / 17.0) * std::cos(2.0 * kPi * y / 19.0);
+						const double cr = 490.0 + 38.0 * std::cos(2.0 * kPi * x / 13.0) * std::sin(2.0 * kPi * y / 15.0);
+						masterCb.at(x, y) = cb;
+						masterCr.at(x, y) = cr;
+						curCb.at(x, y) = cb + nd(rng);
+						curCr.at(x, y) = cr + nd(rng);
+					}
+				}
+				const std::vector<double> baseGrain(static_cast<size_t>(cw * ch), 2.0);
+
+				Config cfg = MakePreset(Preset::Reference, Mode::On);
+				cfg.enableA2eEmpiricalPrior = true;
+				cfg.enableEmpiricalBayesShrinkage = true;
+
+				auto makeBaseIn = [&]() -> ChromaProcessInput
+				{
+					ChromaProcessInput in{};
+					in.seq = 1u;
+					in.deliveredFormat = DeliveredChromaFormat::Yuv420;
+					in.codedSubsampling = ChromaSubsampling::Yuv420;
+					in.gridStatus = ChromaGridStatus::Identified;
+					in.siting = SitingSpec::Left();
+					in.lumaW = lumaW; in.lumaH = lumaH;
+					in.receivedCb = curCb; in.receivedCr = curCr;
+					in.cleanCb = curCb; in.cleanCr = curCr;
+					in.hasCleanSplit = true;
+					in.retainedGrainVarCb = baseGrain;
+					in.retainedGrainVarCr = baseGrain;
+					in.prevPeak = { &masterCb, &masterCr, &stillMf, false };
+					in.nextPeak = { &masterCb, &masterCr, &stillMf, false };
+					in.hasStepPrior = true;
+					in.estimatedStepDelta = 18.0;
+					return in;
+				};
+
+				const ChromaProcessInput finIn = makeBaseIn();
+				TdV2ChromaEngine finEng(cfg);
+				const ChromaProcessResult finRes = finEng.ProcessFrame(finIn, nullptr);
+				AssertPlaneAllFinite(finRes.outputCb, L"Chroma finite baseline outputCb");
+				AssertPlaneAllFinite(finRes.outputCr, L"Chroma finite baseline outputCr");
+
+				// Distant coded region [40..64) x [40..64) (luma [80..128)^2, cells cx>=5 && cy>=5):
+				// Verify non-vacuous active repair on finite baseline first!
+				double maxDistantDelta = 0.0;
+				for (int y = 40; y < cH; ++y)
+					for (int x = 40; x < cW; ++x)
+						maxDistantDelta = (std::max)(maxDistantDelta, std::fabs(finRes.outputCb.at(x, y) - curCb.at(x, y)));
+				Assert::IsTrue(maxDistantDelta > 0.5, L"Non-vacuity: distant chroma cells must be actively repaired");
+
+				auto checkIsolation = [&](const ChromaProcessInput& badIn, const wchar_t* tag)
+				{
+					TdV2ChromaEngine badEng(cfg);
+					StandInRegistry badSi;
+					const ChromaProcessResult badRes = badEng.ProcessFrame(badIn, &badSi);
+					AssertPlaneAllFinite(badRes.outputCb, tag);
+					AssertPlaneAllFinite(badRes.outputCr, tag);
+					Assert::IsTrue(badRes.nonFiniteCells >= 1u, tag);
+					Assert::IsTrue(badSi.IsActive(StandInKind::NonFiniteClosure), tag);
+					// Poisoned cell (0,0) -> coded pixels [0..8)x[0..8) must hard-close to exact 0 delta (output == received)!
+					for (int y = 0; y < 8; ++y)
+						for (int x = 0; x < 8; ++x)
+						{
+							Assert::AreEqual(curCb.at(x, y), badRes.outputCb.at(x, y), 0.0, tag);
+							Assert::AreEqual(curCr.at(x, y), badRes.outputCr.at(x, y), 0.0, tag);
+						}
+					// Distant cells [40..64)x[40..64) MUST match finite baseline bit-for-bit (0.0 blast-radius spread)!
+					for (int y = 40; y < cH; ++y)
+						for (int x = 40; x < cW; ++x)
+						{
+							Assert::AreEqual(finRes.outputCb.at(x, y), badRes.outputCb.at(x, y), 0.0, tag);
+							Assert::AreEqual(finRes.outputCr.at(x, y), badRes.outputCr.at(x, y), 0.0, tag);
+						}
+				};
+
+				// (a) Single NaN in prevPeak.cleanCb at coded (4, 4) inside cell (0, 0)
+				{
+					TdV2Plane nanRefCb = masterCb;
+					nanRefCb.at(4, 4) = qNaN;
+					ChromaProcessInput inA = makeBaseIn();
+					inA.prevPeak.cleanCb = &nanRefCb;
+					checkIsolation(inA, L"PROD-9.1 Chroma: prevPeak.cleanCb NaN isolation");
+				}
+				// (b) Single NaN in retainedGrainVarCb[0]
+				{
+					ChromaProcessInput inB = makeBaseIn();
+					inB.retainedGrainVarCb[0] = qNaN;
+					checkIsolation(inB, L"PROD-9.1 Chroma: retainedGrainVarCb NaN isolation");
+				}
+				// (c) Single NaN in lumaMotion vx[0]
+				{
+					CellMotionField nanMf = stillMf;
+					nanMf.vx[0] = qNaN;
+					ChromaProcessInput inC = makeBaseIn();
+					inC.prevPeak.lumaMotion = &nanMf;
+					checkIsolation(inC, L"PROD-9.1 Chroma: lumaMotion NaN isolation");
 				}
 			}
 		};

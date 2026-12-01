@@ -450,11 +450,12 @@ namespace TdV2Sota10BandMemoNs
 			const std::vector<uint8_t> unormBytes(static_cast<size_t>(w * h), 128u);
 
 			OwnedTex tRec(wc.gpu), tPrev(wc.gpu), tNext(wc.gpu), tOutY(wc.gpu);
-			OwnedTex tBadDim(wc.gpu), tHalfMemo(wc.gpu), tUnormMemo(wc.gpu);
+			OwnedTex tGoodRefMemo(wc.gpu), tBadDim(wc.gpu), tHalfMemo(wc.gpu), tUnormMemo(wc.gpu);
 			tRec.tex = CreateFloatTex(wc.gpu, w, h, 1, true, false, flatF.data());
 			tPrev.tex = CreateFloatTex(wc.gpu, w, h, 1, true, false, flatF.data());
 			tNext.tex = CreateFloatTex(wc.gpu, w, h, 1, true, false, flatF.data());
 			tOutY.tex = CreateFloatTex(wc.gpu, w, h, 1, true, true, nullptr);
+			tGoodRefMemo.tex = CreateFloatTex(wc.gpu, w, h, 1, true, false, flatF.data());
 			tBadDim.tex = CreateFloatTex(wc.gpu, w - 4, h, 1, true, false, badDimF.data());
 			tHalfMemo.tex = CreateFloatTex(wc.gpu, w / 2, h / 2, 1, true, false, halfF.data());
 
@@ -471,11 +472,9 @@ namespace TdV2Sota10BandMemoNs
 
 			const CellMotionField zeroMf = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
 
-			auto assertRejected = [&](Preset preset, pl_tex badMemo, const wchar_t* label)
+			auto runMemoCase = [&](Preset preset, pl_tex memoTex, bool expectSuccess, const wchar_t* label)
 			{
-				Config cfg;
-				cfg.preset = preset;
-				cfg.mode = Mode::On;
+				Config cfg = MakePreset(preset, Mode::On);
 				cfg.sourceBits = 10;
 				cfg.cellPx = 16;
 
@@ -497,7 +496,7 @@ namespace TdV2Sota10BandMemoNs
 				gIn.prevPeak.motion = &zeroMf;
 				gIn.nextPeak.cleanTex = tNext.tex;
 				gIn.nextPeak.motion = &zeroMf;
-				gIn.curLowBandTex = badMemo;
+				gIn.curLowBandTex = memoTex;
 
 				GpuFrameOutput gOut;
 				gOut.outputYTex = tOutY.tex;
@@ -505,25 +504,41 @@ namespace TdV2Sota10BandMemoNs
 
 				arena.BeginFrame();
 				const bool ok = eng.engine.ProcessFrameGpu(wc.gpu, wc.dispatch, gIn, gOut, &arena, &st);
-				Assert::IsFalse(ok, label);
-				Assert::IsFalse(gOut.succeeded, label);
-				Assert::IsTrue(gOut.externalBandMemoRejected, label);
-				Assert::IsFalse(gOut.usedExternalBandMemo, label);
-				Assert::AreEqual(0, gOut.dispatchCount, label);
-				Assert::IsFalse(gOut.lastError.empty(), label);
-				Assert::IsTrue(st.IsActive(StandInKind::BandMemoW2), label);
-				Assert::IsTrue(st.IsActive(StandInKind::GpuDispatchFailed), label);
+				if (expectSuccess)
+				{
+					Assert::IsTrue(ok, label);
+					Assert::IsTrue(gOut.succeeded, label);
+					Assert::IsTrue(gOut.usedExternalBandMemo, label);
+					Assert::IsFalse(gOut.externalBandMemoRejected, label);
+					Assert::IsTrue(gOut.dispatchCount > 0, label);
+					Assert::IsFalse(st.IsActive(StandInKind::GpuDispatchFailed), label);
+				}
+				else
+				{
+					Assert::IsFalse(ok, label);
+					Assert::IsFalse(gOut.succeeded, label);
+					Assert::IsTrue(gOut.externalBandMemoRejected, label);
+					Assert::IsFalse(gOut.usedExternalBandMemo, label);
+					Assert::AreEqual(0, gOut.dispatchCount, label);
+					Assert::IsFalse(gOut.lastError.empty(), label);
+					Assert::IsTrue(st.IsActive(StandInKind::BandMemoW2), label);
+					Assert::IsTrue(st.IsActive(StandInKind::GpuDispatchFailed), label);
+				}
 			};
 
+			// 0. Positive controls (#17a): valid R32F memo (64x64 for Reference, 32x32 for RealTime) MUST succeed & use memo!
+			runMemoCase(Preset::Reference, tGoodRefMemo.tex, true, L"Positive control: valid 64x64 R32F curLowBandTex must succeed in Reference");
+			runMemoCase(Preset::RealTime, tHalfMemo.tex, true, L"Positive control: valid 32x32 R32F curLowBandTex must succeed in RealTime");
+
 			// 1. Mismatched dimensions (60 x 64) in Reference & RealTime -> visible rejection, zero silent fallback.
-			assertRejected(Preset::Reference, tBadDim.tex, L"Reference wrong-dim curLowBandTex must fail closed");
-			assertRejected(Preset::RealTime, tBadDim.tex, L"RealTime wrong-dim curLowBandTex must fail closed");
+			runMemoCase(Preset::Reference, tBadDim.tex, false, L"Reference wrong-dim curLowBandTex must fail closed");
+			runMemoCase(Preset::RealTime, tBadDim.tex, false, L"RealTime wrong-dim curLowBandTex must fail closed");
 
 			// 2. Half-res (32 x 32) passed to Preset::Reference (only legal in RealTime!) -> visible rejection.
-			assertRejected(Preset::Reference, tHalfMemo.tex, L"Reference half-res curLowBandTex must fail closed");
+			runMemoCase(Preset::Reference, tHalfMemo.tex, false, L"Reference half-res curLowBandTex must fail closed");
 
 			// 3. Non-float UNORM r8 texture -> visible rejection.
-			assertRejected(Preset::RealTime, tUnormMemo.tex, L"UNORM r8 curLowBandTex must fail closed");
+			runMemoCase(Preset::RealTime, tUnormMemo.tex, false, L"UNORM r8 curLowBandTex must fail closed");
 		}
 	};
 }

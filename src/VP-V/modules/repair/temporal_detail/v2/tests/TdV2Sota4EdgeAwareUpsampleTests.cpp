@@ -299,15 +299,16 @@ namespace TdV2Sota4EdgeAwareUpsampleNs
 				const GpuProcessResult gGuided = gpuGuided.engine.ProcessFrame(ctx.gpu, ctx.dispatch, in, nullptr, nullptr);
 				Assert::IsTrue(gBilin.succeeded && gGuided.succeeded, L"WARP ProcessFrame failed in SOTA-4");
 
-				if (preset == Preset::Reference)
 				{
 					TdV2ReferenceEngine cpuBilin(cfgBilin), cpuGuided(cfgGuided);
 					const FrameProcessResult cBilin = cpuBilin.ProcessFrame(in, nullptr);
 					const FrameProcessResult cGuided = cpuGuided.ProcessFrame(in, nullptr);
 					Assert::IsTrue(MaxAbsDiffRect(cBilin.outputY, gBilin.outputY, full) <= kGpuCpuTol,
-						L"SOTA-4 bilinear CPU vs GPU parity > 1e-3");
+						FmtMsg("SOTA-4 bilinear CPU vs GPU parity > 1e-3 (preset=%d, diff=%.6f)",
+							presetIdx, MaxAbsDiffRect(cBilin.outputY, gBilin.outputY, full)).c_str());
 					Assert::IsTrue(MaxAbsDiffRect(cGuided.outputY, gGuided.outputY, full) <= kGpuCpuTol,
-						L"SOTA-4 edge-aware guided CPU vs GPU parity > 1e-3");
+						FmtMsg("SOTA-4 edge-aware guided CPU vs GPU parity > 1e-3 (preset=%d, diff=%.6f)",
+							presetIdx, MaxAbsDiffRect(cGuided.outputY, gGuided.outputY, full)).c_str());
 				}
 
 				// Mandatory Same-Input Negative Control (Rule 3):

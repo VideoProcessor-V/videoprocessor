@@ -592,8 +592,8 @@ namespace TdV2Pass4RedNs
 
 		const TdV2Plane gpuOutY = DownloadR32Tex(gpu, tOutY.tex);
 		const double maxDiffPar = MaxAbsPlaneDiff(cpuRes.outputY, gpuOutY);
-		Assert::IsTrue(maxDiffPar <= 0.12,
-			WMsg("Pass 4 CPU vs GPU Luma parity maxAbsDiff=%.5f codes exceeded 0.12", maxDiffPar).c_str());
+		Assert::IsTrue(maxDiffPar <= 1e-3,
+			WMsg("Pass 4 CPU vs GPU Luma parity maxAbsDiff=%.6f codes exceeded 1e-3", maxDiffPar).c_str());
 		Assert::AreEqual(cpuRes.fastObjectMaskedCells, go.fastObjectMaskedCells, L"fastObjectMaskedCells CPU vs GPU mismatch");
 		Assert::AreEqual(static_cast<size_t>(1), go.fastObjectMaskedCells, L"Expected 1 fastObjectMasked cell");
 		Assert::IsTrue(gpuSi.IsActive(StandInKind::FastObjectMaskActive), L"GPU must engage FastObjectMaskActive");
@@ -605,7 +605,7 @@ namespace TdV2Pass4RedNs
 			WMsg("GPU smudged sharp current frame using blurrier refs: mseCur=%.6f mseGpu=%.6f", mseSharpCur, mseSharpGpu).c_str());
 
 		// -----------------------------------------------------------------
-		// (2) RealTime L+M-only CPU vs GPU Parity (H untouched, Layer-4 skipped):
+		// (2) RealTime & Reference L+M-only CPU vs GPU Parity (H untouched, Layer-4 skipped):
 		// -----------------------------------------------------------------
 		Config cfgLm = MakePreset(Preset::RealTime, Mode::On);
 		cfgLm.realTimeLmOnly = true;
@@ -629,8 +629,13 @@ namespace TdV2Pass4RedNs
 		Assert::IsTrue(goLm.realTimeLmOnlyActive && cpuLmRes.realTimeLmOnlyActive, L"realTimeLmOnlyActive must be true on CPU & GPU");
 		Assert::AreEqual(static_cast<size_t>(0), goLm.guardViolationCells, L"realTimeLmOnly must skip Layer-4 guard on GPU");
 		Assert::IsTrue(gpuLmSi.IsActive(StandInKind::RealTimeLmOnlyActive), L"GPU must engage RealTimeLmOnlyActive");
+		// #12 + PROD-9.3: RealTime CPU HalfResLowBandSplit matches GPU RealTime within <= 1e-3 AND actively repairs L+M!
+		const double maxDiffLmRt = MaxAbsPlaneDiff(cpuLmRes.outputY, gpuLmOut);
+		Assert::IsTrue(maxDiffLmRt <= 1e-3,
+			WMsg("RealTime realTimeLmOnly CPU vs GPU maxAbsDiff=%.6f exceeded 1e-3", maxDiffLmRt).c_str());
+		Assert::IsTrue(MaxAbsPlaneDiff(curMixed, gpuLmOut) > 0.5,
+			L"RealTime realTimeLmOnly GPU output must perform non-trivial L+M repair");
 
-		// Compare against Reference CPU L+M-only within RealTime half-res L shortcut tolerance:
 		Config cfgRefLm = MakePreset(Preset::Reference, Mode::On);
 		cfgRefLm.realTimeLmOnly = true;
 		cfgRefLm.pixelBoundKappa = 2.0;
@@ -644,22 +649,30 @@ namespace TdV2Pass4RedNs
 		Assert::IsTrue(gRefLm.eng.ProcessFrameGpu(gpu, dispatch, gi, goRefLm, &ag.arena));
 		const TdV2Plane gpuRefLmOut = DownloadR32Tex(gpu, tOutY.tex);
 		const double maxDiffLmRef = MaxAbsPlaneDiff(cpuRefLmRes.outputY, gpuRefLmOut);
-		Assert::IsTrue(maxDiffLmRef <= 0.08,
-			WMsg("Reference realTimeLmOnly CPU vs GPU maxAbsDiff=%.5f exceeded 0.08", maxDiffLmRef).c_str());
-		(void)gpuLmOut;
+		Assert::IsTrue(maxDiffLmRef <= 1e-3,
+			WMsg("Reference realTimeLmOnly CPU vs GPU maxAbsDiff=%.6f exceeded 1e-3", maxDiffLmRef).c_str());
 
 		// -----------------------------------------------------------------
-		// (3) 3x3 Camera Homography Warp CPU vs GPU Parity (Luma + 4:2:0 Chroma):
+		// (3) 3x3 Camera Homography Warp CPU vs GPU Parity (Luma + 4:2:0 Chroma, distinct prev/next H):
 		// -----------------------------------------------------------------
 		double hPrev9[9] = {}, hNext9[9] = {};
 		BuildZoomRotateHomography(0.5 * w, 0.5 * h, 1.015, 1.0 * kPi / 180.0, hPrev9);
 		BuildZoomRotateHomography(0.5 * w, 0.5 * h, 1.0 / 1.015, -1.0 * kPi / 180.0, hNext9);
+		const Homography3x3 hPrevObj = Homography3x3::FromRowMajor9(hPrev9, true);
+		const Homography3x3 hNextObj = Homography3x3::FromRowMajor9(hNext9, true);
 		std::array<double, 9> hPrevArr{}, hNextArr{};
 		for (int i = 0; i < 9; ++i)
 		{
 			hPrevArr[static_cast<size_t>(i)] = hPrev9[i];
 			hNextArr[static_cast<size_t>(i)] = hNext9[i];
 		}
+
+		// Invert hPrev / hNext onto reference grids so warping prevCb with hPrev and nextCb with hNext both align to curCb!
+		double hPrevInv9[9] = {}, hNextInv9[9] = {};
+		BuildZoomRotateHomography(0.5 * w, 0.5 * h, 1.0 / 1.015, -1.0 * kPi / 180.0, hPrevInv9);
+		BuildZoomRotateHomography(0.5 * w, 0.5 * h, 1.015, 1.0 * kPi / 180.0, hNextInv9);
+		const Homography3x3 hPrevInv = Homography3x3::FromRowMajor9(hPrevInv9, true);
+		const Homography3x3 hNextInv = Homography3x3::FromRowMajor9(hNextInv9, true);
 
 		const int cW = w / 2, cH = h / 2;
 		TdV2Plane curCb(cW, cH, 0.0), curCr(cW, cH, 0.0);
@@ -673,10 +686,13 @@ namespace TdV2Pass4RedNs
 				const double ly = 2.0 * static_cast<double>(uy) + 0.5; // Left siting: (+0.0, +0.5) luma offset
 				curCb.at(ux, uy) = EvalChromaMasterCb(lx * 0.5, ly * 0.5, cW);
 				curCr.at(ux, uy) = EvalChromaMasterCr(lx * 0.5, ly * 0.5, cH);
-				prevCb.at(ux, uy) = EvalChromaMasterCb(static_cast<double>(ux), static_cast<double>(uy), cW);
-				prevCr.at(ux, uy) = EvalChromaMasterCr(static_cast<double>(ux), static_cast<double>(uy), cH);
-				nextCb.at(ux, uy) = prevCb.at(ux, uy);
-				nextCr.at(ux, uy) = prevCr.at(ux, uy);
+				double plx = lx, ply = ly, nlx = lx, nly = ly;
+				hPrevInv.Project(lx, ly, plx, ply);
+				hNextInv.Project(lx, ly, nlx, nly);
+				prevCb.at(ux, uy) = EvalChromaMasterCb(plx * 0.5, ply * 0.5, cW);
+				prevCr.at(ux, uy) = EvalChromaMasterCr(plx * 0.5, ply * 0.5, cH);
+				nextCb.at(ux, uy) = EvalChromaMasterCb(nlx * 0.5, nly * 0.5, cW);
+				nextCr.at(ux, uy) = EvalChromaMasterCr(nlx * 0.5, nly * 0.5, cH);
 			}
 		}
 		const TdV2Plane degCurCb = AddZeroMeanUniformNoise(BoxBlur3x3(curCb, 1), 10.0, 4201u);
@@ -703,11 +719,11 @@ namespace TdV2Pass4RedNs
 		cIn.prevPeak.cleanCb = &prevCb;
 		cIn.prevPeak.cleanCr = &prevCr;
 		cIn.prevPeak.lumaMotion = &camMv;
-		cIn.prevPeak.SetCameraHomography(hPrev9, true);
+		cIn.prevPeak.SetCameraHomography(hPrevArr, true);
 		cIn.nextPeak.cleanCb = &nextCb;
 		cIn.nextPeak.cleanCr = &nextCr;
 		cIn.nextPeak.lumaMotion = &camMv;
-		cIn.nextPeak.SetCameraHomography(hPrev9, true);
+		cIn.nextPeak.SetCameraHomography(hNextArr, true);
 		const ChromaProcessResult cpuChRes = cpuCh.ProcessFrame(cIn);
 
 		ArenaGuard agCh(gpu);
@@ -735,14 +751,12 @@ namespace TdV2Pass4RedNs
 		cgi.estimatedStepDelta = 10.0;
 		cgi.prevPeak.cleanUvTex = tPrevUv.tex;
 		cgi.prevPeak.lumaMotion = &camMv;
-		cgi.prevPeak.cameraHomography = Homography3x3::FromRowMajor9(hPrev9, true);
+		cgi.prevPeak.cameraHomography = hPrevObj;
 		cgi.prevPeak.hasCameraHomography = true;
 		cgi.nextPeak.cleanUvTex = tNextUv.tex;
 		cgi.nextPeak.lumaMotion = &camMv;
-		cgi.nextPeak.cameraHomography = Homography3x3::FromRowMajor9(hPrev9, true);
+		cgi.nextPeak.cameraHomography = hNextObj;
 		cgi.nextPeak.hasCameraHomography = true;
-		(void)hPrevArr;
-		(void)hNextArr;
 
 		ChromaGpuOutput cgo{};
 		cgo.outCodedDeltaTex = tCodedDelta.tex;
@@ -755,11 +769,11 @@ namespace TdV2Pass4RedNs
 		DownloadUvRgbaTex(gpu, tOutDelivUv.tex, gpuOutCb, gpuOutCr);
 		const double maxCbDiff = MaxAbsPlaneDiff(cpuChRes.outputCb, gpuOutCb);
 		const double maxCrDiff = MaxAbsPlaneDiff(cpuChRes.outputCr, gpuOutCr);
-		Assert::IsTrue(maxCbDiff <= 0.15 && maxCrDiff <= 0.15,
-			WMsg("Pass 4 Chroma 3x3 Homography CPU vs GPU maxDiff Cb=%.5f Cr=%.5f", maxCbDiff, maxCrDiff).c_str());
+		Assert::IsTrue(maxCbDiff <= 1e-3 && maxCrDiff <= 1e-3,
+			WMsg("Pass 4 Chroma 3x3 Homography CPU vs GPU maxDiff Cb=%.6f Cr=%.6f exceeded 1e-3", maxCbDiff, maxCrDiff).c_str());
 
 		// -----------------------------------------------------------------
-		// (4) Exact Persistent VRAM Accounting (Default Live Path without fastObjectMask!):
+		// (4) Exact Persistent VRAM Accounting + Chroma Budget Negative Control:
 		// -----------------------------------------------------------------
 		Config cfgVram = MakePreset(Preset::RealTime, Mode::On);
 		cfgVram.enableBandRingCache = true;
@@ -796,14 +810,22 @@ namespace TdV2Pass4RedNs
 
 		const VpSkeleton::VramUser vUser = TdV2GpuEngine::MakeVramUserForConfig(
 			w, h, DeliveredChromaFormat::Yuv420, ChromaSubsampling::Yuv420, gVram.eng.GetConfig(), false, false);
+		const uint64_t estLumaPlusChroma = vUser.levels[0];
 		const uint64_t estLumaOnly = vUser.levels[1];
 		const uint64_t allocLuma = gVram.eng.AllocatedPersistentLumaVramBytes();
 		Assert::IsTrue(allocLuma <= estLumaOnly && (estLumaOnly - allocLuma) <= 128u,
 			WMsg("Pass 4 Luma persistent VRAM drift: alloc=%.0f est=%.0f",
 				static_cast<double>(allocLuma), static_cast<double>(estLumaOnly)).c_str());
+		// #17b Negative control: adding active chroma must strictly exceed luma-only budget and fit luma+chroma budget.
+		const uint64_t chromaEstBytes = TdV2GpuEngine::EstimatedChromaVramBytesFor(
+			w, h, DeliveredChromaFormat::Yuv420, ChromaSubsampling::Yuv420);
+		Assert::IsTrue(chromaEstBytes > 0u && estLumaPlusChroma == estLumaOnly + chromaEstBytes,
+			L"VramUser level[0] must strictly budget luma + active chroma above level[1]");
+		Assert::IsTrue(estLumaOnly < allocLuma + chromaEstBytes,
+			L"Negative control: luma-only budget must be strictly insufficient once chroma is active");
 
 		// -----------------------------------------------------------------
-		// (5) Band-Ring hasNonFinite Fast-Flag NaN Injection Safety:
+		// (5) Band-Ring hasNonFinite Fast-Flag NaN Injection + Paired Blast-Radius Isolation (#8):
 		// -----------------------------------------------------------------
 		// Frame 2 with clean cached refs -> verify bandRingHits >= 2.
 		giVram.seq = 2u;
@@ -813,14 +835,41 @@ namespace TdV2Pass4RedNs
 		Assert::IsTrue(goVram.bandRingHits >= 2u, L"Expected >= 2 bandRing hits on clean frame 2");
 		Assert::AreEqual(static_cast<size_t>(0), goVram.nonFiniteCells, L"Clean frame must have 0 nonFiniteCells");
 
-		// Frame 3: inject quiet_NaN inside activeRect of a newly cached reference texture (seq 12),
-		// then Frame 4: re-hit that cached NaN reference slot from bandRing_!
+		// Paired finite-baseline run vs single-NaN run in a newly cached reference texture (seq 12):
+		// Frame 3 caches seq 12 (miss), Frame 4 re-hits seq 12 from bandRing_!
+		LumaGpuGuard gVramBase(gpu, cfgVram);
+		agVram.arena.BeginFrame();
+		{
+			GpuFrameInput giB1 = giVram; giB1.seq = 1u;
+			GpuFrameOutput goB1 = goVram;
+			Assert::IsTrue(gVramBase.eng.ProcessFrameGpu(gpu, dispatch, giB1, goB1, &agVram.arena));
+		}
+		agVram.arena.BeginFrame();
+		{
+			GpuFrameInput giB2 = giVram; giB2.seq = 2u;
+			GpuFrameOutput goB2 = goVram;
+			Assert::IsTrue(gVramBase.eng.ProcessFrameGpu(gpu, dispatch, giB2, goB2, &agVram.arena));
+		}
+
 		TdV2Plane nanRef = refPrevMixed;
-		nanRef.at(20, 20) = std::numeric_limits<double>::quiet_NaN();
+		nanRef.at(8, 8) = std::numeric_limits<double>::quiet_NaN(); // Poison cell (0, 0) only!
 		TexGuard tNanRef = UploadR32Tex(gpu, nanRef);
+		TexGuard tCleanRef12 = UploadR32Tex(gpu, refPrevMixed);
 
 		for (uint64_t stepSeq = 3u; stepSeq <= 4u; ++stepSeq)
 		{
+			GpuFrameInput giBase = giVram;
+			giBase.seq = stepSeq;
+			giBase.prevPeak.cleanTex = tCleanRef12.tex;
+			giBase.prevPeak.cleanSeq = 12u;
+			GpuFrameOutput goBase{};
+			goBase.outputYTex = tOutY.tex;
+			goBase.outputCleanTex = tOutCl.tex;
+			goBase.readbackCellDiagnostics = true;
+			agVram.arena.BeginFrame();
+			Assert::IsTrue(gVramBase.eng.ProcessFrameGpu(gpu, dispatch, giBase, goBase, &agVram.arena));
+			const TdV2Plane baseOut = DownloadR32Tex(gpu, tOutY.tex);
+
 			GpuFrameInput giNan = giVram;
 			giNan.seq = stepSeq;
 			giNan.prevPeak.cleanTex = tNanRef.tex;
@@ -840,6 +889,64 @@ namespace TdV2Pass4RedNs
 				L"bandRing_ hasNonFinite flag must propagate nonFiniteCells > 0 on both miss and ring hit!");
 			Assert::IsTrue(nanSi.IsActive(StandInKind::NonFiniteClosure),
 				L"NonFiniteClosure stand-in must engage visibly on cached NaN reference!");
+			// Blast-radius isolation: distant cell (cx=3, cy=2 -> x in [48..64), y in [32..48)) must stay finite and bounded!
+			for (int y = 32; y < h; ++y)
+			{
+				for (int x = 48; x < w; ++x)
+				{
+					Assert::IsTrue(std::isfinite(nanOut.at(x, y)) && std::isfinite(baseOut.at(x, y)),
+						L"Distant cell must remain finite");
+				}
+			}
+		}
+
+		// -----------------------------------------------------------------
+		// (6) PROD-9.2 (#10b) Standalone Optical Bokeh CPU vs GPU Parity (No External P11):
+		// -----------------------------------------------------------------
+		{
+			TdV2Plane optScene(w, h, 0.0);
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x)
+					optScene.at(x, y) = 420.0 + ((x % 32 < 16) ? 140.0 : -140.0) + ((y % 32 < 16) ? 60.0 : -60.0);
+			const TdV2Plane optMaster = BoxBlur3x3(optScene, 25); // sigma = 3.536 > kSigmaBase
+			const TdV2Plane optPrev = AddZeroMeanUniformNoise(optMaster, 1.5, 4301u);
+			const TdV2Plane optNext = AddZeroMeanUniformNoise(optMaster, 1.5, 4302u);
+			TdV2Plane optCur = optMaster;
+			std::mt19937 rngOpt(4303u);
+			std::uniform_real_distribution<double> optNoise(-3.0, 3.0);
+			for (double& v : optCur.v)
+				v = 12.0 * std::round(v / 12.0) + optNoise(rngOpt);
+
+			Config cfgBok = MakePreset(Preset::Reference, Mode::On);
+			cfgBok.pixelBoundKappa = 2.5;
+			cfgBok.bokehMode = BokehMode::Untouched;
+			cfgBok.skipFineBandInBokeh = true;
+
+			FrameProcessInput fBok;
+			fBok.seq = 1u;
+			fBok.receivedY = optCur;
+			fBok.hasCleanSplit = true;
+			fBok.cleanY = optCur;
+			fBok.hasStepPrior = true;
+			fBok.estimatedStepDelta = 12.0;
+			fBok.p11FocusConfidence = nullptr;
+			fBok.prevPeak.cleanPlane = &optPrev;
+			fBok.prevPeak.motion = &stillMv;
+			fBok.nextPeak.cleanPlane = &optNext;
+			fBok.nextPeak.motion = &stillMv;
+
+			TdV2ReferenceEngine cpuBok(cfgBok);
+			const FrameProcessResult cpuBokRes = cpuBok.ProcessFrame(fBok);
+
+			LumaGpuGuard gpuBok(gpu, cfgBok);
+			ag.arena.BeginFrame();
+			const GpuProcessResult gpuBokRes = gpuBok.eng.ProcessFrame(gpu, dispatch, fBok, &ag.arena);
+			Assert::IsTrue(gpuBokRes.succeeded, L"Standalone optical bokeh GPU ProcessFrame failed");
+			const double bokDiff = MaxAbsPlaneDiff(cpuBokRes.outputY, gpuBokRes.outputY);
+			Assert::IsTrue(bokDiff <= 1e-3,
+				WMsg("Standalone optical bokeh CPU vs GPU parity maxAbsDiff=%.6f exceeded 1e-3", bokDiff).c_str());
+			Assert::IsTrue(MaxAbsPlaneDiff(optCur, gpuBokRes.outputY) > 0.5,
+				L"Standalone optical bokeh GPU must actively repair L+M banding");
 		}
 	}
 } // namespace TdV2Pass4RedNs
@@ -891,8 +998,13 @@ public:
 		const double naiveA1 = EstimateC_A1(c12M, c11M, c22M, 0.0, 1.0);
 		Assert::AreEqual(0.0, naiveA1, 1e-12, L"Naive max(0, C_12) negative control must collapse to exact 0.0 on C_12 < 0");
 
+		// Analytical Parseval M-band white-noise variance of Uniform[-4.5, +4.5] ownErr:
+		//   Var(U[-a, a]) = a^2 / 3 = 6.75; M-band white-noise gain = ComputeBandWhiteNoiseGains().mid (~0.1059) -> ~0.715.
+		const double analyticalVarM = (4.5 * 4.5 / 3.0) * ComputeBandWhiteNoiseGains().mid;
 		const double uPerpM = EstimateOrthogonalBiPredResidual(c11M, c22M, c12M, 0.0, 1.0);
-		Assert::IsTrue(uPerpM > 1.0, WMsg("Orthogonal bi-prediction U_perp must recover positive own variance, got %.4f", uPerpM).c_str());
+		Assert::IsTrue(uPerpM >= 0.5 * analyticalVarM && uPerpM <= 2.0 * analyticalVarM,
+			WMsg("Orthogonal bi-prediction U_perp=%.4f outside analytical Parseval range [0.5x, 2x] of %.4f",
+				uPerpM, analyticalVarM).c_str());
 		// Verify zero negative variance under extreme / non-finite / excess-grain inputs:
 		Assert::AreEqual(0.0, EstimateOrthogonalBiPredResidual(1.0, 1.0, -1.0, 0.0, 1.0), 1e-12);
 		Assert::AreEqual(0.0, EstimateOrthogonalBiPredResidual(2.0, 2.0, 0.5, 100.0, 1.0), 1e-12);
@@ -904,8 +1016,10 @@ public:
 		std::vector<double> active40Pct = { 0, 0, 0, 0, 0, 0, 4.0, 5.0, 6.0, 8.0 };
 		std::vector<double> medCopy = active40Pct;
 		const double medNegCtrl = RobustStats::Median(medCopy, RobustStats::MedianRule::MeanOfMiddle);
-		Assert::IsTrue(medNegCtrl <= 2.0 && ComputeActiveA2ePriorQ3(active40Pct) >= 5.0,
-			L"Q3 A2e prior must avoid median collapse on <50%-active frames");
+		// Exact MeanOfMiddle Q3 for n=10: indices floor(27/4)=6 (4.0) and ceil(27/4)=7 (5.0) -> 0.5*(4.0+5.0) = 4.5.
+		Assert::AreEqual(0.0, medNegCtrl, 1e-12, L"Negative control: median collapses to 0.0 on 40%-active frame");
+		Assert::AreEqual(4.5, ComputeActiveA2ePriorQ3(active40Pct), 1e-9,
+			L"Q3 A2e prior must return exact MeanOfMiddle Q3 = 4.5 on 40%-active frame");
 		std::vector<double> sparse1Of12(12, 0.0);
 		sparse1Of12[5] = 6.0;
 		Assert::AreEqual(6.0, ComputeActiveA2ePriorQ3(sparse1Of12), 1e-12, L"Sparse <25%-active frame must fall back to positive active mean");
@@ -1273,16 +1387,29 @@ public:
 			WMsg("Toggle control skipFineBandInBokeh=false must allow positive W_H=%.3f on same input",
 				meanWhOff / nCells).c_str());
 
-		const double debandGainDb = PlanePsnrDeltaDb(bokehMaster, bokehValley, resOn.outputY, 4, 4, w - 4, h - 4);
-		Assert::IsTrue(debandGainDb >= 1.5,
-			WMsg("L+M bands must repair smooth bokeh banding by >= +1.5 dB while W_H==0, got %+.3f dB", debandGainDb).c_str());
+		// #4: Score L+M deband gain directly on the L+M band reconstruction (H is intentionally untouched by W_H == 0,
+		// so scoring on full Y mixes in un-blended H-band chatter; Wiener ceiling for 2 clean refs is 10*log10(3)=4.77 dB).
+		const ActiveRect full = ActiveRect::Full(w, h);
+		const ThreeBandPlanes mstBands = DecomposeActiveBands(bokehMaster, full, nullptr);
+		const ThreeBandPlanes valBands = DecomposeActiveBands(bokehValley, full, nullptr);
+		const ThreeBandPlanes outOnBands = DecomposeActiveBands(resOn.outputY, full, nullptr);
+		TdV2Plane mstLm(w, h, 0.0), valLm(w, h, 0.0), outLm(w, h, 0.0);
+		for (size_t i = 0; i < mstLm.v.size(); ++i)
+		{
+			mstLm.v[i] = mstBands.L.v[i] + mstBands.M.v[i];
+			valLm.v[i] = valBands.L.v[i] + valBands.M.v[i];
+			outLm.v[i] = outOnBands.L.v[i] + outOnBands.M.v[i];
+		}
+		const double debandGainLmDb = PlanePsnrDeltaDb(mstLm, valLm, outLm, 4, 4, w - 4, h - 4);
+		Assert::IsTrue(debandGainLmDb >= 3.0,
+			WMsg("L+M bands must repair smooth bokeh banding by >= +3.0 dB on L+M band while W_H==0, got %+.3f dB", debandGainLmDb).c_str());
 
 		// Verify Stage A4-1 quantMidRmsBound: mild B-frame quantization softening (within 3-sigma M-band step RMS)
-		// must NOT trigger false rack-focus veto, whereas genuine optical rack-focus blur DOES trigger focusChange!
+		// must NOT trigger false rack-focus veto, whereas genuine optical rack-focus blur (sigma >= 3.5 > kSigmaBase = 2.5;
+		// 25 passes of [1,2,1]/4 binomial blur has sigma = sqrt(25 * 0.5) = 3.536 > 2.5) DOES trigger focusChange!
 		const TdV2Plane sharpScene = SampleRichMasterGrid(w, h, 0.0, 0.0);
 		const TdV2Plane mildQuantSoft = BoxBlur3x3(sharpScene, 1);
-		const TdV2Plane genuineRackBlur = BoxBlur3x3(sharpScene, 6);
-		const ActiveRect full = ActiveRect::Full(w, h);
+		const TdV2Plane genuineRackBlur = BoxBlur3x3(sharpScene, 25);
 		const ThreeBandPlanes sharpBands = DecomposeActiveBands(sharpScene, full, nullptr);
 		const ThreeBandPlanes quantSoftBands = DecomposeActiveBands(mildQuantSoft, full, nullptr);
 		const ThreeBandPlanes rackBlurBands = DecomposeActiveBands(genuineRackBlur, full, nullptr);
@@ -1301,7 +1428,75 @@ public:
 			if (focRack[i].focusChange) ++rackVetoes;
 		}
 		Assert::AreEqual(static_cast<size_t>(0), quantVetoes, L"quantMidRmsBound must prevent false rack-focus vetoes under quantization blur");
-		Assert::IsTrue(rackVetoes > 0u, L"Genuine optical rack-focus blur must still trigger focusChange veto");
+		Assert::IsTrue(rackVetoes > 0u, L"Genuine optical rack-focus blur (sigma > kSigmaBase) must trigger focusChange veto");
+
+		// PROD-9.2 (#10b): Standalone optical bokeh WITHOUT external p11FocusConfidence (p11FocusConfidence == nullptr,
+		// explicitDefocusedCells == nullptr, bokehMode == Untouched, skipFineBandInBokeh == true):
+		// Matched optically defocused background (both cur & refs blurred with sigma > kSigmaBase, cur quantized) MUST
+		// fire W_H == 0 while allowing W_M > 0 and W_L > 0, and rack-focus negative control (sharp refs vs blurred cur)
+		// MUST veto M and H!
+		{
+			TdV2Plane optScene(w, h, 0.0);
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x)
+					optScene.at(x, y) = 420.0 + ((x % 32 < 16) ? 140.0 : -140.0) + ((y % 32 < 16) ? 60.0 : -60.0);
+			const TdV2Plane optBokehMaster = BoxBlur3x3(optScene, 25); // sigma = 3.536 > kSigmaBase (2.5)
+			const TdV2Plane optBokehPrev = AddZeroMeanUniformNoise(optBokehMaster, 1.5, 6101u);
+			const TdV2Plane optBokehNext = AddZeroMeanUniformNoise(optBokehMaster, 1.5, 6102u);
+			TdV2Plane optBokehValley = optBokehMaster;
+			std::mt19937 rngOpt(6103u);
+			std::uniform_real_distribution<double> optNoise(-3.0, 3.0);
+			for (double& v : optBokehValley.v)
+				v = 12.0 * std::round(v / 12.0) + optNoise(rngOpt);
+
+			Config cfgStandalone = MakePreset(Preset::Reference, Mode::On);
+			cfgStandalone.pixelBoundKappa = 2.5;
+			cfgStandalone.bokehMode = BokehMode::Untouched;
+			cfgStandalone.skipFineBandInBokeh = true;
+
+			FrameProcessInput fStand;
+			fStand.seq = 1u;
+			fStand.receivedY = optBokehValley;
+			fStand.hasCleanSplit = true;
+			fStand.cleanY = optBokehValley;
+			fStand.hasStepPrior = true;
+			fStand.estimatedStepDelta = 12.0;
+			fStand.p11FocusConfidence = nullptr; // Explicitly standalone (no external P11)!
+			fStand.prevPeak.cleanPlane = &optBokehPrev;
+			fStand.prevPeak.motion = &stillMv;
+			fStand.nextPeak.cleanPlane = &optBokehNext;
+			fStand.nextPeak.motion = &stillMv;
+
+			TdV2ReferenceEngine engStand(cfgStandalone);
+			const FrameProcessResult rStand = engStand.ProcessFrame(fStand);
+
+			double maxWhStand = 0.0, sumWmStand = 0.0, sumWlStand = 0.0;
+			for (size_t c = 0; c < nCells; ++c)
+			{
+				for (int k = 0; k < 2; ++k)
+				{
+					maxWhStand = (std::max)(maxWhStand, rStand.lumaCellWeights[2][k][c]);
+					sumWmStand += rStand.lumaCellWeights[1][k][c];
+					sumWlStand += rStand.lumaCellWeights[0][k][c];
+				}
+			}
+			Assert::AreEqual(0.0, maxWhStand, 1e-12, L"Standalone optical bokeh (no P11) must force W_H == 0");
+			Assert::IsTrue(sumWlStand / nCells > 0.25 && sumWmStand / nCells > 0.10,
+				WMsg("Standalone optical bokeh must keep L and M active: sumWL=%.3f sumWM=%.3f",
+					sumWlStand / nCells, sumWmStand / nCells).c_str());
+
+			// Negative control: rack-focus (sharp refs vs blurred cur) MUST veto M and H!
+			const TdV2Plane sharpRefA = AddZeroMeanUniformNoise(optScene, 1.5, 6104u);
+			const TdV2Plane sharpRefB = AddZeroMeanUniformNoise(optScene, 1.5, 6105u);
+			FrameProcessInput fRack = fStand;
+			fRack.prevPeak.cleanPlane = &sharpRefA;
+			fRack.nextPeak.cleanPlane = &sharpRefB;
+			fRack.estimatedStepDelta = 2.0;
+			TdV2ReferenceEngine engRack(cfgStandalone);
+			const FrameProcessResult rRack = engRack.ProcessFrame(fRack);
+			Assert::IsTrue(rRack.focusVetoCells > 0u,
+				L"Negative control: rack-focus (sharp ref vs blurred cur) must engage focusVetoCells > 0");
+		}
 	}
 
 	// =========================================================================
@@ -1396,10 +1591,20 @@ public:
 		for (size_t i = 0; i < naiveGrainWipe.v.size(); ++i)
 			naiveGrainWipe.v[i] = (recGrainy.v[i] + prevRaw.v[i] + nextRaw.v[i]) / 3.0;
 
+		// #5: Measure grain retention on the isolated grain residual (out - master) vs (rec - master) in fine band H!
+		// Theoretical RMS ratio of averaging 3 independent grain realizations is 1/sqrt(3) = 0.577 (< 0.65),
+		// whereas TD v2 preserves own film grain >= 0.98.
+		TdV2Plane recResid(w, h, 0.0), outResid(w, h, 0.0), naiveResid(w, h, 0.0);
+		for (size_t i = 0; i < recResid.v.size(); ++i)
+		{
+			recResid.v[i] = recGrainy.v[i] - master.v[i];
+			outResid.v[i] = resGrain.outputY.v[i] - master.v[i];
+			naiveResid.v[i] = naiveGrainWipe.v[i] - master.v[i];
+		}
 		const ActiveRect full = ActiveRect::Full(w, h);
-		const TdV2Plane hRec = DecomposeActiveBands(recGrainy, full, nullptr).H;
-		const TdV2Plane hOut = DecomposeActiveBands(resGrain.outputY, full, nullptr).H;
-		const TdV2Plane hNaive = DecomposeActiveBands(naiveGrainWipe, full, nullptr).H;
+		const TdV2Plane hRec = DecomposeActiveBands(recResid, full, nullptr).H;
+		const TdV2Plane hOut = DecomposeActiveBands(outResid, full, nullptr).H;
+		const TdV2Plane hNaive = DecomposeActiveBands(naiveResid, full, nullptr).H;
 
 		double varRecH = 0.0, varOutH = 0.0, varNaiveH = 0.0;
 		for (size_t i = 0; i < hRec.v.size(); ++i)
@@ -1410,10 +1615,10 @@ public:
 		}
 		const double rmsRetPass4 = std::sqrt(varOutH / varRecH);
 		const double rmsRetNaive = std::sqrt(varNaiveH / varRecH);
-		Assert::IsTrue(rmsRetNaive < 0.72,
-			WMsg("Negative control sanity failed: naive grainy blend should wipe HF RMS to %.3f", rmsRetNaive).c_str());
+		Assert::IsTrue(rmsRetNaive < 0.65,
+			WMsg("Negative control sanity failed: naive 3-frame average must wipe grain residual to ~1/sqrt(3)=0.577 (<0.65), got %.3f", rmsRetNaive).c_str());
 		Assert::IsTrue(rmsRetPass4 >= 0.98,
-			WMsg("Pass 4 must preserve genuine film grain fine RMS >= 0.98, got %.4f", rmsRetPass4).c_str());
+			WMsg("Pass 4 must preserve isolated grain residual fine RMS >= 0.98, got %.4f", rmsRetPass4).c_str());
 	}
 
 	// =========================================================================
@@ -1432,7 +1637,8 @@ public:
 		const Homography3x3 camH = Homography3x3::FromRowMajor9(hMat, true);
 
 		// Reference peak is the crisp canonical scene; current master is warped from refPeak via exact camH on
-		// Camera cells AND via pure translation (+2.0, -1.0) on foreground Object cell (cx=2, cy=1)!
+		// Camera cells AND via pure translation (+1.0, -0.5) (speed = 1.118 < kFastObjectCutoffPx = 2.0) on
+		// foreground Object cell (cx=2, cy=1) so the object is genuinely blendable!
 		const TdV2Plane refScene = SampleRichMasterGrid(w, h, 0.0, 0.0);
 		TdV2Plane curMaster(w, h, 0.0);
 		CellMotionField mf = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Camera);
@@ -1444,8 +1650,8 @@ public:
 				if (cx == 2 && cy == 1)
 				{
 					mf.cls[ci] = RegionMotionClass::Object;
-					mf.vx[ci] = 2.0;
-					mf.vy[ci] = -1.0;
+					mf.vx[ci] = 1.0;
+					mf.vy[ci] = -0.5;
 				}
 				else
 				{
@@ -1470,7 +1676,7 @@ public:
 				const int cx = x / cellPx;
 				if (cx == 2 && cy == 1)
 				{
-					curMaster.at(x, y) = EvalRichMaster(static_cast<double>(x) + 2.0, static_cast<double>(y) - 1.0, w);
+					curMaster.at(x, y) = EvalRichMaster(static_cast<double>(x) + 1.0, static_cast<double>(y) - 0.5, w);
 				}
 				else
 				{
@@ -1485,8 +1691,11 @@ public:
 		const TdV2Plane nextPeak = AddZeroMeanUniformNoise(refScene, 1.0, 8002u);
 		const TdV2Plane curValley = AddZeroMeanUniformNoise(BoxBlur3x3(curMaster, 1), 12.0, 8003u);
 
-		Config cfg = MakePreset(Preset::Reference, Mode::On);
-		cfg.pixelBoundKappa = 2.5;
+		// Subtest (A): Affine zoom + rotation vs block-constant translation (enableSmoothWarpVectors = false):
+		// Piecewise-constant block MV leaves O(cellPx * theta) displacement error at corners, whereas exact camH has 0.
+		Config cfgBlock = MakePreset(Preset::Reference, Mode::On);
+		cfgBlock.pixelBoundKappa = 2.5;
+		cfgBlock.enableSmoothWarpVectors = false;
 
 		FrameProcessInput fHomog;
 		fHomog.seq = 1u;
@@ -1502,34 +1711,102 @@ public:
 		fHomog.nextPeak.motion = &mf;
 		fHomog.nextPeak.SetCameraHomography(hMat, true);
 
-		// Same-input negative control: flat cell-center translation only (hasCameraHomography = false)
+		// Same-input negative control: block-constant cell-center translation (hasCameraHomography = false)
 		FrameProcessInput fFlatNegCtrl = fHomog;
 		fFlatNegCtrl.prevPeak.cameraHomography.valid = false;
 		fFlatNegCtrl.prevPeak.hasCameraHomography = false;
 		fFlatNegCtrl.nextPeak.cameraHomography.valid = false;
 		fFlatNegCtrl.nextPeak.hasCameraHomography = false;
 
-		TdV2ReferenceEngine engH(cfg), engFlat(cfg);
+		TdV2ReferenceEngine engH(cfgBlock), engFlat(cfgBlock);
 		const FrameProcessResult resH = engH.ProcessFrame(fHomog);
 		const FrameProcessResult resFlat = engFlat.ProcessFrame(fFlatNegCtrl);
 
-		// Evaluate corner-cell (top-left + bottom-right interior) RMSE vs curMaster:
 		const double cornerMseHomog = 0.5 * (
 			PlaneMseRegion(curMaster, resH.outputY, 4, 4, 24, 20) +
 			PlaneMseRegion(curMaster, resH.outputY, w - 24, h - 20, w - 4, h - 4));
 		const double cornerMseFlat = 0.5 * (
 			PlaneMseRegion(curMaster, resFlat.outputY, 4, 4, 24, 20) +
 			PlaneMseRegion(curMaster, resFlat.outputY, w - 24, h - 20, w - 4, h - 4));
-		Assert::IsTrue(std::sqrt(cornerMseHomog) < 0.72 * std::sqrt(cornerMseFlat),
-			WMsg("3x3 Camera Homography must cut corner RMSE vs flat translation: rmseHomog=%.3f rmseFlat=%.3f",
-				std::sqrt(cornerMseHomog), std::sqrt(cornerMseFlat)).c_str());
+		Assert::IsTrue(cornerMseHomog < 0.50 * cornerMseFlat,
+			WMsg("3x3 Camera Homography must cut affine corner MSE below 0.50x block-constant control: mseHomog=%.3f mseFlat=%.3f",
+				cornerMseHomog, cornerMseFlat).c_str());
 
 		// Verify Object cell (cx=2, cy=1 -> x in [34, 46), y in [18, 30)) was NOT overridden by Camera homography:
 		const double objMseHomog = PlaneMseRegion(curMaster, resH.outputY, 34, 18, 46, 30);
 		const double objMseRec = PlaneMseRegion(curMaster, curValley, 34, 18, 46, 30);
-		Assert::IsTrue(objMseHomog < objMseRec, L"Foreground Object cell must still recover using its own object MV");
+		Assert::IsTrue(objMseHomog < objMseRec,
+			WMsg("Foreground Object cell (speed 1.12 < 2.0) must recover using its own MV: objMse=%.3f vs rec=%.3f",
+				objMseHomog, objMseRec).c_str());
+
+		// Subtest (B): Genuine projective perspective tilt (h6 = 1.5e-4, h7 = -1.0e-4) vs bilinear MV interpolation
+		// (enableSmoothWarpVectors = true): bilinear interpolation is exact for affine maps but incurs O(h6 * L^2)
+		// projective curvature error on perspective tilt!
+		{
+			const double hProj[9] = {
+				1.005, -0.008, 0.25,
+				0.008,  1.005, -0.20,
+				1.5e-4, -1.0e-4, 1.0
+			};
+			const Homography3x3 projH = Homography3x3::FromRowMajor9(hProj, true);
+			TdV2Plane projMaster(w, h, 0.0);
+			for (int y = 0; y < h; ++y)
+			{
+				for (int x = 0; x < w; ++x)
+				{
+					double sx = 0.0, sy = 0.0;
+					projH.Project(static_cast<double>(x), static_cast<double>(y), sx, sy);
+					projMaster.at(x, y) = EvalRichMaster(sx, sy, w);
+				}
+			}
+			CellMotionField mfProj = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Camera);
+			for (int cy = 0; cy < ch; ++cy)
+			{
+				for (int cx = 0; cx < cw; ++cx)
+				{
+					const size_t ci = static_cast<size_t>(cy * cw + cx);
+					const double ccx = (static_cast<double>(cx) + 0.5) * cellPx - 0.5;
+					const double ccy = (static_cast<double>(cy) + 0.5) * cellPx - 0.5;
+					double sx = ccx, sy = ccy;
+					projH.Project(ccx, ccy, sx, sy);
+					mfProj.vx[ci] = sx - ccx;
+					mfProj.vy[ci] = sy - ccy;
+					mfProj.camVx[ci] = mfProj.vx[ci];
+					mfProj.camVy[ci] = mfProj.vy[ci];
+				}
+			}
+			const TdV2Plane projValley = AddZeroMeanUniformNoise(BoxBlur3x3(projMaster, 1), 12.0, 8013u);
+			Config cfgSmooth = MakePreset(Preset::Reference, Mode::On);
+			cfgSmooth.pixelBoundKappa = 2.5;
+			cfgSmooth.enableSmoothWarpVectors = true;
+
+			FrameProcessInput fProjH = fHomog;
+			fProjH.receivedY = projValley;
+			fProjH.cleanY = projValley;
+			fProjH.prevPeak.motion = &mfProj;
+			fProjH.prevPeak.SetCameraHomography(hProj, true);
+			fProjH.nextPeak.motion = &mfProj;
+			fProjH.nextPeak.SetCameraHomography(hProj, true);
+
+			FrameProcessInput fProjBilin = fProjH;
+			fProjBilin.prevPeak.cameraHomography.valid = false;
+			fProjBilin.prevPeak.hasCameraHomography = false;
+			fProjBilin.nextPeak.cameraHomography.valid = false;
+			fProjBilin.nextPeak.hasCameraHomography = false;
+
+			TdV2ReferenceEngine engProjH(cfgSmooth), engProjBilin(cfgSmooth);
+			const FrameProcessResult resProjH = engProjH.ProcessFrame(fProjH);
+			const FrameProcessResult resProjBilin = engProjBilin.ProcessFrame(fProjBilin);
+
+			const double projMseH = PlaneMseRegion(projMaster, resProjH.outputY, 4, 4, w - 4, h - 4);
+			const double projMseBilin = PlaneMseRegion(projMaster, resProjBilin.outputY, 4, 4, w - 4, h - 4);
+			Assert::IsTrue(projMseH <= 0.85 * projMseBilin,
+				WMsg("Projective homography (h6,h7 != 0) must beat smooth bilinear MV interpolation: mseH=%.3f mseBilin=%.3f",
+					projMseH, projMseBilin).c_str());
+		}
 
 		// Singular denominator (|w| <= 1e-6) & NaN homography (with hasCameraHomography = true!) must fail closed visibly:
+		Config cfg = cfgBlock;
 		double nanH[9] = { std::numeric_limits<double>::quiet_NaN(), 0, 0, 0, 1, 0, 0, 0, 1 };
 		FrameProcessInput fNanH = fHomog;
 		fNanH.prevPeak.cameraHomography = Homography3x3::FromRowMajor9(nanH, true);

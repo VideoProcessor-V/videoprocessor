@@ -83,22 +83,59 @@ namespace Tests
 			{
 				size_t count = 0;
 				const ShortcutEntry* ledger = ShortcutLedger(count);
-				Assert::IsTrue(ledger != nullptr && count >= 4, L"Shortcut ledger must enumerate SC-01..SC-04");
+				Assert::IsTrue(ledger != nullptr && count == 15u, L"Shortcut ledger must enumerate exact SC-01..SC-15 (15 entries)");
+
+				const Config ref  = MakePreset(Preset::Reference);
+				const Config rt   = MakePreset(Preset::RealTime);
+				const Config rt4k = MakeRealTime4k60Preset();
+				Assert::IsTrue(ref.mode == Mode::Off && rt.mode == Mode::Off && rt4k.mode == Mode::Off,
+					L"All presets must keep default Mode::Off");
+
+				// Exact 1-to-1 field-by-field correspondence between ShortcutLedger and actual Config presets:
+				auto isActiveInConfig = [](const std::string& id, const Config& c) -> bool
+				{
+					if (id == "SC-01") return c.momentPoolRadiusCells == 0;
+					if (id == "SC-02") return !c.enableLongAnchor;
+					if (id == "SC-03") return c.cellProjIterations == 1;
+					if (id == "SC-04") return c.enableEdgeAwareWeightUpsample;
+					if (id == "SC-05") return HalfResLowBandSplitActive(c);
+					if (id == "SC-06") return ShouldUseNorm16Bands(c);
+					if (id == "SC-07") return c.enableHalfResChromaL;
+					if (id == "SC-08") return c.enableCheckerboardCellStats;
+					if (id == "SC-09") return c.enableBilinearHardwareWarp;
+					if (id == "SC-10") return c.enableRoleAdaptiveK;
+					if (id == "SC-11") return c.realTimeLmOnly;
+					if (id == "SC-12") return c.enableLeanChromaLumaReuse;
+					if (id == "SC-13") return c.enablePhaseATileEarlyOut;
+					if (id == "SC-14") return c.enableBandRingCache;
+					if (id == "SC-15") return c.enableActiveCornerHuberRenorm;
+					Assert::Fail(L"Unrecognized ShortcutLedger entry ID");
+					return false;
+				};
+
+				std::set<std::string> seenIds, seenFields;
+				size_t rtActiveCount = 0, rt4kActiveCount = 0;
 				for (size_t i = 0; i < count; ++i)
 				{
-					Assert::IsFalse(ledger[i].activeInReference, L"Reference preset must not activate RT shortcuts");
-					Assert::IsTrue(ledger[i].activeInRealTime, L"RealTime preset must name every active shortcut");
-				}
+					const ShortcutEntry& e = ledger[i];
+					Assert::IsTrue(e.id != nullptr && e.id[0] != '\0');
+					Assert::IsTrue(e.configField != nullptr && e.configField[0] != '\0');
+					Assert::IsTrue(e.description != nullptr && e.description[0] != '\0');
+					Assert::IsTrue(seenIds.insert(e.id).second, L"Duplicate ShortcutEntry id");
+					Assert::IsTrue(seenFields.insert(e.configField).second, L"Duplicate ShortcutEntry configField");
 
-				const Config ref = MakePreset(Preset::Reference);
-				const Config rt = MakePreset(Preset::RealTime);
-				Assert::IsTrue(ref.mode == Mode::Off && rt.mode == Mode::Off, L"Presets keep default Mode::Off");
-				Assert::AreEqual(1, ref.momentPoolRadiusCells);
-				Assert::AreEqual(0, rt.momentPoolRadiusCells);
-				Assert::IsTrue(ref.enableLongAnchor);
-				Assert::IsFalse(rt.enableLongAnchor);
-				Assert::AreEqual(2, ref.cellProjIterations);
-				Assert::AreEqual(1, rt.cellProjIterations);
+					Assert::AreEqual(e.activeInReference, isActiveInConfig(e.id, ref),
+						L"ShortcutLedger activeInReference drifted from MakePreset(Reference)");
+					Assert::AreEqual(e.activeInRealTime, isActiveInConfig(e.id, rt),
+						L"ShortcutLedger activeInRealTime drifted from MakePreset(RealTime)");
+					Assert::AreEqual(e.activeInRealTime4k60, isActiveInConfig(e.id, rt4k),
+						L"ShortcutLedger activeInRealTime4k60 drifted from MakeRealTime4k60Preset");
+					Assert::IsFalse(e.activeInReference, L"Reference preset must not activate RT shortcuts");
+					if (e.activeInRealTime) ++rtActiveCount;
+					if (e.activeInRealTime4k60) ++rt4kActiveCount;
+				}
+				Assert::AreEqual(static_cast<size_t>(4u), rtActiveCount, L"MakePreset(RealTime) must activate exactly SC-01,02,03,05");
+				Assert::AreEqual(static_cast<size_t>(12u), rt4kActiveCount, L"MakeRealTime4k60Preset must activate 12 shortcuts (3 opt-in remain false)");
 			}
 
 			TEST_METHOD(StandInRegistryIsNeverSilentAndTracksEveryHitAndToken)
@@ -502,6 +539,104 @@ namespace Tests
 				Assert::IsTrue(gDec.violated);
 				Assert::AreEqual(1.0, gDec.addBackFraction, 1e-12);
 				Assert::IsTrue(reg.IsActive(StandInKind::NonFiniteClosure), L"Non-finite guard input must register visibly");
+			}
+
+			TEST_METHOD(FlickerBandEnergyAndVetoSeamMetricsMatchPhysicsAndFailClosed)
+			{
+				const double qnan = std::numeric_limits<double>::quiet_NaN();
+				// (1) ComputeFlickerBandEnergy & ComputeFlickerBandEnergyOfPlanes:
+				//     Exact Parseval energy for pure 2.0 Hz cosine (A=4.0, T=48, fps=24 -> k=4 in [0.5,4.0] Hz):
+				//     E = (A * T / 2)^2 / T^2 = A^2 / 4 = 4.0 exact!
+				{
+					constexpr size_t T = 48;
+					constexpr double fps = 24.0;
+					constexpr double A = 4.0;
+					std::vector<double> seriesInBand(T, 0.0);
+					std::vector<double> seriesDc(T, 7.5);
+					std::vector<double> seriesOutBand(T, 0.0);
+					for (size_t t = 0; t < T; ++t)
+					{
+						seriesInBand[t] = A * std::cos(2.0 * kMetricPi * 4.0 * static_cast<double>(t) / static_cast<double>(T));
+						seriesOutBand[t] = A * std::cos(2.0 * kMetricPi * 12.0 * static_cast<double>(t) / static_cast<double>(T)); // 6.0 Hz > 4.0 Hz
+					}
+					const FlickerBandReport rIn = ComputeFlickerBandEnergy(seriesInBand.data(), T, 1u, fps);
+					Assert::IsTrue(rIn.valid && rIn.binCount == 8u && rIn.nonFiniteCount == 0u);
+					Assert::AreEqual(A * A * 0.25, rIn.energy, 1e-12, L"2.0 Hz cosine Parseval energy must equal A^2 / 4");
+
+					const FlickerBandReport rDc = ComputeFlickerBandEnergy(seriesDc.data(), T, 1u, fps);
+					Assert::IsTrue(rDc.valid);
+					Assert::AreEqual(0.0, rDc.energy, 1e-12, L"DC constant must have 0 energy in 0.5-4.0 Hz band");
+
+					const FlickerBandReport rOut = ComputeFlickerBandEnergy(seriesOutBand.data(), T, 1u, fps);
+					Assert::IsTrue(rOut.valid);
+					Assert::AreEqual(0.0, rOut.energy, 1e-12, L"Out-of-band 6.0 Hz cosine must have 0 energy in 0.5-4.0 Hz band");
+
+					// Plane wrapper matches exact analytical energy and fails closed on NaN:
+					const int w = 32, h = 16;
+					std::vector<std::vector<double>> planes(T, std::vector<double>(static_cast<size_t>(w * h), 0.0));
+					std::vector<std::vector<double>> refs(T, std::vector<double>(static_cast<size_t>(w * h), 100.0));
+					std::vector<const double*> pPtrs(T), rPtrs(T);
+					for (size_t t = 0; t < T; ++t)
+					{
+						for (double& v : planes[t]) v = 100.0 + seriesInBand[t];
+						pPtrs[t] = planes[t].data();
+						rPtrs[t] = refs[t].data();
+					}
+					const FlickerBandReport rPl = ComputeFlickerBandEnergyOfPlanes(pPtrs.data(), rPtrs.data(), T, w, h, 16, fps);
+					Assert::IsTrue(rPl.valid && rPl.cellCount == 2u);
+					Assert::AreEqual(A * A * 0.25, rPl.energy, 1e-12);
+
+					planes[5][3] = qnan;
+					const FlickerBandReport rBad = ComputeFlickerBandEnergyOfPlanes(pPtrs.data(), rPtrs.data(), T, w, h, 16, fps);
+					Assert::IsFalse(rBad.valid, L"NaN pixel must fail ComputeFlickerBandEnergyOfPlanes closed");
+					Assert::IsTrue(rBad.nonFiniteCount >= 1u);
+				}
+
+				// (2) EvaluateVetoSeams: hard step == 1.0, C0 linear ramp == 0.5, flat == 0.0,
+				//     no veto edge -> measured==false, 1-px partial edge cell smooth ramp -> measured==false, NaN -> valid==false!
+				{
+					const int w = 32, h = 16;
+					const double wStep[2] = { 0.0, 1.0 }; // cell 0 vetoed, cell 1 active
+					std::vector<double> dHard(static_cast<size_t>(w * h), 0.0);
+					std::vector<double> dRamp(static_cast<size_t>(w * h), 0.0);
+					std::vector<double> dFlat(static_cast<size_t>(w * h), 0.0);
+					for (int y = 0; y < h; ++y)
+					{
+						for (int x = 16; x < w; ++x)
+						{
+							dHard[static_cast<size_t>(y) * w + x] = 10.0;
+							dRamp[static_cast<size_t>(y) * w + x] = static_cast<double>(x - 15); // step=1 at seam and interior
+						}
+					}
+					const VetoSeamReport rHard = EvaluateVetoSeams(dHard.data(), w, h, wStep, 16);
+					Assert::IsTrue(rHard.valid && rHard.measured);
+					Assert::AreEqual(1.0, rHard.seamIndex, 1e-12, L"Hard cell-edge step must report seamIndex == 1.0");
+
+					const VetoSeamReport rRamp = EvaluateVetoSeams(dRamp.data(), w, h, wStep, 16);
+					Assert::IsTrue(rRamp.valid && rRamp.measured);
+					Assert::AreEqual(0.5, rRamp.seamIndex, 1e-12, L"Uniform C0 linear ramp must report seamIndex == 0.5");
+
+					const VetoSeamReport rFlat = EvaluateVetoSeams(dFlat.data(), w, h, wStep, 16);
+					Assert::IsTrue(rFlat.valid && rFlat.measured);
+					Assert::AreEqual(0.0, rFlat.seamIndex, 1e-12, L"Flat zero delta must report seamIndex == 0.0");
+
+					const double wAllActive[2] = { 1.0, 1.0 };
+					const VetoSeamReport rNone = EvaluateVetoSeams(dHard.data(), w, h, wAllActive, 16);
+					Assert::IsTrue(rNone.valid && !rNone.measured, L"No vetoed cells must report measured == false");
+
+					// 1-px partial edge cell (w = 17, cellPx = 16 -> cx=0 vetoed, cx=1 has 1 px width -> nIntH == 0):
+					std::vector<double> dPartial(static_cast<size_t>(17 * h), 0.0);
+					for (int y = 0; y < h; ++y) dPartial[static_cast<size_t>(y) * 17 + 16] = 1.0;
+					const VetoSeamReport rPartial = EvaluateVetoSeams(dPartial.data(), 17, h, wStep, 16);
+					Assert::IsTrue(rPartial.valid && !rPartial.measured,
+						L"1-px partial edge cell without interior H pairs must report measured == false (not false seamIndex=1.0)");
+
+					// Non-finite fail-closed:
+					dHard[0] = qnan;
+					const VetoSeamReport rNan = EvaluateVetoSeams(dHard.data(), w, h, wStep, 16);
+					Assert::IsFalse(rNan.valid);
+					Assert::AreEqual(static_cast<size_t>(1u), rNan.nonFiniteCount);
+				}
 			}
 		};
 	}

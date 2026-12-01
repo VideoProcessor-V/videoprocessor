@@ -9,7 +9,7 @@
 //   3. ScratchArenaShortageAndAbsentInputsFailVisiblyWithoutSilentFallback
 //   4. ZeroNanInfPropagationOnGpuShadersAcrossRefMotionAndGrainInputs
 //   5. OffAndShadowModesByteIdenticalAndOffIssuesZeroGpuDispatches
-//   6. M1ReAuditCleanupDeliveredRefNanMalformedSplatAndRgbGuards
+//   6. (Moved pure-CPU M1ReAuditCleanupDeliveredRefNanMalformedSplatAndRgbGuards to TdV2ChromaTests.cpp)
 //   7. RealTimeCompactBandPathPreservesBtbWtwGrainFocusAndCutsVram
 //   8. ProcessFrameGpuZeroCopyAndCachedChromaReuseMatchCpuWrapper
 //   9. GpuSubtleFaceMicroMotionMatchesCpuWithoutWaxSmearing
@@ -40,6 +40,7 @@
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Chroma.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Gpu.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2GpuLateCarry.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Metrics.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Shaders.h>
@@ -173,85 +174,7 @@ namespace TdV2GpuWarpNs
 		return std::nearbyint(v / step) * step;
 	}
 
-	// Exact SC-05 half-res L-band operator (2x2 area downsample -> HalfSigma(kSigmaBase) separable Gaussian -> bilinear upsample,
-	// mirroring kPass1HalfH/kPass1HalfV/td_sample_half_ld3 in TdV2Shaders.h) to derive SC-05 transfer error bounds from physics.
-	static TdV2Plane ComputeSc05HalfResLBand(const TdV2Plane& src, const ActiveRect& active)
-	{
-		const int w = src.w;
-		const int h = src.h;
-		TdV2Plane out(w, h, 0.0);
-		const ActiveRect ar = active.ClampedTo(w, h);
-		if (ar.Empty())
-			return out;
-		const int wHalf = (w + 1) / 2;
-		const int hHalf = (h + 1) / 2;
-		const int hax0 = (std::max)(0, (std::min)(wHalf, ar.x0 / 2));
-		const int hay0 = (std::max)(0, (std::min)(hHalf, ar.y0 / 2));
-		const int hax1 = (std::max)(hax0, (std::min)(wHalf, (ar.x1 + 1) / 2));
-		const int hay1 = (std::max)(hay0, (std::min)(hHalf, (ar.y1 + 1) / 2));
-		if (hax1 <= hax0 || hay1 <= hay0)
-			return out;
-
-		auto clampInt = [](int v, int lo, int hi) { return (std::max)(lo, (std::min)(hi, v)); };
-		TdV2Plane halfIn(wHalf, hHalf, 0.0);
-		for (int hy = hay0; hy < hay1; ++hy)
-		{
-			const int sy0 = clampInt(2 * hy,     ar.y0, ar.y1 - 1);
-			const int sy1 = clampInt(2 * hy + 1, ar.y0, ar.y1 - 1);
-			for (int hx = hax0; hx < hax1; ++hx)
-			{
-				const int sx0 = clampInt(2 * hx,     ar.x0, ar.x1 - 1);
-				const int sx1 = clampInt(2 * hx + 1, ar.x0, ar.x1 - 1);
-				halfIn.at(hx, hy) = 0.25 * (src.at(sx0, sy0) + src.at(sx1, sy0) + src.at(sx0, sy1) + src.at(sx1, sy1));
-			}
-		}
-
-		const double hsBase = VpUnit::BandFromBase::HalfSigma(VpUnit::BandFromBase::kSigmaBase);
-		const auto taps = VpUnit::BandFromBase::Taps<double>(hsBase, 3.0, true, 0.0);
-		const int rad = static_cast<int>(taps.size() / 2);
-
-		TdV2Plane halfTmp(wHalf, hHalf, 0.0);
-		for (int hy = hay0; hy < hay1; ++hy)
-		{
-			for (int hx = hax0; hx < hax1; ++hx)
-			{
-				double acc = 0.0;
-				for (int k = -rad; k <= rad; ++k)
-					acc += taps[static_cast<size_t>(k + rad)] * halfIn.at(clampInt(hx + k, hax0, hax1 - 1), hy);
-				halfTmp.at(hx, hy) = acc;
-			}
-		}
-		TdV2Plane halfL(wHalf, hHalf, 0.0);
-		for (int hy = hay0; hy < hay1; ++hy)
-		{
-			for (int hx = hax0; hx < hax1; ++hx)
-			{
-				double acc = 0.0;
-				for (int k = -rad; k <= rad; ++k)
-					acc += taps[static_cast<size_t>(k + rad)] * halfTmp.at(hx, clampInt(hy + k, hay0, hay1 - 1));
-				halfL.at(hx, hy) = acc;
-			}
-		}
-
-		for (int y = ar.y0; y < ar.y1; ++y)
-		{
-			const double uy = (std::max)(static_cast<double>(hay0), (std::min)(static_cast<double>(hay1 - 1), (static_cast<double>(y) + 0.5) * 0.5 - 0.5));
-			const int iy0 = clampInt(static_cast<int>(std::floor(uy)), hay0, hay1 - 1);
-			const int iy1 = clampInt(iy0 + 1, hay0, hay1 - 1);
-			const double fy = uy - static_cast<double>(iy0);
-			for (int x = ar.x0; x < ar.x1; ++x)
-			{
-				const double ux = (std::max)(static_cast<double>(hax0), (std::min)(static_cast<double>(hax1 - 1), (static_cast<double>(x) + 0.5) * 0.5 - 0.5));
-				const int ix0 = clampInt(static_cast<int>(std::floor(ux)), hax0, hax1 - 1);
-				const int ix1 = clampInt(ix0 + 1, hax0, hax1 - 1);
-				const double fx = ux - static_cast<double>(ix0);
-				const double v00 = halfL.at(ix0, iy0), v10 = halfL.at(ix1, iy0);
-				const double v01 = halfL.at(ix0, iy1), v11 = halfL.at(ix1, iy1);
-				out.at(x, y) = (v00 + (v10 - v00) * fx) * (1.0 - fy) + (v01 + (v11 - v01) * fx) * fy;
-			}
-		}
-		return out;
-	}
+	// Production `TdV2::HalfResLowBandSplit` (TdV2ReferenceEngine.h) is invoked directly for SC-05 physics checks.
 
 	// ---- Synthetic Physics Scene Generators (10-bit code domain) ----
 	static double SyntheticSceneSample(double x, double y)
@@ -2451,368 +2374,6 @@ imageStore(dst_bad, p, vec4(y, 0.0, 0.0, 0.0));
 		}
 
 		// =========================================================================
-		// 6. M1 Re-Audit Cleanup Verification in TdV2Chroma.h:
-		//    (a) Delivered-grid peak ref with NaN on 4:2:0-coded delivered as 4:2:2 / RGB
-		//    (b) Malformed splatMotion in AccumulateAnchorFrame leaves canvas unmutated
-		//    (c) ApplySignedChromaDeltaToRgb guards (kg<=0, NaN delta, NaN kr/kb, +Inf overflow)
-		// =========================================================================
-		BEGIN_TEST_METHOD_ATTRIBUTE(M1ReAuditCleanupDeliveredRefNanMalformedSplatAndRgbGuards)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(M1ReAuditCleanupDeliveredRefNanMalformedSplatAndRgbGuards)
-		{
-			const double kNaN  = std::numeric_limits<double>::quiet_NaN();
-			const double kPInf = std::numeric_limits<double>::infinity();
-
-			// =====================================================================
-			// Part A: Delivered-grid peak ref with NaN on 4:2:0-coded delivered as 4:2:2 & RGB 4:4:4
-			// =====================================================================
-			{
-				const int lumaW = 64;
-				const int lumaH = 64;
-				const ActiveRect active = ActiveRect::Full(lumaW, lumaH);
-				const double trueCbVal = 660.0;
-				const double trueCrVal = 370.0;
-
-				// 1. Direct ReduceToCodedGrid proof on delivered 4:2:2 (32 x 64) with NaN at (10, 20):
-				TdV2Plane delivRefCb422(32, 64, trueCbVal);
-				TdV2Plane delivRefCr422(32, 64, trueCrVal);
-				delivRefCb422.at(10, 20) = kNaN;
-				delivRefCr422.at(10, 20) = kPInf;
-
-				StandInRegistry redSi;
-				const TdV2Plane codedRefCb = ReduceToCodedGrid(
-					delivRefCb422, lumaW, lumaH, DeliveredChromaFormat::Yuv422, ChromaSubsampling::Yuv420,
-					SitingSpec::Left(), active, &redSi);
-				Assert::IsTrue(redSi.IsActive(StandInKind::NonFiniteClosure),
-					L"ReduceToCodedGrid must engage NonFiniteClosure on delivered NaN");
-				// Coded sample (10, 10) sits at luma y = 20.5, whose bicubic footprint includes delivered y=20!
-				Assert::IsFalse(std::isfinite(codedRefCb.at(10, 10)),
-					L"ReduceToCodedGrid must preserve NaN at affected coded sample (NOT substitute 0.0!)");
-
-				// NEGATIVE CONTROL (ReduceToCodedGrid 0.0-substitution bug):
-				// Substituting 0.0 for NaN injects a massive > 100-code (-660 code!) spike!
-				const double naiveZeroSubstErr = std::fabs(0.0 - trueCbVal);
-				Assert::IsTrue(naiveZeroSubstErr > 100.0,
-					FormatMsg("Negative control: 0.0-substitution error=%.1f <= 100.0", naiveZeroSubstErr).c_str());
-
-				// 2. End-to-end TdV2ChromaEngine on 4:2:0-coded delivered as 4:2:2 with delivered-grid NaN peak ref:
-				Config cfg = MakePreset(Preset::Reference, Mode::On);
-				cfg.estimator = VarianceEstimator::A2_RoundingCells;
-
-				TdV2Plane curCb422(32, 64, trueCbVal);
-				TdV2Plane curCr422(32, 64, trueCrVal);
-				std::mt19937 rng(9123u);
-				std::normal_distribution<double> nd(0.0, 6.0);
-				for (size_t i = 0; i < curCb422.v.size(); ++i)
-				{
-					curCb422.v[i] += nd(rng);
-					curCr422.v[i] += nd(rng);
-				}
-
-				// Inject a 2x4 NaN block in delivered 4:2:2 prevPeakCb so a 0.0-substitution bug would create a huge spike.
-				TdV2Plane peakNanCb422(32, 64, trueCbVal);
-				TdV2Plane peakNanCr422(32, 64, trueCrVal);
-				TdV2Plane peakZeroSubstCb422(32, 64, trueCbVal);
-				TdV2Plane peakZeroSubstCr422(32, 64, trueCrVal);
-				for (int y = 20; y < 24; ++y)
-				{
-					for (int x = 10; x < 12; ++x)
-					{
-						peakNanCb422.at(x, y) = kNaN;
-						peakZeroSubstCb422.at(x, y) = 0.0;
-					}
-				}
-
-				const CellMotionField stillMf = CellMotionField::Uniform(4, 4, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
-
-				ChromaProcessInput cIn422;
-				cIn422.deliveredFormat = DeliveredChromaFormat::Yuv422;
-				cIn422.codedSubsampling = ChromaSubsampling::Yuv420;
-				cIn422.gridStatus = ChromaGridStatus::Identified;
-				cIn422.siting = SitingSpec::Left();
-				cIn422.lumaW = lumaW;
-				cIn422.lumaH = lumaH;
-				cIn422.receivedCb = curCb422;
-				cIn422.receivedCr = curCr422;
-				cIn422.prevPeak.cleanCb = &peakNanCb422;
-				cIn422.prevPeak.cleanCr = &peakNanCr422;
-				cIn422.prevPeak.lumaMotion = &stillMf;
-				cIn422.hasStepPrior = true;
-				cIn422.estimatedStepDelta = 12.0;
-
-				TdV2ChromaEngine chEng(cfg);
-				StandInRegistry chSi;
-				const ChromaProcessResult chRes422 = chEng.ProcessFrame(cIn422, &chSi);
-
-				AssertAllFinitePlane(chRes422.outputCb, L"4:2:2 delivered-ref NaN outputCb must be 100% finite");
-				AssertAllFinitePlane(chRes422.outputCr, L"4:2:2 delivered-ref NaN outputCr must be 100% finite");
-				Assert::IsTrue(chRes422.nonFiniteCells > 0u, L"4:2:2 delivered-ref NaN must increment res.nonFiniteCells > 0");
-				Assert::IsTrue(chSi.IsActive(StandInKind::NonFiniteClosure), L"4:2:2 delivered-ref NaN must engage NonFiniteClosure");
-
-				// Must NOT inject a -512 (0.0-code) spike near (10..12, 20..24)!
-				const TdV2Plane truthCb422(32, 64, trueCbVal);
-				const double maxErrNearNan422 = MaxAbsDiffRect(chRes422.outputCb, truthCb422, ActiveRect{ 8, 16, 14, 28 });
-				Assert::IsTrue(maxErrNearNan422 < 25.0,
-					FormatMsg("4:2:2 NaN peak ref leaked spike error=%.2f >= 25.0 codes", maxErrNearNan422).c_str());
-
-				// NEGATIVE CONTROL (End-to-end 0.0-substitution vs NaN preservation):
-				// Substituting 0.0 for NaN in the delivered peak ref fails to engage NonFiniteClosure, reports
-				// nonFiniteCells == 0, and drags the blended estimate strongly negative when step prior is large!
-				{
-					// Directly demonstrate naive 50/50 blend with 0.0-substituted reduced ref vs NaN-gated validPx==0:
-					const TdV2Plane codedZeroSubst = ReduceToCodedGrid(
-						peakZeroSubstCb422, lumaW, lumaH, DeliveredChromaFormat::Yuv422, ChromaSubsampling::Yuv420,
-						SitingSpec::Left(), active, nullptr);
-					const double naiveBlendErr = std::fabs(0.5 * (trueCbVal + codedZeroSubst.at(10, 10)) - trueCbVal);
-					Assert::IsTrue(naiveBlendErr > 100.0,
-						FormatMsg("Negative control: 0.0-substituted ref blend error=%.2f <= 100.0", naiveBlendErr).c_str());
-
-					// Also verify TdV2ChromaEngine with 0.0-substituted ref silently misses the non-finite hazard!
-					ChromaProcessInput cInZero = cIn422;
-					cInZero.prevPeak.cleanCb = &peakZeroSubstCb422;
-					cInZero.prevPeak.cleanCr = &peakZeroSubstCr422;
-					TdV2ChromaEngine chEngZero(cfg);
-					StandInRegistry zeroSi;
-					const ChromaProcessResult zeroRes = chEngZero.ProcessFrame(cInZero, &zeroSi);
-					Assert::AreEqual(static_cast<size_t>(0u), zeroRes.nonFiniteCells,
-						L"Negative control: 0.0-substituted ref silently reports 0 nonFiniteCells");
-					Assert::IsFalse(zeroSi.IsActive(StandInKind::NonFiniteClosure),
-						L"Negative control: 0.0-substituted ref silently misses NonFiniteClosure");
-				}
-
-				// 3. End-to-end TdV2ChromaEngine on 4:2:0-coded delivered as RGB 4:4:4 with delivered-grid NaN peak ref:
-				{
-					const YCbCrMatrixSpec mat = YCbCrMatrixSpec::Bt709();
-					TdV2Plane recR(lumaW, lumaH, 0.0), recG(lumaW, lumaH, 0.0), recB(lumaW, lumaH, 0.0);
-					for (int y = 0; y < lumaH; ++y)
-					{
-						for (int x = 0; x < lumaW; ++x)
-						{
-							const double yv = 500.0;
-							const double dcb = (trueCbVal + nd(rng)) - 512.0;
-							const double dcr = (trueCrVal + nd(rng)) - 512.0;
-							double r = yv, g = yv, b = yv;
-							mat.ApplySignedChromaDeltaToRgb(yv, yv, yv, dcb, dcr, r, g, b, nullptr);
-							recR.at(x, y) = r;
-							recG.at(x, y) = g;
-							recB.at(x, y) = b;
-						}
-					}
-					TdV2Plane peakRgbCb(lumaW, lumaH, trueCbVal);
-					TdV2Plane peakRgbCr(lumaW, lumaH, trueCrVal);
-					peakRgbCb.at(20, 20) = kNaN;
-					peakRgbCr.at(28, 28) = kPInf;
-
-					ChromaProcessInput cInRgb;
-					cInRgb.deliveredFormat = DeliveredChromaFormat::Rgb444;
-					cInRgb.codedSubsampling = ChromaSubsampling::Yuv420;
-					cInRgb.gridStatus = ChromaGridStatus::Identified;
-					cInRgb.siting = SitingSpec::TopLeftType2();
-					cInRgb.matrix = mat;
-					cInRgb.lumaW = lumaW;
-					cInRgb.lumaH = lumaH;
-					cInRgb.receivedR = recR;
-					cInRgb.receivedG = recG;
-					cInRgb.receivedB = recB;
-					cInRgb.prevPeak.cleanCb = &peakRgbCb;
-					cInRgb.prevPeak.cleanCr = &peakRgbCr;
-					cInRgb.prevPeak.lumaMotion = &stillMf;
-					cInRgb.hasStepPrior = true;
-					cInRgb.estimatedStepDelta = 12.0;
-
-					TdV2ChromaEngine rgbEng(cfg);
-					StandInRegistry rgbSi;
-					const ChromaProcessResult rgbRes = rgbEng.ProcessFrame(cInRgb, &rgbSi);
-
-					AssertAllFinitePlane(rgbRes.outputR, L"RGB delivered-ref NaN outputR must be 100% finite");
-					AssertAllFinitePlane(rgbRes.outputG, L"RGB delivered-ref NaN outputG must be 100% finite");
-					AssertAllFinitePlane(rgbRes.outputB, L"RGB delivered-ref NaN outputB must be 100% finite");
-					Assert::IsTrue(rgbRes.nonFiniteCells > 0u, L"RGB delivered-ref NaN must increment nonFiniteCells > 0");
-					Assert::IsTrue(rgbSi.IsActive(StandInKind::NonFiniteClosure), L"RGB delivered-ref NaN must engage NonFiniteClosure");
-					Assert::IsTrue(MaxAbsPlane(rgbRes.deliveredDeltaCb, ActiveRect{ 16, 16, 26, 26 }) < 30.0,
-						L"RGB delivered-ref NaN must NOT inject a -512 spike in Cb delta");
-				}
-			}
-
-			// =====================================================================
-			// Part B: Malformed splatMotion in TdV2ChromaAnchorCanvas::AccumulateAnchorFrame
-			// =====================================================================
-			{
-				const int lumaW = 64;
-				const int lumaH = 64;
-				const int cellPx = 16;
-				const ActiveRect active = ActiveRect::Full(lumaW, lumaH);
-
-				TdV2Plane codedCb(32, 32, 540.0);
-				TdV2Plane codedCr(32, 32, 480.0);
-				TdV2Plane cleanY = RenderScene(lumaW, lumaH, 0.0, 0.0);
-				for (int y = 0; y < 32; ++y)
-				{
-					for (int x = 0; x < 32; ++x)
-					{
-						codedCb.at(x, y) = 480.0 + 0.15 * cleanY.at(x * 2, y * 2);
-						codedCr.at(x, y) = 540.0 - 0.12 * cleanY.at(x * 2, y * 2);
-					}
-				}
-
-				TdV2ChromaAnchorCanvas canvas;
-				StandInRegistry canvasSi;
-				const CellMotionField goodMf = CellMotionField::Uniform(4, 4, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
-
-				Assert::IsTrue(canvas.AccumulateAnchorFrame(
-					codedCb, codedCr, &cleanY, lumaW, lumaH, ChromaSubsampling::Yuv420,
-					SitingSpec::Left(), active, &goodMf, cellPx, 10, &canvasSi),
-					L"Initial valid AccumulateAnchorFrame must succeed");
-				Assert::IsTrue(canvas.HasData() && canvas.HasCfl(), L"Canvas must hold data & CfL after valid frame 1");
-				Assert::AreEqual(static_cast<size_t>(1u), canvas.AccumulatedFrames(), L"AccumulatedFrames must be 1");
-
-				// Snapshot canvas state before malformed splatMotion calls.
-				const std::vector<double> snapWeights = canvas.WeightPlane().v;
-				const std::vector<AnchorCflCell> snapCfl = canvas.CflCells();
-
-				// Malformed #1: Wrong grid dimensions (2 x 2 instead of 4 x 4).
-				const CellMotionField wrongDimsMf = CellMotionField::Uniform(2, 2, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
-				canvasSi.Reset();
-				Assert::IsFalse(canvas.AccumulateAnchorFrame(
-					codedCb, codedCr, &cleanY, lumaW, lumaH, ChromaSubsampling::Yuv420,
-					SitingSpec::Left(), active, &wrongDimsMf, cellPx, 10, &canvasSi),
-					L"Malformed splatMotion (wrong dims) must return false");
-				Assert::IsTrue(canvasSi.IsActive(StandInKind::MotionFieldStandIn),
-					L"Malformed splatMotion (wrong dims) must engage MotionFieldStandIn");
-				Assert::AreEqual(static_cast<size_t>(1u), canvas.AccumulatedFrames(), L"Canvas frame count must not mutate");
-				Assert::AreEqual(0, std::memcmp(snapWeights.data(), canvas.WeightPlane().v.data(), snapWeights.size() * sizeof(double)),
-					L"Canvas WeightPlane must not mutate on malformed splatMotion");
-
-				// Malformed #2: Correct cellsW/cellsH (4 x 4) but truncated vx vector!
-				CellMotionField truncatedMf = goodMf;
-				truncatedMf.vx.pop_back();
-				canvasSi.Reset();
-				Assert::IsFalse(canvas.AccumulateAnchorFrame(
-					codedCb, codedCr, &cleanY, lumaW, lumaH, ChromaSubsampling::Yuv420,
-					SitingSpec::Left(), active, &truncatedMf, cellPx, 10, &canvasSi),
-					L"Malformed splatMotion (truncated vx) must return false");
-				Assert::IsTrue(canvasSi.IsActive(StandInKind::MotionFieldStandIn),
-					L"Malformed splatMotion (truncated vx) must engage MotionFieldStandIn");
-				Assert::AreEqual(static_cast<size_t>(1u), canvas.AccumulatedFrames(), L"Canvas frame count must stay 1");
-				Assert::AreEqual(snapCfl.size(), canvas.CflCells().size(), L"Canvas CfL cells size must stay identical");
-				for (size_t i = 0; i < snapCfl.size(); ++i)
-				{
-					Assert::AreEqual(snapCfl[i].aCb, canvas.CflCells()[i].aCb, L"Canvas CfL aCb mutated on malformed splatMotion");
-					Assert::AreEqual(snapCfl[i].bCb, canvas.CflCells()[i].bCb, L"Canvas CfL bCb mutated on malformed splatMotion");
-					Assert::AreEqual(snapCfl[i].valid, canvas.CflCells()[i].valid, L"Canvas CfL valid mutated on malformed splatMotion");
-				}
-
-				// NEGATIVE CONTROL: Valid 2nd accumulation DOES succeed and mutates canvas state to frame 2!
-				canvasSi.Reset();
-				Assert::IsTrue(canvas.AccumulateAnchorFrame(
-					codedCb, codedCr, &cleanY, lumaW, lumaH, ChromaSubsampling::Yuv420,
-					SitingSpec::Left(), active, &goodMf, cellPx, 10, &canvasSi),
-					L"Negative control: valid 2nd AccumulateAnchorFrame must succeed");
-				Assert::AreEqual(static_cast<size_t>(2u), canvas.AccumulatedFrames(),
-					L"Negative control: valid 2nd AccumulateAnchorFrame must increment AccumulatedFrames to 2");
-
-				// L4 / H9: Null splatMotion on frame 0 seeds cleanly without MotionFieldStandIn,
-				//          while null splatMotion on an already-seeded canvas (frame 1+) MUST refuse whole-frame Still blend
-				//          (returns false, leaves AccumulatedFrames == 1, engages MissingMotionNoWholeBlend & MotionFieldStandIn)!
-				TdV2ChromaAnchorCanvas nullMotCanvas;
-				StandInRegistry nullMotSi;
-				Assert::IsTrue(nullMotCanvas.AccumulateAnchorFrame(
-					codedCb, codedCr, &cleanY, lumaW, lumaH, ChromaSubsampling::Yuv420,
-					SitingSpec::Left(), active, nullptr, cellPx, 10, &nullMotSi),
-					L"L4: Null splatMotion on frame 0 must succeed");
-				Assert::AreEqual(static_cast<size_t>(1u), nullMotCanvas.AccumulatedFrames(),
-					L"L4: Null splatMotion on frame 0 must set AccumulatedFrames == 1");
-				Assert::IsFalse(nullMotSi.IsActive(StandInKind::MotionFieldStandIn),
-					L"L4: Null splatMotion on frame 0 must NOT engage MotionFieldStandIn");
-
-				Assert::IsFalse(nullMotCanvas.AccumulateAnchorFrame(
-					codedCb, codedCr, &cleanY, lumaW, lumaH, ChromaSubsampling::Yuv420,
-					SitingSpec::Left(), active, nullptr, cellPx, 10, &nullMotSi),
-					L"L4/H9: Null splatMotion on already-seeded canvas (frame 1+) must return false (no fabricated Still blend)");
-				Assert::AreEqual(static_cast<size_t>(1u), nullMotCanvas.AccumulatedFrames(),
-					L"L4/H9: Null splatMotion on frame 1+ must NOT mutate AccumulatedFrames");
-				Assert::IsTrue(nullMotSi.IsActive(StandInKind::MissingMotionNoWholeBlend),
-					L"L4/H9: Null splatMotion on frame 1+ MUST engage MissingMotionNoWholeBlend");
-				Assert::IsTrue(nullMotSi.IsActive(StandInKind::MotionFieldStandIn),
-					L"L4/H9: Null splatMotion on frame 1+ MUST engage MotionFieldStandIn");
-			}
-
-			// =====================================================================
-			// Part C: YCbCrMatrixSpec::ApplySignedChromaDeltaToRgb Guards
-			//         (kg == 0, NaN delta, NaN kr/kb, +Inf overflow)
-			// =====================================================================
-			{
-				const double r0 = 320.0;
-				const double g0 = 512.0;
-				const double b0 = 740.0;
-
-				auto checkRgbGuardRejects = [&](const YCbCrMatrixSpec& mat, double r, double g, double b,
-				                                double dCb, double dCr, const wchar_t* label)
-				{
-					StandInRegistry si;
-					double outR = -999.0, outG = -999.0, outB = -999.0;
-					const bool ok = mat.ApplySignedChromaDeltaToRgb(r, g, b, dCb, dCr, outR, outG, outB, &si);
-					Assert::IsFalse(ok, label);
-					Assert::IsTrue(si.IsActive(StandInKind::NonFiniteClosure), label);
-					Assert::AreEqual(r, outR, label);
-					Assert::AreEqual(g, outG, label);
-					Assert::AreEqual(b, outB, label);
-				};
-
-				// 1. Degenerate kg == 0 and kg < 0
-				YCbCrMatrixSpec matKgZero = YCbCrMatrixSpec::Bt709();
-				matKgZero.kg = 0.0;
-				checkRgbGuardRejects(matKgZero, r0, g0, b0, 10.0, -8.0, L"kg==0 must return false and preserve RGB");
-
-				YCbCrMatrixSpec matKgNeg = YCbCrMatrixSpec::Bt709();
-				matKgNeg.kg = -0.25;
-				checkRgbGuardRejects(matKgNeg, r0, g0, b0, 10.0, -8.0, L"kg<0 must return false and preserve RGB");
-
-				// 2. NaN / +Inf deltas
-				const YCbCrMatrixSpec bt709 = YCbCrMatrixSpec::Bt709();
-				checkRgbGuardRejects(bt709, r0, g0, b0, kNaN, -5.0, L"NaN dCb must return false and preserve RGB");
-				checkRgbGuardRejects(bt709, r0, g0, b0, 5.0, kNaN,  L"NaN dCr must return false and preserve RGB");
-				checkRgbGuardRejects(bt709, r0, g0, b0, kPInf, 0.0, L"+Inf dCb must return false and preserve RGB");
-
-				// 3. NaN kr / kb / kg
-				YCbCrMatrixSpec matNanKr = bt709; matNanKr.kr = kNaN;
-				checkRgbGuardRejects(matNanKr, r0, g0, b0, 6.0, -6.0, L"NaN kr must return false and preserve RGB");
-				YCbCrMatrixSpec matNanKb = bt709; matNanKb.kb = kNaN;
-				checkRgbGuardRejects(matNanKb, r0, g0, b0, 6.0, -6.0, L"NaN kb must return false and preserve RGB");
-				YCbCrMatrixSpec matNanKg = bt709; matNanKg.kg = kNaN;
-				checkRgbGuardRejects(matNanKg, r0, g0, b0, 6.0, -6.0, L"NaN kg must return false and preserve RGB");
-
-				// 4. +Inf overflow from finite inputs (nr = r + kR * dCr overflows double max to +Inf!)
-				checkRgbGuardRejects(bt709, 1e308, 512.0, 512.0, 0.0, 1e308,
-					L"+Inf overflow must return false and preserve RGB");
-
-				// ---- NEGATIVE CONTROLS (RGB Guard):
-				// (i) Valid BT.709 matrix with normal deltas succeeds & modifies RGB cleanly without NonFiniteClosure!
-				{
-					StandInRegistry okSi;
-					double outR = 0.0, outG = 0.0, outB = 0.0;
-					Assert::IsTrue(bt709.ApplySignedChromaDeltaToRgb(r0, g0, b0, 10.0, -8.0, outR, outG, outB, &okSi),
-						L"Negative control: valid BT.709 RGB delta must succeed");
-					Assert::IsFalse(okSi.IsActive(StandInKind::NonFiniteClosure),
-						L"Negative control: valid BT.709 RGB delta must not engage NonFiniteClosure");
-					Assert::IsTrue(std::fabs(outR - r0) > 5.0 && std::fabs(outB - b0) > 5.0,
-						L"Negative control: valid RGB delta must materially update R and B");
-				}
-				// (ii) Un-guarded naive division on kg==0 and +Inf overflow produces non-finite IEEE-754 values!
-				{
-					volatile double vKgZero = 0.0;
-					const double naiveG = g0 - (bt709.kr * 2.0 * (1.0 - bt709.kr) / vKgZero) * (-8.0);
-					Assert::IsFalse(std::isfinite(naiveG), L"Negative control: un-guarded kg==0 must produce Inf/NaN");
-
-					volatile double vHuge = 1e308;
-					const double naiveOverflow = vHuge + 2.0 * (1.0 - bt709.kr) * vHuge;
-					Assert::IsFalse(std::isfinite(naiveOverflow), L"Negative control: un-guarded overflow must produce +Inf");
-				}
-			}
-		}
-
-		// =========================================================================
 		// 7. TD-S5-OPT: Preset::RealTime Compact Band Path Cuts >55% VRAM, Preserves
 		//    12-bit BTB/WTW Without FP16 Clipping, Preserves Two-Seed Grain, and
 		//    Maintains Physics Rack-Focus Veto
@@ -2940,12 +2501,12 @@ imageStore(dst_bad, p, vec4(y, 0.0, 0.0, 0.0));
 				Assert::IsTrue(gpuRt.succeeded && !gpuRt.scratchShort, L"H7a: RealTime moving GPU ProcessFrame failed");
 				AssertAllFinitePlane(gpuRt.outputY, L"H7a: RealTime moving outputY must be finite");
 
-				// Physics-derived SC-05 tolerance (Rule 1): with FP32 moments/M/H, the ONLY algorithmic difference between GPU
-				// RealTime and CPU RealTime is SC-05 half-res L/D3 band split acting on the temporal difference plane.
-				// Factor 2 accounts for both L and M = G_fine - L shifting by +/- (H_SC05 - H_Full)(diff) under convex weights.
+				// PROD-9.3: Both CPU and GPU Preset::RealTime run the shared production SC-05 HalfResLowBandSplit twin,
+				// so GPU vs CPU parity holds strictly <= kGpuCpuParityTol (1e-3), while SC-05 itself differs non-trivially from full-res L!
 				const TdV2Plane curErrPlane = SubtractPlanes(curClean, masterCur);
 				const ThreeBandPlanes curErrFull = DecomposeActiveBands(curErrPlane, active);
-				const TdV2Plane curErrSc05L = ComputeSc05HalfResLBand(curErrPlane, active);
+				TdV2Plane curErrSc05L, curErrSc05D3;
+				HalfResLowBandSplit(curErrPlane, active, curErrSc05L, curErrSc05D3);
 				const double sc05DiffRmse = std::sqrt(PlaneMse(curErrSc05L, curErrFull.L, active));
 				Assert::IsTrue(sc05DiffRmse > 1e-3, L"H7a: SC-05 L-band transfer error must be non-trivial");
 
@@ -2959,8 +2520,8 @@ imageStore(dst_bad, p, vec4(y, 0.0, 0.0, 0.0));
 
 				Assert::IsTrue(cpuGain > 1.5,
 					FormatMsg("H7a non-vacuity: CPU RealTime gain=%.3f <= 1.5 codes", cpuGain).c_str());
-				Assert::IsTrue(rtVsCpuRmse <= sc05RmseTol,
-					FormatMsg("H7a: RealTime GPU vs CPU RMSE=%.4f > derived SC-05 bound %.4f", rtVsCpuRmse, sc05RmseTol).c_str());
+				Assert::IsTrue(rtVsCpuRmse <= kGpuCpuParityTol,
+					FormatMsg("H7a: RealTime GPU vs CPU RMSE=%.6f > 1e-3 (PROD-9.3 SC-05 parity)", rtVsCpuRmse).c_str());
 				Assert::IsTrue(gpuGain >= 0.90 * cpuGain,
 					FormatMsg("H7a shortcut ledger: GPU RT gain=%.3f < 0.90 * CPU RT gain (%.3f)", gpuGain, cpuGain).c_str());
 				Assert::AreEqual(0.0, MaxAbsDiffRect(gpuRt.outputY, curClean, ActiveRect{ 0, 0, w, active.y0 }),
@@ -3078,20 +2639,21 @@ imageStore(dst_bad, p, vec4(y, 0.0, 0.0, 0.0));
 				Assert::IsTrue(gpuRt12.succeeded && !gpuRt12.scratchShort, L"H7b: 12-bit RealTime GPU failed");
 				AssertAllFinitePlane(gpuRt12.outputY, L"H7b: 12-bit RealTime outputY must be finite");
 
-				// Derive 12-bit SC-05 half-res L/D3 transfer bound directly from the exact linear SC-05 operator on cur12 - mCur12.
+				// PROD-9.3: Both CPU and GPU 12-bit RealTime execute production HalfResLowBandSplit -> parity <= ref12Tol (4e-3)!
 				const TdV2Plane cur12Err = SubtractPlanes(cur12, mCur12);
 				const ThreeBandPlanes cur12ErrFull = DecomposeActiveBands(cur12Err, full);
-				const TdV2Plane cur12ErrSc05L = ComputeSc05HalfResLBand(cur12Err, full);
+				TdV2Plane cur12ErrSc05L, cur12ErrSc05D3;
+				HalfResLowBandSplit(cur12Err, full, cur12ErrSc05L, cur12ErrSc05D3);
 				const double sc05Diff12Rmse = std::sqrt(PlaneMse(cur12ErrSc05L, cur12ErrFull.L, full));
-				const double sc05Tol12 = 2.0 * sc05Diff12Rmse + ref12Tol;
+				Assert::IsTrue(sc05Diff12Rmse > 1e-3, L"H7b: 12-bit SC-05 L-band transfer error must be non-trivial");
 
 				const double base12Rmse = std::sqrt(PlaneMse(cur12, mCur12, full));
 				const double rt12Rmse   = std::sqrt(PlaneMse(gpuRt12.outputY, mCur12, full));
 				const double rt12VsCpu  = std::sqrt(PlaneMse(gpuRt12.outputY, cpuRt12.outputY, full));
 				Assert::IsTrue(rt12Rmse < base12Rmse * 0.75,
 					FormatMsg("H7b: 12-bit RealTime failed to repair moving BTB/WTW (out=%.2f vs base=%.2f)", rt12Rmse, base12Rmse).c_str());
-				Assert::IsTrue(rt12VsCpu <= sc05Tol12,
-					FormatMsg("H7b: 12-bit RealTime GPU vs CPU RMSE=%.3f > derived SC-05 bound %.3f", rt12VsCpu, sc05Tol12).c_str());
+				Assert::IsTrue(rt12VsCpu <= ref12Tol,
+					FormatMsg("H7b: 12-bit RealTime GPU vs CPU RMSE=%.6f > ref12Tol %.6f", rt12VsCpu, ref12Tol).c_str());
 
 				// Verify BTB (< 256) and WTW (> 3760) are genuinely preserved in the moving output (not studio-clamped!).
 				double minBtbOut = 1e9, maxWtwOut = -1e9;
@@ -3634,6 +3196,8 @@ imageStore(dst_bad, p, vec4(y, 0.0, 0.0, 0.0));
 			Assert::IsNotNull(fmtR32, L"R32F unsupported on WARP");
 			Assert::IsNotNull(fmtRG32, L"RG32F unsupported on WARP");
 			Assert::IsNotNull(fmtRGBA32, L"RGBA32F unsupported on WARP");
+			const pl_fmt fmtTdMaps = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, kTdMapsTexFormat);
+			Assert::IsNotNull(fmtTdMaps, L"kTdMapsTexFormat (RGBA16F) unsupported on WARP");
 
 			// =====================================================================
 			// Part A: ProcessFrameGpu Zero-Copy vs ProcessFrame CPU Wrapper Parity
@@ -3651,7 +3215,7 @@ imageStore(dst_bad, p, vec4(y, 0.0, 0.0, 0.0));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outYTex.tex, w, h, fmtR32, true, true, true, true), L"outYTex alloc");
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outCleanTex.tex, w, h, fmtR32, true, true, false, true), L"outCleanTex alloc");
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outDeltaTex.tex, w, h, fmtRG32, true, true, false, true), L"outDeltaTex alloc");
-				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outMapsTex.tex, cw, 3 * ch, fmtRGBA32, true, true, false, true), L"outMapsTex alloc");
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outMapsTex.tex, cw, 3 * ch, fmtTdMaps, true, true, false, true), L"outMapsTex alloc");
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outDiagTex.tex, cw, ch, fmtRGBA32, true, true, false, true), L"outDiagTex alloc");
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outGuardTex.tex, cw, ch, fmtRG32, true, true, false, true), L"outGuardTex alloc");
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outWarpDiagTex.tex, cw, ch, fmtRG32, true, true, false, true), L"outWarpDiagTex alloc");
@@ -5026,7 +4590,8 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 			const pl_fmt fmtR32    = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R32F);
 			const pl_fmt fmtRG32   = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RG32F);
 			const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RGBA32F);
-			Assert::IsNotNull(fmtR32); Assert::IsNotNull(fmtRG32); Assert::IsNotNull(fmtRGBA32);
+			const pl_fmt fmtTdMaps = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, kTdMapsTexFormat);
+			Assert::IsNotNull(fmtR32); Assert::IsNotNull(fmtRG32); Assert::IsNotNull(fmtRGBA32); Assert::IsNotNull(fmtTdMaps);
 
 			// ---- Part A: Cut/Seed Path Explicitly Zeros Pre-Dirtied Outputs & Populates out.tdMaps ----
 			{
@@ -5037,7 +4602,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outYTex.tex, w, h, fmtR32, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outCleanTex.tex, w, h, fmtR32, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outDeltaTex.tex, w, h, fmtRG32, true, true, true, true));
-				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outMapsTex.tex, cw, 3 * ch, fmtRGBA32, true, true, true, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outMapsTex.tex, cw, 3 * ch, fmtTdMaps, true, true, true, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outDiagTex.tex, cw, ch, fmtRGBA32, true, true, true, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outGuardTex.tex, cw, ch, fmtRG32, true, true, true, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outWarpDiagTex.tex, cw, ch, fmtRG32, true, true, true, true));
@@ -5048,11 +4613,15 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				auto dirtyAllTargets = [&]()
 				{
 					std::vector<float> dDelta(static_cast<size_t>(w * h * 2), 99.0f);
-					std::vector<float> dMaps(static_cast<size_t>(cw * 3 * ch * 4), 99.0f);
+					// IEEE-754 binary16 encoding of 99.0h = 0x5630u (C21 RGBA16F td.maps target)
+					std::vector<uint16_t> dMapsH(static_cast<size_t>(cw * 3 * ch * 4), static_cast<uint16_t>(0x5630u));
 					std::vector<float> dDiag(static_cast<size_t>(cw * ch * 4), 99.0f);
 					std::vector<float> dCell2(static_cast<size_t>(cw * ch * 2), 99.0f);
 					Assert::IsTrue(Detail::UploadFloats(ctx.gpu, outDeltaTex.tex, dDelta.data()));
-					Assert::IsTrue(Detail::UploadFloats(ctx.gpu, outMapsTex.tex, dMaps.data()));
+					pl_tex_transfer_params xferMaps{};
+					xferMaps.tex = outMapsTex.tex;
+					xferMaps.ptr = dMapsH.data();
+					Assert::IsTrue(pl_tex_upload(ctx.gpu, &xferMaps), L"RGBA16F outMapsTex sentinel upload failed");
 					Assert::IsTrue(Detail::UploadFloats(ctx.gpu, outDiagTex.tex, dDiag.data()));
 					Assert::IsTrue(Detail::UploadFloats(ctx.gpu, outGuardTex.tex, dCell2.data()));
 					Assert::IsTrue(Detail::UploadFloats(ctx.gpu, outWarpDiagTex.tex, dCell2.data()));
@@ -5060,6 +4629,9 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 					std::vector<float> checkDelta(static_cast<size_t>(w * h * 2), 0.0f);
 					Assert::IsTrue(Detail::DownloadFloats(ctx.gpu, outDeltaTex.tex, checkDelta.data()));
 					Assert::AreEqual(99.0f, checkDelta[0], L"Setup: pre-dirtied sentinel must be 99.0f");
+					std::vector<float> checkMaps(static_cast<size_t>(cw * 3 * ch * 4), 0.0f);
+					Assert::IsTrue(Detail::DownloadTdMapsFloats(ctx.gpu, outMapsTex.tex, checkMaps.data()));
+					Assert::AreEqual(99.0f, checkMaps[0], L"Setup: pre-dirtied RGBA16F outMapsTex sentinel must be 99.0f");
 				};
 
 				auto assertAllTargetsZeroed = [&](const GpuFrameOutput& out, const wchar_t* tag)
@@ -5078,7 +4650,13 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 							Assert::AreEqual(0.0f, v, label);
 					};
 					checkTexZero(outDeltaTex.tex, static_cast<size_t>(w * h * 2), L"Cut/seed must zero tdDeltaTex");
-					checkTexZero(outMapsTex.tex, static_cast<size_t>(cw * 3 * ch * 4), L"Cut/seed must zero tdMapsTex");
+					{
+						std::vector<float> mapsBuf(static_cast<size_t>(cw * 3 * ch * 4), 1.0f);
+						Assert::IsTrue(Detail::DownloadTdMapsFloats(ctx.gpu, outMapsTex.tex, mapsBuf.data()),
+							L"Cut/seed RGBA16F tdMapsTex download failed");
+						for (float v : mapsBuf)
+							Assert::AreEqual(0.0f, v, L"Cut/seed must zero RGBA16F tdMapsTex");
+					}
 					checkTexZero(outDiagTex.tex, static_cast<size_t>(cw * ch * 4), L"Cut/seed must zero diagFlagsTex");
 					checkTexZero(outGuardTex.tex, static_cast<size_t>(cw * ch * 2), L"Cut/seed must zero guardCellTex");
 					checkTexZero(outWarpDiagTex.tex, static_cast<size_t>(cw * ch * 2), L"Cut/seed must zero warpDiagTex");
@@ -5167,56 +4745,128 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 						L"Zero-copy mis-sized ref texture must engage GpuDispatchFailed");
 				}
 
-				// (C) Single injected NaN pixel in zero-copy curCleanTex: MUST close cleanly without a 7x7 NaN spread!
-				TdV2Plane singleNanPlane = curNoisy;
-				singleNanPlane.at(24, 24) = std::numeric_limits<double>::quiet_NaN();
-
-				// Negative control (Rule 3): unguarded Gaussian band decomposition spreads 1 NaN into a >= 7x7 (49-px) NaN block!
+				// (C) PROD-9.1 / #8: Paired Finite-Baseline Blast-Radius Isolation on Zero-Copy GPU!
+				//     With enableA2eEmpiricalPrior=true, enableEmpiricalBayesShrinkage=true, enableCarryForward=true,
+				//     a single injected NaN at (8, 8) in cell (0, 0) on a 128x128 (8x8 cell) frame MUST:
+				//       1. Engage StandInKind::NonFiniteClosure and report nonFiniteCells >= 1.
+				//       2. Hard-close poisoned cell (0, 0) to exact tdDelta == 0.0 (outputY == receivedY bit-for-bit).
+				//       3. Produce exact 0.0 diff vs paired finite baseline on all distant cells outside local filter+pool
+				//          support (cx >= 5 && cy >= 5, pixels [80..128)x[80..128), zero A2e/EB/5x5 blast-radius spread!).
+				//       4. Keep seq + 1 (finite inputs) carry state uncontaminated (exact 0.0 diff on [80..128)x[80..128)).
 				{
-					const ThreeBandPlanes unguardedBands = DecomposeActiveBands(singleNanPlane, full);
-					size_t spreadNaNs = 0;
-					for (int y = 21; y <= 27; ++y)
-						for (int x = 21; x <= 27; ++x)
-							if (!std::isfinite(unguardedBands.H.at(x, y)) || !std::isfinite(unguardedBands.M.at(x, y)))
-								++spreadNaNs;
-					Assert::AreEqual(static_cast<size_t>(49u), spreadNaNs,
-						L"Negative control: unguarded Gaussian blur of single NaN must poison all 49 pixels in 7x7 block");
+					const int isoW = 128, isoH = 128, isoCw = 8, isoCh = 8;
+					const ActiveRect isoFull = ActiveRect::Full(isoW, isoH);
+					const CellMotionField isoStill = CellMotionField::Uniform(isoCw, isoCh, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+					const TdV2Plane isoBase = RenderScene(isoW, isoH, 0.0, 0.0);
+					const TdV2Plane isoCur  = AddCodingDamage(isoBase, 7.0, 1310u, 0.2, isoFull);
+					const TdV2Plane isoCur2 = AddCodingDamage(isoBase, 7.0, 1319u, 0.2, isoFull);
+					TdV2Plane isoNanCur = isoCur;
+					isoNanCur.at(8, 8) = std::numeric_limits<double>::quiet_NaN();
+
+					// Negative control (Rule 3): unguarded Gaussian band decomposition spreads 1 NaN into >= 7x7 (49-px) NaN block!
+					{
+						const ThreeBandPlanes unguardedBands = DecomposeActiveBands(isoNanCur, isoFull);
+						size_t spreadNaNs = 0;
+						for (int y = 5; y <= 11; ++y)
+							for (int x = 5; x <= 11; ++x)
+								if (!std::isfinite(unguardedBands.H.at(x, y)) || !std::isfinite(unguardedBands.M.at(x, y)))
+									++spreadNaNs;
+						Assert::AreEqual(static_cast<size_t>(49u), spreadNaNs,
+							L"Negative control: unguarded Gaussian blur of single NaN must poison all 49 pixels in 7x7 block");
+					}
+
+					OwnedTex tIsoRec(ctx.gpu), tIsoCleanFin(ctx.gpu), tIsoCleanNan(ctx.gpu), tIsoClean2(ctx.gpu), tIsoRef(ctx.gpu);
+					OwnedTex tIsoOutYFin(ctx.gpu), tIsoOutYNan(ctx.gpu), tIsoOutCleanNan(ctx.gpu), tIsoDeltaNan(ctx.gpu);
+					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoRec.tex, isoW, isoH, fmtR32, true, false, true, false));
+					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoCleanFin.tex, isoW, isoH, fmtR32, true, false, true, false));
+					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoCleanNan.tex, isoW, isoH, fmtR32, true, false, true, false));
+					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoClean2.tex, isoW, isoH, fmtR32, true, false, true, false));
+					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoRef.tex, isoW, isoH, fmtR32, true, false, true, false));
+					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoOutYFin.tex, isoW, isoH, fmtR32, true, true, false, true));
+					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoOutYNan.tex, isoW, isoH, fmtR32, true, true, false, true));
+					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoOutCleanNan.tex, isoW, isoH, fmtR32, true, true, false, true));
+					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoDeltaNan.tex, isoW, isoH, fmtRG32, true, true, false, true));
+					Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tIsoRec.tex, isoCur));
+					Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tIsoCleanFin.tex, isoCur));
+					Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tIsoCleanNan.tex, isoNanCur));
+					Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tIsoClean2.tex, isoCur2));
+					Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tIsoRef.tex, isoBase));
+
+					Config cfgIso = MakePreset(Preset::Reference, Mode::On);
+					cfgIso.enableLongAnchor = false;
+					cfgIso.enableCarryForward = true;
+					cfgIso.enableA2eEmpiricalPrior = true;
+					cfgIso.enableEmpiricalBayesShrinkage = true;
+					GpuEngineGuard guardFin(ctx.gpu, cfgIso);
+					GpuEngineGuard guardNan(ctx.gpu, cfgIso);
+
+					auto buildIsoIn = [&](uint64_t seq, pl_tex recT, pl_tex clnT) -> GpuFrameInput
+					{
+						GpuFrameInput gi{};
+						gi.seq = seq; gi.w = isoW; gi.h = isoH;
+						gi.receivedYTex = recT;
+						gi.cleanYTex = clnT;
+						gi.hasCleanSplit = true;
+						gi.activeRect = isoFull;
+						gi.prevPeak = { tIsoRef.tex, &isoStill, false };
+						gi.nextPeak = { tIsoRef.tex, &isoStill, false };
+						gi.hasStepPrior = true;
+						gi.estimatedStepDelta = 20.0;
+						gi.zeroCoeffFraction = 0.35;
+						return gi;
+					};
+
+					GpuFrameOutput finOut1{}, nanOut1{};
+					finOut1.outputYTex = tIsoOutYFin.tex;
+					nanOut1.outputYTex = tIsoOutYNan.tex;
+					nanOut1.outputCleanTex = tIsoOutCleanNan.tex;
+					nanOut1.tdDeltaTex = tIsoDeltaNan.tex;
+					nanOut1.readbackCellDiagnostics = true;
+					StandInRegistry nanSi;
+
+					Assert::IsTrue(guardFin.engine.ProcessFrameGpu(ctx.gpu, ctx.dispatch, buildIsoIn(1313u, tIsoRec.tex, tIsoCleanFin.tex), finOut1, nullptr, nullptr));
+					Assert::IsTrue(guardNan.engine.ProcessFrameGpu(ctx.gpu, ctx.dispatch, buildIsoIn(1313u, tIsoRec.tex, tIsoCleanNan.tex), nanOut1, nullptr, &nanSi),
+						L"Zero-copy single injected NaN must complete cleanly");
+					Assert::IsTrue(nanOut1.nonFiniteCells >= 1u, L"Zero-copy single NaN must report nonFiniteCells >= 1");
+					Assert::IsTrue(nanSi.IsActive(StandInKind::NonFiniteClosure),
+						L"Zero-copy single injected NaN must engage StandInKind::NonFiniteClosure");
+
+					TdV2Plane finOutY1, nanOutY1, nanOutClean1, nanDelta1;
+					bool anyBnd = false;
+					Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, tIsoOutYFin.tex, isoW, isoH, finOutY1));
+					Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, tIsoOutYNan.tex, isoW, isoH, nanOutY1));
+					Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, tIsoOutCleanNan.tex, isoW, isoH, nanOutClean1));
+					Assert::IsTrue(Detail::DownloadDeltaRG32F(ctx.gpu, tIsoDeltaNan.tex, isoW, isoH, nanDelta1, anyBnd));
+					AssertAllFinitePlane(nanOutY1, L"Zero-copy single-NaN outputY must be 100% finite");
+					AssertAllFinitePlane(nanOutClean1, L"Zero-copy single-NaN outputClean must be 100% finite");
+					AssertAllFinitePlane(nanDelta1, L"Zero-copy single-NaN tdDelta must be 100% finite");
+					AssertAllFiniteTdMaps(nanOut1.tdMaps, L"Zero-copy single-NaN tdMaps must be 100% finite");
+
+					// Poisoned cell (0, 0) closes to exact tdDelta == 0.0 (outputY == receivedY bit-for-bit)!
+					const ActiveRect poisonedCell{ 0, 0, 16, 16 };
+					Assert::AreEqual(0.0, MaxAbsPlane(nanDelta1, poisonedCell),
+						L"PROD-9.1: GPU poisoned cell (0,0) must hard-close to exact tdDelta == 0.0");
+
+					// Distant cells strictly outside local Gaussian + 5x5 L-band pool support ([80..128)x[80..128)) MUST have exact 0.0 diff!
+					const ActiveRect distantRect{ 80, 80, isoW, isoH };
+					const double distantActiveDelta = MaxAbsDiffRect(finOutY1, isoCur, distantRect);
+					Assert::IsTrue(distantActiveDelta > 0.5, L"Non-vacuity: distant cells must be actively repaired");
+					Assert::AreEqual(0.0, MaxAbsDiffRect(nanOutY1, finOutY1, distantRect),
+						L"PROD-9.1: Single NaN cell MUST have exact 0.0 blast-radius spread on distant cells (A2e/EB/pool isolated)");
+
+					// Frame seq + 1 (all finite inputs): carry state MUST NOT spread contamination to distant cells!
+					GpuFrameOutput finOut2{}, nanOut2{};
+					finOut2.outputYTex = tIsoOutYFin.tex;
+					nanOut2.outputYTex = tIsoOutYNan.tex;
+					Assert::IsTrue(guardFin.engine.ProcessFrameGpu(ctx.gpu, ctx.dispatch, buildIsoIn(1314u, tIsoClean2.tex, tIsoClean2.tex), finOut2, nullptr, nullptr));
+					Assert::IsTrue(guardNan.engine.ProcessFrameGpu(ctx.gpu, ctx.dispatch, buildIsoIn(1314u, tIsoClean2.tex, tIsoClean2.tex), nanOut2, nullptr, nullptr));
+					TdV2Plane finOutY2, nanOutY2;
+					Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, tIsoOutYFin.tex, isoW, isoH, finOutY2));
+					Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, tIsoOutYNan.tex, isoW, isoH, nanOutY2));
+					AssertAllFinitePlane(nanOutY2, L"seq+1 outputY after NaN frame must be 100% finite");
+					Assert::AreEqual(0.0, MaxAbsDiffRect(nanOutY2, finOutY2, distantRect),
+						L"PROD-9.1: seq+1 GPU carry state MUST have exact 0.0 contamination on distant cells");
 				}
-
-				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, cleanTex.tex, singleNanPlane));
-				GpuFrameInput nanIn;
-				nanIn.seq = 1313; nanIn.w = w; nanIn.h = h;
-				nanIn.receivedYTex = recTex.tex;
-				nanIn.cleanYTex = cleanTex.tex;
-				nanIn.hasCleanSplit = true;
-				nanIn.activeRect = full;
-				nanIn.prevPeak = { goodRefTex.tex, &stillMf, false };
-				nanIn.nextPeak = { goodRefTex.tex, &stillMf, false };
-				nanIn.hasStepPrior = true;
-				nanIn.estimatedStepDelta = 20.0;
-				nanIn.zeroCoeffFraction = 0.35;
-
-				GpuFrameOutput nanOut;
-				nanOut.outputYTex = outYTex.tex;
-				nanOut.outputCleanTex = outCleanTex.tex;
-				nanOut.tdDeltaTex = outDeltaTex.tex;
-				nanOut.readbackCellDiagnostics = true;
-
-				StandInRegistry nanSi;
-				Assert::IsTrue(guard.engine.ProcessFrameGpu(ctx.gpu, ctx.dispatch, nanIn, nanOut, nullptr, &nanSi),
-					L"Zero-copy single injected NaN must complete cleanly");
-				Assert::IsTrue(nanSi.IsActive(StandInKind::NonFiniteClosure),
-					L"Zero-copy single injected NaN must engage StandInKind::NonFiniteClosure");
-
-				TdV2Plane nanOutY, nanOutClean, nanDelta;
-				bool anyBnd = false;
-				Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, outYTex.tex, w, h, nanOutY));
-				Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, outCleanTex.tex, w, h, nanOutClean));
-				Assert::IsTrue(Detail::DownloadDeltaRG32F(ctx.gpu, outDeltaTex.tex, w, h, nanDelta, anyBnd));
-				AssertAllFinitePlane(nanOutY, L"Zero-copy single-NaN outputY must be 100% finite (zero 7x7 NaN spread!)");
-				AssertAllFinitePlane(nanOutClean, L"Zero-copy single-NaN outputClean must be 100% finite (zero 7x7 NaN spread!)");
-				AssertAllFinitePlane(nanDelta, L"Zero-copy single-NaN tdDelta must be 100% finite (zero 7x7 NaN spread!)");
-				AssertAllFiniteTdMaps(nanOut.tdMaps, L"Zero-copy single-NaN tdMaps must be 100% finite");
 			}
 
 			// ---- Part D: Non-64x64 / Non-Multiple-of-16 Geometry (70x54, Pillarbox + Letterbox [8..62)x[4..50)) ----
@@ -5610,9 +5260,11 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R32F);
 				const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RG32F);
 				const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RGBA32F);
+				const pl_fmt fmtTdMaps = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, kTdMapsTexFormat);
 				Assert::IsNotNull(fmtR32, L"R32F unsupported on WARP");
 				Assert::IsNotNull(fmtRG32, L"RG32F unsupported on WARP");
 				Assert::IsNotNull(fmtRGBA32, L"RGBA32F unsupported on WARP");
+				Assert::IsNotNull(fmtTdMaps, L"kTdMapsTexFormat unsupported on WARP");
 
 				OwnedTex inRecTex(ctx.gpu), inCleanTex(ctx.gpu), inPrevTex(ctx.gpu), inNextTex(ctx.gpu);
 				OwnedTex outYTex(ctx.gpu), outCleanTex(ctx.gpu), outDeltaTex(ctx.gpu);
@@ -5625,7 +5277,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outYTex.tex, w, h, fmtR32, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outCleanTex.tex, w, h, fmtR32, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outDeltaTex.tex, w, h, fmtRG32, true, true, false, true));
-				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outMapsTex.tex, cw, 3 * ch, fmtRGBA32, true, true, false, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outMapsTex.tex, cw, 3 * ch, fmtTdMaps, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outDiagTex.tex, cw, ch, fmtRGBA32, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outGuardTex.tex, cw, ch, fmtRG32, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outWarpDiagTex.tex, cw, ch, fmtRG32, true, true, false, true));
@@ -6041,9 +5693,11 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R32F);
 				const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RG32F);
 				const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RGBA32F);
+				const pl_fmt fmtTdMaps = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, kTdMapsTexFormat);
 				Assert::IsNotNull(fmtR32);
 				Assert::IsNotNull(fmtRG32);
 				Assert::IsNotNull(fmtRGBA32);
+				Assert::IsNotNull(fmtTdMaps);
 
 				OwnedTex inRecTex(ctx.gpu), inCleanTex(ctx.gpu), inPrevTex(ctx.gpu), inNextTex(ctx.gpu);
 				OwnedTex outYTex(ctx.gpu), outCleanTex(ctx.gpu), outDeltaTex(ctx.gpu);
@@ -6055,7 +5709,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outYTex.tex, w, h, fmtR32, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outCleanTex.tex, w, h, fmtR32, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outDeltaTex.tex, w, h, fmtRG32, true, true, false, true));
-				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outMapsTex.tex, cw, 3 * ch, fmtRGBA32, true, true, false, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outMapsTex.tex, cw, 3 * ch, fmtTdMaps, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outDiagTex.tex, cw, ch, fmtRGBA32, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outGuardTex.tex, cw, ch, fmtRG32, true, true, false, true));
 				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outWarpDiagTex.tex, cw, ch, fmtRG32, true, true, false, true));
@@ -6325,6 +5979,259 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				Assert::IsFalse(badTexOut.succeeded, L"Opus LOW-5: mismatched faceMaskTex must leave out.succeeded == false");
 				Assert::IsTrue(siBadTex.IsActive(StandInKind::FaceMaskSizeMismatch),
 					L"Opus LOW-5: ProcessFrameGpu mismatched faceMaskTex MUST visibly engage StandInKind::FaceMaskSizeMismatch");
+			}
+		}
+
+		// =========================================================================
+		// 17. PROD-9.4 / #14b: C21 RGBA16F td.maps Contract, Format-Mismatch Fail-Closed,
+		//     FXC-Safe 65504.0 Saturation Telemetry, and C20 Late-Carry Shed Ordering
+		// =========================================================================
+		BEGIN_TEST_METHOD_ATTRIBUTE(C21TdMapsRgba16fContractSaturationAndC20LateCarryShedOrder)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(C21TdMapsRgba16fContractSaturationAndC20LateCarryShedOrder)
+		{
+			WarpGpuContext ctx;
+			const int w = 64, h = 64, cw = 4, ch = 4;
+			const ActiveRect full = ActiveRect::Full(w, h);
+			const CellMotionField stillMf = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+
+			struct OwnedTex
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				explicit OwnedTex(pl_gpu g) : gpu(g) {}
+				~OwnedTex() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+				OwnedTex(const OwnedTex&) = delete;
+				OwnedTex& operator=(const OwnedTex&) = delete;
+			};
+
+			const pl_fmt fmtR32    = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R32F);
+			const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RGBA32F);
+			const pl_fmt fmtTdMaps = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, kTdMapsTexFormat);
+			Assert::IsNotNull(fmtR32); Assert::IsNotNull(fmtRGBA32); Assert::IsNotNull(fmtTdMaps);
+
+			// (1) Negative control: passing RGBA32F out.tdMapsTex MUST fail closed visibly!
+			{
+				OwnedTex tRec(ctx.gpu), tRef(ctx.gpu), tOutY(ctx.gpu), tBadMaps(ctx.gpu);
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tRec.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tRef.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tOutY.tex, w, h, fmtR32, true, true, false, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tBadMaps.tex, cw, 3 * ch, fmtRGBA32, true, true, false, true));
+				const TdV2Plane base = RenderScene(w, h, 0.0, 0.0);
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tRec.tex, base));
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tRef.tex, base));
+
+				Config cfg = MakePreset(Preset::Reference, Mode::On);
+				GpuEngineGuard guard(ctx.gpu, cfg);
+				GpuFrameInput gi{};
+				gi.seq = 1801u; gi.w = w; gi.h = h;
+				gi.receivedYTex = tRec.tex; gi.cleanYTex = tRec.tex; gi.hasCleanSplit = true;
+				gi.activeRect = full;
+				gi.prevPeak = { tRef.tex, &stillMf, false };
+				gi.nextPeak = { tRef.tex, &stillMf, false };
+				GpuFrameOutput go{};
+				go.outputYTex = tOutY.tex;
+				go.tdMapsTex = tBadMaps.tex; // Wrong format: RGBA32F != kTdMapsTexFormat (RGBA16F)!
+				StandInRegistry si;
+				const bool ok = guard.engine.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gi, go, nullptr, &si);
+				Assert::IsFalse(ok, L"C21: RGBA32F out.tdMapsTex must fail closed");
+				Assert::IsFalse(go.succeeded, L"C21: RGBA32F out.tdMapsTex must set succeeded=false");
+				Assert::IsTrue(si.IsActive(StandInKind::GpuDispatchFailed),
+					L"C21: RGBA32F out.tdMapsTex mismatch must visibly engage GpuDispatchFailed");
+			}
+
+			// (2) High-variance (1e6 code^2) residual energy saturates cleanly to 65504.0f (finite, never +Inf/NaN)
+			//     and reports tdMapsResidualSaturatedCells > 0 on BOTH readbackCellDiagnostics=true and false!
+			{
+				TdV2Plane highCur(w, h, 0.0), highRef(w, h, 0.0);
+				for (int y = 0; y < h; ++y)
+				{
+					for (int x = 0; x < w; ++x)
+					{
+						// Checkerboard amplitude 2000 -> variance ~ 4e6 >> 65504.0 (FP16 max)!
+						const double checker = (((x + y) & 1) == 0) ? 2000.0 : -2000.0;
+						highCur.at(x, y) = 4096.0 + checker;
+						highRef.at(x, y) = 4096.0;
+					}
+				}
+				OwnedTex tRec(ctx.gpu), tRef(ctx.gpu), tOutY(ctx.gpu), tGoodMaps(ctx.gpu);
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tRec.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tRef.tex, w, h, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tOutY.tex, w, h, fmtR32, true, true, false, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tGoodMaps.tex, cw, 3 * ch, fmtTdMaps, true, true, false, true));
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tRec.tex, highCur));
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tRef.tex, highRef));
+
+				Config cfg = MakePreset(Preset::Reference, Mode::On);
+				cfg.sourceBits = 16;
+				cfg.enableCarryForward = false;
+				cfg.enableLongAnchor = false;
+				for (bool doReadback : { true, false })
+				{
+					GpuEngineGuard guard(ctx.gpu, cfg);
+					GpuFrameInput gi{};
+					gi.seq = doReadback ? 1811u : 1812u; gi.w = w; gi.h = h;
+					gi.receivedYTex = tRec.tex; gi.cleanYTex = tRec.tex; gi.hasCleanSplit = true;
+					gi.activeRect = full;
+					gi.prevPeak = { tRef.tex, &stillMf, false };
+					gi.nextPeak = { tRef.tex, &stillMf, false };
+					gi.hasStepPrior = true; gi.estimatedStepDelta = 64.0;
+					GpuFrameOutput go{};
+					go.outputYTex = tOutY.tex;
+					go.tdMapsTex = tGoodMaps.tex;
+					go.readbackCellDiagnostics = doReadback;
+					Assert::IsTrue(guard.engine.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gi, go, nullptr, nullptr),
+						L"C21: High-variance RGBA16F ProcessFrameGpu must succeed");
+					Assert::IsTrue(go.tdMapsResidualSaturatedCells > 0u,
+						L"C21: High-variance residual (>65504) must report tdMapsResidualSaturatedCells > 0");
+					std::vector<float> mapsRaw(static_cast<size_t>(cw * 3 * ch * 4), 0.0f);
+					Assert::IsTrue(Detail::DownloadTdMapsFloats(ctx.gpu, tGoodMaps.tex, mapsRaw.data()));
+					for (float v : mapsRaw)
+					{
+						Assert::IsTrue(std::isfinite(v), L"C21: RGBA16F td.maps must never overflow to +Inf or NaN");
+						Assert::IsTrue(std::fabs(v) <= kTdMapsHalfMax + 1e-3f,
+							L"C21: RGBA16F td.maps values must stay clamped within +/-65504.0");
+					}
+				}
+			}
+
+			// (3) C20: Unified MakeVramUserForConfig sheds lateCarryBytes FIRST before chroma and luma!
+			{
+				const Config cfg4k = MakeRealTime4k60Preset(Mode::On);
+				const uint64_t lateCarryBytes = TdV2GpuLateCarryController::EstimatedPersistentVramBytes(3840, 2160);
+				Assert::IsTrue(lateCarryBytes > 0u, L"Late carry persistent VRAM estimate must be > 0");
+				const VpSkeleton::VramUser uNoLc = TdV2GpuEngine::MakeVramUserForConfig(
+					3840, 2160, DeliveredChromaFormat::Yuv420, ChromaSubsampling::Yuv420, cfg4k, false, false, 0u);
+				const VpSkeleton::VramUser uWithLc = TdV2GpuEngine::MakeVramUserForConfig(
+					3840, 2160, DeliveredChromaFormat::Yuv420, ChromaSubsampling::Yuv420, cfg4k, false, false, lateCarryBytes);
+				Assert::AreEqual(static_cast<int>(VpSkeleton::kUserTemporalDetail), static_cast<int>(uWithLc.id));
+				Assert::AreEqual(uNoLc.levels.size() + 1u, uWithLc.levels.size(),
+					L"C20: Passing lateCarryBytes must add one shed level ahead of chroma+luma");
+				Assert::AreEqual(uNoLc.levels[0] + lateCarryBytes, uWithLc.levels[0],
+					L"C20: Top VRAM level must equal luma + chroma + lateCarryBytes");
+				Assert::AreEqual(uNoLc.levels[0], uWithLc.levels[1],
+					L"C20: First shed step must drop lateCarryBytes while keeping luma + chroma intact");
+				for (size_t i = 1; i < uWithLc.levels.size(); ++i)
+					Assert::IsTrue(uWithLc.levels[i] < uWithLc.levels[i - 1],
+						L"C20: VRAM shed levels must be strictly decreasing");
+				Assert::AreEqual(static_cast<uint64_t>(0u), uWithLc.levels.back(),
+					L"C20: Final VRAM shed level must be 0");
+			}
+		}
+
+		// =========================================================================
+		// 18. PROD-9.5 / #10c: Multi-Frame DPB anchorHomography_ Chain, Flash Break,
+		//     StandInKind::AnchorHomographyChainAbsent, and CPU-vs-GPU WARP Parity
+		// =========================================================================
+		BEGIN_TEST_METHOD_ATTRIBUTE(DpbAnchorHomographyChainFlashInvalidationAndCpuGpuParity)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DpbAnchorHomographyChainFlashInvalidationAndCpuGpuParity)
+		{
+			WarpGpuContext ctx;
+			const int w = 64, h = 64, cw = 4, ch = 4;
+			const ActiveRect full = ActiveRect::Full(w, h);
+			const double stepDx = 0.75, stepDy = -0.5;
+			Homography3x3 stepH{};
+			stepH.valid = true;
+			stepH.h = { 1.0, 0.0, -stepDx, 0.0, 1.0, -stepDy, 0.0, 0.0, 1.0 };
+
+			Config cfg = MakePreset(Preset::Reference, Mode::On);
+			cfg.enableLongAnchor = false;
+			cfg.enableCarryForward = false;
+			cfg.enableAnchoredCarry = true;
+			cfg.enableDpbDetailBankV2 = true;
+			cfg.enableDpbHomographyTracking = true;
+
+			TdV2ReferenceEngine cpuEng(cfg);
+			GpuEngineGuard gpuGuard(ctx.gpu, cfg);
+
+			const CellMotionField zeroMv = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Camera);
+			// Frame 0: confirmed peak seeds DPB bank and resets anchorHomography_ = Identity.
+			const TdV2Plane f0Master = RenderScene(w, h, 0.0, 0.0);
+			{
+				FrameProcessInput in0{};
+				in0.seq = 0; in0.receivedY = f0Master; in0.cleanY = f0Master; in0.hasCleanSplit = true;
+				in0.activeRect = full; in0.isConfirmedPeak = true;
+				const FrameProcessResult c0 = cpuEng.ProcessFrame(in0);
+				const GpuProcessResult g0 = gpuGuard.engine.ProcessFrame(ctx.gpu, ctx.dispatch, in0, nullptr, nullptr);
+				Assert::IsTrue(g0.succeeded);
+				Assert::IsTrue(MaxAbsDiffFull(c0.outputY, g0.outputY) <= kGpuCpuParityTol);
+			}
+
+			// Frames 1..4: compose per-frame stepCameraHomography across 4 frames; verify dpbHomographyUsed & <= 1e-3 parity!
+			for (int f = 1; f <= 4; ++f)
+			{
+				const TdV2Plane curM = RenderScene(w, h, f * stepDx, f * stepDy);
+				const TdV2Plane curV = AddCodingDamage(curM, 12.0, static_cast<uint32_t>(1900 + f), 0.0, full);
+				const TdV2Plane refM = RenderScene(w, h, (f - 1) * stepDx, (f - 1) * stepDy);
+				const CellMotionField prevMv = CellMotionField::Uniform(cw, ch, -stepDx, -stepDy, -stepDx, -stepDy, RegionMotionClass::Camera);
+				const CellMotionField ancMv  = CellMotionField::Uniform(cw, ch, -f * stepDx, -f * stepDy, -f * stepDx, -f * stepDy, RegionMotionClass::Camera);
+
+				FrameProcessInput inF{};
+				inF.seq = static_cast<uint64_t>(f);
+				inF.receivedY = curV; inF.cleanY = curV; inF.hasCleanSplit = true;
+				inF.activeRect = full;
+				inF.hasStepPrior = true; inF.estimatedStepDelta = 24.0;
+				inF.prevPeak = { &refM, &prevMv, false };
+				inF.hasAnchorComposedMotion = true;
+				inF.anchorComposedMotion = ancMv;
+				inF.stepCameraHomography = stepH;
+
+				StandInRegistry cSi, gSi;
+				const FrameProcessResult cRes = cpuEng.ProcessFrame(inF, &cSi);
+				const GpuProcessResult gRes = gpuGuard.engine.ProcessFrame(ctx.gpu, ctx.dispatch, inF, nullptr, &gSi);
+				Assert::IsTrue(gRes.succeeded, L"DPB H-chain GPU ProcessFrame failed");
+				Assert::IsTrue(cRes.dpbHomographyUsed && gRes.dpbHomographyUsed,
+					L"PROD-9.5: DPB multi-frame anchorHomography_ must be active on both CPU and GPU");
+				Assert::IsFalse(cSi.IsActive(StandInKind::AnchorHomographyChainAbsent) ||
+				                gSi.IsActive(StandInKind::AnchorHomographyChainAbsent),
+					L"Healthy step H-chain must not report AnchorHomographyChainAbsent");
+				Assert::IsTrue(MaxAbsDiffFull(cRes.outputY, gRes.outputY) <= kGpuCpuParityTol,
+					FormatMsg("PROD-9.5: DPB H-chain frame %.0f CPU vs GPU diff=%.6f > 1e-3",
+						static_cast<double>(f), MaxAbsDiffFull(cRes.outputY, gRes.outputY)).c_str());
+			}
+
+			// Frame 5: Flash frame breaks anchorHomography_ identically on CPU & GPU!
+			{
+				const TdV2Plane flashY(w, h, 900.0);
+				FrameProcessInput inFlash{};
+				inFlash.seq = 5; inFlash.receivedY = flashY; inFlash.cleanY = flashY; inFlash.hasCleanSplit = true;
+				inFlash.activeRect = full; inFlash.isFlashFrame = true;
+				const FrameProcessResult cF = cpuEng.ProcessFrame(inFlash);
+				const GpuProcessResult gF = gpuGuard.engine.ProcessFrame(ctx.gpu, ctx.dispatch, inFlash, nullptr, nullptr);
+				Assert::IsTrue(cF.flashAbstained && gF.succeeded && gF.flashAbstained);
+			}
+
+			// Frame 6 (post-flash): anchorHomography_ was broken by flash -> MUST NOT reuse stale pre-flash H,
+			// and MUST visibly report AnchorHomographyChainAbsent on BOTH CPU and GPU while matching <= 1e-3!
+			{
+				const TdV2Plane curM6 = RenderScene(w, h, 6.0 * stepDx, 6.0 * stepDy);
+				const TdV2Plane curV6 = AddCodingDamage(curM6, 12.0, 1906u, 0.0, full);
+				const TdV2Plane refM5 = RenderScene(w, h, 5.0 * stepDx, 5.0 * stepDy);
+				const CellMotionField prevMv = CellMotionField::Uniform(cw, ch, -stepDx, -stepDy, -stepDx, -stepDy, RegionMotionClass::Camera);
+				const CellMotionField ancMv6 = CellMotionField::Uniform(cw, ch, -6.0 * stepDx, -6.0 * stepDy, -6.0 * stepDx, -6.0 * stepDy, RegionMotionClass::Camera);
+
+				FrameProcessInput in6{};
+				in6.seq = 6; in6.receivedY = curV6; in6.cleanY = curV6; in6.hasCleanSplit = true;
+				in6.activeRect = full; in6.hasStepPrior = true; in6.estimatedStepDelta = 24.0;
+				in6.prevPeak = { &refM5, &prevMv, false };
+				in6.hasAnchorComposedMotion = true;
+				in6.anchorComposedMotion = ancMv6;
+				in6.stepCameraHomography = stepH; // Even with valid stepH, broken chain stays invalid until next re-anchor!
+
+				StandInRegistry cSi6, gSi6;
+				const FrameProcessResult c6 = cpuEng.ProcessFrame(in6, &cSi6);
+				const GpuProcessResult g6 = gpuGuard.engine.ProcessFrame(ctx.gpu, ctx.dispatch, in6, nullptr, &gSi6);
+				Assert::IsTrue(g6.succeeded);
+				Assert::IsFalse(c6.dpbHomographyUsed || g6.dpbHomographyUsed,
+					L"PROD-9.5: Flash-broken anchorHomography_ chain MUST NOT reuse stale pre-flash homography");
+				Assert::IsTrue(cSi6.IsActive(StandInKind::AnchorHomographyChainAbsent) &&
+				               gSi6.IsActive(StandInKind::AnchorHomographyChainAbsent),
+					L"PROD-9.5: Broken anchorHomography_ chain must visibly report AnchorHomographyChainAbsent on CPU & GPU");
+				Assert::IsTrue(MaxAbsDiffFull(c6.outputY, g6.outputY) <= kGpuCpuParityTol,
+					L"PROD-9.5: Post-flash CPU vs GPU parity > 1e-3");
 			}
 		}
 	};

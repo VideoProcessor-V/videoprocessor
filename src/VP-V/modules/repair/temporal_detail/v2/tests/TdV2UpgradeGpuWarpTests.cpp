@@ -1077,11 +1077,9 @@ public:
 				Assert::IsTrue(gpuOn.succeeded && gpuOnLow.succeeded && gpuOff.succeeded && gpuOffLow.succeeded);
 				Assert::IsTrue(stGpuOn.IsActive(StandInKind::RegionMapsDerived),
 					L"GPU enableRegionTailoring without external maps must engage RegionMapsDerived");
-				if (pr == Preset::Reference)
-				{
-					Assert::IsTrue(MaxAbsPlaneDiff(cpuOn.outputY, gpuOn.outputY) <= kParityTol,
-						WMsg("GPU Reference region_tailoring parity diff=%.6f", MaxAbsPlaneDiff(cpuOn.outputY, gpuOn.outputY)).c_str());
-				}
+				Assert::IsTrue(MaxAbsPlaneDiff(cpuOn.outputY, gpuOn.outputY) <= kParityTol,
+					WMsg("GPU region_tailoring parity diff=%.6f (preset=%d)",
+						MaxAbsPlaneDiff(cpuOn.outputY, gpuOn.outputY), static_cast<int>(pr)).c_str());
 
 				double maxGpuHaloOn = 0.0, maxGpuHaloOff = 0.0;
 				for (int y = 8; y < h - 8; ++y)
@@ -1454,10 +1452,10 @@ public:
 				curArena.BeginFrame();
 				const GpuProcessResult gpuDeb = gDeb.eng.ProcessFrame(ctx.gpu, ctx.dispatch, debIn, &curArena);
 				Assert::IsTrue(gpuDeb.succeeded);
-				// Preset::Reference matches full-res CPU <= 1e-3; Preset::RealTime uses SC-05 half-res L/D3 split (~0.04 code shift on 6-code steps).
-				const double debTol = (pr == Preset::Reference) ? kParityTol : 0.08;
-				Assert::IsTrue(MaxAbsPlaneDiff(cpuDeb.outputY, gpuDeb.outputY) <= debTol,
-					WMsg("H2 td_region_deband CPU-vs-GPU parity diff=%.6f", MaxAbsPlaneDiff(cpuDeb.outputY, gpuDeb.outputY)).c_str());
+				// Both Preset::Reference and Preset::RealTime (SC-05 CPU+GPU half-res L/D3 twin) match CPU within <= 1e-3.
+				Assert::IsTrue(MaxAbsPlaneDiff(cpuDeb.outputY, gpuDeb.outputY) <= kParityTol,
+					WMsg("H2 td_region_deband CPU-vs-GPU parity diff=%.6f (preset=%d)",
+						MaxAbsPlaneDiff(cpuDeb.outputY, gpuDeb.outputY), static_cast<int>(pr)).c_str());
 
 				for (size_t ci = 0; ci < nDebCells; ++ci)
 				{
@@ -1465,9 +1463,8 @@ public:
 					const uint32_t gMask = static_cast<uint32_t>(std::lround(gpuDeb.tdMaps[ci].f[TdMapsView::kBandMask]));
 					Assert::AreEqual(cMask & kTdMapsBandMaskRegionDebandBit, gMask & kTdMapsBandMaskRegionDebandBit,
 						L"CPU and GPU td.maps kBandMask deband bit (8u) must match on every cell");
-					const float stabTol = (pr == Preset::Reference) ? 1e-3f : 2e-2f;
-					Assert::IsTrue(std::fabs(cpuDeb.tdMaps[ci].f[TdMapsView::kStability] - gpuDeb.tdMaps[ci].f[TdMapsView::kStability]) <= stabTol,
-						L"CPU and GPU td.maps kStability must match");
+					Assert::IsTrue(std::fabs(cpuDeb.tdMaps[ci].f[TdMapsView::kStability] - gpuDeb.tdMaps[ci].f[TdMapsView::kStability]) <= 1e-3f,
+						L"CPU and GPU td.maps kStability must match within 1e-3 on both presets");
 				}
 				const uint32_t topMask = static_cast<uint32_t>(std::lround(gpuDeb.tdMaps[1].f[TdMapsView::kBandMask]));
 				Assert::IsTrue((topMask & kTdMapsBandMaskRegionDebandBit) != 0u,

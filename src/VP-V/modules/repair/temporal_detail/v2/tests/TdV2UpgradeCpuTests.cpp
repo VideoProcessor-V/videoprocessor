@@ -874,39 +874,14 @@ public:
 
 		auto compute05To4HzEnergy = [&](const std::vector<TdV2Plane>& seq) -> double
 		{
-			const size_t nCells = static_cast<size_t>(cw * ch);
-			std::vector<double> means(static_cast<size_t>(T) * nCells, 0.0);
+			std::vector<const double*> planes(static_cast<size_t>(T)), refs(static_cast<size_t>(T), master.v.data());
 			for (int t = 0; t < T; ++t)
-			{
-				for (int cy = 0; cy < ch; ++cy)
-				{
-					for (int cx = 0; cx < cw; ++cx)
-					{
-						double s = 0.0;
-						for (int y = cy * cellPx; y < (cy + 1) * cellPx; ++y)
-							for (int x = cx * cellPx; x < (cx + 1) * cellPx; ++x)
-								s += (seq[t].at(x, y) - master.at(x, y));
-						means[static_cast<size_t>(t) * nCells + static_cast<size_t>(cy) * cw + cx] = s / 256.0;
-					}
-				}
-			}
-			double power = 0.0;
-			for (int k = 1; k <= 8; ++k) // k * (24 / 48) = 0.5 .. 4.0 Hz
-			{
-				for (size_t c = 0; c < nCells; ++c)
-				{
-					double re = 0.0, im = 0.0;
-					for (int t = 0; t < T; ++t)
-					{
-						const double ang = (2.0 * kPi * static_cast<double>(k * t)) / static_cast<double>(T);
-						const double v = means[static_cast<size_t>(t) * nCells + c];
-						re += v * std::cos(ang);
-						im -= v * std::sin(ang);
-					}
-					power += (re * re + im * im) / static_cast<double>(T * T);
-				}
-			}
-			return power / static_cast<double>(nCells);
+				planes[static_cast<size_t>(t)] = seq[static_cast<size_t>(t)].v.data();
+			const FlickerBandReport rep = ComputeFlickerBandEnergyOfPlanes(
+				planes.data(), refs.data(), static_cast<size_t>(T), w, h, cellPx, fps);
+			Assert::IsTrue(rep.valid && rep.nonFiniteCount == 0u,
+				L"Production ComputeFlickerBandEnergyOfPlanes must succeed cleanly on finite sequence");
+			return rep.energy;
 		};
 
 		const CellMotionField stillMv = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);

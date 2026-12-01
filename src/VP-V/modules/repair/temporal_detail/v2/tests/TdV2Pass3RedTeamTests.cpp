@@ -498,7 +498,9 @@ public:
 
 			if (seqId == 2u)
 			{
-				Assert::IsTrue(goC.bandRingHits >= 2u, L"Expected >= 2 bandRing_ reference hits on second frame");
+				// C22: Non-zero moving references MUST bypass pre-warp bandRing_ and route through exact warp->decompose!
+				Assert::IsTrue(goC.bandRingWarpFallbackRefs >= 2u && goC.bandRingServedRefs == 0u,
+					L"C22: Non-zero moving references must route through exact warp->decompose fallback");
 				Assert::AreEqual(goU.borderBilinearPixels, goC.borderBilinearPixels, L"Border bilinear flag count must match uncached");
 				Assert::AreEqual(static_cast<size_t>(0), goC.guardViolationCells, L"Zero-grain clean-split must have 0 guard violations");
 			}
@@ -511,8 +513,8 @@ public:
 		Assert::IsTrue(seamDiffHardVsSmooth > 0.25,
 			WMsg("Negative control failed: hard-stepped MV seam RMS diff=%.5f too small", seamDiffHardVsSmooth).c_str());
 		const double seamRmsCachedVsUncached = RmsPlaneDiff(pCached, pUncached, 26, 8, 38, 40);
-		Assert::IsTrue(seamRmsCachedVsUncached <= 0.15,
-			WMsg("Pass 3A Reference bandRing smooth MV seam RMS diff=%.5f vs uncached", seamRmsCachedVsUncached).c_str());
+		Assert::IsTrue(seamRmsCachedVsUncached <= kRefParityTol,
+			WMsg("Pass 3A Reference C22 bandRing smooth MV seam RMS diff=%.6f vs uncached (> 1e-3)", seamRmsCachedVsUncached).c_str());
 
 		// (B) Preset::Reference 4x4 Catmull-Rom cubic parity on half-pel (0.5, 0.5) shift + negative control vs RealTime 2x2 bilinear:
 		const CellMotionField halfPelMv = CellMotionField::Uniform(cw, ch, 0.5, 0.5, 0.5, 0.5, RegionMotionClass::Camera);
@@ -585,7 +587,8 @@ public:
 		giH.seq = 2;
 		agRef.arena.BeginFrame();
 		Assert::IsTrue(gRefC.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, giH, goRC, &agRef.arena));
-		Assert::IsTrue(goRC.bandRingHits >= 2u, L"Preset::Reference bandRing_ did not hit on frame 2");
+		Assert::IsTrue(goRC.bandRingWarpFallbackRefs >= 2u && goRC.bandRingServedRefs == 0u,
+			L"C22: Subpixel half-pel references must route through exact warp->decompose");
 
 		agRtBilin.arena.BeginFrame();
 		giH.seq = 1;
@@ -599,8 +602,8 @@ public:
 		Assert::IsTrue(errBilin > errCubic + 0.15,
 			WMsg("Negative control: 2x2 bilinear err=%.4f should exceed 4x4 Catmull-Rom err=%.4f on half-pel H-band", errBilin, errCubic).c_str());
 		const double refRingVsCpuRms = RmsPlaneDiff(pRefC, cpuHalfRes.outputY, 8, 8, w - 8, h - 8);
-		Assert::IsTrue(refRingVsCpuRms <= 0.25 * kDefaultStepPriorLsb,
-			WMsg("Preset::Reference bandRing Catmull-Rom RMS diff vs CPU=%.5f", refRingVsCpuRms).c_str());
+		Assert::IsTrue(refRingVsCpuRms <= kRefParityTol,
+			WMsg("Preset::Reference C22 bandRing Catmull-Rom RMS diff vs CPU=%.6f (> 1e-3)", refRingVsCpuRms).c_str());
 		Assert::IsTrue(MaxAbsPlaneDiff(pRefU, cpuHalfRes.outputY) <= kRefParityTol, L"Uncached Reference GPU vs CPU exceeded 1e-3");
 
 		// (C) cleanSeq == kInvalidBandRingSeq (UINT64_MAX) prevents stale aliasing on recycled seq==0 pl_tex!
@@ -820,7 +823,10 @@ public:
 			Assert::IsTrue(gHard.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gi, goH, &agRt.arena));
 
 			if (seqId == 2u)
-				Assert::IsTrue(goC.bandRingHits >= 2u, L"Expected >= 2 RealTime bandRing_ hits on frame 2");
+			{
+				Assert::IsTrue(goC.bandRingWarpFallbackRefs >= 2u && goC.bandRingServedRefs == 0u,
+					L"C22: Non-zero moving RealTime refs must route through exact warp->decompose");
+			}
 		}
 
 		const TdV2Plane pUncached = DownloadR32Tex(ctx.gpu, tOutUncached.tex);
@@ -830,8 +836,8 @@ public:
 		Assert::IsTrue(seamDiffHardVsSmooth > 0.25,
 			WMsg("Negative control failed: RealTime hard-stepped MV seam RMS diff=%.5f too small", seamDiffHardVsSmooth).c_str());
 		const double seamRmsCachedVsUncached = RmsPlaneDiff(pCached, pUncached, 26, 8, 38, 40);
-		Assert::IsTrue(seamRmsCachedVsUncached <= 0.15,
-			WMsg("Pass 3A RealTime bandRing smooth MV seam ghosting RMS=%.5f vs uncached", seamRmsCachedVsUncached).c_str());
+		Assert::IsTrue(seamRmsCachedVsUncached <= kRefParityTol,
+			WMsg("Pass 3A RealTime C22 bandRing smooth MV seam RMS=%.6f vs uncached (> 1e-3)", seamRmsCachedVsUncached).c_str());
 	}
 
 	// =========================================================================
@@ -1047,8 +1053,10 @@ public:
 					static_cast<double>(goC.nonFiniteCells), static_cast<double>(goU.nonFiniteCells), maxDiff).c_str());
 			Assert::IsTrue(regC.IsActive(StandInKind::NonFiniteClosure),
 				L"HIGH-A BUG (BLOCKER-1c): bandRing_ failed to engage StandInKind::NonFiniteClosure on NaN ref texel");
-			Assert::IsTrue(maxDiff <= 0.25,
-				WMsg("HIGH-A BUG (BLOCKER-1c): bandRing_ smeared NaN->0 black hole into outputY (maxDiff=%.4f vs uncached)", maxDiff).c_str());
+			Assert::IsTrue(goC.bandRingServedRefs >= 2u,
+				L"Static identity zeroMv refs must still be served directly by bandRing_");
+			Assert::IsTrue(maxDiff <= kRefParityTol,
+				WMsg("HIGH-A BUG (BLOCKER-1c): bandRing_ diverged from uncached on NaN ref texel (maxDiff=%.6f > 1e-3)", maxDiff).c_str());
 		}
 	}
 
@@ -1159,8 +1167,9 @@ public:
 		const double gainClampedNeg = RmsPlaneDiff(deepValleyCur, master, 8, 8, w - 8, h - 8) - RmsPlaneDiff(pRoleClampedNeg, master, 8, 8, w - 8, h - 8);
 		Assert::IsTrue(gainIso > gainClampedNeg + 0.5,
 			WMsg("Role isolation failed: NonReference valley gain=%.4f vs Peak-clamped negative control=%.4f", gainIso, gainClampedNeg).c_str());
-		Assert::IsTrue(RmsPlaneDiff(pRoleIso, cpuValRes.outputY, 8, 8, w - 8, h - 8) <= 0.15,
-			L"RealTime GPU role-isolated valley diverged from CPU");
+		Assert::IsTrue(RmsPlaneDiff(pRoleIso, cpuValRes.outputY, 8, 8, w - 8, h - 8) <= kRefParityTol,
+			WMsg("RealTime GPU role-isolated valley diverged from CPU (SC-05 parity): rms=%.6f",
+				RmsPlaneDiff(pRoleIso, cpuValRes.outputY, 8, 8, w - 8, h - 8)).c_str());
 
 		LumaGpuGuard gPostCap(ctx.gpu, cfgRt);
 		LumaGpuGuard gUncappedRef(ctx.gpu, cfgRt);
@@ -1282,8 +1291,8 @@ public:
 				const double cpuDeltaRms = RmsPlaneDiff(cpuRes.outputY, deepVal, 8, 8, w - 8, h - 8);
 				const double gpuDeltaRms = RmsPlaneDiff(gpuOut2, deepVal, 8, 8, w - 8, h - 8);
 				Assert::IsTrue(cpuRes.empiricalOwnError.heldFromHistory, L"CPU Frame 2 must hold Frame 1 A2e prior");
-				Assert::IsTrue(std::fabs(cpuDeltaRms - gpuDeltaRms) <= 0.15,
-					WMsg("HIGH-B BUG (BLOCKER-2c): GPU dropped Frame 1 A2e prior under ebHistResetPending_! Frame-2 K=1 gpuDeltaRms=%.4f vs cpuDeltaRms=%.4f",
+				Assert::IsTrue(std::fabs(cpuDeltaRms - gpuDeltaRms) <= kRefParityTol,
+					WMsg("HIGH-B BUG (BLOCKER-2c): GPU dropped Frame 1 A2e prior or diverged from CPU! Frame-2 K=1 gpuDeltaRms=%.6f vs cpuDeltaRms=%.6f",
 						gpuDeltaRms, cpuDeltaRms).c_str());
 			}
 		}
@@ -1332,8 +1341,8 @@ public:
 				const TdV2Plane gpuOut3 = DownloadR32Tex(ctx.gpu, tOut.tex);
 				const double rmsVsCpu = RmsPlaneDiff(gpuOut3, cpuRes.outputY, 8, 8, w - 8, h - 8);
 				Assert::IsTrue(cpuRes.empiricalOwnError.cappedByHistory, L"CPU Frame 3 must be capped by 2-sample history");
-				Assert::IsTrue(rmsVsCpu <= 0.15,
-					WMsg("HIGH-B BUG (BLOCKER-2c): GPU Frame 3 uncapped (nCap=1 instead of 2)! rmsVsCpu=%.4f", rmsVsCpu).c_str());
+				Assert::IsTrue(rmsVsCpu <= kRefParityTol,
+					WMsg("HIGH-B BUG (BLOCKER-2c): GPU Frame 3 uncapped or diverged from CPU! rmsVsCpu=%.6f", rmsVsCpu).c_str());
 			}
 		}
 	}
@@ -2838,6 +2847,220 @@ public:
 		Assert::IsTrue(std::fabs(cpuRatio - 0.4) <= 0.04,
 			WMsg("HIGH-C BUG (TdV2Chroma.h:4174 missing !reuseLumaW): CPU Chroma double-tapered by fadeKeep^2! cpuRatio=%.4f (0.4^2=0.16) vs gpuRatio=%.4f",
 				cpuRatio, gpuRatio).c_str());
+	}
+
+	// =========================================================================
+	// 12. PROD-9.3 / #7: MakeRealTime4k60Preset CPU-vs-GPU WARP Parity,
+	//     C22 bandRing_ Static-Serve vs Moving/Homography/Invalid-Cell Fallback,
+	//     Phase A F4/F6 tdMaps Preservation, and SC-05 Negative Control
+	// =========================================================================
+	BEGIN_TEST_METHOD_ATTRIBUTE(Pass3A_RealTime4k60_C22BandRing_Sc05Parity_PhaseAF4F6_AndInvalidMotionFallback)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(Pass3A_RealTime4k60_C22BandRing_Sc05Parity_PhaseAF4F6_AndInvalidMotionFallback)
+	{
+		using namespace TdV2Pass3RedNs;
+		WarpContext ctx;
+		constexpr int w = 64, h = 64, cellPx = kCanonicalBlockPx;
+		const int cw = w / cellPx, ch = h / cellPx;
+
+		const TdV2Plane master = SampleMasterGrid(w, h, 0.0, 0.0);
+		const TdV2Plane curVal = DegradeValley(master, 14.0, 9101u);
+		const TdV2Plane refA = AddUniformDither(master, 1.0, 9102u);
+		const TdV2Plane refB = AddUniformDither(master, 1.0, 9103u);
+		const TdV2Plane refMoveA = SampleMasterGrid(w, h, -1.25, 0.75);
+		const TdV2Plane refMoveB = SampleMasterGrid(w, h, 1.25, -0.75);
+
+		const CellMotionField zeroMv = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+		const CellMotionField moveMvA = CellMotionField::Uniform(cw, ch, 1.25, -0.75, 1.25, -0.75, RegionMotionClass::Camera);
+		const CellMotionField moveMvB = CellMotionField::Uniform(cw, ch, -1.25, 0.75, -1.25, 0.75, RegionMotionClass::Camera);
+		CellMotionField invalidCellMv = zeroMv;
+		invalidCellMv.valid[0] = 0u; // Negative control: zero MV but invalid cell MUST NOT use pre-warp bandRing_!
+
+		// Derived norm16 band quantization ceiling for 10-bit signed M/H (2 * 1023 / 65535 = 0.03122/LSB, 4-LSB envelope = 0.125).
+		const double kNorm16ParityBound = 4.0 * (2.0 * PeakCodeForBits(10) / 65535.0);
+
+		TexGuard tCur = UploadR32Tex(ctx.gpu, curVal);
+		TexGuard tRefA = UploadR32Tex(ctx.gpu, refA);
+		TexGuard tRefB = UploadR32Tex(ctx.gpu, refB);
+		TexGuard tMoveA = UploadR32Tex(ctx.gpu, refMoveA);
+		TexGuard tMoveB = UploadR32Tex(ctx.gpu, refMoveB);
+		TexGuard tOut = CreateStorableTex(ctx.gpu, w, h, VpSkeleton::TexFormat::R32F);
+		TexGuard tMaps = CreateStorableTex(ctx.gpu, cw, 3 * ch, kTdMapsTexFormat);
+
+		auto makeInputs = [&](uint64_t seq, const TdV2Plane& rA, const TdV2Plane& rB,
+		                      pl_tex trA, pl_tex trB, uint64_t seqA, uint64_t seqB,
+		                      const CellMotionField& mA, const CellMotionField& mB,
+		                      const Homography3x3& hA, const Homography3x3& hB,
+		                      FrameProcessInput& outCpu, GpuFrameInput& outGpu)
+		{
+			outCpu = FrameProcessInput{};
+			outCpu.seq = seq;
+			outCpu.receivedY = curVal;
+			outCpu.cleanY = curVal;
+			outCpu.hasCleanSplit = true;
+			outCpu.hasStepPrior = true;
+			outCpu.estimatedStepDelta = 14.0;
+			outCpu.frameRole = QualityPattern::FrameRole::NonReference;
+			outCpu.prevPeak = { &rA, &mA, false, hA };
+			outCpu.nextPeak = { &rB, &mB, false, hB };
+
+			outGpu = GpuFrameInput{};
+			outGpu.seq = seq;
+			outGpu.w = w;
+			outGpu.h = h;
+			outGpu.receivedYTex = tCur.tex;
+			outGpu.cleanYTex = tCur.tex;
+			outGpu.hasCleanSplit = true;
+			outGpu.hasStepPrior = true;
+			outGpu.estimatedStepDelta = 14.0;
+			outGpu.frameRole = QualityPattern::FrameRole::NonReference;
+			outGpu.prevPeak.cleanTex = trA;
+			outGpu.prevPeak.cleanSeq = seqA;
+			outGpu.prevPeak.motion = &mA;
+			outGpu.prevPeak.cameraHomography = hA;
+			outGpu.nextPeak.cleanTex = trB;
+			outGpu.nextPeak.cleanSeq = seqB;
+			outGpu.nextPeak.motion = &mB;
+			outGpu.nextPeak.cameraHomography = hB;
+		};
+
+		// (1) Shipping MakeRealTime4k60Preset (norm16 bands + bandRing + Phase A early-out + bilinear warp):
+		{
+			Config cfg4k = MakeRealTime4k60Preset(Mode::On);
+			cfg4k.enableCarryForward = false;
+			ArenaGuard ag(ctx.gpu);
+			Assert::IsTrue(ag.arena.Reserve(VpSkeleton::PlanArena(
+				TdV2GpuEngine::ArenaRequestsForConfig(ctx.gpu, w, h, cfg4k), VpSkeleton::Tier::T2)));
+			TdV2ReferenceEngine cpu4k(cfg4k);
+			LumaGpuGuard gpu4k(ctx.gpu, cfg4k);
+
+			const Homography3x3 noH{};
+			// (1a) Static identity refs: bandRing_ serves directly and hits on frame 2; Phase A preserves F4/F6 tdMaps!
+			for (uint64_t s = 1; s <= 2; ++s)
+			{
+				FrameProcessInput ci; GpuFrameInput gi;
+				makeInputs(s, refA, refB, tRefA.tex, tRefB.tex, 100u, 101u, zeroMv, zeroMv, noH, noH, ci, gi);
+				const FrameProcessResult cRes = cpu4k.ProcessFrame(ci);
+				GpuFrameOutput go{};
+				go.outputYTex = tOut.tex;
+				go.tdMapsTex = tMaps.tex;
+				go.readbackCellDiagnostics = true;
+				ag.arena.BeginFrame();
+				Assert::IsTrue(gpu4k.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gi, go, &ag.arena));
+				Assert::AreEqual(static_cast<uint64_t>(2u), go.bandRingServedRefs,
+					L"4K60 static identity refs must be served from bandRing_");
+				Assert::AreEqual(static_cast<uint64_t>(0u), go.bandRingWarpFallbackRefs,
+					L"4K60 static identity refs must not trigger warp fallback");
+				if (s == 2u)
+				{
+					Assert::IsTrue(go.bandRingHits >= 2u, L"4K60 static refs must hit bandRing_ on frame 2");
+					const TdV2Plane gPlane = DownloadR32Tex(ctx.gpu, tOut.tex);
+					const double maxDiff = MaxAbsPlaneDiff(cRes.outputY, gPlane);
+					Assert::IsTrue(maxDiff <= kNorm16ParityBound,
+						WMsg("4K60 static CPU vs GPU parity exceeded norm16 bound: maxDiff=%.5f > %.5f",
+							maxDiff, kNorm16ParityBound).c_str());
+
+					// Phase A F4/F6 tdMaps preservation check: active cells have non-zero kBandMask and finite kStability!
+					std::vector<float> mapsRaw(static_cast<size_t>(cw) * static_cast<size_t>(3 * ch) * 4u, 0.0f);
+					Assert::IsTrue(Detail::DownloadTdMapsFloats(ctx.gpu, tMaps.tex, mapsRaw.data()),
+						L"DownloadTdMapsFloats failed on 4K60 RGBA16F tdMaps");
+					Assert::AreEqual(static_cast<size_t>(cw * ch), go.tdMaps.size(),
+						L"4K60 readbackCellDiagnostics must unpack all cw*ch tdMaps cells");
+					int activeMaskCells = 0;
+					for (int ciIdx = 0; ciIdx < cw * ch; ++ciIdx)
+					{
+						const float mVal = go.tdMaps[static_cast<size_t>(ciIdx)].f[TdMapsView::kBandMask];
+						const float sVal = go.tdMaps[static_cast<size_t>(ciIdx)].f[TdMapsView::kStability];
+						Assert::IsTrue(std::isfinite(mVal) && std::isfinite(sVal), L"4K60 tdMaps must be finite");
+						if (static_cast<uint32_t>(std::lround(mVal)) != 0u)
+							++activeMaskCells;
+					}
+					Assert::IsTrue(activeMaskCells > 0, L"4K60 Phase A must populate non-zero tdMaps kBandMask on active cells");
+				}
+			}
+
+			// (1b) Moving refs: C22 routes to exact warp->decompose fallback with zero 3.54-code divergence!
+			{
+				FrameProcessInput ci; GpuFrameInput gi;
+				makeInputs(3, refMoveA, refMoveB, tMoveA.tex, tMoveB.tex, 200u, 201u, moveMvA, moveMvB, noH, noH, ci, gi);
+				const FrameProcessResult cRes = cpu4k.ProcessFrame(ci);
+				GpuFrameOutput go{}; go.outputYTex = tOut.tex;
+				ag.arena.BeginFrame();
+				Assert::IsTrue(gpu4k.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gi, go, &ag.arena));
+				Assert::AreEqual(static_cast<uint64_t>(0u), go.bandRingServedRefs);
+				Assert::AreEqual(static_cast<uint64_t>(2u), go.bandRingWarpFallbackRefs,
+					L"4K60 moving refs must trigger C22 warp->decompose fallback");
+				const TdV2Plane gPlane = DownloadR32Tex(ctx.gpu, tOut.tex);
+				const double maxDiff = MaxAbsPlaneDiff(cRes.outputY, gPlane);
+				Assert::IsTrue(maxDiff <= kNorm16ParityBound,
+					WMsg("4K60 moving CPU vs GPU parity exceeded norm16 bound: maxDiff=%.5f", maxDiff).c_str());
+			}
+
+			// (1c) Invalid-motion cell (valid[0] == 0u with vx=vy=0): negative control proving RingWarpIsIdentity rejects it!
+			{
+				FrameProcessInput ci; GpuFrameInput gi;
+				makeInputs(4, refA, refB, tRefA.tex, tRefB.tex, 100u, 101u, invalidCellMv, invalidCellMv, noH, noH, ci, gi);
+				GpuFrameOutput go{}; go.outputYTex = tOut.tex;
+				ag.arena.BeginFrame();
+				Assert::IsTrue(gpu4k.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gi, go, &ag.arena));
+				Assert::AreEqual(static_cast<uint64_t>(0u), go.bandRingServedRefs,
+					L"Negative control: valid[0]==0u must NOT be treated as identity for bandRing_");
+				Assert::AreEqual(static_cast<uint64_t>(2u), go.bandRingWarpFallbackRefs,
+					L"Negative control: valid[0]==0u must route through warp->decompose fallback");
+			}
+		}
+
+		// (2) 4K60 with FP32 bands (enableNorm16RealTimeBands = false): exact <= 1e-3 CPU/GPU parity on static, moving & homography,
+		//     plus SC-05 negative control proving disabling CPU HalfResLowBandSplit breaks parity (> 0.05 codes)!
+		{
+			Config cfg4kFp32 = MakeRealTime4k60Preset(Mode::On);
+			cfg4kFp32.enableNorm16RealTimeBands = false;
+			cfg4kFp32.enableCarryForward = false;
+			ArenaGuard ag(ctx.gpu);
+			Assert::IsTrue(ag.arena.Reserve(VpSkeleton::PlanArena(
+				TdV2GpuEngine::ArenaRequestsForConfig(ctx.gpu, w, h, cfg4kFp32), VpSkeleton::Tier::T2)));
+			TdV2ReferenceEngine cpuFp32(cfg4kFp32);
+			LumaGpuGuard gpuFp32(ctx.gpu, cfg4kFp32);
+
+			// Homography frame (small camera translation/scale): MUST fallback and match CPU <= 1e-3!
+			Homography3x3 hCam{};
+			hCam.valid = true;
+			hCam.h = { 1.005, 0.0, 0.6, 0.0, 1.005, -0.4, 0.0, 0.0, 1.0 };
+			FrameProcessInput ciH; GpuFrameInput giH;
+			makeInputs(10, refA, refB, tRefA.tex, tRefB.tex, 300u, 301u, zeroMv, zeroMv, hCam, hCam, ciH, giH);
+			const FrameProcessResult cResH = cpuFp32.ProcessFrame(ciH);
+			GpuFrameOutput goH{}; goH.outputYTex = tOut.tex;
+			ag.arena.BeginFrame();
+			Assert::IsTrue(gpuFp32.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, giH, goH, &ag.arena));
+			Assert::AreEqual(static_cast<uint64_t>(0u), goH.bandRingServedRefs);
+			Assert::AreEqual(static_cast<uint64_t>(2u), goH.bandRingWarpFallbackRefs,
+				L"Homography refs must route through exact warp->decompose fallback");
+			const TdV2Plane gPlaneH = DownloadR32Tex(ctx.gpu, tOut.tex);
+			Assert::IsTrue(MaxAbsPlaneDiff(cResH.outputY, gPlaneH) <= kRefParityTol,
+				WMsg("4K60 FP32 homography CPU vs GPU parity > 1e-3: maxDiff=%.6f",
+					MaxAbsPlaneDiff(cResH.outputY, gPlaneH)).c_str());
+
+			// SC-05 negative control: disabling enableHalfResLowBandSplit on CPU MUST diverge (> 0.05 codes) from RealTime GPU!
+			Config cfgCpuNoSc05 = cfg4kFp32;
+			cfgCpuNoSc05.enableHalfResLowBandSplit = false;
+			TdV2ReferenceEngine cpuNoSc05(cfgCpuNoSc05);
+			const Homography3x3 noH{};
+			FrameProcessInput ciS; GpuFrameInput giS;
+			makeInputs(11, refA, refB, tRefA.tex, tRefB.tex, 100u, 101u, zeroMv, zeroMv, noH, noH, ciS, giS);
+			const FrameProcessResult cNoSc05 = cpuNoSc05.ProcessFrame(ciS);
+			const FrameProcessResult cWithSc05 = cpuFp32.ProcessFrame(ciS);
+			GpuFrameOutput goS{}; goS.outputYTex = tOut.tex;
+			ag.arena.BeginFrame();
+			Assert::IsTrue(gpuFp32.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, giS, goS, &ag.arena));
+			const TdV2Plane gPlaneS = DownloadR32Tex(ctx.gpu, tOut.tex);
+			Assert::IsTrue(MaxAbsPlaneDiff(cWithSc05.outputY, gPlaneS) <= kRefParityTol,
+				WMsg("4K60 FP32 SC-05 CPU vs GPU parity > 1e-3: maxDiff=%.6f",
+					MaxAbsPlaneDiff(cWithSc05.outputY, gPlaneS)).c_str());
+			Assert::IsTrue(MaxAbsPlaneDiff(cNoSc05.outputY, gPlaneS) > 0.05,
+				WMsg("SC-05 negative control: full-res CPU vs half-res RealTime GPU diff=%.6f should exceed 0.05",
+					MaxAbsPlaneDiff(cNoSc05.outputY, gPlaneS)).c_str());
+		}
 	}
 };
 

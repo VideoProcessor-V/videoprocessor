@@ -295,15 +295,16 @@ namespace TdV2Sota5NeighborhoodClampNs
 				const GpuProcessResult gOn = gpuOn.engine.ProcessFrame(ctx.gpu, ctx.dispatch, spikeIn, nullptr, nullptr);
 				Assert::IsTrue(gOff.succeeded && gOn.succeeded, L"WARP ProcessFrame failed in SOTA-5");
 
-				if (preset == Preset::Reference)
 				{
 					TdV2ReferenceEngine cpuOff(cfgOff), cpuOn(cfgOn);
 					const FrameProcessResult cOff = cpuOff.ProcessFrame(spikeIn, nullptr);
 					const FrameProcessResult cOn = cpuOn.ProcessFrame(spikeIn, nullptr);
 					Assert::IsTrue(MaxAbsDiffRect(cOff.outputY, gOff.outputY, full) <= kGpuCpuTol,
-						L"SOTA-5 off CPU vs GPU mismatch > 1e-3");
+						FmtMsg("SOTA-5 off CPU vs GPU mismatch > 1e-3 (preset=%d, diff=%.6f)",
+							presetIdx, MaxAbsDiffRect(cOff.outputY, gOff.outputY, full)).c_str());
 					Assert::IsTrue(MaxAbsDiffRect(cOn.outputY, gOn.outputY, full) <= kGpuCpuTol,
-						L"SOTA-5 on CPU vs GPU mismatch > 1e-3");
+						FmtMsg("SOTA-5 on CPU vs GPU mismatch > 1e-3 (preset=%d, diff=%.6f)",
+							presetIdx, MaxAbsDiffRect(cOn.outputY, gOn.outputY, full)).c_str());
 				}
 
 				// Mandatory Same-Input Negative Control: without neighborhood soft clamp, eyelash spike ghosts strongly (> 6 codes)!

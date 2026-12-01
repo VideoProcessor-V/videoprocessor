@@ -1,14 +1,14 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Temporal Detail v2 — Stage TD-U6 Real NVIDIA GeForce RTX 3050 Ti GPU Timing & VRAM Harness
+// Temporal Detail v2 — Stage TD-U6 Real Discrete NVIDIA GPU Timing & VRAM Harness
 // (2026-11-25_td-v2-upgrade-plan-FABLE52-draft.md Phase 5 / Fable H-6 / BUILD.READY D6-D7):
 //
-// Opt-in hardware benchmark (`Category=Bench`, `VP_TEST_BENCH=1`, `VP_TEST_ADAPTER=NVIDIA`) —
+// Opt-in hardware benchmark (`Category=Bench`, `VP_TEST_BENCH=1`, optional `VP_TEST_ADAPTER=<substring>`) —
 // NEVER included in default CPU or default `--gpu` unit counts.
-//   - Explicitly enumerates DXGI adapters, binds NVIDIA hardware D3D11 device (`allow_software=false`),
-//     and ASSERTS `VendorId == 0x10DE`, `!d3d11->software`, and `"NVIDIA"` + `"3050 Ti"` in adapter description
-//     (failing closed if it ever binds Intel iGPU or Microsoft WARP!).
+//   - Explicitly enumerates DXGI adapters, binds any non-software discrete NVIDIA hardware D3D11 device
+//     (`allow_software=false`, `VendorId == 0x10DE`, optional `VP_TEST_ADAPTER` substring filter), and skips
+//     cleanly via `RequireOrSkip(Kind::Bench, ...)` when no matching discrete NVIDIA GPU is present.
 //   - Measures real per-pass D3D11 hardware timestamp ms (via `pl_dispatch_callback`) AND end-to-end
 //     `pl_gpu_finish`-bracketed frame GPU ms (p50 / p95 over 20 warmup + 200 timed frames, ABAB repeats)
 //     plus actual ScratchArena + persistent + DXGI process VRAM at 1920x1080 and 3840x2160 across:
@@ -102,16 +102,18 @@ namespace TdV2GpuHwTimingNs
 		uint32_t deviceId = 0;
 		uint64_t dedicatedVramBytes = 0;
 
-		void InitStrictNvidia3050Ti()
+		bool TryInitDiscreteNvidia(std::string& outReason)
 		{
+			// VP_TEST_ADAPTER is an optional substring filter (e.g. "RTX", "NVIDIA"); default matches any discrete NVIDIA GPU.
 			const std::string reqAdapter = ReadEnvString("VP_TEST_ADAPTER");
-			Assert::IsTrue(
-				ContainsCaseInsensitive(reqAdapter, "NVIDIA"),
-				L"TD-U6 requires VP_TEST_ADAPTER=NVIDIA so hardware timing never runs on an unintended GPU");
 
 			IDXGIFactory1* factory = nullptr;
 			const HRESULT hrFac = CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory));
-			Assert::IsTrue(SUCCEEDED(hrFac) && factory != nullptr, L"CreateDXGIFactory1 failed");
+			if (FAILED(hrFac) || factory == nullptr)
+			{
+				outReason = "CreateDXGIFactory1 failed";
+				return false;
+			}
 
 			IDXGIAdapter1* chosen = nullptr;
 			for (UINT idx = 0;; ++idx)
@@ -126,7 +128,8 @@ namespace TdV2GpuHwTimingNs
 					WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, utf8Name, sizeof(utf8Name) - 1, nullptr, nullptr);
 					const bool isSw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 ||
 					                  (desc.VendorId == 0x1414 && desc.DeviceId == 0x8C);
-					if (!isSw && desc.VendorId == 0x10DE && ContainsCaseInsensitive(utf8Name, reqAdapter))
+					const bool filterMatch = reqAdapter.empty() || ContainsCaseInsensitive(utf8Name, reqAdapter);
+					if (!isSw && desc.VendorId == 0x10DE && filterMatch)
 					{
 						chosen = cand;
 						break;
@@ -135,7 +138,13 @@ namespace TdV2GpuHwTimingNs
 				cand->Release();
 			}
 			factory->Release();
-			Assert::IsNotNull(chosen, L"No non-software NVIDIA DXGI adapter (VendorId 0x10DE) found on this machine");
+			if (chosen == nullptr)
+			{
+				outReason = reqAdapter.empty()
+					? "no non-software discrete NVIDIA DXGI adapter (VendorId 0x10DE) found on this machine"
+					: ("no non-software discrete NVIDIA DXGI adapter matching VP_TEST_ADAPTER='" + reqAdapter + "' found");
+				return false;
+			}
 			boundAdapter = chosen;
 
 			pl_log_params lp = pl_log_default_params;
@@ -149,7 +158,7 @@ namespace TdV2GpuHwTimingNs
 			dp.force_software = false;
 			dp.min_feature_level = D3D_FEATURE_LEVEL_11_0;
 			d3d11 = pl_d3d11_create(log, &dp);
-			Assert::IsNotNull(d3d11, L"pl_d3d11_create on NVIDIA hardware adapter failed");
+			Assert::IsNotNull(d3d11, L"pl_d3d11_create on discrete NVIDIA hardware adapter failed");
 			Assert::IsFalse(d3d11->software, L"TD-U6 bound software/WARP adapter instead of hardware GPU");
 			Assert::IsNotNull(d3d11->device, L"pl_d3d11->device is null");
 			Assert::IsNotNull(d3d11->gpu, L"pl_d3d11->gpu is null");
@@ -177,13 +186,17 @@ namespace TdV2GpuHwTimingNs
 
 			Assert::IsTrue((verDesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0, L"Bound D3D11 device has DXGI_ADAPTER_FLAG_SOFTWARE set");
 			Assert::AreEqual(0x10DEu, vendorId, L"Bound D3D11 device VendorId is not NVIDIA (0x10DE)");
-			Assert::IsTrue(
-				ContainsCaseInsensitive(adapterDescription, "NVIDIA") &&
-				ContainsCaseInsensitive(adapterDescription, "3050 Ti"),
-				L"Bound D3D11 adapter description must contain 'NVIDIA' and '3050 Ti'");
+			Assert::IsTrue(ContainsCaseInsensitive(adapterDescription, "NVIDIA"),
+				L"Bound D3D11 adapter description must contain 'NVIDIA'");
+			if (!reqAdapter.empty())
+			{
+				Assert::IsTrue(ContainsCaseInsensitive(adapterDescription, reqAdapter),
+					L"Bound D3D11 adapter description did not match requested VP_TEST_ADAPTER substring");
+			}
 
 			dispatch = pl_dispatch_create(log, gpu);
 			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on NVIDIA GPU");
+			return true;
 		}
 
 		uint64_t QueryProcessLocalVramUsageBytes() const
@@ -331,6 +344,22 @@ namespace TdV2GpuHwTimingNs
 		return tex;
 	}
 
+	static pl_tex CreateGpuStorableTex(pl_gpu gpu, VpSkeleton::TexFormat fmt, int w, int h)
+	{
+		pl_tex_params tp{};
+		tp.w = w;
+		tp.h = h;
+		tp.format = VpSkeleton::PlTexBackend::FindFormat(gpu, fmt);
+		tp.sampleable = true;
+		tp.storable = true;
+		tp.host_writable = false;
+		tp.host_readable = false;
+		Assert::IsNotNull(tp.format, L"Required storable texture format missing on NVIDIA GPU");
+		pl_tex tex = pl_tex_create(gpu, &tp);
+		Assert::IsNotNull(tex, L"pl_tex_create (storable) failed on NVIDIA GPU");
+		return tex;
+	}
+
 	static void BuildPrepackedMotionAndPriorTextures(
 		pl_gpu gpu, int cw, int ch, pl_tex& outMotionVec, pl_tex& outMotionMeta, pl_tex& outCellPrior)
 	{
@@ -387,27 +416,35 @@ namespace TdV2GpuHwTimingNs
 TEST_CLASS(TdV2GpuHwTimingTests)
 {
 public:
-	BEGIN_TEST_METHOD_ATTRIBUTE(NvidiaRtx3050TiPassAndFrameTimings)
+	BEGIN_TEST_METHOD_ATTRIBUTE(NvidiaHardwarePassAndFrameTimings)
 		TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
 	END_TEST_METHOD_ATTRIBUTE()
-	TEST_METHOD(NvidiaRtx3050TiPassAndFrameTimings)
+	TEST_METHOD(NvidiaHardwarePassAndFrameTimings)
 	{
 		using namespace TdV2GpuHwTimingNs;
 		const bool hwOptIn =
 			HardwarePrerequisites::BenchOptedIn() ||
-			(ContainsCaseInsensitive(ReadEnvString("VP_TEST_GPU"), "hardware") &&
-			 ContainsCaseInsensitive(ReadEnvString("VP_TEST_ADAPTER"), "NVIDIA"));
+			ContainsCaseInsensitive(ReadEnvString("VP_TEST_GPU"), "hardware");
 		if (!HardwarePrerequisites::RequireOrSkip(
 				HardwarePrerequisites::Kind::Bench,
-				"TdV2GpuHwTimingTests::NvidiaRtx3050TiPassAndFrameTimings",
+				"TdV2GpuHwTimingTests::NvidiaHardwarePassAndFrameTimings",
 				hwOptIn,
-				"set VP_TEST_BENCH=1 (or VP_TEST_GPU=hardware) and VP_TEST_ADAPTER=NVIDIA"))
+				"set VP_TEST_BENCH=1 (or VP_TEST_GPU=hardware); optional VP_TEST_ADAPTER=<substring>"))
 		{
 			return;
 		}
 
 		NvidiaD3d11Context ctx;
-		ctx.InitStrictNvidia3050Ti();
+		std::string adapterReason;
+		const bool adapterOk = ctx.TryInitDiscreteNvidia(adapterReason);
+		if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Bench,
+				"TdV2GpuHwTimingTests::NvidiaHardwarePassAndFrameTimings",
+				adapterOk,
+				adapterReason.c_str()))
+		{
+			return;
+		}
 
 		const int nWarmup = ReadEnvIntClamped("VP_TD_HW_WARMUP", 20, 5, 100);
 		const int nTimed = ReadEnvIntClamped("VP_TD_HW_FRAMES", 200, 40, 600);
@@ -460,7 +497,8 @@ public:
 			pl_tex outY = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, true, 105u);
 			pl_tex outClean = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::R32F, w, h, true, 106u);
 			pl_tex outDelta = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, w, h, true, 107u);
-			pl_tex outMaps = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, cw, 3 * ch, true, 108u);
+			// C21 contract: td.maps output texture MUST use kTdMapsTexFormat (RGBA16F), cw x 3*ch storable.
+			pl_tex outMaps = CreateGpuStorableTex(ctx.gpu, kTdMapsTexFormat, cw, 3 * ch);
 			pl_tex outLw = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 109u);
 			pl_tex outDiagC = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, 3 * cw, ch, true, 110u);
 			pl_tex mvTex = nullptr, mmTex = nullptr, cpTex = nullptr;
@@ -550,8 +588,23 @@ public:
 
 					const PercentilePair kp = ComputePercentiles(kernelMs);
 					const PercentilePair wp = ComputePercentiles(wallMs);
+					const uint64_t allocPersistBytes = eng.AllocatedPersistentVramBytes();
+					const uint64_t estPersistBytes = TdV2GpuEngine::EstimatedPersistentVramBytes(
+						w, h, kCanonicalBlockPx, Detail::BandStoragePreset(cfg),
+						/*includeChroma=*/false, /*includeRealTimeInternalOutputs=*/false, /*includeCpuStagingInputs=*/false,
+						cfg.enableTwoFrameSameRoleStatsPool, cfg.enableAnchoredCarry, cfg.chromaReuseLumaWeights,
+						cfg.enableRegionTailoring || cfg.enableRegionDeband, cfg.enableBandRingCache,
+						ShouldUseNorm16Bands(cfg));
+					Assert::IsTrue(dispatchesObserved > 0, L"Luma timing loop must execute > 0 GPU dispatches");
+					Assert::IsTrue(std::isfinite(kp.p50) && kp.p50 > 0.0 && std::isfinite(kp.p95) && kp.p95 >= kp.p50,
+						L"Luma D3D11 hardware kernel timestamp percentiles must be finite with p95 >= p50 > 0");
+					Assert::IsTrue(std::isfinite(wp.p50) && wp.p50 > 0.0 && std::isfinite(wp.p95) && wp.p95 >= wp.p50,
+						L"Luma synced wall-clock percentiles must be finite with p95 >= p50 > 0");
+					Assert::IsTrue(!collector.perSlotSamplesMs.empty(), L"Per-pass D3D11 timestamp collector must record pass slots");
+					Assert::IsTrue(allocPersistBytes <= estPersistBytes,
+						L"Luma AllocatedPersistentVramBytes exceeded EstimatedPersistentVramBytes budget");
 					const double arenaMib = static_cast<double>(plan.bytes) / (1024.0 * 1024.0);
-					const double persistMib = static_cast<double>(eng.AllocatedPersistentVramBytes()) / (1024.0 * 1024.0);
+					const double persistMib = static_cast<double>(allocPersistBytes) / (1024.0 * 1024.0);
 					const double dxgiMib = static_cast<double>(ctx.QueryProcessLocalVramUsageBytes()) / (1024.0 * 1024.0);
 
 					char row[384];
@@ -672,9 +725,25 @@ public:
 
 				const PercentilePair kOff = ComputePercentiles(kernOff), wOff = ComputePercentiles(wallOff);
 				const PercentilePair kOn = ComputePercentiles(kernOn), wOn = ComputePercentiles(wallOn);
+				const uint64_t allocOffBytes = engOff.AllocatedPersistentVramBytes();
+				const uint64_t allocOnBytes = engOn.AllocatedPersistentVramBytes();
+				const uint64_t estOffBytes = TdV2ChromaGpuEngine::EstimatedPersistentVramBytes(
+					w, h, codedSub, delivFmt, cfgOff);
+				const uint64_t estOnBytes = TdV2ChromaGpuEngine::EstimatedPersistentVramBytes(
+					w, h, codedSub, delivFmt, cfgOn);
+				Assert::IsTrue(dispOff > 0 && dispOn > 0 && dispOn < dispOff,
+					L"Plan 6.6 chromaReuseLumaWeights=true must structurally reduce chroma GPU dispatch count (dispOn < dispOff)");
+				Assert::IsTrue(std::isfinite(kOff.p50) && kOff.p50 > 0.0 && kOff.p95 >= kOff.p50 &&
+				               std::isfinite(wOff.p50) && wOff.p50 > 0.0 && wOff.p95 >= wOff.p50,
+					L"Chroma independent (OFF) timing percentiles must satisfy p95 >= p50 > 0");
+				Assert::IsTrue(std::isfinite(kOn.p50) && kOn.p50 > 0.0 && kOn.p95 >= kOn.p50 &&
+				               std::isfinite(wOn.p50) && wOn.p50 > 0.0 && wOn.p95 >= wOn.p50,
+					L"Chroma reuse_luma (ON) timing percentiles must satisfy p95 >= p50 > 0");
+				Assert::IsTrue(allocOffBytes <= estOffBytes && allocOnBytes <= estOnBytes,
+					L"Chroma AllocatedPersistentVramBytes exceeded EstimatedPersistentVramBytes budget");
 				const double cArenaMib = static_cast<double>(cPlan.bytes) / (1024.0 * 1024.0);
-				const double cPersOff = static_cast<double>(engOff.AllocatedPersistentVramBytes()) / (1024.0 * 1024.0);
-				const double cPersOn = static_cast<double>(engOn.AllocatedPersistentVramBytes()) / (1024.0 * 1024.0);
+				const double cPersOff = static_cast<double>(allocOffBytes) / (1024.0 * 1024.0);
+				const double cPersOn = static_cast<double>(allocOnBytes) / (1024.0 * 1024.0);
 
 				char r1[384], r2[384];
 				std::snprintf(r1, sizeof(r1), "| %s | %s | realtime | OFF (independent) | %d | %.3f | %.3f | %.3f | %.3f | %.2f | %.2f |\n",

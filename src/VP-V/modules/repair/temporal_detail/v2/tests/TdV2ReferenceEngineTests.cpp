@@ -23,6 +23,7 @@
 #endif
 #include "CppUnitTest.h"
 
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2CameraStep.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Metrics.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h>
 
@@ -3345,6 +3346,246 @@ namespace Tests
 								L"Opus LOW-5: undersized faceMask MUST conservatively force trailing cells 1..15 outputClean == received");
 						}
 					}
+				}
+			}
+
+			// =========================================================================
+			// 14. PROD-9.1 / #8: CPU Paired Finite-Baseline Non-Finite Blast-Radius
+			//     Isolation (prevPeak.cleanPlane, retainedGrainVar, CellMotionField)
+			//     with A2e + EB + 5x5 L-band Pooling + CarryForward (seq + 1) Active!
+			// =========================================================================
+			TEST_METHOD(CpuNonFiniteBlastRadiusIsolationPairedBaselineAndCarrySeqPlus1)
+			{
+				const int w = 128, h = 128, cellPx = kCanonicalBlockPx;
+				const int cw = w / cellPx, ch = h / cellPx;
+				const double qNaN = std::numeric_limits<double>::quiet_NaN();
+				const ActiveRect full = ActiveRect::Full(w, h);
+				const CellMotionField stillMf = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+
+				const TdV2Plane master = RenderScene(w, h, 0.0, 0.0);
+				const TdV2Plane cur1   = AddCodingError(master, 9.0, 8101u, 0.0);
+				const TdV2Plane cur2   = AddCodingError(master, 9.0, 8102u, 0.0);
+				const TdV2Plane refA   = AddCodingError(master, 1.2, 8103u, 0.0);
+				const TdV2Plane refB   = AddCodingError(master, 1.2, 8104u, 0.0);
+				const std::vector<double> baseGrain(static_cast<size_t>(cw * ch), 2.5);
+
+				Config cfg = MakePreset(Preset::Reference, Mode::On);
+				cfg.enableLongAnchor = false;
+				cfg.enableCarryForward = true;
+				cfg.enableA2eEmpiricalPrior = true;
+				cfg.enableEmpiricalBayesShrinkage = true;
+
+				auto makeIn = [&](uint64_t seq, const TdV2Plane& curP) -> FrameProcessInput
+				{
+					FrameProcessInput in{};
+					in.seq = seq;
+					in.receivedY = curP;
+					in.cleanY = curP;
+					in.hasCleanSplit = true;
+					in.activeRect = full;
+					in.retainedGrainVar = baseGrain;
+					in.prevPeak = { &refA, &stillMf, false };
+					in.nextPeak = { &refB, &stillMf, false };
+					in.hasStepPrior = true;
+					in.estimatedStepDelta = 20.0;
+					in.zeroCoeffFraction = 0.35;
+					return in;
+				};
+
+				TdV2ReferenceEngine finEng(cfg);
+				const FrameProcessResult fin1 = finEng.ProcessFrame(makeIn(1u, cur1), nullptr);
+				const FrameProcessResult fin2 = finEng.ProcessFrame(makeIn(2u, cur2), nullptr);
+				AssertAllFinite(fin1.outputY, L"Finite baseline seq 1 outputY");
+				AssertAllFinite(fin2.outputY, L"Finite baseline seq 2 outputY");
+
+				// Distant cells cx >= 5 && cy >= 5 (pixels [80..128)^2) strictly outside 18-px Gaussian + 5x5 L-band pool support.
+				double maxDistantDelta = 0.0;
+				for (int y = 80; y < h; ++y)
+					for (int x = 80; x < w; ++x)
+						maxDistantDelta = (std::max)(maxDistantDelta, std::fabs(fin1.outputY.at(x, y) - cur1.at(x, y)));
+				Assert::IsTrue(maxDistantDelta > 0.5, L"Non-vacuity: distant cells must be actively repaired");
+
+				auto checkIsolation = [&](const FrameProcessInput& badIn1, const wchar_t* tag)
+				{
+					TdV2ReferenceEngine badEng(cfg);
+					StandInRegistry badSi;
+					const FrameProcessResult bad1 = badEng.ProcessFrame(badIn1, &badSi);
+					AssertAllFinite(bad1.outputY, tag);
+					AssertAllFinite(bad1.outputClean, tag);
+					Assert::IsTrue(bad1.nonFiniteCells >= 1u, tag);
+					Assert::IsTrue(badSi.IsActive(StandInKind::NonFiniteClosure), tag);
+					// Poisoned cell (0,0) must hard-close to exact tdDelta == 0.0 (outputY == receivedY bit-for-bit)!
+					for (int y = 0; y < cellPx; ++y)
+						for (int x = 0; x < cellPx; ++x)
+						{
+							Assert::AreEqual(0.0, bad1.tdDelta.at(x, y), 0.0, tag);
+							Assert::AreEqual(cur1.at(x, y), bad1.outputY.at(x, y), 0.0, tag);
+						}
+					// Distant cells [80..128)^2 MUST match paired finite baseline bit-for-bit (0.0 blast-radius spread)!
+					for (int y = 80; y < h; ++y)
+						for (int x = 80; x < w; ++x)
+							Assert::AreEqual(fin1.outputY.at(x, y), bad1.outputY.at(x, y), 0.0, tag);
+
+					// Frame seq + 1 (all finite inputs): carry state MUST NOT contaminate distant cells!
+					const FrameProcessResult bad2 = badEng.ProcessFrame(makeIn(2u, cur2), nullptr);
+					AssertAllFinite(bad2.outputY, tag);
+					for (int y = 80; y < h; ++y)
+						for (int x = 80; x < w; ++x)
+							Assert::AreEqual(fin2.outputY.at(x, y), bad2.outputY.at(x, y), 0.0, tag);
+				};
+
+				// (a) Single NaN in prevPeak.cleanPlane inside cell (0,0)
+				{
+					TdV2Plane nanRef = refA;
+					nanRef.at(8, 8) = qNaN;
+					FrameProcessInput inA = makeIn(1u, cur1);
+					inA.prevPeak.cleanPlane = &nanRef;
+					checkIsolation(inA, L"PROD-9.1 CPU: prevPeak.cleanPlane NaN isolation");
+				}
+				// (b) Single NaN in retainedGrainVar[0] (must NOT silently default to 0.0!)
+				{
+					FrameProcessInput inB = makeIn(1u, cur1);
+					inB.retainedGrainVar[0] = qNaN;
+					checkIsolation(inB, L"PROD-9.1 CPU: retainedGrainVar NaN isolation");
+				}
+				// (c) Single NaN in CellMotionField vx[0]
+				{
+					CellMotionField nanMf = stillMf;
+					nanMf.vx[0] = qNaN;
+					FrameProcessInput inC = makeIn(1u, cur1);
+					inC.prevPeak.motion = &nanMf;
+					checkIsolation(inC, L"PROD-9.1 CPU: CellMotionField NaN isolation");
+				}
+			}
+
+			// =========================================================================
+			// 15. PROD-9.5 / #10c: Multi-Frame DPB anchorHomography_ Chain Composition,
+			//     Broken-Chain & Flash Invalidation, Singular-Step Rejection, and
+			//     TdV2CameraStep CameraModel::Invert Adapter Exactness
+			// =========================================================================
+			TEST_METHOD(DpbAnchorHomographyChainBrokenFlashSingularAndCameraStepInversion)
+			{
+				const int w = 64, h = 64, cellPx = kCanonicalBlockPx;
+				const int cw = w / cellPx, ch = h / cellPx;
+				const ActiveRect full = ActiveRect::Full(w, h);
+
+				// (1) Unit proof of TdV2CameraStep: StepHomographyFromCamera * ForwardStepHomographyFromCamera == Identity!
+				{
+					CameraModel::CameraMotion cm{};
+					cm.valid = true;
+					cm.picture = { 0, 0, w, h };
+					cm.params.type = CameraModel::ModelType::Homography;
+					cm.params.h[0] = 1.012;  cm.params.h[1] = -0.008; cm.params.h[2] = 1.25;
+					cm.params.h[3] = 0.006;  cm.params.h[4] = 1.008;  cm.params.h[5] = -0.75;
+					cm.params.h[6] = 1.5e-5; cm.params.h[7] = -1.0e-5; cm.params.h[8] = 1.0;
+
+					const Homography3x3 hBack = StepHomographyFromCamera(cm, full);
+					const Homography3x3 hFwd  = ForwardStepHomographyFromCamera(cm, full);
+					Assert::IsTrue(hBack.valid && hFwd.valid, L"Valid CameraMotion must produce valid step homographies");
+					const Homography3x3 prod = Homography3x3::Compose(hBack, hFwd);
+					Assert::IsTrue(prod.valid);
+					for (int r = 0; r < 3; ++r)
+					{
+						for (int c = 0; c < 3; ++c)
+						{
+							const double expected = (r == c) ? 1.0 : 0.0;
+							Assert::AreEqual(expected, prod.h[static_cast<size_t>(r * 3 + c)], 1e-10,
+								L"StepHomographyFromCamera must be exact algebraic inverse of ForwardStepHomographyFromCamera");
+						}
+					}
+
+					// Negative control: singular CameraMotion (det == 0) fails closed cleanly (valid == false)!
+					CameraModel::CameraMotion badCm = cm;
+					badCm.params.h[0] = 0.0; badCm.params.h[1] = 0.0; badCm.params.h[3] = 0.0; badCm.params.h[4] = 0.0;
+					Assert::IsFalse(StepHomographyFromCamera(badCm, full).valid,
+						L"Singular CameraMotion must produce invalid step homography");
+				}
+
+				// (2) Unit proof of AdvanceAnchorHomography: 5-frame composition, missing step break, singular rejection, flash break!
+				{
+					Homography3x3 acc = AnchorHomographyAtReanchor();
+					Assert::IsTrue(acc.valid);
+					Homography3x3 step{};
+					step.valid = true;
+					step.h = { 1.0, 0.0, -0.5, 0.0, 1.0, 0.25, 0.0, 0.0, 1.0 };
+					for (int age = 1; age <= 5; ++age)
+						Assert::IsTrue(AdvanceAnchorHomography(acc, step, age, 0, 0, w, h));
+					Assert::IsTrue(acc.valid);
+					Assert::AreEqual(-2.5, acc.h[2], 1e-12, L"5-frame composed tx must equal -2.5");
+					Assert::AreEqual(+1.25, acc.h[5], 1e-12, L"5-frame composed ty must equal +1.25");
+
+					// Flash break invalidates chain cleanly:
+					BreakAnchorHomographyOnFlash(acc);
+					Assert::IsFalse(acc.valid, L"BreakAnchorHomographyOnFlash must invalidate anchorHomography_");
+					// Subsequent valid step cannot resurrect a broken chain until re-anchor:
+					Assert::IsTrue(AdvanceAnchorHomography(acc, step, 6, 0, 0, w, h));
+					Assert::IsFalse(acc.valid, L"Broken chain must stay invalid until next re-anchor");
+
+					// Missing step breaks a healthy chain:
+					acc = AnchorHomographyAtReanchor();
+					Homography3x3 missing{}; missing.valid = false;
+					Assert::IsTrue(AdvanceAnchorHomography(acc, missing, 1, 0, 0, w, h));
+					Assert::IsFalse(acc.valid, L"Missing step homography must break chain cleanly");
+
+					// Singular step (det == 0) returns false AND invalidates chain!
+					acc = AnchorHomographyAtReanchor();
+					Homography3x3 singular{}; singular.valid = true;
+					singular.h = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0 };
+					Assert::IsFalse(AdvanceAnchorHomography(acc, singular, 1, 0, 0, w, h),
+						L"Singular step homography must return false");
+					Assert::IsFalse(acc.valid, L"Singular step homography must invalidate anchorHomography_");
+				}
+
+				// (3) End-to-end TdV2ReferenceEngine DPB chain: 4 valid frames -> singular step triggers NonFiniteClosure ->
+				//     missing chain visibly reports StandInKind::AnchorHomographyChainAbsent!
+				{
+					Config cfg = MakePreset(Preset::Reference, Mode::On);
+					cfg.enableLongAnchor = false;
+					cfg.enableCarryForward = false;
+					cfg.enableAnchoredCarry = true;
+					cfg.enableDpbDetailBankV2 = true;
+					cfg.enableDpbHomographyTracking = true;
+					TdV2ReferenceEngine eng(cfg);
+
+					const double dx = 0.5, dy = -0.25;
+					Homography3x3 step{}; step.valid = true;
+					step.h = { 1.0, 0.0, -dx, 0.0, 1.0, -dy, 0.0, 0.0, 1.0 };
+
+					const TdV2Plane m0 = RenderScene(w, h, 0.0, 0.0);
+					FrameProcessInput in0{};
+					in0.seq = 0; in0.receivedY = m0; in0.cleanY = m0; in0.hasCleanSplit = true;
+					in0.activeRect = full; in0.isConfirmedPeak = true;
+					(void)eng.ProcessFrame(in0);
+
+					// Frame 1: healthy step -> dpbHomographyUsed == true!
+					const TdV2Plane m1 = RenderScene(w, h, dx, dy);
+					const TdV2Plane v1 = AddCodingError(m1, 10.0, 8201u, 0.0);
+					const CellMotionField mv1 = CellMotionField::Uniform(cw, ch, -dx, -dy, -dx, -dy, RegionMotionClass::Camera);
+					FrameProcessInput in1{};
+					in1.seq = 1; in1.receivedY = v1; in1.cleanY = v1; in1.hasCleanSplit = true;
+					in1.activeRect = full; in1.hasStepPrior = true; in1.estimatedStepDelta = 20.0;
+					in1.prevPeak = { &m0, &mv1, false };
+					in1.hasAnchorComposedMotion = true; in1.anchorComposedMotion = mv1;
+					in1.stepCameraHomography = step;
+					StandInRegistry si1;
+					const FrameProcessResult r1 = eng.ProcessFrame(in1, &si1);
+					Assert::IsTrue(r1.dpbHomographyUsed, L"Healthy step homography must activate dpbHomographyUsed");
+					Assert::IsFalse(si1.IsActive(StandInKind::AnchorHomographyChainAbsent));
+
+					// Frame 2: singular stepCameraHomography -> NonFiniteClosure + AnchorHomographyChainAbsent + dpbHomographyUsed == false!
+					Homography3x3 badStep{}; badStep.valid = true;
+					badStep.h = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0 };
+					FrameProcessInput in2 = in1;
+					in2.seq = 2;
+					in2.stepCameraHomography = badStep;
+					StandInRegistry si2;
+					const FrameProcessResult r2 = eng.ProcessFrame(in2, &si2);
+					AssertAllFinite(r2.outputY, L"Singular step homography must keep output finite");
+					Assert::IsFalse(r2.dpbHomographyUsed, L"Singular step homography must not use broken chain");
+					Assert::IsTrue(si2.IsActive(StandInKind::NonFiniteClosure),
+						L"Singular step homography must visibly engage NonFiniteClosure");
+					Assert::IsTrue(si2.IsActive(StandInKind::AnchorHomographyChainAbsent),
+						L"Broken chain after singular step must visibly engage AnchorHomographyChainAbsent");
 				}
 			}
 		};
