@@ -86,7 +86,7 @@ namespace Route4k
 		bool cut = false;
 		int deliveredW = 0;
 		int deliveredH = 0;
-		float frameSeconds = 1.0f / 24.0f;
+		float frameSeconds = 1.0f / 24.0f;   // GENERAL-REF: default frame period when caller omits measured cadence
 		float minTrustedShare = 0.25f;
 		float motionStrength = 0.0f;
 		float motionSpeedLo = 0.1f;

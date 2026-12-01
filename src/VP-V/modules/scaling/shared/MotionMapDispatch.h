@@ -22,7 +22,7 @@ namespace AdaptiveDownscale
 		float minTrustedShare = 0.25f;
 		bool first = false;
 		float cropH = 0.0f;
-		float frameSeconds = 1.0f / 24.0f;
+		float frameSeconds = 1.0f / 24.0f;   // GENERAL-REF: default frame period when caller omits measured cadence
 		float speedLo = 0.1f;
 		float speedHi = 0.4f;
 		float motionFloor = 0.0f;
