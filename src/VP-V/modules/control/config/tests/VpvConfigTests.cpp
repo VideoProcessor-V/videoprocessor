@@ -51,20 +51,48 @@
 
 namespace
 {
-	// CS-S5: default QT_QPA_FONTDIR to %WINDIR%\Fonts before QApplication starts when unset so
-	// font-sensitive fit tests run deterministically in offscreen/CI environments without touching Bill's main().
-	struct DefaultQtFontDirInit
+	// Scoped real-font loader for VP-V viewport-fit tests only (replaces pre-main QT_QPA_FONTDIR
+	// mutation, which broke Bill's fontless Pass-1 target-popup geometry checks and duplicated
+	// fontGatedTests). When QT_QPA_FONTDIR is already set (Pass 2), this is a strict no-op.
+	// When unset (standalone invocation or Pass 1), loads a single system UI font for the
+	// duration of the VP-V test scope and removes it before returning so subsequent Bill tests
+	// observe an untouched fontless QFontDatabase.
+	struct ScopedVpvOffscreenFont
 	{
-		DefaultQtFontDirInit()
+		int fontId = -1;
+		bool wasEmpty = false;
+
+		ScopedVpvOffscreenFont()
 		{
-			if (!qEnvironmentVariableIsSet("QT_QPA_FONTDIR"))
+			wasEmpty = QFontDatabase::families().isEmpty();
+			if (!wasEmpty)
+				return;
+			const QByteArray windir = qgetenv("WINDIR");
+			const QString dir = QString::fromLocal8Bit(windir.isEmpty() ? QByteArray("C:\\Windows") : windir)
+				+ QStringLiteral("\\Fonts\\");
+			for (const char* candidate : { "segoeui.ttf", "tahoma.ttf", "arial.ttf" })
 			{
-				const QByteArray windir = qgetenv("WINDIR");
-				const QByteArray fonts = (windir.isEmpty() ? QByteArray("C:\\Windows") : windir) + "\\Fonts";
-				qputenv("QT_QPA_FONTDIR", fonts);
+				const QString path = dir + QString::fromLatin1(candidate);
+				if (!QFile::exists(path))
+					continue;
+				fontId = QFontDatabase::addApplicationFont(path);
+				if (fontId >= 0)
+					break;
 			}
 		}
-	} g_defaultQtFontDirInit;
+
+		~ScopedVpvOffscreenFont()
+		{
+			if (fontId >= 0)
+			{
+				QFontDatabase::removeApplicationFont(fontId);
+				fontId = -1;
+			}
+		}
+
+		ScopedVpvOffscreenFont(const ScopedVpvOffscreenFont&) = delete;
+		ScopedVpvOffscreenFont& operator=(const ScopedVpvOffscreenFont&) = delete;
+	};
 }
 #include <QAbstractButton>
 #include <QAbstractItemView>
@@ -870,7 +898,10 @@ namespace
 	// VP-V page fits the default window; the Dynamic Drive Advanced LED card under its two masters.
 	void testMastersAndFit()
 	{
-		QTemporaryDir dir;
+		const bool emptyBefore = QFontDatabase::families().isEmpty();
+		{
+			ScopedVpvOffscreenFont scopedFont;
+			QTemporaryDir dir;
 		const QString path = WriteFixture(dir,
 			"[vprenderer]\nquality: high\n"
 			"[vprenderer.Cinema]\nquality: high\n"
@@ -1024,6 +1055,9 @@ namespace
 		window.hide();
 		save(window);
 		requireVpReads(path);
+		}
+		require(!emptyBefore || QFontDatabase::families().isEmpty(),
+			"ScopedVpvOffscreenFont must restore empty QFontDatabase for subsequent Pass-1 Bill tests");
 	}
 }
 
@@ -5662,9 +5696,31 @@ namespace
 		cameraModel->setChecked(true);
 		QCoreApplication::processEvents();
 		require(cameraOverlay->isEnabled(), "Unit 3: turning camera_model ON must enable camera_model_overlay in Developer");
+		auto isUnwiredCameraUse = [](const char* key) {
+			const std::string k(key);
+			return k == "camera_use_grain" || k == "camera_use_detail" || k == "camera_use_dither" ||
+				   k == "camera_use_deband" || k == "camera_use_filler";
+		};
+		int wiredEnabledCount = 0;
+		int unwiredDisabledCount = 0;
 		for (const char* key : kCameraBoolDebugKeys)
-			require(control<QCheckBox>(window, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(key)))->isEnabled(),
-				(std::string("Unit 3: turning camera_model ON must enable camera debug switch in Developer: ") + key).c_str());
+		{
+			auto* box = control<QCheckBox>(window, Vpv::ObjectName(QStringLiteral("camera.") + QString::fromLatin1(key)));
+			if (isUnwiredCameraUse(key))
+			{
+				require(!box->isEnabled() && box->toolTip().contains(QStringLiteral("not yet wired"), Qt::CaseInsensitive),
+					(std::string("SLICE7-H-01: unwired camera consumer must remain disabled in Developer with honest tooltip: ") + key).c_str());
+				++unwiredDisabledCount;
+			}
+			else
+			{
+				require(box->isEnabled(),
+					(std::string("Unit 3: turning camera_model ON must enable wired camera debug switch in Developer: ") + key).c_str());
+				++wiredEnabledCount;
+			}
+		}
+		require(wiredEnabledCount == 12 && unwiredDisabledCount == 5,
+			"Unit 3: exact partition of 12 wired + 5 unwired camera debug switches");
 
 		cameraModel->setChecked(false);
 		QCoreApplication::processEvents();
@@ -5799,7 +5855,10 @@ namespace
 	void testSystemTabFiveCardsAndOriginalUnlocked()
 	{
 		Vpv::RegisterConfigProviders();
-		QTemporaryDir dir;
+		const bool emptyBefore = QFontDatabase::families().isEmpty();
+		{
+			ScopedVpvOffscreenFont scopedFont;
+			QTemporaryDir dir;
 		const QString path = WriteFixture(dir,
 			"[general]\nrenderer: VP Renderer\n"
 			"[vprenderer]\nsdr_target_nits: 100\n"
@@ -5955,6 +6014,9 @@ namespace
 		}
 
 		window.hide();
+		}
+		require(!emptyBefore || QFontDatabase::families().isEmpty(),
+			"ScopedVpvOffscreenFont must restore empty QFontDatabase for subsequent Pass-1 Bill tests");
 	}
 
 	// CUI viewport fit: at the supported minimum window size (760x540), every visible top-level tab and nested
@@ -5963,8 +6025,11 @@ namespace
 	void testVpvMinimumViewport760x540FitAllTabs()
 	{
 		Vpv::RegisterConfigProviders();
-		if (QFontDatabase::families().isEmpty())
-			return;
+		const bool emptyBefore = QFontDatabase::families().isEmpty();
+		{
+			ScopedVpvOffscreenFont scopedFont;
+			if (QFontDatabase::families().isEmpty())
+				return;
 
 		QTemporaryDir dir;
 		const QString path = WriteFixture(dir, "[vprenderer]\nsdr_target_nits: 100\n[queue]\ntarget_latency_ms: 250\n");
@@ -6107,6 +6172,9 @@ namespace
 		settleViewportLayout(units->widget(0));
 		require(vpvScroll->horizontalScrollBar()->maximum() == 0,
 			"CUI fit negative control cleanup: horizontal overflow remained after removing oversized probe");
+		}
+		require(!emptyBefore || QFontDatabase::families().isEmpty(),
+			"ScopedVpvOffscreenFont must restore empty QFontDatabase for subsequent Pass-1 Bill tests");
 	}
 
 	// CUI-M2: named-profile overrides on AddNumberRow (appearance_strength, appearance_screen_white_nits) and
