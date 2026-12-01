@@ -240,7 +240,7 @@ namespace SoftResetTestsNs
 		return im;
 	}
 
-	// --- temporal detail (review D:\codex\vp-handover\batchB\review-softreset-r1.md L1) ---
+	// --- temporal detail (soft-reset review L1) ---
 	// One run of the temporal detail CPU model over the textured plane: an I-like frame every third, the frames between at 0.7 of its
 	// contrast (the model transfers from the I-like slot there), exact zero vectors, sequence k + 1, Steady, 23.976 Hz, 1080 lines (the
 	// shape of U7FadePartialResetTests' TD case); each frame's scene answer is sceneOf(seq).
