@@ -49,51 +49,7 @@
 #include <QRegularExpression>
 #include <QFormLayout>
 
-namespace
-{
-	// Scoped real-font loader for VP-V viewport-fit tests only (replaces pre-main QT_QPA_FONTDIR
-	// mutation, which broke Bill's fontless Pass-1 target-popup geometry checks and duplicated
-	// fontGatedTests). When QT_QPA_FONTDIR is already set (Pass 2), this is a strict no-op.
-	// When unset (standalone invocation or Pass 1), loads a single system UI font for the
-	// duration of the VP-V test scope and removes it before returning so subsequent Bill tests
-	// observe an untouched fontless QFontDatabase.
-	struct ScopedVpvOffscreenFont
-	{
-		int fontId = -1;
-		bool wasEmpty = false;
-
-		ScopedVpvOffscreenFont()
-		{
-			wasEmpty = QFontDatabase::families().isEmpty();
-			if (!wasEmpty)
-				return;
-			const QByteArray windir = qgetenv("WINDIR");
-			const QString dir = QString::fromLocal8Bit(windir.isEmpty() ? QByteArray("C:\\Windows") : windir)
-				+ QStringLiteral("\\Fonts\\");
-			for (const char* candidate : { "segoeui.ttf", "tahoma.ttf", "arial.ttf" })
-			{
-				const QString path = dir + QString::fromLatin1(candidate);
-				if (!QFile::exists(path))
-					continue;
-				fontId = QFontDatabase::addApplicationFont(path);
-				if (fontId >= 0)
-					break;
-			}
-		}
-
-		~ScopedVpvOffscreenFont()
-		{
-			if (fontId >= 0)
-			{
-				QFontDatabase::removeApplicationFont(fontId);
-				fontId = -1;
-			}
-		}
-
-		ScopedVpvOffscreenFont(const ScopedVpvOffscreenFont&) = delete;
-		ScopedVpvOffscreenFont& operator=(const ScopedVpvOffscreenFont&) = delete;
-	};
-}
+#include <VP-V/modules/control/config/tests/ScopedVpvOffscreenFont.h>
 #include <QAbstractButton>
 #include <QAbstractItemView>
 #include <QAbstractSpinBox>
@@ -900,7 +856,11 @@ namespace
 	{
 		const bool emptyBefore = QFontDatabase::families().isEmpty();
 		{
-			ScopedVpvOffscreenFont scopedFont;
+			VpvTest::ScopedVpvOffscreenFont scopedFont;
+#if defined(_WIN32)
+			require(!QFontDatabase::families().isEmpty(),
+				"ScopedVpvOffscreenFont must load a Windows system font so viewport-fit checks never skip-pass");
+#endif
 			QTemporaryDir dir;
 		const QString path = WriteFixture(dir,
 			"[vprenderer]\nquality: high\n"
@@ -5857,7 +5817,11 @@ namespace
 		Vpv::RegisterConfigProviders();
 		const bool emptyBefore = QFontDatabase::families().isEmpty();
 		{
-			ScopedVpvOffscreenFont scopedFont;
+			VpvTest::ScopedVpvOffscreenFont scopedFont;
+#if defined(_WIN32)
+			require(!QFontDatabase::families().isEmpty(),
+				"ScopedVpvOffscreenFont must load a Windows system font so viewport-fit checks never skip-pass");
+#endif
 			QTemporaryDir dir;
 		const QString path = WriteFixture(dir,
 			"[general]\nrenderer: VP Renderer\n"
@@ -6027,7 +5991,11 @@ namespace
 		Vpv::RegisterConfigProviders();
 		const bool emptyBefore = QFontDatabase::families().isEmpty();
 		{
-			ScopedVpvOffscreenFont scopedFont;
+			VpvTest::ScopedVpvOffscreenFont scopedFont;
+#if defined(_WIN32)
+			require(!QFontDatabase::families().isEmpty(),
+				"ScopedVpvOffscreenFont must load a Windows system font so viewport-fit checks never skip-pass");
+#endif
 			if (QFontDatabase::families().isEmpty())
 				return;
 

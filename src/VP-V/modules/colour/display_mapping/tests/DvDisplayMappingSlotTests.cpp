@@ -157,6 +157,8 @@ namespace Tests
 			// "auto" with appearance active resolves to "vp".
 			{
 				VpvRenderer::Fields explicitVp;
+				explicitVp.dvTrims = false;
+				explicitVp.appearance = false;
 				explicitVp.calibrationLutStageConfigured = "vp";
 				(void)VpvRendererSettings::PostLoad(explicitVp, false);
 				Assert::AreEqual(std::string("vp"), explicitVp.calibrationLutStageConfigured);
@@ -165,6 +167,8 @@ namespace Tests
 				Assert::IsTrue(planVp.next.Runs(PipelineSlots::Id::OutputCalibrationLut));
 
 				VpvRenderer::Fields autoIdle;
+				autoIdle.dvTrims = false;
+				autoIdle.appearance = false;
 				autoIdle.calibrationLutStageConfigured = "auto";
 				(void)VpvRendererSettings::PostLoad(autoIdle, false);
 				Assert::AreEqual(std::string("auto"), autoIdle.calibrationLutStageConfigured);
@@ -172,6 +176,7 @@ namespace Tests
 					L"negative control: auto without active steps resolves to libplacebo");
 
 				VpvRenderer::Fields autoAppearance;
+				autoAppearance.dvTrims = false;
 				autoAppearance.calibrationLutStageConfigured = "auto";
 				autoAppearance.appearance = true;
 				autoAppearance.appearanceStrength = 0.6;
@@ -201,8 +206,12 @@ namespace Tests
 #if defined(_WIN64)
 			// M2 behavioral live-apply delta + CopyLive check (replacing LibplaceboVideoRenderer.cpp text grep):
 			VpvRenderer::Fields before;
+			before.dvTrims = false;
+			before.appearance = false;
 			before.calibrationLutStageConfigured = "auto";
 			(void)VpvRendererSettings::PostLoad(before, false);
+			Assert::AreEqual(std::string("libplacebo"), before.calibrationLutStage,
+				L"negative control: auto without active steps resolves to libplacebo before live switch");
 
 			VpvRenderer::Fields after = before;
 			after.calibrationLutStageConfigured = "vp";
@@ -217,14 +226,29 @@ namespace Tests
 			Assert::AreEqual(std::string("vp"), before.calibrationLutStageConfigured);
 			Assert::AreEqual(std::string("vp"), before.calibrationLutStage);
 
-			// Original pathway forces calibrationLutStage back to libplacebo and disables OutputCalibrationLut slot:
+			// Original pathway forces calibration_lut_stage back to libplacebo, switches OutputCalibrationLut
+			// (Origin::Mixed) to its upstream (libplacebo) form, and never runs the VP calibration stage:
 			VpvRenderer::Fields orig = after;
 			orig.pipelineOriginalPathway = true;
 			(void)VpvRendererSettings::PostLoad(orig, false);
 			Assert::AreEqual(std::string("libplacebo"), orig.calibrationLutStage,
 				L"Original pathway resolves calibrationLutStage back to libplacebo");
+			Assert::AreEqual(std::string("libplacebo"), orig.calibrationLutStageConfigured,
+				L"Original pathway forces calibrationLutStageConfigured back to libplacebo");
 			const OutputSegments::PipelineSlotsPlan origPlan = OutputSegments::BuildPipelineSlotsPlan(orig);
-			Assert::IsFalse(origPlan.next.Runs(PipelineSlots::Id::OutputCalibrationLut));
+			Assert::IsTrue(origPlan.next.OriginalPathway(), L"Original pathway flag active on slot registry");
+			Assert::IsTrue(origPlan.next.UpstreamForm(PipelineSlots::Id::OutputCalibrationLut),
+				L"Original pathway runs OutputCalibrationLut in upstream (libplacebo) form");
+			StageFacts origFacts;
+			origFacts.vpStageWanted = (orig.calibrationLutStage == "vp");
+			origFacts.originalPathway = origPlan.next.OriginalPathway();
+			origFacts.slotRuns = origPlan.next.Runs(PipelineSlots::Id::OutputCalibrationLut);
+			Assert::IsFalse(CalibrationLutHost::UseVpStage(origFacts, /*stageFailed=*/false),
+				L"Original pathway never runs the VP calibration LUT stage");
+			StageFacts origForced = origFacts;
+			origForced.vpStageWanted = true;
+			Assert::IsFalse(CalibrationLutHost::UseVpStage(origForced, /*stageFailed=*/false),
+				L"Original pathway vetoes VP calibration LUT stage even when vpStageWanted is forced");
 #endif
 		}
 	};

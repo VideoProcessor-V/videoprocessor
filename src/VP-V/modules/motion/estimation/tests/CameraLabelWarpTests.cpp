@@ -546,7 +546,7 @@ namespace VideoProcessorTest
 			}
 			Assert::AreEqual(size_t(0), mismatchesWithR2f, L"GPU compute matches CPU Labels() on real R2F-raised frame");
 			Assert::IsTrue(falseObjectsWithoutR2f > 50,
-				L"negative control: dropping rec.blocks->absThresholdPx mislabels >50 real R2F camera blocks as Object");
+				L"negative control: dropping both rec.blocks->absThresholdPx and rec.absThresholdPx mislabels >50 real R2F camera blocks as Object");
 		}
 	};
 }

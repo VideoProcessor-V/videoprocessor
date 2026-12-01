@@ -774,9 +774,11 @@ namespace Tests
 			Assert::AreEqual(uint64_t(4), counters->fills.load(), L"two distinct tiles x two sigmas execute 4 fills on same seq");
 			Assert::AreEqual(refA.sigma, resA.sigma, 1e-3, L"Tile A sigma matches independent tile computation");
 			Assert::AreEqual(refB.sigma, resB.sigma, 1e-3, L"Tile B sigma matches independent tile computation");
-			// Derived uniform-noise bounds: input RMS = A / sqrt(3), 2D sigma=1 Gaussian high-pass
-			// L2 gain = sqrt(1 - 3/(4*pi)) ~= 0.8725, 30th-percentile 7x7 window RMS factor
-			// sqrt(chi2_{49,0.30}/49) ~= 0.942. Homogeneous scaling yields sigmaA / sigmaB ~= A_A / A_B = 14.
+			// Derived uniform-noise bounds: FrameQuality.h:95-100 selects bottom-30% 7x7-energy pixels
+			// (e[i] <= p30) and computes RobustStats::MadSigma over their high-pass residuals (hp = u - g1).
+			// Input RMS = A / sqrt(3), 2D sigma=1 Gaussian high-pass L2 gain = sqrt(1 - 3/(4*pi)) ~= 0.8725,
+			// 30th-percentile 7x7 window factor sqrt(chi2_{49,0.30}/49) ~= 0.942; homogeneous scaling yields
+			// sigmaA / sigmaB ~= A_A / A_B = 14.
 			const double kRmsA = kAmpA / std::sqrt(3.0);
 			const double kRmsB = kAmpB / std::sqrt(3.0);
 			const double kHpGain = std::sqrt(1.0 - 3.0 / (4.0 * 3.14159265358979323846));

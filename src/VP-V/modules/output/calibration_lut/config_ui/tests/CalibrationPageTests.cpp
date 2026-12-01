@@ -10,6 +10,7 @@
 
 #include "ConfigEditorWindow.h"
 #include <VP-V/modules/control/config/config_pages/VpvConfigProviders.h>
+#include <VP-V/modules/control/config/tests/ScopedVpvOffscreenFont.h>
 
 #include <QAbstractButton>
 #include <QAbstractSpinBox>
@@ -143,7 +144,14 @@ namespace
 	void testCalibrationSetupAndAdvancedTabsAndCollapsedTranscripts()
 	{
 		Vpv::RegisterConfigProviders();
-		QTemporaryDir dir;
+		const bool emptyBefore = QFontDatabase::families().isEmpty();
+		{
+			VpvTest::ScopedVpvOffscreenFont scopedFont;
+#if defined(_WIN32)
+			require(!QFontDatabase::families().isEmpty(),
+				"ScopedVpvOffscreenFont must load a Windows system font so Calibration 1040x700 fit check never skips");
+#endif
+			QTemporaryDir dir;
 		ConfigEditorWindow window(writeFixture(dir), 0, true);
 		QCoreApplication::processEvents();
 
@@ -248,6 +256,9 @@ namespace
 					.arg(scroll->horizontalScrollBar()->maximum())).toStdString().c_str());
 			window.hide();
 		}
+		}
+		require(!emptyBefore || QFontDatabase::families().isEmpty(),
+			"ScopedVpvOffscreenFont must restore empty QFontDatabase for subsequent Pass-1 Bill tests");
 	}
 
 	// CUI viewport fit: CalibrationPage fits cleanly at the supported minimum window size (760x540) across
@@ -256,8 +267,15 @@ namespace
 	void testCalibrationMinimumViewport760x540Fit()
 	{
 		Vpv::RegisterConfigProviders();
-		if (QFontDatabase::families().isEmpty())
-			return;
+		const bool emptyBefore = QFontDatabase::families().isEmpty();
+		{
+			VpvTest::ScopedVpvOffscreenFont scopedFont;
+#if defined(_WIN32)
+			require(!QFontDatabase::families().isEmpty(),
+				"ScopedVpvOffscreenFont must load a Windows system font so Calibration 760x540 fit check never skip-passes");
+#endif
+			if (QFontDatabase::families().isEmpty())
+				return;
 
 		QTemporaryDir dir;
 		ConfigEditorWindow window(writeFixture(dir), 0, true);
@@ -356,6 +374,9 @@ namespace
 		settleLayout();
 		require(scroll->horizontalScrollBar()->maximum() == 0,
 			"CUI fit negative control cleanup: horizontal overflow remained after removing oversized probe");
+		}
+		require(!emptyBefore || QFontDatabase::families().isEmpty(),
+			"ScopedVpvOffscreenFont must restore empty QFontDatabase for subsequent Pass-1 Bill tests");
 	}
 
 	// CUI-M1: kit.bindTextFn must persist and reload exact UTF-8 bytes (not lossy toLocal8Bit ACP encoding)

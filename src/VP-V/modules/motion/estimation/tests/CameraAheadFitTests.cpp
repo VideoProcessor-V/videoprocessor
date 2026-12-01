@@ -1067,6 +1067,7 @@ namespace VideoProcessorTest
 			// wording "ahead marks and render position reset" in CameraFitStatus.h:245).
 			Assert::IsFalse(Has(lines, "camera ahead fit:"), L"no ahead-fit counter line while ahead fit is off");
 			Assert::IsFalse(Has(lines, "on-time target:"), L"no ahead-fit on-time target line while ahead fit is off");
+			Assert::IsFalse(Has(lines, "frames late (bridged)"), L"no ahead-fit late-bridge line while ahead fit is off");
 			Assert::IsFalse(Has(lines, CameraLink::kAheadDeterministicText), L"no ahead-fit deterministic notice while ahead fit is off");
 			Assert::IsTrue(core.Pool()->Ring() < 32, L"the pool is not enlarged (only the ahead fit needs the longer record life)");
 		}
