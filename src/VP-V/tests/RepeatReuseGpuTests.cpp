@@ -117,7 +117,7 @@ namespace VideoProcessorTest
 
 		pl_fmt FindRgb10A2TargetFmt(pl_gpu gpu)
 		{
-			const auto caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE);
+			const auto caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_BLITTABLE | PL_FMT_CAP_HOST_READABLE);
 			for (int i = 0; i < gpu->num_formats; ++i)
 			{
 				pl_fmt f = gpu->formats[i];
@@ -215,6 +215,7 @@ namespace VideoProcessorTest
 			tp.h = h;
 			tp.format = fmt;
 			tp.renderable = true;
+			tp.blit_dst = true;
 			tp.host_readable = true;
 			texGuard.Reset(gpu, pl_tex_create(gpu, &tp));
 			Assert::IsNotNull(texGuard.t, L"Failed to create target texture");
