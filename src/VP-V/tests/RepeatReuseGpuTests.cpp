@@ -445,9 +445,10 @@ namespace VideoProcessorTest
 				params.output_fbo_float32 = c.fbo32;
 #endif
 
-				RendererGuard rFull(pl_renderer_create(fixture.Log(), g));
-				RendererGuard rReuse(pl_renderer_create(fixture.Log(), g));
-				Assert::IsTrue(rFull.r != nullptr && rReuse.r != nullptr, L"Failed to create renderers");
+				// Share one pl_renderer across refresh 1, refresh 2 full, and refresh 2 DrawFromCache (matching real VP-V)
+				// so libplacebo's PL_DITHER_BLUE_NOISE uses the same 64x64 blue-noise LUT on both paths.
+				RendererGuard r(pl_renderer_create(fixture.Log(), g));
+				Assert::IsNotNull(r.r, L"Failed to create renderer");
 
 				CacheGuard cacheGuard;
 				cacheGuard.cache.Arm(1);
@@ -458,14 +459,14 @@ namespace VideoProcessorTest
 				p1Full.num_hooks = static_cast<int>(firstHooksFull.size());
 
 				pl_frame_clear(g, &targetFull, black);
-				Assert::IsTrue(pl_render_image(rFull.r, &source, &targetFull, &p1Full),
+				Assert::IsTrue(pl_render_image(r.r, &source, &targetFull, &p1Full),
 					(L"R1 first present failed: " + wname).c_str());
 				Assert::IsNotNull(cacheGuard.cache.Texture(1),
 					(L"R1 cache not captured: " + wname).c_str());
 				Assert::AreEqual(1ull, cacheGuard.cache.Copies(),
 					(L"R1 first present must record exactly 1 cache copy: " + wname).c_str());
 
-				// Refresh 2 (a): full re-render on rFull with the cache hook disarmed (returns PL_HOOK_SIG_NONE:
+				// Refresh 2 (a): full re-render on r with the cache hook disarmed (returns PL_HOOK_SIG_NONE:
 				// zero re-caching, full re-render from P010, identical PRE_OUTPUT FBO boundary as refresh 1).
 				cacheGuard.cache.Disarm();
 				if (c.sigmaDelta)
@@ -476,25 +477,28 @@ namespace VideoProcessorTest
 				p2Full.hooks = p2FullHooks.data();
 				p2Full.num_hooks = static_cast<int>(p2FullHooks.size());
 				pl_frame_clear(g, &targetFull, black);
-				Assert::IsTrue(pl_render_image(rFull.r, &source, &targetFull, &p2Full),
+				Assert::IsTrue(pl_render_image(r.r, &source, &targetFull, &p2Full),
 					(L"R1 full re-render failed: " + wname).c_str());
 				Assert::AreEqual(1ull, cacheGuard.cache.Copies(),
 					(L"Disarmed refresh 2 full re-render must not re-cache: " + wname).c_str());
 
-				// Refresh 1 on rReuse (phase-aligns libplacebo dither and sigma-delta state identically to rFull,
+				// Refresh 1 for sigma-delta reuse hook (phase-aligns hooksReuse[0] state identically to hooksFull[0],
 				// using the same disarmed PRE_OUTPUT hook boundary so sigma-delta state matches refresh 1 bit-for-bit).
-				std::vector<const pl_hook*> p1ReuseHooks = hooksReuse;
-				p1ReuseHooks.push_back(cacheGuard.cache.Hook());
-				pl_render_params p1Reuse = params;
-				p1Reuse.hooks = p1ReuseHooks.data();
-				p1Reuse.num_hooks = static_cast<int>(p1ReuseHooks.size());
-				pl_frame_clear(g, &targetReuse, black);
-				Assert::IsTrue(pl_render_image(rReuse.r, &source, &targetReuse, &p1Reuse),
-					(L"R1 phase-aligning render failed: " + wname).c_str());
-				Assert::AreEqual(1ull, cacheGuard.cache.Copies(),
-					(L"Disarmed phase-aligning render must not re-cache: " + wname).c_str());
+				if (c.sigmaDelta)
+				{
+					std::vector<const pl_hook*> p1ReuseHooks = hooksReuse;
+					p1ReuseHooks.push_back(cacheGuard.cache.Hook());
+					pl_render_params p1Reuse = params;
+					p1Reuse.hooks = p1ReuseHooks.data();
+					p1Reuse.num_hooks = static_cast<int>(p1ReuseHooks.size());
+					pl_frame_clear(g, &targetReuse, black);
+					Assert::IsTrue(pl_render_image(r.r, &source, &targetReuse, &p1Reuse),
+						(L"R1 phase-aligning render failed: " + wname).c_str());
+					Assert::AreEqual(1ull, cacheGuard.cache.Copies(),
+						(L"Disarmed phase-aligning render must not re-cache: " + wname).c_str());
+				}
 
-				// Refresh 2 (b): repeat reuse draw on rReuse from captured PRE_OUTPUT cache.
+				// Refresh 2 (b): repeat reuse draw on the same renderer r from captured PRE_OUTPUT cache.
 				if (c.sigmaDelta)
 					SetHookFloatParam(hooksReuse[0], "static_refresh", 1.0f);
 				const DejudderRendered::Rects rounded = DejudderRendered::Rounded(
@@ -504,7 +508,7 @@ namespace VideoProcessorTest
 				adapterGuard.adapter.Init(g);
 				pl_frame_clear(g, &targetReuse, black);
 				Assert::IsTrue(adapterGuard.adapter.DrawFromCache(
-					rReuse.r, cacheGuard.cache.Texture(1), cacheGuard.cache.Repr(), cacheGuard.cache.Color(),
+					r.r, cacheGuard.cache.Texture(1), cacheGuard.cache.Repr(), cacheGuard.cache.Color(),
 					rounded.target, params, hooksReuse, {}, nullptr, targetReuse),
 					(L"R1 reuse draw failed: " + wname).c_str());
 
@@ -538,17 +542,15 @@ namespace VideoProcessorTest
 				pl_render_params pNegCap = params;
 				pNegCap.hooks = negHookArr;
 				pNegCap.num_hooks = 1;
-				RendererGuard rNeg(pl_renderer_create(fixture.Log(), g));
-				Assert::IsNotNull(rNeg.r);
 				pl_frame_clear(g, &negScratch, black);
-				Assert::IsTrue(pl_render_image(rNeg.r, &negSource, &negScratch, &pNegCap),
+				Assert::IsTrue(pl_render_image(r.r, &negSource, &negScratch, &pNegCap),
 					(L"Negative-control cache capture failed: " + wname).c_str());
 				Assert::IsNotNull(negCacheGuard.cache.Texture(2),
 					(L"Negative-control cache not captured: " + wname).c_str());
 
 				pl_frame_clear(g, &targetReuse, black);
 				Assert::IsTrue(adapterGuard.adapter.DrawFromCache(
-					rReuse.r, negCacheGuard.cache.Texture(2), negCacheGuard.cache.Repr(), negCacheGuard.cache.Color(),
+					r.r, negCacheGuard.cache.Texture(2), negCacheGuard.cache.Repr(), negCacheGuard.cache.Color(),
 					rounded.target, params, hooksReuse, {}, nullptr, targetReuse),
 					(L"Negative-control reuse draw failed: " + wname).c_str());
 				const std::vector<uint8_t> negBytes = DownloadTarget(g, targetReuseTex.t);
