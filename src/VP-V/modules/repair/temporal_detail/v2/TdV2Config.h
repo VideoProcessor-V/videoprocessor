@@ -395,6 +395,10 @@ namespace TdV2
 		//   - enableTrajectoryMotionDilation (default true): speed-scaled, trajectory-aligned (+/- v_rel) silhouette
 		//     dilation replacing blunt isotropic 3x3 dilation (eliminates talking-head moats & side halos).
 		bool skipFineBandInBokeh = true;
+		// PROD-9.2 (G1): Opt-in standalone optical defocus feed for skipFineBandInBokeh when P11 focusConfidence
+		// is absent (default false so BokehMode::Untouched stays bit-identical on curved sky / coarse ramps;
+		// also active automatically under BokehMode::LowMidCellOnly).
+		bool enableFocusStandInFeed = false;
 		bool realTimeLmOnly = false;
 		bool enableTrajectoryMotionDilation = true;
 

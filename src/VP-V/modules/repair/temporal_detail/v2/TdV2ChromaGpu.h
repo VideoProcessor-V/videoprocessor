@@ -6017,7 +6017,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Storage("proj_ir", chProjIrTex_),
 					VpvGpu::Storage("ch_ref_energy", chRefEnergyTex_)
 				};
-				pl_shader_var v2a[21] = {
+				pl_shader_var v2a[22] = {
 					VpvGpu::Var("u_k", &uK),
 					VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
 					VpvGpu::Var("u_cax1", &uCAx1), VpvGpu::Var("u_cay1", &uCAy1),
@@ -6031,13 +6031,14 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Var("u_has_explicit_focus", &uHasExplicitFocus),
 					VpvGpu::Var("u_coarse_only", &uCoarseOnly),
 					VpvGpu::Var("u_cell_prior_has_step_scale", &uPriorHasStep),
+					VpvGpu::Var("u_cell_prior_has_cr_grain", &uPriorHasCrGrain),
 					VpvGpu::Var("u_step_noise_var", &uStepNoiseVarCh),
 					VpvGpu::Var("u_structure_floor", &uStructureFloorCh),
 					VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly)
 				};
 				const size_t sh2a = (2340u + 480u + 64u + 60u + 8u) * sizeof(float);
 				const std::string c2aBody = ChromaShaders::BuildPassChromaCellStatsBody();
-				if (!runPass("td_v2_c2a_cell_stats", c2aHdr, c2aBody.c_str(), d2a, 20, v2a, 21, cw, ch, 8, 8, sh2a))
+				if (!runPass("td_v2_c2a_cell_stats", c2aHdr, c2aBody.c_str(), d2a, 20, v2a, 22, cw, ch, 8, 8, sh2a))
 					return failVisible("td_v2_c2a_cell_stats dispatch failed", StandInKind::GpuDispatchFailed);
 
 				// ---- PASS C2EB (PROD-GPU-BUG-1 / PROD-GPU-BUG-4 / PROD-GPU-BUG-18): Parallel Prep + Radix Q3 + tau^2 ----

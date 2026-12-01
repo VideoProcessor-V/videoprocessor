@@ -373,6 +373,10 @@ namespace TdV2
 	{
 		const int w = clean.w;
 		const int h = clean.h;
+		if (outL.w != w || outL.h != h)
+			outL = TdV2Plane(w, h, 0.0);
+		if (outD3.w != w || outD3.h != h)
+			outD3 = TdV2Plane(w, h, 0.0);
 		const int wHalf = (w + 1) / 2;
 		const int hHalf = (h + 1) / 2;
 		const int hax0 = (std::max)(0, (std::min)(wHalf, ar.x0 / 2));
@@ -2561,7 +2565,11 @@ namespace TdV2
 						hasCurP11 = true;
 					}
 				}
-				if (!fi.isExplicitBokeh && !regFocusBad && !hasCurP11 && fi.isDefocused)
+				// PROD-9.2 (G1): Standalone optical bokeh (fi.isDefocused with !fi.focusChange and no P11 map)
+				// sets bokehConf = 0.0 when opt-in enableFocusStandInFeed or BokehMode::LowMidCellOnly is active,
+				// keeping BokehMode::Untouched defaults bit-identical on curved smooth sky and coarse ramps (1:1 CPU/GPU).
+				const bool standInBokehFeed = cfg_.enableFocusStandInFeed || (cfg_.bokehMode == BokehMode::LowMidCellOnly);
+				if (standInBokehFeed && !fi.isExplicitBokeh && !regFocusBad && !hasCurP11 && fi.isDefocused)
 				{
 					bokehConf = 0.0;
 				}

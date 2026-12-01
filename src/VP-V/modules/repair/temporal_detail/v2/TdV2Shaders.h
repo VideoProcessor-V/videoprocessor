@@ -2404,7 +2404,7 @@ if (tid == 0)
         bokehFocusConf = 0.0;
     else if (hasExtCurF)
         bokehFocusConf = td_smoothstep_c1(0.15, 0.25, clamp(extF.x, 0.0, 1.0));
-    else if (opticalDefoc)
+    else if (u_enable_focus_standin_feed > 0.5 && opticalDefoc)
         bokehFocusConf = 0.0;
     else
         bokehFocusConf = 1.0;
@@ -2450,6 +2450,7 @@ if (tid == 0)
     uint hasBorderBadBit = ((t10 > 0.5) || (totBadMask != 0u)) ? 64u : 0u;
 #else
     bool hasCurExtF = false;
+    bool extFocusBad = false;
     if (isDefocused)
         bokehFocusConf = 0.0;
 #if TD_HAS_EXT_FOCUS
@@ -2461,6 +2462,7 @@ if (tid == 0)
             bokehFocusConf = 0.0;
             focusFlags += 32.0;
             hasCurExtF = true;
+            extFocusBad = true;
         }
         else if (extF0 >= 0.0)
         {
@@ -2470,11 +2472,16 @@ if (tid == 0)
     }
 #endif
     if (!isDefocused && !hasCurExtF)
-        bokehFocusConf = opticalDefoc ? 0.0 : 1.0;
+        bokehFocusConf = (u_enable_focus_standin_feed > 0.5 && opticalDefoc) ? 0.0 : 1.0;
     uint hasBorderBadBit = 0u;
 #endif
     bool cellNonFinP2a = (totBadMask != 0u) || (td_is_bad(priorT.x) || priorT.x < 0.0) ||
                          (u_cell_prior_has_step_scale > 0.5 && (td_is_bad(rawSc) || !(rawSc > 0.0)));
+#if TD_NEED_REGION_AUX
+    cellNonFinP2a = cellNonFinP2a || regFocusBad;
+#else
+    cellNonFinP2a = cellNonFinP2a || extFocusBad;
+#endif
     for (int kkNf = 0; kkNf < K; ++kkNf)
     {
         if (texelFetch(motion_gate, ivec2(kkNf * TD_CW + cell.x, cell.y), 0).z > 0.5)
@@ -3375,6 +3382,12 @@ for (int bOrd = 0; bOrd < 3; ++bOrd)
         continue;
     }
 #if TD_NEED_REGION_AUX
+    if (u_has_region_priors > 0.5)
+    {
+        vec4 cExtPEb = texelFetch(region_priors_in, cell, 0);
+        if (td_is_bad(cExtPEb.x) || td_is_bad(cExtPEb.y))
+            cellNonFin = true;
+    }
     int centerMask = (b == 0) ? regEffMaskL : ((b == 1) ? regEffMaskMH : regEffMaskH);
     int centerEbMask = (b == 0) ? regEbMaskL : ((b == 1) ? regEbMaskMH : regEbMaskH);
     bool focusSkipEb = (centerMask == 0);
@@ -3441,6 +3454,13 @@ for (int bOrd = 0; bOrd < 3; ++bOrd)
                     if (abs(dx) > bandPoolR) continue;
                     int ncx = cell.x + dx;
                     if (ncx < 0 || ncx >= TD_CW) continue;
+#if TD_NEED_REGION_AUX
+                    if (u_has_region_priors > 0.5)
+                    {
+                        vec4 nExtPEb = texelFetch(region_priors_in, ivec2(ncx, ncy), 0);
+                        if (td_is_bad(nExtPEb.x) || td_is_bad(nExtPEb.y)) continue;
+                    }
+#endif
                     vec4 t0 = texelFetch(cell_stats, ivec2(b * TD_CW + ncx, ncy), 0);
                     float nc = t0.x;
                     if (nc <= 0.5) continue;
@@ -4343,6 +4363,13 @@ for (int b = 0; b < 3; ++b)
                 if (abs(dx) > bandPoolR) continue;
                 int ncx = cell.x + dx;
                 if (ncx < 0 || ncx >= TD_CW) continue;
+#if TD_NEED_REGION_AUX
+                if (u_has_region_priors > 0.5)
+                {
+                    vec4 nExtP = texelFetch(region_priors_in, ivec2(ncx, ncy), 0);
+                    if (td_is_bad(nExtP.x) || td_is_bad(nExtP.y)) continue;
+                }
+#endif
                 vec4 t0 = texelFetch(cell_stats, ivec2(b * TD_CW + ncx, ncy), 0);
                 float nc = t0.x;
                 if (nc <= 0.5) continue;
@@ -7360,7 +7387,7 @@ for (int idx = tid; idx < totalCells; idx += 256)
     float isFace = (texelFetch(cell_focus, cell, 0).w > 0.5) ? 1.0 : 0.0;
     vec4 tdMaps0 = texelFetch(td_maps, cell, 0);
     float isValid = (tdMaps0.x > 0.5) ? 1.0 : 0.0;
-    float isResSat = (!td_is_bad(tdMaps0.w) && tdMaps0.w >= 65504.0) ? 1.0 : 0.0;
+    float isResSat = (tdMaps0.w >= 65504.0 && tdMaps0.w < 1.0e30) ? 1.0 : 0.0;
 
     int gFlags = int(round(gc.y));
     int wMask = int(round(wd.y));

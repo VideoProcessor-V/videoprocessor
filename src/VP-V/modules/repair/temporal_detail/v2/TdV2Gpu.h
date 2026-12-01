@@ -4959,7 +4959,9 @@ namespace Gpu
 				p2aHdr += Shaders::kBandFetchHelpers;
 				p2aHdr += Shaders::kPass2CellStatsHeader;
 
-				pl_shader_var v2a[24] = {
+				const float uEnableFocusStandInFeed =
+					(cfg_.enableFocusStandInFeed || cfg_.bokehMode == BokehMode::LowMidCellOnly) ? 1.0f : 0.0f;
+				pl_shader_var v2a[25] = {
 					VpvGpu::Var("u_k", &uK),
 					VpvGpu::Var("u_ax0", &uAx0),
 					VpvGpu::Var("u_ay0", &uAy0),
@@ -4982,11 +4984,12 @@ namespace Gpu
 					VpvGpu::Var("u_a2_valid", &uA2Valid),
 					VpvGpu::Var("u_a2_total_var", &uA2TotalVar),
 					VpvGpu::Var("u_skip_fine_in_bokeh", &uSkipFineInBokeh),
+					VpvGpu::Var("u_enable_focus_standin_feed", &uEnableFocusStandInFeed),
 					VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly),
 					VpvGpu::Var("u_has_region_focus", &uHasRegionFocus)
 				};
 				const bool p2aBindRegionFocus = anyRegionFeature || hasRegionFocus;
-				const int nV2a = p2aBindRegionFocus ? 24 : 23;
+				const int nV2a = p2aBindRegionFocus ? 25 : 24;
 				const size_t shmemP2a = (1950u + 64u + 4u) * sizeof(float);
 				// Distinct dummy texture (sc.cellWeights is unused in Pass 2A) when curCleanTex aliases recYTex.
 				pl_tex p2aCurCleanBind = sameCleanRec ? sc.cellWeights : p.curCleanTex;
@@ -5149,20 +5152,24 @@ namespace Gpu
 				if (needEbPrior)
 				{
 					// 1) Parallel per-cell band-pooled + 2-frame merged c_IV prep -> ebScratchTex_.
-					pl_shader_desc dEbPrep[10] = {};
+					pl_tex ebRegionPriorsBind = hasRegionPriors ? regionPriorsTex : dummySampledTex_[3];
+					pl_shader_desc dEbPrep[11] = {};
 					int nDEbPrep = 0;
 					dEbPrep[nDEbPrep++] = VpvGpu::Sampled("cell_stats", sc.cellStats);
 					dEbPrep[nDEbPrep++] = VpvGpu::Sampled("prev_cell_stats", prevStatsBind);
 					dEbPrep[nDEbPrep++] = VpvGpu::Sampled("cell_focus", sc.cellFocus);
 					if (anyRegionFeature)
+					{
 						dEbPrep[nDEbPrep++] = VpvGpu::Sampled("cell_region_aux", cellRegionAuxTex_);
+						dEbPrep[nDEbPrep++] = VpvGpu::Sampled("region_priors_in", ebRegionPriorsBind);
+					}
 					dEbPrep[nDEbPrep++] = VpvGpu::Sampled("cell_ref_energy", cellRefBandEnergyTex_);
 					dEbPrep[nDEbPrep++] = VpvGpu::Sampled("motion_gate", sc.motionGate);
 					dEbPrep[nDEbPrep++] = VpvGpu::Sampled("motion_vec", motionVecTex);
 					dEbPrep[nDEbPrep++] = VpvGpu::Sampled("cell_prior", cellPriorTex);
 					dEbPrep[nDEbPrep++] = VpvGpu::Sampled("cell_drift", cellDriftBind);
 					dEbPrep[nDEbPrep++] = VpvGpu::Storage("eb_scratch", ebScratchTex_);
-					pl_shader_var vEbPrep[27] = {
+					pl_shader_var vEbPrep[28] = {
 						VpvGpu::Var("u_k", &uK),
 						VpvGpu::Var("u_pool_r_l", &uPoolRL),
 						VpvGpu::Var("u_pool_r_m", &uPoolRM),
@@ -5189,10 +5196,12 @@ namespace Gpu
 						VpvGpu::Var("u_skip_fine_in_bokeh", &uSkipFineInBokeh),
 						VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly),
 						VpvGpu::Var("u_a2_valid", &uA2Valid),
-						VpvGpu::Var("u_a2_total_var", &uA2TotalVar)
+						VpvGpu::Var("u_a2_total_var", &uA2TotalVar),
+						VpvGpu::Var("u_has_region_priors", &uHasRegionPriors)
 					};
+					const int nVEbPrep = anyRegionFeature ? 28 : 27;
 					const std::string ebPrepBody = Shaders::BuildPass2EbPriorPrepBody();
-					if (!runPass("td_v2_p2_eb_prep", p2bSharedHdr, ebPrepBody.c_str(), dEbPrep, nDEbPrep, vEbPrep, 27, cellGx8, cellGy8, 8, 8))
+					if (!runPass("td_v2_p2_eb_prep", p2bSharedHdr, ebPrepBody.c_str(), dEbPrep, nDEbPrep, vEbPrep, nVEbPrep, cellGx8, cellGy8, 8, 8))
 					{
 						resetCarryIfActive();
 						return failCore("td_v2_p2_eb_prep dispatch failed", StandInKind::GpuDispatchFailed);
