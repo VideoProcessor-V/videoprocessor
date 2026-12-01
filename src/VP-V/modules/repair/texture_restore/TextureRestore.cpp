@@ -320,6 +320,36 @@ if (t.x < ts.x && t.y < ts.y) {
                 }
             }
         if (wSum > 0.0) { sE /= wSum; sN /= wSum; }
+        // Adapt Parseval white-noise band shares to spatially correlated (soft/optical) grain using
+        // the quietest valid tile in the 5x5 neighbourhood (GRAIN_NB = kGrainNeighbourhood).
+        // Optical blur shifts grain energy strictly from D1 toward D2, so clamping against white
+        // shares leaves white/zero grain untouched while preventing soft-grain T1 wipeout and
+        // false low-band change restarts.
+        float qBest = -1.0;
+        float qE1 = 0.0;
+        float qE2 = 0.0;
+        for (int dy = -GRAIN_NB; dy <= GRAIN_NB; dy++)
+            for (int dx = -GRAIN_NB; dx <= GRAIN_NB; dx++) {
+                ivec2 q = clamp(t + ivec2(dx, dy), ivec2(0), tm);
+                if (texelFetch(grain, q, 0).x >= 0.0) {
+                    vec2 qe = texelFetch(stats_cur, q, 0).xy;
+                    float qs = qe.x + qe.y;
+                    if (qBest < 0.0 || qs < qBest) {
+                        qBest = qs;
+                        qE1 = qe.x;
+                        qE2 = qe.y;
+                    }
+                }
+            }
+        float g2_local = gt.y;
+        if (qBest > 0.0) {
+            float f1 = qE1 / qBest;
+            float f2 = qE2 / qBest;
+            float sNSum = sN.x + sN.y;
+            sN.x = min(sN.x, sNSum * f1);
+            sN.y = max(sN.y, sNSum * f2);
+            g2_local = max(gt.y, (gt.x + gt.y) * f2);
+        }
         float T1 = max(0.0, sE.x - EXCESS * sN.x);
         float T2 = max(0.0, sE.y - EXCESS * sN.y);
         float F = T2 / (T2 + sE.z + ft);
@@ -336,7 +366,11 @@ if (t.x < ts.x && t.y < ts.y) {
 #endif
             old *= dec;
             old.xyz *= fade_keep2;   // U7 v3 partial reset: the energies only (w = F is a focus ratio, contrast-free); 1 off a fade
-            if (gt.z > allow2 + LOWN * gt.y) restart = true;
+            // Exact AC low-band change energy ((1 - k) / k)^2 * sE.z expected under confirmed partial contrast scaling k = sqrt(fade_keep2) (0 off a fade).
+            float fade_k = sqrt(clamp(fade_keep2, 1e-6, 1.0));
+            float fade_ratio = (1.0 - fade_k) / fade_k;
+            float fade_chg_allow = fade_ratio * fade_ratio * sE.z;
+            if (gt.z > allow2 + LOWN * g2_local + fade_chg_allow) restart = true;
             if (F < PULL_LO * old.w) restart = true;
             if (T2 + ft < MID_LO * (old.z + ft)) restart = true;
         }
@@ -1126,7 +1160,8 @@ if (p.x < sz.x && p.y < sz.y) {
 			// 6: REF (restart_all passed directly as a uniform; legacy 1x1 FRAME pass retired).
 			{
 				const std::string header = tileDef + fieldDef + lowDef +
-					"#define EXCESS " + Num(kGrainExcess) + "\n#define GRAIN_MARGIN " + Num(kGrainMargin) + "\n#define TEX_MARGIN " + Num(kTextureMargin) +
+					"#define GRAIN_NB " + std::to_string(kGrainNeighbourhood) +
+					"\n#define EXCESS " + Num(kGrainExcess) + "\n#define GRAIN_MARGIN " + Num(kGrainMargin) + "\n#define TEX_MARGIN " + Num(kTextureMargin) +
 					"\n#define FOCUS_LO " + Num(kFocusLo) + "\n#define FOCUS_HI " + Num(kFocusHi) + "\n#define PULL_LO " + Num(kPullLo) +
 					"\n#define PULL_HI " + Num(kPullHi) + "\n#define MID_LO " + Num(kMidLossLo) + "\n#define MID_HI " + Num(kMidLossHi) +
 					"\n#define SIG_LO " + Num(kTextureSigLo) + "\n#define SIG_HI " + Num(kTextureSigHi) + "\n" + CARRY_GLSL + REF_HEADER;

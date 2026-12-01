@@ -82,7 +82,7 @@ if (p.x < sz.x && p.y < sz.y) {
     float g = grain_term;
 #ifdef R4K_P10G_TEX
     {
-        float y_ref = (rgb_luma_only != 0) ? dot(s.rgb, kw) : s.r;
+        float y_ref = (rgb_luma_only != 0) ? dot(f.rgb, kw) : f.r;
         float gslope = hb_grain_slope(y_ref);
         ivec2 lsz = textureSize(p10g_tex, 0);
         vec2 lpos = (u * p10g_src_size) / max(p10g_block_px, 1.0) - vec2(0.5);
@@ -936,7 +936,7 @@ if (p.x < sz.x && p.y < sz.y) {
 
 		out = result;
 		formatNote = note;
-		staticWeightsActive = !safeOnly && !anyLiveMaps;
+		staticWeightsActive = !safeOnly && !sharpOnly && !anyLiveMaps;
 		char buf[256];
 		std::snprintf(buf, sizeof buf, "4K route: %s (%s, w=%.2f, %s), %dx%d -> %dx%d",
 			ModeName(cfg.mode), branchLabel, static_cast<double>(effW),
