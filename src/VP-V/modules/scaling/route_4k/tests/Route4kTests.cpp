@@ -1692,8 +1692,8 @@ namespace Route4kTestsNs
 					{
 						const size_t i = static_cast<size_t>(y) * dw + x;
 						const float slope = HybridBlend::GrainDomainSlope(2.0f, gt.mode, gt.a, gt.b, gt.g, static_cast<double>(safePx[i]));
-						const float gExpected = HybridBlend::GrainBlockTerm(16.0f, p10gScale * slope, 2.0f, 8.0f, 0.4f);
-						const float gNoop = HybridBlend::GrainBlockTerm(16.0f, p10gScale * 1.0f, 2.0f, 8.0f, 0.4f);
+						const float gExpected = HybridBlend::GrainBlockTerm(16.0f, 2.0f, 8.0f, 0.4f, p10gScale * slope);
+						const float gNoop = HybridBlend::GrainBlockTerm(16.0f, 2.0f, 8.0f, 0.4f, p10gScale * 1.0f);
 						const float want = HybridBlend::BlendLuma(sharpPx[i], safePx[i], gExpected);
 						const float noop = HybridBlend::BlendLuma(sharpPx[i], safePx[i], gNoop);
 						maxParityErr = (std::max)(maxParityErr, std::fabs(gotPx[i] - want));

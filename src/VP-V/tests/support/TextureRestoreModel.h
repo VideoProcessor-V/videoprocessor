@@ -422,7 +422,10 @@ namespace TextureRestoreModel
 		void Advance(const Image& y, const Bands& b, const TextureRestore::Params& p, const Field* field, double cap, bool restartAll)
 		{
 			using namespace TextureRestore;
-			const int p11B = RegionEvidence::BlockSizeFor(y.h);
+			// Match kGrainLaw.blockPx (tilePx = 16 at <= 2160 lines): GrainSplit's 4x4 sub-block
+			// calibration (kGrainCal1 = 2.2) assumes 4x4 px sub-blocks, not tiny 2x2 sub-blocks
+			// from BlockSizeFor(192) = 8 which collapse correlated soft-grain N by >3x.
+			const int p11B = tilePx;
 			const RegionEvidence::Grid pg = RegionEvidence::MakeGrid(y.w, y.h, p11B);
 			GrainSplit::Plane pl(y.w, y.h);
 			for (int yy = 0; yy < y.h; ++yy)

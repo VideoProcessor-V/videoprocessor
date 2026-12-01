@@ -599,7 +599,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 	std::vector<Plane> RunTdPlantedN(GpuDevice& dev, const std::vector<Plane>& frames, bool tamper, float value, int bx, int by,
 		std::vector<float>* hardAtBlock = nullptr, int* slots = nullptr, int channel = 0, std::vector<float>* evAAtBlock = nullptr,
 		std::vector<float>* evBAtBlock = nullptr, int radius = 0, bool guard = true, double grainBudget = kGrainBudget,
-		bool templateClean = true, size_t plantFromFrame = 0)
+		bool templateClean = true, const std::vector<bool>* plantMask = nullptr, std::vector<bool>* admittedOut = nullptr)
 	{
 		pl_gpu gpu = dev.Gpu();
 		pl_tex bwdTex = UploadPair(gpu, MotionPair::Uniform(kW, kH, 16.0, -0.3, 0.0));
@@ -613,7 +613,8 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 			Assert::IsTrue(full.Compute(gpu, dev.dispatch, tex, 0, cu, 1.0, 16), Wide(full.LastError()).c_str());
 			GrainSplit::Gpu::Frame product = full.Out();
 			pl_tex planted = nullptr;
-			if (tamper && t >= plantFromFrame)
+			const bool tamperThisFrame = tamper && (!plantMask || (t < plantMask->size() && (*plantMask)[t]));
+			if (tamperThisFrame)
 			{
 				std::vector<float> blocks = DownloadFloat(gpu, dev.dispatch, product.blocks);
 				Assert::IsTrue(blocks.size() == static_cast<size_t>(product.bw) * static_cast<size_t>(product.bh) * 4, L"the block texture was read back");
@@ -640,6 +641,12 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 			pl_frame o{};
 			Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(tex), gp, o), Wide(module.LastError()).c_str());
 			Assert::IsTrue(module.LastGrainStatus() == GrainSplit::GrainStatus::Ring, L"the (planted) shared product was read");
+			if (admittedOut)
+			{
+				Gpu::Counters cnt{};
+				Assert::IsTrue(module.ReadCounters(gpu, cnt), L"read per-frame admission counter");
+				admittedOut->push_back(cnt.admitted);
+			}
 			out.push_back(DownloadLuma(gpu, o.planes[0].texture));
 			if (hardAtBlock)
 			{
@@ -1784,12 +1791,19 @@ namespace VideoProcessorTest
 			const double controlWorstAll = WorstInBlock(control, frames, 0, 0, true);
 			//  control: the exact claim below runs with the guard off; nothing planted, the block still changes there
 			// (so "output = input" over the closed support is not vacuous).
-			const std::vector<Plane> controlNoGuard = RunTdPlantedN(dev, frames, false, 0.0f, bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false);
+			std::vector<bool> controlAdmitted;
+			const std::vector<Plane> controlNoGuard = RunTdPlantedN(dev, frames, false, 0.0f, bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, kGrainBudget, true, nullptr, &controlAdmitted);
+			Assert::AreEqual(frames.size(), controlAdmitted.size(), L"recorded admission flag per frame");
+			std::vector<bool> nonAdmitMask(frames.size(), false);
+			int nonAdmitCount = 0;
+			for (size_t t = 0; t < frames.size(); ++t)
+			{
+				nonAdmitMask[t] = !controlAdmitted[t];
+				if (nonAdmitMask[t]) ++nonAdmitCount;
+			}
+			Assert::IsTrue(nonAdmitCount > 0, L"stream has non-admission transfer frames for Leg B");
 			const std::vector<Plane> controlNoGuardNoClean = RunTdPlantedN(dev, frames, false, 0.0f, bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, kGrainBudget, false);
 			const std::vector<Plane> controlGuardNoClean = RunTdPlantedN(dev, frames, false, 0.0f, bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, true, kGrainBudget, false);
-			const std::vector<Plane> framesGop(frames.begin(), frames.begin() + 8);
-			const std::vector<Plane> controlNoGuardGop = RunTdPlantedN(dev, framesGop, false, 0.0f, bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, kGrainBudget, true);
-			const std::vector<Plane> controlGuardGop = RunTdPlantedN(dev, framesGop, false, 0.0f, bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, true, kGrainBudget, true);
 			const double controlNoGuardBlock = WorstInBlock(controlNoGuard, frames, bestX, bestY, false, 0);
 			LogF("control, guard off: the block changes by up to %.4f codes", controlNoGuardBlock);
 			Assert::IsTrue(controlNoGuardBlock > 0.25, L"control, guard off: the transfer changes the block (the support claim is not vacuous)");
@@ -1838,9 +1852,9 @@ namespace VideoProcessorTest
 				// W6 fix B2 / T1 MUST-6 + W6B2-TD-NONFINITE-SPREAD strict 3-leg spatial-locality proof:
 				// Leg A (templateClean = false, planted from t = 0): exact 0 px outside 4-block bilinear support inBilinear
 				//   [16*(bx-1)+8, 16*(bx+1)+8) x [16*(by-1)+8, 16*(by+1)+8) (guard off) and exact 0 px outside causal guard [bx+-(2m+3)] (guard on).
-				// Leg B (templateClean = true, planted from t = 1..7 after finite t = 0 admission): exact 0 px outside inBilinear
+				// Leg B (templateClean = true, planted on every non-admission frame across t = 0..11): exact 0 px outside inBilinear
 				//   (guard off) and exact 0 px outside causal guard [bx+-(2m+3)] (guard on) — proving zero leakage on templateClean=true
-				//   once slot 0 is cleanly admitted.
+				//   whenever slot admissions ran with finite N.
 				// Leg C (templateClean = true, planted from t = 0 including admission frames): straddling 8x8 DCT patch ox = 16*bx-4
 				//   and -0.3 px/frame + Catmull-Rom +-2 px warp couple slot<0>.zw to immediate neighbor blocks bx+-1, whose kTransferBody
 				//   bilinear footprint spans exactly inCleanHalo = [16*(bx-2)+8, 16*(bx+2)+8) x [16*(by-2)+8, 16*(by+2)+8). Assert exact
@@ -1882,15 +1896,15 @@ namespace VideoProcessorTest
 				};
 				// Leg A: templateClean = false, planted from t = 0..11.
 				{
-					const std::vector<Plane> plantedNoGuardNoClean = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, kGrainBudget, false, 0);
-					const std::vector<Plane> plantedGuardNoClean = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, true, kGrainBudget, false, 0);
+					const std::vector<Plane> plantedNoGuardNoClean = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, kGrainBudget, false);
+					const std::vector<Plane> plantedGuardNoClean = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, true, kGrainBudget, false);
 					verifyStrictBilinearLocality("LegA templateClean=false t=0..11", controlNoGuardNoClean, plantedNoGuardNoClean, controlGuardNoClean, plantedGuardNoClean);
 				}
-				// Leg B: templateClean = true, planted on post-admission frames t = 1..7 after finite t = 0 admission.
+				// Leg B: templateClean = true, planted on every non-admission frame across t = 0..11 (after clean slot admissions).
 				{
-					const std::vector<Plane> plantedNoGuardGop = RunTdPlantedN(dev, framesGop, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, kGrainBudget, true, 1);
-					const std::vector<Plane> plantedGuardGop = RunTdPlantedN(dev, framesGop, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, true, kGrainBudget, true, 1);
-					verifyStrictBilinearLocality("LegB templateClean=true t=1..7", controlNoGuardGop, plantedNoGuardGop, controlGuardGop, plantedGuardGop);
+					const std::vector<Plane> plantedNoGuardNonAdmit = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, kGrainBudget, true, &nonAdmitMask);
+					const std::vector<Plane> plantedGuardNonAdmit = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, true, kGrainBudget, true, &nonAdmitMask);
+					verifyStrictBilinearLocality("LegB templateClean=true non-admission frames", controlNoGuard, plantedNoGuardNonAdmit, control, plantedGuardNonAdmit);
 				}
 				// Leg C: templateClean = true, planted from t = 0..11 (including admission frames).
 				const std::vector<Plane> plantedNoGuard = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, kGrainBudget);
