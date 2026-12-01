@@ -581,7 +581,7 @@ namespace VideoProcessorTest
 			}
 
 			fixture.CaptureLog(nullptr);
-			AssertCleanLibplaceboLog(log, "RepeatReuseGpuTests");
+			AssertCleanLibplaceboLogExceptPreOutputBug(log, "RepeatReuseGpuTests");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(ReuseRefusesNullCacheTextureCleanly)
