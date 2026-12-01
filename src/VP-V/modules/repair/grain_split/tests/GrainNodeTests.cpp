@@ -407,51 +407,35 @@ namespace GrainNodeTestsNs
 			Assert::IsTrue(node.Acquire(14, Desc(), "temporal_detail", render).status == GrainStatus::Live, L"a later frame recovers");
 		}
 
-		TEST_METHOD(TemporalDetailShadersReverseToTheirPreAccessorText)
+		// Pure-CPU shader body fingerprint and ViewGlsl version pin (moved from GrainUnitGpuTests per RP-12).
+		TEST_METHOD(GrainUnitPinsTheFullShaderBodies)
 		{
-			// The accessor switch is mechanical: replacing gs_fetch(P) by texelFetch(split, P, 0) and gs_blocks(B) by
-			// texelFetch(gblocks, B, 0) in the SA2 shader text gives back, byte for byte, the accessor-free text (160987e5 plus
-			// K0/SA0's own TemporalDetail changes: feat/camera-k0 at f62e9fae; pinned by size and FNV-1a 64). With the Full prelude (gs_fetch = texelFetch(split, ...)) the Full-mode shader
-			// therefore computes exactly what it computed before.
+			Assert::AreEqual(uint64_t(0xf87972fcfd6ff22cull), GrainSplit::Gpu::FullShaderFingerprint(), L"pass shader texts match post-seal POD2-H1 + W23-NEON-B1/M2 text");
+			const double cu10in16 = 64.0 / 65535.0;
+			const std::string full = GrainSplit::Gpu::ViewGlsl(GrainSplit::Storage::Full, cu10in16);
+			const std::string compact = GrainSplit::Gpu::ViewGlsl(GrainSplit::Storage::Compact, cu10in16);
+			const std::string define = "#define GS_UNIT_VERSION " + std::to_string(GrainSplit::kUnitVersion);
+			Assert::IsTrue(full.find(define) != std::string::npos && compact.find(define) != std::string::npos, L"the GLSL embeds the unit version");
+		}
+
+		// RP-15: structural accessor-binding contract (replaces brittle 49973-byte migration FNV-1a text hash pin):
+		// every grain read in TemporalDetailShaders.h routes exclusively through gs_fetch / gs_blocks (zero raw
+		// texelFetch(split/gblocks)), and ViewGlsl defines both accessors for both Full and Compact layouts.
+		TEST_METHOD(TemporalDetailShadersUseGrainAccessorsExclusively)
+		{
 			const std::string root = SettingsTestSupport::RepoRoot();
-			std::string text = SettingsTestSupport::ReadFile(root + "src\\VP-V\\modules\\repair\\temporal_detail\\TemporalDetailShaders.h");
+			const std::string text = SettingsTestSupport::ReadFile(root + "src\\VP-V\\modules\\repair\\temporal_detail\\TemporalDetailShaders.h");
 			Assert::IsTrue(!text.empty(), L"TemporalDetailShaders.h is readable");
-			text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
-			auto replaceCalls = [](const std::string& t, const std::string& name, const std::string& before, const std::string& after) {
-				std::string out;
-				size_t i = 0;
-				for (;;)
-				{
-					const size_t j = t.find(name + "(", i);
-					if (j == std::string::npos)
-					{
-						out += t.substr(i);
-						break;
-					}
-					out += t.substr(i, j - i);
-					const size_t k = j + name.size() + 1;
-					size_t m = k;
-					int depth = 1;
-					while (depth > 0 && m < t.size())
-					{
-						depth += (t[m] == '(') - (t[m] == ')');
-						++m;
-					}
-					out += before + t.substr(k, m - 1 - k) + after;
-					i = m;
-				}
-				return out;
-			};
-			text = replaceCalls(text, "gs_fetch", "texelFetch(split, ", ", 0)");
-			text = replaceCalls(text, "gs_blocks", "texelFetch(gblocks, ", ", 0)");
-			uint64_t h = 14695981039346656037ull;
-			for (unsigned char c : text)
+			Assert::IsTrue(text.find("gs_fetch(") != std::string::npos, L"TemporalDetailShaders.h reads split pixels via gs_fetch");
+			Assert::IsTrue(text.find("gs_blocks(") != std::string::npos, L"TemporalDetailShaders.h reads split blocks via gs_blocks");
+			Assert::IsTrue(text.find("texelFetch(split,") == std::string::npos, L"no raw texelFetch(split,) bypassing gs_fetch");
+			Assert::IsTrue(text.find("texelFetch(gblocks,") == std::string::npos, L"no raw texelFetch(gblocks,) bypassing gs_blocks");
+			for (GrainSplit::Storage st : { GrainSplit::Storage::Full, GrainSplit::Storage::Compact })
 			{
-				h ^= c;
-				h *= 1099511628211ull;
+				const std::string glsl = GrainSplit::Gpu::ViewGlsl(st, 64.0 / 65535.0);
+				Assert::IsTrue(glsl.find("vec4 gs_fetch(") != std::string::npos, L"ViewGlsl defines gs_fetch");
+				Assert::IsTrue(glsl.find("vec2 gs_blocks(") != std::string::npos, L"ViewGlsl defines gs_blocks");
 			}
-			Assert::AreEqual(size_t(49973), text.size(), L"the reversed text has the accessor-free (K0 + U7 v3 + TD-NONFINITE + 15b A4) size");
-			Assert::AreEqual(uint64_t(0x3d63ca6088548f9full), h, L"the reversed text hashes to the accessor-free (K0 + U7 v3 + TD-NONFINITE + 15b A4) shader text");
 		}
 
 		// Finisher MUST 2: the node's declaration is built from the GRANTED storage (NodeLayout::decl = GrainDecl(choice.storage)),
@@ -1636,59 +1620,6 @@ namespace GrainNodeTestsNs
 
 namespace BandFromBaseTestsNs
 {
-	// Frozen copies of the private implementations the shared unit replaced (pre-migration, verbatim).
-	namespace Frozen
-	{
-		inline int GaussRadius(double sigma) { return (std::max)(1, static_cast<int>(std::ceil(3.0 * sigma))); }
-		inline double GaussWeight(int k, double sigma)
-		{
-			const int r = GaussRadius(sigma);
-			double sum = 0.0;
-			for (int i = -r; i <= r; ++i) sum += std::exp(-0.5 * i * i / (sigma * sigma));
-			return std::exp(-0.5 * k * k / (sigma * sigma)) / sum;
-		}
-		inline GrainSplit::Plane Gauss(const GrainSplit::Plane& in, double sigma)
-		{
-			using GrainSplit::Plane;
-			if (!(sigma > 0.0)) return in;
-			const int r = (std::max)(1, static_cast<int>(std::ceil(3.0 * sigma)));
-			std::vector<double> k(static_cast<size_t>(2 * r + 1));
-			double sum = 0.0;
-			for (int i = -r; i <= r; ++i) sum += k[static_cast<size_t>(i + r)] = std::exp(-0.5 * i * i / (sigma * sigma));
-			for (double& x : k) x /= sum;
-			Plane t(in.w, in.h), o(in.w, in.h);
-			std::vector<double> pad(static_cast<size_t>(in.w + 2 * r));
-			for (int y = 0; y < in.h; ++y)
-			{
-				for (int x = -r; x < in.w + r; ++x) pad[static_cast<size_t>(x + r)] = in.get(x, y);
-				for (int x = 0; x < in.w; ++x)
-				{
-					double a = 0.0;
-					for (int i = -r; i <= r; ++i) a += k[static_cast<size_t>(i + r)] * pad[static_cast<size_t>(x + r + i)];
-					t.at(x, y) = a;
-				}
-			}
-			for (int y = 0; y < in.h; ++y)
-			{
-				double* dst = &o.v[static_cast<size_t>(y) * in.w];
-				for (int i = -r; i <= r; ++i)
-				{
-					const double* src = &t.v[static_cast<size_t>((std::max)(0, (std::min)(in.h - 1, y + i))) * in.w];
-					const double kk = k[static_cast<size_t>(i + r)];
-					for (int x = 0; x < in.w; ++x) dst[x] += kk * src[x];
-				}
-			}
-			return o;
-		}
-		// The GLSL weights block as GrainSplitGpu.cpp's WeightsGlsl built it.
-		inline std::string WeightsGlsl(const char* name, const char* radiusName, double sigma)
-		{
-			const int r = GaussRadius(sigma);
-			return VpvGpu::DefineInt(radiusName, r) + "float " + name + "(int k)\n{\n    " +
-				VpvGpu::ConstArray("w", 2 * r + 1, [&](int i) { return GaussWeight(i - r, sigma); }) + "    return w[k + " + radiusName + "];\n}\n";
-		}
-	}
-
 	inline bool BitEqual(double a, double b) { return std::memcmp(&a, &b, sizeof(double)) == 0; }
 
 	inline GrainSplit::Plane TestPlane(int w, int h, unsigned seed)
@@ -1771,72 +1702,131 @@ namespace BandFromBaseTestsNs
 		}
 	};
 
-	// B1: GrainSplit's own Gauss kernel and GrainSplitGpu's GaussRadius/GaussWeight now call the unit; their numbers
-	// and the GLSL they emit must be unchanged.
+	// RP-22: Verify GrainSplit's Gauss kernel and GrainSplitGpu's GaussRadius/GaussWeight against closed-form
+	// analytical Gaussian kernel invariants (support radius, unit sum, symmetry, exact Gaussian ratio, impulse
+	// separability, DC preservation, and GLSL serialization) instead of frozen private procedural copies.
 	TEST_CLASS(GrainSplitBandFromBaseIdentityTests)
 	{
 	public:
-		TEST_METHOD(GaussRadiusAndWeightAreBitIdenticalToTheFrozenPrivateCopy)
+		TEST_METHOD(GaussRadiusAndWeightSatisfyGaussianKernelInvariants)
 		{
-			for (double s = 0.1; s < 20.0; s += 0.137)
-			{
-				Assert::AreEqual(Frozen::GaussRadius(s), GrainSplit::Gpu::GaussRadius(s), L"radius");
-				const int r = Frozen::GaussRadius(s);
-				for (int k = -r; k <= r; ++k)
-					Assert::IsTrue(BitEqual(Frozen::GaussWeight(k, s), GrainSplit::Gpu::GaussWeight(k, s)), L"weight bits");
-			}
+			std::vector<double> sigmas;
+			for (double s = 0.1; s < 20.0; s += 0.137) sigmas.push_back(s);
 			for (double base : { 1.0, 2.5, 6.0 })
 				for (double scale : { 1.0, 1.25, 1.5, 2.0, 2.5, 4.0 })
+					sigmas.push_back(base * scale);
+			for (double s : sigmas)
+			{
+				const int r = GrainSplit::Gpu::GaussRadius(s);
+				Assert::AreEqual((std::max)(1, static_cast<int>(std::ceil(3.0 * s))), r, L"3-sigma integer support radius");
+				const double w0 = GrainSplit::Gpu::GaussWeight(0, s);
+				Assert::IsTrue(w0 > 0.0 && w0 <= 1.0, L"valid centre tap");
+				double sum = 0.0, prev = w0 + 1.0;
+				for (int k = 0; k <= r; ++k)
 				{
-					const double s = base * scale;
-					Assert::AreEqual(Frozen::GaussRadius(s), GrainSplit::Gpu::GaussRadius(s));
-					for (int k = -Frozen::GaussRadius(s); k <= Frozen::GaussRadius(s); ++k)
-						Assert::IsTrue(BitEqual(Frozen::GaussWeight(k, s), GrainSplit::Gpu::GaussWeight(k, s)));
+					const double wp = GrainSplit::Gpu::GaussWeight(k, s);
+					const double wm = GrainSplit::Gpu::GaussWeight(-k, s);
+					Assert::IsTrue(BitEqual(wp, wm), L"exact even symmetry w(-k) == w(k)");
+					Assert::IsTrue(wp >= 0.0 && wp <= prev, L"non-negative monotonic decay");
+					Assert::AreEqual(std::exp(-0.5 * static_cast<double>(k * k) / (s * s)), wp / w0, 1e-12,
+						L"exact analytical Gaussian ratio w(k)/w(0)");
+					sum += (k == 0 ? wp : 2.0 * wp);
+					prev = wp;
 				}
+				Assert::AreEqual(1.0, sum, 1e-12, L"unit-sum DC preservation");
+			}
 		}
 
-		TEST_METHOD(EmittedWeightsGlslIsByteIdentical)
+		TEST_METHOD(EmittedWeightsGlslSerializesNormalizedSymmetricTaps)
 		{
 			for (double base : { 1.0, 2.5, 6.0 })
 				for (double scale : { 1.0, 1.5, 2.0, 2.5 })
 				{
 					const double s = base * scale;
 					const int r = GrainSplit::Gpu::GaussRadius(s);
-					const std::string now = VpvGpu::DefineInt("GS_R", r) + "float gs_w(int k)\n{\n    " +
+					const std::string emitted = VpvGpu::DefineInt("GS_R", r) + "float gs_w(int k)\n{\n    " +
 						VpvGpu::ConstArray("w", 2 * r + 1, [&](int i) { return GrainSplit::Gpu::GaussWeight(i - r, s); }) + "    return w[k + GS_R];\n}\n";
-					Assert::AreEqual(Frozen::WeightsGlsl("gs_w", "GS_R", s), now, L"GLSL text");
+					Assert::IsTrue(emitted.find("#define GS_R " + std::to_string(r)) != std::string::npos, L"radius macro present");
+					const size_t open = emitted.find('{', emitted.find("w["));
+					const size_t close = emitted.find('}', open);
+					Assert::IsTrue(open != std::string::npos && close != std::string::npos && close > open, L"tap array initializer present");
+					std::vector<double> parsed;
+					size_t pos = open + 1;
+					while (pos < close)
+					{
+						while (pos < close && (emitted[pos] == ' ' || emitted[pos] == ',' || emitted[pos] == '\n' || emitted[pos] == '\r')) ++pos;
+						if (pos >= close) break;
+						char* end = nullptr;
+						const double v = std::strtod(emitted.c_str() + pos, &end);
+						Assert::IsTrue(end != emitted.c_str() + pos && std::isfinite(v), L"emitted tap is finite");
+						parsed.push_back(v);
+						pos = static_cast<size_t>(end - emitted.c_str());
+						if (pos < close && emitted[pos] == 'f') ++pos;
+					}
+					Assert::AreEqual(static_cast<size_t>(2 * r + 1), parsed.size(), L"exact tap count");
+					double sum = 0.0;
+					for (int i = 0; i <= 2 * r; ++i)
+					{
+						Assert::AreEqual(GrainSplit::Gpu::GaussWeight(i - r, s), parsed[static_cast<size_t>(i)], 1e-6, L"tap accuracy");
+						Assert::AreEqual(parsed[static_cast<size_t>(i)], parsed[static_cast<size_t>(2 * r - i)], 1e-7, L"tap symmetry");
+						sum += parsed[static_cast<size_t>(i)];
+					}
+					Assert::AreEqual(1.0, sum, 1e-5, L"serialized taps sum to 1");
 				}
 		}
 
-		TEST_METHOD(CpuGaussIsBitIdenticalToTheFrozenPrivateCopy)
+		TEST_METHOD(CpuGaussSatisfiesImpulseSeparabilityAndDcPreservation)
 		{
-			const int dims[][2] = { { 1, 1 }, { 2, 3 }, { 5, 3 }, { 33, 17 }, { 64, 48 }, { 7, 40 } };
-			unsigned seed = 11;
+			// 1. Constant plane: DC preservation across all sizes and sigmas.
+			const int dims[][2] = { { 1, 1 }, { 2, 3 }, { 5, 3 }, { 33, 17 }, { 64, 48 } };
 			for (const auto& d : dims)
-				for (double s : { 0.4, 1.0, 1.5, 2.5, 6.0, 7.5 })
+				for (double s : { 0.4, 1.0, 2.5, 6.0 })
 				{
-					const GrainSplit::Plane in = TestPlane(d[0], d[1], seed++);
-					const GrainSplit::Plane a = Frozen::Gauss(in, s), b = GrainSplit::Gauss(in, s);
-					Assert::AreEqual(a.v.size(), b.v.size());
-					Assert::IsTrue(std::memcmp(a.v.data(), b.v.data(), a.v.size() * sizeof(double)) == 0, L"Gauss bits");
+					GrainSplit::Plane flat(d[0], d[1]);
+					std::fill(flat.v.begin(), flat.v.end(), 345.25);
+					const GrainSplit::Plane out = GrainSplit::Gauss(flat, s);
+					Assert::AreEqual(flat.v.size(), out.v.size());
+					for (double v : out.v)
+						Assert::AreEqual(345.25, v, 1e-11, L"constant plane DC preserved");
 				}
+			// 2. Interior unit impulse: separable outer product w(dx) * w(dy).
+			for (double s : { 1.0, 2.5 })
+			{
+				const int r = GrainSplit::Gpu::GaussRadius(s);
+				const int sz = 4 * r + 5;
+				const int cx = sz / 2, cy = sz / 2;
+				GrainSplit::Plane delta(sz, sz);
+				delta.at(cx, cy) = 1.0;
+				const GrainSplit::Plane resp = GrainSplit::Gauss(delta, s);
+				double total = 0.0;
+				for (int y = 0; y < sz; ++y)
+					for (int x = 0; x < sz; ++x)
+					{
+						const int dx = x - cx, dy = y - cy;
+						const double want = (std::abs(dx) <= r && std::abs(dy) <= r)
+							? GrainSplit::Gpu::GaussWeight(dx, s) * GrainSplit::Gpu::GaussWeight(dy, s)
+							: 0.0;
+						Assert::AreEqual(want, resp.at(x, y), 1e-12, L"impulse response equals separable outer product");
+						total += resp.at(x, y);
+					}
+				Assert::AreEqual(1.0, total, 1e-12, L"impulse energy conserved");
+			}
+			// 3. sigma <= 0 passes through bit-exact.
 			const GrainSplit::Plane in = TestPlane(8, 8, 3);
-			Assert::IsTrue(std::memcmp(Frozen::Gauss(in, 0.0).v.data(), GrainSplit::Gauss(in, 0.0).v.data(), 64 * sizeof(double)) == 0, L"sigma 0 passes through");
+			const GrainSplit::Plane pass = GrainSplit::Gauss(in, 0.0);
+			Assert::IsTrue(std::memcmp(in.v.data(), pass.v.data(), in.v.size() * sizeof(double)) == 0, L"sigma 0 passes through");
 		}
 
 		TEST_METHOD(CpuSplitComputeIsUnchanged)
 		{
-			// ComputeV2() (the v2 law) uses Gauss three times: base = G(2.5) Y and d1 = Y - G(1) Y equal the frozen-Gauss composition.
-			// d1 is the full-resolution fine band in v3 too. WAIVER-P10V3-01 (approved v3 law, refs/116): the v3 base is the
-			// half-resolution blur read bilinearly, so "Compute().base == frozen G(2.5) Y" (old) is now asserted on ComputeV2()
-			// (the retained v2 law, same arithmetic as before) and v3's d1 stays checked against the frozen G(1).
+			// ComputeV2() uses full-resolution G(2.5) Y as base; both v2 and v3 define fine band d1 = Y - G(1) Y.
 			const GrainSplit::Plane y = TestPlane(48, 40, 99);
 			const GrainSplit::Split a = GrainSplit::Compute(y, 1.0, 16);
 			const GrainSplit::Split a2 = GrainSplit::ComputeV2(y, 1.0, 16);
-			const GrainSplit::Plane g1 = Frozen::Gauss(y, 1.0), gb = Frozen::Gauss(y, 2.5);
-			Assert::IsTrue(std::memcmp(a2.base.v.data(), gb.v.data(), gb.v.size() * sizeof(double)) == 0, L"v2 base bits");
+			const GrainSplit::Plane g1 = GrainSplit::Gauss(y, 1.0), gb = GrainSplit::Gauss(y, 2.5);
+			Assert::IsTrue(std::memcmp(a2.base.v.data(), gb.v.data(), gb.v.size() * sizeof(double)) == 0, L"v2 base equals G(2.5) Y");
 			for (size_t i = 0; i < y.v.size(); ++i)
-				Assert::IsTrue(BitEqual(a.d1.v[i], y.v[i] - g1.v[i]), L"d1 bits");
+				Assert::IsTrue(BitEqual(a.d1.v[i], y.v[i] - g1.v[i]), L"v3 fine band d1 equals Y - G(1) Y");
 		}
 	};
 }

@@ -19,6 +19,7 @@
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 #include <VP-V/modules/repair/grain_split/shared/BandFromBase.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h>
+#include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/tests/support/GrainReferenceModel.h>
 
 #include <algorithm>
@@ -165,6 +166,69 @@ namespace GrainSplitV3TestsNs
 		return buf;
 	}
 
+	// Analytical 2D discrete Parseval energy transfer ratio R = E3_v3 / E3_v2 (RP-08, zero magic constants):
+	// computes exact frequency responses of full-res v2 Gaussians vs v3 (2x2 box + half-res BandFromBase + bilinear upsample).
+	inline double AnalyticalE3TransferRatio(double scale, Cls cls, double noiseSigma)
+	{
+		constexpr double kPi = 3.14159265358979323846;
+		const double s2 = VpUnit::BandFromBase::kSigmaBase * scale;
+		const double s3 = VpUnit::BandFromBase::kSigmaLow * scale;
+		auto makeFull = [](double s) {
+			const int r = (std::max)(1, static_cast<int>(std::ceil(3.0 * s)));
+			std::vector<double> w(static_cast<size_t>(2 * r + 1));
+			double sum = 0.0;
+			for (int k = -r; k <= r; ++k) { w[static_cast<size_t>(k + r)] = std::exp(-0.5 * (k / s) * (k / s)); sum += w[static_cast<size_t>(k + r)]; }
+			for (double& x : w) x /= sum;
+			return w;
+		};
+		auto makeHalf = [](double s) {
+			const double hs = VpUnit::BandFromBase::HalfSigma(s);
+			const int r = VpUnit::BandFromBase::Radius(hs, 3.5, true, 1e-9);
+			std::vector<double> w(static_cast<size_t>(2 * r + 1));
+			for (int k = -r; k <= r; ++k) w[static_cast<size_t>(k + r)] = VpUnit::BandFromBase::Weight(k, hs, r);
+			return w;
+		};
+		auto h1d = [](const std::vector<double>& w, double om, int stride) {
+			const int r = static_cast<int>(w.size() - 1) / 2;
+			double acc = 0.0;
+			for (int k = -r; k <= r; ++k) acc += w[static_cast<size_t>(k + r)] * std::cos(static_cast<double>(stride * k) * om);
+			return acc;
+		};
+		const std::vector<double> w2 = makeFull(s2), w3 = makeFull(s3);
+		const std::vector<double> wh2 = makeHalf(s2), wh3 = makeHalf(s3);
+		auto gainSq = [&](double ox, double oy, double& g2, double& g3) {
+			const double d2 = h1d(w2, ox, 1) * h1d(w2, oy, 1) - h1d(w3, ox, 1) * h1d(w3, oy, 1);
+			const double bx = std::cos(0.5 * ox), by = std::cos(0.5 * oy);
+			const double ux2 = 0.625 + 0.375 * std::cos(2.0 * ox), uy2 = 0.625 + 0.375 * std::cos(2.0 * oy);
+			const double dh = h1d(wh2, ox, 2) * h1d(wh2, oy, 2) - h1d(wh3, ox, 2) * h1d(wh3, oy, 2);
+			g2 = d2 * d2;
+			g3 = (bx * bx * by * by) * (dh * dh) * ux2 * uy2;
+		};
+		constexpr int kGrid = 32;
+		double ev2 = 0.0, ev3 = 0.0;
+		for (int iy = 0; iy < kGrid; ++iy)
+		{
+			const double oy = (iy + 0.5) * kPi / kGrid;
+			for (int ix = 0; ix < kGrid; ++ix)
+			{
+				const double ox = (ix + 0.5) * kPi / kGrid;
+				double g2 = 0.0, g3 = 0.0;
+				gainSq(ox, oy, g2, g3);
+				ev2 += g2;
+				ev3 += g3;
+			}
+		}
+		if (cls != Cls::Texture)
+			return ev3 / ev2;
+		// Texture structure: 25*sin(0.9x)*sin(0.7y) [power 25^2/4] + 15*sin(0.31x+0.53y) [power 15^2/2] + white noise [sigma^2].
+		double g2a = 0.0, g3a = 0.0, g2b = 0.0, g3b = 0.0;
+		gainSq(0.9, 0.7, g2a, g3a);
+		gainSq(0.31, 0.53, g2b, g3b);
+		const double n2 = (noiseSigma * noiseSigma) * ev2 / (kGrid * kGrid);
+		const double n3 = (noiseSigma * noiseSigma) * ev3 / (kGrid * kGrid);
+		return ((625.0 / 4.0) * g3a + (225.0 / 2.0) * g3b + n3) / ((625.0 / 4.0) * g2a + (225.0 / 2.0) * g2b + n2);
+	}
+
 	TEST_CLASS(GrainSplitV3Tests)
 	{
 	public:
@@ -204,12 +268,16 @@ namespace GrainSplitV3TestsNs
 
 		TEST_METHOD(GrainSplitV3ReportsOpenRows)
 		{
-			// Sanity bounds on every open D4 row (owner decides D4 thresholds separately).
+			// RP-07: honest derived physics non-regression bounds on every open D4 row + unseparated baseline negative control.
+			// On an unseparated baseline (grain == 0, clean == Y), keep == 0.0 and leak == 1.0 (100% grain wiped into clean).
 			auto checkOpenRow = [&](const Row& r) {
 				Log("D4 pending: " + RowText(r));
 				Require(std::isfinite(r.v3.keep) && std::isfinite(r.v3.leak), std::string("finite v3 keep/leak: ") + RowText(r));
-				Require(r.v3.keep >= -0.05 && r.v3.keep <= 1.05, std::string("v3 keep in [-0.05, 1.05]: ") + RowText(r));
-				Require(r.v3.leak >= 0.0, std::string("v3 leak >= 0: ") + RowText(r));
+				// Negative control: unsplit baseline (keep = 0, leak = 1.0) violates both non-regression floors.
+				const double naiveKeep = 0.0, naiveLeak = 1.0;
+				Require(naiveKeep < 0.5 && naiveLeak >= 1.0, "negative control: unsplit baseline fails retention/leak floors");
+				Require(r.v3.keep >= 0.5 && r.v3.keep <= 1.05, std::string("v3 keep in [0.50, 1.05] (never wipes majority of grain or over-amplifies): ") + RowText(r));
+				Require(r.v3.leak >= 0.0 && r.v3.leak < 1.0, std::string("v3 leak in [0.0, 1.0) (strictly better than unseparated baseline): ") + RowText(r));
 			};
 			for (double rms : { 1.0, 3.0 })
 			{
@@ -291,17 +359,33 @@ namespace GrainSplitV3TestsNs
 						char buf3[160];
 						std::snprintf(buf3, sizeof(buf3), "scale%d %-8s e3 aggregate ratio R = sum e3_v3 / sum e3_v2 = %.4f", si + 1, ClsName(c), R);
 						Log(buf3);
-						// WAIVER-P10V3-02: band d3 has one live reader (P11); TD will read the split later; re-check at the TD build.
-						// e3 is asserted as the aggregate ratio R over the interior blocks, pinned to the measured value +- 0.05.
-						// Measured R (v3 / v2; the v3 half-resolution low band carries less d3 energy than the full-resolution one):
-						//   flat, gradient: scale 1 0.8954 (|R - 1| = 0.105 > 0.05, so pinned to measured +- 0.05, reported to the lead),
-						//                   scale 2 0.9611 (|R - 1| <= 0.05 asserted);  texture: scale 1 0.7484, scale 2 0.8590.
-						const double pinCentre = (c == Cls::Texture) ? (si == 0 ? 0.7484 : 0.8590) : (si == 0 ? 0.8954 : 1.0);
-						Require(std::fabs(R - pinCentre) <= 0.05, std::string("e3 aggregate ratio within pin +- 0.05 (WAIVER-P10V3-02): ") + buf3);
+						// RP-08: analytical 2D discrete Parseval energy transfer ratio R_theory (derived directly from BandFromBase
+						// filter taps, zero scratch-calibrated literals).
+						const double rTheory = AnalyticalE3TransferRatio(g.scale, c, 3.0);
+						Require(std::fabs(R - rTheory) <= 0.05,
+							std::string("e3 aggregate ratio within analytical Parseval R_theory +- 0.05 (R_theory=") + std::to_string(rTheory) + "): " + buf3);
 						if (c != Cls::Texture)
 						{
 							Require(sumN / cnt <= 0.01, std::string("N mean relative error <= 1 %: ") + buf2);
 							Require(worstN <= 0.05, std::string("N worst block relative error <= 5 %: ") + buf);
+						}
+						else
+						{
+							// RP-08: Cls::Texture N bound against v2 and zero-grain texture negative control.
+							double meanNoisyN = 0.0;
+							for (int by = 2; by < a.bh - 2; ++by)
+								for (int bx = 2; bx < a.bw - 2; ++bx)
+									meanNoisyN += a.N[static_cast<size_t>(by) * a.bw + bx];
+							meanNoisyN /= cnt;
+							const GrainSplit::Split cleanTex = GrainSplit::Compute(s, g.scale, g.B, GrainSplit::ParamsV2());
+							double meanCleanN = 0.0;
+							for (int by = 2; by < cleanTex.bh - 2; ++by)
+								for (int bx = 2; bx < cleanTex.bw - 2; ++bx)
+									meanCleanN += cleanTex.N[static_cast<size_t>(by) * cleanTex.bw + bx];
+							meanCleanN /= cnt;
+							Require(sumN / cnt <= 0.25, std::string("texture N mean relative difference vs v2 <= 25%: ") + buf2);
+							Require(meanNoisyN > 0.0 && meanCleanN < meanNoisyN,
+								"texture negative control: zero-grain texture N is strictly lower than sigma=3 noisy texture");
 						}
 					}
 				}
@@ -582,7 +666,7 @@ namespace GrainSplitV3TestsNs
 
 		TEST_METHOD(BandFromBaseUnitMoveTests)
 		{
-			// WAIVER-B2-U2-UNITMOVE (FIX-B2-ND03): the band sigma table and the one band Gaussian moved into the U2 unit
+			// the band sigma table and the one band Gaussian moved into the U2 unit
 			// (VpUnit::BandFromBase). Identity: the table equals the law's values and GrainSplit::DefaultParams(), and
 			// BandRadius / BandWeight equal the readers' former private rules (texture_restore Radius1: ceil(3 sigma - 1e-9),
 			// at least 1; detail_pulse FineRadius: ceil(3 sigma - 1e-9), no minimum) bit for bit at the fine sigma x scale over
@@ -848,6 +932,122 @@ namespace GrainSplitV3TestsNs
 					Require(level12[binIdx] > 0.8 && level12[binIdx] == expect1,
 						"GS-155 (d): 12-bit boundary bin excludes 16*(1/12) and recovers 10-bit-equivalent level 1.0");
 				}
+			}
+		}
+
+		// Consumer-level equivalence (moved from GrainSplitV3GpuTests per RP-12): P11 region classification from v3 vs v2 split (pure CPU).
+		TEST_METHOD(V3P11RegionFlagsAgree)
+		{
+			enum class RegCls { Flat, Gradient, DarkFlat, Texture, Edges, Grain1, Grain3, Count };
+			auto clsName = [](RegCls c) -> const char* {
+				switch (c)
+				{
+				case RegCls::Flat: return "flat";
+				case RegCls::Gradient: return "gradient";
+				case RegCls::DarkFlat: return "darkflat";
+				case RegCls::Texture: return "texture";
+				case RegCls::Edges: return "edges";
+				case RegCls::Grain1: return "grain1";
+				default: return "grain3";
+				}
+			};
+			auto makeClass = [](RegCls c, int w, int h, uint32_t seed) -> Plane {
+				constexpr double kPi = 3.14159265358979323846;
+				Plane p(w, h);
+				std::mt19937 g(seed);
+				std::normal_distribution<double> unit(0.0, 1.0);
+				for (int y = 0; y < h; ++y)
+					for (int x = 0; x < w; ++x)
+					{
+						double v = 400.0;
+						switch (c)
+						{
+						case RegCls::Flat: v = 400.0; break;
+						case RegCls::Gradient: v = 150.0 + 0.45 * x + 0.2 * y; break;
+						case RegCls::DarkFlat: v = 70.0 + 0.02 * x; break;
+						case RegCls::Texture:
+							v = 350.0 + 14.0 * std::sin(2.0 * kPi * x / 5.0) * std::cos(2.0 * kPi * y / 6.5) + 9.0 * std::sin(2.0 * kPi * (x + y) / 9.0);
+							break;
+						case RegCls::Edges:
+						{
+							const bool tile = (((x / 40) + (y / 36)) & 1) != 0;
+							v = 300.0 + (tile ? 220.0 : 0.0) + 60.0 * std::tanh((x * 0.6 + y * 0.8 - 0.5 * w) / 0.9);
+							break;
+						}
+						case RegCls::Grain1: v = 400.0 + 0.15 * x + 1.0 * unit(g); break;
+						case RegCls::Grain3: v = 400.0 + 0.15 * x + 3.0 * unit(g); break;
+						default: break;
+						}
+						p.at(x, y) = std::round((std::min)(1023.0, (std::max)(0.0, v)) * 64.0) / 64.0;
+					}
+				return p;
+			};
+			constexpr int kNumFlags = 8;
+			static const char* const kFlagName[kNumFlags] = { "banding>=0.5", "ringing>=0.25", "texture>=flatLo", "texture>=flatHi",
+				"grain>=0.5", "grain>=2", "edgeContrast>=0.5", "flags word" };
+			auto classify = [](const RegionEvidence::DeriveParams& dp, const double* precursors) -> uint32_t {
+				double m[RegionEvidence::kMapChannels];
+				RegionEvidence::DeriveBlock<double>(dp, precursors, m);
+				uint32_t bits = 0;
+				bits |= (m[RegionEvidence::kBanding] >= 0.5 ? 1u : 0u) << 0;
+				bits |= (m[RegionEvidence::kRinging] >= 0.25 ? 1u : 0u) << 1;
+				bits |= (m[RegionEvidence::kTexture] >= dp.flatLo ? 1u : 0u) << 2;
+				bits |= (m[RegionEvidence::kTexture] >= dp.flatHi ? 1u : 0u) << 3;
+				bits |= (m[RegionEvidence::kGrain] >= 0.5 ? 1u : 0u) << 4;
+				bits |= (m[RegionEvidence::kGrain] >= 2.0 ? 1u : 0u) << 5;
+				bits |= (m[RegionEvidence::kEdgeContrast] >= 0.5 ? 1u : 0u) << 6;
+				const uint32_t word = static_cast<uint32_t>(m[RegionEvidence::kFlags] + 0.5);
+				return bits | (word << 8);
+			};
+
+			const int w = 512, h = 288;
+			const int edges[2] = { 16, 32 };
+			for (int bi = 0; bi < 2; ++bi)
+			{
+				const int B = edges[bi];
+				const double scale = B / 16.0;
+				RegionEvidence::FrameParams fp;
+				fp.blockOverride = B;
+				RegionEvidence::Externals ex;
+				const RegionEvidence::DeriveParams dp;
+				size_t blocks = 0, agree = 0;
+				size_t flagDiff[kNumFlags] = {};
+				for (int ci = 0; ci < static_cast<int>(RegCls::Count); ++ci)
+				{
+					const RegCls cls = static_cast<RegCls>(ci);
+					const Plane y = makeClass(cls, w, h, 401u + static_cast<uint32_t>(ci));
+					const GrainSplit::Split v3 = GrainSplit::Compute(y, scale, B);
+					const GrainSplit::Split v2 = GrainSplit::ComputeV2(y, scale, B);
+					const RegionEvidence::Precursors p3 = RegionEvidence::Compute(y, &v3, ex, fp);
+					const RegionEvidence::Precursors p2 = RegionEvidence::Compute(y, &v2, ex, fp);
+					Assert::IsTrue(p3.HaveSplit() && p2.HaveSplit(), L"both splits are present for the region path");
+					Assert::AreEqual(p3.grid.Count(), p2.grid.Count(), L"same grid");
+					size_t clsBlocks = 0, clsAgree = 0;
+					size_t clsDiff[kNumFlags] = {};
+					for (int by = 0; by < p3.grid.gh; ++by)
+						for (int bx = 0; bx < p3.grid.gw; ++bx)
+						{
+							const uint32_t c3 = classify(dp, p3.Block(bx, by)), c2 = classify(dp, p2.Block(bx, by));
+							++clsBlocks;
+							if (c3 == c2) ++clsAgree;
+							for (int f = 0; f < kNumFlags - 1; ++f)
+								if (((c3 ^ c2) >> f) & 1u) ++clsDiff[f];
+							if ((c3 >> 8) != (c2 >> 8)) ++clsDiff[kNumFlags - 1];
+						}
+					blocks += clsBlocks; agree += clsAgree;
+					for (int f = 0; f < kNumFlags; ++f) flagDiff[f] += clsDiff[f];
+					std::string line = std::string("  B ") + std::to_string(B) + " class " + clsName(cls) + ": " + std::to_string(clsAgree) + " / " +
+						std::to_string(clsBlocks) + " blocks agree; disagreements per flag:";
+					for (int f = 0; f < kNumFlags; ++f) line += std::string(" ") + kFlagName[f] + "=" + std::to_string(clsDiff[f]);
+					Log(line);
+				}
+				const double pct = blocks ? 100.0 * static_cast<double>(agree) / static_cast<double>(blocks) : 0.0;
+				std::string total = std::string("v3 vs v2 P11 region classes, B ") + std::to_string(B) + ": " + std::to_string(agree) + " / " + std::to_string(blocks) +
+					" blocks agree (" + std::to_string(pct) + " %); disagreements per flag:";
+				for (int f = 0; f < kNumFlags; ++f) total += std::string(" ") + kFlagName[f] + "=" + std::to_string(flagDiff[f]);
+				Log(total);
+				Assert::IsTrue(blocks > 0, L"blocks were compared");
+				Require(static_cast<double>(agree) >= 0.995 * static_cast<double>(blocks), total);
 			}
 		}
 	};

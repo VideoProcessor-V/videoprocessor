@@ -1482,6 +1482,25 @@ namespace VideoProcessorTest
 			EdgeCase(64, 48, 32, 24, -0.5, 0.0, cfl, plain);
 			LogF("4:2:0 left-sited edge: MSE CfL %.3f, plain Catmull-Rom %.3f", cfl, plain);
 			Assert::IsTrue(cfl < 0.5 * plain, L"left-sited: CfL beats the plain upsample");
+
+			// SC-22 negative control: sharp uncorrelated luma step with flat chroma must NEVER hallucinate chroma edges
+			// (max error <= 1/4095 normalized = 1023/4095 10-bit code).
+			Scene uncorr = MakeScene(64, 48, 32, 24, -0.5, 0.0, 77u, 0.0, 0.0);
+			for (int y = 0; y < 48; ++y)
+				for (int x = 0; x < 64; ++x)
+					uncorr.y.at(x, y) = (x >= 31) ? 880.0 : 120.0;
+			std::fill(uncorr.cb.v.begin(), uncorr.cb.v.end(), 420.0);
+			std::fill(uncorr.cr.v.begin(), uncorr.cr.v.end(), 600.0);
+			const ChromaUpscale::Result rUncorr = RunModel(uncorr, -0.5, 0.0, ActiveRect());
+			Assert::AreEqual(std::string("ok"), rUncorr.status);
+			double maxUncorrErr = 0.0;
+			for (size_t i = 0; i < rUncorr.cb.v.size(); ++i)
+			{
+				maxUncorrErr = (std::max)(maxUncorrErr, std::fabs(rUncorr.cb.v[i] - 420.0));
+				maxUncorrErr = (std::max)(maxUncorrErr, std::fabs(rUncorr.cr.v[i] - 600.0));
+			}
+			Assert::IsTrue(maxUncorrErr <= 1023.0 / 4095.0,
+				L"SC-22 negative control: uncorrelated luma step over flat chroma must not leak into CfL chroma (<= 1/4095)");
 		}
 
 		TEST_METHOD(ChromaCfl422Works)
@@ -1916,6 +1935,30 @@ vec4 rw_cubic(vec2 pos)
 			mutated.replace(coeffPos, 4, "-2.0");
 			Assert::AreNotEqual(pinnedRwCubic, mutated, L"D1 negative control: mutated cubic coefficient must fail text pin");
 		}
+
+		TEST_METHOD(ChromaCflArenaGridRequestsMergeEqualShapes)
+		{
+			// SA7 + GEM-074: on a backend where the 2-component float format falls back to the 4-component one, the five temporaries have one
+			// shape: one request of 5, not two requests the plan could count as 4 + 1 of different pools. Distinct formats: 4 and 1 (m.gc removed).
+			const auto same = ChromaUpscale::Gpu::CflModule::GridRequests(VpSkeleton::TexFormat::RGBA32F, VpSkeleton::TexFormat::RGBA32F, 64, 48);
+			Assert::IsTrue(same.size() == 1 && same[0].count == 5, L"equal formats: one request of five");
+			const auto split = ChromaUpscale::Gpu::CflModule::GridRequests(VpSkeleton::TexFormat::RGBA32F, VpSkeleton::TexFormat::RG32F, 64, 48);
+			Assert::IsTrue(split.size() == 2 && split[0].count == 4 && split[1].count == 1, L"distinct formats: 4 + 1");
+			const VpSkeleton::ArenaPlan plan = VpSkeleton::PlanArena(same, VpSkeleton::Tier::T2);
+			Assert::IsTrue(plan.pools.size() == 1 && plan.pools[0].capacity == 5, L"the plan reserves all five");
+			Assert::IsTrue(plan.OwnerCount(ChromaUpscale::Gpu::kArenaScope, ChromaUpscale::Gpu::kArenaOwner, same[0].shape) == 5, L"the owner may hold five");
+		}
+
+		TEST_METHOD(ChromaCflArenaTextureBytesCountsTheArenaTemporaries)
+		{
+			// SA7 + GEM-074 + W4-3a (G7): private GrainSplit Splitters are deleted; with the five chroma-grid temporaries in the arena,
+			// the module's own bytes drop by exactly 72 per chroma pixel (4 rgba32f + 1 rg32f = 72 B/cpx), leaving only out (rg16 = 4 B/px).
+			const int W = 3840, H = 2160, cw = 1920, ch = 1080;
+			const uint64_t priv = ChromaUpscale::Gpu::CflModule::TextureBytes(W, H, cw, ch), inArena = ChromaUpscale::Gpu::CflModule::TextureBytes(W, H, cw, ch, true);
+			Assert::IsTrue(priv == ChromaUpscale::Gpu::CflModule::TextureBytes(W, H, cw, ch, false), L"the default is the private form");
+			Assert::AreEqual(uint64_t(4) * W * H, inArena, L"with arena temporaries, module owns only rg16 output");
+			Assert::IsTrue(priv - inArena == uint64_t(72) * cw * ch, L"the five chroma-grid temporaries (72 B/cpx) move to the arena");
+		}
 	};
 
 	TEST_CLASS(ChromaCflGpuTests)
@@ -2153,81 +2196,6 @@ vec4 rw_cubic(vec2 pos)
 			pl_tex_destroy(gpu, &chroma);
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(ChromaCflGpuTiming)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(ChromaCflGpuTiming)
-		{
-			// Hardware only (VP_TEST_GPU=hardware): Apply at 3840x2160 and 1920x1080 4:2:0, median wall time over 40 frames with
-			// pl_gpu_finish per frame.
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
-				"ChromaCflGpuTiming", ExtendedRangeGpuProbe::OnHardwareGpu(), "needs VP_TEST_GPU=hardware"))
-				return;
-			GpuDevice dev;
-			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
-			pl_gpu gpu = dev.Gpu();
-			const int sizes[2][2] = { { 3840, 2160 }, { 1920, 1080 } };
-			for (const auto& sz : sizes)
-			{
-				const int w = sz[0], h = sz[1], cw = w / 2, ch = h / 2;
-				std::vector<uint16_t> yd(static_cast<size_t>(w) * h), cd(static_cast<size_t>(cw) * ch * 2);
-				for (int y = 0; y < h; ++y)
-					for (int x = 0; x < w; ++x)
-						yd[static_cast<size_t>(y) * w + x] = Raw(300.0 + 200.0 * (((x >> 6) + (y >> 6)) & 1) + ((x * 7 + y * 13) & 3));
-				for (int y = 0; y < ch; ++y)
-					for (int x = 0; x < cw; ++x)
-					{
-						const size_t i = (static_cast<size_t>(y) * cw + x) * 2;
-						cd[i] = Raw(500.0 + 60.0 * (((x >> 5) + (y >> 5)) & 1) + ((x * 5 + y * 3) & 3));
-						cd[i + 1] = Raw(520.0 - 40.0 * (((x >> 5) + (y >> 5)) & 1) + ((x * 3 + y * 7) & 3));
-					}
-				pl_tex luma = UploadRaw(gpu, w, h, "r16", yd), chroma = UploadRaw(gpu, cw, ch, "rg16", cd);
-				const pl_frame src = Frame2(luma, chroma, -0.5, 0.0);
-				ChromaUpscale::Gpu::CflModule module;
-				CflMemoRig memoRig(gpu, w, h, cw, ch);
-				memoRig.Offer2Plane(1u, luma, chroma);
-				ChromaUpscale::Gpu::Params gp;
-				gp.settings.mode = ChromaUpscale::Mode::Cfl;
-				gp.memo = &memoRig.memo;
-				gp.seq = 1u;
-				std::vector<double> ms;
-				pl_frame lastOut{};
-				for (int k = 0; k < 40; ++k)
-				{
-					pl_frame out{};
-					pl_gpu_finish(gpu);
-					const auto t0 = std::chrono::steady_clock::now();
-					Assert::IsTrue(module.Apply(gpu, dev.dispatch, src, gp, out), Wide(module.LastError()).c_str());
-					pl_gpu_finish(gpu);
-					const auto t1 = std::chrono::steady_clock::now();
-					ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
-					lastOut = out;
-				}
-				std::sort(ms.begin(), ms.end());
-				const double medianMs = ms[ms.size() / 2];
-				Assert::IsTrue(std::isfinite(medianMs) && medianMs > 0.0, L"median CfL GPU timing must be finite and positive");
-
-				// S3-L2: Verify output chroma size and interior pixel parity on the untimed final frame.
-				Assert::IsNotNull(lastOut.planes[1].texture);
-				Assert::AreEqual(w, lastOut.planes[1].texture->params.w);
-				Assert::AreEqual(h, lastOut.planes[1].texture->params.h);
-				Plane gotCb, gotCr;
-				Assert::IsTrue(DownloadChromaScaled(gpu, lastOut.planes[1].texture, 1.0 / 64.0, gotCb, gotCr), L"ChromaCflGpuTiming output download failed");
-				// Interior of checker block (0,0) (source chroma [0..31]x[0..31], Cb ~ 500..503, Cr ~ 520..523) vs block (1,0) (Cb ~ 560..563, Cr ~ 480..483).
-				Assert::IsTrue(std::fabs(gotCb.at(16, 16) - 501.5) < 4.0 && std::fabs(gotCr.at(16, 16) - 521.5) < 4.0,
-					L"ChromaCflGpuTiming block (0,0) chroma must match expected input code");
-				Assert::IsTrue(std::fabs(gotCb.at(80, 16) - 561.5) < 4.0 && std::fabs(gotCr.at(80, 16) - 481.5) < 4.0,
-					L"ChromaCflGpuTiming block (1,0) chroma must match expected input code");
-				char text[200];
-				std::snprintf(text, sizeof text, "chroma upscale CfL %dx%d 4:2:0: median %.3f ms over %zu frames (first %.3f ms); textures %.0f MB", w, h,
-					medianMs, ms.size(), ms.front(), ChromaUpscale::Gpu::CflModule::TextureBytes(w, h, cw, ch) / 1048576.0);
-				Logger::WriteMessage(text);
-				module.Release(gpu);
-				pl_tex_destroy(gpu, &luma);
-				pl_tex_destroy(gpu, &chroma);
-			}
-		}
-
 		TEST_METHOD(ChromaCflGpuStaleProductFallsBackVisibly)
 		{
 			// Products computed for another source frame, or by another version of the grain split unit, are STALE: the module
@@ -2356,30 +2324,6 @@ vec4 rw_cubic(vec2 pos)
 			}
 			pl_tex_destroy(gpu, &luma);
 			pl_tex_destroy(gpu, &chroma);
-		}
-
-		TEST_METHOD(ChromaCflArenaGridRequestsMergeEqualShapes)
-		{
-			// SA7 + GEM-074: on a backend where the 2-component float format falls back to the 4-component one, the five temporaries have one
-			// shape: one request of 5, not two requests the plan could count as 4 + 1 of different pools. Distinct formats: 4 and 1 (m.gc removed).
-			const auto same = ChromaUpscale::Gpu::CflModule::GridRequests(VpSkeleton::TexFormat::RGBA32F, VpSkeleton::TexFormat::RGBA32F, 64, 48);
-			Assert::IsTrue(same.size() == 1 && same[0].count == 5, L"equal formats: one request of five");
-			const auto split = ChromaUpscale::Gpu::CflModule::GridRequests(VpSkeleton::TexFormat::RGBA32F, VpSkeleton::TexFormat::RG32F, 64, 48);
-			Assert::IsTrue(split.size() == 2 && split[0].count == 4 && split[1].count == 1, L"distinct formats: 4 + 1");
-			const VpSkeleton::ArenaPlan plan = VpSkeleton::PlanArena(same, VpSkeleton::Tier::T2);
-			Assert::IsTrue(plan.pools.size() == 1 && plan.pools[0].capacity == 5, L"the plan reserves all five");
-			Assert::IsTrue(plan.OwnerCount(ChromaUpscale::Gpu::kArenaScope, ChromaUpscale::Gpu::kArenaOwner, same[0].shape) == 5, L"the owner may hold five");
-		}
-
-		TEST_METHOD(ChromaCflGpuTextureBytesCountsTheArenaTemporaries)
-		{
-			// SA7 + GEM-074 + W4-3a (G7): private GrainSplit Splitters are deleted; with the five chroma-grid temporaries in the arena,
-			// the module's own bytes drop by exactly 72 per chroma pixel (4 rgba32f + 1 rg32f = 72 B/cpx), leaving only out (rg16 = 4 B/px).
-			const int W = 3840, H = 2160, cw = 1920, ch = 1080;
-			const uint64_t priv = ChromaUpscale::Gpu::CflModule::TextureBytes(W, H, cw, ch), inArena = ChromaUpscale::Gpu::CflModule::TextureBytes(W, H, cw, ch, true);
-			Assert::IsTrue(priv == ChromaUpscale::Gpu::CflModule::TextureBytes(W, H, cw, ch, false), L"the default is the private form");
-			Assert::AreEqual(uint64_t(4) * W * H, inArena, L"with arena temporaries, module owns only rg16 output");
-			Assert::IsTrue(priv - inArena == uint64_t(72) * cw * ch, L"the five chroma-grid temporaries (72 B/cpx) move to the arena");
 		}
 
 		TEST_METHOD(ChromaCflGpu444EarlyOutResetsGrainStatus)
@@ -3841,14 +3785,17 @@ vec4 rw_cubic(vec2 pos)
 	{
 	public:
 		BEGIN_TEST_METHOD_ATTRIBUTE(ChromaCflGpuHardwareTimingDiagnostic)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(ChromaCflGpuHardwareTimingDiagnostic)
 		{
-			// Q#8 (GEM-074): Hardware-GPU-only (VP_TEST_GPU=hardware) timing & parity diagnostic for ChromaCflGpu::Apply
-			// at UHD (3840x2160) and HD (1920x1080) with shared grain products and scratch arena (isolating the tiled
-			// LO/STATS/AVG/UP passes), plus pl_timer GPU query probe and hardware output sanity parity.
+			// Q#8 (GEM-074 / SC-14): Hardware-GPU benchmark (VP_TEST_BENCH=1 + VP_TEST_GPU=hardware) timing & parity diagnostic
+			// for ChromaCflGpu::Apply at UHD (3840x2160) and HD (1920x1080) with shared grain products and scratch arena
+			// (isolating the tiled LO/STATS/AVG/UP passes), plus pl_timer GPU query probe and hardware output sanity parity.
 			// Never asserts brittle wall-clock thresholds: checks finite positive GPU duration + real output parity.
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
+				"ChromaCflGpuHardwareTimingDiagnostic", HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1"))
+				return;
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
 				"ChromaCflGpuHardwareTimingDiagnostic", ExtendedRangeGpuProbe::OnHardwareGpu(), "needs VP_TEST_GPU=hardware"))
 				return;

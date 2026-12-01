@@ -490,5 +490,205 @@ namespace VideoProcessorTest
 			pl_tex_destroy(gpu, &trusted);
 			pl_mpv_user_shader_destroy(&ssim);
 		}
+
+		// SC-15 (WARP GPU): exercise the shipping default (cnnResidualStabilise = true + residualGrainGuard = true
+		// + grainMap = true + live SetGrainLevel(P10g)) on a split-field frame:
+		//  - Left half (grainy, N_b > 0): grain preserved within +-5% (PRINCIPLE #35) and <= 1.0 8-bit code;
+		//  - Right top quadrant (clean N_b = 0, zero-shear trusted vectors): flickering residual IS stabilised
+		//    (>= 80% of unguarded hold reduction and diverges > 1.0 code from unheld);
+		//  - Right bottom quadrant (clean N_b = 0, high-shear vectors dv = 4 px >= 2.0 px): shear guard suppresses
+		//    hold so flicker stays close to unheld output (strictly higher than zero-shear clean quadrant);
+		//  - Negative control: residualGrainGuard = false on the exact same input averages away the grainy left half.
+		TEST_METHOD(CnnResidualStabiliseShippingDefaultGuardedByP10gAndShear)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create());
+			pl_gpu gpu = fixture.Gpu();
+			const int width = 128, height = 64, ow = width * 3 / 2, oh = height * 3 / 2;
+			static const char doubler[] =
+				"//!HOOK LUMA\n"
+				"//!BIND HOOKED\n"
+				"//!WIDTH HOOKED.w 2 *\n"
+				"//!HEIGHT HOOKED.h 2 *\n"
+				"//!WHEN OUTPUT.h HOOKED.h / 1.300 >\n"
+				"//!DESC test nearest luma doubler\n"
+				"vec4 hook() { return HOOKED_tex((floor(HOOKED_pos * HOOKED_size) + 0.5) / HOOKED_size); }\n";
+			const pl_hook* cnn = pl_mpv_user_shader_parse(gpu, doubler, sizeof(doubler) - 1);
+			Assert::IsNotNull(cnn);
+			pl_fmt rgba16 = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsNotNull(rgba16);
+
+			const int bw = (width + 15) / 16, bh = (height + 15) / 16;
+			// Motion field: top half (by < bh/2) & left half are still trusted (vx=0, vy=0, trust=1);
+			// right-bottom quadrant (bx >= bw/2 && by >= bh/2) alternates vx = 0 / 6 px between adjacent blocks
+			// so 4-neighbor shear dv = 6 >= 2.0 px triggers (1 - smoothstep(0.5, 2.0, shear)) == 0!
+			std::vector<float> fieldData(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+			for (int by = 0; by < bh; ++by)
+				for (int bx = 0; bx < bw; ++bx)
+				{
+					float* c = &fieldData[(static_cast<size_t>(by) * bw + bx) * 4u];
+					const bool shearZone = (bx >= bw / 2) && (by >= bh / 2);
+					c[0] = (shearZone && (((bx + by) & 1) != 0)) ? 6.0f : 0.0f;
+					c[1] = 0.0f;
+					c[2] = 1.0f;
+					c[3] = 0.0f;
+				}
+			pl_tex_params fp{};
+			fp.w = bw; fp.h = bh; fp.format = pl_find_named_fmt(gpu, "rgba32f"); fp.sampleable = true; fp.initial_data = fieldData.data();
+			pl_tex fieldTex = pl_tex_create(gpu, &fp);
+
+			// P10g grain level: left half N_b = 144 (sigma = 12 10-bit codes -> 8-bit energy ~10.7 > grainHi=8 -> guard=0),
+			// right half N_b = 0 (clean -> guard=1).
+			std::vector<float> p10gData(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+			for (int by = 0; by < bh; ++by)
+				for (int bx = 0; bx < bw; ++bx)
+				{
+					float* c = &p10gData[(static_cast<size_t>(by) * bw + bx) * 4u];
+					c[0] = (bx < bw / 2) ? 144.0f : 0.0f;
+					c[3] = 1.0f;
+				}
+			pl_tex_params gp{};
+			gp.w = bw; gp.h = bh; gp.format = pl_find_named_fmt(gpu, "rgba32f"); gp.sampleable = true; gp.initial_data = p10gData.data();
+			pl_tex p10gTex = pl_tex_create(gpu, &gp);
+
+			const float trustValue[4] = { 1.0f, 1.0f, 0.0f, 1.0f };
+			pl_tex_params tp1{};
+			tp1.w = 1; tp1.h = 1; tp1.format = pl_find_named_fmt(gpu, "rgba32f"); tp1.sampleable = true; tp1.initial_data = trustValue;
+			pl_tex frameTrust = pl_tex_create(gpu, &tp1);
+			Assert::IsTrue(fieldTex && p10gTex && frameTrust);
+
+			// Frame f: strong flickering fine detail across the whole frame so left (grainy), right-top (clean still),
+			// and right-bottom (clean high-shear) all carry identical temporal flicker amplitude!
+			auto frameOf = [&](int f) {
+				return MakeDejudderFrame(width, height,
+					[f](int x, int y) {
+						return static_cast<uint16_t>((DejudderTexture(x, y) * 5 + DejudderTexture(x, y, 2000u + static_cast<unsigned>(f)) * 3) / 8);
+					},
+					[](int, int, int) { return static_cast<uint16_t>(32768); });
+			};
+			auto render = [&](const DejudderFrame& frame, std::vector<const pl_hook*> hooks) {
+				DejudderGpuPlanes planes;
+				UploadDejudderFrame(gpu, frame, planes);
+				pl_tex_params tp{};
+				tp.w = ow; tp.h = oh; tp.format = rgba16; tp.renderable = true; tp.host_readable = true;
+				pl_tex target = pl_tex_create(gpu, &tp);
+				pl_frame image{};
+				image.num_planes = 2;
+				image.planes[0].texture = planes.planes.luma; image.planes[0].components = 1; image.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				image.planes[1].texture = planes.planes.chroma; image.planes[1].components = 2;
+				image.planes[1].component_mapping[0] = PL_CHANNEL_CB; image.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+				image.repr.sys = PL_COLOR_SYSTEM_BT_709; image.repr.levels = PL_COLOR_LEVELS_FULL;
+				image.color.primaries = PL_COLOR_PRIM_BT_709; image.color.transfer = PL_COLOR_TRC_BT_1886;
+				pl_frame_set_chroma_location(&image, PL_CHROMA_LEFT);
+				pl_frame t = TargetLutGpuFixture::MakeRgbFrame(target);
+				t.repr.levels = PL_COLOR_LEVELS_FULL; t.color.transfer = PL_COLOR_TRC_BT_1886;
+				pl_render_params params = pl_render_fast_params;
+				params.dither_params = nullptr; params.error_diffusion = nullptr; params.sigmoid_params = nullptr;
+				params.disable_linear_scaling = true; params.upscaler = &pl_filter_ewa_lanczossharp; params.antiringing_strength = 0.5f;
+				params.hooks = hooks.empty() ? nullptr : hooks.data();
+				params.num_hooks = static_cast<int>(hooks.size());
+				Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &t, &params));
+				pl_gpu_finish(gpu);
+				std::vector<uint16_t> px(static_cast<size_t>(ow) * oh * 4u);
+				pl_tex_transfer_params d{}; d.tex = target; d.ptr = px.data();
+				Assert::IsTrue(pl_tex_download(gpu, &d));
+				pl_tex_destroy(gpu, &target);
+				return px;
+			};
+
+			const int frames = 8;
+			auto run = [&](bool stabilise, bool guard) {
+				AdaptiveDownscale::Module module;
+				AdaptiveDownscale::Settings st;
+				st.grainMap = true;
+				st.grainLo = 2.0f; st.grainHi = 8.0f;
+				st.grainFloor = 1.0f;   // keep spatial branch weight = 1.0 so residual hold guard is isolated
+				st.grainSmoothMs = 0.0f;
+				st.cnnResidualStabilise = stabilise;
+				st.residualGrainGuard = guard;
+				std::vector<std::vector<uint16_t>> out;
+				for (int f = 0; f < frames; ++f)
+				{
+					module.SetFrame(st, static_cast<uint64_t>(700 + f), 1.0f / 24.0f);
+					AdaptiveDownscale::Upscale up;
+					up.on = true; up.wBase = 1.0f; up.nativeWidth = static_cast<float>(width); up.nativeHeight = static_cast<float>(height);
+					module.SetUpscale(up);
+					AdaptiveDownscale::GrainLevelSource gl;
+					gl.level = p10gTex;
+					gl.sourceCrop = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height) };
+					module.SetGrainLevel(gl);
+					AdaptiveDownscale::Motion m;
+					m.field = fieldTex; m.frameTrust = frameTrust; m.minTrustedShare = 0.25f;
+					m.sourceCrop = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height) };
+					module.SetMotion(m);
+					out.push_back(render(frameOf(f), { module.Measure(), cnn, module.Blend() }));
+				}
+				Assert::IsTrue(module.Active() && module.PublishedGrainUsed() && module.Failures() == 0);
+				if (stabilise)
+					Assert::IsTrue(module.StabilisedFrames() >= 6, L"stabiliser must run on consecutive frames");
+				module.Release();
+				return out;
+			};
+
+			const auto today = run(false, true);
+			const auto guarded = run(true, true);
+			const auto unguarded = run(true, false);
+
+			auto regionChange = [&](const std::vector<std::vector<uint16_t>>& o, int x0, int x1, int y0, int y1) {
+				double sum = 0.0; size_t n = 0;
+				for (size_t k = 3; k < o.size(); ++k)
+					for (int y = y0; y < y1; ++y)
+						for (int x = x0; x < x1; ++x)
+						{
+							const size_t i = (static_cast<size_t>(y) * ow + x) * 4u;
+							sum += std::fabs(double(o[k][i]) - double(o[k - 1][i]));
+							++n;
+						}
+				return sum / n / 257.0;
+			};
+			auto regionMaxDiff = [&](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b, int x0, int x1, int y0, int y1) {
+				int m = 0;
+				for (int y = y0; y < y1; ++y)
+					for (int x = x0; x < x1; ++x)
+					{
+						const size_t i = (static_cast<size_t>(y) * ow + x) * 4u;
+						m = (std::max)(m, std::abs(int(a[i]) - int(b[i])));
+					}
+				return m / 257.0;
+			};
+
+			const int margin = 16;   // clear of 16-px block bilinear transition seams (24 dst px / 1.5)
+			const double lToday = regionChange(today, 4, ow / 2 - margin, 4, oh - 4);
+			const double lGuard = regionChange(guarded, 4, ow / 2 - margin, 4, oh - 4);
+			const double lUnguarded = regionChange(unguarded, 4, ow / 2 - margin, 4, oh - 4);
+			const double lMaxDiff = regionMaxDiff(guarded.back(), today.back(), 4, ow / 2 - margin, 4, oh - 4);
+
+			const double rtToday = regionChange(today, ow / 2 + margin, ow - 4, 4, oh / 2 - margin);
+			const double rtGuard = regionChange(guarded, ow / 2 + margin, ow - 4, 4, oh / 2 - margin);
+			const double rtUnguarded = regionChange(unguarded, ow / 2 + margin, ow - 4, 4, oh / 2 - margin);
+			const double rtMaxDiff = regionMaxDiff(guarded.back(), today.back(), ow / 2 + margin, ow - 4, 4, oh / 2 - margin);
+
+			const double rbToday = regionChange(today, ow / 2 + margin, ow - 4, oh / 2 + margin, oh - 4);
+			const double rbGuard = regionChange(guarded, ow / 2 + margin, ow - 4, oh / 2 + margin, oh - 4);
+
+			// 1. Grainy left half: shipping default guard preserves grain within +-5% and <= 1.0 8-bit code.
+			Assert::IsTrue(lMaxDiff <= 1.0, L"SC-15: grainy left half must stay within <= 1.0 code of unheld");
+			Assert::IsTrue(std::fabs(lGuard - lToday) <= 0.05 * lToday, L"SC-15: grainy left half must preserve grain within +-5%");
+			// 2. Negative control (unguarded): disabling residualGrainGuard averages away the grainy left half.
+			Assert::IsTrue(lUnguarded < 0.85 * lToday, L"SC-15 negative control: residualGrainGuard=false must average grainy left half");
+			// 3. Clean zero-shear right-top quadrant: IS stabilised (>= 80% of unguarded reduction and diverges > 1 code).
+			Assert::IsTrue(rtGuard < rtToday && (rtToday - rtUnguarded) > 0.0 && (rtToday - rtGuard) >= 0.80 * (rtToday - rtUnguarded),
+				L"SC-15: clean right-top quadrant (N_b=0, zero shear) must be stabilised");
+			Assert::IsTrue(rtMaxDiff > 1.0, L"SC-15: clean right-top quadrant must diverge > 1 code from unheld");
+			// 4. Clean high-shear right-bottom quadrant: shear guard suppresses hold vs zero-shear right-top!
+			Assert::IsTrue(std::fabs(rbGuard - rbToday) <= 0.05 * rbToday,
+				L"SC-15: high-shear clean quadrant must suppress residual hold");
+
+			pl_tex_destroy(gpu, &frameTrust);
+			pl_tex_destroy(gpu, &p10gTex);
+			pl_tex_destroy(gpu, &fieldTex);
+			pl_mpv_user_shader_destroy(&cnn);
+		}
 	};
 }

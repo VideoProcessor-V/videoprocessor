@@ -9,6 +9,7 @@
 
 #include <VP-V/modules/repair/temporal_detail/TemporalDetail.h>
 #include <VP-V/modules/repair/temporal_detail/TemporalDetailModel.h>
+#include "TemporalDetailTestSynth.h"
 #include <VP-V/core/Ramp.h>
 #include <VP-V/modules/repair/temporal_detail/TemporalDetailMotion.h>
 #include <VP-V/core/Products.h>
@@ -43,70 +44,16 @@ namespace
 		Logger::WriteMessage(line);
 	}
 
-	// --- Synthetic master: low-frequency level, textured except in flat windows (32 px, period 64: the grain-level
-	// estimate needs quiet areas within 80 px, as real pictures have), soft edges ---
-	double Pulse(double t)
-	{
-		const double m = t - 64.0 * std::floor(t / 64.0);
-		return 1.0 - RampMath::Smoothstep<double>(13.0, 16.0, std::fabs(m - 32.0), RampMath::SmoothRule::Unguarded);
-	}
-
-	double Master(double x, double y, double ox = 0.0, double oy = 0.0)
-	{
-		x += ox; y += oy;
-		struct S { double fx, fy, ph, a; };
-		static const S fine[] = { { 1 / 4.5, 0.05, 0.3, 10 }, { 0.04, 1 / 5.3, 1.1, 9 }, { 0.7 / 6.1, 0.7 / 6.1, 2.0, 8 } };
-		static const S mid[] = { { 1 / 11.0, 0.02, 0.7, 14 }, { 0.03, 1 / 14.0, 2.5, 12 }, { 0.7 / 18.0, -0.7 / 18.0, 1.3, 10 } };
-		const double env = 1.0 - Pulse(x) * Pulse(y);
-		double t = 0.0;
-		for (const S& s : fine) t += s.a * std::sin(2 * kPi * (s.fx * x + s.fy * y) + s.ph);
-		for (const S& s : mid) t += s.a * std::sin(2 * kPi * (s.fx * x + s.fy * y) + s.ph);
-		const double level = 110.0 + 25.0 * std::sin(2 * kPi * x / 97.0 + 0.5) * std::cos(2 * kPi * y / 131.0);
-		const double edges = 14.0 * std::tanh((x * 0.8 + y * 0.6 - 40.0) / 1.0) + 10.0 * std::tanh((x - y * 0.7 - 140.0) / 1.3);
-		return level + env * t + edges;
-	}
-
+	// --- Shared synthetic master, coding attenuation, and Box-Muller grain (TemporalDetailTestSynth.h, RP-21) ---
+	using TemporalDetailTestSynth::Pulse;
+	using TemporalDetailTestSynth::Master;
+	using TemporalDetailTestSynth::Code;
+	using TemporalDetailTestSynth::Noise;
+	using TemporalDetailTestSynth::AddGrain;
+	using TemporalDetailTestSynth::QualityOf;
 	Plane Sample(double dx, double dy, double ox = 0.0, double oy = 0.0, int w = kW, int h = kH)
 	{
-		Plane p(w, h);
-		for (int y = 0; y < h; ++y)
-			for (int x = 0; x < w; ++x) p.at(x, y) = Master(x - dx, y - dy, ox, oy);
-		return p;
-	}
-
-	// The coding simulation: Q = 1 keeps the fine band, smaller Q attenuates it (edges and the mid band stay).
-	Plane Code(const Plane& truth, const std::function<double(int, int)>& q)
-	{
-		const Plane g1 = Detail::Gauss(truth, 1.0);
-		Plane o(truth.w, truth.h);
-		for (int y = 0; y < truth.h; ++y)
-			for (int x = 0; x < truth.w; ++x)
-				o.at(x, y) = truth.at(x, y) - (1.0 - q(x, y)) * (truth.at(x, y) - g1.at(x, y));
-		return o;
-	}
-	Plane Code(const Plane& truth, double q)
-	{
-		if (q >= 1.0) return truth;
-		return Code(truth, [q](int, int) { return q; });
-	}
-
-	// Deterministic normal noise (Box-Muller on mt19937 integers: no library distribution).
-	struct Noise
-	{
-		std::mt19937 g;
-		explicit Noise(uint32_t seed) : g(seed) {}
-		double Uniform() { return (static_cast<double>(g()) + 0.5) / 4294967296.0; }
-		double Next() { return std::sqrt(-2.0 * std::log(Uniform())) * std::cos(2.0 * kPi * Uniform()); }
-	};
-	void AddGrain(Plane& p, Noise& n, double sigma)
-	{
-		for (double& v : p.v) v += sigma * n.Next();
-	}
-
-	// Coding qualities: I key, P good, B soft, b half.
-	double QualityOf(char c)
-	{
-		switch (c) { case 'I': return 1.0; case 'P': return 0.8; case 'B': return 0.3; case 'b': return 0.55; default: return 1.0; }
+		return TemporalDetailTestSynth::Sample(dx, dy, ox, oy, w, h);
 	}
 	std::vector<double> Pattern(const char* s, int n)
 	{

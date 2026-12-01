@@ -207,10 +207,6 @@ namespace ScalerPassTestsNs
 			Assert::IsTrue(MaxDiff(a, b) < 1e-9);
 		}
 
-		// Category Cpu: the body is the CPU ScalerReference model only (no device); the GPU section follows the class.
-		BEGIN_TEST_METHOD_ATTRIBUTE(ScalerReferenceDeterministic)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(ScalerReferenceDeterministic)
 		{
 			const Image im = MakeImage(33, 21);
@@ -331,9 +327,6 @@ namespace ScalerPassTestsNs
 			return v;
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(FixedQ14ReproducesTheBasicChromaIntegerLoops)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(FixedQ14ReproducesTheBasicChromaIntegerLoops)
 		{
 			// Factors 1 / 2 / 4 incl. unequal axes, co-sited / centred / bottom shifts, bars on both axes and none.
@@ -362,9 +355,6 @@ namespace ScalerPassTestsNs
 			Assert::IsTrue(hitFloor && hitTop, L"overshoot is clamped to the 16-bit container only");
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(FixedQ14FlatBtbWtwCodesPassExactly)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(FixedQ14FlatBtbWtwCodesPassExactly)
 		{
 			// Every phase sums to exactly 16384: a flat plane at any code (BTB, WTW, 12-bit << 4) comes back unchanged, no
@@ -393,9 +383,6 @@ namespace ScalerPassTestsNs
 				}
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(FixedQ14RefusesWhatItCannotRunVisibly)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(FixedQ14RefusesWhatItCannotRunVisibly)
 		{
 			namespace F = ScalerPass::FixedQ14;
@@ -410,9 +397,6 @@ namespace ScalerPassTestsNs
 			Assert::IsTrue(F::GlslHeader("VP", "vp", ok, ok, Plain(Kind::EwaLanczosSharp)).empty());
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(FixedQ14GlslIsIntegerOnlyForEveryTapCount)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(FixedQ14GlslIsIntegerOnlyForEveryTapCount)
 		{
 			namespace F = ScalerPass::FixedQ14;
@@ -436,9 +420,6 @@ namespace ScalerPassTestsNs
 		// S3-H3 (CPU): Verify FixedQ14::BuildPhaseTable tap-by-tap against independent analytical weights across all 4
 		// supported kernels (Bilinear 2-tap, CatmullRom 4-tap, Lanczos2 4-tap, Lanczos3 6-tap) and factors {1, 2, 4},
 		// and verify subpixel linear-ramp phase reconstruction across non-zero s4 shifts (with reversed-tap negative control).
-		BEGIN_TEST_METHOD_ATTRIBUTE(FixedQ14PhaseTablesMatchAnalyticalWeightsAndSubpixelLinearRamp)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(FixedQ14PhaseTablesMatchAnalyticalWeightsAndSubpixelLinearRamp)
 		{
 			namespace F = ScalerPass::FixedQ14;
@@ -498,204 +479,204 @@ namespace ScalerPassTestsNs
 		}
 	};
 
-	// --- GPU side ---
-	struct GpuDevice
-	{
-		pl_log log = nullptr;
-		pl_d3d11 d3d11 = nullptr;
-		pl_dispatch dispatch = nullptr;
-		~GpuDevice()
-		{
-			if (dispatch) pl_dispatch_destroy(&dispatch);
-			if (d3d11) pl_d3d11_destroy(&d3d11);
-			if (log) pl_log_destroy(&log);
-		}
-		bool Create()
-		{
-			pl_log_params lp{};
-			lp.log_level = PL_LOG_WARN;
-			log = pl_log_create(PL_API_VER, &lp);
-			std::string name;
-			const pl_d3d11_params params = ExtendedRangeGpuProbe::TestDeviceParams(&name);
-			Log("scaler pass GPU tests on: " + name);
-			d3d11 = pl_d3d11_create(log, &params);
-			if (!d3d11) return false;
-			dispatch = pl_dispatch_create(log, d3d11->gpu);
-			return dispatch != nullptr;
-		}
-		pl_gpu Gpu() const { return d3d11->gpu; }
-	};
-
-	pl_tex UploadRaw(pl_gpu gpu, int w, int h, const char* format, const void* data)
-	{
-		pl_tex_params p{};
-		p.w = w; p.h = h; p.format = pl_find_named_fmt(gpu, format); p.sampleable = true; p.initial_data = data;
-		return pl_tex_create(gpu, &p);
-	}
-
-	// An image (0..1) as a 16-bit unorm single-channel texture, normalised raw / 65535 (what the sampler returns).
-	pl_tex UploadR16(pl_gpu gpu, const Image& im, std::vector<uint16_t>* rawOut = nullptr)
-	{
-		std::vector<uint16_t> raw(im.v.size());
-		for (size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<uint16_t>(std::lround((std::min)(1.0, (std::max)(0.0, im.v[i])) * 65535.0));
-		if (rawOut) *rawOut = raw;
-		return UploadRaw(gpu, im.w, im.h, "r16", raw.data());
-	}
-
-	// The image the GPU actually samples (the quantised raw values), as the reference input.
-	Image FromRaw(const std::vector<uint16_t>& raw, int w, int h)
-	{
-		Image im(w, h);
-		for (size_t i = 0; i < raw.size(); ++i) im.v[i] = raw[i] / 65535.0;
-		return im;
-	}
-
-	// A texture read back as raw bytes (any host-readable format the pass produces).
-	bool DownloadBytes(pl_gpu gpu, pl_tex tex, std::vector<uint8_t>& bytes)
-	{
-		const pl_fmt fmt = tex->params.format;
-		pl_tex_params rp{};
-		rp.w = tex->params.w; rp.h = tex->params.h; rp.format = fmt; rp.host_readable = true; rp.blit_dst = true;
-		pl_tex readable = pl_tex_create(gpu, &rp);
-		if (!readable) return false;
-		pl_tex_blit_params bp{}; bp.src = tex; bp.dst = readable;
-		pl_tex_blit(gpu, &bp);
-		bytes.assign(static_cast<size_t>(rp.w) * rp.h * fmt->texel_size, 0);
-		pl_tex_transfer_params d{}; d.tex = readable; d.ptr = bytes.data();
-		const bool ok = pl_tex_download(gpu, &d);
-		pl_tex_destroy(gpu, &readable);
-		return ok;
-	}
-
-	// A one-component 32-bit float texture as an image.
-	bool DownloadFloatImage(pl_gpu gpu, pl_tex tex, Image& im)
-	{
-		const pl_fmt fmt = tex->params.format;
-		if (fmt->type != PL_FMT_FLOAT || fmt->component_depth[0] != 32 || fmt->num_components != 1) return false;
-		std::vector<uint8_t> bytes;
-		if (!DownloadBytes(gpu, tex, bytes)) return false;
-		im = Image(tex->params.w, tex->params.h);
-		for (size_t i = 0; i < im.v.size(); ++i)
-		{
-			float f;
-			std::memcpy(&f, bytes.data() + i * sizeof(float), sizeof f);
-			im.v[i] = f;
-		}
-		return true;
-	}
-
-	void SetRepr(pl_frame& f)
-	{
-		f.repr.sys = PL_COLOR_SYSTEM_BT_709; f.repr.levels = PL_COLOR_LEVELS_LIMITED;
-		f.repr.bits.sample_depth = 16; f.repr.bits.color_depth = 10; f.repr.bits.bit_shift = 6;
-		f.color = pl_color_space_bt709;
-	}
-
-	struct GpuCase
-	{
-		int sw, sh, dw, dh;
-		ScalerPass::Axis axis;
-	};
-
-	// Counts real libplacebo shader dispatches via pl_dispatch_callback (RAII restore on scope exit).
-	struct DispatchCounter
-	{
-		pl_dispatch dispatch = nullptr;
-		int dispatches = 0;
-
-		explicit DispatchCounter(pl_dispatch d) : dispatch(d)
-		{
-			pl_dispatch_callback(dispatch, this, &DispatchCounter::OnDispatch);
-		}
-		~DispatchCounter()
-		{
-			if (dispatch) pl_dispatch_callback(dispatch, nullptr, nullptr);
-		}
-		DispatchCounter(const DispatchCounter&) = delete;
-		DispatchCounter& operator=(const DispatchCounter&) = delete;
-
-		void Reset() { dispatches = 0; }
-
-		static void OnDispatch(void* priv, const pl_dispatch_info*)
-		{
-			++static_cast<DispatchCounter*>(priv)->dispatches;
-		}
-	};
-
-	struct ScalerGuard
-	{
-		pl_gpu gpu = nullptr;
-		ScalerPass::Module& mod;
-		ScalerGuard(pl_gpu g, ScalerPass::Module& m) : gpu(g), mod(m) {}
-		~ScalerGuard() { mod.Release(gpu); }
-		ScalerGuard(const ScalerGuard&) = delete;
-		ScalerGuard& operator=(const ScalerGuard&) = delete;
-	};
-
-	struct TexGuard
-	{
-		pl_gpu gpu = nullptr;
-		pl_tex tex = nullptr;
-		TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
-		~TexGuard() { if (tex && gpu) pl_tex_destroy(gpu, &tex); }
-		TexGuard(const TexGuard&) = delete;
-		TexGuard& operator=(const TexGuard&) = delete;
-	};
-
-	struct ShaderObjGuard
-	{
-		pl_shader_obj obj = nullptr;
-		~ShaderObjGuard() { pl_shader_obj_destroy(&obj); }
-		ShaderObjGuard() = default;
-		ShaderObjGuard(const ShaderObjGuard&) = delete;
-		ShaderObjGuard& operator=(const ShaderObjGuard&) = delete;
-	};
-
-	struct FilterGuard
-	{
-		pl_filter filter = nullptr;
-		explicit FilterGuard(pl_filter f) : filter(f) {}
-		~FilterGuard() { pl_filter_free(&filter); }
-		FilterGuard(const FilterGuard&) = delete;
-		FilterGuard& operator=(const FilterGuard&) = delete;
-	};
-
-	// High-contrast 2D step pattern (values in [0.05, 0.95], flat near outer edges, sharp interior steps).
-	Image MakeSharpStepImage(int w, int h)
-	{
-		Image im(w, h);
-		for (int y = 0; y < h; ++y)
-			for (int x = 0; x < w; ++x)
-			{
-				const double vx = (x >= w / 2) ? 0.50 : 0.0;
-				const double vy = (y >= h / 2) ? 0.40 : 0.0;
-				im.at(x, y) = 0.05 + vx + vy;
-			}
-		return im;
-	}
-
-	// Top half: 12-bit horizontal ramp (0..4064 << 4); bottom half: full-swing 0..65535 vertical bars (7-px period).
-	std::vector<uint16_t> MakeRampAndBarsRaw(int w, int h)
-	{
-		std::vector<uint16_t> raw(static_cast<size_t>(w) * h);
-		for (int y = 0; y < h; ++y)
-			for (int x = 0; x < w; ++x)
-			{
-				if (y < h / 2)
-				{
-					const int code12 = (std::min)(4095, (x * 4095) / (std::max)(1, w - 1));
-					raw[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(code12 << 4);
-				}
-				else
-				{
-					raw[static_cast<size_t>(y) * w + x] = (((x / 7) & 1) != 0) ? uint16_t(65535) : uint16_t(0);
-				}
-			}
-		return raw;
-	}
-
+	// --- GPU side (SC-10: scoped inside ScalerPassGpuTests so GPU device helpers never bleed into CPU class) ---
 	TEST_CLASS(ScalerPassGpuTests)
 	{
+		struct GpuDevice
+		{
+			pl_log log = nullptr;
+			pl_d3d11 d3d11 = nullptr;
+			pl_dispatch dispatch = nullptr;
+			~GpuDevice()
+			{
+				if (dispatch) pl_dispatch_destroy(&dispatch);
+				if (d3d11) pl_d3d11_destroy(&d3d11);
+				if (log) pl_log_destroy(&log);
+			}
+			bool Create()
+			{
+				pl_log_params lp{};
+				lp.log_level = PL_LOG_WARN;
+				log = pl_log_create(PL_API_VER, &lp);
+				std::string name;
+				const pl_d3d11_params params = ExtendedRangeGpuProbe::TestDeviceParams(&name);
+				Log("scaler pass GPU tests on: " + name);
+				d3d11 = pl_d3d11_create(log, &params);
+				if (!d3d11) return false;
+				dispatch = pl_dispatch_create(log, d3d11->gpu);
+				return dispatch != nullptr;
+			}
+			pl_gpu Gpu() const { return d3d11->gpu; }
+		};
+
+		static pl_tex UploadRaw(pl_gpu gpu, int w, int h, const char* format, const void* data)
+		{
+			pl_tex_params p{};
+			p.w = w; p.h = h; p.format = pl_find_named_fmt(gpu, format); p.sampleable = true; p.initial_data = data;
+			return pl_tex_create(gpu, &p);
+		}
+
+		// An image (0..1) as a 16-bit unorm single-channel texture, normalised raw / 65535 (what the sampler returns).
+		static pl_tex UploadR16(pl_gpu gpu, const Image& im, std::vector<uint16_t>* rawOut = nullptr)
+		{
+			std::vector<uint16_t> raw(im.v.size());
+			for (size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<uint16_t>(std::lround((std::min)(1.0, (std::max)(0.0, im.v[i])) * 65535.0));
+			if (rawOut) *rawOut = raw;
+			return UploadRaw(gpu, im.w, im.h, "r16", raw.data());
+		}
+
+		// The image the GPU actually samples (the quantised raw values), as the reference input.
+		static Image FromRaw(const std::vector<uint16_t>& raw, int w, int h)
+		{
+			Image im(w, h);
+			for (size_t i = 0; i < raw.size(); ++i) im.v[i] = raw[i] / 65535.0;
+			return im;
+		}
+
+		// A texture read back as raw bytes (any host-readable format the pass produces).
+		static bool DownloadBytes(pl_gpu gpu, pl_tex tex, std::vector<uint8_t>& bytes)
+		{
+			const pl_fmt fmt = tex->params.format;
+			pl_tex_params rp{};
+			rp.w = tex->params.w; rp.h = tex->params.h; rp.format = fmt; rp.host_readable = true; rp.blit_dst = true;
+			pl_tex readable = pl_tex_create(gpu, &rp);
+			if (!readable) return false;
+			pl_tex_blit_params bp{}; bp.src = tex; bp.dst = readable;
+			pl_tex_blit(gpu, &bp);
+			bytes.assign(static_cast<size_t>(rp.w) * rp.h * fmt->texel_size, 0);
+			pl_tex_transfer_params d{}; d.tex = readable; d.ptr = bytes.data();
+			const bool ok = pl_tex_download(gpu, &d);
+			pl_tex_destroy(gpu, &readable);
+			return ok;
+		}
+
+		// A one-component 32-bit float texture as an image.
+		static bool DownloadFloatImage(pl_gpu gpu, pl_tex tex, Image& im)
+		{
+			const pl_fmt fmt = tex->params.format;
+			if (fmt->type != PL_FMT_FLOAT || fmt->component_depth[0] != 32 || fmt->num_components != 1) return false;
+			std::vector<uint8_t> bytes;
+			if (!DownloadBytes(gpu, tex, bytes)) return false;
+			im = Image(tex->params.w, tex->params.h);
+			for (size_t i = 0; i < im.v.size(); ++i)
+			{
+				float f;
+				std::memcpy(&f, bytes.data() + i * sizeof(float), sizeof f);
+				im.v[i] = f;
+			}
+			return true;
+		}
+
+		static void SetRepr(pl_frame& f)
+		{
+			f.repr.sys = PL_COLOR_SYSTEM_BT_709; f.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			f.repr.bits.sample_depth = 16; f.repr.bits.color_depth = 10; f.repr.bits.bit_shift = 6;
+			f.color = pl_color_space_bt709;
+		}
+
+		struct GpuCase
+		{
+			int sw, sh, dw, dh;
+			ScalerPass::Axis axis;
+		};
+
+		// Counts real libplacebo shader dispatches via pl_dispatch_callback (RAII restore on scope exit).
+		struct DispatchCounter
+		{
+			pl_dispatch dispatch = nullptr;
+			int dispatches = 0;
+
+			explicit DispatchCounter(pl_dispatch d) : dispatch(d)
+			{
+				pl_dispatch_callback(dispatch, this, &DispatchCounter::OnDispatch);
+			}
+			~DispatchCounter()
+			{
+				if (dispatch) pl_dispatch_callback(dispatch, nullptr, nullptr);
+			}
+			DispatchCounter(const DispatchCounter&) = delete;
+			DispatchCounter& operator=(const DispatchCounter&) = delete;
+
+			void Reset() { dispatches = 0; }
+
+			static void OnDispatch(void* priv, const pl_dispatch_info*)
+			{
+				++static_cast<DispatchCounter*>(priv)->dispatches;
+			}
+		};
+
+		struct ScalerGuard
+		{
+			pl_gpu gpu = nullptr;
+			ScalerPass::Module& mod;
+			ScalerGuard(pl_gpu g, ScalerPass::Module& m) : gpu(g), mod(m) {}
+			~ScalerGuard() { mod.Release(gpu); }
+			ScalerGuard(const ScalerGuard&) = delete;
+			ScalerGuard& operator=(const ScalerGuard&) = delete;
+		};
+
+		struct TexGuard
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex tex = nullptr;
+			TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+			~TexGuard() { if (tex && gpu) pl_tex_destroy(gpu, &tex); }
+			TexGuard(const TexGuard&) = delete;
+			TexGuard& operator=(const TexGuard&) = delete;
+		};
+
+		struct ShaderObjGuard
+		{
+			pl_shader_obj obj = nullptr;
+			~ShaderObjGuard() { pl_shader_obj_destroy(&obj); }
+			ShaderObjGuard() = default;
+			ShaderObjGuard(const ShaderObjGuard&) = delete;
+			ShaderObjGuard& operator=(const ShaderObjGuard&) = delete;
+		};
+
+		struct FilterGuard
+		{
+			pl_filter filter = nullptr;
+			explicit FilterGuard(pl_filter f) : filter(f) {}
+			~FilterGuard() { pl_filter_free(&filter); }
+			FilterGuard(const FilterGuard&) = delete;
+			FilterGuard& operator=(const FilterGuard&) = delete;
+		};
+
+		// High-contrast 2D step pattern (values in [0.05, 0.95], flat near outer edges, sharp interior steps).
+		static Image MakeSharpStepImage(int w, int h)
+		{
+			Image im(w, h);
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x)
+				{
+					const double vx = (x >= w / 2) ? 0.50 : 0.0;
+					const double vy = (y >= h / 2) ? 0.40 : 0.0;
+					im.at(x, y) = 0.05 + vx + vy;
+				}
+			return im;
+		}
+
+		// Top half: 12-bit horizontal ramp (0..4064 << 4); bottom half: full-swing 0..65535 vertical bars (7-px period).
+		static std::vector<uint16_t> MakeRampAndBarsRaw(int w, int h)
+		{
+			std::vector<uint16_t> raw(static_cast<size_t>(w) * h);
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x)
+				{
+					if (y < h / 2)
+					{
+						const int code12 = (std::min)(4095, (x * 4095) / (std::max)(1, w - 1));
+						raw[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(code12 << 4);
+					}
+					else
+					{
+						raw[static_cast<size_t>(y) * w + x] = (((x / 7) & 1) != 0) ? uint16_t(65535) : uint16_t(0);
+					}
+				}
+			return raw;
+		}
+
 		static void CompareWithReference(GpuDevice& dev, const GpuCase& c, const Spec& spec, double tolerance, const char* name)
 		{
 			pl_gpu gpu = dev.Gpu();
@@ -782,9 +763,19 @@ namespace ScalerPassTestsNs
 			const Image want = ScalerReference::ResampleAxis(in, true, 0.0, w, dw, Lanczos(3));
 			const double lsb12 = 1.0 / 4095.0;
 			double worst = 0.0;
-			for (int x = 0; x < dw; ++x) worst = (std::max)(worst, std::fabs(got.at(x, 3) - want.at(x, 3)));
-			Log("12-bit ramp 3.75x: worst " + std::to_string(worst / lsb12) + " LSB");
+			double worst10Bit = 0.0;
+			for (int x = 0; x < dw; ++x)
+			{
+				const double g = got.at(x, 3);
+				const double wref = want.at(x, 3);
+				worst = (std::max)(worst, std::fabs(g - wref));
+				const double q10 = std::round(g * 1023.0) / 1023.0;
+				worst10Bit = (std::max)(worst10Bit, std::fabs(q10 - wref));
+			}
+			Log("12-bit ramp 3.75x: worst " + std::to_string(worst / lsb12) + " LSB (10-bit ctrl " + std::to_string(worst10Bit / lsb12) + " LSB)");
 			Assert::IsTrue(worst <= lsb12, L"within 1 LSB at 12 bits of the f32 reference");
+			Assert::IsTrue(worst10Bit > lsb12,
+				L"SC-22 negative control: 10-bit quantized ramp must fail 12-bit <= 1 LSB bound");
 			pass.Release(gpu);
 			pl_tex_destroy(gpu, &tex);
 		}
@@ -843,7 +834,7 @@ namespace ScalerPassTestsNs
 			pl_tex_destroy(gpu, &ctex);
 		}
 
-		TEST_METHOD(ScalerGpuMigrationIdentityFaithfulOrtho)
+		TEST_METHOD(ScalerGpuCroppedWindowMatchesLibplaceboOrtho2)
 		{
 			// ScalerPass(ortho, down first, integer window, antiring) == the faithful ortho branch's libplacebo call
 			// sequence as AdaptiveDownscale makes it (quoted here: vertical pass over whole columns ox..ox+w, then
@@ -1011,13 +1002,15 @@ namespace ScalerPassTestsNs
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(ScalerGpuTiming)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(ScalerGpuTiming)
 		{
-			// Hardware only (VP_TEST_GPU=hardware): 1920x1080 -> 3840x2160 luma, one ScalerPass call, median over 40
-			// frames with pl_gpu_finish per frame, plus final-frame pixel parity verification outside the timed loop.
-			// Not on hardware: the SKIP-NO-GPU marker, or a failure under VP_TEST_REQUIRE_GPU=1 (rule 11(d): a skip is never a pass).
+			// Hardware benchmark (VP_TEST_BENCH=1 + VP_TEST_GPU=hardware): 1920x1080 -> 3840x2160 luma, one ScalerPass call,
+			// median over 40 frames with pl_gpu_finish per frame, plus final-frame pixel parity verification outside the timed loop.
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "ScalerGpuTiming",
+				HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1"))
+				return;
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "ScalerGpuTiming",
 				ExtendedRangeGpuProbe::OnHardwareGpu(), "VP_TEST_GPU=hardware only; not run"))
 				return;

@@ -155,6 +155,9 @@
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
 				"X5AbCaptureClips", optedIn, "set VP_TEST_BENCH=1 and VP_X5AB_LIST"))
 				return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
+				"X5AbCaptureClips", ExtendedRangeGpuProbe::OnHardwareGpu(), "VP_TEST_GPU=hardware required"))
+				return;
 			const bool outSet = X5AbSupport::Env("VP_X5AB_OUT", outDir);
 			const bool sideSet = X5AbSupport::Env("VP_X5AB_SIDE", side);
 			Assert::IsTrue(outSet && sideSet, L"VP_X5AB_OUT and VP_X5AB_SIDE are required with VP_X5AB_LIST");
@@ -164,15 +167,21 @@
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create());
 			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch, L"dispatch creation failed");
 			const std::string source = LoadBundledShader("SSimDownscaler.glsl");
 			Assert::IsFalse(source.empty());
 			const pl_hook* ssim = pl_mpv_user_shader_parse(gpu, source.data(), source.size());
 			Assert::IsNotNull(ssim);
 			pl_fmt srcFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8,
 				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
+			pl_fmt lumaFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 8, 8,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
+			pl_fmt p10gFmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
 			pl_fmt dstFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16,
 				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
-			Assert::IsTrue(srcFmt && dstFmt, L"no 8-bit source or 16-bit target format");
+			Assert::IsTrue(srcFmt && lumaFmt && p10gFmt && dstFmt, L"no 8-bit source, luma, RGBA32F P10g, or 16-bit target format");
 
 			std::ofstream csv(outDir + "\\" + side + ".csv", std::ios::app);
 			Assert::IsTrue(csv.good(), L"cannot open the CSV");
@@ -185,6 +194,8 @@
 				std::ofstream dump(outDir + "\\" + c.name + "-" + side + ".y10", std::ios::binary);
 
 				AdaptiveDownscale::Module module;
+				GrainSplit::Gpu::Splitter splitter;
+				pl_tex p10gTex = nullptr;
 				uint64_t sequence = 0;
 				std::map<uint64_t, int> tipCut;   // sequence -> cut flag the module was given (tip only)
 				std::map<uint64_t, const char*> tipState;   // sequence -> first / known / unavailable (tip only)
@@ -193,12 +204,29 @@
 				std::vector<uint64_t> rowSeqs;
 #ifdef X5AB_TIP_CUT
 				X5AbSupport::SceneProductModel scene;
+				std::map<uint64_t, std::vector<uint8_t>> p4Bytes;
+				VpSkeleton::SkeletonMemo aplMemo;
+				aplMemo.SetKeepFrames(8);
+				{
+					VpSkeleton::OwnerFill fill;
+					fill.fill = [&p4Bytes](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out)
+					{
+						const auto it = p4Bytes.find(req.seq);
+						if (it == p4Bytes.end())
+							return false;
+						out.bytes = it->second;
+						return true;
+					};
+					Assert::IsTrue(aplMemo.RegisterOwnerFill(VpSkeleton::kP4SourceStats, VpSkeleton::AcquireForm::Cpu,
+						VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP4SourceStats), fill) == VpSkeleton::SkeletonMemo::Registration::Registered);
+				}
 				module.SetCutSource([&](uint64_t prev, uint64_t seq)
 				{
 					// The production read rule (AdaptiveDownscaleCut.h) over the modelled groups; reach = a default store ring.
 					AdaptiveDownscale::CutVerdict v = AdaptiveDownscale::VerdictFromScene(prev, seq,
 						[&scene](uint64_t s, FrameAnalysis::Scene& g) { return scene.Read(s, g); },
 						FrameAnalysis::RingDepth(4, 4), "harness: no scene group for frame " + std::to_string(seq));
+					AdaptiveDownscale::ReadAplFromMemo(aplMemo, seq, v);
 					tipCut[seq] = v.cut ? 1 : 0;
 					tipLate[seq] = v.cutLate ? 1 : 0;
 					tipState[seq] = v.state != AdaptiveDownscale::CutVerdict::State::Known ? "unavailable" : (v.first ? "first" : "known");
@@ -208,6 +236,7 @@
 				AdaptiveDownscale::Settings st;
 				const bool pq = c.transfer == "pq";
 				std::vector<uint8_t> rgb(static_cast<size_t>(c.w) * c.h * 3), rgba(static_cast<size_t>(c.w) * c.h * 4, 255);
+				std::vector<uint8_t> luma8(static_cast<size_t>(c.w) * c.h, 0);
 				std::vector<uint16_t> half(static_cast<size_t>(c.w / 2) * (c.h / 2));
 				float prevMean = -1.0f;
 				for (int f = 0; f < c.frames; ++f)
@@ -215,12 +244,18 @@
 					raw.read(reinterpret_cast<char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
 					// A short clip fails the case (audit x5dup MUST 2: rows must equal the list's frame count; no silent truncation).
 					Assert::IsTrue(raw.gcount() == static_cast<std::streamsize>(rgb.size()), L"short clip: fewer frames than the list says");
+					double sumLuma8 = 0.0;
 					for (size_t i = 0, n = static_cast<size_t>(c.w) * c.h; i < n; ++i)
 					{
-						rgba[i * 4 + 0] = rgb[i * 3 + 0];
-						rgba[i * 4 + 1] = rgb[i * 3 + 1];
-						rgba[i * 4 + 2] = rgb[i * 3 + 2];
+						const uint8_t r = rgb[i * 3 + 0], g8 = rgb[i * 3 + 1], b = rgb[i * 3 + 2];
+						rgba[i * 4 + 0] = r;
+						rgba[i * 4 + 1] = g8;
+						rgba[i * 4 + 2] = b;
+						const double yv = 0.2126 * r + 0.7152 * g8 + 0.0722 * b;
+						luma8[i] = static_cast<uint8_t>(std::lround(yv));
+						sumLuma8 += yv;
 					}
+					const double frameMeanLuma8 = sumLuma8 / static_cast<double>(static_cast<size_t>(c.w) * c.h);
 #ifdef X5AB_TIP_CUT
 					{
 						const int hw = c.w / 2, hh = c.h / 2;
@@ -240,9 +275,64 @@
 						VpLaneProducts::SourceStatsRecord rec;
 						Assert::IsTrue(VpUnit::SourceStats::ComputeRecord(half.data(), hw, hh, buf, sizeof(buf)), L"P4 record compute");
 						Assert::IsTrue(VpUnit::SourceStats::ReadRecord(buf, sizeof(buf), &rec), L"P4 record read");
+						p4Bytes[sequence + 1].assign(buf, buf + sizeof(buf));
+						aplMemo.OnSeal(sequence + 1);
 						scene.Seal(sequence + 1, rec);   // the frame's seal (before it renders): its scene group is published
 					}
 #endif
+					// SC-05: produce live kP10gGrainLevel (GrainSplit::Gpu + GrainSplit::LevelGpu) for this frame.
+					pl_tex_params lp{};
+					lp.w = c.w; lp.h = c.h; lp.format = lumaFmt; lp.sampleable = true; lp.initial_data = luma8.data();
+					pl_tex lumaTex = pl_tex_create(gpu, &lp);
+					Assert::IsNotNull(lumaTex, L"P10g luma upload failed");
+					Assert::IsTrue(splitter.Compute(gpu, dispatch, lumaTex, 0, 1.0 / 255.0, 1.0, 16),
+						L"GrainSplit::Gpu::Splitter::Compute failed in X5AbCaptureClips");
+					const GrainSplit::Gpu::Frame& gs = splitter.Out();
+					if (!p10gTex || p10gTex->params.w != gs.bw || p10gTex->params.h != gs.bh)
+					{
+						pl_tex_params gp{};
+						gp.w = gs.bw; gp.h = gs.bh; gp.format = p10gFmt; gp.sampleable = true; gp.storable = true;
+						Assert::IsTrue(pl_tex_recreate(gpu, &p10gTex, &gp), L"P10g output texture creation failed");
+					}
+					{
+						std::vector<pl_shader_desc> descs;
+						GrainSplit::Gpu::BindView(gs, descs);
+						pl_shader_desc outDesc{};
+						outDesc.desc.name = "gv_out";
+						outDesc.desc.type = PL_DESC_STORAGE_IMG;
+						outDesc.desc.access = PL_DESC_ACCESS_WRITEONLY;
+						outDesc.binding.object = p10gTex;
+						descs.push_back(outDesc);
+						const std::string hdr = GrainSplit::LevelGpu::HeaderGlsl(gs);
+						pl_custom_shader cs{};
+						cs.description = "X5Ab P10g grain level";
+						cs.header = hdr.c_str();
+						cs.body = GrainSplit::LevelGpu::kBodyGlsl;
+						cs.input = PL_SHADER_SIG_NONE;
+						cs.output = PL_SHADER_SIG_NONE;
+						cs.descriptors = descs.data();
+						cs.num_descriptors = static_cast<int>(descs.size());
+						cs.compute = true;
+						cs.compute_group_size[0] = GrainSplit::LevelGpu::kGroupEdge;
+						cs.compute_group_size[1] = GrainSplit::LevelGpu::kGroupEdge;
+						pl_shader sh = pl_dispatch_begin(dispatch);
+						Assert::IsTrue(pl_shader_custom(sh, &cs), L"P10g custom shader build failed");
+						pl_dispatch_compute_params cp{};
+						cp.shader = &sh;
+						cp.dispatch_size[0] = gs.bw;
+						cp.dispatch_size[1] = gs.bh;
+						cp.dispatch_size[2] = 1;
+						Assert::IsTrue(pl_dispatch_compute(dispatch, &cp), L"P10g compute dispatch failed");
+					}
+					pl_tex_destroy(gpu, &lumaTex);
+
+					AdaptiveDownscale::GrainLevelSource gl;
+					gl.level = p10gTex;
+					gl.blockPx = gs.B;
+					gl.codeToEightBit = static_cast<float>(GrainSplit::LevelGpu::CodeToEightBitOf(8));
+					gl.sourceCrop = { 0.0f, 0.0f, static_cast<float>(c.w), static_cast<float>(c.h) };
+					module.SetGrainLevel(gl);
+
 					pl_tex_params sp{};
 					sp.w = c.w; sp.h = c.h; sp.format = srcFmt; sp.sampleable = true; sp.initial_data = rgba.data();
 					pl_tex src = pl_tex_create(gpu, &sp);
@@ -283,7 +373,13 @@
 					std::vector<uint16_t> out;
 					const double ms = render(true, &out);
 					render(false, nullptr);   // the next render polls the stats of the advanced frame
+					if (c.light != "linear")
+						Assert::IsTrue(module.PublishedGrainUsed(), L"SC-05: live P10g grain level must be used in gamma light");
 					const AdaptiveDownscale::Stats stats = module.LastStats();
+#ifdef X5AB_TIP_CUT
+					if (frameMeanLuma8 > 1.0)
+						Assert::IsTrue(stats.meanLuma > 0.0f, L"SC-05: P4 APL meanLuma must be populated on non-black frames");
+#endif
 					pl_tex_destroy(gpu, &src);
 					const uint64_t hash = X5AbSupport::Fnv1a(out.data(), out.size() * sizeof(uint16_t));
 					for (int y = 0; y < c.oh; y += 2)
@@ -329,7 +425,13 @@
 					csv << text;
 				}
 				Assert::IsTrue(rows.size() == static_cast<size_t>(c.frames), L"every requested clip frame must be written");
+				if (p10gTex)
+					pl_tex_destroy(gpu, &p10gTex);
+				splitter.Release(gpu);
+				module.Release();
 			}
+			pl_mpv_user_shader_destroy(&ssim);
+			pl_dispatch_destroy(&dispatch);
 			csv.flush();
 			Assert::IsTrue(csv.good(), L"CSV output stream must remain healthy");
 		}

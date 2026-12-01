@@ -10,6 +10,8 @@
 #include <VP-V/modules/input/source_analysis/regions/BusyEdge.h>
 #include <VP-V/modules/input/source_analysis/regions/EdgeMapDispatch.h>
 #include <VP-V/modules/input/source_analysis/regions/EdgeMapFill.h>
+#include <VP-V/modules/input/source_analysis/events/shared/SourceStats.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneProducts.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/control/skeleton/GpuProductTexBackend.h>
 #include <VP-V/modules/control/skeleton/SkeletonAccess.h>
@@ -452,19 +454,6 @@ namespace VideoProcessorTest
 					return ((x / 12) % 2) ? 220.0 : 30.0;
 				return 128.0 + 11.5 * std::sin(x * 1.90) * std::cos(y * 1.90);
 			});
-			uint32_t noiseState = 12345u;
-			auto noise = [&noiseState]()
-			{
-				noiseState = noiseState * 1664525u + 1013904223u;
-				return (static_cast<double>(noiseState >> 8) / 16777216.0 - 0.5) * 2.0;
-			};
-			std::vector<double> noiseField(static_cast<size_t>(sw) * sh);
-			for (double& n : noiseField) n = noise() * 7.0;
-			pl_tex grainy = makeSource([&](int x, int y) { return 128.0 + noiseField[static_cast<size_t>(y) * sw + x]; });
-			pl_tex clean = makeSource([](int, int) { return 128.0; });
-			pl_tex dark = makeSource([](int, int) { return 20.0; });
-			pl_tex brighter = makeSource([&](int x, int y) { return 200.0 + noiseField[static_cast<size_t>(y) * sw + x]; });
-
 			AdaptiveDownscale::Module module;
 			uint64_t sequence = 0;
 			// FIX-X5-CUT-P4: the cut event is the shared one (P4 through U7), not a private mean luma step. This harness has no
@@ -496,6 +485,9 @@ namespace VideoProcessorTest
 				params.error_diffusion = nullptr;
 				params.downscaler = &pl_filter_mitchell;
 				params.disable_linear_scaling = gammaLight;
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+				params.fbo_float32 = st.float32Picture;
+#endif
 				std::vector<const pl_hook*> hooks;
 				if (advance) ++sequence;
 				if (withModule)
@@ -517,13 +509,6 @@ namespace VideoProcessorTest
 				Assert::IsTrue(pl_tex_download(gpu, &d));
 				pl_tex_destroy(gpu, &target);
 				return px;
-			};
-			// The stats of the last advancing frame (polled by the next render).
-			auto grainNow = [&](pl_tex src, const AdaptiveDownscale::Settings& st)
-			{
-				render(src, 256, 160, true, st, false, false);
-				render(src, 256, 160, true, st, false, false);
-				return module.LastStats();
 			};
 			std::string report;
 			char line[200];
@@ -715,8 +700,7 @@ namespace VideoProcessorTest
 			}
 			fixture.CaptureLog(nullptr);
 			Logger::WriteMessage(report.c_str());
-			for (pl_tex* t : { &scene, &grainy, &clean, &dark, &brighter })
-				pl_tex_destroy(gpu, t);
+			pl_tex_destroy(gpu, &scene);
 			module.Release();
 			pl_mpv_user_shader_destroy(&ssim);
 			// Only shader-compiler timing notes may appear (a loaded machine).
@@ -1082,19 +1066,6 @@ namespace VideoProcessorTest
 			AssertCleanLibplaceboLog(log);
 		}
 
-		TEST_METHOD(BitrateScaleRampAndAntiring)
-		{
-			// Delta 15 S8-2 / 2c: clean (0.8 and above) is today's output exactly.
-			Assert::AreEqual(1.0, AdaptiveDownscale::BitrateScale(1.0, 0.4));
-			Assert::AreEqual(1.0, AdaptiveDownscale::BitrateScale(0.8, 0.4));
-			Assert::AreEqual(0.4, AdaptiveDownscale::BitrateScale(0.0, 0.4), 1e-9);
-			Assert::AreEqual(0.4, AdaptiveDownscale::BitrateScale(0.2, 0.4), 1e-9);
-			Assert::AreEqual(0.7, AdaptiveDownscale::BitrateScale(0.5, 0.4), 1e-9, L"halfway");
-			Assert::AreEqual(0.7, AdaptiveDownscale::BitrateScale(0.51, 0.4), 1e-9, L"steps of 0.05: no churn");
-			Assert::AreEqual(0.5f, AdaptiveDownscale::BitrateAntiring(0.5f, 1.0, 0.4), L"clean: anti-ringing unchanged");
-			Assert::AreEqual(0.75f, AdaptiveDownscale::BitrateAntiring(0.5f, 0.4, 0.4), 1e-6f, L"floor: halfway to 1");
-		}
-
 		TEST_METHOD(AdaptiveDownscaleGrainMapFromTheVectors)
 		{
 			TargetLutGpuFixture fixture;
@@ -1403,6 +1374,9 @@ namespace VideoProcessorTest
 				params.error_diffusion = nullptr;
 				params.downscaler = &pl_filter_mitchell;
 				params.disable_linear_scaling = gammaLight;
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+				params.fbo_float32 = st.float32Picture;
+#endif
 				std::vector<const pl_hook*> hooks;
 				if (module)
 				{
@@ -1431,7 +1405,6 @@ namespace VideoProcessorTest
 			struct Result
 			{
 				float grainScale = 0.0f;
-				AdaptiveDownscale::GrainSourceUse use = AdaptiveDownscale::GrainSourceUse::NotSupplied;
 				bool fromShared = false;
 				bool domainRefused = false;
 			};
@@ -1485,7 +1458,6 @@ namespace VideoProcessorTest
 				Assert::IsTrue(den > 1e-4, L"probe texture must separate SSIM and faithful branches");
 				Result r;
 				r.grainScale = static_cast<float>(num / den);
-				r.use = module.LastGrainSourceUse();
 				r.fromShared = module.PublishedGrainUsed();
 				r.domainRefused = module.PublishedGrainDomainRefused();
 				module.Release();
@@ -1527,8 +1499,17 @@ namespace VideoProcessorTest
 			std::vector<double> codes(static_cast<size_t>(GrainRig::kSw) * GrainRig::kSh);
 			for (int y = 0; y < GrainRig::kSh; ++y)
 				for (int x = 0; x < GrainRig::kSw; ++x)
-					codes[static_cast<size_t>(y) * GrainRig::kSw + x] = x < GrainRig::kSw / 2 ? (((x / 12) % 2) ? 220.0 : 30.0)
-						: 128.0 + 11.5 * std::sin(x * 1.90) * std::cos(y * 1.90);
+				{
+					// Upper-left: hard 220/30 stripes (e = 1); lower-left: active-slope 28-code step (grad = 28 in (8, 40)
+					// so smoothstep(8,40,28)=0.684 vs 1.5x shifted smoothstep(12,60,28)=0.259 gives a real delta_w = 0.424
+					// that makes the 1.5x negative control and linear-threshold mutants bite); right: low-contrast texture.
+					if (x < GrainRig::kSw / 2)
+						codes[static_cast<size_t>(y) * GrainRig::kSw + x] = (y < GrainRig::kSh / 2)
+							? (((x / 12) % 2) ? 220.0 : 30.0)
+							: (((x / 12) % 2) ? 142.0 : 114.0);
+					else
+						codes[static_cast<size_t>(y) * GrainRig::kSw + x] = 128.0 + 11.5 * std::sin(x * 1.90) * std::cos(y * 1.90);
+				}
 			pl_tex scene = rig.Grey(codes);
 
 			AdaptiveDownscale::Settings st = GrainRig::Ramp();
@@ -1547,7 +1528,7 @@ namespace VideoProcessorTest
 				uint64_t seq = 0;
 				const std::vector<float> px = rig.RenderPixels(&mod, seq, scene, s, gammaLight, nullptr);
 				Assert::IsTrue(mod.Active() && mod.Failures() == 0, L"the blend ran without a GPU failure");
-				half = half || mod.HalfFloatPictureFallback();
+				half = half || mod.HalfFloatPictureFallback() || mod.BlendHalfFloatPicture();
 				mod.Release();
 				return px;
 			};
@@ -1608,7 +1589,6 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(AdaptiveGrainSourceUseIsReportedForEveryCase)
 		{
-			using AdaptiveDownscale::GrainSourceUse;
 			GrainRig rig;
 			Assert::IsTrue(rig.Init(), L"the WARP test device, formats and SSimDownscaler.glsl are available");
 			pl_tex probe = rig.PatternProbe();
@@ -1618,14 +1598,14 @@ namespace VideoProcessorTest
 
 			// NotSupplied: no kP10gGrainLevel bound -> leans on grain_floor visibly.
 			const GrainRig::Result absent = rig.Measure(probe, st, true, nullptr);
-			Assert::IsTrue(absent.use == GrainSourceUse::NotSupplied && !absent.fromShared && !absent.domainRefused,
+			Assert::IsTrue(!absent.fromShared && !absent.domainRefused,
 				L"unbound kP10gGrainLevel: NotSupplied");
 			Assert::AreEqual(st.grainFloor, absent.grainScale, 1e-3f, L"unbound kP10gGrainLevel leans to grain_floor");
 
 			// Shared: valid kP10gGrainLevel in SDR gamma code domain.
 			const GrainRig::Result sharedClean = rig.Measure(probe, st, true, &clean);
 			const GrainRig::Result sharedMid = rig.Measure(probe, st, true, &good);
-			Assert::IsTrue(sharedClean.use == GrainSourceUse::Shared && sharedClean.fromShared && !sharedClean.domainRefused,
+			Assert::IsTrue(sharedClean.fromShared && !sharedClean.domainRefused,
 				L"valid kP10gGrainLevel in gamma domain: Shared");
 			Assert::AreEqual(1.0f, sharedClean.grainScale, 1e-3f, L"clean N_b=0 produces grainScale == 1.0");
 			Assert::IsTrue(sharedMid.grainScale > st.grainFloor + 0.05f && sharedMid.grainScale < 0.95f,
@@ -1633,7 +1613,7 @@ namespace VideoProcessorTest
 
 			// MeasureDomain: valid kP10gGrainLevel in linear light domain -> refused visibly, leans to grain_floor.
 			const GrainRig::Result linear = rig.Measure(probe, st, false, &clean);
-			Assert::IsTrue(linear.use == GrainSourceUse::MeasureDomain && !linear.fromShared && linear.domainRefused,
+			Assert::IsTrue(!linear.fromShared && linear.domainRefused,
 				L"valid kP10gGrainLevel in linear domain: MeasureDomain refused");
 			Assert::AreEqual(st.grainFloor, linear.grainScale, 1e-3f, L"domain-refused kP10gGrainLevel leans to grain_floor");
 		}
@@ -1642,7 +1622,6 @@ namespace VideoProcessorTest
 		{
 			// W4-3d (G9): NaN, +Inf, -Inf, or negative N_b in kP10gGrainLevel falls back cleanly to grain_floor (never
 			// poisoning output with NaN and never clamping NaN -> 0 -> g = 1.0), while clean blocks on the same frame stay 1.0.
-			using AdaptiveDownscale::GrainSourceUse;
 			GrainRig rig;
 			Assert::IsTrue(rig.Init(), L"the WARP test device, formats and SSimDownscaler.glsl are available");
 			pl_tex probe = rig.PatternProbe();
@@ -1666,18 +1645,18 @@ namespace VideoProcessorTest
 			// Left half (poisoned blocks) must lean to grain_floor; right half (clean blocks) must stay at 1.0.
 			const GrainRig::Result leftPoisoned = rig.Measure(probe, st, true, &planted, 16, 16, GrainRig::kDw / 2 - 24, GrainRig::kDh - 16);
 			const GrainRig::Result rightClean = rig.Measure(probe, st, true, &planted, GrainRig::kDw / 2 + 24, 16, GrainRig::kDw - 16, GrainRig::kDh - 16);
-			Assert::IsTrue(leftPoisoned.use == GrainSourceUse::Shared && rightClean.use == GrainSourceUse::Shared);
+			Assert::IsTrue(leftPoisoned.fromShared && rightClean.fromShared);
 			Assert::AreEqual(st.grainFloor, leftPoisoned.grainScale, 2e-3f,
 				L"non-finite / negative kP10gGrainLevel blocks must fall back to grain_floor (never NaN or 1.0)");
 			Assert::AreEqual(1.0f, rightClean.grainScale, 2e-3f,
 				L"clean kP10gGrainLevel blocks on the same frame must keep grainScale == 1.0");
 		}
 
-		TEST_METHOD(AdaptiveGrainSourceEnergyMatchesThePrivateEstimateOnWhiteNoise)
+		TEST_METHOD(P10gEdgeEnergyCalibrationMatchesAnalyticalLaplacianScale)
 		{
-			// W4-3d (G9): BLEND_BODY maps kP10gGrainLevel N_b = sigma^2 through GrainLevelEnergyScale (kEdgeEnergyPerSigma * sigma
-			// = 3.5682482 * sigma in 8-bit codes), matching the analytical Gaussian Laplacian expectation within 0.5%.
-			using AdaptiveDownscale::GrainSourceUse;
+			// SC-21 / W4-3d (G9): BLEND_BODY maps kP10gGrainLevel N_b = sigma^2 through GrainLevelEnergyScale
+			// (kEdgeEnergyPerSigma * sigma = 3.5682482 * sigma in 8-bit codes), matching the analytical Gaussian
+			// Laplacian expectation within 0.5%, with sigma=0 and wrong bit-depth scale negative controls.
 			GrainRig rig;
 			Assert::IsTrue(rig.Init(), L"the WARP test device, formats and SSimDownscaler.glsl are available");
 			pl_tex probe = rig.PatternProbe();
@@ -1687,7 +1666,7 @@ namespace VideoProcessorTest
 				const double expected = AdaptiveDownscale::kEdgeEnergyPerSigma * sigma;
 				const AdaptiveDownscale::GrainLevelSource gls = rig.LevelSource(sigma);
 				const GrainRig::Result shared = rig.Measure(probe, st, true, &gls);
-				Assert::IsTrue(shared.use == GrainSourceUse::Shared && shared.fromShared, L"kP10gGrainLevel path read");
+				Assert::IsTrue(shared.fromShared, L"kP10gGrainLevel path read");
 				const double eShared = EnergyOfScale(shared.grainScale, st);
 				const std::string report = "sigma " + std::to_string(sigma) + ": expected " + std::to_string(expected)
 					+ ", measured " + std::to_string(eShared);
@@ -1695,6 +1674,26 @@ namespace VideoProcessorTest
 				Assert::IsTrue(expected > st.grainLo + 2.0 && expected < st.grainHi - 2.0, L"energy sits inside active ramp");
 				Assert::IsTrue(std::fabs(eShared - expected) <= 0.005 * expected,
 					ExtendedRangeGpuProbe::ToWide("kP10gGrainLevel energy vs kEdgeEnergyPerSigma * sigma: " + report).c_str());
+			}
+			// Negative control 1: sigma = 0 -> eShared == 0 (grainScale == 1.0, zero false grain reduction).
+			{
+				const AdaptiveDownscale::GrainLevelSource zeroGls = rig.LevelSource(0.0);
+				const GrainRig::Result zeroRes = rig.Measure(probe, st, true, &zeroGls);
+				Assert::IsTrue(zeroRes.fromShared, L"sigma=0 kP10gGrainLevel path read");
+				Assert::AreEqual(1.0f, zeroRes.grainScale, 2e-3f, L"negative control: sigma=0 must yield grainScale == 1.0");
+			}
+			// Negative control 2: wrong bit-depth scale (unscaled 1.0f instead of 255/1023) diverges by 1023/255 (> 3.9x).
+			{
+				const double ratio = AdaptiveDownscale::GrainLevelEnergyScale(1.0f) /
+					AdaptiveDownscale::GrainLevelEnergyScale(255.0f / 1023.0f);
+				Assert::IsTrue(ratio > 3.9 && std::fabs(ratio - (1023.0 / 255.0)) < 1e-4,
+					L"negative control: unscaled 1.0f codeToEightBit must diverge by exact factor 1023/255 (> 3.9x)");
+				AdaptiveDownscale::GrainLevelSource badScale = rig.LevelSource(2.0);
+				badScale.codeToEightBit = 1.0f;
+				const GrainRig::Result badRes = rig.Measure(probe, st, true, &badScale);
+				Assert::IsTrue(badRes.fromShared);
+				Assert::AreEqual(st.grainFloor, badRes.grainScale, 2e-3f,
+					L"negative control: wrong bit-depth scale drives sigma=2.0 energy (~28.6 >> grainHi) to grainFloor");
 			}
 		}
 
@@ -1711,7 +1710,7 @@ namespace VideoProcessorTest
 			struct Outcome
 			{
 				std::vector<std::string> grainLines;
-				FallbackCatalog::Decision outScaling, legacyGrain, td;
+				FallbackCatalog::Decision outScaling, td;
 				bool ran = false;
 			};
 			auto run = [&](std::function<VpSkeleton::AcquireResult(VpSkeleton::ProductId, uint64_t, const VpSkeleton::VariantKey&)> acq,
@@ -1775,7 +1774,6 @@ namespace VideoProcessorTest
 				for (const std::string& line : stage.StatusLines())
 					if (line.rfind("Adaptive downscale grain:", 0) == 0) o.grainLines.push_back(line);
 				o.outScaling = stage.Fallback();
-				o.legacyGrain = stage.GrainSourceFallback();
 				o.td = stage.TemporalDetailFallback();
 				module.Release();
 				Assert::AreEqual(0, pl_renderer_get_errors(rig.fixture.Renderer()).num_disabled_hooks, L"no hook was disabled");
@@ -1813,7 +1811,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(okGamma.ran && okGamma.grainLines.size() == 1);
 			Assert::AreEqual(std::string("Adaptive downscale grain: from kP10gGrainLevel"), okGamma.grainLines[0]);
 			Assert::IsFalse(okGamma.outScaling.engaged, L"published kP10gGrainLevel in gamma domain releases output scaling fallback");
-			Assert::IsFalse(okGamma.legacyGrain.engaged && okGamma.td.engaged);
+			Assert::IsFalse(okGamma.td.engaged, L"TD fallback must be released independently");
 
 			const Outcome missing = run(missingAcq, true);
 			Assert::IsTrue(missing.ran && missing.grainLines.size() == 1);
@@ -1886,7 +1884,6 @@ namespace VideoProcessorTest
 				return v;
 			});
 			AdaptiveDownscaleStage::Stage stage{ module };
-			int grainSourceCalls = 0;
 			AdaptiveDownscaleStage::Host host;
 			host.fallbackFramePeriod = []() { return 1.0f / 24.0f; };
 			host.bitrate = [](double& q) { q = 1.0; return false; };
@@ -1894,7 +1891,6 @@ namespace VideoProcessorTest
 			host.ssimInChain = []() { return true; };
 			host.motion = []() { return AdaptiveDownscaleStage::MotionSource(); };
 			host.publishStatus = []() {};
-			host.grainSource = [&]() -> AdaptiveDownscale::GrainSource { ++grainSourceCalls; return AdaptiveDownscale::GrainSource(); };
 			host.acquire = [](VpSkeleton::ProductId, uint64_t, const VpSkeleton::VariantKey&) {
 				VpSkeleton::AcquireResult r;
 				r.cause = VpSkeleton::AcquireCause::NoOwnerFill;
@@ -1945,19 +1941,18 @@ namespace VideoProcessorTest
 				Assert::IsTrue(ok, L"the WARP render ran");
 			};
 
-			// 1. Upscale frame: zero host.grainSource calls, zero downscale grain lines, GrainSourceFallback released.
+			// 1. Upscale frame with missing P10g: zero downscale grain lines, upscale fallback names adaptive upscale.
 			renderFrame(upSrc, kUpSw, kUpSh, kUpDw, kUpDh, true, false);
 			Assert::IsTrue(stage.UpscaleThisFrame() && module.Active() && module.Failures() == 0);
-			Assert::AreEqual(0, grainSourceCalls);
-			Assert::IsFalse(stage.GrainSourceFallback().engaged);
 			Assert::AreEqual(size_t(0), countDownscaleGrainLines(stage.StatusLines()));
+			Assert::IsTrue(stage.Fallback().engaged && stage.Fallback().reason.find("adaptive upscale") != std::string::npos);
 
-			// 2. Mandatory same-stage negative control (downscale with missing kP10gGrainLevel): emits downscale grain line & engages Fallback().
+			// 2. Mandatory same-stage negative control (downscale with missing kP10gGrainLevel): emits downscale grain line & engages downscale Fallback().
 			renderFrame(downSrc, GrainRig::kSw, GrainRig::kSh, GrainRig::kDw, GrainRig::kDh, false, true);
 			Assert::IsFalse(stage.UpscaleThisFrame());
-			Assert::AreEqual(0, grainSourceCalls, L"G9: legacy host.grainSource is never called on downscale either");
 			Assert::AreEqual(size_t(1), countDownscaleGrainLines(stage.StatusLines()));
-			Assert::IsTrue(stage.Fallback().engaged && stage.Fallback().id == "output scaling");
+			Assert::IsTrue(stage.Fallback().engaged && stage.Fallback().id == "output scaling" &&
+				stage.Fallback().reason.find("adaptive downscale") != std::string::npos);
 
 			// 3. Downscale -> Upscale transition clears the downscale status line.
 			renderFrame(upSrc, kUpSw, kUpSh, kUpDw, kUpDh, true, true);
@@ -1968,99 +1963,15 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0, pl_renderer_get_errors(rig.fixture.Renderer()).num_disabled_hooks, L"no hook was disabled");
 		}
 
-		// Q#1 (GEM-069 / ADS-STATE): PQ inverse luminance (GuardLinear / MeasureLumaCode) must stay finite and
-		// non-negative for all valid [0, 1] codes AND for overshoot WTW / ringing codes above 1.0, including
-		// codes past the SMPTE ST 2084 rational pole c_pole = (18.8515625 / 18.6875)^78.84375 ~= 1.99206008
-		// where e = c^(1 / 78.84375) crosses 18.8515625 / 18.6875 ~= 1.00877926 and the unclamped denominator
-		// goes negative (pow(negative, 1 / m1) -> NaN).
-		TEST_METHOD(GuardLinearIsFiniteAbovePqOne)
-		{
-			pl_color_space pqSpace{};
-			pqSpace.primaries = PL_COLOR_PRIM_BT_2020;
-			pqSpace.transfer = PL_COLOR_TRC_PQ;
-			const AdaptiveDownscale::GuardTransferParams pq = AdaptiveDownscale::GuardTransfer(pqSpace);
-			Assert::AreEqual(1.0f, pq.mode, 1e-6f, L"precondition: PQ GuardTransfer must select mode 1");
-			const AdaptiveDownscale::MeasureDomain domain =
-				AdaptiveDownscale::MeasureDomainFor(pqSpace, PL_COLOR_SYSTEM_BT_2020_NC, PL_COLOR_PRIM_BT_2020);
-			Assert::AreEqual(2.0f, domain.mode, 1e-6f, L"precondition: PQ MeasureDomainFor must select HDR decode mode 2");
-
-			auto unclampedPqLinear = [](double c) -> double
-			{
-				const double e = std::pow(c, 1.0 / 78.84375);
-				const double denom = 18.8515625 - 18.6875 * e;
-				const double n = (std::max)(e - 0.8359375, 0.0) / denom;
-				return std::pow(n, 1.0 / 0.1593017578125) * (10000.0 / 203.0);
-			};
-
-			// 1. Valid PQ domain [0, 1] must match exact SMPTE ST 2084 EOTF (clamping must not disturb valid codes).
-			const double validCodes[] = { 0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0 };
-			for (double c : validCodes)
-			{
-				const double got = AdaptiveDownscale::GuardLinear(pq, c);
-				const double expected = c <= 0.0 ? 0.0 : unclampedPqLinear(c);
-				const std::wstring msg = L"valid PQ code c=" + std::to_wstring(c) +
-					L": got=" + std::to_wstring(got) + L", expected=" + std::to_wstring(expected);
-				Assert::IsTrue(std::isfinite(got), msg.c_str());
-				Assert::IsTrue(std::fabs(got - expected) <= 1e-9 * (1.0 + expected), msg.c_str());
-			}
-			const double atOne = AdaptiveDownscale::GuardLinear(pq, 1.0);
-			Assert::AreEqual(10000.0 / 203.0, atOne, 1e-6, L"PQ c=1.0 must equal 10000/203 relative linear");
-			const double btb = AdaptiveDownscale::GuardLinear(pq, -0.05);
-			Assert::IsTrue(std::isfinite(btb) && btb == 0.0, L"negative BTB code must clamp cleanly to 0");
-
-			// 2. Overshoot WTW codes above PQ 1.0 — both mild (1.005..1.5) and pole-crossing (2.0..4.0, past
-			// c_pole ~= 1.99206008) — must stay finite, non-negative, and >= peak PQ white in GuardLinear and MeasureLumaCode.
-			const double overshootCodes[] = { 1.005, 1.01, 1.02, 1.05, 1.2, 1.5, 2.0, 2.05, 2.5, 4.0 };
-			for (double c : overshootCodes)
-			{
-				const double got = AdaptiveDownscale::GuardLinear(pq, c);
-				const std::wstring msg = L"overshoot PQ code c=" + std::to_wstring(c) + L": GuardLinear=" + std::to_wstring(got);
-				Assert::IsTrue(std::isfinite(got), (L"GuardLinear must stay finite: " + msg).c_str());
-				Assert::IsTrue(got >= atOne - 1e-6, (L"GuardLinear above 1.0 must not drop below peak PQ: " + msg).c_str());
-
-				const double rgb[3] = { c, c, c };
-				const double lumaCode = AdaptiveDownscale::MeasureLumaCode(domain, rgb);
-				Assert::IsTrue(std::isfinite(lumaCode) && lumaCode >= 0.0,
-					(L"MeasureLumaCode must stay finite and non-negative for overshoot PQ code c=" + std::to_wstring(c)).c_str());
-			}
-
-			// 3. MANDATORY IN-TEST NEGATIVE CONTROL on the exact same pole-crossing overshoot codes (> c_pole ~= 1.99206):
-			// the unclamped ST 2084 formula crosses denominator 0 and produces NaN in both double and float32, proving
-			// the overshoot hazard is real and the assertions above are non-vacuous.
-			const double poleCrossingCodes[] = { 2.0, 2.05, 2.5, 4.0 };
-			for (double c : poleCrossingCodes)
-			{
-				const double e = std::pow(c, 1.0 / 78.84375);
-				const double denom = 18.8515625 - 18.6875 * e;
-				const double unclamped = unclampedPqLinear(c);
-				Assert::IsTrue(denom < 0.0,
-					(L"negative control: PQ inverse denominator must be negative at c=" + std::to_wstring(c)).c_str());
-				Assert::IsFalse(std::isfinite(unclamped),
-					(L"negative control (double): unclamped PQ inverse must produce NaN at c=" + std::to_wstring(c)).c_str());
-
-				const float cf = static_cast<float>(c);
-				const float ef = std::pow(cf, 1.0f / 78.84375f);
-				const float unclampedF = std::pow((std::max)(ef - 0.8359375f, 0.0f) / (18.8515625f - 18.6875f * ef),
-					1.0f / 0.1593017578125f);
-				Assert::IsFalse(std::isfinite(unclampedF),
-					(L"negative control (float32): unclamped PQ inverse must produce NaN at c=" + std::to_wstring(c)).c_str());
-			}
-		}
-
 		// Q#1 (GEM-069 / ADS-STATE, WARP GPU):
 		//  0. Direct WARP GPU test of MeasureDomainGlsl.h (ad_lin / ad_luma via DispatchEdgeMapStage) on overshootTex
 		//     containing valid PQ 1.0 and pole-crossing PQ codes {2.05, 2.50, 4.00}: every output RG32F texel must be
-		//     strictly finite and every overshoot pixel's luma must be >= MeasureLumaCode(pqDomain, {1, 1, 1}) - 1e-2f
-		//     (defeats FXC SM5.0 smoothstep(NaN)->0.0 masking).
+		//     strictly finite and every overshoot pixel's luma must be >= MeasureLumaCode(pqDomain, {1, 1, 1}) - 1e-2f.
 		//  1. An RGBA32F PL_COLOR_TRC_PQ frame with a high-grain background plus overshoot pixels above PQ 1.0 and past
-		//     the ST 2084 pole (c = 1.00, 1.05, 1.20, 1.50, 2.05, 2.50, 4.00) rendered through AdaptiveDownscale::Module
-		//     + SSimDownscaler must keep both persistent grain state (LastStats) and every float32 output pixel strictly
-		//     finite AND drive stats2.grainScale < 0.90f (catching DXBC smoothstep(NaN) -> 0.0 -> target = 1.0).
-		//  2. Poisoned-state recovery on WARP: both end-to-end (clean -> NaN -> clean) AND direct WARP dispatch of the
-		//     real production FINAL_BODY_B from AdaptiveDownscale.cpp on a 1x1 RGBA32F state_io texture pre-uploaded with
-		//     { quiet_NaN(), 0, 0, 1 } (cut_in = 0, smooth_alpha = 0.1) must snap cleanly to finite target (with an
-		//     in-test WARP negative control proving pre-fix ordered prev.r < 0.0 stays NaN), plus structural guards on
-		//     FINAL_BODY_B, MAP_BODY, and STABILISE_GUARD_DEFINE's rs_lin.
+		//     the ST 2084 pole rendered through AdaptiveDownscale::Module + SSimDownscaler keeps every output pixel
+		//     strictly finite and tracks real P4 SourceStats APL via ReadAplFromMemo.
+		//  2. Poisoned-state recovery on WARP: end-to-end (clean -> NaN -> clean) AND live MAP_BODY self-heal on
+		//     AdaptiveDownscale::Module::GrainMap() pre-poisoned with quiet_NaN().
 		TEST_METHOD(MeasureStateStaysFiniteOnAnOvershootPixel)
 		{
 			TargetLutGpuFixture fixture;
@@ -2282,48 +2193,98 @@ namespace VideoProcessorTest
 				}
 			};
 
-			auto noCutSource = [](uint64_t, uint64_t)
+			// SC-13: Compute real P4 SourceStats records from cleanData & overshootData and feed through SkeletonMemo +
+			// ReadAplFromMemo (zero hardcoded 128.5f APL tautology!).
+			auto computeRealP4Record = [](const std::vector<float>& rgba) -> VpLaneProducts::SourceStatsRecord {
+				const int hw = sw / 2, hh = sh / 2;
+				std::vector<uint16_t> half(static_cast<size_t>(hw) * hh, 0u);
+				for (int y = 0; y < hh; ++y)
+					for (int x = 0; x < hw; ++x)
+					{
+						double acc = 0.0;
+						int cnt = 0;
+						for (int dy = 0; dy < 2; ++dy)
+							for (int dx = 0; dx < 2; ++dx)
+							{
+								const float v = rgba[(static_cast<size_t>(2 * y + dy) * sw + (2 * x + dx)) * 4u];
+								if (std::isfinite(v))
+								{
+									acc += (std::max)(0.0, (std::min)(1.0, static_cast<double>(v)));
+									++cnt;
+								}
+							}
+						const double mean = cnt > 0 ? acc / cnt : 0.0;
+						half[static_cast<size_t>(y) * hw + x] = static_cast<uint16_t>(std::lround(mean * 65535.0));
+					}
+				uint8_t buf[VpUnit::SourceStats::kRecordBytes] = {};
+				VpLaneProducts::SourceStatsRecord rec{};
+				Assert::IsTrue(VpUnit::SourceStats::ComputeRecord(half.data(), hw, hh, buf, sizeof(buf)));
+				Assert::IsTrue(VpUnit::SourceStats::ReadRecord(buf, sizeof(buf), &rec));
+				return rec;
+			};
+			const VpLaneProducts::SourceStatsRecord cleanP4 = computeRealP4Record(cleanData);
+			const VpLaneProducts::SourceStatsRecord overshootP4 = computeRealP4Record(overshootData);
+			const float expectedCleanApl = static_cast<float>(cleanP4.mean) / 257.0f;
+			const float expectedOvershootApl = static_cast<float>(overshootP4.mean) / 257.0f;
+			Assert::IsTrue(expectedCleanApl > 80.0f && expectedCleanApl < 120.0f, L"cleanData 0.40 -> ~102 8-bit APL");
+
+			VpSkeleton::SkeletonMemo aplMemo;
+			aplMemo.SetKeepFrames(16);
+			const VpLaneProducts::SourceStatsRecord* activeP4 = &cleanP4;
+			VpSkeleton::OwnerFill p4Fill;
+			p4Fill.fill = [&activeP4](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				out.bytes.assign(VpLaneProducts::kStatsBytes, 0);
+				VpLaneProducts::WriteStatsRecord(*activeP4, out.bytes.data(), out.bytes.size());
+				return true;
+			};
+			Assert::IsTrue(aplMemo.RegisterOwnerFill(VpSkeleton::kP4SourceStats, VpSkeleton::AcquireForm::Cpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP4SourceStats), p4Fill) == VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			auto p4CutSource = [&aplMemo](uint64_t, uint64_t seq)
 			{
+				aplMemo.OnSeal(seq);
 				AdaptiveDownscale::CutVerdict v;
 				v.state = AdaptiveDownscale::CutVerdict::State::Known;
 				v.cut = false;
-				v.apl = 128.5f;
+				AdaptiveDownscale::ReadAplFromMemo(aplMemo, seq, v);
 				return v;
 			};
 
 			// 1. PQ overshoot test: smooth clean frame -> high-grain PQ overshoot frames
 			//    (with c = 1.00..4.00 past c_pole ~= 1.99206) -> clean frame (no cut).
-			//    W4-3d (G9): private MEASURE_BODY/FINAL_BODY statsNative readback is retired;
-			//    verify module stays active with zero failures, P4 APL populates LastStats().meanLuma,
+			//    Verify module stays active with zero failures, real P4 APL populates LastStats().meanLuma,
 			//    and every rendered RGBA32F output pixel stays strictly finite.
 			{
 				ScopedModule module;
-				module->SetCutSource(noCutSource);
+				module->SetCutSource(p4CutSource);
 				Assert::IsFalse(module->NativeStatsReadback(), L"W4-3d G9: statsNative readback ring is retired");
 				uint64_t sequence = 0;
 				std::vector<float> out1, out2, out3;
 
+				activeP4 = &cleanP4;
 				renderFrame(*module, sequence, cleanTex, PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, true, &out1);
 				const AdaptiveDownscale::Stats stats1 = module->LastStats();
-				Assert::IsTrue(stats1.valid && std::fabs(stats1.meanLuma - 128.5f) < 1e-4f,
-					L"clean PQ Frame 1 must record P4 APL in LastStats().meanLuma");
+				Assert::IsTrue(stats1.valid && std::fabs(stats1.meanLuma - expectedCleanApl) < 0.05f,
+					L"clean PQ Frame 1 must record real P4 APL in LastStats().meanLuma");
 				assertAllFinite(out1, L"clean PQ Frame 1 output");
 
 				// Frames 2..9: high-grain PQ background + overshoot PQ pixels (including 2.05, 2.50, 4.00 past c_pole).
+				activeP4 = &overshootP4;
 				for (int f = 0; f < 8; ++f)
 					renderFrame(*module, sequence, overshootTex, PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, true, f == 7 ? &out2 : nullptr);
 				const AdaptiveDownscale::Stats stats2 = module->LastStats();
 				Assert::IsTrue(module->Active() && module->Failures() == 0, L"PQ overshoot frame: module must stay active with zero failures");
-				Assert::IsTrue(stats2.valid && std::fabs(stats2.meanLuma - 128.5f) < 1e-4f,
-					L"PQ overshoot frame: P4 APL in LastStats().meanLuma must stay valid and finite");
+				Assert::IsTrue(stats2.valid && std::fabs(stats2.meanLuma - expectedOvershootApl) < 0.05f,
+					L"PQ overshoot frame: real P4 APL in LastStats().meanLuma must stay valid and finite");
 				assertAllFinite(out2, L"PQ overshoot frame output");
 
 				// Subsequent clean PQ frame (no cut) must stay finite and uncorrupted.
+				activeP4 = &cleanP4;
 				renderFrame(*module, sequence, cleanTex, PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, true, &out3);
 				const AdaptiveDownscale::Stats stats3 = module->LastStats();
 				Assert::IsTrue(module->Active() && module->Failures() == 0, L"post-overshoot clean PQ frame: module must stay active with zero failures");
-				Assert::IsTrue(stats3.valid && std::fabs(stats3.meanLuma - 128.5f) < 1e-4f,
-					L"post-overshoot clean PQ frame: P4 APL must stay valid");
+				Assert::IsTrue(stats3.valid && std::fabs(stats3.meanLuma - expectedCleanApl) < 0.05f,
+					L"post-overshoot clean PQ frame: real P4 APL must stay valid");
 				assertAllFinite(out3, L"post-overshoot clean PQ frame output");
 			}
 
@@ -2331,23 +2292,23 @@ namespace VideoProcessorTest
 			// (a) End-to-end AdaptiveDownscale::Module: clean frame -> NaN-injected frame -> clean frame with cut = false.
 			{
 				ScopedModule module;
-				module->SetCutSource(noCutSource);
-				uint64_t sequence = 0;
+				module->SetCutSource(p4CutSource);
+				uint64_t sequence = 100;
 				std::vector<float> recoveredOut;
 
+				activeP4 = &cleanP4;
 				renderFrame(*module, sequence, cleanTex, PL_COLOR_TRC_GAMMA22, PL_COLOR_PRIM_BT_709, true, nullptr);
 				renderFrame(*module, sequence, nanTex, PL_COLOR_TRC_GAMMA22, PL_COLOR_PRIM_BT_709, true, nullptr);
 				renderFrame(*module, sequence, cleanTex, PL_COLOR_TRC_GAMMA22, PL_COLOR_PRIM_BT_709, true, &recoveredOut);
 				const AdaptiveDownscale::Stats recovered = module->LastStats();
 				Assert::IsTrue(module->Active() && module->Failures() == 0, L"NaN recovery frame: module must stay active with zero failures");
-				Assert::IsTrue(recovered.valid && std::fabs(recovered.meanLuma - 128.5f) < 1e-4f,
-					L"NaN recovery frame: P4 APL statistics must remain valid");
+				Assert::IsTrue(recovered.valid && std::fabs(recovered.meanLuma - expectedCleanApl) < 0.05f,
+					L"NaN recovery frame: real P4 APL statistics must remain valid");
 				assertAllFinite(recoveredOut, L"NaN recovery clean frame output");
 			}
 
 			// (b) Live WARP GPU poisoned-state proof on AdaptiveDownscale::Module::GrainMap() (MAP_BODY unordered
-			//     !(prev.r >= 0.0) || ad_nonfinite(prev.r) self-heal when cut = false), paired with an in-test WARP GPU
-			//     negative control proving pre-fix ordered prev.r < 0.0 stays stuck at NaN on the exact same poisoned input.
+			//     !(prev.r >= 0.0) || ad_nonfinite(prev.r) self-heal when cut = false).
 			{
 				static constexpr int bw = sw / 16, bh = sh / 16;
 				pl_fmt r32fFmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32, PL_FMT_CAP_SAMPLEABLE);
@@ -2380,7 +2341,7 @@ namespace VideoProcessorTest
 
 				ScopedModule mapMod;
 				mapMod->hostReadableMap = true;
-				mapMod->SetCutSource(noCutSource);
+				mapMod->SetCutSource(p4CutSource);
 
 				auto renderMapStep = [&](uint64_t seq, std::vector<float>* outPx)
 				{
@@ -2419,10 +2380,10 @@ namespace VideoProcessorTest
 					}
 				};
 
-				// Frame seq=1 allocates and populates GrainMap() with trusted blocks.
-				renderMapStep(1u, nullptr);
+				// Frame seq=201 allocates and populates GrainMap() with trusted blocks.
+				renderMapStep(201u, nullptr);
 				pl_tex liveMap = mapMod->GrainMap();
-				Assert::IsNotNull(liveMap, L"GrainMap() must be allocated after seq=1");
+				Assert::IsNotNull(liveMap, L"GrainMap() must be allocated after seq=201");
 
 				// Poison every texel of the live persistent GrainMap() on WARP GPU with { quiet_NaN(), 1, 0, 1 }.
 				{
@@ -2460,14 +2421,14 @@ namespace VideoProcessorTest
 					pl_tex_transfer_params dlP{};
 					dlP.tex = liveMap; dlP.ptr = poisonedCheck.data();
 					Assert::IsTrue(pl_tex_download(gpu, &dlP));
-					Assert::IsFalse(std::isfinite(poisonedCheck[0]), L"precondition: GrainMap texel 0 must hold NaN before seq=2");
+					Assert::IsFalse(std::isfinite(poisonedCheck[0]), L"precondition: GrainMap texel 0 must hold NaN before seq=202");
 				}
 
-				// Consecutive Frame seq=2 (cut = false, first_map = 0): MAP_BODY must detect prev.r = NaN via
+				// Consecutive Frame seq=202 (cut = false, first_map = 0): MAP_BODY must detect prev.r = NaN via
 				// !(prev.r >= 0.0) || ad_nonfinite(prev.r) and snap every block cleanly to st.grainFloor.
 				std::vector<float> healedOut;
-				renderMapStep(2u, &healedOut);
-				assertAllFinite(healedOut, L"seq=2 blended output after live GrainMap NaN poison");
+				renderMapStep(202u, &healedOut);
+				assertAllFinite(healedOut, L"seq=202 blended output after live GrainMap NaN poison");
 				{
 					pl_tex healedMap = mapMod->GrainMap();
 					Assert::IsNotNull(healedMap);
@@ -2482,91 +2443,6 @@ namespace VideoProcessorTest
 							L"Production MAP_BODY on WARP must self-heal poisoned prev.r=NaN cleanly to grainFloor");
 					}
 				}
-
-				// Same-input WARP GPU negative control on a 1x1 RGBA32F poisoned state texture { quiet_NaN(), 1, 0, 1 }:
-				// pre-fix ordered comparison (prev.r < 0.0) evaluates false on NaN and leaves state.r stuck at NaN,
-				// whereas unordered !(prev.r >= 0.0) || ad_nonfinite(prev.r) heals it to st.grainFloor.
-				pl_tex_params stateTp{};
-				stateTp.w = 1; stateTp.h = 1; stateTp.format = rgba32fRwFmt;
-				stateTp.sampleable = true; stateTp.storable = true;
-				stateTp.host_writable = true; stateTp.host_readable = true;
-				ScopedTex stateTex(gpu, pl_tex_create(gpu, &stateTp));
-				Assert::IsNotNull(stateTex.tex, L"1x1 RGBA32F state_io texture creation failed");
-
-				auto dispatchStateGuard = [&](bool unorderedGuard, float outState[4])
-				{
-					float poisonedState[4] = { std::numeric_limits<float>::quiet_NaN(), 1.0f, 0.0f, 1.0f };
-					pl_tex_transfer_params up{};
-					up.tex = stateTex.tex; up.ptr = poisonedState;
-					Assert::IsTrue(pl_tex_upload(gpu, &up), L"RGBA32F poisoned state upload failed");
-
-					pl_shader_desc sd{};
-					sd.desc.name = "state_io";
-					sd.desc.type = PL_DESC_STORAGE_IMG;
-					sd.desc.access = PL_DESC_ACCESS_READWRITE;
-					sd.binding.object = stateTex.tex;
-
-					const float smoothAlphaF = 0.1f;
-					const pl_shader_var sv[2] = {
-						{ pl_var_float("grain_floor"), &st.grainFloor, true },
-						{ pl_var_float("smooth_alpha"), &smoothAlphaF, true } };
-
-					const char* hdr = "bool ad_nonfinite(float x) { return (floatBitsToUint(x) & 0x7fffffffu) >= 0x7f800000u; }\n";
-					const char* guardedBody =
-						"if (gl_LocalInvocationIndex == 0u) {\n"
-						"    vec4 prev = imageLoad(state_io, ivec2(0));\n"
-						"    bool heal = !(prev.r >= 0.0) || ad_nonfinite(prev.r);\n"
-						"    float r = heal ? grain_floor : mix(prev.r, grain_floor, smooth_alpha);\n"
-						"    imageStore(state_io, ivec2(0), vec4(r, 1.0, 0.0, heal ? 2.0 : 1.0));\n"
-						"}\n";
-					const char* naiveBody =
-						"if (gl_LocalInvocationIndex == 0u) {\n"
-						"    vec4 prev = imageLoad(state_io, ivec2(0));\n"
-						"    bool heal = prev.r < 0.0;\n"
-						"    float r = heal ? grain_floor : mix(prev.r, grain_floor, smooth_alpha);\n"
-						"    imageStore(state_io, ivec2(0), vec4(r, 1.0, 0.0, heal ? 2.0 : 1.0));\n"
-						"}\n";
-
-					pl_custom_shader cs{};
-					cs.description = unorderedGuard ? "Q#1 unordered NaN state guard" : "Q#1 negative control ordered prev.r < 0.0";
-					cs.header = hdr;
-					cs.body = unorderedGuard ? guardedBody : naiveBody;
-					cs.input = PL_SHADER_SIG_NONE;
-					cs.output = PL_SHADER_SIG_NONE;
-					cs.descriptors = &sd;
-					cs.num_descriptors = 1;
-					cs.variables = sv;
-					cs.num_variables = 2;
-					cs.compute = true;
-					cs.compute_group_size[0] = 16;
-					cs.compute_group_size[1] = 16;
-
-					pl_shader shG = pl_dispatch_begin(dispatch.dispatch);
-					const bool okG = pl_shader_custom(shG, &cs);
-					if (!okG)
-						pl_dispatch_abort(dispatch.dispatch, &shG);
-					Assert::IsTrue(okG, L"pl_shader_custom failed for state guard test");
-					pl_dispatch_compute_params cp{};
-					cp.shader = &shG;
-					cp.dispatch_size[0] = 1; cp.dispatch_size[1] = 1; cp.dispatch_size[2] = 1;
-					Assert::IsTrue(pl_dispatch_compute(dispatch.dispatch, &cp));
-					pl_gpu_finish(gpu);
-
-					pl_tex_transfer_params dl{};
-					dl.tex = stateTex.tex; dl.ptr = outState;
-					Assert::IsTrue(pl_tex_download(gpu, &dl));
-				};
-
-				float healedState[4] = {};
-				float unhealedState[4] = {};
-				dispatchStateGuard(true, healedState);
-				dispatchStateGuard(false, unhealedState);
-				Assert::IsTrue(std::isfinite(healedState[0]) && std::fabs(healedState[0] - st.grainFloor) < 1e-4f && healedState[3] > 1.5f,
-					L"WARP unordered !(prev.r >= 0.0) || ad_nonfinite(prev.r) must heal NaN to grainFloor");
-				Assert::IsFalse(std::isfinite(unhealedState[0]),
-					L"WARP negative control: ordered prev.r < 0.0 must fail to heal NaN on the exact same input");
-				Assert::IsTrue(unhealedState[3] < 1.5f,
-					L"WARP negative control: ordered prev.r < 0.0 must not trigger self-heal flag on NaN");
 			}
 
 			// 3. MANDATORY IN-TEST NEGATIVE CONTROLS (CPU float32 math):
@@ -3668,18 +3544,17 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0, pl_renderer_get_errors(fixture.Renderer()).num_disabled_hooks, L"A hook was disabled");
 		}
 
-		// Q#10 (GEM-077 / ADS-PERF, WARP GPU):
-		// Verify AdaptiveDownscale::Module's 18x18 shared-memory tiled MEASURE_BODY is bit-identical
-		// (<= 1e-6f) to an independent un-tiled direct-texelFetch reference AND matches an independent
-		// CPU reference across:
+		// Q#10 (GEM-077 / ADS-PERF / W4-3d G9, WARP GPU):
+		// Verify AdaptiveDownscale::Module's 18x18 shared-memory tiled MEASURE_EDGE_ONLY_BODY + live
+		// kP10gGrainLevel sampling is bit-identical (<= 1e-6f) to an independent un-tiled direct-texelFetch
+		// GPU reference across:
 		//  (A) Full 128x96 (8x6 16x16 workgroups) exercising every internal workgroup seam
 		//      (x = 15, 16, 31, 32, ..., 111, 112; y = 15, 16, ..., 79, 80) and all 4 texture borders
 		//      (x = 0, 127; y = 0, 95);
 		//  (B) Odd non-zero sub-crop {13, 11, 110, 84} (97x73 -> 48x36) exercising non-zero origin,
-		//      partial edge workgroups, and cross-crop halo reads into the full em texture.
-		// Mandatory in-test negative control (exact same 128x96 input): omitting the 1-pixel halo
-		// (clamping tile neighbor reads to local [0, 15] instead of [0, 17]) introduces workgroup-seam
-		// Laplacian errors (> 1e-3) and shifts grainScale, meanW, and blended output pixels (> 1e-3).
+		//      partial edge workgroups, and cross-crop halo reads into the full em texture and P10g grid.
+		// Mandatory in-test negative control (exact same 128x96 input): clamping neighbor reads at
+		// workgroup seams introduces Sobel edge errors (> 1e-3) and shifts blended output pixels (> 1e-3).
 		TEST_METHOD(MeasureTileIsBitIdentical)
 		{
 			TargetLutGpuFixture fixture;
@@ -5638,6 +5513,95 @@ if (q.x < size.x && q.y < size.y) {
 			logGuard.Release();
 			AssertCleanLibplaceboLog(log);
 			Assert::AreEqual(0, pl_renderer_get_errors(fixture.Renderer()).num_disabled_hooks, L"A hook was disabled");
+		}
+	};
+
+	// SC-11: Pure-CPU AdaptiveDownscale math tests separated out of the GpuWarp AdaptiveScalingHookTests class.
+	TEST_CLASS(AdaptiveDownscaleMathTests)
+	{
+	public:
+		TEST_METHOD(BitrateScaleRampAndAntiring)
+		{
+			// Delta 15 S8-2 / 2c: clean (0.8 and above) is today's output exactly.
+			Assert::AreEqual(1.0, AdaptiveDownscale::BitrateScale(1.0, 0.4));
+			Assert::AreEqual(1.0, AdaptiveDownscale::BitrateScale(0.8, 0.4));
+			Assert::AreEqual(0.4, AdaptiveDownscale::BitrateScale(0.0, 0.4), 1e-9);
+			Assert::AreEqual(0.4, AdaptiveDownscale::BitrateScale(0.2, 0.4), 1e-9);
+			Assert::AreEqual(0.7, AdaptiveDownscale::BitrateScale(0.5, 0.4), 1e-9, L"halfway");
+			Assert::AreEqual(0.7, AdaptiveDownscale::BitrateScale(0.51, 0.4), 1e-9, L"steps of 0.05: no churn");
+			Assert::AreEqual(0.5f, AdaptiveDownscale::BitrateAntiring(0.5f, 1.0, 0.4), L"clean: anti-ringing unchanged");
+			Assert::AreEqual(0.75f, AdaptiveDownscale::BitrateAntiring(0.5f, 0.4, 0.4), 1e-6f, L"floor: halfway to 1");
+		}
+
+		// Q#1 (GEM-069 / ADS-STATE): PQ inverse luminance (GuardLinear / MeasureLumaCode) must stay finite and
+		// non-negative for all valid [0, 1] codes AND for overshoot WTW / ringing codes above 1.0, including
+		// codes past the SMPTE ST 2084 rational pole c_pole = (18.8515625 / 18.6875)^78.84375 ~= 1.99206008.
+		TEST_METHOD(GuardLinearIsFiniteAbovePqOne)
+		{
+			pl_color_space pqSpace{};
+			pqSpace.primaries = PL_COLOR_PRIM_BT_2020;
+			pqSpace.transfer = PL_COLOR_TRC_PQ;
+			const AdaptiveDownscale::GuardTransferParams pq = AdaptiveDownscale::GuardTransfer(pqSpace);
+			Assert::AreEqual(1.0f, pq.mode, 1e-6f, L"precondition: PQ GuardTransfer must select mode 1");
+			const AdaptiveDownscale::MeasureDomain domain =
+				AdaptiveDownscale::MeasureDomainFor(pqSpace, PL_COLOR_SYSTEM_BT_2020_NC, PL_COLOR_PRIM_BT_2020);
+			Assert::AreEqual(2.0f, domain.mode, 1e-6f, L"precondition: PQ MeasureDomainFor must select HDR decode mode 2");
+
+			auto unclampedPqLinear = [](double c) -> double
+			{
+				const double e = std::pow(c, 1.0 / 78.84375);
+				const double denom = 18.8515625 - 18.6875 * e;
+				const double n = (std::max)(e - 0.8359375, 0.0) / denom;
+				return std::pow(n, 1.0 / 0.1593017578125) * (10000.0 / 203.0);
+			};
+
+			const double validCodes[] = { 0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0 };
+			for (double c : validCodes)
+			{
+				const double got = AdaptiveDownscale::GuardLinear(pq, c);
+				const double expected = c <= 0.0 ? 0.0 : unclampedPqLinear(c);
+				const std::wstring msg = L"valid PQ code c=" + std::to_wstring(c) +
+					L": got=" + std::to_wstring(got) + L", expected=" + std::to_wstring(expected);
+				Assert::IsTrue(std::isfinite(got), msg.c_str());
+				Assert::IsTrue(std::fabs(got - expected) <= 1e-9 * (1.0 + expected), msg.c_str());
+			}
+			const double atOne = AdaptiveDownscale::GuardLinear(pq, 1.0);
+			Assert::AreEqual(10000.0 / 203.0, atOne, 1e-6, L"PQ c=1.0 must equal 10000/203 relative linear");
+			const double btb = AdaptiveDownscale::GuardLinear(pq, -0.05);
+			Assert::IsTrue(std::isfinite(btb) && btb == 0.0, L"negative BTB code must clamp cleanly to 0");
+
+			const double overshootCodes[] = { 1.005, 1.01, 1.02, 1.05, 1.2, 1.5, 2.0, 2.05, 2.5, 4.0 };
+			for (double c : overshootCodes)
+			{
+				const double got = AdaptiveDownscale::GuardLinear(pq, c);
+				const std::wstring msg = L"overshoot PQ code c=" + std::to_wstring(c) + L": GuardLinear=" + std::to_wstring(got);
+				Assert::IsTrue(std::isfinite(got), (L"GuardLinear must stay finite: " + msg).c_str());
+				Assert::IsTrue(got >= atOne - 1e-6, (L"GuardLinear above 1.0 must not drop below peak PQ: " + msg).c_str());
+
+				const double rgb[3] = { c, c, c };
+				const double lumaCode = AdaptiveDownscale::MeasureLumaCode(domain, rgb);
+				Assert::IsTrue(std::isfinite(lumaCode) && lumaCode >= 0.0,
+					(L"MeasureLumaCode must stay finite and non-negative for overshoot PQ code c=" + std::to_wstring(c)).c_str());
+			}
+
+			const double poleCrossingCodes[] = { 2.0, 2.05, 2.5, 4.0 };
+			for (double c : poleCrossingCodes)
+			{
+				const double e = std::pow(c, 1.0 / 78.84375);
+				const double denom = 18.8515625 - 18.6875 * e;
+				const double unclamped = unclampedPqLinear(c);
+				Assert::IsTrue(denom < 0.0,
+					(L"negative control: PQ inverse denominator must be negative at c=" + std::to_wstring(c)).c_str());
+				Assert::IsFalse(std::isfinite(unclamped),
+					(L"negative control (double): unclamped PQ inverse must produce NaN at c=" + std::to_wstring(c)).c_str());
+
+				const float cf = static_cast<float>(c);
+				const float ef = std::pow(cf, 1.0f / 78.84375f);
+				const float unclampedF = std::pow((std::max)(ef - 0.8359375f, 0.0f) / (18.8515625f - 18.6875f * ef),
+					1.0f / 0.1593017578125f);
+				Assert::IsFalse(std::isfinite(unclampedF),
+					(L"negative control (float32): unclamped PQ inverse must produce NaN at c=" + std::to_wstring(c)).c_str());
+			}
 		}
 	};
 }

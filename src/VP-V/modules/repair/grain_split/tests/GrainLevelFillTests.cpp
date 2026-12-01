@@ -505,9 +505,6 @@ namespace VideoProcessorTest
 		// active registration and report visibly on FallbackLines()/OnStatus(Fallbacks) if ReplaceOwnerFill fails
 		// (Rule 4), and re-baseline cleanly to a smaller resolution after all hosts detach (Forget) while treating
 		// a same-resolution return as a no-op.
-		BEGIN_TEST_METHOD_ATTRIBUTE(SplitOwnerReserveGrowsAtomicallyFrom720pTo4KAndRebaselinesAfterDetach)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(SplitOwnerReserveGrowsAtomicallyFrom720pTo4KAndRebaselinesAfterDetach)
 		{
 			using namespace VpSkeleton;
@@ -792,11 +789,8 @@ namespace VideoProcessorTest
 			}
 		}
 
-		// Category Cpu: the name says GPU, the body is hardware-free (a refusing fake device, no pl_gpu).
-		BEGIN_TEST_METHOD_ATTRIBUTE(FillDeclinesVisiblyWithoutAGpuContext)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(FillDeclinesVisiblyWithoutAGpuContext)
+		// Hardware-free refusal check (a refusing fake device, no pl_gpu; renamed per RP-12 / B3).
+		TEST_METHOD(FillDeclinesVisiblyWithoutADeviceContext)
 		{
 			using namespace VpSkeleton;
 			namespace L = GrainSplit::LevelGpu;
@@ -1346,9 +1340,6 @@ namespace VideoProcessorTest
 		// W23-B3 M2#5 (15b A1): CPU unit contract for kP10cGrainSplitChroma variant key/reserve encoding,
 		// GrainSplitOwnerModule dual P10 + P10c registration/atomic ReplaceOwnerFill resize/detach/refusal,
 		// and benign handoff with GrainLevelModule (SplitOwnerServedElsewhere() == true, zero false alarms).
-		BEGIN_TEST_METHOD_ATTRIBUTE(P10cChromaVariantOwnerContractAndModuleRegistration)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(P10cChromaVariantOwnerContractAndModuleRegistration)
 		{
 			using namespace VpSkeleton;

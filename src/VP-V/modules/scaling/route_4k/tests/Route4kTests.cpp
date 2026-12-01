@@ -18,6 +18,7 @@
 #include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
 #include <VP-V/modules/scaling/route_4k/Route4k.h>
 #include <VP-V/modules/scaling/shared/HybridBlend.h>
+#include <VP-V/modules/scaling/shared/MeasureDomain.h>
 #include <VP-V/modules/scaling/shared/ScalerPass.h>
 #include <VP-V/segments/EntranceSegment.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
@@ -160,10 +161,7 @@ namespace Route4kTestsNs
 				L"S3-B2: graduated Status::Built scaling.route_4k slot must be wired in EntranceSegment (not a no-op Placeholder)");
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(OffSlotOffOriginalByteIdenticalAndZeroGpuCost)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(OffSlotOffOriginalByteIdenticalAndZeroGpuCost)
+		TEST_METHOD(OffSlotOffOriginalByteIdenticalAndZeroDeviceCost)
 		{
 			Route4k::Config cfg;
 			cfg.mode = Route4k::Mode::Off;
@@ -1295,6 +1293,421 @@ namespace Route4kTestsNs
 				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, safeOnlyCfg, outSafe, 1));
 				Assert::IsFalse(mod.Fallback().engaged, L"wBase=0.0f safeOnly must release static-weight Fallback()");
 			}
+		}
+
+		// SC-18 (WARP GPU): 1-plane packed BT.709 YCbCr (AYUV/Y410) must blend ALL channels (rgbLumaOnly == 0),
+		// whereas identical texels tagged PL_COLOR_SYSTEM_RGB blend luma-only (rgbLumaOnly == 1, preserving sharp chroma).
+		BEGIN_TEST_METHOD_ATTRIBUTE(OnePlanePackedBt709YCbCrBlendsAllChannelsNotRgbLumaOnly)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OnePlanePackedBt709YCbCrBlendsAllChannelsNotRgbLumaOnly)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create WARP libplacebo device");
+			pl_gpu gpu = dev.gpu;
+
+			const int sw = 64, sh = 64, dw = 128, dh = 128;
+			pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
+			Assert::IsNotNull(rgba32f);
+
+			// Uniform luma-like channel 0 (0.50), sharp alternating step on channels 1 & 2 (0.20 vs 0.80) so
+			// sharp (lanczos3) and safe (hermite) diverge strongly on channels 1 & 2 while channel 0 is constant.
+			std::vector<float> px(static_cast<size_t>(sw) * sh * 4u, 1.0f);
+			for (int y = 0; y < sh; ++y)
+				for (int x = 0; x < sw; ++x)
+				{
+					const size_t idx = (static_cast<size_t>(y) * sw + x) * 4u;
+					const float step = (((x / 3) + (y / 3)) & 1) != 0 ? 0.80f : 0.20f;
+					px[idx + 0] = 0.50f;
+					px[idx + 1] = step;
+					px[idx + 2] = 1.0f - step;
+					px[idx + 3] = 1.0f;
+				}
+			pl_tex_params tp{};
+			tp.w = sw; tp.h = sh; tp.format = rgba32f; tp.sampleable = true; tp.initial_data = px.data();
+			TexGuard srcTex(gpu, pl_tex_create(gpu, &tp));
+			Assert::IsNotNull(srcTex.tex);
+
+			Route4k::Config cfg;
+			cfg.mode = Route4k::Mode::Always4k;
+			cfg.wBase = 0.5f;
+			Assert::IsTrue(Route4k::ParseKernel("lanczos3", cfg.sharpFilter));
+			Assert::IsTrue(Route4k::ParseKernel("hermite", cfg.safeFilter));
+			cfg.sharpAntiring = 0.0f;
+			cfg.safeAntiring = 0.0f;
+			cfg.preferFloat32 = true;
+			const Route4k::PlanResult plan = Route4k::Plan(sw, sh, dw, dh, dw, dh, true, true, false, cfg);
+
+			auto runSys = [&](enum pl_color_system sys) {
+				pl_frame src{};
+				src.num_planes = 1;
+				src.planes[0].texture = srcTex.tex;
+				src.planes[0].components = 4;
+				src.planes[0].component_mapping[0] = 0;
+				src.planes[0].component_mapping[1] = 1;
+				src.planes[0].component_mapping[2] = 2;
+				src.planes[0].component_mapping[3] = 3;
+				src.repr.sys = sys;
+				src.repr.levels = PL_COLOR_LEVELS_FULL;
+				src.color.primaries = PL_COLOR_PRIM_BT_709;
+				src.color.transfer = PL_COLOR_TRC_BT_1886;
+				src.crop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+
+				Route4k::Module mod;
+				Route4kGuard guard(gpu, mod);
+				pl_frame out{};
+				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, cfg, out, 0),
+					Wide("Route4k::Apply packed 1-plane failed: " + mod.LastError()).c_str());
+				std::vector<float> dl;
+				Assert::IsTrue(DownloadFloatComponents(gpu, out.planes[0].texture, 4, dl));
+				return dl;
+			};
+
+			const std::vector<float> ycbcrOut = runSys(PL_COLOR_SYSTEM_BT_709);
+			const std::vector<float> rgbOut = runSys(PL_COLOR_SYSTEM_RGB);
+
+			// Reference sharp and safe 4-channel outputs.
+			ScalerPass::Module sharpRef, safeRef;
+			ScalerGuard sg1(gpu, sharpRef), sg2(gpu, safeRef);
+			const ScalerPass::Source spSrc = { srcTex.tex, 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+			ScalerPass::Settings st;
+			st.filter = cfg.sharpFilter; st.axis = ScalerPass::Axis::Both; st.plane = ScalerPass::Plane::Luma;
+			st.precision = ScalerPass::Precision::F32; st.order = ScalerPass::Order::AcrossFirst; st.antiring = 0.0f;
+			pl_tex sharpTex = nullptr, safeTex = nullptr;
+			Assert::IsTrue(sharpRef.Apply(gpu, dev.dispatch, spSrc, dw, dh, st, sharpTex, 0));
+			st.filter = cfg.safeFilter;
+			Assert::IsTrue(safeRef.Apply(gpu, dev.dispatch, spSrc, dw, dh, st, safeTex, 0));
+			std::vector<float> sharpPx, safePx;
+			Assert::IsTrue(DownloadFloatComponents(gpu, sharpTex, 4, sharpPx));
+			Assert::IsTrue(DownloadFloatComponents(gpu, safeTex, 4, safePx));
+
+			float maxYcbcrErr = 0.0f, maxRgbVsYcbcr = 0.0f;
+			for (size_t i = 0; i < ycbcrOut.size(); i += 4u)
+			{
+				for (int c = 0; c < 3; ++c)
+				{
+					const float wantAll = HybridBlend::BlendLuma(sharpPx[i + c], safePx[i + c], cfg.wBase);
+					maxYcbcrErr = (std::max)(maxYcbcrErr, std::fabs(ycbcrOut[i + c] - wantAll));
+					maxRgbVsYcbcr = (std::max)(maxRgbVsYcbcr, std::fabs(rgbOut[i + c] - ycbcrOut[i + c]));
+				}
+			}
+			Assert::IsTrue(maxYcbcrErr <= 1e-4f,
+				(L"SC-18: 1-plane packed BT.709 YCbCr must blend all channels identically to BlendLuma, maxErr=" +
+					std::to_wstring(maxYcbcrErr)).c_str());
+			Assert::IsTrue(maxRgbVsYcbcr > 0.01f,
+				(L"SC-18 negative control: PL_COLOR_SYSTEM_RGB on identical texels must run luma-only and diverge from packed YCbCr, maxDiff=" +
+					std::to_wstring(maxRgbVsYcbcr)).c_str());
+		}
+
+		// SC-18 (WARP GPU): SameKernel with equal antiring collapses to single sharp pass and matches
+		// 2-pass blended output bit-for-bit, while unequal antiring negative control keeps 2-pass blend.
+		BEGIN_TEST_METHOD_ATTRIBUTE(SameKernelWithEqualAntiringCollapsesToSinglePass)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SameKernelWithEqualAntiringCollapsesToSinglePass)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create WARP libplacebo device");
+			pl_gpu gpu = dev.gpu;
+
+			const int sw = 64, sh = 64, dw = 128, dh = 128;
+			pl_fmt r32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
+			Assert::IsNotNull(r32f);
+			std::vector<float> yIn(static_cast<size_t>(sw) * sh, 0.0f);
+			for (int y = 0; y < sh; ++y)
+				for (int x = 0; x < sw; ++x)
+					yIn[static_cast<size_t>(y) * sw + x] = (x >= sw / 2) ? 0.85f : 0.15f;
+			pl_tex_params tp{};
+			tp.w = sw; tp.h = sh; tp.format = r32f; tp.sampleable = true; tp.initial_data = yIn.data();
+			TexGuard yTex(gpu, pl_tex_create(gpu, &tp));
+			Assert::IsNotNull(yTex.tex);
+
+			pl_frame src{};
+			src.num_planes = 1;
+			src.planes[0].texture = yTex.tex;
+			src.planes[0].components = 1;
+			src.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			src.crop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+
+			Route4k::Config sameCfg;
+			sameCfg.mode = Route4k::Mode::Always4k;
+			sameCfg.wBase = 0.5f;
+			Assert::IsTrue(Route4k::ParseKernel("lanczos3", sameCfg.sharpFilter));
+			Assert::IsTrue(Route4k::ParseKernel("lanczos3", sameCfg.safeFilter));
+			sameCfg.sharpAntiring = 0.5f;
+			sameCfg.safeAntiring = 0.5f;
+			sameCfg.preferFloat32 = true;
+			const Route4k::PlanResult plan = Route4k::Plan(sw, sh, dw, dh, dw, dh, true, true, false, sameCfg);
+
+			Route4k::Module mod;
+			Route4kGuard guard(gpu, mod);
+			pl_frame outSame{};
+			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, sameCfg, outSame, 0));
+			Assert::IsFalse(mod.Fallback().engaged, L"SameKernel collapse must not engage static-weight Fallback()");
+
+			// Independent single-pass ScalerPass reference must match bit-for-bit!
+			ScalerPass::Module ref;
+			ScalerGuard rg(gpu, ref);
+			ScalerPass::Settings st;
+			st.filter = sameCfg.sharpFilter; st.axis = ScalerPass::Axis::Both; st.plane = ScalerPass::Plane::Luma;
+			st.precision = ScalerPass::Precision::F32; st.order = ScalerPass::Order::AcrossFirst; st.antiring = 0.5f;
+			pl_tex refTex = nullptr;
+			const ScalerPass::Source spSrc = { yTex.tex, 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+			Assert::IsTrue(ref.Apply(gpu, dev.dispatch, spSrc, dw, dh, st, refTex, 0));
+			std::vector<float> gotSame, gotRef;
+			Assert::IsTrue(DownloadFloats(gpu, outSame.planes[0].texture, gotSame));
+			Assert::IsTrue(DownloadFloats(gpu, refTex, gotRef));
+			float maxDiff = 0.0f;
+			for (size_t i = 0; i < gotSame.size(); ++i)
+				maxDiff = (std::max)(maxDiff, std::fabs(gotSame[i] - gotRef[i]));
+			Assert::AreEqual(0.0f, maxDiff, 1e-6f, L"SC-18: SameKernel single-pass must match ScalerPass bit-for-bit");
+
+			// Negative control: unequal antiring (0.0 vs 0.8) MUST NOT collapse (engages 2-pass blend & diverges!).
+			Route4k::Config diffAr = sameCfg;
+			diffAr.sharpAntiring = 0.0f;
+			diffAr.safeAntiring = 0.8f;
+			pl_frame outDiffAr{};
+			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, diffAr, outDiffAr, 1));
+			Assert::IsTrue(mod.Fallback().engaged, L"SC-18 negative control: unequal antiring must run 2-pass blend");
+			std::vector<float> gotDiffAr;
+			Assert::IsTrue(DownloadFloats(gpu, outDiffAr.planes[0].texture, gotDiffAr));
+			float maxArDelta = 0.0f;
+			for (size_t i = 0; i < gotSame.size(); ++i)
+				maxArDelta = (std::max)(maxArDelta, std::fabs(gotDiffAr[i] - gotSame[i]));
+			Assert::IsTrue(maxArDelta > 1e-3f, L"SC-18 negative control: unequal antiring blend must diverge from ar=0.5 single pass");
+		}
+
+		// C2-H2 / C2-M4 (WARP GPU): W6 entrance-ahead alternating sequence (A=10 -> ahead B=11 -> repeat A=10
+		// -> A=11 -> ahead B=12 -> repeat A=11) must preserve per-sequence motion history without resetting,
+		// reuse cached slot on repeat, honour cut=true reset negative control, and forward refinedBlockPx.
+		BEGIN_TEST_METHOD_ATTRIBUTE(W6EntranceAheadUpdateMotionDoesNotClobberActiveFrameHistory)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(W6EntranceAheadUpdateMotionDoesNotClobberActiveFrameHistory)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create WARP libplacebo device");
+			pl_gpu gpu = dev.gpu;
+
+			const int sw = 64, sh = 64, dw = 128, dh = 128;
+			const int bw = sw / 16, bh = sh / 16;
+			pl_fmt r32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
+			pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsTrue(r32f && rgba32f);
+
+			std::vector<float> yIn(static_cast<size_t>(sw) * sh, 0.5f);
+			for (int y = 0; y < sh; ++y)
+				for (int x = 0; x < sw; ++x)
+					yIn[static_cast<size_t>(y) * sw + x] = (((x / 2) + (y / 2)) & 1) ? 0.75f : 0.25f;
+			pl_tex_params tp{};
+			tp.w = sw; tp.h = sh; tp.format = r32f; tp.sampleable = true; tp.initial_data = yIn.data();
+			TexGuard yTex(gpu, pl_tex_create(gpu, &tp));
+
+			std::vector<float> fieldFast(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+			std::vector<float> fieldSteady(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+			for (int by = 0; by < bh; ++by)
+				for (int bx = 0; bx < bw; ++bx)
+				{
+					const size_t i = (static_cast<size_t>(by) * bw + bx) * 4u;
+					fieldFast[i + 0] = (bx < bw / 2) ? 0.0f : 12.0f;
+					fieldFast[i + 2] = 1.0f;
+					fieldSteady[i + 2] = 1.0f;
+				}
+			pl_tex_params fp{};
+			fp.w = bw; fp.h = bh; fp.format = rgba32f; fp.sampleable = true;
+			fp.initial_data = fieldFast.data();
+			TexGuard fastTex(gpu, pl_tex_create(gpu, &fp));
+			fp.initial_data = fieldSteady.data();
+			TexGuard steadyTex(gpu, pl_tex_create(gpu, &fp));
+			float trustVal = 1.0f;
+			pl_tex_params trp{};
+			trp.w = 1; trp.h = 1; trp.format = r32f; trp.sampleable = true; trp.initial_data = &trustVal;
+			TexGuard trustTex(gpu, pl_tex_create(gpu, &trp));
+
+			pl_frame src{};
+			src.num_planes = 1;
+			src.planes[0].texture = yTex.tex;
+			src.planes[0].components = 1;
+			src.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			src.crop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+
+			Route4k::Config cfg;
+			cfg.mode = Route4k::Mode::Always4k;
+			cfg.wBase = 0.8f;
+			cfg.preferFloat32 = true;
+			const Route4k::PlanResult plan = Route4k::Plan(sw, sh, dw, dh, dw, dh, true, true, false, cfg);
+
+			Route4k::Module mod;
+			Route4kGuard guard(gpu, mod);
+			auto step = [&](uint64_t seq, pl_tex field, bool cut, int slot) {
+				Route4k::Terms terms;
+				terms.field = field;
+				terms.frameTrust = trustTex.tex;
+				terms.sequence = seq;
+				terms.cut = cut;
+				terms.motionStrength = 1.0f;
+				terms.motionFloor = 0.25f;
+				terms.motionSmoothMs = 250.0f;
+				terms.refinedBlockPx = 8;
+				pl_frame out{};
+				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, cfg, out, slot, terms));
+				return out;
+			};
+
+			// Frame A=10 (first -> reset), then EntranceOnce ahead B=11 (smooths from 10 -> no reset!).
+			step(10, fastTex.tex, false, 0);
+			Assert::IsTrue(mod.LastMotionWasReset(), L"first frame seq=10 initializes motion map");
+			Assert::AreEqual(1ull, mod.MotionDispatches());
+
+			step(11, steadyTex.tex, false, 1);
+			Assert::IsFalse(mod.LastMotionWasReset(), L"ahead B=11 must smooth from A=10 without reset");
+			Assert::AreEqual(2ull, mod.MotionDispatches());
+
+			// Repeat A=10 (de-judder interpolation repeat): MUST hit cache (0 new dispatches, no reset)!
+			step(10, fastTex.tex, false, 0);
+			Assert::IsFalse(mod.LastMotionWasReset(), L"repeat A=10 must not reset motion history");
+			Assert::AreEqual(2ull, mod.MotionDispatches(), L"repeat A=10 must reuse cached seq=10 motion map");
+
+			// Advance to A=11 (already computed ahead): hits cache, 0 new dispatches!
+			step(11, steadyTex.tex, false, 0);
+			Assert::AreEqual(2ull, mod.MotionDispatches(), L"A=11 must reuse ahead-computed seq=11 motion map");
+
+			// Ahead B=12 -> smooths from 11 without reset!
+			step(12, steadyTex.tex, false, 1);
+			Assert::IsFalse(mod.LastMotionWasReset(), L"ahead B=12 must smooth from A=11 without reset");
+			Assert::AreEqual(3ull, mod.MotionDispatches());
+
+			// Repeat A=11: hits cache (seq 11 still alive in 3-slot ring alongside 10 and 12)!
+			step(11, steadyTex.tex, false, 0);
+			Assert::AreEqual(3ull, mod.MotionDispatches(), L"repeat A=11 must reuse cached seq=11 motion map");
+
+			// Negative control: cut=true on seq=13 MUST trigger a fresh reset!
+			step(13, fastTex.tex, true, 0);
+			Assert::IsTrue(mod.LastMotionWasReset(), L"negative control: cut=true must reset motion map");
+			Assert::AreEqual(4ull, mod.MotionDispatches());
+		}
+
+		// C2-H4 / SC-18 (WARP GPU): non-vacuous GPU verification of live P10g + H1 hb_grain_slope() on
+		// PL_COLOR_TRC_PQ and PL_COLOR_TRC_BT_1886 — matches HybridBlend::GrainDomainSlope + GrainBlockTerm + BlendLuma
+		// within float32 tolerance and diverges strongly from a slope = 1.0 no-op negative control!
+		BEGIN_TEST_METHOD_ATTRIBUTE(LiveP10gGrainSlopeConvertsPqAndBt1886NonVacuouslyOnGpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LiveP10gGrainSlopeConvertsPqAndBt1886NonVacuouslyOnGpu)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create WARP libplacebo device");
+			pl_gpu gpu = dev.gpu;
+
+			const int sw = 64, sh = 64, dw = 128, dh = 128;
+			const int bw = sw / 16, bh = sh / 16;
+			pl_fmt r32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
+			pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsTrue(r32f && rgba32f);
+
+			// Uniform PQ ~200-nit carrier (0.58) plus small +/-0.04 2x2 modulation so sharp vs safe diverge
+			// while local luma stays tightly around 0.58 (PQ slope ~3.1 != 1.0!).
+			std::vector<float> yIn(static_cast<size_t>(sw) * sh, 0.58f);
+			for (int y = 0; y < sh; ++y)
+				for (int x = 0; x < sw; ++x)
+					yIn[static_cast<size_t>(y) * sw + x] = (((x / 2) + (y / 2)) & 1) ? 0.62f : 0.54f;
+			pl_tex_params tp{};
+			tp.w = sw; tp.h = sh; tp.format = r32f; tp.sampleable = true; tp.initial_data = yIn.data();
+			TexGuard yTex(gpu, pl_tex_create(gpu, &tp));
+
+			// N_b = 16.0 (10-bit sigma = 4 -> unscaled 8-bit energy = 3.558 -> g_noop ~ 0.90; with PQ slope ~3.1,
+			// scaled energy ~11.0 > grainHi=8 -> g_pq = 0.40, huge 0.50 weight shift!).
+			std::vector<float> p10gData(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+			for (size_t i = 0; i < static_cast<size_t>(bw) * bh; ++i)
+			{
+				p10gData[i * 4u + 0u] = 16.0f;
+				p10gData[i * 4u + 3u] = 1.0f;
+			}
+			pl_tex_params gp{};
+			gp.w = bw; gp.h = bh; gp.format = rgba32f; gp.sampleable = true; gp.initial_data = p10gData.data();
+			TexGuard p10gTex(gpu, pl_tex_create(gpu, &gp));
+			Assert::IsTrue(yTex.tex && p10gTex.tex);
+
+			Route4k::Config cfg;
+			cfg.mode = Route4k::Mode::Always4k;
+			cfg.wBase = 1.0f;
+			Assert::IsTrue(Route4k::ParseKernel("lanczos3", cfg.sharpFilter));
+			Assert::IsTrue(Route4k::ParseKernel("hermite", cfg.safeFilter));
+			cfg.sharpAntiring = 0.0f;
+			cfg.safeAntiring = 0.0f;
+			cfg.preferFloat32 = true;
+			const Route4k::PlanResult plan = Route4k::Plan(sw, sh, dw, dh, dw, dh, true, true, false, cfg);
+
+			// Reference sharp and safe outputs.
+			ScalerPass::Module sharpRef, safeRef;
+			ScalerGuard sg1(gpu, sharpRef), sg2(gpu, safeRef);
+			const ScalerPass::Source spSrc = { yTex.tex, 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+			ScalerPass::Settings st;
+			st.filter = cfg.sharpFilter; st.axis = ScalerPass::Axis::Both; st.plane = ScalerPass::Plane::Luma;
+			st.precision = ScalerPass::Precision::F32; st.order = ScalerPass::Order::AcrossFirst; st.antiring = 0.0f;
+			pl_tex sharpTex = nullptr, safeTex = nullptr;
+			Assert::IsTrue(sharpRef.Apply(gpu, dev.dispatch, spSrc, dw, dh, st, sharpTex, 0));
+			st.filter = cfg.safeFilter;
+			Assert::IsTrue(safeRef.Apply(gpu, dev.dispatch, spSrc, dw, dh, st, safeTex, 0));
+			std::vector<float> sharpPx, safePx;
+			Assert::IsTrue(DownloadFloats(gpu, sharpTex, sharpPx));
+			Assert::IsTrue(DownloadFloats(gpu, safeTex, safePx));
+
+			auto verifyTrc = [&](enum pl_color_transfer trc, float minSlopeNoopDivergence) {
+				pl_frame src{};
+				src.num_planes = 1;
+				src.planes[0].texture = yTex.tex;
+				src.planes[0].components = 1;
+				src.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				src.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				src.repr.levels = PL_COLOR_LEVELS_FULL;
+				src.color.primaries = (trc == PL_COLOR_TRC_PQ) ? PL_COLOR_PRIM_BT_2020 : PL_COLOR_PRIM_BT_709;
+				src.color.transfer = trc;
+				src.crop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+
+				Route4k::Terms terms;
+				terms.p10gTex = p10gTex.tex;
+				terms.grainLo = 2.0f;
+				terms.grainHi = 8.0f;
+				terms.grainFloor = 0.4f;
+				terms.p10gCodeToEightBit = 255.0f / 1023.0f;
+				terms.p10gBlockPx = 16;
+
+				Route4k::Module mod;
+				Route4kGuard guard(gpu, mod);
+				pl_frame out{};
+				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, cfg, out, 0, terms));
+				std::vector<float> gotPx;
+				Assert::IsTrue(DownloadFloats(gpu, out.planes[0].texture, gotPx));
+
+				const VpMeasure::GuardTransferParams gt = VpMeasure::GuardTransfer(src.color);
+				const float p10gScale = AdaptiveDownscale::kEdgeEnergyPerSigma * terms.p10gCodeToEightBit;
+				float maxParityErr = 0.0f, maxNoopDiff = 0.0f;
+				for (int y = 8; y < dh - 8; ++y)
+					for (int x = 8; x < dw - 8; ++x)
+					{
+						const size_t i = static_cast<size_t>(y) * dw + x;
+						const float slope = HybridBlend::GrainDomainSlope(2.0f, gt.mode, gt.a, gt.b, gt.g, static_cast<double>(safePx[i]));
+						const float gExpected = HybridBlend::GrainBlockTerm(16.0f, p10gScale * slope, 2.0f, 8.0f, 0.4f);
+						const float gNoop = HybridBlend::GrainBlockTerm(16.0f, p10gScale * 1.0f, 2.0f, 8.0f, 0.4f);
+						const float want = HybridBlend::BlendLuma(sharpPx[i], safePx[i], gExpected);
+						const float noop = HybridBlend::BlendLuma(sharpPx[i], safePx[i], gNoop);
+						maxParityErr = (std::max)(maxParityErr, std::fabs(gotPx[i] - want));
+						maxNoopDiff = (std::max)(maxNoopDiff, std::fabs(gotPx[i] - noop));
+					}
+				Assert::IsTrue(maxParityErr <= 2e-4f,
+					(L"C2-H4: GPU hb_grain_slope parity error too large: " + std::to_wstring(maxParityErr)).c_str());
+				Assert::IsTrue(maxNoopDiff > minSlopeNoopDivergence,
+					(L"C2-H4 negative control: GPU hb_grain_slope must diverge from slope=1.0 no-op, maxDiff=" +
+						std::to_wstring(maxNoopDiff)).c_str());
+			};
+
+			verifyTrc(PL_COLOR_TRC_PQ, 2e-3f);
+			verifyTrc(PL_COLOR_TRC_BT_1886, 2e-4f);
 		}
 	};
 }
