@@ -1011,7 +1011,7 @@ namespace SoftResetTestsNs
 				const GrainModel::Image src = Textured(w, h, uint32_t(k));
 				TextureRestoreModel::Image im(w, h);
 				for (size_t i = 0; i < im.v.size(); ++i)
-					im.v[i] = (k % 2) ? (400.0 + 0.65 * (src.v[i] - 400.0)) : src.v[i];
+					im.v[i] = (k % 2) ? (400.0 + 0.72 * (src.v[i] - 400.0)) : src.v[i];
 				imgs.push_back(im);
 				texs.push_back(g.UploadLuma(im));
 			}

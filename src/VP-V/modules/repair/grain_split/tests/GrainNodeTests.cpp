@@ -1747,9 +1747,10 @@ namespace BandFromBaseTestsNs
 					const std::string emitted = VpvGpu::DefineInt("GS_R", r) + "float gs_w(int k)\n{\n    " +
 						VpvGpu::ConstArray("w", 2 * r + 1, [&](int i) { return GrainSplit::Gpu::GaussWeight(i - r, s); }) + "    return w[k + GS_R];\n}\n";
 					Assert::IsTrue(emitted.find("#define GS_R " + std::to_string(r)) != std::string::npos, L"radius macro present");
-					const size_t open = emitted.find('{', emitted.find("w["));
-					const size_t close = emitted.find('}', open);
-					Assert::IsTrue(open != std::string::npos && close != std::string::npos && close > open, L"tap array initializer present");
+					const size_t ctor = emitted.find("float[");
+					const size_t open = ctor != std::string::npos ? emitted.find('(', ctor) : std::string::npos;
+					const size_t close = open != std::string::npos ? emitted.find(')', open) : std::string::npos;
+					Assert::IsTrue(open != std::string::npos && close != std::string::npos && close > open, L"GLSL float[N](...) tap constructor present");
 					std::vector<double> parsed;
 					size_t pos = open + 1;
 					while (pos < close)

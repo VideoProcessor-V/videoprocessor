@@ -2602,9 +2602,11 @@ namespace DetailPulseBandFromBaseNs
 				const int r = DetailPulse::FineRadius(scale);
 				const std::string emitted = VpvGpu::ConstArray("w", 2 * r + 1,
 					[&](int i) { return DetailPulse::FineWeight(i - r, scale); });
-				const size_t open = emitted.find('{'), close = emitted.rfind('}');
+				const size_t ctor = emitted.find("float[");
+				const size_t open = ctor != std::string::npos ? emitted.find('(', ctor) : std::string::npos;
+				const size_t close = open != std::string::npos ? emitted.find(')', open) : std::string::npos;
 				Assert::IsTrue(open != std::string::npos && close != std::string::npos && close > open,
-					L"ConstArray emits a well-formed brace initializer");
+					L"ConstArray emits a well-formed GLSL float[N](...) constructor");
 				std::vector<double> parsed;
 				size_t pos = open + 1;
 				while (pos < close)

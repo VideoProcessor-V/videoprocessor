@@ -1006,6 +1006,8 @@ namespace VideoProcessorTest
 
 			WarpEntranceHost segHost(gpu, dispatch);
 			SourceRebase::Module sourceRebase;
+			VpDebander::Module debander;
+			DetailPulse::Module detailPulse;
 			PipelineSlots::Registry slots;
 			slots.SetComponent(PipelineSlots::Id::ScalingRebase, true);
 			slots.SetEnabled(PipelineSlots::Id::ScalingRebase, true);
@@ -1020,6 +1022,8 @@ namespace VideoProcessorTest
 			uint64_t pulseAhead = 0;
 			EntranceSegment::Bindings bind{};
 			bind.sourceRebase = &sourceRebase;
+			bind.debander = &debander;
+			bind.detailPulse = &detailPulse;
 			bind.slots = &slots;
 			bind.entranceOnceSetting = &entranceOnce;
 			bind.rebaseFactor = &factor;

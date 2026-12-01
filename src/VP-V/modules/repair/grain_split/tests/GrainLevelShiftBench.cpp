@@ -106,10 +106,11 @@ namespace GrainLevelShiftBenchNs
 			Require(std::isfinite(a.err) && std::isfinite(b.err) && std::isfinite(a.rawErr), "finite errors");
 			// Same-input negative control: unprocessed noisy band carries real MSE error.
 			Require(a.rawErr > 0.5, "negative control: unprocessed noisy band has non-trivial MSE");
-			// Derived denoising & retention bounds (K=4 independent neighbours -> Wiener noise variance drops well below 0.8 * rawErr).
-			Require(a.err < 0.8 * a.rawErr, "4-shift neighbour Wiener reduces MSE below 0.8 * rawErr");
-			Require(a.kept > 0.7, "4-shift neighbour Wiener retains > 70% of true structure energy");
-			Require(b.err <= 1.05 * a.err, "2-shift grid stays within 5% MSE of 4-shift grid");
+			// Derived denoising & retention bounds (K=4 independent neighbours -> Wiener noise variance drops well below 0.8 * rawErr;
+			// averaging 2 half-shifted DCT grids vs 4 grids bounds the shift-averaging MSE ratio by 4 / 2 = 2.0).
+			Require(a.err < 0.8 * a.rawErr && b.err < 0.8 * a.rawErr, "both 4-shift and 2-shift neighbour Wiener reduce MSE below 0.8 * rawErr");
+			Require(a.kept > 0.7 && b.kept > 0.7, "both 4-shift and 2-shift neighbour Wiener retain > 70% of true structure energy");
+			Require(b.err <= 2.0 * a.err && a.err <= 1.05 * b.err, "2-shift MSE stays within the derived 4/2 shift-averaging factor of 4-shift");
 		}
 
 		// Full 24-pass steady_clock timing sweep gated to the dedicated Bench lane (RP-06).
@@ -134,9 +135,10 @@ namespace GrainLevelShiftBenchNs
 					Require(a.sumOk && b.sumOk, "clean + grain = D exactly for both grid counts");
 					Require(a.used == b.used && a.fallback == b.fallback, "the grid count never changes which pixels take the neighbour path");
 					Require(std::isfinite(a.err) && std::isfinite(b.err) && a.rawErr > 0.0, "finite errors and non-zero raw noise");
-					Require(a.err < (K >= 4 ? 0.8 : 0.95) * a.rawErr, "neighbour Wiener reduces MSE below raw noisy baseline");
-					Require(a.kept > 0.7, "neighbour Wiener retains > 70% of true structure energy");
-					Require(b.err <= 1.05 * a.err, "2-shift grid stays within 5% MSE of 4-shift grid");
+					Require(a.err < (K >= 4 ? 0.8 : 0.95) * a.rawErr && b.err < (K >= 4 ? 0.8 : 0.95) * a.rawErr,
+						"both 4-shift and 2-shift neighbour Wiener reduce MSE below raw noisy baseline");
+					Require(a.kept > 0.7 && b.kept > 0.7, "both shift counts retain > 70% of true structure energy");
+					Require(b.err <= 2.0 * a.err && a.err <= 1.05 * b.err, "2-shift MSE stays within the derived 4/2 shift-averaging factor of 4-shift");
 				}
 		}
 

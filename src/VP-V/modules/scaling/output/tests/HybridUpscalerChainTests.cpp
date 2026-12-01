@@ -951,6 +951,7 @@ namespace VideoProcessorTest
 				AdaptiveDownscaleStage::Frame frame;
 				frame.adaptive = &st;
 				frame.adaptiveUpscale = true;
+				frame.upscaleWBase = wBase;
 				frame.lowBitrateOff = true;
 				frame.fboFloat32 = 1;
 				frame.sourceSequence = 1;

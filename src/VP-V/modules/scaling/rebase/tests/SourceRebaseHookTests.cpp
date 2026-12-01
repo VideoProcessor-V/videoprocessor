@@ -655,13 +655,17 @@ namespace VideoProcessorTest
 					worst8BitControl = (std::max)(worst8BitControl, std::fabs(q8 - truth));
 				}
 			// At the crop edge: the bar stays black up to the edge and nothing
-			// rings below black inside the crop (what is shown). The polar
-			// kernel's lobe leaves about a code of ringing in the bar a row or
-			// two outside the crop - never shown - which is held under 2 codes.
-			double barWorst = 0.0, cropBelow = 0.0, outsideBelow = 0.0;
-			for (int y = 0; y < bar - 2; ++y)
+			// rings below black inside the crop (what is shown). EwaLanczosSharp's
+			// polar radius is 3.2383 px, so rows y < bar - 4 sit strictly outside
+			// the active-picture footprint (exact 12-bit <= 1/4095), while the 2-row
+			// outer-lobe band [bar - 4, bar - 2) stays under 0.5/255.
+			double barWorst = 0.0, barLobeWorst = 0.0, cropBelow = 0.0, outsideBelow = 0.0;
+			for (int y = 0; y < bar - 4; ++y)
 				for (int x = 0; x < w; ++x)
 					barWorst = (std::max)(barWorst, std::fabs(values[static_cast<size_t>(y) * w + x] - 0.0625));
+			for (int y = (std::max)(0, bar - 4); y < bar - 2; ++y)
+				for (int x = 0; x < w; ++x)
+					barLobeWorst = (std::max)(barLobeWorst, std::fabs(values[static_cast<size_t>(y) * w + x] - 0.0625));
 			for (int y = bar - 3; y < bar + 3; ++y)
 				for (int x = 0; x < w; ++x)
 				{
@@ -670,13 +674,14 @@ namespace VideoProcessorTest
 					slot = (std::max)(slot, below);
 				}
 			char line[256];
-			snprintf(line, sizeof(line), "Re-base 4K -> 1080: picture max error %.6f (%.2f 12-bit codes; 8-bit ctrl %.6f); bar %.6f; cropBelow %.6f; outsideBelow %.5f\n",
-				worst, worst * 4095.0, worst8BitControl, barWorst, cropBelow, outsideBelow);
+			snprintf(line, sizeof(line), "Re-base 4K -> 1080: picture max error %.6f (%.2f 12-bit codes; 8-bit ctrl %.6f); bar %.6f (lobe %.6f); cropBelow %.6f; outsideBelow %.5f\n",
+				worst, worst * 4095.0, worst8BitControl, barWorst, barLobeWorst, cropBelow, outsideBelow);
 			Logger::WriteMessage(line);
 			Assert::IsTrue(worst <= 4.0 / 4095.0, L"the re-based picture matches 1080p within 12-bit precision (<= 4/4095)");
 			Assert::IsTrue(worst8BitControl > 4.0 / 4095.0,
 				L"SC-19 negative control: 8-bit quantized output must fail 12-bit <= 4/4095 bound");
-			Assert::IsTrue(barWorst <= 1.0 / 4095.0, L"the flat bar stays exact black within 1 12-bit LSB");
+			Assert::IsTrue(barWorst <= 1.0 / 4095.0, L"the flat bar outside EWA polar support stays exact black within 1 12-bit LSB");
+			Assert::IsTrue(barLobeWorst < 0.5 / 255.0, L"the polar outer-lobe band stays within 0.5 8-bit code of black");
 			Assert::IsTrue(cropBelow <= 4.0 / 4095.0, L"anti-ringing: nothing undershoots black inside the crop beyond 4/4095");
 			Assert::IsTrue(outsideBelow < 2.0 / 255.0, L"ringing outside the crop (never shown) stays under 2 8-bit codes");
 

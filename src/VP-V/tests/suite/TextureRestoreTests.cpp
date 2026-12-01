@@ -2492,8 +2492,10 @@ namespace TextureRestoreBandFromBaseNs
 		TEST_METHOD(EmittedWeightTablesSerializeNormalizedSymmetricTaps)
 		{
 			auto verifyTable = [](const std::string& emitted, int r, auto&& weightOf) {
-				const size_t open = emitted.find('{'), close = emitted.rfind('}');
-				Assert::IsTrue(open != std::string::npos && close != std::string::npos && close > open, L"well-formed ConstArray");
+				const size_t ctor = emitted.find("float[");
+				const size_t open = ctor != std::string::npos ? emitted.find('(', ctor) : std::string::npos;
+				const size_t close = open != std::string::npos ? emitted.find(')', open) : std::string::npos;
+				Assert::IsTrue(open != std::string::npos && close != std::string::npos && close > open, L"well-formed GLSL ConstArray");
 				std::vector<double> parsed;
 				size_t pos = open + 1;
 				while (pos < close)

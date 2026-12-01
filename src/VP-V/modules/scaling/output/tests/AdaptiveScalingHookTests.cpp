@@ -1682,18 +1682,29 @@ namespace VideoProcessorTest
 				Assert::IsTrue(zeroRes.fromShared, L"sigma=0 kP10gGrainLevel path read");
 				Assert::AreEqual(1.0f, zeroRes.grainScale, 2e-3f, L"negative control: sigma=0 must yield grainScale == 1.0");
 			}
-			// Negative control 2: wrong bit-depth scale (unscaled 1.0f instead of 255/1023) diverges by 1023/255 (> 3.9x).
+			// Negative control 2: wrong bit-depth scale on a 10-bit N_b texture (unscaled 1.0f instead of 255/1023)
+			// diverges by 1023/255 (> 3.9x), driving sigma_8=2.0 energy (~28.6 >> grainHi=16) straight to grainFloor.
 			{
 				const double ratio = AdaptiveDownscale::GrainLevelEnergyScale(1.0f) /
 					AdaptiveDownscale::GrainLevelEnergyScale(255.0f / 1023.0f);
 				Assert::IsTrue(ratio > 3.9 && std::fabs(ratio - (1023.0 / 255.0)) < 1e-4,
 					L"negative control: unscaled 1.0f codeToEightBit must diverge by exact factor 1023/255 (> 3.9x)");
-				AdaptiveDownscale::GrainLevelSource badScale = rig.LevelSource(2.0);
+				const double sigma10 = 2.0 * (1023.0 / 255.0);
+				AdaptiveDownscale::GrainLevelSource good10 = rig.LevelSource(sigma10);
+				good10.codeToEightBit = 255.0f / 1023.0f;
+				const GrainRig::Result ok10 = rig.Measure(probe, st, true, &good10);
+				Assert::IsTrue(ok10.fromShared);
+				const double e10 = EnergyOfScale(ok10.grainScale, st);
+				const double expected2 = AdaptiveDownscale::kEdgeEnergyPerSigma * 2.0;
+				Assert::IsTrue(std::fabs(e10 - expected2) <= 0.005 * expected2,
+					L"10-bit N_b with 255/1023 codeToEightBit matches sigma_8=2.0 energy");
+
+				AdaptiveDownscale::GrainLevelSource badScale = good10;
 				badScale.codeToEightBit = 1.0f;
 				const GrainRig::Result badRes = rig.Measure(probe, st, true, &badScale);
 				Assert::IsTrue(badRes.fromShared);
 				Assert::AreEqual(st.grainFloor, badRes.grainScale, 2e-3f,
-					L"negative control: wrong bit-depth scale drives sigma=2.0 energy (~28.6 >> grainHi) to grainFloor");
+					L"negative control: wrong bit-depth scale drives 10-bit sigma_8=2.0 energy (~28.6 >> grainHi) to grainFloor");
 			}
 		}
 
@@ -4885,6 +4896,7 @@ if (q.x < size.x && q.y < size.y) {
 				st.edgeLo = 1.0e6f; st.edgeHi = 2.0e6f;
 				st.grainLo = 3.0f; st.grainHi = 6.0f; st.grainFloor = 0.0f;
 				st.motionStrength = 0.0f;
+				st.upscaleSafe = "ewa_lanczossharp";   // match renderF32's pl_filter_ewa_lanczossharp faithfulRef
 				auto makeGrainAcquire = [&](int bits)
 				{
 					return [lvl12Tex, bits](VpSkeleton::ProductId id, uint64_t, const VpSkeleton::VariantKey&)
@@ -4943,6 +4955,7 @@ if (q.x < size.x && q.y < size.y) {
 				st.motionSpeedHi = 0.5f;
 				st.motionFloor = 0.0f;
 				st.motionSmoothMs = 0.0f;
+				st.upscaleSafe = "ewa_lanczossharp";   // match renderF32's pl_filter_ewa_lanczossharp faithfulRef
 				auto makeMotionAcquire = [&](float scaleToSourcePx)
 				{
 					return [cleanGrainTex, fieldTex, trustTex, scaleToSourcePx](VpSkeleton::ProductId id, uint64_t, const VpSkeleton::VariantKey&)

@@ -598,12 +598,15 @@ namespace VideoProcessorTest
 			};
 
 			const int frames = 8;
+			std::vector<std::vector<uint16_t>> faithful;
+			for (int f = 0; f < frames; ++f)
+				faithful.push_back(render(frameOf(f), {}));
 			auto run = [&](bool stabilise, bool guard) {
 				AdaptiveDownscale::Module module;
 				AdaptiveDownscale::Settings st;
 				st.grainMap = true;
 				st.grainLo = 2.0f; st.grainHi = 8.0f;
-				st.grainFloor = 1.0f;   // keep spatial branch weight = 1.0 so residual hold guard is isolated
+				st.grainFloor = 0.40f;   // shipping default: enables grainy=(1-g)/(1-grainFloor)=1 on noisy left half
 				st.grainSmoothMs = 0.0f;
 				st.cnnResidualStabilise = stabilise;
 				st.residualGrainGuard = guard;
@@ -642,7 +645,9 @@ namespace VideoProcessorTest
 						for (int x = x0; x < x1; ++x)
 						{
 							const size_t i = (static_cast<size_t>(y) * ow + x) * 4u;
-							sum += std::fabs(double(o[k][i]) - double(o[k - 1][i]));
+							const double now = double(o[k][i]) - double(faithful[k][i]);
+							const double prev = double(o[k - 1][i]) - double(faithful[k - 1][i]);
+							sum += std::fabs(now - prev);
 							++n;
 						}
 				return sum / n / 257.0;

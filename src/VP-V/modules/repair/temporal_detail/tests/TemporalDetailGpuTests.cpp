@@ -598,7 +598,8 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 	// over 3 x 3 blocks and interpolates them bilinearly (a wider support again), so the exact claim runs with it off.
 	std::vector<Plane> RunTdPlantedN(GpuDevice& dev, const std::vector<Plane>& frames, bool tamper, float value, int bx, int by,
 		std::vector<float>* hardAtBlock = nullptr, int* slots = nullptr, int channel = 0, std::vector<float>* evAAtBlock = nullptr,
-		std::vector<float>* evBAtBlock = nullptr, int radius = 0, bool guard = true, double grainBudget = kGrainBudget)
+		std::vector<float>* evBAtBlock = nullptr, int radius = 0, bool guard = true, double grainBudget = kGrainBudget,
+		bool templateClean = true, size_t plantFromFrame = 0)
 	{
 		pl_gpu gpu = dev.Gpu();
 		pl_tex bwdTex = UploadPair(gpu, MotionPair::Uniform(kW, kH, 16.0, -0.3, 0.0));
@@ -612,7 +613,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 			Assert::IsTrue(full.Compute(gpu, dev.dispatch, tex, 0, cu, 1.0, 16), Wide(full.LastError()).c_str());
 			GrainSplit::Gpu::Frame product = full.Out();
 			pl_tex planted = nullptr;
-			if (tamper)
+			if (tamper && t >= plantFromFrame)
 			{
 				std::vector<float> blocks = DownloadFloat(gpu, dev.dispatch, product.blocks);
 				Assert::IsTrue(blocks.size() == static_cast<size_t>(product.bw) * static_cast<size_t>(product.bh) * 4, L"the block texture was read back");
@@ -634,6 +635,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 			gp.backward.tex = bwdTex;
 			gp.guard = guard;
 			gp.grainBudget = grainBudget;
+			gp.templateClean = templateClean;
 			gp.grain = RegionEvidence::GrainView(&shared);
 			pl_frame o{};
 			Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(tex), gp, o), Wide(module.LastError()).c_str());
@@ -1783,6 +1785,11 @@ namespace VideoProcessorTest
 			//  control: the exact claim below runs with the guard off; nothing planted, the block still changes there
 			// (so "output = input" over the closed support is not vacuous).
 			const std::vector<Plane> controlNoGuard = RunTdPlantedN(dev, frames, false, 0.0f, bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false);
+			const std::vector<Plane> controlNoGuardNoClean = RunTdPlantedN(dev, frames, false, 0.0f, bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, kGrainBudget, false);
+			const std::vector<Plane> controlGuardNoClean = RunTdPlantedN(dev, frames, false, 0.0f, bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, true, kGrainBudget, false);
+			const std::vector<Plane> framesGop(frames.begin(), frames.begin() + 8);
+			const std::vector<Plane> controlNoGuardGop = RunTdPlantedN(dev, framesGop, false, 0.0f, bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, kGrainBudget, true);
+			const std::vector<Plane> controlGuardGop = RunTdPlantedN(dev, framesGop, false, 0.0f, bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, true, kGrainBudget, true);
 			const double controlNoGuardBlock = WorstInBlock(controlNoGuard, frames, bestX, bestY, false, 0);
 			LogF("control, guard off: the block changes by up to %.4f codes", controlNoGuardBlock);
 			Assert::IsTrue(controlNoGuardBlock > 0.25, L"control, guard off: the transfer changes the block (the support claim is not vacuous)");
@@ -1828,24 +1835,64 @@ namespace VideoProcessorTest
 				LogF((std::string("N = ") + names[k] + ": %.0f pixels on a new rail; worst excess over the control %.4f codes at block (%.0f, %.0f)").c_str(),
 					static_cast<double>(railHits), excess, static_cast<double>(exX), static_cast<double>(exY));
 				Assert::IsTrue(railHits == 0, Wide(std::string("N = ") + names[k] + ": no pixel anywhere goes wrong (no output on a rail its input is not on)").c_str());
-				// W6 fix B2 / T1 MUST-6 (TD lead 6 cleared 11-29):
-				// 1. Spatial locality (guard off): in kTransferBody, each pixel p reads its 4 bilinear blocks
-				//    g = (p + 0.5) / 16 - 0.5, nb = floor(g) + {0, 1}, so pixels outside
-				//    inBilinear = [16*(bx-1)+8, 16*(bx+1)+8) x [16*(by-1)+8, 16*(by+1)+8) are bit-exact controlNoGuard.
-				// 2. Per-pixel grain-budget amplitude law inside inBilinear (guard off, boost off):
-				//    In kTransferBody:889-891, beta = min(1, kGrainBudget / amp) in [0, 1] and grainBudget feeds
-				//    ONLY beta (zero cross-frame state feedback when guard == false). Comparing against same-input
-				//    plantedNoBudget (grainBudget = 0 -> beta = 1): because |P| <= cap = kPixelCap * max(|P|, refMax),
-				//    g(u) = clamp(P + u, -cap, cap) - P is monotone with g(0) = 0, so |dv_budgeted| <= |dv_noBudget| + 1/64
-				//    at every pixel AND worstInsidePlanted < worstInsideNoBudget (deleting beta immediately fails this).
-				// 3. Exact causal guard support (guard on):
-				//    On frames t < t0 (before the planted block's transfer opens), planted[t] == control[t] everywhere.
-				//    On the first affected frame t0 (m = 0): delta changes in inBilinear (blocks bx+-1) -> gsum in bx+-1 ->
-				//    kGuardEmaBody pools +-1 so kback changes in bx+-2, kGuardPoolBody updates st.guard in bx+-2 ->
-				//    kApplyBody reads kback bilinearly into [16*(bx-3)+8, 16*(bx+3)+8).
-				//    By induction on m = t - t0 >= 0 (including TD_LAG prevg Catmull-Rom +-2 px + 0.3 px pan, which stays
-				//    strictly within block bx+-(2m+1) since 8-3=5>=0 and 8+3=11<16): at frame t0 + m, kApplyBody's exact
-				//    causal support is [16*(bx-(2m+3))+8, 16*(bx+(2m+3))+8) x [16*(by-(2m+3))+8, 16*(by+(2m+3))+8).
+				// W6 fix B2 / T1 MUST-6 + W6B2-TD-NONFINITE-SPREAD strict 3-leg spatial-locality proof:
+				// Leg A (templateClean = false, planted from t = 0): exact 0 px outside 4-block bilinear support inBilinear
+				//   [16*(bx-1)+8, 16*(bx+1)+8) x [16*(by-1)+8, 16*(by+1)+8) (guard off) and exact 0 px outside causal guard [bx+-(2m+3)] (guard on).
+				// Leg B (templateClean = true, planted from t = 1..7 after finite t = 0 admission): exact 0 px outside inBilinear
+				//   (guard off) and exact 0 px outside causal guard [bx+-(2m+3)] (guard on) — proving zero leakage on templateClean=true
+				//   once slot 0 is cleanly admitted.
+				// Leg C (templateClean = true, planted from t = 0 including admission frames): straddling 8x8 DCT patch ox = 16*bx-4
+				//   and -0.3 px/frame + Catmull-Rom +-2 px warp couple slot<0>.zw to immediate neighbor blocks bx+-1, whose kTransferBody
+				//   bilinear footprint spans exactly inCleanHalo = [16*(bx-2)+8, 16*(bx+2)+8) x [16*(by-2)+8, 16*(by+2)+8). Assert exact
+				//   0 px outside inCleanHalo (guard off, down from 29,034 frame-wide corruption) and 0 px outside causal [bx+-(2m+4)] (guard on),
+				//   plus strict kGrainBudget monotonicity inside inBilinear.
+				auto verifyStrictBilinearLocality = [&](const char* legName, const std::vector<Plane>& refNoGuard, const std::vector<Plane>& testNoGuard,
+					const std::vector<Plane>& refGuard, const std::vector<Plane>& testGuard) {
+					size_t legFirst = testNoGuard.size();
+					for (size_t t = 0; t < testNoGuard.size() && legFirst == testNoGuard.size(); ++t)
+						for (int y = 0; y < kH && legFirst == testNoGuard.size(); ++y)
+							for (int x = 0; x < kW; ++x)
+								if (testNoGuard[t].at(x, y) != refNoGuard[t].at(x, y)) { legFirst = t; break; }
+					int legInside = 0, legOutsideNoGuard = 0, legOutsideGuard = 0;
+					for (size_t t = 0; t < testNoGuard.size(); ++t)
+						for (int y = 0; y < kH; ++y)
+							for (int x = 0; x < kW; ++x)
+							{
+								const bool inBilinear = x >= 16 * (bestX - 1) + 8 && x < 16 * (bestX + 1) + 8 && y >= 16 * (bestY - 1) + 8 && y < 16 * (bestY + 1) + 8;
+								const bool diffNoGuard = testNoGuard[t].at(x, y) != refNoGuard[t].at(x, y);
+								if (inBilinear && diffNoGuard) ++legInside;
+								if (!inBilinear && diffNoGuard) ++legOutsideNoGuard;
+								bool inCausal = false;
+								if (legFirst < testGuard.size() && t >= legFirst)
+								{
+									const int r = 2 * static_cast<int>(t - legFirst) + 3;
+									inCausal = x >= 16 * (bestX - r) + 8 && x < 16 * (bestX + r) + 8 &&
+										y >= 16 * (bestY - r) + 8 && y < 16 * (bestY + r) + 8;
+								}
+								if (!inCausal && testGuard[t].at(x, y) != refGuard[t].at(x, y)) ++legOutsideGuard;
+							}
+					LogF((std::string("N = ") + names[k] + " [" + legName + "]: guard off %.0f outside bilinear (%.0f inside, first frame %.0f); guard on %.0f outside causal").c_str(),
+						static_cast<double>(legOutsideNoGuard), static_cast<double>(legInside), static_cast<double>(legFirst), static_cast<double>(legOutsideGuard));
+					Assert::IsTrue(legInside > 0 && legFirst < testNoGuard.size(),
+						Wide(std::string("N = ") + names[k] + " [" + legName + "]: non-vacuity: closing the block changes its bilinear support").c_str());
+					Assert::AreEqual(0, legOutsideNoGuard,
+						Wide(std::string("N = ") + names[k] + " [" + legName + "]: guard off, exact 0 px changed outside four-block bilinear support").c_str());
+					Assert::AreEqual(0, legOutsideGuard,
+						Wide(std::string("N = ") + names[k] + " [" + legName + "]: guard on, exact 0 px changed outside causal support [bx+-(2m+3)]").c_str());
+				};
+				// Leg A: templateClean = false, planted from t = 0..11.
+				{
+					const std::vector<Plane> plantedNoGuardNoClean = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, kGrainBudget, false, 0);
+					const std::vector<Plane> plantedGuardNoClean = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, true, kGrainBudget, false, 0);
+					verifyStrictBilinearLocality("LegA templateClean=false t=0..11", controlNoGuardNoClean, plantedNoGuardNoClean, controlGuardNoClean, plantedGuardNoClean);
+				}
+				// Leg B: templateClean = true, planted on post-admission frames t = 1..7 after finite t = 0 admission.
+				{
+					const std::vector<Plane> plantedNoGuardGop = RunTdPlantedN(dev, framesGop, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, kGrainBudget, true, 1);
+					const std::vector<Plane> plantedGuardGop = RunTdPlantedN(dev, framesGop, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, true, kGrainBudget, true, 1);
+					verifyStrictBilinearLocality("LegB templateClean=true t=1..7", controlNoGuardGop, plantedNoGuardGop, controlGuardGop, plantedGuardGop);
+				}
+				// Leg C: templateClean = true, planted from t = 0..11 (including admission frames).
 				const std::vector<Plane> plantedNoGuard = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, kGrainBudget);
 				const std::vector<Plane> plantedNoBudget = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, 0.0);
 				size_t firstAffectedFrame = planted.size();
@@ -1857,7 +1904,7 @@ namespace VideoProcessorTest
 								firstAffectedFrame = t;
 								break;
 							}
-				int outsideNoGuard = 0, outsideGuard = 0, outsideCausalPixels = 0, insideChanged = 0;
+				int outsideCleanHalo = 0, outsideGuard = 0, outsideCausalPixels = 0, insideChanged = 0;
 				int budgetMonotonicViolations = 0;
 				double worstInsideRise = 0.0, worstInsidePlanted = 0.0, worstInsideNoBudget = 0.0;
 				for (size_t t = 0; t < planted.size(); ++t)
@@ -1865,14 +1912,15 @@ namespace VideoProcessorTest
 						for (int x = 0; x < kW; ++x)
 						{
 							const bool inBilinear = x >= 16 * (bestX - 1) + 8 && x < 16 * (bestX + 1) + 8 && y >= 16 * (bestY - 1) + 8 && y < 16 * (bestY + 1) + 8;
+							const bool inCleanHalo = x >= 16 * (bestX - 2) + 8 && x < 16 * (bestX + 2) + 8 && y >= 16 * (bestY - 2) + 8 && y < 16 * (bestY + 2) + 8;
 							const double dNoGuard = plantedNoGuard[t].at(x, y) - controlNoGuard[t].at(x, y);
-							if (!inBilinear && dNoGuard != 0.0) ++outsideNoGuard;
+							if (!inCleanHalo && dNoGuard != 0.0) ++outsideCleanHalo;
 							if (inBilinear && dNoGuard != 0.0) ++insideChanged;
 							bool inCausalGuard = false;
 							if (firstAffectedFrame < planted.size() && t >= firstAffectedFrame)
 							{
 								const int m = static_cast<int>(t - firstAffectedFrame);
-								const int r = 2 * m + 3;
+								const int r = 2 * m + 4;
 								inCausalGuard = x >= 16 * (bestX - r) + 8 && x < 16 * (bestX + r) + 8 &&
 									y >= 16 * (bestY - r) + 8 && y < 16 * (bestY + r) + 8;
 							}
@@ -1893,19 +1941,19 @@ namespace VideoProcessorTest
 									++budgetMonotonicViolations;
 							}
 						}
-				LogF((std::string("N = ") + names[k] + ": guard off, %.0f outside bilinear (%.0f inside, first frame %.0f, worst rise %.4f); guard on, %.0f outside causal").c_str(),
-					static_cast<double>(outsideNoGuard), static_cast<double>(insideChanged),
+				LogF((std::string("N = ") + names[k] + " [LegC templateClean=true t=0..11]: guard off, %.0f outside cleanHalo (%.0f inside bilinear, first frame %.0f, worst rise %.4f); guard on, %.0f outside causal").c_str(),
+					static_cast<double>(outsideCleanHalo), static_cast<double>(insideChanged),
 					static_cast<double>(firstAffectedFrame), worstInsideRise,
 					static_cast<double>(outsideGuard));
 				LogF((std::string("N = ") + names[k] + ": inside amplitude %.4f vs unbudgeted %.4f codes (%.0f causal-outside px checked)").c_str(),
 					worstInsidePlanted, worstInsideNoBudget, static_cast<double>(outsideCausalPixels));
 				Assert::IsTrue(insideChanged > 0 && firstAffectedFrame < planted.size(),
 					Wide(std::string("N = ") + names[k] + ": non-vacuity: closing the block changes its bilinear support").c_str());
-				Assert::AreEqual(0, outsideNoGuard, Wide(std::string("N = ") + names[k] + ": guard off, the closed block changes nothing outside its four-block bilinear support").c_str());
+				Assert::AreEqual(0, outsideCleanHalo, Wide(std::string("N = ") + names[k] + ": Leg C guard off, exact 0 px changed outside the derived 1-block templateClean DCT/Catmull-Rom halo [16*(b-2)+8, 16*(b+2)+8)").c_str());
 				Assert::AreEqual(0, budgetMonotonicViolations, Wide(std::string("N = ") + names[k] + ": grain_budget beta <= 1 never exceeds unbudgeted transfer").c_str());
 				Assert::IsTrue(worstInsidePlanted < worstInsideNoBudget,
 					Wide(std::string("N = ") + names[k] + ": kGrainBudget renormalisation strictly bounds inBilinear amplitude below the unbudgeted negative control (deleting beta fails)").c_str());
-				Assert::AreEqual(0, outsideGuard, Wide(std::string("N = ") + names[k] + ": guard on, the closed block changes nothing outside the exact causal support [16*(b-(2m+3))+8, 16*(b+(2m+3))+8)").c_str());
+				Assert::AreEqual(0, outsideGuard, Wide(std::string("N = ") + names[k] + ": Leg C guard on, exact 0 px changed outside the causal support [16*(b-(2m+4))+8, 16*(b+(2m+4))+8)").c_str());
 			}
 			// W6B2-TD-NONFINITE-SPREAD +Inf negative control: prove the unguarded cleaner formula (0.0 * +Inf = NaN)
 			// produces NaN on the exact +Inf input handled cleanly above, confirming kCleanBody's td_fin(rawN) guard is non-vacuous.

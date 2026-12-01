@@ -1994,6 +1994,7 @@ namespace VideoProcessorTest
 					liveMod.SetFrame(st, seq, 1.0f / 24.0f);
 					AdaptiveDownscale::Upscale up;
 					up.on = true; up.wBase = 1.0f; up.nativeWidth = static_cast<float>(sw); up.nativeHeight = static_cast<float>(sh);
+					up.hasSafeFilter = ScalerKernels::ParseToken(st.upscaleSafe, up.safeFilter);
 					liveMod.SetUpscale(up);
 					AdaptiveDownscale::GrainLevelSource gl;
 					gl.level = cleanGrain; gl.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };

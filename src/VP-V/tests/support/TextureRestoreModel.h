@@ -497,11 +497,40 @@ namespace TextureRestoreModel
 					g.x = nv * n1Share; g.y = nv * n2Share; g.z = chgAcc * invL; g.w = 1.0;
 				}
 			const double allow = MeanAllowanceCodes(p.bitrateQuality, p.colorDepth);
+			// Mirror TextureRestore.cpp::REF_BODY: adapt Parseval white-noise band shares to spatially correlated
+			// (soft/optical) grain using the quietest tile in the 5x5 neighbourhood (kGrainNeighbourhood).
+			std::vector<double> tileF1(static_cast<size_t>(tw) * th, 1.0);
+			std::vector<double> tileF2(static_cast<size_t>(tw) * th, 0.0);
+			std::vector<double> tileG2Local(static_cast<size_t>(tw) * th, 0.0);
+			for (int ty = 0; ty < th; ++ty)
+				for (int tx = 0; tx < tw; ++tx)
+				{
+					double qBest = -1.0, qE1 = 0.0, qE2 = 0.0;
+					for (int dy = -kGrainNeighbourhood; dy <= kGrainNeighbourhood; ++dy)
+						for (int dx = -kGrainNeighbourhood; dx <= kGrainNeighbourhood; ++dx)
+						{
+							const Vec4& s = a.get(tx + dx, ty + dy);
+							const double qs = s.x + s.y;
+							if (qBest < 0.0 || qs < qBest) { qBest = qs; qE1 = s.x; qE2 = s.y; }
+						}
+					const size_t idx = static_cast<size_t>(ty) * tw + tx;
+					const Vec4& gt = grain.at(tx, ty);
+					if (qBest > 0.0)
+					{
+						tileF1[idx] = qE1 / qBest;
+						tileF2[idx] = qE2 / qBest;
+						tileG2Local[idx] = (std::max)(gt.y, (gt.x + gt.y) * tileF2[idx]);
+					}
+					else
+					{
+						tileG2Local[idx] = gt.y;
+					}
+				}
 			// A tile's low band changed: its change energy above the coding allowance plus the
-			// mid band's grain level times kLowChangeNoise.
-			auto changed = [&](int tx, int ty) {
+			// mid band's grain level times kLowChangeNoise (plus exact fade AC allowance on confirmed fades).
+			auto changed = [&](int tx, int ty, double fadeChgAllow = 0.0) {
 				const Vec4& g = grain.at(tx, ty);
-				return g.z > allow * allow + kLowChangeNoise * g.y;
+				return g.z > allow * allow + kLowChangeNoise * tileG2Local[static_cast<size_t>(ty) * tw + tx] + fadeChgAllow;
 			};
 			// FRAME: cut / fade.
 			bool flag = restartAll;
@@ -567,6 +596,15 @@ namespace TextureRestoreModel
 							sE1 += wgt * s.x; sE2 += wgt * s.y; sE3 += wgt * s.z;
 							sN1 += wgt * g.x; sN2 += wgt * g.y;
 						}
+					{
+						const size_t tidx = static_cast<size_t>(ty) * tw + tx;
+						const double sNSum = sN1 + sN2;
+						if (tileF2[tidx] > 0.0 || tileF1[tidx] < 1.0)
+						{
+							sN1 = (std::min)(sN1, sNSum * tileF1[tidx]);
+							sN2 = (std::max)(sN2, sNSum * tileF2[tidx]);
+						}
+					}
 					const double T1 = (std::max)(0.0, sE1 - kGrainExcess * sN1);
 					const double T2 = (std::max)(0.0, sE2 - kGrainExcess * sN2);
 					const double F = T2 / (T2 + sE3 + ft);
@@ -582,7 +620,10 @@ namespace TextureRestoreModel
 							old = field ? ref.bilinear(u, v) : ref.at(tx, ty);
 							old.x *= dec; old.y *= dec; old.z *= dec; old.w *= dec;
 							old.x *= keep2; old.y *= keep2; old.z *= keep2;   // U7 v3: the fade keep^2 on the energies only (not F), as the module
-							if (changed(tx, ty)) restart = true;
+							const double fadeK = std::sqrt(Clamp(keep2, 1e-6, 1.0));
+							const double fadeRatio = (1.0 - fadeK) / fadeK;
+							const double fadeChgAllow = fadeRatio * fadeRatio * sE3;
+							if (changed(tx, ty, fadeChgAllow)) restart = true;
 							if (F < kPullLo * old.w) restart = true;
 							if (T2 + ft < kMidLossLo * (old.z + ft)) restart = true;
 						}
@@ -928,6 +969,27 @@ namespace TextureRestoreModel
 						sE1 /= wSum; sE2 /= wSum; sE3 /= wSum;
 						sN1 /= wSum; sN2 /= wSum;
 					}
+					float qBest = -1.0f, qE1 = 0.0f, qE2 = 0.0f;
+					for (int dy = -kGrainNeighbourhood; dy <= kGrainNeighbourhood; ++dy)
+						for (int dx = -kGrainNeighbourhood; dx <= kGrainNeighbourhood; ++dx)
+						{
+							if (grain.get(tx + dx, ty + dy).x >= 0.0f)
+							{
+								const FVec4& qs = a.get(tx + dx, ty + dy);
+								const float sum = qs.x + qs.y;
+								if (qBest < 0.0f || sum < qBest) { qBest = sum; qE1 = qs.x; qE2 = qs.y; }
+							}
+						}
+					float g2Local = gt.y;
+					if (qBest > 0.0f)
+					{
+						const float f1 = qE1 / qBest;
+						const float f2 = qE2 / qBest;
+						const float sNSum = sN1 + sN2;
+						sN1 = (std::min)(sN1, sNSum * f1);
+						sN2 = (std::max)(sN2, sNSum * f2);
+						g2Local = (std::max)(gt.y, (gt.x + gt.y) * f2);
+					}
 					const float T1 = (std::max)(0.0f, sE1 - static_cast<float>(kGrainExcess) * sN1);
 					const float T2 = (std::max)(0.0f, sE2 - static_cast<float>(kGrainExcess) * sN2);
 					const float F = T2 / (T2 + sE3 + ft);
@@ -963,7 +1025,10 @@ namespace TextureRestoreModel
 							old.y *= dec * fadeKeep2;
 							old.z *= dec * fadeKeep2;
 							old.w *= dec;
-							if (gt.z > allow2 + static_cast<float>(kLowChangeNoise) * gt.y) restart = true;
+							const float fadeK = std::sqrt((std::max)(1e-6f, (std::min)(1.0f, fadeKeep2)));
+							const float fadeRatio = (1.0f - fadeK) / fadeK;
+							const float fadeChgAllow = fadeRatio * fadeRatio * sE3;
+							if (gt.z > allow2 + static_cast<float>(kLowChangeNoise) * g2Local + fadeChgAllow) restart = true;
 							if (F < static_cast<float>(kPullLo) * old.w) restart = true;
 							if (T2 + ft < static_cast<float>(kMidLossLo) * (old.z + ft)) restart = true;
 						}
