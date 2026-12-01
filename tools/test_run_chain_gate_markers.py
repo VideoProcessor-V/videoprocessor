@@ -48,20 +48,58 @@ def matches(marker, patterns):
     return [p for p in patterns if fnmatch.fnmatchcase(probe, p.upper())]
 
 
+_CPP_TOKEN = re.compile(
+    r"//[^\n]*"
+    r"|/\*[\s\S]*?\*/"
+    r'|(?:u8|[uUL])?R"([^()\s\\]{0,16})\([\s\S]*?\)\1"'
+    r'|"(?:[^"\\\n]|\\.)*"'
+    r"|(?<![0-9A-Za-z_])(?:u8|[uUL])?'(?:\\(?:[0-7]{1,3}|x[0-9A-Fa-f]+|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.)|[^'\\\n]){1,4}'"
+)
+
+
+def _blank_keep_newlines(s):
+    return re.sub(r"[^\r\n]", " ", s)
+
+
+def strip_comments(text):
+    """Strip C++ // and /* */ comments (preserving newlines and string literals)."""
+    def _repl(m):
+        s = m.group(0)
+        return _blank_keep_newlines(s) if s.startswith(("//", "/*")) else s
+    return _CPP_TOKEN.sub(_repl, text)
+
+
+def strip_comments_and_strings(text):
+    """Strip C++ comments, raw strings, strings and char literals (preserving lengths and newlines)."""
+    def _repl(m):
+        s = m.group(0)
+        if s.startswith(("//", "/*")):
+            return _blank_keep_newlines(s)
+        if s.endswith("'"):
+            q = s.index("'")
+            return s[:q + 1] + " " * (len(s) - q - 2) + "'"
+        return '"' + _blank_keep_newlines(s[1:-1]) + '"'
+    return _CPP_TOKEN.sub(_repl, text)
+
+
 def function_body(text, signature):
-    at = text.find(signature)
+    clean = strip_comments(text)
+    plain = strip_comments_and_strings(text)
+    at = plain.find(signature)
     if at < 0:
         return ""
-    start = text.find("{", at)
+    start = plain.find("{", at)
+    if start < 0:
+        return ""
     depth = 0
-    for i in range(start, len(text)):
-        if text[i] == "{":
+    for i in range(start, len(plain)):
+        if plain[i] == "{":
             depth += 1
-        elif text[i] == "}":
+        elif plain[i] == "}":
             depth -= 1
             if depth == 0:
-                return text[start:i + 1]
-    return text[start:]
+                return clean[start:i + 1]
+    return clean[start:]
 
 
 def kind_markers(prereq):
@@ -90,11 +128,17 @@ def literal_markers():
 
 
 def test_method_body(harness, name):
-    at = harness.find("TEST_METHOD(%s)" % name)
-    if at < 0:
+    body = function_body(harness, "TEST_METHOD(%s)" % name)
+    if not body:
         raise AssertionError("TEST_METHOD(%s) not found" % name)
-    ends = [i for i in (harness.find("BEGIN_TEST_METHOD_ATTRIBUTE(", at + 1), harness.find("TEST_METHOD(", at + 1)) if i > 0]
-    return harness[at:min(ends) if ends else len(harness)]
+    return body
+
+
+def gate_marker_regex(gate_text):
+    m = re.search(r"\$markerPattern\s*=\s*'([^']+)'", gate_text)
+    if not m:
+        raise AssertionError("$markerPattern not found in run_chain_gate.ps1")
+    return m.group(1)
 
 
 class GateMarkerClassification(unittest.TestCase):
@@ -120,25 +164,56 @@ class GateMarkerClassification(unittest.TestCase):
         unclassified = sorted("%s (%s)" % (m, w) for m, w in emitted.items() if not matches(m, self.gpu + self.not_run))
         self.assertEqual(unclassified, [], "markers in neither $gpuEvidence nor $notRunKinds")
 
+    def test_gate_marker_regex_matches_every_emitted_marker_including_digits(self):
+        pat = gate_marker_regex(self.gate)
+        # Regression pin: SKIP-FORK-ONLY-PL0004 contains digits and must match the gate's marker extraction regex.
+        m = re.search(pat, "SKIP-FORK-ONLY-PL0004 SomeTest: beta host only")
+        self.assertIsNotNone(m, "gate marker regex must match SKIP-FORK-ONLY-PL0004")
+        self.assertEqual(m.group(0), "SKIP-FORK-ONLY-PL0004 SomeTest")
+        self.assertTrue(matches("SKIP-FORK-ONLY-PL0004", self.not_run))
+        emitted = set(self.kinds.values()) | set(literal_markers())
+        for marker in sorted(emitted):
+            with self.subTest(marker=marker):
+                hit = re.search(pat, marker + " SomeTest")
+                self.assertIsNotNone(hit, "gate marker regex dropped %s" % marker)
+                self.assertEqual(hit.group(0), marker + " SomeTest")
+
     def test_no_marker_is_in_both_lists(self):
         for marker in set(self.kinds.values()) | set(literal_markers()):
             with self.subTest(marker=marker):
                 self.assertFalse(matches(marker, self.gpu) and matches(marker, self.not_run))
 
-    def test_baseline_markers_fail_the_gate(self):
-        for marker in ("SKIP-NO-BASELINE", "SKIP-INCOMPATIBLE-BASELINE"):
+    def test_baseline_and_gpu_evidence_markers_fail_the_gate(self):
+        for marker in ("SKIP-NO-BASELINE", "SKIP-INCOMPATIBLE-BASELINE", "SKIP-READBACK", "SKIP-NO-BEFORE"):
             with self.subTest(marker=marker):
                 self.assertIn(marker + " *", self.gpu)
                 self.assertEqual(matches(marker, self.not_run), [])
 
+    def test_gate_fails_on_no_gpu_and_requires_hardware_before_vstest(self):
+        text = self.gate
+        self.assertRegex(text, r"\$noGpu\.Count -gt 0[^\n]*Chain gate: FAILED[^\n]*exit 1")
+        self.assertRegex(text, r"\$unknownMarkers\.Count -gt 0[^\n]*Chain gate: FAILED[^\n]*exit 1")
+        self.assertIn('$env:VP_TEST_REQUIRE_HARDWARE = "1"', text)
+        self.assertLess(text.index('$env:VP_TEST_REQUIRE_HARDWARE = "1"'), text.index("& $vstest.FullName"),
+                        "VP_TEST_REQUIRE_HARDWARE=1 must be set before vstest runs")
+
     def test_the_identity_tests_reference_dll_kinds_fail_the_gate(self):
         harness = read(HARNESS)
-        helper_kinds = set(re.findall(r"Kind::(\w+)", function_body(self.prereq, "std::string BaselineRendererProblem(")))
+        problem_code = strip_comments_and_strings(function_body(self.prereq, "std::string BaselineRendererProblem("))
+        helper_kinds = set(re.findall(r"Kind::(\w+)", problem_code))
+        self.assertTrue(helper_kinds, "no Kind:: found in BaselineRendererProblem")
+        # Pin that BaselineRendererOrSkip forwards the out-param `kind` from BaselineRendererProblem straight to RequireOrSkip.
+        wrapper_code = strip_comments_and_strings(function_body(self.prereq, "bool BaselineRendererOrSkip("))
+        prob_call = re.search(r"\bBaselineRendererProblem\s*\([^;]*,\s*(\w+)\s*\)", wrapper_code)
+        self.assertIsNotNone(prob_call, "BaselineRendererOrSkip must call BaselineRendererProblem(..., kind)")
+        kind_var = prob_call.group(1)
+        self.assertRegex(wrapper_code, r"\bRequireOrSkip\s*\(\s*" + re.escape(kind_var) + r"\s*,",
+                         "BaselineRendererOrSkip must forward kind from BaselineRendererProblem to RequireOrSkip")
         for name in IDENTITY_TESTS:
             with self.subTest(test=name):
-                body = test_method_body(harness, name)
-                kinds = set(re.findall(r"RequireOrSkip\(\s*HardwarePrerequisites::Kind::(\w+)", body))
-                if "BaselineRendererOrSkip(" in body:
+                body_code = strip_comments_and_strings(test_method_body(harness, name))
+                kinds = set(re.findall(r"RequireOrSkip\(\s*HardwarePrerequisites::Kind::(\w+)", body_code))
+                if "BaselineRendererOrSkip(" in body_code:
                     kinds |= helper_kinds
                 self.assertTrue(kinds, "no reference-DLL prerequisite found in %s" % name)
                 for kind in sorted(kinds):

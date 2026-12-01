@@ -11,21 +11,50 @@ and fails on their skip markers. Static checks (no vstest, no GPU), as test_run_
 """
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_run_chain_gate_markers import GATE, HARNESS, PREREQ, ROOT, function_body, gate_list, matches, read
+from test_run_chain_gate_markers import (
+    GATE, HARNESS, PREREQ, ROOT, function_body, gate_list, matches, read, strip_comments,
+)
 
 METER_TESTS = (
     (os.path.join(ROOT, "src", "VP-V", "modules", "output", "calibration_lut", "tests", "CalibrationMeterTests.cpp"),
-     "RealMeterReadsThroughSpotread", "Meter"),
+     "RealMeterReadsThroughSpotread", "Meter", "MeterHardware"),
     (os.path.join(ROOT, "src", "VP-V", "modules", "output", "calibration_lut", "tests", "CalibrationPhase2Tests.cpp"),
-     "ProjectorRestoreOnTheRealPort", "Projector"),
+     "ProjectorRestoreOnTheRealPort", "Projector", "ProjectorHardware"),
     (os.path.join(ROOT, "src", "VP-V", "modules", "output", "calibration_lut", "tests", "CalibrationPhase2Tests.cpp"),
-     "RecordRealSpotreadTranscript", "Meter"),
+     "RecordRealSpotreadTranscript", "Meter", "MeterHardware"),
 )
 HDR_LEG = "CalibrationToneCurveReportedWithTheOutput_HdrLeg"
+
+
+def run_gate_on_trx(trx_xml, *extra_args):
+    """Run tools/run_chain_gate.ps1 -EvaluateTrx on a synthetic TRX XML string and return (returncode, stdout, stderr)."""
+    with tempfile.NamedTemporaryFile("w", suffix=".trx", encoding="utf-8", delete=False) as tf:
+        tf.write(trx_xml)
+        trx_path = tf.name
+    try:
+        cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", GATE, "-EvaluateTrx", trx_path]
+        cmd.extend(extra_args)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        return p.returncode, p.stdout, p.stderr
+    finally:
+        try:
+            os.remove(trx_path)
+        except OSError:
+            pass
+
+
+def make_trx(results_xml):
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">\n'
+        '  <Results>\n' + results_xml + '\n  </Results>\n</TestRun>\n'
+    )
 
 
 def case_returns(cpp, function, kind):
@@ -65,10 +94,25 @@ class HdrLegIsKnownRed(unittest.TestCase):
 
 
 class CalibrationJob(unittest.TestCase):
-    def test_meter_and_projector_tests_use_their_kinds(self):
-        for path, test, kind in METER_TESTS:
-            body = function_body(read(path), "TEST_METHOD(" + test + ")")
-            self.assertRegex(body, r"RequireOrSkip\(\s*HardwarePrerequisites::Kind::" + kind + r"\b", test)
+    def test_meter_and_projector_tests_use_their_kinds_and_categories(self):
+        for path, test, kind, category in METER_TESTS:
+            with self.subTest(test=test, kind=kind, category=category):
+                src = read(path)
+                body = function_body(src, "TEST_METHOD(" + test + ")")
+                self.assertRegex(body, r"RequireOrSkip\(\s*HardwarePrerequisites::Kind::" + kind + r"\b", test)
+                clean = strip_comments(src)
+                attr_rx = (
+                    r"BEGIN_TEST_METHOD_ATTRIBUTE\(\s*" + re.escape(test) + r"\s*\)"
+                    r"([\s\S]*?)"
+                    r"END_TEST_METHOD_ATTRIBUTE\(\s*\)"
+                )
+                m = re.search(attr_rx, clean)
+                self.assertIsNotNone(m, "%s missing BEGIN_TEST_METHOD_ATTRIBUTE block" % test)
+                self.assertRegex(
+                    m.group(1),
+                    r'TEST_METHOD_ATTRIBUTE\(\s*L"Category"\s*,\s*L"' + re.escape(category) + r'"\s*\)',
+                    "%s missing Category=%s attribute" % (test, category),
+                )
 
     def test_calibration_switch_selects_requires_and_fails_on_skips(self):
         gate = read(GATE)
@@ -87,6 +131,77 @@ class CalibrationJob(unittest.TestCase):
         cpp = read(PREREQ)
         self.assertEqual(case_returns(cpp, "bool Required(Kind kind)", "Meter"), "VP_TEST_REQUIRE_METER")
         self.assertEqual(case_returns(cpp, "bool Required(Kind kind)", "Projector"), "VP_TEST_REQUIRE_PROJECTOR")
+
+
+class TrxClassifierExecution(unittest.TestCase):
+    """Real PowerShell execution of run_chain_gate.ps1's TRX outcome/marker classifier on synthetic TRX files."""
+
+    def test_known_red_hdr_leg_errorinfo_is_known_and_passes(self):
+        trx = make_trx(
+            '    <UnitTestResult testName="RealGpuPassingTest" outcome="Passed">\n'
+            '      <Output><StdOut>ok</StdOut></Output>\n'
+            '    </UnitTestResult>\n'
+            '    <UnitTestResult testName="' + HDR_LEG + '" outcome="Failed">\n'
+            '      <Output><ErrorInfo><Message>Assert failed. SKIP-NO-PQ-OUTPUT ' + HDR_LEG
+            + ': SDR output (VP_TEST_REQUIRE_HARDWARE=1 or VP_TEST_REQUIRE_ALL=1: a missing precondition fails)'
+            '</Message></ErrorInfo></Output>\n'
+            '    </UnitTestResult>'
+        )
+        rc, out, err = run_gate_on_trx(trx)
+        self.assertEqual(rc, 0, "stdout:\n%s\nstderr:\n%s" % (out, err))
+        self.assertIn("KNOWN FAILURE (Failed): " + HDR_LEG, out)
+        self.assertIn("0 new failure(s), 1 known failure(s)", out)
+        self.assertNotIn("GPU evidence missing", out)
+        self.assertIn("Chain gate: PASSED", out)
+
+    def test_passed_test_logging_skip_no_pq_output_fails_gate(self):
+        for tag in ("StdOut", "DebugTrace"):
+            with self.subTest(stream=tag):
+                trx = make_trx(
+                    '    <UnitTestResult testName="' + HDR_LEG + '" outcome="Passed">\n'
+                    '      <Output><' + tag + '>SKIP-NO-PQ-OUTPUT ' + HDR_LEG + ': SDR output</' + tag + '></Output>\n'
+                    '    </UnitTestResult>'
+                )
+                rc, out, err = run_gate_on_trx(trx)
+                self.assertEqual(rc, 1, "stdout:\n%s\nstderr:\n%s" % (out, err))
+                self.assertIn("GPU evidence missing (skipped, fails the gate): SKIP-NO-PQ-OUTPUT " + HDR_LEG, out)
+                self.assertIn("Chain gate: FAILED", out)
+
+    def test_passed_test_logging_readback_or_no_before_fails_gate(self):
+        for marker in ("SKIP-READBACK OccludedTest", "SKIP-NO-BEFORE TimingTest"):
+            with self.subTest(marker=marker):
+                trx = make_trx(
+                    '    <UnitTestResult testName="SomeGpuTest" outcome="Passed">\n'
+                    '      <Output><StdOut>' + marker + ': reason</StdOut></Output>\n'
+                    '    </UnitTestResult>'
+                )
+                rc, out, err = run_gate_on_trx(trx)
+                self.assertEqual(rc, 1, "stdout:\n%s\nstderr:\n%s" % (out, err))
+                self.assertIn("GPU evidence missing (skipped, fails the gate): " + marker, out)
+                self.assertIn("Chain gate: FAILED", out)
+
+    def test_fork_only_pl0004_matches_not_run_and_unclassified_fails_closed(self):
+        trx_ok = make_trx(
+            '    <UnitTestResult testName="ForkOnlyTest" outcome="Passed">\n'
+            '      <Output><StdOut>SKIP-FORK-ONLY-PL0004 ForkOnlyTest: beta host only</StdOut></Output>\n'
+            '    </UnitTestResult>'
+        )
+        rc, out, err = run_gate_on_trx(trx_ok)
+        self.assertEqual(rc, 0, "stdout:\n%s\nstderr:\n%s" % (out, err))
+        self.assertIn("marker: SKIP-FORK-ONLY-PL0004 ForkOnlyTest", out)
+        self.assertIn("evidence not run", out)
+        self.assertNotIn("unclassified", out)
+        self.assertIn("Chain gate: PASSED", out)
+
+        trx_bad = make_trx(
+            '    <UnitTestResult testName="BogusSkipTest" outcome="Passed">\n'
+            '      <Output><StdOut>SKIP-INVENTED-99 BogusSkipTest: unknown skip</StdOut></Output>\n'
+            '    </UnitTestResult>'
+        )
+        rc2, out2, err2 = run_gate_on_trx(trx_bad)
+        self.assertEqual(rc2, 1, "stdout:\n%s\nstderr:\n%s" % (out2, err2))
+        self.assertIn("unclassified skip marker (fails the gate): SKIP-INVENTED-99 BogusSkipTest", out2)
+        self.assertIn("Chain gate: FAILED", out2)
 
 
 if __name__ == "__main__":

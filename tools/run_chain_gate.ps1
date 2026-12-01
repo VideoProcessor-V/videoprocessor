@@ -83,19 +83,26 @@ param(
     [string]$BillRendererDll ="D:\codex\baselines\bill-a591ad3b5\vprenderer\VideoProcessorVPRenderer.dll",
     [switch]$LoopTier,           # after the gate, also run the loop tier (tools/looprig/run_loop_tier.ps1) when a rig is present; no rig = SKIP-NO-RIG, not a failure
     [string]$LoopTierMode = "1080p60",
-    [switch]$LenientDelay        # the delay gate reports instead of failing (VP_DELAY_GATE_STRICT off)
+    [switch]$LenientDelay,       # the delay gate reports instead of failing (VP_DELAY_GATE_STRICT off)
+    [string]$EvaluateTrx = ""    # evaluate an existing TRX through the gate's outcome/marker classifier without running vstest (for offline checks & self-tests)
 )
 $ErrorActionPreference = "Stop"
+$dedicatedJobs = @()
+if ($Footage) { $dedicatedJobs += 'Footage' }
+if ($Corpus) { $dedicatedJobs += 'Corpus' }
+if ($Bench) { $dedicatedJobs += 'Bench' }
+$onScreenRequested = $OnScreen -or $env:VP_TEST_HARNESS_ONSCREEN -eq "1"
+$rigMismatch = $false
+$referenceDlls = @()
+if ($EvaluateTrx) {
+    $trx = $EvaluateTrx
+} else {
 # The hardware set comes from tools/gen_test_filters.py (manifest tools/test-categories.json), never
 # from a copy here; a generator failure stops the gate. -Names still narrows by name on top.
 . (Join-Path $PSScriptRoot "test_filters.ps1")
 $clauses = @()
 if (-not $NoHarness) { $clauses += Get-VpTestFilter -Kind gpu -Categories GpuHardware, GpuOnScreen }
 if ($GpuWarp) { $clauses += Get-VpTestFilter -Kind gpuwarp }
-$dedicatedJobs = @()
-if ($Footage) { $dedicatedJobs += 'Footage' }
-if ($Corpus) { $dedicatedJobs += 'Corpus' }
-if ($Bench) { $dedicatedJobs += 'Bench' }
 foreach ($job in $dedicatedJobs) { $clauses += Get-VpTestFilter -Kind gpu -Categories $job }
 # W6 fix B2 (waiver-full part 02 item 6, 36b519dcf): the real meter / projector tests (Kind::Meter / Kind::Projector) run only here,
 # with their REQUIRE variables set, so a missing or broken spotread / projector path fails instead of skip-passing.
@@ -165,13 +172,11 @@ try {
     }
 }
 catch { "WARNING: could not determine which adapter drives the primary display ($($_.Exception.Message)); timing tests may be invalid." }
-$onScreenRequested = $OnScreen -or $env:VP_TEST_HARNESS_ONSCREEN -eq "1"
 $env:VP_TEST_GPU = "hardware"; $env:VP_TEST_ADAPTER = $Adapter; $env:VP_TEST_REQUIRE_GPU = "1"
 # The delay gate is strict (owner 2026-10-24: the same total at every rate, render_ahead off);
 # the identity tests run against the reference builds below (a missing one fails its test).
 if (-not $LenientDelay) { $env:VP_DELAY_GATE_STRICT = "1" }
 # Reference renderers (W6 fix A1): set when the file exists, else left unset (the identity test then fails); path + sha256 printed.
-$referenceDlls = @()
 foreach ($ref in @(@("VP_TEST_BASELINE_RENDERER_DLL", $BaselineRendererDll, "baseline"), @("VP_TEST_BILL_RENDERER_DLL", $BillRendererDll, "Bill"))) {
     [Environment]::SetEnvironmentVariable($ref[0], $null)
     if ($ref[1] -and (Test-Path -LiteralPath $ref[1] -PathType Leaf)) {
@@ -221,6 +226,7 @@ try {
 finally {
     foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
 }
+}
 if (-not (Test-Path $trx)) { "Chain gate: no TRX written"; exit 1 }
 [xml]$x = Get-Content $trx -Raw
 $results = @($x.TestRun.Results.UnitTestResult)
@@ -267,27 +273,46 @@ if ($rigNoTiming.Count -gt 0) {
     "Chain gate: $($rigNoTiming.Count) of those failure(s) (including suspected) are 'rig: no display timing' (the display gave VP no frame statistics; timing tests are invalid on this rig, see the WARNING at the start)"
 }
 # Markers: "SKIP-<KIND> <name>", the colon form "SKIP-<KIND>: <text>" (normalised to a space) and the "SKIPPED: <text>" lines
-# the net runner tests log. Nothing that skipped is silent: every marker is echoed and classified below.
-$markers = @(Select-String -Path $trx -Pattern 'SKIP-[A-Z-]+[ :]+[A-Za-z0-9_]+|SKIPPED[ :][^\r\n<]{0,80}' -AllMatches | ForEach-Object { $_.Matches } |
-    ForEach-Object { ($_.Value -replace '^(SKIP-[A-Z-]+):\s*', '$1 ') } | Sort-Object -Unique)
+# the net runner tests log. Extracted ONLY from <Output><StdOut> / <Output><DebugTrace> of Passed <UnitTestResult> elements
+# (never <ErrorInfo><Message> of failed/known-red tests, so a known-red Assert::Fail("SKIP-NO-PQ-OUTPUT ...") is classified as
+# KNOWN and does not trip $noGpu, while any Passed test logging SKIP-NO-PQ-OUTPUT still fails $noGpu).
+$markerPattern = 'SKIP-[A-Z0-9-]+[ :]+[A-Za-z0-9_]+|SKIPPED[ :][^\r\n<]{0,80}'
+$markers = @(
+    $results | Where-Object { $_.outcome -eq "Passed" } | ForEach-Object {
+        if ($_.Output) {
+            foreach ($stream in @($_.Output.StdOut, $_.Output.DebugTrace)) {
+                $txt = if ($stream -is [System.Xml.XmlNode]) { $stream.InnerText } else { [string]$stream }
+                if ($txt) {
+                    [regex]::Matches($txt, $markerPattern) | ForEach-Object {
+                        ($_.Value -replace '^(SKIP-[A-Z0-9-]+):\s*', '$1 ')
+                    }
+                }
+            }
+        }
+    } | Sort-Object -Unique
+)
 $markers | ForEach-Object { "  marker: $_" }
 # A skipped GPU-required test passes natively (CppUnitTest has no Inconclusive), so the gate fails on every marker that means
 # GPU evidence was not produced: no GPU/hardware, no baseline renderer (identity-vs-baseline tests), incompatible baseline, no
-# original shader/motion engine/filter clip, and "SKIPPED" lines that name the GPU switch or timer queries.
-$gpuEvidence = @("SKIP-NO-GPU *", "SKIP-NO-HARDWARE *", "SKIP-NO-BASELINE *", "SKIP-INCOMPATIBLE-BASELINE *", "SKIP-NO-PQ-OUTPUT *", "SKIP-NO-ORIGINAL *", "SKIP-NO-ENGINE *", "SKIP-NO-CLIP *",
+# PQ output, no original shader/motion engine/filter clip, occluded/failed readback, missing before timing reference, and
+# "SKIPPED" lines that name the GPU switch or timer queries.
+$gpuEvidence = @("SKIP-NO-GPU *", "SKIP-NO-HARDWARE *", "SKIP-NO-BASELINE *", "SKIP-INCOMPATIBLE-BASELINE *", "SKIP-NO-PQ-OUTPUT *",
+    "SKIP-NO-ORIGINAL *", "SKIP-NO-ENGINE *", "SKIP-NO-CLIP *", "SKIP-READBACK *", "SKIP-NO-BEFORE *",
     "SKIPPED*VP_TEST_GPU*", "SKIPPED*timer quer*")
 $noGpu = @($markers | Where-Object { $m = $_; @($gpuEvidence | Where-Object { $m -like $_ }).Count -gt 0 })
 $noGpu | ForEach-Object { "  GPU evidence missing (skipped, fails the gate): $_" }
-# Inputs the rig may lack, display-limited checks and opt-ins: listed as not run, not failed. Anything else is listed too.
-# W6 fix A1: SKIP-FORK-ONLY-PL0004 (Beta-host evidence), SKIP-PARKED-NETS (owner-parked) and SKIP-NO-BEFORE (timing reference
-# absent; fails under VP_TEST_REQUIRE_SPEEDUP=1) were unclassified (listed, not failed) and are labelled here, unchanged in effect.
-# tools/test_run_chain_gate_markers.py fails when a marker a test can emit is in neither list.
+# Inputs the rig may lack, display-limited checks and opt-ins: listed as not run, not failed.
+# SKIP-READBACK (DXGI occlusion / broken readback) and SKIP-NO-BEFORE (fails under VP_TEST_REQUIRE_HARDWARE=1 since B2 9ae9551be)
+# are in $gpuEvidence above. SKIP-FORK-ONLY-PL0004 (Beta-host evidence) and SKIP-PARKED-NETS (owner-parked) stay listed here.
+# tools/test_run_chain_gate_markers.py fails when a marker a test can emit is in neither list; runtime unclassified markers also fail closed.
 $notRunKinds = @("SKIP-NO-CORPUS *", "SKIP-NO-FOOTAGE *", "SKIP-NO-LOOPBACK *", "SKIP-NO-RECORDINGS *", "SKIP-NO-METER *", "SKIP-NO-PROJECTOR *",
-    "SKIP-READBACK *", "SKIP-OPT-IN *", "SKIP-NO-DISPLAY-TIMING *", "SKIP-FORK-ONLY-PL0004 *", "SKIP-PARKED-NETS *",
-    "SKIP-NO-BEFORE *", "SKIPPED*")
+    "SKIP-OPT-IN *", "SKIP-NO-DISPLAY-TIMING *", "SKIP-FORK-ONLY-PL0004 *", "SKIP-PARKED-NETS *", "SKIPPED*")
+$unknownMarkers = @()
 $markers | Where-Object { $m = $_; $noGpu -notcontains $m } | ForEach-Object {
+    $m = $_
     $isNotRun = @($notRunKinds | Where-Object { $m -like $_ }).Count -gt 0
-    if ($isNotRun) { "  evidence not run (input absent / display or opt-in limited): $m" } else { "  unclassified skip marker (not run, review): $m" }
+    if ($isNotRun) { "  evidence not run (input absent / display or opt-in limited): $m" }
+    else { $unknownMarkers += $m; "  unclassified skip marker (fails the gate): $m" }
 }
 # A requested dedicated job whose test skipped produced no evidence: the markers fail the gate (the tests themselves
 # fail under the REQUIRE env; this catches a bespoke log-and-return that bypasses RequireOrSkip).
@@ -301,7 +326,7 @@ if ($onScreenRequested) {
     $noTiming = @($markers | Where-Object { $_ -like "SKIP-NO-DISPLAY-TIMING *" })
     $noTiming | ForEach-Object { "  on-screen run without display timing (inconclusive, fails the gate): $_" }
 }
-if ($results.Count -eq 0 -or $bad.Count -gt 0 -or $noGpu.Count -gt 0 -or $noDedicated.Count -gt 0 -or $noTiming.Count -gt 0) { "Chain gate: FAILED"; exit 1 }
+if ($results.Count -eq 0 -or $bad.Count -gt 0 -or $noGpu.Count -gt 0 -or $unknownMarkers.Count -gt 0 -or $noDedicated.Count -gt 0 -or $noTiming.Count -gt 0) { "Chain gate: FAILED"; exit 1 }
 if ($LoopTier) {
     # The loop tier holds D:\codex\GPU-QUIET itself and runs unattended; SKIP-NO-RIG (exit 0) is reported, not failed.
     & (Join-Path $PSScriptRoot "looprig\run_loop_tier.ps1") -Mode $LoopTierMode -AllowBattery:$AllowBattery -BuildDir (Split-Path -Parent $Dll) | ForEach-Object { "$_" }

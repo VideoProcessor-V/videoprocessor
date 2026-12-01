@@ -149,15 +149,6 @@
   },
   {
    "file": "src/VP-V/tests/VpLutGpuTestSupport.h",
-   "symbol": "Write",
-   "line": 155,
-   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:101 Write",
-   "similarity": 1.0,
-   "reason": "member of a local fixture class: not a shared computation (a Write method of this file's own test class, matching the Bill fixture's method of the same name)",
-   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
-  },
-  {
-   "file": "src/VP-V/tests/VpLutGpuTestSupport.h",
    "symbol": "Callback",
    "line": 244,
    "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:190 Callback",

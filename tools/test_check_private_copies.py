@@ -479,8 +479,35 @@ class TestCopies(unittest.TestCase):
         self.assertEqual(N1.main(["--strict", "--root", self.tree([self.entry(symbol="readByte")])]), 1)
 
     def test_declaration_needs_reason_and_decision(self):
-        viol = N1.compare_test_copies([], {"declared": [self.entry(decision="")]})[0]
-        self.assertTrue(any(v.startswith("DECLARED-INCOMPLETE") for v in viol))
+        for field in ("file", "symbol", "origin", "reason", "decision"):
+            for blank in ("", "   "):
+                with self.subTest(field=field, blank=repr(blank)):
+                    viol = N1.compare_test_copies([], {"declared": [self.entry(**{field: blank})]})[0]
+                    self.assertTrue(any(v.startswith("DECLARED-INCOMPLETE") and v.endswith("lacks " + field) for v in viol), viol)
+        # Origin with empty file path before ':' is also incomplete.
+        viol = N1.compare_test_copies([], {"declared": [self.entry(origin=":2 readBytes")]})[0]
+        self.assertTrue(any(v.startswith("DECLARED-INCOMPLETE") and v.endswith("lacks origin") for v in viol), viol)
+
+    def test_duplicate_declaration_is_rejected(self):
+        dup_exact = [self.entry(), self.entry()]
+        viol = N1.compare_test_copies([], {"declared": dup_exact})[0]
+        self.assertTrue(any(v.startswith("DECLARED-DUPLICATE") for v in viol), viol)
+        self.assertEqual(N1.main(["--strict", "--root", self.tree(dup_exact)]), 1)
+        # Same (file, symbol, origin_file) with a different origin line number is also a duplicate.
+        dup_same_origin_file = [self.entry(), self.entry(origin=self.BILL + ":99 readBytes")]
+        viol2 = N1.compare_test_copies([], {"declared": dup_same_origin_file})[0]
+        self.assertTrue(any(v.startswith("DECLARED-DUPLICATE") for v in viol2), viol2)
+        self.assertEqual(N1.main(["--strict", "--root", self.tree(dup_same_origin_file)]), 1)
+
+    def test_origin_file_mismatch_is_rejected(self):
+        wrong_origin = [self.entry(origin="src/VideoProcessor-Test/OtherBillTests.cpp:2 readBytes")]
+        root = self.tree(wrong_origin)
+        viol = N1.compare_test_copies(N1.scan_test_copies(root), N1.load_declared(root))[0]
+        self.assertTrue(any(v.startswith("UNDECLARED-TEST-COPY") for v in viol), viol)
+        self.assertEqual(N1.main(["--strict", "--root", root]), 1)
+        # Matching origin file (even if the line number shifted) passes.
+        shifted_line = [self.entry(origin=self.BILL + ":999 readBytes")]
+        self.assertEqual(N1.main(["--strict", "--root", self.tree(shifted_line)]), 0)
 
     def test_declared_entry_without_a_copy_is_only_reported(self):
         # An entry for a branch that has not landed (TD A2's copies) does not fail; it is listed as not in this tree.
@@ -494,8 +521,67 @@ class TestCopies(unittest.TestCase):
         self.assertEqual(N1.scan_test_copies(self.tree(vpv_text=own)), [])
 
     def test_a_near_identical_copy_is_a_copy(self):
-        near = "// VP-V\n" + self.HELPER.replace("return file.readAll();", "return file.readAll(); ")
-        self.assertEqual(len(N1.scan_test_copies(self.tree(vpv_text=near))), 1)
+        import difflib
+        # Real non-whitespace token edit so SequenceMatcher ratio lies strictly in [T_SIMILARITY, 1.0).
+        near = "// VP-V\n" + self.HELPER.replace("file", "fh")
+        bill_body = N1.function_defs(self.HELPER)[0][1]
+        near_body = N1.function_defs(near)[0][1]
+        self.assertNotEqual(bill_body, near_body, "must exercise difflib, not exact-match fast path")
+        ratio = difflib.SequenceMatcher(None, near_body, bill_body, autojunk=False).ratio()
+        self.assertGreaterEqual(ratio, N1.T_SIMILARITY)
+        self.assertLess(ratio, 1.0)
+        hits = N1.scan_test_copies(self.tree(vpv_text=near))
+        self.assertEqual(len(hits), 1)
+        self.assertGreaterEqual(hits[0]["ratio"], N1.T_SIMILARITY)
+        self.assertLess(hits[0]["ratio"], 1.0)
+        # Negative control: a similar-looking body with ratio strictly below T_SIMILARITY (0.90) is not flagged.
+        below = ("// VP-V\nstatic QByteArray readBytes(const QString& path)\n{\n"
+                 "    QFile fh(path);\n"
+                 "    if (!fh.open(QIODevice::ReadOnly | QIODevice::Text)) return {};\n"
+                 "    return fh.readAll();\n}\n")
+        below_body = N1.function_defs(below)[0][1]
+        neg_ratio = difflib.SequenceMatcher(None, below_body, bill_body, autojunk=False).ratio()
+        self.assertGreater(neg_ratio, 0.70)
+        self.assertLess(neg_ratio, N1.T_SIMILARITY)
+        self.assertEqual(N1.scan_test_copies(self.tree(vpv_text=below)), [])
+
+    def test_raw_strings_and_char_literals_are_stripped(self):
+        raw_and_chars = (
+            'const char* kGlsl = R"GLSL(\n'
+            'static QByteArray readBytes(const QString& path) {\n'
+            '    QFile file(path);\n'
+            '    if (!file.open(QIODevice::ReadOnly)) return QByteArray();\n'
+            '    return file.readAll();\n'
+            '{\n'
+            ')GLSL";\n'
+            "static int countBraces(char c) {\n"
+            "    if (c == '{' || c == '}' || c == '\"') return 1'000'000;\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        # A copy only inside a raw string must not trigger; braces in raw strings/char literals must not break parsing.
+        self.assertEqual(N1.scan_test_copies(self.tree(vpv_text=raw_and_chars)), [])
+        # A real copy placed after the raw string and char-literal function is still detected at its exact line number.
+        with_copy = raw_and_chars + "\n" + self.HELPER
+        expected_line = raw_and_chars.count("\n") + 2
+        hits = N1.scan_test_copies(self.tree(vpv_text=with_copy))
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["symbol"], "readBytes")
+        self.assertEqual(hits[0]["line"], expected_line)
+
+    def test_is_vpv_test_catches_tests_outside_tests_folder(self):
+        outside = M + "repair/RepairStackOrderTests.cpp"
+        self.assertTrue(N1._is_vpv_test(outside))
+        self.assertTrue(N1._is_vpv_test(M + "repair/SingleTest.cpp"))
+        self.assertFalse(N1._is_vpv_test(M + "control/config/ConfigProd.cpp"))
+        root = make_tree({
+            self.BILL: "// Bill\n" + self.HELPER,
+            outside: "// VP-V test outside /tests/\n" + self.HELPER,
+            M + "control/config/ConfigProd.cpp": self.HELPER,
+        })
+        hits = N1.scan_test_copies(root)
+        self.assertEqual([(h["file"], h["symbol"]) for h in hits], [(outside, "readBytes")])
+        self.assertEqual(N1.main(["--strict", "--root", root]), 1)
 
     def test_repo_registry_entries_are_complete(self):
         decl = N1.load_declared(REPO)

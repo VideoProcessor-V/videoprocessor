@@ -440,7 +440,9 @@ _T_DEF = re.compile(r"(?:^|(?<=[;}\n]))[ \t]*(?:template\s*<[^;{}]*>\s*)?(?:(?:s
 
 
 def _is_vpv_test(rel):
-    return ("/tests/" in rel) and rel.startswith(VPV_TEST_ROOT + "/")
+    if not rel.startswith(VPV_TEST_ROOT + "/"):
+        return False
+    return "/tests/" in rel or rel.endswith(("Tests.cpp", "Test.cpp", "Tests.inl", "Test.inl", "Tests.inc", "Test.inc"))
 
 
 def _test_files(root, roots):
@@ -454,9 +456,23 @@ def _test_files(root, roots):
                     yield os.path.relpath(p, root).replace("\\", "/"), p
 
 
+_CPP_LIT = re.compile(
+    r'(?:u8|[uUL])?R"([^()\s\\]{0,16})\([\s\S]*?\)\1"'
+    r'|"(?:[^"\\\n]|\\.)*"'
+    r"|(?<![0-9A-Za-z_])(?:u8|[uUL])?'(?:\\(?:[0-7]{1,3}|x[0-9A-Fa-f]+|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.)|[^'\\\n]){1,4}'"
+)
+
+
 def _strip_strings(text):
-    """String literal contents blanked (lengths kept), so braces inside strings do not upset the body matcher."""
-    return re.sub(r'"(?:[^"\\\n]|\\.)*"', lambda m: '"' + " " * (len(m.group(0)) - 2) + '"', text)
+    """Raw string, string and char literal contents blanked (lengths and newlines kept), so braces inside literals do not
+    upset the body matcher and C++14 digit separators (1'000) are left untouched."""
+    def _blank(m):
+        s = m.group(0)
+        if s.endswith("'"):
+            q = s.index("'")
+            return s[:q + 1] + " " * (len(s) - q - 2) + "'"
+        return '"' + re.sub(r"[^\r\n]", " ", s[1:-1]) + '"'
+    return _CPP_LIT.sub(_blank, text)
 
 
 def function_defs(text):
@@ -521,24 +537,39 @@ def scan_test_copies(root):
     return hits
 
 
+def _origin_file(origin):
+    """Path portion of a rule-t origin string ('<path>:<line> ...' -> '<path>')."""
+    return str(origin or "").strip().split(":", 1)[0].strip()
+
+
 def compare_test_copies(hits, declared):
-    """Undeclared copies are violations; a declared entry with no copy in this tree is reported only (its branch may not have
-    landed yet, so an entry registered by file:symbol must not fail before it does)."""
-    decl = {(d.get("file"), d.get("symbol")) for d in declared.get("declared", [])}
+    """Undeclared copies are violations; duplicate declarations and origin-file mismatches are violations; a declared entry
+    with no copy in this tree is reported only (its branch may not have landed yet)."""
+    decl = set()
     viol, stale = [], []
     for d in declared.get("declared", []):
+        incomplete = False
         for k in ("file", "symbol", "origin", "reason", "decision"):
-            if not str(d.get(k, "")).strip():
+            val = str(d.get(k, "")).strip()
+            if not val or (k == "origin" and not _origin_file(val)):
                 viol.append("DECLARED-INCOMPLETE %s:%s lacks %s" % (d.get("file", "?"), d.get("symbol", "?"), k))
+                incomplete = True
+        if incomplete:
+            continue
+        key_t = (str(d["file"]).strip(), str(d["symbol"]).strip(), _origin_file(d["origin"]))
+        if key_t in decl:
+            viol.append("DECLARED-DUPLICATE %s:%s (origin %s) is listed more than once" % key_t)
+        else:
+            decl.add(key_t)
     seen = set()
     for h in hits:
-        k = (h["file"], h["symbol"])
+        k = (h["file"], h["symbol"], _origin_file(h["origin"]))
         seen.add(k)
         if k not in decl:
             viol.append("UNDECLARED-TEST-COPY %s:%s (line %d) copies %s (similarity %.2f): fold it, or declare it with a ruling"
                         % (h["file"], h["symbol"], h["line"], h["origin"], h["ratio"]))
     for k in sorted(decl - seen, key=str):
-        stale.append("declared test copy %s:%s not in this tree (branch not landed, or folded: then delete the entry)" % k)
+        stale.append("declared test copy %s:%s (%s) not in this tree (branch not landed, or folded: then delete the entry)" % k)
     return viol, stale
 
 

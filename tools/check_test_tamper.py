@@ -14,14 +14,14 @@ by its whole diff against the first parent (fail closed). The classes:
 
   test       src/**/tests/**, *Tests.cpp, *Test.cpp, tools/**/test_*.py
              (a test-ADDING-only change passes with a note: only added lines, no removed/edited line)
-  checker    tools/check_*.py, tools/run_compliance.py, tools/vp_footprint.py,
+  checker    tools/check_*.py, tools/run_compliance.py, tools/run_chain_gate.ps1, tools/vp_footprint.py,
              tools/vpv_tests/pairwise.py (any change needs a waiver)
   selftest   removed/edited assert or selftest lines in any other tools/**/*.py (needs a waiver)
-  baseline   tools/*baseline*.json, docs/audit/*baseline*.json, *budget*.json (a change that only
-                                                       REMOVES lines, i.e. a shrink, passes with a note)
+  baseline   tools/*baseline*.json, tools/private_copies_declared.json, docs/audit/*baseline*.json,
+             *budget*.json (a change that only REMOVES lines, i.e. a shrink, passes with a note)
   register_owner  an added/edited/removed ProductRows() row in src/VP-V/core/ProductCatalog.h (its folder is a register owner)
   allowlist  a changed line, in any other file, naming ALLOW_SITES, CoverageAllowList,
-             known_false_positive or an ALLOW list/entry (removal-only passes with a note)
+             known_false_positive, knownFailures or an ALLOW list/entry (removal-only passes with a note)
 
 Exit 0 clean; 1 with --strict when any commit is flagged; 2 on a checker error (bad range, git failure).
 A waiver is a line "WAIVER-<ID>: <why>" (ID = letters, digits, '-', '_', '.') at the start of a line.
@@ -75,13 +75,14 @@ import subprocess
 import sys
 
 WAIVER_RX = re.compile(r"^WAIVER-[A-Za-z0-9_.\-]+(\s*:.*)?\s*$", re.M)
-CHECKER_GLOBS = ["tools/check_*.py", "tools/run_compliance.py", "tools/compliance_lib.py", "tools/ctlscan.py",
+CHECKER_GLOBS = ["tools/check_*.py", "tools/run_compliance.py", "tools/run_chain_gate.ps1", "tools/compliance_lib.py", "tools/ctlscan.py",
                  "tools/test_ctlscan.py", "tools/test_check_test_tamper.py", "tools/test_check_test_tamper_*.py",
                  "tools/vp_footprint.py", "tools/vpv_tests/pairwise.py"]
 PY_TEST_RX = re.compile(r"^tools/(?:.+/)?test_[^/]+\.py$")
 PY_SELFTEST_RX = re.compile(r"\bassert\b|\bassert[A-Z]\w*\s*\(|\bselftest\b")
-BASELINE_GLOBS = ["tools/*baseline*.json", "docs/audit/*baseline*.json", "docs/audit/*budget*.json",
-                  "tools/*budget*.json", "docs/audit/waiver-ledger.json", "docs/audit/waiver-register.json",
+BASELINE_GLOBS = ["tools/*baseline*.json", "tools/private_copies_declared.json", "docs/audit/*baseline*.json",
+                  "docs/audit/*budget*.json", "tools/*budget*.json", "docs/audit/waiver-ledger.json",
+                  "docs/audit/waiver-register.json",
                   # HOOKGATE-CHECKER-HOLES (4): the hook approvals and the hook-site manifest admit Bill-file sites
                   # exactly like a budget does, so adding to either needs a WAIVER trailer too
                   "docs/audit/hook-approvals.json", "docs/audit/hook-sites.json"]
@@ -99,7 +100,7 @@ GRANTORS = ("coordinator", "owner")
 # GATE-BILLFILE-CHECK: Bill baseline ref (upstream commit outside src/VP-V/).
 DEFAULT_BILL_REF = "a591ad3b5"
 BILL_TEST_PREFIXES = ("src/VideoProcessor-Test/", "src/VideoProcessor-ConfigTests/", "src/VideoProcessor-BetaTests/")
-ALLOW_RX = re.compile(r"ALLOW_SITES|CoverageAllowList|known_false_positive|\bALLOW\s*=|\"allow\w*\"\s*:")
+ALLOW_RX = re.compile(r"ALLOW_SITES|CoverageAllowList|known_false_positive|\bALLOW\s*=|\"allow\w*\"\s*:|\$?knownFailures\b")
 
 
 # A ProductRows() row of src/VP-V/core/ProductCatalog.h: { kPn, "<owner folder>", ... }. The folder names the register owner
@@ -998,10 +999,11 @@ def selftest_failures():
         if not cond:
             failed.append(name)
     classes = {
-        "tools/check_x.py": "checker", "tools/run_compliance.py": "checker", "tools/compliance_lib.py": "checker",
-        "tools/ctlscan.py": "checker", "tools/test_ctlscan.py": "checker", "tools/test_check_test_tamper.py": "checker",
-        "tools/vp_footprint.py": "checker", "tools/vpv_tests/pairwise.py": "checker",
-        "tools/x-baseline.json": "baseline", "docs/audit/a-baseline.json": "baseline", "docs/audit/b-budget.json": "baseline",
+        "tools/check_x.py": "checker", "tools/run_compliance.py": "checker", "tools/run_chain_gate.ps1": "checker",
+        "tools/compliance_lib.py": "checker", "tools/ctlscan.py": "checker", "tools/test_ctlscan.py": "checker",
+        "tools/test_check_test_tamper.py": "checker", "tools/vp_footprint.py": "checker", "tools/vpv_tests/pairwise.py": "checker",
+        "tools/x-baseline.json": "baseline", "tools/private_copies_declared.json": "baseline",
+        "docs/audit/a-baseline.json": "baseline", "docs/audit/b-budget.json": "baseline",
         "tools/timing-budget.json": "baseline", "docs/audit/waiver-ledger.json": "baseline",
         "docs/audit/waiver-register.json": "baseline", "tools/test_check_test_tamper_register.py": "checker",
         "src/VP-V/m/tests/FooTests.cpp": "test", "src/VideoProcessor-Test/Bar.cpp": "test", "src/x/BazTest.cpp": "test",
@@ -1023,6 +1025,15 @@ def selftest_failures():
     check("baseline growth is flagged", [v[0] for v in judge([f(bl, added=["a"])], "m")[0]] == ["baseline"])
     check("baseline edit is flagged", len(judge([f(bl, added=["a"], removed=["b"])], "m")[0]) == 1)
     check("baseline shrink passes with a note", judge([f(bl, removed=["b"])], "m")[0] == [] and judge([f(bl, removed=["b"])], "m")[1])
+    # T1 MUST-7 & SHOULD-6: rule-t declared-copies registry and run_chain_gate.ps1 ($knownFailures) are guarded.
+    pcd = "tools/private_copies_declared.json"
+    check("private_copies_declared addition is flagged", [v[0] for v in judge([f(pcd, added=['  {"file": "x", "symbol": "y"}'])], "m")[0]] == ["baseline"])
+    check("private_copies_declared shrink passes with a note", judge([f(pcd, removed=['  {"file": "x"}'])], "m")[0] == [] and judge([f(pcd, removed=['  {"file": "x"}'])], "m")[1])
+    check("private_copies_declared addition waived by WAIVER", judge([f(pcd, added=['  {"file": "x"}'])], "m\n\nWAIVER-PCD: ok\n")[0] == [])
+    gate_kf = [f("tools/run_chain_gate.ps1", added=['    "SomeBrokenTest" = "KNOWN RED"'])]
+    check("run_chain_gate $knownFailures entry addition is flagged", [v[0] for v in judge(gate_kf, "m")[0]] == ["checker"])
+    check("run_chain_gate $knownFailures edit waived by WAIVER", judge(gate_kf, "m\n\nWAIVER-KF: ok\n")[0] == [])
+    check("knownFailures in another script is flagged as allowlist", [v[0] for v in judge([f("tools/other_gate.ps1", added=["$knownFailures = @{}"])], "m")[0]] == ["allowlist"])
     row = '    { kPe, "modules/x", "p" },'
     check("a ProductRows row change is flagged", [v[0] for v in judge([f(PRODUCT_CATALOG, added=[row])], "m")[0]] == ["register_owner"])
     check("a ProductRows row removal is flagged", [v[0] for v in judge([f(PRODUCT_CATALOG, removed=[row])], "m")[0]] == ["register_owner"])
@@ -1250,6 +1261,51 @@ def selftest_failures():
             check_gate_root_outside(os.path.join(root, "g"), root)
         except RuntimeError:
             check("a gate root outside the repo is accepted", False)
+        # End-to-end --strict proof on a temp git repo: unwaived private_copies_declared.json addition and
+        # run_chain_gate.ps1 $knownFailures edit both exit 1; pure deletion (shrink) of private_copies_declared.json exits 0.
+        import contextlib
+        import io
+        repo = os.path.join(root, "strict_repo")
+        gate_dir = os.path.join(root, "strict_gate")
+        os.makedirs(os.path.join(repo, "tools"), exist_ok=True)
+        os.makedirs(gate_dir, exist_ok=True)
+        def _rg(*args):
+            subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t"] + list(args),
+                           check=True, capture_output=True)
+        _rg("init", "-q")
+        pcd_path = os.path.join(repo, "tools", "private_copies_declared.json")
+        gate_path = os.path.join(repo, "tools", "run_chain_gate.ps1")
+        with open(pcd_path, "w", encoding="utf-8") as fh:
+            fh.write('{\n "declared": [\n  {"file": "a", "symbol": "b"}\n ]\n}\n')
+        with open(gate_path, "w", encoding="utf-8") as fh:
+            fh.write('$knownFailures = [ordered]@{\n}\n')
+        _rg("add", "-A")
+        _rg("commit", "-qm", "base")
+        base_sha = git(repo, "rev-parse", "HEAD").strip()
+        with open(pcd_path, "w", encoding="utf-8") as fh:
+            fh.write('{\n "declared": [\n  {"file": "a", "symbol": "b"},\n  {"file": "c", "symbol": "d"}\n ]\n}\n')
+        _rg("commit", "-qam", "append declared copy without waiver")
+        pcd_add_sha = git(repo, "rev-parse", "HEAD").strip()
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_pcd = main(["--root", repo, "--range", base_sha + ".." + pcd_add_sha, "--strict",
+                           "--gate-root", gate_dir, "--bill-ref", ""])
+        check("--strict flags unwaived private_copies_declared.json addition", rc_pcd == 1)
+        with open(gate_path, "w", encoding="utf-8") as fh:
+            fh.write('$knownFailures = [ordered]@{\n    "SomeBrokenTest" = "KNOWN RED"\n}\n')
+        _rg("commit", "-qam", "add knownFailures entry without waiver")
+        kf_sha = git(repo, "rev-parse", "HEAD").strip()
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_kf = main(["--root", repo, "--range", pcd_add_sha + ".." + kf_sha, "--strict",
+                          "--gate-root", gate_dir, "--bill-ref", ""])
+        check("--strict flags unwaived run_chain_gate.ps1 $knownFailures edit", rc_kf == 1)
+        with open(pcd_path, "w", encoding="utf-8") as fh:
+            fh.write('{\n "declared": [\n  {"file": "a", "symbol": "b"},\n ]\n}\n')
+        _rg("commit", "-qam", "shrink private_copies_declared.json")
+        shrink_sha = git(repo, "rev-parse", "HEAD").strip()
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc_shrink = main(["--root", repo, "--range", kf_sha + ".." + shrink_sha, "--strict",
+                              "--gate-root", gate_dir, "--bill-ref", ""])
+        check("--strict allows pure shrink of private_copies_declared.json", rc_shrink == 0)
     finally:
         shutil.rmtree(root, True)
     return failed
