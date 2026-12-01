@@ -89,6 +89,11 @@ namespace VpMotion
 		// Y1a / Z3: multi-slot snapshot/ahead view (slot 0 delegates to SnapField / SnapFieldFrom by default).
 		virtual pl_tex SnapFieldAt(int slot) const { return slot == 0 ? SnapField() : nullptr; }
 		virtual uint64_t SnapFieldFromAt(int slot) const { return slot == 0 ? SnapFieldFrom() : 0; }
+		virtual uint64_t SnapFieldToAt(int) const { return 0; }
+		virtual pl_tex LiveTrust() const { return nullptr; }
+		virtual pl_tex LiveBwd() const { return nullptr; }
+		virtual pl_tex SnapTrustAt(int) const { return nullptr; }
+		virtual pl_tex SnapBwdAt(int) const { return nullptr; }
 	};
 
 	// K4: the guidance sink handed to the pre-estimate hook, 1:1 onto the matcher's SetCameraGuidance.

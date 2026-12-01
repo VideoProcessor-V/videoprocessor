@@ -8,12 +8,9 @@
 // Threading & ordering contract (Opus 2A reviewable):
 //   * Single FIFO worker thread: started ONLY when opt-in R6 async extras is enabled (default OFF).
 //   * Queue capacity is derived from the caller's pending-job capacity (never a fixed rate literal).
-//   * If the queue is full (worker fell behind at 4K), Submit() runs the job synchronously on the
-//     calling thread AFTER draining nothing? Wait: to preserve strict FIFO publish order into P2Slot,
-//     when full we flush the queue or wait briefly? Even better: never publish out of order --
-//     when queue >= capacity, count `syncFallback`, call `Flush()` to preserve strict FIFO order,
-//     and execute the job synchronously (or enqueue cleanly once drained). No pair is EVER dropped
-//     and publish order is ALWAYS strictly monotonic!
+//   * When the bounded queue is full (queue >= capacity), Submit() counts `syncFallbacks`, calls Flush()
+//     to drain earlier queued jobs and preserve strict FIFO publish order into P2Slot, and executes the
+//     job synchronously on the calling thread. No pair is dropped and publish order stays strictly monotonic.
 //   * Flush() / Stop() drains all queued pairs before returning (used on generation changes and Stop()).
 //   * Every fallback to synchronous execution is counted visibly in R6ExtrasStats.
 //

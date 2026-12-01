@@ -59,8 +59,11 @@ namespace Vpv
 
 		ExtensionHub& ExtensionHub::Instance()
 		{
-			static ExtensionHub hub;
-			return hub;
+			// Process-lifetime singleton (matching NvOpticalFlow SessionTable): never destroyed
+			// under the Windows loader lock during DLL_PROCESS_DETACH, preventing static
+			// destruction order fiascos when ~SkeletonModule touches sibling registries.
+			static ExtensionHub* hub = new ExtensionHub();
+			return *hub;
 		}
 
 		void ExtensionHub::AddModule(std::unique_ptr<ISkeletonModule> module)
@@ -250,8 +253,8 @@ namespace Vpv
 			};
 			HostSlots<FrameFact>& Frames()
 			{
-				static HostSlots<FrameFact> frames;
-				return frames;
+				static HostSlots<FrameFact>* frames = new HostSlots<FrameFact>();
+				return *frames;
 			}
 			CurrentFrame& Sticky()
 			{
@@ -397,8 +400,8 @@ namespace Vpv
 	{
 		CoreSegmentCaches& CoreSegmentCaches::Instance()
 		{
-			static CoreSegmentCaches caches;
-			return caches;
+			static CoreSegmentCaches* caches = new CoreSegmentCaches();
+			return *caches;
 		}
 
 		void CoreSegmentCaches::OnGpuCreated(const void* host, const void* gpu)

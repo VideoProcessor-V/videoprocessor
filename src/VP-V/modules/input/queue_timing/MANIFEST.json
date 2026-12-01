@@ -14,6 +14,7 @@
     "src/VP-V/modules/input/queue_timing/DirectShowRatePolicy.cpp",
     "src/VP-V/modules/input/queue_timing/IngressPolicy.h",
     "src/VP-V/modules/input/queue_timing/IngressPolicy.inl",
+    "src/VP-V/modules/input/queue_timing/IngressPulldownStep.h",
     "src/VP-V/modules/input/queue_timing/IngressState.h",
     "src/VP-V/modules/input/queue_timing/QueueDelayHold.inl",
     "src/VP-V/modules/input/queue_timing/TimedFileFrames.inl",

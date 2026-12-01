@@ -10,6 +10,7 @@
 // generation read, block 2 around UpdateFrameRateAndPPM, block 3 = R15 DecideIngress just before EnqueueFrame).
 // Capture thread; no lock taken here (m_queueChanged.notify_all only), as before.
 #pragma once
+#include <VP-V/modules/input/queue_timing/IngressPulldownStep.h>
 
 // Block 1 (before the queue generation read): the frame's hardware arrival. Was OnVideoFrame's locals arrivalQpc,
 // hardwareQpc and hardwareAgeKnown; now the per-frame ingress members (capture callbacks are serial).
@@ -153,52 +154,35 @@ bool LibplaceboVideoRenderer::IngressPulldown(RendererExtension::IngressContext&
 	m_pulldownFrameFacts = Vpv::Ingress::CadenceFacts{};   // C7b: invalid unless the detector decides this frame
 	// C8-PROD (R14-59): the 64-row signature is taken ONCE per captured frame, pulldown on or off; the pulldown branch below reuses it
 	// (its own m_pulldownSignature and toggle edge are unchanged), and the capture bit rides the same cadence facts.
-	uint64_t frameSignature = 0;
-	if (frameState->displayMode)
+	const bool hasMode = frameState->displayMode != nullptr;
+	const bool pulldownOn = hasMode && m_pulldownDetection.load(std::memory_order_relaxed);
+	if (pulldownOn)
 	{
-		frameSignature = Pulldown::Signature(videoFrame.GetData(),
-			static_cast<size_t>(frameState->BytesPerRow()),
-			static_cast<size_t>(frameState->displayMode->FrameHeight()));
-		m_pulldownFrameFacts.captureValid = true;
-		m_pulldownFrameFacts.valid = true;   // the cadence group is published for every captured frame; pulldown fields stay default (unlocked) unless the detector decides below
-		m_pulldownFrameFacts.captureRepeat = m_captureSignature.Step(frameSignature);
-	}
-	if (m_pulldownDetection.load(std::memory_order_relaxed) && frameState->displayMode)
-	{
-		const Vpv::Resync::PulldownStep pulldownResync = Vpv::Resync::PulldownResyncStep(m_impl.get(), m_pulldownResetRequested.exchange(false, std::memory_order_acq_rel)); // VPV-HOOK: resync cursor (on: FULL resets, timing re-latches)
+		const Vpv::Resync::PulldownStep pulldownResync = Vpv::Resync::PulldownResyncStep(
+			m_impl.get(),
+			m_pulldownResetRequested.exchange(false, std::memory_order_acq_rel)); // VPV-HOOK: resync cursor (on: FULL resets, timing re-latches)
 		m_pulldown.SetTimingRelatch(pulldownResync.driving); // VPV-HOOK
 		if (pulldownResync.reset) // VPV-HOOK
 			ResetPulldown();   // W1-A4: also clears the acquiring flag (Next below sets it again from the fresh history)
-		const uint64_t signature = frameSignature;
-		const bool repeat = signature != 0 && signature == m_pulldownSignature;
-		m_pulldownSignature = signature;
+	}
+	uint64_t frameSignature = 0;
+	bool repeat = false;
+	if (hasMode)
+	{
+		frameSignature = Pulldown::Signature(
+			videoFrame.GetData(),
+			static_cast<size_t>(frameState->BytesPerRow()),
+			static_cast<size_t>(frameState->displayMode->FrameHeight()));
+		repeat = Vpv::Ingress::StepSignatureAndPulldown(
+			frameSignature, m_captureSignature, m_pulldownSignature, pulldownOn, m_pulldownFrameFacts);
+	}
+	if (pulldownOn)
+	{
 		const double measuredRateHz = m_measuredFrameRate.load(std::memory_order_relaxed);
 		const double signalHz = RendererExtension::ResolveFor(RendererExtension::Resolve::SourceSignalRate, m_impl.get(), measuredRateHz > 0.0 ? measuredRateHz : frameState->displayMode->RefreshRateHz()); // VPV-HOOK
 		const bool fixes = m_pulldownFixes.load(std::memory_order_relaxed);
 		const bool classFixes = m_cadenceClassFixes.load(std::memory_order_relaxed);
-		if (fixes != m_pulldownFixesApplied || classFixes != m_cadenceClassFixesApplied)
-		{
-			const bool clockForm = fixes != m_pulldownFixesApplied;
-			m_pulldownFixesApplied = fixes;
-			m_cadenceClassFixesApplied = classFixes;
-			Pulldown::Settings settings;
-			settings.keepLockAcrossMisses = settings.rephaseInPlace = settings.cadenceAwareClock = fixes;
-			// Hunt 2 (cadence_class_fixes): the exclusive film floor (H1), lateness while the
-			// phase is uncertain (M1) and a retry that needs the locked phase to fail (L3).
-			settings.exclusiveFilmFloor = settings.trackingLatenessMax = settings.retryNeedsFailure = classFixes;
-			// Real-footage suite 2026-10-18: a lock needs a maximally even pattern (no mixed-cadence lock).
-			settings.maximallyEvenPattern = classFixes;
-			m_pulldown.SetSettings(settings);
-			// Bug hunt 2026-10-17: the clock's form changes with the switch (cadence-aware
-			// or not): start it over, and no pair across the change.
-			if (clockForm)
-			{
-				// Hunt 2 (L1): a clock in use restarting is a break whatever pulldown_fixes now says.
-				m_pulldownForceGap = m_pulldownForceGap || m_pulldownClock.InUse();
-				m_pulldownClock.Reset();
-				m_pulldown.MarkDiscontinuity();
-			}
-		}
+		Vpv::Ingress::ApplyPulldownSettingsIfChanged(*this, fixes, classFixes);
 		// Hunt 2 (cadence_class_fixes, 06-interp L6): the second-largest anchor; toggled mid-lock the
 		// offsets start over and no pair crosses the change.
 		if (m_pulldownClock.SetRobustAnchor(classFixes))

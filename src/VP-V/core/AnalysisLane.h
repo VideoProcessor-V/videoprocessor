@@ -2505,8 +2505,17 @@ private:
                 ok = true;
             } else {
                 ok = RunCpuLive(st, n, seq, missing, dst, bytes, InputResolver());
-                if (ok)
+                if (ok) {
                     VPV_COMPUTE_ONCE_AT(("lane:" + std::to_string(int(n.id))).c_str(), seq, ::ComputeOnce::Variant(0));   // compute-once: the seal live compute (recorded only when computed)
+                    // Bug 4A (A2 hidden U3 copy fix): retain live-filled CPU bytes in carried_ so off-thread readers
+                    // (e.g. MotionAhead::Producer across a backlog flush after the 2-slot Live pool recycles) hit CarriedCpu
+                    // instead of missing into a private U3 recompute.
+                    if (missing == 0 && carried_) {
+                        const VpIndicator::Stamp liveStamp = ind_ != nullptr ? ind_->StampOf(seq) : hdr.honoured;
+                        const VpIndicator::CounterMask carryMask = n.reads & ~VpIndicator::Bit(VpIndicator::kGraph);
+                        carried_->Put(n.id, seq, std::make_shared<const std::vector<uint8_t>>(dst, dst + bytes), liveStamp, carryMask);
+                    }
+                }
                 if (ok && missing != 0) {
                     ++sealComputedReduced_;
                     if (sealReducedSink_)

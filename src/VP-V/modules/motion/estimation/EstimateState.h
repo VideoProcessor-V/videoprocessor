@@ -98,6 +98,32 @@ namespace VpMotion
 		}
 		uint64_t SnapFieldFrom() const override { Dejudder::IFieldSource::Set s; if (!dejudder) return 0; const auto st = SnapshotFieldSet(dejudder->SnapshotGeneration(), s); if (st == Dejudder::IFieldSource::SnapshotState::Valid) return s.field ? s.from : 0; if (st == Dejudder::IFieldSource::SnapshotState::Lost) { ++snapshotLeaseLostReads_; snapshotLeaseLost_ = true; } return 0; }
 		pl_tex SnapField() const override { Dejudder::IFieldSource::Set s; return dejudder && SnapshotFieldSet(dejudder->SnapshotGeneration(), s) == Dejudder::IFieldSource::SnapshotState::Valid ? s.field : nullptr; }
+		pl_tex LiveTrust() const override
+		{
+			return dejudder ? dejudder->FrameTrust() : nullptr;
+		}
+		pl_tex LiveBwd() const override
+		{
+			return dejudder ? dejudder->Backward() : nullptr;
+		}
+		pl_tex SnapTrustAt(int slot) const override
+		{
+			if (slot != 0 || !dejudder)
+				return nullptr;
+			Dejudder::IFieldSource::Set s;
+			return SnapshotFieldSet(dejudder->SnapshotGeneration(), s) == Dejudder::IFieldSource::SnapshotState::Valid
+				? s.frameTrust
+				: nullptr;
+		}
+		uint64_t SnapFieldToAt(int slot) const override
+		{
+			if (slot != 0 || !dejudder)
+				return 0;
+			Dejudder::IFieldSource::Set s;
+			return SnapshotFieldSet(dejudder->SnapshotGeneration(), s) == Dejudder::IFieldSource::SnapshotState::Valid
+				? s.to
+				: 0;
+		}
 
 		// ---- SK-MV pass-through (TEMPORARY until P5c): Dejudder::IFieldSource ----------------------------------
 		// ONE source for the renderer's motion reads when the matcher is bound (RunDejudderEstimate binds it). Live: the motion segment's

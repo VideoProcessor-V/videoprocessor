@@ -68,7 +68,8 @@ namespace VpFrameAnalysis
 			if (m_offer)
 				m_offer(seq, source);
 			const VpSkeleton::AcquireResult r = m_acquire(seq);
-			if (!r.Ok() && r.cause == VpSkeleton::AcquireCause::FrameReleased)
+			if (!r.Ok() && (r.cause == VpSkeleton::AcquireCause::FrameReleased
+				|| r.cause == VpSkeleton::AcquireCause::WrongThread))
 			{
 				how = VpSkeleton::P1ReadKind::Released;
 				m_released.fetch_add(1, std::memory_order_relaxed);

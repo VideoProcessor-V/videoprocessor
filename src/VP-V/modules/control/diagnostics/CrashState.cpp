@@ -591,14 +591,16 @@ namespace CrashState
 
 		std::mutex& RingMutex()
 		{
-			static std::mutex mutex;
-			return mutex;
+			// Process-lifetime singleton so late LogLineObserver calls during DLL_PROCESS_DETACH
+			// never lock a destroyed static std::mutex.
+			static std::mutex* mutex = new std::mutex();
+			return *mutex;
 		}
 
 		std::deque<RingLine>& Ring()
 		{
-			static std::deque<RingLine> lines;
-			return lines;
+			static std::deque<RingLine>* lines = new std::deque<RingLine>();
+			return *lines;
 		}
 
 		constexpr size_t kRingCapacity = 600;

@@ -1247,10 +1247,12 @@ namespace VpMotion
 		// epoch-current and matcher-backed (matching AheadFieldSeqs) so a stale live slot never shadows a valid snapshot/ahead slot.
 		const FieldRecord* matched = nullptr;
 		pl_tex fwd = nullptr;
+		pl_tex trust = nullptr;
+		pl_tex bwd = nullptr;
 		for (size_t i = 0; i < kFieldSlots; ++i)
 		{
 			const FieldRecord& rec = fields_[i];
-			if (rec.from == 0 || rec.to != seq || !motionValidity.Current(rec.epoch))
+			if (rec.from == 0 || rec.to != seq || !motionValidity.PairServes(rec.from, rec.to, rec.epoch, motionValidity.Epoch()))
 				continue;
 			pl_tex candidate = nullptr;
 			if (i == 0)
@@ -1258,12 +1260,25 @@ namespace VpMotion
 				if (matcher_->LiveFieldFrom() != rec.from)
 					continue;
 				candidate = matcher_->LiveField();
+				if (candidate != nullptr)
+				{
+					trust = matcher_->LiveTrust();
+					bwd = matcher_->LiveBwd();
+				}
 			}
 			else
 			{
 				if (rec.matcherSlot < 0 || matcher_->SnapFieldFromAt(rec.matcherSlot) != rec.from)
 					continue;
+				const uint64_t snapTo = matcher_->SnapFieldToAt(rec.matcherSlot);
+				if (snapTo != 0 && snapTo != rec.to)
+					continue;
 				candidate = matcher_->SnapFieldAt(rec.matcherSlot);
+				if (candidate != nullptr)
+				{
+					trust = matcher_->SnapTrustAt(rec.matcherSlot);
+					bwd = matcher_->SnapBwdAt(rec.matcherSlot);
+				}
 			}
 			if (candidate != nullptr)
 			{
@@ -1279,6 +1294,8 @@ namespace VpMotion
 		out.pairFrom = matched->from;
 		out.pairTo = matched->to;
 		out.fwd = fwd;
+		out.bwd = bwd;
+		out.trust = trust;
 		out.gridW = fwd->params.w;
 		out.gridH = fwd->params.h;
 		out.blockSize = 16;          // one texel per 16x16 source block (MotionWarp::Field)
@@ -1333,7 +1350,7 @@ namespace VpMotion
 		out = SeedField();   // absence NotSeeded unless the matcher says the live pair was skipped
 		const FieldRecord& live = RecordLive();   // Y1b: the seed is LIVE-only (the matcher keeps no snapshot of it)
 		if (!matcher_ || pairTo == 0 || live.from == 0 || pairTo != live.to || matcher_->LiveFieldFrom() != live.from ||
-			!motionValidity.Current(live.epoch))
+			!motionValidity.PairServes(live.from, live.to, live.epoch, motionValidity.Epoch()))
 			return false;
 		IMatcherView::Seed s;
 		if (!matcher_->LiveSeed(s))
@@ -1383,7 +1400,8 @@ namespace VpMotion
 	{
 		out = GlobalVec();
 		const GlobalRecord& r = global_[seq % kGlobalRing];
-		if (seq == 0 || seq != r.to || !r.valid || !motionValidity.Current(r.epoch))
+		if (seq == 0 || seq != r.to || !r.valid ||
+			!motionValidity.PairServes(r.from, r.to, r.epoch, motionValidity.Epoch()))
 			return false;
 		out.valid = true;
 		out.x = r.x;
@@ -2281,7 +2299,27 @@ namespace VpMotion
 
 namespace MotionAhead
 {
-	enum class P1GateAction : unsigned char { SubmitClean, Defer, SkipBypass };
+	namespace
+	{
+		enum class InPlaceP1Result : unsigned char { NoMemo, Decoded, Failed };
+
+		InPlaceP1Result DecodeP1InPlaceStatus(const void* host, uint64_t seq)
+		{
+			if (host == nullptr || seq == 0)
+				return InPlaceP1Result::NoMemo;
+			const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(host, seq);
+			if (!fm.Valid())
+				return InPlaceP1Result::NoMemo;
+			const VpSkeleton::AcquireResult r = fm.memo->Acquire(VpSkeleton::kP1HalfLuma, seq, VpSkeleton::AcquireForm::Cpu);
+			return r.Ok() ? InPlaceP1Result::Decoded : InPlaceP1Result::Failed;
+		}
+	}
+
+	bool DecodeP1InPlace(const void* host, uint64_t seq)
+	{
+		return DecodeP1InPlaceStatus(host, seq) == InPlaceP1Result::Decoded;
+	}
+
 	P1GateAction EvaluateP1Gate(const void* host, uint64_t seq, bool engineViewDiffers, size_t maxPasses,
 		uint64_t* waitSeq, unsigned long long* waitPasses, unsigned long long* outWaitedPasses)
 	{
@@ -2304,13 +2342,26 @@ namespace MotionAhead
 		else
 		{
 			const VpSkeleton::SlotSet* set = lease.table->Find(VpSkeleton::kP1HalfLuma);
-			if (!set || !set->LaneGranted())
+			if (!set)
 				return P1GateAction::SubmitClean;
+			if (!set->LaneGranted())
+			{
+				// Bug 4A: when lane-bound with !LaneGranted(), decode P1 through the shared U3 owner fill on the render
+				// thread before submitting so the worker hits the memo instead of falling back to private U3.
+				// If a real SkeletonMemo is wired and the owner fill fails, fail closed (SkipBypass) instead of
+				// submitting into a private U3 copy.
+				if (DecodeP1InPlaceStatus(host, seq) == InPlaceP1Result::Failed)
+					return P1GateAction::SkipBypass;
+				return P1GateAction::SubmitClean;
+			}
 			const VpSkeleton::ReadInfo ri = set->Read(seq, true);
 			if (ri.kind != VpSkeleton::ReadInfo::None)
 				return P1GateAction::SubmitClean;
+			const VpSkeleton::SlotWord w = set->WordFor(seq);
+			const uint64_t mine = seq + set->Ring();
 			const VpSkeleton::SlotState st = set->StateOf(seq);
 			laneWillNotPublish =
+				w.seq > mine ||
 				st == VpSkeleton::SlotState::Abandoned ||
 				st == VpSkeleton::SlotState::Rejected ||
 				st == VpSkeleton::SlotState::RejectedLaneOwned ||

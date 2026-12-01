@@ -147,13 +147,16 @@ inline void BindLaneToMemo(AnalysisLane& lane, SkeletonMemo& memo, LaneGpuHandle
         copy->clear();
         if (carried && carried->Copy(id, seq, lease.bytes->Bytes(), copy, lease.indicator))
             return LaneSlotSource::State::Present;
+        if (pr == PublishedRead::Recycled)
+            return LaneSlotSource::State::Released;
         if (const SlotSet* set = lease.table->Find(id)) {
             const SlotWord w = set->WordFor(seq);
             const uint64_t mine = seq + set->Ring();
             const bool gone = w.seq > mine || (w.seq == mine && (w.state == SlotState::Empty
                 || w.state == SlotState::Released || w.state == SlotState::ReleasedLaneOwned
                 || w.state == SlotState::Abandoned || w.state == SlotState::Rejected
-                || w.state == SlotState::RejectedLaneOwned));
+                || w.state == SlotState::RejectedLaneOwned
+                || w.state == SlotState::Live || w.state == SlotState::LiveLaneOwned));
             if (gone)
                 return LaneSlotSource::State::Released;
         }

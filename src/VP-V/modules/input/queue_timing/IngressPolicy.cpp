@@ -3,6 +3,7 @@
 
 #include <pch.h>
 #include "IngressPolicy.h"
+#include "IngressPulldownStep.h"
 #include "IngressState.h"
 
 #include <VP-V/core/RunningPathway.h>
@@ -337,6 +338,43 @@ namespace Vpv
 				lines.push_back("ingress policy (renderer not registered: pulldown, film clock, stale gap off)");
 			if (const uint64_t faults = IngressFaults())
 				lines.push_back("ingress_fault (" + std::to_string(faults) + " pulldown/film clock exception(s); detector restarted)");
+		}
+
+		bool StepSignatureAndPulldown(uint64_t sig, CaptureSignature& cap, uint64_t& pdSig, bool pdOn, CadenceFacts& f)
+		{
+			f.captureValid = f.valid = true;
+			f.captureRepeat = cap.Step(sig);
+			if (!pdOn)
+				return false;
+			const bool rep = sig != 0 && sig == pdSig;
+			pdSig = sig;
+			return rep;
+		}
+
+		void ApplyPulldownSettingsIfChanged(IngressState& state, bool fixes, bool classFixes)
+		{
+			if (fixes == state.m_pulldownFixesApplied && classFixes == state.m_cadenceClassFixesApplied)
+				return;
+			const bool clockForm = fixes != state.m_pulldownFixesApplied;
+			state.m_pulldownFixesApplied = fixes;
+			state.m_cadenceClassFixesApplied = classFixes;
+			Pulldown::Settings settings;
+			settings.keepLockAcrossMisses = settings.rephaseInPlace = settings.cadenceAwareClock = fixes;
+			// Hunt 2 (cadence_class_fixes): the exclusive film floor (H1), lateness while the
+			// phase is uncertain (M1) and a retry that needs the locked phase to fail (L3).
+			settings.exclusiveFilmFloor = settings.trackingLatenessMax = settings.retryNeedsFailure = classFixes;
+			// Real-footage suite 2026-10-18: a lock needs a maximally even pattern (no mixed-cadence lock).
+			settings.maximallyEvenPattern = classFixes;
+			state.m_pulldown.SetSettings(settings);
+			// Bug hunt 2026-10-17: the clock's form changes with the switch (cadence-aware
+			// or not): start it over, and no pair across the change.
+			if (clockForm)
+			{
+				// Hunt 2 (L1): a clock in use restarting is a break whatever pulldown_fixes now says.
+				state.m_pulldownForceGap = state.m_pulldownForceGap || state.m_pulldownClock.InUse();
+				state.m_pulldownClock.Reset();
+				state.m_pulldown.MarkDiscontinuity();
+			}
 		}
 
 		void RegisterIngressPolicy()

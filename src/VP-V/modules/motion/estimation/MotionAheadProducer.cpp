@@ -21,6 +21,165 @@
 
 namespace MotionAhead
 {
+	void FlowGlobal(const std::vector<int16_t>& vectors, const std::vector<uint8_t>& costs, int gridW, int gridH,
+		float global[4], float second[4], bool general)
+	{
+		// Units: one engine cell (4 half-size px) = one 1/8-size texel; votes in half texels.
+		const int kRange = FlowVoteRange(gridH, general);   // +-40 texels up to 2160 lines (D1 searches +-32)
+		const int kBins = 4 * kRange + 1;                   // half-texel bins
+		global[0] = global[1] = 0.0f;
+		global[2] = 1.0f;
+		global[3] = 1.0f;
+		second[0] = second[1] = second[2] = second[3] = 0.0f;
+		const size_t cells = static_cast<size_t>(gridW) * gridH;
+		if (gridW <= 0 || gridH <= 0 || vectors.size() < cells * 2 || costs.size() < cells)
+			return;
+		// Confident cells: cost at or below the field's median (exact 0-based rank cells / 2 via 256-bin stack histogram, zero heap copy).
+		uint32_t hist[256] = {};
+		for (size_t i = 0; i < cells; ++i)
+			++hist[costs[i]];
+		uint8_t costLimit = 255;
+		for (size_t c = 0, acc = 0, target = cells / 2; c < 256; ++c)
+		{
+			if ((acc += hist[c]) > target)
+			{
+				costLimit = static_cast<uint8_t>(c);
+				break;
+			}
+		}
+		struct VoteScratch
+		{
+			std::vector<int> votes;
+			std::vector<uint32_t> touched;
+		};
+		thread_local VoteScratch scratch;
+		const size_t gridSize = static_cast<size_t>(kBins) * static_cast<size_t>(kBins);
+		if (scratch.votes.size() < gridSize)
+			scratch.votes.resize(gridSize, 0);
+		scratch.touched.clear();
+		struct ScratchZeroGuard
+		{
+			VoteScratch& s;
+			explicit ScratchZeroGuard(VoteScratch& v) : s(v) {}
+			~ScratchZeroGuard()
+			{
+				for (uint32_t idx : s.touched)
+					s.votes[idx] = 0;
+				s.touched.clear();
+			}
+		} zeroGuard(scratch);
+		long confident = 0;
+		const int binOffset = 2 * kRange;
+		for (size_t i = 0; i < cells; ++i)
+		{
+			if (costs[i] > costLimit)
+				continue;
+			const int bx = FlowGlobalBinOf(vectors[i * 2]) + binOffset;
+			const int by = FlowGlobalBinOf(vectors[i * 2 + 1]) + binOffset;
+			if (bx < 0 || by < 0 || bx >= kBins || by >= kBins)
+				continue;
+			const uint32_t idx = static_cast<uint32_t>(static_cast<size_t>(by) * kBins + bx);
+			if (scratch.votes[idx]++ == 0)
+				scratch.touched.push_back(idx);
+			++confident;
+		}
+		if (confident == 0 || confident < static_cast<long>(cells / 10))
+			return;   // too few to judge: ambiguous (none: no 0/0, audit 2026-10-16)
+		std::sort(scratch.touched.begin(), scratch.touched.end());
+		// The 3 x 3 summed vote (a texel-and-a-half window): its peak, then away from it.
+		auto window = [&](int bx, int by) {
+			int s = 0;
+			for (int dy = -1; dy <= 1; ++dy)
+				for (int dx = -1; dx <= 1; ++dx)
+				{
+					const int x = bx + dx;
+					const int y = by + dy;
+					if (x >= 0 && y >= 0 && x < kBins && y < kBins)
+						s += scratch.votes[static_cast<size_t>(y) * kBins + x];
+				}
+			return s;
+		};
+		int best = -1, bestX = 0, bestY = 0;
+		for (uint32_t idx : scratch.touched)
+		{
+			const int y = static_cast<int>(idx / static_cast<uint32_t>(kBins));
+			const int x = static_cast<int>(idx - static_cast<uint32_t>(y) * static_cast<uint32_t>(kBins));
+			const int s = window(x, y);
+			if (s > best)
+			{
+				best = s;
+				bestX = x;
+				bestY = y;
+			}
+		}
+		// Refine: the mean of the confident cells within one texel of the peak.
+		const double px = (bestX - binOffset) / 2.0;
+		const double py = (bestY - binOffset) / 2.0;
+		double sx = 0.0, sy = 0.0;
+		long close = 0;
+		for (size_t i = 0; i < cells; ++i)
+		{
+			if (costs[i] > costLimit)
+				continue;
+			const double vx = vectors[i * 2] / 32.0 / 4.0;
+			const double vy = vectors[i * 2 + 1] / 32.0 / 4.0;
+			if (std::fabs(vx - px) <= 1.0 && std::fabs(vy - py) <= 1.0)
+			{
+				sx += vx;
+				sy += vy;
+				++close;
+			}
+		}
+		const double share = static_cast<double>(close) / confident;
+		// Half-texel steps, as D1's.
+		global[0] = static_cast<float>(std::round((close ? sx / close : px) * 2.0) / 2.0);
+		global[1] = static_cast<float>(std::round((close ? sy / close : py) * 2.0) / 2.0);
+		// Ambiguity on D1's scale (consumers use < 0.9): 1.05 - 1.5 x share, so a tenth of the
+		// confident cells agreeing = 0.9 (usable above that) and 70 % or more = 0.05.
+		global[2] = static_cast<float>((std::min)(1.0, (std::max)(0.05, 1.05 - share * 0.45 / 0.3)));
+		// The second layer: the best window more than a texel from the first.
+		int secondBest = 0, sxBin = 0, syBin = 0;
+		for (uint32_t idx : scratch.touched)
+		{
+			const int y = static_cast<int>(idx / static_cast<uint32_t>(kBins));
+			const int x = static_cast<int>(idx - static_cast<uint32_t>(y) * static_cast<uint32_t>(kBins));
+			if (std::abs(x - bestX) <= 2 && std::abs(y - bestY) <= 2)
+				continue;
+			const int s = window(x, y);
+			if (s > secondBest)
+			{
+				secondBest = s;
+				sxBin = x;
+				syBin = y;
+			}
+		}
+		if (secondBest > 0 && secondBest >= confident / 10)
+		{
+			second[0] = static_cast<float>((sxBin - binOffset) / 2.0);
+			second[1] = static_cast<float>((syBin - binOffset) / 2.0);
+			second[3] = 1.0f;
+		}
+	}
+
+	void FlowGlobals(Flow& flow, bool general)
+	{
+		FlowGlobal(flow.forward, flow.forwardCost, flow.gridW, flow.gridH, flow.global[0], flow.second[0], general);
+		FlowGlobal(flow.backward, flow.backwardCost, flow.gridW, flow.gridH, flow.global[1], flow.second[1], general);
+		flow.globalSet = true;
+		flow.globalGeneral = general;
+	}
+
+	void FlowExtras(Flow& flow)
+	{
+		flow.blocksX = (flow.halfW + Flow::kBlockPx - 1) / Flow::kBlockPx;
+		flow.blocksY = (flow.halfH + Flow::kBlockPx - 1) / Flow::kBlockPx;
+		if (!OpticalFlowTrust::CostWeights(flow.forwardCost, flow.gridW, flow.gridH, NvOpticalFlow::Engine::Grid,
+				Flow::kBlockPx, flow.blocksX, flow.blocksY, flow.costWeight))
+			flow.costWeight.clear();
+		if (!OpticalFlowTrust::FbError(flow.forward, flow.backward, flow.gridW, flow.gridH, NvOpticalFlow::Engine::Grid, flow.fbError))
+			flow.fbError.clear();
+	}
+
 	namespace Pipeline
 	{
 		bool OrderedPublishGate::Accept(uint64_t generation, uint64_t fromSeq, uint64_t toSeq)
@@ -1890,7 +2049,7 @@ namespace MotionAhead
 		}
 		std::vector<uint8_t> curTestLuma; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma test buffer
 		int curHalfW = 0, curHalfH = 0;
-		const bool haveLuma = VpLaneProducts::ComputeEngine8Half(job.luma, curTestLuma, curHalfW, curHalfH);
+		const bool haveLuma = LumaAtTarget(job.sequence, job.luma, curTestLuma, curHalfW, curHalfH, "motion_ahead");
 		const bool pastDeadline = !historyBehindRender.load(std::memory_order_acquire) &&
 			PastDeadline(started, job.deadline);
 		if (pastDeadline)

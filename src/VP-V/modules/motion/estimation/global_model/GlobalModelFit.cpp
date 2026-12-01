@@ -90,6 +90,10 @@ namespace CameraModel
 			return a.cost < b.cost;
 		}
 
+		// The ambiguity below which a record is Ambiguous (a competing motion with about a third or more of the camera's support,
+		// on the 0.5 ratio scale of the competitor tests). One value for the verdict (Finish) and the round-3 dominance test.
+		constexpr double kAmbiguousGate = 0.35;
+
 		// Squared agreement threshold from the squared predicted magnitude: max(abs, rel * |pred|)^2.
 		inline double Threshold2(const Field& f, double pm2)
 		{
@@ -948,6 +952,111 @@ namespace CameraModel
 			uint8_t objId = 0;
 			uint8_t nextId = 1;
 		};
+
+		// Shared object-layer publisher (K10a two-layer and round-5 layerChoiceBySize).
+		void SetObjectLayer(const TwoLayerState& st, const PairInput& in, const Field& f, const Params& p, int count, double cx, double cy,
+			ObjectModel& objLayer, TlNext& tl)
+		{
+			objLayer.type = p.type;
+			for (int k = 0; k < 9; ++k)
+				objLayer.h[k] = p.h[k];
+			objLayer.blocks = static_cast<uint32_t>(count);
+			objLayer.cx = cx;
+			objLayer.cy = cy;
+			bool cont = false;
+			if (st.haveObj && st.objSeconds > 0)
+			{
+				const Params pr = TimeScale(st.obj, in.pairSeconds / st.objSeconds, in.picture);
+				const double hw = 0.5 * in.picture.Width(), hh = 0.5 * in.picture.Height();
+				const double cxs[4] = { -hw, hw, hw, -hw }, cys[4] = { -hh, -hh, hh, hh };
+				double pmax = 0;
+				for (int k = 0; k < 4; ++k)
+				{
+					double dx, dy;
+					Displacement(pr, cxs[k], cys[k], &dx, &dy);
+					pmax = std::max(pmax, std::hypot(dx, dy));
+				}
+				const double d = MaxCornerDifference(p, pr, f.pic) * f.diag;
+				cont = d <= 5.0 * f.prec + 0.25 * pmax;
+			}
+			if (cont)
+				objLayer.id = st.objId;
+			else
+			{
+				objLayer.id = st.nextId;
+				tl.nextId = st.nextId >= 255 ? 1 : static_cast<uint8_t>(st.nextId + 1);
+			}
+			tl.haveObj = true;
+			tl.obj = p;
+			tl.objId = objLayer.id;
+		}
+
+		// Spatial coherence z-score of separated layer L on the stratified sample cell grid.
+		// Writes every assigned sample to cell[] first, then counts N and nL from the final grid (so cell overwrites
+		// never corrupt nL), and counts each undirected 4-neighbour edge incident to L ONCE against the exact
+		// conditional null probability p = (nL - 1) / (2 * N - nL - 1) (no double-counting of (L, L) edges).
+		double LayerCoherenceZ(const Field& f, const std::vector<int8_t>& lab, int L, std::vector<int8_t>& cell)
+		{
+			const int cxN = std::max(1, f.cellsX), cyN = std::max(1, f.cellsY);
+			cell.assign(static_cast<size_t>(cxN) * cyN, -1);
+			const double W = f.pic.Width(), H = f.pic.Height();
+			const double cw = W / cxN, ch = H / cyN;
+			for (size_t i = 0; i < f.s.size() && i < lab.size(); ++i)
+			{
+				if (lab[i] < 0)
+					continue;
+				const int x = std::min(std::max(static_cast<int>(std::floor((f.s[i].x + 0.5 * W) / cw)), 0), cxN - 1);
+				const int y = std::min(std::max(static_cast<int>(std::floor((f.s[i].y + 0.5 * H) / ch)), 0), cyN - 1);
+				cell[static_cast<size_t>(y) * cxN + x] = lab[i];
+			}
+			return LayerCoherenceZFromGrid(cell.data(), cxN, cyN, L);
+		}
+	}
+
+	double LayerCoherenceZFromGrid(const int8_t* cell, int cxN, int cyN, int L)
+	{
+		if (cell == nullptr || cxN <= 0 || cyN <= 0)
+			return 0.0;
+		const size_t total = static_cast<size_t>(cxN) * static_cast<size_t>(cyN);
+		int N = 0, nL = 0;
+		for (size_t idx = 0; idx < total; ++idx)
+		{
+			if (cell[idx] >= 0)
+			{
+				++N;
+				if (cell[idx] == L)
+					++nL;
+			}
+		}
+		if (N < 2 || nL < 2 || nL >= N)
+			return 0.0;
+		// Exact conditional probability P(a == L && b == L | a == L || b == L) under random assignment without replacement:
+		// P(L, L) = nL*(nL - 1) / (N*(N - 1)), P(L, ~L) + P(~L, L) = 2*nL*(N - nL) / (N*(N - 1)),
+		// so P(L, L | incident to L) = (nL - 1) / ((nL - 1) + 2*(N - nL)) = (nL - 1) / (2*N - nL - 1).
+		const double p = static_cast<double>(nL - 1) / static_cast<double>(2 * N - nL - 1);
+		double m = 0.0, k = 0.0;
+		auto edgeOf = [&](int8_t a, int8_t b)
+		{
+			if (a < 0 || b < 0)
+				return;
+			if (a == L || b == L)
+			{
+				m += 1.0;
+				if (a == L && b == L)
+					k += 1.0;
+			}
+		};
+		for (int y = 0; y < cyN; ++y)
+			for (int x = 0; x < cxN; ++x)
+			{
+				const int8_t a = cell[static_cast<size_t>(y) * cxN + x];
+				if (x + 1 < cxN)
+					edgeOf(a, cell[static_cast<size_t>(y) * cxN + x + 1]);
+				if (y + 1 < cyN)
+					edgeOf(a, cell[static_cast<size_t>(y + 1) * cxN + x]);
+			}
+		const double var = m * p * (1.0 - p);
+		return var > 0.0 ? (k - m * p) / std::sqrt(var) : 0.0;
 	}
 
 	struct Fitter::Impl
@@ -1172,7 +1281,7 @@ namespace CameraModel
 			rec.confidence = 1.0 / (1.0 + std::exp(-logit));
 			rec.params = model;
 			rec.valid = true;
-			if (sg.ambiguity < 0.35)
+			if (sg.ambiguity < kAmbiguousGate)
 				rec.reason = Reason::Ambiguous;
 			else if (sg.haveBackward && sg.inverse < 0.3)
 				rec.reason = Reason::InverseMismatch;
@@ -1185,7 +1294,7 @@ namespace CameraModel
 			// its confidence is halved and scaled by how far the signal fell below its gate, so it stays < 0.5.
 			if (c.verdictGatesConfidence && (rec.reason == Reason::Ambiguous || rec.reason == Reason::InverseMismatch))
 			{
-				const double g = rec.reason == Reason::Ambiguous ? RampMath::Clamp01<double>(sg.ambiguity / 0.35) : RampMath::Clamp01<double>(sg.inverse / 0.3);
+				const double g = rec.reason == Reason::Ambiguous ? RampMath::Clamp01<double>(sg.ambiguity / kAmbiguousGate) : RampMath::Clamp01<double>(sg.inverse / 0.3);
 				rec.confidence *= 0.5 * g;
 			}
 		}
@@ -1475,6 +1584,12 @@ namespace CameraModel
 			const double inlierMass = cdA.inlierMass;
 			CM_PROF_MARK(3);
 			double ambA = 1.0;
+			Params splitCamera;                 // round 4: the camera's own layer after the two-layer split (exclusiveLayerSplit)
+			bool haveSplitCamera = false;
+			bool sizeChoice = false;            // round 5: the camera is the larger of two similar coherent layers (layerChoiceBySize)
+			Params sizeObj;                     // round 5: the other layer (the record's object layer)
+			int sizeObjCount = 0;
+			double sizeObjCx = 0, sizeObjCy = 0;
 			int bestSup = 0;
 			Params bestP;
 			bool haveBest = false;
@@ -1618,7 +1733,248 @@ namespace CameraModel
 				}
 				const double ratio = inlierCount > 0 ? static_cast<double>(bestSup) / inlierCount : 1.0;
 				ambA = searchCompetitor ? 1.0 - RampMath::Clamp01<double>(ratio / 0.5) : 1.0;
+				// Camera fix round 3-5 (Config::exclusiveDominance / exclusiveLayerSplit / layerChoiceBySize):
+				// Exclusive dominance over competitor hypotheses, plus outer-band rivals ONLY when the winner's typical
+				// (median) inlier sits in the outer half-band (r > 0.5 * threshold). One-motion records (noise or parallax)
+				// whose bendOnly check rejects the split (demote = false) NEVER fall through into the refit or size-choice blocks.
+				const bool bandRivals = c.layerChoiceBySize && c.exclusiveDominance;
+				if (c.exclusiveDominance && (searchCompetitor || bandRivals))
+				{
+					std::vector<double>& rA2 = F.m_scratchDomR2;
+					std::vector<double>& tA2 = F.m_scratchDomT2;
+					rA2.resize(f.s.size());
+					tA2.resize(f.s.size());
+					const bool aAff = AffineRow(cdA.model);
+					for (size_t i = 0; i < f.s.size(); ++i)
+					{
+						double pm2;
+						ResidualSq(cdA.model, aAff, f.s[i], &rA2[i], &pm2);
+						tA2[i] = Threshold2(f, pm2);
+					}
+					if (!searchCompetitor)
+						cands.clear();
+					std::vector<Params> bandCands;
+					if (bandRivals)
+					{
+						std::vector<int> outer;
+						for (size_t i = 0; i < f.s.size(); ++i)
+							if (inl[i] && rA2[i] > 0.25 * tA2[i])
+								outer.push_back(static_cast<int>(i));
+						// Seed outer-band rivals from distinct pairs whenever at least 2 outer-band inliers exist
+						// (no >= 50% outer-band gate so asymmetric 70%/30% two-layer bends still split cleanly).
+						if (outer.size() >= 2)
+						{
+							SplitMix64 r3(seed ^ 0x5A5A5A5AC0FFEE11ull);
+							const uint32_t nOuter = static_cast<uint32_t>(outer.size());
+							for (int k = 0; k < 24; ++k)
+							{
+								const ModelType ty = (k & 1) ? ModelType::Similarity : ModelType::Translation;
+								if (ty > maxModel)
+									continue;
+								const int kk = MinimalCount(ty);
+								Sample ms[2];
+								const uint32_t i0 = r3.Below(nOuter);
+								ms[0] = f.s[static_cast<size_t>(outer[i0])];
+								if (kk > 1)
+								{
+									uint32_t i1 = r3.Below(nOuter - 1u);
+									if (i1 >= i0)
+										++i1;
+									ms[1] = f.s[static_cast<size_t>(outer[i1])];
+								}
+								Params p;
+								if (SolveMinimal(ty, ms, kk, p))
+								{
+									p.type = ty;
+									if (!IsDegenerate(p, f.pic))
+										bandCands.push_back(p);
+								}
+							}
+						}
+					}
+					auto exclusive = [&](const Params& p, int* exA, int* rawB = nullptr) -> int
+					{
+						int b = 0, a = 0;
+						double depart = 0, band = 0;
+						const bool aff = AffineRow(p);
+						for (size_t i = 0; i < f.s.size(); ++i)
+						{
+							double r2, pm2;
+							ResidualSq(p, aff, f.s[i], &r2, &pm2);
+							if (r2 <= Threshold2(f, pm2) && r2 < rA2[i])
+							{
+								++b;
+								double px, py, qx, qy;
+								Disp(p, aff, f.s[i].x, f.s[i].y, &px, &py);
+								Disp(cdA.model, aAff, f.s[i].x, f.s[i].y, &qx, &qy);
+								depart += std::hypot(px - qx, py - qy);
+								band += std::sqrt(tA2[i]);
+							}
+							else if (inl[i])
+								++a;
+						}
+						*exA = a;
+						if (rawB != nullptr)
+							*rawB = separated(p) ? b : 0;
+						return (b > 0 && depart > band && separated(p)) ? b : 0;
+					};
+					int xB = 0, xA = 0;
+					Params xP;
+					int xBr = 0, xAr = 0;
+					Params xPr;
+					for (size_t k = 0; k < cands.size(); ++k)
+					{
+						int a = 0, raw = 0;
+						const int b = exclusive(cands[k], &a, &raw);
+						if (b > xB) { xB = b; xA = a; xP = cands[k]; }
+						if (raw > xBr) { xBr = raw; xAr = a; xPr = cands[k]; }
+					}
+					for (size_t k = 0; k < bandCands.size(); ++k)
+					{
+						int a = 0, raw = 0;
+						exclusive(bandCands[k], &a, &raw);
+						if (raw > xBr) { xBr = raw; xAr = a; xPr = bandCands[k]; }
+					}
+					bool bendOnly = false;
+					auto demotes = [](int b, int a) { return b > 0 && 1.0 - RampMath::Clamp01<double>((a > 0 ? static_cast<double>(b) / a : 1.0) / 0.5) < kAmbiguousGate; };
+					if (bandRivals && c.exclusiveLayerSplit && xBr > xB && demotes(xBr, xAr) && !demotes(xB, xA))
+					{
+						xB = xBr; xA = xAr; xP = xPr;
+						bendOnly = true;
+					}
+					if (xB > 0)
+					{
+						Params q = xP;
+						if (!bendOnly && Refine(f, f.s, q, 2))
+						{
+							int a = 0;
+							const int b = exclusive(q, &a);
+							if (b > xB) { xB = b; xA = a; xP = q; }
+						}
+						const double xRatio = xA > 0 ? static_cast<double>(xB) / xA : 1.0;
+						const double xAmb = 1.0 - RampMath::Clamp01<double>(xRatio / 0.5);
+						bool demote = xAmb < kAmbiguousGate;
+						if (demote && c.exclusiveLayerSplit)
+						{
+							const ModelType ty = xP.type;
+							Params la = cdA.model, lb = xP;
+							int na = 0, nb = 0;
+							bool ok = true;
+							std::vector<Sample>& sa = F.m_scratchSplitA;
+							std::vector<Sample>& sb = F.m_scratchSplitB;
+							std::vector<int8_t>& lab = F.m_scratchSplitLab;
+							lab.assign(f.s.size(), -1);
+							for (int pass = 0; pass < 3 && ok; ++pass)
+							{
+								sa.clear();
+								sb.clear();
+								const bool affA = AffineRow(la), affB = AffineRow(lb);
+								for (size_t i = 0; i < f.s.size(); ++i)
+								{
+									double ra2, pa2, rb2, pb2;
+									ResidualSq(la, affA, f.s[i], &ra2, &pa2);
+									ResidualSq(lb, affB, f.s[i], &rb2, &pb2);
+									const bool inA = ra2 <= Threshold2(f, pa2), inB = rb2 <= Threshold2(f, pb2);
+									lab[i] = -1;
+									if (inB && (!inA || rb2 < ra2))
+									{
+										sb.push_back(f.s[i]);
+										lab[i] = 1;
+									}
+									else if (inA)
+									{
+										sa.push_back(f.s[i]);
+										lab[i] = 0;
+									}
+								}
+								na = static_cast<int>(sa.size());
+								nb = static_cast<int>(sb.size());
+								if (pass == 2)
+									break;
+								Params ra;
+								ok = na >= MinimalCount(ty) && nb >= MinimalCount(ty) && FitWeighted(ty, sa.data(), na, f.halfDiag, ra);
+								if (!ok)
+									break;
+								ra.type = ty;
+								Refine(f, sa, ra, std::max(1, irls), &F.m_scratchRefineBuf);
+								Params rb = lb;
+								Refine(f, sb, rb, std::max(1, irls), &F.m_scratchRefineBuf);
+								ok = !IsDegenerate(ra, f.pic) && !IsDegenerate(rb, f.pic);
+								la = ra;
+								lb = rb;
+							}
+							const double z = (na + nb) > 0 ? (na - nb) / std::sqrt(static_cast<double>(na + nb)) : 0.0;
+							const bool distinct = MaxCornerDifference(la, lb, f.pic) * f.diag > f.absThr;
+							if (bendOnly)
+							{
+								auto departs = [&](const Params& layer, const std::vector<Sample>& ss) {
+									double dep = 0, band = 0;
+									const bool affL = AffineRow(layer), affW = AffineRow(cdA.model);
+									for (const Sample& s : ss)
+									{
+										double lx, ly, wx, wy, r2, pm2;
+										Disp(layer, affL, s.x, s.y, &lx, &ly);
+										Disp(cdA.model, affW, s.x, s.y, &wx, &wy);
+										dep += std::hypot(lx - wx, ly - wy);
+										ResidualSq(cdA.model, affW, s, &r2, &pm2);
+										band += std::sqrt(Threshold2(f, pm2));
+									}
+									return !ss.empty() && dep > band;
+								};
+								if (!(ok && distinct && departs(la, sa) && departs(lb, sb)))
+									demote = false;   // round 5: not a bend (noise or parallax of one motion): leave record untouched
+							}
+							// C4-B2 fix: guard BOTH the z >= layerSplitSigmas refit AND layerChoiceBySize with `if (demote)`
+							// so a rejected bendOnly (one-motion parallax) NEVER falls through and mutates the camera model.
+							if (demote)
+							{
+								Params pub = cdA.model;
+								if (ok && distinct && z >= c.layerSplitSigmas && Refine(f, sa, pub, std::max(1, irls), &F.m_scratchRefineBuf)
+									&& !IsDegenerate(pub, f.pic))
+								{
+									demote = false;
+									splitCamera = pub;
+									haveSplitCamera = true;
+								}
+								else if (ok && distinct && c.layerChoiceBySize && na != nb
+									&& LayerCoherenceZ(f, lab, 0, F.m_scratchCellLab) >= c.layerSplitSigmas
+									&& LayerCoherenceZ(f, lab, 1, F.m_scratchCellLab) >= c.layerSplitSigmas)
+								{
+									const bool winnerLarger = na > nb;
+									Params cam = winnerLarger ? cdA.model : lb;
+									const std::vector<Sample>& own = winnerLarger ? sa : sb;
+									const std::vector<Sample>& other = winnerLarger ? sb : sa;
+									if (Refine(f, own, cam, std::max(1, irls), &F.m_scratchRefineBuf) && !IsDegenerate(cam, f.pic))
+									{
+										demote = false;
+										splitCamera = cam;
+										haveSplitCamera = true;
+										sizeChoice = true;
+										sizeObj = winnerLarger ? lb : la;
+										Params refinedObj = sizeObj;
+										if (Refine(f, other, refinedObj, std::max(1, irls), &F.m_scratchRefineBuf) && !IsDegenerate(refinedObj, f.pic))
+											sizeObj = refinedObj;
+										sizeObjCount = static_cast<int>(other.size());
+										double sw = 0;
+										for (const Sample& s : other)
+										{
+											sw += s.w;
+											sizeObjCx += s.w * s.x;
+											sizeObjCy += s.w * s.y;
+										}
+										sizeObjCx = sw > 0 ? sizeObjCx / sw : 0.0;
+										sizeObjCy = sw > 0 ? sizeObjCy / sw : 0.0;
+									}
+								}
+							}
+						}
+						if (demote)
+							ambA = std::min(ambA, xAmb);
+					}
+				}
 			}
+			if (haveSplitCamera)
+				BuildCand(f, c, in, cellsTotal, splitCamera, cdA);
 
 			CM_PROF_MARK(4);
 
@@ -1630,6 +1986,12 @@ namespace CameraModel
 			double layerRisk = 0;
 			bool haveObj = false;
 			ObjectModel objLayer;
+			if (sizeChoice && !c.twoLayer)
+			{
+				tl.nextId = F.m_tl.nextId;
+				SetObjectLayer(F.m_tl, in, f, sizeObj, sizeObjCount, sizeObjCx, sizeObjCy, objLayer, tl);
+				haveObj = true;
+			}
 			if (c.twoLayer)
 			{
 				flags = 1;
@@ -1826,38 +2188,7 @@ namespace CameraModel
 							mx += f.s[i].w * f.s[i].x;
 							my += f.s[i].w * f.s[i].y;
 						}
-					objLayer.type = ob->p.type;
-					for (int k = 0; k < 9; ++k)
-						objLayer.h[k] = ob->p.h[k];
-					objLayer.blocks = static_cast<uint32_t>(ob->count);
-					objLayer.cx = sw > 0 ? mx / sw : 0.0;
-					objLayer.cy = sw > 0 ? my / sw : 0.0;
-					bool cont = false;
-					if (st.haveObj && st.objSeconds > 0)
-					{
-						const Params pr = TimeScale(st.obj, in.pairSeconds / st.objSeconds, in.picture);
-						const double hw = 0.5 * in.picture.Width(), hh = 0.5 * in.picture.Height();
-						const double cxs[4] = { -hw, hw, hw, -hw }, cys[4] = { -hh, -hh, hh, hh };
-						double pmax = 0;
-						for (int k = 0; k < 4; ++k)
-						{
-							double dx, dy;
-							Displacement(pr, cxs[k], cys[k], &dx, &dy);
-							pmax = std::max(pmax, std::hypot(dx, dy));
-						}
-						const double d = MaxCornerDifference(ob->p, pr, f.pic) * f.diag;
-						cont = d <= 5.0 * f.prec + 0.25 * pmax;
-					}
-					if (cont)
-						objLayer.id = st.objId;
-					else
-					{
-						objLayer.id = st.nextId;
-						tl.nextId = st.nextId >= 255 ? 1 : static_cast<uint8_t>(st.nextId + 1);
-					}
-					tl.haveObj = true;
-					tl.obj = ob->p;
-					tl.objId = objLayer.id;
+					SetObjectLayer(st, in, f, ob->p, ob->count, sw > 0 ? mx / sw : 0.0, sw > 0 ? my / sw : 0.0, objLayer, tl);
 				}
 			}
 			uint32_t fullCells = 0;
@@ -1895,6 +2226,15 @@ namespace CameraModel
 					rec.objectLayer = objLayer;
 				if (tlOut != nullptr)
 					*tlOut = tl;
+			}
+			else if (sizeChoice)
+			{
+				rec.haveObjectLayer = haveObj;
+				if (haveObj)
+					rec.objectLayer = objLayer;
+				if (tlOut != nullptr)
+					*tlOut = tl;
+				rec.verdictFlags |= kVerdictLargerLayer;
 			}
 
 			CM_PROF_MARK(6);
@@ -2428,6 +2768,16 @@ namespace CameraModel
 			}
 			if (m_config.twoLayer)
 				Impl::ApplyTl(*this, in, fit, tlNext);
+			else if (fit.valid && tlNext.haveObj)
+			{
+				m_tl.haveObj = true;
+				m_tl.obj = tlNext.obj;
+				m_tl.objSeconds = in.pairSeconds;
+				m_tl.objId = tlNext.objId;
+				m_tl.nextId = tlNext.nextId;
+			}
+			else
+				m_tl.haveObj = false;
 			fit.inFade = in.fade;
 			finish(fit);
 			return fit;

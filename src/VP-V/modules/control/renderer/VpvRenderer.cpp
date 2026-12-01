@@ -8,6 +8,8 @@
 #include <DebugLog.h>
 #include <VP-V/abi/RendererAbiBridge.h>
 
+#include <atomic>
+#include <new>
 #include <type_traits>
 
 static_assert(std::is_base_of<LibplaceboVideoRenderer, Vpv::Renderer>::value,
@@ -17,6 +19,40 @@ static_assert(std::is_nothrow_destructible<Vpv::Renderer>::value,
 
 namespace Vpv
 {
+	namespace
+	{
+		// Tracks live heap-allocated Vpv::Renderer instances so DebugLog's cross-DLL
+		// external sink is cleared as soon as the last renderer finishes tearing down
+		// (preventing jumps into an unloaded host/test DLL during LdrShutdownProcess).
+		std::atomic<size_t> g_liveRenderers{ 0 };
+
+		void ClearExternalSinkIfNoLiveRenderers() noexcept
+		{
+			if (g_liveRenderers.load(std::memory_order_acquire) == 0)
+				DebugLog::SetExternalSink(nullptr);
+		}
+	}
+
+	void* Renderer::operator new(size_t size)
+	{
+		void* ptr = ::operator new(size);
+		g_liveRenderers.fetch_add(1, std::memory_order_acq_rel);
+		return ptr;
+	}
+
+	void Renderer::operator delete(void* ptr) noexcept
+	{
+		if (!ptr)
+			return;
+		::operator delete(ptr);
+		if (g_liveRenderers.fetch_sub(1, std::memory_order_acq_rel) == 1)
+			DebugLog::SetExternalSink(nullptr);
+	}
+
+	void Renderer::operator delete(void* ptr, size_t) noexcept
+	{
+		operator delete(ptr);
+	}
 	Ingress::CallbackGate& HostAccess::IngressGate(LibplaceboVideoRenderer& r)
 	{
 		return r.m_ingressGate;
@@ -137,6 +173,15 @@ namespace Vpv
 		const wchar_t* versionDescribe,
 		const char* buildId)
 	{
+		struct CreateSinkGuard
+		{
+			bool armed = true;
+			~CreateSinkGuard() noexcept
+			{
+				if (armed)
+					ClearExternalSinkIfNoLiveRenderers();
+			}
+		} sinkGuard;
 		if (!AttachedForCreate())
 			return nullptr;
 		DebugLog::Log("VP build identity: module=renderer commit=%ls branch=%ls dirty=%d build=%ls build_id=%s",
@@ -152,7 +197,7 @@ namespace Vpv
 			DebugLog::Log("libplacebo plugin factory rejected a null renderer callback");
 			return nullptr;
 		}
-		return new Renderer(
+		IVideoRenderer* created = new Renderer(
 			*callback,
 			rendererGeneration,
 			videoHwnd,
@@ -160,5 +205,7 @@ namespace Vpv
 			useFrameQueue,
 			frameQueueMaxSize,
 			videoConversionOverride);
+		sinkGuard.armed = false;
+		return created;
 	}
 }

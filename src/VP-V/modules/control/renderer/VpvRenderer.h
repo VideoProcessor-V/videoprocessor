@@ -30,6 +30,13 @@ namespace Vpv
 			VideoConversionOverride videoConversionOverride);
 		~Renderer() noexcept override;
 
+		// Class-specific allocation hooks clear DebugLog's cross-DLL external sink
+		// AFTER ~LibplaceboVideoRenderer() and ~IVideoRenderer() have completed (zero
+		// Bill edits, zero pointer-offset shift, all teardown log lines still captured).
+		static void* operator new(size_t size);
+		static void operator delete(void* ptr) noexcept;
+		static void operator delete(void* ptr, size_t) noexcept;
+
 		bool OnVideoState(VideoStateComPtr& videoState) override;
 		void OnVideoFrame(VideoFrame& videoFrame) override;
 		void Build() override;

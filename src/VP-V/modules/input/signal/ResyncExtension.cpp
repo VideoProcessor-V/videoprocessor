@@ -90,28 +90,57 @@ namespace Vpv
 				return kind == "minor" || kind == "full";
 			}
 
-			// W6-CARBON BLK-01 / P-11 (S-3a): apply effective resync mode from configuredMode, originalPathway, and lane sealDemanded.
+			struct HostResyncImpl final : HostResync
+			{
+				using HostResync::HostResync;
+				// Render-thread only: dedicated Indicator for seal-only mode (resync_event=off + analysis_lane=on)
+				// so FrameSeal runs without activating VpResync::Shadow (zero OnEnqueue, zero shadow logs).
+				std::shared_ptr<VpIndicator::Indicator> sealOnlyIndicator;
+			};
+
+			void EnsureSealOnlyIndicator(HostResyncImpl& h, size_t framesInFlight)
+			{
+				const size_t want = VpIndicator::Indicator::RequiredCapacity(framesInFlight);
+				if (!h.sealOnlyIndicator || want > h.sealOnlyIndicator->Capacity())
+				{
+					const std::shared_ptr<VpIndicator::Indicator> next =
+						std::make_shared<VpIndicator::Indicator>(VpIndicator::NextEra(), want);
+					if (h.sealOnlyIndicator)
+						h.sealOnlyIndicator->HandOverTo(next);
+					h.sealOnlyIndicator = next;
+				}
+			}
+
+			// B10 M-1 / W6-CARBON BLK-01 / P-11 (S-3a): apply effective resync mode from configuredMode, originalPathway, and lane sealDemanded.
 			// Render-thread only (called under stateMutex from OnLifecycle / OnFrame / render-thread Reconcile).
-			// Separates Driving() (strictly configuredMode == Mode::On && !originalPathway) from Sealing() (Driving() ||
-			// (!originalPathway && sealDemanded)). Under resync_event=off or shadow with sealDemanded, shadow runs in Mode::Shadow
-			// so Ingress/Indicator tracking and lane FrameSeal stay active while ResyncDrive, Pulldown, StormHold, and VectorEngine
-			// resync binding remain strictly OFF until resync_event=on.
+			// Strictly separates Driving() (configuredMode == Mode::On && !originalPathway), Shadow detector (configuredMode != Mode::Off && !originalPathway),
+			// and Sealing() (Driving() || (!originalPathway && sealDemanded)). Under resync_event=off with sealDemanded, Shadow stays Mode::Off (zero
+			// OnEnqueue, zero shadow logging) while FrameSeal runs on a dedicated seal-only Indicator.
 			void ApplyResyncMode(HostResync& h)
 			{
-				const bool wantDriving = !h.originalPathway && h.configuredMode == VpResync::Shadow::Mode::On;
-				const bool wantShadow = !h.originalPathway
-					&& (h.configuredMode == VpResync::Shadow::Mode::Shadow || h.sealDemanded.load(std::memory_order_acquire));
-				const VpResync::Shadow::Mode effective = wantDriving
-					? VpResync::Shadow::Mode::On
-					: (wantShadow ? VpResync::Shadow::Mode::Shadow : VpResync::Shadow::Mode::Off);
+				const VpResync::Shadow::Mode effective = h.originalPathway
+					? VpResync::Shadow::Mode::Off
+					: h.configuredMode;
 				h.mode = effective;
 				size_t capacity = h.queueCapacity.load(std::memory_order_acquire);
 				if (capacity == 0)
 					capacity = AlphaQueuePolicy::HardCapacity(AlphaQueuePolicy::DEFAULT_DESIRED_DEPTH);   // until the queue reports its own
 				h.configuredCapacity = capacity;
-				h.shadow.SetLogger([](const std::string& text) { DebugLog::Log("%s", text.c_str()); });
+				const size_t inFlight = FramesInFlight(capacity, static_cast<size_t>((std::max)(0, h.motionAheadFrames)), 0, 2, 0);
+				if (h.mode != VpResync::Shadow::Mode::Off)
+					h.shadow.SetLogger([](const std::string& text) { DebugLog::Log("%s", text.c_str()); });
+				else
+					h.shadow.SetLogger(nullptr);
 				// Frames in flight: queue capacity + motion look-ahead + render-ahead 2 + this frame (as before).
-				h.shadow.Configure(h.mode, FramesInFlight(capacity, static_cast<size_t>((std::max)(0, h.motionAheadFrames)), 0, 2, 0));
+				h.shadow.Configure(h.mode, inFlight);
+				HostResyncImpl& impl = static_cast<HostResyncImpl&>(h);
+				// Use dedicated seal-only Indicator whenever Sealing() without Driving() (both resync_event=off and
+				// resync_event=shadow with analysis_lane demand) so Shadow's own Indicator stays unobserved until `on`,
+				// allowing shadow -> on transitions to register ResyncDrive/DV/motion readers cleanly without rejections.
+				if (!h.shadow.Driving() && h.Sealing())
+					EnsureSealOnlyIndicator(impl, inFlight);
+				else
+					impl.sealOnlyIndicator.reset();
 				if (h.shadow.Driving())
 				{
 					// If entering Driving() while FrameSeal already holds this Indicator from seal-only mode,
@@ -168,6 +197,14 @@ namespace Vpv
 				{
 					if (!shadow.Driving())
 						return;
+					// If returning on -> shadow -> on over the same Indicator where motion readers are already
+					// registered, rebind without calling Register again on an already-observed Indicator.
+					if (ind && motionReadersOn.lock() == ind)
+					{
+						motionBound = VpMotion::VectorEngine::BindResyncFor(host, ind);
+						motionNoEngineNow.store(!motionBound, std::memory_order_relaxed);
+						return;
+					}
 					motionBound = VpMotion::VectorEngine::RegisterResyncFor(host, ind) && ind != nullptr;
 					if (motionBound)
 						motionReadersOn = ind;
@@ -228,7 +265,7 @@ namespace Vpv
 
 		// ---- HostBinding --------------------------------------------------------------------------
 		HostBinding::HostBinding(const void* host, VpResync::Shadow& shadow, VpResync::Drive& drive)
-			: state_(std::make_shared<HostResync>(host, shadow, drive))
+			: state_(std::make_shared<HostResyncImpl>(host, shadow, drive))
 		{
 			if (!host)
 				return;
@@ -448,27 +485,30 @@ namespace Vpv
 			std::lock_guard<std::mutex> stateLock(h->stateMutex);
 			if (h->modeDirty.exchange(false, std::memory_order_acq_rel))
 				ApplyResyncMode(*h);
-			if (!h->shadow.Active())
+			if (!h->shadow.Active() && !h->Sealing())
 				return false;
 			const uint64_t seq = c.seq > 0 ? static_cast<uint64_t>(c.seq) : 0;
 
 			// The software trigger (armed only with VP_RESYNC_INJECT=1): minor / full at this frame.
-			VpResync::ResyncInject::Request request;
-			while (h->inject.Poll(request))
+			if (h->shadow.Active())
 			{
-				if (request.kind == VpResync::ResyncInject::Kind::Minor && seq != 0)
+				VpResync::ResyncInject::Request request;
+				while (h->inject.Poll(request))
 				{
-					h->shadow.OnLateSlip(VpResync::Cause::GapOther, seq + 1, static_cast<uint32_t>(request.value), SteadySeconds());
+					if (request.kind == VpResync::ResyncInject::Kind::Minor && seq != 0)
+					{
+						h->shadow.OnLateSlip(VpResync::Cause::GapOther, seq + 1, static_cast<uint32_t>(request.value), SteadySeconds());
+					}
+					else if (request.kind == VpResync::ResyncInject::Kind::Full && seq != 0)
+					{
+						if (const std::shared_ptr<VpIndicator::Indicator> ind = h->shadow.GetIndicator())
+							h->lastInjectSeq = ind->Advance(VpIndicator::kFull, VpResync::Cause::QueueGenerationOther, seq + 1);
+					}
+					else
+						h->injectUnavailable.fetch_add(1, std::memory_order_relaxed);
+					DebugLog::Log("Resync inject: %s%s at seq %llu", VpResync::ResyncInject::KindName(request.kind),
+						request.injected ? " (schedule)" : "", static_cast<unsigned long long>(seq));
 				}
-				else if (request.kind == VpResync::ResyncInject::Kind::Full && seq != 0)
-				{
-					if (const std::shared_ptr<VpIndicator::Indicator> ind = h->shadow.GetIndicator())
-						h->lastInjectSeq = ind->Advance(VpIndicator::kFull, VpResync::Cause::QueueGenerationOther, seq + 1);
-				}
-				else
-					h->injectUnavailable.fetch_add(1, std::memory_order_relaxed);
-				DebugLog::Log("Resync inject: %s%s at seq %llu", VpResync::ResyncInject::KindName(request.kind),
-					request.injected ? " (schedule)" : "", static_cast<unsigned long long>(seq));
 			}
 
 			if (!h->Sealing())
@@ -476,14 +516,26 @@ namespace Vpv
 
 			// G5: the queue reported a capacity other than the ring was sized for: resize here, on the
 			// render thread (Configure keeps the Indicator unless the ring must grow).
+			HostResyncImpl& impl = static_cast<HostResyncImpl&>(*h);
+			const bool driving = h->shadow.Driving();
 			const size_t capacity = h->queueCapacity.load(std::memory_order_acquire);
 			if (capacity != 0 && capacity != h->configuredCapacity)
 			{
 				h->configuredCapacity = capacity;
-				h->shadow.Configure(h->mode, FramesInFlight(capacity, static_cast<size_t>((std::max)(0, h->motionAheadFrames)), 0, 2, 0));
+				const size_t inFlight = FramesInFlight(capacity, static_cast<size_t>((std::max)(0, h->motionAheadFrames)), 0, 2, 0);
+				if (h->shadow.Active())
+					h->shadow.Configure(h->mode, inFlight);
+				if (!driving)
+					EnsureSealOnlyIndicator(impl, inFlight);
+			}
+			if (!driving && !impl.sealOnlyIndicator)
+			{
+				const size_t cap = h->configuredCapacity != 0
+					? h->configuredCapacity
+					: AlphaQueuePolicy::HardCapacity(AlphaQueuePolicy::DEFAULT_DESIRED_DEPTH);
+				EnsureSealOnlyIndicator(impl, FramesInFlight(cap, static_cast<size_t>((std::max)(0, h->motionAheadFrames)), 0, 2, 0));
 			}
 
-			const bool driving = h->shadow.Driving();
 			// W1-C2a A1: `on` again over the era the motion readers were registered on (FrameSeal runs providers only on a new era):
 			// bind the engine's validity again. A new era binds in the provider.
 			if (driving && !h->motionBound)
@@ -495,16 +547,26 @@ namespace Vpv
 			const uint32_t erasBefore = h->seal.Eras();
 			if (seq != 0 && seq == h->lastSealedSeq)
 				return false;   // W23-BLOCKER1: cadenceRepeat keeps seq sealed without duplicating Begin
-			h->seal.Seal(h->shadow.GetIndicator(), seq);
+			const std::shared_ptr<VpIndicator::Indicator> sealInd = driving
+				? h->shadow.GetIndicator()
+				: impl.sealOnlyIndicator;
+			h->seal.Seal(sealInd, seq);
 			if (seq != 0)
 				h->lastSealedSeq = seq;
-			const double source = h->SourceSecondsOf(seq);
-			if (source >= 0.0)
-				h->lastSealedSourceSeconds.store(source, std::memory_order_relaxed);
-			if (h->shadow.StormSourceTime() && source >= 0.0)
-				h->shadow.AdvanceStormClock(source);
-			const double renderSeconds = h->shadow.StormSourceTime() ? h->lastSealedSourceSeconds.load(std::memory_order_relaxed) : SteadySeconds();
-			h->stormHeld.store(driving && h->shadow.StormHold(renderSeconds), std::memory_order_release);
+			if (h->shadow.Active())
+			{
+				const double source = h->SourceSecondsOf(seq);
+				if (source >= 0.0)
+					h->lastSealedSourceSeconds.store(source, std::memory_order_relaxed);
+				if (h->shadow.StormSourceTime() && source >= 0.0)
+					h->shadow.AdvanceStormClock(source);
+				const double renderSeconds = h->shadow.StormSourceTime() ? h->lastSealedSourceSeconds.load(std::memory_order_relaxed) : SteadySeconds();
+				h->stormHeld.store(driving && h->shadow.StormHold(renderSeconds), std::memory_order_release);
+			}
+			else
+			{
+				h->stormHeld.store(false, std::memory_order_release);
+			}
 			const std::shared_ptr<VpIndicator::Indicator>& current = h->seal.Current();
 			h->sealLateProviders.store(h->seal.LateProviders(), std::memory_order_relaxed);
 			h->sealRejectedReaders.store(current ? current->RejectedReaders() : 0u, std::memory_order_relaxed);
@@ -549,11 +611,16 @@ namespace Vpv
 			if (kind == RE::StatusKind::Lines)
 			{
 				std::string status, events;
-				if (h->shadow.StatusLine(status, SteadySeconds()))   // false in Off: no row anywhere
+				if (h->shadow.StatusLine(status, SteadySeconds()))   // false in Off: no shadow row
 				{
 					if (!h->shadow.Driving() && h->Sealing())
 						status += " (seal raised by analysis_lane)";
 					lines.push_back(std::string(kStatusLineKey) + "=" + status);
+				}
+				else if (h->Sealing())
+				{
+					// B10 M-1: resync_event=off with analysis_lane=on seals without running Shadow; disclose honestly.
+					lines.push_back(std::string(kStatusLineKey) + "=off (seal raised by analysis_lane)");
 				}
 				if (h->shadow.EventLines(events))
 				{

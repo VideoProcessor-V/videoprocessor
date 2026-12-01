@@ -19,6 +19,14 @@
 
 namespace CameraModel
 {
+	// Camera fix round 5 (Config::layerChoiceBySize): CameraMotion::verdictFlags bit of a record whose camera is the larger of two
+	// similar-size coherent layers (the other is its objectLayer). Informative, NOT a demotion (not in kVerdictAnyDemotion).
+	constexpr uint8_t kVerdictLargerLayer = 8;
+
+	// Undirected 4-neighbour spatial-coherence z-score of layer L on a cxN x cyN cell grid (-1 = unassigned).
+	// Each undirected assigned-assigned edge incident to L is counted once against p = (nL - 1) / (2*N - nL - 1).
+	double LayerCoherenceZFromGrid(const int8_t* cell, int cxN, int cyN, int L);
+
 	// Microsecond clock injected by the caller (null = no deadline enforcement).
 	using Clock = int64_t(*)();
 
@@ -111,6 +119,12 @@ namespace CameraModel
 		// below the gate, so a failed verdict is never usable (< 0.5). false = phase 1 (the reason was set, but
 		// the logistic confidence could still exceed 0.5, e.g. a 60 % moving object over a 40 % background).
 		bool verdictGatesConfidence = true;
+		// Camera fix round 3-5: exclusive dominance against a band-sharing rival, separated two-layer split,
+		// and coherent larger-layer choice (owner option (c)). One-motion parallax splits leave the record untouched.
+		bool exclusiveDominance = true;
+		bool exclusiveLayerSplit = true;
+		double layerSplitSigmas = 2.0;
+		bool layerChoiceBySize = true;
 		// Two-layer foreground fix (K10a). false = records are byte-identical to the single-layer fitter (every
 		// two-layer path sits behind this). true: the best competing motion is kept as a second layer; the camera
 		// layer is the one with the best support x continuity x border evidence x area history; a foreground that
@@ -204,6 +218,9 @@ namespace CameraModel
 		std::vector<Sample> m_scratchSamples;
 		std::vector<Sample> m_scratchFullAll, m_scratchRefineBuf;
 		std::vector<int> m_scratchBlk;
+		std::vector<double> m_scratchDomR2, m_scratchDomT2;
+		std::vector<Sample> m_scratchSplitA, m_scratchSplitB;
+		std::vector<int8_t> m_scratchSplitLab, m_scratchCellLab;
 		std::vector<uint8_t> m_scratchExcluded, m_scratchZero;
 		friend struct Impl;
 	};

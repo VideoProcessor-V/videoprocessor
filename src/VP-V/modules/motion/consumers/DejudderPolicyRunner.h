@@ -13,6 +13,7 @@
 //
 // Render thread (RenderLocked, renderMutex held). Header-only template, C++14.
 
+#include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/modules/motion/consumers/DejudderState.h>
 #include <VP-V/modules/motion/consumers/InterpolationPolicy.h>
 #include <VP-V/modules/motion/consumers/InterpolationTimeline.h>
@@ -27,6 +28,19 @@ namespace VpMotion
 {
 	// Where the decision returned (or continues: PairCheck = the pair validity check and the estimate).
 	enum class DecisionOutcome { SettledOff, ReleaseBranch, NoEstimate, PairCheck };
+
+	// GF-P4 S4: release estimate-scoped fallback rows unconditionally whenever the policy takes ReleaseBranch
+	// (no estimate runs on ReleaseBranch, so matcher-owned rows must never stay engaged).
+	template<class SyncFn>
+	inline void SyncPolicyMotionWarpRelease(DecisionOutcome outcome, SyncFn&& sync)
+	{
+		if (outcome == DecisionOutcome::ReleaseBranch)
+		{
+			sync(FallbackCatalog::Released("product.motion_warp"));
+			sync(FallbackCatalog::Released("motion.u7_scene"));
+			sync(FallbackCatalog::Released("motion.pair_global_unavailable"));
+		}
+	}
 
 	// The per-frame facts the decision reads (UpdateDejudderEstimate's arguments and renderer members that
 	// are not this module's state). Values, read once at the call.

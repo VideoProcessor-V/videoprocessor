@@ -8,6 +8,7 @@
 #include <cmath>
 #include <stdexcept>
 
+#include <VP-V/modules/input/capture/DeckLinkCapturePolicy.h>
 #include <blackmagic_decklink/BlackMagicDeckLinkCaptureDevice.h>
 #include <blackmagic_decklink/BlackMagicDeckLinkTranslate.h>
 #include <CaptureDisplayFixes.h>
@@ -15,14 +16,22 @@
 #include <StringUtils.h>
 #include <VideoState.h>
 
+namespace VpvCapturePolicy
+{
+	double DeckLinkDeliveryModeFps(BMDTimeValue frameDuration, BMDTimeScale timeScale, BMDDisplayMode mode)
+	{
+		// audit 2026-10-16 (DIV-CAP-01): card's GetFrameRate preferred; table fallback returns 0 on unknown mode.
+		if (frameDuration > 0 && timeScale > 0)
+			return (double)timeScale / (double)frameDuration;
+		try { return FPS(mode); }
+		catch (...) { return 0.0; }
+	}
+}
+
 double BlackMagicDeckLinkCaptureDevice::DeliveryModeFps(
 	BMDTimeValue frameDuration, BMDTimeScale timeScale, BMDDisplayMode mode)
 {
-	// audit 2026-10-16 (DIV-CAP-01): card's GetFrameRate preferred; table fallback returns 0 on unknown mode.
-	if (frameDuration > 0 && timeScale > 0)
-		return (double)timeScale / (double)frameDuration;
-	try { return FPS(mode); }
-	catch (...) { return 0.0; }
+	return VpvCapturePolicy::DeckLinkDeliveryModeFps(frameDuration, timeScale, mode);
 }
 
 void BlackMagicDeckLinkCaptureDevice::TearDownPreviousInput()

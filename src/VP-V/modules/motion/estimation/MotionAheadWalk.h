@@ -44,7 +44,9 @@
 
 namespace MotionAhead
 {
-	enum class P1GateAction : unsigned char { SubmitClean, Defer, SkipBypass }; P1GateAction EvaluateP1Gate(const void* host, uint64_t seq, bool engineViewDiffers, size_t maxPasses, uint64_t* waitSeq, unsigned long long* waitPasses, unsigned long long* outWaitedPasses);
+	P1GateAction EvaluateP1Gate(const void* host, uint64_t seq, bool engineViewDiffers, size_t maxPasses,
+		uint64_t* waitSeq, unsigned long long* waitPasses, unsigned long long* outWaitedPasses);
+	bool DecodeP1InPlace(const void* host, uint64_t seq);
 	namespace detail
 	{
 		template <class...> struct P1DeferVoid { using type = void; };
@@ -95,6 +97,22 @@ namespace MotionAhead
 		template <class Engine> void ClearP1BypassedSeq(Engine& e) { ClearP1BypassedSeqImpl(e, HasP1LastBypassed<Engine>()); }
 		template <class Engine> P1GateAction RunP1Gate(const void* h, Engine& e, uint64_t seq, bool d, size_t m, unsigned long long& w) { return RunP1GateImpl(h, e, seq, d, m, w, HasP1DeferCap<Engine>()); }
 		template <class Impl> void SyncP1DeferFallback(Impl& impl, bool b, uint64_t seq, unsigned long long p) { SyncP1BypassImpl(impl, b, seq, p, HasP1DeferCap<decltype(impl.vectorEngine)>()); }
+		template <class Impl>
+		void SyncP1DecodedInPlaceImpl(Impl& impl, std::true_type)
+		{
+			impl.vectorEngine.motionAheadP1BypassShown = true;
+			impl.SyncFallback(FallbackCatalog::Engaged("motion ahead P1", "motion ahead: P1 decoded in place"));
+		}
+		template <class Impl>
+		void SyncP1DecodedInPlaceImpl(Impl& impl, std::false_type)
+		{
+			impl.SyncFallback(FallbackCatalog::Engaged("motion ahead P1", "motion ahead: P1 decoded in place"));
+		}
+		template <class Impl>
+		void SyncP1DecodedInPlaceFallback(Impl& impl)
+		{
+			SyncP1DecodedInPlaceImpl(impl, HasP1DeferCap<decltype(impl.vectorEngine)>());
+		}
 	}
 
 	// P10 D5 phase A (refs/118 s3), carrier (a): fills one core-level AheadFrame (core/SourceRingFeed.h) from a queued frame (seq, size, the extension slot as an opaque pointer). The
@@ -288,7 +306,11 @@ namespace MotionAhead
 					return static_cast<double>(q.frame.GetTimingTimestamp()) / static_cast<double>(view.timingClock->TimingClockTicksPerSecond());
 				return 0.0;
 			};
-			bool p1Bypassed = false, p1Submitted = false; uint64_t p1BypassSeq = 0; unsigned long long p1BypassPasses = 0;
+			bool p1Bypassed = false;
+			bool p1DecodedInPlace = false;
+			bool p1Submitted = false;
+			uint64_t p1BypassSeq = 0;
+			unsigned long long p1BypassPasses = 0;
 			for (Queued& ahead : view.frames)
 			{
 				const auto& aheadState = *ahead.state;
@@ -327,8 +349,26 @@ namespace MotionAhead
 				unsigned long long p1WaitedPasses = 0;
 				const P1GateAction p1Action = detail::RunP1Gate(&impl, impl.vectorEngine, ahead.sourceSequence,
 					VpFrameAnalysis::P1EngineViewDiffersFromProducer(prepared.source), maxP1DeferPasses, p1WaitedPasses);
-				if (p1Action == P1GateAction::Defer) { detail::NoteP1Deferred(impl.vectorEngine, ahead.sourceSequence); break; }
-				if (p1Action == P1GateAction::SkipBypass) { detail::NoteP1BypassedSeq(impl.vectorEngine, ahead.sourceSequence); p1Bypassed = true; p1BypassSeq = ahead.sourceSequence; p1BypassPasses = p1WaitedPasses; continue; }
+				if (p1Action == P1GateAction::Defer)
+				{
+					detail::NoteP1Deferred(impl.vectorEngine, ahead.sourceSequence);
+					break;
+				}
+				if (p1Action == P1GateAction::SkipBypass)
+				{
+					if (DecodeP1InPlace(&impl, ahead.sourceSequence))
+					{
+						p1DecodedInPlace = true;
+					}
+					else
+					{
+						p1Bypassed = true;
+						p1BypassSeq = ahead.sourceSequence;
+						p1BypassPasses = p1WaitedPasses;
+						detail::NoteP1BypassedSeq(impl.vectorEngine, ahead.sourceSequence);
+						continue;
+					}
+				}
 				detail::ResetP1DeferStreak(impl.vectorEngine);
 				producer->Submit(ahead.sourceSequence, generation, prepared.source, breakBefore);
 				p1Submitted = true;
@@ -336,8 +376,12 @@ namespace MotionAhead
 				impl.vectorEngine.motionAheadPrevGeneration = generation;
 				impl.vectorEngine.motionAheadPrev = aheadFrame;
 			}
-			if (p1Bypassed) detail::SyncP1DeferFallback(impl, true, p1BypassSeq, p1BypassPasses);
-			else if (p1Submitted) detail::SyncP1DeferFallback(impl, false, 0, 0);
+			if (p1Bypassed)
+				detail::SyncP1DeferFallback(impl, true, p1BypassSeq, p1BypassPasses);
+			else if (p1DecodedInPlace)
+				detail::SyncP1DecodedInPlaceFallback(impl);
+			else if (p1Submitted)
+				detail::SyncP1DeferFallback(impl, false, 0, 0);
 		}
 		catch (const std::exception& e)
 		{
