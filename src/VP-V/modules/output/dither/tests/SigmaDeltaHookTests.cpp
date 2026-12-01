@@ -2343,20 +2343,53 @@ void hook()
 				{ "noise_amplitude", noise } };
 		}
 
+		std::string DwInlineVpdnTextureBlock(const std::vector<float>& mapData, int mapW, int mapH)
+		{
+			static const char kHex[] = "0123456789abcdef";
+			std::string block = "//!TEXTURE VPDN\n//!SIZE " + std::to_string(mapW) + " " + std::to_string(mapH) +
+				"\n//!FORMAT rgba32f\n//!FILTER NEAREST\n//!BORDER CLAMP\n";
+			const auto* bytes = reinterpret_cast<const uint8_t*>(mapData.data());
+			const size_t nbytes = mapData.size() * sizeof(float);
+			block.reserve(block.size() + nbytes * 2 + 2);
+			for (size_t i = 0; i < nbytes; ++i)
+			{
+				block.push_back(kHex[bytes[i] >> 4]);
+				block.push_back(kHex[bytes[i] & 0x0f]);
+			}
+			block.push_back('\n');
+			return block;
+		}
+
 		// One fresh fixture, chain and sigma-delta hook (the libplacebo log checked clean at the end); body gets both.
 		void DwWithSigma(const std::map<std::string, std::string>& params,
-			const std::function<void(TargetLutGpuFixture&, std::vector<const pl_hook*>&)>& body)
+			const std::function<void(TargetLutGpuFixture&, std::vector<const pl_hook*>&)>& body,
+			const std::string& vpdnReplacement = std::string())
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			std::string log;
 			fixture.CaptureLog(&log);
 			CustomHookChain::Chain chain({
-				[](const std::string& file, std::string& source, std::string& reason)
+				[&vpdnReplacement](const std::string& file, std::string& source, std::string& reason)
 				{
 					source = LoadBundledShader(file.c_str());
 					reason = "bundled shader not found";
-					return !source.empty();
+					if (source.empty())
+						return false;
+					if (!vpdnReplacement.empty())
+					{
+						source = DwLf(source);
+						static const std::string kPlaceholder =
+							"//!TEXTURE VPDN\n//!SIZE 1 1\n//!FORMAT r8\n//!FILTER NEAREST\n//!BORDER CLAMP\n00\n";
+						const size_t at = source.find(kPlaceholder);
+						if (at == std::string::npos)
+						{
+							reason = "VPDN placeholder not found";
+							return false;
+						}
+						source.replace(at, kPlaceholder.size(), vpdnReplacement);
+					}
+					return true;
 				},
 				[&fixture](const std::string& source) -> const pl_hook*
 				{
@@ -2392,12 +2425,18 @@ void hook()
 			return codes;
 		}
 
-		// A fresh hook; `frames` refreshes at each grey (the hook's state carries across the greys, the same way in every run); a
-		// bound map (rgba32f, e in .x) needs the fork's set_texture (the bound-map callers check DwHaveSetTexture first).
+		// A fresh hook; `frames` refreshes at each grey (the hook's state carries across the greys, the same way in every run).
+		// On fork builds with PL_VP_MPV_USER_SHADER_SET_TEXTURE, binds VPDN dynamically; on standard 7.360 builds, populates
+		// VPDN inline as an rgba32f //!TEXTURE block so all quantizer physics run on WARP with zero skips.
 		std::vector<int> DwSigmaCodes(const std::map<std::string, std::string>& params, const std::vector<float>& greys, int frames,
 			bool full, const std::vector<float>& mapData = std::vector<float>(), int mapW = 0, int mapH = 0)
 		{
 			std::vector<int> codes;
+			std::string inlineVpdn;
+#ifndef PL_VP_MPV_USER_SHADER_SET_TEXTURE
+			if (!mapData.empty())
+				inlineVpdn = DwInlineVpdnTextureBlock(mapData, mapW, mapH);
+#endif
 			DwWithSigma(params, [&](TargetLutGpuFixture& fixture, std::vector<const pl_hook*>& hooks)
 			{
 				pl_tex map = nullptr;
@@ -2406,9 +2445,6 @@ void hook()
 #ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
 					map = DwRgba32f(fixture.Gpu(), mapW, mapH, mapData.data());
 					Assert::IsTrue(pl_mpv_user_shader_set_texture(hooks[0], "VPDN", map), L"VPDN not accepted");
-#else
-					(void)mapW; (void)mapH;
-					Assert::Fail(L"a bound map needs the libplacebo fork's pl_mpv_user_shader_set_texture");
 #endif
 				}
 				codes = DwRenderGreys(fixture, hooks, greys, frames, full);
@@ -2418,8 +2454,10 @@ void hook()
 					pl_mpv_user_shader_set_texture(hooks[0], "VPDN", nullptr);
 					pl_tex_destroy(fixture.Gpu(), &map);
 				}
+#else
+				(void)map;
 #endif
-			});
+			}, inlineVpdn);
 			return codes;
 		}
 
@@ -2710,7 +2748,6 @@ void hook()
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DitherNeedWarpBoundMapCasesAreByteIdentical)
 		{
-			VP_FORK_ONLY_PL0004_OR_RETURN(L"VideoProcessorTest::DitherNeedWarpTests::DitherNeedWarpBoundMapCasesAreByteIdentical");
 			const std::vector<float> greys = DwGreys();
 			const int frames = 16;
 			const std::vector<int> base = DwSigmaCodes(DwSigmaParams(true, "0.15"), greys, frames, true);
@@ -2725,6 +2762,10 @@ void hook()
 			// dither_need 0 with a non-zero map bound: never read.
 			const std::vector<int> unread = DwSigmaCodes(withDn(DwSigmaParams(true, "0.15"), "0"), greys, frames, true, DwConstantMap(4, 3, 0.3f), 4, 3);
 			Assert::IsTrue(unread == base, (L"dither_need 0 with a bound map differs: " + DwCodes(unread) + L" vs " + DwCodes(base)).c_str());
+			// Same-input negative control (Rule 3): dither_need 1 with the SAME non-zero 0.3f map MUST change codes,
+			// proving VPDN is genuinely sampled and `unread == base` is not vacuous.
+			const std::vector<int> active = DwSigmaCodes(withDn(DwSigmaParams(true, "0.15"), "1"), greys, frames, true, DwConstantMap(4, 3, 0.3f), 4, 3);
+			Assert::IsTrue(active != base, L"negative control: dither_need 1 with non-zero VPDN map must alter codes");
 		}
 
 		// (d) A constant extra e: the codes equal the CPU quantiser model at amplitude aBase + e. The model's frame phase is found
@@ -2734,7 +2775,6 @@ void hook()
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DitherNeedWarpConstantExtraFollowsTheCpuQuantiserModel)
 		{
-			VP_FORK_ONLY_PL0004_OR_RETURN(L"VideoProcessorTest::DitherNeedWarpTests::DitherNeedWarpConstantExtraFollowsTheCpuQuantiserModel");
 			const std::vector<float> greys = DwGreys();
 			const int frames = 16;
 			const float aBase = 0.15f;
@@ -2788,7 +2828,6 @@ void hook()
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DitherNeedWarpExactCodesStayExactAtTheAmplitudeCap)
 		{
-			VP_FORK_ONLY_PL0004_OR_RETURN(L"VideoProcessorTest::DitherNeedWarpTests::DitherNeedWarpExactCodesStayExactAtTheAmplitudeCap");
 			// black, white, WTW (code 980), BTB (code 24): signal levels 0, 1, 1 + 40/876, -40/876 on the limited 64..940 grid (TQ-CD-M5).
 			const std::vector<float> levels = { 0.0f, 1.0f, 1.0f + 40.0f / 876.0f, -40.0f / 876.0f };
 			const int frames = 16;
@@ -2814,6 +2853,14 @@ void hook()
 			}
 			Assert::AreEqual(4, asserted, L"black, white, WTW and BTB must all be exact (constant) without dither");
 			Assert::IsTrue(exact[2 * frames] > 940 && exact[3 * frames] < 64, L"the WTW level must stay above 940 and the BTB level below 64");
+			// Same-input negative control (Rule 3): a fractional level (code 502.35 on limited 64..940) at the
+			// exact same total amplitude 0.5 MUST still dither across >= 2 codes (dither is active, not disabled).
+			const std::vector<float> frac = { (502.35f - 64.0f) / 876.0f };
+			const std::vector<int> fracCodes = DwSigmaCodes(p, frac, frames, false, DwConstantMap(4, 3, 0.35f), 4, 3);
+			bool fracVaries = false;
+			for (int j = 1; j < frames; ++j)
+				fracVaries = fracVaries || (fracCodes[static_cast<size_t>(j)] != fracCodes[0]);
+			Assert::IsTrue(fracVaries, L"negative control: fractional level at amplitude 0.5 must actively dither");
 		}
 
 		// (f) dn_extra against DitherNeed::SampleExtra: the text of DitherNeedGlsl.h in a probe compute pass (a test asserts it is the

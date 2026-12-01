@@ -7286,10 +7286,11 @@ namespace Tests
 			const HarnessScope harnessScope;
 			char* opt = nullptr;
 			size_t optLength = 0;
-			const bool optIn = _dupenv_s(&opt, &optLength, "VP_TEST_GATE_VERIFY") == 0 && opt && std::string(opt) == "1";
+			const bool legacyOpt = _dupenv_s(&opt, &optLength, "VP_TEST_GATE_VERIFY") == 0 && opt && std::string(opt) == "1";
 			std::free(opt);
+			const bool optIn = HardwarePrerequisites::BenchOptedIn() || legacyOpt;
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
-				"GateVerifyCropLayoutAtStartUp", optIn, "set VP_TEST_GATE_VERIFY=1")) return;
+				"GateVerifyCropLayoutAtStartUp", optIn, "set VP_TEST_BENCH=1 (or VP_TEST_GATE_VERIFY=1)")) return;
 			if (!RequireHardwareOrSkip("GateVerifyCropLayoutAtStartUp")) return;
 			g_harnessWidth = 3840;
 			g_harnessHeight = 2160;
@@ -7349,11 +7350,19 @@ namespace Tests
 			CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 			std::string summary = "GATE-VERIFY crop layout at start-up (letterboxed 2.39 in 16:9, scope screen 2.35, automatic crop, 59.94 Hz source):\n";
 			const char* resolutions[2] = { "source_resolution: native\n", "source_resolution: 1080\n" };
+			struct ExtentRec { double at; long long captured, cropped; int w, h, x0, x1, y0, y1; bool presented; };
+			std::vector<ExtentRec> recs[2];
+			std::string failures;
+			// Derived geometry: 3840x2160 with 276-row letterbox bars -> 3840x1608 (2.388:1) on a 2.35:1 scope window.
+			// Once cropped, active picture fills horizontal width (x0 <= 4, x1 >= w - 5) and >= 2.35/2.388 (~98.4%) of height
+			// (using >= 95% to allow 2-px rounding + scaler edge). Uncropped 16:9 pillarboxes to x ~ 508..3363 (~74% width).
 			for (int i = 0; i < 2; ++i)
+			{
 				for (const double at : { 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 5.0 })
 				{
 					FramePlan plan;
 					plan.captureAtSeconds = at;
+					plan.retryRefusedCapture = (at >= 2.0);
 					plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
 					const std::string extra = std::string(resolutions[i]) + "[vprenderer.Default]\ndithering: off\ndeband: off\n"
 						"[vprenderer.viewport]\nscreen_aspect: 2.35:1\nautomatic_crop: true\n";
@@ -7367,6 +7376,12 @@ namespace Tests
 					const long long captured = firstNumber(r, "Rendered-output capture complete: source=", nullptr);
 					const long long cropped = firstNumber(r, "Alpha source crop: sequence=", " applied=1 ");
 					const long long firstLine = firstNumber(r, "Alpha source crop: sequence=", nullptr);
+					const std::string tag = std::string(i == 0 ? "native" : "1080") + " @" + std::to_string(at) + "s";
+					if (!r.presented)
+						failures += tag + ": presented=false; ";
+					if (r.Logged("Re-base failed"))
+						failures += tag + ": Re-base failed; ";
+					recs[i].push_back({ at, captured, cropped, w, h, x0, x1, y0, y1, r.presented });
 					char line[300];
 					snprintf(line, sizeof(line), "  %-6s capture at %.1f s: source frame %lld; crop first applied at frame %lld (first crop line at %lld); picture x %d-%d y %d-%d of %dx%d\n",
 						i == 0 ? "native" : "1080", at, captured, cropped, firstLine, x0, x1, y0, y1, w, h);
@@ -7380,7 +7395,45 @@ namespace Tests
 							++shown;
 						}
 				}
+				// Verify settled (at == 5.0 s) state: crop applied, capture written at 3840x2160, full-width cropped extent.
+				const ExtentRec& settled = recs[i].back();
+				const std::string mode = (i == 0) ? "native" : "1080";
+				if (settled.cropped < 0 || settled.captured < settled.cropped)
+					failures += mode + ": automatic crop did not apply before settled 5.0 s capture; ";
+				if (settled.w != 3840 || settled.h != 2160 || settled.x0 < 0 || settled.x1 <= settled.x0)
+					failures += mode + ": settled 5.0 s capture missing or wrong size; ";
+				else
+				{
+					if (settled.x0 > 4 || settled.x1 < settled.w - 5)
+						failures += mode + ": settled capture is pillarboxed/uncropped (x=" +
+							std::to_string(settled.x0) + ".." + std::to_string(settled.x1) + "); ";
+					if ((settled.y1 - settled.y0) < (settled.h * 95) / 100)
+						failures += mode + ": settled capture vertical extent too short; ";
+					// Every post-crop capture (captured >= cropped) must match the settled layout within <= 2 px (no startup flash).
+					for (const ExtentRec& rec : recs[i])
+					{
+						if (rec.cropped >= 0 && rec.captured >= rec.cropped && rec.w == settled.w && rec.h == settled.h)
+						{
+							const int dMax = (std::max)((std::max)(std::abs(rec.x0 - settled.x0), std::abs(rec.x1 - settled.x1)),
+														(std::max)(std::abs(rec.y0 - settled.y0), std::abs(rec.y1 - settled.y1)));
+							if (dMax > 2)
+								failures += mode + " @" + std::to_string(rec.at) + "s: post-crop layout moved " +
+									std::to_string(dMax) + " px vs settled; ";
+						}
+					}
+				}
+			}
+			// Cross-resolution parity at settled 5.0 s: 1080 re-base must match native extent within <= 2 px.
+			if (recs[0].back().x0 >= 0 && recs[1].back().x0 >= 0)
+			{
+				const ExtentRec &n = recs[0].back(), &r1080 = recs[1].back();
+				const int crossMove = (std::max)((std::max)(std::abs(n.x0 - r1080.x0), std::abs(n.x1 - r1080.x1)),
+												 (std::max)(std::abs(n.y0 - r1080.y0), std::abs(n.y1 - r1080.y1)));
+				if (crossMove > 2)
+					failures += "native vs 1080 settled layout diverged by " + std::to_string(crossMove) + " px; ";
+			}
 			Logger::WriteMessage(summary.c_str());
+			Assert::IsTrue(failures.empty(), HarnessWide(failures + "\n" + summary).c_str());
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(InterpolationOnScreenFillsTheRepeatRefreshes)

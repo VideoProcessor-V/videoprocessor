@@ -124,7 +124,6 @@ namespace DelayGateTest
 			std::ostringstream report;
 			std::string failures;
 			int evaluated = 0;
-			const bool strict = EnvDouble("VP_DELAY_GATE_STRICT", 0.0) > 0.0;
 			// The content rates, plus a pulldown lock (23.976 film in a 59.94 signal: the queue holds
 			// film frames, one SIGNAL frame is transferred; audit B2).
 			struct Rate { double film; double signal; const char* label; };
@@ -183,13 +182,12 @@ namespace DelayGateTest
 							// Strict for the owner's 60 Hz display; other refreshes are reported (PENDING-HZ: at
 							// 120 Hz the harness holds ~4 film frames more than planned - to investigate).
 							const bool reference = displayHz <= DelayBudget::kReferenceRefreshHz;
-							const bool strictHere = strict && reference;
 							if (ra == 0 && reference && (queueMs < plan.holdMs - Pd || queueMs > plan.holdMs + tolerance))
 								failures += std::string(name) + ": queue " + std::to_string(queueMs) + " ms vs planned hold " +
 									std::to_string(plan.holdMs) + "; ";
 							// The ABSOLUTE total equals the budget: never below it by more than half a refresh,
 							// never above by more than a refresh (the worst case, shown at the next vblank).
-							if (ra == 0 && strictHere && (total < b.ms - Pd / 2.0 || total > b.ms + Pd))
+							if (ra == 0 && reference && (total < b.ms - Pd / 2.0 || total > b.ms + Pd))
 								failures += std::string(name) + ": total " + std::to_string(total) + " ms vs budget " + std::to_string(b.ms) + "; ";
 							for (const Failure& f : result.failures)
 								failures += std::string(name) + ": " + f.invariant + " " + f.detail + "; ";
@@ -209,10 +207,41 @@ namespace DelayGateTest
 						// between the queue and its planned lead in display refreshes; its constant total
 						// is a follow-up (PENDING-RA; the renderer shows "Fallbacks engaged: delay budget").
 						const bool reference = displayHz <= DelayBudget::kReferenceRefreshHz;
-						if (ra == 0 && strict && reference) failures += note + "; ";
-						else report << (ra ? "  PENDING-RA " : !reference ? "  PENDING-HZ " : "  PENDING-B2 ") << note << "\n";
+						if (ra == 0 && reference) failures += note + "; ";
+						else report << (ra ? "  PENDING-RA " : "  PENDING-HZ ") << note << "\n";
 					}
 				}
+			}
+			// Same-input negative control (Rule 3): disabling budgetActive on the 60 Hz 4-frame ladder
+			// (23.976p vs 60p) MUST exceed the 1-refresh spread tolerance (proving the spread gate is real).
+			{
+				DelayBudget::Model o;
+				o.refreshHz = 60.0;
+				const double budgetMs = DelayBudget::BudgetForFrames(4, DelayBudget::StandardRates(), o);
+				const double Pd = 1000.0 / 60.0;
+				double unbudgetedLo = 1e9, unbudgetedHi = 0.0;
+				for (double fps : { 24000.0 / 1001.0, 60.0 })
+				{
+					const DelayBudget::Inputs in = DelayBudget::InputsFor(budgetMs, fps, o, fps);
+					const DelayBudget::Plan plan = DelayBudget::Compute(in);
+					Scenario s;
+					s.name = "delay-gate-neg";
+					s.seed = 1;
+					s.seconds = 60.0;
+					s.signalHz = s.pictureHz = fps;
+					s.displayHz = 60.0;
+					s.sw.renderAhead = false;
+					RunOptions opt;
+					opt.present.normalTarget = 4;   // unbudgeted fixed 4-frame queue
+					opt.present.holdFraction = 0.0;
+					opt.present.budgetActive = false;
+					const Result r = Run(s, opt);
+					const double tot = plan.fixedMs - in.displayPhaseRefreshes * Pd + r.stats.maxSteadyLatency * 1000.0;
+					unbudgetedLo = (std::min)(unbudgetedLo, tot);
+					unbudgetedHi = (std::max)(unbudgetedHi, tot);
+				}
+				Assert::IsTrue(unbudgetedHi - unbudgetedLo > Pd,
+					L"negative control: unbudgeted fixed 4-frame queue must spread > 1 refresh across 23.976p..60p");
 			}
 			Log(report.str());
 			Assert::IsTrue(evaluated > 0, L"at least one feasible delay budget case must be evaluated");

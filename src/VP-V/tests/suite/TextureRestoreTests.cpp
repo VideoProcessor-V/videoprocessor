@@ -1961,13 +1961,16 @@ namespace TextureRestoreTestsNs
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreGpuTiming)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(TextureRestoreGpuTiming)
 		{
-			// Hardware only (VP_TEST_GPU=hardware): Apply at 3840x2160 and 1920x1080, median wall
-			// time with pl_gpu_finish per frame (targets: 4K <= 2.5 ms on an RTX 3050 Ti laptop,
-			// about 0.6 ms on an RTX 3090).
+			// Hardware only (VP_TEST_GPU=hardware) + opt-in Bench (VP_TEST_BENCH=1): Apply at 3840x2160
+			// and 1920x1080 with live P11 band energies bound (real GPU passes, never 0-pass early return).
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
+				"TextureRestoreGpuTiming", HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1"))
+				return;
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
 				"TextureRestoreGpuTiming", ExtendedRangeGpuProbe::OnHardwareGpu(), "needs VP_TEST_GPU=hardware"))
 				return;
@@ -1978,33 +1981,78 @@ namespace TextureRestoreTestsNs
 			for (const auto& s : sizes)
 			{
 				std::mt19937 rng(161u);
-				Image y(s[0], s[1]);
+				Image sharp(s[0], s[1]), coarse(s[0], s[1]);
 				std::normal_distribution<double> n(0.0, 8.0);
 				for (int yy = 0; yy < s[1]; ++yy)
-					for (int x = 0; x < s[0]; ++x) y.at(x, yy) = 400.0 + 100.0 * std::sin(x * 0.05) * std::cos(yy * 0.03) + n(rng);
-				pl_tex tex = UploadLuma(gpu, y);
-				Assert::IsNotNull(tex);
+					for (int x = 0; x < s[0]; ++x)
+					{
+						const double base = 400.0 + 100.0 * std::sin(x * 0.05) * std::cos(yy * 0.03);
+						sharp.at(x, yy) = base + n(rng);
+						coarse.at(x, yy) = base + 0.5 * n(rng);
+					}
+				pl_tex texSharp = UploadLuma(gpu, sharp);
+				pl_tex texCoarse = UploadLuma(gpu, coarse);
+				Assert::IsTrue(texSharp != nullptr && texCoarse != nullptr);
+
+				// Pre-upload 2 P11 band-energy slots before timing so CPU GrainSplit::Compute stays outside the timed loop.
+				P11MemoRig p11Rig(gpu);
+				p11Rig.Offer(0u, sharp, true);
+				p11Rig.Offer(1u, coarse, true);
+				VpSkeleton::SkeletonMemo timingMemo;
+				Vpv::Skeleton::OwnerGpuDevice ownerDev(gpu);
+				int hostTag = 0;
+				timingMemo.SetHost(&hostTag);
+				timingMemo.SetRenderThread(std::this_thread::get_id());
+				timingMemo.SetGpuDispatcherPresent(true);
+				timingMemo.SetGpuBudget(true, uint64_t(1) << 28);
+				timingMemo.SetGpuDevice(&ownerDev);
+				VpSkeleton::OwnerFill fill;
+				fill.view = true;
+				fill.frameScoped = true;
+				fill.fill = [&p11Rig](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+					const auto& sl = p11Rig.slots[static_cast<size_t>(req.seq & 1u)];
+					out.gpu.resource = const_cast<void*>(static_cast<const void*>(sl.s2));
+					out.gpu.view = const_cast<void*>(static_cast<const void*>(sl.s4));
+					out.gpu.width = static_cast<uint32_t>(sl.gw);
+					out.gpu.height = static_cast<uint32_t>(sl.gh);
+					out.gpu.bytes = 0;
+					return true;
+				};
+				Assert::IsTrue(timingMemo.RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Gpu,
+					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP11RegionBlockStats), std::move(fill))
+					== VpSkeleton::SkeletonMemo::Registration::Registered);
+
 				TextureRestore::Module module;
 				std::vector<double> ms;
 				for (int k = 0; k < 40; ++k)
 				{
-					TextureRestore::Params p = Frame(2000 + k);
+					pl_tex inTex = (k % 2 == 0) ? texSharp : texCoarse;
+					TextureRestore::Params p = Frame(2000u + static_cast<uint64_t>(k));
+					p.sceneReader = &NoCutReader;
+					p.memo = &timingMemo;
 					pl_frame out{};
 					pl_gpu_finish(gpu);
 					const auto t0 = std::chrono::steady_clock::now();
-					Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(tex), p, out), Wide(module.LastError()).c_str());
+					Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(inTex), p, out), Wide(module.LastError()).c_str());
 					pl_gpu_finish(gpu);
 					const auto t1 = std::chrono::steady_clock::now();
+					Assert::IsTrue(out.planes[0].texture != inTex, L"Apply must dispatch GPU passes (not 0-pass early return)");
+					timingMemo.OnSeal(p.sequence);
 					if (k >= 8) ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
 				}
+				Assert::AreEqual(40ull, module.P11EnergyHits(), L"all 40 timed frames must hit live P11");
+				Assert::AreEqual(0ull, module.P11EnergyFallbacks(), L"zero P11 early-return fallbacks permitted");
 				std::sort(ms.begin(), ms.end());
 				const double medianMs = ms[ms.size() / 2];
 				Assert::IsTrue(std::isfinite(medianMs) && medianMs > 0.0, L"TextureRestore median GPU time must be finite and positive");
 				char text[160];
 				snprintf(text, sizeof(text), "texture restore %dx%d: median %.3f ms (min %.3f, max %.3f) over %zu frames", s[0], s[1], medianMs, ms.front(), ms.back(), ms.size());
 				Logger::WriteMessage(text);
+				timingMemo.ReleaseGpuSpots();
+				ownerDev.Release();
 				module.Release(gpu);
-				pl_tex_destroy(gpu, &tex);
+				pl_tex_destroy(gpu, &texSharp);
+				pl_tex_destroy(gpu, &texCoarse);
 			}
 		}
 

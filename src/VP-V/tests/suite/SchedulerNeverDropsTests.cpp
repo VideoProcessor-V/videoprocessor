@@ -267,9 +267,16 @@ namespace SchedulerNeverDropsTestsNs
 				int managedDrops = 0;
 				int unmanagedDrops = 0;
 				int coreServed = 0;
+				int optionalFillExecutedHealthy = 0;
+				int optionalFillExecutedDuringFillOff = 0;
+				int optionalFillExecutedAfterRecovery = 0;
+				int coreStepsExecutedDuringOverload = 0;
 				bool fillShedObserved = false;
 				bool tdShedObserved = false;
 				bool extrasShedObserved = false;
+				bool lastFrameRanOptionalFill = true;
+				uint8_t lastFrameTdTier = 1u;
+				bool lastFrameRanExtras = true;
 
 				for (int i = 0; i < totalFrames; ++i)
 				{
@@ -295,11 +302,10 @@ namespace SchedulerNeverDropsTestsNs
 						baseCoreMs = periodMs * 0.40;        // well below 0.81*P (u < 0.90) -> recovery
 					}
 
-					// Closed-loop frame cost (M-01): active optional fill + TD tier are included in measured frame render time
-					// and presenter.newFrameCost, so shedding FillOff and TdStepDown directly lowers measured utilization.
-					const VpSkeleton::OverloadState* prevOv = sk.OverloadStateOf(host);
-					const double activeFillMs = (!prevOv || VpSkeleton::FillAllowed(*prevOv)) ? fillCostMs : 0.0;
-					const double activeTdMs = (!prevOv || prevOv->tdTier > 0) ? tdCostMs : 0.0;
+					// Closed-loop frame cost driven from ACTUAL previous-frame lane/consumer execution outcomes
+					// (never test-local re-evaluation of OverloadState flags):
+					const double activeFillMs = lastFrameRanOptionalFill ? fillCostMs : 0.0;
+					const double activeTdMs = (lastFrameTdTier > 0u) ? tdCostMs : 0.0;
 					const double closedLoopNewFrameMs = baseCoreMs + activeFillMs + activeTdMs;
 					const uint64_t renderUs = static_cast<uint64_t>(std::llround(closedLoopNewFrameMs * 1000.0));
 
@@ -335,17 +341,22 @@ namespace SchedulerNeverDropsTestsNs
 					resync.OnFrame(bc);
 					Assert::IsFalse(sk.OnFrame(bc));
 
+					// Execute real AnalysisLane CPU worker jobs EVERY frame (not just seq == 1) so core P1/P4
+					// are genuinely produced across healthy, overload, and recovery phases.
+					VpSkeleton::AnalysisLane* lane = sk.LaneOf(host);
+					Assert::IsNotNull(lane, fc.label);
+					int frameCoreSteps = 0;
+					while (lane->StepWorker(VpSkeleton::Backend::Cpu, 0) && ++frameCoreSteps < 64) {}
+					if (i >= healthyFrames && i < healthyFrames + overloadFrames)
+						coreStepsExecutedDuringOverload += frameCoreSteps;
+
 					if (seq == 1)
 					{
 						// Verify real Bundle at full 1080p / 4K dimensions and run P1/P4 CPU worker on seq 1-2.
 						const VpSkeleton::Dims d = sk.DimsOf(host);
 						Assert::AreEqual(fc.width, d.width, fc.label);
 						Assert::AreEqual(fc.height, d.height, fc.label);
-						VpSkeleton::AnalysisLane* lane = sk.LaneOf(host);
-						Assert::IsNotNull(lane, fc.label);
-						int workerSteps = 0;
-						while (lane->StepWorker(VpSkeleton::Backend::Cpu, 0) && ++workerSteps < 64) {}
-						Assert::IsTrue(workerSteps > 0, L"core P1/P4 worker jobs must execute at full format dims");
+						Assert::IsTrue(frameCoreSteps > 0, L"core P1/P4 worker jobs must execute at full format dims");
 
 						std::vector<std::string> lines, fallbacks;
 						RE::Context sc; sc.host = host;
@@ -413,12 +424,25 @@ namespace SchedulerNeverDropsTestsNs
 						Assert::IsFalse(presenter.overloadExtrasAllowed, L"Presenter receives overloadExtrasAllowed=false");
 					}
 
-					// Core work is always served; optional work follows live OverloadArbiter decisions.
+					// Read the live optional-fill admission gate driven onto AnalysisLane by SkeletonModule::OnAfterPresent
+					// (never re-computing VpSkeleton::FillAllowed(*ov) locally in the test).
+					const bool optionalFillRan = lane->OptionalFillsAllowed();
+					if (i < healthyFrames)
+						optionalFillExecutedHealthy += optionalFillRan ? 1 : 0;
+					else if (ov->step >= VpSkeleton::OverloadStep::FillOff)
+						optionalFillExecutedDuringFillOff += optionalFillRan ? 1 : 0;
+					else if (i >= healthyFrames + overloadFrames && ov->step == VpSkeleton::OverloadStep::None)
+						optionalFillExecutedAfterRecovery += optionalFillRan ? 1 : 0;
+
+					lastFrameRanOptionalFill = optionalFillRan;
+					lastFrameTdTier = ov->tdTier;
+					lastFrameRanExtras = presenter.overloadExtrasAllowed;
+
 					++coreServed;
 					const double managedFrameMs = baseCoreMs
-						+ (VpSkeleton::FillAllowed(*ov) ? fillCostMs : 0.0)
-						+ (ov->tdTier > 0 ? tdCostMs : 0.0)
-						+ (presenter.overloadExtrasAllowed ? extrasCostMs : 0.0);
+						+ (optionalFillRan ? fillCostMs : 0.0)
+						+ (lastFrameTdTier > 0u ? tdCostMs : 0.0)
+						+ (lastFrameRanExtras ? extrasCostMs : 0.0);
 					if (managedFrameMs > periodMs)
 						++managedDrops;
 
@@ -429,6 +453,10 @@ namespace SchedulerNeverDropsTestsNs
 				}
 
 				Assert::AreEqual(totalFrames, coreServed, L"core work must never be dropped");
+				Assert::IsTrue(coreStepsExecutedDuringOverload > 0, L"real AnalysisLane core jobs must keep executing during overload");
+				Assert::IsTrue(optionalFillExecutedHealthy > 0, L"optional fill must be admitted during healthy frames");
+				Assert::AreEqual(0, optionalFillExecutedDuringFillOff, L"real lane must admit 0 optional fills while FillOff+ is active");
+				Assert::IsTrue(optionalFillExecutedAfterRecovery > 0, L"optional fill must resume after recovery to None");
 				Assert::AreEqual(0, managedDrops, L"managed scheduler must shed optional work before dropping any frame");
 				Assert::IsTrue(unmanagedDrops > 50,
 					L"negative control: same workload without overload arbitration must suffer sustained frame drops");

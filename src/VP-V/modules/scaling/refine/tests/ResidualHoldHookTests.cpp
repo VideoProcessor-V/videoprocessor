@@ -327,12 +327,16 @@ namespace VideoProcessorTest
 			Assert::IsTrue(srcFmt && dstFmt);
 			auto picture = [&](unsigned seed) {
 				std::mt19937 grain(seed);
-				std::normal_distribution<double> n(0.0, 0.03);   // fresh grain, about 8 codes
+				std::normal_distribution<double> n(0.0, 0.03);   // fresh grain, ~8 codes (left half)
+				std::mt19937 flick(seed + 777u);
+				std::normal_distribution<double> f(0.0, 0.03);   // clean flickering detail (right half, marked N_b=0 in P10g)
 				std::vector<uint16_t> px(static_cast<size_t>(width) * height * 4);
 				for (int y = 0; y < height; ++y)
 					for (int x = 0; x < width; ++x)
 					{
-						const double v = (std::min)(1.0, (std::max)(0.0, 0.45 + 0.1 * std::sin(x * 0.11) * std::cos(y * 0.07) + n(grain)));
+						const double base = 0.45 + 0.1 * std::sin(x * 0.11) * std::cos(y * 0.07);
+						const double delta = (x < width / 2) ? n(grain) : f(flick);
+						const double v = (std::min)(1.0, (std::max)(0.0, base + delta));
 						const size_t i = (static_cast<size_t>(y) * width + x) * 4;
 						px[i] = px[i + 1] = px[i + 2] = static_cast<uint16_t>(std::lround(v * 65535.0));
 						px[i + 3] = 65535;
@@ -351,11 +355,30 @@ namespace VideoProcessorTest
 			tp1.w = 1; tp1.h = 1; tp1.format = pl_find_named_fmt(gpu, "rgba32f"); tp1.sampleable = true; tp1.initial_data = trustValue;
 			pl_tex frameTrust = pl_tex_create(gpu, &tp1);
 			Assert::IsTrue(trusted && frameTrust);
+
+			// Live P10g grain-level map: left half grainy (N_b > 0, matching sigma = 0.03 * 1023 codes),
+			// right half clean (N_b = 0.0 -> g = 1.0 -> grainy = 0.0, must STILL be stabilised by the hold).
+			const int gBlock = 16;
+			const int gw = width / gBlock, gh = height / gBlock;
+			std::vector<float> p10g(static_cast<size_t>(gw) * gh * 4, 0.0f);
+			const float grainVar10 = static_cast<float>((0.03 * 1023.0) * (0.03 * 1023.0));
+			for (int by = 0; by < gh; ++by)
+				for (int bx = 0; bx < gw; ++bx)
+				{
+					const size_t idx = (static_cast<size_t>(by) * gw + bx) * 4;
+					p10g[idx + 0] = (bx < gw / 2) ? grainVar10 : 0.0f;   // R = N_b in 10-bit analysis codes^2
+					p10g[idx + 3] = 1.0f;
+				}
+			pl_tex_params gp{};
+			gp.w = gw; gp.h = gh; gp.format = pl_find_named_fmt(gpu, "rgba32f"); gp.sampleable = true; gp.initial_data = p10g.data();
+			pl_tex grainLevelTex = pl_tex_create(gpu, &gp);
+			Assert::IsNotNull(grainLevelTex);
+
 			auto run = [&](bool stabilise, bool guard, int frames) {
 				AdaptiveDownscale::Module module;
 				AdaptiveDownscale::Settings st;
 				st.grainSmoothMs = 0.0f;
-				st.grainMap = false;
+				st.grainMap = true;
 				st.ssimResidualStabilise = stabilise;
 				st.residualGrainGuard = guard;
 				std::vector<std::vector<uint16_t>> outputs;
@@ -364,6 +387,12 @@ namespace VideoProcessorTest
 					pl_tex src = picture(static_cast<unsigned>(2000 + k));
 					module.SetFrame(st, static_cast<uint64_t>(10 + k), 1.0f / 24.0f);
 					module.ClearMotion();
+					AdaptiveDownscale::GrainLevelSource gl{};
+					gl.level = grainLevelTex;
+					gl.sourceCrop = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height) };
+					gl.blockPx = gBlock;
+					gl.codeToEightBit = 255.0f / 1023.0f;
+					module.SetGrainLevel(gl);
 					AdaptiveDownscale::Motion m;
 					m.field = trusted;
 					m.frameTrust = frameTrust;
@@ -383,6 +412,7 @@ namespace VideoProcessorTest
 					params.hooks = hooks;
 					params.num_hooks = 3;
 					Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &out, &params));
+					Assert::IsTrue(module.PublishedGrainUsed(), L"live P10g grain level must be consumed");
 					pl_gpu_finish(gpu);
 					std::vector<uint16_t> px(static_cast<size_t>(width / 2) * (height / 2) * 4);
 					pl_tex_transfer_params dl{}; dl.tex = target; dl.ptr = px.data();
@@ -394,32 +424,67 @@ namespace VideoProcessorTest
 				module.Release();
 				return outputs;
 			};
-			auto change = [](const std::vector<std::vector<uint16_t>>& o) {
+			const int ow = width / 2, oh = height / 2;
+			const int seamMargin = gBlock / 2;   // 8 output px away from the x = ow/2 split boundary
+			auto changeIn = [&](const std::vector<std::vector<uint16_t>>& o, int x0, int x1) {
 				double sum = 0; size_t n = 0;
 				for (size_t k = 3; k < o.size(); ++k)
-					for (size_t i = 0; i < o[k].size(); i += 4) { sum += std::fabs(double(o[k][i]) - double(o[k - 1][i])); ++n; }
+					for (int y = 0; y < oh; ++y)
+						for (int x = x0; x < x1; ++x)
+						{
+							const size_t i = (static_cast<size_t>(y) * ow + x) * 4;
+							sum += std::fabs(double(o[k][i]) - double(o[k - 1][i]));
+							++n;
+						}
 				return sum / n / 257.0;
 			};
-			auto maxDiff = [](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+			auto maxDiffIn = [&](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b, int x0, int x1) {
 				int m = 0;
-				for (size_t i = 0; i < a.size(); ++i) if (i % 4 != 3) m = (std::max)(m, std::abs(int(a[i]) - int(b[i])));
+				for (int y = 0; y < oh; ++y)
+					for (int x = x0; x < x1; ++x)
+						for (int c = 0; c < 3; ++c)
+						{
+							const size_t i = (static_cast<size_t>(y) * ow + x) * 4 + c;
+							m = (std::max)(m, std::abs(int(a[i]) - int(b[i])));
+						}
 				return m / 257.0;
 			};
+			const int lx0 = 0, lx1 = ow / 2 - seamMargin;
+			const int rx0 = ow / 2 + seamMargin, rx1 = ow;
 			const int frames = 8;
 			const auto today = run(false, true, frames);
 			const auto guarded = run(true, true, frames);
 			const auto legacy = run(true, false, frames);
 			const auto legacyAgain = run(true, false, frames);
-			char text[200];
-			snprintf(text, sizeof(text), "frame-to-frame change: today %.3f, guard %.3f, legacy one-pole %.3f; guard vs today max %.2f codes",
-				change(today), change(guarded), change(legacy), maxDiff(guarded.back(), today.back()));
+			const double lToday = changeIn(today, lx0, lx1);
+			const double lGuard = changeIn(guarded, lx0, lx1);
+			const double lLegacy = changeIn(legacy, lx0, lx1);
+			const double lMaxDiff = maxDiffIn(guarded.back(), today.back(), lx0, lx1);
+			const double rToday = changeIn(today, rx0, rx1);
+			const double rGuard = changeIn(guarded, rx0, rx1);
+			const double rLegacy = changeIn(legacy, rx0, rx1);
+			const double rMaxDiff = maxDiffIn(guarded.back(), today.back(), rx0, rx1);
+			char text[320];
+			snprintf(text, sizeof(text),
+				"grainy(L) today=%.3f guard=%.3f legacy=%.3f maxDiff=%.2f | clean(R) today=%.3f guard=%.3f legacy=%.3f maxDiff=%.2f",
+				lToday, lGuard, lLegacy, lMaxDiff, rToday, rGuard, rLegacy, rMaxDiff);
 			Logger::WriteMessage(text);
 			const std::wstring wtext(text, text + strlen(text));
-			Assert::IsTrue(maxDiff(guarded.back(), today.back()) <= 1.0, wtext.c_str());
-			Assert::IsTrue(std::fabs(change(guarded) - change(today)) <= 0.05 * change(today), wtext.c_str());
-			Assert::IsTrue(change(legacy) < change(today), (L"off: the one-pole holds (averages) the residual: " + wtext).c_str());
+			// Positive (grainy left half): guard preserves grain within <= 1 code and +-5% (PRINCIPLE #35).
+			Assert::IsTrue(lMaxDiff <= 1.0, wtext.c_str());
+			Assert::IsTrue(std::fabs(lGuard - lToday) <= 0.05 * lToday, wtext.c_str());
+			// Negative control 1 (grainy left half, guard off): legacy one-pole averages grain away.
+			Assert::IsTrue(lLegacy < lToday, (L"off: the one-pole holds (averages) the residual: " + wtext).c_str());
+			// Negative control 2 (clean right half, guard on): P10g N_b=0 MUST still be stabilised
+			// (achieving >= 80% of the unguarded legacy hold's reduction and diverging > 1 code from unheld today),
+			// proving grainy is not stuck at 1.0 everywhere.
+			Assert::IsTrue(rGuard < rToday && (rToday - rLegacy) > 0.0 && (rToday - rGuard) >= 0.80 * (rToday - rLegacy),
+				(L"negative control: clean right half (N_b=0) must still stabilise, not bypass: " + wtext).c_str());
+			Assert::IsTrue(rMaxDiff > 1.0,
+				(L"negative control: clean right half (N_b=0) must diverge from unheld output: " + wtext).c_str());
 			for (int k = 0; k < frames; ++k)
 				Assert::IsTrue(legacy[k] == legacyAgain[k], L"off: deterministic, the established pass");
+			pl_tex_destroy(gpu, &grainLevelTex);
 			pl_tex_destroy(gpu, &frameTrust);
 			pl_tex_destroy(gpu, &trusted);
 			pl_mpv_user_shader_destroy(&ssim);

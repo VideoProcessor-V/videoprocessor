@@ -197,35 +197,75 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(EveryFactKindEmptiesTheRingAndTheGraveyardWaitsForBegin)
 		{
-			// Each queue fact kind (flush, discontinuity, format change) bumps the window epoch (QueueWindow.epoch); the ring
-			// reads the larger of that epoch and the queue-fact epoch (OnQueueFact), so one epoch change per kind is the whole contract.
-			const VpSourceRing::Invalidation kinds[] = { VpSourceRing::Invalidation::Flush, VpSourceRing::Invalidation::Discontinuity,
-				VpSourceRing::Invalidation::FormatChange };
+			const VpSourceRing::Invalidation kinds[] = {
+				VpSourceRing::Invalidation::Flush,
+				VpSourceRing::Invalidation::Discontinuity,
+				VpSourceRing::Invalidation::FormatChange
+			};
 			Ring r;
 			r.SetWanted(true);
-			auto h = std::make_shared<EarlyUploadHandoff>();
-			const VpSkeleton::AheadFrame s[3] = { Frame(1, h), Frame(2, h), Frame(3, h) };
+			VpSourceRing::FramePinBook pins;
+			pins.SetWindow(2, 1, 2);
+			for (uint64_t seq = 1; seq <= 3; ++seq)
+				Assert::IsTrue(pins.Pin(seq) == VpSourceRing::PinResult::Pinned);
+
+			auto updateThree = [&](const std::shared_ptr<EarlyUploadHandoff>& h) {
+				const VpSkeleton::AheadFrame frames[3] = { Frame(1, h), Frame(2, h), Frame(3, h) };
+				r.Update(frames, 3);
+			};
+
 			uint64_t epoch = 1;
-			Publish(r, 1, 0, 1, 2, 1, epoch);
-			r.Update(s, 3);
+			Publish(r, 1, 0, 1, 2, 1, epoch);   // board stays at epoch 1; only OnQueueFact advances epoch below
+			auto hCur = std::make_shared<EarlyUploadHandoff>();
+			updateThree(hCur);
 			Assert::AreEqual<size_t>(3, r.GetStats().entries);
 			uint64_t flushes = r.GetStats().epochFlushes;
+
+			// Same-input negative control (Rule 3): re-updating the exact same 3 frames with NO
+			// invalidation leaves entries in place, graveyard == 0, epochFlushes unchanged, and pins intact.
+			updateThree(hCur);
+			Assert::AreEqual<size_t>(3, r.GetStats().entries);
+			Assert::AreEqual<size_t>(0, r.GetStats().graveyard, L"negative control: no invalidation moves nothing to graveyard");
+			Assert::AreEqual<uint64_t>(flushes, r.GetStats().epochFlushes);
+			Assert::AreEqual<size_t>(3, pins.PinCount(), L"negative control: no invalidation keeps pins");
+
 			for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); ++k)
 			{
-				++epoch;
-				Publish(r, 1, 0, 1, 2, 1, epoch);
+				const VpSourceRing::Invalidation kind = kinds[k];
+				auto hOld = hCur;
+				const long refsBefore = hOld.use_count();   // hOld + hCur + 3 ring entries
+				hCur.reset();
+				const long expectedLiveRefs = refsBefore - 1;   // hOld + 3 ring entries
+				Assert::AreEqual<long>(expectedLiveRefs, hOld.use_count());
+
+				// Deliver the exact invalidation kind; pin book invalidates all 3 pins and advances its epoch,
+				// and SourceRing::OnQueueFact drives the flush WITHOUT Publish(...) and WITHOUT Update(nullptr, 0).
+				pins.OnQueueFact(kind);
+				Assert::AreEqual<size_t>(0, pins.PinCount(), L"invalidation drops every pin");
+				Assert::AreEqual<uint64_t>(k + 1u, pins.Counters().invalidations);
+				Assert::AreEqual<uint64_t>((k + 1u) * 3u, pins.Counters().pinsDropped);
+				epoch = 1u + static_cast<uint64_t>(pins.Epoch());
+				r.OnQueueFact(epoch);
+
+				auto hNew = std::make_shared<EarlyUploadHandoff>();
+				updateThree(hNew);
 				Ring::Entry got;
-				r.Update(nullptr, 0);   // the pass after the fact: the old entries are gone, in the graveyard
-				Assert::AreEqual<size_t>(0, r.GetStats().entries);
-				Assert::IsFalse(r.Find(1, epoch - 1, got));
-				Assert::IsTrue(r.GetStats().graveyard > 0, L"nothing is released before Begin");
-				Assert::AreEqual<uint64_t>(++flushes, r.GetStats().epochFlushes);
-				r.Update(s, 3);   // the same seqs again are NEW entries in the new epoch
 				Assert::AreEqual<size_t>(3, r.GetStats().entries);
+				Assert::AreEqual<uint64_t>(++flushes, r.GetStats().epochFlushes);
+				Assert::AreEqual<uint64_t>(epoch, r.GetStats().epoch);
+				Assert::AreEqual<size_t>(3, r.GetStats().graveyard, L"all 3 pre-invalidation entries wait in graveyard until Begin");
+				Assert::AreEqual<long>(expectedLiveRefs, hOld.use_count(), L"old handoffs are not destroyed before Begin");
 				Assert::IsFalse(r.Find(1, epoch - 1, got), L"the old epoch's key no longer finds");
 				Assert::IsTrue(r.Find(1, epoch, got));
-				Assert::IsTrue(r.ReleaseGraveyard() > 0);
+				Assert::IsTrue(got.earlyHandoff == std::static_pointer_cast<void>(hNew), L"new epoch holds new handoff");
+				got = Ring::Entry();
+				Assert::AreEqual<size_t>(3, r.ReleaseGraveyard(), L"Begin releases all 3 invalidated entries");
 				Assert::AreEqual<size_t>(0, r.GetStats().graveyard);
+				Assert::AreEqual<long>(expectedLiveRefs - 3, hOld.use_count(), L"ReleaseGraveyard drops all 3 old handoff refs");
+
+				for (uint64_t seq = 1; seq <= 3; ++seq)
+					Assert::IsTrue(pins.Pin(seq) == VpSourceRing::PinResult::Pinned);
+				hCur = hNew;
 			}
 			r.SetWanted(false);
 			r.ReleaseGraveyard();
