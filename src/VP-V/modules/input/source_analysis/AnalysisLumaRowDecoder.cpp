@@ -244,10 +244,10 @@ bool AnalysisLumaSource::FullRangeLevels() const
 
 bool AnalysisLumaSource::MapsToLimitedDomain() const
 {
-	// VP-V DIV-AN-01: RGB under limitedDomain; YCbCr planes flagged fullRangeYuv under limitedDomain.
+	// VP-V DIV-AN-01: RGB under limitedDomain; YCbCr planes flagged fullRangeYuv (matching Sample()).
 	if (format == AnalysisLumaFormat::NativeRgb || format == AnalysisLumaFormat::SdrTunnelRgb)
 		return limitedDomain && FullRangeLevels();
-	return limitedDomain && fullRangeYuv;
+	return fullRangeYuv;
 }
 
 bool AnalysisLumaSource::CodesFullRange() const

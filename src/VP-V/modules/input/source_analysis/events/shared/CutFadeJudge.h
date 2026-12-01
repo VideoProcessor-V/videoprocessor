@@ -333,11 +333,11 @@ inline bool GridHistCut(float grid, float histogram, const GridHistThresholds& t
 
 // ---- the fade fit (M4) -------------------------------------------------------------------------------------------------
 struct FadeParams {
-    bool enabled = true, u7FadeConfirmed = false; // u7FadeConfirmed matches #ifdef U7_FADE_CONFIRMED in FadeKernelBody()
+    bool enabled = true;
     float minStepCodes = kFadeMinStepCodes;
     float maxStepCodes = kFadeMaxStepCodes;
     float minBlack = kFadeMinBlack;
-    float maxBlack = kFadeMaxBlack;
+    float maxBlack = kFadeMaxBlack; bool u7FadeConfirmed = false; // matches #ifdef U7_FADE_CONFIRMED in FadeKernelBody()
 };
 
 struct FadeIn {
