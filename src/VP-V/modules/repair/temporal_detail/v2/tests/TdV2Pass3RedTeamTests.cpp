@@ -3026,7 +3026,8 @@ public:
 			// Homography frame (small camera translation/scale): MUST fallback and match CPU <= 1e-3!
 			Homography3x3 hCam{};
 			hCam.valid = true;
-			hCam.h = { 1.005, 0.0, 0.6, 0.0, 1.005, -0.4, 0.0, 0.0, 1.0 };
+			const double hCamVals[9] = { 1.005, 0.0, 0.6, 0.0, 1.005, -0.4, 0.0, 0.0, 1.0 };
+			for (int i = 0; i < 9; ++i) hCam.h[i] = hCamVals[i];
 			FrameProcessInput ciH; GpuFrameInput giH;
 			makeInputs(10, refA, refB, tRefA.tex, tRefB.tex, 300u, 301u, zeroMv, zeroMv, hCam, hCam, ciH, giH);
 			const FrameProcessResult cResH = cpuFp32.ProcessFrame(ciH);

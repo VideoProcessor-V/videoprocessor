@@ -6135,7 +6135,8 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 			const double stepDx = 0.75, stepDy = -0.5;
 			Homography3x3 stepH{};
 			stepH.valid = true;
-			stepH.h = { 1.0, 0.0, -stepDx, 0.0, 1.0, -stepDy, 0.0, 0.0, 1.0 };
+			const double stepHVals[9] = { 1.0, 0.0, -stepDx, 0.0, 1.0, -stepDy, 0.0, 0.0, 1.0 };
+			for (int i = 0; i < 9; ++i) stepH.h[i] = stepHVals[i];
 
 			Config cfg = MakePreset(Preset::Reference, Mode::On);
 			cfg.enableLongAnchor = false;
@@ -6198,7 +6199,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				const TdV2Plane flashY(w, h, 900.0);
 				FrameProcessInput inFlash{};
 				inFlash.seq = 5; inFlash.receivedY = flashY; inFlash.cleanY = flashY; inFlash.hasCleanSplit = true;
-				inFlash.activeRect = full; inFlash.isFlashFrame = true;
+				inFlash.activeRect = full; inFlash.isFlash = true;
 				const FrameProcessResult cF = cpuEng.ProcessFrame(inFlash);
 				const GpuProcessResult gF = gpuGuard.engine.ProcessFrame(ctx.gpu, ctx.dispatch, inFlash, nullptr, nullptr);
 				Assert::IsTrue(cF.flashAbstained && gF.succeeded && gF.flashAbstained);

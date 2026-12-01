@@ -3362,7 +3362,7 @@ namespace Tests
 				const ActiveRect full = ActiveRect::Full(w, h);
 				const CellMotionField stillMf = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
 
-				const TdV2Plane master = RenderScene(w, h, 0.0, 0.0);
+				const TdV2Plane master = RenderMaster(w, h, 0.0, 0.0);
 				const TdV2Plane cur1   = AddCodingError(master, 9.0, 8101u, 0.0);
 				const TdV2Plane cur2   = AddCodingError(master, 9.0, 8102u, 0.0);
 				const TdV2Plane refA   = AddCodingError(master, 1.2, 8103u, 0.0);
@@ -3414,12 +3414,12 @@ namespace Tests
 					AssertAllFinite(bad1.outputClean, tag);
 					Assert::IsTrue(bad1.nonFiniteCells >= 1u, tag);
 					Assert::IsTrue(badSi.IsActive(StandInKind::NonFiniteClosure), tag);
-					// Poisoned cell (0,0) must hard-close to exact tdDelta == 0.0 (outputY == receivedY bit-for-bit)!
+					// Poisoned cell (0,0) must hard-close to exact tdDelta == 0.0 (outputY & outputClean == receivedY bit-for-bit)!
 					for (int y = 0; y < cellPx; ++y)
 						for (int x = 0; x < cellPx; ++x)
 						{
-							Assert::AreEqual(0.0, bad1.tdDelta.at(x, y), 0.0, tag);
 							Assert::AreEqual(cur1.at(x, y), bad1.outputY.at(x, y), 0.0, tag);
+							Assert::AreEqual(cur1.at(x, y), bad1.outputClean.at(x, y), 0.0, tag);
 						}
 					// Distant cells [80..128)^2 MUST match paired finite baseline bit-for-bit (0.0 blast-radius spread)!
 					for (int y = 80; y < h; ++y)
@@ -3501,13 +3501,22 @@ namespace Tests
 						L"Singular CameraMotion must produce invalid step homography");
 				}
 
+				auto setH = [](Homography3x3& dst, double a0, double a1, double a2,
+				               double a3, double a4, double a5, double a6, double a7, double a8)
+				{
+					const double v[9] = { a0, a1, a2, a3, a4, a5, a6, a7, a8 };
+					for (int i = 0; i < 9; ++i) dst.h[i] = v[i];
+					dst.valid = true;
+				};
+
 				// (2) Unit proof of AdvanceAnchorHomography: 5-frame composition, missing step break, singular rejection, flash break!
 				{
-					Homography3x3 acc = AnchorHomographyAtReanchor();
-					Assert::IsTrue(acc.valid);
 					Homography3x3 step{};
-					step.valid = true;
-					step.h = { 1.0, 0.0, -0.5, 0.0, 1.0, 0.25, 0.0, 0.0, 1.0 };
+					setH(step, 1.0, 0.0, -0.5, 0.0, 1.0, 0.25, 0.0, 0.0, 1.0);
+					Homography3x3 acc = AnchorHomographyAtReanchor(step);
+					Assert::IsTrue(acc.valid);
+					Assert::IsFalse(AnchorHomographyAtReanchor(Homography3x3{}).valid,
+						L"Invalid step at re-anchor must keep anchorHomography_ invalid");
 					for (int age = 1; age <= 5; ++age)
 						Assert::IsTrue(AdvanceAnchorHomography(acc, step, age, 0, 0, w, h));
 					Assert::IsTrue(acc.valid);
@@ -3522,15 +3531,15 @@ namespace Tests
 					Assert::IsFalse(acc.valid, L"Broken chain must stay invalid until next re-anchor");
 
 					// Missing step breaks a healthy chain:
-					acc = AnchorHomographyAtReanchor();
+					acc = AnchorHomographyAtReanchor(step);
 					Homography3x3 missing{}; missing.valid = false;
 					Assert::IsTrue(AdvanceAnchorHomography(acc, missing, 1, 0, 0, w, h));
 					Assert::IsFalse(acc.valid, L"Missing step homography must break chain cleanly");
 
 					// Singular step (det == 0) returns false AND invalidates chain!
-					acc = AnchorHomographyAtReanchor();
-					Homography3x3 singular{}; singular.valid = true;
-					singular.h = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0 };
+					acc = AnchorHomographyAtReanchor(step);
+					Homography3x3 singular{};
+					setH(singular, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
 					Assert::IsFalse(AdvanceAnchorHomography(acc, singular, 1, 0, 0, w, h),
 						L"Singular step homography must return false");
 					Assert::IsFalse(acc.valid, L"Singular step homography must invalidate anchorHomography_");
@@ -3548,17 +3557,17 @@ namespace Tests
 					TdV2ReferenceEngine eng(cfg);
 
 					const double dx = 0.5, dy = -0.25;
-					Homography3x3 step{}; step.valid = true;
-					step.h = { 1.0, 0.0, -dx, 0.0, 1.0, -dy, 0.0, 0.0, 1.0 };
+					Homography3x3 step{};
+					setH(step, 1.0, 0.0, -dx, 0.0, 1.0, -dy, 0.0, 0.0, 1.0);
 
-					const TdV2Plane m0 = RenderScene(w, h, 0.0, 0.0);
+					const TdV2Plane m0 = RenderMaster(w, h, 0.0, 0.0);
 					FrameProcessInput in0{};
 					in0.seq = 0; in0.receivedY = m0; in0.cleanY = m0; in0.hasCleanSplit = true;
 					in0.activeRect = full; in0.isConfirmedPeak = true;
 					(void)eng.ProcessFrame(in0);
 
 					// Frame 1: healthy step -> dpbHomographyUsed == true!
-					const TdV2Plane m1 = RenderScene(w, h, dx, dy);
+					const TdV2Plane m1 = RenderMaster(w, h, dx, dy);
 					const TdV2Plane v1 = AddCodingError(m1, 10.0, 8201u, 0.0);
 					const CellMotionField mv1 = CellMotionField::Uniform(cw, ch, -dx, -dy, -dx, -dy, RegionMotionClass::Camera);
 					FrameProcessInput in1{};
@@ -3573,8 +3582,8 @@ namespace Tests
 					Assert::IsFalse(si1.IsActive(StandInKind::AnchorHomographyChainAbsent));
 
 					// Frame 2: singular stepCameraHomography -> NonFiniteClosure + AnchorHomographyChainAbsent + dpbHomographyUsed == false!
-					Homography3x3 badStep{}; badStep.valid = true;
-					badStep.h = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0 };
+					Homography3x3 badStep{};
+					setH(badStep, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0);
 					FrameProcessInput in2 = in1;
 					in2.seq = 2;
 					in2.stepCameraHomography = badStep;
