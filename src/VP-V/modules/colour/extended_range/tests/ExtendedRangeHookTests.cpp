@@ -97,8 +97,25 @@ namespace VideoProcessorTest
 				const std::string methods = SettingsTestSupport::ReadFile(
 					SettingsTestSupport::RepoRoot() + "src\\VP-V\\modules\\control\\diagnostics\\StatusMethods.inl");
 				Assert::IsFalse(methods.empty(), L"StatusMethods.inl must be readable from repository root");
+				std::string compact;
+				compact.reserve(methods.size());
+				bool prevSpace = false;
+				for (char ch : methods)
+				{
+					const bool ws = (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n');
+					if (ws)
+					{
+						if (!prevSpace) compact.push_back(' ');
+						prevSpace = true;
+					}
+					else
+					{
+						compact.push_back(ch);
+						prevSpace = false;
+					}
+				}
 				Assert::IsTrue(
-					methods.find("if (m_impl && !m_impl->pipelineSlots.OriginalPathway()) lines.btbWtw.Set(") != std::string::npos,
+					compact.find("if (m_impl && !m_impl->pipelineSlots.OriginalPathway()) lines.btbWtw.Set(") != std::string::npos,
 					L"StatusMethods.inl must gate lines.btbWtw on !OriginalPathway() matching lines.appearance");
 
 				// Negative control: without the !OriginalPathway() gate, a paused switch leaks stale VP-V text

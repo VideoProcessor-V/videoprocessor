@@ -1988,7 +1988,7 @@ namespace Tests
 				std::string adapterB;
 				const bool parsedB = LastRunAdapterName(adapterB);
 				Logger::WriteMessage(("== drain finish " + c.name + ": " + a + " vs " + b + "\n").c_str());
-				VerifyAdapterPair("drain finish " + c.name, "after", adapterA, parsedA, "before", adapterB, parsedB, wantAdapter, failures);
+				VerifyAdapterPair("drain finish " + c.name, "run1", adapterA, parsedA, "run2", adapterB, parsedB, wantAdapter, failures);
 				if (a.empty() || b.empty())
 					failures += c.name + ": a capture is missing; ";
 				else if (a != b)
@@ -6597,9 +6597,11 @@ namespace Tests
 				plan.step = [frames](int n) { FrameStep f; f.content = n % frames; return f; };
 				plan.captureTimes = { c.seconds * 0.5 };
 
-				// Explicit analysis_lane=on (OD 11-29 (1): lane defaults OFF until camera acceptance): exercises
-				// W6-1 S-3a lane chain + P-11 demand-raising for U3,U6,U7,U8,U10.
-				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", c.seconds, false, "[vpv.skeleton]\nanalysis_lane: on\n", false, &plan);
+				// Full lane-on config matching ComputeOnceRealClipAcceptance Leg 2 (OD 11-29 (1): lane defaults OFF until
+				// camera acceptance; enabling the full lane with skeleton_gpu_gap avoids the ungranted-lane B4 seam while
+				// exercising U3,U6,U7,U8,U10 across all 5 clips).
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", c.seconds, false,
+					"[vpv]\nresync_event: on\nframe_analysis_store: on\n[vpv.skeleton]\nanalysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 4000\n", false, &plan);
 				g_harnessDvFrames.clear();
 				++executed;
 
