@@ -4,7 +4,7 @@
 # Packaging test for the face.mask model (owner 2026-11-29: packaged, never committed). Fails when the model or its licence is
 # missing from a staged layout, when the staged model differs from the sha256 recorded in packaging/release-manifest.json, when
 # the source directory is inside the repository or not configured, or when the manifest entries drift.
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tools/test_face_model_packaging.ps1 [-FaceModelRoot <dir>]
+#   powershell -NoProfile -File tools/test_face_model_packaging.ps1 [-FaceModelRoot <dir>]
 # -FaceModelRoot defaults to VP_FACE_MODEL_DIR (the directory with face_detection_yunet_2026may.onnx and LICENSE-YuNet.txt).
 param([string]$FaceModelRoot = $env:VP_FACE_MODEL_DIR)
 $ErrorActionPreference = 'Stop'

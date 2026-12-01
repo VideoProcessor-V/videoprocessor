@@ -8,7 +8,7 @@
 # the model, or carries a DLL with a wrong hash, a wrong architecture, no signature, a version below
 # its floor or an unresolved import. It also checks that package_release.ps1 refuses cleanly,
 # naming VP_FACE_MODEL_DIR, when the face model directory is not configured.
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tools/test_runtime_packaging_onnx.ps1 [-VcRedistPath <vc_redist.x64.exe>]
+#   powershell -NoProfile -File tools/test_runtime_packaging_onnx.ps1 [-VcRedistPath <vc_redist.x64.exe>]
 param([string]$VcRedistPath = $env:VP_VC_REDIST_X64)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -166,11 +166,16 @@ try {
         $saved = $env:VP_FACE_MODEL_DIR
         try {
             $env:VP_FACE_MODEL_DIR = $null
-            $ErrorActionPreference = 'Continue'   # the child's refusal arrives on stderr
-            $out =& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'package_release.ps1') -VcRedistPath $VcRedistPath -DryRun 2>&1 | Out-String
-            $code = $LASTEXITCODE
+            $threw = $false
+            $out = ''
+            try {
+                & (Join-Path $PSScriptRoot 'package_release.ps1') -VcRedistPath ([string]($VcRedistPath | Select-Object -First 1)) -DryRun | Out-Null
+            } catch {
+                $threw = $true
+                $out = $_.Exception.Message
+            }
         } finally { $env:VP_FACE_MODEL_DIR = $saved }
-        if ($code -eq 0) { throw 'package_release.ps1 succeeded without a face model directory' }
+        if (-not $threw) { throw 'package_release.ps1 succeeded without a face model directory' }
         if ($out -notmatch 'VP_FACE_MODEL_DIR') { throw "refusal does not name VP_FACE_MODEL_DIR: $out" }
     }
 } finally {
