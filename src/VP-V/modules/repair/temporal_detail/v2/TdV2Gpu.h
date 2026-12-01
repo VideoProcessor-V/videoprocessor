@@ -6089,8 +6089,8 @@ namespace Gpu
 					oc.tdMaps[cIdx] = TdMapsView::Unpack(packed);
 					if (oc.tdMaps[cIdx].f[TdMapsView::kValidity] > 0.5f)
 						++activeTdMapCells;
-					if (std::isfinite(oc.tdMaps[cIdx].f[TdMapsView::kResidualEnergy]) &&
-					    oc.tdMaps[cIdx].f[TdMapsView::kResidualEnergy] >= kTdMapsHalfMax)
+					if (std::isfinite(oc.tdMaps[cIdx].f[TdMapsView::kResidual]) &&
+					    oc.tdMaps[cIdx].f[TdMapsView::kResidual] >= kTdMapsHalfMax)
 					{
 						++oc.tdMapsResidualSaturatedCells;
 					}
