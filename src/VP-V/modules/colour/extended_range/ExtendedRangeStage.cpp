@@ -120,8 +120,6 @@ namespace ExtendedRangeStage
 			std::lock_guard<std::mutex> guard(shownMutex);
 			timers = statusTimers;
 		}
-		if (timers == nullptr)
-			return;   // nobody asked for Ctrl+I yet: no work per frame
 		std::string line;
 		if (preserve)   // off only on the Original pathway (ApplyOriginal): silent there
 		{
@@ -134,11 +132,16 @@ namespace ExtendedRangeStage
 				line = std::string("not needed: ") + ExtendedRange::Describe(decision);
 			else
 			{
-				const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-				if (now >= costNextSeconds)   // the readout is formatted at most once a second
+				if (timers != nullptr)
 				{
-					costNextSeconds = now + 1.0;
-					costText = MeasuredCost(*timers);
+					const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+					if (now >= costNextSeconds)   // the readout is formatted at most once a second
+					{
+						costNextSeconds = now + 1.0;
+						const std::string fresh = MeasuredCost(*timers);
+						if (!fresh.empty())
+							costText = fresh;
+					}
 				}
 				line = "kept (" + (costText.empty() ? std::string("cost not measured yet") : costText) + ")";
 			}
@@ -156,6 +159,17 @@ namespace ExtendedRangeStage
 		std::lock_guard<std::mutex> guard(shownMutex);
 		statusTimers = timers;
 		return shown;
+	}
+
+	void Stage::Release()
+	{
+		hooks.Release();
+		published.clear();
+		costText.clear();
+		costNextSeconds = 0.0;
+		std::lock_guard<std::mutex> guard(shownMutex);
+		shown.clear();
+		statusTimers = nullptr;
 	}
 
 	void Stage::NoteDisabledHooks(const uint64_t* disabled, int count)

@@ -64,7 +64,7 @@ namespace ExtendedRangeStage
 		void NoteDisabledHooks(const uint64_t* disabled, int count);
 
 		const pl_hook* LateRestore() const { return hooks.LateRestore(); }
-		void Release() { hooks.Release(); }
+		void Release();
 
 		// The last frame's decision and whether libplacebo's frame mix clipped BTB on it.
 		const ExtendedRange::Decision& LastDecision() const { return decision; }
@@ -80,7 +80,7 @@ namespace ExtendedRangeStage
 		// line. Status thread: `timers` (the renderer's pass timer, alive as long as the renderer) is stored under the line's lock, and
 		// the line Prepare last published is returned: "kept (GPU <x> ms avg per timed frame, 1 in <N> sampled)",
 		// "kept (cost not measured yet)", "not needed: <reason>", "off (...)" or the clipped text; empty on the Original
-		// pathway (preserve off) and before Prepare ran with a bound timer.
+		// pathway (preserve off) and before the first Prepare (or after Release).
 		std::string StatusShown(const PassTimerHook::Hook* timers);
 
 		// The carry/restore hook objects (status readouts; WP-5 idle release once it lands).
