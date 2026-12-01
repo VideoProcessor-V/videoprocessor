@@ -185,12 +185,16 @@ namespace RendererSettingsIdentityTest
 		{
 			DumpRenderer renderer;
 			Assert::IsTrue(renderer.Ready(), L"the renderer DLL and its settings dump export");
-			const std::string plain = renderer.Evaluate("[vprenderer]\nblank_left: 0\n");
-			const std::string blanked = renderer.Evaluate("[vprenderer]\nblank_left: 48\n");
-			Assert::IsFalse(plain.empty() || blanked.empty(), L"both configurations load");
-			const Parsed a = Parse(plain), b = Parse(blanked);
-			Assert::IsTrue(a.live != b.live, L"blank_left changes the live fingerprint");
-			Assert::IsTrue(a.restart == b.restart, L"blank_left does not change the restart fingerprint");
+			for (const char* key : { "blank_left", "blank_top", "blank_right", "blank_bottom" })
+			{
+				const std::string plain = renderer.Evaluate(std::string("[vprenderer]\n") + key + ": 0\n");
+				const std::string blanked = renderer.Evaluate(std::string("[vprenderer]\n") + key + ": 48\n");
+				Assert::IsFalse(plain.empty() || blanked.empty(), L"both configurations load");
+				const Parsed a = Parse(plain), b = Parse(blanked);
+				const std::wstring wkey(key, key + std::strlen(key));
+				Assert::IsTrue(a.live != b.live, (wkey + L" changes the live fingerprint").c_str());
+				Assert::IsTrue(a.restart == b.restart, (wkey + L" does not change the restart fingerprint").c_str());
+			}
 		}
 
 		TEST_METHOD(SettingsDumpAndFingerprintPartitionMatchTheGolden)

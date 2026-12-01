@@ -104,25 +104,34 @@ namespace VideoProcessorTest
 		};
 
 		// W6 fix A3 R2: a fake renderer Impl for the GpuReleased path (CaptureImplHost::ReleaseGpu -> CaptureReleaseGpu, then
-		// the moved VP-V releases). Every release records its name, in call order.
-		struct ReleaseLog { std::vector<std::string> calls; };
-		struct FakeDispatch { int unused = 0; };
-		void pl_dispatch_destroy(FakeDispatch** d) { (*d)->unused = 1; *d = nullptr; }   // found by ADL from CaptureImplHost::ReleaseGpu
+		// the moved VP-V releases). Every release records its name in true call order and verifies non-null pl_gpu propagation.
+		struct ReleaseLog { std::vector<std::string> calls; std::vector<pl_gpu> gpus; };
+		struct FakeDispatch { ReleaseLog* log = nullptr; int unused = 0; };
+		void pl_dispatch_destroy(FakeDispatch** d)
+		{
+			if (d && *d)
+			{
+				if ((*d)->log)
+					(*d)->log->calls.push_back("rebaseDispatch");
+				(*d)->unused = 1;
+				*d = nullptr;
+			}
+		}   // found by ADL from CaptureImplHost::ReleaseGpu
 		struct FakeGpuOwner
 		{
 			ReleaseLog* log = nullptr; const char* name = "";
 			void Release() { log->calls.push_back(name); }
-			void Release(pl_gpu) { log->calls.push_back(name); }
-			void ReleaseDevice(pl_gpu) { log->calls.push_back(name); }
-			void ReleaseGpu(pl_gpu) { log->calls.push_back(name); }
+			void Release(pl_gpu g) { log->calls.push_back(name); log->gpus.push_back(g); }
+			void ReleaseDevice(pl_gpu g) { log->calls.push_back(name); log->gpus.push_back(g); }
+			void ReleaseGpu(pl_gpu g) { log->calls.push_back(name); log->gpus.push_back(g); }
 		};
-		struct FakeD3d { pl_gpu gpu = nullptr; };
+		struct FakeD3d { pl_gpu gpu = reinterpret_cast<pl_gpu>(uintptr_t(0x1234)); };
 		struct FakeImpl
 		{
 			ReleaseLog log;
 			FakeD3d device;
 			FakeD3d* d3d11 = &device;
-			FakeDispatch dispatchObject;
+			FakeDispatch dispatchObject{ &log, 0 };
 			FakeDispatch* rebaseDispatch = &dispatchObject;
 			FakeGpuOwner motionEngineBudgetAdapter{ &log, "motionEngineBudgetAdapter" }, adaptiveDownscale{ &log, "adaptiveDownscale" },
 				sourceRebase{ &log, "sourceRebase" }, debander{ &log, "debander" }, detailPulse{ &log, "detailPulse" },
@@ -142,17 +151,6 @@ namespace VideoProcessorTest
 		const std::vector<std::string> kVpReleaseOrder = { "ReleaseDejudder", "motionEngineBudgetAdapter", "adaptiveDownscale",
 			"sourceRebase", "sourceMonitor", "debander", "detailPulse", "textureRestore", "entrance", "crossfadeMixer", "entranceSpans",
 			"rebaseDispatch", "extendedRangeHooks", "calibrationHost", "outputFinish" };
-		std::vector<std::string> WithDispatch(const FakeImpl& impl)
-		{
-			// pl_dispatch_destroy is not a member: its place in the order is where rebaseDispatch became null.
-			std::vector<std::string> calls = impl.log.calls;
-			if (impl.dispatchDestroyed())
-			{
-				auto at = std::find(calls.begin(), calls.end(), std::string("extendedRangeHooks"));
-				calls.insert(at, "rebaseDispatch");
-			}
-			return calls;
-		}
 
 		// The hub with lifecycle forwarding (production's forwarder passes every hook to the hub).
 		struct LifecycleHubScope
@@ -191,12 +189,24 @@ namespace VideoProcessorTest
 		{
 			FakeImpl impl;
 			Vpv::Capture::MakeCaptureHost(impl)->ReleaseGpu();
-			std::vector<std::string> got = WithDispatch(impl);
+			std::vector<std::string> got = impl.log.calls;
 			Assert::AreEqual(std::string("CaptureReleaseGpu"), got.front(), L"capture's own release first");
 			got.erase(got.begin());
 			Assert::AreEqual(kVpReleaseOrder.size(), got.size(), L"fifteen releases");
 			for (size_t k = 0; k < got.size(); ++k)
 				Assert::AreEqual(kVpReleaseOrder[k], got[k], (L"release " + std::to_wstring(k)).c_str());
+			Assert::IsTrue(impl.dispatchDestroyed(), L"rebaseDispatch was destroyed in call order");
+			Assert::IsFalse(impl.log.gpus.empty(), L"gpu-taking releases received pl_gpu");
+			for (pl_gpu seen : impl.log.gpus)
+				Assert::IsTrue(seen == impl.device.gpu && seen != nullptr, L"every pl_gpu-taking release receives non-null impl.d3d11->gpu");
+
+			// Negative control / null-dispatch branch: d3d11 valid with rebaseDispatch == nullptr runs the other 14 releases without crashing.
+			FakeImpl noDispatch;
+			noDispatch.rebaseDispatch = nullptr;
+			Vpv::Capture::MakeCaptureHost(noDispatch)->ReleaseGpu();
+			Assert::AreEqual(kVpReleaseOrder.size(), noDispatch.log.calls.size(), L"CaptureReleaseGpu + 14 non-dispatch releases");
+			Assert::IsTrue(std::find(noDispatch.log.calls.begin(), noDispatch.log.calls.end(), std::string("rebaseDispatch")) == noDispatch.log.calls.end());
+
 			FakeImpl none;
 			none.d3d11 = nullptr;
 			Vpv::Capture::MakeCaptureHost(none)->ReleaseGpu();
@@ -219,14 +229,17 @@ namespace VideoProcessorTest
 					RE::NotifyLifecycle(RE::Lifecycle::SettingsApplied, &impl, nullptr, nullptr, nullptr, nullptr, endOriginal ? 1 : 0);   // the live switch
 					Assert::AreEqual(endOriginal != 0, Vpv::Hub::ExtensionHub::Instance().OriginalPathway(&impl), L"the switch was recorded");
 					impl.log.calls.clear();
+					impl.log.gpus.clear();
 					RE::NotifyLifecycle(RE::Lifecycle::GpuReleased, &impl);   // RetireOutput's notice (LibplaceboVideoRenderer.cpp)
 				}
 				std::vector<std::string> expected = { "CaptureReleaseGpu" };
 				expected.insert(expected.end(), kVpReleaseOrder.begin(), kVpReleaseOrder.end());
-				const std::vector<std::string> got = WithDispatch(impl);
+				const std::vector<std::string>& got = impl.log.calls;
 				Assert::AreEqual(expected.size(), got.size(), endOriginal ? L"Original: all releases ran" : L"VP-V: all releases ran");
 				for (size_t k = 0; k < got.size(); ++k)
 					Assert::AreEqual(expected[k], got[k], (std::wstring(endOriginal ? L"Original " : L"VP-V ") + std::to_wstring(k)).c_str());
+				for (pl_gpu seen : impl.log.gpus)
+					Assert::IsTrue(seen == impl.device.gpu && seen != nullptr, L"non-null pl_gpu passed in both pathways");
 			}
 		}
 		TEST_METHOD(NoRegisteredRendererLeavesTheHostCode)
