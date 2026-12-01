@@ -2323,9 +2323,11 @@ namespace TdV2
 					return true;
 				if (isDefocusedCell(cellIdx))
 				{
-					if (bandIdx >= 1)
+					if (bandIdx == 2)
 						return true;
-					return cfg_.bokehMode != BokehMode::LowBandCellOnly;
+					if (bandIdx == 1)
+						return cfg_.bokehMode != BokehMode::LowMidCellOnly;
+					return cfg_.bokehMode == BokehMode::Untouched;
 				}
 				return false;
 			};
@@ -3692,7 +3694,7 @@ namespace TdV2
 							{
 								for (size_t ci = 0; ci < numCells; ++ci)
 								{
-									if (isFaceMaskedCell(ci) || isFocusVetoedBand(ci, b))
+									if (isFaceMaskedCell(ci) || isFocusVetoedBand(ci, b) || nonFiniteCellFlag[ci] != 0u)
 										continue;
 									if (refs[static_cast<size_t>(k)].isCfl && cflReject[ci] != 0u)
 										continue;
@@ -3732,7 +3734,7 @@ namespace TdV2
 						for (int cx = 0; cx < res.cellsW; ++cx)
 						{
 							const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
-							if (isFaceMaskedCell(cIdx))
+							if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u)
 								continue;
 
 							int activeIdx[kMaxBlendRefs] = {};
@@ -3820,7 +3822,7 @@ namespace TdV2
 										const double lx = in.siting.CodedToLumaX(static_cast<double>(x), cSubX);
 										const int pcx = (std::max)(0, (std::min)(res.cellsW - 1, static_cast<int>(std::floor(lx)) / cellPx));
 										const size_t pCell = static_cast<size_t>(pcy) * res.cellsW + pcx;
-										if (isFaceMaskedCell(pCell) || isFocusVetoedBand(pCell, 2))
+										if (isFaceMaskedCell(pCell) || isFocusVetoedBand(pCell, 2) || nonFiniteCellFlag[pCell] != 0u)
 											continue;
 										const size_t pIdx = static_cast<size_t>(y) * cW + x;
 
@@ -3957,7 +3959,7 @@ namespace TdV2
 										if (std::abs(pcx - cx) > bandPoolR)
 											continue;
 										const size_t pCell = static_cast<size_t>(pcy) * res.cellsW + pcx;
-										if (isFaceMaskedCell(pCell) || isFocusVetoedBand(pCell, b))
+										if (isFaceMaskedCell(pCell) || isFocusVetoedBand(pCell, b) || nonFiniteCellFlag[pCell] != 0u)
 											continue;
 										int nbrMask = 0;
 										for (int ai = 0; ai < activeK; ++ai)
@@ -4206,7 +4208,7 @@ namespace TdV2
 							size_t cnt[kA2eActivityClasses] = {};
 							for (size_t ci = 0; ci < numCells; ++ci)
 							{
-								if (isFaceMaskedCell(ci) || isFocusVetoedBand(ci, b)) continue;
+								if (isFaceMaskedCell(ci) || isFocusVetoedBand(ci, b) || nonFiniteCellFlag[ci] != 0u) continue;
 								const ChromaCellBandMom& cm = cellMom[b][ci];
 								if (cm.sampleCount == 0) continue;
 								const int ac = static_cast<int>(cellActivityClass[ci]);
@@ -4244,7 +4246,7 @@ namespace TdV2
 					// ---- Stage 2B: Per-cell EB-shrunk c selection, Active-Set QP solve, & Layer 2/3 grain budget ----
 					for (size_t cIdx = 0; cIdx < numCells; ++cIdx)
 					{
-						if (isFaceMaskedCell(cIdx))
+						if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u)
 							continue;
 						const double cellGrainVar = cellRetainedGrain[cIdx];
 						const double cellOwnGrainVar = cellOwnGrainVarArr[cIdx];
@@ -4600,10 +4602,11 @@ namespace TdV2
 						const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
 						const size_t pIdx = static_cast<size_t>(y) * cW + x;
 
-						// Pass-1 face / non-rigid mask: exact delta == 0.0 at every masked pixel (H13).
-						if (isFaceMaskedCell(cIdx))
+						// Pass-1 face / non-rigid mask & PROD-9.1 non-finite cell isolation: exact delta == 0.0.
+						if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u)
 						{
 							outCodedDelta.at(x, y) = 0.0;
+							outCodedDeltaLow.at(x, y) = 0.0;
 							continue;
 						}
 
@@ -4655,8 +4658,8 @@ namespace TdV2
 								if (std::fabs(bandDelta) > 0.0)
 									bandDelta = ApplyTransformUnknownBound(bandDelta, bandVar, standIns, effKappa);
 							}
-							if (b == 0)
-								outCodedDeltaLow.at(x, y) = (bandDelta == 0.0) ? 0.0 : bandDelta;
+							if (b == 0 || (b == 1 && cfg_.bokehMode == BokehMode::LowMidCellOnly))
+								outCodedDeltaLow.at(x, y) += (bandDelta == 0.0) ? 0.0 : bandDelta;
 							totalDelta += bandDelta;
 						}
 						if (!inFull8x8Block && cfg_.enableJointCrossBandBound && std::fabs(totalDelta) > 0.0)
@@ -4723,8 +4726,8 @@ namespace TdV2
 										const double lx = in.siting.CodedToLumaX(static_cast<double>(bx + i), cSubX);
 										const int cx = (std::max)(0, (std::min)(res.cellsW - 1, static_cast<int>(std::floor(lx)) / cellPx));
 										const size_t bCellIdx = static_cast<size_t>(cy) * res.cellsW + cx;
-										if (isFaceMaskedCell(bCellIdx) || isFocusChangeCell(bCellIdx) ||
-										    (isDefocusedCell(bCellIdx) && cfg_.bokehMode != BokehMode::LowBandCellOnly))
+										if (isFaceMaskedCell(bCellIdx) || nonFiniteCellFlag[bCellIdx] != 0u || isFocusChangeCell(bCellIdx) ||
+										    (isDefocusedCell(bCellIdx) && cfg_.bokehMode == BokehMode::Untouched))
 										{
 											outCodedDelta.at(bx + i, by + j) = 0.0;
 											continue;
@@ -4794,8 +4797,8 @@ namespace TdV2
 						if (x1 <= x0) continue;
 
 						const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
-						if (isFaceMaskedCell(cIdx) || isFocusChangeCell(cIdx) ||
-						    (isDefocusedCell(cIdx) && cfg_.bokehMode != BokehMode::LowBandCellOnly))
+						if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u || isFocusChangeCell(cIdx) ||
+						    (isDefocusedCell(cIdx) && (cfg_.bokehMode == BokehMode::Untouched || BokehFineRuleActive(cfg_))))
 							continue;
 						double ownGrainE = 0.0, ownGrainFineE = 0.0, inFineE = 0.0, outFineE = 0.0;
 						double inCovOwn = 0.0, outCovOwn = 0.0;
@@ -4868,8 +4871,8 @@ namespace TdV2
 							const double lx = in.siting.CodedToLumaX(static_cast<double>(x), cSubX);
 							const int cx = (std::max)(0, (std::min)(res.cellsW - 1, static_cast<int>(std::floor(lx)) / cellPx));
 							const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
-							if (isFaceMaskedCell(cIdx) || isFocusChangeCell(cIdx) ||
-							    (isDefocusedCell(cIdx) && cfg_.bokehMode != BokehMode::LowBandCellOnly))
+							if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u || isFocusChangeCell(cIdx) ||
+							    (isDefocusedCell(cIdx) && (cfg_.bokehMode == BokehMode::Untouched || BokehFineRuleActive(cfg_))))
 								continue;
 							const double frac = cfg_.enableSmoothLayer4Guard
 								? SpatialBilinearWeight(cellAddBackFrac.data(), res.cellsW, res.cellsH, lx, ly, cellPx)
@@ -4912,7 +4915,7 @@ namespace TdV2
 			// CHR-MEDIUM-2: Under BokehMode::LowBandCellOnly, upsample L-only delta for defocused pixels so adjacent
 			// sharp cells' 4-tap Catmull-Rom M/H coded deltas NEVER bleed 1-2 px into bokeh cells!
 			bool anyDefocusedCells = false;
-			if (cfg_.bokehMode == BokehMode::LowBandCellOnly && in.explicitDefocusedCells != nullptr)
+			if (cfg_.bokehMode != BokehMode::Untouched && in.explicitDefocusedCells != nullptr)
 			{
 				for (size_t ci = 0; ci < numCells && ci < in.explicitDefocusedCells->size(); ++ci)
 					if ((*in.explicitDefocusedCells)[ci] != 0u) { anyDefocusedCells = true; break; }
@@ -4926,9 +4929,12 @@ namespace TdV2
 					codedDeltaLowCr, lumaW, lumaH, in.codedSubsampling, in.deliveredFormat, in.siting, lumaActive, standIns);
 			}
 
-			// Keep delivered delta strictly 0.0 at every Pass-1 face-masked or rack-focus-vetoed pixel,
+			// Keep delivered delta strictly 0.0 at every Pass-1 face-masked, non-finite poisoned, or rack-focus-vetoed pixel,
 			// and strictly L-only at every BokehMode::LowBandCellOnly defocused pixel (zero adjacent sharp M/H bleed!).
-			if (res.faceMaskedCells > 0 || res.focusVetoCells > 0 || anyDefocusedCells)
+			bool anyNonFiniteCh = false;
+			for (uint8_t nf : nonFiniteCellFlag)
+				if (nf != 0u) { anyNonFiniteCh = true; break; }
+			if (res.faceMaskedCells > 0 || res.focusVetoCells > 0 || anyDefocusedCells || anyNonFiniteCh)
 			{
 				for (int y = delivActive.y0; y < delivActive.y1; ++y)
 				{
@@ -4939,8 +4945,8 @@ namespace TdV2
 						const double lx = in.siting.CodedToLumaX(static_cast<double>(x), dSubX);
 						const int cx = (std::max)(0, (std::min)(res.cellsW - 1, static_cast<int>(std::floor(lx)) / cellPx));
 						const size_t dCellIdx = static_cast<size_t>(cy) * res.cellsW + cx;
-						if (isFaceMaskedCell(dCellIdx) || isFocusChangeCell(dCellIdx) ||
-						    (isDefocusedCell(dCellIdx) && cfg_.bokehMode != BokehMode::LowBandCellOnly))
+						if (isFaceMaskedCell(dCellIdx) || nonFiniteCellFlag[dCellIdx] != 0u || isFocusChangeCell(dCellIdx) ||
+						    (isDefocusedCell(dCellIdx) && cfg_.bokehMode == BokehMode::Untouched))
 						{
 							res.deliveredDeltaCb.at(x, y) = 0.0;
 							res.deliveredDeltaCr.at(x, y) = 0.0;

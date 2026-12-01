@@ -237,24 +237,8 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			return total;
 		}
 
-		static VpSkeleton::VramUser MakeVramUser(int w, int h, int cellPx = kCanonicalBlockPx)
-		{
-			VpSkeleton::VramUser u;
-			u.id = VpSkeleton::kUserTemporalDetail;
-			u.name = VpSkeleton::VramUserName(VpSkeleton::kUserTemporalDetail);
-			u.tier = VpSkeleton::Tier::T1;
-			u.shedOrder = 0;
-			u.lossless = false;
-			const uint64_t bytes = EstimatedPersistentVramBytes(w, h, cellPx);
-			u.levels.push_back(bytes);
-			u.levelText.push_back(nullptr);
-			if (bytes > 0)
-			{
-				u.levels.push_back(0);
-				u.levelText.push_back("late carry off (GPU memory shed)");
-			}
-			return u;
-		}
+		// PROD-9.4 (C20): Late carry declares NO separate governor user (avoids colliding with kUserTemporalDetail).
+		// Pass EstimatedPersistentVramBytes(w, h, cellPx) as `lateCarryBytes` to TdV2GpuEngine::MakeVramUser*.
 
 		void Reset(pl_gpu gpu = nullptr)
 		{

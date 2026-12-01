@@ -8,6 +8,8 @@
 //   3. Authoritative synthetic grain-transfer evaluator (refs/111 s7.3: beta_own >= 0.98, beta_foreign <= 0.02,
 //      RMS ratio within +/-2%, lag-1 temporal correlation rise <= +0.02)
 //   4. Non-finite inputs fail closed with explicit visible counts (Rule 4).
+//   5. P5 0.5-4 Hz pumping energy of cell-mean residuals (single C++ implementation).
+//   6. Veto seam index: delta step energy across vetoed / active cell edges vs inside feather cells.
 //
 // Uses U24 RobustStats for quantiles (no private quantile copies). Header-only, C++14/17, no Windows headers.
 #pragma once
@@ -569,6 +571,272 @@ namespace TdV2
 			&& (std::fabs(rep.betaForeign) <= kGrainBarMaxBetaForeign)
 			&& (std::fabs(rep.stdRatio - 1.0) <= kGrainBarMaxRmsError)
 			&& (rep.lag1Rise <= kGrainBarMaxLag1Rise);
+		return rep;
+	}
+
+	// ---- P5 0.5-4 Hz pumping / flicker energy (single C++ implementation; replaces duplicated test helpers) ----
+	// Exact definition:
+	//   cells      cw = ceil(w / cellPx), ch = ceil(h / cellPx), cell index c = cy * cw + cx; edge cells are partial.
+	//   series     s[t][c] = (1 / n_c) * sum over pixels of cell c (row-major) of (plane_t - ref_t), stored t-major.
+	//   bins       k = 1 .. floor(T / 2) with loHz - 1e-6 <= k * fps / T <= hiHz + 1e-6 (DC excluded).
+	//   power      P(k, c) = (Re^2 + Im^2) / T^2 with Re = sum_t s[t][c] cos(a), Im = -sum_t s[t][c] sin(a),
+	//              a = (2 * pi * (k * t)) / T, accumulated k-outer, c-middle, t-inner.
+	//   energy     E = (sum over in-band k and all c of P(k, c)) / nCells.
+	//   valid      false when no bin falls in the band, an input is empty, fps <= 0, or any value is non-finite.
+	constexpr double kFlickerBandLoHz = 0.5;
+	constexpr double kFlickerBandHiHz = 4.0;
+	constexpr double kFlickerBandEdgeSlackHz = 1e-6;
+	constexpr double kMetricPi = 3.14159265358979323846;
+
+	struct FlickerBandReport
+	{
+		double energy = 0.0;
+		size_t binCount = 0;
+		size_t cellCount = 0;
+		size_t frameCount = 0;
+		size_t nonFiniteCount = 0;
+		bool valid = false;
+	};
+
+	inline int MetricCellCount(int extentPx, int cellPx)
+	{
+		return (extentPx > 0 && cellPx > 0) ? (extentPx + cellPx - 1) / cellPx : 0;
+	}
+
+	inline bool ComputeCellMeanResidual(
+		const double* plane,
+		const double* reference,
+		int w,
+		int h,
+		int cellPx,
+		double* outCellMeans)
+	{
+		if (plane == nullptr || reference == nullptr || outCellMeans == nullptr || w <= 0 || h <= 0 || cellPx <= 0)
+			return false;
+		const int cw = MetricCellCount(w, cellPx);
+		const int ch = MetricCellCount(h, cellPx);
+		for (int cy = 0; cy < ch; ++cy)
+		{
+			const int y0 = cy * cellPx;
+			const int y1 = (y0 + cellPx < h) ? (y0 + cellPx) : h;
+			for (int cx = 0; cx < cw; ++cx)
+			{
+				const int x0 = cx * cellPx;
+				const int x1 = (x0 + cellPx < w) ? (x0 + cellPx) : w;
+				double sumDiff = 0.0;
+				size_t cnt = 0;
+				for (int y = y0; y < y1; ++y)
+				{
+					const size_t row = static_cast<size_t>(y) * static_cast<size_t>(w);
+					for (int x = x0; x < x1; ++x)
+					{
+						sumDiff += (plane[row + x] - reference[row + x]);
+						++cnt;
+					}
+				}
+				outCellMeans[static_cast<size_t>(cy) * cw + cx] = cnt > 0 ? (sumDiff / static_cast<double>(cnt)) : 0.0;
+			}
+		}
+		return true;
+	}
+
+	inline FlickerBandReport ComputeFlickerBandEnergy(
+		const double* cellSeries,
+		size_t frameCount,
+		size_t cellCount,
+		double fps,
+		double loHz = kFlickerBandLoHz,
+		double hiHz = kFlickerBandHiHz)
+	{
+		FlickerBandReport rep;
+		rep.frameCount = frameCount;
+		rep.cellCount = cellCount;
+		if (cellSeries == nullptr || frameCount == 0 || cellCount == 0 || !std::isfinite(fps) || fps <= 0.0 ||
+		    !std::isfinite(loHz) || !std::isfinite(hiHz))
+		{
+			return rep;
+		}
+		const size_t n = frameCount * cellCount;
+		for (size_t i = 0; i < n; ++i)
+		{
+			if (!std::isfinite(cellSeries[i]))
+				++rep.nonFiniteCount;
+		}
+		if (rep.nonFiniteCount > 0)
+			return rep;
+
+		const size_t T = frameCount;
+		double totalPower = 0.0;
+		for (size_t k = 1; k <= T / 2; ++k)
+		{
+			const double freqHz = (static_cast<double>(k) * fps) / static_cast<double>(T);
+			if (freqHz < loHz - kFlickerBandEdgeSlackHz || freqHz > hiHz + kFlickerBandEdgeSlackHz)
+				continue;
+			++rep.binCount;
+			for (size_t c = 0; c < cellCount; ++c)
+			{
+				double re = 0.0;
+				double im = 0.0;
+				for (size_t t = 0; t < T; ++t)
+				{
+					const double ang = (2.0 * kMetricPi * static_cast<double>(k * t)) / static_cast<double>(T);
+					const double v = cellSeries[t * cellCount + c];
+					re += v * std::cos(ang);
+					im -= v * std::sin(ang);
+				}
+				totalPower += (re * re + im * im) / static_cast<double>(T * T);
+			}
+		}
+		if (rep.binCount == 0)
+			return rep;
+		rep.energy = totalPower / static_cast<double>(cellCount);
+		rep.valid = std::isfinite(rep.energy);
+		if (!rep.valid)
+			rep.energy = 0.0;
+		return rep;
+	}
+
+	inline FlickerBandReport ComputeFlickerBandEnergyOfPlanes(
+		const double* const* planes,
+		const double* const* references,
+		size_t frameCount,
+		int w,
+		int h,
+		int cellPx,
+		double fps,
+		double loHz = kFlickerBandLoHz,
+		double hiHz = kFlickerBandHiHz)
+	{
+		FlickerBandReport rep;
+		rep.frameCount = frameCount;
+		const int cw = MetricCellCount(w, cellPx);
+		const int ch = MetricCellCount(h, cellPx);
+		const size_t nCells = static_cast<size_t>(cw) * static_cast<size_t>(ch);
+		rep.cellCount = nCells;
+		if (planes == nullptr || references == nullptr || frameCount == 0 || nCells == 0)
+			return rep;
+		std::vector<double> series(frameCount * nCells, 0.0);
+		for (size_t t = 0; t < frameCount; ++t)
+		{
+			if (!ComputeCellMeanResidual(planes[t], references[t], w, h, cellPx, series.data() + t * nCells))
+				return rep;
+		}
+		return ComputeFlickerBandEnergy(series.data(), frameCount, nCells, fps, loHz, hiHz);
+	}
+
+	// ---- Veto seam metric (C8 / C23: delta step energy across veto/active cell edges vs inside feather cells) ----
+	// Compares delta step energy across vetoed/active cell edges (E_seam) against direction-matched interior step
+	// energy inside active cells adjacent to a vetoed cell (E_ref): S = E_seam / (E_seam + E_ref) in [0, 1].
+	// Reports measured = false when no seam pair exists OR when an active seam axis has 0 interior reference pairs
+	// (e.g. a 1-px partial edge cell, avoiding a false S = 1.0 on a smooth ramp).
+	struct VetoSeamReport
+	{
+		double seamIndex = 0.0;
+		double seamEnergy = 0.0;
+		double interiorEnergy = 0.0;
+		size_t seamPairCount = 0;
+		size_t seamPairCountH = 0;
+		size_t seamPairCountV = 0;
+		size_t interiorPairCount = 0;
+		size_t vetoedCellCount = 0;
+		size_t nonFiniteCount = 0;
+		bool measured = false;
+		bool valid = false;
+	};
+
+	inline VetoSeamReport EvaluateVetoSeams(
+		const double* delta,
+		int w,
+		int h,
+		const double* cellWeight,
+		int cellPx = kCanonicalBlockPx)
+	{
+		VetoSeamReport rep;
+		if (delta == nullptr || cellWeight == nullptr || w <= 0 || h <= 0 || cellPx <= 0)
+			return rep;
+		const int cw = MetricCellCount(w, cellPx);
+		const int ch = MetricCellCount(h, cellPx);
+		const size_t nCells = static_cast<size_t>(cw) * static_cast<size_t>(ch);
+		for (size_t c = 0; c < nCells; ++c)
+		{
+			if (!std::isfinite(cellWeight[c]) || cellWeight[c] < 0.0)
+				++rep.nonFiniteCount;
+			else if (cellWeight[c] == 0.0)
+				++rep.vetoedCellCount;
+		}
+		const size_t nPx = static_cast<size_t>(w) * static_cast<size_t>(h);
+		for (size_t i = 0; i < nPx; ++i)
+		{
+			if (!std::isfinite(delta[i]))
+				++rep.nonFiniteCount;
+		}
+		if (rep.nonFiniteCount > 0)
+			return rep;
+
+		std::vector<uint8_t> vetoed(nCells, 0), feather(nCells, 0);
+		for (size_t c = 0; c < nCells; ++c)
+			vetoed[c] = (cellWeight[c] == 0.0) ? 1u : 0u;
+		for (int cy = 0; cy < ch; ++cy)
+		{
+			for (int cx = 0; cx < cw; ++cx)
+			{
+				const size_t c = static_cast<size_t>(cy) * cw + cx;
+				if (vetoed[c] != 0)
+					continue;
+				const bool nb = (cx > 0 && vetoed[c - 1] != 0) || (cx + 1 < cw && vetoed[c + 1] != 0) ||
+					(cy > 0 && vetoed[c - static_cast<size_t>(cw)] != 0) ||
+					(cy + 1 < ch && vetoed[c + static_cast<size_t>(cw)] != 0);
+				feather[c] = nb ? 1u : 0u;
+			}
+		}
+
+		double sumSeamH = 0.0, sumSeamV = 0.0, sumIntH = 0.0, sumIntV = 0.0;
+		size_t nIntH = 0, nIntV = 0;
+		for (int y = 0; y < h; ++y)
+		{
+			const size_t cyRow = static_cast<size_t>(y / cellPx) * cw;
+			for (int x = 0; x < w; ++x)
+			{
+				const size_t i = static_cast<size_t>(y) * w + x;
+				const size_t ca = cyRow + static_cast<size_t>(x / cellPx);
+				if (x + 1 < w)
+				{
+					const size_t cb = cyRow + static_cast<size_t>((x + 1) / cellPx);
+					const double g = delta[i + 1] - delta[i];
+					if (ca != cb)
+					{
+						if (vetoed[ca] != vetoed[cb]) { sumSeamH += g * g; ++rep.seamPairCountH; }
+					}
+					else if (feather[ca] != 0) { sumIntH += g * g; ++nIntH; }
+				}
+				if (y + 1 < h)
+				{
+					const size_t cb = static_cast<size_t>((y + 1) / cellPx) * cw + static_cast<size_t>(x / cellPx);
+					const double g = delta[i + static_cast<size_t>(w)] - delta[i];
+					if (ca != cb)
+					{
+						if (vetoed[ca] != vetoed[cb]) { sumSeamV += g * g; ++rep.seamPairCountV; }
+					}
+					else if (feather[ca] != 0) { sumIntV += g * g; ++nIntV; }
+				}
+			}
+		}
+
+		rep.seamPairCount = rep.seamPairCountH + rep.seamPairCountV;
+		rep.interiorPairCount = nIntH + nIntV;
+		rep.valid = true;
+		const bool hasRefH = (rep.seamPairCountH == 0 || nIntH > 0);
+		const bool hasRefV = (rep.seamPairCountV == 0 || nIntV > 0);
+		if (rep.seamPairCount == 0 || !hasRefH || !hasRefV)
+			return rep; // Not measured: no veto/active edge or 1-px partial feather cell lacks interior reference pairs.
+		rep.measured = true;
+		const double nSeam = static_cast<double>(rep.seamPairCount);
+		rep.seamEnergy = (sumSeamH + sumSeamV) / nSeam;
+		const double eH = nIntH > 0 ? sumIntH / static_cast<double>(nIntH) : 0.0;
+		const double eV = nIntV > 0 ? sumIntV / static_cast<double>(nIntV) : 0.0;
+		rep.interiorEnergy = (static_cast<double>(rep.seamPairCountH) * eH + static_cast<double>(rep.seamPairCountV) * eV) / nSeam;
+		const double denom = rep.seamEnergy + rep.interiorEnergy;
+		rep.seamIndex = denom > kMetricNumFloor ? (rep.seamEnergy / denom) : 0.0;
 		return rep;
 	}
 }

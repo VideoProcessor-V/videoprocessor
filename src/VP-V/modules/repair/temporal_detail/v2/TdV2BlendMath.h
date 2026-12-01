@@ -1624,7 +1624,58 @@ namespace TdV2
 			const bool hasNeg = (w00 < 0.0) || (w10 < 0.0) || (w01 < 0.0) || (w11 < 0.0);
 			return hasPos && hasNeg;
 		}
+
+		double Determinant() const
+		{
+			return h[0] * (h[4] * h[8] - h[5] * h[7])
+			     - h[1] * (h[3] * h[8] - h[5] * h[6])
+			     + h[2] * (h[3] * h[7] - h[4] * h[6]);
+		}
 	};
+
+	// PROD-9.5 (TD-ANCHOR-H): The single-resample anchor homography H_{cur->anchor} is valid ONLY while a live
+	// chain of consecutive P7 step homographies H_{t->t-1} links the current frame to the anchor.
+	// At re-anchor, it is Identity ONLY if the re-anchor frame itself carries a valid step (chain live); else invalid.
+	inline Homography3x3 AnchorHomographyAtReanchor(const Homography3x3& stepAtReanchor)
+	{
+		return stepAtReanchor.valid ? Homography3x3::Identity(true) : Homography3x3{};
+	}
+
+	// Returns false only when the composed chain became singular (|det| < kHomographyDenominatorFloor) or degenerate
+	// over the active rect (h is invalidated; caller reports visibly).
+	inline bool AdvanceAnchorHomography(Homography3x3& h, const Homography3x3& step, int anchorAgeFrames, int x0, int y0, int x1, int y1)
+	{
+		if (!step.valid)
+		{
+			h = Homography3x3{};
+			return true;
+		}
+		if (!step.AllFinite() || !(std::fabs(step.Determinant()) >= kHomographyDenominatorFloor))
+		{
+			h = Homography3x3{};
+			return false;
+		}
+		if (h.valid)
+			h = Homography3x3::Compose(h, step);
+		else if (anchorAgeFrames == 1)
+			h = step;
+		else
+			return true;
+		if (!h.valid || !h.AllFinite() || !(std::fabs(h.Determinant()) >= kHomographyDenominatorFloor) ||
+		    h.HasDegenerateProjection(x0, y0, x1, y1))
+		{
+			h = Homography3x3{};
+			return false;
+		}
+		return true;
+	}
+
+	// PROD-9.5 (flash-frame audit fix): A P4 flash frame breaks the P7 homography chain because both straddling
+	// steps cross a photometric flash break; invalidate until the next re-anchor so stale H is never composed.
+	inline void BreakAnchorHomographyOnFlash(Homography3x3& h)
+	{
+		h = Homography3x3{};
+	}
 
 	// ---- Stage A4-1: Continuous C^1 Hermite Smoothstep & Per-Region Descriptor Math (Rule 1) ----
 

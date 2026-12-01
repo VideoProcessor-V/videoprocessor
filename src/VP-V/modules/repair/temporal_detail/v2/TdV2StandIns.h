@@ -68,6 +68,7 @@ namespace TdV2
 		ChromaLeanLumaReuse,
 		RealTimeLmOnlyActive,
 		FastObjectMaskActive,
+		AnchorHomographyChainAbsent,
 		Count
 	};
 
@@ -177,7 +178,9 @@ namespace TdV2
 			{ StandInKind::RealTimeLmOnlyActive, "td.opt4.realtime_lm_only",
 			  "L+M only mode active (H band bit-exact untouched, Layer-4 grain guard bypassed)", "Full L+M+H blend with Layer-4 guard" },
 			{ StandInKind::FastObjectMaskActive, "td.mask.fast_object",
-			  "upstream fast-object hard-0 veto mask active", "Motion-gate velocity classification" }
+			  "upstream fast-object hard-0 veto mask active", "Motion-gate velocity classification" },
+			{ StandInKind::AnchorHomographyChainAbsent, "td.dpb.anchor_homography_absent",
+			  "anchor: no P7 step chain - camera cells on vectors", "Consecutive P7 camera step homography chain" }
 		};
 		const size_t idx = static_cast<size_t>(kind);
 		if (idx < static_cast<size_t>(StandInKind::Count))

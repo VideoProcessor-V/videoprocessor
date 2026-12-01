@@ -1623,19 +1623,35 @@ if (tid == 0)
         }
     }
 
+    bool cellNonFinC2a = (totBadMask != 0u);
+    {
+        vec4 priorTNf = texelFetch(cell_prior, cell, 0);
+        if (td_is_bad(priorTNf.x) || priorTNf.x < 0.0)
+            cellNonFinC2a = true;
+        if (u_cell_prior_has_cr_grain > 0.5 && (td_is_bad(priorTNf.w) || priorTNf.w < 0.0))
+            cellNonFinC2a = true;
+        if (u_cell_prior_has_step_scale > 0.5 && (td_is_bad(priorTNf.z) || !(priorTNf.z > 0.0)))
+            cellNonFinC2a = true;
+        for (int kkNf = 0; kkNf < K; ++kkNf)
+        {
+            if (texelFetch(motion_gate, ivec2(kkNf * TD_CW + cell.x, cell.y), 0).z > 0.5)
+                cellNonFinC2a = true;
+        }
+    }
     td_c2a_meta[0] = totCurM.x * invN;
     td_c2a_meta[1] = totCurM.y * invN;
     td_c2a_meta[2] = totCurH.x * invN;
     td_c2a_meta[3] = totCurH.y * invN;
     bool effFocus = cellFocusChange || autoFocusDet;
-    td_c2a_meta[4] = effFocus ? 1.0 : 0.0;
+    td_c2a_meta[4] = (effFocus ? 1.0 : 0.0) + (cellNonFinC2a ? 2.0 : 0.0);
     imageStore(cell_own_grain, cell, vec4(hasCleanSplit ? s0 : 0.0, hasCleanSplit ? s1 : 0.0, nAct, effFocus ? 1.0 : 0.0));
-    uint dMask = (totBadMask & 7u) | (cellIsFace ? 8u : 0u) | (totBadMask & 16u);
+    uint dMask = (totBadMask & 7u) | (cellIsFace ? 8u : 0u) | (totBadMask & 16u) | (cellNonFinC2a ? 32u : 0u);
     imageStore(warp_diag, cell, vec4(totBdr, float(dMask), 0.0, 0.0));
 }
 memoryBarrierShared();
 barrier();
-cellFocusChange = (td_c2a_meta[4] > 0.5);
+cellFocusChange = ((int(round(td_c2a_meta[4])) & 1) != 0);
+bool cellNonFinC2a = ((int(round(td_c2a_meta[4])) & 2) != 0);
 
 // Phase 2: Parallel 6-slice (Cb & Cr x L/M/H) Chan-Pebay reduction (ONLY 2 barriers on 4:2:0!).
 if (canCacheSingle)
@@ -1644,7 +1660,7 @@ if (canCacheSingle)
     {
         int s = lx;
         int b = s % 3;
-        bool skipMoments = cellIsFace || cellFocusChange || (cellIsDefocused && (b >= 1 || !bokehAllowL)) || (realTimeLmOnly && b == 2);
+        bool skipMoments = cellNonFinC2a || cellIsFace || cellFocusChange || (cellIsDefocused && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)) || (realTimeLmOnly && b == 2);
         float rN = 0.0; vec3 rMu = vec3(0.0); vec4 rSA = vec4(0.0); vec2 rSB = vec2(0.0);
         if (!skipMoments)
         {
@@ -1675,7 +1691,7 @@ if (ly == 0 && lx < 6)
     int s = lx;
     int chIdx = s / 3;
     int b = s - chIdx * 3;
-    bool skipMoments = cellIsFace || cellFocusChange || (cellIsDefocused && (b >= 1 || !bokehAllowL)) || (realTimeLmOnly && b == 2);
+    bool skipMoments = cellNonFinC2a || cellIsFace || cellFocusChange || (cellIsDefocused && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)) || (realTimeLmOnly && b == 2);
     float tN = 0.0; vec3 tMu = vec3(0.0); vec4 tSA = vec4(0.0); vec2 tSB = vec2(0.0);
     if (!skipMoments)
     {
@@ -1876,11 +1892,10 @@ int fBits = int(round(pT.y));
 bool focusChange = ((fBits & 1) != 0) || (texelFetch(cell_own_grain, cell, 0).w > 0.5);
 bool isDefoc = ((fBits & 2) != 0);
 
-// PROD-GPU-BUG-19: Exclude invalid-step-scale / bad-motion-gate cells from EB/A2e prior prep;
-// sanitize NaN/+Inf/negative retained grain to 0.0 without skipping the cell (1:1 with CPU TdV2ReferenceEngine.h:1866-1882).
+// PROD-9.1: Exclude poisoned cells (bad stepScale, bad motionGate, bad retainedGrainVar) from EB/A2e prior prep.
 float rawGvCb = pT.x;
 float rawGvCr = (u_cell_prior_has_cr_grain > 0.5) ? pT.w : pT.x;
-bool cellNonFin = false;
+bool cellNonFin = (td_is_bad(rawGvCb) || rawGvCb < 0.0) || (td_is_bad(rawGvCr) || rawGvCr < 0.0);
 if (u_cell_prior_has_step_scale > 0.5)
 {
     if (td_is_bad(pT.z) || !(pT.z > 0.0))
@@ -1919,7 +1934,7 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
     {
         int b = (bOrd == 0) ? 1 : ((bOrd == 1) ? 2 : 0);
         vec4 outRec = vec4(0.0);
-        if (!cellNonFin && !isFace && !focusChange && !(isDefoc && (b >= 1 || !bokehAllowL)) && !(coarseOnly && b >= 1) && !(u_realtime_lm_only > 0.5 && b == 2))
+        if (!cellNonFin && !isFace && !focusChange && !(isDefoc && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)) && !(coarseOnly && b >= 1) && !(u_realtime_lm_only > 0.5 && b == 2))
         {
             int centerMask = 0;
             for (int kk = 0; kk < K; ++kk)
@@ -2605,7 +2620,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
 		constexpr const char* kPassChromaMergeSolvePart2b = R"GLSL(
         vec4 wOut = vec4(0.0);
         vec4 diagOut = vec4(0.0, 0.0, 0.0, blockOwnU);
-        if (!isFace && !cellStepScaleBad && nPool > 0.5)
+        if (!isFace && !cellNonFinite && !cellStepScaleBad && nPool > 0.5)
         {
             float invN = 1.0 / nPool;
             float C[3][3];
@@ -2796,7 +2811,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                 else if (status == 1) cellSingular = true;
                 else
                 {
-                    bool bandVeto = focusChange || (isDefocused && (b >= 1 || !bokehAllowL)) ||
+                    bool bandVeto = focusChange || (isDefocused && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)) ||
                                     (coarseOnly && b >= 1);
                     float focusGate = bandVeto ? 0.0 : 1.0;
                     float wFinal[3];
@@ -2881,7 +2896,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
         }
         for (int b = 0; b < 3; ++b)
         {
-            bool bandVeto = isFace || focusChange || (isDefocused && (b >= 1 || !bokehAllowL)) ||
+            bool bandVeto = isFace || focusChange || (isDefocused && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)) ||
                             (coarseOnly && b >= 1) || (realTimeLmOnly && b == 2);
             float bSum = bandW[b].x + bandW[b].y + bandW[b].z;
             int activeMask = 0;
@@ -4966,7 +4981,9 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			const ActiveRect cActive = ChromaDetail::ToSubsampledActiveRect(lumaActive, in.lumaW, in.lumaH, cSubX, cSubY, cW, cH);
 			const ActiveRect dActive = ChromaDetail::ToSubsampledActiveRect(lumaActive, in.lumaW, in.lumaH, dSubX, dSubY, dW, dH);
 
-			const float uBokehMode = (cfg_.bokehMode == BokehMode::LowBandCellOnly) ? 1.0f : 0.0f;
+			const float uBokehMode = (cfg_.bokehMode == BokehMode::LowMidCellOnly)
+				? 2.0f
+				: ((cfg_.bokehMode == BokehMode::LowBandCellOnly) ? 1.0f : 0.0f);
 			const float uCAx0 = static_cast<float>(cActive.x0), uCAy0 = static_cast<float>(cActive.y0);
 			const float uCAx1 = static_cast<float>(cActive.x1), uCAy1 = static_cast<float>(cActive.y1);
 			const float uDAx0 = static_cast<float>(dActive.x0), uDAy0 = static_cast<float>(dActive.y0);

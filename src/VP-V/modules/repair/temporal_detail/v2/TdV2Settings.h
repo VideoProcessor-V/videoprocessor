@@ -127,6 +127,19 @@ namespace TdV2
 			}
 			return out;
 		}
+
+		// Mirrors ConfigFile::NormalizeName for key and choice tokens: trim whitespace, strip leading '-' and '/', lowercase.
+		// Never applied to numeric values (e.g., td_limit_kappa) so negative numbers like "-1.0" stay rejected.
+		inline std::string NormalizeChoiceToken(const std::string& raw)
+		{
+			std::string out = NormalizeSettingToken(raw);
+			size_t lead = 0;
+			while (lead < out.size() && (out[lead] == '-' || out[lead] == '/'))
+				++lead;
+			if (lead > 0)
+				out.erase(0, lead);
+			return out;
+		}
 	}
 
 	// Strict settings parser: validates key & value, updates `settings` ONLY when valid, and writes
@@ -137,8 +150,9 @@ namespace TdV2
 		TdV2RuntimeSettings& settings,
 		std::string& problem)
 	{
-		const std::string k = Detail::NormalizeSettingToken(key);
-		const std::string v = Detail::NormalizeSettingToken(value);
+		const std::string k = Detail::NormalizeChoiceToken(key);
+		const std::string vNum = Detail::NormalizeSettingToken(value);
+		const std::string v = (k == "td_limit_kappa") ? vNum : Detail::NormalizeChoiceToken(value);
 		problem.clear();
 
 		if (k == "temporal_detail")

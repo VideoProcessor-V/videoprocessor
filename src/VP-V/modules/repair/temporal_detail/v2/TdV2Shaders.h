@@ -1962,8 +1962,8 @@ if (K > 2 && !(2 == ancIdx && cellAncBarred)) { vec4 mg = texelFetch(motion_gate
 
 // Pass 3A Phase A zero-loss cell early-out (BLOCKER-C FXC cs_5_0 X3663 safe!):
 // ONLY pure-uniform `earlyBar` (gl_WorkGroupID + cbuffer only) returns early before barrier().
-// Texel-dependent `earlyFace || earlyNoGate` skips all LDS loads & pixel loops via `phaseASkipCell`
-// while keeping every GroupMemoryBarrierWithGroupSync() strictly unconditional!
+// PROD-9.3 (C22): `earlyFace` skips ONLY reference fetches (keeping current-frame stats for td.maps F4/F6),
+// and gate-rejected cells still compute focus-change & F4/F6 diagnostics matching CPU 1:1.
 bool phaseASkipCell = false;
 #if defined(TD_PHASE_A_EARLY_OUT) && TD_PHASE_A_EARLY_OUT
 {
@@ -1991,14 +1991,13 @@ bool phaseASkipCell = false;
         return;
     }
     bool earlyFace = (u_has_face_mask > 0.5) && (texelFetch(face_mask, cell, 0).x > 0.5);
-    bool earlyNoGate = (cellGateMaskL == 0 && cellGateMaskMH == 0 && cellGateMaskH == 0 && (TD_NEED_LUMA_STATS == 0) && (TD_NEED_REGION_AUX == 0));
-    phaseASkipCell = earlyFace || earlyNoGate;
+    phaseASkipCell = earlyFace;
 }
 #endif
 
 #if TD_COMPACT_BANDS && (TD_CELL_PX == 16)
 bool ldsHalfOk = (hBase.x <= hHi.x && hBase.x + 9 >= hLo.x && hBase.y <= hHi.y && hBase.y + 9 >= hLo.y);
-if (!phaseASkipCell && ldsHalfOk)
+if (ldsHalfOk)
 {
     for (int idx = tid; idx < 100; idx += 64)
     {
@@ -2008,9 +2007,12 @@ if (!phaseASkipCell && ldsHalfOk)
         vec2 cLd = td_unpack_band_ld3(texelFetch(cur_bands_ld3, hq, 0).xy);
         td_p2a_sh[idx] = cLd.x;
         td_p2a_sh[400 + idx] = cLd.y;
-        if (K > 0) { vec2 r0 = td_unpack_band_ld3(texelFetch(ref_bands_ld3_0, hq, 0).xy); td_p2a_sh[100 + idx] = r0.x; td_p2a_sh[500 + idx] = r0.y; }
-        if (K > 1) { vec2 r1 = td_unpack_band_ld3(texelFetch(ref_bands_ld3_1, hq, 0).xy); td_p2a_sh[200 + idx] = r1.x; td_p2a_sh[600 + idx] = r1.y; }
-        if (K > 2) { vec2 r2 = td_unpack_band_ld3(texelFetch(ref_bands_ld3_2, hq, 0).xy); td_p2a_sh[300 + idx] = r2.x; td_p2a_sh[700 + idx] = r2.y; }
+        if (!phaseASkipCell)
+        {
+            if (K > 0) { vec2 r0 = td_unpack_band_ld3(texelFetch(ref_bands_ld3_0, hq, 0).xy); td_p2a_sh[100 + idx] = r0.x; td_p2a_sh[500 + idx] = r0.y; }
+            if (K > 1) { vec2 r1 = td_unpack_band_ld3(texelFetch(ref_bands_ld3_1, hq, 0).xy); td_p2a_sh[200 + idx] = r1.x; td_p2a_sh[600 + idx] = r1.y; }
+            if (K > 2) { vec2 r2 = td_unpack_band_ld3(texelFetch(ref_bands_ld3_2, hq, 0).xy); td_p2a_sh[300 + idx] = r2.x; td_p2a_sh[700 + idx] = r2.y; }
+        }
     }
 }
 memoryBarrierShared();
@@ -2032,7 +2034,6 @@ vec3 mu0 = vec3(0.0), mu1 = vec3(0.0), mu2 = vec3(0.0);
 vec4 sA0 = vec4(0.0), sA1 = vec4(0.0), sA2 = vec4(0.0);
 vec2 sB0 = vec2(0.0), sB1 = vec2(0.0), sB2 = vec2(0.0);
 
-if (!phaseASkipCell)
 for (int oy = ly; oy < TD_CELL_PX; oy += 4)
 {
     int py = cell.y * TD_CELL_PX + oy;
@@ -2066,12 +2067,18 @@ for (int oy = ly; oy < TD_CELL_PX; oy += 4)
         curM2 += cb.y * cb.y;
         curD3_2 += cb.w * cb.w;
         curH2 += cb.z * cb.z;
-        if (hasCleanSplit && !sameCleanRec)
         {
             float rv = texelFetch(rec_y, p, 0).x;
-            float cv = texelFetch(cur_clean, p, 0).x;
-            if (!td_is_bad(rv) && !td_is_bad(cv)) { float og = rv - cv; curOg2 += og * og; }
+            float cv = sameCleanRec ? rv : texelFetch(cur_clean, p, 0).x;
+            if (td_is_bad(rv) || td_is_bad(cv))
+                badMask |= 32u;
+            else if (hasCleanSplit && !sameCleanRec)
+            {
+                float og = rv - cv;
+                curOg2 += og * og;
+            }
         }
+        if (phaseASkipCell) continue; // PROD-9.3 (C22): face cell keeps current-frame F4/F6 stats only
 
         uint packedFl = uint(round(texelFetch(ref_flags, p, 0).x * 65535.0));
         if ((packedFl & 512u) != 0u) badMask |= 16u;
@@ -2397,12 +2404,16 @@ if (tid == 0)
         bokehFocusConf = 0.0;
     else if (hasExtCurF)
         bokehFocusConf = td_smoothstep_c1(0.15, 0.25, clamp(extF.x, 0.0, 1.0));
+    else if (opticalDefoc)
+        bokehFocusConf = 0.0;
     else
         bokehFocusConf = 1.0;
     float bmd = max(0.0, u_bokeh_match_delta);
-    bool vetoL = (bmd > 0.0) ? explicitFocusChange : (focusChange || (isDefocused && !(u_bokeh_mode > 0.5)));
-    bool vetoMH = (bmd > 0.0) ? (explicitFocusChange || regCurOutOfFocus) : (focusChange || isDefocused);
-    bool vetoH = vetoMH || rtLmOnly || (u_skip_fine_in_bokeh > 0.5 && bokehFocusConf <= TD_NUM_FLOOR);
+    bool bokehAllowL = (u_bokeh_mode > 0.5);
+    bool bokehAllowM = (u_bokeh_mode > 1.5);
+    bool vetoL = (bmd > 0.0) ? explicitFocusChange : (focusChange || (isDefocused && !bokehAllowL));
+    bool vetoMH = (bmd > 0.0) ? (explicitFocusChange || (regCurOutOfFocus && !bokehAllowM)) : (focusChange || (isDefocused && !bokehAllowM));
+    bool vetoH = vetoMH || rtLmOnly || (isDefocused && bokehAllowM) || (u_skip_fine_in_bokeh > 0.5 && bokehFocusConf <= TD_NUM_FLOOR);
     int effMaskL = 0, effMaskMH = 0, effMaskH = 0, ebMaskL = 0, ebMaskMH = 0, ebMaskH = 0;
     if (!isFace && !regFocusBad)
     {
@@ -2438,6 +2449,7 @@ if (tid == 0)
     td_p2a_m[3] = uint(effMaskH);
     uint hasBorderBadBit = ((t10 > 0.5) || (totBadMask != 0u)) ? 64u : 0u;
 #else
+    bool hasCurExtF = false;
     if (isDefocused)
         bokehFocusConf = 0.0;
 #if TD_HAS_EXT_FOCUS
@@ -2448,25 +2460,35 @@ if (tid == 0)
         {
             bokehFocusConf = 0.0;
             focusFlags += 32.0;
+            hasCurExtF = true;
         }
         else if (extF0 >= 0.0)
+        {
             bokehFocusConf = td_smoothstep_c1(0.15, 0.25, clamp(extF0, 0.0, 1.0));
-        else
-            bokehFocusConf = 1.0;
+            hasCurExtF = true;
+        }
     }
 #endif
-    else
-        bokehFocusConf = 1.0;
+    if (!isDefocused && !hasCurExtF)
+        bokehFocusConf = opticalDefoc ? 0.0 : 1.0;
     uint hasBorderBadBit = 0u;
 #endif
+    bool cellNonFinP2a = (totBadMask != 0u) || (td_is_bad(priorT.x) || priorT.x < 0.0) ||
+                         (u_cell_prior_has_step_scale > 0.5 && (td_is_bad(rawSc) || !(rawSc > 0.0)));
+    for (int kkNf = 0; kkNf < K; ++kkNf)
+    {
+        if (texelFetch(motion_gate, ivec2(kkNf * TD_CW + cell.x, cell.y), 0).z > 0.5)
+            cellNonFinP2a = true;
+    }
     focusFlags += (bokehFocusConf <= TD_NUM_FLOOR) ? 64.0 : 0.0;
+    focusFlags += cellNonFinP2a ? 128.0 : 0.0;
     imageStore(cell_ref_energy, ivec2(cell.x, cell.y), vec4(rM2_0, rM2_1, rM2_2, cM2));
     imageStore(cell_ref_energy, ivec2(TD_CW + cell.x, cell.y), vec4(rH2_0, rH2_1, rH2_2, bokehFocusConf));
     imageStore(cell_focus, cell, vec4(focusFlags, cellOwnGrainVar, spatialDetailRms, isFace ? 1.0 : 0.0));
-    uint diagMask = (totBadMask & 7u) | (isFace ? 8u : 0u) | (totBadMask & 16u);
+    uint diagMask = (totBadMask & 7u) | (isFace ? 8u : 0u) | (totBadMask & 48u);
     imageStore(warp_diag, cell, vec4(t10, float(diagMask), 0.0, 0.0));
     td_p2a_m[0] = (focusChange ? 1u : 0u) | (isFace ? 2u : 0u) | (isDefocused ? 4u : 0u) | (explicitFocusChange ? 8u : 0u) |
-                  ((bokehFocusConf <= TD_NUM_FLOOR) ? 16u : 0u) | hasBorderBadBit;
+                  ((bokehFocusConf <= TD_NUM_FLOOR) ? 16u : 0u) | hasBorderBadBit | (cellNonFinP2a ? 128u : 0u);
     td_p2a_meta[0] = cellMeanCleanY;
     td_p2a_meta[1] = cellStdCleanY;
     td_p2a_meta[2] = cM2;
@@ -2584,11 +2606,12 @@ barrier();
 if (tid < 3)
 {
     int b = tid;
+    bool cellNonFinM = (td_p2a_m[0] & 128u) != 0u;
 #if TD_NEED_REGION_AUX
     int effL = int(td_p2a_m[1]);
     int effMH = int(td_p2a_m[2]);
     int effH = int(td_p2a_m[3]);
-    bool skipMoments = ((b == 0) ? effL : ((b == 1) ? effMH : effH)) == 0;
+    bool skipMoments = cellNonFinM || (((b == 0) ? effL : ((b == 1) ? effMH : effH)) == 0);
     float fMaskL = float(effL);
     float fMaskMH = float(effMH);
     float fMaskH = float(effH);
@@ -2600,7 +2623,8 @@ if (tid < 3)
     bool cellBokehSkipH = (cellMaskFlags & 16u) != 0u;
     bool bokehAllowL = (u_bokeh_mode > 0.5);
     bool skipHByBokeh = (u_skip_fine_in_bokeh > 0.5) && cellBokehSkipH;
-    bool skipMoments = cellIsFace || cellFocusChange || (cellIsDefocused && (b >= 1 || !bokehAllowL)) ||
+    bool skipMoments = cellNonFinM || cellIsFace || cellFocusChange ||
+                       (cellIsDefocused && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)) ||
                        ((rtLmOnly || skipHByBokeh) && b == 2);
     float fMaskL = float(cellGateMaskL);
     float fMaskMH = float(cellGateMaskMH);
@@ -3287,7 +3311,7 @@ bool isDefocused = ((fFlags & 2) != 0);
 bool isFace = (fInfo.w > 0.5);
 
 vec4 priorT = texelFetch(cell_prior, cell, 0);
-bool cellNonFin = ((fFlags & 32) != 0);
+bool cellNonFin = ((fFlags & (32 | 128)) != 0) || td_is_bad(priorT.x) || priorT.x < 0.0;
 #if TD_NEED_REGION_AUX
 int regPackedMasks = int(round(texelFetch(cell_region_aux, ivec2(TD_CW + cell.x, cell.y), 0).x));
 int regEffMaskL = regPackedMasks & 7;
@@ -3355,7 +3379,7 @@ for (int bOrd = 0; bOrd < 3; ++bOrd)
     int centerEbMask = (b == 0) ? regEbMaskL : ((b == 1) ? regEbMaskMH : regEbMaskH);
     bool focusSkipEb = (centerMask == 0);
 #else
-    bool focusSkipEb = focusChange || (isDefocused && (b >= 1 || !bokehAllowL)) ||
+    bool focusSkipEb = focusChange || (isDefocused && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)) ||
                        (b == 2 && u_skip_fine_in_bokeh > 0.5 && bokehFocusConf <= TD_NUM_FLOOR);
 #endif
     if (!cellNonFin && !isFace && !focusSkipEb)
@@ -4042,7 +4066,7 @@ if (p.x == cx * TD_CELL_PX && p.y == cy * TD_CELL_PX)
 )GLSL";
 
 	// Split kPass2MergeAndSolve into Part1 + Part2 (UPG-MED-1: stay well below MSVC C2026 16,380 B limit!).
-	constexpr const char* kPass2MergeAndSolvePart1 = R"GLSL(
+	constexpr const char* kPass2MergeAndSolvePart1a = R"GLSL(
 ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
 if (cell.x >= TD_CW || cell.y >= TD_CH)
     return;
@@ -4067,7 +4091,7 @@ float cellOwnGrainVar = max(0.0, fInfo.y);
 float spatialDetailRms = fInfo.z;
 bool isFace = (fInfo.w > 0.5);
 
-bool cellNonFinite = false;
+bool cellNonFinite = ((fFlags & (32 | 128)) != 0);
 bool cellStepScaleBad = false;
 bool cellSingular = false;
 bool cellSingleRefA2 = false;
@@ -4250,7 +4274,9 @@ bool hasOwnCM = false;
         }
     }
 }
+)GLSL";
 
+	constexpr const char* kPass2MergeAndSolvePart1b = R"GLSL(
 for (int b = 0; b < 3; ++b)
 {
     if (rtLmOnly && b == 2)
@@ -4263,7 +4289,7 @@ for (int b = 0; b < 3; ++b)
 #if TD_NEED_REGION_AUX
     int centerMask = (b == 0) ? regEffMaskL : ((b == 1) ? regEffMaskMH : regEffMaskH);
 #else
-    bool focusVetoB = focusChange || (isDefocused && (b >= 1 || !bokehAllowL)) ||
+    bool focusVetoB = focusChange || (isDefocused && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)) ||
                       (b == 2 && u_skip_fine_in_bokeh > 0.5 && bokehFocusConf <= TD_NUM_FLOOR);
     int centerMask = 0;
     if (!focusVetoB)
@@ -4433,8 +4459,8 @@ for (int b = 0; b < 3; ++b)
     vec4 wOut = vec4(0.0);
     vec4 diagOut = vec4(0.0);
 
-    // Pass-1 Face / Non-Rigid Mask (H13, plan Q2 / s1.3 L127) + H3 non-finite P11/P12/kEdgeMap/stepScale fail-closed:
-    if (!isFace && !cellRegNonFinite && !cellStepScaleBad && nPool > 0.5)
+    // Pass-1 Face / Non-Rigid Mask (H13, plan Q2 / s1.3 L127) + PROD-9.1 non-finite cell isolation:
+    if (!isFace && !cellNonFinite && !cellRegNonFinite && !cellStepScaleBad && nPool > 0.5)
     {
         float invN = 1.0 / nPool;
         float C[3][3];
@@ -4545,7 +4571,8 @@ for (int b = 0; b < 3; ++b)
             }
             if (bokehMatchDelta > 0.0)
             {
-                if (expFocusChange || (regCurOutOfFocus && b >= 1))
+                int oofMinBand = (u_bokeh_mode > 1.5) ? 2 : 1;
+                if (expFocusChange || (regCurOutOfFocus && b >= oofMinBand))
                 {
                     mGate = 0.0;
                 }
@@ -4791,9 +4818,10 @@ for (int b = 0; b < 3; ++b)
         else
         {
             // Focus & Bokeh Rule (H8 & Q4) + Stage A4-1 continuous per-region modulation & L-band debanding (H2/M2).
+            int oofMinBandV = (u_bokeh_mode > 1.5) ? 2 : 1;
             bool bandFocusVeto = (bokehMatchDelta > 0.0)
-                ? (expFocusChange || (regCurOutOfFocus && b >= 1))
-                : (focusChange || (isDefocused && (b >= 1 || !bokehAllowL)));
+                ? (expFocusChange || (regCurOutOfFocus && b >= oofMinBandV))
+                : (focusChange || (isDefocused && (b >= oofMinBandV || !bokehAllowL)));
             float focusGate = bandFocusVeto ? 0.0 : 1.0;
             float regGain = (b == 0) ? regBandGain0 : ((b == 1) ? regBandGain1 : regBandGain2);
             float bokehFineGain = (b == 2 && u_skip_fine_in_bokeh > 0.5 && !enableRegionTailoring) ? bokehFocusConf : 1.0;
@@ -4971,14 +4999,15 @@ bandW[2].w = bandU[1];
 for (int b = 0; b < 3; ++b)
     imageStore(cell_weights, ivec2(b * TD_CW + cell.x, cell.y), bandW[b]);
 
-// Populate U19 TdMapsView 12 channels across 3 RGBA32F slices (plane p at y = p * TD_CH + cell.y).
-// UPG-BLKR-3: Write real measured kDrift from cell_drift texture into slice2.z (no longer hardcoded 0.0!).
+// Populate U19 TdMapsView 12 channels across 3 RGBA16F slices (PROD-9.4 C21: plane p at y = p * TD_CH + cell.y).
+// FXC-safe NaN guard before 65504.0 FP16 max clamp so NaN fails closed to 0.0 instead of saturating to 65504.0!
 float measuredDriftPx = (u_has_cell_drift > 0.5) ? max(0.0, texelFetch(cell_drift, cell, 0).x) : 0.0;
+float resEnergyClamped = td_is_bad(cellResEnergy) ? 0.0 : min(max(0.0, cellResEnergy / 3.0), 65504.0);
 vec4 slice0 = vec4(
     (activeBandBits != 0) ? 1.0 : 0.0,
     clamp(cellWeightSumAll / 3.0, 0.0, 1.0),
     clamp(midWeightSum, 0.0, 1.0),
-    cellResEnergy / 3.0);
+    resEnergyClamped);
 vec4 slice1 = vec4(
     spatialDetailRms,
     stabilityOut,
@@ -4998,7 +5027,7 @@ imageStore(cell_diag_flags, cell, vec4(
 
 	inline std::string BuildPass2MergeAndSolveBody()
 	{
-		return std::string(kPass2MergeAndSolvePart1) + kPass2MergeAndSolvePart2a + kPass2MergeAndSolvePart2b + kPass2MergeAndSolvePart3;
+		return std::string(kPass2MergeAndSolvePart1a) + kPass2MergeAndSolvePart1b + kPass2MergeAndSolvePart2a + kPass2MergeAndSolvePart2b + kPass2MergeAndSolvePart3;
 	}
 
 	// ---- PASS 1-ANC (UPG-BLKR-3 / H-4): GPU Per-Cell Held-Out Structure Check on Anchored Carry ----
@@ -6373,10 +6402,13 @@ bool hasCleanSplit = (u_has_clean_split > 0.5);
 bool sameCleanRec = (u_same_clean_rec > 0.5);
 bool shadowMode = (u_shadow_mode > 0.5);
 bool deferSmoothGuard = (u_smooth_guard > 0.5);
-// Workgroup-uniform Pass-1 face/non-rigid mask flag from cell_focus.w & Pass-4 full-bokeh Layer-4 skip bit 64.
+// Workgroup-uniform Pass-1 face/non-rigid mask flag from cell_focus.w, Pass-4 full-bokeh Layer-4 skip bit 64,
+// and PROD-9.1 non-finite cell isolation bits (32 | 128).
 vec4 p4Focus = texelFetch(cell_focus, cell, 0);
+int p4FocusBits = int(round(p4Focus.x));
 bool cellIsFace = (p4Focus.w > 0.5);
-bool cellBokehSkipGuard = (u_skip_fine_in_bokeh > 0.5) && ((int(round(p4Focus.x)) & 64) != 0);
+bool cellNonFinGuard = ((p4FocusBits & (32 | 128)) != 0);
+bool cellBokehSkipGuard = (u_skip_fine_in_bokeh > 0.5) && ((p4FocusBits & 64) != 0);
 
 // Pass 3A Phase A + Speedup #4 (BLOCKER-C FXC cs_5_0 X3663 safe!):
 // ONLY pure-uniform `cellOutside` (gl_WorkGroupID + cbuffer only, ZERO barriers!) returns early.
@@ -6429,7 +6461,7 @@ bool cellFastSkip = false;
 #else
     bool cellZeroWeight = false;
 #endif
-    cellFastSkip = cellIsFace || cellZeroWeight;
+    cellFastSkip = cellIsFace || cellNonFinGuard || cellZeroWeight;
 }
 #endif
 
@@ -6612,9 +6644,9 @@ for (int subY = 0; subY < subTiles; ++subY)
                 pxBits |= 4u;
             float recV = td_is_bad(rawRec) ? 0.0 : rawRec;
             float cleanV = td_is_bad(rawClean) ? 0.0 : rawClean;
-            if (!inAct || cellIsFace)
+            if (!inAct || cellIsFace || cellNonFinGuard)
             {
-                // Bars and Pass-1 face-masked cells: bit-exact copy of cur_clean to out_clean/carry_clean and rec_y to out_y.
+                // Bars, Pass-1 face-masked, and PROD-9.1 non-finite cells: bit-exact copy (delta == 0).
 #if !defined(TD_P4_WRITE_OUT_CLEAN) || TD_P4_WRITE_OUT_CLEAN
                 imageStore(out_clean, p, vec4(cleanV, 0.0, 0.0, 0.0));
 #endif
@@ -6855,7 +6887,7 @@ if (tid == 0)
     float projScale = 0.0;
     int gFlags = int(totBits & 12u); // Preserve bit 2 (4 = non-finite) and bit 3 (8 = pixel bound engaged)
 
-    if (!cellIsFace && !cellBokehSkipGuard && totCnt > 0.5)
+    if (!cellIsFace && !cellNonFinGuard && !cellBokehSkipGuard && totCnt > 0.5)
     {
         float rawGv = texelFetch(cell_prior, cell, 0).x;
         float cellRetGVar = (!td_is_bad(rawGv) && rawGv > 0.0) ? rawGv : 0.0;
@@ -7044,7 +7076,7 @@ else
             int localCellY = subY * 16 + ly;
             bool inCell = (localCellX < TD_CELL_PX) && (localCellY < TD_CELL_PX) && (p.x < TD_W) && (p.y < TD_H);
             bool inAct = inCell && validRect && (p.x >= ax0) && (p.x < ax1) && (p.y >= ay0) && (p.y < ay1);
-            if (inAct && !cellIsFace && !cellFastSkip)
+            if (inAct && !cellIsFace && !cellNonFinGuard && !cellFastSkip)
             {
                 float rawR = texelFetch(rec_y, p, 0).x;
                 float rawC = sameCleanRec ? rawR : texelFetch(cur_clean, p, 0).x;
@@ -7115,7 +7147,10 @@ if (tid < 9)
     td_sg_gc[tid] = max(0.0, texelFetch(guard_cell, ivec2(ncx, ncy), 0).x);
 }
 if (tid == 0)
-    td_sg_face = texelFetch(cell_focus, ivec2(wgCx, wgCy), 0).w;
+{
+    vec4 sgF = texelFetch(cell_focus, ivec2(wgCx, wgCy), 0);
+    td_sg_face = ((sgF.w > 0.5) || ((int(round(sgF.x)) & (32 | 128)) != 0)) ? 1.0 : 0.0;
+}
 memoryBarrierShared();
 barrier();
 #endif
@@ -7146,7 +7181,8 @@ if (td_sg_face > 0.5)
 #else
 int cx = min(TD_CW - 1, p.x / TD_CELL_PX);
 int cy = min(TD_CH - 1, p.y / TD_CELL_PX);
-if (texelFetch(cell_focus, ivec2(cx, cy), 0).w > 0.5)
+vec4 sgF = texelFetch(cell_focus, ivec2(cx, cy), 0);
+if (sgF.w > 0.5 || ((int(round(sgF.x)) & (32 | 128)) != 0))
 {
     imageStore(out_y, p, vec4(curOut, 0.0, 0.0, 0.0));
     return;
@@ -7299,11 +7335,11 @@ if (tid == 0)
 	// Output: counter_summary (3 x 1 RGBA32F):
 	//   texel (0,0): [focusVetoes, nonFiniteCells, guardAddBacks, cellsLimited]
 	//   texel (1,0): [singularCells, singleRefA2Cells, faceMaskedCells, borderBilinearPx]
-	//   texel (2,0): [activeValidCells (td_maps kValidity > 0.5), 0, 0, 0]
+	//   texel (2,0): [activeValidCells, 0, 0, residualSaturatedCells (td_maps F3 >= 65504, C21)]
 	constexpr const char* kPassCounterSummaryReduceHeader = R"GLSL(
 shared vec4 td_csum0[256];
 shared vec4 td_csum1[256];
-shared float td_csum2[256];
+shared vec4 td_csum2[256];
 )GLSL";
 
 	constexpr const char* kPassCounterSummaryReduce = R"GLSL(
@@ -7312,7 +7348,7 @@ int totalCells = TD_CW * TD_CH;
 
 vec4 a0 = vec4(0.0);
 vec4 a1 = vec4(0.0);
-float a2 = 0.0;
+vec4 a2 = vec4(0.0);
 for (int idx = tid; idx < totalCells; idx += 256)
 {
     int cx = idx % TD_CW;
@@ -7322,10 +7358,13 @@ for (int idx = tid; idx < totalCells; idx += 256)
     vec2 gc = texelFetch(guard_cell, cell, 0).xy;
     vec2 wd = texelFetch(warp_diag, cell, 0).xy;
     float isFace = (texelFetch(cell_focus, cell, 0).w > 0.5) ? 1.0 : 0.0;
-    float isValid = (texelFetch(td_maps, cell, 0).x > 0.5) ? 1.0 : 0.0;
+    vec4 tdMaps0 = texelFetch(td_maps, cell, 0);
+    float isValid = (tdMaps0.x > 0.5) ? 1.0 : 0.0;
+    float isResSat = (!td_is_bad(tdMaps0.w) && tdMaps0.w >= 65504.0) ? 1.0 : 0.0;
 
     int gFlags = int(round(gc.y));
-    bool nonFin = (df.y > 0.5) || (wd.y > 0.5) || ((gFlags & 4) != 0);
+    int wMask = int(round(wd.y));
+    bool nonFin = (df.y > 0.5) || ((wMask & (7 | 48)) != 0) || ((gFlags & 4) != 0);
     bool guardHit = ((gFlags & 1) != 0);
     bool limited = ((gFlags & 8) != 0);
 
@@ -7338,7 +7377,7 @@ for (int idx = tid; idx < totalCells; idx += 256)
     a1.y += ((int(round(df.w)) & 1) != 0) ? 1.0 : 0.0;
     a1.z += isFace;
     a1.w += max(0.0, wd.x);
-    a2 += isValid;
+    a2 += vec4(isValid, 0.0, 0.0, isResSat);
 }
 
 td_csum0[tid] = a0;
@@ -7361,7 +7400,7 @@ if (tid == 0)
 {
     imageStore(counter_summary, ivec2(0, 0), td_csum0[0]);
     imageStore(counter_summary, ivec2(1, 0), td_csum1[0]);
-    imageStore(counter_summary, ivec2(2, 0), vec4(td_csum2[0], 0.0, 0.0, 0.0));
+    imageStore(counter_summary, ivec2(2, 0), td_csum2[0]);
 }
 )GLSL";
 

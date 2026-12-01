@@ -179,41 +179,54 @@ namespace TdV2
 		return p == Preset::RealTime ? "realtime" : "reference";
 	}
 
-	// Focus Rule bokeh policy (Owner Q4: M/H are ALWAYS off in defocused regions; L-band bokeh cleanup is study-selectable).
+	// Focus Rule bokeh policy (Owner Q4: H is ALWAYS off in defocused regions; L / L+M bokeh cleanup is selectable).
 	enum class BokehMode : uint8_t
 	{
 		Untouched = 0,        // Defocused regions untouched on all bands (L, M, H)
-		LowBandCellOnly = 1   // Matched-focus bokeh allows L-band quantization-cell repair only; M/H remain 0
+		LowBandCellOnly = 1,  // Matched-focus bokeh allows L-band quantization-cell repair only; M/H remain 0
+		LowMidCellOnly = 2    // Matched-focus bokeh allows L and M band repair; H remains 0 and Layer-4 add-back is skipped
 	};
 
 	inline const char* BokehModeToken(BokehMode b)
 	{
-		return b == BokehMode::LowBandCellOnly ? "l-band-cell-only" : "untouched";
+		switch (b)
+		{
+		case BokehMode::LowBandCellOnly: return "l-band-cell-only";
+		case BokehMode::LowMidCellOnly:  return "lm-band-cell-only";
+		case BokehMode::Untouched:
+		default:                         return "untouched";
+		}
 	}
 
-	// Named RealTime shortcut ledger entry (99 s2B: every difference between Reference and RealTime is named & audited).
+	// Named RealTime shortcut ledger entry (99 s2B: every difference between Reference, RealTime, and RealTime4k60 is named & audited 1:1).
 	struct ShortcutEntry
 	{
 		const char* id;
+		const char* configField;
 		const char* description;
 		bool activeInReference;
 		bool activeInRealTime;
+		bool activeInRealTime4k60;
 	};
 
 	inline const ShortcutEntry* ShortcutLedger(size_t& count)
 	{
 		static const ShortcutEntry kLedger[] = {
-			{ "SC-01", "H-band moment pooling radius: 3x3 cells (Reference) vs 1x1 cell (RealTime); L stays 5x5 and M stays 3x3 when band-dependent pooling is enabled", false, true },
-			{ "SC-02", "Long-reach I-anchor y_4: enabled when drift-audited (Reference) vs local peaks+carry only (RealTime)", false, true },
-			{ "SC-03", "Cell projection iterations: 2 POCS steps (Reference) vs 1 POCS step (RealTime)", false, true },
-			{ "SC-04", "Weight upsampling: optional clean-luma-guided edge-aware bilinear (enableEdgeAwareWeightUpsample) vs spatial bilinear with per-corner 3-sigma Huber taper (default)", false, true },
-			{ "SC-05", "GPU band split: full-res FP32 L/D3/M/H (Reference) vs half-res FP32 (L, D3) band split with full-res FP32 (M, H) (RealTime)", false, true },
-			{ "SC-06", "Optional 16-bit normalized integer RealTime bands (RG16 UNORM, BTB/WTW [-0.25, +1.25] affine map) for sourceBits <= 12 (never FP16; >12-bit & Reference stay FP32)", false, true },
-			{ "SC-07", "Optional half-res Chroma L band in RealTime (Chroma M and H remain 100% full coded resolution)", false, true },
-			{ "SC-08", "Optional 50% checkerboard pixel subsampling in cell-moment stats (p2a_cell_stats / c2a_cell_stats)", false, true },
-			{ "SC-09", "Optional bilinear reference warp in RealTime (vs 4x4 Catmull-Rom bicubic)", false, true },
-			{ "SC-10", "Optional adaptive K budget protection in RealTime (4K60 auto K=1, Role-Adaptive K=0/1/2, Coverage-Adaptive K=2->1 with hysteresis)", false, true },
-			{ "SC-11", "Optional L+M only mode (realTimeLmOnly: leaves H bit-exact untouched and bypasses Layer-4 TdGuardPort)", false, true }
+			{ "SC-01", "momentPoolRadiusCells", "H-band moment pooling radius: 3x3 cells (Reference) vs 1x1 cell (RealTime); L stays 5x5 and M stays 3x3 when band-dependent pooling is enabled", false, true, true },
+			{ "SC-02", "enableLongAnchor", "Long-reach I-anchor y_4: enabled when drift-audited (Reference) vs local peaks+carry only (RealTime)", false, true, true },
+			{ "SC-03", "cellProjIterations", "Cell projection iterations: 2 POCS steps (Reference) vs 1 POCS step (RealTime)", false, true, true },
+			{ "SC-04", "enableEdgeAwareWeightUpsample", "Opt-in clean-luma-guided edge-aware bilinear weight upsampling vs spatial bilinear with per-corner 3-sigma Huber taper (default)", false, false, false },
+			{ "SC-05", "enableHalfResLowBandSplit", "Band split (honoured by BOTH CPU and GPU): full-res FP32 L/D3/M/H (Reference) vs half-res FP32 (L, D3) via U2 HalfSigma with full-res FP32 (M, H) (RealTime)", false, true, true },
+			{ "SC-06", "enableNorm16RealTimeBands", "16-bit normalized integer RealTime bands (RG16 UNORM, BTB/WTW [-0.25, +1.25] affine map) for sourceBits <= 12 (never FP16; >12-bit & Reference stay FP32)", false, false, true },
+			{ "SC-07", "enableHalfResChromaL", "Half-res Chroma L band in RealTime4k60 (Chroma M and H remain 100% full coded resolution)", false, false, true },
+			{ "SC-08", "enableCheckerboardCellStats", "Opt-in 50% checkerboard pixel subsampling in cell-moment stats (off in all presets; measured slower on hardware)", false, false, false },
+			{ "SC-09", "enableBilinearHardwareWarp", "Bilinear reference warp in RealTime4k60 (vs 4x4 Catmull-Rom bicubic)", false, false, true },
+			{ "SC-10", "enableRoleAdaptiveK", "Role-Adaptive K budget protection in RealTime4k60 (K=0 clean peak, K=1 shallow dip, K=2 deep valley)", false, false, true },
+			{ "SC-11", "realTimeLmOnly", "Opt-in L+M only mode (leaves H bit-exact untouched and bypasses Layer-4 TdGuardPort)", false, false, false },
+			{ "SC-12", "enableLeanChromaLumaReuse", "Lean chroma-reuses-luma fast path in RealTime4k60 (reuses luma motionGate/cellWeights/cellDiagC directly)", false, false, true },
+			{ "SC-13", "enablePhaseATileEarlyOut", "Zero-loss Phase-A tile early-out in RealTime4k60 (skips bar/face/motion-rejected tiles and unused 4K clean/carry writes)", false, false, true },
+			{ "SC-14", "enableBandRingCache", "3-frame decoded-frame band ring cache in RealTime4k60 (identity-exact reuse with automatic warp->decompose fallback)", false, false, true },
+			{ "SC-15", "enableActiveCornerHuberRenorm", "Active-corner surviving Huber weight renormalization in RealTime4k60", false, false, true }
 		};
 		count = sizeof(kLedger) / sizeof(kLedger[0]);
 		return kLedger;
@@ -370,6 +383,10 @@ namespace TdV2
 		bool enableDpbNeighborhoodEnvelopeClamp = true;
 		int maxDpbBankAgeFrames = 4 * kContractBackRefs;
 
+		// SC-05 (PROD-9.3): Half-res (L, D3) band split honoured by BOTH CPU TdV2ReferenceEngine and GPU TdV2GpuEngine
+		// when preset == Preset::RealTime (default true in MakePreset(RealTime), false in MakePreset(Reference)).
+		bool enableHalfResLowBandSplit = false;
+
 		// Pass 4 — Blind-Gain Unlock & Perceptual Tailoring Controls (Owner-approved 2026-11-27):
 		//   - skipFineBandInBokeh (default true): forces W_H = 0 (and skips Layer-4 fine add-back) on optically
 		//     defocused/bokeh cells while allowing L and M to repair banding/blocking in smooth bokeh backgrounds.
@@ -392,10 +409,22 @@ namespace TdV2
 		bool ModifiesPixels() const { return mode == Mode::On; }
 	};
 
+	// Exact guard for SC-05 half-res (L, D3) band split shared 1:1 between CPU and GPU engines.
+	inline bool HalfResLowBandSplitActive(const Config& cfg)
+	{
+		return cfg.preset == Preset::RealTime && cfg.enableHalfResLowBandSplit;
+	}
+
+	// Exact guard for L+M bokeh fine-band skip rule (skipFineBandInBokeh or explicit LowMidCellOnly).
+	inline bool BokehFineRuleActive(const Config& cfg)
+	{
+		return cfg.skipFineBandInBokeh || cfg.bokehMode == BokehMode::LowMidCellOnly;
+	}
+
 	// Exact guard for SC-06 16-bit normalized integer RealTime bands (NEVER activates in Reference or sourceBits > 12).
 	inline bool ShouldUseNorm16Bands(const Config& cfg)
 	{
-		return cfg.preset == Preset::RealTime &&
+		return HalfResLowBandSplitActive(cfg) &&
 		       cfg.enableNorm16RealTimeBands &&
 		       cfg.sourceBits > 0 &&
 		       cfg.sourceBits <= kNorm16BandsMaxSourceBits;
@@ -533,15 +562,17 @@ namespace TdV2
 		cfg.preset = preset;
 		if (preset == Preset::Reference)
 		{
-			cfg.momentPoolRadiusCells = 1;  // 3x3 pooling (SC-01 off)
-			cfg.enableLongAnchor = true;    // SC-02 off (still gated by drift stand-in availability)
-			cfg.cellProjIterations = 2;     // SC-03 off
+			cfg.momentPoolRadiusCells = 1;      // 3x3 pooling (SC-01 off)
+			cfg.enableLongAnchor = true;        // SC-02 off (still gated by drift stand-in availability)
+			cfg.cellProjIterations = 2;         // SC-03 off
+			cfg.enableHalfResLowBandSplit = false; // SC-05 off (full-res L/D3)
 		}
 		else
 		{
-			cfg.momentPoolRadiusCells = 0;  // 1x1 pooling (SC-01 active)
-			cfg.enableLongAnchor = false;   // SC-02 active
-			cfg.cellProjIterations = 1;     // SC-03 active
+			cfg.momentPoolRadiusCells = 0;      // 1x1 pooling (SC-01 active)
+			cfg.enableLongAnchor = false;       // SC-02 active
+			cfg.cellProjIterations = 1;         // SC-03 active
+			cfg.enableHalfResLowBandSplit = true;  // SC-05 active (CPU+GPU half-res L/D3 parity)
 			cfg.enableCheckerboardCellStats = false;
 		}
 		return cfg;

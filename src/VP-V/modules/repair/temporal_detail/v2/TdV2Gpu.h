@@ -48,6 +48,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -61,6 +62,12 @@ namespace Gpu
 
 	// Maximum simultaneous references fused on GPU: prevPeak, nextPeak, recurrent carryClean.
 	constexpr int kMaxGpuRefs = 3;
+
+	// C21 (plan L25/111): td.maps cell-grid diagnostic map uses RGBA16F (50% less VRAM/bandwidth than RGBA32F).
+	// F3 residual energy is NaN-guarded and clamped to kTdMapsHalfMax (65504.0) so FP16 never overflows to +Inf.
+	// PRECISION-OK 119#TDMAPS: cell-grid diagnostic map (not a video pixel plane)
+	constexpr VpSkeleton::TexFormat kTdMapsTexFormat = VpSkeleton::TexFormat::RGBA16F;
+	constexpr float kTdMapsHalfMax = 65504.0f;
 
 	// ---- GPU Frame Process Result (extends FrameProcessResult with GPU dispatch/arena/error status) ----
 	struct GpuProcessResult
@@ -97,6 +104,9 @@ namespace Gpu
 		bool usedNorm16Bands = false;            // Pass 3A SC-06: true when RG16 normalized integer bands were used
 		uint64_t bandRingHits = 0;               // Pass 3A: 3-frame band ring cache hits this frame
 		uint64_t bandRingMisses = 0;             // Pass 3A: 3-frame band ring cache misses this frame
+		uint64_t bandRingServedRefs = 0;         // C22: refs served directly from pre-warp band ring (exact identity motion only)
+		uint64_t bandRingWarpFallbackRefs = 0;   // C22: refs routed through exact warp->decompose due to non-identity/invalid/prepacked motion
+		size_t tdMapsResidualSaturatedCells = 0; // C21: cells where F3 residual energy saturated FP16 kTdMapsHalfMax (65504.0)
 		size_t voterCarryVetoCells = 0;          // Pass 3C Layer 1: L-band 2-vs-1 voter vetoed cells
 		size_t dpbKalmanUpdatedCells = 0;        // Pass 3C: progressive Kalman updated bank cells
 		bool dpbHomographyUsed = false;          // Pass 3C: single-resample composed H_{key->t} active
@@ -252,7 +262,7 @@ namespace Gpu
 		pl_tex outputYTex = nullptr;             // w x h R32F (storable)
 		pl_tex outputCleanTex = nullptr;         // Optional: w x h R32F (storable)
 		pl_tex tdDeltaTex = nullptr;             // Optional: w x h RG32F (storable)
-		pl_tex tdMapsTex = nullptr;              // Optional: cw x 3*ch RGBA32F (storable)
+		pl_tex tdMapsTex = nullptr;              // Optional: cw x 3*ch kTdMapsTexFormat (RGBA16F, storable)
 		pl_tex diagFlagsTex = nullptr;           // Optional: cw x ch RGBA32F (storable)
 		pl_tex guardCellTex = nullptr;           // Optional: cw x ch RG32F (storable)
 		pl_tex warpDiagTex = nullptr;            // Optional: cw x ch RG32F (storable)
@@ -296,6 +306,9 @@ namespace Gpu
 		bool usedNorm16Bands = false;            // Pass 3A SC-06: true when RG16 normalized integer bands were used
 		uint64_t bandRingHits = 0;               // Pass 3A: 3-frame band ring cache hits this frame
 		uint64_t bandRingMisses = 0;             // Pass 3A: 3-frame band ring cache misses this frame
+		uint64_t bandRingServedRefs = 0;         // C22: refs served directly from pre-warp band ring (exact identity motion only)
+		uint64_t bandRingWarpFallbackRefs = 0;   // C22: refs routed through exact warp->decompose due to non-identity/invalid/prepacked motion
+		size_t tdMapsResidualSaturatedCells = 0; // C21: cells where F3 residual energy saturated FP16 kTdMapsHalfMax (65504.0)
 		size_t voterCarryVetoCells = 0;          // Pass 3C Layer 1: L-band 2-vs-1 voter vetoed cells
 		size_t dpbKalmanUpdatedCells = 0;        // Pass 3C: progressive Kalman updated bank cells
 		bool dpbHomographyUsed = false;          // Pass 3C: single-resample composed H_{key->t} active
@@ -429,6 +442,114 @@ namespace Gpu
 			tp.tex = tex;
 			tp.ptr = outData;
 			return pl_tex_download(gpu, &tp);
+		}
+
+		// Exact IEEE-754 binary16 -> binary32 conversion (zero external dependencies, exact subnormals/Inf/NaN).
+		inline float HalfBitsToFloat(uint16_t h)
+		{
+			const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+			const uint32_t exp = static_cast<uint32_t>(h >> 10) & 0x1Fu;
+			const uint32_t mant = static_cast<uint32_t>(h & 0x03FFu);
+			uint32_t bits = 0u;
+			if (exp == 0u)
+			{
+				if (mant == 0u)
+				{
+					bits = sign;
+				}
+				else
+				{
+					uint32_t m = mant;
+					uint32_t e = 113u; // 127 - 14
+					while ((m & 0x0400u) == 0u)
+					{
+						m <<= 1;
+						--e;
+					}
+					m &= 0x03FFu;
+					bits = sign | (e << 23) | (m << 13);
+				}
+			}
+			else if (exp == 0x1Fu)
+			{
+				bits = sign | 0x7F800000u | (mant << 13);
+			}
+			else
+			{
+				bits = sign | ((exp + 112u) << 23) | (mant << 13);
+			}
+			float f = 0.0f;
+			std::memcpy(&f, &bits, sizeof(f));
+			return f;
+		}
+
+		// C21: Validate that a td.maps texture uses the canonical 4-component 16-bit float contract (kTdMapsTexFormat).
+		inline bool IsTdMapsFormat(pl_tex tex)
+		{
+			if (tex == nullptr || tex->params.format == nullptr)
+				return false;
+			const pl_fmt fmt = tex->params.format;
+			return fmt->type == PL_FMT_FLOAT &&
+			       fmt->num_components == 4 &&
+			       fmt->component_depth[0] == 16 &&
+			       fmt->component_depth[1] == 16 &&
+			       fmt->component_depth[2] == 16 &&
+			       fmt->component_depth[3] == 16;
+		}
+
+		// C21: Download td.maps into host FP32 buffer, unpacking IEEE-754 binary16 texels losslessly to FP32.
+		inline bool DownloadTdMapsFloats(pl_gpu gpu, pl_tex tex, float* outData)
+		{
+			if (!gpu || !tex || !outData || tex->params.format == nullptr)
+				return false;
+			if (IsTdMapsFormat(tex))
+			{
+				const size_t count = static_cast<size_t>(tex->params.w) * static_cast<size_t>(tex->params.h) * 4u;
+				std::vector<uint16_t> hb(count, 0u);
+				pl_tex_transfer_params tp{};
+				tp.tex = tex;
+				tp.ptr = hb.data();
+				if (!pl_tex_download(gpu, &tp))
+					return false;
+				for (size_t i = 0; i < count; ++i)
+					outData[i] = HalfBitsToFloat(hb[i]);
+				return true;
+			}
+			const pl_fmt fmt = tex->params.format;
+			if (fmt->type == PL_FMT_FLOAT && fmt->num_components == 4 && fmt->component_depth[0] == 32)
+				return DownloadFloats(gpu, tex, outData);
+			return false;
+		}
+
+		// C20: Unified VRAM shed ladder for the single kUserTemporalDetail governor user:
+		// sheds late carry FIRST (before chroma, before luma), then chroma, then off.
+		inline void AppendTdVramShedLevels(
+			VpSkeleton::VramUser& u, uint64_t lumaBytes, uint64_t chromaBytes, uint64_t lateCarryBytes)
+		{
+			const uint64_t fullBytes = lumaBytes + chromaBytes + lateCarryBytes;
+			u.levels.push_back(fullBytes);
+			u.levelText.push_back(nullptr);
+			if (lateCarryBytes > 0)
+			{
+				u.levels.push_back(lumaBytes + chromaBytes);
+				u.levelText.push_back("no late carry (GPU memory shed)");
+			}
+			if (chromaBytes > 0 && lumaBytes > 0)
+			{
+				u.levels.push_back(lumaBytes);
+				u.levelText.push_back("luma only (GPU chroma shed)");
+			}
+			if (!u.levels.empty() && u.levels.back() > 0)
+			{
+				u.levels.push_back(0);
+				u.levelText.push_back("off (GPU memory shed)");
+			}
+		}
+
+		// SC-05: Select compact half-res band storage ONLY when HalfResLowBandSplitActive(cfg) is true.
+		inline Preset BandStoragePreset(const Config& cfg)
+		{
+			return HalfResLowBandSplitActive(cfg) ? Preset::RealTime : Preset::Reference;
 		}
 
 		inline bool UploadPlaneR32F(pl_gpu gpu, pl_tex tex, const TdV2Plane& plane)
@@ -823,7 +944,7 @@ namespace Gpu
 		static std::vector<VpSkeleton::ArenaRequest> ArenaRequestsForConfig(
 			pl_gpu gpu, int w, int h, const Config& cfg)
 		{
-			return ArenaRequests(gpu, w, h, cfg.cellPx, cfg.preset, ShouldUseNorm16Bands(cfg));
+			return ArenaRequests(gpu, w, h, cfg.cellPx, Detail::BandStoragePreset(cfg), ShouldUseNorm16Bands(cfg));
 		}
 
 		// Exact scratch-arena VRAM bytes derived directly from Detail::BuildArenaRequests (single source of truth — zero drift!).
@@ -839,7 +960,7 @@ namespace Gpu
 
 		static uint64_t EstimatedScratchVramBytesForConfig(int w, int h, const Config& cfg)
 		{
-			return EstimatedScratchVramBytes(w, h, cfg.cellPx, cfg.preset, ShouldUseNorm16Bands(cfg));
+			return EstimatedScratchVramBytes(w, h, cfg.cellPx, Detail::BandStoragePreset(cfg), ShouldUseNorm16Bands(cfg));
 		}
 
 		// Exact worst-case persistent VRAM bytes for all 6 cached chroma textures allocated by ApplyChromaDeltaGpu
@@ -920,6 +1041,7 @@ namespace Gpu
 			const uint64_t bRG16 = VpSkeleton::BytesPerTexel(VpSkeleton::TexFormat::RG16);
 			const uint64_t bRG32 = VpSkeleton::BytesPerTexel(VpSkeleton::TexFormat::RG32F);
 			const uint64_t bRGBA32 = VpSkeleton::BytesPerTexel(VpSkeleton::TexFormat::RGBA32F);
+			const uint64_t bTdMaps = VpSkeleton::BytesPerTexel(kTdMapsTexFormat);
 
 			const bool compact = (preset == Preset::RealTime);
 			uint64_t total = 0;
@@ -927,7 +1049,7 @@ namespace Gpu
 			total += 1u * px * bR32;
 			// Core persistent cell-grid IO/output textures + compact EB prior (3x2) & live counter summary (2x1) (UPG-MED-3):
 			total += (3u * cells) * (2u * bRGBA32); // inMotionVecTex_, inMotionMetaTex_
-			total += (3u * cells) * bRGBA32;        // outTdMapsTex_
+			total += (3u * cells) * bTdMaps;        // outTdMapsTex_ (C21: kTdMapsTexFormat RGBA16F)
 			total += 2u * cells * bRGBA32;          // outDiagFlagsTex_, inCellPriorTex_
 			total += 2u * cells * bRG32;            // outGuardCellTex_, outWarpDiagTex_
 			total += 1u * cells * bR32;             // inFaceMaskTex_
@@ -971,7 +1093,7 @@ namespace Gpu
 			return total;
 		}
 
-		// Format-aware VRAM governor user declaration budgeting the active chroma delivery/coded format + optional DPB/ring/pool features honestly (HIGH-4).
+		// Format-aware VRAM governor user declaration budgeting the active chroma delivery/coded format + optional DPB/ring/pool features honestly (HIGH-4 + C20).
 		static VpSkeleton::VramUser MakeVramUserFor(
 			int lumaW, int lumaH, DeliveredChromaFormat deliv, ChromaSubsampling coded,
 			int cellPx = kCanonicalBlockPx, Preset preset = Preset::Reference,
@@ -981,7 +1103,8 @@ namespace Gpu
 			bool includeLumaWeightsExport = false,
 			bool includeRegionStagingInputs = false,
 			bool includeBandRing = false,
-			bool useNorm16Bands = false)
+			bool useNorm16Bands = false,
+			uint64_t lateCarryBytes = 0)
 		{
 			VpSkeleton::VramUser u;
 			u.id = VpSkeleton::kUserTemporalDetail;
@@ -994,46 +1117,27 @@ namespace Gpu
 				includeTwoFrameStatsPool, includeAnchoredCarry, includeLumaWeightsExport,
 				includeRegionStagingInputs, includeBandRing, useNorm16Bands);
 			const uint64_t chromaBytes = EstimatedChromaVramBytesFor(lumaW, lumaH, deliv, coded);
-			if (chromaBytes > 0)
-			{
-				u.levels.push_back(lumaBytes + chromaBytes);
-				u.levelText.push_back(nullptr);
-				if (lumaBytes > 0)
-				{
-					u.levels.push_back(lumaBytes);
-					u.levelText.push_back("luma only (GPU chroma shed)");
-				}
-				u.levels.push_back(0);
-				u.levelText.push_back("off (GPU memory shed)");
-			}
-			else
-			{
-				u.levels.push_back(lumaBytes);
-				u.levelText.push_back(nullptr);
-				if (lumaBytes > 0)
-				{
-					u.levels.push_back(0);
-					u.levelText.push_back("off (GPU memory shed)");
-				}
-			}
+			Detail::AppendTdVramShedLevels(u, lumaBytes, chromaBytes, lateCarryBytes);
 			return u;
 		}
 
-		// Config-aware VRAM governor helper forwarding ALL active persistent features (DPB, band ring, luma export, stats pool, region staging, norm16).
+		// Config-aware VRAM governor helper forwarding ALL active persistent features (DPB, band ring, luma export, stats pool, region staging, norm16, late carry).
 		static VpSkeleton::VramUser MakeVramUserForConfig(
 			int lumaW, int lumaH, DeliveredChromaFormat deliv, ChromaSubsampling coded,
 			const Config& cfg,
-			bool includeRealTimeInternalOutputs = false, bool includeCpuStagingInputs = false)
+			bool includeRealTimeInternalOutputs = false, bool includeCpuStagingInputs = false,
+			uint64_t lateCarryBytes = 0)
 		{
 			return MakeVramUserFor(
-				lumaW, lumaH, deliv, coded, cfg.cellPx, cfg.preset,
+				lumaW, lumaH, deliv, coded, cfg.cellPx, Detail::BandStoragePreset(cfg),
 				includeRealTimeInternalOutputs, includeCpuStagingInputs,
 				cfg.enableTwoFrameSameRoleStatsPool,
 				cfg.enableAnchoredCarry,
 				cfg.chromaReuseLumaWeights,
 				cfg.enableRegionTailoring || cfg.enableRegionDeband,
 				cfg.enableBandRingCache,
-				ShouldUseNorm16Bands(cfg));
+				ShouldUseNorm16Bands(cfg),
+				lateCarryBytes);
 		}
 
 		// Exact total VRAM working-set estimate in bytes at w x h (persistent TD textures + arena scratch textures).
@@ -1057,8 +1161,8 @@ namespace Gpu
 
 		// VRAM governor user declaration under VpSkeleton::kUserTemporalDetail (sheddable Tier T1).
 		// Budgets ONLY persistent TD-owned VRAM so scratch-arena textures are NOT double-counted against kUserScratchArenaExtra!
-		// Callers using ApplyChromaDeltaGpu pass includeChroma = true (adds stepped levels [luma+chroma, luma-only, 0]
-		// so the governor can shed GPU chroma before luma), and callers invoking ProcessFrameGpu without external
+		// Callers using ApplyChromaDeltaGpu pass includeChroma = true (adds stepped levels [luma+chroma+lateCarry, luma+chroma, luma-only, 0]
+		// so the governor sheds late carry first, then GPU chroma, then luma), and callers invoking ProcessFrameGpu without external
 		// output textures pass includeRealTimeInternalOutputs = true so fallback engine-owned outputs are budgeted honestly.
 		static VpSkeleton::VramUser MakeVramUser(
 			int w, int h, int cellPx = kCanonicalBlockPx, Preset preset = Preset::Reference,
@@ -1069,7 +1173,8 @@ namespace Gpu
 			bool includeLumaWeightsExport = false,
 			bool includeRegionStagingInputs = false,
 			bool includeBandRing = false,
-			bool useNorm16Bands = false)
+			bool useNorm16Bands = false,
+			uint64_t lateCarryBytes = 0)
 		{
 			VpSkeleton::VramUser u;
 			u.id = VpSkeleton::kUserTemporalDetail;
@@ -1082,28 +1187,7 @@ namespace Gpu
 				includeTwoFrameStatsPool, includeAnchoredCarry, includeLumaWeightsExport,
 				includeRegionStagingInputs, includeBandRing, useNorm16Bands);
 			const uint64_t chromaBytes = includeChroma ? EstimatedChromaVramBytes(w, h) : 0;
-			if (includeChroma && chromaBytes > 0)
-			{
-				u.levels.push_back(lumaBytes + chromaBytes);
-				u.levelText.push_back(nullptr);
-				if (lumaBytes > 0)
-				{
-					u.levels.push_back(lumaBytes);
-					u.levelText.push_back("luma only (GPU chroma shed)");
-				}
-				u.levels.push_back(0);
-				u.levelText.push_back("off (GPU memory shed)");
-			}
-			else
-			{
-				u.levels.push_back(lumaBytes);
-				u.levelText.push_back(nullptr);
-				if (lumaBytes > 0)
-				{
-					u.levels.push_back(0);
-					u.levelText.push_back("off (GPU memory shed)");
-				}
-			}
+			Detail::AppendTdVramShedLevels(u, lumaBytes, chromaBytes, lateCarryBytes);
 			return u;
 		}
 
@@ -1210,6 +1294,9 @@ namespace Gpu
 			out.singleRefA2Cells = 0;
 			out.motionStandInRefs = 0;
 			out.borderBilinearPixels = 0;
+			out.bandRingServedRefs = 0;
+			out.bandRingWarpFallbackRefs = 0;
+			out.tdMapsResidualSaturatedCells = 0;
 			out.carryUsed = false;
 			out.carryReset = false;
 			out.scratchShort = false;
@@ -1361,6 +1448,7 @@ namespace Gpu
 				                    mp.format->type == PL_FMT_FLOAT && mp.format->num_components >= 1);
 				const int wHalfCheck = (w + 1) / 2;
 				const int hHalfCheck = (h + 1) / 2;
+				const bool halfSplitActive = HalfResLowBandSplitActive(cfg_);
 				const bool dimFull = (mp.w == w && mp.h == h);
 				const bool dimHalf = (cfg_.preset == Preset::RealTime && mp.w == wHalfCheck && mp.h == hHalfCheck);
 				if (!fmtOk || !(dimFull || dimHalf))
@@ -1370,13 +1458,20 @@ namespace Gpu
 						standIns->Engage(StandInKind::BandMemoW2, "TdV2GpuEngine::ProcessFrameGpu curLowBandTex invalid dimensions or format");
 					return failVisible("TdV2GpuEngine::ProcessFrameGpu curLowBandTex invalid dimensions or format (expected sampleable float w x h, or wHalf x hHalf in RealTime)", StandInKind::GpuDispatchFailed);
 				}
-				if (cfg_.preset == Preset::RealTime && !dimHalf)
+				if (halfSplitActive && !dimHalf)
 				{
 					// TD-AUDIT-M1: RealTime compact half-res bands require wHalf x hHalf curLowBandTex (HalfSigma(2.5));
 					// bypass mismatched full-res w x h memo cleanly to native half-res runBandDecomp with visible BandMemoW2!
 					effCurLowBandTex = nullptr;
 					if (standIns != nullptr)
 						standIns->Engage(StandInKind::BandMemoW2, "TdV2GpuEngine::ProcessFrameGpu full-res curLowBandTex bypassed in RealTime (requires wHalf x hHalf)");
+				}
+				else if (!halfSplitActive && !dimFull)
+				{
+					// SC-05 disabled: full-res band split cannot directly consume half-res memo; bypass cleanly with visible BandMemoW2!
+					effCurLowBandTex = nullptr;
+					if (standIns != nullptr)
+						standIns->Engage(StandInKind::BandMemoW2, "TdV2GpuEngine::ProcessFrameGpu half-res curLowBandTex bypassed when HalfResLowBandSplit is disabled");
 				}
 			}
 			if ((in.motionVecTex != nullptr) != (in.motionMetaTex != nullptr))
@@ -1405,6 +1500,11 @@ namespace Gpu
 			{
 				return failVisible("TdV2GpuEngine::ProcessFrameGpu output texture dimension mismatch", StandInKind::GpuDispatchFailed);
 			}
+			// C21: Reject mismatched caller tdMapsTex format visibly (strict kTdMapsTexFormat / RGBA16F contract).
+			if (out.tdMapsTex != nullptr && !Detail::IsTdMapsFormat(out.tdMapsTex))
+			{
+				return failVisible("TdV2GpuEngine::ProcessFrameGpu out.tdMapsTex format mismatch (expected kTdMapsTexFormat)", StandInKind::GpuDispatchFailed);
+			}
 
 			bool fadeNonFinite = false;
 			const double effFadeKeep = ResolveFadeKeep(in.fadeKeep, fadeNonFinite);
@@ -1423,6 +1523,7 @@ namespace Gpu
 			{
 				const pl_fmt fmtRG32Z = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG32F);
 				const pl_fmt fmtRGBA32Z = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RGBA32F);
+				const pl_fmt fmtTdMapsZ = VpSkeleton::PlTexBackend::FindFormat(gpu, kTdMapsTexFormat);
 				int nDisp = 0;
 				const bool copyClean = (out.outputCleanTex != nullptr);
 				const bool copyOutY = cfg_.ModifiesPixels() && (out.outputYTex != nullptr);
@@ -1455,13 +1556,13 @@ namespace Gpu
 				const bool zeroDiag = (out.diagFlagsTex != nullptr);
 				const bool zeroGuard = (out.guardCellTex != nullptr);
 				const bool zeroWarp = (out.warpDiagTex != nullptr);
-				if ((zeroMaps || zeroDiag || zeroGuard || zeroWarp) && fmtRG32Z && fmtRGBA32Z)
+				if ((zeroMaps || zeroDiag || zeroGuard || zeroWarp) && fmtRG32Z && fmtRGBA32Z && fmtTdMapsZ)
 				{
 					pl_tex dMaps = zeroMaps ? out.tdMapsTex : outTdMapsTex_;
 					pl_tex dDiag = zeroDiag ? out.diagFlagsTex : outDiagFlagsTex_;
 					pl_tex dGuard = zeroGuard ? out.guardCellTex : outGuardCellTex_;
 					pl_tex dWarp = zeroWarp ? out.warpDiagTex : outWarpDiagTex_;
-					if (!dMaps && !Detail::EnsureTex(gpu, outTdMapsTex_, out.cellsW, 3 * out.cellsH, fmtRGBA32Z, true, true, false, true))
+					if (!dMaps && !Detail::EnsureTex(gpu, outTdMapsTex_, out.cellsW, 3 * out.cellsH, fmtTdMapsZ, true, true, false, true))
 						return failVisible("TdV2GpuEngine resync/flash tdMaps alloc failed", StandInKind::GpuDispatchFailed);
 					if (!dMaps) dMaps = outTdMapsTex_;
 					if (!dDiag && !Detail::EnsureTex(gpu, outDiagFlagsTex_, out.cellsW, out.cellsH, fmtRGBA32Z, true, true, false, true))
@@ -1520,7 +1621,12 @@ namespace Gpu
 				if (standIns != nullptr)
 					standIns->Engage(StandInKind::FlashFrameAbstained, "TdV2GpuEngine::ProcessFrameGpu P4 flash abstained (K=0, bank preserved)");
 				if (hasAnchor_ && !in.isPulldownRepeat)
+				{
 					++anchorAgeFrames_;
+					// PROD-9.5: Flash abstains without advancing stepCameraHomography; break the composed anchor homography
+					// chain so post-flash frames never reuse stale pre-flash H_{cur->anchor}!
+					BreakAnchorHomographyOnFlash(anchorHomography_);
+				}
 				hasLastSeq_ = true;
 				lastSeq_ = in.seq;
 				return runZeroCarryPassthrough("td_v2_p0_flash_pass");
@@ -1548,11 +1654,12 @@ namespace Gpu
 			const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R32F);
 			const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG32F);
 			const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RGBA32F);
-			if (!fmtR32 || !fmtRG32 || !fmtRGBA32)
+			const pl_fmt fmtTdMaps = VpSkeleton::PlTexBackend::FindFormat(gpu, kTdMapsTexFormat);
+			if (!fmtR32 || !fmtRG32 || !fmtRGBA32 || !fmtTdMaps)
 			{
 				ResetCarry(gpu);
 				out.carryReset = true;
-				return failVisible("TdV2GpuEngine::ProcessFrameGpu FP32 formats unsupported", StandInKind::GpuDispatchFailed);
+				return failVisible("TdV2GpuEngine::ProcessFrameGpu required texture formats unsupported", StandInKind::GpuDispatchFailed);
 			}
 
 			const bool hasPrepackedMotion = (in.motionVecTex != nullptr && in.motionMetaTex != nullptr);
@@ -1647,20 +1754,17 @@ namespace Gpu
 				anchorHomography_ = Homography3x3{};
 			}
 
-			// Pass 3C: Compose single-resample camera homography H_{cur->key} on unique non-repeat frames.
+			// Pass 3C / PROD-9.5: Compose single-resample camera homography H_{cur->key} on unique non-repeat frames;
+			// any missing/invalid/singular step invalidates the chain cleanly until re-anchor.
 			const ActiveRect effActCovGpu = in.activeRect.Empty() ? ActiveRect::Full(w, h) : in.activeRect.ClampedTo(w, h);
 			if (cfg_.enableDpbDetailBankV2 && cfg_.enableDpbHomographyTracking &&
-			    hasAnchor_ && !in.isPulldownRepeat && in.stepCameraHomography.valid)
+			    hasAnchor_ && !in.isPulldownRepeat)
 			{
-				if (!anchorHomography_.valid)
-					anchorHomography_ = in.stepCameraHomography;
-				else
-					anchorHomography_ = Homography3x3::Compose(anchorHomography_, in.stepCameraHomography);
-				if (!anchorHomography_.valid || anchorHomography_.HasDegenerateProjection(effActCovGpu.x0, effActCovGpu.y0, effActCovGpu.x1, effActCovGpu.y1))
+				if (!AdvanceAnchorHomography(anchorHomography_, in.stepCameraHomography, anchorAgeFrames_,
+				                             effActCovGpu.x0, effActCovGpu.y0, effActCovGpu.x1, effActCovGpu.y1) &&
+				    standIns != nullptr)
 				{
-					anchorHomography_ = Homography3x3{};
-					if (standIns != nullptr)
-						standIns->Engage(StandInKind::NonFiniteClosure, "TdV2GpuEngine composed anchorHomography degenerate/non-finite");
+					standIns->Engage(StandInKind::NonFiniteClosure, "TdV2GpuEngine composed anchorHomography degenerate/non-finite");
 				}
 			}
 
@@ -1774,6 +1878,8 @@ namespace Gpu
 						out.carryUsed = true;
 						if (ancCamH.valid)
 							out.dpbHomographyUsed = true;
+						else if (cfg_.enableDpbDetailBankV2 && cfg_.enableDpbHomographyTracking && standIns != nullptr)
+							standIns->Engage(StandInKind::AnchorHomographyChainAbsent, "TdV2GpuEngine anchored carry active without valid composed anchorHomography");
 					}
 				}
 				else if (cfg_.enableCarryForward && hasCarry_ && carryW_ == w && carryH_ == h)
@@ -1851,7 +1957,7 @@ namespace Gpu
 					pl_tex dstDiag = zeroDiag ? out.diagFlagsTex : outDiagFlagsTex_;
 					pl_tex dstGuard = zeroGuard ? out.guardCellTex : outGuardCellTex_;
 					pl_tex dstWarp = zeroWarpDiag ? out.warpDiagTex : outWarpDiagTex_;
-					if (!dstMaps && !Detail::EnsureTex(gpu, outTdMapsTex_, out.cellsW, 3 * out.cellsH, fmtRGBA32, true, true, false, true))
+					if (!dstMaps && !Detail::EnsureTex(gpu, outTdMapsTex_, out.cellsW, 3 * out.cellsH, fmtTdMaps, true, true, false, true))
 						return failVisible("TdV2GpuEngine::ProcessFrameGpu seed tdMaps target alloc failed", StandInKind::GpuDispatchFailed);
 					if (!dstMaps) dstMaps = outTdMapsTex_;
 					if (!dstDiag && !Detail::EnsureTex(gpu, outDiagFlagsTex_, out.cellsW, out.cellsH, fmtRGBA32, true, true, false, true))
@@ -1925,7 +2031,7 @@ namespace Gpu
 							anchorW_ = w;
 							anchorH_ = h;
 							anchorAgeFrames_ = 1;
-							anchorHomography_ = Homography3x3::Identity(true);
+							anchorHomography_ = AnchorHomographyAtReanchor(in.stepCameraHomography);
 							ancBarSlot_ = 0;
 							anchorPrecSlot_ = 0;
 							anchorSourceTex_ = curCleanTex;
@@ -2039,6 +2145,7 @@ namespace Gpu
 			p.frameRole = in.frameRole;
 			p.isConfirmedPeak = in.isConfirmedPeak;
 			p.isPulldownRepeat = in.isPulldownRepeat;
+			p.stepCameraHomography = in.stepCameraHomography;
 			p.anchoredCarryRefIdx = anchoredCarryRefIdx;
 			p.hasAnchorComposedMotion = in.hasAnchorComposedMotion;
 			p.anchorComposedMotion = in.hasAnchorComposedMotion ? &in.anchorComposedMotion : nullptr;
@@ -2080,6 +2187,9 @@ namespace Gpu
 			out.usedNorm16Bands = oc.usedNorm16Bands;
 			out.bandRingHits = oc.bandRingHits;
 			out.bandRingMisses = oc.bandRingMisses;
+			out.bandRingServedRefs = oc.bandRingServedRefs;
+			out.bandRingWarpFallbackRefs = oc.bandRingWarpFallbackRefs;
+			out.tdMapsResidualSaturatedCells = oc.tdMapsResidualSaturatedCells;
 			out.voterCarryVetoCells = oc.voterCarryVetoCells;
 			out.dpbKalmanUpdatedCells = oc.dpbKalmanUpdatedCells;
 			out.fadeFrozenBank = out.fadeFrozenBank || oc.fadeFrozenBank;
@@ -2209,7 +2319,10 @@ namespace Gpu
 				if (standIns != nullptr)
 					standIns->Engage(StandInKind::FlashFrameAbstained, "TdV2GpuEngine P4 flash abstained (K=0, bank preserved)");
 				if (hasAnchor_ && !in.isPulldownRepeat)
+				{
 					++anchorAgeFrames_;
+					BreakAnchorHomographyOnFlash(anchorHomography_);
+				}
 				hasLastSeq_ = true;
 				lastSeq_ = in.seq;
 				res.succeeded = true;
@@ -2283,12 +2396,13 @@ namespace Gpu
 			const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R32F);
 			const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG32F);
 			const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RGBA32F);
-			if (!fmtR32 || !fmtRG32 || !fmtRGBA32)
+			const pl_fmt fmtTdMaps = VpSkeleton::PlTexBackend::FindFormat(gpu, kTdMapsTexFormat);
+			if (!fmtR32 || !fmtRG32 || !fmtRGBA32 || !fmtTdMaps)
 			{
 				const bool hadCarry = hasCarry_;
 				ResetCarry(gpu);
 				res.carryReset = res.carryReset || hadCarry;
-				return failVisible("TdV2GpuEngine required FP32 texture formats unsupported on pl_gpu", StandInKind::GpuDispatchFailed);
+				return failVisible("TdV2GpuEngine required texture formats unsupported on pl_gpu", StandInKind::GpuDispatchFailed);
 			}
 
 			// Assemble active references BEFORE acquiring ScratchArena or full IO textures so seed/cut frames
@@ -2380,19 +2494,16 @@ namespace Gpu
 				anchorHomography_ = Homography3x3{};
 			}
 
-			// Pass 3C: Compose single-resample camera homography H_{cur->key} on unique non-repeat frames.
+			// Pass 3C / PROD-9.5: Compose single-resample camera homography H_{cur->key} on unique non-repeat frames;
+			// any missing/invalid/singular step invalidates the chain cleanly until re-anchor.
 			if (cfg_.enableDpbDetailBankV2 && cfg_.enableDpbHomographyTracking &&
-			    hasAnchor_ && !in.isPulldownRepeat && in.stepCameraHomography.valid)
+			    hasAnchor_ && !in.isPulldownRepeat)
 			{
-				if (!anchorHomography_.valid)
-					anchorHomography_ = in.stepCameraHomography;
-				else
-					anchorHomography_ = Homography3x3::Compose(anchorHomography_, in.stepCameraHomography);
-				if (!anchorHomography_.valid || anchorHomography_.HasDegenerateProjection(active.x0, active.y0, active.x1, active.y1))
+				if (!AdvanceAnchorHomography(anchorHomography_, in.stepCameraHomography, anchorAgeFrames_,
+				                             active.x0, active.y0, active.x1, active.y1) &&
+				    standIns != nullptr)
 				{
-					anchorHomography_ = Homography3x3{};
-					if (standIns != nullptr)
-						standIns->Engage(StandInKind::NonFiniteClosure, "TdV2GpuEngine composed anchorHomography degenerate/non-finite");
+					standIns->Engage(StandInKind::NonFiniteClosure, "TdV2GpuEngine composed anchorHomography degenerate/non-finite");
 				}
 			}
 
@@ -2492,6 +2603,8 @@ namespace Gpu
 						res.carryUsed = true;
 						if (ancCamH.valid)
 							res.dpbHomographyUsed = true;
+						else if (cfg_.enableDpbDetailBankV2 && cfg_.enableDpbHomographyTracking && standIns != nullptr)
+							standIns->Engage(StandInKind::AnchorHomographyChainAbsent, "TdV2GpuEngine anchored carry active without valid composed anchorHomography");
 					}
 				}
 				else if (cfg_.enableCarryForward && hasCarry_ && carryW_ == w && carryH_ == h)
@@ -2548,7 +2661,7 @@ namespace Gpu
 						anchorW_ = w;
 						anchorH_ = h;
 						anchorAgeFrames_ = 1;
-						anchorHomography_ = Homography3x3::Identity(true);
+						anchorHomography_ = AnchorHomographyAtReanchor(in.stepCameraHomography);
 						anchorSourceTex_ = nullptr;
 						ancBarSlot_ = 0;
 						anchorPrecSlot_ = 0;
@@ -2623,7 +2736,7 @@ namespace Gpu
 						anchorW_ = w;
 						anchorH_ = h;
 						anchorAgeFrames_ = 1;
-						anchorHomography_ = Homography3x3::Identity(true);
+						anchorHomography_ = AnchorHomographyAtReanchor(in.stepCameraHomography);
 						anchorSourceTex_ = nullptr;
 						ancBarSlot_ = 0;
 						anchorPrecSlot_ = 0;
@@ -2708,7 +2821,7 @@ namespace Gpu
 			if (!Detail::EnsureTex(gpu, outYTex_, w, h, fmtR32, true, true, false, true) ||
 			    !Detail::EnsureTex(gpu, outCleanTex_, w, h, fmtR32, true, true, false, true) ||
 			    !Detail::EnsureTex(gpu, outDeltaTex_, w, h, fmtRG32, true, true, false, true) ||
-			    !Detail::EnsureTex(gpu, outTdMapsTex_, res.cellsW, 3 * res.cellsH, fmtRGBA32, true, true, false, true) ||
+			    !Detail::EnsureTex(gpu, outTdMapsTex_, res.cellsW, 3 * res.cellsH, fmtTdMaps, true, true, false, true) ||
 			    !Detail::EnsureTex(gpu, outDiagFlagsTex_, res.cellsW, res.cellsH, fmtRGBA32, true, true, false, true) ||
 			    !Detail::EnsureTex(gpu, outGuardCellTex_, res.cellsW, res.cellsH, fmtRG32, true, true, false, true) ||
 			    !Detail::EnsureTex(gpu, outWarpDiagTex_, res.cellsW, res.cellsH, fmtRG32, true, true, false, true))
@@ -2750,6 +2863,7 @@ namespace Gpu
 			p.frameRole = in.frameRole;
 			p.isConfirmedPeak = in.isConfirmedPeak;
 			p.isPulldownRepeat = in.isPulldownRepeat;
+			p.stepCameraHomography = in.stepCameraHomography;
 			p.anchoredCarryRefIdx = anchoredCarryRefIdx;
 			p.hasAnchorComposedMotion = in.hasAnchorComposedMotion;
 			p.anchorComposedMotion = in.hasAnchorComposedMotion ? &in.anchorComposedMotion : nullptr;
@@ -2785,6 +2899,9 @@ namespace Gpu
 			res.usedNorm16Bands = oc.usedNorm16Bands;
 			res.bandRingHits = oc.bandRingHits;
 			res.bandRingMisses = oc.bandRingMisses;
+			res.bandRingServedRefs = oc.bandRingServedRefs;
+			res.bandRingWarpFallbackRefs = oc.bandRingWarpFallbackRefs;
+			res.tdMapsResidualSaturatedCells = oc.tdMapsResidualSaturatedCells;
 			res.voterCarryVetoCells = oc.voterCarryVetoCells;
 			res.dpbKalmanUpdatedCells = oc.dpbKalmanUpdatedCells;
 			res.fadeFrozenBank = res.fadeFrozenBank || oc.fadeFrozenBank;
@@ -3238,6 +3355,7 @@ namespace Gpu
 			QualityPattern::FrameRole frameRole = QualityPattern::FrameRole::Unknown;
 			bool isConfirmedPeak = false;
 			bool isPulldownRepeat = false;
+			Homography3x3 stepCameraHomography;
 			int anchoredCarryRefIdx = -1;
 			bool hasAnchorComposedMotion = false;
 			const CellMotionField* anchorComposedMotion = nullptr;
@@ -3274,6 +3392,9 @@ namespace Gpu
 			bool usedNorm16Bands = false;
 			uint64_t bandRingHits = 0;
 			uint64_t bandRingMisses = 0;
+			uint64_t bandRingServedRefs = 0;
+			uint64_t bandRingWarpFallbackRefs = 0;
+			size_t tdMapsResidualSaturatedCells = 0;
 			size_t voterCarryVetoCells = 0;
 			size_t dpbKalmanUpdatedCells = 0;
 			bool fadeFrozenBank = false;
@@ -3347,7 +3468,7 @@ namespace Gpu
 			const int hHalf = (h + 1) / 2;
 			const size_t numCells = static_cast<size_t>(cw) * static_cast<size_t>(ch);
 			const int K = static_cast<int>(refSpecs.size());
-			const bool compactBands = (cfg_.preset == Preset::RealTime);
+			const bool compactBands = HalfResLowBandSplitActive(cfg_);
 
 			auto resetCarryIfActive = [&]()
 			{
@@ -3370,10 +3491,11 @@ namespace Gpu
 			const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R32F);
 			const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG32F);
 			const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RGBA32F);
-			if (!fmtR16 || !fmtR32 || !fmtRG32 || !fmtRGBA32)
+			const pl_fmt fmtTdMaps = VpSkeleton::PlTexBackend::FindFormat(gpu, kTdMapsTexFormat);
+			if (!fmtR16 || !fmtR32 || !fmtRG32 || !fmtRGBA32 || !fmtTdMaps)
 			{
 				resetCarryIfActive();
-				return failCore("TdV2GpuEngine required FP32/R16 texture formats unsupported on pl_gpu", StandInKind::GpuDispatchFailed);
+				return failCore("TdV2GpuEngine required FP32/R16/tdMaps texture formats unsupported on pl_gpu", StandInKind::GpuDispatchFailed);
 			}
 			const bool useNorm16Bands = compactBands && ShouldUseNorm16Bands(cfg_) && (fmtRG16 != nullptr);
 			const pl_fmt fmtBandRG = useNorm16Bands ? fmtRG16 : fmtRG32;
@@ -3506,7 +3628,7 @@ namespace Gpu
 			pl_tex dstTdMaps = p.outTdMapsTex;
 			if (!dstTdMaps)
 			{
-				if (!Detail::EnsureTex(gpu, outTdMapsTex_, cw, 3 * ch, fmtRGBA32, true, true, false, p.readbackCellDiag))
+				if (!Detail::EnsureTex(gpu, outTdMapsTex_, cw, 3 * ch, fmtTdMaps, true, true, false, p.readbackCellDiag))
 				{
 					resetCarryIfActive();
 					return failCore("TdV2GpuEngine outTdMapsTex_ alloc failed", StandInKind::GpuDispatchFailed);
@@ -3760,7 +3882,7 @@ namespace Gpu
 				standIns->Engage(StandInKind::FastObjectMaskActive, "TdV2GpuEngine fast-object mask hard-zeroed moving subject cells");
 			const float uHasFastObjMask = hasFastObjMask ? 1.0f : 0.0f;
 			const float uEnableTrajDilation = cfg_.enableTrajectoryMotionDilation ? 1.0f : 0.0f;
-			const float uSkipFineInBokeh = cfg_.skipFineBandInBokeh ? 1.0f : 0.0f;
+			const float uSkipFineInBokeh = BokehFineRuleActive(cfg_) ? 1.0f : 0.0f;
 			const float uRealTimeLmOnly = cfg_.realTimeLmOnly ? 1.0f : 0.0f;
 			oc.realTimeLmOnlyActive = cfg_.realTimeLmOnly;
 			if (cfg_.realTimeLmOnly && standIns != nullptr)
@@ -3798,7 +3920,7 @@ namespace Gpu
 					return failCore("TdV2GpuEngine cellRegionAuxTex_ allocation failed", StandInKind::GpuDispatchFailed);
 				}
 			}
-			if (anyRegionFeature || cfg_.skipFineBandInBokeh)
+			if (anyRegionFeature || BokehFineRuleActive(cfg_))
 			{
 				bool anyCpuRefFocus = false;
 				if (anyRegionFeature)
@@ -3969,7 +4091,9 @@ namespace Gpu
 			const float uExactCopy2 = (K > 2 && refSpecs[2].isExactCopy) ? 1.0f : 0.0f;
 			const float uHasCleanSplit = p.hasCleanSplit ? 1.0f : 0.0f;
 			const float uShadowMode = cfg_.ModifiesPixels() ? 0.0f : 1.0f;
-			const float uBokehMode = (cfg_.bokehMode == BokehMode::LowBandCellOnly) ? 1.0f : 0.0f;
+			const float uBokehMode = (cfg_.bokehMode == BokehMode::LowMidCellOnly)
+				? 2.0f
+				: ((cfg_.bokehMode == BokehMode::LowBandCellOnly) ? 1.0f : 0.0f);
 			const float uEnableHuber = cfg_.enablePerCornerHuber ? 1.0f : 0.0f;
 			const float uEnableSubpixelHDebias = cfg_.enableSubpixelHAttenuationDebias ? 1.0f : 0.0f;
 			const float uEnableEdgeAwareUpsample = cfg_.enableEdgeAwareWeightUpsample ? 1.0f : 0.0f;
@@ -4420,6 +4544,29 @@ namespace Gpu
 			const size_t shmemWarp = (24u * 24u * 2u + 30u) * sizeof(float);
 			int curFlagsSlot = 0;
 
+			// C22: Pre-warp bandRing_ reuse (warp(decompose(ref))) is mathematically identical to decompose(warp(ref))
+			// ONLY when the motion field is exact zero-shift identity across all valid cells (no subpixel/nonzero warp,
+			// no homography, no invalid cells, and no opaque prepacked GPU motion). Otherwise route through exact warp->decompose!
+			auto ringWarpIsIdentity = [&](const ActiveRefSpec& r) -> bool
+			{
+				if (p.motionVecTex != nullptr || p.motionMetaTex != nullptr)
+					return false;
+				if (r.cameraHomography.valid)
+					return false;
+				if (!r.motion.IsWellFormed(cw, ch))
+					return false;
+				for (size_t i = 0; i < numCells; ++i)
+				{
+					if (r.motion.valid[i] == 0u ||
+					    r.motion.vx[i] != 0.0 ||
+					    r.motion.vy[i] != 0.0)
+					{
+						return false;
+					}
+				}
+				return true;
+			};
+
 			for (int k = K - 1; k >= 0; --k)
 			{
 				const ActiveRefSpec& rSpec = refSpecs[static_cast<size_t>(k)];
@@ -4456,9 +4603,13 @@ namespace Gpu
 					static_cast<float>(rSpec.cameraHomography.h[8])
 				};
 
-				// B2 + BLOCKER-1 + Speedup #3: Pre-warp 3-frame decoded-frame band ring cache (skipped when cleanSeq == kInvalidBandRingSeq!).
-				if (bandRingActive && !rSpec.useGpuCarry && rSpec.cleanSeq != kInvalidBandRingSeq &&
-				    refSrcTex != nullptr && refSrcTex != inRefCleanTex_)
+				// B2 + BLOCKER-1 + Speedup #3 + C22: Pre-warp 3-frame decoded-frame band ring cache (only when identity-exact!).
+				const bool ringEligible = bandRingActive && !rSpec.useGpuCarry && rSpec.cleanSeq != kInvalidBandRingSeq &&
+				                          refSrcTex != nullptr && refSrcTex != inRefCleanTex_;
+				const bool ringExact = ringEligible && ringWarpIsIdentity(rSpec);
+				if (ringEligible && !ringExact)
+					++oc.bandRingWarpFallbackRefs;
+				if (ringExact)
 				{
 					int rSlot = findBandRingSlot(refSrcTex, rSpec.cleanSeq);
 					if (rSlot >= 0)
@@ -4485,6 +4636,7 @@ namespace Gpu
 					}
 					if (rSlot >= 0)
 					{
+						++oc.bandRingServedRefs;
 						boundRingSlotForRef[k] = rSlot;
 						const float uRingSlotWarp = static_cast<float>(rSlot);
 						const float uRingCheckNonFinite = (bandRingFiniteTex_ != nullptr) ? 1.0f : 0.0f;
@@ -5735,7 +5887,7 @@ namespace Gpu
 						anchorW_ = w;
 						anchorH_ = h;
 						anchorAgeFrames_ = 1;
-						anchorHomography_ = Homography3x3::Identity(true);
+						anchorHomography_ = AnchorHomographyAtReanchor(p.stepCameraHomography);
 						anchorSourceTex_ = p.curCleanTex;
 						// PROD-GPU-BUG-2: When re-anchoring at a confirmed peak without composed drift audit
 						// (anchorDriftMode == 0), clear anchorBarredTex_[ancBarSlot_] to 0.0 for the new span!
@@ -5774,7 +5926,7 @@ namespace Gpu
 						VpvGpu::Sampled("td_maps", dstTdMaps),
 						VpvGpu::Storage("counter_summary", counterSummaryTex_[writeCsumSlot])
 					};
-					const size_t shmemCs = (256u * 9u) * sizeof(float);
+					const size_t shmemCs = (256u * 12u) * sizeof(float);
 					if (runPass("td_v2_p5_counter_summary", csumHdr, Shaders::kPassCounterSummaryReduce,
 					            dcs, 6, nullptr, 0, 1, 1, 16, 16, shmemCs))
 					{
@@ -5800,6 +5952,7 @@ namespace Gpu
 							oc.faceMaskedCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[6])));
 							oc.borderBilinearPixels = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[7])));
 							const size_t activeValidCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[8])));
+							oc.tdMapsResidualSaturatedCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[11])));
 							summaryRead = true;
 							if (numCells > 0)
 							{
@@ -5908,7 +6061,7 @@ namespace Gpu
 			std::vector<float> diagBuf(numCells * 4u, 0.0f);
 			std::vector<float> guardBuf(numCells * 2u, 0.0f);
 			std::vector<float> warpDiagBuf(numCells * 2u, 0.0f);
-			if (!Detail::DownloadFloats(gpu, dstTdMaps, mapsBuf.data()) ||
+			if (!Detail::DownloadTdMapsFloats(gpu, dstTdMaps, mapsBuf.data()) ||
 			    !Detail::DownloadFloats(gpu, dstDiagFlags, diagBuf.data()) ||
 			    !Detail::DownloadFloats(gpu, dstGuardCell, guardBuf.data()) ||
 			    !Detail::DownloadFloats(gpu, dstWarpDiag, warpDiagBuf.data()))
@@ -5936,6 +6089,11 @@ namespace Gpu
 					oc.tdMaps[cIdx] = TdMapsView::Unpack(packed);
 					if (oc.tdMaps[cIdx].f[TdMapsView::kValidity] > 0.5f)
 						++activeTdMapCells;
+					if (std::isfinite(oc.tdMaps[cIdx].f[TdMapsView::kResidualEnergy]) &&
+					    oc.tdMaps[cIdx].f[TdMapsView::kResidualEnergy] >= kTdMapsHalfMax)
+					{
+						++oc.tdMapsResidualSaturatedCells;
+					}
 
 					if (diagBuf[cIdx * 4u + 0u] > 0.5f)
 						++oc.focusVetoCells;
@@ -5959,7 +6117,7 @@ namespace Gpu
 
 					oc.borderBilinearPixels += Detail::NonNegRoundToSize(warpDiagBuf[cIdx * 2u + 0u]);
 					const unsigned wMask = static_cast<unsigned>(Detail::NonNegRoundToSize(warpDiagBuf[cIdx * 2u + 1u]));
-					const bool cellRefNonFinite = ((wMask & 16u) != 0u);
+					const bool cellRefNonFinite = ((wMask & 48u) != 0u);
 					if ((wMask & 8u) != 0u)
 						++oc.faceMaskedCells;
 
