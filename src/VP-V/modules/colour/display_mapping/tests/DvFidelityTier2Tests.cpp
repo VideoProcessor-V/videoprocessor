@@ -1199,7 +1199,8 @@ namespace Tests
 			bool pqSignal,
 			double peakNits,
 			double gamma,
-			const DvFidelity::ToneCurveParams& tc)
+			const DvFidelity::ToneCurveParams& tc,
+			bool ictcpHue)
 		{
 			(void)plPrim;
 			DvHostStage::ParameterList list;
@@ -1225,6 +1226,7 @@ namespace Tests
 			list.push_back({ "dv_kr", kr });
 			list.push_back({ "dv_kb", kb });
 			DvHostFidelity::AppendToneCurveParams(tc, list);
+			list.push_back({ "dv_hue_ictcp", ictcpHue ? 1.0 : 0.0 });
 			for (const auto& kv : list)
 				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, kv.first, kv.second));
 		}
@@ -1359,7 +1361,7 @@ namespace Tests
 
 			// Neutral baseline (cw = 0):
 			ConfigureTrimsShader(trimsShader.hook, DvTrimSelection::ExtParams(), PL_COLOR_PRIM_DISPLAY_P3, p3,
-				true, peakNits, 2.4, dmCurve.ToToneCurveParams());
+				true, peakNits, 2.4, dmCurve.ToToneCurveParams(), true);
 			const auto gpuNeutral = RenderGrid(fixture, f, f, rp, grid, 2, 2);
 
 			const double cwSweep[4] = { -0.45, -0.25, +0.25, +0.45 };
@@ -1375,12 +1377,12 @@ namespace Tests
 
 				// 1. Pre-T2 negative control (dv_tm_active = 0.0 -> ratio = I2 / I1 == 1.0 -> 0.0 change!):
 				ConfigureTrimsShader(trimsShader.hook, p, PL_COLOR_PRIM_DISPLAY_P3, p3,
-					true, peakNits, 2.4, DvFidelity::ToneCurveParams());
+					true, peakNits, 2.4, DvFidelity::ToneCurveParams(), false);
 				const auto gpuPreT2 = RenderGrid(fixture, f, f, rp, grid, 2, 2);
 
 				// 2. Post-T2 active Mobius inverse (dv_tm_active = 1.0 -> ratio = I2 / I_source):
 				ConfigureTrimsShader(trimsShader.hook, p, PL_COLOR_PRIM_DISPLAY_P3, p3,
-					true, peakNits, 2.4, dmCurve.ToToneCurveParams());
+					true, peakNits, 2.4, dmCurve.ToToneCurveParams(), true);
 				const auto gpuPostT2 = RenderGrid(fixture, f, f, rp, grid, 2, 2);
 
 				for (int i = 0; i < 4; ++i)
@@ -1432,7 +1434,7 @@ namespace Tests
 			cwTrim.base.saturationGain = 1.0;
 			cwTrim.base.chromaWeight = +0.25;
 			ConfigureTrimsShader(trimsShader.hook, cwTrim, PL_COLOR_PRIM_DISPLAY_P3, p3,
-				false, 100.0, 2.4, dmCurve.ToToneCurveParams());
+				false, 100.0, 2.4, dmCurve.ToToneCurveParams(), true);
 
 			pl_frame fGam = f;
 			fGam.color.transfer = PL_COLOR_TRC_GAMMA24; // non-linear pass-through (src == dst, hdr = {}) preserves BTB < 0 and WTW > 1.0
@@ -1530,7 +1532,7 @@ namespace Tests
 
 				const DvDolbyStyle::IctcpSignal cpuSig2020 = MakePqIctcpSignal(600.0, bt2020);
 				ConfigureTrimsShader(trimsShader.hook, DvTrimSelection::ExtParams(), PL_COLOR_PRIM_BT_2020, bt2020,
-					true, 600.0, 2.4, DvFidelity::ToneCurveParams());
+					true, 600.0, 2.4, DvFidelity::ToneCurveParams(), true);
 				const auto gpuPureNeutral = RenderGrid(fixture, f2020, f2020, rp, pureGrid, 3, 2);
 
 				for (int sector = 0; sector < 6; ++sector)
@@ -1538,7 +1540,7 @@ namespace Tests
 					DvTrimSelection::ExtParams p;
 					p.saturation[sector] = 0.70; // inward chroma trim: 100% in-gamut on all 6 pure primaries
 					ConfigureTrimsShader(trimsShader.hook, p, PL_COLOR_PRIM_BT_2020, bt2020,
-						true, 600.0, 2.4, DvFidelity::ToneCurveParams());
+						true, 600.0, 2.4, DvFidelity::ToneCurveParams(), true);
 					const auto gpuSector = RenderGrid(fixture, f2020, f2020, rp, pureGrid, 3, 2);
 
 					for (int k = 0; k < 6; ++k)
@@ -1613,7 +1615,7 @@ namespace Tests
 							static_cast<float>(DvMath::PqFromNits(rgbNits[2])),
 						} };
 						ConfigureTrimsShader(trimsShader.hook, trimK, plPrims[g], rawPrims[g],
-							true, 200.0, 2.4, DvFidelity::ToneCurveParams());
+							true, 200.0, 2.4, DvFidelity::ToneCurveParams(), true);
 						pl_frame fg = f2020;
 						fg.color.primaries = plPrims[g];
 						const auto out = RenderGrid(fixture, fg, fg, rp, { px, px, px, px }, 2, 2);
@@ -1629,22 +1631,22 @@ namespace Tests
 							t22CrossGamutPostDe = (std::max)(t22CrossGamutPostDe, DeltaEItpBt2020(refGpuBt2020, outBt2020));
 						}
 
-						// Pre-T2 naive RGB-hexagon angle negative control on the exact same pixel:
+						// Pre-T2 GPU negative control (dv_hue_ictcp = 0.0 -> RGB hexagon path) on the exact same pixel:
+						ConfigureTrimsShader(trimsShader.hook, trimK, plPrims[g], rawPrims[g],
+							true, 200.0, 2.4, DvFidelity::ToneCurveParams(), false);
+						const auto outHex = RenderGrid(fixture, fg, fg, rp, { px, px, px, px }, 2, 2);
+						const double hexNits[3] = { DvMath::NitsFromPq(outHex[0][0]), DvMath::NitsFromPq(outHex[0][1]), DvMath::NitsFromPq(outHex[0][2]) };
+						double hexBt2020[3] = {};
+						LinearRgbNitsToBt2020Nits(hexNits, rawPrims[g], hexBt2020);
+						t22NaiveMisSectorDe = (std::max)(t22NaiveMisSectorDe, DeltaEItpBt2020(refGpuBt2020, hexBt2020));
+
+						// Verify GPU dv_hue_ictcp = 0.0 matches CPU RGB-hexagon ApplyPixelIctcp(..., false):
 						const auto sigG = MakePqIctcpSignal(200.0, rawPrims[g]);
-						const double Y = sigG.signal.kr * rgbNits[0] + sigG.signal.kg * rgbNits[1] + sigG.signal.kb * rgbNits[2];
-						const double C[3] = { rgbNits[0] - Y, rgbNits[1] - Y, rgbNits[2] - Y };
-						double hx = 0.0, hy = 0.0, naiveDeg = 0.0;
-						Assert::IsTrue(DvTrimSelection::HueOf(C, hx, hy, naiveDeg));
-						const double naiveSat = DvTrimSelection::HueInterp(trimK.saturation, naiveDeg);
-						const double naiveTurnRad = DvTrimSelection::HueInterp(trimK.hueDegrees, naiveDeg) * kPi / 180.0;
-						const double naiveIc[3] = {
-							ic[0],
-							(ic[1] * std::cos(naiveTurnRad) - ic[2] * std::sin(naiveTurnRad)) * naiveSat,
-							(ic[1] * std::sin(naiveTurnRad) + ic[2] * std::cos(naiveTurnRad)) * naiveSat,
-						};
-						double naiveBt2020[3] = {};
-						DvDolbyStyle::FromIctcp(naiveIc, cpuSig2020.fromLms, naiveBt2020);
-						t22NaiveMisSectorDe = (std::max)(t22NaiveMisSectorDe, DeltaEItpBt2020(refGpuBt2020, naiveBt2020));
+						double cpuHexPx[3] = { PreOutputHookInput(px[0]), PreOutputHookInput(px[1]), PreOutputHookInput(px[2]) };
+						DvDolbyStyle::ApplyPixelIctcp(cpuHexPx, trimK, sigG, nullptr, false);
+						for (int c = 0; c < 3; ++c)
+							AssertCpuGpuParity10Bit(static_cast<double>(outHex[0][c]), cpuHexPx[c],
+								L"GPU dv_hue_ictcp=0.0 must match CPU RGB-hexagon ApplyPixelIctcp(..., false)");
 					}
 				}
 				Assert::IsTrue(t22CrossGamutPostDe < kMaxShaderFboDeJnd * kOneJndDeltaEItp,
@@ -2037,22 +2039,22 @@ namespace Tests
 			baseTrim.base.chromaWeight = +0.25;
 			baseTrim.base.saturationGain = 1.08;
 
-			// 1. Pre-T2.1 mode (dv_tm_active = 0):
-			ConfigureTrimsShader(hook, baseTrim, PL_COLOR_PRIM_DISPLAY_P3, p3, true, 600.0, 2.4, DvFidelity::ToneCurveParams());
+			// 1. Pre-T2.1 mode (dv_tm_active = 0, dv_hue_ictcp = 0):
+			ConfigureTrimsShader(hook, baseTrim, PL_COLOR_PRIM_DISPLAY_P3, p3, true, 600.0, 2.4, DvFidelity::ToneCurveParams(), false);
 			const double preT2PassMs = measureMedianMs(true) - noHookMs;
 
-			// 2. Post-T2.1 mode (dv_tm_active = 1, Mobius inverse active):
-			ConfigureTrimsShader(hook, baseTrim, PL_COLOR_PRIM_DISPLAY_P3, p3, true, 600.0, 2.4, dmCurve.ToToneCurveParams());
+			// 2. Post-T2.1 mode (dv_tm_active = 1, Mobius inverse active, dv_hue_ictcp = 0):
+			ConfigureTrimsShader(hook, baseTrim, PL_COLOR_PRIM_DISPLAY_P3, p3, true, 600.0, 2.4, dmCurve.ToToneCurveParams(), false);
 			const double postT2MobiusPassMs = measureMedianMs(true) - noHookMs;
 
-			// 3. Full T2.1 + T2.2 L8 6-primary ICtCp sector lookup + rotation active:
+			// 3. Full T2.1 + T2.2 L8 6-primary ICtCp sector lookup + rotation active (dv_hue_ictcp = 1):
 			DvTrimSelection::ExtParams fullL8 = baseTrim;
 			fullL8.midContrast = 0.12;
 			fullL8.clipTrim = -0.08;
 			const double s6[6] = { 1.15, 0.95, 1.10, 1.00, 1.12, 0.96 };
 			const double h6[6] = { 4.0, -3.0, 5.0, 0.0, -4.0, 3.0 };
 			for (int k = 0; k < 6; ++k) { fullL8.saturation[k] = s6[k]; fullL8.hueDegrees[k] = h6[k]; }
-			ConfigureTrimsShader(hook, fullL8, PL_COLOR_PRIM_DISPLAY_P3, p3, true, 600.0, 2.4, dmCurve.ToToneCurveParams());
+			ConfigureTrimsShader(hook, fullL8, PL_COLOR_PRIM_DISPLAY_P3, p3, true, 600.0, 2.4, dmCurve.ToToneCurveParams(), true);
 			const double postT2FullL8PassMs = measureMedianMs(true) - noHookMs;
 
 			pl_tex_destroy(gpu, &dstTex);

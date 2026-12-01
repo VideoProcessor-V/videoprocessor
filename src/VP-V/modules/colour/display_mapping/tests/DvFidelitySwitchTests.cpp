@@ -21,6 +21,7 @@
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
 #include <VP-V/modules/input/signal/DvFidelityMetadata.h>
 #include <VP-V/modules/input/signal/DvTunnelMetadataExtension.h>
+#include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/input/signal/VpvDolbyVisionTunnelFormatter.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceQualityView.h>
 #include <dv_loopback/DvLoopbackHarness.h>
@@ -216,6 +217,33 @@ namespace Tests
 				DvHostFidelity::PrepareDvFidelityFrame(st, image, Inputs(d, sw));
 				Assert::AreEqual(static_cast<float>(Pq12(600.0) + 96) / 4095.0f, image.color.hdr.max_pq_y, 1e-6f, L"L1 + L3 offset");
 				Assert::AreNotEqual(0.005f, image.color.hdr.min_luma, L"per-scene black written");
+			}
+			// C1-AUDIT-FIX HIGH-2: dv_l3_scene_min ON ALONE (l1Authority off, dolby_style) must apply L3 max/avg offsets
+			// and bounded min_luma without setting authoritativeDvL1 or overwriting scene_max / scene_avg.
+			{
+				DvFidelity::Switches sw; sw.l3SceneMin = true;
+				DvHostFidelity::FrameState st;
+				pl_frame image = DvPicture();
+				DvHostFidelity::PrepareDvFidelityFrame(st, image, Inputs(d, sw));
+				Assert::IsFalse(st.authoritativeDvL1, L"l3SceneMin alone must not suppress peak detection");
+				Assert::AreEqual(static_cast<float>(Pq12(600.0) + 96) / 4095.0f, image.color.hdr.max_pq_y, 1e-6f,
+					L"HIGH-2: l3SceneMin alone applies L3 max offset to hdr.max_pq_y");
+				Assert::AreEqual(static_cast<float>(Pq12(80.0) + 16) / 4095.0f, image.color.hdr.avg_pq_y, 1e-6f,
+					L"HIGH-2: l3SceneMin alone applies L3 avg offset to hdr.avg_pq_y");
+				Assert::AreNotEqual(0.005f, image.color.hdr.min_luma, L"HIGH-2: l3SceneMin alone writes bounded per-scene black");
+				Assert::AreEqual(0.0f, image.color.hdr.scene_avg, 0.0f, L"HIGH-2: scene_avg untouched without dv_l1_authority");
+				Assert::AreEqual(0.0f, image.color.hdr.scene_max[0], 0.0f, L"HIGH-2: scene_max untouched without dv_l1_authority");
+				Assert::AreEqual(0.0f, image.color.hdr.prim.red.x, L"no L9 without its switch");
+
+				// Negative control: under libplacebo (dolbyStyleWanted = false), dv_l3_scene_min leaves picture untouched.
+				DvHostFidelity::FrameState stLib;
+				pl_frame imageLib = DvPicture();
+				DvHostFidelity::FrameInputs inLib = Inputs(d, sw);
+				inLib.dolbyStyleWanted = false;
+				DvHostFidelity::PrepareDvFidelityFrame(stLib, imageLib, inLib);
+				Assert::AreEqual(0.75f, imageLib.color.hdr.max_pq_y, L"l3SceneMin inactive under libplacebo");
+				Assert::AreEqual(0.25f, imageLib.color.hdr.avg_pq_y, L"l3SceneMin inactive under libplacebo");
+				Assert::AreEqual(0.005f, imageLib.color.hdr.min_luma, L"l3SceneMin min_luma inactive under libplacebo");
 			}
 			{
 				DvFidelity::Switches sw; sw.l8Targets = true;
@@ -440,6 +468,187 @@ namespace Tests
 				Assert::IsTrue(end != p, L"an angle parses");
 				Assert::AreEqual(cpu[k], gpu, 1e-3, (L"angle " + std::to_wstring(k)).c_str());
 				p = end + 1;   // past the comma / closing parenthesis
+			}
+		}
+
+		// C1-AUDIT-FIX: BLOCKER-4 (Rule 4 visible status for dv_trims_ictcp_hue under libplacebo),
+		// MEDIUM-2 (SetDvRelatchWired immediate status refresh), LOW-1 (ApplyL5PeakDetectCrop bool return),
+		// and LOW-2 (malformed first L9 block does not lock out a subsequent valid 17-byte L9 block).
+		TEST_METHOD(AuditFixRegressionsIctcpStatusL5BoolL9RetryAndRelatchRefresh)
+		{
+			using namespace DvFidelitySwitchSupport;
+			const Decoded d = DecodeRichDm();
+
+			// 1. BLOCKER-4 (Rule 4): dv_trims_ictcp_hue under dv_tone_mapping: libplacebo surfaces visible status.
+			{
+				std::map<std::string, std::string> engaged;
+				const CustomHookChain::Loader noShaders{
+					[](const std::string&, std::string&, std::string& reason) { reason = "not loaded"; return false; },
+					[](const std::string&) -> const pl_hook* { return nullptr; },
+					[](const pl_hook*& h) { h = nullptr; } };
+				DvHostStage stage(noShaders,
+					[&](const char* id, const std::string& r) { engaged[id] = r; },
+					[&](const char* id) { engaged.erase(id); });
+				DvFidelity::Switches sw;
+				sw.ictcpHue = true;
+				pl_frame image = DvPicture();
+				pl_frame target{};
+				target.color.primaries = PL_COLOR_PRIM_DISPLAY_P3;
+				target.color.transfer = PL_COLOR_TRC_PQ;
+				target.color.hdr.max_luma = 100.0f;
+				pl_color_map_params cmp = pl_color_map_default_params;
+				CustomHookChain::TemplateValues tmpl;
+				bool trimsWanted = false;
+				DvHostStage::ParameterList trimsParams;
+				VideoState vstate;
+				const std::string libMode = "libplacebo", dolbyMode = "dolby_style", curve = "spline", folder;
+
+				DvHostFidelity::FrameInputs in = Inputs(d, sw, 1);
+				in.dolbyStyleWanted = false;
+				stage.PrepareDvFidelityFrame(image, in);
+				stage.PrepareToneAndTrims({ libMode, true, curve, folder, true, image, target, &d.dm, 2.4, vstate, nullptr, 1, true, nullptr, &d.ext },
+					cmp, tmpl, trimsWanted, trimsParams);
+				const std::string libStatus = stage.IngressSuffix(d.dm);
+				Assert::IsTrue(libStatus.find("dv_trims_ictcp_hue inactive") != std::string::npos,
+					L"BLOCKER-4 Rule 4: dv_trims_ictcp_hue under libplacebo must visibly state it requires dolby_style");
+
+				in.dolbyStyleWanted = true;
+				in.sourceSequence = 2;
+				stage.PrepareDvFidelityFrame(image, in);
+				stage.PrepareToneAndTrims({ dolbyMode, true, curve, folder, true, image, target, &d.dm, 2.4, vstate, nullptr, 2, true, nullptr, &d.ext },
+					cmp, tmpl, trimsWanted, trimsParams);
+				const std::string dolbyStatus = stage.IngressSuffix(d.dm);
+				Assert::IsTrue(dolbyStatus.find("dv_trims_ictcp_hue inactive") == std::string::npos,
+					L"dv_trims_ictcp_hue under dolby_style must not report inactive");
+			}
+
+			// 2. LOW-1: ApplyL5PeakDetectCrop returns true only when L5 actually seeded cold-start bounds.
+			{
+				pl_peak_detect_params basePeak = pl_peak_detect_default_params;
+				pl_peak_detect_params scratch{};
+				DolbyVisionTunnelFrameMetadata dmGood{};
+				dmGood.valid = true;
+				dmGood.hasActiveArea = true;
+				dmGood.activeAreaTop = 132;
+				dmGood.activeAreaBottom = 132;
+
+				pl_render_params fpGood = pl_render_default_params;
+				fpGood.peak_detect_params = &basePeak;
+				Assert::IsTrue(DvHostFidelity::ApplyL5PeakDetectCrop(false, 0, 0, 0, 0, &dmGood, 1920, 1080, scratch, fpGood, nullptr),
+					L"LOW-1: valid cold-start L5 must return true");
+
+				pl_render_params fpTrusted = pl_render_default_params;
+				fpTrusted.peak_detect_params = &basePeak;
+				Assert::IsFalse(DvHostFidelity::ApplyL5PeakDetectCrop(true, 0, 132, 1920, 948, &dmGood, 1920, 1080, scratch, fpTrusted, nullptr),
+					L"LOW-1: settled trusted bounds must not report L5 used");
+
+				DolbyVisionTunnelFrameMetadata dmDeg = dmGood;
+				dmDeg.activeAreaTop = 600;
+				dmDeg.activeAreaBottom = 600;
+				pl_render_params fpDeg = pl_render_default_params;
+				fpDeg.peak_detect_params = &basePeak;
+				Assert::IsFalse(DvHostFidelity::ApplyL5PeakDetectCrop(false, 0, 0, 0, 0, &dmDeg, 1920, 1080, scratch, fpDeg, nullptr),
+					L"LOW-1: degenerate L5 (top+bottom >= height) must return false");
+			}
+
+			// 3. LOW-2: a malformed first L9 block (length 5) must not lock out a subsequent valid 17-byte L9 block.
+			{
+				DvLoopback::DmFields dm = DvLoopback::DmFields::Ipt();
+				dm.ext.push_back(DvLoopback::Ext::L1(62, Pq12(600.0), Pq12(80.0)));
+				dm.ext.push_back(DvLoopback::Ext::Raw(9, { 0xFF, 0x01, 0x02, 0x03, 0x04 }));   // malformed 5-byte L9
+				// Valid 17-byte custom L9 (P3-D65 Q0.15 coordinates: R=0.68,0.32 G=0.265,0.69 B=0.15,0.06 W=0.3127,0.3290)
+				auto q15 = [](double v) -> uint16_t { return static_cast<uint16_t>(std::lround(v * 32767.0)); };
+				std::vector<uint8_t> customL9(17, 0);
+				customL9[0] = 255;
+				const uint16_t coords[8] = {
+					q15(0.68), q15(0.32), q15(0.265), q15(0.69), q15(0.15), q15(0.06), q15(0.3127), q15(0.3290)
+				};
+				for (int i = 0; i < 8; ++i)
+				{
+					customL9[1 + i * 2] = static_cast<uint8_t>((coords[i] >> 8) & 0xFF);
+					customL9[2 + i * 2] = static_cast<uint8_t>(coords[i] & 0xFF);
+				}
+				dm.ext.push_back(DvLoopback::Ext::Raw(9, customL9));
+				DvLoopback::IptPicture pic;
+				pic.Resize(kW, kH);
+				for (size_t p = 0; p < pic.Pixels(); ++p)
+					pic.i[p] = static_cast<uint16_t>(400 + p % 2000);
+				DvLoopback::PacketHeader hdr{};
+				hdr.affectedId = hdr.currentId = 1;
+				std::vector<uint8_t> rgb;
+				Assert::IsTrue(DvLoopback::BuildTunnelRgb8(pic, dm, hdr, rgb, nullptr));
+				DvLoopback::ContainerOptions opts;
+				opts.encoding = VideoFrameEncoding::R210;
+				opts.high8 = false;
+				opts.rowBytes = ((kW + 63) / 64) * 256;
+				std::vector<uint8_t> r210;
+				DvLoopback::WrapRgb8(rgb, kW, kH, opts, r210);
+				VpvDolbyVisionTunnelFormatter formatter;
+				formatter.SetMetadataExtension(std::make_shared<DvTunnelMetadataExtension>());
+				formatter.SetBugHuntFixes(true);
+				VideoStateComPtr state = new VideoState();
+				state->valid = true;
+				state->displayMode = std::make_shared<DisplayMode>(kW, kH, false, 24000, 1001);
+				state->videoFrameEncoding = VideoFrameEncoding::R210;
+				state->dolbyVisionTunnel = true;
+				formatter.OnVideoState(state);
+				Assert::IsTrue(formatter.AnalyzeFrame(VideoFrame(r210.data(), 1, 0, nullptr)) == VpvDolbyVisionTunnelFormatter::FrameResult::PICTURE);
+				const DvFidelity::FrameExtension ext = formatter.GetDolbyVisionFidelityMetadata();
+				Assert::IsTrue(ext.hasL9CustomPrimaries, L"LOW-2: valid second 17-byte L9 block must still parse after malformed first L9");
+				Assert::AreEqual(0.68, ext.l9CustomPrimaries.rx, 1e-3, L"LOW-2: custom red.x parsed");
+			}
+
+			// 4. MEDIUM-2: SetDvRelatchWired immediately refreshes driveStatus without waiting 32 frames.
+			{
+				struct FakeHost
+				{
+					VpResync::Shadow resync;
+					VpResync::Drive resyncDrive;
+					Vpv::Resync::HostBinding binding{ this, resync, resyncDrive };
+				};
+				Vpv::Resync::ResyncExtension resyncExt;
+				FakeHost host;
+				RendererExtension::LifecycleFacts lf{};
+				lf.host = &host;
+				lf.kind = RendererExtension::Lifecycle::SettingsApplied;
+				lf.subject = "on";
+				lf.code = 0;
+				resyncExt.OnLifecycle(lf);
+
+				RendererExtension::IngressContext ic{};
+				ic.host = &host;
+				ic.seq = 1;
+				ic.queueGeneration = 1;
+				ic.stateKey = 0x2000;
+				ic.formatKey = 9;
+				ic.frameCounter = 1;
+				ic.timestamp = 1001;
+				ic.ticksPerSecond = 24000;
+				ic.measuredRateHz = 23.976;
+				resyncExt.OnIngress(ic);
+
+				RendererExtension::FrameContext fc{};
+				fc.host = &host;
+				fc.phase = RendererExtension::FramePhase::Begin;
+				fc.seq = 1;
+				Assert::IsFalse(resyncExt.OnFrame(fc));
+
+				auto hasNotWired = [&]()
+				{
+					std::vector<std::string> lines;
+					RendererExtension::Context ctx{};
+					ctx.host = &host;
+					resyncExt.OnStatus(ctx, RendererExtension::StatusKind::Lines, lines, nullptr, nullptr);
+					for (const std::string& l : lines)
+						if (l.find("relatch not wired in this build") != std::string::npos)
+							return true;
+					return false;
+				};
+				Assert::IsTrue(hasNotWired(), L"MEDIUM-2 baseline: frame 1 before SetDvRelatchWired(true) shows not wired");
+				Vpv::Resync::ResyncExtension::SetDvRelatchWired(&host, true);
+				Assert::IsFalse(hasNotWired(), L"MEDIUM-2: SetDvRelatchWired(true) must refresh driveStatus immediately on frame 1");
+				Vpv::Resync::ResyncExtension::SetDvRelatchWired(&host, false);
+				Assert::IsTrue(hasNotWired(), L"MEDIUM-2: SetDvRelatchWired(false) must refresh driveStatus immediately");
 			}
 		}
 	};

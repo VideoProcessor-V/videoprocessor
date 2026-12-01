@@ -1573,10 +1573,32 @@ namespace Tests
 				srcPost.color.transfer = PL_COLOR_TRC_PQ;
 				(void)DolbyVisionLuminancePolicy::ApplyWithSceneMin(dmDark, srcPost.color.hdr);
 
+				// M2: scene_refresh_flag flushes libplacebo's peak-detection cache while peak_detect is active
+				// (dv_l1_authority off). Verify the flush with sceneRefreshReset alone first, then apply AllSwitchesOn()
+				// for the post-T1 authoritative L1 + L9 + L3 render below.
+				{
+					DvHostStage flushStage(NoShaderLoader(), reg.Engage(), reg.Release());
+					DvFidelity::Switches swReset;
+					swReset.sceneRefreshReset = true;
+					DvHostFidelity::FrameInputs flushIn;
+					flushIn.dm = &dmDark;
+					flushIn.ext = &extDark;
+					flushIn.switches = swReset;
+					flushIn.dolbyStyleWanted = true;
+					flushIn.isFreshFrame = true;
+					flushIn.sourceSequence = 11;
+					flushIn.processingRenderer = fixture.Renderer();
+					flushStage.PrepareDvFidelityFrame(srcPost, flushIn);
+					Assert::IsFalse(flushStage.HasAuthoritativeDvL1(),
+						L"M2: sceneRefreshReset alone keeps peak_detect active so cache flush executes");
+					Assert::IsTrue(flushStage.LastFrameSceneRefresh(),
+						L"M2: sceneRefreshFlag == 1 must latch LastFrameSceneRefresh");
+					pl_hdr_metadata afterFlush{};
+					Assert::IsFalse(fixture.DetectedHdrMetadata(afterFlush),
+						L"sceneRefreshFlag == 1 must flush stale 4000-nit detected peak immediately on frame 0");
+				}
+
 				DvFidLegacy::Frame(stage, srcPost, &dmDark, &extDark, true, true, 11, fixture.Renderer());
-				pl_hdr_metadata afterFlush{};
-				Assert::IsFalse(fixture.DetectedHdrMetadata(afterFlush),
-					L"sceneRefreshFlag == 1 must flush stale 4000-nit detected peak immediately on frame 0");
 
 				pl_color_map_params cmpPost = pl_color_map_default_params;
 				CustomHookChain::TemplateValues tv;
@@ -1796,6 +1818,7 @@ namespace Tests
 							list.push_back({ "dv_near_black_nits", DvMath::NitsFromPq(DolbyVisionTrims::kNearBlackPq) });
 							list.push_back({ "dv_kr", kr });
 							list.push_back({ "dv_kb", kb });
+							list.push_back({ "dv_hue_ictcp", 1.0 });
 							for (const auto& kv : list)
 								Assert::IsTrue(CustomHookChain::SetHookParameter(trimsShader.hook, kv.first, kv.second));
 
@@ -2010,13 +2033,22 @@ namespace Tests
 				dmDetail.sceneMinPq = Pq12(0.005);
 				dmDetail.sceneAvgPq = Pq12(10.0);
 				dmDetail.sceneMaxPq = Pq12(4000.0);
-				DvFidelity::FrameExtension extDetail{};
-				extDetail.l8Trims[extDetail.l8TrimCount++] = MakeL8(1, 2048, 2048, 2048, 2048, 2048, 4095);
+				DvFidelity::FrameExtension extDetailMax{};
+				extDetailMax.l8Trims[extDetailMax.l8TrimCount++] = MakeL8(1, 2048, 2048, 2048, 2048, 2048, 4095);
+				DvFidelity::FrameExtension extDetailNeutral{};
+				extDetailNeutral.l8Trims[extDetailNeutral.l8TrimCount++] = MakeL8(1, 2048, 2048, 2048, 2048, 2048, 2048);
+				DvFidelity::FrameExtension extDetailZero{};
+				extDetailZero.l8Trims[extDetailZero.l8TrimCount++] = MakeL8(1, 2048, 2048, 2048, 2048, 2048, 0);
 
 				SourceIdentity::ClassicalQuality cleanSnap{};
 				cleanSnap.reading = true;
 				cleanSnap.bitrateQuality = 1.0;
 				const SourceIdentity::QualityView cleanUhd = SourceIdentity::View(nullptr, cleanSnap, false, 0);
+
+				SourceIdentity::ClassicalQuality noisySnap{};
+				noisySnap.reading = true;
+				noisySnap.bitrateQuality = 0.20;
+				const SourceIdentity::QualityView noisySource = SourceIdentity::View(nullptr, noisySnap, false, 0);
 
 				pl_frame srcDetail{};
 				srcDetail.repr.sys = PL_COLOR_SYSTEM_DOLBYVISION;
@@ -2028,19 +2060,33 @@ namespace Tests
 
 				FallbackRegistry reg;
 				DvHostStage stage(NoShaderLoader(), reg.Engage(), reg.Release());
-				DvFidLegacy::Frame(stage, srcDetail, &dmDetail, &extDetail, true, true, 1, nullptr);
-
-				pl_color_map_params cmpMs = pl_color_map_default_params;
-				cmpMs.contrast_recovery = 0.35f;
-				cmpMs.contrast_smoothness = 8.0f;
 				CustomHookChain::TemplateValues tv;
 				bool tw = false;
 				DvHostStage::ParameterList tp;
 				VideoState vstate;
 				const std::string dolbyMode = "dolby_style", curve = "spline", folder;
+
+				// H5 negative control: P14 stays authoritative on clean UHD (ms_weight=4095 must not force recovery ON).
+				{
+					DvFidLegacy::Frame(stage, srcDetail, &dmDetail, &extDetailMax, true, true, 1, nullptr);
+					pl_color_map_params cmpClean = pl_color_map_default_params;
+					cmpClean.contrast_recovery = 0.35f;
+					cmpClean.contrast_smoothness = 8.0f;
+					stage.PrepareToneAndTrims({ dolbyMode, false, curve, folder, true, srcDetail, target,
+						&dmDetail, 2.4, vstate, nullptr, 1, false, &cleanUhd, &extDetailMax }, cmpClean, tv, tw, tp);
+					Assert::AreEqual(0.0f, cmpClean.contrast_recovery, 1e-6f,
+						L"H5: P14 stays authoritative on clean UHD (ms_weight=4095 must not turn contrast_recovery on)");
+				}
+
+				// H5 positive path: on noisy/low-bitrate P14 source, ms_weight=2048 (1.0x) preserves configured recovery.
+				DvFidLegacy::Frame(stage, srcDetail, &dmDetail, &extDetailNeutral, true, true, 2, nullptr);
+				pl_color_map_params cmpMs = pl_color_map_default_params;
+				cmpMs.contrast_recovery = 0.35f;
+				cmpMs.contrast_smoothness = 8.0f;
 				stage.PrepareToneAndTrims({ dolbyMode, false, curve, folder, true, srcDetail, target,
-					&dmDetail, 2.4, vstate, nullptr, 1, false, &cleanUhd, &extDetail }, cmpMs, tv, tw, tp);
-				Assert::IsTrue(cmpMs.contrast_recovery > 0.69f);
+					&dmDetail, 2.4, vstate, nullptr, 2, false, &noisySource, &extDetailNeutral }, cmpMs, tv, tw, tp);
+				Assert::AreEqual(0.35f, cmpMs.contrast_recovery, 1e-4f,
+					L"H5: ms_weight=2048 keeps P14 contrast_recovery at 1.0x (0.35)");
 
 				// pl_render_default_params keeps FBOs enabled so libplacebo's contrast_recovery feature pyramid executes:
 				pl_render_params rpMs = pl_render_default_params;
@@ -2049,9 +2095,15 @@ namespace Tests
 				rpMs.dither_params = nullptr;
 				const auto outWithMs = RenderGrid(fixture, srcDetail, target, rpMs, detailGrid, cw, ch);
 
-				// Pre-T1 negative control (cleanUhd zeroed contrast_recovery = 0.0f!):
-				pl_color_map_params cmpZero = cmpMs;
-				cmpZero.contrast_recovery = 0.0f;
+				// H5 suppression control: ms_weight=0 lowers P14 contrast_recovery to 0.0f through production PrepareToneAndTrims.
+				DvFidLegacy::Frame(stage, srcDetail, &dmDetail, &extDetailZero, true, true, 3, nullptr);
+				pl_color_map_params cmpZero = pl_color_map_default_params;
+				cmpZero.contrast_recovery = 0.35f;
+				cmpZero.contrast_smoothness = 8.0f;
+				stage.PrepareToneAndTrims({ dolbyMode, false, curve, folder, true, srcDetail, target,
+					&dmDetail, 2.4, vstate, nullptr, 3, false, &noisySource, &extDetailZero }, cmpZero, tv, tw, tp);
+				Assert::AreEqual(0.0f, cmpZero.contrast_recovery, 1e-6f,
+					L"H5: ms_weight=0 suppresses P14 contrast_recovery to 0.0");
 				rpMs.color_map_params = &cmpZero;
 				const auto outZeroMs = RenderGrid(fixture, srcDetail, target, rpMs, detailGrid, cw, ch);
 
@@ -2071,7 +2123,7 @@ namespace Tests
 				"  T1.2 L9 P3-in-BT.2020 Gamut:     pre-T1 max=%.2f (mean=%.2f) -> post-T1 max=%.4f (mean=%.4f)\n"
 				"  T1.3 Dual CMv4.0 L8 (600-2000n): pre-T1 L2-fallback max=%.2f, naive-avg max=%.2f -> post-T1 max=%.4f\n"
 				"  T1.4 L3 + 0.05n Fog Floor:       unbounded-min crush=%.2f, L3-blind=%.2f -> post-T1=%.4f\n"
-				"  T1.5 ms_weight=4095 Clean UHD:   specular detail recovery DeltaE_ITP=%.4f (vs pre-T1 zeroed)\n",
+				"  T1.5 ms_weight=2048 vs 0 (P14):  specular detail recovery DeltaE_ITP=%.4f\n",
 				cutPreMaxDe, cutPreMeanDe, cutPostMaxDe, cutPostMeanDe,
 				l9PreMaxDe, l9PreMeanDe, l9PostMaxDe, l9PostMeanDe,
 				l8PreL2MaxDe, l8NaiveAvgMaxDe, l8PostMaxDe,
@@ -2080,7 +2132,7 @@ namespace Tests
 			Logger::WriteMessage(report);
 
 			wchar_t msMsg[192];
-			swprintf_s(msMsg, L"post-T1 ms_weight=4095 local highlight detail dE=%.4f (expected > %.2f JND)",
+			swprintf_s(msMsg, L"H5 ms_weight=2048 vs 0 (noisy P14) local highlight detail dE=%.4f (expected > %.2f JND)",
 				msWeightDetailDe, kOneJndDeltaEItp);
 			Assert::IsTrue(msWeightDetailDe > kOneJndDeltaEItp, msMsg);
 		}

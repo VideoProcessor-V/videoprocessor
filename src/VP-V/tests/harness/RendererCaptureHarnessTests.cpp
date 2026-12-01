@@ -4930,8 +4930,15 @@ namespace Tests
 			g_harnessDvFrames = { bytesTrims };
 			const std::string trimsDefaults = render("trims stream, defaults", "");
 			const std::string trimsOff = render("trims stream, dv_trims off", "dv_trims: off\n");
-			const std::string trimsHue = render("trims stream, dv_trims_ictcp_hue on", "dv_trims_ictcp_hue: on\n");
+			// BLOCKER-4: dv_trims_ictcp_hue and dv_trims_tone_chroma act inside dv_hook_ictcp (dv_space=1),
+			// which requires dv_tone_mapping: dolby_style; exercise dolby_style explicitly so the modified
+			// dv_hook_ictcp path and both positive controls are genuinely verified end-to-end on GPU.
+			const std::string trimsDolbyDefaults = render("trims stream, dolby_style defaults", "dv_tone_mapping: dolby_style\n");
+			const std::string trimsDolbyOff = render("trims stream, dolby_style dv_trims off", "dv_tone_mapping: dolby_style\ndv_trims: off\n");
+			const std::string trimsDolbyHue = render("trims stream, dolby_style dv_trims_ictcp_hue on", "dv_tone_mapping: dolby_style\ndv_trims_ictcp_hue: on\n");
+			const std::string trimsDolbyChroma = render("trims stream, dolby_style dv_trims_tone_chroma on", "dv_tone_mapping: dolby_style\ndv_trims_tone_chroma: on\n");
 			Logger::WriteMessage(("DVFID-TRIMS-HASH " + trimsDefaults + "\n").c_str());
+			Logger::WriteMessage(("DVFID-DOLBY-TRIMS-HASH " + trimsDolbyDefaults + "\n").c_str());
 			auto env = [](const char* name) { char* v = nullptr; size_t n = 0; std::string out; if (_dupenv_s(&v, &n, name) == 0 && v) out = v; std::free(v); return out; };
 			// Base-hash producer run (the base build, where the switch keys do not exist): the hash above is the product. It is
 			// never a pass: the marker is classified by tools/run_chain_gate.ps1 (GPU evidence missing) and the test fails.
@@ -4945,19 +4952,20 @@ namespace Tests
 			Assert::AreNotEqual(defaults, switchesOn, L"positive control: the DV metadata switches reach the picture");
 			Assert::AreEqual(original, originalAllOn, L"dv_display_mapping original: the switches do nothing (M-1)");
 			Assert::AreNotEqual(trimsDefaults, trimsOff, L"the trims shader runs on the trims stream (M-2)");
-			Assert::AreNotEqual(trimsDefaults, trimsHue, L"positive control: dv_trims_ictcp_hue reaches the trims shader");
-			// M-2: the base build's trims hash (c1-dvfid-gpu.ps1 produces it on the base build and passes it in). Missing = no
-			// evidence: it fails under VP_TEST_REQUIRE_GPU=1 (the gate / staged GPU run) and is a SKIP-NO-BASELINE marker
-			// (which run_chain_gate.ps1 fails) otherwise; never a silent pass.
+			Assert::AreNotEqual(trimsDolbyDefaults, trimsDolbyOff, L"the trims shader (dv_hook_ictcp) runs under dolby_style (BLOCKER-4)");
+			Assert::AreNotEqual(trimsDolbyDefaults, trimsDolbyHue, L"positive control: dv_trims_ictcp_hue reaches dv_hook_ictcp under dolby_style");
+			Assert::AreNotEqual(trimsDolbyDefaults, trimsDolbyChroma, L"positive control: dv_trims_tone_chroma reaches dv_hook_ictcp under dolby_style");
+			// MEDIUM-1: M-2 base-build trims hash is required evidence; never silently pass on missing baseline.
 			const std::string baseTrims = env("VP_TEST_DVFID_BASE_TRIMS_HASH");
 			if (baseTrims.empty())
 			{
 				Logger::WriteMessage("SKIP-NO-BASELINE DvFidelityDefaultsRenderTheBaseTunnelPicture: no VP_TEST_DVFID_BASE_TRIMS_HASH (M-2 base comparison not evaluated)\n");
-				if (env("VP_TEST_REQUIRE_GPU") == "1")
-					Assert::Fail(L"M-2: VP_TEST_DVFID_BASE_TRIMS_HASH missing under VP_TEST_REQUIRE_GPU=1 (the base trims hash is required evidence)");
-				return;
+				Assert::Fail(L"M-2: VP_TEST_DVFID_BASE_TRIMS_HASH is required (missing base-build trims hash must fail closed, never return pass)");
 			}
 			Assert::AreEqual(baseTrims, trimsDefaults, L"trims stream, defaults: the same codes as the base build (M-2)");
+			const std::string baseDolbyTrims = env("VP_TEST_DVFID_BASE_DOLBY_TRIMS_HASH");
+			if (!baseDolbyTrims.empty())
+				Assert::AreEqual(baseDolbyTrims, trimsDolbyDefaults, L"trims stream, dolby_style defaults: the same codes as the base build");
 		}
 
 		// LLDV-vs-tunnel check (2026-10-17), GPU, opt-in: renders frames of a
