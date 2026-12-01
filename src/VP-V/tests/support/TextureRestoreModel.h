@@ -502,8 +502,9 @@ namespace TextureRestoreModel
 			const double allow = MeanAllowanceCodes(p.bitrateQuality, p.colorDepth);
 			// Mirror TextureRestore.cpp::REF_BODY: adapt Parseval white-noise band shares to spatially correlated
 			// (soft/optical) grain using the quietest tile in the 5x5 neighbourhood (kGrainNeighbourhood).
-			std::vector<double> tileF1(static_cast<size_t>(tw) * th, 1.0);
-			std::vector<double> tileF2(static_cast<size_t>(tw) * th, 0.0);
+			std::vector<double> tileQBest(static_cast<size_t>(tw) * th, -1.0);
+			std::vector<double> tileQE1(static_cast<size_t>(tw) * th, 0.0);
+			std::vector<double> tileQE2(static_cast<size_t>(tw) * th, 0.0);
 			std::vector<double> tileG2Local(static_cast<size_t>(tw) * th, 0.0);
 			for (int ty = 0; ty < th; ++ty)
 				for (int tx = 0; tx < tw; ++tx)
@@ -518,16 +519,13 @@ namespace TextureRestoreModel
 						}
 					const size_t idx = static_cast<size_t>(ty) * tw + tx;
 					const Vec4& gt = grain.at(tx, ty);
+					tileQBest[idx] = qBest;
+					tileQE1[idx] = qE1;
+					tileQE2[idx] = qE2;
 					if (qBest > 0.0)
-					{
-						tileF1[idx] = qE1 / qBest;
-						tileF2[idx] = qE2 / qBest;
-						tileG2Local[idx] = (std::max)(gt.y, (gt.x + gt.y) * tileF2[idx]);
-					}
+						tileG2Local[idx] = (std::max)(gt.y, (gt.x + gt.y) * (qE2 / qBest));
 					else
-					{
 						tileG2Local[idx] = gt.y;
-					}
 				}
 			// A tile's low band changed: its change energy above the coding allowance plus the
 			// mid band's grain level times kLowChangeNoise (plus exact fade AC allowance on confirmed fades).
@@ -601,11 +599,24 @@ namespace TextureRestoreModel
 						}
 					{
 						const size_t tidx = static_cast<size_t>(ty) * tw + tx;
-						const double sNSum = sN1 + sN2;
-						if (tileF2[tidx] > 0.0 || tileF1[tidx] < 1.0)
+						const double qBest = tileQBest[tidx];
+						if (qBest > 0.0)
 						{
-							sN1 = (std::min)(sN1, sNSum * tileF1[tidx]);
-							sN2 = (std::max)(sN2, sNSum * tileF2[tidx]);
+							const double qE1 = tileQE1[tidx], qE2 = tileQE2[tidx];
+							const double f1 = qE1 / qBest, f2 = qE2 / qBest;
+							const double sNSum = sN1 + sN2;
+							if (sNSum > 0.0 && qBest <= kGrainExcess * sNSum)
+							{
+								const double w1 = sN1 / sNSum, w2 = sN2 / sNSum;
+								const double covScale = (std::min)(1.0, (1.0 + std::sqrt(w1 * w2)) / (1.0 + std::sqrt(f1 * f2)));
+								const double nBand = (std::min)(sNSum * covScale, qBest);
+								sN1 = (std::min)(sN1, nBand * f1);
+								sN2 = (std::max)(sN2, nBand * f2);
+							}
+							else
+							{
+								sN1 = (std::min)(sN1, qE1);
+							}
 						}
 					}
 					const double T1 = (std::max)(0.0, sE1 - kGrainExcess * sN1);
@@ -989,9 +1000,20 @@ namespace TextureRestoreModel
 						const float f1 = qE1 / qBest;
 						const float f2 = qE2 / qBest;
 						const float sNSum = sN1 + sN2;
-						sN1 = (std::min)(sN1, sNSum * f1);
-						sN2 = (std::max)(sN2, sNSum * f2);
 						g2Local = (std::max)(gt.y, (gt.x + gt.y) * f2);
+						if (sNSum > 0.0f && qBest <= static_cast<float>(kGrainExcess) * sNSum)
+						{
+							const float w1 = sN1 / sNSum;
+							const float w2 = sN2 / sNSum;
+							const float covScale = (std::min)(1.0f, (1.0f + std::sqrt(w1 * w2)) / (1.0f + std::sqrt(f1 * f2)));
+							const float nBand = (std::min)(sNSum * covScale, qBest);
+							sN1 = (std::min)(sN1, nBand * f1);
+							sN2 = (std::max)(sN2, nBand * f2);
+						}
+						else
+						{
+							sN1 = (std::min)(sN1, qE1);
+						}
 					}
 					const float T1 = (std::max)(0.0f, sE1 - static_cast<float>(kGrainExcess) * sN1);
 					const float T2 = (std::max)(0.0f, sE2 - static_cast<float>(kGrainExcess) * sN2);
