@@ -79,6 +79,13 @@ try {
         }
         if (@($manifest.files | Where-Object { [string]$_.destination -like '*onnxruntime_providers*' }).Count) { throw 'onnxruntime_providers_*.dll must not ship (not on the DirectML load path)' }
     }
+    Check 'manifest ships every tracked file under shaders/ with zero missing shaders' {
+        $repoShaders = @(Get-ChildItem -LiteralPath (Join-Path $repositoryRoot 'shaders') -File | ForEach-Object { "shaders/$($_.Name)" } | Sort-Object)
+        $manifestShaders = @($manifest.files | Where-Object { [string]$_.destination -like 'shaders/*' } | ForEach-Object { [string]$_.destination } | Sort-Object)
+        if ($repoShaders.Count -eq 0) { throw 'no shaders found in repository shaders/' }
+        $missing = @($repoShaders | Where-Object { $manifestShaders -notcontains $_ })
+        if ($missing.Count -gt 0) { throw "missing shaders in release-manifest.json: $($missing -join ', ')" }
+    }
     Check 'thirdPartyRuntime declares ORT 1.24.0.0 -> DirectML and DirectML 1.15.4.0, each with a floor source' {
         $p = @($manifest.thirdPartyRuntime.files)
         if (($p.path -join '|') -ne 'onnxruntime.dll|DirectML.dll') { throw "paths: $($p.path -join '|')" }
