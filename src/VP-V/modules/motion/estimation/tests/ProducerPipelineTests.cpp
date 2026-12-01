@@ -1131,5 +1131,39 @@ namespace VideoProcessorTest
 					L"WaitIdle must wake promptly once consumer finishes the popped item after stale drain");
 			}
 		}
+
+		// Pack 1 Item 3 (02-motion.md F-11): direct unit test for OrderedPublishGate monotonic walk guard
+		// and generation-change watermark reset.
+		TEST_METHOD(OrderedPublishGateRejectsOutOfOrderWalkAndResetsOnGenerationChange)
+		{
+			OrderedPublishGate gate;
+			Assert::IsFalse(gate.HasPublished());
+			Assert::IsFalse(gate.Accept(1, 2, 2), L"non-advancing toSeq <= fromSeq rejected");
+			Assert::IsFalse(gate.Accept(1, 3, 2), L"backward toSeq < fromSeq rejected");
+
+			Assert::IsTrue(gate.Accept(1, 1, 2), L"first pair (1,2) accepted");
+			Assert::IsTrue(gate.HasPublished());
+			Assert::AreEqual<uint64_t>(1, gate.Generation());
+			Assert::AreEqual<uint64_t>(2, gate.LastPublishedTo());
+
+			Assert::IsTrue(gate.Accept(1, 2, 3), L"advancing pair (2,3) accepted");
+			Assert::AreEqual<uint64_t>(3, gate.LastPublishedTo());
+
+			// Negative controls: duplicate and regressing pairs within same generation must be rejected.
+			Assert::IsFalse(gate.Accept(1, 2, 3), L"duplicate pair (2,3) rejected");
+			Assert::IsFalse(gate.Accept(1, 1, 2), L"regressing pair (1,2) rejected");
+			Assert::AreEqual<uint64_t>(3, gate.LastPublishedTo(), L"rejected pairs leave watermark unchanged");
+
+			Assert::IsTrue(gate.Accept(1, 4, 5), L"re-seeded advancing pair (4,5) accepted");
+			Assert::AreEqual<uint64_t>(5, gate.LastPublishedTo());
+
+			// Generation change resets watermark cleanly while rejecting older generations.
+			gate.SetGeneration(2);
+			Assert::IsFalse(gate.HasPublished());
+			Assert::AreEqual<uint64_t>(2, gate.Generation());
+			Assert::IsFalse(gate.Accept(1, 9, 10), L"older generation rejected after SetGeneration(2)");
+			Assert::IsTrue(gate.Accept(2, 1, 2), L"low sequence pair (1,2) accepted on new generation 2");
+			Assert::AreEqual<uint64_t>(2, gate.LastPublishedTo());
+		}
 	};
 }

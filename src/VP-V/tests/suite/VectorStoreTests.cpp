@@ -347,45 +347,57 @@ namespace MotionAheadRgbLumaTest
 					pr[3] = static_cast<uint8_t>(b0); pr[4] = static_cast<uint8_t>((b0 >> 8) | ((r1 & 0xf) << 4)); pr[5] = static_cast<uint8_t>(r1 >> 4);
 					pr[6] = static_cast<uint8_t>(g1); pr[7] = static_cast<uint8_t>((g1 >> 8) | ((b1 & 0xf) << 4)); pr[8] = static_cast<uint8_t>(b1 >> 4);
 				}
-			// r210: big-endian words, 10-bit RGB (the 12-bit values / 4).
+			// r210: big-endian words, limited 10-bit RGB [64..960] matching full-range R12 [0..4095].
 			auto r210 = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(W) * 4 * H, 0);
+			auto r210Le = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(W) * 4 * H, 0);
+			auto toR210 = [](unsigned v12) -> uint32_t {
+				return 64u + (v12 * 896u + 2047u) / 4095u;
+			};
 			for (int y = 0; y < H; ++y)
 				for (int x = 0; x < W; ++x)
 				{
-					const uint32_t word = ((rgb12(x, y, 0) >> 2) << 20) | ((rgb12(x, y, 1) >> 2) << 10) | (rgb12(x, y, 2) >> 2);
+					const uint32_t word = (toR210(rgb12(x, y, 0)) << 20) | (toR210(rgb12(x, y, 1)) << 10) | toR210(rgb12(x, y, 2));
 					uint8_t* px = &(*r210)[(static_cast<size_t>(y) * W + x) * 4];
 					px[0] = static_cast<uint8_t>(word >> 24); px[1] = static_cast<uint8_t>(word >> 16); px[2] = static_cast<uint8_t>(word >> 8); px[3] = static_cast<uint8_t>(word);
+					uint8_t* pxLe = &(*r210Le)[(static_cast<size_t>(y) * W + x) * 4];
+					pxLe[0] = px[3]; pxLe[1] = px[2]; pxLe[2] = px[1]; pxLe[3] = px[0];
 				}
 			auto source = [&](const std::shared_ptr<std::vector<uint8_t>>& bytes, size_t rowBytes, VideoFrameEncoding encoding) {
 				AnalysisLumaSource s;
 				s.data = bytes->data(); s.dataBytes = bytes->size(); s.width = W; s.height = H; s.rowBytes = rowBytes;
-				s.format = AnalysisLumaFormat::NativeRgb; s.encoding = encoding; s.backingOwner = bytes;
+				s.format = AnalysisLumaFormat::NativeRgb; s.encoding = encoding; s.limitedDomain = true; s.backingOwner = bytes;
 				return s;
 			};
-			std::vector<uint8_t> a, b, c;
-			int w1 = 0, h1 = 0, w2 = 0, h2 = 0, w3 = 0, h3 = 0;
+			std::vector<uint8_t> a, b, c, cLe;
+			int w1 = 0, h1 = 0, w2 = 0, h2 = 0, w3 = 0, h3 = 0, wLe = 0, hLe = 0;
 			Assert::IsTrue(MotionAhead::HalfLuma8(source(r12b, static_cast<size_t>(W / 8) * 36, VideoFrameEncoding::R12B), a, w1, h1), L"R12B");
 			Assert::IsTrue(MotionAhead::HalfLuma8(source(r12l, static_cast<size_t>(W / 2) * 9, VideoFrameEncoding::R12L), b, w2, h2), L"R12L");
 			Assert::IsTrue(MotionAhead::HalfLuma8(source(r210, static_cast<size_t>(W) * 4, VideoFrameEncoding::R210), c, w3, h3), L"r210");
-			int maxAB = 0, maxAC = 0, maxRef = 0;
+			Assert::IsTrue(MotionAhead::HalfLuma8(source(r210Le, static_cast<size_t>(W) * 4, VideoFrameEncoding::R210), cLe, wLe, hLe), L"r210 byte-reversed negative control");
+			int maxAB = 0, maxAC = 0, maxRef = 0, maxLeDiff = 0;
 			for (int y = 0; y < h1; ++y)
 				for (int x = 0; x < w1; ++x)
 				{
 					const size_t i = static_cast<size_t>(y) * w1 + x;
 					maxAB = (std::max)(maxAB, std::abs(a[i] - b[i]));
 					maxAC = (std::max)(maxAC, std::abs(a[i] - c[i]));
-					// The reference: (R + 2G + B) / 4 of the 2 x 2 pixels, in 8-bit.
-					double ref = 0;
+					maxLeDiff = (std::max)(maxLeDiff, std::abs(a[i] - cLe[i]));
+					// Shared BT.709 limited-domain luma reference (OD 11-15 11:11 (3), MAP-RGB-LUMA-PROXY):
+					// Y_limited_10 = 64 + 876 * (0.2126*R + 0.7152*G + 0.0722*B) / 4095, then 2x2 box >> 4.
+					double ref10 = 0.0;
 					for (int k = 0; k < 4; ++k)
 					{
 						const int px = 2 * x + (k & 1), py = 2 * y + (k >> 1);
-						ref += (rgb12(px, py, 0) + 2.0 * rgb12(px, py, 1) + rgb12(px, py, 2)) / 4.0;
+						const double yNorm = (0.2126 * rgb12(px, py, 0) + 0.7152 * rgb12(px, py, 1) + 0.0722 * rgb12(px, py, 2)) / 4095.0;
+						ref10 += 64.0 + 876.0 * yNorm;
 					}
-					maxRef = (std::max)(maxRef, std::abs(static_cast<int>(a[i]) - static_cast<int>(std::lround(ref / 4.0 / 16.0))));
+					maxRef = (std::max)(maxRef, std::abs(static_cast<int>(a[i]) - static_cast<int>(std::lround(ref10 / 16.0))));
 				}
 			Assert::AreEqual(0, maxAB, L"R12B = R12L");
 			Assert::IsTrue(maxAC <= 1, L"r210 (10-bit) within one 8-bit step");
-			Assert::IsTrue(maxRef <= 1, L"the luma is (R + 2G + B) / 4 of the 2 x 2 pixels");
+			Assert::IsTrue(maxRef <= 1, L"the luma matches BT.709 limited-domain 2x2 box (MAP-RGB-LUMA-PROXY)");
+			// Same-input negative control (Rule 3): byte-reversed (little-endian) R210 corrupts unpack cleanly.
+			Assert::IsTrue(maxLeDiff > 32, L"negative control: little-endian R210 must diverge strongly (> 32 LSB)");
 		}
 	};
 }

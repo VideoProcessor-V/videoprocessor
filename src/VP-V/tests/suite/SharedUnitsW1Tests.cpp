@@ -235,7 +235,7 @@ namespace SharedUnitsW1TestsNs2
 		TEST_METHOD(UnitVersionsAreStampedAndMatchTheCatalog)
 		{
 			Assert::AreEqual(VpSkeleton::Catalog::kExpectedStatsUnit, VpUnit::SourceStats::kUnitVersion);
-			Assert::AreEqual(5u, VpUnit::CutFadeJudge::kUnitVersion);   // WAIVER-U7ACC-STATS-V2: 2 = T2 sequence law; WAIVER-U7FADE-V3: 3 = multi-frame fade + partial reset; v4 = 576-cell spatial affine fade law; WAIVER-W23-U7-V5: v5 = D4/D5/D6/D8 derived fade & veto rules
+			Assert::AreEqual(6u, VpUnit::CutFadeJudge::kUnitVersion);   // 2 = T2 sequence law; 3 = multi-frame fade + partial reset; 4 = 576-cell spatial affine fade law; 5 = D4/D5/D6/D8 derived fade & veto rules; 6 = U7_FADE_CONFIRMED confirmed-fade lag-gate parity with FadeFit (3ad95bc94)
 			Assert::AreEqual(1u, VpUnit::PictureRect::kUnitVersion);
 			Assert::AreEqual(1u, VpUnit::SourceQuality::kUnitVersion);
 			Assert::AreEqual(VpUnit::SourceStats::kUnitVersion, VpUnit::SourceStats::kRecordVersion);
@@ -590,15 +590,15 @@ namespace SharedUnitsW1TestsNs2
 			// The consumers splice them between their own literals; the assembled kernels were proven byte-identical to the
 			// base kernels (FRAME_TRUST_HEADER 0xedb5867b62f3e7ef, FRAME_TRUST_BODY 0x9176fb9f871b0785, FINAL_BODY 0x277cc1c561dab52c).
 			Assert::AreEqual(0x7367db684e7dc866ull, Fnv1a(VpUnit::CutFadeJudge::FadeKernelHeader()));
-			Assert::AreEqual(0x6a601db07243f0a4ull, Fnv1a(VpUnit::CutFadeJudge::FadeKernelBody()));
+			Assert::AreEqual(0xfed8dd8049f7aceeull, Fnv1a(VpUnit::CutFadeJudge::FadeKernelBody()));
 			Assert::AreEqual(0xdf5b6d4b82520110ull, Fnv1a(VpUnit::SourceStats::CoarseHistHeader()));
 			Assert::AreEqual(0x1ae6594f0419f53bull, Fnv1a(VpUnit::SourceStats::CoarseHistBody()));
 			Assert::AreEqual(0x28b8a668c74cf3dbull, Fnv1a(VpUnit::CutFadeJudge::TrustCutRegionalLine()));
 			Assert::AreEqual(0x10da1f9152c0e32cull, Fnv1a(VpUnit::CutFadeJudge::TrustCutPlainLine()));
 			// WAIVER-W23-M1-7-MEANSTEP-RETIRE: MeanStepCutLine() retired (0 prod callers since AdaptiveDownscale moved to U7).
 			// WAIVER-U7ACC-STATS-V2: the kernel pieces above are unchanged; version 2 is the T2 sequence law, not these texts.
-			// WAIVER-U7FADE-V3: version 3 is the CPU fade law and its keep; version 4 is the 576-cell spatial affine fade law; version 5 (WAIVER-W23-U7-V5) is the D4/D5/D6/D8 CPU fade & veto upgrades; the kernel pieces above are still unchanged.
-			Assert::AreEqual(5u, VpUnit::CutFadeJudge::kUnitVersion, L"kernel text byte-identical; 2 = T2 sequence law, 3 = CPU fade law + partial reset, 4 = 576-cell spatial affine fade law, 5 = D4/D5/D6/D8 CPU fade & veto rules");
+			// WAIVER-U7FADE-V3: version 3 is the CPU fade law and its keep; version 4 is the 576-cell spatial affine fade law; version 5 (WAIVER-W23-U7-V5) is the D4/D5/D6/D8 CPU fade & veto upgrades; version 6 adds #ifdef U7_FADE_CONFIRMED confirmed-fade lag-gate parity with FadeFit (3ad95bc94).
+			Assert::AreEqual(6u, VpUnit::CutFadeJudge::kUnitVersion, L"2 = T2 sequence law, 3 = CPU fade law + partial reset, 4 = 576-cell spatial affine fade law, 5 = D4/D5/D6/D8 CPU fade & veto rules, 6 = U7_FADE_CONFIRMED confirmed-fade lag-gate parity with FadeFit (3ad95bc94)");
 		}
 
 		TEST_METHOD(FadeFitIsIdenticalToTheFrozenCopy)
@@ -648,9 +648,52 @@ namespace SharedUnitsW1TestsNs2
 			Assert::IsTrue(body.find("sa > 1.0 && sb > 1.0") != std::string::npos);
 			Assert::IsTrue(body.find(": 1e9;") != std::string::npos && body.find("max(sa, 1e-3)") != std::string::npos);
 			Assert::IsTrue(body.find("abs(d) > fade_lo && abs(d) < fade_hi") != std::string::npos, L"the window arrives as the fade_lo / fade_hi uniforms");
+			Assert::IsTrue(body.find("#ifdef U7_FADE_CONFIRMED") != std::string::npos, L"FadeKernelBody carries U7_FADE_CONFIRMED guard");
+			Assert::IsTrue(body.find("bool fade_on = scaled && abs(d) > fade_lo && abs(d) < fade_hi && sa > 1.0 && sb > 1.0;") != std::string::npos,
+				L"U7_FADE_CONFIRMED branch skips prev-step lag gate while keeping scaled/step/spread laws");
+			Assert::IsTrue(body.find("bool fade_on = scaled && abs(d) > fade_lo && abs(d) < fade_hi && abs(prev.w) > fade_lo && sign(d) == sign(prev.w) && sa > 1.0 && sb > 1.0;") != std::string::npos,
+				L"unconfirmed branch retains 2-pair prev-step lag gate");
 			const FadeParams defaults;
 			Assert::AreEqual(kFadeMinStepCodes, defaults.minStepCodes); Assert::AreEqual(kFadeMaxStepCodes, defaults.maxStepCodes);
 			Assert::AreEqual(kFadeMinBlack, defaults.minBlack); Assert::AreEqual(kFadeMaxBlack, defaults.maxBlack);
+			Assert::IsFalse(defaults.u7FadeConfirmed);
+		}
+
+		TEST_METHOD(FadeFitConfirmedModeMatchesU7FadeConfirmedKernelContract)
+		{
+			using namespace VpUnit::CutFadeJudge;
+			// Genuine darkening fade about studio black 16 (g = 0.9), on pair 1 (previousStep = 0) and reversed (+5).
+			FadeIn pair1;
+			pair1.meanA = 100.0f;
+			pair1.spreadA = 30.0f;
+			pair1.meanB = 16.0f + 0.9f * (100.0f - 16.0f);
+			pair1.spreadB = 27.0f;
+			pair1.previousStep = 0.0f;
+
+			FadeIn reversed = pair1;
+			reversed.previousStep = +5.0f;
+
+			// Confirmed leg (u7FadeConfirmed == true): skips 2-pair lag gate on both pair1 and reversed.
+			FadeParams confirmed;
+			confirmed.u7FadeConfirmed = true;
+			const FadeOut c1 = FadeFit(pair1, confirmed);
+			Assert::IsTrue(c1.fading, L"u7FadeConfirmed engages immediately on pair 1");
+			Assert::AreEqual(30.0f / 27.0f, c1.gain, 1e-5f);
+			Assert::AreEqual(pair1.meanA, c1.gain * pair1.meanB + c1.offset, 1e-3f);
+			const FadeOut cRev = FadeFit(reversed, confirmed);
+			Assert::IsTrue(cRev.fading, L"u7FadeConfirmed ignores reversed previousStep");
+
+			// Same-input negative control 1 (Rule 3): unconfirmed mode (default u7FadeConfirmed == false) MUST
+			// reject both pair1 (previousStep == 0) and reversed (previousStep == +5) on the exact same FadeIn.
+			FadeParams unconfirmed;
+			Assert::IsFalse(unconfirmed.u7FadeConfirmed);
+			Assert::IsFalse(FadeFit(pair1, unconfirmed).fading, L"negative control: unconfirmed rejects pair 1 (previousStep == 0)");
+			Assert::IsFalse(FadeFit(reversed, unconfirmed).fading, L"negative control: unconfirmed rejects opposite-sign previousStep");
+
+			// Second negative control: pure pan (spreadB == spreadA -> g == 1.0, unscaled) MUST stay false even when u7FadeConfirmed == true.
+			FadeIn pan = pair1;
+			pan.spreadB = pan.spreadA;
+			Assert::IsFalse(FadeFit(pan, confirmed).fading, L"negative control: pure pan must not trigger fading even under u7FadeConfirmed");
 		}
 
 		TEST_METHOD(CoarseHistogramLawAndItsKernel)

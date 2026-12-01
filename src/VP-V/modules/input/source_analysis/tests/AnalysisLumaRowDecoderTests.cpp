@@ -1,0 +1,697 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Direct unit tests for AnalysisLumaRowDecoder.cpp (MapsToLimitedDomain, SampleLumaRow,
+// SampleLuma, LumaPlaneRow, PlaneLuma, and PreparePackedDolbyVisionAnalysisFrame). CPU only.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "CppUnitTest.h"
+
+#include <AnalysisFrame.h>
+#include <AnalysisLumaSource.h>
+#include <vprenderer/DolbyVisionTunnelUnpackReference.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+using namespace Vpv::AnalysisDomain;
+
+bool PreparePackedDolbyVisionAnalysisFrame(
+	const AnalysisFrameInput& input,
+	AnalysisLumaSource& backing,
+	PreparedAnalysisFrame& result);
+
+namespace Tests
+{
+	namespace
+	{
+		void WriteLittleEndian16(uint8_t* dst, uint16_t value)
+		{
+			dst[0] = static_cast<uint8_t>(value & 0xffu);
+			dst[1] = static_cast<uint8_t>((value >> 8) & 0xffu);
+		}
+
+		void WriteLittleEndian32(uint8_t* dst, uint32_t value)
+		{
+			dst[0] = static_cast<uint8_t>(value & 0xffu);
+			dst[1] = static_cast<uint8_t>((value >> 8) & 0xffu);
+			dst[2] = static_cast<uint8_t>((value >> 16) & 0xffu);
+			dst[3] = static_cast<uint8_t>((value >> 24) & 0xffu);
+		}
+
+		void WriteBigEndian32(uint8_t* dst, uint32_t value)
+		{
+			dst[0] = static_cast<uint8_t>((value >> 24) & 0xffu);
+			dst[1] = static_cast<uint8_t>((value >> 16) & 0xffu);
+			dst[2] = static_cast<uint8_t>((value >> 8) & 0xffu);
+			dst[3] = static_cast<uint8_t>(value & 0xffu);
+		}
+
+		// Build a P010, P210, or DecodedDolbyVision422 buffer containing `lumaAt(x, y)`.
+		std::vector<uint8_t> BuildPlanar16(
+			AnalysisLumaFormat format,
+			int width,
+			int height,
+			const std::vector<uint16_t>& lumaCodes)
+		{
+			const size_t rowBytes = static_cast<size_t>(width) * 2;
+			const size_t chromaHeight = format == AnalysisLumaFormat::P010 ?
+				static_cast<size_t>(height / 2) : static_cast<size_t>(height);
+			std::vector<uint8_t> bytes(rowBytes * static_cast<size_t>(height) + rowBytes * chromaHeight, 0);
+			for (int y = 0; y < height; ++y)
+				for (int x = 0; x < width; ++x)
+				{
+					const uint16_t code = lumaCodes[static_cast<size_t>(y) * width + x] & 0x3ffu;
+					WriteLittleEndian16(bytes.data() + static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x) * 2,
+						static_cast<uint16_t>(code << 6));
+				}
+			const size_t chromaOffset = rowBytes * static_cast<size_t>(height);
+			for (size_t y = 0; y < chromaHeight; ++y)
+				for (int x = 0; x < width; ++x)
+					WriteLittleEndian16(bytes.data() + chromaOffset + y * rowBytes + static_cast<size_t>(x) * 2,
+						static_cast<uint16_t>(512u << 6));
+			return bytes;
+		}
+
+		std::vector<uint8_t> BuildUyvy(int width, int height, const std::vector<uint16_t>& lumaCodes)
+		{
+			const size_t rowBytes = static_cast<size_t>(width) * 2;
+			std::vector<uint8_t> bytes(rowBytes * static_cast<size_t>(height), 128);
+			for (int y = 0; y < height; ++y)
+				for (int x = 0; x < width; ++x)
+				{
+					const uint8_t y8 = static_cast<uint8_t>((lumaCodes[static_cast<size_t>(y) * width + x] >> 2) & 0xffu);
+					bytes[static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x / 2) * 4 + ((x & 1) ? 3 : 1)] = y8;
+				}
+			return bytes;
+		}
+
+		std::vector<uint8_t> BuildV210(int width, int height, const std::vector<uint16_t>& lumaCodes)
+		{
+			const size_t groupsPerRow = (static_cast<size_t>(width) + 5) / 6;
+			const size_t rowBytes = groupsPerRow * 16;
+			std::vector<uint8_t> bytes(rowBytes * static_cast<size_t>(height), 0);
+			static constexpr int lumaWord[6] = { 0, 1, 1, 2, 3, 3 };
+			static constexpr int lumaShift[6] = { 10, 0, 20, 10, 0, 20 };
+			for (int y = 0; y < height; ++y)
+			{
+				for (size_t g = 0; g < groupsPerRow; ++g)
+				{
+					uint32_t words[4] = {
+						512u | (512u << 20),
+						512u << 10,
+						512u | (512u << 20),
+						512u << 10
+					};
+					for (int k = 0; k < 6; ++k)
+					{
+						const int x = static_cast<int>(g * 6 + k);
+						const uint32_t code = x < width ? (lumaCodes[static_cast<size_t>(y) * width + x] & 0x3ffu) : 64u;
+						words[lumaWord[k]] |= (code << lumaShift[k]);
+					}
+					uint8_t* dst = bytes.data() + static_cast<size_t>(y) * rowBytes + g * 16;
+					for (int w = 0; w < 4; ++w)
+						WriteLittleEndian32(dst + w * 4, words[w]);
+				}
+			}
+			return bytes;
+		}
+
+		// Pack 8 pixels (12-bit RGB each) into one 36-byte R12B block (inverse of ReadR12BPixel).
+		void PackR12BBlock(uint8_t* block, const uint16_t rgb[8][3])
+		{
+			auto setByte = [block](int word, int idx, uint8_t val) { block[word * 4 + idx] = val; };
+			setByte(0, 3, static_cast<uint8_t>(rgb[0][0] & 0xffu));
+			setByte(0, 2, static_cast<uint8_t>(((rgb[0][0] >> 8) & 0x0fu) | ((rgb[0][1] & 0x0fu) << 4)));
+			setByte(0, 1, static_cast<uint8_t>((rgb[0][1] >> 4) & 0xffu));
+			setByte(0, 0, static_cast<uint8_t>(rgb[0][2] & 0xffu));
+
+			setByte(1, 3, static_cast<uint8_t>(((rgb[0][2] >> 8) & 0x0fu) | ((rgb[1][0] & 0x0fu) << 4)));
+			setByte(1, 2, static_cast<uint8_t>((rgb[1][0] >> 4) & 0xffu));
+			setByte(1, 1, static_cast<uint8_t>(rgb[1][1] & 0xffu));
+			setByte(1, 0, static_cast<uint8_t>(((rgb[1][1] >> 8) & 0x0fu) | ((rgb[1][2] & 0x0fu) << 4)));
+
+			setByte(2, 3, static_cast<uint8_t>((rgb[1][2] >> 4) & 0xffu));
+			setByte(2, 2, static_cast<uint8_t>(rgb[2][0] & 0xffu));
+			setByte(2, 1, static_cast<uint8_t>(((rgb[2][0] >> 8) & 0x0fu) | ((rgb[2][1] & 0x0fu) << 4)));
+			setByte(2, 0, static_cast<uint8_t>((rgb[2][1] >> 4) & 0xffu));
+
+			setByte(3, 3, static_cast<uint8_t>(rgb[2][2] & 0xffu));
+			setByte(3, 2, static_cast<uint8_t>(((rgb[2][2] >> 8) & 0x0fu) | ((rgb[3][0] & 0x0fu) << 4)));
+			setByte(3, 1, static_cast<uint8_t>((rgb[3][0] >> 4) & 0xffu));
+			setByte(3, 0, static_cast<uint8_t>(rgb[3][1] & 0xffu));
+
+			setByte(4, 3, static_cast<uint8_t>(((rgb[3][1] >> 8) & 0x0fu) | ((rgb[3][2] & 0x0fu) << 4)));
+			setByte(4, 2, static_cast<uint8_t>((rgb[3][2] >> 4) & 0xffu));
+			setByte(4, 1, static_cast<uint8_t>(rgb[4][0] & 0xffu));
+			setByte(4, 0, static_cast<uint8_t>(((rgb[4][0] >> 8) & 0x0fu) | ((rgb[4][1] & 0x0fu) << 4)));
+
+			setByte(5, 3, static_cast<uint8_t>((rgb[4][1] >> 4) & 0xffu));
+			setByte(5, 2, static_cast<uint8_t>(rgb[4][2] & 0xffu));
+			setByte(5, 1, static_cast<uint8_t>(((rgb[4][2] >> 8) & 0x0fu) | ((rgb[5][0] & 0x0fu) << 4)));
+			setByte(5, 0, static_cast<uint8_t>((rgb[5][0] >> 4) & 0xffu));
+
+			setByte(6, 3, static_cast<uint8_t>(rgb[5][1] & 0xffu));
+			setByte(6, 2, static_cast<uint8_t>(((rgb[5][1] >> 8) & 0x0fu) | ((rgb[5][2] & 0x0fu) << 4)));
+			setByte(6, 1, static_cast<uint8_t>((rgb[5][2] >> 4) & 0xffu));
+			setByte(6, 0, static_cast<uint8_t>(rgb[6][0] & 0xffu));
+
+			setByte(7, 3, static_cast<uint8_t>(((rgb[6][0] >> 8) & 0x0fu) | ((rgb[6][1] & 0x0fu) << 4)));
+			setByte(7, 2, static_cast<uint8_t>((rgb[6][1] >> 4) & 0xffu));
+			setByte(7, 1, static_cast<uint8_t>(rgb[6][2] & 0xffu));
+			setByte(7, 0, static_cast<uint8_t>(((rgb[6][2] >> 8) & 0x0fu) | ((rgb[7][0] & 0x0fu) << 4)));
+
+			setByte(8, 3, static_cast<uint8_t>((rgb[7][0] >> 4) & 0xffu));
+			setByte(8, 2, static_cast<uint8_t>(rgb[7][1] & 0xffu));
+			setByte(8, 1, static_cast<uint8_t>(((rgb[7][1] >> 8) & 0x0fu) | ((rgb[7][2] & 0x0fu) << 4)));
+			setByte(8, 0, static_cast<uint8_t>((rgb[7][2] >> 4) & 0xffu));
+		}
+
+		void VerifySourceRowParity(const AnalysisLumaSource& source, const wchar_t* tag)
+		{
+			Assert::IsTrue(source.IsValid(), tag);
+
+			// (a) Full row + non-multiple-of-4 sub-row slices (x0=1, count=7 and x0=0, count=11) vs Sample().
+			const int slices[][2] = { { 0, source.width }, { 1, 7 }, { 0, 11 } };
+			for (int y = 0; y < source.height; ++y)
+			{
+				for (const auto& sl : slices)
+				{
+					const int x0 = sl[0], count = sl[1];
+					std::vector<uint16_t> row(static_cast<size_t>(count), 0xFFFFu);
+					Assert::IsTrue(source.SampleLumaRow(x0, y, count, row.data()), tag);
+					for (int i = 0; i < count; ++i)
+					{
+						AnalysisLumaSample expected{};
+						Assert::IsTrue(source.Sample(x0 + i, y, expected), tag);
+						Assert::AreEqual<unsigned>(expected.luma, row[static_cast<size_t>(i)], tag);
+
+						uint16_t viaSampleLuma = 0xFFFFu;
+						Assert::IsTrue(source.SampleLuma(x0 + i, y, viaSampleLuma), tag);
+						Assert::AreEqual<unsigned>(expected.luma, viaSampleLuma, tag);
+					}
+				}
+
+				if (source.format == AnalysisLumaFormat::P010 ||
+					source.format == AnalysisLumaFormat::P210 ||
+					source.format == AnalysisLumaFormat::DecodedDolbyVision422)
+				{
+					const uint16_t* planeRow = source.LumaPlaneRow(y);
+					Assert::IsNotNull(planeRow, tag);
+					for (int x = 0; x < source.width; ++x)
+					{
+						AnalysisLumaSample expected{};
+						Assert::IsTrue(source.Sample(x, y, expected), tag);
+						Assert::AreEqual<unsigned>(expected.luma, source.PlaneLuma(static_cast<uint16_t>(planeRow[x] >> 6)), tag);
+					}
+				}
+			}
+
+			// (b) SharedLuma plane bound & published: SampleLuma must match per-pixel Sample() bit-exact.
+			AnalysisLumaSource withPlane = source;
+			auto plane = std::make_shared<AnalysisLumaPlane>();
+			Assert::IsTrue(plane->TryClaim(), tag);
+			plane->Bind(withPlane);
+			plane->codes.resize(static_cast<size_t>(withPlane.width) * static_cast<size_t>(withPlane.height), 0);
+			for (int y = 0; y < withPlane.height; ++y)
+				Assert::IsTrue(withPlane.SampleLumaRow(0, y, withPlane.width,
+					plane->codes.data() + static_cast<size_t>(y) * static_cast<size_t>(withPlane.width)), tag);
+			plane->Publish();
+			withPlane.sharedLuma = plane;
+			for (int y = 0; y < withPlane.height; ++y)
+			{
+				Assert::IsNotNull(withPlane.SharedLumaRow(y), tag);
+				for (int x = 0; x < withPlane.width; ++x)
+				{
+					AnalysisLumaSample expected{};
+					uint16_t luma = 0xFFFFu;
+					Assert::IsTrue(withPlane.Sample(x, y, expected), tag);
+					Assert::IsTrue(withPlane.SampleLuma(x, y, luma), tag);
+					Assert::AreEqual<unsigned>(expected.luma, luma, tag);
+				}
+			}
+
+			// (c) Invalid-argument refusal.
+			uint16_t scratch[16] = {};
+			Assert::IsFalse(source.SampleLumaRow(0, 0, 1, nullptr), L"null output refused");
+			Assert::IsFalse(source.SampleLumaRow(0, 0, -1, scratch), L"negative count refused");
+			Assert::IsFalse(source.SampleLumaRow(-1, 0, 1, scratch), L"negative x0 refused");
+			Assert::IsFalse(source.SampleLumaRow(source.width - 2, 0, 3, scratch), L"x0 + count > width refused");
+			Assert::IsFalse(source.SampleLumaRow(0, -1, 1, scratch), L"y < 0 refused");
+			Assert::IsFalse(source.SampleLumaRow(0, source.height, 1, scratch), L"y >= height refused");
+		}
+	}
+
+	TEST_CLASS(AnalysisLumaRowDecoderTests)
+	{
+	public:
+		// Primary RED -> GREEN + same-input negative control (Rule 3):
+		// On the Original pathway (limitedDomain == false), YCbCr formats MUST NOT remap codes even if
+		// fullRangeYuv == true; flipping ONLY limitedDomain = true on the exact same pixel buffer MUST remap.
+		TEST_METHOD(OriginalPathwayNeverRemapsYuvEvenWhenFullRangeYuvFlagIsSet)
+		{
+			constexpr int W = 6, H = 2;
+			const std::vector<uint16_t> codes = {
+				0, 512, 1023, 0, 512, 1023,
+				0, 512, 1023, 0, 512, 1023
+			};
+
+			struct Case {
+				AnalysisLumaFormat fmt;
+				VideoFrameEncoding enc;
+				bool isEightBit;
+				const wchar_t* name;
+			};
+			const Case cases[] = {
+				{ AnalysisLumaFormat::P010, VideoFrameEncoding::V210, false, L"P010" },
+				{ AnalysisLumaFormat::P210, VideoFrameEncoding::V210, false, L"P210" },
+				{ AnalysisLumaFormat::DecodedDolbyVision422, VideoFrameEncoding::R210, false, L"DecodedDV422" },
+				{ AnalysisLumaFormat::NativeYuv422, VideoFrameEncoding::UYVY, true, L"UYVY" },
+				{ AnalysisLumaFormat::NativeYuv422, VideoFrameEncoding::HDYC, true, L"HDYC" },
+				{ AnalysisLumaFormat::NativeYuv422, VideoFrameEncoding::V210, false, L"V210" },
+			};
+
+			for (const Case& c : cases)
+			{
+				std::vector<uint8_t> bytes;
+				size_t rowBytes = 0, chromaRowBytes = 0;
+				if (c.fmt == AnalysisLumaFormat::P010 || c.fmt == AnalysisLumaFormat::P210 ||
+					c.fmt == AnalysisLumaFormat::DecodedDolbyVision422)
+				{
+					bytes = BuildPlanar16(c.fmt, W, H, codes);
+					rowBytes = static_cast<size_t>(W) * 2;
+					chromaRowBytes = rowBytes;
+				}
+				else if (c.enc == VideoFrameEncoding::UYVY || c.enc == VideoFrameEncoding::HDYC)
+				{
+					bytes = BuildUyvy(W, H, codes);
+					rowBytes = static_cast<size_t>(W) * 2;
+				}
+				else
+				{
+					bytes = BuildV210(W, H, codes);
+					rowBytes = ((static_cast<size_t>(W) + 5) / 6) * 16;
+				}
+
+				AnalysisLumaSource src{};
+				src.data = bytes.data();
+				src.dataBytes = bytes.size();
+				src.width = W;
+				src.height = H;
+				src.rowBytes = rowBytes;
+				src.chromaRowBytes = chromaRowBytes;
+				src.format = c.fmt;
+				src.encoding = c.enc;
+				src.colorspace = ColorSpace::REC_709;
+				src.range = AnalysisLumaRange::Full;
+				src.fullRangeYuv = true;
+				src.limitedDomain = false;
+
+				const uint16_t rawWhite = c.isEightBit ? 1020u : 1023u;
+				const uint16_t mappedWhite = c.isEightBit ? FullLumaToLimited(1020, 1) : 940u;
+
+				// Original pathway (limitedDomain == false): unmapped codes preserved bit-exact.
+				Assert::IsFalse(src.MapsToLimitedDomain(), c.name);
+				Assert::IsTrue(src.CodesFullRange(), c.name);
+				Assert::IsTrue(src.CodesRange() == AnalysisLumaRange::Full, c.name);
+
+				uint16_t rowOrig[3] = { 0xFFFFu, 0xFFFFu, 0xFFFFu };
+				Assert::IsTrue(src.SampleLumaRow(0, 0, 3, rowOrig), c.name);
+				Assert::AreEqual<unsigned>(0u, rowOrig[0], c.name);
+				Assert::AreEqual<unsigned>(512u, rowOrig[1], c.name);
+				Assert::AreEqual<unsigned>(rawWhite, rowOrig[2], c.name);
+				Assert::AreEqual<unsigned>(0u, src.PlaneLuma(0), c.name);
+				Assert::AreEqual<unsigned>(512u, src.PlaneLuma(512), c.name);
+				Assert::AreEqual<unsigned>(1023u, src.PlaneLuma(1023), c.name);
+
+				// Same-input negative control (Rule 3): flip ONLY limitedDomain = true on exact same buffer.
+				src.limitedDomain = true;
+				Assert::IsTrue(src.MapsToLimitedDomain(), c.name);
+				Assert::IsFalse(src.CodesFullRange(), c.name);
+				Assert::IsTrue(src.CodesRange() == AnalysisLumaRange::Limited, c.name);
+
+				uint16_t rowLimited[3] = { 0xFFFFu, 0xFFFFu, 0xFFFFu };
+				Assert::IsTrue(src.SampleLumaRow(0, 0, 3, rowLimited), c.name);
+				Assert::AreEqual<unsigned>(64u, rowLimited[0], c.name);
+				Assert::AreEqual<unsigned>(502u, rowLimited[1], c.name);
+				Assert::AreEqual<unsigned>(mappedWhite, rowLimited[2], c.name);
+				Assert::AreNotEqual<unsigned>(rowOrig[0], rowLimited[0], L"negative control: limitedDomain must remap black");
+				Assert::AreNotEqual<unsigned>(rowOrig[1], rowLimited[1], L"negative control: limitedDomain must remap mid");
+				Assert::AreNotEqual<unsigned>(rowOrig[2], rowLimited[2], L"negative control: limitedDomain must remap white");
+				Assert::AreEqual<unsigned>(64u, src.PlaneLuma(0), c.name);
+				Assert::AreEqual<unsigned>(502u, src.PlaneLuma(512), c.name);
+				Assert::AreEqual<unsigned>(940u, src.PlaneLuma(1023), c.name);
+			}
+		}
+
+		// Bit-exact parity between SampleLumaRow, SampleLuma (with/without SharedLuma), LumaPlaneRow+PlaneLuma,
+		// and per-pixel Sample() across all 15 format/encoding combinations, 3 colorspaces, and non-4-aligned slices.
+		TEST_METHOD(SampleLumaRowMatchesPerPixelSampleAcrossAllFormatsAndTails)
+		{
+			constexpr int W = 16, H = 2;
+			std::vector<uint16_t> yCodes(static_cast<size_t>(W) * H);
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+					yCodes[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>(((x * 67 + y * 211) * 7) & 0x3ff);
+
+			const ColorSpace spaces[] = { ColorSpace::REC_709, ColorSpace::BT_2020, ColorSpace::REC_601_525 };
+
+			// 1-3: Planar 16-bit YCbCr formats (P010, P210, DecodedDolbyVision422)
+			for (AnalysisLumaFormat fmt : { AnalysisLumaFormat::P010, AnalysisLumaFormat::P210, AnalysisLumaFormat::DecodedDolbyVision422 })
+			{
+				const std::vector<uint8_t> bytes = BuildPlanar16(fmt, W, H, yCodes);
+				for (ColorSpace cs : spaces)
+					for (int lim = 0; lim < 2; ++lim)
+						for (int isFull = 0; isFull < 2; ++isFull)
+						{
+							AnalysisLumaSource s{};
+							s.data = bytes.data();
+							s.dataBytes = bytes.size();
+							s.width = W;
+							s.height = H;
+							s.rowBytes = static_cast<size_t>(W) * 2;
+							s.chromaRowBytes = s.rowBytes;
+							s.format = fmt;
+							s.encoding = VideoFrameEncoding::V210;
+							s.colorspace = cs;
+							s.range = isFull ? AnalysisLumaRange::Full : AnalysisLumaRange::Limited;
+							s.limitedDomain = lim != 0;
+							s.fullRangeYuv = (lim != 0) && (isFull != 0);
+							VerifySourceRowParity(s, L"Planar16");
+						}
+			}
+
+			// 4-6: NativeYuv422 (UYVY, HDYC, V210)
+			for (VideoFrameEncoding enc : { VideoFrameEncoding::UYVY, VideoFrameEncoding::HDYC, VideoFrameEncoding::V210 })
+			{
+				const bool isV210 = enc == VideoFrameEncoding::V210;
+				const std::vector<uint8_t> bytes = isV210 ? BuildV210(W, H, yCodes) : BuildUyvy(W, H, yCodes);
+				const size_t rowBytes = isV210 ? ((static_cast<size_t>(W) + 5) / 6) * 16 : static_cast<size_t>(W) * 2;
+				for (ColorSpace cs : spaces)
+					for (int lim = 0; lim < 2; ++lim)
+						for (int isFull = 0; isFull < 2; ++isFull)
+						{
+							AnalysisLumaSource s{};
+							s.data = bytes.data();
+							s.dataBytes = bytes.size();
+							s.width = W;
+							s.height = H;
+							s.rowBytes = rowBytes;
+							s.format = AnalysisLumaFormat::NativeYuv422;
+							s.encoding = enc;
+							s.colorspace = cs;
+							s.range = isFull ? AnalysisLumaRange::Full : AnalysisLumaRange::Limited;
+							s.limitedDomain = lim != 0;
+							s.fullRangeYuv = (lim != 0) && (isFull != 0);
+							VerifySourceRowParity(s, L"NativeYuv422");
+						}
+			}
+
+			// 7-11: Packed 4-byte NativeRgb (R210, R10b, R10l, BGRA_8BIT, ARGB_8BIT)
+			for (VideoFrameEncoding enc : { VideoFrameEncoding::R210, VideoFrameEncoding::R10b, VideoFrameEncoding::R10l,
+				VideoFrameEncoding::BGRA_8BIT, VideoFrameEncoding::ARGB_8BIT })
+			{
+				std::vector<uint8_t> bytes(static_cast<size_t>(W) * 4 * H, 0);
+				for (int y = 0; y < H; ++y)
+					for (int x = 0; x < W; ++x)
+					{
+						uint8_t* px = bytes.data() + (static_cast<size_t>(y) * W + x) * 4;
+						const uint32_t r10 = static_cast<uint32_t>((x * 59 + y * 131) & 0x3ff);
+						const uint32_t g10 = static_cast<uint32_t>((x * 37 + y * 241 + 100) & 0x3ff);
+						const uint32_t b10 = static_cast<uint32_t>((x * 83 + y * 97 + 500) & 0x3ff);
+						if (enc == VideoFrameEncoding::R210)
+							WriteBigEndian32(px, (r10 << 20) | (g10 << 10) | b10);
+						else if (enc == VideoFrameEncoding::R10b)
+							WriteBigEndian32(px, (r10 << 22) | (g10 << 12) | (b10 << 2));
+						else if (enc == VideoFrameEncoding::R10l)
+							WriteLittleEndian32(px, (r10 << 22) | (g10 << 12) | (b10 << 2));
+						else if (enc == VideoFrameEncoding::BGRA_8BIT)
+						{
+							px[0] = static_cast<uint8_t>(b10 >> 2);
+							px[1] = static_cast<uint8_t>(g10 >> 2);
+							px[2] = static_cast<uint8_t>(r10 >> 2);
+							px[3] = 255;
+						}
+						else
+						{
+							px[0] = 255;
+							px[1] = static_cast<uint8_t>(r10 >> 2);
+							px[2] = static_cast<uint8_t>(g10 >> 2);
+							px[3] = static_cast<uint8_t>(b10 >> 2);
+						}
+					}
+				for (ColorSpace cs : spaces)
+					for (int lim = 0; lim < 2; ++lim)
+					{
+						AnalysisLumaSource s{};
+						s.data = bytes.data();
+						s.dataBytes = bytes.size();
+						s.width = W;
+						s.height = H;
+						s.rowBytes = static_cast<size_t>(W) * 4;
+						s.format = AnalysisLumaFormat::NativeRgb;
+						s.encoding = enc;
+						s.colorspace = cs;
+						s.limitedDomain = lim != 0;
+						VerifySourceRowParity(s, L"NativeRgb4");
+					}
+			}
+
+			// 12-13: 12-bit NativeRgb (R12L, R12B)
+			{
+				const size_t rowBytes = static_cast<size_t>(W / 8) * 36;
+				std::vector<uint8_t> r12l(rowBytes * H, 0), r12b(rowBytes * H, 0);
+				for (int y = 0; y < H; ++y)
+				{
+					for (int x = 0; x < W; x += 2)
+					{
+						const uint16_t r0 = static_cast<uint16_t>((x * 239 + y * 401) & 0xfff);
+						const uint16_t g0 = static_cast<uint16_t>((x * 191 + y * 709 + 300) & 0xfff);
+						const uint16_t b0 = static_cast<uint16_t>((x * 313 + y * 127 + 900) & 0xfff);
+						const uint16_t r1 = static_cast<uint16_t>(((x + 1) * 239 + y * 401) & 0xfff);
+						const uint16_t g1 = static_cast<uint16_t>(((x + 1) * 191 + y * 709 + 300) & 0xfff);
+						const uint16_t b1 = static_cast<uint16_t>(((x + 1) * 313 + y * 127 + 900) & 0xfff);
+						uint8_t* pr = r12l.data() + static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x / 2) * 9;
+						pr[0] = static_cast<uint8_t>(r0); pr[1] = static_cast<uint8_t>((r0 >> 8) | ((g0 & 0xf) << 4)); pr[2] = static_cast<uint8_t>(g0 >> 4);
+						pr[3] = static_cast<uint8_t>(b0); pr[4] = static_cast<uint8_t>((b0 >> 8) | ((r1 & 0xf) << 4)); pr[5] = static_cast<uint8_t>(r1 >> 4);
+						pr[6] = static_cast<uint8_t>(g1); pr[7] = static_cast<uint8_t>((g1 >> 8) | ((b1 & 0xf) << 4)); pr[8] = static_cast<uint8_t>(b1 >> 4);
+					}
+					for (int blk = 0; blk < W / 8; ++blk)
+					{
+						uint16_t rgb[8][3] = {};
+						for (int k = 0; k < 8; ++k)
+						{
+							const int x = blk * 8 + k;
+							rgb[k][0] = static_cast<uint16_t>((x * 239 + y * 401) & 0xfff);
+							rgb[k][1] = static_cast<uint16_t>((x * 191 + y * 709 + 300) & 0xfff);
+							rgb[k][2] = static_cast<uint16_t>((x * 313 + y * 127 + 900) & 0xfff);
+						}
+						PackR12BBlock(r12b.data() + static_cast<size_t>(y) * rowBytes + static_cast<size_t>(blk) * 36, rgb);
+					}
+				}
+				for (VideoFrameEncoding enc : { VideoFrameEncoding::R12L, VideoFrameEncoding::R12B })
+				{
+					const auto& bytes = enc == VideoFrameEncoding::R12L ? r12l : r12b;
+					for (ColorSpace cs : spaces)
+						for (int lim = 0; lim < 2; ++lim)
+						{
+							AnalysisLumaSource s{};
+							s.data = bytes.data();
+							s.dataBytes = bytes.size();
+							s.width = W;
+							s.height = H;
+							s.rowBytes = rowBytes;
+							s.format = AnalysisLumaFormat::NativeRgb;
+							s.encoding = enc;
+							s.colorspace = cs;
+							s.limitedDomain = lim != 0;
+							VerifySourceRowParity(s, L"NativeRgb12");
+						}
+				}
+			}
+
+			// 14: SdrTunnelRgb (R210, alignment 1 & 2, Limited & Full)
+			{
+				std::vector<uint8_t> bytes(static_cast<size_t>(W) * 4 * H, 0);
+				for (int y = 0; y < H; ++y)
+					for (int x = 0; x < W; ++x)
+					{
+						const uint32_t r10 = static_cast<uint32_t>((x * 61 + y * 97) & 0x3ff);
+						const uint32_t g10 = static_cast<uint32_t>((x * 43 + y * 173 + 64) & 0x3ff);
+						const uint32_t b10 = static_cast<uint32_t>((x * 29 + y * 211 + 128) & 0x3ff);
+						WriteBigEndian32(bytes.data() + (static_cast<size_t>(y) * W + x) * 4, (r10 << 20) | (g10 << 10) | b10);
+					}
+				for (ColorSpace cs : spaces)
+					for (uint8_t align : { uint8_t(1), uint8_t(2) })
+						for (AnalysisLumaRange rng : { AnalysisLumaRange::Limited, AnalysisLumaRange::Full })
+							for (int lim = 0; lim < 2; ++lim)
+							{
+								AnalysisLumaSource s{};
+								s.data = bytes.data();
+								s.dataBytes = bytes.size();
+								s.width = W;
+								s.height = H;
+								s.rowBytes = static_cast<size_t>(W) * 4;
+								s.format = AnalysisLumaFormat::SdrTunnelRgb;
+								s.encoding = VideoFrameEncoding::R210;
+								s.colorspace = cs;
+								s.rgbBitAlignment = align;
+								s.range = rng;
+								s.limitedDomain = lim != 0;
+								VerifySourceRowParity(s, L"SdrTunnelRgb");
+							}
+			}
+
+			// 15: PackedDolbyVision422 (R210, alignment 1 & 2, valid prepared invariant fullRangeYuv = limitedDomain && isFull)
+			{
+				std::vector<uint8_t> bytes(static_cast<size_t>(W) * 4 * H, 0);
+				uint32_t seed = 0x12345678u;
+				for (size_t i = 0; i < bytes.size(); i += 4)
+				{
+					seed = seed * 1664525u + 1013904223u;
+					WriteBigEndian32(bytes.data() + i, seed & 0x3fffffffu);
+				}
+				for (ColorSpace cs : spaces)
+					for (uint8_t align : { uint8_t(1), uint8_t(2) })
+						for (int lim = 0; lim < 2; ++lim)
+							for (int isFull = 0; isFull < 2; ++isFull)
+							{
+								AnalysisLumaSource s{};
+								s.data = bytes.data();
+								s.dataBytes = bytes.size();
+								s.width = W;
+								s.height = H;
+								s.rowBytes = static_cast<size_t>(W) * 4;
+								s.format = AnalysisLumaFormat::PackedDolbyVision422;
+								s.encoding = VideoFrameEncoding::R210;
+								s.colorspace = cs;
+								s.rgbBitAlignment = align;
+								s.range = isFull ? AnalysisLumaRange::Full : AnalysisLumaRange::Limited;
+								s.limitedDomain = lim != 0;
+								s.fullRangeYuv = (lim != 0) && (isFull != 0);
+								VerifySourceRowParity(s, L"PackedDolbyVision422");
+							}
+			}
+		}
+
+		TEST_METHOD(LumaPlaneRowChecksAlignmentAndPlaneLumaMasksToTenBits)
+		{
+			constexpr int W = 4, H = 2;
+			const std::vector<uint16_t> codes = { 0, 128, 512, 1023, 64, 256, 768, 940 };
+
+			for (AnalysisLumaFormat fmt : { AnalysisLumaFormat::P010, AnalysisLumaFormat::P210, AnalysisLumaFormat::DecodedDolbyVision422 })
+			{
+				const std::vector<uint8_t> plane = BuildPlanar16(fmt, W, H, codes);
+				// Add 1 byte leading padding so odd-offset view stays strictly in bounds.
+				std::vector<uint8_t> padded(plane.size() + 2, 0);
+				const size_t evenOffset = (reinterpret_cast<uintptr_t>(padded.data()) & 1u) == 0 ? 0u : 1u;
+				std::memcpy(padded.data() + evenOffset, plane.data(), plane.size());
+
+				AnalysisLumaSource aligned{};
+				aligned.data = padded.data() + evenOffset;
+				aligned.dataBytes = plane.size();
+				aligned.width = W;
+				aligned.height = H;
+				aligned.rowBytes = static_cast<size_t>(W) * 2;
+				aligned.chromaRowBytes = aligned.rowBytes;
+				aligned.format = fmt;
+				aligned.encoding = VideoFrameEncoding::V210;
+				aligned.colorspace = ColorSpace::REC_709;
+
+				const uint16_t* row0 = aligned.LumaPlaneRow(0);
+				Assert::IsNotNull(row0, L"even-aligned planar row returns non-null");
+				for (int x = 0; x < W; ++x)
+					Assert::AreEqual<unsigned>(codes[static_cast<size_t>(x)], static_cast<uint16_t>(row0[x] >> 6));
+				Assert::IsNull(aligned.LumaPlaneRow(-1), L"y < 0 returns null");
+				Assert::IsNull(aligned.LumaPlaneRow(H), L"y >= height returns null");
+
+				// Odd-offset pointer must return nullptr.
+				std::vector<uint8_t> oddBuf(plane.size() + 2, 0);
+				const size_t oddOff = (reinterpret_cast<uintptr_t>(oddBuf.data()) & 1u) == 1 ? 0u : 1u;
+				std::memcpy(oddBuf.data() + oddOff, plane.data(), plane.size());
+				AnalysisLumaSource unaligned = aligned;
+				unaligned.data = oddBuf.data() + oddOff;
+				unaligned.dataBytes = plane.size();
+				Assert::IsTrue(unaligned.IsValid(), L"odd-aligned view is still a valid byte buffer");
+				Assert::IsNull(unaligned.LumaPlaneRow(0), L"odd-offset data + 1 must return nullptr");
+			}
+
+			// Non-planar NativeRgb returns nullptr.
+			std::vector<uint8_t> rgb(static_cast<size_t>(W) * 4 * H, 0);
+			AnalysisLumaSource rgbSrc{};
+			rgbSrc.data = rgb.data();
+			rgbSrc.dataBytes = rgb.size();
+			rgbSrc.width = W;
+			rgbSrc.height = H;
+			rgbSrc.rowBytes = static_cast<size_t>(W) * 4;
+			rgbSrc.format = AnalysisLumaFormat::NativeRgb;
+			rgbSrc.encoding = VideoFrameEncoding::R210;
+			rgbSrc.colorspace = ColorSpace::REC_709;
+			Assert::IsNull(rgbSrc.LumaPlaneRow(0), L"non-planar NativeRgb must return nullptr");
+
+			// PlaneLuma masks upper 6 bits (0xFC00) to 10 bits in both unmapped and limited-mapped modes.
+			AnalysisLumaSource maskSrc{};
+			maskSrc.format = AnalysisLumaFormat::P010;
+			maskSrc.fullRangeYuv = true;
+			for (int lim = 0; lim < 2; ++lim)
+			{
+				maskSrc.limitedDomain = lim != 0;
+				for (uint16_t code = 0; code < 1024; ++code)
+					Assert::AreEqual<unsigned>(maskSrc.PlaneLuma(code), maskSrc.PlaneLuma(static_cast<uint16_t>(0xFC00u | code)));
+			}
+		}
+
+		TEST_METHOD(PreparePackedDolbyVisionAnalysisFrameSetsDomainAuthority)
+		{
+			constexpr int W = 16, H = 2;
+			auto nativeBuf = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(W) * 4 * H, 0);
+
+			for (int vpLim = 0; vpLim < 2; ++vpLim)
+			{
+				for (int dvFull = 0; dvFull < 2; ++dvFull)
+				{
+					AnalysisFrameInput input{};
+					input.nativeData = nativeBuf->data();
+					input.nativeBytes = nativeBuf->size();
+					input.nativeRowBytes = static_cast<size_t>(W) * 4;
+					input.nativeOwner = nativeBuf;
+					input.width = W;
+					input.height = H;
+					input.encoding = VideoFrameEncoding::R210;
+					input.colorspace = ColorSpace::BT_2020;
+					input.sourceGeneration = 42;
+					input.converted422 = true;
+					input.dolbyVisionTunnel = true;
+					input.dolbyTunnelPackedAlignment = 1;
+					input.dolby.valid = true;
+					input.dolby.fullRange = dvFull != 0;
+					input.convertedContract.sampleRange = dvFull ? VideoFrameSampleRange::FULL : VideoFrameSampleRange::LIMITED;
+					input.convertedContract.colorDepth = 12;
+					input.convertedContract.bitShift = 4;
+					input.vpLimitedDomain = vpLim != 0;
+
+					AnalysisLumaSource backing{};
+					PreparedAnalysisFrame result{};
+					Assert::IsTrue(PreparePackedDolbyVisionAnalysisFrame(input, backing, result));
+
+					const bool expectLimited = vpLim != 0;
+					const bool expectFull = dvFull != 0;
+					const AnalysisLumaRange expectRange = expectFull ? AnalysisLumaRange::Full : AnalysisLumaRange::Limited;
+					Assert::AreEqual(expectLimited, backing.limitedDomain, L"backing.limitedDomain must reflect input.vpLimitedDomain");
+					Assert::IsTrue(backing.range == expectRange, L"backing.range must reflect input.dolby.fullRange");
+					Assert::AreEqual(expectLimited && expectFull, backing.fullRangeYuv, L"backing.fullRangeYuv invariant");
+					Assert::AreEqual(expectLimited && expectFull, backing.MapsToLimitedDomain(),
+						L"backing.MapsToLimitedDomain() must agree with vpLimitedDomain && dolby.fullRange");
+					Assert::AreEqual(!expectLimited && expectFull, backing.CodesFullRange(),
+						L"CodesFullRange() must stay true only when Original pathway + full-range DV");
+				}
+			}
+		}
+	};
+}

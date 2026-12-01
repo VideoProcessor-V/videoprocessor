@@ -654,6 +654,73 @@ namespace VideoProcessorTest
 			Assert::AreEqual(1ull, producer.GetRequestStats().adoptLostPairs);
 		}
 
+		// Pack 1 Item 3: Adopt ahead of the walk must NOT advance OrderedPublishGate::lastTo_ and drop
+		// subsequent re-seeded walk pairs; tested in both sync and R6-async extras modes, plus an isolated
+		// fresh-Producer negative control proving OrderedPublishGate still blocks out-of-order core walk pairs.
+		TEST_METHOD(AdoptAheadLeavesWalkPublishWatermarkIntactForReSeededPairs)
+		{
+			for (const bool asyncExtras : { false, true })
+			{
+				MotionAhead::Producer producer;
+				producer.SetR6AsyncExtras(asyncExtras);
+				producer.SetDepth(8);
+				Trace trace;
+				Assert::IsTrue(producer.StartForTest(Seam(trace)));
+				AnalysisLumaSource luma;
+				for (uint64_t s = 1; s <= 3; ++s)
+					producer.Submit(s, 1, luma);
+				Assert::IsTrue(WaitCalls(trace, 3));
+				{
+					const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+					while (producer.GetStats().pairs < 2 && std::chrono::steady_clock::now() < deadline)
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+				Assert::IsTrue(producer.GetStats().pairs >= 2, L"pre-adopt walk pairs published");
+				Assert::IsTrue(producer.Take(1, 2) != nullptr, L"pre-adopt walk pair (1,2)");
+				Assert::IsTrue(producer.Take(2, 3) != nullptr, L"pre-adopt walk pair (2,3)");
+
+				PairFuture f = producer.Request(Pair(8, 9));
+				Assert::IsTrue(f.WaitFor(5000.0) && f.Get().status == Status::Ready, L"Adopt(8,9) ready");
+				Assert::IsTrue(producer.Take(8, 9) != nullptr, L"Adopt(8,9) published in P2");
+
+				for (uint64_t s = 4; s <= 7; ++s)
+					producer.Submit(s, 1, luma);
+				Assert::IsTrue(WaitCalls(trace, 8));
+				producer.Stop();
+
+				Assert::IsTrue(trace.Modes().size() == 1 && trace.Modes()[0] == Mode::Adopt);
+				Assert::IsTrue(producer.Take(3, 4) == nullptr, L"pair (3,4) lost to Adopt chain move");
+				Assert::IsTrue(producer.Take(4, 5) != nullptr, L"re-seeded walk pair (4,5) published");
+				Assert::IsTrue(producer.Take(5, 6) != nullptr, L"re-seeded walk pair (5,6) published");
+				Assert::IsTrue(producer.Take(6, 7) != nullptr, L"re-seeded walk pair (6,7) published");
+				Assert::IsTrue(producer.Take(8, 9) != nullptr, L"adopted pair (8,9) retained in P2");
+				Assert::AreEqual(1ull, producer.GetRequestStats().adoptLostPairs);
+			}
+
+			// Same-input negative control (Rule 3): isolated fresh Producer establishes walk watermark lastTo_ == 7
+			// via core walk (6,7), then submits an out-of-order core walk (4,5) with breakBefore=true on frame 4.
+			// OrderedPublishGate MUST still reject the regressing core walk pair (4,5).
+			{
+				MotionAhead::Producer ctrl;
+				ctrl.SetR6AsyncExtras(false);
+				ctrl.SetDepth(8);
+				Trace ctrlTrace;
+				Assert::IsTrue(ctrl.StartForTest(Seam(ctrlTrace)));
+				AnalysisLumaSource luma;
+				ctrl.Submit(6, 1, luma);
+				ctrl.Submit(7, 1, luma);
+				Assert::IsTrue(WaitCalls(ctrlTrace, 2));
+				ctrl.Submit(4, 1, luma, true);
+				ctrl.Submit(5, 1, luma, false);
+				Assert::IsTrue(WaitCalls(ctrlTrace, 4));
+				ctrl.Stop();
+
+				Assert::IsTrue(ctrl.Take(6, 7) != nullptr, L"negative control: walk pair (6,7) establishes lastTo_=7");
+				Assert::IsTrue(ctrl.Take(4, 5) == nullptr, L"negative control: out-of-order core walk (4,5) rejected by OrderedPublishGate");
+				Assert::AreEqual(1ull, ctrl.GetStats().pairs, L"negative control: only walk pair (6,7) published");
+			}
+		}
+
 		// Audit MUST 3: the VectorEngine entry - every outcome is counted once and maps to one NoPairCause.
 		TEST_METHOD(VectorEngineRequestPairAnswersWithoutAProducerOrBudget)
 		{

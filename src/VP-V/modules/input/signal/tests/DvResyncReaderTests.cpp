@@ -340,6 +340,84 @@ namespace Tests
 			Assert::IsFalse(r.holder.Fallback().engaged);
 		}
 
+		// Pack 1 Item 6B:
+		// (1) Gap-induced loss (m_lostFrames <= HoldPictures yet RunSpan > HoldPictures) stays visible across FULL relatch.
+		// (2) Mode-switch isolation (Tunnel loss -> Hdr10 -> Lldv) clears loss cleanly so re-entering Lldv starts fresh.
+		// (3) Same-input negative control (Rule 3): FULL with NO active loss does not spuriously engage Lost().
+		TEST_METHOD(AFullDuringAGapInducedLossKeepsLossVisibleWhileModeSwitchClearsIt)
+		{
+			// Leg 1: Gap-induced loss + FULL relatch keeps loss visible until a valid picture arrives.
+			{
+				DvResync::Rig r;
+				r.holder.SetRate(24.0, 2.0);
+				Assert::AreEqual<uint32_t>(6, r.holder.Hold().HoldPictures(), L"0.25 s at 24 Hz");
+				r.Run(5);
+				const auto g1 = r.holder.OnPicture(nullptr, 100);
+				Assert::IsFalse(g1.lost);
+				const auto g2 = r.holder.OnPicture(nullptr, 110);
+				Assert::AreEqual<uint32_t>(2, r.holder.LostFrames(), L"gap loss has only 2 rejected frames (<= 6)");
+				Assert::IsTrue(g2.lost && r.holder.Lost(), L"gap span 11 > 6 engages loss");
+
+				r.ind->Advance(VpIndicator::kFull, Cause::RendererReset, 111);
+				r.ind->SealAndObserve(111);
+				const auto afterFull = r.holder.OnPicture(nullptr, 111);
+				Assert::AreEqual<uint64_t>(1, r.holder.RelatchCount());
+				Assert::IsTrue(afterFull.lost, L"gap-induced loss stays visible across FULL relatch");
+				Assert::IsTrue(r.holder.Lost());
+				Assert::IsTrue(r.holder.Fallback().engaged);
+
+				const auto back = r.holder.OnPicture(&r.dm, 112);
+				Assert::IsTrue(back.haveMetadata && !back.lost);
+				Assert::IsFalse(r.holder.Lost());
+				Assert::IsFalse(r.holder.Fallback().engaged);
+			}
+
+			// Leg 2: Mode-switch isolation (Tunnel active loss -> Hdr10 + FULL -> Lldv + FULL) clears carried loss.
+			{
+				DvResync::Rig r;
+				r.holder.SetRate(24.0, 2.0);
+				r.holder.SetMode(Mode::Tunnel);
+				r.Run(5);
+				r.holder.OnPicture(nullptr, 100);
+				r.holder.OnPicture(nullptr, 110);
+				Assert::IsTrue(r.holder.Lost(), L"setup: active loss in Tunnel mode");
+
+				r.holder.SetMode(Mode::Hdr10);
+				r.ind->Advance(VpIndicator::kFull, Cause::SourceFormatChanged, 120);
+				r.ind->SealAndObserve(120);
+				for (uint64_t seq = 120; seq < 130; ++seq)
+					r.holder.OnPicture(nullptr, seq);
+				Assert::IsFalse(r.holder.Lost(), L"Hdr10 carries no DV metadata");
+
+				r.holder.SetMode(Mode::Lldv);
+				r.ind->Advance(VpIndicator::kFull, Cause::SourceFormatChanged, 200);
+				r.ind->SealAndObserve(200);
+				const auto firstLldv = r.holder.OnPicture(nullptr, 200);
+				Assert::AreEqual<uint32_t>(1, r.holder.LostFrames(), L"fresh Lldv session starts at 1 lost frame");
+				Assert::IsFalse(firstLldv.lost, L"prior Tunnel loss must not leak across Hdr10 into fresh Lldv session");
+				Assert::IsFalse(r.holder.Lost());
+				Assert::IsFalse(r.holder.Fallback().engaged);
+			}
+
+			// Same-input negative control (Rule 3): healthy stream (no prior loss) + FULL + single rejected frame
+			// MUST NOT spuriously engage Lost() or Fallback().
+			{
+				DvResync::Rig r;
+				r.holder.SetRate(24.0, 2.0);
+				r.holder.SetMode(Mode::Tunnel);
+				r.Run(5);
+				Assert::IsFalse(r.holder.Lost(), L"negative control setup: healthy before FULL");
+
+				r.ind->Advance(VpIndicator::kFull, Cause::RendererReset, 100);
+				r.ind->SealAndObserve(100);
+				const auto afterFull = r.holder.OnPicture(nullptr, 100);
+				Assert::AreEqual<uint64_t>(1, r.holder.RelatchCount());
+				Assert::AreEqual<uint32_t>(1, r.holder.LostFrames());
+				Assert::IsFalse(afterFull.lost, L"negative control: healthy FULL must not spuriously engage Lost()");
+				Assert::IsFalse(r.holder.Fallback().engaged);
+			}
+		}
+
 		// GEM-007 ([C]:120): a run of rejected pictures that outlasts the hold is LOST and listed even when the drops left a
 		// gap in the picture counter (counters 100 and 110, HoldPictures 6). Before the fix the run's span was not kept when no
 		// metadata was held, and "lost" counted only the rejected pictures seen (2 here), so the gap read as healthy.

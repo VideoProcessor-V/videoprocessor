@@ -591,7 +591,7 @@ namespace CutFadeJudgeFadeRunTestsNs
 	public:
 		TEST_METHOD(UnitVersionIsFive)
 		{
-			Assert::AreEqual(5u, VpUnit::CutFadeJudge::kUnitVersion, L"U7 v5 derived D4/D5/D6/D8 fade and veto rules (5, after v4 576-cell spatial affine fade law, v3 multi-frame fade, and v2 T2 sequence law)");
+			Assert::AreEqual(6u, VpUnit::CutFadeJudge::kUnitVersion, L"U7 v6 U7_FADE_CONFIRMED confirmed-fade lag-gate parity with FadeFit (6, after v5 D4/D5/D6/D8 rules, v4 576-cell spatial affine fade law, v3 multi-frame fade, and v2 T2 sequence law)");
 		}
 
 		// A 300-frame fade (0.25 % of gain per frame): the pair law finds none of it; the run finds it once the gain moved 2 %.

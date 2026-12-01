@@ -361,12 +361,56 @@ namespace VideoProcessorTest
 			// A redraw repeats the result line: the parser reports both; the meter
 			// takes only the one it asked for (SpotreadMeterTests).
 			e = ParseAll(PlayAll("redraw.txt"), 3);
-			AssertKinds({ K::ReadyPrompt, K::Reading, K::Reading, K::ReadyPrompt }, e);
+			AssertKinds({ K::ReadyPrompt, K::Reading, K::Reading, K::ReadyPrompt, K::Reading, K::ReadyPrompt }, e);
 			Assert::AreEqual(12.5, e[1].xyz[0], 1e-9);
 			Assert::AreEqual(14.0, e[1].xyz[2], 1e-9);
 
 			// The same transcripts in one piece.
 			Assert::AreEqual(size_t(7), ParseAll(PlayAll("i1d3_session.txt"), 100000).size());
+			Assert::AreEqual(size_t(6), ParseAll(PlayAll("redraw.txt"), 100000).size());
+		}
+
+		TEST_METHOD(TrailingUnterminatedPromptNeverSplitsEarlierReadingsInSameChunk)
+		{
+			using K = SpotreadEventKind;
+			const std::string chunk =
+				"Result is XYZ: 12.5 13.0 14.0\n"
+				"Result is XYZ: 12.5 13.0 14.0\n"
+				"Place instrument on spot to be measured, and hit any key to take a reading";
+			SpotreadParser parser;
+			const std::vector<SpotreadEvent> got = parser.Feed(chunk);
+			AssertKinds({ K::Reading, K::Reading, K::ReadyPrompt }, got);
+			Assert::AreEqual(13.0, got[0].xyz[1], 1e-9);
+			Assert::AreEqual(13.0, got[1].xyz[1], 1e-9);
+
+			// Byte-by-byte and single-chunk feeding must agree on exact event kinds.
+			Assert::AreEqual(Kinds(Kinds(ParseAll(chunk, 1))), Kinds(Kinds(ParseAll(chunk, chunk.size()))));
+
+			// ReadFailed must clear recent lines so a prior two-line prompt tail cannot fire a phantom ReadyPrompt.
+			{
+				SpotreadParser p;
+				const std::vector<SpotreadEvent> e1 = p.Feed(
+					"Place instrument on spot to be measured,\n"
+					"and hit any key to take a reading\n");
+				AssertKinds({ K::ReadyPrompt }, e1);
+				const std::vector<SpotreadEvent> e2 = p.Feed(
+					"Spot read failed due to too dark\n"
+					"Waiting for retry\n");
+				AssertKinds({ K::ReadFailed }, e2);
+			}
+
+			// Same-input negative control (Rule 3): a genuine newline-terminated prompt between the two
+			// readings MUST still emit in exact chronological order between them.
+			const std::string interleaved =
+				"Result is XYZ: 12.5 13.0 14.0\n"
+				"Place instrument on spot to be measured, and hit any key to take a reading\n"
+				"Result is XYZ: 24.0 25.0 26.0\n"
+				"Place instrument on spot to be measured, and hit any key to take a reading";
+			SpotreadParser interleavedParser;
+			const std::vector<SpotreadEvent> gotInterleaved = interleavedParser.Feed(interleaved);
+			AssertKinds({ K::Reading, K::ReadyPrompt, K::Reading, K::ReadyPrompt }, gotInterleaved);
+			Assert::AreEqual(13.0, gotInterleaved[0].xyz[1], 1e-9);
+			Assert::AreEqual(25.0, gotInterleaved[2].xyz[1], 1e-9);
 		}
 
 		TEST_METHOD(UsageGivesVersionInstrumentsAndDisplayTypes)
