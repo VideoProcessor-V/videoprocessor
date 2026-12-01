@@ -691,24 +691,10 @@
   },
   {
    "kind": "method",
-   "value": "NvofOneEngineGuardTests::SessionTableCountsPerGpuAndFlagsASecondEngine",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/motion/estimation/tests/NvofOneEngineGuardTests.cpp",
-   "note": "Reviewed false positive of the name heuristic: the name says Gpu but the body creates no device (session table with synthetic ids)."
-  },
-  {
-   "kind": "method",
    "value": "DitherNeedTests::StateTrackerDecidesResetOffAndMissingWithoutPlanes",
    "category": "Cpu",
    "file": "src/VP-V/modules/output/dither/tests/SigmaDeltaHookTests.cpp",
    "note": "Reviewed false positive of the name heuristic: the name says Gpu but the body creates no device (pure state tracker)."
-  },
-  {
-   "kind": "method",
-   "value": "EngineLumaGpuTwinTests::GpuTwinFormatRuleAndFallbackCounters",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/input/source_analysis/lane/tests/EngineLumaGpuTwinTests.cpp",
-   "note": "Reviewed false positive of the name heuristic: the name says Gpu but the body creates no device (format rule and counters only)."
   },
   {
    "kind": "method",
@@ -844,13 +830,6 @@
    "note": "CT-H1: 600-frame NVOF serial-vs-pipelined GPU bit-identity test in Beta test host; requires real NVIDIA hardware."
   },
   {
-   "kind": "method",
-   "value": "SourceUnpackGpuTests::RefusalsNameTheirCauseAndKeepSourceBits",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/input/capture/tests/SourceUnpackGpuTests.cpp",
-   "note": "CT-H1: CPU-only refusal/contract test inside SourceUnpackGpuTests (no GPU device created)."
-  },
-  {
    "kind": "class",
    "value": "SourceUnpackGpuTests",
    "category": "GpuWarp",
@@ -936,62 +915,6 @@
   },
   {
    "kind": "class",
-   "value": "LaneGpuGrainPrivateBytesTests",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/input/source_analysis/lane/tests/LaneGpuGrainKernelWarpTests.cpp",
-   "note": "Reviewed false positive of class-name GPU heuristic: pure CPU working-set byte arithmetic."
-  },
-  {
-   "kind": "method",
-   "value": "LaneGpuLightKernelWarpTests::BeginGateTruthTable",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/input/source_analysis/lane/tests/LaneGpuLightKernelWarpTests.cpp",
-   "note": "Reviewed false positive of class-name GPU heuristic: pure CPU LightLevelBeginGate truth table."
-  },
-  {
-   "kind": "method",
-   "value": "LaneGpuLightKernelWarpTests::GateMappingReadsPendingAsNotMade",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/input/source_analysis/lane/tests/LaneGpuLightKernelWarpTests.cpp",
-   "note": "Reviewed false positive of class-name GPU heuristic: pure CPU gate-mapping test."
-  },
-  {
-   "kind": "method",
-   "value": "LaneGpuLightKernelWarpTests::PendingReadAsNoneIsCountedAndShown",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/input/source_analysis/lane/tests/LaneGpuLightKernelWarpTests.cpp",
-   "note": "Reviewed false positive of class-name GPU heuristic: pure CPU status/counter test."
-  },
-  {
-   "kind": "class",
-   "value": "P1GpuFillTests",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/input/source_analysis/tests/P1GpuFillTests.cpp",
-   "note": "Reviewed false positive of class-name GPU heuristic: pure CPU float emulation of R16/Float32 kernel law."
-  },
-  {
-   "kind": "class",
-   "value": "P1GpuPyramidTextPinTests",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/input/source_analysis/tests/P1GpuPyramidContractTests.cpp",
-   "note": "Reviewed false positive of class-name GPU heuristic: pure CPU shader text pin checks."
-  },
-  {
-   "kind": "class",
-   "value": "P1GpuPyramidVariantTests",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/input/source_analysis/tests/P1GpuPyramidContractTests.cpp",
-   "note": "Reviewed false positive of class-name GPU heuristic: pure CPU variant key/contract checks."
-  },
-  {
-   "kind": "class",
-   "value": "CameraModelGpuMirrorTests",
-   "category": "Cpu",
-   "file": "src/VP-V/modules/motion/estimation/tests/CameraModelGpuMirrorTests.cpp",
-   "note": "Reviewed false positive of class-name GPU heuristic: pure CPU float mirror of GPU label pass."
-  },
-  {
-   "kind": "class",
    "value": "AnalysisLaneGpuHookTests",
    "category": "Cpu",
    "file": "src/VP-V/tests/AnalysisLaneGpuHookTests.cpp",
@@ -1017,6 +940,20 @@
    "category": "Cpu",
    "file": "src/VP-V/tests/suite/DolbyVisionTunnelFormatterVpvTests.cpp",
    "note": "Reviewed false positive of class-name GPU heuristic: pure CPU reference emulation of shader unpack."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::EntranceOnceClosedLoopSourceWarpExtrasOnScreen",
+   "category": "GpuOnScreen",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Closed-loop source-warp extras on-screen timing gate (CC-16)."
+  },
+  {
+   "kind": "method",
+   "value": "WholeHookChainHookTests::Stage12PassCostsAt4K",
+   "category": "Bench",
+   "file": "src/VP-V/tests/WholeHookChainHookTests.cpp",
+   "note": "4K multi-stage pass cost benchmark (CC-11); requires VP_TEST_BENCH=1 and VP_TEST_GPU=hardware."
   }
  ]
 }

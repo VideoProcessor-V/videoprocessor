@@ -84,9 +84,41 @@ param(
     [switch]$LoopTier,           # after the gate, also run the loop tier (tools/looprig/run_loop_tier.ps1) when a rig is present; no rig = SKIP-NO-RIG, not a failure
     [string]$LoopTierMode = "1080p60",
     [switch]$LenientDelay,       # the delay gate reports instead of failing (VP_DELAY_GATE_STRICT off)
-    [string]$EvaluateTrx = ""    # evaluate an existing TRX through the gate's outcome/marker classifier without running vstest (for offline checks & self-tests)
+    [string]$EvaluateTrx = "",   # evaluate an existing TRX through the gate's outcome/marker classifier without running vstest (for offline checks & self-tests)
+    [switch]$RunIdentityOnly,    # run only the build/installer identity checks and exit (for self-tests)
+    [string[]]$IdentityScripts = @("test_build_identity.ps1", "test_installer_identity.ps1")
 )
 $ErrorActionPreference = "Stop"
+function Invoke-VpIdentityChecks([string]$RepoRoot, [string]$ToolsDir, [string[]]$Scripts) {
+    $artifactsDir = Join-Path $RepoRoot "artifacts"
+    foreach ($idScript in $Scripts) {
+        $idPath = if ([System.IO.Path]::IsPathRooted($idScript)) { $idScript } else { Join-Path $ToolsDir $idScript }
+        if (-not (Test-Path -LiteralPath $idPath -PathType Leaf)) { throw "VP-V identity check missing: $idPath" }
+        $beforeDirs = @{}
+        if (Test-Path -LiteralPath $artifactsDir -PathType Container) {
+            Get-ChildItem -LiteralPath $artifactsDir -Directory -Filter "installer-identity-tests-*" -ErrorAction SilentlyContinue |
+                ForEach-Object { $beforeDirs[$_.FullName] = $true }
+        }
+        try {
+            $childPolicy = Get-ExecutionPolicy
+            $idOut = & powershell -NoProfile -ExecutionPolicy $childPolicy -File $idPath *>&1
+            $idExit = $LASTEXITCODE
+            foreach ($line in $idOut) { "$line" }
+            if ($idExit -ne 0) { throw "VP-V identity check failed: $idScript (exit $idExit)" }
+        }
+        finally {
+            if (Test-Path -LiteralPath $artifactsDir -PathType Container) {
+                Get-ChildItem -LiteralPath $artifactsDir -Directory -Filter "installer-identity-tests-*" -ErrorAction SilentlyContinue |
+                    Where-Object { -not $beforeDirs.ContainsKey($_.FullName) } |
+                    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+        }
+    }
+}
+if ($RunIdentityOnly) {
+    Invoke-VpIdentityChecks -RepoRoot (Join-Path $PSScriptRoot "..") -ToolsDir $PSScriptRoot -Scripts $IdentityScripts
+    exit 0
+}
 $dedicatedJobs = @()
 if ($Footage) { $dedicatedJobs += 'Footage' }
 if ($Corpus) { $dedicatedJobs += 'Corpus' }
@@ -126,6 +158,7 @@ if (-not $NoSettingsChecks) {
         try { & python -I @check | ForEach-Object { "$_" } } finally { Pop-Location }
         if ($LASTEXITCODE -ne 0) { throw "VP-V data check failed: $($check -join ' ')" }
     }
+    Invoke-VpIdentityChecks -RepoRoot $root -ToolsDir $PSScriptRoot -Scripts $IdentityScripts
 }
 if ($Fullscreen -and $Fullscreen -notin @("0", "1", "both")) { throw "-Fullscreen takes 0, 1 or both" }
 $Dll = (Resolve-Path $Dll).Path
@@ -135,7 +168,7 @@ $Dll = (Resolve-Path $Dll).Path
 if (-not $NoPySuites) {
     $savedBuildRoot = $env:VP_BUILD_ROOT
     $env:VP_BUILD_ROOT = Split-Path -Parent $Dll
-    try { & python -I (Join-Path $PSScriptRoot "run_py_suites.py") | ForEach-Object { "$_" } } finally { $env:VP_BUILD_ROOT = $savedBuildRoot }
+    try { & python -I (Join-Path $PSScriptRoot "run_py_suites.py") --no-skips | ForEach-Object { "$_" } } finally { $env:VP_BUILD_ROOT = $savedBuildRoot }
     if ($LASTEXITCODE -ne 0) { throw "PY lane failed (tools/run_py_suites.py exit $LASTEXITCODE)" }
 }
 New-Item -ItemType Directory -Force $OutDir | Out-Null

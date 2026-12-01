@@ -373,6 +373,66 @@ class CheckLdetReplayTests(unittest.TestCase):
         )
         self.assertEqual(rc_ok, 0, f"4 clips + 1 skip MUST pass --allow-skip --expected-clips 5:\n{out_ok}")
 
+    def test_negative_control_gpu_private_rules_matched_fails_rc1(self):
+        # CC-15: gpu-private-rules-matched > 0 MUST fail closed even when gpu-hidden-copies == 0.
+        log_priv = "\n".join(
+            [
+                "== compute-once [default-chain] real clip: presented yes, 12 report rows; "
+                "Compute-once summary duplicates 0 gpu-unattributed 0 gpu-passes 84 gaps 0 "
+                "hidden-copies 0 gpu-hidden-copies 0 gpu-rules-matched 84 gpu-private-rules-matched 1 not-instrumented 1",
+                "== compute-once [default-chain] AFTER: hidden-copies cpu 0 gpu 0, gaps 0, "
+                "gpu rules matched 84 (private 1), expected units missing: none",
+            ]
+        )
+        rc_log, out_log = self._run_on_content(log_priv, suffix=".log")
+        self.assertEqual(rc_log, 1, f"gpu-private-rules-matched 1 MUST fail:\n{out_log}")
+        self.assertIn("gpu-private-rules-matched=1", out_log)
+
+        trx_priv = _make_trx(
+            "LDETRealClipReplaySuite",
+            "Passed",
+            _clean_row("tos_24p_1080p_sdr", **{"gpu-private-rules-matched": 1}),
+        )
+        rc_row, out_row = self._run_on_content(trx_priv, suffix=".trx")
+        self.assertEqual(rc_row, 1, f"ldet-replay gpu-private-rules-matched=1 MUST fail:\n{out_row}")
+        self.assertIn("gpu-private-rules-matched=1", out_row)
+
+    def test_negative_control_not_instrumented_above_one_fails_rc1(self):
+        # CC-15: not-instrumented == 1 (U14) passes; not-instrumented > 1 MUST fail closed.
+        log_ok = "\n".join(
+            [
+                "== compute-once [default-chain] real clip: presented yes, 12 report rows; "
+                "Compute-once summary duplicates 0 gpu-unattributed 0 gpu-passes 84 gaps 0 "
+                "hidden-copies 0 gpu-hidden-copies 0 gpu-rules-matched 84 gpu-private-rules-matched 0 not-instrumented 1",
+                "== compute-once [default-chain] AFTER: hidden-copies cpu 0 gpu 0, gaps 0, "
+                "gpu rules matched 84 (private 0), expected units missing: none",
+            ]
+        )
+        rc_ok, out_ok = self._run_on_content(log_ok, suffix=".log")
+        self.assertEqual(rc_ok, 0, f"not-instrumented 1 (U14) MUST pass:\n{out_ok}")
+
+        log_bad = "\n".join(
+            [
+                "== compute-once [default-chain] real clip: presented yes, 12 report rows; "
+                "Compute-once summary duplicates 0 gpu-unattributed 0 gpu-passes 84 gaps 0 "
+                "hidden-copies 0 gpu-hidden-copies 0 gpu-rules-matched 84 gpu-private-rules-matched 0 not-instrumented 2",
+                "== compute-once [default-chain] AFTER: hidden-copies cpu 0 gpu 0, gaps 0, "
+                "gpu rules matched 84 (private 0), expected units missing: none",
+            ]
+        )
+        rc_bad, out_bad = self._run_on_content(log_bad, suffix=".log")
+        self.assertEqual(rc_bad, 1, f"not-instrumented 2 MUST fail:\n{out_bad}")
+        self.assertIn("not-instrumented=2", out_bad)
+
+        trx_bad = _make_trx(
+            "LDETRealClipReplaySuite",
+            "Passed",
+            _clean_row("tos_24p_1080p_sdr", **{"not-instrumented": 2}),
+        )
+        rc_row, out_row = self._run_on_content(trx_bad, suffix=".trx")
+        self.assertEqual(rc_row, 1, f"ldet-replay not-instrumented=2 MUST fail:\n{out_row}")
+        self.assertIn("not-instrumented=2", out_row)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
