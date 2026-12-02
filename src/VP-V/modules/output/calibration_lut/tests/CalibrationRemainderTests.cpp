@@ -1253,12 +1253,10 @@ namespace VideoProcessorTest
 					std::unique_lock<std::mutex> lk(mu);
 					cv.wait_for(lk, std::chrono::seconds(5), [this] { return released; });
 				}
-				void Release()
+				void OpenGate()
 				{
-					{
-						std::lock_guard<std::mutex> lk(mu);
-						released = true;
-					}
+					std::lock_guard<std::mutex> lk(mu);
+					released = true;
 					cv.notify_all();
 				}
 				void Reset()
@@ -1287,7 +1285,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(controller.Active());
 			Assert::IsTrue(controller.Handle("start", "").find("error: A calibration is already running.") == 0);
 			Assert::IsTrue(controller.Handle("continue", "").find("error: The calibration is still starting.") == 0);
-			gate->Release();
+			gate->OpenGate();
 			for (int i = 0; i < 300; ++i)
 			{
 				Assert::IsTrue(ParseStatus(controller.Handle("status", ""), s));
@@ -1311,7 +1309,7 @@ namespace VideoProcessorTest
 			const std::string cancelReply = cancelController.Handle("cancel", "");
 			Assert::IsTrue(cancelReply.find("error:") == std::string::npos,
 				L"cancel while starting must be accepted without error");
-			gate->Release();
+			gate->OpenGate();
 			for (int i = 0; i < 300; ++i)
 			{
 				Assert::IsTrue(ParseStatus(cancelController.Handle("status", ""), s));
