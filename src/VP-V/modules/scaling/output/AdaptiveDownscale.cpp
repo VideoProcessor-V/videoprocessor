@@ -20,6 +20,7 @@
 #include <VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h>
 #include <VP-V/modules/motion/consumers/OcclusionMaskHook.h>
 #include <VP-V/modules/scaling/shared/HybridBlend.h>
+#include <VP-V/modules/scaling/shared/MotionMapDispatch.h>
 #include <VP-V/modules/scaling/shared/ScalerPass.h>
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
 
@@ -40,7 +41,7 @@ if (q.x < int(region.x) && q.y < int(region.y)) {
     ivec2 p = ivec2(origin) + q;
     ivec2 lim = textureSize(em, 0) - ivec2(1);
     float grad = 0.25 * texelFetch(em, clamp(p, ivec2(0), lim), 0).x;
-    imageStore(edge_out, q, vec4(smoothstep(edge_lo, edge_hi, grad)));
+    imageStore(edge_out, q, vec4(hb_edge_ramp(grad, edge_lo, edge_hi)));
 }
 )GLSL";
 
@@ -157,6 +158,19 @@ if (b.x < blocks.x && b.y < blocks.y) {
     bool frame_ok = !ad_nonfinite(trust_val) && !ad_nonfinite(min_trusted_share) && trust_val >= min_trusted_share;
     bool f_xy_ok = !ad_nonfinite(f.x) && !ad_nonfinite(f.y);
     float conf = (frame_ok && f_xy_ok) ? ad_unit_safe(f.z) : 0.0;
+#ifdef AD_REFINED
+    {
+        ivec2 rsz = textureSize(refined, 0);
+        float fpx = max(field_block_px, 1.0), rpx = max(refined_block_px, 1.0);
+        ivec2 r0 = clamp(ivec2(floor(vec2(b) * fpx / rpx)), ivec2(0), rsz - ivec2(1));
+        ivec2 r1 = clamp(ivec2(floor((vec2(b + ivec2(1)) * fpx - vec2(1e-3)) / rpx)), r0, min(r0 + ivec2(3), rsz - ivec2(1)));
+        float rc = 1.0;
+        for (int ry = r0.y; ry <= r1.y; ry++)
+            for (int rx = r0.x; rx <= r1.x; rx++)
+                rc = min(rc, ad_unit_safe(texelFetch(refined, ivec2(rx, ry), 0).z / 255.0));
+        conf *= rc;
+    }
+#endif
     float fl = ad_unit_safe(motion_floor);
     // 4-neighbor cardinal motion-boundary shear weighted by each neighbor's continuous confidence.
     // W23-NEON-M3: clamp neighbor & temporal advection taps inside active crop blocks [crop_blk_lo, crop_blk_hi]
@@ -241,6 +255,8 @@ if (q.x < size.x && q.y < size.y) {
             gu = clamp(vec2(nls_coordinate(gu.x, nls_scale.x, nls_protect.x),
                             nls_coordinate(gu.y, nls_scale.y, nls_protect.y)), vec2(0.0), vec2(1.0));
 #endif
+        float gslope = hb_grain_slope(dot(fa.rgb, AD_KW));
+        float gscale = grain_level_scale * gslope;
         vec2 gsp = grain_crop.xy + gu * grain_crop.zw;
         ivec2 lsize = textureSize(grain_level, 0);
         vec2 lpos = gsp / max(grain_block_px, 1.0) - vec2(0.5);
@@ -254,10 +270,10 @@ if (q.x < size.x && q.y < size.y) {
             float nb10 = texelFetch(grain_level, clamp(l0 + ivec2(1, 0), ivec2(0), lsize - ivec2(1)), 0).x;
             float nb01 = texelFetch(grain_level, clamp(l0 + ivec2(0, 1), ivec2(0), lsize - ivec2(1)), 0).x;
             float nb11 = texelFetch(grain_level, clamp(l0 + ivec2(1, 1), ivec2(0), lsize - ivec2(1)), 0).x;
-            g00 = (!ad_nonfinite(nb00) && nb00 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb00, 0.0)) * grain_level_scale)) : grain_floor;
-            g10 = (!ad_nonfinite(nb10) && nb10 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb10, 0.0)) * grain_level_scale)) : grain_floor;
-            g01 = (!ad_nonfinite(nb01) && nb01 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb01, 0.0)) * grain_level_scale)) : grain_floor;
-            g11 = (!ad_nonfinite(nb11) && nb11 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb11, 0.0)) * grain_level_scale)) : grain_floor;
+            g00 = hb_grain_block(nb00, grain_lo, grain_hi, grain_floor, gscale);
+            g10 = hb_grain_block(nb10, grain_lo, grain_hi, grain_floor, gscale);
+            g01 = hb_grain_block(nb01, grain_lo, grain_hi, grain_floor, gscale);
+            g11 = hb_grain_block(nb11, grain_lo, grain_hi, grain_floor, gscale);
         }
         float gx0 = g00 + lt.x * (g10 - g00);
         float gx1 = g01 + lt.x * (g11 - g01);
@@ -321,7 +337,7 @@ if (q.x < size.x && q.y < size.y) {
 #endif
 #ifdef AD_UPSCALE
     // CF-2 B1 (refs/123 N1.2, HybridBlend.h): the sharp branch (POST_KERNEL) is the base (its chroma stays), luma
-    // pulled toward the alias-safe branch by 1 - w; w = clamp(w_base (1 - e) g) x motion.
+    // pulled toward the alias-safe branch by 1 - w; eg = 1 - (1 - e)(1 - g), w = clamp(w_base * eg, 0, 1) * motion.
 #ifdef AD_FAITHFUL_ONLY
     // 8b one-axis: faithful branch only, and no SuperRes correction (edge and motion are skipped).
     float w = 0.0;
@@ -702,6 +718,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		motion = Motion();
 		gpu = nullptr;
 		active = false;
+		blendHalfFloatPicture = false;
 		advancedSequence = 0;
 		cutContinuous = false;   // a Release is a discontinuity (advancedSequence 0: the next frame is a first frame)
 		cutResolved = false;
@@ -766,15 +783,6 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 	pl_hook_res Module::RunBlend(void* priv, const pl_hook_params* params)
 	{
 		return static_cast<Module*>(priv)->Blending(params);
-	}
-
-	GrainSourceUse Module::LastGrainSourceUse() const
-	{
-		if (publishedGrainUsed)
-			return GrainSourceUse::Shared;
-		if (publishedGrainDomainRefused)
-			return GrainSourceUse::MeasureDomain;
-		return GrainSourceUse::NotSupplied;
 	}
 
 	bool Module::NativeStatsReadback() const
@@ -876,7 +884,11 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			fs.order = ScalerPass::Order::DownFirst;
 			fs.antiring = settings.antiring;
 			fs.precision = settings.float32Picture ? ScalerPass::Precision::F32 : ScalerPass::Precision::F16;
-			if (settings.faithfulOrtho || (settings.faithfulAuto && unequal))
+			if (upscale.on && upscale.hasSafeFilter)
+			{
+				fs.filter = upscale.safeFilter;
+			}
+			else if (settings.faithfulOrtho || (settings.faithfulAuto && unequal))
 			{
 				fs.filter.kind = ScalerKernels::Kind::Lanczos;
 				fs.filter.radius = 3;
@@ -975,7 +987,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 					{ pl_var_float("edge_lo"), &settings.edgeLo, true },
 					{ pl_var_float("edge_hi"), &settings.edgeHi, true } };
 				if (!Compute(p->dispatch, upscale.on ? "VideoProcessor adaptive upscale: edge" : "VideoProcessor adaptive downscale: edge",
-					nullptr, MEASURE_EDGE_ONLY_BODY, d, 2, v, 4, gx, gy))
+					HybridBlend::EdgeRampGlsl(), MEASURE_EDGE_ONLY_BODY, d, 2, v, 4, gx, gy))
 				{
 					++failures;
 					return unchanged;
@@ -1109,6 +1121,63 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		return true;
 	}
 
+	bool DispatchMotionMap(pl_dispatch dispatch, const MotionMapPass& pass)
+	{
+		if (!dispatch || !pass.field || !pass.frameTrust || !pass.state || !pass.mapIn || !pass.mapOut)
+			return false;
+		const int bw = pass.field->params.w, bh = pass.field->params.h;
+		if (bw <= 0 || bh <= 0)
+			return false;
+		const float firstF = pass.first ? 1.0f : 0.0f;
+		float alphaAttack = 1.0f, alphaRelease = 1.0f;
+		MotionAttackReleaseAlphas(pass.frameSeconds, pass.smoothMs, alphaAttack, alphaRelease);
+		const float fieldBlockPx = pass.fieldBlockPx > 0.0f ? pass.fieldBlockPx : 16.0f;
+		const float fieldVecScale = (pass.fieldVecScale > 0.0f && std::isfinite(pass.fieldVecScale)) ? pass.fieldVecScale : 1.0f;
+		const float refinedBlockPx = pass.refinedBlockPx > 0.0f ? pass.refinedBlockPx : 8.0f;
+		int cropBlkLo[2] = { 0, 0 };
+		int cropBlkHi[2] = { (std::max)(0, bw - 1), (std::max)(0, bh - 1) };
+		if (pass.sourceCrop.x1 > pass.sourceCrop.x0 && pass.sourceCrop.y1 > pass.sourceCrop.y0)
+		{
+			const int lx = (std::max)(0, (std::min)(bw - 1, static_cast<int>(std::floor(pass.sourceCrop.x0 / fieldBlockPx))));
+			const int ly = (std::max)(0, (std::min)(bh - 1, static_cast<int>(std::floor(pass.sourceCrop.y0 / fieldBlockPx))));
+			const int hx = (std::max)(lx, (std::min)(bw - 1, static_cast<int>(std::ceil(pass.sourceCrop.x1 / fieldBlockPx)) - 1));
+			const int hy = (std::max)(ly, (std::min)(bh - 1, static_cast<int>(std::ceil(pass.sourceCrop.y1 / fieldBlockPx)) - 1));
+			cropBlkLo[0] = lx; cropBlkLo[1] = ly;
+			cropBlkHi[0] = hx; cropBlkHi[1] = hy;
+		}
+		std::vector<pl_shader_desc> d = {
+			Sampled("field", pass.field, false),
+			Sampled("frame_trust", pass.frameTrust, false),
+			Sampled("state", pass.state, false),
+			Sampled("map_in", pass.mapIn, false),
+			Storage("map_out", pass.mapOut)
+		};
+		std::vector<pl_shader_var> v = {
+			{ pl_var_float("min_trusted_share"), &pass.minTrustedShare, true },
+			{ pl_var_float("first_map"), &firstF, true },
+			{ pl_var_float("crop_h"), &pass.cropH, true },
+			{ pl_var_float("frame_seconds"), &pass.frameSeconds, true },
+			{ pl_var_float("speed_lo"), &pass.speedLo, true },
+			{ pl_var_float("speed_hi"), &pass.speedHi, true },
+			{ pl_var_float("motion_floor"), &pass.motionFloor, true },
+			{ pl_var_float("smooth_alpha_attack"), &alphaAttack, true },
+			{ pl_var_float("smooth_alpha_release"), &alphaRelease, true },
+			{ pl_var_float("field_block_px"), &fieldBlockPx, true },
+			{ pl_var_float("field_vec_scale"), &fieldVecScale, true },
+			{ pl_var_ivec2("crop_blk_lo"), cropBlkLo, true },
+			{ pl_var_ivec2("crop_blk_hi"), cropBlkHi, true }
+		};
+		std::string hdr = MotionHeader();
+		if (pass.refined != nullptr)
+		{
+			d.push_back(Sampled("refined", pass.refined, false));
+			v.push_back({ pl_var_float("refined_block_px"), &refinedBlockPx, true });
+			hdr = std::string("#define AD_REFINED 1\n") + hdr;
+		}
+		return Compute(dispatch, "VideoProcessor adaptive scaling: motion-adapted weights", hdr.c_str(), MOTION_BODY,
+			d.data(), static_cast<int>(d.size()), v.data(), static_cast<int>(v.size()), (bw + 15) / 16, (bh + 15) / 16);
+	}
+
 	bool Module::UpdateMotionMap(pl_dispatch dispatch, bool advance)
 	{
 		const float strength = MotionSanitizeUnit(settings.motionStrength);
@@ -1157,44 +1226,25 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		}
 		// A gap in the source sequence (the measure paused, a drop) starts over: the old map no
 		// longer follows the content.
-		const bool first = resized || motionSequence == 0 || !motionReady || sequence != motionSequence + 1;
 		const int next = 1 - motionIndex;
-		const float firstF = first ? 1.0f : 0.0f;
-		float alphaAttack = 1.0f, alphaRelease = 1.0f;
-		MotionAttackReleaseAlphas(frameSeconds, settings.motionSmoothMs, alphaAttack, alphaRelease);
-		const float cropH = motion.sourceCrop.y1 - motion.sourceCrop.y0;
-		const pl_shader_desc d[5] = { Sampled("field", motion.field, false), Sampled("frame_trust", motion.frameTrust, false),
-			Sampled("state", state, false), Sampled("map_in", motionMap[motionIndex], false), Storage("map_out", motionMap[next]) };
-		const float fieldBlockPx = static_cast<float>(motion.fieldBlockPx > 0 ? motion.fieldBlockPx : 16);
-		const float fieldVecScale = (motion.scaleToSourcePx > 0.0f && std::isfinite(motion.scaleToSourcePx)) ? motion.scaleToSourcePx : 1.0f;
-		// W23-NEON-M3: active crop block bounds [cropBlkLo, cropBlkHi] in field block coordinates.
-		int cropBlkLo[2] = { 0, 0 };
-		int cropBlkHi[2] = { (std::max)(0, bw - 1), (std::max)(0, bh - 1) };
-		if (motion.sourceCrop.x1 > motion.sourceCrop.x0 && motion.sourceCrop.y1 > motion.sourceCrop.y0)
-		{
-			const int lx = (std::max)(0, (std::min)(bw - 1, static_cast<int>(std::floor(motion.sourceCrop.x0 / fieldBlockPx))));
-			const int ly = (std::max)(0, (std::min)(bh - 1, static_cast<int>(std::floor(motion.sourceCrop.y0 / fieldBlockPx))));
-			const int hx = (std::max)(lx, (std::min)(bw - 1, static_cast<int>(std::ceil(motion.sourceCrop.x1 / fieldBlockPx)) - 1));
-			const int hy = (std::max)(ly, (std::min)(bh - 1, static_cast<int>(std::ceil(motion.sourceCrop.y1 / fieldBlockPx)) - 1));
-			cropBlkLo[0] = lx; cropBlkLo[1] = ly;
-			cropBlkHi[0] = hx; cropBlkHi[1] = hy;
-		}
-		const pl_shader_var v[13] = {
-			{ pl_var_float("min_trusted_share"), &motion.minTrustedShare, true },
-			{ pl_var_float("first_map"), &firstF, true },
-			{ pl_var_float("crop_h"), &cropH, true },
-			{ pl_var_float("frame_seconds"), &frameSeconds, true },
-			{ pl_var_float("speed_lo"), &settings.motionSpeedLo, true },
-			{ pl_var_float("speed_hi"), &settings.motionSpeedHi, true },
-			{ pl_var_float("motion_floor"), &settings.motionFloor, true },
-			{ pl_var_float("smooth_alpha_attack"), &alphaAttack, true },
-			{ pl_var_float("smooth_alpha_release"), &alphaRelease, true },
-			{ pl_var_float("field_block_px"), &fieldBlockPx, true },
-			{ pl_var_float("field_vec_scale"), &fieldVecScale, true },
-			{ pl_var_ivec2("crop_blk_lo"), cropBlkLo, true },
-			{ pl_var_ivec2("crop_blk_hi"), cropBlkHi, true } };
-		if (!Compute(dispatch, "VideoProcessor adaptive scaling: motion-adapted weights", MotionHeader().c_str(), MOTION_BODY, d, 5, v, 13,
-			(bw + 15) / 16, (bh + 15) / 16))
+		MotionMapPass pass;
+		pass.field = motion.field;
+		pass.frameTrust = motion.frameTrust;
+		pass.state = state;
+		pass.mapIn = motionMap[motionIndex];
+		pass.mapOut = motionMap[next];
+		pass.minTrustedShare = motion.minTrustedShare;
+		pass.first = resized || motionSequence == 0 || !motionReady || sequence != motionSequence + 1;
+		pass.cropH = motion.sourceCrop.y1 - motion.sourceCrop.y0;
+		pass.frameSeconds = frameSeconds;
+		pass.speedLo = settings.motionSpeedLo;
+		pass.speedHi = settings.motionSpeedHi;
+		pass.motionFloor = settings.motionFloor;
+		pass.smoothMs = settings.motionSmoothMs;
+		pass.fieldBlockPx = static_cast<float>(motion.fieldBlockPx > 0 ? motion.fieldBlockPx : 16);
+		pass.fieldVecScale = (motion.scaleToSourcePx > 0.0f && std::isfinite(motion.scaleToSourcePx)) ? motion.scaleToSourcePx : 1.0f;
+		pass.sourceCrop = motion.sourceCrop;
+		if (!DispatchMotionMap(dispatch, pass))
 		{
 			motionReady = false;
 			motionSourceCrop = pl_rect2df{};
@@ -1206,7 +1256,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		motionReady = true;
 		motionSequence = sequence;
 		motionSourceCrop = motion.sourceCrop;
-		motionBlockPx = fieldBlockPx;
+		motionBlockPx = pass.fieldBlockPx;
 		motionNls = motion.nls;
 		motionState = MotionState::Used;
 		return true;
@@ -1227,6 +1277,8 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			++failures;
 			return unchanged;
 		}
+		blendHalfFloatPicture = (out->params.format && out->params.format->component_depth[0] < 32) ||
+			(p->tex->params.format && p->tex->params.format->component_depth[0] < 32);
 		const float dw = static_cast<float>(std::abs(dstRect.x1 - dstRect.x0));
 		const float dh = static_cast<float>(std::abs(dstRect.y1 - dstRect.y0));
 		const float srcOrigin[2] = { srcRect.x0, srcRect.y0 };
@@ -1329,12 +1381,12 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			const char* floorCause = motionFloor ? MotionFloorCause(vectorsInvalid, motionState, motionReady,
 				motionSequence == sequence, motionMap[motionIndex] != nullptr) : nullptr;
 			motionFloorCause = motionFloor ? std::string(floorCause ? floorCause : "no motion map") : std::string();
-			// G9 + M2 (grain-consumes-cb-u1): both upscale and downscale read kP10gGrainLevel (source gamma code domain);
-			// refuse visibly on linear/HDR measure domains (domain.mode >= 0.5f), falling back to grain_floor.
+			// C2 H-1 (HybridBlend::GrainDomainGlsl): both upscale and downscale read kP10gGrainLevel and convert
+			// source-code variance into the active blend domain via hb_grain_slope (gamma, linear, PQ, HLG).
 			const bool grainLevelSupplied = grainLevel.level != nullptr;
-			const bool grainPublished = grainLevelSupplied && domain.mode < 0.5f;
+			const bool grainPublished = grainLevelSupplied;
 			publishedGrainUsed = grainPublished;
-			publishedGrainDomainRefused = grainLevelSupplied && !grainPublished;
+			publishedGrainDomainRefused = false;
 			stats.valid = true;
 			stats.grainBound = grainLevelSupplied;
 			stats.grainFromShared = grainPublished;
@@ -1382,7 +1434,8 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 				: std::string();
 			const std::string header = "#define AD_KW " + LumaWeightsGlsl(domain) + "\n" +
 				std::string(NONFINITE_GLSL) + upHeader + p8Header +
-				(grainPublished ? std::string("#define AD_GRAIN_PUBLISHED 1\n") : std::string()) +
+				(grainPublished ? (std::string("#define AD_GRAIN_PUBLISHED 1\n") +
+					HybridBlend::EdgeRampGlsl() + HybridBlend::GrainDomainGlsl() + HybridBlend::GrainBlockGlsl()) : std::string()) +
 				(useMotion ? std::string("#define AD_MOTION 1\n") : std::string()) +
 				(useMap ? std::string("#define AD_USE_MAP 1\n") : std::string()) +
 				(anyNlsHelper ? nlsHeader : std::string()) +
@@ -1476,6 +1529,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			const float grainCrop[4] = { gc.x0, gc.y0, gc.x1 - gc.x0, gc.y1 - gc.y0 };
 			const float grainLevelScale = GrainLevelEnergyScale(grainLevel.codeToEightBit);
 			const float grainBlockPx = static_cast<float>(grainLevel.blockPx > 0 ? grainLevel.blockPx : 16);
+			const float gdMode = (p->color.transfer == PL_COLOR_TRC_LINEAR) ? 1.0f : (domain.mode >= 0.5f ? 2.0f : 0.0f);
 			v.push_back({ pl_var_float("grain_floor"), &settings.grainFloor, true });   // G9: both upscale & downscale read grain_floor
 			if (grainPublished)
 			{
@@ -1485,6 +1539,11 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 				v.push_back({ pl_var_float("grain_level_scale"), &grainLevelScale, true });
 				v.push_back({ pl_var_float("grain_block_px"), &grainBlockPx, true });
 				v.push_back({ pl_var_float("grain_nls_active"), &grainNlsActive, true });
+				v.push_back({ pl_var_float("gd_mode"), &gdMode, true });
+				v.push_back({ pl_var_float("gd_trc"), &rsTransfer.mode, true });
+				v.push_back({ pl_var_float("gd_a"), &rsTransfer.a, true });
+				v.push_back({ pl_var_float("gd_b"), &rsTransfer.b, true });
+				v.push_back({ pl_var_float("gd_g"), &rsTransfer.g, true });
 			}
 			if (!Compute(p->dispatch, upscale.on ? "VideoProcessor adaptive upscale: blend" : "VideoProcessor adaptive downscale: blend",
 				header.c_str(), BLEND_BODY, d.data(), static_cast<int>(d.size()), v.data(), static_cast<int>(v.size()),
@@ -1558,12 +1617,6 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		const float rampPan = MotionSmoothstep(2.0f * s.motionSpeedHi, 4.0f * s.motionSpeedHi, speed);
 		const float ramp = (std::max)(rampShear, rampPan);
 		return fl + (1.0f - fl) * c * (1.0f - ramp);
-	}
-
-	// Legacy overload forwarding cleanly to the continuous shear-aware law (exact equivalence when shearSpeed == speed).
-	float MotionTarget(bool frameTrusted, bool blockTrusted, float speed, float confidence, const Settings& s)
-	{
-		return MotionTarget(frameTrusted, speed, speed, blockTrusted ? confidence : 0.0f, s);
 	}
 
 	// The block's vector (source pixels per frame) as picture heights per second.
@@ -1672,15 +1725,17 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		return prev + (tgt - prev) * alpha;
 	}
 
-	// The one-pole's coefficient per source frame is OnePole::AlphaForMs(frameSeconds * 1000.0f, smoothMs, AsGiven) (1 = no smoothing).
-	// One source frame of the map for one block: reset (first map, a cut, a resize) takes the target.
-	float MotionStep(float previousAlongVector, float target, float alpha, bool reset)
+	int UpscaleBaseRatioOf(float nativeW, float nativeH, float preW, float preH, int dw, int dh)
 	{
-		const float tgt = MotionSanitizeUnit(target);
-		if (reset || !std::isfinite(previousAlongVector))
-			return tgt;
-		const float prev = MotionSanitizeUnit(previousAlongVector);
-		const float a = MotionSanitizeUnit(alpha);
-		return prev + (tgt - prev) * a;
+		if (!std::isfinite(nativeW) || !std::isfinite(nativeH) || !std::isfinite(preW) || !std::isfinite(preH) ||
+			!(nativeH > 0.0f) || !(preH > 0.0f) || !(preW > 0.0f))
+			return 0;
+		const bool hasW = nativeW > 0.0f;
+		const bool is1x = std::fabs(preH - nativeH) <= 0.5f && (!hasW || std::fabs(preW - nativeW) <= 0.5f);
+		const bool is2x = std::fabs(preH - 2.0f * nativeH) <= 0.5f && (!hasW || std::fabs(preW - 2.0f * nativeW) <= 0.5f);
+		const int ratio = is1x ? 1 : (is2x ? 2 : 0);
+		const bool upscales = nativeH + 0.5f < static_cast<float>(dh) ||
+			(hasW && nativeW + 0.5f < static_cast<float>(dw));
+		return upscales ? ratio : 0;
 	}
 }

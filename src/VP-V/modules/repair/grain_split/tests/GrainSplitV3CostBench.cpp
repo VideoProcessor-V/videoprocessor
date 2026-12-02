@@ -1,7 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// repair.grain_split v3 cost bench (P10 v3, refs/116 s7): the lane kernel's seven passes (HALF+across, DOWN, STATS, REDUCE, LEVEL, NMIN, APPLY; unit 5, WAIVER-P10V5-01: 6 -> 7; unit 4, WAIVER-P10V4-01: the pass count pin 5 -> 6 is an intended change)
+// repair.grain_split v3 cost bench (P10 v3, refs/116 s7): the lane kernel's seven passes (HALF+across, DOWN, STATS, REDUCE, LEVEL, NMIN, APPLY; unit 5)
 // timed per pass with one pl_timer per pass on the hardware GPU, on R16 planes of 1080p and 2160p, Compact and Full, with the
 // lane kernel law (B = RegionEvidence::BlockSizeFor(h), scale B / 16): 20 warm-up and 120 timed frames. Also the dispatcher's
 // live form (tap upload + extend + seven passes + finish) wall time. LOGS ONLY: no timing assertion (a measurement, not a gate).
@@ -37,7 +37,7 @@ namespace GrainSplitV3CostBenchNs
 
 	constexpr int kWarm = 20;
 	constexpr int kTimed = 120;
-	constexpr int kPasses = 7;   // WAIVER-P10V4-01: unit 4 adds the LEVEL pass (was 5); WAIVER-P10V5-01: unit 5 adds REDUCE (was 6)
+	constexpr int kPasses = 7;   // unit 4 adds the LEVEL pass (was 5): unit 5 adds REDUCE (was 6)
 
 	void LogLine(const std::string& s) { Logger::WriteMessage(s.c_str()); }
 
@@ -102,11 +102,14 @@ TEST_CLASS(GrainSplitV3CostBench)
 {
 public:
 	BEGIN_TEST_METHOD_ATTRIBUTE(V3PassCosts)
-		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
 	END_TEST_METHOD_ATTRIBUTE()
 	TEST_METHOD(V3PassCosts)
 	{
 		using namespace GrainSplitV3CostBenchNs;
+		if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "V3PassCosts",
+			HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1"))
+			return;
 		if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "V3PassCosts",
 			ExtendedRangeGpuProbe::OnHardwareGpu(), "needs VP_TEST_GPU=hardware"))
 			return;

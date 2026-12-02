@@ -38,12 +38,15 @@ namespace DetailPulseModel
 		// Null = the RETIRED tile cut / fade law (TileJudgeReference, kept as the test reference); set = the shared judge's verdict
 		// (VpDetailRestore::SceneRestartOf, no record = restart), as the module does since registered fix D8.
 		VpDetailRestore::SceneReaderFn sceneReader = nullptr;
-		// WAIVER-C5-SOFTRESET-ON: cut_soft_reset, as the module (DetailPulse::Params::softReset, same default); shared-judge reader
+		// cut_soft_reset, as the module (DetailPulse::Params::softReset, same default); shared-judge reader
 		// only. A soft reset takes the fade keep's path (keep squared on the energies), counted in Frame::softPartial.
 		bool softReset = VpDetailRestore::kDefaultCutSoftReset;
+		bool vectorVeto = false;
+		VpDetailRestore::VectorTrustReaderFn vectorTrustReader = nullptr;
+		VpSkeleton::SkeletonMemo* memo = nullptr;
 	};
 
-	// The RETIRED private cut / fade judge of detail_pulse_stabilise (WAIVER-B6-D8-MODELS): the module reads the shared judge now.
+	// The RETIRED private cut / fade judge of detail_pulse_stabilise (D8 reference): the module reads the shared judge now.
 	namespace TileJudgeReference
 	{
 		constexpr double kCutShare = 0.5;     // share of tiles changed beyond CutCodes: a cut
@@ -105,7 +108,7 @@ namespace DetailPulseModel
 		// 1 = no fade, 0 = restart). Shared-judge reader only.
 		bool fadePartial = false;
 		double historyKeep = 1.0;
-		// WAIVER-C5-SOFTRESET-ON: the frame was a soft reset (cut_soft_reset; no restart, historyKeep = SoftResetKeep).
+		// The frame was a soft reset (cut_soft_reset; no restart, historyKeep = SoftResetKeep).
 		bool softPartial = false;
 	};
 
@@ -328,7 +331,7 @@ namespace DetailPulseModel
 				if (nValid > 0)
 				{
 					const VpDetailRestore::SceneRestartAnswer a = VpDetailRestore::SceneRestartOf(sequence, s.sceneReader,
-						s.softReset);   // the shared judge's verdict (WAIVER-C5-SOFTRESET-ON: with the module's soft reset switch)
+						s.softReset, s.vectorVeto, s.vectorTrustReader, s.memo);
 					cut = a.restart;
 					f.fadePartial = a.fadePartial;
 					f.softPartial = a.softPartial;
@@ -371,7 +374,22 @@ namespace DetailPulseModel
 				{
 					const std::array<double, 4>& a = ring[kRing + 1];
 					const double ra = (a[0] + a[1]) / (std::max)(fs.e1 + fs.e2, 1e-20);
-					if (std::fabs(a[2] - fs.meanLuma) <= cutCodes && ra <= DetailPulse::kAheadMaxRatio && ra * DetailPulse::kAheadMaxRatio >= 1.0)
+					if (s.sceneReader)
+					{
+						// Shared U7 look-ahead gating (matching DetailPulse.cpp O#7): no private cutCodes check.
+						const VpDetailRestore::SceneRestartAnswer aheadScene = VpDetailRestore::SceneRestartOf(aheadSequence,
+							s.sceneReader, s.softReset, s.vectorVeto, s.vectorTrustReader, s.memo);
+						if (aheadScene.fromRecord && !aheadScene.restart &&
+							ra <= DetailPulse::kAheadMaxRatio && ra * DetailPulse::kAheadMaxRatio >= 1.0)
+						{
+							const double aheadKeep2 = (aheadScene.fadePartial || aheadScene.softPartial)
+								? (static_cast<double>(aheadScene.historyKeep) * aheadScene.historyKeep)
+								: 1.0;
+							r1 = (std::max)(r1, a[0] * decay * aheadKeep2);
+							r2 = (std::max)(r2, a[1] * decay * aheadKeep2);
+						}
+					}
+					else if (std::fabs(a[2] - fs.meanLuma) <= cutCodes && ra <= DetailPulse::kAheadMaxRatio && ra * DetailPulse::kAheadMaxRatio >= 1.0)
 					{
 						r1 = (std::max)(r1, a[0] * decay * keep2);
 						r2 = (std::max)(r2, a[1] * decay * keep2);

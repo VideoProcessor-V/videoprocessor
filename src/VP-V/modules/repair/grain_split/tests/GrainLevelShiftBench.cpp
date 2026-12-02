@@ -12,6 +12,7 @@
 // numbers are only logged. No behaviour change: dctShifts defaults to 4 (bit-identical to the previous loop, 0.25 == 1/4).
 
 #include <VP-V/modules/repair/grain_split/GrainLevel.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include <algorithm>
 #include <chrono>
@@ -53,7 +54,7 @@ namespace GrainLevelShiftBenchNs
 	}
 	inline GrainSplit::Split Split(const Plane& y) { return GrainSplit::Compute(y, 1.0, kB); }
 
-	struct Row { double err = 0.0, kept = 0.0, ms = 0.0, meanK = 0.0; int fallback = 0, used = 0; bool sumOk = true; };
+	struct Row { double err = 0.0, rawErr = 0.0, kept = 0.0, ms = 0.0, meanK = 0.0; int fallback = 0, used = 0; bool sumOk = true; };
 
 	// One neighbour Wiener run with K planted-grain neighbours (static field), the given grid count; error against the noise-free band.
 	inline Row Run(int K, double sigma, int shifts)
@@ -77,37 +78,67 @@ namespace GrainLevelShiftBenchNs
 		o.ms = std::chrono::duration<double, std::milli>(t2 - t0).count();
 		o.fallback = r.fallbackPixels; o.used = r.usedNeighbours; o.meanK = r.meanKeff;
 		const Plane raw = GrainLevel::BandD(cur);
-		double e = 0.0, eT = 0.0, eC = 0.0; long n = 0;
+		double e = 0.0, eRaw = 0.0, eT = 0.0, eC = 0.0; long n = 0;
 		for (int y = 2 * kB; y < kH - 2 * kB; ++y)
 			for (int x = 2 * kB; x < kW - 2 * kB; ++x)
 			{
 				const double b = r.cleanD.at(x, y) - truth.at(x, y);
-				e += b * b; eT += truth.at(x, y) * truth.at(x, y); eC += r.cleanD.at(x, y) * r.cleanD.at(x, y); ++n;
+				const double br = raw.at(x, y) - truth.at(x, y);
+				e += b * b; eRaw += br * br; eT += truth.at(x, y) * truth.at(x, y); eC += r.cleanD.at(x, y) * r.cleanD.at(x, y); ++n;
 				if (std::fabs(r.cleanD.at(x, y) + r.grainD.at(x, y) - raw.at(x, y)) > 1e-9) o.sumOk = false;
 			}
-		o.err = e / n; o.kept = eT > 0.0 ? eC / eT : 0.0;
+		o.err = e / n; o.rawErr = eRaw / n; o.kept = eT > 0.0 ? eC / eT : 0.0;
 		return o;
 	}
 
 	TEST_CLASS(GrainLevelShiftBench)
 	{
 	public:
-		// 2 versus 4 half-shifted tile grids over the neighbour counts of the B window (2, 4, 8, 12) and three grain levels.
+		// Fast deterministic CPU quality proof (RP-06): 4-shift vs 2-shift DCT grids with same-input unprocessed negative control.
 		TEST_METHOD(TwoVersusFourDctShifts)
 		{
 			Require(GrainLevel::Params().dctShifts == 4, "default is the 4 half-shift grids");
+			const Row a = Run(4, 2.0, 4), b = Run(4, 2.0, 2);
+			Log("sigma 2.0 K 4 | rawErr " + std::to_string(a.rawErr) + " | 4 shifts: err " + std::to_string(a.err) + " kept " + std::to_string(a.kept)
+				+ " | 2 shifts: err " + std::to_string(b.err) + " kept " + std::to_string(b.kept));
+			Require(a.sumOk && b.sumOk, "clean + grain = D exactly for both grid counts");
+			Require(a.used == b.used && a.fallback == b.fallback, "the grid count never changes which pixels take the neighbour path");
+			Require(std::isfinite(a.err) && std::isfinite(b.err) && std::isfinite(a.rawErr), "finite errors");
+			// Same-input negative control: unprocessed noisy band carries real MSE error.
+			Require(a.rawErr > 0.5, "negative control: unprocessed noisy band has non-trivial MSE");
+			// Derived denoising & retention bounds (K=4 independent neighbours -> Wiener noise variance drops well below 0.8 * rawErr;
+			// averaging 2 half-shifted DCT grids vs 4 grids bounds the shift-averaging MSE ratio by 4 / 2 = 2.0).
+			Require(a.err < 0.8 * a.rawErr && b.err < 0.8 * a.rawErr, "both 4-shift and 2-shift neighbour Wiener reduce MSE below 0.8 * rawErr");
+			Require(a.kept > 0.7 && b.kept > 0.7, "both 4-shift and 2-shift neighbour Wiener retain > 70% of true structure energy");
+			Require(b.err <= 2.0 * a.err && a.err <= 1.05 * b.err, "2-shift MSE stays within the derived 4/2 shift-averaging factor of 4-shift");
+		}
+
+		// Full 24-pass steady_clock timing sweep gated to the dedicated Bench lane (RP-06).
+		BEGIN_TEST_METHOD_ATTRIBUTE(TwoVersusFourDctShiftsBench)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TwoVersusFourDctShiftsBench)
+		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "TwoVersusFourDctShiftsBench",
+				HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1 to run the 24-pass DCT shift timing sweep"))
+				return;
 			const int Ks[] = { 2, 4, 8, 12 };
 			const double sigmas[] = { 1.0, 2.0, 4.0 };
 			for (double sg : sigmas)
 				for (int K : Ks)
 				{
 					const Row a = Run(K, sg, 4), b = Run(K, sg, 2);
-					Log("sigma " + std::to_string(sg) + " K " + std::to_string(K) + " | 4 shifts: err " + std::to_string(a.err) + " kept " + std::to_string(a.kept)
+					Log("sigma " + std::to_string(sg) + " K " + std::to_string(K) + " | rawErr " + std::to_string(a.rawErr)
+						+ " | 4 shifts: err " + std::to_string(a.err) + " kept " + std::to_string(a.kept)
 						+ " ms " + std::to_string(a.ms) + " | 2 shifts: err " + std::to_string(b.err) + " kept " + std::to_string(b.kept) + " ms " + std::to_string(b.ms)
 						+ " | err ratio 2/4 " + std::to_string(a.err > 0.0 ? b.err / a.err : 0.0) + " time ratio 2/4 " + std::to_string(a.ms > 0.0 ? b.ms / a.ms : 0.0));
 					Require(a.sumOk && b.sumOk, "clean + grain = D exactly for both grid counts");
 					Require(a.used == b.used && a.fallback == b.fallback, "the grid count never changes which pixels take the neighbour path");
-					Require(std::isfinite(a.err) && std::isfinite(b.err), "finite errors");
+					Require(std::isfinite(a.err) && std::isfinite(b.err) && a.rawErr > 0.0, "finite errors and non-zero raw noise");
+					Require(a.err < (K >= 4 ? 0.8 : 0.95) * a.rawErr && b.err < (K >= 4 ? 0.8 : 0.95) * a.rawErr,
+						"both 4-shift and 2-shift neighbour Wiener reduce MSE below raw noisy baseline");
+					Require(a.kept > 0.7 && b.kept > 0.7, "both shift counts retain > 70% of true structure energy");
+					Require(b.err <= 2.0 * a.err && a.err <= 1.05 * b.err, "2-shift MSE stays within the derived 4/2 shift-averaging factor of 4-shift");
 				}
 		}
 

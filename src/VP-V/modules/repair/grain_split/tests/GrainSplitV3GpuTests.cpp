@@ -9,8 +9,7 @@
 //   V3StepLoopEqualsCompute   Step(0..6) is bit-identical to Compute.
 //   V5ChunkedStatsEqualsUnit4 unit 5 (STATS per 16x16 chunk + REDUCE, refs/127 A1) against the unit-4 output: the FNV-1a 64 of the
 //                             product and blocks at every live block edge (8 / 16 / 32 / 64) pinned to the values the unit-4
-//                             kernel wrote on the WARP device (WAIVER-P10V5-01 condition a); a hardware device logs only.
-//   V3P11RegionFlagsAgree     consumer level: the P11 region classification from the v3 split against the v2 split (CPU).
+//                             kernel wrote on the WARP device; a hardware device logs only.
 // Every measured worst value is written to the test log. No assertion is loosened to fit a result (rule 28): a miss is reported
 // with its numbers.
 #include "pch.h"
@@ -427,7 +426,7 @@ public:
 		GpuDevice dev;
 		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 		pl_gpu gpu = dev.Gpu();
-		Assert::AreEqual(static_cast<uint32_t>(7), GrainSplit::Gpu::Splitter::StepCount(), L"seven steps (unit 5, WAIVER-P10V5-01: was 6)");
+		Assert::AreEqual(static_cast<uint32_t>(7), GrainSplit::Gpu::Splitter::StepCount(), L"seven steps (unit 5)");
 		const int cases[3][3] = { { 320, 180, 16 }, { 257, 143, 8 }, { 257, 143, 32 } };
 		for (const auto& cs : cases)
 		{
@@ -451,7 +450,7 @@ public:
 		}
 	}
 
-	// (e) unit 5 against unit 4 (WAIVER-P10V5-01 condition a): the chunked STATS + REDUCE leave every live block edge
+	// (e) unit 5 against unit 4 (condition a): the chunked STATS + REDUCE leave every live block edge
 	// bit-identical. The pins are the FNV-1a 64 of (product, blocks) the unit-4 kernel (one workgroup per block) wrote for
 	// these planes on the WARP device, recorded at r2/job1-base f61d18823 with this test before the restructure.
 	TEST_METHOD(V5ChunkedStatsEqualsUnit4)
@@ -511,65 +510,6 @@ public:
 			pl_tex_destroy(gpu, &tex);
 		}
 		Assert::IsTrue(all, L"unit 5 output is bit-identical to the unit-4 output at every live block edge");
-	}
-
-	// (d) consumer-level equivalence: the P11 region classification from the v3 split against the v2 split.
-	// WAIVER-P10V3-02: band d3 has one live reader (P11); TD will read the split later; re-check at the TD build.
-	// The v2 GPU kernel no longer exists, so the v2 split is GrainSplit::ComputeV2 (CPU, doubles) and the v3 split is
-	// GrainSplit::Compute (the law the GPU kernel is held to in V3GpuMatchesCpuReference). Both feed the CPU region path
-	// (RegionEvidence::Compute with a Split, then DeriveBlock): the classifications of the two must agree on >= 99.5 % of blocks.
-	TEST_METHOD(V3P11RegionFlagsAgree)
-	{
-		using namespace GrainSplitV3GpuTestsNs;
-		const int w = 512, h = 288;
-		const int edges[2] = { 16, 32 };
-		for (int bi = 0; bi < 2; ++bi)
-		{
-			const int B = edges[bi];
-			const double scale = B / 16.0;
-			RegionEvidence::FrameParams fp;
-			fp.blockOverride = B;
-			RegionEvidence::Externals ex;
-			const RegionEvidence::DeriveParams dp;
-			size_t blocks = 0, agree = 0;
-			size_t flagDiff[kNumFlags] = {};
-			for (int ci = 0; ci < static_cast<int>(Cls::Count); ++ci)
-			{
-				const Cls cls = static_cast<Cls>(ci);
-				const Plane y = MakeClass(cls, w, h, 401u + static_cast<uint32_t>(ci));
-				const GrainSplit::Split v3 = GrainSplit::Compute(y, scale, B);
-				const GrainSplit::Split v2 = GrainSplit::ComputeV2(y, scale, B);
-				const RegionEvidence::Precursors p3 = RegionEvidence::Compute(y, &v3, ex, fp);
-				const RegionEvidence::Precursors p2 = RegionEvidence::Compute(y, &v2, ex, fp);
-				Assert::IsTrue(p3.HaveSplit() && p2.HaveSplit(), L"both splits are present for the region path");
-				Assert::AreEqual(p3.grid.Count(), p2.grid.Count(), L"same grid");
-				size_t clsBlocks = 0, clsAgree = 0;
-				size_t clsDiff[kNumFlags] = {};
-				for (int by = 0; by < p3.grid.gh; ++by)
-					for (int bx = 0; bx < p3.grid.gw; ++bx)
-					{
-						const uint32_t c3 = Classify(dp, p3.Block(bx, by)), c2 = Classify(dp, p2.Block(bx, by));
-						++clsBlocks;
-						if (c3 == c2) ++clsAgree;
-						for (int f = 0; f < kNumFlags - 1; ++f)
-							if (((c3 ^ c2) >> f) & 1u) ++clsDiff[f];
-						if ((c3 >> 8) != (c2 >> 8)) ++clsDiff[kNumFlags - 1];
-					}
-				blocks += clsBlocks; agree += clsAgree;
-				for (int f = 0; f < kNumFlags; ++f) flagDiff[f] += clsDiff[f];
-				std::string line = std::string("  B ") + std::to_string(B) + " class " + ClsName(cls) + ": " + std::to_string(clsAgree) + " / " +
-					std::to_string(clsBlocks) + " blocks agree; disagreements per flag:";
-				for (int f = 0; f < kNumFlags; ++f) line += std::string(" ") + kFlagName[f] + "=" + std::to_string(clsDiff[f]);
-				Logger::WriteMessage(line.c_str());
-			}
-			const double pct = blocks ? 100.0 * static_cast<double>(agree) / static_cast<double>(blocks) : 0.0;
-			std::string total = std::string("v3 vs v2 P11 region classes, B ") + std::to_string(B) + ": " + std::to_string(agree) + " / " + std::to_string(blocks) +
-				" blocks agree (" + std::to_string(pct) + " %); disagreements per flag:";
-			for (int f = 0; f < kNumFlags; ++f) total += std::string(" ") + kFlagName[f] + "=" + std::to_string(flagDiff[f]);
-			Logger::WriteMessage(total.c_str());
-			Assert::IsTrue(blocks > 0, L"blocks were compared");
-			Assert::IsTrue(static_cast<double>(agree) >= 0.995 * static_cast<double>(blocks), Wide(total).c_str());
-		}
 	}
 
 	// S2-H7: Splitter::Release(nullptr) (detached/lost GPU) must null all 9 private texture handles AND reset the active

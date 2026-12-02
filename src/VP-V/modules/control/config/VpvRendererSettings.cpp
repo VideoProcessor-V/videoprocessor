@@ -267,6 +267,8 @@ namespace VpvRendererSettings
 		readChoice("upscale_route", settings.upscaleRoute, { "off", "rebased_only", "always_4k" });
 		readChoice("upscale_sharp", settings.upscaleSharp, { "lanczos3", "ewa_lanczossharp", "catmull_rom", "lanczos2", "lanczos4", "bicubic" });
 		readChoice("upscale_safe", settings.upscaleSafe, { "hermite", "lanczos3", "catmull_rom", "ewa_lanczossharp", "bicubic", "bilinear" });
+		settings.adaptive.upscaleSharp = settings.upscaleSharp;
+		settings.adaptive.upscaleSafe = settings.upscaleSafe;
 		// Hunk B4 (saturation, de-judder, repair, intent, ... )
 		if (config.TryGetString(rule.section, "saturation", raw))
 		{
@@ -829,6 +831,7 @@ namespace VpvRendererSettings
 				DebugLog::Log("profile '%s': invalid upscale_sharp_antiring '%s'; keeping %g",
 					rule.section.c_str(), raw.c_str(), settings.upscaleSharpAntiring);
 		}
+		settings.adaptive.upscaleSharpAntiring = settings.upscaleSharpAntiring;
 		for (const auto& toggle : { std::make_pair("adaptive_downscale", &settings.adaptiveDownscale),
 			std::make_pair("adaptive_chroma_ssim", &settings.adaptive.chromaSsim),
 			std::make_pair("adaptive_grain_map", &settings.adaptive.grainMap),
@@ -1132,6 +1135,9 @@ namespace VpvRendererSettings
 			PresentationOwner::Decide(settings.renderAhead, presentEveryVsyncRequested);
 		overrides.presentEveryVsync = presentation.presentEveryVsync;
 		settings.presentEveryVsyncWithheld = presentation.presentEveryVsyncWithheld;
+		settings.adaptive.upscaleSharp = settings.upscaleSharp;
+		settings.adaptive.upscaleSafe = settings.upscaleSafe;
+		settings.adaptive.upscaleSharpAntiring = settings.upscaleSharpAntiring;
 		return overrides;
 	}
 
@@ -1188,8 +1194,11 @@ namespace VpvRendererSettings
 		settings.adaptiveUpscale = false;                  // key=adaptive_upscale
 		settings.upscaleRoute = "off";                     // key=upscale_route
 		settings.upscaleSharp = "lanczos3";                // key=upscale_sharp
-		settings.upscaleSafe = "hermite";                  // key=upscale_safe
+		settings.upscaleSafe = "catmull_rom";              // key=upscale_safe
 		settings.upscaleSharpAntiring = 0.5;               // key=upscale_sharp_antiring
+		settings.adaptive.upscaleSharp = settings.upscaleSharp;
+		settings.adaptive.upscaleSafe = settings.upscaleSafe;
+		settings.adaptive.upscaleSharpAntiring = settings.upscaleSharpAntiring;
 		settings.ssimBitrateAware = false;                 // key=ssim_bitrate_aware
 		settings.downscaleLight = "linear";                // key=downscale_light
 		settings.fboFloat32 = 0;                           // key=fbo_float32
@@ -1522,6 +1531,9 @@ namespace VpvRendererSettings
 		currentTransport.upscaleSafe = next.upscaleSafe;
 		currentTransport.upscaleSharpAntiring = next.upscaleSharpAntiring;
 		currentTransport.adaptive = next.adaptive;
+		currentTransport.adaptive.upscaleSharp = next.upscaleSharp;
+		currentTransport.adaptive.upscaleSafe = next.upscaleSafe;
+		currentTransport.adaptive.upscaleSharpAntiring = next.upscaleSharpAntiring;
 		currentTransport.debandGrain = next.debandGrain;
 		currentTransport.debandVpExclusive = next.debandVpExclusive;
 		// Live-safe [vpv] and [vprenderer.*] fields (Slice 4 HIGH-03, Slice 6 HIGH-02, Slice 7 HIGH-02).

@@ -396,8 +396,11 @@ if (b.x < TD_BW && b.y < TD_BH) {
     bool live = slot >= 0 && slot < TD_K && slots_valid > 0.5 && texelFetch(tab_old, ivec2(slot, 0), 0).x > 0.5;
     if (slot >= 0 && !live) { st.slot = -1.0; st.prevSlot = -1.0; st.xf = 1.0; st.qref = 0.0; }
     int past = (live && have_frame > 0.5) ? slot : -1;
+    // W6B2-TD-NONFINITE-SPREAD: a non-finite grain level N closes this block locally without requesting
+    // a frame-global slot refresh/admission (freezing its slot lifecycle so neighbors are never poisoned).
+    bool badN = !td_fin(gs_blocks(b).x);
     bool refresh = false;
-    if (st.retired < 0.5) {
+    if (st.retired < 0.5 && !badN) {
         if (past < 0) refresh = true;
         else {
             vec4 eb = texelFetch(ev_b, td_blk(past, b), 0);
@@ -571,7 +574,8 @@ for (int r = 0; r < TD_K; r++) {
     }
 }
 float crossv = (X1 + X2) * td_dct(xsum, false);
-float N = admitted ? max(0.0, gs_blocks(cb).x) : 0.0;
+float rawN = admitted ? gs_blocks(cb).x : 0.0;
+float N = td_fin(rawN) ? max(0.0, rawN) : 0.0;
 float hs = TD_HS[j * TD_P + i];
 float X0 = X1 + X2, V0 = N * hs * wf2;
 float W = 1.0;
@@ -634,7 +638,9 @@ if (fs.x > 0.5 && b.x < TD_BW && b.y < TD_BH) {
     if (rv > 0.0) rho2 = min(1.0, rg / rv);
 #endif
     vec4 m = texelFetch(meas, b, 0);
-    imageStore(slot_blk_out, td_blk(cur, b), vec4(m.z, m.w, gs_blocks(b).x, rho2));
+    float rawBlkN = gs_blocks(b).x;
+    float cleanBlkN = td_fin(rawBlkN) ? max(0.0, rawBlkN) : 0.0;
+    imageStore(slot_blk_out, td_blk(cur, b), vec4(m.z, m.w, cleanBlkN, rho2));
     imageStore(mot_out, td_blk(cur, b), vec4(0.0));
 }
 )GLSL";
@@ -666,6 +672,8 @@ if (b.x < TD_BW && b.y < TD_BH) {
 #endif
     vec4 pa = vec4(0.0), pb = vec4(0.0);
     if (past >= 0) { pa = texelFetch(ev_a, td_blk(past, b), 0); pb = texelFetch(ev_b, td_blk(past, b), 0); }
+    // W6B2-TD-NONFINITE-SPREAD: freeze vetoRun/retire on non-finite N while closing cwv/cboost locally.
+    bool badN = !td_fin(gs_blocks(b).x);
     float soft = 0.0, hardT = 0.0;
     bool chosen = false;
     if (refreshNow) {
@@ -679,11 +687,13 @@ if (b.x < TD_BW && b.y < TD_BH) {
         hardT = pa.x * referee;
         soft = bstrength * evidence * pa.y * pa.z * (st.retired > 0.5 ? 0.0 : 1.0);
         st.tHold = soft;
-        if (pb.x * pb.y < 0.1) st.vetoRun = min(st.vetoRun + 1.0, 1048576.0); else st.vetoRun = 0.0;   // saturates (kRunSaturate)
+        if (!badN) {
+            if (pb.x * pb.y < 0.1) st.vetoRun = min(st.vetoRun + 1.0, 1048576.0); else st.vetoRun = 0.0;   // saturates (kRunSaturate)
+        }
     } else {
         st.vetoRun = 0.0;
     }
-    if (st.retired < 0.5 && past >= 0 && (st.softRun >= f_run || st.vetoRun >= f_run)) st.retired = 1.0;
+    if (!badN && st.retired < 0.5 && past >= 0 && (st.softRun >= f_run || st.vetoRun >= f_run)) st.retired = 1.0;
     if (st.retired > 0.5) soft = 0.0;
     if (st.on < 0.5 && soft >= TD_ENTER) st.on = 1.0;
     else if (st.on > 0.5 && soft < TD_LEAVE) st.on = 0.0;
@@ -713,8 +723,8 @@ if (b.x < TD_BW && b.y < TD_BH) {
 #else
     float guard = 1.0;
 #endif
-    float cwv = refreshNow ? 0.0 : weight * guard;
-    float cboost = boost * guard;
+    float cwv = (refreshNow || badN) ? 0.0 : weight * guard;
+    float cboost = badN ? 0.0 : boost * guard;
     int a = -1, prev = -1;
     float xf = 1.0;
     if (!refreshNow && chosen) {
@@ -901,7 +911,8 @@ if (p.x < TD_W && p.y < TD_H) {
                 dv += clamp(S * (1.0 + bEff), -cap, cap) - S;
             }
             float tval = wpix > 0.0 ? tv / wpix : 0.0;
-            bool structural = guard_share > 0.0 && tval * tval > guard_share * gs_blocks(ivec2(p.x / TD_B, p.y / TD_B)).x;
+            float blkN = gs_blocks(ivec2(p.x / TD_B, p.y / TD_B)).x;
+            bool structural = guard_share > 0.0 && td_fin(blkN) && tval * tval > guard_share * max(0.0, blkN);
             res = vec2(dv, structural ? dv - dT : dv);
         }
     }

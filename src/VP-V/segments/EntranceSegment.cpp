@@ -8,6 +8,10 @@
 #include <VP-V/modules/scaling/rebase/RebaseOwnerFills.h>
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/GpuAttributionPl.h>
+#include <VP-V/core/Products.h>
+#include <VP-V/modules/motion/estimation/P3FieldFill.h>
+#include <VP-V/modules/repair/grain_split/P10gFacts.h>
+#include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
 #include <VP-V/modules/scaling/route_4k/Route4k.h>
 
 #include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
@@ -118,6 +122,7 @@ namespace EntranceSegment
 	{
 		Route4k::Module mod;
 		Route4k::Config cfg;
+		Route4k::Terms termDefaults;
 		Route4k::PlanResult planned;
 		int deliveredW = 0, deliveredH = 0;
 		int outputW = 0, outputH = 0;
@@ -164,7 +169,8 @@ namespace EntranceSegment
 
 	void Segment::PlanRoute4k(const std::string& mode, const std::string& sharp, const std::string& safe,
 		double sharpAntiring, int fboFloat32, int deliveredW, int deliveredH, const pl_rect2df& targetCrop,
-		int targetTexW, int targetTexH, bool temporal, const pl_rect2df& sourceCrop)
+		int targetTexW, int targetTexH, bool temporal, const pl_rect2df& sourceCrop,
+		const AdaptiveDownscale::Settings* adaptive, float frameSeconds)
 	{
 		if (!route4k)
 			route4k.reset(new Route4kState());
@@ -190,7 +196,24 @@ namespace EntranceSegment
 		const int outH = (srcCropH > 0.5 && tgtCropH > 0.5 && deliveredH > 0)
 			? (std::max)(1, static_cast<int>(std::lround(static_cast<double>(deliveredH) * (tgtCropH / srcCropH))))
 			: (targetTexH > 0 ? targetTexH : cropH);
+		Route4k::Terms termDefaults;
+		if (adaptive)
+		{
+			termDefaults.edgeLo = adaptive->edgeLo;
+			termDefaults.edgeHi = adaptive->edgeHi;
+			termDefaults.grainLo = adaptive->grainLo;
+			termDefaults.grainHi = adaptive->grainHi;
+			termDefaults.grainFloor = adaptive->grainFloor;
+			termDefaults.motionStrength = adaptive->motionStrength;
+			termDefaults.motionSpeedLo = adaptive->motionSpeedLo;
+			termDefaults.motionSpeedHi = adaptive->motionSpeedHi;
+			termDefaults.motionFloor = adaptive->motionFloor;
+			termDefaults.motionSmoothMs = adaptive->motionSmoothMs;
+		}
+		if (std::isfinite(frameSeconds) && frameSeconds > 0.0f)
+			termDefaults.frameSeconds = frameSeconds;
 		route4k->cfg = cfg;
+		route4k->termDefaults = termDefaults;
 		route4k->deliveredW = deliveredW;
 		route4k->deliveredH = deliveredH;
 		route4k->outputW = outW;
@@ -209,7 +232,17 @@ namespace EntranceSegment
 			.Add(static_cast<int>(cfg.sharpFilter.kind)).Add(cfg.sharpFilter.radius)
 			.Add(static_cast<int>(cfg.safeFilter.kind)).Add(cfg.safeFilter.radius)
 			.Add(static_cast<double>(cfg.sharpAntiring))
-			.Add(cfg.preferFloat32 ? 1 : 0);
+			.Add(cfg.preferFloat32 ? 1 : 0)
+			.Add(static_cast<double>(termDefaults.edgeLo))
+			.Add(static_cast<double>(termDefaults.edgeHi))
+			.Add(static_cast<double>(termDefaults.grainLo))
+			.Add(static_cast<double>(termDefaults.grainHi))
+			.Add(static_cast<double>(termDefaults.grainFloor))
+			.Add(static_cast<double>(termDefaults.motionStrength))
+			.Add(static_cast<double>(termDefaults.motionSpeedLo))
+			.Add(static_cast<double>(termDefaults.motionSpeedHi))
+			.Add(static_cast<double>(termDefaults.motionFloor))
+			.Add(static_cast<double>(termDefaults.motionSmoothMs));
 		const uint64_t planKey = pk.Value();
 		if (planKey != route4k->failKey)
 			route4k->mainFailed = false;
@@ -262,6 +295,7 @@ namespace EntranceSegment
 			return;
 		ReleaseRoute4kGpu();
 		route4k->cfg = Route4k::Config();
+		route4k->termDefaults = Route4k::Terms();
 		route4k->planned = Route4k::PlanResult();
 		route4k->deliveredW = route4k->deliveredH = 0;
 		route4k->outputW = route4k->outputH = 0;
@@ -344,6 +378,7 @@ namespace EntranceSegment
 	{
 		StageRun run;
 		run.sequence = request.sequence;
+		run.pictureSequence = request.sequence;
 		if (request.path == Path::CrossfadeFrom)
 		{
 			// Hunt 3 (crossfade lead): the crossfade's path being left carries the stages the path
@@ -437,6 +472,16 @@ namespace EntranceSegment
 				.Add(static_cast<int>(route4k->cfg.safeFilter.kind)).Add(route4k->cfg.safeFilter.radius)
 				.Add(static_cast<double>(route4k->cfg.sharpAntiring))
 				.Add(route4k->cfg.preferFloat32 ? 1 : 0)
+				.Add(static_cast<double>(route4k->termDefaults.edgeLo))
+				.Add(static_cast<double>(route4k->termDefaults.edgeHi))
+				.Add(static_cast<double>(route4k->termDefaults.grainLo))
+				.Add(static_cast<double>(route4k->termDefaults.grainHi))
+				.Add(static_cast<double>(route4k->termDefaults.grainFloor))
+				.Add(static_cast<double>(route4k->termDefaults.motionStrength))
+				.Add(static_cast<double>(route4k->termDefaults.motionSpeedLo))
+				.Add(static_cast<double>(route4k->termDefaults.motionSpeedHi))
+				.Add(static_cast<double>(route4k->termDefaults.motionFloor))
+				.Add(static_cast<double>(route4k->termDefaults.motionSmoothMs))
 				.Add(route4k->mainFailed ? 1 : 0);
 		}
 		return key.Value();
@@ -632,7 +677,11 @@ namespace EntranceSegment
 			case Id::ScalingRebase: break;
 			case Id::RepairDeband: if (debandThreshold() > 0.0) return false; break;
 			case Id::RepairTextureRestore: if (detailPulseRuns() || textureRestoreRuns()) return false; break;
-			case Id::ScalingRoute4k: break;   // stateless per-frame upscaler (no cross-frame history)
+			case Id::ScalingRoute4k:
+				if (route4k && route4k->cfg.mode != Route4k::Mode::Off && !route4k->temporal &&
+					AdaptiveDownscale::MotionSanitizeUnit(route4k->termDefaults.motionStrength) > 0.0f)
+					return false;
+				break;
 			default: return false;
 			}
 		return true;
@@ -686,6 +735,16 @@ namespace EntranceSegment
 				.Add(static_cast<int>(route4k->cfg.safeFilter.kind)).Add(route4k->cfg.safeFilter.radius)
 				.Add(static_cast<double>(route4k->cfg.sharpAntiring))
 				.Add(route4k->cfg.preferFloat32 ? 1 : 0)
+				.Add(static_cast<double>(route4k->termDefaults.edgeLo))
+				.Add(static_cast<double>(route4k->termDefaults.edgeHi))
+				.Add(static_cast<double>(route4k->termDefaults.grainLo))
+				.Add(static_cast<double>(route4k->termDefaults.grainHi))
+				.Add(static_cast<double>(route4k->termDefaults.grainFloor))
+				.Add(static_cast<double>(route4k->termDefaults.motionStrength))
+				.Add(static_cast<double>(route4k->termDefaults.motionSpeedLo))
+				.Add(static_cast<double>(route4k->termDefaults.motionSpeedHi))
+				.Add(static_cast<double>(route4k->termDefaults.motionFloor))
+				.Add(static_cast<double>(route4k->termDefaults.motionSmoothMs))
 				.Add(route4k->mainFailed ? 1 : 0);
 		}
 		return key.Value();
@@ -720,6 +779,30 @@ namespace EntranceSegment
 
 	// A stateful main run for an EARLIER source frame than one already run (A after B was processed
 	// as B's A: the hold chain and the history would restart). A forward skip is a capture gap.
+	bool StatefulChain::Note(uint64_t sequence)
+	{
+		if (sequence == 0)
+			return false;
+		const uint64_t bound = last != 0 ? last : floor;
+		const bool broken = bound != 0 && sequence < bound;
+		if (broken)
+			++breaks;
+		last = (std::max)(bound, sequence);
+		floor = 0;
+		return broken;
+	}
+
+	bool StatefulChain::Restart(uint64_t sequence)
+	{
+		if (last == 0 && floor == 0)
+			return false;
+		const uint64_t ended = last != 0 ? last : floor;
+		++restarts;
+		last = 0;
+		floor = sequence != 0 ? sequence : ended;
+		return true;
+	}
+
 	// The rule is StatefulChain::Note (EntranceSegment.h; pinned on the CPU by EntranceSegmentTests).
 	void Segment::NoteStatefulRun(uint64_t sequence)
 	{
@@ -800,6 +883,7 @@ namespace EntranceSegment
 			tp.sampleable = true;
 			tp.renderable = true;
 			tp.storable = (src->params.format->caps & PL_FMT_CAP_STORABLE) != 0;
+			tp.blit_src = (src->params.format->caps & PL_FMT_CAP_BLITTABLE) != 0;
 			if (!pl_tex_recreate(gpu, &out.tex[p], &tp))
 				return false;
 			pl_shader sh = pl_dispatch_begin(dispatch);
@@ -880,6 +964,7 @@ namespace EntranceSegment
 		run.factorX = rebaseFactorX();
 		run.factorY = rebaseFactor();
 		run.sequence = sequence;
+		run.pictureSequence = sequence;
 		run.source = &rawA;
 		run.nextSequence = nextSequence;
 		run.image = image;
@@ -1136,7 +1221,8 @@ namespace EntranceSegment
 		run.factorY = fy;
 		run.hasKernelOverride = hasKernel;
 		run.kernelOverride = kern;
-		run.sequence = aSequence;   // the detail stages apply A's decision (a repeat, never advancing)
+		run.sequence = aSequence;           // the detail stages apply A's decision (a repeat, never advancing)
+		run.pictureSequence = nextSequence; // C2 H-1 / HIGH #3: frame B's pixels receive frame B's Route4k terms
 		pl_frame frame = rawB;
 		RunStages(run, frame);      // moves entranceGeneration: the plain cache is not reused after it
 		++entranceOnceB;
@@ -1206,6 +1292,7 @@ namespace EntranceSegment
 		run.hasKernelOverride = hasKernelOverride;
 		run.kernelOverride = kernelOverride;
 		run.sequence = bSequence;
+		run.pictureSequence = bSequence;
 		run.source = &rawB;
 		run.nextSequence = 0;   // the detail look-ahead (optional) is not taken ahead
 		run.image = &rawB;
@@ -1494,7 +1581,9 @@ namespace EntranceSegment
 				textureRestore.HistorySequence() == run.sequence && run.sequence != 0)
 			{
 				pl_frame restored{};
-				if (textureRestore.Apply(gpu, dispatch, frame, textureRestoreParams, restored, run.debandRan || rebased || pulseRanExtra))
+				TextureRestore::Params restoreParams = textureRestoreParams;
+				restoreParams.upstreamProcessed = run.debandRan || pulseRanExtra;
+				if (textureRestore.Apply(gpu, dispatch, frame, restoreParams, restored, restoreParams.upstreamProcessed || rebased))
 					frame = restored;
 				else
 					syncRestoreFail();   // W23-IR-L2: never swallow Extra failure
@@ -1529,7 +1618,9 @@ namespace EntranceSegment
 			if (textureRestoreRuns())
 			{
 				pl_frame restoredA{};
-				if (!textureRestore.Apply(gpu, dispatch, aFrame, textureRestoreParams, restoredA, run.debandRanA || rebased || pulseRanA))
+				TextureRestore::Params restoreParamsA = textureRestoreParams;
+				restoreParamsA.upstreamProcessed = run.debandRanA || pulseRanA;
+				if (!textureRestore.Apply(gpu, dispatch, aFrame, restoreParamsA, restoredA, restoreParamsA.upstreamProcessed || rebased))
 				{
 					syncRestoreFail();
 					run.aReady = false;
@@ -1576,7 +1667,9 @@ namespace EntranceSegment
 		if (textureRestoreRuns() && !restoreAFailed)
 		{
 			pl_frame restored{};
-			if (textureRestore.Apply(gpu, dispatch, frame, textureRestoreParams, restored, run.debandRan || rebased || pulseRanMain))
+			TextureRestore::Params restoreParams = textureRestoreParams;
+			restoreParams.upstreamProcessed = run.debandRan || pulseRanMain;
+			if (textureRestore.Apply(gpu, dispatch, frame, restoreParams, restored, restoreParams.upstreamProcessed || rebased))
 			{
 				frame = restored;
 				b.textureRestoreInactive->clear();
@@ -1650,9 +1743,64 @@ namespace EntranceSegment
 			return;
 		}
 		const int slot = (run.path == Path::Main) ? 0 : (run.path == Path::Extra ? 1 : 2);
+		Route4k::Terms terms = route4k->termDefaults;
+		const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
+		const uint64_t termSeq = run.pictureSequence != 0 ? run.pictureSequence
+			: (run.sequence != 0 ? run.sequence : static_cast<uint64_t>(cf.seq > 0 ? cf.seq : 0));
+		terms.sequence = termSeq;
+		terms.deliveredW = delivW;
+		terms.deliveredH = delivH;
+		// HIGH-1: never acquire kP3AnalysisField on Path::Extra (FieldAhead failed; matches Deband & RebaseOwnerFills H-02).
+		const bool wantMotion = (run.path != Path::Extra) && !plan.oneAxis &&
+			AdaptiveDownscale::MotionSanitizeUnit(terms.motionStrength) > 0.0f;
+		VpSkeleton::AcquireResult rEdge, rP10g, rField;
+		if (cf.Valid() && termSeq != 0)
+		{
+			const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(cf.host, termSeq);
+			if (fm.Valid())
+			{
+				rEdge = fm.memo->Acquire(VpSkeleton::kEdgeMap, termSeq, VpSkeleton::AcquireForm::Gpu);
+				if (rEdge.Ok() && rEdge.gpu.Valid() && rEdge.gpu.resource != nullptr)
+					terms.edgeTex = static_cast<pl_tex>(rEdge.gpu.resource);
+
+				rP10g = fm.memo->Acquire(VpSkeleton::kP10gGrainLevel, termSeq, VpSkeleton::AcquireForm::Gpu);
+				if (rP10g.Ok() && rP10g.gpu.Valid() && rP10g.gpu.resource != nullptr)
+				{
+					terms.p10gTex = static_cast<pl_tex>(rP10g.gpu.resource);
+					if (const auto* gf = GrainSplit::LevelGpu::FactsOf(rP10g))
+					{
+						if (gf->codeToEightBit > 0.0 && std::isfinite(gf->codeToEightBit))
+							terms.p10gCodeToEightBit = static_cast<float>(gf->codeToEightBit);
+						if (gf->blockPx > 0)
+							terms.p10gBlockPx = gf->blockPx;
+					}
+				}
+
+				if (wantMotion)
+				{
+					rField = fm.memo->Acquire(VpSkeleton::kP3AnalysisField, termSeq, VpSkeleton::AcquireForm::Gpu);
+					if (rField.Ok() && rField.gpu.Valid() && rField.gpu.resource != nullptr)
+					{
+						terms.field = static_cast<pl_tex>(rField.gpu.resource);
+						if (const VpMotion::VerifiedField* vf = VpMotion::P3FieldFactsOf(rField))
+						{
+							terms.frameTrust = vf->trust;
+							if (vf->blockSize > 0)
+								terms.fieldBlockPx = vf->blockSize;
+							if (vf->scaleToSourcePx > 0.0f && std::isfinite(vf->scaleToSourcePx))
+								terms.fieldScaleToSourcePx = vf->scaleToSourcePx;
+						}
+					}
+
+					::FrameAnalysis::Scene scene{};
+					if (Vpv::Skeleton::SceneGroupOf(cf.host, termSeq, scene))
+						terms.cut = scene.cut;
+				}
+			}
+		}
 		pl_frame routed{};
 		route4k->gpuAllocated = true;
-		const bool applied = route4k->mod.Apply(host.Gpu(), host.Dispatch(), frame, plan, route4k->cfg, routed, slot);
+		const bool applied = route4k->mod.Apply(host.Gpu(), host.Dispatch(), frame, plan, route4k->cfg, routed, slot, terms);
 		const FallbackCatalog::Decision fb = route4k->mod.Fallback();
 		if (applied)
 		{

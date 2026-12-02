@@ -24,11 +24,10 @@
 
 namespace VideoProcessorTest
 {
-	TEST_CLASS(VpDebanderHookTests)
+	// Pure-CPU strength snapping unit tests (moved out of GpuWarp VpDebanderHookTests per RP-12).
+	TEST_CLASS(VpDebanderStrengthTests)
 	{
 	public:
-
-
 		TEST_METHOD(VpDebanderStrengthSnapsOccupancyReadingToContentLevels)
 		{
 			// Hunt 2 sweep: the occupancy reading puts 8-bit-in-10 at ~8.8; the snapped step is the real 4 codes.
@@ -37,6 +36,11 @@ namespace VideoProcessorTest
 			Assert::AreEqual(6.0, VpDebander::Strength(8.0, 10, 1.0, true, true), 1e-9, L"exact 8-bit unchanged");
 			Assert::AreEqual(0.0, VpDebander::Strength(9.6, 10, 1.0, true, true), L"true 10-bit with grain (9.6) is not debanded");
 		}
+	};
+
+	TEST_CLASS(VpDebanderHookTests)
+	{
+	public:
 
 		TEST_METHOD(VpDebanderSmoothsBandsKeepsTextureAndHoldsAlongTheVectors)
 		{
@@ -2967,6 +2971,321 @@ if (p.x < sz.x && p.y < sz.y) {
 				L"HIGH-01: VpDebander must accept LaneSlot kP10GrainSplit with non-null textureSet");
 			Assert::AreEqual(0ull, mod.GrainGuardFallbacks(),
 				L"HIGH-01: LaneSlot kP10GrainSplit must incur zero fallbacks");
+
+			// RP-19: download output pixels and verify bit-exact equality against textureSet == nullptr control!
+			auto downloadR16 = [&](pl_tex tex) -> std::vector<uint16_t> {
+				pl_tex_params rp{};
+				rp.w = W; rp.h = H; rp.format = tex->params.format; rp.host_readable = true; rp.blit_dst = true;
+				TexGuard readable(gpu, pl_tex_create(gpu, &rp));
+				Assert::IsNotNull(readable.tex);
+				pl_tex_blit_params bp{}; bp.src = tex; bp.dst = readable.tex;
+				pl_tex_blit(gpu, &bp);
+				std::vector<uint16_t> buf(static_cast<size_t>(W) * H, 0);
+				pl_tex_transfer_params tr{}; tr.tex = readable.tex; tr.ptr = buf.data();
+				Assert::IsTrue(pl_tex_download(gpu, &tr));
+				return buf;
+			};
+			const std::vector<uint16_t> lanePixels = downloadR16(out.planes[0].texture);
+
+			// Control: identical P10 with textureSet == nullptr.
+			MemoGpuGuard ctrlMemo(gpu);
+			ctrlMemo.memo.SetHost(&hostTag);
+			ctrlMemo.memo.SetRenderThread(std::this_thread::get_id());
+			ctrlMemo.memo.SetGpuDispatcherPresent(true);
+			ctrlMemo.memo.SetGpuBudget(true, uint64_t(1) << 28);
+			ctrlMemo.memo.SetGpuDevice(&ctrlMemo.ownerDev);
+			{
+				VpSkeleton::OwnerFill ctrlP10;
+				ctrlP10.view = true; ctrlP10.frameScoped = true;
+				ctrlP10.variantAxes = GrainSplit::Gpu::VariantOwner::ServedAxes();
+				ctrlP10.fill = [p10Frame, W, H](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& o) {
+					o.gpu.resource = static_cast<void*>(p10Frame.get());
+					o.gpu.textureSet = nullptr;
+					o.gpu.keepAlive = p10Frame;
+					o.gpu.width = static_cast<uint32_t>(W); o.gpu.height = static_cast<uint32_t>(H);
+					return true;
+				};
+				Assert::IsTrue(ctrlMemo.memo.RegisterOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Gpu,
+					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP10GrainSplit), std::move(ctrlP10)) == Reg::Registered);
+				VpSkeleton::OwnerFill ctrlP11;
+				ctrlP11.view = true; ctrlP11.frameScoped = true;
+				ctrlP11.fill = [tex = s1Guard.tex, gw = p11Grid.gw, gh = p11Grid.gh](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& o) {
+					o.gpu.resource = const_cast<void*>(static_cast<const void*>(tex));
+					o.gpu.view = const_cast<void*>(static_cast<const void*>(tex));
+					o.gpu.width = static_cast<uint32_t>(gw); o.gpu.height = static_cast<uint32_t>(gh);
+					return true;
+				};
+				Assert::IsTrue(ctrlMemo.memo.RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Gpu,
+					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP11RegionBlockStats), std::move(ctrlP11)) == Reg::Registered);
+			}
+			VpDebander::Module modCtrl;
+			struct ModCtrlCleanup { pl_gpu g; VpDebander::Module& m; ~ModCtrlCleanup() { m.Release(g); } } modCtrlCleanup{ gpu, modCtrl };
+			VpDebander::Params ctrlParams = params;
+			ctrlParams.memo = &ctrlMemo.memo;
+			pl_frame outCtrl{};
+			Assert::IsTrue(modCtrl.Apply(gpu, dispatch, f, ctrlParams, outCtrl),
+				ExtendedRangeGpuProbe::ToWide(modCtrl.LastError()).c_str());
+			const std::vector<uint16_t> ctrlPixels = downloadR16(outCtrl.planes[0].texture);
+			Assert::IsTrue(lanePixels.size() == ctrlPixels.size() &&
+				std::memcmp(lanePixels.data(), ctrlPixels.data(), lanePixels.size() * sizeof(uint16_t)) == 0,
+				L"RP-19: LaneSlot non-null textureSet output must be bit-identical to textureSet == nullptr control");
+
+			// RP-19 Negative control: invalid Frame::version is rejected cleanly (0 hits, 1 fallback).
+			{
+				auto badFrame = std::make_shared<GrainSplit::Gpu::Frame>(*p10Frame);
+				badFrame->version = 0u;
+				MemoGpuGuard badMemo(gpu);
+				badMemo.memo.SetHost(&hostTag);
+				badMemo.memo.SetRenderThread(std::this_thread::get_id());
+				badMemo.memo.SetGpuDispatcherPresent(true);
+				badMemo.memo.SetGpuBudget(true, uint64_t(1) << 28);
+				badMemo.memo.SetGpuDevice(&badMemo.ownerDev);
+				VpSkeleton::OwnerFill badP10;
+				badP10.view = true; badP10.frameScoped = true;
+				badP10.variantAxes = GrainSplit::Gpu::VariantOwner::ServedAxes();
+				badP10.fill = [badFrame, &fakeTextureSetTag, W, H](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& o) {
+					o.gpu.resource = static_cast<void*>(badFrame.get());
+					o.gpu.textureSet = &fakeTextureSetTag;
+					o.gpu.keepAlive = badFrame;
+					o.gpu.width = static_cast<uint32_t>(W); o.gpu.height = static_cast<uint32_t>(H);
+					return true;
+				};
+				Assert::IsTrue(badMemo.memo.RegisterOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Gpu,
+					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP10GrainSplit), std::move(badP10)) == Reg::Registered);
+				VpDebander::Module modBad;
+				struct ModBadCleanup { pl_gpu g; VpDebander::Module& m; ~ModBadCleanup() { m.Release(g); } } modBadCleanup{ gpu, modBad };
+				VpDebander::Params badParams = params;
+				badParams.memo = &badMemo.memo;
+				pl_frame outBad{};
+				Assert::IsTrue(modBad.Apply(gpu, dispatch, f, badParams, outBad),
+					ExtendedRangeGpuProbe::ToWide(modBad.LastError()).c_str());
+				Assert::AreEqual(0ull, modBad.GrainGuardHits(), L"RP-19 negative control: stale/bad version must yield 0 P10 hits");
+				Assert::AreEqual(1ull, modBad.GrainGuardFallbacks(), L"RP-19 negative control: stale/bad version must record 1 fallback");
+			}
+		}
+
+		// B7 M-5 / PROD-BUG-10 + Audit HIGH #5: VpDebander uses one unified luma P10 scale at both 1080p (1.0)
+		// and 4K (2.0 = BlockSizeFor(2160)/16.0), independent of LaneBound():
+		//  - analysis_lane=on reuses the canonical lane P10 slot with 0 duplicate owner fills;
+		//  - analysis_lane=off produces bit-identical output to analysis_lane=on at 720p, 1080p, and 4K;
+		//  - negative control: mismatched 12-bit codeUnit misses the 10-bit lane slot and invokes owner fill.
+		BEGIN_TEST_METHOD_ATTRIBUTE(LaneBoundDebanderMatchesLaneP10ScaleWithoutDuplicateOwnerFill)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LaneBoundDebanderMatchesLaneP10ScaleWithoutDuplicateOwnerFill)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch);
+			struct DispatchCleanup { pl_dispatch d; ~DispatchCleanup() { if (d) pl_dispatch_destroy(&d); } } dispCleanup{ dispatch };
+			struct TexGuard {
+				pl_gpu gpu; pl_tex tex;
+				TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+				~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+				TexGuard(const TexGuard&) = delete;
+				TexGuard& operator=(const TexGuard&) = delete;
+			};
+
+			auto readbackU16 = [&](pl_tex tex, int w, int h) -> std::vector<uint16_t> {
+				pl_tex_params rp{};
+				rp.w = w; rp.h = h; rp.format = tex->params.format; rp.host_readable = true; rp.blit_dst = true;
+				TexGuard readable(gpu, pl_tex_create(gpu, &rp));
+				Assert::IsNotNull(readable.tex);
+				pl_tex_blit_params bp{}; bp.src = tex; bp.dst = readable.tex;
+				pl_tex_blit(gpu, &bp);
+				std::vector<uint16_t> raw(static_cast<size_t>(w) * h);
+				pl_tex_transfer_params dl{}; dl.tex = readable.tex; dl.ptr = raw.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+				return raw;
+			};
+
+			struct ResCase { const char* name; int w, h; double radiusScale; double expectedScale; };
+			const ResCase cases[] = {
+				{ "720p",  64,  720, 720.0 / 1080.0, 0.5 },
+				{ "1080p", 64, 1080, 1.0,            1.0 },
+				{ "4K",    64, 2160, 2.0,            2.0 },
+			};
+
+			for (const ResCase& rc : cases)
+			{
+				const int W = rc.w, H = rc.h;
+				const int laneB = RegionEvidence::BlockSizeFor(H);
+				const double laneScale = static_cast<double>(laneB) / 16.0;
+				Assert::AreEqual(rc.expectedScale, laneScale, 1e-9,
+					ExtendedRangeGpuProbe::ToWide(std::string(rc.name) + ": canonical lane scale matches BlockSizeFor(H)/16").c_str());
+
+				// Non-trivial shallow banded gradient + mild grain so deband output is non-vacuous.
+				std::mt19937 rng(static_cast<unsigned>(rc.h));
+				std::uniform_int_distribution<int> jitter(-2, 2);
+				std::vector<uint16_t> srcData(static_cast<size_t>(W) * H);
+				for (int y = 0; y < H; ++y)
+					for (int x = 0; x < W; ++x)
+					{
+						const int band = 4 * (100 + ((x / 16 + y / 32) % 32)) + jitter(rng);
+						srcData[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>((std::min)(1023, (std::max)(0, band)) << 6);
+					}
+				pl_tex_params sp{};
+				sp.w = W; sp.h = H; sp.format = pl_find_named_fmt(gpu, "r16"); sp.sampleable = true; sp.initial_data = srcData.data();
+				TexGuard srcGuard(gpu, pl_tex_create(gpu, &sp));
+				Assert::IsNotNull(srcGuard.tex);
+
+				pl_frame f{};
+				f.num_planes = 1;
+				f.planes[0].texture = srcGuard.tex;
+				f.planes[0].components = 1;
+				f.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				f.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				f.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				f.repr.bits.sample_depth = 16; f.repr.bits.color_depth = 10; f.repr.bits.bit_shift = 6;
+				f.color = pl_color_space_bt709;
+
+				GrainSplit::Gpu::Splitter splitter;
+				struct SplitCleanup { pl_gpu g; GrainSplit::Gpu::Splitter& s; ~SplitCleanup() { s.Release(g); } } splitCleanup{ gpu, splitter };
+				GrainSplit::Gpu::Options sopt;
+				sopt.seq = 301u;
+				sopt.storage = GrainSplit::Storage::Full;
+				const double cu = VpvGpu::CodeUnit(srcGuard.tex, f.repr.bits, 10);
+				Assert::IsTrue(splitter.Compute(gpu, dispatch, srcGuard.tex, 0, cu, laneScale, laneB, GrainSplit::Params{}, sopt),
+					L"lane-scale P10 compute succeeds");
+				auto laneFrame = std::make_shared<GrainSplit::Gpu::Frame>(splitter.Out());
+				const VpSkeleton::VariantKey laneKey = GrainSplit::Gpu::VariantFor(W, H, laneScale, 10);
+
+				// 1. analysis_lane=on: lane bound at laneKey; counting owner fill detects any duplicate compute.
+				std::vector<uint16_t> outLaneOn;
+				{
+					Vpv::Skeleton::OwnerGpuDevice ownerDev(gpu);
+					VpSkeleton::SkeletonMemo memo;
+					struct MemoCleanup {
+						Vpv::Skeleton::OwnerGpuDevice& d; VpSkeleton::SkeletonMemo& m;
+						~MemoCleanup() { m.ReleaseGpuSpots(); d.Release(); }
+					} memoCleanup{ ownerDev, memo };
+					int hostTag = 0;
+					memo.SetHost(&hostTag);
+					memo.SetRenderThread(std::this_thread::get_id());
+					memo.SetGpuDispatcherPresent(true);
+					memo.SetGpuBudget(true, uint64_t(1) << 28);
+					memo.SetGpuDevice(&ownerDev);
+
+					int laneHits = 0, duplicateOwnerFills = 0, laneToken = 0, fakeTextureSetTag = 0x5108;
+					VpSkeleton::LaneSlotSource laneSrc;
+					laneSrc.token = &laneToken;
+					laneSrc.read = [laneFrame, &laneHits, &fakeTextureSetTag, W, H](
+						VpSkeleton::ProductId id, uint64_t seq, VpSkeleton::AcquireForm form, VpSkeleton::LaneSlotSource::Read* out) -> VpSkeleton::LaneSlotSource::State {
+						if (id != VpSkeleton::kP10GrainSplit || form != VpSkeleton::AcquireForm::Gpu)
+							return VpSkeleton::LaneSlotSource::State::NotLaneProduct;
+						if (seq != 301u)
+							return VpSkeleton::LaneSlotSource::State::Absent;
+						++laneHits;
+						out->gpu.resource = static_cast<void*>(laneFrame.get());
+						out->gpu.textureSet = &fakeTextureSetTag;
+						out->gpu.keepAlive = laneFrame;
+						out->gpu.width = static_cast<uint32_t>(W);
+						out->gpu.height = static_cast<uint32_t>(H);
+						out->gpu.seq = seq;
+						return VpSkeleton::LaneSlotSource::State::Present;
+					};
+					laneSrc.matchesVariant = [laneKey](VpSkeleton::ProductId id, VpSkeleton::VariantKey v) -> bool {
+						return id == VpSkeleton::kP10GrainSplit && v == laneKey;
+					};
+					memo.BindLane(std::move(laneSrc), {});
+					struct UnbindGuard {
+						VpSkeleton::SkeletonMemo& m; const void* tok;
+						~UnbindGuard() { m.UnbindLane(tok); }
+					} unbindGuard{ memo, &laneToken };
+
+					VpSkeleton::OwnerFill countFill;
+					countFill.view = true; countFill.frameScoped = true;
+					countFill.variantAxes = GrainSplit::Gpu::VariantOwner::ServedAxes();
+					countFill.fill = [&duplicateOwnerFills](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput&) {
+						++duplicateOwnerFills;
+						return false;
+					};
+					Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Gpu,
+						VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP10GrainSplit), std::move(countFill)) == VpSkeleton::SkeletonMemo::Registration::Registered);
+
+					VpDebander::Params params;
+					params.thresholdCodes = 6.0; params.colorDepth = 10; params.radiusScale = rc.radiusScale;
+					params.grainGuard = true; params.grainSplit = true; params.sequence = 301u;
+					params.memo = &memo;
+					VpDebander::Module mod;
+					struct ModCleanup { pl_gpu g; VpDebander::Module& m; ~ModCleanup() { m.Release(g); } } mc{ gpu, mod };
+					pl_frame out{};
+					Assert::IsTrue(mod.Apply(gpu, dispatch, f, params, out), ExtendedRangeGpuProbe::ToWide(mod.LastError()).c_str());
+					Assert::AreEqual(1, laneHits, ExtendedRangeGpuProbe::ToWide(std::string(rc.name) + ": lane-bound VpDebander hits lane P10 slot").c_str());
+					Assert::AreEqual(0, duplicateOwnerFills, ExtendedRangeGpuProbe::ToWide(std::string(rc.name) + ": zero duplicate P10 owner fills").c_str());
+					outLaneOn = readbackU16(out.planes[0].texture, W, H);
+
+					// Negative control: 12-bit codeUnit mismatches 10-bit laneKey -> falls through to owner fill cleanly.
+					VpDebander::Params params12;
+					params12.thresholdCodes = 6.0; params12.colorDepth = 12; params12.radiusScale = rc.radiusScale;
+					params12.grainGuard = true; params12.grainSplit = true; params12.sequence = 301u;
+					params12.memo = &memo;
+					VpDebander::Module mod12;
+					struct ModCleanup12 { pl_gpu g; VpDebander::Module& m; ~ModCleanup12() { m.Release(g); } } mc12{ gpu, mod12 };
+					pl_frame out12{};
+					Assert::IsTrue(mod12.Apply(gpu, dispatch, f, params12, out12), ExtendedRangeGpuProbe::ToWide(mod12.LastError()).c_str());
+					Assert::AreEqual(1, duplicateOwnerFills, ExtendedRangeGpuProbe::ToWide(std::string(rc.name) + ": negative control mismatched codeUnit invokes owner fill").c_str());
+				}
+
+				// 2. analysis_lane=off: unbound memo serving P10 via owner fill must request the EXACT same laneKey
+				//    and produce bit-identical debanded output to analysis_lane=on!
+				std::vector<uint16_t> outLaneOff;
+				{
+					Vpv::Skeleton::OwnerGpuDevice ownerDev(gpu);
+					VpSkeleton::SkeletonMemo memoOff;
+					struct MemoCleanup {
+						Vpv::Skeleton::OwnerGpuDevice& d; VpSkeleton::SkeletonMemo& m;
+						~MemoCleanup() { m.ReleaseGpuSpots(); d.Release(); }
+					} memoCleanup{ ownerDev, memoOff };
+					int hostTag = 0;
+					memoOff.SetHost(&hostTag);
+					memoOff.SetRenderThread(std::this_thread::get_id());
+					memoOff.SetGpuDispatcherPresent(true);
+					memoOff.SetGpuBudget(true, uint64_t(1) << 28);
+					memoOff.SetGpuDevice(&ownerDev);
+					Assert::IsFalse(memoOff.LaneBound(), L"precondition: analysis_lane=off memo has no lane bound");
+
+					VpSkeleton::VariantKey requestedKey{};
+					int ownerFills = 0;
+					VpSkeleton::OwnerFill serveFill;
+					serveFill.view = true; serveFill.frameScoped = true;
+					serveFill.variantAxes = GrainSplit::Gpu::VariantOwner::ServedAxes();
+					serveFill.fill = [laneFrame, laneKey, &requestedKey, &ownerFills, W, H](
+						const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+						requestedKey = req.variant;
+						++ownerFills;
+						if (req.seq != 301u || !(req.variant == laneKey))
+							return false;
+						out.gpu.resource = static_cast<void*>(laneFrame.get());
+						out.gpu.keepAlive = laneFrame;
+						out.gpu.width = static_cast<uint32_t>(W);
+						out.gpu.height = static_cast<uint32_t>(H);
+						out.gpu.bytes = 0;
+						return true;
+					};
+					Assert::IsTrue(memoOff.RegisterOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Gpu,
+						VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP10GrainSplit), std::move(serveFill)) == VpSkeleton::SkeletonMemo::Registration::Registered);
+
+					VpDebander::Params paramsOff;
+					paramsOff.thresholdCodes = 6.0; paramsOff.colorDepth = 10; paramsOff.radiusScale = rc.radiusScale;
+					paramsOff.grainGuard = true; paramsOff.grainSplit = true; paramsOff.sequence = 301u;
+					paramsOff.memo = &memoOff;
+					VpDebander::Module modOff;
+					struct ModCleanupOff { pl_gpu g; VpDebander::Module& m; ~ModCleanupOff() { m.Release(g); } } mcOff{ gpu, modOff };
+					pl_frame out{};
+					Assert::IsTrue(modOff.Apply(gpu, dispatch, f, paramsOff, out), ExtendedRangeGpuProbe::ToWide(modOff.LastError()).c_str());
+					Assert::AreEqual(1, ownerFills, ExtendedRangeGpuProbe::ToWide(std::string(rc.name) + ": analysis_lane=off acquires via owner fill").c_str());
+					Assert::IsTrue(requestedKey == laneKey,
+						ExtendedRangeGpuProbe::ToWide(std::string(rc.name) + ": analysis_lane=off requests exact same P10 VariantKey/scale as analysis_lane=on").c_str());
+					outLaneOff = readbackU16(out.planes[0].texture, W, H);
+				}
+
+				Assert::AreEqual(outLaneOn.size(), outLaneOff.size());
+				Assert::IsTrue(outLaneOn == outLaneOff,
+					ExtendedRangeGpuProbe::ToWide(std::string(rc.name) + ": analysis_lane=on and analysis_lane=off produce bit-identical deband output").c_str());
+			}
 		}
 	};
 }

@@ -1511,9 +1511,9 @@ namespace Vpv
 					"Default 1.0: the full adaptation. 0 leaves the picture unchanged; values between blend the adaptation in." },
 				{ "appearance_screen_white_nits", "Screen white", 1.0, 1000.0, 1, 1.0, 48.0, " nits",
 					"Default 48 nits: the luminance of the screen white the picture is adapted to. Used as given until the measured switch in Advanced is on." },
-				// Q2-B3 / Slice 3 HIGH-03 (scaling.route_4k): sharp-branch anti-ringing for the 4K route hybrid upscaler.
+				// Q2-B3 / C2 H-3 (scaling.output / scaling.route_4k): sharp-branch anti-ringing for the hybrid upscaler.
 				{ "upscale_sharp_antiring", "Sharp branch anti-ringing", 0.0, 1.0, 2, 0.05, 0.5, nullptr,
-					"Default 0.5: anti-ringing strength for the 4K route sharp upscaler branch (0 = off, 1 = full clamp; active when 4K route pre-render upscale is on)." },
+					"Default 0.5: anti-ringing strength for the sharp hybrid upscaler branch (0 = off, 1 = full clamp; active when grain-aware upscale or 4K route pre-render upscale is on)." },
 			};
 			for (const NumberRowSpec& r : kNumberRows)
 				if (std::string(r.key) == key) return &r;

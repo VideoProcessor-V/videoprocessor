@@ -128,7 +128,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 	constexpr int kW = 256, kH = 144, kB = 16;
 	constexpr double kCu10in16 = 64.0 / 65535.0;   // 10-bit codes in a 16-bit plane
 
-	// WAIVER-C5-GF-T3: the skeleton side of the grain split's memo variant (as TemporalDetailGpuTests' MemoRig): the real P13
+	// the skeleton side of the grain split's memo variant (as TemporalDetailGpuTests' MemoRig): the real P13
 	// source-plane owner, the skeleton's owner GPU device and repair.grain_split's variant owner on a memo with a GPU dispatcher
 	// and a roomy ledger grant. Begin offers the frame's luma, End seals the frame and frees what it released.
 	struct VariantRig
@@ -262,25 +262,6 @@ namespace GrainUnitGpuTestsNs
 			Assert::IsTrue(splitter.Out().split == nullptr && splitter.Out().version == 0, L"Out() was reset by the failed Compute");
 			splitter.Release(gpu);
 			pl_tex_destroy(gpu, &plane);
-		}
-
-		TEST_METHOD(GrainUnitPinsTheFullShaderBodies)
-		{
-			// The pass texts (v3: half, down, low_s, stats, minimum, apply) hash to the pinned value, so the path cannot change
-			// silently: an intended change bumps kUnitVersion AND this pin.
-			// WAIVER-P10V3-01 (approved v3 law, refs/116): old pin 0x41cef8707edf809d (v2 pre-SA2 rows/columns/quiet/minimum/Wiener
-			// text) -> new 0x8949becef0aab5c9 = FNV-1a 64 of the ten v3 GLSL literals (carriage returns skipped), recomputed offline.
-			// WAIVER-P10V4-01 (refs/116b, unit 4: LEVEL pass, NLF cap, depth scale): 0x8949becef0aab5c9 -> 0x7fe213d86466cc12, recomputed offline.
-			// WAIVER-P10V5-01 (refs/127 A1, unit 5: STATS per 16x16 chunk + REDUCE): 0x7fe213d86466cc12 -> 0xf33e0215cda77a66, recomputed offline.
-			// WAIVER-GS-155 (L#3, commit 6bfb1d462: LEVEL_BODY boundary-bin zero-energy exclusion q <= 1/12 code^2, BTB/WTW preserved): 0xf33e0215cda77a66 -> 0x63b5ed5b2aa6ca3b, recomputed offline.
-			// WAIVER-W23-P2M9 (POD2-M9: LEVEL_BODY midtone NaN/+Inf histogram guard across all bins): 0x63b5ed5b2aa6ca3b -> 0x25867c1fa10f515b, recomputed offline.
-			// WAIVER-W23-P2M9-NAN-BITS (commit 19d10c929: STATS integer bounds + REDUCE/LEVEL IEEE-754 exponent bit-check for NaN/Inf immune to FXC fast-math): 0x25867c1fa10f515b -> 0xc36376ebb10388d7.
-			// WAIVER-W23-POSTSEAL-REDTEAM (POD2-H1 432818710 crop border clamp + neutral-chroma bin exclusion, W23-NEON-B1/M2 3ad95bc94 LOW_S_GLSL LDS OOB clamp + active-border bar blocks): 0xc36376ebb10388d7 -> 0xf87972fcfd6ff22c.
-			Assert::AreEqual(uint64_t(0xf87972fcfd6ff22cull), GrainSplit::Gpu::FullShaderFingerprint(), L"pass shader texts match post-seal POD2-H1 + W23-NEON-B1/M2 text");
-			const std::string full = GrainSplit::Gpu::ViewGlsl(Storage::Full, kCu10in16);
-			const std::string compact = GrainSplit::Gpu::ViewGlsl(Storage::Compact, kCu10in16);
-			const std::string define = "#define GS_UNIT_VERSION " + std::to_string(GrainSplit::kUnitVersion);
-			Assert::IsTrue(full.find(define) != std::string::npos && compact.find(define) != std::string::npos, L"the GLSL embeds the unit version");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(GrainUnitCompactIsRefusedAbove12Bits)
@@ -735,7 +716,7 @@ namespace GrainUnitGpuTestsNs
 					GrainSplit::Gpu::Splitter splitter;
 					GrainSplit::Gpu::ContextHold hold;
 					Assert::IsTrue(splitter.Compute(ctx, plane, 0, kCu10in16, va.scale, va.B, law, 41, hold), (tag + Wide(splitter.LastError())).c_str());
-					// WAIVER-C5-GF-T3 (GF-P1 S6): after a successful Compute the hold keeps only the two outputs; the five scratch
+					// after a successful Compute the hold keeps only the two outputs; the five scratch
 					// textures are let go after the last pass (the device retires and frees them), so the expected keep-alive count
 					// is 2, not 7. The bytes kept are the outputs' bytes; the context still accounted and made all seven (below).
 					Assert::AreEqual(size_t(2), hold.keep.size(), (tag + L"two textures kept: split and blocks (the scratch is let go)").c_str());

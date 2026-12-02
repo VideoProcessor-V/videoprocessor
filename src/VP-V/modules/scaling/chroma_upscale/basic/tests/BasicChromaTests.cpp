@@ -442,6 +442,17 @@ namespace BasicChromaTestsNs
 			const Result again = Upsample(c1, c2, g);
 			Assert::IsTrue(again.cb.v == plain.cb.v && again.cr.v == plain.cr.v, L"deterministic");
 		}
+
+		TEST_METHOD(GlslArithmeticIsIntegerOnly)
+		{
+			const std::string header = Gpu::BuildHeader(Geo(64, 48, 2, 2, Siting::Left));
+			const std::string body = Gpu::Body();
+			// No float literal reaches the filter sums: the weights are int tables, the only float is the texel decode / encode.
+			Assert::IsTrue(header.find("const int BCX_W[") != std::string::npos && header.find("const int BCY_W[") != std::string::npos);
+			Assert::IsTrue(header.find("const float") == std::string::npos);
+			Assert::IsTrue(body.find("accH") != std::string::npos && body.find(">> 14") != std::string::npos);
+			Assert::IsTrue(body.find("floor(t * 65535.0 + 0.5)") != std::string::npos);
+		}
 	};
 
 	TEST_CLASS(BasicChromaGpuTests)
@@ -515,17 +526,6 @@ namespace BasicChromaTestsNs
 			Assert::IsFalse(module.Apply(gpu, dev.dispatch, src, g, out));
 			Assert::IsFalse(module.LastError().empty());
 			pl_tex_destroy(gpu, &src);
-		}
-
-		TEST_METHOD(GlslArithmeticIsIntegerOnly)
-		{
-			const std::string header = Gpu::BuildHeader(Geo(64, 48, 2, 2, Siting::Left));
-			const std::string body = Gpu::Body();
-			// No float literal reaches the filter sums: the weights are int tables, the only float is the texel decode / encode.
-			Assert::IsTrue(header.find("const int BCX_W[") != std::string::npos && header.find("const int BCY_W[") != std::string::npos);
-			Assert::IsTrue(header.find("const float") == std::string::npos);
-			Assert::IsTrue(body.find("accH") != std::string::npos && body.find(">> 14") != std::string::npos);
-			Assert::IsTrue(body.find("floor(t * 65535.0 + 0.5)") != std::string::npos);
 		}
 	};
 }

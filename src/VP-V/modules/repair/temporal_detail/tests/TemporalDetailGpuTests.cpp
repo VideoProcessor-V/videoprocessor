@@ -21,6 +21,7 @@
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 #include <VP-V/modules/repair/temporal_detail/TemporalDetailGpu.h>
 #include <VP-V/modules/repair/temporal_detail/TemporalDetailModel.h>
+#include "TemporalDetailTestSynth.h"
 #include <VP-V/core/Ramp.h>
 
 #include <libplacebo/d3d11.h>
@@ -57,57 +58,16 @@ namespace TemporalDetailGpuTestsNs
 	}
 	std::wstring Wide(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 
-	// --- The model tests' synthetic master and coding simulation (TemporalDetailModelTests.cpp) ---
-	double Pulse(double t)
-	{
-		const double m = t - 64.0 * std::floor(t / 64.0);
-		return 1.0 - RampMath::Smoothstep<double>(13.0, 16.0, std::fabs(m - 32.0), RampMath::SmoothRule::Unguarded);
-	}
-	double Master(double x, double y)
-	{
-		struct S { double fx, fy, ph, a; };
-		static const S fine[] = { { 1 / 4.5, 0.05, 0.3, 10 }, { 0.04, 1 / 5.3, 1.1, 9 }, { 0.7 / 6.1, 0.7 / 6.1, 2.0, 8 } };
-		static const S mid[] = { { 1 / 11.0, 0.02, 0.7, 14 }, { 0.03, 1 / 14.0, 2.5, 12 }, { 0.7 / 18.0, -0.7 / 18.0, 1.3, 10 } };
-		const double env = 1.0 - Pulse(x) * Pulse(y);
-		double t = 0.0;
-		for (const S& s : fine) t += s.a * std::sin(2 * kPi * (s.fx * x + s.fy * y) + s.ph);
-		for (const S& s : mid) t += s.a * std::sin(2 * kPi * (s.fx * x + s.fy * y) + s.ph);
-		const double level = 110.0 + 25.0 * std::sin(2 * kPi * x / 97.0 + 0.5) * std::cos(2 * kPi * y / 131.0);
-		const double edges = 14.0 * std::tanh((x * 0.8 + y * 0.6 - 40.0) / 1.0) + 10.0 * std::tanh((x - y * 0.7 - 140.0) / 1.3);
-		return level + env * t + edges;
-	}
+	// --- Shared synthetic master and coding simulation (TemporalDetailTestSynth.h, RP-21) ---
+	using TemporalDetailTestSynth::Pulse;
+	using TemporalDetailTestSynth::Master;
+	using TemporalDetailTestSynth::Code;
+	using TemporalDetailTestSynth::Noise;
+	using TemporalDetailTestSynth::QualityOf;
+	using TemporalDetailTestSynth::Quantised;
 	Plane Sample(double dx, double dy, int w = kW, int h = kH)
 	{
-		Plane p(w, h);
-		for (int y = 0; y < h; ++y)
-			for (int x = 0; x < w; ++x) p.at(x, y) = Master(x - dx, y - dy);
-		return p;
-	}
-	Plane Code(const Plane& truth, double q)
-	{
-		if (q >= 1.0) return truth;
-		const Plane g1 = Detail::Gauss(truth, 1.0);
-		Plane o(truth.w, truth.h);
-		for (size_t i = 0; i < o.v.size(); ++i) o.v[i] = truth.v[i] - (1.0 - q) * (truth.v[i] - g1.v[i]);
-		return o;
-	}
-	struct Noise
-	{
-		std::mt19937 g;
-		explicit Noise(uint32_t seed) : g(seed) {}
-		double Uniform() { return (static_cast<double>(g()) + 0.5) / 4294967296.0; }
-		double Next() { return std::sqrt(-2.0 * std::log(Uniform())) * std::cos(2.0 * kPi * Uniform()); }
-	};
-	double QualityOf(char c)
-	{
-		switch (c) { case 'I': return 1.0; case 'P': return 0.8; case 'B': return 0.3; case 'b': return 0.55; default: return 1.0; }
-	}
-	// The plane as the GPU sees it: 10-bit codes at 1/64-code resolution (a 16-bit plane with bit_shift 6).
-	Plane Quantised(const Plane& p)
-	{
-		Plane q(p.w, p.h);
-		for (size_t i = 0; i < q.v.size(); ++i) q.v[i] = (std::min)(65535.0, (std::max)(0.0, std::round(p.v[i] * 64.0))) / 64.0;
-		return q;
+		return TemporalDetailTestSynth::Sample(dx, dy, 0.0, 0.0, w, h);
 	}
 	// n frames: truth panned by (px, py) per frame, coding pattern, grain sigma, seed.
 	std::vector<Plane> Stream(int n, const char* pattern, double px, double py, uint32_t seed, double sigma, bool flatLeft = false, int w = kW, int h = kH)
@@ -235,21 +195,21 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 		return s;
 	}
 
-	// WAIVER-B2-TD-OWNSPLIT: the module computes no grain split of its own; with no fitting shared product it Acquires the
+	// the module computes no grain split of its own; with no fitting shared product it Acquires the
 	// owner's variant from the skeleton memo. The rig is the test's skeleton side: the REAL P13 source-plane provider
 	// (input/capture SourcePlanes: its owner fill, the frame's luma offered for this rig's host), the skeleton's owner GPU device
 	// (the sanctioned GPU context of the grain split fill: device, dispatch, textures) and repair.grain_split's variant owner,
 	// registered on a memo with a GPU dispatcher and a budget. Per frame: Begin (the source plane offered) before the modules
 	// run, End (the frame sealed, the offers dropped, the released textures destroyed) after them. One rig per stream: a sealed
 	// frame is never served again (FrameReleased).
-	// WAIVER-C5-GSVO-RIG: the stand-in and the owner's captured device are gone (C5 MUST-2, option 1), so the rig wires the
+	// the stand-in and the owner's captured device are gone (C5 MUST-2, option 1), so the rig wires the
 	// production chain instead (P13 owner + OwnerGpuDevice); no assertion changes.
 	struct MemoRig
 	{
 		Vpv::Skeleton::OwnerGpuDevice device;
 		GrainSplit::Gpu::VariantOwner owner;
 		VpSkeleton::SkeletonMemo memo;
-		// WAIVER-C5-GF-T2 (GF-P1 MUST-5): Register takes the largest observed luma (w x h; the stream's size) and the owner sets
+		// Register takes the largest observed luma (w x h; the stream's size) and the owner sets
 		// reserveBytes from it, so the memo's planned need is non-zero before the first fill. `planned` sets the ledger grant to
 		// that need (memo.GpuNeedBytes()) instead of the roomy 4 GiB, as the module's grant does.
 		explicit MemoRig(GpuDevice& dev, int w = kW, int h = kH, bool planned = false) : device(dev.Gpu())
@@ -631,14 +591,15 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 	// from the module's evidence texture (Gpu::Module::LastEvidenceTexture(0), texel (k x bw + bx, by)); slots = K is returned.
 	// channel (gate cb-u1 r3 MUST 2): the block texture component planted, 0 = N (.x), 1 = e3 (.y, which feeds F = e2 / (e2 +
 	// e3 + floor)). evA / evB: when set, every frame appends all four components of ev_a / ev_b at block (bx, by), slot-major.
-	// radius (cb-u1 U1 red, WAIVER-U1-BLEED): the plant covers every block within `radius` of (bx, by) (clamped to the grid);
+	// radius (cb-u1 U1 red): the plant covers every block within `radius` of (bx, by) (clamped to the grid);
 	// 0 = the one block, as before. guard: Gpu::Params::guard (default on, as before). The transfer blends the four nearest
 	// blocks' terms bilinearly (kTransferBody: g = (p + 0.5) / B - 0.5), so every pixel of block b also takes 34-50 % of its
 	// change from blocks b +- 1; radius 1 closes the whole support of block b's pixels. The guard's add-back pools tile sums
 	// over 3 x 3 blocks and interpolates them bilinearly (a wider support again), so the exact claim runs with it off.
 	std::vector<Plane> RunTdPlantedN(GpuDevice& dev, const std::vector<Plane>& frames, bool tamper, float value, int bx, int by,
 		std::vector<float>* hardAtBlock = nullptr, int* slots = nullptr, int channel = 0, std::vector<float>* evAAtBlock = nullptr,
-		std::vector<float>* evBAtBlock = nullptr, int radius = 0, bool guard = true, double grainBudget = kGrainBudget)
+		std::vector<float>* evBAtBlock = nullptr, int radius = 0, bool guard = true, double grainBudget = kGrainBudget,
+		bool templateClean = true, const std::vector<bool>* plantMask = nullptr, std::vector<bool>* admittedOut = nullptr)
 	{
 		pl_gpu gpu = dev.Gpu();
 		pl_tex bwdTex = UploadPair(gpu, MotionPair::Uniform(kW, kH, 16.0, -0.3, 0.0));
@@ -652,7 +613,8 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 			Assert::IsTrue(full.Compute(gpu, dev.dispatch, tex, 0, cu, 1.0, 16), Wide(full.LastError()).c_str());
 			GrainSplit::Gpu::Frame product = full.Out();
 			pl_tex planted = nullptr;
-			if (tamper)
+			const bool tamperThisFrame = tamper && (!plantMask || (t < plantMask->size() && (*plantMask)[t]));
+			if (tamperThisFrame)
 			{
 				std::vector<float> blocks = DownloadFloat(gpu, dev.dispatch, product.blocks);
 				Assert::IsTrue(blocks.size() == static_cast<size_t>(product.bw) * static_cast<size_t>(product.bh) * 4, L"the block texture was read back");
@@ -674,10 +636,17 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 			gp.backward.tex = bwdTex;
 			gp.guard = guard;
 			gp.grainBudget = grainBudget;
+			gp.templateClean = templateClean;
 			gp.grain = RegionEvidence::GrainView(&shared);
 			pl_frame o{};
 			Assert::IsTrue(module.Apply(gpu, dev.dispatch, LumaFrame(tex), gp, o), Wide(module.LastError()).c_str());
 			Assert::IsTrue(module.LastGrainStatus() == GrainSplit::GrainStatus::Ring, L"the (planted) shared product was read");
+			if (admittedOut)
+			{
+				Gpu::Counters cnt{};
+				Assert::IsTrue(module.ReadCounters(gpu, cnt), L"read per-frame admission counter");
+				admittedOut->push_back(cnt.admitted);
+			}
 			out.push_back(DownloadLuma(gpu, o.planes[0].texture));
 			if (hardAtBlock)
 			{
@@ -727,6 +696,27 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 				}
 		return worst;
 	}
+
+	// TD-NONFINITE CPU parity seam (same sanctioned C++ explicit-instantiation pattern as TemporalDetailModelTests.cpp):
+	// accesses Model::CleanSlot, Model::EvaluateBlock, m_w, m_h so non-finite A.N[bi] is tested directly without editing production headers.
+	template <class Tag, typename Tag::type M> struct TdRob { friend typename Tag::type TdGrab(Tag) { return M; } };
+	struct TdEvalTag
+	{
+		using type = Detail::Eval (Model::*)(int, int, const Detail::Analysis&, const Detail::Source&, bool, double) const;
+		friend type TdGrab(TdEvalTag);
+	};
+	struct TdCleanSlotTag
+	{
+		using type = void (Model::*)(Detail::Source&, const Detail::Analysis&, const std::vector<const Detail::Source*>&,
+			const std::vector<uint8_t>&, const std::vector<uint8_t>&);
+		friend type TdGrab(TdCleanSlotTag);
+	};
+	struct TdWidthTag { using type = int Model::*; friend type TdGrab(TdWidthTag); };
+	struct TdHeightTag { using type = int Model::*; friend type TdGrab(TdHeightTag); };
+	template struct TdRob<TdEvalTag, &Model::EvaluateBlock>;
+	template struct TdRob<TdCleanSlotTag, &Model::CleanSlot>;
+	template struct TdRob<TdWidthTag, &Model::m_w>;
+	template struct TdRob<TdHeightTag, &Model::m_h>;
 
 }
 
@@ -1272,12 +1262,15 @@ namespace VideoProcessorTest
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(TemporalDetailGpuTiming)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(TemporalDetailGpuTiming)
 		{
-			// Hardware only (VP_TEST_GPU=hardware): Apply at 3840x2160 and 1920x1080 on a panning, I/B-coded, grainy scene,
-			// median wall time with pl_gpu_finish per frame, split into frames with and without an admission (the cleaner).
+			// Hardware timing benchmark (VP_TEST_BENCH=1 + VP_TEST_GPU=hardware): Apply at 3840x2160 and 1920x1080
+			// on a panning, I/B-coded, grainy scene, median wall time with pl_gpu_finish per frame.
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
+				"TemporalDetailGpuTiming", HardwarePrerequisites::BenchOptedIn(), "needs VP_TEST_BENCH=1"))
+				return;
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
 				"TemporalDetailGpuTiming", ExtendedRangeGpuProbe::OnHardwareGpu(), "needs VP_TEST_GPU=hardware"))
 				return;
@@ -1492,7 +1485,7 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(TemporalDetailGpuAcquiresTheVariantOncePerFrame)
 		{
-			// WAIVER-B2-TD-OWNSPLIT (a), replacing the own-split hold/release assertions: with no shared product the split is
+			//  (a), replacing the own-split hold/release assertions: with no shared product the split is
 			// the owner's memo variant, Acquired ONCE per frame (filled at read by the first reader) and Reused by the second
 			// reader of the same frame and variant; the two readers' outputs are bit-identical; frames with a fitting shared
 			// product Acquire nothing. Both the arena and the private mode.
@@ -1572,7 +1565,7 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(TemporalDetailGpuRefusesVisiblyWithoutAVariant)
 		{
-			// WAIVER-B2-TD-OWNSPLIT (c): no shared product and (1) no skeleton memo: Apply fails, "no skeleton memo", nothing
+			// no shared product and (1) no skeleton memo: Apply fails, "no skeleton memo", nothing
 			// computed; (2) an active-picture crop: the owner serves no crop variant, so the module refuses VariantUndeclared
 			// (Apply fails, the cause named) and the memo is never asked; (3) the same crop with the cropped plane's split as
 			// the shared product runs.
@@ -1626,20 +1619,10 @@ namespace VideoProcessorTest
 			pl_tex_destroy(gpu, &bwdTex);
 		}
 
-		TEST_METHOD(TemporalDetailGpuTextureBytesCountsTheArenaTemporaries)
-		{
-			// SA6: with the temporaries in the arena the module's own bytes drop by 24 per pixel (two accumulators 2 x 8, delta 8;
-			// the module holds no grain split of its own any more); the default form is the private-texture form, unchanged.
-			const uint64_t priv = Gpu::Module::TextureBytes(3840, 2160, 2160), inArena = Gpu::Module::TextureBytes(3840, 2160, 2160, kSlots, true);
-			Assert::IsTrue(priv == Gpu::Module::TextureBytes(3840, 2160, 2160, kSlots, false), L"the default is the private form");
-			Assert::IsTrue(priv - inArena == uint64_t(24) * 3840 * 2160, L"24 bytes per pixel move to the arena");
-		}
-
 		TEST_METHOD(TemporalDetailGpuOutputIdentityPins)
 		{
-			// WAIVER-B2-TD-OWNSPLIT (b): the module's output planes on the existing fixtures, hashed (FNV-1a over the 1/64-code
-			// samples). The pins were recorded on the binary BEFORE the own split was deleted (its own GrainSplit::Params equal
-			// GrainSplit::DefaultParams()); after it the split comes from the owner's variant (Acquire), and the pixels must not move.
+			// Output planes on the canonical fixtures, hashed (FNV-1a over the 1/64-code samples):
+			// the split comes from the owner's variant (Acquire), and every case must match its pinned hash.
 			GpuDevice dev;
 			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 			struct Case { const char* name; int clean; bool boost; double lines; bool crop; uint64_t pin; };
@@ -1652,7 +1635,6 @@ namespace VideoProcessorTest
 			};
 			const ActiveRect cropRect{ 0, 8, kW, kH - 8 };
 			const std::vector<Plane> frames = Stream(16, "IBBBPBBB", 0.37, 0.21, 11u, 1.2);
-			bool allPinned = true, allMatch = true;
 			for (const Case& c : cases)
 			{
 				Gpu::Params p;
@@ -1676,16 +1658,13 @@ namespace VideoProcessorTest
 				std::snprintf(line, sizeof line, "identity pin %s: 0x%016llx (pinned 0x%016llx)", c.name, static_cast<unsigned long long>(hsh),
 					static_cast<unsigned long long>(c.pin));
 				Logger::WriteMessage(line);
-				allPinned = allPinned && c.pin != 0;
-				allMatch = allMatch && hsh == c.pin;
+				Assert::AreEqual(c.pin, hsh, Wide(c.name).c_str());
 			}
-			Assert::IsTrue(allPinned, L"every identity pin is recorded");
-			Assert::IsTrue(allMatch, L"the output planes equal the pinned (pre-change) planes bit for bit");
 		}
 
 		TEST_METHOD(GrainVariantNeedIsNonZeroBeforeTheFirstFill)
 		{
-			// WAIVER-C5-GF-T2 (GF-P1 MUST-5, GV AMEND): the grain split owner registers with the largest observed luma, so the memo's
+			// the grain split owner registers with the largest observed luma, so the memo's
 			// planned need is non-zero BEFORE any fill (it was 0: the ledger grant was never made and every Acquire failed
 			// NoLedgerGrant). With the ledger grant = that need, the first frame's variant is served: filled at read, no refusal.
 			GpuDevice dev;
@@ -1725,8 +1704,7 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(TemporalDetailGpuSceneRestartInputFollowsTheModel)
 		{
-			// WAIVER-C5-SOFTRESET-TD (cut_soft_reset in temporal detail; review D:\codex\vp-handover\batchB\review-softreset-r1.md L1):
-			// the production consumers' scene answer (SceneRestartInput, as SharedSceneSource copies it from SceneRestartOf) on the GPU
+			// // the production consumers' scene answer (SceneRestartInput, as SharedSceneSource copies it from SceneRestartOf) on the GPU
 			// follows the model: a soft reset (keep 0.5) and a fade (keep 0.8) scale the stored slots through the one fade_keep (no
 			// reset), a cut answer resets; outputs within the resets test's match tolerance. Both statuses name the soft reset and carry
 			// the consumers' note after the status.
@@ -1759,7 +1737,7 @@ namespace VideoProcessorTest
 			FieldMotionSource motion;
 			for (int t = 0; t < 4; ++t) motion.SetBackward(static_cast<uint64_t>(t), bwd);
 			pl_tex bwdTex = UploadPair(gpu, bwd);
-			// WAIVER-C5-GF-T2 (MUST-13): the module's only grain split source is the skeleton memo (no shared product here), so this
+			// the module's only grain split source is the skeleton memo (no shared product here), so this
 			// half runs on the memo rig too: Begin offers the frame's luma, End seals it; the sequence runs 0..3 as RunMatch uses it.
 			MemoRig rig(dev);
 			for (int t = 0; t < 4; ++t)
@@ -1832,9 +1810,21 @@ namespace VideoProcessorTest
 			LogF("control: %.0f slots, largest hard at the block %.4f", static_cast<double>(slots), static_cast<double>(controlHardMax));
 			Assert::IsTrue(controlHardMax > 0.0f, L"control: with a finite N some slot's hard (ev_a.x) at the block is > 0");
 			const double controlWorstAll = WorstInBlock(control, frames, 0, 0, true);
-			// WAIVER-U1-BLEED control: the exact claim below runs with the guard off; nothing planted, the block still changes there
+			//  control: the exact claim below runs with the guard off; nothing planted, the block still changes there
 			// (so "output = input" over the closed support is not vacuous).
-			const std::vector<Plane> controlNoGuard = RunTdPlantedN(dev, frames, false, 0.0f, bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false);
+			std::vector<bool> controlAdmitted;
+			const std::vector<Plane> controlNoGuard = RunTdPlantedN(dev, frames, false, 0.0f, bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, kGrainBudget, true, nullptr, &controlAdmitted);
+			Assert::AreEqual(frames.size(), controlAdmitted.size(), L"recorded admission flag per frame");
+			std::vector<bool> nonAdmitMask(frames.size(), false);
+			int nonAdmitCount = 0;
+			for (size_t t = 0; t < frames.size(); ++t)
+			{
+				nonAdmitMask[t] = !controlAdmitted[t];
+				if (nonAdmitMask[t]) ++nonAdmitCount;
+			}
+			Assert::IsTrue(nonAdmitCount > 0, L"stream has non-admission transfer frames for Leg B");
+			const std::vector<Plane> controlNoGuardNoClean = RunTdPlantedN(dev, frames, false, 0.0f, bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, kGrainBudget, false);
+			const std::vector<Plane> controlGuardNoClean = RunTdPlantedN(dev, frames, false, 0.0f, bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, true, kGrainBudget, false);
 			const double controlNoGuardBlock = WorstInBlock(controlNoGuard, frames, bestX, bestY, false, 0);
 			LogF("control, guard off: the block changes by up to %.4f codes", controlNoGuardBlock);
 			Assert::IsTrue(controlNoGuardBlock > 0.25, L"control, guard off: the transfer changes the block (the support claim is not vacuous)");
@@ -1852,14 +1842,14 @@ namespace VideoProcessorTest
 				bool closed = true;
 				for (float h : hard) closed = closed && h == 0.0f;
 				Assert::IsTrue(closed, Wide(std::string("N = ") + names[k] + ": hard (ev_a.x) at the planted block is 0 in every slot on every frame").c_str());
-				// WAIVER-U1-BLEED: a pixel of the planted block also takes its neighbours' (open) terms through the bilinear block field,
+				// a pixel of the planted block also takes its neighbours' (open) terms through the bilinear block field,
 				// so the one-block plant leaves the block's core changed (the block change logged above). The exact claim plants the
 				// block's whole support (3 x 3 blocks), guard off: no term reaches the block, every pixel is the input bit-exact.
 				const std::vector<Plane> support = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 1, false);
 				const double supportBlock = WorstInBlock(support, frames, bestX, bestY, false, 0);
 				LogF((std::string("N = ") + names[k] + " over the 3 x 3 support, guard off: block change %.4f codes").c_str(), supportBlock);
 				Assert::IsTrue(supportBlock == 0.0, Wide(std::string("N = ") + names[k] + ": over the block's whole support the block transfers nothing (output = input, bit-exact, all 16 x 16 px)").c_str());
-				// WAIVER-U1-RAIL: "no pixel goes wrong" is the NaN / inf weight failure (the unorm conversion makes NaN black and an
+				// "no pixel goes wrong" is the NaN / inf weight failure (the unorm conversion makes NaN black and an
 				// infinity a rail), tested exactly: no output pixel sits on a rail (0 or 65535 / 64 codes) that its input is not on.
 				// The former bound "worst anywhere <= control + 1 code" is not a property of the law: closing one block lowers the
 				// open neighbours' amp and wpix at the pixels they share, so the per-pixel grain budget beta = min(1, budget / amp)
@@ -1880,26 +1870,71 @@ namespace VideoProcessorTest
 				LogF((std::string("N = ") + names[k] + ": %.0f pixels on a new rail; worst excess over the control %.4f codes at block (%.0f, %.0f)").c_str(),
 					static_cast<double>(railHits), excess, static_cast<double>(exX), static_cast<double>(exY));
 				Assert::IsTrue(railHits == 0, Wide(std::string("N = ") + names[k] + ": no pixel anywhere goes wrong (no output on a rail its input is not on)").c_str());
-				// W6 fix B2 / T1 MUST-6 (TD lead 6 cleared 11-29):
-				// 1. Spatial locality (guard off): in kTransferBody, each pixel p reads its 4 bilinear blocks
-				//    g = (p + 0.5) / 16 - 0.5, nb = floor(g) + {0, 1}, so pixels outside
-				//    inBilinear = [16*(bx-1)+8, 16*(bx+1)+8) x [16*(by-1)+8, 16*(by+1)+8) are bit-exact controlNoGuard.
-				// 2. Per-pixel grain-budget amplitude law inside inBilinear (guard off, boost off):
-				//    In kTransferBody:889-891, beta = min(1, kGrainBudget / amp) in [0, 1] and grainBudget feeds
-				//    ONLY beta (zero cross-frame state feedback when guard == false). Comparing against same-input
-				//    plantedNoBudget (grainBudget = 0 -> beta = 1): because |P| <= cap = kPixelCap * max(|P|, refMax),
-				//    g(u) = clamp(P + u, -cap, cap) - P is monotone with g(0) = 0, so |dv_budgeted| <= |dv_noBudget| + 1/64
-				//    at every pixel AND worstInsidePlanted < worstInsideNoBudget (deleting beta immediately fails this).
-				// 3. Exact causal guard support (guard on):
-				//    On frames t < t0 (before the planted block's transfer opens), planted[t] == control[t] everywhere.
-				//    On the first affected frame t0 (m = 0): delta changes in inBilinear (blocks bx+-1) -> gsum in bx+-1 ->
-				//    kGuardEmaBody pools +-1 so kback changes in bx+-2, kGuardPoolBody updates st.guard in bx+-2 ->
-				//    kApplyBody reads kback bilinearly into [16*(bx-3)+8, 16*(bx+3)+8).
-				//    By induction on m = t - t0 >= 0 (including TD_LAG prevg Catmull-Rom +-2 px + 0.3 px pan, which stays
-				//    strictly within block bx+-(2m+1) since 8-3=5>=0 and 8+3=11<16): at frame t0 + m, kApplyBody's exact
-				//    causal support is [16*(bx-(2m+3))+8, 16*(bx+(2m+3))+8) x [16*(by-(2m+3))+8, 16*(by+(2m+3))+8).
-				const std::vector<Plane> plantedNoGuard = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, kGrainBudget);
+				// W6 fix B2 / T1 MUST-6 + W6B2-TD-NONFINITE-SPREAD strict 3-leg spatial-locality proof:
+				// Leg A (templateClean = false, planted from t = 0): exact 0 px outside 4-block bilinear support inBilinear
+				//   [16*(bx-1)+8, 16*(bx+1)+8) x [16*(by-1)+8, 16*(by+1)+8) (guard off) and exact 0 px outside causal guard [bx+-(2m+3)] (guard on).
+				// Leg B (templateClean = true, planted on every non-admission frame across t = 0..11): exact 0 px outside inBilinear
+				//   (guard off) and exact 0 px outside causal guard [bx+-(2m+3)] (guard on) — proving zero leakage on templateClean=true
+				//   whenever slot admissions ran with finite N.
+				// Leg C (templateClean = true, planted from t = 0 including admission frames): straddling 8x8 DCT patch ox = 16*bx-4
+				//   and -0.3 px/frame + Catmull-Rom +-2 px warp couple slot<0>.zw to immediate neighbor blocks bx+-1, whose kTransferBody
+				//   bilinear footprint spans exactly inCleanHalo = [16*(bx-2)+8, 16*(bx+2)+8) x [16*(by-2)+8, 16*(by+2)+8). Assert exact
+				//   0 px outside inCleanHalo (guard off, down from 29,034 frame-wide corruption) and 0 px outside causal [bx+-(2m+4)] (guard on),
+				//   plus strict kGrainBudget monotonicity inside inBilinear.
+				auto verifyStrictBilinearLocality = [&](const char* legName, const std::vector<Plane>& refNoGuard, const std::vector<Plane>& testNoGuard,
+					const std::vector<Plane>& refGuard, const std::vector<Plane>& testGuard) {
+					size_t legFirst = testNoGuard.size();
+					for (size_t t = 0; t < testNoGuard.size() && legFirst == testNoGuard.size(); ++t)
+						for (int y = 0; y < kH && legFirst == testNoGuard.size(); ++y)
+							for (int x = 0; x < kW; ++x)
+								if (testNoGuard[t].at(x, y) != refNoGuard[t].at(x, y)) { legFirst = t; break; }
+					int legInside = 0, legOutsideNoGuard = 0, legOutsideGuard = 0;
+					for (size_t t = 0; t < testNoGuard.size(); ++t)
+						for (int y = 0; y < kH; ++y)
+							for (int x = 0; x < kW; ++x)
+							{
+								const bool inBilinear = x >= 16 * (bestX - 1) + 8 && x < 16 * (bestX + 1) + 8 && y >= 16 * (bestY - 1) + 8 && y < 16 * (bestY + 1) + 8;
+								const bool diffNoGuard = testNoGuard[t].at(x, y) != refNoGuard[t].at(x, y);
+								if (inBilinear && diffNoGuard) ++legInside;
+								if (!inBilinear && diffNoGuard) ++legOutsideNoGuard;
+								bool inCausal = false;
+								if (legFirst < testGuard.size() && t >= legFirst)
+								{
+									const int r = 2 * static_cast<int>(t - legFirst) + 3;
+									inCausal = x >= 16 * (bestX - r) + 8 && x < 16 * (bestX + r) + 8 &&
+										y >= 16 * (bestY - r) + 8 && y < 16 * (bestY + r) + 8;
+								}
+								if (!inCausal && testGuard[t].at(x, y) != refGuard[t].at(x, y)) ++legOutsideGuard;
+							}
+					LogF((std::string("N = ") + names[k] + " [" + legName + "]: guard off %.0f outside bilinear (%.0f inside, first frame %.0f); guard on %.0f outside causal").c_str(),
+						static_cast<double>(legOutsideNoGuard), static_cast<double>(legInside), static_cast<double>(legFirst), static_cast<double>(legOutsideGuard));
+					Assert::IsTrue(legInside > 0 && legFirst < testNoGuard.size(),
+						Wide(std::string("N = ") + names[k] + " [" + legName + "]: non-vacuity: closing the block changes its bilinear support").c_str());
+					Assert::AreEqual(0, legOutsideNoGuard,
+						Wide(std::string("N = ") + names[k] + " [" + legName + "]: guard off, exact 0 px changed outside four-block bilinear support").c_str());
+					Assert::AreEqual(0, legOutsideGuard,
+						Wide(std::string("N = ") + names[k] + " [" + legName + "]: guard on, exact 0 px changed outside causal support [bx+-(2m+3)]").c_str());
+				};
+				// Leg A: templateClean = false, planted from t = 0..11.
+				{
+					const std::vector<Plane> plantedNoGuardNoClean = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, kGrainBudget, false);
+					const std::vector<Plane> plantedGuardNoClean = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, true, kGrainBudget, false);
+					verifyStrictBilinearLocality("LegA templateClean=false t=0..11", controlNoGuardNoClean, plantedNoGuardNoClean, controlGuardNoClean, plantedGuardNoClean);
+				}
+				// Leg B: templateClean = true, planted on every non-admission frame across t = 0..11 (after clean slot admissions).
+				{
+					const std::vector<Plane> plantedNoGuardNonAdmit = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, kGrainBudget, true, &nonAdmitMask);
+					const std::vector<Plane> plantedGuardNonAdmit = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, true, kGrainBudget, true, &nonAdmitMask);
+					verifyStrictBilinearLocality("LegB templateClean=true non-admission frames", controlNoGuard, plantedNoGuardNonAdmit, control, plantedGuardNonAdmit);
+				}
+				// Leg C: templateClean = true, planted from t = 0..11 (including admission frames).
+				// Also download real GPU evidence textures (ev_a / ev_b) to verify every texel stays finite.
+				std::vector<float> legCEvA, legCEvB;
+				const std::vector<Plane> plantedNoGuard = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, &legCEvA, &legCEvB, 0, false, kGrainBudget);
 				const std::vector<Plane> plantedNoBudget = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, 0.0);
+				Assert::IsFalse(legCEvA.empty() || legCEvB.empty(), L"GPU evidence textures read back for finiteness check");
+				for (float v : legCEvA) Assert::IsTrue(std::isfinite(v), Wide(std::string("N = ") + names[k] + ": GPU ev_a texel strictly finite").c_str());
+				for (float v : legCEvB) Assert::IsTrue(std::isfinite(v), Wide(std::string("N = ") + names[k] + ": GPU ev_b texel strictly finite").c_str());
 				size_t firstAffectedFrame = planted.size();
 				for (size_t t = 0; t < plantedNoGuard.size() && firstAffectedFrame == planted.size(); ++t)
 					for (int y = 0; y < kH && firstAffectedFrame == planted.size(); ++y)
@@ -1909,22 +1944,28 @@ namespace VideoProcessorTest
 								firstAffectedFrame = t;
 								break;
 							}
-				int outsideNoGuard = 0, outsideGuard = 0, outsideCausalPixels = 0, insideChanged = 0;
+				int outsideCleanHalo = 0, outsideGuard = 0, outsideCausalPixels = 0, insideChanged = 0;
 				int budgetMonotonicViolations = 0;
 				double worstInsideRise = 0.0, worstInsidePlanted = 0.0, worstInsideNoBudget = 0.0;
 				for (size_t t = 0; t < planted.size(); ++t)
 					for (int y = 0; y < kH; ++y)
 						for (int x = 0; x < kW; ++x)
 						{
+							Assert::IsTrue(std::isfinite(planted[t].at(x, y)) && std::isfinite(plantedNoGuard[t].at(x, y)) && std::isfinite(plantedNoBudget[t].at(x, y)),
+								Wide(std::string("N = ") + names[k] + ": GPU output pixel strictly finite").c_str());
 							const bool inBilinear = x >= 16 * (bestX - 1) + 8 && x < 16 * (bestX + 1) + 8 && y >= 16 * (bestY - 1) + 8 && y < 16 * (bestY + 1) + 8;
+							// Exact kCleanBody -> kProjBody -> kTransferBody support: kCleanBody's overlapping 8x8 Hann DCT patch
+							// (TD_HALF = 4) updates sv.zw in the 4-px border of immediate neighbor blocks b +- 1; kProjBody reads sv.zw
+							// across b +- 1, whose bilinear transfer centers in kTransferBody span exactly [16*(b-2)+8, 16*(b+2)+8).
+							const bool inCleanHalo = x >= 16 * (bestX - 2) + 8 && x < 16 * (bestX + 2) + 8 && y >= 16 * (bestY - 2) + 8 && y < 16 * (bestY + 2) + 8;
 							const double dNoGuard = plantedNoGuard[t].at(x, y) - controlNoGuard[t].at(x, y);
-							if (!inBilinear && dNoGuard != 0.0) ++outsideNoGuard;
+							if (!inCleanHalo && dNoGuard != 0.0) ++outsideCleanHalo;
 							if (inBilinear && dNoGuard != 0.0) ++insideChanged;
 							bool inCausalGuard = false;
 							if (firstAffectedFrame < planted.size() && t >= firstAffectedFrame)
 							{
 								const int m = static_cast<int>(t - firstAffectedFrame);
-								const int r = 2 * m + 3;
+								const int r = 2 * m + 4;
 								inCausalGuard = x >= 16 * (bestX - r) + 8 && x < 16 * (bestX + r) + 8 &&
 									y >= 16 * (bestY - r) + 8 && y < 16 * (bestY + r) + 8;
 							}
@@ -1945,19 +1986,160 @@ namespace VideoProcessorTest
 									++budgetMonotonicViolations;
 							}
 						}
-				LogF((std::string("N = ") + names[k] + ": guard off, %.0f outside bilinear (%.0f inside, first frame %.0f, worst rise %.4f); guard on, %.0f outside causal").c_str(),
-					static_cast<double>(outsideNoGuard), static_cast<double>(insideChanged),
+				LogF((std::string("N = ") + names[k] + " [LegC templateClean=true t=0..11]: guard off, %.0f outside clean-proj bilinear halo (%.0f inside bilinear, first frame %.0f, worst rise %.4f); guard on, %.0f outside causal").c_str(),
+					static_cast<double>(outsideCleanHalo), static_cast<double>(insideChanged),
 					static_cast<double>(firstAffectedFrame), worstInsideRise,
 					static_cast<double>(outsideGuard));
 				LogF((std::string("N = ") + names[k] + ": inside amplitude %.4f vs unbudgeted %.4f codes (%.0f causal-outside px checked)").c_str(),
 					worstInsidePlanted, worstInsideNoBudget, static_cast<double>(outsideCausalPixels));
 				Assert::IsTrue(insideChanged > 0 && firstAffectedFrame < planted.size(),
 					Wide(std::string("N = ") + names[k] + ": non-vacuity: closing the block changes its bilinear support").c_str());
-				Assert::AreEqual(0, outsideNoGuard, Wide(std::string("N = ") + names[k] + ": guard off, the closed block changes nothing outside its four-block bilinear support").c_str());
+				Assert::AreEqual(0, outsideCleanHalo, Wide(std::string("N = ") + names[k] + ": Leg C guard off, exact 0 px changed outside clean-proj bilinear support [16*(b-2)+8, 16*(b+2)+8)").c_str());
 				Assert::AreEqual(0, budgetMonotonicViolations, Wide(std::string("N = ") + names[k] + ": grain_budget beta <= 1 never exceeds unbudgeted transfer").c_str());
 				Assert::IsTrue(worstInsidePlanted < worstInsideNoBudget,
 					Wide(std::string("N = ") + names[k] + ": kGrainBudget renormalisation strictly bounds inBilinear amplitude below the unbudgeted negative control (deleting beta fails)").c_str());
-				Assert::AreEqual(0, outsideGuard, Wide(std::string("N = ") + names[k] + ": guard on, the closed block changes nothing outside the exact causal support [16*(b-(2m+3))+8, 16*(b+(2m+3))+8)").c_str());
+				Assert::AreEqual(0, outsideGuard, Wide(std::string("N = ") + names[k] + ": Leg C guard on, exact 0 px changed outside the exact causal support [16*(b-(2m+4))+8, 16*(b+(2m+4))+8)").c_str());
+			}
+			// W6B2-TD-NONFINITE-SPREAD + HIGH #7 CPU Model parity:
+			// (a) Directly inject NaN / +Inf / -Inf into A.N[bi] of Detail::Analysis on frames[0] and run
+			//     Model::CleanSlot + Model::EvaluateBlock, verifying:
+			//       - finite control cleans grain (ctrlSlot.rho2[bi] < 1.0) and opens hard gates (ctrlEval.hard > 0.1);
+			//       - planted non-finite A.N[bi] yields strictly finite c1/c2/rho2 with badSlot.rho2[bi] == 1.0
+			//         (never NaN from 0 * +Inf), bit-identical rho2 on every other block, and closes all 7 gates + hard == 0.
+			// (b) Publish kP10gGrainLevel (PackCpuP10g) with NaN / +Inf / -Inf at bi into Model::Process across
+			//     all 12 frames (seq 1..12), verifying visible rejection (usedP10gLevel == false, P10gFallbacks == 12,
+			//     LastP10gFallbackWhy mentions "non-finite") and strictly finite outputs vs a finite P10g positive control.
+			{
+				const size_t nb = static_cast<size_t>(bw) * static_cast<size_t>(bh);
+				const size_t bi = static_cast<size_t>(bestY) * static_cast<size_t>(bw) + static_cast<size_t>(bestX);
+
+				// (a) Direct A.N[bi] injection into Model::CleanSlot and Model::EvaluateBlock.
+				Model cpuModel(Steady());
+				Model::Tuning tune;
+				tune.templateClean = true;
+				tune.grainBudget = kGrainBudget;
+				cpuModel.SetTuning(tune);
+				(cpuModel.*TdGrab(TdWidthTag{})) = kW;
+				(cpuModel.*TdGrab(TdHeightTag{})) = kH;
+
+				const Detail::Analysis ctrlA = Detail::Analyse(frames[0], 1.0, 16);
+				Assert::AreEqual(nb, ctrlA.N.size(), L"CPU Analysis block grid matches GPU grid");
+				const std::vector<uint8_t> camBlock(nb, 0);
+				Detail::Source ctrlSlot;
+				ctrlSlot.id = 0; ctrlSlot.seq = 0; ctrlSlot.future = false;
+				ctrlSlot.s1 = ctrlA.s1; ctrlSlot.s2 = ctrlA.s2; ctrlSlot.s = ctrlA.s;
+				ctrlSlot.base = ctrlA.base; ctrlSlot.grain = ctrlA.grain;
+				ctrlSlot.N = ctrlA.N; ctrlSlot.F = ctrlA.F; ctrlSlot.q = ctrlA.q;
+				ctrlSlot.cx.assign(nb, 0.0); ctrlSlot.cy.assign(nb, 0.0); ctrlSlot.u.assign(nb, 0.0);
+				(cpuModel.*TdGrab(TdCleanSlotTag{}))(ctrlSlot, ctrlA, {}, {}, camBlock);
+				Assert::IsTrue(ctrlSlot.cleaned && ctrlSlot.rho2.size() == nb, L"finite control CleanSlot succeeds");
+				Assert::IsTrue(std::isfinite(ctrlSlot.rho2[bi]) && ctrlSlot.rho2[bi] >= 0.0 && ctrlSlot.rho2[bi] < 1.0,
+					L"finite control CleanSlot reduces grain (rho2[bi] < 1.0, non-vacuous)");
+				const Detail::Eval ctrlEval = (cpuModel.*TdGrab(TdEvalTag{}))(bestX, bestY, ctrlA, ctrlSlot, false, kHz);
+				Assert::IsTrue(ctrlEval.hard > 0.1, L"finite control EvaluateBlock opens hard gates at (bestX, bestY)");
+
+				const double dValues[3] = {
+					std::numeric_limits<double>::quiet_NaN(),
+					std::numeric_limits<double>::infinity(),
+					-std::numeric_limits<double>::infinity()
+				};
+				for (int k = 0; k < 3; ++k)
+				{
+					Detail::Analysis badA = ctrlA;
+					badA.N[bi] = dValues[k];
+					Detail::Source badSlot;
+					badSlot.id = 0; badSlot.seq = 0; badSlot.future = false;
+					badSlot.s1 = badA.s1; badSlot.s2 = badA.s2; badSlot.s = badA.s;
+					badSlot.base = badA.base; badSlot.grain = badA.grain;
+					badSlot.N = badA.N; badSlot.F = badA.F; badSlot.q = badA.q;
+					badSlot.cx.assign(nb, 0.0); badSlot.cy.assign(nb, 0.0); badSlot.u.assign(nb, 0.0);
+					(cpuModel.*TdGrab(TdCleanSlotTag{}))(badSlot, badA, {}, {}, camBlock);
+					Assert::IsTrue(badSlot.cleaned && badSlot.rho2.size() == nb,
+						Wide(std::string("CPU CleanSlot succeeds for A.N = ") + names[k]).c_str());
+					for (double v : badSlot.c1.v)
+						Assert::IsTrue(std::isfinite(v), Wide(std::string("CPU CleanSlot c1 finite for A.N = ") + names[k]).c_str());
+					for (double v : badSlot.c2.v)
+						Assert::IsTrue(std::isfinite(v), Wide(std::string("CPU CleanSlot c2 finite for A.N = ") + names[k]).c_str());
+					Assert::IsTrue(std::isfinite(badSlot.rho2[bi]) && badSlot.rho2[bi] == 1.0,
+						Wide(std::string("CPU CleanSlot rho2[bi] == 1.0 (finite, never NaN from 0*+Inf) for A.N = ") + names[k]).c_str());
+					for (size_t i = 0; i < nb; ++i)
+					{
+						Assert::IsTrue(std::isfinite(badSlot.rho2[i]) && badSlot.rho2[i] >= 0.0 && badSlot.rho2[i] <= 1.0,
+							Wide(std::string("CPU CleanSlot rho2 finite in [0,1] for A.N = ") + names[k]).c_str());
+						if (i != bi)
+							Assert::AreEqual(ctrlSlot.rho2[i], badSlot.rho2[i], 0.0,
+								Wide(std::string("CPU CleanSlot rho2 bit-identical outside planted block for A.N = ") + names[k]).c_str());
+					}
+					const Detail::Eval badEval = (cpuModel.*TdGrab(TdEvalTag{}))(bestX, bestY, badA, ctrlSlot, false, kHz);
+					Assert::IsTrue(badEval.hard == 0.0 && badEval.corrGate == 0.0 && badEval.strongerGate == 0.0 &&
+						badEval.harmGate == 0.0 && badEval.hbGate == 0.0 && badEval.focusGate == 0.0 &&
+						badEval.uncGate == 0.0 && badEval.baseGate == 0.0,
+						Wide(std::string("CPU EvaluateBlock closes every gate on A.N = ") + names[k]).c_str());
+				}
+
+				// (b) Real Model::Process with kP10gGrainLevel CPU memo (finite positive control vs NaN/+Inf/-Inf poison).
+				const MotionPair bwd = MotionPair::Uniform(kW, kH, 16.0, -0.3, 0.0);
+				FieldMotionSource motion;
+				for (size_t t = 0; t < frames.size(); ++t) motion.SetBackward(static_cast<uint64_t>(t + 1u), bwd);
+				std::vector<std::vector<P10gBlockLevel>> baseP10g(frames.size());
+				for (size_t t = 0; t < frames.size(); ++t)
+				{
+					const GrainSplit::Split sp = GrainSplit::Compute(frames[t], 1.0, 16);
+					baseP10g[t].resize(nb);
+					for (size_t i = 0; i < nb; ++i)
+					{
+						baseP10g[t][i].nb = static_cast<float>(sp.N[i]);
+						baseP10g[t][i].gate = 0.0f;
+						baseP10g[t][i].retained = 0.0f;
+						baseP10g[t][i].rho1 = -1.0f;
+					}
+				}
+				auto runModelWithP10g = [&](bool poison, float badVal, Model& mOut) {
+					VpSkeleton::SkeletonMemo p10gMemo;
+					VpSkeleton::OwnerFill fill;
+					fill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+						if (req.seq == 0u || req.seq > frames.size()) return false;
+						std::vector<P10gBlockLevel> blks = baseP10g[static_cast<size_t>(req.seq - 1u)];
+						if (poison) blks[bi].nb = badVal;
+						out.bytes = PackCpuP10g(blks);
+						return true;
+					};
+					Assert::IsTrue(p10gMemo.RegisterOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Cpu,
+						VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP10gGrainLevel), std::move(fill))
+						== VpSkeleton::SkeletonMemo::Registration::Registered);
+					mOut.SetTuning(tune);
+					for (size_t t = 0; t < frames.size(); ++t)
+					{
+						Model::FrameIn in;
+						in.luma = frames[t];
+						in.seq = static_cast<uint64_t>(t + 1u);
+						in.contentHz = 24.0;
+						in.planeLines = 1080.0;
+						in.motion = &motion;
+						in.memo = &p10gMemo;
+						const Plane cpuOut = mOut.Process(in);
+						for (double v : cpuOut.v)
+							Assert::IsTrue(std::isfinite(v), L"CPU Model::Process output strictly finite");
+					}
+				};
+				{
+					Model mClean(Steady());
+					runModelWithP10g(false, 0.0f, mClean);
+					Assert::AreEqual(static_cast<uint64_t>(frames.size()), mClean.P10gHits(), L"finite P10g control hits every frame");
+					Assert::AreEqual(0ull, mClean.P10gFallbacks(), L"finite P10g control has zero fallbacks");
+					Assert::IsTrue(mClean.Diag().usedP10gLevel, L"finite P10g control reports usedP10gLevel == true");
+				}
+				for (int k = 0; k < 3; ++k)
+				{
+					Model mBad(Steady());
+					runModelWithP10g(true, values[k], mBad);
+					Assert::AreEqual(0ull, mBad.P10gHits(), Wide(std::string("non-finite P10g N = ") + names[k] + " never hits").c_str());
+					Assert::AreEqual(static_cast<uint64_t>(frames.size()), mBad.P10gFallbacks(),
+						Wide(std::string("non-finite P10g N = ") + names[k] + " visibly falls back every frame").c_str());
+					Assert::IsFalse(mBad.Diag().usedP10gLevel, Wide(std::string("non-finite P10g N = ") + names[k] + " reports usedP10gLevel == false").c_str());
+					Assert::IsTrue(mBad.LastP10gFallbackWhy().find("non-finite") != std::string::npos,
+						Wide(std::string("non-finite P10g N = ") + names[k] + " fallback reason names non-finite values").c_str());
+				}
 			}
 		}
 
@@ -2016,7 +2198,7 @@ namespace VideoProcessorTest
 			worst = WorstInBlock(planted, frames, bestX, bestY);
 			LogF("e3 = NaN: block change %.4f codes", worst);
 			Assert::IsTrue(finite, L"e3 = NaN: the output is finite");
-			// WAIVER-U1-BLEED: as in the GrainLevel test, the one-block plant leaves the core changed by the neighbours' open terms
+			// as in the GrainLevel test, the one-block plant leaves the core changed by the neighbours' open terms
 			// (the bilinear block field). The exact claim plants e3 over the block's whole support (3 x 3 blocks), guard off; the
 			// control is the same guard-off run with nothing planted.
 			const std::vector<Plane> controlNoGuard = RunTdPlantedN(dev, frames, false, 0.0f, bestX, bestY, nullptr, nullptr, 1, nullptr, nullptr, 0, false);
@@ -2143,6 +2325,26 @@ namespace VideoProcessorTest
 				noMemoMod.Release(gpu);
 				pl_tex_destroy(gpu, &tex0);
 			}
+		}
+	};
+}
+
+namespace TemporalDetailArenaBytesTestsNs
+{
+	// Pure-CPU texture-byte accounting test (moved out of GpuWarp TemporalDetailGpuTests per RP-12;
+	// kept outside TemporalDetailGpuTestsNs so FQN carries no "Gpu" token).
+	TEST_CLASS(TemporalDetailArenaBytesTests)
+	{
+	public:
+		TEST_METHOD(TemporalDetailArenaTextureBytesCountsTemporaries)
+		{
+			// SA6: with the temporaries in the arena the module's own bytes drop by 24 per pixel (two accumulators 2 x 8, delta 8;
+			// the module holds no grain split of its own any more); the default form is the private-texture form, unchanged.
+			const uint64_t priv = TemporalDetail::Gpu::Module::TextureBytes(3840, 2160, 2160);
+			const uint64_t inArena = TemporalDetail::Gpu::Module::TextureBytes(3840, 2160, 2160, TemporalDetail::kSlots, true);
+			Assert::IsTrue(priv == TemporalDetail::Gpu::Module::TextureBytes(3840, 2160, 2160, TemporalDetail::kSlots, false),
+				L"the default is the private form");
+			Assert::IsTrue(priv - inArena == uint64_t(24) * 3840 * 2160, L"24 bytes per pixel move to the arena");
 		}
 	};
 }

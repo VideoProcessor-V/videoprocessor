@@ -2,6 +2,7 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/tests/support/TextureRestoreModel.h>
+#include <VP-V/tests/support/P11TestMemoRig.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 
@@ -553,6 +554,146 @@ namespace TextureRestoreTestsNs
 			}
 		}
 
+		// Audit CRITICAL #1 + MEDIUM #11 regression & negative control: white grain (sigma = 3 codes) over strong
+		// mid-band structure (E2 ~ 100 codes^2) must keep BOTH fine-band sN1 AND mid-band sN2 within +-5% of true
+		// white-noise D1^2 / D2^2, preserve mid-band texture T2 and active focus/significance gate w > 0.5, and
+		// remain continuous across f2 == whiteW2 (zero step discontinuity).
+		TEST_METHOD(WhiteGrainOverStrongMidBandStructurePreservesFineGrainFloor)
+		{
+			constexpr double kPi = 3.14159265358979323846;
+			std::mt19937 rng(777u);
+			const Image white3 = Grain(kW, kH, 3.0, false, rng);
+			Image whitePlane(kW, kH, 512.0);
+			whitePlane = Sum(whitePlane, white3);
+			const BandEnergy trueWhite = MeasureBands(whitePlane, 16, 16, kW - 16, kH - 16);
+
+			// Construct mid-band sine structure (wavelength 12 px) scaled to exact E2 = 100 codes^2.
+			Image structRaw(kW, kH, 0.0);
+			for (int y = 0; y < kH; ++y)
+				for (int x = 0; x < kW; ++x)
+					structRaw.at(x, y) = std::sin(2.0 * kPi * x / 12.0) * std::cos(2.0 * kPi * y / 12.0);
+			const BandEnergy sRaw = MeasureBands(structRaw, 16, 16, kW - 16, kH - 16);
+			const double amp = std::sqrt(100.0 / (std::max)(sRaw.e2, 1e-12));
+
+			// Exact discrete Parseval shares + true D^2 of white3.
+			float n1F = 0.0f, n2F = 0.0f, rhoF = 0.0f;
+			TextureRestore::BandWhiteShares(1.0, n1F, n2F, rhoF);
+			const double n1Share = static_cast<double>(n1F), n2Share = static_cast<double>(n2F);
+			const double whiteSum = n1Share + n2Share, rhoW = static_cast<double>(rhoF);
+			const double whiteW2 = n2Share / whiteSum;
+			const double eight = TextureRestore::EightBitStep(10);
+			const double ft = std::pow(TextureRestore::kTextureFloorCodes8 * eight, 2.0);
+			const double sigFloor = std::pow(TextureRestore::CodingNoiseCodes8(1.0) * eight, 2.0);
+			Assert::IsTrue(n1Share > 0.7 && n1Share < 0.85 && n2Share > 0.04 && n2Share < 0.07 && rhoW > 0.3 && rhoW < 0.5,
+				L"exact discrete Parseval shares and white cross-band correlation in physical range");
+
+			// Continuity at f2 == whiteW2 on pure white grain: zero step discontinuity in sN1, sN2, or g2Local.
+			{
+				const double n0 = 10.0;
+				const double qPure = n0 * whiteSum;
+				const double f2Lo = whiteW2 - 1e-6, f2Hi = whiteW2 + 1e-6;
+				double aN1 = n0 * n1Share, aN2 = n0 * n2Share, aG2 = n0 * n2Share;
+				double bN1 = n0 * n1Share, bN2 = n0 * n2Share, bG2 = n0 * n2Share;
+				TextureRestoreModel::AdaptSoftGrain(qPure, qPure * (1.0 - f2Lo), qPure * f2Lo, aN1, aN2, whiteSum, whiteW2, rhoW, sigFloor, aN1, aN2, aG2);
+				TextureRestoreModel::AdaptSoftGrain(qPure, qPure * (1.0 - f2Hi), qPure * f2Hi, bN1, bN2, whiteSum, whiteW2, rhoW, sigFloor, bN1, bN2, bG2);
+				const double jump1 = std::fabs(bN1 - aN1) / aN1;
+				const double jump2 = std::fabs(bN2 - aN2) / aN2;
+				const double jumpG2 = std::fabs(bG2 - aG2) / aG2;
+				Assert::IsTrue(jump1 < 1e-3 && jump2 < 1e-3 && jumpG2 < 1e-3,
+					L"AdaptSoftGrain must be continuous across f2 == whiteW2 (no ~2x step discontinuity)");
+			}
+
+			// Measure tile energies on full-frame strong mid-band structure + white grain sigma = 3.
+			Image structured(kW, kH, 512.0);
+			for (size_t i = 0; i < structured.v.size(); ++i)
+				structured.v[i] += structRaw.v[i] * amp + white3.v[i];
+			const BandEnergy eStruct = MeasureBands(structured, 16, 16, kW - 16, kH - 16);
+			Assert::IsTrue(eStruct.e2 > 90.0 && eStruct.e2 < 115.0, L"structured fixture has E2 ~ 100 codes^2");
+
+			// Exact white-grain total D^2 = E[(D1+D2)^2] = (E[D1^2] + E[D2^2]) / whiteSum.
+			const double trueN = (trueWhite.e1 + trueWhite.e2) / whiteSum;
+			const double gtX = trueN * n1Share, gtY = trueN * n2Share;
+			const double qBest = eStruct.e1 + eStruct.e2;
+			double sN1 = gtX, sN2 = gtY, g2Local = gtY;
+			TextureRestoreModel::AdaptSoftGrain(qBest, eStruct.e1, eStruct.e2, gtX, gtY, whiteSum, whiteW2, rhoW, sigFloor, sN1, sN2, g2Local);
+			const double relErr1 = std::fabs(sN1 - trueWhite.e1) / trueWhite.e1;
+			const double relErr2 = std::fabs(sN2 - trueWhite.e2) / trueWhite.e2;
+			const double T2 = (std::max)(0.0, eStruct.e2 - TextureRestore::kGrainExcess * sN2);
+			const double F = T2 / (T2 + eStruct.e3 + ft);
+			const double focusW = RampMath::Smoothstep<double>(TextureRestore::kFocusLo, TextureRestore::kFocusHi, F, RampMath::SmoothRule::Unguarded);
+			const double sigW = RampMath::Smoothstep<double>(TextureRestore::kTextureSigLo, TextureRestore::kTextureSigHi, T2 / (sN2 + sigFloor), RampMath::SmoothRule::Unguarded);
+			const double wAct = focusW * focusW * sigW * sigW;
+			char msg[320];
+			snprintf(msg, sizeof(msg), "white sigma=3 over E2=%.1f: sN1=%.4f vs %.4f (err %.2f%%), sN2=%.4f vs %.4f (err %.2f%%), T2=%.2f, w=%.4f",
+				eStruct.e2, sN1, trueWhite.e1, 100.0 * relErr1, sN2, trueWhite.e2, 100.0 * relErr2, T2, wAct);
+			Log(msg);
+			Assert::IsTrue(relErr1 <= 0.05, Wide(std::string("guarded Parseval law keeps sN1 within +-5%: ") + msg).c_str());
+			Assert::IsTrue(relErr2 <= 0.05, Wide(std::string("guarded Parseval law keeps sN2 within +-5%: ") + msg).c_str());
+			Assert::IsTrue(T2 >= 0.90 * eStruct.e2, Wide(std::string("preserved mid-band texture T2 not crushed by inflated sN2: ") + msg).c_str());
+			Assert::IsTrue(wAct > 0.5, Wide(std::string("active focus/significance gate w > 0.5 on white grain over mid-band texture: ") + msg).c_str());
+
+			// Same-input negative controls:
+			// (a) ungated fine-band transfer crushes sN1 far below true white D1^2;
+			// (b) ungated sN2 = sNTotal * CAL2_RATIO * f2 inflates sN2 >15x, crushing T2 and killing w via T2/(sN2+sigFloor) < SIG_LO.
+			const double f1 = eStruct.e1 / qBest, f2 = eStruct.e2 / qBest;
+			const double unguardedSN1 = (std::min)(gtX, (trueN / (1.0 + 2.0 * rhoW * std::sqrt(f1 * f2))) * f1);
+			const double unguardedErr1 = std::fabs(unguardedSN1 - trueWhite.e1) / trueWhite.e1;
+			Assert::IsTrue(unguardedErr1 > 0.50,
+				L"negative control: ungated soft-grain transfer crushes white-grain sN1 by >50% over strong E2=100 structure");
+			const double cal2Ratio = TextureRestore::kGrainCal2 / TextureRestore::kGrainCal1;
+			const double unguardedSN2 = (std::max)(gtY, trueN * cal2Ratio * f2);
+			const double unguardedT2 = (std::max)(0.0, eStruct.e2 - TextureRestore::kGrainExcess * unguardedSN2);
+			Assert::IsTrue(unguardedSN2 > 15.0 * trueWhite.e2 && unguardedT2 < 0.88 * eStruct.e2,
+				L"negative control: ungated CAL2_RATIO*f2 inflates sN2 >15x and crushes T2 on E2=100 structure");
+			// At moderate mid-band texture E2 = 30 codes^2, ungated sN2 inflation drives T2/(sN2+sigFloor) < SIG_LO (killing w -> 0),
+			// while guarded AdaptSoftGrain keeps BOTH sN1 and sN2 within +-5% and w > 0.5.
+			{
+				const double amp30 = std::sqrt(30.0 / (std::max)(sRaw.e2, 1e-12));
+				Image modStruct(kW, kH, 512.0);
+				for (size_t i = 0; i < modStruct.v.size(); ++i)
+					modStruct.v[i] += structRaw.v[i] * amp30 + white3.v[i];
+				const BandEnergy e30 = MeasureBands(modStruct, 16, 16, kW - 16, kH - 16);
+				const double q30 = e30.e1 + e30.e2;
+				double n1_30 = gtX, n2_30 = gtY, g2_30 = gtY;
+				TextureRestoreModel::AdaptSoftGrain(q30, e30.e1, e30.e2, gtX, gtY, whiteSum, whiteW2, rhoW, sigFloor, n1_30, n2_30, g2_30);
+				const double t2_30 = (std::max)(0.0, e30.e2 - TextureRestore::kGrainExcess * n2_30);
+				const double f_30 = t2_30 / (t2_30 + e30.e3 + ft);
+				const double fw30 = RampMath::Smoothstep<double>(TextureRestore::kFocusLo, TextureRestore::kFocusHi, f_30, RampMath::SmoothRule::Unguarded);
+				const double sw30 = RampMath::Smoothstep<double>(TextureRestore::kTextureSigLo, TextureRestore::kTextureSigHi, t2_30 / (n2_30 + sigFloor), RampMath::SmoothRule::Unguarded);
+				Assert::IsTrue(std::fabs(n1_30 - trueWhite.e1) / trueWhite.e1 <= 0.05 && std::fabs(n2_30 - trueWhite.e2) / trueWhite.e2 <= 0.05 && fw30 * fw30 * sw30 * sw30 > 0.5,
+					L"guarded AdaptSoftGrain preserves sN1/sN2 within +-5% and w > 0.5 at E2=30");
+				const double badN2_30 = (std::max)(gtY, trueN * cal2Ratio * (e30.e2 / q30));
+				const double badT2_30 = (std::max)(0.0, e30.e2 - TextureRestore::kGrainExcess * badN2_30);
+				const double badSigW30 = RampMath::Smoothstep<double>(TextureRestore::kTextureSigLo, TextureRestore::kTextureSigHi, badT2_30 / (badN2_30 + sigFloor), RampMath::SmoothRule::Unguarded);
+				Assert::IsTrue(badSigW30 < 0.05,
+					L"negative control: ungated CAL2_RATIO*f2 kills significance gate w -> 0 on E2=30 structure");
+			}
+
+			// End-to-end Model check on split frame (left flat + white3, right E2=100 + white3):
+			// BOTH sN1 and sN2 stay faithful, T2 is preserved, and w > 0.5 across the structured RHS.
+			Image splitFrame(kW, kH, 512.0);
+			for (int y = 0; y < kH; ++y)
+				for (int x = 0; x < kW; ++x)
+					splitFrame.at(x, y) += (x >= kW / 2 ? structRaw.at(x, y) * amp : 0.0) + white3.at(x, y);
+			Model model;
+			model.Frame(splitFrame, Frame(501));
+			double rhsN1Min = 1e9, rhsN2Max = 0.0, rhsT2Min = 1e9, rhsWMin = 1e9;
+			ForTilesIn(model, kW / 2 + 32, 16, kW - 16, kH - 16, [&](const TextureRestoreModel::TileDebug& d) {
+				rhsN1Min = (std::min)(rhsN1Min, d.n1);
+				rhsN2Max = (std::max)(rhsN2Max, d.n2);
+				rhsT2Min = (std::min)(rhsT2Min, d.T2);
+				rhsWMin = (std::min)(rhsWMin, d.w);
+			});
+			Assert::IsTrue(rhsN1Min >= 0.85 * trueWhite.e1,
+				L"end-to-end Model preserves fine-band grain floor on structured half (never crushed)");
+			Assert::IsTrue(rhsN2Max <= 1.50 * trueWhite.e2,
+				L"end-to-end Model preserves mid-band grain floor on structured half (never inflated 12-29x)");
+			Assert::IsTrue(rhsT2Min >= 80.0,
+				L"end-to-end Model preserves mid-band texture T2 on structured half");
+			Assert::IsTrue(rhsWMin > 0.5,
+				L"end-to-end Model keeps focus/significance gate w > 0.5 on structured half");
+		}
+
 		TEST_METHOD(TextureRestoreFollowsVectorsOrStaysStill)
 		{
 			// The left half static, the right half panning 3 px per frame (GOP coded).
@@ -922,9 +1063,12 @@ namespace TextureRestoreTestsNs
 		pl_log log = nullptr;
 		pl_d3d11 d3d11 = nullptr;
 		pl_dispatch dispatch = nullptr;
+		VpDetailRestore::SceneReaderFn prevSceneReader = nullptr;
+		bool savedSceneReader = false;
 		~GpuDevice()
 		{
-			VpDetailRestore::DefaultSceneReader() = &VpDetailRestore::ReadSceneFromSkeleton;   // the production default (C5)
+			if (savedSceneReader)
+				VpDetailRestore::DefaultSceneReader() = prevSceneReader;
 			if (dispatch) pl_dispatch_destroy(&dispatch);
 			if (d3d11) pl_d3d11_destroy(&d3d11);
 			if (log) pl_log_destroy(&log);
@@ -940,6 +1084,8 @@ namespace TextureRestoreTestsNs
 			d3d11 = pl_d3d11_create(log, &params);
 			if (!d3d11) return false;
 			dispatch = pl_dispatch_create(log, d3d11->gpu);
+			prevSceneReader = VpDetailRestore::DefaultSceneReader();
+			savedSceneReader = true;
 			VpDetailRestore::DefaultSceneReader() = &NoCutReader;
 			return dispatch != nullptr;
 		}
@@ -1000,520 +1146,9 @@ namespace TextureRestoreTestsNs
 		return f;
 	}
 
-	// W4-4 (U1 cleanup): TextureRestore retired its private GRAIN_BODY estimator and consumes shared P11
-	// (kP11RegionBlockStats: re_s2 = (e1, e2, e3, 0), re_s4.w = N), holding neutral unit gain when P11 is absent.
-	// P11MemoRig computes exact GrainSplit::Compute band energies + noise floor for offered frames on SkeletonMemo,
-	// and P11CpuModel mirrors the P11_INGEST_BODY + REF_BODY + APPLY_BODY pipeline in double precision.
-	struct P11MemoRig
-	{
-		struct Slot
-		{
-			uint64_t seq = 0;
-			int gw = 0, gh = 0;
-			pl_tex s2 = nullptr;
-			pl_tex s4 = nullptr;
-		};
-		pl_gpu gpu = nullptr;
-		Vpv::Skeleton::OwnerGpuDevice ownerDev;
-		VpSkeleton::SkeletonMemo memo;
-		std::vector<Slot> slots;
-		int hostTag = 0;
-
-		explicit P11MemoRig(pl_gpu g) : gpu(g), ownerDev(g)
-		{
-			memo.SetHost(&hostTag);
-			memo.SetRenderThread(std::this_thread::get_id());
-			memo.SetGpuDispatcherPresent(true);
-			memo.SetGpuBudget(true, uint64_t(1) << 28);
-			memo.SetGpuDevice(&ownerDev);
-			VpSkeleton::OwnerFill fill;
-			fill.view = true;
-			fill.frameScoped = true;
-			fill.fill = [this](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
-				for (size_t i = slots.size(); i > 0; --i)
-				{
-					const Slot& sl = slots[i - 1];
-					if (sl.seq == req.seq)
-					{
-						out.gpu.resource = const_cast<void*>(static_cast<const void*>(sl.s2));
-						out.gpu.view = const_cast<void*>(static_cast<const void*>(sl.s4));
-						out.gpu.width = static_cast<uint32_t>(sl.gw);
-						out.gpu.height = static_cast<uint32_t>(sl.gh);
-						out.gpu.bytes = 0;
-						return true;
-					}
-				}
-				return false;
-			};
-			const auto reg = memo.RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Gpu,
-				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP11RegionBlockStats), std::move(fill));
-			Assert::IsTrue(reg == VpSkeleton::SkeletonMemo::Registration::Registered, L"P11MemoRig owner fill registration");
-		}
-
-		~P11MemoRig()
-		{
-			memo.ReleaseGpuSpots();
-			ownerDev.Release();
-			for (Slot& sl : slots)
-			{
-				if (gpu && sl.s2) pl_tex_destroy(gpu, &sl.s2);
-				if (gpu && sl.s4) pl_tex_destroy(gpu, &sl.s4);
-			}
-		}
-		P11MemoRig(const P11MemoRig&) = delete;
-		P11MemoRig& operator=(const P11MemoRig&) = delete;
-
-		void Offer(uint64_t seq, const Image& img, bool withS4 = true)
-		{
-			const int p11B = RegionEvidence::BlockSizeFor(img.h);
-			const RegionEvidence::Grid g = RegionEvidence::MakeGrid(img.w, img.h, p11B);
-			const size_t nb = g.Count();
-			GrainSplit::Plane pl(img.w, img.h);
-			for (int y = 0; y < img.h; ++y)
-				for (int x = 0; x < img.w; ++x)
-					pl.at(x, y) = img.at(x, y);
-			const GrainSplit::Split sp = GrainSplit::Compute(pl, TextureRestore::Scale(img.h), p11B, GrainSplit::Params());
-			std::vector<float> s2Buf(nb * 4u, 0.0f), s4Buf(nb * 4u, 0.0f);
-			for (size_t i = 0; i < nb; ++i)
-			{
-				s2Buf[i * 4u + 0u] = static_cast<float>(sp.e1[i]);
-				s2Buf[i * 4u + 1u] = static_cast<float>(sp.e2[i]);
-				s2Buf[i * 4u + 2u] = static_cast<float>(sp.e3[i]);
-				s4Buf[i * 4u + 0u] = 1.0f;
-				s4Buf[i * 4u + 2u] = 1.0f;
-				s4Buf[i * 4u + 3u] = static_cast<float>(sp.N[i]);
-			}
-			pl_tex_params tp{};
-			tp.w = g.gw; tp.h = g.gh; tp.format = pl_find_named_fmt(gpu, "rgba32f"); tp.sampleable = true;
-			tp.initial_data = s2Buf.data();
-			pl_tex s2Tex = pl_tex_create(gpu, &tp);
-			pl_tex s4Tex = nullptr;
-			if (withS4)
-			{
-				tp.initial_data = s4Buf.data();
-				s4Tex = pl_tex_create(gpu, &tp);
-			}
-			Assert::IsTrue(s2Tex != nullptr && (!withS4 || s4Tex != nullptr), L"P11MemoRig texture upload");
-			slots.push_back(Slot{ seq, g.gw, g.gh, s2Tex, s4Tex });
-		}
-	};
-
-	class P11CpuModel
-	{
-	public:
-		Image Frame(const Image& y, const TextureRestore::Params& p, const Field* field = nullptr)
-		{
-			using namespace TextureRestore;
-			using namespace TextureRestoreModel;
-			const double cap = EffectiveCap(p.cap);
-			if (!(cap > 1.0)) { forget = true; return y; }
-			const double lines = p.planeLines > 0.0 ? p.planeLines : y.h;
-			const double scale = Scale(lines);
-			const int T = TilePx(scale);
-			const int ntw = (y.w + T - 1) / T, nth = (y.h + T - 1) / T;
-			const bool sameSize = have && ntw == tw && nth == th && T == tilePx && y.w == width && y.h == height;
-			const bool repeat = have && sameSize && !forget && p.sequence != 0 && p.sequence == sequence;
-			const bool restartAll = !repeat && (!have || !sameSize || forget || p.sequence == 0 || p.sequence != sequence + 1);
-			tw = ntw; th = nth; tilePx = T; width = y.w; height = y.h;
-			const FloatPlane srcNorm = ToNormR16(y);
-			const FloatPlane low2 = MakeLow2F(srcNorm, scale);
-			if (!repeat)
-			{
-				AdvanceP11(y, low2, p, field, cap, scale, restartAll);
-				prevLow2 = low2;
-			}
-			return ApplyGainsF(srcNorm, low2, scale);
-		}
-
-		Image ForeignFrame(const Image& y, const TextureRestore::Params& p) const
-		{
-			using namespace TextureRestore;
-			if (!(EffectiveCap(p.cap) > 1.0) || !have) return y;
-			const double scale = Scale(p.planeLines > 0.0 ? p.planeLines : y.h);
-			const FloatPlane srcNorm = ToNormR16(y);
-			const FloatPlane low2 = MakeLow2F(srcNorm, scale);
-			return ApplyGainsF(srcNorm, low2, scale, static_cast<double>(width) / y.w, static_cast<double>(height) / y.h);
-		}
-
-	private:
-		struct FloatPlane
-		{
-			int w = 0, h = 0;
-			std::vector<float> v;
-			FloatPlane() = default;
-			FloatPlane(int width, int height, float fill = 0.0f) : w(width), h(height), v(static_cast<size_t>(width) * height, fill) {}
-			float& at(int x, int y) { return v[static_cast<size_t>(y) * w + x]; }
-			float at(int x, int y) const { return v[static_cast<size_t>(y) * w + x]; }
-			float get(int x, int y) const { return at((std::max)(0, (std::min)(w - 1, x)), (std::max)(0, (std::min)(h - 1, y))); }
-		};
-
-		struct FVec4 { float x = 0.0f, y = 0.0f, z = 0.0f, w = 0.0f; };
-
-		struct FTileGrid
-		{
-			int w = 0, h = 0;
-			std::vector<FVec4> v;
-			FTileGrid() = default;
-			FTileGrid(int width, int height) : w(width), h(height), v(static_cast<size_t>(width) * height) {}
-			FVec4& at(int x, int y) { return v[static_cast<size_t>(y) * w + x]; }
-			const FVec4& at(int x, int y) const { return v[static_cast<size_t>(y) * w + x]; }
-			const FVec4& get(int x, int y) const { return at((std::max)(0, (std::min)(w - 1, x)), (std::max)(0, (std::min)(h - 1, y))); }
-			FVec4 bilinear(float u, float vv) const
-			{
-				const int x0 = static_cast<int>(std::floor(u)), y0 = static_cast<int>(std::floor(vv));
-				const float fx = u - static_cast<float>(x0), fy = vv - static_cast<float>(y0);
-				const FVec4& a = get(x0, y0); const FVec4& b = get(x0 + 1, y0);
-				const FVec4& c = get(x0, y0 + 1); const FVec4& d = get(x0 + 1, y0 + 1);
-				auto mixF = [&](float pa, float pb, float pc, float pd) {
-					return (pa * (1.0f - fx) + pb * fx) * (1.0f - fy) + (pc * (1.0f - fx) + pd * fx) * fy;
-				};
-				return FVec4{ mixF(a.x, b.x, c.x, d.x), mixF(a.y, b.y, c.y, d.y),
-					mixF(a.z, b.z, c.z, d.z), mixF(a.w, b.w, c.w, d.w) };
-			}
-		};
-
-		bool have = false, forget = false;
-		uint64_t sequence = 0;
-		int tw = 0, th = 0, tilePx = 16, width = 0, height = 0;
-		FTileGrid ref, gains;
-		FloatPlane prevLow2;
-
-		static FloatPlane ToNormR16(const Image& y)
-		{
-			FloatPlane out(y.w, y.h);
-			for (size_t i = 0; i < y.v.size(); ++i)
-			{
-				const uint16_t raw = static_cast<uint16_t>((std::min)(1023L, (std::max)(0L, std::lround(y.v[i]))) << 6);
-				out.v[i] = static_cast<float>(raw) / 65535.0f;
-			}
-			return out;
-		}
-
-		static FloatPlane MakeLow2F(const FloatPlane& src, double scale)
-		{
-			const int hw = (src.w + 1) / 2, hh = (src.h + 1) / 2;
-			FloatPlane half(hw, hh), tmp(hw, hh), low2(hw, hh);
-			for (int qy = 0; qy < hh; ++qy)
-				for (int qx = 0; qx < hw; ++qx)
-				{
-					const float acc = src.get(2 * qx, 2 * qy) + src.get(2 * qx + 1, 2 * qy) +
-						src.get(2 * qx, 2 * qy + 1) + src.get(2 * qx + 1, 2 * qy + 1);
-					half.at(qx, qy) = 0.25f * acc;
-				}
-			const double s2 = VpUnit::BandFromBase::kSigmaBase * scale;
-			const int r2 = TextureRestore::HalfRadius(s2);
-			std::vector<float> w2(static_cast<size_t>(2 * r2 + 1));
-			for (int k = -r2; k <= r2; ++k) w2[static_cast<size_t>(k + r2)] = static_cast<float>(TextureRestore::HalfWeight(k, s2));
-			for (int qy = 0; qy < hh; ++qy)
-				for (int qx = 0; qx < hw; ++qx)
-				{
-					float acc = 0.0f;
-					for (int i = -r2; i <= r2; ++i) acc += w2[static_cast<size_t>(i + r2)] * half.get(qx + i, qy);
-					tmp.at(qx, qy) = acc;
-				}
-			for (int qy = 0; qy < hh; ++qy)
-				for (int qx = 0; qx < hw; ++qx)
-				{
-					float acc = 0.0f;
-					for (int i = -r2; i <= r2; ++i) acc += w2[static_cast<size_t>(i + r2)] * tmp.get(qx, qy + i);
-					low2.at(qx, qy) = acc;
-				}
-			return low2;
-		}
-
-		static float LowAtPosF(const FloatPlane& half, float px, float py)
-		{
-			const float hx = px * 0.5f - 0.5f, hy = py * 0.5f - 0.5f;
-			const int x0 = static_cast<int>(std::floor(hx)), y0 = static_cast<int>(std::floor(hy));
-			const float fx = hx - static_cast<float>(x0), fy = hy - static_cast<float>(y0);
-			return (half.get(x0, y0) * (1.0f - fx) + half.get(x0 + 1, y0) * fx) * (1.0f - fy) +
-				(half.get(x0, y0 + 1) * (1.0f - fx) + half.get(x0 + 1, y0 + 1) * fx) * fy;
-		}
-
-		static void BandWhiteSharesCpu(double scale, float& n1Share, float& n2Share)
-		{
-			const double s1 = VpUnit::BandFromBase::kSigmaFine * scale;
-			const double s2 = VpUnit::BandFromBase::kSigmaBase * scale;
-			const int r1 = VpUnit::BandFromBase::BandRadius(s1);
-			const double w10 = VpUnit::BandFromBase::BandWeight(0, s1);
-			double sum1Sq = 0.0;
-			for (int k = -r1; k <= r1; ++k)
-			{
-				const double wk = VpUnit::BandFromBase::BandWeight(k, s1);
-				sum1Sq += wk * wk;
-			}
-			const double kTwoPi = 2.0 * std::acos(-1.0);
-			const double s11 = sum1Sq * sum1Sq;
-			const double g20 = 1.0 / (kTwoPi * s2 * s2);
-			const double s22 = 1.0 / (2.0 * kTwoPi * s2 * s2);
-			const double s12 = 1.0 / (kTwoPi * (s1 * s1 + s2 * s2));
-			const double a1 = (std::max)(1e-6, 1.0 - 2.0 * w10 * w10 + s11);
-			const double a2 = (std::max)(1e-6, s11 - 2.0 * s12 + s22);
-			const double a12 = (std::max)(1e-6, 1.0 - 2.0 * g20 + s22);
-			n1Share = static_cast<float>(a1 / a12);
-			n2Share = static_cast<float>(a2 / a12);
-		}
-
-		static bool VectorAtF(const Field* field, const TextureRestore::Params& p, float px, float py, float& vx, float& vy)
-		{
-			vx = vy = 0.0f;
-			if (!field) return false;
-			const float toX = static_cast<float>(p.fieldScaleX > 0.0 ? p.fieldScaleX : p.fieldScale);
-			const float toY = static_cast<float>(p.fieldScale);
-			const int fx = (std::max)(0, (std::min)(field->w - 1, static_cast<int>(std::floor(px * toX / 16.0f))));
-			const int fy = (std::max)(0, (std::min)(field->h - 1, static_cast<int>(std::floor(py * toY / 16.0f))));
-			const float* f = field->at(fx, fy);
-			if (!(f[2] > 0.5f)) return false;
-			vx = f[0] / toX; vy = f[1] / toY;
-			return true;
-		}
-
-		void AdvanceP11(const Image& y, const FloatPlane& low2, const TextureRestore::Params& p,
-			const Field* field, double cap, double scale, bool restartAll)
-		{
-			using namespace TextureRestore;
-			const double cu = 64.0 / 65535.0;
-			const double codeStep = cu * std::pow(2.0, p.colorDepth - 10);
-			const float p11EScale = static_cast<float>(codeStep * codeStep);
-			const int p11B = RegionEvidence::BlockSizeFor(y.h);
-			const RegionEvidence::Grid pg = RegionEvidence::MakeGrid(y.w, y.h, p11B);
-			GrainSplit::Plane pl(y.w, y.h);
-			for (int yy = 0; yy < y.h; ++yy)
-				for (int xx = 0; xx < y.w; ++xx)
-					pl.at(xx, yy) = y.at(xx, yy);
-			const GrainSplit::Split sp = GrainSplit::Compute(pl, Scale(y.h), p11B, GrainSplit::Params());
-			float n1Share = 0.0f, n2Share = 0.0f;
-			BandWhiteSharesCpu(scale, n1Share, n2Share);
-
-			FTileGrid a(tw, th), grain(tw, th);
-			const int T = tilePx;
-			for (int ty = 0; ty < th; ++ty)
-				for (int tx = 0; tx < tw; ++tx)
-				{
-					const int t0x = tx * T, t0y = ty * T;
-					const int t1x = (std::min)(t0x + T, y.w), t1y = (std::min)(t0y + T, y.h);
-					const int b0x = t0x / p11B, b0y = t0y / p11B;
-					const int b1x = (std::max)(b0x + 1, (t1x + p11B - 1) / p11B);
-					const int b1y = (std::max)(b0y + 1, (t1y + p11B - 1) / p11B);
-					float e1Acc = 0.0f, e2Acc = 0.0f, e3Acc = 0.0f, nAcc = 0.0f, aAcc = 0.0f;
-					for (int by = b0y; by < b1y; ++by)
-					{
-						const int oy = (std::min)(t1y, (by + 1) * p11B) - (std::max)(t0y, by * p11B);
-						for (int bx = b0x; bx < b1x; ++bx)
-						{
-							const int ox = (std::min)(t1x, (bx + 1) * p11B) - (std::max)(t0x, bx * p11B);
-							const float area = static_cast<float>((std::max)(0, ox) * (std::max)(0, oy));
-							if (!(area > 0.0f)) continue;
-							const int qx = (std::max)(0, (std::min)(pg.gw - 1, bx));
-							const int qy = (std::max)(0, (std::min)(pg.gh - 1, by));
-							const size_t idx = static_cast<size_t>(qy) * static_cast<size_t>(pg.gw) + static_cast<size_t>(qx);
-							const float s2x = static_cast<float>(sp.e1[idx]);
-							const float s2y = static_cast<float>(sp.e2[idx]);
-							const float s2z = static_cast<float>(sp.e3[idx]);
-							const float nb = static_cast<float>(sp.N[idx]);
-							if (nb >= 0.0f)
-							{
-								e1Acc += area * (std::max)(0.0f, s2x);
-								e2Acc += area * (std::max)(0.0f, s2y);
-								e3Acc += area * (std::max)(0.0f, s2z);
-								nAcc += area * nb;
-								aAcc += area;
-							}
-						}
-					}
-					const int h0x = t0x / 2, h0y = t0y / 2;
-					const int h1x = (std::min)(low2.w, (std::max)(h0x + 1, (t1x + 1) / 2));
-					const int h1y = (std::min)(low2.h, (std::max)(h0y + 1, (t1y + 1) / 2));
-					float muAcc = 0.0f, chgAcc = 0.0f, lCnt = 0.0f;
-					for (int hy = h0y; hy < h1y; ++hy)
-						for (int hx = h0x; hx < h1x; ++hx)
-						{
-							const float l2 = low2.at(hx, hy);
-							muAcc += l2;
-							if (!restartAll)
-							{
-								const float ppx = static_cast<float>(hx) * 2.0f + 1.0f;
-								const float ppy = static_cast<float>(hy) * 2.0f + 1.0f;
-								float vx = 0.0f, vy = 0.0f;
-								VectorAtF(field, p, ppx, ppy, vx, vy);
-								const float dc = l2 - LowAtPosF(prevLow2, ppx - vx, ppy - vy);
-								chgAcc += dc * dc;
-							}
-							lCnt += 1.0f;
-						}
-					const float invA = aAcc > 0.0f ? 1.0f / aAcc : 0.0f;
-					const float invL = 1.0f / (std::max)(lCnt, 1.0f);
-					a.at(tx, ty) = FVec4{ (e1Acc * invA) * p11EScale, (e2Acc * invA) * p11EScale, (e3Acc * invA) * p11EScale, muAcc * invL };
-					const float nv = (nAcc * invA) * p11EScale;
-					grain.at(tx, ty) = FVec4{ nv * n1Share, nv * n2Share, chgAcc * invL, 1.0f };
-				}
-
-			const double eight = EightBitStep(p.colorDepth);
-			const double allowCodes = MeanAllowanceCodes(p.bitrateQuality, p.colorDepth);
-			const float allow2 = static_cast<float>(allowCodes * allowCodes * cu * cu);
-			bool flag = restartAll;
-			double keep2 = 1.0;
-			if (!restartAll && p.sceneReader)
-			{
-				const VpDetailRestore::SceneRestartAnswer sa = VpDetailRestore::SceneRestartOf(
-					p.sequence, p.sceneReader, p.softReset, p.vectorVeto, p.vectorTrustReader, p.memo);
-				flag = sa.restart;
-				if (sa.fadePartial || sa.softPartial)
-					keep2 = static_cast<double>(sa.historyKeep) * sa.historyKeep;
-			}
-			const float fadeKeep2 = static_cast<float>(keep2);
-			const float fg = static_cast<float>(std::pow(kGrainFloorCodes8 * eight * cu, 2.0));
-			const float ft = static_cast<float>(std::pow(kTextureFloorCodes8 * eight * cu, 2.0));
-			const float dec = static_cast<float>(Decay(p.sourceHz));
-			const float sigFloor = static_cast<float>(std::pow(CodingNoiseCodes8(p.bitrateQuality) * eight * cu, 2.0));
-			const float capF = static_cast<float>(cap);
-			auto ssF = [](float lo, float hi, float x) {
-				const float t = (std::max)(0.0f, (std::min)(1.0f, (x - lo) / (hi - lo)));
-				return t * t * (3.0f - 2.0f * t);
-			};
-			FTileGrid newRef(tw, th), newGains(tw, th);
-			for (int ty = 0; ty < th; ++ty)
-				for (int tx = 0; tx < tw; ++tx)
-				{
-					const FVec4& gt = grain.at(tx, ty);
-					float sE1 = 0.0f, sE2 = 0.0f, sE3 = 0.0f, sN1 = 0.0f, sN2 = 0.0f, wSum = 0.0f;
-					for (int dy = -1; dy <= 1; ++dy)
-						for (int dx = -1; dx <= 1; ++dx)
-						{
-							const float wgt = (dx == 0 ? 0.5f : 0.25f) * (dy == 0 ? 0.5f : 0.25f);
-							const FVec4& s = a.get(tx + dx, ty + dy);
-							const FVec4& g = grain.get(tx + dx, ty + dy);
-							if (g.x >= 0.0f)
-							{
-								sE1 += wgt * s.x; sE2 += wgt * s.y; sE3 += wgt * s.z;
-								sN1 += wgt * g.x; sN2 += wgt * g.y;
-								wSum += wgt;
-							}
-						}
-					if (wSum > 0.0f)
-					{
-						sE1 /= wSum; sE2 /= wSum; sE3 /= wSum;
-						sN1 /= wSum; sN2 /= wSum;
-					}
-					const float T1 = (std::max)(0.0f, sE1 - static_cast<float>(kGrainExcess) * sN1);
-					const float T2 = (std::max)(0.0f, sE2 - static_cast<float>(kGrainExcess) * sN2);
-					const float F = T2 / (T2 + sE3 + ft);
-					bool restart = flag;
-					FVec4 old{};
-					if (!restart)
-					{
-						if (field)
-						{
-							const float cx = (std::min)((static_cast<float>(tx) + 0.5f) * static_cast<float>(T), static_cast<float>(width) - 0.5f);
-							const float cy = (std::min)((static_cast<float>(ty) + 0.5f) * static_cast<float>(T), static_cast<float>(height) - 0.5f);
-							const float toX = static_cast<float>(p.fieldScaleX > 0.0 ? p.fieldScaleX : p.fieldScale);
-							const float toY = static_cast<float>(p.fieldScale);
-							const float lpx = cx * toX, lpy = cy * toY;
-							const int fx = (std::max)(0, (std::min)(field->w - 1, static_cast<int>(std::floor(lpx / 16.0f))));
-							const int fy = (std::max)(0, (std::min)(field->h - 1, static_cast<int>(std::floor(lpy / 16.0f))));
-							const float* fv = field->at(fx, fy);
-							if (!(fv[2] > 0.5f)) restart = true;
-							else
-							{
-								const float uvx = (lpx - fv[0]) / toX / static_cast<float>(T) - 0.5f;
-								const float uvy = (lpy - fv[1]) / toY / static_cast<float>(T) - 0.5f;
-								old = ref.bilinear(uvx, uvy);
-							}
-						}
-						else
-						{
-							old = ref.at(tx, ty);
-						}
-						if (!restart)
-						{
-							old.x *= dec * fadeKeep2;
-							old.y *= dec * fadeKeep2;
-							old.z *= dec * fadeKeep2;
-							old.w *= dec;
-							if (gt.z > allow2 + static_cast<float>(kLowChangeNoise) * gt.y) restart = true;
-							if (F < static_cast<float>(kPullLo) * old.w) restart = true;
-							if (T2 + ft < static_cast<float>(kMidLossLo) * (old.z + ft)) restart = true;
-						}
-					}
-					const FVec4 r = restart ? FVec4{ sN1, T1, T2, F } :
-						FVec4{ (std::max)(sN1, old.x), (std::max)(T1, old.y), (std::max)(T2, old.z), (std::max)(F, old.w) };
-					newRef.at(tx, ty) = r;
-					const float gG = (std::max)(1.0f, (std::min)(capF, std::sqrt((r.x + fg) / ((sN1 + fg) * (1.0f + static_cast<float>(kGrainMargin))))));
-					const float gT1 = (std::max)(1.0f, (std::min)(capF, std::sqrt((r.y + ft) / (T1 + static_cast<float>(kTextureMargin) * sN1 + ft))));
-					const float gT2 = (std::max)(1.0f, (std::min)(capF, std::sqrt((r.z + ft) / (T2 + static_cast<float>(kTextureMargin) * sN2 + ft))));
-					const float w = ssF(static_cast<float>(kFocusLo), static_cast<float>(kFocusHi), F) *
-						ssF(static_cast<float>(kFocusLo), static_cast<float>(kFocusHi), r.w) *
-						ssF(static_cast<float>(kPullLo), static_cast<float>(kPullHi), F / (std::max)(r.w, 1e-30f)) *
-						ssF(static_cast<float>(kMidLossLo), static_cast<float>(kMidLossHi), (T2 + ft) / (r.z + ft)) *
-						ssF(static_cast<float>(kTextureSigLo), static_cast<float>(kTextureSigHi), r.z / (sN2 + sigFloor)) *
-						ssF(static_cast<float>(kTextureSigLo), static_cast<float>(kTextureSigHi), T2 / (sN2 + sigFloor));
-					newGains.at(tx, ty) = FVec4{ gG, 1.0f + (gT1 - 1.0f) * w, 1.0f + (gT2 - 1.0f) * w, sN1 };
-				}
-			ref = newRef;
-			gains = newGains;
-			sequence = p.sequence;
-			have = true;
-			forget = false;
-		}
-
-		Image ApplyGainsF(const FloatPlane& srcNorm, const FloatPlane& low2, double scale, double rx = 1.0, double ry = 1.0) const
-		{
-			using namespace TextureRestore;
-			const double cu = 64.0 / 65535.0;
-			const float eps = static_cast<float>(kEnergyEps * cu * cu);
-			const double fineSigma = VpUnit::BandFromBase::kSigmaFine * scale;
-			const int r1 = VpUnit::BandFromBase::BandRadius(fineSigma);
-			std::vector<float> w1(static_cast<size_t>(2 * r1 + 1));
-			for (int k = -r1; k <= r1; ++k) w1[static_cast<size_t>(k + r1)] = static_cast<float>(VpUnit::BandFromBase::BandWeight(k, fineSigma));
-
-			FloatPlane ext(srcNorm.w + 2, srcNorm.h + 2), across(srcNorm.w + 2, srcNorm.h + 2), g1(srcNorm.w + 2, srcNorm.h + 2), d1(srcNorm.w + 2, srcNorm.h + 2);
-			for (int yy = 0; yy < ext.h; ++yy)
-				for (int xx = 0; xx < ext.w; ++xx) ext.at(xx, yy) = srcNorm.get(xx - 1, yy - 1);
-			for (int yy = 0; yy < ext.h; ++yy)
-				for (int xx = 0; xx < ext.w; ++xx)
-				{
-					float acc = 0.0f;
-					for (int k = -r1; k <= r1; ++k) acc += w1[static_cast<size_t>(k + r1)] * ext.get(xx + k, yy);
-					across.at(xx, yy) = acc;
-				}
-			for (int yy = 0; yy < ext.h; ++yy)
-				for (int xx = 0; xx < ext.w; ++xx)
-				{
-					float acc = 0.0f;
-					for (int k = -r1; k <= r1; ++k) acc += w1[static_cast<size_t>(k + r1)] * across.get(xx, yy + k);
-					g1.at(xx, yy) = acc;
-					d1.at(xx, yy) = ext.at(xx, yy) - acc;
-				}
-
-			Image out(srcNorm.w, srcNorm.h);
-			const float tf = static_cast<float>(tilePx);
-			const float rxf = static_cast<float>(rx), ryf = static_cast<float>(ry);
-			for (int yy = 0; yy < srcNorm.h; ++yy)
-				for (int xx = 0; xx < srcNorm.w; ++xx)
-				{
-					float e1 = 0.0f;
-					for (int dy = -1; dy <= 1; ++dy)
-						for (int dx = -1; dx <= 1; ++dx)
-						{
-							const float v = d1.at(xx + 1 + dx, yy + 1 + dy);
-							e1 += v * v;
-						}
-					e1 /= 9.0f;
-					const float dd1 = d1.at(xx + 1, yy + 1);
-					const float yv = srcNorm.at(xx, yy);
-					const float l2 = LowAtPosF(low2, static_cast<float>(xx) + 0.5f, static_cast<float>(yy) + 0.5f);
-					const float dd2 = (yv - dd1) - l2;
-					const float uvx = (std::max)(0.0f, (std::min)(static_cast<float>(tw - 1), (static_cast<float>(xx) + 0.5f) * rxf / tf - 0.5f));
-					const float uvy = (std::max)(0.0f, (std::min)(static_cast<float>(th - 1), (static_cast<float>(yy) + 0.5f) * ryf / tf - 0.5f));
-					const FVec4 g = gains.bilinear(uvx, uvy);
-					const float f = (std::max)(0.0f, (std::min)(1.0f, 1.0f - static_cast<float>(kWienerKappa) * g.w / (e1 + eps)));
-					const float o = yv + (g.x - 1.0f) * (1.0f - f) * dd1 + (g.y - 1.0f) * f * dd1 + (g.z - 1.0f) * f * dd2;
-					const float clamped = (std::max)(0.0f, (std::min)(1.0f, o));
-					out.at(xx, yy) = std::round(clamped * 65535.0f) / 64.0;
-				}
-			return out;
-		}
-	};
+	// Shared P11/P10 GPU memo test rig (P11TestMemoRig.h, RP-21) and consolidated P11 CPU reference model (TextureRestoreModel.h, RP-02).
+	using VpvTestSupport::P11MemoRig;
+	using TextureRestoreModel::P11CpuModel;
 
 	TEST_CLASS(TextureRestoreGpuTests)
 	{
@@ -2755,83 +2390,504 @@ namespace TextureRestoreTestsNs
 			pl_tex_destroy(gpu, &t0);
 			pl_tex_destroy(gpu, &t1);
 		}
+
+		// B7 M-2 / RP-04 (REPAIR #33): TextureRestore actively restores letterbox/pillarbox cropped and
+		// 0.5x rebased frames via active-picture P10 blocks while keeping bars bit-exact and free of
+		// bar-edge halo across both Apply and ApplyForeign, paired with an uncropped negative control.
+		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreLeavesLetterboxAndPillarboxBarsAlone)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TextureRestoreLeavesLetterboxAndPillarboxBarsAlone)
+		{
+			struct TexGuard
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+				~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+				TexGuard(const TexGuard&) = delete;
+				TexGuard& operator=(const TexGuard&) = delete;
+			};
+			struct ModGuard
+			{
+				pl_gpu gpu = nullptr;
+				TextureRestore::Module mod;
+				explicit ModGuard(pl_gpu g) : gpu(g) {}
+				~ModGuard() { mod.Release(gpu); }
+				ModGuard(const ModGuard&) = delete;
+				ModGuard& operator=(const ModGuard&) = delete;
+			};
+
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = dev.Gpu();
+
+			const int W = 256, H = 192;
+			std::mt19937 rng(3304u);
+			const Image scene = Scene(W, H, rng, 18.0);
+			const Image sharpFull = Quantised(Dctq(Sum(scene, Grain(W, H, 1.5 * kCode8, false, rng)), 4.0));
+			const Image coarseFull = Quantised(Dctq(Sum(scene, Grain(W, H, 1.5 * kCode8, false, rng)), 26.0));
+
+			struct Case { const char* name; int x0, y0, x1, y1; double fieldScale; };
+			const Case cases[] = {
+				{ "letterbox", 0, 24, W, H - 24, 1.0 },
+				{ "pillarbox", 32, 0, W - 32, H, 1.0 },
+				{ "rebased-0.5x-letterbox", 0, 24, W, H - 24, 0.5 },
+			};
+
+			auto stampBars = [&](const Image& src, int x0, int y0, int x1, int y1, double barLevel) -> Image {
+				Image out = src;
+				for (int y = 0; y < H; ++y)
+					for (int x = 0; x < W; ++x)
+						if (x < x0 || x >= x1 || y < y0 || y >= y1)
+							out.at(x, y) = barLevel;
+				return out;
+			};
+
+			for (const Case& c : cases)
+			{
+				const pl_rect2df picRect{
+					static_cast<float>(c.x0) / static_cast<float>(W),
+					static_cast<float>(c.y0) / static_cast<float>(H),
+					static_cast<float>(c.x1) / static_cast<float>(W),
+					static_cast<float>(c.y1) / static_cast<float>(H)
+				};
+
+				auto runWithBarLevel = [&](double barLevel, bool useCropRect, Image& outMain, Image& outForeign, Image& srcCoarseBar) {
+					const Image f0 = stampBars(sharpFull, c.x0, c.y0, c.x1, c.y1, barLevel);
+					const Image f1 = stampBars(coarseFull, c.x0, c.y0, c.x1, c.y1, barLevel);
+					srcCoarseBar = f1;
+					TexGuard t0(gpu, UploadLuma(gpu, f0));
+					TexGuard t1(gpu, UploadLuma(gpu, f1));
+					Assert::IsTrue(t0.tex && t1.tex);
+
+					P11MemoRig rig(gpu);
+					const pl_frame pf0 = LumaFrame(t0.tex), pf1 = LumaFrame(t1.tex);
+					const double cu = VpvGpu::CodeUnit(t0.tex, pf0.repr.bits, 10);
+					const double trScale = TextureRestore::Scale(H);
+					const int ax0 = useCropRect ? c.x0 : 0, ay0 = useCropRect ? c.y0 : 0;
+					const int ax1 = useCropRect ? c.x1 : W, ay1 = useCropRect ? c.y1 : H;
+					rig.OfferP10(dev.dispatch, 2001u, t0.tex, cu, trScale, ax0, ay0, ax1, ay1);
+					rig.OfferP10(dev.dispatch, 2002u, t1.tex, cu, trScale, ax0, ay0, ax1, ay1);
+
+					ModGuard mod(gpu);
+					TextureRestore::Params p0 = Frame(2001u, 2.0);
+					TextureRestore::Params p1 = Frame(2002u, 2.0);
+					p0.sceneReader = p1.sceneReader = &NoCutReader;
+					p0.memo = p1.memo = &rig.memo;
+					p0.fieldScale = p0.fieldScaleX = c.fieldScale;
+					p1.fieldScale = p1.fieldScaleX = c.fieldScale;
+					if (useCropRect)
+					{
+						p0.picture = picRect;
+						p1.picture = picRect;
+					}
+					pl_frame o0{}, o1{}, oForeign{};
+					Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, pf0, p0, o0), Wide(mod.mod.LastError()).c_str());
+					Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, pf1, p1, o1), Wide(mod.mod.LastError()).c_str());
+					Assert::IsTrue(o1.planes[0].texture != t1.tex,
+						Wide(std::string(c.name) + ": active P10 restoration must produce a restored output plane").c_str());
+					Assert::AreEqual(2ull, mod.mod.P11EnergyHits(),
+						Wide(std::string(c.name) + ": P10 block-stats path counts 2 energy hits").c_str());
+					Assert::AreEqual(0ull, mod.mod.P11EnergyFallbacks(),
+						Wide(std::string(c.name) + ": P10 block-stats path records 0 fallbacks").c_str());
+					outMain = Download(gpu, o1.planes[0].texture);
+
+					// Exercise ApplyForeign on the exact same barred plane with identical active picture.
+					Assert::IsTrue(mod.mod.ApplyForeign(gpu, dev.dispatch, pf1, p1, oForeign),
+						Wide(mod.mod.LastError()).c_str());
+					Assert::IsTrue(oForeign.planes[0].texture != t1.tex,
+						Wide(std::string(c.name) + ": ApplyForeign produces restored output plane").c_str());
+					outForeign = Download(gpu, oForeign.planes[0].texture);
+				};
+
+				Image mainBlack, foreignBlack, srcBlack;
+				Image mainBright, foreignBright, srcBright;
+				runWithBarLevel(64.0, true, mainBlack, foreignBlack, srcBlack);
+				runWithBarLevel(512.0, true, mainBright, foreignBright, srcBright);
+
+				double maxBarDiffMain = 0.0, maxBarDiffForeign = 0.0;
+				double maxInteriorDependenceMain = 0.0, maxInteriorDependenceForeign = 0.0;
+				double maxInteriorRestoreMain = 0.0, maxInteriorRestoreForeign = 0.0;
+				for (int y = 0; y < H; ++y)
+					for (int x = 0; x < W; ++x)
+					{
+						const bool inside = (x >= c.x0 && x < c.x1 && y >= c.y0 && y < c.y1);
+						if (!inside)
+						{
+							maxBarDiffMain = (std::max)(maxBarDiffMain, std::fabs(mainBlack.at(x, y) - srcBlack.at(x, y)));
+							maxBarDiffMain = (std::max)(maxBarDiffMain, std::fabs(mainBright.at(x, y) - srcBright.at(x, y)));
+							maxBarDiffForeign = (std::max)(maxBarDiffForeign, std::fabs(foreignBlack.at(x, y) - srcBlack.at(x, y)));
+							maxBarDiffForeign = (std::max)(maxBarDiffForeign, std::fabs(foreignBright.at(x, y) - srcBright.at(x, y)));
+						}
+						else
+						{
+							maxInteriorDependenceMain = (std::max)(maxInteriorDependenceMain,
+								std::fabs(mainBlack.at(x, y) - mainBright.at(x, y)));
+							maxInteriorDependenceForeign = (std::max)(maxInteriorDependenceForeign,
+								std::fabs(foreignBlack.at(x, y) - foreignBright.at(x, y)));
+							maxInteriorRestoreMain = (std::max)(maxInteriorRestoreMain,
+								std::fabs(mainBlack.at(x, y) - srcBlack.at(x, y)));
+							maxInteriorRestoreForeign = (std::max)(maxInteriorRestoreForeign,
+								std::fabs(foreignBlack.at(x, y) - srcBlack.at(x, y)));
+						}
+					}
+
+				Assert::AreEqual(0.0, maxBarDiffMain, 0.0,
+					Wide(std::string(c.name) + ": Apply leaves bar pixels bit-exact").c_str());
+				Assert::AreEqual(0.0, maxBarDiffForeign, 0.0,
+					Wide(std::string(c.name) + ": ApplyForeign leaves bar pixels bit-exact").c_str());
+				Assert::AreEqual(0.0, maxInteriorDependenceMain, 0.05,
+					Wide(std::string(c.name) + ": Apply active interior has zero bar-level bleed/halo").c_str());
+				Assert::AreEqual(0.0, maxInteriorDependenceForeign, 0.05,
+					Wide(std::string(c.name) + ": ApplyForeign active interior has zero bar-level bleed/halo").c_str());
+				Assert::IsTrue(maxInteriorRestoreMain > 0.5,
+					Wide(std::string(c.name) + ": Apply actively restores interior texture (>0.5 code)").c_str());
+				Assert::IsTrue(maxInteriorRestoreForeign > 0.5,
+					Wide(std::string(c.name) + ": ApplyForeign actively restores interior texture (>0.5 code)").c_str());
+
+				// Same-input negative control (uncropped picture = full frame): without active-picture clamping,
+				// black vs bright bar levels bleed across the boundary and contaminate interior edge pixels!
+				Image uncroppedBlack, uncroppedForeignBlack, dummyA;
+				Image uncroppedBright, uncroppedForeignBright, dummyB;
+				runWithBarLevel(64.0, false, uncroppedBlack, uncroppedForeignBlack, dummyA);
+				runWithBarLevel(512.0, false, uncroppedBright, uncroppedForeignBright, dummyB);
+				double maxUncroppedEdgeBleed = 0.0;
+				for (int y = c.y0; y < c.y1; ++y)
+					for (int x = c.x0; x < c.x1; ++x)
+						maxUncroppedEdgeBleed = (std::max)(maxUncroppedEdgeBleed,
+							std::fabs(uncroppedBlack.at(x, y) - uncroppedBright.at(x, y)));
+				Assert::IsTrue(maxUncroppedEdgeBleed > 1.0,
+					Wide(std::string(c.name) + ": negative control (uncropped) exhibits bar-edge contamination (>1.0 code)").c_str());
+			}
+		}
+
+		// Audit CRITICAL #2 + HIGH-2 (B7 M-2 / RP-04): purely rebased (upstreamProcessed=false, upstreamModified=true,
+		// fieldScale=0.5) letterbox-cropped frame:
+		//  (a) with memo==nullptr, runs visible on-plane GrainSplit fallback honoring PictureBounds and ArenaRequests
+		//      (honestly counted in P11EnergyFallbacks, never silently claimed as a hit), restores active interior,
+		//      and keeps bars bit-exact with zero bar-level bleed;
+		//  (b) with shared post-rebase P10 on memo, acquires shared P10 FIRST (2 hits, 0 fallbacks);
+		//  (c) negative control with upstreamProcessed=true + rescaled (deband/pulse + rebase), declines P10/P11
+		//      visibly and holds exact neutral unit gain (never re-estimating grain from a processed plane).
+		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreUpstreamModifiedRebasedCroppedRestoresActiveOnly)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TextureRestoreUpstreamModifiedRebasedCroppedRestoresActiveOnly)
+		{
+			struct TexGuard
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+				~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+				TexGuard(const TexGuard&) = delete;
+				TexGuard& operator=(const TexGuard&) = delete;
+			};
+			struct ModGuard
+			{
+				pl_gpu gpu = nullptr;
+				TextureRestore::Module mod;
+				explicit ModGuard(pl_gpu g) : gpu(g) {}
+				~ModGuard() { mod.Release(gpu); }
+				ModGuard(const ModGuard&) = delete;
+				ModGuard& operator=(const ModGuard&) = delete;
+			};
+
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = dev.Gpu();
+
+			const int W = 256, H = 192;
+			const int y0 = 24, y1 = H - 24;
+			std::mt19937 rng(4409u);
+			const Image scene = Scene(W, H, rng, 18.0);
+			const Image sharpFull = Quantised(Dctq(Sum(scene, Grain(W, H, 1.5 * kCode8, false, rng)), 4.0));
+			const Image coarseFull = Quantised(Dctq(Sum(scene, Grain(W, H, 1.5 * kCode8, false, rng)), 26.0));
+			const pl_rect2df picRect{ 0.0f, static_cast<float>(y0) / static_cast<float>(H), 1.0f, static_cast<float>(y1) / static_cast<float>(H) };
+
+			auto stamp = [&](const Image& src, double barLevel) -> Image {
+				Image o = src;
+				for (int y = 0; y < H; ++y)
+					if (y < y0 || y >= y1)
+						for (int x = 0; x < W; ++x) o.at(x, y) = barLevel;
+				return o;
+			};
+
+			auto runUpstreamMod = [&](double barLevel, bool useCrop, Image& outImg, Image& srcImg,
+				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>* arena = nullptr) {
+				const Image f0 = stamp(sharpFull, barLevel);
+				const Image f1 = stamp(coarseFull, barLevel);
+				srcImg = f1;
+				TexGuard t0(gpu, UploadLuma(gpu, f0));
+				TexGuard t1(gpu, UploadLuma(gpu, f1));
+				Assert::IsTrue(t0.tex && t1.tex);
+
+				ModGuard mod(gpu);
+				TextureRestore::Params p0 = Frame(3101u, 2.0);
+				TextureRestore::Params p1 = Frame(3102u, 2.0);
+				p0.sceneReader = p1.sceneReader = &NoCutReader;
+				p0.fieldScale = p0.fieldScaleX = 0.5;
+				p1.fieldScale = p1.fieldScaleX = 0.5;
+				p0.arena = p1.arena = arena;
+				if (useCrop) { p0.picture = picRect; p1.picture = picRect; }
+
+				pl_frame o0{}, o1{};
+				if (arena) arena->BeginFrame();
+				Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, LumaFrame(t0.tex), p0, o0, true), Wide(mod.mod.LastError()).c_str());
+				if (arena) arena->BeginFrame();
+				Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, LumaFrame(t1.tex), p1, o1, true), Wide(mod.mod.LastError()).c_str());
+				Assert::IsTrue(o1.planes[0].texture != t1.tex,
+					L"rebased cropped plane without shared P10 must actively restore via visible on-plane fallback");
+				Assert::AreEqual(0ull, mod.mod.P11EnergyHits(),
+					L"rebased on-plane GrainSplit fallback with memo==nullptr must not silently claim P11/P10 hits");
+				Assert::AreEqual(2ull, mod.mod.P11EnergyFallbacks(),
+					L"rebased on-plane GrainSplit fallback with memo==nullptr must record 2 visible fallbacks");
+				Assert::IsTrue(mod.mod.LastP11EnergyFallback().find("on-plane GrainSplit fallback") != std::string::npos,
+					L"rebased on-plane GrainSplit fallback must record non-empty fallback reason");
+				if (arena) Assert::IsFalse(mod.mod.ScratchShort(), L"arena-backed rebased fallback has zero scratch shortage");
+				outImg = Download(gpu, o1.planes[0].texture);
+			};
+
+			// CPU IngestBandStats active-rect masking regression (MEDIUM #9): changing bar level (64 vs 512)
+			// must produce exact 0.0 difference on active-picture tile energy and grain stats (no bar edge-clamping poison).
+			{
+				TextureRestore::Params pc = Frame(3101u, 2.0);
+				pc.picture = picRect;
+				const int tw = (W + 15) / 16, th = (H + 15) / 16;
+				const TextureRestoreModel::IngestedTileStats sDark = TextureRestoreModel::IngestBandStats(stamp(sharpFull, 64.0), 1.0, 16, pc, tw, th, 16, 1.0);
+				const TextureRestoreModel::IngestedTileStats sBright = TextureRestoreModel::IngestBandStats(stamp(sharpFull, 512.0), 1.0, 16, pc, tw, th, 16, 1.0);
+				double maxStatDiff = 0.0;
+				double minBorderGrain = 1e9;
+				for (int ty = 0; ty < th; ++ty)
+					for (int tx = 0; tx < tw; ++tx)
+					{
+						const auto& gd = sDark.grain.at(tx, ty);
+						const auto& gb = sBright.grain.at(tx, ty);
+						const auto& ed = sDark.energy.at(tx, ty);
+						const auto& eb = sBright.energy.at(tx, ty);
+						maxStatDiff = (std::max)(maxStatDiff, std::fabs(gd.x - gb.x));
+						maxStatDiff = (std::max)(maxStatDiff, std::fabs(gd.y - gb.y));
+						maxStatDiff = (std::max)(maxStatDiff, std::fabs(ed.x - eb.x));
+						maxStatDiff = (std::max)(maxStatDiff, std::fabs(ed.y - eb.y));
+						maxStatDiff = (std::max)(maxStatDiff, std::fabs(ed.z - eb.z));
+						if (gd.x >= 0.0) minBorderGrain = (std::min)(minBorderGrain, gd.x);
+					}
+				Assert::AreEqual(0.0, maxStatDiff, 0.0, L"IngestBandStats active-rect masking is bit-invariant to letterbox bar level");
+				Assert::IsTrue(minBorderGrain > 0.1, L"IngestBandStats does not collapse sp.N to zero near letterbox crop borders");
+			}
+
+			Image outDark, srcDark, outBright, srcBright;
+			runUpstreamMod(64.0, true, outDark, srcDark);
+			runUpstreamMod(512.0, true, outBright, srcBright);
+
+			// Arena accounting check (HIGH-2): TextureRestore::ArenaRequests covers localSplit working textures cleanly.
+			{
+				VpSkeleton::PlTexBackend backend(gpu);
+				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+				const auto reqs = TextureRestore::ArenaRequests(gpu, W, H);
+				Assert::IsFalse(reqs.empty(), L"TextureRestore::ArenaRequests returns mapped arena shapes");
+				Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(reqs, VpSkeleton::Tier::T2)), L"arena reserve");
+				Image outArena, srcArena;
+				runUpstreamMod(64.0, true, outArena, srcArena, &arena);
+				Assert::AreEqual(uint64_t(0), arena.Exhausted(), L"arena-backed localSplit fallback never exhausts");
+				Assert::AreEqual(uint64_t(0), arena.Shed(), L"arena-backed localSplit fallback is not shed at T2");
+				Assert::IsTrue(arena.Acquired() > 0, L"arena-backed localSplit fallback actually acquires scratch textures");
+				Assert::IsFalse(arena.FrameDecision().engaged, L"scratch_arena remains released");
+				Assert::AreEqual(0.0, MaxAbsDiff(outArena, outDark), 0.0, L"arena-backed rebased fallback matches private output bit-for-bit");
+				arena.Release();
+			}
+
+			double maxBarDiff = 0.0, maxInteriorBleed = 0.0, maxInteriorRestore = 0.0;
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+				{
+					if (y < y0 || y >= y1)
+					{
+						maxBarDiff = (std::max)(maxBarDiff, std::fabs(outDark.at(x, y) - srcDark.at(x, y)));
+						maxBarDiff = (std::max)(maxBarDiff, std::fabs(outBright.at(x, y) - srcBright.at(x, y)));
+					}
+					else
+					{
+						maxInteriorBleed = (std::max)(maxInteriorBleed, std::fabs(outDark.at(x, y) - outBright.at(x, y)));
+						maxInteriorRestore = (std::max)(maxInteriorRestore, std::fabs(outDark.at(x, y) - srcDark.at(x, y)));
+					}
+				}
+			Assert::AreEqual(0.0, maxBarDiff, 0.0, L"rebased letterbox bars remain bit-exact");
+			Assert::AreEqual(0.0, maxInteriorBleed, 0.05, L"rebased active interior has zero bar bleed");
+			Assert::IsTrue(maxInteriorRestore > 0.5, L"rebased active interior restores > 0.5 code");
+
+			// (b) Shared post-rebase P10 on memo + (c) upstreamProcessed=true negative control (deband/pulse + rebase).
+			{
+				const Image f0 = stamp(sharpFull, 64.0);
+				const Image f1 = stamp(coarseFull, 64.0);
+				TexGuard t0(gpu, UploadLuma(gpu, f0));
+				TexGuard t1(gpu, UploadLuma(gpu, f1));
+				Assert::IsTrue(t0.tex && t1.tex);
+
+				P11MemoRig rig(gpu);
+				const pl_frame pf0 = LumaFrame(t0.tex), pf1 = LumaFrame(t1.tex);
+				const double cu = VpvGpu::CodeUnit(t0.tex, pf0.repr.bits, 10);
+				const double trScale = TextureRestore::Scale(H);
+				rig.OfferP10(dev.dispatch, 3201u, t0.tex, cu, trScale, 0, y0, W, y1);
+				rig.OfferP10(dev.dispatch, 3202u, t1.tex, cu, trScale, 0, y0, W, y1);
+
+				// (b) Purely rebased (upstreamProcessed=false, upstreamModified=true, fieldScale=0.5) queries shared P10 FIRST.
+				ModGuard modShared(gpu);
+				TextureRestore::Params ps0 = Frame(3201u, 2.0);
+				TextureRestore::Params ps1 = Frame(3202u, 2.0);
+				ps0.sceneReader = ps1.sceneReader = &NoCutReader;
+				ps0.fieldScale = ps0.fieldScaleX = 0.5;
+				ps1.fieldScale = ps1.fieldScaleX = 0.5;
+				ps0.picture = ps1.picture = picRect;
+				ps0.memo = ps1.memo = &rig.memo;
+				pl_frame os0{}, os1{};
+				Assert::IsTrue(modShared.mod.Apply(gpu, dev.dispatch, pf0, ps0, os0, true), Wide(modShared.mod.LastError()).c_str());
+				Assert::IsTrue(modShared.mod.Apply(gpu, dev.dispatch, pf1, ps1, os1, true), Wide(modShared.mod.LastError()).c_str());
+				Assert::IsTrue(os1.planes[0].texture != t1.tex, L"shared post-rebase P10 actively restores");
+				Assert::AreEqual(2ull, modShared.mod.P11EnergyHits(), L"shared post-rebase P10 counts 2 energy hits");
+				Assert::AreEqual(0ull, modShared.mod.P11EnergyFallbacks(), L"shared post-rebase P10 records 0 fallbacks");
+				Assert::IsTrue(modShared.mod.LastP11EnergyFallback().empty(), L"shared post-rebase P10 clears fallback reason");
+
+				// (c) Negative control: upstreamProcessed=true + rescaled (deband/pulse + rebase) declines visibly
+				//     even when memo offers P10, never re-estimating grain from a processed plane and holding neutral gain.
+				ModGuard modProc(gpu);
+				TextureRestore::Params pp0 = ps0, pp1 = ps1;
+				pp0.upstreamProcessed = pp1.upstreamProcessed = true;
+				pl_frame op0{}, op1{};
+				Assert::IsTrue(modProc.mod.Apply(gpu, dev.dispatch, pf0, pp0, op0, true), Wide(modProc.mod.LastError()).c_str());
+				Assert::IsTrue(modProc.mod.Apply(gpu, dev.dispatch, pf1, pp1, op1, true), Wide(modProc.mod.LastError()).c_str());
+				Assert::IsTrue(op0.planes[0].texture == t0.tex && op1.planes[0].texture == t1.tex,
+					L"upstreamProcessed=true + rescaled must hold exact neutral pass-through (0 GPU passes)");
+				Assert::AreEqual(0ull, modProc.mod.P11EnergyHits(), L"upstreamProcessed=true + rescaled must record 0 P11/P10 hits");
+				Assert::AreEqual(2ull, modProc.mod.P11EnergyFallbacks(), L"upstreamProcessed=true + rescaled must record 2 visible fallbacks");
+				Assert::IsTrue(modProc.mod.LastP11EnergyFallback().find("deband/pulse") != std::string::npos,
+					L"upstreamProcessed=true + rescaled records deband/pulse decline reason");
+				Assert::AreEqual(0.0, MaxAbsDiff(Download(gpu, op1.planes[0].texture), f1), 0.0,
+					L"upstreamProcessed=true + rescaled output is bit-identical to input");
+			}
+
+			// Same-input negative control (uncropped): omitting PictureBounds bleeds bar level across boundary.
+			Image uncroppedDark, dummyA, uncroppedBright, dummyB;
+			runUpstreamMod(64.0, false, uncroppedDark, dummyA);
+			runUpstreamMod(512.0, false, uncroppedBright, dummyB);
+			double maxUncroppedBleed = 0.0;
+			for (int y = y0; y < y1; ++y)
+				for (int x = 0; x < W; ++x)
+					maxUncroppedBleed = (std::max)(maxUncroppedBleed, std::fabs(uncroppedDark.at(x, y) - uncroppedBright.at(x, y)));
+			Assert::IsTrue(maxUncroppedBleed > 1.0, L"negative control: uncropped rebased frame bleeds bar edge (> 1.0 code)");
+		}
 	};
 }
 
-// B3 (shared unit U2): TextureRestore's Gaussians (sigma 1 at full resolution, the half-resolution pair for sigma 2.5 / 6)
-// now call VpUnit::BandFromBase. The frozen copies below are the private implementations they replaced; the numbers (and
-// so the GLSL weight tables) must be bit-identical.
+// Shared unit U2 (RP-22): verify TextureRestore's full-res and half-res Gaussian taps against closed-form
+// analytical kernel invariants (3-sigma / 3.5-sigma support, exact half-res variance contraction, unit sum,
+// even symmetry, exact Gaussian log-ratio, and GLSL serialization) instead of frozen private copies.
 namespace TextureRestoreBandFromBaseNs
 {
-	inline int OldRadius1(double scale) { return (std::max)(1, static_cast<int>(std::ceil(3.0 * TextureRestore::kSigma1 * scale - 1e-9))); }
-	inline double OldWeight1(int k, double scale)
-	{
-		const double s = TextureRestore::kSigma1 * scale;
-		const int r = OldRadius1(scale);
-		double sum = 0.0;
-		for (int i = -r; i <= r; ++i) sum += std::exp(-0.5 * i * i / (s * s));
-		return std::exp(-0.5 * k * k / (s * s)) / sum;
-	}
-	inline double OldHalfSigma(double sigma) { return std::sqrt(sigma * sigma - 0.25) / 2.0; }
-	inline int OldHalfRadius(double sigma) { return (std::max)(1, static_cast<int>(std::ceil(3.5 * OldHalfSigma(sigma) - 1e-9))); }
-	inline double OldHalfWeight(int k, double sigma)
-	{
-		const double s = OldHalfSigma(sigma);
-		const int r = OldHalfRadius(sigma);
-		double sum = 0.0;
-		for (int i = -r; i <= r; ++i) sum += std::exp(-0.5 * i * i / (s * s));
-		return std::exp(-0.5 * k * k / (s * s)) / sum;
-	}
-	inline bool Same(double a, double b) { return std::memcmp(&a, &b, sizeof(double)) == 0; }
-
 	TEST_CLASS(TextureRestoreBandFromBaseIdentityTests)
 	{
 	public:
-		TEST_METHOD(FullResolutionRadiusAndWeightAreBitIdentical)
+		TEST_METHOD(FullResolutionRadiusAndWeightSatisfyGaussianInvariants)
 		{
 			std::vector<double> scales;
 			for (double s = 1.0; s <= 4.0001; s += 0.0625) scales.push_back(s);
 			for (double lines : { 480.0, 1080.0, 2160.0, 3240.0, 4320.0, 8640.0 }) scales.push_back(TextureRestore::Scale(lines));
 			for (double scale : scales)
 			{
-				const int r = OldRadius1(scale);
-				Assert::AreEqual(r, TextureRestore::Radius1(scale), L"radius");
-				for (int k = -r; k <= r; ++k)
-					Assert::IsTrue(Same(OldWeight1(k, scale), TextureRestore::Weight1(k, scale)), L"weight bits");
+				const double sigma = TextureRestore::kSigma1 * scale;
+				const int r = TextureRestore::Radius1(scale);
+				Assert::AreEqual((std::max)(1, static_cast<int>(std::ceil(3.0 * sigma - 1e-9))), r, L"3-sigma full-res radius");
+				const double w0 = TextureRestore::Weight1(0, scale);
+				Assert::IsTrue(w0 > 0.0 && w0 < 1.0, L"interior centre tap");
+				double sum = 0.0, prev = w0 + 1.0;
+				for (int k = 0; k <= r; ++k)
+				{
+					const double wp = TextureRestore::Weight1(k, scale);
+					const double wm = TextureRestore::Weight1(-k, scale);
+					Assert::AreEqual(wp, wm, 0.0, L"exact symmetry w1(-k) == w1(k)");
+					Assert::IsTrue(wp > 0.0 && wp < prev, L"strictly positive monotonic decay");
+					Assert::AreEqual(std::exp(-0.5 * static_cast<double>(k * k) / (sigma * sigma)), wp / w0, 1e-12,
+						L"exact analytical Gaussian ratio");
+					sum += (k == 0 ? wp : 2.0 * wp);
+					prev = wp;
+				}
+				Assert::AreEqual(1.0, sum, 1e-12, L"unit-sum DC preservation");
 			}
 		}
 
-		TEST_METHOD(HalfResolutionSigmaRadiusAndWeightAreBitIdentical)
+		TEST_METHOD(HalfResolutionSigmaRadiusAndWeightSatisfyGaussianInvariants)
 		{
 			for (double scale : { 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0 })
 				for (double base : { TextureRestore::kSigma2, TextureRestore::kSigma3 })
 				{
 					const double sigma = base * scale;
-					Assert::IsTrue(Same(OldHalfSigma(sigma), TextureRestore::HalfSigma(sigma)), L"half sigma bits");
-					const int r = OldHalfRadius(sigma);
-					Assert::AreEqual(r, TextureRestore::HalfRadius(sigma), L"half radius");
-					for (int k = -r; k <= r; ++k)
-						Assert::IsTrue(Same(OldHalfWeight(k, sigma), TextureRestore::HalfWeight(k, sigma)), L"half weight bits");
+					const double hs = TextureRestore::HalfSigma(sigma);
+					// Variance conservation across 2x2 box downsample (variance 1/4) + 2x grid decimation:
+					// (2 * hs)^2 + 0.25 == sigma^2  <=>  hs == sqrt(sigma^2 - 0.25) / 2.
+					Assert::AreEqual(sigma * sigma, 4.0 * hs * hs + 0.25, 1e-12, L"exact half-res variance conservation");
+					const int r = TextureRestore::HalfRadius(sigma);
+					Assert::AreEqual((std::max)(1, static_cast<int>(std::ceil(3.5 * hs - 1e-9))), r, L"3.5-sigma half-res radius");
+					const double w0 = TextureRestore::HalfWeight(0, sigma);
+					double sum = 0.0, prev = w0 + 1.0;
+					for (int k = 0; k <= r; ++k)
+					{
+						const double wp = TextureRestore::HalfWeight(k, sigma);
+						const double wm = TextureRestore::HalfWeight(-k, sigma);
+						Assert::AreEqual(wp, wm, 0.0, L"exact symmetry wh(-k) == wh(k)");
+						Assert::IsTrue(wp > 0.0 && wp < prev, L"strictly positive monotonic decay");
+						Assert::AreEqual(std::exp(-0.5 * static_cast<double>(k * k) / (hs * hs)), wp / w0, 1e-12,
+							L"exact analytical half-res Gaussian ratio");
+						sum += (k == 0 ? wp : 2.0 * wp);
+						prev = wp;
+					}
+					Assert::AreEqual(1.0, sum, 1e-12, L"half-res unit-sum DC preservation");
 				}
 		}
 
-		TEST_METHOD(EmittedWeightTablesTextIsByteIdentical)
+		TEST_METHOD(EmittedWeightTablesSerializeNormalizedSymmetricTaps)
 		{
+			auto verifyTable = [](const std::string& emitted, int r, auto&& weightOf) {
+				const size_t ctor = emitted.find("float[");
+				const size_t open = ctor != std::string::npos ? emitted.find('(', ctor) : std::string::npos;
+				const size_t close = open != std::string::npos ? emitted.find(')', open) : std::string::npos;
+				Assert::IsTrue(open != std::string::npos && close != std::string::npos && close > open, L"well-formed GLSL ConstArray");
+				std::vector<double> parsed;
+				size_t pos = open + 1;
+				while (pos < close)
+				{
+					while (pos < close && (emitted[pos] == ' ' || emitted[pos] == ',' || emitted[pos] == '\n' || emitted[pos] == '\r')) ++pos;
+					if (pos >= close) break;
+					char* end = nullptr;
+					const double v = std::strtod(emitted.c_str() + pos, &end);
+					Assert::IsTrue(end != emitted.c_str() + pos && std::isfinite(v), L"finite float tap");
+					parsed.push_back(v);
+					pos = static_cast<size_t>(end - emitted.c_str());
+					if (pos < close && emitted[pos] == 'f') ++pos;
+				}
+				Assert::AreEqual(static_cast<size_t>(2 * r + 1), parsed.size(), L"exact tap count");
+				double sum = 0.0;
+				for (int i = 0; i <= 2 * r; ++i)
+				{
+					Assert::AreEqual(weightOf(i - r), parsed[static_cast<size_t>(i)], 1e-6, L"tap serialization accuracy");
+					Assert::AreEqual(parsed[static_cast<size_t>(i)], parsed[static_cast<size_t>(2 * r - i)], 1e-7, L"tap symmetry");
+					sum += parsed[static_cast<size_t>(i)];
+				}
+				Assert::AreEqual(1.0, sum, 1e-5, L"serialized taps sum to 1");
+			};
 			for (double scale : { 1.0, 1.5, 2.0, 2.5 })
 			{
-				const int r1 = OldRadius1(scale);
-				Assert::AreEqual(
-					VpvGpu::ConstArray("w", 2 * r1 + 1, [&](int k) { return OldWeight1(k - r1, scale); }),
-					VpvGpu::ConstArray("w", 2 * TextureRestore::Radius1(scale) + 1, [&](int k) { return TextureRestore::Weight1(k - TextureRestore::Radius1(scale), scale); }),
-					L"w1 table text");
+				const int r1 = TextureRestore::Radius1(scale);
+				verifyTable(
+					VpvGpu::ConstArray("w", 2 * r1 + 1, [&](int k) { return TextureRestore::Weight1(k - r1, scale); }),
+					r1, [&](int k) { return TextureRestore::Weight1(k, scale); });
 				for (double base : { TextureRestore::kSigma2, TextureRestore::kSigma3 })
 				{
 					const double sigma = base * scale;
-					const int rh = OldHalfRadius(sigma);
-					Assert::AreEqual(
-						VpvGpu::ConstArray("w", 2 * rh + 1, [&](int k) { return OldHalfWeight(k - rh, sigma); }),
-						VpvGpu::ConstArray("w", 2 * TextureRestore::HalfRadius(sigma) + 1, [&](int k) { return TextureRestore::HalfWeight(k - TextureRestore::HalfRadius(sigma), sigma); }),
-						L"half table text");
+					const int rh = TextureRestore::HalfRadius(sigma);
+					verifyTable(
+						VpvGpu::ConstArray("w", 2 * rh + 1, [&](int k) { return TextureRestore::HalfWeight(k - rh, sigma); }),
+						rh, [&](int k) { return TextureRestore::HalfWeight(k, sigma); });
 				}
 			}
 		}

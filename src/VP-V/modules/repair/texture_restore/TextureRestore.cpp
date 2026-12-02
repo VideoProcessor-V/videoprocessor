@@ -6,6 +6,9 @@
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/repair/grain_split/BandMemo.h>
+#include <VP-V/modules/repair/grain_split/GrainNode.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 
 #include <libplacebo/dispatch.h>
 
@@ -187,6 +190,17 @@ if (t.x < ts.x && t.y < ts.y) {
             float area = float(max(0, ox) * max(0, oy));
             if (!(area > 0.0)) continue;
             ivec2 q = clamp(ivec2(bx, by), ivec2(0), p11_grid - ivec2(1));
+#ifdef FROM_P10_BLOCKS
+            // B7 M-2 / RP-04: post-rebase / active-picture P10 blocks = (N, e3, e1, e2) in plane codes^2.
+            vec4 blk = texelFetch(p10_blocks, q, 0);
+            uvec4 ub = floatBitsToUint(blk) & uvec4(0x7f800000u);
+            bool badBlk = any(equal(ub, uvec4(0x7f800000u))) || blk.x < 0.0;
+            if (!badBlk) {
+                e_acc += area * max(vec3(blk.z, blk.w, blk.y), vec3(0.0));
+                n_acc += area * blk.x;
+                a_acc += area;
+            }
+#else
             vec4 s2 = texelFetch(p11_s2, q, 0);
 #ifdef HAVE_P11_S4
             float nb = texelFetch(p11_s4, q, 0).w;
@@ -198,6 +212,7 @@ if (t.x < ts.x && t.y < ts.y) {
 #else
             e_acc += area * max(s2.xyz, vec3(0.0));
             a_acc += area;
+#endif
 #endif
         }
     }
@@ -306,6 +321,65 @@ if (t.x < ts.x && t.y < ts.y) {
                 }
             }
         if (wSum > 0.0) { sE /= wSum; sN /= wSum; }
+        // Adapt Parseval white-noise band shares to spatially correlated (soft/optical) grain using
+        // the quietest valid tile in the 5x5 neighbourhood (GRAIN_NB = kGrainNeighbourhood).
+        // Optical blur shifts grain energy strictly from D1 toward D2, so clamping against white
+        // shares leaves white/zero grain untouched while preventing soft-grain T1 wipeout and
+        // false low-band change restarts.
+        float qBest = -1.0;
+        float qE1 = 0.0;
+        float qE2 = 0.0;
+        for (int dy = -GRAIN_NB; dy <= GRAIN_NB; dy++)
+            for (int dx = -GRAIN_NB; dx <= GRAIN_NB; dx++) {
+                ivec2 q = clamp(t + ivec2(dx, dy), ivec2(0), tm);
+                vec2 qg = texelFetch(grain, q, 0).xy;
+                if (qg.x >= 0.0) {
+                    vec2 qe = texelFetch(stats_cur, q, 0).xy;
+                    float qs = qe.x + qe.y;
+                    if (qBest < 0.0 || qs < qBest) {
+                        qBest = qs;
+                        qE1 = qe.x;
+                        qE2 = qe.y;
+                    }
+                }
+            }
+        float g2_local = gt.y;
+        if (qBest > 0.0) {
+            float f1 = qE1 / qBest;
+            float f2 = qE2 / qBest;
+            // Continuous discrete Parseval + D2 order-statistic soft-grain adaptation:
+            // - White grain sits at (n1Share, n2Share) with WHITE_W2 = n2Share / WHITE_SUM and cross-band
+            //   correlation RHO_W. As optical blur shifts grain from D1 into D2 (tSoft in [0, 1]), D1 and D2
+            //   approach proportional Laplacians so rhoEff rises linearly from RHO_W to 1, and the quiet-4
+            //   sub-block calibration shifts from kGrainCal1 (2.2) toward kGrainCal2 (3.8).
+            // - By Parseval, E[D1^2] + E[D2^2] = E[(D1+D2)^2] / denomEff = (N * calD) / denomEff, which
+            //   recovers exact white shares at f2 == WHITE_W2 with zero step discontinuity.
+            // - BOTH sN.x and sN.y are gated smoothly on grain dominance
+            //   (qBest * denomEff) / (N * calD + sig_floor) over [EXCESS, EXCESS + SIG_LO] (existing contract
+            //   constants), so white grain over mid-band texture (ratio >> EXCESS + SIG_LO) leaves BOTH sN.x
+            //   and sN.y untouched at their exact white Parseval shares. Inside the grain-dominated regime,
+            //   sn2Target also honors the quietest 5x5 tile's measured mid-band floor qE2 so coarse DCT
+            //   dead-zoning of GrainSplit's 4x4 sub-block N cannot under-report defocused soft grain (at
+            //   pure white f2 == WHITE_W2, qE2 == sN.y, preserving exact C0 continuity).
+            // - g2_local only sets the low-band change tolerance (never sN/T2/w), so it keeps the continuous
+            //   Parseval partition (gtN * calD / denomEff) * f2 without false tile restarts on structured contrast drops.
+            float tSoft = max(0.0, (f2 - WHITE_W2) / max(1.0 - WHITE_W2, 1e-6));
+            float calD = 1.0 + tSoft * (CAL2_RATIO - 1.0);
+            float rhoEff = RHO_W + tSoft * (1.0 - RHO_W);
+            float denomEff = 1.0 + 2.0 * rhoEff * sqrt(max(0.0, f1 * f2));
+            float gtN = (gt.x + gt.y) / WHITE_SUM;
+            if (gtN > 0.0)
+                g2_local = max(gt.y, (gtN * calD / denomEff) * f2);
+            float sNSum = sN.x + sN.y;
+            if (sNSum > 0.0) {
+                float sNTotal = sNSum / WHITE_SUM;
+                float gDom = 1.0 - smoothstep(EXCESS, EXCESS + SIG_LO, (qBest * denomEff) / max(sNTotal * calD + sig_floor, 1e-30));
+                float sn1Target = min(sN.x, (sNTotal * calD / denomEff) * f1);
+                float sn2Target = max(sN.y, max((sNTotal * calD / denomEff) * f2, qE2));
+                sN.x = mix(sN.x, sn1Target, gDom);
+                sN.y = mix(sN.y, sn2Target, gDom);
+            }
+        }
         float T1 = max(0.0, sE.x - EXCESS * sN.x);
         float T2 = max(0.0, sE.y - EXCESS * sN.y);
         float F = T2 / (T2 + sE.z + ft);
@@ -322,7 +396,16 @@ if (t.x < ts.x && t.y < ts.y) {
 #endif
             old *= dec;
             old.xyz *= fade_keep2;   // U7 v3 partial reset: the energies only (w = F is a focus ratio, contrast-free); 1 off a fade
-            if (gt.z > allow2 + LOWN * gt.y) restart = true;
+            // Exact AC low-band change energy ((1 - k) / k)^2 * sE.z expected under confirmed partial contrast scaling k = sqrt(fade_keep2) (0 off a fade).
+            float fade_k = sqrt(clamp(fade_keep2, 1e-6, 1.0));
+            float fade_ratio = (1.0 - fade_k) / fade_k;
+            float fade_chg_allow = fade_ratio * fade_ratio * sE.z;
+            // Low-band difference L2_cur - L2_prev carries grain variance from BOTH frames; transfer carried
+            // previous-frame fine grain old.x into the mid band via the adapted physical band ratio sN.y / sN.x
+            // (which equals n2Share / n1Share on white/structured tiles and f2 / f1 on soft-grain tiles).
+            float band_ratio = (sN.x > 1e-6 * fg) ? (sN.y / sN.x) : WHITE_R21;
+            float g2_chg = max(g2_local, old.x * band_ratio);
+            if (gt.z > allow2 + LOWN * g2_chg + fade_chg_allow) restart = true;
             if (F < PULL_LO * old.w) restart = true;
             if (T2 + ft < MID_LO * (old.z + ft)) restart = true;
         }
@@ -431,7 +514,7 @@ if (p.x < sz.x && p.y < sz.y) {
 				return "#define PIC_LO(hi) ivec2(0)\n#define PIC_HI(hi) (hi)\n"
 					"#define PIC_HLO(hi) ivec2(0)\n#define PIC_HHI(hi) (hi)\n#define PIC_IN(p) true\n";
 			const int hx0 = b[0] / 2, hy0 = b[1] / 2, hx1 = b[2] / 2, hy1 = b[3] / 2;
-			return "#define PIC_LO(hi) ivec2(" + std::to_string(b[0]) + "," + std::to_string(b[1]) + ")\n"
+			return "#define PICT 1\n#define PIC_LO(hi) ivec2(" + std::to_string(b[0]) + "," + std::to_string(b[1]) + ")\n"
 				"#define PIC_HI(hi) ivec2(" + std::to_string(b[2]) + "," + std::to_string(b[3]) + ")\n"
 				"#define PIC_HLO(hi) ivec2(" + std::to_string(hx0) + "," + std::to_string(hy0) + ")\n"
 				"#define PIC_HHI(hi) ivec2(" + std::to_string(hx1) + "," + std::to_string(hy1) + ")\n"
@@ -549,31 +632,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			return fmt && pl_tex_recreate(gpu, &tex, &tp);
 		}
 
-		// Parseval energy-share derivation for white noise across D1 = Y - G(s1)Y and D2 = G(s1)Y - G(s2)Y
-		// relative to D = D1 + D2 = Y - G(s2)Y (Rule 1: derived from U2 BandWeight and analytical 2D Gaussian norms).
-		void BandWhiteShares(double scale, float& n1Share, float& n2Share)
-		{
-			const double s1 = VpUnit::BandFromBase::kSigmaFine * scale;
-			const double s2 = VpUnit::BandFromBase::kSigmaBase * scale;
-			const int r1 = VpUnit::BandFromBase::BandRadius(s1);
-			const double w10 = VpUnit::BandFromBase::BandWeight(0, s1);
-			double sum1Sq = 0.0;
-			for (int k = -r1; k <= r1; ++k)
-			{
-				const double wk = VpUnit::BandFromBase::BandWeight(k, s1);
-				sum1Sq += wk * wk;
-			}
-			const double kTwoPi = 2.0 * std::acos(-1.0);
-			const double s11 = sum1Sq * sum1Sq;
-			const double g20 = 1.0 / (kTwoPi * s2 * s2);
-			const double s22 = 1.0 / (2.0 * kTwoPi * s2 * s2);
-			const double s12 = 1.0 / (kTwoPi * (s1 * s1 + s2 * s2));
-			const double a1 = (std::max)(1e-6, 1.0 - 2.0 * w10 * w10 + s11);
-			const double a2 = (std::max)(1e-6, s11 - 2.0 * s12 + s22);
-			const double a12 = (std::max)(1e-6, 1.0 - 2.0 * g20 + s22);
-			n1Share = static_cast<float>(a1 / a12);
-			n2Share = static_cast<float>(a2 / a12);
-		}
+		// Exact discrete Parseval impulse-response band shares live in TextureRestore::BandWhiteShares below.
 
 		bool TryAcquireP11Bands(const Params& params, int w, int h, bool upstreamModified, VpSkeleton::AcquireResult& pin,
 			VpLaneProducts::P11BandTextures& texOut, int& p11BlockOut, std::string& why)
@@ -633,9 +692,131 @@ if (p.x < sz.x && p.y < sz.y) {
 			p11BlockOut = p11B;
 			return true;
 		}
+
+		// B7 M-2 / RP-04 (REPAIR #33): when P11 cannot serve a cropped or rebased plane, acquire post-rebase /
+		// active-picture P10 (kP10GrainSplit) whose blocks texture already carries (N, e3, e1, e2) with zero duplicate band pass.
+		// Refuses any upstreamProcessed (deband/pulse) plane and any non-rebased upstreamModified plane.
+		bool TryAcquireP10Blocks(const Params& params, int w, int h, double scale, double cu, bool upstreamModified, bool rescaled,
+			VpSkeleton::AcquireResult& pin, const GrainSplit::Gpu::Frame*& p10Out)
+		{
+			p10Out = nullptr;
+			if (params.upstreamProcessed || (upstreamModified && !rescaled) || params.memo == nullptr || params.sequence == 0u)
+				return false;
+			auto tryScale = [&](double candScale) -> bool {
+				const int candB = GrainSplit::Gpu::BlockFor(candScale);
+				const VpSkeleton::VariantKey key = GrainSplit::Gpu::VariantFor(w, h, candScale, params.colorDepth);
+				VpSkeleton::AcquireResult res = params.memo->Acquire(
+					VpSkeleton::kP10GrainSplit, params.sequence, VpSkeleton::AcquireForm::Gpu, key);
+				if (!res.Ok() || res.gpu.resource == nullptr)
+					return false;
+				const GrainSplit::Gpu::Frame* f = GrainSplit::Gpu::FrameOf(res);
+				if (GrainSplit::Gpu::CheckFit(f, w, h, candB, candScale, cu, 0, params.sequence) != GrainSplit::Gpu::FitResult::Fits)
+					return false;
+				if (f->blocks == nullptr || f->blocks->params.w != f->bw || f->blocks->params.h != f->bh)
+					return false;
+				pin = std::move(res);
+				p10Out = f;
+				return true;
+			};
+			const double laneScale = static_cast<double>(RegionEvidence::BlockSizeFor(h)) / 16.0;
+			if (params.memo->LaneBound() && tryScale(laneScale))
+				return true;
+			if (tryScale(scale))
+				return true;
+			if (!params.memo->LaneBound() && laneScale != scale && tryScale(laneScale))
+				return true;
+			return false;
+		}
 	}
 
-	std::vector<VpSkeleton::ArenaRequest> ArenaRequests(pl_gpu gpu, int planeW, int planeH, int foreignW, int foreignH)
+	void BandWhiteShares(double scale, float& n1Share, float& n2Share, float& rhoW)
+	{
+		// Exact discrete 1D-separable Parseval impulse-response transfer of G1 (BandWeight) and
+		// Low2 (2x2 box -> HalfBlur(sigma2) -> bilinear upsample), averaged over even/odd input phases.
+		const double s1 = VpUnit::BandFromBase::kSigmaFine * scale;
+		const double s2 = VpUnit::BandFromBase::kSigmaBase * scale;
+		const int r1 = VpUnit::BandFromBase::BandRadius(s1);
+		const int r2 = HalfRadius(s2);
+		std::vector<double> w1(static_cast<size_t>(2 * r1 + 1));
+		for (int k = -r1; k <= r1; ++k) w1[static_cast<size_t>(k + r1)] = VpUnit::BandFromBase::BandWeight(k, s1);
+		std::vector<double> w2(static_cast<size_t>(2 * r2 + 1));
+		for (int k = -r2; k <= r2; ++k) w2[static_cast<size_t>(k + r2)] = HalfWeight(k, s2);
+
+		const int halfSpan = (std::max)(r1, 2 * r2 + 4) + 4;
+		const int M = 4 * ((halfSpan + 1) / 2 * 2);
+		const int c = M / 2;
+		const int hn = M / 2;
+
+		double s11Mean = 0.0, s22Mean = 0.0, s12Mean = 0.0, h10Mean = 0.0, h20Mean = 0.0;
+		std::vector<double> imp(static_cast<size_t>(M), 0.0);
+		std::vector<double> g1(static_cast<size_t>(M), 0.0);
+		std::vector<double> hBox(static_cast<size_t>(hn), 0.0);
+		std::vector<double> hBlur(static_cast<size_t>(hn), 0.0);
+		std::vector<double> g2(static_cast<size_t>(M), 0.0);
+
+		for (int phase = 0; phase < 2; ++phase)
+		{
+			std::fill(imp.begin(), imp.end(), 0.0);
+			imp[static_cast<size_t>(c + phase)] = 1.0;
+			for (int i = 0; i < M; ++i)
+			{
+				double acc = 0.0;
+				for (int k = -r1; k <= r1; ++k)
+				{
+					const int idx = (std::max)(0, (std::min)(M - 1, i + k));
+					acc += w1[static_cast<size_t>(k + r1)] * imp[static_cast<size_t>(idx)];
+				}
+				g1[static_cast<size_t>(i)] = acc;
+			}
+			for (int hi = 0; hi < hn; ++hi)
+				hBox[static_cast<size_t>(hi)] = 0.5 * (imp[static_cast<size_t>(2 * hi)] + imp[static_cast<size_t>(2 * hi + 1)]);
+			for (int hi = 0; hi < hn; ++hi)
+			{
+				double acc = 0.0;
+				for (int k = -r2; k <= r2; ++k)
+				{
+					const int idx = (std::max)(0, (std::min)(hn - 1, hi + k));
+					acc += w2[static_cast<size_t>(k + r2)] * hBox[static_cast<size_t>(idx)];
+				}
+				hBlur[static_cast<size_t>(hi)] = acc;
+			}
+			for (int i = 0; i < M; ++i)
+			{
+				const double hx = (static_cast<double>(i) + 0.5) * 0.5 - 0.5;
+				const int i0 = static_cast<int>(std::floor(hx));
+				const double fx = hx - static_cast<double>(i0);
+				const int a = (std::max)(0, (std::min)(hn - 1, i0));
+				const int b = (std::max)(0, (std::min)(hn - 1, i0 + 1));
+				g2[static_cast<size_t>(i)] = hBlur[static_cast<size_t>(a)] * (1.0 - fx) + hBlur[static_cast<size_t>(b)] * fx;
+			}
+			double p11 = 0.0, p22 = 0.0, p12 = 0.0;
+			for (int i = 0; i < M; ++i)
+			{
+				p11 += g1[static_cast<size_t>(i)] * g1[static_cast<size_t>(i)];
+				p22 += g2[static_cast<size_t>(i)] * g2[static_cast<size_t>(i)];
+				p12 += g1[static_cast<size_t>(i)] * g2[static_cast<size_t>(i)];
+			}
+			s11Mean += 0.5 * p11;
+			s22Mean += 0.5 * p22;
+			s12Mean += 0.5 * p12;
+			h10Mean += 0.5 * g1[static_cast<size_t>(c + phase)];
+			h20Mean += 0.5 * g2[static_cast<size_t>(c + phase)];
+		}
+		const double s11 = s11Mean * s11Mean;
+		const double s22 = s22Mean * s22Mean;
+		const double s12 = s12Mean * s12Mean;
+		const double g10 = h10Mean * h10Mean;
+		const double g20 = h20Mean * h20Mean;
+		const double a1 = (std::max)(1e-6, 1.0 - 2.0 * g10 + s11);
+		const double a2 = (std::max)(1e-6, s11 - 2.0 * s12 + s22);
+		const double a12 = (std::max)(1e-6, 1.0 - 2.0 * g20 + s22);
+		const double cov12 = (std::max)(0.0, 0.5 * (a12 - a1 - a2));
+		n1Share = static_cast<float>(a1 / a12);
+		n2Share = static_cast<float>(a2 / a12);
+		rhoW = static_cast<float>(Clamp(cov12 / std::sqrt(a1 * a2), 0.0, 1.0));
+	}
+
+	std::vector<VpSkeleton::ArenaRequest> ArenaRequests(pl_gpu gpu, int planeW, int planeH, int foreignW, int foreignH, bool localSplitFallback)
 	{
 		std::vector<VpSkeleton::ArenaRequest> r;
 		VpSkeleton::TexFormat t1{}, t2{};
@@ -653,6 +834,16 @@ if (p.x < sz.x && p.y < sz.y) {
 		};
 		add(kArenaScopeApply, "texture_restore", planeW, planeH, t1, 1);
 		add(kArenaScopeApply, "texture_restore", planeW, planeH, t2, 1);
+		if (localSplitFallback)
+		{
+			const int gsB = GrainSplit::Gpu::BlockFor(Scale(planeH));
+			std::vector<VpSkeleton::ArenaRequest> gs = GrainSplit::Gpu::Splitter::ArenaRequests(gpu, planeW, planeH, gsB, GrainSplit::Storage::Full);
+			for (VpSkeleton::ArenaRequest& q : gs)
+			{
+				q.tier = VpSkeleton::Tier::T1;
+				r.push_back(q);
+			}
+		}
 		if (foreignW > 0 && foreignH > 0)
 		{
 			add(kArenaScopeForeign, "texture_restore_foreign", foreignW, foreignH, t1, 1);
@@ -667,6 +858,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		pl_tex lowRepeat = nullptr;                                    // a repeat's own low bands (F7)
 		pl_tex fOut = nullptr, fHalf = nullptr, fTmp = nullptr, fLow = nullptr;   // ApplyForeign's
 		pl_tex statsA = nullptr, grain = nullptr, ref[2] = {}, gains = nullptr;
+		GrainSplit::Gpu::Splitter localSplit;   // B7 M-2 / RP-04: visible fallback on purely rebased planes without shared P10
 		int cur = 0;                // low / ref of the last frame that advanced
 		bool have = false, forget = false;
 		uint64_t sequence = 0;
@@ -699,6 +891,7 @@ if (p.x < sz.x && p.y < sz.y) {
 	{
 		if (impl && gpu)
 		{
+			impl->localSplit.Release(gpu);
 			for (pl_tex* t : { &impl->out, &impl->half, &impl->tmp, &impl->low[0], &impl->low[1], &impl->statsA,
 				&impl->grain, &impl->ref[0], &impl->ref[1], &impl->gains,
 				&impl->lowRepeat, &impl->fOut, &impl->fHalf, &impl->fTmp, &impl->fLow })
@@ -872,16 +1065,70 @@ if (p.x < sz.x && p.y < sz.y) {
 		const bool sameSize = m.have && w == m.w && h == m.h && T == m.tile;
 		const bool repeat = sameSize && !m.forget && params.sequence != 0 && params.sequence == m.sequence;
 		const bool restartAll = !repeat && (!m.have || !sameSize || m.forget || params.sequence == 0 || params.sequence != m.sequence + 1);
-		// W6-CARBON BLOCKER-01: acquire shared P11 (with re_s4) BEFORE allocating any textures or dispatching any GPU passes.
-		// When shared P11 is unavailable/declined, gate off cleanly (0 GPU passes, preserve m.have/ref state across transient misses).
+		// One code of the signal in the plane texture's normalised units (shared VpvGpu::CodeUnit).
+		const double cu = VpvGpu::CodeUnit(luma, source.repr.bits, params.colorDepth);
+		// W6-CARBON BLOCKER-01 + B7 M-2 (REPAIR #33): acquire shared P11 (with re_s4) or, on cropped/rebased planes
+		// where P11 does not span the plane, post-rebase/active-picture P10 (kP10GrainSplit blocks) BEFORE allocating
+		// any textures or dispatching any GPU passes. When an upstream entrance stage (deband/pulse) processed the
+		// plane, always decline visibly and hold neutral gain (never re-estimate grain from a processed plane).
+		if (params.upstreamProcessed)
+		{
+			++p11EnergyFallbacks;
+			lastP11EnergyFallback = "input plane processed by upstream entrance stage (deband/pulse)";
+			result = source;
+			return true;
+		}
 		VpSkeleton::AcquireResult memoP11;
 		VpLaneProducts::P11BandTextures p11Tex;
+		const GrainSplit::Gpu::Frame* p10Frame = nullptr;
 		int p11Block = 0;
 		std::string p11Why;
+		bool usedLocalSplit = false;
 		if (!repeat)
 		{
+			const bool rescaled = (params.fieldScale != 1.0 || (params.fieldScaleX > 0.0 && params.fieldScaleX != 1.0));
 			const bool useP11 = TryAcquireP11Bands(params, w, h, upstreamModified, memoP11, p11Tex, p11Block, p11Why);
+			bool useP10 = false;
 			if (!useP11 || p11Tex.s4 == nullptr)
+			{
+				memoP11 = VpSkeleton::AcquireResult();
+				useP10 = TryAcquireP10Blocks(params, w, h, scale, cu, upstreamModified, rescaled, memoP11, p10Frame);
+			}
+			if ((!useP11 || p11Tex.s4 == nullptr) && !useP10 && !params.upstreamProcessed && upstreamModified && rescaled)
+			{
+				// B7 M-2 / RP-04: purely rebased plane (deband/pulse did not run) when shared post-rebase P10 was
+				// unavailable on memo. Run on-plane GrainSplit honoring PictureBounds and params.arena as an honest
+				// visible fallback (counted in p11EnergyFallbacks below; never a silent hit).
+				GrainSplit::Params gsLaw = GrainSplit::DefaultParams();
+				gsLaw.sourceBits = params.colorDepth;
+				GrainSplit::Gpu::Options gsOpts;
+				gsOpts.seq = params.sequence;
+				gsOpts.arena = params.arena;
+				int picBounds[4] = {};
+				if (PictureBounds(params.picture, w, h, picBounds))
+				{
+					gsOpts.activeX0 = picBounds[0];
+					gsOpts.activeY0 = picBounds[1];
+					gsOpts.activeX1 = picBounds[2] + 1;
+					gsOpts.activeY1 = picBounds[3] + 1;
+				}
+				const int gsB = GrainSplit::Gpu::BlockFor(scale);
+				if (!m.localSplit.Compute(gpu, dispatch, luma, 0, cu, scale, gsB, gsLaw, gsOpts))
+				{
+					if (m.localSplit.ScratchShort())
+						scratchShort = true;
+					++p11EnergyFallbacks;
+					lastP11EnergyFallback = "on-plane GrainSplit fallback failed (rebased): " + m.localSplit.LastError();
+					error = m.localSplit.LastError();
+					++failures;
+					m.have = false;
+					return false;
+				}
+				p10Frame = &m.localSplit.Out();
+				useP10 = (p10Frame != nullptr && p10Frame->blocks != nullptr);
+				usedLocalSplit = useP10;
+			}
+			if ((!useP11 || p11Tex.s4 == nullptr) && !useP10)
 			{
 				++p11EnergyFallbacks;
 				lastP11EnergyFallback = useP11 ? "P11 re_s4 absent: inactive (neutral gain; shared P11 unavailable)" : p11Why;
@@ -931,12 +1178,6 @@ if (p.x < sz.x && p.y < sz.y) {
 			!Ensure(gpu, m.gains, tw, th, f4))
 			return fail("no float texture for the tile statistics");
 		// (A repeat implies m.have: `repeat` needs sameSize, which needs m.have, and `fail` returns.)
-
-		// One code of the signal in the plane texture's normalised units (as VpDebander).
-		const int sampleDepth = source.repr.bits.sample_depth > 0 ? source.repr.bits.sample_depth : luma->params.format->component_depth[0];
-		const double cu = luma->params.format->type == PL_FMT_FLOAT ?
-			1.0 / (std::pow(2.0, params.colorDepth) - 1.0) :
-			std::pow(2.0, source.repr.bits.bit_shift) / (std::pow(2.0, sampleDepth) - 1.0);
 
 		const double fineSigma = VpUnit::BandFromBase::kSigmaFine * scale;
 		const int r1 = VpUnit::BandFromBase::BandRadius(fineSigma);
@@ -1025,45 +1266,74 @@ if (p.x < sz.x && p.y < sz.y) {
 			const std::string fieldDef = useField ? "#define FIELD 1\n" : "";
 			const std::string lowDef = "#define LOWN " + Num(kLowChangeNoise) + "\n";
 
+			float n1Share = 0.0f, n2Share = 0.0f, rhoW = 0.0f;
+			BandWhiteShares(scale, n1Share, n2Share, rhoW);
+			const float whiteSum = n1Share + n2Share;
+			const float whiteW2 = n2Share / (std::max)(whiteSum, 1e-6f);
+			const float whiteR21 = n2Share / (std::max)(n1Share, 1e-6f);
+			const float cal2Ratio = static_cast<float>(kGrainCal2 / kGrainCal1);
+
 			// 4-5: Band energies and grain level N from shared P11 (kP11RegionBlockStats: re_s2 + re_s4),
-			// pre-validated before any GPU pass at Apply entry (W6-CARBON BLOCKER-01).
+			// shared active-picture/post-rebase P10 (kP10GrainSplit blocks), or visible on-plane GrainSplit
+			// fallback when a purely rebased frame has no shared P10 on memo (Rule 4: never silently claim a hit).
 			{
-				++p11EnergyHits;
-				lastP11EnergyFallback.clear();
+				if (usedLocalSplit)
+				{
+					++p11EnergyFallbacks;
+					lastP11EnergyFallback = "on-plane GrainSplit fallback (rebased, no shared P10)";
+				}
+				else
+				{
+					m.localSplit.Release(gpu);
+					++p11EnergyHits;
+					lastP11EnergyFallback.clear();
+				}
+				const bool fromP10 = (p10Frame != nullptr);
 				const int planeSz[2] = { w, h };
-				const int p11Grid[2] = { p11Tex.s2->params.w, p11Tex.s2->params.h };
-				const double codeStep = cu * std::pow(2.0, params.colorDepth - 10);
+				const int p11Grid[2] = { fromP10 ? p10Frame->bw : p11Tex.s2->params.w, fromP10 ? p10Frame->bh : p11Tex.s2->params.h };
+				const int blkSize = fromP10 ? p10Frame->B : p11Block;
+				const double codeStep = fromP10 ? p10Frame->codeUnit : (cu * std::pow(2.0, params.colorDepth - 10));
 				const float p11EScale = static_cast<float>(codeStep * codeStep);
-				float n1Share = 0.0f, n2Share = 0.0f;
-				BandWhiteShares(scale, n1Share, n2Share);
 				const std::string header = tileDef + fieldDef + (restartAll ? "" : "#define PREV 1\n")
-					+ "#define HAVE_P11_S4 1\n" + picDef + LOW_PREV_FIELD_GLSL;
+					+ "#define HAVE_P11_S4 1\n" + (fromP10 ? "#define FROM_P10_BLOCKS 1\n" : "")
+					+ picDef + LOW_PREV_FIELD_GLSL;
 				pl_shader_desc d[7];
 				int nd = 0;
-				d[nd++] = Sampled("p11_s2", p11Tex.s2);
+				if (fromP10)
+				{
+					d[nd++] = Sampled("p10_blocks", p10Frame->blocks);
+				}
+				else
+				{
+					d[nd++] = Sampled("p11_s2", p11Tex.s2);
+					d[nd++] = Sampled("p11_s4", p11Tex.s4);
+				}
 				d[nd++] = Sampled("low", low);
 				d[nd++] = Storage("stats_a", m.statsA);
 				d[nd++] = Storage("grain_out", m.grain);
-				d[nd++] = Sampled("p11_s4", p11Tex.s4);
 				if (!restartAll) d[nd++] = Sampled("low_prev", m.low[m.cur]);
 				if (useField) d[nd++] = Sampled("field", params.field);
 				pl_shader_var v[7];
 				int nv = 0;
 				v[nv++] = { pl_var_ivec2("plane_sz"), planeSz, true };
 				v[nv++] = { pl_var_ivec2("p11_grid"), p11Grid, true };
-				v[nv++] = { pl_var_int("p11_block"), &p11Block, true };
+				v[nv++] = { pl_var_int("p11_block"), &blkSize, true };
 				v[nv++] = { pl_var_float("p11_e_scale"), &p11EScale, true };
 				v[nv++] = { pl_var_float("n1_share"), &n1Share, true };
 				v[nv++] = { pl_var_float("n2_share"), &n2Share, true };
 				if (useField) v[nv++] = { pl_var_vec2("to_field"), toField, true };
-				if (!Pass(dispatch, "VideoProcessor texture restore: P11 band energies", header, P11_INGEST_BODY, d, nd, v, nv,
+				if (!Pass(dispatch, fromP10 ? "VideoProcessor texture restore: P10 band energies" : "VideoProcessor texture restore: P11 band energies",
+					header, P11_INGEST_BODY, d, nd, v, nv,
 					(tw + 15) / 16, (th + 15) / 16, 0))
 					return fail("the P11 band energy pass failed");
 			}
 			// 6: REF (restart_all passed directly as a uniform; legacy 1x1 FRAME pass retired).
 			{
 				const std::string header = tileDef + fieldDef + lowDef +
-					"#define EXCESS " + Num(kGrainExcess) + "\n#define GRAIN_MARGIN " + Num(kGrainMargin) + "\n#define TEX_MARGIN " + Num(kTextureMargin) +
+					"#define GRAIN_NB " + std::to_string(kGrainNeighbourhood) +
+					"\n#define WHITE_SUM " + Num(whiteSum) + "\n#define WHITE_W2 " + Num(whiteW2) +
+					"\n#define WHITE_R21 " + Num(whiteR21) + "\n#define RHO_W " + Num(rhoW) + "\n#define CAL2_RATIO " + Num(cal2Ratio) +
+					"\n#define EXCESS " + Num(kGrainExcess) + "\n#define GRAIN_MARGIN " + Num(kGrainMargin) + "\n#define TEX_MARGIN " + Num(kTextureMargin) +
 					"\n#define FOCUS_LO " + Num(kFocusLo) + "\n#define FOCUS_HI " + Num(kFocusHi) + "\n#define PULL_LO " + Num(kPullLo) +
 					"\n#define PULL_HI " + Num(kPullHi) + "\n#define MID_LO " + Num(kMidLossLo) + "\n#define MID_HI " + Num(kMidLossHi) +
 					"\n#define SIG_LO " + Num(kTextureSigLo) + "\n#define SIG_HI " + Num(kTextureSigHi) + "\n" + CARRY_GLSL + REF_HEADER;

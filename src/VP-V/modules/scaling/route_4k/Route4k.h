@@ -63,13 +63,40 @@ namespace Route4k
 
 	inline ScalerKernels::Spec DefaultSafeFilter()
 	{
-		ScalerKernels::Spec s;
-		s.kind = ScalerKernels::Kind::Hermite;
-		s.radius = 2;
-		s.B = 0.0;
-		s.C = 0.0;
-		return s;
+		return ScalerKernels::DefaultAliasSafe();
 	}
+
+	// Optional live per-frame blend maps (edge, P10g, motion) for Route4k::Module::Apply.
+	// Default-constructed Terms (all textures null) keeps the static-weight path unchanged.
+	struct Terms
+	{
+		pl_tex edgeTex = nullptr;
+		float edgeLo = 8.0f;
+		float edgeHi = 40.0f;
+		pl_tex p10gTex = nullptr;
+		float grainLo = 2.0f;
+		float grainHi = 8.0f;
+		float grainFloor = 0.4f;
+		float p10gCodeToEightBit = 255.0f / 1023.0f;
+		int p10gBlockPx = 16;
+		pl_tex field = nullptr;
+		pl_tex frameTrust = nullptr;
+		pl_tex refined = nullptr;
+		uint64_t sequence = 0;
+		bool cut = false;
+		int deliveredW = 0;
+		int deliveredH = 0;
+		float frameSeconds = 1.0f / 24.0f;   // GENERAL-REF: default frame period when caller omits measured cadence
+		float minTrustedShare = 0.25f;
+		float motionStrength = 0.0f;
+		float motionSpeedLo = 0.1f;
+		float motionSpeedHi = 0.4f;
+		float motionFloor = 0.0f;
+		float motionSmoothMs = 250.0f;
+		int fieldBlockPx = 16;
+		int refinedBlockPx = 8;
+		float fieldScaleToSourcePx = 1.0f;
+	};
 
 	struct Config
 	{
@@ -155,7 +182,7 @@ namespace Route4k
 		// siting shifts (ChromaSiting::ShiftAfterResample) and crop. Returns false (leaving `out`
 		// untouched) on any failure and records the reason in LastError() / Fallback().
 		bool Apply(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const PlanResult& plan,
-			const Config& cfg, pl_frame& out, int slot = 0);
+			const Config& cfg, pl_frame& out, int slot = 0, const Terms& terms = Terms());
 
 		void Release(pl_gpu gpu);
 
@@ -163,15 +190,28 @@ namespace Route4k
 		const std::string& FormatNote() const { return formatNote; }
 		const std::string& Status() const { return status; }
 		unsigned long long Failures() const { return failures; }
+		pl_tex ActiveMotionMap() const { return (activeMotionSlot >= 0 && activeMotionSlot < kMotionSlots) ? motionMap[activeMotionSlot] : nullptr; }
+		bool LastMotionWasReset() const { return lastMotionReset; }
+		unsigned long long MotionDispatches() const { return motionDispatches; }
 		FallbackCatalog::Decision Fallback() const;
 
 	private:
+		bool UpdateMotion(pl_gpu gpu, pl_dispatch dispatch, const Terms& t, const pl_rect2df* activeCrop = nullptr);
+
 		static constexpr int kSlots = 3;
+		static constexpr int kMotionSlots = 3;
 		ScalerPass::Module sharpPass;
 		ScalerPass::Module safePass;
 		ScalerPass::Module chromaPasses[PL_MAX_PLANES];
 		pl_tex blendTex[kSlots] = {};
 		pl_tex cropClampTex[kSlots][PL_MAX_PLANES] = {};
+		pl_tex motionMap[kMotionSlots] = {};
+		uint64_t motionSeq[kMotionSlots] = {};
+		bool motionValid[kMotionSlots] = {};
+		int activeMotionSlot = -1;
+		pl_tex motionState = nullptr;
+		bool lastMotionReset = false;
+		unsigned long long motionDispatches = 0;
 		std::string error;
 		std::string formatNote;
 		std::string status;

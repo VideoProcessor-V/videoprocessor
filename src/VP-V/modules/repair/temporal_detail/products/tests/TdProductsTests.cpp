@@ -60,9 +60,9 @@ namespace Tests
 		}
 
 		constexpr size_t kDeclaredInputsToday = 4;   // the registry's declared input prefix (the contract table has the full lists)
-		// P15-DECL (WAIVER-P15DECL-01): quality_pattern declares SIX inputs (the four it had + the P5 monitor tiles at lag 0 + P14 source_identity at lag 1,
+		// P15-DECL: quality_pattern declares SIX inputs (the four it had + the P5 monitor tiles at lag 0 + P14 source_identity at lag 1,
 		// i.e. the first six of its seven intended reads; source_geometry stays the recorded seventh). Every other product keeps the prefix of 4.
-		// WAIVER-15D-P16: coding_evidence declares the first THREE (P10, P11, P13): its fourth, the self lag-1 hash history, is withdrawn
+		// coding_evidence declares the first THREE (P10, P11, P13): its fourth, the self lag-1 hash history, is withdrawn
 		// (15d J5: the CPU fill reads no history; the GPU fused pass re-declares it). The contract table keeps the full list.
 		inline size_t DeclaredInputsOf(VpSkeleton::ProductId id)
 		{
@@ -120,7 +120,7 @@ namespace Tests
 					lead2 = lead2 || qp.inputs[k].lead == 2;
 				}
 				Assert::IsTrue(lead1 && lead2, L"role at lead 2 from coding_evidence(N+1), (N+2)");
-				// P15-DECL (WAIVER-P15DECL-01, replaces the old "does not read P14"): the frame-role detector reads P14 source_identity (the held
+				// P15-DECL (replaces the old "does not read P14"): the frame-role detector reads P14 source_identity (the held
 				// SourceQualityView state) EXACTLY ONCE at lag 1 / lead 0 and the P5 monitor tiles (the FrameQuality view) EXACTLY ONCE at lag 0, on both P15 and P15c.
 				for (VpSkeleton::ProductId pid : { kQualityPattern, kQualityPatternCausal })
 				{

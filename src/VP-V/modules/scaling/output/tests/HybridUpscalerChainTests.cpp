@@ -129,7 +129,17 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0.0f, def.adaptive.motionStrength, 1e-7f, L"M4 default: motionStrength == 0.0f");
 			Assert::AreEqual(std::string("off"), def.upscaleRoute, L"M4 default: upscaleRoute == off");
 			Assert::AreEqual(std::string("lanczos3"), def.upscaleSharp, L"M4 default: upscaleSharp == lanczos3");
-			Assert::AreEqual(std::string("hermite"), def.upscaleSafe, L"M4 default: upscaleSafe == hermite");
+			Assert::AreEqual(std::string("catmull_rom"), std::string(ScalerKernels::kDefaultAliasSafeToken),
+				L"SC-06 / Owner SCALING #54: kDefaultAliasSafeToken must be catmull_rom");
+			Assert::AreEqual(std::string("catmull_rom"), def.upscaleSafe,
+				L"M4 default: upscaleSafe must be catmull_rom");
+			Assert::AreEqual(std::string("catmull_rom"), def.adaptive.upscaleSafe,
+				L"AdaptiveDownscale::Settings default upscaleSafe must be catmull_rom");
+			Assert::AreEqual(def.upscaleSharp, def.adaptive.upscaleSharp,
+				L"AdaptiveDownscale::Settings default upscaleSharp matches VpvRenderer::Fields");
+			Assert::AreEqual(static_cast<int>(ScalerKernels::Kind::CatmullRom),
+				static_cast<int>(Route4k::DefaultSafeFilter().kind),
+				L"Route4k::DefaultSafeFilter must resolve to CatmullRom");
 			Assert::AreEqual(0.5, def.upscaleSharpAntiring, 1e-9, L"M4 default: upscaleSharpAntiring == 0.5");
 			Assert::IsTrue(def.adaptive.cnnResidualStabilise, L"M4 default: cnnResidualStabilise == true");
 		}
@@ -161,13 +171,13 @@ namespace VideoProcessorTest
 			writeAndLoad(
 				"upscale_route: always_4k\n"
 				"upscale_sharp: ewa_lanczossharp\n"
-				"upscale_safe: catmull_rom\n"
+				"upscale_safe: hermite\n"
 				"upscale_sharp_antiring: 0.75\n"
 				"sharp_residual_stabilise: off\n",
 				loaded, true);
 			Assert::AreEqual(std::string("always_4k"), loaded.upscaleRoute);
 			Assert::AreEqual(std::string("ewa_lanczossharp"), loaded.upscaleSharp);
-			Assert::AreEqual(std::string("catmull_rom"), loaded.upscaleSafe);
+			Assert::AreEqual(std::string("hermite"), loaded.upscaleSafe);
 			Assert::AreEqual(0.75, loaded.upscaleSharpAntiring, 1e-9);
 			Assert::IsFalse(loaded.adaptive.cnnResidualStabilise);
 
@@ -200,7 +210,7 @@ namespace VideoProcessorTest
 					retain, false);
 				Assert::AreEqual(std::string("always_4k"), retain.upscaleRoute, L"invalid upscale_route must retain prior value");
 				Assert::AreEqual(std::string("ewa_lanczossharp"), retain.upscaleSharp, L"invalid upscale_sharp must retain prior value");
-				Assert::AreEqual(std::string("catmull_rom"), retain.upscaleSafe, L"invalid upscale_safe must retain prior value");
+				Assert::AreEqual(std::string("hermite"), retain.upscaleSafe, L"invalid upscale_safe must retain prior value");
 				Assert::AreEqual(0.75, retain.upscaleSharpAntiring, 1e-9, L"invalid upscale_sharp_antiring must retain prior value");
 			}
 
@@ -214,7 +224,7 @@ namespace VideoProcessorTest
 				VpvRendererSettings::PostLoad(vpv, false, nullptr);
 				Assert::AreEqual(std::string("always_4k"), vpv.upscaleRoute, L"VP-V pathway preserves upscaleRoute");
 				Assert::AreEqual(std::string("ewa_lanczossharp"), vpv.upscaleSharp, L"VP-V pathway preserves upscaleSharp");
-				Assert::AreEqual(std::string("catmull_rom"), vpv.upscaleSafe, L"VP-V pathway preserves upscaleSafe");
+				Assert::AreEqual(std::string("hermite"), vpv.upscaleSafe, L"VP-V pathway preserves upscaleSafe");
 				Assert::AreEqual(0.75, vpv.upscaleSharpAntiring, 1e-9, L"VP-V pathway preserves upscaleSharpAntiring");
 				Assert::IsTrue(vpv.adaptive.cnnResidualStabilise, L"VP-V pathway preserves cnnResidualStabilise");
 
@@ -222,7 +232,7 @@ namespace VideoProcessorTest
 				VpvRendererSettings::PostLoad(orig, false, nullptr);
 				Assert::AreEqual(std::string("off"), orig.upscaleRoute, L"Original pathway resets upscaleRoute to off");
 				Assert::AreEqual(std::string("lanczos3"), orig.upscaleSharp, L"Original pathway resets upscaleSharp to lanczos3");
-				Assert::AreEqual(std::string("hermite"), orig.upscaleSafe, L"Original pathway resets upscaleSafe to hermite");
+				Assert::AreEqual(std::string("catmull_rom"), orig.upscaleSafe, L"Original pathway resets upscaleSafe to catmull_rom");
 				Assert::AreEqual(0.5, orig.upscaleSharpAntiring, 1e-9, L"Original pathway resets upscaleSharpAntiring to 0.5");
 				Assert::IsFalse(orig.adaptive.cnnResidualStabilise, L"Original pathway resets cnnResidualStabilise to false");
 
@@ -236,7 +246,7 @@ namespace VideoProcessorTest
 				};
 				Assert::IsTrue(findOv("upscale_route") && std::strcmp(findOv("upscale_route")->value, "off") == 0);
 				Assert::IsTrue(findOv("upscale_sharp") && std::strcmp(findOv("upscale_sharp")->value, "lanczos3") == 0);
-				Assert::IsTrue(findOv("upscale_safe") && std::strcmp(findOv("upscale_safe")->value, "hermite") == 0);
+				Assert::IsTrue(findOv("upscale_safe") && std::strcmp(findOv("upscale_safe")->value, "catmull_rom") == 0);
 				Assert::IsTrue(findOv("upscale_sharp_antiring") && std::strcmp(findOv("upscale_sharp_antiring")->value, "0.5") == 0);
 				Assert::IsTrue(findOv("sharp_residual_stabilise") && std::strcmp(findOv("sharp_residual_stabilise")->value, "off") == 0);
 			}
@@ -273,7 +283,7 @@ namespace VideoProcessorTest
 				const std::string desc = VpvRendererSettings::Describe(loaded, "", ms, "Default");
 				Assert::IsTrue(desc.find("\nupscale_route=always_4k\n") != std::string::npos);
 				Assert::IsTrue(desc.find("\nupscale_sharp=ewa_lanczossharp\n") != std::string::npos);
-				Assert::IsTrue(desc.find("\nupscale_safe=catmull_rom\n") != std::string::npos);
+				Assert::IsTrue(desc.find("\nupscale_safe=hermite\n") != std::string::npos);
 				Assert::IsTrue(desc.find("\nupscale_sharp_antiring=0.75\n") != std::string::npos);
 				Assert::IsTrue(desc.find("\nsharp_residual_stabilise=off\n") != std::string::npos);
 				Assert::IsTrue(desc.find("\ncnn_residual_stabilise=off\n") != std::string::npos);
@@ -874,6 +884,191 @@ namespace VideoProcessorTest
 					segOutOff.Release();
 				}
 			}
+		}
+
+		// SC-06 (PROD-BUG-3, WARP GPU): when upscale_route == "off" and adaptive_upscale == on,
+		// AdaptiveDownscaleStage must honor upscale_safe, upscale_sharp, and upscale_sharp_antiring
+		// with measurable output deltas (> 2/1023) and reduced step overshoot at antiring=0.8 vs 0.0.
+		BEGIN_TEST_METHOD_ATTRIBUTE(AdaptiveUpscaleStageHonorsUpscaleSafeSharpAndAntiringWhenRouteIsOff)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AdaptiveUpscaleStageHonorsUpscaleSafeSharpAndAntiringWhenRouteIsOff)
+		{
+			using namespace HybridUpscalerChainDetail;
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create WARP GPU fixture");
+			pl_gpu gpu = fixture.Gpu();
+			std::string log;
+			fixture.CaptureLog(&log);
+
+			pl_fmt f4Sample = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
+			pl_fmt f4Target = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsTrue(f4Sample && f4Target, L"RGBA32F formats required on WARP");
+
+			const int sw = 64, sh = 64, ow = 128, oh = 128;
+			// High-contrast vertical step at x = 32 (exercises ringing overshoot + edge blend) plus fine diagonal
+			// texture on the left half (exercises safe/sharp kernel divergence).
+			std::vector<float> srcPx(static_cast<size_t>(sw) * sh * 4u, 1.0f);
+			for (int y = 0; y < sh; ++y)
+				for (int x = 0; x < sw; ++x)
+				{
+					float v = (x >= sw / 2) ? 0.85f : 0.15f;
+					if (x >= 6 && x < 24 && y >= 6 && y < sh - 6)
+						v = (((x + y) & 1) != 0) ? 0.72f : 0.28f;
+					float* p = &srcPx[(static_cast<size_t>(y) * sw + x) * 4u];
+					p[0] = p[1] = p[2] = v;
+					p[3] = 1.0f;
+				}
+			pl_tex_params sp{};
+			sp.w = sw; sp.h = sh; sp.format = f4Sample; sp.sampleable = true; sp.initial_data = srcPx.data();
+			pl_tex srcTex = pl_tex_create(gpu, &sp);
+
+			// Uniform clean kP10gGrainLevel (N_b = 0 -> g = 1.0) so blend weights stay well-behaved.
+			std::vector<float> p10gData(4u * 4u * 4u, 0.0f);
+			for (size_t i = 0; i < 16; ++i) p10gData[i * 4u + 3u] = 1.0f;
+			pl_tex_params gp{};
+			gp.w = 4; gp.h = 4; gp.format = f4Sample; gp.sampleable = true; gp.initial_data = p10gData.data();
+			pl_tex p10gTex = pl_tex_create(gpu, &gp);
+
+			pl_tex_params dp{};
+			dp.w = ow; dp.h = oh; dp.format = f4Target; dp.renderable = true; dp.host_readable = true;
+			pl_tex dstTex = pl_tex_create(gpu, &dp);
+			Assert::IsTrue(srcTex && p10gTex && dstTex);
+
+			auto renderConfig = [&](const char* sharpTok, const char* safeTok, float sharpAntiring, float wBase) -> std::vector<float> {
+				AdaptiveDownscale::Module mod;
+				AdaptiveDownscaleStage::Stage stage{ mod };
+				AdaptiveDownscale::Settings st;
+				st.float32Picture = true;
+				st.edgeLo = 500.0f;   // hold edge term e = 0 so w = wBase cleanly isolates sharp vs safe branches
+				st.edgeHi = 501.0f;
+				st.antiring = 0.0f;   // keep safe branch un-clamped so sharp antiring test is isolated
+				st.upscaleSharp = sharpTok;
+				st.upscaleSafe = safeTok;
+				st.upscaleSharpAntiring = sharpAntiring;
+
+				AdaptiveDownscaleStage::Frame frame;
+				frame.adaptive = &st;
+				frame.adaptiveUpscale = true;
+				frame.upscaleWBase = wBase;
+				frame.lowBitrateOff = true;
+				frame.fboFloat32 = 1;
+				frame.sourceSequence = 1;
+				frame.nominalSourceRateHz = 24.0;
+				frame.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+				frame.targetCrop = { 0.0f, 0.0f, static_cast<float>(ow), static_cast<float>(oh) };
+
+				AdaptiveDownscaleStage::Host host;
+				host.fallbackFramePeriod = []() { return 1.0f / 24.0f; };
+				host.bitrate = [](double& q) { q = 1.0; return false; };
+				host.nlsMapping = []() { return NlsMaskMapping::Mapping{}; };
+				host.ssimInChain = []() { return false; };
+				host.motion = []() { return AdaptiveDownscaleStage::MotionSource{}; };
+				host.publishStatus = []() {};
+				host.acquire = [&](VpSkeleton::ProductId id, uint64_t, const VpSkeleton::VariantKey&) {
+					VpSkeleton::AcquireResult ar;
+					if (id == VpSkeleton::kP10gGrainLevel)
+					{
+						ar.status = VpSkeleton::AcquireStatus::Reused;
+						ar.gpu.resource = const_cast<void*>(static_cast<const void*>(p10gTex));
+						ar.gpu.width = 4;
+						ar.gpu.height = 4;
+					}
+					return ar;
+				};
+
+				double weight = wBase;
+				bool grainWanted = false, noSsim = false;
+				std::vector<const pl_hook*> hooks;
+				stage.Register(frame, host, { weight, grainWanted, noSsim }, hooks);
+				Assert::IsTrue(stage.UpscaleThisFrame() && hooks.size() == 2u);
+
+				pl_frame in = TargetLutGpuFixture::MakeRgbFrame(srcTex);
+				pl_frame out = TargetLutGpuFixture::MakeRgbFrame(dstTex);
+				in.color.transfer = out.color.transfer = PL_COLOR_TRC_BT_1886;
+				pl_render_params rparams = pl_render_default_params;
+				rparams.dither_params = nullptr;
+				rparams.error_diffusion = nullptr;
+				rparams.upscaler = &pl_filter_bilinear;   // intentionally different so sharpOverride must replace it!
+				rparams.antiringing_strength = 0.0f;
+				rparams.hooks = hooks.data();
+				rparams.num_hooks = static_cast<int>(hooks.size());
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+				rparams.fbo_float32 = true;
+#endif
+				AdaptiveDownscaleStage::Light light;
+				light.sourceCrop = frame.sourceCrop;
+				light.targetCrop = frame.targetCrop;
+				light.upscaleGamma = true;
+				light.slotRuns = true;
+				stage.ApplyLight(rparams, light);
+				Assert::IsTrue(pl_render_image(fixture.Renderer(), &in, &out, &rparams));
+				pl_gpu_finish(gpu);
+				Assert::IsTrue(mod.Active() && mod.Failures() == 0);
+
+				std::vector<float> px(static_cast<size_t>(ow) * oh * 4u, 0.0f);
+				pl_tex_transfer_params xfer{};
+				xfer.tex = dstTex;
+				xfer.ptr = px.data();
+				Assert::IsTrue(pl_tex_download(gpu, &xfer));
+				mod.Release();
+				return px;
+			};
+
+			auto maxDiff = [&](const std::vector<float>& a, const std::vector<float>& b) -> float {
+				float m = 0.0f;
+				for (int y = 8; y < oh - 8; ++y)
+					for (int x = 8; x < ow - 8; ++x)
+					{
+						const size_t i = (static_cast<size_t>(y) * ow + x) * 4u;
+						m = (std::max)(m, std::fabs(a[i] - b[i]));
+					}
+				return m;
+			};
+
+			// 1. Switching upscale_safe (catmull_rom vs bilinear vs hermite) at wBase=0.5 produces measurable deltas > 2/1023.
+			const std::vector<float> safeCr = renderConfig("lanczos3", "catmull_rom", 0.0f, 0.5f);
+			const std::vector<float> safeBi = renderConfig("lanczos3", "bilinear", 0.0f, 0.5f);
+			const std::vector<float> safeHm = renderConfig("lanczos3", "hermite", 0.0f, 0.5f);
+			Assert::IsTrue(maxDiff(safeCr, safeBi) > 2.0f / 1023.0f,
+				L"SC-06: upscale_safe=catmull_rom vs bilinear must produce measurable output delta (> 2/1023)");
+			Assert::IsTrue(maxDiff(safeCr, safeHm) > 2.0f / 1023.0f,
+				L"SC-06: upscale_safe=catmull_rom vs hermite must produce measurable output delta (> 2/1023)");
+
+			// 2. Switching upscale_sharp (lanczos3 vs catmull_rom) at wBase=0.8 produces measurable delta > 2/1023.
+			const std::vector<float> sharpL3 = renderConfig("lanczos3", "catmull_rom", 0.0f, 0.8f);
+			const std::vector<float> sharpCr = renderConfig("catmull_rom", "catmull_rom", 0.0f, 0.8f);
+			Assert::IsTrue(maxDiff(sharpL3, sharpCr) > 2.0f / 1023.0f,
+				L"SC-06: upscale_sharp=lanczos3 vs catmull_rom must produce measurable output delta (> 2/1023)");
+
+			// 3. Switching upscale_sharp_antiring (0.0 negative control vs 0.8) reduces step overshoot near x = ow/2!
+			const std::vector<float> ar0 = renderConfig("lanczos3", "hermite", 0.0f, 1.0f);
+			const std::vector<float> ar8 = renderConfig("lanczos3", "hermite", 0.8f, 1.0f);
+			auto stepOvershoot = [&](const std::vector<float>& px) -> float {
+				float over = 0.0f;
+				for (int y = 16; y < oh - 16; ++y)
+					for (int x = ow / 2 - 8; x < ow / 2 + 8; ++x)
+					{
+						const float v = px[(static_cast<size_t>(y) * ow + x) * 4u];
+						over = (std::max)(over, (std::max)(v - 0.85f, 0.15f - v));
+					}
+				return over;
+			};
+			const float over0 = stepOvershoot(ar0);
+			const float over8 = stepOvershoot(ar8);
+			Assert::IsTrue(over0 > 4.0f / 1023.0f,
+				L"SC-06 negative control: lanczos3 with upscale_sharp_antiring=0.0 must exhibit step ringing");
+			Assert::IsTrue(over8 < over0 * 0.5f && maxDiff(ar0, ar8) > 2.0f / 1023.0f,
+				L"SC-06: upscale_sharp_antiring=0.8 must suppress step ringing relative to 0.0");
+
+			pl_tex_destroy(gpu, &dstTex);
+			pl_tex_destroy(gpu, &p10gTex);
+			pl_tex_destroy(gpu, &srcTex);
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(log);
 		}
 	};
 }

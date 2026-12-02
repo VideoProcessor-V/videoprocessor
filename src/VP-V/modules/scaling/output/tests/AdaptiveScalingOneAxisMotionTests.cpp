@@ -20,6 +20,8 @@
 #include <VP-V/core/hub/CurrentFrame.h>
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
+#include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
+#include <VP-V/modules/repair/grain_split/GrainLevelGpu.h>
 
 #include <chrono>
 #include <cmath>
@@ -124,19 +126,24 @@ namespace VideoProcessorTest
 			s.motionSpeedHi = 0.4f;
 			s.motionFloor = 0.25f;
 			using AdaptiveDownscale::MotionTarget;
-			Assert::AreEqual(1.0f, MotionTarget(true, true, 0.0f, 1.0f, s), L"steady: the sharper branch's full weight");
-			Assert::AreEqual(1.0f, MotionTarget(true, true, 0.1f, 1.0f, s));
-			Assert::AreEqual(0.25f, MotionTarget(true, true, 0.4f, 1.0f, s), L"fast: the floor");
-			Assert::AreEqual(0.25f, MotionTarget(true, true, 5.0f, 1.0f, s));
-			Assert::AreEqual(0.25f + 0.75f * 0.5f, MotionTarget(true, true, 0.25f, 1.0f, s), 1e-6f, L"halfway: smoothstep 0.5");
-			Assert::AreEqual(0.25f, MotionTarget(true, false, 0.0f, 1.0f, s), L"untrusted block: the floor");
-			Assert::AreEqual(0.25f, MotionTarget(false, true, 0.0f, 1.0f, s), L"untrusted frame: the floor");
-			Assert::AreEqual(0.25f + 0.75f * 0.5f, MotionTarget(true, true, 0.0f, 0.5f, s), 1e-6f, L"confidence scales it");
-			// Monotone in speed.
+			// Rigid pan (shearSpeed = 0) holds full sharp weight up to 0.8 heights/s (SCALING #55).
+			Assert::AreEqual(1.0f, MotionTarget(true, 0.0f, 0.0f, 1.0f, s), 1e-6f, L"steady: full sharp weight");
+			Assert::AreEqual(1.0f, MotionTarget(true, 0.4f, 0.0f, 1.0f, s), 1e-6f, L"rigid pan 0.4 heights/s holds 1.0");
+			Assert::AreEqual(1.0f, MotionTarget(true, 0.8f, 0.0f, 1.0f, s), 1e-6f, L"rigid pan 0.8 heights/s holds 1.0");
+			// Local motion shear above motionSpeedLo ramps down smoothly to motionFloor.
+			Assert::AreEqual(1.0f, MotionTarget(true, 0.0f, 0.1f, 1.0f, s), 1e-6f, L"shear at lo knee: full weight");
+			Assert::AreEqual(0.25f + 0.75f * 0.5f, MotionTarget(true, 0.0f, 0.25f, 1.0f, s), 1e-6f, L"shear halfway: smoothstep 0.5");
+			Assert::AreEqual(0.25f, MotionTarget(true, 0.0f, 0.4f, 1.0f, s), 1e-6f, L"shear at hi knee: floor");
+			Assert::AreEqual(0.25f, MotionTarget(true, 0.0f, 5.0f, 1.0f, s), 1e-6f, L"extreme shear: floor");
+			// Continuous confidence ramp (no binary cliff at 0.5) and untrusted frame negative control.
+			Assert::AreEqual(0.25f + 0.75f * 0.5f, MotionTarget(true, 0.0f, 0.0f, 0.5f, s), 1e-6f, L"confidence 0.5 scales smoothly");
+			Assert::AreEqual(0.25f + 0.75f * 0.49f, MotionTarget(true, 0.0f, 0.0f, 0.49f, s), 1e-6f, L"no binary cliff below 0.5 confidence");
+			Assert::AreEqual(0.25f, MotionTarget(false, 0.0f, 0.0f, 1.0f, s), 1e-6f, L"negative control: untrusted frame takes floor");
+			// Monotone in shear speed.
 			float last = 2.0f;
 			for (int i = 0; i <= 50; ++i)
 			{
-				const float t = MotionTarget(true, true, i * 0.01f, 1.0f, s);
+				const float t = MotionTarget(true, 0.0f, i * 0.01f, 1.0f, s);
 				Assert::IsTrue(t <= last + 1e-7f);
 				last = t;
 			}
@@ -157,17 +164,36 @@ namespace VideoProcessorTest
 		TEST_METHOD(MotionStepIsAOnePoleThatResets)
 		{
 			using namespace AdaptiveDownscale;
-			const float alpha = OnePole::AlphaForMs((1.0f / 24.0f) * 1000.0f, 250.0f, OnePole::DtRule::AsGiven);
-			Assert::AreEqual(1.0f - std::exp(-1000.0f / 24.0f / 250.0f), alpha, 1e-6f);
-			Assert::AreEqual(1.0f, OnePole::AlphaForMs((1.0f / 24.0f) * 1000.0f, 0.0f, OnePole::DtRule::AsGiven), L"0 ms: no smoothing");
-			// Same time constant at 24 and 60 fps: after 1 s both are within 1 % of each other.
-			float v24 = 1.0f, v60 = 1.0f;
-			for (int i = 0; i < 24; ++i) v24 = MotionStep(v24, 0.0f, OnePole::AlphaForMs((1.0f / 24.0f) * 1000.0f, 250.0f, OnePole::DtRule::AsGiven), false);
-			for (int i = 0; i < 60; ++i) v60 = MotionStep(v60, 0.0f, OnePole::AlphaForMs((1.0f / 60.0f) * 1000.0f, 250.0f, OnePole::DtRule::AsGiven), false);
-			Assert::AreEqual(v24, v60, 0.01f);
-			Assert::AreEqual(0.25f, MotionStep(1.0f, 0.25f, alpha, true), L"a cut takes the target");
-			const float one = MotionStep(1.0f, 0.0f, alpha, false);
-			Assert::IsTrue(one > 0.8f && one < 0.9f, L"no jump at a motion boundary (one frame moves ~15 %)");
+			float aAtk24 = 0.0f, aRel24 = 0.0f;
+			float aAtk60 = 0.0f, aRel60 = 0.0f;
+			float aAtk0 = 0.0f, aRel0 = 0.0f;
+			MotionAttackReleaseAlphas(1.0f / 24.0f, 250.0f, aAtk24, aRel24);
+			MotionAttackReleaseAlphas(1.0f / 60.0f, 250.0f, aAtk60, aRel60);
+			MotionAttackReleaseAlphas(1.0f / 24.0f, 0.0f, aAtk0, aRel0);
+			const float exactAtk24 = 1.0f - std::exp(-(1000.0f / 24.0f) / (250.0f / 4.0f));
+			const float exactRel24 = 1.0f - std::exp(-(1000.0f / 24.0f) / 250.0f);
+			Assert::AreEqual(exactAtk24, aAtk24, 1e-5f, L"fast-attack alpha matches 1 - exp(-dt / (tau/4))");
+			Assert::AreEqual(exactRel24, aRel24, 1e-5f, L"smooth-release alpha matches 1 - exp(-dt / tau)");
+			Assert::AreEqual(1.0f, aAtk0, 1e-6f, L"0 ms: no attack smoothing");
+			Assert::AreEqual(1.0f, aRel0, 1e-6f, L"0 ms: no release smoothing");
+			// Same time constant at 24 and 60 fps for BOTH fast-attack and smooth-release over 250 ms.
+			float atk24 = 1.0f, atk60 = 1.0f;
+			float rel24 = 0.0f, rel60 = 0.0f;
+			for (int i = 0; i < 6; ++i)
+			{
+				atk24 = MotionStepAsymmetric(atk24, 0.0f, aAtk24, aRel24, false);
+				rel24 = MotionStepAsymmetric(rel24, 1.0f, aAtk24, aRel24, false);
+			}
+			for (int i = 0; i < 15; ++i)
+			{
+				atk60 = MotionStepAsymmetric(atk60, 0.0f, aAtk60, aRel60, false);
+				rel60 = MotionStepAsymmetric(rel60, 1.0f, aAtk60, aRel60, false);
+			}
+			Assert::AreEqual(atk24, atk60, 1e-4f, L"attack framerate invariance");
+			Assert::AreEqual(rel24, rel60, 1e-4f, L"release framerate invariance");
+			Assert::IsTrue(atk24 < 0.05f && (1.0f - rel24) > 0.30f, L"attack drops strictly faster than release rises");
+			Assert::AreEqual(0.25f, MotionStepAsymmetric(1.0f, 0.25f, aAtk24, aRel24, true), 1e-6f,
+				L"negative control: reset == true snaps directly to target");
 		}
 
 		TEST_METHOD(MotionAdaptiveIsOffByDefaultAndPartOfTheSettings)
@@ -335,6 +361,36 @@ namespace VideoProcessorTest
 				Assert::AreEqual(0, UpscaleBaseRatioOf(nw, nh, 1.5f * nw, 1.5f * nh, dw, dh), m.c_str());
 				Assert::AreEqual(0, UpscaleBaseRatioOf(nw, nh, 2.0f * nw, nh, dw, dh), (m + L": a one-axis prescale").c_str());
 			}
+			// SC-20 (PROD-BUG-4): derived half-texel (<= 0.5 px) tolerance matching HALVE_BODY, not 1% relative!
+			// 1080p with 2x prescaler: within <= 0.5 px passes, ±2 px (previously accepted by 0.01f!) rejects.
+			Assert::AreEqual(2, UpscaleBaseRatioOf(1920.0f, 1080.0f, 3840.25f, 2160.25f, 3840, 2160),
+				L"1080p 2x within <= 0.5 px tolerance: ratio 2");
+			Assert::AreEqual(2, UpscaleBaseRatioOf(1920.0f, 1080.0f, 3839.75f, 2159.75f, 3840, 2160),
+				L"1080p 2x within -0.25 px tolerance: ratio 2");
+			Assert::AreEqual(0, UpscaleBaseRatioOf(1920.0f, 1080.0f, 3840.0f, 2162.0f, 3840, 2160),
+				L"1080p 2x +2 px mismatch (> 0.5 px): must reject (0)");
+			Assert::AreEqual(0, UpscaleBaseRatioOf(1920.0f, 1080.0f, 3840.0f, 2158.0f, 3840, 2160),
+				L"1080p 2x -2 px mismatch (> 0.5 px): must reject (0)");
+			Assert::AreEqual(0, UpscaleBaseRatioOf(1920.0f, 1080.0f, 3842.0f, 2160.0f, 3840, 2160),
+				L"1080p 2x +2 px width mismatch (> 0.5 px): must reject (0)");
+			// 4K 2x prescaler with ±10 px mismatch (0.23% < old 1%): must reject!
+			Assert::AreEqual(0, UpscaleBaseRatioOf(3840.0f, 2160.0f, 7680.0f, 4330.0f, 7680, 4320),
+				L"4K 2x +10 px mismatch (> 0.5 px): must reject (0)");
+			Assert::AreEqual(0, UpscaleBaseRatioOf(3840.0f, 2160.0f, 7680.0f, 4310.0f, 7680, 4320),
+				L"4K 2x -10 px mismatch (> 0.5 px): must reject (0)");
+			// 1x native boundary: ±0.25 px passes, ±2 px rejects.
+			Assert::AreEqual(1, UpscaleBaseRatioOf(1920.0f, 1080.0f, 1920.25f, 1080.25f, 3840, 2160),
+				L"1080p 1x within <= 0.5 px tolerance: ratio 1");
+			Assert::AreEqual(0, UpscaleBaseRatioOf(1920.0f, 1080.0f, 1920.0f, 1082.0f, 3840, 2160),
+				L"1080p 1x +2 px mismatch (> 0.5 px): must reject (0)");
+			Assert::AreEqual(0, UpscaleBaseRatioOf(1920.0f, 1080.0f, 1920.0f, 1078.0f, 3840, 2160),
+				L"1080p 1x -2 px mismatch (> 0.5 px): must reject (0)");
+			// LOW #16: non-finite nativeW / nativeH / preW / preH must return 0 cleanly.
+			const float qnan = std::numeric_limits<float>::quiet_NaN();
+			Assert::AreEqual(0, UpscaleBaseRatioOf(qnan, 1080.0f, 1920.0f, 1080.0f, 3840, 2160),
+				L"non-finite nativeW must return 0");
+			Assert::AreEqual(0, UpscaleBaseRatioOf(1920.0f, qnan, 1920.0f, 1080.0f, 3840, 2160),
+				L"non-finite nativeH must return 0");
 			// No upscale on either axis: 0 (the downscale and native forms are untouched).
 			Assert::AreEqual(0, UpscaleBaseRatioOf(nw, nh, nw, nh, static_cast<int>(nw), static_cast<int>(nh)));
 			Assert::AreEqual(0, UpscaleBaseRatioOf(nw, nh, nw, nh, 512, 288));
@@ -352,32 +408,38 @@ namespace VideoProcessorTest
 			t.wBase = 1.6f;   // an over-unity setting x bitrate term clamps first ...
 			t.motion = 0.5f;  // ... then the motion term scales (today's order)
 			Assert::AreEqual(0.5f, Weight(t), 1e-6f);
+			// Owner-confirmed H4 polarity (C2-scaler-rebase.md:35): eg = 1 - (1 - e)(1 - g) (clean edges lean SHARP; grain lean only).
 			t.wBase = 0.8f;
 			t.edge = 0.25f;
 			t.grain = 0.5f;
 			t.motion = 1.0f;
-			Assert::AreEqual(0.8f * 0.75f * 0.5f, Weight(t), 1e-6f, L"edge term 1 - e, grain multiplies");
+			Assert::AreEqual(0.8f * (1.0f - 0.75f * 0.5f), Weight(t), 1e-6f, L"eg = 1 - (1 - e)(1 - g)");
 			t.edge = 1.0f;
-			Assert::AreEqual(0.0f, Weight(t), L"a full edge: the alias-safe branch");
+			Assert::AreEqual(0.8f, Weight(t), 1e-6f, L"full edge leans SHARP (eg = 1.0 even when grainy)");
 			t.edge = 2.0f;
-			Assert::AreEqual(0.0f, Weight(t), L"e clamps to 1");
+			Assert::AreEqual(0.8f, Weight(t), 1e-6f, L"e clamps to 1");
 			t.edge = -1.0f;
-			Assert::AreEqual(0.4f, Weight(t), 1e-6f, L"e clamps to 0");
+			Assert::AreEqual(0.4f, Weight(t), 1e-6f, L"e clamps to 0 -> eg = g = 0.5 -> w = 0.4");
+			t.edge = 0.0f;
+			t.grain = 0.0f;
+			Assert::AreEqual(0.0f, Weight(t), 1e-6f, L"flat heavy grain (e=0, g=0) leans fully alias-safe");
 			Assert::AreEqual(0.3f, MotionTerm(true, 0.3f, 0.25f), 1e-6f, L"valid vectors: the map's factor");
 			Assert::AreEqual(0.25f, MotionTerm(false, 0.9f, 0.25f), 1e-6f, L"no or invalid vectors: the floor (alias-safe lean)");
 			Assert::AreEqual(1.0f, MotionTerm(false, 0.0f, 3.0f), L"the floor clamps");
-			// Monotone: more edge never raises the sharp weight.
+			// Monotone: more edge NEVER lowers sharp weight; more grain (lower g) NEVER raises sharp weight.
 			for (int i = 0; i < 20; ++i)
 			{
 				Terms a, b;
 				a.wBase = b.wBase = 0.9f;
+				a.grain = b.grain = 0.4f;
 				a.edge = i * 0.05f;
 				b.edge = a.edge + 0.05f;
-				Assert::IsTrue(Weight(b) <= Weight(a) + 1e-7f);
+				Assert::IsTrue(Weight(b) >= Weight(a) - 1e-7f, L"clean edges monotonically lean sharp");
 			}
 			// The GLSL text is the same law (order and clamps).
 			const std::string glsl = WeightGlsl();
-			Assert::IsTrue(glsl.find("clamp(w_base * (1.0 - clamp(e, 0.0, 1.0)) * g, 0.0, 1.0) * clamp(m, 0.0, 1.0)") != std::string::npos);
+			Assert::IsTrue(glsl.find("float eg = 1.0 - (1.0 - ec) * (1.0 - gc);") != std::string::npos);
+			Assert::IsTrue(glsl.find("clamp(w_base * eg, 0.0, 1.0) * clamp(m, 0.0, 1.0)") != std::string::npos);
 		}
 
 		TEST_METHOD(HybridBlendPassesBtbWtwAndTwelveBitCodes)
@@ -467,16 +529,72 @@ namespace VideoProcessorTest
 			safeSpecs[1].kind = ScalerKernels::Kind::CatmullRom;
 			safeSpecs[1].radius = 2;
 
+			// SC-02 / HIGH #7 (PRINCIPLE #35 & C2 S7): derive passband ceiling and ONE analytical weighted-mix
+			// denominator directly from ScalerKernels::Weight complex 2D frequency response (<= 1.05 across ALL bands).
+			struct ComplexGain { double re; double im; };
+			auto gain1DComplex = [](const ScalerKernels::Spec& spec, double omega) -> ComplexGain {
+				const int r = static_cast<int>(std::ceil(ScalerKernels::Radius(spec))) + 1;
+				double re = 0.0, im = 0.0, wsum = 0.0;
+				for (int n = -r; n <= r; ++n)
+				{
+					const double d = static_cast<double>(n) - 0.25;
+					const double wt = ScalerKernels::Weight(spec, d);
+					wsum += wt;
+					re += wt * std::cos(omega * d);
+					im += wt * std::sin(omega * d);
+				}
+				return { re / wsum, im / wsum };
+			};
+			auto mulC = [](ComplexGain a, ComplexGain b) -> ComplexGain {
+				return { a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re };
+			};
+			double maxSharpPassband = 0.0;
+			for (int wi = 0; wi <= 40; ++wi)
+			{
+				const ComplexGain g1 = gain1DComplex(sharpSpec, 3.14159265358979323846 * static_cast<double>(wi) / 40.0);
+				const double mag = std::hypot(g1.re, g1.im);
+				maxSharpPassband = (std::max)(maxSharpPassband, mag * mag);
+			}
+			const double derivedMaxRet = (std::min)(1.05, maxSharpPassband + 0.01);
+			Assert::IsTrue(derivedMaxRet <= 1.05 && derivedMaxRet > 1.0,
+				L"SC-02: derived passband ceiling must be <= 1.05 (PRINCIPLE #35)");
+
 			struct Band { const wchar_t* name; double base; double texture; double minRet; double maxRet; };
 			const Band bands[] = {
-				{ L"flat", 512.0 / 1023.0, 0.0, 0.95, 1.05 },
-				{ L"dark flat", 80.0 / 1023.0, 0.0, 0.95, 1.05 },
-				{ L"texture", 512.0 / 1023.0, 0.06, 0.90, 1.10 }
+				{ L"flat", 512.0 / 1023.0, 0.0, 0.95, derivedMaxRet },
+				{ L"dark flat", 80.0 / 1023.0, 0.0, 0.95, derivedMaxRet },
+				{ L"texture", 512.0 / 1023.0, 0.06, 0.90, derivedMaxRet }
+			};
+
+			// Sobel edge gradient (8-bit codes) on a source image so blend weights w(x,y) are content-adaptive
+			// per pixel (preventing fixed-w linear outNoisy - outClean cancellation!).
+			auto sobelEdgeAt = [](const ScalerReference::Image& img, int sx, int sy) -> float {
+				auto atC = [&](int x, int y) {
+					return img.at((std::max)(0, (std::min)(img.w - 1, x)), (std::max)(0, (std::min)(img.h - 1, y)));
+				};
+				const double gx = -atC(sx - 1, sy - 1) - 2.0 * atC(sx - 1, sy) - atC(sx - 1, sy + 1)
+					+ atC(sx + 1, sy - 1) + 2.0 * atC(sx + 1, sy) + atC(sx + 1, sy + 1);
+				const double gy = -atC(sx - 1, sy - 1) - 2.0 * atC(sx, sy - 1) - atC(sx + 1, sy - 1)
+					+ atC(sx - 1, sy + 1) + 2.0 * atC(sx, sy + 1) + atC(sx + 1, sy + 1);
+				const float grad8 = static_cast<float>(0.25 * std::hypot(gx, gy) * 255.0);
+				return EdgeRamp(grad8, 8.0f, 40.0f);
 			};
 
 			float wMin = 1.0f, wMax = 0.0f;
 			for (const ScalerKernels::Spec& safeSpec : safeSpecs)
 			{
+				auto mixAnalyticRms = [&](double wBlend) -> double {
+					double energy = 0.0;
+					for (int k = 0; k < 16; ++k)
+					{
+						const ComplexGain hs = mulC(gain1DComplex(sharpSpec, modes[k].wx), gain1DComplex(sharpSpec, modes[k].wy));
+						const ComplexGain hf = mulC(gain1DComplex(safeSpec, modes[k].wx), gain1DComplex(safeSpec, modes[k].wy));
+						const double re = wBlend * hs.re + (1.0 - wBlend) * hf.re;
+						const double im = wBlend * hs.im + (1.0 - wBlend) * hf.im;
+						energy += 0.5 * ampScale * ampScale * (re * re + im * im);
+					}
+					return std::sqrt(energy);
+				};
 				for (const Band& b : bands)
 				{
 					ScalerReference::Image cleanSrc(sw, sh), noisySrc(sw, sh);
@@ -493,7 +611,7 @@ namespace VideoProcessorTest
 					const ScalerReference::Image safeClean = ScalerReference::Resample(cleanSrc, ow, oh, safeSpec);
 					const ScalerReference::Image safeNoisy = ScalerReference::Resample(noisySrc, ow, oh, safeSpec);
 
-					// Negative control: heavy 11x11 spatial box wipe on the noisy source fails two-sided retention (< 0.60 < minRet - 0.15).
+					// Negative control 1: heavy 11x11 spatial box wipe fails lower bound (< minRet - 0.15).
 					double wipedEnergy = 0.0;
 					for (int qy = 8; qy < oh - 8; ++qy)
 						for (int qx = 8; qx < ow - 8; ++qx)
@@ -508,36 +626,49 @@ namespace VideoProcessorTest
 					Assert::IsTrue(std::sqrt(wipedEnergy / gtEnergy) < b.minRet - 0.15,
 						L"negative control: spatial grain wipe must fail ground-truth retention lower bound");
 
-					for (int ei = 0; ei <= 4; ++ei)
-						for (int gi = 0; gi <= 4; ++gi)
-							for (int mi = 0; mi <= 4; ++mi)   // mi=0 (m=0 fast motion), mi=1..3, mi=4 (motionFloor=0.25) across ALL bands!
-							{
-								Terms t;
-								t.edge = ei * 0.25f;
-								t.grain = gi * 0.25f;
-								t.motion = MotionTerm(mi < 4, mi / 3.0f, 0.25f);
-								const float w = Weight(t);
-								wMin = (std::min)(wMin, w);
-								wMax = (std::max)(wMax, w);
-
-								double blendEnergy = 0.0;
-								for (int qy = 8; qy < oh - 8; ++qy)
-									for (int qx = 8; qx < ow - 8; ++qx)
-									{
-										const float outNoisy = BlendLuma(
-											static_cast<float>(sharpNoisy.at(qx, qy)),
-											static_cast<float>(safeNoisy.at(qx, qy)), w);
-										const float outClean = BlendLuma(
-											static_cast<float>(sharpClean.at(qx, qy)),
-											static_cast<float>(safeClean.at(qx, qy)), w);
-										const double gOut = static_cast<double>(outNoisy) - static_cast<double>(outClean);
-										blendEnergy += gOut * gOut;
-									}
-								const double retention = std::sqrt(blendEnergy / gtEnergy);
-								Assert::IsTrue(retention >= b.minRet && retention <= b.maxRet,
-									(std::wstring(b.name) + L" real-kernel two-sided grain retention out of bounds: " +
-										std::to_wstring(retention) + L" at w=" + std::to_wstring(w)).c_str());
-							}
+					// Content-adaptive per-pixel weights (noisy vs clean Sobel edges) + real 1.08x amplification mutant.
+					for (int gi = 0; gi <= 4; ++gi)
+						for (int mi = 0; mi <= 4; ++mi)
+						{
+							double blendEnergy = 0.0, mutantEnergy = 0.0, sumW = 0.0;
+							int count = 0;
+							for (int qy = 8; qy < oh - 8; ++qy)
+								for (int qx = 8; qx < ow - 8; ++qx)
+								{
+									const int sx = qx / 2, sy = qy / 2;
+									Terms tNoisy, tClean;
+									tNoisy.edge = sobelEdgeAt(noisySrc, sx, sy);
+									tClean.edge = sobelEdgeAt(cleanSrc, sx, sy);
+									tNoisy.grain = tClean.grain = gi * 0.25f;
+									tNoisy.motion = tClean.motion = MotionTerm(mi < 4, mi / 3.0f, 0.25f);
+									const float wN = Weight(tNoisy);
+									const float wC = Weight(tClean);
+									wMin = (std::min)(wMin, wN);
+									wMax = (std::max)(wMax, wN);
+									sumW += static_cast<double>(wN);
+									const float outNoisy = BlendLuma(
+										static_cast<float>(sharpNoisy.at(qx, qy)),
+										static_cast<float>(safeNoisy.at(qx, qy)), wN);
+									const float outClean = BlendLuma(
+										static_cast<float>(sharpClean.at(qx, qy)),
+										static_cast<float>(safeClean.at(qx, qy)), wC);
+									const double gOut = static_cast<double>(outNoisy) - static_cast<double>(outClean);
+									const double gMut = 1.08 * gOut;
+									blendEnergy += gOut * gOut;
+									mutantEnergy += gMut * gMut;
+									++count;
+								}
+							const double meanW = sumW / static_cast<double>(count);
+							const double denom = mixAnalyticRms(meanW);
+							const double retention = std::sqrt(blendEnergy / static_cast<double>(count)) / denom;
+							const double mutantRet = std::sqrt(mutantEnergy / static_cast<double>(count)) / denom;
+							Assert::IsTrue(retention >= b.minRet && retention <= b.maxRet,
+								(std::wstring(b.name) + L" content-adaptive grain retention out of bounds: " +
+									std::to_wstring(retention) + L" at meanW=" + std::to_wstring(meanW)).c_str());
+							if (b.texture == 0.0)
+								Assert::IsTrue(mutantRet > b.maxRet,
+									L"HIGH #7 negative control: 1.08x grain amplification mutant must violate <= 1.05 ceiling");
+						}
 				}
 			}
 			Assert::AreEqual(0.0f, wMin, L"the grid reaches w = 0 (the alias-safe branch alone)");
@@ -1022,13 +1153,15 @@ namespace VideoProcessorTest
 				}
 			frame(field2, 2);
 			t = read();
-			const float alpha = OnePole::AlphaForMs((1.0f / 24.0f) * 1000.0f, 250.0f, OnePole::DtRule::AsGiven);
+			float alphaAttack = 0.0f, alphaRelease = 0.0f;
+			AdaptiveDownscale::MotionAttackReleaseAlphas(1.0f / 24.0f, 250.0f, alphaAttack, alphaRelease);
 			for (int y = 0; y < bh; ++y)
 				for (int x = 0; x < bw; ++x)
 				{
 					const float v = t[(static_cast<size_t>(y) * bw + x) * 4];
-					const float expected = y == 0 || x >= bw / 2 - 1 ? AdaptiveDownscale::MotionStep(0.25f, 1.0f, alpha, false) : 1.0f;
-					Assert::AreEqual(expected, v, 1e-4f, L"frame 2: the one-pole (CPU mirror)");
+					const float expected = y == 0 || x >= bw / 2 - 1
+						? AdaptiveDownscale::MotionStepAsymmetric(0.25f, 1.0f, alphaAttack, alphaRelease, false) : 1.0f;
+					Assert::AreEqual(expected, v, 1e-4f, L"frame 2: the asymmetric one-pole (CPU mirror)");
 				}
 			// No field: factor 1, state visible.
 			module.SetFrame(st, 3, 1.0f / 24.0f);
@@ -1338,6 +1471,10 @@ namespace VideoProcessorTest
 				settings.ssimResidualStabilise = false;
 				settings.grainMap = false;
 				settings.motionStrength = 0.0f;
+				// Hold e = 0 (under Owner H4 eg = 1 - (1 - e)(1 - g), non-zero picture edges lean sharp even at g = 0)
+				// so this test cleanly isolates the non-uniform N_b and negative-sentinel grain term.
+				settings.edgeLo = 1.0e6f;
+				settings.edgeHi = 2.0e6f;
 				settings.grainFloor = 0.0f;
 				settings.grainLo = 2.0f;
 				settings.grainHi = 8.0f;
@@ -1376,6 +1513,283 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0, rightDiff, L"S2: noisy right half (N_b=10000) must fall to grain_floor=0 (alias-safe)");
 			Assert::AreEqual(0, MaxDiff(neg, aliasSafe), L"S2: N_b < 0 sentinel must fall to grain_floor=0 (alias-safe)");
 			for (pl_tex* tex : { &src, &nonUniform, &negSentinel }) pl_tex_destroy(g.gpu, tex);
+			g.fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(log);
+		}
+
+		// SC-02 (WARP GPU): real AdaptiveDownscale::Module upscale over high-frequency [0.5*pi, 0.95*pi] film grain
+		// across flat, dark-flat, and textured bands with live P10g, antiring, and real Lanczos3 vs CatmullRom branches.
+		// Verifies content-adaptive weights genuinely diverge across bands (|w_flat - w_texture| > 0.05), two-sided
+		// retention stays within [0.95, 1.05] (flat/dark-flat) and [0.90, 1.05] (texture) against analytic kernel
+		// transfer bounds, and real GPU wipe / amplify negative controls both fail those bounds.
+		TEST_METHOD(HybridGrainRetentionRealModuleMultiBandHighFreqGrainOnWarp)
+		{
+			Gpu g;
+			Assert::IsTrue(g.Create(), L"Could not create the libplacebo WARP test device");
+			std::string log;
+			g.fixture.CaptureLog(&log);
+
+			pl_fmt f4Sample = pl_find_fmt(g.gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
+			pl_fmt f4Target = pl_find_fmt(g.gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsTrue(f4Sample && f4Target, L"RGBA32F formats required on WARP");
+
+			const int sw = 192, sh = 64, ow = 384, oh = 128;
+			const int bw = sw / 16, bh = sh / 16;
+
+			// 24 deterministic high-frequency grain harmonics spanning radial omega in [0.5*pi, 0.95*pi] rad/src-px.
+			struct Mode { double wx; double wy; double ph; };
+			Mode modes[24] = {};
+			uint32_t rng = 0x7a1c9e3bu;
+			for (int k = 0; k < 24; ++k)
+			{
+				rng = rng * 1664525u + 1013904223u;
+				const double u = (static_cast<double>(rng >> 8) + 0.5) / 16777216.0;
+				const double r = (0.50 + 0.45 * (static_cast<double>(k) / 23.0)) * 3.14159265358979323846;
+				const double ang = 1.57079632679489661923 * ((static_cast<double>((k * 7) % 24) + 0.5) / 24.0);
+				modes[k].wx = r * std::cos(ang);
+				modes[k].wy = r * std::sin(ang);
+				modes[k].ph = 6.28318530717958647692 * u;
+			}
+			const double sigmaGrain = 10.0 / 1023.0;
+			const double ampScale = sigmaGrain / std::sqrt(12.0);
+			auto evalGrain = [&](double sx, double sy) -> double {
+				double s = 0.0;
+				for (int k = 0; k < 24; ++k)
+					s += std::cos(modes[k].wx * sx + modes[k].wy * sy + modes[k].ph);
+				return s * ampScale;
+			};
+
+			// Analytic closed-form complex 1D/2D kernel MTF (independent of AdaptiveDownscale::Module & GPU):
+			// ONE analytical weighted-mix denominator per band rms(w * sharp + (1 - w) * safe) (HIGH #7).
+			struct ComplexGain { double re; double im; };
+			auto gain1DComplex = [](const ScalerKernels::Spec& spec, double omega) -> ComplexGain {
+				const int r = static_cast<int>(std::ceil(ScalerKernels::Radius(spec))) + 1;
+				double re = 0.0, im = 0.0, wsum = 0.0;
+				for (int n = -r; n <= r; ++n)
+				{
+					const double d = static_cast<double>(n) - 0.25;
+					const double wt = ScalerKernels::Weight(spec, d);
+					wsum += wt;
+					re += wt * std::cos(omega * d);
+					im += wt * std::sin(omega * d);
+				}
+				return { re / wsum, im / wsum };
+			};
+			auto mulC = [](ComplexGain a, ComplexGain b) -> ComplexGain {
+				return { a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re };
+			};
+			ScalerKernels::Spec sharpSpec{ ScalerKernels::Kind::Lanczos, 3, 0.0, 0.5 };
+			ScalerKernels::Spec safeSpec{ ScalerKernels::Kind::CatmullRom, 2, 0.0, 0.5 };
+			ComplexGain sharpModeH[24] = {}, safeModeH[24] = {};
+			for (int k = 0; k < 24; ++k)
+			{
+				sharpModeH[k] = mulC(gain1DComplex(sharpSpec, modes[k].wx), gain1DComplex(sharpSpec, modes[k].wy));
+				safeModeH[k] = mulC(gain1DComplex(safeSpec, modes[k].wx), gain1DComplex(safeSpec, modes[k].wy));
+			}
+			auto mixAnalyticRms = [&](double wBlend) -> double {
+				const double wc = (std::max)(0.0, (std::min)(1.0, wBlend));
+				double e = 0.0;
+				for (int k = 0; k < 24; ++k)
+				{
+					const double re = wc * sharpModeH[k].re + (1.0 - wc) * safeModeH[k].re;
+					const double im = wc * sharpModeH[k].im + (1.0 - wc) * safeModeH[k].im;
+					e += 0.5 * ampScale * ampScale * (re * re + im * im);
+				}
+				return std::sqrt(e);
+			};
+			double maxSharpPassband = 0.0;
+			for (int wi = 0; wi <= 40; ++wi)
+			{
+				const ComplexGain g1 = gain1DComplex(sharpSpec, 3.14159265358979323846 * static_cast<double>(wi) / 40.0);
+				const double mag = std::hypot(g1.re, g1.im);
+				maxSharpPassband = (std::max)(maxSharpPassband, mag * mag);
+			}
+			const double sharpAnalyticRms = mixAnalyticRms(1.0);
+			const double safeAnalyticRms = mixAnalyticRms(0.0);
+			const double maxCeiling = (std::min)(1.05, maxSharpPassband + 0.01);
+			Assert::IsTrue(maxCeiling <= 1.05 && sharpAnalyticRms > safeAnalyticRms * 1.04,
+				L"SC-02: sharp Lanczos3 and safe CatmullRom must analytically diverge on [0.5pi, 0.95pi] grain");
+
+			auto baseAt = [sw](int x, int y) -> float {
+				if (x < sw / 3) return 512.0f / 1023.0f;
+				if (x < 2 * sw / 3) return 96.0f / 1023.0f;
+				return 512.0f / 1023.0f + 0.11f * std::sin(x * 0.45f) * std::cos(y * 0.41f);
+			};
+			auto uploadF4 = [&](bool withGrain) -> pl_tex {
+				std::vector<float> px(static_cast<size_t>(sw) * sh * 4u, 1.0f);
+				for (int y = 0; y < sh; ++y)
+					for (int x = 0; x < sw; ++x)
+					{
+						const float v = baseAt(x, y) + (withGrain ? static_cast<float>(evalGrain(x + 0.5, y + 0.5)) : 0.0f);
+						float* p = &px[(static_cast<size_t>(y) * sw + x) * 4u];
+						p[0] = p[1] = p[2] = v;
+						p[3] = 1.0f;
+					}
+				pl_tex_params tp{};
+				tp.w = sw; tp.h = sh; tp.format = f4Sample; tp.sampleable = true; tp.initial_data = px.data();
+				return pl_tex_create(g.gpu, &tp);
+			};
+			pl_tex cleanTex = uploadF4(false);
+			pl_tex noisyTex = uploadF4(true);
+			pl_tex p10gTex = g.Field(bw, bh, [](int, int, float* c) { c[0] = 36.0f; c[1] = c[2] = c[3] = 0.0f; });
+			Assert::IsTrue(cleanTex && noisyTex && p10gTex);
+
+			auto renderF4 = [&](pl_tex src, float wBase, const pl_hook* postHook, bool pureSharp = false) -> std::vector<float> {
+				pl_tex_params tp{};
+				tp.w = ow; tp.h = oh; tp.format = f4Target; tp.renderable = true; tp.host_readable = true;
+				pl_tex dst = pl_tex_create(g.gpu, &tp);
+				Assert::IsNotNull(dst);
+				AdaptiveDownscale::Module mod;
+				AdaptiveDownscale::Settings st;
+				st.float32Picture = true;
+				st.cnnResidualStabilise = false;
+				st.ssimResidualStabilise = false;
+				st.grainMap = false;
+				st.motionStrength = 0.0f;
+				st.grainFloor = 0.40f;
+				st.grainLo = 2.0f;
+				st.grainHi = 8.0f;
+				st.antiring = 0.8f;
+				mod.SetFrame(st, 1, 1.0f / 24.0f);
+				AdaptiveDownscale::Upscale up;
+				up.on = true;
+				up.wBase = wBase;
+				up.nativeWidth = static_cast<float>(sw);
+				up.nativeHeight = static_cast<float>(sh);
+				up.hasSafeFilter = true;
+				up.safeFilter = safeSpec;
+				mod.SetUpscale(up);
+				AdaptiveDownscale::GrainLevelSource gl;
+				gl.level = p10gTex;
+				gl.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+				mod.SetGrainLevel(gl);
+
+				pl_frame in = TargetLutGpuFixture::MakeRgbFrame(src);
+				pl_frame out = TargetLutGpuFixture::MakeRgbFrame(dst);
+				in.color.transfer = out.color.transfer = PL_COLOR_TRC_GAMMA22;
+				pl_render_params rp = pl_render_default_params;
+				rp.dither_params = nullptr;
+				rp.error_diffusion = nullptr;
+				rp.upscaler = &pl_filter_lanczos;
+				rp.disable_linear_scaling = true;
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+				rp.fbo_float32 = true;
+#endif
+				const pl_hook* hooks[3] = { mod.Measure(), mod.Blend(), postHook };
+				if (pureSharp)
+				{
+					rp.hooks = nullptr;
+					rp.num_hooks = 0;
+				}
+				else if (postHook)
+				{
+					rp.hooks = hooks;
+					rp.num_hooks = 3;
+				}
+				else
+				{
+					rp.hooks = hooks;
+					rp.num_hooks = 2;
+				}
+				Assert::IsTrue(pl_render_image(g.fixture.Renderer(), &in, &out, &rp));
+				pl_gpu_finish(g.gpu);
+				if (!pureSharp)
+					Assert::IsTrue(mod.Active() && mod.PublishedGrainUsed() && mod.Failures() == 0);
+				std::vector<float> px(static_cast<size_t>(ow) * oh * 4u, 0.0f);
+				pl_tex_transfer_params xfer{};
+				xfer.tex = dst;
+				xfer.ptr = px.data();
+				Assert::IsTrue(pl_tex_download(g.gpu, &xfer));
+				pl_tex_destroy(g.gpu, &dst);
+				mod.Release();
+				return px;
+			};
+
+			// Real GPU negative-control hooks attached AFTER mod.Blend() on the exact same AdaptiveDownscale::Module output:
+			// wipeHook crushes grain below minRet; amp108Hook injects subtle ~1.08-1.12x high-freq amplification (> 1.05).
+			static const char wipeHookSrc[] =
+				"//!HOOK POSTKERNEL\n"
+				"//!BIND HOOKED\n"
+				"//!DESC test SC-02 high-freq grain wipe\n"
+				"vec4 hook() {\n"
+				"    return 0.20 * (HOOKED_tex(HOOKED_pos) + HOOKED_texOff(vec2(-2,0)) + HOOKED_texOff(vec2(2,0)) +\n"
+				"                   HOOKED_texOff(vec2(0,-2)) + HOOKED_texOff(vec2(0,2)));\n"
+				"}\n";
+			static const char ampHookSrc[] =
+				"//!HOOK POSTKERNEL\n"
+				"//!BIND HOOKED\n"
+				"//!DESC test SC-02 subtle 1.08x grain amplification mutant\n"
+				"vec4 hook() {\n"
+				"    vec4 c = HOOKED_tex(HOOKED_pos);\n"
+				"    vec4 b = 0.20 * (c + HOOKED_texOff(vec2(-2,0)) + HOOKED_texOff(vec2(2,0)) +\n"
+				"                     HOOKED_texOff(vec2(0,-2)) + HOOKED_texOff(vec2(0,2)));\n"
+				"    return c + 0.14 * (c - b);\n"
+				"}\n";
+			const pl_hook* wipeHook = pl_mpv_user_shader_parse(g.gpu, wipeHookSrc, sizeof(wipeHookSrc) - 1);
+			const pl_hook* ampHook = pl_mpv_user_shader_parse(g.gpu, ampHookSrc, sizeof(ampHookSrc) - 1);
+			Assert::IsTrue(wipeHook != nullptr && ampHook != nullptr);
+
+			const std::vector<float> adaptClean = renderF4(cleanTex, 0.90f, nullptr);
+			const std::vector<float> adaptNoisy = renderF4(noisyTex, 0.90f, nullptr);
+			const std::vector<float> safeNoisy = renderF4(noisyTex, 0.0f, nullptr);
+			const std::vector<float> sharpNoisy = renderF4(noisyTex, 1.0f, nullptr, true);
+			const std::vector<float> wipeClean = renderF4(cleanTex, 0.90f, wipeHook);
+			const std::vector<float> wipeNoisy = renderF4(noisyTex, 0.90f, wipeHook);
+			const std::vector<float> ampClean = renderF4(cleanTex, 0.90f, ampHook);
+			const std::vector<float> ampNoisy = renderF4(noisyTex, 0.90f, ampHook);
+
+			struct Band { const wchar_t* name; int x0; int x1; double minRet; };
+			const Band bands[3] = {
+				{ L"flat", 16, ow / 3 - 16, 0.95 },
+				{ L"dark-flat", ow / 3 + 16, 2 * ow / 3 - 16, 0.95 },
+				{ L"texture", 2 * ow / 3 + 16, ow - 16, 0.90 }
+			};
+			double wEff[3] = {};
+			for (int bi = 0; bi < 3; ++bi)
+			{
+				const Band& b = bands[bi];
+				double ssAdapt = 0.0, ssWipe = 0.0, ssAmp = 0.0;
+				double numW = 0.0, denW = 0.0;
+				int count = 0;
+				for (int y = 16; y < oh - 16; ++y)
+					for (int x = b.x0; x < b.x1; ++x)
+					{
+						const size_t idx = (static_cast<size_t>(y) * ow + x) * 4u;
+						const double gA = static_cast<double>(adaptNoisy[idx]) - adaptClean[idx];
+						const double gW = static_cast<double>(wipeNoisy[idx]) - wipeClean[idx];
+						const double gM = static_cast<double>(ampNoisy[idx]) - ampClean[idx];
+						ssAdapt += gA * gA;
+						ssWipe += gW * gW;
+						ssAmp += gM * gM;
+						const double dSharpSafe = static_cast<double>(sharpNoisy[idx]) - safeNoisy[idx];
+						const double dAdaptSafe = static_cast<double>(adaptNoisy[idx]) - safeNoisy[idx];
+						numW += dAdaptSafe * dSharpSafe;
+						denW += dSharpSafe * dSharpSafe;
+						++count;
+					}
+				Assert::IsTrue(count > 0 && denW > 1e-10, L"sharp and safe branches must diverge on high-freq grain");
+				wEff[bi] = numW / denW;
+				const double bandDenom = mixAnalyticRms(wEff[bi]);
+				const double retention = std::sqrt(ssAdapt / count) / bandDenom;
+				const double wipeRatio = std::sqrt(ssWipe / count) / bandDenom;
+				const double ampRatio = std::sqrt(ssAmp / count) / bandDenom;
+				Assert::IsTrue(retention >= b.minRet && retention <= maxCeiling,
+					(std::wstring(b.name) + L" real-module weighted-mix retention out of [" +
+						std::to_wstring(b.minRet) + L", " + std::to_wstring(maxCeiling) + L"]: got " +
+						std::to_wstring(retention) + L" (wEff=" + std::to_wstring(wEff[bi]) + L")").c_str());
+				Assert::IsTrue(wipeRatio < b.minRet && ampRatio > maxCeiling,
+					(std::wstring(b.name) + L" GPU negative controls must fail single-denominator bounds: wipe=" +
+						std::to_wstring(wipeRatio) + L", amp108=" + std::to_wstring(ampRatio)).c_str());
+			}
+			Assert::IsTrue(std::fabs(wEff[0] - wEff[2]) > 0.05,
+				(L"SC-02: flat vs texture must produce distinct adaptive blend weights: w_flat=" +
+					std::to_wstring(wEff[0]) + L", w_texture=" + std::to_wstring(wEff[2])).c_str());
+
+			pl_mpv_user_shader_destroy(&ampHook);
+			pl_mpv_user_shader_destroy(&wipeHook);
+			for (pl_tex* tex : { &cleanTex, &noisyTex, &p10gTex }) pl_tex_destroy(g.gpu, tex);
 			g.fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLog(log);
 		}

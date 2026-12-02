@@ -19,6 +19,7 @@
 #include <VP-V/segments/EntranceSegment.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -71,9 +72,6 @@ namespace VideoProcessorTest
 	TEST_CLASS(RebaseOwnerFillsTests)
 	{
 	public:
-		BEGIN_TEST_METHOD_ATTRIBUTE(P0RebaseDecisionSerialises256BytesAndPreviewsFadeWithoutMutating)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(P0RebaseDecisionSerialises256BytesAndPreviewsFadeWithoutMutating)
 		{
 			int host = 0;
@@ -167,9 +165,6 @@ namespace VideoProcessorTest
 			Assert::IsFalse(VpRebase::OwnerFills::HasDecision(&host));
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(P6EntranceAheadComputesOnceAtZeroExtraVramAndDeclinesMissingChroma)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(P6EntranceAheadComputesOnceAtZeroExtraVramAndDeclinesMissingChroma)
 		{
 			int host = 0;
@@ -871,6 +866,230 @@ namespace VideoProcessorTest
 			Assert::AreEqual(96, pbPostSeal->tex[0]->params.w, L"Slice 3 HIGH-01: ProcessedB must use P0 factorX (0.75 -> 96)");
 			Assert::AreEqual(96, pbPostSeal->tex[0]->params.h, L"Slice 3 HIGH-01: ProcessedB must use P0 factorY (0.75 -> 96)");
 			Assert::AreEqual(sourceRebase.Kernel(), -1, L"SourceRebase::ApplyWithKernel must restore caller kernel after per-call override");
+
+			seg.ReleaseDevice(gpu);
+			sourceRebase.Release(gpu);
+			pl_tex_destroy(gpu, &rawLuma);
+			pl_tex_destroy(gpu, &rawChroma);
+			pl_dispatch_destroy(&dispatch);
+		}
+
+		// SC-18 (CPU): P0 look-ahead fade progress advances strictly by source-PTS frame period
+		// (targetSeq - seq) * periodUs / fadeUs, completely independent of wall-clock delays.
+		TEST_METHOD(P0FadeProgressFollowsSourcePtsNotWallClock)
+		{
+			VpRebase::Decision d{};
+			d.seq = 100;
+			d.axis[VpRebase::kH].factor = 0.5;
+			d.axis[VpRebase::kH].from = 1.0;
+			d.axis[VpRebase::kH].weight = 0.1;
+			d.axis[VpRebase::kV].factor = 0.75;
+			d.axis[VpRebase::kV].from = 1.0;
+			d.axis[VpRebase::kV].weight = 0.2;
+
+			const double fadeUsH = 250000.0;
+			const double fadeUsV = 500000.0;
+			const double period24 = 41666.6666666667;   // 24 fps
+			const double period60 = 16666.6666666667;   // 60 fps
+
+			const VpRebase::Decision p1Before = VpRebase::OwnerFills::PreviewDecision(d, 102, fadeUsH, fadeUsV, period24);
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			const VpRebase::Decision p1After = VpRebase::OwnerFills::PreviewDecision(d, 102, fadeUsH, fadeUsV, period24);
+
+			const double expectedH = 0.1 + (2.0 * period24) / fadeUsH;
+			const double expectedV = 0.2 + (2.0 * period24) / fadeUsV;
+			Assert::AreEqual(expectedH, p1Before.axis[VpRebase::kH].weight, 1e-9,
+				L"SC-18: H fade progress must equal w0 + (dSeq * periodUs) / fadeUsH");
+			Assert::AreEqual(expectedV, p1Before.axis[VpRebase::kV].weight, 1e-9,
+				L"SC-18: V fade progress must equal w0 + (dSeq * periodUs) / fadeUsV");
+			Assert::AreEqual(p1Before.axis[VpRebase::kH].weight, p1After.axis[VpRebase::kH].weight, 1e-12,
+				L"SC-18: wall-clock delay must not perturb source-PTS fade progress");
+			Assert::AreEqual(p1Before.axis[VpRebase::kV].weight, p1After.axis[VpRebase::kV].weight, 1e-12,
+				L"SC-18: wall-clock delay must not perturb source-PTS V fade progress");
+
+			// Negative control: changing source frame period (24 fps vs 60 fps) changes per-frame fade step proportionally.
+			const VpRebase::Decision p60 = VpRebase::OwnerFills::PreviewDecision(d, 102, fadeUsH, fadeUsV, period60);
+			const double expectedH60 = 0.1 + (2.0 * period60) / fadeUsH;
+			Assert::AreEqual(expectedH60, p60.axis[VpRebase::kH].weight, 1e-9,
+				L"SC-18 negative control: 60 fps source period advances strictly slower per frame than 24 fps");
+			Assert::IsTrue(p1Before.axis[VpRebase::kH].weight - p60.axis[VpRebase::kH].weight > 0.15,
+				L"SC-18 negative control: 24 fps vs 60 fps fade delta must be measurable");
+		}
+
+		// SC-18 (WARP GPU): stateful ProcessedB with debandThreshold > 0, detailPulseRuns = true, and
+		// mismatched A (0.5 -> 64x64) vs B (0.75 -> 96x96) rebase factors isolates Frame A's live state.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ProcessBAsAWithDebandPulseAndMismatchedFactorPreservesFrameAIsolation)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ProcessBAsAWithDebandPulseAndMismatchedFactorPreservesFrameAIsolation)
+		{
+			struct LiveMemoDemand final : public Vpv::Hub::ISkeletonModule, public Vpv::Skeleton::IExternalDemand
+			{
+				const void* targetHost = nullptr;
+				std::shared_ptr<SkeletonMemo> memo;
+				const char* Name() const override { return "test.p6_sc18_stateful"; }
+				void* Query(const char* id) override
+				{
+					return (id && std::string(id) == Vpv::Skeleton::kExternalDemandQueryId)
+						? static_cast<Vpv::Skeleton::IExternalDemand*>(this) : nullptr;
+				}
+				void SetExternalDemand(const void*, const void*, const std::vector<ConsumerDecl>&, const std::vector<ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				Vpv::Skeleton::FrameMemo MemoFor(const void* h, uint64_t seq) override
+				{
+					Vpv::Skeleton::FrameMemo fm;
+					if (h == targetHost && memo) { fm.memo = memo; fm.seq = seq; }
+					return fm;
+				}
+			};
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"WARP libplacebo test device required");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch);
+
+			const int W = 128, H = 128;
+			std::vector<uint16_t> lumaData(size_t(W) * H, static_cast<uint16_t>(420u << 6));
+			std::vector<uint16_t> chromaData(size_t(W / 2) * (H / 2) * 2u, static_cast<uint16_t>(512u << 6));
+			pl_tex_params lp{};
+			lp.w = W; lp.h = H; lp.format = pl_find_named_fmt(gpu, "r16"); lp.sampleable = true; lp.initial_data = lumaData.data();
+			pl_tex_params cp{};
+			cp.w = W / 2; cp.h = H / 2; cp.format = pl_find_named_fmt(gpu, "rg16"); cp.sampleable = true; cp.initial_data = chromaData.data();
+			pl_tex rawLuma = pl_tex_create(gpu, &lp);
+			pl_tex rawChroma = pl_tex_create(gpu, &cp);
+			Assert::IsTrue(rawLuma && rawChroma);
+
+			pl_frame rawFrame{};
+			rawFrame.num_planes = 2;
+			rawFrame.planes[0].texture = rawLuma; rawFrame.planes[0].components = 1; rawFrame.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			rawFrame.planes[1].texture = rawChroma; rawFrame.planes[1].components = 2;
+			rawFrame.planes[1].component_mapping[0] = PL_CHANNEL_CB; rawFrame.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+			rawFrame.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			rawFrame.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			rawFrame.repr.bits.color_depth = 10;
+			rawFrame.repr.bits.sample_depth = 16;
+			rawFrame.color = pl_color_space_bt709;
+			rawFrame.crop = { 0.0f, 0.0f, float(W), float(H) };
+			pl_frame_set_chroma_location(&rawFrame, PL_CHROMA_CENTER);
+
+			int hostTag = 0;
+			const RebaseOwnerCleanupGuard guard(&hostTag);
+			std::shared_ptr<SkeletonMemo> memo = std::make_shared<SkeletonMemo>();
+			memo->SetHost(&hostTag);
+			memo->SetRenderThread(std::this_thread::get_id());
+			memo->SetGpuDispatcherPresent(false);
+			memo->SetGpuBudget(false, 0);
+			Assert::IsTrue(memo->RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu,
+				Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill()) == SkeletonMemo::Registration::Registered);
+			Assert::IsTrue(memo->RegisterOwnerFill(kP0RebaseDecision, AcquireForm::Cpu,
+				VpRebase::OwnerFills::kUnit, VpRebase::OwnerFills::MakeP0OwnerFill()) == SkeletonMemo::Registration::Registered);
+			Assert::IsTrue(memo->RegisterOwnerFill(kP6EntranceAhead, AcquireForm::Gpu,
+				VpRebase::OwnerFills::kUnit, VpRebase::OwnerFills::MakeP6OwnerFill()) == SkeletonMemo::Registration::Registered);
+
+			LiveMemoDemand* hubMod = new LiveMemoDemand();
+			hubMod->targetHost = &hostTag;
+			hubMod->memo = memo;
+			Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(hubMod));
+			struct LiveScopeGuard
+			{
+				const void* host;
+				explicit LiveScopeGuard(const void* h) : host(h) {}
+				~LiveScopeGuard()
+				{
+					Vpv::Hub::ForgetCurrentFrame(host);
+					Vpv::Hub::ResetThisThreadFrameForTesting();
+					Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				}
+			} scopeGuard(&hostTag);
+
+			WarpEntranceHost segHost(gpu, dispatch);
+			SourceRebase::Module sourceRebase;
+			VpDebander::Module debander;
+			DetailPulse::Module detailPulse;
+			PipelineSlots::Registry slots;
+			slots.SetComponent(PipelineSlots::Id::ScalingRebase, true);
+			slots.SetEnabled(PipelineSlots::Id::ScalingRebase, true);
+			bool entranceOnce = true;
+			double factor = 0.5, factorX = 0.5, fromFactor = 1.0, fromFactorX = 1.0;
+			double debandThreshold = 1.5;   // stateful deband threshold enabled
+			VpDebander::Params debandParams{};
+			DetailPulse::Params pulseParams{};
+			TextureRestore::Params restoreParams{};
+			bool pulseRuns = true, restoreRuns = false;   // stateful detailPulse active
+			std::string pulseInactive, restoreInactive;
+			uint64_t pulseAhead = 0;
+			EntranceSegment::Bindings bind{};
+			bind.sourceRebase = &sourceRebase;
+			bind.debander = &debander;
+			bind.detailPulse = &detailPulse;
+			bind.slots = &slots;
+			bind.entranceOnceSetting = &entranceOnce;
+			bind.rebaseFactor = &factor;
+			bind.rebaseFactorX = &factorX;
+			bind.rebaseFromFactor = &fromFactor;
+			bind.rebaseFromFactorX = &fromFactorX;
+			bind.debandThreshold = &debandThreshold;
+			bind.vpDebandParams = &debandParams;
+			bind.detailPulseParams = &pulseParams;
+			bind.textureRestoreParams = &restoreParams;
+			bind.detailPulseRuns = &pulseRuns;
+			bind.textureRestoreRuns = &restoreRuns;
+			bind.detailPulseInactive = &pulseInactive;
+			bind.textureRestoreInactive = &restoreInactive;
+			bind.detailPulseAheadSequence = &pulseAhead;
+
+			EntranceSegment::Segment seg(segHost, bind);
+			seg.BindHost(&hostTag);
+
+			std::vector<VpSkeleton::AheadDemand> demands;
+			for (const SkeletonMemo::AheadDemand& d : memo->ActiveAheadDemands())
+			{
+				VpSkeleton::AheadDemand ad;
+				ad.need = d.depth;
+				ad.consumer = d.by ? d.by : "entrance";
+				demands.push_back(ad);
+			}
+			QueueWindowTerms steady{};
+			steady.laneLead = 1;
+			steady.wired = QueueWindowTerms::kLaneLead | QueueWindowTerms::kHistory;
+			SetAheadConsumers(steady, demands);
+
+			// 1. Frame A (seq 70) runs at live factor 0.5 -> 64x64.
+			EntranceSegment::Request reqA{};
+			reqA.path = EntranceSegment::Path::Main;
+			reqA.sequence = 70;
+			reqA.source = &rawFrame;
+			pl_frame outA = rawFrame;
+			Assert::IsTrue(seg.Run(reqA, outA), L"SC-18: Frame A Run must succeed at live 0.5 factor");
+			Assert::AreEqual(64, outA.planes[0].texture->params.w);
+			Assert::AreEqual(64, outA.planes[0].texture->params.h);
+
+			// 2. Ahead Frame B (seq 71) carries mismatched P0 factor 0.75 (96x96) while debandThreshold > 0 & pulseRuns = true.
+			EntranceSegment::OfferBPlanes(&hostTag, 71, 1, rawFrame);
+			EntranceSegment::PublishSteadyP0Decision(&hostTag, 70, 0.75, 0.75, -1);
+			RendererExtension::FrameContext fc{};
+			fc.host = &hostTag;
+			fc.phase = RendererExtension::FramePhase::Entrance;
+			fc.seq = 70;
+			fc.nextSeq = 71;
+			Vpv::Hub::RecordCurrentFrame(fc);
+			memo->SetWindow(DeriveWindow(steady, 70, memo->Epoch()));
+			memo->OnSeal(70);
+			const EntranceSegment::OwnedEntrance* pb = seg.ProcessedB(rawFrame, 71, 70);
+			Assert::IsNotNull(pb, L"SC-18: ProcessedB with debandThreshold>0, pulseRuns=true, mismatched P0 factor must succeed");
+			Assert::IsNotNull(pb->tex[0]);
+			Assert::AreEqual(96, pb->tex[0]->params.w, L"SC-18: B must scale at P0 factor 0.75 (96)");
+			Assert::AreEqual(96, pb->tex[0]->params.h, L"SC-18: B must scale at P0 factor 0.75 (96)");
+
+			// 3. Negative control / isolation proof: Frame A's live bindings and subsequent repeat Run are uncorrupted (still 64x64)!
+			Assert::AreEqual(0.5, factor, 1e-9, L"SC-18: ProcessedB must never mutate Frame A's live rebaseFactor");
+			Assert::AreEqual(0.5, factorX, 1e-9, L"SC-18: ProcessedB must never mutate Frame A's live rebaseFactorX");
+			pl_frame outARepeat = rawFrame;
+			Assert::IsTrue(seg.Run(reqA, outARepeat), L"SC-18: Frame A repeat Run after ProcessedB must succeed");
+			Assert::AreEqual(64, outARepeat.planes[0].texture->params.w, L"SC-18: Frame A must remain 64x64 after B ran at 96x96");
+			Assert::AreEqual(64, outARepeat.planes[0].texture->params.h, L"SC-18: Frame A must remain 64x64 after B ran at 96x96");
 
 			seg.ReleaseDevice(gpu);
 			sourceRebase.Release(gpu);

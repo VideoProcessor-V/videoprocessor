@@ -185,11 +185,11 @@ namespace Vpv
 				{ K::Row, "adaptive_motion" }, { K::Row, "adaptive_motion_speed_lo" },
 				{ K::Row, "adaptive_motion_speed_hi" }, { K::Row, "adaptive_motion_floor" },
 				{ K::Row, "adaptive_motion_smooth_ms" } } },
-			{ "scaling", "upscale_branches", "4K route hybrid upscaler branches",
-				"Kernel choices and anti-ringing for the sharp and alias-safe branches of the 4K route upscaler (scaling.route_4k). Used only while 4K route pre-render upscale is on.", true, false, {
+			{ "scaling", "upscale_branches", "Hybrid upscaler branches",
+				"Kernel choices and anti-ringing for the sharp and alias-safe branches of the hybrid upscaler (scaling.output and scaling.route_4k). Used while grain-aware upscale or 4K route pre-render upscale is on.", true, false, {
 				{ K::Toggle, "upscale_sharp" }, { K::Toggle, "upscale_safe" },
 				{ K::Number, "upscale_sharp_antiring" } },
-				{ L::Feature, "4K route pre-render upscale", "upscale_route", nullptr, "off", "off" } },
+				{ L::Feature, "grain-aware upscale or 4K route pre-render upscale", "adaptive_upscale|upscale_route", nullptr, "off", "off" } },
 			{ "scaling", "steadiness", "Scaler steadiness (expert)",
 				"Keeps the SSIM and sharp upscaler branches' added detail steady along motion. Normal viewing never needs these.", true, false, {
 				{ K::Toggle, "ssim_residual_stabilise" }, { K::Toggle, "sharp_residual_stabilise" },

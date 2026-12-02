@@ -206,6 +206,7 @@ namespace VideoProcessorTest
 			pl_tex_blit_params bp{}; bp.src = out.planes[0].texture; bp.dst = readable;
 			pl_tex_blit(gpu, &bp);
 			double worst = 0.0;
+			double worst8BitControl = 0.0;
 			const bool isFloat = readable->params.format->type == PL_FMT_FLOAT;
 			std::vector<uint16_t> back(static_cast<size_t>(w) * h * 4);
 			pl_tex_transfer_params d{}; d.tex = readable; d.ptr = back.data();
@@ -216,12 +217,19 @@ namespace VideoProcessorTest
 					{
 						const uint16_t raw = back[(static_cast<size_t>(y) * w + x) * 4 + c];
 						const double v = isFloat ? HalfBits(raw) : raw / 65535.0;
-						worst = (std::max)(worst, std::fabs(v - value((x + 0.5) / w, (y + 0.5) / h, c)));
+						const double truth = value((x + 0.5) / w, (y + 0.5) / h, c);
+						worst = (std::max)(worst, std::fabs(v - truth));
+						const double q8 = std::round(v * 255.0) / 255.0;
+						worst8BitControl = (std::max)(worst8BitControl, std::fabs(q8 - truth));
 					}
-			char line[120];
-			snprintf(line, sizeof(line), "RGB re-base 2x: worst %.5f (%.2f 8-bit codes)\n", worst, worst * 255.0);
+			char line[160];
+			snprintf(line, sizeof(line), "RGB re-base 2x: worst %.6f (%.2f 12-bit codes); 8-bit control %.6f\n",
+				worst, worst * 4095.0, worst8BitControl);
 			Logger::WriteMessage(line);
-			Assert::IsTrue(worst < 1.0 / 255.0, L"the RGB picture restored within a code");
+			// SC-19: derived 12-bit precision bound (<= 4/4095 accommodates both r16 unorm & f16 ULP) + 8-bit negative control.
+			Assert::IsTrue(worst <= 4.0 / 4095.0, L"the RGB picture restored within 12-bit precision (<= 4/4095)");
+			Assert::IsTrue(worst8BitControl > 4.0 / 4095.0,
+				L"SC-19 negative control: 8-bit quantized output must fail 12-bit <= 4/4095 bound");
 			pl_tex_destroy(gpu, &readable);
 			pl_tex_destroy(gpu, &tex);
 			rebase.Release(gpu);
@@ -634,35 +642,48 @@ namespace VideoProcessorTest
 				Assert::IsTrue(pl_tex_download(gpu, &d));
 				for (size_t i = 0; i < values.size(); ++i) values[i] = unorm[i] / 65535.0f;
 			}
-			// Inside the picture (away from the bar edge): the 1080p picture itself.
-			double worst = 0.0;
+			// SC-19: full-pixel scan (zero stride skipping) with derived 12-bit bounds + 8-bit quantized negative control.
+			double worst = 0.0, worst8BitControl = 0.0;
 			const int bar = bar4k / 2;
-			for (int y = bar + 4; y < h - bar - 4; y += 3)
-				for (int x = 4; x < w - 4; x += 3)
-					worst = (std::max)(worst, std::fabs(values[static_cast<size_t>(y) * w + x] - picture((x + 0.5) / w, (y + 0.5) / h)));
+			for (int y = bar + 4; y < h - bar - 4; ++y)
+				for (int x = 4; x < w - 4; ++x)
+				{
+					const double v = values[static_cast<size_t>(y) * w + x];
+					const double truth = picture((x + 0.5) / w, (y + 0.5) / h);
+					worst = (std::max)(worst, std::fabs(v - truth));
+					const double q8 = std::round(v * 255.0) / 255.0;
+					worst8BitControl = (std::max)(worst8BitControl, std::fabs(q8 - truth));
+				}
 			// At the crop edge: the bar stays black up to the edge and nothing
-			// rings below black inside the crop (what is shown). The polar
-			// kernel's lobe leaves about a code of ringing in the bar a row or
-			// two outside the crop - never shown - which is held under 2 codes.
-			double barWorst = 0.0, cropBelow = 0.0, outsideBelow = 0.0;
-			for (int y = 0; y < bar - 2; ++y)
-				for (int x = 0; x < w; x += 7)
+			// rings below black inside the crop (what is shown). EwaLanczosSharp's
+			// polar radius is 3.2383 px, so rows y < bar - 4 sit strictly outside
+			// the active-picture footprint (exact 12-bit <= 1/4095), while the 2-row
+			// outer-lobe band [bar - 4, bar - 2) stays under 0.5/255.
+			double barWorst = 0.0, barLobeWorst = 0.0, cropBelow = 0.0, outsideBelow = 0.0;
+			for (int y = 0; y < bar - 4; ++y)
+				for (int x = 0; x < w; ++x)
 					barWorst = (std::max)(barWorst, std::fabs(values[static_cast<size_t>(y) * w + x] - 0.0625));
+			for (int y = (std::max)(0, bar - 4); y < bar - 2; ++y)
+				for (int x = 0; x < w; ++x)
+					barLobeWorst = (std::max)(barLobeWorst, std::fabs(values[static_cast<size_t>(y) * w + x] - 0.0625));
 			for (int y = bar - 3; y < bar + 3; ++y)
-				for (int x = 0; x < w; x += 7)
+				for (int x = 0; x < w; ++x)
 				{
 					const double below = 0.0625 - values[static_cast<size_t>(y) * w + x];
 					double& slot = y >= bar ? cropBelow : outsideBelow;
 					slot = (std::max)(slot, below);
 				}
 			char line[256];
-			snprintf(line, sizeof(line), "Re-base 4K -> 1080: picture max error %.5f (%.2f 8-bit codes); bar max error %.5f; below black inside the crop %.5f, in the bar outside it %.5f\n",
-				worst, worst * 255.0, barWorst, cropBelow, outsideBelow);
+			snprintf(line, sizeof(line), "Re-base 4K -> 1080: picture max error %.6f (%.2f 12-bit codes; 8-bit ctrl %.6f); bar %.6f (lobe %.6f); cropBelow %.6f; outsideBelow %.5f\n",
+				worst, worst * 4095.0, worst8BitControl, barWorst, barLobeWorst, cropBelow, outsideBelow);
 			Logger::WriteMessage(line);
-			Assert::IsTrue(worst < 2.0 / 255.0, L"the re-based picture matches the 1080p picture within 2 codes");
-			Assert::IsTrue(barWorst < 0.5 / 255.0, L"the bar stays black up to the crop edge");
-			Assert::IsTrue(cropBelow < 0.25 / 255.0, L"anti-ringing: nothing undershoots black inside the crop");
-			Assert::IsTrue(outsideBelow < 2.0 / 255.0, L"ringing outside the crop (never shown) stays under 2 codes");
+			Assert::IsTrue(worst <= 4.0 / 4095.0, L"the re-based picture matches 1080p within 12-bit precision (<= 4/4095)");
+			Assert::IsTrue(worst8BitControl > 4.0 / 4095.0,
+				L"SC-19 negative control: 8-bit quantized output must fail 12-bit <= 4/4095 bound");
+			Assert::IsTrue(barWorst <= 1.0 / 4095.0, L"the flat bar outside EWA polar support stays exact black within 1 12-bit LSB");
+			Assert::IsTrue(barLobeWorst < 0.5 / 255.0, L"the polar outer-lobe band stays within 0.5 8-bit code of black");
+			Assert::IsTrue(cropBelow <= 4.0 / 4095.0, L"anti-ringing: nothing undershoots black inside the crop beyond 4/4095");
+			Assert::IsTrue(outsideBelow < 2.0 / 255.0, L"ringing outside the crop (never shown) stays under 2 8-bit codes");
 
 			pl_tex_destroy(gpu, &lumaTex);
 			pl_tex_destroy(gpu, &chromaTex);

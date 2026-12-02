@@ -11,6 +11,7 @@
 #include <VP-V/modules/motion/estimation/VectorEngine.h>
 #include <VP-V/modules/repair/temporal_detail/SharedMotionSource.h>
 #include <VP-V/modules/repair/temporal_detail/TemporalDetailModel.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include <chrono>
 #include <cmath>
@@ -365,10 +366,33 @@ namespace VideoProcessorTest
 			Assert::AreEqual<uint64_t>(1, noTrust.GetStats().unfit);
 		}
 
-		// Cost line: TD's per-pair Take (cold: the engine computes the memo; warm: the memo is read) at the engine grids of a 1080p and a
-		// 2160p source. Logged, never gated (timing); the compute count is exact.
+		// Fast deterministic CPU memo hit check (RP-14): 1 cold + 1 warm call proves single compute.
+		TEST_METHOD(TakeColdAndWarmHitCounts)
+		{
+			EngineRig rig(192);
+			auto flow = MakeFlow(96, 48);
+			MotionAhead::FlowExtras(*flow);
+			Assert::IsTrue(rig.Publish(4, 5, flow));
+			rig.engine.motionValidity.NoteKept(4);
+			rig.engine.motionValidity.NoteKept(5);
+			TemporalDetail::SharedMotionSource source(rig.View(), &rig.engine.motionValidity, rig.FlowOf());
+			source.SetSourceSize(192, 96);
+			TemporalDetail::MotionPair out;
+			Assert::IsTrue(source.Forward(5, out));
+			Assert::AreEqual(1ull, rig.engine.FlowReads().trustComputes, L"cold call computes trust once");
+			Assert::IsTrue(source.Forward(5, out));
+			Assert::AreEqual(1ull, rig.engine.FlowReads().trustComputes, L"warm call hits memo without recompute");
+		}
+
+		// Cost line (RP-14 Bench lane): TD's per-pair Take (cold vs warm) at 1080p and 2160p grids.
+		BEGIN_TEST_METHOD_ATTRIBUTE(CostLineTakeColdAndWarmFromTheEngineMemo)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(CostLineTakeColdAndWarmFromTheEngineMemo)
 		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
+				"CostLineTakeColdAndWarmFromTheEngineMemo", HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1"))
+				return;
 			const int sizes[2][2] = { { 960, 540 }, { 1920, 1080 } };
 			for (int s = 0; s < 2; ++s)
 			{

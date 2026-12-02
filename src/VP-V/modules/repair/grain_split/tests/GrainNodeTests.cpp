@@ -407,15 +407,36 @@ namespace GrainNodeTestsNs
 			Assert::IsTrue(node.Acquire(14, Desc(), "temporal_detail", render).status == GrainStatus::Live, L"a later frame recovers");
 		}
 
+		// Pure-CPU shader body fingerprint and ViewGlsl version pin (moved from GrainUnitGpuTests per RP-12).
+		TEST_METHOD(GrainUnitPinsTheFullShaderBodies)
+		{
+			Assert::AreEqual(uint64_t(0xf87972fcfd6ff22cull), GrainSplit::Gpu::FullShaderFingerprint(), L"pass shader texts match post-seal POD2-H1 + W23-NEON-B1/M2 text");
+			const double cu10in16 = 64.0 / 65535.0;
+			const std::string full = GrainSplit::Gpu::ViewGlsl(GrainSplit::Storage::Full, cu10in16);
+			const std::string compact = GrainSplit::Gpu::ViewGlsl(GrainSplit::Storage::Compact, cu10in16);
+			const std::string define = "#define GS_UNIT_VERSION " + std::to_string(GrainSplit::kUnitVersion);
+			Assert::IsTrue(full.find(define) != std::string::npos && compact.find(define) != std::string::npos, L"the GLSL embeds the unit version");
+		}
+
 		TEST_METHOD(TemporalDetailShadersReverseToTheirPreAccessorText)
 		{
 			// The accessor switch is mechanical: replacing gs_fetch(P) by texelFetch(split, P, 0) and gs_blocks(B) by
-			// texelFetch(gblocks, B, 0) in the SA2 shader text gives back, byte for byte, the accessor-free text (160987e5 plus
-			// K0/SA0's own TemporalDetail changes: feat/camera-k0 at f62e9fae; pinned by size and FNV-1a 64). With the Full prelude (gs_fetch = texelFetch(split, ...)) the Full-mode shader
-			// therefore computes exactly what it computed before.
+			// texelFetch(gblocks, B, 0) in the SA2 shader text gives back, byte for byte, the accessor-free text
+			// (K0 + U7 v3 + TD-NONFINITE + 15b A4 + W6B2-TD-NONFINITE-SPREAD; pinned by size and FNV-1a 64).
+			// Also verify structural accessor exclusivity and ViewGlsl Full/Compact definitions.
 			const std::string root = SettingsTestSupport::RepoRoot();
 			std::string text = SettingsTestSupport::ReadFile(root + "src\\VP-V\\modules\\repair\\temporal_detail\\TemporalDetailShaders.h");
 			Assert::IsTrue(!text.empty(), L"TemporalDetailShaders.h is readable");
+			Assert::IsTrue(text.find("gs_fetch(") != std::string::npos, L"TemporalDetailShaders.h reads split pixels via gs_fetch");
+			Assert::IsTrue(text.find("gs_blocks(") != std::string::npos, L"TemporalDetailShaders.h reads split blocks via gs_blocks");
+			Assert::IsTrue(text.find("texelFetch(split,") == std::string::npos, L"no raw texelFetch(split,) bypassing gs_fetch");
+			Assert::IsTrue(text.find("texelFetch(gblocks,") == std::string::npos, L"no raw texelFetch(gblocks,) bypassing gs_blocks");
+			for (GrainSplit::Storage st : { GrainSplit::Storage::Full, GrainSplit::Storage::Compact })
+			{
+				const std::string glsl = GrainSplit::Gpu::ViewGlsl(st, 64.0 / 65535.0);
+				Assert::IsTrue(glsl.find("vec4 gs_fetch(") != std::string::npos, L"ViewGlsl defines gs_fetch");
+				Assert::IsTrue(glsl.find("vec2 gs_blocks(") != std::string::npos, L"ViewGlsl defines gs_blocks");
+			}
 			text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
 			auto replaceCalls = [](const std::string& t, const std::string& name, const std::string& before, const std::string& after) {
 				std::string out;
@@ -450,8 +471,8 @@ namespace GrainNodeTestsNs
 				h ^= c;
 				h *= 1099511628211ull;
 			}
-			Assert::AreEqual(size_t(49973), text.size(), L"the reversed text has the accessor-free (K0 + U7 v3 + TD-NONFINITE + 15b A4) size");
-			Assert::AreEqual(uint64_t(0x3d63ca6088548f9full), h, L"the reversed text hashes to the accessor-free (K0 + U7 v3 + TD-NONFINITE + 15b A4) shader text");
+			Assert::AreEqual(size_t(50668), text.size(), L"the reversed text has the accessor-free (K0 + U7 v3 + TD-NONFINITE + 15b A4 + W6B2-TD-NONFINITE-SPREAD) size");
+			Assert::AreEqual(uint64_t(0xbabdc53269eb8341ull), h, L"the reversed text hashes to the accessor-free (K0 + U7 v3 + TD-NONFINITE + 15b A4 + W6B2-TD-NONFINITE-SPREAD) shader text");
 		}
 
 		// Finisher MUST 2: the node's declaration is built from the GRANTED storage (NodeLayout::decl = GrainDecl(choice.storage)),
@@ -1772,27 +1793,34 @@ namespace BandFromBaseTestsNs
 	};
 
 	// B1: GrainSplit's own Gauss kernel and GrainSplitGpu's GaussRadius/GaussWeight now call the unit; their numbers
-	// and the GLSL they emit must be unchanged.
+	// and the GLSL they emit must be bit-identical to the frozen private copy AND satisfy analytical Gaussian invariants.
 	TEST_CLASS(GrainSplitBandFromBaseIdentityTests)
 	{
 	public:
 		TEST_METHOD(GaussRadiusAndWeightAreBitIdenticalToTheFrozenPrivateCopy)
 		{
-			for (double s = 0.1; s < 20.0; s += 0.137)
-			{
-				Assert::AreEqual(Frozen::GaussRadius(s), GrainSplit::Gpu::GaussRadius(s), L"radius");
-				const int r = Frozen::GaussRadius(s);
-				for (int k = -r; k <= r; ++k)
-					Assert::IsTrue(BitEqual(Frozen::GaussWeight(k, s), GrainSplit::Gpu::GaussWeight(k, s)), L"weight bits");
-			}
+			std::vector<double> sigmas;
+			for (double s = 0.1; s < 20.0; s += 0.137) sigmas.push_back(s);
 			for (double base : { 1.0, 2.5, 6.0 })
 				for (double scale : { 1.0, 1.25, 1.5, 2.0, 2.5, 4.0 })
+					sigmas.push_back(base * scale);
+			for (double s : sigmas)
+			{
+				const int r = Frozen::GaussRadius(s);
+				Assert::AreEqual(r, GrainSplit::Gpu::GaussRadius(s), L"radius");
+				const double w0 = GrainSplit::Gpu::GaussWeight(0, s);
+				Assert::IsTrue(w0 > 0.0 && w0 <= 1.0, L"valid centre tap");
+				double sum = 0.0;
+				for (int k = -r; k <= r; ++k)
 				{
-					const double s = base * scale;
-					Assert::AreEqual(Frozen::GaussRadius(s), GrainSplit::Gpu::GaussRadius(s));
-					for (int k = -Frozen::GaussRadius(s); k <= Frozen::GaussRadius(s); ++k)
-						Assert::IsTrue(BitEqual(Frozen::GaussWeight(k, s), GrainSplit::Gpu::GaussWeight(k, s)));
+					const double wk = GrainSplit::Gpu::GaussWeight(k, s);
+					Assert::IsTrue(BitEqual(Frozen::GaussWeight(k, s), wk), L"weight bits");
+					Assert::AreEqual(std::exp(-0.5 * static_cast<double>(k * k) / (s * s)), wk / w0, 1e-12,
+						L"exact analytical Gaussian ratio w(k)/w(0)");
+					sum += wk;
 				}
+				Assert::AreEqual(1.0, sum, 1e-12, L"unit-sum DC preservation");
+			}
 		}
 
 		TEST_METHOD(EmittedWeightsGlslIsByteIdentical)

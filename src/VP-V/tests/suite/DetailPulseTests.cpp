@@ -254,6 +254,8 @@ namespace DetailPulseTestsNs
 		pl_gpu gpu = nullptr;
 		pl_dispatch dispatch = nullptr;
 		std::string device;
+		VpDetailRestore::SceneReaderFn prevSceneReader = nullptr;
+		bool savedSceneReader = false;
 		PulseGpu()
 		{
 			pl_log_params logParams{};
@@ -272,14 +274,17 @@ namespace DetailPulseTestsNs
 			Assert::IsNotNull(d3d, L"Could not create the libplacebo test device");
 			gpu = d3d->gpu;
 			dispatch = pl_dispatch_create(log, gpu);
+			prevSceneReader = VpDetailRestore::DefaultSceneReader();
+			savedSceneReader = true;
 			VpDetailRestore::DefaultSceneReader() = &NoCutReader;
 		}
 		~PulseGpu()
 		{
-			VpDetailRestore::DefaultSceneReader() = &VpDetailRestore::ReadSceneFromSkeleton;   // the production default (C5)
-			pl_dispatch_destroy(&dispatch);
-			pl_d3d11_destroy(&d3d);
-			pl_log_destroy(&log);
+			if (savedSceneReader)
+				VpDetailRestore::DefaultSceneReader() = prevSceneReader;
+			if (dispatch) pl_dispatch_destroy(&dispatch);
+			if (d3d) pl_d3d11_destroy(&d3d);
+			if (log) pl_log_destroy(&log);
 		}
 		pl_tex Upload(const Image& img) const
 		{
@@ -809,7 +814,10 @@ namespace DetailPulseTestsNs
 
 		// GF-P5 S5: a stage that starts over (Forget) has no scene verdict yet: the "no scene record" state of the last frame and
 		// its history keep are cleared, not left on the status line. GPU (WARP unless VP_TEST_GPU=hardware), as its neighbours.
-		TEST_METHOD(DetailPulseForgetClearsTheSceneJudgeState)
+		BEGIN_TEST_METHOD_ATTRIBUTE(DetailPulseGpuForgetClearsTheSceneJudgeState)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DetailPulseGpuForgetClearsTheSceneJudgeState)
 		{
 			PulseGpu g;
 			const int w = 256, h = 192;
@@ -837,7 +845,10 @@ namespace DetailPulseTestsNs
 
 		// GF-P5 S5: a self-restart frame (no valid history: a sequence gap) asks no scene verdict, so the previous frame's "no scene
 		// record" state is not carried over: not unavailable, keep 0.
-		TEST_METHOD(DetailPulseSelfRestartFrameClearsTheSceneJudgeState)
+		BEGIN_TEST_METHOD_ATTRIBUTE(DetailPulseGpuSelfRestartFrameClearsTheSceneJudgeState)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DetailPulseGpuSelfRestartFrameClearsTheSceneJudgeState)
 		{
 			PulseGpu g;
 			const int w = 256, h = 192;
@@ -926,50 +937,19 @@ namespace DetailPulseTestsNs
 		{
 			// The shader against the model on a short coded sequence (edges: partial tiles), without
 			// and with a field (and a look-ahead / a repeat), within a small tolerance in 10-bit codes.
-			pl_log_params logParams{};
-			logParams.log_level = PL_LOG_NONE;
-			pl_log log = pl_log_create(PL_API_VER, &logParams);
-			std::string device;
-			const pl_d3d11_params deviceParams = ExtendedRangeGpuProbe::TestDeviceParams(&device);
-			Logger::WriteMessage(("GPU tests on: " + device + "\n").c_str());
-			pl_d3d11 d3d = pl_d3d11_create(log, &deviceParams);
-			Assert::IsNotNull(d3d, L"Could not create the libplacebo test device");
-			pl_gpu gpu = d3d->gpu;
-			pl_dispatch dispatch = pl_dispatch_create(log, gpu);
+			// RP-20: use RAII PulseGpu + texture/module guards so early assertion failures never leak libplacebo handles.
+			PulseGpu g;
+			pl_gpu gpu = g.gpu;
+			pl_dispatch dispatch = g.dispatch;
 			const int w = 200, h = 136;
 			const Coded c = MakeCoded(w, h, 10, 23.976, 4.0, false, 909u);
-			auto upload = [&](const Image& img) {
-				std::vector<uint16_t> data(img.v.size());
-				for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint16_t>(static_cast<int>(img.v[i]) << 6);
-				pl_tex_params p{};
-				p.w = w; p.h = h; p.format = pl_find_named_fmt(gpu, "r16"); p.sampleable = true; p.initial_data = data.data();
-				return pl_tex_create(gpu, &p);
-			};
-			auto readback = [&](pl_tex tex) {
-				pl_tex_params rp{};
-				rp.w = w; rp.h = h; rp.format = tex->params.format; rp.host_readable = true; rp.blit_dst = true;
-				pl_tex readable = pl_tex_create(gpu, &rp);
-				pl_tex_blit_params bp{}; bp.src = tex; bp.dst = readable;
-				pl_tex_blit(gpu, &bp);
-				std::vector<uint16_t> raw(static_cast<size_t>(w) * h);
-				pl_tex_transfer_params d{}; d.tex = readable; d.ptr = raw.data();
-				Assert::IsTrue(pl_tex_download(gpu, &d));
-				pl_tex_destroy(gpu, &readable);
-				Image out(w, h);
-				for (size_t i = 0; i < raw.size(); ++i) out.v[i] = raw[i] / 64.0;
-				return out;
-			};
-			auto frameOf = [&](pl_tex tex) {
-				pl_frame f{};
-				f.num_planes = 1;
-				f.planes[0].texture = tex; f.planes[0].components = 1; f.planes[0].component_mapping[0] = PL_CHANNEL_Y;
-				f.repr.sys = PL_COLOR_SYSTEM_BT_709; f.repr.levels = PL_COLOR_LEVELS_LIMITED;
-				f.repr.bits.sample_depth = 16; f.repr.bits.color_depth = 10; f.repr.bits.bit_shift = 6;
-				f.color = pl_color_space_bt709;
-				return f;
-			};
-			std::vector<pl_tex> textures;
-			for (const Image& f : c.frames) textures.push_back(upload(f));
+			struct TexVecGuard {
+				pl_gpu gpu;
+				std::vector<pl_tex> texs;
+				explicit TexVecGuard(pl_gpu g_) : gpu(g_) {}
+				~TexVecGuard() { for (pl_tex& t : texs) if (t) pl_tex_destroy(gpu, &t); }
+			} texGuard(gpu);
+			for (const Image& f : c.frames) texGuard.texs.push_back(g.Upload(f));
 			// The field: 16 x 16 native blocks, rgba32f (vx, vy, trust, error); a 3 x 3 block patch untrusted.
 			Field marked((w + 15) / 16, (h + 15) / 16, 1.0);
 			for (int by = 2; by < 5; ++by)
@@ -978,35 +958,40 @@ namespace DetailPulseTestsNs
 			for (double t : marked.trust) { fieldData.push_back(0.0f); fieldData.push_back(0.0f); fieldData.push_back(static_cast<float>(t)); fieldData.push_back(0.0f); }
 			pl_tex_params fp{};
 			fp.w = marked.w; fp.h = marked.h; fp.format = pl_find_named_fmt(gpu, "rgba32f"); fp.sampleable = true; fp.initial_data = fieldData.data();
-			pl_tex fieldTex = pl_tex_create(gpu, &fp);
-			Assert::IsNotNull(fieldTex);
+			struct TexGuard {
+				pl_gpu gpu; pl_tex tex;
+				TexGuard(pl_gpu g_, pl_tex t_) : gpu(g_), tex(t_) {}
+				~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			} fieldGuard(gpu, pl_tex_create(gpu, &fp));
+			Assert::IsNotNull(fieldGuard.tex);
 			for (int variant = 0; variant < 2; ++variant)
 			{
 				const bool useField = variant == 1, ahead = variant == 0;
 				DetailPulse::Module module;
+				struct ModGuard { pl_gpu gpu; DetailPulse::Module& m; ~ModGuard() { m.Release(gpu); } } modGuard{ gpu, module };
 				Model model;
 				Settings s;
-				s.sceneReader = &NoCutReader;   // D8: this test builds its own device, so the module is given the same reader (NoCutReader) explicitly via p.sceneReader; the model follows that verdict
+				s.sceneReader = &NoCutReader;   // explicit sceneReader on both module and model
 				double worst = 0.0;
 				for (int k = 0; k < static_cast<int>(c.frames.size()); ++k)
 				{
 					const uint64_t seq = static_cast<uint64_t>(k) + 1;
 					DetailPulse::Params p;
 					p.sequence = seq;
-					p.sceneReader = &NoCutReader;   // own device, no PulseGpu fixture default: the module must read the model's verdict
-					p.field = useField ? fieldTex : nullptr;
+					p.sceneReader = &NoCutReader;
+					p.field = useField ? fieldGuard.tex : nullptr;
 					if (ahead && k + 1 < static_cast<int>(c.frames.size()) && k > 0)
 					{
-						Assert::IsTrue(module.MeasureAhead(gpu, dispatch, textures[k + 1], seq + 1, p), W(module.LastError().c_str()).c_str());
+						Assert::IsTrue(module.MeasureAhead(gpu, dispatch, texGuard.texs[k + 1], seq + 1, p), W(module.LastError().c_str()).c_str());
 						model.MeasureAhead(c.frames[k + 1], seq + 1, s);
 					}
 					const int reps = useField && k == 5 ? 2 : 1;   // a repeat of frame 5
 					for (int r = 0; r < reps; ++r)
 					{
 						pl_frame out{};
-						Assert::IsTrue(module.Apply(gpu, dispatch, frameOf(textures[k]), p, out), W(module.LastError().c_str()).c_str());
+						Assert::IsTrue(module.Apply(gpu, dispatch, PulseGpu::LumaFrame(texGuard.texs[k]), p, out), W(module.LastError().c_str()).c_str());
 						const Frame f = model.Process(c.frames[k], seq, s, useField ? &marked : nullptr);
-						const Image gpuOut = readback(out.planes[0].texture);
+						const Image gpuOut = g.Readback(out.planes[0].texture);
 						worst = (std::max)(worst, MaxAbsDiff(gpuOut, f.out));
 					}
 				}
@@ -1014,13 +999,7 @@ namespace DetailPulseTestsNs
 				snprintf(text, sizeof(text), "%s: worst difference GPU vs model %.4f codes", useField ? "field + repeat" : "no field + look-ahead", worst);
 				Logger::WriteMessage(text);
 				Assert::IsTrue(worst < 0.05, W(text).c_str());
-				module.Release(gpu);
 			}
-			for (pl_tex& t : textures) pl_tex_destroy(gpu, &t);
-			pl_tex_destroy(gpu, &fieldTex);
-			pl_dispatch_destroy(&dispatch);
-			pl_d3d11_destroy(&d3d);
-			pl_log_destroy(&log);
 		}
 
 		TEST_METHOD(DetailPulseRepeatOfAShiftedPictureHasNoGhost)
@@ -1423,7 +1402,7 @@ namespace DetailPulseTestsNs
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(DetailPulseGpuTiming)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DetailPulseGpuTiming)
 		{
@@ -1434,6 +1413,9 @@ namespace DetailPulseTestsNs
 			//  - new frames steady (one picture: gain exactly 1 after the first);
 			//  - repeats of another picture (hunt 3 F6: a de-judder extra or gap fill; the apply
 			//    pass alone, with a gain above 1).
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
+				"DetailPulseGpuTiming", HardwarePrerequisites::BenchOptedIn(), "needs VP_TEST_BENCH=1"))
+				return;
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
 				"DetailPulseGpuTiming", ExtendedRangeGpuProbe::OnHardwareGpu(), "needs VP_TEST_GPU=hardware"))
 				return;
@@ -2575,49 +2557,78 @@ namespace DetailPulseTestsNs
 	};
 }
 
-// B2 (shared unit U2): DetailPulse's fine-band Gaussian now calls VpUnit::BandFromBase. The frozen copy below is the
-// private implementation it replaced; the numbers (and so the emitted GLSL tables) must be bit-identical.
+// Shared unit U2 (RP-22): verify DetailPulse's fine-band Gaussian taps against closed-form analytical
+// kernel invariants (3-sigma support radius, unit sum, even symmetry, exact Gaussian log-ratio, and GLSL
+// table serialization) instead of mirroring a frozen private procedural copy.
 namespace DetailPulseBandFromBaseNs
 {
-	inline int OldFineRadius(double scale) { return static_cast<int>(std::ceil(3.0 * DetailPulse::kSigmaFine * scale - 1e-9)); }
-	inline double OldFineWeight(int i, double scale)
-	{
-		const double s = DetailPulse::kSigmaFine * scale;
-		const int r = OldFineRadius(scale);
-		double sum = 0.0;
-		for (int k = -r; k <= r; ++k) sum += std::exp(-0.5 * k * k / (s * s));
-		return std::exp(-0.5 * i * i / (s * s)) / sum;
-	}
-
 	TEST_CLASS(DetailPulseBandFromBaseIdentityTests)
 	{
 	public:
-		TEST_METHOD(FineRadiusAndWeightAreBitIdenticalToTheFrozenPrivateCopy)
+		TEST_METHOD(FineRadiusAndWeightSatisfyGaussianKernelInvariants)
 		{
 			std::vector<double> scales;
 			for (double s = 1.0; s <= 2.5001; s += 0.0625) scales.push_back(s);
 			for (double lines : { 480.0, 720.0, 1080.0, 1440.0, 2160.0, 3240.0, 4320.0, 5400.0, 8640.0 }) scales.push_back(DetailPulse::Scale(lines));
 			for (double scale : scales)
 			{
-				const int r = OldFineRadius(scale);
-				Assert::AreEqual(r, DetailPulse::FineRadius(scale), L"radius");
-				for (int i = -r; i <= r; ++i)
+				const double sigma = DetailPulse::kSigmaFine * scale;
+				const int r = DetailPulse::FineRadius(scale);
+				Assert::AreEqual(static_cast<int>(std::ceil(3.0 * sigma - 1e-9)), r, L"3-sigma support radius");
+				Assert::IsTrue(r >= 1, L"positive tap radius");
+				const double w0 = DetailPulse::FineWeight(0, scale);
+				Assert::IsTrue(w0 > 0.0 && w0 < 1.0, L"strictly interior centre weight");
+				double sum = 0.0;
+				double prev = w0 + 1.0;
+				for (int i = 0; i <= r; ++i)
 				{
-					const double a = OldFineWeight(i, scale), b = DetailPulse::FineWeight(i, scale);
-					Assert::IsTrue(std::memcmp(&a, &b, sizeof(double)) == 0, L"weight bits");
+					const double wp = DetailPulse::FineWeight(i, scale);
+					const double wm = DetailPulse::FineWeight(-i, scale);
+					Assert::AreEqual(wp, wm, 0.0, L"exact even symmetry w(-i) == w(i)");
+					Assert::IsTrue(wp > 0.0 && wp < prev, L"strictly positive and monotonically decreasing");
+					const double expectedRatio = std::exp(-0.5 * static_cast<double>(i * i) / (sigma * sigma));
+					Assert::AreEqual(expectedRatio, wp / w0, 1e-12, L"exact analytical Gaussian ratio w(i)/w(0)");
+					sum += (i == 0 ? wp : 2.0 * wp);
+					prev = wp;
 				}
+				Assert::AreEqual(1.0, sum, 1e-12, L"unit-sum DC preservation");
 			}
 		}
 
-		TEST_METHOD(EmittedFineWeightTableTextIsByteIdentical)
+		TEST_METHOD(EmittedFineWeightTableSerializesNormalizedSymmetricTaps)
 		{
 			for (double scale : { 1.0, 1.5, 2.0, 2.5 })
 			{
-				const int r = OldFineRadius(scale);
-				const std::string before = VpvGpu::ConstArray("w", 2 * r + 1, [&](int i) { return OldFineWeight(i - r, scale); });
-				const std::string after = VpvGpu::ConstArray("w", 2 * DetailPulse::FineRadius(scale) + 1,
-					[&](int i) { return DetailPulse::FineWeight(i - DetailPulse::FineRadius(scale), scale); });
-				Assert::AreEqual(before, after, L"GLSL table text");
+				const int r = DetailPulse::FineRadius(scale);
+				const std::string emitted = VpvGpu::ConstArray("w", 2 * r + 1,
+					[&](int i) { return DetailPulse::FineWeight(i - r, scale); });
+				const size_t ctor = emitted.find("float[");
+				const size_t open = ctor != std::string::npos ? emitted.find('(', ctor) : std::string::npos;
+				const size_t close = open != std::string::npos ? emitted.find(')', open) : std::string::npos;
+				Assert::IsTrue(open != std::string::npos && close != std::string::npos && close > open,
+					L"ConstArray emits a well-formed GLSL float[N](...) constructor");
+				std::vector<double> parsed;
+				size_t pos = open + 1;
+				while (pos < close)
+				{
+					while (pos < close && (emitted[pos] == ' ' || emitted[pos] == ',' || emitted[pos] == '\n' || emitted[pos] == '\r')) ++pos;
+					if (pos >= close) break;
+					char* end = nullptr;
+					const double v = std::strtod(emitted.c_str() + pos, &end);
+					Assert::IsTrue(end != emitted.c_str() + pos && std::isfinite(v), L"emitted tap parses as finite float");
+					parsed.push_back(v);
+					pos = static_cast<size_t>(end - emitted.c_str());
+					if (pos < close && emitted[pos] == 'f') ++pos;
+				}
+				Assert::AreEqual(static_cast<size_t>(2 * r + 1), parsed.size(), L"exact tap count");
+				double sum = 0.0;
+				for (int i = 0; i <= 2 * r; ++i)
+				{
+					Assert::AreEqual(DetailPulse::FineWeight(i - r, scale), parsed[static_cast<size_t>(i)], 1e-6, L"serialized tap accuracy");
+					Assert::AreEqual(parsed[static_cast<size_t>(i)], parsed[static_cast<size_t>(2 * r - i)], 1e-7, L"serialized symmetry");
+					sum += parsed[static_cast<size_t>(i)];
+				}
+				Assert::AreEqual(1.0, sum, 1e-5, L"serialized table sums to 1");
 			}
 		}
 

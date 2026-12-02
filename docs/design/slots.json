@@ -760,10 +760,7 @@
         "lookahead": "none"
       },
       "settings_keys": [
-        "upscale_route",
-        "upscale_sharp",
-        "upscale_safe",
-        "upscale_sharp_antiring"
+        "upscale_route"
       ],
       "planned_keys": [],
       "tiers": "off by default across tiers (rebased_only / always_4k opt-in until M4 sweep)",
@@ -802,10 +799,7 @@
       "original_pathway": {
         "mode": "off",
         "settings": {
-          "upscale_route": "off",
-          "upscale_sharp": "lanczos3",
-          "upscale_safe": "hermite",
-          "upscale_sharp_antiring": "0.5"
+          "upscale_route": "off"
         }
       },
       "zone": "front_end",
@@ -1255,7 +1249,10 @@
         "adaptive_motion_speed_lo",
         "adaptive_motion_speed_hi",
         "adaptive_motion_floor",
-        "adaptive_motion_smooth_ms"
+        "adaptive_motion_smooth_ms",
+        "upscale_sharp",
+        "upscale_safe",
+        "upscale_sharp_antiring"
       ],
       "planned_keys": [
         "hybrid_refine_d"
@@ -1304,7 +1301,10 @@
           "cnn_residual_stabilise": "off",
           "sharp_residual_stabilise": "off",
           "residual_stabilise_grain_guard": "off",
-          "adaptive_motion": "off"
+          "adaptive_motion": "off",
+          "upscale_sharp": "lanczos3",
+          "upscale_safe": "catmull_rom",
+          "upscale_sharp_antiring": "0.5"
         }
       },
       "zone": "libplacebo",

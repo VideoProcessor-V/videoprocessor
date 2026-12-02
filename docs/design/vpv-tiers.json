@@ -81,7 +81,7 @@
     "adaptive_upscale": "off",
     "upscale_route": "off",
     "upscale_sharp": "lanczos3",
-    "upscale_safe": "hermite",
+    "upscale_safe": "catmull_rom",
     "adaptive_grain_map": "on",
     "ssim_bitrate_aware": "on",
     "ssim_residual_stabilise": "on",
@@ -588,7 +588,7 @@
             "lanczos4",
             "bicubic"
           ],
-          "slot": "scaling.route_4k"
+          "slot": "scaling.output"
         },
         {
           "key": "upscale_safe",
@@ -601,7 +601,7 @@
             "bicubic",
             "bilinear"
           ],
-          "slot": "scaling.route_4k"
+          "slot": "scaling.output"
         },
         {
           "key": "source_resolution_frame_bound",

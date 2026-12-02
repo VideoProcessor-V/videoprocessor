@@ -79,9 +79,6 @@ namespace AdaptiveDownscaleStage
 		std::function<NlsMaskMapping::Mapping()> nlsMapping;     // KnownNlsMapping()
 		std::function<bool()> ssimInChain;                       // customHooks.SubmitsFile("SSimDownscaler.glsl", lowLatency)
 		std::function<MotionSource()> motion;
-		// X5-GRAIN-P10: this source frame's shared grain products (P10 N blocks, P11 meanY / coverage); null or an invalid
-		// source = none, and the scaler keeps its own Laplacian estimate (a status line says so).
-		std::function<AdaptiveDownscale::GrainSource()> grainSource;
 		std::function<void()> publishStatus;                     // PublishCustomShaderStatus()
 		// Stage 8b one-axis: true for a LUMA prescaler hook (customHooks.IsPrescalerHook); null =
 		// none known (a doubler then stays in the list; the blend is still faithful-only).
@@ -207,15 +204,6 @@ namespace AdaptiveDownscaleStage
 		const std::string& UpscaleMotionCause() const { return upscaleMotionCause; }
 		FallbackCatalog::Decision TemporalDetailFallback() const { return tdRead.fallback; }
 
-		// X5-GRAIN-P10 (gate cb-u1 r1 SHOULD 6): the host offers the shared grain products (Host::grainSource) but the scaler
-		// did not use them on the last read-back frame. That engages "product.adaptive_downscale" with the reason; not offered
-		// (no callback) is no downgrade (the private estimate is then the design).
-		// Two entries by design (gate cb-u1 r3 MUST 1): the grain decision is a CLASSICAL cause and owns the bare id (host:
-		// FallbackCatalog::Sync(registry, GrainSourceFallback())); the temporal-detail read is keyed by cause,
-		// "product.adaptive_downscale [td: ...]" (TdProducts::FallbackKey; host: TdProducts::SyncRead on TemporalDetailRead()),
-		// never Sync() under the bare id. Neither stands for, overwrites or releases the other (TdProductReads.h).
-		FallbackCatalog::Decision GrainSourceFallback() const;
-
 	private:
 		AdaptiveDownscale::Module& module;
 		bool upscaleThisFrame = false;   // Stage 8b on the frame being built
@@ -241,5 +229,10 @@ namespace AdaptiveDownscaleStage
 		bool upscaleMotionExternalView = false;   // M4: P3 read via host.motion ExternalView (no GPU publication yet)
 		bool haveMotionSequence = false;   // the last upscale frame's sequence (drop / resync / repeat)
 		uint64_t motionSequenceSeen = 0;
+		pl_filter_config sharpConfig{};
+		bool sharpOverride = false;
+		std::string sharpName = "lanczos3";
+		std::string safeName = ScalerKernels::kDefaultAliasSafeToken;
+		std::string branchNote;
 	};
 }

@@ -5,19 +5,16 @@
 #endif
 #include "CppUnitTest.h"
 
-// WAIVER-C5-SOFTRESET-ON (plan D:\codex\vp-handover\lead19\c5-softreset.md item 5; review batchB\review-softreset-r1.md M2 / M3):
-// cut_soft_reset, the soft reset of detail pulse and texture restore on a high-confidence non-cut candidate (owner 2026-11-15 08:35
-// EST, question window U7 Q4: "need the bar fairly high here. Mid scene firing is a major problem"; settings register row 9).
+// Soft reset of detail pulse, texture restore, and temporal detail on a high-confidence non-cut candidate
+// (SceneRestart.h):
 //   - default ON pinned: VpDetailRestore::kDefaultCutSoftReset, DetailPulse::Params().softReset, TextureRestore::Params().softReset,
 //     the renderer's loaded default (RendererSettings::cutSoftReset through the settings dump) and the vpv-tiers default;
-//   - off: the same input gives no soft reset and exactly the pictures of a stream without the candidate (CPU models, the modules'
-//     mirrors);
+//   - off: the same input gives no soft reset and exactly the pictures of a stream without the candidate;
 //   - on: it fires only for a CONFIRMED candidate with strength >= the bar; never provisionally, on a cut, a flash, a fade frame or
 //     at 0.99; never on cut-free clips (pan, flash, static) judged by the real U7 law (CutTracker on P4 records);
 //   - keep is 0.5 at strength 1, and a cut still restarts;
 //   - the status text: ", soft reset: off" when off, ", soft reset: on (inactive: provisional verdicts only)" when the scene groups
-//     stay provisional (M3, no silent fallbacks).
-// CPU only, except SettingsDefaultOnThroughTheLoader (the renderer DLL's settings exports, no device).
+//     stay provisional (no silent fallbacks).
 
 #include "../../../../tests/SettingsTestSupport.h"
 
@@ -32,7 +29,12 @@
 #include <VP-V/modules/repair/texture_restore/SceneRestart.h>
 #include <VP-V/modules/repair/texture_restore/TextureRestore.h>
 #include <VP-V/tests/support/DetailPulseModel.h>
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
+#include <VP-V/tests/support/P11TestMemoRig.h>
 #include <VP-V/tests/support/TextureRestoreModel.h>
+
+#include <libplacebo/d3d11.h>
+#include <libplacebo/dispatch.h>
 
 #include <algorithm>
 #include <cmath>
@@ -238,7 +240,7 @@ namespace SoftResetTestsNs
 		return im;
 	}
 
-	// --- temporal detail (WAIVER-C5-SOFTRESET-TD; review D:\codex\vp-handover\batchB\review-softreset-r1.md L1) ---
+	// --- temporal detail (soft-reset review L1) ---
 	// One run of the temporal detail CPU model over the textured plane: an I-like frame every third, the frames between at 0.7 of its
 	// contrast (the model transfers from the I-like slot there), exact zero vectors, sequence k + 1, Steady, 23.976 Hz, 1080 lines (the
 	// shape of U7FadePartialResetTests' TD case); each frame's scene answer is sceneOf(seq).
@@ -624,13 +626,8 @@ namespace SoftResetTestsNs
 			Assert::AreEqual(0ull, TextureRestore::Module().SceneSoftResets());
 		}
 
-		// WAIVER-C5-SOFTRESET-TD (review D:\codex\vp-handover\batchB\review-softreset-r1.md L1, "plan item 2 '(and TD model)' is not
-		// wired"; owner 2026-11-15: no 102b row, fixed in the union): temporal detail reads the SAME soft-reset product as detail pulse
-		// and texture restore. TemporalDetail::SharedSceneSource copies the consumers' VpDetailRestore::SceneRestartAnswer field for
-		// field (the rule, its bar and its depth stay U7's); the TD CPU model applies it: off = no soft reset and the pictures of a stream
-		// without the candidate; on = one soft reset at the candidate (no reset; every slot stored before it at half its keep, once);
-		// never below the bar or provisionally (the inactive note shown); a fade stays the fade's partial reset; a cut and a frame
-		// without a scene group reset, with their causes; a soft reset gives exactly the pictures of a fade at the same keep.
+		// Temporal detail reads the same soft-reset product as detail pulse and texture restore.
+		// TemporalDetail::SharedSceneSource copies the consumers' VpDetailRestore::SceneRestartAnswer field for field.
 
 		// The adapter: SceneRestartOf's answer, field for field, for every case the rule tells apart; the consumers' status note; their
 		// M3 watch.
@@ -860,6 +857,215 @@ namespace SoftResetTestsNs
 			Assert::AreEqual(1ull, missing.missing);
 			Assert::AreEqual(missing.diag[7].resets + 1, missing.diag[8].resets, L"no scene group: a reset");
 			Assert::IsTrue(missing.diag[8].status.find("reset: scene (no record)") == 0, Wide(missing.diag[8].status).c_str());
+		}
+	};
+
+	// RP-17: Live GPU (WARP) tests of DetailPulse::Module::Apply and TextureRestore::Module::Apply soft-reset
+	// paths under confirmed vs provisional verdicts plus same-input softReset=false negative controls.
+	TEST_CLASS(SoftResetGpuTests)
+	{
+		struct WarpGpu
+		{
+			pl_log log = nullptr;
+			pl_d3d11 d3d = nullptr;
+			pl_gpu gpu = nullptr;
+			pl_dispatch dispatch = nullptr;
+			WarpGpu()
+			{
+				pl_log_params lp{};
+				lp.log_level = PL_LOG_NONE;
+				log = pl_log_create(PL_API_VER, &lp);
+				std::string dev;
+				const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams(&dev);
+				d3d = pl_d3d11_create(log, &dp);
+				Assert::IsNotNull(d3d, L"WARP libplacebo test device created");
+				gpu = d3d->gpu;
+				dispatch = pl_dispatch_create(log, gpu);
+				Assert::IsNotNull(dispatch, L"libplacebo dispatch created");
+			}
+			~WarpGpu()
+			{
+				if (dispatch) pl_dispatch_destroy(&dispatch);
+				if (d3d) pl_d3d11_destroy(&d3d);
+				if (log) pl_log_destroy(&log);
+			}
+			pl_tex UploadLuma(const TextureRestoreModel::Image& img) const
+			{
+				std::vector<uint16_t> raw(img.v.size());
+				for (size_t i = 0; i < raw.size(); ++i)
+					raw[i] = static_cast<uint16_t>((std::min)(1023L, (std::max)(0L, std::lround(img.v[i]))) << 6);
+				pl_tex_params p{};
+				p.w = img.w; p.h = img.h; p.format = pl_find_named_fmt(gpu, "r16"); p.sampleable = true; p.blit_src = true; p.initial_data = raw.data();
+				pl_tex t = pl_tex_create(gpu, &p);
+				Assert::IsNotNull(t);
+				return t;
+			}
+			std::vector<uint16_t> DownloadRaw(pl_tex tex) const
+			{
+				pl_tex_params rp{};
+				rp.w = tex->params.w; rp.h = tex->params.h; rp.format = tex->params.format; rp.host_readable = true; rp.blit_dst = true;
+				pl_tex readable = pl_tex_create(gpu, &rp);
+				Assert::IsNotNull(readable);
+				pl_tex_blit_params bp{}; bp.src = tex; bp.dst = readable;
+				pl_tex_blit(gpu, &bp);
+				std::vector<uint16_t> out(static_cast<size_t>(rp.w) * rp.h, 0);
+				pl_tex_transfer_params tp{}; tp.tex = readable; tp.ptr = out.data();
+				const bool ok = pl_tex_download(gpu, &tp);
+				pl_tex_destroy(gpu, &readable);
+				Assert::IsTrue(ok);
+				return out;
+			}
+			static pl_frame LumaFrame(pl_tex tex)
+			{
+				pl_frame f{};
+				f.num_planes = 1;
+				f.planes[0].texture = tex; f.planes[0].components = 1; f.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				f.repr.sys = PL_COLOR_SYSTEM_BT_709; f.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				f.repr.bits.sample_depth = 16; f.repr.bits.color_depth = 10; f.repr.bits.bit_shift = 6;
+				f.color = pl_color_space_bt709;
+				return f;
+			}
+		};
+
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(DetailPulseGpuAppliesConfirmedSoftResetAndIgnoresProvisional)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DetailPulseGpuAppliesConfirmedSoftResetAndIgnoresProvisional)
+		{
+			WarpGpu g;
+			const int w = 96, h = 64, nFrames = 14;
+			std::vector<TextureRestoreModel::Image> imgs;
+			std::vector<pl_tex> texs;
+			struct TexVecGuard { pl_gpu gpu; std::vector<pl_tex>& v; ~TexVecGuard() { for (pl_tex& t : v) if (t) pl_tex_destroy(gpu, &t); } } tg{ g.gpu, texs };
+			for (int k = 0; k < nFrames; ++k)
+			{
+				const GrainModel::Image src = Textured(w, h, uint32_t(k));
+				TextureRestoreModel::Image im(w, h);
+				for (size_t i = 0; i < im.v.size(); ++i)
+					im.v[i] = (k % 2) ? (400.0 + 0.65 * (src.v[i] - 400.0)) : src.v[i];
+				imgs.push_back(im);
+				texs.push_back(g.UploadLuma(im));
+			}
+
+			struct RunOut { std::vector<std::vector<uint16_t>> frames; float keepAtCandidate = 1.0f; unsigned long long softs = 0; bool inactive = false; };
+			auto runCase = [&](uint64_t softAt, bool softReset, bool provisional) -> RunOut {
+				g_plan = Plan();
+				g_plan.softAt = softAt;
+				g_plan.allProvisional = provisional;
+				DetailPulse::Module mod;
+				struct ModGuard { pl_gpu gpu; DetailPulse::Module& m; ~ModGuard() { m.Release(gpu); } } mg{ g.gpu, mod };
+				RunOut out;
+				for (int k = 0; k < nFrames; ++k)
+				{
+					DetailPulse::Params p;
+					p.sequence = uint64_t(k) + 1;
+					p.sceneReader = &PlanReader;
+					p.softReset = softReset;
+					pl_frame res{};
+					Assert::IsTrue(mod.Apply(g.gpu, g.dispatch, WarpGpu::LumaFrame(texs[size_t(k)]), p, res), Wide(mod.LastError()).c_str());
+					if (p.sequence == softAt) out.keepAtCandidate = mod.LastHistoryKeep();
+					out.frames.push_back(g.DownloadRaw(res.planes[0].texture));
+				}
+				out.softs = mod.SceneSoftResets();
+				out.inactive = mod.SceneSoftResetInactive();
+				return out;
+			};
+
+			const RunOut none = runCase(0, true, false);
+			const RunOut off = runCase(8, false, false);
+			const RunOut on = runCase(8, true, false);
+			const RunOut prov = runCase(8, true, true);
+
+			Assert::AreEqual(0ull, off.softs, L"negative control: softReset=false records 0 soft resets");
+			Assert::AreEqual(1ull, on.softs, L"confirmed candidate records 1 soft reset on GPU");
+			Assert::IsTrue(on.keepAtCandidate < 1.0f && on.keepAtCandidate > 0.0f, L"confirmed soft reset reduces history keep (0 < keep < 1)");
+			Assert::AreEqual(0.5f, on.keepAtCandidate, 1e-5f, L"strength 1 soft reset gives keep 0.5");
+			Assert::AreEqual(0ull, prov.softs, L"provisional verdicts never fire soft reset on GPU");
+			Assert::IsTrue(prov.inactive, L"provisional-only stream marks SceneSoftResetInactive() visible");
+
+			double maxDiffOnVsOff = 0.0;
+			for (size_t u = 0; u < size_t(nFrames); ++u)
+			{
+				Assert::IsTrue(none.frames[u] == off.frames[u], L"negative control: softReset=false is bit-identical to candidate-free run");
+				Assert::IsTrue(none.frames[u] == prov.frames[u], L"provisional-only run is bit-identical to candidate-free run");
+				if (u >= 7)
+					for (size_t i = 0; i < on.frames[u].size(); ++i)
+						maxDiffOnVsOff = (std::max)(maxDiffOnVsOff, std::fabs(double(on.frames[u][i]) - double(off.frames[u][i])) / 64.0);
+			}
+			Assert::IsTrue(maxDiffOnVsOff > 0.1, L"confirmed GPU soft reset visibly reduces lifted output vs softReset=false control");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreGpuAppliesConfirmedSoftResetAndIgnoresProvisional)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TextureRestoreGpuAppliesConfirmedSoftResetAndIgnoresProvisional)
+		{
+			WarpGpu g;
+			const int w = 96, h = 64, nFrames = 14;
+			std::vector<TextureRestoreModel::Image> imgs;
+			std::vector<pl_tex> texs;
+			struct TexVecGuard { pl_gpu gpu; std::vector<pl_tex>& v; ~TexVecGuard() { for (pl_tex& t : v) if (t) pl_tex_destroy(gpu, &t); } } tg{ g.gpu, texs };
+			for (int k = 0; k < nFrames; ++k)
+			{
+				const GrainModel::Image src = Textured(w, h, uint32_t(k));
+				TextureRestoreModel::Image im(w, h);
+				for (size_t i = 0; i < im.v.size(); ++i)
+					im.v[i] = (k % 2) ? (400.0 + 0.72 * (src.v[i] - 400.0)) : src.v[i];
+				imgs.push_back(im);
+				texs.push_back(g.UploadLuma(im));
+			}
+
+			struct RunOut { std::vector<std::vector<uint16_t>> frames; float keepAtCandidate = 1.0f; unsigned long long softs = 0; bool inactive = false; };
+			auto runCase = [&](uint64_t softAt, bool softReset, bool provisional) -> RunOut {
+				g_plan = Plan();
+				g_plan.softAt = softAt;
+				g_plan.allProvisional = provisional;
+				VpvTestSupport::P11MemoRig rig(g.gpu);
+				for (int k = 0; k < nFrames; ++k) rig.Offer(uint64_t(k) + 1, imgs[size_t(k)], true);
+				TextureRestore::Module mod;
+				struct ModGuard { pl_gpu gpu; TextureRestore::Module& m; ~ModGuard() { m.Release(gpu); } } mg{ g.gpu, mod };
+				RunOut out;
+				for (int k = 0; k < nFrames; ++k)
+				{
+					TextureRestore::Params p;
+					p.colorDepth = 10; p.sourceHz = 23.976; p.bitrateQuality = 1.0; p.cap = 1.8;
+					p.sequence = uint64_t(k) + 1;
+					p.sceneReader = &PlanReader;
+					p.softReset = softReset;
+					p.memo = &rig.memo;
+					pl_frame res{};
+					Assert::IsTrue(mod.Apply(g.gpu, g.dispatch, WarpGpu::LumaFrame(texs[size_t(k)]), p, res), Wide(mod.LastError()).c_str());
+					if (p.sequence == softAt) out.keepAtCandidate = mod.LastHistoryKeep();
+					out.frames.push_back(g.DownloadRaw(res.planes[0].texture));
+				}
+				Assert::AreEqual(uint64_t(nFrames), mod.P11EnergyHits(), L"live P11 restoration active on every frame");
+				out.softs = mod.SceneSoftResets();
+				out.inactive = mod.SceneSoftResetInactive();
+				return out;
+			};
+
+			const RunOut none = runCase(0, true, false);
+			const RunOut off = runCase(8, false, false);
+			const RunOut on = runCase(8, true, false);
+			const RunOut prov = runCase(8, true, true);
+
+			Assert::AreEqual(0ull, off.softs, L"negative control: softReset=false records 0 soft resets");
+			Assert::AreEqual(1ull, on.softs, L"confirmed candidate records 1 soft reset on GPU");
+			Assert::AreEqual(0.5f, on.keepAtCandidate, 1e-5f, L"strength 1 soft reset gives keep 0.5");
+			Assert::AreEqual(0ull, prov.softs, L"provisional verdicts never fire soft reset on GPU");
+			Assert::IsTrue(prov.inactive, L"provisional-only stream marks SceneSoftResetInactive() visible");
+
+			double maxDiffOnVsOff = 0.0;
+			for (size_t u = 0; u < size_t(nFrames); ++u)
+			{
+				Assert::IsTrue(none.frames[u] == off.frames[u], L"negative control: softReset=false is bit-identical to candidate-free run");
+				Assert::IsTrue(none.frames[u] == prov.frames[u], L"provisional-only run is bit-identical to candidate-free run");
+				if (u >= 7)
+					for (size_t i = 0; i < on.frames[u].size(); ++i)
+						maxDiffOnVsOff = (std::max)(maxDiffOnVsOff, std::fabs(double(on.frames[u][i]) - double(off.frames[u][i])) / 64.0);
+			}
+			Assert::IsTrue(maxDiffOnVsOff > 0.1, L"confirmed GPU soft reset visibly reduces restored output vs softReset=false control");
 		}
 	};
 }

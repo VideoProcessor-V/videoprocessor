@@ -4,7 +4,9 @@
 
 #include <VP-V/core/ChromaSiting.h>
 #include <VP-V/core/LumaWeights.h>
+#include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
+#include <VP-V/modules/scaling/shared/MotionMapDispatch.h>
 
 #include <libplacebo/shaders/custom.h>
 
@@ -12,6 +14,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <vector>
 
 namespace Route4k
 {
@@ -60,7 +63,70 @@ ivec2 sz = imageSize(dst_img);
 if (p.x < sz.x && p.y < sz.y) {
     vec4 s = texelFetch(sharp_tex, p, 0);
     vec4 f = texelFetch(safe_tex, p, 0);
-    float w = hb_weight(w_base, edge_term, grain_term, motion_term);
+    vec2 u = (vec2(p) + vec2(0.5)) / max(vec2(sz), vec2(1.0));
+    float e = edge_term;
+#ifdef R4K_EDGE_TEX
+    {
+        ivec2 esz = textureSize(edge_tex, 0);
+        ivec2 e_lo = clamp(ivec2(floor(crop_uv.xy * vec2(esz) + vec2(1e-6))), ivec2(0), esz - ivec2(1));
+        ivec2 e_hi = clamp(ivec2(ceil(crop_uv.zw * vec2(esz) - vec2(1e-6))) - ivec2(1), e_lo, esz - ivec2(1));
+        vec2 epos = clamp(u * vec2(esz) - vec2(0.5), vec2(e_lo), vec2(e_hi));
+        ivec2 e0 = clamp(ivec2(floor(epos)), e_lo, e_hi);
+        ivec2 e1 = min(e0 + ivec2(1), e_hi);
+        vec2 et = clamp(epos - vec2(e0), vec2(0.0), vec2(1.0));
+        float g00 = texelFetch(edge_tex, e0, 0).x;
+        float g10 = texelFetch(edge_tex, ivec2(e1.x, e0.y), 0).x;
+        float g01 = texelFetch(edge_tex, ivec2(e0.x, e1.y), 0).x;
+        float g11 = texelFetch(edge_tex, e1, 0).x;
+        float grad = mix(mix(g00, g10, et.x), mix(g01, g11, et.x), et.y) * edge_code_scale;
+        e = hb_edge_ramp(grad, edge_lo, edge_hi);
+    }
+#endif
+    float g = grain_term;
+#ifdef R4K_P10G_TEX
+    {
+        float y_ref = (rgb_luma_only != 0) ? dot(f.rgb, kw) : f.r;
+        y_ref = clamp((y_ref - y_range_offset) * y_range_inv_span, 0.0, 1.0);
+        float gslope = hb_grain_slope(y_ref);
+        ivec2 lsz = textureSize(p10g_tex, 0);
+        float pblk = max(p10g_block_px, 1.0);
+        ivec2 l_lo = clamp(ivec2(floor((crop_uv.xy * p10g_src_size) / pblk + vec2(1e-6))), ivec2(0), lsz - ivec2(1));
+        ivec2 l_hi = clamp(ivec2(ceil((crop_uv.zw * p10g_src_size) / pblk - vec2(1e-6))) - ivec2(1), l_lo, lsz - ivec2(1));
+        vec2 lpos = clamp((u * p10g_src_size) / pblk - vec2(0.5), vec2(l_lo), vec2(l_hi));
+        ivec2 l0 = clamp(ivec2(floor(lpos)), l_lo, l_hi);
+        vec2 lt = clamp(lpos - vec2(l0), vec2(0.0), vec2(1.0));
+        float nb00 = texelFetch(p10g_tex, clamp(l0 + ivec2(0, 0), l_lo, l_hi), 0).x;
+        float nb10 = texelFetch(p10g_tex, clamp(l0 + ivec2(1, 0), l_lo, l_hi), 0).x;
+        float nb01 = texelFetch(p10g_tex, clamp(l0 + ivec2(0, 1), l_lo, l_hi), 0).x;
+        float nb11 = texelFetch(p10g_tex, clamp(l0 + ivec2(1, 1), l_lo, l_hi), 0).x;
+        float g00 = hb_grain_block(nb00, grain_lo, grain_hi, grain_floor, p10g_scale * gslope);
+        float g10 = hb_grain_block(nb10, grain_lo, grain_hi, grain_floor, p10g_scale * gslope);
+        float g01 = hb_grain_block(nb01, grain_lo, grain_hi, grain_floor, p10g_scale * gslope);
+        float g11 = hb_grain_block(nb11, grain_lo, grain_hi, grain_floor, p10g_scale * gslope);
+        float gx0 = g00 + lt.x * (g10 - g00);
+        float gx1 = g01 + lt.x * (g11 - g01);
+        g = gx0 + lt.y * (gx1 - gx0);
+    }
+#endif
+    float m = motion_term;
+#ifdef R4K_MOTION_TEX
+    {
+        ivec2 msz = textureSize(motion_tex, 0);
+        float mblk = max(motion_block_px, 1.0);
+        ivec2 m_lo = clamp(ivec2(floor((crop_uv.xy * motion_src_size) / mblk + vec2(1e-6))), ivec2(0), msz - ivec2(1));
+        ivec2 m_hi = clamp(ivec2(ceil((crop_uv.zw * motion_src_size) / mblk - vec2(1e-6))) - ivec2(1), m_lo, msz - ivec2(1));
+        vec2 mpos = clamp((u * motion_src_size) / mblk - vec2(0.5), vec2(m_lo), vec2(m_hi));
+        ivec2 m0 = clamp(ivec2(floor(mpos)), m_lo, m_hi);
+        vec2 mt = clamp(mpos - vec2(m0), vec2(0.0), vec2(1.0));
+        float m00 = clamp(texelFetch(motion_tex, clamp(m0 + ivec2(0, 0), m_lo, m_hi), 0).r, 0.0, 1.0);
+        float m10 = clamp(texelFetch(motion_tex, clamp(m0 + ivec2(1, 0), m_lo, m_hi), 0).r, 0.0, 1.0);
+        float m01 = clamp(texelFetch(motion_tex, clamp(m0 + ivec2(0, 1), m_lo, m_hi), 0).r, 0.0, 1.0);
+        float m11 = clamp(texelFetch(motion_tex, clamp(m0 + ivec2(1, 1), m_lo, m_hi), 0).r, 0.0, 1.0);
+        float macc = mix(mix(m00, m10, mt.x), mix(m01, m11, mt.x), mt.y);
+        m = 1.0 - motion_strength * (1.0 - macc);
+    }
+#endif
+    float w = hb_weight(w_base, e, g, m);
     vec4 o;
     if (rgb_luma_only != 0) {
         float ys = dot(s.rgb, kw);
@@ -73,6 +139,20 @@ if (p.x < sz.x && p.y < sz.y) {
     imageStore(dst_img, p, o);
 }
 )GLSL";
+
+		bool EnsureMotionTex(pl_gpu gpu, pl_tex& tex, int w, int h, pl_fmt fmt)
+		{
+			if (tex && tex->params.w == w && tex->params.h == h && tex->params.format == fmt)
+				return true;
+			pl_tex_params tp{};
+			tp.w = w;
+			tp.h = h;
+			tp.format = fmt;
+			tp.sampleable = true;
+			tp.storable = true;
+			tp.host_readable = (fmt->caps & PL_FMT_CAP_HOST_READABLE) != 0;
+			return pl_tex_recreate(gpu, &tex, &tp);
+		}
 
 		pl_fmt SelectBlendFormat(pl_gpu gpu, int components, bool preferFloat32, std::string& note)
 		{
@@ -138,30 +218,7 @@ if (p.x < sz.x && p.y < sz.y) {
 
 	bool ParseKernel(const std::string& token, ScalerKernels::Spec& out)
 	{
-		const std::string v = NormaliseToken(token);
-		const auto& table = ScalerKernels::Table();
-		auto pickByName = [&](const char* tableName) -> bool {
-			const int idx = ScalerKernels::Find(tableName);
-			if (idx < 0 || static_cast<size_t>(idx) >= table.size())
-				return false;
-			out = table[static_cast<size_t>(idx)].spec;
-			return true;
-		};
-		if (v == "lanczos3") return pickByName("lanczos3");
-		if (v == "lanczos2") return pickByName("lanczos2");
-		if (v == "lanczos4") return pickByName("lanczos4");
-		if (v == "ewa_lanczossharp") return pickByName("ewa_lanczossharp");
-		if (v == "hermite") return pickByName("hermite");
-		if (v == "bilinear") return pickByName("bilinear");
-		if (v == "bicubic") return pickByName("bicubic C0.5 (Catmull-Rom)");
-		if (v == "catmull_rom")
-		{
-			if (!pickByName("bicubic C0.5 (Catmull-Rom)"))
-				return false;
-			out.kind = ScalerKernels::Kind::CatmullRom;
-			return true;
-		}
-		return false;
+		return ScalerKernels::ParseToken(token, out);
 	}
 
 	bool SameKernel(const ScalerKernels::Spec& a, const ScalerKernels::Spec& b)
@@ -313,7 +370,159 @@ if (p.x < sz.x && p.y < sz.y) {
 				cropClampTex[s][p] = nullptr;
 			}
 		}
+		for (int m = 0; m < kMotionSlots; ++m)
+		{
+			if (motionMap[m] && gpu)
+				pl_tex_destroy(gpu, &motionMap[m]);
+			motionMap[m] = nullptr;
+			motionSeq[m] = 0;
+			motionValid[m] = false;
+		}
+		if (motionState && gpu)
+			pl_tex_destroy(gpu, &motionState);
+		motionState = nullptr;
+		activeMotionSlot = -1;
+		lastMotionReset = false;
 		staticWeightsActive = false;
+	}
+
+	bool Module::UpdateMotion(pl_gpu gpu, pl_dispatch dispatch, const Terms& t, const pl_rect2df* activeCrop)
+	{
+		if (!gpu || !dispatch || !t.field || !t.frameTrust)
+			return false;
+		const int bw = t.field->params.w, bh = t.field->params.h;
+		const pl_fmt f32 = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+			static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
+		if (!f32)
+			return false;
+		// Check for geometry resize against any existing cached map.
+		bool resized = false;
+		for (int m = 0; m < kMotionSlots; ++m)
+		{
+			if (motionMap[m] && (motionMap[m]->params.w != bw || motionMap[m]->params.h != bh))
+				resized = true;
+		}
+		if (resized)
+		{
+			for (int m = 0; m < kMotionSlots; ++m)
+			{
+				motionValid[m] = false;
+				motionSeq[m] = 0;
+			}
+			activeMotionSlot = -1;
+		}
+		for (int m = 0; m < kMotionSlots; ++m)
+		{
+			if (!EnsureMotionTex(gpu, motionMap[m], bw, bh, f32))
+				return false;
+		}
+		if (!motionState)
+		{
+			const float init[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+			pl_tex_params tp{};
+			tp.w = 1;
+			tp.h = 1;
+			tp.format = f32;
+			tp.sampleable = true;
+			tp.storable = true;
+			tp.initial_data = init;
+			motionState = pl_tex_create(gpu, &tp);
+			if (!motionState)
+				return false;
+		}
+		// C2-H2 fix: sequence-keyed 3-slot history cache prevents W6 entrance-ahead (B = N + 1)
+		// from clobbering A = N's active motion map or forcing pass.first = true on cadence repeats.
+		// HIGH #4: guard sequence > 0 (sequence == 0 never caches/poisons slot 0), and on cut == true
+		// invalidate any existing slot with motionSeq == t.sequence so stale pre-cut slots cannot survive.
+		if (!t.cut && t.sequence > 0)
+		{
+			for (int m = 0; m < kMotionSlots; ++m)
+			{
+				if (motionValid[m] && motionSeq[m] == t.sequence)
+				{
+					activeMotionSlot = m;
+					lastMotionReset = false;
+					return true;
+				}
+			}
+		}
+		if (t.cut && t.sequence > 0)
+		{
+			for (int m = 0; m < kMotionSlots; ++m)
+			{
+				if (motionValid[m] && motionSeq[m] == t.sequence)
+					motionValid[m] = false;
+			}
+		}
+		int prevIdx = -1;
+		if (!t.cut && t.sequence > 0)
+		{
+			for (int m = 0; m < kMotionSlots; ++m)
+			{
+				if (motionValid[m] && motionSeq[m] + 1 == t.sequence)
+				{
+					prevIdx = m;
+					break;
+				}
+			}
+		}
+		// Pick a write slot distinct from prevIdx: prefer an invalid slot, otherwise evict the oldest sequence.
+		int writeIdx = -1;
+		for (int m = 0; m < kMotionSlots; ++m)
+		{
+			if (m != prevIdx && !motionValid[m])
+			{
+				writeIdx = m;
+				break;
+			}
+		}
+		if (writeIdx < 0)
+		{
+			for (int m = 0; m < kMotionSlots; ++m)
+			{
+				if (m == prevIdx)
+					continue;
+				if (writeIdx < 0 || motionSeq[m] < motionSeq[writeIdx])
+					writeIdx = m;
+			}
+		}
+		const int readIdx = (prevIdx >= 0) ? prevIdx : ((writeIdx + 1) % kMotionSlots);
+		const int blockPx = t.fieldBlockPx > 0 ? t.fieldBlockPx : 16;
+		const int delivW = t.deliveredW > 0 ? t.deliveredW : bw * blockPx;
+		const int delivH = t.deliveredH > 0 ? t.deliveredH : bh * blockPx;
+		AdaptiveDownscale::MotionMapPass pass;
+		pass.field = t.field;
+		pass.frameTrust = t.frameTrust;
+		pass.state = motionState;
+		pass.mapIn = motionMap[readIdx];
+		pass.mapOut = motionMap[writeIdx];
+		pass.refined = t.refined;
+		pass.minTrustedShare = t.minTrustedShare;
+		pass.first = (prevIdx < 0) || t.cut;
+		pass.cropH = static_cast<float>(delivH);
+		pass.frameSeconds = t.frameSeconds;
+		pass.speedLo = t.motionSpeedLo;
+		pass.speedHi = t.motionSpeedHi;
+		pass.motionFloor = t.motionFloor;
+		pass.smoothMs = t.motionSmoothMs;
+		pass.fieldBlockPx = static_cast<float>(blockPx);
+		pass.fieldVecScale = t.fieldScaleToSourcePx > 0.0f ? t.fieldScaleToSourcePx : 1.0f;
+		pass.refinedBlockPx = static_cast<float>(t.refinedBlockPx > 0 ? t.refinedBlockPx : 8);
+		pass.sourceCrop = (activeCrop && activeCrop->x1 > activeCrop->x0 && activeCrop->y1 > activeCrop->y0)
+			? *activeCrop
+			: pl_rect2df{ 0.0f, 0.0f, static_cast<float>(delivW), static_cast<float>(delivH) };
+		if (!AdaptiveDownscale::DispatchMotionMap(dispatch, pass))
+		{
+			motionValid[writeIdx] = false;
+			activeMotionSlot = -1;
+			return false;
+		}
+		motionValid[writeIdx] = (t.sequence > 0);
+		motionSeq[writeIdx] = t.sequence;
+		activeMotionSlot = writeIdx;
+		lastMotionReset = pass.first;
+		++motionDispatches;
+		return true;
 	}
 
 	FallbackCatalog::Decision Module::Fallback() const
@@ -326,7 +535,7 @@ if (p.x < sz.x && p.y < sz.y) {
 	}
 
 	bool Module::Apply(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const PlanResult& plan,
-		const Config& cfg, pl_frame& out, int slot)
+		const Config& cfg, pl_frame& out, int slot, const Terms& terms)
 	{
 		error.clear();
 		staticWeightsActive = false;
@@ -468,6 +677,29 @@ if (p.x < sz.x && p.y < sz.y) {
 		};
 
 		// Plane 0 (luma / RGB): sharp branch, alias-safe branch, or HybridBlend of both.
+		const bool hasLiveEdge = terms.edgeTex != nullptr;
+		const bool hasLiveP10g = terms.p10gTex != nullptr;
+		const float motionStrength = AdaptiveDownscale::MotionSanitizeUnit(terms.motionStrength);
+		bool hasLiveMotion = false;
+		if (!plan.oneAxis && motionStrength > 0.0f && terms.field && terms.frameTrust)
+		{
+			pl_rect2df motionCrop{};
+			const pl_rect2df* motionCropPtr = nullptr;
+			if (hasActiveCrop)
+			{
+				const float mW = static_cast<float>(terms.deliveredW > 0 ? terms.deliveredW : srcW);
+				const float mH = static_cast<float>(terms.deliveredH > 0 ? terms.deliveredH : srcH);
+				motionCrop = {
+					(rawCx0 / static_cast<float>(srcW)) * mW,
+					(rawCy0 / static_cast<float>(srcH)) * mH,
+					(rawCx1 / static_cast<float>(srcW)) * mW,
+					(rawCy1 / static_cast<float>(srcH)) * mH
+				};
+				motionCropPtr = &motionCrop;
+			}
+			hasLiveMotion = UpdateMotion(gpu, dispatch, terms, motionCropPtr);
+		}
+		const bool anyLiveMaps = hasLiveEdge || hasLiveP10g || hasLiveMotion;
 		const float wBase = HybridBlend::SanitizeUnit(cfg.wBase);
 		const float edgeTerm = HybridBlend::SanitizeUnit(cfg.edgeTerm);
 		const float grainTerm = HybridBlend::SanitizeUnit(cfg.grainTerm);
@@ -478,10 +710,10 @@ if (p.x < sz.x && p.y < sz.y) {
 		blendTerms.grain = grainTerm;
 		blendTerms.motion = motionTerm;
 		const float effW = HybridBlend::Weight(blendTerms);
-		const bool safeOnly = plan.oneAxis || effW <= 0.0f;
+		const bool safeOnly = plan.oneAxis || (!anyLiveMaps && effW <= 0.0f) || wBase <= 0.0f;
 		const bool sameBranch = SameKernel(cfg.sharpFilter, cfg.safeFilter) &&
 			std::fabs(cfg.sharpAntiring - cfg.safeAntiring) < 1e-6f;
-		const bool sharpOnly = !safeOnly && (effW >= 1.0f || sameBranch);
+		const bool sharpOnly = !safeOnly && (sameBranch || (!anyLiveMaps && effW >= 1.0f));
 		pl_tex lumaSampleTex = lumaIn;
 		if (!clampPlaneToActiveCrop(lumaIn, 0, lumaSampleTex))
 			return fail("active crop edge clamp failed for plane 0");
@@ -561,23 +793,29 @@ if (p.x < sz.x && p.y < sz.y) {
 			if (!pl_tex_recreate(gpu, &blendTex[slot], &tp))
 				return fail("hybrid blend texture allocation failed");
 
-			pl_shader_desc desc[3] = {};
-			desc[0].desc.name = "sharp_tex";
-			desc[0].desc.type = PL_DESC_SAMPLED_TEX;
-			desc[0].binding.object = sharpTex;
-			desc[0].binding.address_mode = PL_TEX_ADDRESS_CLAMP;
-			desc[0].binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
-
-			desc[1].desc.name = "safe_tex";
-			desc[1].desc.type = PL_DESC_SAMPLED_TEX;
-			desc[1].binding.object = safeTex;
-			desc[1].binding.address_mode = PL_TEX_ADDRESS_CLAMP;
-			desc[1].binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
-
-			desc[2].desc.name = "dst_img";
-			desc[2].desc.type = PL_DESC_STORAGE_IMG;
-			desc[2].desc.access = PL_DESC_ACCESS_WRITEONLY;
-			desc[2].binding.object = blendTex[slot];
+			std::vector<pl_shader_desc> desc;
+			auto addSampled = [&](const char* name, pl_tex tex) {
+				pl_shader_desc d{};
+				d.desc.name = name;
+				d.desc.type = PL_DESC_SAMPLED_TEX;
+				d.binding.object = tex;
+				d.binding.address_mode = PL_TEX_ADDRESS_CLAMP;
+				d.binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
+				desc.push_back(d);
+			};
+			addSampled("sharp_tex", sharpTex);
+			addSampled("safe_tex", safeTex);
+			{
+				pl_shader_desc d{};
+				d.desc.name = "dst_img";
+				d.desc.type = PL_DESC_STORAGE_IMG;
+				d.desc.access = PL_DESC_ACCESS_WRITEONLY;
+				d.binding.object = blendTex[slot];
+				desc.push_back(d);
+			}
+			if (hasLiveEdge) addSampled("edge_tex", terms.edgeTex);
+			if (hasLiveP10g) addSampled("p10g_tex", terms.p10gTex);
+			if (hasLiveMotion) addSampled("motion_tex", ActiveMotionMap());
 
 			// W23-NEON-M4: never classify single-plane packed YCbCr (e.g. AYUV/Y410) as RGB.
 			const int rgbLumaOnly = (lumaIn->params.format->num_components >= 3 &&
@@ -591,7 +829,52 @@ if (p.x < sz.x && p.y < sz.y) {
 				static_cast<float>(kwD[2])
 			};
 
-			const pl_shader_var vars[6] = {
+			// C2-M4 + HIGH #4 + LOW #12: scale limited-range Y gradients by 255/219 to match full-range 8-bit edge thresholds,
+			// derive limited-Y un-ranging via VpvGpu::CodeUnit (handles float, MSB-aligned P010, and LSB-aligned 10-bit r16
+			// with bit_shift == 0) before hb_grain_slope(y_ref), and pass normalized active source.crop UV bounds so
+			// R4K_EDGE_TEX/P10G/MOTION never sample bar borders.
+			const bool limitedY = (source.repr.levels == PL_COLOR_LEVELS_LIMITED);
+			const float edgeCodeScale = limitedY ? (0.25f * (255.0f / 219.0f)) : 0.25f;
+			const int srcBits = (source.repr.bits.color_depth >= 8 && source.repr.bits.color_depth <= 16)
+				? source.repr.bits.color_depth
+				: ((lumaIn->params.format->type == PL_FMT_UNORM &&
+					lumaIn->params.format->component_depth[0] >= 8 && lumaIn->params.format->component_depth[0] <= 16)
+					? lumaIn->params.format->component_depth[0] : 10);
+			const double bitScale = std::ldexp(1.0, srcBits - 8);
+			const double fallbackCu = 1.0 / static_cast<double>((1 << srcBits) - 1);
+			const double codeUnit = VpvGpu::CodeUnit(lumaIn, source.repr.bits, srcBits);
+			const double cu = (std::isfinite(codeUnit) && codeUnit > 0.0) ? codeUnit : fallbackCu;
+			const float yRangeOffset = limitedY ? static_cast<float>(16.0 * bitScale * cu) : 0.0f;
+			const float yRangeInvSpan = limitedY ? static_cast<float>(1.0 / (219.0 * bitScale * cu)) : 1.0f;
+			const float cropUv[4] = {
+				hasActiveCrop ? (std::max)(0.0f, (std::min)(1.0f, rawCx0 / static_cast<float>(srcW))) : 0.0f,
+				hasActiveCrop ? (std::max)(0.0f, (std::min)(1.0f, rawCy0 / static_cast<float>(srcH))) : 0.0f,
+				hasActiveCrop ? (std::max)(0.0f, (std::min)(1.0f, rawCx1 / static_cast<float>(srcW))) : 1.0f,
+				hasActiveCrop ? (std::max)(0.0f, (std::min)(1.0f, rawCy1 / static_cast<float>(srcH))) : 1.0f
+			};
+			// CRITICAL #2: kP10gGrainLevel is computed on the delivered raster (terms.deliveredW x terms.deliveredH),
+			// matching motionSrcSize below; using rebased {srcW, srcH} sampled only the top-left quadrant of p10g_tex.
+			const float p10gSrcSize[2] = {
+				static_cast<float>(terms.deliveredW > 0 ? terms.deliveredW : srcW),
+				static_cast<float>(terms.deliveredH > 0 ? terms.deliveredH : srcH)
+			};
+			const float p10gBlockPx = static_cast<float>(terms.p10gBlockPx > 0 ? terms.p10gBlockPx : 16);
+			const float p10gScale = AdaptiveDownscale::kEdgeEnergyPerSigma *
+				(terms.p10gCodeToEightBit > 0.0f ? terms.p10gCodeToEightBit : (255.0f / 1023.0f));
+			const VpMeasure::GuardTransferParams gdTransfer = VpMeasure::GuardTransfer(source.color);
+			const float gdMode = (source.color.transfer == PL_COLOR_TRC_LINEAR) ? 1.0f :
+				((source.color.transfer == PL_COLOR_TRC_PQ || source.color.transfer == PL_COLOR_TRC_HLG ||
+				  source.color.transfer == PL_COLOR_TRC_BT_1886 || source.color.transfer == PL_COLOR_TRC_GAMMA24 ||
+				  source.color.transfer == PL_COLOR_TRC_GAMMA26 || source.color.transfer == PL_COLOR_TRC_GAMMA28 ||
+				  source.color.transfer == PL_COLOR_TRC_GAMMA18 || source.color.transfer == PL_COLOR_TRC_GAMMA20) ? 2.0f : 0.0f);
+			const int mBlkPx = terms.fieldBlockPx > 0 ? terms.fieldBlockPx : 16;
+			const float motionSrcSize[2] = {
+				static_cast<float>(terms.deliveredW > 0 ? terms.deliveredW : srcW),
+				static_cast<float>(terms.deliveredH > 0 ? terms.deliveredH : srcH)
+			};
+			const float motionBlockPx = static_cast<float>(mBlkPx);
+
+			std::vector<pl_shader_var> vars = {
 				{ pl_var_float("w_base"), &wBase, true },
 				{ pl_var_float("edge_term"), &edgeTerm, true },
 				{ pl_var_float("grain_term"), &grainTerm, true },
@@ -599,17 +882,53 @@ if (p.x < sz.x && p.y < sz.y) {
 				{ pl_var_vec3("kw"), kw, true },
 				{ pl_var_int("rgb_luma_only"), &rgbLumaOnly, true }
 			};
+			if (anyLiveMaps)
+				vars.push_back({ pl_var_vec4("crop_uv"), cropUv, true });
+			std::string header = HybridBlend::WeightGlsl();
+			if (hasLiveEdge || hasLiveP10g)
+				header += HybridBlend::EdgeRampGlsl();
+			if (hasLiveEdge)
+			{
+				header = "#define R4K_EDGE_TEX 1\n" + header;
+				vars.push_back({ pl_var_float("edge_code_scale"), &edgeCodeScale, true });
+				vars.push_back({ pl_var_float("edge_lo"), &terms.edgeLo, true });
+				vars.push_back({ pl_var_float("edge_hi"), &terms.edgeHi, true });
+			}
+			if (hasLiveP10g)
+			{
+				header = "#define R4K_P10G_TEX 1\n" + header + HybridBlend::GrainDomainGlsl() + HybridBlend::GrainBlockGlsl();
+				vars.push_back({ pl_var_vec2("p10g_src_size"), p10gSrcSize, true });
+				vars.push_back({ pl_var_float("p10g_block_px"), &p10gBlockPx, true });
+				vars.push_back({ pl_var_float("p10g_scale"), &p10gScale, true });
+				vars.push_back({ pl_var_float("y_range_offset"), &yRangeOffset, true });
+				vars.push_back({ pl_var_float("y_range_inv_span"), &yRangeInvSpan, true });
+				vars.push_back({ pl_var_float("grain_lo"), &terms.grainLo, true });
+				vars.push_back({ pl_var_float("grain_hi"), &terms.grainHi, true });
+				vars.push_back({ pl_var_float("grain_floor"), &terms.grainFloor, true });
+				vars.push_back({ pl_var_float("gd_mode"), &gdMode, true });
+				vars.push_back({ pl_var_float("gd_trc"), &gdTransfer.mode, true });
+				vars.push_back({ pl_var_float("gd_a"), &gdTransfer.a, true });
+				vars.push_back({ pl_var_float("gd_b"), &gdTransfer.b, true });
+				vars.push_back({ pl_var_float("gd_g"), &gdTransfer.g, true });
+			}
+			if (hasLiveMotion)
+			{
+				header = "#define R4K_MOTION_TEX 1\n" + header;
+				vars.push_back({ pl_var_vec2("motion_src_size"), motionSrcSize, true });
+				vars.push_back({ pl_var_float("motion_block_px"), &motionBlockPx, true });
+				vars.push_back({ pl_var_float("motion_strength"), &motionStrength, true });
+			}
 
 			pl_custom_shader custom{};
 			custom.description = "VideoProcessor 4K route: hybrid luma blend";
-			custom.header = HybridBlend::WeightGlsl();
+			custom.header = header.c_str();
 			custom.body = HYBRID_BLEND_BODY;
 			custom.input = PL_SHADER_SIG_NONE;
 			custom.output = PL_SHADER_SIG_NONE;
-			custom.descriptors = desc;
-			custom.num_descriptors = 3;
-			custom.variables = vars;
-			custom.num_variables = 6;
+			custom.descriptors = desc.data();
+			custom.num_descriptors = static_cast<int>(desc.size());
+			custom.variables = vars.data();
+			custom.num_variables = static_cast<int>(vars.size());
 			custom.compute = true;
 			custom.compute_group_size[0] = 16;
 			custom.compute_group_size[1] = 16;
@@ -683,10 +1002,11 @@ if (p.x < sz.x && p.y < sz.y) {
 
 		out = result;
 		formatNote = note;
-		staticWeightsActive = !safeOnly;
+		staticWeightsActive = !safeOnly && !sharpOnly && !anyLiveMaps;
 		char buf[256];
-		std::snprintf(buf, sizeof buf, "4K route: %s (%s, w=%.2f, static e/g/m), %dx%d -> %dx%d",
-			ModeName(cfg.mode), branchLabel, static_cast<double>(effW), srcW, srcH, dstW, dstH);
+		std::snprintf(buf, sizeof buf, "4K route: %s (%s, w=%.2f, %s), %dx%d -> %dx%d",
+			ModeName(cfg.mode), branchLabel, static_cast<double>(effW),
+			anyLiveMaps ? "live e/g/m" : "static e/g/m", srcW, srcH, dstW, dstH);
 		status = buf;
 		return true;
 	}
