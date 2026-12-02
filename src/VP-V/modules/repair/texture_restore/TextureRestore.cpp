@@ -347,30 +347,37 @@ if (t.x < ts.x && t.y < ts.y) {
         if (qBest > 0.0) {
             float f1 = qE1 / qBest;
             float f2 = qE2 / qBest;
-            // Exact discrete Parseval + D2 order-statistic soft-grain adaptation:
-            // - White grain sits at (n1Share, n2Share) with whiteW2 = n2Share / WHITE_SUM and cross-band
-            //   correlation RHO_W. As optical blur shifts grain from D1 into D2 (tSoft in [0, 1]),
-            //   D1 and D2 approach proportional Laplacians so rhoEff rises linearly from RHO_W to 1, and
-            //   the quiet-4 sub-block calibration shifts from kGrainCal1 (2.2) toward kGrainCal2 (3.8).
-            // - Fine-band grain sN.x is reduced via Parseval (sNTotal / denomEff) * f1 ONLY when the
-            //   quietest 5x5 tile is grain-dominated (qBest <= EXCESS * sNTotal * calD), leaving white
-            //   grain over strong mid-band structure untouched.
-            // - Mid-band grain sN.y (and local low-change floor g2_local) uses D2's own kGrainCal2/kGrainCal1
-            //   calibration whenever f2 exceeds WHITE_W2 (clamped below by white sN.y).
+            // Continuous discrete Parseval + D2 order-statistic soft-grain adaptation:
+            // - White grain sits at (n1Share, n2Share) with WHITE_W2 = n2Share / WHITE_SUM and cross-band
+            //   correlation RHO_W. As optical blur shifts grain from D1 into D2 (tSoft in [0, 1]), D1 and D2
+            //   approach proportional Laplacians so rhoEff rises linearly from RHO_W to 1, and the quiet-4
+            //   sub-block calibration shifts from kGrainCal1 (2.2) toward kGrainCal2 (3.8).
+            // - By Parseval, E[D1^2] + E[D2^2] = E[(D1+D2)^2] / denomEff = (N * calD) / denomEff, which
+            //   recovers exact white shares at f2 == WHITE_W2 with zero step discontinuity.
+            // - BOTH sN.x and sN.y are gated smoothly on grain dominance
+            //   (qBest * denomEff) / (N * calD + sig_floor) over [EXCESS, EXCESS + SIG_LO] (existing contract
+            //   constants), so white grain over mid-band texture (ratio >> EXCESS + SIG_LO) leaves BOTH sN.x
+            //   and sN.y untouched at their exact white Parseval shares. Inside the grain-dominated regime,
+            //   sn2Target also honors the quietest 5x5 tile's measured mid-band floor qE2 so coarse DCT
+            //   dead-zoning of GrainSplit's 4x4 sub-block N cannot under-report defocused soft grain (at
+            //   pure white f2 == WHITE_W2, qE2 == sN.y, preserving exact C0 continuity).
+            // - g2_local only sets the low-band change tolerance (never sN/T2/w), so it keeps the continuous
+            //   Parseval partition (gtN * calD / denomEff) * f2 without false tile restarts on structured contrast drops.
             float tSoft = max(0.0, (f2 - WHITE_W2) / max(1.0 - WHITE_W2, 1e-6));
             float calD = 1.0 + tSoft * (CAL2_RATIO - 1.0);
             float rhoEff = RHO_W + tSoft * (1.0 - RHO_W);
-            float denomEff = 1.0 + 2.0 * rhoEff * sqrt(f1 * f2);
+            float denomEff = 1.0 + 2.0 * rhoEff * sqrt(max(0.0, f1 * f2));
             float gtN = (gt.x + gt.y) / WHITE_SUM;
-            if (f2 > WHITE_W2)
-                g2_local = max(gt.y, gtN * CAL2_RATIO * f2);
+            if (gtN > 0.0)
+                g2_local = max(gt.y, (gtN * calD / denomEff) * f2);
             float sNSum = sN.x + sN.y;
             if (sNSum > 0.0) {
                 float sNTotal = sNSum / WHITE_SUM;
-                if (qBest <= EXCESS * sNTotal * calD)
-                    sN.x = min(sN.x, (sNTotal / denomEff) * f1);
-                if (f2 > WHITE_W2)
-                    sN.y = max(sN.y, sNTotal * CAL2_RATIO * f2);
+                float gDom = 1.0 - smoothstep(EXCESS, EXCESS + SIG_LO, (qBest * denomEff) / max(sNTotal * calD + sig_floor, 1e-30));
+                float sn1Target = min(sN.x, (sNTotal * calD / denomEff) * f1);
+                float sn2Target = max(sN.y, max((sNTotal * calD / denomEff) * f2, qE2));
+                sN.x = mix(sN.x, sn1Target, gDom);
+                sN.y = mix(sN.y, sn2Target, gDom);
             }
         }
         float T1 = max(0.0, sE.x - EXCESS * sN.x);
@@ -393,9 +400,11 @@ if (t.x < ts.x && t.y < ts.y) {
             float fade_k = sqrt(clamp(fade_keep2, 1e-6, 1.0));
             float fade_ratio = (1.0 - fade_k) / fade_k;
             float fade_chg_allow = fade_ratio * fade_ratio * sE.z;
-            // Low-band difference L2_cur - L2_prev carries grain variance from BOTH frames; include carried
-            // previous-frame grain old.x * f2 so coarse I->B grain stripping never falsely restarts static tiles.
-            float g2_chg = qBest > 0.0 ? max(g2_local, old.x * (qE2 / qBest)) : g2_local;
+            // Low-band difference L2_cur - L2_prev carries grain variance from BOTH frames; transfer carried
+            // previous-frame fine grain old.x into the mid band via the adapted physical band ratio sN.y / sN.x
+            // (which equals n2Share / n1Share on white/structured tiles and f2 / f1 on soft-grain tiles).
+            float band_ratio = (sN.x > 1e-6 * fg) ? (sN.y / sN.x) : WHITE_R21;
+            float g2_chg = max(g2_local, old.x * band_ratio);
             if (gt.z > allow2 + LOWN * g2_chg + fade_chg_allow) restart = true;
             if (F < PULL_LO * old.w) restart = true;
             if (T2 + ft < MID_LO * (old.z + ft)) restart = true;
@@ -1055,7 +1064,6 @@ if (p.x < sz.x && p.y < sz.y) {
 		const GrainSplit::Gpu::Frame* p10Frame = nullptr;
 		int p11Block = 0;
 		std::string p11Why;
-		bool usedLocalSplit = false;
 		if (!repeat)
 		{
 			const bool useP11 = TryAcquireP11Bands(params, w, h, upstreamModified, memoP11, p11Tex, p11Block, p11Why);
@@ -1070,7 +1078,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			{
 				// B7 M-2 / RP-04: when SourceRebase rescaled the plane (fieldScale != 1) with upstreamModified == true,
 				// native-grid P11/P10 cannot describe `luma`. Run on-plane GrainSplit honoring PictureBounds so bars
-				// remain untouched while active texture restores visibly. Un-rebased upstreamModified planes without
+				// remain untouched while active texture restores cleanly. Un-rebased upstreamModified planes without
 				// post-modification P10/P11 decline stage-0 P11 visibly with neutral unit gain (W4-4 U1 + S4-H1).
 				GrainSplit::Params gsLaw = GrainSplit::DefaultParams();
 				gsLaw.sourceBits = params.colorDepth;
@@ -1096,7 +1104,6 @@ if (p.x < sz.x && p.y < sz.y) {
 				}
 				p10Frame = &m.localSplit.Out();
 				useP10 = (p10Frame != nullptr && p10Frame->blocks != nullptr);
-				usedLocalSplit = useP10;
 			}
 			if ((!useP11 || p11Tex.s4 == nullptr) && !useP10)
 			{
@@ -1240,21 +1247,18 @@ if (p.x < sz.x && p.y < sz.y) {
 			BandWhiteShares(scale, n1Share, n2Share, rhoW);
 			const float whiteSum = n1Share + n2Share;
 			const float whiteW2 = n2Share / (std::max)(whiteSum, 1e-6f);
+			const float whiteR21 = n2Share / (std::max)(n1Share, 1e-6f);
 			const float cal2Ratio = static_cast<float>(kGrainCal2 / kGrainCal1);
 
 			// 4-5: Band energies and grain level N from shared P11 (kP11RegionBlockStats: re_s2 + re_s4),
-			// active-picture P10 (kP10GrainSplit blocks), or on-plane GrainSplit when upstreamModified == true.
+			// active-picture P10 (kP10GrainSplit blocks), or intentional on-plane GrainSplit on rebased frames
+			// (upstreamModified && rescaled). All three produce exact active-picture band stats, so a healthy
+			// rebased on-plane GrainSplit counts as a hit and clears lastP11EnergyFallback (preventing permanent
+			// "product.texture_restore" fallback engagement on rebased streams; compute failures and un-rebased
+			// upstreamModified declines still increment p11EnergyFallbacks visibly above).
 			{
-				if (usedLocalSplit)
-				{
-					++p11EnergyFallbacks;
-					lastP11EnergyFallback = "on-plane GrainSplit (upstreamModified)";
-				}
-				else
-				{
-					++p11EnergyHits;
-					lastP11EnergyFallback.clear();
-				}
+				++p11EnergyHits;
+				lastP11EnergyFallback.clear();
 				const bool fromP10 = (p10Frame != nullptr);
 				const int planeSz[2] = { w, h };
 				const int p11Grid[2] = { fromP10 ? p10Frame->bw : p11Tex.s2->params.w, fromP10 ? p10Frame->bh : p11Tex.s2->params.h };
@@ -1299,7 +1303,7 @@ if (p.x < sz.x && p.y < sz.y) {
 				const std::string header = tileDef + fieldDef + lowDef +
 					"#define GRAIN_NB " + std::to_string(kGrainNeighbourhood) +
 					"\n#define WHITE_SUM " + Num(whiteSum) + "\n#define WHITE_W2 " + Num(whiteW2) +
-					"\n#define RHO_W " + Num(rhoW) + "\n#define CAL2_RATIO " + Num(cal2Ratio) +
+					"\n#define WHITE_R21 " + Num(whiteR21) + "\n#define RHO_W " + Num(rhoW) + "\n#define CAL2_RATIO " + Num(cal2Ratio) +
 					"\n#define EXCESS " + Num(kGrainExcess) + "\n#define GRAIN_MARGIN " + Num(kGrainMargin) + "\n#define TEX_MARGIN " + Num(kTextureMargin) +
 					"\n#define FOCUS_LO " + Num(kFocusLo) + "\n#define FOCUS_HI " + Num(kFocusHi) + "\n#define PULL_LO " + Num(kPullLo) +
 					"\n#define PULL_HI " + Num(kPullHi) + "\n#define MID_LO " + Num(kMidLossLo) + "\n#define MID_HI " + Num(kMidLossHi) +

@@ -337,7 +337,7 @@ if (q.x < size.x && q.y < size.y) {
 #endif
 #ifdef AD_UPSCALE
     // CF-2 B1 (refs/123 N1.2, HybridBlend.h): the sharp branch (POST_KERNEL) is the base (its chroma stays), luma
-    // pulled toward the alias-safe branch by 1 - w; w = clamp(w_base (1 - e) g) x motion.
+    // pulled toward the alias-safe branch by 1 - w; eg = 1 - (1 - e)(1 - g), w = clamp(w_base * eg, 0, 1) * motion.
 #ifdef AD_FAITHFUL_ONLY
     // 8b one-axis: faithful branch only, and no SuperRes correction (edge and motion are skipped).
     float w = 0.0;

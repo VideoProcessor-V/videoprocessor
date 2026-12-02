@@ -43,7 +43,7 @@
 // (FieldAhead), the field B takes (FieldOf), the next frame's upload (NextUpload), and the
 // motion consumers that interpolate/warp the processed A and B (EntranceOncePhasePicture,
 // EntranceOnceExtra). They reach the segment through Host and ProcessedA/ProcessedB.
-namespace VpRebase { struct Decision; }
+namespace VpRebase { struct Decision; } namespace AdaptiveDownscale { struct Settings; }
 
 namespace EntranceSegment
 {
@@ -100,7 +100,7 @@ namespace EntranceSegment
 	{
 		Path path = Path::Main;
 		double factorX = 1.0, factorY = 1.0;   // the re-base factors this picture takes
-		uint64_t sequence = 0;                  // its source frame
+		uint64_t sequence = 0, pictureSequence = 0;   // its source frame (pictureSequence = frame B's seq on Path::Extra)
 		// Main only: A's own planes (the debander's hold and the detail history advance once per
 		// source frame on A, processed by the stages before them), this draw's situation, and
 		// the picture the look-ahead reads.
@@ -263,7 +263,7 @@ namespace EntranceSegment
 		// ring when B3 is on). Extra: the per-picture stages of a de-judder extra. CrossfadeFrom:
 		// the path being left at the factors faded from; false = its re-base failed (no fade).
 		bool Run(const Request& request, pl_frame& frame);
-		void PlanRoute4k(const std::string& mode, const std::string& sharp, const std::string& safe, double sharpAntiring, int fboFloat32, int deliveredW, int deliveredH, const pl_rect2df& targetCrop, int targetTexW, int targetTexH, bool temporal, const pl_rect2df& sourceCrop = {});
+		void PlanRoute4k(const std::string& mode, const std::string& sharp, const std::string& safe, double sharpAntiring, int fboFloat32, int deliveredW, int deliveredH, const pl_rect2df& targetCrop, int targetTexW, int targetTexH, bool temporal, const pl_rect2df& sourceCrop = {}, const AdaptiveDownscale::Settings* adaptive = nullptr, float frameSeconds = 0.0f);
 		void ResetRoute4k();
 		double PostScalingFactorX() const;
 		double PostScalingFactorY() const;

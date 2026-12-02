@@ -808,14 +808,17 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 			const bool useGuard = params.grainGuard && !useSplit;
 			// The split's distances: grain scale (GrainPreserve::GrainScale) of this plane's
 			// lines in the picture (radiusScale = the source's lines / 1080).
-			// B7 M-5 / PROD-BUG-10: unify luma split scale with the canonical analysis-lane P10
-			// scale BlockSizeFor(h) / 16.0 at >= 1080p (1.0 at 1080p, 2.0 at 4K, 4.0 at 8K),
-			// independent of LaneBound() so analysis_lane=on and analysis_lane=off are bit-identical
-			// at every resolution and tb / alongStep match the acquired P10 scale.
+			// B7 M-5 / PROD-BUG-10 + HIGH #6: unify YCbCr luma split scale with the canonical
+			// analysis-lane P10 scale BlockSizeFor(h) / 16.0 across all resolutions (0.5 at
+			// 480p/720p, 1.0 at 1080p, 2.0 at 4K, 4.0 at 8K), independent of LaneBound() so
+			// analysis_lane=on and analysis_lane=off are bit-identical with zero duplicate P10
+			// splits while preserving baseSplitScale for synthetic small planes with planeLines >= 1080.
+			const bool ycbcr = pl_color_system_is_ycbcr_like(source.repr.sys);
 			const double planeLines = 1080.0 * params.radiusScale * h / (std::max)(1, luma->params.h);
 			const double baseSplitScale = GrainPreserve::GrainScale(planeLines);
-			const double splitScale = (plane == 0)
-				? (std::max)(baseSplitScale, static_cast<double>(RegionEvidence::BlockSizeFor(h)) / 16.0)
+			const double laneSplitScale = static_cast<double>(RegionEvidence::BlockSizeFor(h)) / 16.0;
+			const double splitScale = (plane == 0 && ycbcr)
+				? (planeLines < 1080.0 ? laneSplitScale : (std::max)(baseSplitScale, laneSplitScale))
 				: baseSplitScale;
 			const int tb = GrainPreserve::SplitTensorHalfBlock(splitScale);
 			const float tensorPx = static_cast<float>(2 * tb);
@@ -839,7 +842,6 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 			float p10Cu = static_cast<float>(codeUnit);
 			float p10CuCr = static_cast<float>(codeUnit);
 			const float codeScale = static_cast<float>(1.0 / codeUnit);
-			const bool ycbcr = pl_color_system_is_ycbcr_like(source.repr.sys);
 			const int nativeH = (std::max)(1, static_cast<int>(std::lround(params.fieldScale * luma->params.h)));
 			const int regionBlock = RegionEvidence::BlockSizeFor(nativeH);
 			std::string p11Why;

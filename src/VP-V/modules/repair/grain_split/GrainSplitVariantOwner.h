@@ -55,19 +55,19 @@ namespace GrainSplit
 		inline bool ScaleRepresentable(double scale)
 		{
 			const double e = scale * 8.0;
-			return scale >= 1.0 && e <= 255.0 && e == std::floor(e);
+			return scale >= 0.5 && e <= 255.0 && e == std::floor(e);
 		}
-		// The axis value of a non-representable scale: 1 (an eighth, below every served axis: 1.0 is keyed 0, the next served
-		// value is 9). VariantFor gives it, so the refusal is in the key itself, not in each caller's ScaleRepresentable check:
-		// the owner's Fill refuses it visibly and never computes the default-scale law in its place.
+		// The axis value of a non-representable scale: 1 (an eighth, below every served axis: 0.5 is keyed 4, 1.0 is keyed 0,
+		// >1.0 is keyed 9..255). VariantFor gives it, so the refusal is in the key itself, not in each caller's
+		// ScaleRepresentable check: the owner's Fill refuses it visibly and never computes the default-scale law in its place.
 		constexpr uint8_t kScaleAxisUnrepresentable = 1;
 		inline uint8_t ScaleAxis(double scale)
 		{
 			if (scale == 1.0) return uint8_t(0);
 			return ScaleRepresentable(scale) ? static_cast<uint8_t>(scale * 8.0) : kScaleAxisUnrepresentable;
 		}
-		// True for an axis value the owner serves (0 = 1.0, or 9..255 eighths).
-		inline bool ScaleAxisServed(uint8_t axis) { return axis == 0 || axis > 8; }
+		// True for an axis value the owner serves (0 = 1.0, or 4..7 and 9..255 eighths).
+		inline bool ScaleAxisServed(uint8_t axis) { return axis == 0 || (axis >= 4 && axis != 8); }
 		inline double ScaleOfAxis(uint8_t axis) { return axis == 0 ? 1.0 : axis / 8.0; }
 		// The block edge of the law at a scale (Params::blockPx at <= 2160 lines, x Scale): the same law the readers use.
 		inline int BlockFor(double scale) { const int b = static_cast<int>(std::floor(DefaultParams().blockPx * scale + 0.5)); return b < 1 ? 1 : b; }

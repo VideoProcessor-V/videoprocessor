@@ -4,6 +4,7 @@
 
 #include <VP-V/core/ChromaSiting.h>
 #include <VP-V/core/LumaWeights.h>
+#include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
 #include <VP-V/modules/scaling/shared/MotionMapDispatch.h>
 
@@ -828,24 +829,35 @@ if (p.x < sz.x && p.y < sz.y) {
 				static_cast<float>(kwD[2])
 			};
 
-			// C2-M4 + HIGH #4: scale limited-range Y gradients by 255/219 to match full-range 8-bit edge thresholds,
-			// un-range limited Y ([64/1023, 940/1023] for 10-bit -> [0, 1]) before hb_grain_slope(y_ref), and
-			// pass normalized active source.crop UV bounds so R4K_EDGE_TEX/P10G/MOTION never sample bar borders.
+			// C2-M4 + HIGH #4 + LOW #12: scale limited-range Y gradients by 255/219 to match full-range 8-bit edge thresholds,
+			// derive limited-Y un-ranging via VpvGpu::CodeUnit (handles float, MSB-aligned P010, and LSB-aligned 10-bit r16
+			// with bit_shift == 0) before hb_grain_slope(y_ref), and pass normalized active source.crop UV bounds so
+			// R4K_EDGE_TEX/P10G/MOTION never sample bar borders.
 			const bool limitedY = (source.repr.levels == PL_COLOR_LEVELS_LIMITED);
 			const float edgeCodeScale = limitedY ? (0.25f * (255.0f / 219.0f)) : 0.25f;
 			const int srcBits = (source.repr.bits.color_depth >= 8 && source.repr.bits.color_depth <= 16)
-				? source.repr.bits.color_depth : 10;
+				? source.repr.bits.color_depth
+				: ((lumaIn->params.format->type == PL_FMT_UNORM &&
+					lumaIn->params.format->component_depth[0] >= 8 && lumaIn->params.format->component_depth[0] <= 16)
+					? lumaIn->params.format->component_depth[0] : 10);
 			const double bitScale = std::ldexp(1.0, srcBits - 8);
-			const double bitMax = static_cast<double>((1 << srcBits) - 1);
-			const float yRangeOffset = limitedY ? static_cast<float>((16.0 * bitScale) / bitMax) : 0.0f;
-			const float yRangeInvSpan = limitedY ? static_cast<float>(bitMax / (219.0 * bitScale)) : 1.0f;
+			const double fallbackCu = 1.0 / static_cast<double>((1 << srcBits) - 1);
+			const double codeUnit = VpvGpu::CodeUnit(lumaIn, source.repr.bits, srcBits);
+			const double cu = (std::isfinite(codeUnit) && codeUnit > 0.0) ? codeUnit : fallbackCu;
+			const float yRangeOffset = limitedY ? static_cast<float>(16.0 * bitScale * cu) : 0.0f;
+			const float yRangeInvSpan = limitedY ? static_cast<float>(1.0 / (219.0 * bitScale * cu)) : 1.0f;
 			const float cropUv[4] = {
 				hasActiveCrop ? (std::max)(0.0f, (std::min)(1.0f, rawCx0 / static_cast<float>(srcW))) : 0.0f,
 				hasActiveCrop ? (std::max)(0.0f, (std::min)(1.0f, rawCy0 / static_cast<float>(srcH))) : 0.0f,
 				hasActiveCrop ? (std::max)(0.0f, (std::min)(1.0f, rawCx1 / static_cast<float>(srcW))) : 1.0f,
 				hasActiveCrop ? (std::max)(0.0f, (std::min)(1.0f, rawCy1 / static_cast<float>(srcH))) : 1.0f
 			};
-			const float p10gSrcSize[2] = { static_cast<float>(srcW), static_cast<float>(srcH) };
+			// CRITICAL #2: kP10gGrainLevel is computed on the delivered raster (terms.deliveredW x terms.deliveredH),
+			// matching motionSrcSize below; using rebased {srcW, srcH} sampled only the top-left quadrant of p10g_tex.
+			const float p10gSrcSize[2] = {
+				static_cast<float>(terms.deliveredW > 0 ? terms.deliveredW : srcW),
+				static_cast<float>(terms.deliveredH > 0 ? terms.deliveredH : srcH)
+			};
 			const float p10gBlockPx = static_cast<float>(terms.p10gBlockPx > 0 ? terms.p10gBlockPx : 16);
 			const float p10gScale = AdaptiveDownscale::kEdgeEnergyPerSigma *
 				(terms.p10gCodeToEightBit > 0.0f ? terms.p10gCodeToEightBit : (255.0f / 1023.0f));
