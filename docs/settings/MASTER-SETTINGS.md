@@ -12,9 +12,9 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Count | Value |
 |---|---|
 | Modules | 49 |
-| Documented rows | 412 |
-| VP-V keys in code (outside Bill's schema lists) | 407 |
-| of which documented | 407 |
+| Documented rows | 409 |
+| VP-V keys in code (outside Bill's schema lists) | 404 |
+| of which documented | 404 |
 | of which undocumented (appendix A) | 0 |
 | Documented keys with no code entry (appendix B) | 0 |
 
@@ -32,7 +32,7 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Input | `input.source_analysis.picture.shared.picture_rect` | draft | [README](../../src/VP-V/modules/input/source_analysis/picture/shared/README.md) | 0 | 0 | 0/0 |
 | Input | `input.source_analysis.events.shared.cut_fade_judge` | draft | [README](../../src/VP-V/modules/input/source_analysis/events/shared/README.md) | 0 | 0 | 0/0 |
 | Input | `input.source_analysis.identity.shared.source_quality` | draft | [README](../../src/VP-V/modules/input/source_analysis/identity/shared/README.md) | 0 | 0 | 0/0 |
-| Motion | `motion.estimation` | built | [README](../../src/VP-V/modules/motion/estimation/README.md) | 52 | 33 | 31/33 |
+| Motion | `motion.estimation` | built | [README](../../src/VP-V/modules/motion/estimation/README.md) | 53 | 33 | 31/33 |
 | Motion | `motion.vector_delivery` | partial | [README](../../src/VP-V/modules/motion/vector_delivery/README.md) | 0 | 9 | 0/9 |
 | Motion | `motion.consumers` | built | [README](../../src/VP-V/modules/motion/consumers/README.md) | 33 | 35 | 28/35 |
 | Repair | `repair.encoding` | placeholder | [README](../../src/VP-V/modules/repair/encoding/README.md) | 0 | 1 | 0/1 |
@@ -60,7 +60,7 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Colour | `colour.dm_trims` | built | [README](../../src/VP-V/modules/colour/dm_trims/README.md) | 0 | 2 | 0/2 |
 | Colour | `colour.appearance` | built | [README](../../src/VP-V/modules/colour/appearance/README.md) | 19 | 6 | 6/6 |
 | Dynamic drive | `drive.led_measure` | built | [README](../../src/VP-V/modules/drive/led_measure/README.md) | 0 | 13 | 0/13 |
-| Dynamic drive | `drive.led_compensation` | built | [README](../../src/VP-V/modules/drive/led_compensation/README.md) | 90 | 6 | 1/6 |
+| Dynamic drive | `drive.led_compensation` | built | [README](../../src/VP-V/modules/drive/led_compensation/README.md) | 86 | 6 | 1/6 |
 | Dynamic drive | `drive.black_level` | placeholder | [README](../../src/VP-V/modules/drive/black_level/README.md) | 0 | 1 | 0/1 |
 | Dynamic drive | `drive.projector_control` | built | [README](../../src/VP-V/modules/drive/projector_control/README.md) | 20 | 1 | 0/1 |
 | Output | `output.calibration_lut` | partial | [README](../../src/VP-V/modules/output/calibration_lut/README.md) | 35 | 7 | 1/7 |
@@ -217,6 +217,7 @@ Modules: `motion.estimation`, `motion.vector_delivery`, `motion.consumers`.
 | `vpv.camera.camera_use_dejudder` | `motion.estimation` | [vpv.camera] | bool | on, off | off |  | VP-V > Motion > Advanced > Camera model (VpvSection; an off box removes the key) | off (forced; no state, no line) | the dejudder consumer reads the camera (weight shown per consumer in Ctrl+Alt+D, "weight n/a (no fit)" until a fit exists); the K5-K10 consumers act on it later; camera_model off: shown as inert (`camera_model` entry: "camera_model is off, so ... have no effect"); invalid value: `camera_settings`, default kept | none (switch, not tiered) |
 | `vpv.camera.camera_use_detail` | `motion.estimation` | [vpv.camera] | bool | on, off | off |  | VP-V > Motion > Advanced > Camera model (VpvSection; an off box removes the key) | off (forced; no state, no line) | the detail consumer reads the camera (weight shown per consumer in Ctrl+Alt+D, "weight n/a (no fit)" until a fit exists); the K5-K10 consumers act on it later; camera_model off: shown as inert (`camera_model` entry: "camera_model is off, so ... have no effect"); invalid value: `camera_settings`, default kept | none (switch, not tiered) |
 | `vpv.camera.camera_use_dither` | `motion.estimation` | [vpv.camera] | bool | on, off | off |  | VP-V > Motion > Advanced > Camera model (VpvSection; an off box removes the key) | off (forced; no state, no line) | the dither consumer reads the camera (weight shown per consumer in Ctrl+Alt+D, "weight n/a (no fit)" until a fit exists); the K5-K10 consumers act on it later; camera_model off: shown as inert (`camera_model` entry: "camera_model is off, so ... have no effect"); invalid value: `camera_settings`, default kept | none (switch, not tiered) |
+| `vpv.camera.camera_use_drive` | `motion.estimation` | [vpv.camera] | bool | on, off | off |  | VP-V > Developer > Camera diagnostics (VpvSection; an off box removes the key) | off (forced; no state, no line) | gates P7 camera pan-energy damping in LED Dynamic Drive (`LedDriveModule::SetCameraUseDrive` / `ReadLedDriveConfig`); active only while `camera_model` is also `on`; camera_model off: shown as inert (`camera_model` entry); invalid value: `camera_settings`, default kept | none (switch, not tiered) |
 | `vpv.camera.camera_use_filler` | `motion.estimation` | [vpv.camera] | bool | on, off | off |  | VP-V > Motion > Advanced > Camera model (VpvSection; an off box removes the key) | off (forced; no state, no line) | the filler consumer reads the camera (weight shown per consumer in Ctrl+Alt+D, "weight n/a (no fit)" until a fit exists); the K5-K10 consumers act on it later; camera_model off: shown as inert (`camera_model` entry: "camera_model is off, so ... have no effect"); invalid value: `camera_settings`, default kept | none (switch, not tiered) |
 | `vpv.camera.camera_use_grain` | `motion.estimation` | [vpv.camera] | bool | on, off | off |  | VP-V > Motion > Advanced > Camera model (VpvSection; an off box removes the key) | off (forced; no state, no line) | the grain consumer reads the camera (weight shown per consumer in Ctrl+Alt+D, "weight n/a (no fit)" until a fit exists); the K5-K10 consumers act on it later; camera_model off: shown as inert (`camera_model` entry: "camera_model is off, so ... have no effect"); invalid value: `camera_settings`, default kept | none (switch, not tiered) |
 
@@ -359,10 +360,6 @@ Modules: `drive.led_measure`, `drive.led_compensation`, `drive.black_level`, `dr
 | `led_drive.deadband` | `drive.led_compensation` | [led_drive] (alias [dynamic_drive]; [led_drive.default]) | int | 0 to 50 (levels) | 3 |  | Dynamic Drive page > Advanced LED card > Dead band | n/a (VP-only): Dynamic Drive is not a renderer profile key; the Original pathway does not change it | Compensate: no LED movement while the target is within this many levels of the current level | not tiered |
 | `led_drive.early_ramp` | `drive.led_compensation` | [led_drive] (alias [dynamic_drive]; [led_drive.default]) | bool | on, off | on |  | Dynamic Drive page > Advanced LED card > Start a ramp ahead of a cut the look-ahead has seen | n/a (VP-only): Dynamic Drive is not a renderer profile key; the Original pathway does not change it | Compensate: lets the ramp start ahead of a cut the look-ahead has seen | not tiered |
 | `led_drive.enabled` | `drive.led_compensation` | [led_drive] (alias [dynamic_drive]; [led_drive.default]) | bool | on, off | off |  | Dynamic Drive page > Dynamic Drive card > Dynamic Drive on | n/a (VP-only): Dynamic Drive is not a renderer profile key; the Original pathway does not change it | Master switch of the LED drive module; when off (or mode log_only/picture_only) the projector port is never driven (dry-run driver) | not tiered |
-| `led_drive.fade_frames` | `drive.led_compensation` | [led_drive] (alias [dynamic_drive]; [led_drive.default]) | int | 2 to 120 (source frames) | unset (the time-based fade_ms is used) |  | not exposed in Config (cfg only) | n/a (VP-only): Dynamic Drive is not a renderer profile key; the Original pathway does not change it | Earlier frame-based fade window, converted at the measured source frame period at run time (24p when unmeasured); a time-based fade_ms clears it | not tiered |
-| `led_drive.fade_min_slope` | `drive.led_compensation` | [led_drive] (alias [dynamic_drive]; [led_drive.default]) | float | 0 to 1200 (APL codes per second) | 12 |  | Dynamic Drive page > Advanced LED card > Fade minimum slope | n/a (VP-only): Dynamic Drive is not a renderer profile key; the Original pathway does not change it | Fade to black detection: APL must fall at no less than this slope; setting it clears fade_min_step | not tiered |
-| `led_drive.fade_min_step` | `drive.led_compensation` | [led_drive] (alias [dynamic_drive]; [led_drive.default]) | float | 0 to 50 (APL codes per source frame) | unset (the time-based fade_min_slope is used) |  | not exposed in Config (cfg only) | n/a (VP-only): Dynamic Drive is not a renderer profile key; the Original pathway does not change it | Earlier frame-based minimum fade step, converted at the measured source frame period; fade_min_slope clears it | not tiered |
-| `led_drive.fade_ms` | `drive.led_compensation` | [led_drive] (alias [dynamic_drive]; [led_drive.default]) | int | 20 to 5000 (ms) | 250 |  | Dynamic Drive page > Advanced LED card > Fade detection window | n/a (VP-only): Dynamic Drive is not a renderer profile key; the Original pathway does not change it | Fade to black detection: the APL must keep falling for at least this long; setting it clears fade_frames | not tiered |
 | `led_drive.ftb_black_ms` | `drive.led_compensation` | [led_drive] (alias [dynamic_drive]; [led_drive.default]) | int | 100 to 10000 (ms) | 500 |  | Dynamic Drive page > Advanced LED card > Black before the custom dim | n/a (VP-only): Dynamic Drive is not a renderer profile key; the Original pathway does not change it | Experimental fade to black: how long the picture is black (LED at led_floor_black) before the custom LED dim starts | not tiered |
 | `led_drive.ftb_custom_dim` | `drive.led_compensation` | [led_drive] (alias [dynamic_drive]; [led_drive.default]) | enum | off, together, turns | off |  | Dynamic Drive page > Experimental card > Experimental: deeper fade to black | n/a (VP-only): Dynamic Drive is not a renderer profile key; the Original pathway does not change it | Experimental: deeper fade to black with the projector's custom LED dim (LDMM 1 + LDCR/LDCG/LDCB): all three colours at once, or the colours taking turns in small steps; test on the projector first | not tiered |
 | `led_drive.ftb_custom_floor` | `drive.led_compensation` | [led_drive] (alias [dynamic_drive]; [led_drive.default]) | int | 0 to 39 (must be below ftb_custom_start) | 0 |  | Dynamic Drive page > Experimental card > Custom dim floor | n/a (VP-only): Dynamic Drive is not a renderer profile key; the Original pathway does not change it | Experimental fade to black: the lowest custom dim value (0 turns that LED off) | not tiered |
@@ -600,6 +597,10 @@ Keys the code still accepts or rejects with a message but no longer acts on; the
 
 | Key | Found in |
 |---|---|
+| `led_drive.fade_frames` | LedDriveConfig.cpp |
+| `led_drive.fade_min_slope` | LedDriveConfig.cpp |
+| `led_drive.fade_min_step` | LedDriveConfig.cpp |
+| `led_drive.fade_ms` | LedDriveConfig.cpp |
 | `led_drive.lead_ms` | LedDriveConfig.cpp |
 | `led_drive.led_response_ms` | LedDriveConfig.cpp |
 | `led_drive.listen_log` | LedDriveConfig.cpp |

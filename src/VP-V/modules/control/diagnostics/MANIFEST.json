@@ -39,6 +39,7 @@
     "src/VP-V/modules/control/diagnostics/FrameStampShader.h",
     "src/VP-V/core/SlotTiming.h",
     "src/VP-V/core/FallbackStatus.h",
+    "src/VP-V/tests/VpvGuiDecisionTests.cpp",
     "src/VideoProcessor-GUI/StatsOverlayWindow.cpp",
     "src/VideoProcessor-Lib/DebugLog.h"
   ],

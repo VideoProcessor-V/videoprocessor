@@ -1544,6 +1544,7 @@
         "src/VP-V/modules/drive/led_compensation/LedSdrLiftState.h",
         "src/VP-V/modules/drive/led_compensation/LedSdrLiftMethods.h",
         "src/VP-V/modules/drive/led_compensation/LedSdrLiftMethods.cpp",
+        "src/VP-V/modules/drive/led_compensation/tests/LedSdrLiftMethodsTests.cpp",
         "src/VP-V/modules/drive/led_compensation/config_ui"
       ],
       "components": {
@@ -1715,6 +1716,7 @@
         "src/VP-V/modules/output/presentation/RenderAheadHostSteps.cpp",
         "src/VP-V/modules/output/presentation/PresentationHostHelpers.h",
         "src/VP-V/modules/output/presentation/PresentationHostHelpers.cpp",
+        "src/VP-V/modules/output/presentation/tests/PresentationHostHelpersTests.cpp",
         "src/VP-V/modules/output/presentation/DisplayTopologyPolicy.cpp",
         "src/VP-V/modules/output/presentation/MonitorRefreshQuery.cpp",
         "src/VideoProcessor-Lib/vprenderer/AlphaPresentationTelemetry.cpp",
@@ -1876,6 +1878,7 @@
         "src/VP-V/modules/control/diagnostics/FrameStampShader.h",
         "src/VP-V/core/SlotTiming.h",
         "src/VP-V/core/FallbackStatus.h",
+        "src/VP-V/tests/VpvGuiDecisionTests.cpp",
         "src/VideoProcessor-GUI/StatsOverlayWindow.cpp",
         "src/VideoProcessor-Lib/DebugLog.h"
       ],
