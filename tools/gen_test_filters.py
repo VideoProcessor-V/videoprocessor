@@ -33,21 +33,27 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import categories_lib as lib  # noqa: E402
 
 
-BETA_HOST_ONLY_SUFFIXES = (
-    'src/vp-v/tests/beta_gpu/betatesthost.cpp',
+BETA_HOST_ONLY_DIRS = (
+    'src/vp-v/tests/beta_gpu/',
+    'src/videoprocessor-betatests/',
 )
 
 
-def _is_beta_host_only(path):
+def _is_beta_host_only_path(path):
     """True for test sources compiled only into VideoProcessor-BetaTestsHost.dll (never VideoProcessor-Test.dll)."""
-    norm = path.replace('\\', '/').lower()
-    return any(norm == s or norm.endswith('/' + s) for s in BETA_HOST_ONLY_SUFFIXES)
+    norm = (path or '').replace('\\', '/').lower()
+    return any(norm.startswith(d) or ('/' + d) in norm for d in BETA_HOST_ONLY_DIRS)
+
+
+def _is_beta_host_only_entry(entry):
+    """True for manifest entries whose source lives in the Beta host (never VideoProcessor-Test.dll)."""
+    return _is_beta_host_only_path(entry.get('file', ''))
 
 
 def _native_test_sources(root):
-    """Test sources belonging to VideoProcessor-Test.dll (excludes Beta-host-only BetaTestHost.cpp)."""
+    """Test sources belonging to VideoProcessor-Test.dll (excludes all Beta-host-only test sources)."""
     for path in lib.test_sources(root):
-        if not _is_beta_host_only(path):
+        if not _is_beta_host_only_path(path):
             yield path
 
 
@@ -62,7 +68,8 @@ def clause(entry, negate):
 
 
 def attribute_names(manifest, cats):
-    """Methods carrying a Category attribute in cats that no manifest entry of cats already covers."""
+    """Methods carrying a Category attribute in cats that no native manifest entry of cats already covers."""
+    native_entries = [e for e in manifest['entries'] if not _is_beta_host_only_entry(e)]
     names = []
     for path in _native_test_sources(lib.repo_root()):
         for t in lib.scan_file(path):
@@ -70,7 +77,7 @@ def attribute_names(manifest, cats):
             if not any(c in cats for c in t_cats):
                 continue
             if any(e['category'] in cats and lib.entry_matches(e, t['cls'], t['method'])
-                   for e in manifest['entries']):
+                   for e in native_entries):
                 continue
             if t['method'] not in names:
                 names.append(t['method'])
@@ -81,6 +88,8 @@ def clauses(manifest, negate, cats=None):
     cats = lib.EXCLUDED_FROM_CPU if cats is None else cats
     out = []
     for e in manifest['entries']:
+        if _is_beta_host_only_entry(e):
+            continue
         if e['category'] in cats:
             c = clause(e, negate)
             if c not in out:
@@ -111,7 +120,7 @@ def shadowed_in_warp_classes(manifest):
     """(class, method, entry) for each test inside a class that a GpuWarp class entry selects but whose most specific
     classification is another excluded category (a Slow methodPrefix, a GpuHardware attribute): it must leave the GpuWarp run
     (TQ-RG-C4: WholeHookChainCombinationMatrix is Slow inside the GpuWarp class WholeHookChainHookTests)."""
-    entries = manifest['entries']
+    entries = [e for e in manifest['entries'] if not _is_beta_host_only_entry(e)]
     warp_classes = [e for e in entries if e['category'] == 'GpuWarp' and e['kind'] in ('class', 'classPrefix')]
     out = []
     for path in _native_test_sources(lib.repo_root()):
@@ -151,14 +160,14 @@ def gpuwarp_filter(manifest):
 def explicit_tests_list(manifest, mode='cpu', cats=None):
     """Explicit sorted unique Class::Method tokens for vstest /Tests: (B11 M5).
 
-    Enumerates every native TEST_METHOD from source (excluding Beta-host-only BetaTestHost.cpp) and applies both
+    Enumerates every native TEST_METHOD from source (excluding all Beta-host-only sources/entries) and applies both
     in-code Category attributes and the most specific manifest entry (best_entry), guaranteeing that excluded
     categories (GpuHardware, GpuOnScreen, MeterHardware, ProjectorHardware, Slow, LoopRig, Footage, Corpus, Bench,
     ParkedNets, UpstreamStale) never appear in a CPU or GpuWarp explicit list. Emits Class::Method (never bare
     unqualified method names) and fails closed with ScanError if any emitted token is a case-insensitive substring
     of any excluded test's Class::Method or method name under vstest /Tests: matching.
     """
-    entries = manifest['entries']
+    entries = [e for e in manifest['entries'] if not _is_beta_host_only_entry(e)]
     target_cats = set(lib.GPU_DEFAULT_EXCLUDED if cats is None else cats)
     selected = []
     excluded = []
