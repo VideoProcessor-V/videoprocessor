@@ -1141,6 +1141,7 @@ namespace VideoProcessorTest
 				{ { 940, 940, 340 }, { 941, 940, 340 } } };
 			double worstNearWhiteEdgeModel = 0.0;
 			int worstNearWhiteEdge = 0;
+			int maxDerivedNearWhiteEdgeBound = 0;
 			for (const Setting& s : settings)
 			{
 				set(s.gain, s.boost, s.domain);
@@ -1158,6 +1159,8 @@ namespace VideoProcessorTest
 					const double slopeAtB = std::abs(curve(bHi, s.gain, s.boost, s.domain) -
 						curve(bLo, s.gain, s.boost, s.domain)) / std::max(bHi - bLo, 1e-6);
 					const double derivedEdgeBound = std::max(1.0, slopeAtB) * deltaBCodes + 1.0;
+					maxDerivedNearWhiteEdgeBound = std::max(maxDerivedNearWhiteEdgeBound,
+						static_cast<int>(std::ceil(derivedEdgeBound + gpuQuantMargin)));
 
 					const int step = codeStep(render(sigA), render(toSignal(pair.second)));
 					const double model = modelStep(modelOut(sigA, s.gain, s.boost, s.domain),
@@ -1172,6 +1175,9 @@ namespace VideoProcessorTest
 							L", domain " + std::to_wstring(static_cast<int>(s.domain)) + L"; ";
 				}
 			}
+			if (worstNearWhiteEdge > maxDerivedNearWhiteEdgeBound)
+				problems += L"near-white edge pairs: GPU worst step " + std::to_wstring(worstNearWhiteEdge) +
+					L" codes exceeded derived global ceiling " + std::to_wstring(maxDerivedNearWhiteEdgeBound) + L"; ";
 
 			// Near-white noise (P7-05 / Rule 1 derived bounds — zero TRX-fitted constants).
 			// Any design that keeps in-range pixels byte-identical and luma > 1 exact must, on a 1-code lattice

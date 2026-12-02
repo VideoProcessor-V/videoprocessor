@@ -30,6 +30,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <random>
@@ -774,6 +775,23 @@ namespace VideoProcessorTest
 			const FluxFit inverted = FitFluxTable(makeSteps({ { 60, 0.40 }, { 100, 0.60 }, { 180, 0.30 }, { 255, 1.00 } }), o);
 			Assert::IsFalse(inverted.ok, L"inverted non-monotonic meter sweep must be rejected by FitFluxTable");
 			Assert::IsFalse(inverted.error.empty(), L"rejected non-monotonic sweep must report a diagnostic error");
+
+			// Negative control C: interior NaN reading must fail closed (never bypassed by std::min/std::max).
+			const FluxFit interiorNan = FitFluxTable(makeSteps({
+				{ 60, 0.25 }, { 100, std::numeric_limits<double>::quiet_NaN() }, { 180, 0.75 }, { 255, 1.00 } }), o);
+			Assert::IsFalse(interiorNan.ok, L"interior NaN meter reading must be rejected by FitFluxTable");
+			Assert::IsFalse(interiorNan.error.empty(), L"rejected NaN sweep must report a diagnostic error");
+
+			// Negative control D: interior +Inf and reference +Inf readings must fail closed visibly.
+			const FluxFit interiorInf = FitFluxTable(makeSteps({
+				{ 60, 0.25 }, { 100, std::numeric_limits<double>::infinity() }, { 180, 0.75 }, { 255, 1.00 } }), o);
+			Assert::IsFalse(interiorInf.ok, L"interior +Inf meter reading must be rejected by FitFluxTable");
+			Assert::IsFalse(interiorInf.error.empty(), L"rejected +Inf sweep must report a diagnostic error");
+
+			const FluxFit refInf = FitFluxTable(makeSteps({
+				{ 60, 0.25 }, { 100, 0.45 }, { 180, 0.75 }, { 255, std::numeric_limits<double>::infinity() } }), o);
+			Assert::IsFalse(refInf.ok, L"+Inf reference level reading must be rejected by FitFluxTable");
+			Assert::IsFalse(refInf.error.empty(), L"rejected +Inf reference must report a diagnostic error");
 		}
 
 		// -------------------------------------------------- the LED run

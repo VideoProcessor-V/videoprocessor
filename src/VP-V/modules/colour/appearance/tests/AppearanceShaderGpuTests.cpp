@@ -2237,8 +2237,24 @@ if (g.y == 0 && g.x < ap_px_count) {
 			// Reference: Stage 1 (DM) + Stage 2 (Appearance single veil) + Stage 4 (Identity LUT).
 			const std::vector<int> singleVeilRef = renderPipeline({ apHook.hook, lutStage.Get() });
 
-			// Protected 4-stage pipeline: DM + Appearance (veil) + LED (veil=0, neutral) + Calibration LUT.
-			configureLed(0.0, 0.0);
+			// Protected 4-stage pipeline driven by production single-veil coordination:
+			// AppearanceStage::AmbientAdaptOn(savedAmbientAdapt=false, ambientAdaptReplaced=true, apDec.active)
+			// must return false while CAM16 appearance owns the room-light veil, suppressing any second veil
+			// in downstream LED compensation while preserving ambient_adapt fallback if appearance turns off.
+			const bool prodAmbientOnWithAppearance = AppearanceStage::AmbientAdaptOn(
+				false /* ambientAdapt forced off by PostLoad */, true /* ambientAdaptReplaced */, apDec.active);
+			const bool prodAmbientOnWithoutAppearance = AppearanceStage::AmbientAdaptOn(
+				false, true, false /* appearance inactive */);
+			Assert::IsFalse(prodAmbientOnWithAppearance,
+				L"production coordination must suppress duplicate ambient veil while appearance is active");
+			Assert::IsTrue(prodAmbientOnWithoutAppearance,
+				L"production coordination must hand ambient_adapt back when appearance is inactive");
+
+			const double prodLedShadowLift = prodAmbientOnWithAppearance ? 1.0 : 0.0;
+			const double prodLedVeil = prodAmbientOnWithAppearance
+				? std::min(1.0, apDec.room.veilNits / std::max(apIn.screenWhiteNits, 1.0))
+				: 0.0;
+			configureLed(prodLedShadowLift, prodLedVeil);
 			const std::vector<int> fourStage = renderPipeline({ apHook.hook, ledHook, lutStage.Get() });
 
 			constexpr int kToleranceCodes10 = 2;
@@ -2249,8 +2265,8 @@ if (g.y == 0 && g.x < ap_px_count) {
 				(L"4-stage pipeline must conserve ambient veil/headroom within <= 2 10-bit codes; got maxDiff=" +
 				std::to_wstring(maxDiff)).c_str());
 
-			// Same-input negative control: double-applying ambient veil in LED compensation simultaneously
-			// with appearance must diverge by > 5x tolerance (> 10 10-bit codes).
+			// Same-input negative control: if single-veil coordination is broken (both appearance AND LED
+			// apply veil simultaneously), output must diverge by > 5x tolerance (> 10 10-bit codes).
 			configureLed(1.0, 1.0);
 			const std::vector<int> doubleVeil = renderPipeline({ apHook.hook, ledHook, lutStage.Get() });
 			int maxDoubleVeilDiff = 0;

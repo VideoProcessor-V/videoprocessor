@@ -1247,11 +1247,24 @@ namespace VideoProcessorTest
 			{
 				std::mutex mu;
 				std::condition_variable cv;
+				bool entered = false;
 				bool released = false;
 				void Wait()
 				{
 					std::unique_lock<std::mutex> lk(mu);
+					entered = true;
+					cv.notify_all();
 					cv.wait_for(lk, std::chrono::seconds(5), [this] { return released; });
+				}
+				bool WaitUntilEntered()
+				{
+					std::unique_lock<std::mutex> lk(mu);
+					return cv.wait_for(lk, std::chrono::seconds(5), [this] { return entered; });
+				}
+				bool IsReleased()
+				{
+					std::lock_guard<std::mutex> lk(mu);
+					return released;
 				}
 				void OpenGate()
 				{
@@ -1262,6 +1275,7 @@ namespace VideoProcessorTest
 				void Reset()
 				{
 					std::lock_guard<std::mutex> lk(mu);
+					entered = false;
 					released = false;
 				}
 			};
@@ -1276,8 +1290,10 @@ namespace VideoProcessorTest
 			hooks.clock = &clock;
 			Calibration::CalibrationController controller(hooks);
 			const std::string started = controller.Handle("start", "");
-			// Deterministic proof: start returned while meterFactory is still blocked behind the unreleased gate.
-			Assert::IsFalse(gate->released, L"start must return before the meter search finishes");
+			// Deterministic proof: Handle("start") already returned while the worker thread enters
+			// meterFactory and remains blocked behind the unreleased gate (all reads mutex-synchronized).
+			Assert::IsTrue(gate->WaitUntilEntered(), L"worker thread must enter meterFactory asynchronously");
+			Assert::IsFalse(gate->IsReleased(), L"start returned while meterFactory is still blocked behind the gate");
 			SessionStatus s;
 			Assert::IsTrue(ParseStatus(started, s));
 			Assert::IsTrue(s.step == SessionStep::OpeningMeter);

@@ -27,6 +27,7 @@
 #include <VP-V/core/SkeletonAcquireLane.h>
 #include <VP-V/modules/control/skeleton/SkeletonModule.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 #include <libplacebo/d3d11.h>
 #include <libplacebo/log.h>
 #ifdef small
@@ -64,10 +65,7 @@ namespace SkeletonAcquireTestsNs
 		std::string path;
 		LaneOffCfg()
 		{
-			static std::atomic<int> counter{ 0 };
-			char dir[MAX_PATH] = {};
-			GetTempPathA(MAX_PATH, dir);
-			path = std::string(dir) + "vp-acq-lane-off-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(counter++) + ".cfg";
+			path = VpvTestSupport::UniqueTempPath("vp-acq-lane-off", ".cfg");
 			std::ofstream out(path, std::ios::binary | std::ios::trunc);
 			out << "[vpv.skeleton]\nanalysis_lane=off\n";
 		}

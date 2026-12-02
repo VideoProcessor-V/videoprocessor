@@ -970,14 +970,12 @@ namespace VideoProcessorTest
 			Assert::IsTrue(projector->WaitForWrites(before + 1));
 			driver->SetLight(100);
 			Assert::IsTrue(WaitFor([&] { return driver->Status().busy; }), L"100 is waiting for the port");
-			std::atomic<bool> nowEntered{ false };
-			std::thread now([&]
-			{
-				nowEntered.store(true);
-				driver->SetLightNow(255, 0);
-			});
-			Assert::IsTrue(WaitFor([&] { return nowEntered.load(); }));
-			std::this_thread::yield();
+			const uint64_t genBefore = driver->Status().lightGeneration;
+			std::thread now([&] { driver->SetLightNow(255, 0); });
+			// Synchronize deterministically on real driver state: wait until SetLightNow has acquired
+			// stateMutex and bumped lightGeneration (superseding 100) before releasing the held port.
+			Assert::IsTrue(WaitFor([&] { return driver->Status().lightGeneration > genBefore; }),
+				L"SetLightNow must supersede the queued target before releasing the port");
 			projector->Release();
 			script.join();
 			now.join();

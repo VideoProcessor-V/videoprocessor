@@ -399,7 +399,7 @@ namespace VideoProcessorTest
 				HardwarePrerequisites::Kind::Bench,
 				"DiagnosticHistoryTests::RecordCostIsBounded",
 				HardwarePrerequisites::BenchOptedIn(),
-				"opt-in wall-clock microbenchmark (set VP_TEST_RUN_BENCH=1)"))
+				"opt-in wall-clock microbenchmark (set VP_TEST_BENCH=1)"))
 				return;
 
 			// Use a local aligned recorder so the benchmark never mutates process-global DH::Global().

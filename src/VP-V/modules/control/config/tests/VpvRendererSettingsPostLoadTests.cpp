@@ -13,6 +13,7 @@
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
 #include <VP-V/modules/control/skeleton/SkeletonSettings.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraSettings.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 
 #include <algorithm>
 #include <atomic>
@@ -73,10 +74,8 @@ namespace VideoProcessorTest
 		// BTB/WTW, and the Original pathway keeps its internal off (Bill-identical).
 		TEST_METHOD(RetiredPreserveExtendedRangeOffStillPreservesOnVpvAndStaysOffOnOriginal)
 		{
-			char tempDir[MAX_PATH] = {};
-			Assert::IsTrue(GetTempPathA(MAX_PATH, tempDir) != 0);
-			const std::string path = std::string(tempDir) + "vpv_a2_retired_per_" + std::to_string(GetCurrentProcessId()) + ".cfg";
-			struct RemoveGuard { std::string p; ~RemoveGuard() { DeleteFileA(p.c_str()); } } guard{ path };
+			VpvTestSupport::ScopedTempFile guard(VpvTestSupport::UniqueTempPath("vpv_a2_retired_per", ".cfg"));
+			const std::string& path = guard.path;
 			{
 				std::ofstream out(path, std::ios::binary | std::ios::trunc);
 				Assert::IsTrue(out.is_open());
@@ -148,20 +147,8 @@ namespace VideoProcessorTest
 		// S4-L1: ReadGlobal normalizes pipeline_slots_off and pipeline_order to lowercase.
 		TEST_METHOD(ReadGlobalNormalizesPipelineSlotListsToLowercase)
 		{
-			static std::atomic<unsigned> seq{ 0 };
-			const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-			char tempDir[MAX_PATH] = {};
-			Assert::IsTrue(GetTempPathA(MAX_PATH, tempDir) != 0, L"S4-L1: GetTempPathA failed");
-			const std::string tempPath = std::string(tempDir) +
-				"vpv_s4_l1_readglobal_" + std::to_string(stamp) + "_" + std::to_string(seq.fetch_add(1)) + ".cfg";
-			struct RemoveOnExit
-			{
-				std::string p;
-				~RemoveOnExit()
-				{
-					DeleteFileA(p.c_str());
-				}
-			} cleanup{ tempPath };
+			VpvTestSupport::ScopedTempFile cleanup(VpvTestSupport::UniqueTempPath("vpv_s4_l1_readglobal", ".cfg"));
+			const std::string& tempPath = cleanup.path;
 
 			{
 				std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
@@ -191,13 +178,8 @@ namespace VideoProcessorTest
 		TEST_METHOD(W23CfgH2SchemaRejectsTyposAndSkeletonParseSurfacesUnknownKeys)
 		{
 			auto loadCfg = [](const char* text, ConfigFile& cfg) {
-				static std::atomic<unsigned> seq{ 0 };
-				const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-				char tempDir[MAX_PATH] = {};
-				Assert::IsTrue(GetTempPathA(MAX_PATH, tempDir) != 0);
-				const std::string path = std::string(tempDir) + "vpv_w23_cfg_h2_" +
-					std::to_string(stamp) + "_" + std::to_string(seq.fetch_add(1)) + ".cfg";
-				struct RemoveGuard { std::string p; ~RemoveGuard() { DeleteFileA(p.c_str()); } } guard{ path };
+				VpvTestSupport::ScopedTempFile guard(VpvTestSupport::UniqueTempPath("vpv_w23_cfg_h2", ".cfg"));
+				const std::string& path = guard.path;
 				{
 					std::ofstream out(path, std::ios::binary | std::ios::trunc);
 					Assert::IsTrue(out.is_open());
@@ -219,6 +201,7 @@ namespace VideoProcessorTest
 					"[vpv.skeleton]\n"
 					"analysis_lane: shadow\n"
 					"analysis_lane_chunk_us: 500\n"
+					"source_stats_walk: lane\n"
 					"camera_link: report\n",
 					validCfg);
 				std::string err;
@@ -227,6 +210,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(RendererProfileConfig::ProfileSchemaHooks::ValidateSections(validCfg, err));
 				const Vpv::Skeleton::Settings skel = Vpv::Skeleton::Parse(validCfg);
 				Assert::IsTrue(skel.laneProblems.empty(), L"valid [vpv.skeleton] must produce zero laneProblems");
+				Assert::IsTrue(skel.lane.walk == VpLaneProducts::WalkSource::Lane, L"B6 L-2: source_stats_walk=lane parsed from cfg");
 				const Vpv::Camera::CameraSettings cam = Vpv::Camera::Parse(validCfg);
 				Assert::IsTrue(cam.model && cam.aheadFit && cam.problems.empty() && cam.unknownKeys.empty());
 			}
@@ -258,6 +242,7 @@ namespace VideoProcessorTest
 				"[vpv.skeleton]\nanalysis_lnae: on\n",
 				"[vpv.skeleton]\nanalysis_lane: turbo\n",
 				"[vpv.skeleton]\nanalysis_lane_chunk_us: 9999999\n",
+				"[vpv.skeleton]\nsource_stats_walk: bogus\n",
 				"[vpv.skeleton]\ncamera_link: invalid_mode\n"
 			};
 			for (const char* badText : badConfigs)
@@ -297,13 +282,8 @@ namespace VideoProcessorTest
 		TEST_METHOD(W23CfgH1LiveCameraAndSkeletonSnapshotsUpdateFingerprintDeltaAndCopyLive)
 		{
 			auto loadFields = [](const char* text) -> VpvRenderer::Fields {
-				static std::atomic<unsigned> seq{ 0 };
-				const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-				char tempDir[MAX_PATH] = {};
-				Assert::IsTrue(GetTempPathA(MAX_PATH, tempDir) != 0);
-				const std::string path = std::string(tempDir) + "vpv_w23_cfg_h1_" +
-					std::to_string(stamp) + "_" + std::to_string(seq.fetch_add(1)) + ".cfg";
-				struct RemoveGuard { std::string p; ~RemoveGuard() { DeleteFileA(p.c_str()); } } guard{ path };
+				VpvTestSupport::ScopedTempFile guard(VpvTestSupport::UniqueTempPath("vpv_w23_cfg_h1", ".cfg"));
+				const std::string& path = guard.path;
 				{
 					std::ofstream out(path, std::ios::binary | std::ios::trunc);
 					Assert::IsTrue(out.is_open());
@@ -413,13 +393,8 @@ namespace VideoProcessorTest
 				Assert::IsNotNull(dumpFn, L"VideoProcessorLibplaceboSettingsDumpForTest export must exist");
 
 				auto dumpFor = [&](const char* cfgBody) -> std::string {
-					static std::atomic<unsigned> dumpSeq{ 0 };
-					const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-					char tempDir[MAX_PATH] = {};
-					Assert::IsTrue(GetTempPathA(MAX_PATH, tempDir) != 0);
-					const std::string p = std::string(tempDir) + "vpv_dump_snap_" +
-						std::to_string(stamp) + "_" + std::to_string(dumpSeq.fetch_add(1)) + ".cfg";
-					struct RmGuard { std::string path; ~RmGuard() { DeleteFileA(path.c_str()); } } rm{ p };
+					VpvTestSupport::ScopedTempFile rm(VpvTestSupport::UniqueTempPath("vpv_dump_snap", ".cfg"));
+					const std::string& p = rm.path;
 					{
 						std::ofstream out(p, std::ios::binary | std::ios::trunc);
 						out << "[vprenderer]\n" << cfgBody;

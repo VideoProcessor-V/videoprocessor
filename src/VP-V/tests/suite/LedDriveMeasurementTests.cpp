@@ -791,10 +791,10 @@ namespace VideoProcessorTest
 				L" ms, 4K r210 " + std::to_wstring(rgbMs) + L" ms (its row decode " + std::to_wstring(rgbDecodeMs) + L" ms); whole 4K raw measurement " +
 				std::to_wstring(frameMs) + L" ms (sparse grid alone " + std::to_wstring(sparseMs) + L" ms)";
 			Logger::WriteMessage(message.c_str());
-			// Derived budget: < 1 full 60 Hz frame period (1000.0 / 60.0 = 16.667 ms) on one core.
-			constexpr double kFramePeriod60Ms = 1000.0 / 60.0;
-			Assert::IsTrue(uhdMs < kFramePeriod60Ms, message.c_str());
-			Assert::IsTrue(maskedMs < kFramePeriod60Ms, message.c_str());
+			// Derived budget (P7-10): < half of a 60 Hz frame period (0.5 * 1000.0 / 60.0 = 8.333 ms) on one core.
+			constexpr double kHalfFramePeriod60Ms = 0.5 * (1000.0 / 60.0);
+			Assert::IsTrue(uhdMs < kHalfFramePeriod60Ms, message.c_str());
+			Assert::IsTrue(maskedMs < kHalfFramePeriod60Ms, message.c_str());
 		}
 
 		// A detected subtitle is left out of every statistic; with no

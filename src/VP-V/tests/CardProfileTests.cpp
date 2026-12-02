@@ -13,6 +13,7 @@
 
 #include <VP-V/core/VramGovernor.h>
 
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -305,6 +306,59 @@ namespace CardProfileTestsNs
 			// Identical-size CPU product pays upload only (no GPU->RAM readback) -> still Granted with 1.0 ms saved.
 			Assert::IsTrue(p4Slow->why == GrantWhy::Granted, L"CPU product pays upload only and remains Granted");
 			Assert::AreEqual(1.0, p4Slow->msSaved, 1e-9);
+
+			// HIGH #5 negative controls: NaN, +Inf, -Inf, and negative readbackGBps must fail closed to NoGain
+			// (never inheriting uploadGBps on NaN or treating +Inf as free 0 ms readback!).
+			const double badReadbacks[] = {
+				std::numeric_limits<double>::quiet_NaN(),
+				std::numeric_limits<double>::infinity(),
+				-std::numeric_limits<double>::infinity(),
+				-1.0
+			};
+			for (const double badRb : badReadbacks)
+			{
+				CardProfile badCard = fastCard;
+				badCard.readbackGBps = badRb;
+				const TierPlan badPlan = PlanTiers(reg, g, badCard, in);
+				const TierEntry* p3Bad = badPlan.Find(kP3AnalysisField);
+				Assert::IsNotNull(p3Bad);
+				Assert::IsTrue(p3Bad->why == GrantWhy::NoGain,
+					L"HIGH #5: non-finite or negative readbackGBps must fail closed to GrantWhy::NoGain");
+				Assert::AreEqual(0.0, p3Bad->msSaved, 1e-12);
+			}
+
+			// Exact 0.0 readbackGBps inherits finite positive uploadGBps (4.0 -> 0.5 ms saved).
+			{
+				CardProfile zeroRb = fastCard;
+				zeroRb.readbackGBps = 0.0;
+				const TierPlan zeroPlan = PlanTiers(reg, g, zeroRb, in);
+				const TierEntry* p3Zero = zeroPlan.Find(kP3AnalysisField);
+				Assert::IsNotNull(p3Zero);
+				Assert::IsTrue(p3Zero->why == GrantWhy::Granted, L"exact 0.0 readbackGBps inherits finite positive uploadGBps");
+				Assert::AreEqual(0.5, p3Zero->msSaved, 1e-9);
+			}
+
+			// Non-finite uploadGBps (NaN / +Inf / -Inf) must fail closed to NoGain for both GPU and CPU SystemRam products.
+			const double badUploads[] = {
+				std::numeric_limits<double>::quiet_NaN(),
+				std::numeric_limits<double>::infinity(),
+				-std::numeric_limits<double>::infinity()
+			};
+			for (const double badUp : badUploads)
+			{
+				CardProfile badCard = fastCard;
+				badCard.uploadGBps = badUp;
+				badCard.readbackGBps = 0.0;
+				const TierPlan badPlan = PlanTiers(reg, g, badCard, in);
+				const TierEntry* p3Bad = badPlan.Find(kP3AnalysisField);
+				const TierEntry* p4Bad = badPlan.Find(kP4SourceStats);
+				Assert::IsNotNull(p3Bad);
+				Assert::IsNotNull(p4Bad);
+				Assert::IsTrue(p3Bad->why == GrantWhy::NoGain, L"HIGH #5: non-finite uploadGBps must fail closed for GPU product");
+				Assert::IsTrue(p4Bad->why == GrantWhy::NoGain, L"HIGH #5: non-finite uploadGBps must fail closed for CPU product");
+				Assert::AreEqual(0.0, p3Bad->msSaved, 1e-12);
+				Assert::AreEqual(0.0, p4Bad->msSaved, 1e-12);
+			}
 		}
 
 		TEST_METHOD(OpticalFlowLoadAndPresence)

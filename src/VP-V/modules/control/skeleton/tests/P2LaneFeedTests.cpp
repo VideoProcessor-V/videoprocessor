@@ -656,5 +656,48 @@ namespace P2LaneFeedTestsNs
 			Assert::AreEqual(uint64_t(0), p2Set.Counters().sealLiveFilled.load());
 			Assert::AreEqual(liveBefore, r.p2Live.load(std::memory_order_relaxed), L"P2(1) was not live-filled");
 		}
+
+		// B6 M-2: P2LaneFeed must capture hdr.honoured at compute/offer time (not drain/publish time) so a parked
+		// pair that crosses a kFull discontinuity before Drain() is rejected as Stale instead of publishing with
+		// the post-discontinuity stamp.
+		TEST_METHOD(DiscontinuityBetweenParkedOfferAndDrainRejectsStalePairWithCleanControl)
+		{
+			FeedRig rig;
+			std::shared_ptr<P2LaneFeed> feed = rig.MakeFeed();
+			const SlotSet* p2Set = rig.table->Find(kP2VectorPair);
+			Assert::IsNotNull(p2Set);
+
+			// 1. Offer Pair(1) while P1(1) is missing -> parks with pre-discontinuity offerStamp.
+			Assert::IsTrue(feed->Offer(Pair(1)) == Outcome::Parked);
+			Assert::AreEqual(size_t(1), feed->Pending());
+
+			// 2. A Full discontinuity arrives at seq=1 before Drain() runs.
+			rig.indicator->Advance(VpIndicator::kFull, VpResync::Cause::LiveQueueReset, 1);
+
+			// 3. P1(1) arrives and Drain() retries the parked pre-discontinuity Pair(1): MUST reject as Stale!
+			Assert::IsTrue(rig.PublishP1(1));
+			Assert::AreEqual(size_t(0), feed->Drain(), L"stale pre-discontinuity pair must be dropped, not re-parked");
+			Assert::IsFalse(p2Set->HonouredOf(1, nullptr),
+				L"B6 M-2: stale pre-discontinuity pair must NOT publish into P2 slot under post-discontinuity stamp");
+			{
+				const P2LaneFeed::Counters c = feed->Read();
+				Assert::AreEqual(uint64_t(1), c.offered);
+				Assert::AreEqual(uint64_t(0), c.published);
+				Assert::AreEqual(uint64_t(1), c.stale, L"B6 M-2: discontinuity between Offer and Drain must count stale");
+				Assert::AreEqual(uint64_t(0), c.pending);
+			}
+
+			// 4. Positive control on the exact same rig: Offer Pair(2) post-discontinuity while P1(2) is missing,
+			//    then publish P1(2) with NO intervening discontinuity -> Drain() publishes with exact offerStamp.
+			const VpIndicator::Stamp offer2 = rig.indicator->StampOf(2);
+			Assert::IsTrue(feed->Offer(Pair(2)) == Outcome::Parked);
+			Assert::IsTrue(rig.PublishP1(2));
+			Assert::AreEqual(size_t(0), feed->Drain());
+			VpIndicator::Stamp honoured2;
+			Assert::IsTrue(p2Set->HonouredOf(2, &honoured2), L"positive control: clean parked pair publishes on Drain");
+			Assert::IsTrue(honoured2.era == offer2.era && honoured2.ancient == offer2.ancient && honoured2.v == offer2.v,
+				L"positive control: hdr.honoured matches offer-time stamp");
+			Assert::AreEqual(uint64_t(1), feed->Read().published);
+		}
 	};
 }

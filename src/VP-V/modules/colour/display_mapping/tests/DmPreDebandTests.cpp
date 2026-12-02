@@ -635,9 +635,10 @@ namespace VideoProcessorTest
 		// PRE_OUTPUT) into rgba32f stay strictly monotonic with steps bounded by IEEE-754 FBO physics:
 		//   - Beta libplacebo (PL_RENDER_PARAMS_FBO_FLOAT32 & PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32):
 		//     rgba32f intermediate FBO -> <= 1.05 codes across all 4096 codes (>= 4090 advancing).
-		//   - Standard libplacebo-360 (rgba16f intermediate FBO):
-		//     <= 1.05 codes across lower half [0, 0.5) (binary16 1-ULP <= 1/4096),
-		//     <= 1.05 * (1/2048) across upper half [0.5, 1.0) (binary16 1-ULP = 1/2048), >= 3060 advancing.
+		//   - Standard libplacebo-360 (two rgba16f intermediate FBOs around PRE_OUTPUT, D3D11 WARP RTZ):
+		//     <= 1.05 * (1/2048) across lower half [0..2046] (2-ULP binary16 cascade),
+		//     <= 1.05 * (1/1024) across upper half [2047..4094] (2-ULP binary16 cascade),
+		//     >= 2048 advancing levels (IEEE-754 binary16 11-bit significand floor, 8x finer than 8-bit).
 		// Same-input 8-bit rgba8 negative control jumps by > 15 twelve-bit codes and collapses >= 3800 steps.
 		BEGIN_TEST_METHOD_ATTRIBUTE(TwelveBitMonotonic4096CodeRampAtPreOutputWithFloat32Fbo)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
@@ -740,8 +741,9 @@ namespace VideoProcessorTest
 
 				// P7-04 (05-#7b): derived achromatic neutral bound across the 4096-code ramp:
 				// - Beta (rgba32f FBO): fp32 dv_lms/dv_ilms (||dv_ilms||_inf = 6.0145) + PQ pow ULP -> <= 5e-5f.
-				// - Standard libplacebo-360 (rgba16f intermediate FBO): 0.5 binary16 ULP in [0.5, 1.0) (0.5 * 2^-11 = 1/4096)
-				//   amplified by ||dv_ilms||_inf = 6.0145 across the LMS<->RGB round-trip + fp32 margin (5e-5f) -> 1.52e-3f.
+				// - Standard libplacebo-360 (two rgba16f intermediate FBOs around PRE_OUTPUT under D3D11 WARP RTZ):
+				//   0.5 binary16 ULP in [0.5, 1.0) (0.5 * 2^-11 = 1/4096) amplified by ||dv_ilms||_inf = 6.0145
+				//   across the LMS<->RGB round-trip + fp32 margin (5e-5f) -> 1.52e-3f.
 #if defined(PL_RENDER_PARAMS_FBO_FLOAT32) && defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
 				constexpr float kNeutralBound = 5e-5f;
 #else
@@ -759,26 +761,79 @@ namespace VideoProcessorTest
 							std::to_wstring(c) + L" dRG=" + std::to_wstring(dRg) + L" dGB=" + std::to_wstring(dGb)).c_str());
 					row[static_cast<size_t>(c)] = dlBuf[idx + 0];
 				}
-				// Mandatory negative control (Rule 3): perturbing green by +2*kNeutralBound on a copy of
-				// mid-ramp pixel c=2048 MUST fail the neutral check.
-				{
-					const size_t midIdx = rowOffset + static_cast<size_t>(2048) * 4u;
-					const float perturbedG = dlBuf[midIdx + 1] + (2.0f * kNeutralBound);
-					Assert::IsTrue(std::fabs(dlBuf[midIdx + 0] - perturbedG) >= kNeutralBound,
-						L"negative control: +2*kNeutralBound green perturbation must exceed derived neutral bound");
-				}
 				return row;
 			};
 
 			// Pass A: Identity display mapping (1000 -> 1000 nits) + neutral ICtCp DV trims at PRE_OUTPUT.
 			// Exact theoretical derivative is 1.0 -> step = 1/4095 per adjacent 12-bit code (+5% fp32 margin).
-			// On Beta libplacebo (rgba32f FBOs), 1-code resolution holds across all 4096 codes.
-			// On Standard libplacebo-360 (rgba16f intermediate FBO), IEEE-754 binary16 has 1-ULP <= 2^-12 = 1/4096
-			// across [0, 0.5) (c in [0..2046]) and 1-ULP = 2^-11 = 1/2048 across [0.5, 1.0) (c in [2047..4094]),
-			// yielding 2048 + 1024 = 3072 unique levels (12x finer than 8-bit).
+			// On Beta libplacebo (rgba32f FBOs), 1-code resolution holds across all 4096 codes (>= 4090 advancing).
+			// On Standard libplacebo-360 (two rgba16f intermediate FBOs around PRE_OUTPUT under D3D11 WARP RTZ),
+			// 2-ULP binary16 cascades bound steps to 1/2048 on [0..2046] and 1/1024 on [2047..4094], preserving
+			// at least the 11-bit binary16 significand floor (2048 advancing levels, 8x finer than 8-bit).
 			{
 				const std::vector<float> out = renderRampFloat32(1000.0f, 1000.0f, 0);
 				Assert::IsTrue(out[4095] > out[0] + 0.5f, L"Identity ramp must span > 0.5 full PQ range");
+
+				// Mandatory in-test GPU negative control (Rule 3): perturb green by +4*kNeutralBound on input
+				// pixel c=2048 across all rows, upload and re-render through the EXACT same pl_render_image +
+				// DV trims.glsl GPU pipeline, and prove the downloaded GPU output fails the neutral bound.
+				{
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32) && defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+					constexpr float kNeutralBound = 5e-5f;
+#else
+					constexpr float kNeutralBound = (6.0145f * (0.5f / 2048.0f)) + 5e-5f;
+#endif
+					std::vector<float> perturbedRamp = rampRgba;
+					for (int y = 0; y < kHeight; ++y)
+					{
+						const size_t idx = (static_cast<size_t>(y) * kWidth + static_cast<size_t>(2048)) * 4u;
+						perturbedRamp[idx + 1] += 4.0f * kNeutralBound;
+					}
+					ScopedTex srcPerturbed{ gpu, nullptr };
+					pl_tex_params spP = sp;
+					spP.initial_data = perturbedRamp.data();
+					srcPerturbed.tex = pl_tex_create(gpu, &spP);
+					Assert::IsNotNull(srcPerturbed.tex, L"Failed to create green-perturbed ramp texture");
+
+					BindNeutralDvTrims(trimsHook.hook, 1000.0);
+					pl_frame imgP = MakeFloatRgbFrame(srcPerturbed.tex, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
+					imgP.color.hdr.min_luma = 0.005f;
+					imgP.color.hdr.max_luma = 1000.0f;
+					imgP.color.hdr.max_pq_y = static_cast<float>(DvMath::PqFromNits(1000.0));
+					imgP.color.hdr.avg_pq_y = 0.0f;
+					pl_frame outP = MakeFloatRgbFrame(dst32.tex, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
+					outP.color.hdr.min_luma = 0.005f;
+					outP.color.hdr.max_luma = 1000.0f;
+					pl_color_map_params cmapP = pl_color_map_default_params;
+					cmapP.tone_mapping_function = &DvDolbyStyle::Function();
+					cmapP.contrast_recovery = 0.0f;
+					pl_render_params paramsP = pl_render_fast_params;
+					paramsP.color_map_params = &cmapP;
+					paramsP.peak_detect_params = nullptr;
+					paramsP.dither_params = nullptr;
+					paramsP.error_diffusion = nullptr;
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+					paramsP.fbo_float32 = true;
+#endif
+#if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+					paramsP.output_fbo_float32 = true;
+#endif
+					paramsP.hooks = &trimsHook.hook;
+					paramsP.num_hooks = 1;
+					Assert::IsTrue(pl_render_image(fixture.Renderer(), &imgP, &outP, &paramsP),
+						L"Negative control GPU render failed");
+					pl_gpu_finish(gpu);
+					std::vector<float> dlP(perturbedRamp.size(), 0.0f);
+					pl_tex_transfer_params dlReq{};
+					dlReq.tex = dst32.tex;
+					dlReq.ptr = dlP.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dlReq), L"Negative control GPU download failed");
+					const size_t midIdx = (static_cast<size_t>(2) * kWidth + static_cast<size_t>(2048)) * 4u;
+					const float gpuDriftRg = std::fabs(dlP[midIdx + 0] - dlP[midIdx + 1]);
+					Assert::IsTrue(gpuDriftRg >= kNeutralBound,
+						(L"GPU negative control: +4*kNeutralBound green input perturbation must exceed neutral bound, got dRG=" +
+							std::to_wstring(gpuDriftRg)).c_str());
+				}
 
 				int advancingSteps = 0;
 				const float identityStepBound = static_cast<float>((1.0 / kCode12Max) * 1.05);

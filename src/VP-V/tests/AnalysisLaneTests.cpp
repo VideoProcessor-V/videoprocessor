@@ -3655,5 +3655,56 @@ namespace AnalysisLaneTestsNs
 			Assert::IsTrue(okP6.Ok() && okP6.status == AcquireStatus::FilledAtRead, L"negative control: FillOn runs P6 fill");
 			Assert::AreEqual(1, p6Calls.load(), L"negative control: FillOn executed P6 fill once");
 		}
+
+		// B6 M-1: ReadPublishedBytes / ReadPublishedEngine8 MUST verify Indicator::StampOf(seq) against the
+		// tear-free honoured stamp so an unchanged-dims seek (kFull advance without geometry change) never returns
+		// stale pre-seek bytes through direct reads or SkeletonAcquireLane::copyPublished.
+		TEST_METHOD(ReadPublishedBytesRejectsStaleStampAfterUnchangedDimsSeek)
+		{
+			Rig r;
+			r.consumers.clear();
+			r.consumers.push_back(Consumer(1, { kP1HalfLuma, kP4SourceStats }));
+			r.Register();
+			Assert::AreEqual(uint32_t(kRebuildFirst), r.Configure(LaneSettings::Mode::On, false, 1));
+			for (uint64_t s = 1; s <= 3; ++s)
+				r.lane.OnSourceFrame(r.View(s));
+			r.Pump();
+
+			// Positive control: before any seek, ReadPublishedBytes (P1 & P4) and ReadPublishedEngine8 return Copied.
+			const LaneLease p1Lease = r.lane.Lease(kP1HalfLuma);
+			const LaneLease p4Lease = r.lane.Lease(kP4SourceStats);
+			Assert::IsTrue(p1Lease.Valid() && p1Lease.bytes != nullptr && p1Lease.indicator != nullptr);
+			Assert::IsTrue(p4Lease.Valid() && p4Lease.bytes != nullptr && p4Lease.indicator != nullptr);
+
+			std::vector<uint8_t> p1Before, p4Before;
+			Assert::IsTrue(ReadPublishedBytes(p1Lease, kP1HalfLuma, 2, p1Lease.bytes->Bytes(),
+				[&p1Before](const uint8_t* p, size_t n) { p1Before.assign(p, p + n); }) == PublishedRead::Copied,
+				L"positive control: pre-seek P1 ReadPublishedBytes succeeds");
+			Assert::IsTrue(ReadPublishedBytes(p4Lease, kP4SourceStats, 2, p4Lease.bytes->Bytes(),
+				[&p4Before](const uint8_t* p, size_t n) { p4Before.assign(p, p + n); }) == PublishedRead::Copied,
+				L"positive control: pre-seek P4 ReadPublishedBytes succeeds");
+
+			std::vector<uint8_t> engine8(size_t(VpLaneProducts::HalfDim(kW)) * size_t(VpLaneProducts::HalfDim(kH)), 0);
+			Assert::IsTrue(ReadPublishedEngine8(p1Lease, 2, Dims{ kW, kH }, engine8.data()) == PublishedRead::Copied,
+				L"positive control: pre-seek ReadPublishedEngine8 succeeds");
+
+			// Unchanged-dims seek (kFull advance at seq=2): dims/bufferBytes are unchanged, slot word still says Published,
+			// but Indicator::StampOf(2) moved -> ReadPublishedBytes and ReadPublishedEngine8 MUST reject as Recycled!
+			r.ind.Advance(VpIndicator::kFull, Cause::LiveQueueReset, 2);
+
+			Assert::IsTrue(ReadPublishedBytes(p1Lease, kP1HalfLuma, 2, p1Lease.bytes->Bytes(),
+				[](const uint8_t*, size_t) {}) == PublishedRead::Recycled,
+				L"B6 M-1: post-seek ReadPublishedBytes(P1) must reject stale pre-seek stamp as Recycled");
+			Assert::IsTrue(ReadPublishedBytes(p4Lease, kP4SourceStats, 2, p4Lease.bytes->Bytes(),
+				[](const uint8_t*, size_t) {}) == PublishedRead::Recycled,
+				L"B6 M-1: post-seek ReadPublishedBytes(P4) must reject stale pre-seek stamp as Recycled");
+			Assert::IsTrue(ReadPublishedEngine8(p1Lease, 2, Dims{ kW, kH }, engine8.data()) == PublishedRead::Recycled,
+				L"B6 M-1: post-seek ReadPublishedEngine8 must reject stale pre-seek stamp as Recycled");
+
+			// Negative control: frame 1 (< seek fromSeq=2) was NOT invalidated by kFull at seq=2 and still reads Copied!
+			Assert::IsTrue(ReadPublishedBytes(p1Lease, kP1HalfLuma, 1, p1Lease.bytes->Bytes(),
+				[](const uint8_t*, size_t) {}) == PublishedRead::Copied,
+				L"negative control: frame 1 before seek fromSeq=2 remains valid and returns Copied");
+		}
 	};
 }

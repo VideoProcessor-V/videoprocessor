@@ -28,6 +28,7 @@
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/core/PipelineSlots.h>
 #include <VP-V/core/QueueWindow.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/SkeletonAcquireLane.h>
 #include <VP-V/core/VariantShape.h>
@@ -65,10 +66,7 @@ namespace SkeletonCoreContextTestsNs
 		std::string path;
 		LaneOffCfg()
 		{
-			static std::atomic<int> counter{ 0 };
-			char dir[MAX_PATH] = {};
-			GetTempPathA(MAX_PATH, dir);
-			path = std::string(dir) + "vp-core-lane-off-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(counter++) + ".cfg";
+			path = VpvTestSupport::UniqueTempPath("vp-core-lane-off", ".cfg");
 			std::ofstream out(path, std::ios::binary | std::ios::trunc);
 			out << "[vpv.skeleton]\nanalysis_lane=off\n";
 		}

@@ -29,6 +29,7 @@
 #include <dv_loopback/DvLoopbackHarness.h>
 #include <VP-V/modules/control/diagnostics/RawCaptureCorpus.h>
 #include <VP-V/modules/input/signal/DolbyVisionTunnelUnpackReference.h>
+#include <VP-V/tests/support/DolbyVisionTunnelSender.h>
 
 #include <chrono>
 #include <cstdio>
@@ -664,58 +665,47 @@ namespace Tests
 		}
 
 		// CPU cost of the tunnel at 4K: the full CPU unpack (AVX2, scalar) and the GPU route's
-		// CPU share (AnalyzeFrame: the DM packet only), per frame, on the 2160p corpus frames.
-		// P7-10 (05-#16): wall-clock 4K CPU unpack benchmark runs in dedicated Bench lane only.
+		// CPU share (AnalyzeFrame: the DM packet only), per frame, on a self-contained in-memory
+		// 2160p R210 Dolby Vision tunnel frame (zero external corpus dependency so the Bench lane
+		// runs cleanly under VP_TEST_BENCH=1 alone).
 		BEGIN_TEST_METHOD_ATTRIBUTE(SyntheticCorpusCpuUnpackCost4K)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(SyntheticCorpusCpuUnpackCost4K)
 		{
-			using namespace DvSynth;
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "SyntheticCorpusCpuUnpackCost4K",
-				HardwarePrerequisites::BenchOptedIn() && !Env("VP_TEST_DV_SYNTH_CORPUS").empty(),
-				"set VP_TEST_BENCH=1 and VP_TEST_DV_SYNTH_CORPUS"))
+				HardwarePrerequisites::BenchOptedIn(),
+				"set VP_TEST_BENCH=1"))
 				return;
-			const std::vector<std::string> segments = Segments("acc-2160p");
-			Assert::IsFalse(segments.empty(), L"no acc-2160p segments in the corpus");
-			for (const std::string& folder : segments)
+			DvSender::SenderPicture picture(false, 3840, 2160, VideoFrameEncoding::R210, 60000, 1001, false, 0);
+			picture.Embed(DvSender::Packetize(DvSender::DmBody(2048, true, 425)));
+			double best[3] = { 1e30, 1e30, 1e30 };
+			for (int method = 0; method < 3; ++method)
 			{
-				RawCorpusSegment seg;
-				std::string error;
-				Assert::IsTrue(LoadRawCorpusSegment(folder, seg, error), W(error).c_str());
-				std::vector<uint8_t> bytes;
-				Assert::IsTrue(seg.LoadFrame(0, bytes));
-				const VideoFrame frame(bytes.data(), 1, 0, nullptr);
-				double best[3] = { 1e30, 1e30, 1e30 };
-				for (int method = 0; method < 3; ++method)
+				VpvDolbyVisionTunnelFormatter f;
+				if (method == 1)
+					f.SetConversionMethod(VpvDolbyVisionTunnelFormatter::ConversionMethod::SCALAR);
+				f.OnVideoState(picture.state);
+				std::vector<BYTE> out(static_cast<size_t>(f.GetOutFrameSize()));
+				for (int run = 0; run < 12; ++run)
 				{
-					VpvDolbyVisionTunnelFormatter f;
-					if (method == 1)
-						f.SetConversionMethod(VpvDolbyVisionTunnelFormatter::ConversionMethod::SCALAR);
-					VideoStateComPtr state = seg.MakeState(true);
-					f.OnVideoState(state);
-					std::vector<BYTE> out(static_cast<size_t>(f.GetOutFrameSize()));
-					for (int run = 0; run < 12; ++run)
-					{
-						VideoFrame fr(bytes.data(), static_cast<uint64_t>(run + 1), 0, nullptr);
-						const auto t0 = std::chrono::steady_clock::now();
-						if (method == 2)
-							f.AnalyzeFrame(fr);
-						else
-							Assert::IsTrue(f.FormatVideoFrame(fr, out.data()));
-						const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-						if (run >= 2)
-							best[method] = (std::min)(best[method], ms);
-					}
+					VideoFrame fr(picture.input.data(), static_cast<uint64_t>(run + 1), 0, nullptr);
+					const auto t0 = std::chrono::steady_clock::now();
+					if (method == 2)
+						f.AnalyzeFrame(fr);
+					else
+						Assert::IsTrue(f.FormatVideoFrame(fr, out.data()));
+					const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+					if (run >= 2)
+						best[method] = (std::min)(best[method], ms);
 				}
-				const double budget60 = 1000.0 * seg.rateDenominator / seg.rateNumerator;
-				char line[512];
-				snprintf(line, sizeof(line), "CPU COST %s (%ux%u %s): full CPU unpack AVX2 %.2f ms, scalar %.2f ms; GPU route's CPU share (DM packet only) %.3f ms; frame period %.2f ms\n",
-					folder.substr(folder.find_last_of("\\/") + 1).c_str(), seg.width, seg.height, seg.keys["encoding"].c_str(),
-					best[0], best[1], best[2], budget60);
-				Logger::WriteMessage(line);
-				Assert::IsTrue(best[2] < best[0], L"the GPU route's CPU share must be smaller than the CPU unpack");
 			}
+			const double budget60 = 1000.0 * 1001.0 / 60000.0;
+			char line[512];
+			snprintf(line, sizeof(line), "CPU COST synthetic-4K (3840x2160 r210): full CPU unpack AVX2 %.2f ms, scalar %.2f ms; GPU route's CPU share (DM packet only) %.3f ms; frame period %.2f ms\n",
+				best[0], best[1], best[2], budget60);
+			Logger::WriteMessage(line);
+			Assert::IsTrue(best[2] < best[0], L"the GPU route's CPU share must be smaller than the CPU unpack");
 		}
 	};
 }

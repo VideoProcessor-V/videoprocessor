@@ -4,6 +4,7 @@
 #include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticsReportRun.h>
 #include <VP-V/modules/input/signal/DvCompareCaptureSink.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 
 #include <algorithm>
 #include <cstring>
@@ -386,11 +387,7 @@ namespace
 
 	std::wstring TempFolder(const wchar_t* leaf)
 	{
-		wchar_t temp[MAX_PATH] = {};
-		GetTempPathW(MAX_PATH, temp);
-		std::wstring folder = std::wstring(temp) + leaf + L"-" + std::to_wstring(GetCurrentProcessId());
-		CreateDirectoryW(folder.c_str(), nullptr);
-		return folder;
+		return VpvTestSupport::UniqueTempDirW(leaf);
 	}
 }
 
