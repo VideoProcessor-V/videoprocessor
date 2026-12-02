@@ -8,6 +8,9 @@
 #include <VP-V/modules/scaling/rebase/RebaseOwnerFills.h>
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/GpuAttributionPl.h>
+#include <VP-V/core/Products.h>
+#include <VP-V/modules/motion/estimation/P3FieldFill.h>
+#include <VP-V/modules/repair/grain_split/P10gFacts.h>
 #include <VP-V/modules/scaling/route_4k/Route4k.h>
 
 #include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
@@ -1650,9 +1653,57 @@ namespace EntranceSegment
 			return;
 		}
 		const int slot = (run.path == Path::Main) ? 0 : (run.path == Path::Extra ? 1 : 2);
+		Route4k::Terms terms;
+		const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
+		const uint64_t termSeq = run.sequence != 0 ? run.sequence : static_cast<uint64_t>(cf.seq > 0 ? cf.seq : 0);
+		terms.sequence = termSeq;
+		terms.deliveredW = delivW;
+		terms.deliveredH = delivH;
+		VpSkeleton::AcquireResult rEdge, rP10g, rField;
+		if (cf.Valid() && termSeq != 0)
+		{
+			const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(cf.host, termSeq);
+			if (fm.Valid())
+			{
+				rEdge = fm.memo->Acquire(VpSkeleton::kEdgeMap, termSeq, VpSkeleton::AcquireForm::Gpu);
+				if (rEdge.Ok() && rEdge.gpu.Valid() && rEdge.gpu.resource != nullptr)
+					terms.edgeTex = static_cast<pl_tex>(rEdge.gpu.resource);
+
+				rP10g = fm.memo->Acquire(VpSkeleton::kP10gGrainLevel, termSeq, VpSkeleton::AcquireForm::Gpu);
+				if (rP10g.Ok() && rP10g.gpu.Valid() && rP10g.gpu.resource != nullptr)
+				{
+					terms.p10gTex = static_cast<pl_tex>(rP10g.gpu.resource);
+					if (const auto* gf = GrainSplit::LevelGpu::FactsOf(rP10g))
+					{
+						if (gf->codeToEightBit > 0.0 && std::isfinite(gf->codeToEightBit))
+							terms.p10gCodeToEightBit = static_cast<float>(gf->codeToEightBit);
+						if (gf->blockPx > 0)
+							terms.p10gBlockPx = gf->blockPx;
+					}
+				}
+
+				rField = fm.memo->Acquire(VpSkeleton::kP3AnalysisField, termSeq, VpSkeleton::AcquireForm::Gpu);
+				if (rField.Ok() && rField.gpu.Valid() && rField.gpu.resource != nullptr)
+				{
+					terms.field = static_cast<pl_tex>(rField.gpu.resource);
+					if (const VpMotion::VerifiedField* vf = VpMotion::P3FieldFactsOf(rField))
+					{
+						terms.frameTrust = vf->trust;
+						if (vf->blockSize > 0)
+							terms.fieldBlockPx = vf->blockSize;
+						if (vf->scaleToSourcePx > 0.0f && std::isfinite(vf->scaleToSourcePx))
+							terms.fieldScaleToSourcePx = vf->scaleToSourcePx;
+					}
+				}
+
+				::FrameAnalysis::Scene scene{};
+				if (Vpv::Skeleton::SceneGroupOf(cf.host, termSeq, scene))
+					terms.cut = scene.cut;
+			}
+		}
 		pl_frame routed{};
 		route4k->gpuAllocated = true;
-		const bool applied = route4k->mod.Apply(host.Gpu(), host.Dispatch(), frame, plan, route4k->cfg, routed, slot);
+		const bool applied = route4k->mod.Apply(host.Gpu(), host.Dispatch(), frame, plan, route4k->cfg, routed, slot, terms);
 		const FallbackCatalog::Decision fb = route4k->mod.Fallback();
 		if (applied)
 		{

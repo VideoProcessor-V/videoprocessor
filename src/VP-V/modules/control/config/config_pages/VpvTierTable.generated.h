@@ -59,7 +59,7 @@ namespace Vpv
             t.defaults.push_back({ "adaptive_upscale", "off" });
             t.defaults.push_back({ "upscale_route", "off" });
             t.defaults.push_back({ "upscale_sharp", "lanczos3" });
-            t.defaults.push_back({ "upscale_safe", "hermite" });
+            t.defaults.push_back({ "upscale_safe", "catmull_rom" });
             t.defaults.push_back({ "adaptive_grain_map", "on" });
             t.defaults.push_back({ "ssim_bitrate_aware", "on" });
             t.defaults.push_back({ "ssim_residual_stabilise", "on" });

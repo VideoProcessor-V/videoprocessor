@@ -190,13 +190,13 @@ namespace Route4k
 		const std::string& FormatNote() const { return formatNote; }
 		const std::string& Status() const { return status; }
 		unsigned long long Failures() const { return failures; }
-		pl_tex ActiveMotionMap() const { return (activeMotionSlot >= 0 && motionValid[activeMotionSlot]) ? motionMap[activeMotionSlot] : nullptr; }
+		pl_tex ActiveMotionMap() const { return (activeMotionSlot >= 0 && activeMotionSlot < kMotionSlots) ? motionMap[activeMotionSlot] : nullptr; }
 		bool LastMotionWasReset() const { return lastMotionReset; }
 		unsigned long long MotionDispatches() const { return motionDispatches; }
 		FallbackCatalog::Decision Fallback() const;
 
 	private:
-		bool UpdateMotion(pl_gpu gpu, pl_dispatch dispatch, const Terms& t);
+		bool UpdateMotion(pl_gpu gpu, pl_dispatch dispatch, const Terms& t, const pl_rect2df* activeCrop = nullptr);
 
 		static constexpr int kSlots = 3;
 		static constexpr int kMotionSlots = 3;

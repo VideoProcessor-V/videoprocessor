@@ -80,7 +80,7 @@ namespace OriginalPathway
 			{ "adaptive_downscale", "off", "scaling.output" },
 			{ "adaptive_upscale", "off", "scaling.output" },
 			{ "upscale_route", "off", "scaling.route_4k" }, { "upscale_sharp_antiring", "0.5", "scaling.route_4k" },
-			{ "upscale_sharp", "lanczos3", "scaling.route_4k" }, { "upscale_safe", "hermite", "scaling.route_4k" },
+			{ "upscale_sharp", "lanczos3", "scaling.route_4k" }, { "upscale_safe", "catmull_rom", "scaling.route_4k" },
 			{ "ssim_bitrate_aware", "off", "scaling.output" },
 			{ "downscale_light", "linear", "scaling.output" },
 			{ "fbo_float32", "off", "scaling.output" },

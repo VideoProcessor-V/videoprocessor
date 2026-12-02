@@ -586,12 +586,10 @@ namespace AdaptiveDownscaleStage
 		if (light.slotRuns && light.vpvDefaultDownscaler)
 			params.downscaler = &pl_filter_lanczos;
 		// SC-06 / PROD-BUG-3: honor upscale_sharp and upscale_sharp_antiring on the sharp branch when
-		// adaptive_upscale owns the upscale (upscale_route == off).
+		// adaptive_upscale owns the upscale (upscale_route == off). Keep antiring per-filter on sharpConfig
+		// (sampling.h: filter.antiring overrides global antiringing_strength) so it never leaks onto chroma plane_upscaler.
 		if (upscaleThisFrame && light.slotRuns && sharpOverride)
-		{
 			params.upscaler = &sharpConfig;
-			params.antiringing_strength = sharpConfig.antiring;
-		}
 		// 8b: both branches in one light domain: linear (no sigmoid) or gamma.
 		if (upscaleThisFrame && light.slotRuns)
 		{

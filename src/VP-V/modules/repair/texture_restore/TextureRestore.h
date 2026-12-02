@@ -78,6 +78,9 @@ namespace TextureRestore
 		VpSkeleton::SkeletonMemo* memo = nullptr, uint64_t seq = 0);
 	CpuBandResult AcquireHalfCpuBand(const std::vector<float>& halfPlane, int hw, int hh, double fullSigmaPx,
 		VpSkeleton::SkeletonMemo* memo = nullptr, uint64_t seq = 0);
+	// Exact discrete Parseval impulse-response white-noise shares across D1 = Y - G(s1)Y and
+	// D2 = G(s1)Y - Low2(s2)Y relative to D = D1 + D2, plus their cross-band correlation rhoW.
+	void BandWhiteShares(double scale, float& n1Share, float& n2Share, float& rhoW);
 	// One 8-bit code in the signal's codes.
 	inline double EightBitStep(int colorDepth) { return std::pow(2.0, (std::max)(0, colorDepth - 8)); }
 	// The expected coding-noise RMS in 8-bit codes (as GrainPreserve::CodingNoiseCodes).

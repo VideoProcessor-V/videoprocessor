@@ -18,6 +18,7 @@
     "src/VP-V/modules/scaling/rebase/RebaseOwnerFills.h",
     "src/VP-V/modules/scaling/rebase/RebaseWarmup.h",
     "src/VP-V/modules/scaling/rebase/RebaseWarmupJob.h",
+    "src/VP-V/modules/scaling/rebase/tests/RebaseWarmupJobTests.cpp",
     "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp"
   ],
   "forwarding_headers": [

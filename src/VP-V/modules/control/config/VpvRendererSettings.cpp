@@ -1194,7 +1194,7 @@ namespace VpvRendererSettings
 		settings.adaptiveUpscale = false;                  // key=adaptive_upscale
 		settings.upscaleRoute = "off";                     // key=upscale_route
 		settings.upscaleSharp = "lanczos3";                // key=upscale_sharp
-		settings.upscaleSafe = "hermite";                  // key=upscale_safe
+		settings.upscaleSafe = "catmull_rom";              // key=upscale_safe
 		settings.upscaleSharpAntiring = 0.5;               // key=upscale_sharp_antiring
 		settings.adaptive.upscaleSharp = settings.upscaleSharp;
 		settings.adaptive.upscaleSafe = settings.upscaleSafe;

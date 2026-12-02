@@ -126,7 +126,7 @@ namespace ScalerKernels
 	// Shared Config token parser and alias-safe default (defined in ScalerPass.cpp to avoid header TU growth).
 	bool ParseToken(const std::string& token, Spec& out);
 	bool IsAliasSafeKind(const Spec& s);
-	constexpr const char* kDefaultAliasSafeToken = "hermite";
+	constexpr const char* kDefaultAliasSafeToken = "catmull_rom";
 	Spec DefaultAliasSafe();
 
 	// The 2x upscale phase filter at source offset `s` (-0.25 / +0.25: KernelInverse's two phases): taps

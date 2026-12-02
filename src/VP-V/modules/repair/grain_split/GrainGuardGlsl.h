@@ -71,11 +71,11 @@ bool gs_guard_step(float v, float fall, float rise, inout float on, inout float 
     if (gs_guard_nonfinite(weight)) weight = 0.0;
     bool trip = false;
     float target = 1.0;
-    if (gs_guard_nonfinite(v)) {
-        if (on < 0.5) { on = 1.0; trip = true; }
+    if (gs_guard_nonfinite(v) || gs_guard_nonfinite(on)) {
+        if (!(on > 0.5)) { on = 1.0; trip = true; }
         target = 0.0;
     } else {
-        if (on < 0.5 && v > 1.0) { on = 1.0; trip = true; }
+        if (!(on > 0.5) && v > 1.0) { on = 1.0; trip = true; }
         else if (on > 0.5 && v < GS_GUARD_RELEASE) on = 0.0;
         target = on > 0.5 ? (v > 1.0 ? weight / v : weight) : 1.0;
     }

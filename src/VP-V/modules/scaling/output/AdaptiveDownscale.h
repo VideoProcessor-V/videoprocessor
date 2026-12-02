@@ -306,18 +306,7 @@ namespace AdaptiveDownscale
 	// The prescale ratio of PRE_KERNEL to the source crop the measure accepts: 1 (the source), 2 (a doubler's exact 2x), 0 (not
 	// applied: another ratio, or nothing upscaled). Derived half-texel (<= 0.5 px) quantization tolerance matching HALVE_BODY's
 	// exact integer 2*q decimation (SC-20 / PROD-BUG-4). Independent of the output ratio (any destination size). Pure (tests).
-	inline int UpscaleBaseRatioOf(float nativeW, float nativeH, float preW, float preH, int dw, int dh)
-	{
-		if (!(nativeH > 0.0f) || !(preH > 0.0f) || !(preW > 0.0f))
-			return 0;
-		const bool hasW = nativeW > 0.0f;
-		const bool is1x = std::fabs(preH - nativeH) <= 0.5f && (!hasW || std::fabs(preW - nativeW) <= 0.5f);
-		const bool is2x = std::fabs(preH - 2.0f * nativeH) <= 0.5f && (!hasW || std::fabs(preW - 2.0f * nativeW) <= 0.5f);
-		const int ratio = is1x ? 1 : (is2x ? 2 : 0);
-		const bool upscales = nativeH + 0.5f < static_cast<float>(dh) ||
-			(hasW && nativeW + 0.5f < static_cast<float>(dw));
-		return upscales ? ratio : 0;
-	}
+	int UpscaleBaseRatioOf(float nativeW, float nativeH, float preW, float preH, int dw, int dh);
 
 	// The motion-adapted blend on the last blended frame (status, tests).
 	enum class MotionState { Off, NoVectors, Used };

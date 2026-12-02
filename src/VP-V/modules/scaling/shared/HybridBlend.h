@@ -6,13 +6,14 @@
 // scaling/output/AdaptiveDownscale's upscale form; B2: scaling/route_4k). Header-only, C++14, no libplacebo.
 //
 //   out = sharp + (1 - w) (alias_safe - sharp)            on luma; the sharp branch's chroma stays
-//   w   = clamp(w_base x edge_term x grain_term, 0, 1) x motion_term
+//   eg  = 1 - (1 - e) (1 - g)                             Owner-confirmed H4 polarity (clean edges lean sharp; grain lean only)
+//   w   = clamp(w_base x eg, 0, 1) x motion_term
 //
 //   sharp       libplacebo's main scaler output (the POST_KERNEL picture; a LUMA prescaler there = the CNN evaluation arm)
 //   alias_safe  ScalerPass from the PRE_KERNEL source picture (the faithful branch)
 //   w_base      the setting x the bitrate term (AdaptiveDownscale::BitrateScale of the shared quality reading)
-//   edge_term   1 - e, e = the edge ramp (edge_lo .. edge_hi) at the output pixel's source position
-//   grain_term  g, the grain scale (map or scalar)
+//   e           the edge ramp (edge_lo .. edge_hi) at the output pixel's source position
+//   g           the grain scale (map or scalar)
 //   motion_term the motion map's factor; motion_floor when the vectors are absent or invalid (N1.4: the alias-safe lean)
 //
 // The motion term multiplies AFTER the clamp (today's order: motion on / off never moves an in-range weight). No clamp of the
@@ -55,7 +56,10 @@ namespace HybridBlend
 
 	inline float Weight(const Terms& t)
 	{
-		return SanitizeUnit(t.wBase * EdgeTerm(t.edge) * t.grain) * SanitizeUnit(t.motion);
+		const float ec = SanitizeUnit(t.edge);
+		const float gc = SanitizeUnit(t.grain);
+		const float eg = 1.0f - (1.0f - ec) * (1.0f - gc);
+		return SanitizeUnit(t.wBase * eg) * SanitizeUnit(t.motion);
 	}
 
 	// One channel's luma form: the sharp value plus (1 - w) times the luma difference.
@@ -79,7 +83,10 @@ namespace HybridBlend
 	{
 		return "float hb_weight(float w_base, float e, float g, float m)\n"
 			"{\n"
-			"    return clamp(w_base * (1.0 - clamp(e, 0.0, 1.0)) * g, 0.0, 1.0) * clamp(m, 0.0, 1.0);\n"
+			"    float ec = clamp(e, 0.0, 1.0);\n"
+			"    float gc = clamp(g, 0.0, 1.0);\n"
+			"    float eg = 1.0 - (1.0 - ec) * (1.0 - gc);\n"
+			"    return clamp(w_base * eg, 0.0, 1.0) * clamp(m, 0.0, 1.0);\n"
 			"}\n";
 	}
 
@@ -211,12 +218,12 @@ float gd_code(float y)
 {
     y = max(y, 0.0);
     if (gd_trc < 0.5)
-        return max(pow(y / max(gd_a, 1e-6), 1.0 / max(gd_g, 1e-6)) - gd_b, 0.0);
+        return max(pow(y / max(gd_a, 1e-6), 1.0 / (gd_g > 1e-6 ? gd_g : 2.2)) - gd_b, 0.0);
     if (gd_trc < 1.5) {
         float v = pow(y * (203.0 / 10000.0), 0.1593017578125);
         return pow((0.8359375 + 18.8515625 * v) / (1.0 + 18.6875 * v), 78.84375);
     }
-    float v = pow(y / max(gd_a, 1e-6), 1.0 / max(gd_g, 1e-6)) * 12.0;
+    float v = pow(y / max(gd_a, 1e-6), 1.0 / (gd_g > 1e-6 ? gd_g : 1.2)) * 12.0;
     float x = v <= 1.0 ? 0.5 * sqrt(v) : 0.17883277 * log(max(v - 0.28466892, 1e-6)) + 0.55991073;
     return (x - gd_b) / max(1.0 - gd_b, 1e-6);
 }

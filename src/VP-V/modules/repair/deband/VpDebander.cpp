@@ -808,8 +808,15 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 			const bool useGuard = params.grainGuard && !useSplit;
 			// The split's distances: grain scale (GrainPreserve::GrainScale) of this plane's
 			// lines in the picture (radiusScale = the source's lines / 1080).
+			// B7 M-5 / PROD-BUG-10: unify luma split scale with the canonical analysis-lane P10
+			// scale BlockSizeFor(h) / 16.0 at >= 1080p (1.0 at 1080p, 2.0 at 4K, 4.0 at 8K),
+			// independent of LaneBound() so analysis_lane=on and analysis_lane=off are bit-identical
+			// at every resolution and tb / alongStep match the acquired P10 scale.
 			const double planeLines = 1080.0 * params.radiusScale * h / (std::max)(1, luma->params.h);
-			const double splitScale = GrainPreserve::GrainScale(planeLines);
+			const double baseSplitScale = GrainPreserve::GrainScale(planeLines);
+			const double splitScale = (plane == 0)
+				? (std::max)(baseSplitScale, static_cast<double>(RegionEvidence::BlockSizeFor(h)) / 16.0)
+				: baseSplitScale;
 			const int tb = GrainPreserve::SplitTensorHalfBlock(splitScale);
 			const float tensorPx = static_cast<float>(2 * tb);
 			const float alongStep = static_cast<float>(GrainPreserve::kSplitAlongStep * splitScale);
@@ -1026,17 +1033,10 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 					if (inComps == 1 && plane <= 2)
 					{
 						const VpSkeleton::ProductId grainProd = (plane == 0) ? VpSkeleton::kP10GrainSplit : VpSkeleton::kP10cGrainSplitChroma;
-						// B7 M-5 (PROD-BUG-10): when the analysis lane is bound, lane kP10GrainSplit uses
-						// BlockSizeFor(h) / 16.0 (2.0 at 4K vs GrainScale(2160) = 1.0). Match the lane's key
-						// on luma so 4K deband reuses the lane's single P10 grain split with zero duplicate compute.
-						const double p10Scale = (plane == 0 && params.memo->LaneBound())
-							? static_cast<double>(RegionEvidence::BlockSizeFor(h)) / 16.0
-							: splitScale;
-						const int p10B = GrainSplit::Gpu::BlockFor(p10Scale);
 						const VpSkeleton::VariantKey gKey = (plane == 0)
-							? GrainSplit::Gpu::VariantFor(w, h, p10Scale, params.colorDepth)
+							? GrainSplit::Gpu::VariantFor(w, h, splitScale, params.colorDepth)
 							: GrainSplit::Gpu::ChromaVariantFor(plane, w, h, splitScale, params.colorDepth);
-						tryAcquireP10(grainProd, gKey, p10Scale, p10B, 0, plane == 0 ? "kP10GrainSplit" : "kP10cGrainSplitChroma", memoGrain, p10Frame, p10Cu);
+						tryAcquireP10(grainProd, gKey, splitScale, expectedB, 0, plane == 0 ? "kP10GrainSplit" : "kP10cGrainSplitChroma", memoGrain, p10Frame, p10Cu);
 					}
 					else if (semiPlanarCbCr)
 					{

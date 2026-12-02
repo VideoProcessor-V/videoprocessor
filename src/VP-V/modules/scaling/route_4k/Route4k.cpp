@@ -67,9 +67,11 @@ if (p.x < sz.x && p.y < sz.y) {
 #ifdef R4K_EDGE_TEX
     {
         ivec2 esz = textureSize(edge_tex, 0);
-        vec2 epos = u * vec2(esz) - vec2(0.5);
-        ivec2 e0 = clamp(ivec2(floor(epos)), ivec2(0), esz - ivec2(1));
-        ivec2 e1 = min(e0 + ivec2(1), esz - ivec2(1));
+        ivec2 e_lo = clamp(ivec2(floor(crop_uv.xy * vec2(esz) + vec2(1e-6))), ivec2(0), esz - ivec2(1));
+        ivec2 e_hi = clamp(ivec2(ceil(crop_uv.zw * vec2(esz) - vec2(1e-6))) - ivec2(1), e_lo, esz - ivec2(1));
+        vec2 epos = clamp(u * vec2(esz) - vec2(0.5), vec2(e_lo), vec2(e_hi));
+        ivec2 e0 = clamp(ivec2(floor(epos)), e_lo, e_hi);
+        ivec2 e1 = min(e0 + ivec2(1), e_hi);
         vec2 et = clamp(epos - vec2(e0), vec2(0.0), vec2(1.0));
         float g00 = texelFetch(edge_tex, e0, 0).x;
         float g10 = texelFetch(edge_tex, ivec2(e1.x, e0.y), 0).x;
@@ -83,15 +85,19 @@ if (p.x < sz.x && p.y < sz.y) {
 #ifdef R4K_P10G_TEX
     {
         float y_ref = (rgb_luma_only != 0) ? dot(f.rgb, kw) : f.r;
+        y_ref = clamp((y_ref - y_range_offset) * y_range_inv_span, 0.0, 1.0);
         float gslope = hb_grain_slope(y_ref);
         ivec2 lsz = textureSize(p10g_tex, 0);
-        vec2 lpos = (u * p10g_src_size) / max(p10g_block_px, 1.0) - vec2(0.5);
-        ivec2 l0 = ivec2(floor(lpos));
-        vec2 lt = lpos - vec2(l0);
-        float nb00 = texelFetch(p10g_tex, clamp(l0 + ivec2(0, 0), ivec2(0), lsz - ivec2(1)), 0).x;
-        float nb10 = texelFetch(p10g_tex, clamp(l0 + ivec2(1, 0), ivec2(0), lsz - ivec2(1)), 0).x;
-        float nb01 = texelFetch(p10g_tex, clamp(l0 + ivec2(0, 1), ivec2(0), lsz - ivec2(1)), 0).x;
-        float nb11 = texelFetch(p10g_tex, clamp(l0 + ivec2(1, 1), ivec2(0), lsz - ivec2(1)), 0).x;
+        float pblk = max(p10g_block_px, 1.0);
+        ivec2 l_lo = clamp(ivec2(floor((crop_uv.xy * p10g_src_size) / pblk + vec2(1e-6))), ivec2(0), lsz - ivec2(1));
+        ivec2 l_hi = clamp(ivec2(ceil((crop_uv.zw * p10g_src_size) / pblk - vec2(1e-6))) - ivec2(1), l_lo, lsz - ivec2(1));
+        vec2 lpos = clamp((u * p10g_src_size) / pblk - vec2(0.5), vec2(l_lo), vec2(l_hi));
+        ivec2 l0 = clamp(ivec2(floor(lpos)), l_lo, l_hi);
+        vec2 lt = clamp(lpos - vec2(l0), vec2(0.0), vec2(1.0));
+        float nb00 = texelFetch(p10g_tex, clamp(l0 + ivec2(0, 0), l_lo, l_hi), 0).x;
+        float nb10 = texelFetch(p10g_tex, clamp(l0 + ivec2(1, 0), l_lo, l_hi), 0).x;
+        float nb01 = texelFetch(p10g_tex, clamp(l0 + ivec2(0, 1), l_lo, l_hi), 0).x;
+        float nb11 = texelFetch(p10g_tex, clamp(l0 + ivec2(1, 1), l_lo, l_hi), 0).x;
         float g00 = hb_grain_block(nb00, grain_lo, grain_hi, grain_floor, p10g_scale * gslope);
         float g10 = hb_grain_block(nb10, grain_lo, grain_hi, grain_floor, p10g_scale * gslope);
         float g01 = hb_grain_block(nb01, grain_lo, grain_hi, grain_floor, p10g_scale * gslope);
@@ -105,13 +111,16 @@ if (p.x < sz.x && p.y < sz.y) {
 #ifdef R4K_MOTION_TEX
     {
         ivec2 msz = textureSize(motion_tex, 0);
-        vec2 mpos = (u * motion_src_size) / max(motion_block_px, 1.0) - vec2(0.5);
-        ivec2 m0 = ivec2(floor(mpos));
-        vec2 mt = mpos - vec2(m0);
-        float m00 = clamp(texelFetch(motion_tex, clamp(m0 + ivec2(0, 0), ivec2(0), msz - ivec2(1)), 0).r, 0.0, 1.0);
-        float m10 = clamp(texelFetch(motion_tex, clamp(m0 + ivec2(1, 0), ivec2(0), msz - ivec2(1)), 0).r, 0.0, 1.0);
-        float m01 = clamp(texelFetch(motion_tex, clamp(m0 + ivec2(0, 1), ivec2(0), msz - ivec2(1)), 0).r, 0.0, 1.0);
-        float m11 = clamp(texelFetch(motion_tex, clamp(m0 + ivec2(1, 1), ivec2(0), msz - ivec2(1)), 0).r, 0.0, 1.0);
+        float mblk = max(motion_block_px, 1.0);
+        ivec2 m_lo = clamp(ivec2(floor((crop_uv.xy * motion_src_size) / mblk + vec2(1e-6))), ivec2(0), msz - ivec2(1));
+        ivec2 m_hi = clamp(ivec2(ceil((crop_uv.zw * motion_src_size) / mblk - vec2(1e-6))) - ivec2(1), m_lo, msz - ivec2(1));
+        vec2 mpos = clamp((u * motion_src_size) / mblk - vec2(0.5), vec2(m_lo), vec2(m_hi));
+        ivec2 m0 = clamp(ivec2(floor(mpos)), m_lo, m_hi);
+        vec2 mt = clamp(mpos - vec2(m0), vec2(0.0), vec2(1.0));
+        float m00 = clamp(texelFetch(motion_tex, clamp(m0 + ivec2(0, 0), m_lo, m_hi), 0).r, 0.0, 1.0);
+        float m10 = clamp(texelFetch(motion_tex, clamp(m0 + ivec2(1, 0), m_lo, m_hi), 0).r, 0.0, 1.0);
+        float m01 = clamp(texelFetch(motion_tex, clamp(m0 + ivec2(0, 1), m_lo, m_hi), 0).r, 0.0, 1.0);
+        float m11 = clamp(texelFetch(motion_tex, clamp(m0 + ivec2(1, 1), m_lo, m_hi), 0).r, 0.0, 1.0);
         float macc = mix(mix(m00, m10, mt.x), mix(m01, m11, mt.x), mt.y);
         m = 1.0 - motion_strength * (1.0 - macc);
     }
@@ -376,7 +385,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		staticWeightsActive = false;
 	}
 
-	bool Module::UpdateMotion(pl_gpu gpu, pl_dispatch dispatch, const Terms& t)
+	bool Module::UpdateMotion(pl_gpu gpu, pl_dispatch dispatch, const Terms& t, const pl_rect2df* activeCrop)
 	{
 		if (!gpu || !dispatch || !t.field || !t.frameTrust)
 			return false;
@@ -422,7 +431,9 @@ if (p.x < sz.x && p.y < sz.y) {
 		}
 		// C2-H2 fix: sequence-keyed 3-slot history cache prevents W6 entrance-ahead (B = N + 1)
 		// from clobbering A = N's active motion map or forcing pass.first = true on cadence repeats.
-		if (!t.cut)
+		// HIGH #4: guard sequence > 0 (sequence == 0 never caches/poisons slot 0), and on cut == true
+		// invalidate any existing slot with motionSeq == t.sequence so stale pre-cut slots cannot survive.
+		if (!t.cut && t.sequence > 0)
 		{
 			for (int m = 0; m < kMotionSlots; ++m)
 			{
@@ -432,6 +443,14 @@ if (p.x < sz.x && p.y < sz.y) {
 					lastMotionReset = false;
 					return true;
 				}
+			}
+		}
+		if (t.cut && t.sequence > 0)
+		{
+			for (int m = 0; m < kMotionSlots; ++m)
+			{
+				if (motionValid[m] && motionSeq[m] == t.sequence)
+					motionValid[m] = false;
 			}
 		}
 		int prevIdx = -1;
@@ -488,13 +507,16 @@ if (p.x < sz.x && p.y < sz.y) {
 		pass.fieldBlockPx = static_cast<float>(blockPx);
 		pass.fieldVecScale = t.fieldScaleToSourcePx > 0.0f ? t.fieldScaleToSourcePx : 1.0f;
 		pass.refinedBlockPx = static_cast<float>(t.refinedBlockPx > 0 ? t.refinedBlockPx : 8);
-		pass.sourceCrop = { 0.0f, 0.0f, static_cast<float>(delivW), static_cast<float>(delivH) };
+		pass.sourceCrop = (activeCrop && activeCrop->x1 > activeCrop->x0 && activeCrop->y1 > activeCrop->y0)
+			? *activeCrop
+			: pl_rect2df{ 0.0f, 0.0f, static_cast<float>(delivW), static_cast<float>(delivH) };
 		if (!AdaptiveDownscale::DispatchMotionMap(dispatch, pass))
 		{
 			motionValid[writeIdx] = false;
+			activeMotionSlot = -1;
 			return false;
 		}
-		motionValid[writeIdx] = true;
+		motionValid[writeIdx] = (t.sequence > 0);
 		motionSeq[writeIdx] = t.sequence;
 		activeMotionSlot = writeIdx;
 		lastMotionReset = pass.first;
@@ -660,7 +682,21 @@ if (p.x < sz.x && p.y < sz.y) {
 		bool hasLiveMotion = false;
 		if (!plan.oneAxis && motionStrength > 0.0f && terms.field && terms.frameTrust)
 		{
-			hasLiveMotion = UpdateMotion(gpu, dispatch, terms);
+			pl_rect2df motionCrop{};
+			const pl_rect2df* motionCropPtr = nullptr;
+			if (hasActiveCrop)
+			{
+				const float mW = static_cast<float>(terms.deliveredW > 0 ? terms.deliveredW : srcW);
+				const float mH = static_cast<float>(terms.deliveredH > 0 ? terms.deliveredH : srcH);
+				motionCrop = {
+					(rawCx0 / static_cast<float>(srcW)) * mW,
+					(rawCy0 / static_cast<float>(srcH)) * mH,
+					(rawCx1 / static_cast<float>(srcW)) * mW,
+					(rawCy1 / static_cast<float>(srcH)) * mH
+				};
+				motionCropPtr = &motionCrop;
+			}
+			hasLiveMotion = UpdateMotion(gpu, dispatch, terms, motionCropPtr);
 		}
 		const bool anyLiveMaps = hasLiveEdge || hasLiveP10g || hasLiveMotion;
 		const float wBase = HybridBlend::SanitizeUnit(cfg.wBase);
@@ -792,9 +828,23 @@ if (p.x < sz.x && p.y < sz.y) {
 				static_cast<float>(kwD[2])
 			};
 
-			// C2-M4: scale limited-range Y gradients by 255/219 to match full-range 8-bit edge thresholds.
+			// C2-M4 + HIGH #4: scale limited-range Y gradients by 255/219 to match full-range 8-bit edge thresholds,
+			// un-range limited Y ([64/1023, 940/1023] for 10-bit -> [0, 1]) before hb_grain_slope(y_ref), and
+			// pass normalized active source.crop UV bounds so R4K_EDGE_TEX/P10G/MOTION never sample bar borders.
 			const bool limitedY = (source.repr.levels == PL_COLOR_LEVELS_LIMITED);
 			const float edgeCodeScale = limitedY ? (0.25f * (255.0f / 219.0f)) : 0.25f;
+			const int srcBits = (source.repr.bits.color_depth >= 8 && source.repr.bits.color_depth <= 16)
+				? source.repr.bits.color_depth : 10;
+			const double bitScale = std::ldexp(1.0, srcBits - 8);
+			const double bitMax = static_cast<double>((1 << srcBits) - 1);
+			const float yRangeOffset = limitedY ? static_cast<float>((16.0 * bitScale) / bitMax) : 0.0f;
+			const float yRangeInvSpan = limitedY ? static_cast<float>(bitMax / (219.0 * bitScale)) : 1.0f;
+			const float cropUv[4] = {
+				hasActiveCrop ? (std::max)(0.0f, (std::min)(1.0f, rawCx0 / static_cast<float>(srcW))) : 0.0f,
+				hasActiveCrop ? (std::max)(0.0f, (std::min)(1.0f, rawCy0 / static_cast<float>(srcH))) : 0.0f,
+				hasActiveCrop ? (std::max)(0.0f, (std::min)(1.0f, rawCx1 / static_cast<float>(srcW))) : 1.0f,
+				hasActiveCrop ? (std::max)(0.0f, (std::min)(1.0f, rawCy1 / static_cast<float>(srcH))) : 1.0f
+			};
 			const float p10gSrcSize[2] = { static_cast<float>(srcW), static_cast<float>(srcH) };
 			const float p10gBlockPx = static_cast<float>(terms.p10gBlockPx > 0 ? terms.p10gBlockPx : 16);
 			const float p10gScale = AdaptiveDownscale::kEdgeEnergyPerSigma *
@@ -820,6 +870,8 @@ if (p.x < sz.x && p.y < sz.y) {
 				{ pl_var_vec3("kw"), kw, true },
 				{ pl_var_int("rgb_luma_only"), &rgbLumaOnly, true }
 			};
+			if (anyLiveMaps)
+				vars.push_back({ pl_var_vec4("crop_uv"), cropUv, true });
 			std::string header = HybridBlend::WeightGlsl();
 			if (hasLiveEdge || hasLiveP10g)
 				header += HybridBlend::EdgeRampGlsl();
@@ -836,6 +888,8 @@ if (p.x < sz.x && p.y < sz.y) {
 				vars.push_back({ pl_var_vec2("p10g_src_size"), p10gSrcSize, true });
 				vars.push_back({ pl_var_float("p10g_block_px"), &p10gBlockPx, true });
 				vars.push_back({ pl_var_float("p10g_scale"), &p10gScale, true });
+				vars.push_back({ pl_var_float("y_range_offset"), &yRangeOffset, true });
+				vars.push_back({ pl_var_float("y_range_inv_span"), &yRangeInvSpan, true });
 				vars.push_back({ pl_var_float("grain_lo"), &terms.grainLo, true });
 				vars.push_back({ pl_var_float("grain_hi"), &terms.grainHi, true });
 				vars.push_back({ pl_var_float("grain_floor"), &terms.grainFloor, true });

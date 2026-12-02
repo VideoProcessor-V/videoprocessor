@@ -2556,7 +2556,7 @@ namespace Vpv
         upscaleSharp->setItemText(upscaleSharp->findData(QStringLiteral("lanczos4")), QStringLiteral("Lanczos 4"));
         upscaleSharp->setItemText(upscaleSharp->findData(QStringLiteral("bicubic")), QStringLiteral("Bicubic"));
         upscaleSharp->setToolTip(QStringLiteral(
-            "Resampling kernel for the sharp branch of the 4K route hybrid upscaler (scaling.route_4k; default: lanczos3; active when Pre-render 4K route is not off)."));
+            "Resampling kernel for the sharp branch of the hybrid upscaler (default: lanczos3; active when adaptive upscale or 4K route is on)."));
         auto* upscaleSafe = addChoice(QStringLiteral("Alias-safe upscaler branch"),
             QStringLiteral("upscale_safe"), { QStringLiteral("hermite"), QStringLiteral("lanczos3"),
             QStringLiteral("catmull_rom"), QStringLiteral("ewa_lanczossharp"), QStringLiteral("bicubic"), QStringLiteral("bilinear") });
@@ -2567,13 +2567,13 @@ namespace Vpv
         upscaleSafe->setItemText(upscaleSafe->findData(QStringLiteral("bicubic")), QStringLiteral("Bicubic"));
         upscaleSafe->setItemText(upscaleSafe->findData(QStringLiteral("bilinear")), QStringLiteral("Bilinear"));
         upscaleSafe->setToolTip(QStringLiteral(
-            "Resampling kernel for the alias-safe branch of the 4K route hybrid upscaler (scaling.route_4k; default: hermite; active when Pre-render 4K route is not off)."));
+            "Resampling kernel for the alias-safe branch of the hybrid upscaler (default: catmull_rom; active when adaptive upscale or 4K route is on)."));
         auto* upscaleSharpAntiring = addText(QStringLiteral("Sharp branch anti-ringing (0 to 1)"),
             QStringLiteral("upscale_sharp_antiring"));
         upscaleSharpAntiring->setValidator(new QDoubleValidator(0.0, 1.0, 2, upscaleSharpAntiring));
         upscaleSharpAntiring->setPlaceholderText(QStringLiteral("0.5"));
         upscaleSharpAntiring->setToolTip(QStringLiteral(
-            "Anti-ringing clamp strength for the 4K route sharp upscaler branch (scaling.route_4k; default 0.5; 0 = off, 1 = full clamp; active when Pre-render 4K route is not off)."));
+            "Anti-ringing clamp strength for the hybrid upscaler sharp branch (default 0.5; 0 = off, 1 = full clamp; active when adaptive upscale or 4K route is on)."));
         MarkGpuCost(form, upscaleOn, 2);
         {
             auto greyUpscale = [upscaleOn, upscaleWBase, upscaleSuperres, upscaleLight,
@@ -2588,11 +2588,12 @@ namespace Vpv
                 }
                 const QString routeVal = effectiveChoiceValue(upscaleRoute);
                 const bool routeOn = !routeVal.isEmpty() && routeVal != QStringLiteral("off");
+                const bool branchesOn = on || routeOn;
                 for (QWidget* row : { static_cast<QWidget*>(upscaleSharp), static_cast<QWidget*>(upscaleSafe),
                         static_cast<QWidget*>(upscaleSharpAntiring) })
                 {
-                    row->setProperty("greyedOff", !routeOn);
-                    row->setEnabled(routeOn);
+                    row->setProperty("greyedOff", !branchesOn);
+                    row->setEnabled(branchesOn);
                 }
             };
             QObject::connect(upscaleOn, qOverload<int>(&QComboBox::currentIndexChanged), receiver, [greyUpscale](int) { greyUpscale(); });

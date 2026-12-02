@@ -255,6 +255,8 @@ if (q.x < size.x && q.y < size.y) {
             gu = clamp(vec2(nls_coordinate(gu.x, nls_scale.x, nls_protect.x),
                             nls_coordinate(gu.y, nls_scale.y, nls_protect.y)), vec2(0.0), vec2(1.0));
 #endif
+        float gslope = hb_grain_slope(dot(fa.rgb, AD_KW));
+        float gscale = grain_level_scale * gslope;
         vec2 gsp = grain_crop.xy + gu * grain_crop.zw;
         ivec2 lsize = textureSize(grain_level, 0);
         vec2 lpos = gsp / max(grain_block_px, 1.0) - vec2(0.5);
@@ -268,10 +270,10 @@ if (q.x < size.x && q.y < size.y) {
             float nb10 = texelFetch(grain_level, clamp(l0 + ivec2(1, 0), ivec2(0), lsize - ivec2(1)), 0).x;
             float nb01 = texelFetch(grain_level, clamp(l0 + ivec2(0, 1), ivec2(0), lsize - ivec2(1)), 0).x;
             float nb11 = texelFetch(grain_level, clamp(l0 + ivec2(1, 1), ivec2(0), lsize - ivec2(1)), 0).x;
-            g00 = (!ad_nonfinite(nb00) && nb00 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb00, 0.0)) * grain_level_scale)) : grain_floor;
-            g10 = (!ad_nonfinite(nb10) && nb10 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb10, 0.0)) * grain_level_scale)) : grain_floor;
-            g01 = (!ad_nonfinite(nb01) && nb01 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb01, 0.0)) * grain_level_scale)) : grain_floor;
-            g11 = (!ad_nonfinite(nb11) && nb11 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb11, 0.0)) * grain_level_scale)) : grain_floor;
+            g00 = hb_grain_block(nb00, grain_lo, grain_hi, grain_floor, gscale);
+            g10 = hb_grain_block(nb10, grain_lo, grain_hi, grain_floor, gscale);
+            g01 = hb_grain_block(nb01, grain_lo, grain_hi, grain_floor, gscale);
+            g11 = hb_grain_block(nb11, grain_lo, grain_hi, grain_floor, gscale);
         }
         float gx0 = g00 + lt.x * (g10 - g00);
         float gx1 = g01 + lt.x * (g11 - g01);
@@ -1379,12 +1381,12 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			const char* floorCause = motionFloor ? MotionFloorCause(vectorsInvalid, motionState, motionReady,
 				motionSequence == sequence, motionMap[motionIndex] != nullptr) : nullptr;
 			motionFloorCause = motionFloor ? std::string(floorCause ? floorCause : "no motion map") : std::string();
-			// G9 + M2 (grain-consumes-cb-u1): both upscale and downscale read kP10gGrainLevel (source gamma code domain);
-			// refuse visibly on linear/HDR measure domains (domain.mode >= 0.5f), falling back to grain_floor.
+			// C2 H-1 (HybridBlend::GrainDomainGlsl): both upscale and downscale read kP10gGrainLevel and convert
+			// source-code variance into the active blend domain via hb_grain_slope (gamma, linear, PQ, HLG).
 			const bool grainLevelSupplied = grainLevel.level != nullptr;
-			const bool grainPublished = grainLevelSupplied && domain.mode < 0.5f;
+			const bool grainPublished = grainLevelSupplied;
 			publishedGrainUsed = grainPublished;
-			publishedGrainDomainRefused = grainLevelSupplied && !grainPublished;
+			publishedGrainDomainRefused = false;
 			stats.valid = true;
 			stats.grainBound = grainLevelSupplied;
 			stats.grainFromShared = grainPublished;
@@ -1432,7 +1434,8 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 				: std::string();
 			const std::string header = "#define AD_KW " + LumaWeightsGlsl(domain) + "\n" +
 				std::string(NONFINITE_GLSL) + upHeader + p8Header +
-				(grainPublished ? std::string("#define AD_GRAIN_PUBLISHED 1\n") : std::string()) +
+				(grainPublished ? (std::string("#define AD_GRAIN_PUBLISHED 1\n") +
+					HybridBlend::EdgeRampGlsl() + HybridBlend::GrainDomainGlsl() + HybridBlend::GrainBlockGlsl()) : std::string()) +
 				(useMotion ? std::string("#define AD_MOTION 1\n") : std::string()) +
 				(useMap ? std::string("#define AD_USE_MAP 1\n") : std::string()) +
 				(anyNlsHelper ? nlsHeader : std::string()) +
@@ -1526,6 +1529,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			const float grainCrop[4] = { gc.x0, gc.y0, gc.x1 - gc.x0, gc.y1 - gc.y0 };
 			const float grainLevelScale = GrainLevelEnergyScale(grainLevel.codeToEightBit);
 			const float grainBlockPx = static_cast<float>(grainLevel.blockPx > 0 ? grainLevel.blockPx : 16);
+			const float gdMode = (p->color.transfer == PL_COLOR_TRC_LINEAR) ? 1.0f : (domain.mode >= 0.5f ? 2.0f : 0.0f);
 			v.push_back({ pl_var_float("grain_floor"), &settings.grainFloor, true });   // G9: both upscale & downscale read grain_floor
 			if (grainPublished)
 			{
@@ -1535,6 +1539,11 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 				v.push_back({ pl_var_float("grain_level_scale"), &grainLevelScale, true });
 				v.push_back({ pl_var_float("grain_block_px"), &grainBlockPx, true });
 				v.push_back({ pl_var_float("grain_nls_active"), &grainNlsActive, true });
+				v.push_back({ pl_var_float("gd_mode"), &gdMode, true });
+				v.push_back({ pl_var_float("gd_trc"), &rsTransfer.mode, true });
+				v.push_back({ pl_var_float("gd_a"), &rsTransfer.a, true });
+				v.push_back({ pl_var_float("gd_b"), &rsTransfer.b, true });
+				v.push_back({ pl_var_float("gd_g"), &rsTransfer.g, true });
 			}
 			if (!Compute(p->dispatch, upscale.on ? "VideoProcessor adaptive upscale: blend" : "VideoProcessor adaptive downscale: blend",
 				header.c_str(), BLEND_BODY, d.data(), static_cast<int>(d.size()), v.data(), static_cast<int>(v.size()),
@@ -1714,5 +1723,19 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		const float aR = MotionSanitizeUnit(alphaRelease);
 		const float alpha = tgt < prev ? aA : aR;
 		return prev + (tgt - prev) * alpha;
+	}
+
+	int UpscaleBaseRatioOf(float nativeW, float nativeH, float preW, float preH, int dw, int dh)
+	{
+		if (!std::isfinite(nativeW) || !std::isfinite(nativeH) || !std::isfinite(preW) || !std::isfinite(preH) ||
+			!(nativeH > 0.0f) || !(preH > 0.0f) || !(preW > 0.0f))
+			return 0;
+		const bool hasW = nativeW > 0.0f;
+		const bool is1x = std::fabs(preH - nativeH) <= 0.5f && (!hasW || std::fabs(preW - nativeW) <= 0.5f);
+		const bool is2x = std::fabs(preH - 2.0f * nativeH) <= 0.5f && (!hasW || std::fabs(preW - 2.0f * nativeW) <= 0.5f);
+		const int ratio = is1x ? 1 : (is2x ? 2 : 0);
+		const bool upscales = nativeH + 0.5f < static_cast<float>(dh) ||
+			(hasW && nativeW + 0.5f < static_cast<float>(dw));
+		return upscales ? ratio : 0;
 	}
 }
