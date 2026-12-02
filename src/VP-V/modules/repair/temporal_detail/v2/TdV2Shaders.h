@@ -7555,8 +7555,8 @@ vec2 td_sample_coded_delta_sited(ivec2 dp, out int diagFlags)
     vec2 outD = vec2(0.0);
     bool useCatmull = (cxLocal >= 1.0 && cyLocal >= 1.0 && cxLocal < float(cAw) - 2.0 && cyLocal < float(cAh) - 2.0);
 #if defined(TD_CHROMA_APPLY_HAS_VETO) && TD_CHROMA_APPLY_HAS_VETO
-    // CHR-MEDIUM-2: Under BokehMode::LowBandCellOnly, never let Catmull-Rom/bilinear upsample taps
-    // pull M/H coded deltas from adjacent sharp cells 1-2 px across a bokeh boundary.
+    // CHR-MEDIUM-2 / MEDIUM-NEW-01: Under BokehMode::LowBandCellOnly & LowMidCellOnly, never let Catmull-Rom/bilinear
+    // upsample taps pull M/H coded deltas from adjacent sharp cells 1-2 px across a bokeh boundary (1:1 CPU parity).
     if (vDefocLowOnly)
     {
         bool allDefoc = false;

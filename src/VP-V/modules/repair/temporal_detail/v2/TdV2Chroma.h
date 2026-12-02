@@ -3577,8 +3577,7 @@ namespace TdV2
 				const std::vector<double>& retainedGrainVar,
 				const std::vector<uint8_t>& cflReject,
 				A2ePriorHistory& a2eHist,
-				TdV2Plane& outCodedDelta,
-				TdV2Plane& outCodedDeltaLow)
+				TdV2Plane& outCodedDelta)
 			{
 				const int K = static_cast<int>(refs.size());
 				std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> cellW;
@@ -4616,7 +4615,6 @@ namespace TdV2
 						if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u)
 						{
 							outCodedDelta.at(x, y) = 0.0;
-							outCodedDeltaLow.at(x, y) = 0.0;
 							continue;
 						}
 
@@ -4668,16 +4666,11 @@ namespace TdV2
 								if (std::fabs(bandDelta) > 0.0)
 									bandDelta = ApplyTransformUnknownBound(bandDelta, bandVar, standIns, effKappa);
 							}
-							if (b == 0 || (b == 1 && cfg_.bokehMode == BokehMode::LowMidCellOnly))
-								outCodedDeltaLow.at(x, y) += (bandDelta == 0.0) ? 0.0 : bandDelta;
 							totalDelta += bandDelta;
 						}
 						if (!inFull8x8Block && cfg_.enableJointCrossBandBound && std::fabs(totalDelta) > 0.0)
 						{
-							const double prevTot = totalDelta;
 							totalDelta = ApplyJointCrossBandBound(totalDelta, sumBandVar, standIns, effKappa);
-							if (std::fabs(prevTot) > kEngineNumFloor && std::fabs(totalDelta) < std::fabs(prevTot))
-								outCodedDeltaLow.at(x, y) *= (totalDelta / prevTot);
 						}
 						outCodedDelta.at(x, y) = (totalDelta == 0.0) ? 0.0 : totalDelta;
 					}
@@ -4898,12 +4891,10 @@ namespace TdV2
 				} // end if (!cfg_.realTimeLmOnly)
 			};
 
-			TdV2Plane codedDeltaLowCb(cW, cH, 0.0);
-			TdV2Plane codedDeltaLowCr(cW, cH, 0.0);
 			fuseCodedPlane(true, codedRecCb, codedCleanCb, ownGrainCb, curBandsCb,
-			               in.retainedGrainVarCb, cflRejectCb, a2eHistoryCb_, res.codedDeltaCb, codedDeltaLowCb);
+			               in.retainedGrainVarCb, cflRejectCb, a2eHistoryCb_, res.codedDeltaCb);
 			fuseCodedPlane(false, codedRecCr, codedCleanCr, ownGrainCr, curBandsCr,
-			               in.retainedGrainVarCr, cflRejectCr, a2eHistoryCr_, res.codedDeltaCr, codedDeltaLowCr);
+			               in.retainedGrainVarCr, cflRejectCr, a2eHistoryCr_, res.codedDeltaCr);
 			// H1 / HIGH-1: When Pass 3C DPB v2 is active, s3.5 fade tapering was already applied strictly to carried/anchor/CfL
 			// weights post-normalizer BEFORE blend & Layer-4 guard (never scaling local peaks or Layer-4 grain add-back!).
 			// Legacy default-OFF SOTA #7 mode retains post-guard scaling when !chromaReusedLumaFade.
@@ -4912,8 +4903,6 @@ namespace TdV2
 			{
 				for (double& v : res.codedDeltaCb.v) v *= effFadeKeep;
 				for (double& v : res.codedDeltaCr.v) v *= effFadeKeep;
-				for (double& v : codedDeltaLowCb.v) v *= effFadeKeep;
-				for (double& v : codedDeltaLowCr.v) v *= effFadeKeep;
 			}
 
 			// B7: Upsample ONLY the signed coded delta back to the delivered chroma grid.
@@ -4922,38 +4911,45 @@ namespace TdV2
 			res.deliveredDeltaCr = UpsampleDeltaToDelivered(
 				res.codedDeltaCr, lumaW, lumaH, in.codedSubsampling, in.deliveredFormat, in.siting, lumaActive, standIns);
 
-			// CHR-MEDIUM-2: Under BokehMode::LowBandCellOnly, upsample L-only delta for defocused pixels so adjacent
-			// sharp cells' 4-tap Catmull-Rom M/H coded deltas NEVER bleed 1-2 px into bokeh cells!
+			// CHR-MEDIUM-2 / MEDIUM-NEW-01: Under BokehMode::LowBandCellOnly & LowMidCellOnly, keep bokeh upsampling
+			// strictly on post-POCS / post-clamped res.codedDeltaCb/Cr using the exact masked-defocused-tap boundary law
+			// shared 1:1 with GPU td_sample_coded_delta_sited (zero sharp-neighbor M/H bleed, zero CPU-vs-GPU divergence!).
 			bool anyDefocusedCells = false;
 			if (cfg_.bokehMode != BokehMode::Untouched && in.explicitDefocusedCells != nullptr)
 			{
 				for (size_t ci = 0; ci < numCells && ci < in.explicitDefocusedCells->size(); ++ci)
 					if ((*in.explicitDefocusedCells)[ci] != 0u) { anyDefocusedCells = true; break; }
 			}
-			TdV2Plane delivDeltaLowCb, delivDeltaLowCr;
-			if (anyDefocusedCells)
+			const bool identityGrid = (in.codedSubsampling == DeliveredSubsampling(in.deliveredFormat) && res.codedDeltaCb.w == dW && res.codedDeltaCb.h == dH);
+			const int cAw = codedActive.Width();
+			const int cAh = codedActive.Height();
+			auto isDefocTap = [&](int qx, int qy) -> bool
 			{
-				delivDeltaLowCb = UpsampleDeltaToDelivered(
-					codedDeltaLowCb, lumaW, lumaH, in.codedSubsampling, in.deliveredFormat, in.siting, lumaActive, standIns);
-				delivDeltaLowCr = UpsampleDeltaToDelivered(
-					codedDeltaLowCr, lumaW, lumaH, in.codedSubsampling, in.deliveredFormat, in.siting, lumaActive, standIns);
-			}
+				const double tlx = in.siting.CodedToLumaX(static_cast<double>(qx), cSubX);
+				const double tly = in.siting.CodedToLumaY(static_cast<double>(qy), cSubY);
+				const int tcx = (std::max)(0, (std::min)(res.cellsW - 1, (std::max)(0, static_cast<int>(std::floor(tlx))) / cellPx));
+				const int tcy = (std::max)(0, (std::min)(res.cellsH - 1, (std::max)(0, static_cast<int>(std::floor(tly))) / cellPx));
+				const size_t tIdx = static_cast<size_t>(tcy) * res.cellsW + tcx;
+				const bool tExpFocus = (in.explicitFocusChangeCells != nullptr && tIdx < in.explicitFocusChangeCells->size() &&
+				                        (*in.explicitFocusChangeCells)[tIdx] != 0u);
+				return isDefocusedCell(tIdx) && !tExpFocus;
+			};
 
 			// Keep delivered delta strictly 0.0 at every Pass-1 face-masked, non-finite poisoned, or rack-focus-vetoed pixel,
-			// and strictly L-only at every BokehMode::LowBandCellOnly defocused pixel (zero adjacent sharp M/H bleed!).
+			// and strictly defocused-tap-masked at every BokehMode::LowBandCellOnly / LowMidCellOnly boundary pixel.
 			bool anyNonFiniteCh = false;
 			for (uint8_t nf : nonFiniteCellFlag)
 				if (nf != 0u) { anyNonFiniteCh = true; break; }
-			if (res.faceMaskedCells > 0 || res.focusVetoCells > 0 || anyDefocusedCells || anyNonFiniteCh)
+			if (res.faceMaskedCells > 0 || res.focusVetoCells > 0 || (anyDefocusedCells && !identityGrid) || anyNonFiniteCh)
 			{
 				for (int y = delivActive.y0; y < delivActive.y1; ++y)
 				{
 					const double ly = in.siting.CodedToLumaY(static_cast<double>(y), dSubY);
-					const int cy = (std::max)(0, (std::min)(res.cellsH - 1, static_cast<int>(std::floor(ly)) / cellPx));
+					const int cy = (std::max)(0, (std::min)(res.cellsH - 1, (std::max)(0, static_cast<int>(std::floor(ly))) / cellPx));
 					for (int x = delivActive.x0; x < delivActive.x1; ++x)
 					{
 						const double lx = in.siting.CodedToLumaX(static_cast<double>(x), dSubX);
-						const int cx = (std::max)(0, (std::min)(res.cellsW - 1, static_cast<int>(std::floor(lx)) / cellPx));
+						const int cx = (std::max)(0, (std::min)(res.cellsW - 1, (std::max)(0, static_cast<int>(std::floor(lx))) / cellPx));
 						const size_t dCellIdx = static_cast<size_t>(cy) * res.cellsW + cx;
 						if (isFaceMaskedCell(dCellIdx) || nonFiniteCellFlag[dCellIdx] != 0u || isFocusChangeCell(dCellIdx) ||
 						    (isDefocusedCell(dCellIdx) && cfg_.bokehMode == BokehMode::Untouched))
@@ -4961,10 +4957,70 @@ namespace TdV2
 							res.deliveredDeltaCb.at(x, y) = 0.0;
 							res.deliveredDeltaCr.at(x, y) = 0.0;
 						}
-						else if (anyDefocusedCells && isDefocusedCell(dCellIdx))
+						else if (anyDefocusedCells && !identityGrid && isDefocusedCell(dCellIdx))
 						{
-							res.deliveredDeltaCb.at(x, y) = delivDeltaLowCb.at(x, y);
-							res.deliveredDeltaCr.at(x, y) = delivDeltaLowCr.at(x, y);
+							if (cAw <= 0 || cAh <= 0)
+							{
+								res.deliveredDeltaCb.at(x, y) = 0.0;
+								res.deliveredDeltaCr.at(x, y) = 0.0;
+								continue;
+							}
+							const double cxLocal = in.siting.LumaToCodedX(lx, cSubX) - static_cast<double>(codedActive.x0);
+							const double cyLocal = in.siting.LumaToCodedY(ly, cSubY) - static_cast<double>(codedActive.y0);
+							const bool useCatmull = (cxLocal >= 1.0 && cyLocal >= 1.0 &&
+							                         cxLocal < static_cast<double>(cAw) - 2.0 &&
+							                         cyLocal < static_cast<double>(cAh) - 2.0);
+							bool allDefoc = false;
+							if (useCatmull)
+							{
+								allDefoc = true;
+								const int bi0x = static_cast<int>(std::floor(cxLocal));
+								const int bi0y = static_cast<int>(std::floor(cyLocal));
+								for (int j = 0; j < 4 && allDefoc; ++j)
+								{
+									for (int i = 0; i < 4; ++i)
+									{
+										if (!isDefocTap(codedActive.x0 + bi0x - 1 + i, codedActive.y0 + bi0y - 1 + j))
+										{
+											allDefoc = false;
+											break;
+										}
+									}
+								}
+							}
+							if (!allDefoc)
+							{
+								const double clX = (std::max)(0.0, (std::min)(static_cast<double>(cAw - 1), cxLocal));
+								const double clY = (std::max)(0.0, (std::min)(static_cast<double>(cAh - 1), cyLocal));
+								const int i0x = static_cast<int>(std::floor(clX));
+								const int i0y = static_cast<int>(std::floor(clY));
+								const int i1x = (std::min)(cAw - 1, i0x + 1);
+								const int i1y = (std::min)(cAh - 1, i0y + 1);
+								const double fx = clX - static_cast<double>(i0x);
+								const double fy = clY - static_cast<double>(i0y);
+								const int ptsX[4] = { codedActive.x0 + i0x, codedActive.x0 + i1x, codedActive.x0 + i0x, codedActive.x0 + i1x };
+								const int ptsY[4] = { codedActive.y0 + i0y, codedActive.y0 + i0y, codedActive.y0 + i1y, codedActive.y0 + i1y };
+								const double bw[4] = {
+									(1.0 - fx) * (1.0 - fy),
+									fx * (1.0 - fy),
+									(1.0 - fx) * fy,
+									fx * fy
+								};
+								double sumCb = 0.0, sumCr = 0.0, sumW = 0.0;
+								for (int t = 0; t < 4; ++t)
+								{
+									if (isDefocTap(ptsX[t], ptsY[t]))
+									{
+										sumCb += bw[t] * res.codedDeltaCb.at(ptsX[t], ptsY[t]);
+										sumCr += bw[t] * res.codedDeltaCr.at(ptsX[t], ptsY[t]);
+										sumW += bw[t];
+									}
+								}
+								const double outCbD = (sumW > kEngineNumFloor) ? (sumCb / sumW) : 0.0;
+								const double outCrD = (sumW > kEngineNumFloor) ? (sumCr / sumW) : 0.0;
+								res.deliveredDeltaCb.at(x, y) = std::isfinite(outCbD) ? ((outCbD == 0.0) ? 0.0 : outCbD) : 0.0;
+								res.deliveredDeltaCr.at(x, y) = std::isfinite(outCrD) ? ((outCrD == 0.0) ? 0.0 : outCrD) : 0.0;
+							}
 						}
 					}
 				}
