@@ -27,6 +27,10 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ObjectFileName>$(IntDir)VpvSchemaValidationStandalone.obj</ObjectFileName>
     </ClCompile>
+    <ClCompile Include="..\VP-V\core\ActivityToastModel.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ObjectFileName>$(IntDir)ActivityToastModelStandalone.obj</ObjectFileName>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\drive\led_compensation\LedDriveConfig.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ObjectFileName>$(IntDir)LedDriveConfigStandalone.obj</ObjectFileName>

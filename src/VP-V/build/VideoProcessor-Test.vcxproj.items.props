@@ -869,6 +869,11 @@
     <ClCompile Include="..\VP-V\tests\VpStatusAdapterTests.cpp" />
     <ClCompile Include="..\VP-V\tests\ShortcutObserverStatusTests.cpp" />
     <ClCompile Include="..\VP-V\tests\VpvAbiBridgeTests.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\diagnostics\ActivityToastGpuCore.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\gui\VpvActivityToast.cpp" />
+    <ClCompile Include="..\VP-V\tests\ActivityToastTests.cpp" />
     <ClCompile Include="..\VP-V\tests\PluginGuardTests.cpp" />
     <ClCompile Include="..\VP-V\tests\QueryNoCacheTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
