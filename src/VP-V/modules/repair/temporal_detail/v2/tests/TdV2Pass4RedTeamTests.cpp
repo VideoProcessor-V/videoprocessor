@@ -853,11 +853,12 @@ namespace TdV2Pass4RedNs
 		Assert::IsTrue(goVram.bandRingHits >= 2u, L"Expected >= 2 bandRing hits on clean frame 2");
 		Assert::AreEqual(static_cast<size_t>(0), goVram.nonFiniteCells, L"Clean frame must have 0 nonFiniteCells");
 
-		// Paired finite-baseline vs single-NaN band-ring blast-radius isolation on a 224x224 (14x14 cell)
-		// periodic 16x16-tiled scene with distinct refA != refB and A2e/EB active (hasStepPrior = false):
-		// Frame 3 caches seq 12 (miss), Frame 4 re-hits seq 12 from bandRing_!
+		// Paired finite-baseline vs single-NaN band-ring blast-radius isolation on a 352x352 (22x22 cell)
+		// periodic 16x16-tiled scene with even-symmetric orthogonal L+M+H errors (period-8 M-band peak)
+		// and A2e/EB active (hasStepPrior = false): (22-6)^2 = 256 > 484/2 strict interior cells guarantee
+		// an exact bit-identical median A2e prior under norm16 + half-res L across miss (seq 3) and ring hit (seq 4)!
 		{
-			constexpr int isoW = 224, isoH = 224;
+			constexpr int isoW = 352, isoH = 352;
 			constexpr int isoCw = isoW / cellPx, isoCh = isoH / cellPx;
 			const CellMotionField isoStillMv = CellMotionField::Uniform(isoCw, isoCh, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
 
@@ -868,16 +869,18 @@ namespace TdV2Pass4RedNs
 				for (int x = 0; x < isoW; ++x)
 				{
 					const int tx = x & 15;
-					const double masterV = 500.0 + 40.0 * std::sin(2.0 * kPi * tx / 16.0) * std::cos(2.0 * kPi * ty / 16.0);
-					const double mCur = 8.0 * std::cos(2.0 * kPi * (tx + 0.5) / 4.0) * std::cos(2.0 * kPi * (ty + 0.5) / 4.0);
-					const double mA = 3.0 * std::cos(2.0 * kPi * (tx + 0.5) / 4.0);
-					const double mB = 3.0 * std::cos(2.0 * kPi * (ty + 0.5) / 4.0);
+					const double masterV = 500.0 + 40.0 * std::cos(2.0 * kPi * (tx + 0.5) / 16.0) * std::cos(2.0 * kPi * (ty + 0.5) / 16.0);
+					const double lA = 4.0 * std::cos(2.0 * kPi * (tx + 0.5) / 16.0);
+					const double lB = 4.0 * std::cos(2.0 * kPi * (ty + 0.5) / 16.0);
+					const double mCur = 12.0 * std::cos(2.0 * kPi * (tx + 0.5) / 8.0) * std::cos(2.0 * kPi * (ty + 0.5) / 8.0);
+					const double mA = 3.0 * std::cos(2.0 * kPi * (tx + 0.5) / 8.0);
+					const double mB = 3.0 * std::cos(2.0 * kPi * (ty + 0.5) / 8.0);
 					const double hCur = 8.0 * static_cast<double>((((tx + ty) & 1) * 2) - 1);
 					const double hA = 3.0 * static_cast<double>(((tx & 1) * 2) - 1);
 					const double hB = 3.0 * static_cast<double>(((ty & 1) * 2) - 1);
 					curIso.at(x, y) = static_cast<double>(static_cast<float>(masterV + 9.0 + mCur + hCur));
-					refAIso.at(x, y) = static_cast<double>(static_cast<float>(masterV + 2.5 + mA + hA));
-					refBIso.at(x, y) = static_cast<double>(static_cast<float>(masterV - 2.5 + mB + hB));
+					refAIso.at(x, y) = static_cast<double>(static_cast<float>(masterV + lA + mA + hA));
+					refBIso.at(x, y) = static_cast<double>(static_cast<float>(masterV + lB + mB + hB));
 				}
 			}
 			TdV2Plane nanRef = refAIso;
@@ -972,11 +975,11 @@ namespace TdV2Pass4RedNs
 					}
 				}
 
-				// Non-vacuity + exact 0.0 blast-radius isolation on distant cells (cx >= 8 && cy >= 8 -> [128..224)^2):
+				// Non-vacuity + exact 0.0 blast-radius isolation on distant cells (cx >= 11 && cy >= 11 -> [176..352)^2):
 				double maxDistantActive = 0.0;
-				for (int y = 128; y < isoH; ++y)
+				for (int y = 176; y < isoH; ++y)
 				{
-					for (int x = 128; x < isoW; ++x)
+					for (int x = 176; x < isoW; ++x)
 					{
 						maxDistantActive = (std::max)(maxDistantActive, std::fabs(baseOut.at(x, y) - curIso.at(x, y)));
 						Assert::AreEqual(baseOut.at(x, y), nanOut.at(x, y), 0.0,

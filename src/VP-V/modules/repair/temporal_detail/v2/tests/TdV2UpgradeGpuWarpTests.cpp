@@ -1839,9 +1839,11 @@ public:
 				{
 					const double baseCb = 512.0 + 35.0 * std::sin(2.0 * kPi * x / 16.0) * std::cos(2.0 * kPi * y / 12.0);
 					const double baseCr = 500.0 + 30.0 * std::cos(2.0 * kPi * x / 16.0) * std::sin(2.0 * kPi * y / 12.0);
-					const double mErr = 10.0 * std::cos(2.0 * kPi * (x + 0.5) / 4.0) * std::cos(2.0 * kPi * (y + 0.5) / 4.0);
-					const double mA = 2.0 * std::cos(2.0 * kPi * (x + 0.5) / 4.0);
-					const double mB = 2.0 * std::cos(2.0 * kPi * (y + 0.5) / 4.0);
+					// Period-8 coded-grid cosine sits right near the M-band peak (2*pi/w* ~ 10.6 px; 2D gain ~ 0.52)
+					// so recoverable M-band error (c_IV ~ 12.8) strongly exceeds grainTerm (~0.30) on defocused cells!
+					const double mErr = 14.0 * std::cos(2.0 * kPi * (x + 0.5) / 8.0) * std::cos(2.0 * kPi * (y + 0.5) / 8.0);
+					const double mA = 2.5 * std::cos(2.0 * kPi * (x + 0.5) / 8.0);
+					const double mB = 2.5 * std::cos(2.0 * kPi * (y + 0.5) / 8.0);
 					const double gCb = grainNd(rngG);
 					const double gCr = grainNd(rngG);
 					cleanCb.at(x, y) = baseCb + 6.0 + mErr;

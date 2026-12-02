@@ -3356,14 +3356,14 @@ namespace Tests
 			// =========================================================================
 			TEST_METHOD(CpuNonFiniteBlastRadiusIsolationPairedBaselineAndCarrySeqPlus1)
 			{
-				const int w = 224, h = 224, cellPx = kCanonicalBlockPx;
-				const int cw = w / cellPx, ch = h / cellPx; // 14x14 cells
+				const int w = 352, h = 352, cellPx = kCanonicalBlockPx;
+				const int cw = w / cellPx, ch = h / cellPx; // 22x22 cells -> (22-6)^2 = 256 > 484/2 strict interior plateau!
 				const double qNaN = std::numeric_limits<double>::quiet_NaN();
 				const ActiveRect full = ActiveRect::Full(w, h);
 				const CellMotionField stillMf = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
 
-				// Periodic 16x16-tiled scene with distinct refA != refB and hasStepPrior = false so
-				// useA2ePrior + Empirical-Bayes shrinkage genuinely run with bit-identical interior median prior!
+				// Periodic 16x16-tiled scene with even-symmetric orthogonal L+M+H errors (period-8 M-band peak so
+				// c_IV_M >> grainTerm and med > 0 on every band!) and hasStepPrior = false so useA2ePrior + EB run!
 				TdV2Plane cur1(w, h, 0.0), cur2(w, h, 0.0), refA(w, h, 0.0), refB(w, h, 0.0);
 				for (int y = 0; y < h; ++y)
 				{
@@ -3371,17 +3371,19 @@ namespace Tests
 					for (int x = 0; x < w; ++x)
 					{
 						const int tx = x & 15;
-						const double masterV = 500.0 + 40.0 * std::sin(2.0 * kPi * tx / 16.0) * std::cos(2.0 * kPi * ty / 16.0);
-						const double mCur = 8.0 * std::cos(2.0 * kPi * (tx + 0.5) / 4.0) * std::cos(2.0 * kPi * (ty + 0.5) / 4.0);
-						const double mA = 3.0 * std::cos(2.0 * kPi * (tx + 0.5) / 4.0);
-						const double mB = 3.0 * std::cos(2.0 * kPi * (ty + 0.5) / 4.0);
+						const double masterV = 500.0 + 40.0 * std::cos(2.0 * kPi * (tx + 0.5) / 16.0) * std::cos(2.0 * kPi * (ty + 0.5) / 16.0);
+						const double lA = 4.0 * std::cos(2.0 * kPi * (tx + 0.5) / 16.0);
+						const double lB = 4.0 * std::cos(2.0 * kPi * (ty + 0.5) / 16.0);
+						const double mCur = 12.0 * std::cos(2.0 * kPi * (tx + 0.5) / 8.0) * std::cos(2.0 * kPi * (ty + 0.5) / 8.0);
+						const double mA = 3.0 * std::cos(2.0 * kPi * (tx + 0.5) / 8.0);
+						const double mB = 3.0 * std::cos(2.0 * kPi * (ty + 0.5) / 8.0);
 						const double hCur = 8.0 * static_cast<double>((((tx + ty) & 1) * 2) - 1);
 						const double hA = 3.0 * static_cast<double>(((tx & 1) * 2) - 1);
 						const double hB = 3.0 * static_cast<double>(((ty & 1) * 2) - 1);
 						cur1.at(x, y) = masterV + 9.0 + mCur + hCur;
 						cur2.at(x, y) = masterV - 8.0 - 0.85 * mCur - 0.85 * hCur;
-						refA.at(x, y) = masterV + 2.5 + mA + hA;
-						refB.at(x, y) = masterV - 2.5 + mB + hB;
+						refA.at(x, y) = masterV + lA + mA + hA;
+						refB.at(x, y) = masterV + lB + mB + hB;
 					}
 				}
 				const std::vector<double> baseGrain(static_cast<size_t>(cw * ch), 2.5);
@@ -3421,11 +3423,11 @@ namespace Tests
 				cfgNoA2e.enableEmpiricalBayesShrinkage = false;
 				const FrameProcessResult noA2e1 = TdV2ReferenceEngine(cfgNoA2e).ProcessFrame(makeIn(1u, cur1), nullptr);
 
-				// Distant cells cx >= 8 && cy >= 8 (pixels [128..224)^2) strictly outside Gaussian + 5x5 L-band pool support.
+				// Distant cells cx >= 11 && cy >= 11 (pixels [176..352)^2) strictly outside Gaussian + 5x5 L-band pool support.
 				double maxDistantDelta = 0.0, maxA2eToggleDelta = 0.0;
-				for (int y = 128; y < h; ++y)
+				for (int y = 176; y < h; ++y)
 				{
-					for (int x = 128; x < w; ++x)
+					for (int x = 176; x < w; ++x)
 					{
 						maxDistantDelta = (std::max)(maxDistantDelta, std::fabs(fin1.outputY.at(x, y) - cur1.at(x, y)));
 						maxA2eToggleDelta = (std::max)(maxA2eToggleDelta, std::fabs(fin1.outputY.at(x, y) - noA2e1.outputY.at(x, y)));
@@ -3451,16 +3453,16 @@ namespace Tests
 							Assert::AreEqual(cur1.at(x, y), bad1.outputY.at(x, y), 0.0, tag);
 							Assert::AreEqual(cur1.at(x, y), bad1.outputClean.at(x, y), 0.0, tag);
 						}
-					// Distant cells [128..224)^2 MUST match paired finite baseline bit-for-bit (0.0 blast-radius spread)!
-					for (int y = 128; y < h; ++y)
-						for (int x = 128; x < w; ++x)
+					// Distant cells [176..352)^2 MUST match paired finite baseline bit-for-bit (0.0 blast-radius spread)!
+					for (int y = 176; y < h; ++y)
+						for (int x = 176; x < w; ++x)
 							Assert::AreEqual(fin1.outputY.at(x, y), bad1.outputY.at(x, y), 0.0, tag);
 
 					// Frame seq + 1 (all finite inputs): carry state MUST NOT contaminate distant cells!
 					const FrameProcessResult bad2 = badEng.ProcessFrame(makeIn(2u, cur2), nullptr);
 					AssertAllFinite(bad2.outputY, tag);
-					for (int y = 128; y < h; ++y)
-						for (int x = 128; x < w; ++x)
+					for (int y = 176; y < h; ++y)
+						for (int x = 176; x < w; ++x)
 							Assert::AreEqual(fin2.outputY.at(x, y), bad2.outputY.at(x, y), 0.0, tag);
 				};
 
