@@ -181,6 +181,82 @@ class DedicatedJobSwitches(unittest.TestCase):
                 self.assertEqual(rc, 1, f"expected gate failure for {marker}:\n{out}\n{err}")
                 self.assertIn("Chain gate: FAILED", out)
 
+    def test_check_trx_coverage_is_wired_into_chain_gate_and_fails_closed(self):
+        # B11 M5: run_chain_gate.ps1 must invoke check_trx_coverage.py after vstest with names-only filter
+        # and fail closed whenever a selected filter term has 0 executed tests or a run is partial/aborted.
+        with open(GATE, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("check_trx_coverage.py", text)
+        self.assertIn("ConvertTo-VpNamesOnlyFilter", text)
+        self.assertIn("-or $coverageFailed", text)
+        self.assertGreater(text.index('$covScript = Join-Path $PSScriptRoot "check_trx_coverage.py"'),
+                           text.index("vstest.console.exe"))
+
+        def make_full_trx(rows, extra_counters=""):
+            defs, res = [], []
+            for i, (cls, meth, outcome, stdout_text) in enumerate(rows, 1):
+                tid = f"00000000-0000-0000-0000-{i:012d}"
+                defs.append(
+                    f'    <UnitTest name="{escape(meth)}" id="{tid}">'
+                    f'<TestMethod codeBase="VideoProcessor-Test.dll" className="{escape(cls)}" name="{escape(meth)}" />'
+                    f"</UnitTest>"
+                )
+                body = f"<Output><StdOut>{escape(stdout_text)}</StdOut></Output>" if stdout_text else ""
+                res.append(f'    <UnitTestResult testId="{tid}" testName="{escape(meth)}" outcome="{escape(outcome)}">{body}</UnitTestResult>')
+            n = len(rows)
+            passed = sum(1 for _, _, o, _ in rows if o == "Passed")
+            return (
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                '<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">\n'
+                f'  <ResultSummary outcome="Completed"><Counters total="{n}" executed="{n}" passed="{passed}" '
+                f'failed="0" error="0" timeout="0" aborted="0" inconclusive="0" notRunnable="0" '
+                f'{extra_counters or "notExecuted=" + chr(34) + "0" + chr(34)} /></ResultSummary>\n'
+                "  <TestDefinitions>\n" + "\n".join(defs) + "\n  </TestDefinitions>\n"
+                "  <Results>\n" + "\n".join(res) + "\n  </Results>\n"
+                "</TestRun>\n"
+            )
+
+        def run_with_cov(xml_text, cov_filter):
+            with tempfile.NamedTemporaryFile(mode="w", suffix=".trx", delete=False, encoding="utf-8") as fh:
+                fh.write(xml_text)
+                trx_path = fh.name
+            try:
+                env = os.environ.copy()
+                import sys as _sys
+                py_dir = os.path.dirname(os.path.abspath(_sys.executable))
+                env["PATH"] = py_dir + os.pathsep + env.get("PATH", "")
+                p = subprocess.run(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", GATE,
+                     "-EvaluateTrx", trx_path, "-CoverageFilter", cov_filter],
+                    capture_output=True, text=True, timeout=120, env=env,
+                )
+                return p.returncode, p.stdout, p.stderr
+            finally:
+                os.remove(trx_path)
+
+        flt = "FullyQualifiedName~AlphaTests|FullyQualifiedName~BetaTests"
+        # Positive control: both filter terms executed cleanly -> exits 0.
+        ok_xml = make_full_trx([("Ns.AlphaTests", "RunA", "Passed", ""), ("Ns.BetaTests", "RunB", "Passed", "")])
+        rc_ok, out_ok, err_ok = run_with_cov(ok_xml, flt)
+        self.assertEqual(rc_ok, 0, out_ok + err_ok)
+        self.assertIn("Chain gate: PASSED", out_ok)
+
+        # Negative control 1: BetaTests dropped from TRX -> coverage fails closed (exit 1).
+        miss_xml = make_full_trx([("Ns.AlphaTests", "RunA", "Passed", "")])
+        rc_miss, out_miss, err_miss = run_with_cov(miss_xml, flt)
+        self.assertEqual(rc_miss, 1, out_miss + err_miss)
+        self.assertIn("TRX coverage check FAILED", out_miss)
+        self.assertIn("Chain gate: FAILED", out_miss)
+
+        # Negative control 2: aborted/partial TRX counter (notExecuted=1) -> coverage fails closed (exit 1).
+        partial_xml = make_full_trx(
+            [("Ns.AlphaTests", "RunA", "Passed", ""), ("Ns.BetaTests", "RunB", "Passed", "")],
+            extra_counters='notExecuted="1"',
+        )
+        rc_part, out_part, err_part = run_with_cov(partial_xml, flt)
+        self.assertEqual(rc_part, 1, out_part + err_part)
+        self.assertIn("TRX coverage check FAILED", out_part)
+
 
 if __name__ == "__main__":
     unittest.main()

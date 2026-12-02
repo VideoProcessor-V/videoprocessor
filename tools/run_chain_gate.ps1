@@ -85,10 +85,21 @@ param(
     [string]$LoopTierMode = "1080p60",
     [switch]$LenientDelay,       # the delay gate reports instead of failing (VP_DELAY_GATE_STRICT off)
     [string]$EvaluateTrx = "",   # evaluate an existing TRX through the gate's outcome/marker classifier without running vstest (for offline checks & self-tests)
+    [string]$CoverageFilter = "",# optional names-only filter for check_trx_coverage.py when using -EvaluateTrx
+    [switch]$NoTrxCoverage,      # skip tools/check_trx_coverage.py (default OFF: coverage runs on every live vstest run)
     [switch]$RunIdentityOnly,    # run only the build/installer identity checks and exit (for self-tests)
     [string[]]$IdentityScripts = @("test_build_identity.ps1", "test_installer_identity.ps1")
 )
 $ErrorActionPreference = "Stop"
+function ConvertTo-VpNamesOnlyFilter([string]$FilterText) {
+    if (-not $FilterText) { return "" }
+    $out = @()
+    foreach ($orPart in ($FilterText -split '\|')) {
+        $andParts = @($orPart -split '&' | Where-Object { $_ -and $_ -notmatch '^Category!?=' })
+        if ($andParts.Count -gt 0) { $out += ($andParts -join '&') }
+    }
+    return ($out -join '|')
+}
 function Invoke-VpIdentityChecks([string]$RepoRoot, [string]$ToolsDir, [string[]]$Scripts) {
     $artifactsDir = Join-Path $RepoRoot "artifacts"
     foreach ($idScript in $Scripts) {
@@ -359,7 +370,25 @@ if ($onScreenRequested) {
     $noTiming = @($markers | Where-Object { $_ -like "SKIP-NO-DISPLAY-TIMING *" })
     $noTiming | ForEach-Object { "  on-screen run without display timing (inconclusive, fails the gate): $_" }
 }
-if ($results.Count -eq 0 -or $bad.Count -gt 0 -or $noGpu.Count -gt 0 -or $unknownMarkers.Count -gt 0 -or $noDedicated.Count -gt 0 -or $noTiming.Count -gt 0) { "Chain gate: FAILED"; exit 1 }
+$coverageFailed = $false
+$covFilter = if ($EvaluateTrx) { $CoverageFilter } elseif (-not $NoTrxCoverage) { ConvertTo-VpNamesOnlyFilter $filter } else { "" }
+if ($covFilter -and -not $NoTrxCoverage) {
+    $covScript = Join-Path $PSScriptRoot "check_trx_coverage.py"
+    if (-not (Test-Path -LiteralPath $covScript -PathType Leaf)) {
+        "  TRX coverage checker missing: $covScript"
+        $coverageFailed = $true
+    } else {
+        $ErrorActionPreference = "Continue"
+        & python -I $covScript --filter $covFilter --trx $trx 2>&1 | ForEach-Object { "$_" }
+        $covExit = $LASTEXITCODE
+        $ErrorActionPreference = "Stop"
+        if ($covExit -ne 0) {
+            "  TRX coverage check FAILED (check_trx_coverage.py exit $covExit)"
+            $coverageFailed = $true
+        }
+    }
+}
+if ($results.Count -eq 0 -or $bad.Count -gt 0 -or $noGpu.Count -gt 0 -or $unknownMarkers.Count -gt 0 -or $noDedicated.Count -gt 0 -or $noTiming.Count -gt 0 -or $coverageFailed) { "Chain gate: FAILED"; exit 1 }
 if ($LoopTier) {
     # The loop tier holds D:\codex\GPU-QUIET itself and runs unattended; SKIP-NO-RIG (exit 0) is reported, not failed.
     & (Join-Path $PSScriptRoot "looprig\run_loop_tier.ps1") -Mode $LoopTierMode -AllowBattery:$AllowBattery -BuildDir (Split-Path -Parent $Dll) | ForEach-Object { "$_" }

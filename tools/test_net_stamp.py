@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Tests for tools/net_stamp.py (stdlib unittest; run: python -B tools/test_net_stamp.py).
 
-Synthetic exports are built in a temporary folder (never in a kit folder). When this machine has
-the round-1 smoke export (D:\\nn-corpus\\VP-NN-TrainKit\\smoke\\staging), it is stamped read-only too.
+Synthetic exports are built in a temporary folder (never in a kit folder) so the suite is
+self-contained and runs unconditionally with zero external drive dependencies or skipped cases.
 """
 import copy
 import json
@@ -21,8 +21,6 @@ CFG = {"split_eps_codes": 6.0, "split_r2160": 2, "bound": {"b0": 1.5, "b1": 2.0,
        "scale_bound": {"c0": 1.0, "c1": 0.25, "cmax": 32.0}, "delivered_bound": {"c0": 1.5, "c1": 0.35, "cmax": 32.0}}
 SETTINGS = {"common": {"deband": "off", "deband_vp": "off", "texture_restore": "off", "detail_pulse_stabilise": "off", "dejudder_strength": "0",
                       "interpolation": "off"}, "down": {"shaders": ["standard.ssim_downscaler"]}, "up": {}, "adapter": "NVIDIA"}
-SMOKE = r"D:\nn-corpus\VP-NN-TrainKit\smoke\staging"
-SMOKE_MANIFEST = r"D:\nn-corpus\VP-NN-TrainKit\data\scaling\scaling_manifest.json"
 
 
 def fingerprint(kind, cfg=CFG, settings=SETTINGS, order=ORDER, **extra):
@@ -215,20 +213,24 @@ class StampTests(unittest.TestCase):
         self.assertEqual(ns.main(["--export", ex, "--config", cp, "--out", os.path.join(self.dir, "out2")]), 2)
         self.assertFalse(os.path.exists(os.path.join(self.dir, "out2")))
 
-    @unittest.skipUnless(os.path.exists(os.path.join(SMOKE, "export_C_rebase_refine.json")), "no smoke export here")
-    def test_real_smoke_exports(self):
-        cfg = os.path.join(SMOKE, "config.json")
+    def test_synthetic_multi_net_smoke_exports_without_external_paths(self):
+        # Self-contained replacement for the retired external round-1 smoke fixture (B11 / P8B-01):
+        # verifies A_single_small / A_motion_small stamp cleanly, C without upstream_nets refuses,
+        # and D with a net-free scaling manifest derives upstream_key + no_vectors.
         for net in ("A_single_small", "A_motion_small"):
-            s = ns.stamp(os.path.join(SMOKE, f"export_{net}.json"), cfg)
+            fp_a = fingerprint("A", label_schema="vpnn-labels-v1")
+            ex_a, cp_a, _ = self.write(net, fp_a, {f"{net}.glsl": a_shader(fp_a["fingerprint"])})
+            s = ns.stamp(ex_a, cp_a)
             self.assertEqual((s["fields"]["upstream_key"], s["fields"]["upstream_nets"]), ("", ""))
-        # Round 1 records no upstream nets: C, B and D cannot be stamped (they stay bypassed).
+        fp_c = fingerprint("C", c_structure="single-axis refine; passes H then V, 16-bit UNORM pass outputs")
+        ex_c, cp_c, _ = self.write("C_rebase_refine", fp_c, {"C_h.glsl": plain_shader(fp_c["fingerprint"], "C")})
         with self.assertRaisesRegex(ns.Refuse, "upstream_nets"):
-            ns.stamp(os.path.join(SMOKE, "export_C_rebase_refine.json"), cfg)
-        if os.path.exists(SMOKE_MANIFEST):
-            # D: its renders loaded no net shader -> "no upstream nets", no vectors.
-            s = ns.stamp(os.path.join(SMOKE, "export_D_hybrid_refine.json"), cfg, SMOKE_MANIFEST)
-            self.assertEqual((s["fields"]["upstream_nets"], s["fields"]["upstream_key"], s["fields"]["hybrid_motion_mode"]),
-                             ("", "scaling.rebase", "no_vectors"))
+            ns.stamp(ex_c, cp_c)
+        fp_d = fingerprint("D")
+        ex_d, cp_d, mp_d = self.write("D_hybrid_refine", fp_d, {"D.glsl": plain_shader(fp_d["fingerprint"], "D")})
+        s_d = ns.stamp(ex_d, cp_d, mp_d)
+        self.assertEqual((s_d["fields"]["upstream_nets"], s_d["fields"]["upstream_key"], s_d["fields"]["hybrid_motion_mode"]),
+                         ("", "scaling.rebase", "no_vectors"))
 
 
 if __name__ == "__main__":

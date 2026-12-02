@@ -41,12 +41,16 @@ FMT = re.compile(r"DXGI_FORMAT_(R8_UNORM|R8G8_UNORM|R8G8B8A8_UNORM|B8G8R8A8_UNOR
                  r"|\b(R8_UNORM|TexFormat::R8|RG16F|RGBA16F|R16F)\b|\"(r8|rgba8|rgba16hf|r16f)\"")
 SHIFT = re.compile(r">>\s*(2|4|6)\b")
 # A named constant equal to an axis shift (2/4/6) counts exactly like the literal (rule 19: renaming the
-# literal to a constant of the same value is not a fix).
-SHIFT_CONST_DEF = re.compile(r"\b(?:constexpr|const)\s+(?:static\s+)?(?:inline\s+)?[\w:]+\s+(\w+)\s*=\s*(?:2|4|6)\s*[;,]")
-# CHK-SHIFT-AXISFRAC (102b; lead17 c4-s2a-fix G6): `q6` (a sample on the Q6 analysis axis) and `axis` (so a shift by
-# the axis constant kAxisFractionBits names its own context) are sample words too; `q6 >> kAxisFractionBits` is the
-# same 16 -> 10 floor as `plane >> 6` (AnalysisAxis10.h Floor10FromQ6 / HistBinFromQ6).
+# literal to a constant of the same value is not a fix). Handles static/inline either before or after constexpr/const.
+SHIFT_CONST_DEF = re.compile(
+    r"\b(?:(?:static|inline)\s+)*(?:constexpr|const)\s+(?:(?:static|inline)\s+)*[\w:]+\s+(\w+)\s*=\s*(?:2|4|6)\s*[;,]"
+)
+# CHK-SHIFT-AXISFRAC (102b; lead17 c4-s2a-fix G6): `q6` (a sample on the Q6 analysis axis) and `axis` are sample words;
+# `kAxisFractionBits` specifically names the Q6 analysis-axis fractional-bits shift even on an abbreviated variable `s`.
+# Generic named shifts (e.g. `kAxisShift`) are stripped before testing SHIFT_CTX so named and literal shifts follow the
+# same sample-word rule (B11 #1a).
 SHIFT_CTX = re.compile(r"luma|chroma|plane|sample|code|word|y10|intensity|p010|q6|axis", re.I)
+SELF_CTX_SHIFT_NAMES = frozenset({"kAxisFractionBits"})
 U8 = re.compile(r"uint8_t\s*\*|vector\s*<\s*(std::)?uint8_t")
 U8_CTX = re.compile(r"pixel|plane|luma|chroma", re.I)
 TAG = re.compile(r"PRECISION-OK\s+\S+:\s*\S")
@@ -70,33 +74,83 @@ def _named_shift(names):
 
 
 def _build_named_shift(names):
-    return re.compile(r">>\s*(?:[\w:]*::)?(?:" + "|".join(re.escape(n) for n in sorted(names)) + r")\b")
+    return re.compile(r">>\s*(?:[\w:]*::)?(" + "|".join(re.escape(n) for n in sorted(names)) + r")\b")
+
+
+def _has_shift_hit(line, names=None):
+    if SHIFT.search(line) and SHIFT_CTX.search(line):
+        return True
+    named = _named_shift(names)
+    if not named:
+        return False
+    matches = list(named.finditer(line))
+    if not matches:
+        return False
+    if any(m.group(1) in SELF_CTX_SHIFT_NAMES for m in matches):
+        return True
+    return bool(SHIFT_CTX.search(named.sub(" ", line)))
 
 
 def classify_line(line, names=None):
     ids = []
     if FMT.search(line):
         ids.append("fmt")
-    named = _named_shift(names)
-    if (SHIFT.search(line) or (named and named.search(line))) and SHIFT_CTX.search(line):
+    if _has_shift_hit(line, names):
         ids.append("shift")
     if U8.search(line) and U8_CTX.search(line):
         ids.append("u8")
     return ids
 
 
+def _is_waived(raw, *line_nos):
+    for no in line_nos:
+        if 1 <= no <= len(raw) and TAG.search(raw[no - 1]):
+            return True
+    return False
+
+
 def scan_text(rel, text, sites, names=None):
     raw = text.splitlines()
-    names = set(names or ()) | shift_constants(text)
+    stripped_text = L.strip_comments(text)
+    names = set(names or ()) | shift_constants(stripped_text)
+    named = _named_shift(names)
+    rhs_start_re = re.compile(
+        r"^(?:2|4|6|(?:[\w:]*::)?(?:" + "|".join(re.escape(n) for n in sorted(names)) + r"))\b"
+    ) if names else re.compile(r"^(?:2|4|6)\b")
     cls = sites.get(rel, {}).get("class", "U")
     out = []
-    for no, line in enumerate(L.strip_comments(text).splitlines(), 1):
+    prev_s = ""
+    prev_no = 0
+    for no, line in enumerate(stripped_text.splitlines(), 1):
+        s = line.strip()
         ids = classify_line(line, names)
+        multiline_shift = False
+        if s and not s.startswith("#") and "shift" not in ids and prev_s:
+            # B11 multi-line shift dodge closure: catch `luma\n  >> 4;` / `luma\n  >> kShift;`
+            # and `luma >>\n  4;` / `luma >>\n  kShift;` across an adjacent expression continuation.
+            prev_continues = not prev_s.endswith((";", "{", "}", ","))
+            starts_shift = s.startswith(">>") and not s.startswith(">>>") and bool(SHIFT.match(s) or (named and named.match(s)))
+            split_after_op = prev_s.endswith(">>") and not prev_s.endswith(">>>") and bool(rhs_start_re.match(s))
+            if prev_continues and (starts_shift or split_after_op):
+                if _has_shift_hit(prev_s + " " + s, names):
+                    ids.append("shift")
+                    multiline_shift = True
+        prev_hit_no = prev_no
+        if s and not s.startswith("#"):
+            prev_s = s
+            prev_no = no
+        elif not s:
+            prev_s = ""
+            prev_no = 0
+        else:
+            prev_s = ""
+            prev_no = 0
         if not ids:
             continue
-        if TAG.search(raw[no - 1] if no <= len(raw) else "") or (no > 1 and TAG.search(raw[no - 2])):
+        waive_lines = (no, no - 1, prev_hit_no, prev_hit_no - 1) if multiline_shift else (no, no - 1)
+        if _is_waived(raw, *waive_lines):
             continue
-        out.append({"file": rel, "line": no, "pattern": "+".join(ids), "class": cls, "text": line.strip()[:140]})
+        out.append({"file": rel, "line": no, "pattern": "+".join(ids), "class": cls, "text": s[:140]})
     return out
 
 
@@ -140,16 +194,23 @@ def selftest_failures():
     check("shift 8 is not an axis shift", classify_line("v = luma >> 8;") == [])
     check("a shift without a sample word", classify_line("int x = y >> 6;") == [])
     check("shift context words", all(classify_line("v = %s >> 4;" % w) == ["shift"] for w in ("chroma", "plane", "sample", "code", "word", "y10", "intensity", "p010")))
-    defs = shift_constants("constexpr int kAxisShift = 4;\nstatic const uint32_t kOther = 5;\nconstexpr int kSix = 6, kEight = 8;\n")
-    check("named shift constants are the 2/4/6 ones", defs == {"kAxisShift", "kSix"})
+    defs = shift_constants("constexpr int kAxisShift = 4;\nstatic const uint32_t kOther = 5;\nconstexpr int kSix = 6, kEight = 8;\n"
+                           "static constexpr int kStaticShift = 6;\ninline static constexpr int kInlineShift = 2;\n"
+                           "static const uint32_t kStaticConst = 4;\n")
+    check("named shift constants are the 2/4/6 ones", defs == {"kAxisShift", "kSix", "kStaticShift", "kInlineShift", "kStaticConst"})
     check("named shift is flagged like the literal", classify_line("v = luma >> kAxisShift;", {"kAxisShift"}) == ["shift"])
     check("namespace-qualified named shift", classify_line("v = luma >> Ns::kAxisShift;", {"kAxisShift"}) == ["shift"])
     check("a named constant not in the set is not flagged", classify_line("v = luma >> kOther;", {"kAxisShift"}) == [])
     check("named shift without a sample word", classify_line("v = a >> kAxisShift;", {"kAxisShift"}) == [])
     check("named shift needs the names", classify_line("v = luma >> kAxisShift;") == [])
     check("scan_text takes a constant defined in the same file",
-          [h["pattern"] for h in scan_text("a.h", "constexpr int kS = 6;\nauto v = luma >> kS;\n", {})] == ["shift"])
+          [h["pattern"] for h in scan_text("a.h", "static constexpr int kS = 6;\nauto v = luma >> kS;\n", {})] == ["shift"])
     check("scan_text takes a constant from other files", [h["pattern"] for h in scan_text("a.h", "auto v = luma >> kS;\n", {}, {"kS"})] == ["shift"])
+    check("scan_text catches multi-line split shift",
+          [h["pattern"] for h in scan_text("a.h", "auto v = luma\n    >> 4;\n", {})] == ["shift"]
+          and [h["pattern"] for h in scan_text("a.h", "auto v = luma >>\n    4;\n", {})] == ["shift"])
+    check("multi-line shift does not cross a semicolon boundary",
+          not scan_text("a.h", "int luma = 1;\nint x = y >> 6;\n", {}))
     check("a constant of another value is not a shift", not scan_text("a.h", "constexpr int kS = 7;\nauto v = luma >> kS;\n", {}))
     check("u8 pixel buffer", classify_line("std::vector<uint8_t> pixels;") == ["u8"] and classify_line("uint8_t* luma;") == ["u8"])
     check("u8 without a pixel word", classify_line("std::vector<uint8_t> bytes;") == [])

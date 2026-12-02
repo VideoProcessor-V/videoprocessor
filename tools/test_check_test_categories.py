@@ -239,5 +239,130 @@ class RequireOrSkipTraitEnforcement(unittest.TestCase):
         self.assertEqual(rc, 0, out)
 
 
+class GpuPatternsAndDeadZoneClosure(unittest.TestCase):
+    """B3 + B3-H1: GPU patterns read comment-free code in the method body AND all non-method class spans.
+
+    Comments and post-class namespace helpers do not mark a CPU method as GPU, while trailing private: helpers,
+    member fixtures, and TEST_*_INITIALIZE blocks inside TEST_CLASS { ... } still mark the class GPU (closing
+    the _method_end intra-class dead zone).
+    """
+
+    SRC = r"""
+TEST_CLASS(PlainTests)
+{
+public:
+	TEST_METHOD(CpuBeforeAComment)
+	{
+		int braces = 0; { ++braces; }   // a nested block, and a "}" in a string: "}"
+	}
+	// ---- GPU (WARP unless VP_TEST_GPU=hardware): the next test renders on a TestDeviceParams device ----
+	TEST_METHOD(CpuLastInTheClass)
+	{
+		Assert::IsTrue(true);
+	}
+private:
+	// pl_d3d11_create in a trailing private comment is still only a comment
+	static int PureHelper() { return 42; }
+};
+namespace
+{
+	void PostClassHelper() { TargetLutGpuFixture fixture; }
+}
+TEST_CLASS(OtherTests)
+{
+public:
+	TEST_METHOD(ReadsTheEnvironment)
+	{
+		const char* v = std::getenv("VP_TEST_GPU");
+	}
+	TEST_METHOD(MakesADevice)
+	{
+		pl_d3d11_create(log, &params);
+	}
+	/* VP_TEST_GPU in a block comment between bodies: not code */
+	TEST_METHOD(CpuWithABlockComment)
+	{
+		/* TestDeviceParams */ int x = 0;
+	}
+	TEST_METHOD(PureCpuSiblingInMixedClass)
+	{
+		Assert::IsTrue(true);
+	}
+};
+"""
+
+    def scan(self, src=None):
+        return {t["method"]: t["gpu"] for t in L.scan_text(self.SRC if src is None else src)}
+
+    def test_comments_and_post_class_helpers_do_not_make_cpu_methods_gpu(self):
+        got = self.scan()
+        self.assertFalse(got["CpuBeforeAComment"])
+        self.assertFalse(got["CpuLastInTheClass"])
+        self.assertFalse(got["CpuWithABlockComment"])
+
+    def test_negative_controls_method_body_code_and_literals_still_count_without_bleeding_to_siblings(self):
+        got = self.scan()
+        self.assertTrue(got["ReadsTheEnvironment"], "string literal naming VP_TEST_GPU is GPU use")
+        self.assertTrue(got["MakesADevice"], "device call in body is GPU use")
+        self.assertFalse(got["PureCpuSiblingInMixedClass"], "GPU code inside one TEST_METHOD must not leak to CPU siblings")
+
+    def test_trailing_private_gpu_helper_inside_class_is_caught_and_fails_uncategorized(self):
+        src = (
+            "TEST_CLASS(InnocentTests)\n{\npublic:\n"
+            "\tTEST_METHOD(RunsOnRealDevice)\n\t{\n\t\tRunHelper();\n\t}\n"
+            "private:\n"
+            "\tstatic void RunHelper() { pl_d3d11_create(log, &params); }\n"
+            "};\n"
+        )
+        self.assertTrue(self.scan(src)["RunsOnRealDevice"])
+        rc, out = run_checker_source(src)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("InnocentTests::RunsOnRealDevice uses the GPU and has no category", out)
+
+    def test_trailing_class_initialize_and_member_fixture_after_first_method_are_caught(self):
+        src_init = (
+            "TEST_CLASS(InitAfterMethodTests)\n{\npublic:\n"
+            "\tTEST_METHOD(UsesInit) { Assert::IsTrue(true); }\n"
+            "\tTEST_CLASS_INITIALIZE(Init) { D3D11CreateDevice(nullptr); }\n"
+            "};\n"
+        )
+        self.assertTrue(self.scan(src_init)["UsesInit"])
+        rc_init, out_init = run_checker_source(src_init)
+        self.assertEqual(rc_init, 1, out_init)
+
+        src_member = (
+            "TEST_CLASS(MemberAfterMethodTests)\n{\npublic:\n"
+            "\tTEST_METHOD(UsesMember) { Assert::IsTrue(true); }\n"
+            "private:\n"
+            "\tTargetLutGpuFixture m_fixture;\n"
+            "};\n"
+        )
+        self.assertTrue(self.scan(src_member)["UsesMember"])
+        rc_mem, out_mem = run_checker_source(src_member)
+        self.assertEqual(rc_mem, 1, out_mem)
+
+    def test_between_method_private_helper_marks_only_callers_including_transitive_helpers(self):
+        src = (
+            "TEST_CLASS(BetweenHelperTests)\n{\npublic:\n"
+            "\tTEST_METHOD(PureCpuDoesNotCallHelper) { Assert::IsTrue(true); }\n"
+            "private:\n"
+            "\tstatic void SharedDevice() { TestDeviceParams(); }\n"
+            "\tstatic void WrapperHelper() { SharedDevice(); }\n"
+            "public:\n"
+            "\tTEST_METHOD(DirectCaller) { SharedDevice(); }\n"
+            "\tTEST_METHOD(TransitiveCaller) { WrapperHelper(); }\n"
+            "};\n"
+        )
+        got = self.scan(src)
+        self.assertFalse(got["PureCpuDoesNotCallHelper"])
+        self.assertTrue(got["DirectCaller"])
+        self.assertTrue(got["TransitiveCaller"])
+        rc, out = run_checker_source(src)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DirectCaller uses the GPU", out)
+        self.assertIn("TransitiveCaller uses the GPU", out)
+        self.assertNotIn("PureCpuDoesNotCallHelper uses the GPU", out)
+
+
 if __name__ == "__main__":
     unittest.main()

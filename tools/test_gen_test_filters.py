@@ -574,5 +574,84 @@ class PlanTestShardsExactExclusionTests(unittest.TestCase):
             self.assertIn(plain_b, included)
 
 
+class ExplicitTestsListGeneratorTests(unittest.TestCase):
+    """B11 M5: --emit-tests-list produces an explicit /Tests: name list where GpuHardware/dedicated tests never leak."""
+
+    SYNTH_SRC = r"""
+TEST_CLASS(PureCpuClassTests)
+{
+public:
+	TEST_METHOD(CpuPlainMethod) { }
+	BEGIN_TEST_METHOD_ATTRIBUTE(AttrHardwareMethod)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(AttrHardwareMethod) { }
+	BEGIN_TEST_METHOD_ATTRIBUTE(AttrFootageMethod)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(AttrFootageMethod) { }
+	BEGIN_TEST_METHOD_ATTRIBUTE(AttrBenchMethod)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(AttrBenchMethod) { }
+};
+TEST_CLASS(WarpClassTests)
+{
+public:
+	TEST_METHOD(WarpGoodMethod) { }
+	BEGIN_TEST_METHOD_ATTRIBUTE(WarpShadowedHardware)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(WarpShadowedHardware) { }
+};
+TEST_CLASS(ManifestHardwareTests)
+{
+public:
+	TEST_METHOD(ManifestHardwareMethod) { }
+};
+"""
+
+    def test_gpu_hardware_and_dedicated_tests_never_appear_in_cpu_or_warp_explicit_lists(self):
+        manifest = {
+            "entries": [
+                {"kind": "class", "value": "WarpClassTests", "category": "GpuWarp"},
+                {"kind": "class", "value": "ManifestHardwareTests", "category": "GpuHardware"},
+            ]
+        }
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "ExplicitTests.cpp")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(self.SYNTH_SRC)
+            real = L.test_sources
+            L.test_sources = lambda _root: iter([p])
+            try:
+                cpu = G.explicit_tests_list(manifest, mode="cpu")
+                warp = G.explicit_tests_list(manifest, mode="gpuwarp")
+                gpu = G.explicit_tests_list(manifest, mode="gpu")
+                footage = G.explicit_tests_list(manifest, mode="gpu", cats=["Footage"])
+
+                self.assertEqual(cpu, ["CpuPlainMethod", "WarpGoodMethod"])
+                self.assertEqual(warp, ["WarpGoodMethod"])
+                # Negative controls: hardware and dedicated tests appear ONLY in their own lanes, never in cpu/warp.
+                for forbidden in ("AttrHardwareMethod", "WarpShadowedHardware", "ManifestHardwareMethod",
+                                  "AttrFootageMethod", "AttrBenchMethod"):
+                    self.assertNotIn(forbidden, cpu)
+                    self.assertNotIn(forbidden, warp)
+                self.assertEqual(gpu, ["AttrHardwareMethod", "ManifestHardwareMethod", "WarpShadowedHardware"])
+                self.assertEqual(footage, ["AttrFootageMethod"])
+            finally:
+                L.test_sources = real
+
+    def test_repository_cpu_and_gpu_explicit_lists_are_disjoint(self):
+        manifest = L.load_manifest()
+        cpu = set(G.explicit_tests_list(manifest, mode="cpu"))
+        gpu = set(G.explicit_tests_list(manifest, mode="gpu"))
+        self.assertGreater(len(cpu), 100)
+        self.assertGreater(len(gpu), 10)
+        self.assertEqual(cpu & gpu, set(), "CPU and default GPU explicit test lists must be disjoint")
+        self.assertNotIn("D8_Rate24_Part1", cpu)
+        self.assertNotIn("GpuCostLine", cpu)
+
+
 if __name__ == "__main__":
     unittest.main()

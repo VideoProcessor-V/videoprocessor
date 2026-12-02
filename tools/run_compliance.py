@@ -151,7 +151,7 @@ DOC124_PRINCIPLE_MAP = [
 ]
 
 # The PY lane (opt-in, see the module docstring): the whole lane is one entry with a 3600 s limit (the checkers have 600 s).
-PY_LANE = ("py_suites", "run_py_suites.py", [], False)
+PY_LANE = ("py_suites", "run_py_suites.py", ["--no-skips"], False)
 
 
 def run_one(root, tools_dir, name, script, args, since_ok, since, timeout=None):

@@ -463,9 +463,8 @@ class GeneratorTests(Fixture):
         self.assertEqual(a, C.render_master(self.root))
 
 
-@unittest.skipUnless(os.environ.get("VP_MS_REAL") == "1", "set VP_MS_REAL=1 to run the repository's own gate")
 class RealRepoTests(unittest.TestCase):
-    """The committed tree must satisfy its own gate."""
+    """The committed tree must satisfy its own gate unconditionally (zero skips, B11 / P8B-01)."""
 
     def test_repo_is_strict_clean_and_master_current(self):
         rc, out = _run(chk, ["--root", ROOT, "--strict"])

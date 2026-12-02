@@ -108,6 +108,44 @@ class ClassifyTests(unittest.TestCase):
     def test_comments_ignored(self):
         self.assertEqual(N2.scan_text("a.h", "// DXGI_FORMAT_R8_UNORM\n", {}), [])
 
+    def test_static_and_inline_constexpr_shift_constants_are_detected(self):
+        src = (
+            "static constexpr int kShiftSix = 6;\n"
+            "static const uint32_t kShiftFour = 4;\n"
+            "inline static constexpr int kShiftTwo = 2;\n"
+            "static constexpr int kNotShift = 5;\n"
+            "auto a = luma >> kShiftSix;\n"
+            "auto b = chroma >> kShiftFour;\n"
+            "auto c = sample >> kShiftTwo;\n"
+            "auto d = luma >> kNotShift;\n"
+            "auto e = flags >> kShiftSix;\n"
+        )
+        hits = N2.scan_text("a.h", src, {})
+        self.assertEqual([(h["line"], h["pattern"]) for h in hits], [(5, "shift"), (6, "shift"), (7, "shift")])
+
+    def test_named_shift_does_not_self_trigger_on_axis_substring(self):
+        # B11 #1a: generic named shift constants (like kAxisShift) must obey the same sample-word rule as literals.
+        self.assertEqual(N2.classify_line("v = a >> kAxisShift;", {"kAxisShift"}), [])
+        # Negative control: with an actual sample word on the line, kAxisShift IS still flagged.
+        self.assertEqual(N2.classify_line("v = luma >> kAxisShift;", {"kAxisShift"}), ["shift"])
+
+    def test_multiline_shift_dodge_caught_with_negative_controls(self):
+        # B11: splitting `luma >> 4` or `luma >> kShift` across physical lines cannot evade the checker.
+        self.assertEqual([h["pattern"] for h in N2.scan_text("a.h", "auto v = luma\n    >> 4;\n", {})], ["shift"])
+        self.assertEqual([h["pattern"] for h in N2.scan_text("a.h", "auto v = luma >>\n    4;\n", {})], ["shift"])
+        self.assertEqual(
+            [h["pattern"] for h in N2.scan_text("a.h", "static constexpr int kS = 6;\nauto v = chroma\n    >> kS;\n", {})],
+            ["shift"],
+        )
+        self.assertEqual(
+            [h["pattern"] for h in N2.scan_text("a.h", "static constexpr int kS = 6;\nauto v = chroma >>\n    kS;\n", {})],
+            ["shift"],
+        )
+        # Negative controls: separate statements across ';' do NOT cross-contaminate, and PRECISION-OK still waives.
+        self.assertEqual(N2.scan_text("a.h", "int luma = 10;\nint x = y >> 6;\n", {}), [])
+        self.assertEqual(N2.scan_text("a.h", "auto v = flags\n    >> 4;\n", {}), [])
+        self.assertEqual(N2.scan_text("a.h", "// PRECISION-OK 119#7: bin\nauto v = luma\n    >> 4;\n", {}), [])
+
 
 class RatchetTests(unittest.TestCase):
     def test_class_ratchet_and_new_file(self):

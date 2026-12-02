@@ -6,8 +6,13 @@ the unmutated checker reports none. Before these selftests, gutting the same cod
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import re
+import shutil
+import stat
+import subprocess
+import tempfile
 import unittest
 
 _dir = os.path.dirname(os.path.abspath(__file__))
@@ -82,7 +87,7 @@ class RunComplianceMutations(unittest.TestCase):
     def test_a_duplicated_tool_name_fails_the_selftest(self):
         m = load("run_compliance.py")
         m.TOOLS = m.TOOLS + [m.TOOLS[0]]
-        self.assertIn("TOOLS names are unique", m.selftest_failures())
+        self.assertIn("TOOLS + FULL_SCAN_TOOLS names are unique", m.selftest_failures())
 
 
 class TestTamperMutations(unittest.TestCase):
@@ -118,6 +123,156 @@ class TestTamperMutations(unittest.TestCase):
         m = load("check_test_tamper.py")
         m.NEGATIVE_RX = NEVER
         self.assertTrue(fails(m))
+
+
+class B1WaiverRegisterMutations(unittest.TestCase):
+    """P8B-02 / B11: end-to-end tamper mutation proofs covering B1 waiver-register, grant, remerge, and category downgrade."""
+
+    @staticmethod
+    def _rmtree(d):
+        def fix(func, path, _):
+            os.chmod(path, stat.S_IWRITE)
+            func(path)
+        if "onexc" in shutil.rmtree.__code__.co_varnames:
+            shutil.rmtree(d, onexc=fix)
+        else:
+            shutil.rmtree(d, onerror=fix)
+
+    def _build_fixture(self):
+        m = load("check_test_tamper.py")
+        repo = tempfile.mkdtemp(prefix="vp_b1mut_repo_")
+        gate = tempfile.mkdtemp(prefix="vp_b1mut_gate_")
+        self.addCleanup(self._rmtree, repo)
+        self.addCleanup(self._rmtree, gate)
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+
+        def git(*args):
+            p = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, encoding="utf-8", env=env)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return p.stdout.strip()
+
+        def write(rel, text):
+            full = os.path.join(repo, *rel.split("/"))
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+
+        def commit(msg, allow_empty=False):
+            git("add", "-A")
+            args = ["commit", "-q", "-m", msg]
+            if allow_empty:
+                args.append("--allow-empty")
+            git(*args)
+            return git("rev-parse", "HEAD")
+
+        def granted_entry(wid, grantor="coordinator"):
+            return {
+                "id": wid, "grantor": grantor, "date": "2026-11-29", "reason": "test",
+                "finding": "test", "grant_record": f"waiver-grants/{wid}.md", "status": "granted",
+            }
+
+        def write_grant(wid, commits_line, grantor="coordinator", extra=""):
+            gdir = os.path.join(gate, "waiver-grants")
+            os.makedirs(gdir, exist_ok=True)
+            with open(os.path.join(gdir, wid + ".md"), "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(f"GRANT {wid}\nGrantor: {grantor}\nBasis: test\nCommits: {commits_line}\n{extra}")
+
+        def write_register(entries):
+            write("docs/audit/waiver-register.json",
+                  json.dumps({"legacy_range": {"base": base, "tip": tip}, "entries": entries}, indent=1) + "\n")
+
+        git("init", "-q")
+        write("tools/check_demo.py", "ok = 1\n")
+        write("tools/test-categories.json", json.dumps({"entries": [{"kind": "method", "value": "A::T", "category": "Cpu"}]}) + "\n")
+        commit("root")
+        write("tools/check_demo.py", "ok = 2\n")
+        base = commit("base\n\nWAIVER-PRE: pre-register")
+        tip = commit("tip", allow_empty=True)
+        m.LEGACY_BASE, m.LEGACY_TIP = base, tip
+
+        entries = [granted_entry("WAIVER-REG-LAND")]
+        write_register(entries)
+        land = commit("land register\n\nWAIVER-REG-LAND: land test register")
+        write_grant("WAIVER-REG-LAND", land)
+
+        def run_strict():
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = m.main(["--root", repo, "--gate-root", gate, "--range", land + "..HEAD", "--strict"])
+            return rc, buf.getvalue()
+
+        return m, repo, gate, write, commit, granted_entry, write_grant, write_register, entries, land, run_strict
+
+    def test_clean_granted_waiver_passes_as_positive_control(self):
+        _, _, _, write, commit, granted_entry, write_grant, write_register, entries, _, run_strict = self._build_fixture()
+        write("tools/check_demo.py", "ok = 3\n")
+        sha = commit("legit checker edit\n\nWAIVER-CLEAN-1: approved edit")
+        entries.append(granted_entry("WAIVER-CLEAN-1"))
+        write_register(entries)
+        reg_sha = commit("register clean waiver\n\nWAIVER-CLEAN-1: register")
+        write_grant("WAIVER-CLEAN-1", f"{sha}, {reg_sha}")
+        rc, out = run_strict()
+        self.assertEqual(rc, 0, out)
+
+    def test_mutation_1_forged_self_issued_waiver_absent_from_register_fails(self):
+        _, _, _, write, commit, _, _, _, _, _, run_strict = self._build_fixture()
+        write("tools/check_demo.py", "ok = 99\n")
+        commit("forged edit\n\nWAIVER-SELF-ISSUED: invented by coder")
+        rc, out = run_strict()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("unregistered", out)
+
+    def test_mutation_2_grant_with_mismatched_commit_sha_fails(self):
+        _, _, _, write, commit, granted_entry, write_grant, write_register, entries, _, run_strict = self._build_fixture()
+        write("tools/check_demo.py", "ok = 4\n")
+        commit("checker edit\n\nWAIVER-BAD-SHA: approved")
+        entries.append(granted_entry("WAIVER-BAD-SHA"))
+        write_register(entries)
+        reg_sha = commit("register bad sha\n\nWAIVER-BAD-SHA: register")
+        write_grant("WAIVER-BAD-SHA", f"deadbeef0000, {reg_sha}")
+        rc, out = run_strict()
+        self.assertEqual(rc, 1, out)
+
+    def test_mutation_3_untrusted_grantor_and_missing_grant_file_fail(self):
+        _, _, _, write, commit, granted_entry, write_grant, write_register, entries, _, run_strict = self._build_fixture()
+        write("tools/check_demo.py", "ok = 5\n")
+        sha = commit("checker edit\n\nWAIVER-UNTRUSTED: approved")
+        entries.append(granted_entry("WAIVER-UNTRUSTED"))
+        write_register(entries)
+        reg_sha = commit("register untrusted\n\nWAIVER-UNTRUSTED: register")
+        # Missing grant file -> fails closed.
+        rc_missing, out_missing = run_strict()
+        self.assertEqual(rc_missing, 1, out_missing)
+        # Untrusted grantor (coder instead of coordinator/owner) -> fails closed.
+        write_grant("WAIVER-UNTRUSTED", f"{sha}, {reg_sha}", grantor="coder")
+        rc_bad, out_bad = run_strict()
+        self.assertEqual(rc_bad, 1, out_bad)
+
+    def test_mutation_4_revoked_grant_or_wrong_scope_late_waives_fails(self):
+        _, _, _, write, commit, granted_entry, write_grant, write_register, entries, _, run_strict = self._build_fixture()
+        write("tools/check_demo.py", "ok = 6\n")
+        unwaived = commit("unwaived edit")
+        entries.append(granted_entry("WAIVER-LATE-1"))
+        write_register(entries)
+        late_sha = commit(f"late waive\n\nWAIVER-LATE-1: late\nWaives: {unwaived}")
+        # Grant lists only late_sha (omits unwaived target SHA -> wrong scope remerge).
+        write_grant("WAIVER-LATE-1", late_sha)
+        rc_scope, out_scope = run_strict()
+        self.assertEqual(rc_scope, 1, out_scope)
+        # Grant covers both SHAs but carries a REVOKED line -> fails closed.
+        write_grant("WAIVER-LATE-1", f"{unwaived}, {late_sha}", extra="REVOKED: superseded\n")
+        rc_rev, out_rev = run_strict()
+        self.assertEqual(rc_rev, 1, out_rev)
+
+    def test_mutation_5_silent_test_categories_cpu_to_gpuhardware_downgrade_fails(self):
+        _, _, _, write, commit, _, _, _, _, _, run_strict = self._build_fixture()
+        write("tools/test-categories.json",
+              json.dumps({"entries": [{"kind": "method", "value": "A::T", "category": "GpuHardware"}]}) + "\n")
+        commit("silent category downgrade without waiver")
+        rc, out = run_strict()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("tools/test-categories.json", out)
 
 
 class LauncherMutations(unittest.TestCase):

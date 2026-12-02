@@ -19,6 +19,10 @@ Usage: python tools/gen_test_filters.py [--cpu] [--gpu [--categories A,B]] [--gp
              --gpu --categories CATEGORY for the filter; the categories are in no other lane (TQ-X2)
   --gpuwarp  print the selection of the GpuWarp tests (WARP-capable GPU tests), for a run with
              VP_TEST_GPU=hardware: the owner rule is that these run on WARP (CPU run) and on the real GPU
+  --emit-tests-list  enumerate every test from source and print explicit method names (comma-separated for
+             vstest /Tests:, or one per line with --per-line) for the selected lane (--cpu, --gpu, --gpuwarp),
+             strictly dropping all excluded categories (GpuHardware/GpuOnScreen/dedicated jobs) by both attribute
+             and manifest (B11 M5)
   --compare  compare the CPU filter's clauses with a canonical filter (set comparison)
 """
 import argparse
@@ -126,6 +130,44 @@ def gpuwarp_filter(manifest):
     return '|'.join(parts)
 
 
+def explicit_tests_list(manifest, mode='cpu', cats=None):
+    """Explicit sorted unique test method names for vstest /Tests: (B11 M5).
+
+    Enumerates every TEST_METHOD from source and applies both in-code Category attributes and the most specific
+    manifest entry (best_entry), guaranteeing that excluded categories (GpuHardware, GpuOnScreen, MeterHardware,
+    ProjectorHardware, Slow, LoopRig, Footage, Corpus, Bench, ParkedNets, UpstreamStale) never appear in a
+    CPU or GpuWarp explicit list.
+    """
+    entries = manifest['entries']
+    target_cats = set(lib.GPU_DEFAULT_EXCLUDED if cats is None else cats)
+    selected = []
+    seen = set()
+    for path in lib.test_sources(lib.repo_root()):
+        for t in lib.scan_file(path):
+            cls, method = t['cls'], t['method']
+            attr_cats = t.get('categories') or ([t['category']] if t['category'] else [])
+            best = lib.best_entry(entries, cls, method)
+            effective = set(attr_cats)
+            if best:
+                effective.add(best['category'])
+            excluded_from_cpu = any(c in lib.EXCLUDED_FROM_CPU for c in effective)
+            if mode == 'cpu':
+                keep = not excluded_from_cpu
+            elif mode == 'gpuwarp':
+                keep = ('GpuWarp' in effective) and not excluded_from_cpu
+            elif mode == 'gpu':
+                if cats is None:
+                    keep = any(c in target_cats for c in effective) and not any(c in lib.DEDICATED_JOB_ONLY for c in effective)
+                else:
+                    keep = any(c in target_cats for c in effective)
+            else:
+                raise ValueError(f'unknown mode {mode!r}')
+            if keep and method not in seen:
+                seen.add(method)
+                selected.append(method)
+    return sorted(selected)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--cpu', action='store_true')
@@ -135,6 +177,8 @@ def main():
     ap.add_argument('--compare')
     ap.add_argument('--job-env')
     ap.add_argument('--names-only', action='store_true')
+    ap.add_argument('--emit-tests-list', action='store_true')
+    ap.add_argument('--per-line', action='store_true')
     a = ap.parse_args()
     if a.categories and not a.gpu:
         ap.error('--categories needs --gpu')
@@ -144,6 +188,20 @@ def main():
         print(';'.join(f'{k}={v}' for k, v in lib.JOB_ENV[a.job_env].items()))
         return 0
     manifest = lib.load_manifest()
+    if a.emit_tests_list:
+        cats = None
+        if a.gpu and a.categories:
+            cats = [c for c in a.categories.split(',') if c]
+            bad = [c for c in cats if c not in lib.EXCLUDED_FROM_CPU]
+            if bad:
+                ap.error(f'--categories takes excluded categories {lib.EXCLUDED_FROM_CPU}, not {bad}')
+        mode = 'gpuwarp' if a.gpuwarp else ('gpu' if a.gpu else 'cpu')
+        names = explicit_tests_list(manifest, mode=mode, cats=cats)
+        if not names:
+            print('gen_test_filters: error: --emit-tests-list matched no tests', file=sys.stderr)
+            return 2
+        print('\n'.join(names) if a.per_line else ','.join(names))
+        return 0
     if a.compare:
         have = set(cpu_filter(manifest).split('&'))
         want = set(a.compare.split('&'))
