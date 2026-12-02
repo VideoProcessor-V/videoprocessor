@@ -1378,6 +1378,7 @@ public:
 
 			// Run all modular ablation arms on the exact same decoded frames & motion fields!
 			double p0MeanHfRatio = 1.0;
+			double p0OwnGrainBeta = 1.0;
 			for (const AblationArmSpec& arm : arms)
 			{
 				Config cfg = arm.cfg;
@@ -1389,7 +1390,8 @@ public:
 				std::vector<TdV2Plane> outYFrames(static_cast<size_t>(nFrames));
 				double sumGlobalDeltaDb = 0.0, sumW3DeltaDb = 0.0, sumWorst5Db = 0.0, sumWorsened = 0.0;
 				double sumW1Db = 0.0, sumW1Step = 0.0, sumW2Db = 0.0, sumPanRet = 0.0, sumHfRatio = 0.0, sumW4ChromaDb = 0.0;
-				size_t cntGlobal = 0, cntW3 = 0, cntW1 = 0, cntW2 = 0, cntPan = 0, cntHf = 0, cntW4 = 0;
+				double sumOwnGrainBeta = 0.0;
+				size_t cntGlobal = 0, cntW3 = 0, cntW1 = 0, cntW2 = 0, cntPan = 0, cntHf = 0, cntW4 = 0, cntGrainBeta = 0;
 				bool allOutputsFinite = true;
 
 				for (int t = 0; t < nFrames; ++t)
@@ -1587,6 +1589,19 @@ public:
 						}
 					}
 					if (recHfE > 1e-9) { sumHfRatio += std::sqrt(outHfE / recHfE); ++cntHf; }
+					// Own-grain OLS retention slope on interior frames (isolates film grain from stationary scene edges):
+					if (t > 0 && t + 1 < nFrames)
+					{
+						double dotOgOut = 0.0, dotOgOg = 0.0;
+						for (size_t i = 0; i < outY.v.size(); ++i)
+						{
+							const double og = recFrames[t].y.v[i] - recCleanY[t].v[i];
+							const double oRes = outY.v[i] - recCleanY[t].v[i];
+							dotOgOut += oRes * og;
+							dotOgOg += og * og;
+						}
+						if (dotOgOg > 1e-6) { sumOwnGrainBeta += (dotOgOut / dotOgOg); ++cntGrainBeta; }
+					}
 
 					// W4 colored chroma edges PSNR delta (Cb+Cr combined MSE on W4 chroma-edge pixels).
 					if (isValley)
@@ -1629,11 +1644,13 @@ public:
 				const double meanW3 = cntW3 ? (sumW3DeltaDb / cntW3) : 0.0;
 				const double meanWorst5 = cntGlobal ? (sumWorst5Db / cntGlobal) : 0.0;
 				const double meanHfRatio = cntHf ? (sumHfRatio / cntHf) : 1.0;
+				const double meanOwnGrainBeta = cntGrainBeta ? (sumOwnGrainBeta / cntGrainBeta) : 1.0;
 
 				// #1: Real blind-verification assertions on the shipping Preset::RealTime (P0) arm + naive negative control!
 				if (arm.isShippingP0)
 				{
 					p0MeanHfRatio = meanHfRatio;
+					p0OwnGrainBeta = meanOwnGrainBeta;
 					Assert::IsTrue(allOutputsFinite, L"Shipping P0 real-clip outputs must be 100% finite");
 					Assert::IsTrue(std::isfinite(p5Ratio) && p5Ratio <= 1.05,
 						L"Shipping P0 real-clip P5 0.5-4Hz flicker ratio must not amplify (> 1.05)");
@@ -1643,6 +1660,8 @@ public:
 					{
 						Assert::IsTrue(meanHfRatio >= 0.96,
 							L"Shipping P0 must preserve high-frequency grain ratio >= 0.96 on grainy footage");
+						Assert::IsTrue(cntGrainBeta > 0u && meanOwnGrainBeta >= 0.95,
+							L"Shipping P0 must preserve own-grain OLS retention beta >= 0.95 on grainy footage");
 					}
 					else if (cntW3 > 0u)
 					{
@@ -1652,8 +1671,8 @@ public:
 				}
 				if (arm.isNaive3FrameAvg && cs.isGrainy)
 				{
-					Assert::IsTrue(meanHfRatio < p0MeanHfRatio - 0.05 && meanHfRatio < 0.92,
-						L"Negative control: naive 3-frame average must materially wipe HF grain vs shipping P0 (< p0 - 0.05 and < 0.92)");
+					Assert::IsTrue(cntGrainBeta > 0u && meanOwnGrainBeta < p0OwnGrainBeta - 0.20 && meanOwnGrainBeta < 0.75,
+						L"Negative control: naive 3-frame average must materially wipe own film grain vs shipping P0 (beta < p0 - 0.20 and < 0.75)");
 				}
 
 				char line[512];

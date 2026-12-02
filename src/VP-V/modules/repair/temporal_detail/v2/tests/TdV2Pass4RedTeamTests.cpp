@@ -591,9 +591,26 @@ namespace TdV2Pass4RedNs
 		Assert::IsTrue(gEng.eng.ProcessFrameGpu(gpu, dispatch, gi, go, &ag.arena, &gpuSi));
 
 		const TdV2Plane gpuOutY = DownloadR32Tex(gpu, tOutY.tex);
-		const double maxDiffPar = MaxAbsPlaneDiff(cpuRes.outputY, gpuOutY);
+		double maxDiffPar = 0.0;
+		int maxDiffX = -1, maxDiffY = -1;
+		for (int y = 0; y < h; ++y)
+		{
+			for (int x = 0; x < w; ++x)
+			{
+				const double d = std::fabs(cpuRes.outputY.at(x, y) - gpuOutY.at(x, y));
+				if (d > maxDiffPar) { maxDiffPar = d; maxDiffX = x; maxDiffY = y; }
+			}
+		}
+		const size_t mdCell = (maxDiffX >= 0 && maxDiffY >= 0)
+			? (static_cast<size_t>(maxDiffY / cellPx) * static_cast<size_t>(cw) + static_cast<size_t>(maxDiffX / cellPx))
+			: 0u;
 		Assert::IsTrue(maxDiffPar <= 1e-3,
-			WMsg("Pass 4 CPU vs GPU Luma parity maxAbsDiff=%.6f codes exceeded 1e-3", maxDiffPar).c_str());
+			WMsg("Pass 4 CPU vs GPU Luma parity maxAbsDiff=%.6f codes exceeded 1e-3 at (%d,%d) cell=%zu cpu=%.6f gpu=%.6f cpuW=%.4f gpuW=%.4f",
+				maxDiffPar, maxDiffX, maxDiffY, mdCell,
+				(maxDiffX >= 0) ? cpuRes.outputY.at(maxDiffX, maxDiffY) : 0.0,
+				(maxDiffX >= 0) ? gpuOutY.at(maxDiffX, maxDiffY) : 0.0,
+				(mdCell < cpuRes.tdMaps.size()) ? static_cast<double>(cpuRes.tdMaps[mdCell].f[TdMapsView::kTrailConfidence0]) : -1.0,
+				(mdCell < go.tdMaps.size()) ? static_cast<double>(go.tdMaps[mdCell].f[TdMapsView::kTrailConfidence0]) : -1.0).c_str());
 		Assert::AreEqual(cpuRes.fastObjectMaskedCells, go.fastObjectMaskedCells, L"fastObjectMaskedCells CPU vs GPU mismatch");
 		Assert::AreEqual(static_cast<size_t>(1), go.fastObjectMaskedCells, L"Expected 1 fastObjectMasked cell");
 		Assert::IsTrue(gpuSi.IsActive(StandInKind::FastObjectMaskActive), L"GPU must engage FastObjectMaskActive");
@@ -1601,20 +1618,32 @@ public:
 
 		// Same-input negative control: naive temporal average of raw grainy frames wipes film grain by ~1/sqrt(3)!
 		TdV2Plane naiveGrainWipe(w, h, 0.0);
+		TdV2Plane naiveClean(w, h, 0.0);
+		TdV2Plane foreignGrainAvg(w, h, 0.0);
 		for (size_t i = 0; i < naiveGrainWipe.v.size(); ++i)
+		{
 			naiveGrainWipe.v[i] = (recGrainy.v[i] + prevRaw.v[i] + nextRaw.v[i]) / 3.0;
+			naiveClean.v[i] = (cleanValley.v[i] + prevPeak.v[i] + nextPeak.v[i]) / 3.0;
+			foreignGrainAvg.v[i] = 0.5 * (prevGrain.v[i] + nextGrain.v[i]);
+		}
 
-		// #5: Measure own-grain vs foreign-grain transfer directly via authoritative EvaluateGrainTransfer
-		// (isolating film grain retention cleanly from lawful coding-damage repair on cleanValley - master!).
+		// #5: Measure own-grain vs foreign-grain transfer on the fine (H) band via authoritative EvaluateGrainTransfer
+		// against each path's grain-free baseline (cleanValley.H for TD v2 where Layer 2/3 sets W_H ~ 0,
+		// and naiveClean.H for the naive 3-frame average), isolating fine film-grain retention cleanly from
+		// coding-damage residual (cleanValley - master) and L/M-band lawful repair.
 		// Theoretical naive 3-frame average has betaOwn = 1/3 = 0.333 (< 0.45) and betaForeign = 2/3 = 0.667 (> 0.55),
-		// whereas TD v2 preserves own film grain betaOwn >= 0.98 with |betaForeign| <= 0.05!
-		std::vector<double> foreignGrainAvg(ownGrain.v.size(), 0.0);
-		for (size_t i = 0; i < foreignGrainAvg.size(); ++i)
-			foreignGrainAvg[i] = 0.5 * (prevGrain.v[i] + nextGrain.v[i]);
+		// whereas TD v2 preserves own fine film grain betaOwn >= 0.98 with |betaForeign| <= 0.05!
+		const ActiveRect fullActive = { 0, 0, w, h };
+		const ThreeBandPlanes cleanValleyB = DecomposeActiveBands(cleanValley, fullActive);
+		const ThreeBandPlanes naiveCleanB = DecomposeActiveBands(naiveClean, fullActive);
+		const ThreeBandPlanes ownGrainB = DecomposeActiveBands(ownGrain, fullActive);
+		const ThreeBandPlanes foreignGrainB = DecomposeActiveBands(foreignGrainAvg, fullActive);
+		const ThreeBandPlanes resGrainB = DecomposeActiveBands(resGrain.outputY, fullActive);
+		const ThreeBandPlanes naiveGrainB = DecomposeActiveBands(naiveGrainWipe, fullActive);
 		const GrainTransferReport repPass4 = EvaluateGrainTransfer(
-			master.v.data(), ownGrain.v.data(), foreignGrainAvg.data(), resGrain.outputY.v.data(), ownGrain.v.size());
+			cleanValleyB.H.v.data(), ownGrainB.H.v.data(), foreignGrainB.H.v.data(), resGrainB.H.v.data(), ownGrain.v.size());
 		const GrainTransferReport repNaive = EvaluateGrainTransfer(
-			master.v.data(), ownGrain.v.data(), foreignGrainAvg.data(), naiveGrainWipe.v.data(), ownGrain.v.size());
+			naiveCleanB.H.v.data(), ownGrainB.H.v.data(), foreignGrainB.H.v.data(), naiveGrainB.H.v.data(), ownGrain.v.size());
 		Assert::IsTrue(repPass4.valid && repNaive.valid, L"EvaluateGrainTransfer must succeed on finite grain planes");
 		Assert::IsTrue(repNaive.betaOwn < 0.45 && repNaive.betaForeign > 0.55,
 			WMsg("Negative control sanity failed: naive 3-frame average must wipe own grain (~0.33) & pull foreign (~0.67), got betaOwn=%.3f betaForeign=%.3f",
@@ -1626,7 +1655,7 @@ public:
 
 	// =========================================================================
 	// 5. Per-Pixel 3x3 P7/P9 Camera Homography Warp on Camera Cells:
-	//    1.5% Zoom + 1 deg Rotation Cuts Corner Error vs Flat Translation
+	//    2% Zoom + 1.5 deg Rotation Cuts Corner Error vs Flat Translation
 	//    Negative Control, Preserves Object MV, and Fails Closed on Singular/NaN
 	// =========================================================================
 	TEST_METHOD(Pass4_CameraHomography3x3_ZoomAndRotation_CutsCornerErrorVsTranslation)
@@ -1636,7 +1665,7 @@ public:
 		const int cw = w / cellPx, ch = h / cellPx;
 
 		double hMat[9] = {};
-		BuildZoomRotateHomography(0.5 * w, 0.5 * h, 1.015, 1.0 * kPi / 180.0, hMat);
+		BuildZoomRotateHomography(0.5 * w, 0.5 * h, 1.02, 1.5 * kPi / 180.0, hMat);
 		const Homography3x3 camH = Homography3x3::FromRowMajor9(hMat, true);
 
 		// Reference peak is the crisp canonical scene; current master is warped from refPeak via exact camH on
