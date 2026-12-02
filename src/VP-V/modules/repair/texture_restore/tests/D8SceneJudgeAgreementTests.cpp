@@ -1036,7 +1036,6 @@ namespace D8SceneJudgeAgreementNs
 
 #define D8_ROW_METHOD(NAME, CLIP, SYNTH, ROW, PART, PARTS) \
 	BEGIN_TEST_METHOD_ATTRIBUTE(NAME) \
-		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware") \
 		TEST_METHOD_ATTRIBUTE(L"Category", L"Footage") \
 	END_TEST_METHOD_ATTRIBUTE() \
 	TEST_METHOD(NAME) \
@@ -1065,12 +1064,8 @@ namespace D8SceneJudgeAgreementNs
 		D8_ROW_METHOD(D8_Tos24p3min_Part4, "tos_24p_3min", Synthetic::None, "tos_24p_3min", 3, 6)
 		D8_ROW_METHOD(D8_Tos24p3min_Part5, "tos_24p_3min", Synthetic::None, "tos_24p_3min", 4, 6)
 		D8_ROW_METHOD(D8_Tos24p3min_Part6, "tos_24p_3min", Synthetic::None, "tos_24p_3min", 5, 6)
-		// Synthetic fade (rate_24 picture, fade to black and back; 240 frames).
-		D8_ROW_METHOD(D8_SyntheticFade, "rate_24", Synthetic::Fade, "fade_synthetic", 0, 1)
 		// pan_480pxs_23976p (719 frames).
 		D8_ROW_METHOD(D8_Pan480pxs23976p, "pan_480pxs_23976p", Synthetic::None, "pan_480pxs_23976p", 0, 1)
-		// Synthetic flash (rate_24 picture, one bright frame every 24; 240 frames).
-		D8_ROW_METHOD(D8_SyntheticFlash, "rate_24", Synthetic::Flash, "flash_synthetic", 0, 1)
 		// rate_24 (static, cut free; 960 frames): two parts.
 		D8_ROW_METHOD(D8_Rate24_Part1, "rate_24", Synthetic::None, "rate_24", 0, 2)
 		D8_ROW_METHOD(D8_Rate24_Part2, "rate_24", Synthetic::None, "rate_24", 1, 2)

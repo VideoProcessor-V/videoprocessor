@@ -6,9 +6,9 @@
 #include "CppUnitTest.h"
 
 #include "SettingsTestSupport.h"
+#include <VP-V/tests/support/UniqueTempPath.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -37,6 +37,41 @@ namespace Tests
 			ScopedRendererDll(const ScopedRendererDll&) = delete;
 			ScopedRendererDll& operator=(const ScopedRendererDll&) = delete;
 		};
+
+		using SettingsExport = int(__cdecl*)(const char*, char*, int);
+
+		// ConfigFile caches a load by file index, size and file times, so a same-size rewrite of one path inside a
+		// file-time tick can return the previous parse: write a PID+sequence-unique %TEMP% path via ScopedTempFile.
+		std::string CallSettingsExport(SettingsExport function, const char* tempPrefix, const std::string& text)
+		{
+			const VpvTestSupport::ScopedTempFile tempCfg(VpvTestSupport::UniqueTempPath(tempPrefix, ".cfg"));
+			{
+				std::ofstream config(tempCfg.path, std::ios::trunc | std::ios::binary);
+				Assert::IsTrue(config.is_open(), L"temp config opened");
+				config << text;
+			}
+			std::vector<char> buffer(1 << 20);
+			const int length = function(tempCfg.path.c_str(), buffer.data(), static_cast<int>(buffer.size()));
+			Assert::IsTrue(length > 0, L"the export ran");
+			return std::string(buffer.data());
+		}
+
+		// Bill's merge (1940d790) put the file's content identity and its path first in the fingerprint
+		// (<contentIdentity>|<configPath>|<fields>). Because each call uses a distinct temp path, comparing
+		// unstripped strings would pass tautologically even when a key never reaches the fingerprint:
+		// always strip identity|path| before comparing settings (06-NEW-02).
+		std::pair<std::string, std::string> SplitFingerprint(const std::string& full)
+		{
+			const size_t identityEnd = full.find('|');
+			const size_t pathEnd = identityEnd == std::string::npos ? std::string::npos : full.find('|', identityEnd + 1);
+			Assert::IsTrue(pathEnd != std::string::npos, L"fingerprint starts with identity|path|");
+			return std::make_pair(full.substr(0, identityEnd), full.substr(pathEnd + 1));
+		}
+
+		std::string SettingsPart(const std::string& full)
+		{
+			return SplitFingerprint(full).second;
+		}
 	}
 
 	TEST_CLASS(RendererHarnessSettingsCpuTests)
@@ -51,31 +86,11 @@ namespace Tests
 			const std::string folder = SettingsTestSupport::Here();
 			const ScopedRendererDll dll(folder + "vprenderer\\VideoProcessorVPRenderer.dll");
 			Assert::IsNotNull(dll.handle, L"the renderer DLL");
-			using Fingerprint = int(__cdecl*)(const char*, char*, int);
-			const auto fingerprintOf = reinterpret_cast<Fingerprint>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
+			const auto fingerprintOf = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
 			Assert::IsNotNull(reinterpret_cast<void*>(fingerprintOf), L"the test export");
-			static std::atomic<int> freshConfig{ 0 };
-			// ConfigFile caches a load by file index, size and file times, so a same-size rewrite of one path inside a
-			// file-time tick can return the previous parse: write a fresh path per call and delete it after use.
 			auto fingerprint = [&](const std::string& extra) {
-				const std::string path = folder + "vp-fingerprint-test-" + std::to_string(freshConfig++) + ".cfg";
-				{
-					std::ofstream config(path, std::ios::trunc);
-					config << "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n" << extra;
-				}
-				std::vector<char> buffer(1 << 20);
-				const int length = fingerprintOf(path.c_str(), buffer.data(), static_cast<int>(buffer.size()));
-				DeleteFileA(path.c_str());
-				Assert::IsTrue(length > 0, L"fingerprint computed");
-				// Bill's merge (1940d790) put the file's content identity and its path first in the
-				// fingerprint. The path differs per call here (fresh file), and the identity alone would
-				// make any edit differ: compare the settings after both, so every key must still enter
-				// the settings part (structural check) and the same content gives the same settings.
-				const std::string full(buffer.data());
-				const size_t identityEnd = full.find('|');
-				const size_t pathEnd = identityEnd == std::string::npos ? std::string::npos : full.find('|', identityEnd + 1);
-				Assert::IsTrue(pathEnd != std::string::npos, L"fingerprint starts with identity|path|");
-				return std::make_pair(full.substr(0, identityEnd), full.substr(pathEnd + 1));
+				const std::string body = "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n" + extra;
+				return SplitFingerprint(CallSettingsExport(fingerprintOf, "vp-fingerprint-test", body));
 			};
 			const auto baseFull = fingerprint("");
 			const std::string base = baseFull.second;
@@ -108,31 +123,12 @@ namespace Tests
 			const std::string folder = SettingsTestSupport::Here();
 			const ScopedRendererDll dll(folder + "vprenderer\\VideoProcessorVPRenderer.dll");
 			Assert::IsNotNull(dll.handle, L"the renderer DLL");
-			using Export = int(__cdecl*)(const char*, char*, int);
-			const auto fingerprintOf = reinterpret_cast<Export>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
-			const auto describe = reinterpret_cast<Export>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboDescribeSettingsForTest"));
+			const auto fingerprintOf = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
+			const auto describe = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboDescribeSettingsForTest"));
 			Assert::IsNotNull(reinterpret_cast<void*>(fingerprintOf), L"the fingerprint export");
 			Assert::IsNotNull(reinterpret_cast<void*>(describe), L"the describe export");
-			static std::atomic<int> freshConfig{ 0 };
-			auto call = [&](Export function, const std::string& text) {
-				const std::string path = folder + "vp-on-demand-key-test-" + std::to_string(freshConfig++) + ".cfg";
-				{
-					std::ofstream config(path, std::ios::trunc | std::ios::binary);
-					config << text;
-				}
-				std::vector<char> buffer(1 << 20);
-				const int length = function(path.c_str(), buffer.data(), static_cast<int>(buffer.size()));
-				DeleteFileA(path.c_str());
-				Assert::IsTrue(length > 0, L"the export ran");
-				return std::string(buffer.data());
-			};
-			// the fingerprint starts with the content identity and the (fresh) config path, which differ on every call:
-			// compare only the settings part after identity|path|, as EveryProfileKeyChangesTheLiveSettingsFingerprint does
-			auto settingsPart = [](const std::string& full) {
-				const size_t identityEnd = full.find('|');
-				const size_t pathEnd = identityEnd == std::string::npos ? std::string::npos : full.find('|', identityEnd + 1);
-				Assert::IsTrue(pathEnd != std::string::npos, L"fingerprint starts with identity|path|");
-				return full.substr(pathEnd + 1);
+			auto call = [&](SettingsExport function, const std::string& text) {
+				return CallSettingsExport(function, "vp-on-demand-key-test", text);
 			};
 			auto value = [](const std::string& dump) {
 				const std::string key = "\noptical_flow_on_demand=";
@@ -142,7 +138,10 @@ namespace Tests
 				return dump.substr(start, dump.find('\n', start) - start);
 			};
 			const std::string head = "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n";
-			const std::string baseFingerprint = settingsPart(call(fingerprintOf, head));
+			const std::string baseFingerprint = SettingsPart(call(fingerprintOf, head));
+			// Negative control: distinct temp files with identical settings compare equal after stripping identity|path|.
+			Assert::AreEqual(baseFingerprint, SettingsPart(call(fingerprintOf, head)),
+				L"negative control: identical settings in two distinct temp files must produce identical stripped fingerprints");
 			Assert::AreEqual(std::string("auto"), value(call(describe, head)), L"the default");
 			Assert::AreEqual(std::string("on"), value(call(describe, head + "optical_flow_on_demand: on\n")));
 			Assert::AreEqual(std::string("off"), value(call(describe, head + "optical_flow_on_demand: off\n")));
@@ -151,8 +150,8 @@ namespace Tests
 				L"an invalid value keeps the default");
 			// (the invalid value is checked through the parsed value above, as the other key tests do; on / off must
 			// change the settings part of the fingerprint)
-			Assert::AreNotEqual(baseFingerprint, settingsPart(call(fingerprintOf, head + "optical_flow_on_demand: on\n")), L"on reaches the renderer");
-			Assert::AreNotEqual(baseFingerprint, settingsPart(call(fingerprintOf, head + "optical_flow_on_demand: off\n")), L"off reaches the renderer");
+			Assert::AreNotEqual(baseFingerprint, SettingsPart(call(fingerprintOf, head + "optical_flow_on_demand: on\n")), L"on reaches the renderer");
+			Assert::AreNotEqual(baseFingerprint, SettingsPart(call(fingerprintOf, head + "optical_flow_on_demand: off\n")), L"off reaches the renderer");
 		}
 
 		// Integration 2026-10-17: the keys the merge brought (the engine's extras, the
@@ -165,29 +164,19 @@ namespace Tests
 			const std::string folder = SettingsTestSupport::Here();
 			const ScopedRendererDll dll(folder + "vprenderer\\VideoProcessorVPRenderer.dll");
 			Assert::IsNotNull(dll.handle, L"the renderer DLL");
-			using Export = int(__cdecl*)(const char*, char*, int);
-			const auto fingerprintOf = reinterpret_cast<Export>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
-			const auto describe = reinterpret_cast<Export>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboDescribeSettingsForTest"));
+			const auto fingerprintOf = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
+			const auto describe = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboDescribeSettingsForTest"));
 			Assert::IsNotNull(reinterpret_cast<void*>(fingerprintOf), L"the fingerprint export");
 			Assert::IsNotNull(reinterpret_cast<void*>(describe), L"the describe export");
-			static std::atomic<int> freshConfig{ 0 };
-			// ConfigFile caches a load by file index, size and file times, so a same-size rewrite of one path inside a
-			// file-time tick can return the previous parse: write a fresh path per call and delete it after use.
-			auto call = [&](Export function, const std::string& text) {
-				const std::string path = folder + "vp-integration-keys-test-" + std::to_string(freshConfig++) + ".cfg";
-				{
-					std::ofstream config(path, std::ios::trunc | std::ios::binary);
-					config << text;
-				}
-				std::vector<char> buffer(1 << 20);
-				const int length = function(path.c_str(), buffer.data(), static_cast<int>(buffer.size()));
-				DeleteFileA(path.c_str());
-				Assert::IsTrue(length > 0, L"the export ran");
-				return std::string(buffer.data());
+			auto call = [&](SettingsExport function, const std::string& text) {
+				return CallSettingsExport(function, "vp-integration-keys-test", text);
 			};
 			const std::string head = "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n";
 			const std::string baseDump = call(describe, head);
-			const std::string baseFingerprint = call(fingerprintOf, head);
+			const std::string baseFingerprint = SettingsPart(call(fingerprintOf, head));
+			// Negative control (06-NEW-02): distinct temp files with identical settings compare equal after stripping identity|path|.
+			Assert::AreEqual(baseFingerprint, SettingsPart(call(fingerprintOf, head)),
+				L"negative control: identical settings across two temp files must have identical stripped fingerprints");
 			auto line = [](const std::string& dump, const std::string& key) {
 				const size_t at = dump.find("\n" + key + "=");
 				if (at == std::string::npos) return std::string();
@@ -204,7 +193,7 @@ namespace Tests
 			for (const auto& entry : defaults)
 				Assert::AreEqual(std::string(entry.second), line(baseDump, entry.first),
 					(L"default of " + std::wstring(entry.first, entry.first + std::strlen(entry.first))).c_str());
-			// Each key flipped: its dump line and the fingerprint change.
+			// Each key flipped: its dump line and the stripped settings fingerprint change.
 			const std::pair<const char*, const char*> flips[] = {
 				{ "interpolation_grain", "blend" }, { "dejudder_source_warp_filter", "bilinear" },
 				{ "deband_vp_grain_guard", "off" }, { "deband_grain", "on" }, { "residual_stabilise_grain_guard", "off" },
@@ -216,7 +205,7 @@ namespace Tests
 				const std::string text = head + flip.first + ": " + flip.second + "\n";
 				const std::wstring name(flip.first, flip.first + std::strlen(flip.first));
 				Assert::AreEqual(std::string(flip.second), line(call(describe, text), flip.first), (L"parsed: " + name).c_str());
-				Assert::AreNotEqual(baseFingerprint, call(fingerprintOf, text), (L"fingerprint: " + name).c_str());
+				Assert::AreNotEqual(baseFingerprint, SettingsPart(call(fingerprintOf, text)), (L"fingerprint: " + name).c_str());
 			}
 			// The sample's renamed motion section reaches the motion settings (a value
 			// changed from the default so the read is visible).
@@ -243,25 +232,12 @@ namespace Tests
 			const std::string folder = SettingsTestSupport::Here();
 			const ScopedRendererDll dll(folder + "vprenderer\\VideoProcessorVPRenderer.dll");
 			Assert::IsNotNull(dll.handle, L"the renderer DLL");
-			using Export = int(__cdecl*)(const char*, char*, int);
-			const auto fingerprintOf = reinterpret_cast<Export>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
-			const auto describe = reinterpret_cast<Export>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboDescribeSettingsForTest"));
+			const auto fingerprintOf = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
+			const auto describe = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboDescribeSettingsForTest"));
 			Assert::IsNotNull(reinterpret_cast<void*>(fingerprintOf), L"the fingerprint export");
 			Assert::IsNotNull(reinterpret_cast<void*>(describe), L"the describe export");
-			static std::atomic<int> freshConfig{ 0 };
-			// ConfigFile caches a load by file index, size and file times, so a same-size rewrite of one path inside a
-			// file-time tick can return the previous parse: write a fresh path per call and delete it after use.
-			auto call = [&](Export function, const std::string& text) {
-				const std::string path = folder + "vp-hunt2-picture-keys-test-" + std::to_string(freshConfig++) + ".cfg";
-				{
-					std::ofstream config(path, std::ios::trunc | std::ios::binary);
-					config << text;
-				}
-				std::vector<char> buffer(1 << 20);
-				const int length = function(path.c_str(), buffer.data(), static_cast<int>(buffer.size()));
-				DeleteFileA(path.c_str());
-				Assert::IsTrue(length > 0, L"the export ran");
-				return std::string(buffer.data());
+			auto call = [&](SettingsExport function, const std::string& text) {
+				return CallSettingsExport(function, "vp-hunt2-picture-keys-test", text);
 			};
 			auto line = [](const std::string& dump, const std::string& key) {
 				const size_t at = dump.find("\n" + key + "=");
@@ -271,7 +247,10 @@ namespace Tests
 			};
 			const std::string head = "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n";
 			const std::string baseDump = call(describe, head);
-			const std::string baseFingerprint = call(fingerprintOf, head);
+			const std::string baseFingerprint = SettingsPart(call(fingerprintOf, head));
+			// Negative control (06-NEW-02): identical settings in two distinct temp files compare equal after stripping.
+			Assert::AreEqual(baseFingerprint, SettingsPart(call(fingerprintOf, head)),
+				L"negative control: identical settings across two temp files must have identical stripped fingerprints");
 			Assert::AreEqual(std::string("catmull"), line(baseDump, "nls_sampling"), L"nls_sampling defaults to Catmull-Rom");
 			Assert::AreEqual(std::string("on"), line(baseDump, "source_coding_fixes"), L"source_coding_fixes defaults on");
 			const std::pair<const char*, const char*> flips[] = { { "nls_sampling", "bilinear" }, { "source_coding_fixes", "off" } };
@@ -280,7 +259,7 @@ namespace Tests
 				const std::string text = head + flip.first + ": " + flip.second + "\n";
 				const std::wstring name(flip.first, flip.first + std::strlen(flip.first));
 				Assert::AreEqual(std::string(flip.second), line(call(describe, text), flip.first), (L"parsed: " + name).c_str());
-				Assert::AreNotEqual(baseFingerprint, call(fingerprintOf, text), (L"fingerprint: " + name).c_str());
+				Assert::AreNotEqual(baseFingerprint, SettingsPart(call(fingerprintOf, text)), (L"fingerprint: " + name).c_str());
 			}
 		}
 
@@ -291,23 +270,12 @@ namespace Tests
 			const std::string folder = SettingsTestSupport::Here();
 			const ScopedRendererDll dll(folder + "vprenderer\\VideoProcessorVPRenderer.dll");
 			Assert::IsNotNull(dll.handle, L"the renderer DLL");
-			using Export = int(__cdecl*)(const char*, char*, int);
-			const auto fingerprintOf = reinterpret_cast<Export>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
-			const auto describe = reinterpret_cast<Export>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboDescribeSettingsForTest"));
+			const auto fingerprintOf = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
+			const auto describe = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboDescribeSettingsForTest"));
 			Assert::IsNotNull(reinterpret_cast<void*>(fingerprintOf), L"the fingerprint export");
 			Assert::IsNotNull(reinterpret_cast<void*>(describe), L"the describe export");
-			static std::atomic<int> freshConfig{ 0 };
-			auto call = [&](Export function, const std::string& text) {
-				const std::string path = folder + "vp-geometry-detect-test-" + std::to_string(freshConfig++) + ".cfg";
-				{
-					std::ofstream config(path, std::ios::trunc | std::ios::binary);
-					config << text;
-				}
-				std::vector<char> buffer(1 << 20);
-				const int length = function(path.c_str(), buffer.data(), static_cast<int>(buffer.size()));
-				DeleteFileA(path.c_str());
-				Assert::IsTrue(length > 0, L"the export ran");
-				return std::string(buffer.data());
+			auto call = [&](SettingsExport function, const std::string& text) {
+				return CallSettingsExport(function, "vp-geometry-detect-test", text);
 			};
 			auto line = [](const std::string& dump, const std::string& key) {
 				const size_t at = dump.find("\n" + key + "=");
@@ -316,7 +284,10 @@ namespace Tests
 				return dump.substr(start, dump.find('\n', start) - start);
 			};
 			const std::string head = "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n";
-			const std::string baseFingerprint = call(fingerprintOf, head);
+			const std::string baseFingerprint = SettingsPart(call(fingerprintOf, head));
+			// Negative control (06-NEW-02): identical settings in two distinct temp files compare equal after stripping.
+			Assert::AreEqual(baseFingerprint, SettingsPart(call(fingerprintOf, head)),
+				L"negative control: identical settings across two temp files must have identical stripped fingerprints");
 			Assert::AreEqual(std::string("all"), line(call(describe, head), "source_geometry_detect"), L"default: all (wide)");
 			const char* values[] = { "conventional", "hdv_1440x1080, dvcprohd_960x720", "all" };
 			for (const char* v : values)
@@ -325,7 +296,7 @@ namespace Tests
 				const std::wstring name(v, v + std::strlen(v));
 				Assert::AreEqual(std::string(v), line(call(describe, text), "source_geometry_detect"), (L"round trip: " + name).c_str());
 				if (std::string(v) != "all")
-					Assert::AreNotEqual(baseFingerprint, call(fingerprintOf, text), (L"fingerprint: " + name).c_str());
+					Assert::AreNotEqual(baseFingerprint, SettingsPart(call(fingerprintOf, text)), (L"fingerprint: " + name).c_str());
 			}
 		}
 
@@ -337,25 +308,12 @@ namespace Tests
 			const std::string folder = SettingsTestSupport::Here();
 			const ScopedRendererDll dll(folder + "vprenderer\\VideoProcessorVPRenderer.dll");
 			Assert::IsNotNull(dll.handle, L"the renderer DLL");
-			using Export = int(__cdecl*)(const char*, char*, int);
-			const auto fingerprintOf = reinterpret_cast<Export>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
-			const auto describe = reinterpret_cast<Export>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboDescribeSettingsForTest"));
+			const auto fingerprintOf = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
+			const auto describe = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboDescribeSettingsForTest"));
 			Assert::IsNotNull(reinterpret_cast<void*>(fingerprintOf), L"the fingerprint export");
 			Assert::IsNotNull(reinterpret_cast<void*>(describe), L"the describe export");
-			static std::atomic<int> freshConfig{ 0 };
-			// ConfigFile caches a load by file index, size and file times, so a same-size rewrite of one path inside a
-			// file-time tick can return the previous parse: write a fresh path per call and delete it after use.
-			auto call = [&](Export function, const std::string& text) {
-				const std::string path = folder + "vp-detail-restore-keys-test-" + std::to_string(freshConfig++) + ".cfg";
-				{
-					std::ofstream config(path, std::ios::trunc | std::ios::binary);
-					config << text;
-				}
-				std::vector<char> buffer(1 << 20);
-				const int length = function(path.c_str(), buffer.data(), static_cast<int>(buffer.size()));
-				DeleteFileA(path.c_str());
-				Assert::IsTrue(length > 0, L"the export ran");
-				return std::string(buffer.data());
+			auto call = [&](SettingsExport function, const std::string& text) {
+				return CallSettingsExport(function, "vp-detail-restore-keys-test", text);
 			};
 			auto line = [](const std::string& dump, const std::string& key) {
 				const size_t at = dump.find("\n" + key + "=");
@@ -365,7 +323,10 @@ namespace Tests
 			};
 			const std::string head = "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n";
 			const std::string baseDump = call(describe, head);
-			const std::string baseFingerprint = call(fingerprintOf, head);
+			const std::string baseFingerprint = SettingsPart(call(fingerprintOf, head));
+			// Negative control (06-NEW-02): identical settings in two distinct temp files compare equal after stripping.
+			Assert::AreEqual(baseFingerprint, SettingsPart(call(fingerprintOf, head)),
+				L"negative control: identical settings across two temp files must have identical stripped fingerprints");
 			const std::pair<const char*, const char*> defaults[] = {
 				// DPTR-OFF: detail_pulse_stabilise default on -> off (owner 2026-11-11 19:39; doc 91 :106; decision log 11-11 evening).
 				{ "detail_pulse_stabilise", "off" }, { "detail_pulse_cap", "1.35" }, { "texture_restore", "off" }, { "texture_restore_cap", "1.5" },
@@ -382,7 +343,7 @@ namespace Tests
 				const std::string text = head + flip.first + ": " + flip.second + "\n";
 				const std::wstring name(flip.first, flip.first + std::strlen(flip.first));
 				Assert::AreEqual(std::string(flip.second), line(call(describe, text), flip.first), (L"parsed: " + name).c_str());
-				Assert::AreNotEqual(baseFingerprint, call(fingerprintOf, text), (L"fingerprint: " + name).c_str());
+				Assert::AreNotEqual(baseFingerprint, SettingsPart(call(fingerprintOf, text)), (L"fingerprint: " + name).c_str());
 			}
 			// Out of range / not a choice: the default is kept.
 			Assert::AreEqual(std::string("1.35"), line(call(describe, head + "detail_pulse_cap: 1.9\n"), "detail_pulse_cap"), L"cap above the range");

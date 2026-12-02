@@ -12,6 +12,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -1164,6 +1165,115 @@ namespace VideoProcessorTest
 			Assert::IsFalse(gate.Accept(1, 9, 10), L"older generation rejected after SetGeneration(2)");
 			Assert::IsTrue(gate.Accept(2, 1, 2), L"low sequence pair (1,2) accepted on new generation 2");
 			Assert::AreEqual<uint64_t>(2, gate.LastPublishedTo());
+		}
+
+		// Seg-02 NEW-02 (B6 M-2): Producer::SetComputeStampSource(nullptr) must barrier any in-flight
+		// CaptureComputeStamp worker callback before returning so VectorEngine teardown can never UAF `this`.
+		TEST_METHOD(SetComputeStampSourceNullBarriersInFlightWorkerCallback)
+		{
+			auto engine = std::make_shared<MotionAhead::Producer::TestEngine>();
+			engine->job = [](uint64_t, uint64_t) { return true; };
+
+			std::mutex gateMutex;
+			std::condition_variable gateCv;
+			bool inCallback = false;
+			bool allowExit = false;
+			std::atomic<bool> ownerAlive{ true };
+			std::atomic<bool> sawDeadOwner{ false };
+			std::atomic<bool> clearFinished{ false };
+
+			MotionAhead::Producer producer;
+			producer.SetComputeStampSource([&](uint64_t, VpIndicator::Stamp&) -> bool {
+				{
+					std::lock_guard<std::mutex> lock(gateMutex);
+					inCallback = true;
+				}
+				gateCv.notify_all();
+				{
+					std::unique_lock<std::mutex> lock(gateMutex);
+					gateCv.wait(lock, [&] { return allowExit; });
+				}
+				if (!ownerAlive.load(std::memory_order_acquire))
+					sawDeadOwner.store(true, std::memory_order_release);
+				return false;
+			});
+
+			Assert::IsTrue(producer.StartForTest(engine), L"StartForTest must succeed");
+			AnalysisLumaSource emptySrc;
+			producer.Submit(1, 1, emptySrc, false);
+			producer.Submit(2, 1, emptySrc, false);
+
+			{
+				std::unique_lock<std::mutex> lock(gateMutex);
+				const bool entered = gateCv.wait_for(lock, std::chrono::seconds(5), [&] { return inCallback; });
+				Assert::IsTrue(entered, L"worker thread must invoke computeStampFn on pair (1,2)");
+			}
+
+			// Teardown thread clears computeStampFn then destroys owner sentinel: MUST block while callback is active.
+			std::atomic<bool> teardownEntered{ false };
+			std::thread teardown([&] {
+				teardownEntered.store(true, std::memory_order_release);
+				producer.SetComputeStampSource(nullptr);
+				ownerAlive.store(false, std::memory_order_release);
+				clearFinished.store(true, std::memory_order_release);
+			});
+
+			while (!teardownEntered.load(std::memory_order_acquire))
+				std::this_thread::yield();
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			Assert::IsFalse(clearFinished.load(std::memory_order_acquire),
+				L"NEW-02: SetComputeStampSource(nullptr) must block until in-flight CaptureComputeStamp returns");
+			Assert::IsTrue(ownerAlive.load(std::memory_order_acquire),
+				L"NEW-02: owner must remain alive while computeStampFn is still executing");
+
+			{
+				std::lock_guard<std::mutex> lock(gateMutex);
+				allowExit = true;
+			}
+			gateCv.notify_all();
+			teardown.join();
+			producer.Stop();
+
+			Assert::IsTrue(clearFinished.load(std::memory_order_acquire));
+			Assert::IsFalse(sawDeadOwner.load(std::memory_order_acquire),
+				L"NEW-02: in-flight computeStampFn must never observe a destroyed owner");
+
+			// Same-input negative control: invoking a copy-outside-lock callback (the pre-fix bug pattern)
+			// allows clear + owner destruction to complete while the worker callback is still executing.
+			{
+				std::mutex naiveMtx;
+				std::function<void()> naiveFn;
+				std::mutex ngMtx;
+				std::condition_variable ngCv;
+				bool nIn = false;
+				bool nExit = false;
+				std::atomic<bool> nAlive{ true };
+				std::atomic<bool> nSawDead{ false };
+				naiveFn = [&] {
+					{ std::lock_guard<std::mutex> lk(ngMtx); nIn = true; }
+					ngCv.notify_all();
+					{ std::unique_lock<std::mutex> lk(ngMtx); ngCv.wait(lk, [&] { return nExit; }); }
+					if (!nAlive.load(std::memory_order_acquire))
+						nSawDead.store(true, std::memory_order_release);
+				};
+				std::thread naiveWorker([&] {
+					std::function<void()> copy;
+					{ std::lock_guard<std::mutex> lk(naiveMtx); copy = naiveFn; }
+					if (copy)
+						copy();
+				});
+				{
+					std::unique_lock<std::mutex> lk(ngMtx);
+					Assert::IsTrue(ngCv.wait_for(lk, std::chrono::seconds(5), [&] { return nIn; }));
+				}
+				{ std::lock_guard<std::mutex> lk(naiveMtx); naiveFn = nullptr; }
+				nAlive.store(false, std::memory_order_release);
+				{ std::lock_guard<std::mutex> lk(ngMtx); nExit = true; }
+				ngCv.notify_all();
+				naiveWorker.join();
+				Assert::IsTrue(nSawDead.load(std::memory_order_acquire),
+					L"negative control: copy-outside-lock clear returns early and triggers UAF on the exact same interleaving");
+			}
 		}
 	};
 }

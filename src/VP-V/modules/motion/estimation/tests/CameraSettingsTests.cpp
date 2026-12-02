@@ -146,6 +146,24 @@ namespace CameraSettingsTestsNs
 					if (&other != &c)
 						Assert::IsFalse(s.use.*(other.member));
 			}
+
+			// Seg-02 NEW-04 (SLICE7-H-01): camera_use_drive consumes scalar P7/P9 pan speed only and must NOT
+			// trigger P8 GPU label work (LabelsWiredAny / WiredAny remain false), while negative control
+			// camera_use_dejudder DOES set LabelsWiredAny / WiredAny.
+			const CameraSettings driveOnly = TempCfg("[vpv.camera]\ncamera_model: on\ncamera_use_drive: on\n").Load();
+			Assert::IsTrue(driveOnly.Use().drive);
+			Assert::IsTrue(driveOnly.Use().WiredConsumersAny());
+			Assert::IsFalse(driveOnly.Use().LabelsWiredAny(),
+				L"NEW-04: camera_use_drive must NOT request P8 GPU labels");
+			Assert::IsFalse(driveOnly.Use().WiredAny(),
+				L"NEW-04: WiredAny() P8 label gate must stay false for camera_use_drive alone");
+
+			const CameraSettings dejudderOnly = TempCfg("[vpv.camera]\ncamera_model: on\ncamera_use_dejudder: on\n").Load();
+			Assert::IsTrue(dejudderOnly.Use().dejudder);
+			Assert::IsTrue(dejudderOnly.Use().WiredConsumersAny());
+			Assert::IsTrue(dejudderOnly.Use().LabelsWiredAny(),
+				L"negative control: camera_use_dejudder must request P8 GPU labels");
+			Assert::IsTrue(dejudderOnly.Use().WiredAny());
 		}
 
 		TEST_METHOD(TheFileTextRoundTrips)

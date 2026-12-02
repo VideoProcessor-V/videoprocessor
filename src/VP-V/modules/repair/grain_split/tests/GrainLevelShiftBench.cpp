@@ -95,7 +95,7 @@ namespace GrainLevelShiftBenchNs
 	{
 	public:
 		// Fast deterministic CPU quality proof (RP-06): 4-shift vs 2-shift DCT grids with same-input unprocessed negative control.
-		TEST_METHOD(TwoVersusFourDctShifts)
+		TEST_METHOD(TwoVersusFourDctShiftsQuality)
 		{
 			Require(GrainLevel::Params().dctShifts == 4, "default is the 4 half-shift grids");
 			const Row a = Run(4, 2.0, 4), b = Run(4, 2.0, 2);

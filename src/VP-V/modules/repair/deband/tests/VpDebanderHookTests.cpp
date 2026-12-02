@@ -2410,6 +2410,127 @@ namespace VideoProcessorTest
 				Vpv::Capture::SourcePlanes::Forget(&memo);
 				ownerDev.Release();
 			}
+
+			// 3. HIGH-NEW-02: LaneBound() == true (shipping AnalysisLane default) serving uncropped LaneSlot kP10GrainSplit
+			//    computed over the black-bar yTex. Cropped frame MUST skip uncropped P10/P10c (0 lane reads, 0 hits,
+			//    visible fallback) and keep y = barH >= 878.0 at both thresholdCodes = 24 and 900, whereas the exact same
+			//    frame uncropped (negative control) hits LaneSlot P10 and bleeds > 15 codes of black-bar pull-down onto y = barH!
+			{
+				const double cu = VpvGpu::CodeUnit(yTex, baseFrame.repr.bits, 10);
+				// At radiusScale = 1.0, planeLines = 1080.0 so VpDebander luma splitScale = max(1.0, BlockSizeFor(H)/16.0) = 1.0 (B = 16).
+				const double splitScale = 1.0;
+				const int splitB = GrainSplit::Gpu::BlockFor(splitScale);
+				const VpSkeleton::VariantKey laneKey = GrainSplit::Gpu::VariantFor(W, H, splitScale, 10);
+
+				GrainSplit::Gpu::Splitter laneSplitter;
+				struct SplitCleanup { pl_gpu g; GrainSplit::Gpu::Splitter& s; ~SplitCleanup() { s.Release(g); } } splitCleanup{ gpu, laneSplitter };
+				GrainSplit::Gpu::Options sopt;
+				sopt.seq = 620u;
+				sopt.storage = GrainSplit::Storage::Full;   // uncropped full frame (activeX0..Y1 == 0), matching LaneGpuGrainKernel
+				Assert::IsTrue(laneSplitter.Compute(gpu, dispatch, yTex, 0, cu, splitScale, splitB, GrainSplit::DefaultParams(), sopt),
+					L"HIGH-NEW-02: uncropped LaneSlot P10 compute succeeds");
+				const GrainSplit::Gpu::Frame baseLaneFrame = laneSplitter.Out();
+
+				Vpv::Skeleton::OwnerGpuDevice ownerDev(gpu);
+				VpSkeleton::SkeletonMemo memo;
+				int laneToken = 0, laneP10Hits = 0, fakeTextureSetTag = 0x5202;
+				struct LaneMemoCleanup {
+					VpSkeleton::SkeletonMemo& m;
+					Vpv::Skeleton::OwnerGpuDevice& d;
+					const void* tok;
+					~LaneMemoCleanup() { m.UnbindLane(tok); m.ReleaseGpuSpots(); d.Release(); }
+				} memoCleanup{ memo, ownerDev, &laneToken };
+				int hostTag = 0;
+				memo.SetHost(&hostTag);
+				memo.SetRenderThread(std::this_thread::get_id());
+				memo.SetGpuDispatcherPresent(true);
+				memo.SetGpuBudget(true, uint64_t(1) << 28);
+				memo.SetGpuDevice(&ownerDev);
+
+				VpSkeleton::LaneSlotSource laneSrc;
+				laneSrc.token = &laneToken;
+				laneSrc.read = [baseLaneFrame, &laneP10Hits, &fakeTextureSetTag, W, H](
+					VpSkeleton::ProductId id, uint64_t seq, VpSkeleton::AcquireForm form, VpSkeleton::LaneSlotSource::Read* out) -> VpSkeleton::LaneSlotSource::State {
+					if (id != VpSkeleton::kP10GrainSplit || form != VpSkeleton::AcquireForm::Gpu)
+						return VpSkeleton::LaneSlotSource::State::NotLaneProduct;
+					if (seq < 620u || seq > 622u)
+						return VpSkeleton::LaneSlotSource::State::Absent;
+					++laneP10Hits;
+					auto stamped = std::make_shared<GrainSplit::Gpu::Frame>(baseLaneFrame);
+					stamped->seq = seq;
+					out->gpu.resource = static_cast<void*>(stamped.get());
+					out->gpu.textureSet = &fakeTextureSetTag;
+					out->gpu.keepAlive = stamped;
+					out->gpu.width = static_cast<uint32_t>(W);
+					out->gpu.height = static_cast<uint32_t>(H);
+					out->gpu.seq = seq;
+					return VpSkeleton::LaneSlotSource::State::Present;
+				};
+				laneSrc.matchesVariant = [laneKey](VpSkeleton::ProductId id, VpSkeleton::VariantKey v) -> bool {
+					return id == VpSkeleton::kP10GrainSplit && v == laneKey;
+				};
+				memo.BindLane(std::move(laneSrc), {});
+				Assert::IsTrue(memo.LaneBound(), L"HIGH-NEW-02 precondition: memo must have AnalysisLane bound");
+
+				VpDebander::Module mod;
+				struct ModCleanup { pl_gpu g; VpDebander::Module& m; ~ModCleanup() { m.Release(g); } } modCleanup{ gpu, mod };
+
+				pl_frame croppedFrame = baseFrame;
+				croppedFrame.crop = { 0.0f, static_cast<float>(barH), static_cast<float>(W), static_cast<float>(H - barH) };
+
+				// (a) Cropped at thresholdCodes = 24.0: skips uncropped LaneSlot P10 cleanly.
+				VpDebander::Params p24;
+				p24.thresholdCodes = 24.0;
+				p24.colorDepth = 10;
+				p24.radiusScale = 1.0;
+				p24.grainGuard = true;
+				p24.grainSplit = true;
+				p24.sequence = 620u;
+				p24.memo = &memo;
+				pl_frame out24{};
+				Assert::IsTrue(mod.Apply(gpu, dispatch, croppedFrame, p24, out24),
+					ExtendedRangeGpuProbe::ToWide(mod.LastError()).c_str());
+				Assert::AreEqual(0, laneP10Hits, L"HIGH-NEW-02: cropped frame under LaneBound()==true must NOT acquire uncropped LaneSlot P10");
+				Assert::AreEqual(0ull, mod.GrainGuardHits(), L"HIGH-NEW-02: cropped frame must report 0 GrainGuardHits");
+				Assert::AreEqual(1ull, mod.GrainGuardFallbacks(), L"HIGH-NEW-02: cropped frame must record visible GrainGuardFallback");
+				Assert::IsTrue(mod.LastGrainGuardFallback().find("uncropped P10/P10c skipped") != std::string::npos,
+					ExtendedRangeGpuProbe::ToWide("HIGH-NEW-02 fallback reason: " + mod.LastGrainGuardFallback()).c_str());
+				const std::vector<double> codes24 = downloadCodes(out24.planes[0].texture);
+				memo.OnSeal(620u);
+				Assert::AreEqual(64.0, codes24[(barH - 1) * W + W / 2], 1e-3, L"HIGH-NEW-02 (thr=24): bar row y=barH-1 untouched at 64");
+				Assert::IsTrue(codes24[barH * W + W / 2] >= 878.0, L"HIGH-NEW-02 (thr=24): active border y=barH >= 878 (zero bar bleed)");
+
+				// (b) Cropped at wide thresholdCodes = 900.0: still rejects uncropped LaneSlot P10 and stays >= 878.0.
+				VpDebander::Params p900 = p24;
+				p900.thresholdCodes = 900.0;
+				p900.sequence = 621u;
+				pl_frame out900{};
+				Assert::IsTrue(mod.Apply(gpu, dispatch, croppedFrame, p900, out900),
+					ExtendedRangeGpuProbe::ToWide(mod.LastError()).c_str());
+				Assert::AreEqual(0, laneP10Hits, L"HIGH-NEW-02 (thr=900): cropped frame under LaneBound()==true must NOT acquire LaneSlot P10");
+				Assert::AreEqual(0ull, mod.GrainGuardHits());
+				Assert::AreEqual(2ull, mod.GrainGuardFallbacks());
+				const std::vector<double> codes900 = downloadCodes(out900.planes[0].texture);
+				memo.OnSeal(621u);
+				Assert::AreEqual(64.0, codes900[(barH - 1) * W + W / 2], 1e-3, L"HIGH-NEW-02 (thr=900): bar row y=barH-1 untouched at 64");
+				Assert::IsTrue(codes900[barH * W + W / 2] >= 878.0, L"HIGH-NEW-02 (thr=900): active border y=barH >= 878 (zero bar bleed)");
+
+				// (c) Mandatory same-input negative control (uncropped crop = {0,0,0,0}, thr = 900.0):
+				//     acquires uncropped LaneSlot P10 (laneP10Hits == 1) and bleeds > 15 codes of black-bar pull-down onto y = barH!
+				pl_frame uncroppedFrame = baseFrame;
+				uncroppedFrame.crop = { 0.0f, 0.0f, 0.0f, 0.0f };
+				VpDebander::Params pUncrop = p900;
+				pUncrop.sequence = 622u;
+				pl_frame outUncrop{};
+				Assert::IsTrue(mod.Apply(gpu, dispatch, uncroppedFrame, pUncrop, outUncrop),
+					ExtendedRangeGpuProbe::ToWide(mod.LastError()).c_str());
+				Assert::AreEqual(1, laneP10Hits,
+					L"HIGH-NEW-02 negative control: uncropped frame under LaneBound()==true must genuinely hit LaneSlot P10");
+				const std::vector<double> uncropCodes = downloadCodes(outUncrop.planes[0].texture);
+				memo.OnSeal(622u);
+				Assert::IsTrue(codes900[barH * W + W / 2] - uncropCodes[barH * W + W / 2] > 15.0,
+					L"HIGH-NEW-02 negative control: uncropped LaneSlot P10 must bleed >15 codes of black-bar pull-down onto y=barH");
+			}
 		}
 
 		// W4-6.1 (T1#1) Red-Team behavioral verification:

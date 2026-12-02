@@ -15,6 +15,7 @@
 #include <QueueLookahead.h>
 #include <VP-V/abi/VpvAbi.h>
 #include <VP-V/abi/VpvHostCalls.h>
+#include <VP-V/core/FallbackPlainText.h>
 #include <VP-V/gui/VpShortcuts.h>
 #include <VP-V/gui/VpStatusAdapter.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticHistory.h>
@@ -299,6 +300,31 @@ namespace VpvGuiDecisionTestsNs
 			Assert::IsFalse(run.Busy());
 			Assert::IsTrue(run.AllowAutomatic(true, "unit-test", 11000),
 				L"AllowAutomatic succeeds once idle and autoReport is enabled");
+
+			// 06-NEW-01: GUI fallback notice formatting (used by CVideoProcessorDlg::ShowFallbackNotice)
+			// must translate raw technical/dotted/snake_case and host IDs into plain English without leaking raw IDs.
+			const std::string fbHeading = FallbackStatus::Format({
+				{ "skeleton_gpu_light_pending", "warming up" },
+				{ "grain_sep.repeat_gate_off", "paused frame" },
+				{ "product.band_memo_unavailable", "ring empty" },
+				{ "global shortcuts", "register failed" },
+			});
+			FallbackStatus::Notices notices;
+			const std::vector<std::string> fresh = notices.Take(fbHeading);
+			Assert::AreEqual(size_t(4), fresh.size(), L"all 4 engaged fallbacks must produce one-time notices");
+			for (const std::string& id : fresh)
+			{
+				const std::string text = FallbackPlainText::FormatHeadingNotice(id, fbHeading);
+				Assert::IsFalse(text.empty());
+				Assert::IsTrue(text.find("A processing step was switched off:") == std::string::npos,
+					L"known GUI/renderer fallback IDs must not hit the generic template");
+				if (id.find('_') != std::string::npos || id.find('.') != std::string::npos)
+					Assert::IsTrue(text.find(id) == std::string::npos,
+						L"formatted GUI fallback notice must never leak raw snake_case or dotted IDs");
+			}
+			// Negative control: an unmapped sentinel ID falls back visibly to the generic notice template.
+			Assert::AreEqual(std::string("A processing step was switched off: __unmapped_gui_sentinel__"),
+				FallbackPlainText::FormatHeadingNotice("__unmapped_gui_sentinel__", fbHeading));
 		}
 
 		// B9 L-3 / MED-6: Real runtime verification of compiled StatusMethods.inl via VideoProcessorVPRenderer.dll

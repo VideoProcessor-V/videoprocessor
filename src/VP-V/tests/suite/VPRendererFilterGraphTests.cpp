@@ -169,7 +169,6 @@ namespace VideoProcessorTest
 	{
 	public:
 		BEGIN_TEST_METHOD_ATTRIBUTE(FileSourceLavVpRendererPlaysSeeksStepsAndStops)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(FileSourceLavVpRendererPlaysSeeksStepsAndStops)

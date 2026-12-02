@@ -153,8 +153,9 @@ namespace GfP4MotionTest
 	TEST_CLASS(GfP4MotionTests)
 	{
 	public:
-		// GF-P4 MUST-11 (behaviour): PairServes accepts valid same-epoch adjacent pairs, refuses confirmed cuts and
-		// cross-epoch pairs, and counts each confirmed-cut refusal exactly once per ask.
+		// GF-P4 MUST-11 / Seg-02 NEW-05(a): EvaluateEstimatePairGate (the production RunDejudderEstimate gate)
+		// asks PairServes ONCE per estimate and reuses the verdict for onDemandAllowed, counting confirmed-cut
+		// refusals once (vs naive double-ask negative control counting twice), and gates gap pairs on Cause::Gap.
 		TEST_METHOD(PairServesAcceptsValidPairAndRefusesCutOrEpochMismatch)
 		{
 			const ConfirmedCutScope scope(&CutAtTen);
@@ -162,17 +163,44 @@ namespace GfP4MotionTest
 			state.NoteKept(8);
 			state.NoteKept(9);
 			const uint64_t epoch89 = state.Epoch();
-			Assert::IsTrue(state.PairServes(8, 9, state.EpochOfLastKept(), epoch89),
-				L"valid same-epoch adjacent pair (8->9) must be served");
+			const auto okGate = ::MotionValidity::EvaluateEstimatePairGate(state, 8, 9, state.EpochOfLastKept(), epoch89);
+			Assert::IsTrue(okGate.pairServes && okGate.onDemandAllowed,
+				L"valid same-epoch adjacent pair (8->9) must be served and allow on-demand");
 			Assert::AreEqual(0ull, static_cast<unsigned long long>(state.ConfirmedCutRefusals()),
 				L"valid pair must not increment cut refusals");
-			Assert::IsFalse(state.PairServes(8, 9, epoch89 + 1, epoch89),
-				L"negative control: mismatched epoch must be refused");
+
+			const auto badEpochGate = ::MotionValidity::EvaluateEstimatePairGate(state, 8, 9, epoch89 + 1, epoch89);
+			Assert::IsFalse(badEpochGate.pairServes || badEpochGate.onDemandAllowed,
+				L"negative control: mismatched epoch must refuse both pairServes and onDemandAllowed");
+
 			state.NoteKept(10);
-			Assert::IsFalse(state.PairServes(9, 10, state.EpochOfLastKept(), state.Epoch()),
-				L"pair ending on confirmed cut (10) must be refused");
+			const auto cutGate = ::MotionValidity::EvaluateEstimatePairGate(state, 9, 10, state.EpochOfLastKept(), state.Epoch());
+			Assert::IsFalse(cutGate.pairServes || cutGate.onDemandAllowed,
+				L"pair ending on confirmed cut (10) must refuse both P2 lookup and on-demand fill");
 			Assert::AreEqual(1ull, static_cast<unsigned long long>(state.ConfirmedCutRefusals()),
-				L"one cut ask must count exactly one refusal");
+				L"NEW-05(a): EvaluateEstimatePairGate must ask PairServes ONCE across pairServes and onDemandAllowed");
+
+			// Negative control: asking PairServes twice (the pre-GF-P4 bug) double-counts ConfirmedCutRefusals.
+			{
+				::MotionValidity::State naive;
+				naive.NoteKept(9);
+				naive.NoteKept(10);
+				const bool p2Ok = naive.PairServes(9, 10, naive.EpochOfLastKept(), naive.Epoch());
+				const bool onDemandOk = naive.PairServes(9, 10, naive.EpochOfLastKept(), naive.Epoch());
+				Assert::IsFalse(p2Ok || onDemandOk);
+				Assert::AreEqual(2ull, static_cast<unsigned long long>(naive.ConfirmedCutRefusals()),
+					L"negative control: double-asking PairServes inflates ConfirmedCutRefusals to 2");
+			}
+
+			// Gap pair (to > from + 1): never serves adjacent P2, allows on-demand ONLY when LastCause == Gap.
+			state.Invalidate(::MotionValidity::Cause::Gap);
+			const auto gapAllowed = ::MotionValidity::EvaluateEstimatePairGate(state, 10, 12, state.Epoch(), state.Epoch());
+			Assert::IsFalse(gapAllowed.pairServes);
+			Assert::IsTrue(gapAllowed.onDemandAllowed, L"plain Gap allows gap-pair on-demand fill");
+			state.Invalidate(::MotionValidity::Cause::Resync);
+			const auto resyncBlocked = ::MotionValidity::EvaluateEstimatePairGate(state, 10, 12, state.Epoch(), state.Epoch());
+			Assert::IsFalse(resyncBlocked.pairServes || resyncBlocked.onDemandAllowed,
+				L"negative control: non-Gap invalidation (Resync) blocks gap-pair on-demand fill");
 		}
 
 		// GF-P4 MUST-11 (behaviour): one PairServes ask over a pair whose end is a confirmed cut is refused and counted ONCE.

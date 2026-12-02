@@ -432,6 +432,13 @@ namespace Tests
 				Assert::AreEqual<VpIndicator::CounterMask>(0u, r.resyncDrive.Take(VpResync::Reader::LedDrive),
 					L"on -> shadow Detach() must drop unconsumed pending resync masks");
 
+				// NEW-02: returning on -> shadow -> on must NOT resurrect unconsumed DV pending mask from seq 4.
+				Apply(ext, &r, "on");
+				const VpDvResync::Reader::Pending afterShadowReturn = ResyncExtension::TakeDvPending(&r);
+				Assert::IsFalse(afterShadowReturn.relatch || afterShadowReturn.hold,
+					L"NEW-02: on -> shadow -> on must drop unconsumed DV pending mask from before leaving Driving()");
+				Apply(ext, &r, "shadow");
+
 				// Another live FULL during shadow must NOT be delivered to ResyncDrive even though FrameSeal keeps sealing.
 				RE::IngressContext cSh = Frame(&r, 5);
 				cSh.queueGeneration = 3;
@@ -440,10 +447,24 @@ namespace Tests
 				Assert::IsTrue(sealing(), L"shadow with seal demand keeps sealing");
 				Assert::AreEqual<VpIndicator::CounterMask>(0u, r.resyncDrive.Take(VpResync::Reader::RenderAhead),
 					L"shadow must NOT deliver live kFull to ResyncDrive");
+				const VpDvResync::Reader::Pending duringShadow = ResyncExtension::TakeDvPending(&r);
+				Assert::IsFalse(duringShadow.relatch || duringShadow.hold,
+					L"shadow must NOT deliver live kFull to TakeDvPending");
+
+				// Negative control: returning to `on` and sealing a fresh FULL DOES deliver TakeDvPending.
+				Apply(ext, &r, "on");
+				ResyncExtension::SetDvRelatchWired(&r, true);
+				RE::IngressContext cReturn = Frame(&r, 6);
+				cReturn.queueGeneration = 4;
+				ext.OnIngress(cReturn);
+				Begin(ext, &r, 6);
+				const VpDvResync::Reader::Pending freshOn = ResyncExtension::TakeDvPending(&r);
+				Assert::IsTrue(freshOn.relatch && (freshOn.counters & VpIndicator::Bit(VpIndicator::kFull)) != 0u,
+					L"negative control: fresh kFull sealed after returning to on must still be delivered");
 
 				ResyncExtension::SetSealDemand(&r, false);
 				Apply(ext, &r, "off");
-				Begin(ext, &r, 6);
+				Begin(ext, &r, 7);
 				Assert::IsFalse(sealing());
 				Assert::IsFalse(r.resync.Active());
 				Assert::IsFalse(r.resync.Driving());

@@ -3562,7 +3562,6 @@ namespace Tests
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(C8OwnSearchSplitShaderMatchesTheOriginalFile)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(C8OwnSearchSplitShaderMatchesTheOriginalFile)
@@ -4784,6 +4783,10 @@ namespace Tests
 		{
 			const HarnessScope harnessScope;
 			if (!RequireHardwareOrSkip("DvFidelityDefaultsRenderTheBaseTunnelPicture")) return;
+			std::string baseline;
+			if (!HardwarePrerequisites::BaselineRendererOrSkip("DvFidelityDefaultsRenderTheBaseTunnelPicture",
+				"VP_TEST_BASELINE_RENDERER_DLL", VP_LIBPLACEBO_PLUGIN_API_VERSION, baseline))
+				return;
 			const uint32_t w = 1920, h = 1080;
 			g_harnessWidth = static_cast<int>(w);
 			g_harnessHeight = static_cast<int>(h);
@@ -4820,8 +4823,37 @@ namespace Tests
 			DvLoopback::WrapRgb8(rgb, w, h, container, bytes);
 			g_harnessDvFrames = { bytes };
 			g_harnessDolbyVision = true;
-			const std::wstring shots = HarnessTempFolder(L"vp-dv-fidelity-defaults");
-			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			const ScratchCaptureFolder shots(L"vp-dv-fidelity-defaults");
+			const std::string wantAdapter = HarnessEnvText("VP_TEST_ADAPTER");
+			auto shaderDirForDll = [](const std::string& dllPath) -> std::string
+			{
+				auto hasTrimsShader = [](const std::string& dir) {
+					return !dir.empty() && GetFileAttributesA((dir + "\\shaders\\DV trims.glsl").c_str()) != INVALID_FILE_ATTRIBUTES;
+				};
+				if (!dllPath.empty())
+				{
+					const size_t slash1 = dllPath.find_last_of("\\/");
+					if (slash1 != std::string::npos)
+					{
+						const std::string dllDir = dllPath.substr(0, slash1);
+						if (hasTrimsShader(dllDir))
+							return dllDir;
+						const size_t slash2 = dllDir.find_last_of("\\/");
+						if (slash2 != std::string::npos)
+						{
+							const std::string buildDir = dllDir.substr(0, slash2);
+							if (hasTrimsShader(buildDir))
+								return buildDir;
+						}
+					}
+					Assert::Fail(HarnessWide("baseline renderer DLL has no sibling shaders\\DV trims.glsl (refusing to silently use current build shaders): " + dllPath).c_str());
+					return std::string();
+				}
+				std::string here = Here();
+				while (!here.empty() && (here.back() == '\\' || here.back() == '/'))
+					here.pop_back();
+				return hasTrimsShader(here) ? here : std::string();
+			};
 			FramePlan still;
 			still.rateNumerator = 24000;
 			still.captureAtSeconds = 2.5;
@@ -4830,24 +4862,36 @@ namespace Tests
 			const std::string allOn = "dv_l1_authority: on\ndv_l1_cie_y: on\ndv_l3_scene_min: on\ndv_l9_primaries: on\n"
 				"dv_scene_refresh_reset: on\ndv_l5_bounds: on\ndv_ms_weight: on\ndv_l8_targets: on\ndv_l8_gamut_match: on\n"
 				"dv_l254_trim_level: on\ndv_trims_ictcp_hue: on\ndv_trims_tone_chroma: on\ndv_l11_whitepoint: on\ndv_resync_relatch: on\n";
-			auto render = [&](const std::string& name, const std::string& extra)
+			struct RenderCapture
 			{
+				std::string hash;
+				std::string adapter;
+				bool adapterParsed = false;
+			};
+			auto render = [&](const std::string& name, const std::string& extra, const std::string& dllPath = std::string())
+			{
+				const std::string shaderDir = shaderDirForDll(dllPath);
+				SetEnvironmentVariableA("VP_TEST_SHADER_DIR", shaderDir.empty() ? nullptr : shaderDir.c_str());
+				g_harnessRendererDll = dllPath;
 				const RunResult r = Run(VideoFrameEncoding::R210, "standard", 3.5, true, base + extra, false, &still);
+				g_harnessRendererDll.clear();
 				Assert::IsTrue(r.presented, (HarnessWide(name + ": frames presented\n") + r.Tail()).c_str());
 				Assert::IsTrue(r.Logged("CRC-validated r210 RGB8 alignment"), HarnessWide(name + ": DV lock").c_str());
-				const std::string hash = CaptureHash(r);
-				Assert::IsFalse(hash.empty(), (HarnessWide(name + ": capture written\n") + r.Tail()).c_str());
-				Logger::WriteMessage((name + ": " + hash + "\n").c_str());
-				return hash;
+				RenderCapture cap;
+				cap.hash = CaptureHash(r);
+				cap.adapterParsed = LastRunAdapterName(cap.adapter);
+				Assert::IsFalse(cap.hash.empty(), (HarnessWide(name + ": capture written\n") + r.Tail()).c_str());
+				Logger::WriteMessage((name + ": " + cap.hash + "\n").c_str());
+				return cap;
 			};
-			const std::string defaults = render("defaults", "");
-			const std::string original = render("dv_display_mapping original", "dv_display_mapping: original\n");
-			const std::string switchesOn = render("every DV metadata switch on", allOn);
+			const RenderCapture defaults = render("defaults", "");
+			const RenderCapture original = render("dv_display_mapping original", "dv_display_mapping: original\n");
+			const RenderCapture switchesOn = render("every DV metadata switch on", allOn);
 			// Review M-1: dv_display_mapping original keeps every switch off even when they are set (the dvVpMapping gate).
-			const std::string originalAllOn = render("dv_display_mapping original + every switch on", "dv_display_mapping: original\n" + allOn);
-			// Review M-2: a trims-bearing stream (L2 and L8 index 1 at 100 nits, the L8 with saturation and hue vectors) so the
-			// changed DV trims.glsl runs on the default path. Its default hash is compared with the base build's
-			// (VP_TEST_DVFID_BASE_TRIMS_HASH, from the same test run on the base build, 57f9a545a, with VP_TEST_DVFID_HASH_ONLY=1).
+			const RenderCapture originalAllOn = render("dv_display_mapping original + every switch on", "dv_display_mapping: original\n" + allOn);
+			// Review M-2 / 10-NEW-02: a trims-bearing stream (L2 and L8 index 1 at 100 nits, the L8 with saturation and hue
+			// vectors) so the changed DV trims.glsl runs on the default path. Compare both standard and dolby_style default
+			// renders directly against the live baseline renderer DLL (VP_TEST_BASELINE_RENDERER_DLL) on the same GPU adapter.
 			DvLoopback::DmFields dmTrims = dm;
 			const uint8_t sat[6] = { 150, 110, 128, 140, 100, 128 }, hue[6] = { 140, 128, 118, 128, 135, 128 };
 			dmTrims.ext.push_back(DvLoopback::Ext::L2(pq12(100.0), 2300, 1800, 2200, 2048, 2400, 2048));
@@ -4857,44 +4901,35 @@ namespace Tests
 			std::vector<BYTE> bytesTrims;
 			DvLoopback::WrapRgb8(rgbTrims, w, h, container, bytesTrims);
 			g_harnessDvFrames = { bytesTrims };
-			const std::string trimsDefaults = render("trims stream, defaults", "");
-			const std::string trimsOff = render("trims stream, dv_trims off", "dv_trims: off\n");
+			const RenderCapture trimsDefaults = render("trims stream, defaults", "");
+			const RenderCapture trimsOff = render("trims stream, dv_trims off", "dv_trims: off\n");
+			const RenderCapture trimsBase = render("trims stream, baseline defaults", "", baseline);
 			// BLOCKER-4: dv_trims_ictcp_hue and dv_trims_tone_chroma act inside dv_hook_ictcp (dv_space=1),
 			// which requires dv_tone_mapping: dolby_style; exercise dolby_style explicitly so the modified
 			// dv_hook_ictcp path and both positive controls are genuinely verified end-to-end on GPU.
-			const std::string trimsDolbyDefaults = render("trims stream, dolby_style defaults", "dv_tone_mapping: dolby_style\n");
-			const std::string trimsDolbyOff = render("trims stream, dolby_style dv_trims off", "dv_tone_mapping: dolby_style\ndv_trims: off\n");
-			const std::string trimsDolbyHue = render("trims stream, dolby_style dv_trims_ictcp_hue on", "dv_tone_mapping: dolby_style\ndv_trims_ictcp_hue: on\n");
-			const std::string trimsDolbyChroma = render("trims stream, dolby_style dv_trims_tone_chroma on", "dv_tone_mapping: dolby_style\ndv_trims_tone_chroma: on\n");
-			Logger::WriteMessage(("DVFID-TRIMS-HASH " + trimsDefaults + "\n").c_str());
-			Logger::WriteMessage(("DVFID-DOLBY-TRIMS-HASH " + trimsDolbyDefaults + "\n").c_str());
-			auto env = [](const char* name) { char* v = nullptr; size_t n = 0; std::string out; if (_dupenv_s(&v, &n, name) == 0 && v) out = v; std::free(v); return out; };
-			// Base-hash producer run (the base build, where the switch keys do not exist): the hash above is the product. It is
-			// never a pass: the marker is classified by tools/run_chain_gate.ps1 (GPU evidence missing) and the test fails.
-			if (env("VP_TEST_DVFID_HASH_ONLY") == "1")
-			{
-				Logger::WriteMessage("SKIP-NO-BASELINE DvFidelityDefaultsRenderTheBaseTunnelPicture: VP_TEST_DVFID_HASH_ONLY base-hash producer run, assertions not evaluated\n");
-				Assert::Fail(L"VP_TEST_DVFID_HASH_ONLY=1: base-hash producer run (DVFID-TRIMS-HASH logged); never a pass of this test");
-			}
-			Assert::AreEqual(original, defaults,
+			const RenderCapture trimsDolbyDefaults = render("trims stream, dolby_style defaults", "dv_tone_mapping: dolby_style\n");
+			const RenderCapture trimsDolbyOff = render("trims stream, dolby_style dv_trims off", "dv_tone_mapping: dolby_style\ndv_trims: off\n");
+			const RenderCapture trimsDolbyHue = render("trims stream, dolby_style dv_trims_ictcp_hue on", "dv_tone_mapping: dolby_style\ndv_trims_ictcp_hue: on\n");
+			const RenderCapture trimsDolbyChroma = render("trims stream, dolby_style dv_trims_tone_chroma on", "dv_tone_mapping: dolby_style\ndv_trims_tone_chroma: on\n");
+			const RenderCapture trimsDolbyBase = render("trims stream, baseline dolby_style defaults", "dv_tone_mapping: dolby_style\n", baseline);
+			std::string adapterFailures;
+			VerifyAdapterPair("trims stream, defaults", "after", trimsDefaults.adapter, trimsDefaults.adapterParsed,
+				"before", trimsBase.adapter, trimsBase.adapterParsed, wantAdapter, adapterFailures);
+			VerifyAdapterPair("trims stream, dolby_style defaults", "after", trimsDolbyDefaults.adapter, trimsDolbyDefaults.adapterParsed,
+				"before", trimsDolbyBase.adapter, trimsDolbyBase.adapterParsed, wantAdapter, adapterFailures);
+			Assert::IsTrue(adapterFailures.empty(), HarnessWide(adapterFailures).c_str());
+			Assert::AreEqual(original.hash, defaults.hash,
 				L"defaults must render the base's DV-tunnel picture (the same codes as dv_display_mapping original for a stream without trims)");
-			Assert::AreNotEqual(defaults, switchesOn, L"positive control: the DV metadata switches reach the picture");
-			Assert::AreEqual(original, originalAllOn, L"dv_display_mapping original: the switches do nothing (M-1)");
-			Assert::AreNotEqual(trimsDefaults, trimsOff, L"the trims shader runs on the trims stream (M-2)");
-			Assert::AreNotEqual(trimsDolbyDefaults, trimsDolbyOff, L"the trims shader (dv_hook_ictcp) runs under dolby_style (BLOCKER-4)");
-			Assert::AreNotEqual(trimsDolbyDefaults, trimsDolbyHue, L"positive control: dv_trims_ictcp_hue reaches dv_hook_ictcp under dolby_style");
-			Assert::AreNotEqual(trimsDolbyDefaults, trimsDolbyChroma, L"positive control: dv_trims_tone_chroma reaches dv_hook_ictcp under dolby_style");
-			// MEDIUM-1: M-2 base-build trims hash is required evidence; never silently pass on missing baseline.
-			const std::string baseTrims = env("VP_TEST_DVFID_BASE_TRIMS_HASH");
-			if (baseTrims.empty())
-			{
-				Logger::WriteMessage("SKIP-NO-BASELINE DvFidelityDefaultsRenderTheBaseTunnelPicture: no VP_TEST_DVFID_BASE_TRIMS_HASH (M-2 base comparison not evaluated)\n");
-				Assert::Fail(L"M-2: VP_TEST_DVFID_BASE_TRIMS_HASH is required (missing base-build trims hash must fail closed, never return pass)");
-			}
-			Assert::AreEqual(baseTrims, trimsDefaults, L"trims stream, defaults: the same codes as the base build (M-2)");
-			const std::string baseDolbyTrims = env("VP_TEST_DVFID_BASE_DOLBY_TRIMS_HASH");
-			if (!baseDolbyTrims.empty())
-				Assert::AreEqual(baseDolbyTrims, trimsDolbyDefaults, L"trims stream, dolby_style defaults: the same codes as the base build");
+			Assert::AreNotEqual(defaults.hash, switchesOn.hash, L"positive control: the DV metadata switches reach the picture");
+			Assert::AreEqual(original.hash, originalAllOn.hash, L"dv_display_mapping original: the switches do nothing (M-1)");
+			Assert::AreNotEqual(trimsDefaults.hash, trimsOff.hash, L"the trims shader runs on the trims stream (M-2)");
+			Assert::AreNotEqual(trimsDolbyDefaults.hash, trimsDolbyOff.hash, L"the trims shader (dv_hook_ictcp) runs under dolby_style (BLOCKER-4)");
+			Assert::AreNotEqual(trimsDolbyDefaults.hash, trimsDolbyHue.hash, L"positive control: dv_trims_ictcp_hue reaches dv_hook_ictcp under dolby_style");
+			Assert::AreNotEqual(trimsDolbyDefaults.hash, trimsDolbyChroma.hash, L"positive control: dv_trims_tone_chroma reaches dv_hook_ictcp under dolby_style");
+			Assert::AreEqual(trimsBase.hash, trimsDefaults.hash,
+				L"trims stream, defaults: must match the live baseline renderer DLL on the same GPU adapter (M-2)");
+			Assert::AreEqual(trimsDolbyBase.hash, trimsDolbyDefaults.hash,
+				L"trims stream, dolby_style defaults: must match the live baseline renderer DLL on the same GPU adapter");
 		}
 
 		// LLDV-vs-tunnel check (2026-10-17), GPU, opt-in: renders frames of a
@@ -4906,7 +4941,6 @@ namespace Tests
 		// VP_TEST_DV_RENDER_EXTRA = renderer profile lines, "\n" for new lines
 		// (e.g. "[vprenderer.Default]\nsdr_target_nits: 1000\nsdr_black_nits: 0.005\ntarget_primaries: bt2020").
 		BEGIN_TEST_METHOD_ATTRIBUTE(DvAutotestGpuRendersTunnelCorpusForLldvCompare)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DvAutotestGpuRendersTunnelCorpusForLldvCompare)
@@ -5193,7 +5227,6 @@ namespace Tests
 		//   job id=<name> segment=<folder> frame=<k> seconds=<s> capture=<s> [pq=<nits>] [frames=a-b]
 		//       [captures=t1,t2,...] settings=<profile lines, "\n" for new lines>   (settings last)
 		BEGIN_TEST_METHOD_ATTRIBUTE(DvSynthGpuRendersJobs)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DvSynthGpuRendersJobs)
@@ -5353,7 +5386,6 @@ namespace Tests
 		// on every run. The full pipeline (VP's stages at their defaults) is the separate, labelled
 		// DvSynthGpuAlignmentAtCutsFullPipeline.
 		BEGIN_TEST_METHOD_ATTRIBUTE(DvSynthGpuAlignmentAtCuts)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DvSynthGpuAlignmentAtCuts)
@@ -5362,7 +5394,6 @@ namespace Tests
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(DvSynthGpuAlignmentAtCutsFullPipeline)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DvSynthGpuAlignmentAtCutsFullPipeline)
@@ -5520,7 +5551,6 @@ namespace Tests
 		// the GPU unpack, and the GPU unpack forced to fail. Never a crash or a conversion failure;
 		// black on DM loss and the picture restored; every fallback under "Fallbacks engaged".
 		BEGIN_TEST_METHOD_ATTRIBUTE(DvSynthGpuRobustnessThroughTheRenderer)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DvSynthGpuRobustnessThroughTheRenderer)
@@ -5606,7 +5636,6 @@ namespace Tests
 		// GPU vs CPU tunnel unpack at 4K: the 2160p corpus streamed at its rate (60p and 24p) with
 		// each route; frames dropped, queue and exit latency, and the presentation timing line.
 		BEGIN_TEST_METHOD_ATTRIBUTE(DvSynthGpuUnpackPerformance4K)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DvSynthGpuUnpackPerformance4K)
@@ -6099,7 +6128,6 @@ namespace Tests
 		// candidate stages can be switched off without a rebuild. Reports the hashes and whether the
 		// timeline pictures equal the plain frame; fails only on a missing capture.
 		BEGIN_TEST_METHOD_ATTRIBUTE(NearBlackTimelineVsPlainProbe)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(NearBlackTimelineVsPlainProbe)
@@ -6204,7 +6232,6 @@ namespace Tests
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(ComputeOnceRealClipAcceptance)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(ComputeOnceRealClipAcceptance)
@@ -6302,7 +6329,6 @@ namespace Tests
 		// B4 split (audit T1 Condition #1): Leg 1 (S-3a default-chain with explicit analysis_lane: on) separated from
 		// ComputeOnceRealClipAcceptance so allow-listing the pre-existing B4 hidden-U3 defect never masks Leg 0 (shipping-default) or Leg 2.
 		BEGIN_TEST_METHOD_ATTRIBUTE(ComputeOnceRealClipAcceptance_LaneOnDefaultChain)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(ComputeOnceRealClipAcceptance_LaneOnDefaultChain)
@@ -6350,7 +6376,6 @@ namespace Tests
 		// (duplicates == 0) AND gpu-unattributed == 0, plus zero gaps / hidden copies.
 		// Emits `== ldet-replay ...` rows for tools/check_ldet_replay.py.
 		BEGIN_TEST_METHOD_ATTRIBUTE(LDETRealClipReplaySuite)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(LDETRealClipReplaySuite)
@@ -6627,7 +6652,6 @@ namespace Tests
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(EntranceOnceRealClipAcceptance)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(EntranceOnceRealClipAcceptance)
@@ -7080,7 +7104,6 @@ namespace Tests
 		// absent (automatic: 4 frames) against an explicit 0. Reports lookahead_avg_ms /
 		// lookahead_max_ms from the renderer's pre-render timing lines; asserts only that both ran.
 		BEGIN_TEST_METHOD_ATTRIBUTE(H3LookaheadCostCropSubtitle4K)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(H3LookaheadCostCropSubtitle4K)
@@ -7164,7 +7187,6 @@ namespace Tests
 		// display rate: the gate's old positions, 1.8 s and 3.1 s) and late (5.0 s and 6.5 s), each
 		// twice. Reports the gap pairs made of the two gaps; asserts that the late gaps are repaired.
 		BEGIN_TEST_METHOD_ATTRIBUTE(GateVerifyGapFillEarlyAndSteady)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GateVerifyGapFillEarlyAndSteady)
@@ -7223,7 +7245,6 @@ namespace Tests
 		// crop's first application. A layout other than the settled one before the crop arrives is
 		// what a viewer sees at start-up.
 		BEGIN_TEST_METHOD_ATTRIBUTE(GateVerifyCropLayoutAtStartUp)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GateVerifyCropLayoutAtStartUp)

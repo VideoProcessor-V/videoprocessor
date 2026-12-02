@@ -123,6 +123,8 @@ namespace Tests
 		// unaligned source/destination pointers, odd-mod-8 tail widths, and analytical ground truth.
 		TEST_METHOD(Avx2MatchesScalarBitForBitAcrossEncodingsAlignmentsAndTails)
 		{
+			Assert::IsTrue(CpuFeatures::SupportsAvx2Kernels(),
+				L"x64 test baseline requires AVX2 so ConversionMethod::AVX2 exercises ConvertRowsAVX2");
 			const VideoFrameEncoding encodings[] = {
 				VideoFrameEncoding::R210,
 				VideoFrameEncoding::R10b,

@@ -1209,10 +1209,13 @@ namespace LookAheadWalkTest
 			FakeQueued q12 = OneFrame();
 			q12.sourceSequence = 12;
 			queue2.push_back(q12);
+			const int fillCallsBeforeSeq12 = fillCalls;
 			MotionAhead::AheadView<P1WalkImpl, FakeQueued, FakeClock> view2{ impl, queue2, &clock, rate };
 			MotionAhead::RunQueueWalk(view2);
 			Assert::AreEqual(1ull, impl.vectorEngine.motionProducer->submitted.load(),
 				L"negative control: failed in-place P1 decode must NOT submit seq 12 into private U3");
+			Assert::AreEqual(fillCallsBeforeSeq12 + 1, fillCalls,
+				L"NEW-05(b): failed !LaneGranted() owner fill must be attempted once per frame (never retried on SkipBypass)");
 			Assert::AreEqual(12ull, impl.vectorEngine.motionAheadLastBypassedSeq,
 				L"negative control: bypassed seq 12 must advance motionAheadLastBypassedSeq");
 			Assert::IsTrue(impl.fallbacks.Engaged("motion ahead P1"),

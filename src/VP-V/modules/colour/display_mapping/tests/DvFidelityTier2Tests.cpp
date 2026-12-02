@@ -874,11 +874,13 @@ namespace Tests
 			dmWire.ext.push_back(DvLoopback::Ext::L1(62, Pq12(1000.0), Pq12(100.0)));
 			dmWire.ext.push_back(DvLoopback::Ext::Raw(11, { 0x01, 0x14, 0x00, 0x00 })); // content_type=1, reference_mode=1, wp=4
 			VideoStateComPtr state = MakeTunnelState();
-			VpvDvTunnelSession tunnel; tunnel.ApplyFidelity(true);   // R2-FIX-DVFID L2: the sidecar is built only while a switch is on
+			VpvDvTunnelSession tunnel;
+			tunnel.ApplyFidelity(true);   // R2-FIX-DVFID L2: the sidecar is built only while a switch is on
+			tunnel.ApplyResyncRelatch(true);
 			std::mutex mtx;
 			DvLoopback::PacketHeader hdr{};
 			const std::vector<uint8_t> r210 = PackTunnelR210(dmWire, hdr);
-			const auto analyzed = tunnel.AnalyzeFrame(mtx, state, VideoFrame(r210.data(), 1, 0, nullptr));
+			const auto analyzed = tunnel.AnalyzeFrame(mtx, state, VideoFrame(r210.data(), 1, 0, nullptr), nullptr, 1);
 			Assert::IsTrue(analyzed.dolby.valid && analyzed.dolby.hasL11 && analyzed.dolby.l11ReferenceMode);
 			Assert::AreEqual<uint8_t>(4, analyzed.dolby.l11Whitepoint);
 
@@ -987,19 +989,19 @@ namespace Tests
 			const auto steadyPending = Vpv::Resync::ResyncExtension::TakeDvPending(&host);
 			Assert::IsFalse(steadyPending.relatch || steadyPending.hold, L"steady-state frame must not trigger spurious relatch");
 
-			// Helper mirroring CoreSegments.inl:189 render-thread consumer:
-			int tunnelResetCalls = 0;
-			auto runHostDvPendingStep = [&](VpvDvTunnelSession& sess, DvHostStage& stg)
+			// Helper mirroring CoreSegments.inl render-thread consumer (render thread relatches DvHostStage only;
+			// conversion-thread VpvDvTunnelSession resets DM on queueGeneration changes without mid-prefill wipes):
+			int stageRelatchCalls = 0;
+			int fullRelatchCalls = 0;
+			auto runHostDvPendingStep = [&](DvHostStage& stg)
 			{
 				const VpDvResync::Reader::Pending p = Vpv::Resync::ResyncExtension::TakeDvPending(&host);
 				if (p.relatch)
 				{
 					const bool fullRelatch = (p.counters & VpIndicator::Bit(VpIndicator::kFull)) != 0;
 					if (fullRelatch)
-					{
-						sess.Reset(mtx);
-						++tunnelResetCalls;
-					}
+						++fullRelatchCalls;
+					++stageRelatchCalls;
 					stg.OnDvResyncRelatch(nullptr);
 				}
 				return p;
@@ -1030,31 +1032,34 @@ namespace Tests
 			Assert::IsNotNull(host.resync.GetIndicator().get());
 			host.resync.GetIndicator()->Advance(VpIndicator::kContinuity, VpResync::Cause::GapOther, 3);
 			enqueueAndSeal(3, 1);
-			const auto pHold = runHostDvPendingStep(tunnel, stage);
+			const auto pHold = runHostDvPendingStep(stage);
 			Assert::IsTrue(!pHold.relatch && pHold.hold && pHold.holds == 1);
-			Assert::AreEqual(0, tunnelResetCalls, L"continuity-only slip must hold without resetting tunnel");
+			Assert::AreEqual(0, stageRelatchCalls, L"continuity-only slip must hold without relatching stage");
+			Assert::AreEqual(0, fullRelatchCalls, L"continuity-only slip must not trigger FULL relatch");
 			Assert::IsTrue(stage.HasAuthoritativeDvL1(), L"continuity-only slip must keep DvHostStage latched");
 
-			// Verify tunnel still holds its active DM across a no_md continuation frame:
+			// Verify tunnel still holds its active DM across a no_md continuation frame in generation 1:
 			DvLoopback::PacketHeader hdrNoMd{};
 			hdrNoMd.noMetadata = true;
 			const std::vector<uint8_t> noMdBytes = PackTunnelR210(dmWire, hdrNoMd);
-			Assert::IsTrue(tunnel.AnalyzeFrame(mtx, state, VideoFrame(noMdBytes.data(), 2, 0, nullptr)).dolby.valid,
+			Assert::IsTrue(tunnel.AnalyzeFrame(mtx, state, VideoFrame(noMdBytes.data(), 2, 0, nullptr), nullptr, 1).dolby.valid,
 				L"tunnel lock remains intact across continuity hold");
 
 			// (b) kSettingsOutput -> Relatch stage curve/switches WITHOUT dropping tunnel lock!
 			host.resync.GetIndicator()->Advance(VpIndicator::kSettingsOutput, VpResync::Cause::None, 4);
 			enqueueAndSeal(4, 1);
-			const auto pSettings = runHostDvPendingStep(tunnel, stage);
+			const auto pSettings = runHostDvPendingStep(stage);
 			Assert::IsTrue(pSettings.relatch && (pSettings.counters & VpIndicator::Bit(VpIndicator::kSettingsOutput)) != 0);
 			Assert::IsTrue((pSettings.counters & VpIndicator::Bit(VpIndicator::kFull)) == 0);
-			Assert::AreEqual(0, tunnelResetCalls, L"kSettingsOutput must relatch curve without resetting tunnel lock");
+			Assert::AreEqual(1, stageRelatchCalls, L"kSettingsOutput must relatch DvHostStage");
+			Assert::AreEqual(0, fullRelatchCalls, L"kSettingsOutput must relatch curve without FULL tunnel reset");
 			Assert::IsFalse(stage.HasAuthoritativeDvL1(), L"OnDvResyncRelatch clears stale authoritativeDvL1");
 			Assert::IsFalse(stage.LastFrameSceneRefresh(), L"OnDvResyncRelatch clears stale lastFrameSceneRefresh");
-			Assert::IsTrue(tunnel.AnalyzeFrame(mtx, state, VideoFrame(noMdBytes.data(), 3, 0, nullptr)).dolby.valid,
+			Assert::IsTrue(tunnel.AnalyzeFrame(mtx, state, VideoFrame(noMdBytes.data(), 3, 0, nullptr), nullptr, 1).dolby.valid,
 				L"tunnel session retains active DM across kSettingsOutput relatch");
 
-			// (c) FULL resync (QueueEvent::Flush generation 2) -> resets BOTH tunnel AND DvHostStage!
+			// (c) FULL resync (QueueEvent::Flush generation 2) -> relatches DvHostStage on render thread AND
+			// resets tunnel DM on conversion thread at generation boundary 1 -> 2!
 			DvFidLegacy::Frame(stage, dvImg, &analyzed.dolby, &cutExt, true, true, 4, nullptr);
 			Assert::IsTrue(stage.HasAuthoritativeDvL1());
 			RendererExtension::QueueFacts qf{};
@@ -1065,12 +1070,12 @@ namespace Tests
 			qf.text = "hdmi mode change";
 			resyncExt.OnQueue(qf);
 			enqueueAndSeal(5, 2);
-			const auto pFull = runHostDvPendingStep(tunnel, stage);
+			const auto pFull = runHostDvPendingStep(stage);
 			Assert::IsTrue(pFull.relatch && (pFull.counters & VpIndicator::Bit(VpIndicator::kFull)) != 0);
-			Assert::AreEqual(1, tunnelResetCalls, L"FULL resync must reset VpvDvTunnelSession");
+			Assert::AreEqual(1, fullRelatchCalls, L"FULL resync must report kFull relatch on render thread");
 			Assert::IsFalse(stage.HasAuthoritativeDvL1(), L"FULL resync must relatch DvHostStage");
-			Assert::IsFalse(tunnel.AnalyzeFrame(mtx, state, VideoFrame(noMdBytes.data(), 4, 0, nullptr)).dolby.valid,
-				L"after FULL tunnel reset, a no_md packet without fresh DM has no retained metadata");
+			Assert::IsFalse(tunnel.AnalyzeFrame(mtx, state, VideoFrame(noMdBytes.data(), 4, 0, nullptr), nullptr, 2).dolby.valid,
+				L"after generation 1 -> 2 conversion-thread DM reset, a no_md packet without fresh DM has no retained metadata");
 
 			// (d) Negative control: Shadow / Original modes never emit TakeDvPending actions:
 			applyMode("shadow", false);
@@ -1078,6 +1083,300 @@ namespace Tests
 			enqueueAndSeal(6, 2);
 			const auto pShadow = Vpv::Resync::ResyncExtension::TakeDvPending(&host);
 			Assert::IsFalse(pShadow.relatch || pShadow.hold, L"negative control: shadow mode never drives TakeDvPending");
+		}
+
+		// Seg-01 NEW-01 regression + negative controls:
+		// Conversion thread prefills frames 1..5 (frame 1 full DM, frames 2..6 noMetadata=true) BEFORE frame 1
+		// seals on the render thread (stamping start-of-stream Cause::Start kFull). Render thread must NOT wipe
+		// VpvDvTunnelSession mid-prefill; frame 6 must retain valid DM, frames 2..5 must succeed in UnpackPicture
+		// (even after a later generation-2 DM/state transition), and an unprotected session calling Reset() at
+		// frame-1 seal must fail both checks on the exact same inputs.
+		TEST_METHOD(PrefillAheadOfRenderSealKeepsTunnelDmAndCpuUnpackAlive)
+		{
+			using namespace DvFidelityTier2Support;
+			DvLoopback::DmFields dmWire = DvLoopback::DmFields::Ipt();
+			dmWire.ext.push_back(DvLoopback::Ext::L1(62, Pq12(1000.0), Pq12(100.0)));
+			dmWire.ext.push_back(DvLoopback::Ext::Raw(11, { 0x01, 0x14, 0x00, 0x00 }));
+			VideoStateComPtr state = MakeTunnelState();
+			DvLoopback::PacketHeader hdrFull{};
+			const std::vector<uint8_t> frame1Bytes = PackTunnelR210(dmWire, hdrFull);
+			DvLoopback::PacketHeader hdrNoMd{};
+			hdrNoMd.noMetadata = true;
+			const std::vector<uint8_t> noMdBytes = PackTunnelR210(dmWire, hdrNoMd);
+
+			std::mutex mtx;
+			VpvDvTunnelSession refSession;
+			std::vector<BYTE> expectedPixels;
+			// Prime refSession with frame 1's full DM so frame 2's noMetadata packet unpacks as PICTURE (not BLACK):
+			Assert::IsTrue(refSession.AnalyzeFrame(mtx, state, VideoFrame(frame1Bytes.data(), 1, 0, nullptr), nullptr, 1).dolby.valid);
+			const auto refFmt = refSession.FormatFrame(mtx, state, VideoFrame(noMdBytes.data(), 2, 0, nullptr), expectedPixels, nullptr, 1);
+			Assert::IsTrue(refFmt.contract.IsValid() && refFmt.dolby.valid);
+			Assert::IsFalse(expectedPixels.empty());
+
+			// Set up real ResyncExtension host with resync_event=on + dv_resync_relatch=on:
+			struct FakeHost
+			{
+				VpResync::Shadow resync;
+				VpResync::Drive resyncDrive;
+				Vpv::Resync::HostBinding binding{ this, resync, resyncDrive };
+			};
+			Vpv::Resync::ResyncExtension resyncExt;
+			FakeHost host;
+			RendererExtension::LifecycleFacts lf{};
+			lf.host = &host;
+			lf.kind = RendererExtension::Lifecycle::SettingsApplied;
+			lf.subject = "on";
+			lf.code = 0;
+			resyncExt.OnLifecycle(lf);
+			Vpv::Resync::ResyncExtension::SetDvRelatchWired(&host, true);
+
+			FallbackRegistry reg;
+			DvHostStage stage(NoShaderLoader(), reg.Engage(), reg.Release());
+			VpvDvTunnelSession tunnel;
+			tunnel.ApplyFidelity(true);
+			tunnel.ApplyResyncRelatch(true);
+
+			// Conversion thread prefills frames 1..5 in generation 1 BEFORE frame 1 seals on render thread:
+			std::vector<bool> prefillHighAligned(5, false);
+			for (int64_t seq = 1; seq <= 5; ++seq)
+			{
+				RendererExtension::IngressContext ic{};
+				ic.host = &host;
+				ic.seq = seq;
+				ic.queueGeneration = 1;
+				ic.stateKey = 0x2000;
+				ic.formatKey = 9;
+				ic.frameCounter = seq;
+				ic.timestamp = seq * 1001;
+				ic.ticksPerSecond = 24000;
+				ic.measuredRateHz = 23.976;
+				resyncExt.OnIngress(ic);
+
+				const std::vector<uint8_t>& bytes = (seq == 1) ? frame1Bytes : noMdBytes;
+				const auto out = tunnel.AnalyzeFrame(mtx, state, VideoFrame(bytes.data(), static_cast<uint64_t>(seq), 0, nullptr), nullptr, 1);
+				Assert::IsTrue(out.result == VpvDolbyVisionTunnelFormatter::FrameResult::PICTURE);
+				Assert::IsTrue(out.dolby.valid && out.dolby.hasL11 && out.dolby.l11Whitepoint == 4,
+					L"prefill frames 1..5 must latch and retain valid DM");
+				prefillHighAligned[static_cast<size_t>(seq - 1)] = out.highAligned;
+			}
+
+			// Render thread now seals frame 1 (Cause::Start kFull) and runs fixed CoreSegments.inl logic
+			// (relatches DvHostStage only; does NOT wipe conversion-thread VpvDvTunnelSession):
+			RendererExtension::FrameContext fc{};
+			fc.host = &host;
+			fc.phase = RendererExtension::FramePhase::Begin;
+			fc.seq = 1;
+			Assert::IsFalse(resyncExt.OnFrame(fc));
+			const auto startPending = Vpv::Resync::ResyncExtension::TakeDvPending(&host);
+			Assert::IsTrue(startPending.relatch && (startPending.counters & VpIndicator::Bit(VpIndicator::kFull)) != 0,
+				L"premise: frame 1 seal fires Cause::Start kFull");
+			stage.OnDvResyncRelatch(nullptr);
+
+			// Frame 6 (noMetadata=true, still generation 1) analyzed AFTER frame 1 sealed must retain valid DM:
+			const auto frame6 = tunnel.AnalyzeFrame(mtx, state, VideoFrame(noMdBytes.data(), 6, 0, nullptr), nullptr, 1);
+			Assert::IsTrue(frame6.result == VpvDolbyVisionTunnelFormatter::FrameResult::PICTURE);
+			Assert::IsTrue(frame6.dolby.valid && frame6.dolby.hasL11 && frame6.dolby.l11Whitepoint == 4,
+				L"NEW-01: frame 6 noMetadata continuation after frame-1 Start kFull seal must retain valid DM");
+
+			// Already-queued frames 2..5 taking CPU fallback UnpackPicture must all succeed and match FormatFrame bit-for-bit:
+			for (size_t idx = 1; idx < 5; ++idx)
+			{
+				std::vector<BYTE> unpacked;
+				Assert::IsTrue(tunnel.UnpackPicture(mtx, noMdBytes.data(), VideoFrameEncoding::R210,
+					static_cast<size_t>(state->BytesPerRow()), static_cast<int>(kTunnelW), static_cast<int>(kTunnelH),
+					prefillHighAligned[idx], unpacked),
+					L"NEW-01: prefilled dvTunnelRaw frames 2..5 must succeed in UnpackPicture after frame-1 seal");
+				Assert::IsTrue(unpacked == expectedPixels, L"UnpackPicture output must match FormatFrame bit-for-bit");
+			}
+
+			// Generation 2 arrives on conversion thread with the SAME VideoState: generationChanged alone must
+			// wipe stale gen-1 DM so a gen-2 noMetadata packet without fresh DM has !dolby.valid:
+			const auto gen2Out = tunnel.AnalyzeFrame(mtx, state, VideoFrame(noMdBytes.data(), 7, 0, nullptr), nullptr, 2);
+			Assert::IsFalse(gen2Out.dolby.valid,
+				L"NEW-01: generation 2 transition on conversion thread must wipe stale gen-1 DM even with unchanged VideoState");
+
+			// Generation 3 changes VideoState raster (320x100, DisplayMode requires >= 100x100): already-queued
+			// gen-1 640x120 dvTunnelRaw frames STILL unpack cleanly via explicit geometry without depending on m_state->videoState!
+			VideoStateComPtr stateGen3 = new VideoState();
+			stateGen3->valid = true;
+			stateGen3->displayMode = std::make_shared<DisplayMode>(320, 100, false, 24000, 1001);
+			stateGen3->videoFrameEncoding = VideoFrameEncoding::R210;
+			stateGen3->dolbyVisionTunnel = true;
+			std::vector<uint8_t> blankGen3(static_cast<size_t>(stateGen3->BytesPerRow()) * 100u, 0u);
+			const auto gen3Out = tunnel.AnalyzeFrame(mtx, stateGen3, VideoFrame(blankGen3.data(), 8, 0, nullptr), nullptr, 3);
+			Assert::IsFalse(gen3Out.dolby.valid);
+			std::vector<BYTE> postGen3Unpack;
+			Assert::IsTrue(tunnel.UnpackPicture(mtx, noMdBytes.data(), VideoFrameEncoding::R210,
+				static_cast<size_t>(state->BytesPerRow()), static_cast<int>(kTunnelW), static_cast<int>(kTunnelH),
+				prefillHighAligned[1], postGen3Unpack),
+				L"NEW-01: already-queued gen-1 dvTunnelRaw frame must still unpack after gen-2/3 DM and state transitions");
+			Assert::IsTrue(postGen3Unpack == expectedPixels);
+
+			// In-test negative control: calling the old render-thread Reset(mtx) at frame-1 seal breaks BOTH
+			// frame 6 DM continuity AND in-flight frame 2..5 UnpackPicture on the exact same prefill inputs:
+			VpvDvTunnelSession oldBuggyTunnel;
+			oldBuggyTunnel.ApplyFidelity(true);
+			oldBuggyTunnel.ApplyResyncRelatch(true);
+			for (int64_t seq = 1; seq <= 5; ++seq)
+			{
+				const std::vector<uint8_t>& bytes = (seq == 1) ? frame1Bytes : noMdBytes;
+				const auto out = oldBuggyTunnel.AnalyzeFrame(mtx, state, VideoFrame(bytes.data(), static_cast<uint64_t>(seq), 0, nullptr), nullptr, 1);
+				Assert::IsTrue(out.dolby.valid);
+			}
+			oldBuggyTunnel.Reset(mtx);   // old buggy CoreSegments.inl render-thread call at frame-1 Start kFull
+			std::vector<BYTE> failedUnpack;
+			Assert::IsFalse(oldBuggyTunnel.UnpackPicture(mtx, noMdBytes.data(), VideoFrameEncoding::R210,
+				static_cast<size_t>(state->BytesPerRow()), static_cast<int>(kTunnelW), static_cast<int>(kTunnelH),
+				prefillHighAligned[1], failedUnpack),
+				L"negative control: old render-thread Reset() breaks in-flight UnpackPicture");
+			const auto brokenFrame6 = oldBuggyTunnel.AnalyzeFrame(mtx, state, VideoFrame(noMdBytes.data(), 6, 0, nullptr), nullptr, 1);
+			Assert::IsFalse(brokenFrame6.dolby.valid,
+				L"negative control: old render-thread Reset() wipes DM so frame 6 noMetadata fails with !dolby.valid");
+		}
+
+		// Seg-01 NEW-02 regression + negative controls:
+		// 1. Enabling dv_resync_relatch (SetDvRelatchWired false -> true) mid-stream must NOT fire an ancient
+		//    unconsumed seq=1 Start kFull.
+		// 2. Switching resync_event on -> shadow -> on must NOT resurrect an unconsumed DV pending mask from
+		//    before leaving Driving().
+		TEST_METHOD(DvPendingClearedOnModeSwitchAndMidStreamRelatchEnable)
+		{
+			struct FakeHost
+			{
+				VpResync::Shadow resync;
+				VpResync::Drive resyncDrive;
+				Vpv::Resync::HostBinding binding{ this, resync, resyncDrive };
+			};
+			Vpv::Resync::ResyncExtension resyncExt;
+			FakeHost host;
+			auto applyMode = [&](const char* mode)
+			{
+				RendererExtension::LifecycleFacts lf{};
+				lf.host = &host;
+				lf.kind = RendererExtension::Lifecycle::SettingsApplied;
+				lf.subject = mode;
+				lf.code = 0;
+				resyncExt.OnLifecycle(lf);
+			};
+			auto enqueueAndSeal = [&](int64_t seq, int64_t gen)
+			{
+				RendererExtension::IngressContext ic{};
+				ic.host = &host;
+				ic.seq = seq;
+				ic.queueGeneration = gen;
+				ic.stateKey = 0x2000;
+				ic.formatKey = 9;
+				ic.frameCounter = seq;
+				ic.timestamp = seq * 1001;
+				ic.ticksPerSecond = 24000;
+				ic.measuredRateHz = 23.976;
+				resyncExt.OnIngress(ic);
+				RendererExtension::FrameContext fc{};
+				fc.host = &host;
+				fc.phase = RendererExtension::FramePhase::Begin;
+				fc.seq = seq;
+				Assert::IsFalse(resyncExt.OnFrame(fc));
+			};
+
+			// 1. resync_event=on while dv_resync_relatch=off (default): seq=1 Start FULL seals without TakeDvPending.
+			applyMode("on");
+			enqueueAndSeal(1, 1);
+			enqueueAndSeal(2, 1);
+			enqueueAndSeal(3, 1);
+			// Live mid-stream enable of dv_resync_relatch (false -> true) must discard the stale seq=1 Start FULL:
+			Vpv::Resync::ResyncExtension::SetDvRelatchWired(&host, true);
+			const auto afterLiveEnable = Vpv::Resync::ResyncExtension::TakeDvPending(&host);
+			Assert::IsFalse(afterLiveEnable.relatch || afterLiveEnable.hold,
+				L"NEW-02: mid-stream SetDvRelatchWired(true) must not fire ancient seq=1 Start kFull");
+
+			// Negative control 1: a fresh FULL resync AFTER enabling dv_resync_relatch MUST fire normally.
+			RendererExtension::QueueFacts qf2{};
+			qf2.host = &host;
+			qf2.kind = RendererExtension::QueueEvent::Flush;
+			qf2.generation = 2;
+			qf2.frames = 32;
+			qf2.text = "live flush";
+			resyncExt.OnQueue(qf2);
+			enqueueAndSeal(4, 2);
+			const auto postEnableFull = Vpv::Resync::ResyncExtension::TakeDvPending(&host);
+			Assert::IsTrue(postEnableFull.relatch && (postEnableFull.counters & VpIndicator::Bit(VpIndicator::kFull)) != 0,
+				L"negative control: post-enable FULL resync must still be delivered");
+			Assert::AreEqual<uint64_t>(4u, postEnableFull.seq);
+
+			// 2. Latch an unconsumed FULL while Driving(), leave to shadow, return to on: stale pending must be gone.
+			RendererExtension::QueueFacts qf3{};
+			qf3.host = &host;
+			qf3.kind = RendererExtension::QueueEvent::Flush;
+			qf3.generation = 3;
+			qf3.frames = 32;
+			qf3.text = "pre-shadow flush";
+			resyncExt.OnQueue(qf3);
+			enqueueAndSeal(5, 3);
+			// Intentionally do NOT take pending before leaving Driving().
+			applyMode("shadow");
+			applyMode("on");
+			const auto afterModeBounce = Vpv::Resync::ResyncExtension::TakeDvPending(&host);
+			Assert::IsFalse(afterModeBounce.relatch || afterModeBounce.hold,
+				L"NEW-02: on -> shadow -> on must clear unconsumed DV pending mask");
+
+			// Negative control 2: a fresh FULL sealed after returning to `on` MUST fire normally.
+			RendererExtension::QueueFacts qf4{};
+			qf4.host = &host;
+			qf4.kind = RendererExtension::QueueEvent::Flush;
+			qf4.generation = 4;
+			qf4.frames = 32;
+			qf4.text = "post-return flush";
+			resyncExt.OnQueue(qf4);
+			enqueueAndSeal(6, 4);
+			const auto postReturnFull = Vpv::Resync::ResyncExtension::TakeDvPending(&host);
+			Assert::IsTrue(postReturnFull.relatch && (postReturnFull.counters & VpIndicator::Bit(VpIndicator::kFull)) != 0,
+				L"negative control: fresh FULL after returning to on must still be delivered");
+			Assert::AreEqual<uint64_t>(6u, postReturnFull.seq);
+
+			// 3. Audit #671 MEDIUM-01: same-frame transitions (R12B -> R210 kFull, dv_display_mapping original -> vp
+			//    kSettingsOutput) seal frame N BEFORE CoreSegments.inl calls SetDvRelatchWired(true) + TakeDvPending();
+			//    SetDvRelatchWired(false -> true) must preserve same-frame (seq == lastSealedSeq) events while still
+			//    discarding stale events from earlier frames (seq < lastSealedSeq).
+			// (3a) Same-frame R12B -> R210 format-switch kFull on frame 7:
+			Vpv::Resync::ResyncExtension::SetDvRelatchWired(&host, false);
+			(void)Vpv::Resync::ResyncExtension::TakeDvPending(&host);
+			RendererExtension::QueueFacts qf5{};
+			qf5.host = &host;
+			qf5.kind = RendererExtension::QueueEvent::Flush;
+			qf5.generation = 5;
+			qf5.frames = 32;
+			qf5.text = "r12b to r210 switch";
+			resyncExt.OnQueue(qf5);
+			enqueueAndSeal(7, 5);
+			Vpv::Resync::ResyncExtension::SetDvRelatchWired(&host, true);
+			const auto sameFrameFull = Vpv::Resync::ResyncExtension::TakeDvPending(&host);
+			Assert::IsTrue(sameFrameFull.relatch && (sameFrameFull.counters & VpIndicator::Bit(VpIndicator::kFull)) != 0,
+				L"MEDIUM-01: same-frame R12B -> R210 kFull must NOT be swallowed by SetDvRelatchWired(true)");
+			Assert::AreEqual<uint64_t>(7u, sameFrameFull.seq);
+
+			// (3b) Same-frame dv_display_mapping original -> vp kSettingsOutput on frame 9:
+			Vpv::Resync::ResyncExtension::SetDvRelatchWired(&host, false);
+			enqueueAndSeal(8, 5);
+			(void)Vpv::Resync::ResyncExtension::TakeDvPending(&host);
+			Assert::IsNotNull(host.resync.GetIndicator().get());
+			host.resync.GetIndicator()->Advance(VpIndicator::kSettingsOutput, VpResync::Cause::None, 9);
+			enqueueAndSeal(9, 5);
+			Vpv::Resync::ResyncExtension::SetDvRelatchWired(&host, true);
+			const auto sameFrameSettings = Vpv::Resync::ResyncExtension::TakeDvPending(&host);
+			Assert::IsTrue(sameFrameSettings.relatch && (sameFrameSettings.counters & VpIndicator::Bit(VpIndicator::kSettingsOutput)) != 0,
+				L"MEDIUM-01: same-frame original -> vp kSettingsOutput must NOT be swallowed by SetDvRelatchWired(true)");
+			Assert::AreEqual<uint64_t>(9u, sameFrameSettings.seq);
+
+			// (3c) Negative control: an older unconsumed event (seq=10) followed by steady frame 11 (seq < lastSealedSeq)
+			//      IS still discarded when SetDvRelatchWired transitions false -> true on frame 11:
+			Vpv::Resync::ResyncExtension::SetDvRelatchWired(&host, false);
+			host.resync.GetIndicator()->Advance(VpIndicator::kSettingsOutput, VpResync::Cause::None, 10);
+			enqueueAndSeal(10, 5);   // intentionally not drained
+			enqueueAndSeal(11, 5);
+			Vpv::Resync::ResyncExtension::SetDvRelatchWired(&host, true);
+			const auto staleEarlierFrame = Vpv::Resync::ResyncExtension::TakeDvPending(&host);
+			Assert::IsFalse(staleEarlierFrame.relatch || staleEarlierFrame.hold,
+				L"negative control: stale earlier-frame pending (seq 10 < lastSealedSeq 11) must still be discarded");
 		}
 	};
 

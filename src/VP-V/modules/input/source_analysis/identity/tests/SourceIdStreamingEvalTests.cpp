@@ -13,7 +13,7 @@
 //   events.csv   every ABR event: detection time and the boundary time
 //   engages.csv  every change of the re-base factor, per lane
 //   notices.csv  every fired one-time notice
-// No hard assertions beyond "it ran": the numbers are the result (RESULTS.md), not a pass/fail gate.
+// Enforces hard per-frame finiteness and (0, 1] snapshot/record ratio bounds plus zero false upscale latches on native ABR reels during replay; full metrics are scored in RESULTS.md.
 #include "pch.h"
 #include "CppUnitTest.h"
 

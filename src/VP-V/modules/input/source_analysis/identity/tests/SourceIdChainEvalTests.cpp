@@ -25,8 +25,8 @@
 // plus <out>\reels_done.csv (one appended row per finished reel). A restart skips completed reels. Between reels the harness honours
 // <out>\STOP (ends the run cleanly), pauses while D:\codex\build-slots\PRIORITY exists (integration builds first), warns once about a
 // D:\codex\GPU-QUIET marker, and stops when the output drive has less than 40 GB free.
-// No hard assertions beyond "every selected reel decoded its frames": the numbers are the result, scored by
-// tools/eval/source_id/score_identity.py. Deterministic: source time = frame index / reel rate, no wall clock enters a decision.
+// Enforces hard per-frame finiteness and (0, 1] ratio bounds plus zero false upscale latches on native-only reels
+// during replay; full accuracy metrics are scored by tools/eval/source_id/score_identity.py. Deterministic: source time = frame index / reel rate, no wall clock enters a decision.
 #include "pch.h"
 #include "CppUnitTest.h"
 

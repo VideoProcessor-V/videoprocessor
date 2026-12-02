@@ -1597,7 +1597,6 @@ namespace TextureRestoreTestsNs
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreGpuTiming)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(TextureRestoreGpuTiming)
 		{
@@ -2461,20 +2460,99 @@ namespace TextureRestoreTestsNs
 					TexGuard t1(gpu, UploadLuma(gpu, f1));
 					Assert::IsTrue(t0.tex && t1.tex);
 
-					P11MemoRig rig(gpu);
+					// HIGH-NEW-01: bind a real AnalysisLane LaneSlotSource (LaneBound() == true) serving uncropped
+					// full-frame kP10GrainSplit (matching LaneGpuGrainKernel.cpp) PLUS GrainSplit::Gpu::VariantOwner
+					// over SourcePlanes with empty container crop (matching P5 hardcoded letterbox/pillarbox bars).
 					const pl_frame pf0 = LumaFrame(t0.tex), pf1 = LumaFrame(t1.tex);
 					const double cu = VpvGpu::CodeUnit(t0.tex, pf0.repr.bits, 10);
-					const double trScale = TextureRestore::Scale(H);
-					const int ax0 = useCropRect ? c.x0 : 0, ay0 = useCropRect ? c.y0 : 0;
-					const int ax1 = useCropRect ? c.x1 : W, ay1 = useCropRect ? c.y1 : H;
-					rig.OfferP10(dev.dispatch, 2001u, t0.tex, cu, trScale, ax0, ay0, ax1, ay1);
-					rig.OfferP10(dev.dispatch, 2002u, t1.tex, cu, trScale, ax0, ay0, ax1, ay1);
+					const int laneB = RegionEvidence::BlockSizeFor(H);
+					const double laneScale = static_cast<double>(laneB) / 16.0;
+					const VpSkeleton::VariantKey laneKey = GrainSplit::Gpu::VariantFor(W, H, laneScale, 10);
+
+					struct SplitGuard {
+						pl_gpu g; GrainSplit::Gpu::Splitter s;
+						explicit SplitGuard(pl_gpu gpuIn) : g(gpuIn) {}
+						~SplitGuard() { s.Release(g); }
+						SplitGuard(const SplitGuard&) = delete;
+						SplitGuard& operator=(const SplitGuard&) = delete;
+					};
+					SplitGuard laneSplit0(gpu), laneSplit1(gpu);
+					GrainSplit::Gpu::Options lopt0, lopt1;
+					lopt0.seq = 2001u; lopt0.storage = GrainSplit::Storage::Compact;
+					lopt1.seq = 2002u; lopt1.storage = GrainSplit::Storage::Compact;
+					Assert::IsTrue(laneSplit0.s.Compute(gpu, dev.dispatch, t0.tex, 0, cu, laneScale, laneB, GrainSplit::DefaultParams(), lopt0));
+					Assert::IsTrue(laneSplit1.s.Compute(gpu, dev.dispatch, t1.tex, 0, cu, laneScale, laneB, GrainSplit::DefaultParams(), lopt1));
+					auto laneFrame0 = std::make_shared<GrainSplit::Gpu::Frame>(laneSplit0.s.Out());
+					auto laneFrame1 = std::make_shared<GrainSplit::Gpu::Frame>(laneSplit1.s.Out());
+
+					Vpv::Skeleton::OwnerGpuDevice ownerDev(gpu);
+					VpSkeleton::SkeletonMemo memo;
+					GrainSplit::Gpu::VariantOwner grainOwner;
+					int laneToken = 0, laneP10Reads = 0, fakeTexSetTag = 0x7011;
+					struct MemoGuard {
+						VpSkeleton::SkeletonMemo& m;
+						Vpv::Skeleton::OwnerGpuDevice& d;
+						const void* tok;
+						~MemoGuard()
+						{
+							m.UnbindLane(tok);
+							m.ReleaseGpuSpots();
+							Vpv::Capture::SourcePlanes::Forget(&m);
+							d.Release();
+						}
+					} memoGuard{ memo, ownerDev, &laneToken };
+
+					memo.SetHost(&memo);
+					memo.SetRenderThread(std::this_thread::get_id());
+					memo.SetGpuDispatcherPresent(true);
+					memo.SetGpuBudget(true, uint64_t(1) << 28);
+					memo.SetGpuDevice(&ownerDev);
+					Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu,
+						Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill()) == VpSkeleton::SkeletonMemo::Registration::Registered);
+					Assert::IsTrue(grainOwner.Register(memo, W, H) == VpSkeleton::SkeletonMemo::Registration::Registered);
+
+					VpSkeleton::LaneSlotSource laneSrc;
+					laneSrc.token = &laneToken;
+					laneSrc.read = [laneFrame0, laneFrame1, &laneP10Reads, &fakeTexSetTag, W, H](
+						VpSkeleton::ProductId id, uint64_t seq, VpSkeleton::AcquireForm form, VpSkeleton::LaneSlotSource::Read* out) -> VpSkeleton::LaneSlotSource::State {
+						if (id != VpSkeleton::kP10GrainSplit || form != VpSkeleton::AcquireForm::Gpu)
+							return VpSkeleton::LaneSlotSource::State::NotLaneProduct;
+						std::shared_ptr<GrainSplit::Gpu::Frame> chosen = (seq == 2001u) ? laneFrame0 : (seq == 2002u ? laneFrame1 : nullptr);
+						if (!chosen)
+							return VpSkeleton::LaneSlotSource::State::Absent;
+						++laneP10Reads;
+						out->gpu.resource = static_cast<void*>(chosen.get());
+						out->gpu.textureSet = &fakeTexSetTag;
+						out->gpu.keepAlive = chosen;
+						out->gpu.width = static_cast<uint32_t>(W);
+						out->gpu.height = static_cast<uint32_t>(H);
+						out->gpu.seq = seq;
+						return VpSkeleton::LaneSlotSource::State::Present;
+					};
+					laneSrc.matchesVariant = [laneKey](VpSkeleton::ProductId id, VpSkeleton::VariantKey v) -> bool {
+						return id == VpSkeleton::kP10GrainSplit && v == laneKey;
+					};
+					memo.BindLane(std::move(laneSrc), {});
+					Assert::IsTrue(memo.LaneBound(), L"HIGH-NEW-01 precondition: AnalysisLane must be bound");
+
+					auto offerSource = [&](uint64_t seq, pl_tex tx, const pl_frame& pf) {
+						Vpv::Capture::SourcePlaneSet set;
+						set.seq = seq;
+						set.planes = 1;
+						set.tex[0] = tx;
+						set.components[0] = 1;
+						set.rgb = false;
+						set.repr = pf.repr;
+						set.crop = {};   // P5 hardcoded bars: container renderImage.crop is empty
+						set.origin = "texture_restore active-picture crop test";
+						Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&memo, set));
+					};
 
 					ModGuard mod(gpu);
 					TextureRestore::Params p0 = Frame(2001u, 2.0);
 					TextureRestore::Params p1 = Frame(2002u, 2.0);
 					p0.sceneReader = p1.sceneReader = &NoCutReader;
-					p0.memo = p1.memo = &rig.memo;
+					p0.memo = p1.memo = &memo;
 					p0.fieldScale = p0.fieldScaleX = c.fieldScale;
 					p1.fieldScale = p1.fieldScaleX = c.fieldScale;
 					if (useCropRect)
@@ -2483,14 +2561,32 @@ namespace TextureRestoreTestsNs
 						p1.picture = picRect;
 					}
 					pl_frame o0{}, o1{}, oForeign{};
+					offerSource(2001u, t0.tex, pf0);
 					Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, pf0, p0, o0), Wide(mod.mod.LastError()).c_str());
+					offerSource(2002u, t1.tex, pf1);
 					Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, pf1, p1, o1), Wide(mod.mod.LastError()).c_str());
 					Assert::IsTrue(o1.planes[0].texture != t1.tex,
-						Wide(std::string(c.name) + ": active P10 restoration must produce a restored output plane").c_str());
-					Assert::AreEqual(2ull, mod.mod.P11EnergyHits(),
-						Wide(std::string(c.name) + ": P10 block-stats path counts 2 energy hits").c_str());
-					Assert::AreEqual(0ull, mod.mod.P11EnergyFallbacks(),
-						Wide(std::string(c.name) + ": P10 block-stats path records 0 fallbacks").c_str());
+						Wide(std::string(c.name) + ": active restoration must produce a restored output plane").c_str());
+					if (useCropRect)
+					{
+						Assert::AreEqual(0, laneP10Reads,
+							Wide(std::string(c.name) + ": HIGH-NEW-01 cropped frame must NOT acquire uncropped LaneSlot P10").c_str());
+						Assert::AreEqual(uint64_t(0), grainOwner.Computes(),
+							Wide(std::string(c.name) + ": HIGH-NEW-01 cropped frame must NOT invoke uncropped VariantOwner P10").c_str());
+						Assert::AreEqual(0ull, mod.mod.P11EnergyHits(),
+							Wide(std::string(c.name) + ": HIGH-NEW-01 cropped on-plane fallback must NOT silently count P11/P10 hits").c_str());
+						Assert::AreEqual(2ull, mod.mod.P11EnergyFallbacks(),
+							Wide(std::string(c.name) + ": HIGH-NEW-01 cropped on-plane fallback must record 2 visible fallbacks").c_str());
+						Assert::IsTrue(mod.mod.LastP11EnergyFallback().find("active-picture crop") != std::string::npos,
+							Wide(std::string(c.name) + ": HIGH-NEW-01 must record active-picture crop fallback reason, got: " + mod.mod.LastP11EnergyFallback()).c_str());
+					}
+					else
+					{
+						Assert::AreEqual(2, laneP10Reads,
+							Wide(std::string(c.name) + ": negative control uncropped frame genuinely acquires bound LaneSlot P10").c_str());
+						Assert::AreEqual(2ull, mod.mod.P11EnergyHits(),
+							Wide(std::string(c.name) + ": negative control uncropped frame counts 2 P10 energy hits").c_str());
+					}
 					outMain = Download(gpu, o1.planes[0].texture);
 
 					// Exercise ApplyForeign on the exact same barred plane with identical active picture.
@@ -2559,6 +2655,137 @@ namespace TextureRestoreTestsNs
 							std::fabs(uncroppedBlack.at(x, y) - uncroppedBright.at(x, y)));
 				Assert::IsTrue(maxUncroppedEdgeBleed > 1.0,
 					Wide(std::string(c.name) + ": negative control (uncropped) exhibits bar-edge contamination (>1.0 code)").c_str());
+			}
+
+			// HIGH-NEW-01 border-grain N > 0 preservation & uncropped LaneSlot N -> 0 collapse negative control:
+			// At H = 768, BlockSizeFor(768) == 16 (matching 1080p production block size; 5x5 NMIN halo = 32 px).
+			// On a soft low-frequency background (F < FOCUS_LO -> texture boost w == 0) + attenuated film grain
+			// bounded by flat black letterbox bars (y < 48, y >= 720):
+			//  - Cropped path (params.picture set) skips uncropped LaneSlot P10 (0 lane reads, 2 visible fallbacks),
+			//    preserves border N > 0 within 32 px of the bar edge (y in [54, 64)), and restores border grain;
+			//  - Same-input uncropped negative control acquires uncropped LaneSlot P10 (2 lane reads), whose flat-bar
+			//    5x5 NMIN halo collapses border N -> 0 and kills border grain restoration while far interior still restores.
+			{
+				const int BW = 96, BH = 768, barY = 48;
+				Assert::AreEqual(16, RegionEvidence::BlockSizeFor(BH), L"HIGH-NEW-01 precondition: 16 px lane block size");
+				Image bg(BW, BH);
+				for (int y = 0; y < BH; ++y)
+					for (int x = 0; x < BW; ++x)
+						bg.at(x, y) = 512.0 + 120.0 * std::sin(2.0 * 3.14159265358979323846 * static_cast<double>(x) / 32.0);
+				std::mt19937 gRng(9104u);
+				Image g0 = Quantised(Sum(bg, Grain(BW, BH, 2.5 * kCode8, false, gRng)));
+				Image g1 = Quantised(Sum(bg, Grain(BW, BH, 1.2 * kCode8, false, gRng)));
+				for (int y = 0; y < BH; ++y)
+					if (y < barY || y >= BH - barY)
+						for (int x = 0; x < BW; ++x)
+						{
+							g0.at(x, y) = 64.0;
+							g1.at(x, y) = 64.0;
+						}
+				TexGuard gt0(gpu, UploadLuma(gpu, g0));
+				TexGuard gt1(gpu, UploadLuma(gpu, g1));
+				Assert::IsTrue(gt0.tex && gt1.tex);
+				const pl_frame gpf0 = LumaFrame(gt0.tex), gpf1 = LumaFrame(gt1.tex);
+				const double gCu = VpvGpu::CodeUnit(gt0.tex, gpf0.repr.bits, 10);
+				const VpSkeleton::VariantKey gLaneKey = GrainSplit::Gpu::VariantFor(BW, BH, 1.0, 10);
+
+				struct SplitGuard {
+					pl_gpu g; GrainSplit::Gpu::Splitter s;
+					explicit SplitGuard(pl_gpu gpuIn) : g(gpuIn) {}
+					~SplitGuard() { s.Release(g); }
+					SplitGuard(const SplitGuard&) = delete;
+					SplitGuard& operator=(const SplitGuard&) = delete;
+				};
+				SplitGuard ls0(gpu), ls1(gpu);
+				GrainSplit::Gpu::Options lo0, lo1;
+				lo0.seq = 2501u; lo0.storage = GrainSplit::Storage::Compact;
+				lo1.seq = 2502u; lo1.storage = GrainSplit::Storage::Compact;
+				Assert::IsTrue(ls0.s.Compute(gpu, dev.dispatch, gt0.tex, 0, gCu, 1.0, 16, GrainSplit::DefaultParams(), lo0));
+				Assert::IsTrue(ls1.s.Compute(gpu, dev.dispatch, gt1.tex, 0, gCu, 1.0, 16, GrainSplit::DefaultParams(), lo1));
+				auto lf0 = std::make_shared<GrainSplit::Gpu::Frame>(ls0.s.Out());
+				auto lf1 = std::make_shared<GrainSplit::Gpu::Frame>(ls1.s.Out());
+
+				const pl_rect2df lbRect{ 0.0f, static_cast<float>(barY) / static_cast<float>(BH), 1.0f, static_cast<float>(BH - barY) / static_cast<float>(BH) };
+				auto runBorderCase = [&](bool withCrop, int& outLaneReads, unsigned long long& outHits, unsigned long long& outFallbacks) -> Image {
+					Vpv::Skeleton::OwnerGpuDevice ownerDev(gpu);
+					VpSkeleton::SkeletonMemo memo;
+					int laneTok = 0, fakeTag = 0x7022;
+					outLaneReads = 0;
+					struct Guard {
+						VpSkeleton::SkeletonMemo& m; Vpv::Skeleton::OwnerGpuDevice& d; const void* tok;
+						~Guard() { m.UnbindLane(tok); m.ReleaseGpuSpots(); d.Release(); }
+					} mg{ memo, ownerDev, &laneTok };
+					memo.SetHost(&memo);
+					memo.SetRenderThread(std::this_thread::get_id());
+					memo.SetGpuDispatcherPresent(true);
+					memo.SetGpuBudget(true, uint64_t(1) << 28);
+					memo.SetGpuDevice(&ownerDev);
+					VpSkeleton::LaneSlotSource lsrc;
+					lsrc.token = &laneTok;
+					lsrc.read = [lf0, lf1, &outLaneReads, &fakeTag, BW, BH](
+						VpSkeleton::ProductId id, uint64_t seq, VpSkeleton::AcquireForm form, VpSkeleton::LaneSlotSource::Read* out) -> VpSkeleton::LaneSlotSource::State {
+						if (id != VpSkeleton::kP10GrainSplit || form != VpSkeleton::AcquireForm::Gpu)
+							return VpSkeleton::LaneSlotSource::State::NotLaneProduct;
+						std::shared_ptr<GrainSplit::Gpu::Frame> chosen = (seq == 2501u) ? lf0 : (seq == 2502u ? lf1 : nullptr);
+						if (!chosen) return VpSkeleton::LaneSlotSource::State::Absent;
+						++outLaneReads;
+						out->gpu.resource = static_cast<void*>(chosen.get());
+						out->gpu.textureSet = &fakeTag;
+						out->gpu.keepAlive = chosen;
+						out->gpu.width = static_cast<uint32_t>(BW);
+						out->gpu.height = static_cast<uint32_t>(BH);
+						out->gpu.seq = seq;
+						return VpSkeleton::LaneSlotSource::State::Present;
+					};
+					lsrc.matchesVariant = [gLaneKey](VpSkeleton::ProductId id, VpSkeleton::VariantKey v) -> bool {
+						return id == VpSkeleton::kP10GrainSplit && v == gLaneKey;
+					};
+					memo.BindLane(std::move(lsrc), {});
+					ModGuard mod(gpu);
+					TextureRestore::Params p0 = Frame(2501u, 2.0), p1 = Frame(2502u, 2.0);
+					p0.sceneReader = p1.sceneReader = &NoCutReader;
+					p0.memo = p1.memo = &memo;
+					if (withCrop) { p0.picture = lbRect; p1.picture = lbRect; }
+					pl_frame o0{}, o1{};
+					Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, gpf0, p0, o0), Wide(mod.mod.LastError()).c_str());
+					Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, gpf1, p1, o1), Wide(mod.mod.LastError()).c_str());
+					outHits = mod.mod.P11EnergyHits();
+					outFallbacks = mod.mod.P11EnergyFallbacks();
+					return Download(gpu, o1.planes[0].texture);
+				};
+
+				int cropReads = 0, uncropReads = 0;
+				unsigned long long cropHits = 0, cropFbs = 0, uncropHits = 0, uncropFbs = 0;
+				const Image cropOut = runBorderCase(true, cropReads, cropHits, cropFbs);
+				const Image uncropOut = runBorderCase(false, uncropReads, uncropHits, uncropFbs);
+				Assert::AreEqual(0, cropReads, L"HIGH-NEW-01: cropped letterbox must reject uncropped LaneSlot P10");
+				Assert::AreEqual(0ull, cropHits);
+				Assert::AreEqual(2ull, cropFbs);
+				Assert::AreEqual(2, uncropReads, L"HIGH-NEW-01 negative control: uncropped frame must read LaneSlot P10");
+				Assert::AreEqual(2ull, uncropHits);
+
+				auto deltaRms = [&](const Image& out, int yStart, int yEnd) -> double {
+					double s2 = 0.0; int cnt = 0;
+					for (int y = yStart; y < yEnd; ++y)
+						for (int x = 16; x < BW - 16; ++x)
+						{
+							const double d = out.at(x, y) - g1.at(x, y);
+							s2 += d * d; ++cnt;
+						}
+					return std::sqrt(s2 / static_cast<double>((std::max)(1, cnt)));
+				};
+				// Border strip [54, 64) sits 6..15 px inside active picture (inside 32 px 5x5 NMIN halo of B=16).
+				const double cropBorderRms = deltaRms(cropOut, barY + 6, barY + 16);
+				const double uncropBorderRms = deltaRms(uncropOut, barY + 6, barY + 16);
+				const double uncropFarInteriorRms = deltaRms(uncropOut, 200, 300);
+				Assert::IsTrue(cropBorderRms > 1.0,
+					(L"HIGH-NEW-01: cropped active-picture grain must restore within 32 px of bar edge (N > 0), rms=" +
+						std::to_wstring(cropBorderRms)).c_str());
+				Assert::IsTrue(uncropBorderRms < 0.25 && uncropFarInteriorRms > 1.0,
+					(L"HIGH-NEW-01 negative control: uncropped LaneSlot P10 collapses border N->0 (<0.25) while far interior restores (>1.0), border=" +
+						std::to_wstring(uncropBorderRms) + L" interior=" + std::to_wstring(uncropFarInteriorRms)).c_str());
+				Assert::IsTrue(cropBorderRms > uncropBorderRms + 1.0,
+					L"HIGH-NEW-01: cropped border grain restoration must strictly beat collapsed uncropped LaneSlot control");
 			}
 		}
 
@@ -2717,42 +2944,57 @@ namespace TextureRestoreTestsNs
 			Assert::AreEqual(0.0, maxInteriorBleed, 0.05, L"rebased active interior has zero bar bleed");
 			Assert::IsTrue(maxInteriorRestore > 0.5, L"rebased active interior restores > 0.5 code");
 
-			// (b) Shared post-rebase P10 on memo + (c) upstreamProcessed=true negative control (deband/pulse + rebase).
+			// (b) Shared post-rebase P10 on memo (uncropped purely rebased) + cropped rebased refusal of shared P10
+			//     + (c) upstreamProcessed=true negative control (deband/pulse + rebase).
 			{
 				const Image f0 = stamp(sharpFull, 64.0);
 				const Image f1 = stamp(coarseFull, 64.0);
 				TexGuard t0(gpu, UploadLuma(gpu, f0));
 				TexGuard t1(gpu, UploadLuma(gpu, f1));
-				Assert::IsTrue(t0.tex && t1.tex);
+				TexGuard tFull0(gpu, UploadLuma(gpu, sharpFull));
+				TexGuard tFull1(gpu, UploadLuma(gpu, coarseFull));
+				Assert::IsTrue(t0.tex && t1.tex && tFull0.tex && tFull1.tex);
 
 				P11MemoRig rig(gpu);
 				const pl_frame pf0 = LumaFrame(t0.tex), pf1 = LumaFrame(t1.tex);
-				const double cu = VpvGpu::CodeUnit(t0.tex, pf0.repr.bits, 10);
+				const pl_frame pfFull0 = LumaFrame(tFull0.tex), pfFull1 = LumaFrame(tFull1.tex);
+				const double cu = VpvGpu::CodeUnit(tFull0.tex, pfFull0.repr.bits, 10);
 				const double trScale = TextureRestore::Scale(H);
-				rig.OfferP10(dev.dispatch, 3201u, t0.tex, cu, trScale, 0, y0, W, y1);
-				rig.OfferP10(dev.dispatch, 3202u, t1.tex, cu, trScale, 0, y0, W, y1);
+				rig.OfferP10(dev.dispatch, 3201u, tFull0.tex, cu, trScale, 0, 0, W, H);
+				rig.OfferP10(dev.dispatch, 3202u, tFull1.tex, cu, trScale, 0, 0, W, H);
 
-				// (b) Purely rebased (upstreamProcessed=false, upstreamModified=true, fieldScale=0.5) queries shared P10 FIRST.
+				// (b1) Uncropped purely rebased (upstreamProcessed=false, upstreamModified=true, fieldScale=0.5) queries shared P10 FIRST.
 				ModGuard modShared(gpu);
 				TextureRestore::Params ps0 = Frame(3201u, 2.0);
 				TextureRestore::Params ps1 = Frame(3202u, 2.0);
 				ps0.sceneReader = ps1.sceneReader = &NoCutReader;
 				ps0.fieldScale = ps0.fieldScaleX = 0.5;
 				ps1.fieldScale = ps1.fieldScaleX = 0.5;
-				ps0.picture = ps1.picture = picRect;
 				ps0.memo = ps1.memo = &rig.memo;
 				pl_frame os0{}, os1{};
-				Assert::IsTrue(modShared.mod.Apply(gpu, dev.dispatch, pf0, ps0, os0, true), Wide(modShared.mod.LastError()).c_str());
-				Assert::IsTrue(modShared.mod.Apply(gpu, dev.dispatch, pf1, ps1, os1, true), Wide(modShared.mod.LastError()).c_str());
-				Assert::IsTrue(os1.planes[0].texture != t1.tex, L"shared post-rebase P10 actively restores");
+				Assert::IsTrue(modShared.mod.Apply(gpu, dev.dispatch, pfFull0, ps0, os0, true), Wide(modShared.mod.LastError()).c_str());
+				Assert::IsTrue(modShared.mod.Apply(gpu, dev.dispatch, pfFull1, ps1, os1, true), Wide(modShared.mod.LastError()).c_str());
+				Assert::IsTrue(os1.planes[0].texture != tFull1.tex, L"shared post-rebase P10 actively restores uncropped rebased plane");
 				Assert::AreEqual(2ull, modShared.mod.P11EnergyHits(), L"shared post-rebase P10 counts 2 energy hits");
 				Assert::AreEqual(0ull, modShared.mod.P11EnergyFallbacks(), L"shared post-rebase P10 records 0 fallbacks");
 				Assert::IsTrue(modShared.mod.LastP11EnergyFallback().empty(), L"shared post-rebase P10 clears fallback reason");
 
+				// (b2) HIGH-NEW-01: cropped rebased plane skips uncropped shared P10 on memo and runs visible on-plane fallback.
+				ModGuard modCroppedMemo(gpu);
+				TextureRestore::Params pc0 = ps0, pc1 = ps1;
+				pc0.picture = pc1.picture = picRect;
+				pl_frame oc0{}, oc1{};
+				Assert::IsTrue(modCroppedMemo.mod.Apply(gpu, dev.dispatch, pf0, pc0, oc0, true), Wide(modCroppedMemo.mod.LastError()).c_str());
+				Assert::IsTrue(modCroppedMemo.mod.Apply(gpu, dev.dispatch, pf1, pc1, oc1, true), Wide(modCroppedMemo.mod.LastError()).c_str());
+				Assert::IsTrue(oc1.planes[0].texture != t1.tex, L"cropped rebased plane restores via on-plane GrainSplit fallback");
+				Assert::AreEqual(0ull, modCroppedMemo.mod.P11EnergyHits(), L"HIGH-NEW-01: cropped rebased plane must skip uncropped shared P10");
+				Assert::AreEqual(2ull, modCroppedMemo.mod.P11EnergyFallbacks(), L"HIGH-NEW-01: cropped rebased plane records 2 visible fallbacks");
+				Assert::IsTrue(modCroppedMemo.mod.LastP11EnergyFallback().find("active-picture crop") != std::string::npos);
+
 				// (c) Negative control: upstreamProcessed=true + rescaled (deband/pulse + rebase) declines visibly
 				//     even when memo offers P10, never re-estimating grain from a processed plane and holding neutral gain.
 				ModGuard modProc(gpu);
-				TextureRestore::Params pp0 = ps0, pp1 = ps1;
+				TextureRestore::Params pp0 = pc0, pp1 = pc1;
 				pp0.upstreamProcessed = pp1.upstreamProcessed = true;
 				pl_frame op0{}, op1{};
 				Assert::IsTrue(modProc.mod.Apply(gpu, dev.dispatch, pf0, pp0, op0, true), Wide(modProc.mod.LastError()).c_str());

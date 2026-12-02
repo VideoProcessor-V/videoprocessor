@@ -24,6 +24,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 using namespace VpMotion;
@@ -37,6 +38,7 @@ namespace FieldOfAheadPairTestsNs
 		uint64_t liveFrom = 0;
 		std::array<pl_tex, kMaxSlots> snapTex{};
 		std::array<uint64_t, kMaxSlots> snapFrom{};
+		std::array<uint64_t, kMaxSlots> snapTo{};
 
 		pl_tex LiveField() const override { return live; }
 		uint64_t LiveFieldFrom() const override { return liveFrom; }
@@ -50,6 +52,10 @@ namespace FieldOfAheadPairTestsNs
 		uint64_t SnapFieldFromAt(int slot) const override
 		{
 			return (slot >= 0 && slot < kMaxSlots) ? snapFrom[static_cast<size_t>(slot)] : 0;
+		}
+		uint64_t SnapFieldToAt(int slot) const override
+		{
+			return (slot >= 0 && slot < kMaxSlots) ? snapTo[static_cast<size_t>(slot)] : 0;
 		}
 	};
 
@@ -386,6 +392,95 @@ namespace FieldOfAheadPairTestsNs
 			f.engine.motionValidity.Invalidate(MotionValidity::Cause::Gap);
 			Assert::IsTrue(f.engine.PairSpansSlip(10, 11),
 				L"negative control: epoch invalidation must make PairSpansSlip(10, 11) true again");
+		}
+
+		// Seg-02 NEW-03 (B4 + Z3): FieldOf checks matcher backing BEFORE calling PairServes once per ask
+		// (never double-counting ConfirmedCutRefusals across duplicate live/snapshot slots), and AheadFieldSeqs
+		// stays strictly aligned with FieldOf on confirmed cuts, SnapFieldToAt mismatches, non-adjacent pairs,
+		// and Indicator SpanState::Invalid (without inflating cut refusals).
+		TEST_METHOD(FieldOfCountsCutRefusalOnceAcrossDuplicateSlotsAndMatchesAheadFieldSeqs)
+		{
+			struct CutScope
+			{
+				MotionValidity::State::ConfirmedCutFn before;
+				explicit CutScope(MotionValidity::State::ConfirmedCutFn fn)
+					: before(MotionValidity::State::ConfirmedCutReader().load())
+				{
+					MotionValidity::State::ConfirmedCutReader().store(fn);
+				}
+				~CutScope() { MotionValidity::State::ConfirmedCutReader().store(before); }
+			};
+			struct CutAtElevenFn { static bool Eval(uint64_t seq) { return seq == 11; } };
+			const CutScope cutScope(&CutAtElevenFn::Eval);
+
+			FieldFixture f;
+			const uint64_t epoch = f.engine.motionValidity.Epoch();
+
+			// 1. Live slot 0 AND snapshot slot 0 BOTH backed for confirmed-cut pair (10, 11):
+			Assert::IsTrue(RunEstimate(f.engine, 10, 11));
+			f.engine.NoteSnapshotTaken(10);
+			f.view.live = &f.liveTex;
+			f.view.liveFrom = 10;
+			f.view.snapTex[0] = &f.snapTexStorage[0];
+			f.view.snapFrom[0] = 10;
+			f.view.snapTo[0] = 11;
+
+			// Also add:
+			//  - slot 1: mismatched SnapFieldToAt (from=12, to=13, but matcher snapTo=99 != 13) -> unservable
+			//  - slot 2: non-adjacent gap pair (14, 16) -> unservable
+			//  - slot 3: valid adjacent pair (12, 13) -> servable positive control!
+			f.engine.NoteAheadField(12, 13, epoch, 1);
+			f.view.snapTex[1] = &f.snapTexStorage[1];
+			f.view.snapFrom[1] = 12;
+			f.view.snapTo[1] = 99;
+
+			f.engine.NoteAheadField(14, 16, epoch, 2);
+			f.view.snapTex[2] = &f.snapTexStorage[2];
+			f.view.snapFrom[2] = 14;
+			f.view.snapTo[2] = 16;
+
+			f.engine.NoteAheadField(17, 18, epoch, 3);
+			f.view.snapTex[3] = &f.snapTexStorage[3];
+			f.view.snapFrom[3] = 17;
+			f.view.snapTo[3] = 18;
+
+			// AheadFieldSeqs must advertise ONLY servable seq 18 (not cut 11, not mismatched snapTo 13, not gap 16)
+			// and must NOT increment ConfirmedCutRefusals():
+			uint64_t seqs[8] = {};
+			Assert::AreEqual(size_t(1), f.engine.AheadFieldSeqs(seqs, 8),
+				L"NEW-03: AheadFieldSeqs must filter cut, SnapFieldToAt mismatch, and non-adjacent gap pairs");
+			Assert::AreEqual(uint64_t(18), seqs[0]);
+			Assert::AreEqual(uint64_t(0), f.engine.motionValidity.ConfirmedCutRefusals(),
+				L"AheadFieldSeqs must use a non-counting cut check");
+
+			// Single FieldOf(11) over duplicate live+snapshot cut pair MUST increment ConfirmedCutRefusals by EXACTLY 1 (not 2!):
+			VerifiedField vf;
+			Assert::IsFalse(f.engine.FieldOf(11, vf), L"confirmed cut 11 must be refused by FieldOf");
+			Assert::AreEqual(uint64_t(1), f.engine.motionValidity.ConfirmedCutRefusals(),
+				L"NEW-03: single FieldOf(11) across duplicate live + snapshot slots must count exactly 1 cut refusal");
+
+			// Negative control: when BOTH live and snapshot slots for cut 11 are unbacked, FieldOf(11) records 0 extra refusals.
+			f.view.liveFrom = 999;
+			f.view.snapFrom[0] = 999;
+			Assert::IsFalse(f.engine.FieldOf(11, vf));
+			Assert::AreEqual(uint64_t(1), f.engine.motionValidity.ConfirmedCutRefusals(),
+				L"NEW-03: unbacked cut slots must not increment ConfirmedCutRefusals");
+
+			// Parity check: FieldOf refuses mismatched snapTo (13) and gap (16), and serves valid (18):
+			Assert::IsFalse(f.engine.FieldOf(13, vf), L"mismatched SnapFieldToAt must be refused by FieldOf");
+			Assert::IsFalse(f.engine.FieldOf(16, vf), L"non-adjacent gap pair must be refused by FieldOf");
+			Assert::IsTrue(f.engine.FieldOf(18, vf), L"positive control: valid adjacent pair (17, 18) must be served");
+			Assert::AreEqual(uint64_t(17), vf.pairFrom);
+			Assert::AreEqual(uint64_t(18), vf.pairTo);
+
+			// Indicator SpanState::Invalid check: a FULL at seq 18 withdraws 18 from BOTH AheadFieldSeqs and FieldOf.
+			auto ind = std::make_shared<VpIndicator::Indicator>(1u, 32u);
+			f.engine.motionValidity.Bind(ind);
+			ind->Advance(VpIndicator::kFull, VpResync::Cause::QueueGenerationOther, 18);
+			Assert::AreEqual(size_t(0), f.engine.AheadFieldSeqs(seqs, 8),
+				L"NEW-03: SpanState::Invalid must withdraw seq 18 from AheadFieldSeqs");
+			Assert::IsFalse(f.engine.FieldOf(18, vf),
+				L"NEW-03: SpanState::Invalid must withdraw seq 18 from FieldOf");
 		}
 	};
 }

@@ -57,12 +57,33 @@ namespace FallbackPlainTextTest
 				Assert::IsTrue(text.find("product.") == std::string::npos, L"raw product.* prefix must not leak");
 			}
 
-			// Extra non-catalog runtime ids kept mapped in FallbackPlainText, plus explicit spot checks for catalog ids.
-			const char* extras[] = { "re-base warm-up", "timeline", "picture precision", "libplacebo errors",
-				"motion.u7_scene", "refresh rate", "skeleton_scene_no_grid" };
+			// Extra non-catalog host, module, and segment runtime ids kept mapped in FallbackPlainText.
+			const char* extras[] = {
+				"re-base warm-up", "timeline", "picture precision", "libplacebo errors",
+				"motion.u7_scene", "refresh rate", "skeleton_scene_no_grid",
+				"global shortcuts", "frame analysis", "entrance segment S1", "output segment S2", "output segment S3",
+				"entrance once", "entrance once fill", "re-base precision", "ingress switches",
+				"extended range one-pass carry", "temporal entrance", "presentation owner", "repeat reuse",
+				"LED measurement", "gamma boost", "Dynamic Drive", "LED drive", "projector",
+				"LED cut judge", "LED look-ahead cut judge", "projector framing",
+				"nets: bypassed", "nets: degraded",
+				"capture GPU unpack", "native RGB GPU unpack", "delay budget", "look-ahead",
+				"queue analysis floor", "render-ahead", "calibration LUT BTB/WTW", "calibration LUT stage",
+				"calibration LUT slope", "vector_engine_refined_field", "vector_engine_long_pair",
+				"grain_level_temporal", "Dolby Vision metadata", "Dolby Vision source range",
+				"Dolby Vision scene metadata", "Dolby Vision GPU unpack", "Dolby Vision trims",
+				"DV tone mapping", "VP deband", "4K route", "display repeat"
+			};
 			for (const char* id : extras)
 			{
-				Assert::IsFalse(std::string(FallbackPlainText::Sentence(id)).empty(), L"extra runtime id must stay mapped");
+				const std::string sid(id);
+				const std::string sentence = FallbackPlainText::Sentence(sid);
+				Assert::IsFalse(sentence.empty(), L"extra runtime id must stay mapped");
+				const std::string notice = FallbackNoticeText(sid, std::string());
+				Assert::IsTrue(notice.compare(0, unknownPrefix.size(), unknownPrefix) != 0,
+					L"runtime id must not fall through to generic template");
+				if (sid.find('_') != std::string::npos || sid.find('.') != std::string::npos)
+					Assert::IsTrue(notice.find(sid) == std::string::npos, L"technical id must not leak verbatim");
 			}
 		}
 
@@ -70,6 +91,33 @@ namespace FallbackPlainTextTest
 		{
 			const std::string plain = FallbackNoticeText("deband", std::string());
 			Assert::AreEqual(plain + " (shader failed)", FallbackNoticeText("deband", "shader failed"));
+		}
+
+		TEST_METHOD(FormatHeadingNoticeExtractsReasonAndHidesRawIds)
+		{
+			const std::string heading = FallbackStatus::Format({
+				{ "skeleton_gpu_light_pending", "warming up (pass 1; wait)" },
+				{ "grain_sep.repeat_gate_off", "repeat gate disabled" },
+				{ "global shortcuts", "hotkey hook refused" },
+				{ "projector framing", "" },
+			});
+			const std::string light = FallbackPlainText::FormatHeadingNotice("skeleton_gpu_light_pending", heading);
+			Assert::IsTrue(light.find("skeleton_gpu_light_pending") == std::string::npos, L"raw snake_case id must not leak");
+			Assert::IsTrue(light.find("(warming up (pass 1; wait))") != std::string::npos, L"nested parens and '; ' preserved");
+
+			const std::string grain = FallbackPlainText::FormatHeadingNotice("grain_sep.repeat_gate_off", heading);
+			Assert::IsTrue(grain.find("grain_sep.repeat_gate_off") == std::string::npos, L"raw dotted id must not leak");
+			Assert::IsTrue(grain.find("(repeat gate disabled)") != std::string::npos, L"matching reason appended");
+
+			const std::string shortcuts = FallbackPlainText::FormatHeadingNotice("global shortcuts", heading);
+			Assert::AreEqual(std::string("Global keyboard shortcuts could not be registered (hotkey hook refused)"), shortcuts);
+
+			const std::string framing = FallbackPlainText::FormatHeadingNotice("projector framing", heading);
+			Assert::AreEqual(std::string("Projector command framing fell back to script mode after no response"), framing);
+
+			// Negative control: unknown id in heading falls back to the generic template.
+			const std::string unknown = FallbackPlainText::FormatHeadingNotice("__unknown_heading_id__", heading);
+			Assert::AreEqual(std::string("A processing step was switched off: __unknown_heading_id__"), unknown);
 		}
 
 		TEST_METHOD(UnknownIdUsesTheDefaultSentence)

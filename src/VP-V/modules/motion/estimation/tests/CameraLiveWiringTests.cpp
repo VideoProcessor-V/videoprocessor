@@ -599,6 +599,28 @@ namespace VideoProcessorTest
 			for (const char* p : kLabelsLineParts)
 				Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Lines), p), L"live without a render device: no P8 fill, so no labels line");
 			Assert::IsTrue(Has(rig.Lines(RE::StatusKind::Fallbacks), "camera_gpu: no render device"), L"the missing device is named instead");
+
+			// Seg-02 NEW-04 (SLICE7-H-01): camera_use_drive alone must NOT set labelsWanted (CameraLane::HasLabels() == false),
+			// whereas negative control camera_use_dejudder DOES set labelsWanted (CameraLane::HasLabels() == true).
+			// (Note: camera_gpu fallback fires whenever fitWanted && !gpu for P7 readback, independent of P8 labels.)
+			{
+				Rig driveRig(std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\ncamera_use_drive=on\n");
+				driveRig.Start(6);
+				Assert::IsTrue(driveRig.ext.LiveBuilt(driveRig.Host()), L"premise: P7 camera fit is live with camera_use_drive=on");
+				const CameraLink::CameraLane* driveLane = driveRig.ext.LaneOf(driveRig.Host());
+				Assert::IsNotNull(driveLane);
+				Assert::IsFalse(driveLane->HasLabels(),
+					L"NEW-04: camera_use_drive alone must NOT request P8 GPU labels in CameraLane");
+			}
+			{
+				Rig dejudderRig(std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\ncamera_use_dejudder=on\n");
+				dejudderRig.Start(6);
+				Assert::IsTrue(dejudderRig.ext.LiveBuilt(dejudderRig.Host()));
+				const CameraLink::CameraLane* dejudderLane = dejudderRig.ext.LaneOf(dejudderRig.Host());
+				Assert::IsNotNull(dejudderLane);
+				Assert::IsTrue(dejudderLane->HasLabels(),
+					L"negative control: camera_use_dejudder DOES request P8 GPU labels in CameraLane");
+			}
 		}
 
 		TEST_METHOD(TheCameraRunsOnTheLagBridgeWithoutTheSkeletonLane)
@@ -716,6 +738,27 @@ namespace VideoProcessorTest
 				rig.Frame(s);
 			for (const char* p : kLabelsLineParts)
 				Assert::IsFalse(Has(rig.Lines(RE::StatusKind::Lines), p), L"camera switched off: the labels line goes");
+
+			// Seg-02 NEW-04 (SLICE7-H-01, WARP GPU): camera_use_drive=on alone must NOT instantiate P8 CameraLabelProducer
+			// even with a live GPU, while negative control camera_use_dejudder=on DOES instantiate P8 labels.
+			{
+				Rig driveRig(std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\ncamera_use_drive=on\n");
+				driveRig.gpu = device.Gpu();
+				driveRig.Start(6);
+				Assert::IsTrue(driveRig.ext.LiveBuilt(driveRig.Host()), L"premise: camera P7 fit is live with camera_use_drive=on");
+				for (const char* p : kLabelsLineParts)
+					Assert::IsFalse(Has(driveRig.Lines(RE::StatusKind::Lines), p),
+						L"NEW-04: camera_use_drive=on alone must NOT build P8 GPU label producer/fill");
+			}
+			{
+				Rig dejudderRig(std::string(kLinkOn) + "[vpv.camera]\ncamera_model=on\ncamera_use_dejudder=on\n");
+				dejudderRig.gpu = device.Gpu();
+				dejudderRig.Start(6);
+				Assert::IsTrue(dejudderRig.ext.LiveBuilt(dejudderRig.Host()));
+				for (const char* p : kLabelsLineParts)
+					Assert::IsTrue(Has(dejudderRig.Lines(RE::StatusKind::Lines), p),
+						L"negative control: camera_use_dejudder=on DOES build P8 GPU label producer/fill");
+			}
 		}
 	};
 }

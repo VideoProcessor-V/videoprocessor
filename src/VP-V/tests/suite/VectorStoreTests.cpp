@@ -675,14 +675,16 @@ namespace MotionAheadHalfLumaUnitTest
 	TEST_CLASS(MotionAheadHalfLumaUnitIdentityTests)
 	{
 	public:
-		// F-09: MotionAhead::HalfLuma8 delegates bit-identically to VpLaneProducts::ComputeEngine8Half across
-		// odd/even sizes (R210 RGB and P010 YUV), honoring limited-domain studio endpoints [16..235] vs full [0..255].
+		// F-09 / Seg-02 NEW-01: MotionAhead::HalfLuma8 delegates bit-identically to VpLaneProducts::ComputeEngine8Half
+		// across odd/even sizes for native studio-range R210 ([64..960] -> [16..235]), full-range BGRA_8BIT
+		// (limitedDomain=true [16..235] vs negative control limitedDomain=false [0..255]), and YUV P010.
 		TEST_METHOD(HalfLuma8IsByteIdenticalToTheFrozenBoxOnOddAndEvenSizes)
 		{
 			const int sizes[][2] = { { 1, 1 }, { 2, 2 }, { 3, 5 }, { 5, 3 }, { 7, 9 }, { 16, 8 }, { 33, 17 }, { 64, 3 }, { 129, 66 }, { 130, 65 } };
 			unsigned seed = 5;
+			// 1. Native studio-range R210 ([64..960] RGB, FullRangeLevels() == false): legal endpoints 64 -> 16, 960 -> 235.
 			for (const auto& sz : sizes)
-				for (int mode = 0; mode < 3; ++mode)   // 0 noise, 1 white (1023), 2 black (0)
+				for (int mode = 0; mode < 3; ++mode)   // 0 noise, 1 studio white (960), 2 studio black (64)
 				{
 					const int W = sz[0], H = sz[1];
 					auto rgb = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(W) * H * 4, uint8_t(0));
@@ -690,7 +692,7 @@ namespace MotionAheadHalfLumaUnitTest
 						for (int x = 0; x < W; ++x)
 						{
 							seed = seed * 1664525u + 1013904223u;
-							const uint16_t c = mode == 1 ? 1023 : mode == 2 ? 0 : static_cast<uint16_t>((seed >> 8) & 1023u);
+							const uint16_t c = mode == 1 ? 960 : mode == 2 ? 64 : static_cast<uint16_t>((seed >> 8) & 1023u);
 							const uint32_t word = (uint32_t(c) << 20) | (uint32_t(c) << 10) | uint32_t(c);
 							uint8_t* px = rgb->data() + (static_cast<size_t>(y) * W + x) * 4;
 							px[0] = uint8_t(word >> 24); px[1] = uint8_t(word >> 16); px[2] = uint8_t(word >> 8); px[3] = uint8_t(word);
@@ -701,47 +703,88 @@ namespace MotionAheadHalfLumaUnitTest
 					a.limitedDomain = true;
 					std::vector<uint8_t> out, ref;
 					int hw = 0, hh = 0, rhw = 0, rhh = 0;
-					Assert::IsTrue(MotionAhead::HalfLuma8(a, out, hw, hh), L"HalfLuma8");
-					Assert::IsTrue(VpLaneProducts::ComputeEngine8Half(a, ref, rhw, rhh), L"shared unit ComputeEngine8Half");
+					Assert::IsTrue(MotionAhead::HalfLuma8(a, out, hw, hh), L"HalfLuma8 R210");
+					Assert::IsTrue(VpLaneProducts::ComputeEngine8Half(a, ref, rhw, rhh), L"shared unit ComputeEngine8Half R210");
 					Assert::AreEqual((W + 1) / 2, hw);
 					Assert::AreEqual((H + 1) / 2, hh);
 					Assert::AreEqual(rhw, hw);
 					Assert::AreEqual(rhh, hh);
 					Assert::AreEqual(ref.size(), out.size());
-					Assert::IsTrue(std::memcmp(ref.data(), out.data(), ref.size()) == 0, L"engine view bytes match shared unit");
+					Assert::IsTrue(std::memcmp(ref.data(), out.data(), ref.size()) == 0, L"R210 engine view bytes match shared unit");
 					if (mode == 2)
-						Assert::AreEqual<uint8_t>(16u, out[0], L"limitedDomain=true maps black 0 -> studio 16");
+						Assert::AreEqual<uint8_t>(16u, out[0], L"R210 studio black 64 -> studio 16");
 					else if (mode == 1)
-						Assert::AreEqual<uint8_t>(235u, out[0], L"limitedDomain=true maps white 1023 -> studio 235");
+						Assert::AreEqual<uint8_t>(235u, out[0], L"R210 studio white 960 -> studio 235");
+				}
+			// 2. Full-range RGB (BGRA_8BIT, FullRangeLevels() == true): odd/even parity + limitedDomain=true ([16..235])
+			//    vs same-input negative control limitedDomain=false ([0..255]).
+			for (const auto& sz : sizes)
+				for (int mode = 0; mode < 3; ++mode)   // 0 noise, 1 full white (255), 2 full black (0)
+				{
+					const int W = sz[0], H = sz[1];
+					auto bgra = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(W) * H * 4, uint8_t(0));
+					for (int y = 0; y < H; ++y)
+						for (int x = 0; x < W; ++x)
+						{
+							seed = seed * 1664525u + 1013904223u;
+							const uint8_t v = mode == 1 ? 255u : mode == 2 ? 0u : static_cast<uint8_t>((seed >> 16) & 0xFFu);
+							uint8_t* px = bgra->data() + (static_cast<size_t>(y) * W + x) * 4;
+							px[0] = v; px[1] = v; px[2] = v; px[3] = 255u;
+						}
+					AnalysisLumaSource a; a.data = bgra->data(); a.dataBytes = bgra->size();
+					a.width = W; a.height = H; a.rowBytes = static_cast<size_t>(W) * 4;
+					a.format = AnalysisLumaFormat::NativeRgb; a.encoding = VideoFrameEncoding::BGRA_8BIT; a.backingOwner = bgra;
+					a.limitedDomain = true;
+					std::vector<uint8_t> out, ref;
+					int hw = 0, hh = 0, rhw = 0, rhh = 0;
+					Assert::IsTrue(MotionAhead::HalfLuma8(a, out, hw, hh), L"HalfLuma8 BGRA limitedDomain=true");
+					Assert::IsTrue(VpLaneProducts::ComputeEngine8Half(a, ref, rhw, rhh), L"ComputeEngine8Half BGRA limitedDomain=true");
+					Assert::AreEqual((W + 1) / 2, hw);
+					Assert::AreEqual((H + 1) / 2, hh);
+					Assert::AreEqual(rhw, hw);
+					Assert::AreEqual(rhh, hh);
+					Assert::IsTrue(out == ref, L"BGRA engine view bytes match shared unit");
+					if (mode == 2)
+						Assert::AreEqual<uint8_t>(16u, out[0], L"BGRA limitedDomain=true maps black 0 -> studio 16");
+					else if (mode == 1)
+						Assert::AreEqual<uint8_t>(235u, out[0], L"BGRA limitedDomain=true maps white 255 -> studio 235");
 
-					// Same-input negative control: limitedDomain=false maps full-range endpoints 0 -> 0 and 1023 -> 255.
+					// Same-input negative control: limitedDomain=false maps full-range endpoints 0 -> 0 and 255 -> 255.
 					if (mode == 1 || mode == 2)
 					{
 						a.limitedDomain = false;
-						std::vector<uint8_t> fullOut;
-						int fhw = 0, fhh = 0;
-						Assert::IsTrue(MotionAhead::HalfLuma8(a, fullOut, fhw, fhh), L"HalfLuma8 full-range");
+						std::vector<uint8_t> fullOut, fullRef;
+						int fhw = 0, fhh = 0, frhw = 0, frhh = 0;
+						Assert::IsTrue(MotionAhead::HalfLuma8(a, fullOut, fhw, fhh), L"HalfLuma8 BGRA limitedDomain=false");
+						Assert::IsTrue(VpLaneProducts::ComputeEngine8Half(a, fullRef, frhw, frhh), L"ComputeEngine8Half BGRA limitedDomain=false");
+						Assert::IsTrue(fullOut == fullRef);
 						Assert::AreEqual<uint8_t>(mode == 2 ? 0u : 255u, fullOut[0],
-							L"negative control: limitedDomain=false preserves full-range 0/255 endpoints");
+							L"negative control: BGRA limitedDomain=false preserves full-range 0/255 endpoints");
 					}
 				}
-			// YUV P010 odd-size parity leg against shared unit ComputeEngine8Half.
+			// YUV P010 parity leg against shared unit ComputeEngine8Half (4:2:0 requires even W/H + UV chroma plane;
+			// W=34, H=18 exercises odd half-dimensions 17x9).
 			{
-				const int W = 33, H = 17;
-				auto yuv = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(W) * H * 2, uint8_t(0));
+				const int W = 34, H = 18;
+				const size_t rowBytes = static_cast<size_t>(W) * 2;
+				const size_t yBytes = rowBytes * static_cast<size_t>(H);
+				const size_t uvBytes = rowBytes * static_cast<size_t>(H / 2);
+				auto yuv = std::make_shared<std::vector<uint8_t>>(yBytes + uvBytes, uint8_t(0));
 				uint16_t* p16 = reinterpret_cast<uint16_t*>(yuv->data());
 				for (int i = 0; i < W * H; ++i)
 					p16[i] = static_cast<uint16_t>(((64 + (i * 19) % 877) & 1023) << 6);
 				AnalysisLumaSource y; y.data = yuv->data(); y.dataBytes = yuv->size();
-				y.width = W; y.height = H; y.rowBytes = static_cast<size_t>(W) * 2;
+				y.width = W; y.height = H; y.rowBytes = rowBytes; y.chromaRowBytes = rowBytes;
 				y.format = AnalysisLumaFormat::P010; y.encoding = VideoFrameEncoding::P010; y.backingOwner = yuv;
 				std::vector<uint8_t> out, ref;
 				int hw = 0, hh = 0, rhw = 0, rhh = 0;
 				Assert::IsTrue(MotionAhead::HalfLuma8(y, out, hw, hh), L"HalfLuma8 P010");
 				Assert::IsTrue(VpLaneProducts::ComputeEngine8Half(y, ref, rhw, rhh), L"ComputeEngine8Half P010");
+				Assert::AreEqual(17, hw);
+				Assert::AreEqual(9, hh);
 				Assert::AreEqual(rhw, hw);
 				Assert::AreEqual(rhh, hh);
-				Assert::IsTrue(out == ref, L"P010 odd-size bytes match shared unit");
+				Assert::IsTrue(out == ref, L"P010 odd-half-size bytes match shared unit");
 			}
 		}
 	};
