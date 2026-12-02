@@ -1,6 +1,9 @@
 #include <pch.h>
 #include "SerialPort.h"
 
+#ifndef VP_CONFIGFILE_STANDALONE
+#include <DebugLog.h>
+#endif
 #include <Windows.h>
 
 #include <algorithm>
@@ -171,8 +174,60 @@ namespace LedDrive
 
 	namespace
 	{
+		void LogLoopbackNote(const std::string& message)
+		{
+#ifndef VP_CONFIGFILE_STANDALONE
+			DebugLog::Log("%s", message.c_str());
+#else
+			OutputDebugStringA((message + "\n").c_str());
+#endif
+		}
+
+		// L1/L3: Test-only env-switch reader & strict validator for VP_TEST_LED_LOOPBACK_PIPE.
+		// Mirrors VpDiagnostics' env-gated test-switch contract (kept local here because
+		// projector_control forbids renderer/DXGI/libplacebo dependencies; see README.md).
+		// Allows ONLY \\.\pipe\vp-test-<suffix> where <suffix> is non-empty [A-Za-z0-9_-]+
+		// so Win32 path normalization (e.g. \..\COM9) can never redirect to a real device.
+		bool IsValidLoopbackPipeName(const char* value, size_t len)
+		{
+			static constexpr const char kLoopbackPrefix[] = "\\\\.\\pipe\\vp-test-";
+			static constexpr size_t kPrefixLen = sizeof(kLoopbackPrefix) - 1;
+			if (!value || len <= kPrefixLen || len >= 256)
+				return false;
+			if (std::strncmp(value, kLoopbackPrefix, kPrefixLen) != 0)
+				return false;
+			for (size_t i = kPrefixLen; i < len; ++i)
+			{
+				const unsigned char ch = static_cast<unsigned char>(value[i]);
+				const bool ok = (ch >= 'A' && ch <= 'Z') ||
+					(ch >= 'a' && ch <= 'z') ||
+					(ch >= '0' && ch <= '9') ||
+					ch == '_' || ch == '-';
+				if (!ok)
+					return false;
+			}
+			return true;
+		}
+
+		bool ReadLoopbackPipeFromEnvironment(std::string& outPipePath)
+		{
+			outPipePath.clear();
+			char pipeBuf[256] = {};
+			const DWORD len = GetEnvironmentVariableA("VP_TEST_LED_LOOPBACK_PIPE", pipeBuf,
+				static_cast<DWORD>(sizeof(pipeBuf)));
+			if (len == 0)
+				return false;
+			if (len >= sizeof(pipeBuf) || !IsValidLoopbackPipeName(pipeBuf, static_cast<size_t>(len)))
+			{
+				LogLoopbackNote("LedDrive: ignoring invalid VP_TEST_LED_LOOPBACK_PIPE value (must match \\\\.\\pipe\\vp-test-[A-Za-z0-9_-]+)");
+				return false;
+			}
+			outPipePath.assign(pipeBuf, static_cast<size_t>(len));
+			return true;
+		}
+
 		// Test-only Win32 named-pipe loopback byte transport (opt-in strictly via
-		// VP_TEST_LED_LOOPBACK_PIPE=\\.\pipe\vp-test-...). Allows end-to-end renderer
+		// VP_TEST_LED_LOOPBACK_PIPE=\\.\pipe\vp-test-[A-Za-z0-9_-]+). Allows end-to-end renderer
 		// plugin tests to drive real BarcoAsciiDriver + LedDriveModule + LED compensation.glsl
 		// across the DLL boundary without physical RS-232 hardware. Production runs leave
 		// the env var unset and always construct Win32SerialPort unchanged.
@@ -193,13 +248,15 @@ namespace LedDrive
 			{
 				Close();
 				HANDLE opened = INVALID_HANDLE_VALUE;
+				DWORD lastErr = 0;
 				for (int attempt = 0; attempt < 10; ++attempt)
 				{
+					// L2: SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION prevents pipe server impersonation.
 					opened = CreateFileA(pipePath.c_str(), GENERIC_READ | GENERIC_WRITE, 0,
-						nullptr, OPEN_EXISTING, 0, nullptr);
+						nullptr, OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
 					if (opened != INVALID_HANDLE_VALUE)
 						break;
-					const DWORD lastErr = GetLastError();
+					lastErr = GetLastError();
 					if (lastErr == ERROR_PIPE_BUSY)
 					{
 						WaitNamedPipeA(pipePath.c_str(), 100);
@@ -210,13 +267,19 @@ namespace LedDrive
 				if (opened == INVALID_HANDLE_VALUE)
 				{
 					error = "cannot open loopback pipe " + pipePath + " (Windows error " +
-						std::to_string(GetLastError()) + ")";
+						std::to_string(lastErr) + ")";
 					return false;
 				}
 				DWORD mode = PIPE_READMODE_BYTE | PIPE_WAIT;
 				SetNamedPipeHandleState(opened, &mode, nullptr, nullptr);
 				handle = opened;
 				pending.clear();
+				if (!loggedTransport)
+				{
+					// L3 (Rule 4): Always make active test loopback transport visible in logs.
+					LogLoopbackNote("LedDrive: transport loopback " + pipePath);
+					loggedTransport = true;
+				}
 				return true;
 			}
 
@@ -326,20 +389,15 @@ namespace LedDrive
 			std::string pipePath;
 			void* handle;
 			std::string pending;
+			bool loggedTransport = false;
 		};
 	}
 
 	std::unique_ptr<ISerialPort> CreateWin32SerialPort()
 	{
-		static constexpr const char kLoopbackPrefix[] = "\\\\.\\pipe\\vp-test-";
-		char pipeBuf[256] = {};
-		const DWORD len = GetEnvironmentVariableA("VP_TEST_LED_LOOPBACK_PIPE", pipeBuf,
-			static_cast<DWORD>(sizeof(pipeBuf)));
-		if (len >= sizeof(kLoopbackPrefix) && len < sizeof(pipeBuf) &&
-			std::strncmp(pipeBuf, kLoopbackPrefix, sizeof(kLoopbackPrefix) - 1) == 0)
-		{
-			return std::make_unique<NamedPipeLoopbackPort>(std::string(pipeBuf, len));
-		}
+		std::string pipePath;
+		if (ReadLoopbackPipeFromEnvironment(pipePath))
+			return std::make_unique<NamedPipeLoopbackPort>(std::move(pipePath));
 		return std::make_unique<Win32SerialPort>();
 	}
 }
