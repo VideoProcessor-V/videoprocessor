@@ -481,6 +481,82 @@ class TestGateBypassHardening(unittest.TestCase):
             ([], [], False),
         )
 
+    def test_ps1_test_suites_flag_deletion_and_weakening_while_allowing_additive_tests(self):
+        # 07-NEW-01: PowerShell test suites under tools/ and pattern_lib/ must classify as "test",
+        # flagging deletion or edited/removed assertions while allowing pure test additions.
+        ps1_tests = (
+            "tools/test_build_identity.ps1",
+            "tools/test_installer_identity.ps1",
+            "tools/test_face_model_packaging.ps1",
+            "tools/test_runtime_packaging_onnx.ps1",
+            "tools/soak/test_run_soak.ps1",
+            "src/VP-V/modules/output/calibration_lut/pattern_lib/run_pattern_lib_tests.ps1",
+        )
+        for rel in ps1_tests:
+            with self.subTest(path=rel):
+                self.assertEqual(T.classify(rel), "test", rel)
+                v_del, _n, w_del = T.judge([self._f(rel, status="D", removed=["throw 'bad'"])], "delete suite")
+                self.assertEqual([v[0] for v in v_del], ["test"])
+                self.assertFalse(w_del)
+                v_weak, _n, _w = T.judge(
+                    [self._f(rel, added=["# skipped check"], removed=["if ($hash -ne $want) { throw 'mismatch' }"])],
+                    "weaken hash check",
+                )
+                self.assertEqual([v[0] for v in v_weak], ["test"])
+                v_add, notes_add, _w = T.judge([self._f(rel, added=["Check 'new case' { }"])], "add test")
+                self.assertEqual(v_add, [])
+                self.assertTrue(any("test-adding only" in n for n in notes_add))
+
+    def test_ps1_packaging_and_filter_scripts_flagged_as_checker(self):
+        # 07-NEW-01: packaging helper scripts and tools/test_filters.ps1 must classify as "checker".
+        for rel in (
+            "tools/face_model_packaging.ps1",
+            "tools/onnx_runtime_packaging.ps1",
+            "tools/runtime_packaging.ps1",
+            "tools/test_filters.ps1",
+        ):
+            with self.subTest(path=rel):
+                self.assertEqual(T.classify(rel), "checker", rel)
+                viol, _n, waived = T.judge([self._f(rel, added=["# weaken packaging gate"])], "no waiver")
+                self.assertEqual([v[0] for v in viol], ["checker"])
+                self.assertFalse(waived)
+                viol_w, _n, waived_w = T.judge(
+                    [self._f(rel, added=["# gated tweak"])], "tweak\n\nWAIVER-PKG-1: approved\n"
+                )
+                self.assertEqual(viol_w, [])
+                self.assertTrue(waived_w)
+
+    def test_ps1_helper_selftest_removal_flagged_without_waiver(self):
+        # Removing a throw / Assert- check in a non-test tools/*.ps1 helper is caught as "selftest".
+        rel = "tools/verify_config_event_log.ps1"
+        self.assertEqual(T.classify(rel), "other")
+        v_rem, _n, _w = T.judge([self._f(rel, removed=["if (-not $ok) { throw 'bad log' }"])], "drop check")
+        self.assertEqual([v[0] for v in v_rem], ["selftest"])
+        # Negative control: comment-only edit in the same script is not flagged.
+        v_ok, _n, _w = T.judge([self._f(rel, added=["# note"], removed=["# old note"])], "doc tweak")
+        self.assertEqual(v_ok, [])
+
+    def test_packaging_overlay_manifest_flags_edit_and_deletion_without_shrink_exemption(self):
+        # 07-NEW-01: weakening onnxruntime_minimum_version or deleting a SHA-256 entry in
+        # packaging/vpv-release-overlay.json must ALWAYS require a waiver (never a "baseline shrink").
+        rel = "packaging/vpv-release-overlay.json"
+        self.assertEqual(T.classify(rel), "baseline")
+        v_edit, _n, _w = T.judge(
+            [self._f(rel, added=['"onnxruntime_minimum_version": "0.0.1"'], removed=['"onnxruntime_minimum_version": "1.20.0"'])],
+            "lower min version",
+        )
+        self.assertEqual([v[0] for v in v_edit], ["baseline"])
+        v_del_hash, _n, _w = T.judge(
+            [self._f(rel, removed=['"sha256": "EBAFCE4E3C118D6554634BE5C27AB333B4C047A9A8C3FAF1D7CF93101C22F0F0"'])],
+            "drop sha256 pin",
+        )
+        self.assertEqual([v[0] for v in v_del_hash], ["baseline"], "deleting a packaging digest must NOT pass as baseline shrink")
+        v_waived, _n, waived = T.judge(
+            [self._f(rel, removed=['"sha256": "EBAF..."'])], "approved bump\n\nWAIVER-PKG-2: approved\n"
+        )
+        self.assertEqual(v_waived, [])
+        self.assertTrue(waived)
+
 
 if __name__ == "__main__":
     unittest.main()

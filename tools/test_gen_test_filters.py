@@ -117,16 +117,18 @@ class RepositoryFilters(unittest.TestCase):
             value = clause.split("~", 1)[-1].split("=", 1)[-1]
             self.assertFalse(clause.startswith(("Name~", "Name!~", "Name=", "Name!=")) and L.PLACEHOLDER_RE.match(value), clause)
         self.assertIn("FullyQualifiedName!~D8SceneJudgeAgreementTests", cpu)
-        self.assertIn("FullyQualifiedName~D8SceneJudgeAgreementTests", gpu)
+        self.assertNotIn("FullyQualifiedName~D8SceneJudgeAgreementTests", gpu)
+        self.assertIn("FullyQualifiedName~D8SceneJudgeAgreementTests", G.gpu_filter(manifest, ["Footage"]).split("|"))
 
-    def test_the_fifteen_d8_rows_are_scanned_as_gpu_hardware(self):
+    def test_the_thirteen_d8_rows_are_scanned_as_footage_only(self):
         path = os.path.join(L.repo_root(), "src", "VP-V", "modules", "repair", "texture_restore", "tests",
                             "D8SceneJudgeAgreementTests.cpp")
         rows = [t for t in L.scan_file(path) if t["cls"] == "D8SceneJudgeAgreementTests"]
-        self.assertEqual(len(rows), 17)
+        self.assertEqual(len(rows), 13)
         d8_rows = [t for t in rows if t["method"].startswith("D8_")]
-        self.assertEqual(len(d8_rows), 15)
-        self.assertTrue(all(t["category"] == "GpuHardware" and "Footage" in t.get("categories", []) for t in d8_rows))
+        self.assertEqual(len(d8_rows), 13)
+        self.assertTrue(all(t.get("categories") == ["Footage"] for t in d8_rows),
+                        f"D8 rows must carry Footage only (no GpuHardware dual-tag): {[(t['method'], t.get('categories')) for t in d8_rows]}")
 
     def test_generator_exits_non_zero_on_a_placeholder(self):
         with tempfile.TemporaryDirectory() as d:
@@ -373,7 +375,7 @@ class ScanEveryTestClassFile(unittest.TestCase):
                 by_class.setdefault(t["cls"], []).append(t)
         for cls in ("LongPairBenchDumpTests", "GrainSplitV3CostBench", "GrainLevelShiftBench", "ProducerThroughputBench"):
             self.assertIn(cls, by_class)
-        self.assertEqual(len(by_class["GrainLevelShiftBench"]), 2)
+        self.assertEqual(len(by_class["GrainLevelShiftBench"]), 3)
         self.assertEqual(by_class["ProducerThroughputBench"][0]["category"], "Bench")
         cpu = G.cpu_filter(L.load_manifest()).split("&")
         for clause in ("FullyQualifiedName!~LongPairBenchDumpTests", "FullyQualifiedName!~GrainSplitV3CostBench"):
@@ -381,11 +383,12 @@ class ScanEveryTestClassFile(unittest.TestCase):
         # Beta-host-only ProducerThroughputBench is scanned/registered for check_test_categories,
         # but excluded from native VideoProcessor-Test.dll filters so check_trx_coverage never fails closed.
         self.assertNotIn("FullyQualifiedName!~ProducerThroughputBench", cpu)
-        # the two CPU methods of GrainLevelShiftBench stay in the CPU run
+        # the CPU methods of GrainLevelShiftBench stay in the CPU run
         self.assertNotIn("FullyQualifiedName!~GrainLevelShiftBench", cpu)
-        self.assertIn("FullyQualifiedName~GrainSplitV3CostBench", G.gpu_filter(L.load_manifest()).split("|"))
+        self.assertNotIn("FullyQualifiedName~GrainSplitV3CostBench", G.gpu_filter(L.load_manifest()).split("|"))
         bench = G.gpu_filter(L.load_manifest(), ["Bench"]).split("|")
         self.assertIn("FullyQualifiedName~LongPairBenchDumpTests", bench)
+        self.assertIn("FullyQualifiedName~GrainSplitV3CostBench", bench)
         self.assertNotIn("FullyQualifiedName~ProducerThroughputBench", bench)
 
 
@@ -811,6 +814,212 @@ public:
         self.assertNotIn("KnownPan", cpu)
         self.assertIn("CameraFitTests::KnownPan", cpu)
         self.assertNotIn("NeverLocksOnVideoStillsTwosOrRandom", cpu)
+
+
+class GpuFilterShadowedAndDualTagExclusionTests(unittest.TestCase):
+    """10-NEW-01 & 03-MEDIUM-NEW-01/02: gpu_filter excludes shadowed Bench/Corpus/Footage/GpuOnScreen/Cpu
+    methods from class/prefix entries AND blocks dual-tagged dedicated-job tests from leaking into default GPU."""
+
+    SYNTH_SRC = r"""
+TEST_CLASS(HarnessLikeTests)
+{
+public:
+	BEGIN_TEST_METHOD_ATTRIBUTE(RegularGpuTest)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(RegularGpuTest) { }
+
+	BEGIN_TEST_METHOD_ATTRIBUTE(DualTaggedBench)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(DualTaggedBench) { }
+
+	BEGIN_TEST_METHOD_ATTRIBUTE(DedicatedCorpus)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(DedicatedCorpus) { }
+
+	BEGIN_TEST_METHOD_ATTRIBUTE(DedicatedFootage)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(DedicatedFootage) { }
+
+	BEGIN_TEST_METHOD_ATTRIBUTE(OnScreenTimingTest)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuOnScreen")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(OnScreenTimingTest) { }
+
+	TEST_METHOD(CpuHelperInsideHarness) { }
+};
+
+TEST_CLASS(AllFootageClassTests)
+{
+public:
+	BEGIN_TEST_METHOD_ATTRIBUTE(FootageRow1)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(FootageRow1) { }
+};
+
+TEST_CLASS(StandaloneMixedTests)
+{
+public:
+	BEGIN_TEST_METHOD_ATTRIBUTE(StandaloneDualBench)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(StandaloneDualBench) { }
+};
+"""
+
+    @staticmethod
+    def _eval_full_vstest_filter(filter_text, cls, method, attr_cats):
+        """Evaluate a FULL unstripped vstest /TestCaseFilter (| looser than &, including Category=/!=)."""
+        fqn = f"Tests::{cls}::{method}" if cls else method
+        fqn_l = fqn.lower()
+        meth_l = method.lower()
+        cats_l = {c.lower() for c in attr_cats}
+
+        def eval_leaf(term):
+            for op in ("!=", "!~", "=", "~"):
+                if op in term:
+                    prop, val = term.split(op, 1)
+                    pl, vl = prop.strip().lower(), val.strip().lower()
+                    if pl == "fullyqualifiedname":
+                        hit = vl in fqn_l if "~" in op else fqn_l == vl
+                    elif pl == "name":
+                        hit = vl in meth_l if "~" in op else meth_l == vl
+                    elif pl == "category":
+                        hit = vl in cats_l
+                    else:
+                        raise AssertionError(f"Unexpected filter property in {term!r}")
+                    return (not hit) if op.startswith("!") else hit
+            raise AssertionError(f"Unparseable leaf {term!r}")
+
+        for or_part in filter_text.split("|"):
+            or_part = or_part.strip()
+            if not or_part:
+                continue
+            if all(eval_leaf(p.strip()) for p in or_part.split("&") if p.strip()):
+                return True
+        return False
+
+    def test_gpu_filter_excludes_shadowed_and_dual_tagged_methods_and_drops_all_shadowed_class(self):
+        manifest = {
+            "entries": [
+                {"kind": "class", "value": "HarnessLikeTests", "category": "GpuHardware"},
+                {"kind": "method", "value": "HarnessLikeTests::CpuHelperInsideHarness", "category": "Cpu"},
+                {"kind": "method", "value": "HarnessLikeTests::OnScreenTimingTest", "category": "GpuOnScreen"},
+                {"kind": "class", "value": "AllFootageClassTests", "category": "GpuHardware"},
+                {"kind": "method", "value": "StandaloneMixedTests::StandaloneDualBench", "category": "Bench"},
+            ]
+        }
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "ShadowedGpuTests.cpp")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(self.SYNTH_SRC)
+            real = L.test_sources
+            L.test_sources = lambda _root: iter([p])
+            try:
+                hw_full = G.gpu_filter(manifest, ["GpuHardware"])
+                hw_only = hw_full.split("|")
+                expected_clause = (
+                    "FullyQualifiedName~HarnessLikeTests"
+                    "&FullyQualifiedName!~HarnessLikeTests::CpuHelperInsideHarness"
+                    "&FullyQualifiedName!~HarnessLikeTests::DedicatedCorpus"
+                    "&FullyQualifiedName!~HarnessLikeTests::DedicatedFootage"
+                    "&FullyQualifiedName!~HarnessLikeTests::DualTaggedBench"
+                    "&FullyQualifiedName!~HarnessLikeTests::OnScreenTimingTest"
+                )
+                self.assertIn(expected_clause, hw_only)
+                self.assertNotIn("FullyQualifiedName~HarnessLikeTests", hw_only)
+                # HIGH-01: Category=GpuHardware must NEVER be emitted bare (must carry Category!= guards).
+                self.assertNotIn("Category=GpuHardware", hw_only)
+                self.assertIn(
+                    "Category=GpuHardware&Category!=Bench&Category!=Corpus&Category!=Footage"
+                    "&Category!=GpuOnScreen&Category!=LoopRig&Category!=ParkedNets",
+                    hw_only,
+                )
+                # Negative control: bare Category=GpuHardware WOULD falsely match dual-tagged Bench/Footage tests.
+                self.assertTrue(self._eval_full_vstest_filter("Category=GpuHardware", "StandaloneMixedTests",
+                                                              "StandaloneDualBench", ["Bench", "GpuHardware"]))
+                # Full unstripped filter evaluation: ONLY RegularGpuTest matches; every shadowed/dual-tagged test is rejected!
+                self.assertTrue(self._eval_full_vstest_filter(hw_full, "HarnessLikeTests", "RegularGpuTest", ["GpuHardware"]))
+                for cls, meth, attrs in (
+                    ("HarnessLikeTests", "DualTaggedBench", ["GpuHardware", "Bench"]),
+                    ("HarnessLikeTests", "DedicatedCorpus", ["Corpus"]),
+                    ("HarnessLikeTests", "DedicatedFootage", ["Footage"]),
+                    ("HarnessLikeTests", "OnScreenTimingTest", ["GpuOnScreen"]),
+                    ("HarnessLikeTests", "CpuHelperInsideHarness", []),
+                    ("AllFootageClassTests", "FootageRow1", ["GpuHardware", "Footage"]),
+                    ("StandaloneMixedTests", "StandaloneDualBench", ["Bench", "GpuHardware"]),
+                ):
+                    self.assertFalse(
+                        self._eval_full_vstest_filter(hw_full, cls, meth, attrs),
+                        f"Full unstripped GpuHardware filter leaked {cls}::{meth} ({attrs}): {hw_full}",
+                    )
+                # Class where 100% of methods are Footage is dropped completely (no 0-executed term).
+                self.assertFalse(any("AllFootageClassTests" in c for c in hw_only), hw_only)
+                # Dual-tagged [Bench, GpuHardware] standalone method never leaks into GpuHardware or default GPU.
+                self.assertFalse(any("StandaloneDualBench" in c for c in hw_only), hw_only)
+                default_full = G.gpu_filter(manifest)
+                self.assertFalse(self._eval_full_vstest_filter(default_full, "StandaloneMixedTests",
+                                                               "StandaloneDualBench", ["Bench", "GpuHardware"]))
+                # When GpuOnScreen IS requested alongside GpuHardware, OnScreenTimingTest matches while Bench stays out.
+                hw_onscreen = G.gpu_filter(manifest, ["GpuHardware", "GpuOnScreen"])
+                self.assertTrue(self._eval_full_vstest_filter(hw_onscreen, "HarnessLikeTests", "OnScreenTimingTest", ["GpuOnScreen"]))
+                self.assertFalse(self._eval_full_vstest_filter(hw_onscreen, "HarnessLikeTests", "DualTaggedBench", ["GpuHardware", "Bench"]))
+                # Dedicated lanes select their methods cleanly.
+                self.assertIn("Name=DualTaggedBench", G.gpu_filter(manifest, ["Bench"]).split("|"))
+                self.assertIn("Name=StandaloneDualBench", G.gpu_filter(manifest, ["Bench"]).split("|"))
+                self.assertIn("Name=DedicatedCorpus", G.gpu_filter(manifest, ["Corpus"]).split("|"))
+                self.assertIn("Name=FootageRow1", G.gpu_filter(manifest, ["Footage"]).split("|"))
+                self.assertIn("Name=DedicatedFootage", G.gpu_filter(manifest, ["Footage"]).split("|"))
+                # explicit_tests_list obeys the exact same rule.
+                self.assertEqual(G.explicit_tests_list(manifest, mode="gpu", cats=["GpuHardware"]),
+                                 ["HarnessLikeTests::RegularGpuTest"])
+            finally:
+                L.test_sources = real
+
+    def test_live_repo_full_unstripped_gpu_and_names_filters_match_zero_dedicated_or_onscreen_tests(self):
+        cov = _load("check_trx_coverage")
+        manifest = L.load_manifest()
+        entries = [e for e in manifest["entries"] if not G._is_beta_host_only_entry(e)]
+        hw_full = G.gpu_filter(manifest, ["GpuHardware"])
+        names_full = G.names_filter(
+            manifest,
+            ["ExtendedRange", "SigmaDelta", "Interpolator", "DolbyVision", "DelayGate", "CombinationRunner", "PipelineSkeletonTests"],
+        )
+        combined_full = hw_full + "|" + names_full
+        combined_names = G.names_only(combined_full, "|")
+        ast_cov, _leaves = cov.parse_filter(combined_names)
+        leaked_full = []
+        leaked_cov = []
+        matched_regular = set()
+        for path in G._native_test_sources(L.repo_root()):
+            for t in L.scan_file(path):
+                cls, method = t["cls"], t["method"]
+                fqn = f"Tests::{cls}::{method}" if cls else method
+                effective, _best, attr_cats = G._effective_categories(entries, t)
+                bad_cats = [c for c in effective if c in L.DEDICATED_JOB_ONLY or c == "GpuOnScreen"]
+                hit_full = self._eval_full_vstest_filter(combined_full, cls, method, attr_cats)
+                hit_cov = cov.evaluate(ast_cov, {"name": method, "fqn": fqn, "fqn_dot": fqn.replace("::", ".")})
+                if bad_cats:
+                    if hit_full:
+                        leaked_full.append((f"{cls}::{method}", sorted(bad_cats)))
+                    if hit_cov:
+                        leaked_cov.append((f"{cls}::{method}", sorted(bad_cats)))
+                elif hit_full and hit_cov and method in ("DvFidelityDefaultsRenderTheBaseTunnelPicture",):
+                    matched_regular.add(method)
+        self.assertEqual(leaked_full, [], f"Dedicated/OnScreen tests leaked into FULL unstripped GPU+Names filter: {leaked_full}")
+        self.assertEqual(leaked_cov, [], f"Dedicated/OnScreen tests leaked into names-only coverage filter: {leaked_cov}")
+        self.assertIn("DvFidelityDefaultsRenderTheBaseTunnelPicture", matched_regular,
+                      "Positive control: regular GpuHardware harness test must stay matched")
+        # Explicit pins for the two CRITICAL-01 default-$Names leaks:
+        self.assertIn("FullyQualifiedName!~ExtendedRangeHookTests::GemErSpeedupTimingBench", combined_full)
+        self.assertIn("FullyQualifiedName!~DvTunnelUnpackHookTests::GpuDolbyVisionTunnelUnpackMatchesTheSyntheticCorpus", combined_full)
 
 
 if __name__ == "__main__":

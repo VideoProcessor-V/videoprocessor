@@ -6,6 +6,7 @@ Uses -PrintFilter, which prints the filter (and each job's env) and exits before
 """
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from xml.sax.saxutils import escape
@@ -15,12 +16,21 @@ GATE = os.path.join(_dir, "run_chain_gate.ps1")
 INSTALLER_IDENTITY_TEST = os.path.join(_dir, "test_installer_identity.ps1")
 
 
+def _ps_env():
+    env = os.environ.copy()
+    py_dir = os.path.dirname(os.path.abspath(sys.executable))
+    env["PATH"] = py_dir + os.pathsep + env.get("PATH", "")
+    return env
+
+
 def print_filter(*switches, names="X", no_harness=True):
-    cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", GATE, "-PrintFilter", "-Names", names]
+    cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", GATE, "-PrintFilter"]
+    if names is not None:
+        cmd += ["-Names", names]
     if no_harness:
         cmd.append("-NoHarness")
     cmd += list(switches)
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=_ps_env())
     return p.returncode, [ln.strip() for ln in p.stdout.splitlines() if ln.strip()], p.stderr
 
 
@@ -53,7 +63,11 @@ class DedicatedJobSwitches(unittest.TestCase):
     def test_no_switch_selects_no_dedicated_category(self):
         rc, lines, err = print_filter()
         self.assertEqual(rc, 0, err)
-        self.assertEqual(lines, ["FullyQualifiedName~X"])
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("FullyQualifiedName~X&"), lines[0])
+        for kind in ("Footage", "Corpus", "Bench", "GpuOnScreen", "LoopRig", "ParkedNets"):
+            self.assertIn("Category!=" + kind, lines[0])
+            self.assertNotIn("Category=" + kind, lines[0].split("|"))
 
     def test_each_switch_adds_its_category_and_prints_its_env(self):
         expected = {
@@ -65,8 +79,9 @@ class DedicatedJobSwitches(unittest.TestCase):
             with self.subTest(switch=switch):
                 rc, lines, err = print_filter(switch)
                 self.assertEqual(rc, 0, err)
-                self.assertIn(clause, lines[0].split("|"))
-                self.assertIn("FullyQualifiedName~X", lines[0].split("|"))
+                clauses = lines[0].split("|")
+                self.assertIn(clause, clauses)
+                self.assertTrue(any(c.startswith("FullyQualifiedName~X") for c in clauses), clauses)
                 self.assertIn(env_line, lines)
 
     def test_a_dedicated_switch_does_not_pull_in_the_other_categories(self):
@@ -79,8 +94,12 @@ class DedicatedJobSwitches(unittest.TestCase):
         rc, lines, err = print_filter(names="X", no_harness=False)
         self.assertEqual(rc, 0, err)
         clauses = lines[0].split("|")
-        for kind in ("Footage", "Corpus", "Bench"):
+        for kind in ("Footage", "Corpus", "Bench", "GpuOnScreen"):
             self.assertNotIn("Category=" + kind, clauses)
+        # Positive control: -OnScreen explicitly opts GpuOnScreen back into the harness filter.
+        rc_on, lines_on, err_on = print_filter("-OnScreen", names="X", no_harness=False)
+        self.assertEqual(rc_on, 0, err_on)
+        self.assertIn("Category=GpuOnScreen", lines_on[0].split("|"))
 
     def test_the_gate_fails_on_a_requested_jobs_skip_markers(self):
         with open(GATE, encoding="utf-8") as f:
@@ -257,6 +276,155 @@ class DedicatedJobSwitches(unittest.TestCase):
         rc_part, out_part, err_part = run_with_cov(partial_xml, flt)
         self.assertEqual(rc_part, 1, out_part + err_part)
         self.assertIn("TRX coverage check FAILED", out_part)
+
+    def test_default_generated_gpu_filter_passes_trx_coverage_without_dedicated_or_onscreen_skips(self):
+        # 10-NEW-01 & audit #671 CRITICAL-01 end-to-end regression test: invoke TRUE zero-arg default
+        # run_chain_gate.ps1 -PrintFilter (keeping default $Names AND harness GpuHardware) and verify
+        # BOTH the full unstripped filter AND the names-only $covFilter never select Bench/Corpus/Footage/
+        # GpuOnScreen tests (including GemErSpeedupTimingBench and GpuDolbyVisionTunnelUnpackMatchesTheSyntheticCorpus).
+        rc_f, lines_f, err_f = print_filter(names=None, no_harness=False)
+        self.assertEqual(rc_f, 0, err_f)
+        raw_filter = lines_f[0]
+        # Strip Category= / Category!= clauses the same way ConvertTo-VpNamesOnlyFilter does.
+        or_parts = []
+        for or_part in raw_filter.split("|"):
+            and_parts = [p for p in or_part.split("&") if p and not p.startswith(("Category=", "Category!="))]
+            if and_parts:
+                or_parts.append("&".join(and_parts))
+        cov_filter = "|".join(or_parts)
+        # Harness exclusions:
+        self.assertIn("FullyQualifiedName!~RendererCaptureHarnessTests::H3LookaheadCostCropSubtitle4K", cov_filter)
+        self.assertIn("FullyQualifiedName!~RendererCaptureHarnessTests::OnScreenRenderAheadExtras", cov_filter)
+        self.assertIn("FullyQualifiedName!~RendererCaptureHarnessTests::LDETRealClipReplaySuite", cov_filter)
+        self.assertNotIn("D8SceneJudgeAgreementTests", cov_filter)
+        self.assertNotIn("TextureRestoreGpuTiming", cov_filter)
+        # Default $Names exclusions (CRITICAL-01):
+        self.assertIn("FullyQualifiedName~ExtendedRange", cov_filter)
+        self.assertIn("FullyQualifiedName!~ExtendedRangeHookTests::GemErSpeedupTimingBench", cov_filter)
+        self.assertIn("FullyQualifiedName~DolbyVision", cov_filter)
+        self.assertIn("FullyQualifiedName!~DvTunnelUnpackHookTests::GpuDolbyVisionTunnelUnpackMatchesTheSyntheticCorpus", cov_filter)
+        # Category=GpuHardware must be qualified with Category!= guards (HIGH-01):
+        self.assertNotIn("Category=GpuHardware", raw_filter.split("|"))
+        self.assertIn(
+            "Category=GpuHardware&Category!=Bench&Category!=Corpus&Category!=Footage"
+            "&Category!=GpuOnScreen&Category!=LoopRig&Category!=ParkedNets",
+            raw_filter.split("|"),
+        )
+
+        # Build a synthetic TRX that satisfies every positive leaf of the REAL default zero-arg filter,
+        # AND includes excluded Bench/Corpus tests logging SKIP-OPT-IN / SKIP-NO-CORPUS (must be ignored
+        # because they are outside the filter!).
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("check_trx_coverage", os.path.join(_dir, "check_trx_coverage.py"))
+        cov = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cov)
+        _ast, leaves = cov.parse_filter(cov_filter)
+        rows = []
+        for idx, lf in enumerate(leaves):
+            if lf["op"].startswith("!"):
+                continue
+            val = lf["value"]
+            if lf["prop"] == "Name":
+                rows.append(("Tests.SyntheticClass", val, "Passed", ""))
+            else:
+                rows.append((f"Tests.{val}", f"RegularGpuMethod_{idx}", "Passed", ""))
+        # Excluded dedicated-job methods from harness AND default $Names logging skip markers: outside the filter!
+        rows.append(("Tests.RendererCaptureHarnessTests", "H3LookaheadCostCropSubtitle4K", "Passed",
+                     "SKIP-OPT-IN H3LookaheadCostCropSubtitle4K: set VP_TEST_BENCH=1"))
+        rows.append(("Tests.ExtendedRangeHookTests", "GemErSpeedupTimingBench", "Passed",
+                     "SKIP-OPT-IN GemErSpeedupTimingBench: set VP_TEST_BENCH=1"))
+        rows.append(("Tests.DvTunnelUnpackHookTests", "GpuDolbyVisionTunnelUnpackMatchesTheSyntheticCorpus", "Passed",
+                     "SKIP-NO-CORPUS GpuDolbyVisionTunnelUnpackMatchesTheSyntheticCorpus: no corpus"))
+
+        defs, res = [], []
+        for i, (cls, meth, outcome, stdout_text) in enumerate(rows, 1):
+            tid = f"00000000-0000-0000-0000-{i:012d}"
+            ns, short = cls.split(".", 1)
+            defs.append(
+                f'    <UnitTest name="{escape(meth)}" id="{tid}">'
+                f'<TestMethod codeBase="VideoProcessor-Test.dll" className="{escape(cls)}" name="{escape(ns)}::{escape(short)}::{escape(meth)}" />'
+                f"</UnitTest>"
+            )
+            body = f"<Output><StdOut>{escape(stdout_text)}</StdOut></Output>" if stdout_text else ""
+            res.append(f'    <UnitTestResult testId="{tid}" testName="{escape(meth)}" outcome="{escape(outcome)}">{body}</UnitTestResult>')
+        n = len(rows)
+        trx_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">\n'
+            f'  <ResultSummary outcome="Completed"><Counters total="{n}" executed="{n}" passed="{n}" '
+            'failed="0" error="0" timeout="0" aborted="0" inconclusive="0" notRunnable="0" notExecuted="0" /></ResultSummary>\n'
+            "  <TestDefinitions>\n" + "\n".join(defs) + "\n  </TestDefinitions>\n"
+            "  <Results>\n" + "\n".join(res) + "\n  </Results>\n"
+            "</TestRun>\n"
+        )
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".trx", delete=False, encoding="utf-8") as fh:
+            fh.write(trx_xml)
+            trx_path = fh.name
+        try:
+            p = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", GATE,
+                 "-EvaluateTrx", trx_path, "-CoverageFilter", cov_filter],
+                capture_output=True, text=True, timeout=120, env=_ps_env(),
+            )
+            self.assertEqual(p.returncode, 0, f"Real generated default GPU filter failed TRX coverage:\n{p.stdout}\n{p.stderr}")
+            self.assertIn("Chain gate: PASSED", p.stdout)
+        finally:
+            os.remove(trx_path)
+
+        # Negative control + positive control for SKIP-FORK-ONLY-PL0004 alignment with -BetaTrx:
+        fork_fqn = "Tests::AlphaTests::ForkOnlyMethod"
+        fork_trx_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">\n'
+            '  <ResultSummary outcome="Completed"><Counters total="1" executed="1" passed="1" '
+            'failed="0" error="0" timeout="0" aborted="0" inconclusive="0" notRunnable="0" notExecuted="0" /></ResultSummary>\n'
+            '  <TestDefinitions><UnitTest name="ForkOnlyMethod" id="00000000-0000-0000-0000-000000000001">'
+            f'<TestMethod codeBase="VideoProcessor-Test.dll" className="Tests.AlphaTests" name="{fork_fqn}" />'
+            '</UnitTest></TestDefinitions>\n'
+            '  <Results><UnitTestResult testId="00000000-0000-0000-0000-000000000001" testName="ForkOnlyMethod" outcome="Passed">'
+            f'<Output><StdOut>SKIP-FORK-ONLY-PL0004 ForkOnlyMethod: Beta-host evidence: BETA-RAN {fork_fqn}</StdOut></Output>'
+            '</UnitTestResult></Results>\n'
+            '</TestRun>\n'
+        )
+        beta_trx_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">\n'
+            '  <ResultSummary outcome="Completed"><Counters total="1" executed="1" passed="1" '
+            'failed="0" error="0" timeout="0" aborted="0" inconclusive="0" notRunnable="0" notExecuted="0" /></ResultSummary>\n'
+            '  <TestDefinitions><UnitTest name="RunBetaSuite" id="00000000-0000-0000-0000-000000000002">'
+            '<TestMethod codeBase="VideoProcessorBetaTestsHost.dll" className="Tests.BetaSuite" name="Tests::BetaSuite::RunBetaSuite" />'
+            '</UnitTest></TestDefinitions>\n'
+            '  <Results><UnitTestResult testId="00000000-0000-0000-0000-000000000002" testName="RunBetaSuite" outcome="Passed">'
+            f'<Output><StdOut>BETA-RAN {fork_fqn}\nwhole chain passed\n</StdOut></Output>'
+            '</UnitTestResult></Results>\n'
+            '</TestRun>\n'
+        )
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".trx", delete=False, encoding="utf-8") as fh1:
+            fh1.write(fork_trx_xml)
+            fork_path = fh1.name
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".trx", delete=False, encoding="utf-8") as fh2:
+            fh2.write(beta_trx_xml)
+            beta_path = fh2.name
+        try:
+            # Without -BetaTrx: fails closed (uncredited fork-only skip).
+            p_fail = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", GATE,
+                 "-EvaluateTrx", fork_path, "-CoverageFilter", "FullyQualifiedName~AlphaTests"],
+                capture_output=True, text=True, timeout=120, env=_ps_env(),
+            )
+            self.assertEqual(p_fail.returncode, 1, p_fail.stdout + p_fail.stderr)
+            self.assertIn("TRX coverage check FAILED", p_fail.stdout)
+            # With -BetaTrx: credited cleanly -> passes!
+            p_ok = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", GATE,
+                 "-EvaluateTrx", fork_path, "-CoverageFilter", "FullyQualifiedName~AlphaTests", "-BetaTrx", beta_path],
+                capture_output=True, text=True, timeout=120, env=_ps_env(),
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+            self.assertIn("Chain gate: PASSED", p_ok.stdout)
+        finally:
+            os.remove(fork_path)
+            os.remove(beta_path)
 
 
 if __name__ == "__main__":
