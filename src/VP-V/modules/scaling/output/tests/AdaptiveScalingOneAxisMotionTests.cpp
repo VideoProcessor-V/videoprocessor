@@ -20,6 +20,7 @@
 #include <VP-V/core/hub/CurrentFrame.h>
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
+#include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/repair/grain_split/GrainLevelGpu.h>
 
 #include <chrono>
@@ -384,6 +385,12 @@ namespace VideoProcessorTest
 				L"1080p 1x +2 px mismatch (> 0.5 px): must reject (0)");
 			Assert::AreEqual(0, UpscaleBaseRatioOf(1920.0f, 1080.0f, 1920.0f, 1078.0f, 3840, 2160),
 				L"1080p 1x -2 px mismatch (> 0.5 px): must reject (0)");
+			// LOW #16: non-finite nativeW / nativeH / preW / preH must return 0 cleanly.
+			const float qnan = std::numeric_limits<float>::quiet_NaN();
+			Assert::AreEqual(0, UpscaleBaseRatioOf(qnan, 1080.0f, 1920.0f, 1080.0f, 3840, 2160),
+				L"non-finite nativeW must return 0");
+			Assert::AreEqual(0, UpscaleBaseRatioOf(1920.0f, qnan, 1920.0f, 1080.0f, 3840, 2160),
+				L"non-finite nativeH must return 0");
 			// No upscale on either axis: 0 (the downscale and native forms are untouched).
 			Assert::AreEqual(0, UpscaleBaseRatioOf(nw, nh, nw, nh, static_cast<int>(nw), static_cast<int>(nh)));
 			Assert::AreEqual(0, UpscaleBaseRatioOf(nw, nh, nw, nh, 512, 288));
@@ -401,32 +408,38 @@ namespace VideoProcessorTest
 			t.wBase = 1.6f;   // an over-unity setting x bitrate term clamps first ...
 			t.motion = 0.5f;  // ... then the motion term scales (today's order)
 			Assert::AreEqual(0.5f, Weight(t), 1e-6f);
+			// Owner-confirmed H4 polarity (C2-scaler-rebase.md:35): eg = 1 - (1 - e)(1 - g) (clean edges lean SHARP; grain lean only).
 			t.wBase = 0.8f;
 			t.edge = 0.25f;
 			t.grain = 0.5f;
 			t.motion = 1.0f;
-			Assert::AreEqual(0.8f * 0.75f * 0.5f, Weight(t), 1e-6f, L"edge term 1 - e, grain multiplies");
+			Assert::AreEqual(0.8f * (1.0f - 0.75f * 0.5f), Weight(t), 1e-6f, L"eg = 1 - (1 - e)(1 - g)");
 			t.edge = 1.0f;
-			Assert::AreEqual(0.0f, Weight(t), L"a full edge: the alias-safe branch");
+			Assert::AreEqual(0.8f, Weight(t), 1e-6f, L"full edge leans SHARP (eg = 1.0 even when grainy)");
 			t.edge = 2.0f;
-			Assert::AreEqual(0.0f, Weight(t), L"e clamps to 1");
+			Assert::AreEqual(0.8f, Weight(t), 1e-6f, L"e clamps to 1");
 			t.edge = -1.0f;
-			Assert::AreEqual(0.4f, Weight(t), 1e-6f, L"e clamps to 0");
+			Assert::AreEqual(0.4f, Weight(t), 1e-6f, L"e clamps to 0 -> eg = g = 0.5 -> w = 0.4");
+			t.edge = 0.0f;
+			t.grain = 0.0f;
+			Assert::AreEqual(0.0f, Weight(t), 1e-6f, L"flat heavy grain (e=0, g=0) leans fully alias-safe");
 			Assert::AreEqual(0.3f, MotionTerm(true, 0.3f, 0.25f), 1e-6f, L"valid vectors: the map's factor");
 			Assert::AreEqual(0.25f, MotionTerm(false, 0.9f, 0.25f), 1e-6f, L"no or invalid vectors: the floor (alias-safe lean)");
 			Assert::AreEqual(1.0f, MotionTerm(false, 0.0f, 3.0f), L"the floor clamps");
-			// Monotone: more edge never raises the sharp weight.
+			// Monotone: more edge NEVER lowers sharp weight; more grain (lower g) NEVER raises sharp weight.
 			for (int i = 0; i < 20; ++i)
 			{
 				Terms a, b;
 				a.wBase = b.wBase = 0.9f;
+				a.grain = b.grain = 0.4f;
 				a.edge = i * 0.05f;
 				b.edge = a.edge + 0.05f;
-				Assert::IsTrue(Weight(b) <= Weight(a) + 1e-7f);
+				Assert::IsTrue(Weight(b) >= Weight(a) - 1e-7f, L"clean edges monotonically lean sharp");
 			}
 			// The GLSL text is the same law (order and clamps).
 			const std::string glsl = WeightGlsl();
-			Assert::IsTrue(glsl.find("clamp(w_base * (1.0 - clamp(e, 0.0, 1.0)) * g, 0.0, 1.0) * clamp(m, 0.0, 1.0)") != std::string::npos);
+			Assert::IsTrue(glsl.find("float eg = 1.0 - (1.0 - ec) * (1.0 - gc);") != std::string::npos);
+			Assert::IsTrue(glsl.find("clamp(w_base * eg, 0.0, 1.0) * clamp(m, 0.0, 1.0)") != std::string::npos);
 		}
 
 		TEST_METHOD(HybridBlendPassesBtbWtwAndTwelveBitCodes)
@@ -516,33 +529,35 @@ namespace VideoProcessorTest
 			safeSpecs[1].kind = ScalerKernels::Kind::CatmullRom;
 			safeSpecs[1].radius = 2;
 
-			// SC-02 (PRINCIPLE #35 & C2 S7): derive passband ceiling directly from ScalerKernels::Weight frequency response
-			// (<= 1.05 across ALL bands including texture; never 1.10!).
-			auto maxPassbandGain = [](const ScalerKernels::Spec& spec) -> double {
+			// SC-02 / HIGH #7 (PRINCIPLE #35 & C2 S7): derive passband ceiling and ONE analytical weighted-mix
+			// denominator directly from ScalerKernels::Weight complex 2D frequency response (<= 1.05 across ALL bands).
+			struct ComplexGain { double re; double im; };
+			auto gain1DComplex = [](const ScalerKernels::Spec& spec, double omega) -> ComplexGain {
 				const int r = static_cast<int>(std::ceil(ScalerKernels::Radius(spec))) + 1;
-				double peak = 0.0;
-				for (int wi = 0; wi <= 40; ++wi)
+				double re = 0.0, im = 0.0, wsum = 0.0;
+				for (int n = -r; n <= r; ++n)
 				{
-					const double omega = 3.14159265358979323846 * static_cast<double>(wi) / 40.0;
-					double re = 0.0, im = 0.0, wsum = 0.0;
-					for (int n = -r; n <= r; ++n)
-					{
-						const double d = static_cast<double>(n) - 0.25;
-						const double wt = ScalerKernels::Weight(spec, d);
-						wsum += wt;
-						re += wt * std::cos(omega * d);
-						im += wt * std::sin(omega * d);
-					}
-					const double g1 = std::hypot(re, im) / wsum;
-					peak = (std::max)(peak, g1 * g1);
+					const double d = static_cast<double>(n) - 0.25;
+					const double wt = ScalerKernels::Weight(spec, d);
+					wsum += wt;
+					re += wt * std::cos(omega * d);
+					im += wt * std::sin(omega * d);
 				}
-				return peak;
+				return { re / wsum, im / wsum };
 			};
-			const double derivedMaxRet = (std::min)(1.05, maxPassbandGain(sharpSpec) + 0.01);
+			auto mulC = [](ComplexGain a, ComplexGain b) -> ComplexGain {
+				return { a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re };
+			};
+			double maxSharpPassband = 0.0;
+			for (int wi = 0; wi <= 40; ++wi)
+			{
+				const ComplexGain g1 = gain1DComplex(sharpSpec, 3.14159265358979323846 * static_cast<double>(wi) / 40.0);
+				const double mag = std::hypot(g1.re, g1.im);
+				maxSharpPassband = (std::max)(maxSharpPassband, mag * mag);
+			}
+			const double derivedMaxRet = (std::min)(1.05, maxSharpPassband + 0.01);
 			Assert::IsTrue(derivedMaxRet <= 1.05 && derivedMaxRet > 1.0,
 				L"SC-02: derived passband ceiling must be <= 1.05 (PRINCIPLE #35)");
-			Assert::IsFalse(1.08 <= derivedMaxRet,
-				L"SC-02 negative control: 1.08x grain amplification mutant must violate <= 1.05 ceiling");
 
 			struct Band { const wchar_t* name; double base; double texture; double minRet; double maxRet; };
 			const Band bands[] = {
@@ -551,9 +566,35 @@ namespace VideoProcessorTest
 				{ L"texture", 512.0 / 1023.0, 0.06, 0.90, derivedMaxRet }
 			};
 
+			// Sobel edge gradient (8-bit codes) on a source image so blend weights w(x,y) are content-adaptive
+			// per pixel (preventing fixed-w linear outNoisy - outClean cancellation!).
+			auto sobelEdgeAt = [](const ScalerReference::Image& img, int sx, int sy) -> float {
+				auto atC = [&](int x, int y) {
+					return img.at((std::max)(0, (std::min)(img.w - 1, x)), (std::max)(0, (std::min)(img.h - 1, y)));
+				};
+				const double gx = -atC(sx - 1, sy - 1) - 2.0 * atC(sx - 1, sy) - atC(sx - 1, sy + 1)
+					+ atC(sx + 1, sy - 1) + 2.0 * atC(sx + 1, sy) + atC(sx + 1, sy + 1);
+				const double gy = -atC(sx - 1, sy - 1) - 2.0 * atC(sx, sy - 1) - atC(sx + 1, sy - 1)
+					+ atC(sx - 1, sy + 1) + 2.0 * atC(sx, sy + 1) + atC(sx + 1, sy + 1);
+				const float grad8 = static_cast<float>(0.25 * std::hypot(gx, gy) * 255.0);
+				return EdgeRamp(grad8, 8.0f, 40.0f);
+			};
+
 			float wMin = 1.0f, wMax = 0.0f;
 			for (const ScalerKernels::Spec& safeSpec : safeSpecs)
 			{
+				auto mixAnalyticRms = [&](double wBlend) -> double {
+					double energy = 0.0;
+					for (int k = 0; k < 16; ++k)
+					{
+						const ComplexGain hs = mulC(gain1DComplex(sharpSpec, modes[k].wx), gain1DComplex(sharpSpec, modes[k].wy));
+						const ComplexGain hf = mulC(gain1DComplex(safeSpec, modes[k].wx), gain1DComplex(safeSpec, modes[k].wy));
+						const double re = wBlend * hs.re + (1.0 - wBlend) * hf.re;
+						const double im = wBlend * hs.im + (1.0 - wBlend) * hf.im;
+						energy += 0.5 * ampScale * ampScale * (re * re + im * im);
+					}
+					return std::sqrt(energy);
+				};
 				for (const Band& b : bands)
 				{
 					ScalerReference::Image cleanSrc(sw, sh), noisySrc(sw, sh);
@@ -570,7 +611,7 @@ namespace VideoProcessorTest
 					const ScalerReference::Image safeClean = ScalerReference::Resample(cleanSrc, ow, oh, safeSpec);
 					const ScalerReference::Image safeNoisy = ScalerReference::Resample(noisySrc, ow, oh, safeSpec);
 
-					// Negative control: heavy 11x11 spatial box wipe on the noisy source fails two-sided retention (< 0.60 < minRet - 0.15).
+					// Negative control 1: heavy 11x11 spatial box wipe fails lower bound (< minRet - 0.15).
 					double wipedEnergy = 0.0;
 					for (int qy = 8; qy < oh - 8; ++qy)
 						for (int qx = 8; qx < ow - 8; ++qx)
@@ -585,36 +626,49 @@ namespace VideoProcessorTest
 					Assert::IsTrue(std::sqrt(wipedEnergy / gtEnergy) < b.minRet - 0.15,
 						L"negative control: spatial grain wipe must fail ground-truth retention lower bound");
 
-					for (int ei = 0; ei <= 4; ++ei)
-						for (int gi = 0; gi <= 4; ++gi)
-							for (int mi = 0; mi <= 4; ++mi)   // mi=0 (m=0 fast motion), mi=1..3, mi=4 (motionFloor=0.25) across ALL bands!
-							{
-								Terms t;
-								t.edge = ei * 0.25f;
-								t.grain = gi * 0.25f;
-								t.motion = MotionTerm(mi < 4, mi / 3.0f, 0.25f);
-								const float w = Weight(t);
-								wMin = (std::min)(wMin, w);
-								wMax = (std::max)(wMax, w);
-
-								double blendEnergy = 0.0;
-								for (int qy = 8; qy < oh - 8; ++qy)
-									for (int qx = 8; qx < ow - 8; ++qx)
-									{
-										const float outNoisy = BlendLuma(
-											static_cast<float>(sharpNoisy.at(qx, qy)),
-											static_cast<float>(safeNoisy.at(qx, qy)), w);
-										const float outClean = BlendLuma(
-											static_cast<float>(sharpClean.at(qx, qy)),
-											static_cast<float>(safeClean.at(qx, qy)), w);
-										const double gOut = static_cast<double>(outNoisy) - static_cast<double>(outClean);
-										blendEnergy += gOut * gOut;
-									}
-								const double retention = std::sqrt(blendEnergy / gtEnergy);
-								Assert::IsTrue(retention >= b.minRet && retention <= b.maxRet,
-									(std::wstring(b.name) + L" real-kernel two-sided grain retention out of bounds: " +
-										std::to_wstring(retention) + L" at w=" + std::to_wstring(w)).c_str());
-							}
+					// Content-adaptive per-pixel weights (noisy vs clean Sobel edges) + real 1.08x amplification mutant.
+					for (int gi = 0; gi <= 4; ++gi)
+						for (int mi = 0; mi <= 4; ++mi)
+						{
+							double blendEnergy = 0.0, mutantEnergy = 0.0, sumW = 0.0;
+							int count = 0;
+							for (int qy = 8; qy < oh - 8; ++qy)
+								for (int qx = 8; qx < ow - 8; ++qx)
+								{
+									const int sx = qx / 2, sy = qy / 2;
+									Terms tNoisy, tClean;
+									tNoisy.edge = sobelEdgeAt(noisySrc, sx, sy);
+									tClean.edge = sobelEdgeAt(cleanSrc, sx, sy);
+									tNoisy.grain = tClean.grain = gi * 0.25f;
+									tNoisy.motion = tClean.motion = MotionTerm(mi < 4, mi / 3.0f, 0.25f);
+									const float wN = Weight(tNoisy);
+									const float wC = Weight(tClean);
+									wMin = (std::min)(wMin, wN);
+									wMax = (std::max)(wMax, wN);
+									sumW += static_cast<double>(wN);
+									const float outNoisy = BlendLuma(
+										static_cast<float>(sharpNoisy.at(qx, qy)),
+										static_cast<float>(safeNoisy.at(qx, qy)), wN);
+									const float outClean = BlendLuma(
+										static_cast<float>(sharpClean.at(qx, qy)),
+										static_cast<float>(safeClean.at(qx, qy)), wC);
+									const double gOut = static_cast<double>(outNoisy) - static_cast<double>(outClean);
+									const double gMut = 1.08 * gOut;
+									blendEnergy += gOut * gOut;
+									mutantEnergy += gMut * gMut;
+									++count;
+								}
+							const double meanW = sumW / static_cast<double>(count);
+							const double denom = mixAnalyticRms(meanW);
+							const double retention = std::sqrt(blendEnergy / static_cast<double>(count)) / denom;
+							const double mutantRet = std::sqrt(mutantEnergy / static_cast<double>(count)) / denom;
+							Assert::IsTrue(retention >= b.minRet && retention <= b.maxRet,
+								(std::wstring(b.name) + L" content-adaptive grain retention out of bounds: " +
+									std::to_wstring(retention) + L" at meanW=" + std::to_wstring(meanW)).c_str());
+							if (b.texture == 0.0)
+								Assert::IsTrue(mutantRet > b.maxRet,
+									L"HIGH #7 negative control: 1.08x grain amplification mutant must violate <= 1.05 ceiling");
+						}
 				}
 			}
 			Assert::AreEqual(0.0f, wMin, L"the grid reaches w = 0 (the alias-safe branch alone)");
@@ -1417,6 +1471,10 @@ namespace VideoProcessorTest
 				settings.ssimResidualStabilise = false;
 				settings.grainMap = false;
 				settings.motionStrength = 0.0f;
+				// Hold e = 0 (under Owner H4 eg = 1 - (1 - e)(1 - g), non-zero picture edges lean sharp even at g = 0)
+				// so this test cleanly isolates the non-uniform N_b and negative-sentinel grain term.
+				settings.edgeLo = 1.0e6f;
+				settings.edgeHi = 2.0e6f;
 				settings.grainFloor = 0.0f;
 				settings.grainLo = 2.0f;
 				settings.grainHi = 8.0f;
@@ -1503,8 +1561,10 @@ namespace VideoProcessorTest
 				return s * ampScale;
 			};
 
-			// Analytic closed-form 1D/2D kernel MTF (independent of AdaptiveDownscale::Module & GPU).
-			auto gain1D = [](const ScalerKernels::Spec& spec, double omega) -> double {
+			// Analytic closed-form complex 1D/2D kernel MTF (independent of AdaptiveDownscale::Module & GPU):
+			// ONE analytical weighted-mix denominator per band rms(w * sharp + (1 - w) * safe) (HIGH #7).
+			struct ComplexGain { double re; double im; };
+			auto gain1DComplex = [](const ScalerKernels::Spec& spec, double omega) -> ComplexGain {
 				const int r = static_cast<int>(std::ceil(ScalerKernels::Radius(spec))) + 1;
 				double re = 0.0, im = 0.0, wsum = 0.0;
 				for (int n = -r; n <= r; ++n)
@@ -1515,25 +1575,39 @@ namespace VideoProcessorTest
 					re += wt * std::cos(omega * d);
 					im += wt * std::sin(omega * d);
 				}
-				return std::hypot(re, im) / wsum;
+				return { re / wsum, im / wsum };
+			};
+			auto mulC = [](ComplexGain a, ComplexGain b) -> ComplexGain {
+				return { a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re };
 			};
 			ScalerKernels::Spec sharpSpec{ ScalerKernels::Kind::Lanczos, 3, 0.0, 0.5 };
 			ScalerKernels::Spec safeSpec{ ScalerKernels::Kind::CatmullRom, 2, 0.0, 0.5 };
-			double sharpAnalyticEnergy = 0.0, safeAnalyticEnergy = 0.0, maxSharpPassband = 0.0;
+			ComplexGain sharpModeH[24] = {}, safeModeH[24] = {};
 			for (int k = 0; k < 24; ++k)
 			{
-				const double gs = gain1D(sharpSpec, modes[k].wx) * gain1D(sharpSpec, modes[k].wy);
-				const double gf = gain1D(safeSpec, modes[k].wx) * gain1D(safeSpec, modes[k].wy);
-				sharpAnalyticEnergy += 0.5 * ampScale * ampScale * gs * gs;
-				safeAnalyticEnergy += 0.5 * ampScale * ampScale * gf * gf;
+				sharpModeH[k] = mulC(gain1DComplex(sharpSpec, modes[k].wx), gain1DComplex(sharpSpec, modes[k].wy));
+				safeModeH[k] = mulC(gain1DComplex(safeSpec, modes[k].wx), gain1DComplex(safeSpec, modes[k].wy));
 			}
+			auto mixAnalyticRms = [&](double wBlend) -> double {
+				const double wc = (std::max)(0.0, (std::min)(1.0, wBlend));
+				double e = 0.0;
+				for (int k = 0; k < 24; ++k)
+				{
+					const double re = wc * sharpModeH[k].re + (1.0 - wc) * safeModeH[k].re;
+					const double im = wc * sharpModeH[k].im + (1.0 - wc) * safeModeH[k].im;
+					e += 0.5 * ampScale * ampScale * (re * re + im * im);
+				}
+				return std::sqrt(e);
+			};
+			double maxSharpPassband = 0.0;
 			for (int wi = 0; wi <= 40; ++wi)
 			{
-				const double g1 = gain1D(sharpSpec, 3.14159265358979323846 * static_cast<double>(wi) / 40.0);
-				maxSharpPassband = (std::max)(maxSharpPassband, g1 * g1);
+				const ComplexGain g1 = gain1DComplex(sharpSpec, 3.14159265358979323846 * static_cast<double>(wi) / 40.0);
+				const double mag = std::hypot(g1.re, g1.im);
+				maxSharpPassband = (std::max)(maxSharpPassband, mag * mag);
 			}
-			const double sharpAnalyticRms = std::sqrt(sharpAnalyticEnergy);
-			const double safeAnalyticRms = std::sqrt(safeAnalyticEnergy);
+			const double sharpAnalyticRms = mixAnalyticRms(1.0);
+			const double safeAnalyticRms = mixAnalyticRms(0.0);
 			const double maxCeiling = (std::min)(1.05, maxSharpPassband + 0.01);
 			Assert::IsTrue(maxCeiling <= 1.05 && sharpAnalyticRms > safeAnalyticRms * 1.04,
 				L"SC-02: sharp Lanczos3 and safe CatmullRom must analytically diverge on [0.5pi, 0.95pi] grain");
@@ -1562,7 +1636,7 @@ namespace VideoProcessorTest
 			pl_tex p10gTex = g.Field(bw, bh, [](int, int, float* c) { c[0] = 36.0f; c[1] = c[2] = c[3] = 0.0f; });
 			Assert::IsTrue(cleanTex && noisyTex && p10gTex);
 
-			auto renderF4 = [&](pl_tex src, float wBase, const pl_hook* extraHook, bool pureSharp = false) -> std::vector<float> {
+			auto renderF4 = [&](pl_tex src, float wBase, const pl_hook* postHook, bool pureSharp = false) -> std::vector<float> {
 				pl_tex_params tp{};
 				tp.w = ow; tp.h = oh; tp.format = f4Target; tp.renderable = true; tp.host_readable = true;
 				pl_tex dst = pl_tex_create(g.gpu, &tp);
@@ -1603,16 +1677,16 @@ namespace VideoProcessorTest
 #if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
 				rp.fbo_float32 = true;
 #endif
-				const pl_hook* hooks[2] = { mod.Measure(), mod.Blend() };
+				const pl_hook* hooks[3] = { mod.Measure(), mod.Blend(), postHook };
 				if (pureSharp)
 				{
 					rp.hooks = nullptr;
 					rp.num_hooks = 0;
 				}
-				else if (extraHook)
+				else if (postHook)
 				{
-					rp.hooks = &extraHook;
-					rp.num_hooks = 1;
+					rp.hooks = hooks;
+					rp.num_hooks = 3;
 				}
 				else
 				{
@@ -1621,7 +1695,7 @@ namespace VideoProcessorTest
 				}
 				Assert::IsTrue(pl_render_image(g.fixture.Renderer(), &in, &out, &rp));
 				pl_gpu_finish(g.gpu);
-				if (!extraHook && !pureSharp)
+				if (!pureSharp)
 					Assert::IsTrue(mod.Active() && mod.PublishedGrainUsed() && mod.Failures() == 0);
 				std::vector<float> px(static_cast<size_t>(ow) * oh * 4u, 0.0f);
 				pl_tex_transfer_params xfer{};
@@ -1633,6 +1707,8 @@ namespace VideoProcessorTest
 				return px;
 			};
 
+			// Real GPU negative-control hooks attached AFTER mod.Blend() on the exact same AdaptiveDownscale::Module output:
+			// wipeHook crushes grain below minRet; amp108Hook injects subtle ~1.08-1.12x high-freq amplification (> 1.05).
 			static const char wipeHookSrc[] =
 				"//!HOOK POSTKERNEL\n"
 				"//!BIND HOOKED\n"
@@ -1644,12 +1720,12 @@ namespace VideoProcessorTest
 			static const char ampHookSrc[] =
 				"//!HOOK POSTKERNEL\n"
 				"//!BIND HOOKED\n"
-				"//!DESC test SC-02 high-freq grain amplify\n"
+				"//!DESC test SC-02 subtle 1.08x grain amplification mutant\n"
 				"vec4 hook() {\n"
 				"    vec4 c = HOOKED_tex(HOOKED_pos);\n"
 				"    vec4 b = 0.20 * (c + HOOKED_texOff(vec2(-2,0)) + HOOKED_texOff(vec2(2,0)) +\n"
 				"                     HOOKED_texOff(vec2(0,-2)) + HOOKED_texOff(vec2(0,2)));\n"
-				"    return c + 0.55 * (c - b);\n"
+				"    return c + 0.14 * (c - b);\n"
 				"}\n";
 			const pl_hook* wipeHook = pl_mpv_user_shader_parse(g.gpu, wipeHookSrc, sizeof(wipeHookSrc) - 1);
 			const pl_hook* ampHook = pl_mpv_user_shader_parse(g.gpu, ampHookSrc, sizeof(ampHookSrc) - 1);
@@ -1659,10 +1735,10 @@ namespace VideoProcessorTest
 			const std::vector<float> adaptNoisy = renderF4(noisyTex, 0.90f, nullptr);
 			const std::vector<float> safeNoisy = renderF4(noisyTex, 0.0f, nullptr);
 			const std::vector<float> sharpNoisy = renderF4(noisyTex, 1.0f, nullptr, true);
-			const std::vector<float> wipeClean = renderF4(cleanTex, 0.0f, wipeHook);
-			const std::vector<float> wipeNoisy = renderF4(noisyTex, 0.0f, wipeHook);
-			const std::vector<float> ampClean = renderF4(cleanTex, 0.0f, ampHook);
-			const std::vector<float> ampNoisy = renderF4(noisyTex, 0.0f, ampHook);
+			const std::vector<float> wipeClean = renderF4(cleanTex, 0.90f, wipeHook);
+			const std::vector<float> wipeNoisy = renderF4(noisyTex, 0.90f, wipeHook);
+			const std::vector<float> ampClean = renderF4(cleanTex, 0.90f, ampHook);
+			const std::vector<float> ampNoisy = renderF4(noisyTex, 0.90f, ampHook);
 
 			struct Band { const wchar_t* name; int x0; int x1; double minRet; };
 			const Band bands[3] = {
@@ -1695,16 +1771,17 @@ namespace VideoProcessorTest
 					}
 				Assert::IsTrue(count > 0 && denW > 1e-10, L"sharp and safe branches must diverge on high-freq grain");
 				wEff[bi] = numW / denW;
-				const double retLow = std::sqrt(ssAdapt / count) / safeAnalyticRms;
-				const double retHigh = std::sqrt(ssAdapt / count) / sharpAnalyticRms;
-				const double wipeRatio = std::sqrt(ssWipe / count) / safeAnalyticRms;
-				const double ampRatio = std::sqrt(ssAmp / count) / sharpAnalyticRms;
-				Assert::IsTrue(retLow >= b.minRet && retHigh <= maxCeiling,
-					(std::wstring(b.name) + L" real-module retention out of bounds: low=" + std::to_wstring(retLow) +
-						L", high=" + std::to_wstring(retHigh)).c_str());
+				const double bandDenom = mixAnalyticRms(wEff[bi]);
+				const double retention = std::sqrt(ssAdapt / count) / bandDenom;
+				const double wipeRatio = std::sqrt(ssWipe / count) / bandDenom;
+				const double ampRatio = std::sqrt(ssAmp / count) / bandDenom;
+				Assert::IsTrue(retention >= b.minRet && retention <= maxCeiling,
+					(std::wstring(b.name) + L" real-module weighted-mix retention out of [" +
+						std::to_wstring(b.minRet) + L", " + std::to_wstring(maxCeiling) + L"]: got " +
+						std::to_wstring(retention) + L" (wEff=" + std::to_wstring(wEff[bi]) + L")").c_str());
 				Assert::IsTrue(wipeRatio < b.minRet && ampRatio > maxCeiling,
-					(std::wstring(b.name) + L" GPU negative controls must fail bounds: wipe=" + std::to_wstring(wipeRatio) +
-						L", amp=" + std::to_wstring(ampRatio)).c_str());
+					(std::wstring(b.name) + L" GPU negative controls must fail single-denominator bounds: wipe=" +
+						std::to_wstring(wipeRatio) + L", amp108=" + std::to_wstring(ampRatio)).c_str());
 			}
 			Assert::IsTrue(std::fabs(wEff[0] - wEff[2]) > 0.05,
 				(L"SC-02: flat vs texture must produce distinct adaptive blend weights: w_flat=" +
@@ -1718,7 +1795,7 @@ namespace VideoProcessorTest
 		}
 	};
 
-	// FIX-X5-CUT-P4 / C5 (CPU; audit x5dup MUST 1): the grain term's cut event is the skeleton's published
+	// FIX-X5-CUT-P4 / C5 (CPU; audit x5dup MUST 1, WAIVER-X5DUP-SCENE-READ): the grain term's cut event is the skeleton's published
 	// scene product (FrameAnalysis::Scene, U7 v2/v3), read, never classified here. Snap on the DELIVERED cut only (Scene::cut, normally
 	// one frame late), never on a provisional verdict, never on a fade; a missing group of the current frame is an Unavailable verdict
 	// with its cause (never a made-up cut, never a private re-classification).
@@ -1825,7 +1902,7 @@ namespace VideoProcessorTest
 			const AdaptiveDownscale::CutVerdict noPrev = AdaptiveDownscale::VerdictFromScene(10, 11, std::ref(read), 8, "missing");
 			Assert::IsTrue(noPrev.state == AdaptiveDownscale::CutVerdict::State::Known && !noPrev.cut,
 				L"previous group missing: the current group decides");
-			// C5 (FIX-X5-CUT-P4): the production cause is the skeleton's (its SceneOf did not answer the frame), carried with the
+			// C5 (WAIVER-C5-SCENEOF-X5): the production cause is the skeleton's (its SceneOf did not answer the frame), carried with the
 			// frame. The store being off is no longer a cause: SceneOf answers live (AdaptiveScalingCutP4StoreOffACutStillSnapsThroughTheSkeleton).
 			const std::string why = AdaptiveDownscale::SceneProductMissingWhy("the skeleton could not classify the frame", 11);
 			Assert::IsTrue(why.find("source frame 11") != std::string::npos && why.find("could not classify") != std::string::npos,
@@ -1921,7 +1998,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(store.PublishScene(s, g), L"group published");
 			}
 			auto reader = [&store](uint64_t seq, FrameAnalysis::Scene& scene) { return store.PeekScene(seq, scene); };
-			// C5 (FIX-X5-CUT-P4): the current frame as the skeleton's SceneOf answers it: the store's group, else the live
+			// C5 (WAIVER-C5-SCENEOF-X5): the current frame as the skeleton's SceneOf answers it: the store's group, else the live
 			// classification (`live`: what the skeleton classifies and publishes then); skipped frames stay a Peek of the store.
 			std::map<uint64_t, FrameAnalysis::Scene> live;
 			auto sceneOf = [&store, &live](uint64_t seq, FrameAnalysis::Scene& scene, std::string& why)
@@ -1982,7 +2059,7 @@ namespace VideoProcessorTest
 				&& offMissing.cause.find("could not classify") != std::string::npos, L"the store off, no live answer: visible Unavailable");
 		}
 
-		// C5 (FIX-X5-CUT-P4; owner 2026-11-14 17:38 "Ask the skeleton for it same as everything else"): the PRODUCTION source
+		// C5 (WAIVER-C5-SCENEOF-X5; owner 2026-11-14 17:38 "Ask the skeleton for it same as everything else"): the PRODUCTION source
 		// (SceneCutSource) asks the skeleton's SceneOf for the current frame of the renderer this thread renders. The Host's store is
 		// registered DISABLED (frame_analysis_store=false); a skeleton module in the hub answers SceneOf LIVE, as the real module does
 		// with the store off (pinned on the real module: SkeletonModuleTests "2. Store off"). A cut still snaps.

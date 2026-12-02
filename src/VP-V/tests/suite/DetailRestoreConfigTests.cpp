@@ -15,6 +15,7 @@
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
 #include <VP-V/modules/repair/texture_restore/TextureRestore.h>
+#include <VP-V/segments/EntranceSegment.h>
 
 #include <VP-V/tests/support/DetailPulseModel.h>
 #include <VP-V/tests/support/TextureRestoreModel.h>
@@ -555,79 +556,235 @@ namespace DetailRestoreConfigTestsNs
 			Assert::IsTrue(maxRestoreChange > 1e-3, L"TextureRestore must independently modify the picture");
 		}
 
-		// RP-15: Behavioral check of the designed slot ordering (source analysis -> rebase -> deband -> texture restore)
-		// and Original-pathway bypass metadata in PipelineSlots (replacing brittle source-text scraping).
-		TEST_METHOD(DetailRestoreSourceResolutionInputOrderInTheRenderer)
+		std::string ReadText(const std::string& path)
 		{
-			const PipelineSlots::Info& srcAnalysis = PipelineSlots::Get(PipelineSlots::Id::InputSourceAnalysis);
-			const PipelineSlots::Info& rebase = PipelineSlots::Get(PipelineSlots::Id::ScalingRebase);
-			const PipelineSlots::Info& deband = PipelineSlots::Get(PipelineSlots::Id::RepairDeband);
-			const PipelineSlots::Info& restore = PipelineSlots::Get(PipelineSlots::Id::RepairTextureRestore);
-			Assert::IsTrue(srcAnalysis.order < rebase.order, L"source analysis runs before rebase");
-			Assert::IsTrue(rebase.order < deband.order, L"rebase runs before deband");
-			Assert::IsTrue(deband.order < restore.order, L"deband runs before detail pulse / texture restore");
-			Assert::IsTrue(deband.origin == PipelineSlots::Origin::Vp && restore.origin == PipelineSlots::Origin::Vp,
-				L"both repair stages are VP additions bypassed in Original pathway");
-			Assert::IsTrue(srcAnalysis.hook == PipelineSlots::HookPoint::Host && restore.hook == PipelineSlots::HookPoint::Prepass,
-				L"source analysis runs at Host hook before Prepass repair stages");
+			std::ifstream in(path, std::ios::binary);
+			return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 		}
 
-		// RP-15: Behavioral verification of DetailPulse::Params and TextureRestore::Params default contracts
-		// (safe neutral/off defaults, zero sequence, null memo/sceneReader, vectorVeto off by default).
+		std::string RepositoryRoot()
+		{
+			std::string root = __FILE__;
+			std::replace(root.begin(), root.end(), '/', '\\');
+			root.resize(root.rfind("\\src\\VP-V\\tests\\"));
+			return root;
+		}
+
+		// RP-15 + Audit HIGH #8: Behavioral verification of EntranceSegment::Plan ordering (Rebase -> Deband -> Detail
+		// on VP-V, empty on Original) paired with host/segment call-order wiring invariants.
+		TEST_METHOD(DetailRestoreSourceResolutionInputOrderInTheRenderer)
+		{
+			// 1. Behavioral EntranceSegment::Plan ordering on VP-V vs Original pathway.
+			PipelineSlots::Registry reg;
+			reg.SetComponent(PipelineSlots::Id::ScalingRebase, true);
+			reg.SetEnabled(PipelineSlots::Id::ScalingRebase, true);
+			reg.SetComponent(PipelineSlots::Id::RepairDeband, true);
+			reg.SetEnabled(PipelineSlots::Id::RepairDeband, true);
+			reg.SetComponent(PipelineSlots::Id::RepairTextureRestore, true);
+			reg.SetEnabled(PipelineSlots::Id::RepairTextureRestore, true);
+			const std::vector<EntranceSegment::Stage> vpPlan = EntranceSegment::Plan(reg);
+			auto idxOf = [&](EntranceSegment::Stage s) {
+				const auto it = std::find(vpPlan.begin(), vpPlan.end(), s);
+				return it == vpPlan.end() ? size_t(-1) : static_cast<size_t>(it - vpPlan.begin());
+			};
+			const size_t iRebase = idxOf(EntranceSegment::Stage::Rebase);
+			const size_t iDeband = idxOf(EntranceSegment::Stage::Deband);
+			const size_t iDetail = idxOf(EntranceSegment::Stage::Detail);
+			Assert::IsTrue(iRebase != size_t(-1) && iDeband != size_t(-1) && iDetail != size_t(-1) &&
+				iRebase < iDeband && iDeband < iDetail,
+				L"EntranceSegment::Plan orders Rebase -> Deband -> Detail");
+
+			reg.ApplyOriginalPathway();
+			Assert::IsTrue(EntranceSegment::Plan(reg).empty(),
+				L"negative control: Original pathway bypasses all VP-V entrance stages (empty plan)");
+
+			// 2. Host/segment call-order wiring: planner/monitor -> DrawFrame -> entrance.Run -> Deband -> DetailPulse -> TextureRestore.
+			const std::string lvr = ReadText(RepositoryRoot() + "\\src\\VideoProcessor-Lib\\vprenderer\\LibplaceboVideoRenderer.cpp");
+			const std::string hostMembers = ReadText(RepositoryRoot() + "\\src\\VP-V\\segments\\EntranceHostMembers.inl");
+			const std::string segment = ReadText(RepositoryRoot() + "\\src\\VP-V\\segments\\EntranceSegment.cpp");
+			Assert::IsFalse(lvr.empty() || hostMembers.empty() || segment.empty(), L"renderer/segment sources readable");
+			Assert::IsTrue(lvr.find("Vpv::HostAccess::DrawFrame(*this,") != std::string::npos, L"LVR calls Vpv::HostAccess::DrawFrame");
+			Assert::IsTrue(lvr.find("detailPulse.Apply(") == std::string::npos && lvr.find("textureRestore.Apply(") == std::string::npos,
+				L"host no longer calls detailPulse/textureRestore directly");
+			const size_t drawFrame = hostMembers.find("bool Vpv::HostAccess::DrawFrame(HostImpl& h,");
+			Assert::IsTrue(drawFrame != std::string::npos && hostMembers.find("h.entrance.Run(rq, frame);", drawFrame) != std::string::npos,
+				L"DrawFrame invokes entrance.Run");
+			const size_t debandStage = segment.find("void Segment::Deband(StageRun& run, pl_frame& frame)");
+			const size_t detailStage = segment.find("void Segment::Detail(StageRun& run, pl_frame& frame)");
+			const size_t pulse = detailStage == std::string::npos ? std::string::npos : segment.find("detailPulse.Apply(", detailStage);
+			const size_t restore = pulse == std::string::npos ? std::string::npos : segment.find("textureRestore.Apply(", pulse);
+			Assert::IsTrue(debandStage != std::string::npos && detailStage != std::string::npos &&
+				debandStage < detailStage && pulse != std::string::npos && restore != std::string::npos && pulse < restore,
+				L"EntranceSegment orders Deband -> DetailPulse -> TextureRestore");
+			int calls = 0;
+			for (const char* call : { "detailPulse.Apply(", "detailPulse->MeasureAhead(", "textureRestore.Apply(" })
+				for (size_t at = segment.find(call); at != std::string::npos; at = segment.find(call, at + 1))
+				{
+					const std::string statement = segment.substr(at, segment.find(';', at) - at);
+					Assert::IsTrue(statement.find("renderImage") == std::string::npos, (L"never given renderImage: " + Wide(statement)).c_str());
+					++calls;
+				}
+			Assert::AreEqual(7, calls, L"three Apply calls per stage and one MeasureAhead in EntranceSegment");
+		}
+
+		// M2 P4 e-i + Audit HIGH #8: verify detailPulseParams / textureRestoreParams are written ONLY by
+		// EntrancePlanner.inl (plus ProcessBAsA save/restore), and verify safe neutral default contracts.
 		TEST_METHOD(DetailRestoreParamsFilledOnlyByThePlanner)
 		{
 			const DetailPulse::Params dp{};
-			Assert::AreEqual(uint64_t(0), dp.sequence, L"DetailPulse default sequence is 0");
-			Assert::IsNull(dp.field, L"DetailPulse default field is null");
-			Assert::IsNull(dp.sceneReader, L"DetailPulse default sceneReader is null (skeleton store)");
-			Assert::IsFalse(dp.vectorVeto, L"DetailPulse vectorVeto defaults off");
-			Assert::AreEqual(VpDetailRestore::kDefaultCutSoftReset, dp.softReset, L"DetailPulse softReset matches global default");
+			Assert::AreEqual(uint64_t(0), dp.sequence);
+			Assert::IsNull(dp.field);
+			Assert::IsNull(dp.sceneReader);
+			Assert::IsFalse(dp.vectorVeto);
+			Assert::AreEqual(VpDetailRestore::kDefaultCutSoftReset, dp.softReset);
 
 			const TextureRestore::Params tr{};
-			Assert::AreEqual(uint64_t(0), tr.sequence, L"TextureRestore default sequence is 0");
-			Assert::IsNull(tr.field, L"TextureRestore default field is null");
-			Assert::IsNull(tr.memo, L"TextureRestore default memo is null");
-			Assert::IsNull(tr.sceneReader, L"TextureRestore default sceneReader is null (skeleton store)");
-			Assert::IsFalse(tr.vectorVeto, L"TextureRestore vectorVeto defaults off");
-			Assert::AreEqual(VpDetailRestore::kDefaultCutSoftReset, tr.softReset, L"TextureRestore softReset matches global default");
+			Assert::AreEqual(uint64_t(0), tr.sequence);
+			Assert::IsNull(tr.field);
+			Assert::IsNull(tr.memo);
+			Assert::IsNull(tr.sceneReader);
+			Assert::IsFalse(tr.vectorVeto);
+			Assert::AreEqual(VpDetailRestore::kDefaultCutSoftReset, tr.softReset);
+
+			std::vector<std::string> files;
+			files.push_back(RepositoryRoot() + "\\src\\VideoProcessor-Lib\\vprenderer\\LibplaceboVideoRenderer.cpp");
+			const std::string folder = RepositoryRoot() + "\\src\\VP-V\\segments";
+			WIN32_FIND_DATAA found{};
+			const HANDLE search = FindFirstFileA((folder + "\\*").c_str(), &found);
+			if (search != INVALID_HANDLE_VALUE)
+			{
+				do
+				{
+					const std::string name = found.cFileName;
+					const size_t dot = name.find_last_of('.');
+					const std::string ext = dot == std::string::npos ? std::string() : name.substr(dot);
+					if (ext == ".cpp" || ext == ".h" || ext == ".inl")
+						files.push_back(folder + "\\" + name);
+				} while (FindNextFileA(search, &found) != 0);
+				FindClose(search);
+			}
+			Assert::IsTrue(files.size() > 3, L"segment sources found");
+			int plannerWrites = 0;
+			for (const std::string& file : files)
+			{
+				std::string text = ReadText(file);
+				Assert::IsFalse(text.empty(), Wide("readable: " + file).c_str());
+				text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+				const bool isPlanner = file.size() >= 19 && file.compare(file.size() - 19, 19, "EntrancePlanner.inl") == 0;
+				size_t allowBegin = std::string::npos, allowEnd = std::string::npos;
+				const size_t processBAsA = text.find("Segment::ProcessBAsA(const pl_frame& rawB");
+				if (processBAsA != std::string::npos)
+				{
+					allowBegin = processBAsA;
+					allowEnd = text.find("\n\t}\n", processBAsA);
+					Assert::IsTrue(allowEnd != std::string::npos, L"ProcessBAsA end found");
+				}
+				for (const char* name : { "detailPulseParams", "textureRestoreParams" })
+				{
+					const size_t length = std::strlen(name);
+					for (size_t at = text.find(name); at != std::string::npos; at = text.find(name, at + 1))
+					{
+						if (at > 0 && (std::isalnum(static_cast<unsigned char>(text[at - 1])) != 0 || text[at - 1] == '_'))
+							continue;
+						if (at > 0 && (text[at - 1] == '.' || text[at - 1] == '>') && text.compare(at + length, 4, " = &") == 0)
+							continue;
+						const size_t newline = text.rfind('\n', at);
+						const size_t lineStart = newline == std::string::npos ? 0 : newline + 1;
+						const std::string before = text.substr(lineStart, at - lineStart);
+						if (before.find("//") != std::string::npos)
+							continue;
+						size_t end = at + length;
+						const bool declaration = before.find("Params&") != std::string::npos || before.find("Params*") != std::string::npos;
+						bool writes = false;
+						if (declaration)
+							writes = before.find("Params&") != std::string::npos && before.find("const ") == std::string::npos;
+						else
+						{
+							while (end < text.size() && (text[end] == '.' || (text[end] == '-' && end + 1 < text.size() && text[end + 1] == '>')))
+							{
+								end += text[end] == '.' ? 1 : 2;
+								while (end < text.size() && (std::isalnum(static_cast<unsigned char>(text[end])) != 0 || text[end] == '_')) ++end;
+							}
+							while (end < text.size() && text[end] == ' ') ++end;
+							writes = end + 1 < text.size() && text[end] == '=' && text[end + 1] != '=';
+						}
+						if (!writes) continue;
+						if (isPlanner) { ++plannerWrites; continue; }
+						const bool inProcessBAsA = allowBegin != std::string::npos && at > allowBegin && at < allowEnd;
+						Assert::IsTrue(inProcessBAsA, Wide(std::string("stage params written outside planner: ") + name + " in " + file).c_str());
+					}
+				}
+			}
+			Assert::IsTrue(plannerWrites >= 4, L"EntrancePlanner.inl fills both parameter blocks");
+			const std::string planner = ReadText(RepositoryRoot() + "\\src\\VP-V\\segments\\EntrancePlanner.inl");
+			Assert::IsTrue(planner.find("TdApply") != std::string::npos && planner.find("td.delta") != std::string::npos,
+				L"planner names the reserved TdApply position");
+			const std::string core = ReadText(RepositoryRoot() + "\\src\\VP-V\\segments\\CoreSegments.inl");
+			Assert::IsTrue(core.find("ResetEntrancePlan();") != std::string::npos, L"Original switch calls ResetEntrancePlan");
 		}
 
-		// RP-15: Behavioral check of Original-pathway reset semantics: Forget() clears temporal history & scene-judge
-		// fallback state on both DetailPulse and TextureRestore modules, and RebasePaused(false) releases the fallback.
+		// P4 opus gate MUST-1 + Audit HIGH #8: verify ResetEntrancePlan() clears every VP-V entrance side effect
+		// on Original switch (CoreSegments.inl + EntrancePlanner.inl + LvrHostAccess.inl) AND module Forget() resets cleanly.
 		TEST_METHOD(OriginalLiveSwitchResetsTheEntrancePlanSideEffects)
 		{
+			const std::string planner = ReadText(RepositoryRoot() + "\\src\\VP-V\\segments\\EntrancePlanner.inl");
+			const size_t begin = planner.find("void LibplaceboVideoRenderer::Impl::ResetEntrancePlan()");
+			Assert::IsTrue(begin != std::string::npos, L"ResetEntrancePlan is defined in EntrancePlanner.inl");
+			const size_t open = planner.find('{', begin);
+			const size_t close = planner.find("\n}", open);
+			Assert::IsTrue(open != std::string::npos && close != std::string::npos, L"ResetEntrancePlan body found");
+			const std::string body = planner.substr(open, close - open);
+			for (const char* r : {
+				"rebaseFactor = rebaseFactorX = 1.0;",
+				"rebaseFade = 1.0;",
+				"detailPulseRuns = textureRestoreRuns = false;",
+				"rebaseP0Status.Clear();",
+				"SyncFallback(FallbackCatalog::RebasePaused(false,",
+				"detailPulse.Forget();",
+				"textureRestore.Forget();",
+				"detailPulseAheadSequence = 0;",
+				"detailPulseInactive.clear();",
+				"textureRestoreInactive.clear();",
+			})
+				Assert::IsTrue(body.find(r) != std::string::npos, Wide(std::string("ResetEntrancePlan must do: ") + r).c_str());
+			Assert::IsTrue(body.find("sourceAutoActive.store(false") != std::string::npos &&
+				body.find("sourceRebase.SetKernel(-1)") != std::string::npos &&
+				body.find("sourceMonitor.Discontinuity(\"original pathway\")") != std::string::npos &&
+				body.find("SetSelection(") == std::string::npos,
+				L"G2/P-07: ResetEntrancePlan clears sourceAutoActive, rebase kernel, and SRM era on Original switch");
+
+			const std::string lvr = ReadText(RepositoryRoot() + "\\src\\VideoProcessor-Lib\\vprenderer\\LibplaceboVideoRenderer.cpp");
+			const std::string hostAccess = ReadText(RepositoryRoot() + "\\src\\VP-V\\host\\LvrHostAccess.inl");
+			Assert::IsTrue(lvr.find("Vpv::HostAccess::CollectPreviewAhead(*this,") != std::string::npos &&
+				hostAccess.find("sourceAutoActive.load(") != std::string::npos,
+				L"CollectPreviewAhead adapter reads sourceAutoActive");
+
+			const std::string core = ReadText(RepositoryRoot() + "\\src\\VP-V\\segments\\CoreSegments.inl");
+			const size_t call = core.find("ResetEntrancePlan();");
+			const size_t branch = call == std::string::npos ? std::string::npos : core.rfind("if (settings.pipelineOriginalPathway)", call);
+			Assert::IsTrue(call != std::string::npos && branch != std::string::npos &&
+				core.find("\n\t{", branch) < call && core.find("\n\t}", branch) > call,
+				L"CoreSegments.inl calls ResetEntrancePlan inside the Original pathway branch");
+
 			DetailPulse::Module dp;
 			TextureRestore::Module tr;
 			dp.Forget();
 			tr.Forget();
-			Assert::IsFalse(dp.SceneJudgeUnavailable(), L"DetailPulse::Forget leaves scene-judge fallback clear");
-			Assert::AreEqual(1.0f, dp.LastHistoryKeep(), 1e-6f, L"DetailPulse::Forget resets history keep to 1");
-			Assert::IsFalse(tr.SceneJudgeUnavailable(), L"TextureRestore::Forget leaves scene-judge fallback clear");
-			Assert::AreEqual(1.0f, tr.LastHistoryKeep(), 1e-6f, L"TextureRestore::Forget resets history keep to 1");
-			Assert::AreEqual(uint64_t(0), tr.HistorySequence(), L"TextureRestore::Forget clears history sequence");
-
-			FallbackStatus::Registry reg;
-			const FallbackCatalog::Decision engaged = FallbackCatalog::RebasePaused(true, 1.5, "transient rebase error");
-			Assert::IsTrue(engaged.engaged, L"negative control: RebasePaused(true) engages fallback");
-			reg.Engage(engaged.id, engaged.reason);
-			Assert::IsTrue(reg.Engaged(engaged.id), L"engaged rebase-pause fallback is visible in registry");
-
-			const FallbackCatalog::Decision released = FallbackCatalog::RebasePaused(false, 0.0, "");
-			Assert::IsFalse(released.engaged, L"Original reset RebasePaused(false) produces released decision");
-			reg.Release(released.id);
-			Assert::IsFalse(reg.Engaged(released.id), L"releasing rebase-pause leaves FallbackStatus::Registry clean");
+			Assert::IsFalse(dp.SceneJudgeUnavailable() || tr.SceneJudgeUnavailable());
+			Assert::AreEqual(1.0f, dp.LastHistoryKeep(), 1e-6f);
+			Assert::AreEqual(1.0f, tr.LastHistoryKeep(), 1e-6f);
+			Assert::AreEqual(uint64_t(0), tr.HistorySequence());
 		}
 
-		// P5c W1-G (RP-15 behavioral check): DetailPulse / TextureRestore read the de-judder live field under rule R1
-		// (P3Rules::LiveFor), and EstimateState::LiveFieldOnVp returns nullptr unconditionally on the Original pathway.
+		// P5c W1-G + Audit HIGH #8: verify P3Rules::LiveFor and EstimateState::LiveFieldOnVp on a REAL estimated
+		// EstimateState with published forward motion pairs (non-null VP-V positive control vs null on Original
+		// and null on ahead-moved live field under motion_history_fixes=true).
 		TEST_METHOD(DetailRestoreFieldGateIsTheLiveFieldRuleWithMotionHistoryFixes)
 		{
 			using R = VpMotion::P3Rules;
-			// This frame A = 7 was estimated (estimated sequence 7, current epoch), then the live outputs moved to B (live field from 8).
-			Assert::IsTrue(R::LiveFor(true, 7, 7, true, false, 8), L"motion_history_fixes off: the old gate's answer (the field is used)");
-			Assert::IsFalse(R::LiveFor(true, 7, 7, true, true, 8), L"motion_history_fixes on: not A's live field, no field");
-			Assert::IsTrue(R::LiveFor(true, 7, 7, true, true, 7), L"motion_history_fixes on, A's own live field: used");
-			// The old gate (matcher, estimated == sequence, current epoch, sequence != 0) equals R1 with the fixes off on every input.
+			Assert::IsTrue(R::LiveFor(true, 7, 7, true, false, 8), L"motion_history_fixes off: old gate uses live field");
+			Assert::IsFalse(R::LiveFor(true, 7, 7, true, true, 8), L"motion_history_fixes on: ahead-moved live field blocked");
+			Assert::IsTrue(R::LiveFor(true, 7, 7, true, true, 7), L"motion_history_fixes on: A's own live field used");
 			for (int bits = 0; bits < 32; ++bits)
 			{
 				const bool matcher = (bits & 1) != 0, epoch = (bits & 2) != 0;
@@ -635,49 +792,140 @@ namespace DetailRestoreConfigTestsNs
 				const uint64_t estimated = (bits & 8) ? sequence : 6u;
 				const uint64_t from = (bits & 16) ? sequence : 9u;
 				const bool oldGate = matcher && estimated == sequence && epoch && sequence != 0;
-				Assert::AreEqual(oldGate, R::LiveFor(matcher, sequence, estimated, epoch, false, from), L"fixes off = the old gate");
+				Assert::AreEqual(oldGate, R::LiveFor(matcher, sequence, estimated, epoch, false, from), L"fixes off == old gate");
 			}
-			// Behavioral check of EstimateState::LiveFieldOnVp: Original pathway always returns nullptr even for active sequences.
+
+			// Real estimated EstimateState with published MotionSegment live fields (no GPU required).
 			VpMotion::VectorEngine engine;
 			VpMotion::EstimateState<int> state(engine);
-			Assert::IsNull(state.LiveFieldOnVp(true, 7u, false), L"Original pathway returns null live field (fixes off)");
+			state.dejudder = std::make_unique<Dejudder::MotionWarp>(nullptr, nullptr);
+			state.dejudder->SetFieldSource(&state);
+			int tags[6] = {};
+			const pl_tex field7 = reinterpret_cast<pl_tex>(&tags[0]);
+			const pl_tex field8 = reinterpret_cast<pl_tex>(&tags[1]);
+			const pl_tex trustTex = reinterpret_cast<pl_tex>(&tags[2]);
+			const pl_tex subTex = reinterpret_cast<pl_tex>(&tags[3]);
+			const pl_tex grainTex = reinterpret_cast<pl_tex>(&tags[4]);
+			const uint64_t epoch = engine.motionValidity.Epoch();
+
+			using SegField = std::remove_cv_t<std::remove_pointer_t<decltype(engine.motionSegment.PeekFrom(VpMotion::Direction::Forward, 0, 0).field)>>;
+			engine.motionSegment.Publish(VpMotion::Direction::Forward, 7u, 8u,
+				SegField{ 7u, 8u, field7, trustTex, subTex, nullptr, grainTex },
+				VpMotion::Source::Matcher, epoch, 0, false);
+			state.dejudderEstimatedSequence = 7u;
+			state.dejudderEstimatedEpoch = epoch;
+			state.dejudderLiveFieldFrom = 7u;
+
+			// Positive control: VP-V pathway on estimated sequence 7 returns the exact published non-null field7!
+			Assert::IsTrue(state.LiveFieldOnVp(false, 7u, true) == field7,
+				L"positive control: VP-V LiveFieldOnVp returns non-null live field7 for matching estimated sequence");
+			Assert::IsTrue(state.LiveFieldOnVp(false, 7u, false) == field7,
+				L"positive control: VP-V LiveFieldOnVp (fixes off) returns non-null live field7");
+			// Negative controls on the exact same estimated state: Original pathway always returns nullptr.
 			Assert::IsNull(state.LiveFieldOnVp(true, 7u, true), L"Original pathway returns null live field (fixes on)");
-			Assert::IsNull(state.LiveFieldOnVp(false, 7u, true), L"unestimated VP-V state returns null live field");
+			Assert::IsNull(state.LiveFieldOnVp(true, 7u, false), L"Original pathway returns null live field (fixes off)");
+
+			// Ahead estimate advances live field to pair (8, 9) while sequence 7 is still displayed:
+			engine.motionSegment.Publish(VpMotion::Direction::Forward, 8u, 9u,
+				SegField{ 8u, 9u, field8, trustTex, subTex, nullptr, grainTex },
+				VpMotion::Source::Matcher, epoch, 0, false);
+			state.dejudderLiveFieldFrom = 8u;
+			Assert::IsNull(state.LiveFieldOnVp(false, 7u, true),
+				L"motion_history_fixes on: rejects ahead-moved live field8 when displaying sequence 7");
+			Assert::IsTrue(state.LiveFieldOnVp(false, 7u, false) == field8,
+				L"motion_history_fixes off: legacy gate still reads live field8");
+
+			// Planner call-site check: EntrancePlanner.inl invokes vectorEstimate.LiveFieldOnVp.
+			const std::string planner = ReadText(RepositoryRoot() + "\\src\\VP-V\\segments\\EntrancePlanner.inl");
+			Assert::IsTrue(planner.find("vectorEstimate.LiveFieldOnVp(pipelineSlots.OriginalPathway(), sourceSequence, activeSettings.motionHistoryFixes)") != std::string::npos,
+				L"EntrancePlanner.inl uses LiveFieldOnVp");
 		}
 
-		// L-B6 audit MUST 1 (RP-15 behavioral check): verify FallbackCatalog engage/release lifecycle for both
-		// "detail pulse" and "texture restore" scene-judge and failure fallback entries in FallbackStatus::Registry.
+		// L-B6 audit MUST 1 + Audit HIGH #8: real behavioral test invoking EntranceSegment::Segment::Run (Segment::Detail)
+		// to verify failed Apply engages module failure + releases stale scene-judge fallback, and off-branch releases both.
 		TEST_METHOD(SceneJudgeFallbackWiringInTheEntranceSegment)
 		{
-			for (const char* module : { "detail pulse", "texture restore" })
+			struct RecordingHost final : EntranceSegment::Host
 			{
-				const std::string name = module;
-				const std::string judgeId = name + " scene judge";
 				FallbackStatus::Registry reg;
+				pl_gpu Gpu() const override { return nullptr; }
+				pl_dispatch Dispatch() override { return nullptr; }
+				void EngageFallback(const std::string& id, const std::string& text) override { reg.Engage(id, text); }
+				void ReleaseFallback(const std::string& id) override { reg.Release(id); }
+				bool FieldAhead(uint64_t, uint64_t, std::string&) override { return false; }
+				Field FieldOf(uint64_t) const override { return {}; }
+				NextUpload Next() const override { return {}; }
+			};
 
-				// Engage scene-judge unavailable fallback and verify visibility.
-				const FallbackCatalog::Decision judgeOn = FallbackCatalog::SceneJudgeUnavailable(module, true, "no scene record");
-				Assert::IsTrue(judgeOn.engaged && judgeOn.id == judgeId, L"SceneJudgeUnavailable(true) builds engaged judge decision");
-				reg.Engage(judgeOn.id, judgeOn.reason);
-				Assert::IsTrue(reg.Engaged(judgeId), L"scene-judge fallback is visible while engaged");
+			PipelineSlots::Registry slots;
+			slots.SetEnabled(PipelineSlots::Id::ScalingRebase, false);
+			slots.SetEnabled(PipelineSlots::Id::RepairDeband, false);
+			slots.SetEnabled(PipelineSlots::Id::ScalingRoute4k, false);
+			slots.SetComponent(PipelineSlots::Id::RepairTextureRestore, true);
+			slots.SetEnabled(PipelineSlots::Id::RepairTextureRestore, true);
 
-				// Failed Apply engages module failure and releases stale scene-judge fallback.
-				const FallbackCatalog::Decision failOn = (name == "detail pulse")
-					? FallbackCatalog::DetailPulseFailed(true, "shader failure")
-					: FallbackCatalog::TextureRestoreFailed(true, "shader failure");
-				Assert::IsTrue(failOn.engaged && failOn.id == name, L"module failure engages under module id");
-				reg.Engage(failOn.id, failOn.reason);
-				reg.Release(judgeId);
-				Assert::IsTrue(reg.Engaged(name), L"failure status stays visible in registry");
-				Assert::IsFalse(reg.Engaged(judgeId), L"stale scene-judge status is released on failed Apply");
+			DetailPulse::Module dp;
+			TextureRestore::Module tr;
+			DetailPulse::Params dpParams;
+			TextureRestore::Params trParams;
+			dpParams.sequence = 10u;
+			trParams.sequence = 10u;
+			bool entranceOnce = false;
+			double rebaseF = 1.0, rebaseFX = 1.0, rebaseFrom = 1.0, rebaseFromX = 1.0, debandThr = 0.0;
+			bool dpRuns = true, trRuns = true;
+			std::string dpInactive, trInactive;
+			uint64_t dpAheadSeq = 0;
 
-				// Off-branch release clears both module failure and scene-judge status cleanly.
-				reg.Release(name);
-				reg.Release(judgeId);
-				Assert::IsFalse(reg.Engaged(name), L"off branch clears module fallback");
-				Assert::IsFalse(reg.Engaged(judgeId), L"off branch clears scene-judge fallback");
-				Assert::IsTrue(reg.Entries().empty(), L"registry is clean after off-branch releases");
-			}
+			EntranceSegment::Bindings b{};
+			b.detailPulse = &dp;
+			b.textureRestore = &tr;
+			b.slots = &slots;
+			b.entranceOnceSetting = &entranceOnce;
+			b.rebaseFactor = &rebaseF;
+			b.rebaseFactorX = &rebaseFX;
+			b.rebaseFromFactor = &rebaseFrom;
+			b.rebaseFromFactorX = &rebaseFromX;
+			b.debandThreshold = &debandThr;
+			b.detailPulseParams = &dpParams;
+			b.textureRestoreParams = &trParams;
+			b.detailPulseRuns = &dpRuns;
+			b.textureRestoreRuns = &trRuns;
+			b.detailPulseInactive = &dpInactive;
+			b.textureRestoreInactive = &trInactive;
+			b.detailPulseAheadSequence = &dpAheadSeq;
+
+			RecordingHost host;
+			EntranceSegment::Segment seg(host, b);
+
+			// 1. Pre-engage stale scene-judge fallbacks, then run Segment::Detail with dpRuns/trRuns=true and null GPU
+			//    (Apply fails -> Segment::Detail engages module failures and releases stale scene-judge statuses!).
+			host.reg.Engage("detail pulse scene judge", "stale");
+			host.reg.Engage("texture restore scene judge", "stale");
+			pl_frame frame{};
+			EntranceSegment::Request req{};
+			req.path = EntranceSegment::Path::Main;
+			req.sequence = 10u;
+			req.source = &frame;
+			seg.Run(req, frame);
+
+			Assert::IsTrue(host.reg.Engaged("detail pulse"), L"real Segment::Detail engages detail pulse failure on failed Apply");
+			Assert::IsFalse(host.reg.Engaged("detail pulse scene judge"), L"real Segment::Detail releases stale detail pulse scene judge on failed Apply");
+			Assert::IsTrue(host.reg.Engaged("texture restore"), L"real Segment::Detail engages texture restore failure on failed Apply");
+			Assert::IsFalse(host.reg.Engaged("texture restore scene judge"), L"real Segment::Detail releases stale texture restore scene judge on failed Apply");
+
+			// 2. Switch both stages off with stale fallbacks engaged -> real Segment::Detail releases both failure & scene-judge entries.
+			host.reg.Engage("detail pulse scene judge", "stale");
+			host.reg.Engage("texture restore scene judge", "stale");
+			dpRuns = false;
+			trRuns = false;
+			req.sequence = 11u;
+			seg.Run(req, frame);
+
+			Assert::IsFalse(host.reg.Engaged("detail pulse"), L"real Segment::Detail off-branch clears detail pulse failure");
+			Assert::IsFalse(host.reg.Engaged("detail pulse scene judge"), L"real Segment::Detail off-branch clears detail pulse scene judge");
+			Assert::IsFalse(host.reg.Engaged("texture restore"), L"real Segment::Detail off-branch clears texture restore failure");
+			Assert::IsFalse(host.reg.Engaged("texture restore scene judge"), L"real Segment::Detail off-branch clears texture restore scene judge");
+			Assert::IsTrue(host.reg.Entries().empty(), L"registry clean after real Segment::Detail off-branch run");
 		}
 	};
 }

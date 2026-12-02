@@ -138,11 +138,35 @@ namespace GrainSplitV3TestsNs
 		return k;
 	}
 
-	// One matrix cell: both laws.
+	// Unseparated baseline (grain == 0, clean == Y) measured with the exact same inner-product law on the same inputs.
+	inline Keep MeasureUnsplit(const Plane& s, const Plane& gt, const Geo& g)
+	{
+		Plane yg = s;
+		for (size_t i = 0; i < yg.v.size(); ++i) yg.v[i] += gt.v[i];
+		const int m = 2 * g.B;
+		double num = 0.0, den = 0.0, res = 0.0;
+		for (int y = m; y < g.h - m; ++y)
+			for (int x = m; x < g.w - m; ++x)
+			{
+				const double aGrain = s.at(x, y) - s.at(x, y);
+				const double bGrain = yg.at(x, y) - yg.at(x, y);
+				const double gk = bGrain - aGrain;
+				const double t = gt.at(x, y);
+				num += gk * t;
+				den += t * t;
+				res += (t - gk) * (t - gk);
+			}
+		Keep k;
+		k.keep = num / den;
+		k.leak = res / den;
+		return k;
+	}
+
+	// One matrix cell: both laws plus the measured unsplit baseline on the exact same inputs.
 	struct Row
 	{
 		Cls cls; Spec spec; int scaleIndex; double rms;
-		Keep v2, v3;
+		Keep v2, v3, naive;
 	};
 
 	inline Row RunRow(Cls c, Spec sp, int scaleIndex, double rms)
@@ -155,6 +179,7 @@ namespace GrainSplitV3TestsNs
 		r.cls = c; r.spec = sp; r.scaleIndex = scaleIndex; r.rms = rms;
 		r.v2 = Measure(false, s, gt, g);
 		r.v3 = Measure(true, s, gt, g);
+		r.naive = MeasureUnsplit(s, gt, g);
 		return r;
 	}
 
@@ -273,9 +298,10 @@ namespace GrainSplitV3TestsNs
 			auto checkOpenRow = [&](const Row& r) {
 				Log("D4 pending: " + RowText(r));
 				Require(std::isfinite(r.v3.keep) && std::isfinite(r.v3.leak), std::string("finite v3 keep/leak: ") + RowText(r));
-				// Negative control: unsplit baseline (keep = 0, leak = 1.0) violates both non-regression floors.
-				const double naiveKeep = 0.0, naiveLeak = 1.0;
-				Require(naiveKeep < 0.05 && naiveLeak >= 1.0, "negative control: unsplit baseline fails retention/leak floors");
+				// Negative control: measured unsplit baseline (clean == Y, grain == 0) on the exact same s + gt inputs
+				// violates both non-regression floors.
+				Require(r.naive.keep < 0.05 && r.naive.leak >= 1.0,
+					std::string("negative control: measured unsplit baseline fails retention/leak floors: ") + RowText(r));
 				if (r.cls == Cls::Edges)
 				{
 					// Near strong step edges, local energy >> kappa * N drives Wiener f -> 1 to protect edge structure as clean,

@@ -239,6 +239,8 @@
 				std::vector<uint8_t> luma8(static_cast<size_t>(c.w) * c.h, 0);
 				std::vector<uint16_t> half(static_cast<size_t>(c.w / 2) * (c.h / 2));
 				float prevMean = -1.0f;
+				double minGrainScale = 2.0, maxGrainScale = -1.0;
+				double minFrameLuma = 1e9, maxFrameLuma = -1.0;
 				for (int f = 0; f < c.frames; ++f)
 				{
 					raw.read(reinterpret_cast<char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
@@ -280,18 +282,21 @@
 						scene.Seal(sequence + 1, rec);   // the frame's seal (before it renders): its scene group is published
 					}
 #endif
-					// SC-05: produce live kP10gGrainLevel (GrainSplit::Gpu + GrainSplit::LevelGpu) for this frame.
+					// SC-05 / MEDIUM #13: produce live kP10gGrainLevel (GrainSplit::Gpu + GrainSplit::LevelGpu) using
+					// resolution-derived B = RegionEvidence::BlockSizeFor(c.h) and scale = B / 16.0 (1.0 at 1080p, 2.0 at 4K).
+					const int grainBlockPx = RegionEvidence::BlockSizeFor(c.h);
+					const double grainScale = static_cast<double>(grainBlockPx) / 16.0;
 					pl_tex_params lp{};
 					lp.w = c.w; lp.h = c.h; lp.format = lumaFmt; lp.sampleable = true; lp.initial_data = luma8.data();
 					pl_tex lumaTex = pl_tex_create(gpu, &lp);
 					Assert::IsNotNull(lumaTex, L"P10g luma upload failed");
-					Assert::IsTrue(splitter.Compute(gpu, dispatch, lumaTex, 0, 1.0 / 255.0, 1.0, 16),
+					Assert::IsTrue(splitter.Compute(gpu, dispatch, lumaTex, 0, 1.0 / 255.0, grainScale, grainBlockPx),
 						L"GrainSplit::Gpu::Splitter::Compute failed in X5AbCaptureClips");
 					const GrainSplit::Gpu::Frame& gs = splitter.Out();
 					if (!p10gTex || p10gTex->params.w != gs.bw || p10gTex->params.h != gs.bh)
 					{
 						pl_tex_params gp{};
-						gp.w = gs.bw; gp.h = gs.bh; gp.format = p10gFmt; gp.sampleable = true; gp.storable = true;
+						gp.w = gs.bw; gp.h = gs.bh; gp.format = p10gFmt; gp.sampleable = true; gp.storable = true; gp.host_readable = true;
 						Assert::IsTrue(pl_tex_recreate(gpu, &p10gTex, &gp), L"P10g output texture creation failed");
 					}
 					{
@@ -376,6 +381,28 @@
 					if (c.light != "linear")
 						Assert::IsTrue(module.PublishedGrainUsed(), L"SC-05: live P10g grain level must be used in gamma light");
 					const AdaptiveDownscale::Stats stats = module.LastStats();
+					// Compute actual per-frame mean grainScale from the live P10g block grid (HybridBlend::GrainBlockTerm).
+					double frameGrainScale = static_cast<double>(stats.grainScale);
+					if (p10gTex && p10gTex->params.w > 0 && p10gTex->params.h > 0)
+					{
+						std::vector<float> p10gHost(static_cast<size_t>(p10gTex->params.w) * p10gTex->params.h * 4u, 0.0f);
+						pl_tex_transfer_params dl{};
+						dl.tex = p10gTex;
+						dl.ptr = p10gHost.data();
+						Assert::IsTrue(pl_tex_download(gpu, &dl), L"SC-05: P10g download failed");
+						const float eScale = AdaptiveDownscale::GrainLevelEnergyScale(gl.codeToEightBit);
+						double sumG = 0.0;
+						const size_t nBlk = static_cast<size_t>(p10gTex->params.w) * p10gTex->params.h;
+						for (size_t bi = 0; bi < nBlk; ++bi)
+							sumG += HybridBlend::GrainBlockTerm(p10gHost[bi * 4u], st.grainLo, st.grainHi, st.grainFloor, eScale);
+						frameGrainScale = sumG / static_cast<double>(nBlk);
+					}
+					Assert::IsTrue(std::isfinite(frameGrainScale) && frameGrainScale >= st.grainFloor - 1e-4 && frameGrainScale <= 1.0 + 1e-4,
+						L"SC-05: per-frame grainScale must be finite and within [grainFloor, 1.0]");
+					minGrainScale = (std::min)(minGrainScale, frameGrainScale);
+					maxGrainScale = (std::max)(maxGrainScale, frameGrainScale);
+					minFrameLuma = (std::min)(minFrameLuma, frameMeanLuma8);
+					maxFrameLuma = (std::max)(maxFrameLuma, frameMeanLuma8);
 #ifdef X5AB_TIP_CUT
 					if (frameMeanLuma8 > 1.0)
 						Assert::IsTrue(stats.meanLuma > 0.0f, L"SC-05: P4 APL meanLuma must be populated on non-black frames");
@@ -407,7 +434,8 @@
 					char row[320];
 					// cut_here / confirmed: filled in when the clip ends (marker @HERE@).
 					std::snprintf(row, sizeof(row), "%s,%s,%d,%llu,%d,%.6f,%.6f,%.3f,%d,%s,%s,@HERE@,%s,%016llx,%.3f\n", c.name.c_str(),
-						side.c_str(), f, static_cast<unsigned long long>(sequence), stats.valid ? 1 : 0, stats.grainScale, stats.meanW,
+						side.c_str(), f, static_cast<unsigned long long>(sequence), stats.valid ? 1 : 0, frameGrainScale,
+						static_cast<double>(st.wBase) * frameGrainScale,
 						stats.meanLuma, cut, rule, state, late.c_str(), static_cast<unsigned long long>(hash), ms);
 					rows.push_back(row);
 					rowSeqs.push_back(sequence);
@@ -425,6 +453,9 @@
 					csv << text;
 				}
 				Assert::IsTrue(rows.size() == static_cast<size_t>(c.frames), L"every requested clip frame must be written");
+				if (c.frames >= 2 && (maxFrameLuma - minFrameLuma) > 1.0)
+					Assert::IsTrue((maxGrainScale - minGrainScale) > 1e-5 || maxGrainScale < 1.0 - 1e-4,
+						L"SC-05 / MEDIUM #13: live P10g grainScale must respond to real clip content (not stuck constant 1.0)");
 				if (p10gTex)
 					pl_tex_destroy(gpu, &p10gTex);
 				splitter.Release(gpu);

@@ -1245,10 +1245,10 @@ namespace VideoProcessorTest
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(TemporalDetailGpuTiming)
 		{
-			// Hardware timing benchmark (VP_TEST_RUN_BENCH=1 + VP_TEST_GPU=hardware): Apply at 3840x2160 and 1920x1080
+			// Hardware timing benchmark (VP_TEST_BENCH=1 + VP_TEST_GPU=hardware): Apply at 3840x2160 and 1920x1080
 			// on a panning, I/B-coded, grainy scene, median wall time with pl_gpu_finish per frame.
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
-				"TemporalDetailGpuTiming", HardwarePrerequisites::BenchOptedIn(), "needs VP_TEST_RUN_BENCH=1"))
+				"TemporalDetailGpuTiming", HardwarePrerequisites::BenchOptedIn(), "needs VP_TEST_BENCH=1"))
 				return;
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
 				"TemporalDetailGpuTiming", ExtendedRangeGpuProbe::OnHardwareGpu(), "needs VP_TEST_GPU=hardware"))
@@ -1907,8 +1907,13 @@ namespace VideoProcessorTest
 					verifyStrictBilinearLocality("LegB templateClean=true non-admission frames", controlNoGuard, plantedNoGuardNonAdmit, control, plantedGuardNonAdmit);
 				}
 				// Leg C: templateClean = true, planted from t = 0..11 (including admission frames).
-				const std::vector<Plane> plantedNoGuard = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, kGrainBudget);
+				// Also download real GPU evidence textures (ev_a / ev_b) to verify every texel stays finite.
+				std::vector<float> legCEvA, legCEvB;
+				const std::vector<Plane> plantedNoGuard = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, &legCEvA, &legCEvB, 0, false, kGrainBudget);
 				const std::vector<Plane> plantedNoBudget = RunTdPlantedN(dev, frames, true, values[k], bestX, bestY, nullptr, nullptr, 0, nullptr, nullptr, 0, false, 0.0);
+				Assert::IsFalse(legCEvA.empty() || legCEvB.empty(), L"GPU evidence textures read back for finiteness check");
+				for (float v : legCEvA) Assert::IsTrue(std::isfinite(v), Wide(std::string("N = ") + names[k] + ": GPU ev_a texel strictly finite").c_str());
+				for (float v : legCEvB) Assert::IsTrue(std::isfinite(v), Wide(std::string("N = ") + names[k] + ": GPU ev_b texel strictly finite").c_str());
 				size_t firstAffectedFrame = planted.size();
 				for (size_t t = 0; t < plantedNoGuard.size() && firstAffectedFrame == planted.size(); ++t)
 					for (int y = 0; y < kH && firstAffectedFrame == planted.size(); ++y)
@@ -1925,7 +1930,12 @@ namespace VideoProcessorTest
 					for (int y = 0; y < kH; ++y)
 						for (int x = 0; x < kW; ++x)
 						{
+							Assert::IsTrue(std::isfinite(planted[t].at(x, y)) && std::isfinite(plantedNoGuard[t].at(x, y)),
+								Wide(std::string("N = ") + names[k] + ": GPU output pixel strictly finite").c_str());
 							const bool inBilinear = x >= 16 * (bestX - 1) + 8 && x < 16 * (bestX + 1) + 8 && y >= 16 * (bestY - 1) + 8 && y < 16 * (bestY + 1) + 8;
+							// Exact kCleanBody -> kProjBody -> kTransferBody support: kCleanBody's overlapping 8x8 Hann DCT patch
+							// (TD_HALF = 4) updates sv.zw in the 4-px border of immediate neighbor blocks b +- 1; kProjBody reads sv.zw
+							// across b +- 1, whose bilinear transfer centers in kTransferBody span exactly [16*(b-2)+8, 16*(b+2)+8).
 							const bool inCleanHalo = x >= 16 * (bestX - 2) + 8 && x < 16 * (bestX + 2) + 8 && y >= 16 * (bestY - 2) + 8 && y < 16 * (bestY + 2) + 8;
 							const double dNoGuard = plantedNoGuard[t].at(x, y) - controlNoGuard[t].at(x, y);
 							if (!inCleanHalo && dNoGuard != 0.0) ++outsideCleanHalo;
@@ -1955,7 +1965,7 @@ namespace VideoProcessorTest
 									++budgetMonotonicViolations;
 							}
 						}
-				LogF((std::string("N = ") + names[k] + " [LegC templateClean=true t=0..11]: guard off, %.0f outside cleanHalo (%.0f inside bilinear, first frame %.0f, worst rise %.4f); guard on, %.0f outside causal").c_str(),
+				LogF((std::string("N = ") + names[k] + " [LegC templateClean=true t=0..11]: guard off, %.0f outside clean-proj bilinear halo (%.0f inside bilinear, first frame %.0f, worst rise %.4f); guard on, %.0f outside causal").c_str(),
 					static_cast<double>(outsideCleanHalo), static_cast<double>(insideChanged),
 					static_cast<double>(firstAffectedFrame), worstInsideRise,
 					static_cast<double>(outsideGuard));
@@ -1963,18 +1973,42 @@ namespace VideoProcessorTest
 					worstInsidePlanted, worstInsideNoBudget, static_cast<double>(outsideCausalPixels));
 				Assert::IsTrue(insideChanged > 0 && firstAffectedFrame < planted.size(),
 					Wide(std::string("N = ") + names[k] + ": non-vacuity: closing the block changes its bilinear support").c_str());
-				Assert::AreEqual(0, outsideCleanHalo, Wide(std::string("N = ") + names[k] + ": Leg C guard off, exact 0 px changed outside the derived 1-block templateClean DCT/Catmull-Rom halo [16*(b-2)+8, 16*(b+2)+8)").c_str());
+				Assert::AreEqual(0, outsideCleanHalo, Wide(std::string("N = ") + names[k] + ": Leg C guard off, exact 0 px changed outside clean-proj bilinear support [16*(b-2)+8, 16*(b+2)+8)").c_str());
 				Assert::AreEqual(0, budgetMonotonicViolations, Wide(std::string("N = ") + names[k] + ": grain_budget beta <= 1 never exceeds unbudgeted transfer").c_str());
 				Assert::IsTrue(worstInsidePlanted < worstInsideNoBudget,
 					Wide(std::string("N = ") + names[k] + ": kGrainBudget renormalisation strictly bounds inBilinear amplitude below the unbudgeted negative control (deleting beta fails)").c_str());
-				Assert::AreEqual(0, outsideGuard, Wide(std::string("N = ") + names[k] + ": Leg C guard on, exact 0 px changed outside the causal support [16*(b-(2m+4))+8, 16*(b+(2m+4))+8)").c_str());
+				Assert::AreEqual(0, outsideGuard, Wide(std::string("N = ") + names[k] + ": Leg C guard on, exact 0 px changed outside the exact causal support [16*(b-(2m+4))+8, 16*(b+(2m+4))+8)").c_str());
 			}
-			// W6B2-TD-NONFINITE-SPREAD +Inf negative control: prove the unguarded cleaner formula (0.0 * +Inf = NaN)
-			// produces NaN on the exact +Inf input handled cleanly above, confirming kCleanBody's td_fin(rawN) guard is non-vacuous.
+			// W6B2-TD-NONFINITE-SPREAD CPU parity + non-finite negative control: run real TemporalDetail::Model on
+			// the exact same panning stream with NaN / +Inf / -Inf blockGates & clean P10g control, proving zero
+			// non-finite outputs across all frames on both GPU (above) and CPU Model.
 			{
-				const double unguardedRho2 = 0.0 * static_cast<double>(values[1]);
-				Assert::IsTrue(std::isnan(unguardedRho2),
-					L"W6B2-TD-NONFINITE-SPREAD negative control: unguarded 0 * +Inf yields NaN without td_fin(rawN)");
+				const MotionPair bwd = MotionPair::Uniform(kW, kH, 16.0, -0.3, 0.0);
+				FieldMotionSource motion;
+				for (size_t t = 0; t < frames.size(); ++t) motion.SetBackward(static_cast<uint64_t>(t), bwd);
+				for (int k = 0; k < 3; ++k)
+				{
+					Model cpuModel(Steady());
+					Model::Tuning tune;
+					tune.templateClean = true;
+					tune.grainBudget = kGrainBudget;
+					cpuModel.SetTuning(tune);
+					for (size_t t = 0; t < frames.size(); ++t)
+					{
+						Model::FrameIn in;
+						in.luma = frames[t];
+						in.seq = static_cast<uint64_t>(t);
+						in.contentHz = 24.0;
+						in.planeLines = 1080.0;
+						in.motion = &motion;
+						in.blockGates.assign(static_cast<size_t>((kW / 16) * (kH / 16)) * 4u, 1.0f);
+						const size_t bi = (static_cast<size_t>(bestY) * (kW / 16) + bestX) * 4u;
+						in.blockGates[bi] = values[k];
+						const Plane cpuOut = cpuModel.Process(in);
+						for (double v : cpuOut.v)
+							Assert::IsTrue(std::isfinite(v), Wide(std::string("CPU Model finite output for ") + names[k]).c_str());
+					}
+				}
 			}
 		}
 

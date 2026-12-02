@@ -129,15 +129,17 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0.0f, def.adaptive.motionStrength, 1e-7f, L"M4 default: motionStrength == 0.0f");
 			Assert::AreEqual(std::string("off"), def.upscaleRoute, L"M4 default: upscaleRoute == off");
 			Assert::AreEqual(std::string("lanczos3"), def.upscaleSharp, L"M4 default: upscaleSharp == lanczos3");
-			Assert::AreEqual(std::string(ScalerKernels::kDefaultAliasSafeToken), def.upscaleSafe,
-				L"M4 default: upscaleSafe matches ScalerKernels::kDefaultAliasSafeToken");
-			Assert::AreEqual(def.upscaleSafe, def.adaptive.upscaleSafe,
-				L"AdaptiveDownscale::Settings default upscaleSafe matches VpvRenderer::Fields");
+			Assert::AreEqual(std::string("catmull_rom"), std::string(ScalerKernels::kDefaultAliasSafeToken),
+				L"SC-06 / Owner SCALING #54: kDefaultAliasSafeToken must be catmull_rom");
+			Assert::AreEqual(std::string("catmull_rom"), def.upscaleSafe,
+				L"M4 default: upscaleSafe must be catmull_rom");
+			Assert::AreEqual(std::string("catmull_rom"), def.adaptive.upscaleSafe,
+				L"AdaptiveDownscale::Settings default upscaleSafe must be catmull_rom");
 			Assert::AreEqual(def.upscaleSharp, def.adaptive.upscaleSharp,
 				L"AdaptiveDownscale::Settings default upscaleSharp matches VpvRenderer::Fields");
-			Assert::AreEqual(static_cast<int>(ScalerKernels::DefaultAliasSafe().kind),
+			Assert::AreEqual(static_cast<int>(ScalerKernels::Kind::CatmullRom),
 				static_cast<int>(Route4k::DefaultSafeFilter().kind),
-				L"Route4k::DefaultSafeFilter matches ScalerKernels::DefaultAliasSafe");
+				L"Route4k::DefaultSafeFilter must resolve to CatmullRom");
 			Assert::AreEqual(0.5, def.upscaleSharpAntiring, 1e-9, L"M4 default: upscaleSharpAntiring == 0.5");
 			Assert::IsTrue(def.adaptive.cnnResidualStabilise, L"M4 default: cnnResidualStabilise == true");
 		}
@@ -169,13 +171,13 @@ namespace VideoProcessorTest
 			writeAndLoad(
 				"upscale_route: always_4k\n"
 				"upscale_sharp: ewa_lanczossharp\n"
-				"upscale_safe: catmull_rom\n"
+				"upscale_safe: hermite\n"
 				"upscale_sharp_antiring: 0.75\n"
 				"sharp_residual_stabilise: off\n",
 				loaded, true);
 			Assert::AreEqual(std::string("always_4k"), loaded.upscaleRoute);
 			Assert::AreEqual(std::string("ewa_lanczossharp"), loaded.upscaleSharp);
-			Assert::AreEqual(std::string("catmull_rom"), loaded.upscaleSafe);
+			Assert::AreEqual(std::string("hermite"), loaded.upscaleSafe);
 			Assert::AreEqual(0.75, loaded.upscaleSharpAntiring, 1e-9);
 			Assert::IsFalse(loaded.adaptive.cnnResidualStabilise);
 
@@ -208,7 +210,7 @@ namespace VideoProcessorTest
 					retain, false);
 				Assert::AreEqual(std::string("always_4k"), retain.upscaleRoute, L"invalid upscale_route must retain prior value");
 				Assert::AreEqual(std::string("ewa_lanczossharp"), retain.upscaleSharp, L"invalid upscale_sharp must retain prior value");
-				Assert::AreEqual(std::string("catmull_rom"), retain.upscaleSafe, L"invalid upscale_safe must retain prior value");
+				Assert::AreEqual(std::string("hermite"), retain.upscaleSafe, L"invalid upscale_safe must retain prior value");
 				Assert::AreEqual(0.75, retain.upscaleSharpAntiring, 1e-9, L"invalid upscale_sharp_antiring must retain prior value");
 			}
 
@@ -222,7 +224,7 @@ namespace VideoProcessorTest
 				VpvRendererSettings::PostLoad(vpv, false, nullptr);
 				Assert::AreEqual(std::string("always_4k"), vpv.upscaleRoute, L"VP-V pathway preserves upscaleRoute");
 				Assert::AreEqual(std::string("ewa_lanczossharp"), vpv.upscaleSharp, L"VP-V pathway preserves upscaleSharp");
-				Assert::AreEqual(std::string("catmull_rom"), vpv.upscaleSafe, L"VP-V pathway preserves upscaleSafe");
+				Assert::AreEqual(std::string("hermite"), vpv.upscaleSafe, L"VP-V pathway preserves upscaleSafe");
 				Assert::AreEqual(0.75, vpv.upscaleSharpAntiring, 1e-9, L"VP-V pathway preserves upscaleSharpAntiring");
 				Assert::IsTrue(vpv.adaptive.cnnResidualStabilise, L"VP-V pathway preserves cnnResidualStabilise");
 
@@ -230,7 +232,7 @@ namespace VideoProcessorTest
 				VpvRendererSettings::PostLoad(orig, false, nullptr);
 				Assert::AreEqual(std::string("off"), orig.upscaleRoute, L"Original pathway resets upscaleRoute to off");
 				Assert::AreEqual(std::string("lanczos3"), orig.upscaleSharp, L"Original pathway resets upscaleSharp to lanczos3");
-				Assert::AreEqual(std::string("hermite"), orig.upscaleSafe, L"Original pathway resets upscaleSafe to hermite");
+				Assert::AreEqual(std::string("catmull_rom"), orig.upscaleSafe, L"Original pathway resets upscaleSafe to catmull_rom");
 				Assert::AreEqual(0.5, orig.upscaleSharpAntiring, 1e-9, L"Original pathway resets upscaleSharpAntiring to 0.5");
 				Assert::IsFalse(orig.adaptive.cnnResidualStabilise, L"Original pathway resets cnnResidualStabilise to false");
 
@@ -244,7 +246,7 @@ namespace VideoProcessorTest
 				};
 				Assert::IsTrue(findOv("upscale_route") && std::strcmp(findOv("upscale_route")->value, "off") == 0);
 				Assert::IsTrue(findOv("upscale_sharp") && std::strcmp(findOv("upscale_sharp")->value, "lanczos3") == 0);
-				Assert::IsTrue(findOv("upscale_safe") && std::strcmp(findOv("upscale_safe")->value, "hermite") == 0);
+				Assert::IsTrue(findOv("upscale_safe") && std::strcmp(findOv("upscale_safe")->value, "catmull_rom") == 0);
 				Assert::IsTrue(findOv("upscale_sharp_antiring") && std::strcmp(findOv("upscale_sharp_antiring")->value, "0.5") == 0);
 				Assert::IsTrue(findOv("sharp_residual_stabilise") && std::strcmp(findOv("sharp_residual_stabilise")->value, "off") == 0);
 			}
@@ -281,7 +283,7 @@ namespace VideoProcessorTest
 				const std::string desc = VpvRendererSettings::Describe(loaded, "", ms, "Default");
 				Assert::IsTrue(desc.find("\nupscale_route=always_4k\n") != std::string::npos);
 				Assert::IsTrue(desc.find("\nupscale_sharp=ewa_lanczossharp\n") != std::string::npos);
-				Assert::IsTrue(desc.find("\nupscale_safe=catmull_rom\n") != std::string::npos);
+				Assert::IsTrue(desc.find("\nupscale_safe=hermite\n") != std::string::npos);
 				Assert::IsTrue(desc.find("\nupscale_sharp_antiring=0.75\n") != std::string::npos);
 				Assert::IsTrue(desc.find("\nsharp_residual_stabilise=off\n") != std::string::npos);
 				Assert::IsTrue(desc.find("\ncnn_residual_stabilise=off\n") != std::string::npos);

@@ -1005,12 +1005,14 @@ namespace VideoProcessorTest
 					Assert::AreEqual(0, wrongWay, m.c_str());
 					Assert::AreEqual(0, overshoot, m.c_str());
 				};
-				// e = 1, w = 0 (as w_base 0): the alias-safe branch, at the identity tolerance.
-				checkToward(withEdge(-2.0f, -1.0f, 1000.0f, 2000.0f), 1.0, 32, L"e = 1, g = 1");
-				checkToward(withEdge(-2.0f, -1.0f, -2.0f, -1.0f), 1.0, 32, L"e = 1, g = 0.4");
-				// e = 0.5: a mixed expectation, at the grain assertion's tolerance.
-				checkToward(withEdge(-1.0e6f, 1.0e6f, 1000.0f, 2000.0f), 0.5, 96, L"e = 0.5, g = 1 (w = 0.5)");
-				checkToward(withEdge(-1.0e6f, 1.0e6f, -2.0f, -1.0f), 0.8, 96, L"e = 0.5, g = 0.4 (w = 0.2)");
+				// Owner-confirmed H4 polarity (C2-scaler-rebase.md:35): eg = 1 - (1 - e)(1 - g), so clean edges lean SHARP:
+				//   e = 1, g = 0.4 -> eg = 1.0 -> w = 1.0 (1 - w = 0.0: sharp branch, NOT alias-safe!)
+				//   e = 0.5, g = 0.4 -> eg = 1 - 0.5 * 0.6 = 0.7 -> w = 0.7 (1 - w = 0.3)
+				//   e = 0.5, g = 1.0 -> eg = 1.0 -> w = 1.0 (1 - w = 0.0)
+				Assert::IsTrue(maxDiff(withEdge(-2.0f, -1.0f, 1000.0f, 2000.0f), cnnBranch) <= 32, L"e = 1, g = 1 -> sharp");
+				Assert::IsTrue(maxDiff(withEdge(-2.0f, -1.0f, -2.0f, -1.0f), cnnBranch) <= 32, L"e = 1, g = 0.4 -> sharp (H4)");
+				Assert::IsTrue(maxDiff(withEdge(-1.0e6f, 1.0e6f, 1000.0f, 2000.0f), cnnBranch) <= 32, L"e = 0.5, g = 1 -> sharp (H4)");
+				checkToward(withEdge(-1.0e6f, 1.0e6f, -2.0f, -1.0f), 0.3, 96, L"e = 0.5, g = 0.4 (eg = 0.7, 1 - w = 0.3)");
 			}
 
 			// SuperRes strength follows the grain term (its vp_grain_strength,
@@ -1611,11 +1613,14 @@ namespace VideoProcessorTest
 			Assert::IsTrue(sharedMid.grainScale > st.grainFloor + 0.05f && sharedMid.grainScale < 0.95f,
 				L"mid-ramp N_b=4 produces intermediate grainScale");
 
-			// MeasureDomain: valid kP10gGrainLevel in linear light domain -> refused visibly, leans to grain_floor.
-			const GrainRig::Result linear = rig.Measure(probe, st, false, &clean);
-			Assert::IsTrue(!linear.fromShared && linear.domainRefused,
-				L"valid kP10gGrainLevel in linear domain: MeasureDomain refused");
-			Assert::AreEqual(st.grainFloor, linear.grainScale, 1e-3f, L"domain-refused kP10gGrainLevel leans to grain_floor");
+			// C2 H-1 (HybridBlend::GrainDomainGlsl): valid kP10gGrainLevel in linear light converts via hb_grain_slope instead of refusing.
+			const GrainRig::Result linearClean = rig.Measure(probe, st, false, &clean);
+			const GrainRig::Result linearMid = rig.Measure(probe, st, false, &good);
+			Assert::IsTrue(linearClean.fromShared && !linearClean.domainRefused,
+				L"C2 H-1: valid kP10gGrainLevel in linear light is converted (never refused)");
+			Assert::AreEqual(1.0f, linearClean.grainScale, 2e-2f, L"C2 H-1: clean N_b=0 in linear light gives grainScale == 1.0");
+			Assert::IsTrue(linearMid.grainScale > st.grainFloor + 0.05f && linearMid.grainScale < 0.95f,
+				L"C2 H-1: mid-ramp N_b=4 in linear light produces converted intermediate grainScale");
 		}
 
 		TEST_METHOD(AdaptiveGrainSourceNonFiniteBlocksAreVetoed)
@@ -1838,13 +1843,11 @@ namespace VideoProcessorTest
 				nullTex.grainLines[0]);
 			Assert::IsTrue(nullTex.outScaling.engaged);
 
-			const Outcome linearRefused = run(validAcq, false);
-			Assert::IsTrue(linearRefused.ran && linearRefused.grainLines.size() == 1);
-			Assert::AreEqual(std::string("Adaptive downscale grain: kP10gGrainLevel refused (alias-safe weight; measure domain is linear / HDR)"),
-				linearRefused.grainLines[0]);
-			Assert::IsTrue(linearRefused.outScaling.engaged && linearRefused.outScaling.id == "output scaling");
-			Assert::AreEqual(std::string("adaptive downscale: no grain level, alias-safe grain weight (measure domain is linear / HDR)"),
-				linearRefused.outScaling.reason);
+			const Outcome linearConverted = run(validAcq, false);
+			Assert::IsTrue(linearConverted.ran && linearConverted.grainLines.size() == 1);
+			Assert::AreEqual(std::string("Adaptive downscale grain: from kP10gGrainLevel"),
+				linearConverted.grainLines[0]);
+			Assert::IsFalse(linearConverted.outScaling.engaged, L"C2 H-1: linear light converts kP10gGrainLevel cleanly without fallback");
 
 			Assert::IsTrue(TdProducts::FallbackKey(TdProducts::Consumer::AdaptiveScaler, TdProducts::kCauseAbsent) != std::string("product.adaptive_downscale"));
 		}
@@ -5237,15 +5240,15 @@ if (q.x < size.x && q.y < size.y) {
 			Assert::IsTrue(maxInteriorDiff(highOut, faithRef) < maxInteriorDiff(cleanOut, faithRef),
 				L"G9: high-grain kP10gGrainLevel pulls output closer to faithful reference than clean kP10gGrainLevel");
 
-			// Same-input negative control & visible refusals: absent kP10gGrainLevel and linear/HDR domain lean to grainFloor visibly.
+			// Same-input negative control: absent kP10gGrainLevel leans to grainFloor visibly; C2 H-1 PQ linear converts via hb_grain_slope.
 			Assert::IsTrue(!absentUsed && !absentRef && absentFb.engaged && absentFb.id == "output scaling",
 				L"G9: absent kP10gGrainLevel engages output scaling fallback visibly");
 			Assert::IsTrue(maxInteriorDiff(absentOut, highOut) < 1e-3f && maxInteriorDiff(absentOut, cleanOut) > 0.01f,
 				L"G9 negative control: absent kP10gGrainLevel leans to grainFloor (diverging from clean kP10gGrainLevel)");
-			Assert::IsTrue(!hdrUsed && hdrRef && hdrFb.engaged && hdrFb.id == "output scaling",
-				L"G9: PQ linear domain visibly refuses kP10gGrainLevel and engages output scaling fallback");
+			Assert::IsTrue(hdrUsed && !hdrRef && !hdrFb.engaged,
+				L"C2 H-1: PQ linear domain converts kP10gGrainLevel cleanly via hb_grain_slope without domain refusal");
 			for (float v : hdrOut)
-				Assert::IsTrue(std::isfinite(v), L"G9: PQ domain-refused output must stay finite");
+				Assert::IsTrue(std::isfinite(v), L"C2 H-1: PQ converted output must stay finite");
 
 			logGuard.Release();
 			AssertCleanLibplaceboLog(log);

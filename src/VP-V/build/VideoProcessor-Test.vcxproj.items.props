@@ -382,7 +382,7 @@
     <ClCompile Include="..\VP-V\modules\scaling\rebase\tests\SourceRebaseScalerPassTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
-    <ClCompile Include="..\VP-V\modules\scaling\refine\tests\ResidualHoldHookTests.cpp">
+    <ClCompile Include="..\VP-V\modules\scaling\output\tests\ResidualHoldHookTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="..\VP-V\tests\WholeHookChainHookTests.cpp">

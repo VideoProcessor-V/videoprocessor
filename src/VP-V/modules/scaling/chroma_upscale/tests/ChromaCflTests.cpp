@@ -2196,6 +2196,84 @@ vec4 rw_cubic(vec2 pos)
 			pl_tex_destroy(gpu, &chroma);
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(ChromaCflGpuTiming)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ChromaCflGpuTiming)
+		{
+			// Hardware bench (VP_TEST_BENCH=1 + VP_TEST_GPU=hardware): Apply at 3840x2160 and 1920x1080 4:2:0,
+			// median wall time over 40 frames with pl_gpu_finish per frame.
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
+				"ChromaCflGpuTiming", HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1"))
+				return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
+				"ChromaCflGpuTiming", ExtendedRangeGpuProbe::OnHardwareGpu(), "needs VP_TEST_GPU=hardware"))
+				return;
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = dev.Gpu();
+			const int sizes[2][2] = { { 3840, 2160 }, { 1920, 1080 } };
+			for (const auto& sz : sizes)
+			{
+				const int w = sz[0], h = sz[1], cw = w / 2, ch = h / 2;
+				std::vector<uint16_t> yd(static_cast<size_t>(w) * h), cd(static_cast<size_t>(cw) * ch * 2);
+				for (int y = 0; y < h; ++y)
+					for (int x = 0; x < w; ++x)
+						yd[static_cast<size_t>(y) * w + x] = Raw(300.0 + 200.0 * (((x >> 6) + (y >> 6)) & 1) + ((x * 7 + y * 13) & 3));
+				for (int y = 0; y < ch; ++y)
+					for (int x = 0; x < cw; ++x)
+					{
+						const size_t i = (static_cast<size_t>(y) * cw + x) * 2;
+						cd[i] = Raw(500.0 + 60.0 * (((x >> 5) + (y >> 5)) & 1) + ((x * 5 + y * 3) & 3));
+						cd[i + 1] = Raw(520.0 - 40.0 * (((x >> 5) + (y >> 5)) & 1) + ((x * 3 + y * 7) & 3));
+					}
+				pl_tex luma = UploadRaw(gpu, w, h, "r16", yd), chroma = UploadRaw(gpu, cw, ch, "rg16", cd);
+				const pl_frame src = Frame2(luma, chroma, -0.5, 0.0);
+				ChromaUpscale::Gpu::CflModule module;
+				CflMemoRig memoRig(gpu, w, h, cw, ch);
+				memoRig.Offer2Plane(1u, luma, chroma);
+				ChromaUpscale::Gpu::Params gp;
+				gp.settings.mode = ChromaUpscale::Mode::Cfl;
+				gp.memo = &memoRig.memo;
+				gp.seq = 1u;
+				std::vector<double> ms;
+				pl_frame lastOut{};
+				for (int k = 0; k < 40; ++k)
+				{
+					pl_frame out{};
+					pl_gpu_finish(gpu);
+					const auto t0 = std::chrono::steady_clock::now();
+					Assert::IsTrue(module.Apply(gpu, dev.dispatch, src, gp, out), Wide(module.LastError()).c_str());
+					pl_gpu_finish(gpu);
+					const auto t1 = std::chrono::steady_clock::now();
+					ms.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+					lastOut = out;
+				}
+				std::sort(ms.begin(), ms.end());
+				const double medianMs = ms[ms.size() / 2];
+				Assert::IsTrue(std::isfinite(medianMs) && medianMs > 0.0, L"median CfL GPU timing must be finite and positive");
+
+				// S3-L2: Verify output chroma size and interior pixel parity on the untimed final frame.
+				Assert::IsNotNull(lastOut.planes[1].texture);
+				Assert::AreEqual(w, lastOut.planes[1].texture->params.w);
+				Assert::AreEqual(h, lastOut.planes[1].texture->params.h);
+				Plane gotCb, gotCr;
+				Assert::IsTrue(DownloadChromaScaled(gpu, lastOut.planes[1].texture, 1.0 / 64.0, gotCb, gotCr), L"ChromaCflGpuTiming output download failed");
+				// Interior of checker block (0,0) (source chroma [0..31]x[0..31], Cb ~ 500..503, Cr ~ 520..523) vs block (1,0) (Cb ~ 560..563, Cr ~ 480..483).
+				Assert::IsTrue(std::fabs(gotCb.at(16, 16) - 501.5) < 4.0 && std::fabs(gotCr.at(16, 16) - 521.5) < 4.0,
+					L"ChromaCflGpuTiming block (0,0) chroma must match expected input code");
+				Assert::IsTrue(std::fabs(gotCb.at(80, 16) - 561.5) < 4.0 && std::fabs(gotCr.at(80, 16) - 481.5) < 4.0,
+					L"ChromaCflGpuTiming block (1,0) chroma must match expected input code");
+				char text[200];
+				std::snprintf(text, sizeof text, "chroma upscale CfL %dx%d 4:2:0: median %.3f ms over %zu frames (first %.3f ms); textures %.0f MB", w, h,
+					medianMs, ms.size(), ms.front(), ChromaUpscale::Gpu::CflModule::TextureBytes(w, h, cw, ch) / 1048576.0);
+				Logger::WriteMessage(text);
+				module.Release(gpu);
+				pl_tex_destroy(gpu, &luma);
+				pl_tex_destroy(gpu, &chroma);
+			}
+		}
+
 		TEST_METHOD(ChromaCflGpuStaleProductFallsBackVisibly)
 		{
 			// Products computed for another source frame, or by another version of the grain split unit, are STALE: the module

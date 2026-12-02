@@ -1414,7 +1414,7 @@ namespace DetailPulseTestsNs
 			//  - repeats of another picture (hunt 3 F6: a de-judder extra or gap fill; the apply
 			//    pass alone, with a gain above 1).
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
-				"DetailPulseGpuTiming", HardwarePrerequisites::BenchOptedIn(), "needs VP_TEST_RUN_BENCH=1"))
+				"DetailPulseGpuTiming", HardwarePrerequisites::BenchOptedIn(), "needs VP_TEST_BENCH=1"))
 				return;
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
 				"DetailPulseGpuTiming", ExtendedRangeGpuProbe::OnHardwareGpu(), "needs VP_TEST_GPU=hardware"))

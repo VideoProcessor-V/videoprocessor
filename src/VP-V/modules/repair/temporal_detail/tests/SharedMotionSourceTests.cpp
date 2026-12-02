@@ -25,7 +25,7 @@ namespace VideoProcessorTest
 	TEST_CLASS(SharedMotionSourceTests)
 	{
 	public:
-		// L-B6: the adapter reads its trust from the ENGINE memo, so the tests run over a real (producer-less) engine:
+		// L-B6 (WAIVER-B6-TD-TRUST): the adapter reads its trust from the ENGINE memo, so the tests run over a real (producer-less) engine:
 		// the P2 slot, the vectors-valid state and FlowOf are the engine's. `sourceW` = the source width the engine size is noted for.
 		struct EngineRig
 		{
@@ -248,14 +248,44 @@ namespace VideoProcessorTest
 			Assert::IsTrue(deep.CurrentDecision().engaged, L"20 in a row shows");
 		}
 
-		// RP-22: Verify the engine trust memo directly against OpticalFlowTrust bounds, tolerance monotonicity,
-		// producer-extras equivalence, directional asymmetry, and memo-reuse counters (without a frozen private recompute).
-		TEST_METHOD(TheEngineMemoTrustMatchesFlowConsistencyAndReusesProducerExtras)
+		// L-B6 MIGRATION IDENTITY (WAIVER-B6-TD-TRUST, rule 28 condition): TD held its own copy of the engine trust (CostWeights + FbError +
+		// CellTrust per direction, the forward direction taking the producer's extras when present). That arithmetic is gone from the
+		// adapter; HERE it is the TEST-SIDE REFERENCE (the old recompute, verbatim) and the engine memo the adapter now reads must equal it
+		// bit for bit, in BOTH directions, with and without the producer's extras, at the default and a handed-over tolerance. Any
+		// difference is a behaviour change (a registered fix with before/after), never a tolerance widening.
+		static std::vector<float> OldTdRecompute(const MotionAhead::Flow& f, bool forward, float tolerance)
+		{
+			const std::vector<int16_t>& vec = forward ? f.forward : f.backward;
+			const std::vector<uint8_t>& cost = forward ? f.forwardCost : f.backwardCost;
+			const std::vector<int16_t>& other = forward ? f.backward : f.forward;
+			const size_t cells = static_cast<size_t>(f.gridW) * f.gridH;
+			std::vector<float> cellErrorLocal, blockCost, trust;
+			const std::vector<float>* cellError = &cellErrorLocal;
+			if (forward && f.fbError.size() == cells)
+				cellError = &f.fbError;
+			else
+				Assert::IsTrue(OpticalFlowTrust::FbError(vec, other, f.gridW, f.gridH, NvOpticalFlow::Engine::Grid, cellErrorLocal));
+			const int blocksX = (f.halfW + MotionAhead::Flow::kBlockPx - 1) / MotionAhead::Flow::kBlockPx;
+			const int blocksY = (f.halfH + MotionAhead::Flow::kBlockPx - 1) / MotionAhead::Flow::kBlockPx;
+			const std::vector<float>* costBlocks = nullptr;
+			if (forward && f.blocksX == blocksX && f.blocksY == blocksY && f.costWeight.size() == static_cast<size_t>(blocksX) * blocksY)
+				costBlocks = &f.costWeight;
+			else
+			{
+				Assert::IsTrue(OpticalFlowTrust::CostWeights(cost, f.gridW, f.gridH, NvOpticalFlow::Engine::Grid, MotionAhead::Flow::kBlockPx, blocksX, blocksY, blockCost));
+				costBlocks = &blockCost;
+			}
+			Assert::IsTrue(OpticalFlowTrust::CellTrust(*costBlocks, blocksX, blocksY, *cellError, f.gridW, f.gridH, NvOpticalFlow::Engine::Grid,
+				MotionAhead::Flow::kBlockPx, tolerance, trust));
+			return trust;
+		}
+
+		TEST_METHOD(TheEngineMemoTrustEqualsTheRetiredPrivateRecomputeBothDirections)
 		{
 			EngineRig rig(192);
 			auto withExtras = MakeFlow(96, 48);
-			// Some cells whose backward vector is NOT the forward one's return (3 px off, beyond twice the tolerance):
-			// trust must drop below 1 on those cells, tighten monotonically at lower tolerance, and differ by direction.
+			// Some cells whose backward vector is NOT the forward one's return (3 px off, beyond twice the tolerance): the engine trust is then not all 1,
+			// the equality with the retired recompute is not vacuous, and the two directions of the pair differ.
 			for (size_t i = 0; i < withExtras->backward.size() / 2; i += 9) withExtras->backward[i * 2] = static_cast<int16_t>(96);
 			MotionAhead::FlowExtras(*withExtras);
 			Assert::IsFalse(withExtras->fbError.empty());
@@ -270,31 +300,23 @@ namespace VideoProcessorTest
 			rig.engine.motionValidity.NoteKept(6);
 			TemporalDetail::SharedMotionSource source(rig.View(), &rig.engine.motionValidity, rig.FlowOf());
 			source.SetSourceSize(192, 96);
-			for (const bool forward : { true, false })
+			for (const float tolerance : { 2.0f, 1.5f })
 			{
-				source.SetConsistencyPixels(2.0f);
-				TemporalDetail::MotionPair looseWith, looseWithout, tightWith;
-				Assert::IsTrue(forward ? source.Forward(5, looseWith) : source.Backward(5, looseWith));
-				Assert::IsTrue(forward ? source.Forward(6, looseWithout) : source.Backward(6, looseWithout));
-				source.SetConsistencyPixels(1.5f);
-				Assert::IsTrue(forward ? source.Forward(5, tightWith) : source.Backward(5, tightWith));
-				Assert::AreEqual(looseWith.trust.size(), looseWithout.trust.size());
-				Assert::AreEqual(looseWith.trust.size(), tightWith.trust.size());
-				int fullCount = 0, droppedCount = 0, strictlyTighterCount = 0;
-				for (size_t i = 0; i < looseWith.trust.size(); ++i)
+				source.SetConsistencyPixels(tolerance);
+				for (const uint64_t seq : { uint64_t(5), uint64_t(6) })
 				{
-					const float tLoose = looseWith.trust[i];
-					const float tTight = tightWith.trust[i];
-					Assert::IsTrue(std::isfinite(tLoose) && tLoose >= 0.0f && tLoose <= 1.0f, L"trust bounded in [0, 1]");
-					Assert::IsTrue(std::isfinite(tTight) && tTight >= 0.0f && tTight <= 1.0f, L"tight trust bounded in [0, 1]");
-					Assert::AreEqual(tLoose, looseWithout.trust[i], 0.0f, L"producer extras produce bit-identical trust");
-					Assert::IsTrue(tTight <= tLoose + 1e-7f, L"tighter consistency tolerance never raises trust");
-					if (tLoose > 0.999f) ++fullCount;
-					if (tLoose < 0.5f) ++droppedCount;
-					if (tTight < tLoose - 1e-4f) ++strictlyTighterCount;
+					const MotionAhead::FlowPtr held = rig.View().Find(seq - 1, seq);
+					Assert::IsTrue(held != nullptr);
+					for (const bool forward : { true, false })
+					{
+						TemporalDetail::MotionPair got;
+						Assert::IsTrue(forward ? source.Forward(seq, got) : source.Backward(seq, got));
+						const std::vector<float> reference = OldTdRecompute(*held, forward, tolerance);
+						Assert::AreEqual(reference.size(), got.trust.size());
+						for (size_t i = 0; i < reference.size(); ++i)
+							Assert::AreEqual(reference[i], got.trust[i], 0.0f, L"the engine memo is bit-equal to the retired recompute");
+					}
 				}
-				Assert::IsTrue(fullCount > 0 && droppedCount > 0, L"non-vacuous: both consistent and inconsistent cells observed");
-				Assert::IsTrue(strictlyTighterCount > 0 || droppedCount > 0, L"tolerance response verified");
 			}
 			// The producer's extras do not change the trust (forward), and the pair's two directions differ (the test is not vacuous).
 			TemporalDetail::MotionPair a, b, back;

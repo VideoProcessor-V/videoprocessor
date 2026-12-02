@@ -554,6 +554,77 @@ namespace TextureRestoreTestsNs
 			}
 		}
 
+		// Audit CRITICAL #1 regression + negative control: white grain (sigma = 3 codes) over strong mid-band
+		// structure (E2 ~ 100 codes^2) must keep fine-band grain estimate sN.x within +-5% of true white-noise
+		// D1 variance (never crushed by mid-band structure f1 << w1).
+		TEST_METHOD(WhiteGrainOverStrongMidBandStructurePreservesFineGrainFloor)
+		{
+			constexpr double kPi = 3.14159265358979323846;
+			std::mt19937 rng(777u);
+			const Image white3 = Grain(kW, kH, 3.0, false, rng);
+			Image whitePlane(kW, kH, 512.0);
+			whitePlane = Sum(whitePlane, white3);
+			const BandEnergy trueWhite = MeasureBands(whitePlane, 16, 16, kW - 16, kH - 16);
+
+			// Construct mid-band sine structure (wavelength 12 px) scaled to exact E2 = 100 codes^2.
+			Image structRaw(kW, kH, 0.0);
+			for (int y = 0; y < kH; ++y)
+				for (int x = 0; x < kW; ++x)
+					structRaw.at(x, y) = std::sin(2.0 * kPi * x / 12.0) * std::cos(2.0 * kPi * y / 12.0);
+			const BandEnergy sRaw = MeasureBands(structRaw, 16, 16, kW - 16, kH - 16);
+			const double amp = std::sqrt(100.0 / (std::max)(sRaw.e2, 1e-12));
+
+			// Exact discrete Parseval shares + true D^2 of white3.
+			float n1F = 0.0f, n2F = 0.0f, rhoF = 0.0f;
+			TextureRestore::BandWhiteShares(1.0, n1F, n2F, rhoF);
+			const double n1Share = static_cast<double>(n1F), n2Share = static_cast<double>(n2F);
+			const double whiteSum = n1Share + n2Share, rhoW = static_cast<double>(rhoF);
+			Assert::IsTrue(n1Share > 0.7 && n1Share < 0.85 && n2Share > 0.04 && n2Share < 0.07 && rhoW > 0.3 && rhoW < 0.5,
+				L"exact discrete Parseval shares and white cross-band correlation in physical range");
+
+			// Measure tile energies on full-frame strong mid-band structure + white grain sigma = 3.
+			Image structured(kW, kH, 512.0);
+			for (size_t i = 0; i < structured.v.size(); ++i)
+				structured.v[i] += structRaw.v[i] * amp + white3.v[i];
+			const BandEnergy eStruct = MeasureBands(structured, 16, 16, kW - 16, kH - 16);
+			Assert::IsTrue(eStruct.e2 > 90.0 && eStruct.e2 < 115.0, L"structured fixture has E2 ~ 100 codes^2");
+
+			// Exact white-grain total D^2 = E[(D1+D2)^2] = (E[D1^2] + E[D2^2]) / whiteSum.
+			const double trueN = (trueWhite.e1 + trueWhite.e2) / whiteSum;
+			const double gtX = trueN * n1Share, gtY = trueN * n2Share;
+			const double qBest = eStruct.e1 + eStruct.e2;
+			double sN1 = gtX, sN2 = gtY, g2Local = gtY;
+			const double whiteW2 = n2Share / whiteSum;
+			TextureRestoreModel::AdaptSoftGrain(qBest, eStruct.e1, eStruct.e2, gtX, gtY, whiteSum, whiteW2, rhoW, sN1, sN2, g2Local);
+			const double relErr = std::fabs(sN1 - trueWhite.e1) / trueWhite.e1;
+			char msg[240];
+			snprintf(msg, sizeof(msg), "white sigma=3 over E2=%.1f: sN1=%.4f vs true D1^2=%.4f (err %.2f%%)",
+				eStruct.e2, sN1, trueWhite.e1, 100.0 * relErr);
+			Log(msg);
+			Assert::IsTrue(relErr <= 0.05, Wide(std::string("guarded Parseval law keeps sN1 within +-5%: ") + msg).c_str());
+
+			// Same-input negative control: ungated soft-grain transfer crushes sN1 far below true white D1^2!
+			const double f1 = eStruct.e1 / qBest, f2 = eStruct.e2 / qBest;
+			const double unguardedSN1 = (std::min)(gtX, (trueN / (1.0 + 2.0 * rhoW * std::sqrt(f1 * f2))) * f1);
+			const double unguardedErr = std::fabs(unguardedSN1 - trueWhite.e1) / trueWhite.e1;
+			Assert::IsTrue(unguardedErr > 0.50,
+				L"negative control: ungated soft-grain transfer crushes white-grain sN1 by >50% over strong E2=100 structure");
+
+			// End-to-end Model check on split frame (left flat + white3, right E2=100 + white3): sN1 on structured RHS stays protected.
+			Image splitFrame(kW, kH, 512.0);
+			for (int y = 0; y < kH; ++y)
+				for (int x = 0; x < kW; ++x)
+					splitFrame.at(x, y) += (x >= kW / 2 ? structRaw.at(x, y) * amp : 0.0) + white3.at(x, y);
+			Model model;
+			model.Frame(splitFrame, Frame(501));
+			double rhsN1Min = 1e9;
+			ForTilesIn(model, kW / 2 + 32, 16, kW - 16, kH - 16, [&](const TextureRestoreModel::TileDebug& d) {
+				rhsN1Min = (std::min)(rhsN1Min, d.n1);
+			});
+			Assert::IsTrue(rhsN1Min >= 0.85 * trueWhite.e1,
+				L"end-to-end Model preserves fine-band grain floor on structured half (never crushed)");
+		}
+
 		TEST_METHOD(TextureRestoreFollowsVectorsOrStaysStill)
 		{
 			// The left half static, the right half panning 3 px per frame (GOP coded).
@@ -2420,6 +2491,114 @@ namespace TextureRestoreTestsNs
 				Assert::IsTrue(maxUncroppedEdgeBleed > 1.0,
 					Wide(std::string(c.name) + ": negative control (uncropped) exhibits bar-edge contamination (>1.0 code)").c_str());
 			}
+		}
+
+		// Audit CRITICAL #2 (B7 M-2 / RP-04): production path with upstreamModified = true on a 0.5x rebased,
+		// letterbox-cropped frame runs on-plane GrainSplit honoring PictureBounds, visibly reporting fallback,
+		// actively restoring interior texture, and keeping bars bit-exact with zero bar-level bleed.
+		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreUpstreamModifiedRebasedCroppedRestoresActiveOnly)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TextureRestoreUpstreamModifiedRebasedCroppedRestoresActiveOnly)
+		{
+			struct TexGuard
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				TexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+				~TexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+				TexGuard(const TexGuard&) = delete;
+				TexGuard& operator=(const TexGuard&) = delete;
+			};
+			struct ModGuard
+			{
+				pl_gpu gpu = nullptr;
+				TextureRestore::Module mod;
+				explicit ModGuard(pl_gpu g) : gpu(g) {}
+				~ModGuard() { mod.Release(gpu); }
+				ModGuard(const ModGuard&) = delete;
+				ModGuard& operator=(const ModGuard&) = delete;
+			};
+
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = dev.Gpu();
+
+			const int W = 256, H = 192;
+			const int y0 = 24, y1 = H - 24;
+			std::mt19937 rng(4409u);
+			const Image scene = Scene(W, H, rng, 18.0);
+			const Image sharpFull = Quantised(Dctq(Sum(scene, Grain(W, H, 1.5 * kCode8, false, rng)), 4.0));
+			const Image coarseFull = Quantised(Dctq(Sum(scene, Grain(W, H, 1.5 * kCode8, false, rng)), 26.0));
+			const pl_rect2df picRect{ 0.0f, static_cast<float>(y0) / static_cast<float>(H), 1.0f, static_cast<float>(y1) / static_cast<float>(H) };
+
+			auto stamp = [&](const Image& src, double barLevel) -> Image {
+				Image o = src;
+				for (int y = 0; y < H; ++y)
+					if (y < y0 || y >= y1)
+						for (int x = 0; x < W; ++x) o.at(x, y) = barLevel;
+				return o;
+			};
+
+			auto runUpstreamMod = [&](double barLevel, bool useCrop, Image& outImg, Image& srcImg) {
+				const Image f0 = stamp(sharpFull, barLevel);
+				const Image f1 = stamp(coarseFull, barLevel);
+				srcImg = f1;
+				TexGuard t0(gpu, UploadLuma(gpu, f0));
+				TexGuard t1(gpu, UploadLuma(gpu, f1));
+				Assert::IsTrue(t0.tex && t1.tex);
+
+				ModGuard mod(gpu);
+				TextureRestore::Params p0 = Frame(3101u, 2.0);
+				TextureRestore::Params p1 = Frame(3102u, 2.0);
+				p0.sceneReader = p1.sceneReader = &NoCutReader;
+				p0.fieldScale = p0.fieldScaleX = 0.5;
+				p1.fieldScale = p1.fieldScaleX = 0.5;
+				if (useCrop) { p0.picture = picRect; p1.picture = picRect; }
+
+				pl_frame o0{}, o1{};
+				Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, LumaFrame(t0.tex), p0, o0, true), Wide(mod.mod.LastError()).c_str());
+				Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, LumaFrame(t1.tex), p1, o1, true), Wide(mod.mod.LastError()).c_str());
+				Assert::IsTrue(o1.planes[0].texture != t1.tex,
+					L"upstreamModified=true on rebased cropped plane must actively restore (never neutral pass-through)");
+				Assert::AreEqual(2ull, mod.mod.P11EnergyFallbacks(), L"on-plane GrainSplit fallback is visibly counted");
+				Assert::IsTrue(mod.mod.LastP11EnergyFallback().find("upstreamModified") != std::string::npos,
+					L"on-plane GrainSplit fallback reason is visible");
+				outImg = Download(gpu, o1.planes[0].texture);
+			};
+
+			Image outDark, srcDark, outBright, srcBright;
+			runUpstreamMod(64.0, true, outDark, srcDark);
+			runUpstreamMod(512.0, true, outBright, srcBright);
+
+			double maxBarDiff = 0.0, maxInteriorBleed = 0.0, maxInteriorRestore = 0.0;
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+				{
+					if (y < y0 || y >= y1)
+					{
+						maxBarDiff = (std::max)(maxBarDiff, std::fabs(outDark.at(x, y) - srcDark.at(x, y)));
+						maxBarDiff = (std::max)(maxBarDiff, std::fabs(outBright.at(x, y) - srcBright.at(x, y)));
+					}
+					else
+					{
+						maxInteriorBleed = (std::max)(maxInteriorBleed, std::fabs(outDark.at(x, y) - outBright.at(x, y)));
+						maxInteriorRestore = (std::max)(maxInteriorRestore, std::fabs(outDark.at(x, y) - srcDark.at(x, y)));
+					}
+				}
+			Assert::AreEqual(0.0, maxBarDiff, 0.0, L"upstreamModified rebased letterbox bars remain bit-exact");
+			Assert::AreEqual(0.0, maxInteriorBleed, 0.05, L"upstreamModified rebased active interior has zero bar bleed");
+			Assert::IsTrue(maxInteriorRestore > 0.5, L"upstreamModified rebased active interior restores > 0.5 code");
+
+			// Same-input negative control (uncropped): omitting PictureBounds bleeds bar level across boundary.
+			Image uncroppedDark, dummyA, uncroppedBright, dummyB;
+			runUpstreamMod(64.0, false, uncroppedDark, dummyA);
+			runUpstreamMod(512.0, false, uncroppedBright, dummyB);
+			double maxUncroppedBleed = 0.0;
+			for (int y = y0; y < y1; ++y)
+				for (int x = 0; x < W; ++x)
+					maxUncroppedBleed = (std::max)(maxUncroppedBleed, std::fabs(uncroppedDark.at(x, y) - uncroppedBright.at(x, y)));
+			Assert::IsTrue(maxUncroppedBleed > 1.0, L"negative control: uncropped rebased frame bleeds bar edge (> 1.0 code)");
 		}
 	};
 }

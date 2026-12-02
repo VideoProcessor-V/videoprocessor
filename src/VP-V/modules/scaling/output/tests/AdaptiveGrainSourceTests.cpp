@@ -24,9 +24,24 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 namespace VideoProcessorTest
 {
-	TEST_CLASS(AdaptiveGrainLevelCpuTests)
+	TEST_CLASS(AdaptiveGrainSourceTests)
 	{
 	public:
+		TEST_METHOD(GrainLevelSourceNullSafetyAndDefaults)
+		{
+			// SC-12 / PROD-BUG-7: live kP10gGrainLevel source defaults (16 px block grid, 10-bit 255/1023 scale, null level).
+			const AdaptiveDownscale::GrainLevelSource def{};
+			Assert::IsNull(def.level, L"default GrainLevelSource has null level texture");
+			Assert::AreEqual(16, def.blockPx, L"default GrainLevelSource blockPx is 16");
+			Assert::AreEqual(255.0f / 1023.0f, def.codeToEightBit, 1e-7f, L"default codeToEightBit is 10-bit 255/1023");
+			Assert::AreEqual(AdaptiveDownscale::GrainLevelEnergyScale(255.0f / 1023.0f),
+				AdaptiveDownscale::GrainLevelEnergyScale(0.0f), 1e-7f,
+				L"non-positive codeToEightBit falls back safely to 10-bit 255/1023 scale");
+			Assert::AreEqual(AdaptiveDownscale::GrainLevelEnergyScale(255.0f / 1023.0f),
+				AdaptiveDownscale::GrainLevelEnergyScale(-1.0f), 1e-7f,
+				L"negative codeToEightBit falls back safely to 10-bit 255/1023 scale");
+		}
+
 		TEST_METHOD(GrainEnergyPerSigmaIsTheWhiteNoiseLaplacianConstant)
 		{
 			// The energy per sigma constant is sqrt(20) x sqrt(2 / pi) to float precision (the derivation in AdaptiveDownscale.h);

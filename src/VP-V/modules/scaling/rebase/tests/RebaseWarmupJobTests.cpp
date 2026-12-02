@@ -210,6 +210,43 @@ namespace VideoProcessorTest
 				Assert::IsFalse(orig2.fallbackChanged, L"EnterOriginalPathway must be idempotent");
 			}
 
+			// 5. MEDIUM #13 (SC-16): FactorsInForce::Covers / Hold and Controller 0.25 s submitHoldoff path
+			//    when worker refuses submission (stopped/busy).
+			{
+				FactorsInForce fip;
+				Assert::IsFalse(fip.Covers(0.5, 0.5, 42ull), L"empty FactorsInForce does not cover");
+				fip.Allowed(0.5, 0.5, 42ull, false);   // bypass is NOT warm -> must NOT cover!
+				Assert::IsFalse(fip.Covers(0.5, 0.5, 42ull), L"negative control: bypass Allowed(..., false) must not satisfy Covers");
+				fip.Allowed(0.5, 0.5, 42ull, true);
+				Assert::IsTrue(fip.Covers(0.5, 0.5, 42ull), L"warm FactorsInForce covers identical factors + contract signature");
+				Assert::IsFalse(fip.Covers(0.75, 0.5, 42ull), L"negative control: different factorX fails Covers");
+				Assert::IsFalse(fip.Covers(0.5, 0.5, 99ull), L"negative control: different contract signature fails Covers");
+				const FactorsInForce::Factors sameSig = fip.Hold(0.5, 0.5, 42ull);
+				Assert::AreEqual(0.5, sameSig.x, 1e-12);
+				Assert::AreEqual(0.5, sameSig.y, 1e-12);
+				const FactorsInForce::Factors changedSig = fip.Hold(0.5, 0.5, 99ull);
+				Assert::AreEqual(1.0, changedSig.x, 1e-12, L"changed contract signature must fall back to native 1.0");
+				Assert::AreEqual(1.0, changedSig.y, 1e-12, L"changed contract signature must fall back to native 1.0");
+				fip.Clear();
+				Assert::IsFalse(fip.Covers(0.5, 0.5, 42ull), L"Clear() resets FactorsInForce");
+
+				// 0.25 s submitHoldoff path: Stop() makes worker.Submit refuse (return false), engaging holdoff cleanly.
+				Controller stoppedCtrl;
+				stoppedCtrl.Stop();
+				Context cacheOnCtx{ f.src, f.dst, rp, nullptr, nullptr, true, 1ull, false, -1 };
+				const Controller::Outcome h1 = stoppedCtrl.Frame(true, cacheOnCtx, 0.5, 0.5, 1.0, 1.0);
+				Assert::IsTrue(h1.hold, L"refused submit must hold on native path");
+				Assert::IsTrue(h1.fallbackChanged && h1.fallback.engaged, L"refused submit must engage warmup fallback visibly");
+				Assert::IsTrue(stoppedCtrl.Pending(), L"refused submit stays pending within hold budget");
+				// Immediate repeat inside 0.25 s holdoff window stays held without re-publishing.
+				const Controller::Outcome h2 = stoppedCtrl.Frame(true, cacheOnCtx, 0.5, 0.5, 1.0, 1.0);
+				Assert::IsTrue(h2.hold && !h2.fallbackChanged, L"inside 0.25 s submitHoldoff: holds cleanly without status churn");
+				// After > 0.25 s holdoff expires, retry attempt stays cleanly held without throwing.
+				std::this_thread::sleep_for(std::chrono::milliseconds(265));
+				const Controller::Outcome h3 = stoppedCtrl.Frame(true, cacheOnCtx, 0.5, 0.5, 1.0, 1.0);
+				Assert::IsTrue(h3.hold && stoppedCtrl.Pending(), L"after 0.25 s holdoff expiry: controller stays cleanly held");
+			}
+
 			ctrl.Stop();
 		}
 	};
@@ -329,6 +366,36 @@ namespace VideoProcessorTest
 				std::this_thread::sleep_for(std::chrono::milliseconds(5));
 			Assert::IsTrue(worker.Get(badKey) == NlsPipelinePreparation::Status::Failed,
 				L"SC-16 negative control: null-device Submit must finish in Status::Failed");
+			// 3. MEDIUM #13 (SC-16): Controller::Frame live WARP warm-up -> inForce.Covers fast-path vs contract-change hold!
+			{
+				VpRebaseWarmup::Controller ctrl;
+				VpRebaseWarmup::Context ctx{ src, dst, rparams, d3d11->device, sharedCache, true, 7ull, false, -1 };
+				VpRebaseWarmup::Controller::Outcome o = ctrl.Frame(true, ctx, 0.5, 0.5, 1.0, 1.0);
+				Assert::IsTrue(o.hold && ctrl.Pending(), L"cold candidate must hold and submit background warm-up");
+				for (int i = 0; i < 600 && o.hold; ++i)
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(10));
+					o = ctrl.Frame(true, ctx, 0.5, 0.5, 1.0, 1.0);
+				}
+				Assert::IsFalse(o.hold, L"live WARP Controller::Frame must transition to Ready and allow re-base");
+				Assert::IsFalse(ctrl.Pending(), L"Ready state clears Pending");
+
+				// Fast-path: identical candidate + unchanged contract hits inForce.Covers without engaging fallback or pending.
+				const VpRebaseWarmup::Controller::Outcome fast = ctrl.Frame(true, ctx, 0.5, 0.5, 0.5, 0.5);
+				Assert::IsFalse(fast.hold, L"inForce.Covers fast-path must allow immediately");
+				Assert::IsFalse(fast.fallbackChanged, L"inForce.Covers fast-path must keep fallback idle");
+				Assert::IsFalse(ctrl.Pending(), L"inForce.Covers fast-path must not re-enter pending");
+
+				// Negative control: changed revision invalidates inForce.Covers -> must hold on native (1.0, 1.0)!
+				VpRebaseWarmup::Context revCtx = ctx;
+				revCtx.revision = 8ull;
+				const VpRebaseWarmup::Controller::Outcome miss = ctrl.Frame(true, revCtx, 0.5, 0.5, 0.5, 0.5);
+				Assert::IsTrue(miss.hold && ctrl.Pending(), L"negative control: changed contract revision must miss inForce.Covers and hold");
+				Assert::AreEqual(1.0, miss.x, 1e-12, L"changed contract must hold native x=1.0 (not stale 0.5)");
+				Assert::AreEqual(1.0, miss.y, 1e-12, L"changed contract must hold native y=1.0 (not stale 0.5)");
+				ctrl.Stop();
+			}
+
 			worker.Stop();
 		}
 	};
