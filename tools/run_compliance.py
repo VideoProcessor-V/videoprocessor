@@ -4,6 +4,12 @@
 
 Usage: python -I tools/run_compliance.py [--root P] [--out FILE] [--since REF] [--only NAME[,NAME]] [--full-scan] [--py-lane] [--list]
 
+RANGE (W6 fix A3, 11-29): without --full-scan the run is a RANGE run. Its range is --since REF when given, otherwise the
+committed baseline <root>/tools/compliance-baseline.json ({"since": "<ref>", "why": "<reason>"}), so the range of every
+default run is explicit and reviewable (the W6 seal's "24/24" rested on an ad-hoc --since). The summary's first line
+names the range and where it came from. A missing or malformed baseline file is an error (exit 2), never a silent
+whole-tree or empty range. --full-scan without --since stays exhaustive (no range, the baseline is not read).
+
 Each checker runs as its own process (python -I, cwd = root, 600 s limit). A checker whose file is absent in this
 tree is reported SKIP (absent), never a pass, and does not change the exit code; the summary lists it so a missing
 checker is visible. --since REF is passed to the checkers that take it (N2, N3, N4, N5, check_hook_gating, ctlscan)
@@ -22,7 +28,39 @@ import argparse
 import os
 import subprocess
 import sys
+import json
 import time
+
+BASELINE_FILE = os.path.join("tools", "compliance-baseline.json")
+
+
+class BaselineError(Exception):
+    pass
+
+
+def load_baseline(root):
+    """(since, why) from <root>/tools/compliance-baseline.json; BaselineError when absent or malformed."""
+    path = os.path.join(root, BASELINE_FILE)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as e:
+        raise BaselineError("compliance baseline %s unreadable: %s" % (BASELINE_FILE.replace(os.sep, "/"), e))
+    since = data.get("since") if isinstance(data, dict) else None
+    why = data.get("why") if isinstance(data, dict) else None
+    if not isinstance(since, str) or not since.strip() or not isinstance(why, str) or not why.strip():
+        raise BaselineError("compliance baseline %s needs non-empty string fields 'since' and 'why'" % BASELINE_FILE.replace(os.sep, "/"))
+    return since.strip(), why.strip()
+
+
+def resolve_range(root, since, full_scan):
+    """(since, source text) for a run: explicit --since, else the baseline in range mode, else none (--full-scan)."""
+    if since:
+        return since, "--since"
+    if full_scan:
+        return None, "full scan, no range"
+    base, why = load_baseline(root)
+    return base, "default from %s: %s" % (BASELINE_FILE.replace(os.sep, "/"), why)
 
 # (name, script, args, takes --since)
 TOOLS = [
@@ -212,7 +250,7 @@ def format_doc124_table(results):
     return lines
 
 
-def run_all(root, tools=None, since=None, only=None, out=None, full_scan=False):
+def run_all(root, tools=None, since=None, only=None, out=None, full_scan=False, range_note=None):
     tools_dir = os.path.join(root, "tools")
     if tools is None:
         selected_tools = TOOLS + FULL_SCAN_TOOLS if full_scan else TOOLS
@@ -228,7 +266,8 @@ def run_all(root, tools=None, since=None, only=None, out=None, full_scan=False):
         if r["rc"] is not None:
             worst = max(worst, 2 if r["rc"] not in (0, 1) else r["rc"])
     mode_tag = " [full-scan]" if full_scan else ""
-    lines = ["compliance run%s: root %s%s" % (mode_tag, root, (", since " + since) if since else "")]
+    lines = ["compliance run%s: root %s%s%s" % (mode_tag, root, (", since " + since) if since else "",
+                                              (" (%s)" % range_note) if range_note else "")]
     for r in results:
         lines.append("%-17s %-5s rc=%s %s" % (r["name"], r["status"], r["rc"], r["note"]))
     for r in results:
@@ -318,6 +357,20 @@ def selftest_failures():
         check("without --since check_test_tamper.py omits --base", "--base" not in tamper_no_since)
         rc, text = run_all(root, [("hook_gating", "ok.py", [], True)], full_scan=True)
         check("--full-scan prints doc 124 summary table", rc == 0 and "doc 124 compliance summary (A1..H7):" in text and "\nH2 " in text)
+        try:
+            resolve_range(root, None, False)
+            check("a missing baseline is an error in range mode", False)
+        except BaselineError:
+            pass
+        check("--full-scan without --since reads no baseline", resolve_range(root, None, True)[0] is None)
+        with open(os.path.join(root, BASELINE_FILE), "w", encoding="utf-8") as fh:
+            json.dump({"since": "abc123", "why": "selftest"}, fh)
+        since, note = resolve_range(root, None, False)
+        check("range mode defaults to the baseline's since", since == "abc123" and "compliance-baseline.json: selftest" in note)
+        check("an explicit --since wins over the baseline", resolve_range(root, "def456", False)[0] == "def456")
+        rc, text = run_all(root, t("ok"), since=since, range_note=note)
+        check("the summary names the range and its source",
+              text.splitlines()[0].endswith(", since abc123 (default from tools/compliance-baseline.json: selftest)"))
     finally:
         shutil.rmtree(root, True)
     return failed
@@ -346,7 +399,13 @@ def main(argv=None):
         for t in selected:
             print("%-17s %s" % (t[0], t[1]))
         return 0
-    worst, text = run_all(a.root, selected, a.since, set(a.only.split(",")) if a.only else None, a.out, full_scan=a.full_scan)
+    try:
+        since, note = resolve_range(a.root, a.since, a.full_scan)
+    except BaselineError as e:
+        sys.stdout.write("compliance: ERROR %s; exit 2\n" % e)
+        return 2
+    worst, text = run_all(a.root, selected, since, set(a.only.split(",")) if a.only else None, a.out, full_scan=a.full_scan,
+                          range_note=note)
     sys.stdout.write(text)
     return worst
 

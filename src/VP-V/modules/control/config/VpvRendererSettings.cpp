@@ -1453,6 +1453,10 @@ namespace VpvRendererSettings
 			stream << settings.profileValues << '|'
 				<< settings.vpvCameraSnapshot << '|'
 				<< settings.vpvSkeletonSnapshot << '|';
+			// Edge blanking (W6 fix A3 R1: moved out of the host's viewport terms, LVR EffectiveSettingsFingerprint):
+			// live terms only, exactly where the host had them (includeViewportSettings == includeLive).
+			stream << settings.edgeBlanking.left << '|' << settings.edgeBlanking.top << '|'
+				<< settings.edgeBlanking.right << '|' << settings.edgeBlanking.bottom << '|';
 		}
 		// The host's text ends without a separator and this text starts with one; drop the trailing one so
 		// the join adds no empty field (the host's own part stays byte-identical to Bill's).

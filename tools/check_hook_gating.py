@@ -201,6 +201,11 @@ _A1C_WAIVER = ("WAIVER-CC-RELOC2-BASELINE (CC series A1 73fc28716 / series C ccb
                "field accesses onto dejudderExtras.* / renderAheadPresenter.*; no new hook site, verified by lead20/CC-gemini-verify-2.md). "
                "Expires at the re-graft. Proof: test_check_hook_gating.py, lead20/CC-gemini-verify-2.md.")
 _LVR = "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp"
+_A3_REGRAFT = ("WAIVER-A3-REGRAFT-EXCEPTIONS (owner OD 11-29 ~10:45, W6 fix A3): a VP-V line in a Bill function with no existing "
+               "seam at the same point and timing; it moves out in the re-graft round (section D). Expires at the re-graft "
+               "round (section D), machine-checked (REGRAFT_EXPIRY). Why it stays: ")
+REGRAFT_MARKER = "docs/audit/regraft-landed.json"   # written by the re-graft round (section D) when it lands
+KNOWN_EXPIRIES = ("regraft-D",)
 ALLOW_UNTAGGED_REFS = [
     {"file": _LVR, "text": '\t\t\trenderAheadPresenter.creditFrames.load(std::memory_order_relaxed), ratio,', "reason": _P3_WAIVER},
     {"file": _LVR, "text": '\t\t\t\trenderAheadPresenter.creditFrames.store(0, std::memory_order_release);', "reason": _P3_WAIVER},
@@ -236,6 +241,51 @@ ALLOW_UNTAGGED_REFS = [
     {"file": _LVR, "text": '\t\t\t\tdiag.openLoop = renderAheadPresenter.displayRate.openLoop;', "reason": _A1C_WAIVER},
     {"file": _LVR, "text": '\t\t\t\tdiag.holds = dejudderExtras.dejudderExtraStats.holds;', "reason": _A1C_WAIVER},
     {"file": _LVR, "text": '\t\t\t\t\t\t\t\t\t\tm_impl->dejudderExtras.renderAheadFlushReanchor.store(true, std::memory_order_release);', "reason": _A1C_WAIVER},
+    # W6 fix A3 (owner OD 11-29 ~10:45): named temporary exceptions that EXPIRE at the re-graft round (section D): the
+    # checker fails while docs/audit/regraft-landed.json exists and any "regraft-D" entry remains (REGRAFT_EXPIRY). Rows:
+    # the W6 fix round's regraft-exceptions register (package A3). "matches" = the exact number of added lines with this text.
+    {"file": 'src/VideoProcessor-Config/ConfigEditorWindow.cpp', "text": '    if (const char* vpvCat = Vpv::ApplyPolicy::EffectCategory(normalized)) return QString::fromLatin1(vpvCat);', "matches": 1, "id": 'A3-G1', "expires": "regraft-D",
+     "reason": _A3_REGRAFT + "the pending-changes summary names VP-V's own sections; for Bill's sections Bill's lines answer",
+     "revert_breaks": "VP-V sections would be listed under Bill's fallback label in the pending-changes summary (cosmetic)"},
+    {"file": 'src/VideoProcessor-Config/ConfigEditorWindow.cpp', "text": '    const auto action = Vpv::ApplyPolicy::ClassifyChanges(changed,', "matches": 2, "id": 'A3-G2/G3', "expires": "regraft-D",
+     "reason": _A3_REGRAFT + "Apply/Save classify VP-V's sections (live or restart), then defer every other change to Bill's ClassifyChange",
+     "revert_breaks": 'every VP-V setting change would be save-only until VP restarts, including vpv/pipeline_original_pathway (the pathway switch)'},
+    {"file": 'src/VideoProcessor-Config/ConfigEditorWindow.cpp', "text": '                    const bool staticAuto = data == "auto" && !vpvDither && !Vpv::IsVpvChoiceKey(field.key) && (sectionPrefix == "vprenderer" || sectionPrefix == "vprenderer.scaling");', "matches": 1, "id": 'A3-G5', "expires": "regraft-D",
+     "reason": _A3_REGRAFT + "Bill's unused 'auto' entries stay hidden except on VP-V's own choice lists (the W1 line 11884, re-wrapped)",
+     "revert_breaks": "VP-V's own 'auto' choices would be hidden in its drop-downs"},
+    {"file": 'src/VideoProcessor-GUI/VideoProcessorDlg.cpp', "text": '\t\tVpv::ApplyPolicy::ClassifyChanges(changedValues,', "matches": 1, "id": 'A3-G4', "expires": "regraft-D",
+     "reason": _A3_REGRAFT + "the main window classifies a staged configuration's VP-V sections, then defers to Bill's rule",
+     "revert_breaks": 'a staged VP-V change (incl. the pathway switch) would be saved without being applied until VP restarts'},
+    {"file": _LVR, "text": '\t\t\t\t(!pipelineSlots.OriginalPathway() && activeSettings.dvTunnelFixes && DolbyVisionTunnelR10SdrPassthrough(state.videoFrameEncoding, convertedPayload->dolby)));', "matches": 1, "id": 'A3-R3', "expires": "regraft-D",
+     "reason": _A3_REGRAFT + 'dv_tunnel_fixes: R10 RGB tunnel containers get the SDR fallback; the term is already false in Original (!pipelineSlots.OriginalPathway())',
+     "revert_breaks": '10-bit RGB DV-tunnel containers would lose the SDR fallback with dv_tunnel_fixes on (VP-V regression; Original unchanged)'},
+    {"file": _LVR, "text": '\t\tm_dynamicDrive.ApplyAcceptedSnapshot(this, candidateConfiguration.get(), state != nullptr, candidateSettings.pipelineOriginalPathway, snapshot.configuration, sourceKind, DynamicDriveContext(), rebuilding, implReady, state == nullptr || OutputSegments::BuildPipelineSlotsPlan(candidateSettings).next.Runs(PipelineSlots::Id::DriveProjectorControl));', "matches": 1, "id": 'A3-R4', "expires": "regraft-D",
+     "reason": _A3_REGRAFT + 'Dynamic Drive learns each accepted snapshot, incl. Original (to close the port) and the no-renderer / build-in-progress cases (bff541a87 S2-H3)',
+     "revert_breaks": 'the LED/projector control would miss accepted snapshots (no renderer, build in progress) and could keep its port open in Original'},
+    {"file": _LVR, "text": '\t\t\tm_impl->contentIntent->Configure(m_impl->activeSettings.intentContent,', "matches": 1, "id": 'A3-R5', "expires": "regraft-D",
+     "reason": _A3_REGRAFT + "this frame's VP-V facts, every frame, under the render lock, after ApplyPendingProfileSettingsLocked and before RenderLocked reads them (bff541a87 S4-M1)",
+     "revert_breaks": 'the VP-V facts (intent, pulldown, de-judder plan) would go stale or be one profile behind (undoing bff541a87 S4-M1)'},
+    {"file": _LVR, "text": '\t\t\t\tm_impl->activeSettings.intentContentHoldSeconds);', "matches": 1, "id": 'A3-R5', "expires": "regraft-D",
+     "reason": _A3_REGRAFT + "this frame's VP-V facts, every frame, under the render lock, after ApplyPendingProfileSettingsLocked and before RenderLocked reads them (bff541a87 S4-M1)",
+     "revert_breaks": 'the VP-V facts (intent, pulldown, de-judder plan) would go stale or be one profile behind (undoing bff541a87 S4-M1)'},
+    {"file": _LVR, "text": '\t\t\tm_impl->pulldownFilmHz = frameFilmHz;', "matches": 1, "id": 'A3-R5', "expires": "regraft-D",
+     "reason": _A3_REGRAFT + "this frame's VP-V facts, every frame, under the render lock, after ApplyPendingProfileSettingsLocked and before RenderLocked reads them (bff541a87 S4-M1)",
+     "revert_breaks": 'the VP-V facts (intent, pulldown, de-judder plan) would go stale or be one profile behind (undoing bff541a87 S4-M1)'},
+    {"file": _LVR, "text": '\t\t\tm_impl->fileFrameSource = currentFileFrame;', "matches": 1, "id": 'A3-R5', "expires": "regraft-D",
+     "reason": _A3_REGRAFT + "this frame's VP-V facts, every frame, under the render lock, after ApplyPendingProfileSettingsLocked and before RenderLocked reads them (bff541a87 S4-M1)",
+     "revert_breaks": 'the VP-V facts (intent, pulldown, de-judder plan) would go stale or be one profile behind (undoing bff541a87 S4-M1)'},
+    {"file": _LVR, "text": '\t\t\tm_impl->dejudderExtras.vpPlanInterlaced = state && state->displayMode && state->displayMode->IsInterlaced(); m_impl->dejudderExtras.vpPlanNativeRgb = state && ((!state->dolbyVisionTunnel && ((m_impl->activeSettings.nativeRgbIngest && convertedPayload && Vpv::Capture::IsRaw(*convertedPayload) && GpuRgbUnpack::Supports(Vpv::Capture::RawEncodingOf(*convertedPayload))) || (m_videoConversionOverride == VideoConversionOverride::VIDEOCONVERSION_NONE && AlphaCanUseNativeRgbUpload(state->videoFrameEncoding)))) || (state->dolbyVisionTunnel && convertedPayload && (DolbyVisionTunnelSdrPassthrough(state->videoFrameEncoding, convertedPayload->dolby) || (!m_impl->pipelineSlots.OriginalPathway() && m_impl->activeSettings.dvTunnelFixes && DolbyVisionTunnelR10SdrPassthrough(state->videoFrameEncoding, convertedPayload->dolby)))));', "matches": 1, "id": 'A3-R5', "expires": "regraft-D",
+     "reason": _A3_REGRAFT + "this frame's VP-V facts, every frame, under the render lock, after ApplyPendingProfileSettingsLocked and before RenderLocked reads them (bff541a87 S4-M1)",
+     "revert_breaks": 'the VP-V facts (intent, pulldown, de-judder plan) would go stale or be one profile behind (undoing bff541a87 S4-M1)'},
+    {"file": _LVR, "text": '\t\t\tm_impl->pulldownCadence = m_pulldownCadence.load(std::memory_order_relaxed);', "matches": 1, "id": 'A3-R5', "expires": "regraft-D",
+     "reason": _A3_REGRAFT + "this frame's VP-V facts, every frame, under the render lock, after ApplyPendingProfileSettingsLocked and before RenderLocked reads them (bff541a87 S4-M1)",
+     "revert_breaks": 'the VP-V facts (intent, pulldown, de-judder plan) would go stale or be one profile behind (undoing bff541a87 S4-M1)'},
+    {"file": _LVR, "text": '\t\t\tm_impl->pulldownAcquiring = m_pulldownAcquiring.load(std::memory_order_relaxed);', "matches": 1, "id": 'A3-R5', "expires": "regraft-D",
+     "reason": _A3_REGRAFT + "this frame's VP-V facts, every frame, under the render lock, after ApplyPendingProfileSettingsLocked and before RenderLocked reads them (bff541a87 S4-M1)",
+     "revert_breaks": 'the VP-V facts (intent, pulldown, de-judder plan) would go stale or be one profile behind (undoing bff541a87 S4-M1)'},
+    {"file": _LVR, "text": '\t\t\tm_impl->pulldownSkipped = m_pulldownSkipped.load(std::memory_order_relaxed);', "matches": 1, "id": 'A3-R5', "expires": "regraft-D",
+     "reason": _A3_REGRAFT + "this frame's VP-V facts, every frame, under the render lock, after ApplyPendingProfileSettingsLocked and before RenderLocked reads them (bff541a87 S4-M1)",
+     "revert_breaks": 'the VP-V facts (intent, pulldown, de-judder plan) would go stale or be one profile behind (undoing bff541a87 S4-M1)'},
 ]
 
 
@@ -1599,6 +1649,22 @@ def norm_line(line):
     """Whitespace-normalised line text for the waiver entries: indentation kept, inner whitespace runs collapsed."""
     return line[:len(line) - len(line.lstrip(" 	"))] + " ".join(line.split())
 
+def regraft_expiry(tree):
+    """REGRAFT_EXPIRY (W6 fix A3): an ALLOW_UNTAGGED_REFS "expires" names a known trigger, and once the re-graft round has
+    landed (REGRAFT_MARKER exists in the tree) no "regraft-D" entry may remain. Returns the error texts."""
+    errs = []
+    landed = tree.exists(REGRAFT_MARKER)
+    for k, e in enumerate(ALLOW_UNTAGGED_REFS):
+        exp = e.get("expires")
+        if exp is None:
+            continue
+        if exp not in KNOWN_EXPIRIES:
+            errs.append("allow-list untagged ref [%d] %s: unknown expiry %r" % (k, e.get("id", e["file"]), exp))
+        elif exp == "regraft-D" and landed:
+            errs.append("EXPIRED allow-list untagged ref [%d] %s (%s): the re-graft round has landed (%s) but the exception remains"
+                        % (k, e.get("id", "?"), e["file"], REGRAFT_MARKER))
+    return errs
+
 
 def untagged_vp_references(tree, per_file, since_added, root, base_ref, allow_used=None):
     """Added lines (since_added: file -> line numbers) of Bill-owned PRODUCTION (and BetaTests) files that are not hook lines and
@@ -1620,8 +1686,9 @@ def untagged_vp_references(tree, per_file, since_added, root, base_ref, allow_us
         for k, e in enumerate(ALLOW_UNTAGGED_REFS):
             if e["file"] == rel:
                 m = [n for n in cand if norm_line(lines[n - 1]) == e["text"]]
-                if len(m) == 1:
-                    waived[m[0]] = k
+                if len(m) == e.get("matches", 1):   # exactly the expected count (default one), else nothing is honoured
+                    for n in m:
+                        waived[n] = k
         for n in cand:
             if n in waived:
                 if allow_used is not None:
@@ -2185,6 +2252,7 @@ def run(root, base_ref, only=None, no_git=False, fail_untagged=False, rev=None, 
         stale = [x for x in stale if x not in allow_used]
         sc["new"] = [x for x in sc["new"] if _new_site(x)]
         sc["approved"] = [x for x in sc["approved"] if _new_site(x)]
+    regraft_errors = regraft_expiry(tree)
     hl = hook_lines_metric(tree, per_file, h2, added_by_file, no_git, root)
     if diff_error:
         hl["errors"].append(diff_error)
@@ -2196,13 +2264,14 @@ def run(root, base_ref, only=None, no_git=False, fail_untagged=False, rev=None, 
     rc = 1 if (hl["over"] or hl["ratchet"] or hl["fragment_hits"] or hl["macro_hits"] or hits or unverified or
                (fail_untagged and untagged) or sc["new"] or sc["over"] or sc["expired"] or sc["unknown"] or
                sc["trigger_errors"] or sc["approval_missing"] or sc["budget_errors"] or sc["approval_over"] or
-               untagged_vpv) else 0
+               untagged_vpv or regraft_errors) else 0
     if hl["errors"] or hl["baseline_error"]:
         rc = 2   # fail closed: an unresolved class / function-scope include or a retired (v1) baseline gives no verdict
     return {"base_ref": base_ref, "rev": rev, "since": since, "vp_slots": sorted(vp_slots), "site_checks": sc,
             "gated": {k: [list(d) for d in v] for k, v in gated.items()},
             "files": per_file, "counts": counts, "hits": hits, "unverified": unverified, "untagged": untagged, "untagged_vpv": untagged_vpv,
-            "allowed": allowed, "allow_used": {"%s:%d" % k: v for k, v in allow_used.items()}, "stale_allow": stale, "rc": rc}
+            "allowed": allowed, "allow_used": {"%s:%d" % k: v for k, v in allow_used.items()}, "stale_allow": stale,
+            "regraft_errors": regraft_errors, "rc": rc}
 
 
 def render(res):
@@ -2340,6 +2409,8 @@ def render(res):
         out.append("FAIL: a VP-V hook in a Bill file runs in the Original pathway. Wrap the call site in the canonical guard "
                    "(`if (!pipelineSlots.OriginalPathway())`), or move the logic into its VP-V module behind a `// VPV-GATED` "
                    "function with `if (originalPathway) return;`, or ask the lead for an allow-list entry with a reason.")
+    for e in res.get("regraft_errors", []):
+        out.append("FAIL (REGRAFT_EXPIRY): " + e)
     if res.get("since"):
         uv = res.get("untagged_vpv", [])
         for u in uv:

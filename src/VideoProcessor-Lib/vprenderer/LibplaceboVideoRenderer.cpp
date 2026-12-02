@@ -1371,7 +1371,7 @@ namespace
 				<< settings.scopeSubtitleEngageDriftMs << '|'
 				<< settings.scopeSubtitleReleaseDriftMs << '|'
 				<< settings.scopeSubtitlePaddingPixels << '|'
-				<< settings.scopeSubtitleTargetBufferPixels << '|' << settings.edgeBlanking.left << '|' << settings.edgeBlanking.top << '|' << settings.edgeBlanking.right << '|' << settings.edgeBlanking.bottom << '|';
+				<< settings.scopeSubtitleTargetBufferPixels << '|';
 		}
 		stream
 			<< settings.calibrationLutEnabled << '|'
@@ -6388,13 +6388,6 @@ struct LibplaceboVideoRenderer::Impl
 				pl_tex_destroy(d3d11->gpu, &profileOverlayTexture);
 				for (pl_tex& texture : textures)
 					pl_tex_destroy(d3d11->gpu, &texture);
-				ReleaseDejudder(); motionEngineBudgetAdapter.Release(); adaptiveDownscale.Release();
-				sourceRebase.Release(d3d11->gpu); vpv.sourceAnalysis.sourceMonitor.Release(d3d11->gpu);
-				debander.Release(d3d11->gpu); detailPulse.Release(d3d11->gpu); textureRestore.Release(d3d11->gpu);
-				entrance.ReleaseDevice(d3d11->gpu); crossfadeMixer.Release(d3d11->gpu); entranceSpans.Release();
-				if (rebaseDispatch) pl_dispatch_destroy(&rebaseDispatch);
-				extendedRangeHooks.Release();
-				calibrationHost.ReleaseGpu(d3d11->gpu); outputFinish.ReleaseGpu(d3d11->gpu);
 				if (outputMerger) { outputMerger->Release(); outputMerger.reset(); }
 				dejudderExtras.dejudderOutput.Release();
 				dejudderExtras.dejudderOutputSwapchain = nullptr;

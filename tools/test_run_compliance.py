@@ -155,6 +155,55 @@ class RunComplianceTests(unittest.TestCase):
             self.assertNotIn("--base", without_since)
             self.assertNotIn("--since", without_since)
 
+    # W6 fix A3: the default range of a range run comes from the committed tools/compliance-baseline.json and is printed.
+    def _main_text(self, argv):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = RC.main(argv)
+        return rc, out.getvalue()
+
+    def test_default_range_comes_from_the_baseline_file_and_is_printed(self):
+        import json
+        with tempfile.TemporaryDirectory() as r:
+            _tool(r, "check_hook_gating.py", 0, record_args=True)
+            _tool(r, "check_test_tamper.py", 0, record_args=True)
+            with open(os.path.join(r, "tools", "compliance-baseline.json"), "w", encoding="utf-8") as fh:
+                json.dump({"since": "feedc0de1", "why": "unit test"}, fh)
+            rc, text = self._main_text(["--root", r, "--only", "hook_gating,test_tamper"])
+            self.assertEqual(rc, 0)
+            self.assertIn(", since feedc0de1 (default from tools/compliance-baseline.json: unit test)", text.splitlines()[0])
+            with open(os.path.join(r, "tools", "check_hook_gating.py.args"), encoding="utf-8") as fh:
+                self.assertIn("--since feedc0de1", fh.read())
+            with open(os.path.join(r, "tools", "check_test_tamper.py.args"), encoding="utf-8") as fh:
+                self.assertIn("--base feedc0de1", fh.read())
+            # An explicit --since wins and is labelled as such.
+            rc, text = self._main_text(["--root", r, "--only", "hook_gating", "--since", "0123abcd"])
+            self.assertIn(", since 0123abcd (--since)", text.splitlines()[0])
+            # --full-scan without --since stays exhaustive: no range is passed.
+            rc, text = self._main_text(["--root", r, "--only", "hook_gating", "--full-scan"])
+            self.assertNotIn("since", text.splitlines()[0])
+            with open(os.path.join(r, "tools", "check_hook_gating.py.args"), encoding="utf-8") as fh:
+                self.assertNotIn("--since", fh.read())
+
+    def test_missing_or_malformed_baseline_is_an_error_not_a_silent_range(self):
+        with tempfile.TemporaryDirectory() as r:
+            _tool(r, "check_hook_gating.py", 0)
+            rc, text = self._main_text(["--root", r, "--only", "hook_gating"])
+            self.assertEqual(rc, 2)
+            self.assertIn("compliance-baseline.json unreadable", text)
+            with open(os.path.join(r, "tools", "compliance-baseline.json"), "w", encoding="utf-8") as fh:
+                fh.write('{"since": ""}')
+            rc, text = self._main_text(["--root", r, "--only", "hook_gating"])
+            self.assertEqual(rc, 2)
+            self.assertIn("needs non-empty string fields", text)
+
+    def test_committed_baseline_is_w1_as_landed(self):
+        since, why = RC.load_baseline(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        self.assertEqual(since, "fc757b1bc")   # derived: brief A3 item 2 / FIX-PLAN, W1 as landed
+        self.assertTrue(why)
+
 
 if __name__ == "__main__":
     unittest.main()

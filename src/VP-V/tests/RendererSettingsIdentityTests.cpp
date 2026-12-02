@@ -218,6 +218,7 @@ namespace RendererSettingsIdentityTest
 	TEST_CLASS(RendererSettingsIdentityTests)
 	{
 	public:
+<<<<<<< HEAD
 		// CC-13: unit test + negative control proving symmetric "- <line>" key-deletion detection.
 		TEST_METHOD(CaseDiffDetectsDroppedBaselineKeyWithoutBreakingValueChanges)
 		{
@@ -236,6 +237,27 @@ namespace RendererSettingsIdentityTest
 			Assert::AreEqual<size_t>(1, droppedDiff.size(), L"dropped baseline key must produce an explicit deletion line");
 			Assert::AreEqual(std::string("- beta=1"), droppedDiff[0]);
 		}
+=======
+		// W6 fix A3 R1: the edge-blank terms moved from the host's viewport terms into the VP-V fingerprint seam
+		// (VpvRendererSettings::Fingerprint, includeLive). Derived bar: the host had them only under
+		// includeViewportSettings, so an edge-blank change must split the LIVE fingerprint and leave the RESTART one.
+		TEST_METHOD(EdgeBlankingIsALiveFingerprintTermOnly)
+		{
+			DumpRenderer renderer;
+			Assert::IsTrue(renderer.Ready(), L"the renderer DLL and its settings dump export");
+			for (const char* key : { "blank_left", "blank_top", "blank_right", "blank_bottom" })
+			{
+				const std::string plain = renderer.Evaluate(std::string("[vprenderer]\n") + key + ": 0\n");
+				const std::string blanked = renderer.Evaluate(std::string("[vprenderer]\n") + key + ": 48\n");
+				Assert::IsFalse(plain.empty() || blanked.empty(), L"both configurations load");
+				const Parsed a = Parse(plain), b = Parse(blanked);
+				const std::wstring wkey(key, key + std::strlen(key));
+				Assert::IsTrue(a.live != b.live, (wkey + L" changes the live fingerprint").c_str());
+				Assert::IsTrue(a.restart == b.restart, (wkey + L" does not change the restart fingerprint").c_str());
+			}
+		}
+
+>>>>>>> gemini/w6-a3-rule32
 		TEST_METHOD(SettingsDumpAndFingerprintPartitionMatchTheGolden)
 		{
 			DumpRenderer renderer;

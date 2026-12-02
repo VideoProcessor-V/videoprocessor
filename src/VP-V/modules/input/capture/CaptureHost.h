@@ -64,7 +64,7 @@ namespace Vpv
 		public:
 			explicit CaptureImplHost(Impl& impl) : impl_(impl) {}
 			void ApplySettings() override { impl_.CaptureApplySettings(); }
-			void ReleaseGpu() override { impl_.CaptureReleaseGpu(); }
+			void ReleaseGpu() override { impl_.CaptureReleaseGpu(); if (impl_.d3d11) { const auto gpu = impl_.d3d11->gpu; impl_.ReleaseDejudder(); impl_.motionEngineBudgetAdapter.Release(); impl_.adaptiveDownscale.Release(); impl_.sourceRebase.Release(gpu); impl_.vpv.sourceAnalysis.sourceMonitor.Release(gpu); impl_.debander.Release(gpu); impl_.detailPulse.Release(gpu); impl_.textureRestore.Release(gpu); impl_.entrance.ReleaseDevice(gpu); impl_.crossfadeMixer.Release(gpu); impl_.entranceSpans.Release(); if (impl_.rebaseDispatch) pl_dispatch_destroy(&impl_.rebaseDispatch); impl_.extendedRangeHooks.Release(); impl_.calibrationHost.ReleaseGpu(gpu); impl_.outputFinish.ReleaseGpu(gpu); } }   // W6 fix A3 R2 (owner OD 11-29 ~10:45): then VP-V's GPU releases, moved verbatim from RetireOutput (LVR 6391-6397 at 57f9a545a, 6395 included), same order
 			bool Convert(RE::ConvertContext& cc) override { return impl_.CaptureConvert(cc); }
 			void AfterPublish(RE::PublishView& pv) override { impl_.CaptureAfterPublish(pv); }
 			void SyncFallback(const FallbackCatalog::Decision& decision) override { impl_.SyncFallback(decision); }
