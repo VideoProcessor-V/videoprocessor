@@ -85,8 +85,8 @@ namespace Vpv
 			{
 				static const char* const kKnownKeys[] = {
 					"analysis_lane", "analysis_lane_chunk_us", "analysis_lane_deterministic",
-					"analysis_lane_test_wait_ms", "skeleton_gpu_gap", "grain_split_storage",
-					"lane_tap_source", "camera_link"
+					"analysis_lane_test_wait_ms", "source_stats_walk", "skeleton_gpu_gap",
+					"grain_split_storage", "lane_tap_source", "camera_link"
 				};
 				for (const auto& kv : *sectionValues)
 				{
@@ -98,7 +98,7 @@ namespace Vpv
 				}
 			}
 			static const char* const kLaneKeys[] = { "analysis_lane", "analysis_lane_chunk_us", "analysis_lane_deterministic",
-				"analysis_lane_test_wait_ms" };
+				"analysis_lane_test_wait_ms", "source_stats_walk" };
 			for (const char* key : kLaneKeys)
 			{
 				std::string raw;

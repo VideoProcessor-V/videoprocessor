@@ -5,6 +5,7 @@
 #include "SerialPort.h"
 
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -73,6 +74,8 @@ namespace LedDrive
 		// GEM-192: true when terminator: auto received no reply on cr / literal_cr
 		// and automatically downgraded to unacknowledged script bytes.
 		bool framingDowngraded = false;
+		// Monotonic generation bumped when SetLightNow / CancelLight / BeginShutdown supersedes a queued light target.
+		uint64_t lightGeneration = 0;
 	};
 
 	class IProjectorDriver

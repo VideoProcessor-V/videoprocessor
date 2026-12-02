@@ -1080,6 +1080,7 @@ namespace LedDrive
 		status.sequenceBusy = !sequence.empty() || sequenceInFlight;
 		status.sequencesDone = sequencesDone;
 		status.framingDowngraded = framingDowngraded;   // GEM-192
+		status.lightGeneration = lightGeneration;
 		return status;
 	}
 }

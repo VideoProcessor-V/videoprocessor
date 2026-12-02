@@ -75,12 +75,26 @@ namespace Vpv
 			Outcome Offer(const VpMotion::P2Published& p)
 			{
 				offered_.fetch_add(1, std::memory_order_relaxed);
+				// B6 M-2: capture the indicator stamp at offer/compute time (never drain/publish time) so a parked
+				// pair that crosses a kFull/kContinuity discontinuity before Drain() is rejected as Stale instead of
+				// inheriting the post-discontinuity stamp.
+				PendingEntry entry;
+				entry.pub = p;
+				if (lease_)
+				{
+					const VpSkeleton::LaneLease snapLease = lease_();
+					if (snapLease.indicator)
+					{
+						entry.offerStamp = snapLease.indicator->StampOf(p.to);
+						entry.hasOfferStamp = true;
+					}
+				}
 				Outcome o = Outcome::Parked;
 				{
 					std::unique_lock<std::mutex> claim(claimMutex_, std::try_to_lock);
 					if (claim.owns_lock())
 					{
-						o = Attempt(p);
+						o = Attempt(entry);
 					}
 					else
 					{
@@ -89,7 +103,7 @@ namespace Vpv
 					}
 				}
 				if (o == Outcome::Parked)
-					Park(p);
+					Park(entry);
 				return o;
 			}
 
@@ -112,7 +126,7 @@ namespace Vpv
 					renderTryBusy_.fetch_add(1, std::memory_order_relaxed);
 					return count_;
 				}
-				std::array<VpMotion::P2Published, kPendingCap> take;
+				std::array<PendingEntry, kPendingCap> take;
 				const size_t n = count_;
 				for (size_t i = 0; i < n; ++i)
 					take[i] = ring_[(head_ + i) % kPendingCap];
@@ -178,8 +192,16 @@ namespace Vpv
 			}
 
 		private:
-			Outcome Attempt(const VpMotion::P2Published& p, bool retry = false)
+			struct PendingEntry
 			{
+				VpMotion::P2Published pub;
+				VpIndicator::Stamp offerStamp;
+				bool hasOfferStamp = false;
+			};
+
+			Outcome Attempt(const PendingEntry& entry, bool retry = false)
+			{
+				const VpMotion::P2Published& p = entry.pub;
 				if (generation_ && generation_() != p.generation)
 				{
 					generationDropped_.fetch_add(1, std::memory_order_relaxed);
@@ -199,6 +221,17 @@ namespace Vpv
 					if (!retry)
 						parked_.fetch_add(1, std::memory_order_relaxed);   // an input (P1) is not published yet: nothing was claimed
 					return Outcome::Parked;
+				}
+				// B6 M-2: reject stale pre-discontinuity pairs if the indicator moved between Offer() and Drain()/Attempt().
+				if (entry.hasOfferStamp && lease.indicator)
+				{
+					const VpIndicator::Stamp nowStamp = lease.indicator->StampOf(p.to);
+					if (!VpIndicator::SameFor(entry.offerStamp, nowStamp, scratch.reads))
+					{
+						pins.Unpin();
+						stale_.fetch_add(1, std::memory_order_relaxed);
+						return Outcome::Stale;
+					}
 				}
 				VpSkeleton::LaneTicket ticket;
 				const VpSkeleton::ClaimResult cr = set->Claim(p.to, VpAncestry::Provenance::AheadOfa, ~uint64_t(0), &ticket);
@@ -240,9 +273,11 @@ namespace Vpv
 				hdr.ancestorCount = scratch.ancestorCount;
 				hdr.chainReduced = scratch.chainReduced;
 				hdr.reads = scratch.reads;
-				// K1: the stamp of the pair's later frame is read AFTER the pins (a late event then either precedes this read, and is honoured, or
-				// the seal sees the mismatch and the reader goes live). Never the stamp the engine made the field under.
-				hdr.honoured = lease.indicator ? lease.indicator->StampOf(p.to) : VpIndicator::Stamp();
+				// B6 M-2: honour the offer/compute-time stamp captured when the pair was announced so a concurrent
+				// discontinuity cannot be masked by re-stamping at drain/publish time.
+				hdr.honoured = entry.hasOfferStamp
+					? entry.offerStamp
+					: (lease.indicator ? lease.indicator->StampOf(p.to) : VpIndicator::Stamp());
 				const VpSkeleton::PublishResult pr = set->Publish(ticket);
 				pins.Unpin();
 				if (pr == VpSkeleton::PublishResult::Published)
@@ -254,7 +289,7 @@ namespace Vpv
 				return Outcome::Stale;
 			}
 
-			void Park(const VpMotion::P2Published& p)
+			void Park(const PendingEntry& entry)
 			{
 				std::lock_guard<std::mutex> lock(ringMutex_);
 				if (count_ == kPendingCap)
@@ -263,7 +298,7 @@ namespace Vpv
 					--count_;
 					overwritten_.fetch_add(1, std::memory_order_relaxed);
 				}
-				ring_[(head_ + count_) % kPendingCap] = p;
+				ring_[(head_ + count_) % kPendingCap] = entry;
 				++count_;
 				pendingApprox_.store(count_, std::memory_order_release);
 			}
@@ -272,7 +307,7 @@ namespace Vpv
 			GenerationFn generation_;
 			std::mutex claimMutex_;                 // one claimant at a time (the slot protocol has one producer per product)
 			mutable std::mutex ringMutex_;
-			std::array<VpMotion::P2Published, kPendingCap> ring_;
+			std::array<PendingEntry, kPendingCap> ring_;
 			size_t head_ = 0, count_ = 0;
 			std::atomic<size_t> pendingApprox_{ 0 };
 			std::atomic<uint64_t> offered_{ 0 }, published_{ 0 }, parked_{ 0 }, retried_{ 0 }, overwritten_{ 0 }, stale_{ 0 }, noLease_{ 0 }, generationDropped_{ 0 }, renderTryBusy_{ 0 };

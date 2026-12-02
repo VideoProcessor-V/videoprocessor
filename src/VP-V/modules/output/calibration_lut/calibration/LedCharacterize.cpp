@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include "LedCharacterize.h"
+#include "SimulatedMeter.h"
 #include <VP-V/core/RobustStats.h>
 
 #include <algorithm>
@@ -191,35 +192,50 @@ namespace Calibration
 			return p.haveUp && p.haveDown ? 0.5 * (p.up + p.down) : (p.haveUp ? p.up : p.down);
 		};
 		const double norm = mean(it->second);
-		if (!(norm > 0.0)) { fit.error = "no light at the reference level"; return fit; }
+		if (!std::isfinite(norm) || !(norm > 0.0)) { fit.error = "no valid finite light at the reference level"; return fit; }
 
 		std::vector<double> raw;
 		double rawMin = 1e300, rawMax = -1e300;
 		for (auto& e : points)
 		{
 			FluxPoint& p = e.second;
+			if ((p.haveUp && (!std::isfinite(p.up) || p.up < 0.0)) ||
+				(p.haveDown && (!std::isfinite(p.down) || p.down < 0.0)))
+			{
+				fit.error = "meter sweep contained non-finite or negative reading";
+				return fit;
+			}
 			p.up /= norm;
 			p.down /= norm;
 			p.flux = mean(p);
+			if (!std::isfinite(p.flux) || p.flux < 0.0)
+			{
+				fit.error = "meter sweep produced non-finite or negative normalized flux";
+				return fit;
+			}
 			rawMin = (std::min)(rawMin, p.flux);
 			rawMax = (std::max)(rawMax, p.flux);
 			raw.push_back(p.flux);
 		}
-		// Reject corrupt sweeps visibly instead of fabricating a +1e-6/step table via IsotonicUnweighted:
-		// 1) stuck/constant meter (zero meaningful light change across the LPW1 sweep),
-		// 2) non-monotonic inversion where higher LPW1 drops by >10% of the measured light span.
+		// Reject corrupt sweeps visibly instead of fabricating a +1e-6/step table via IsotonicUnweighted.
+		// Thresholds derived from SimulatedMeterParams::proportionalNoise (1-sigma relative meter noise):
+		// 1) Stuck/constant meter: full-sweep rise must exceed 5 sigma (5 * sigma_rel * rawMax).
+		// 2) Non-monotonic inversion: adjacent-step noise dip is bounded by ±3 sigma per step
+		//    (6 * sigma_rel * rawMax combined); a drop exceeding 6 sigma rejects the sweep visibly.
+		const double meterNoise1Sigma = SimulatedMeterParams().proportionalNoise;
 		const double span = rawMax - rawMin;
-		if (!(span > 1e-3 * rawMax) || raw.back() <= raw.front())
+		if (!(span > 5.0 * meterNoise1Sigma * rawMax) || raw.back() <= raw.front())
 		{
 			fit.error = "meter readings did not rise across LPW1 steps (stuck or unresponsive meter)";
 			return fit;
 		}
+		const double maxNoiseDip = 6.0 * meterNoise1Sigma * rawMax;
 		double runningPeak = raw.front();
 		for (size_t k = 1; k < raw.size(); ++k)
 		{
-			if (raw[k] < runningPeak - 0.1 * span)
+			if (raw[k] < runningPeak - maxNoiseDip)
 			{
-				fit.error = "meter sweep is non-monotonic (light dropped sharply as LPW1 increased)";
+				fit.error = "meter sweep is non-monotonic (light dropped beyond meter noise as LPW1 increased)";
 				return fit;
 			}
 			runningPeak = (std::max)(runningPeak, raw[k]);

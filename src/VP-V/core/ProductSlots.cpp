@@ -5,6 +5,7 @@
 #include <VP-V/core/VramGovernor.h>
 #include <VP-V/core/VramUsers.h>
 
+#include <cmath>
 #include <deque>
 
 namespace VpSkeleton {
@@ -613,9 +614,16 @@ double RenderMsOf(const ProductDecl& d, const Graph& g, const CardProfile& card,
 TierPlan PlanTiers(const Registry& reg, const Graph& g, const CardProfile& card, const TierInput& in)
 {
     TierPlan plan;
-    const double uploadBytesPerMs = card.uploadGBps > 0.0 ? card.uploadGBps * 1.0e6 : 0.0;
-    const double effReadbackGBps = card.readbackGBps > 0.0 ? card.readbackGBps
-                                 : (card.readbackGBps < 0.0 ? 0.0 : card.uploadGBps);
+    // HIGH #5: fail closed on NaN, +/-Inf, or negative bandwidths; only exact 0.0 readbackGBps inherits finite positive uploadGBps.
+    const bool validUpload = std::isfinite(card.uploadGBps) && card.uploadGBps > 0.0;
+    const double uploadBytesPerMs = validUpload ? card.uploadGBps * 1.0e6 : 0.0;
+    double effReadbackGBps = 0.0;
+    if (std::isfinite(card.readbackGBps)) {
+        if (card.readbackGBps > 0.0)
+            effReadbackGBps = card.readbackGBps;
+        else if (card.readbackGBps == 0.0 && validUpload)
+            effReadbackGBps = card.uploadGBps;
+    }
     const double readbackBytesPerMs = effReadbackGBps > 0.0 ? effReadbackGBps * 1.0e6 : 0.0;
 
     // One entry per node (graph order = topological).

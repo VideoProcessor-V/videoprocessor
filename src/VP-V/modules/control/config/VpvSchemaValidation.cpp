@@ -152,6 +152,14 @@ namespace Vpv
 							return false;
 						}
 					}
+					else if (k == "source_stats_walk")
+					{
+						if (norm != "original" && norm != "lane")
+						{
+							error = "[vpv.skeleton] invalid source_stats_walk '" + value.second + "'";
+							return false;
+						}
+					}
 					else
 					{
 						error = "[vpv.skeleton] unknown key '" + k + "'";

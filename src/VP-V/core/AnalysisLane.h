@@ -456,8 +456,9 @@ private:
 
 struct LaneState {
     // Keeps the Indicator this state's runner reads alive (declared first: destroyed last). Null when the
-    // lane was built on a raw pointer (tests).
+    // lane was built on a raw pointer (tests); `indicator` always holds the live pointer either way.
     std::shared_ptr<VpIndicator::Indicator> indHold;
+    VpIndicator::Indicator* indicator = nullptr;
     Graph graph;
     std::unique_ptr<LaneSourceRing> ring;
     std::unique_ptr<SlotTable> table;                 // (declared before the runner: destroyed after it)
@@ -494,19 +495,41 @@ struct LaneState {
 // that is not enough: the writer needs a release fence after the claim (and the reader's acquire fence stays), else a pass
 // could see new bytes under the old word. VP builds x64 only today; revisit before any ARM build.
 template <class Pass>
-inline PublishedRead ReadPublishedBytes(const SlotSet& set, const CpuBuffers& bufs, uint64_t seq, Pass&& pass)
+inline PublishedRead ReadPublishedBytes(const SlotSet& set, const CpuBuffers& bufs, uint64_t seq, Pass&& pass,
+                                        const VpIndicator::Indicator* indicator = nullptr,
+                                        VpIndicator::CounterMask readsMask = 0)
 {
     const PublishedSlotView v0 = set.PublishedViewOf(seq);
     const bool isLane = v0.present && UsesLaneHeader(v0.state);
     const bool isLive = v0.present && UsesLiveHeader(v0.state);
     if ((!isLane && !isLive) || v0.index < 0 || static_cast<uint16_t>(v0.index) >= (isLane ? set.Ring() : set.LivePool()))
         return PublishedRead::Absent;
+    VpIndicator::Stamp honoured;
+    VpIndicator::CounterMask hdrReads = 0;
+    bool haveHeader = false;
+    if (indicator != nullptr) {
+        const ReadInfo ri = set.Read(seq, true);
+        if (ri.header != nullptr) {
+            honoured = ri.header->honoured;
+            hdrReads = ri.header->reads;
+            haveHeader = true;
+        }
+    }
     pass(isLane ? bufs.Ring(size_t(v0.index)) : bufs.Live(size_t(v0.index)), bufs.Bytes());
     std::atomic_thread_fence(std::memory_order_acquire);
     const PublishedSlotView v1 = set.PublishedViewOf(seq);
     const bool same = v1.present && (isLane ? UsesLaneHeader(v1.state) : UsesLiveHeader(v1.state))
                       && v1.index == v0.index && v1.seq == seq && v1.gen == v0.gen && v1.cgen == v0.cgen;
-    return same ? PublishedRead::Copied : PublishedRead::Recycled;
+    if (!same)
+        return PublishedRead::Recycled;
+    // B6 M-1: verify the tear-free honoured stamp against Indicator::StampOf(seq) so unchanged-dims
+    // seeks (kFull / era change) never return stale pre-seek published bytes.
+    if (indicator != nullptr) {
+        const VpIndicator::CounterMask mask = readsMask != 0 ? readsMask : hdrReads;
+        if (!haveHeader || !VpIndicator::SameFor(honoured, indicator->StampOf(seq), mask))
+            return PublishedRead::Recycled;
+    }
+    return PublishedRead::Copied;
 }
 
 // The same through a lease (AnalysisLane::Lease / IExternalDemand::LeaseFor of product `id`: the lease holds the state, so
@@ -520,7 +543,9 @@ inline PublishedRead ReadPublishedBytes(const LaneLease& lease, ProductId id, ui
     const SlotSet* set = lease.table->Find(id);
     if (set == nullptr)
         return PublishedRead::Absent;
-    return ReadPublishedBytes(*set, *lease.bytes, seq, std::forward<Pass>(pass));
+    const Node* node = lease.table->NodeOf(id);
+    return ReadPublishedBytes(*set, *lease.bytes, seq, std::forward<Pass>(pass),
+                              lease.indicator, node != nullptr ? node->reads : VpIndicator::CounterMask(0));
 }
 
 // P1's engine half of frame `seq` (source `src`) from a lease of kP1HalfLuma: Engine8Half of the published half plane into
@@ -1801,7 +1826,7 @@ public:
             return l;
         l.hold = st;
         l.table = st->table.get();
-        l.indicator = st->indHold.get();
+        l.indicator = st->indHold ? st->indHold.get() : st->indicator;
         l.generation = st->generation;
         const int i = st->IndexOf(bytesProduct);
         if (i >= 0 && size_t(i) < st->bufs.size() && st->bufs[size_t(i)])
@@ -2246,6 +2271,7 @@ private:
         ApplyLaneGrants(st->plan, *st->table);
 
         st->indHold = indHandle_;
+        st->indicator = ind_;
         st->runner.reset(new LaneRunner(*st->table, ind_, nowUs_));
         LaneState* sp = st.get();
         st->runner->SetBuffers(
