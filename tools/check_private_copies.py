@@ -210,7 +210,7 @@ _ENUM_RE = re.compile(r"\b(k[A-Z]\w+)\b")
 # writer regex matches its comment-stripped code (the computed result is published); otherwise the X8 hit is emitted.
 OWNER_EDGES = {
     (14, "kP2VectorPair"): {"file": _M + "motion/estimation/MotionAheadProducer.cpp",
-                            "writer": r"\bslot->Publish\s*\([^;]*,\s*flow\s*\)\s*;"},
+                            "writer": r"\bslot->Publish\s*\([^;]*,\s*flow\s*(?:,[^;]*)?\)\s*;"},
 }
 
 
