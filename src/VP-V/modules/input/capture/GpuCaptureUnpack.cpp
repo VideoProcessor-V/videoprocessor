@@ -2,6 +2,7 @@
 #include <VP-V/modules/input/capture/GpuCaptureUnpack.h>
 #include <VP-V/modules/input/capture/CaptureUnpackGlsl.h>
 #include <VP-V/core/GpuAttributionPl.h>
+#include <DebugLog.h>
 
 #include <libplacebo/shaders/custom.h>
 
@@ -207,4 +208,30 @@ bool GpuCaptureUnpack::Unpack(VideoFrameEncoding encoding, const void* data, siz
 		return false;
 	}
 	return true;
+}
+
+bool GpuCaptureUnpack::FinishSession(bool unpacked, VideoFrameEncoding encoding, int width, int height, bool sessionFallback,
+	bool& logged, std::atomic<bool>& failed, const std::function<void(const char*, const std::string&)>& engageFallback) const
+{
+	if (unpacked)
+	{
+		if (!logged)
+		{
+			DebugLog::Log("Capture path gpu: %s unpacked on the GPU (%dx%d, no CPU conversion)",
+				encoding == VideoFrameEncoding::V210 ? "V210" : "UYVY/HDYC", width, height);
+			logged = true;
+		}
+		return true;
+	}
+	if (!sessionFallback)
+	{
+		DebugLog::Log("Capture path gpu: a de-judder frame's GPU unpack failed (%s); that frame skipped", error.c_str());
+		return false;
+	}
+	if (!failed.exchange(true))
+	{
+		DebugLog::Log("Capture path gpu: the GPU unpack failed (%s); the CPU formatters for the rest of the session", error.c_str());
+		engageFallback("capture GPU unpack", "CPU formatters for the session: " + error);
+	}
+	return false;
 }

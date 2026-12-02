@@ -1,6 +1,7 @@
 #include <pch.h>
 #include <VP-V/modules/input/capture/GpuRgbUnpack.h>
 #include <VP-V/core/GpuAttributionPl.h>
+#include <DebugLog.h>
 
 #include <libplacebo/shaders/custom.h>
 
@@ -298,4 +299,30 @@ bool GpuRgbUnpack::Unpack(VideoFrameEncoding encoding, bool bt2020, const void* 
 		return false;
 	}
 	return true;
+}
+
+bool GpuRgbUnpack::FinishSession(bool unpacked, VideoFrameEncoding encoding, int width, int height,
+	bool& logged, std::atomic<bool>& failed, const std::function<void(const char*, const std::string&)>& engageFallback) const
+{
+	if (unpacked)
+	{
+		if (!logged)
+		{
+			const char* const name = encoding == VideoFrameEncoding::R210 ? "r210"
+				: encoding == VideoFrameEncoding::R12B ? "R12B"
+				: encoding == VideoFrameEncoding::R12L ? "R12L"
+				: encoding == VideoFrameEncoding::R10b ? "R10b"
+				: encoding == VideoFrameEncoding::R10l ? "R10l"
+				: encoding == VideoFrameEncoding::ARGB_8BIT ? "ARGB" : "BGRA";
+			DebugLog::Log("Native RGB ingest: %s unpacked on the GPU to RGB 4:4:4 (%dx%d, no CPU conversion)", name, width, height);
+			logged = true;
+		}
+		return true;
+	}
+	if (!failed.exchange(true))
+	{
+		DebugLog::Log("Native RGB ingest: the GPU unpack failed (%s); the CPU conversion for the rest of the session", error.c_str());
+		engageFallback("native RGB GPU unpack", "CPU conversion to 10-bit 4:2:0 for the session: " + error);
+	}
+	return false;
 }

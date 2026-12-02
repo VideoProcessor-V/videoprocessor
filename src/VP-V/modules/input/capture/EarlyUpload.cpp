@@ -2,6 +2,7 @@
 #include <VP-V/modules/input/capture/EarlyUpload.h>
 #include <VP-V/modules/input/capture/EarlyUploadBudget.h>
 #include <VP-V/modules/input/capture/EarlyUploadHandoff.h>
+#include <DebugLog.h>
 
 #include <libplacebo/d3d11.h>
 #include <dxgi1_4.h>
@@ -587,4 +588,19 @@ std::shared_ptr<void> EarlyUploadHandoff::Take(Outcome* outcome, bool* firstTake
 	if (outcome)
 		*outcome = waited ? Outcome::WaitedThenNone : (state == State::Abandoned ? Outcome::AbandonedAgain : Outcome::NoSlot);
 	return nullptr;
+}
+
+void EarlyUpload::LogClosedAndClose(uint64_t used, uint64_t fallback, uint64_t late, uint64_t waited)
+{
+	if (IsOpen())
+	{
+		const Stats es = GetStats();
+		DebugLog::Log("Early upload: closed (%llu frames read early, %llu took the render upload (%llu before the early upload started), %llu waited for a running upload; %llu uploads, %llu with no free slot (held %llu, GPU release pending %llu), %llu failed)",
+			static_cast<unsigned long long>(used), static_cast<unsigned long long>(fallback),
+			static_cast<unsigned long long>(late), static_cast<unsigned long long>(waited),
+			static_cast<unsigned long long>(es.uploads), static_cast<unsigned long long>(es.noFreeSlot),
+			static_cast<unsigned long long>(es.noFreeHeld), static_cast<unsigned long long>(es.noFreeGpu),
+			static_cast<unsigned long long>(es.failures));
+	}
+	Close();
 }

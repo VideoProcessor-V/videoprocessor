@@ -6,6 +6,8 @@
 #include <VideoFrameEncoding.h>
 #include <video_frame_formatter/IVideoFrameFormatter.h>
 
+#include <atomic>
+#include <functional>
 #include <string>
 
 // Owner 2026-10-13 (docs/VP-gpu-capture-low-latency-plan.md): the capture
@@ -36,6 +38,8 @@ public:
 	// texels wide); then data is not read.
 	bool Unpack(VideoFrameEncoding encoding, const void* data, size_t rowBytes, int width, int height, pl_tex (&planes)[2],
 		pl_tex uploaded = nullptr);
+	bool FinishSession(bool unpacked, VideoFrameEncoding encoding, int width, int height, bool sessionFallback,
+		bool& logged, std::atomic<bool>& failed, const std::function<void(const char*, const std::string&)>& engageFallback) const;
 	const std::string& Error() const { return error; }
 	// Tests: host-readable planes, and a GPU timer on the unpack pass.
 	void SetHostReadableForTest(bool on) { hostReadable = on; }

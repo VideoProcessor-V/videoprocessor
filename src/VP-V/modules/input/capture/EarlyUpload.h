@@ -49,6 +49,7 @@ public:
 	bool Open(ID3D11Device* renderDevice, pl_gpu gpu, int slots, size_t capBytes = size_t(1) << 30);
 	// Render thread: everything released (call before the render device goes).
 	void Close();
+	void LogClosedAndClose(uint64_t used, uint64_t fallback, uint64_t late, uint64_t waited);
 	bool IsOpen() const { return ready.load(std::memory_order_acquire); }
 
 	// Conversion thread: the raw frame into a free slot (width = rowBytes / 4

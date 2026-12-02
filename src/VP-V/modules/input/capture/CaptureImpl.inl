@@ -11,7 +11,6 @@
 #include <VP-V/modules/input/capture/CapturePayload.h>
 #include <VP-V/modules/input/capture/CaptureRouteFacts.h>
 #include <VP-V/modules/input/capture/CaptureRoutes.h>
-#include <VP-V/modules/input/signal/ResyncCallSites.h>
 
 // Item f (P10-2): the live capture switches, from the applied settings. Was two copies of these stores in the
 // renderer (Initialize after UpdatePipelineSlots, and the live apply after it); now raised by UpdatePipelineSlots'
@@ -55,17 +54,7 @@ void LibplaceboVideoRenderer::Impl::CaptureReleaseGpu()
 				rgbGpuFailed.store(false, std::memory_order_release); rgbGpuLogged = false; ReleaseFallback("native RGB GPU unpack");
 				dvGpuFailed.store(false, std::memory_order_release); ReleaseFallback("Dolby Vision GPU unpack");   // a new device may unpack again
 				pl_tex_destroy(d3d11->gpu, &rgbIngestLuma);
-				if (earlyUpload->IsOpen())
-				{
-					const EarlyUpload::Stats es = earlyUpload->GetStats();
-					DebugLog::Log("Early upload: closed (%llu frames read early, %llu took the render upload (%llu before the early upload started), %llu waited for a running upload; %llu uploads, %llu with no free slot (held %llu, GPU release pending %llu), %llu failed)",
-						static_cast<unsigned long long>(earlyUsed), static_cast<unsigned long long>(earlyFallback),
-						static_cast<unsigned long long>(earlyLate), static_cast<unsigned long long>(earlyWaited),
-						static_cast<unsigned long long>(es.uploads), static_cast<unsigned long long>(es.noFreeSlot),
-						static_cast<unsigned long long>(es.noFreeHeld), static_cast<unsigned long long>(es.noFreeGpu),
-						static_cast<unsigned long long>(es.failures));
-				}
-				earlyUpload->Close();    // the second device and the shared textures
+				earlyUpload->LogClosedAndClose(earlyUsed, earlyFallback, earlyLate, earlyWaited);    // the second device and the shared textures
 }
 
 
@@ -205,7 +194,7 @@ bool LibplaceboVideoRenderer::Impl::CaptureConvert(RendererExtension::ConvertCon
 				raw->extension = std::move(capture);
 				converted = raw;
 			}
-			else if (vpDvCpu)   // OQ1(a): VP-V DV reader CPU unpack (Original took Bill's formatter above)
+			else   // OQ1(a): VP-V DV reader CPU unpack (Original took Bill's formatter above) or ConvertRoute::DvAnalyse
 			{
 				uint64_t frameGeneration = 0;
 				{
@@ -219,60 +208,51 @@ bool LibplaceboVideoRenderer::Impl::CaptureConvert(RendererExtension::ConvertCon
 						}
 					}
 				}
-				converted = host->AcquireConversionPayload();
-				bool hasFidelity = false;
-				const VpvDvTunnelSession::FormatOutcome out =
-					dvUnpack.Tunnel().FormatFrame(formatterMutex, state, frame, converted->pixels, &hasFidelity, frameGeneration);
-				converted->contract = out.contract;
-				converted->dolby = out.dolby;   // R2-FIX-DVFID L2: the DV-FID sidecar only while a switch is on (default: the base's slot)
-				if (hasFidelity)
+				if (vpDvCpu)
 				{
-					auto cap = std::make_shared<Vpv::Capture::PayloadExtension>();
-					cap->hasDvFidelity = true;
-					cap->dvFidelity = out.dolbyFidelity;
-					converted->extension = std::move(cap);
-				}
-			}
-			else   // ConvertRoute::DvAnalyse
-			{
-				uint64_t frameGeneration = 0;
-				{
-					std::lock_guard<std::mutex> queueGuard(host->m_queueMutex);
-					for (const QueuedFrame& item : host->m_frameQueue)
-					{
-						if (item.conversionInProgress)
-						{
-							frameGeneration = item.generation;
-							break;
-						}
-					}
-				}
-				bool hasFidelity = false;
-				const VpvDvTunnelSession::AnalyzeOutcome out =
-					dvUnpack.Tunnel().AnalyzeFrame(formatterMutex, state, frame, &hasFidelity, frameGeneration);
-				if (out.result == VpvDolbyVisionTunnelFormatter::FrameResult::PICTURE)
-				{
-					std::shared_ptr<Vpv::Capture::PayloadExtension> capture;
-					auto raw = makeRaw(capture);
-					capture->dvTunnelRaw = true;
-					capture->dvTunnelHighAligned = out.highAligned;
-					capture->hasDvFidelity = hasFidelity;
+					converted = host->AcquireConversionPayload();
+					bool hasFidelity = false;
+					const VpvDvTunnelSession::FormatOutcome out =
+						dvUnpack.Tunnel().FormatFrame(formatterMutex, state, frame, converted->pixels, &hasFidelity, frameGeneration);
+					converted->contract = out.contract;
+					converted->dolby = out.dolby;   // R2-FIX-DVFID L2: the DV-FID sidecar only while a switch is on (default: the base's slot)
 					if (hasFidelity)
-						capture->dvFidelity = out.dolbyFidelity;   // R2-FIX-DVFID L2
-					capture->rawFullRange = out.contract.sampleRange == VideoFrameSampleRange::FULL;
-					capture->rawBt2020 = true;
-					raw->extension = std::move(capture);
-					converted = raw;
+					{
+						auto cap = std::make_shared<Vpv::Capture::PayloadExtension>();
+						cap->hasDvFidelity = true;
+						cap->dvFidelity = out.dolbyFidelity;
+						converted->extension = std::move(cap);
+					}
 				}
 				else
 				{
-					// No lock / no valid DM: the CPU path's zero planes (the render
-					// presents black or the SDR RGB passthrough; never these bytes).
-					converted = host->AcquireConversionPayload();
-					converted->pixels.assign(static_cast<size_t>(out.byteCount), 0);
+					bool hasFidelity = false;
+					const VpvDvTunnelSession::AnalyzeOutcome out =
+						dvUnpack.Tunnel().AnalyzeFrame(formatterMutex, state, frame, &hasFidelity, frameGeneration);
+					if (out.result == VpvDolbyVisionTunnelFormatter::FrameResult::PICTURE)
+					{
+						std::shared_ptr<Vpv::Capture::PayloadExtension> capture;
+						auto raw = makeRaw(capture);
+						capture->dvTunnelRaw = true;
+						capture->dvTunnelHighAligned = out.highAligned;
+						capture->hasDvFidelity = hasFidelity;
+						if (hasFidelity)
+							capture->dvFidelity = out.dolbyFidelity;   // R2-FIX-DVFID L2
+						capture->rawFullRange = out.contract.sampleRange == VideoFrameSampleRange::FULL;
+						capture->rawBt2020 = true;
+						raw->extension = std::move(capture);
+						converted = raw;
+					}
+					else
+					{
+						// No lock / no valid DM: the CPU path's zero planes (the render
+						// presents black or the SDR RGB passthrough; never these bytes).
+						converted = host->AcquireConversionPayload();
+						converted->pixels.assign(static_cast<size_t>(out.byteCount), 0);
+					}
+					converted->contract = out.contract;
+					converted->dolby = out.dolby;
 				}
-				converted->contract = out.contract;
-				converted->dolby = out.dolby;
 			}
 	}
 	catch (const std::exception& e)
@@ -453,26 +433,8 @@ bool LibplaceboVideoRenderer::Impl::UnpackRgbPayload(const QueuedFrame::Converte
 	VpvImpl::BookUploadTimers(*this, early, take, uploadCpuStart);
 	if (!unpacked && early)
 		unpacked = rgbUnpack->Unpack(raw->rawEncoding, bt2020, raw->rawFrame->GetData(), raw->rawRowBytes, width, height, rgb, luma);
-	if (unpacked)
-	{
-		if (!rgbGpuLogged)
-		{
-			const VideoFrameEncoding e = raw->rawEncoding;
-			DebugLog::Log("Native RGB ingest: %s unpacked on the GPU to RGB 4:4:4 (%dx%d, no CPU conversion)",
-				e == VideoFrameEncoding::R210 ? "r210" : e == VideoFrameEncoding::R12B ? "R12B" :
-				e == VideoFrameEncoding::R12L ? "R12L" : e == VideoFrameEncoding::R10b ? "R10b" :
-				e == VideoFrameEncoding::R10l ? "R10l" : e == VideoFrameEncoding::ARGB_8BIT ? "ARGB" : "BGRA", width, height);
-			rgbGpuLogged = true;
-		}
-		return true;
-	}
-	if (!rgbGpuFailed.exchange(true))
-	{
-		DebugLog::Log("Native RGB ingest: the GPU unpack failed (%s); the CPU conversion for the rest of the session",
-			rgbUnpack->Error().c_str());
-		EngageFallback("native RGB GPU unpack", "CPU conversion to 10-bit 4:2:0 for the session: " + rgbUnpack->Error());
-	}
-	return false;
+	return rgbUnpack->FinishSession(unpacked, raw->rawEncoding, width, height, rgbGpuLogged, rgbGpuFailed,
+		[this](const char* id, const std::string& reason) { EngageFallback(id, reason); });
 }
 
 bool LibplaceboVideoRenderer::Impl::UnpackDolbyVisionOnCpu(const QueuedFrame::ConvertedPayload& payload, int width, int height, std::vector<BYTE>& pixels)
@@ -536,32 +498,7 @@ bool LibplaceboVideoRenderer::Impl::UnpackRawPayload(const QueuedFrame::Converte
 	VpvImpl::BookUploadTimers(*this, early, take, uploadCpuStart);
 	if (!unpacked && early)   // the early texture refused: the frame itself
 		unpacked = captureUnpack->Unpack(raw->rawEncoding, raw->rawFrame->GetData(), raw->rawRowBytes, width, height, planes);
-	if (unpacked)
-	{
-		if (!captureGpuLogged)
-		{
-			DebugLog::Log("Capture path gpu: %s unpacked on the GPU (%dx%d, no CPU conversion)",
-				raw->rawEncoding == VideoFrameEncoding::V210 ? "V210" : "UYVY/HDYC", width, height);
-			captureGpuLogged = true;
-		}
-		return true;
-	}
-	// The de-judder's next / ahead frame: that frame only (the de-judder
-	// holds once); the picture's own frames decide the session.
-	if (!sessionFallback)
-	{
-		DebugLog::Log("Capture path gpu: a de-judder frame's GPU unpack failed (%s); that frame skipped",
-			captureUnpack->Error().c_str());
-		return false;
-	}
-	if (!captureGpuFailed.exchange(true))
-	{
-		DebugLog::Log("Capture path gpu: the GPU unpack failed (%s); the CPU formatters for the rest of the session",
-			captureUnpack->Error().c_str());
-		// F-3 (m2-dv findings): the CPU formatters keep P210 4:2:2 for V210 / UYVY / HDYC unless the
-		// P010 conversion is forced, so the entry no longer claims 4:2:0.
-		EngageFallback("capture GPU unpack", "CPU formatters for the session: " + captureUnpack->Error());
-	}
-	return false;
+	return captureUnpack->FinishSession(unpacked, raw->rawEncoding, width, height, sessionFallback, captureGpuLogged, captureGpuFailed,
+		[this](const char* id, const std::string& reason) { EngageFallback(id, reason); });
 }
 
