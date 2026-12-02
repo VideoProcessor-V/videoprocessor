@@ -168,15 +168,33 @@ namespace Calibration
 	FluxFit FitFluxTable(const std::vector<FluxStep>& steps, const FluxFitOptions& options)
 	{
 		FluxFit fit;
+		if (!std::isfinite(options.settledFraction))
+		{
+			fit.error = "meter sweep settled fraction is non-finite";
+			return fit;
+		}
 		std::map<int, std::vector<double>> up, down;
 		for (const FluxStep& s : steps)
 		{
 			if (s.samples.empty()) continue;
+			for (const TimedSample& x : s.samples)
+			{
+				if (!std::isfinite(x.seconds) || !std::isfinite(x.value) || x.value < 0.0)
+				{
+					fit.error = "meter sweep contained non-finite timestamp/value or negative sample";
+					return fit;
+				}
+			}
 			const double t0 = s.samples.front().seconds, t1 = s.samples.back().seconds;
 			const double from = t1 - (t1 - t0) * (std::min)((std::max)(options.settledFraction, 0.05), 1.0);
 			std::vector<double> settled;
 			for (const TimedSample& x : s.samples)
 				if (x.seconds >= from) settled.push_back(x.value);
+			if (settled.empty())
+			{
+				fit.error = "meter sweep step had no settled samples";
+				return fit;
+			}
 			(s.direction == StepDirection::Up ? up : down)[s.lpw].push_back(Median(settled));
 		}
 		std::map<int, FluxPoint> points;

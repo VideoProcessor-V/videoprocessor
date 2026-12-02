@@ -219,6 +219,24 @@ namespace VpMotion
 			// render-time fallback keeps the matcher's preset (medium).
 			const NvOpticalFlow::Preset preset = NvOpticalFlow::Preset::Slow;
 			producer->SetSlot(p2Slot);   // SK-MV: the producer publishes P2 into the engine's slot (it owns no store)
+			// B6 M-2 / HIGH-3: capture the compute-start Indicator stamp BEFORE pair estimation begins.
+			{
+				const void* stampHost = host_;
+				producer->SetComputeStampSource([this, stampHost](uint64_t toSeq, VpIndicator::Stamp& out) {
+					if (motionValidity.StampAt(toSeq, out))
+						return true;
+					if (stampHost) {
+						if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand()) {
+							const VpSkeleton::LaneLease lease = demand->LeaseFor(stampHost, VpSkeleton::kP2VectorPair);
+							if (lease.indicator) {
+								out = lease.indicator->StampOf(toSeq);
+								return true;
+							}
+						}
+					}
+					return false;
+				});
+			}
 			// L-B4 (a) + D3 / FIX3-D6: the producer reads its engine luma from the skeleton's P1 (Acquire CPU form from its thread),
 			// never recomputes it. When analysis_lane is OFF, NoteP1CpuDemand + OfferP1CpuSource serve P1 through the no-lane
 			// CPU owner fill on the producer's own thread (zero render-thread wait; skipped when LaneBound()).
@@ -914,6 +932,8 @@ namespace VpMotion
 
 	VectorEngine::~VectorEngine()
 	{
+		if (auto prod = LoopProducer())
+			prod->SetComputeStampSource(nullptr);
 		p2Slot->SetObserver(VpMotion::P2Slot::Observer());   // Y1b: no producer call may reach this engine after here
 		ReleaseAheadRingVram();   // Z3 (N#5): withdraw any declared ahead field ring VRAM on teardown
 		ClearP1AheadDemand();

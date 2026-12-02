@@ -134,6 +134,11 @@ PublishResult SlotSet::Publish(LaneTicket& t, uint64_t producerSignal, uint64_t 
     s.laneHdr.seq = t.seq;
     s.laneHdr.prov = t.prov;
     s.laneHdr.cgen = cgen;
+    s.laneStampPub.era.store(s.laneHdr.honoured.era, std::memory_order_relaxed);
+    s.laneStampPub.ancient.store(s.laneHdr.honoured.ancient ? uint8_t(1) : uint8_t(0), std::memory_order_relaxed);
+    s.laneStampPub.reads.store(s.laneHdr.reads, std::memory_order_relaxed);
+    for (size_t i = 0; i < size_t(VpIndicator::kCounterCount); ++i)
+        s.laneStampPub.v[i].store(s.laneHdr.honoured.v[i], std::memory_order_relaxed);
     s.laneCgen.store(cgen, std::memory_order_release);
     s.producerValue.store(producerSignal, std::memory_order_relaxed);
     SlotWord expect = w;
@@ -268,6 +273,11 @@ bool SlotSet::CommitLive(uint64_t seq, const Header& hdr)
         s.liveHdr.prov = next.prov;
         const uint32_t cgen = NewCgen(s);
         s.liveHdr.cgen = cgen;
+        s.liveStampPub.era.store(s.liveHdr.honoured.era, std::memory_order_relaxed);
+        s.liveStampPub.ancient.store(s.liveHdr.honoured.ancient ? uint8_t(1) : uint8_t(0), std::memory_order_relaxed);
+        s.liveStampPub.reads.store(s.liveHdr.reads, std::memory_order_relaxed);
+        for (size_t i = 0; i < size_t(VpIndicator::kCounterCount); ++i)
+            s.liveStampPub.v[i].store(s.liveHdr.honoured.v[i], std::memory_order_relaxed);
         s.liveCgen.store(cgen, std::memory_order_release);
         s.liveIndexPub.store(s.liveIndex, std::memory_order_release);
         if (!s.word.compare_exchange_strong(raw, Pack(next), std::memory_order_acq_rel,
@@ -444,6 +454,38 @@ bool SlotSet::ReleaseSlotIfThrough(Slot& s, uint64_t limit, uint64_t releaseValu
     }
 }
 
+bool SlotSet::HonouredOf(uint64_t seq, VpIndicator::Stamp* out) const
+{
+    const Slot& s = slots_[SlotOf(seq)];
+    const SlotWord w = Unpack(s.word.load(std::memory_order_acquire));
+    if (w.seq != Biased(seq) || !HasContent(w.state))
+        return false;
+    if (out)
+        *out = UsesLaneHeader(w.state) ? s.laneHdr.honoured : s.liveHdr.honoured;
+    return true;
+}
+
+ReadInfo SlotSet::Read(uint64_t seq, bool allowPublished) const
+{
+    ReadInfo r;
+    const uint16_t idx = SlotOf(seq);
+    const Slot& s = slots_[idx];
+    const SlotWord w = Unpack(s.word.load(std::memory_order_acquire));
+    if (w.seq != Biased(seq))
+        return r;
+    if (w.state == SlotState::Sealed || (allowPublished && w.state == SlotState::Published)) {
+        r.kind = ReadInfo::Ring;
+        r.index = idx;
+        r.waitValue = s.producerValue.load(std::memory_order_relaxed);
+        r.header = &s.laneHdr;
+    } else if (UsesLiveHeader(w.state)) {
+        r.kind = ReadInfo::Live;
+        r.index = s.liveIndex;
+        r.header = &s.liveHdr;
+    }
+    return r;
+}
+
 PublishedSlotView SlotSet::PublishedViewOf(uint64_t seq) const
 {
     PublishedSlotView v;
@@ -458,13 +500,22 @@ PublishedSlotView SlotSet::PublishedViewOf(uint64_t seq) const
     v.seq = seq;
     v.gen = w.gen;
     v.state = w.state;
+    const AtomicStamp* pubStamp = nullptr;
     if (UsesLaneHeader(w.state)) {
         v.index = int(idx);
         v.cgen = s.laneCgen.load(std::memory_order_acquire);
+        pubStamp = &s.laneStampPub;
     } else {
         v.index = int(s.liveIndexPub.load(std::memory_order_acquire));
         v.cgen = s.liveCgen.load(std::memory_order_acquire);
+        pubStamp = &s.liveStampPub;
     }
+    v.honoured.era = pubStamp->era.load(std::memory_order_relaxed);
+    v.honoured.ancient = pubStamp->ancient.load(std::memory_order_relaxed) != 0;
+    v.reads = pubStamp->reads.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < size_t(VpIndicator::kCounterCount); ++i)
+        v.honoured.v[i] = pubStamp->v[i].load(std::memory_order_relaxed);
+    v.hasStamp = true;
     return v;
 }
 

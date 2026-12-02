@@ -9,6 +9,7 @@
 //   analysis_lane_chunk_us       0..4000000             (default 0 = derived from the frame period)
 //   analysis_lane_deterministic  auto | on | off        (default auto)
 //   analysis_lane_test_wait_ms   0..4000000             (default 0 = none)
+//   source_stats_walk            original | lane        (default original)
 //   camera_link                  off | report           (default off)
 //   skeleton_gpu_gap             off | after_render     (default off)   70b G5: lane GPU work (P10/P11/P12) in the
 //                                                       AfterRender gap, ahead of the present (visible); off = the GPU
@@ -19,10 +20,10 @@
 //                                                       early-upload slot on the GPU (auto) or always the CPU tap (cpu; the
 //                                                       Original pathway forces cpu); every per-frame fallback is a visible cause
 //
-// The analysis_lane* keys are VpSkeleton::LaneSettings::Parse (one parser); skeleton_gpu_gap and grain_split_storage
-// are parsed here in the same style (kLaneKeys handling: an invalid value is listed in laneProblems). An invalid value keeps the default and
-// is listed in `laneProblems` / `cameraProblems` (shown in the owning module Fallbacks status, never log-only). The renderer's
-// config validator accepts any [vpv.*] section without key checks, so no schema entry exists.
+// The analysis_lane* and source_stats_walk keys use VpSkeleton::LaneSettings::Parse (one parser); skeleton_gpu_gap,
+// grain_split_storage, lane_tap_source and camera_link are parsed here in the same style (an invalid value keeps the
+// default and is listed in `laneProblems` / `cameraProblems`, shown in the owning module Fallbacks status, never
+// log-only). All [vpv.skeleton] keys are schema-validated in VpvSchemaValidation.cpp (`ValidateExtraSections`).
 // Original pathway ([vpv] pipeline_original_pathway = on, or SettingsApplied with code != 0): every key
 // behaves as off. Header-only, C++14.
 

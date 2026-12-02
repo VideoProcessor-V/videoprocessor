@@ -232,6 +232,9 @@ struct PublishedSlotView {
     uint32_t cgen = 0;
     SlotState state = SlotState::Empty;
     int index = -1;
+    VpIndicator::Stamp honoured;
+    VpIndicator::CounterMask reads = 0;
+    bool hasStamp = false;
 };
 
 struct SlotCounters {
@@ -643,16 +646,7 @@ public:
     }
 
     // Render: the stamp the content of frame `seq` was computed under (lane or live header); false without content.
-    bool HonouredOf(uint64_t seq, VpIndicator::Stamp* out) const
-    {
-        const Slot& s = slots_[SlotOf(seq)];
-        const SlotWord w = Unpack(s.word.load(std::memory_order_acquire));
-        if (w.seq != Biased(seq) || !HasContent(w.state))
-            return false;
-        if (out)
-            *out = UsesLaneHeader(w.state) ? s.laneHdr.honoured : s.liveHdr.honoured;
-        return true;
-    }
+    bool HonouredOf(uint64_t seq, VpIndicator::Stamp* out) const;
 
     // Any thread: worker-safe atomic snapshot of a slot holding content for `seq` (reads only atomic fields).
     using PublishedSlotView = VpSkeleton::PublishedSlotView;
@@ -660,28 +654,16 @@ public:
 
     // Render: where to read frame `seq` (None when there is no valid content).
     // allowPublished: a LEAD input is read before its own seal, from the lane's published (not yet sealed) result.
-    ReadInfo Read(uint64_t seq, bool allowPublished = false) const
-    {
-        ReadInfo r;
-        const uint16_t idx = SlotOf(seq);
-        const Slot& s = slots_[idx];
-        const SlotWord w = Unpack(s.word.load(std::memory_order_acquire));
-        if (w.seq != Biased(seq))
-            return r;
-        if (w.state == SlotState::Sealed || (allowPublished && w.state == SlotState::Published)) {
-            r.kind = ReadInfo::Ring;
-            r.index = idx;
-            r.waitValue = s.producerValue.load(std::memory_order_relaxed);
-            r.header = &s.laneHdr;
-        } else if (UsesLiveHeader(w.state)) {
-            r.kind = ReadInfo::Live;
-            r.index = s.liveIndex;
-            r.header = &s.liveHdr;
-        }
-        return r;
-    }
+    ReadInfo Read(uint64_t seq, bool allowPublished = false) const;
 
 private:
+    struct AtomicStamp {
+        std::atomic<uint32_t> era{ 0 };
+        std::atomic<uint8_t> ancient{ 0 };
+        std::atomic<uint32_t> reads{ 0 };
+        std::array<std::atomic<uint32_t>, VpIndicator::kCounterCount> v;
+        AtomicStamp() { for (auto& x : v) x.store(0, std::memory_order_relaxed); }
+    };
     struct Slot {
         std::atomic<uint64_t> word{ 0 };
         std::atomic<uint32_t> cgenCounter{ 0 };
@@ -695,6 +677,8 @@ private:
         int16_t liveIndex = -1;  // render-only
         uint64_t discardedSeq = 0;   // render-only (FIX3-D2): Biased(seq) of last Discard(seq) on this slot (0 = none)
         std::atomic<int16_t> liveIndexPub{ -1 };   // liveIndex for lane readers (set before the Live CAS)
+        AtomicStamp laneStampPub;   // MED-4: atomic honoured stamp + reads published before lane Publish CAS
+        AtomicStamp liveStampPub;   // MED-4: atomic honoured stamp + reads published before render Live CAS
     };
 
     bool ReleaseSlotIfThrough(Slot& s, uint64_t limit, uint64_t releaseValue);

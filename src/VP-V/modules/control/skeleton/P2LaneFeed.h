@@ -75,12 +75,17 @@ namespace Vpv
 			Outcome Offer(const VpMotion::P2Published& p)
 			{
 				offered_.fetch_add(1, std::memory_order_relaxed);
-				// B6 M-2: capture the indicator stamp at offer/compute time (never drain/publish time) so a parked
-				// pair that crosses a kFull/kContinuity discontinuity before Drain() is rejected as Stale instead of
-				// inheriting the post-discontinuity stamp.
+				// B6 M-2 / HIGH-3: prefer the compute-start Indicator stamp captured BEFORE pair estimation in
+				// MotionAheadProducer (p.hasComputeStamp); otherwise fall back to Offer()-time stamp capture so a
+				// parked pair that crosses a discontinuity before Drain() is still rejected as Stale.
 				PendingEntry entry;
 				entry.pub = p;
-				if (lease_)
+				if (p.hasComputeStamp)
+				{
+					entry.offerStamp = p.computeStamp;
+					entry.hasOfferStamp = true;
+				}
+				else if (lease_)
 				{
 					const VpSkeleton::LaneLease snapLease = lease_();
 					if (snapLease.indicator)
@@ -222,7 +227,8 @@ namespace Vpv
 						parked_.fetch_add(1, std::memory_order_relaxed);   // an input (P1) is not published yet: nothing was claimed
 					return Outcome::Parked;
 				}
-				// B6 M-2: reject stale pre-discontinuity pairs if the indicator moved between Offer() and Drain()/Attempt().
+				// B6 M-2 / HIGH-3: reject stale pre-discontinuity pairs if the indicator moved between compute-start/Offer()
+				// and Attempt()/Drain(), and re-check generation_() AFTER reading the stamp to close the TOCTOU window.
 				if (entry.hasOfferStamp && lease.indicator)
 				{
 					const VpIndicator::Stamp nowStamp = lease.indicator->StampOf(p.to);
@@ -232,6 +238,12 @@ namespace Vpv
 						stale_.fetch_add(1, std::memory_order_relaxed);
 						return Outcome::Stale;
 					}
+				}
+				if (generation_ && generation_() != p.generation)
+				{
+					pins.Unpin();
+					generationDropped_.fetch_add(1, std::memory_order_relaxed);
+					return Outcome::GenerationMoved;
 				}
 				VpSkeleton::LaneTicket ticket;
 				const VpSkeleton::ClaimResult cr = set->Claim(p.to, VpAncestry::Provenance::AheadOfa, ~uint64_t(0), &ticket);
@@ -273,11 +285,18 @@ namespace Vpv
 				hdr.ancestorCount = scratch.ancestorCount;
 				hdr.chainReduced = scratch.chainReduced;
 				hdr.reads = scratch.reads;
-				// B6 M-2: honour the offer/compute-time stamp captured when the pair was announced so a concurrent
+				// B6 M-2 / HIGH-3: honour the compute-start/offer-time stamp captured before estimation so a concurrent
 				// discontinuity cannot be masked by re-stamping at drain/publish time.
 				hdr.honoured = entry.hasOfferStamp
 					? entry.offerStamp
 					: (lease.indicator ? lease.indicator->StampOf(p.to) : VpIndicator::Stamp());
+				if (generation_ && generation_() != p.generation)
+				{
+					pins.Unpin();
+					set->Abandon(ticket);
+					generationDropped_.fetch_add(1, std::memory_order_relaxed);
+					return Outcome::GenerationMoved;
+				}
 				const VpSkeleton::PublishResult pr = set->Publish(ticket);
 				pins.Unpin();
 				if (pr == VpSkeleton::PublishResult::Published)

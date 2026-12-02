@@ -22,6 +22,7 @@
 // Header only; C++14 (included by VideoProcessor-Lib code). Thread-safe (the store's own mutex): one publisher, any readers.
 #pragma once
 
+#include <VP-V/core/Indicator.h>
 #include <VP-V/modules/motion/estimation/VectorStore.h>
 
 #include <cstddef>
@@ -47,6 +48,8 @@ namespace VpMotion
 		uint64_t generation = 0;       // the continuity generation the pair was computed (and accepted) under
 		uint64_t epoch = 0;            // the motion-validity epoch at publish (0 = unknown / not set by the slot)
 		bool globalUsable = false;     // whole-frame motion of the pair usable (a FACT, never a publish gate)
+		bool hasComputeStamp = false;  // B6 M-2 / HIGH-3: compute-start Indicator stamp captured before pair estimation
+		VpIndicator::Stamp computeStamp{};
 	};
 
 	// The P2 slot: the pairs the producer computed, per (from, to), under the continuity generation (a new generation clears it; a pair
@@ -69,7 +72,7 @@ namespace VpMotion
 		void SetGeneration(uint64_t value) { store_.SetGeneration(value); }
 		// False when the generation moved on while the pair was computed (a discontinuity): nothing is stored.
 		// On success the observer (if any) runs AFTER store_.Put, OUTSIDE the store's mutex, under observerMutex_.
-		bool Publish(uint64_t from, uint64_t to, uint64_t computedGeneration, MotionAhead::FlowPtr flow) { MotionAhead::FlowPtr k = flow; if (!store_.Put(from, to, computedGeneration, std::move(flow))) return false; std::lock_guard<std::mutex> c(observerMutex_); if (observer_) { P2Published i; i.from = from; i.to = to; i.generation = computedGeneration; observer_(i, k); } return true; }
+		bool Publish(uint64_t from, uint64_t to, uint64_t computedGeneration, MotionAhead::FlowPtr flow, bool hasComputeStamp = false, const VpIndicator::Stamp& computeStamp = VpIndicator::Stamp()) { MotionAhead::FlowPtr k = flow; if (!store_.Put(from, to, computedGeneration, std::move(flow))) return false; std::lock_guard<std::mutex> c(observerMutex_); if (observer_) { P2Published i; i.from = from; i.to = to; i.generation = computedGeneration; i.hasComputeStamp = hasComputeStamp; i.computeStamp = computeStamp; observer_(i, k); } return true; }
 		// ONE observer; an empty function clears it and never returns while a call is in flight.
 		void SetObserver(Observer observer) { std::lock_guard<std::mutex> c(observerMutex_); observer_ = std::move(observer); }
 		// Every pair goes (a producer was started: the slot of an older producer must not be read as its pairs).

@@ -146,6 +146,8 @@ namespace MotionAhead
 		// slot of its own at construction (a standalone producer in a test); the engine always injects its own.
 		void SetSlot(std::shared_ptr<VpMotion::P2Slot> target) { if (target) slot = std::move(target); }
 		std::shared_ptr<VpMotion::P2Slot> Slot() const { return slot; }
+		using ComputeStampFn = std::function<bool(uint64_t toSeq, VpIndicator::Stamp& out)>;
+		void SetComputeStampSource(ComputeStampFn fn);
 		void Stop();
 		bool Running() const { return running.load(std::memory_order_acquire); }
 		// The engine opened and ran at least one pair (the depth decision's "engine").
@@ -381,6 +383,8 @@ namespace MotionAhead
 			bool forceOffChain = false;
 			bool generalRates = true;
 			bool hinted = false;
+			bool hasComputeStamp = false;
+			VpIndicator::Stamp computeStamp{};
 			std::shared_ptr<const std::vector<uint8_t>> lumaFrom, lumaTo; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
 			std::chrono::steady_clock::time_point submitTime{};
 			std::chrono::steady_clock::time_point workStartTime{};
@@ -399,6 +403,8 @@ namespace MotionAhead
 			bool forceOffChain = false;
 			bool generalRates = true;
 			bool hinted = false;
+			bool hasComputeStamp = false;
+			VpIndicator::Stamp computeStamp{};
 			std::chrono::steady_clock::time_point submitTime{};
 			std::chrono::steady_clock::time_point workStartTime{};
 			StageSample stage;
@@ -490,8 +496,10 @@ namespace MotionAhead
 		std::atomic<bool> r6WorkerStarted{ false };  // fast atomic gate: avoids locking r6ExtrasWorker when default OFF
 		std::atomic<uint64_t> r6AsyncPublished{ 0 }; // monotonic count incremented on async worker thread before P2 publish
 		std::atomic<int> targetW{ 0 }, targetH{ 0 };
-		std::mutex p1Mutex;                                 // guards p1Source (set from the render thread, read by the worker)
+		std::mutex p1Mutex;                                 // guards p1Source and computeStampFn (set from the render thread, read by the worker)
 		std::shared_ptr<VpSkeleton::IP1Source> p1Source;
+		ComputeStampFn computeStampFn;
+		bool CaptureComputeStamp(uint64_t toSeq, VpIndicator::Stamp& out) const;
 		std::vector<uint8_t> quarterBuffer;
 		std::string error;
 		Stats stats;

@@ -504,17 +504,6 @@ inline PublishedRead ReadPublishedBytes(const SlotSet& set, const CpuBuffers& bu
     const bool isLive = v0.present && UsesLiveHeader(v0.state);
     if ((!isLane && !isLive) || v0.index < 0 || static_cast<uint16_t>(v0.index) >= (isLane ? set.Ring() : set.LivePool()))
         return PublishedRead::Absent;
-    VpIndicator::Stamp honoured;
-    VpIndicator::CounterMask hdrReads = 0;
-    bool haveHeader = false;
-    if (indicator != nullptr) {
-        const ReadInfo ri = set.Read(seq, true);
-        if (ri.header != nullptr) {
-            honoured = ri.header->honoured;
-            hdrReads = ri.header->reads;
-            haveHeader = true;
-        }
-    }
     pass(isLane ? bufs.Ring(size_t(v0.index)) : bufs.Live(size_t(v0.index)), bufs.Bytes());
     std::atomic_thread_fence(std::memory_order_acquire);
     const PublishedSlotView v1 = set.PublishedViewOf(seq);
@@ -522,11 +511,11 @@ inline PublishedRead ReadPublishedBytes(const SlotSet& set, const CpuBuffers& bu
                       && v1.index == v0.index && v1.seq == seq && v1.gen == v0.gen && v1.cgen == v0.cgen;
     if (!same)
         return PublishedRead::Recycled;
-    // B6 M-1: verify the tear-free honoured stamp against Indicator::StampOf(seq) so unchanged-dims
-    // seeks (kFull / era change) never return stale pre-seek published bytes.
+    // B6 M-1 / MED-4: verify the atomically snapshotted honoured stamp (read inside PublishedViewOf with zero
+    // non-atomic header access) against Indicator::StampOf(seq) so unchanged-dims seeks never return stale bytes.
     if (indicator != nullptr) {
-        const VpIndicator::CounterMask mask = readsMask != 0 ? readsMask : hdrReads;
-        if (!haveHeader || !VpIndicator::SameFor(honoured, indicator->StampOf(seq), mask))
+        const VpIndicator::CounterMask mask = readsMask != 0 ? readsMask : v0.reads;
+        if (!v0.hasStamp || !VpIndicator::SameFor(v0.honoured, indicator->StampOf(seq), mask))
             return PublishedRead::Recycled;
     }
     return PublishedRead::Copied;
