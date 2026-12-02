@@ -159,7 +159,6 @@ namespace VideoProcessorTest
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(Stage12PassCostsAt4K)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Stage12PassCostsAt4K)
 		{

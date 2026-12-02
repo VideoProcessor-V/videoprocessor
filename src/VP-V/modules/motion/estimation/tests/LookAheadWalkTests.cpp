@@ -1082,5 +1082,141 @@ namespace LookAheadWalkTest
 				L"Bug 4A: AnalysisLane::LiveFillOf CarriedCpuCache must serve frame 1 (0xA1) off-thread after slot Release & Live[0] reuse");
 			VpSkeleton::UnbindLaneFromMemo(liveLane, liveMemo);
 		}
+
+		// Bug 4A (!LaneGranted() visible fallback + fail-closed negative control):
+		//  1. When P1 has !LaneGranted() and a wired SkeletonMemo owner fill succeeds, EvaluateP1Gate returns
+		//     SubmitDecodedInPlace and MotionAhead::RunQueueWalk submits the frame while visibly raising
+		//     "motion ahead: P1 decoded in place" in FallbackStatus (never silently clearing the fallback).
+		//  2. Negative control: when the wired owner fill declines/fails on !LaneGranted(), EvaluateP1Gate
+		//     returns SkipBypass (fail-closed), RunQueueWalk skips Submit (0 private U3 decode), advances
+		//     motionAheadLastBypassedSeq, and keeps "motion ahead P1" fallback engaged.
+		TEST_METHOD(Bug4ANonLanedP1InPlaceDecodeRaisesVisibleFallbackAndFailureSkips)
+		{
+			struct LeaseMemoDemand final : public Vpv::Hub::ISkeletonModule, public Vpv::Skeleton::IExternalDemand
+			{
+				const void* host = nullptr;
+				VpSkeleton::LaneLease lease;
+				std::shared_ptr<VpSkeleton::SkeletonMemo> memo;
+				const char* Name() const override { return "test.bug4a_non_laned_p1_in_place"; }
+				void* Query(const char* id) override
+				{
+					return (id && std::string(id) == Vpv::Skeleton::kExternalDemandQueryId)
+						? static_cast<Vpv::Skeleton::IExternalDemand*>(this) : nullptr;
+				}
+				void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&, const std::vector<VpSkeleton::ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				VpSkeleton::LaneLease LeaseFor(const void* h, VpSkeleton::ProductId id) override
+				{
+					return (h == host && id == VpSkeleton::kP1HalfLuma) ? lease : VpSkeleton::LaneLease();
+				}
+				Vpv::Skeleton::FrameMemo MemoFor(const void* h, uint64_t seq) override
+				{
+					if (h != host || !memo)
+						return Vpv::Skeleton::FrameMemo();
+					Vpv::Skeleton::FrameMemo fm;
+					fm.memo = memo;
+					fm.host = h;
+					fm.seq = seq;
+					return fm;
+				}
+			};
+
+			VpIndicator::Indicator ind(11, 64);
+			VpSkeleton::Graph g;
+			VpSkeleton::Node n;
+			n.id = VpSkeleton::kP1HalfLuma;
+			n.backend = VpSkeleton::Backend::Cpu;
+			n.ring = 8;
+			n.livePool = 2;
+			n.bufferBytes = 16;
+			g.nodes.push_back(n);
+			g.valid = true;
+
+			auto table = std::make_shared<VpSkeleton::SlotTable>(g);
+			auto bufs = std::make_shared<VpSkeleton::CpuBuffers>(n);
+			VpSkeleton::SlotSet* set = table->Find(VpSkeleton::kP1HalfLuma);
+			Assert::IsNotNull(set);
+			set->SeedFrom(9);
+			set->SetLaneGranted(false);
+
+			auto memo = std::make_shared<VpSkeleton::SkeletonMemo>();
+			memo->SetRenderThread(std::this_thread::get_id());
+			bool allowFill = true;
+			int fillCalls = 0;
+			VpSkeleton::OwnerFill fill;
+			fill.fill = [&allowFill, &fillCalls](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				++fillCalls;
+				if (!allowFill)
+				{
+					out.declineReason = "injected owner fill failure";
+					return false;
+				}
+				out.bytes.assign(16, 0x5Au);
+				return true;
+			};
+			const std::string ownerUnit = VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP1HalfLuma);
+			Assert::IsFalse(ownerUnit.empty(), L"premise: kP1HalfLuma has a catalog owner unit");
+			Assert::IsTrue(memo->RegisterOwnerFill(VpSkeleton::kP1HalfLuma, VpSkeleton::AcquireForm::Cpu, ownerUnit, std::move(fill))
+				== VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			P1WalkImpl impl;
+			impl.vectorEngine.motionProducer = std::make_shared<FakeProducer>();
+			const std::atomic<double> rate{ 24.0 };
+			const FakeClock clock;
+
+			LeaseMemoDemand* mod = new LeaseMemoDemand();
+			mod->host = &impl;
+			mod->lease.hold = table;
+			mod->lease.table = table.get();
+			mod->lease.bytes = bufs.get();
+			mod->lease.generation = 1;
+			mod->lease.indicator = &ind;
+			mod->memo = memo;
+			Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(mod));
+			struct HubResetGuard { ~HubResetGuard() { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); } } hubGuard;
+
+			// Case 1: !LaneGranted() + owner fill succeeds -> SubmitDecodedInPlace + visible in-place decode fallback.
+			uint64_t waitSeq = 0;
+			unsigned long long waitPasses = 0, outWaited = 0;
+			const auto actDecoded = MotionAhead::EvaluateP1Gate(&impl, 9ull, false, 12, &waitSeq, &waitPasses, &outWaited);
+			Assert::IsTrue(actDecoded == MotionAhead::P1GateAction::SubmitDecodedInPlace,
+				L"non-laned P1 whose in-place owner fill succeeds must return SubmitDecodedInPlace");
+
+			std::vector<FakeQueued> queue1;
+			FakeQueued q10 = OneFrame();
+			q10.sourceSequence = 10;
+			queue1.push_back(q10);
+			MotionAhead::AheadView<P1WalkImpl, FakeQueued, FakeClock> view1{ impl, queue1, &clock, rate };
+			MotionAhead::RunQueueWalk(view1);
+			Assert::AreEqual(1ull, impl.vectorEngine.motionProducer->submitted.load(),
+				L"non-laned P1 decoded in place submits the frame through the shared memo");
+			Assert::AreEqual(10ull, impl.vectorEngine.motionProducer->lastSubmittedSeq.load());
+			Assert::IsTrue(fillCalls >= 2, L"premise: owner fill actually executed for seq 9 and seq 10");
+			Assert::IsTrue(impl.fallbacks.Engaged("motion ahead P1"),
+				L"in-place P1 decode must keep the 'motion ahead P1' fallback visibly engaged");
+			Assert::IsTrue(impl.fallbacks.Heading().find("motion ahead: P1 decoded in place") != std::string::npos,
+				L"in-place P1 decode must surface 'motion ahead: P1 decoded in place' in FallbackStatus");
+
+			// Case 2 (negative control): !LaneGranted() + owner fill fails -> SkipBypass (fail-closed, 0 Submit).
+			allowFill = false;
+			waitSeq = 0; waitPasses = 0; outWaited = 0;
+			const auto actFailed = MotionAhead::EvaluateP1Gate(&impl, 11ull, false, 12, &waitSeq, &waitPasses, &outWaited);
+			Assert::IsTrue(actFailed == MotionAhead::P1GateAction::SkipBypass,
+				L"negative control: non-laned P1 whose owner fill fails must fail closed with SkipBypass");
+
+			std::vector<FakeQueued> queue2;
+			FakeQueued q12 = OneFrame();
+			q12.sourceSequence = 12;
+			queue2.push_back(q12);
+			MotionAhead::AheadView<P1WalkImpl, FakeQueued, FakeClock> view2{ impl, queue2, &clock, rate };
+			MotionAhead::RunQueueWalk(view2);
+			Assert::AreEqual(1ull, impl.vectorEngine.motionProducer->submitted.load(),
+				L"negative control: failed in-place P1 decode must NOT submit seq 12 into private U3");
+			Assert::AreEqual(12ull, impl.vectorEngine.motionAheadLastBypassedSeq,
+				L"negative control: bypassed seq 12 must advance motionAheadLastBypassedSeq");
+			Assert::IsTrue(impl.fallbacks.Engaged("motion ahead P1"),
+				L"negative control: bypassed P1 must keep 'motion ahead P1' fallback engaged");
+		}
 	};
 }

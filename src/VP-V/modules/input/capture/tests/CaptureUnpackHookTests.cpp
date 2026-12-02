@@ -452,7 +452,6 @@ namespace VideoProcessorTest
 	public:
 		BEGIN_TEST_METHOD_ATTRIBUTE(PinnedUpload4KTimingBench)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(PinnedUpload4KTimingBench)
 		{
@@ -550,7 +549,6 @@ namespace VideoProcessorTest
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(GpuRgbAndCaptureUnpack4KTimingBench)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GpuRgbAndCaptureUnpack4KTimingBench)
 		{

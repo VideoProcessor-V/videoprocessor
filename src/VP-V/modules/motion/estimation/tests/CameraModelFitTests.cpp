@@ -1873,22 +1873,48 @@ namespace VideoProcessorTest
 			}
 
 			// Textured movers (coherent vs incoherent) + near-threshold boundary:
-			// separate Fitter instances prove coherent movers stay temporally coherent (low dynTemporal, usable pan)
-			// while randomly re-drawn incoherent movers exhibit high temporal incoherence (dynTemporal >= 0.5, dynShare > 0.15).
+			// Use a 100x64 local textured mover on Grid4K (19.8% area -> ratio 0.247 < 0.325 kAmbiguousGate and
+			// dynShare ~ 0.20 > 0.15) so the coherent mover remains a genuinely usable camera pan (ReasonUsable,
+			// confidence >= 0.5, no static/dynTexture veto, errPx <= 0.25, dynTemporal < 0.2), while the matching
+			// randomly re-drawn mover on the exact same region shows high temporal incoherence (dynTemporal >= 0.5).
 			{
+				auto makeMover20 = [](int pair, bool randomPattern) {
+					Field f(Grid4K());
+					f.FromModel(Pan4K());
+					SplitMix64 rng(3300 + pair);
+					const int x0 = 40 + pair, y0 = 35, w = 100, h = 64;
+					for (int v = 0; v < h; ++v)
+						for (int u = 0; u < w; ++u)
+						{
+							const size_t i = f.Index(x0 + u, y0 + v);
+							double ox = ((u * 7 + v * 13) % 5 - 2) * 1.5;
+							double oy = ((u * 3 + v * 7) % 5 - 2) * 1.5;
+							if (randomPattern)
+							{
+								ox = (rng.Unit() - 0.5) * 12.0;
+								oy = (rng.Unit() - 0.5) * 12.0;
+							}
+							f.fx[i] = static_cast<float>(18.3 + ox);
+							f.fy[i] = static_cast<float>(-4.7 + oy);
+							f.trust[i] = 1.0f;
+						}
+					return f;
+				};
+
 				Fitter coherentFitter(cfg);
 				double coherentLastTemp = 0.0;
 				for (int p = 0; p < 3; ++p)
 				{
-					Field f = TexturedMover(p, false);
+					Field f = makeMover20(p, false);
 					PairInput in = f.Input(kPairSeconds, 60 + p);
 					in.fullFinalRefine = true;
 					const CameraMotion r = coherentFitter.Fit(in);
 					const double errPx = ModelError(r, Pan4K(), f.picture) * std::hypot(f.picture.Width(), f.picture.Height());
-					Require(r.valid && errPx <= 0.25,
+					Require(r.valid && ReasonUsable(r.reason) && r.confidence >= 0.5 &&
+						(r.verdictFlags & kVerdictStaticCamera) == 0 &&
+						(r.verdictFlags & kVerdictDynamicTexture) == 0 &&
+						errPx <= 0.25,
 						Fmt(("coherent mover pair " + std::to_string(p)).c_str(), r) + " errPx=" + std::to_string(errPx));
-					Require((r.verdictFlags & kVerdictDynamicTexture) == 0,
-						"coherent mover must not trigger dynamic-texture veto");
 					if (p >= 1)
 					{
 						Require(std::isfinite(r.signals.dynTemporal) && r.signals.dynTemporal < 0.2,
@@ -1900,7 +1926,7 @@ namespace VideoProcessorTest
 				Fitter incoherentFitter(cfg);
 				for (int p = 0; p < 3; ++p)
 				{
-					Field f = TexturedMover(p, true);
+					Field f = makeMover20(p, true);
 					PairInput in = f.Input(kPairSeconds, 70 + p);
 					in.fullFinalRefine = true;
 					const CameraMotion r = incoherentFitter.Fit(in);
