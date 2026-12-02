@@ -595,7 +595,7 @@ void EarlyUpload::LogClosedAndClose(uint64_t used, uint64_t fallback, uint64_t l
 	if (IsOpen())
 	{
 		const Stats es = GetStats();
-		DebugLog::Log("Early upload: closed (%llu frames read early, %llu took the render upload (%llu before the early upload started), %llu waited for a running upload; %llu uploads, %llu with no free slot (held %llu, GPU release pending %llu), %llu failed)",
+		DebugLog::Log("Early upload: closed (%llu frames read early, %llu took the render upload (%llu before the early upload started), %llu waited for a running upload; %llu uploads, %llu with no free slot (held %llu, GPU release pending %llu), %llu failed)", // VPV-FALLBACK early-upload-close-stats: shutdown diagnostic summary only, live fallbacks reported via FallbackCatalog::EarlyUpload
 			static_cast<unsigned long long>(used), static_cast<unsigned long long>(fallback),
 			static_cast<unsigned long long>(late), static_cast<unsigned long long>(waited),
 			static_cast<unsigned long long>(es.uploads), static_cast<unsigned long long>(es.noFreeSlot),

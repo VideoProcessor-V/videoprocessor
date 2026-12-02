@@ -321,7 +321,7 @@ bool GpuRgbUnpack::FinishSession(bool unpacked, VideoFrameEncoding encoding, int
 	}
 	if (!failed.exchange(true))
 	{
-		DebugLog::Log("Native RGB ingest: the GPU unpack failed (%s); the CPU conversion for the rest of the session", error.c_str());
+		DebugLog::Log("Native RGB ingest: the GPU unpack failed (%s); the CPU conversion for the rest of the session", error.c_str()); // VPV-FALLBACK native-rgb-gpu-unpack-session: engageFallback("native RGB GPU unpack", ...) invoked on next line
 		engageFallback("native RGB GPU unpack", "CPU conversion to 10-bit 4:2:0 for the session: " + error);
 	}
 	return false;

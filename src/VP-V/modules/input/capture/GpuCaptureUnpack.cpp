@@ -225,12 +225,12 @@ bool GpuCaptureUnpack::FinishSession(bool unpacked, VideoFrameEncoding encoding,
 	}
 	if (!sessionFallback)
 	{
-		DebugLog::Log("Capture path gpu: a de-judder frame's GPU unpack failed (%s); that frame skipped", error.c_str());
+		DebugLog::Log("Capture path gpu: a de-judder frame's GPU unpack failed (%s); that frame skipped", error.c_str()); // VPV-FALLBACK capture-gpu-unpack-dejudder: per-frame ahead skip, session fallback governed by main frame via engageFallback
 		return false;
 	}
 	if (!failed.exchange(true))
 	{
-		DebugLog::Log("Capture path gpu: the GPU unpack failed (%s); the CPU formatters for the rest of the session", error.c_str());
+		DebugLog::Log("Capture path gpu: the GPU unpack failed (%s); the CPU formatters for the rest of the session", error.c_str()); // VPV-FALLBACK capture-gpu-unpack-session: engageFallback("capture GPU unpack", ...) invoked on next line
 		engageFallback("capture GPU unpack", "CPU formatters for the session: " + error);
 	}
 	return false;
