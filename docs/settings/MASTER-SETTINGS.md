@@ -12,9 +12,9 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Count | Value |
 |---|---|
 | Modules | 49 |
-| Documented rows | 423 |
-| VP-V keys in code (outside Bill's schema lists) | 419 |
-| of which documented | 419 |
+| Documented rows | 426 |
+| VP-V keys in code (outside Bill's schema lists) | 422 |
+| of which documented | 422 |
 | of which undocumented (appendix A) | 0 |
 | Documented keys with no code entry (appendix B) | 0 |
 
@@ -67,7 +67,7 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Output | `output.dither` | built | [README](../../src/VP-V/modules/output/dither/README.md) | 7 | 6 | 5/6 |
 | Output | `output.presentation` | built | [README](../../src/VP-V/modules/output/presentation/README.md) | 5 | 5 | 5/5 |
 | Control | `control.net_runtime` | placeholder | [README](../../src/VP-V/modules/control/net_runtime/README.md) | 0 | 1 | 0/1 |
-| Control | `control.diagnostics` | partial | [README](../../src/VP-V/modules/control/diagnostics/README.md) | 5 | 5 | 1/5 |
+| Control | `control.diagnostics` | partial | [README](../../src/VP-V/modules/control/diagnostics/README.md) | 8 | 5 | 1/5 |
 | Control | `control.config` | partial | [README](../../src/VP-V/modules/control/config/README.md) | 11 | 0 | 0/0 |
 | Control | `control.skeleton` | draft | [README](../../src/VP-V/modules/control/skeleton/README.md) | 15 | 8 | 8/8 |
 | Control | `control.renderer` | draft | [README](../../src/VP-V/modules/control/renderer/README.md) | 0 | 0 | 0/0 |
@@ -519,6 +519,9 @@ Modules: `control.net_runtime`, `control.diagnostics`, `control.config`, `contro
 
 | Key | Module | Section | Type | Range / values | Default | Golden default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|---|---|
+| `activity_toast` | `control.diagnostics` | [vpv] | enum | off, brief, detailed | off |  | VP-V > Output > Main > Live Activity Toast > Activity toast | Original pathway forces `off` (no overlay, timer, or GPU upload) | Translucent corner notifications for live VP-V transitions (`brief` = major locks, lens/aspect, refresh, re-base, DV/HDR, fallbacks; `detailed` adds subtitles, crop tweaks, resync, and de-judder); `Ctrl+Alt+T` cycles modes live; GPU texture upload failure logged once. | not tiered |
+| `activity_toast_corner` | `control.diagnostics` | [vpv] | enum | bottom-left, bottom-right | bottom-left |  | VP-V > Output > Main > Live Activity Toast > Corner | Original pathway ignores (`activity_toast` forced `off`) | Corner of the active picture where live activity toasts stack upward, honouring anamorphic scaling and configured screen bounds; invalid picture bounds fall back to the visible screen rectangle. | not tiered |
+| `activity_toast_seconds` | `control.diagnostics` | [vpv] | int | 1 to 60 | 4 |  | VP-V > Output > Main > Live Activity Toast > Display time | Original pathway ignores (`activity_toast` forced `off`) | Visible hold plus fade-out duration in seconds for each live activity toast entry (applies live without restarting the renderer). | not tiered |
 | `display.pipeline_original_pathway` | `control.skeleton` | [display] | bool | on, off | off |  | Legacy fallback section for `[vpv] pipeline_original_pathway` | n/a (VP-only): unchanged by the Original pathway | Legacy display-profile fallback for `[vpv] pipeline_original_pathway` when absent from `[vpv]`/`[vprenderer]`/`[vpvr.display]` | same on all (not tiered) |
 | `file_av_offset_ms` | `control.config` | general (startup) | int | -2000 to 2000 | 0 |  | Config > VP-V page > On both pathways > File playback (VP Renderer filter) > Picture offset (A/V) | n/a (VP-only) | Moves the picture against the sound for files played through the VP Renderer filter: positive shows the picture later; capture is not affected. | not tiered |
 | `file_led_holdover_ms` | `control.config` | general (startup) | int | 0 to 30000 | 3000 |  | Config > VP-V page > On both pathways > File playback (VP Renderer filter) > Dynamic Drive hold between files | n/a (VP-only) | The filter keeps Dynamic Drive running this long between files so the next file continues from the current LED level; 0 = restore full light at once. (Owning module may be drive.led_compensation.) | not tiered |
