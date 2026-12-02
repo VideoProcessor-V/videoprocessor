@@ -328,14 +328,11 @@ if (t.x < ts.x && t.y < ts.y) {
         float qBest = -1.0;
         float qE1 = 0.0;
         float qE2 = 0.0;
-        float qN = -1.0;
         for (int dy = -GRAIN_NB; dy <= GRAIN_NB; dy++)
             for (int dx = -GRAIN_NB; dx <= GRAIN_NB; dx++) {
                 ivec2 q = clamp(t + ivec2(dx, dy), ivec2(0), tm);
                 vec2 qg = texelFetch(grain, q, 0).xy;
                 if (qg.x >= 0.0) {
-                    float qns = qg.x + qg.y;
-                    if (qN < 0.0 || qns < qN) qN = qns;
                     vec2 qe = texelFetch(stats_cur, q, 0).xy;
                     float qs = qe.x + qe.y;
                     if (qBest < 0.0 || qs < qBest) {
@@ -349,22 +346,28 @@ if (t.x < ts.x && t.y < ts.y) {
         if (qBest > 0.0) {
             float f1 = qE1 / qBest;
             float f2 = qE2 / qBest;
+            // Recover unshrunk GrainSplit N = (gt.x + gt.y) / WHITE_SUM (undoing the white-noise
+            // D1-D2 cross-term share sum (a1 + a2) / a12) and apply the band-2 to band-1 order-statistic
+            // calibration ratio (GRAIN_CAL2 / GRAIN_CAL1 = 3.8 / 2.2) to estimate D2 grain energy.
+            float cal2Ratio = GRAIN_CAL2 / GRAIN_CAL1;
+            g2_local = max(gt.y, ((gt.x + gt.y) / WHITE_SUM) * cal2Ratio * f2);
             float sNSum = sN.x + sN.y;
-            float sNBase = qN >= 0.0 ? min(sNSum, qN) : sNSum;
-            g2_local = max(gt.y, (gt.x + gt.y) * f2);
-            // Only adapt band grain levels when the quietest 5x5 tile is grain-dominated (qBest <= EXCESS * sNSum):
-            // sN.x uses the 5x5 minimum sNBase + Cauchy-Schwarz D1/D2 covariance ratio so textured neighborhoods
-            // do not over-subtract fine detail, while sN.y uses unshrunk min(sNSum, qBest) * f2 to protect defocused regions.
-            if (sNSum > 0.0 && qBest <= EXCESS * sNSum) {
+            if (sNSum > 0.0) {
                 float w1 = sN.x / sNSum;
                 float w2 = sN.y / sNSum;
-                float covScale = min(1.0, (1.0 + sqrt(w1 * w2)) / (1.0 + sqrt(f1 * f2)));
-                sN.x = min(sN.x, min(sNBase * covScale, qBest) * f1);
-                sN.y = max(sN.y, min(sNSum, qBest) * f2);
-            } else if (sNSum > 0.0) {
-                sN.x = min(sN.x, min(sNBase * (sN.x / sNSum), qE1));
-            } else {
-                sN.x = min(sN.x, qE1);
+                // Exact Parseval cross-term ratio from E[(D1+D2)^2] = E[D1^2] + E[D2^2] + 2*E[D1*D2]
+                // prevents over-subtracting fine-band grain sN.x under soft grain. For sN.y, smoothly
+                // blend over raw focus ratio [EXCESS * FOCUS_HI, 2 * FOCUS_HI] from the defocused
+                // band-2-calibrated bound min((sNSum / WHITE_SUM) * cal2Ratio * f2, EXCESS * qE2)
+                // to the in-focus Parseval bound min(sNSum * covScale * f2, qE2) so sharp textured
+                // tiles retain full mid-band texture evidence while defocused tiles stay at gain 1.0.
+                float covScale = min(1.0, (1.0 + 2.0 * sqrt(w1 * w2)) / (1.0 + 2.0 * sqrt(f1 * f2)));
+                sN.x = min(sN.x, sNSum * covScale * f1);
+                float n2Defoc = min((sNSum / WHITE_SUM) * cal2Ratio * f2, EXCESS * qE2);
+                float n2Sharp = min(sNSum * covScale * f2, qE2);
+                float fRaw = sE.y / (sE.y + sE.z + ft);
+                float sharpMix = smoothstep(EXCESS * FOCUS_HI, 2.0 * FOCUS_HI, fRaw);
+                sN.y = max(sN.y, mix(n2Defoc, n2Sharp, sharpMix));
             }
         }
         float T1 = max(0.0, sE.x - EXCESS * sN.x);
@@ -1128,6 +1131,10 @@ if (p.x < sz.x && p.y < sz.y) {
 			const std::string fieldDef = useField ? "#define FIELD 1\n" : "";
 			const std::string lowDef = "#define LOWN " + Num(kLowChangeNoise) + "\n";
 
+			float n1Share = 0.0f, n2Share = 0.0f;
+			BandWhiteShares(scale, n1Share, n2Share);
+			const float whiteSum = n1Share + n2Share;
+
 			// 4-5: Band energies and grain level N from shared P11 (kP11RegionBlockStats: re_s2 + re_s4) or
 			// post-rebase/active-picture P10 (kP10GrainSplit blocks), pre-validated before any GPU pass.
 			{
@@ -1139,8 +1146,6 @@ if (p.x < sz.x && p.y < sz.y) {
 				const int blkSize = fromP10 ? p10Frame->B : p11Block;
 				const double codeStep = fromP10 ? p10Frame->codeUnit : (cu * std::pow(2.0, params.colorDepth - 10));
 				const float p11EScale = static_cast<float>(codeStep * codeStep);
-				float n1Share = 0.0f, n2Share = 0.0f;
-				BandWhiteShares(scale, n1Share, n2Share);
 				const std::string header = tileDef + fieldDef + (restartAll ? "" : "#define PREV 1\n")
 					+ "#define HAVE_P11_S4 1\n" + (fromP10 ? "#define FROM_P10_BLOCKS 1\n" : "")
 					+ picDef + LOW_PREV_FIELD_GLSL;
@@ -1178,6 +1183,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			{
 				const std::string header = tileDef + fieldDef + lowDef +
 					"#define GRAIN_NB " + std::to_string(kGrainNeighbourhood) +
+					"\n#define GRAIN_CAL1 " + Num(kGrainCal1) + "\n#define GRAIN_CAL2 " + Num(kGrainCal2) + "\n#define WHITE_SUM " + Num(whiteSum) +
 					"\n#define EXCESS " + Num(kGrainExcess) + "\n#define GRAIN_MARGIN " + Num(kGrainMargin) + "\n#define TEX_MARGIN " + Num(kTextureMargin) +
 					"\n#define FOCUS_LO " + Num(kFocusLo) + "\n#define FOCUS_HI " + Num(kFocusHi) + "\n#define PULL_LO " + Num(kPullLo) +
 					"\n#define PULL_HI " + Num(kPullHi) + "\n#define MID_LO " + Num(kMidLossLo) + "\n#define MID_HI " + Num(kMidLossHi) +
