@@ -98,6 +98,26 @@ class Detection(unittest.TestCase):
         self.assertEqual(hits('if (!x) {\n\tLogger::WriteMessage("SKIP-NO-GPU not available\\n");\n\tstd::free(p);\n\treturn;\n}\n'), [])
         self.assertEqual(hits('Logger::WriteMessage("PENDING note");\nAssert::IsTrue(ok);\nreturn;\n'), [])
 
+    def test_invented_skip_marker_and_log_wrappers_are_flagged_with_negative_controls(self):
+        # B11 M3: arbitrary SKIP-[A-Z] strings are no longer exempt, and Log/LogLine/Suite::Log skip wrappers are caught.
+        bad_shapes = [
+            'if (!x) { Logger::WriteMessage("SKIP-INVENTED-TOKEN TheTest: skipped\\n"); return; }\n',
+            'if (!x) { Logger::WriteMessage("SKIP-CUSTOM not run\\n"); return; }\n',
+            'if (!x) { Log("SKIPPED: missing corpus\\n"); return; }\n',
+            'if (!x) { LogLine("feature skipped\\n"); return; }\n',
+            'if (!x) { Suite::Log("clip not available\\n"); return; }\n',
+        ]
+        for body in bad_shapes:
+            with self.subTest(body=body):
+                found = hits(body)
+                self.assertEqual(len(found), 1, found)
+                self.assertEqual(found[0]["file"], "a/KindTests.cpp::KindTests::TheTest")
+        # Negative controls: known closed-list markers still pass, and Log(...) without bail is not a hit.
+        for known in ("SKIP-NO-PQ-OUTPUT", "SKIP-NO-DISPLAY-TIMING", "SKIP-PARKED-NETS", "SKIP-NO-BASELINE"):
+            with self.subTest(known=known):
+                self.assertEqual(hits('if (!x) { Logger::WriteMessage("%s TheTest: skipped\\n"); return; }\n' % known), [])
+        self.assertEqual(hits('Log("3 reels run, 1 skipped\\n");\nAssert::IsTrue(ok);\n'), [])
+
 
 class Ratchet(unittest.TestCase):
     """The per-method ceilings against a baseline: a new hit fails, a lower count passes, an unlisted method has ceiling 0."""

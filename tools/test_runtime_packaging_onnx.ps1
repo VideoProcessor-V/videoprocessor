@@ -9,7 +9,6 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-. (Join-Path $repositoryRoot 'packaging\prerequisites\runtime-common.ps1')
 . (Join-Path $PSScriptRoot 'onnx_runtime_packaging.ps1')
 . (Join-Path $PSScriptRoot 'face_model_packaging.ps1')
 $manifest = Get-VpMergedReleaseManifest -RepositoryRoot $repositoryRoot
@@ -190,6 +189,34 @@ try {
         $s = New-Stage
         Assert-VpStagedHashes -StageRoot $s -Manifest $sub
         Assert-VpThirdPartyRuntime -StageRoot $s -Manifest $sub
+    }
+
+    Check 'onnx_runtime_packaging.ps1 runs standalone in a fresh runspace without pre-sourcing runtime-common.ps1' {
+        $s = New-Stage
+        $onnxScript = Join-Path $PSScriptRoot 'onnx_runtime_packaging.ps1'
+        $ps = [powershell]::Create()
+        try {
+            $null = $ps.AddScript({
+                param([string]$ScriptPath, [string]$StageDir, $SubManifest)
+                $ErrorActionPreference = 'Stop'
+                . $ScriptPath
+                if (-not (Get-Command -Name 'Get-VpFileVersion' -ErrorAction SilentlyContinue)) {
+                    throw 'Get-VpFileVersion was not loaded by onnx_runtime_packaging.ps1'
+                }
+                Assert-VpThirdPartyRuntime -StageRoot $StageDir -Manifest $SubManifest
+                'STANDALONE-OK'
+            }).AddArgument($onnxScript).AddArgument($s).AddArgument($sub)
+            $res = $ps.Invoke()
+            if ($ps.HadErrors) {
+                $msg = ($ps.Streams.Error | ForEach-Object { $_.Exception.Message }) -join '; '
+                throw "standalone runspace failed: $msg"
+            }
+            if (($res -join '') -ne 'STANDALONE-OK') {
+                throw "unexpected standalone output: $($res -join '')"
+            }
+        } finally {
+            $ps.Dispose()
+        }
     }
 
     foreach ($missingName in $rootFiles.Keys) {

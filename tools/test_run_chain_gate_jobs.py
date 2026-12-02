@@ -105,7 +105,8 @@ class DedicatedJobSwitches(unittest.TestCase):
     def test_identity_scripts_are_wired_into_chain_gate_and_clean_up_temp(self):
         with open(GATE, encoding="utf-8") as f:
             text = f.read()
-        for script in ("test_build_identity.ps1", "test_installer_identity.ps1"):
+        for script in ("test_build_identity.ps1", "test_installer_identity.ps1",
+                       "test_face_model_packaging.ps1", "test_runtime_packaging_onnx.ps1"):
             self.assertIn(script, text)
         self.assertIn('throw "VP-V identity check failed:', text)
         self.assertIn("Invoke-VpIdentityChecks", text)

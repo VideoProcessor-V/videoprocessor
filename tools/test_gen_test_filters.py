@@ -331,6 +331,7 @@ class WarpSelectionExcludesOtherCategories(unittest.TestCase):
         warp = G.gpuwarp_filter(manifest).split("|")
         self.assertIn("FullyQualifiedName~WholeHookChainHookTests&"
                       "FullyQualifiedName!~WholeHookChainHookTests::EfficiencyStageCostsOnThisGpu&"
+                      "FullyQualifiedName!~WholeHookChainHookTests::Stage12PassCostsAt4K&"
                       "FullyQualifiedName!~WholeHookChainHookTests::WholeHookChainCombinationMatrix", warp)
         self.assertNotIn("FullyQualifiedName~WholeHookChainHookTests", warp)
         self.assertIn("Name~WholeHookChainCombinationMatrix", G.gpu_filter(manifest, ["Slow"]).split("|"))
@@ -630,27 +631,108 @@ public:
                 gpu = G.explicit_tests_list(manifest, mode="gpu")
                 footage = G.explicit_tests_list(manifest, mode="gpu", cats=["Footage"])
 
-                self.assertEqual(cpu, ["CpuPlainMethod", "WarpGoodMethod"])
-                self.assertEqual(warp, ["WarpGoodMethod"])
+                self.assertEqual(cpu, ["PureCpuClassTests::CpuPlainMethod", "WarpClassTests::WarpGoodMethod"])
+                self.assertEqual(warp, ["WarpClassTests::WarpGoodMethod"])
                 # Negative controls: hardware and dedicated tests appear ONLY in their own lanes, never in cpu/warp.
-                for forbidden in ("AttrHardwareMethod", "WarpShadowedHardware", "ManifestHardwareMethod",
-                                  "AttrFootageMethod", "AttrBenchMethod"):
+                for forbidden in ("PureCpuClassTests::AttrHardwareMethod", "WarpClassTests::WarpShadowedHardware",
+                                  "ManifestHardwareTests::ManifestHardwareMethod",
+                                  "PureCpuClassTests::AttrFootageMethod", "PureCpuClassTests::AttrBenchMethod"):
                     self.assertNotIn(forbidden, cpu)
                     self.assertNotIn(forbidden, warp)
-                self.assertEqual(gpu, ["AttrHardwareMethod", "ManifestHardwareMethod", "WarpShadowedHardware"])
-                self.assertEqual(footage, ["AttrFootageMethod"])
+                self.assertEqual(gpu, ["ManifestHardwareTests::ManifestHardwareMethod",
+                                       "PureCpuClassTests::AttrHardwareMethod",
+                                       "WarpClassTests::WarpShadowedHardware"])
+                self.assertEqual(footage, ["PureCpuClassTests::AttrFootageMethod"])
             finally:
                 L.test_sources = real
 
-    def test_repository_cpu_and_gpu_explicit_lists_are_disjoint(self):
+    def test_explicit_tests_list_rejects_substring_collision_with_excluded_test(self):
+        # Negative control (CRITICAL #2): if an included Class::Method is a case-insensitive substring of an
+        # excluded test's Class::Method, explicit_tests_list MUST fail closed with ScanError.
+        colliding = r"""
+TEST_CLASS(CollisionTests)
+{
+public:
+	TEST_METHOD(Run) { }
+	BEGIN_TEST_METHOD_ATTRIBUTE(RunHardware)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(RunHardware) { }
+};
+"""
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "CollisionTests.cpp")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(colliding)
+            real = L.test_sources
+            L.test_sources = lambda _root: iter([p])
+            try:
+                with self.assertRaises(L.ScanError) as cm:
+                    G.explicit_tests_list({"entries": []}, mode="cpu")
+                self.assertIn("CollisionTests::Run", str(cm.exception))
+                self.assertIn("CollisionTests::RunHardware", str(cm.exception))
+            finally:
+                L.test_sources = real
+
+    def test_beta_host_only_suite_is_excluded_from_native_filters_and_explicit_lists(self):
+        # CRITICAL #1: src/VP-V/tests/beta_gpu/BetaTestHost.cpp (BetaSuite::RunBetaSuite) lives only in
+        # VideoProcessor-BetaTestsHost.dll and must never appear in native VideoProcessor-Test.dll filters.
+        beta_src = (
+            "TEST_CLASS(BetaSuite)\n{\npublic:\n"
+            "\tBEGIN_TEST_METHOD_ATTRIBUTE(RunBetaSuite)\n"
+            '\t\tTEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")\n'
+            "\tEND_TEST_METHOD_ATTRIBUTE()\n"
+            "\tTEST_METHOD(RunBetaSuite) { }\n};\n"
+        )
+        native_src = (
+            "TEST_CLASS(NativeWarpTests)\n{\npublic:\n"
+            "\tBEGIN_TEST_METHOD_ATTRIBUTE(RunsOnNativeWarp)\n"
+            '\t\tTEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")\n'
+            "\tEND_TEST_METHOD_ATTRIBUTE()\n"
+            "\tTEST_METHOD(RunsOnNativeWarp) { }\n};\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            beta_dir = os.path.join(d, "src", "VP-V", "tests", "beta_gpu")
+            os.makedirs(beta_dir)
+            bp = os.path.join(beta_dir, "BetaTestHost.cpp")
+            np = os.path.join(d, "src", "VP-V", "tests", "NativeWarpTests.cpp")
+            with open(bp, "w", encoding="utf-8") as f:
+                f.write(beta_src)
+            with open(np, "w", encoding="utf-8") as f:
+                f.write(native_src)
+            real = L.test_sources
+            L.test_sources = lambda _root: iter([bp, np])
+            try:
+                manifest = {"entries": []}
+                self.assertNotIn("RunBetaSuite", G.gpuwarp_filter(manifest))
+                self.assertIn("Name=RunsOnNativeWarp", G.gpuwarp_filter(manifest).split("|"))
+                self.assertNotIn("RunBetaSuite", G.cpu_filter(manifest))
+                self.assertEqual(G.explicit_tests_list(manifest, mode="gpuwarp"), ["NativeWarpTests::RunsOnNativeWarp"])
+                self.assertEqual(G.explicit_tests_list(manifest, mode="cpu"), ["NativeWarpTests::RunsOnNativeWarp"])
+            finally:
+                L.test_sources = real
+
+        # Live repository verification: RunBetaSuite must never leak into native --gpuwarp / --cpu / --emit-tests-list.
+        live_manifest = L.load_manifest()
+        self.assertNotIn("RunBetaSuite", G.gpuwarp_filter(live_manifest))
+        self.assertNotIn("RunBetaSuite", G.cpu_filter(live_manifest))
+        self.assertNotIn("BetaSuite::RunBetaSuite", G.explicit_tests_list(live_manifest, mode="cpu"))
+        self.assertNotIn("BetaSuite::RunBetaSuite", G.explicit_tests_list(live_manifest, mode="gpuwarp"))
+
+    def test_repository_cpu_and_gpu_explicit_lists_are_disjoint_and_collision_free(self):
         manifest = L.load_manifest()
         cpu = set(G.explicit_tests_list(manifest, mode="cpu"))
         gpu = set(G.explicit_tests_list(manifest, mode="gpu"))
         self.assertGreater(len(cpu), 100)
         self.assertGreater(len(gpu), 10)
         self.assertEqual(cpu & gpu, set(), "CPU and default GPU explicit test lists must be disjoint")
-        self.assertNotIn("D8_Rate24_Part1", cpu)
-        self.assertNotIn("GpuCostLine", cpu)
+        self.assertTrue(all("::" in tok for tok in cpu), "explicit tokens must be Class::Method, not bare names")
+        self.assertNotIn("D8SceneJudgeAgreementTests::D8_Rate24_Part1", cpu)
+        self.assertNotIn("WholeHookChainHookTests::Stage12PassCostsAt4K", cpu)
+        # Verify the two live substring traps caught in audit #596 are eliminated by Class::Method qualification.
+        self.assertNotIn("KnownPan", cpu)
+        self.assertIn("CameraFitTests::KnownPan", cpu)
+        self.assertNotIn("NeverLocksOnVideoStillsTwosOrRandom", cpu)
 
 
 if __name__ == "__main__":
