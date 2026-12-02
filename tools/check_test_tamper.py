@@ -80,17 +80,22 @@ CHECKER_GLOBS = [
     "tools/test_ctlscan.py", "tools/test_check_test_tamper.py", "tools/test_check_test_tamper_*.py",
     "tools/vp_footprint.py", "tools/vpv_tests/*.py",
     "tools/test-categories.json", "tools/categories_lib.py", "tools/gen_test_filters.py",
-    "tools/run_py_suites.py", "tools/run_ldet_replay.ps1",
+    "tools/run_py_suites.py", "tools/run_ldet_replay.ps1", "tools/test_filters.ps1",
     "tools/producer_chain.py", "tools/gen_vpv_tiers.py",
 ]
+PS1_PACKAGING_RX = re.compile(r"^tools/(?!test_)[^/]+_packaging\.ps1$")
 PY_TEST_RX = re.compile(r"^tools/(?:.+/)?test_[^/]+\.py$")
+PS1_TEST_RX = re.compile(r"^(?:tools/(?:.+/)?test_[^/]+\.ps1|(?:.+/)?run_[^/]*tests\.ps1)$")
 PY_SELFTEST_RX = re.compile(r"\bassert\b|\bassert[A-Z]\w*\s*\(|\bselftest\b")
+PS1_SELFTEST_RX = re.compile(r"\b(?:throw|Assert-[A-Za-z]\w*|Check|Throws)\b")
 BASELINE_GLOBS = ["tools/*baseline*.json", "tools/private_copies_declared.json", "docs/audit/*baseline*.json",
                   "docs/audit/*budget*.json", "tools/*budget*.json", "docs/audit/waiver-ledger.json",
                   "docs/audit/waiver-register.json",
                   # HOOKGATE-CHECKER-HOLES (4): the hook approvals and the hook-site manifest admit Bill-file sites
                   # exactly like a budget does, so adding to either needs a WAIVER trailer too
-                  "docs/audit/hook-approvals.json", "docs/audit/hook-sites.json"]
+                  "docs/audit/hook-approvals.json", "docs/audit/hook-sites.json",
+                  # 07-NEW-01: release overlay / manifest pin onnxruntime_minimum_version and model SHA-256 digests
+                  "packaging/*.json"]
 # Ledger of commits whose waiver was gated but not written in the required trailer form (R14-108). A commit counts as
 # ledger-waived only if its sha is listed AND its gate_record file exists under the gate root (VP_GATE_ROOT or --gate-root).
 LEDGER_PATH = "docs/audit/waiver-ledger.json"
@@ -116,7 +121,7 @@ PRODUCT_CATALOG = "src/VP-V/core/ProductCatalog.h"
 
 
 def classify(path):
-    if any(fnmatch.fnmatch(path, g) for g in CHECKER_GLOBS):
+    if any(fnmatch.fnmatch(path, g) for g in CHECKER_GLOBS) or PS1_PACKAGING_RX.match(path):
         return "checker"
     if any(fnmatch.fnmatch(path, g) for g in BASELINE_GLOBS):
         return "baseline"
@@ -124,7 +129,7 @@ def classify(path):
             or path.endswith(("Tests.cpp", "Test.cpp", "Tests.inl", "Test.inl", "Tests.inc", "Test.inc"))
             or "/VideoProcessor-Test/" in path):
         return "test"
-    if PY_TEST_RX.match(path):
+    if PY_TEST_RX.match(path) or PS1_TEST_RX.match(path):
         return "test"
     return "other"
 
@@ -172,7 +177,9 @@ def judge(files, message, bill_files=None):
         elif cls == "checker":
             viol.append(("checker", f["path"], "checker changed"))
         elif cls == "baseline":
-            if rem and not add:
+            # Packaging manifests (e.g. packaging/vpv-release-overlay.json) pin required runtime versions
+            # and SHA-256 digests: deleting entries weakens packaging verification, never a "baseline shrink".
+            if rem and not add and not f["path"].startswith("packaging/"):
                 notes.append("baseline shrink: " + f["path"])
             else:
                 viol.append(("baseline", f["path"], "baseline changed (+%d/-%d)" % (len(add), len(rem))))
@@ -185,6 +192,8 @@ def judge(files, message, bill_files=None):
                 notes.append("allow-list removal: " + f["path"])
             elif f["path"].startswith("tools/") and f["path"].endswith(".py") and [l for l in rem if PY_SELFTEST_RX.search(l)]:
                 viol.append(("selftest", f["path"], "python selftest/assert line removed or edited"))
+            elif f["path"].startswith("tools/") and f["path"].endswith(".ps1") and [l for l in rem if PS1_SELFTEST_RX.search(l)]:
+                viol.append(("selftest", f["path"], "powershell selftest/assert line removed or edited"))
     if has_waiver(message):
         if viol:
             notes.append("WAIVER present: %d guarded change(s) waived" % len(viol))

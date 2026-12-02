@@ -86,6 +86,7 @@ param(
     [switch]$LenientDelay,       # the delay gate reports instead of failing (VP_DELAY_GATE_STRICT off)
     [string]$EvaluateTrx = "",   # evaluate an existing TRX through the gate's outcome/marker classifier without running vstest (for offline checks & self-tests)
     [string]$CoverageFilter = "",# optional names-only filter for check_trx_coverage.py when using -EvaluateTrx
+    [string[]]$BetaTrx = @(),    # optional Beta-host TRX file(s) forwarded to check_trx_coverage.py --beta-trx (credits SKIP-FORK-ONLY-PL0004)
     [switch]$NoTrxCoverage,      # skip tools/check_trx_coverage.py (default OFF: coverage runs on every live vstest run)
     [switch]$RunIdentityOnly,    # run only the build/installer identity checks and exit (for self-tests)
     [string[]]$IdentityScripts = @("test_build_identity.ps1", "test_installer_identity.ps1", "test_face_model_packaging.ps1", "test_runtime_packaging_onnx.ps1")
@@ -144,13 +145,25 @@ if ($EvaluateTrx) {
 # from a copy here; a generator failure stops the gate. -Names still narrows by name on top.
 . (Join-Path $PSScriptRoot "test_filters.ps1")
 $clauses = @()
-if (-not $NoHarness) { $clauses += Get-VpTestFilter -Kind gpu -Categories GpuHardware, GpuOnScreen }
+if (-not $NoHarness) {
+    $harnessCats = if ($onScreenRequested) { @('GpuHardware', 'GpuOnScreen') } else { @('GpuHardware') }
+    $clauses += Get-VpTestFilter -Kind gpu -Categories $harnessCats
+}
 if ($GpuWarp) { $clauses += Get-VpTestFilter -Kind gpuwarp }
 foreach ($job in $dedicatedJobs) { $clauses += Get-VpTestFilter -Kind gpu -Categories $job }
 # W6 fix B2 (waiver-full part 02 item 6, 36b519dcf): the real meter / projector tests (Kind::Meter / Kind::Projector) run only here,
 # with their REQUIRE variables set, so a missing or broken spotread / projector path fails instead of skip-passing.
 if ($Calibration) { $clauses += Get-VpTestFilter -Kind gpu -Categories MeterHardware, ProjectorHardware }
-foreach ($name in ($Names -split '\|')) { if ($name) { $clauses += "FullyQualifiedName~$name" } }
+if ($Names) {
+    $allowedForNames = @()
+    $allowedForNames += $dedicatedJobs
+    if ($onScreenRequested) { $allowedForNames += 'GpuOnScreen' }
+    $nameGenArgs = @('--names', $Names)
+    if ($allowedForNames.Count -gt 0) { $nameGenArgs += @('--allow-categories', ($allowedForNames -join ',')) }
+    $nameFilter = (& python -I (Join-Path $PSScriptRoot "gen_test_filters.py") @nameGenArgs | ForEach-Object { "$_" }) -join ''
+    if ($LASTEXITCODE -ne 0) { throw "gen_test_filters.py --names failed (exit $LASTEXITCODE)" }
+    if ($nameFilter.Trim()) { $clauses += $nameFilter.Trim() }
+}
 if ($clauses.Count -eq 0) { throw "nothing selected" }
 $filter = $clauses -join '|'
 if ($PrintFilter) { $filter; foreach ($job in $dedicatedJobs) { "env $($job): " + (& python -I (Join-Path $PSScriptRoot "gen_test_filters.py") --job-env $job) }; exit 0 }
@@ -379,7 +392,11 @@ if ($covFilter -and -not $NoTrxCoverage) {
         $coverageFailed = $true
     } else {
         $ErrorActionPreference = "Continue"
-        & python -I $covScript --filter $covFilter --trx $trx 2>&1 | ForEach-Object { "$_" }
+        $covArgs = @("--filter", $covFilter, "--trx", $trx)
+        foreach ($bp in $BetaTrx) {
+            if ($bp) { $covArgs += @("--beta-trx", $bp) }
+        }
+        & python -I $covScript @covArgs 2>&1 | ForEach-Object { "$_" }
         $covExit = $LASTEXITCODE
         $ErrorActionPreference = "Stop"
         if ($covExit -ne 0) {

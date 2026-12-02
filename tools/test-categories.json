@@ -13,9 +13,9 @@
   {
    "kind": "class",
    "value": "D8SceneJudgeAgreementTests",
-   "category": "GpuHardware",
+   "category": "Footage",
    "file": "src/VP-V/modules/repair/texture_restore/tests/D8SceneJudgeAgreementTests.cpp",
-   "note": "The 15 D8 rows are declared through the D8_ROW_METHOD macro (its body carries the GpuHardware attribute); the class clause selects them for the CPU exclusion and the GPU run (RG-C1)."
+   "note": "The 15 D8 rows are declared through D8_ROW_METHOD and require real clips via VP_TEST_CLIP_MANIFEST (RequireOrSkip Kind::Footage); runs only in the dedicated Footage lane."
   },
   {
    "kind": "methodPrefix",
@@ -51,6 +51,34 @@
    "category": "GpuHardware",
    "file": "src/VP-V/nets/tests/PlNetRunnerGpuTests.cpp",
    "note": "Net runner on the GPU (hardware timing, NVIDIA adapter)."
+  },
+  {
+   "kind": "method",
+   "value": "PlNetRunnerGpuTests::GpuMatchesCpuOnTheSmokeExports",
+   "category": "Corpus",
+   "file": "src/VP-V/nets/tests/PlNetRunnerGpuTests.cpp",
+   "note": "Dedicated Corpus lane (smoke net exports); excluded from default GpuHardware run (audit #671 HIGH-01)."
+  },
+  {
+   "kind": "method",
+   "value": "PlNetRunnerGpuTests::PostKernelHookEntryRunsD",
+   "category": "Corpus",
+   "file": "src/VP-V/nets/tests/PlNetRunnerGpuTests.cpp",
+   "note": "Dedicated Corpus lane (D_hybrid_refine export); excluded from default GpuHardware run (audit #671 HIGH-01)."
+  },
+  {
+   "kind": "method",
+   "value": "PlNetRunnerGpuTests::FusedLayersMatchTheCpuReference",
+   "category": "Corpus",
+   "file": "src/VP-V/nets/tests/PlNetRunnerGpuTests.cpp",
+   "note": "Dedicated Corpus lane (net exports); excluded from default GpuHardware run (audit #671 HIGH-01)."
+  },
+  {
+   "kind": "method",
+   "value": "PlNetRunnerGpuTests::FusedTimingVsExportedPasses",
+   "category": "Corpus",
+   "file": "src/VP-V/nets/tests/PlNetRunnerGpuTests.cpp",
+   "note": "Dedicated Corpus lane (D_hybrid_refine export); excluded from default GpuHardware run (audit #671 HIGH-01)."
   },
   {
    "kind": "class",
@@ -772,6 +800,111 @@
    "category": "GpuOnScreen",
    "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
    "note": "Closed-loop source-warp extras on-screen timing gate (CC-16)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::C8OwnSearchSplitShaderMatchesTheOriginalFile",
+   "category": "Corpus",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Corpus lane (VP_C8_ORIG_SHADER_DIR); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::DvAutotestGpuRendersTunnelCorpusForLldvCompare",
+   "category": "Corpus",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Corpus lane (VP_TEST_DV_RENDER_CORPUS); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::DvSynthGpuRendersJobs",
+   "category": "Corpus",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Corpus lane (VP_TEST_DV_SYNTH_JOBS); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::DvSynthGpuAlignmentAtCuts",
+   "category": "Corpus",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Corpus lane (VP_TEST_DV_SYNTH_CORPUS); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::DvSynthGpuAlignmentAtCutsFullPipeline",
+   "category": "Corpus",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Corpus lane (VP_TEST_DV_SYNTH_CORPUS); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::DvSynthGpuRobustnessThroughTheRenderer",
+   "category": "Corpus",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Corpus lane (VP_TEST_DV_SYNTH_CORPUS); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::DvSynthGpuUnpackPerformance4K",
+   "category": "Corpus",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Corpus lane (VP_TEST_DV_SYNTH_CORPUS); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::NearBlackTimelineVsPlainProbe",
+   "category": "Footage",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Footage lane (tos_1920x800_24p); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::ComputeOnceRealClipAcceptance",
+   "category": "Footage",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Footage lane (tos_1920x800_24p); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::ComputeOnceRealClipAcceptance_LaneOnDefaultChain",
+   "category": "Footage",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Footage lane (tos_1920x800_24p); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::LDETRealClipReplaySuite",
+   "category": "Footage",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Footage lane (real clip manifest); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::EntranceOnceRealClipAcceptance",
+   "category": "Footage",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Footage lane (real film clip); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::H3LookaheadCostCropSubtitle4K",
+   "category": "Bench",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Bench lane (VP_TEST_BENCH=1); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::GateVerifyGapFillEarlyAndSteady",
+   "category": "Bench",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Bench lane (VP_TEST_BENCH=1); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::GateVerifyCropLayoutAtStartUp",
+   "category": "Bench",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Bench lane (VP_TEST_BENCH=1); excluded from default GpuHardware run (10-NEW-01)."
   },
   {
    "kind": "method",

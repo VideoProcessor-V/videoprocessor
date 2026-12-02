@@ -67,7 +67,41 @@ def clause(entry, negate):
     return f'Name{bang}~{value}'
 
 
-def attribute_names(manifest, cats):
+def _effective_categories(entries, t):
+    """Return (effective_set, best_manifest_entry, attr_cats) for one scanned test."""
+    cls, method = t['cls'], t['method']
+    attr_cats = t.get('categories') or ([t['category']] if t['category'] else [])
+    best = lib.best_entry(entries, cls, method)
+    effective = set(attr_cats)
+    if best:
+        effective.add(best['category'])
+    return effective, best, attr_cats
+
+
+def _shadowed_out_of_gpu_cats(entries, t, cats):
+    """True when test t must not run in a --gpu lane restricted to `cats`.
+
+    Dedicated-job categories (Footage, Corpus, Bench, LoopRig, ParkedNets) own the test unless
+    explicitly requested in `cats`, preventing dual-tagged GpuHardware+Bench/Corpus/Footage tests
+    from leaking into default GPU runs and skip-passing. GpuOnScreen tests likewise stay out unless
+    GpuOnScreen is requested. More-specific method/methodPrefix overrides (e.g. Cpu inside a
+    GpuHardware class) or non-matching Category attributes also shadow broader class/prefix entries.
+    """
+    cat_set = set(cats)
+    effective, best, attr_cats = _effective_categories(entries, t)
+    if any(c in lib.DEDICATED_JOB_ONLY and c not in cat_set for c in effective):
+        return True
+    if 'GpuOnScreen' in effective and 'GpuOnScreen' not in cat_set:
+        return True
+    if best and best['kind'] in ('method', 'methodPrefix') and best['category'] not in cat_set:
+        if not any(c in cat_set for c in attr_cats):
+            return True
+    if attr_cats and not any(c in cat_set for c in attr_cats):
+        return True
+    return False
+
+
+def attribute_names(manifest, cats, exclude_shadowed=True):
     """Methods carrying a Category attribute in cats that no native manifest entry of cats already covers."""
     native_entries = [e for e in manifest['entries'] if not _is_beta_host_only_entry(e)]
     names = []
@@ -75,6 +109,8 @@ def attribute_names(manifest, cats):
         for t in lib.scan_file(path):
             t_cats = t.get('categories') or ([t['category']] if t['category'] else [])
             if not any(c in cats for c in t_cats):
+                continue
+            if exclude_shadowed and _shadowed_out_of_gpu_cats(native_entries, t, cats):
                 continue
             if any(e['category'] in cats and lib.entry_matches(e, t['cls'], t['method'])
                    for e in native_entries):
@@ -95,7 +131,7 @@ def clauses(manifest, negate, cats=None):
             if c not in out:
                 out.append(c)
     bang = '!' if negate else ''
-    for n in attribute_names(manifest, cats):
+    for n in attribute_names(manifest, cats, exclude_shadowed=not negate):
         out.append(f'Name{bang}={n}')
     return out
 
@@ -105,14 +141,109 @@ def cpu_filter(manifest):
     return '&'.join(parts)
 
 
+def shadowed_in_gpu_entries(manifest, cats):
+    """Map manifest entry index -> (kept_count, sorted unique (cls, method) shadowed out of `cats`)."""
+    native_entries = [e for e in manifest['entries'] if not _is_beta_host_only_entry(e)]
+    selected = [(i, e) for i, e in enumerate(native_entries) if e['category'] in cats]
+    kept = {i: 0 for i, _ in selected}
+    shadowed = {i: set() for i, _ in selected}
+    for path in _native_test_sources(lib.repo_root()):
+        for t in lib.scan_file(path):
+            cls, method = t['cls'], t['method']
+            for i, e in selected:
+                if not lib.entry_matches(e, cls, method):
+                    continue
+                if _shadowed_out_of_gpu_cats(native_entries, t, cats):
+                    shadowed[i].add((cls, method))
+                else:
+                    kept[i] += 1
+    return {i: (kept[i], sorted(shadowed[i])) for i, _ in selected}
+
+
 def gpu_filter(manifest, cats=None):
     cats = lib.GPU_DEFAULT_EXCLUDED if cats is None else cats
-    parts = clauses(manifest, False, cats) + [f'Category={c}' for c in cats]
+    cat_set = set(cats)
+    native_entries = [e for e in manifest['entries'] if not _is_beta_host_only_entry(e)]
+    entry_shadow = shadowed_in_gpu_entries(manifest, cats)
+    disallowed_cats = sorted((set(lib.DEDICATED_JOB_ONLY) | {'GpuOnScreen'}) - cat_set)
+    cat_guards = [f'Category!={ex}' for ex in disallowed_cats]
+    parts = []
+    for i, e in enumerate(native_entries):
+        if e['category'] not in cats:
+            continue
+        kept_count, shadowed = entry_shadow[i]
+        # Drop an entry whose matched native tests are ALL shadowed out of `cats` (e.g. a class
+        # where every method is dual-tagged Footage), so check_trx_coverage never sees a 0-executed term.
+        if shadowed and kept_count == 0:
+            continue
+        c = clause(e, False)
+        if shadowed:
+            exclusions = [
+                f'FullyQualifiedName!~{cls}::{m}' if cls else f'Name!={m}'
+                for cls, m in shadowed
+            ]
+            c = '&'.join([c] + sorted(set(exclusions)))
+        if c not in parts:
+            parts.append(c)
+    for n in attribute_names(manifest, cats, exclude_shadowed=True):
+        c = f'Name={n}'
+        if c not in parts:
+            parts.append(c)
+    for c in cats:
+        # Broad non-dedicated category clauses (e.g. Category=GpuHardware) must never override
+        # per-method exclusions and pull in dual-tagged Bench/Corpus/Footage/GpuOnScreen tests.
+        if c not in lib.DEDICATED_JOB_ONLY and c != 'GpuOnScreen' and cat_guards:
+            parts.append('&'.join([f'Category={c}'] + cat_guards))
+        else:
+            parts.append(f'Category={c}')
+    return '|'.join(parts)
+
+
+def names_filter(manifest, names, allow_cats=()):
+    """Build vstest OR-clauses for -Names tokens, excluding unrequested DEDICATED_JOB_ONLY and GpuOnScreen tests."""
+    native_entries = [e for e in manifest['entries'] if not _is_beta_host_only_entry(e)]
+    disallowed = sorted((set(lib.DEDICATED_JOB_ONLY) | {'GpuOnScreen'}) - set(allow_cats or ()))
+    cat_guards = [f'Category!={c}' for c in disallowed]
+    scanned = [t for path in _native_test_sources(lib.repo_root()) for t in lib.scan_file(path)]
+    parts = []
+    for raw in names:
+        name = (raw or '').strip()
+        if not name:
+            continue
+        nl = name.lower()
+        kept = 0
+        shadowed = set()
+        for t in scanned:
+            cls, method = t['cls'], t['method']
+            fqn = f'{cls}::{method}' if cls else method
+            if nl not in fqn.lower():
+                continue
+            effective, _best, _attrs = _effective_categories(native_entries, t)
+            if any(c in disallowed for c in effective):
+                shadowed.add((cls, method))
+            else:
+                kept += 1
+        if shadowed and kept == 0:
+            continue
+        exclusions = [
+            f'FullyQualifiedName!~{cls}::{m}' if cls else f'Name!={m}'
+            for cls, m in sorted(shadowed)
+        ]
+        c = '&'.join([f'FullyQualifiedName~{name}'] + exclusions + cat_guards)
+        if c not in parts:
+            parts.append(c)
     return '|'.join(parts)
 
 
 def names_only(filter_text, sep):
     """filter_text without its Category=/Category!= terms (terms are separated by sep: '|' for a selection, '&' for the CPU run)."""
+    if sep == '|':
+        out = []
+        for or_part in filter_text.split('|'):
+            and_parts = [p for p in or_part.split('&') if p and not p.startswith(('Category=', 'Category!='))]
+            if and_parts:
+                out.append('&'.join(and_parts))
+        return '|'.join(out)
     return sep.join(t for t in filter_text.split(sep) if not t.startswith(('Category=', 'Category!=')))
 
 
@@ -187,10 +318,7 @@ def explicit_tests_list(manifest, mode='cpu', cats=None):
             elif mode == 'gpuwarp':
                 keep = ('GpuWarp' in effective) and not excluded_from_cpu
             elif mode == 'gpu':
-                if cats is None:
-                    keep = any(c in target_cats for c in effective) and not any(c in lib.DEDICATED_JOB_ONLY for c in effective)
-                else:
-                    keep = any(c in target_cats for c in effective)
+                keep = any(c in target_cats for c in effective) and not _shadowed_out_of_gpu_cats(entries, t, target_cats)
             else:
                 raise ValueError(f'unknown mode {mode!r}')
             if keep:
@@ -219,6 +347,8 @@ def main():
     ap.add_argument('--gpu', action='store_true')
     ap.add_argument('--gpuwarp', action='store_true')
     ap.add_argument('--categories')
+    ap.add_argument('--names')
+    ap.add_argument('--allow-categories')
     ap.add_argument('--compare')
     ap.add_argument('--job-env')
     ap.add_argument('--names-only', action='store_true')
@@ -227,12 +357,26 @@ def main():
     a = ap.parse_args()
     if a.categories and not a.gpu:
         ap.error('--categories needs --gpu')
+    if a.allow_categories and not a.names:
+        ap.error('--allow-categories needs --names')
     if a.job_env:
         if a.job_env not in lib.JOB_ENV:
             ap.error(f'--job-env takes {sorted(lib.JOB_ENV)}, not {a.job_env}')
         print(';'.join(f'{k}={v}' for k, v in lib.JOB_ENV[a.job_env].items()))
         return 0
     manifest = lib.load_manifest()
+    if a.names is not None:
+        allow_cats = []
+        if a.allow_categories:
+            allow_cats = [c for c in a.allow_categories.split(',') if c]
+            bad = [c for c in allow_cats if c not in lib.EXCLUDED_FROM_CPU]
+            if bad:
+                ap.error(f'--allow-categories takes excluded categories {lib.EXCLUDED_FROM_CPU}, not {bad}')
+        text = names_filter(manifest, [n for n in a.names.split('|') if n], allow_cats=allow_cats)
+        if a.names_only:
+            text = names_only(text, '|')
+        print(text)
+        return 0
     if a.emit_tests_list:
         cats = None
         if a.gpu and a.categories:
