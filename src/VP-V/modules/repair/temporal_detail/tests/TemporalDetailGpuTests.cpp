@@ -697,6 +697,27 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 		return worst;
 	}
 
+	// TD-NONFINITE CPU parity seam (same sanctioned C++ explicit-instantiation pattern as TemporalDetailModelTests.cpp):
+	// accesses Model::CleanSlot, Model::EvaluateBlock, m_w, m_h so non-finite A.N[bi] is tested directly without editing production headers.
+	template <class Tag, typename Tag::type M> struct TdRob { friend typename Tag::type TdGrab(Tag) { return M; } };
+	struct TdEvalTag
+	{
+		using type = Detail::Eval (Model::*)(int, int, const Detail::Analysis&, const Detail::Source&, bool, double) const;
+		friend type TdGrab(TdEvalTag);
+	};
+	struct TdCleanSlotTag
+	{
+		using type = void (Model::*)(Detail::Source&, const Detail::Analysis&, const std::vector<const Detail::Source*>&,
+			const std::vector<uint8_t>&, const std::vector<uint8_t>&);
+		friend type TdGrab(TdCleanSlotTag);
+	};
+	struct TdWidthTag { using type = int Model::*; friend type TdGrab(TdWidthTag); };
+	struct TdHeightTag { using type = int Model::*; friend type TdGrab(TdHeightTag); };
+	template struct TdRob<TdEvalTag, &Model::EvaluateBlock>;
+	template struct TdRob<TdCleanSlotTag, &Model::CleanSlot>;
+	template struct TdRob<TdWidthTag, &Model::m_w>;
+	template struct TdRob<TdHeightTag, &Model::m_h>;
+
 }
 
 namespace VideoProcessorTest
@@ -1930,7 +1951,7 @@ namespace VideoProcessorTest
 					for (int y = 0; y < kH; ++y)
 						for (int x = 0; x < kW; ++x)
 						{
-							Assert::IsTrue(std::isfinite(planted[t].at(x, y)) && std::isfinite(plantedNoGuard[t].at(x, y)),
+							Assert::IsTrue(std::isfinite(planted[t].at(x, y)) && std::isfinite(plantedNoGuard[t].at(x, y)) && std::isfinite(plantedNoBudget[t].at(x, y)),
 								Wide(std::string("N = ") + names[k] + ": GPU output pixel strictly finite").c_str());
 							const bool inBilinear = x >= 16 * (bestX - 1) + 8 && x < 16 * (bestX + 1) + 8 && y >= 16 * (bestY - 1) + 8 && y < 16 * (bestY + 1) + 8;
 							// Exact kCleanBody -> kProjBody -> kTransferBody support: kCleanBody's overlapping 8x8 Hann DCT patch
@@ -1979,35 +2000,145 @@ namespace VideoProcessorTest
 					Wide(std::string("N = ") + names[k] + ": kGrainBudget renormalisation strictly bounds inBilinear amplitude below the unbudgeted negative control (deleting beta fails)").c_str());
 				Assert::AreEqual(0, outsideGuard, Wide(std::string("N = ") + names[k] + ": Leg C guard on, exact 0 px changed outside the exact causal support [16*(b-(2m+4))+8, 16*(b+(2m+4))+8)").c_str());
 			}
-			// W6B2-TD-NONFINITE-SPREAD CPU parity + non-finite negative control: run real TemporalDetail::Model on
-			// the exact same panning stream with NaN / +Inf / -Inf blockGates & clean P10g control, proving zero
-			// non-finite outputs across all frames on both GPU (above) and CPU Model.
+			// W6B2-TD-NONFINITE-SPREAD + HIGH #7 CPU Model parity:
+			// (a) Directly inject NaN / +Inf / -Inf into A.N[bi] of Detail::Analysis on frames[0] and run
+			//     Model::CleanSlot + Model::EvaluateBlock, verifying:
+			//       - finite control cleans grain (ctrlSlot.rho2[bi] < 1.0) and opens hard gates (ctrlEval.hard > 0.1);
+			//       - planted non-finite A.N[bi] yields strictly finite c1/c2/rho2 with badSlot.rho2[bi] == 1.0
+			//         (never NaN from 0 * +Inf), bit-identical rho2 on every other block, and closes all 7 gates + hard == 0.
+			// (b) Publish kP10gGrainLevel (PackCpuP10g) with NaN / +Inf / -Inf at bi into Model::Process across
+			//     all 12 frames (seq 1..12), verifying visible rejection (usedP10gLevel == false, P10gFallbacks == 12,
+			//     LastP10gFallbackWhy mentions "non-finite") and strictly finite outputs vs a finite P10g positive control.
 			{
-				const MotionPair bwd = MotionPair::Uniform(kW, kH, 16.0, -0.3, 0.0);
-				FieldMotionSource motion;
-				for (size_t t = 0; t < frames.size(); ++t) motion.SetBackward(static_cast<uint64_t>(t), bwd);
+				const size_t nb = static_cast<size_t>(bw) * static_cast<size_t>(bh);
+				const size_t bi = static_cast<size_t>(bestY) * static_cast<size_t>(bw) + static_cast<size_t>(bestX);
+
+				// (a) Direct A.N[bi] injection into Model::CleanSlot and Model::EvaluateBlock.
+				Model cpuModel(Steady());
+				Model::Tuning tune;
+				tune.templateClean = true;
+				tune.grainBudget = kGrainBudget;
+				cpuModel.SetTuning(tune);
+				(cpuModel.*TdGrab(TdWidthTag{})) = kW;
+				(cpuModel.*TdGrab(TdHeightTag{})) = kH;
+
+				const Detail::Analysis ctrlA = Detail::Analyse(frames[0], 1.0, 16);
+				Assert::AreEqual(nb, ctrlA.N.size(), L"CPU Analysis block grid matches GPU grid");
+				const std::vector<uint8_t> camBlock(nb, 0);
+				Detail::Source ctrlSlot;
+				ctrlSlot.id = 0; ctrlSlot.seq = 0; ctrlSlot.future = false;
+				ctrlSlot.s1 = ctrlA.s1; ctrlSlot.s2 = ctrlA.s2; ctrlSlot.s = ctrlA.s;
+				ctrlSlot.base = ctrlA.base; ctrlSlot.grain = ctrlA.grain;
+				ctrlSlot.N = ctrlA.N; ctrlSlot.F = ctrlA.F; ctrlSlot.q = ctrlA.q;
+				ctrlSlot.cx.assign(nb, 0.0); ctrlSlot.cy.assign(nb, 0.0); ctrlSlot.u.assign(nb, 0.0);
+				(cpuModel.*TdGrab(TdCleanSlotTag{}))(ctrlSlot, ctrlA, {}, {}, camBlock);
+				Assert::IsTrue(ctrlSlot.cleaned && ctrlSlot.rho2.size() == nb, L"finite control CleanSlot succeeds");
+				Assert::IsTrue(std::isfinite(ctrlSlot.rho2[bi]) && ctrlSlot.rho2[bi] >= 0.0 && ctrlSlot.rho2[bi] < 1.0,
+					L"finite control CleanSlot reduces grain (rho2[bi] < 1.0, non-vacuous)");
+				const Detail::Eval ctrlEval = (cpuModel.*TdGrab(TdEvalTag{}))(bestX, bestY, ctrlA, ctrlSlot, false, kHz);
+				Assert::IsTrue(ctrlEval.hard > 0.1, L"finite control EvaluateBlock opens hard gates at (bestX, bestY)");
+
+				const double dValues[3] = {
+					std::numeric_limits<double>::quiet_NaN(),
+					std::numeric_limits<double>::infinity(),
+					-std::numeric_limits<double>::infinity()
+				};
 				for (int k = 0; k < 3; ++k)
 				{
-					Model cpuModel(Steady());
-					Model::Tuning tune;
-					tune.templateClean = true;
-					tune.grainBudget = kGrainBudget;
-					cpuModel.SetTuning(tune);
+					Detail::Analysis badA = ctrlA;
+					badA.N[bi] = dValues[k];
+					Detail::Source badSlot;
+					badSlot.id = 0; badSlot.seq = 0; badSlot.future = false;
+					badSlot.s1 = badA.s1; badSlot.s2 = badA.s2; badSlot.s = badA.s;
+					badSlot.base = badA.base; badSlot.grain = badA.grain;
+					badSlot.N = badA.N; badSlot.F = badA.F; badSlot.q = badA.q;
+					badSlot.cx.assign(nb, 0.0); badSlot.cy.assign(nb, 0.0); badSlot.u.assign(nb, 0.0);
+					(cpuModel.*TdGrab(TdCleanSlotTag{}))(badSlot, badA, {}, {}, camBlock);
+					Assert::IsTrue(badSlot.cleaned && badSlot.rho2.size() == nb,
+						Wide(std::string("CPU CleanSlot succeeds for A.N = ") + names[k]).c_str());
+					for (double v : badSlot.c1.v)
+						Assert::IsTrue(std::isfinite(v), Wide(std::string("CPU CleanSlot c1 finite for A.N = ") + names[k]).c_str());
+					for (double v : badSlot.c2.v)
+						Assert::IsTrue(std::isfinite(v), Wide(std::string("CPU CleanSlot c2 finite for A.N = ") + names[k]).c_str());
+					Assert::IsTrue(std::isfinite(badSlot.rho2[bi]) && badSlot.rho2[bi] == 1.0,
+						Wide(std::string("CPU CleanSlot rho2[bi] == 1.0 (finite, never NaN from 0*+Inf) for A.N = ") + names[k]).c_str());
+					for (size_t i = 0; i < nb; ++i)
+					{
+						Assert::IsTrue(std::isfinite(badSlot.rho2[i]) && badSlot.rho2[i] >= 0.0 && badSlot.rho2[i] <= 1.0,
+							Wide(std::string("CPU CleanSlot rho2 finite in [0,1] for A.N = ") + names[k]).c_str());
+						if (i != bi)
+							Assert::AreEqual(ctrlSlot.rho2[i], badSlot.rho2[i], 0.0,
+								Wide(std::string("CPU CleanSlot rho2 bit-identical outside planted block for A.N = ") + names[k]).c_str());
+					}
+					const Detail::Eval badEval = (cpuModel.*TdGrab(TdEvalTag{}))(bestX, bestY, badA, ctrlSlot, false, kHz);
+					Assert::IsTrue(badEval.hard == 0.0 && badEval.corrGate == 0.0 && badEval.strongerGate == 0.0 &&
+						badEval.harmGate == 0.0 && badEval.hbGate == 0.0 && badEval.focusGate == 0.0 &&
+						badEval.uncGate == 0.0 && badEval.baseGate == 0.0,
+						Wide(std::string("CPU EvaluateBlock closes every gate on A.N = ") + names[k]).c_str());
+				}
+
+				// (b) Real Model::Process with kP10gGrainLevel CPU memo (finite positive control vs NaN/+Inf/-Inf poison).
+				const MotionPair bwd = MotionPair::Uniform(kW, kH, 16.0, -0.3, 0.0);
+				FieldMotionSource motion;
+				for (size_t t = 0; t < frames.size(); ++t) motion.SetBackward(static_cast<uint64_t>(t + 1u), bwd);
+				std::vector<std::vector<P10gBlockLevel>> baseP10g(frames.size());
+				for (size_t t = 0; t < frames.size(); ++t)
+				{
+					const GrainSplit::Split sp = GrainSplit::Compute(frames[t], 1.0, 16);
+					baseP10g[t].resize(nb);
+					for (size_t i = 0; i < nb; ++i)
+					{
+						baseP10g[t][i].nb = static_cast<float>(sp.N[i]);
+						baseP10g[t][i].gate = 0.0f;
+						baseP10g[t][i].retained = 0.0f;
+						baseP10g[t][i].rho1 = -1.0f;
+					}
+				}
+				auto runModelWithP10g = [&](bool poison, float badVal, Model& mOut) {
+					VpSkeleton::SkeletonMemo p10gMemo;
+					VpSkeleton::OwnerFill fill;
+					fill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+						if (req.seq == 0u || req.seq > frames.size()) return false;
+						std::vector<P10gBlockLevel> blks = baseP10g[static_cast<size_t>(req.seq - 1u)];
+						if (poison) blks[bi].nb = badVal;
+						out.bytes = PackCpuP10g(blks);
+						return true;
+					};
+					Assert::IsTrue(p10gMemo.RegisterOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Cpu,
+						VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP10gGrainLevel), std::move(fill))
+						== VpSkeleton::SkeletonMemo::Registration::Registered);
+					mOut.SetTuning(tune);
 					for (size_t t = 0; t < frames.size(); ++t)
 					{
 						Model::FrameIn in;
 						in.luma = frames[t];
-						in.seq = static_cast<uint64_t>(t);
+						in.seq = static_cast<uint64_t>(t + 1u);
 						in.contentHz = 24.0;
 						in.planeLines = 1080.0;
 						in.motion = &motion;
-						in.blockGates.assign(static_cast<size_t>((kW / 16) * (kH / 16)) * 4u, 1.0f);
-						const size_t bi = (static_cast<size_t>(bestY) * (kW / 16) + bestX) * 4u;
-						in.blockGates[bi] = values[k];
-						const Plane cpuOut = cpuModel.Process(in);
+						in.memo = &p10gMemo;
+						const Plane cpuOut = mOut.Process(in);
 						for (double v : cpuOut.v)
-							Assert::IsTrue(std::isfinite(v), Wide(std::string("CPU Model finite output for ") + names[k]).c_str());
+							Assert::IsTrue(std::isfinite(v), L"CPU Model::Process output strictly finite");
 					}
+				};
+				{
+					Model mClean(Steady());
+					runModelWithP10g(false, 0.0f, mClean);
+					Assert::AreEqual(static_cast<uint64_t>(frames.size()), mClean.P10gHits(), L"finite P10g control hits every frame");
+					Assert::AreEqual(0ull, mClean.P10gFallbacks(), L"finite P10g control has zero fallbacks");
+					Assert::IsTrue(mClean.Diag().usedP10gLevel, L"finite P10g control reports usedP10gLevel == true");
+				}
+				for (int k = 0; k < 3; ++k)
+				{
+					Model mBad(Steady());
+					runModelWithP10g(true, values[k], mBad);
+					Assert::AreEqual(0ull, mBad.P10gHits(), Wide(std::string("non-finite P10g N = ") + names[k] + " never hits").c_str());
+					Assert::AreEqual(static_cast<uint64_t>(frames.size()), mBad.P10gFallbacks(),
+						Wide(std::string("non-finite P10g N = ") + names[k] + " visibly falls back every frame").c_str());
+					Assert::IsFalse(mBad.Diag().usedP10gLevel, Wide(std::string("non-finite P10g N = ") + names[k] + " reports usedP10gLevel == false").c_str());
+					Assert::IsTrue(mBad.LastP10gFallbackWhy().find("non-finite") != std::string::npos,
+						Wide(std::string("non-finite P10g N = ") + names[k] + " fallback reason names non-finite values").c_str());
 				}
 			}
 		}

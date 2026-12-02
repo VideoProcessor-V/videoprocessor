@@ -184,8 +184,8 @@ namespace TextureRestoreModel
 	// Per-tile debug of the last processed frame.
 	struct TileDebug
 	{
-		double gG = 1, gT1 = 1, gT2 = 1, n1 = 0;   // the gains texture
-		double w = 0;                               // the focus gate
+		double gG = 1, gT1 = 1, gT2 = 1, n1 = 0, n2 = 0;   // the gains texture and adapted mid-band grain floor
+		double w = 0;                                       // the focus gate
 		double F = 0, Fref = 0, T1 = 0, T1ref = 0, T2 = 0, T2ref = 0, N1ref = 0;
 		bool restart = false;
 	};
@@ -200,8 +200,14 @@ namespace TextureRestoreModel
 	}
 
 	// Unified P11/P10 tile-level band-energy + grain-level ingestion helper shared by Model and P11CpuModel.
-	// Honors p.planeLines (via scale), p.colorDepth, p.picture (active crop bounds), and caller's blockPx
-	// (tilePx for P10/model, RegionEvidence::BlockSizeFor(y.h) for P11).
+	// Honors p.planeLines (via scale), p.colorDepth, p.picture (active crop bounds), and caller's blockPx:
+	//  - Model::Advance passes blockPx = tilePx (= TilePx(scale), 16 at <= 2160p, 32 at 4K) so resolution-independent
+	//    synthetic CPU unit tests (kH = 128) match kGrainLaw.blockPx and 4x4 sub-block calibration kGrainCal1 = 2.2.
+	//  - P11CpuModel::AdvanceP11 passes blockPx = RegionEvidence::BlockSizeFor(y.h) so the GPU parity twin matches
+	//    live P11 (re_s2/re_s4) block geometry in TextureRestore.cpp and P11TestMemoRig.h 1:1.
+	// When PictureBounds crops out letterbox bars (hasPic == true), active-picture masking mirrors GPU GrainSplitGpu.cpp
+	// (HALF/DOWN clamped to active rect, STATS/REDUCE excluding outside-active pixels and sub-blocks, NMIN 5x5 min and
+	// LEVEL NLF restricted strictly to active blocks [abx0, abx1) x [aby0, aby1)) so bars never poison sp.N near crop borders.
 	struct IngestedTileStats
 	{
 		TileGrid energy;   // (E1, E2, E3, 0) per tile (scaled by eScale)
@@ -225,20 +231,166 @@ namespace TextureRestoreModel
 		const int ax1 = hasPic ? (pic[2] + 1) : y.w;
 		const int ay1 = hasPic ? (pic[3] + 1) : y.h;
 
-		GrainSplit::Plane pl(y.w, y.h);
-		for (int yy = 0; yy < y.h; ++yy)
-		{
-			const int cy = hasPic ? (std::max)(ay0, (std::min)(ay1 - 1, yy)) : yy;
-			for (int xx = 0; xx < y.w; ++xx)
-			{
-				const int cx = hasPic ? (std::max)(ax0, (std::min)(ax1 - 1, xx)) : xx;
-				pl.at(xx, yy) = y.at(cx, cy);
-			}
-		}
-
 		GrainSplit::Params gsLaw = GrainSplit::DefaultParams();
 		gsLaw.sourceBits = p.colorDepth;
-		const GrainSplit::Split sp = GrainSplit::Compute(pl, scale, blockPx, gsLaw);
+
+		const RegionEvidence::Grid pg = RegionEvidence::MakeGrid(y.w, y.h, blockPx);
+		const size_t nb = pg.Count();
+		std::vector<double> spN(nb, std::numeric_limits<double>::quiet_NaN());
+		std::vector<double> spE1(nb, 0.0), spE2(nb, 0.0), spE3(nb, 0.0);
+
+		if (!hasPic)
+		{
+			GrainSplit::Plane pl(y.w, y.h);
+			for (int yy = 0; yy < y.h; ++yy)
+				for (int xx = 0; xx < y.w; ++xx)
+					pl.at(xx, yy) = y.at(xx, yy);
+			const GrainSplit::Split sp = GrainSplit::Compute(pl, scale, blockPx, gsLaw);
+			spN = sp.N;
+			spE1 = sp.e1;
+			spE2 = sp.e2;
+			spE3 = sp.e3;
+		}
+		else
+		{
+			// Mirror GrainSplitGpu.cpp active-rect masking 1:1 (never replicate bar edges into zero-gradient blocks).
+			const int aw = ax1 - ax0, ah = ay1 - ay0;
+			GrainSplit::Plane actPl(aw, ah);
+			for (int yy = 0; yy < ah; ++yy)
+				for (int xx = 0; xx < aw; ++xx)
+					actPl.at(xx, yy) = y.at(ax0 + xx, ay0 + yy);
+			const GrainSplit::Plane g1Act = GrainSplit::Gauss(actPl, gsLaw.sigmaFine * scale);
+
+			const int hw = static_cast<int>(VpUnit::HalfLuma::HalfDim(static_cast<uint32_t>(y.w)));
+			const int hh = static_cast<int>(VpUnit::HalfLuma::HalfDim(static_cast<uint32_t>(y.h)));
+			int ahx0 = 0, ahx1 = hw, ahy0 = 0, ahy1 = hh;
+			if (ax0 > 0 || ax1 < y.w)
+			{
+				ahx0 = (std::max)(0, (std::min)(hw - 1, ax0 / 2));
+				ahx1 = (std::max)(ahx0 + 1, (std::min)(hw, (ax1 + 1) / 2));
+			}
+			if (ay0 > 0 || ay1 < y.h)
+			{
+				ahy0 = (std::max)(0, (std::min)(hh - 1, ay0 / 2));
+				ahy1 = (std::max)(ahy0 + 1, (std::min)(hh, (ay1 + 1) / 2));
+			}
+			GrainSplit::Plane yhAct(ahx1 - ahx0, ahy1 - ahy0);
+			for (int j = ahy0; j < ahy1; ++j)
+			{
+				const int y0h = (std::max)(ay0, (std::min)(ay1 - 1, VpUnit::HalfLuma::Tap0(j, y.h)));
+				const int y1h = (std::max)(ay0, (std::min)(ay1 - 1, VpUnit::HalfLuma::Tap1(j, y.h)));
+				for (int i = ahx0; i < ahx1; ++i)
+				{
+					const int x0h = (std::max)(ax0, (std::min)(ax1 - 1, VpUnit::HalfLuma::Tap0(i, y.w)));
+					const int x1h = (std::max)(ax0, (std::min)(ax1 - 1, VpUnit::HalfLuma::Tap1(i, y.w)));
+					yhAct.at(i - ahx0, j - ahy0) = VpUnit::HalfLuma::MeanF(
+						y.at(x0h, y0h), y.at(x1h, y0h), y.at(x0h, y1h), y.at(x1h, y1h));
+				}
+			}
+			const GrainSplit::Plane gbhAct = GrainSplit::V3HalfBlur(yhAct, gsLaw.sigmaBase * scale);
+			const GrainSplit::Plane g6hAct = GrainSplit::V3HalfBlur(yhAct, gsLaw.sigmaLow * scale);
+			auto lowAtAct = [&](const GrainSplit::Plane& hAct, int px, int py) {
+				const double hx = (static_cast<double>(px) + 0.5) * 0.5 - 0.5;
+				const double hy = (static_cast<double>(py) + 0.5) * 0.5 - 0.5;
+				const int i0 = static_cast<int>(std::floor(hx)), j0 = static_cast<int>(std::floor(hy));
+				const double fx = hx - i0, fy = hy - j0;
+				auto fetch = [&](int ix, int iy) {
+					const int cx = (std::max)(ahx0, (std::min)(ahx1 - 1, ix)) - ahx0;
+					const int cy = (std::max)(ahy0, (std::min)(ahy1 - 1, iy)) - ahy0;
+					return hAct.at(cx, cy);
+				};
+				const double top = fetch(i0, j0) + (fetch(i0 + 1, j0) - fetch(i0, j0)) * fx;
+				const double bot = fetch(i0, j0 + 1) + (fetch(i0 + 1, j0 + 1) - fetch(i0, j0 + 1)) * fx;
+				return top + (bot - top) * fy;
+			};
+
+			GrainSplit::Plane d1Act(aw, ah), d2Act(aw, ah), d3Act(aw, ah), dAct(aw, ah);
+			for (int yy = 0; yy < ah; ++yy)
+				for (int xx = 0; xx < aw; ++xx)
+				{
+					const double gb = lowAtAct(gbhAct, ax0 + xx, ay0 + yy);
+					const double g6 = lowAtAct(g6hAct, ax0 + xx, ay0 + yy);
+					const double g1v = g1Act.at(xx, yy);
+					const double d1v = actPl.at(xx, yy) - g1v;
+					const double d2v = g1v - gb;
+					d1Act.at(xx, yy) = d1v;
+					d2Act.at(xx, yy) = d2v;
+					d3Act.at(xx, yy) = gb - g6;
+					dAct.at(xx, yy) = d1v + d2v;
+				}
+
+			const int abx0 = (std::max)(0, (std::min)(pg.gw - 1, ax0 / blockPx));
+			const int aby0 = (std::max)(0, (std::min)(pg.gh - 1, ay0 / blockPx));
+			const int abx1 = (std::max)(abx0 + 1, (std::min)(pg.gw, (ax1 + blockPx - 1) / blockPx));
+			const int aby1 = (std::max)(aby0 + 1, (std::min)(pg.gh, (ay1 + blockPx - 1) / blockPx));
+			std::vector<double> quiet(nb, 0.0);
+			for (int by = aby0; by < aby1; ++by)
+				for (int bx = abx0; bx < abx1; ++bx)
+				{
+					std::vector<double> e;
+					double s1 = 0.0, s2 = 0.0, s3 = 0.0;
+					int cnt = 0;
+					for (int sj = 0; sj < gsLaw.subBlocks; ++sj)
+						for (int si = 0; si < gsLaw.subBlocks; ++si)
+						{
+							const int sx0 = (std::max)(ax0, bx * blockPx + si * blockPx / gsLaw.subBlocks);
+							const int sx1 = (std::min)(ax1, bx * blockPx + (si + 1) * blockPx / gsLaw.subBlocks);
+							const int sy0 = (std::max)(ay0, by * blockPx + sj * blockPx / gsLaw.subBlocks);
+							const int sy1 = (std::min)(ay1, by * blockPx + (sj + 1) * blockPx / gsLaw.subBlocks);
+							if (sx1 <= sx0 || sy1 <= sy0) continue;
+							double sum = 0.0;
+							for (int yy = sy0; yy < sy1; ++yy)
+								for (int xx = sx0; xx < sx1; ++xx)
+								{
+									const double dv = dAct.at(xx - ax0, yy - ay0);
+									const double v1 = d1Act.at(xx - ax0, yy - ay0);
+									const double v2 = d2Act.at(xx - ax0, yy - ay0);
+									const double v3 = d3Act.at(xx - ax0, yy - ay0);
+									sum += dv * dv;
+									s1 += v1 * v1; s2 += v2 * v2; s3 += v3 * v3;
+									++cnt;
+								}
+							e.push_back(sum / static_cast<double>((sx1 - sx0) * (sy1 - sy0)));
+						}
+					std::sort(e.begin(), e.end());
+					const size_t nq = (std::min)(e.size(), static_cast<size_t>((std::max)(1, gsLaw.quietSubBlocks)));
+					double mq = 0.0;
+					for (size_t k = 0; k < nq; ++k) mq += e[k];
+					const size_t idx = static_cast<size_t>(by) * static_cast<size_t>(pg.gw) + static_cast<size_t>(bx);
+					quiet[idx] = nq ? gsLaw.grainCal * mq / static_cast<double>(nq) : 0.0;
+					const double invC = 1.0 / static_cast<double>((std::max)(cnt, 1));
+					spE1[idx] = s1 * invC;
+					spE2[idx] = s2 * invC;
+					spE3[idx] = s3 * invC;
+				}
+			const size_t actCount = static_cast<size_t>(abx1 - abx0) * static_cast<size_t>(aby1 - aby0);
+			std::vector<double> actN(actCount, 0.0), actQuiet(actCount, 0.0), actLuma(actCount, 0.0);
+			size_t kAct = 0;
+			for (int by = aby0; by < aby1; ++by)
+				for (int bx = abx0; bx < abx1; ++bx)
+				{
+					double m = 1e300;
+					for (int j = -gsLaw.neighbourhood; j <= gsLaw.neighbourhood; ++j)
+						for (int i = -gsLaw.neighbourhood; i <= gsLaw.neighbourhood; ++i)
+						{
+							const int qx = (std::max)(abx0, (std::min)(abx1 - 1, bx + i));
+							const int qy = (std::max)(aby0, (std::min)(aby1 - 1, by + j));
+							m = (std::min)(m, quiet[static_cast<size_t>(qy) * static_cast<size_t>(pg.gw) + static_cast<size_t>(qx)]);
+						}
+					const size_t idx = static_cast<size_t>(by) * static_cast<size_t>(pg.gw) + static_cast<size_t>(bx);
+					actN[kAct] = m;
+					actQuiet[kAct] = quiet[idx];
+					const int lx = (std::max)(ax0, (std::min)(ax1 - 1, bx * blockPx + blockPx / 2));
+					const int ly = (std::max)(ay0, (std::min)(ay1 - 1, by * blockPx + blockPx / 2));
+					actLuma[kAct] = lowAtAct(gbhAct, lx, ly);
+					++kAct;
+				}
+			GrainSplit::ApplyLevelCap(actN, actQuiet, actLuma, gsLaw, false);
+			kAct = 0;
+			for (int by = aby0; by < aby1; ++by)
+				for (int bx = abx0; bx < abx1; ++bx)
+					spN[static_cast<size_t>(by) * static_cast<size_t>(pg.gw) + static_cast<size_t>(bx)] = actN[kAct++];
+		}
 
 		float n1F = 0.0f, n2F = 0.0f, rhoF = 0.0f;
 		TextureRestore::BandWhiteShares(scale, n1F, n2F, rhoF);
@@ -246,7 +398,6 @@ namespace TextureRestoreModel
 		out.n2Share = static_cast<double>(n2F);
 		out.rhoW = static_cast<double>(rhoF);
 
-		const RegionEvidence::Grid pg = RegionEvidence::MakeGrid(y.w, y.h, blockPx);
 		for (int ty = 0; ty < th; ++ty)
 			for (int tx = 0; tx < tw; ++tx)
 			{
@@ -275,13 +426,13 @@ namespace TextureRestoreModel
 						const int qx = (std::max)(0, (std::min)(pg.gw - 1, bx));
 						const int qy = (std::max)(0, (std::min)(pg.gh - 1, by));
 						const size_t idx = static_cast<size_t>(qy) * static_cast<size_t>(pg.gw) + static_cast<size_t>(qx);
-						const double nb = sp.N[idx];
-						if (std::isfinite(nb) && nb >= 0.0 && std::isfinite(sp.e1[idx]) && std::isfinite(sp.e2[idx]) && std::isfinite(sp.e3[idx]))
+						const double nbv = spN[idx];
+						if (std::isfinite(nbv) && nbv >= 0.0 && std::isfinite(spE1[idx]) && std::isfinite(spE2[idx]) && std::isfinite(spE3[idx]))
 						{
-							e1Acc += area * (std::max)(0.0, sp.e1[idx]);
-							e2Acc += area * (std::max)(0.0, sp.e2[idx]);
-							e3Acc += area * (std::max)(0.0, sp.e3[idx]);
-							nAcc += area * nb;
+							e1Acc += area * (std::max)(0.0, spE1[idx]);
+							e2Acc += area * (std::max)(0.0, spE2[idx]);
+							e3Acc += area * (std::max)(0.0, spE3[idx]);
+							nAcc += area * nbv;
 							aAcc += area;
 						}
 					}
@@ -300,30 +451,37 @@ namespace TextureRestoreModel
 		return out;
 	}
 
-	// Exact discrete Parseval + D2 order-statistic soft-grain adaptation (mirrors TextureRestore.cpp::REF_BODY 1:1).
+	// Continuous discrete Parseval + D2 order-statistic soft-grain adaptation (mirrors TextureRestore.cpp::REF_BODY 1:1).
 	template <typename T>
-	inline void AdaptSoftGrain(T qBest, T qE1, T qE2, T gtX, T gtY, T whiteSum, T whiteW2, T rhoW, T& sN1, T& sN2, T& g2Local)
+	inline void AdaptSoftGrain(T qBest, T qE1, T qE2, T gtX, T gtY, T whiteSum, T whiteW2, T rhoW, T sigFloor, T& sN1, T& sN2, T& g2Local)
 	{
 		g2Local = gtY;
 		if (!(qBest > T(0))) return;
 		const T f1 = qE1 / qBest;
 		const T f2 = qE2 / qBest;
 		const T cal2Ratio = static_cast<T>(TextureRestore::kGrainCal2 / TextureRestore::kGrainCal1);
+		const T excess = static_cast<T>(TextureRestore::kGrainExcess);
+		const T sigLo = static_cast<T>(TextureRestore::kTextureSigLo);
 		const T tSoft = (std::max)(T(0), (f2 - whiteW2) / (std::max)(T(1) - whiteW2, T(1e-6)));
 		const T calD = T(1) + tSoft * (cal2Ratio - T(1));
 		const T rhoEff = rhoW + tSoft * (T(1) - rhoW);
-		const T denomEff = T(1) + T(2) * rhoEff * std::sqrt(f1 * f2);
+		const T denomEff = T(1) + T(2) * rhoEff * std::sqrt((std::max)(T(0), f1 * f2));
+		auto smooth01 = [](T lo, T hi, T x) {
+			const T t = (std::max)(T(0), (std::min)(T(1), (x - lo) / (hi - lo)));
+			return t * t * (T(3) - T(2) * t);
+		};
 		const T gtN = (gtX + gtY) / whiteSum;
-		if (f2 > whiteW2)
-			g2Local = (std::max)(gtY, gtN * cal2Ratio * f2);
+		if (gtN > T(0))
+			g2Local = (std::max)(gtY, (gtN * calD / denomEff) * f2);
 		const T sNSum = sN1 + sN2;
 		if (sNSum > T(0))
 		{
 			const T sNTotal = sNSum / whiteSum;
-			if (qBest <= static_cast<T>(TextureRestore::kGrainExcess) * sNTotal * calD)
-				sN1 = (std::min)(sN1, (sNTotal / denomEff) * f1);
-			if (f2 > whiteW2)
-				sN2 = (std::max)(sN2, sNTotal * cal2Ratio * f2);
+			const T gDom = T(1) - smooth01(excess, excess + sigLo, (qBest * denomEff) / (std::max)(sNTotal * calD + sigFloor, T(1e-30)));
+			const T sn1Target = (std::min)(sN1, (sNTotal * calD / denomEff) * f1);
+			const T sn2Target = (std::max)(sN2, (std::max)((sNTotal * calD / denomEff) * f2, qE2));
+			sN1 = sN1 + (sn1Target - sN1) * gDom;
+			sN2 = sN2 + (sn2Target - sN2) * gDom;
 		}
 	}
 
@@ -454,10 +612,12 @@ namespace TextureRestoreModel
 		{
 			using namespace TextureRestore;
 			// Match kGrainLaw.blockPx (tilePx = 16 at <= 2160 lines): GrainSplit's 4x4 sub-block
-			// calibration (kGrainCal1 = 2.2) assumes 4x4 px sub-blocks.
+			// calibration (kGrainCal1 = 2.2) assumes 4x4 px sub-blocks. (P11CpuModel below uses
+			// RegionEvidence::BlockSizeFor(y.h) to mirror live GPU P11 re_s2/re_s4 grid geometry.)
 			const IngestedTileStats ing = IngestBandStats(y, b.scale, tilePx, p, tw, th, tilePx, 1.0);
 			const double whiteSum = ing.n1Share + ing.n2Share;
 			const double whiteW2 = ing.n2Share / (std::max)(whiteSum, 1e-6);
+			const double whiteR21 = ing.n2Share / (std::max)(ing.n1Share, 1e-6);
 			const double rhoW = ing.rhoW;
 
 			int pic[4] = {};
@@ -498,12 +658,17 @@ namespace TextureRestoreModel
 					grain.at(tx, ty).z = chgAcc * invL;
 				}
 			const double allow = MeanAllowanceCodes(p.bitrateQuality, p.colorDepth);
+			const double eight = EightBitStep(p.colorDepth);
+			const double fg = std::pow(kGrainFloorCodes8 * eight, 2.0), ft = std::pow(kTextureFloorCodes8 * eight, 2.0);
+			const double sf = std::pow(CodingNoiseCodes8(p.bitrateQuality) * eight, 2.0);   // texture evidence: above grain and coding noise
 			// Mirror TextureRestore.cpp::REF_BODY: adapt Parseval white-noise band shares to spatially correlated
 			// (soft/optical) grain using the quietest valid tile in the 5x5 neighbourhood (kGrainNeighbourhood).
 			std::vector<double> tileQBest(static_cast<size_t>(tw) * th, -1.0);
 			std::vector<double> tileQE1(static_cast<size_t>(tw) * th, 0.0);
 			std::vector<double> tileQE2(static_cast<size_t>(tw) * th, 0.0);
 			std::vector<double> tileG2Local(static_cast<size_t>(tw) * th, 0.0);
+			std::vector<double> tileN1(static_cast<size_t>(tw) * th, 0.0);
+			std::vector<double> tileN2(static_cast<size_t>(tw) * th, 0.0);
 			for (int ty = 0; ty < th; ++ty)
 				for (int tx = 0; tx < tw; ++tx)
 				{
@@ -521,22 +686,23 @@ namespace TextureRestoreModel
 					tileQBest[idx] = qBest;
 					tileQE1[idx] = qE1;
 					tileQE2[idx] = qE2;
-					double dummyN1 = gt.x, dummyN2 = gt.y, g2Loc = gt.y;
+					double n1Loc = gt.x, n2Loc = gt.y, g2Loc = gt.y;
 					if (gt.x >= 0.0)
-						AdaptSoftGrain(qBest, qE1, qE2, gt.x, gt.y, whiteSum, whiteW2, rhoW, dummyN1, dummyN2, g2Loc);
+						AdaptSoftGrain(qBest, qE1, qE2, gt.x, gt.y, whiteSum, whiteW2, rhoW, sf, n1Loc, n2Loc, g2Loc);
+					tileN1[idx] = n1Loc;
+					tileN2[idx] = n2Loc;
 					tileG2Local[idx] = g2Loc;
 				}
 			const double dec = Decay(p.sourceHz);
 			// A tile's low band changed: its change energy above the coding allowance plus the
-			// mid band's grain level times kLowChangeNoise (including carried previous-frame grain
-			// variance old.x * f2 so coarse I->B grain stripping never falsely restarts static tiles,
-			// plus exact fade AC allowance on confirmed fades).
-			auto changed = [&](int tx, int ty, double prevGrainX, double fadeChgAllow = 0.0) {
+			// mid band's grain level times kLowChangeNoise (transferring carried previous-frame fine
+			// grain old.x via the adapted physical band ratio sN2 / sN1 so coarse I->B grain stripping
+			// never falsely restarts static tiles, plus exact fade AC allowance on confirmed fades).
+			auto changed = [&](int tx, int ty, double prevGrainX, double sN1, double sN2, double fadeChgAllow = 0.0) {
 				const size_t tidx = static_cast<size_t>(ty) * tw + tx;
 				const Vec4& g = grain.at(tx, ty);
-				const double g2Chg = tileQBest[tidx] > 0.0
-					? (std::max)(tileG2Local[tidx], prevGrainX * (tileQE2[tidx] / tileQBest[tidx]))
-					: tileG2Local[tidx];
+				const double bandRatio = (sN1 > 1e-6 * fg) ? (sN2 / sN1) : whiteR21;
+				const double g2Chg = (std::max)(tileG2Local[tidx], prevGrainX * bandRatio);
 				return g.z > allow * allow + kLowChangeNoise * g2Chg + fadeChgAllow;
 			};
 			// FRAME: cut / fade.
@@ -555,7 +721,8 @@ namespace TextureRestoreModel
 							const double prevGrainX = Carry(tx, ty, p, field, u, v)
 								? (field ? ref.bilinear(u, v).x : ref.at(tx, ty).x) * dec
 								: 0.0;
-							if (changed(tx, ty, prevGrainX)) nchanged += 1.0;
+							const size_t tidx = static_cast<size_t>(ty) * tw + tx;
+							if (changed(tx, ty, prevGrainX, tileN1[tidx], tileN2[tidx])) nchanged += 1.0;
 						}
 					}
 				const double mean = sum / (std::max)(count, 1.0);
@@ -590,9 +757,6 @@ namespace TextureRestoreModel
 				else { m2 = m1; m1 = mean; hist = (std::min)(hist + 1, 2); }
 			}
 			// REF: smoothed current statistics, references, gains.
-			const double eight = EightBitStep(p.colorDepth);
-			const double fg = std::pow(kGrainFloorCodes8 * eight, 2.0), ft = std::pow(kTextureFloorCodes8 * eight, 2.0);
-			const double sf = std::pow(CodingNoiseCodes8(p.bitrateQuality) * eight, 2.0);   // texture evidence: above grain and coding noise
 			TileGrid newRef(tw, th), newGains(tw, th);
 			debug.assign(static_cast<size_t>(tw) * th, TileDebug());
 			static const double k3[3] = { 0.25, 0.5, 0.25 };
@@ -624,7 +788,7 @@ namespace TextureRestoreModel
 						const size_t tidx = static_cast<size_t>(ty) * tw + tx;
 						const Vec4& gt = grain.at(tx, ty);
 						double g2Dummy = gt.y;
-						AdaptSoftGrain(tileQBest[tidx], tileQE1[tidx], tileQE2[tidx], gt.x, gt.y, whiteSum, whiteW2, rhoW, sN1, sN2, g2Dummy);
+						AdaptSoftGrain(tileQBest[tidx], tileQE1[tidx], tileQE2[tidx], gt.x, gt.y, whiteSum, whiteW2, rhoW, sf, sN1, sN2, g2Dummy);
 					}
 					const double T1 = (std::max)(0.0, sE1 - kGrainExcess * sN1);
 					const double T2 = (std::max)(0.0, sE2 - kGrainExcess * sN2);
@@ -644,7 +808,7 @@ namespace TextureRestoreModel
 							const double fadeK = std::sqrt(Clamp(keep2, 1e-6, 1.0));
 							const double fadeRatio = (1.0 - fadeK) / fadeK;
 							const double fadeChgAllow = fadeRatio * fadeRatio * sE3;
-							if (changed(tx, ty, old.x, fadeChgAllow)) restart = true;
+							if (changed(tx, ty, old.x, sN1, sN2, fadeChgAllow)) restart = true;
 							if (F < kPullLo * old.w) restart = true;
 							if (T2 + ft < kMidLossLo * (old.z + ft)) restart = true;
 						}
@@ -666,7 +830,7 @@ namespace TextureRestoreModel
 					Vec4& g = newGains.at(tx, ty);
 					g.x = gG; g.y = gT1; g.z = gT2; g.w = sN1;
 					TileDebug& d = debug[static_cast<size_t>(ty) * tw + tx];
-					d.gG = gG; d.gT1 = gT1; d.gT2 = gT2; d.n1 = sN1; d.w = w;
+					d.gG = gG; d.gT1 = gT1; d.gT2 = gT2; d.n1 = sN1; d.n2 = sN2; d.w = w;
 					d.F = F; d.Fref = r.w; d.T1 = T1; d.T1ref = r.y; d.T2 = T2; d.T2ref = r.z; d.N1ref = r.x;
 					d.restart = restart;
 				}
@@ -870,10 +1034,13 @@ namespace TextureRestoreModel
 			const double cu = 64.0 / 65535.0;
 			const double codeStep = cu * std::pow(2.0, p.colorDepth - 10);
 			const double p11EScale = codeStep * codeStep;
+			// Mirror live GPU P11 re_s2/re_s4 block size (RegionEvidence::BlockSizeFor(y.h), matching TextureRestore.cpp
+			// and P11TestMemoRig.h 1:1; Model::Advance above uses tilePx for resolution-independent synthetic tests).
 			const int p11B = RegionEvidence::BlockSizeFor(y.h);
 			const IngestedTileStats ing = IngestBandStats(y, scale, p11B, p, tw, th, tilePx, p11EScale);
 			const float whiteSum = static_cast<float>(ing.n1Share + ing.n2Share);
 			const float whiteW2 = static_cast<float>(ing.n2Share) / (std::max)(whiteSum, 1e-6f);
+			const float whiteR21 = static_cast<float>(ing.n2Share) / (std::max)(static_cast<float>(ing.n1Share), 1e-6f);
 			const float rhoW = static_cast<float>(ing.rhoW);
 
 			int pic[4] = {};
@@ -987,7 +1154,7 @@ namespace TextureRestoreModel
 							}
 						}
 					float g2Local = gt.y;
-					AdaptSoftGrain(qBest, qE1, qE2, gt.x, gt.y, whiteSum, whiteW2, rhoW, sN1, sN2, g2Local);
+					AdaptSoftGrain(qBest, qE1, qE2, gt.x, gt.y, whiteSum, whiteW2, rhoW, sigFloor, sN1, sN2, g2Local);
 					const float T1 = (std::max)(0.0f, sE1 - static_cast<float>(kGrainExcess) * sN1);
 					const float T2 = (std::max)(0.0f, sE2 - static_cast<float>(kGrainExcess) * sN2);
 					const float F = T2 / (T2 + sE3 + ft);
@@ -1026,7 +1193,8 @@ namespace TextureRestoreModel
 							const float fadeK = std::sqrt((std::max)(1e-6f, (std::min)(1.0f, fadeKeep2)));
 							const float fadeRatio = (1.0f - fadeK) / fadeK;
 							const float fadeChgAllow = fadeRatio * fadeRatio * sE3;
-							const float g2Chg = qBest > 0.0f ? (std::max)(g2Local, old.x * (qE2 / qBest)) : g2Local;
+							const float bandRatio = (sN1 > 1e-6f * fg) ? (sN2 / sN1) : whiteR21;
+							const float g2Chg = (std::max)(g2Local, old.x * bandRatio);
 							if (gt.z > allow2 + static_cast<float>(kLowChangeNoise) * g2Chg + fadeChgAllow) restart = true;
 							if (F < static_cast<float>(kPullLo) * old.w) restart = true;
 							if (T2 + ft < static_cast<float>(kMidLossLo) * (old.z + ft)) restart = true;

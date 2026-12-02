@@ -3067,7 +3067,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		// B7 M-5 / PROD-BUG-10 + Audit HIGH #5: VpDebander uses one unified luma P10 scale at both 1080p (1.0)
 		// and 4K (2.0 = BlockSizeFor(2160)/16.0), independent of LaneBound():
 		//  - analysis_lane=on reuses the canonical lane P10 slot with 0 duplicate owner fills;
-		//  - analysis_lane=off produces bit-identical output to analysis_lane=on at BOTH 1080p and 4K;
+		//  - analysis_lane=off produces bit-identical output to analysis_lane=on at 720p, 1080p, and 4K;
 		//  - negative control: mismatched 12-bit codeUnit misses the 10-bit lane slot and invokes owner fill.
 		BEGIN_TEST_METHOD_ATTRIBUTE(LaneBoundDebanderMatchesLaneP10ScaleWithoutDuplicateOwnerFill)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
@@ -3103,8 +3103,9 @@ if (p.x < sz.x && p.y < sz.y) {
 
 			struct ResCase { const char* name; int w, h; double radiusScale; double expectedScale; };
 			const ResCase cases[] = {
-				{ "1080p", 64, 1080, 1.0, 1.0 },
-				{ "4K",    64, 2160, 2.0, 2.0 },
+				{ "720p",  64,  720, 720.0 / 1080.0, 0.5 },
+				{ "1080p", 64, 1080, 1.0,            1.0 },
+				{ "4K",    64, 2160, 2.0,            2.0 },
 			};
 
 			for (const ResCase& rc : cases)
@@ -3116,7 +3117,7 @@ if (p.x < sz.x && p.y < sz.y) {
 					ExtendedRangeGpuProbe::ToWide(std::string(rc.name) + ": canonical lane scale matches BlockSizeFor(H)/16").c_str());
 
 				// Non-trivial shallow banded gradient + mild grain so deband output is non-vacuous.
-				std::mt19937 rng(rc.h == 2160 ? 2160u : 1080u);
+				std::mt19937 rng(static_cast<unsigned>(rc.h));
 				std::uniform_int_distribution<int> jitter(-2, 2);
 				std::vector<uint16_t> srcData(static_cast<size_t>(W) * H);
 				for (int y = 0; y < H; ++y)

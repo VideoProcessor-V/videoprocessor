@@ -15,6 +15,15 @@
 #include <VP-V/core/ChromaSiting.h>
 #include <VP-V/core/LumaWeights.h>
 #include <VP-V/core/PipelineSlots.h>
+#include <VP-V/core/Products.h>
+#include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/SlotRegistry.h>
+#include <VP-V/core/hub/CurrentFrame.h>
+#include <VP-V/core/hub/ExtensionHub.h>
+#include <VP-V/modules/control/skeleton/SkeletonFacts.h>
+#include <VP-V/modules/motion/estimation/P3FieldFill.h>
+#include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
+#include <VP-V/modules/repair/grain_split/P10gFacts.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
 #include <VP-V/modules/scaling/route_4k/Route4k.h>
 #include <VP-V/modules/scaling/shared/HybridBlend.h>
@@ -30,7 +39,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -102,7 +113,7 @@ namespace Route4kTestsNs
 
 	bool DownloadFloatComponents(pl_gpu gpu, pl_tex tex, int expectedComponents, std::vector<float>& out)
 	{
-		if (!gpu || !tex || !tex->params.format)
+		if (!gpu || !tex || !tex->params.format || !tex->params.blit_src)
 			return false;
 		const pl_fmt fmt = tex->params.format;
 		if (fmt->type != PL_FMT_FLOAT || fmt->component_depth[0] != 32 || fmt->num_components != expectedComponents)
@@ -1964,6 +1975,601 @@ namespace Route4kTestsNs
 					(L"HIGH #4 negative control: without active crop, bar P10g block must bleed into rows [32,48), diff=" +
 						std::to_wstring(maxUncroppedBleedDiff)).c_str());
 			}
+		}
+
+		// CRITICAL #2 (WARP GPU): on a 2x rebased frame (srcW x srcH = 64x64, deliveredW x deliveredH = 128x128),
+		// kP10gGrainLevel is computed on the delivered raster (8x8 blocks of 16px). Route4k MUST map output UV
+		// with deliveredW x deliveredH so bottom-right output samples bottom-right p10g_tex (with live GPU negative
+		// control proving the old {srcW, srcH} mapping reads top-left quadrant in bottom-right output!).
+		BEGIN_TEST_METHOD_ATTRIBUTE(RebasedP10gSamplesDeliveredQuadrantsNotTopLeft)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RebasedP10gSamplesDeliveredQuadrantsNotTopLeft)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create WARP libplacebo device");
+			pl_gpu gpu = dev.Gpu();
+
+			const int sw = 64, sh = 64;
+			const int delivW = sw * 2, delivH = sh * 2;
+			const int dw = delivW, dh = delivH;
+			const int blkPx = 16;
+			const int bw = delivW / blkPx, bh = delivH / blkPx;   // 8 x 8 delivered-raster P10g blocks
+			pl_fmt r32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
+			pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsTrue(r32f && rgba32f);
+
+			std::vector<float> yIn(static_cast<size_t>(sw) * sh, 0.5f);
+			for (int y = 0; y < sh; ++y)
+				for (int x = 0; x < sw; ++x)
+					yIn[static_cast<size_t>(y) * sw + x] = (((x / 2) + (y / 2)) & 1) ? 0.75f : 0.25f;
+			pl_tex_params tp{};
+			tp.w = sw; tp.h = sh; tp.format = r32f; tp.sampleable = true; tp.initial_data = yIn.data();
+			TexGuard yTex(gpu, pl_tex_create(gpu, &tp));
+			Assert::IsNotNull(yTex.tex);
+
+			// Distinct quadrant grain levels in the 8x8 delivered P10g map:
+			//   top-left (bx < 4, by < 4):     N_b = 0.0   -> g = 1.0 (sharp)
+			//   bottom-right (bx >= 4, by >= 4): N_b = 400.0 -> g = 0.0 (safe)
+			//   top-right (bx >= 4, by < 4):   N_b = 400.0 -> g = 0.0 (safe)
+			//   bottom-left (bx < 4, by >= 4): N_b = 0.0   -> g = 1.0 (sharp)
+			std::vector<float> p10gData(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+			for (int by = 0; by < bh; ++by)
+				for (int bx = 0; bx < bw; ++bx)
+				{
+					const size_t idx = (static_cast<size_t>(by) * bw + bx) * 4u;
+					p10gData[idx + 0u] = (bx >= bw / 2) ? 400.0f : 0.0f;
+					p10gData[idx + 3u] = 1.0f;
+				}
+			pl_tex_params gp{};
+			gp.w = bw; gp.h = bh; gp.format = rgba32f; gp.sampleable = true; gp.initial_data = p10gData.data();
+			TexGuard p10gTex(gpu, pl_tex_create(gpu, &gp));
+			Assert::IsNotNull(p10gTex.tex);
+
+			Route4k::Config cfg;
+			cfg.mode = Route4k::Mode::RebasedOnly;
+			cfg.wBase = 1.0f;
+			Assert::IsTrue(Route4k::ParseKernel("lanczos3", cfg.sharpFilter));
+			Assert::IsTrue(Route4k::ParseKernel("hermite", cfg.safeFilter));
+			cfg.sharpAntiring = 0.0f;
+			cfg.safeAntiring = 0.0f;
+			cfg.preferFloat32 = true;
+			const Route4k::PlanResult plan = Route4k::Plan(sw, sh, delivW, delivH, dw, dh, true, true, false, cfg);
+			Assert::IsTrue(plan.shouldRun);
+
+			ScalerPass::Module sharpRef, safeRef;
+			ScalerGuard sg1(gpu, sharpRef), sg2(gpu, safeRef);
+			const ScalerPass::Source spSrc = { yTex.tex, 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+			ScalerPass::Settings st;
+			st.filter = cfg.sharpFilter; st.axis = ScalerPass::Axis::Both; st.plane = ScalerPass::Plane::Luma;
+			st.precision = ScalerPass::Precision::F32; st.order = ScalerPass::Order::AcrossFirst; st.antiring = 0.0f;
+			pl_tex sharpTex = nullptr, safeTex = nullptr;
+			Assert::IsTrue(sharpRef.Apply(gpu, dev.dispatch, spSrc, dw, dh, st, sharpTex, 0));
+			st.filter = cfg.safeFilter;
+			Assert::IsTrue(safeRef.Apply(gpu, dev.dispatch, spSrc, dw, dh, st, safeTex, 0));
+			std::vector<float> sharpPx, safePx;
+			Assert::IsTrue(DownloadFloats(gpu, sharpTex, sharpPx));
+			Assert::IsTrue(DownloadFloats(gpu, safeTex, safePx));
+
+			pl_frame src{};
+			src.num_planes = 1;
+			src.planes[0].texture = yTex.tex;
+			src.planes[0].components = 1;
+			src.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			src.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			src.repr.levels = PL_COLOR_LEVELS_FULL;
+			src.color.primaries = PL_COLOR_PRIM_BT_709;
+			src.color.transfer = PL_COLOR_TRC_GAMMA22;
+			src.crop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+
+			auto runWithDelivered = [&](int tw, int th) -> std::vector<float> {
+				Route4k::Terms terms;
+				terms.p10gTex = p10gTex.tex;
+				terms.grainLo = 2.0f;
+				terms.grainHi = 8.0f;
+				terms.grainFloor = 0.0f;
+				terms.p10gCodeToEightBit = 255.0f / 1023.0f;
+				terms.p10gBlockPx = blkPx;
+				terms.deliveredW = tw;
+				terms.deliveredH = th;
+				Route4k::Module mod;
+				Route4kGuard guard(gpu, mod);
+				pl_frame out{};
+				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, cfg, out, 0, terms));
+				std::vector<float> px;
+				Assert::IsTrue(DownloadFloats(gpu, out.planes[0].texture, px));
+				return px;
+			};
+
+			// Fixed mapping: deliveredW = 2*srcW, deliveredH = 2*srcH.
+			const std::vector<float> fixedPx = runWithDelivered(delivW, delivH);
+			// Negative control reproducing old pre-fix {srcW, srcH} mapping (deliveredW/H omitted -> falls back to srcW/srcH).
+			const std::vector<float> oldSrcSizePx = runWithDelivered(0, 0);
+
+			float maxTlErrSharp = 0.0f, maxBrErrSafe = 0.0f, maxBrDiffSharp = 0.0f;
+			float maxOldBrErrSharp = 0.0f, maxOldBrDiffFixed = 0.0f;
+			for (int y = 8; y < 48; ++y)
+				for (int x = 8; x < 48; ++x)
+				{
+					const size_t i = static_cast<size_t>(y) * dw + x;
+					maxTlErrSharp = (std::max)(maxTlErrSharp, std::fabs(fixedPx[i] - sharpPx[i]));
+				}
+			for (int y = 80; y < 120; ++y)
+				for (int x = 80; x < 120; ++x)
+				{
+					const size_t i = static_cast<size_t>(y) * dw + x;
+					maxBrErrSafe = (std::max)(maxBrErrSafe, std::fabs(fixedPx[i] - safePx[i]));
+					maxBrDiffSharp = (std::max)(maxBrDiffSharp, std::fabs(fixedPx[i] - sharpPx[i]));
+					maxOldBrErrSharp = (std::max)(maxOldBrErrSharp, std::fabs(oldSrcSizePx[i] - sharpPx[i]));
+					maxOldBrDiffFixed = (std::max)(maxOldBrDiffFixed, std::fabs(oldSrcSizePx[i] - fixedPx[i]));
+				}
+			Assert::IsTrue(maxTlErrSharp <= 2e-4f,
+				(L"CRITICAL #2: top-left rebased quadrant must sample top-left p10g (sharp), err=" + std::to_wstring(maxTlErrSharp)).c_str());
+			Assert::IsTrue(maxBrErrSafe <= 2e-4f,
+				(L"CRITICAL #2: bottom-right rebased quadrant must sample bottom-right p10g (safe), err=" + std::to_wstring(maxBrErrSafe)).c_str());
+			Assert::IsTrue(maxBrDiffSharp > 2e-3f,
+				(L"CRITICAL #2: bottom-right output must diverge from sharp branch, diff=" + std::to_wstring(maxBrDiffSharp)).c_str());
+			Assert::IsTrue(maxOldBrErrSharp <= 2e-4f && maxOldBrDiffFixed > 2e-3f,
+				(L"CRITICAL #2 negative control: old {srcW, srcH} mapping reads top-left (sharp) in bottom-right quadrant, oldErrSharp=" +
+					std::to_wstring(maxOldBrErrSharp) + L" diffFixed=" + std::to_wstring(maxOldBrDiffFixed)).c_str());
+		}
+
+		// LOW #12 (WARP GPU): LSB-aligned 10-bit r16 UNORM (color_depth=10, sample_depth=16, bit_shift=0)
+		// limited-range PQ luma MUST un-range via VpvGpu::CodeUnit (64/65535..940/65535 -> [0, 1]) before
+		// hb_grain_slope(y_ref), instead of assuming MSB-aligned 64/1023 which clamps LSB values to 0.0!
+		BEGIN_TEST_METHOD_ATTRIBUTE(LsbAlignedTenBitR16LimitedYUnrangesViaCodeUnit)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LsbAlignedTenBitR16LimitedYUnrangesViaCodeUnit)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create WARP libplacebo device");
+			pl_gpu gpu = dev.Gpu();
+
+			const int sw = 64, sh = 64, dw = 128, dh = 128;
+			const int bw = sw / 16, bh = sh / 16;
+			pl_fmt r16 = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
+			pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsTrue(r16 && rgba32f);
+
+			// LSB-aligned 10-bit limited codes around y_full = 0.58 (PQ slope ~3.1 vs slope(0.0) ~ 0.0):
+			// y_full=0.48 -> code 484, y_full=0.68 -> code 660 (stored in low 10 bits of uint16_t, bit_shift=0).
+			const uint16_t codeLo = 484u;
+			const uint16_t codeHi = 660u;
+			std::vector<uint16_t> yIn(static_cast<size_t>(sw) * sh, codeLo);
+			for (int y = 0; y < sh; ++y)
+				for (int x = 0; x < sw; ++x)
+					yIn[static_cast<size_t>(y) * sw + x] = (((x / 2) + (y / 2)) & 1) ? codeHi : codeLo;
+			pl_tex_params tp{};
+			tp.w = sw; tp.h = sh; tp.format = r16; tp.sampleable = true; tp.initial_data = yIn.data();
+			TexGuard yTex(gpu, pl_tex_create(gpu, &tp));
+			Assert::IsNotNull(yTex.tex);
+
+			std::vector<float> p10gData(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+			for (size_t i = 0; i < static_cast<size_t>(bw) * bh; ++i)
+			{
+				p10gData[i * 4u + 0u] = 16.0f;   // sigma_10=4 -> unscaled 8-bit energy 3.56; with PQ slope ~3.1 -> ~11.0 (safe)
+				p10gData[i * 4u + 3u] = 1.0f;
+			}
+			pl_tex_params gp{};
+			gp.w = bw; gp.h = bh; gp.format = rgba32f; gp.sampleable = true; gp.initial_data = p10gData.data();
+			TexGuard p10gTex(gpu, pl_tex_create(gpu, &gp));
+			Assert::IsNotNull(p10gTex.tex);
+
+			Route4k::Config cfg;
+			cfg.mode = Route4k::Mode::Always4k;
+			cfg.wBase = 1.0f;
+			Assert::IsTrue(Route4k::ParseKernel("lanczos3", cfg.sharpFilter));
+			Assert::IsTrue(Route4k::ParseKernel("hermite", cfg.safeFilter));
+			cfg.sharpAntiring = 0.0f;
+			cfg.safeAntiring = 0.0f;
+			cfg.preferFloat32 = true;
+			const Route4k::PlanResult plan = Route4k::Plan(sw, sh, dw, dh, dw, dh, true, true, false, cfg);
+			Assert::IsTrue(plan.shouldRun);
+
+			ScalerPass::Module sharpRef, safeRef;
+			ScalerGuard sg1(gpu, sharpRef), sg2(gpu, safeRef);
+			const ScalerPass::Source spSrc = { yTex.tex, 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+			ScalerPass::Settings st;
+			st.filter = cfg.sharpFilter; st.axis = ScalerPass::Axis::Both; st.plane = ScalerPass::Plane::Luma;
+			st.precision = ScalerPass::Precision::F32; st.order = ScalerPass::Order::AcrossFirst; st.antiring = 0.0f;
+			pl_tex sharpTex = nullptr, safeTex = nullptr;
+			Assert::IsTrue(sharpRef.Apply(gpu, dev.dispatch, spSrc, dw, dh, st, sharpTex, 0));
+			st.filter = cfg.safeFilter;
+			Assert::IsTrue(safeRef.Apply(gpu, dev.dispatch, spSrc, dw, dh, st, safeTex, 0));
+			std::vector<float> sharpPx, safePx;
+			Assert::IsTrue(DownloadFloats(gpu, sharpTex, sharpPx));
+			Assert::IsTrue(DownloadFloats(gpu, safeTex, safePx));
+
+			pl_frame src{};
+			src.num_planes = 1;
+			src.planes[0].texture = yTex.tex;
+			src.planes[0].components = 1;
+			src.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			src.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
+			src.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			src.repr.bits.color_depth = 10;
+			src.repr.bits.sample_depth = 16;
+			src.repr.bits.bit_shift = 0;   // LSB-aligned 10-bit in r16 UNORM
+			src.color.primaries = PL_COLOR_PRIM_BT_2020;
+			src.color.transfer = PL_COLOR_TRC_PQ;
+			src.crop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+
+			Assert::AreEqual(1.0 / 65535.0, VpvGpu::CodeUnit(yTex.tex, src.repr.bits, 10), 1e-12,
+				L"LOW #12: LSB-aligned 10-bit r16 CodeUnit must be 1/65535");
+
+			Route4k::Terms terms;
+			terms.p10gTex = p10gTex.tex;
+			terms.grainLo = 2.0f;
+			terms.grainHi = 8.0f;
+			terms.grainFloor = 0.0f;
+			terms.p10gCodeToEightBit = 255.0f / 1023.0f;
+			terms.p10gBlockPx = 16;
+
+			Route4k::Module mod;
+			Route4kGuard guard(gpu, mod);
+			pl_frame out{};
+			Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, plan, cfg, out, 0, terms));
+			std::vector<float> gotPx;
+			Assert::IsTrue(DownloadFloats(gpu, out.planes[0].texture, gotPx));
+
+			const VpMeasure::GuardTransferParams gt = VpMeasure::GuardTransfer(src.color);
+			const float p10gScale = AdaptiveDownscale::kEdgeEnergyPerSigma * terms.p10gCodeToEightBit;
+			float maxParityErr = 0.0f, maxOldMsbBugDiff = 0.0f;
+			for (int y = 8; y < dh - 8; ++y)
+				for (int x = 8; x < dw - 8; ++x)
+				{
+					const size_t i = static_cast<size_t>(y) * dw + x;
+					const double yFullCodeUnit = (std::max)(0.0, (std::min)(1.0,
+						(static_cast<double>(safePx[i]) - 64.0 / 65535.0) * (65535.0 / 876.0)));
+					const double yFullOldMsbBug = (std::max)(0.0, (std::min)(1.0,
+						(static_cast<double>(safePx[i]) - 64.0 / 1023.0) * (1023.0 / 876.0)));
+					const float slopeOk = HybridBlend::GrainDomainSlope(2.0f, gt.mode, gt.a, gt.b, gt.g, yFullCodeUnit);
+					const float slopeBug = HybridBlend::GrainDomainSlope(2.0f, gt.mode, gt.a, gt.b, gt.g, yFullOldMsbBug);
+					const float gOk = HybridBlend::GrainBlockTerm(16.0f, 2.0f, 8.0f, 0.0f, p10gScale * slopeOk);
+					const float gBug = HybridBlend::GrainBlockTerm(16.0f, 2.0f, 8.0f, 0.0f, p10gScale * slopeBug);
+					const float want = HybridBlend::BlendLuma(sharpPx[i], safePx[i], gOk);
+					const float oldBug = HybridBlend::BlendLuma(sharpPx[i], safePx[i], gBug);
+					maxParityErr = (std::max)(maxParityErr, std::fabs(gotPx[i] - want));
+					maxOldMsbBugDiff = (std::max)(maxOldMsbBugDiff, std::fabs(gotPx[i] - oldBug));
+				}
+			Assert::IsTrue(maxParityErr <= 1e-5f,
+				(L"LOW #12: LSB-aligned 10-bit r16 must match CodeUnit un-ranging, err=" + std::to_wstring(maxParityErr)).c_str());
+			Assert::IsTrue(maxOldMsbBugDiff > 1e-4f,
+				(L"LOW #12 negative control: CodeUnit un-ranging must diverge from broken MSB-assumed 64/1023 formula, diff=" +
+					std::to_wstring(maxOldMsbBugDiff)).c_str());
+		}
+
+		// HIGH #3 (WARP GPU): verifies EntranceSegment::Segment::Route4k:
+		//   (a) motionStrength == 0.0f gates kP3AnalysisField acquire (0 wasted P3 acquires);
+		//   (b) live AdaptiveDownscale::Settings (motionStrength > 0, grainFloor, speedLo/Hi) + frameSeconds
+		//       thread through PlanRoute4k -> Terms and drive UpdateMotion visibly on the GPU;
+		//   (c) ProcessedB Path::Extra fallback passes nextSequence (frame B), NOT aSequence (frame A), into
+		//       Route4k::Terms so frame B's pixels receive frame B's P10g/edge/field terms!
+		BEGIN_TEST_METHOD_ATTRIBUTE(EntranceSegmentThreadsMotionSettingsGatesP3AndUsesNextSeqOnPathExtra)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EntranceSegmentThreadsMotionSettingsGatesP3AndUsesNextSeqOnPathExtra)
+		{
+			struct LiveMemoDemand final : public Vpv::Hub::ISkeletonModule, public Vpv::Skeleton::IExternalDemand
+			{
+				const void* targetHost = nullptr;
+				std::shared_ptr<VpSkeleton::SkeletonMemo> memo;
+				const char* Name() const override { return "test.route4k_entrance_memo"; }
+				void* Query(const char* id) override
+				{
+					return (id && std::strcmp(id, Vpv::Skeleton::kExternalDemandQueryId) == 0)
+						? static_cast<Vpv::Skeleton::IExternalDemand*>(this) : nullptr;
+				}
+				void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&,
+					const std::vector<VpSkeleton::ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				Vpv::Skeleton::FrameMemo MemoFor(const void* h, uint64_t seq) override
+				{
+					Vpv::Skeleton::FrameMemo fm;
+					if (h == targetHost && memo)
+					{
+						fm.memo = memo;
+						fm.host = h;
+						fm.seq = seq;
+					}
+					return fm;
+				}
+			};
+
+			struct WarpSegHost final : public EntranceSegment::Host
+			{
+				pl_gpu gpu = nullptr;
+				pl_dispatch dispatch = nullptr;
+				WarpSegHost(pl_gpu g, pl_dispatch d) : gpu(g), dispatch(d) {}
+				pl_gpu Gpu() const override { return gpu; }
+				pl_dispatch Dispatch() override { return dispatch; }
+				void EngageFallback(const std::string&, const std::string&) override {}
+				void ReleaseFallback(const std::string&) override {}
+				bool FieldAhead(uint64_t, uint64_t, std::string& why) override { why = "test fallback to Path::Extra"; return false; }
+				Field FieldOf(uint64_t) const override { return Field(); }
+				NextUpload Next() const override { return NextUpload(); }
+			};
+
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create WARP libplacebo device");
+			pl_gpu gpu = dev.Gpu();
+
+			const int sw = 64, sh = 64, dw = 128, dh = 128;
+			const int bw = sw / 16, bh = sh / 16;
+			pl_fmt r32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR | PL_FMT_CAP_RENDERABLE));
+			pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsTrue(r32f && rgba32f);
+
+			std::vector<float> yIn(static_cast<size_t>(sw) * sh, 0.5f);
+			for (int y = 0; y < sh; ++y)
+				for (int x = 0; x < sw; ++x)
+					yIn[static_cast<size_t>(y) * sw + x] = (((x / 2) + (y / 2)) & 1) ? 0.75f : 0.25f;
+			pl_tex_params tp{};
+			tp.w = sw; tp.h = sh; tp.format = r32f; tp.sampleable = true; tp.renderable = true; tp.initial_data = yIn.data();
+			TexGuard yTex(gpu, pl_tex_create(gpu, &tp));
+
+			std::vector<float> p10gHeavy(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+			std::vector<float> p10gZero(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+			for (size_t i = 0; i < static_cast<size_t>(bw) * bh; ++i)
+			{
+				p10gHeavy[i * 4u + 0u] = 400.0f;
+				p10gHeavy[i * 4u + 3u] = 1.0f;
+				p10gZero[i * 4u + 3u] = 1.0f;
+			}
+			pl_tex_params gp{};
+			gp.w = bw; gp.h = bh; gp.format = rgba32f; gp.sampleable = true; gp.initial_data = p10gHeavy.data();
+			TexGuard p10gHeavyTex(gpu, pl_tex_create(gpu, &gp));
+			gp.initial_data = p10gZero.data();
+			TexGuard p10gZeroTex(gpu, pl_tex_create(gpu, &gp));
+
+			std::vector<float> fieldFast(static_cast<size_t>(bw) * bh * 4u, 0.0f);
+			for (int by = 0; by < bh; ++by)
+				for (int bx = 0; bx < bw; ++bx)
+				{
+					const size_t idx = (static_cast<size_t>(by) * bw + bx) * 4u;
+					fieldFast[idx + 0u] = (bx < bw / 2) ? 0.0f : 12.0f;
+					fieldFast[idx + 2u] = 1.0f;
+				}
+			pl_tex_params fp{};
+			fp.w = bw; fp.h = bh; fp.format = rgba32f; fp.sampleable = true; fp.initial_data = fieldFast.data();
+			TexGuard fastFieldTex(gpu, pl_tex_create(gpu, &fp));
+			float trustVal = 1.0f;
+			pl_tex_params trp{};
+			trp.w = 1; trp.h = 1; trp.format = r32f; trp.sampleable = true; trp.initial_data = &trustVal;
+			TexGuard trustTex(gpu, pl_tex_create(gpu, &trp));
+			Assert::IsTrue(yTex.tex && p10gHeavyTex.tex && p10gZeroTex.tex && fastFieldTex.tex && trustTex.tex);
+
+			// Independent sharp and safe references for exact parity checks.
+			ScalerPass::Module sharpRef, safeRef;
+			ScalerGuard sg1(gpu, sharpRef), sg2(gpu, safeRef);
+			const ScalerPass::Source spSrc = { yTex.tex, 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+			ScalerPass::Settings st;
+			Assert::IsTrue(Route4k::ParseKernel("lanczos3", st.filter));
+			st.axis = ScalerPass::Axis::Both; st.plane = ScalerPass::Plane::Luma;
+			st.precision = ScalerPass::Precision::F32; st.order = ScalerPass::Order::AcrossFirst; st.antiring = 0.0f;
+			pl_tex sharpTex = nullptr, safeTex = nullptr;
+			Assert::IsTrue(sharpRef.Apply(gpu, dev.dispatch, spSrc, dw, dh, st, sharpTex, 0));
+			Assert::IsTrue(Route4k::ParseKernel("hermite", st.filter));
+			st.antiring = 0.5f;
+			Assert::IsTrue(safeRef.Apply(gpu, dev.dispatch, spSrc, dw, dh, st, safeTex, 0));
+			std::vector<float> sharpPx, safePx;
+			Assert::IsTrue(DownloadFloats(gpu, sharpTex, sharpPx));
+			Assert::IsTrue(DownloadFloats(gpu, safeTex, safePx));
+
+			int hostTag = 0;
+			int p3AcquireCount = 0;
+			std::vector<uint64_t> p10gAcquiredSeqs;
+			auto memo = std::make_shared<VpSkeleton::SkeletonMemo>();
+			memo->SetHost(&hostTag);
+			memo->SetRenderThread(std::this_thread::get_id());
+			memo->SetGpuDispatcherPresent(false);
+			memo->SetGpuBudget(false, 0);
+
+			VpSkeleton::OwnerFill p10gFill;
+			p10gFill.variantAxes = 0;
+			p10gFill.view = true;
+			p10gFill.frameScoped = true;
+			p10gFill.renderThreadOnly = true;
+			p10gFill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				p10gAcquiredSeqs.push_back(req.seq);
+				// Even seqs (20) carry heavy grain (safe); odd seqs (21) and seq 12 carry zero grain (sharp).
+				pl_tex chosen = (req.seq == 20u) ? p10gHeavyTex.tex : p10gZeroTex.tex;
+				auto facts = std::make_shared<GrainSplit::LevelGpu::P10gFacts>();
+				facts->sourceBits = 10;
+				facts->blockPx = 16;
+				facts->codeToEightBit = 255.0 / 1023.0;
+				out.gpu.resource = const_cast<void*>(static_cast<const void*>(chosen));
+				out.gpu.textureSet = GrainSplit::LevelGpu::P10gFactsTag();
+				out.gpu.width = static_cast<uint32_t>(bw);
+				out.gpu.height = static_cast<uint32_t>(bh);
+				out.gpu.bytes = 0;
+				out.gpu.keepAlive = facts;
+				out.scope = VpSkeleton::OwnerFillOutput::Scope::Frame;
+				return true;
+			};
+			Assert::IsTrue(memo->RegisterOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Gpu,
+				"repair/grain_split", std::move(p10gFill)) == VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			VpSkeleton::OwnerFill p3Fill;
+			p3Fill.variantAxes = 0;
+			p3Fill.view = true;
+			p3Fill.frameScoped = true;
+			p3Fill.renderThreadOnly = true;
+			p3Fill.fill = [&](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				++p3AcquireCount;
+				auto vf = std::make_shared<VpMotion::VerifiedField>();
+				vf->fwd = fastFieldTex.tex;
+				vf->trust = trustTex.tex;
+				vf->gridW = bw;
+				vf->gridH = bh;
+				vf->blockSize = 16;
+				vf->scaleToSourcePx = 1.0f;
+				out.gpu.resource = const_cast<void*>(static_cast<const void*>(vf->fwd));
+				out.gpu.textureSet = VpMotion::P3FieldFactsTag();
+				out.gpu.width = static_cast<uint32_t>(bw);
+				out.gpu.height = static_cast<uint32_t>(bh);
+				out.gpu.bytes = 0;
+				out.gpu.keepAlive = vf;
+				out.scope = VpSkeleton::OwnerFillOutput::Scope::Frame;
+				return true;
+			};
+			Assert::IsTrue(memo->RegisterOwnerFill(VpSkeleton::kP3AnalysisField, VpSkeleton::AcquireForm::Gpu,
+				"motion/estimation", std::move(p3Fill)) == VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			auto* hubMod = new LiveMemoDemand();
+			hubMod->targetHost = &hostTag;
+			hubMod->memo = memo;
+			Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(hubMod));
+			struct HubScopeGuard
+			{
+				const void* host;
+				explicit HubScopeGuard(const void* h) : host(h) {}
+				~HubScopeGuard()
+				{
+					Vpv::Hub::ForgetCurrentFrame(host);
+					Vpv::Hub::ResetThisThreadFrameForTesting();
+					Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				}
+			} hubGuard(&hostTag);
+
+			WarpSegHost segHost(gpu, dev.dispatch);
+			PipelineSlots::Registry slots;
+			slots.SetComponent(PipelineSlots::Id::ScalingRoute4k, true);
+			slots.SetEnabled(PipelineSlots::Id::ScalingRoute4k, true);
+			bool entranceOnce = true;
+			double rebaseF = 1.0, rebaseFX = 1.0, fromF = 1.0, fromFX = 1.0, debandThr = 0.0;
+			VpDebander::Params debandP{};
+			DetailPulse::Params pulseP{};
+			TextureRestore::Params restoreP{};
+			bool pulseRuns = false, restoreRuns = false;
+			std::string pulseInact, restoreInact;
+			uint64_t pulseAhead = 0;
+			EntranceSegment::Bindings bind{};
+			bind.slots = &slots;
+			bind.entranceOnceSetting = &entranceOnce;
+			bind.rebaseFactor = &rebaseF;
+			bind.rebaseFactorX = &rebaseFX;
+			bind.rebaseFromFactor = &fromF;
+			bind.rebaseFromFactorX = &fromFX;
+			bind.debandThreshold = &debandThr;
+			bind.vpDebandParams = &debandP;
+			bind.detailPulseParams = &pulseP;
+			bind.textureRestoreParams = &restoreP;
+			bind.detailPulseRuns = &pulseRuns;
+			bind.textureRestoreRuns = &restoreRuns;
+			bind.detailPulseInactive = &pulseInact;
+			bind.textureRestoreInactive = &restoreInact;
+			bind.detailPulseAheadSequence = &pulseAhead;
+
+			EntranceSegment::Segment seg(segHost, bind);
+			struct SegReleaseGuard
+			{
+				EntranceSegment::Segment& s;
+				pl_gpu g;
+				~SegReleaseGuard() { s.ReleaseDevice(g); }
+			} segGuard{ seg, gpu };
+
+			pl_frame src{};
+			src.num_planes = 1;
+			src.planes[0].texture = yTex.tex;
+			src.planes[0].components = 1;
+			src.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			src.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			src.repr.levels = PL_COLOR_LEVELS_FULL;
+			src.color.primaries = PL_COLOR_PRIM_BT_709;
+			src.color.transfer = PL_COLOR_TRC_GAMMA22;
+			src.crop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+			const pl_rect2df targetCrop{ 0.0f, 0.0f, static_cast<float>(dw), static_cast<float>(dh) };
+
+			RendererExtension::FrameContext fc{};
+			fc.host = &hostTag;
+			fc.phase = RendererExtension::FramePhase::Entrance;
+			fc.seq = 12;
+			fc.nextSeq = 13;
+			Vpv::Hub::RecordCurrentFrame(fc);
+
+			// (a) motionStrength == 0.0f MUST gate kP3AnalysisField acquire (zero wasted P3 acquire).
+			AdaptiveDownscale::Settings adOff;
+			adOff.grainFloor = 0.0f;
+			adOff.motionStrength = 0.0f;
+			seg.PlanRoute4k("always_4k", "lanczos3", "hermite", 0.0, 1, sw, sh, targetCrop, dw, dh, false, src.crop, &adOff, 1.0f / 24.0f);
+			EntranceSegment::Request req12{};
+			req12.path = EntranceSegment::Path::Main;
+			req12.sequence = 12u;
+			req12.source = &src;
+			req12.image = &src;
+			pl_frame outNoMotion = src;
+			Assert::IsTrue(seg.Run(req12, outNoMotion));
+			Assert::AreEqual(0, p3AcquireCount,
+				L"HIGH #3: motionStrength == 0.0f must gate kP3AnalysisField acquire (0 wasted acquires)");
+			std::vector<float> noMotionPx;
+			Assert::IsTrue(DownloadFloats(gpu, outNoMotion.planes[0].texture, noMotionPx));
+
+			// (b) motionStrength == 1.0f threads active settings & frameSeconds, acquires P3, and pulls fast right half toward safe!
+			AdaptiveDownscale::Settings adOn = adOff;
+			adOn.motionStrength = 1.0f;
+			adOn.motionFloor = 0.0f;
+			adOn.motionSpeedLo = 0.05f;
+			adOn.motionSpeedHi = 0.10f;
+			seg.PlanRoute4k("always_4k", "lanczos3", "hermite", 0.0, 1, sw, sh, targetCrop, dw, dh, false, src.crop, &adOn, 1.0f / 24.0f);
+			pl_frame outWithMotion = src;
+			Assert::IsTrue(seg.Run(req12, outWithMotion));
+			Assert::IsTrue(p3AcquireCount >= 1,
+				L"HIGH #3: motionStrength > 0.0f must acquire kP3AnalysisField and run UpdateMotion");
+			std::vector<float> withMotionPx;
+			Assert::IsTrue(DownloadFloats(gpu, outWithMotion.planes[0].texture, withMotionPx));
+			float maxMotionRightDiff = 0.0f;
+			for (int y = 8; y < dh - 8; ++y)
+				for (int x = dw / 2 + 8; x < dw - 8; ++x)
+				{
+					const size_t i = static_cast<size_t>(y) * dw + x;
+					maxMotionRightDiff = (std::max)(maxMotionRightDiff, std::fabs(withMotionPx[i] - noMotionPx[i]));
+				}
+			Assert::IsTrue(maxMotionRightDiff > 2e-3f,
+				(L"HIGH #3: live motionStrength must visibly pull fast-moving right half toward safe, diff=" +
+					std::to_wstring(maxMotionRightDiff)).c_str());
+
+			// (c) ProcessedB Path::Extra fallback MUST pass nextSequence (21, zero grain -> w=0.5) rather than
+			//     aSequence (20, heavy grain -> w=0.0 safe) into Route4k::Terms!
+			fc.seq = 20;
+			fc.nextSeq = 21;
+			Vpv::Hub::RecordCurrentFrame(fc);
+			seg.PlanRoute4k("always_4k", "lanczos3", "hermite", 0.0, 1, sw, sh, targetCrop, dw, dh, false, src.crop, &adOff, 1.0f / 24.0f);
+			const EntranceSegment::OwnedEntrance* ownedA = seg.ProcessedA(src, 20u, 21u, &src);
+			Assert::IsNotNull(ownedA);
+			p10gAcquiredSeqs.clear();
+			const EntranceSegment::OwnedEntrance* ownedB = seg.ProcessedB(src, 21u, 20u);
+			Assert::IsNotNull(ownedB);
+			Assert::IsTrue(std::find(p10gAcquiredSeqs.begin(), p10gAcquiredSeqs.end(), 21u) != p10gAcquiredSeqs.end(),
+				L"HIGH #3: ProcessedB Path::Extra must acquire kP10gGrainLevel for nextSequence (21)");
+			Assert::IsTrue(std::find(p10gAcquiredSeqs.begin(), p10gAcquiredSeqs.end(), 20u) == p10gAcquiredSeqs.end(),
+				L"HIGH #3: ProcessedB Path::Extra must NOT acquire kP10gGrainLevel for aSequence (20)");
+
+			std::vector<float> pxA, pxB;
+			Assert::IsTrue(DownloadFloats(gpu, ownedA->frame.planes[0].texture, pxA));
+			Assert::IsTrue(DownloadFloats(gpu, ownedB->frame.planes[0].texture, pxB));
+			float maxAErrSafe = 0.0f, maxBErrHalf = 0.0f, maxABDiff = 0.0f;
+			for (int y = 8; y < dh - 8; ++y)
+				for (int x = 8; x < dw - 8; ++x)
+				{
+					const size_t i = static_cast<size_t>(y) * dw + x;
+					const float wantHalf = HybridBlend::BlendLuma(sharpPx[i], safePx[i], 0.5f);
+					maxAErrSafe = (std::max)(maxAErrSafe, std::fabs(pxA[i] - safePx[i]));
+					maxBErrHalf = (std::max)(maxBErrHalf, std::fabs(pxB[i] - wantHalf));
+					maxABDiff = (std::max)(maxABDiff, std::fabs(pxB[i] - pxA[i]));
+				}
+			Assert::IsTrue(maxAErrSafe <= 2e-4f,
+				(L"HIGH #3: ProcessedA(seq=20, heavy grain) must match safe branch, err=" + std::to_wstring(maxAErrSafe)).c_str());
+			Assert::IsTrue(maxBErrHalf <= 2e-4f,
+				(L"HIGH #3: ProcessedB Path::Extra(nextSeq=21, zero grain) must match w=0.5 blend, err=" + std::to_wstring(maxBErrHalf)).c_str());
+			Assert::IsTrue(maxABDiff > 2e-3f,
+				(L"HIGH #3 negative control: frame B Path::Extra output must diverge from frame A (not inherit aSequence terms), diff=" +
+					std::to_wstring(maxABDiff)).c_str());
 		}
 	};
 }
