@@ -103,6 +103,7 @@ class Detection(unittest.TestCase):
         bad_shapes = [
             'if (!x) { Logger::WriteMessage("SKIP-INVENTED-TOKEN TheTest: skipped\\n"); return; }\n',
             'if (!x) { Logger::WriteMessage("SKIP-CUSTOM not run\\n"); return; }\n',
+            'if (!x) { Logger::WriteMessage("SKIP-FORK-ONLY-PL0004 TheTest: skipped\\n"); return; }\n',
             'if (!x) { Log("SKIPPED: missing corpus\\n"); return; }\n',
             'if (!x) { LogLine("feature skipped\\n"); return; }\n',
             'if (!x) { Suite::Log("clip not available\\n"); return; }\n',

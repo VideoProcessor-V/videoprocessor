@@ -255,8 +255,11 @@ class DedicatedJobCategories(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertTrue(out)
                 self.assertFalse([t for t in out.split(sep) if t.startswith("Category")], out)
-        # the Bench class entry keeps its name clause, so a Bench queue line can be coverage-checked
-        self.assertIn("FullyQualifiedName~ProducerThroughputBench", self._run_main("--gpu", "--categories", "Bench", "--names-only")[1])
+        # Native Bench class entries keep their name clause so a Bench queue line can be coverage-checked;
+        # Beta-host-only ProducerThroughputBench never leaks into native VideoProcessor-Test.dll filters.
+        bench_names = self._run_main("--gpu", "--categories", "Bench", "--names-only")[1]
+        self.assertIn("FullyQualifiedName~LongPairBenchDumpTests", bench_names)
+        self.assertNotIn("ProducerThroughputBench", bench_names)
 
     def test_cli_names_only_fails_when_the_category_leaves_no_name_clause(self):
         real_sources, real_manifest = L.test_sources, L.load_manifest
@@ -373,13 +376,17 @@ class ScanEveryTestClassFile(unittest.TestCase):
         self.assertEqual(len(by_class["GrainLevelShiftBench"]), 2)
         self.assertEqual(by_class["ProducerThroughputBench"][0]["category"], "Bench")
         cpu = G.cpu_filter(L.load_manifest()).split("&")
-        for clause in ("FullyQualifiedName!~LongPairBenchDumpTests", "FullyQualifiedName!~GrainSplitV3CostBench",
-                       "FullyQualifiedName!~ProducerThroughputBench"):
+        for clause in ("FullyQualifiedName!~LongPairBenchDumpTests", "FullyQualifiedName!~GrainSplitV3CostBench"):
             self.assertIn(clause, cpu)
+        # Beta-host-only ProducerThroughputBench is scanned/registered for check_test_categories,
+        # but excluded from native VideoProcessor-Test.dll filters so check_trx_coverage never fails closed.
+        self.assertNotIn("FullyQualifiedName!~ProducerThroughputBench", cpu)
         # the two CPU methods of GrainLevelShiftBench stay in the CPU run
         self.assertNotIn("FullyQualifiedName!~GrainLevelShiftBench", cpu)
         self.assertIn("FullyQualifiedName~GrainSplitV3CostBench", G.gpu_filter(L.load_manifest()).split("|"))
-        self.assertIn("FullyQualifiedName~ProducerThroughputBench", G.gpu_filter(L.load_manifest(), ["Bench"]).split("|"))
+        bench = G.gpu_filter(L.load_manifest(), ["Bench"]).split("|")
+        self.assertIn("FullyQualifiedName~LongPairBenchDumpTests", bench)
+        self.assertNotIn("FullyQualifiedName~ProducerThroughputBench", bench)
 
 
 class ExactMatchAndFix2AdversarialTests(unittest.TestCase):
@@ -675,49 +682,120 @@ public:
                 L.test_sources = real
 
     def test_beta_host_only_suite_is_excluded_from_native_filters_and_explicit_lists(self):
-        # CRITICAL #1: src/VP-V/tests/beta_gpu/BetaTestHost.cpp (BetaSuite::RunBetaSuite) lives only in
-        # VideoProcessor-BetaTestsHost.dll and must never appear in native VideoProcessor-Test.dll filters.
-        beta_src = (
+        # CRIT-2: ALL src/VP-V/tests/beta_gpu/ sources and manifest entries (BetaSuite::RunBetaSuite,
+        # ProducerPipelineIdentityGpuTests, ProducerThroughputBench) live only in VideoProcessor-BetaTestsHost.dll
+        # and must never appear in native VideoProcessor-Test.dll default GPU, GpuWarp, Bench, or CPU filters.
+        beta_host_src = (
             "TEST_CLASS(BetaSuite)\n{\npublic:\n"
             "\tBEGIN_TEST_METHOD_ATTRIBUTE(RunBetaSuite)\n"
             '\t\tTEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")\n'
             "\tEND_TEST_METHOD_ATTRIBUTE()\n"
             "\tTEST_METHOD(RunBetaSuite) { }\n};\n"
         )
+        beta_gpu_src = (
+            "TEST_CLASS(ProducerPipelineIdentityGpuTests)\n{\npublic:\n"
+            "\tBEGIN_TEST_METHOD_ATTRIBUTE(P2HashesSerialEqualsPipelined)\n"
+            '\t\tTEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")\n'
+            "\tEND_TEST_METHOD_ATTRIBUTE()\n"
+            "\tTEST_METHOD(P2HashesSerialEqualsPipelined) { }\n};\n"
+        )
+        beta_bench_src = (
+            "TEST_CLASS(ProducerThroughputBench)\n{\npublic:\n"
+            "\tBEGIN_TEST_METHOD_ATTRIBUTE(ProducerThroughputBefore)\n"
+            '\t\tTEST_METHOD_ATTRIBUTE(L"Category", L"Bench")\n'
+            "\tEND_TEST_METHOD_ATTRIBUTE()\n"
+            "\tTEST_METHOD(ProducerThroughputBefore) { }\n};\n"
+        )
         native_src = (
-            "TEST_CLASS(NativeWarpTests)\n{\npublic:\n"
+            "TEST_CLASS(NativeMixedTests)\n{\npublic:\n"
             "\tBEGIN_TEST_METHOD_ATTRIBUTE(RunsOnNativeWarp)\n"
             '\t\tTEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")\n'
             "\tEND_TEST_METHOD_ATTRIBUTE()\n"
-            "\tTEST_METHOD(RunsOnNativeWarp) { }\n};\n"
+            "\tTEST_METHOD(RunsOnNativeWarp) { }\n"
+            "\tBEGIN_TEST_METHOD_ATTRIBUTE(RunsOnNativeGpu)\n"
+            '\t\tTEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")\n'
+            "\tEND_TEST_METHOD_ATTRIBUTE()\n"
+            "\tTEST_METHOD(RunsOnNativeGpu) { }\n"
+            "\tBEGIN_TEST_METHOD_ATTRIBUTE(RunsOnNativeBench)\n"
+            '\t\tTEST_METHOD_ATTRIBUTE(L"Category", L"Bench")\n'
+            "\tEND_TEST_METHOD_ATTRIBUTE()\n"
+            "\tTEST_METHOD(RunsOnNativeBench) { }\n};\n"
         )
         with tempfile.TemporaryDirectory() as d:
             beta_dir = os.path.join(d, "src", "VP-V", "tests", "beta_gpu")
             os.makedirs(beta_dir)
-            bp = os.path.join(beta_dir, "BetaTestHost.cpp")
-            np = os.path.join(d, "src", "VP-V", "tests", "NativeWarpTests.cpp")
-            with open(bp, "w", encoding="utf-8") as f:
-                f.write(beta_src)
-            with open(np, "w", encoding="utf-8") as f:
-                f.write(native_src)
+            bp_host = os.path.join(beta_dir, "BetaTestHost.cpp")
+            bp_gpu = os.path.join(beta_dir, "ProducerPipelineIdentityGpuTests.cpp")
+            bp_bench = os.path.join(beta_dir, "ProducerThroughputBench.cpp")
+            np = os.path.join(d, "src", "VP-V", "tests", "NativeMixedTests.cpp")
+            for p, content in ((bp_host, beta_host_src), (bp_gpu, beta_gpu_src),
+                               (bp_bench, beta_bench_src), (np, native_src)):
+                with open(p, "w", encoding="utf-8") as f:
+                    f.write(content)
             real = L.test_sources
-            L.test_sources = lambda _root: iter([bp, np])
+            L.test_sources = lambda _root: iter([bp_host, bp_gpu, bp_bench, np])
             try:
-                manifest = {"entries": []}
-                self.assertNotIn("RunBetaSuite", G.gpuwarp_filter(manifest))
-                self.assertIn("Name=RunsOnNativeWarp", G.gpuwarp_filter(manifest).split("|"))
-                self.assertNotIn("RunBetaSuite", G.cpu_filter(manifest))
-                self.assertEqual(G.explicit_tests_list(manifest, mode="gpuwarp"), ["NativeWarpTests::RunsOnNativeWarp"])
-                self.assertEqual(G.explicit_tests_list(manifest, mode="cpu"), ["NativeWarpTests::RunsOnNativeWarp"])
+                manifest = {
+                    "entries": [
+                        {
+                            "kind": "class",
+                            "value": "ProducerPipelineIdentityGpuTests",
+                            "category": "GpuHardware",
+                            "file": "src/VP-V/tests/beta_gpu/ProducerPipelineIdentityGpuTests.cpp",
+                        },
+                        {
+                            "kind": "class",
+                            "value": "ProducerThroughputBench",
+                            "category": "Bench",
+                            "file": "src/VP-V/tests/beta_gpu/ProducerThroughputBench.cpp",
+                        },
+                    ]
+                }
+                gpu_default = G.gpu_filter(manifest)
+                gpu_warp = G.gpuwarp_filter(manifest)
+                gpu_bench = G.gpu_filter(manifest, ["Bench"])
+                cpu = G.cpu_filter(manifest)
+                for beta_tok in ("RunBetaSuite", "BetaSuite", "ProducerPipelineIdentityGpuTests",
+                                 "P2HashesSerialEqualsPipelined", "ProducerThroughputBench",
+                                 "ProducerThroughputBefore"):
+                    self.assertNotIn(beta_tok, gpu_default)
+                    self.assertNotIn(beta_tok, gpu_warp)
+                    self.assertNotIn(beta_tok, gpu_bench)
+                    self.assertNotIn(beta_tok, cpu)
+                # Positive controls: native tests stay selected in every lane.
+                self.assertIn("Name=RunsOnNativeGpu", gpu_default.split("|"))
+                self.assertIn("Name=RunsOnNativeWarp", gpu_warp.split("|"))
+                self.assertIn("Name=RunsOnNativeBench", gpu_bench.split("|"))
+                self.assertEqual(G.explicit_tests_list(manifest, mode="gpu"), ["NativeMixedTests::RunsOnNativeGpu"])
+                self.assertEqual(G.explicit_tests_list(manifest, mode="gpuwarp"), ["NativeMixedTests::RunsOnNativeWarp"])
+                self.assertEqual(G.explicit_tests_list(manifest, mode="gpu", cats=["Bench"]),
+                                 ["NativeMixedTests::RunsOnNativeBench"])
+                self.assertEqual(G.explicit_tests_list(manifest, mode="cpu"), ["NativeMixedTests::RunsOnNativeWarp"])
             finally:
                 L.test_sources = real
 
-        # Live repository verification: RunBetaSuite must never leak into native --gpuwarp / --cpu / --emit-tests-list.
+        # Live repository verification across default GPU, -GpuWarp, -Bench, and CPU lanes.
         live_manifest = L.load_manifest()
-        self.assertNotIn("RunBetaSuite", G.gpuwarp_filter(live_manifest))
-        self.assertNotIn("RunBetaSuite", G.cpu_filter(live_manifest))
-        self.assertNotIn("BetaSuite::RunBetaSuite", G.explicit_tests_list(live_manifest, mode="cpu"))
-        self.assertNotIn("BetaSuite::RunBetaSuite", G.explicit_tests_list(live_manifest, mode="gpuwarp"))
+        live_lanes = {
+            "gpu_default": G.gpu_filter(live_manifest),
+            "gpu_warp": G.gpuwarp_filter(live_manifest),
+            "gpu_bench": G.gpu_filter(live_manifest, ["Bench"]),
+            "cpu": G.cpu_filter(live_manifest),
+        }
+        for lane_name, flt in live_lanes.items():
+            for forbidden in ("RunBetaSuite", "ProducerPipelineIdentityGpuTests", "ProducerThroughputBench"):
+                self.assertNotIn(forbidden, flt, f"{forbidden} leaked into live {lane_name} filter")
+        for mode, cats in (("cpu", None), ("gpu", None), ("gpuwarp", None)):
+            explicit = G.explicit_tests_list(live_manifest, mode=mode, cats=cats)
+            for forbidden in ("BetaSuite::RunBetaSuite", "ProducerPipelineIdentityGpuTests", "ProducerThroughputBench"):
+                self.assertFalse(any(forbidden in tok for tok in explicit),
+                                 f"{forbidden} leaked into live explicit list ({mode}, {cats})")
+        # Live Bench uses /TestCaseFilter (exact Name=GpuCostLine) because /Tests: substring-matching
+        # PhotometricRefineGpuTests::GpuCostLine would collide with excluded GpuCostLineCases; verify fail-closed.
+        with self.assertRaises(L.ScanError) as cm:
+            G.explicit_tests_list(live_manifest, mode="gpu", cats=["Bench"])
+        self.assertIn("PhotometricRefineGpuTests::GpuCostLine", str(cm.exception))
+        self.assertIn("PhotometricRefineGpuTests::GpuCostLineCases", str(cm.exception))
 
     def test_repository_cpu_and_gpu_explicit_lists_are_disjoint_and_collision_free(self):
         manifest = L.load_manifest()
