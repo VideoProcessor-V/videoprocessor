@@ -20,10 +20,7 @@
     },
     "tools": [],
     "config_keys": [
-      "upscale_route",
-      "upscale_safe",
-      "upscale_sharp",
-      "upscale_sharp_antiring"
+      "upscale_route"
     ],
     "upstream_modules": [
       "scaling.rebase",
