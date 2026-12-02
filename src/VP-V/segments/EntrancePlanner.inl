@@ -413,9 +413,13 @@ void LibplaceboVideoRenderer::Impl::PlanEntrance(pl_frame& renderImage, pl_frame
 		}
 	}
 	// S3-B2: plan scaling.route_4k (pre-render 4K route) so CoreSegments sees effective post-entrance scaling factors.
-	entrance.PlanRoute4k(activeSettings.upscaleRoute, activeSettings.upscaleSharp, activeSettings.upscaleSafe, activeSettings.upscaleSharpAntiring,
-		activeSettings.fboFloat32, luma ? luma->params.w : 0, nativeHeight, target.crop,
-		(target.num_planes > 0 && target.planes[0].texture) ? target.planes[0].texture->params.w : 0, (target.num_planes > 0 && target.planes[0].texture) ? target.planes[0].texture->params.h : 0, temporal, renderImage.crop, &activeSettings.adaptive, nominalSourceRateHz > 0.0 ? static_cast<float>(1.0 / nominalSourceRateHz) : AdaptiveFallbackFramePeriod());
+	const pl_tex targetLuma = (target.num_planes > 0) ? target.planes[0].texture : nullptr;
+	const float route4kFrameSeconds = nominalSourceRateHz > 0.0
+		? static_cast<float>(1.0 / nominalSourceRateHz) : AdaptiveFallbackFramePeriod();
+	entrance.PlanRoute4k(activeSettings.upscaleRoute, activeSettings.upscaleSharp, activeSettings.upscaleSafe,
+		activeSettings.upscaleSharpAntiring, activeSettings.fboFloat32, luma ? luma->params.w : 0, nativeHeight,
+		target.crop, targetLuma ? targetLuma->params.w : 0, targetLuma ? targetLuma->params.h : 0,
+		temporal, renderImage.crop, &activeSettings.adaptive, route4kFrameSeconds);
 }
 }
 

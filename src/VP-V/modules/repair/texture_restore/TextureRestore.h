@@ -90,10 +90,7 @@ namespace TextureRestore
 		return 0.5 + 2.5 * (1.0 - q);
 	}
 	// The low-band change allowance (RMS of the change), in the signal's codes.
-	inline double MeanAllowanceCodes(double bitrateQuality, int colorDepth)
-	{
-		return kMeanAllowance * CodingNoiseCodes8(bitrateQuality) * EightBitStep(colorDepth);
-	}
+	inline double MeanAllowanceCodes(double bitrateQuality, int colorDepth) { return kMeanAllowance * CodingNoiseCodes8(bitrateQuality) * EightBitStep(colorDepth); }
 	// The per-frame decay of the reference energies.
 	inline double Decay(double sourceHz)
 	{
@@ -123,6 +120,7 @@ namespace TextureRestore
 		bool vectorVeto = false;  // W23-IR-H2: default OFF per SceneRestart.h:7 and 115:1435
 		VpDetailRestore::VectorTrustReaderFn vectorTrustReader = nullptr;  // null = query memo P7/P2
 		VpSkeleton::SkeletonMemo* memo = nullptr;  // optional: acquire shared P11 band energies
+		bool upstreamProcessed = false;  // true when deband_vp or detail_pulse modified the plane (never re-estimate grain)
 	};
 
 	// W23-IR-H1: active picture in plane px, inclusive (x0, y0, x1, y1), matching DetailPulse::PictureBounds.
@@ -130,10 +128,9 @@ namespace TextureRestore
 
 	// SA1: the scratch arena scopes (one per Apply / ApplyForeign call) and the temporaries they ask for.
 	constexpr uint16_t kArenaScopeApply = 0x0101, kArenaScopeForeign = 0x0102;
-	// Tier T1. Apply: the half-resolution `half` (one float-1 texture) and `tmp` (one float-2 texture).
-	// With foreignW > 0 also ApplyForeign's trio at half of the foreign dims (one float-1, two float-2).
-	// The formats are the ones Apply uses (FloatFormat). Empty when a format does not map.
-	std::vector<VpSkeleton::ArenaRequest> ArenaRequests(pl_gpu gpu, int planeW, int planeH, int foreignW = 0, int foreignH = 0);
+	// Tier T1. Apply: half (f1), tmp (f2), and optional localSplitFallback working textures (GrainSplit::Gpu::kArenaScope, Tier T1).
+	// With foreignW > 0 also ApplyForeign's trio at half foreign dims (f1, 2x f2). Empty when a format does not map.
+	std::vector<VpSkeleton::ArenaRequest> ArenaRequests(pl_gpu gpu, int planeW, int planeH, int foreignW = 0, int foreignH = 0, bool localSplitFallback = true);
 
 	class Module
 	{

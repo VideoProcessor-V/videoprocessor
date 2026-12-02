@@ -695,11 +695,12 @@ if (p.x < sz.x && p.y < sz.y) {
 
 		// B7 M-2 / RP-04 (REPAIR #33): when P11 cannot serve a cropped or rebased plane, acquire post-rebase /
 		// active-picture P10 (kP10GrainSplit) whose blocks texture already carries (N, e3, e1, e2) with zero duplicate band pass.
-		bool TryAcquireP10Blocks(const Params& params, int w, int h, double scale, double cu, bool upstreamModified,
+		// Refuses any upstreamProcessed (deband/pulse) plane and any non-rebased upstreamModified plane.
+		bool TryAcquireP10Blocks(const Params& params, int w, int h, double scale, double cu, bool upstreamModified, bool rescaled,
 			VpSkeleton::AcquireResult& pin, const GrainSplit::Gpu::Frame*& p10Out)
 		{
 			p10Out = nullptr;
-			if (upstreamModified || params.memo == nullptr || params.sequence == 0u)
+			if (params.upstreamProcessed || (upstreamModified && !rescaled) || params.memo == nullptr || params.sequence == 0u)
 				return false;
 			auto tryScale = [&](double candScale) -> bool {
 				const int candB = GrainSplit::Gpu::BlockFor(candScale);
@@ -815,7 +816,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		rhoW = static_cast<float>(Clamp(cov12 / std::sqrt(a1 * a2), 0.0, 1.0));
 	}
 
-	std::vector<VpSkeleton::ArenaRequest> ArenaRequests(pl_gpu gpu, int planeW, int planeH, int foreignW, int foreignH)
+	std::vector<VpSkeleton::ArenaRequest> ArenaRequests(pl_gpu gpu, int planeW, int planeH, int foreignW, int foreignH, bool localSplitFallback)
 	{
 		std::vector<VpSkeleton::ArenaRequest> r;
 		VpSkeleton::TexFormat t1{}, t2{};
@@ -833,6 +834,16 @@ if (p.x < sz.x && p.y < sz.y) {
 		};
 		add(kArenaScopeApply, "texture_restore", planeW, planeH, t1, 1);
 		add(kArenaScopeApply, "texture_restore", planeW, planeH, t2, 1);
+		if (localSplitFallback)
+		{
+			const int gsB = GrainSplit::Gpu::BlockFor(Scale(planeH));
+			std::vector<VpSkeleton::ArenaRequest> gs = GrainSplit::Gpu::Splitter::ArenaRequests(gpu, planeW, planeH, gsB, GrainSplit::Storage::Full);
+			for (VpSkeleton::ArenaRequest& q : gs)
+			{
+				q.tier = VpSkeleton::Tier::T1;
+				r.push_back(q);
+			}
+		}
 		if (foreignW > 0 && foreignH > 0)
 		{
 			add(kArenaScopeForeign, "texture_restore_foreign", foreignW, foreignH, t1, 1);
@@ -847,7 +858,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		pl_tex lowRepeat = nullptr;                                    // a repeat's own low bands (F7)
 		pl_tex fOut = nullptr, fHalf = nullptr, fTmp = nullptr, fLow = nullptr;   // ApplyForeign's
 		pl_tex statsA = nullptr, grain = nullptr, ref[2] = {}, gains = nullptr;
-		GrainSplit::Gpu::Splitter localSplit;   // B7 M-2 / RP-04: lazy on-plane GrainSplit when upstreamModified == true
+		GrainSplit::Gpu::Splitter localSplit;   // B7 M-2 / RP-04: visible fallback on purely rebased planes without shared P10
 		int cur = 0;                // low / ref of the last frame that advanced
 		bool have = false, forget = false;
 		uint64_t sequence = 0;
@@ -1058,32 +1069,41 @@ if (p.x < sz.x && p.y < sz.y) {
 		const double cu = VpvGpu::CodeUnit(luma, source.repr.bits, params.colorDepth);
 		// W6-CARBON BLOCKER-01 + B7 M-2 (REPAIR #33): acquire shared P11 (with re_s4) or, on cropped/rebased planes
 		// where P11 does not span the plane, post-rebase/active-picture P10 (kP10GrainSplit blocks) BEFORE allocating
-		// any textures or dispatching any GPU passes. When neither is available, gate off cleanly (0 GPU passes).
+		// any textures or dispatching any GPU passes. When an upstream entrance stage (deband/pulse) processed the
+		// plane, always decline visibly and hold neutral gain (never re-estimate grain from a processed plane).
+		if (params.upstreamProcessed)
+		{
+			++p11EnergyFallbacks;
+			lastP11EnergyFallback = "input plane processed by upstream entrance stage (deband/pulse)";
+			result = source;
+			return true;
+		}
 		VpSkeleton::AcquireResult memoP11;
 		VpLaneProducts::P11BandTextures p11Tex;
 		const GrainSplit::Gpu::Frame* p10Frame = nullptr;
 		int p11Block = 0;
 		std::string p11Why;
+		bool usedLocalSplit = false;
 		if (!repeat)
 		{
+			const bool rescaled = (params.fieldScale != 1.0 || (params.fieldScaleX > 0.0 && params.fieldScaleX != 1.0));
 			const bool useP11 = TryAcquireP11Bands(params, w, h, upstreamModified, memoP11, p11Tex, p11Block, p11Why);
 			bool useP10 = false;
 			if (!useP11 || p11Tex.s4 == nullptr)
 			{
 				memoP11 = VpSkeleton::AcquireResult();
-				useP10 = TryAcquireP10Blocks(params, w, h, scale, cu, upstreamModified, memoP11, p10Frame);
+				useP10 = TryAcquireP10Blocks(params, w, h, scale, cu, upstreamModified, rescaled, memoP11, p10Frame);
 			}
-			const bool rescaled = (params.fieldScale != 1.0 || (params.fieldScaleX > 0.0 && params.fieldScaleX != 1.0));
-			if ((!useP11 || p11Tex.s4 == nullptr) && !useP10 && upstreamModified && rescaled)
+			if ((!useP11 || p11Tex.s4 == nullptr) && !useP10 && !params.upstreamProcessed && upstreamModified && rescaled)
 			{
-				// B7 M-2 / RP-04: when SourceRebase rescaled the plane (fieldScale != 1) with upstreamModified == true,
-				// native-grid P11/P10 cannot describe `luma`. Run on-plane GrainSplit honoring PictureBounds so bars
-				// remain untouched while active texture restores cleanly. Un-rebased upstreamModified planes without
-				// post-modification P10/P11 decline stage-0 P11 visibly with neutral unit gain (W4-4 U1 + S4-H1).
+				// B7 M-2 / RP-04: purely rebased plane (deband/pulse did not run) when shared post-rebase P10 was
+				// unavailable on memo. Run on-plane GrainSplit honoring PictureBounds and params.arena as an honest
+				// visible fallback (counted in p11EnergyFallbacks below; never a silent hit).
 				GrainSplit::Params gsLaw = GrainSplit::DefaultParams();
 				gsLaw.sourceBits = params.colorDepth;
 				GrainSplit::Gpu::Options gsOpts;
 				gsOpts.seq = params.sequence;
+				gsOpts.arena = params.arena;
 				int picBounds[4] = {};
 				if (PictureBounds(params.picture, w, h, picBounds))
 				{
@@ -1095,8 +1115,10 @@ if (p.x < sz.x && p.y < sz.y) {
 				const int gsB = GrainSplit::Gpu::BlockFor(scale);
 				if (!m.localSplit.Compute(gpu, dispatch, luma, 0, cu, scale, gsB, gsLaw, gsOpts))
 				{
+					if (m.localSplit.ScratchShort())
+						scratchShort = true;
 					++p11EnergyFallbacks;
-					lastP11EnergyFallback = "on-plane GrainSplit failed (upstreamModified): " + m.localSplit.LastError();
+					lastP11EnergyFallback = "on-plane GrainSplit fallback failed (rebased): " + m.localSplit.LastError();
 					error = m.localSplit.LastError();
 					++failures;
 					m.have = false;
@@ -1104,6 +1126,7 @@ if (p.x < sz.x && p.y < sz.y) {
 				}
 				p10Frame = &m.localSplit.Out();
 				useP10 = (p10Frame != nullptr && p10Frame->blocks != nullptr);
+				usedLocalSplit = useP10;
 			}
 			if ((!useP11 || p11Tex.s4 == nullptr) && !useP10)
 			{
@@ -1251,14 +1274,20 @@ if (p.x < sz.x && p.y < sz.y) {
 			const float cal2Ratio = static_cast<float>(kGrainCal2 / kGrainCal1);
 
 			// 4-5: Band energies and grain level N from shared P11 (kP11RegionBlockStats: re_s2 + re_s4),
-			// active-picture P10 (kP10GrainSplit blocks), or intentional on-plane GrainSplit on rebased frames
-			// (upstreamModified && rescaled). All three produce exact active-picture band stats, so a healthy
-			// rebased on-plane GrainSplit counts as a hit and clears lastP11EnergyFallback (preventing permanent
-			// "product.texture_restore" fallback engagement on rebased streams; compute failures and un-rebased
-			// upstreamModified declines still increment p11EnergyFallbacks visibly above).
+			// shared active-picture/post-rebase P10 (kP10GrainSplit blocks), or visible on-plane GrainSplit
+			// fallback when a purely rebased frame has no shared P10 on memo (Rule 4: never silently claim a hit).
 			{
-				++p11EnergyHits;
-				lastP11EnergyFallback.clear();
+				if (usedLocalSplit)
+				{
+					++p11EnergyFallbacks;
+					lastP11EnergyFallback = "on-plane GrainSplit fallback (rebased, no shared P10)";
+				}
+				else
+				{
+					m.localSplit.Release(gpu);
+					++p11EnergyHits;
+					lastP11EnergyFallback.clear();
+				}
 				const bool fromP10 = (p10Frame != nullptr);
 				const int planeSz[2] = { w, h };
 				const int p11Grid[2] = { fromP10 ? p10Frame->bw : p11Tex.s2->params.w, fromP10 ? p10Frame->bh : p11Tex.s2->params.h };

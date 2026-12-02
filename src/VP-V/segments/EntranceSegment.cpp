@@ -677,7 +677,11 @@ namespace EntranceSegment
 			case Id::ScalingRebase: break;
 			case Id::RepairDeband: if (debandThreshold() > 0.0) return false; break;
 			case Id::RepairTextureRestore: if (detailPulseRuns() || textureRestoreRuns()) return false; break;
-			case Id::ScalingRoute4k: break;   // stateless per-frame upscaler (no cross-frame history)
+			case Id::ScalingRoute4k:
+				if (route4k && route4k->cfg.mode != Route4k::Mode::Off && !route4k->temporal &&
+					AdaptiveDownscale::MotionSanitizeUnit(route4k->termDefaults.motionStrength) > 0.0f)
+					return false;
+				break;
 			default: return false;
 			}
 		return true;
@@ -775,6 +779,30 @@ namespace EntranceSegment
 
 	// A stateful main run for an EARLIER source frame than one already run (A after B was processed
 	// as B's A: the hold chain and the history would restart). A forward skip is a capture gap.
+	bool StatefulChain::Note(uint64_t sequence)
+	{
+		if (sequence == 0)
+			return false;
+		const uint64_t bound = last != 0 ? last : floor;
+		const bool broken = bound != 0 && sequence < bound;
+		if (broken)
+			++breaks;
+		last = (std::max)(bound, sequence);
+		floor = 0;
+		return broken;
+	}
+
+	bool StatefulChain::Restart(uint64_t sequence)
+	{
+		if (last == 0 && floor == 0)
+			return false;
+		const uint64_t ended = last != 0 ? last : floor;
+		++restarts;
+		last = 0;
+		floor = sequence != 0 ? sequence : ended;
+		return true;
+	}
+
 	// The rule is StatefulChain::Note (EntranceSegment.h; pinned on the CPU by EntranceSegmentTests).
 	void Segment::NoteStatefulRun(uint64_t sequence)
 	{
@@ -1553,7 +1581,9 @@ namespace EntranceSegment
 				textureRestore.HistorySequence() == run.sequence && run.sequence != 0)
 			{
 				pl_frame restored{};
-				if (textureRestore.Apply(gpu, dispatch, frame, textureRestoreParams, restored, run.debandRan || rebased || pulseRanExtra))
+				TextureRestore::Params restoreParams = textureRestoreParams;
+				restoreParams.upstreamProcessed = run.debandRan || pulseRanExtra;
+				if (textureRestore.Apply(gpu, dispatch, frame, restoreParams, restored, restoreParams.upstreamProcessed || rebased))
 					frame = restored;
 				else
 					syncRestoreFail();   // W23-IR-L2: never swallow Extra failure
@@ -1588,7 +1618,9 @@ namespace EntranceSegment
 			if (textureRestoreRuns())
 			{
 				pl_frame restoredA{};
-				if (!textureRestore.Apply(gpu, dispatch, aFrame, textureRestoreParams, restoredA, run.debandRanA || rebased || pulseRanA))
+				TextureRestore::Params restoreParamsA = textureRestoreParams;
+				restoreParamsA.upstreamProcessed = run.debandRanA || pulseRanA;
+				if (!textureRestore.Apply(gpu, dispatch, aFrame, restoreParamsA, restoredA, restoreParamsA.upstreamProcessed || rebased))
 				{
 					syncRestoreFail();
 					run.aReady = false;
@@ -1635,7 +1667,9 @@ namespace EntranceSegment
 		if (textureRestoreRuns() && !restoreAFailed)
 		{
 			pl_frame restored{};
-			if (textureRestore.Apply(gpu, dispatch, frame, textureRestoreParams, restored, run.debandRan || rebased || pulseRanMain))
+			TextureRestore::Params restoreParams = textureRestoreParams;
+			restoreParams.upstreamProcessed = run.debandRan || pulseRanMain;
+			if (textureRestore.Apply(gpu, dispatch, frame, restoreParams, restored, restoreParams.upstreamProcessed || rebased))
 			{
 				frame = restored;
 				b.textureRestoreInactive->clear();
@@ -1716,7 +1750,9 @@ namespace EntranceSegment
 		terms.sequence = termSeq;
 		terms.deliveredW = delivW;
 		terms.deliveredH = delivH;
-		const bool wantMotion = !plan.oneAxis && AdaptiveDownscale::MotionSanitizeUnit(terms.motionStrength) > 0.0f;
+		// HIGH-1: never acquire kP3AnalysisField on Path::Extra (FieldAhead failed; matches Deband & RebaseOwnerFills H-02).
+		const bool wantMotion = (run.path != Path::Extra) && !plan.oneAxis &&
+			AdaptiveDownscale::MotionSanitizeUnit(terms.motionStrength) > 0.0f;
 		VpSkeleton::AcquireResult rEdge, rP10g, rField;
 		if (cf.Valid() && termSeq != 0)
 		{
