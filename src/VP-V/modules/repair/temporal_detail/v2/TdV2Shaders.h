@@ -3650,6 +3650,10 @@ for (int bOrd = 0; bOrd < 3; ++bOrd)
                                 cBiPred = 0.0;
                                 cSelfCap = 0.0;
                             }
+                            else
+                            {
+                                cSelfCap = min(cSelfCap, uPerpClean);
+                            }
                         }
                         cBiPred = min(cBiPred, cSelfCap);
                         cRaw = mix(cRawBase, cBiPred, betaBiPred);
@@ -4730,6 +4734,10 @@ for (int b = 0; b < 3; ++b)
                         {
                             cBiPred = 0.0;
                             cSelfCap = 0.0;
+                        }
+                        else
+                        {
+                            cSelfCap = min(cSelfCap, uPerpClean);
                         }
                     }
                     cBiPred = min(cBiPred, cSelfCap);

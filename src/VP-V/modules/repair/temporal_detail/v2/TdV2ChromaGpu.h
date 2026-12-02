@@ -621,7 +621,9 @@ if (useH && mvCls == TD_CLS_CAMERA)
                 td_is_bad(hw) || !(abs(hw) > TD_HOMOGRAPHY_W_FLOOR) || td_is_bad(refLx) || td_is_bad(refLy);
     if (hBad)
     {
-        vec2 fb = td_ch_cur_fallback(p);
+        vec2 sr = texelFetch(ref_uv, p, 0).xy;
+        vec2 cfb = td_ch_cur_fallback(p);
+        vec2 fb = vec2(td_is_bad(sr.x) ? cfb.x : sr.x, td_is_bad(sr.y) ? cfb.y : sr.y);
         uint np = td_pack_ref_flags(prevPacked, refIdx, 4) | 512u;
         imageStore(warped_uv, p, vec4(fb, 0.0, 0.0));
         imageStore(ref_flags_out, p, vec4(float(np) / 65535.0, 0.0, 0.0, 0.0));
@@ -633,7 +635,9 @@ else
 {
     if (mvBad)
     {
-        vec2 fb = td_ch_cur_fallback(p);
+        vec2 sr = texelFetch(ref_uv, p, 0).xy;
+        vec2 cfb = td_ch_cur_fallback(p);
+        vec2 fb = vec2(td_is_bad(sr.x) ? cfb.x : sr.x, td_is_bad(sr.y) ? cfb.y : sr.y);
         uint np = td_pack_ref_flags(prevPacked, refIdx, 4);
         if (extraBad != 0) np |= 512u;
         imageStore(warped_uv, p, vec4(fb, 0.0, 0.0));
@@ -2102,6 +2106,10 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                                     cBiPred = 0.0;
                                     cSelfCap = 0.0;
                                 }
+                                else
+                                {
+                                    cSelfCap = min(cSelfCap, uPerpClean);
+                                }
                             }
                             cBiPred = min(cBiPred, cSelfCap);
                             rawC = mix(rawCBase, cBiPred, betaBiPred);
@@ -2742,6 +2750,10 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                             {
                                 cBiPred = 0.0;
                                 cSelfCap = 0.0;
+                            }
+                            else
+                            {
+                                cSelfCap = min(cSelfCap, uPerpClean);
                             }
                         }
                         cBiPred = min(cBiPred, cSelfCap);

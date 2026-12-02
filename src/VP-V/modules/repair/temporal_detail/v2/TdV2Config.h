@@ -384,8 +384,8 @@ namespace TdV2
 		int maxDpbBankAgeFrames = 4 * kContractBackRefs;
 
 		// SC-05 (PROD-9.3): Half-res (L, D3) band split honoured by BOTH CPU TdV2ReferenceEngine and GPU TdV2GpuEngine
-		// when preset == Preset::RealTime (default true in MakePreset(RealTime), false in MakePreset(Reference)).
-		bool enableHalfResLowBandSplit = false;
+		// when preset == Preset::RealTime (default true when preset == Preset::RealTime; inactive in Preset::Reference).
+		bool enableHalfResLowBandSplit = true;
 
 		// Pass 4 — Blind-Gain Unlock & Perceptual Tailoring Controls (Owner-approved 2026-11-27):
 		//   - skipFineBandInBokeh (default true): forces W_H = 0 (and skips Layer-4 fine add-back) on optically

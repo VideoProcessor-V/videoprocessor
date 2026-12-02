@@ -498,6 +498,9 @@ namespace TdV2
 						double refLx = 0.0, refLy = 0.0;
 						if (!cameraH->Project(lx, ly, refLx, refLy))
 						{
+							// PROD-9.1: Keep ref's own finite sample in outWarped (zero current-frame coding-noise
+							// smear into neighbor cells during kSigmaLow band split) while marking pixel/cell invalid.
+							outWarped.at(x, y) = safeRef.at(x, y);
 							++diag.nonFinitePixels;
 							if (outNonFiniteCells != nullptr && cIdx < outNonFiniteCells->size())
 								(*outNonFiniteCells)[cIdx] = 1u;
@@ -512,6 +515,9 @@ namespace TdV2
 						double vy = lumaCellVy[cIdx];
 						if (!std::isfinite(vx) || !std::isfinite(vy))
 						{
+							// PROD-9.1: Keep ref's own finite sample in outWarped (zero current-frame coding-noise
+							// smear into neighbor cells during kSigmaLow band split) while marking pixel/cell invalid.
+							outWarped.at(x, y) = safeRef.at(x, y);
 							++diag.nonFinitePixels;
 							if (outNonFiniteCells != nullptr && cIdx < outNonFiniteCells->size())
 								(*outNonFiniteCells)[cIdx] = 1u;
@@ -4143,6 +4149,10 @@ namespace TdV2
 												{
 													cBiPred = 0.0;
 													cSelfCap = 0.0;
+												}
+												else
+												{
+													cSelfCap = (std::min)(cSelfCap, uPerpClean);
 												}
 											}
 											if (cBiPred > cSelfCap)

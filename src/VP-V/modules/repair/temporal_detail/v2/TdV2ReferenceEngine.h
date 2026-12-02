@@ -3194,6 +3194,11 @@ namespace TdV2
 											cBiPred = 0.0;
 											cSelfCap = 0.0;
 										}
+										else
+										{
+											// Derived Parseval bound: a softer ref with zero energy deficit cannot claim c > uPerpClean via ebPrior.
+											cSelfCap = (std::min)(cSelfCap, uPerpClean);
+										}
 									}
 									if (cBiPred > cSelfCap)
 										cBiPred = cSelfCap;
@@ -4147,6 +4152,7 @@ namespace TdV2
 				res.codecModelPbStandInCells = numCells;
 			}
 
+			std::vector<uint8_t> edgePlaneNonFiniteCell(numCells, 0u);
 			for (int y = active.y0; y < active.y1; ++y)
 			{
 				const int cy = (std::min)(res.cellsH - 1, y / cellPx);
@@ -4164,7 +4170,7 @@ namespace TdV2
 					}
 
 					// Stage A4-1 (H3 & M2): Pre-evaluate per-pixel edge confidence once per pixel (not 3*K times).
-					// Non-finite edgeMapPlane / edgeMapCells fails closed (delta = 0, NonFiniteClosure) instead of failing open.
+					// Non-finite edgeMapPlane fails closed per-pixel (matching GPU Pass 3 1:1); non-finite edgeMapCells closes cell.
 					double pxEdgeVal = 0.0;
 					double pxQuantSigmaVal = 0.0;
 					if (cfg_.enableRegionTailoring)
@@ -4178,7 +4184,7 @@ namespace TdV2
 							const double ev = in.edgeMapPlane->at(x, y);
 							if (!std::isfinite(ev))
 							{
-								nonFiniteCellFlag[cIdx] = 1u;
+								edgePlaneNonFiniteCell[cIdx] = 1u;
 								if (standIns != nullptr)
 									standIns->Engage(StandInKind::NonFiniteClosure, "TdV2ReferenceEngine non-finite edgeMapPlane");
 								deltaPlane.at(x, y) = 0.0;
@@ -4662,8 +4668,8 @@ namespace TdV2
 			} // end if (!cfg_.realTimeLmOnly)
 
 			// Tally harmonized unique-cell non-finite counter.
-			for (uint8_t nf : nonFiniteCellFlag)
-				if (nf != 0u) ++res.nonFiniteCells;
+			for (size_t ci = 0; ci < numCells; ++ci)
+				if (nonFiniteCellFlag[ci] != 0u || edgePlaneNonFiniteCell[ci] != 0u) ++res.nonFiniteCells;
 
 			// Update legacy recurrent carry-forward buffer strictly with the grain-free estimate `candClean`.
 			// M1 (s3.5): Do NOT overwrite carryClean_ on 3:2 pulldown repeat frames!
@@ -4724,7 +4730,8 @@ namespace TdV2
 								const double pNew = 1.0 / cellTotU;
 								const bool barred = (cIdx < nextSpanBarredCells.size() && nextSpanBarredCells[cIdx] != 0u) ||
 								                    (cIdx < anchorBarredCells_.size() && anchorBarredCells_[cIdx] != 0u);
-								const bool agreed = !barred && !isFaceMaskedCell(cIdx) && nonFiniteCellFlag[cIdx] == 0u &&
+								const bool agreed = !barred && !isFaceMaskedCell(cIdx) &&
+								                    nonFiniteCellFlag[cIdx] == 0u && edgePlaneNonFiniteCell[cIdx] == 0u &&
 								                    !focusCells[cIdx].focusChange && !focusCells[cIdx].explicitFocusChange &&
 								                    cellDpbVoterGateArr[cIdx] > 0.5 &&
 								                    ancRef.motionGate.gateL[cIdx] > 0.5 &&
