@@ -117,6 +117,13 @@
   },
   {
    "kind": "method",
+   "value": "ChromaCflGpuTests::ChromaCflGpuTiming",
+   "category": "Bench",
+   "file": "src/VP-V/modules/scaling/chroma_upscale/tests/ChromaCflTests.cpp",
+   "note": "Opt-in hardware benchmark (VP_TEST_BENCH=1 + VP_TEST_GPU=hardware)."
+  },
+  {
+   "kind": "method",
    "value": "ScalerPassGpuTests::ScalerGpuTiming",
    "category": "Bench",
    "file": "src/VP-V/modules/scaling/shared/tests/ScalerPassTests.cpp",
@@ -224,8 +231,8 @@
    "kind": "class",
    "value": "ResidualHoldHookTests",
    "category": "GpuWarp",
-   "file": "src/VP-V/modules/scaling/refine/tests/ResidualHoldHookTests.cpp",
-   "note": "Moved from LibplaceboLutParserTests (VP-added GPU hook tests); WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
+   "file": "src/VP-V/modules/scaling/output/tests/ResidualHoldHookTests.cpp",
+   "note": "Moved from scaling/refine/tests to scaling/output/tests (SC-15); WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
   },
   {
    "kind": "class",
