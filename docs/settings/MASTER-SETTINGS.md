@@ -13,8 +13,8 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 |---|---|
 | Modules | 49 |
 | Documented rows | 409 |
-| VP-V keys in code (outside Bill's schema lists) | 404 |
-| of which documented | 404 |
+| VP-V keys in code (outside Bill's schema lists) | 405 |
+| of which documented | 405 |
 | of which undocumented (appendix A) | 0 |
 | Documented keys with no code entry (appendix B) | 0 |
 
@@ -534,7 +534,7 @@ Modules: `control.net_runtime`, `control.diagnostics`, `control.config`, `contro
 | `vpv.skeleton.grain_split_storage` | `control.skeleton` | [vpv.skeleton] | enum | full, compact | compact |  | not in Config (cfg-only until the M2 Config page) | n/a (VP-only) | `grain_split_storage` entry of the kernel (Compact refused for the plane -> Full, with the reason; Compact granted -> Released); invalid value: `skeleton_settings` | P10 storage either/or; Compact is also the governor's visible budget step (Compact -> Full / Full -> Compact is shown by the kernel's decision, never silent) |
 | `vpv.skeleton.lane_tap_source` | `control.skeleton` | [vpv.skeleton] | enum | auto, cpu | auto |  | not in Config (cfg-only until the M2 Config page) | n/a (VP-only) | `skeleton_tap_source` entry (per-frame CPU-tap fallbacks of an auto setting, with cause counts: upload pending, no early slot, rgb, dolby vision, full range, size mismatch, not in source ring ...); Ctrl+Alt+D `tap source` line (the Ctrl+I line and the one-time notice arrive with phase C, when the GPU reader counts); invalid value: `skeleton_settings` | P10 D5 (refs/118): the lane tap reads the queued frame's early-upload slot on the GPU (auto) or always the CPU tap (cpu); the Original pathway forces cpu. Phase A feeds the source ring only; the GPU reader lands in phase C (counters stay 0 until then) |
 | `vpv.skeleton.skeleton_gpu_gap` | `control.skeleton` | [vpv.skeleton] | enum | off, after_render | off |  | not in Config (cfg-only until the M2 Config page) | n/a (VP-only; off in the Original pathway) | after_render: `skeleton_gpu_gap` ("GPU lane work runs ahead of the present"); off with a dispatcher: `skeleton_gpu_gap_off`; invalid value: `skeleton_settings` | off: the GPU products get no lane producer (in-render-only, live form deferred); after_render: P10/P11/P12 lane jobs run in the AfterRender gap, chunked by the gap budget (one chunk per pass); the CPU products' gap is unchanged either way |
-| `vpv.skeleton.source_stats_walk` | `control.skeleton` | [vpv.skeleton] | enum | original, lane | original |  | not in Config (not yet wired in cfg parser; tests/tooling only) | Bill's active-picture walk | planned: the cfg key is not read from the file yet (a lane key set by tests and tooling); `source_stats_walk` entry when the lane's source stats are unavailable | same on all |
+| `vpv.skeleton.source_stats_walk` | `control.skeleton` | [vpv.skeleton] | enum | original, lane | original |  | not in Config (cfg-only until the M2 Config page) | Bill's active-picture walk | `source_stats_walk` entry when the lane's source stats are unavailable; invalid value: `skeleton_settings` | same on all |
 | `vpvr.display.pipeline_original_pathway` | `control.skeleton` | [vpvr.display] | bool | on, off | off |  | Legacy fallback section for `[vpv] pipeline_original_pathway` | n/a (VP-only): unchanged by the Original pathway | Legacy VP Renderer display-profile fallback for `[vpv] pipeline_original_pathway` when absent from `[vpv]`/`[vprenderer]` | same on all (not tiered) |
 
 ## Tier presets
