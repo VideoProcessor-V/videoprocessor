@@ -478,6 +478,97 @@ namespace SoakInvariants
 		}
 	}
 
+	// Phase 13 (H6): P210 limited-range fade & letterbox helpers so mid-run events cover P210 as well as P010.
+	inline void ApplyFadeScaleP210(std::vector<uint8_t>& p210, int width, int height, double gain)
+	{
+		const double g = ClampDouble(gain, 0.0, 1.0);
+		uint16_t* yPlane = reinterpret_cast<uint16_t*>(p210.data());
+		const size_t n = static_cast<size_t>(width) * static_cast<size_t>(height);
+		for (size_t i = 0; i < n; ++i)
+		{
+			const double c = static_cast<double>(yPlane[i] >> 6);
+			const double faded = kLimitedBlack10 + (c - kLimitedBlack10) * g;
+			yPlane[i] = EncodeP010Code(static_cast<int>(std::llround(faded)));
+		}
+	}
+
+	inline void ApplyLetterboxP210(std::vector<uint8_t>& p210, int width, int height,
+		int barTop, int barBottom, int barY = 64, int barUv = 512)
+	{
+		for (int y = 0; y < height; ++y)
+		{
+			if (y < barTop || y >= height - barBottom)
+			{
+				for (int x = 0; x < width; ++x)
+					SetP210Y(p210, width, x, y, barY);
+				for (int cx = 0; cx < width / 2; ++cx)
+					SetP210Uv(p210, width, height, cx, y, barUv, barUv);
+			}
+		}
+	}
+
+	// Phase 13 (H6): Plan-independent embedded 18-patch verification strip placed strictly inside
+	// the central active interior (x in [W/4, W/4 + 18*patchW), y in [H/4, H/4 + patchH)) so
+	// 2.39:1 letterbox and 4:3 pillarbox bars (H/8, W/8) never overwrite it.
+	// Patch 0 = BTB (32), Patches 1..16 = monotonic limited-range ramp [64..940], Patch 17 = WTW (1008).
+	constexpr int kSoakStripPatches = 18;
+	inline int SoakStripCodeForPatch(int patchIdx)
+	{
+		if (patchIdx <= 0)
+			return 32; // BTB excursion (32 codes below limited black 64)
+		if (patchIdx >= kSoakStripPatches - 1)
+			return 1008; // WTW excursion (68 codes above limited white 940)
+		// Patches 1..16 span exact limited range [64..940] in 15 equal intervals (~58.4 codes/step).
+		return 64 + ((patchIdx - 1) * 876) / 15;
+	}
+
+	inline void EmbedSoakVerificationStripP010(std::vector<uint8_t>& p010, int width, int height)
+	{
+		const int patchW = (std::max)(16, (width / 64) & ~1);   // 30 px at 1080p, 60 px at 4K
+		const int patchH = (std::max)(24, (height / 32) & ~1);  // 32 px at 1080p, 66 px at 4K
+		const int xStart = (width / 4) & ~1;
+		const int yStart = (height / 4) & ~1;
+		if (xStart + kSoakStripPatches * patchW > width || yStart + patchH > height)
+			return;
+		for (int p = 0; p < kSoakStripPatches; ++p)
+		{
+			const int code = SoakStripCodeForPatch(p);
+			const int px0 = xStart + p * patchW;
+			for (int dy = 0; dy < patchH; ++dy)
+			{
+				for (int dx = 0; dx < patchW; ++dx)
+					SetP010Y(p010, width, px0 + dx, yStart + dy, code);
+			}
+			for (int dy = 0; dy < patchH / 2; ++dy)
+			{
+				for (int dx = 0; dx < patchW / 2; ++dx)
+					SetP010Uv(p010, width, height, (px0 / 2) + dx, (yStart / 2) + dy, 512, 512);
+			}
+		}
+	}
+
+	inline void EmbedSoakVerificationStripP210(std::vector<uint8_t>& p210, int width, int height)
+	{
+		const int patchW = (std::max)(16, (width / 64) & ~1);
+		const int patchH = (std::max)(24, (height / 32) & ~1);
+		const int xStart = (width / 4) & ~1;
+		const int yStart = (height / 4) & ~1;
+		if (xStart + kSoakStripPatches * patchW > width || yStart + patchH > height)
+			return;
+		for (int p = 0; p < kSoakStripPatches; ++p)
+		{
+			const int code = SoakStripCodeForPatch(p);
+			const int px0 = xStart + p * patchW;
+			for (int dy = 0; dy < patchH; ++dy)
+			{
+				for (int dx = 0; dx < patchW; ++dx)
+					SetP210Y(p210, width, px0 + dx, yStart + dy, code);
+				for (int dx = 0; dx < patchW / 2; ++dx)
+					SetP210Uv(p210, width, height, (px0 / 2) + dx, yStart + dy, 512, 512);
+			}
+		}
+	}
+
 	// Phase 8a / Phase 11 (HIGH-1 & BLOCKER-2): deterministic non-identity 17x17x17 .cube 3D LUT text.
 	// Applies a smooth, measurable chromatic/gamma shift (R^0.86, G^0.96, B^1.12) so calibration_lut_stage
 	// auto <-> libplacebo relocation measurably alters output pixels when paired with dv_trims / appearance.
@@ -1536,15 +1627,18 @@ namespace SoakInvariants
 		return out;
 	}
 
-	// Phase 8b (SHOULD-1) exact derived C0 continuity law:
+	// Phase 8b (SHOULD-1 & L6) exact derived C0 continuity law:
 	// On a C1 transfer curve sampled on flat 8x8 tiles (zero spatial scaler bleed), worst-case
-	// +-0.5 LSB input/output quantization rounding bounds each step against its adjacent secants:
-	//   s_loc(c) = max(|y(c) - y(c-1)|, |y(c+2) - y(c+1)|)
-	//   |y(c+1) - y(c)| <= s_loc(c) + 2.0 codes
-	// Any >= 3-code cliff at 1.0 or 0.0 fails deterministically.
+	// +-0.5 LSB input/output quantization rounding bounds BOTH:
+	//   1. Single-step secant: s_loc(c) = max(|y(c) - y(c-1)|, |y(c+2) - y(c+1)|)
+	//      |y(c+1) - y(c)| <= s_loc(c) + 2.0 codes
+	//   2. 2-code / 3-tap split-cliff guard (L6): s_outer(c) = max(|y(c) - y(c-1)|, |y(c+3) - y(c+2)|)
+	//      |y(c+2) - y(c)| <= 2.0 * s_outer(c) + 3.0 codes
+	//      (catches a 6-code cliff split as 3+3 across two adjacent codes c and c+1!).
 	struct C0ContinuityResult
 	{
 		bool passed = true;
+		bool splitCliffFailed = false;
 		int worstCode = -1;
 		double worstJump = 0.0;
 		double worstSecantLimit = 0.0;
@@ -1574,7 +1668,118 @@ namespace SoakInvariants
 			}
 			if (jump > limit)
 				r.passed = false;
+
+			// L6: 2-code / 3-tap split-cliff check (catches a cliff divided across two adjacent codes).
+			if (c + 3 < 1024 && c <= hi - 1)
+			{
+				const double sNext2 = std::fabs(yCodes[static_cast<size_t>(c + 3)] - yCodes[static_cast<size_t>(c + 2)]);
+				const double sOuter = (std::max)(sPrev, sNext2);
+				const double twoStepJump = std::fabs(yCodes[static_cast<size_t>(c + 2)] - yCodes[static_cast<size_t>(c)]);
+				const double twoStepLimit = 2.0 * sOuter + 3.0; // Derivation: 2 * sOuter + 2*(+-0.5 LSB) + 2.0 curvature margin
+				const double twoExcess = twoStepJump - twoStepLimit;
+				if (twoStepJump > twoStepLimit)
+				{
+					r.passed = false;
+					r.splitCliffFailed = true;
+				}
+				if (twoExcess > worstExcess)
+				{
+					worstExcess = twoExcess;
+					r.worstCode = c;
+					r.worstJump = twoStepJump;
+					r.worstSecantLimit = twoStepLimit;
+				}
+			}
 		}
+		return r;
+	}
+
+	// Phase 13 (H6): Evaluates the embedded 18-patch verification strip in normalized output coordinates.
+	// Checks ramp monotonicity, non-collapse dynamic range, secant cliff bound, and BTB/WTW order.
+	struct SoakStripResult
+	{
+		bool valid = false;
+		bool monotonicPassed = false;
+		bool secantPassed = false;
+		bool btbWtwOrderPassed = false;
+		std::array<double, kSoakStripPatches> patchY{};
+		double rampSpan = 0.0;
+		double worstStepExcess = 0.0;
+		int worstPatchIdx = -1;
+
+		bool Passed() const
+		{
+			return valid && monotonicPassed && secantPassed && btbWtwOrderPassed;
+		}
+	};
+
+	inline SoakStripResult EvaluateSoakVerificationStrip(const CapturedImage10& img,
+		int srcW, int srcH, bool bt2020 = false, bool checkWtwAboveWhite = false,
+		bool checkUniformSecant = true)
+	{
+		SoakStripResult r;
+		if (!img.Valid() || srcW <= 0 || srcH <= 0)
+			return r;
+		const int patchW = (std::max)(16, (srcW / 64) & ~1);
+		const int patchH = (std::max)(24, (srcH / 32) & ~1);
+		const int xStart = (srcW / 4) & ~1;
+		const int yStart = (srcH / 4) & ~1;
+		if (xStart + kSoakStripPatches * patchW > srcW || yStart + patchH > srcH)
+			return r;
+
+		const double sx = static_cast<double>(img.width) / static_cast<double>(srcW);
+		const double sy = static_cast<double>(img.height) / static_cast<double>(srcH);
+		for (int p = 0; p < kSoakStripPatches; ++p)
+		{
+			const int srcX0 = xStart + p * patchW;
+			const int dstX0 = static_cast<int>(std::llround((static_cast<double>(srcX0) + patchW * 0.25) * sx));
+			const int dstX1 = static_cast<int>(std::llround((static_cast<double>(srcX0) + patchW * 0.75) * sx));
+			const int dstY0 = static_cast<int>(std::llround((static_cast<double>(yStart) + patchH * 0.25) * sy));
+			const int dstY1 = static_cast<int>(std::llround((static_cast<double>(yStart) + patchH * 0.75) * sy));
+			if (dstX1 <= dstX0 || dstY1 <= dstY0)
+				return r;
+			r.patchY[static_cast<size_t>(p)] = MeasureMeanLuma10(img, { dstX0, dstY0, dstX1, dstY1 }, bt2020);
+		}
+		r.valid = true;
+		r.rampSpan = r.patchY[16] - r.patchY[1];
+
+		// Monotonicity across patches 1..16 (limited black -> white) with non-collapse span >= 350 codes.
+		r.monotonicPassed = (r.rampSpan >= 350.0);
+		for (int p = 1; p < 16; ++p)
+		{
+			if (r.patchY[static_cast<size_t>(p + 1)] < r.patchY[static_cast<size_t>(p)] - 2.0)
+			{
+				r.monotonicPassed = false;
+				r.worstPatchIdx = p;
+			}
+		}
+
+		// Coarse uniform-step secant continuity across the 15 ramp intervals (gated to SDR/HLG;
+		// PQ->SDR tone mapping legitimately expands uniform PQ steps >300 SDR codes in 13->90 nits).
+		r.secantPassed = true;
+		if (checkUniformSecant)
+		{
+			const double meanStep = (std::max)(1.0, r.rampSpan / 15.0);
+			const double maxStep = 3.0 * meanStep + 80.0;
+			for (int p = 1; p < 16; ++p)
+			{
+				const double step = std::fabs(r.patchY[static_cast<size_t>(p + 1)] - r.patchY[static_cast<size_t>(p)]);
+				const double excess = step - maxStep;
+				if (excess > r.worstStepExcess)
+				{
+					r.worstStepExcess = excess;
+					if (excess > 0.0)
+						r.worstPatchIdx = p;
+				}
+				if (step > maxStep)
+					r.secantPassed = false;
+			}
+		}
+
+		// BTB (patch 0) <= limited black (patch 1) + 2.0 and WTW (patch 17) >= limited white (patch 16) - 2.0.
+		r.btbWtwOrderPassed = (r.patchY[0] <= r.patchY[1] + 2.0) && (r.patchY[17] >= r.patchY[16] - 2.0);
+		if (checkWtwAboveWhite)
+			r.btbWtwOrderPassed = r.btbWtwOrderPassed && (r.patchY[17] > r.patchY[16] + 1.0);
 		return r;
 	}
 
@@ -1965,6 +2170,19 @@ namespace SoakInvariants
 		return 2.0 * fracX * std::fabs(roundedChromaOutW - exactChromaOutW);
 	}
 
+	// B1 (Rule 1): Rate-aware maximum healthy median ExitLatencyMs ceiling.
+	// Derivation: a steady queue of up to `maxQueuedFrames` (default 6: 4 steady + 2 lookahead/render-ahead)
+	// contributes maxQueuedFrames * T_frame ms plus 60 ms GPU render/present headroom, floored at 120 ms
+	// (so 23.976p gets ~310 ms while 60p gets ~160 ms instead of a rate-blind 250 ms constant).
+	inline double RateAwareMaxMedianLatencyMs(int rateNum, int rateDen, int maxQueuedFrames = 6)
+	{
+		const double fps = (rateNum > 0 && rateDen > 0)
+			? (static_cast<double>(rateNum) / static_cast<double>(rateDen))
+			: 60.0;
+		const double tFrameMs = 1000.0 / (std::max)(1.0, fps);
+		return (std::max)(120.0, static_cast<double>(maxQueuedFrames) * tFrameMs + 60.0);
+	}
+
 	// -------------------------------------------------------------------------
 	// DELTA-BLOCKER-1: Structured Target-Model Unified Profile Builder (Pure CPU)
 	// Guarantees every setting lives in its exact schema-owned group section and
@@ -1972,10 +2190,13 @@ namespace SoakInvariants
 	// -------------------------------------------------------------------------
 	inline std::string LoopbackBarcoProjectorSection(int ledLatencyMs = 0, int ledSettleMs = 0, int cntrLatencyMs = 0)
 	{
+		// L4: Uses COM256 (highest schema-legal COM port per LedDriveConfig::ProjectorRules COM1..COM256,
+		// avoiding real USB-serial COM1..COM20 adapters) AND RunSoakLeg hard-asserts VP_TEST_LED_LOOPBACK_PIPE
+		// is active whenever barco_ascii is present so a test can never touch a physical serial port.
 		std::ostringstream os;
 		os << "[projector.default]\n"
 		   << "protocol: barco_ascii\n"
-		   << "port: COM9\n"
+		   << "port: COM256\n"
 		   << "baud: 19200\n"
 		   << "read_back: true\n"
 		   << "echo: true\n"
@@ -2086,12 +2307,14 @@ namespace SoakInvariants
 	{
 		RealCinema,
 		BandedGrain,
+		TexturedGrain,
 		SharpChromaEdge,
 		HdrPq,
 		DvTunnelR210,
 		PanMotion,
 		AnamorphicBox,
 		ExtendedRangeTile,
+		LimitedRangeCrush,
 		DuplicateFrames
 	};
 
@@ -2152,13 +2375,15 @@ namespace SoakInvariants
 				MakeProbeSec("capture_upload: render\ndv_tunnel_gpu_unpack: off\n"),
 				ProbeSignalKind::DvTunnelR210, true, false, "early upload + GPU unpack parity" },
 			{ PipelineSlots::Id::InputSignal, "input.signal", false,
-				MakeProbeSec("", "", "", "", "", "", "hdr_inference: vp\n", "", "", "newlldv: true\n"),
-				MakeProbeSec("", "", "", "", "", "", "hdr_inference: original\n", "", "", "newlldv: true\n"),
-				ProbeSignalKind::HdrPq, true, false, "VP vs original HDR inference on identical signal" },
+				MakeProbeSec("source_range: full\n", "", "", "", "", "", "hdr_inference: vp\nresync_event: on\n",
+					"analysis_lane: off\n", "", "newlldv: true\n"),
+				MakeProbeSec("source_range: limited\n", "", "", "", "", "", "hdr_inference: original\nresync_event: off\n",
+					"analysis_lane: off\n", "", "newlldv: true\n"),
+				ProbeSignalKind::LimitedRangeCrush, true, false, "renderer DLL hdr_inference parse/fingerprint + live source_range & resync_event" },
 			{ PipelineSlots::Id::InputQueueTiming, "input.queue_timing", false,
 				MakeProbeSec("pulldown_fixes: on\n", "", "", "", "", "target_latency_ms: 80\nlow_latency_path: off\n"),
 				MakeProbeSec("pulldown_fixes: off\n", "", "", "", "", "target_latency_ms: 0\nlow_latency_path: on\n"),
-				ProbeSignalKind::RealCinema, false, false, "3:2 cadence lock + queue latency" },
+				ProbeSignalKind::RealCinema, true, false, "queue depth & ExitLatencyMs budget delta on static signal" },
 			{ PipelineSlots::Id::InputSourceAnalysis, "input.source_analysis", false,
 				MakeProbeSec("source_resolution: auto\ncut_soft_reset: on\n", "", "", "", "", "", "",
 					"analysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 4000\n"),
@@ -2166,9 +2391,9 @@ namespace SoakInvariants
 					"analysis_lane: off\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 4000\n"),
 				ProbeSignalKind::RealCinema, true, false, "source resolution & cut/fade analysis" },
 			{ PipelineSlots::Id::MotionEstimation, "motion.estimation", false,
-				MakeProbeSec("optical_flow: on\noptical_flow_global: on\nmotion_ahead_frames: 4\ndejudder_strength: 0.35\n"),
+				MakeProbeSec("optical_flow: on\noptical_flow_global: on\nmotion_ahead_frames: 4\ndejudder_strength: 0.50\n"),
 				MakeProbeSec("optical_flow: off\noptical_flow_global: off\ndejudder_strength: 0\n"),
-				ProbeSignalKind::PanMotion, false, false, "NVOF + global camera model active" },
+				ProbeSignalKind::PanMotion, false, false, "NVOF + global camera model active on deterministic sinusoidal pan" },
 			{ PipelineSlots::Id::ScalingRebase, "scaling.rebase", true,
 				MakeProbeSec("source_resolution: 720\nrebase_kernel_match: on\n"),
 				MakeProbeSec("source_resolution: native\n"),
@@ -2184,7 +2409,7 @@ namespace SoakInvariants
 			{ PipelineSlots::Id::RepairTextureRestore, "repair.texture_restore", true,
 				MakeProbeSec("detail_pulse_stabilise: on\ntexture_restore: statistical\n"),
 				MakeProbeSec("detail_pulse_stabilise: off\ntexture_restore: off\n"),
-				ProbeSignalKind::BandedGrain, true, false, "HF detail energy lift within cap" },
+				ProbeSignalKind::TexturedGrain, true, false, "HF detail energy lift within cap" },
 			{ PipelineSlots::Id::ScalingRoute4k, "scaling.route_4k", true,
 				MakeProbeSec("upscale_route: always_4k\nupscale_sharp: lanczos3\n"),
 				MakeProbeSec("upscale_route: off\n"),
@@ -2210,9 +2435,9 @@ namespace SoakInvariants
 				MakeProbeSec("dv_tone_mapping: libplacebo\n"),
 				ProbeSignalKind::DvTunnelR210, true, false, "dolby_style midtone/roll-off differs smoothly" },
 			{ PipelineSlots::Id::ColourExtendedRange, "colour.extended_range", false,
-				MakeProbeSec("preserve_extended_range: on\nextended_range_more_cases: on\n"),
-				MakeProbeSec("preserve_extended_range: off\n"),
-				ProbeSignalKind::ExtendedRangeTile, true, false, "BTB/WTW excursions preserved vs clipped" },
+				MakeProbeSec("preserve_extended_range: on\nextended_range_more_cases: on\n", "", "", "output_range: limited\n"),
+				MakeProbeSec("preserve_extended_range: off\n", "", "", "output_range: limited\n"),
+				ProbeSignalKind::ExtendedRangeTile, true, false, "BTB/WTW excursions preserved vs clipped on limited output" },
 			{ PipelineSlots::Id::ColourSdrToneShape, "colour.sdr_tone_shape", false,
 				MakeProbeSec("sdr_tone_shape: knee\nsdr_knee_start: 0.85\nsdr_contrast_recovery: 1.0\n"),
 				MakeProbeSec("sdr_tone_shape: off\n"),
@@ -2242,7 +2467,7 @@ namespace SoakInvariants
 			{ PipelineSlots::Id::OutputDither, "output.dither", false,
 				MakeProbeSec("temporal_dither: sigma_delta\n", "", "", "", "", "", "dither_need: auto\n"),
 				MakeProbeSec("temporal_dither: off\n", "", "", "", "", "", "dither_need: off\n"),
-				ProbeSignalKind::BandedGrain, false, false, "sigma_delta + dither_need modulation + VRAM release" },
+				ProbeSignalKind::BandedGrain, true, false, "sigma_delta + dither_need modulation + VRAM release" },
 			{ PipelineSlots::Id::OutputPresentation, "output.presentation", false,
 				MakeProbeSec("render_ahead: on\nrepeat_render_reuse: on\n", "", "",
 					"output_presentation: direct\ndiagnostic_vp_owned_dxgi_presenter: true\n"),
@@ -2595,13 +2820,13 @@ namespace SoakInvariants
 		p.features.renderAhead = coin(0.45);
 		p.features.liveOriginalToggle = coin(0.35);
 
-		// 5. Randomized mid-stream event timeline (every ~20-35 frames after warmup)
+		// 5. Randomized mid-stream event timeline (starts >= frame 20 so f=12 pre-chaos capture never races ResizeWindow)
 		const int eventCount = pickInt(3, 6);
 		for (int i = 0; i < eventCount; ++i)
 		{
 			ChaosEvent ev;
-			const int span = (std::max)(12, (p.totalFrames - 30) / eventCount);
-			ev.atFrame = 16 + i * span + pickInt(0, (std::max)(1, span / 2));
+			const int span = (std::max)(12, (p.totalFrames - 34) / eventCount);
+			ev.atFrame = 20 + i * span + pickInt(0, (std::max)(1, span / 2));
 			if (ev.atFrame >= p.totalFrames - 8)
 				ev.atFrame = p.totalFrames - 8;
 			ev.kind = static_cast<ChaosEventKind>(pickInt(0, 8));

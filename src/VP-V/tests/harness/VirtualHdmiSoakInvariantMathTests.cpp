@@ -14,15 +14,21 @@
 #include <MainConfigSchema.h>
 #include <RendererProfileConfig.h>
 #include <UnifiedProfileRuntime.h>
+#include <VP-V/modules/drive/projector_control/SerialPort.h>
 #include <VP-V/tests/harness/VirtualHdmiSoakInvariants.h>
+
+#include <Windows.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -112,6 +118,22 @@ namespace VideoProcessorTest
 			Assert::IsFalse(bad.passed, L"Negative control: +4-code cliff at white boundary must fail secant continuity");
 			Assert::AreEqual(940, bad.worstCode, L"Worst discontinuity must pinpoint c = 940");
 			Assert::IsTrue(bad.worstJump > bad.worstSecantLimit);
+
+			// L6 Negative control: 2-code split cliff (3+3 across adjacent codes 940->941->942 on a unit-slope ramp).
+			// Each single-code step is exactly 3.0 == s_loc + 2.0 (passes 1-code check alone!),
+			// while the 2-code jump is 6.0 > 2*1.0 + 3.0 = 5.0 and MUST be caught by the split-cliff check!
+			std::array<double, 1024> unitRamp{};
+			for (int c = 0; c < 1024; ++c)
+				unitRamp[static_cast<size_t>(c)] = static_cast<double>(c);
+			Assert::IsTrue(CheckC0TileGridSecantContinuity(unitRamp).passed, L"Linear unit ramp must pass C0 + split-cliff check");
+			std::array<double, 1024> splitCliff = unitRamp;
+			splitCliff[941] += 2.0; // step 940->941 = 3.0 (passes single-step bound 3.0)
+			for (int c = 942; c < 1024; ++c)
+				splitCliff[static_cast<size_t>(c)] += 4.0; // step 941->942 = 3.0; 2-code jump 940->942 = 6.0 > 5.0!
+			const C0ContinuityResult badSplit = CheckC0TileGridSecantContinuity(splitCliff);
+			Assert::IsFalse(badSplit.passed, L"L6 negative control: 3+3 split cliff must fail 2-code secant continuity");
+			Assert::IsTrue(badSplit.splitCliffFailed, L"L6 negative control: splitCliffFailed flag must be set");
+			Assert::AreEqual(940, badSplit.worstCode, L"L6 negative control: split cliff must pinpoint c = 940");
 
 			// Verify 2D tile grid generator & center-4x4 sampler round-trip all 1,024 codes accurately.
 			const int w = 512, h = 384;
@@ -204,6 +226,24 @@ namespace VideoProcessorTest
 			Assert::AreEqual(size_t{ 5 }, ts.count);
 			Assert::AreEqual(6.0, ts.p50, 1e-6);
 			Assert::AreEqual(10.0, ts.maxMs, 1e-6);
+
+			// 5. B1 Negative control: concatenating heterogeneous 1080p (420 MiB) then 4K (680 MiB) legs with
+			//    ZERO actual leak produces a huge false-positive OLS slope (> 0.5 MiB/100f >> 0.005), proving
+			//    why Phase 13 must regress only homogeneous canonical active & post-close quiescent checkpoints!
+			std::vector<double> heteroFrames, heteroVram;
+			for (int f = 0; f <= 3000; f += 20)
+			{
+				heteroFrames.push_back(static_cast<double>(f));
+				heteroVram.push_back(f < 1500 ? 420.0 : 680.0);
+			}
+			const double heteroSlope = ComputeOlsSlopePer100Frames(heteroFrames, heteroVram);
+			Assert::IsTrue(heteroSlope > 5.0, L"B1 negative control: heterogeneous 1080p->4K mix must false-fail OLS");
+
+			// 6. B1 Rate-aware median latency ceiling: 23.976p allows ~310 ms (6 queued frames + 60 ms) vs 60p ~160 ms!
+			const double max23976 = RateAwareMaxMedianLatencyMs(24000, 1001);
+			const double max60 = RateAwareMaxMedianLatencyMs(60000, 1001);
+			Assert::IsTrue(max23976 > 300.0 && max23976 < 320.0, L"23.976p rate-aware ceiling should be ~310 ms");
+			Assert::IsTrue(max60 > 155.0 && max60 < 165.0, L"59.94p rate-aware ceiling should be ~160 ms");
 		}
 
 		TEST_METHOD(HighPassGrainStdBorderBleedBarOvershootAndDebandReduction)
@@ -578,6 +618,8 @@ namespace VideoProcessorTest
 					"gamma_boost: 2.4\nled_floor: 100\nhighlight_percentile: 90.0\n"
 					"rate_min_down: 2000\nrate_max_down: 5000\nrate_min_up: 2000\nrate_max_up: 5000\nhighlight_release_ms: 0\n"
 					"[vpv.camera]\ncamera_model: on\n";
+				Assert::IsTrue(ledCutExtra.find("port: COM256\n") != std::string::npos,
+					L"L4: LoopbackBarcoProjectorSection must use COM256 (never low COM1..COM9)");
 				SoakProfileSections ledCutSec = MakeProbeSec(
 					"sdr_tone_shape: knee\nsdr_knee_start: 0.99\nsdr_knee_strength: 1.0\nsdr_contrast_recovery: 2.0\n",
 					"", "", "output_gamma: 2.4\n", "", "target_latency_ms: 270\nlow_latency_path: off\n",
@@ -612,6 +654,275 @@ namespace VideoProcessorTest
 					(std::wstring(L"Negative control unexpectedly passed schema validation: ") +
 						std::wstring(bc.first, bc.first + std::strlen(bc.first))).c_str());
 			}
+		}
+
+		// H6: Embedded 18-patch verification strip & P210 fade/letterbox helpers + negative controls.
+		TEST_METHOD(SoakVerificationStripAndP210HelpersWithNegativeControls)
+		{
+			const int w = 1280, h = 720;
+			std::vector<uint8_t> p010 = BuildGrainAndEdgeFrameP010(w, h, 0xABCDULL, 2.0, 1.5);
+			EmbedSoakVerificationStripP010(p010, w, h);
+			const CapturedImage10 cleanImg = RenderP010Analytically(p010, w, h, ChromaSitingKind::Left, false);
+
+			const SoakStripResult ok = EvaluateSoakVerificationStrip(cleanImg, w, h, false, false);
+			Assert::IsTrue(ok.valid && ok.Passed(), L"Clean embedded 18-patch P010 verification strip must pass");
+			Assert::IsTrue(ok.rampSpan >= 900.0, L"Clean 10-bit ramp span should cover full [0..1023]");
+
+			// Negative control 1 (inverted ramp): flip strip horizontally -> monotonicPassed MUST fail!
+			CapturedImage10 inverted = cleanImg;
+			const int patchW = (std::max)(16, (w / 64) & ~1);
+			const int patchH = (std::max)(24, (h / 32) & ~1);
+			const int xStart = (w / 4) & ~1;
+			const int yStart = (h / 4) & ~1;
+			for (int y = yStart; y < yStart + patchH; ++y)
+			{
+				for (int p = 0; p < kSoakStripPatches; ++p)
+				{
+					const uint16_t invCode = static_cast<uint16_t>((kSoakStripPatches - 1 - p) * 55);
+					for (int dx = 0; dx < patchW; ++dx)
+						inverted.Set(xStart + p * patchW + dx, y, invCode, invCode, invCode);
+				}
+			}
+			const SoakStripResult invRes = EvaluateSoakVerificationStrip(inverted, w, h, false, false);
+			Assert::IsFalse(invRes.Passed(), L"Negative control: inverted verification strip must fail");
+			Assert::IsFalse(invRes.monotonicPassed, L"Negative control: inverted strip must fail monotonicity");
+
+			// Negative control 2 (collapsed ramp): uniform flat grey -> monotonicPassed MUST fail (span < 350)!
+			CapturedImage10 flat = cleanImg;
+			for (int y = yStart; y < yStart + patchH; ++y)
+				for (int x = xStart; x < xStart + kSoakStripPatches * patchW; ++x)
+					flat.Set(x, y, 300, 300, 300);
+			const SoakStripResult flatRes = EvaluateSoakVerificationStrip(flat, w, h, false, false);
+			Assert::IsFalse(flatRes.Passed(), L"Negative control: collapsed flat strip must fail");
+			Assert::IsTrue(flatRes.rampSpan < 5.0);
+
+			// Negative control 3 (huge discontinuity cliff): step > 3*meanStep + 80 -> secantPassed MUST fail!
+			CapturedImage10 cliff = cleanImg;
+			for (int y = yStart; y < yStart + patchH; ++y)
+			{
+				for (int p = 0; p < kSoakStripPatches; ++p)
+				{
+					const uint16_t code = (p < 9) ? 100u : 900u;
+					for (int dx = 0; dx < patchW; ++dx)
+						cliff.Set(xStart + p * patchW + dx, y, code, code, code);
+				}
+			}
+			const SoakStripResult cliffRes = EvaluateSoakVerificationStrip(cliff, w, h, false, false);
+			Assert::IsFalse(cliffRes.secantPassed, L"Negative control: 800-code step cliff must fail secant check");
+			// HIGH-4: With checkUniformSecant=false (PQ->SDR mode), steep monotonic curve passes while inverted still fails!
+			const SoakStripResult pqModeCliff = EvaluateSoakVerificationStrip(cliff, w, h, false, false, false);
+			Assert::IsTrue(pqModeCliff.Passed(), L"HIGH-4: checkUniformSecant=false permits steep monotonic PQ->SDR curve");
+			Assert::IsFalse(EvaluateSoakVerificationStrip(inverted, w, h, false, false, false).Passed(),
+				L"HIGH-4 negative control: inverted strip must still fail when checkUniformSecant=false");
+			// HIGH-4: checkWtwAboveWhite=true passes unclipped WTW (patch 17 > patch 16) and rejects clipped WTW!
+			CapturedImage10 extWtw = cleanImg;
+			for (int y = yStart; y < yStart + patchH; ++y)
+			{
+				for (int p = 0; p < kSoakStripPatches; ++p)
+				{
+					const uint16_t c = static_cast<uint16_t>(SoakStripCodeForPatch(p));
+					for (int dx = 0; dx < patchW; ++dx)
+						extWtw.Set(xStart + p * patchW + dx, y, c, c, c);
+				}
+			}
+			Assert::IsTrue(EvaluateSoakVerificationStrip(extWtw, w, h, false, true, true).Passed(),
+				L"HIGH-4: checkWtwAboveWhite=true must pass unclipped extended-range strip (patch 17 > patch 16)");
+			CapturedImage10 clippedWtw = extWtw;
+			const uint16_t p16Code = static_cast<uint16_t>(SoakStripCodeForPatch(16));
+			for (int y = yStart; y < yStart + patchH; ++y)
+				for (int dx = 0; dx < patchW; ++dx)
+					clippedWtw.Set(xStart + 17 * patchW + dx, y, p16Code, p16Code, p16Code);
+			Assert::IsFalse(EvaluateSoakVerificationStrip(clippedWtw, w, h, false, true, true).btbWtwOrderPassed,
+				L"HIGH-4 negative control: checkWtwAboveWhite=true must reject hard-clipped WTW patch 17");
+
+			// P210 helpers: EmbedSoakVerificationStripP210, ApplyFadeScaleP210, ApplyLetterboxP210.
+			std::vector<uint8_t> p210 = BuildGrainAndEdgeFrameP210(w, h, 0x210ULL, 0.0, 0.0, 500, 0);
+			const uint16_t* yPlane = reinterpret_cast<const uint16_t*>(p210.data());
+			Assert::AreEqual(uint16_t{ 500 }, static_cast<uint16_t>(yPlane[static_cast<size_t>(h / 2) * w + w / 2] >> 6));
+			ApplyFadeScaleP210(p210, w, h, 0.5);
+			// 64 + 0.5 * (500 - 64) = 282
+			Assert::AreEqual(uint16_t{ 282 }, static_cast<uint16_t>(yPlane[static_cast<size_t>(h / 2) * w + w / 2] >> 6));
+			ApplyLetterboxP210(p210, w, h, 90, 90);
+			Assert::AreEqual(uint16_t{ 64 }, static_cast<uint16_t>(yPlane[10 * w + w / 2] >> 6));
+			Assert::AreEqual(uint16_t{ 282 }, static_cast<uint16_t>(yPlane[static_cast<size_t>(h / 2) * w + w / 2] >> 6));
+			EmbedSoakVerificationStripP210(p210, w, h);
+			Assert::AreEqual(uint16_t{ static_cast<uint16_t>(SoakStripCodeForPatch(0)) },
+				static_cast<uint16_t>(yPlane[static_cast<size_t>(yStart + 4) * w + xStart + 4] >> 6));
+		}
+
+		// L1, L2, L3, L5: Pure-CPU unit tests for NamedPipeLoopbackPort validation, round-trip,
+		// partial-line timeout retention, DiscardInput, ERROR_PIPE_BUSY retry, and peer disconnect!
+		TEST_METHOD(NamedPipeLoopbackPortValidationRoundTripBusyAndDisconnect)
+		{
+			struct EnvRestorer
+			{
+				std::string prev;
+				bool hadPrev = false;
+				EnvRestorer()
+				{
+					char buf[512] = {};
+					const DWORD got = GetEnvironmentVariableA("VP_TEST_LED_LOOPBACK_PIPE", buf, static_cast<DWORD>(sizeof(buf)));
+					if (got > 0 && got < sizeof(buf))
+					{
+						hadPrev = true;
+						prev.assign(buf, got);
+					}
+				}
+				~EnvRestorer()
+				{
+					SetEnvironmentVariableA("VP_TEST_LED_LOOPBACK_PIPE", hadPrev ? prev.c_str() : nullptr);
+				}
+			} envGuard;
+
+			// 1. L1 negative controls: invalid prefixes, path traversal, empty suffix, and spaces MUST be rejected
+			//    (falling back to Win32SerialPort, never opening arbitrary Win32 devices via path normalization!).
+			const char* kBadValues[] = {
+				"\\\\.\\pipe\\vp-test-x\\..\\..\\COM256",
+				"\\\\.\\pipe\\other-pipe-1",
+				"\\\\.\\pipe\\vp-test-",
+				"\\\\.\\pipe\\vp-test-bad space",
+				"\\\\.\\pipe\\vp-test-dot.name",
+				"COM256"
+			};
+			for (const char* badVal : kBadValues)
+			{
+				SetEnvironmentVariableA("VP_TEST_LED_LOOPBACK_PIPE", badVal);
+				std::unique_ptr<LedDrive::ISerialPort> p = LedDrive::CreateWin32SerialPort();
+				Assert::IsNotNull(dynamic_cast<LedDrive::Win32SerialPort*>(p.get()),
+					L"L1 negative control: invalid VP_TEST_LED_LOOPBACK_PIPE value must be rejected");
+			}
+
+			// 2. Valid pipe name selects NamedPipeLoopbackPort; test round-trip, partial timeout, DiscardInput,
+			//    ERROR_PIPE_BUSY retry, and peer disconnect closing the handle!
+			static std::atomic<uint64_t> s_unitSeq{ 0 };
+			const std::string pipeName = "\\\\.\\pipe\\vp-test-unit-" +
+				std::to_string(GetCurrentProcessId()) + "-" + std::to_string(++s_unitSeq);
+			SetEnvironmentVariableA("VP_TEST_LED_LOOPBACK_PIPE", pipeName.c_str());
+
+			HANDLE serverPipe = CreateNamedPipeA(
+				pipeName.c_str(),
+				PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+				PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+				1, 4096, 4096, 50, nullptr);
+			Assert::IsTrue(serverPipe != INVALID_HANDLE_VALUE, L"L5: failed to create test named pipe server");
+
+			std::atomic_bool firstConnected{ false };
+			std::atomic_bool part1Written{ false };
+			std::atomic_bool noiseWritten{ false };
+			std::atomic_bool serverError{ false };
+			std::thread serverThread([&]() {
+				// Connection #1: hold briefly so client #2 hits ERROR_PIPE_BUSY, then disconnect!
+				if (ConnectNamedPipe(serverPipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED)
+				{
+					firstConnected = true;
+					std::this_thread::sleep_for(std::chrono::milliseconds(60));
+					DisconnectNamedPipe(serverPipe);
+				}
+				else
+				{
+					serverError = true;
+					return;
+				}
+				// Connection #2 (from client #2 after ERROR_PIPE_BUSY retry): run partial-line + noise + disconnect!
+				if (ConnectNamedPipe(serverPipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED)
+				{
+					char req[64] = {};
+					DWORD got = 0;
+					if (ReadFile(serverPipe, req, 7, &got, nullptr) && got == 7)
+					{
+						DWORD w = 0;
+						const char* part1 = "%001 ";
+						WriteFile(serverPipe, part1, 5, &w, nullptr);
+						// MEDIUM-2: Do NOT call FlushFileBuffers(serverPipe) here — on Win32 named pipes it blocks
+						// until the client reads, which would deadlock against client spinning on part1Written!
+						part1Written = true;
+						std::this_thread::sleep_for(std::chrono::milliseconds(80));
+						const char* part2 = "ECHO 000001\r";
+						WriteFile(serverPipe, part2, 12, &w, nullptr);
+						// Send unsolicited noise for DiscardInput check, then wait for ping before disconnect.
+						const char* noise = "STALE_NOISE\r";
+						WriteFile(serverPipe, noise, 12, &w, nullptr);
+						noiseWritten = true;
+						char donePing[8] = {};
+						DWORD got2 = 0;
+						ReadFile(serverPipe, donePing, 4, &got2, nullptr);
+					}
+					else
+					{
+						serverError = true;
+					}
+					DisconnectNamedPipe(serverPipe);
+				}
+				else
+				{
+					serverError = true;
+				}
+			});
+			struct ServerCleanup
+			{
+				HANDLE& pipe;
+				std::thread& thr;
+				~ServerCleanup()
+				{
+					if (pipe != INVALID_HANDLE_VALUE)
+						CancelIoEx(pipe, nullptr);
+					if (thr.joinable())
+						thr.join();
+					if (pipe != INVALID_HANDLE_VALUE)
+					{
+						CloseHandle(pipe);
+						pipe = INVALID_HANDLE_VALUE;
+					}
+				}
+			} serverCleanup{ serverPipe, serverThread };
+
+			std::unique_ptr<LedDrive::ISerialPort> p1 = LedDrive::CreateWin32SerialPort();
+			Assert::IsNull(dynamic_cast<LedDrive::Win32SerialPort*>(p1.get()),
+				L"L5: valid VP_TEST_LED_LOOPBACK_PIPE must select NamedPipeLoopbackPort");
+			std::string err1;
+			Assert::IsTrue(p1->Open("COM256", 115200, err1), L"L5: client #1 Open failed");
+			Assert::IsTrue(p1->IsOpen());
+
+			// Wait until server holds connection #1, then open client #2 while pipe is busy -> exercises ERROR_PIPE_BUSY retry!
+			for (int i = 0; i < 100 && !firstConnected.load(); ++i)
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+			std::unique_ptr<LedDrive::ISerialPort> p2 = LedDrive::CreateWin32SerialPort();
+			std::string err2;
+			Assert::IsTrue(p2->Open("COM256", 115200, err2),
+				L"L5: client #2 Open must succeed after ERROR_PIPE_BUSY retry once client #1 disconnects");
+			p1->Close();
+
+			std::string writeErr;
+			Assert::IsTrue(p2->Write(":ECHO1\r", writeErr), L"L5: client #2 Write failed");
+
+			// Wait until partial "%001 " is flushed so ReadLine(25) deterministically buffers partial bytes & times out!
+			for (int i = 0; i < 100 && !part1Written.load(); ++i)
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+
+			std::string line;
+			Assert::IsFalse(p2->ReadLine(25, line), L"L5: short timeout on partial reply must return false");
+			Assert::IsTrue(p2->IsOpen(), L"L5: timeout must leave NamedPipeLoopbackPort open");
+			Assert::IsTrue(line.empty(), L"L5: timed-out ReadLine must return empty line");
+
+			// Second ReadLine receives remainder and assembles complete reply!
+			Assert::IsTrue(p2->ReadLine(500, line), L"L5: second ReadLine must assemble complete reply");
+			Assert::AreEqual(std::string("%001 ECHO 000001"), line, L"L5: partial-line reassembly mismatch");
+
+			// DiscardInput drops queued unsolicited noise once flushed by server!
+			for (int i = 0; i < 100 && !noiseWritten.load(); ++i)
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			p2->DiscardInput();
+			Assert::IsFalse(p2->ReadLine(20, line), L"L5: DiscardInput must drain queued input");
+
+			// Trigger server disconnect -> ReadLine must detect broken pipe and close port (IsOpen() == false)!
+			Assert::IsTrue(p2->Write("BYE\r", writeErr));
+			serverThread.join();
+			CloseHandle(serverPipe);
+			serverPipe = INVALID_HANDLE_VALUE;
+			Assert::IsFalse(serverError.load(), L"L5: loopback server thread encountered unexpected I/O error");
+			Assert::IsFalse(p2->ReadLine(200, line), L"L5: ReadLine after peer disconnect must return false");
+			Assert::IsFalse(p2->IsOpen(), L"L5: peer disconnect must close NamedPipeLoopbackPort (IsOpen() == false)");
 		}
 	};
 }

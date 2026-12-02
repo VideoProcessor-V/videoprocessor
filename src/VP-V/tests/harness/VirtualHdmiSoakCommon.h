@@ -292,6 +292,229 @@ namespace SoakCommon
 		std::string m_path;
 	};
 
+	// -------------------------------------------------------------------------
+	// H4: Laptop & Endurance Hygiene — Sleep Prevention, Mains Power, NVML Telemetry
+	// -------------------------------------------------------------------------
+	class ScopedKeepAwake
+	{
+	public:
+		ScopedKeepAwake()
+		{
+			m_active = (SetThreadExecutionState(
+				ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) != 0);
+		}
+		~ScopedKeepAwake()
+		{
+			if (m_active)
+				SetThreadExecutionState(ES_CONTINUOUS);
+		}
+		bool Active() const { return m_active; }
+		ScopedKeepAwake(const ScopedKeepAwake&) = delete;
+		ScopedKeepAwake& operator=(const ScopedKeepAwake&) = delete;
+
+	private:
+		bool m_active = false;
+	};
+
+	struct PowerStatusSnapshot
+	{
+		bool known = false;
+		bool acOnline = false;
+		int batteryPercent = -1;
+		bool batterySaver = false;
+
+		std::string Format() const
+		{
+			if (!known)
+				return "AC=unknown";
+			std::ostringstream os;
+			os << "AC=" << (acOnline ? "online" : "BATTERY");
+			if (batteryPercent >= 0)
+				os << " batt=" << batteryPercent << "%";
+			if (batterySaver)
+				os << " saver=on";
+			return os.str();
+		}
+	};
+
+	inline PowerStatusSnapshot QueryPowerStatus()
+	{
+		PowerStatusSnapshot snap;
+		SYSTEM_POWER_STATUS sps{};
+		if (GetSystemPowerStatus(&sps) != FALSE)
+		{
+			snap.known = (sps.ACLineStatus == 0 || sps.ACLineStatus == 1);
+			snap.acOnline = (sps.ACLineStatus == 1);
+			snap.batteryPercent = (sps.BatteryLifePercent <= 100) ? static_cast<int>(sps.BatteryLifePercent) : -1;
+			snap.batterySaver = (sps.SystemStatusFlag != 0);
+		}
+		return snap;
+	}
+
+	struct GpuTelemetrySnapshot
+	{
+		bool available = false;
+		unsigned int graphicsMhz = 0;
+		unsigned int memoryMhz = 0;
+		int pstate = -1;
+		unsigned int temperatureC = 0;
+		unsigned long long throttleReasons = 0;
+		std::string reasonDetail;
+
+		std::string Format() const
+		{
+			if (!available)
+				return "NVML unavailable" + (reasonDetail.empty() ? std::string() : (" (" + reasonDetail + ")"));
+			std::ostringstream os;
+			os << "NVML gfx=" << graphicsMhz << "MHz mem=" << memoryMhz << "MHz P" << pstate
+			   << " temp=" << temperatureC << "C throttle=0x" << std::hex << throttleReasons << std::dec;
+			return os.str();
+		}
+	};
+
+	// Dynamic NVML reader (zero link dependency on nvml.lib; explicitly reports unavailability when absent).
+	class NvmlTelemetryMonitor
+	{
+	public:
+		NvmlTelemetryMonitor()
+		{
+			m_dll = LoadLibraryA("nvml.dll");
+			if (!m_dll)
+			{
+				const std::string progFiles = SoakEnv("ProgramFiles");
+				if (!progFiles.empty())
+					m_dll = LoadLibraryA((progFiles + "\\NVIDIA Corporation\\NVSMI\\nvml.dll").c_str());
+			}
+			if (!m_dll)
+			{
+				m_initError = "nvml.dll not found";
+				return;
+			}
+			auto initFn = reinterpret_cast<InitFn>(GetProcAddress(m_dll, "nvmlInit_v2"));
+			m_shutdownFn = reinterpret_cast<ShutdownFn>(GetProcAddress(m_dll, "nvmlShutdown"));
+			auto getHandleFn = reinterpret_cast<GetHandleByIndexFn>(GetProcAddress(m_dll, "nvmlDeviceGetHandleByIndex_v2"));
+			m_getClockFn = reinterpret_cast<GetClockInfoFn>(GetProcAddress(m_dll, "nvmlDeviceGetClockInfo"));
+			m_getPstateFn = reinterpret_cast<GetPstateFn>(GetProcAddress(m_dll, "nvmlDeviceGetPerformanceState"));
+			m_getTempFn = reinterpret_cast<GetTemperatureFn>(GetProcAddress(m_dll, "nvmlDeviceGetTemperature"));
+			m_getThrottleFn = reinterpret_cast<GetThrottleReasonsFn>(GetProcAddress(m_dll, "nvmlDeviceGetCurrentClocksThrottleReasons"));
+			if (!initFn || !m_shutdownFn || !getHandleFn || !m_getClockFn)
+			{
+				m_initError = "required NVML exports missing";
+				return;
+			}
+			if (initFn() != 0)
+			{
+				m_initError = "nvmlInit_v2 failed";
+				return;
+			}
+			m_initialized = true;
+			if (getHandleFn(0, &m_device) != 0 || !m_device)
+			{
+				m_initError = "nvmlDeviceGetHandleByIndex_v2(0) failed";
+				m_device = nullptr;
+			}
+		}
+
+		~NvmlTelemetryMonitor()
+		{
+			if (m_initialized && m_shutdownFn)
+				m_shutdownFn();
+			if (m_dll)
+				FreeLibrary(m_dll);
+		}
+
+		GpuTelemetrySnapshot Query() const
+		{
+			GpuTelemetrySnapshot snap;
+			if (!m_initialized || !m_device)
+			{
+				snap.reasonDetail = m_initError;
+				return snap;
+			}
+			// NVML ABI constants: NVML_CLOCK_GRAPHICS=0, NVML_CLOCK_MEM=2, NVML_TEMPERATURE_GPU=0.
+			unsigned int gfx = 0, mem = 0, temp = 0;
+			int pstate = -1;
+			unsigned long long throttle = 0;
+			const bool gotGfx = (m_getClockFn(m_device, 0, &gfx) == 0);
+			if (m_getClockFn(m_device, 2, &mem) == 0)
+				snap.memoryMhz = mem;
+			if (m_getPstateFn && m_getPstateFn(m_device, &pstate) == 0)
+				snap.pstate = pstate;
+			if (m_getTempFn && m_getTempFn(m_device, 0, &temp) == 0)
+				snap.temperatureC = temp;
+			if (m_getThrottleFn && m_getThrottleFn(m_device, &throttle) == 0)
+				snap.throttleReasons = throttle;
+			snap.graphicsMhz = gfx;
+			snap.available = gotGfx;
+			if (!gotGfx)
+				snap.reasonDetail = "nvmlDeviceGetClockInfo(GRAPHICS) failed";
+			return snap;
+		}
+
+		// Derived steady-clock criterion (Rule 1): NVIDIA GPU Boost steps in 15 MHz bins; <= 3 bins (45 MHz)
+		// drift in P0 with zero thermal/power-brake throttling indicates steady clock state.
+		static bool IsSteadyP0(const GpuTelemetrySnapshot& start, const GpuTelemetrySnapshot& end,
+			std::string& outWhyNot)
+		{
+			static constexpr double kThreeBoostBinsMhz = 45.0; // 3 x 15 MHz NVIDIA Boost bin
+			// NVML throttle bitmask: SwThermalSlowdown (0x20) | HwThermalSlowdown (0x40) | HwPowerBrakeSlowdown (0x80).
+			static constexpr unsigned long long kThermalOrPowerBrakeMask = 0x20ULL | 0x40ULL | 0x80ULL;
+			if (!start.available || !end.available)
+			{
+				outWhyNot = "NVML unavailable";
+				return false;
+			}
+			if (start.pstate != 0 || end.pstate != 0)
+			{
+				outWhyNot = "GPU not in P0 (start=P" + std::to_string(start.pstate) +
+					", end=P" + std::to_string(end.pstate) + ")";
+				return false;
+			}
+			const unsigned long long combinedThrottle = start.throttleReasons | end.throttleReasons;
+			if ((combinedThrottle & kThermalOrPowerBrakeMask) != 0)
+			{
+				std::ostringstream os;
+				os << "thermal/power-brake throttle active (start=0x" << std::hex << start.throttleReasons
+				   << ", end=0x" << end.throttleReasons << ")";
+				outWhyNot = os.str();
+				return false;
+			}
+			const double delta = std::fabs(static_cast<double>(end.graphicsMhz) - static_cast<double>(start.graphicsMhz));
+			if (delta > kThreeBoostBinsMhz)
+			{
+				std::ostringstream os;
+				os << "graphics clock shifted " << start.graphicsMhz << "->" << end.graphicsMhz
+				   << " MHz (>" << kThreeBoostBinsMhz << " MHz)";
+				outWhyNot = os.str();
+				return false;
+			}
+			outWhyNot.clear();
+			return true;
+		}
+
+		NvmlTelemetryMonitor(const NvmlTelemetryMonitor&) = delete;
+		NvmlTelemetryMonitor& operator=(const NvmlTelemetryMonitor&) = delete;
+
+	private:
+		using InitFn = int(__cdecl*)();
+		using ShutdownFn = int(__cdecl*)();
+		using GetHandleByIndexFn = int(__cdecl*)(unsigned int, void**);
+		using GetClockInfoFn = int(__cdecl*)(void*, int, unsigned int*);
+		using GetPstateFn = int(__cdecl*)(void*, int*);
+		using GetTemperatureFn = int(__cdecl*)(void*, int, unsigned int*);
+		using GetThrottleReasonsFn = int(__cdecl*)(void*, unsigned long long*);
+
+		HMODULE m_dll = nullptr;
+		bool m_initialized = false;
+		void* m_device = nullptr;
+		ShutdownFn m_shutdownFn = nullptr;
+		GetClockInfoFn m_getClockFn = nullptr;
+		GetPstateFn m_getPstateFn = nullptr;
+		GetTemperatureFn m_getTempFn = nullptr;
+		GetThrottleReasonsFn m_getThrottleFn = nullptr;
+		std::string m_initError;
+	};
+
 	inline double ExactMonitorHz()
 	{
 		DEVMODEW mode{};
@@ -371,14 +594,17 @@ namespace SoakCommon
 			return false;
 		}
 
-		double QueryLocalVramMiB() const
+		double QueryLocalVramMiB(bool allowZero = false) const
 		{
 			Assert::IsNotNull(m_adapter3.p, L"NvidiaAdapterMonitor::QueryLocalVramMiB called before Initialize");
 			DXGI_QUERY_VIDEO_MEMORY_INFO info{};
 			const HRESULT hr = m_adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info);
 			Assert::IsTrue(SUCCEEDED(hr), L"IDXGIAdapter3::QueryVideoMemoryInfo failed");
 			const double mib = static_cast<double>(info.CurrentUsage) / (1024.0 * 1024.0);
-			Assert::IsTrue(mib > 0.0, L"IDXGIAdapter3::QueryVideoMemoryInfo reported 0.0 MiB local VRAM usage");
+			if (!allowZero)
+				Assert::IsTrue(mib > 0.0, L"IDXGIAdapter3::QueryVideoMemoryInfo reported 0.0 MiB local VRAM usage");
+			else
+				Assert::IsTrue(mib >= 0.0, L"IDXGIAdapter3::QueryVideoMemoryInfo reported negative VRAM usage");
 			return mib;
 		}
 
@@ -458,6 +684,7 @@ namespace SoakCommon
 		bool valid = false;
 		std::string sha256;
 		std::string actualPixelTransfer;
+		std::string actualDxgiEncoding;
 		uint64_t sourceSequence = 0;
 		uint64_t sourceFrameCounter = 0;
 		int width = 0;
@@ -553,6 +780,7 @@ namespace SoakCommon
 		const std::string jsonText = ReadFileText(jsonPath);
 		v.sha256 = ParseJsonStringField(jsonText, "raw_r10_sha256");
 		v.actualPixelTransfer = ParseJsonStringField(jsonText, "actual_pixel_transfer");
+		v.actualDxgiEncoding = ParseJsonStringField(jsonText, "actual_dxgi_encoding");
 		v.sourceSequence = ParseJsonUint64Field(jsonText, "source_sequence");
 		v.sourceFrameCounter = ParseJsonUint64Field(jsonText, "source_frame_counter");
 
@@ -845,6 +1073,7 @@ namespace SoakCommon
 		bool l11ReferenceMode = false;
 		bool pqGreyscalePatches = false; // true -> 7 vertical nit columns (10, 50, 100, 203, 400, 700, 1000)
 		bool tileGrid256x256 = false;    // MEDIUM-1: 32x32 grid of 8x8 flat IPT tiles at (64,64) covering c in [0..1023]
+		bool bandedIptStaircase = false; // H1: shallow 2-code 12-bit IPT staircase inside active rect for colour.dm_pre
 		uint8_t sceneRefresh = 1;
 		int frameIndex = 0;
 	};
@@ -857,7 +1086,23 @@ namespace SoakCommon
 		DvLoopback::IptPicture pic;
 		pic.Resize(static_cast<uint32_t>(spec.width), static_cast<uint32_t>(spec.height));
 
-		if (spec.tileGrid256x256)
+		if (spec.bandedIptStaircase)
+		{
+			std::fill(pic.ct.begin(), pic.ct.end(), static_cast<uint16_t>(2048));
+			std::fill(pic.cp.begin(), pic.cp.end(), static_cast<uint16_t>(2048));
+			// Shallow 8-bit-quantized 12-bit PQ steps (16 codes/step = 1 8-bit LSB, width 20 px)
+			// so P14 coding quality detects 8-bit effective depth and colour.dm_pre engages active debanding.
+			for (int y = 0; y < spec.height; ++y)
+			{
+				for (int x = 0; x < spec.width; ++x)
+				{
+					const int step = (x / 20) % 64;
+					pic.i[static_cast<size_t>(y) * static_cast<size_t>(spec.width) + static_cast<size_t>(x)] =
+						static_cast<uint16_t>(1024 + step * 16);
+				}
+			}
+		}
+		else if (spec.tileGrid256x256)
 		{
 			std::fill(pic.i.begin(), pic.i.end(), static_cast<uint16_t>(256));
 			std::fill(pic.ct.begin(), pic.ct.end(), static_cast<uint16_t>(2048));
@@ -1058,10 +1303,12 @@ namespace SoakCommon
 			m_pipeName = "\\\\.\\pipe\\vp-test-barco-" + std::to_string(GetCurrentProcessId()) +
 				"-" + std::to_string(++s_pipeSeq);
 			m_stopEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+			// L2: FILE_FLAG_FIRST_PIPE_INSTANCE prevents squatting an existing name;
+			// PIPE_REJECT_REMOTE_CLIENTS restricts loopback strictly to local machine.
 			m_pipe = CreateNamedPipeA(
 				m_pipeName.c_str(),
-				PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-				PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+				PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+				PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
 				1, 4096, 4096, 50, nullptr);
 			Assert::IsTrue(m_pipe != INVALID_HANDLE_VALUE && m_stopEvent != nullptr,
 				WideOf("LoopbackBarcoProjector: failed to create named pipe " + m_pipeName).c_str());
@@ -1149,7 +1396,9 @@ namespace SoakCommon
 			const DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
 			if (w != WAIT_OBJECT_0)
 			{
+				// M1: Wait for kernel cancellation completion before returning so stack OVERLAPPED/buffer stay alive.
 				CancelIoEx(m_pipe, &ov);
+				GetOverlappedResult(m_pipe, &ov, &bytesTransferred, TRUE);
 				return false;
 			}
 			return GetOverlappedResult(m_pipe, &ov, &bytesTransferred, FALSE) != FALSE;
@@ -1324,6 +1573,38 @@ namespace SoakCommon
 		if (mod)
 			s_dllCache[dllPath] = mod;
 		return mod;
+	}
+
+	// H2: Invokes the live renderer DLL's test settings exports on an exact soak config file
+	// (proves the DLL reads, dumps, and fingerprints [vpv] hdr_inference and other settings).
+	inline void DescribeRendererSettingsViaDll(const std::string& customDllPath, const std::string& configPath,
+		std::string& outDump, std::string& outFingerprint)
+	{
+		HermeticCustomDllScope scope(customDllPath);
+		const std::string dllPath = scope.effectiveDllPath.empty()
+			? (BinaryFolder() + "vprenderer\\VideoProcessorVPRenderer.dll")
+			: scope.effectiveDllPath;
+		HMODULE dll = CachedLoadLibrary(dllPath);
+		Assert::IsNotNull(dll, WideOf("DescribeRendererSettingsViaDll: failed to load " + dllPath).c_str());
+		using ExportFn = int(__cdecl*)(const char*, char*, int);
+		const auto describeFn = reinterpret_cast<ExportFn>(
+			GetProcAddress(dll, "VideoProcessorLibplaceboDescribeSettingsForTest"));
+		const auto fingerprintFn = reinterpret_cast<ExportFn>(
+			GetProcAddress(dll, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
+		Assert::IsNotNull(reinterpret_cast<void*>(describeFn),
+			L"DescribeRendererSettingsViaDll: VideoProcessorLibplaceboDescribeSettingsForTest missing");
+		Assert::IsNotNull(reinterpret_cast<void*>(fingerprintFn),
+			L"DescribeRendererSettingsViaDll: VideoProcessorLibplaceboSettingsFingerprintForTest missing");
+		std::vector<char> buf(1u << 20, '\0');
+		const int descLen = describeFn(configPath.c_str(), buf.data(), static_cast<int>(buf.size()));
+		Assert::IsTrue(descLen > 0 && descLen < static_cast<int>(buf.size()),
+			L"DescribeRendererSettingsViaDll: DescribeSettingsForTest failed or truncated");
+		outDump.assign(buf.data(), static_cast<size_t>(descLen));
+		std::fill(buf.begin(), buf.end(), '\0');
+		const int fpLen = fingerprintFn(configPath.c_str(), buf.data(), static_cast<int>(buf.size()));
+		Assert::IsTrue(fpLen > 0 && fpLen < static_cast<int>(buf.size()),
+			L"DescribeRendererSettingsViaDll: SettingsFingerprintForTest failed or truncated");
+		outFingerprint.assign(buf.data(), static_cast<size_t>(fpLen));
 	}
 
 	// HIGH-2: Deletes verified capture sidecar (.json) and companion (.png) after VerifyCaptureJson
@@ -1692,6 +1973,8 @@ namespace SoakCommon
 		bool resetBefore = false;
 		uint64_t overrideSeq = 0;
 		int stallAfterMs = 0;
+		int newFramePeriodMs = 0;  // M3: > 0 switches cadence and re-anchors timestamps/sleep loop
+		bool reanchorClock = false; // M3: re-anchors timestamps/sleep loop at current frame
 		const std::vector<BYTE>* customBuffer = nullptr;
 	};
 
@@ -1739,6 +2022,7 @@ namespace SoakCommon
 		size_t queueSteadyPolicy = 3;
 		int queueDelayBudgetMs = -1;
 		std::function<FrameAction(int frameIdx, SoakRendererHandle& handle, VideoStateComPtr& state, std::vector<BYTE>& slotBuf)> onFrame;
+		std::function<void()> onWarmupComplete; // H4: fires at f == opt.warmupFrames for steady-state GPU clock capture
 		std::function<void(SoakRendererHandle& handle, VideoStateComPtr& state)> afterLastFrame;
 	};
 
@@ -1746,29 +2030,54 @@ namespace SoakCommon
 		const NvidiaAdapterMonitor& nvMon, const std::string& configPath)
 	{
 		SoakLegResult res;
+		std::string writtenConfig;
 		{
-			std::ofstream cfg(configPath, std::ios::trunc);
+			std::ostringstream cfgBuf;
 			if (opt.useSections)
 			{
-				cfg << opt.sections.Build(opt.capturePath, opt.includeDefaultSkeleton);
+				cfgBuf << opt.sections.Build(opt.capturePath, opt.includeDefaultSkeleton);
 			}
 			else if (opt.plainConfig)
 			{
 				if (opt.configText.find("[general]") == std::string::npos)
-					cfg << "[general]\npersist_profile_selection: false\n";
-				cfg << opt.configText;
+					cfgBuf << "[general]\npersist_profile_selection: false\n";
+				cfgBuf << opt.configText;
 			}
 			else
 			{
-				cfg << "[general]\npersist_profile_selection: false\n"
+				cfgBuf << "[general]\npersist_profile_selection: false\n"
 					<< "[vprenderer.input.soak]\nwhen: $source_rate > 0\ncapture_path: " << opt.capturePath << "\n"
 					<< opt.configText;
 			}
+			writtenConfig = cfgBuf.str();
+			std::ofstream cfg(configPath, std::ios::trunc);
+			cfg << writtenConfig;
+		}
+
+		// L4: Never allow a soak config containing barco_ascii to run without an active loopback pipe redirect
+		// (prevents ever touching a real physical COM port even on machines with serial projectors attached).
+		if (writtenConfig.find("barco_ascii") != std::string::npos)
+		{
+			const std::string loopbackPipe = SoakEnv("VP_TEST_LED_LOOPBACK_PIPE");
+			Assert::IsTrue(loopbackPipe.rfind("\\\\.\\pipe\\vp-test-", 0) == 0,
+				WideOf(opt.name + ": L4 guard: barco_ascii config requires active LoopbackBarcoProjector "
+					"(VP_TEST_LED_LOOPBACK_PIPE must start with \\\\.\\pipe\\vp-test-)").c_str());
 		}
 
 		// DELTA-BLOCKER-1: Hard pre-flight schema validation before opening the renderer!
 		ValidateSoakConfigOrAssert(configPath, opt.name);
 		res.legOriginTime = std::chrono::steady_clock::now();
+
+		// M2: Allocate VideoState and frame/buffer ring BEFORE SoakRendererHandle so C++ LIFO unwinding
+		// destroys/stops the renderer BEFORE freeing ring/buffers on any mid-leg Assert exception.
+		VideoStateComPtr state = MakeVideoState(opt.width, opt.height, opt.encoding, opt.rateNum, opt.rateDen,
+			opt.eotf, opt.colorspace, opt.maxCll, opt.maxFall, opt.dolbyVisionTunnel);
+		const size_t expectedBytes = static_cast<size_t>(state->BytesPerFrame());
+		const size_t ringCount = 16;
+		std::vector<std::vector<BYTE>> ring(ringCount, std::vector<BYTE>(expectedBytes, 0));
+		std::vector<SoakSourceBuffer> buffers(ringCount);
+		std::vector<BYTE> lastSentBuf(expectedBytes, 0);
+		bool hasLastSentBuf = false;
 
 		SoakRendererHandle handle;
 		if (!handle.Open(configPath, opt.windowWidth, opt.windowHeight, opt.queueCapacity, opt.customDllPath, opt.reuseHwnd, opt.keepHwndOnClose))
@@ -1778,8 +2087,6 @@ namespace SoakCommon
 		}
 		res.created = true;
 
-		VideoStateComPtr state = MakeVideoState(opt.width, opt.height, opt.encoding, opt.rateNum, opt.rateDen,
-			opt.eotf, opt.colorspace, opt.maxCll, opt.maxFall, opt.dolbyVisionTunnel);
 		Assert::IsTrue(handle.renderer->OnVideoState(state),
 			WideOf(opt.name + ": initial OnVideoState rejected").c_str());
 
@@ -1801,19 +2108,15 @@ namespace SoakCommon
 		handle.renderer->Start();
 		handle.started = true;
 
-		const size_t expectedBytes = static_cast<size_t>(state->BytesPerFrame());
-		const size_t ringCount = 16;
-		std::vector<std::vector<BYTE>> ring(ringCount, std::vector<BYTE>(expectedBytes, 0));
-		std::vector<SoakSourceBuffer> buffers(ringCount);
-		std::vector<BYTE> lastSentBuf(expectedBytes, 0);
-		bool hasLastSentBuf = false;
-
 		const double ticksPerUs = static_cast<double>(handle.clock.TimingClockTicksPerSecond()) / 1e6;
-		const timingclocktime_t startTicks = handle.clock.TimingClockNow();
-		const auto period = std::chrono::milliseconds((std::max)(1, opt.framePeriodMs));
+		timingclocktime_t startTicks = handle.clock.TimingClockNow();
+		timingclocktime_t lastSentStamp = 0;
+		int activePeriodMs = (std::max)(1, opt.framePeriodMs);
+		auto period = std::chrono::milliseconds(activePeriodMs);
 		const bool allowOccluded = opt.allowOccludedOffscreen || (SoakEnv("VP_TEST_ALLOW_OCCLUDED_DESKTOP") == "1");
 
 		uint64_t seq = 0;
+		uint64_t slotCursor = 0;
 		int64_t logicalTick = 0;
 		{
 			std::vector<BYTE> primeBuf(expectedBytes, 0);
@@ -1837,11 +2140,12 @@ namespace SoakCommon
 			};
 			while (!isReady() && std::chrono::steady_clock::now() < syncDeadline)
 			{
-				const size_t slot = static_cast<size_t>(logicalTick) % ringCount;
+				const size_t slot = static_cast<size_t>(slotCursor++) % ringCount;
 				std::memcpy(ring[slot].data(), primeBuf.data(), expectedBytes);
 				++seq;
 				const timingclocktime_t stamp = startTicks +
-					static_cast<timingclocktime_t>(static_cast<double>(logicalTick * opt.framePeriodMs * 1000LL) * ticksPerUs);
+					static_cast<timingclocktime_t>(static_cast<double>(logicalTick * static_cast<int64_t>(activePeriodMs) * 1000LL) * ticksPerUs);
+				lastSentStamp = stamp;
 				VideoFrame vf(ring[slot].data(), seq, stamp, &buffers[slot], stamp);
 				handle.renderer->OnVideoFrame(vf);
 				++logicalTick;
@@ -1852,6 +2156,7 @@ namespace SoakCommon
 		}
 
 		auto loopStart = std::chrono::steady_clock::now();
+		int loopFrameOrigin = 0;
 		uint64_t lastGpuSeq = 0;
 		size_t capturesRequested = 0;
 		size_t warmupLogMark = 0;
@@ -1860,9 +2165,13 @@ namespace SoakCommon
 		for (int f = 0; f < opt.totalFrames; ++f)
 		{
 			if (f == opt.warmupFrames)
+			{
 				warmupLogMark = CurrentLogCount();
+				if (opt.onWarmupComplete)
+					opt.onWarmupComplete();
+			}
 
-			const size_t slot = static_cast<size_t>(logicalTick) % ringCount;
+			const size_t slot = static_cast<size_t>(slotCursor++) % ringCount;
 			std::vector<BYTE>& slotBuf = ring[slot];
 			FrameAction action;
 			if (opt.onFrame)
@@ -1873,6 +2182,23 @@ namespace SoakCommon
 			{
 				const std::vector<BYTE>& src = framePool[static_cast<size_t>(f) % framePool.size()];
 				std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
+			}
+
+			// M3: Mid-leg cadence switching & clock re-anchoring (guarantees monotonic timestamps + zero catch-up burst).
+			if (action.newFramePeriodMs > 0 || action.reanchorClock)
+			{
+				if (action.newFramePeriodMs > 0)
+				{
+					activePeriodMs = (std::max)(1, action.newFramePeriodMs);
+					period = std::chrono::milliseconds(activePeriodMs);
+				}
+				const timingclocktime_t minNext = lastSentStamp +
+					static_cast<timingclocktime_t>(static_cast<double>(static_cast<int64_t>(activePeriodMs) * 1000LL) * ticksPerUs);
+				const timingclocktime_t nowTicks = handle.clock.TimingClockNow();
+				startTicks = (nowTicks > minNext) ? nowTicks : minNext;
+				logicalTick = 0;
+				loopStart = std::chrono::steady_clock::now();
+				loopFrameOrigin = f;
 			}
 
 			if (action.resetBefore)
@@ -1902,7 +2228,8 @@ namespace SoakCommon
 					hasLastSentBuf = true;
 				}
 				const timingclocktime_t stamp = startTicks +
-					static_cast<timingclocktime_t>(static_cast<double>(logicalTick * opt.framePeriodMs * 1000LL) * ticksPerUs);
+					static_cast<timingclocktime_t>(static_cast<double>(logicalTick * static_cast<int64_t>(activePeriodMs) * 1000LL) * ticksPerUs);
+				lastSentStamp = stamp;
 				VideoFrame vf(const_cast<BYTE*>(payload), seq, stamp, &buffers[slot], stamp);
 				handle.renderer->OnVideoFrame(vf);
 				++res.framesSent;
@@ -2015,16 +2342,24 @@ namespace SoakCommon
 
 			if (action.stallAfterMs > 0)
 			{
-				const auto stallEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(action.stallAfterMs);
+				const timingclocktime_t stallTicksStart = handle.clock.TimingClockNow();
+				const auto stallWallStart = std::chrono::steady_clock::now();
+				const auto stallEnd = stallWallStart + std::chrono::milliseconds(action.stallAfterMs);
 				while (std::chrono::steady_clock::now() < stallEnd)
 				{
 					PumpWindowMessages();
 					std::this_thread::sleep_for(std::chrono::milliseconds(15));
 				}
-				loopStart += std::chrono::milliseconds(action.stallAfterMs);
+				// B1: Shift both QPC timestamp anchor and wall-clock pacing anchor by the actual stall duration
+				// so post-stall frames carry live wall-clock timestamps instead of artificial stall-inflated latency.
+				const timingclocktime_t stallTicksDelta = handle.clock.TimingClockNow() - stallTicksStart;
+				const auto stallWallDelta = std::chrono::steady_clock::now() - stallWallStart;
+				if (stallTicksDelta > 0)
+					startTicks += stallTicksDelta;
+				loopStart += stallWallDelta;
 			}
 
-			std::this_thread::sleep_until(loopStart + period * (f + 1));
+			std::this_thread::sleep_until(loopStart + period * (f - loopFrameOrigin + 1));
 		}
 
 		const size_t wantedCaptures = opt.captureAtFrames.size() + opt.subVsyncCapturePairAtFrames.size() * 2u;
@@ -2040,7 +2375,7 @@ namespace SoakCommon
 				if ((!framePool.empty() || hasLastSentBuf) && extraNudge < 30)
 				{
 					++seq;
-					const size_t slot = static_cast<size_t>(opt.totalFrames + extraNudge) % ringCount;
+					const size_t slot = static_cast<size_t>(slotCursor++) % ringCount;
 					const std::vector<BYTE>& src = !framePool.empty()
 						? framePool[static_cast<size_t>(extraNudge) % framePool.size()]
 						: lastSentBuf;
@@ -2105,23 +2440,15 @@ namespace SoakCommon
 	}
 
 	// -------------------------------------------------------------------------
-	// Phase 13 Crash-Safe Run Manifest Writer (flushed to disk before execution)
+	// Phase 13 Crash-Safe Run Manifest Writer & Failure-Preserving Scope (B2)
 	// -------------------------------------------------------------------------
-	inline std::string WritePhase13RunManifest(const std::string& manifestDir, const SoakInvariants::ChaosRunPlan& plan)
+	inline void WriteFileDurable(const std::string& path, const std::string& payload, bool append)
 	{
-		// Line 1 of stdout / TRX log carries exact seed & run index for instant single-run replay.
-		std::ostringstream banner;
-		banner << "VP_SOAK_SEED=" << plan.seed << " RUN=" << plan.runIndex << "\n";
-		Logger::WriteMessage(banner.str().c_str());
-
-		CreateDirectoryA(manifestDir.c_str(), nullptr);
-		std::ostringstream name;
-		name << manifestDir << "\\phase13_seed_" << plan.seed << "_run_" << plan.runIndex << ".json";
-		const std::string path = name.str();
-		const std::string payload = plan.ToManifestJson();
-
-		HANDLE fh = CreateFileA(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-			CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+		HANDLE fh = CreateFileA(path.c_str(),
+			append ? FILE_APPEND_DATA : GENERIC_WRITE,
+			FILE_SHARE_READ, nullptr,
+			append ? OPEN_ALWAYS : CREATE_ALWAYS,
+			FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
 		if (fh != INVALID_HANDLE_VALUE)
 		{
 			DWORD written = 0;
@@ -2131,10 +2458,153 @@ namespace SoakCommon
 		}
 		else
 		{
-			std::ofstream out(path, std::ios::binary | std::ios::trunc);
+			std::ofstream out(path, std::ios::binary | (append ? std::ios::app : std::ios::trunc));
 			out << payload;
 			out.flush();
 		}
+	}
+
+	inline void EnsureDirectoryPath(const std::string& dir)
+	{
+		if (dir.empty())
+			return;
+		for (size_t i = 0; i < dir.size(); ++i)
+		{
+			if ((dir[i] == '\\' || dir[i] == '/') && i > 2)
+				CreateDirectoryA(dir.substr(0, i).c_str(), nullptr);
+		}
+		CreateDirectoryA(dir.c_str(), nullptr);
+	}
+
+	inline std::string WritePhase13RunManifest(const std::string& manifestDir, const SoakInvariants::ChaosRunPlan& plan)
+	{
+		// Line 1 of stdout / TRX log carries exact seed & run index for instant single-run replay.
+		std::ostringstream banner;
+		banner << "VP_SOAK_SEED=" << plan.seed << " RUN=" << plan.runIndex << "\n";
+		Logger::WriteMessage(banner.str().c_str());
+
+		EnsureDirectoryPath(manifestDir);
+		std::ostringstream name;
+		name << manifestDir << "\\phase13_seed_" << plan.seed << "_run_" << plan.runIndex << ".json";
+		const std::string path = name.str();
+		WriteFileDurable(path, plan.ToManifestJson(), false);
 		return path;
 	}
+
+	// B2: Decoupled from TempFolderScope so Assert failures and crashes PRESERVE manifests in %TEMP%
+	// (or VP_SOAK_MANIFEST_DIR), while passing runs still clean up %TEMP% unless keep is requested.
+	class Phase13ManifestScope
+	{
+	public:
+		explicit Phase13ManifestScope(uint64_t seed)
+			: m_seed(seed)
+		{
+			const std::string userDir = StripTrailingSlash(SoakEnv("VP_SOAK_MANIFEST_DIR"));
+			const bool keepEnv = (SoakEnv("VP_SOAK_KEEP_MANIFESTS") == "1");
+			if (!userDir.empty())
+			{
+				m_dir = userDir;
+				m_keepOnPass = true;
+			}
+			else
+			{
+				char tempPath[MAX_PATH] = {};
+				GetTempPathA(MAX_PATH, tempPath);
+				std::ostringstream os;
+				os << StripTrailingSlash(tempPath) << "\\vp-soak-manifests\\seed_" << seed
+				   << "_pid_" << GetCurrentProcessId();
+				m_dir = os.str();
+				m_keepOnPass = keepEnv;
+			}
+			EnsureDirectoryPath(m_dir);
+			m_resultsPath = m_dir + "\\results.jsonl";
+			std::ostringstream seedInfo;
+			seedInfo << "VP_SOAK_SEED=" << seed << "\n"
+			         << "MANIFEST_DIR=" << m_dir << "\n";
+			WriteFileDurable(m_dir + "\\session_seed.txt", seedInfo.str(), false);
+			Logger::WriteMessage(("Phase13 manifest directory (preserved on failure/crash): " + m_dir + "\n").c_str());
+		}
+
+		~Phase13ManifestScope()
+		{
+			if (m_allPassed && !m_keepOnPass)
+			{
+				RemoveFolderTree(m_dir);
+			}
+			else if (!m_allPassed)
+			{
+				Logger::WriteMessage(("PHASE13 FAILURE MANIFEST PRESERVED AT: " + m_dir + "\n").c_str());
+			}
+		}
+
+		const std::string& Dir() const { return m_dir; }
+		void MarkSessionPassed() { m_allPassed = true; }
+
+		std::string BeginRun(const SoakInvariants::ChaosRunPlan& plan, const std::string& envSummary)
+		{
+			const std::string path = WritePhase13RunManifest(m_dir, plan);
+			std::ostringstream line;
+			line << "{\"seed\":" << plan.seed
+			     << ",\"run\":" << plan.runIndex
+			     << ",\"status\":\"STARTED\""
+			     << ",\"format\":\"" << SoakInvariants::ChaosFormatName(plan.format) << "\""
+			     << ",\"transfer\":\"" << SoakInvariants::ChaosTransferName(plan.transfer) << "\""
+			     << ",\"env\":\"" << envSummary << "\"}\n";
+			WriteFileDurable(m_resultsPath, line.str(), true);
+			return path;
+		}
+
+		void RecordRunOutcome(uint64_t runIndex, bool passed, const std::string& detailJsonFields = std::string())
+		{
+			std::ostringstream line;
+			line << "{\"seed\":" << m_seed
+			     << ",\"run\":" << runIndex
+			     << ",\"status\":\"" << (passed ? "PASS" : "FAIL") << "\"";
+			if (!detailJsonFields.empty())
+				line << "," << detailJsonFields;
+			line << "}\n";
+			WriteFileDurable(m_resultsPath, line.str(), true);
+		}
+
+		Phase13ManifestScope(const Phase13ManifestScope&) = delete;
+		Phase13ManifestScope& operator=(const Phase13ManifestScope&) = delete;
+
+	private:
+		uint64_t m_seed = 0;
+		std::string m_dir;
+		std::string m_resultsPath;
+		bool m_keepOnPass = false;
+		bool m_allPassed = false;
+	};
+
+	class Phase13RunResultGuard
+	{
+	public:
+		Phase13RunResultGuard(Phase13ManifestScope& scope, uint64_t runIndex)
+			: m_scope(scope), m_runIndex(runIndex)
+		{
+		}
+		~Phase13RunResultGuard()
+		{
+			if (!m_committed)
+			{
+				m_scope.RecordRunOutcome(m_runIndex, false);
+				std::ostringstream msg;
+				msg << "PHASE13 RUN " << m_runIndex << " FAILED — replay manifest preserved at: " << m_scope.Dir() << "\n";
+				Logger::WriteMessage(msg.str().c_str());
+			}
+		}
+		void MarkPassed(const std::string& detailJsonFields = std::string())
+		{
+			m_committed = true;
+			m_scope.RecordRunOutcome(m_runIndex, true, detailJsonFields);
+		}
+		Phase13RunResultGuard(const Phase13RunResultGuard&) = delete;
+		Phase13RunResultGuard& operator=(const Phase13RunResultGuard&) = delete;
+
+	private:
+		Phase13ManifestScope& m_scope;
+		uint64_t m_runIndex = 0;
+		bool m_committed = false;
+	};
 }

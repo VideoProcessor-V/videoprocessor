@@ -5,7 +5,8 @@
 // Implements the Carbon-reviewed Blueprint (v2 + Phase 13 Addendum):
 //   - Phases 7-11 + Phase 12a: Category=Footage (gates strictly on Kind::Gpu & Kind::Footage,
 //     ZERO VP_SOAK_EXHAUSTIVE opt-in skip, ZERO SKIP-* strings emitted on pass).
-//   - Phase 12b + Phase 13: Category=Bench (gates cleanly via Kind::Bench + VP_SOAK_ENDURANCE=1 / VP_SOAK_CHAOS=1).
+//   - Phase 12b + Phase 13: Category=Bench (non-colliding Kind::Bench + SKIP-SOAK-OPT-IN until
+//     VP_SOAK_ENDURANCE=1 / VP_SOAK_CHAOS=1 + explicit duration/run bound is provided).
 //   - Leaves VirtualHdmiSoakTests.cpp (Phases 1-6) and all Bill-owned files 100% untouched.
 
 #include "pch.h"
@@ -14,6 +15,7 @@
 #include <VP-V/core/OverloadOrder.h>
 #include <VP-V/core/PipelineSlots.h>
 #include <VP-V/core/PostPresentSpare.h>
+#include <VP-V/core/StatusText.h>
 #include <VP-V/modules/colour/appearance/AppearanceStage.h>
 #include <VP-V/modules/colour/display_mapping/DvMath.h>
 #include <VP-V/modules/input/signal/HdrInference.h>
@@ -58,6 +60,8 @@ namespace
 		bool ready = false;
 		RealClip::Manifest manifest;
 		NvidiaAdapterMonitor nvMon;
+		NvmlTelemetryMonitor nvml; // H4: GPU clock/pstate/temp/throttle telemetry
+		ScopedKeepAwake keepAwake; // H4: prevent laptop sleep/display-off during soak
 		std::string nvName;
 		std::unique_ptr<ScopedEnvVar> envAdapter;
 		std::unique_ptr<ScopedEnvVar> envComputeOnce;
@@ -107,6 +111,13 @@ namespace
 				envCache.reset(new ScopedEnvVar("VP_TEST_SHADER_CACHE_DIR", cacheDir));
 			}
 			cfgPath = shotsFolder->Path() + "\\soak.cfg";
+
+			// H4: Always log adapter, mains/battery state, sleep guard, and GPU clock/temp telemetry at session start.
+			const PowerStatusSnapshot pwr = QueryPowerStatus();
+			const GpuTelemetrySnapshot gpu = nvml.Query();
+			Logger::WriteMessage((std::string(testName) + " env: adapter=" + nvName +
+				" keepAwake=" + (keepAwake.Active() ? "on" : "off") + " " + pwr.Format() + " " + gpu.Format() + "\n").c_str());
+
 			ready = true;
 			return true;
 		}
@@ -159,6 +170,99 @@ namespace
 			WideOf(label + ": Stop()+Destroy() exceeded 3000 ms (" + std::to_string(leg.stopAndDestroyMs) + " ms)").c_str());
 	}
 
+	// H4: Enforces GPU percentile budgets strictly on AC + steady P0 clocks; visibly labels report-only
+	// when running on battery or when NVML reports clock shift / thermal throttling (never silently skips).
+	void VerifyGpuTimingBudgetWithThermalGate(const std::string& label, const TimingStats& gpuTs,
+		size_t minCount, double maxP50, double maxP95, double maxP99,
+		const PowerStatusSnapshot& pwr, const GpuTelemetrySnapshot& gpuStart, const GpuTelemetrySnapshot& gpuEnd)
+	{
+		Assert::IsTrue(gpuTs.count >= minCount,
+			WideOf(label + ": insufficient GPU timing samples (" + std::to_string(gpuTs.count) +
+				" < " + std::to_string(minCount) + ")").c_str());
+		std::string unsteadyWhy;
+		const bool onAc = (!pwr.known || pwr.acOnline);
+		const bool steadyClocks = !gpuStart.available || NvmlTelemetryMonitor::IsSteadyP0(gpuStart, gpuEnd, unsteadyWhy);
+		std::ostringstream logLine;
+		logLine << label << " GPU timings: n=" << gpuTs.count
+		        << " p50=" << std::fixed << std::setprecision(2) << gpuTs.p50
+		        << " p95=" << gpuTs.p95 << " p99=" << gpuTs.p99 << " ms | "
+		        << pwr.Format() << " | start[" << gpuStart.Format() << "] end[" << gpuEnd.Format() << "]\n";
+		Logger::WriteMessage(logLine.str().c_str());
+
+		if (!onAc || !steadyClocks)
+		{
+			const std::string why = !onAc ? "battery power" : unsteadyWhy;
+			Logger::WriteMessage(("GPU-TIMING-REPORT-ONLY (" + label + "): " + why +
+				" — RTX 3050 Ti ms budget held in report-only mode\n").c_str());
+			return;
+		}
+		Assert::IsTrue(gpuTs.p50 <= maxP50 && gpuTs.p95 <= maxP95 && gpuTs.p99 <= maxP99,
+			WideOf(label + " GPU budget exceeded on AC steady P0 (p50=" + std::to_string(gpuTs.p50) +
+				", p95=" + std::to_string(gpuTs.p95) + ", p99=" + std::to_string(gpuTs.p99) + " ms)").c_str());
+	}
+
+	// M4: Overload-specific evidence check — never passes on unrelated fallback text (e.g. dither_need or screen white).
+	bool CheckOverloadEngaged(const SoakLegResult& leg, std::string& outSignal)
+	{
+		if (leg.droppedFrames > 0)
+		{
+			outSignal = "droppedFrames=" + std::to_string(leg.droppedFrames);
+			return true;
+		}
+		if (leg.fallbacksStatus.find("skeleton_overload") != std::string::npos ||
+			leg.fallbacksStatus.find("overload:") != std::string::npos)
+		{
+			outSignal = "fallbacksStatus=" + leg.fallbacksStatus;
+			return true;
+		}
+		if (LogContains(leg.log, "Alpha backlog recovery:"))
+		{
+			outSignal = "log=Alpha backlog recovery";
+			return true;
+		}
+		if (LogContains(leg.log, "Alpha queue hard overflow"))
+		{
+			outSignal = "log=Alpha queue hard overflow";
+			return true;
+		}
+		outSignal = "none (dropped=0, fallbacks='" + leg.fallbacksStatus + "')";
+		return false;
+	}
+
+	// H5: Non-colliding Bench + Soak opt-in gate.
+	// - Routine Bench runs (VP_TEST_BENCH=1, VP_TEST_REQUIRE_BENCH=1) satisfy Kind::Bench without failing,
+	//   then cleanly emit SKIP-SOAK-OPT-IN unless the explicit multi-hour soak opt-in env var is set.
+	// - Under VP_TEST_REQUIRE_SOAK=1 or VP_TEST_REQUIRE_ALL=1, missing opt-in fails closed.
+	// - When opted in, refuses unattended battery runs unless VP_SOAK_ALLOW_BATTERY=1 (H4).
+	bool CheckSoakOptInOrSkip(const char* testName, const char* optInEnvName, const char* durationHint)
+	{
+		const bool soakOptIn = (SoakEnv(optInEnvName) == "1");
+		if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, testName,
+			HardwarePrerequisites::BenchOptedIn() || soakOptIn,
+			std::string("set VP_TEST_BENCH=1 and ") + optInEnvName + "=1"))
+			return false;
+
+		if (!soakOptIn)
+		{
+			if (SoakEnv("VP_TEST_REQUIRE_SOAK") == "1" || SoakEnv("VP_TEST_REQUIRE_ALL") == "1")
+			{
+				Assert::Fail(WideOf(std::string(testName) + ": VP_TEST_REQUIRE_SOAK/ALL is set but " +
+					optInEnvName + "=1 was not provided").c_str());
+			}
+			Logger::WriteMessage(("SKIP-SOAK-OPT-IN " + std::string(testName) + ": set " + optInEnvName +
+				"=1 (" + durationHint + ") to run multi-hour soak\n").c_str());
+			return false;
+		}
+
+		const PowerStatusSnapshot pwr = QueryPowerStatus();
+		if (pwr.known && !pwr.acOnline && SoakEnv("VP_SOAK_ALLOW_BATTERY") != "1")
+		{
+			Assert::Fail(WideOf(std::string(testName) + " (H4): refusing unattended endurance/chaos soak on battery (" +
+				pwr.Format() + ") — plug in AC mains or set VP_SOAK_ALLOW_BATTERY=1").c_str());
+		}
+		return true;
+	}
+
 	// -------------------------------------------------------------------------
 	// Isolated Direct RTX 3050 Ti GPU Probe #1: Route4k::Module::Apply (MUST-1)
 	// Executes directly on hardware pl_gpu so Phases 7.3 & 9.1 provide real
@@ -196,6 +300,36 @@ namespace
 		pl_gpu Gpu() const { return d3d11 ? d3d11->gpu : nullptr; }
 	};
 
+	// L7: Exception-safe RAII guards for direct libplacebo GPU textures, hooks, and Route4k module.
+	struct ScopedPlTex
+	{
+		pl_gpu gpu = nullptr;
+		pl_tex tex = nullptr;
+		ScopedPlTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+		~ScopedPlTex() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+		ScopedPlTex(const ScopedPlTex&) = delete;
+		ScopedPlTex& operator=(const ScopedPlTex&) = delete;
+	};
+
+	struct ScopedPlHook
+	{
+		const pl_hook* hook = nullptr;
+		explicit ScopedPlHook(const pl_hook* h) : hook(h) {}
+		~ScopedPlHook() { if (hook) pl_mpv_user_shader_destroy(&hook); }
+		ScopedPlHook(const ScopedPlHook&) = delete;
+		ScopedPlHook& operator=(const ScopedPlHook&) = delete;
+	};
+
+	struct ScopedRoute4kModule
+	{
+		pl_gpu gpu = nullptr;
+		Route4k::Module mod;
+		explicit ScopedRoute4kModule(pl_gpu g) : gpu(g) {}
+		~ScopedRoute4kModule() { if (gpu) mod.Release(gpu); }
+		ScopedRoute4kModule(const ScopedRoute4kModule&) = delete;
+		ScopedRoute4kModule& operator=(const ScopedRoute4kModule&) = delete;
+	};
+
 	bool DownloadTexAsFloat(pl_gpu gpu, pl_tex tex, int components, std::vector<float>& out)
 	{
 		if (!gpu || !tex)
@@ -210,21 +344,19 @@ namespace
 		rp.format = f32;
 		rp.blit_dst = true;
 		rp.host_readable = true;
-		pl_tex readable = pl_tex_create(gpu, &rp);
-		if (!readable)
+		ScopedPlTex readable(gpu, pl_tex_create(gpu, &rp));
+		if (!readable.tex)
 			return false;
 		pl_tex_blit_params bp{};
 		bp.src = tex;
-		bp.dst = readable;
+		bp.dst = readable.tex;
 		pl_tex_blit(gpu, &bp);
 		pl_gpu_finish(gpu);
 		out.assign(static_cast<size_t>(rp.w) * static_cast<size_t>(rp.h) * static_cast<size_t>(components), 0.0f);
 		pl_tex_transfer_params tp{};
-		tp.tex = readable;
+		tp.tex = readable.tex;
 		tp.ptr = out.data();
-		const bool ok = pl_tex_download(gpu, &tp);
-		pl_tex_destroy(gpu, &readable);
-		return ok;
+		return pl_tex_download(gpu, &tp);
 	}
 
 	CapturedImage10 RunDirectRoute4kGpuProbe(const std::vector<uint8_t>& p010, int srcW, int srcH,
@@ -244,23 +376,23 @@ namespace
 		lp.format = pl_find_named_fmt(gpu, "r16");
 		lp.sampleable = true;
 		lp.initial_data = srcY;
-		pl_tex lumaTex = pl_tex_create(gpu, &lp);
-		Assert::IsNotNull(lumaTex, L"RunDirectRoute4kGpuProbe: r16 upload failed");
+		ScopedPlTex lumaTex(gpu, pl_tex_create(gpu, &lp));
+		Assert::IsNotNull(lumaTex.tex, L"RunDirectRoute4kGpuProbe: r16 upload failed");
 
 		pl_tex_params cp{};
 		cp.w = cw; cp.h = ch;
 		cp.format = pl_find_named_fmt(gpu, "rg16");
 		cp.sampleable = true;
 		cp.initial_data = srcUv;
-		pl_tex chromaTex = pl_tex_create(gpu, &cp);
-		Assert::IsNotNull(chromaTex, L"RunDirectRoute4kGpuProbe: rg16 upload failed");
+		ScopedPlTex chromaTex(gpu, pl_tex_create(gpu, &cp));
+		Assert::IsNotNull(chromaTex.tex, L"RunDirectRoute4kGpuProbe: rg16 upload failed");
 
 		pl_frame src{};
 		src.num_planes = 2;
-		src.planes[0].texture = lumaTex;
+		src.planes[0].texture = lumaTex.tex;
 		src.planes[0].components = 1;
 		src.planes[0].component_mapping[0] = PL_CHANNEL_Y;
-		src.planes[1].texture = chromaTex;
+		src.planes[1].texture = chromaTex.tex;
 		src.planes[1].components = 2;
 		src.planes[1].component_mapping[0] = PL_CHANNEL_CB;
 		src.planes[1].component_mapping[1] = PL_CHANNEL_CR;
@@ -280,10 +412,10 @@ namespace
 		const Route4k::PlanResult plan = Route4k::Plan(srcW, srcH, dstW, dstH, dstW, dstH, false, true, false, cfg);
 		Assert::IsTrue(plan.shouldRun, L"RunDirectRoute4kGpuProbe: Route4k::Plan must schedule upscale");
 
-		Route4k::Module mod;
+		ScopedRoute4kModule scopedMod(gpu);
 		pl_frame out{};
-		const bool applied = mod.Apply(gpu, dev.dispatch, src, plan, cfg, out, 0);
-		Assert::IsTrue(applied, WideOf("RunDirectRoute4kGpuProbe: Route4k::Apply failed: " + mod.LastError()).c_str());
+		const bool applied = scopedMod.mod.Apply(gpu, dev.dispatch, src, plan, cfg, out, 0);
+		Assert::IsTrue(applied, WideOf("RunDirectRoute4kGpuProbe: Route4k::Apply failed: " + scopedMod.mod.LastError()).c_str());
 
 		std::vector<float> yOut, uvOut;
 		Assert::IsTrue(DownloadTexAsFloat(gpu, out.planes[0].texture, 1, yOut),
@@ -297,10 +429,6 @@ namespace
 		const int outCh = out.planes[1].texture->params.h;
 		const double shiftX = static_cast<double>(out.planes[1].shift_x);
 		const double shiftY = static_cast<double>(out.planes[1].shift_y);
-
-		mod.Release(gpu);
-		pl_tex_destroy(gpu, &chromaTex);
-		pl_tex_destroy(gpu, &lumaTex);
 
 		// Reconstruct 10-bit RGB CapturedImage10 honoring Route4k's exact output plane dimensions & siting shifts.
 		CapturedImage10 img;
@@ -373,8 +501,8 @@ namespace
 
 		const std::string shaderSrc = LoadShaderFromActiveDir("vp_cam16_appearance.glsl");
 		Assert::IsFalse(shaderSrc.empty(), L"RunDirectPqAppearanceGpuProbe: vp_cam16_appearance.glsl not found");
-		const pl_hook* hook = pl_mpv_user_shader_parse(gpu, shaderSrc.data(), shaderSrc.size());
-		Assert::IsNotNull(hook, L"RunDirectPqAppearanceGpuProbe: pl_mpv_user_shader_parse rejected vp_cam16_appearance.glsl");
+		ScopedPlHook scopedHook(pl_mpv_user_shader_parse(gpu, shaderSrc.data(), shaderSrc.size()));
+		Assert::IsNotNull(scopedHook.hook, L"RunDirectPqAppearanceGpuProbe: pl_mpv_user_shader_parse rejected vp_cam16_appearance.glsl");
 
 		// ITU-R BT.2020-2 primaries
 		static const double kBt2020R[2] = { 0.708, 0.292 };
@@ -399,7 +527,7 @@ namespace
 		RoomLight::Smoother smoother;
 		const AppearanceStage::Decision dec = AppearanceStage::Decide(in, smoother);
 		for (const auto& kv : dec.parameters)
-			Assert::IsTrue(CustomHookChain::SetHookParameter(hook, kv.first, kv.second),
+			Assert::IsTrue(CustomHookChain::SetHookParameter(scopedHook.hook, kv.first, kv.second),
 				WideOf(std::string("RunDirectPqAppearanceGpuProbe: SetHookParameter failed for ") + kv.first).c_str());
 
 		const int width = static_cast<int>(pqCodesIn.size());
@@ -424,8 +552,8 @@ namespace
 
 		pl_tex_params sp{};
 		sp.w = width; sp.h = height; sp.format = f32; sp.sampleable = true; sp.initial_data = rgba.data();
-		pl_tex srcTex = pl_tex_create(gpu, &sp);
-		Assert::IsNotNull(srcTex);
+		ScopedPlTex srcTex(gpu, pl_tex_create(gpu, &sp));
+		Assert::IsNotNull(srcTex.tex);
 
 		// Render onto explicit PL_COLOR_TRC_PQ rgb10a2 target (falls back to RGBA32F if rgb10a2 lacks host_readable).
 		const pl_fmt pqFmt = pl_find_named_fmt(gpu, "rgb10a2");
@@ -436,8 +564,8 @@ namespace
 		tp.renderable = true;
 		tp.blit_src = true;
 		tp.host_readable = !useRgb10A2;
-		pl_tex dstTex = pl_tex_create(gpu, &tp);
-		Assert::IsNotNull(dstTex);
+		ScopedPlTex dstTex(gpu, pl_tex_create(gpu, &tp));
+		Assert::IsNotNull(dstTex.tex);
 
 		auto makeFrame = [](pl_tex t) {
 			pl_frame f{};
@@ -451,24 +579,20 @@ namespace
 			f.color.transfer = PL_COLOR_TRC_PQ;
 			return f;
 		};
-		pl_frame image = makeFrame(srcTex);
-		pl_frame target = makeFrame(dstTex);
+		pl_frame image = makeFrame(srcTex.tex);
+		pl_frame target = makeFrame(dstTex.tex);
 
 		pl_render_params rparams = pl_render_fast_params;
 		rparams.dither_params = nullptr;
 		rparams.error_diffusion = nullptr;
-		rparams.hooks = &hook;
+		rparams.hooks = &scopedHook.hook;
 		rparams.num_hooks = 1;
 		Assert::IsTrue(pl_render_image(dev.renderer, &image, &target, &rparams),
 			L"RunDirectPqAppearanceGpuProbe: pl_render_image failed");
 		pl_gpu_finish(gpu);
 
 		std::vector<float> dl;
-		Assert::IsTrue(DownloadTexAsFloat(gpu, dstTex, 4, dl), L"RunDirectPqAppearanceGpuProbe: download failed");
-
-		pl_tex_destroy(gpu, &dstTex);
-		pl_tex_destroy(gpu, &srcTex);
-		pl_mpv_user_shader_destroy(&hook);
+		Assert::IsTrue(DownloadTexAsFloat(gpu, dstTex.tex, 4, dl), L"RunDirectPqAppearanceGpuProbe: download failed");
 
 		std::vector<double> outCodes(static_cast<size_t>(width), 0.0);
 		for (int x = 0; x < width; ++x)
@@ -585,16 +709,14 @@ namespace VideoProcessorTest
 				runOneFrame("Phase7b-RealDinnerScope", realScope, kDebandGuardedSec, 1920, 1080, 1920, 1080, realScopeImg);
 				const GrainMetrics grRef = MeasureHighPassGrainStd(realRefImg, interiorRoi, false);
 				const GrainMetrics grScope = MeasureHighPassGrainStd(realScopeImg, interiorRoi, false);
-				if (grRef.sigmaY > 0.5)
-				{
-					Assert::IsTrue(std::fabs(grScope.sigmaY - grRef.sigmaY) <= 0.15 * grRef.sigmaY + 0.15,
-						L"Phase 7b-RealDinnerScope: letterbox bars degraded real-footage interior luma grain > 15%");
-				}
-				if (grRef.sigmaCb > 0.25)
-				{
-					Assert::IsTrue(std::fabs(grScope.sigmaCb - grRef.sigmaCb) <= 0.15 * grRef.sigmaCb + 0.15,
-						L"Phase 7b-RealDinnerScope: letterbox bars poisoned real-footage interior chroma grain > 15%");
-				}
+				// M7: Never silently skip when real footage grain drops below floor — fail visibly!
+				Assert::IsTrue(grRef.sigmaY > 0.5 && grRef.sigmaCb > 0.25,
+					WideOf("Phase 7b-RealDinnerScope: r3_dinner reference frame lacked measurable grain (sigmaY=" +
+						std::to_string(grRef.sigmaY) + ", sigmaCb=" + std::to_string(grRef.sigmaCb) + ")").c_str());
+				Assert::IsTrue(std::fabs(grScope.sigmaY - grRef.sigmaY) <= 0.15 * grRef.sigmaY + 0.15,
+					L"Phase 7b-RealDinnerScope: letterbox bars degraded real-footage interior luma grain > 15%");
+				Assert::IsTrue(std::fabs(grScope.sigmaCb - grRef.sigmaCb) <= 0.15 * grRef.sigmaCb + 0.15,
+					L"Phase 7b-RealDinnerScope: letterbox bars poisoned real-footage interior chroma grain > 15%");
 			}
 
 			// Assertion 2 (HIGH-3 & MEDIUM-5): Dedicated uniform dark active probe (Y=76 across y in [140, 940))
@@ -783,13 +905,16 @@ namespace VideoProcessorTest
 					"[shader.nls.standard]\nwhen: $source_rate > 0\nshader_type: nls\nglsl_file: NLS.glsl\n");
 				const SoakLegResult legNls = runOneFrame("Phase7.6-NlsDitherNeedDecline", boxFrame, kNlsDitherSec,
 					1920, 1080, 1920, 1080, imgNls);
-				const bool nlsVisible =
-					legNls.fallbacksStatus.find("non-linear stretch") != std::string::npos ||
-					legNls.vpModuleStatus.find("non-linear stretch") != std::string::npos ||
+				// M6: Require BOTH exact FallbackCatalog dither_need decline text AND log line (not a generic substring).
+				const bool nlsFallbackExact =
+					legNls.fallbacksStatus.find("dither need") != std::string::npos &&
+					legNls.fallbacksStatus.find("non-linear stretch active") != std::string::npos;
+				const bool nlsLogExact =
+					LogContains(legNls.log, "dither need: unavailable (") &&
 					LogContains(legNls.log, "non-linear stretch active");
-				Assert::IsTrue(nlsVisible,
-					WideOf("Phase 7.6: NLS + dither_need: auto did not visibly report non-linear stretch decline (fallbacks=" +
-						legNls.fallbacksStatus + ", vp=" + legNls.vpModuleStatus + ")").c_str());
+				Assert::IsTrue(nlsFallbackExact && nlsLogExact,
+					WideOf("Phase 7.6 (M6): NLS + dither_need: auto did not emit exact dither_need non-linear stretch decline "
+						"(fallbacks=" + legNls.fallbacksStatus + ", logMatch=" + std::to_string(nlsLogExact) + ")").c_str());
 
 				DitherNeedSeam::Stage dnStage;
 				DitherNeedSeam::Feed feed;
@@ -1004,9 +1129,10 @@ namespace VideoProcessorTest
 				Assert::IsTrue(std::fabs(ratio48 - ratio203) <= 0.20 * (std::max)(ratio48, ratio203),
 					L"Phase 8a-LiveSwapchain: diffuse-to-highlight ratio collapsed > 20% across screen_white_nits");
 
-				// HIGH-1 & DELTA-BLOCKER-1: Real synthetic non-identity .cube 3D LUT in [vprenderer.color.soak]
-				// (ownsCalibration == true!) + live calibration_lut_stage auto -> libplacebo toggle via
-				// ApplyApplicationState + DV -> HDR10 MapSwitch asserting contrast_recovery=0.0 survives cleanly!
+				// HIGH-1, DELTA-BLOCKER-1 & H3: Real synthetic non-identity .cube 3D LUT in [vprenderer.color.soak]
+				// (ownsCalibration == true!) + ISOLATED live calibration_lut_stage auto -> libplacebo toggle via
+				// ApplyApplicationState (contrast_recovery: 0.0 IDENTICAL in both configs — zero confound!) +
+				// DV -> HDR10 MapSwitch asserting contrast_recovery=0.0 survives cleanly!
 				const std::string cubeLutPath = env.shotsFolder->Path() + "\\p8a-soak-cal.cube";
 				{
 					std::ofstream fc(cubeLutPath, std::ios::trunc);
@@ -1018,7 +1144,7 @@ namespace VideoProcessorTest
 					"calibration_lut_p3_d65: " + cubeLutPath + "\n"
 					"calibration_lut_bt2020: " + cubeLutPath + "\n";
 				const SoakProfileSections lutAutoSec = MakeProbeSec(
-					"dv_tone_mapping: dolby_style\ndv_trims: on\nappearance: off\ncontrast_recovery: 0.30\n",
+					"dv_tone_mapping: dolby_style\ndv_trims: on\nappearance: off\ncontrast_recovery: 0.0\n",
 					"", "", calColorBlock.c_str(), "", "", "calibration_lut_stage: auto\n");
 				const SoakProfileSections lutLpSec = MakeProbeSec(
 					"dv_tone_mapping: dolby_style\ndv_trims: on\nappearance: off\ncontrast_recovery: 0.0\n",
@@ -1070,13 +1196,38 @@ namespace VideoProcessorTest
 					L"Phase8a HIGH-1: live calibration_lut_stage auto->libplacebo unexpectedly requested restart");
 				Assert::IsTrue(lutToggleLive || legLut.exactTokens.compatibleLiveUpdates > 0,
 					L"Phase8a HIGH-1: live calibration_lut_stage update did not queue a compatible live update");
-				const CaptureVerification cvLutBefore = VerifyCaptureJson(legLut.captureJsons[0], 1920, 1080);
-				const CaptureVerification cvLutAfter = VerifyCaptureJson(legLut.captureJsons[1], 1920, 1080);
-				CapturedImage10 imgPostSwitchHdr10;
+				// H3: Assert BOTH stage-relocation log fingerprints AND chromatic non-identity .cube signature!
+				Assert::IsTrue(LogContains(legLut.log, "calibration_lut_stage vp"),
+					L"Phase8a H3: auto stage with dv_trims=on did not log VP calibration LUT stage");
+				Assert::IsTrue(LogContains(legLut.log, "calibration_lut_stage libplacebo"),
+					L"Phase8a H3: live toggle to libplacebo stage did not log libplacebo calibration LUT stage");
+				CapturedImage10 imgLutBefore, imgLutAfter, imgPostSwitchHdr10;
+				const CaptureVerification cvLutBefore = VerifyCaptureJson(legLut.captureJsons[0], 1920, 1080, &imgLutBefore);
+				const CaptureVerification cvLutAfter = VerifyCaptureJson(legLut.captureJsons[1], 1920, 1080, &imgLutAfter);
 				const CaptureVerification cvPostSwitch = VerifyCaptureJson(legLut.captureJsons[2], 1920, 1080, &imgPostSwitchHdr10);
 				Assert::IsTrue(cvLutBefore.valid && cvLutAfter.valid && cvPostSwitch.valid);
 				Assert::AreNotEqual(cvLutBefore.sha256, cvLutAfter.sha256,
-					L"Phase8a HIGH-1: calibration_lut_stage auto->libplacebo with non-identity .cube LUT + dv_trims=on produced identical pixels (silent bypass!)");
+					L"Phase8a H3: isolated calibration_lut_stage auto->libplacebo toggle produced identical pixels (silent bypass!)");
+				auto meanChannel10 = [](const CapturedImage10& im, const RectInt& r, int ch) -> double {
+					double sum = 0.0;
+					int n = 0;
+					for (int y = r.y0; y < r.y1; ++y)
+						for (int x = r.x0; x < r.x1; ++x)
+						{
+							sum += static_cast<double>(im.At(x, y, ch));
+							++n;
+						}
+					return n > 0 ? sum / static_cast<double>(n) : 0.0;
+				};
+				// Non-identity .cube applies R^0.86 vs B^1.12 -> warm chromatic shift (meanR > meanB + 10) vs neutral dvOff!
+				const double offRB = std::fabs(meanChannel10(dvOff, midPatch, 0) - meanChannel10(dvOff, midPatch, 2));
+				const double vpRB = meanChannel10(imgLutBefore, midPatch, 0) - meanChannel10(imgLutBefore, midPatch, 2);
+				const double lpRB = meanChannel10(imgLutAfter, midPatch, 0) - meanChannel10(imgLutAfter, midPatch, 2);
+				Assert::IsTrue(offRB <= 3.0,
+					WideOf("Phase8a H3 negative control: neutral dvOff patch had |R-B|=" + std::to_string(offRB) + " > 3.0").c_str());
+				Assert::IsTrue(vpRB > 10.0 && lpRB > 10.0,
+					WideOf("Phase8a H3: non-identity .cube chromatic shift missing (vp R-B=" + std::to_string(vpRB) +
+						", libplacebo R-B=" + std::to_string(lpRB) + ")").c_str());
 
 				// Verify post-MapSwitch HDR10 matches clean contrast_recovery=0.0 ref (Host LOW-1)!
 				SoakLegOptions optHdrRef;
@@ -1409,20 +1560,29 @@ namespace VideoProcessorTest
 				optHlg.captureAtFrames = { 12 };
 				const SoakLegResult legHlg = RunSoakLeg(optHlg, { hlgRamp }, env.nvMon, env.cfgPath);
 				AssertLegHealthy(optHlg.name, legHlg, 1u);
-				// MEDIUM-4: Non-silent visibility of HLG appearance state on Ctrl+I / status / log.
-				Assert::IsTrue(legHlg.vpModuleStatus.find("appearance") != std::string::npos || LogContains(legHlg.log, "appearance"),
-					WideOf("Phase 8c-HLG: appearance status missing from Ctrl+I / log: " + legHlg.vpModuleStatus).c_str());
+				// M6: Parse structured VpStatusText appearance line — never pass on plain "appearance: off"!
+				const auto hlgVp = VpStatusText::ReadRendererModule<char>(legHlg.vpModuleStatus);
+				const bool hlgApxExplicit = hlgVp.appearance.Shown() &&
+					(hlgVp.appearance.text.rfind("appearance on:", 0) == 0 ||
+					 hlgVp.appearance.text.find("off for this output transfer") != std::string::npos);
+				Assert::IsTrue(hlgApxExplicit && hlgVp.appearance.text != "appearance: off",
+					WideOf("Phase 8c-HLG (M6): unexpected appearance status (expected active or explicit transfer decline, got '" +
+						hlgVp.appearance.text + "')").c_str());
 				CapturedImage10 imgHlg;
 				Assert::IsTrue(VerifyCaptureJson(legHlg.captureJsons[0], 1920, 1080, &imgHlg).valid);
-				double prevBand = -1.0;
+				double firstBand = -1.0, lastBand = -1.0, prevBand = -1.0;
 				for (int b = 0; b < 64; ++b)
 				{
 					const int x0 = b * 30 + 6;
 					const double m = MeasureMeanLuma10(imgHlg, { x0, 200, x0 + 18, 880 }, true);
+					if (firstBand < 0.0) firstBand = m;
+					lastBand = m;
 					if (prevBand >= 0.0)
 						Assert::IsTrue(m >= prevBand - 2.0, L"Phase 8c-HLG: non-monotonic inversion in HLG ramp");
 					prevBand = m;
 				}
+				Assert::IsTrue((lastBand - firstBand) >= 400.0,
+					WideOf("Phase 8c-HLG: ramp collapsed (span=" + std::to_string(lastBand - firstBand) + " < 400 codes)").c_str());
 
 				// DV L11 Reference Mode lock: honour_l11=on in living_lit matches cinema within <= 1 code; off shifts >= 4 codes!
 				DvTunnelSpec l11Spec;
@@ -1519,12 +1679,14 @@ namespace VideoProcessorTest
 				AssertLegHealthy(optR12.name, legR12, 1u);
 				CapturedImage10 imgR12;
 				Assert::IsTrue(VerifyCaptureJson(legR12.captureJsons[0], 1920, 1080, &imgR12).valid);
-				double prevStep = -1.0;
+				double firstStep = -1.0, lastStep = -1.0, prevStep = -1.0;
 				for (int step = 0; step < 128; ++step)
 				{
 					const int x0 = 64 + (step % 16) * 8 + 2;
 					const int y0 = 64 + (step / 16) * 8 + 2;
 					const double cur = MeasureMeanLuma10(imgR12, { x0, y0, x0 + 4, y0 + 4 }, false);
+					if (firstStep < 0.0) firstStep = cur;
+					lastStep = cur;
 					if (prevStep >= 0.0)
 					{
 						const double d = cur - prevStep;
@@ -1533,6 +1695,8 @@ namespace VideoProcessorTest
 					}
 					prevStep = cur;
 				}
+				Assert::IsTrue((lastStep - firstStep) >= 100.0,
+					WideOf("Phase 8d-R12L: ramp collapsed (total rise=" + std::to_string(lastStep - firstStep) + " < 100 codes)").c_str());
 			}
 
 			// 8e (DELTA-BLOCKER-2, DELTA-BLOCKER-3 & SEAL2-BLOCKER-1): Dynamic Drive temporal gain-vs-backlight cut-flash guard
@@ -1786,8 +1950,17 @@ namespace VideoProcessorTest
 				Assert::AreEqual(0, leg40.postWarmupShaderCompiles,
 					L"Phase 9.3: SplitLowBand GLSL recompile thrash detected on 40 steady-state P010 frames");
 				if (leg40.shaderCacheLoadedObjects > 0)
+				{
 					Assert::AreEqual(leg40.shaderCacheLoadedObjects, leg40.shaderCacheSavedObjects,
 						L"Phase 9.3: shader cache grew during steady-state P010 VpDebander");
+				}
+				else
+				{
+					// M7: Visible log when shader cache starts cold (never silently skip cache-growth check).
+					Logger::WriteMessage(("Phase 9.3 NOTE: cold shader cache on first run (loaded=" +
+						std::to_string(leg40.shaderCacheLoadedObjects) + ", saved=" +
+						std::to_string(leg40.shaderCacheSavedObjects) + "; zero post-warmup compiles verified)\n").c_str());
+				}
 				Assert::IsTrue(VerifyCaptureJson(leg40.captureJsons[0], 1920, 1080, &imgStairOn).valid);
 			}
 			const RectInt bandRoi{ 120, 120, 1800, 640 };
@@ -1993,7 +2166,11 @@ namespace VideoProcessorTest
 					WideOf("Phase 10a: VP-V status leaked on Original pathway: " + postOrig.vpModuleStatus).c_str());
 				Assert::IsTrue(postOrig.fallbacksStatus.find("Dynamic Drive: configuration rejected") == std::string::npos,
 					WideOf("Phase 10a: Dynamic Drive fallback leaked on Original: " + postOrig.fallbacksStatus).c_str());
-				if (!postOrig.latencySamples.empty() && vpvMedianExitMs > 25.0)
+				// M7: Hard-assert latency telemetry is populated (never silently skip latency drop proof!).
+				Assert::IsTrue(!postOrig.latencySamples.empty() && vpvMedianExitMs > 25.0,
+					WideOf("Phase 10a (M7): missing latency telemetry or VP-V 80 ms queue budget inactive "
+						"(samples=" + std::to_string(postOrig.latencySamples.size()) +
+						", vpvMedianExitMs=" + std::to_string(vpvMedianExitMs) + ")").c_str());
 				{
 					std::vector<double> origLat;
 					for (const LatencySample& ls : postOrig.latencySamples) origLat.push_back(ls.exitLatencyMs);
@@ -2121,6 +2298,8 @@ namespace VideoProcessorTest
 			// of the SAME source frame via subVsyncCapturePairAtFrames and verifies the independent refresh-derived
 			// displacement law |(m1 - m0) - alphaStep * d_k| <= 0.35 px vs an in-test unwarped negative control!
 			{
+				// M5: Generator invariant check (verifies synthetic sinusoidal stimulus places peak LOO innovation
+				// inside Pod 1 HIGH-2's (0.75, 1.84) px window; the live in-test negative control is legNeg below).
 				const double looPeak = SinusoidalPanLooInnovationPx(16);
 				Assert::IsTrue(looPeak > 0.75 && looPeak < 1.84,
 					WideOf("Phase 10d DELTA-BLOCKER-4: sinusoidal LOO innovation=" + std::to_string(looPeak) +
@@ -2341,6 +2520,8 @@ namespace VideoProcessorTest
 				WideOf("Phase 11: cinema clip decode failed: " + decErr).c_str());
 
 			const std::vector<BYTE> bandedGrain = BuildStaircaseDebandProbeP010(1920, 1080, 24);
+			const std::vector<BYTE> texturedGrain = BuildGrainAndEdgeFrameP010(1920, 1080, 0x1109ULL, 3.5, 2.5, 420, 76);
+			const std::vector<BYTE> limitedCrush = BuildLimitedRangeCrushProbeP010(1920, 1080);
 			const std::vector<BYTE> chromaEdge = BuildChromaEdgeProbeP010(1920, 1080, ChromaSitingKind::Left, false);
 			const std::vector<BYTE> pqFrame = BuildPqGreyscalePatchFrameP010(1920, 1080, { 10, 50, 100, 203, 400, 700, 1000 });
 			const std::vector<BYTE> anaBox = BuildAnamorphicBoxP010(1920, 1080, 120, 120, 140, 140);
@@ -2348,8 +2529,16 @@ namespace VideoProcessorTest
 			const std::vector<BYTE> ledHighlightFrame = BuildAsymmetricHighlightGrainP010(1920, 1080, 0x1120ULL, 0, 0, 1920, 1080);
 			DvTunnelSpec dvSpec;
 			dvSpec.encoding = VideoFrameEncoding::R210;
-			dvSpec.includeL5 = true; dvSpec.includeL8 = true;
+			dvSpec.pqGreyscalePatches = true;
+			dvSpec.includeL5 = true;
+			dvSpec.includeL8 = true;
 			const std::vector<BYTE> dvR210 = BuildDvTunnelFrame(dvSpec);
+			DvTunnelSpec dvBandSpec;
+			dvBandSpec.encoding = VideoFrameEncoding::R210;
+			dvBandSpec.bandedIptStaircase = true;
+			dvBandSpec.includeL5 = true;
+			dvBandSpec.l5TopBottom = 140;
+			const std::vector<BYTE> dvBandedR210 = BuildDvTunnelFrame(dvBandSpec);
 
 			// BLOCKER-2: Real synthetic non-identity .cube 3D LUT for OutputCalibrationLut (Row 21).
 			const std::string p11CubePath = env.shotsFolder->Path() + "\\p11-soak-cal.cube";
@@ -2358,8 +2547,10 @@ namespace VideoProcessorTest
 				fc << BuildSyntheticNonIdentityCubeLutText(17);
 			}
 
-			// DELTA-HIGH-1: Verify InputSignal (Row 2) VP vs Bill original HDR inference state machine
-			// on the EXACT SAME ambiguous signal (BT.2020 + EOTF::UNKNOWN + 10-bit + no HDR InfoFrame)!
+			// H2 / DELTA-HIGH-1: Verify InputSignal (Row 2) GUI-side HdrInferenceTracker state machine
+			// (per input.signal/README.md, HdrInferenceTracker runs on the GUI thread, not inside IVideoRenderer;
+			// the live renderer DLL's hdr_inference parsing/fingerprinting AND live source_range/resync_event
+			// execution are verified directly in the InputSignal probe row below!).
 			{
 				HdrInferenceSignal sig;
 				sig.enabled = true;
@@ -2407,6 +2598,18 @@ namespace VideoProcessorTest
 				Assert::IsTrue(HdrInferenceChoice::FromConfig(cOrig).effective == HdrInferenceChoice::Mode::Original);
 			}
 
+			auto meanCh10 = [](const CapturedImage10& im, const RectInt& r, int ch) -> double {
+				double sum = 0.0;
+				int n = 0;
+				for (int y = r.y0; y < r.y1; ++y)
+					for (int x = r.x0; x < r.x1; ++x)
+					{
+						sum += static_cast<double>(im.At(x, y, ch));
+						++n;
+					}
+				return n > 0 ? sum / static_cast<double>(n) : 0.0;
+			};
+
 			const auto& probes = DefaultModuleProbes();
 			int wiredVerified = 0;
 			int placeholderVerified = 0;
@@ -2421,27 +2624,70 @@ namespace VideoProcessorTest
 
 				const bool isDv = (probe.signal == ProbeSignalKind::DvTunnelR210);
 				const bool isPq = (probe.signal == ProbeSignalKind::HdrPq);
+				const bool isPan = (probe.signal == ProbeSignalKind::PanMotion);
 				const bool isInputSignal = (probe.slotId == PipelineSlots::Id::InputSignal);
+				const bool isQueueTiming = (probe.slotId == PipelineSlots::Id::InputQueueTiming);
+				const bool isSourceAnalysis = (probe.slotId == PipelineSlots::Id::InputSourceAnalysis);
+				const bool isDmPre = (probe.slotId == PipelineSlots::Id::ColourDmPre);
+				const bool isAppearance = (probe.slotId == PipelineSlots::Id::ColourAppearance);
 				const bool isRoute4k = (probe.slotId == PipelineSlots::Id::ScalingRoute4k);
 				const bool isCalLut = (probe.slotId == PipelineSlots::Id::OutputCalibrationLut);
 				const bool isLedMeasure = (probe.slotId == PipelineSlots::Id::DriveLedMeasure);
 				const bool isLedComp = (probe.slotId == PipelineSlots::Id::DriveLedCompensation);
 
-				// BLOCKER-2: Pin ALL deterministic-revert legs to single-frame static inputs so VSync timing
-				// cannot introduce +-1 frame index drift between OFF, ON, and REVERT!
-				const std::vector<std::vector<BYTE>>* poolPtr = &cinemaPool;
+				// H1 & BLOCKER-2: Every non-pan probe runs on a single static deterministic frame so VSync timing
+				// cannot create +-1 frame index drift; PanMotion probes run deterministic generated sinusoidal pan!
 				std::vector<std::vector<BYTE>> singlePool;
-				if (isLedMeasure) { singlePool = { ledHighlightFrame }; poolPtr = &singlePool; }
-				else if (probe.signal == ProbeSignalKind::BandedGrain) { singlePool = { bandedGrain }; poolPtr = &singlePool; }
-				else if (probe.signal == ProbeSignalKind::SharpChromaEdge) { singlePool = { chromaEdge }; poolPtr = &singlePool; }
-				else if (probe.signal == ProbeSignalKind::HdrPq) { singlePool = { pqFrame }; poolPtr = &singlePool; }
-				else if (probe.signal == ProbeSignalKind::DvTunnelR210) { singlePool = { dvR210 }; poolPtr = &singlePool; }
-				else if (probe.signal == ProbeSignalKind::AnamorphicBox) { singlePool = { anaBox }; poolPtr = &singlePool; }
-				else if (probe.signal == ProbeSignalKind::ExtendedRangeTile) { singlePool = { extTile }; poolPtr = &singlePool; }
-				else if (probe.signal == ProbeSignalKind::DuplicateFrames || probe.deterministicRevert)
+				if (isLedMeasure) singlePool = { ledHighlightFrame };
+				else if (isDmPre) singlePool = { dvBandedR210 };
+				else if (probe.signal == ProbeSignalKind::BandedGrain) singlePool = { bandedGrain };
+				else if (probe.signal == ProbeSignalKind::TexturedGrain) singlePool = { texturedGrain };
+				else if (probe.signal == ProbeSignalKind::LimitedRangeCrush) singlePool = { limitedCrush };
+				else if (probe.signal == ProbeSignalKind::SharpChromaEdge) singlePool = { chromaEdge };
+				else if (probe.signal == ProbeSignalKind::HdrPq) singlePool = { pqFrame };
+				else if (probe.signal == ProbeSignalKind::DvTunnelR210) singlePool = { dvR210 };
+				else if (probe.signal == ProbeSignalKind::AnamorphicBox) singlePool = { anaBox };
+				else if (probe.signal == ProbeSignalKind::ExtendedRangeTile) singlePool = { extTile };
+				else if (!isPan) singlePool = { cinemaPool[0] };
+
+				// H2: For InputSignal, prove the live renderer DLL itself parses, dumps, and fingerprints
+				// [vpv] hdr_inference on the exact Phase 11 ON/OFF probe configurations AND with hdr_inference isolated!
+				if (isInputSignal)
 				{
-					singlePool = { cinemaPool[0] };
-					poolPtr = &singlePool;
+					const std::string sigOnCfg = env.shotsFolder->Path() + "\\p11-input-signal-on.cfg";
+					const std::string sigOffCfg = env.shotsFolder->Path() + "\\p11-input-signal-off.cfg";
+					const std::string sigVpIsoCfg = env.shotsFolder->Path() + "\\p11-input-signal-vp-iso.cfg";
+					SoakProfileSections vpIsolatedSec = probe.sectionsOff;
+					vpIsolatedSec.vpv = "hdr_inference: vp\nresync_event: off\n";
+					{
+						std::ofstream fOn(sigOnCfg, std::ios::trunc);
+						fOn << probe.sectionsOn.Build("gpu", false);
+						std::ofstream fOff(sigOffCfg, std::ios::trunc);
+						fOff << probe.sectionsOff.Build("gpu", false);
+						std::ofstream fIso(sigVpIsoCfg, std::ios::trunc);
+						fIso << vpIsolatedSec.Build("gpu", false);
+					}
+					std::string dumpOn, fpOn, dumpOff, fpOff, dumpVpIso, fpVpIso;
+					DescribeRendererSettingsViaDll("", sigOnCfg, dumpOn, fpOn);
+					DescribeRendererSettingsViaDll("", sigOffCfg, dumpOff, fpOff);
+					DescribeRendererSettingsViaDll("", sigVpIsoCfg, dumpVpIso, fpVpIso);
+					auto extractSettingLine = [](const std::string& dump, const char* key) -> std::string {
+						const std::string needle = std::string("\n") + key + "=";
+						const size_t at = dump.find(needle);
+						if (at == std::string::npos) return "(missing)";
+						const size_t start = at + needle.size();
+						const size_t end = dump.find_first_of("\r\n", start);
+						return dump.substr(start, end == std::string::npos ? std::string::npos : end - start);
+					};
+					Assert::AreEqual(std::string("vp"), extractSettingLine(dumpOn, "hdr_inference"),
+						L"Phase 11 InputSignal (H2): renderer DLL did not dump hdr_inference=vp on ON config");
+					Assert::AreEqual(std::string("original"), extractSettingLine(dumpOff, "hdr_inference"),
+						L"Phase 11 InputSignal (H2): renderer DLL did not dump hdr_inference=original on OFF config");
+					Assert::AreEqual(std::string("vp"), extractSettingLine(dumpVpIso, "hdr_inference"),
+						L"Phase 11 InputSignal (H2): renderer DLL did not dump hdr_inference=vp on isolated config");
+					// MEDIUM-1: Compare fingerprint with ONLY hdr_inference changed (identical source_range & resync_event)!
+					Assert::AreNotEqual(fpVpIso, fpOff,
+						L"Phase 11 InputSignal (H2): isolated hdr_inference=vp vs original produced identical settings fingerprint");
 				}
 
 				// BLOCKER-2: ScalingRoute4k MUST run at 3840x2160 window target so Route4k::Plan activates (1920 -> 3840)!
@@ -2469,29 +2715,62 @@ namespace VideoProcessorTest
 					opt.name = std::string("Phase11-") + probe.slotName + "-" + phaseTag;
 					opt.useSections = true;
 					opt.sections = sec;
+					opt.includeDefaultSkeleton = !(isInputSignal || isSourceAnalysis);
 					opt.capturePath = (isDv && probe.slotId != PipelineSlots::Id::InputCapture) ? "standard" : "gpu";
 					if (probe.slotId == PipelineSlots::Id::InputCapture)
 						opt.capturePath = isOnLeg ? "gpu" : "standard";
 					opt.width = 1920; opt.height = 1080;
 					opt.windowWidth = winW; opt.windowHeight = winH;
 					opt.encoding = isDv ? VideoFrameEncoding::R210 : VideoFrameEncoding::P010;
-					// DELTA-HIGH-1: Feed 100% BIT-IDENTICAL signal across OFF, ON, and REVERT (never spoof EOTF on ON)!
-					if (isInputSignal)
+					opt.eotf = isPq ? EOTF::PQ : EOTF::SDR;
+					opt.colorspace = isPq ? ColorSpace::BT_2020 : ColorSpace::REC_709;
+					opt.dolbyVisionTunnel = isDv;
+
+					if (isPan)
 					{
-						opt.eotf = EOTF::UNKNOWN;
-						opt.colorspace = ColorSpace::BT_2020;
+						opt.rateNum = 24; opt.rateDen = 1;
+						opt.framePeriodMs = 42;
+						opt.totalFrames = 22; opt.warmupFrames = 6;
+						opt.subVsyncCapturePairAtFrames = { 16 };
+						opt.onFrame = [](int f, SoakRendererHandle&, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+							const std::vector<BYTE> frame = Build4kSinusoidalPanP010(1920, 1080, f, 160.0, 18.0, 24.0, 16.0);
+							std::memcpy(slotBuf.data(), frame.data(), (std::min)(frame.size(), slotBuf.size()));
+							return FrameAction{};
+						};
+					}
+					else if (isQueueTiming)
+					{
+						opt.rateNum = 24000; opt.rateDen = 1001;
+						opt.framePeriodMs = 42;
+						opt.totalFrames = 24; opt.warmupFrames = 6;
+						opt.latencySampleStride = 2;
+						opt.queueCapacity = 10;
+						opt.queueStartupPolicy = isOnLeg ? 4u : 1u;
+						opt.queueSteadyPolicy = isOnLeg ? 4u : 1u;
+						opt.queueDelayBudgetMs = isOnLeg ? 80 : 0;
+						opt.captureAtFrames = { 18 };
+					}
+					else if (isAppearance)
+					{
+						opt.totalFrames = 16; opt.warmupFrames = 4;
+						opt.captureAtFrames = { 12 };
+						opt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+							std::memcpy(slotBuf.data(), pqFrame.data(), (std::min)(pqFrame.size(), slotBuf.size()));
+							VpvCalls::SetAmbientLux(h.extension, 85.0, true, static_cast<double>(f) * 0.04);
+							return FrameAction{};
+						};
 					}
 					else
 					{
-						opt.eotf = isPq ? EOTF::PQ : EOTF::SDR;
-						opt.colorspace = isPq ? ColorSpace::BT_2020 : ColorSpace::REC_709;
+						const bool longerWarmup = probe.needsLoopbackProjector || isDmPre;
+						opt.totalFrames = longerWarmup ? 24 : 14;
+						opt.warmupFrames = longerWarmup ? 8 : 4;
+						opt.captureAtFrames = { longerWarmup ? 20 : 11 };
 					}
-					opt.dolbyVisionTunnel = isDv;
-					opt.totalFrames = probe.needsLoopbackProjector ? 20 : 14;
-					opt.warmupFrames = probe.needsLoopbackProjector ? 6 : 4;
-					opt.captureAtFrames = { probe.needsLoopbackProjector ? 16 : 11 };
-					const SoakLegResult leg = RunSoakLeg(opt, *poolPtr, env.nvMon, env.cfgPath);
-					AssertLegHealthy(opt.name, leg, 1u);
+
+					const size_t expectedCaps = isPan ? 2u : 1u;
+					const SoakLegResult leg = RunSoakLeg(opt, isPan ? std::vector<std::vector<BYTE>>{} : singlePool, env.nvMon, env.cfgPath);
+					AssertLegHealthy(opt.name, leg, expectedCaps);
 					return leg;
 				};
 
@@ -2521,10 +2800,10 @@ namespace VideoProcessorTest
 				}
 				else
 				{
-					// BLOCKER-2 & DELTA-HIGH-1/2: Concrete per-probe directional active-effect verification!
+					// H1 & H2: Explicit directional per-module verification for EVERY SINGLE ONE of the 24 slots
+					// (ZERO vacuous generic statusChanged fall-through!).
 					if (probe.slotId == PipelineSlots::Id::InputCapture)
 					{
-						// DELTA-HIGH-2: GPU DV unpack MUST log active GPU unpack & match CPU unpack bit-for-bit!
 						Assert::IsTrue(LogContains(legOn.log, "Dolby Vision RGB tunnel: picture unpacked on the GPU"),
 							L"Phase 11 InputCapture: dv_tunnel_gpu_unpack=on did not log GPU unpack");
 						Assert::IsFalse(LogContains(legOff.log, "Dolby Vision RGB tunnel: picture unpacked on the GPU"),
@@ -2534,23 +2813,96 @@ namespace VideoProcessorTest
 					}
 					else if (isInputSignal)
 					{
-						// DELTA-HIGH-1: Identical EOTF::UNKNOWN + BT.2020 signal ran healthy under both hdr_inference=vp
-						// and hdr_inference=original; HdrInferenceTracker state machine divergence proved above.
-						Assert::AreEqual(shaOff, shaRev,
-							L"Phase 11 InputSignal: identical ambiguous BT.2020 signal failed deterministic revert");
+						// H2: Verify live renderer-executed input.signal controls:
+						// (1) resync_event=on emits structured resync status vs absent on resync_event=off;
+						// (2) source_range=full vs limited shifts black (Y=64) up > 40 codes & white (Y=940) down > 40 codes!
+						const auto vpOn = VpStatusText::ReadRendererModule<char>(legOn.vpModuleStatus);
+						const auto vpOff = VpStatusText::ReadRendererModule<char>(legOff.vpModuleStatus);
+						Assert::IsTrue(vpOn.resync.Shown() && !vpOff.resync.Shown(),
+							WideOf("Phase 11 InputSignal (H2): resync status mismatch (on='" + vpOn.resync.text +
+								"', off='" + vpOff.resync.text + "')").c_str());
+						const int colW = 1920 / 16;
+						const double c64Off = MeasureMeanLuma10(imgOff, { 16, 200, colW - 16, 880 }, false);
+						const double c64On = MeasureMeanLuma10(imgOn, { 16, 200, colW - 16, 880 }, false);
+						const double c940Off = MeasureMeanLuma10(imgOff, { 15 * colW + 16, 200, 16 * colW - 16, 880 }, false);
+						const double c940On = MeasureMeanLuma10(imgOn, { 15 * colW + 16, 200, 16 * colW - 16, 880 }, false);
+						Assert::IsTrue(c64On > c64Off + 40.0 && c940On < c940Off - 40.0,
+							WideOf("Phase 11 InputSignal (H2): source_range full vs limited did not shift black/white endpoints "
+								"(c64 " + std::to_string(c64Off) + "->" + std::to_string(c64On) +
+								", c940 " + std::to_string(c940Off) + "->" + std::to_string(c940On) + ")").c_str());
 					}
-					else if (probe.slotId == PipelineSlots::Id::OutputPresentation)
+					else if (isQueueTiming)
 					{
-						// DELTA-HIGH-2: VP-owned DXGI presenter + render_ahead=on MUST log swapchain creation & render_ahead=1
-						// and preserve static duplicate frame pixel bit-exactness!
-						Assert::IsTrue(LogContains(legOn.log, "VP-owned DXGI swapchain: created"),
-							L"Phase 11 OutputPresentation: VP-owned direct DXGI swapchain was not created");
-						Assert::IsTrue(LogContains(legOn.log, "Render-ahead swapchain: render_ahead=1"),
-							L"Phase 11 OutputPresentation: render_ahead=on did not log render-ahead swapchain");
-						Assert::IsFalse(LogContains(legOff.log, "Render-ahead swapchain: render_ahead=1"),
-							L"Phase 11 OutputPresentation negative control: render_ahead=off logged render_ahead=1");
-						Assert::AreEqual(shaOff, shaOn,
-							L"Phase 11 OutputPresentation: render_ahead=on altered static duplicate frame pixels");
+						Assert::IsTrue(!legOn.latencySamples.empty() && !legOff.latencySamples.empty(),
+							L"Phase 11 InputQueueTiming (H1): missing latency/queue telemetry");
+						std::vector<double> latOn, latOff, qOn, qOff;
+						for (const LatencySample& s : legOn.latencySamples) { latOn.push_back(s.exitLatencyMs); qOn.push_back(static_cast<double>(s.queueDepth)); }
+						for (const LatencySample& s : legOff.latencySamples) { latOff.push_back(s.exitLatencyMs); qOff.push_back(static_cast<double>(s.queueDepth)); }
+						const double medLatOn = ComputeTimingStats(latOn).p50;
+						const double medLatOff = ComputeTimingStats(latOff).p50;
+						const double medQOn = ComputeTimingStats(qOn).p50;
+						const double medQOff = ComputeTimingStats(qOff).p50;
+						Assert::IsTrue(medQOn > medQOff && medLatOn > medLatOff + 20.0,
+							WideOf("Phase 11 InputQueueTiming (H1): target_latency_ms=80 did not raise queue depth/latency "
+								"(q " + std::to_string(medQOff) + "->" + std::to_string(medQOn) +
+								", lat " + std::to_string(medLatOff) + "->" + std::to_string(medLatOn) + " ms)").c_str());
+					}
+					else if (isSourceAnalysis)
+					{
+						Assert::IsTrue(legOn.sourceStatus.find("source_resolution auto") != std::string::npos,
+							WideOf("Phase 11 InputSourceAnalysis (H1): ON missing 'source_resolution auto': " + legOn.sourceStatus).c_str());
+						Assert::IsTrue(legOff.sourceStatus.find("source_resolution native") != std::string::npos &&
+							legRev.sourceStatus.find("source_resolution native") != std::string::npos,
+							WideOf("Phase 11 InputSourceAnalysis (H1): OFF/REVERT missing 'source_resolution native': " + legOff.sourceStatus).c_str());
+					}
+					else if (probe.slotId == PipelineSlots::Id::MotionEstimation ||
+						probe.slotId == PipelineSlots::Id::MotionConsumers)
+					{
+						auto measurePairShiftPx = [&](const SoakLegResult& leg, const char* tag) -> double {
+							CapturedImage10 p0, p1;
+							const CaptureVerification c0 = VerifyCaptureJson(leg.captureJsons[0], winW, winH, &p0);
+							const CaptureVerification c1 = VerifyCaptureJson(leg.captureJsons[1], winW, winH, &p1);
+							Assert::IsTrue(c0.valid && c1.valid, WideOf(std::string("Phase 11 ") + tag + ": invalid pan subframe capture").c_str());
+							Assert::AreEqual(c0.sourceFrameCounter, c1.sourceFrameCounter,
+								WideOf(std::string("Phase 11 ") + tag + ": subframe pair did not share source_frame_counter").c_str());
+							const int k = static_cast<int>(c0.sourceFrameCounter - leg.firstMainLoopSeq);
+							const double xK = SinusoidalPanEdgeX(static_cast<double>(k), 160.0, 18.0, 24.0, 16.0);
+							const double xN = SinusoidalPanEdgeX(static_cast<double>(k + 1), 160.0, 18.0, 24.0, 16.0);
+							const RectInt strip{
+								(std::max)(0, static_cast<int>(std::floor((std::min)(xK, xN))) - 24),
+								450,
+								(std::min)(1920, static_cast<int>(std::ceil((std::max)(xK, xN))) + 24),
+								630
+							};
+							const LumaCentroidResult e0 = MeasureLumaEdgeCentroidPx(p0, strip, false, false);
+							const LumaCentroidResult e1 = MeasureLumaEdgeCentroidPx(p1, strip, false, false);
+							Assert::IsTrue(e0.valid && e1.valid, WideOf(std::string("Phase 11 ") + tag + ": centroid measurement failed").c_str());
+							return std::fabs(e1.centroidPx - e0.centroidPx);
+						};
+						if (probe.slotId == PipelineSlots::Id::MotionEstimation)
+						{
+							Assert::IsTrue(legOn.dejudderStatus.find(", motion: ") != std::string::npos,
+								WideOf("Phase 11 MotionEstimation (H1): ON dejudderStatus missing ', motion: ': " + legOn.dejudderStatus).c_str());
+							Assert::IsTrue(legOff.dejudderStatus.find(", motion: ") == std::string::npos &&
+								legRev.dejudderStatus.find(", motion: ") == std::string::npos,
+								WideOf("Phase 11 MotionEstimation (H1): OFF/REVERT unexpectedly reported ', motion: '").c_str());
+						}
+						const double shiftOn = measurePairShiftPx(legOn, probe.slotName);
+						const double shiftOff = measurePairShiftPx(legOff, probe.slotName);
+						const double shiftRev = measurePairShiftPx(legRev, probe.slotName);
+						Assert::IsTrue(shiftOn > 1.0 && shiftOff <= 0.25 && shiftRev <= 0.25,
+							WideOf(std::string("Phase 11 ") + probe.slotName + " (H1): subframe pan shift violated law "
+								"(on=" + std::to_string(shiftOn) + ", off=" + std::to_string(shiftOff) +
+								", rev=" + std::to_string(shiftRev) + " px)").c_str());
+					}
+					else if (probe.slotId == PipelineSlots::Id::ScalingRebase)
+					{
+						Assert::IsTrue(legOn.sourceStatus.find("source_resolution 720") != std::string::npos,
+							WideOf("Phase 11 ScalingRebase (H1): ON missing 'source_resolution 720': " + legOn.sourceStatus).c_str());
+						Assert::AreNotEqual(shaOff, shaOn, L"Phase 11 ScalingRebase (H1): 720p rebase did not alter pixels");
+						const DiffMetrics d = MeasureMaxAbsAndMeanDiff(imgOn, imgOff, { 120, 120, 1800, 960 });
+						Assert::IsTrue(d.maxAbsCode >= 2.0,
+							WideOf("Phase 11 ScalingRebase (H1): pixel delta too small (" + std::to_string(d.maxAbsCode) + ")").c_str());
 					}
 					else if (probe.slotId == PipelineSlots::Id::RepairDeband)
 					{
@@ -2560,6 +2912,43 @@ namespace VideoProcessorTest
 						Assert::IsTrue(redY >= 0.45,
 							WideOf("Phase 11 RepairDeband: directional step reduction=" + std::to_string(redY) + " < 0.45").c_str());
 					}
+					else if (isDmPre)
+					{
+						// H1: Verify exact DmPreDeband::Decide log lines and active debanding on 8-bit-quantized IPT staircase!
+						Assert::IsTrue(LogContains(legOff.log, "DV deband: off (setting off)"),
+							L"Phase 11 ColourDmPre (H1): OFF leg did not log 'DV deband: off (setting off)'");
+						const bool dmPreActive = LogContains(legOn.log, "DV deband: active (");
+						Assert::IsTrue(dmPreActive,
+							WideOf("Phase 11 ColourDmPre (H1): ON leg did not engage active DV deband on 8-bit IPT staircase\n" + LogTail(legOn.log)).c_str());
+						Assert::AreNotEqual(shaOff, shaOn,
+							L"Phase 11 ColourDmPre (H1): active DV deband produced identical pixels to OFF");
+					}
+					else if (probe.slotId == PipelineSlots::Id::RepairTextureRestore)
+					{
+						Assert::AreNotEqual(shaOff, shaOn,
+							L"Phase 11 RepairTextureRestore (H1): texture_restore=statistical produced identical pixels to OFF");
+						const GrainMetrics gOff = MeasureHighPassGrainStd(imgOff, { 200, 160, 1720, 920 }, false);
+						const GrainMetrics gOn = MeasureHighPassGrainStd(imgOn, { 200, 160, 1720, 920 }, false);
+						Assert::IsTrue(gOff.sigmaY > 0.5 && gOn.sigmaY >= 0.85 * gOff.sigmaY,
+							L"Phase 11 RepairTextureRestore (H1): texture/grain collapsed under texture_restore");
+					}
+					else if (isRoute4k)
+					{
+						Assert::AreNotEqual(shaOff, shaOn,
+							L"Phase 11 ScalingRoute4k (H1): upscale_route=always_4k produced identical pixels to OFF");
+						const int rx = static_cast<int>(winW * 0.90);
+						const CentroidResult cOn = MeasureEdgeCentroidOffsetPx(imgOn, { rx - 32, 160, rx + 32, 640 }, false, false);
+						Assert::IsTrue(cOn.valid && cOn.cbOffsetPx <= 0.15 && cOn.crOffsetPx <= 0.15,
+							L"Phase 11 ScalingRoute4k (H1): chroma alignment drifted > 0.15 px");
+					}
+					else if (probe.slotId == PipelineSlots::Id::ScalingChromaUpscale)
+					{
+						Assert::AreNotEqual(shaOff, shaOn,
+							L"Phase 11 ScalingChromaUpscale (H1): chroma_upscale_vp=cfl produced identical pixels to OFF");
+						const DiffMetrics d = MeasureMaxAbsAndMeanDiff(imgOn, imgOff, { 880, 160, 1040, 640 });
+						Assert::IsTrue(d.maxAbsCode >= 1.0,
+							L"Phase 11 ScalingChromaUpscale (H1): CfL chroma edge showed zero pixel change");
+					}
 					else if (probe.slotId == PipelineSlots::Id::ScalingGeometry)
 					{
 						Assert::AreEqual(0, MeasureMaxRgbCode10(imgOn, { 0, 0, 48, 1080 }),
@@ -2567,6 +2956,81 @@ namespace VideoProcessorTest
 						const BoxFwhmResult fwhm = MeasureBoxFwhmAspect(imgOn, { 640, 240, 1280, 840 }, false);
 						Assert::IsTrue(fwhm.valid && std::fabs((fwhm.heightOverWidth / 1.3333333) - 1.0) <= 0.02,
 							L"Phase 11 ScalingGeometry: anamorphic 1.3333x aspect error > 2%");
+					}
+					else if (probe.slotId == PipelineSlots::Id::ScalingOutput)
+					{
+						Assert::AreNotEqual(shaOff, shaOn,
+							L"Phase 11 ScalingOutput (H1): adaptive_downscale=on produced identical pixels to OFF");
+						const DiffMetrics d = MeasureMaxAbsAndMeanDiff(imgOn, imgOff, { 100, 100, 1180, 620 });
+						Assert::IsTrue(d.maxAbsCode >= 1.0,
+							L"Phase 11 ScalingOutput (H1): adaptive downscale had zero pixel difference");
+					}
+					else if (probe.slotId == PipelineSlots::Id::ColourDmCurve)
+					{
+						Assert::AreNotEqual(shaOff, shaOn,
+							L"Phase 11 ColourDmCurve (H1): dv_tone_mapping dolby_style vs libplacebo produced identical pixels");
+						const DiffMetrics d = MeasureMaxAbsAndMeanDiff(imgOn, imgOff, { 120, 180, 1800, 900 });
+						Assert::IsTrue(d.meanAbsDelta >= 1.0,
+							WideOf("Phase 11 ColourDmCurve (H1): mean curve delta too small (" + std::to_string(d.meanAbsDelta) + ")").c_str());
+						const int colW = 1920 / 7;
+						double prevCol = -1.0;
+						for (int c = 0; c < 7; ++c)
+						{
+							const double m = MeasureMeanLuma10(imgOn, { c * colW + 24, 220, (c + 1) * colW - 24, 860 }, true);
+							if (prevCol >= 0.0)
+								Assert::IsTrue(m >= prevCol - 2.0, L"Phase 11 ColourDmCurve (H1): non-monotonic DV tone curve");
+							prevCol = m;
+						}
+					}
+					else if (probe.slotId == PipelineSlots::Id::ColourExtendedRange)
+					{
+						Assert::IsTrue(UpperOf(cvOn.actualDxgiEncoding).find("STUDIO_") != std::string::npos &&
+							UpperOf(cvOff.actualDxgiEncoding).find("STUDIO_") != std::string::npos,
+							WideOf("Phase 11 ColourExtendedRange: output_range=limited did not resolve to STUDIO_* encoding (on=" +
+								cvOn.actualDxgiEncoding + ", off=" + cvOff.actualDxgiEncoding + ")").c_str());
+						const TileGridSamples sOn = SampleTileGrid256x256(imgOn, 64, 64, false);
+						const TileGridSamples sOff = SampleTileGrid256x256(imgOff, 64, 64, false);
+						Assert::IsTrue(sOn.meanY[1010] > sOn.meanY[940] + 5.0 &&
+							std::fabs(sOff.meanY[1010] - sOff.meanY[940]) <= 2.0,
+							L"Phase 11 ColourExtendedRange: WTW excursion not preserved on ON vs clipped on OFF");
+					}
+					else if (probe.slotId == PipelineSlots::Id::ColourSdrToneShape)
+					{
+						Assert::AreNotEqual(shaOff, shaOn,
+							L"Phase 11 ColourSdrToneShape (H1): sdr_tone_shape=knee produced identical pixels to OFF");
+						const TileGridSamples sOn = SampleTileGrid256x256(imgOn, 64, 64, false);
+						const TileGridSamples sOff = SampleTileGrid256x256(imgOff, 64, 64, false);
+						const C0ContinuityResult c0 = CheckC0TileGridSecantContinuity(sOn.meanY, 64, 1021);
+						Assert::IsTrue(c0.passed,
+							WideOf("Phase 11 ColourSdrToneShape (H1): C0 cliff at c=" + std::to_string(c0.worstCode)).c_str());
+						Assert::IsTrue(std::fabs(sOn.meanY[900] - sOff.meanY[900]) >= 2.0 && sOn.meanY[64] >= 0.0,
+							L"Phase 11 ColourSdrToneShape (H1): highlight shoulder above 0.85 did not shape smoothly");
+					}
+					else if (probe.slotId == PipelineSlots::Id::ColourDmTrims)
+					{
+						Assert::AreNotEqual(shaOff, shaOn,
+							L"Phase 11 ColourDmTrims (H1): dv_trims=on produced identical pixels to OFF");
+						const RectInt midPatch{ 840, 200, 1080, 880 };
+						const double midOff = MeasureMeanLuma10(imgOff, midPatch, true);
+						const double midOn = MeasureMeanLuma10(imgOn, midPatch, true);
+						Assert::IsTrue(std::fabs(midOn - midOff) >= 2.0,
+							WideOf("Phase 11 ColourDmTrims (H1): L2/L8 trims shifted midtone by only " +
+								std::to_string(std::fabs(midOn - midOff)) + " codes").c_str());
+					}
+					else if (isAppearance)
+					{
+						const auto vpOn = VpStatusText::ReadRendererModule<char>(legOn.vpModuleStatus);
+						const auto vpOff = VpStatusText::ReadRendererModule<char>(legOff.vpModuleStatus);
+						Assert::IsTrue(vpOn.appearance.Shown() && vpOn.appearance.text.rfind("appearance on:", 0) == 0,
+							WideOf("Phase 11 ColourAppearance (H1): ON appearance status not active: '" + vpOn.appearance.text + "'").c_str());
+						Assert::IsTrue(vpOff.appearance.Shown() && vpOff.appearance.text == "appearance: off",
+							WideOf("Phase 11 ColourAppearance (H1): OFF appearance status not off: '" + vpOff.appearance.text + "'").c_str());
+						Assert::AreNotEqual(shaOff, shaOn, L"Phase 11 ColourAppearance (H1): appearance=on produced identical pixels to OFF");
+						const RectInt midPatch{ 840, 200, 1080, 880 };
+						const double midOff = MeasureMeanLuma10(imgOff, midPatch, true);
+						const double midOn = MeasureMeanLuma10(imgOn, midPatch, true);
+						Assert::IsTrue(std::fabs(midOn - midOff) >= 3.0 && midOn > 10.0,
+							WideOf("Phase 11 ColourAppearance (H1): CAM16 shift=" + std::to_string(std::fabs(midOn - midOff)) + " codes").c_str());
 					}
 					else if (isLedMeasure)
 					{
@@ -2590,30 +3054,47 @@ namespace VideoProcessorTest
 						Assert::AreNotEqual(shaOff, shaOn,
 							L"Phase 11 DriveLedCompensation: active LED compensation did not alter tile pixels");
 					}
-					else if (probe.slotId == PipelineSlots::Id::ColourExtendedRange)
+					else if (isCalLut)
 					{
-						const TileGridSamples sOn = SampleTileGrid256x256(imgOn, 64, 64, false);
-						const TileGridSamples sOff = SampleTileGrid256x256(imgOff, 64, 64, false);
-						Assert::IsTrue(sOn.meanY[1010] > sOn.meanY[940] + 5.0 &&
-							std::fabs(sOff.meanY[1010] - sOff.meanY[940]) <= 2.0,
-							L"Phase 11 ColourExtendedRange: WTW excursion not preserved on ON vs clipped on OFF");
+						// BLOCKER-2: Fresh legOn started in libplacebo stage does not emit "calibration_lut_stage libplacebo"
+						// (CalibrationLutHost logs that line only on a live vp->libplacebo transition, tested in Phase 8a);
+						// verify VP stage logged on auto/OFF, NOT on libplacebo/ON, pixel relocation delta, and .cube chroma shift!
+						Assert::IsTrue(LogContains(legOff.log, "calibration_lut_stage vp"),
+							L"Phase 11 OutputCalibrationLut (H1/H3): auto stage did not log VP calibration LUT stage");
+						Assert::IsFalse(LogContains(legOn.log, "calibration_lut_stage vp"),
+							L"Phase 11 OutputCalibrationLut (H1/H3): libplacebo stage unexpectedly entered VP calibration LUT stage");
+						Assert::AreNotEqual(shaOff, shaOn,
+							L"Phase 11 OutputCalibrationLut (H1/H3): stage relocation produced identical pixels");
+						const RectInt midPatch{ 840, 200, 1080, 880 };
+						const double vpRB = meanCh10(imgOff, midPatch, 0) - meanCh10(imgOff, midPatch, 2);
+						const double lpRB = meanCh10(imgOn, midPatch, 0) - meanCh10(imgOn, midPatch, 2);
+						Assert::IsTrue(vpRB > 10.0 && lpRB > 10.0,
+							WideOf("Phase 11 OutputCalibrationLut (H1/H3): non-identity .cube chromatic shift missing (vp=" +
+								std::to_string(vpRB) + ", lp=" + std::to_string(lpRB) + ")").c_str());
 					}
-					else if (isRoute4k || isCalLut)
+					else if (probe.slotId == PipelineSlots::Id::OutputDither)
 					{
 						Assert::AreNotEqual(shaOff, shaOn,
-							WideOf(std::string("Phase 11 ") + probe.slotName + ": active effect must alter rendered pixels (" +
-								probe.activeProofNote + ")").c_str());
+							L"Phase 11 OutputDither (H1): temporal_dither=sigma_delta + dither_need=auto produced identical pixels to OFF");
+						const DiffMetrics d = MeasureMaxAbsAndMeanDiff(imgOn, imgOff, { 120, 120, 1800, 960 });
+						Assert::IsTrue(d.maxAbsCode >= 1.0,
+							L"Phase 11 OutputDither (H1): zero pixel difference between sigma_delta and OFF");
+					}
+					else if (probe.slotId == PipelineSlots::Id::OutputPresentation)
+					{
+						Assert::IsTrue(LogContains(legOn.log, "VP-owned DXGI swapchain: created"),
+							L"Phase 11 OutputPresentation: VP-owned direct DXGI swapchain was not created");
+						Assert::IsTrue(LogContains(legOn.log, "Render-ahead swapchain: render_ahead=1"),
+							L"Phase 11 OutputPresentation: render_ahead=on did not log render-ahead swapchain");
+						Assert::IsFalse(LogContains(legOff.log, "Render-ahead swapchain: render_ahead=1"),
+							L"Phase 11 OutputPresentation negative control: render_ahead=off logged render_ahead=1");
+						Assert::AreEqual(shaOff, shaOn,
+							L"Phase 11 OutputPresentation: render_ahead=on altered static duplicate frame pixels");
 					}
 					else
 					{
-						const bool statusChanged =
-							(legOn.dejudderStatus != legOff.dejudderStatus) ||
-							(legOn.sourceStatus != legOff.sourceStatus) ||
-							(legOn.ledStatus != legOff.ledStatus) ||
-							(legOn.vpModuleStatus != legOff.vpModuleStatus);
-						Assert::IsTrue(shaOn != shaOff || statusChanged,
-							WideOf(std::string("Phase 11 silent bypass detected on ") + probe.slotName +
-								" (" + probe.activeProofNote + ")").c_str());
+						Assert::Fail(WideOf(std::string("Phase 11 (H1): unhandled module slot without directional verifier: ") +
+							probe.slotName).c_str());
 					}
 
 					if (probe.deterministicRevert)
@@ -2696,7 +3177,7 @@ namespace VideoProcessorTest
 				return;
 
 			const RealClip::Clip* longClip = FindManifestClipOrSkip(env.manifest, kTestName,
-				{ "drift_10min_23976p_lowbitrate", "tos_24p_3min" }, 340);
+				{ "drift_10min_23976p_lowbitrate", "tos_24p_3min" }, 560);
 			if (!longClip)
 				return;
 			RealClip::Clip meridian4k;
@@ -2705,7 +3186,7 @@ namespace VideoProcessorTest
 				return;
 
 			std::string decErr;
-			// Leg A1: 300f steady-state 1080p60 kitchen-sink with pre-allocated streaming decode scratch (SHOULD-3).
+			// Leg A1: 240f (~4s) GPU clock warmup + 300f steady-state 1080p60 kitchen-sink (H4 + SHOULD-3).
 			{
 				RealClip::Decoder dec;
 				const std::string vf = "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,format=p010le";
@@ -2715,6 +3196,8 @@ namespace VideoProcessorTest
 				GetP010FrameLayout(1920, 1080, layout);
 				std::vector<uint8_t> scratch(layout.frameBytes, 0);
 
+				GpuTelemetrySnapshot gpuWarmup{}, gpuEnd{};
+				const PowerStatusSnapshot pwrSnap = QueryPowerStatus();
 				SoakLegOptions optA1;
 				optA1.name = "Phase12a-LegA1-Steady300f";
 				optA1.useSections = true;
@@ -2724,11 +3207,14 @@ namespace VideoProcessorTest
 				optA1.encoding = VideoFrameEncoding::P010;
 				optA1.rateNum = 60000; optA1.rateDen = 1001;
 				optA1.framePeriodMs = 17;
-				optA1.warmupFrames = 20;
-				optA1.totalFrames = 320;
+				optA1.warmupFrames = 240; // H4: ~4 s steady GPU clock ramp before measuring timings
+				optA1.totalFrames = 540;
 				optA1.memorySampleStride = 20;
 				optA1.latencySampleStride = 20;
-				optA1.captureAtFrames = { 80, 160, 240, 310 }; // <= 16 checkpoints (SHOULD-3)
+				optA1.captureAtFrames = { 300, 380, 460, 530 }; // <= 16 checkpoints (SHOULD-3)
+				optA1.onWarmupComplete = [&]() { gpuWarmup = env.nvml.Query(); };
+				// HIGH-2: Sample gpuEnd while GPU is still actively rendering (before capture drain/Stop/Destroy idle drop).
+				optA1.afterLastFrame = [&](SoakRendererHandle&, VideoStateComPtr&) { gpuEnd = env.nvml.Query(); };
 				optA1.onFrame = [&](int, SoakRendererHandle&, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 					if (dec.NextRaw(scratch, layout.frameBytes))
 						std::memcpy(slotBuf.data(), scratch.data(), layout.frameBytes);
@@ -2765,16 +3251,14 @@ namespace VideoProcessorTest
 				Assert::IsTrue(handleDelta <= 32,
 					WideOf("Phase 12a A1: Win32 handle delta=" + std::to_string(handleDelta) + " > 32").c_str());
 
-				// MEDIUM-3: RTX 3050 Ti GPU & CPU percentile budgets + ExitLatencyMs accuracy + capture geometry!
+				// H4 & MEDIUM-3: Thermal/AC-gated GPU percentile budgets + CPU budgets + ExitLatencyMs accuracy!
 				const TimingStats gpuTs = ComputeTimingStats(legA1.gpuMs);
 				const TimingStats cpuTs = ComputeTimingStats(legA1.cpuRenderMs);
-				Assert::IsTrue(gpuTs.count >= 20u && gpuTs.p50 <= 8.0 && gpuTs.p95 <= 13.5 && gpuTs.p99 <= 16.0,
-					WideOf("Phase 12a A1 GPU budget exceeded (p50=" + std::to_string(gpuTs.p50) +
-						", p95=" + std::to_string(gpuTs.p95) + ", p99=" + std::to_string(gpuTs.p99) + " ms)").c_str());
+				VerifyGpuTimingBudgetWithThermalGate("Phase 12a A1", gpuTs, 20u, 8.0, 13.5, 16.0, pwrSnap, gpuWarmup, gpuEnd);
 				Assert::IsTrue(cpuTs.count >= 20u && cpuTs.p50 <= 2.5 && cpuTs.p95 <= 6.0 && cpuTs.p99 <= 10.0,
 					WideOf("Phase 12a A1 CPU budget exceeded (p50=" + std::to_string(cpuTs.p50) +
 						", p95=" + std::to_string(cpuTs.p95) + ", p99=" + std::to_string(cpuTs.p99) + " ms)").c_str());
-				if (legA1.latencySamples.size() >= 3u)
+				Assert::IsTrue(legA1.latencySamples.size() >= 3u, L"Phase 12a A1: missing latency samples");
 				{
 					std::vector<double> latMs, qDepth;
 					for (const LatencySample& ls : legA1.latencySamples)
@@ -2793,14 +3277,15 @@ namespace VideoProcessorTest
 					Assert::IsTrue(VerifyCaptureJson(cap, 1920, 1080).valid, L"Phase 12a A1: invalid capture");
 			}
 
-			// Leg A2: 240f sustained 2.5x overload backlog shedding on 4K PQ Meridian + 75f normal-cadence recovery (MEDIUM-3).
+			// Leg A2 (M3 & M4): 40f pre-overload @ 17 ms -> 240f sustained 2.5x overload @ 7 ms (true cadence switch +
+			// clock re-anchor) -> 80f recovery @ 17 ms, verifying overload-specific evidence + VRAM & latency recovery!
 			{
 				std::vector<std::vector<BYTE>> pool4k;
 				Assert::IsTrue(DecodeClipFramesEx(env.manifest, meridian4k, 3840, 2160, VideoFrameEncoding::P010, 8, false, pool4k, decErr),
 					WideOf("Phase 12a Leg A2 4K decode failed: " + decErr).c_str());
 
 				SoakLegOptions optA2;
-				optA2.name = "Phase12a-LegA2-Overload300f";
+				optA2.name = "Phase12a-LegA2-Overload360f";
 				optA2.useSections = true;
 				optA2.sections = MakeProbeSec("deband_vp: on\ndetail_pulse_stabilise: on\nadaptive_downscale: on\n",
 					"", "", "", "", "", "", "analysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 250\n");
@@ -2810,36 +3295,62 @@ namespace VideoProcessorTest
 				optA2.eotf = EOTF::PQ;
 				optA2.colorspace = ColorSpace::BT_2020;
 				optA2.rateNum = 60000; optA2.rateDen = 1001;
-				optA2.framePeriodMs = 7; // 2.5x overload cadence during f < 240
+				optA2.framePeriodMs = 17; // Pre-overload baseline cadence for f < 40
 				optA2.warmupFrames = 15;
-				optA2.totalFrames = 315;
-				optA2.memorySampleStride = 30;
-				optA2.captureAtFrames = { 150, 305 };
+				optA2.totalFrames = 360;
+				optA2.memorySampleStride = 10;
+				optA2.latencySampleStride = 10;
+				optA2.captureAtFrames = { 30, 180, 350 };
 				optA2.onFrame = [&](int f, SoakRendererHandle&, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 					const std::vector<BYTE>& src = pool4k[static_cast<size_t>(f) % pool4k.size()];
 					std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
 					FrameAction act;
-					// Recovery phase (f >= 240): relax back to normal 17 ms cadence to confirm backlog & VRAM recover cleanly!
-					if (f >= 240)
-						act.stallAfterMs = 10;
+					if (f == 40)
+					{
+						act.newFramePeriodMs = 7;
+						act.reanchorClock = true;
+					}
+					else if (f == 280)
+					{
+						act.newFramePeriodMs = 17;
+						act.reanchorClock = true;
+					}
 					return act;
 				};
 				const SoakLegResult legA2 = RunSoakLeg(optA2, {}, env.nvMon, env.cfgPath);
-				AssertLegHealthy(optA2.name, legA2, 2u, false);
+				AssertLegHealthy(optA2.name, legA2, 3u, false);
 				Assert::AreEqual(0, legA2.postWarmupShaderCompiles, L"Phase 12a A2: shader compiles during overload");
-				// DELTA-MEDIUM-1: Require genuine overload/shed evidence (dropped frames, active fallback, or alpha overflow —
-				// NEVER pass merely because a single frame took > 7 ms!).
-				const bool overloadEngaged = (legA2.droppedFrames > 0) ||
-					(!legA2.fallbacksStatus.empty() && legA2.fallbacksStatus.find("none") == std::string::npos) ||
-					LogContains(legA2.log, "Alpha queue hard overflow");
-				Assert::IsTrue(overloadEngaged,
-					L"Phase 12a A2 DELTA-MEDIUM-1: 4K60 2.5x overload leg did not genuinely shed/drop or engage overload fallback");
-				if (legA2.memorySamples.size() >= 2u)
+				std::string overloadSignal;
+				Assert::IsTrue(CheckOverloadEngaged(legA2, overloadSignal),
+					WideOf("Phase 12a A2 (M4): 4K60 2.5x overload leg did not emit overload-specific shed/drop signal (" +
+						overloadSignal + ")").c_str());
+				Logger::WriteMessage(("Phase 12a A2 overload confirmed via: " + overloadSignal + "\n").c_str());
+
+				// M3: Compare pre-overload baseline (f in [15,40) -> frameIndex < 25) vs post-recovery tail (f >= 315 -> frameIndex >= 300).
+				std::vector<double> preVram, postVram, preLat, postLat;
+				for (const MemorySample& ms : legA2.memorySamples)
 				{
-					const double netVram = legA2.memorySamples.back().vramMiB - legA2.memorySamples.front().vramMiB;
-					Assert::IsTrue(netVram <= 8.0,
-						WideOf("Phase 12a A2: post-recovery VRAM net delta=" + std::to_string(netVram) + " > 8.0 MiB").c_str());
+					if (ms.frameIndex < 25) preVram.push_back(ms.vramMiB);
+					else if (ms.frameIndex >= 300) postVram.push_back(ms.vramMiB);
 				}
+				for (const LatencySample& ls : legA2.latencySamples)
+				{
+					if (ls.frameIndex < 25) preLat.push_back(ls.exitLatencyMs);
+					else if (ls.frameIndex >= 300) postLat.push_back(ls.exitLatencyMs);
+				}
+				Assert::IsTrue(!preVram.empty() && !postVram.empty() && !preLat.empty() && !postLat.empty(),
+					L"Phase 12a A2 (M3): missing pre-overload or post-recovery memory/latency telemetry");
+				const double preVramMed = ComputeTimingStats(preVram).p50;
+				const double postVramMed = ComputeTimingStats(postVram).p50;
+				Assert::IsTrue((postVramMed - preVramMed) <= 8.0,
+					WideOf("Phase 12a A2 (M3): post-recovery VRAM exceeded pre-overload baseline by " +
+						std::to_string(postVramMed - preVramMed) + " MiB > 8.0 MiB").c_str());
+				const double tFrameMs = 1000.0 * 1001.0 / 60000.0;
+				const double preLatMed = ComputeTimingStats(preLat).p50;
+				const double postLatMed = ComputeTimingStats(postLat).p50;
+				Assert::IsTrue(postLatMed <= preLatMed + 1.5 * tFrameMs + 8.0,
+					WideOf("Phase 12a A2 (M3): post-recovery latency did not recover to pre-overload baseline (" +
+						std::to_string(postLatMed) + " ms vs pre " + std::to_string(preLatMed) + " ms)").c_str());
 				for (const std::string& cap : legA2.captureJsons)
 					Assert::IsTrue(VerifyCaptureJson(cap, 1920, 1080).valid, L"Phase 12a A2: invalid capture");
 			}
@@ -2891,14 +3402,25 @@ namespace VideoProcessorTest
 				};
 				const SoakLegResult legA3 = RunSoakLeg(optA3, {}, env.nvMon, env.cfgPath);
 				AssertLegHealthy(optA3.name, legA3, 4u);
-				Assert::IsTrue(transitionsFired >= 25, L"Phase 12a A3 negative control: fewer than 25 chaos transitions fired");
+				// M5: Stimulus sanity check + renderer output-change verification across chaos checkpoints!
+				Assert::IsTrue(transitionsFired >= 25, L"Phase 12a A3 stimulus sanity check: fewer than 25 chaos transitions fired");
+				std::vector<std::string> a3Shas;
+				for (const std::string& cap : legA3.captureJsons)
+				{
+					const CaptureVerification cv = VerifyCaptureJson(cap, 1920, 1080);
+					Assert::IsTrue(cv.valid, L"Phase 12a A3: invalid chaos capture");
+					if (std::find(a3Shas.begin(), a3Shas.end(), cv.sha256) == a3Shas.end())
+						a3Shas.push_back(cv.sha256);
+				}
+				Assert::IsTrue(a3Shas.size() >= 2u,
+					L"Phase 12a A3 (M5): chaos checkpoints produced identical frame hashes (renderer stuck/frozen?)");
 				Assert::AreEqual(0, legA3.postWarmupShaderCompiles, L"Phase 12a A3: warm chaos triggered shader recompiles");
 			}
 		}
 
 		// =========================================================================
 		// PHASE 12b — Tier B Extended Pre-Deploy Endurance & Chaos Soak (Category=Bench)
-		// Opt-in via VP_TEST_BENCH=1 + VP_SOAK_ENDURANCE=1, 10,000+ frames, OLS <= 0.005 MiB/100f.
+		// Opt-in via VP_TEST_BENCH=1 + VP_SOAK_ENDURANCE=1 + explicit VP_SOAK_MINUTES=<int> (H5).
 		// =========================================================================
 		BEGIN_TEST_METHOD_ATTRIBUTE(Phase12b_ExtendedPreDeployEnduranceAndChaosSoak)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
@@ -2906,10 +3428,14 @@ namespace VideoProcessorTest
 		TEST_METHOD(Phase12b_ExtendedPreDeployEnduranceAndChaosSoak)
 		{
 			const char* const kTestName = "Phase12b_ExtendedPreDeployEnduranceAndChaosSoak";
-			const bool optedIn = HardwarePrerequisites::BenchOptedIn() && (SoakEnv("VP_SOAK_ENDURANCE") == "1");
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, kTestName, optedIn,
-				"set VP_TEST_BENCH=1 and VP_SOAK_ENDURANCE=1"))
+			if (!CheckSoakOptInOrSkip(kTestName, "VP_SOAK_ENDURANCE", "requires explicit VP_SOAK_MINUTES=<int>"))
 				return;
+
+			// H5: Require an explicit duration bound when opted in (zero silent 30-minute default!).
+			const std::string minStr = SoakEnv("VP_SOAK_MINUTES");
+			Assert::IsFalse(minStr.empty(),
+				L"Phase 12b (H5): VP_SOAK_MINUTES=<int> is required when VP_SOAK_ENDURANCE=1 (no implicit default duration)");
+			const int targetMinutes = (std::max)(1, std::atoi(minStr.c_str()));
 
 			FootageSessionEnv env;
 			if (!env.Initialize(kTestName, "vp-soak-p12b"))
@@ -2917,14 +3443,12 @@ namespace VideoProcessorTest
 
 			const std::string seedStr = SoakEnv("VP_SOAK_SEED");
 			const uint64_t seed = seedStr.empty() ? 0x20261126ULL : std::strtoull(seedStr.c_str(), nullptr, 0);
-			const std::string minStr = SoakEnv("VP_SOAK_MINUTES");
-			const int targetMinutes = minStr.empty() ? 30 : (std::max)(1, std::atoi(minStr.c_str()));
 			const auto p12bDeadline = std::chrono::steady_clock::now() + std::chrono::minutes(targetMinutes);
 			Logger::WriteMessage(("Phase 12b Endurance Start: seed=" + std::to_string(seed) +
 				", targetMinutes=" + std::to_string(targetMinutes) + "\n").c_str());
 
 			const RealClip::Clip* longClip = FindManifestClipOrSkip(env.manifest, kTestName,
-				{ "drift_10min_23976p_lowbitrate", "tos_24p_3min" }, 1000);
+				{ "drift_10min_23976p_lowbitrate", "tos_24p_3min" }, 4260);
 			if (!longClip)
 				return;
 			RealClip::Clip meridian4k;
@@ -2933,7 +3457,7 @@ namespace VideoProcessorTest
 				return;
 
 			std::string decErr;
-			// Leg B1: 4,000f continuous steady-state endurance with OLS <= 0.005 MiB/100f & |OLS(ExitLatencyMs)| <= 0.05 ms/100f.
+			// Leg B1: 240f GPU warmup + 4,000f continuous steady-state endurance (H4 + OLS <= 0.005 MiB/100f).
 			{
 				RealClip::Decoder dec;
 				const std::string vf = "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,format=p010le";
@@ -2942,6 +3466,8 @@ namespace VideoProcessorTest
 				GetP010FrameLayout(1920, 1080, layout);
 				std::vector<uint8_t> scratch(layout.frameBytes, 0);
 
+				GpuTelemetrySnapshot gpuWarmup{}, gpuEnd{};
+				const PowerStatusSnapshot pwrSnap = QueryPowerStatus();
 				SoakLegOptions optB1;
 				optB1.name = "Phase12b-LegB1-Steady4000f";
 				optB1.useSections = true;
@@ -2951,11 +3477,14 @@ namespace VideoProcessorTest
 				optB1.encoding = VideoFrameEncoding::P010;
 				optB1.rateNum = 60000; optB1.rateDen = 1001;
 				optB1.framePeriodMs = 17;
-				optB1.warmupFrames = 40;
-				optB1.totalFrames = 4040;
+				optB1.warmupFrames = 240; // H4: ~4 s steady GPU clock ramp before measuring timings
+				optB1.totalFrames = 4240;
 				optB1.memorySampleStride = 20;
 				optB1.latencySampleStride = 20;
-				optB1.captureAtFrames = { 500, 1500, 2500, 3500, 4000 }; // <= 16 checkpoints (SHOULD-3)
+				optB1.captureAtFrames = { 700, 1700, 2700, 3700, 4200 }; // <= 16 checkpoints (SHOULD-3)
+				optB1.onWarmupComplete = [&]() { gpuWarmup = env.nvml.Query(); };
+				// HIGH-2: Sample gpuEnd while GPU is still actively rendering (before capture drain/Stop/Destroy idle drop).
+				optB1.afterLastFrame = [&](SoakRendererHandle&, VideoStateComPtr&) { gpuEnd = env.nvml.Query(); };
 				optB1.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 					if (dec.NextRaw(scratch, layout.frameBytes))
 						std::memcpy(slotBuf.data(), scratch.data(), layout.frameBytes);
@@ -2985,12 +3514,10 @@ namespace VideoProcessorTest
 				Assert::IsTrue(privOls <= 0.01 && (mPriv.back() - mPriv.front()) <= 32.0,
 					WideOf("Phase 12b B1: Private Bytes OLS=" + std::to_string(privOls) + " MiB/100f > 0.01").c_str());
 
-				// MEDIUM-3: RTX 3050 Ti GPU & CPU percentile budgets + ExitLatencyMs accuracy + capture geometry!
+				// H4 & MEDIUM-3: Thermal/AC-gated GPU percentile budgets + CPU budgets + ExitLatencyMs accuracy!
 				const TimingStats gpuTs = ComputeTimingStats(legB1.gpuMs);
 				const TimingStats cpuTs = ComputeTimingStats(legB1.cpuRenderMs);
-				Assert::IsTrue(gpuTs.count >= 100u && gpuTs.p50 <= 8.0 && gpuTs.p95 <= 13.5 && gpuTs.p99 <= 16.0,
-					WideOf("Phase 12b B1 GPU budget exceeded (p50=" + std::to_string(gpuTs.p50) +
-						", p95=" + std::to_string(gpuTs.p95) + ", p99=" + std::to_string(gpuTs.p99) + " ms)").c_str());
+				VerifyGpuTimingBudgetWithThermalGate("Phase 12b B1", gpuTs, 100u, 8.0, 13.5, 16.0, pwrSnap, gpuWarmup, gpuEnd);
 				Assert::IsTrue(cpuTs.count >= 100u && cpuTs.p50 <= 2.5 && cpuTs.p95 <= 6.0 && cpuTs.p99 <= 10.0,
 					WideOf("Phase 12b B1 CPU budget exceeded (p50=" + std::to_string(cpuTs.p50) +
 						", p95=" + std::to_string(cpuTs.p95) + ", p99=" + std::to_string(cpuTs.p99) + " ms)").c_str());
@@ -3002,10 +3529,10 @@ namespace VideoProcessorTest
 					lMs.push_back(ls.exitLatencyMs);
 					qDepth.push_back(static_cast<double>(ls.queueDepth));
 				}
+				Assert::IsTrue(lMs.size() >= 10u, L"Phase 12b B1: missing latency samples");
 				const double latOls = ComputeOlsSlopePer100Frames(lX, lMs);
 				Assert::IsTrue(std::fabs(latOls) <= 0.05,
 					WideOf("Phase 12b B1: ExitLatencyMs OLS=" + std::to_string(latOls) + " ms/100f > 0.05").c_str());
-				if (!lMs.empty())
 				{
 					const double tFrameMs = 1000.0 * 1001.0 / 60000.0;
 					const double medLat = ComputeTimingStats(lMs).p50;
@@ -3018,12 +3545,13 @@ namespace VideoProcessorTest
 					Assert::IsTrue(VerifyCaptureJson(cap, 1920, 1080).valid, L"Phase 12b B1: invalid capture");
 			}
 
-			// Leg B2: 2,000f sustained 2.5x overload shedding + 500f normal-cadence recovery (MEDIUM-3).
+			// Leg B2 (M3 & M4): 100f pre-overload @ 17 ms -> 2,000f sustained 2.5x overload @ 7 ms (true cadence switch +
+			// clock re-anchor) -> 500f normal-cadence recovery @ 17 ms!
 			{
 				std::vector<std::vector<BYTE>> pool4k;
 				Assert::IsTrue(DecodeClipFramesEx(env.manifest, meridian4k, 3840, 2160, VideoFrameEncoding::P010, 8, false, pool4k, decErr));
 				SoakLegOptions optB2;
-				optB2.name = "Phase12b-LegB2-Overload2500f";
+				optB2.name = "Phase12b-LegB2-Overload2600f";
 				optB2.useSections = true;
 				optB2.sections = MakeProbeSec("deband_vp: on\ndetail_pulse_stabilise: on\nadaptive_downscale: on\n",
 					"", "", "", "", "", "", "analysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 200\n");
@@ -3033,41 +3561,68 @@ namespace VideoProcessorTest
 				optB2.eotf = EOTF::PQ;
 				optB2.colorspace = ColorSpace::BT_2020;
 				optB2.rateNum = 60000; optB2.rateDen = 1001;
-				optB2.framePeriodMs = 7;
+				optB2.framePeriodMs = 17; // Pre-overload baseline cadence for f < 100
 				optB2.warmupFrames = 30;
-				optB2.totalFrames = 2530;
-				optB2.memorySampleStride = 50;
-				optB2.captureAtFrames = { 500, 1500, 2480 };
+				optB2.totalFrames = 2600;
+				optB2.memorySampleStride = 20;
+				optB2.latencySampleStride = 20;
+				optB2.captureAtFrames = { 80, 1200, 2550 };
 				optB2.onFrame = [&](int f, SoakRendererHandle&, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
 					const std::vector<BYTE>& src = pool4k[static_cast<size_t>(f) % pool4k.size()];
 					std::memcpy(slotBuf.data(), src.data(), (std::min)(src.size(), slotBuf.size()));
 					FrameAction act;
-					// 500-frame recovery tail (f >= 2030) back to normal 17 ms cadence.
-					if (f >= 2030)
-						act.stallAfterMs = 10;
+					if (f == 100)
+					{
+						act.newFramePeriodMs = 7;
+						act.reanchorClock = true;
+					}
+					else if (f == 2100)
+					{
+						act.newFramePeriodMs = 17;
+						act.reanchorClock = true;
+					}
 					return act;
 				};
 				const SoakLegResult legB2 = RunSoakLeg(optB2, {}, env.nvMon, env.cfgPath);
 				AssertLegHealthy(optB2.name, legB2, 3u, false);
 				Assert::AreEqual(0, legB2.postWarmupShaderCompiles);
-				// DELTA-MEDIUM-1: Require genuine overload/shed evidence (dropped frames, active fallback, or alpha overflow).
-				const bool overloadEngaged = (legB2.droppedFrames > 0) ||
-					(!legB2.fallbacksStatus.empty() && legB2.fallbacksStatus.find("none") == std::string::npos) ||
-					LogContains(legB2.log, "Alpha queue hard overflow");
-				Assert::IsTrue(overloadEngaged,
-					L"Phase 12b B2 DELTA-MEDIUM-1: 4K60 2.5x overload leg did not genuinely shed/drop or engage overload fallback");
-				if (legB2.memorySamples.size() >= 2u)
+				std::string overloadSignal;
+				Assert::IsTrue(CheckOverloadEngaged(legB2, overloadSignal),
+					WideOf("Phase 12b B2 (M4): 4K60 2.5x overload leg did not emit overload-specific shed/drop signal (" +
+						overloadSignal + ")").c_str());
+				Logger::WriteMessage(("Phase 12b B2 overload confirmed via: " + overloadSignal + "\n").c_str());
+
+				// M3: Compare pre-overload baseline (f in [30,100) -> frameIndex < 70) vs post-recovery tail (f >= 2300 -> frameIndex >= 2270).
+				std::vector<double> preVram, postVram, preLat, postLat;
+				for (const MemorySample& ms : legB2.memorySamples)
 				{
-					const double netVram = legB2.memorySamples.back().vramMiB - legB2.memorySamples.front().vramMiB;
-					Assert::IsTrue(netVram <= 8.0,
-						WideOf("Phase 12b B2: post-recovery VRAM net delta=" + std::to_string(netVram) + " > 8.0 MiB").c_str());
+					if (ms.frameIndex < 70) preVram.push_back(ms.vramMiB);
+					else if (ms.frameIndex >= 2270) postVram.push_back(ms.vramMiB);
 				}
+				for (const LatencySample& ls : legB2.latencySamples)
+				{
+					if (ls.frameIndex < 70) preLat.push_back(ls.exitLatencyMs);
+					else if (ls.frameIndex >= 2270) postLat.push_back(ls.exitLatencyMs);
+				}
+				Assert::IsTrue(!preVram.empty() && !postVram.empty() && !preLat.empty() && !postLat.empty(),
+					L"Phase 12b B2 (M3): missing pre-overload or post-recovery memory/latency telemetry");
+				const double preVramMed = ComputeTimingStats(preVram).p50;
+				const double postVramMed = ComputeTimingStats(postVram).p50;
+				Assert::IsTrue((postVramMed - preVramMed) <= 8.0,
+					WideOf("Phase 12b B2 (M3): post-recovery VRAM exceeded pre-overload baseline by " +
+						std::to_string(postVramMed - preVramMed) + " MiB > 8.0 MiB").c_str());
+				const double tFrameMs = 1000.0 * 1001.0 / 60000.0;
+				const double preLatMed = ComputeTimingStats(preLat).p50;
+				const double postLatMed = ComputeTimingStats(postLat).p50;
+				Assert::IsTrue(postLatMed <= preLatMed + 1.5 * tFrameMs + 8.0,
+					WideOf("Phase 12b B2 (M3): post-recovery latency did not recover to pre-overload baseline (" +
+						std::to_string(postLatMed) + " ms vs pre " + std::to_string(preLatMed) + " ms)").c_str());
 				for (const std::string& cap : legB2.captureJsons)
 					Assert::IsTrue(VerifyCaptureJson(cap, 1920, 1080).valid, L"Phase 12b B2: invalid capture");
 			}
 
-			// Leg B3: 4,000+ frames, 100+ seeded chaos transitions across resizes, stalls, aspects, and resets,
-			// looping until BOTH >= 1 full 4,000f pass AND VP_SOAK_MINUTES deadline reached (MEDIUM-3)!
+			// Leg B3: 4,000+ frames, 100+ seeded chaos transitions across resizes, mid-stream P010/P210/R12L encoding
+			// switches (H6), stalls, aspects, and resets, looping until >= 1 full 4,000f pass AND VP_SOAK_MINUTES reached!
 			{
 				std::vector<std::vector<BYTE>> pool1080;
 				Assert::IsTrue(DecodeClipFramesEx(env.manifest, *longClip, 1920, 1080, VideoFrameEncoding::P010, 16, true, pool1080, decErr));
@@ -3075,6 +3630,8 @@ namespace VideoProcessorTest
 				ApplyLetterboxP010(scopeFrame, 1920, 1080, 140, 140);
 				std::vector<BYTE> pillarFrame = pool1080[1 % pool1080.size()];
 				ApplyPillarboxP010(pillarFrame, 1920, 1080, 240, 240);
+				const std::vector<BYTE> p210AltFrame = BuildGrainAndEdgeFrameP210(1920, 1080, seed ^ 0x210ULL, 3.0, 2.5);
+				const std::vector<BYTE> r12lAltFrame = BuildFineRampR12L(1920, 1080, 64, 64);
 
 				std::mt19937_64 rng(seed ^ 0xB300B300ULL);
 				static const std::array<std::pair<int, int>, 4> kWinSizes = { {
@@ -3084,8 +3641,11 @@ namespace VideoProcessorTest
 				do
 				{
 					int transitions = 0;
+					int resizeSuccesses = 0;
+					int encodingSwitches = 0;
 					int curWinW = 1920;
 					int curWinH = 1080;
+					VideoFrameEncoding curEnc = VideoFrameEncoding::P010;
 					std::vector<std::pair<int, int>> capWinSizes;
 					SoakLegOptions optB3;
 					optB3.name = "Phase12b-LegB3-Chaos4000f-Pass" + std::to_string(passIdx);
@@ -3100,15 +3660,17 @@ namespace VideoProcessorTest
 					optB3.totalFrames = 4030;
 					optB3.memorySampleStride = 50;
 					optB3.captureAtFrames = { 1000, 2000, 3000, 3990 };
-					optB3.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr&, std::vector<BYTE>& slotBuf) -> FrameAction {
+					optB3.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr& st, std::vector<BYTE>& slotBuf) -> FrameAction {
 						FrameAction act;
-						const std::vector<BYTE>* src = &pool1080[static_cast<size_t>(f) % pool1080.size()];
+						const std::vector<BYTE>* src = (curEnc == VideoFrameEncoding::P210) ? &p210AltFrame
+							: (curEnc == VideoFrameEncoding::R12L ? &r12lAltFrame
+								: &pool1080[static_cast<size_t>(f) % pool1080.size()]);
 						if (f >= 30 && (f % 35 == 0))
 						{
 							++transitions;
-							const uint64_t ev = rng() % 5u;
-							if (ev == 0) src = &scopeFrame;
-							else if (ev == 1) src = &pillarFrame;
+							const uint64_t ev = rng() % 6u;
+							if (ev == 0 && curEnc == VideoFrameEncoding::P010) src = &scopeFrame;
+							else if (ev == 1 && curEnc == VideoFrameEncoding::P010) src = &pillarFrame;
 							else if (ev == 2)
 							{
 								const auto& ws = kWinSizes[static_cast<size_t>(rng() % kWinSizes.size())];
@@ -3116,26 +3678,50 @@ namespace VideoProcessorTest
 								{
 									curWinW = ws.first;
 									curWinH = ws.second;
+									++resizeSuccesses;
 								}
 							}
 							else if (ev == 3) act.stallAfterMs = 150 + static_cast<int>(rng() % 3u) * 200;
 							else if (ev == 4) act.resetBefore = true;
+							else if (ev == 5)
+							{
+								// H6: Real mid-stream encoding transitions (P010 -> P210 -> R12L -> P010).
+								curEnc = (curEnc == VideoFrameEncoding::P010) ? VideoFrameEncoding::P210
+									: (curEnc == VideoFrameEncoding::P210 ? VideoFrameEncoding::R12L : VideoFrameEncoding::P010);
+								st = MakeVideoState(1920, 1080, curEnc, 60000, 1001, EOTF::SDR, ColorSpace::REC_709);
+								Assert::IsTrue(h.renderer->OnVideoState(st),
+									WideOf(optB3.name + ": mid-stream encoding switch OnVideoState failed").c_str());
+								++encodingSwitches;
+								src = (curEnc == VideoFrameEncoding::P210) ? &p210AltFrame
+									: (curEnc == VideoFrameEncoding::R12L ? &r12lAltFrame : &pool1080[0]);
+							}
 						}
 						if (f == 1000 || f == 2000 || f == 3000 || f == 3990)
 							capWinSizes.push_back({ curWinW, curWinH });
-						std::memcpy(slotBuf.data(), src->data(), (std::min)(src->size(), slotBuf.size()));
+						if (slotBuf.size() < src->size())
+							slotBuf.resize(src->size(), 0);
+						std::memcpy(slotBuf.data(), src->data(), src->size());
 						return act;
 					};
 					const SoakLegResult legB3 = RunSoakLeg(optB3, {}, env.nvMon, env.cfgPath);
 					AssertLegHealthy(optB3.name, legB3, 4u);
-					Assert::IsTrue(transitions >= 100, L"Phase 12b B3 negative control: fewer than 100 chaos transitions fired");
+					// M5: Stimulus sanity checks + renderer state-change verification!
+					Assert::IsTrue(transitions >= 100, L"Phase 12b B3 stimulus sanity check: fewer than 100 chaos transitions fired");
+					Assert::IsTrue(resizeSuccesses >= 1 && encodingSwitches >= 1,
+						WideOf(optB3.name + " (M5/H6): expected >= 1 resize and >= 1 encoding switch").c_str());
 					Assert::AreEqual(capWinSizes.size(), legB3.captureJsons.size());
+					std::vector<std::string> b3Shas;
 					for (size_t ci = 0; ci < legB3.captureJsons.size(); ++ci)
 					{
-						Assert::IsTrue(VerifyCaptureJson(legB3.captureJsons[ci], capWinSizes[ci].first, capWinSizes[ci].second).valid,
+						const CaptureVerification cv = VerifyCaptureJson(legB3.captureJsons[ci], capWinSizes[ci].first, capWinSizes[ci].second);
+						Assert::IsTrue(cv.valid,
 							WideOf(optB3.name + ": invalid/clamped capture #" + std::to_string(ci)).c_str());
+						if (std::find(b3Shas.begin(), b3Shas.end(), cv.sha256) == b3Shas.end())
+							b3Shas.push_back(cv.sha256);
 						DeleteCaptureFiles(legB3.captureJsons[ci]);
 					}
+					Assert::IsTrue(b3Shas.size() >= 2u,
+						L"Phase 12b B3 (M5): chaos checkpoints produced identical frame hashes");
 					++passIdx;
 				} while (std::chrono::steady_clock::now() < p12bDeadline);
 			}
@@ -3143,9 +3729,21 @@ namespace VideoProcessorTest
 
 		// =========================================================================
 		// PHASE 13 — Seeded Randomized Multi-Hour Back-to-Back Chaos Soak (Category=Bench)
-		// Opt-in via VP_TEST_BENCH=1 + VP_SOAK_CHAOS=1.
-		// Supports VP_SOAK_SEED=<uint64>, VP_SOAK_HOURS=<float>, VP_SOAK_RUNS=<int>,
-		// and deterministic single-run replay via VP_SOAK_RUN_INDEX=<int>.
+		//
+		// HONEST SCOPE (H6):
+		//   Phase 13 is a stability, resource-leak, cadence/latency, crash/NaN/compile-thrash,
+		//   and format/resolution/encoding-transition chaos soak across randomized valid VP-V
+		//   feature vectors. For non-DV P010/P210 runs it also embeds a deterministic 18-patch
+		//   verification strip (monotonicity, non-collapse, coarse secant continuity, BTB/WTW order)
+		//   and runs periodic all-features-off static twin sanity checks. Dedicated fine perceptual
+		//   correctness (subpixel chroma alignment, C0 1024-code continuity, deband/grain preservation,
+		//   LED temporal cut-flash, CAM16 PQ nit accuracy) is verified in Phases 7-11.
+		//
+		// INVOCATION (H5 / M8):
+		//   Opt-in via VP_TEST_BENCH=1 + VP_SOAK_CHAOS=1 + at least one EXPLICIT bound:
+		//     VP_SOAK_HOURS=<float>  |  VP_SOAK_RUNS=<int>  |  VP_SOAK_RUN_INDEX=<uint64>
+		//   Optional: VP_SOAK_SEED=<uint64>, VP_SOAK_RUN_FROM=<uint64> (window replay for cumulative
+		//   state/leak bugs), VP_SOAK_MANIFEST_DIR=<path>, VP_SOAK_KEEP_MANIFESTS=1, VP_SOAK_ALLOW_BATTERY=1.
 		// =========================================================================
 		BEGIN_TEST_METHOD_ATTRIBUTE(Phase13_SeededRandomizedMultiHourChaosSoak)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
@@ -3153,13 +3751,8 @@ namespace VideoProcessorTest
 		TEST_METHOD(Phase13_SeededRandomizedMultiHourChaosSoak)
 		{
 			const char* const kTestName = "Phase13_SeededRandomizedMultiHourChaosSoak";
-			const bool optedIn = HardwarePrerequisites::BenchOptedIn() && (SoakEnv("VP_SOAK_CHAOS") == "1");
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, kTestName, optedIn,
-				"set VP_TEST_BENCH=1 and VP_SOAK_CHAOS=1 (optional: VP_SOAK_SEED, VP_SOAK_HOURS, VP_SOAK_RUNS, VP_SOAK_RUN_INDEX)"))
-				return;
-
-			FootageSessionEnv env;
-			if (!env.Initialize(kTestName, "vp-soak-p13"))
+			if (!CheckSoakOptInOrSkip(kTestName, "VP_SOAK_CHAOS",
+				"requires explicit VP_SOAK_HOURS, VP_SOAK_RUNS, or VP_SOAK_RUN_INDEX"))
 				return;
 
 			const std::string seedEnv = SoakEnv("VP_SOAK_SEED");
@@ -3171,409 +3764,683 @@ namespace VideoProcessorTest
 			const bool singleReplay = !replayEnv.empty();
 			const uint64_t replayRunIndex = singleReplay ? std::strtoull(replayEnv.c_str(), nullptr, 10) : 0ULL;
 
+			const std::string runFromEnv = SoakEnv("VP_SOAK_RUN_FROM");
+			const uint64_t startRunIndex = singleReplay ? replayRunIndex
+				: (runFromEnv.empty() ? 0ULL : std::strtoull(runFromEnv.c_str(), nullptr, 10));
+
 			const std::string runsEnv = SoakEnv("VP_SOAK_RUNS");
 			const int maxRuns = runsEnv.empty() ? 0 : (std::max)(1, std::atoi(runsEnv.c_str()));
 
 			const std::string hoursEnv = SoakEnv("VP_SOAK_HOURS");
-			const double targetHours = hoursEnv.empty() ? 4.0 : (std::max)(0.01, std::strtod(hoursEnv.c_str(), nullptr));
+			// H5: Zero implicit 4-hour default — require explicit bound when VP_SOAK_CHAOS=1!
+			Assert::IsTrue(singleReplay || !runsEnv.empty() || !hoursEnv.empty(),
+				L"Phase 13 (H5): explicit bound required when VP_SOAK_CHAOS=1 "
+				"(set VP_SOAK_HOURS=<float>, VP_SOAK_RUNS=<int>, or VP_SOAK_RUN_INDEX=<uint64>)");
+
+			const double targetHours = hoursEnv.empty() ? 0.0 : (std::max)(0.01, std::strtod(hoursEnv.c_str(), nullptr));
 			const auto deadline = std::chrono::steady_clock::now() +
 				std::chrono::milliseconds(static_cast<long long>(targetHours * 3600.0 * 1000.0));
 
-			const std::string manifestDir = env.shotsFolder->Path() + "\\phase13-manifests";
+			FootageSessionEnv env;
+			if (!env.Initialize(kTestName, "vp-soak-p13"))
+				return;
+
+			// B2: Failure- and crash-preserving manifest scope decoupled from TempFolderScope (env.shotsFolder).
+			// Writes & flushes session_seed.txt BEFORE Run 0; preserves %TEMP% manifest folder on Assert failure!
+			Phase13ManifestScope manifestScope(seed);
+			Logger::WriteMessage(("Phase 13 Scope: stability/leak/latency/chaos + embedded 18-patch strip & static-twin sanity "
+				"(seed=" + std::to_string(seed) + ", startRun=" + std::to_string(startRunIndex) +
+				", singleReplay=" + std::string(singleReplay ? "1 [reproduces single-run faults; use VP_SOAK_RUN_FROM=0 + VP_SOAK_RUNS=k+1 for cumulative state]" : "0") + ")\n").c_str());
+
 			const std::string origCfgPath = env.shotsFolder->Path() + "\\phase13-orig-spotcheck.cfg";
+			const std::string twinOffCfgPath = env.shotsFolder->Path() + "\\phase13-twin-off.cfg";
 			{
 				const SoakProfileSections origSec = MakeProbeSec(
 					"temporal_dither: off\n", "", "", "", "", "", "pipeline_original_pathway: on\n");
 				std::ofstream fo(origCfgPath, std::ios::trunc);
 				fo << origSec.Build("standard", false);
+
+				const SoakProfileSections twinSec = MakeProbeSec(
+					"deband_vp: off\nadaptive_downscale: off\nupscale_route: off\n"
+					"optical_flow: off\ndejudder_strength: 0\ntemporal_dither: off\n"
+					"appearance: off\nsdr_tone_shape: off\npreserve_extended_range: on\n");
+				std::ofstream ft(twinOffCfgPath, std::ios::trunc);
+				ft << twinSec.Build("gpu", false);
 			}
 
-			std::vector<double> globalFrameTicks, globalVramMiB, globalPrivMiB;
-			std::vector<double> globalLatencyTicks, globalLatencyMs;
-			uint32_t baselineHandleCount = 0;
-			uint64_t cumulativeFrames = 0;
+			// B1: Fixed canonical 1080p60 P010 reference probe leg for unconfounded active-state OLS leak &
+			// latency-drift regression (eliminates resolution/format/rate/stall confounding across random legs!).
+			const std::vector<BYTE> canonicalRefFrame = BuildGrainAndEdgeFrameP010(1920, 1080, seed ^ 0xCA001CA1ULL, 3.0, 2.5);
+			const SoakProfileSections canonicalSec = MakeProbeSec(
+				"deband_vp: on\ndetail_pulse_stabilise: on\nappearance: off\n");
+			struct CanonicalCheckpoint
+			{
+				double vramMiB = 0.0;
+				double privMiB = 0.0;
+				double medianLatMs = 0.0;
+				uint32_t maxHandles = 0;
+			};
+			auto runCanonicalCheckpoint = [&](const std::string& tag) -> CanonicalCheckpoint {
+				SoakLegOptions optCan;
+				optCan.name = "Phase13-CanonicalRef-" + tag;
+				optCan.useSections = true;
+				optCan.sections = canonicalSec;
+				optCan.width = 1920; optCan.height = 1080;
+				optCan.windowWidth = 1920; optCan.windowHeight = 1080;
+				optCan.encoding = VideoFrameEncoding::P010;
+				optCan.rateNum = 60000; optCan.rateDen = 1001;
+				optCan.framePeriodMs = 17;
+				optCan.warmupFrames = 8;
+				optCan.totalFrames = 28;
+				optCan.memorySampleStride = 4;
+				optCan.latencySampleStride = 4;
+				const SoakLegResult legCan = RunSoakLeg(optCan, { canonicalRefFrame }, env.nvMon, env.cfgPath);
+				AssertLegHealthy(optCan.name, legCan, 0u);
+				Assert::IsTrue(!legCan.memorySamples.empty() && !legCan.latencySamples.empty(),
+					WideOf(optCan.name + ": missing canonical memory/latency samples").c_str());
+				std::vector<double> vr, pr, lt;
+				uint32_t maxH = 0;
+				for (const MemorySample& ms : legCan.memorySamples)
+				{
+					vr.push_back(ms.vramMiB);
+					pr.push_back(ms.privateBytesMiB);
+					if (ms.handleCount > maxH) maxH = ms.handleCount;
+				}
+				for (const LatencySample& ls : legCan.latencySamples)
+					lt.push_back(ls.exitLatencyMs);
+				CanonicalCheckpoint ck;
+				ck.vramMiB = ComputeTimingStats(vr).p50;
+				ck.privMiB = ComputeTimingStats(pr).p50;
+				ck.medianLatMs = ComputeTimingStats(lt).p50;
+				ck.maxHandles = maxH;
+				return ck;
+			};
 
-			for (uint64_t runIdx = singleReplay ? replayRunIndex : 0ULL; ; ++runIdx)
+			// B1, M9 & HIGH-3: Anchor canonical active & post-close quiescent OLS/handle baselines AFTER an initial
+			// 10-run warmup block so one-time lazy init (NVOF/CUDA, 4K rings, WIC, Barco) never biases the OLS slope!
+			static constexpr int kBaselineWarmupRuns = 10;
+			std::vector<double> canonTicks, canonVramMiB, canonPrivMiB, canonLatMs;
+			std::vector<double> quietTicks, quietVramMiB, quietPrivMiB;
+			uint32_t baselineActiveHandles = 0;
+			uint32_t baselineQuietHandles = 0;
+			bool baselinesAnchored = false;
+			uint64_t baselineAnchorFrames = 0;
+			uint64_t cumulativeFrames = 0;
+			int runsCompleted = 0;
+
+			auto checkCanonicalAndQuiescentEnvelopes = [&](uint64_t atRunIdx, bool forceCanonical) {
+				if (!baselinesAnchored)
+					return;
+				const uint64_t postWarmupFrames = (cumulativeFrames > baselineAnchorFrames)
+					? (cumulativeFrames - baselineAnchorFrames) : 0ULL;
+				if (forceCanonical)
+				{
+					const CanonicalCheckpoint ck = runCanonicalCheckpoint("run-" + std::to_string(atRunIdx));
+					canonTicks.push_back(static_cast<double>(postWarmupFrames));
+					canonVramMiB.push_back(ck.vramMiB);
+					canonPrivMiB.push_back(ck.privMiB);
+					canonLatMs.push_back(ck.medianLatMs);
+					if (baselineActiveHandles > 0)
+					{
+						Assert::IsTrue(ck.maxHandles <= baselineActiveHandles + 64u,
+							WideOf("Phase 13 (B1/M9) canonical active handle leak at run " + std::to_string(atRunIdx) +
+								": handles=" + std::to_string(ck.maxHandles) + " vs baseline=" +
+								std::to_string(baselineActiveHandles)).c_str());
+					}
+					if (postWarmupFrames >= 3000u && canonTicks.size() >= 3u)
+					{
+						const double vramSlope = ComputeOlsSlopePer100Frames(canonTicks, canonVramMiB);
+						const double privSlope = ComputeOlsSlopePer100Frames(canonTicks, canonPrivMiB);
+						const double latSlope = ComputeOlsSlopePer100Frames(canonTicks, canonLatMs);
+						Assert::IsTrue(vramSlope <= 0.005,
+							WideOf("Phase 13 (B1) canonical active VRAM leak at run " + std::to_string(atRunIdx) +
+								": OLS=" + std::to_string(vramSlope) + " MiB/100f > 0.005").c_str());
+						Assert::IsTrue(privSlope <= 0.01,
+							WideOf("Phase 13 (B1) canonical active RAM leak at run " + std::to_string(atRunIdx) +
+								": OLS=" + std::to_string(privSlope) + " MiB/100f > 0.01").c_str());
+						Assert::IsTrue(std::fabs(latSlope) <= 0.05,
+							WideOf("Phase 13 (B1) canonical active ExitLatencyMs drift at run " + std::to_string(atRunIdx) +
+								": OLS=" + std::to_string(latSlope) + " ms/100f > 0.05").c_str());
+					}
+				}
+				if (postWarmupFrames >= 3000u && quietTicks.size() >= 10u)
+				{
+					const double qVramSlope = ComputeOlsSlopePer100Frames(quietTicks, quietVramMiB);
+					const double qPrivSlope = ComputeOlsSlopePer100Frames(quietTicks, quietPrivMiB);
+					Assert::IsTrue(qVramSlope <= 0.005,
+						WideOf("Phase 13 (B1) post-close quiescent VRAM leak at run " + std::to_string(atRunIdx) +
+							": OLS=" + std::to_string(qVramSlope) + " MiB/100f > 0.005").c_str());
+					Assert::IsTrue(qPrivSlope <= 0.01,
+						WideOf("Phase 13 (B1) post-close quiescent RAM leak at run " + std::to_string(atRunIdx) +
+							": OLS=" + std::to_string(qPrivSlope) + " MiB/100f > 0.01").c_str());
+				}
+			};
+
+			uint64_t lastRunIdx = startRunIndex;
+			for (uint64_t runIdx = startRunIndex; ; ++runIdx)
 			{
 				if (!singleReplay)
 				{
-					if (maxRuns > 0 && static_cast<int>(runIdx) >= maxRuns)
+					if (maxRuns > 0 && runsCompleted >= maxRuns)
 						break;
 					if (maxRuns == 0 && std::chrono::steady_clock::now() >= deadline)
 						break;
 				}
+				lastRunIdx = runIdx;
 
 				const ChaosRunPlan plan = GenerateChaosRunPlan(seed, runIdx);
-				// Crash-safe manifest written & flushed to disk BEFORE executing run; prints VP_SOAK_SEED=... RUN=...
-				WritePhase13RunManifest(manifestDir, plan);
+				const PowerStatusSnapshot runPwr = QueryPowerStatus();
+				const GpuTelemetrySnapshot runGpu = env.nvml.Query();
+				const std::string envSummary = runPwr.Format() + "; " + runGpu.Format();
+				// B2: Flush per-run manifest + STARTED jsonl record BEFORE run execution!
+				manifestScope.BeginRun(plan, envSummary);
+				Phase13RunResultGuard runGuard(manifestScope, runIdx);
 
-				// Build format-matched deterministic signal frames for this randomized plan
-				VideoFrameEncoding enc = VideoFrameEncoding::P010;
-				EOTF eotf = EOTF::SDR;
-				ColorSpace cs = ColorSpace::REC_709;
-				bool isDv = false;
-				std::vector<BYTE> baseFrame, altFrame;
+				double runMedianLatMs = 0.0;
+				{
+					// Build format-matched deterministic signal frames for this randomized plan.
+					VideoFrameEncoding enc = VideoFrameEncoding::P010;
+					EOTF eotf = EOTF::SDR;
+					ColorSpace cs = ColorSpace::REC_709;
+					bool isDv = false;
+					std::vector<BYTE> baseFrame, altFrame;
 
-				if (plan.format == ChaosFormat::R210DvTunnel || plan.format == ChaosFormat::BgraDvTunnel)
-				{
-					enc = (plan.format == ChaosFormat::R210DvTunnel) ? VideoFrameEncoding::R210 : VideoFrameEncoding::BGRA_8BIT;
-					isDv = true;
-					DvTunnelSpec ds;
-					ds.width = plan.width; ds.height = plan.height;
-					ds.encoding = enc;
-					ds.includeL5 = (plan.aspect == ChaosAspect::Scope239);
-					ds.l5TopBottom = (plan.aspect == ChaosAspect::Scope239) ? 140u : 0u;
-					ds.includeL8 = true;
-					ds.frameIndex = static_cast<int>(runIdx);
-					baseFrame = BuildDvTunnelFrame(ds);
-					ds.sceneRefresh = 1;
-					ds.frameIndex = static_cast<int>(runIdx + 17);
-					altFrame = BuildDvTunnelFrame(ds);
-				}
-				else if (plan.format == ChaosFormat::R12L)
-				{
-					enc = VideoFrameEncoding::R12L;
-					baseFrame = BuildFineRampR12L(plan.width, plan.height, 64, 64);
-					altFrame = BuildFineRampR12L(plan.width, plan.height, 96, 96);
-				}
-				else if (plan.format == ChaosFormat::P210)
-				{
-					enc = VideoFrameEncoding::P210;
-					baseFrame = BuildGrainAndEdgeFrameP210(plan.width, plan.height, MixSeed64(seed, runIdx), 3.0, 2.5);
-					altFrame = BuildGrainAndEdgeFrameP210(plan.width, plan.height, MixSeed64(seed, runIdx + 999), 5.0, 3.0, 620, 0);
-				}
-				else
-				{
-					enc = VideoFrameEncoding::P010;
-					if (plan.transfer == ChaosTransfer::Hdr10Pq)
+					if (plan.format == ChaosFormat::R210DvTunnel || plan.format == ChaosFormat::BgraDvTunnel)
 					{
-						eotf = EOTF::PQ; cs = ColorSpace::BT_2020;
-						baseFrame = BuildPqGreyscalePatchFrameP010(plan.width, plan.height, { 10, 50, 100, 203, 400, 700, 1000 });
-						altFrame = BuildPqGreyscalePatchFrameP010(plan.width, plan.height, { 20, 80, 180, 350, 600, 850, 1000 });
+						enc = (plan.format == ChaosFormat::R210DvTunnel) ? VideoFrameEncoding::R210 : VideoFrameEncoding::BGRA_8BIT;
+						isDv = true;
+						DvTunnelSpec ds;
+						ds.width = plan.width; ds.height = plan.height;
+						ds.encoding = enc;
+						ds.includeL5 = (plan.aspect == ChaosAspect::Scope239);
+						ds.l5TopBottom = (plan.aspect == ChaosAspect::Scope239) ? 140u : 0u;
+						ds.includeL8 = true;
+						ds.frameIndex = static_cast<int>(runIdx);
+						baseFrame = BuildDvTunnelFrame(ds);
+						ds.sceneRefresh = 1;
+						ds.frameIndex = static_cast<int>(runIdx + 17);
+						altFrame = BuildDvTunnelFrame(ds);
 					}
-					else if (plan.transfer == ChaosTransfer::Hlg2020)
+					else if (plan.format == ChaosFormat::R12L)
 					{
-						eotf = EOTF::HLG; cs = ColorSpace::BT_2020;
-						baseFrame = BuildHlgRampFrameP010(plan.width, plan.height);
-						altFrame = BuildGrainAndEdgeFrameP010(plan.width, plan.height, MixSeed64(seed, runIdx), 3.0, 2.5, 500, 0);
+						enc = VideoFrameEncoding::R12L;
+						baseFrame = BuildFineRampR12L(plan.width, plan.height, 64, 64);
+						altFrame = BuildFineRampR12L(plan.width, plan.height, 96, 96);
+					}
+					else if (plan.format == ChaosFormat::P210)
+					{
+						enc = VideoFrameEncoding::P210;
+						if (plan.transfer == ChaosTransfer::Hdr10Pq) { eotf = EOTF::PQ; cs = ColorSpace::BT_2020; }
+						else if (plan.transfer == ChaosTransfer::Hlg2020) { eotf = EOTF::HLG; cs = ColorSpace::BT_2020; }
+						baseFrame = BuildGrainAndEdgeFrameP210(plan.width, plan.height, MixSeed64(seed, runIdx), 3.0, 2.5);
+						altFrame = BuildGrainAndEdgeFrameP210(plan.width, plan.height, MixSeed64(seed, runIdx + 999), 5.0, 3.0, 620, 0);
+						if (plan.aspect == ChaosAspect::Scope239)
+							ApplyLetterboxP210(baseFrame, plan.width, plan.height, plan.height / 8, plan.height / 8);
+						// H6: Embed 18-patch verification strip in non-DV P210 baseFrame.
+						EmbedSoakVerificationStripP210(baseFrame, plan.width, plan.height);
 					}
 					else
 					{
-						baseFrame = BuildGrainAndEdgeFrameP010(plan.width, plan.height, MixSeed64(seed, runIdx), 3.0, 2.5);
-						altFrame = BuildCutPairShotAShotB(plan.width, plan.height, static_cast<int>(runIdx), true, seed);
+						enc = VideoFrameEncoding::P010;
+						if (plan.transfer == ChaosTransfer::Hdr10Pq)
+						{
+							eotf = EOTF::PQ; cs = ColorSpace::BT_2020;
+							baseFrame = BuildPqGreyscalePatchFrameP010(plan.width, plan.height, { 10, 50, 100, 203, 400, 700, 1000 });
+							altFrame = BuildPqGreyscalePatchFrameP010(plan.width, plan.height, { 20, 80, 180, 350, 600, 850, 1000 });
+						}
+						else if (plan.transfer == ChaosTransfer::Hlg2020)
+						{
+							eotf = EOTF::HLG; cs = ColorSpace::BT_2020;
+							baseFrame = BuildHlgRampFrameP010(plan.width, plan.height);
+							altFrame = BuildGrainAndEdgeFrameP010(plan.width, plan.height, MixSeed64(seed, runIdx), 3.0, 2.5, 500, 0);
+						}
+						else
+						{
+							baseFrame = BuildGrainAndEdgeFrameP010(plan.width, plan.height, MixSeed64(seed, runIdx), 3.0, 2.5);
+							altFrame = BuildCutPairShotAShotB(plan.width, plan.height, static_cast<int>(runIdx), true, seed);
+						}
+						if (plan.aspect == ChaosAspect::Scope239)
+							ApplyLetterboxP010(baseFrame, plan.width, plan.height, plan.height / 8, plan.height / 8);
+						else if (plan.aspect == ChaosAspect::Pillar43)
+							ApplyPillarboxP010(baseFrame, plan.width, plan.height, plan.width / 8, plan.width / 8);
+						// H6: Embed 18-patch verification strip in non-DV P010 baseFrame (inside active [25%, 53%] x [25%, 28%]).
+						EmbedSoakVerificationStripP010(baseFrame, plan.width, plan.height);
 					}
-					if (plan.aspect == ChaosAspect::Scope239)
-						ApplyLetterboxP010(baseFrame, plan.width, plan.height, plan.height / 8, plan.height / 8);
-					else if (plan.aspect == ChaosAspect::Pillar43)
-						ApplyPillarboxP010(baseFrame, plan.width, plan.height, plan.width / 8, plan.width / 8);
-				}
 
-				// HIGH-2: Prebuild real alternate resolution buffer for live ResolutionFormatSwitch on P010!
-				const int altSrcW = (plan.width == 1920) ? 1280 : 1920;
-				const int altSrcH = (plan.height == 1080) ? 720 : 1080;
-				std::vector<BYTE> altResFrame;
-				if (enc == VideoFrameEncoding::P010)
-					altResFrame = BuildGrainAndEdgeFrameP010(altSrcW, altSrcH, MixSeed64(seed, runIdx + 5555), 3.0, 2.5);
-
-				// HIGH-2 & DELTA-BLOCKER-1: Write schema-valid toggled live config file for LiveSettingsToggle events!
-				const std::string capPath = isDv ? "standard" : "gpu";
-				const std::string liveToggleCfgPath = env.shotsFolder->Path() + "\\phase13-live-toggle.cfg";
-				{
-					ChaosRunPlan toggledPlan = plan;
-					toggledPlan.features.debandVp = !plan.features.debandVp;
-					toggledPlan.features.appearanceLivingLit = !plan.features.appearanceLivingLit;
-					std::ofstream ft(liveToggleCfgPath, std::ios::trunc);
-					ft << toggledPlan.BuildConfigText(capPath);
-				}
-
-				bool planHasFlip = plan.features.liveOriginalToggle;
-				for (const ChaosEvent& ev : plan.events)
-				{
-					if (ev.kind == ChaosEventKind::PathwayOriginalFlip)
-						planHasFlip = true;
-				}
-
-				// DELTA-MEDIUM-2: Capture clean fresh-latch Original baseline BEFORE the latch-preserving
-				// VP-V -> Original -> VP-V round-trip so RunningPathway is never disrupted mid-transition!
-				std::string cleanOrigSha;
-				if (planHasFlip)
-				{
-					SoakLegOptions optCleanOrig;
-					optCleanOrig.name = "Phase13-Run-" + std::to_string(runIdx) + "-CleanOrigBaseline";
-					optCleanOrig.plainConfig = true;
-					optCleanOrig.configText = ReadFileText(origCfgPath);
-					optCleanOrig.width = plan.width; optCleanOrig.height = plan.height;
-					optCleanOrig.windowWidth = plan.windowWidth; optCleanOrig.windowHeight = plan.windowHeight;
-					optCleanOrig.encoding = enc; optCleanOrig.eotf = eotf; optCleanOrig.colorspace = cs; optCleanOrig.dolbyVisionTunnel = isDv;
-					optCleanOrig.applySnapshotBeforeBuild = true;
-					optCleanOrig.resetLatchAroundRun = true;
-					optCleanOrig.totalFrames = 14; optCleanOrig.warmupFrames = 4;
-					optCleanOrig.captureAtFrames = { 10 };
-					const SoakLegResult legCleanOrig = RunSoakLeg(optCleanOrig, { baseFrame }, env.nvMon, env.cfgPath);
-					AssertLegHealthy(optCleanOrig.name, legCleanOrig, 1u);
-					const CaptureVerification cvCleanOrig = VerifyCaptureJson(legCleanOrig.captureJsons[0], plan.windowWidth, plan.windowHeight);
-					Assert::IsTrue(cvCleanOrig.valid);
-					cleanOrigSha = cvCleanOrig.sha256;
-					DeleteCaptureFiles(legCleanOrig.captureJsons[0]);
-				}
-
-				// DELTA-BLOCKER-2: Provide loopback Barco transport whenever LED drive is enabled in the chaos plan!
-				std::unique_ptr<LoopbackBarcoProjector> barco;
-				if (plan.features.ledDrive)
-					barco.reset(new LoopbackBarcoProjector());
-
-				SoakLegOptions opt;
-				opt.name = "Phase13-Run-" + std::to_string(runIdx);
-				opt.plainConfig = true;
-				opt.configText = plan.BuildConfigText(capPath);
-				opt.capturePath = capPath;
-				opt.width = plan.width;
-				opt.height = plan.height;
-				opt.windowWidth = plan.windowWidth;
-				opt.windowHeight = plan.windowHeight;
-				opt.encoding = enc;
-				opt.eotf = eotf;
-				opt.colorspace = cs;
-				opt.dolbyVisionTunnel = isDv;
-				opt.rateNum = plan.rateNum;
-				opt.rateDen = plan.rateDen;
-				opt.framePeriodMs = (std::max)(14, static_cast<int>(std::llround(1000.0 * plan.rateDen / (std::max)(1, plan.rateNum))));
-				opt.warmupFrames = 12;
-				opt.totalFrames = plan.totalFrames;
-				opt.applySnapshotBeforeBuild = true;
-				if (planHasFlip)
-				{
-					opt.overrideResetLatchAfter = true;
-					opt.resetLatchAfterRun = false; // preserve real latch into PostFlipOriginal!
-				}
-				opt.memorySampleStride = 20;
-				opt.latencySampleStride = 20;
-				opt.captureAtFrames = { plan.totalFrames - 4 };
-
-				bool useAlt = false;
-				bool barsActive = false;
-				bool usingAltRes = false;
-				int curSrcW = plan.width;
-				int curSrcH = plan.height;
-				int curWinW = plan.windowWidth;
-				int curWinH = plan.windowHeight;
-				int capExpectedW = plan.windowWidth;
-				int capExpectedH = plan.windowHeight;
-				int fadeCountdown = 0;
-				bool hadLiveSettingsOrFormatChange = false;
-				bool flipScheduled = plan.features.liveOriginalToggle;
-				bool flipRestartRequested = false;
-				size_t evCursor = 0;
-				static const std::array<std::pair<int, int>, 4> kResizeCycle = { {
-					{ 1920, 1080 }, { 1280, 720 }, { 2561, 1441 }, { 1920, 1080 }
-				} };
-				std::vector<BYTE> scratchTransformed;
-
-				opt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr& st, std::vector<BYTE>& slotBuf) -> FrameAction {
-					FrameAction act;
-					while (evCursor < plan.events.size() && plan.events[evCursor].atFrame <= f)
+					// H6: Prebuild real alternate resolution AND alternate encoding (P010 <-> P210 <-> R12L) buffers
+					// for live mid-stream ResolutionFormatSwitch events on non-DV runs!
+					const int altSrcW = (plan.width == 1920) ? 1280 : 1920;
+					const int altSrcH = (plan.height == 1080) ? 720 : 1080;
+					std::vector<BYTE> altResP010, altEncP210, altEncR12L;
+					if (!isDv)
 					{
-						const ChaosEvent& ev = plan.events[evCursor++];
-						switch (ev.kind)
+						altResP010 = BuildGrainAndEdgeFrameP010(altSrcW, altSrcH, MixSeed64(seed, runIdx + 5555), 3.0, 2.5);
+						altEncP210 = BuildGrainAndEdgeFrameP210(1920, 1080, MixSeed64(seed, runIdx + 6666), 3.0, 2.5);
+						altEncR12L = BuildFineRampR12L(1920, 1080, 64, 64);
+					}
+
+					// HIGH-2 & DELTA-BLOCKER-1: Write schema-valid toggled live config file for LiveSettingsToggle events!
+					const std::string capPath = isDv ? "standard" : "gpu";
+					const std::string liveToggleCfgPath = env.shotsFolder->Path() + "\\phase13-live-toggle.cfg";
+					{
+						ChaosRunPlan toggledPlan = plan;
+						toggledPlan.features.debandVp = !plan.features.debandVp;
+						toggledPlan.features.appearanceLivingLit = !plan.features.appearanceLivingLit;
+						std::ofstream ft(liveToggleCfgPath, std::ios::trunc);
+						ft << toggledPlan.BuildConfigText(capPath);
+					}
+
+					bool planHasFlip = plan.features.liveOriginalToggle;
+					for (const ChaosEvent& ev : plan.events)
+					{
+						if (ev.kind == ChaosEventKind::PathwayOriginalFlip)
+							planHasFlip = true;
+					}
+
+					// DELTA-MEDIUM-2: Capture clean fresh-latch Original baseline BEFORE the latch-preserving
+					// VP-V -> Original -> VP-V round-trip so RunningPathway is never disrupted mid-transition!
+					std::string cleanOrigSha;
+					if (planHasFlip)
+					{
+						SoakLegOptions optCleanOrig;
+						optCleanOrig.name = "Phase13-Run-" + std::to_string(runIdx) + "-CleanOrigBaseline";
+						optCleanOrig.plainConfig = true;
+						optCleanOrig.configText = ReadFileText(origCfgPath);
+						optCleanOrig.width = plan.width; optCleanOrig.height = plan.height;
+						optCleanOrig.windowWidth = plan.windowWidth; optCleanOrig.windowHeight = plan.windowHeight;
+						optCleanOrig.encoding = enc; optCleanOrig.eotf = eotf; optCleanOrig.colorspace = cs; optCleanOrig.dolbyVisionTunnel = isDv;
+						optCleanOrig.applySnapshotBeforeBuild = true;
+						optCleanOrig.resetLatchAroundRun = true;
+						optCleanOrig.totalFrames = 14; optCleanOrig.warmupFrames = 4;
+						optCleanOrig.captureAtFrames = { 10 };
+						const SoakLegResult legCleanOrig = RunSoakLeg(optCleanOrig, { baseFrame }, env.nvMon, env.cfgPath);
+						AssertLegHealthy(optCleanOrig.name, legCleanOrig, 1u);
+						const CaptureVerification cvCleanOrig = VerifyCaptureJson(legCleanOrig.captureJsons[0], plan.windowWidth, plan.windowHeight);
+						Assert::IsTrue(cvCleanOrig.valid);
+						cleanOrigSha = cvCleanOrig.sha256;
+						DeleteCaptureFiles(legCleanOrig.captureJsons[0]);
+					}
+
+					// DELTA-BLOCKER-2: Provide loopback Barco transport whenever LED drive is enabled in the chaos plan!
+					std::unique_ptr<LoopbackBarcoProjector> barco;
+					if (plan.features.ledDrive)
+						barco.reset(new LoopbackBarcoProjector());
+
+					// H6: Capture clean post-warmup frame (f=12, leaving >= 8 frames before earliest chaos event at f>=20)
+					// AND final post-chaos frame (f=totalFrames-4)!
+					const int cleanCapFrame = 12;
+					const int finalCapFrame = plan.totalFrames - 4;
+
+					SoakLegOptions opt;
+					opt.name = "Phase13-Run-" + std::to_string(runIdx);
+					opt.plainConfig = true;
+					opt.configText = plan.BuildConfigText(capPath);
+					opt.capturePath = capPath;
+					opt.width = plan.width;
+					opt.height = plan.height;
+					opt.windowWidth = plan.windowWidth;
+					opt.windowHeight = plan.windowHeight;
+					opt.encoding = enc;
+					opt.eotf = eotf;
+					opt.colorspace = cs;
+					opt.dolbyVisionTunnel = isDv;
+					opt.rateNum = plan.rateNum;
+					opt.rateDen = plan.rateDen;
+					opt.framePeriodMs = (std::max)(14, static_cast<int>(std::llround(1000.0 * plan.rateDen / (std::max)(1, plan.rateNum))));
+					opt.warmupFrames = 10;
+					opt.totalFrames = plan.totalFrames;
+					opt.applySnapshotBeforeBuild = true;
+					if (planHasFlip)
+					{
+						opt.overrideResetLatchAfter = true;
+						opt.resetLatchAfterRun = false; // preserve real latch into PostFlipOriginal!
+					}
+					opt.memorySampleStride = 20;
+					opt.latencySampleStride = 20;
+					opt.captureAtFrames = { cleanCapFrame, finalCapFrame };
+
+					bool useAlt = false;
+					bool barsActive = false;
+					int formatMode = 0; // 0 = base plan, 1 = altResP010, 2 = P210 1080p, 3 = R12L 1080p
+					VideoFrameEncoding curEnc = enc;
+					int curSrcW = plan.width;
+					int curSrcH = plan.height;
+					int curWinW = plan.windowWidth;
+					int curWinH = plan.windowHeight;
+					int capExpectedW = plan.windowWidth;
+					int capExpectedH = plan.windowHeight;
+					int fadeCountdown = 0;
+					bool hadLiveSettingsOrFormatChange = false;
+					bool flipScheduled = plan.features.liveOriginalToggle;
+					bool flipRestartRequested = false;
+					size_t evCursor = 0;
+					static const std::array<std::pair<int, int>, 4> kResizeCycle = { {
+						{ 1920, 1080 }, { 1280, 720 }, { 2561, 1441 }, { 1920, 1080 }
+					} };
+					std::vector<BYTE> scratchTransformed;
+
+					opt.onFrame = [&](int f, SoakRendererHandle& h, VideoStateComPtr& st, std::vector<BYTE>& slotBuf) -> FrameAction {
+						FrameAction act;
+						while (evCursor < plan.events.size() && plan.events[evCursor].atFrame <= f)
 						{
-						case ChaosEventKind::HardCut:
-							useAlt = !useAlt;
-							break;
-						case ChaosEventKind::Fade:
-							fadeCountdown = 6;
-							break;
-						case ChaosEventKind::AspectBarToggle:
-							barsActive = !barsActive;
-							break;
-						case ChaosEventKind::ResolutionFormatSwitch:
-						{
-							const auto& ws = kResizeCycle[static_cast<size_t>(ev.param) % kResizeCycle.size()];
-							if (h.ResizeWindow(ws.first, ws.second))
+							const ChaosEvent& ev = plan.events[evCursor++];
+							switch (ev.kind)
 							{
-								curWinW = ws.first;
-								curWinH = ws.second;
+							case ChaosEventKind::HardCut:
+								useAlt = !useAlt;
+								break;
+							case ChaosEventKind::Fade:
+								fadeCountdown = 6;
+								break;
+							case ChaosEventKind::AspectBarToggle:
+								barsActive = !barsActive;
+								break;
+							case ChaosEventKind::ResolutionFormatSwitch:
+							{
+								const auto& ws = kResizeCycle[static_cast<size_t>(ev.param) % kResizeCycle.size()];
+								if (h.ResizeWindow(ws.first, ws.second))
+								{
+									curWinW = ws.first;
+									curWinH = ws.second;
+								}
+								if (!isDv)
+								{
+									// H6: Cycle real mid-stream resolution AND encoding switches (P010 <-> P210 <-> R12L)!
+									formatMode = (formatMode + 1) % 4;
+									if (formatMode == 0)
+									{
+										curEnc = enc; curSrcW = plan.width; curSrcH = plan.height;
+									}
+									else if (formatMode == 1)
+									{
+										curEnc = VideoFrameEncoding::P010; curSrcW = altSrcW; curSrcH = altSrcH;
+									}
+									else if (formatMode == 2)
+									{
+										curEnc = VideoFrameEncoding::P210; curSrcW = 1920; curSrcH = 1080;
+									}
+									else
+									{
+										curEnc = VideoFrameEncoding::R12L; curSrcW = 1920; curSrcH = 1080;
+									}
+									st = MakeVideoState(curSrcW, curSrcH, curEnc, plan.rateNum, plan.rateDen,
+										eotf, cs, 1000.0, 250.0, false);
+									Assert::IsTrue(h.renderer->OnVideoState(st),
+										WideOf(opt.name + ": live ResolutionFormatSwitch OnVideoState failed").c_str());
+									hadLiveSettingsOrFormatChange = true;
+								}
+								break;
 							}
-							if (enc == VideoFrameEncoding::P010 && !isDv)
+							case ChaosEventKind::SeekFlush:
+								act.resetBefore = true;
+								break;
+							case ChaosEventKind::BriefStall:
+								act.stallAfterMs = ev.param;
+								break;
+							case ChaosEventKind::LateFrameBurst:
+								act.stallAfterMs = 45;
+								break;
+							case ChaosEventKind::LiveSettingsToggle:
 							{
-								usingAltRes = !usingAltRes;
-								curSrcW = usingAltRes ? altSrcW : plan.width;
-								curSrcH = usingAltRes ? altSrcH : plan.height;
-								st = MakeVideoState(curSrcW, curSrcH, enc, plan.rateNum, plan.rateDen,
-									eotf, cs, 1000.0, 250.0, false);
-								Assert::IsTrue(h.renderer->OnVideoState(st),
-									WideOf(opt.name + ": live ResolutionFormatSwitch OnVideoState failed").c_str());
+								bool lr = false, ll = false;
+								ApplyConfigLiveOrAssert(*h.renderer, liveToggleCfgPath, lr, ll, opt.name + " live settings toggle");
+								VpvCalls::SetAmbientLux(h.extension, 10.0 + static_cast<double>(ev.param * 25), true, static_cast<double>(f) * 0.03);
 								hadLiveSettingsOrFormatChange = true;
+								break;
 							}
-							break;
+							case ChaosEventKind::PathwayOriginalFlip:
+								flipScheduled = true;
+								break;
+							default:
+								break;
+							}
 						}
-						case ChaosEventKind::SeekFlush:
-							act.resetBefore = true;
-							break;
-						case ChaosEventKind::BriefStall:
-							act.stallAfterMs = ev.param;
-							break;
-						case ChaosEventKind::LateFrameBurst:
-							act.stallAfterMs = 45;
-							break;
-						case ChaosEventKind::LiveSettingsToggle:
+						if (f == finalCapFrame)
 						{
-							bool lr = false, ll = false;
-							ApplyConfigLiveOrAssert(*h.renderer, liveToggleCfgPath, lr, ll, opt.name + " live settings toggle");
-							VpvCalls::SetAmbientLux(h.extension, 10.0 + static_cast<double>(ev.param * 25), true, static_cast<double>(f) * 0.03);
-							hadLiveSettingsOrFormatChange = true;
-							break;
+							capExpectedW = curWinW;
+							capExpectedH = curWinH;
 						}
-						case ChaosEventKind::PathwayOriginalFlip:
-							flipScheduled = true;
-							break;
-						default:
-							break;
-						}
-					}
-					if (f == plan.totalFrames - 4)
-					{
-						capExpectedW = curWinW;
-						capExpectedH = curWinH;
-					}
-					const std::vector<BYTE>& baseSrc = usingAltRes ? altResFrame : (useAlt ? altFrame : baseFrame);
-					if (enc == VideoFrameEncoding::P010 && (fadeCountdown > 0 || barsActive))
-					{
-						scratchTransformed = baseSrc;
-						if (fadeCountdown > 0)
+						const std::vector<BYTE>& baseSrc =
+							(formatMode == 1) ? altResP010 :
+							(formatMode == 2) ? altEncP210 :
+							(formatMode == 3) ? altEncR12L :
+							(useAlt ? altFrame : baseFrame);
+						if ((curEnc == VideoFrameEncoding::P010 || curEnc == VideoFrameEncoding::P210) &&
+							(fadeCountdown > 0 || barsActive))
 						{
-							const double gain = static_cast<double>(fadeCountdown) / 6.0;
-							ApplyFadeScaleP010(scratchTransformed, curSrcW, curSrcH, gain);
-							--fadeCountdown;
+							scratchTransformed = baseSrc;
+							if (fadeCountdown > 0)
+							{
+								const double gain = static_cast<double>(fadeCountdown) / 6.0;
+								if (curEnc == VideoFrameEncoding::P010)
+									ApplyFadeScaleP010(scratchTransformed, curSrcW, curSrcH, gain);
+								else
+									ApplyFadeScaleP210(scratchTransformed, curSrcW, curSrcH, gain);
+								--fadeCountdown;
+							}
+							if (barsActive)
+							{
+								if (curEnc == VideoFrameEncoding::P010)
+									ApplyLetterboxP010(scratchTransformed, curSrcW, curSrcH, curSrcH / 8, curSrcH / 8);
+								else
+									ApplyLetterboxP210(scratchTransformed, curSrcW, curSrcH, curSrcH / 8, curSrcH / 8);
+							}
+							if (slotBuf.size() < scratchTransformed.size())
+								slotBuf.resize(scratchTransformed.size(), 0);
+							std::memcpy(slotBuf.data(), scratchTransformed.data(), scratchTransformed.size());
 						}
-						if (barsActive)
-							ApplyLetterboxP010(scratchTransformed, curSrcW, curSrcH, curSrcH / 8, curSrcH / 8);
-						if (slotBuf.size() < scratchTransformed.size())
-							slotBuf.resize(scratchTransformed.size(), 0);
-						std::memcpy(slotBuf.data(), scratchTransformed.data(), scratchTransformed.size());
-					}
-					else
+						else
+						{
+							if (slotBuf.size() < baseSrc.size())
+								slotBuf.resize(baseSrc.size(), 0);
+							std::memcpy(slotBuf.data(), baseSrc.data(), baseSrc.size());
+						}
+						return act;
+					};
+					opt.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+						if (flipScheduled)
+						{
+							bool live = false;
+							ApplyConfigLiveOrAssert(*h.renderer, origCfgPath, flipRestartRequested, live,
+								opt.name + " live VP-V -> Original flip");
+						}
+					};
+
+					const SoakLegResult leg = RunSoakLeg(opt, {}, env.nvMon, env.cfgPath);
+					AssertLegHealthy(opt.name, leg, 2u);
+					Assert::AreEqual(0, leg.exactTokens.slotReleaseExactOrderErrors);
+					Assert::AreEqual(0, leg.exactTokens.orderError);
+					Assert::AreEqual(0, leg.exactTokens.fillDeclined);
+					if (!hadLiveSettingsOrFormatChange)
 					{
-						if (slotBuf.size() < baseSrc.size())
-							slotBuf.resize(baseSrc.size(), 0);
-						std::memcpy(slotBuf.data(), baseSrc.data(), baseSrc.size());
+						Assert::AreEqual(0, leg.postWarmupShaderCompiles,
+							WideOf(opt.name + ": unexpected post-warmup shader compiles during steady run").c_str());
 					}
-					return act;
-				};
-				opt.afterLastFrame = [&](SoakRendererHandle& h, VideoStateComPtr&) {
+
+					// H6: Verify clean post-warmup capture (f=12) with 18-patch strip + end-of-run post-chaos capture!
+					CapturedImage10 cleanImg;
+					const CaptureVerification cvClean = VerifyCaptureJson(leg.captureJsons[0], plan.windowWidth, plan.windowHeight, &cleanImg);
+					Assert::IsTrue(cvClean.valid, WideOf(opt.name + ": invalid/corrupt clean pre-chaos capture").c_str());
+					DeleteCaptureFiles(leg.captureJsons[0]);
+
+					if (!isDv && (enc == VideoFrameEncoding::P010 || enc == VideoFrameEncoding::P210) &&
+						(plan.aspect == ChaosAspect::Full16x9 || plan.aspect == ChaosAspect::Uhd4k))
+					{
+						// HIGH-4 / DELTA-BLOCKER-1: Gate uniform-step secant bound to SDR/HLG without LED gain boost;
+						// only require strict patchY[17] > patchY[16] + 1.0 when actual_dxgi_encoding is studio/limited
+						// (on FULL_G22_P709 R10G10B10A2_UNORM, Y=940 already maps to 1023 so WTW clamps to 1023).
+						const bool isStudioOutput = (UpperOf(cvClean.actualDxgiEncoding).find("STUDIO_") != std::string::npos);
+						const bool checkUniformSecant = (plan.transfer != ChaosTransfer::Hdr10Pq) && !plan.features.ledDrive;
+						const bool checkWtwAboveWhite = isStudioOutput && (plan.transfer == ChaosTransfer::Sdr709 &&
+							!plan.features.sdrToneShape && !plan.features.ledDrive && !plan.features.appearanceOn);
+						const SoakStripResult strip = EvaluateSoakVerificationStrip(
+							cleanImg, plan.width, plan.height, cs == ColorSpace::BT_2020,
+							checkWtwAboveWhite, checkUniformSecant);
+						Assert::IsTrue(strip.Passed(),
+							WideOf(opt.name + " (H6) embedded 18-patch strip failed: mono=" +
+								std::to_string(strip.monotonicPassed) + " secant=" + std::to_string(strip.secantPassed) +
+								" btbWtw=" + std::to_string(strip.btbWtwOrderPassed) +
+								" span=" + std::to_string(strip.rampSpan) +
+								" worstPatch=" + std::to_string(strip.worstPatchIdx)).c_str());
+					}
+
+					// H6: Periodic all-features-off static twin check (every 5 non-DV runs) guarding against silent
+					// luminance collapse or blow-up under randomized feature combinations!
+					if (!isDv && (enc == VideoFrameEncoding::P010 || enc == VideoFrameEncoding::P210) &&
+						(runsCompleted % 5 == 0))
+					{
+						SoakLegOptions optTwin;
+						optTwin.name = opt.name + "-AllOffTwin";
+						optTwin.plainConfig = true;
+						optTwin.configText = ReadFileText(twinOffCfgPath);
+						optTwin.width = plan.width; optTwin.height = plan.height;
+						optTwin.windowWidth = plan.windowWidth; optTwin.windowHeight = plan.windowHeight;
+						optTwin.encoding = enc; optTwin.eotf = eotf; optTwin.colorspace = cs;
+						optTwin.totalFrames = 14; optTwin.warmupFrames = 4;
+						optTwin.captureAtFrames = { 10 };
+						const SoakLegResult legTwin = RunSoakLeg(optTwin, { baseFrame }, env.nvMon, env.cfgPath);
+						AssertLegHealthy(optTwin.name, legTwin, 1u);
+						CapturedImage10 twinImg;
+						const CaptureVerification cvTwin = VerifyCaptureJson(legTwin.captureJsons[0], plan.windowWidth, plan.windowHeight, &twinImg);
+						Assert::IsTrue(cvTwin.valid, WideOf(optTwin.name + ": invalid static twin capture").c_str());
+						DeleteCaptureFiles(legTwin.captureJsons[0]);
+						const RectInt midRoi{ plan.windowWidth / 4, plan.windowHeight / 4,
+							(plan.windowWidth * 3) / 4, (plan.windowHeight * 3) / 4 };
+						const double meanActive = MeasureMeanLuma10(cleanImg, midRoi, cs == ColorSpace::BT_2020);
+						const double meanTwin = MeasureMeanLuma10(twinImg, midRoi, cs == ColorSpace::BT_2020);
+						Assert::IsTrue(meanTwin > 5.0 && meanActive >= 0.30 * meanTwin && meanActive <= 2.50 * meanTwin + 20.0,
+							WideOf(opt.name + " (H6) static-twin luminance sanity failed (active=" +
+								std::to_string(meanActive) + " vs twin=" + std::to_string(meanTwin) + ")").c_str());
+					}
+
+					const CaptureVerification cvFinal = VerifyCaptureJson(leg.captureJsons[1], capExpectedW, capExpectedH);
+					Assert::IsTrue(cvFinal.valid, WideOf(opt.name + ": invalid/corrupt/black post-chaos capture").c_str());
+					DeleteCaptureFiles(leg.captureJsons[1]);
+
+					// B1: Per-run stall-free median latency bounded by rate-aware physics ceiling (never hardcoded 250 ms!).
+					if (!leg.latencySamples.empty())
+					{
+						std::vector<double> runLats;
+						for (const LatencySample& ls : leg.latencySamples)
+							runLats.push_back(ls.exitLatencyMs);
+						runMedianLatMs = ComputeTimingStats(runLats).p50;
+						const double maxAllowedMs = RateAwareMaxMedianLatencyMs(plan.rateNum, plan.rateDen);
+						Assert::IsTrue(runMedianLatMs <= maxAllowedMs,
+							WideOf(opt.name + " (B1): median ExitLatencyMs=" + std::to_string(runMedianLatMs) +
+								" ms exceeded rate-aware ceiling " + std::to_string(maxAllowedMs) + " ms").c_str());
+					}
+
+					// HIGH-2 & DELTA-MEDIUM-2: Real single-process VP-V -> Original -> VP-V pathway round-trip
+					// (resetLatchAroundRun = false throughout!) proving bit-exact Original output vs clean baseline,
+					// zero VP-V status leaks, AND clean return to VP-V in the same process!
 					if (flipScheduled)
 					{
-						bool live = false;
-						ApplyConfigLiveOrAssert(*h.renderer, origCfgPath, flipRestartRequested, live,
-							opt.name + " live VP-V -> Original flip");
+						Assert::IsTrue(flipRestartRequested,
+							WideOf(opt.name + ": live VP-V -> Original toggle must request renderer restart").c_str());
+
+						SoakLegOptions optOrig;
+						optOrig.name = opt.name + "-PostFlipOriginal";
+						optOrig.plainConfig = true;
+						optOrig.configText = ReadFileText(origCfgPath);
+						optOrig.width = plan.width; optOrig.height = plan.height;
+						optOrig.windowWidth = plan.windowWidth; optOrig.windowHeight = plan.windowHeight;
+						optOrig.encoding = enc; optOrig.eotf = eotf; optOrig.colorspace = cs; optOrig.dolbyVisionTunnel = isDv;
+						optOrig.applySnapshotBeforeBuild = true;
+						optOrig.resetLatchAroundRun = false; // Real same-process latch transition VP-V -> Original!
+						optOrig.totalFrames = 14; optOrig.warmupFrames = 4;
+						optOrig.captureAtFrames = { 10 };
+						const SoakLegResult legOrig = RunSoakLeg(optOrig, { baseFrame }, env.nvMon, env.cfgPath);
+						AssertLegHealthy(optOrig.name, legOrig, 1u);
+						const CaptureVerification cvFlippedOrig = VerifyCaptureJson(legOrig.captureJsons[0], plan.windowWidth, plan.windowHeight);
+						Assert::IsTrue(cvFlippedOrig.valid);
+						DeleteCaptureFiles(legOrig.captureJsons[0]);
+						Assert::IsTrue(legOrig.vpModuleStatus.find("appearance:") == std::string::npos &&
+							legOrig.vpModuleStatus.find("Dynamic Drive:") == std::string::npos,
+							WideOf(optOrig.name + ": VP-V status leaked on Original pathway: " + legOrig.vpModuleStatus).c_str());
+						Assert::AreEqual(cleanOrigSha, cvFlippedOrig.sha256,
+							WideOf(opt.name + ": post-flip Original output diverged from clean Original baseline").c_str());
+
+						// Real same-process return Original -> VP-V (reset latch only AFTER return completes!)
+						SoakLegOptions optReturnVpv = optOrig;
+						optReturnVpv.name = opt.name + "-ReturnToVpv";
+						optReturnVpv.configText = plan.BuildConfigText(capPath);
+						optReturnVpv.resetLatchAroundRun = false;
+						optReturnVpv.overrideResetLatchAfter = true;
+						optReturnVpv.resetLatchAfterRun = true;
+						const SoakLegResult legReturnVpv = RunSoakLeg(optReturnVpv, { baseFrame }, env.nvMon, env.cfgPath);
+						AssertLegHealthy(optReturnVpv.name, legReturnVpv, 1u);
+						const CaptureVerification cvRet = VerifyCaptureJson(legReturnVpv.captureJsons[0], plan.windowWidth, plan.windowHeight);
+						Assert::IsTrue(cvRet.valid, WideOf(optReturnVpv.name + ": invalid capture after Original -> VP-V return").c_str());
+						DeleteCaptureFiles(legReturnVpv.captureJsons[0]);
 					}
-				};
 
-				const SoakLegResult leg = RunSoakLeg(opt, {}, env.nvMon, env.cfgPath);
-				AssertLegHealthy(opt.name, leg, 1u);
-				Assert::AreEqual(0, leg.exactTokens.slotReleaseExactOrderErrors);
-				Assert::AreEqual(0, leg.exactTokens.orderError);
-				Assert::AreEqual(0, leg.exactTokens.fillDeclined);
-				if (!hadLiveSettingsOrFormatChange)
+					cumulativeFrames += static_cast<uint64_t>(leg.framesSent);
+				} // barco, baseFrame, altFrame, altRes*, scratchTransformed all destroyed here BEFORE quiescent sample (M9)!
+
+				// B1, M9 & HIGH-3: Sample post-close quiescent memory & handles cleanly (allowZero=true on post-close VRAM).
+				double qWsMiB = 0.0, qPrivMiB = 0.0;
+				NvidiaAdapterMonitor::QueryProcessRamMiB(qWsMiB, qPrivMiB);
+				const double qVramMiB = env.nvMon.QueryLocalVramMiB(true);
+				const uint32_t qHandles = GetCurrentProcessHandleCount();
+				++runsCompleted;
+
+				if (!singleReplay && !baselinesAnchored && runsCompleted >= kBaselineWarmupRuns)
 				{
-					Assert::AreEqual(0, leg.postWarmupShaderCompiles,
-						WideOf(opt.name + ": unexpected post-warmup shader compiles during steady run").c_str());
+					// Anchor canonical active & post-close quiescent baselines AFTER initial 10-run warmup block.
+					const CanonicalCheckpoint baseCan = runCanonicalCheckpoint("post-warmup-baseline");
+					double postWs = 0.0, postPriv = 0.0;
+					NvidiaAdapterMonitor::QueryProcessRamMiB(postWs, postPriv);
+					const double postVram = env.nvMon.QueryLocalVramMiB(true);
+					const uint32_t postHandles = GetCurrentProcessHandleCount();
+
+					baselineAnchorFrames = cumulativeFrames;
+					baselineActiveHandles = baseCan.maxHandles;
+					baselineQuietHandles = postHandles;
+					canonTicks.push_back(0.0);
+					canonVramMiB.push_back(baseCan.vramMiB);
+					canonPrivMiB.push_back(baseCan.privMiB);
+					canonLatMs.push_back(baseCan.medianLatMs);
+					quietTicks.push_back(0.0);
+					quietVramMiB.push_back(postVram);
+					quietPrivMiB.push_back(postPriv);
+					baselinesAnchored = true;
 				}
-				const CaptureVerification cv = VerifyCaptureJson(leg.captureJsons[0], capExpectedW, capExpectedH);
-				Assert::IsTrue(cv.valid, WideOf(opt.name + ": invalid/corrupt/black captured output").c_str());
-				DeleteCaptureFiles(leg.captureJsons[0]);
-
-				// HIGH-2 & DELTA-MEDIUM-2: Real single-process VP-V -> Original -> VP-V pathway round-trip
-				// (resetLatchAroundRun = false throughout!) proving bit-exact Original output vs clean baseline,
-				// zero VP-V status leaks, AND clean return to VP-V in the same process!
-				if (flipScheduled)
+				else if (baselinesAnchored)
 				{
-					Assert::IsTrue(flipRestartRequested,
-						WideOf(opt.name + ": live VP-V -> Original toggle must request renderer restart").c_str());
-
-					SoakLegOptions optOrig;
-					optOrig.name = opt.name + "-PostFlipOriginal";
-					optOrig.plainConfig = true;
-					optOrig.configText = ReadFileText(origCfgPath);
-					optOrig.width = plan.width; optOrig.height = plan.height;
-					optOrig.windowWidth = plan.windowWidth; optOrig.windowHeight = plan.windowHeight;
-					optOrig.encoding = enc; optOrig.eotf = eotf; optOrig.colorspace = cs; optOrig.dolbyVisionTunnel = isDv;
-					optOrig.applySnapshotBeforeBuild = true;
-					optOrig.resetLatchAroundRun = false; // Real same-process latch transition VP-V -> Original!
-					optOrig.totalFrames = 14; optOrig.warmupFrames = 4;
-					optOrig.captureAtFrames = { 10 };
-					const SoakLegResult legOrig = RunSoakLeg(optOrig, { baseFrame }, env.nvMon, env.cfgPath);
-					AssertLegHealthy(optOrig.name, legOrig, 1u);
-					const CaptureVerification cvFlippedOrig = VerifyCaptureJson(legOrig.captureJsons[0], plan.windowWidth, plan.windowHeight);
-					Assert::IsTrue(cvFlippedOrig.valid);
-					DeleteCaptureFiles(legOrig.captureJsons[0]);
-					Assert::IsTrue(legOrig.vpModuleStatus.find("appearance:") == std::string::npos &&
-						legOrig.vpModuleStatus.find("Dynamic Drive:") == std::string::npos,
-						WideOf(optOrig.name + ": VP-V status leaked on Original pathway: " + legOrig.vpModuleStatus).c_str());
-					Assert::AreEqual(cleanOrigSha, cvFlippedOrig.sha256,
-						WideOf(opt.name + ": post-flip Original output diverged from clean Original baseline").c_str());
-
-					// Real same-process return Original -> VP-V (reset latch only AFTER return completes!)
-					SoakLegOptions optReturnVpv = optOrig;
-					optReturnVpv.name = opt.name + "-ReturnToVpv";
-					optReturnVpv.configText = plan.BuildConfigText(capPath);
-					optReturnVpv.resetLatchAroundRun = false;
-					optReturnVpv.overrideResetLatchAfter = true;
-					optReturnVpv.resetLatchAfterRun = true;
-					const SoakLegResult legReturnVpv = RunSoakLeg(optReturnVpv, { baseFrame }, env.nvMon, env.cfgPath);
-					AssertLegHealthy(optReturnVpv.name, legReturnVpv, 1u);
-					const CaptureVerification cvRet = VerifyCaptureJson(legReturnVpv.captureJsons[0], plan.windowWidth, plan.windowHeight);
-					Assert::IsTrue(cvRet.valid, WideOf(optReturnVpv.name + ": invalid capture after Original -> VP-V return").c_str());
-					DeleteCaptureFiles(legReturnVpv.captureJsons[0]);
-				}
-
-				for (const MemorySample& ms : leg.memorySamples)
-				{
-					globalFrameTicks.push_back(static_cast<double>(cumulativeFrames + static_cast<uint64_t>(ms.frameIndex)));
-					globalVramMiB.push_back(ms.vramMiB);
-					globalPrivMiB.push_back(ms.privateBytesMiB);
-					if (baselineHandleCount == 0 && ms.handleCount > 0)
-						baselineHandleCount = ms.handleCount;
-					if (baselineHandleCount > 0)
+					const uint64_t postWarmupFrames = (cumulativeFrames > baselineAnchorFrames)
+						? (cumulativeFrames - baselineAnchorFrames) : 0ULL;
+					quietTicks.push_back(static_cast<double>(postWarmupFrames));
+					quietVramMiB.push_back(qVramMiB);
+					quietPrivMiB.push_back(qPrivMiB);
+					if (baselineQuietHandles > 0)
 					{
-						Assert::IsTrue(ms.handleCount <= baselineHandleCount + 64u,
-							WideOf("Phase 13 Win32 handle leak at run " + std::to_string(runIdx) +
-								": handles=" + std::to_string(ms.handleCount) + " vs baseline=" +
-								std::to_string(baselineHandleCount)).c_str());
+						Assert::IsTrue(qHandles <= baselineQuietHandles + 64u,
+							WideOf("Phase 13 (M9) post-close handle leak at run " + std::to_string(runIdx) +
+								": handles=" + std::to_string(qHandles) + " vs baseline=" +
+								std::to_string(baselineQuietHandles)).c_str());
 					}
+					const int postWarmupRuns = runsCompleted - kBaselineWarmupRuns;
+					checkCanonicalAndQuiescentEnvelopes(runIdx, (!singleReplay && postWarmupRuns > 0 && (postWarmupRuns % 10 == 0)));
 				}
-				for (const LatencySample& ls : leg.latencySamples)
-				{
-					globalLatencyTicks.push_back(static_cast<double>(cumulativeFrames + static_cast<uint64_t>(ls.frameIndex)));
-					globalLatencyMs.push_back(ls.exitLatencyMs);
-				}
-				cumulativeFrames += static_cast<uint64_t>(leg.framesSent);
 
-				// Continuous multi-run OLS VRAM, RAM & ExitLatencyMs leak envelope check once >= 3,000 cumulative frames!
-				if (cumulativeFrames >= 3000u && globalFrameTicks.size() >= 20u)
-				{
-					const double vramSlope = ComputeOlsSlopePer100Frames(globalFrameTicks, globalVramMiB);
-					const double privSlope = ComputeOlsSlopePer100Frames(globalFrameTicks, globalPrivMiB);
-					Assert::IsTrue(vramSlope <= 0.005,
-						WideOf("Phase 13 cumulative VRAM leak at run " + std::to_string(runIdx) +
-							": OLS=" + std::to_string(vramSlope) + " MiB/100f > 0.005").c_str());
-					Assert::IsTrue(privSlope <= 0.01,
-						WideOf("Phase 13 cumulative RAM leak at run " + std::to_string(runIdx) +
-							": OLS=" + std::to_string(privSlope) + " MiB/100f > 0.01").c_str());
-				}
-				if (cumulativeFrames >= 3000u && globalLatencyMs.size() >= 20u)
-				{
-					const double latSlope = ComputeOlsSlopePer100Frames(globalLatencyTicks, globalLatencyMs);
-					const double medLat = ComputeTimingStats(globalLatencyMs).p50;
-					Assert::IsTrue(std::fabs(latSlope) <= 0.05,
-						WideOf("Phase 13 cumulative ExitLatencyMs drift at run " + std::to_string(runIdx) +
-							": OLS=" + std::to_string(latSlope) + " ms/100f > 0.05").c_str());
-					Assert::IsTrue(medLat <= 250.0,
-						WideOf("Phase 13 median ExitLatencyMs exceeded 250 ms (" + std::to_string(medLat) + " ms)").c_str());
-				}
+				std::ostringstream passFields;
+				passFields << "\"cumulative_frames\":" << cumulativeFrames
+				           << ",\"median_lat_ms\":" << std::fixed << std::setprecision(2) << runMedianLatMs
+				           << ",\"quiet_vram_mib\":" << qVramMiB
+				           << ",\"quiet_priv_mib\":" << qPrivMiB
+				           << ",\"quiet_handles\":" << qHandles;
+				runGuard.MarkPassed(passFields.str());
 
 				if (singleReplay)
 					break;
 			}
+
+			// B1: Always capture a final canonical checkpoint if multi-run session anchored baselines and didn't just run one.
+			if (!singleReplay && baselinesAnchored && ((runsCompleted - kBaselineWarmupRuns) % 10 != 0))
+				checkCanonicalAndQuiescentEnvelopes(lastRunIdx, true);
+
+			// B2: Session succeeded cleanly — allow %TEMP% manifest cleanup unless keep/custom dir requested!
+			manifestScope.MarkSessionPassed();
 		}
 	};
 }
