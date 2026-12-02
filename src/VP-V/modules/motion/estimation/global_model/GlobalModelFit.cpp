@@ -1734,8 +1734,8 @@ namespace CameraModel
 				const double ratio = inlierCount > 0 ? static_cast<double>(bestSup) / inlierCount : 1.0;
 				ambA = searchCompetitor ? 1.0 - RampMath::Clamp01<double>(ratio / 0.5) : 1.0;
 				// Camera fix round 3-5 (Config::exclusiveDominance / exclusiveLayerSplit / layerChoiceBySize):
-				// Exclusive dominance over competitor hypotheses, plus outer-band rivals ONLY when the winner's typical
-				// (median) inlier sits in the outer half-band (r > 0.5 * threshold). One-motion records (noise or parallax)
+				// Exclusive dominance over competitor hypotheses, plus outer-band rivals whenever at least 2 inliers
+				// sit in the outer half-band (r > 0.5 * threshold). One-motion records (noise or parallax)
 				// whose bendOnly check rejects the split (demote = false) NEVER fall through into the refit or size-choice blocks.
 				const bool bandRivals = c.layerChoiceBySize && c.exclusiveDominance;
 				if (c.exclusiveDominance && (searchCompetitor || bandRivals))

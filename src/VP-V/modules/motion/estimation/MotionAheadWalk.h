@@ -354,7 +354,11 @@ namespace MotionAhead
 					detail::NoteP1Deferred(impl.vectorEngine, ahead.sourceSequence);
 					break;
 				}
-				if (p1Action == P1GateAction::SkipBypass)
+				if (p1Action == P1GateAction::SubmitDecodedInPlace)
+				{
+					p1DecodedInPlace = true;
+				}
+				else if (p1Action == P1GateAction::SkipBypass)
 				{
 					if (DecodeP1InPlace(&impl, ahead.sourceSequence))
 					{

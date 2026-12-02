@@ -24,7 +24,7 @@
 namespace MotionAhead
 {
 	// Single canonical definition of the P1 look-ahead gate outcome (B4 L1).
-	enum class P1GateAction : unsigned char { SubmitClean, Defer, SkipBypass };
+	enum class P1GateAction : unsigned char { SubmitClean, Defer, SkipBypass, SubmitDecodedInPlace };
 	constexpr int kMaxDepth = 4;
 	constexpr int kDefaultDepth = 4;
 	// HISTORY (superseded by r6 fix 3 below; kept for kMaxGeneralDepth):

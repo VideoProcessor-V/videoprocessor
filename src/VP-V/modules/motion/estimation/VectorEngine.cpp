@@ -2348,10 +2348,13 @@ namespace MotionAhead
 			{
 				// Bug 4A: when lane-bound with !LaneGranted(), decode P1 through the shared U3 owner fill on the render
 				// thread before submitting so the worker hits the memo instead of falling back to private U3.
-				// If a real SkeletonMemo is wired and the owner fill fails, fail closed (SkipBypass) instead of
-				// submitting into a private U3 copy.
-				if (DecodeP1InPlaceStatus(host, seq) == InPlaceP1Result::Failed)
+				// Return SubmitDecodedInPlace when the render-thread owner fill succeeds so the walk visibly records the
+				// in-place decode fallback; if a real SkeletonMemo is wired and the owner fill fails, fail closed (SkipBypass).
+				const InPlaceP1Result res = DecodeP1InPlaceStatus(host, seq);
+				if (res == InPlaceP1Result::Failed)
 					return P1GateAction::SkipBypass;
+				if (res == InPlaceP1Result::Decoded)
+					return P1GateAction::SubmitDecodedInPlace;
 				return P1GateAction::SubmitClean;
 			}
 			const VpSkeleton::ReadInfo ri = set->Read(seq, true);

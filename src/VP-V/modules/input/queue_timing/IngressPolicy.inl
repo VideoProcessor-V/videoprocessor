@@ -174,8 +174,7 @@ bool LibplaceboVideoRenderer::IngressPulldown(RendererExtension::IngressContext&
 			videoFrame.GetData(),
 			static_cast<size_t>(frameState->BytesPerRow()),
 			static_cast<size_t>(frameState->displayMode->FrameHeight()));
-		repeat = Vpv::Ingress::StepSignatureAndPulldown(
-			frameSignature, m_captureSignature, m_pulldownSignature, pulldownOn, m_pulldownFrameFacts);
+		repeat = Vpv::Ingress::StepSignatureAndPulldown(frameSignature, m_captureSignature, m_pulldownSignature, pulldownOn, m_pulldownFrameFacts);
 	}
 	if (pulldownOn)
 	{
