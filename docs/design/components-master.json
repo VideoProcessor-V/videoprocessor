@@ -697,6 +697,7 @@
         "src/VP-V/modules/scaling/rebase/RebaseOwnerFills.h",
         "src/VP-V/modules/scaling/rebase/RebaseWarmup.h",
         "src/VP-V/modules/scaling/rebase/RebaseWarmupJob.h",
+        "src/VP-V/modules/scaling/rebase/tests/RebaseWarmupJobTests.cpp",
         "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp"
       ],
       "components": {
@@ -831,6 +832,7 @@
         "src/VP-V/modules/repair/texture_restore/SceneRestart.h",
         "src/VP-V/modules/repair/texture_restore/tests/D8SceneJudgeAgreementTests.cpp",
         "src/VP-V/modules/repair/texture_restore/tests/SoftResetTests.cpp",
+        "src/VP-V/modules/repair/texture_restore/tests/SceneRestartVectorVetoTests.cpp",
         "src/VP-V/segments/EntranceSegment.cpp",
         "src/VP-V/segments/EntranceSegment.h",
         "docs/VP-detail-restore.md"
@@ -1150,6 +1152,7 @@
         "src/VideoProcessor-Lib/NlsGeometryPolicy.cpp",
         "src/VP-V/modules/scaling/output/NlsMaskMapping.h",
         "src/VP-V/modules/scaling/geometry/SourceGeometrySet.h",
+        "src/VP-V/modules/scaling/geometry/tests/SourceGeometrySetTests.cpp",
         "src/VideoProcessor-Lib/vprenderer/NlsHookRecovery.h",
         "src/VideoProcessor-Lib/vprenderer/AnamorphicPresentation.h",
         "src/VideoProcessor-Lib/vprenderer/AlphaSourceCropPolicy.cpp",
@@ -1202,7 +1205,8 @@
         "src/VP-V/modules/scaling/output/AdaptiveDownscaleStage.cpp",
         "src/VP-V/modules/scaling/output/NlsMaskMapping.h",
         "src/VP-V/modules/scaling/output/EdgeMapStageOrdinal.h",
-        "src/VP-V/modules/scaling/output/MeasureEdgeMap.h"
+        "src/VP-V/modules/scaling/output/MeasureEdgeMap.h",
+        "src/VP-V/modules/scaling/output/tests/ResidualHoldHookTests.cpp"
       ],
       "components": {
         "files": {
