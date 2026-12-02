@@ -12,6 +12,13 @@
   },
   {
    "kind": "class",
+   "value": "OriginalPathwayMatrixTests",
+   "category": "GpuHardware",
+   "file": "src/VP-V/tests/harness/OriginalPathwayMatrixTests.cpp",
+   "note": "Step 0 multi-domain (SDR/HDR10/DV) multi-format (V210/P010/P210/R210/BGRA_8BIT) Original-pathway and baseline identity matrix with dual negative controls; every method also carries Category=GpuHardware."
+  },
+  {
+   "kind": "class",
    "value": "D8SceneJudgeAgreementTests",
    "category": "Footage",
    "file": "src/VP-V/modules/repair/texture_restore/tests/D8SceneJudgeAgreementTests.cpp",
