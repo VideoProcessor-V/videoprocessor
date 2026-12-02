@@ -539,7 +539,7 @@ namespace VideoProcessorTest
 			checkLiveField("upscaleLight", [](VpvRenderer::Fields& f) { f.upscaleLight = "gamma"; });
 			checkLiveField("upscaleRoute", [](VpvRenderer::Fields& f) { f.upscaleRoute = "always_4k"; });
 			checkLiveField("upscaleSharp", [](VpvRenderer::Fields& f) { f.upscaleSharp = "ewa_lanczossharp"; });
-			checkLiveField("upscaleSafe", [](VpvRenderer::Fields& f) { f.upscaleSafe = "catmull_rom"; });
+			checkLiveField("upscaleSafe", [](VpvRenderer::Fields& f) { f.upscaleSafe = "mitchell"; });
 			checkLiveField("upscaleSharpAntiring", [](VpvRenderer::Fields& f) { f.upscaleSharpAntiring = 0.75; });
 			checkLiveField("adaptive", [](VpvRenderer::Fields& f) { f.adaptive.wBase = 0.72f; f.adaptive.chromaSsim = true; });
 			checkLiveField("debandGrain", [](VpvRenderer::Fields& f) { f.debandGrain = !f.debandGrain; });
