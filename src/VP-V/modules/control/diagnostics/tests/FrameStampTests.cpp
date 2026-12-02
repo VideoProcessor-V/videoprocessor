@@ -6,10 +6,16 @@
 #include <VP-V/core/OutputHookOrder.h>
 #include <VP-V/modules/control/diagnostics/FrameStamp.h>
 #include <VP-V/modules/control/diagnostics/FrameStampShader.h>
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
+
+#include <libplacebo/d3d11.h>
+#include <libplacebo/renderer.h>
+#include <libplacebo/shaders/custom.h>
 
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -369,6 +375,188 @@ namespace FrameStampTests_ns
 			for (size_t i = 0; i < expected.size(); ++i)
 				Assert::AreEqual(expected[i], withStamp[i].id);
 			Assert::AreEqual(500, withStamp.back().id);
+		}
+	};
+
+	// P8A-14 (PROD-8.2): Real D3D11/WARP compilation, render, download, and FrameStamp::Decode round-trip
+	// of VpFrameStamp::BuildShaderText() across 8-bit, 10-bit, and 16-bit output targets and both ranges.
+	TEST_CLASS(FrameStampShaderWarpTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuShaderStampRoundTripsAcrossBitDepthsAndRanges)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GpuShaderStampRoundTripsAcrossBitDepthsAndRanges)
+		{
+			pl_log_params logParams{};
+			logParams.log_level = PL_LOG_NONE;
+			pl_log log = pl_log_create(PL_API_VER, &logParams);
+			Assert::IsNotNull(log);
+			std::string deviceName;
+			const pl_d3d11_params d3dParams = ExtendedRangeGpuProbe::TestDeviceParams(&deviceName);
+			pl_d3d11 d3d = pl_d3d11_create(log, &d3dParams);
+			Assert::IsNotNull(d3d, L"WARP D3D11 libplacebo device must open");
+			pl_gpu gpu = d3d->gpu;
+			pl_renderer renderer = pl_renderer_create(log, gpu);
+			Assert::IsNotNull(renderer);
+
+			const std::string shaderText = FS::BuildShaderText();
+			const pl_hook* stampHook = pl_mpv_user_shader_parse(gpu, shaderText.c_str(), shaderText.size());
+			Assert::IsNotNull(stampHook, L"FrameStamp BuildShaderText() must compile as a libplacebo user shader");
+
+			struct Cleanup {
+				const pl_hook*& hook;
+				pl_renderer& rend;
+				pl_d3d11& dev;
+				pl_log& lg;
+				~Cleanup() {
+					if (hook) pl_mpv_user_shader_destroy(&hook);
+					if (rend) pl_renderer_destroy(&rend);
+					if (dev) pl_d3d11_destroy(&dev);
+					if (lg) pl_log_destroy(&lg);
+				}
+			} cleanup{ stampHook, renderer, d3d, log };
+
+			const auto caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE);
+			auto findTargetFmt = [&](int bits, size_t texelSize) -> pl_fmt {
+				for (int i = 0; i < gpu->num_formats; ++i)
+				{
+					pl_fmt f = gpu->formats[i];
+					if (f->type == PL_FMT_UNORM && f->num_components == 4 && f->component_depth[0] == bits &&
+						f->host_bits[0] == bits && f->texel_size == texelSize && (f->caps & caps) == caps)
+						return f;
+				}
+				return nullptr;
+			};
+
+			struct TargetSpec { int bits; size_t texelSize; pl_fmt fmt; };
+			const TargetSpec targets[] = {
+				{ 8, 4, findTargetFmt(8, 4) },
+				{ 10, 4, findTargetFmt(10, 4) },
+				{ 16, 8, findTargetFmt(16, 8) },
+			};
+
+			pl_fmt srcFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsNotNull(srcFmt);
+
+			const int heights[] = { 270, 541 };   // integer u=1.0 and fractional u=541/270
+			const uint64_t word = FS::Word(FS::kKindOutput, 27, 0x13579BDFu);
+			for (int i = 0; i < stampHook->num_parameters; ++i)
+			{
+				if (std::strcmp(stampHook->parameters[i].name, "stamp_hi") == 0)
+					stampHook->parameters[i].data->u = FS::WordHi(word);
+				else if (std::strcmp(stampHook->parameters[i].name, "stamp_lo") == 0)
+					stampHook->parameters[i].data->u = FS::WordLo(word);
+			}
+
+			int testedConfigs = 0;
+			for (const TargetSpec& ts : targets)
+			{
+				Assert::IsNotNull(ts.fmt, L"WARP must support 8/10/16-bit RGBA UNORM renderable+readable target");
+				for (int h : heights)
+				{
+					const int w = static_cast<int>(std::floor(h * 16.0 / 9.0 + 0.5)) & ~1;
+					std::vector<uint8_t> srcData(static_cast<size_t>(w) * h * 4, 128u);
+					pl_tex_params sp{};
+					sp.w = w; sp.h = h; sp.format = srcFmt; sp.sampleable = true; sp.initial_data = srcData.data();
+					pl_tex srcTex = pl_tex_create(gpu, &sp);
+					Assert::IsNotNull(srcTex);
+
+					pl_tex_params tp{};
+					tp.w = w; tp.h = h; tp.format = ts.fmt; tp.renderable = true; tp.host_readable = true;
+					tp.blit_dst = (ts.fmt->caps & PL_FMT_CAP_BLITTABLE) != 0;
+					pl_tex dstTex = pl_tex_create(gpu, &tp);
+					Assert::IsNotNull(dstTex);
+
+					for (bool fullRange : { true, false })
+					{
+						pl_frame img{};
+						img.num_planes = 1;
+						img.planes[0].texture = srcTex;
+						img.planes[0].components = 3;
+						for (int c = 0; c < 3; ++c) img.planes[0].component_mapping[c] = c;
+						img.repr.sys = PL_COLOR_SYSTEM_RGB;
+						img.repr.levels = PL_COLOR_LEVELS_FULL;
+						img.repr.bits.sample_depth = 8; img.repr.bits.color_depth = 8;
+						img.color.primaries = PL_COLOR_PRIM_BT_709;
+						img.color.transfer = PL_COLOR_TRC_GAMMA22;
+
+						pl_frame out{};
+						out.num_planes = 1;
+						out.planes[0].texture = dstTex;
+						out.planes[0].components = 3;
+						for (int c = 0; c < 3; ++c) out.planes[0].component_mapping[c] = c;
+						out.repr.sys = PL_COLOR_SYSTEM_RGB;
+						out.repr.levels = fullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
+						out.repr.bits.sample_depth = ts.bits; out.repr.bits.color_depth = ts.bits;
+						out.color.primaries = PL_COLOR_PRIM_BT_709;
+						out.color.transfer = PL_COLOR_TRC_GAMMA22;
+
+						pl_render_params rparams = pl_render_default_params;
+						rparams.dither_params = nullptr;
+						rparams.error_diffusion = nullptr;
+						rparams.hooks = &stampHook;
+						rparams.num_hooks = 1;
+
+						const float clearBlack[3] = { 0.0f, 0.0f, 0.0f };
+						pl_frame_clear(gpu, &out, clearBlack);
+						Assert::IsTrue(pl_render_image(renderer, &img, &out, &rparams), L"pl_render_image with stamp hook must succeed");
+						pl_gpu_finish(gpu);
+
+						std::vector<uint8_t> raw(static_cast<size_t>(w) * h * ts.texelSize, 0);
+						pl_tex_transfer_params dl{};
+						dl.tex = dstTex;
+						dl.ptr = raw.data();
+						Assert::IsTrue(pl_tex_download(gpu, &dl), L"pl_tex_download must succeed");
+
+						std::vector<uint32_t> luma(static_cast<size_t>(w) * h, 0);
+						for (size_t px = 0; px < luma.size(); ++px)
+						{
+							if (ts.bits == 8)
+								luma[px] = raw[px * 4];
+							else if (ts.bits == 10)
+							{
+								uint32_t packed = 0;
+								std::memcpy(&packed, raw.data() + px * 4, sizeof(packed));
+								luma[px] = packed & 0x3FFu;
+							}
+							else
+							{
+								uint16_t ch = 0;
+								std::memcpy(&ch, raw.data() + px * 8, sizeof(ch));
+								luma[px] = ch;
+							}
+						}
+
+						const FS::Result decoded = FS::Decode(luma.data(), w, h, w, ts.bits, Corner::Output, 0.0);
+						Assert::IsTrue(decoded.found, L"GPU OUTPUT stamp must decode at zero search offset");
+						Assert::AreEqual(word, decoded.word, L"decoded 64-bit stamp word must match exactly");
+						Assert::AreEqual(FS::kKindOutput, decoded.kind);
+						Assert::AreEqual(27, decoded.aux);
+						Assert::AreEqual(uint32_t(0x13579BDFu), decoded.index);
+
+						// Mandatory negative control: invert one data cell (row 1, col 0) -> CRC-16 MUST reject it.
+						const double u = FS::UnitOf(h);
+						double bx = 0.0, by = 0.0;
+						FS::BlockOrigin(w, h, Corner::Output, bx, by);
+						const int x0 = FS::PixStart(bx + 1.0 * u);
+						const int x1 = FS::PixStart(bx + 2.0 * u);
+						const int y0 = FS::PixStart(by + 2.0 * u);
+						const int y1 = FS::PixStart(by + 3.0 * u);
+						const uint32_t maxCode = (1u << ts.bits) - 1u;
+						for (int cy = y0; cy < y1; ++cy)
+							for (int cx = x0; cx < x1; ++cx)
+								luma[static_cast<size_t>(cy) * w + cx] = maxCode - luma[static_cast<size_t>(cy) * w + cx];
+						const FS::Result corrupted = FS::Decode(luma.data(), w, h, w, ts.bits, Corner::Output, 0.0);
+						Assert::IsFalse(corrupted.found, L"negative control: flipping 1 rendered data cell must fail CRC-16");
+						++testedConfigs;
+					}
+
+					pl_tex_destroy(gpu, &dstTex);
+					pl_tex_destroy(gpu, &srcTex);
+				}
+			}
+			Assert::AreEqual(12, testedConfigs, L"all 3 bit depths x 2 heights x 2 ranges must execute");
 		}
 	};
 }

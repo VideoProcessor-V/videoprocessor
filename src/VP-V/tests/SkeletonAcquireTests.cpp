@@ -35,11 +35,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -368,7 +370,7 @@ namespace SkeletonAcquireTestsNs
 		}
 
 		// 3b. GPU budget (reserved before the fill), ledger grant, and the fence-aware retire of a GPU spot under a read.
-		TEST_METHOD(GpuBudgetGrantAndFenceRetire)
+		TEST_METHOD(DeviceBudgetGrantAndFenceRetire)
 		{
 			SkeletonMemo m;
 			m.SetNames(nullptr);
@@ -587,9 +589,6 @@ namespace SkeletonAcquireTestsNs
 		// that has an owner GPU device attached keeps GPU presence: the non-view GPU owner fill is served, not refused
 		// NoGpuDispatcher. The memo's device is attached BEFORE the bind (the attach-after-bind order is the SkeletonModule's: P2b).
 		// Category Cpu: hardware-free (a fake IOwnerGpuDevice; no device).
-		BEGIN_TEST_METHOD_ATTRIBUTE(BindKeepsPresenceWithAnOwnerDevice)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(BindKeepsPresenceWithAnOwnerDevice)
 		{
 			struct FakeDevice : IOwnerGpuDevice
@@ -646,10 +645,7 @@ namespace SkeletonAcquireTestsNs
 		// PlanNoLaneGpu / QueryCard.
 		// Category Cpu: hardware-free (fake pl_gpu pointer used for presence only, SetCardForTesting
 		// avoids DXGI QueryCard).
-		BEGIN_TEST_METHOD_ATTRIBUTE(MemoForKeepsNoLaneGpuPlanningOnRenderThreadBegin)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(MemoForKeepsNoLaneGpuPlanningOnRenderThreadBegin)
+		TEST_METHOD(MemoForKeepsNoLaneDevicePlanningOnRenderThreadBegin)
 		{
 			namespace RE = RendererExtension;
 
@@ -927,9 +923,6 @@ namespace SkeletonAcquireTestsNs
 
 		// K#1 Test 1: CopyPublished MUST reject stale-epoch entries immediately after BumpEpoch (before OnSeal)
 		// and resume serving once re-filled in the new epoch.
-		BEGIN_TEST_METHOD_ATTRIBUTE(CopyPublishedRejectsStaleEpochEntryAfterBumpEpoch)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(CopyPublishedRejectsStaleEpochEntryAfterBumpEpoch)
 		{
 			SkeletonMemo m;
@@ -980,9 +973,6 @@ namespace SkeletonAcquireTestsNs
 		// K#1 Test 2: a waiter blocked in cv_.wait on an in-flight Filling entry from an older epoch MUST NOT receive
 		// the stale payload once BumpEpoch advances the epoch; it moves the stale entry to stale_, retries in the new
 		// epoch, and leaves CpuBytes/GpuBytes accounting exact (zero underflow or double-subtract).
-		BEGIN_TEST_METHOD_ATTRIBUTE(WaiterOnInFlightFillRetriesInNewEpochAfterBumpEpoch)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(WaiterOnInFlightFillRetriesInNewEpochAfterBumpEpoch)
 		{
 			SkeletonMemo m;
@@ -1085,9 +1075,6 @@ namespace SkeletonAcquireTestsNs
 
 		// K#2 parity test: single-pass OnSeal(10) matches all three predicates (frameScoped, epoch != ep,
 		// seq < EdgeLocked(seq, e.keep)), retires fence-guarded GPU entries, and preserves exact bytes/counters.
-		BEGIN_TEST_METHOD_ATTRIBUTE(OnSealSinglePassMatchesAllThreePredicates)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(OnSealSinglePassMatchesAllThreePredicates)
 		{
 			SkeletonMemo m;
@@ -1459,10 +1446,7 @@ namespace SkeletonAcquireTestsNs
 		// get none; its textures are accounted against the fill's reserve (refused above it, counted, worded with the decline); it is
 		// worded; without a device it allocates nothing and says so.
 		// Category Cpu: the name says GPU, the body is hardware-free (a fake IOwnerGpuDevice; no device).
-		BEGIN_TEST_METHOD_ATTRIBUTE(OwnerGpuContextIsSanctionedAndAccounted)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(OwnerGpuContextIsSanctionedAndAccounted)
+		TEST_METHOD(OwnerDeviceContextIsSanctionedAndAccounted)
 		{
 			struct FakeDevice : IOwnerGpuDevice
 			{
@@ -1575,10 +1559,7 @@ namespace SkeletonAcquireTestsNs
 
 		// R2: the context on its own: closed = nothing; an empty shape is refused; the grant is cumulative.
 		// Category Cpu: the name says GPU, the body is hardware-free (a counting fake IOwnerGpuDevice; no device).
-		BEGIN_TEST_METHOD_ATTRIBUTE(OwnerGpuContextClosesAndAccumulates)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(OwnerGpuContextClosesAndAccumulates)
+		TEST_METHOD(OwnerDeviceContextClosesAndAccumulates)
 		{
 			struct CountingDevice : IOwnerGpuDevice
 			{
@@ -1613,10 +1594,7 @@ namespace SkeletonAcquireTestsNs
 		// R19-27 (C5 MUST-2): the context carries the device's compute shared-memory limit, so a fill's kernels check their need
 		// without naming the device. Open: the device's figure; closed or no device: 0; a device that does not say: 0 (the default).
 		// Category Cpu: hardware-free (fake IOwnerGpuDevice implementations; no device).
-		BEGIN_TEST_METHOD_ATTRIBUTE(OwnerGpuContextCarriesTheSharedMemoryLimit)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(OwnerGpuContextCarriesTheSharedMemoryLimit)
+		TEST_METHOD(OwnerDeviceContextCarriesTheSharedMemoryLimit)
 		{
 			struct SayingDevice : IOwnerGpuDevice
 			{
@@ -1828,10 +1806,7 @@ namespace SkeletonAcquireTestsNs
 		//  - POD1-H3: BumpEpoch / Clear / backward sequence restart reset presented_ so QueueWindow never collapses.
 		//  - POD1-H6: G2(b) Entry::Ready cache hit calls Served(id) so stale LastCause clears cleanly.
 		//  - POD1-M2: stale GPU entries evicted across BumpEpoch defer destruction via retired_ while readFence > completed.
-		BEGIN_TEST_METHOD_ATTRIBUTE(SkeletonMemoRestartResetCacheHitServedAndStaleGpuFenceRetire)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(SkeletonMemoRestartResetCacheHitServedAndStaleGpuFenceRetire)
+		TEST_METHOD(SkeletonMemoRestartResetCacheHitServedAndStaleDeviceFenceRetire)
 		{
 			// 1. POD1-H6: G2(b) cache hit clears stale LastCause (negative control: before hit, LastCause is non-empty).
 			{
@@ -1938,6 +1913,61 @@ namespace SkeletonAcquireTestsNs
 				memo.OnSeal(12);
 				Assert::IsTrue(firstDestroyed, L"POD1-M2: retired stale GPU spot destroyed once readFence completes");
 			}
+		}
+
+		// B6 L-1: Discard(seq) while a fill is in flight marks that key released so a concurrent Acquire
+		// receives FrameReleased instead of spawning a second redundant producer.
+		TEST_METHOD(DiscardInFlightFillBlocksRedundantSecondProducer)
+		{
+			SkeletonMemo memo;
+			std::mutex m;
+			std::condition_variable cv;
+			bool entered = false;
+			bool release = false;
+			std::atomic<int> starts{ 0 };
+
+			OwnerFill fill;
+			fill.fill = [&](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& out) {
+				starts.fetch_add(1);
+				{
+					std::unique_lock<std::mutex> lk(m);
+					entered = true;
+					cv.notify_all();
+					cv.wait_for(lk, std::chrono::seconds(2), [&]() { return release; });
+				}
+				out.bytes.assign(8u, 0x7Eu);
+				return true;
+			};
+			Assert::IsTrue(memo.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, fill) == SkeletonMemo::Registration::Registered);
+
+			// Start fill #1 on a worker thread and wait until it is actively in flight.
+			AcquireResult r1;
+			std::thread t1([&]() { r1 = memo.Acquire(kP10GrainSplit, 42u, AcquireForm::Cpu); });
+			{
+				std::unique_lock<std::mutex> lk(m);
+				Assert::IsTrue(cv.wait_for(lk, std::chrono::seconds(2), [&]() { return entered; }), L"fill entered");
+			}
+
+			// Discard seq 42 while fill #1 is in flight, then issue a concurrent Acquire for seq 42.
+			memo.Discard(42u);
+			const AcquireResult r2 = memo.Acquire(kP10GrainSplit, 42u, AcquireForm::Cpu);
+			Assert::IsFalse(r2.Ok(), L"concurrent Acquire after in-flight Discard must not run a second producer");
+			Assert::IsTrue(r2.cause == AcquireCause::FrameReleased, L"in-flight Discard reports FrameReleased");
+			Assert::AreEqual(1, starts.load(), L"producer must have started only once");
+
+			// Release fill #1 so t1 finishes cleanly.
+			{
+				std::lock_guard<std::mutex> lk(m);
+				release = true;
+			}
+			cv.notify_all();
+			t1.join();
+			Assert::AreEqual(1, starts.load(), L"no second producer ran after join");
+
+			// Negative control: an unaffected frame (seq 43) still fills normally.
+			const AcquireResult r3 = memo.Acquire(kP10GrainSplit, 43u, AcquireForm::Cpu);
+			Assert::IsTrue(r3.Ok() && r3.status == AcquireStatus::FilledAtRead, L"negative control: non-discarded seq fills");
+			Assert::AreEqual(2, starts.load());
 		}
 	};
 }

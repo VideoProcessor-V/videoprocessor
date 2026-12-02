@@ -16,6 +16,7 @@
 #include <QAbstractSpinBox>
 #include <QComboBox>
 #include <QCoreApplication>
+#include <QDoubleSpinBox>
 #include <QEvent>
 #include <QFile>
 #include <QFontDatabase>
@@ -457,6 +458,34 @@ namespace
 				"CUI-M1: clearing argyll_path must leave spectral_correction UTF-8 bytes intact");
 		}
 	}
+
+	// B8 L-1: HDR (PQ) verify is unreachable on SDR-only output policy, so its run-kind item and two controls
+	// must be visibly disabled with an explicit SDR-only tooltip, while standard calibration remains enabled.
+	void testHdrVerifyDisabledWithSdrOnlyReason()
+	{
+		Vpv::RegisterConfigProviders();
+		QTemporaryDir dir;
+		ConfigEditorWindow window(writeFixture(dir), 0, true);
+		auto* runKind = window.findChild<QComboBox*>(QStringLiteral("calibration.wizard.kind"));
+		require(runKind != nullptr && runKind->count() >= 4, "B8 L-1: calibration.wizard.kind combo missing");
+		const int hdrIdx = runKind->findData(QStringLiteral("hdr_verify"));
+		require(hdrIdx >= 0, "B8 L-1: hdr_verify entry missing from calibration.wizard.kind");
+		require(runKind->itemData(hdrIdx, Qt::UserRole - 1).toInt() == 0,
+			"B8 L-1: hdr_verify combo item must be disabled on SDR-only output");
+		require(runKind->itemData(hdrIdx, Qt::ToolTipRole).toString().contains(QStringLiteral("SDR")),
+			"B8 L-1: hdr_verify combo item tooltip must explain SDR-only output policy");
+		// Negative control: calibration run-kind item remains selectable.
+		const int calIdx = runKind->findData(QStringLiteral("calibration"));
+		require(calIdx >= 0 && runKind->itemData(calIdx, Qt::UserRole - 1) != QVariant(0),
+			"B8 L-1 negative control: Display calibration item must stay enabled");
+
+		auto* hdrCurve = window.findChild<QComboBox*>(QStringLiteral("config.calibration.hdr_verify_tone_curve"));
+		auto* hdrPeak = window.findChild<QDoubleSpinBox*>(QStringLiteral("config.calibration.hdr_verify_source_peak"));
+		require(hdrCurve != nullptr && !hdrCurve->isEnabled() && hdrCurve->toolTip().contains(QStringLiteral("SDR")),
+			"B8 L-1: hdr_verify_tone_curve must be disabled with SDR-only tooltip");
+		require(hdrPeak != nullptr && !hdrPeak->isEnabled() && hdrPeak->toolTip().contains(QStringLiteral("SDR")),
+			"B8 L-1: hdr_verify_source_peak must be disabled with SDR-only tooltip");
+	}
 }
 
 int RunCalibrationPageTests(const std::function<int(const char*, const std::function<void()>&)>& run,
@@ -472,5 +501,6 @@ int RunCalibrationPageTests(const std::function<int(const char*, const std::func
 	failures += run("CalibrationPageTests: Unit 3 Setup & Wizard and Advanced tabs with collapsed transcripts", testCalibrationSetupAndAdvancedTabsAndCollapsedTranscripts);
 	failures += run("CalibrationPageTests: CUI minimum viewport 760x540 fit across tabs", testCalibrationMinimumViewport760x540Fit);
 	failures += run("CalibrationPageTests: CUI-M1 bindTextFn UTF-8 round-trip without local8Bit corruption", testCalibrationBindTextUtf8RoundTrip);
+	failures += run("CalibrationPageTests: B8 L-1 HDR verify controls disabled on SDR-only output", testHdrVerifyDisabledWithSdrOnlyReason);
 	return failures;
 }

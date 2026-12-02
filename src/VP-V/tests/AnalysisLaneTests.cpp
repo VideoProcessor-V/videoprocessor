@@ -1036,7 +1036,7 @@ namespace AnalysisLaneTestsNs
 
 		// 18. M3: a GPU-compute job's chunk is predicted by its device cost: a 3 ms job at a 1 ms cap is
 		// split, each chunk predicted <= the cap, and a 0.5 ms gap runs none of it.
-		TEST_METHOD(GpuChunkPredictionKeepsSmallGapsEmpty)
+		TEST_METHOD(DeviceChunkPredictionKeepsSmallGapsEmpty)
 		{
 			Rig r;
 			r.consumers.clear();
@@ -3232,9 +3232,6 @@ namespace AnalysisLaneTestsNs
 		// kContinuity advance (backlog flush / drift drop) with zero live recompute, while same-input negative
 		// controls prove (a) temporal kP2VectorPair still rejects with StampMismatch on the exact same kContinuity
 		// advance, and (b) kP4SourceStats still rejects with StampMismatch on a kFull advance.
-		BEGIN_TEST_METHOD_ATTRIBUTE(P4SourceStatsAcceptsAcrossContinuityAdvanceWhileP2AndFullReject)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(P4SourceStatsAcceptsAcrossContinuityAdvanceWhileP2AndFullReject)
 		{
 			Rig r;
@@ -3294,9 +3291,6 @@ namespace AnalysisLaneTestsNs
 		//       bytes with zero duplicate P1/P4 recomputation, and
 		//   (c) same-input negative control: a discontinuity rebuild (kRebuildFull) clears carried bytes and
 		//       never serves stale pre-discontinuity data.
-		BEGIN_TEST_METHOD_ATTRIBUTE(ReconfigureCarriesPublishedP1AndHistoryP4WithoutOffThreadMissOrRecompute)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(ReconfigureCarriesPublishedP1AndHistoryP4WithoutOffThreadMissOrRecompute)
 		{
 			Rig r(32);
@@ -3420,9 +3414,6 @@ namespace AnalysisLaneTestsNs
 		// ComputeCpuOwnerForm. ComputeCpuOwnerForm must reuse the valid stamp-matching Published slot
 		// (zero duplicate U3/U6/lane:1/lane:5 compute), while rejecting any Published slot whose stamp
 		// no longer matches the Indicator (same-input negative control).
-		BEGIN_TEST_METHOD_ATTRIBUTE(ComputeCpuOwnerFormReusesUnsealedPublishedSkippedFrameAndRejectsStaleStamp)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(ComputeCpuOwnerFormReusesUnsealedPublishedSkippedFrameAndRejectsStaleStamp)
 		{
 			Rig r(32);
@@ -3591,6 +3582,78 @@ namespace AnalysisLaneTestsNs
 			Assert::IsTrue(sawPinnedKeepAlive.load(std::memory_order_acquire),
 				L"HIGH-1: ComputeCpuOwnerForm must pin SourceFrameView::keepAlive for seq != renderSeq_");
 			Assert::IsTrue(evictedDuringCompute.load(std::memory_order_acquire));
+		}
+
+		// B6 H-1 / M-3: When OverloadArbiter enters FillOff (!optionalFillsAllowed_), the seal fill lambda MUST decline
+		// optional Fill-class products instead of executing them synchronously on the render thread, and SkeletonMemo
+		// MUST decline JobClass::Fill owner fills (such as P6 entrance-ahead) as RegulatorDropped.
+		TEST_METHOD(FillOffDeclinesOptionalFillAtSealWithZeroRenderThreadWork)
+		{
+			Rig r;
+			r.AddFill(true);
+			r.lane.SetOptionalFillProducts({ kP5MonitorTiles });
+			r.lane.SetOptionalFillsAllowed(false);
+			Assert::AreEqual(uint32_t(kRebuildFirst), r.Configure(LaneSettings::Mode::On, false, 1));
+
+			// Prime seq = 1 so P1 (lag-1 ancestor of P5) is sealed before testing P5 at seq = 2.
+			r.lane.OnSourceFrame(r.View(1));
+			(void)r.Begin(1);
+			Assert::AreEqual(0, r.p5Live.load(), L"B6 H-1: zero P5 live fills on prime frame 1 under FillOff");
+
+			// Feed seq = 2 without pumping workers so P1 is sealed for seq 1 and live-filled for seq 2 (missing == 0 for P5),
+			// meaning any non-declined P5 would have to live-fill synchronously on the render thread at seal.
+			r.lane.OnSourceFrame(r.View(2));
+			const std::vector<ProductFrameResult> resOff = r.lane.OnRenderStart(2, 4000);
+			bool sawP5Declined = false;
+			for (const ProductFrameResult& pf : resOff)
+			{
+				if (pf.id == kP5MonitorTiles)
+				{
+					Assert::IsFalse(pf.liveFilled, L"FillOff must NOT live-fill optional product P5 on the render thread");
+					Assert::IsTrue(pf.final == SealOutcome::Unavailable && pf.finalReason == SealReason::FillDeclined,
+						L"FillOff must decline optional product P5 visibly at seal");
+					sawP5Declined = true;
+				}
+			}
+			Assert::IsTrue(sawP5Declined, L"P5 must be present in the seal result");
+			Assert::AreEqual(0, r.p5Live.load(), L"B6 H-1: zero render-thread live fills of P5 under FillOff");
+			Assert::IsTrue(r.lane.RegulatorDropped(kP5MonitorTiles), L"RegulatorDropped reflects FillOff for optional fill");
+
+			// Mandatory negative control: re-enable FillOn on the exact same stream without pumping workers -> P5 live-fills at seal.
+			r.lane.SetOptionalFillsAllowed(true);
+			r.lane.OnSourceFrame(r.View(3));
+			const std::vector<ProductFrameResult> resOn = r.lane.OnRenderStart(3, 4000);
+			bool sawP5Live = false;
+			for (const ProductFrameResult& pf : resOn)
+				if (pf.id == kP5MonitorTiles)
+					sawP5Live = pf.liveFilled;
+			Assert::IsTrue(sawP5Live, L"negative control: FillOn live-fills P5 at seal when not pumped ahead");
+			Assert::AreEqual(1, r.p5Live.load(), L"negative control: FillOn ran P5 live fill once");
+
+			// B6 M-3: SkeletonMemo declines JobClass::Fill owner fills (e.g., P6 entrance-ahead) under FillOff.
+			SkeletonMemo memo;
+			std::atomic<int> p6Calls{ 0 };
+			OwnerFill p6Fill;
+			p6Fill.jobClass = JobClass::Fill;
+			p6Fill.fill = [&p6Calls](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& out) {
+				p6Calls.fetch_add(1);
+				out.bytes.assign(16u, 0x5Au);
+				return true;
+			};
+			Assert::IsTrue(memo.RegisterOwnerFill(kP6EntranceAhead, AcquireForm::Cpu,
+				SkeletonMemo::OwnerUnitOf(kP6EntranceAhead), p6Fill) == SkeletonMemo::Registration::Registered);
+
+			memo.SetOptionalFillsAllowed(false);
+			const AcquireResult shedP6 = memo.Acquire(kP6EntranceAhead, 10u, AcquireForm::Cpu);
+			Assert::IsFalse(shedP6.Ok(), L"FillOff must shed JobClass::Fill owner fill P6");
+			Assert::IsTrue(shedP6.cause == AcquireCause::RegulatorDropped, L"FillOff P6 decline reports RegulatorDropped");
+			Assert::AreEqual(0, p6Calls.load(), L"FillOff must execute 0 P6 owner fills");
+
+			// Negative control: restoring FillOn permits the exact same JobClass::Fill owner fill.
+			memo.SetOptionalFillsAllowed(true);
+			const AcquireResult okP6 = memo.Acquire(kP6EntranceAhead, 10u, AcquireForm::Cpu);
+			Assert::IsTrue(okP6.Ok() && okP6.status == AcquireStatus::FilledAtRead, L"negative control: FillOn runs P6 fill");
+			Assert::AreEqual(1, p6Calls.load(), L"negative control: FillOn executed P6 fill once");
 		}
 	};
 }

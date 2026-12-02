@@ -20,6 +20,7 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/tests/support/DvTunnelReferenceEncoder.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <dv_loopback/DvLoopbackHarness.h>
 #include <cmath>
 
@@ -55,12 +56,18 @@ namespace Tests
 			return out;
 		}
 
-		// The external RPU corpus (opt-in): VP_TEST_DV_RPU_DIR, else D:\testclips\dv\rpu.
+		// Opt-in external RPU corpus folder (Category("Corpus") only): VP_TEST_CORPUS_DIR/dv/rpu or VP_TEST_DV_RPU_DIR.
 		std::string CorpusFolder()
 		{
 			std::string dir = Env("VP_TEST_DV_RPU_DIR");
 			if (dir.empty())
-				dir = "D:\\testclips\\dv\\rpu";
+			{
+				const std::string root = Env("VP_TEST_CORPUS_DIR");
+				if (!root.empty())
+					dir = root + "\\dv\\rpu";
+			}
+			if (dir.empty())
+				return std::string();
 			const DWORD a = GetFileAttributesA(dir.c_str());
 			return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) ? dir : std::string();
 		}
@@ -556,14 +563,8 @@ namespace Tests
 				" decoded, " + std::to_string(s.failures) + " failures " + s.first + "\n").c_str());
 			Assert::AreEqual<size_t>(0, s.failures, std::wstring(s.first.begin(), s.first.end()).c_str());
 
-			// Every real RPU (committed fixtures and, when present, the corpus).
-			std::vector<std::string> files = Files(FixtureFolder(), "*.dm.txt");
-			const std::string corpus = CorpusFolder();
-			if (!corpus.empty())
-			{
-				const std::vector<std::string> more = Files(corpus, "*.dm.txt");
-				files.insert(files.end(), more.begin(), more.end());
-			}
+			// Committed real-RPU fixtures only in Cpu lane (external corpus split to RealRpuCorpusAnchorsMatch).
+			const std::vector<std::string> files = Files(FixtureFolder(), "*.dm.txt");
 			size_t frames = 0, decoded = 0, dms = 0, limited = 0;
 			double worstZero = -1e9;
 			for (const std::string& file : files)
@@ -597,18 +598,11 @@ namespace Tests
 			Assert::IsTrue(decoded > 0);
 		}
 
-		// The committed real-RPU fixtures (and, when present, the whole RPU
-		// corpus): dovi_tool's reading survives the tunnel and VP's decode.
+		// Committed real-RPU fixtures only in Cpu lane (external corpus split to RealRpuCorpusAnchorsMatch).
 		TEST_METHOD(RealRpuMetadataDecodesAsDoviToolReadsIt)
 		{
-			std::vector<std::string> files = Files(FixtureFolder(), "*.dm.txt");
+			const std::vector<std::string> files = Files(FixtureFolder(), "*.dm.txt");
 			Assert::IsFalse(files.empty(), L"test-fixtures/dv-rpu has no .dm.txt files");
-			const std::string corpus = CorpusFolder();
-			if (!corpus.empty())
-			{
-				const std::vector<std::string> more = Files(corpus, "*.dm.txt");
-				files.insert(files.end(), more.begin(), more.end());
-			}
 			size_t frames = 0, multi = 0, rejected = 0;
 			for (const std::string& file : files)
 			{
@@ -626,20 +620,14 @@ namespace Tests
 			Assert::IsTrue(multi > 0, L"real metadata exercised multi-packet DMs");
 		}
 
-		// The RPU CRC-32 with the standard algorithm, over the committed RPU
-		// fixtures and (opt-in) the corpus. dovi_tool's malformed regression
-		// fixtures named *end_crc32* are reported, not required to pass.
+		// The RPU CRC-32 with the standard algorithm, over the committed RPU fixtures (external corpus split out).
+		// dovi_tool's malformed regression fixtures named *end_crc32* are reported, not required to pass.
 		TEST_METHOD(RpuCrc32MatchesTheStandardAlgorithm)
 		{
-			std::vector<std::string> files = Files(FixtureFolder(), "*.bin");
-			const std::string corpus = CorpusFolder();
-			if (!corpus.empty())
-			{
-				const std::vector<std::string> more = Files(corpus, "*.bin");
-				files.insert(files.end(), more.begin(), more.end());
-			}
+			const std::vector<std::string> files = Files(FixtureFolder(), "*.bin");
 			Assert::IsFalse(files.empty());
 			size_t checked = 0, failed = 0;
+			bool checkedNegativeControl = false;
 			for (const std::string& file : files)
 			{
 				std::ifstream in(file, std::ios::binary);
@@ -660,11 +648,59 @@ namespace Tests
 						Logger::WriteMessage((file + ": CRC mismatch" + (odd ? " (malformed regression fixture)" : "") + "\n").c_str());
 						Assert::IsTrue(odd, std::wstring(file.begin(), file.end()).c_str());
 					}
+					else if (!checkedNegativeControl && end > 6)
+					{
+						// Mandatory negative control (Rule 3): flipping 1 bit in a valid RPU payload MUST fail CRC-32.
+						std::vector<uint8_t> corrupt = rpu;
+						corrupt[2] ^= 0x01u;
+						Assert::AreNotEqual(stored, Crc32(corrupt, 1, end - 4),
+							L"negative control: corrupted RPU payload must fail CRC-32 check");
+						checkedNegativeControl = true;
+					}
 				}
 			}
+			Assert::IsTrue(checkedNegativeControl, L"negative control must have executed on a valid RPU payload");
 			Logger::WriteMessage(("RPU CRC-32 checked: " + std::to_string(checked) + ", mismatches in malformed fixtures: " +
 				std::to_string(failed) + "\n").c_str());
 			Assert::IsTrue(checked > 0);
+		}
+
+		// P7-11 (05-#17): external RPU corpus replay split cleanly into opt-in Corpus lane (zero Cpu filesystem probe).
+		BEGIN_TEST_METHOD_ATTRIBUTE(RealRpuCorpusAnchorsMatch)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RealRpuCorpusAnchorsMatch)
+		{
+			const std::string corpus = CorpusFolder();
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus,
+				"RealRpuCorpusAnchorsMatch", !corpus.empty(),
+				"set VP_TEST_CORPUS_DIR or VP_TEST_DV_RPU_DIR to run the external DV RPU corpus"))
+				return;
+			const std::vector<std::string> dmFiles = Files(corpus, "*.dm.txt");
+			Assert::IsFalse(dmFiles.empty(), L"external RPU corpus directory contains no .dm.txt files");
+			for (const std::string& file : dmFiles)
+			{
+				const AnchorResult r = RunAnchor(file);
+				Assert::AreEqual<size_t>(0, r.mismatches, std::wstring(file.begin(), file.end()).c_str());
+			}
+			const std::vector<std::string> binFiles = Files(corpus, "*.bin");
+			for (const std::string& file : binFiles)
+			{
+				std::ifstream in(file, std::ios::binary);
+				const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+				const bool odd = file.find("end_crc32") != std::string::npos;
+				for (const std::vector<uint8_t>& rpu : RpuPayloads(bytes))
+				{
+					if (rpu.size() < 6 || rpu[0] != 0x19)
+						continue;
+					const size_t end = rpu.back() == 0x80 ? rpu.size() - 1 : rpu.size();
+					const uint32_t stored = (uint32_t(rpu[end - 4]) << 24) | (uint32_t(rpu[end - 3]) << 16) |
+						(uint32_t(rpu[end - 2]) << 8) | rpu[end - 1];
+					const bool ok = Crc32(rpu, 1, end - 4) == stored;
+					if (!ok)
+						Assert::IsTrue(odd, std::wstring(file.begin(), file.end()).c_str());
+				}
+			}
 		}
 	};
 }

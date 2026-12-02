@@ -56,7 +56,7 @@ namespace CameraSettingsTestsNs
 		s.labelsGpu = true;
 		s.meas.modelGlobal = s.meas.guidedCandidate = s.meas.narrowWindow = s.meas.e1Skip = s.meas.staticGate = true;
 		s.meas.cutSkip = s.meas.fadeNormalised = s.meas.flashBridge = s.meas.temporalSeed = s.meas.tinyMoverRoi = true;
-		s.use.grain = s.use.detail = s.use.dither = s.use.deband = s.use.filler = s.use.dejudder = true;
+		s.use.grain = s.use.detail = s.use.dither = s.use.deband = s.use.filler = s.use.dejudder = s.use.drive = true;
 		return s;
 	}
 
@@ -82,8 +82,8 @@ namespace CameraSettingsTestsNs
 
 		TEST_METHOD(TheKeyListIsComplete)
 		{
-			// 1 + 1 + 1 + 10 measurement switches + 6 consumers; every key validates, and a foreign key is not ours.
-			Assert::AreEqual<size_t>(19, kCameraKeyCount);
+			// 1 + 1 + 1 + 10 measurement switches + 7 consumers; every key validates, and a foreign key is not ours.
+			Assert::AreEqual<size_t>(20, kCameraKeyCount);
 			std::set<std::string> seen;
 			for (size_t i = 0; i < kCameraKeyCount; ++i)
 			{
@@ -135,7 +135,8 @@ namespace CameraSettingsTestsNs
 			struct Case { const char* key; bool UseSwitches::* member; };
 			const Case cases[] = { { "camera_use_grain", &UseSwitches::grain }, { "camera_use_detail", &UseSwitches::detail },
 				{ "camera_use_dither", &UseSwitches::dither }, { "camera_use_deband", &UseSwitches::deband },
-				{ "camera_use_filler", &UseSwitches::filler }, { "camera_use_dejudder", &UseSwitches::dejudder } };
+				{ "camera_use_filler", &UseSwitches::filler }, { "camera_use_dejudder", &UseSwitches::dejudder },
+				{ "camera_use_drive", &UseSwitches::drive } };
 			for (const Case& c : cases)
 			{
 				const CameraSettings s = TempCfg(std::string("[vpv.camera]\n") + c.key + ": on\n").Load();

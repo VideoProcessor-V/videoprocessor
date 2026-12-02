@@ -20,6 +20,9 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 TEST_CLASS(BetaSuite)
 {
 public:
+	BEGIN_TEST_METHOD_ATTRIBUTE(RunBetaSuite)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
 	TEST_METHOD(RunBetaSuite)
 	{
 		char* value = nullptr;

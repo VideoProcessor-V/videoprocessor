@@ -1,3 +1,6 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "CppUnitTest.h"
 
 #include <VP-V/nets/CpuNetExecutor.h>
@@ -9,6 +12,7 @@
 #include <VP-V/nets/NetSha256.h>
 #include <VP-V/nets/NetSettingsHash.h>
 #include <VP-V/core/SlotRegistry.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include "NetTestSupport.h"
 
@@ -288,6 +292,9 @@ namespace NetRunnerTestsNs
 		}
 
 		// ------------------------------------------------------------ real exports
+		BEGIN_TEST_METHOD_ATTRIBUTE(ParsesTheRealExports)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(ParsesTheRealExports)
 		{
 			const char* nets[] = { "A_single_small", "A_motion_small", "C_rebase_refine", "D_hybrid_refine", "B_x2" };
@@ -361,19 +368,25 @@ namespace NetRunnerTestsNs
 				}
 			}
 			Log("parsed " + std::to_string(parsed) + " real packages");
-			if (!parsed) Log("SKIPPED: no export directory present");
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus, "ParsesTheRealExports",
+				parsed > 0, "no net export directory present"))
+				return;
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(CpuReferenceMatchesPyTorch)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(CpuReferenceMatchesPyTorch)
 		{
 			int ran = 0;
+			std::string lastSkip;
 			for (const char* set : kSets)
 			for (const char* caseName : kCases)
 			{
 				const std::string name = std::string(set) + "/" + caseName;
 				RefCase c;
 				std::string skip, err;
-				if (!LoadCase(name, c, &skip)) { Log("SKIPPED " + name + ": " + skip); continue; }
+				if (!LoadCase(name, c, &skip)) { lastSkip = name + ": " + skip; continue; }
 				CpuNetExecutor ex;
 				Assert::IsTrue(RunCase(c, TexFormat::Rgba32f, ex, &err), W(err).c_str());
 				Assert::AreEqual(c.outW, ex.Output().width, W(name).c_str());
@@ -404,13 +417,21 @@ namespace NetRunnerTestsNs
 				++ran;
 			}
 			Log("ran " + std::to_string(ran) + " PyTorch reference cases");
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus, "CpuReferenceMatchesPyTorch",
+				ran > 0, lastSkip.empty() ? "no PyTorch reference export cases present" : lastSkip))
+				return;
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(LabelsReachTheNet)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(LabelsReachTheNet)
 		{
 			RefCase c;
 			std::string skip, err;
-			if (!LoadCase("round1/A_single_small_open", c, &skip) && !LoadCase("smoke/A_single_small_open", c, &skip)) { Log("SKIPPED: " + skip); return; }
+			const bool loaded = LoadCase("round1/A_single_small_open", c, &skip) || LoadCase("smoke/A_single_small_open", c, &skip);
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus, "LabelsReachTheNet", loaded, skip))
+				return;
 			// The case's labels as schema v1 values give the same PARAMs the reference used.
 			LabelsV1 l;
 			l.ratioY = 0.5; l.ratioX = 0.5; l.kernel = "lanczos"; l.codec = "HEVC"; l.bppTier = 0.5; l.tenBit = true;
@@ -423,11 +444,16 @@ namespace NetRunnerTestsNs
 			Assert::IsTrue(MaxDiffCodes(ex.Output(), c.expected, c.outW, c.outH) > 1e-4, L"different labels must change A's output");
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(InvalidVectorsUseTheSingleFrameFallback)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(InvalidVectorsUseTheSingleFrameFallback)
 		{
 			RefCase c;
 			std::string skip, err;
-			if (!LoadCase("round1/A_motion_small_open", c, &skip) && !LoadCase("smoke/A_motion_small_open", c, &skip)) { Log("SKIPPED: " + skip); return; }
+			const bool loaded = LoadCase("round1/A_motion_small_open", c, &skip) || LoadCase("smoke/A_motion_small_open", c, &skip);
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus, "InvalidVectorsUseTheSingleFrameFallback", loaded, skip))
+				return;
 			CpuNetExecutor viaState;
 			c.inputs.state.neighboursValid = false;
 			Assert::IsTrue(RunCase(c, TexFormat::Rgba32f, viaState, &err), W(err).c_str());
@@ -546,6 +572,9 @@ namespace NetRunnerTestsNs
 			Assert::IsTrue(r.Summary().find("(+1 more)") != std::string::npos);
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(RealExportFingerprintsAgainstTheRunningPipeline)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(RealExportFingerprintsAgainstTheRunningPipeline)
 		{
 			int checked = 0;
@@ -570,7 +599,9 @@ namespace NetRunnerTestsNs
 				Assert::AreEqual(c.fingerprint.fp16Allowed, CheckFingerprint(c, ctx).match, L"fp16 only where the export proved it");
 				++checked;
 			}
-			if (!checked) Log("SKIPPED: no export directory present");
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus,
+				"RealExportFingerprintsAgainstTheRunningPipeline", checked > 0, "no net export directory present"))
+				return;
 		}
 
 		TEST_METHOD(MismatchEngagesTheFallbackEntry)
@@ -713,7 +744,7 @@ namespace NetRunnerTestsNs
 		}
 
 		// ------------------------------------------------------------ RGB
-		TEST_METHOD(RgbLumaDeltaKeepsChromaAndMatchesTheGpuPass)
+		TEST_METHOD(RgbLumaDeltaKeepsChromaAndMatchesTheDevicePass)
 		{
 			const int w = 5, h = 3;
 			std::vector<float> rgba(static_cast<size_t>(w) * h * 4), before(static_cast<size_t>(w) * h), after(before.size());
@@ -823,20 +854,29 @@ namespace NetRunnerTestsNs
 			RebaseHashSettings r;
 			r.perAxisInverse = false;
 			Assert::AreNotEqual(std::string("99f8db95d09e0db0"), RebaseSettingsHash(r));
-			// The kit's render settings (when this machine has the kit data).
-			std::string text, err;
-			if (ReadTextFile(kKitScalingManifest, text))
-			{
-				Json m;
-				Assert::IsTrue(ParseJson(text, m, &err), W(err).c_str());
-				Assert::AreEqual(std::string("353a5d2176c1b714"), ScalerBlendHash(m["settings"]), L"the round-1 scaling manifest's recorded hash");
-			}
-			else Log("SKIPPED scaler_blend golden: no kit scaling manifest here");
 			const std::map<std::string, std::string> all = SettingsHashes(RebaseHashSettings(), GrainSplitHashSettings(), kKitStageOrderR1, Json(), BoundsHashSettings());
 			Assert::AreEqual(size_t(5), all.size());
 			Assert::AreEqual(std::string("543b07659e0523c9"), all.at("stage_order"));
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(KitScalingManifestHashMatchesGolden)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(KitScalingManifestHashMatchesGolden)
+		{
+			std::string text, err;
+			const bool hasManifest = ReadTextFile(kKitScalingManifest, text);
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus, "KitScalingManifestHashMatchesGolden",
+				hasManifest, "kit scaling manifest absent"))
+				return;
+			Json m;
+			Assert::IsTrue(ParseJson(text, m, &err), W(err).c_str());
+			Assert::AreEqual(std::string("353a5d2176c1b714"), ScalerBlendHash(m["settings"]), L"the round-1 scaling manifest's recorded hash");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(FingerprintIdsRecomputeFromTheRecordedFields)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(FingerprintIdsRecomputeFromTheRecordedFields)
 		{
 			int checked = 0;
@@ -853,7 +893,9 @@ namespace NetRunnerTestsNs
 					Assert::IsFalse(FingerprintIntact(tampered), L"an edited field no longer hashes to the id");
 					++checked;
 				}
-			if (!checked) Log("SKIPPED: no export directory present");
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus, "FingerprintIdsRecomputeFromTheRecordedFields",
+				checked > 0, "no net export directory present"))
+				return;
 		}
 
 		TEST_METHOD(UpstreamKeysCompareOnlyPictureChangingSlots)
@@ -916,10 +958,16 @@ namespace NetRunnerTestsNs
 			Assert::IsTrue(err.find("stage_contract") != std::string::npos, W(err).c_str());
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(StampedRealExportsMatchAMatchingPipeline)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(StampedRealExportsMatchAMatchingPipeline)
 		{
 			std::string probe;
-			if (!ReadTextFile(std::string(kSmokeStaging) + "/export_C_rebase_refine.json", probe)) { Log("SKIPPED: no smoke export here"); return; }
+			const bool hasSmoke = ReadTextFile(std::string(kSmokeStaging) + "/export_C_rebase_refine.json", probe);
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus, "StampedRealExportsMatchAMatchingPipeline",
+				hasSmoke, "no smoke export present"))
+				return;
 			std::string manifestText, err;
 			Json render;
 			if (ReadTextFile(kKitScalingManifest, manifestText)) Assert::IsTrue(ParseJson(manifestText, render, &err));

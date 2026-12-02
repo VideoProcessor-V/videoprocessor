@@ -548,6 +548,8 @@ namespace VideoProcessorTest
 			config.deadband = 0.0;
 			config.cutJump = true;
 			config.brightCutDump = true;
+			Assert::IsFalse(config.cameraUseDrive, L"B8 M-2: cameraUseDrive must default OFF");
+			config.cameraUseDrive = true;
 
 			auto makeStats = [](double apl, double highlight, bool panValid, float panSpeedPx, int width = 1920)
 			{
@@ -911,12 +913,14 @@ namespace VideoProcessorTest
 					L"M-2 negative control: fullRange=true P11 with code 64 must decode above 25.0");
 			}
 
-			// 3. M-3: unknown panFrameWidth <= 0 declines pan damping (NO hardcoded 1920.0);
+			// 3. M-3 + B8 M-2: unknown panFrameWidth <= 0 declines pan damping (NO hardcoded 1920.0);
+			// cameraUseDrive defaults OFF (LastPanDamping == 1.0 even on fast pans); when enabled,
 			// known width uses exact quadratic energy attenuation (kPanThreshold / panNorm)^2 across resolutions.
 			{
-				LedDriveConfig cfg = FadeTestConfig();
-				CompensateController ctrl(cfg);
-				ctrl.Reset(60);
+				LedDriveConfig cfgOff = FadeTestConfig();
+				Assert::IsFalse(cfgOff.cameraUseDrive, L"B8 M-2: cameraUseDrive defaults OFF");
+				CompensateController ctrlOff(cfgOff);
+				ctrlOff.Reset(60);
 
 				auto makePanStats = [](float panPx, int width) {
 					FrameStats s{};
@@ -929,6 +933,26 @@ namespace VideoProcessorTest
 					s.panFrameWidth = width;
 					return s;
 				};
+
+				// Mandatory B8 M-2 negative control: fast pan with default cameraUseDrive=false keeps LastPanDamping == 1.0
+				// and omits pan-damp from log.
+				const ControllerOutput offOut = ctrlOff.Tick(makePanStats(40.0f, 1920), 40.0, nullptr, true, true, true);
+				Assert::AreEqual(1.0, ctrlOff.LastPanDamping(), 1e-12,
+					L"B8 M-2 negative control: cameraUseDrive=false must leave pan damping at 1.0 bit-identically");
+				Assert::IsTrue(offOut.log.find("pan-damp=") == std::string::npos,
+					L"B8 M-2 negative control: cameraUseDrive=false must not report pan-damp in log");
+
+				// Enable cameraUseDrive on the exact same frame -> exact (0.005 / (40/1920))^2 = 0.0576 and visible log tag.
+				LedDriveConfig cfg = FadeTestConfig();
+				cfg.cameraUseDrive = true;
+				CompensateController ctrl(cfg);
+				ctrl.Reset(60);
+				const ControllerOutput onOut = ctrl.Tick(makePanStats(40.0f, 1920), 40.0, nullptr, true, true, true);
+				const double expected1080 = (0.005 / (40.0 / 1920.0)) * (0.005 / (40.0 / 1920.0));
+				Assert::AreEqual(expected1080, ctrl.LastPanDamping(), 1e-6,
+					L"B8 M-2: cameraUseDrive=true on 40 px/frame @ 1920 must equal (0.005 / (40/1920))^2 = 0.0576");
+				Assert::IsTrue(onOut.log.find("pan-damp=") != std::string::npos,
+					L"B8 M-2: active pan damping must appear in controller log");
 
 				ctrl.Tick(makePanStats(80.0f, 0), 40.0, nullptr, true, true);
 				Assert::AreEqual(1.0, ctrl.LastPanDamping(), 1e-12,

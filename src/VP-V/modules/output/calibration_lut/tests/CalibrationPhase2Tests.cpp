@@ -44,7 +44,7 @@ using namespace CalibrationTest;
 
 // Automatic calibration phase 2 (docs/agent-reports/calibration-phase2.md),
 // CPU only: the Dynamic Drive (LED) characterisation run's state machine on a
-// simulated FL35 (flux with hysteresis, CNTR gain with the DMD clip, LED / CNTR
+// simulated Barco ASCII projector (flux with hysteresis, CNTR gain with the DMD clip, LED / CNTR
 // dynamics) with a fake projector and fast sensor - every command within the
 // limits, full light and CNTR 50 restored on completion, cancel, failures and
 // destruction, the crash marker and its recovery through the real driver on a
@@ -107,7 +107,7 @@ namespace
 		"output_gamma: 2.2\r\n"
 		"\r\n"
 		"[projector.default]\r\n"
-		"protocol: barco_ascii   # FL35\r\n"
+		"protocol: barco_ascii   # projector\r\n"
 		"port: COM7\r\n"
 		"cntr_max_usable: 74\r\n"
 		"dmd_clip_cntr: 59\r\n"
@@ -119,7 +119,7 @@ namespace
 		"meter_model: simulated   # dry run\r\n"
 		"warmup_minutes: 0\r\n";
 
-	// ------------------------------------------------- a simulated FL35
+	// ------------------------------------------------- a simulated projector
 
 	// What the projector was told, shared with the test after the run is gone.
 	struct ProjectorLog
@@ -360,7 +360,7 @@ namespace
 			env.vpRoot = folder;
 			env.configPath = config;
 			env.activeColorSection = "Rec709";
-			env.displayName = "FL35";
+			env.displayName = "Projector";
 			ConfigFile cfg;
 			cfg.Load(config, ConfigFile::ReadPolicy::Fresh);
 			run.reset(new LedCharacterizationRun(settings, env, std::move(flaky), 0.002, *screen, clock,
@@ -737,6 +737,45 @@ namespace VideoProcessorTest
 			Assert::IsTrue(FormatLedCfg(r).find("[projector.default]\nflux_table: ") != std::string::npos);
 		}
 
+		// P7-21 (05-#31): corrupt (stuck constant or inverted non-monotonic) meter sweeps must be rejected
+		// before writing a flux_table, contrasted against a monotonic baseline on the exact same step grid.
+		TEST_METHOD(LedCharacterizeRejectsStuckOrNonMonotonicMeterSweep)
+		{
+			auto makeSteps = [](const std::vector<std::pair<int, double>>& pairs)
+			{
+				std::vector<FluxStep> steps;
+				for (const auto& kv : pairs)
+					for (StepDirection d : { StepDirection::Up, StepDirection::Down })
+					{
+						FluxStep s;
+						s.lpw = kv.first;
+						s.direction = d;
+						s.samples = { { 1.0, kv.second }, { 2.0, kv.second } };
+						steps.push_back(s);
+					}
+				return steps;
+			};
+			FluxFitOptions o;
+			o.settledFraction = 1.0;
+			o.referenceLpw = 255;
+
+			// Positive control: monotonic sweep on {60, 100, 180, 255} succeeds and yields a parseable flux_table.
+			const FluxFit monotonic = FitFluxTable(makeSteps({ { 60, 0.25 }, { 100, 0.45 }, { 180, 0.75 }, { 255, 1.00 } }), o);
+			Assert::IsTrue(monotonic.ok, W(monotonic.error).c_str());
+			std::vector<std::pair<double, double>> parsed;
+			Assert::IsTrue(LedDrive::ParseFluxTable(monotonic.ConfigValue(), parsed));
+
+			// Negative control A: stuck constant meter reading across all LPW steps must be rejected visibly by FitFluxTable.
+			const FluxFit stuck = FitFluxTable(makeSteps({ { 60, 0.50 }, { 100, 0.50 }, { 180, 0.50 }, { 255, 0.50 } }), o);
+			Assert::IsFalse(stuck.ok, L"stuck constant meter sweep must be rejected by FitFluxTable");
+			Assert::IsFalse(stuck.error.empty(), L"rejected stuck meter sweep must report a diagnostic error");
+
+			// Negative control B: inverted meter sweep (Y[i+1] < Y[i]) must be rejected visibly with a diagnostic error.
+			const FluxFit inverted = FitFluxTable(makeSteps({ { 60, 0.40 }, { 100, 0.60 }, { 180, 0.30 }, { 255, 1.00 } }), o);
+			Assert::IsFalse(inverted.ok, L"inverted non-monotonic meter sweep must be rejected by FitFluxTable");
+			Assert::IsFalse(inverted.error.empty(), L"rejected non-monotonic sweep must report a diagnostic error");
+		}
+
 		// -------------------------------------------------- the LED run
 
 		TEST_METHOD(LedRunMeasuresTheMapsAndRestoresTheProjector)
@@ -811,7 +850,7 @@ namespace VideoProcessorTest
 			Assert::AreEqual(original, ReadFile(backup));
 			Assert::AreEqual(original, ReadFile(BeforeCopyPath(f, rig.config)));
 			const std::string edited = ReadFile(rig.config);
-			Assert::IsTrue(edited.find("protocol: barco_ascii   # FL35") != std::string::npos, L"comments kept");
+			Assert::IsTrue(edited.find("protocol: barco_ascii   # projector") != std::string::npos, L"comments kept");
 			Assert::IsTrue(edited.find("meter_model: simulated   # dry run") != std::string::npos);
 			Assert::IsTrue(edited.find("led_latency_ms: ") != std::string::npos);
 			Assert::IsTrue(edited.find("compensation_eotf: ") != std::string::npos);
@@ -1132,7 +1171,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(run.Status().message.find("Apply failed") == std::string::npos, W(run.Status().message).c_str());
 			const std::string edited = ReadFile(config);
 			Assert::IsTrue(edited.find("ambient_screen_reflect: 0.02") != std::string::npos, W(edited).c_str());
-			Assert::IsTrue(edited.find("protocol: barco_ascii   # FL35") != std::string::npos, L"key-only edit");
+			Assert::IsTrue(edited.find("protocol: barco_ascii   # projector") != std::string::npos, L"key-only edit");
 		}
 
 		// Integration round 4 (intent merged): VP's default validator accepts
@@ -1184,7 +1223,7 @@ namespace VideoProcessorTest
 			Assert::AreEqual(original, ReadFile(config), L"a preview writes nothing");
 			RunTimestamp stamp;
 			stamp.year = 2026; stamp.month = 10; stamp.day = 18; stamp.hour = 12;
-			const RunFolder f = BuildPhase2RunFolder(folder, "FL35", stamp, "led");
+			const RunFolder f = BuildPhase2RunFolder(folder, "Projector", stamp, "led");
 			Assert::IsTrue(f.runDir.find("20261018-120000-led") != std::string::npos);
 			const ApplyOutcome o = ApplyKeyEdits(config, edits, f, stamp, DefaultCandidateValidator());
 			Assert::IsTrue(o.ok, W(o.error).c_str());
@@ -1203,7 +1242,7 @@ namespace VideoProcessorTest
 			Assert::AreEqual(expected, stripped);
 			Assert::IsTrue(edited.find("led_latency_ms: 91") != std::string::npos);
 			Assert::IsTrue(edited.find("compensation_eotf: 2.30") != std::string::npos);
-			Assert::IsTrue(edited.find("protocol: barco_ascii   # FL35") != std::string::npos);
+			Assert::IsTrue(edited.find("protocol: barco_ascii   # projector") != std::string::npos);
 			// A value VP would reject is refused before any backup or write.
 			const ApplyOutcome bad = ApplyKeyEdits(config, { { "projector.default", "led_latency_ms", "99999" } }, f, stamp,
 				DefaultCandidateValidator());
@@ -1655,7 +1694,7 @@ namespace VideoProcessorTest
 	};
 
 	// Gated: the Dynamic Drive restore on the real projector port
-	// (VP_TEST_PROJECTOR=COMn, the FL35 on and idle; VP not running). Sets LPW1
+	// (VP_TEST_PROJECTOR=COMn, projector on and idle; VP not running). Sets LPW1
 	// 200 and CNTR 52 for two seconds, then restores full light, LDMM 0 and
 	// CNTR 50 and checks the restore was confirmed (read-back on).
 	TEST_CLASS(CalibrationLedHardwareTests)

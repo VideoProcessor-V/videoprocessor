@@ -12,10 +12,24 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/modules/colour/display_mapping/DvHostStage.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/modules/input/signal/DvGpuUnpackSession.h>
 #include <VP-V/segments/OutputSegments.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutStage.h>
 #include <VP-V/modules/drive/led_measure/LedMeasurementHook.h>
+#include <DisplayProfile.h>
+#include <MappingPolicy.h>
+#include <SceneDescriptor.h>
+
+// Declared in DvDisplayProfileAdapter.cpp (compiled into VideoProcessor-Lib).
+DisplayProfile BuildRendererDisplayProfile(double targetNits, double renderBlackNits,
+	enum pl_color_transfer transfer, enum pl_color_primaries primaries,
+	const std::string& displayBitDepth);
+DisplayProfile EvaluateSceneDisplayProfileShadow(const SceneDescriptor& frameScene,
+	const pl_hdr_metadata& imageHdr, double targetNits, double renderBlackNits,
+	enum pl_color_transfer transfer, enum pl_color_primaries primaries,
+	const std::string& displayBitDepth,
+	uint32_t& matchLoggedSources, uint32_t& mismatchLoggedSources);
 
 #include <algorithm>
 #include <atomic>
@@ -792,8 +806,15 @@ namespace Tests
 		// GEM-016 (the speed-up method: the timing test lands BEFORE the fix commit's measurement): the QPC median of 2,000
 		// PrepareToneAndTrims calls on a DV picture with the trims acting. The median is logged for the gate to quote before and
 		// after; every call must still produce the trims parameters (a faster no-op would not pass).
+		// P7-10 (05-#16): QPC timing loop isolated to dedicated Bench lane (RequireOrSkip Kind::Bench).
+		BEGIN_TEST_METHOD_ATTRIBUTE(DvHostStageCpuTiming)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DvHostStageCpuTiming)
 		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "DvHostStageCpuTiming",
+				HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1"))
+				return;
 			using namespace DvHost;
 			Registry reg;
 			DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
@@ -830,7 +851,7 @@ namespace Tests
 			Logger::WriteMessage((std::string(line) + "\n").c_str());
 		}
 
-		TEST_METHOD(GpuUnpackSessionLogsOnceAndSwitchesTheSessionToTheCpuOnce)
+		TEST_METHOD(HardwareUnpackSessionLogsOnceAndSwitchesToScalarOnce)
 		{
 			DvGpuUnpackSession session;
 			std::atomic<bool> failed{ false };
@@ -1189,6 +1210,62 @@ namespace Tests
 				L"Original pathway must restore Bill's configured contrast_recovery");
 			Assert::IsTrue(reg.engaged.empty(),
 				L"Original pathway must release every DV and appearance fallback");
+		}
+
+		// P7-07: DvDisplayProfileAdapter direct unit coverage (BuildRendererDisplayProfile +
+		// EvaluateSceneDisplayProfileShadow with mismatch negative control).
+		TEST_METHOD(DvDisplayProfileAdapterMapsTransfersGamutsAndDetectsShadowMismatch)
+		{
+			const DisplayProfile sdr = BuildRendererDisplayProfile(
+				120.0, 0.005, PL_COLOR_TRC_BT_1886, PL_COLOR_PRIM_BT_709, "8");
+			Assert::AreEqual(120.0f, sdr.peakNits, 1e-4f);
+			Assert::IsTrue(sdr.eotf == DisplayEotf::Bt1886);
+			Assert::IsTrue(sdr.gamut == DisplayGamut::Bt709);
+			Assert::AreEqual(8, sdr.linkBitDepth);
+			Assert::IsFalse(sdr.doesOwnDynamicMapping);
+
+			const DisplayProfile hdr = BuildRendererDisplayProfile(
+				1000.0, 0.0005, PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, "10");
+			Assert::AreEqual(1000.0f, hdr.peakNits, 1e-4f);
+			Assert::IsTrue(hdr.eotf == DisplayEotf::Pq);
+			Assert::IsTrue(hdr.gamut == DisplayGamut::Bt2020);
+			Assert::AreEqual(10, hdr.linkBitDepth);
+
+			const DisplayProfile p3 = BuildRendererDisplayProfile(
+				250.0, 0.01, PL_COLOR_TRC_GAMMA22, PL_COLOR_PRIM_DISPLAY_P3, "auto");
+			Assert::IsTrue(p3.eotf == DisplayEotf::Gamma22);
+			Assert::IsTrue(p3.gamut == DisplayGamut::DisplayP3);
+			Assert::AreEqual(0, p3.linkBitDepth);
+
+			// Positive case: EvaluateSceneDisplayProfileShadow with matching mapped HDR metadata sets match bit.
+			SceneDescriptor scene;
+			scene.source = SceneMetadataSource::Hdr10Static;
+			scene.valid = true;
+			scene.mastering.min = SceneLuminance::FromNits(0.005f);
+			scene.mastering.peak = SceneLuminance::FromNits(1000.0f);
+			scene.maxCll = SceneLuminance::FromNits(600.0f);
+			scene.maxFall = SceneLuminance::FromNits(180.0f);
+
+			const pl_hdr_metadata expected = MappingPolicies::ToLibplaceboHdrMetadata(
+				scene, sdr, MappingPolicies::Default());
+			uint32_t matchMask = 0, mismatchMask = 0;
+			const DisplayProfile shadowProfile = EvaluateSceneDisplayProfileShadow(
+				scene, expected, 120.0, 0.005, PL_COLOR_TRC_BT_1886, PL_COLOR_PRIM_BT_709, "8",
+				matchMask, mismatchMask);
+			const uint32_t sourceBit = 1u << static_cast<unsigned>(scene.source);
+			Assert::AreEqual(sourceBit, matchMask, L"matching metadata must set matchLoggedSources bit");
+			Assert::AreEqual(0u, mismatchMask, L"matching metadata must leave mismatchLoggedSources clear");
+			Assert::AreEqual(sdr.peakNits, shadowProfile.peakNits, 1e-4f);
+
+			// Negative control: perturbing imageHdr.max_luma must visibly set mismatchLoggedSources bit.
+			pl_hdr_metadata perturbed = expected;
+			perturbed.max_luma = expected.max_luma + 50.0f;
+			uint32_t negMatch = 0, negMismatch = 0;
+			EvaluateSceneDisplayProfileShadow(
+				scene, perturbed, 120.0, 0.005, PL_COLOR_TRC_BT_1886, PL_COLOR_PRIM_BT_709, "8",
+				negMatch, negMismatch);
+			Assert::AreEqual(0u, negMatch, L"perturbed metadata must not record a match");
+			Assert::AreEqual(sourceBit, negMismatch, L"perturbed metadata must visibly record mismatchLoggedSources");
 		}
 	};
 }

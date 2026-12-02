@@ -665,13 +665,17 @@ namespace Tests
 
 		// CPU cost of the tunnel at 4K: the full CPU unpack (AVX2, scalar) and the GPU route's
 		// CPU share (AnalyzeFrame: the DM packet only), per frame, on the 2160p corpus frames.
+		// P7-10 (05-#16): wall-clock 4K CPU unpack benchmark runs in dedicated Bench lane only.
 		BEGIN_TEST_METHOD_ATTRIBUTE(SyntheticCorpusCpuUnpackCost4K)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(SyntheticCorpusCpuUnpackCost4K)
 		{
 			using namespace DvSynth;
-			if (SkipWithoutCorpus("SyntheticCorpusCpuUnpackCost4K")) return;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "SyntheticCorpusCpuUnpackCost4K",
+				HardwarePrerequisites::BenchOptedIn() && !Env("VP_TEST_DV_SYNTH_CORPUS").empty(),
+				"set VP_TEST_BENCH=1 and VP_TEST_DV_SYNTH_CORPUS"))
+				return;
 			const std::vector<std::string> segments = Segments("acc-2160p");
 			Assert::IsFalse(segments.empty(), L"no acc-2160p segments in the corpus");
 			for (const std::string& folder : segments)

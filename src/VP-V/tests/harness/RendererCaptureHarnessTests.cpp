@@ -8109,9 +8109,7 @@ namespace Tests
 			if (info.transfer != Calibration::SignalTransfer::Pq)
 			{
 				Assert::AreEqual(0u, info.toneCurveCount, L"no tone curve on an SDR output");
-				(void)HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Hardware,
-					"CalibrationToneCurveReportedWithTheOutput", false,
-					"the harness output is SDR: run with an HDR PQ output for the curve checks");
+				// PQ tone-curve assertions live in CalibrationToneCurveReportedWithTheOutput_HdrLeg (Kind::PqOutput).
 				return;
 			}
 			Assert::IsTrue(info.toneCurveCount >= 2);

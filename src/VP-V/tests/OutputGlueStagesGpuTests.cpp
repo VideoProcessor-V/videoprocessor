@@ -17,12 +17,12 @@
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
-// WP-13 GPU byte identity (written, NOT run by the WP-13 agent; Category GpuHardware keeps them out
-// of the filtered CPU suite). Each test renders the same frame twice on one device: once with the
-// hook list today's host code builds (a copy of the replaced statements, each on its own module
-// objects) and once with the WP-13 stage, and expects 0 codes difference. The BTB (code 4) and WTW
-// (code 1019) probe columns must survive both. Runs on WARP by default; VP_TEST_GPU=hardware runs on
-// the NVIDIA adapter. Plan: docs/design/m2-output-callsites.md, "GPU byte identity".
+// WP-13 GPU byte identity (runs on D3D11 WARP by default via ExtendedRangeGpuProbe::TestDeviceParams;
+// Category GpuWarp keeps them in standard WARP CI, VP_TEST_GPU=hardware runs on the NVIDIA adapter).
+// Each test renders the same frame twice on one device: once with the hook list today's host code builds
+// (a copy of the replaced statements, each on its own module objects) and once with the WP-13 stage, and
+// expects 0 codes difference. The BTB (code 4) and WTW (code 1019) probe columns must survive both.
+// Plan: docs/design/m2-output-callsites.md, "GPU byte identity".
 namespace VideoProcessorTest
 {
 	namespace
@@ -160,7 +160,7 @@ namespace VideoProcessorTest
 	{
 	public:
 		BEGIN_TEST_METHOD_ATTRIBUTE(ExtendedRangeStageRendersTodaysCodes)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(ExtendedRangeStageRendersTodaysCodes)
 		{
@@ -211,7 +211,7 @@ namespace VideoProcessorTest
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(AdaptiveUpscaleStageRendersTodaysCodes)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(AdaptiveUpscaleStageRendersTodaysCodes)
 		{
@@ -279,7 +279,7 @@ namespace VideoProcessorTest
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(AdaptiveDownscaleStageRendersTodaysCodes)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(AdaptiveDownscaleStageRendersTodaysCodes)
 		{

@@ -7,6 +7,7 @@
 #include <VP-V/modules/drive/led_compensation/LedDriveModule.h>
 #include <VP-V/modules/drive/led_measure/LedMeasurement.h>
 
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/support/LedDriveTestSupport.h>
 
 #include <algorithm>
@@ -563,23 +564,25 @@ namespace VideoProcessorTest
 			ProjectorConfig port;
 			port.protocol = "barco_ascii";
 			Assert::AreEqual(std::string("none"), EffectiveProtocol(port, config));
-			LedDriveModule module(port, config, [projector] { return std::make_unique<FakePort>(projector); });
+			TestClock clock;
+			LedDriveModule module(port, config, [projector] { return std::make_unique<FakePort>(projector); }, clock);
+			Bind(clock, module, projector);
 			// FIX-LED-CUT-U7: the shared U7 verdict per sequence (injected): the 30 -> 120 scene change (frame 80) is a cut.
 			module.SetSceneReaderForTesting(SceneCutsAt({ 81 }));
 			module.Start();
-			double time = 0.0;
+			double time = clock.Ms();
 			double veil = 0.0;
 			for (int frame = 0; frame < 120; ++frame)
 			{
 				const RawMeasurement raw = frame < 40 ? Frame(18.0) : frame < 80 ? Frame(30.0, 2000, 235) : Frame(200.0 - frame, 3000, 250);
 				module.SubmitMeasurement(raw, static_cast<uint64_t>(frame + 1));
 				time += 1000.0 / 60.0;
-				const CompensationGain gain = module.BeginFrameAt(0, time);
+				const CompensationGain gain = BeginFrameOn(clock, module, 0, time);
 				Assert::IsFalse(gain.active, L"picture_only never applies a gain");
 				Assert::AreEqual(1.0, gain.gain, 1e-12);
 				veil = std::max(veil, gain.veil);
 			}
-			std::this_thread::sleep_for(std::chrono::milliseconds(600));   // ticks of the module's thread
+			Assert::IsTrue(clock.Run(600.0, 20.0));   // ticks of the module's thread on deterministic TestClock
 			module.Stop();
 			Assert::AreEqual(0, projector->opens, L"picture_only must not open the port");
 			Assert::IsTrue(projector->Writes().empty(), L"picture_only must not write to the port");
@@ -661,20 +664,22 @@ namespace VideoProcessorTest
 			const int opens = projector->opens;
 			const size_t writes = projector->Writes().size();
 			{
-				LedDriveModule module(port, picture, [projector] { return std::make_unique<FakePort>(projector); });
+				TestClock clock;
+				LedDriveModule module(port, picture, [projector] { return std::make_unique<FakePort>(projector); }, clock);
+				Bind(clock, module, projector);
 				// FIX-LED-CUT-U7: the shared U7 verdict per sequence (injected): every alternation is a cut.
 				SceneVerdicts verdicts;
 				for (uint64_t s = 2; s <= 60; ++s) verdicts.Cut(s);
 				module.SetSceneReaderForTesting(verdicts.Reader());
 				module.Start();
-				double time = 0.0;
+				double time = clock.Ms();
 				for (int frame = 0; frame < 60; ++frame)
 				{
 					module.SubmitMeasurement(Frame(frame % 2 ? 18.0 : 200.0, 2000, 240), static_cast<uint64_t>(frame + 1));
 					time += 1000.0 / 60.0;
-					Assert::IsFalse(module.BeginFrameAt(0, time).active);
+					Assert::IsFalse(BeginFrameOn(clock, module, 0, time).active);
 				}
-				std::this_thread::sleep_for(std::chrono::milliseconds(400));
+				Assert::IsTrue(clock.Run(400.0, 20.0));
 			}
 			Assert::AreEqual(opens, projector->opens, L"picture_only did not open the port");
 			Assert::AreEqual(writes, projector->Writes().size(), L"picture_only wrote nothing");
@@ -1522,7 +1527,7 @@ namespace VideoProcessorTest
 		TEST_METHOD(GammaBoostIsIndependentOfTheProjectorExponent)
 		{
 			LedDriveConfig led;
-			Assert::AreEqual(2.41, led.compensationEotf, 1e-12, L"compensation_eotf defaults to the FL35 fit");
+			Assert::AreEqual(2.41, led.compensationEotf, 1e-12, L"compensation_eotf defaults to the characterized projector EOTF fit");
 			led.gammaBoost = 2.4;
 			for (const double eotf : { 2.2, 2.41, 2.6 })
 			{
@@ -1700,9 +1705,9 @@ namespace VideoProcessorTest
 			Assert::IsFalse(after.cutLeadHold);
 		}
 
-		// DD-PERF (GEM-201 / 206): CPU per-frame hot-path timing harness (BeginFrameAt + MeasurementConfig +
-		// CompensateController::Tick + FillLedLandingsLocked) + deterministic bit-exact parity pins.
-		TEST_METHOD(DdPerfCpuFrameHotPathGoldenAndTiming)
+		// P7-10 (05-#16): deterministic CPU hot-path golden parity in Cpu lane (zero wall-clock timing loop);
+		// the 4000-frame steady-state timing harness lives in DdPerfCpuFrameHotPathTimingBench (Category=Bench).
+		TEST_METHOD(DdPerfCpuFrameHotPathGolden)
 		{
 			auto runDeterministic = [](int frames, LedDriveConfig config, ProjectorConfig proj)
 			{
@@ -1780,7 +1785,54 @@ namespace VideoProcessorTest
 				}
 			}
 
-			// 3) Steady-state 4000-frame hot-path timing harness + MeasurementConfig() parity across Reconfigure().
+			// 3) MeasurementConfig() parity across Reconfigure().
+			auto projector = std::make_shared<FakeProjector>();
+			projector->contrast = 50;
+			TestClock clock;
+			LedDriveModule module(proj, config, [projector] { return std::make_unique<FakePort>(projector); }, clock);
+			Bind(clock, module, projector);
+			module.SetSceneReaderForTesting(SceneCutsAt({}));
+			module.Start();
+			Assert::IsTrue(clock.RunUntil([&] { return module.DrivingProjector(); }, 5000));
+			auto assertMeasMatches = [&]()
+			{
+				const LedDriveConfig full = module.Config();
+				const LedDriveModule::MeasurementSettings pod = module.MeasurementConfig();
+				for (int i = 0; i < 3; ++i)
+					Assert::AreEqual(full.aplWeights[i], pod.aplWeights[i], 0.0);
+				Assert::AreEqual(full.peakFullCoverage, pod.peakFullCoverage);
+				Assert::AreEqual(full.pictureOnly, pod.pictureOnly);
+				Assert::AreEqual(full.highlightGrainSuppress, pod.highlightGrainSuppress);
+			};
+			assertMeasMatches();
+			LedDriveConfig updated = config;
+			updated.peakFullCoverage = !config.peakFullCoverage;
+			updated.pictureOnly = !config.pictureOnly;
+			updated.highlightGrainSuppress = !config.highlightGrainSuppress;
+			updated.aplWeights[0] = 0.2126; updated.aplWeights[1] = 0.7152; updated.aplWeights[2] = 0.0722;
+			Assert::IsTrue(module.Reconfigure(proj, updated));
+			assertMeasMatches();
+			module.Stop();
+		}
+
+		// P7-10 (05-#16): steady-state 4000-frame CPU hot-path timing harness isolated to Bench lane.
+		BEGIN_TEST_METHOD_ATTRIBUTE(DdPerfCpuFrameHotPathTimingBench)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DdPerfCpuFrameHotPathTimingBench)
+		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "DdPerfCpuFrameHotPathTimingBench",
+				HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1"))
+				return;
+			LedDriveConfig config = Assisted();
+			config.cntrPairPredict = true;
+			ProjectorConfig proj;
+			proj.protocol = "barco_ascii";
+			proj.terminator = Terminator::Cr;
+			proj.ledLatencyMs = 80;
+			proj.cntrLatencyMs = 80;
+			proj.minCommandGapMs = 30;
+			proj.readBack = false;
 			auto projector = std::make_shared<FakeProjector>();
 			projector->contrast = 50;
 			TestClock clock;
@@ -1811,30 +1863,11 @@ namespace VideoProcessorTest
 			}
 			const double totalUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
 			Assert::IsTrue(sink > 0.0);
-
-			auto assertMeasMatches = [&]()
-			{
-				const LedDriveConfig full = module.Config();
-				const LedDriveModule::MeasurementSettings pod = module.MeasurementConfig();
-				for (int i = 0; i < 3; ++i)
-					Assert::AreEqual(full.aplWeights[i], pod.aplWeights[i], 0.0);
-				Assert::AreEqual(full.peakFullCoverage, pod.peakFullCoverage);
-				Assert::AreEqual(full.pictureOnly, pod.pictureOnly);
-				Assert::AreEqual(full.highlightGrainSuppress, pod.highlightGrainSuppress);
-			};
-			assertMeasMatches();
-			LedDriveConfig updated = config;
-			updated.peakFullCoverage = !config.peakFullCoverage;
-			updated.pictureOnly = !config.pictureOnly;
-			updated.highlightGrainSuppress = !config.highlightGrainSuppress;
-			updated.aplWeights[0] = 0.2126; updated.aplWeights[1] = 0.7152; updated.aplWeights[2] = 0.0722;
-			Assert::IsTrue(module.Reconfigure(proj, updated));
-			assertMeasMatches();
 			module.Stop();
 			char report[256];
 			std::snprintf(report, sizeof(report),
-				"DD-PERF CPU hot-path (%d frames): %.3f us/frame (total %.2f ms) | lockstepDigest=0x%016llx\n",
-				kFrames, totalUs / kFrames, totalUs / 1000.0, static_cast<unsigned long long>(detA));
+				"DD-PERF CPU hot-path (%d frames): %.3f us/frame (total %.2f ms)\n",
+				kFrames, totalUs / kFrames, totalUs / 1000.0);
 			Logger::WriteMessage(report);
 		}
 

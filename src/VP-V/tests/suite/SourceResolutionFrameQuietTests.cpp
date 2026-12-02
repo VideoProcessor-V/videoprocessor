@@ -378,10 +378,7 @@ namespace VideoProcessorTest
 		// The Arm + End pairs this test used to call "Original" are a VP-pathway frame with no VP native work; kept, so named.
 		// Category Cpu: the name says GPU (pl_gpu_flush), the body is a source-text check plus FrameQuiet counters with null
 		// GPUs (no device).
-		BEGIN_TEST_METHOD_ATTRIBUTE(OriginalMakesNoPlGpuFlushCallsAtTheHostLevel)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(OriginalMakesNoPlGpuFlushCallsAtTheHostLevel)
+		TEST_METHOD(OriginalMakesNoFlushCallsAtTheHostLevel)
 		{
 			const std::string renderer = ReadText(RepositoryRoot() + "\\src\\VideoProcessor-Lib\\vprenderer\\LibplaceboVideoRenderer.cpp");
 			Assert::IsTrue(renderer.find("\t\tPlanEntrance(renderImage, target, image, sourceSequence,") != std::string::npos &&

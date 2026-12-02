@@ -631,11 +631,12 @@ namespace Tests
 					L2(static_cast<uint16_t>(srcPeakPq + 150), 2048 - 400, 2048 + 160) // targetMaxPq > sourceMaxPq!
 				}, srcPeakPq);
 
-				const double justBelowNits = nitsAtPqCode(srcPeakPq - 0.1);
-				const double atPeakNits = nitsAtPqCode(srcPeakPq + 0.1);
+				const double justBelowNits = nitsAtPqCode(srcPeakPq - 0.6);
+				const double atPeakNits = nitsAtPqCode(srcPeakPq - 0.4);
 				const auto selBelow = DvTrimSelection::Select(dm, justBelowNits);
 				const auto selAtPeak = DvTrimSelection::Select(dm, atPeakNits);
-				Assert::IsFalse(selAtPeak.apply, L"at/above sourceMaxPq returns identity");
+				Assert::IsTrue(selBelow.apply, L"outside +-0.5 12-bit RPU quantization bin: live fade applies");
+				Assert::IsFalse(selAtPeak.apply, L"within +-0.5 12-bit RPU quantization bin of sourceMaxPq: identity");
 
 				// Same-input negative control (S4-L1): real Select() without sourceMaxPq anchoring (sourceMaxPq = 0 -> sourcePeak = false)
 				// leaves a >0.09 slope cliff right below srcPeakPq instead of fading smoothly to neutral 1.0!
@@ -671,13 +672,15 @@ namespace Tests
 
 				auto verifyFadeTargetNits = [&](const DolbyVisionTunnelFrameMetadata& fadeDm, uint16_t loPq, const wchar_t* label)
 				{
+					// Probe right up to the live edge outside the +-0.5 12-bit RPU quantization bin (sourceMaxPq - 0.5).
+					const double edgeCode = static_cast<double>(pq4000) - 0.55;
 					const double probeNits[] = {
 						nitsAtPqCode(loPq),
 						900.0,
 						1400.0,
 						2200.0,
 						3200.0,
-						nitsAtPqCode(pq4000 - 0.05)
+						nitsAtPqCode(edgeCode)
 					};
 					double prevTargetNits = 0.0;
 					for (size_t i = 0; i < sizeof(probeNits) / sizeof(probeNits[0]); ++i)
@@ -695,15 +698,17 @@ namespace Tests
 						}
 						prevTargetNits = s.targetMaxNits;
 					}
-					// C0 continuity at sourceMaxPq-: targetMaxNits converges smoothly to 4000 nits!
-					Assert::AreEqual(nitsAtPqCode(pq4000), prevTargetNits, 5.0,
-						(std::wstring(label) + L": targetMaxNits must converge smoothly to mastering peak at sourceMaxPq-").c_str());
+					// C0 continuity at the live boundary (sourceMaxPq - 0.55) and identity inside the +-0.5 quantization bin.
+					Assert::AreEqual(nitsAtPqCode(edgeCode), prevTargetNits, 1e-3,
+						(std::wstring(label) + L": targetMaxNits must converge smoothly to mastering peak boundary").c_str());
+					Assert::IsFalse(DvTrimSelection::Select(fadeDm, nitsAtPqCode(pq4000 - 0.45)).apply,
+						(std::wstring(label) + L": within +-0.5 12-bit codes of sourceMaxPq returns identity").c_str());
 
 					// Same-input negative control: without sourceMaxPq fade (sourceMaxPq = 0 -> pre-W23-REG-L2 NitsFromPq(lo/4095)),
 					// targetMaxNits stays frozen at the highest trim target, leaving a >3300-nit cliff at 4000 nits!
 					DolbyVisionTunnelFrameMetadata unanchoredDm = fadeDm;
 					unanchoredDm.sourceMaxPq = 0;
-					const auto unanchored = DvTrimSelection::Select(unanchoredDm, nitsAtPqCode(pq4000 - 0.05));
+					const auto unanchored = DvTrimSelection::Select(unanchoredDm, nitsAtPqCode(edgeCode));
 					Assert::IsTrue(nitsAtPqCode(pq4000) - unanchored.targetMaxNits > 3300.0,
 						(std::wstring(label) + L" negative control: un-interpolated targetMaxNits stays frozen far below sourceMaxPq").c_str());
 				};

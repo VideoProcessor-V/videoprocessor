@@ -1125,36 +1125,39 @@ namespace RenderAheadPolicyTest
 		// clock bookkeeping (MsSinceLastFrame, the landing) is not moved.
 		TEST_METHOD(BeginFrameAheadUsesThePredictedDisplayTime)
 		{
-			LedDrive::LedDriveModule module{ LedDrive::ProjectorConfig(), LedDrive::LedDriveConfig() };
+			// P7-16 (05-#22): deterministic ManualClock replaces 30 ms wall-clock sleep.
+			auto clock = std::make_shared<LedDrive::ManualClock>();
+			LedDrive::LedDriveModule module{ LedDrive::ProjectorConfig(), LedDrive::LedDriveConfig(), {}, clock };
 			const double initial = module.FramePeriodMs();
 			module.BeginFrame(1);
 			module.BeginFrameAhead(2, 100.0);
 			const double after = module.FramePeriodMs();
-			// elapsed = 100 ms + the few microseconds between the calls
-			Assert::AreEqual(initial + 0.1 * (100.0 - initial), after, 0.6);
-			Assert::IsTrue(module.MsSinceLastFrame() >= 0.0 && module.MsSinceLastFrame() < 50.0,
-				L"the wall clock is not moved ahead");
-			std::this_thread::sleep_for(std::chrono::milliseconds(30));
+			// Exact elapsed = 100.0 ms on deterministic clock -> period moves by 0.1 * (100 - initial).
+			Assert::AreEqual(initial + 0.1 * (100.0 - initial), after, 1e-6);
+			Assert::AreEqual(0.0, module.MsSinceLastFrame(), 1e-6, L"the wall clock is not moved ahead");
+			clock->Advance(30.0);
+			Assert::AreEqual(30.0, module.MsSinceLastFrame(), 1e-6);
 			module.BeginFrameAhead(3, 100.0);
 			const double steady = module.FramePeriodMs();
-			// A constant lead keeps the wall cadence (about 30 ms elapsed, not 130).
-			Assert::IsTrue(steady > after + 0.1 * (25.0 - after) && steady < after + 0.1 * (80.0 - after));
+			// Constant lead keeps exact 30.0 ms wall cadence (not 130.0 ms).
+			Assert::AreEqual(after + 0.1 * (30.0 - after), steady, 1e-6);
 		}
 
 		TEST_METHOD(NoAheadIsIdenticalToBeginFrame)
 		{
 			for (double ahead : { 0.0, -5.0, 1000.0, std::numeric_limits<double>::quiet_NaN() })
 			{
-				LedDrive::LedDriveModule plain{ LedDrive::ProjectorConfig(), LedDrive::LedDriveConfig() };
-				LedDrive::LedDriveModule queued{ LedDrive::ProjectorConfig(), LedDrive::LedDriveConfig() };
+				auto clock = std::make_shared<LedDrive::ManualClock>();
+				LedDrive::LedDriveModule plain{ LedDrive::ProjectorConfig(), LedDrive::LedDriveConfig(), {}, clock };
+				LedDrive::LedDriveModule queued{ LedDrive::ProjectorConfig(), LedDrive::LedDriveConfig(), {}, clock };
 				for (uint64_t sequence = 1; sequence <= 4; ++sequence)
 				{
 					const LedDrive::CompensationGain a = plain.BeginFrame(sequence, 24.0);
 					const LedDrive::CompensationGain b = queued.BeginFrameAhead(sequence, ahead, 24.0);
 					Assert::AreEqual(a.active, b.active);
 					Assert::AreEqual(a.gain, b.gain);
-					Assert::AreEqual(plain.FramePeriodMs(), queued.FramePeriodMs(), 1.0);
-					std::this_thread::sleep_for(std::chrono::milliseconds(20));
+					Assert::AreEqual(plain.FramePeriodMs(), queued.FramePeriodMs(), 1e-9);
+					clock->Advance(20.0);
 				}
 				Assert::AreEqual(plain.SourceFramePeriodMs(), queued.SourceFramePeriodMs(), 1e-9);
 			}
@@ -1705,116 +1708,7 @@ namespace RenderAheadPolicyTest
 		}
 	};
 
-	// M2 P6-4: the Presenter API. Its methods are the renderer's RenderAheadBreak /
-	// ResetRenderAheadGate / UpdateRenderAheadGate / TakeRenderAheadMainInterval bodies
-	// moved without change; the legacy copies below are those bodies as they stood at
-	// integ b756faa01 (LibplaceboVideoRenderer.cpp), so a drift in either shows here.
-	namespace PresenterLegacy
-	{
-		struct State
-		{
-			Schedule schedule;
-			Gate gate;
-			CostWindow newFrameCost;
-			KnownCost extraCostOwn{ 4 }, extraCostExternal{ 4 }, estimateCost{ 1 };
-			SustainedLateness driftLateness;
-			CreditLatch credit;
-			ChainDepth chainDepth;
-			unsigned long long gateResets = 0;
-			bool l1 = false;
-			int mainInterval = 1;
-			double targetLeadMs = 0.0;
-			double estimatedLeadMs = 0.0;
-			size_t creditFrames = 0;
-			int lastMainInterval = 1;
-			unsigned long long intervalPresents = 0;
-		};
-
-		inline void Break(State& s, double now)
-		{
-			s.schedule.Break();
-			s.mainInterval = 1;
-			s.targetLeadMs = 0.0;
-			s.creditFrames = s.credit.Break(now);
-			s.estimatedLeadMs = 0.0;
-		}
-
-		inline int ResetGate(State& s)
-		{
-			const int level = s.gate.Level();
-			s.gate.Reset();
-			s.newFrameCost.Reset();
-			s.extraCostOwn.Reset();
-			s.extraCostExternal.Reset();
-			s.estimateCost.Reset();
-			s.driftLateness.Reset();
-			s.credit.Reset();
-			s.creditFrames = 0;
-			s.l1 = false;
-			++s.gateResets;
-			return level;
-		}
-
-		struct GateOut
-		{
-			int level = 0;
-			bool evaluated = false;
-			bool probing = false;
-			GateChange change;
-			GateInput input;
-		};
-
-		inline GateOut UpdateGate(State& s, double now, double sourcePeriod, double displayPeriod, bool late,
-			int maxExtras, double utilisation, bool vpOwnedSwapchain, bool l1Available, double ditherMsOwn,
-			double ditherMsExternal)
-		{
-			GateOut out;
-			s.newFrameCost.Trim(now);
-			s.extraCostOwn.Trim(now);
-			s.extraCostExternal.Trim(now);
-			s.estimateCost.Trim(now);
-			GateInput g;
-			g.sourcePeriod = sourcePeriod;
-			g.displayPeriod = displayPeriod;
-			g.utilisation = utilisation;
-			g.queueDepth = vpOwnedSwapchain ? static_cast<int>(s.chainDepth.latency) : 2;
-			g.l1Available = l1Available;
-			g.costs.newFrameMs = s.newFrameCost.P95();
-			g.costs.estimateMs = s.estimateCost.Current();
-			const double saving = ditherMsOwn > 0.0 && ditherMsExternal > 0.0 ? ditherMsOwn - ditherMsExternal : 0.0;
-			const GateCosts extra = ExtraCosts(s.extraCostOwn.Current(), s.extraCostExternal.Current(), saving,
-				g.l1Available);
-			g.costs.extraMs = extra.extraMs;
-			g.costs.extraCheaperMs = extra.extraCheaperMs;
-			const bool degraded = s.gate.Level() > 0;
-			const bool extraMeasured = s.extraCostOwn.Measured() || s.extraCostExternal.Measured();
-			const bool extraKnown = s.extraCostOwn.Known() || s.extraCostExternal.Known();
-			out.probing = degraded && !extraKnown;
-			const bool measured = s.newFrameCost.Count() >= 10 && (maxExtras == 0 || extraMeasured || degraded);
-			if (measured || late)
-			{
-				if (!measured)
-					g.costs = GateCosts();
-				out.change = s.gate.Update(now, g, late);
-				out.evaluated = true;
-			}
-			out.input = g;
-			const int level = s.gate.Level();
-			s.l1 = g.l1Available && level >= 1 && level < HoldLevel(maxExtras);
-			out.level = level;
-			return out;
-		}
-
-		inline int TakeMainInterval(State& s, int pending)
-		{
-			const int interval = std::max(1, std::min(pending, kMaxSyncInterval));
-			s.lastMainInterval = interval;
-			if (interval > 1)
-				++s.intervalPresents;
-			return interval;
-		}
-	}
-
+	// M2 P6-4: Presenter API behavioral contracts (P7-15: retired copied-code PresenterLegacy oracle).
 	TEST_CLASS(PresenterApiTests)
 	{
 	public:
@@ -1838,28 +1732,29 @@ namespace RenderAheadPolicyTest
 		TEST_METHOD(BreakKeepsTheLatchedCreditThenReturnsIt)
 		{
 			Presenter p;
-			PresenterLegacy::State s;
 			p.creditFrames.store(p.credit.CommitFrames(1, 2.5));
-			s.creditFrames = s.credit.CommitFrames(1, 2.5);
 			p.mainInterval = 3;
-			s.mainInterval = 3;
 			p.targetLeadMs = 12.0;
-			s.targetLeadMs = 12.0;
 			p.estimatedLeadMs.store(9.0);
-			s.estimatedLeadMs = 9.0;
-			Assert::IsTrue(p.creditFrames.load() > 0, L"one frame latched");
-			const double times[] = { 10.0, 10.5, 11.9, 12.0, 12.1 };
-			for (double now : times)
+			const size_t latched = p.creditFrames.load();
+			Assert::IsTrue(latched > 0, L"one frame latched");
+
+			const double t0 = 10.0;
+			const double beforeRelease[] = { t0, t0 + 0.5, t0 + CreditLatch::kReleaseSeconds - 0.1 };
+			for (double now : beforeRelease)
 			{
 				p.Break(now);
-				PresenterLegacy::Break(s, now);
-				Assert::AreEqual(s.creditFrames, p.creditFrames.load());
+				Assert::AreEqual(latched, p.creditFrames.load(), L"credit stays latched while broken < kReleaseSeconds");
 				Assert::AreEqual(1, p.mainInterval);
 				Assert::AreEqual(0.0, p.targetLeadMs);
 				Assert::AreEqual(0.0, p.estimatedLeadMs.load());
 				Assert::IsFalse(p.schedule.Active());
 			}
+			// Exactly at and past CreditLatch::kReleaseSeconds: latched credit is returned to 0.
+			p.Break(t0 + CreditLatch::kReleaseSeconds);
 			Assert::AreEqual<size_t>(0, p.creditFrames.load(), L"returned after CreditLatch::kReleaseSeconds broken");
+			p.Break(t0 + CreditLatch::kReleaseSeconds + 0.1);
+			Assert::AreEqual<size_t>(0, p.creditFrames.load());
 		}
 
 		TEST_METHOD(ResetGateStartsTheEpochAgain)
@@ -1900,184 +1795,115 @@ namespace RenderAheadPolicyTest
 		TEST_METHOD(TakeMainIntervalClampsAndCounts)
 		{
 			Presenter p;
-			PresenterLegacy::State s;
 			const int pending[] = { -3, 0, 1, 2, 3, 4, 5, 9, 1, 2 };
+			unsigned long long expectedMulti = 0;
 			for (int value : pending)
 			{
-				Assert::AreEqual(PresenterLegacy::TakeMainInterval(s, value), p.TakeMainInterval(value));
-				Assert::AreEqual(s.lastMainInterval, p.lastMainInterval);
-				Assert::AreEqual(s.intervalPresents, p.intervalPresents);
+				const int expected = std::max(1, std::min(value, kMaxSyncInterval));
+				if (expected > 1)
+					++expectedMulti;
+				Assert::AreEqual(expected, p.TakeMainInterval(value));
+				Assert::AreEqual(expected, p.lastMainInterval);
+				Assert::AreEqual(expectedMulti, p.intervalPresents);
 			}
 			Assert::AreEqual(6ull, p.intervalPresents);
 			Assert::AreEqual(kMaxSyncInterval, p.TakeMainInterval(100));
 		}
 
-		// The gate, step for step against the legacy body: random costs, cadences, chain
-		// depths, lateness and vector modes over 4000 source periods (seeded).
-		TEST_METHOD(UpdateGateMatchesTheLegacyBody)
+		// Direct behavioral specification for Presenter::UpdateGate:
+		// unmeasured gating, immediate late-frame degradation, sustained over-budget degradation,
+		// L1 activation & negative control (l1Available == false), probing flag, queueDepth source,
+		// and sustained under-budget recovery.
+		TEST_METHOD(UpdateGateEnforcesDegradationAndRecoverySpec)
 		{
 			Presenter p;
-			PresenterLegacy::State s;
-			std::mt19937 rng(20261110u);
-			std::uniform_real_distribution<double> unit(0.0, 1.0);
-			const double displays[] = { 1.0 / 60.0, 1.0 / 59.94, 1.0 / 50.0, 1.0 / 120.0 };
-			const double sources[] = { 1.0 / 24.0, 1.001 / 24.0, 1.0 / 25.0, 1.0 / 30.0, 1.0 / 60.0 };
-			int changes = 0, evaluated = 0, levelsSeen = 0;
+			p.chainDepth = ChainDepthFor(true, false, 2.5);
+			const double sourcePeriod = 1.0 / 24.0;
+			const double displayPeriod = 1.0 / 60.0;
+			const int maxExtras = MaxExtras(sourcePeriod / displayPeriod);
 			double now = 0.0;
-			for (int i = 0; i < 4000; ++i)
+
+			// 1. Unmeasured, non-late frames must NOT evaluate the gate or degrade.
+			PresenterGateFrame f;
+			f.sourcePeriod = sourcePeriod;
+			f.displayPeriod = displayPeriod;
+			f.utilisation = 0.80;
+			f.vpOwnedChain = true;
+			f.l1Available = true;
+			f.maxExtras = maxExtras;
+			f.late = false;
+			for (int i = 0; i < 5; ++i)
 			{
-				if (i % 700 == 0)
-				{
-					const ChainDepth depth = ChainDepthFor(true, false, 2.5);
-					p.chainDepth = (i / 700) % 2 ? depth : ChainDepth();
-					s.chainDepth = p.chainDepth;
-				}
-				if (i == 2500)
-				{
-					Assert::AreEqual(PresenterLegacy::ResetGate(s), p.ResetGate());
-				}
-				const double sourcePeriod = sources[(i / 400) % 5];
-				const double displayPeriod = displays[(i / 900) % 4];
 				now += sourcePeriod;
-				const double load = (i / 300) % 3 == 1 ? 3.0 : 1.0;   // phases over budget
-				if (unit(rng) < 0.9)
-				{
-					const double ms = 4.0 + load * 9.0 * unit(rng);
-					p.newFrameCost.Add(now, ms);
-					s.newFrameCost.Add(now, ms);
-				}
-				if (unit(rng) < 0.5)
-				{
-					const double ms = 2.0 + load * 4.0 * unit(rng);
-					(i % 2 ? p.extraCostOwn : p.extraCostExternal).Add(now, ms);
-					(i % 2 ? s.extraCostOwn : s.extraCostExternal).Add(now, ms);
-				}
-				if (unit(rng) < 0.7)
-				{
-					const double ms = 1.0 + unit(rng);
-					p.estimateCost.Add(now, ms);
-					s.estimateCost.Add(now, ms);
-				}
-				PresenterGateFrame f;
-				f.sourcePeriod = sourcePeriod;
-				f.displayPeriod = displayPeriod;
-				f.utilisation = (i / 1000) % 2 ? 0.85 : 0.6;
-				f.vpOwnedChain = (i / 250) % 2 == 0;
-				f.l1Available = (i / 500) % 2 == 1;
-				f.ditherMsOwn = (i / 350) % 3 == 0 ? 0.0 : 1.5;
-				f.ditherMsExternal = (i / 450) % 2 == 0 ? 0.0 : 0.6;
-				f.late = unit(rng) < 0.01;
-				f.maxExtras = MaxExtras(sourcePeriod / displayPeriod);
+				p.newFrameCost.Add(now, 8.0);
 				const PresenterGateResult r = p.UpdateGate(now, f);
-				const PresenterLegacy::GateOut o = PresenterLegacy::UpdateGate(s, now, sourcePeriod, displayPeriod,
-					f.late, f.maxExtras, f.utilisation, f.vpOwnedChain, f.l1Available, f.ditherMsOwn, f.ditherMsExternal);
-				Assert::AreEqual(o.level, r.level);
-				Assert::AreEqual(o.evaluated, r.evaluated);
-				Assert::AreEqual(o.probing, r.probing);
-				Assert::AreEqual(o.change.changed, r.change.changed);
-				Assert::AreEqual(o.change.from, r.change.from);
-				Assert::AreEqual(o.change.to, r.change.to);
-				Assert::AreEqual(std::string(o.change.why), std::string(r.change.why));
-				Assert::AreEqual(o.input.queueDepth, r.input.queueDepth);
-				Assert::AreEqual(o.input.l1Available, r.input.l1Available);
-				Assert::AreEqual(o.input.utilisation, r.input.utilisation);
-				Assert::AreEqual(o.input.costs.newFrameMs, r.input.costs.newFrameMs);
-				Assert::AreEqual(o.input.costs.extraMs, r.input.costs.extraMs);
-				Assert::AreEqual(o.input.costs.extraCheaperMs, r.input.costs.extraCheaperMs);
-				Assert::AreEqual(o.input.costs.estimateMs, r.input.costs.estimateMs);
-				Assert::AreEqual(s.l1, p.l1);
-				changes += r.change.changed ? 1 : 0;
-				evaluated += r.evaluated ? 1 : 0;
-				levelsSeen |= 1 << std::min(r.level, 15);
+				Assert::IsFalse(r.evaluated, L"unmeasured non-late frames must not evaluate the gate");
+				Assert::AreEqual(0, r.level);
+				Assert::AreEqual(static_cast<int>(p.chainDepth.latency), r.input.queueDepth);
 			}
-			// The sequence exercises the ladder (not a run that never moved).
-			Assert::IsTrue(changes >= 4, L"the gate changed level");
-			Assert::IsTrue(evaluated > 1000, L"the gate was evaluated");
-			Assert::IsTrue((levelsSeen & ~1) != 0, L"a degraded level was reached");
+			// Negative control: non-VP-owned swapchain falls back to queueDepth == 2.
+			f.vpOwnedChain = false;
+			const PresenterGateResult nonOwned = p.UpdateGate(now, f);
+			Assert::AreEqual(2, nonOwned.input.queueDepth, L"non-VP-owned chain must report queueDepth == 2");
+			f.vpOwnedChain = true;
+
+			// 2. A late frame evaluates immediately even when unmeasured and degrades level > 0.
+			now += sourcePeriod;
+			f.late = true;
+			const PresenterGateResult lateRes = p.UpdateGate(now, f);
+			Assert::IsTrue(lateRes.evaluated, L"late frame must evaluate immediately");
+			Assert::IsTrue(lateRes.change.changed && lateRes.level >= 1, L"late frame must degrade level");
+			Assert::IsFalse(lateRes.probing, L"probing reflects pre-update degraded state (was level 0)");
+			Assert::AreEqual(lateRes.level < HoldLevel(maxExtras), p.l1,
+				L"L1 activates when l1Available && 1 <= level < HoldLevel(maxExtras)");
+
+			// Next frame while degraded with no known extra cost must flag probing;
+			// negative control: when l1Available == false, p.l1 must stay false even while degraded.
+			now += sourcePeriod;
+			f.late = false;
+			f.l1Available = false;
+			const PresenterGateResult degradedRes = p.UpdateGate(now, f);
+			Assert::IsTrue(degradedRes.probing, L"degraded with no known extra cost must flag probing");
+			Assert::IsFalse(p.l1, L"L1 must never activate when l1Available is false");
+
+			// 3. ResetGate restores level 0, then sustained over-budget measurements degrade the ladder.
+			Assert::IsTrue(p.ResetGate() >= 1);
+			Assert::AreEqual(0, p.gate.Level());
+			f.l1Available = true;
+			f.ditherMsOwn = 1.5;
+			f.ditherMsExternal = 0.5;
+			int peakLevel = 0;
+			for (int i = 0; i < 400; ++i)
+			{
+				now += sourcePeriod;
+				p.newFrameCost.Add(now, 32.0);
+				p.extraCostOwn.Add(now, 14.0);
+				p.estimateCost.Add(now, 2.0);
+				const PresenterGateResult r = p.UpdateGate(now, f);
+				if (r.level > peakLevel)
+					peakLevel = r.level;
+			}
+			Assert::IsTrue(peakLevel >= 1, L"sustained over-budget cost must degrade the gate");
+
+			// 4. Sustained well-under-budget measurements recover back to level 0.
+			int finalLevel = peakLevel;
+			for (int i = 0; i < 800; ++i)
+			{
+				now += sourcePeriod;
+				p.newFrameCost.Add(now, 4.0);
+				p.extraCostOwn.Add(now, 1.5);
+				p.extraCostExternal.Add(now, 1.0);
+				p.estimateCost.Add(now, 0.5);
+				finalLevel = p.UpdateGate(now, f).level;
+			}
+			Assert::IsTrue(finalLevel < peakLevel, L"sustained headroom must recover the gate from peak degradation");
 		}
 	};
 
-	// M2 P6 rest: the Presenter's budget, commit, restart and bookkeeping methods. The
-	// legacy copies are the renderer's bodies at r2/p6-4 7e521b9aa
-	// (LibplaceboVideoRenderer.cpp: UpdateRenderAheadBudget :6434, ResolveRenderAheadTimers
-	// :5440, TakeRenderAheadExtraTimerMode :5468, the commit sites :15488 and :16180, the
-	// estimate :25904, the bookkeeping :15257, :15352-15372, :15652, :16055, :16074),
-	// written against a second Presenter's members, so a drift in either shows here.
-	namespace PresenterRestLegacy
+	// M2 P6 rest: Presenter budget, commit, restart and bookkeeping contracts
+	// (P7-15: retired copied-code PresenterRestLegacy oracle; retained only FakeTimer double).
+	namespace PresenterTestDoubles
 	{
-		inline void Budget(Presenter& r, const BudgetDecision& d, double now)
-		{
-			r.budgetCredit = d.fits ? d.creditFrames : 0;
-			const bool veto = !d.fits;
-			if (veto != r.budgetVeto)
-			{
-				if (veto)
-				{
-					r.Break(now);
-					r.credit.Reset();
-					r.creditFrames.store(0, std::memory_order_release);
-				}
-				else
-					r.epoch.Invalidate();
-				r.budgetVeto = veto;
-			}
-		}
-
-		inline void CommitHoldOnly(Presenter& r, const FramePlan& plan,
-			const std::vector<std::pair<uint32_t, double>>& plannedIds, uint32_t lastPresent)
-		{
-			r.schedule.Commit(plan.nextFirstVsync, plannedIds);
-			r.mainInterval = plan.nextInterval;
-			r.expectedPresent = lastPresent != 0 ? lastPresent + 1 : 0;
-			r.committed = true;
-		}
-
-		inline void CommitExtras(Presenter& r, const FramePlan& plan,
-			const std::vector<std::pair<uint32_t, double>>& plannedIds, uint32_t lastPresent,
-			int openLoopLateRefreshes, double displayPeriod, bool queueCredit, double ratio)
-		{
-			r.schedule.Commit(plan.nextFirstVsync, plannedIds);
-			if (openLoopLateRefreshes > 0)
-				r.openLoopLate = r.schedule.NoteLate(openLoopLateRefreshes, displayPeriod);
-			r.mainInterval = plan.nextInterval;
-			r.expectedPresent = lastPresent != 0 ? lastPresent + 1 : 0;
-			r.committed = true;
-			r.creditFrames.store(queueCredit ? r.credit.CommitFrames(r.budgetCredit, ratio) : 0,
-				std::memory_order_release);
-		}
-
-		inline bool TakeMode(std::deque<std::pair<unsigned long long, bool>>& modes, unsigned long long serial,
-			bool lastExternal)
-		{
-			bool external = lastExternal;
-			while (!modes.empty() && modes.front().first <= serial)
-			{
-				if (modes.front().first == serial)
-					external = modes.front().second;
-				modes.pop_front();
-			}
-			return external;
-		}
-
-		inline void Observation(Presenter& r)
-		{
-			if (r.schedule.ObservedCount() != r.observedSeen)
-			{
-				r.observedSeen = r.schedule.ObservedCount();
-				const uint32_t id = r.schedule.LastObservedId();
-				const auto known = std::find_if(r.presentIntervals.begin(), r.presentIntervals.end(),
-					[id](const std::pair<uint32_t, int>& p) { return p.first == id; });
-				if (known != r.presentIntervals.end())
-				{
-					const int kind = known->second > 1 ? 1 : 0;
-					const double e = r.schedule.LastObservedError();
-					r.shownError[kind] += e;
-					++r.shownCount[kind];
-					if (std::abs(e) <= 0.5) ++r.shownOnTime[kind];
-				}
-			}
-		}
-
 		// A stand-in for AlphaD3D11FrameGpuTimer: its Sample / ResolveResult shape.
 		struct FakeTimer
 		{
@@ -2106,14 +1932,6 @@ namespace RenderAheadPolicyTest
 				return r.first;
 			}
 		};
-
-		inline void SameSchedule(Presenter& a, Presenter& b)
-		{
-			Assert::AreEqual(a.schedule.Active(), b.schedule.Active());
-			Assert::AreEqual(a.schedule.Pending(), b.schedule.Pending());
-			Assert::AreEqual(a.schedule.Reanchors(), b.schedule.Reanchors());
-			Assert::AreEqual(a.schedule.TakeLateDrops(), b.schedule.TakeLateDrops());
-		}
 	}
 
 	TEST_CLASS(PresenterRestApiTests)
@@ -2147,116 +1965,147 @@ namespace RenderAheadPolicyTest
 			Assert::IsTrue(a > 0.0 && b >= a, L"the steady clock");
 		}
 
-		// UpdateBudget + ApplyBudgetVeto (the caller logs between them) against the
-		// renderer's body over a seeded run of fits, vetoes and credits.
-		TEST_METHOD(BudgetMatchesTheLegacyBody)
+		// Direct behavioral specification for UpdateBudget + ApplyBudgetVeto + ClearBudget:
+		// veto engagement breaks the schedule and returns latched credit immediately;
+		// veto release invalidates the gate epoch so the ladder re-anchors; repeated unchanged
+		// decisions report changed == false (negative control).
+		TEST_METHOD(BudgetVetoReleasesCreditAndClearInvalidatesEpoch)
 		{
-			Presenter p, r;
-			std::mt19937 random(6061);
-			std::uniform_int_distribution<int> coin(0, 3), frames(0, 3);
-			int changes = 0;
-			for (int i = 0; i < 400; ++i)
-			{
-				const double now = 1.0 + i * 0.3;
-				if (coin(random) == 0)
-				{
-					// A queued extras frame latches the credit (so a veto has one to return).
-					PresenterCommit c;
-					c.storeCredit = true;
-					c.queueCredit = true;
-					c.cadenceRatio = 2.5;
-					const std::vector<std::pair<uint32_t, double>> none;
-					p.Commit(c, none);
-					FramePlan plan;
-					PresenterRestLegacy::CommitExtras(r, plan, none, 0, 0, 0.0, true, 2.5);
-				}
-				BudgetDecision d;
-				d.fits = coin(random) != 0;
-				d.creditFrames = static_cast<size_t>(frames(random));
-				const PresenterBudgetChange change = p.UpdateBudget(d);
-				if (change.changed)
-				{
-					p.ApplyBudgetVeto(change.veto, now);
-					++changes;
-				}
-				PresenterRestLegacy::Budget(r, d, now);
-				Assert::AreEqual(r.budgetVeto, p.budgetVeto);
-				Assert::AreEqual(r.budgetCredit, p.budgetCredit);
-				Assert::AreEqual(r.creditFrames.load(), p.creditFrames.load());
-				Assert::AreEqual(r.credit.Frames(), p.credit.Frames());
-				Assert::AreEqual(r.Active(true), p.Active(true));
-				Assert::AreEqual(r.mainInterval, p.mainInterval);
-				PresenterRestLegacy::SameSchedule(p, r);
-				Assert::AreEqual(r.epoch.Changed(7, 2.5), p.epoch.Changed(7, 2.5));
-			}
-			Assert::IsTrue(changes > 20, L"the veto changed");
+			Presenter p;
+			// Establish an active schedule with latched queue credit and a recorded epoch.
+			BudgetDecision fits;
+			fits.fits = true;
+			fits.creditFrames = 2;
+			const PresenterBudgetChange initial = p.UpdateBudget(fits);
+			Assert::IsFalse(initial.changed, L"initial fits matches default non-veto state");
+			Assert::IsFalse(p.budgetVeto);
+			Assert::AreEqual<size_t>(2, p.budgetCredit);
+			Assert::IsTrue(p.Active(true));
+			Assert::IsTrue(p.epoch.Changed(7, 2.5));
+			Assert::IsFalse(p.epoch.Changed(7, 2.5), L"same epoch is now latched");
+
+			PresenterCommit commit;
+			commit.nextFirstVsync = 1.0;
+			commit.nextInterval = 3;
+			commit.storeCredit = true;
+			commit.queueCredit = true;
+			commit.cadenceRatio = 2.5;
+			p.Commit(commit, { { 11u, 0.99 } });
+			Assert::IsTrue(p.schedule.Active());
+			Assert::IsTrue(p.creditFrames.load() > 0, L"extras commit must latch credit");
+
+			// Negative control: repeating fits=true reports no veto change and preserves schedule & credit.
+			const PresenterBudgetChange repeatFits = p.UpdateBudget(fits);
+			Assert::IsFalse(repeatFits.changed);
+			Assert::IsTrue(p.schedule.Active());
+			Assert::IsTrue(p.creditFrames.load() > 0);
+
+			// Engage veto (fits = false): clears credit immediately, breaks schedule, disables Active(true).
+			BudgetDecision over;
+			over.fits = false;
+			over.creditFrames = 3;
+			const PresenterBudgetChange toVeto = p.UpdateBudget(over);
+			Assert::IsTrue(toVeto.changed && toVeto.veto);
+			Assert::AreEqual<size_t>(0, p.budgetCredit, L"veto zeroes budgetCredit regardless of input creditFrames");
+			p.ApplyBudgetVeto(toVeto.veto, 10.0);
+			Assert::IsTrue(p.budgetVeto);
+			Assert::IsFalse(p.Active(true), L"Active(true) must be false under budget veto");
+			Assert::IsFalse(p.schedule.Active(), L"veto must break active schedule");
+			Assert::AreEqual(1, p.mainInterval);
+			Assert::AreEqual<size_t>(0, p.credit.Frames());
+			Assert::AreEqual<size_t>(0, p.creditFrames.load());
+
+			// Negative control: repeating fits=false does not report another transition.
+			Assert::IsFalse(p.UpdateBudget(over).changed);
+
+			// Release veto (fits = true): restores Active(true) and invalidates epoch.
+			const PresenterBudgetChange release = p.UpdateBudget(fits);
+			Assert::IsTrue(release.changed && !release.veto);
+			p.ApplyBudgetVeto(release.veto, 11.0);
+			Assert::IsFalse(p.budgetVeto);
+			Assert::IsTrue(p.Active(true));
+			Assert::IsTrue(p.epoch.Changed(7, 2.5), L"releasing veto must invalidate the gate epoch");
+
+			// ClearBudget clears both veto and credit unconditionally.
+			p.budgetVeto = true;
+			p.budgetCredit = 2;
 			p.ClearBudget();
 			Assert::IsFalse(p.budgetVeto);
 			Assert::AreEqual<size_t>(0, p.budgetCredit);
 		}
 
-		// Both commit sites, against their legacy bodies, with open-loop lateness after a
-		// new anchor (re-anchor only) and in a running chain (late).
-		TEST_METHOD(CommitMatchesBothRendererSites)
+		// Direct behavioral specification for Presenter::Commit & PublishEstimatedLead:
+		// hold-only vs extras commit, queue credit latching, open-loop lateness re-anchor on new chain
+		// vs late flag on running chain, and PublishEstimatedLead gating.
+		TEST_METHOD(CommitEnforcesScheduleCreditAndOpenLoopLatenessInvariants)
 		{
-			Presenter p, r;
-			p.budgetCredit = r.budgetCredit = 2;
-			std::mt19937 random(6062);
-			std::uniform_int_distribution<int> kind(0, 5), late(0, 3), interval(1, 4);
-			uint32_t id = 10;
-			for (int i = 0; i < 300; ++i)
-			{
-				FramePlan plan;
-				plan.nextFirstVsync = 2.0 + i / 24.0;
-				plan.nextInterval = interval(random);
-				std::vector<std::pair<uint32_t, double>> planned;
-				planned.emplace_back(++id, plan.nextFirstVsync - 0.01);
-				planned.emplace_back(++id, plan.nextFirstVsync - 0.005);
-				const uint32_t lastPresent = i % 7 == 0 ? 0u : id;
-				const int k = kind(random);
-				p.BeginFrame();
-				r.committed = false;
-				if (k == 0)
-				{
-					p.RestartChain();
-					r.schedule.Break();
-				}
-				PresenterCommit c;
-				c.nextFirstVsync = plan.nextFirstVsync;
-				c.nextInterval = plan.nextInterval;
-				c.expectedPresent = lastPresent != 0 ? lastPresent + 1 : 0;
-				if (k == 1)
-				{
-					p.Commit(c, planned);
-					PresenterRestLegacy::CommitHoldOnly(r, plan, planned, lastPresent);
-				}
-				else if (k > 1)
-				{
-					c.lateRefreshes = late(random);
-					c.displayPeriod = 1.0 / 60.0;
-					c.storeCredit = true;
-					c.queueCredit = k != 2;
-					c.cadenceRatio = 2.5;
-					p.Commit(c, planned);
-					PresenterRestLegacy::CommitExtras(r, plan, planned, lastPresent, c.lateRefreshes, c.displayPeriod,
-						c.queueCredit, 2.5);
-				}
-				Assert::AreEqual(r.committed, p.committed);
-				Assert::AreEqual(r.mainInterval, p.mainInterval);
-				Assert::AreEqual(r.expectedPresent, p.expectedPresent);
-				Assert::AreEqual(r.openLoopLate, p.openLoopLate);
-				Assert::AreEqual(r.creditFrames.load(), p.creditFrames.load());
-				PresenterRestLegacy::SameSchedule(p, r);
-				// The estimate the renderer publishes after the extras.
-				const bool known = i % 3 == 0;
-				p.displayRate.openLoop = r.displayRate.openLoop = i % 2 == 0;
-				p.targetLeadMs = r.targetLeadMs = 5.0 + i;
-				p.PublishEstimatedLead(known);
-				r.estimatedLeadMs.store(r.committed && !known && r.displayRate.openLoop ? r.targetLeadMs : 0.0,
-					std::memory_order_relaxed);
-				Assert::AreEqual(r.estimatedLeadMs.load(), p.estimatedLeadMs.load());
-			}
-			Assert::IsTrue(p.schedule.Reanchors() > 0, L"open-loop lateness after a new anchor re-anchored");
+			Presenter p;
+			p.budgetCredit = 2;
+
+			// 1. Hold-only commit (storeCredit == false): activates schedule, leaves credit untouched.
+			p.BeginFrame();
+			Assert::IsFalse(p.committed);
+			PresenterCommit hold;
+			hold.nextFirstVsync = 2.0;
+			hold.nextInterval = 3;
+			hold.expectedPresent = 12;
+			hold.storeCredit = false;
+			p.Commit(hold, { { 10u, 1.98 }, { 11u, 1.99 } });
+			Assert::IsTrue(p.committed);
+			Assert::IsTrue(p.schedule.Active());
+			Assert::AreEqual(3, p.mainInterval);
+			Assert::AreEqual(12u, p.expectedPresent);
+			Assert::AreEqual<size_t>(0, p.creditFrames.load(), L"hold-only commit must not latch queue credit");
+
+			// 2. Extras commit with queueCredit == true latches credit; queueCredit == false stores 0.
+			p.BeginFrame();
+			PresenterCommit extras;
+			extras.nextFirstVsync = 2.0 + 1.0 / 24.0;
+			extras.nextInterval = 2;
+			extras.expectedPresent = 15;
+			extras.storeCredit = true;
+			extras.queueCredit = true;
+			extras.cadenceRatio = 2.5;
+			p.Commit(extras, { { 13u, 2.01 }, { 14u, 2.02 } });
+			Assert::IsTrue(p.creditFrames.load() > 0 && p.creditFrames.load() <= p.budgetCredit);
+
+			p.BeginFrame();
+			extras.queueCredit = false;
+			p.Commit(extras, { { 16u, 2.05 } });
+			Assert::AreEqual<size_t>(0, p.creditFrames.load(), L"queueCredit == false must clear stored credit");
+
+			// 3. Open-loop lateness immediately after RestartChain re-anchors instead of dropping.
+			p.RestartChain();
+			Assert::IsFalse(p.schedule.Active());
+			const unsigned long long reanchorsBefore = p.schedule.Reanchors();
+			p.BeginFrame();
+			PresenterCommit lateAfterRestart;
+			lateAfterRestart.nextFirstVsync = 3.0;
+			lateAfterRestart.nextInterval = 2;
+			lateAfterRestart.lateRefreshes = 2;
+			lateAfterRestart.displayPeriod = 1.0 / 60.0;
+			lateAfterRestart.storeCredit = true;
+			lateAfterRestart.queueCredit = true;
+			lateAfterRestart.cadenceRatio = 2.5;
+			p.Commit(lateAfterRestart, { { 20u, 2.98 }, { 21u, 2.99 } });
+			Assert::IsTrue(p.schedule.Reanchors() > reanchorsBefore,
+				L"open-loop lateness on a freshly anchored chain must re-anchor");
+
+			// 4. PublishEstimatedLead publishes targetLeadMs iff committed && !known && openLoop.
+			p.targetLeadMs = 14.5;
+			p.displayRate.openLoop = true;
+			p.PublishEstimatedLead(false);
+			Assert::AreEqual(14.5, p.estimatedLeadMs.load(), 1e-9, L"open-loop unknown timing publishes targetLeadMs");
+			// Negative controls: timing known, closed-loop, or uncommitted must publish 0.0.
+			p.PublishEstimatedLead(true);
+			Assert::AreEqual(0.0, p.estimatedLeadMs.load(), 1e-9, L"known timing must zero estimatedLeadMs");
+			p.displayRate.openLoop = false;
+			p.PublishEstimatedLead(false);
+			Assert::AreEqual(0.0, p.estimatedLeadMs.load(), 1e-9, L"closed-loop must zero estimatedLeadMs");
+			p.displayRate.openLoop = true;
+			p.BeginFrame(); // committed = false
+			p.PublishEstimatedLead(false);
+			Assert::AreEqual(0.0, p.estimatedLeadMs.load(), 1e-9, L"uncommitted frame must zero estimatedLeadMs");
 		}
 
 		// RestartChain is the schedule's break only, unlike Break(now).
@@ -2288,21 +2137,17 @@ namespace RenderAheadPolicyTest
 		}
 
 		// The GPU timers: X by its serial's vector mode, E into its own window, at most 8
-		// per timer, a pending one stops that timer; against the legacy loop.
+		// per timer, a pending one stops that timer.
 		TEST_METHOD(ResolveTimersFeedsTheCostWindows)
 		{
-			using PresenterRestLegacy::FakeTimer;
+			using PresenterTestDoubles::FakeTimer;
 			Presenter p;
-			std::deque<std::pair<unsigned long long, bool>> legacyModes;
 			for (unsigned long long serial = 1; serial <= 12; ++serial)
 			{
 				const bool external = serial % 3 == 0;
 				p.NoteExtraTimerMode(serial, external);
-				legacyModes.emplace_back(serial, external);
 			}
 			FakeTimer extra, estimate;
-			double ownExpected = 0.0, externalExpected = 0.0;
-			int own = 0, external = 0;
 			for (unsigned long long serial = 1; serial <= 10; ++serial)
 			{
 				FakeTimer::Sample sample;
@@ -2316,31 +2161,16 @@ namespace RenderAheadPolicyTest
 			estimate.results.emplace_back(FakeTimer::ResolveResult::Resolved, e);
 			estimate.results.emplace_back(FakeTimer::ResolveResult::NotReady, e);
 			estimate.results.emplace_back(FakeTimer::ResolveResult::Resolved, e);
-			// The legacy loop's choices, by serial (8 per call; serial 4 discarded).
-			for (unsigned long long serial = 1; serial <= 8; ++serial)
-			{
-				if (serial == 4)
-					continue;
-				if (PresenterRestLegacy::TakeMode(legacyModes, serial, false))
-				{
-					externalExpected = static_cast<double>(serial);
-					++external;
-				}
-				else
-				{
-					ownExpected = static_cast<double>(serial);
-					++own;
-				}
-			}
+			// Serials 1..8 resolved (cap 8 per call), serial 4 discarded -> 7 samples:
+			// external (multiples of 3): {3, 6} -> 2; own: {1, 2, 5, 7, 8} -> 5; remaining modes {9..12} -> 4.
 			int context = 0;
 			p.ResolveTimers(extra, estimate, &context, 5.0, false);
 			Assert::AreEqual(8, extra.calls, L"at most 8 per timer");
 			Assert::AreEqual(2, estimate.calls, L"a pending timer stops");
-			Assert::AreEqual<size_t>(static_cast<size_t>(own), p.extraCostOwn.Count());
-			Assert::AreEqual<size_t>(static_cast<size_t>(external), p.extraCostExternal.Count());
+			Assert::AreEqual<size_t>(5, p.extraCostOwn.Count());
+			Assert::AreEqual<size_t>(2, p.extraCostExternal.Count());
 			Assert::AreEqual<size_t>(1, p.estimateCost.Count());
-			Assert::IsTrue(ownExpected > 0.0 && externalExpected > 0.0);
-			Assert::AreEqual(legacyModes.size(), p.extraTimerModes.size(), L"the same modes consumed");
+			Assert::AreEqual<size_t>(4, p.extraTimerModes.size(), L"serials 9..12 remain unconsumed");
 			// An unknown serial takes the last extra's mode; the 64 newest are kept.
 			Assert::IsTrue(p.TakeExtraTimerMode(1000, true));
 			Assert::IsTrue(p.extraTimerModes.empty());
@@ -2354,7 +2184,7 @@ namespace RenderAheadPolicyTest
 		// a main refresh kept once and never for an extra, the shown-error diagnostics.
 		TEST_METHOD(PresentBookkeepingKeepsTheRendererRules)
 		{
-			Presenter p, r;
+			Presenter p;
 			int chainA = 0, chainB = 0;
 			p.NoteIdsSwapchain(&chainA);
 			for (uint32_t id = 1; id <= 300; ++id)
@@ -2384,8 +2214,8 @@ namespace RenderAheadPolicyTest
 			Assert::AreEqual<size_t>(200, p.presentIntervals.size());
 			p.NotePresentInterval(201, 2, 128);
 			Assert::AreEqual<size_t>(128, p.presentIntervals.size());
-			// Observations, against the legacy diagnostics: planned presents shown late,
-			// on time and early, after holds and not.
+			// Observations: planned presents shown late (+0.7), early (-0.2), and on-time (+0.1),
+			// partitioned by SyncInterval == 1 (kind 0) vs SyncInterval > 1 (kind 1), with idempotent NoteObservation().
 			p.presentIntervals.clear();
 			const double period = 1.0 / 60.0;
 			std::vector<std::pair<uint32_t, double>> planned;
@@ -2393,27 +2223,45 @@ namespace RenderAheadPolicyTest
 			{
 				planned.emplace_back(id, id * period);
 				p.NotePresentInterval(id, id % 4 == 0 ? 2 : 1, 128);
-				r.presentIntervals.emplace_back(id, id % 4 == 0 ? 2 : 1);
 			}
 			p.schedule.Commit(41 * period, planned);
-			r.schedule.Commit(41 * period, planned);
+			double expectedError[2] = { 0.0, 0.0 };
+			unsigned long long expectedCount[2] = { 0, 0 };
+			unsigned long long expectedOnTime[2] = { 0, 0 };
+			int shiftRefreshes = 0;
 			for (uint32_t id = 1; id <= 40; ++id)
 			{
-				const double shown = id * period + (id % 5 == 0 ? 0.7 : id % 3 == 0 ? -0.2 : 0.1) * period;
+				const double errRefreshes = id % 5 == 0 ? 0.7 : id % 3 == 0 ? -0.2 : 0.1;
+				const double shown = id * period + errRefreshes * period;
 				p.schedule.Observe(id, shown, period);
-				r.schedule.Observe(id, shown, period);
+				const unsigned long long obsBefore = p.observedSeen;
 				p.NoteObservation();
-				PresenterRestLegacy::Observation(r);
-				p.NoteObservation();   // nothing new: no second count
+				p.NoteObservation();   // idempotence negative control: no second count
+				if (p.observedSeen != obsBefore)
+				{
+					// Schedule::Observe measures error against the shifted planned vsync and shifts remaining
+					// pending entries by round(observedErr) whenever |observedErr| > 0.5 refreshes.
+					const double observedErr = errRefreshes - static_cast<double>(shiftRefreshes);
+					if (observedErr > 0.5)
+						shiftRefreshes += static_cast<int>(std::round(observedErr));
+					else if (observedErr < -0.5)
+						shiftRefreshes -= static_cast<int>(std::round(-observedErr));
+					const int kindIndex = (id % 4 == 0) ? 1 : 0;
+					expectedError[kindIndex] += observedErr;
+					++expectedCount[kindIndex];
+					if (std::abs(observedErr) <= 0.5)
+						++expectedOnTime[kindIndex];
+				}
 				for (int kindIndex = 0; kindIndex < 2; ++kindIndex)
 				{
-					Assert::AreEqual(r.shownError[kindIndex], p.shownError[kindIndex]);
-					Assert::AreEqual(r.shownCount[kindIndex], p.shownCount[kindIndex]);
-					Assert::AreEqual(r.shownOnTime[kindIndex], p.shownOnTime[kindIndex]);
+					Assert::AreEqual(expectedError[kindIndex], p.shownError[kindIndex], 1e-9);
+					Assert::AreEqual(expectedCount[kindIndex], p.shownCount[kindIndex]);
+					Assert::AreEqual(expectedOnTime[kindIndex], p.shownOnTime[kindIndex]);
 				}
-				Assert::AreEqual(r.observedSeen, p.observedSeen);
 			}
-			Assert::IsTrue(p.shownCount[0] > 0 && p.shownCount[1] > 0, L"both kinds seen");
+			Assert::AreEqual(30ull, p.shownCount[0], L"30 SyncInterval==1 presents");
+			Assert::AreEqual(10ull, p.shownCount[1], L"10 SyncInterval==2 presents");
+			Assert::AreEqual(40ull, p.observedSeen);
 		}
 	};
 	// P6 rest S1 (TD-readiness audit 93 (a)2): the analysis floor is an input of the delay
@@ -2849,128 +2697,120 @@ namespace RenderAheadPolicyTest
 			return sample;
 		}
 
-		// FROZEN COPY of the renderer's present-block render-ahead step (LibplaceboVideoRenderer.cpp
-		// RenderLocked at b6bdfc9fb :25902-25917; renderAheadCommitted / renderAheadTargetLeadMs /
-		// renderAheadEstimatedLeadMs are aliases into the Presenter, RenderAheadBreak() =
-		// Presenter::Break(RenderAheadNow())).
-		struct LegacyHost
-		{
-			Presenter p;
-			bool presentationTargetTimingKnown = false;
-			double presentationTargetLeadMs = 0.0;
-			bool openLoop = false;
-		};
-		void LegacyPresentBlock(LegacyHost& h, bool extrasPath, bool rendered, bool submitted, double now)
-		{
-			if (extrasPath)
-			{
-				if (!h.p.committed)
-					h.p.Break(now);
-				else if (h.presentationTargetTimingKnown && h.p.targetLeadMs > h.presentationTargetLeadMs)
-					h.presentationTargetLeadMs = h.p.targetLeadMs;
-				h.p.estimatedLeadMs.store(h.p.committed && !h.presentationTargetTimingKnown &&
-					h.openLoop ? h.p.targetLeadMs : 0.0, std::memory_order_relaxed);
-			}
-			else
-			{
-				if (rendered && submitted)
-					h.p.Break(now);
-			}
-		}
-
-		void AssertSamePresenter(const Presenter& a, const Presenter& b, const wchar_t* n)
-		{
-			Assert::AreEqual(a.schedule.Active(), b.schedule.Active(), n);
-			Assert::AreEqual(a.schedule.NextVsync(), b.schedule.NextVsync(), n);
-			Assert::AreEqual(a.committed, b.committed, n);
-			Assert::AreEqual(a.mainInterval, b.mainInterval, n);
-			Assert::AreEqual(a.targetLeadMs, b.targetLeadMs, n);
-			Assert::AreEqual<size_t>(a.creditFrames.load(), b.creditFrames.load(), n);
-			Assert::AreEqual(a.estimatedLeadMs.load(), b.estimatedLeadMs.load(), n);
-			Assert::AreEqual(a.expectedPresent, b.expectedPresent, n);
-		}
 	}
 
 	TEST_CLASS(PresenterAfterPresentTests)
 	{
 	public:
-		// The handler body = the renderer's present-block step, both branches, every input
-		// combination, over seeded frame sequences (commits with and without credit, breaks,
-		// leads above and below the host's, open and closed loop). Retro gate F1, "switch off"
-		// half: the plain branch is byte-identical (it still ends the chain; the matched-rate
-		// plan at maxExtras 0 is S4, not built).
-		TEST_METHOD(TheHandlerMatchesTheRenderersPresentBlock)
+		// Direct behavioral specification for PresenterAfterPresent across Extras and Plain branches
+		// (P7-15: retired copied-code LegacyHost / LegacyPresentBlock oracle).
+		TEST_METHOD(AfterPresentEnforcesExtrasAndPlainBranchContracts)
 		{
-			std::mt19937 rng(20261112u);
-			std::uniform_int_distribution<int> coin(0, 1), pick(0, 5);
-			std::uniform_real_distribution<double> lead(0.0, 60.0);
-			unsigned long long compared = 0, raised = 0, broke = 0, estimated = 0;
-			for (int run = 0; run < 200; ++run)
+			// 1. Extras path (AfterLastExtra & NoExtras) when uncommitted: breaks active chain and zeroes lead.
+			for (AfterPresentKind kind : { AfterPresentKind::AfterLastExtra, AfterPresentKind::NoExtras })
 			{
-				LegacyHost legacy;
 				Presenter p;
-				legacy.p.budgetCredit = p.budgetCredit = static_cast<size_t>(pick(rng) % 3);
-				double hostLead = 0.0;
-				double now = 100.0;
-				for (int frame = 0; frame < 120; ++frame)
-				{
-					now += 1.0 / 24.0;
-					const bool known = coin(rng) != 0, open = coin(rng) != 0;
-					const int k = pick(rng) % 3;
-					const AfterPresentKind kind = k == 0 ? AfterPresentKind::AfterLastExtra :
-						k == 1 ? AfterPresentKind::NoExtras : AfterPresentKind::Plain;
-					const bool rendered = pick(rng) != 0, submitted = pick(rng) != 0;
-					// The frame: BeginFrame (renderAheadCommitted = false), then the extras may commit.
-					legacy.p.BeginFrame();
-					p.BeginFrame();
-					if (kind != AfterPresentKind::Plain && pick(rng) >= 2)
-					{
-						PresenterCommit c;
-						c.nextFirstVsync = now + 0.05;
-						c.nextInterval = 1 + pick(rng) % 3;
-						c.expectedPresent = static_cast<uint32_t>(frame + 1);
-						c.storeCredit = coin(rng) != 0;
-						c.queueCredit = coin(rng) != 0;
-						c.cadenceRatio = 2.5;
-						const std::vector<std::pair<uint32_t, double>> ids = { { c.expectedPresent, now + 0.02 } };
-						legacy.p.Commit(c, ids);
-						p.Commit(c, ids);
-						legacy.p.targetLeadMs = p.targetLeadMs = lead(rng);
-					}
-					legacy.presentationTargetTimingKnown = known;
-					legacy.openLoop = open;
-					if (pick(rng) == 0)
-						hostLead = lead(rng);
-					legacy.presentationTargetLeadMs = hostLead;
-
-					AfterPresentFacts f;
-					f.kind = kind;
-					f.rendered = rendered;
-					f.submitted = submitted;
-					f.targetTimingKnown = known;
-					f.hostTargetLeadMs = hostLead;
-					f.openLoop = open;
-					f.now = now;
-					LegacyPresentBlock(legacy, kind != AfterPresentKind::Plain, rendered, submitted, now);
-					const AfterPresentResult r = PresenterAfterPresent(p, f, nullptr);
-					// The host merges the raise-only lead (PresentOutcome: the larger one).
-					const double merged = r.targetLeadMs > hostLead ? r.targetLeadMs : hostLead;
-					const std::wstring n = L"run " + std::to_wstring(run) + L" frame " + std::to_wstring(frame);
-					Assert::IsTrue(r.ran, n.c_str());
-					Assert::AreEqual(legacy.presentationTargetLeadMs, merged, n.c_str());
-					AssertSamePresenter(legacy.p, p, n.c_str());
-					Assert::AreEqual(legacy.p.estimatedLeadMs.load(), r.estimatedLeadMs, n.c_str());
-					Assert::AreEqual(legacy.p.committed, r.committed, n.c_str());
-					Assert::IsFalse(r.statistics.read, L"no swapchain: no read");
-					hostLead = merged;
-					++compared;
-					if (r.targetLeadMs > 0.0) ++raised;
-					if (r.broke) ++broke;
-					if (r.estimatedLeadMs > 0.0) ++estimated;
-				}
+				PresenterCommit c;
+				c.nextFirstVsync = 10.05;
+				c.nextInterval = 3;
+				p.Commit(c, { { 1u, 10.02 } });
+				p.BeginFrame(); // committed = false while schedule is still active
+				p.targetLeadMs = 15.0;
+				AfterPresentFacts f;
+				f.kind = kind;
+				f.targetTimingKnown = true;
+				f.hostTargetLeadMs = 8.0;
+				f.openLoop = true;
+				f.now = 10.0;
+				const AfterPresentResult r = PresenterAfterPresent(p, f, nullptr);
+				Assert::IsTrue(r.ran);
+				Assert::IsTrue(r.broke, L"uncommitted extras path must break the chain");
+				Assert::IsFalse(r.committed);
+				Assert::IsFalse(p.schedule.Active());
+				Assert::AreEqual(1, p.mainInterval);
+				Assert::AreEqual(0.0, r.estimatedLeadMs, 1e-9);
+				Assert::IsFalse(r.statistics.read, L"no swapchain: no read");
 			}
-			Assert::IsTrue(compared == 24000 && raised > 100 && broke > 1000 && estimated > 100,
-				L"the sweep reached every branch");
+
+			// 2. Extras path when committed + targetTimingKnown: raise-only targetLeadMs contract.
+			{
+				Presenter p;
+				PresenterCommit c;
+				c.nextFirstVsync = 20.05;
+				c.nextInterval = 2;
+				p.Commit(c, { { 2u, 20.02 } });
+				p.targetLeadMs = 24.0;
+				AfterPresentFacts f;
+				f.kind = AfterPresentKind::AfterLastExtra;
+				f.targetTimingKnown = true;
+				f.hostTargetLeadMs = 12.0;
+				f.openLoop = true;
+				f.now = 20.0;
+				const AfterPresentResult raised = PresenterAfterPresent(p, f, nullptr);
+				Assert::IsTrue(raised.ran && !raised.broke && raised.committed);
+				Assert::IsTrue(raised.raised && raised.targetLeadMs == 24.0,
+					L"known timing with targetLeadMs > hostTargetLeadMs must raise host lead");
+				Assert::AreEqual(0.0, raised.estimatedLeadMs, 1e-9, L"known timing must not publish open-loop estimate");
+
+				// Negative control: when p.targetLeadMs <= hostTargetLeadMs, lead is NOT lowered or raised.
+				f.hostTargetLeadMs = 30.0;
+				const AfterPresentResult notRaised = PresenterAfterPresent(p, f, nullptr);
+				Assert::IsFalse(notRaised.raised, L"must not raise when presenter lead <= host lead");
+				Assert::AreEqual(0.0, notRaised.targetLeadMs, 1e-9);
+			}
+
+			// 3. Extras path when committed + !targetTimingKnown: open-loop publishes estimatedLeadMs, closed-loop publishes 0.
+			{
+				Presenter p;
+				PresenterCommit c;
+				c.nextFirstVsync = 30.05;
+				c.nextInterval = 2;
+				p.Commit(c, { { 3u, 30.02 } });
+				p.targetLeadMs = 18.5;
+				AfterPresentFacts f;
+				f.kind = AfterPresentKind::NoExtras;
+				f.targetTimingKnown = false;
+				f.openLoop = true;
+				f.now = 30.0;
+				const AfterPresentResult open = PresenterAfterPresent(p, f, nullptr);
+				Assert::IsTrue(open.ran && !open.broke && open.committed);
+				Assert::AreEqual(18.5, open.estimatedLeadMs, 1e-9);
+				Assert::AreEqual(18.5, p.estimatedLeadMs.load(), 1e-9);
+
+				// Negative control: closed-loop publishes 0.0.
+				f.openLoop = false;
+				const AfterPresentResult closed = PresenterAfterPresent(p, f, nullptr);
+				Assert::AreEqual(0.0, closed.estimatedLeadMs, 1e-9);
+				Assert::AreEqual(0.0, p.estimatedLeadMs.load(), 1e-9);
+			}
+
+			// 4. Plain branch: breaks active chain iff rendered && submitted; negative controls preserve chain.
+			{
+				Presenter p;
+				PresenterCommit c;
+				c.nextFirstVsync = 40.05;
+				c.nextInterval = 2;
+				p.Commit(c, { { 4u, 40.02 } });
+				AfterPresentFacts f;
+				f.kind = AfterPresentKind::Plain;
+				f.now = 40.0;
+
+				// Negative controls: !rendered or !submitted must NOT break the chain.
+				f.rendered = false; f.submitted = true;
+				Assert::IsFalse(PresenterAfterPresent(p, f, nullptr).broke);
+				Assert::IsTrue(p.schedule.Active());
+
+				f.rendered = true; f.submitted = false;
+				Assert::IsFalse(PresenterAfterPresent(p, f, nullptr).broke);
+				Assert::IsTrue(p.schedule.Active());
+
+				// Positive: rendered && submitted breaks the plain chain.
+				f.rendered = true; f.submitted = true;
+				const AfterPresentResult plainBreak = PresenterAfterPresent(p, f, nullptr);
+				Assert::IsTrue(plainBreak.ran && plainBreak.broke);
+				Assert::IsFalse(p.schedule.Active());
+				Assert::AreEqual(1, p.mainInterval);
+			}
 		}
 
 		// Original pathway, from the host's facts or the Presenter's own fact: the handler leaves the

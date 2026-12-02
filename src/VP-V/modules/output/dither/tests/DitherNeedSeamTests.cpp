@@ -380,10 +380,7 @@ namespace DitherNeedSeamTestsNs
 
 		// Live feed staleness across every product age field (grain, evidence, lut), exact boundary, unknown age,
 		// automatic reset on recovery, and RecordGpuFailure rollback of On/ClassicalQuality counters.
-		BEGIN_TEST_METHOD_ATTRIBUTE(LiveFeedStaleAgesBoundaryAndRecordGpuFailureRollback)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(LiveFeedStaleAgesBoundaryAndRecordGpuFailureRollback)
+		TEST_METHOD(LiveFeedStaleAgesBoundaryAndRecordDeviceFailureRollback)
 		{
 			Products p;
 			DitherNeedSeam::Stage stage;
@@ -437,9 +434,6 @@ namespace DitherNeedSeamTestsNs
 
 		// GEM-022 adversarial test: bit-depth quantization floor 1 - 2^(colorBits - sourceBits) keeps a clean deep
 		// source active over a narrower link, while same-depth (and coarser) sources retain pure quality modulation.
-		BEGIN_TEST_METHOD_ATTRIBUTE(BitDepthFloorKeepsCleanDeepSourceActiveOverNarrowerLink)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(BitDepthFloorKeepsCleanDeepSourceActiveOverNarrowerLink)
 		{
 			const DitherNeed::Params base;

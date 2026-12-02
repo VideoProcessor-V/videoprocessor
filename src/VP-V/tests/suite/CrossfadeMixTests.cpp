@@ -247,11 +247,15 @@ namespace CrossfadeMixTestsNs
 #endif
 			ExtendedRange::Hooks hooks;
 			std::vector<const pl_hook*> list;
-			const ExtendedRange::Decision decision = ExtendedRange::Decide(true, ExtendedRange::Settings{}, to.color, out.color,
-				lut, lut ? PL_LUT_NORMALIZED : PL_LUT_UNKNOWN);
-			pl_color_space prepared = to.color;
-			ExtendedRange::Prepare(decision, hooks, prepared, out.color, list, false);
-			to.color = from.color = prepared;
+			ExtendedRange::Decision decision{};
+			if (mode != 3)
+			{
+				decision = ExtendedRange::Decide(true, ExtendedRange::Settings{}, to.color, out.color,
+					lut, lut ? PL_LUT_NORMALIZED : PL_LUT_UNKNOWN);
+				pl_color_space prepared = to.color;
+				ExtendedRange::Prepare(decision, hooks, prepared, out.color, list, false);
+				to.color = from.color = prepared;
+			}
 			// As the renderer: libplacebo 7.360 drops the output encoding after a texture-input
 			// PRE_OUTPUT hook (the late restore, the mix) unless the repair runs first at OUTPUT.
 			OutputEncodingRepair::Hook repair;
@@ -260,7 +264,8 @@ namespace CrossfadeMixTestsNs
 				if (OutputEncodingRepair::Needed(hooks, nullptr, lut ? PL_LUT_NORMALIZED : PL_LUT_UNKNOWN))
 					hooks.insert(hooks.begin(), repair.Get());
 			};
-			withRepair(list);
+			if (mode != 3)
+				withRepair(list);
 			params.hooks = list.empty() ? nullptr : list.data();
 			params.num_hooks = static_cast<int>(list.size());
 			const float black[3] = { 0.0f, 0.0f, 0.0f };
@@ -270,7 +275,7 @@ namespace CrossfadeMixTestsNs
 			const pl_hook* late = decision.Active() && decision.LateRestore() ? hooks.LateRestore() : nullptr;
 			if (mode == 0)
 				rendered = pl_render_image(renderer, &to, &out, &params);
-			else if (mode == 1)
+			else if (mode == 1 || mode == 3)
 			{
 				float ts[2];
 				SourceResolutionMonitor::Monitor::FadeMixTimestamps(w, ts);
@@ -352,12 +357,23 @@ namespace CrossfadeMixTestsNs
 				const FadeResult alone = RenderFade(d3d->gpu, renderer, to, from, l, 0, 0.5, int(codes.size()), 32);
 				const FadeResult old = RenderFade(d3d->gpu, renderer, to, from, l, 1, 0.5, int(codes.size()), 32);
 				const FadeResult vp = RenderFade(d3d->gpu, renderer, to, from, l, 2, 0.5, int(codes.size()), 32);
+				const FadeResult unprotected = RenderFade(d3d->gpu, renderer, to, from, l, 3, 0.5, int(codes.size()), 32);
 				Assert::IsTrue(alone.ok && vp.ok, W("render failed: " + alone.error + " / " + vp.error).c_str());
 				int worst = 0;
 				for (size_t i = 0; i < codes.size(); ++i) worst = (std::max)(worst, std::abs(vp.columns[i] - alone.columns[i]));
 				const std::string text = std::string(withLut ? "LUT: " : "no LUT: ") + "alone " + ExtendedRangeGpuProbe::Join(alone.columns) +
-					" | VP mix " + ExtendedRangeGpuProbe::Join(vp.columns) + " | libplacebo mix " + (old.ok ? ExtendedRangeGpuProbe::Join(old.columns) : old.error);
+					" | VP mix " + ExtendedRangeGpuProbe::Join(vp.columns) +
+					" | libplacebo mix " + (old.ok ? ExtendedRangeGpuProbe::Join(old.columns) : old.error) +
+					" | unprotected linear mix " + (unprotected.ok ? ExtendedRangeGpuProbe::Join(unprotected.columns) : unprotected.error);
 				Logger::WriteMessage(text.c_str());
+				// P7-12 (05-#18 / Rule 3): mandatory negative control proving unprotected linear-light
+				// pl_render_image_mix (without VP ExtendedRange carry) clamps the mixed frame to legal
+				// [64, 940], crushing BTB (4 -> 34 = (4+64)/2, +30 codes) and WTW (1019 -> 979 = (1019+940)/2,
+				// -40 codes; even stronger with LUT) by >= 25 codes vs <= 1 code for VP mix.
+				Assert::IsTrue(unprotected.ok && unprotected.columns.size() == codes.size() &&
+					(unprotected.columns[0] - alone.columns[0]) >= 25 &&
+					(alone.columns[10] - unprotected.columns[10]) >= 25,
+					W("negative control: unprotected linear-light crossfade must crush BTB/WTW by >= 25 codes: " + text).c_str());
 				Assert::IsTrue(worst <= 1, W(text).c_str());
 				Assert::IsTrue(alone.columns[0] < alone.columns[3], W("BTB below black: " + text).c_str());
 				Assert::IsTrue(vp.columns[0] < vp.columns[3] && vp.columns[10] > vp.columns[8], W("BTB/WTW kept by the VP mix: " + text).c_str());

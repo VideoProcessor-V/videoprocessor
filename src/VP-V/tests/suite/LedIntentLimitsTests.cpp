@@ -291,45 +291,57 @@ namespace VideoProcessorTest
 
         TEST_METHOD(ModuleCompensateHoldsTheFloorOnThePort)
         {
-            auto projector = std::make_shared<FakeProjector>();
-            projector->contrast = 50;
-            // The regression recipe's fixed ramp (rate_down 120 levels/s), so the
-            // LED reaches the floor within the frames fed.
-            LedDriveConfig config = CompensateDefaults();
-            config.cntrAssist = false;
-            config.rateGainUp = config.rateGainDown = 0.0;
-            config.maxCutDip = 0.0;
-            config.shapedRecovery = false;
-            config.blackPreliftMax = 255;
-            ProjectorConfig port;
-            port.protocol = "barco_ascii";
-            port.ackTimeoutMs = 60;
-            port.minCommandGapMs = 0;
-            port.readBack = true;
-            port.ledLatencyMs = 80;
-            port.ledSettleMs = 0;
-            LedDriveModule module(port, config, [projector] { return std::make_unique<FakePort>(projector); });
-            module.SetIntentLimits(0.6, 0.0);
-            Assert::AreEqual(153, module.IntentFloorLevel());
-            module.Start();
-            Assert::IsTrue(WaitUntilTrue([&] { return module.DrivingProjector() && projector->light == 255; }),
-                L"compensate started");
-            double time = 0.0;
-            for (int frame = 0; frame < 240; ++frame)
+            auto runSequence = [](double shadowShare) -> std::vector<int>
             {
-                module.SubmitMeasurement(IntentFrame(frame < 120 ? 18.0 : 16.0));
-                time += 1000.0 / 60.0;
-                module.BeginFrameAt(0, time);
-                WaitUntilTrue([&] { return !module.ProjectorStatus().busy; }, 500);
-            }
-            Assert::IsTrue(WaitUntilTrue([&] { return projector->light == 153; }), L"dimmed to the floor");
-            module.Stop();
-            const std::vector<int> levels = LightWrites(*projector);
+                auto projector = std::make_shared<FakeProjector>();
+                projector->contrast = 50;
+                LedDriveConfig config = CompensateDefaults();
+                config.cntrAssist = false;
+                config.rateGainUp = config.rateGainDown = 0.0;
+                config.maxCutDip = 0.0;
+                config.shapedRecovery = false;
+                config.blackPreliftMax = 255;
+                ProjectorConfig port;
+                port.protocol = "barco_ascii";
+                port.ackTimeoutMs = 60;
+                port.minCommandGapMs = 0;
+                port.readBack = true;
+                port.ledLatencyMs = 80;
+                port.ledSettleMs = 0;
+                TestClock clock;
+                LedDriveModule module(port, config, [projector] { return std::make_unique<FakePort>(projector); }, clock);
+                Bind(clock, module, projector);
+                module.SetIntentLimits(shadowShare, 0.0);
+                if (shadowShare > 0.0)
+                    Assert::AreEqual(153, module.IntentFloorLevel());
+                module.Start();
+                Assert::IsTrue(clock.RunUntil([&] { return module.DrivingProjector() && projector->light == 255; }),
+                    L"compensate started");
+                double time = clock.Ms();
+                for (int frame = 0; frame < 240; ++frame)
+                {
+                    module.SubmitMeasurement(IntentFrame(frame < 120 ? 18.0 : 16.0));
+                    time += 1000.0 / 60.0;
+                    BeginFrameOn(clock, module, 0, time);
+                    clock.Settle();
+                }
+                if (shadowShare > 0.0)
+                    Assert::IsTrue(clock.RunUntil([&] { return projector->light == 153; }), L"dimmed to the floor");
+                module.Stop();
+                return LightWrites(*projector);
+            };
+            const std::vector<int> levels = runSequence(0.6);
             Assert::IsFalse(levels.empty());
             for (size_t i = 0; i + 1 < levels.size(); ++i)   // the last write is the exit restore (255)
                 Assert::IsTrue(levels[i] >= 153 && levels[i] <= 255,
                     (L"LPW1 " + std::to_wstring(levels[i])).c_str());
             Assert::AreEqual(255, levels.back(), L"exit restores full light");
+            // Mandatory negative control (P7-20 / Rule 3): disabling the intent limit on the exact same dark sequence
+            // dims strictly below the 153 floor.
+            const std::vector<int> unlimited = runSequence(0.0);
+            int minUnlimited = 255;
+            for (int v : unlimited) minUnlimited = (std::min)(minUnlimited, v);
+            Assert::IsTrue(minUnlimited < 153, L"negative control: without intent floor, dark sequence dims below 153");
         }
 
         // Module findings 2026-10-24 item 1: no picture compensation -> compensate holds the LED at
@@ -351,7 +363,9 @@ namespace VideoProcessorTest
             port.readBack = true;
             port.ledLatencyMs = 80;
             port.ledSettleMs = 0;
-            LedDriveModule module(port, config, [projector] { return std::make_unique<FakePort>(projector); });
+            TestClock clock;
+            LedDriveModule module(port, config, [projector] { return std::make_unique<FakePort>(projector); }, clock);
+            Bind(clock, module, projector);
             Assert::IsTrue(module.CompensationAvailable(), L"available by default");
             Assert::IsTrue(module.FallbackEntries().empty());
             module.SetCompensationAvailable(false, LedDriveModule::CompensationUnavailableReason(true, false, false));
@@ -361,20 +375,18 @@ namespace VideoProcessorTest
             Assert::AreEqual(size_t(1), entries.size());
             Assert::AreEqual(std::string(LedDriveModule::kHoldFallbackId), entries[0].id);
             Assert::IsTrue(entries[0].reason.find("shader did not load") != std::string::npos);
-            // FIX-LED-CUT-U7: the measurements carry their source sequences and the shared U7 verdict is injected (one dark
-            // scene, every frame answered), so no cut-judge entry is engaged and the hold entry is the only one.
             module.SetSceneReaderForTesting(NoSceneCuts());
             uint64_t sequence = 0;
             module.Start();
-            Assert::IsTrue(WaitUntilTrue([&] { return module.DrivingProjector() && projector->light == 255; }),
+            Assert::IsTrue(clock.RunUntil([&] { return module.DrivingProjector() && projector->light == 255; }),
                 L"compensate started");
-            double time = 0.0;
+            double time = clock.Ms();
             for (int frame = 0; frame < 240; ++frame)   // dark frames: compensate would dim to the floor
             {
                 module.SubmitMeasurement(IntentFrame(16.0), ++sequence);
                 time += 1000.0 / 60.0;
-                module.BeginFrameAt(0, time);
-                WaitUntilTrue([&] { return !module.ProjectorStatus().busy; }, 500);
+                BeginFrameOn(clock, module, 0, time);
+                clock.Settle();
             }
             for (int level : LightWrites(*projector))
                 Assert::AreEqual(255, level, L"never dimmed while the compensation is unavailable");
@@ -386,10 +398,10 @@ namespace VideoProcessorTest
             {
                 module.SubmitMeasurement(IntentFrame(16.0), ++sequence);
                 time += 1000.0 / 60.0;
-                module.BeginFrameAt(0, time);
-                WaitUntilTrue([&] { return !module.ProjectorStatus().busy; }, 500);
+                BeginFrameOn(clock, module, 0, time);
+                clock.Settle();
             }
-            Assert::IsTrue(WaitUntilTrue([&] { return projector->light < 255; }), L"dims again once compensated");
+            Assert::IsTrue(clock.RunUntil([&] { return projector->light < 255; }), L"dims again once compensated");
             module.Stop();
         }
 
@@ -411,7 +423,9 @@ namespace VideoProcessorTest
             port.readBack = true;
             port.ledLatencyMs = 80;
             port.ledSettleMs = 0;
-            LedDriveModule module(port, config, [projector] { return std::make_unique<FakePort>(projector); });
+            TestClock clock;
+            LedDriveModule module(port, config, [projector] { return std::make_unique<FakePort>(projector); }, clock);
+            Bind(clock, module, projector);
             Assert::IsTrue(module.CompensationAvailable(), L"available by default");
             Assert::IsTrue(module.FallbackEntries().empty());
             module.SetMeasurementAvailable(false, "slot drive.led_measure is off");
@@ -421,20 +435,18 @@ namespace VideoProcessorTest
             Assert::AreEqual(size_t(1), entries.size());
             Assert::AreEqual(std::string(LedDriveModule::kHoldFallbackId), entries[0].id);
             Assert::IsTrue(entries[0].reason.find("held at full: measurement off (slot drive.led_measure is off)") != std::string::npos);
-            // FIX-LED-CUT-U7: the measurements carry their source sequences and the shared U7 verdict is injected (one dark
-            // scene, every frame answered), so no cut-judge entry is engaged and the hold entry is the only one.
             module.SetSceneReaderForTesting(NoSceneCuts());
             uint64_t sequence = 0;
             module.Start();
-            Assert::IsTrue(WaitUntilTrue([&] { return module.DrivingProjector() && projector->light == 255; }),
+            Assert::IsTrue(clock.RunUntil([&] { return module.DrivingProjector() && projector->light == 255; }),
                 L"compensate started");
-            double time = 0.0;
+            double time = clock.Ms();
             for (int frame = 0; frame < 240; ++frame)   // dark frames: compensate would dim to the floor
             {
                 module.SubmitMeasurement(IntentFrame(16.0), ++sequence);
                 time += 1000.0 / 60.0;
-                module.BeginFrameAt(0, time);
-                WaitUntilTrue([&] { return !module.ProjectorStatus().busy; }, 500);
+                BeginFrameOn(clock, module, 0, time);
+                clock.Settle();
             }
             for (int level : LightWrites(*projector))
                 Assert::AreEqual(255, level, L"never dimmed while the measurement is off");
@@ -446,10 +458,10 @@ namespace VideoProcessorTest
             {
                 module.SubmitMeasurement(IntentFrame(16.0), ++sequence);
                 time += 1000.0 / 60.0;
-                module.BeginFrameAt(0, time);
-                WaitUntilTrue([&] { return !module.ProjectorStatus().busy; }, 500);
+                BeginFrameOn(clock, module, 0, time);
+                clock.Settle();
             }
-            Assert::IsTrue(WaitUntilTrue([&] { return projector->light < 255; }), L"dims again once compensated");
+            Assert::IsTrue(clock.RunUntil([&] { return projector->light < 255; }), L"dims again once compensated");
             module.Stop();
         }
 
@@ -470,23 +482,25 @@ namespace VideoProcessorTest
             port.readBack = true;
             port.ledLatencyMs = 80;
             port.ledSettleMs = 0;
-            LedDriveModule module(port, config, [projector] { return std::make_unique<FakePort>(projector); });
+            TestClock clock;
+            LedDriveModule module(port, config, [projector] { return std::make_unique<FakePort>(projector); }, clock);
+            Bind(clock, module, projector);
             module.Start();
-            Assert::IsTrue(WaitUntilTrue([&] { return module.DrivingProjector() && projector->light == 255; }));
-            double time = 0.0;
+            Assert::IsTrue(clock.RunUntil([&] { return module.DrivingProjector() && projector->light == 255; }));
+            double time = clock.Ms();
             for (int frame = 0; frame < 240; ++frame)
             {
                 module.SubmitMeasurement(IntentFrame(16.0));
                 time += 1000.0 / 60.0;
-                module.BeginFrameAt(0, time);
-                WaitUntilTrue([&] { return !module.ProjectorStatus().busy; }, 500);
+                BeginFrameOn(clock, module, 0, time);
+                clock.Settle();
             }
-            Assert::IsTrue(WaitUntilTrue([&] { return projector->light < 200; }), L"dimmed first");
+            Assert::IsTrue(clock.RunUntil([&] { return projector->light < 200; }), L"dimmed first");
             module.SetCompensationAvailable(false, LedDriveModule::CompensationUnavailableReason(false, true, true));
-            Assert::IsTrue(WaitUntilTrue([&] { return projector->light == 255; }), L"straight back to full drive");
+            Assert::IsTrue(clock.RunUntil([&] { return projector->light == 255; }), L"straight back to full drive");
             module.SubmitMeasurement(IntentFrame(16.0));
-            module.BeginFrameAt(0, time + 1000.0 / 60.0);
-            WaitUntilTrue([&] { return !module.ProjectorStatus().busy; }, 500);
+            BeginFrameOn(clock, module, 0, time + 1000.0 / 60.0);
+            clock.Settle();
             Assert::AreEqual(255, projector->light, L"and held there");
             module.Stop();
         }

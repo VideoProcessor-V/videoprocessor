@@ -475,7 +475,7 @@ namespace
 		static const char* const kBoolKeys[] = { "camera_labels_gpu", "camera_meas_model_global", "camera_meas_guided_candidate",
 			"camera_meas_narrow_window", "camera_meas_e1_skip", "camera_meas_static_gate", "camera_meas_cut_skip",
 			"camera_meas_fade_normalised", "camera_meas_flash_bridge", "camera_meas_temporal_seed", "camera_meas_tiny_mover_roi",
-			"camera_use_grain", "camera_use_detail", "camera_use_dither", "camera_use_deband", "camera_use_filler", "camera_use_dejudder" };
+			"camera_use_grain", "camera_use_detail", "camera_use_dither", "camera_use_deband", "camera_use_filler", "camera_use_dejudder", "camera_use_drive" };
 		QTemporaryDir dir;
 		const QString path = WriteFixture(dir);
 		{
@@ -5545,7 +5545,7 @@ namespace
 			"camera_labels_gpu", "camera_meas_model_global", "camera_meas_guided_candidate",
 			"camera_meas_narrow_window", "camera_meas_e1_skip", "camera_meas_static_gate", "camera_meas_cut_skip",
 			"camera_meas_fade_normalised", "camera_meas_flash_bridge", "camera_meas_temporal_seed", "camera_meas_tiny_mover_roi",
-			"camera_use_grain", "camera_use_detail", "camera_use_dither", "camera_use_deband", "camera_use_filler", "camera_use_dejudder"
+			"camera_use_grain", "camera_use_detail", "camera_use_dither", "camera_use_deband", "camera_use_filler", "camera_use_dejudder", "camera_use_drive"
 		};
 		QTemporaryDir dir;
 		const QString path = WriteFixture(dir,
@@ -5679,8 +5679,8 @@ namespace
 				++wiredEnabledCount;
 			}
 		}
-		require(wiredEnabledCount == 12 && unwiredDisabledCount == 5,
-			"Unit 3: exact partition of 12 wired + 5 unwired camera debug switches");
+		require(wiredEnabledCount == 13 && unwiredDisabledCount == 5,
+			"Unit 3: exact partition of 13 wired + 5 unwired camera debug switches");
 
 		cameraModel->setChecked(false);
 		QCoreApplication::processEvents();

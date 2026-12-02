@@ -505,7 +505,7 @@ namespace FallbackCatalogTest
 			Assert::AreEqual(0.0, StrictNumber("-5", 7.0, 0.0, 10.0));
 		}
 
-		TEST_METHOD(MotionConsumerGpuFailuresAreVisibleWhileRecent)
+		TEST_METHOD(MotionConsumerDeviceFailuresAreVisibleWhileRecent)
 		{
 			// Group D audit D3: warp / interpolation failures are listed, timing reasons are not.
 			MotionConsumerFailures f;

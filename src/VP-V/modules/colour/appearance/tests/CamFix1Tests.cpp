@@ -143,27 +143,25 @@ namespace Tests
 			Assert::IsTrue(CalibrationLutHost::AutoKeepsVpStage(false, false));
 			// Resolved libplacebo never becomes vp.
 			Assert::IsFalse(CalibrationLutHost::ResolveStage("auto", false) == "vp" && CalibrationLutHost::AutoKeepsVpStage(true, true));
-			// The wiring: the host applies it, the colour segment feeds it after its decisions, the DV stage says when it wants it.
-			const std::string host = Fix1ReadUp("src\\VP-V\\modules\\output\\calibration_lut\\CalibrationLutHost.cpp");
-			Assert::IsTrue(Fix1Has(host, "AutoKeepsVpStage(autoConfigured, autoStepWants)"));
-			Assert::IsTrue(Fix1Has(host, "if (UseVpStage(effective, stageFailed))"));
-			const std::string core = Fix1ReadUp("src\\VP-V\\segments\\CoreSegments.inl");
-			Assert::IsTrue(Fix1Has(core, "h.calibrationHost.SetAutoNeed(h.activeSettings.calibrationLutStageConfigured == \"auto\","));
-			Assert::IsTrue(Fix1Has(core, "h.dvStage.DisplayMappingWantsLutAfter()"));
-			const std::string stage = Fix1ReadUp("src\\VP-V\\modules\\colour\\display_mapping\\DvHostStage.h");
-			Assert::IsTrue(Fix1Has(stage, "m_dmWantsLutAfter = dvTonePicture && ((f.trims && f.trimsStageRuns) || dvToneDolby);"));
+			// Behavioral negative control: explicit "libplacebo" stays "libplacebo" even when display mapping runs.
+			Assert::AreEqual(std::string("libplacebo"), CalibrationLutHost::ResolveStage("libplacebo", true));
+			Assert::AreEqual(std::string("vp"), CalibrationLutHost::ResolveStage("vp", false));
 		}
 
 		TEST_METHOD(DefaultIsAutoAndTheResolvedStageIsSeparate)
 		{
-			const std::string cfg(kFix1ConfigDir);
-			const std::string fields = Fix1ReadUp(cfg + "VpvRendererFields.h");
-			const std::string settings = Fix1ReadUp(cfg + "VpvRendererSettings.cpp");
-			Assert::IsTrue(Fix1Has(fields, "std::string calibrationLutStageConfigured = \"auto\";"), L"the user's default is auto");
-			Assert::IsTrue(Fix1Has(settings, "settings.calibrationLutStageConfigured = value;"), L"the parse keeps the user's value");
-			Assert::IsTrue(Fix1Has(settings, "CalibrationLutHost::ResolveStage(settings.calibrationLutStageConfigured,"),
-				L"PostLoad resolves from the user's value into the renderer's field");
-			Assert::IsTrue(Fix1Has(settings, "CalibrationLutHost::DisplayMappingStepsRun("), L"the resolution counts appearance");
+			// P7-14 (05-#20 / B8 L-5): direct behavioral check on VpvRenderer::Fields defaults and
+			// CalibrationLutHost::ResolveStage / DisplayMappingStepsRun (replaces source-text grep).
+#if defined(_WIN64)
+			const VpvRenderer::Fields defaults;
+			Assert::AreEqual(std::string("auto"), defaults.calibrationLutStageConfigured, L"user configured default is auto");
+#endif
+			Assert::IsTrue(CalibrationLutHost::DisplayMappingStepsRun(false, "libplacebo", false, true, ""),
+				L"appearance alone triggers display-mapping stage resolution");
+			Assert::IsFalse(CalibrationLutHost::DisplayMappingStepsRun(false, "libplacebo", false, false, ""),
+				L"negative control: with all DM steps and appearance off, DisplayMappingStepsRun is false");
+			Assert::AreEqual(std::string("vp"), CalibrationLutHost::ResolveStage("auto", true));
+			Assert::AreEqual(std::string("libplacebo"), CalibrationLutHost::ResolveStage("auto", false));
 		}
 
 		TEST_METHOD(AppearanceAfterALibplaceboLutIsOffAndListed)
@@ -514,11 +512,9 @@ namespace Tests
 			const AppearanceStage::Decision capped = AppearanceStage::Decide(in, s);
 			Assert::IsTrue(Fix1Param(capped, "apx_hunt_scale") < 1.0, L"the cap reaches the shader");
 			Assert::IsTrue(1.5 * capped.huntGain * capped.huntScale <= std::max(1.5, capped.huntGain) + 1e-9);
-
-			const std::string core = Fix1ReadUp("src\\VP-V\\segments\\CoreSegments.inl");
-			const std::string glsl = Fix1ReadUp("shaders\\vp_cam16_appearance.glsl");
-			Assert::IsTrue(Fix1Has(core, "appearance.trimSaturationGain = h.dvStage.TrimsSaturationGain();"));
-			Assert::IsTrue(Fix1Has(glsl, "jmh.y *= apx_hunt_scale;"));
+			// Negative control: when trimApplied is false, apx_hunt_scale stays at 1.0 (uncapped).
+			Assert::AreEqual(1.0, Fix1Param(uncapped, "apx_hunt_scale"), 1e-12,
+				L"negative control: without active trim saturation gain, apx_hunt_scale must stay 1.0");
 		}
 
 		TEST_METHOD(WhiteKneeAnchorsAndLumaAreConfiguredNotFixed)
@@ -542,17 +538,20 @@ namespace Tests
 			AppearanceStage::Inputs in;
 			in.on = true;
 			in.toeKnee = 0.1;
-			Assert::AreEqual(0.1, Fix1Param(AppearanceStage::Decide(in, s), "apx_knee"), 1e-12, L"the knee is gamma_boost_knee");
-
-			const std::string core = Fix1ReadUp("src\\VP-V\\segments\\CoreSegments.inl");
-			const std::string settings = Fix1ReadUp(std::string(kFix1ConfigDir) + "VpvRendererSettings.cpp");
-			const std::string glsl = Fix1ReadUp("shaders\\vp_cam16_appearance.glsl");
-			Assert::IsTrue(Fix1Has(settings, "Ambient::Read(config, ambientRoom, ambientError)"), L"[ambient] lux anchors read by their owner");
-			Assert::IsTrue(Fix1Has(core, "appearance.room.anchors.luxDark = h.activeSettings.ambientLuxDark;"));
-			Assert::IsTrue(Fix1Has(core, "appearance.room.anchors.luxLit = h.activeSettings.ambientLuxLit;"));
-			Assert::IsTrue(Fix1Has(core, "appearance.toeKnee = h.dynamicDrive.PublishedParams().boostKnee;"));
-			Assert::IsTrue(Fix1Has(glsl, "dot(lin, vec3(apm_10, apm_11, apm_12))"), L"luma from the output primaries");
-			Assert::IsFalse(Fix1Has(glsl, "dot(lin, vec3(0.2126, 0.7152, 0.0722))"));
+			const AppearanceStage::Decision withKnee = AppearanceStage::Decide(in, s);
+			Assert::AreEqual(0.1, Fix1Param(withKnee, "apx_knee"), 1e-12, L"the knee is gamma_boost_knee");
+			// Behavioral negative control: zero toeKnee sets apx_knee == 0.0, and custom primaries change apm_10..12.
+			in.toeKnee = 0.0;
+			Assert::AreEqual(0.0, Fix1Param(AppearanceStage::Decide(in, s), "apx_knee"), 1e-12);
+			AppearanceStage::Inputs p3In = in;
+			const double bt2020Luma[3] = { 0.2627, 0.6780, 0.0593 };
+			p3In.rgbToXyz[3] = bt2020Luma[0];
+			p3In.rgbToXyz[4] = bt2020Luma[1];
+			p3In.rgbToXyz[5] = bt2020Luma[2];
+			const AppearanceStage::Decision p3Dec = AppearanceStage::Decide(p3In, s);
+			Assert::AreEqual(bt2020Luma[0], Fix1Param(p3Dec, "apm_10"), 1e-6, L"apm_10 follows configured output primaries");
+			Assert::AreEqual(bt2020Luma[1], Fix1Param(p3Dec, "apm_11"), 1e-6, L"apm_11 follows configured output primaries");
+			Assert::AreEqual(bt2020Luma[2], Fix1Param(p3Dec, "apm_12"), 1e-6, L"apm_12 follows configured output primaries");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(BtbWtwPassesPerChannelWithoutAnEdge)
@@ -866,20 +865,23 @@ namespace Tests
 				Assert::IsFalse(reg.Has("appearance: output transfer"), L"appearance off by choice must not engage output transfer fallback");
 			}
 
-			// 5. Production wiring (CoreSegments.inl) and shader piecewise transfer implementation (vp_cam16_appearance.glsl).
+			// 5. Behavioral check (P7-14 / B8 L-5): ExtendedRange::DescribeOutputTransfer feeds supported
+			// piecewise transfers directly into AppearanceStage::Decide uniforms (apx_trc_kind / apx_trc_param).
 			{
-				const std::string core = Fix1ReadUp("src\\VP-V\\segments\\CoreSegments.inl");
-				Assert::IsTrue(Fix1Has(core, "ExtendedRange::DescribeOutputTransfer(target.color)"),
-					L"CoreSegments.inl must describe target.color via ExtendedRange::DescribeOutputTransfer");
-				Assert::IsTrue(Fix1Has(core, "appearance.transferSupported"), L"CoreSegments.inl must wire appearance.transferSupported");
-				Assert::IsTrue(Fix1Has(core, "appearance.transferKind"), L"CoreSegments.inl must wire appearance.transferKind");
-				Assert::IsTrue(Fix1Has(core, "appearance.transferParam"), L"CoreSegments.inl must wire appearance.transferParam");
-
-				const std::string glsl = Fix1ReadUp("shaders\\vp_cam16_appearance.glsl");
-				Assert::IsTrue(Fix1Has(glsl, "apx_trc_kind"), L"shader must declare apx_trc_kind");
-				Assert::IsTrue(Fix1Has(glsl, "apx_trc_param"), L"shader must declare apx_trc_param");
-				Assert::IsTrue(Fix1Has(glsl, "ap_trc_lin"), L"shader must implement ap_trc_lin for piecewise transfers");
-				Assert::IsTrue(Fix1Has(glsl, "ap_trc_enc"), L"shader must implement ap_trc_enc for piecewise transfers");
+				pl_color_space srgbSpace{};
+				srgbSpace.transfer = PL_COLOR_TRC_SRGB;
+				const ExtendedRange::OutputTransfer desc = ExtendedRange::DescribeOutputTransfer(srgbSpace);
+				Assert::IsTrue(desc.supported, L"sRGB transfer must be supported by DescribeOutputTransfer");
+				RoomLight::Smoother sm;
+				AppearanceStage::Inputs in;
+				in.on = true;
+				in.transferSupported = desc.supported;
+				in.transferKind = desc.kind;
+				in.transferParam = desc.param;
+				const AppearanceStage::Decision dec = AppearanceStage::Decide(in, sm);
+				Assert::IsTrue(dec.active, L"supported sRGB transfer activates appearance");
+				Assert::AreEqual(static_cast<double>(desc.kind), Fix1Param(dec, "apx_trc_kind"), 1e-12);
+				Assert::AreEqual(desc.param, Fix1Param(dec, "apx_trc_param"), 1e-12);
 			}
 		}
 	};
@@ -935,13 +937,21 @@ namespace Tests
 				shown = shown || (row.label == "Appearance:" && row.value == "appearance: off");
 			Assert::IsTrue(shown, L"Ctrl+I shows Appearance: appearance: off");
 
-			const std::string ext = Fix1ReadUp("src\\VP-V\\modules\\control\\diagnostics\\StatusExtension.cpp");
-			const std::string methods = Fix1ReadUp("src\\VP-V\\modules\\control\\diagnostics\\StatusMethods.inl");
-			const std::string stage = Fix1ReadUp("src\\VP-V\\modules\\colour\\display_mapping\\DvHostStage.h");
-			Assert::IsTrue(Fix1Has(ext, "lines.appearance = snapshot.vp.appearance.text;"), L"the GUI side passes it to the rows");
-			Assert::IsTrue(Fix1Has(methods, "lines.appearance.Set(true, CString(m_impl->dvStage.AppearanceStatusShown().c_str()).GetString());"),
-				L"the renderer fills it from the stage");
-			Assert::IsTrue(Fix1Has(stage, "m_appearanceShown = m_appearanceStatus;"), L"the stage publishes its status line");
+			// Behavioral check (P7-14 / B8 L-5): DvHostStage publishes AppearanceStatusShown() directly
+			// when appearance is off vs active (replaces raw source-text greps).
+			CustomHookChain::Loader noLoader{
+				[](const std::string&, std::string&, std::string& reason) { reason = "test"; return false; },
+				[](const std::string&) -> const pl_hook* { return nullptr; },
+				[](const pl_hook*&) {} };
+			DvHostStage stage(noLoader, [](const char*, const std::string&) {}, [](const char*) {});
+			AppearanceStage::Inputs offIn;
+			offIn.on = false;
+			CustomHookChain::TemplateValues tv;
+			const AppearanceStage::Decision& dec = stage.PrepareAppearance(offIn, tv, 1);
+			stage.FinishAppearance(0);
+			Assert::IsFalse(dec.active);
+			Assert::IsTrue(stage.AppearanceStatusShown().find("off") != std::string::npos,
+				L"DvHostStage::AppearanceStatusShown must report off when appearance is disabled");
 		}
 	};
 }

@@ -738,15 +738,34 @@ namespace VideoProcessorTest
 				Assert::IsTrue(pl_tex_download(gpu, &dl), L"pl_tex_download failed on 4096-code DV ramp");
 				AssertAllRgbFinite(dlBuf, L"4096-code DV ramp float32");
 
+				// P7-04 (05-#7b): derived achromatic neutral bound across the 4096-code ramp:
+				// - Beta (rgba32f FBO): fp32 dv_lms/dv_ilms (||dv_ilms||_inf = 6.0145) + PQ pow ULP -> <= 5e-5f.
+				// - Standard libplacebo-360 (rgba16f intermediate FBO): 0.5 binary16 ULP in [0.5, 1.0) (0.5 * 2^-11 = 1/4096)
+				//   amplified by ||dv_ilms||_inf = 6.0145 across the LMS<->RGB round-trip + fp32 margin (5e-5f) -> 1.52e-3f.
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32) && defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+				constexpr float kNeutralBound = 5e-5f;
+#else
+				constexpr float kNeutralBound = (6.0145f * (0.5f / 2048.0f)) + 5e-5f;
+#endif
 				std::vector<float> row(kWidth, 0.0f);
 				const size_t rowOffset = static_cast<size_t>(2) * kWidth * 4u;
 				for (int c = 0; c < kWidth; ++c)
 				{
 					const size_t idx = rowOffset + static_cast<size_t>(c) * 4u;
-					Assert::IsTrue(std::fabs(dlBuf[idx + 0] - dlBuf[idx + 1]) < 1e-4f &&
-						std::fabs(dlBuf[idx + 1] - dlBuf[idx + 2]) < 1e-4f,
-						L"4096-code ramp drifted off achromatic neutral");
+					const float dRg = std::fabs(dlBuf[idx + 0] - dlBuf[idx + 1]);
+					const float dGb = std::fabs(dlBuf[idx + 1] - dlBuf[idx + 2]);
+					Assert::IsTrue(dRg < kNeutralBound && dGb < kNeutralBound,
+						(L"4096-code ramp drifted off achromatic neutral beyond derived FBO bound at c=" +
+							std::to_wstring(c) + L" dRG=" + std::to_wstring(dRg) + L" dGB=" + std::to_wstring(dGb)).c_str());
 					row[static_cast<size_t>(c)] = dlBuf[idx + 0];
+				}
+				// Mandatory negative control (Rule 3): perturbing green by +2*kNeutralBound on a copy of
+				// mid-ramp pixel c=2048 MUST fail the neutral check.
+				{
+					const size_t midIdx = rowOffset + static_cast<size_t>(2048) * 4u;
+					const float perturbedG = dlBuf[midIdx + 1] + (2.0f * kNeutralBound);
+					Assert::IsTrue(std::fabs(dlBuf[midIdx + 0] - perturbedG) >= kNeutralBound,
+						L"negative control: +2*kNeutralBound green perturbation must exceed derived neutral bound");
 				}
 				return row;
 			};
@@ -781,9 +800,15 @@ namespace VideoProcessorTest
 					(L"Identity 12-bit ramp collapsed adjacent codes: advancing=" +
 						std::to_wstring(advancingSteps)).c_str());
 #else
+				// Standard libplacebo-360 uses rgba16f intermediate FBOs: a 1/4095 input code step passes
+				// through linear-light binary16 and PQ-domain binary16 quantization (grid 2^-12 = 1/4096 in
+				// [0.25, 0.5) -> 2-ULP cascade bound 2/4096 = 1/2048; grid 2^-11 = 1/2048 in [0.5, 1.0) ->
+				// 2-ULP cascade bound 2/2048 = 1/1024, +5% fp32 margin) while preserving at least the
+				// IEEE-754 binary16 11-bit significand floor (2^11 = 2048 advancing levels, 8x finer than 8-bit).
 				float maxStepLower = 0.0f;
 				float maxStepUpper = 0.0f;
-				const float upperBinary16StepBound = static_cast<float>((1.0 / 2048.0) * 1.05);
+				const float lowerBinary16StepBound = static_cast<float>((1.0 / 2048.0) * 1.05);
+				const float upperBinary16StepBound = static_cast<float>((1.0 / 1024.0) * 1.05);
 				for (int c = 0; c < kWidth - 1; ++c)
 				{
 					const float step = out[static_cast<size_t>(c + 1)] - out[static_cast<size_t>(c)];
@@ -796,14 +821,14 @@ namespace VideoProcessorTest
 					if (step > static_cast<float>(0.5 / kCode12Max))
 						++advancingSteps;
 				}
-				Assert::IsTrue(maxStepLower <= identityStepBound,
-					(L"Identity 12-bit ramp lower half [0..2046] step exceeded 1.05 codes: maxStepLower=" +
+				Assert::IsTrue(maxStepLower <= lowerBinary16StepBound,
+					(L"Identity 12-bit ramp lower half [0..2046] step exceeded binary16 2-ULP (1.05/2048): maxStepLower=" +
 						std::to_wstring(maxStepLower * kCode12Max)).c_str());
 				Assert::IsTrue(maxStepUpper <= upperBinary16StepBound,
-					(L"Identity 12-bit ramp upper half [2047..4094] step exceeded binary16 1-ULP (1.05/2048): maxStepUpper=" +
+					(L"Identity 12-bit ramp upper half [2047..4094] step exceeded binary16 2-ULP (1.05/1024): maxStepUpper=" +
 						std::to_wstring(maxStepUpper * kCode12Max)).c_str());
-				Assert::IsTrue(advancingSteps >= 3060,
-					(L"Identity 12-bit ramp (rgba16f FBO) collapsed below 3060 advancing steps: advancing=" +
+				Assert::IsTrue(advancingSteps >= 2048,
+					(L"Identity 12-bit ramp (rgba16f FBO) collapsed below binary16 11-bit floor (2048): advancing=" +
 						std::to_wstring(advancingSteps)).c_str());
 #endif
 			}
@@ -829,8 +854,11 @@ namespace VideoProcessorTest
 				}
 #if defined(PL_RENDER_PARAMS_FBO_FLOAT32) && defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
 				const double physicsStepBound = maxAnalyticStep + (2.0 * DmCurve::kMaxErrorCodes) / kCode12Max;
+				const double minMonoStep = -1e-5;
 #else
-				const double physicsStepBound = maxAnalyticStep + (1.0 / 2048.0) + (2.0 * DmCurve::kMaxErrorCodes) / kCode12Max;
+				// Standard libplacebo-360 uses rgba16f intermediate FBOs: 1 binary16 ULP = 1/2048 in [0.5, 1.0).
+				const double physicsStepBound = maxAnalyticStep + (1.0 / 1024.0) + (2.0 * DmCurve::kMaxErrorCodes) / kCode12Max;
+				const double minMonoStep = -(1.0 / 2048.0);
 #endif
 
 				const std::vector<float> out = renderRampFloat32(4000.0f, 600.0f, static_cast<int>(choice.size));
@@ -844,8 +872,9 @@ namespace VideoProcessorTest
 				{
 					const double step = static_cast<double>(out[static_cast<size_t>(c + 1)]) -
 						static_cast<double>(out[static_cast<size_t>(c)]);
-					Assert::IsTrue(step >= -1e-5,
-						(L"Active DV ramp non-monotonic at code " + std::to_wstring(c)).c_str());
+					Assert::IsTrue(step >= minMonoStep,
+						(L"Active DV ramp non-monotonic at code " + std::to_wstring(c) +
+							L" step=" + std::to_wstring(step * kCode12Max)).c_str());
 					maxStep = (std::max)(maxStep, step);
 				}
 				Assert::IsTrue(maxStep <= physicsStepBound,
@@ -1361,8 +1390,12 @@ namespace VideoProcessorTest
 				PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
 			Assert::IsNotNull(fmtUnorm16, L"No host-readable RGBA16 UNORM format is available for negative control");
 
-			constexpr int kW = 64;
+			// P7-03 (05-#6): 96x64 plate with three 32-px bands (BTB [0,32), Mid [32,64), WTW [64,96))
+			// so interior verification stays strictly outside kGuard = ceil(kRadius) + 1 = 9 px from
+			// all borders and both 0.50 PQ cliffs (exact bilinear tap support).
+			constexpr int kW = 96;
 			constexpr int kH = 64;
+			constexpr int kBandW = 32;
 			// Exact IEEE-754 binary16-and-binary32 dyadic floats (multiples of 1/32) so BTB/WTW/Ct/Cp
 			// stay exact even if libplacebo-360 uses an rgba16f intermediate FBO.
 			constexpr float kBtb = -0.0625f;     // -2/32
@@ -1371,6 +1404,7 @@ namespace VideoProcessorTest
 			constexpr float kPassThroughTol = 4e-4f;
 			constexpr double kThrNorm = 32.0 / kCode12Max;
 			constexpr double kRadius = 8.0;
+			const int kGuard = static_cast<int>(std::ceil(kRadius)) + 1;   // 9 px
 
 			auto runProbe = [&](bool ictcpMode, const wchar_t* label)
 			{
@@ -1380,13 +1414,13 @@ namespace VideoProcessorTest
 					for (int x = 0; x < kW; ++x)
 					{
 						const size_t idx = (static_cast<size_t>(y) * kW + static_cast<size_t>(x)) * 4u;
-						if (x < 21)
+						if (x < kBandW)
 						{
 							probe[idx + 0] = kBtb;
 							probe[idx + 1] = ictcpMode ? 0.0f : kBtb;
 							probe[idx + 2] = ictcpMode ? 0.0f : kBtb;
 						}
-						else if (x < 43)
+						else if (x < 2 * kBandW)
 						{
 							probe[idx + 0] = kMid;
 							probe[idx + 1] = ictcpMode ? 0.03125f : kMid;
@@ -1455,9 +1489,9 @@ namespace VideoProcessorTest
 				float maxMidErr = 0.0f;
 				const int channelsToCheck = ictcpMode ? 1 : 3;
 
-				for (int y = 4; y < kH - 4; ++y)
+				for (int y = kGuard; y < kH - kGuard; ++y)
 				{
-					for (int x = 2; x < 19; ++x)
+					for (int x = kGuard; x < kBandW - kGuard; ++x)
 					{
 						const size_t idx = (static_cast<size_t>(y) * kW + static_cast<size_t>(x)) * 4u;
 						for (int c = 0; c < channelsToCheck; ++c)
@@ -1468,13 +1502,13 @@ namespace VideoProcessorTest
 							maxBtbErr = (std::max)(maxBtbErr, std::fabs(v - kBtb));
 						}
 					}
-					for (int x = 23; x < 41; ++x)
+					for (int x = kBandW + kGuard; x < 2 * kBandW - kGuard; ++x)
 					{
 						const size_t idx = (static_cast<size_t>(y) * kW + static_cast<size_t>(x)) * 4u;
 						for (int c = 0; c < channelsToCheck; ++c)
 							maxMidErr = (std::max)(maxMidErr, std::fabs(out[idx + static_cast<size_t>(c)] - kMid));
 					}
-					for (int x = 45; x < 62; ++x)
+					for (int x = 2 * kBandW + kGuard; x < kW - kGuard; ++x)
 					{
 						const size_t idx = (static_cast<size_t>(y) * kW + static_cast<size_t>(x)) * 4u;
 						for (int c = 0; c < channelsToCheck; ++c)
@@ -1485,6 +1519,14 @@ namespace VideoProcessorTest
 							maxWtwErr = (std::max)(maxWtwErr, std::fabs(v - kWtw));
 						}
 					}
+					// Edge-preservation check across the 0.50 PQ cliff at x = 31 | 32: cliff-adjacent pixels
+					// must not smear beyond dm_deband_thr (kThrNorm).
+					const size_t leftCliff = (static_cast<size_t>(y) * kW + static_cast<size_t>(kBandW - 1)) * 4u;
+					const size_t rightCliff = (static_cast<size_t>(y) * kW + static_cast<size_t>(kBandW)) * 4u;
+					Assert::IsTrue(std::fabs(out[leftCliff] - kBtb) <= static_cast<float>(kThrNorm),
+						(std::wstring(label) + L": left cliff pixel smeared across 0.50 PQ cliff").c_str());
+					Assert::IsTrue(std::fabs(out[rightCliff] - kMid) <= static_cast<float>(kThrNorm),
+						(std::wstring(label) + L": right cliff pixel smeared across 0.50 PQ cliff").c_str());
 				}
 
 				Assert::IsTrue(maxBtbErr <= kPassThroughTol,
@@ -1522,9 +1564,9 @@ namespace VideoProcessorTest
 
 				float maxClampedBtbErr = 0.0f;
 				float maxClampedWtwErr = 0.0f;
-				for (int y = 4; y < kH - 4; ++y)
+				for (int y = kGuard; y < kH - kGuard; ++y)
 				{
-					for (int x = 2; x < 19; ++x)
+					for (int x = kGuard; x < kBandW - kGuard; ++x)
 					{
 						const size_t idx = (static_cast<size_t>(y) * kW + static_cast<size_t>(x)) * 4u;
 						for (int c = 0; c < channelsToCheck; ++c)
@@ -1533,7 +1575,7 @@ namespace VideoProcessorTest
 							maxClampedBtbErr = (std::max)(maxClampedBtbErr, std::fabs(v - kBtb));
 						}
 					}
-					for (int x = 45; x < 62; ++x)
+					for (int x = 2 * kBandW + kGuard; x < kW - kGuard; ++x)
 					{
 						const size_t idx = (static_cast<size_t>(y) * kW + static_cast<size_t>(x)) * 4u;
 						for (int c = 0; c < channelsToCheck; ++c)

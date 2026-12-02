@@ -16,6 +16,7 @@
 #include <VP-V/modules/colour/display_mapping/DvDolbyStyle.h>
 #include <VP-V/modules/colour/display_mapping/DvMath.h>
 #include <VP-V/modules/colour/display_mapping/DvTrimSelection.h>
+#include <VP-V/modules/colour/display_mapping/tests/DvTestFixtures.h>
 #include <VP-V/modules/input/signal/DvMetadataHold.h>
 #include <VP-V/segments/OutputSegments.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutStage.h>
@@ -36,31 +37,11 @@ namespace Tests
 	{
 		using Trim = DolbyVisionTunnelFrameMetadata::Trim;
 
-		inline Trim L2(uint16_t target, uint16_t slope = 2048)
-		{
-			Trim t;
-			t.level = 2; t.targetMaxPq = target; t.slope = slope; t.offset = 2048; t.power = 2048;
-			t.chromaWeight = 2048; t.saturationGain = 2048;
-			return t;
-		}
-
-		inline Trim L8(uint8_t index, uint16_t slope = 2048)
-		{
-			Trim t = L2(0, slope);
-			t.level = 8;
-			t.targetDisplayIndex = index;
-			return t;
-		}
-
+		inline Trim L2(uint16_t target, uint16_t slope = 2048) { return DvFixtures::MakeL2Trim(target, slope); }
+		inline Trim L8(uint8_t index, uint16_t slope = 2048) { return DvFixtures::MakeL8Trim(index, slope); }
 		inline DolbyVisionTunnelFrameMetadata Dm(std::initializer_list<Trim> trims, uint16_t sourceMax = 3696)
 		{
-			DolbyVisionTunnelFrameMetadata dm;
-			dm.valid = true;
-			dm.sourceMinPq = 62;
-			dm.sourceMaxPq = sourceMax;
-			for (const Trim& t : trims)
-				dm.trims[dm.trimCount++] = t;
-			return dm;
+			return DvFixtures::MakeDm(trims, sourceMax, 62);
 		}
 
 		inline void WithL1(DolbyVisionTunnelFrameMetadata& dm)
@@ -69,7 +50,7 @@ namespace Tests
 			dm.sceneMinPq = 62; dm.sceneAvgPq = 1500; dm.sceneMaxPq = 3000;
 		}
 
-		inline uint16_t Pq(double nits) { return static_cast<uint16_t>(std::lround(DolbyVisionTrims::PqFromNits(nits) * 4095.0)); }
+		inline uint16_t Pq(double nits) { return DvFixtures::PqCode12(nits); }
 
 		// The fallback registry as the host sees it.
 		struct Registry
@@ -207,13 +188,18 @@ namespace Tests
 			Assert::IsTrue(s.apply);
 			Assert::AreEqual(lowTrim.slope, s.params.base.slope);
 			Assert::IsTrue(std::string(s.reason).find("below every trim target") != std::string::npos);
-			// At a target: that trim exactly (probe the exact 12-bit RPU quantized nit anchors,
-			// matching DolbyVisionTrimsTests.cpp:77 & DvTrimSelectionTests.cpp:531; 1e-9 clears
-			// IEEE-754 pow() round-trip ULP ~2e-11 PQ code while staying 20,000x tighter than raw 600.0 nits).
+			// At a target: exact quantized anchor matches within 1e-9, and real nit values (100.0, 600.0)
+			// stay within the derived 12-bit RPU anchor rounding bound: (0.5 / anchorSpan) * |deltaSlope|.
 			s = DvTrimSelection::Select(dm, DolbyVisionTrims::NitsFromPq(static_cast<double>(Pq(100.0)) / 4095.0));
 			Assert::AreEqual(lowTrim.slope, s.params.base.slope, 1e-9);
 			s = DvTrimSelection::Select(dm, DolbyVisionTrims::NitsFromPq(static_cast<double>(Pq(600.0)) / 4095.0));
 			Assert::AreEqual(highTrim.slope, s.params.base.slope, 1e-9);
+			const double anchorSpan = static_cast<double>(Pq(600.0) - Pq(100.0));
+			const double quantBound = (0.5 / anchorSpan) * std::fabs(highTrim.slope - lowTrim.slope);
+			s = DvTrimSelection::Select(dm, 100.0);
+			Assert::AreEqual(lowTrim.slope, s.params.base.slope, quantBound);
+			s = DvTrimSelection::Select(dm, 600.0);
+			Assert::AreEqual(highTrim.slope, s.params.base.slope, quantBound);
 			// Above every target (below the mastering peak): fading toward neutral.
 			s = DvTrimSelection::Select(dm, 1000.0);
 			Assert::IsTrue(std::string(s.reason).find("above every trim target") != std::string::npos);
@@ -240,22 +226,25 @@ namespace Tests
 		TEST_METHOD(AScreenAtOrAboveTheMasteringPeakIsIdentity)
 		{
 			using namespace DvP6;
-			const uint16_t peakPq = Pq(1000.0);
+			const uint16_t peakPq = Pq(1000.0);   // 3079 (exact continuous 1000.0 nits is 3078.732, within 0.5 code)
 			const DolbyVisionTunnelFrameMetadata dm = Dm({ L2(Pq(100.0), 2500) }, peakPq);
-			// Probe the exact 12-bit RPU quantized mastering peak (+1e-6 PQ code numerical guard for IEEE-754
-			// pow() round-trip ULP where PqFromNits(NitsFromPq(3079/4095))*4095 == 3078.999999999963 < 3079).
-			const DvTrimSelection::Selection s = DvTrimSelection::Select(dm,
-				DolbyVisionTrims::NitsFromPq((static_cast<double>(peakPq) + 1e-6) / 4095.0));
-			Assert::IsFalse(s.apply);
-			Assert::IsTrue(std::string(s.reason).find("identity") != std::string::npos);
+			// PROD-7.1 (P7-02): a genuine 1000.0-nit mastering display MUST hit identity across both
+			// DvTrimSelection::Select and DolbyVisionTrims::Select despite 12-bit integer RPU rounding.
+			const DvTrimSelection::Selection at = DvTrimSelection::Select(dm, 1000.0);
+			Assert::IsFalse(at.apply, L"1000.0-nit display on 1000-nit master must be identity (within 0.5 12-bit RPU code)");
+			Assert::IsTrue(std::string(at.reason).find("identity") != std::string::npos);
+			const DolbyVisionTrims::Selection atL2 = DolbyVisionTrims::Select(dm, 1000.0);
+			Assert::IsFalse(atL2.apply, L"DolbyVisionTrims::Select on 1000.0-nit master display must be identity");
 
-			// Negative control (Rule 3): a screen 0.05 PQ codes below sourceMaxPq MUST still engage
-			// fade-to-neutral (s.apply == true), proving the continuous PQ contract is preserved.
-			const DvTrimSelection::Selection below = DvTrimSelection::Select(dm,
-				DolbyVisionTrims::NitsFromPq((static_cast<double>(peakPq) - 0.05) / 4095.0));
-			Assert::IsTrue(below.apply, L"negative control: 0.05 PQ codes below sourceMaxPq must engage fade-to-neutral");
+			// Mandatory negative control (Rule 3): a screen 1.0 full 12-bit PQ code below sourceMaxPq
+			// (3078.0 < 3078.5, ~997.4 nits) MUST actively engage fade-to-neutral on both selectors.
+			const double oneCodeBelowNits = DolbyVisionTrims::NitsFromPq((static_cast<double>(peakPq) - 1.0) / 4095.0);
+			const DvTrimSelection::Selection below = DvTrimSelection::Select(dm, oneCodeBelowNits);
+			Assert::IsTrue(below.apply, L"negative control: 1.0 PQ code below sourceMaxPq must engage fade-to-neutral");
 			Assert::IsTrue(std::string(below.reason).find("above every trim target") != std::string::npos);
 			Assert::IsTrue(below.weight > 0.99 && below.weight < 1.0);
+			const DolbyVisionTrims::Selection belowL2 = DolbyVisionTrims::Select(dm, oneCodeBelowNits);
+			Assert::IsTrue(belowL2.apply, L"negative control: DolbyVisionTrims::Select 1.0 PQ code below must engage");
 		}
 	};
 

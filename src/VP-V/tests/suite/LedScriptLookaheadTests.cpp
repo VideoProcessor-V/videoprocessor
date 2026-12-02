@@ -533,35 +533,20 @@ namespace VideoProcessorTest
 			}
 		}
 
-		// The renderer's walk with the LED asking for the whole queue: every queued
-		// frame whatever active_picture_lookahead_frames says (Normal holds 5, a deeper
-		// profile more), none ahead under Low Latency (one frame), a cap applied.
+		// P7-22b: LED-specific look-ahead depth handoff (AlphaQueuePolicy::SelectLookaheadWalk
+		// itself is tested in AlphaQueuePolicyVpvTests; here we verify LedDriveModule's
+		// WantedLookaheadFrames / SetLookaheadDepth boundary including Low Latency = 0).
 		TEST_METHOD(WalkDepthFollowsTheQueueProfile)
 		{
-			struct Profile { const wchar_t* name; size_t queued; };
-			for (const Profile& profile : { Profile{ L"Normal", 5 }, Profile{ L"Reliable", 12 }, Profile{ L"Low_Latency", 1 } })
-			{
-				const std::vector<QueueEntry> queue(profile.queued);
-				for (size_t activePicture : { size_t{ 0 }, size_t{ 2 } })
-				{
-					const auto walk = AlphaQueuePolicy::SelectLookaheadWalk(queue, activePicture,
-						LedDriveModule::WHOLE_QUEUE, 8);
-					Assert::AreEqual(profile.queued - 1, walk.window.indices.empty() ? 0 : walk.window.indices.size() - 1,
-						profile.name);
-					Assert::AreEqual(profile.queued - 1, walk.window.availableFutureFrames, profile.name);
-					Assert::AreEqual(activePicture == 0 ? size_t{ 0 } : std::min(profile.queued, activePicture + 1),
-						walk.activePictureFrames, profile.name);
-				}
-				// led_lookahead_ms's cap (here 3 frames) below the queue depth.
-				const auto capped = AlphaQueuePolicy::SelectLookaheadWalk(queue, 0, 3, 8);
-				Assert::AreEqual(std::min<size_t>(3, profile.queued - 1),
-					capped.window.indices.empty() ? 0 : capped.window.indices.size() - 1, profile.name);
-			}
-			// Low Latency: no frames ahead, so the module has no look-ahead depth and
-			// the script copy falls back to the frame on screen (see the stream test).
 			LedDriveConfig script;
 			script.mode = Mode::Script;
 			LedDriveModule module(ProjectorConfig(), script);
+			Assert::AreEqual(LedDriveModule::WHOLE_QUEUE, module.WantedLookaheadFrames(),
+				L"script look-ahead requests the whole available queue");
+			module.SetLookaheadDepth(4);
+			Assert::AreEqual<size_t>(4, module.LookaheadDepth(),
+				L"normal queue profile propagates non-zero look-ahead depth");
+			// Low Latency negative control: 0 frames ahead clears look-ahead depth cleanly.
 			module.SetLookaheadDepth(0);
 			Assert::AreEqual<size_t>(0, module.LookaheadDepth());
 		}

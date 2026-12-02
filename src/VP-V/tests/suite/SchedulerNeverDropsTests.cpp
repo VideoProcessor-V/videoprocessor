@@ -166,9 +166,6 @@ namespace SchedulerNeverDropsTestsNs
 	public:
 		// W6-1: 1080p (23.976 Hz) + 4K (59.94 Hz) steady-state never-drops under default-ON scheduler
 		// with P-11 auto-demand-raising, OverloadArbiter shedding order, recovery, and same-input negative control.
-		BEGIN_TEST_METHOD_ATTRIBUTE(DefaultOn1080pAnd4kSteadyStateNeverDropsAndShedsOptionalFillFirst)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DefaultOn1080pAnd4kSteadyStateNeverDropsAndShedsOptionalFillFirst)
 		{
 			struct FormatCase
@@ -532,9 +529,6 @@ namespace SchedulerNeverDropsTestsNs
 
 		// W6-1: OriginalPathway isolation (0 threads, 0 store/seal demand, 0 status lines), live switch round-trip,
 		// explicit analysis_lane=off override, explicit resync_event=shadow preservation, and default-OFF boundaries.
-		BEGIN_TEST_METHOD_ATTRIBUTE(OriginalPathwayStartsZeroThreadsAndZeroDemand)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(OriginalPathwayStartsZeroThreadsAndZeroDemand)
 		{
 			// Verify hard default boundaries on Settings (analysis_lane=Off per OD 11-29 (1); camera_link=Off; skeleton_gpu_gap=Off).
@@ -649,9 +643,6 @@ namespace SchedulerNeverDropsTestsNs
 		}
 
 		// W6-1: 10x quiet + 10x under-load rapid create/destroy with REAL worker threads running joins cleanly (Rule 3).
-		BEGIN_TEST_METHOD_ATTRIBUTE(RapidCreateDestroyJoinsCleanlyTenTimes)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(RapidCreateDestroyJoinsCleanlyTenTimes)
 		{
 			const unsigned long long faultsBefore = SkeletonModule::ContainedFaults();
@@ -777,10 +768,7 @@ namespace SchedulerNeverDropsTestsNs
 
 		// W6-1 / Wave 5 carry-forward L-03: Bundle rebuild on dimension change clears CodingEvidence::GpuRegistry
 		// for that host (matching resync-era ClearHost) while leaving another host's entries untouched.
-		BEGIN_TEST_METHOD_ATTRIBUTE(BundleRebuildClearsCodingEvidenceGpuRegistryL03)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(BundleRebuildClearsCodingEvidenceGpuRegistryL03)
+		TEST_METHOD(BundleRebuildClearsCodingEvidenceDeviceRegistryL03)
 		{
 			uint64_t clockUs = 1000000ull;
 			TempCfg cfg(kLaneOn);
@@ -872,10 +860,7 @@ namespace SchedulerNeverDropsTestsNs
 		// W6-1 (821a54b8d / TEST-H-01): FrameSeal Era 1 (initial provider bind) MUST preserve frame-1
 		// SkeletonMemo entries (keepFrames >= 1) and CodingEvidence::GpuRegistry entries, whereas Era >= 2
 		// (a genuine resync Indicator era transition) MUST clear both for that host while leaving a second host untouched.
-		BEGIN_TEST_METHOD_ATTRIBUTE(FrameSealEra1PreservesMemoAndGpuRegistryWhileEra2ClearsHost)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(FrameSealEra1PreservesMemoAndGpuRegistryWhileEra2ClearsHost)
+		TEST_METHOD(FrameSealEra1PreservesMemoAndDeviceRegistryWhileEra2ClearsHost)
 		{
 			uint64_t clockUs = 1000000ull;
 			TempCfg cfg(kLaneOn);

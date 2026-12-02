@@ -110,24 +110,31 @@ namespace Tests
 		}
 
 		// GEM-006 ([C]:115, verbatim): a dark scene is never expanded above its own peak. ForDm with a scene whose peak (40
-		// nits) is below the target (48 nits) and whose minimum (0) is below the target's: before the fix the fit test failed on
-		// the shadows and the whole scene was stretched so that its peak landed on the 48-nit target peak.
+		// nits) is below the target (48 nits) and whose master/scene minimum (0) is below the target's: before the fix the fit
+		// test failed on the shadows and the whole scene was stretched so that its peak landed on the 48-nit target peak.
 		TEST_METHOD(DarkSceneNeverExpandsAboveItsPeak)
 		{
 			using namespace DvDolby;
 			DolbyVisionTunnelFrameMetadata dm;
 			dm.valid = true;
-			dm.sourceMinPq = 62;
-			dm.sourceMaxPq = static_cast<uint16_t>(Pq(4000.0) * 4095.0);
+			dm.sourceMinPq = 0;   // physically consistent with sceneMinPq == 0 (sMin <= tMin)
+			dm.sourceMaxPq = static_cast<uint16_t>(std::lround(Pq(4000.0) * 4095.0));
 			dm.hasSceneMetadata = true;
 			dm.sceneMinPq = 0;
-			dm.sceneMaxPq = static_cast<uint16_t>(Pq(40.0) * 4095.0);
-			dm.sceneAvgPq = static_cast<uint16_t>(Pq(4.0) * 4095.0);
+			dm.sceneMaxPq = static_cast<uint16_t>(std::lround(Pq(40.0) * 4095.0));
+			dm.sceneAvgPq = static_cast<uint16_t>(std::lround(Pq(4.0) * 4095.0));
 			const DvDolbyStyle::Curve c = DvDolbyStyle::ForDm(dm, 0.005, 48.0);
+			Assert::IsFalse(c.identity, L"dark scene with sMin < tMin must engage shadow lift without expanding peak");
 			Assert::IsTrue(c.Map(Pq(40.0)) <= Pq(40.0) + 1e-6, L"[C]:115: the 40-nit peak is not lifted toward 48 nits");
-			Assert::IsTrue(c.Map(c.sMax) <= c.sMax + 1e-9, L"the scene peak maps to no more than itself");
+			Assert::IsTrue(c.Map(c.sMax) <= c.sMax + 1e-12, L"the scene peak maps to no more than itself");
 			Assert::AreEqual(c.sMax, c.tMax, 1e-12, L"the upper anchor is the scene peak, not the target peak");
-			Assert::AreEqual(c.tMin, c.Map(c.sMin), 1e-9, L"the scene minimum maps to the target minimum (the lifted black)");
+			Assert::AreEqual(c.tMin, c.Map(c.sMin), 1e-12, L"the scene minimum maps to the target minimum (the lifted black)");
+			// Mandatory negative control (Rule 3): when master black already exceeds target black (sourceMinPq = 62 ->
+			// sMin = 62/4095 > tMin(0.005 nits)) and scene peak fits target, Build() intentionally returns identity.
+			DolbyVisionTunnelFrameMetadata liftedMaster = dm;
+			liftedMaster.sourceMinPq = 62;
+			const DvDolbyStyle::Curve nc = DvDolbyStyle::ForDm(liftedMaster, 0.005, 48.0);
+			Assert::IsTrue(nc.identity, L"negative control: master black above target black with peak <= target must stay identity");
 			// Across the whole scene range nothing is mapped above the scene peak and the curve stays monotonic (the lifted black is the
 			// target's own minimum, as for any scene whose shadows are below the target's).
 			double last = -1.0;

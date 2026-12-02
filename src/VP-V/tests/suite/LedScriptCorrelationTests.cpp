@@ -635,6 +635,24 @@ namespace VideoProcessorTest
 			Assert::IsFalse(shotCommands.empty(), L"Section C: screenshot commands must not be empty");
 			Assert::IsTrue(std::isfinite(pacedVsScript.sameShare) && std::isfinite(pacedVsScript.meanLight) &&
 				std::isfinite(fedVsShots.meanLight) && std::isfinite(fedVsShots.meanContrast), wtext.c_str());
+			// P7-19 (05-#28): derived 1-tick quantization upper bounds for Sections B' & C.
+			// ScriptController max single-tick step is max(stepsUpDark, stepsDown) (<= 7 levels/tick);
+			// one sampling tick (shotMs / frameMs frames) bounds time-averaged mean light drift.
+			const double maxStepPerTick = static_cast<double>(config.stepsUpDark.StepFor(255));
+			const double pacedTickBound = maxStepPerTick * (static_cast<double>(std::max(config.tickMs, shotMs)) / std::max(frameMs, 1.0));
+			const double shotTickBound = maxStepPerTick * (static_cast<double>(std::max(shotMs, 1)) / std::max(frameMs, 1.0));
+			Assert::IsTrue(pacedVsScript.meanLight <= pacedTickBound,
+				(L"Section B': pacedVsScript.meanLight exceeded derived 1-tick bound: " + wtext).c_str());
+			Assert::IsTrue(fedVsShots.meanLight <= shotTickBound,
+				(L"Section C: fedVsShots.meanLight exceeded derived 1-tick bound: " + wtext).c_str());
+			// Mandatory negative control (Rule 3): shifting the script timeline by +5 ticks must degrade agreement visibly.
+			std::vector<Command> shifted = scriptCommands;
+			const double shiftMs = 5.0 * static_cast<double>(std::max(config.tickMs, shotMs));
+			for (Command& c : shifted)
+				c.t += shiftMs;
+			const LevelDifference shiftedDiff = Compare(shifted, scriptCommands, endMs);
+			Assert::IsTrue(shiftedDiff.meanLight > pacedVsScript.meanLight || shiftedDiff.sameShare < pacedVsScript.sameShare,
+				L"negative control: +5-tick shifted timeline must degrade script correlation");
 			Assert::IsTrue(highlightAgree >= 0.97 * shown.size(), wtext.c_str());
 		}
 	};

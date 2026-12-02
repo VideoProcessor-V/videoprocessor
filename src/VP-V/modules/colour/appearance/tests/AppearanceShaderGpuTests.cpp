@@ -2104,5 +2104,166 @@ if (g.y == 0 && g.x < ap_px_count) {
 			Assert::IsTrue(cleanLog.find("error") == std::string::npos && cleanLog.find("ERROR") == std::string::npos,
 				L"libplacebo log must remain error-free across AP_LUT3D release/unbind/rebind");
 		}
+
+		// P7-18 (05-#25): Simultaneous 4-stage pipeline integration on WARP
+		// (display_mapping BT.2390 PQ->BT.1886 + appearance CAM16 with ambient veil + LED compensation + calibration_lut).
+		// Proves ambient veil and headroom are applied ONCE (<= 2 10-bit codes vs single-veil reference)
+		// and includes a same-input negative control double-enabling ambient veil in LED (> 5x tolerance).
+		BEGIN_TEST_METHOD_ATTRIBUTE(FourStageColourLedLutVeilHeadroomConservation)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FourStageColourLedLutVeilHeadroomConservation)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			std::string cleanLog;
+			fixture.CaptureLog(&cleanLog);
+			pl_gpu gpu = fixture.Gpu();
+
+			// Stage 2: Appearance hook with ambient room veil (Auto + 40 lux -> non-zero screen veil).
+			AppearanceHook apHook(fixture);
+			AppearanceStage::Inputs apIn;
+			apIn.on = true;
+			apIn.sourceSdr = false;
+			apIn.sdrTargetNits = 100.0;
+			apIn.screenWhiteNits = 100.0;
+			apIn.outputGamma = 2.4;
+			apIn.room.room = RoomLight::Room::Auto;
+			apIn.recordAvailable = true;
+			apIn.record.valid = true;
+			apIn.record.smoothedLux = 40.0;
+			apIn.atCut = true;
+			RoomLight::Smoother apSmoother;
+			AppearanceStage::Decision apDec = AppearanceStage::Decide(apIn, apSmoother);
+			Assert::IsTrue(apDec.active, L"CAM16 appearance must activate with ambient room light");
+			Assert::IsTrue(apDec.room.veilNits > 0.0, L"40 lux ambient room must produce non-zero screen veil");
+			ApplyParameters(apHook.hook, apDec.parameters);
+
+			// Stage 3: LED compensation hook (single-veil contract: veil=0, shadow_lift=0 when appearance owns veil).
+			CustomHookChain::Chain ledChain(SigmaLoader(fixture));
+			ConfiguredShaderRule ledRule;
+			ledRule.name = "led_compensation";
+			ledRule.filename = "LED compensation.glsl";
+			ledChain.Configure({ ledRule });
+			CustomHookChain::TemplateValues tv;
+			tv.outputWidth = 32; tv.outputHeight = 2; tv.sourceWidth = 32; tv.sourceHeight = 2;
+			ledChain.Ensure(tv);
+			std::vector<const pl_hook*> ledHooks;
+			ledChain.Collect(false, ledHooks);
+			Assert::AreEqual(size_t{ 1 }, ledHooks.size(), L"LED compensation.glsl must load");
+			const pl_hook* ledHook = ledHooks[0];
+			auto configureLed = [&](double shadowLift, double veil)
+			{
+				Assert::IsTrue(CustomHookChain::SetHookParameter(ledHook, "boost", 1.0));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(ledHook, "gain", 1.0));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(ledHook, "gain_domain", 1.0));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(ledHook, "knee", 0.08));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(ledHook, "compensation_eotf", 2.4));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(ledHook, "boost_knee", 0.0));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(ledHook, "boost_knee_width", 0.05));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(ledHook, "shadow_lift", shadowLift));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(ledHook, "veil", veil));
+			};
+
+			// Stage 4: Calibration LUT stage with exact 17^3 identity LUT.
+			const int lutN = 17;
+			std::vector<float> identityLut(static_cast<size_t>(lutN) * lutN * lutN * 3u, 0.0f);
+			for (int b = 0; b < lutN; ++b)
+				for (int g = 0; g < lutN; ++g)
+					for (int r = 0; r < lutN; ++r)
+					{
+						const size_t idx = (static_cast<size_t>((b * lutN + g) * lutN + r)) * 3u;
+						identityLut[idx + 0] = static_cast<float>(r) / static_cast<float>(lutN - 1);
+						identityLut[idx + 1] = static_cast<float>(g) / static_cast<float>(lutN - 1);
+						identityLut[idx + 2] = static_cast<float>(b) / static_cast<float>(lutN - 1);
+					}
+			pl_custom_lut customLut{};
+			customLut.signature = 0x4653;
+			customLut.size[0] = customLut.size[1] = customLut.size[2] = lutN;
+			customLut.data = identityLut.data();
+			CalibrationLutStage::Hook lutStage;
+			lutStage.SetLut(&customLut);
+
+			// Build 32-step synthetic HDR10 PQ grey ramp (0.05..0.75 PQ covering deep shadows to diffuse white).
+			const int W = 32, H = 2;
+			std::vector<float> ramp(static_cast<size_t>(W) * H * 4u, 1.0f);
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+				{
+					const float pq = 0.05f + 0.70f * static_cast<float>(x) / static_cast<float>(W - 1);
+					const size_t idx = static_cast<size_t>(y * W + x) * 4u;
+					ramp[idx + 0] = ramp[idx + 1] = ramp[idx + 2] = pq;
+				}
+
+			auto renderPipeline = [&](const std::vector<const pl_hook*>& hooks) -> std::vector<int>
+			{
+				const pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+					static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_BLITTABLE));
+				Assert::IsNotNull(fmt);
+				pl_tex_params tp{};
+				tp.w = W; tp.h = H; tp.format = fmt; tp.sampleable = true; tp.renderable = true;
+				tp.host_writable = true; tp.host_readable = true;
+				pl_tex src = pl_tex_create(gpu, &tp);
+				pl_tex dst = pl_tex_create(gpu, &tp);
+				Assert::IsNotNull(src); Assert::IsNotNull(dst);
+				pl_tex_transfer_params up{}; up.tex = src; up.ptr = ramp.data();
+				Assert::IsTrue(pl_tex_upload(gpu, &up));
+				// Stage 1: HDR10 PQ -> SDR BT.1886 display mapping (BT.2390).
+				pl_frame image = FloatRgbFrame(src, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ);
+				image.color.hdr.min_luma = 0.005f;
+				image.color.hdr.max_luma = 1000.0f;
+				pl_frame target = FloatRgbFrame(dst, PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_BT_1886);
+				target.color.hdr.min_luma = 0.05f;
+				target.color.hdr.max_luma = 100.0f;
+				pl_render_params rp = pl_render_default_params;
+				rp.color_map_params = &pl_color_map_default_params;
+				rp.hooks = hooks.data();
+				rp.num_hooks = static_cast<int>(hooks.size());
+				Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &target, &rp));
+				std::vector<float> out(ramp.size(), 0.0f);
+				pl_tex_transfer_params dl{}; dl.tex = dst; dl.ptr = out.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+				pl_tex_destroy(gpu, &dst);
+				pl_tex_destroy(gpu, &src);
+				std::vector<int> codes10(W, 0);
+				for (int x = 0; x < W; ++x)
+				{
+					const float v = std::max(0.0f, std::min(1.0f, out[static_cast<size_t>(x) * 4u]));
+					codes10[x] = static_cast<int>(std::lround(v * 1023.0f));
+				}
+				return codes10;
+			};
+
+			// Reference: Stage 1 (DM) + Stage 2 (Appearance single veil) + Stage 4 (Identity LUT).
+			const std::vector<int> singleVeilRef = renderPipeline({ apHook.hook, lutStage.Get() });
+
+			// Protected 4-stage pipeline: DM + Appearance (veil) + LED (veil=0, neutral) + Calibration LUT.
+			configureLed(0.0, 0.0);
+			const std::vector<int> fourStage = renderPipeline({ apHook.hook, ledHook, lutStage.Get() });
+
+			constexpr int kToleranceCodes10 = 2;
+			int maxDiff = 0;
+			for (int x = 0; x < W; ++x)
+				maxDiff = std::max(maxDiff, std::abs(fourStage[x] - singleVeilRef[x]));
+			Assert::IsTrue(maxDiff <= kToleranceCodes10,
+				(L"4-stage pipeline must conserve ambient veil/headroom within <= 2 10-bit codes; got maxDiff=" +
+				std::to_wstring(maxDiff)).c_str());
+
+			// Same-input negative control: double-applying ambient veil in LED compensation simultaneously
+			// with appearance must diverge by > 5x tolerance (> 10 10-bit codes).
+			configureLed(1.0, 1.0);
+			const std::vector<int> doubleVeil = renderPipeline({ apHook.hook, ledHook, lutStage.Get() });
+			int maxDoubleVeilDiff = 0;
+			for (int x = 0; x < W; ++x)
+				maxDoubleVeilDiff = std::max(maxDoubleVeilDiff, std::abs(doubleVeil[x] - singleVeilRef[x]));
+			Assert::IsTrue(maxDoubleVeilDiff > 5 * kToleranceCodes10,
+				(L"negative control: double-applied veil must diverge by > 10 10-bit codes; got " +
+				std::to_wstring(maxDoubleVeilDiff)).c_str());
+
+			lutStage.Release();
+			fixture.CaptureLog(nullptr);
+			Assert::IsTrue(cleanLog.find("error") == std::string::npos && cleanLog.find("ERROR") == std::string::npos,
+				L"4-stage WARP pipeline must run error-free");
+		}
 	};
 }

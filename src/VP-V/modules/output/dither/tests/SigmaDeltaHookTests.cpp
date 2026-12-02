@@ -547,8 +547,8 @@ namespace VideoProcessorTest
 				r.bits.color_depth = color;
 				return r;
 			};
-			const auto fl35 = SigmaDeltaDomain::FromTarget(repr(PL_COLOR_LEVELS_LIMITED, 10, 8));
-			Assert::IsTrue(fl35.supported && !fl35.full && fl35.sample == 10 && fl35.color == 8);
+			const auto limited8in10 = SigmaDeltaDomain::FromTarget(repr(PL_COLOR_LEVELS_LIMITED, 10, 8));
+			Assert::IsTrue(limited8in10.supported && !limited8in10.full && limited8in10.sample == 10 && limited8in10.color == 8);
 			const auto ten = SigmaDeltaDomain::FromTarget(repr(PL_COLOR_LEVELS_FULL, 10, 10));
 			Assert::IsTrue(ten.supported && ten.full && ten.color == 10);
 			const auto eight = SigmaDeltaDomain::FromTarget(repr(PL_COLOR_LEVELS_UNKNOWN, 0, 0));
@@ -1376,7 +1376,7 @@ void hook()
 		// Gate verify 2026-10-17: the sigma-delta on the GPU is unbiased. Flat patches at every
 		// 10-bit level and at off-grid levels (every 1/32 code around chosen codes, exactly
 		// representable in the rgba16f OUTPUT texture) go through the shader for 192 static
-		// refreshes in each output mode (8-in-10 limited = the FL35 link, 8-in-10 full, true 10-bit
+		// refreshes in each output mode (8-in-10 limited, 8-in-10 full, true 10-bit
 		// limited and full), on 7.360's rgba16f output pass. Asserted for the sigma-delta alone:
 		// (1) off-grid levels a quarter code or more (and more than one rgba16f step) from a code
 		// (near 10-bit white the store holds only half codes): each patch's spatio-temporal mean
@@ -2559,20 +2559,28 @@ void hook()
 	TEST_CLASS(DitherNeedWarpTests)
 	{
 	public:
-		// The text of dn_extra in the DitherNeedGlsl.h string (run by the probe test below) is the text in the shader.
-		// GEM-W1B V1 sigma-delta MUST-1: the carried residual neither enters nor leaves an exact code (text guard: the
-		// quantiser must see r = 0 there, and write r_next = 0, so black 16 cannot dither into 15/17).
+		// P7-14 (05-#20): behavioral WARP GPU proof that exact integer codes (black 64, white 940, WTW 980, BTB 24)
+		// never move under active sigma-delta carry, contrasted with a fractional level negative control that DOES dither.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ExactCodesAreNeverMovedByTheCarryTextInTheShader)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(ExactCodesAreNeverMovedByTheCarryTextInTheShader)
 		{
-			const std::string shader = DwLf(LoadBundledShader("Temporal sigma-delta.glsl"));
-			Assert::IsFalse(shader.empty(), L"bundled shader not found");
-			const size_t mask = shader.find("vec3 exact_code = vec3(equal(x, floor(x + 0.5)));");
-			const size_t cleared = shader.find("r = mix(r, vec3(0.0), exact_code);");
-			const size_t quantise = shader.find("k = clamp(floor(x + r + d + 0.5), code_min, code_max);");
-			const size_t next = shader.find("r_next = mix(r_next, vec3(0.0), exact_code);");
-			Assert::IsTrue(mask != std::string::npos && cleared != std::string::npos && quantise != std::string::npos &&
-				next != std::string::npos, L"the exact-code carry guard is missing");
-			Assert::IsTrue(mask < cleared && cleared < quantise && quantise < next, L"the guard must clear r before the quantiser and r_next after it");
+			const std::vector<float> exactLevels = { 0.0f, 1.0f, 1.0f + 40.0f / 876.0f, -40.0f / 876.0f };
+			const int frames = 12;
+			const std::vector<int> noDither = DwSigmaCodes(DwSigmaParams(false, "0"), exactLevels, frames, false);
+			const std::vector<int> withCarry = DwSigmaCodes(DwSigmaParams(false, "0.5"), exactLevels, frames, false);
+			for (size_t g = 0; g < exactLevels.size(); ++g)
+				for (int j = 0; j < frames; ++j)
+					Assert::AreEqual(noDither[g * frames + j], withCarry[g * frames + j],
+						L"exact integer code moved under active sigma-delta carry");
+			// Mandatory negative control (Rule 3): fractional level (code 502.35 on limited 64..940) MUST actively dither.
+			const std::vector<float> fracLevel = { (502.35f - 64.0f) / 876.0f };
+			const std::vector<int> fracCodes = DwSigmaCodes(DwSigmaParams(false, "0.5"), fracLevel, frames, false);
+			bool fracMoved = false;
+			for (int j = 1; j < frames; ++j)
+				fracMoved = fracMoved || (fracCodes[static_cast<size_t>(j)] != fracCodes[0]);
+			Assert::IsTrue(fracMoved, L"negative control: fractional level must dither under active sigma-delta carry");
 		}
 
 		TEST_METHOD(DitherNeedWarpAccessorTextIsInTheShader)

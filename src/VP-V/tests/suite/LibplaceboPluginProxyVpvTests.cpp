@@ -15,6 +15,7 @@
 #include <VP-V/abi/VpvAbi.h>
 #include <VP-V/abi/VpvInterfaces.h>
 #include <VP-V/abi/VpvHostCalls.h>
+#include <VP-V/abi/RendererAbiBridge.h>
 #include "../VideoProcessor-Lib/VpBuildIdentity.h"
 #include "../VideoProcessor-Lib/vprenderer/RendererDiagnosticCodes.h"
 #include <DiagnosticHistory.h>
@@ -126,41 +127,85 @@ namespace VideoProcessorTest
 			}
 		}
 
-		// M2 P2: the proxy no longer forwards the 22 VP-V methods one by one (they are no longer IVideoRenderer virtuals);
-		// it forwards QueryExtension, so the VP-V interfaces of the plugin renderer reach the host (the old report-a-problem
-		// override check, now: the history writer is an interface method and the proxy has the one forwarder).
+		// P8A-03 (06-#12 / 06-#13): Real runtime QueryExtension & plugin ABI check against the built
+		// VideoProcessorVPRenderer.dll (AttachGate, CreateRenderer, QueryExtension, DestroyRenderer) with negative controls.
 		TEST_METHOD(ProxyForwardsQueryExtensionAndNothingElseOfVpv)
 		{
-			Assert::IsTrue((std::is_same_v<
+			static_assert(std::is_same_v<
 				decltype(&LibplaceboPluginVideoRenderer::QueryExtension),
-				void* (LibplaceboPluginVideoRenderer::*)(const char*)>));
-			Assert::IsTrue((std::is_same_v<
+				void* (LibplaceboPluginVideoRenderer::*)(const char*)>,
+				"LibplaceboPluginVideoRenderer must override QueryExtension");
+			static_assert(std::is_same_v<
 				decltype(&Vpv::IVpvStatus::WriteDiagnosticHistory),
-				bool (Vpv::IVpvStatus::*)(VpDiagnosticHistorySink, void*, int64_t) const>));
+				bool (Vpv::IVpvStatus::*)(VpDiagnosticHistorySink, void*, int64_t) const>,
+				"IVpvStatus::WriteDiagnosticHistory signature mismatch");
+
+			HMODULE testModule = nullptr;
+			Assert::IsTrue(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+				GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&SnapshotTestLog), &testModule) != FALSE);
+			wchar_t modulePath[MAX_PATH] = {};
+			GetModuleFileNameW(testModule, modulePath, MAX_PATH);
+			const std::wstring fullPath(modulePath);
+			const std::wstring root = fullPath.substr(0, fullPath.find_last_of(L"\\/"));
+			const std::wstring pluginPath = OptionalRendererLayout::PluginPath(root, false);
+
+			HMODULE plugin = LoadLibraryExW(pluginPath.c_str(), nullptr,
+				LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+			struct DllGuard { HMODULE m; ~DllGuard() { if (m) FreeLibrary(m); } } dllGuard{ plugin };
+			Assert::IsNotNull(plugin, L"Build VideoProcessorVPRenderer.dll before this test");
+
+			using GetAbiFn = uint32_t(__cdecl*)();
+			using AttachFn = bool(__cdecl*)(uint32_t);
+			const auto getAbi = reinterpret_cast<GetAbiFn>(GetProcAddress(plugin, Vpv::kVpvAbiExport));
+			const auto attach = reinterpret_cast<AttachFn>(GetProcAddress(plugin, Vpv::kVpvAttachExport));
+			const auto createFn = reinterpret_cast<VideoProcessorLibplaceboCreateRendererFn>(
+				GetProcAddress(plugin, VP_LIBPLACEBO_CREATE_EXPORT));
+			const auto destroyFn = reinterpret_cast<VideoProcessorLibplaceboDestroyRendererFn>(
+				GetProcAddress(plugin, VP_LIBPLACEBO_DESTROY_EXPORT));
+			Assert::IsNotNull(getAbi, L"plugin must export VpvAbi");
+			Assert::IsNotNull(attach, L"plugin must export VpvAttach");
+			Assert::IsNotNull(createFn, L"plugin must export CreateRenderer");
+			Assert::IsNotNull(destroyFn, L"plugin must export DestroyRenderer");
+			Assert::AreEqual(Vpv::kVpvExtensionAbi, getAbi());
+
+			// Negative control: wrong ABI version must be refused by AttachGate.
+			Assert::IsFalse(attach(Vpv::kVpvExtensionAbi + 999u), L"negative control: mismatched ABI must be refused");
+			Assert::IsTrue(attach(Vpv::kVpvExtensionAbi), L"matching ABI must attach cleanly");
+
+			struct NoopCallback final : IRendererCallback
+			{
+				void OnRendererState(RendererState, uint32_t) override {}
+				void OnRendererDetailString(const CString&, uint32_t) override {}
+			} cb;
+			IVideoRenderer* renderer = createFn(&cb, 1u, nullptr, nullptr, false, 4u,
+				VideoConversionOverride::VIDEOCONVERSION_NONE, nullptr, nullptr);
+			struct RendGuard {
+				IVideoRenderer* r;
+				VideoProcessorLibplaceboDestroyRendererFn fn;
+				~RendGuard() { if (r && fn) fn(r); }
+			} rendGuard{ renderer, destroyFn };
+			Assert::IsNotNull(renderer, L"real VideoProcessorVPRenderer instance must construct after attach");
+
+			// Positive controls: all 7 VP-V extension interfaces resolve cleanly through real QueryExtension.
+			Assert::IsNotNull(Vpv::Query<Vpv::IVpvStatus>(renderer), L"IVpvStatus must resolve on real plugin renderer");
+			Assert::IsNotNull(Vpv::Query<Vpv::IVpvModules>(renderer), L"IVpvModules must resolve on real plugin renderer");
+			Assert::IsNotNull(Vpv::Query<Vpv::IVpvLed>(renderer), L"IVpvLed must resolve on real plugin renderer");
+			Assert::IsNotNull(Vpv::Query<Vpv::IVpvIntent>(renderer), L"IVpvIntent must resolve on real plugin renderer");
+			Assert::IsNotNull(Vpv::Query<Vpv::IVpvCalibration>(renderer), L"IVpvCalibration must resolve on real plugin renderer");
+			Assert::IsNotNull(Vpv::Query<Vpv::IVpvTimedFileFrames>(renderer), L"IVpvTimedFileFrames must resolve on real plugin renderer");
+			Assert::IsNotNull(Vpv::Query<Vpv::IVpvPresentationCtl>(renderer), L"IVpvPresentationCtl must resolve on real plugin renderer");
+
+			// Negative controls: unknown IID and null IID must return nullptr safely.
+			Assert::IsNull(renderer->QueryExtension("vpv.nonexistent.v0"), L"negative control: unknown IID returns nullptr");
+			Assert::IsNull(renderer->QueryExtension(nullptr), L"negative control: null IID returns nullptr");
 		}
 
-		// CS-S10: runtime QueryExtension forwarding over a fake inner IVideoRenderer through Vpv::Query / VpvCalls
-		// (without touching Bill's LibplaceboPluginVideoRenderer files).
+		// P8A-03 (06-#12): Real production Vpv::RendererAbiBridgeT forwarding over a host IVideoRenderer
+		// through Vpv::Query and VpvCalls (zero toy ForwardingProxy tautology).
 		TEST_METHOD(QueryExtensionRuntimeForwardingOverFakeInnerRenderer)
 		{
-			struct FakeStatus final : public Vpv::IVpvStatus
-			{
-				mutable int calls = 0;
-				mutable int64_t lastQpc = 0;
-				bool GetDejudderStatus(Vpv::IVpvTextSink& s) const override { s.Write("dejudder-ok", 11); return true; }
-				bool GetSourceResolutionStatus(Vpv::IVpvTextSink&) const override { return false; }
-				bool GetFallbacksStatus(Vpv::IVpvTextSink& s) const override { s.Write("none", 4); return true; }
-				bool WriteDiagnosticHistory(VpDiagnosticHistorySink sink, void* ctx, int64_t refQpc) const override
-				{
-					++calls;
-					lastQpc = refQpc;
-					if (!sink) return false;
-					const char row[] = "{\"src\":\"renderer\",\"ok\":true}\n";
-					sink(ctx, row, sizeof(row) - 1);
-					return true;
-				}
-			};
-			struct FakeInnerRenderer : public IVideoRenderer
+			struct RealBridgeHost final : public IVideoRenderer
 			{
 				size_t GetConvertedQueueSize() override { return 0; }
 				bool OnVideoState(VideoStateComPtr&) override { return true; }
@@ -181,44 +226,113 @@ namespace VideoProcessorTest
 				void* QueryExtension(const char* iid) override
 				{
 					++queries;
-					if (status && iid && std::string(iid) == Vpv::IVpvStatus::Iid())
-						return status;
-					return nullptr;
+					return bridge ? bridge->Query(iid) : nullptr;
 				}
-				FakeStatus* status = nullptr;
+
+				// Host methods bound by production Vpv::RendererAbiBridgeT<RealBridgeHost>:
+				bool GetModuleStatus(const char* mod, CString& out) const
+				{
+					++moduleStatusCalls;
+					if (!mod) return false;
+					out = CString(mod) + TEXT(":ok");
+					return true;
+				}
+				bool InvokeModuleCommand(const char* mod, const char* cmd, CString& reply)
+				{
+					++moduleCmdCalls;
+					if (!mod || !cmd) return false;
+					reply = CString(mod) + TEXT("/") + CString(cmd);
+					return true;
+				}
+				bool GetDejudderStatus(CString& out) const { out = TEXT("dejudder-ok"); return true; }
+				bool GetSourceResolutionStatus(CString&) const { return false; }
+				bool GetFallbacksStatus(CString& out) const { out = TEXT("none"); return true; }
+				bool GetLedDriveStatus(CString& out) const { out = TEXT("led-ok"); return true; }
+				bool WriteDiagnosticHistory(VpDiagnosticHistorySink sink, void* ctx, int64_t refQpc) const
+				{
+					++diagCalls;
+					lastQpc = refQpc;
+					if (!sink) return false;
+					const char row[] = "{\"src\":\"renderer\",\"ok\":true}\n";
+					sink(ctx, row, sizeof(row) - 1);
+					return true;
+				}
+				bool SuspendLedDriveForTest(CString& why) { ++ledSuspendCalls; why = TEXT("suspended"); return true; }
+				void ResumeLedDriveAfterTest() { ++ledResumeCalls; }
+				bool StopLedDriveForShutdown() { return true; }
+				bool GetIntentStatus(IntentStatus&) const { return false; }
+				bool GetContentIntentStatus(ContentIntentStatus&) const { return false; }
+				void SetAmbientLux(double lux, bool valid, double nowSec) { lastLux = lux; lastLuxValid = valid; lastLuxNow = nowSec; }
+				bool GetCalibrationOutput(Calibration::PatternOutputInfo&) const { return false; }
+				bool SetCalibrationPattern(const Calibration::PatternRequest&, CString&) { return false; }
+				bool SupportsTimedFileFrames() const { return true; }
+				void OnTimedVideoFrame(VideoFrame&, const FileFrameTiming&) {}
+				bool WaitForFileFrameSlot(uint32_t) { return true; }
+				void CancelFileFrameWait() {}
+				void SetQueueDelayBudget(int ms) { lastBudgetMs = ms; }
+				void SetActivePictureLookaheadAutomatic(bool a) { lastLookaheadAuto = a; }
+				bool ToggleDvCompareCapture(CString& st) { st = TEXT("dv-toggle"); return true; }
+
+				std::unique_ptr<Vpv::RendererAbiBridge> bridge;
 				int queries = 0;
-			};
-			struct ForwardingProxy final : public FakeInnerRenderer
-			{
-				IVideoRenderer* inner = nullptr;
-				void* QueryExtension(const char* iid) override { return inner ? inner->QueryExtension(iid) : nullptr; }
+				mutable int moduleStatusCalls = 0;
+				int moduleCmdCalls = 0;
+				mutable int diagCalls = 0;
+				mutable int64_t lastQpc = 0;
+				int ledSuspendCalls = 0;
+				int ledResumeCalls = 0;
+				double lastLux = -1.0;
+				bool lastLuxValid = false;
+				double lastLuxNow = 0.0;
+				int lastBudgetMs = -1;
+				bool lastLookaheadAuto = false;
 			};
 
-			FakeStatus status;
-			FakeInnerRenderer inner;
-			inner.status = &status;
-			ForwardingProxy proxy;
-			proxy.inner = &inner;
+			RealBridgeHost host;
+			host.bridge = std::make_unique<Vpv::RendererAbiBridgeT<RealBridgeHost>>(host);
 
-			Assert::IsTrue(Vpv::Query<Vpv::IVpvStatus>(&proxy) == &status, L"known IID forwarded to inner");
-			Assert::IsNull(Vpv::Query<Vpv::IVpvLed>(&proxy), L"unknown IID returns nullptr");
-			Assert::AreEqual(2, inner.queries, L"every query reached the inner renderer");
+			Assert::IsNotNull(Vpv::Query<Vpv::IVpvStatus>(&host), L"production bridge resolves IVpvStatus");
+			Assert::IsNotNull(Vpv::Query<Vpv::IVpvModules>(&host), L"production bridge resolves IVpvModules");
+			Assert::IsNotNull(Vpv::Query<Vpv::IVpvLed>(&host), L"production bridge resolves IVpvLed");
+			Assert::IsNotNull(Vpv::Query<Vpv::IVpvIntent>(&host), L"production bridge resolves IVpvIntent");
+			Assert::IsNotNull(Vpv::Query<Vpv::IVpvCalibration>(&host), L"production bridge resolves IVpvCalibration");
+			Assert::IsNotNull(Vpv::Query<Vpv::IVpvTimedFileFrames>(&host), L"production bridge resolves IVpvTimedFileFrames");
+			Assert::IsNotNull(Vpv::Query<Vpv::IVpvPresentationCtl>(&host), L"production bridge resolves IVpvPresentationCtl");
+			Assert::AreEqual(7, host.queries, L"every query reached the host");
 
 			CString dejudder;
-			Assert::IsTrue(VpvCalls::GetDejudderStatus(&proxy, dejudder));
+			Assert::IsTrue(VpvCalls::GetDejudderStatus(&host, dejudder));
 			Assert::AreEqual(std::wstring(L"dejudder-ok"), std::wstring(dejudder.GetString()));
+
+			CString modStatus;
+			Assert::IsTrue(VpvCalls::GetModuleStatus(&host, "skeleton", modStatus));
+			Assert::AreEqual(std::wstring(L"skeleton:ok"), std::wstring(modStatus.GetString()));
+			Assert::AreEqual(1, host.moduleStatusCalls);
+
+			CString cmdReply;
+			Assert::IsTrue(VpvCalls::InvokeModuleCommand(&host, "skeleton", "ping", cmdReply));
+			Assert::AreEqual(std::wstring(L"skeleton/ping"), std::wstring(cmdReply.GetString()));
+			Assert::AreEqual(1, host.moduleCmdCalls);
+
+			VpvCalls::SetAmbientLux(&host, 42.5, true, 12.0);
+			Assert::AreEqual(42.5, host.lastLux, 1e-12);
+			Assert::IsTrue(host.lastLuxValid);
 
 			std::string captured;
 			auto sink = [](void* ctx, const char* data, size_t len) { static_cast<std::string*>(ctx)->append(data, len); };
-			Assert::IsTrue(VpvCalls::WriteDiagnosticHistory(&proxy, sink, &captured, 123456));
-			Assert::AreEqual(1, status.calls);
-			Assert::AreEqual(int64_t(123456), status.lastQpc);
+			Assert::IsTrue(VpvCalls::WriteDiagnosticHistory(&host, sink, &captured, 123456));
+			Assert::AreEqual(1, host.diagCalls);
+			Assert::AreEqual(int64_t(123456), host.lastQpc);
 			Assert::AreEqual(std::string("{\"src\":\"renderer\",\"ok\":true}\n"), captured);
-			Assert::IsFalse(VpvCalls::WriteDiagnosticHistory(&proxy, nullptr, &captured, 0), L"null sink guarded");
 
-			proxy.inner = nullptr;
-			Assert::IsNull(Vpv::Query<Vpv::IVpvStatus>(&proxy), L"null inner returns nullptr safely");
-			Assert::IsFalse(VpvCalls::WriteDiagnosticHistory(&proxy, sink, &captured, 0));
+			// Negative controls: unknown IID, null IID, null sink, null bridge, null renderer.
+			Assert::IsNull(host.QueryExtension("vpv.unknown.v99"), L"negative control: unknown IID returns nullptr");
+			Assert::IsNull(host.QueryExtension(nullptr), L"negative control: null IID returns nullptr");
+			Assert::IsFalse(VpvCalls::WriteDiagnosticHistory(&host, nullptr, &captured, 0), L"negative control: null sink guarded");
+			Assert::IsNull(Vpv::Query<Vpv::IVpvStatus>(static_cast<IVideoRenderer*>(nullptr)), L"negative control: null renderer returns nullptr");
+			host.bridge.reset();
+			Assert::IsNull(Vpv::Query<Vpv::IVpvStatus>(&host), L"negative control: unbound bridge returns nullptr safely");
+			Assert::IsFalse(VpvCalls::WriteDiagnosticHistory(&host, sink, &captured, 0));
 		}
 
 		// What LibplaceboVideoRenderer::WriteDiagnosticHistory sends across the plugin
@@ -313,12 +427,59 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(PostStallTelemetrySuppressionHasExplicitProxyOverride)
 		{
-			// Hunt 2 LOW-1: the proxy dropped this call (IVideoRenderer's no-op ran).
+			// Hunt 2 LOW-1 / P8A-03: verify BOTH the explicit proxy override signature on
+			// LibplaceboPluginVideoRenderer AND runtime execution on a real VideoProcessorVPRenderer instance.
 			using ExpectedMethod = void (LibplaceboPluginVideoRenderer::*)(uint64_t);
-			Assert::IsTrue((std::is_same_v<
-				decltype(&LibplaceboPluginVideoRenderer::
-					SetPostStallResetTelemetrySuppressedUntil),
-				ExpectedMethod>));
+			static_assert(std::is_same_v<
+				decltype(&LibplaceboPluginVideoRenderer::SetPostStallResetTelemetrySuppressedUntil),
+				ExpectedMethod>, "LibplaceboPluginVideoRenderer must override SetPostStallResetTelemetrySuppressedUntil");
+
+			HMODULE testModule = nullptr;
+			Assert::IsTrue(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+				GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&SnapshotTestLog), &testModule) != FALSE);
+			wchar_t modulePath[MAX_PATH] = {};
+			GetModuleFileNameW(testModule, modulePath, MAX_PATH);
+			const std::wstring fullPath(modulePath);
+			const std::wstring root = fullPath.substr(0, fullPath.find_last_of(L"\\/"));
+			const std::wstring pluginPath = OptionalRendererLayout::PluginPath(root, false);
+
+			HMODULE plugin = LoadLibraryExW(pluginPath.c_str(), nullptr,
+				LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+			struct DllGuard { HMODULE m; ~DllGuard() { if (m) FreeLibrary(m); } } dllGuard{ plugin };
+			Assert::IsNotNull(plugin, L"Build VideoProcessorVPRenderer.dll before this test");
+
+			using AttachFn = bool(__cdecl*)(uint32_t);
+			const auto attach = reinterpret_cast<AttachFn>(GetProcAddress(plugin, Vpv::kVpvAttachExport));
+			const auto createFn = reinterpret_cast<VideoProcessorLibplaceboCreateRendererFn>(
+				GetProcAddress(plugin, VP_LIBPLACEBO_CREATE_EXPORT));
+			const auto destroyFn = reinterpret_cast<VideoProcessorLibplaceboDestroyRendererFn>(
+				GetProcAddress(plugin, VP_LIBPLACEBO_DESTROY_EXPORT));
+			Assert::IsNotNull(attach);
+			Assert::IsNotNull(createFn);
+			Assert::IsNotNull(destroyFn);
+			Assert::IsTrue(attach(Vpv::kVpvExtensionAbi));
+
+			struct NoopCallback final : IRendererCallback
+			{
+				void OnRendererState(RendererState, uint32_t) override {}
+				void OnRendererDetailString(const CString&, uint32_t) override {}
+			} cb;
+			IVideoRenderer* renderer = createFn(&cb, 2u, nullptr, nullptr, false, 4u,
+				VideoConversionOverride::VIDEOCONVERSION_NONE, nullptr, nullptr);
+			struct RendGuard {
+				IVideoRenderer* r;
+				VideoProcessorLibplaceboDestroyRendererFn fn;
+				~RendGuard() { if (r && fn) fn(r); }
+			} rendGuard{ renderer, destroyFn };
+			Assert::IsNotNull(renderer);
+			// Must dispatch cleanly across the virtual table on the real plugin renderer without throwing.
+			renderer->SetPostStallResetTelemetrySuppressedUntil(123456ull);
+			renderer->SetPostStallResetTelemetrySuppressedUntil(0ull);
+			CString fallbacks;
+			// Before Build(), m_impl is null so GetFallbacksStatus returns false cleanly (negative control).
+			Assert::IsFalse(VpvCalls::GetFallbacksStatus(renderer, fallbacks),
+				L"unbuilt plugin renderer reports false for GetFallbacksStatus cleanly");
 		}
 
 		// M2 P2: every former virtual is an interface method of the plugin's bridge with the same signature apart from

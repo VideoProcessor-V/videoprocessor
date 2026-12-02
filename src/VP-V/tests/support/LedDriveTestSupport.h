@@ -1,6 +1,6 @@
 #pragma once
 
-// Test doubles shared by the LED drive tests: a stand-in FL35 behind a fake
+// Test doubles shared by the LED drive tests: a stand-in Barco ASCII projector behind a fake
 // serial port.
 
 #include <VP-V/modules/drive/projector_control/LedClock.h>
@@ -24,7 +24,7 @@
 
 namespace
 {
-	// A stand-in FL35 behind a fake serial port. It answers ":MNEM..." commands
+	// A stand-in Barco ASCII projector behind a fake serial port. It answers ":MNEM..." commands
 	// framed with acceptedSuffix with "%001 MNEM 000nnn" replies.
 	struct FakeProjector
 	{
@@ -410,5 +410,28 @@ namespace
 		SceneVerdicts verdicts;
 		for (uint64_t sequence : cuts) verdicts.Cut(sequence);
 		return verdicts.Reader();
+	}
+
+	// P7-22c: shared Barco ASCII test projector config & synthetic measurement factory.
+	inline LedDrive::ProjectorConfig FastBarcoPortConfig()
+	{
+		LedDrive::ProjectorConfig config;
+		config.protocol = "barco_ascii";
+		config.ackTimeoutMs = 60;
+		config.minCommandGapMs = 0;
+		config.maxLevelsPerCommand = 0;
+		config.readBack = true;
+		return config;
+	}
+
+	inline LedDrive::FrameStats MakeSyntheticFrameStats(double apl, int maximum)
+	{
+		LedDrive::FrameStats s;
+		s.apl = apl;
+		s.sustainedApl = apl;
+		s.maximum = maximum;
+		s.highlight = static_cast<double>(maximum);
+		s.sustainedHighlight = static_cast<double>(maximum);
+		return s;
 	}
 }

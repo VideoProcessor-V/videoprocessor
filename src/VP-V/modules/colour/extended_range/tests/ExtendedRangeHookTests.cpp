@@ -6,6 +6,7 @@
 #include <VP-V/core/StatusText.h>
 #include <VP-V/tests/SettingsTestSupport.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/modules/colour/extended_range/ExtendedRangeStage.h>
 #include <vprenderer/PassTimerHook.h>
 
@@ -1214,9 +1215,9 @@ namespace VideoProcessorTest
 			}
 		}
 
-		// GEM-ER (GEM-011 / 013 / 014): mandatory BTB/WTW ramp gate, non-linear 3D LUT corner/edge/face
-		// extrapolation exactness vs CPU ExtendedRange::LutExtrapolate, and GPU timing harness.
-		TEST_METHOD(GemErSpeedupAndBtbWtwRampGate)
+		// P7-10 (05-#16): deterministic BTB/WTW ramp + non-linear 3D LUT parity gate in GpuWarp lane;
+		// the 960x540 wall-clock timing loop is split into GemErSpeedupTimingBench (Category=Bench).
+		TEST_METHOD(GemErBtbWtwRampGate)
 		{
 			using namespace ExtendedRangeGpuProbe;
 			TargetLutGpuFixture fixture;
@@ -1367,7 +1368,27 @@ namespace VideoProcessorTest
 					" (off clipped maxDelta=" + std::to_string(worstOff) + ")\n";
 			}
 
-			// 3. GPU Timing Harness: 960x540 (half-4K) carry+restore (1:1 BT1886->2.4, 1.5x upscale) and 100% BTB/WTW LUT late restore.
+			fixture.CaptureLog(nullptr);
+			Logger::WriteMessage(report.c_str());
+			AssertCleanLibplaceboLogExceptPreOutputBug(log);
+		}
+
+		// P7-10 (05-#16): 960x540 GPU timing harness split cleanly into dedicated Bench lane.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GemErSpeedupTimingBench)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GemErSpeedupTimingBench)
+		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "GemErSpeedupTimingBench",
+				HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1"))
+				return;
+			using namespace ExtendedRangeGpuProbe;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string log, report;
+			fixture.CaptureLog(&log);
+
 			const int bw = 960, bh = 540;
 			Planes benchPlanes;
 			benchPlanes.width = bw; benchPlanes.height = bh;
@@ -1378,7 +1399,6 @@ namespace VideoProcessorTest
 
 			auto timeCase = [&](const char* label, const ErMoreCase& mc)
 			{
-				// Warm-up (shader compile & texture allocation).
 				const ErMoreResult warm = ErRender(gpu, fixture.Renderer(), benchPlanes, mc);
 				Assert::IsTrue(warm.r.ok && warm.r.decision.Active() && warm.r.restores > 0);
 				Assert::IsTrue(warm.r.Channel(warm.r.width / 2, warm.r.height / 2, 0) > 940,

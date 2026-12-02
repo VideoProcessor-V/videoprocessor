@@ -605,9 +605,6 @@ namespace CalibrationLutHostTests
 		// W6-3b (CALIB-TONECURVE-HDR-LEG / TEST-H-03): hardware-free verification driving the real
 		// CalibrationLutHost::Adapter PQ tone-curve reporting path (NoteVideoTarget -> NoteToneCurve ->
 		// PublishOutputFacts -> FillOutputInfo) + cache invalidation + SDR leak negative control + HdrVerify.
-		BEGIN_TEST_METHOD_ATTRIBUTE(SyntheticPqToneCurveReportingMatchesHdrVerifyContract)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(SyntheticPqToneCurveReportingMatchesHdrVerifyContract)
 		{
 			pl_color_space src = pl_color_space_hdr10;

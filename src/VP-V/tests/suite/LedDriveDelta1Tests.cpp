@@ -857,7 +857,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(Validates("[led_drive.Default]\nftb_custom_dim: turns\nftb_step_ms: 100\n"
 				"ftb_custom_start: 40\nftb_custom_floor: 0\n", error), std::wstring(error.begin(), error.end()).c_str());
 			Assert::IsFalse(Validates("[led_drive.Default]\nftb_custom_start: 60\n", error),
-				L"The FL35's custom dim stops at 40");
+				L"The projector's custom dim stops at 40");
 			Assert::AreEqual(40, LedDriveConfig().ftbCustomStart);
 			Assert::AreEqual(0, LedDriveConfig().ftbCustomFloor, L"Deepest default: off");
 			Assert::IsFalse(Validates("[led_drive.Default]\nftb_custom_dim: sometimes\n", error));
@@ -1417,7 +1417,7 @@ namespace VideoProcessorTest
 				L"With a deeper queue (Stage 5) the same cut is seen 8 frames ahead");
 		}
 
-		TEST_METHOD(RawFramesAreMeasuredThroughTheTransferLikeTheGpuPass)
+		TEST_METHOD(RawFramesAreMeasuredThroughTheTransferLikeTheDevicePass)
 		{
 			// A UYVY frame at luma code 126 (10-bit 504), with a bright square.
 			const int width = 96, height = 54;
@@ -1804,6 +1804,9 @@ namespace VideoProcessorTest
 					" landings, " + std::to_string(early) + " early, " + std::to_string(outside) + " outside").c_str());
 				if (landingMs)
 					Assert::AreEqual(0, outside, L"on: every send lands at the frame nearest write + led_latency_ms");
+				else
+					Assert::IsTrue(outside > 0,
+						L"negative control (P7-13): frame-counted landing must drift outside landing window on cadence offset");
 			}
 		}
 

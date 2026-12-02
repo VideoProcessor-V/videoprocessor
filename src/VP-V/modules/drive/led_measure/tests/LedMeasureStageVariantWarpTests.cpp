@@ -157,10 +157,12 @@ namespace VideoProcessorTest
 			captureLogGuard.Release();
 			AssertCleanLibplaceboLogExceptPreOutputBug(log);
 		}
+	};
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(WrongStageInvocationIsRejectedVisibly)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
+	// P7-09 (05-#15): pure-CPU stage-variant policy check split out of *WarpTests (zero Cpu exemption).
+	TEST_CLASS(LedMeasureStageVariantPolicyTests)
+	{
+	public:
 		TEST_METHOD(WrongStageInvocationIsRejectedVisibly)
 		{
 			LedDrive::MeasurementHook hook(LedDrive::MeasurementStageVariant::PreOutput);

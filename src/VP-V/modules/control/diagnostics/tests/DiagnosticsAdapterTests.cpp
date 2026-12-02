@@ -483,6 +483,9 @@ namespace VideoProcessorTest
 
 		// The match path (DXGI enumeration only, no device): the first adapter's own name selects
 		// it, the choice is logged, and the caller owns one reference.
+		BEGIN_TEST_METHOD_ATTRIBUTE(TestAdapterMatchSelectsAndLogs)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(TestAdapterMatchSelectsAndLogs)
 		{
 			IDXGIFactory1* factory = nullptr;

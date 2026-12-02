@@ -3272,7 +3272,7 @@ namespace SkeletonModuleTestsNs
 
 		// GF-P2b E2 (test first): on a fresh renderer the order GpuCreated (the device attaches) -> SettingsApplied (the store registers, the
 		// tap generation moves) -> Begin must leave the memo its device. The dead-renderer branch of Reconcile used to detach it.
-		TEST_METHOD(AStoreRegisteringAfterGpuCreatedDoesNotDetachTheNewRenderersDevice)
+		TEST_METHOD(AStoreRegisteringAfterDeviceCreatedDoesNotDetachTheNewRenderersDevice)
 		{
 			Rig rig(Lane("on"));
 			pl_gpu_t fakeGpu{};
@@ -3302,7 +3302,7 @@ namespace SkeletonModuleTestsNs
 		// CURRENT pl_gpu. A device not on it cannot be set up without a seam (every GpuCreated attaches its own pl_gpu as the current one), so
 		// the reachable counterpart is pinned: after GpuReleased the renderer has no device and no current pl_gpu, a store registering and a
 		// Begin make a new memo WITHOUT a device (nothing is resurrected), and a later GpuCreated attaches one.
-		TEST_METHOD(AStoreRegisteringAfterGpuReleasedDoesNotResurrectADevice)
+		TEST_METHOD(AStoreRegisteringAfterDeviceReleasedDoesNotResurrectADevice)
 		{
 			Rig rig(Lane("on"));
 			pl_gpu_t fakeGpu{};
@@ -3327,7 +3327,7 @@ namespace SkeletonModuleTestsNs
 		// GF-P2b E2 design behaviour (99ade1854): a renderer that died WITHOUT GpuReleased leaves its device on the host's current pl_gpu; the
 		// dead-renderer Reconcile cannot tell it from a new renderer's, so it is kept until the next GpuCreated, which abandons it and
 		// attaches the new renderer's own device.
-		TEST_METHOD(ADeadRenderersStaleDeviceIsKeptUntilTheNextGpuCreated)
+		TEST_METHOD(ADeadRenderersStaleDeviceIsKeptUntilTheNextDeviceCreated)
 		{
 			Rig rig(Lane("on"));
 			pl_gpu_t staleGpu{}, newGpu{};
@@ -3604,9 +3604,6 @@ namespace SkeletonModuleTestsNs
 		// Includes in-test negative control (normal sequential ring-hit stream -> all counters 0, no rebuild-time line)
 		// followed by two real ring-miss gaps (exact rebuild + reduced-evidence rebuild) verifying cumulative/max/last
 		// accounting and exact status line formatting.
-		BEGIN_TEST_METHOD_ATTRIBUTE(D10SceneRunRebuildTimingIsCountedAndShownInStatus)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(D10SceneRunRebuildTimingIsCountedAndShownInStatus)
 		{
 			auto FindLineContaining = [](const std::string& text, const char* needle) -> std::string {
@@ -3728,9 +3725,6 @@ namespace SkeletonModuleTestsNs
 		// increments SceneCounters::provisionalCutWithdrawn and appears on the Ctrl+Alt+D "Skeleton scene:" status line.
 		// Includes in-test negative control: a genuine hard cut from black into a constant-brightness panning shot
 		// stays confirmed with provisionalCutWithdrawn == 0.
-		BEGIN_TEST_METHOD_ATTRIBUTE(ProvisionalCutWithdrawnByFadeInVetoIsCountedAndShown)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(ProvisionalCutWithdrawnByFadeInVetoIsCountedAndShown)
 		{
 			auto FillPanFrame = [](Rig& rig, uint64_t seq, double gain, double shiftPx) {
@@ -3869,9 +3863,6 @@ namespace SkeletonModuleTestsNs
 		// Prod MED-1 regression: per-host renderTid isolates two no-lane hosts initialized on distinct render
 		// threads and survives off-thread Shutdown of hostA without locking out hostB's render thread or allowing
 		// the Shutdown thread to trigger PlanNoLaneGpu on hostB.
-		BEGIN_TEST_METHOD_ATTRIBUTE(PerHostRenderTidIsolatesTwoHostsAndSurvivesOffThreadShutdown)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(PerHostRenderTidIsolatesTwoHostsAndSurvivesOffThreadShutdown)
 		{
 			struct VramUsersGuard
@@ -4090,9 +4081,6 @@ namespace SkeletonModuleTestsNs
 		// and direct ~SkeletonModule() without GpuReleased; lane-bound memo GPU presence follows attached device vs lane
 		// dispatcher (MUST-3); concurrent ahead vs render SceneOf preserves monotonic confirmation with a pre-successor
 		// provisional negative control (MUST-8).
-		BEGIN_TEST_METHOD_ATTRIBUTE(BundleDestructorAndRebuildJoinWorkersBeforeUnbind)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(BundleDestructorAndRebuildJoinWorkersBeforeUnbind)
 		{
 			struct VramUsersGuard
@@ -4383,9 +4371,6 @@ namespace SkeletonModuleTestsNs
 
 		// K#9 Part A: per-host QueueShape isolates two hosts sharing one SkeletonModule across SettingsApplied,
 		// QueueDepth, CollectAhead, Begin, DeriveMemoWindow, and UnpublishRenderAhead.
-		BEGIN_TEST_METHOD_ATTRIBUTE(TwoHostsHaveIndependentQueueShapesAndKeepWindows)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(TwoHostsHaveIndependentQueueShapesAndKeepWindows)
 		{
 			struct VramUsersGuard
@@ -4568,9 +4553,6 @@ namespace SkeletonModuleTestsNs
 
 		// K#9 Part B: per-host ConfirmedCutHostReader isolates confirmed-cut vetoes across two hosts with
 		// separate enabled FrameAnalysis::Stores while neither host engages skeleton_scene_veto.
-		BEGIN_TEST_METHOD_ATTRIBUTE(TwoHostsConfirmedCutVetoIsIsolatedPerHost)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(TwoHostsConfirmedCutVetoIsIsolatedPerHost)
 		{
 			Rig rigA(Lane("on"));
@@ -4706,9 +4688,6 @@ namespace SkeletonModuleTestsNs
 		// K#10: SkeletonMemo::HasAheadDemands() (including laneOwners_ shadowing), steady-state QueueWindow
 		// short-circuit parity, immediate SceneVetoOffCode change detection on non-due frames, and zero-alloc
 		// steady-state queries under Debug CRT alloc hook.
-		BEGIN_TEST_METHOD_ATTRIBUTE(SteadyStateNoAheadDemandsShortCircuitAndZeroAllocRefresh)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(SteadyStateNoAheadDemandsShortCircuitAndZeroAllocRefresh)
 		{
 			// ---- 1. Direct SkeletonMemo::HasAheadDemands() + laneOwners_ shadowing negative control ----
@@ -5008,9 +4987,6 @@ namespace SkeletonModuleTestsNs
 		// K#11 (SK-VRAM GEM-162): the skeleton's own held VRAM (memo->GpuBytes(), plus dispatcher allocated + graveyard
 		// bytes) is excluded from other-app usage via ownUsageBytes so re-planning (PlanMemoGpuGrantLevels and frame-61
 		// periodKnown Configure) never double-counts its own spots and flaps grants off.
-		BEGIN_TEST_METHOD_ATTRIBUTE(Frame61PeriodKnownReconfigureDoesNotFlapOwnHeldVram)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Frame61PeriodKnownReconfigureDoesNotFlapOwnHeldVram)
 		{
 			struct VramUsersGuard
@@ -5170,9 +5146,6 @@ namespace SkeletonModuleTestsNs
 		// K#11 (SK-VRAM GEM-169): when dispatcher PrivateBytes exceeds FreeVram before wiring/rebuild,
 		// Begin refuses the GPU dispatcher BEFORE building the Bundle, so frame 1 leaves HasGpuDispatcher() == false,
 		// engages skeleton_gpu_memory immediately, and configures ONCE across frames 1..4 (zero frame-2 rebuild).
-		BEGIN_TEST_METHOD_ATTRIBUTE(PrivateBytesExceedingFreeVramRefusesBeforeWiringWithSingleConfigure)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(PrivateBytesExceedingFreeVramRefusesBeforeWiringWithSingleConfigure)
 		{
 			struct VramUsersGuard
@@ -5264,9 +5237,6 @@ namespace SkeletonModuleTestsNs
 		// names only admitted JobClass::Fill products on FillOff, steps FillOff -> TdStepDown -> ExtrasStepDown via OnAfterPresent,
 		// drives Presenter::SyncOverloadState, surfaces skeleton_overload on Fallbacks and skeleton status, and releases cleanly on
 		// live Original switch and GpuReleased Teardown.
-		BEGIN_TEST_METHOD_ATTRIBUTE(OverloadArbiterWiredEndToEndWithMultiHostAndOriginalIsolation)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(OverloadArbiterWiredEndToEndWithMultiHostAndOriginalIsolation)
 		{
 			uint64_t clockUs = 1000000ull;
@@ -5540,9 +5510,6 @@ namespace SkeletonModuleTestsNs
 		// the new renderer's GpuCreated runs BEFORE SettingsApplied -> Reconcile notices st->ownerGen != Tap::Generation(host).
 		// Reconcile MUST tear down only the dead lane, erase dead external demand, and clear stale X2 hooks — NEVER calling
 		// records_.Remove(host, true), so the new renderer's plGpu, renderTid, queueBits, and MemoHost stay intact.
-		BEGIN_TEST_METHOD_ATTRIBUTE(RecycledRendererOwnerGenMismatchPreservesDeviceAndMemoAndClearsStaleHooks)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(RecycledRendererOwnerGenMismatchPreservesDeviceAndMemoAndClearsStaleHooks)
 		{
 			// In-test negative control: a full GpuReleased DOES drop MemoOf, Active, and per-host queue state.
@@ -5648,9 +5615,6 @@ namespace SkeletonModuleTestsNs
 
 		// W5-3 SK-HOSTRECORD (P-04): externalErasures_ stays bounded at 64 entries (MRU-refreshed LRU, never erased on GpuReleased),
 		// and multi-host GpuReleased cleans up only the released host while isolating surviving hosts.
-		BEGIN_TEST_METHOD_ATTRIBUTE(ExternalErasuresLruBoundsAtSixtyFourAndPreservesRecentCounts)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(ExternalErasuresLruBoundsAtSixtyFourAndPreservesRecentCounts)
 		{
 			TempCfg cfg(Lane("off"));
@@ -5723,9 +5687,6 @@ namespace SkeletonModuleTestsNs
 		// W5-3 X2: null SetSealObserver / SetExternalLiveFill stay 100% inert; active hooks decline non-P8 external products when P7 is
 		// unsealed (negative control) and live-fill kP8CameraLabels once P7 + p7f_camera_fit_field seal ahead, invoking SealObserver AFTER
 		// OnRenderStart + memo->OnSeal with zero SkeletonModule locks held (proven by re-entrant SkeletonModule calls inside the callback).
-		BEGIN_TEST_METHOD_ATTRIBUTE(X2NullHooksAreInertAndActiveSealObserverAllowsReentrantSkeletonCalls)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(X2NullHooksAreInertAndActiveSealObserverAllowsReentrantSkeletonCalls)
 		{
 			Rig rig(Lane("on"));
@@ -5850,7 +5811,7 @@ namespace SkeletonModuleTestsNs
 		}
 	};
 
-	TEST_CLASS(SkeletonGpuStatusTexts)
+	TEST_CLASS(SkeletonDeviceStatusTexts)
 	{
 	public:
 		TEST_METHOD(TheDispatcherStatusTextsAreTheAgreedOnes)
@@ -6235,10 +6196,7 @@ namespace SkeletonModuleTestsNs
 		// W23-4p (G-T1): a raising consumer that needs GPU products (P10/P11/P12, e.g. dither_need) demands GPU
 		// dispatch even when analysis_lane=off (visibly reporting skeleton_gpu_device without a pl_gpu and adding
 		// P10/P11/P12 to the graph), while LED-only P4 raising demand keeps zero GPU demand (in-test negative control).
-		BEGIN_TEST_METHOD_ATTRIBUTE(GpuRaisingConsumerDemandsGpuWhileLedOnlyDoesNot)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(GpuRaisingConsumerDemandsGpuWhileLedOnlyDoesNot)
+		TEST_METHOD(DeviceRaisingConsumerDemandsDeviceWhileLedOnlyDoesNot)
 		{
 			auto gpuConsumers = []()
 			{
@@ -6301,10 +6259,7 @@ namespace SkeletonModuleTestsNs
 		}
 
 		// W23-4p: ReadDitherNeedGpuInputs without a live GPU dispatcher / Entrance fill returns a clean empty snapshot.
-		BEGIN_TEST_METHOD_ATTRIBUTE(ReadDitherNeedGpuInputsWithoutDeviceReturnsEmptyCleanly)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(ReadDitherNeedGpuInputsWithoutDeviceReturnsEmptyCleanly)
+		TEST_METHOD(ReadDitherNeedDeviceInputsWithoutDeviceReturnsEmptyCleanly)
 		{
 			Rig rig(Lane("on"));
 			rig.ResyncApply("on");

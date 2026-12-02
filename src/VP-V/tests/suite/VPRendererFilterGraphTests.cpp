@@ -22,6 +22,7 @@
 #include <atlbase.h>
 
 #include "../VideoProcessor-VPRendererFilter/VPRendererFilterRegistration.h"
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -49,27 +50,19 @@ namespace
 
 	std::wstring Wide(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 
-	// The gate; false = the caller returns (the test passes with the marker).
+	// The gate; false = the caller returns (the test passes with the HardwarePrerequisites marker).
 	bool GateOrSkip(const char* name, std::wstring& clip)
 	{
-		const bool require = Env("VP_TEST_REQUIRE_GPU") == "1" || Env("VP_TEST_REQUIRE_ALL") == "1";
-		std::string marker;
-		if (Env("VP_TEST_GPU") != "hardware")
-			marker = std::string("SKIP-NO-GPU ") + name;
-		else
-		{
-			const std::string path = Env("VP_TEST_FILTER_CLIP");
-			if (path.empty() || GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES)
-				marker = std::string("SKIP-NO-CLIP ") + name + " (set VP_TEST_FILTER_CLIP to a video file)";
-			else
-				clip = Wide(path);
-		}
-		if (marker.empty())
-			return true;
-		if (require)
-			Assert::Fail(Wide(marker + ": VP_TEST_REQUIRE_GPU=1").c_str());
-		Logger::WriteMessage((marker + "\n").c_str());
-		return false;
+		if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, name,
+			Env("VP_TEST_GPU") == "hardware", "set VP_TEST_GPU=hardware"))
+			return false;
+		const std::string path = Env("VP_TEST_FILTER_CLIP");
+		const bool haveClip = !path.empty() && GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+		if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, name,
+			haveClip, "set VP_TEST_FILTER_CLIP to a video file"))
+			return false;
+		clip = Wide(path);
+		return true;
 	}
 
 	std::wstring TestDirectory()
@@ -177,6 +170,7 @@ namespace VideoProcessorTest
 	public:
 		BEGIN_TEST_METHOD_ATTRIBUTE(FileSourceLavVpRendererPlaysSeeksStepsAndStops)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(FileSourceLavVpRendererPlaysSeeksStepsAndStops)
 		{

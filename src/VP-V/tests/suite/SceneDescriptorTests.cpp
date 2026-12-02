@@ -122,7 +122,7 @@ namespace Tests
             return cases;
         }
 
-        DisplayProfile Fl35Profile()
+        DisplayProfile Projector120NitProfile()
         {
             DisplayProfileRendererSettings settings;
             settings.targetNits = 120.0;
@@ -150,7 +150,7 @@ namespace Tests
     public:
         TEST_METHOD(StaticParserMappingReproducesTodaysSourceMetadata)
         {
-            const DisplayProfile display = Fl35Profile();
+            const DisplayProfile display = Projector120NitProfile();
             for (const HDRData& hdr : StaticCases())
             {
                 const SceneDescriptor d = SceneDescriptorParsers::FromStaticHdr(&hdr);
@@ -187,7 +187,7 @@ namespace Tests
 
         TEST_METHOD(DvTunnelMappingReproducesApplyBitForBit)
         {
-            const DisplayProfile display = Fl35Profile();
+            const DisplayProfile display = Projector120NitProfile();
             std::vector<const HDRData*> fallbacks;
             const std::vector<HDRData> statics = StaticCases();
             fallbacks.push_back(nullptr);
@@ -272,15 +272,15 @@ namespace Tests
             MappingPolicy withTrims = MappingPolicies::Default();
             withTrims.useTrims = true;
             Assert::IsTrue(MappingPolicies::SameHdrMetadataBits(
-                MappingPolicies::ToLibplaceboHdrMetadata(d, Fl35Profile(), withTrims),
+                MappingPolicies::ToLibplaceboHdrMetadata(d, Projector120NitProfile(), withTrims),
                 MappingPolicies::ToLibplaceboHdrMetadata(
                     SceneDescriptorParsers::FromDolbyVisionTunnel(noTrims, SceneDescriptor{}),
-                    Fl35Profile(), MappingPolicies::Default())));
+                    Projector120NitProfile(), MappingPolicies::Default())));
         }
 
         TEST_METHOD(LldvParserReproducesTheSubstitutedStaticMetadata)
         {
-            const DisplayProfile display = Fl35Profile();
+            const DisplayProfile display = Projector120NitProfile();
             const RendererProfileConfig::LldvMetadata variants[] = {
                 RendererProfileConfig::DefaultLldvMetadata(false),
                 RendererProfileConfig::DefaultLldvMetadata(true),
@@ -332,7 +332,7 @@ namespace Tests
             Assert::IsFalse(d.sceneMax.fromPq);
             MappingPolicy measured = MappingPolicies::Default();
             measured.useMeasuredStats = true;
-            const pl_hdr_metadata mapped = MappingPolicies::ToLibplaceboHdrMetadata(d, Fl35Profile(), measured);
+            const pl_hdr_metadata mapped = MappingPolicies::ToLibplaceboHdrMetadata(d, Projector120NitProfile(), measured);
             Assert::IsTrue(MappingPolicies::SameHdrMetadataBits(mapped, ReferenceStaticHdr(&hdr)));
             Assert::AreEqual(0.0f, mapped.max_pq_y);
         }
@@ -343,12 +343,12 @@ namespace Tests
             const SceneDescriptor d = SceneDescriptorParsers::FromDolbyVisionTunnel(
                 L1(62, 3696, true, 40, 2771, 1229), SceneDescriptorParsers::FromStaticHdr(&hdr));
             const pl_hdr_metadata base = MappingPolicies::ToLibplaceboHdrMetadata(
-                d, Fl35Profile(), MappingPolicies::Default());
+                d, Projector120NitProfile(), MappingPolicies::Default());
             MappingPolicy reserved = MappingPolicies::Default();
             reserved.curve = CurveImplementation::VpOwned;
             reserved.useSceneMin = true;
             Assert::IsTrue(MappingPolicies::SameHdrMetadataBits(base,
-                MappingPolicies::ToLibplaceboHdrMetadata(d, Fl35Profile(), reserved)));
+                MappingPolicies::ToLibplaceboHdrMetadata(d, Projector120NitProfile(), reserved)));
             Assert::AreEqual(2771.0f / 4095.0f, base.max_pq_y);
             Assert::AreEqual(1229.0f / 4095.0f, base.avg_pq_y);
         }
@@ -368,20 +368,20 @@ namespace Tests
             Assert::IsFalse(MappingPolicies::SameHdrMetadataBits(a, b));
         }
 
-        TEST_METHOD(DisplayProfileFromFl35LikeSettings)
+        TEST_METHOD(DisplayProfileFromProjectorLikeSettings)
         {
-            const DisplayProfile fl35 = Fl35Profile();
-            Assert::IsTrue(fl35.fromRendererSettings);
-            Assert::AreEqual(120.0f, fl35.peakNits);
-            Assert::AreEqual(0.005f, fl35.blackNits);
-            Assert::IsTrue(fl35.eotf == DisplayEotf::Bt1886);
-            Assert::IsTrue(fl35.gamut == DisplayGamut::Bt709);
-            Assert::AreEqual(8, fl35.linkBitDepth);
-            Assert::IsFalse(fl35.doesOwnDynamicMapping);
+            const DisplayProfile proj = Projector120NitProfile();
+            Assert::IsTrue(proj.fromRendererSettings);
+            Assert::AreEqual(120.0f, proj.peakNits);
+            Assert::AreEqual(0.005f, proj.blackNits);
+            Assert::IsTrue(proj.eotf == DisplayEotf::Bt1886);
+            Assert::IsTrue(proj.gamut == DisplayGamut::Bt709);
+            Assert::AreEqual(8, proj.linkBitDepth);
+            Assert::IsFalse(proj.doesOwnDynamicMapping);
             Assert::AreEqual(10, DisplayProfiles::ParseLinkBitDepth("10"));
             Assert::AreEqual(0, DisplayProfiles::ParseLinkBitDepth("auto"));
             Assert::AreEqual(0, DisplayProfiles::ParseLinkBitDepth(""));
-            Assert::AreEqual(std::string("bt1886"), std::string(ToString(fl35.eotf)));
+            Assert::AreEqual(std::string("bt1886"), std::string(ToString(proj.eotf)));
             Assert::AreEqual(std::string("p3"), std::string(ToString(DisplayGamut::DisplayP3)));
         }
 

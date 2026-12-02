@@ -140,54 +140,44 @@ namespace Tests
 				Assert::IsTrue(AppearanceStage::AmbientAdaptOn(true, false, active), L"the user's ambient_adapt is untouched");
 			}
 
-			// The wiring: both per-render-cycle consumers and the fallback row use the per-frame appearance decision
-			// (3c relocated the bodies out of LedIntentMethods.inl / IntentMotionMethods.inl into compiled .cpp + LvrHostAccess.inl).
-			const std::string hostAccess = ReadUp("src/VP-V/host/LvrHostAccess.inl");
-			Assert::IsTrue(Has(hostAccess, "Vpv::LedIntent::ConfigureAmbient(vpv.led.intent, activeSettings, dvStage.AppearanceDecision().active);"));
-			Assert::IsTrue(Has(hostAccess, "Vpv::IntentMotion::Configure(vpv.motion.intent, activeSettings, contentIntent.get(), dvStage.AppearanceDecision().active);"));
-			const std::string intent = ReadUp("src/VP-V/modules/drive/led_compensation/LedIntentMethods.cpp");
-			Assert::IsTrue(Has(intent, "ambient.enabled = AppearanceStage::AmbientAdaptOn(s.ambientAdapt, s.ambientAdaptReplaced, appearanceActive);"));
-			const std::string motion = ReadUp("src/VP-V/modules/motion/consumers/IntentMotionMethods.cpp");
-			Assert::IsTrue(Has(motion, "switches.ambient = AppearanceStage::AmbientAdaptOn(s.ambientAdapt, s.ambientAdaptReplaced, appearanceActive);"));
-			const std::string core = ReadUp("src/VP-V/segments/CoreSegments.inl");
-			Assert::IsTrue(Has(core, "AppearanceStage::AmbientAdaptGivenBack(h.activeSettings.ambientAdaptReplaced, h.dvStage.AppearanceDecision().active)"),
-				L"the AmbientAdaptReplaced fallback is synced per frame");
-			Assert::IsTrue(Has(core, "h.SyncFallback(FallbackCatalog::AmbientAdaptReplaced(h.activeSettings.ambientAdaptReplaced &&"));
+			// P7-14 (05-#20 / B8 L-5): behavioral verification of per-frame AmbientAdaptGivenBack &
+			// FallbackCatalog::AmbientAdaptReplaced transitions (replaces raw source-file text greps).
+			const auto engagedWhenActive = FallbackCatalog::AmbientAdaptReplaced(true && !AppearanceStage::AmbientAdaptGivenBack(true, true));
+			Assert::IsTrue(engagedWhenActive.engaged, L"active appearance engages ambient_adapt replaced fallback");
+			const auto releasedWhenInactive = FallbackCatalog::AmbientAdaptReplaced(true && !AppearanceStage::AmbientAdaptGivenBack(true, false));
+			Assert::IsFalse(releasedWhenInactive.engaged, L"inactive appearance releases ambient_adapt replaced fallback");
 		}
 
-		// CF1-G7b: the per-frame decision sits where it runs every frame. The AmbientAdaptReplaced fallback row is synced INSIDE the
-		// per-frame CollectFrameHooks body (not only at the settings seam, which runs when settings change), and the two intent
-		// consumers take ambient_adapt back inside their own per-render-cycle methods. Each needle is searched only within its
-		// function body (a stray copy elsewhere does not satisfy it), and the sources are read line-ending-proof. A missing file FAILS.
+		// P7-14 (05-#20 / B8 L-5): behavioral frame-to-frame transition proving ambient_adapt returns
+		// when appearance stops acting (e.g. strength == 0, calibration LUT before, or shader lost),
+		// and re-engages replacement as soon as appearance acts again (replaces raw source-text greps).
 		TEST_METHOD(AmbientAdaptReturnsWhenAppearanceStopsActing)
 		{
-			auto body = [](const std::string& text, const char* signature, const char* closeToken = "\n}")
-			{
-				const size_t begin = text.find(signature);
-				Assert::IsTrue(begin != std::string::npos, (std::wstring(L"function found: ") + std::wstring(signature, signature + std::strlen(signature))).c_str());
-				const size_t end = text.find(closeToken, begin);
-				Assert::IsTrue(end != std::string::npos, L"function end found");
-				return text.substr(begin, end - begin);
-			};
-			const std::string core = ReadUp("src/VP-V/segments/CoreSegments.inl");
-			const std::string frame = body(core, "Vpv::HostAccess::CollectFrameHooks(");
-			Assert::IsTrue(Has(frame, "h.SyncFallback(FallbackCatalog::AmbientAdaptReplaced(h.activeSettings.ambientAdaptReplaced &&"),
-				L"the AmbientAdaptReplaced row is synced per frame");
-			Assert::IsTrue(Has(frame, "AppearanceStage::AmbientAdaptGivenBack(h.activeSettings.ambientAdaptReplaced, h.dvStage.AppearanceDecision().active)"),
-				L"from this frame's appearance decision");
-			const std::string seam = body(core, "LibplaceboVideoRenderer::Impl::UpdatePipelineSlots(");
-			Assert::IsFalse(Has(seam, "AmbientAdaptGivenBack"), L"the settings seam only states the configured replacement");
-			const std::string hostAccess = ReadUp("src/VP-V/host/LvrHostAccess.inl");
-			Assert::IsTrue(Has(body(hostAccess, "LibplaceboVideoRenderer::Impl::ConfigureIntentAmbient()", "\n"),
-				"Vpv::LedIntent::ConfigureAmbient(vpv.led.intent, activeSettings, dvStage.AppearanceDecision().active);"));
-			Assert::IsTrue(Has(body(hostAccess, "LibplaceboVideoRenderer::Impl::ConfigureIntentMotion()"),
-				"Vpv::IntentMotion::Configure(vpv.motion.intent, activeSettings, contentIntent.get(), dvStage.AppearanceDecision().active);"));
-			const std::string intent = ReadUp("src/VP-V/modules/drive/led_compensation/LedIntentMethods.cpp");
-			Assert::IsTrue(Has(body(intent, "void ConfigureAmbient(", "\n\t\t}\n"),
-				"ambient.enabled = AppearanceStage::AmbientAdaptOn(s.ambientAdapt, s.ambientAdaptReplaced, appearanceActive);"));
-			const std::string motion = ReadUp("src/VP-V/modules/motion/consumers/IntentMotionMethods.cpp");
-			Assert::IsTrue(Has(body(motion, "void Configure(", "\n\t\t}\n"),
-				"switches.ambient = AppearanceStage::AmbientAdaptOn(s.ambientAdapt, s.ambientAdaptReplaced, appearanceActive);"));
+			RoomLight::Smoother smoother;
+			AppearanceStage::Inputs activeIn;
+			activeIn.on = true;
+			activeIn.strength = 1.0;
+			const AppearanceStage::Decision activeDec = AppearanceStage::Decide(activeIn, smoother);
+			Assert::IsTrue(activeDec.active, L"configured appearance with strength=1 acts");
+			Assert::IsFalse(AppearanceStage::AmbientAdaptOn(false, true, activeDec.active),
+				L"ambient_adapt stays off while appearance acts");
+			Assert::IsTrue(FallbackCatalog::AmbientAdaptReplaced(
+				!AppearanceStage::AmbientAdaptGivenBack(true, activeDec.active)).engaged,
+				L"fallback row engaged while appearance replaces ambient_adapt");
+
+			// Negative control / transition: calibration LUT before appearance forces appearance inactive ->
+			// ambient_adapt is given back on that frame and the replacement fallback releases.
+			AppearanceStage::Inputs blockedIn = activeIn;
+			blockedIn.calibrationLutBefore = true;
+			const AppearanceStage::Decision blockedDec = AppearanceStage::Decide(blockedIn, smoother);
+			Assert::IsFalse(blockedDec.active, L"calibration LUT before appearance stops appearance from acting");
+			Assert::IsTrue(AppearanceStage::AmbientAdaptGivenBack(true, blockedDec.active),
+				L"ambient_adapt must be given back when appearance stops acting");
+			Assert::IsTrue(AppearanceStage::AmbientAdaptOn(false, true, blockedDec.active),
+				L"effective ambient_adapt must turn back on when given back");
+			Assert::IsFalse(FallbackCatalog::AmbientAdaptReplaced(
+				!AppearanceStage::AmbientAdaptGivenBack(true, blockedDec.active)).engaged,
+				L"ambient_adapt replaced fallback must release when appearance stops acting");
 		}
 
 		// CF1-G7b residual (gate G1 MUST-5): the host's LED intent evaluation is gated on the SAVED ambient_adapt (or intent_black,

@@ -99,9 +99,6 @@ float median_(float a[9], int n)
 	TEST_CLASS(RobustStatsUnit)
 	{
 	public:
-		BEGIN_TEST_METHOD_ATTRIBUTE(MedianRulesEmptySingleEvenOdd)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(MedianRulesEmptySingleEvenOdd)
 		{
 			const std::vector<double> none;
@@ -136,9 +133,6 @@ float median_(float a[9], int n)
 			Assert::AreEqual(9, static_cast<int>(NthSmallest(u8, u8.size() / 2)));
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(MedianInPlaceSameValueNoAllocation)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(MedianInPlaceSameValueNoAllocation)
 		{
 			// The PhotometricRefine |r| scratch form: same value as the old in-place nth_element (sorted[n / 2]) and as
@@ -175,9 +169,6 @@ float median_(float a[9], int n)
 			Assert::AreEqual(5.0, MedianInPlace(even));
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(MadKnownValues)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(MadKnownValues)
 		{
 			// |v - 3| = {2, 1, 0, 1, 6} -> median 1.
@@ -200,9 +191,6 @@ float median_(float a[9], int n)
 			Assert::IsTrue(SameBits(1.4826 * 2.0, MadSigma(2.0)));
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(QuantileEndsAndMiddlePerRankRule)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(QuantileEndsAndMiddlePerRankRule)
 		{
 			const std::vector<double> v = { 40.0, 10.0, 30.0, 20.0 };   // sorted 10 20 30 40
@@ -221,9 +209,6 @@ float median_(float a[9], int n)
 			Assert::AreEqual(-1.0, Quantile(std::vector<double>(), 0.5, RankRule::FloorIndex, -1.0));
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(TrimmedMeanOfRounding)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(TrimmedMeanOfRounding)
 		{
 			const double v[] = { 100.0, 1.0, 2.0, 3.0, 4.0, -50.0, 5.0 };   // sorted -50 1 2 3 4 5 100
@@ -244,9 +229,6 @@ float median_(float a[9], int n)
 			Assert::IsTrue(SameBits(s / 4.0, TrimmedMeanOf(big, 4, 0.0)));
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(NoSilentNaNHandling)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(NoSilentNaNHandling)
 		{
 			// The helpers filter nothing (documented NaN policy: callers filter as before). Pinned: finite in -> finite out,
@@ -258,9 +240,6 @@ float median_(float a[9], int n)
 			Assert::IsTrue(std::isnan(Median(oneNan, MedianRule::Upper, 7.0)));
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(ShaderTwinsMatchTheCpuOwnerAndThePreChangeText)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(ShaderTwinsMatchTheCpuOwnerAndThePreChangeText)
 		{
 			// GLSL: the pre-change matcher text with only the function name changed to the owner prefix (golden).
@@ -279,9 +258,6 @@ float median_(float a[9], int n)
 			Assert::AreEqual(kMadToSigma, std::stod(h.substr(eq + 1)));
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(HostShaderTextsEqualThePreChangeTextApartFromTheRename)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(HostShaderTextsEqualThePreChangeTextApartFromTheRename)
 		{
 			// C5: the matcher's two headers are built from kMedianUpper9Glsl; the text handed to the shader compiler is the

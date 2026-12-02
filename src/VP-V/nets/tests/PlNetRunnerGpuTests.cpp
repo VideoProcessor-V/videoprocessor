@@ -374,17 +374,22 @@ namespace NetRunnerTestsNs
 			Assert::IsTrue(formats > 0, L"no fp16 format to test");
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuMatchesCpuOnTheSmokeExports)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GpuMatchesCpuOnTheSmokeExports)
 		{
 			NetGpu g;
 			int ran = 0;
+			std::string lastSkip;
 			for (const char* set : kSets)
 				for (const char* caseName : kCases)
 				{
 					const std::string name = std::string(set) + "/" + caseName;
 					RefCase c;
 					std::string skip, err;
-					if (!LoadCase(name, c, &skip)) { Log("SKIPPED " + name + ": " + skip); continue; }
+					if (!LoadCase(name, c, &skip)) { lastSkip = name + ": " + skip; continue; }
 					std::vector<pl_tex> uploaded;
 					NetRunInputs gin = c.inputs;
 					for (size_t k = 0; k < c.desc["bindings"].items.size(); ++k)
@@ -421,6 +426,9 @@ namespace NetRunnerTestsNs
 					++ran;
 				}
 			Log("ran " + std::to_string(ran) + " cases on the GPU");
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus, "GpuMatchesCpuOnTheSmokeExports",
+				ran > 0, lastSkip.empty() ? "no smoke net export present" : lastSkip))
+				return;
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(PostKernelHookEntryRunsD)
@@ -530,17 +538,22 @@ namespace NetRunnerTestsNs
 		}
 
 		// ------------------------------------------------------------ fused compute (efficiency batch)
+		BEGIN_TEST_METHOD_ATTRIBUTE(FusedLayersMatchTheCpuReference)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(FusedLayersMatchTheCpuReference)
 		{
 			NetGpu g;
 			int ran = 0;
+			std::string lastSkip;
 			for (const char* set : kSets)
 				for (const char* caseName : { "D_hybrid_refine", "A_motion_small_open", "A_single_small_open", "C_rebase_refine_h" })
 				{
 					const std::string name = std::string(set) + "/" + caseName;
 					RefCase c;
 					std::string skip, err;
-					if (!LoadCase(name, c, &skip)) { Log("SKIPPED " + name + ": " + skip); continue; }
+					if (!LoadCase(name, c, &skip)) { lastSkip = name + ": " + skip; continue; }
 					const std::vector<ConvLayer> layers = ExtractConvLayers(c.pkg);
 					Assert::IsFalse(layers.empty(), W(name + ": no fusable conv layers found").c_str());
 					std::vector<pl_tex> uploaded;
@@ -592,7 +605,9 @@ namespace NetRunnerTestsNs
 					for (pl_tex& t : uploaded) pl_tex_destroy(g.gpu, &t);
 					++ran;
 				}
-			if (!ran) Log("SKIPPED: no export here");
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus, "FusedLayersMatchTheCpuReference",
+				ran > 0, lastSkip.empty() ? "no net export present" : lastSkip))
+				return;
 		}
 
 		// Timing: exported passes vs fused (direct / Winograd, fp32 / fp16) for D at the projector

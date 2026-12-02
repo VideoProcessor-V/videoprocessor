@@ -254,6 +254,59 @@ namespace CardProfileTestsNs
 			Assert::IsTrue(p4->msSaved < estimate, L"upload charged");
 		}
 
+		// SKELETON #88 (PROD-8.7): GPU-produced SystemRam items pay BOTH PCIe GPU->RAM readback AND RAM->GPU upload.
+		TEST_METHOD(SystemRamReadbackCostRejectsComputeProductWithoutNetGain)
+		{
+			// Build a registry where kP3AnalysisField (Backend::GpuCompute, Tier::T1) is rarelyTouched + SystemRam.
+			std::vector<ProductDecl> decls = R4bProducts().All();
+			decls[kP3AnalysisField].tier = Tier::T1;
+			decls[kP3AnalysisField].residency = Residency::SystemRam;
+			decls[kP3AnalysisField].rarelyTouched = true;
+			// Pair with a CPU product (kP4SourceStats) of identical buffer size and render cost as negative control.
+			decls[kP4SourceStats].tier = Tier::T1;
+			decls[kP4SourceStats].residency = Residency::SystemRam;
+			const Registry reg(decls);
+
+			GraphSettings gs;
+			gs.dims.width = 3840;
+			gs.dims.height = 2160;
+			gs.ofaPresent = true;
+			const Graph g = BuildGraph(reg,
+				{ Consumer(1, kP6EntranceAhead), Consumer(2, kP4SourceStats), Consumer(3, kP3AnalysisField) }, gs);
+			constexpr uint64_t kBufBytes = 2ull * 1000ull * 1000ull; // 2.0 MB exact decimal bytes -> 2.0 / GBps ms
+			TierInput in;
+			in.actual.push_back(ActualBuffer{ kP3AnalysisField, kBufBytes });
+			in.actual.push_back(ActualBuffer{ kP4SourceStats, kBufBytes });
+			in.measured.push_back(MeasuredCost{ kP3AnalysisField, 1.5 });
+			in.measured.push_back(MeasuredCost{ kP4SourceStats, 1.5 });
+
+			// Positive control: uploadGBps = 4.0 (0.5 ms), readbackGBps = 4.0 (0.5 ms) -> total 1.0 ms < 1.5 ms -> saved = 0.5 ms.
+			CardProfile fastCard = Laptop();
+			fastCard.uploadGBps = 4.0;
+			fastCard.readbackGBps = 4.0;
+			const TierPlan fastPlan = PlanTiers(reg, g, fastCard, in);
+			const TierEntry* p3Fast = fastPlan.Find(kP3AnalysisField);
+			Assert::IsNotNull(p3Fast);
+			Assert::IsTrue(p3Fast->residency == Residency::SystemRam);
+			Assert::IsTrue(p3Fast->why == GrantWhy::Granted, L"net-positive PCIe round-trip must be granted");
+			Assert::AreEqual(0.5, p3Fast->msSaved, 1e-9, L"exact renderMs - uploadMs - readbackMs");
+
+			// Negative control: uploadGBps = 4.0 (0.5 ms < 1.5 ms), readbackGBps = 1.6 (1.25 ms) -> 1.75 ms >= 1.5 ms -> NoGain!
+			// On pre-fix code (zero readback charge), p3Slow would wrongly be granted with saved = 1.0 ms.
+			CardProfile slowRb = fastCard;
+			slowRb.readbackGBps = 1.6;
+			const TierPlan slowPlan = PlanTiers(reg, g, slowRb, in);
+			const TierEntry* p3Slow = slowPlan.Find(kP3AnalysisField);
+			const TierEntry* p4Slow = slowPlan.Find(kP4SourceStats);
+			Assert::IsNotNull(p3Slow);
+			Assert::IsNotNull(p4Slow);
+			Assert::IsTrue(p3Slow->why == GrantWhy::NoGain, L"compute product with uploadMs + readbackMs >= renderMs must be NoGain");
+			Assert::AreEqual(0.0, p3Slow->msSaved, 1e-12);
+			// Identical-size CPU product pays upload only (no GPU->RAM readback) -> still Granted with 1.0 ms saved.
+			Assert::IsTrue(p4Slow->why == GrantWhy::Granted, L"CPU product pays upload only and remains Granted");
+			Assert::AreEqual(1.0, p4Slow->msSaved, 1e-9);
+		}
+
 		TEST_METHOD(OpticalFlowLoadAndPresence)
 		{
 			const Registry reg = R4bProducts();

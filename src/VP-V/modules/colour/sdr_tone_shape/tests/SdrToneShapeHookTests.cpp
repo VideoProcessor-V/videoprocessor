@@ -834,12 +834,21 @@ namespace VideoProcessorTest
 			// The short-circuit and the full form agree except where the float32 difference flips a half-float rounding: rare.
 			Assert::IsTrue(differing * 100 <= compared, (L"at most 1 percent of the samples differ at all (" + std::to_wstring(differing) + L" of " +
 				std::to_wstring(compared) + L")").c_str());
-			// Non-vacuity: the shader under test IS the short-circuit form, and the reference is the form without it, so a revert of
-			// the fix (current == the pre-change shader) cannot pass this test.
-			Assert::IsTrue(LoadBundledShader("SDR tone shape.glsl").find("if (strength <= 0.0) { color.rgb *= pow(1.0 - headroom, 1.0 / eotf); return color; }") != std::string::npos,
-				L"the bundled shader carries the headroom-only short-circuit");
-			Assert::IsTrue(LoadToneShapeFixture("pre-GEM-015 SDR tone shape.glsl").find("if (strength <= 0.0) { color.rgb *=") == std::string::npos,
-				L"the reference shader is the form without it");
+			// Behavioral negative control (P7-14): turning strength > 0.0 on the exact same bundled shader
+			// MUST diverge visibly from the headroom-only (strength = 0) output (proving the short-circuit vs active shaping).
+			{
+				const double eotf = 2.2, headroom = 0.25;
+				SetToneShape(current.hook, headroom, 0.5, 0.0, eotf, 0.0);
+				const std::vector<float> headOnly = RenderFloatField(fixture, current.hook, width, height, source);
+				SetToneShape(current.hook, headroom, 0.5, 1.0, eotf, 0.0);
+				const std::vector<float> shaped = RenderFloatField(fixture, current.hook, width, height, source);
+				double maxShapeDelta = 0.0;
+				for (size_t i = 0; i < headOnly.size(); ++i)
+					if ((i & 3) != 3)
+						maxShapeDelta = (std::max)(maxShapeDelta, std::fabs(static_cast<double>(shaped[i]) - static_cast<double>(headOnly[i])));
+				Assert::IsTrue(maxShapeDelta > 0.01,
+					L"negative control: active strength > 0 must visibly diverge from headroom-only short-circuit");
+			}
 			Logger::WriteMessage(("SDR tone shape headroom-only vs the full form: worst error " + std::to_string(worst) + " half-float ulps; " +
 				std::to_string(differing) + " of " + std::to_string(compared) + " samples differ at all\n").c_str());
 			fixture.CaptureLog(nullptr);

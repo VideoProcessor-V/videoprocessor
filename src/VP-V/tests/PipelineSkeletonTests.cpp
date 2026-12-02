@@ -543,6 +543,65 @@ namespace PipelineSkeletonTestsNs
 			rejected("scaling.nonexistent", "unknown slot");
 		}
 
+		// GAP G19 / SKELETON #90 (PROD-8.8): OrderValidator rejects undocumented stateful stages downstream of frame-varying stages.
+		TEST_METHOD(StatefulStageAfterFrameVaryingRequiresDocumentedException)
+		{
+			const std::vector<Id> def = PipelineSlots::DefaultOrder();
+			std::string reason;
+			Assert::IsTrue(PipelineSlots::Validate(def, &reason), L"default production pipeline order passes G19 validation");
+			Assert::IsTrue(reason.empty());
+
+			// Negative control 1: mark an output-zone stage downstream of frame-varying stages as undocumented stateful -> REJECTED.
+			auto undocumentedStateful = [](Id id) {
+				PipelineSlots::Contract c = PipelineSlots::ContractOf(id);
+				if (id == Id::DriveBlackLevel)
+				{
+					c.stateful = true;
+					c.allowAfterFrameVarying = false;
+					c.statefulExceptionReason = nullptr;
+				}
+				return c;
+			};
+			Assert::IsFalse(PipelineSlots::ValidateWithContracts(def, undocumentedStateful, &reason),
+				L"undocumented stateful stage downstream of frame-varying stage must be rejected");
+			Assert::IsTrue(reason.find("drive.black_level") != std::string::npos, L"reason names offending stateful stage");
+			Assert::IsTrue(reason.find("frame-varying") != std::string::npos, L"reason names frame-varying rule");
+
+			// Negative control 2: allowAfterFrameVarying = true with empty reason string -> STILL REJECTED.
+			auto emptyException = [](Id id) {
+				PipelineSlots::Contract c = PipelineSlots::ContractOf(id);
+				if (id == Id::DriveBlackLevel)
+				{
+					c.stateful = true;
+					c.allowAfterFrameVarying = true;
+					c.statefulExceptionReason = "";
+				}
+				return c;
+			};
+			Assert::IsFalse(PipelineSlots::ValidateWithContracts(def, emptyException, &reason),
+				L"allowAfterFrameVarying with empty rationale must be rejected");
+
+			// Positive control 1: non-empty documented rationale -> ACCEPTED.
+			auto documentedException = [](Id id) {
+				PipelineSlots::Contract c = PipelineSlots::ContractOf(id);
+				if (id == Id::DriveBlackLevel)
+				{
+					c.stateful = true;
+					c.allowAfterFrameVarying = true;
+					c.statefulExceptionReason = "documented test exception for post-compensation black floor";
+				}
+				return c;
+			};
+			Assert::IsTrue(PipelineSlots::ValidateWithContracts(def, documentedException, &reason),
+				L"documented stateful exception must be accepted");
+
+			// Positive control 2: an undocumented stateful stage UPSTREAM of all frame-varying stages -> ACCEPTED.
+			Assert::IsTrue(PipelineSlots::ContractOf(Id::RepairTextureRestore).stateful,
+				L"repair.texture_restore is stateful in FrontEnd");
+			Assert::IsFalse(PipelineSlots::ContractOf(Id::RepairTextureRestore).allowAfterFrameVarying,
+				L"repair.texture_restore needs no exception because it runs upstream of frame-varying stages");
+		}
+
 		TEST_METHOD(MovingAModuleChangesDownstreamFingerprints)
 		{
 			// Net fingerprints include the upstream order: a move changes the key of the nets
@@ -724,7 +783,7 @@ namespace PipelineSkeletonTestsNs
 				Assert::IsTrue(keys.count(key) == 1, W(std::string(key) + " is not in the Original pathway").c_str());
 		}
 
-		TEST_METHOD(EntranceGpuDrainOnceAfterTheLastEntranceRun)
+		TEST_METHOD(EntranceDeviceDrainOnceAfterTheLastEntranceRun)
 		{
 			// entrance_gpu_drain (scaling.rebase): one drain before a render, after the last entrance
 			// run; nothing without an entrance run, when off, or with the slot not running; finish and

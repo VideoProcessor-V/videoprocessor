@@ -453,78 +453,252 @@ namespace VideoProcessorTest
 			}
 		}
 
-		// Slice 4 HIGH-03, Slice 6 HIGH-02, Slice 7 HIGH-02: CopyLive must copy EVERY non-restart
-		// field hashed by Fingerprint(..., false) so LiveProfileSettingsCompatible agrees 100% with
-		// Vpv::ApplyPolicy::IsVpvRestartKey (and every one of the 7 restart keys must remain incompatible).
+		// Slice 4 HIGH-03, Slice 6 HIGH-02, Slice 7 HIGH-02, P8A-04 (B9 M-1):
+		// CopyLive must copy EVERY SINGLE ONE of the 170 live-safe fields hashed by Fingerprint(..., false)
+		// (verified individually one-by-one so deleting any single CopyLive line fails closed naming that field)
+		// while rejecting every one of the 7 VpvSchemaValidation::IsVpvRestartKey fields.
 		TEST_METHOD(CopyLiveMatchesFingerprintForAllLiveSafeFieldsAndRejectsSevenRestartKeys)
 		{
 			VpvRenderer::Fields base;
 			(void)VpvRendererSettings::PostLoad(base, false);
+			const std::string baseFp = VpvRendererSettings::Fingerprint(base, false);
+			const std::string baseFpLive = VpvRendererSettings::Fingerprint(base, true);
 
-			VpvRenderer::Fields liveEdited = base;
-			liveEdited.dejudderLandingCheck = !base.dejudderLandingCheck;
-			liveEdited.dejudderPulldown = !base.dejudderPulldown;
-			liveEdited.nativeRgbIngest = !base.nativeRgbIngest;
-			liveEdited.dvTunnelGpuUnpack = !base.dvTunnelGpuUnpack;
-			liveEdited.dvTrims = !base.dvTrims;
-			liveEdited.dvTunnelFixes = !base.dvTunnelFixes;
-			liveEdited.sourceRange = "full";
-			liveEdited.sourceResolution = "auto";
-			liveEdited.dvToneMapping = "vp";
-			liveEdited.dvDisplayMapping = "on";
-			liveEdited.dvPostDecodeDeband = "on";
-			liveEdited.dvCompareCaptureFolder = "C:\\temp\\dv";
-			liveEdited.sourceResolutionAutoMinConfidence = 0.88;
-			liveEdited.sourceResolutionEvidenceShots = 5;
-			liveEdited.sourceResolutionEvidenceSeconds = 4.5;
-			liveEdited.debandVp = "medium";
-			liveEdited.lowBitrateHandling = "on";
-			liveEdited.pipelineSlotsOff = "repair.deband";
-			liveEdited.calibrationLutStage = "vp";
-			liveEdited.calibrationLutStageConfigured = "vp";
-			liveEdited.ditherNeed = "on";
-			liveEdited.hdrInference = "on";
-			liveEdited.ssimBitrateAware = !base.ssimBitrateAware;
-			liveEdited.ssimBitrateFloor = 0.42f;
-			liveEdited.motionAheadFrames = 3;
-			liveEdited.opticalFlow = !base.opticalFlow;
-			liveEdited.opticalFlowGlobal = !base.opticalFlowGlobal;
-			liveEdited.opticalFlowGlobalFallback = !base.opticalFlowGlobalFallback;
-			liveEdited.opticalFlowCostTrust = !base.opticalFlowCostTrust;
-			liveEdited.opticalFlowFbCheck = !base.opticalFlowFbCheck;
-			liveEdited.opticalFlowOnDemand = "on";
-			liveEdited.debandVpGrainGuard = !base.debandVpGrainGuard;
-			liveEdited.debandVpGrainSplit = !base.debandVpGrainSplit;
-			liveEdited.detailPulseStabilise = !base.detailPulseStabilise;
-			liveEdited.detailPulseCap = 1.75;
-			liveEdited.detailPulseFast = !base.detailPulseFast;
-			liveEdited.textureRestore = !base.textureRestore;
-			liveEdited.textureRestoreCap = 2.25;
-			liveEdited.cutSoftReset = !base.cutSoftReset;
-			liveEdited.interpolation = InterpolationPolicy::Mode::Always;
-			liveEdited.intentContent = !base.intentContent;
-			liveEdited.ambientAdapt = !base.ambientAdapt;
-			liveEdited.appearance = !base.appearance;
-			liveEdited.temporalDither = "auto";
-			liveEdited.rebaseKernelMatch = !base.rebaseKernelMatch;
-			liveEdited.pulldownFixes = !base.pulldownFixes;
-			liveEdited.timingContinuityFixes = !base.timingContinuityFixes;
-			liveEdited.cadenceClassFixes = !base.cadenceClassFixes;
-			liveEdited.motionHistoryFixes = !base.motionHistoryFixes;
-			liveEdited.vectorDemand = !base.vectorDemand;
-			liveEdited.queueTimingFixes = !base.queueTimingFixes;
-			liveEdited.generalRateFixes = !base.generalRateFixes;
-			liveEdited.efficiencyFixes = !base.efficiencyFixes;
-			liveEdited.renderAhead = !base.renderAhead;
-			liveEdited.dejudderGate = "strict";
-			liveEdited.renderAheadUtilisation = 0.72;
-			liveEdited.renderAheadQueueCredit = !base.renderAheadQueueCredit;
+			int liveFieldsChecked = 0;
+			VpvRenderer::Fields allLiveEdited = base;
+			auto checkLiveField = [&](const char* name, std::function<void(VpvRenderer::Fields&)> mutate) {
+				++liveFieldsChecked;
+				VpvRenderer::Fields candidate = base;
+				mutate(candidate);
+				mutate(allLiveEdited);
+				const std::wstring wname(name, name + std::strlen(name));
+				const std::string candFp = VpvRendererSettings::Fingerprint(candidate, false);
+				Assert::AreNotEqual(baseFp, candFp,
+					(L"Mutation did not change Fingerprint(..., false) for live field: " + wname).c_str());
+				VpvRenderer::Fields copied = base;
+				VpvRendererSettings::CopyLive(copied, candidate);
+				Assert::AreEqual(candFp, VpvRendererSettings::Fingerprint(copied, false),
+					(L"CopyLive missed live-safe field: " + wname).c_str());
+			};
+			// Planner Q4 / W23-CFG-H1: the 3 live-only snapshot fields stay OUT of Fingerprint(..., false) so they
+			// never trigger a restart, stay IN Fingerprint(..., true), and are copied by CopyLive.
+			auto checkLiveOnlySnapshotField = [&](const char* name, std::function<void(VpvRenderer::Fields&)> mutate) {
+				++liveFieldsChecked;
+				VpvRenderer::Fields candidate = base;
+				mutate(candidate);
+				mutate(allLiveEdited);
+				const std::wstring wname(name, name + std::strlen(name));
+				Assert::AreEqual(baseFp, VpvRendererSettings::Fingerprint(candidate, false),
+					(L"Live-only snapshot field must stay out of restart Fingerprint(..., false): " + wname).c_str());
+				const std::string candFpLive = VpvRendererSettings::Fingerprint(candidate, true);
+				Assert::AreNotEqual(baseFpLive, candFpLive,
+					(L"Mutation did not change Fingerprint(..., true) for live-only snapshot field: " + wname).c_str());
+				VpvRenderer::Fields copied = base;
+				VpvRendererSettings::CopyLive(copied, candidate);
+				Assert::AreEqual(candFpLive, VpvRendererSettings::Fingerprint(copied, true),
+					(L"CopyLive missed live-only snapshot field: " + wname).c_str());
+			};
 
-			VpvRenderer::Fields copied = base;
-			VpvRendererSettings::CopyLive(copied, liveEdited);
-			Assert::AreEqual(VpvRendererSettings::Fingerprint(liveEdited, false),
-				VpvRendererSettings::Fingerprint(copied, false),
-				L"Every live-safe field hashed in Fingerprint(..., false) must be copied by CopyLive");
+			// All 170 live-safe fields in VpvRendererSettings::CopyLive, verified one by one:
+			checkLiveField("saturation", [](VpvRenderer::Fields& f) { f.saturation = 12; });
+			checkLiveField("saturationReplaced", [](VpvRenderer::Fields& f) { f.saturationReplaced = !f.saturationReplaced; });
+			checkLiveField("saturationConfigured", [](VpvRenderer::Fields& f) { f.saturationConfigured = 7; });
+			checkLiveField("dejudderStrength", [](VpvRenderer::Fields& f) { f.dejudderStrength = 0.65; });
+			checkLiveField("dejudderStrengthEven", [](VpvRenderer::Fields& f) { f.dejudderStrengthEven = 0.45; });
+			checkLiveField("dejudderEvenIncludes1001", [](VpvRenderer::Fields& f) { f.dejudderEvenIncludes1001 = !f.dejudderEvenIncludes1001; });
+			checkLiveField("dejudderMatchTolerance", [](VpvRenderer::Fields& f) { f.dejudderMatchTolerance = 6.25; });
+			checkLiveField("dejudderFrameTrust", [](VpvRenderer::Fields& f) { f.dejudderFrameTrust = 0.42; });
+			checkLiveField("occlusionMask", [](VpvRenderer::Fields& f) { f.occlusionMask = !f.occlusionMask; });
+			checkLiveField("repeatRenderReuse", [](VpvRenderer::Fields& f) { f.repeatRenderReuse = !f.repeatRenderReuse; });
+			checkLiveField("dejudderGlobalPrior", [](VpvRenderer::Fields& f) { f.dejudderGlobalPrior = !f.dejudderGlobalPrior; });
+			checkLiveField("dejudderMotionScaleLo", [](VpvRenderer::Fields& f) { f.dejudderMotionScaleLo = 0.55; });
+			checkLiveField("dejudderMotionScaleHi", [](VpvRenderer::Fields& f) { f.dejudderMotionScaleHi = 2.75; });
+			checkLiveField("dejudderVectorSmooth", [](VpvRenderer::Fields& f) { f.dejudderVectorSmooth = !f.dejudderVectorSmooth; });
+			checkLiveField("dejudderTrustScale", [](VpvRenderer::Fields& f) { f.dejudderTrustScale = 0.82; });
+			checkLiveField("dejudderOcclusionFill", [](VpvRenderer::Fields& f) { f.dejudderOcclusionFill = !f.dejudderOcclusionFill; });
+			checkLiveField("dejudderEstCandidates", [](VpvRenderer::Fields& f) { f.dejudderEstCandidates = !f.dejudderEstCandidates; });
+			checkLiveField("dejudderEstLambda", [](VpvRenderer::Fields& f) { f.dejudderEstLambda = 0.95; });
+			checkLiveField("dejudderEstQpel", [](VpvRenderer::Fields& f) { f.dejudderEstQpel = !f.dejudderEstQpel; });
+			checkLiveField("dejudderEstStillZero", [](VpvRenderer::Fields& f) { f.dejudderEstStillZero = !f.dejudderEstStillZero; });
+			checkLiveField("dejudderEstGate", [](VpvRenderer::Fields& f) { f.dejudderEstGate = !f.dejudderEstGate; });
+			checkLiveField("dejudderEstSplit", [](VpvRenderer::Fields& f) { f.dejudderEstSplit = !f.dejudderEstSplit; });
+			checkLiveField("dejudderEstSplitSad", [](VpvRenderer::Fields& f) { f.dejudderEstSplitSad = 3.25; });
+			checkLiveField("dejudderMotionRolloff", [](VpvRenderer::Fields& f) { f.dejudderMotionRolloff = !f.dejudderMotionRolloff; });
+			checkLiveField("dejudderRollLo", [](VpvRenderer::Fields& f) { f.dejudderRollLo = 10.5; });
+			checkLiveField("dejudderRollHi", [](VpvRenderer::Fields& f) { f.dejudderRollHi = 30.5; });
+			checkLiveField("dejudderRollFloor", [](VpvRenderer::Fields& f) { f.dejudderRollFloor = 0.4; });
+			checkLiveField("dejudderObjectStrength", [](VpvRenderer::Fields& f) { f.dejudderObjectStrength = 0.5; });
+			checkLiveField("dejudderTextureTolerance", [](VpvRenderer::Fields& f) { f.dejudderTextureTolerance = 0.45; });
+			checkLiveField("dejudderGlobalTwo", [](VpvRenderer::Fields& f) { f.dejudderGlobalTwo = !f.dejudderGlobalTwo; });
+			checkLiveField("dejudderRegionalHold", [](VpvRenderer::Fields& f) { f.dejudderRegionalHold = !f.dejudderRegionalHold; });
+			checkLiveField("dejudderCutHistogram", [](VpvRenderer::Fields& f) { f.dejudderCutHistogram = 0.48; });
+			checkLiveField("dejudderSearchRange", [](VpvRenderer::Fields& f) { f.dejudderSearchRange = 12; });
+			checkLiveField("dejudderConsistencyPx", [](VpvRenderer::Fields& f) { f.dejudderConsistencyPx = 3.5; });
+			checkLiveField("dejudderFadeMatch", [](VpvRenderer::Fields& f) { f.dejudderFadeMatch = !f.dejudderFadeMatch; });
+			checkLiveField("dejudderFadeFloor", [](VpvRenderer::Fields& f) { f.dejudderFadeFloor = 0.45; });
+			checkLiveField("dejudderVerify", [](VpvRenderer::Fields& f) { f.dejudderVerify = !f.dejudderVerify; });
+			checkLiveField("dejudderVerifyShare", [](VpvRenderer::Fields& f) { f.dejudderVerifyShare = 0.35; });
+			checkLiveField("dejudderPixelTrust", [](VpvRenderer::Fields& f) { f.dejudderPixelTrust = !f.dejudderPixelTrust; });
+			checkLiveField("dejudderPixelTrustLo", [](VpvRenderer::Fields& f) { f.dejudderPixelTrustLo = 2.2; });
+			checkLiveField("dejudderPixelTrustHi", [](VpvRenderer::Fields& f) { f.dejudderPixelTrustHi = 6.4; });
+			checkLiveField("dejudderLowRes", [](VpvRenderer::Fields& f) { f.dejudderLowRes = "search"; });
+			checkLiveField("dejudderEstimateAhead", [](VpvRenderer::Fields& f) { f.dejudderEstimateAhead = !f.dejudderEstimateAhead; });
+			checkLiveField("capturePath", [](VpvRenderer::Fields& f) { f.capturePath = "standard"; });
+			checkLiveField("captureUpload", [](VpvRenderer::Fields& f) { f.captureUpload = "render"; });
+			checkLiveField("dejudderHoldFeatherPx", [](VpvRenderer::Fields& f) { f.dejudderHoldFeatherPx = 6.0; });
+			checkLiveField("dejudderHoldHysteresis", [](VpvRenderer::Fields& f) { f.dejudderHoldHysteresis = 4; });
+			checkLiveField("dejudderBlockTaper", [](VpvRenderer::Fields& f) { f.dejudderBlockTaper = !f.dejudderBlockTaper; });
+			checkLiveField("dejudderTaperSad", [](VpvRenderer::Fields& f) { f.dejudderTaperSad = 5.5; });
+			checkLiveField("ditherGrainToleranceScale", [](VpvRenderer::Fields& f) { f.ditherGrainToleranceScale = 2.25; });
+			checkLiveField("ditherVectorsOwn", [](VpvRenderer::Fields& f) { f.ditherVectorsOwn = !f.ditherVectorsOwn; });
+			checkLiveField("fboFloat32", [](VpvRenderer::Fields& f) { f.fboFloat32 = 1; });
+			checkLiveField("preserveExtendedRange", [](VpvRenderer::Fields& f) { f.preserveExtendedRange = !f.preserveExtendedRange; });
+			checkLiveField("extendedRangeMoreCases", [](VpvRenderer::Fields& f) { f.extendedRangeMoreCases = !f.extendedRangeMoreCases; });
+			checkLiveField("sdrTone", [](VpvRenderer::Fields& f) { f.sdrTone.knee = true; f.sdrTone.headroom = 0.2; });
+			checkLiveField("dejudderWarpRendered", [](VpvRenderer::Fields& f) { f.dejudderWarpRendered = !f.dejudderWarpRendered; });
+			checkLiveField("downscaleLight", [](VpvRenderer::Fields& f) { f.downscaleLight = "gamma"; });
+			checkLiveField("adaptiveDownscale", [](VpvRenderer::Fields& f) { f.adaptiveDownscale = !f.adaptiveDownscale; });
+			checkLiveField("adaptiveUpscale", [](VpvRenderer::Fields& f) { f.adaptiveUpscale = !f.adaptiveUpscale; });
+			checkLiveField("adaptiveUpscaleWBase", [](VpvRenderer::Fields& f) { f.adaptiveUpscaleWBase = 0.65; });
+			checkLiveField("adaptiveUpscaleSuperresScale", [](VpvRenderer::Fields& f) { f.adaptiveUpscaleSuperresScale = !f.adaptiveUpscaleSuperresScale; });
+			checkLiveField("upscaleLight", [](VpvRenderer::Fields& f) { f.upscaleLight = "gamma"; });
+			checkLiveField("upscaleRoute", [](VpvRenderer::Fields& f) { f.upscaleRoute = "always_4k"; });
+			checkLiveField("upscaleSharp", [](VpvRenderer::Fields& f) { f.upscaleSharp = "ewa_lanczossharp"; });
+			checkLiveField("upscaleSafe", [](VpvRenderer::Fields& f) { f.upscaleSafe = "catmull_rom"; });
+			checkLiveField("upscaleSharpAntiring", [](VpvRenderer::Fields& f) { f.upscaleSharpAntiring = 0.75; });
+			checkLiveField("adaptive", [](VpvRenderer::Fields& f) { f.adaptive.wBase = 0.72f; f.adaptive.chromaSsim = true; });
+			checkLiveField("debandGrain", [](VpvRenderer::Fields& f) { f.debandGrain = !f.debandGrain; });
+			checkLiveField("debandVpExclusive", [](VpvRenderer::Fields& f) { f.debandVpExclusive = !f.debandVpExclusive; });
+			checkLiveField("dejudderLandingCheck", [](VpvRenderer::Fields& f) { f.dejudderLandingCheck = !f.dejudderLandingCheck; });
+			checkLiveField("dejudderPulldown", [](VpvRenderer::Fields& f) { f.dejudderPulldown = !f.dejudderPulldown; });
+			checkLiveField("nativeRgbIngest", [](VpvRenderer::Fields& f) { f.nativeRgbIngest = !f.nativeRgbIngest; });
+			checkLiveField("dvTunnelGpuUnpack", [](VpvRenderer::Fields& f) { f.dvTunnelGpuUnpack = !f.dvTunnelGpuUnpack; });
+			checkLiveField("dvTrims", [](VpvRenderer::Fields& f) { f.dvTrims = !f.dvTrims; });
+			checkLiveField("dvTunnelFixes", [](VpvRenderer::Fields& f) { f.dvTunnelFixes = !f.dvTunnelFixes; });
+			checkLiveField("sourceRange", [](VpvRenderer::Fields& f) { f.sourceRange = "full"; });
+			checkLiveField("sourceResolution", [](VpvRenderer::Fields& f) { f.sourceResolution = "native"; });
+			checkLiveField("dvToneMapping", [](VpvRenderer::Fields& f) { f.dvToneMapping = "dolby_style"; });
+			checkLiveField("dvDisplayMapping", [](VpvRenderer::Fields& f) { f.dvDisplayMapping = "original"; });
+			checkLiveField("dvPostDecodeDeband", [](VpvRenderer::Fields& f) { f.dvPostDecodeDeband = "auto"; });
+			checkLiveField("dvCompareCaptureFolder", [](VpvRenderer::Fields& f) { f.dvCompareCaptureFolder = "C:\\temp\\dv"; });
+			checkLiveField("sourceResolutionAutoMinConfidence", [](VpvRenderer::Fields& f) { f.sourceResolutionAutoMinConfidence = 0.88; });
+			checkLiveField("sourceResolutionEvidenceShots", [](VpvRenderer::Fields& f) { f.sourceResolutionEvidenceShots = 5; });
+			checkLiveField("sourceResolutionEvidenceSeconds", [](VpvRenderer::Fields& f) { f.sourceResolutionEvidenceSeconds = 4.5; });
+			checkLiveField("debandVp", [](VpvRenderer::Fields& f) { f.debandVp = "on"; });
+			checkLiveField("lowBitrateHandling", [](VpvRenderer::Fields& f) { f.lowBitrateHandling = "on"; });
+			checkLiveField("pipelineSlotsOff", [](VpvRenderer::Fields& f) { f.pipelineSlotsOff = "repair.deband"; });
+			checkLiveField("calibrationLutStage", [](VpvRenderer::Fields& f) { f.calibrationLutStage = (f.calibrationLutStage == "vp" ? "libplacebo" : "vp"); });
+			checkLiveField("calibrationLutStageConfigured", [](VpvRenderer::Fields& f) { f.calibrationLutStageConfigured = (f.calibrationLutStageConfigured == "vp" ? "libplacebo" : "vp"); });
+			checkLiveField("ditherNeed", [](VpvRenderer::Fields& f) { f.ditherNeed = (f.ditherNeed == "auto" ? "on" : "auto"); });
+			checkLiveField("pipelineSettingsProblems", [](VpvRenderer::Fields& f) { f.pipelineSettingsProblems += "bad_key;"; });
+			checkLiveField("hdrInference", [](VpvRenderer::Fields& f) { f.hdrInference = (f.hdrInference == "original" ? "vp" : "original"); });
+			checkLiveField("ssimBitrateAware", [](VpvRenderer::Fields& f) { f.ssimBitrateAware = !f.ssimBitrateAware; });
+			checkLiveField("ssimBitrateFloor", [](VpvRenderer::Fields& f) { f.ssimBitrateFloor += 0.13; });
+			checkLiveField("motionAheadFrames", [](VpvRenderer::Fields& f) { f.motionAheadFrames += 1; });
+			checkLiveField("opticalFlow", [](VpvRenderer::Fields& f) { f.opticalFlow = !f.opticalFlow; });
+			checkLiveField("opticalFlowGlobal", [](VpvRenderer::Fields& f) { f.opticalFlowGlobal = !f.opticalFlowGlobal; });
+			checkLiveField("opticalFlowGlobalFallback", [](VpvRenderer::Fields& f) { f.opticalFlowGlobalFallback = !f.opticalFlowGlobalFallback; });
+			checkLiveField("opticalFlowCostTrust", [](VpvRenderer::Fields& f) { f.opticalFlowCostTrust = !f.opticalFlowCostTrust; });
+			checkLiveField("opticalFlowFbCheck", [](VpvRenderer::Fields& f) { f.opticalFlowFbCheck = !f.opticalFlowFbCheck; });
+			checkLiveField("opticalFlowOnDemand", [](VpvRenderer::Fields& f) { f.opticalFlowOnDemand = (f.opticalFlowOnDemand == "on" ? "off" : "on"); });
+			checkLiveField("interpolationGrain", [](VpvRenderer::Fields& f) {
+				f.interpolationGrain = (f.interpolationGrain == InterpolationPolicy::Grain::Blend
+					? InterpolationPolicy::Grain::Preserve : InterpolationPolicy::Grain::Blend);
+			});
+			checkLiveField("dejudderSourceWarpCatmull", [](VpvRenderer::Fields& f) { f.dejudderSourceWarpCatmull = !f.dejudderSourceWarpCatmull; });
+			checkLiveField("nlsSamplingCatmull", [](VpvRenderer::Fields& f) { f.nlsSamplingCatmull = !f.nlsSamplingCatmull; });
+			checkLiveField("sourceCodingFixes", [](VpvRenderer::Fields& f) { f.sourceCodingFixes = !f.sourceCodingFixes; });
+			checkLiveField("debandVpGrainGuard", [](VpvRenderer::Fields& f) { f.debandVpGrainGuard = !f.debandVpGrainGuard; });
+			checkLiveField("debandVpGrainSplit", [](VpvRenderer::Fields& f) { f.debandVpGrainSplit = !f.debandVpGrainSplit; });
+			checkLiveField("detailPulseStabilise", [](VpvRenderer::Fields& f) { f.detailPulseStabilise = !f.detailPulseStabilise; });
+			checkLiveField("detailPulseCap", [](VpvRenderer::Fields& f) { f.detailPulseCap += 0.25; });
+			checkLiveField("detailPulseFast", [](VpvRenderer::Fields& f) { f.detailPulseFast = !f.detailPulseFast; });
+			checkLiveField("textureRestore", [](VpvRenderer::Fields& f) { f.textureRestore = !f.textureRestore; });
+			checkLiveField("textureRestoreCap", [](VpvRenderer::Fields& f) { f.textureRestoreCap += 0.25; });
+			checkLiveField("cutSoftReset", [](VpvRenderer::Fields& f) { f.cutSoftReset = !f.cutSoftReset; });
+			checkLiveField("interpolation", [](VpvRenderer::Fields& f) {
+				f.interpolation = (f.interpolation == InterpolationPolicy::Mode::Always
+					? InterpolationPolicy::Mode::Off : InterpolationPolicy::Mode::Always);
+			});
+			checkLiveField("interpolationFallback", [](VpvRenderer::Fields& f) {
+				f.interpolationFallback = (f.interpolationFallback == InterpolationPolicy::Fallback::Blend
+					? InterpolationPolicy::Fallback::Hold : InterpolationPolicy::Fallback::Blend);
+			});
+			checkLiveField("interpolationFillGaps", [](VpvRenderer::Fields& f) { f.interpolationFillGaps = !f.interpolationFillGaps; });
+			checkLiveField("sourceClass", [](VpvRenderer::Fields& f) {
+				f.sourceClass = (f.sourceClass == InterpolationPolicy::SourceClass::Measured
+					? InterpolationPolicy::SourceClass::Legacy : InterpolationPolicy::SourceClass::Measured);
+			});
+			checkLiveField("intentContent", [](VpvRenderer::Fields& f) { f.intentContent = !f.intentContent; });
+			checkLiveField("intentContentHoldSeconds", [](VpvRenderer::Fields& f) { f.intentContentHoldSeconds += 1.5; });
+			checkLiveField("intentMotion", [](VpvRenderer::Fields& f) { f.intentMotion = !f.intentMotion; });
+			checkLiveField("intentMotionPolicy", [](VpvRenderer::Fields& f) {
+				f.intentMotionPolicy = (f.intentMotionPolicy == MotionIntentPolicy::EaseFast
+					? MotionIntentPolicy::Display : MotionIntentPolicy::EaseFast);
+			});
+			checkLiveField("intentMotionMin", [](VpvRenderer::Fields& f) { f.intentMotionMin += 0.12; });
+			checkLiveField("intentMotionMinShotSeconds", [](VpvRenderer::Fields& f) { f.intentMotionMinShotSeconds += 1.5; });
+			checkLiveField("intentEaseSeconds", [](VpvRenderer::Fields& f) { f.intentEaseSeconds += 0.75; });
+			checkLiveField("ambientAdapt", [](VpvRenderer::Fields& f) { f.ambientAdapt = !f.ambientAdapt; });
+			checkLiveField("ambientAdaptStrength", [](VpvRenderer::Fields& f) { f.ambientAdaptStrength += 0.15; });
+			checkLiveField("ambientScreenReflect", [](VpvRenderer::Fields& f) { f.ambientScreenReflect += 0.015; });
+			checkLiveField("ambientMaxBlackNits", [](VpvRenderer::Fields& f) { f.ambientMaxBlackNits += 0.5; });
+			checkLiveField("ambientLuxDark", [](VpvRenderer::Fields& f) { f.ambientLuxDark += 2.0; });
+			checkLiveField("ambientLuxLit", [](VpvRenderer::Fields& f) { f.ambientLuxLit += 5.0; });
+			checkLiveField("ambientTauUpSeconds", [](VpvRenderer::Fields& f) { f.ambientTauUpSeconds += 3.0; });
+			checkLiveField("ambientTauDownSeconds", [](VpvRenderer::Fields& f) { f.ambientTauDownSeconds += 10.0; });
+			checkLiveField("appearance", [](VpvRenderer::Fields& f) { f.appearance = !f.appearance; });
+			checkLiveField("appearanceStrength", [](VpvRenderer::Fields& f) { f.appearanceStrength += 0.15; });
+			checkLiveField("appearanceRoom", [](VpvRenderer::Fields& f) { f.appearanceRoom = (f.appearanceRoom == "living_lit" ? "dark" : "living_lit"); });
+			checkLiveField("appearanceScreenWhiteNits", [](VpvRenderer::Fields& f) { f.appearanceScreenWhiteNits += 25.0; });
+			checkLiveField("appearanceScreenWhiteMeasured", [](VpvRenderer::Fields& f) { f.appearanceScreenWhiteMeasured = !f.appearanceScreenWhiteMeasured; });
+			checkLiveField("appearanceHonourL11", [](VpvRenderer::Fields& f) { f.appearanceHonourL11 = !f.appearanceHonourL11; });
+			checkLiveField("intentBlack", [](VpvRenderer::Fields& f) {
+				f.intentBlack = (f.intentBlack == BlackIntentMode::Report
+					? BlackIntentMode::Off : BlackIntentMode::Report);
+			});
+			checkLiveField("intentDisplay", [](VpvRenderer::Fields& f) { f.intentDisplay = !f.intentDisplay; });
+			checkLiveField("temporalDither", [](VpvRenderer::Fields& f) { f.temporalDither = (f.temporalDither == "vp" ? "libplacebo" : "vp"); });
+			checkLiveField("rebaseKernelMatch", [](VpvRenderer::Fields& f) { f.rebaseKernelMatch = !f.rebaseKernelMatch; });
+			checkLiveField("sourceResolutionTextGuard", [](VpvRenderer::Fields& f) { f.sourceResolutionTextGuard = !f.sourceResolutionTextGuard; });
+			checkLiveField("sourceResolutionMixedGuard", [](VpvRenderer::Fields& f) { f.sourceResolutionMixedGuard = !f.sourceResolutionMixedGuard; });
+			checkLiveField("sourceResolutionLatchFixes", [](VpvRenderer::Fields& f) { f.sourceResolutionLatchFixes = !f.sourceResolutionLatchFixes; });
+			checkLiveField("sourceResolutionCutFixes", [](VpvRenderer::Fields& f) { f.sourceResolutionCutFixes = !f.sourceResolutionCutFixes; });
+			checkLiveField("sourceGeometryDetect", [](VpvRenderer::Fields& f) { f.sourceGeometryDetect = (f.sourceGeometryDetect == "conventional" ? "off" : "conventional"); });
+			checkLiveField("sourceResolutionFrameBound", [](VpvRenderer::Fields& f) { f.sourceResolutionFrameBound = !f.sourceResolutionFrameBound; });
+			checkLiveField("activePictureStartupHold", [](VpvRenderer::Fields& f) { f.activePictureStartupHold = !f.activePictureStartupHold; });
+			checkLiveField("sourceResolutionEngageMaxWait", [](VpvRenderer::Fields& f) { f.sourceResolutionEngageMaxWait += 2.0; });
+			checkLiveField("sourceResolutionCrossfade", [](VpvRenderer::Fields& f) { f.sourceResolutionCrossfade += 0.5; });
+			checkLiveField("sourceResolutionReleaseFade", [](VpvRenderer::Fields& f) { f.sourceResolutionReleaseFade += 0.05; });
+			checkLiveField("pulldownFixes", [](VpvRenderer::Fields& f) { f.pulldownFixes = !f.pulldownFixes; });
+			checkLiveField("timingContinuityFixes", [](VpvRenderer::Fields& f) { f.timingContinuityFixes = !f.timingContinuityFixes; });
+			checkLiveField("cadenceClassFixes", [](VpvRenderer::Fields& f) { f.cadenceClassFixes = !f.cadenceClassFixes; });
+			checkLiveField("motionHistoryFixes", [](VpvRenderer::Fields& f) { f.motionHistoryFixes = !f.motionHistoryFixes; });
+			checkLiveField("vectorDemand", [](VpvRenderer::Fields& f) { f.vectorDemand = !f.vectorDemand; });
+			checkLiveField("engineOffForced", [](VpvRenderer::Fields& f) { f.engineOffForced += "forced;"; });
+			checkLiveField("presentEveryVsyncWithheld", [](VpvRenderer::Fields& f) { f.presentEveryVsyncWithheld = !f.presentEveryVsyncWithheld; });
+			checkLiveField("ambientAdaptReplaced", [](VpvRenderer::Fields& f) { f.ambientAdaptReplaced = !f.ambientAdaptReplaced; });
+			checkLiveField("queueTimingFixes", [](VpvRenderer::Fields& f) { f.queueTimingFixes = !f.queueTimingFixes; });
+			checkLiveField("generalRateFixes", [](VpvRenderer::Fields& f) { f.generalRateFixes = !f.generalRateFixes; });
+			checkLiveField("efficiencyFixes", [](VpvRenderer::Fields& f) { f.efficiencyFixes = !f.efficiencyFixes; });
+			checkLiveField("renderAhead", [](VpvRenderer::Fields& f) { f.renderAhead = !f.renderAhead; });
+			checkLiveField("dejudderGate", [](VpvRenderer::Fields& f) { f.dejudderGate = (f.dejudderGate == "period" ? "off" : "period"); });
+			checkLiveField("renderAheadUtilisation", [](VpvRenderer::Fields& f) { f.renderAheadUtilisation += 0.07; });
+			checkLiveField("renderAheadQueueCredit", [](VpvRenderer::Fields& f) { f.renderAheadQueueCredit = !f.renderAheadQueueCredit; });
+			checkLiveOnlySnapshotField("profileValues", [](VpvRenderer::Fields& f) { f.profileValues += "k=v;"; });
+			checkLiveOnlySnapshotField("vpvCameraSnapshot", [](VpvRenderer::Fields& f) { f.vpvCameraSnapshot += "camera_model=on;"; });
+			checkLiveOnlySnapshotField("vpvSkeletonSnapshot", [](VpvRenderer::Fields& f) { f.vpvSkeletonSnapshot += "analysis_lane=on;"; });
+
+			Assert::AreEqual(170, liveFieldsChecked, L"Every single one of the 170 CopyLive fields must be checked individually");
+
+			VpvRenderer::Fields copiedAll = base;
+			VpvRendererSettings::CopyLive(copiedAll, allLiveEdited);
+			Assert::AreEqual(VpvRendererSettings::Fingerprint(allLiveEdited, false),
+				VpvRendererSettings::Fingerprint(copiedAll, false),
+				L"Combined CopyLive of all 170 mutated fields must match Fingerprint(..., false)");
+			Assert::AreEqual(VpvRendererSettings::Fingerprint(allLiveEdited, true),
+				VpvRendererSettings::Fingerprint(copiedAll, true),
+				L"Combined CopyLive of all 170 mutated fields must match Fingerprint(..., true)");
 
 			// Negative control: each of the 7 IsVpvRestartKey fields MUST NOT be copied by CopyLive.
 			auto checkRestartKeyNotCopied = [&](const char* name, std::function<void(VpvRenderer::Fields&)> mutate) {

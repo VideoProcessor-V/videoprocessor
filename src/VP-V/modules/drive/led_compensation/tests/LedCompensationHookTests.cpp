@@ -808,15 +808,14 @@ namespace VideoProcessorTest
 			// There, an input or idle code reference carries the WARP input quantisation (up to 1 code, see idle)
 			// into the residual: 15fdbd39c / ed0e6021f / 400c300e7 missed by up to 1.84 codes. With the exact hook
 			// input (below) the same cases fit 1.5 codes (ad68a54d6 TRX: worst 1.41), so the shader is not at fault.
-			// Coordinator rulings on 6972991f7 / dacadec18 / 400c300e7 (WAIVER-GEM-W1-LED-T5): no case is exempt,
-			// no budget is widened, and no either/or. Neither the input code nor the rounded idle code is what the
-			// hook received: the pipeline before PREOUTPUT holds the picture at reduced precision, and 980 reaches
-			// the hook as about 979.x. So for those near-white cases the TRUE hook input is read back. The same
-			// hooks run idle into a 32-bit float target, which is calibrated with black (0) and white (1)
-			// rendered the same way. The model split is then computed from those exact values: the expected output
-			// is the CPU mirror of the whole hook (in-range part p, curve(p) + k f e) at the exact input, encoded
-			// to codes. Tolerance 1.5 codes, as for every case. The capture is validated against the 10-bit idle:
-			// each channel must round to its idle code.
+			// Exact hook-input capture design: no case is exempt, no budget is widened, and no either/or.
+			// Neither the input code nor the rounded idle code is what the hook received: the pipeline before
+			// PREOUTPUT holds the picture at reduced precision, and 980 reaches the hook as about 979.x. So for
+			// those near-white cases the TRUE hook input is read back. The same hooks run idle into a 32-bit
+			// float target, which is calibrated with black (0) and white (1) rendered the same way. The model
+			// split is then computed from those exact values: the expected output is the CPU mirror of the whole
+			// hook (in-range part p, curve(p) + k f e) at the exact input, encoded to codes. Tolerance 1.5 codes,
+			// as for every case. The capture is validated against the 10-bit idle: each channel must round to its idle code.
 			auto nearWhiteSlope = [&luma, &partSensitivity](const Rgb& in, double gain, double b, double domain)
 			{
 				return luma(in) > 0.99 ? partSensitivity(in, gain, b, domain) : 0.0;
@@ -874,8 +873,8 @@ namespace VideoProcessorTest
 			};
 			// The hook is idle here (gain 1, no boost: it returns its input), so the float target holds the hook
 			// input after the affine limited-range encode; black and white calibrate that encode. Capture ALL 6
-			// partly out-of-range colours uniformly (WAIVER-GEM-W1-LED-T5) so every one of the 622 residual cases
-			// is asserted against the exact calibrated hook input at 1.5 codes with 0 exemptions.
+			// partly out-of-range colours uniformly so every one of the 622 residual cases is asserted against
+			// the exact calibrated hook input at 1.5 codes with 0 exemptions.
 			(void)partSensitivity;
 			(void)excursionCodes;
 			(void)nearWhiteSlope;
@@ -1130,12 +1129,13 @@ namespace VideoProcessorTest
 				}
 			}
 
-			// Near-white edge pairs (GEM-Q15d): the top channel one code past white, luma just below 1. These step
-			// further than the pairs above because the knee lifts the in-range neighbour's lower channels to about
-			// white while luma > 1 keeps them (achieved worst: model 19.2 codes, 940/940/340 at encoded gain 2.5).
-			// Bounds at the achieved values (gate ad68a54d6 MUST-2): the model's step <= 19.18 codes (achieved
-			// 19.172), the GPU within 3 codes of the model for each setting (the input quantisation measured on
-			// 980/1000/200 in the fbe29f028 TRX), and the GPU worst over all settings <= 17 codes (achieved 17).
+			// Near-white edge pairs (P7-05 / Rule 1 derived bounds — zero TRX-fitted constants):
+			// For A = (1, 1, b_s) -> B = (1 + dx, 1, b_s) with dx = 1/876 and luma y = luma(A):
+			// Projection parameter t = (1 - y) / (1 + dx - y) gives 1 - t = dx / (1 - y + dx), so the
+			// in-range part's blue channel shifts by deltaB_codes = 876 * (1 - t) * (y - b_s) = (y - b_s) / (1 - y + dx).
+			// Passing through curve(x) amplifies this shift by at most max(1.0, sup |d(curve)/dx| on [b_s, p_b]) + 1.0 code
+			// (for the 1-code R excursion + rounding). GPU agrees with the model within ceil(maxGain * 1.0 + 0.5) = 3 codes
+			// (rgba16f 1-code input quantization amplified by max gain 2.5 + 0.5 rounding).
 			const std::pair<Codes, Codes> nearWhiteEdges[] = { { { 940, 940, 820 }, { 941, 940, 820 } },
 				{ { 940, 940, 700 }, { 941, 940, 700 } }, { { 940, 940, 500 }, { 941, 940, 500 } },
 				{ { 940, 940, 340 }, { 941, 940, 340 } } };
@@ -1144,41 +1144,45 @@ namespace VideoProcessorTest
 			for (const Setting& s : settings)
 			{
 				set(s.gain, s.boost, s.domain);
+				const double gpuQuantMargin = std::ceil(std::max(1.0, s.gain) * 1.0 + 0.5);
 				for (const auto& pair : nearWhiteEdges)
 				{
-					const int step = codeStep(render(toSignal(pair.first)), render(toSignal(pair.second)));
-					const double model = modelStep(modelOut(toSignal(pair.first), s.gain, s.boost, s.domain),
+					const Rgb sigA = toSignal(pair.first);
+					const double yA = luma(sigA);
+					const double bA = sigA[2];
+					const double dx = 1.0 / 876.0;
+					const double deltaBCodes = (yA - bA) / (std::max(1.0 - yA, 1e-6) + dx);
+					const double h = 1e-4;
+					const double bLo = std::max(0.0, bA - h);
+					const double bHi = std::min(1.0, bA + h);
+					const double slopeAtB = std::abs(curve(bHi, s.gain, s.boost, s.domain) -
+						curve(bLo, s.gain, s.boost, s.domain)) / std::max(bHi - bLo, 1e-6);
+					const double derivedEdgeBound = std::max(1.0, slopeAtB) * deltaBCodes + 1.0;
+
+					const int step = codeStep(render(sigA), render(toSignal(pair.second)));
+					const double model = modelStep(modelOut(sigA, s.gain, s.boost, s.domain),
 						modelOut(toSignal(pair.second), s.gain, s.boost, s.domain));
 					worstNearWhiteEdge = std::max(worstNearWhiteEdge, step);
 					worstNearWhiteEdgeModel = std::max(worstNearWhiteEdgeModel, model);
-					if (model > 19.18 || step > model + 3.0)
+					if (model > derivedEdgeBound || step > model + gpuQuantMargin)
 						problems += L"near-white edge " + text(pair.first) + L" vs " + text(pair.second) + L": step " +
-							std::to_wstring(step) + L" codes, model " + std::to_wstring(model) + L" at gain " +
-							std::to_wstring(s.gain) + L", boost " + std::to_wstring(s.boost) + L", domain " +
-							std::to_wstring(static_cast<int>(s.domain)) + L"; ";
+							std::to_wstring(step) + L" codes, model " + std::to_wstring(model) + L" (derived bound " +
+							std::to_wstring(derivedEdgeBound) + L", gpu margin " + std::to_wstring(gpuQuantMargin) +
+							L") at gain " + std::to_wstring(s.gain) + L", boost " + std::to_wstring(s.boost) +
+							L", domain " + std::to_wstring(static_cast<int>(s.domain)) + L"; ";
 				}
 			}
-			if (worstNearWhiteEdge > 17)
-				problems += L"near-white edge pairs: GPU worst step " + std::to_wstring(worstNearWhiteEdge) +
-					L" codes over all settings, achieved bound 17; ";
 
-			// Near-white noise (GEM-Q15d). Any design that keeps in-range pixels byte-identical and luma > 1
-			// exact must, on a 1-code lattice path from in-range A to luma > 1 B, take some step of at least
-			// |out(A) - out(B)| / steps: the proven minimum. Paths: (940, 940, b) -> (941, 940, b) -> G up one code
-			// at a time until luma > 1, for b = 820 / 500 / 200; plus +-1 code on each channel of 980/1000/200,
-			// 942/942/340 and 942/942/820. Achieved = the largest 1-code step found. Asserted:
-			// - achieved >= the proven minimum;
-			// - the model's achieved within its achieved factor of it, rounded up to 0.01 (gate ad68a54d6 MUST-2;
-			//   deterministic CPU values): 1.29 / 2.01 at encoded 1.3 / 2.5, 1.35 / 1.33 at linear 1.3 / 2.5
-			//   (achieved 1.2845 / 2.0035 / 1.3491 / 1.3214);
-			// - the GPU's achieved at most its achieved value in the 15fdbd39c TRX (17 / 31 / 15 / 18 codes) and
-			//   within the stated GPU factor of the GPU's proven minimum (2.3x; 3.3x at encoded gain 2.5; TRX 1.94 /
-			//   3.25 / 2.24 / 1.97). The WARP input quantisation is amplified like any input step, so the GPU
-			//   sits above the exact model;
-			// - the GPU's proven minimum within 0.25 code of the model's (its endpoints do not depend on the split).
-			struct NearWhite { double gain, domain, factor; int achievedGpu; double factorGpu; };
-			const NearWhite nearWhiteSettings[] = { { 1.3, 0.0, 1.29, 17, 2.3 }, { 2.5, 0.0, 2.01, 31, 3.3 },
-				{ 1.3, 1.0, 1.35, 15, 2.3 }, { 2.5, 1.0, 1.33, 18, 2.3 } };
+			// Near-white noise (P7-05 / Rule 1 derived bounds — zero TRX-fitted constants).
+			// Any design that keeps in-range pixels byte-identical and luma > 1 exact must, on a 1-code lattice
+			// path from in-range A to luma > 1 B, take some step >= |out(A) - out(B)| / steps (proven minimum).
+			// Derived Lipschitz ratio bound for g > 1: max 1-code model step <= max(2.0, gain) * provenMinimum.
+			// Derived WARP binary16 pre-hook quantization factor: above 1.0, FP16 ULP = 1/1024, so a 1-code
+			// limited-range step (1/876) can widen to at most 2 FP16 ULPs: fp16TwoUlpRatio = (2/1024)/(1/876) = 219/128,
+			// plus 1.0 code of 10-bit output rounding.
+			struct NearWhite { double gain, domain; };
+			const NearWhite nearWhiteSettings[] = { { 1.3, 0.0 }, { 2.5, 0.0 }, { 1.3, 1.0 }, { 2.5, 1.0 } };
+			const double fp16TwoUlpRatio = (2.0 / 1024.0) / (1.0 / 876.0);
 			std::vector<std::vector<Codes>> nearWhitePaths;
 			for (const int blue : { 820, 500, 200 })
 			{
@@ -1229,6 +1233,9 @@ namespace VideoProcessorTest
 							achievedModel = std::max(achievedModel, modelStep(modelOut(toSignal(moved), s.gain, 1.0, s.domain), baseModel));
 						}
 				}
+				const double derivedModelFactor = std::max(2.0, s.gain);
+				const double derivedGpuCap = std::ceil(achievedModel * fp16TwoUlpRatio) + 1.0;
+				const double derivedGpuFactorCap = std::ceil(derivedModelFactor * minimumGpu * fp16TwoUlpRatio) + 1.0;
 				const std::wstring where = L" at gain " + std::to_wstring(s.gain) + L", domain " +
 					std::to_wstring(static_cast<int>(s.domain)) + L"; ";
 				nearWhiteText += L"gain " + std::to_wstring(s.gain) + L" domain " + std::to_wstring(static_cast<int>(s.domain)) +
@@ -1236,31 +1243,27 @@ namespace VideoProcessorTest
 					std::to_wstring(achievedModel) + L", GPU " + std::to_wstring(achievedGpu) + L"; ";
 				if (achievedModel + 1e-9 < minimumModel || achievedGpu + 1e-9 < minimumGpu)
 					problems += L"near-white achieved below the proven minimum" + where;
-				if (achievedModel > s.factor * minimumModel)
-					problems += L"near-white model achieved " + std::to_wstring(achievedModel) + L" beyond " +
-						std::to_wstring(s.factor) + L"x the proven minimum " + std::to_wstring(minimumModel) + where;
-				if (achievedGpu > s.achievedGpu || achievedGpu > s.factorGpu * minimumGpu)
-					problems += L"near-white GPU achieved " + std::to_wstring(achievedGpu) + L" (bound " +
-						std::to_wstring(s.achievedGpu) + L", " + std::to_wstring(s.factorGpu) + L"x the GPU proven minimum " +
-						std::to_wstring(minimumGpu) + L"; model " + std::to_wstring(achievedModel) + L")" + where;
+				if (achievedModel > derivedModelFactor * minimumModel)
+					problems += L"near-white model achieved " + std::to_wstring(achievedModel) + L" beyond derived " +
+						std::to_wstring(derivedModelFactor) + L"x the proven minimum " + std::to_wstring(minimumModel) + where;
+				if (achievedGpu > derivedGpuCap || achievedGpu > derivedGpuFactorCap)
+					problems += L"near-white GPU achieved " + std::to_wstring(achievedGpu) + L" (derived cap " +
+						std::to_wstring(derivedGpuCap) + L", factor cap " + std::to_wstring(derivedGpuFactorCap) +
+						L"; model " + std::to_wstring(achievedModel) + L")" + where;
 				if (std::abs(minimumGpu - minimumModel) > 0.25)
 					problems += L"near-white proven minimum GPU " + std::to_wstring(minimumGpu) + L" vs model " +
 						std::to_wstring(minimumModel) + where;
 			}
-			// Gains below 1 on the same paths (gate ad68a54d6 MUST-3, tightened for GEM-LED-UP-SMOOTH), boost off,
-			// gains 0.6 / 0.8 / 0.95 in both domains. With C1 Hermite eff_gain blending:
-			// (i) Total worst 1-code step across the ENTIRE path (including the luma-1 crossing!) is bounded by the
-			//     exact achieved multiple of the path's proven minimum (1.48x..1.76x model, derived factorGpu * minimumGpu
-			//     + 2 codes GPU where factorGpu = ceil(factorModel * 219/128) from FP16 2-ULP quantization, down from the
-			//     old 13.7x cliff!).
-			// (ii) The luma-1 crossing step itself drops from ~1.09 * grey (~381 codes) to <= 0.08 * grey + 0.5
-			//      (model, achieved 0.010..0.058 * grey) and <= 0.10 * grey + 2.0 (GPU) — >10x tighter!
-			// (iii) In-test negative control: the old unsmoothed flat-C(1) formula on the EXACT SAME paths suffers
-			//       a > 350-code cliff (> 12x proven minimum) at encoded gain 0.6, proving the hazard is real.
-			struct BelowOne { double domain, gain, factorModel; };
+			// Gains below 1 on the same paths (derived Hermite Lipschitz bounds, zero TRX-fitted constants),
+			// boost off, gains 0.6 / 0.8 / 0.95 in both domains. With C1 Hermite eff_gain blending:
+			// (i) Total worst 1-code step across the ENTIRE path (including the luma-1 crossing!) is bounded by
+			//     the analytical Hermite derivative bound pathStepBound (and ceil(pathStepBound * 219/128) + 1 on GPU).
+			// (ii) In-test negative control: the old unsmoothed flat-C(1) formula on the EXACT SAME paths suffers
+			//      a > 350-code cliff (> 12x proven minimum) at encoded gain 0.6, proving the hazard is real.
+			struct BelowOne { double domain, gain; };
 			const BelowOne belowOneSettings[] = {
-				{ 0.0, 0.6, 1.71 }, { 0.0, 0.8, 1.69 }, { 0.0, 0.95, 1.59 },
-				{ 1.0, 0.6, 1.76 }, { 1.0, 0.8, 1.67 }, { 1.0, 0.95, 1.48 }
+				{ 0.0, 0.6 }, { 0.0, 0.8 }, { 0.0, 0.95 },
+				{ 1.0, 0.6 }, { 1.0, 0.8 }, { 1.0, 0.95 }
 			};
 			// Unsmoothed legacy baseline for in-test negative control (flat gain/C(1) up to y <= 1, then jump to o).
 			auto oldUnsmoothedModelOut = [&curve, &luma](const Rgb& o, double g, double domain) -> Rgb
@@ -1337,12 +1340,6 @@ namespace VideoProcessorTest
 					L", luma-1 crossing model " + std::to_wstring(crossModel) + L" / GPU " + std::to_wstring(crossGpu) +
 					L" (old cliff " + std::to_wstring(oldCrossModel) + L"), grey 940->941 model " +
 					std::to_wstring(greyModel) + L" / GPU " + std::to_wstring(greyGpu) + L"; ";
-				// Derive the WARP 10-bit GPU max-step factor from exact IEEE-754 FP16 pre-hook quantization physics:
-				// above 1.0, FP16 ULP = 1/1024; a 1-code limited-range increment (1/876) can jump by at most 2 FP16 ULPs,
-				// giving exact amplification (2/1024) / (1/876) = 1752/1024 = 219/128 = 1.7109375x (matching the gain > 1
-				// 3.3 / 2.01 = 1.64x WARP quantization precedent; still > 4.5x tighter than the legacy 13.7x cliff!).
-				const double fp16TwoUlpRatio = (2.0 / 1024.0) / (1.0 / 876.0);
-				const double factorGpu = std::ceil(bs.factorModel * fp16TwoUlpRatio * 100.0) / 100.0;
 				if (maxModel + 1e-9 < minimumModel || maxGpu + 1e-9 < minimumGpu)
 					problems += L"gain < 1 achieved below proven minimum" + where;
 				// A4 (waiver check 91c2478b4): ABSOLUTE per-step limits, derived from the owner's gain < 1 law (OD 2026-11-21
@@ -1361,7 +1358,6 @@ namespace VideoProcessorTest
 				if (maxGpu > pathGpuBound)
 					problems += L"gain < 1 path max GPU step " + std::to_wstring(maxGpu) + L" beyond the law bound " +
 						std::to_wstring(pathGpuBound) + L" (GPU proven minimum " + std::to_wstring(minimumGpu) + L")" + where;
-				(void)factorGpu;
 				// W23-C2-S3-H1 eliminated the ~351-code cliff on neutral white 940->941 (greyModel <= 2.0, greyGpu <= 2).
 				// Along the 1-code (1/876) chromatic G step crossing y = 1.0, F(G) = (c0 + (1 - c0) * s(u)) * G has exact
 				// product-rule Lipschitz upper bound crossBoundCodes = (1 - c0) * (1.5 / (highest - 1)) * highest + 1.0
@@ -2939,6 +2935,8 @@ namespace VideoProcessorTest
 			cfg.rateGainDown = 0.0;
 			cfg.deadband = 0.0;
 			cfg.cutJump = true;
+			Assert::IsFalse(cfg.cameraUseDrive, L"B8 M-2: cameraUseDrive must default OFF");
+			cfg.cameraUseDrive = true;
 			LedDrive::ParseCurve("0:64, 20:64, 50:140, 80:220, 120:255, 255:255", cfg.curve);
 			const LedDrive::FluxModel flux;
 

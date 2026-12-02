@@ -2,6 +2,7 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/modules/control/diagnostics/DiagnosticHistory.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include <atomic>
 #include <cstring>
@@ -389,8 +390,21 @@ namespace VideoProcessorTest
 			Assert::AreEqual(static_cast<size_t>(128), sizeof(DH::Slot));
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(RecordCostIsBounded)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(RecordCostIsBounded)
 		{
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Bench,
+				"DiagnosticHistoryTests::RecordCostIsBounded",
+				HardwarePrerequisites::BenchOptedIn(),
+				"opt-in wall-clock microbenchmark (set VP_TEST_RUN_BENCH=1)"))
+				return;
+
+			// Use a local aligned recorder so the benchmark never mutates process-global DH::Global().
+			AlignedPtr<DH::Recorder> recorder = MakeAligned<DH::Recorder>();
+
 			DH::FrameRecord record;
 			record.counter = 1;
 			record.stage = DH::StagePresented;
@@ -401,7 +415,7 @@ namespace VideoProcessorTest
 			record.qpc = 0; // includes the QueryPerformanceCounter stamp
 
 			for (int i = 0; i < 100000; ++i)
-				DH::Global().RecordFrame(record);
+				recorder->RecordFrame(record);
 
 			LARGE_INTEGER frequency;
 			QueryPerformanceFrequency(&frequency);
@@ -414,7 +428,7 @@ namespace VideoProcessorTest
 				for (int i = 0; i < kCalls; ++i)
 				{
 					record.counter = static_cast<uint64_t>(i);
-					DH::Global().RecordFrame(record);
+					recorder->RecordFrame(record);
 				}
 				QueryPerformanceCounter(&end);
 				const double ns = static_cast<double>(end.QuadPart - begin.QuadPart) * 1e9 /

@@ -11,6 +11,7 @@
 
 #include <VP-V/core/OriginalPathway.h>
 #include <VP-V/core/SlotSwitchSettings.h>
+#include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/input/queue_timing/VpFixedBudgetPolicy.h>
 #include <VP-V/modules/motion/consumers/InterpolationPolicy.h>
 #include <vprenderer/QueueTimingPolicy.h>
@@ -142,18 +143,77 @@ namespace VpvTests
 			{
 				FakeSettings s;
 				::SlotSwitchSettings::Apply(::SlotSwitchSettings::FromText("input.queue_timing"), s);
-				Assert::IsTrue(s.QueueOff() && s.EstimationOn() && s.ConsumersOn() && s.renderAhead && s.unrelated);
+				Assert::IsTrue(s.QueueOff() && s.EstimationOn() && s.ConsumersOn() && s.renderAhead && s.repeatRenderReuse && s.unrelated);
 			}
 			{
 				FakeSettings s;
 				::SlotSwitchSettings::Apply(::SlotSwitchSettings::FromText("output.presentation"), s);
-				Assert::IsTrue(s.QueueOn() && s.EstimationOn() && s.ConsumersOn() && !s.renderAhead && s.unrelated);
+				Assert::IsTrue(s.QueueOn() && s.EstimationOn() && s.ConsumersOn() && !s.renderAhead && !s.repeatRenderReuse && s.unrelated);
 			}
 			{
 				FakeSettings s;
 				::SlotSwitchSettings::Apply(::SlotSwitchSettings::FromText("motion.consumers"), s);
-				Assert::IsTrue(s.QueueOn() && s.EstimationOn() && s.ConsumersOff() && s.renderAhead && s.unrelated);
+				Assert::IsTrue(s.QueueOn() && s.EstimationOn() && s.ConsumersOff() && s.renderAhead && s.repeatRenderReuse && s.unrelated);
 			}
+		}
+
+		TEST_METHOD(EachSlotOffWorksOnLiveVpvRendererFields)
+		{
+			// P8A-09: exercise SlotSwitchSettings::Apply directly on the real production VpvRenderer::Fields struct
+			// (catching field renames / drift that a FakeSettings mock would hide), with unrelated-slot negative control.
+			auto makeEnabled = []() {
+				VpvRenderer::Fields f;
+				f.queueTimingFixes = true;
+				f.pulldownFixes = true;
+				f.timingContinuityFixes = true;
+				f.cadenceClassFixes = true;
+				f.generalRateFixes = true;
+				f.opticalFlow = true;
+				f.motionAheadFrames = 4;
+				f.motionHistoryFixes = true;
+				f.vectorDemand = true;
+				f.dejudderEstimateAhead = true;
+				f.dejudderEstStillZero = true;
+				f.dejudderStrength = 1.0;
+				f.dejudderStrengthEven = 0.5;
+				f.interpolation = InterpolationPolicy::Mode::Auto;
+				f.interpolationFillGaps = true;
+				f.occlusionMask = true;
+				f.dejudderSourceWarpCatmull = true;
+				f.interpolationFallback = InterpolationPolicy::Fallback::Blend;
+				f.renderAhead = true;
+				f.repeatRenderReuse = true;
+				f.saturation = 13; // unrelated field sentinel
+				return f;
+			};
+
+			// output.presentation off clears both renderAhead and repeatRenderReuse on live VpvRenderer::Fields.
+			VpvRenderer::Fields pres = makeEnabled();
+			::SlotSwitchSettings::Apply(::SlotSwitchSettings::FromText("output.presentation"), pres);
+			Assert::IsFalse(pres.renderAhead, L"live VpvRenderer::Fields::renderAhead off");
+			Assert::IsFalse(pres.repeatRenderReuse, L"live VpvRenderer::Fields::repeatRenderReuse off");
+			Assert::IsTrue(pres.queueTimingFixes && pres.opticalFlow && pres.dejudderStrength == 1.0, L"other slots intact");
+			Assert::AreEqual(13, pres.saturation, L"unrelated VpvRenderer::Fields::saturation untouched");
+
+			// Negative control: turning off input.queue_timing leaves repeatRenderReuse and renderAhead enabled.
+			VpvRenderer::Fields q = makeEnabled();
+			::SlotSwitchSettings::Apply(::SlotSwitchSettings::FromText("input.queue_timing"), q);
+			Assert::IsFalse(q.queueTimingFixes || q.pulldownFixes || q.timingContinuityFixes || q.cadenceClassFixes || q.generalRateFixes,
+				L"queue timing fields all forced off");
+			Assert::IsTrue(q.renderAhead && q.repeatRenderReuse, L"negative control: unrelated slot preserves presentation fields");
+			Assert::AreEqual(13, q.saturation, L"negative control: saturation untouched");
+
+			// motion.estimation off knocks on motion.consumers on live VpvRenderer::Fields too.
+			VpvRenderer::Fields est = makeEnabled();
+			::SlotSwitchSettings::Apply(::SlotSwitchSettings::FromText("motion.estimation"), est);
+			Assert::IsFalse(est.opticalFlow || est.motionHistoryFixes || est.vectorDemand || est.dejudderEstimateAhead || est.dejudderEstStillZero);
+			Assert::AreEqual(0, est.motionAheadFrames);
+			Assert::AreEqual(0.0, est.dejudderStrength);
+			Assert::AreEqual(0.0, est.dejudderStrengthEven);
+			Assert::IsTrue(est.interpolation == InterpolationPolicy::Mode::Off);
+			Assert::IsFalse(est.interpolationFillGaps || est.occlusionMask || est.dejudderSourceWarpCatmull);
+			Assert::IsTrue(est.interpolationFallback == InterpolationPolicy::Fallback::Hold);
+			Assert::IsTrue(est.renderAhead && est.repeatRenderReuse && est.queueTimingFixes, L"unrelated slots intact");
 		}
 
 		TEST_METHOD(ConsumersFollowTheirVectors)

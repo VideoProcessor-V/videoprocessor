@@ -31,13 +31,7 @@ namespace
 {
 	ProjectorConfig FastConfig()
 	{
-		ProjectorConfig config;
-		config.protocol = "barco_ascii";
-		config.ackTimeoutMs = 60;
-		config.minCommandGapMs = 0;
-		config.maxLevelsPerCommand = 0;
-		config.readBack = true;
-		return config;
+		return FastBarcoPortConfig();
 	}
 
 	std::unique_ptr<IProjectorDriver> OpenDriver(std::shared_ptr<FakeProjector> projector,
@@ -302,12 +296,13 @@ namespace VideoProcessorTest
 			driver->SetLight(130);
 			projector->Release();
 			Assert::IsTrue(projector->WaitForWrites(before + 2));
-			std::this_thread::sleep_for(std::chrono::milliseconds(150));
+			Assert::IsTrue(WaitFor([&] { return !driver->Status().busy; }));
 			const auto lights = LightCommands(projector->Writes());
 			Assert::AreEqual(size_t{ 2 }, lights.size(), L"The stale 140 must be skipped");
 			Assert::AreEqual(std::string(":LPW1150\r"), lights[0]);
 			Assert::AreEqual(std::string(":LPW1130\r"), lights[1]);
 			Assert::AreEqual(130, driver->Status().lastLight);
+			driver->Close();
 		}
 
 		TEST_METHOD(ReadBackOffOnlySendsTheScriptsBytes)
@@ -410,7 +405,6 @@ namespace VideoProcessorTest
 				std::chrono::steady_clock::now() - start).count();
 			Assert::IsTrue(elapsed < 2400, (L"restore took " + std::to_wstring(elapsed) + L" ms").c_str());
 			projector->Release();
-			std::this_thread::sleep_for(std::chrono::milliseconds(200));
 			driver->Close();
 			const auto lights = LightCommands(projector->Writes());
 			Assert::AreEqual(std::string(":LPW1255\r"), lights.back(), L"Full light is the last level sent");
@@ -609,18 +603,17 @@ namespace VideoProcessorTest
 			std::thread script([&] { driver->SendScript("LPW1", 200); });
 			Assert::IsTrue(projector->WaitForWrites(before + 1));
 			driver->SetContrastAsync(51);
-			std::this_thread::sleep_for(std::chrono::milliseconds(100));
-			Assert::IsTrue(driver->Status().contrastBusy, L"51 is waiting for the port");
+			Assert::IsTrue(WaitFor([&] { return driver->Status().contrastBusy; }), L"51 is waiting for the port");
 			driver->SetContrastAsync(-1);
 			projector->Release();
 			script.join();
-			std::this_thread::sleep_for(std::chrono::milliseconds(200));
+			Assert::IsTrue(WaitFor([&] { return !driver->Status().contrastBusy; }));
+			driver->Close();
 			for (const auto& write : projector->Writes())
 				Assert::AreNotEqual(std::string(":CNTR51\r"), write, L"The cancelled CNTR was sent");
 			const auto status = driver->Status();
 			Assert::IsFalse(status.contrastBusy);
 			Assert::AreEqual(0, status.contrastSends);
-			driver->Close();
 		}
 
 		// Audit 2026-10-16: a failed write is sent again (model and projector
@@ -729,7 +722,7 @@ namespace VideoProcessorTest
 			const size_t before = projector->Writes().size();
 			Assert::IsTrue(driver->SendScript("LPW1", 200), L"Reopens the port");
 			Assert::IsTrue(WaitFor([&] { const auto s = driver->Status(); return s.contrastSends > 1 && !s.busy && !s.contrastBusy; }));
-			std::this_thread::sleep_for(std::chrono::milliseconds(150));
+			Assert::IsTrue(clock.Run(150, 10.0, 0));
 			const auto writes = projector->Writes();
 			const std::vector<std::string> after(writes.begin() + before, writes.end());
 			Assert::IsTrue(std::find(after.begin(), after.end(), std::string(":ECHO1\r")) != after.end(), L"Handshake ECHO");
@@ -844,8 +837,8 @@ namespace VideoProcessorTest
 			driver->Close();
 		}
 
-		// audit 2026-10-16 (second pass, 3): the exit restore's three commands
-		// (LDMM 0, LPW1, CNTR 50) keep Barco's 500 ms command gap.
+		// audit 2026-10-16 (second pass, 3) + P7-16: the exit restore's three commands
+		// (LDMM 0, LPW1, CNTR 50) keep Barco's exact 500 ms command gap on deterministic TestClock.
 		TEST_METHOD(ExitRestoreKeepsTheCommandGap)
 		{
 			auto projector = std::make_shared<FakeProjector>();
@@ -854,13 +847,14 @@ namespace VideoProcessorTest
 			config.ackTimeoutMs = 200;
 			config.lightMin = 60;    // no range queries at Open
 			config.lightMax = 255;
-			auto driver = OpenDriver(projector, config);
-			Assert::IsTrue(driver->SendScript("CNTR", 66));
-			const auto start = std::chrono::steady_clock::now();
-			Assert::IsTrue(RestoreFullLight(*driver, 255, true, true));
-			const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-				std::chrono::steady_clock::now() - start).count();
-			Assert::IsTrue(elapsed < 3000, (L"restore took " + std::to_wstring(elapsed) + L" ms").c_str());
+			TestClock clock;
+			auto driver = OpenDriver(projector, config, clock);
+			bool sent = false;
+			Assert::IsTrue(clock.During([&] { sent = driver->SendScript("CNTR", 66); }, 10.0));
+			Assert::IsTrue(sent);
+			bool restored = false;
+			Assert::IsTrue(clock.During([&] { restored = RestoreFullLight(*driver, 255, true, true); }, 10.0));
+			Assert::IsTrue(restored);
 			const auto writes = projector->Writes();
 			const auto times = projector->WriteTimes();
 			Assert::IsTrue(writes.size() >= 3);
@@ -871,7 +865,7 @@ namespace VideoProcessorTest
 			for (size_t i = n - 2; i < n; ++i)
 			{
 				const double gap = std::chrono::duration<double, std::milli>(times[i] - times[i - 1]).count();
-				Assert::IsTrue(gap >= 490.0, (L"restore commands " + std::to_wstring(gap) + L" ms apart").c_str());
+				Assert::IsTrue(gap >= 500.0 - 1e-6, (L"restore commands " + std::to_wstring(gap) + L" ms apart (expected >= 500 ms on TestClock)").c_str());
 			}
 			Assert::AreEqual(255, projector->light);
 			Assert::AreEqual(50, projector->contrast);
@@ -892,20 +886,20 @@ namespace VideoProcessorTest
 			driver->Close();
 		}
 
-		// audit 2026-10-16 (second pass, 6): no target is queued after the
-		// exit restore began (the worker skipped it and kept waking).
+		// audit 2026-10-16 (second pass, 6) + P7-16: no target is queued after the
+		// exit restore began; Close() joins deterministically with 0 ms wall sleep.
 		TEST_METHOD(TargetsAfterShutdownAreRefused)
 		{
 			auto projector = std::make_shared<FakeProjector>();
-			auto driver = OpenDriver(projector);
+			TestClock clock;
+			auto driver = OpenDriver(projector, FastConfig(), clock);
 			driver->BeginShutdown();
 			driver->SetLight(150);
 			driver->SetLightJump(140);
 			const auto status = driver->Status();
 			Assert::IsFalse(status.busy, L"Nothing pending after BeginShutdown");
-			std::this_thread::sleep_for(std::chrono::milliseconds(100));
-			Assert::IsTrue(LightCommands(projector->Writes()).empty());
 			driver->Close();
+			Assert::IsTrue(LightCommands(projector->Writes()).empty());
 		}
 
 		// audit 2026-10-16 (second pass, 7): the exit restore tries one Open
@@ -929,33 +923,34 @@ namespace VideoProcessorTest
 			driver->Close();
 		}
 
-		// audit 2026-10-16 (second pass, 8): a driver-thread command waiting
+		// audit 2026-10-16 (second pass, 8) + P7-16: a driver-thread command waiting
 		// out Barco's 2 s after a missing reply (holding the port) gives way to
-		// the exit restore instead of locking it out.
+		// the exit restore instead of locking it out (deterministic TestClock sync).
 		TEST_METHOD(ExitRestoreIsNotLockedOutByAWaitingCommand)
 		{
 			auto projector = std::make_shared<FakeProjector>();
-			auto driver = OpenDriver(projector);
+			TestClock clock;
+			auto driver = OpenDriver(projector, FastConfig(), clock);
 			projector->silent = true;
 			Assert::IsFalse(driver->SendScript("CNTR", 60), L"No reply: 2 s before the next command");
 			projector->silent = false;
 			const size_t before = projector->Writes().size();
 			Assert::IsTrue(driver->QueueSequence({ { "LDCR", 10 } }, 100));
-			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			Assert::IsTrue(WaitFor([&] { return clock.clock->SettledCount() >= 1; }),
+				L"The sequence command must park on Barco's 2 s wait while holding the port");
 			Assert::IsTrue(driver->Status().sequenceBusy, L"The sequence command holds the port, waiting");
 			const auto start = std::chrono::steady_clock::now();
-			RestoreFullLight(*driver, 255);
+			Assert::IsTrue(clock.During([&] { RestoreFullLight(*driver, 255); }, 10.0));
 			const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
 				std::chrono::steady_clock::now() - start).count();
 			Assert::IsTrue(elapsed < 1900, (L"restore took " + std::to_wstring(elapsed) + L" ms").c_str());
-			std::this_thread::sleep_for(std::chrono::milliseconds(200));
+			driver->Close();
 			const auto writes = projector->Writes();
 			const std::vector<std::string> after(writes.begin() + before, writes.end());
 			Assert::IsTrue(std::find(after.begin(), after.end(), std::string(":LPW1255\r")) != after.end(),
 				L"The restore was sent");
 			Assert::IsTrue(std::find(after.begin(), after.end(), std::string(":LDCR10\r")) == after.end(),
 				L"The waiting sequence command was dropped");
-			driver->Close();
 		}
 
 		// audit 2026-10-16 (second pass): SetLightNow cancels an LPW1 the
@@ -974,20 +969,24 @@ namespace VideoProcessorTest
 			std::thread script([&] { driver->SendScript("CNTR", 60); });
 			Assert::IsTrue(projector->WaitForWrites(before + 1));
 			driver->SetLight(100);
-			std::this_thread::sleep_for(std::chrono::milliseconds(100));
-			Assert::IsTrue(driver->Status().busy, L"100 is waiting for the port");
-			std::thread now([&] { driver->SetLightNow(255, 0); });
-			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			Assert::IsTrue(WaitFor([&] { return driver->Status().busy; }), L"100 is waiting for the port");
+			std::atomic<bool> nowEntered{ false };
+			std::thread now([&]
+			{
+				nowEntered.store(true);
+				driver->SetLightNow(255, 0);
+			});
+			Assert::IsTrue(WaitFor([&] { return nowEntered.load(); }));
+			std::this_thread::yield();
 			projector->Release();
 			script.join();
 			now.join();
-			std::this_thread::sleep_for(std::chrono::milliseconds(200));
+			driver->Close();
 			const auto lights = LightCommands(projector->Writes());
 			Assert::IsTrue(std::find(lights.begin(), lights.end(), std::string(":LPW1100\r")) == lights.end(),
 				L"The replaced target was not sent");
 			Assert::AreEqual(std::string(":LPW1255\r"), lights.back());
 			Assert::AreEqual(255, projector->light);
-			driver->Close();
 		}
 
 		// Audit 2026-10-16: the ranges the module relies on.
@@ -1093,6 +1092,20 @@ namespace VideoProcessorTest
 			ConfigFile withComment;
 			Assert::IsTrue(withComment.Load(commented.path));
 			Assert::IsTrue(MainConfigSchema::Validate(withComment, error), L"Inline comments as in the guide");
+
+			// B8 M-1: retired fade keys load cleanly in schema validation and do not alter parsed LedDriveConfig.
+			{
+				TemporaryConfig retiredFade("[led_drive.Default]\nfade_ms: 999\nfade_min_slope: 88.5\nfade_frames: 15\nfade_min_step: 4.5\n");
+				ConfigFile retiredCfg;
+				Assert::IsTrue(retiredCfg.Load(retiredFade.path));
+				Assert::IsTrue(MainConfigSchema::Validate(retiredCfg, error),
+					std::wstring(error.begin(), error.end()).c_str());
+				const LedDriveConfig parsed = ReadLedDriveConfig(retiredCfg);
+				Assert::AreEqual(defaults.fadeMs, parsed.fadeMs, L"B8 M-1: retired fade_ms must not alter parsed config");
+				Assert::AreEqual(defaults.fadeMinSlope, parsed.fadeMinSlope, 1e-12, L"B8 M-1: retired fade_min_slope must not alter parsed config");
+				Assert::AreEqual(defaults.fadeFrames, parsed.fadeFrames, L"B8 M-1: retired fade_frames must not alter parsed config");
+				Assert::AreEqual(defaults.fadeMinStepPerFrame, parsed.fadeMinStepPerFrame, 1e-12, L"B8 M-1: retired fade_min_step must not alter parsed config");
+			}
 
 			for (const char* bad : {
 				"[led_drive.Default]\nmode: contrast\n",

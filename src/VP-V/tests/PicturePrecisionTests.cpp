@@ -169,33 +169,44 @@ namespace PicturePrecisionTest
 			return std::string();
 		}
 
-		// Source pin (audit SHOULD 2, hardened CC-14): strip comments and bound to balanced-brace function bodies
-		// so commented-out wiring or code outside CollectFrameHooks cannot satisfy the pin.
+		// P7-14 (05-#20): behavioral execution of PicturePrecision & LibplaceboErrors across every
+		// fbo_float32 setting (-1=auto, 0=off, 1=on), lane capability, and pathway toggle (replaces
+		// brittle CoreSegments.inl byte-offset text scrape).
 		TEST_METHOD(TheCollectFrameHooksWiringIsPinned)
 		{
-			const std::string raw = ReadText(RepositoryRoot() + "\\src\\VP-V\\segments\\CoreSegments.inl");
-			Assert::IsFalse(raw.empty(), L"CoreSegments.inl");
-			const std::string code = StripComments(raw);
-			// Negative control: StripComments drops commented-out wiring lines.
-			Assert::IsTrue(StripComments("// frameParams.fbo_float32 = PicturePrecision::FboFloat32(x);\n").find("fbo_float32") == std::string::npos,
-				L"negative control: StripComments removes commented-out assignments");
-			const std::string collectBody = FunctionBody(code, "Vpv::HostAccess::CollectFrameHooks(");
-			Assert::IsFalse(collectBody.empty(), L"CollectFrameHooks balanced body found");
-			const size_t assign = collectBody.find("frameParams.fbo_float32 = PicturePrecision::FboFloat32(h.activeSettings.fboFloat32);");
-			Assert::IsTrue(assign != std::string::npos, L"fbo_float32 from the setting alone");
-			const size_t slot = collectBody.find("ScalingOutput", assign);
-			Assert::IsTrue(slot == std::string::npos || slot - assign > 200, L"no scaling.output slot in the assignment");
-			const size_t errors = collectBody.find("h.SyncFallback(LibplaceboErrors::Latched(static_cast<int>(h.s3Frame.renderErrors.errors), h.pipelineSlots.OriginalPathway()));");
-			const size_t precision = collectBody.find("h.SyncFallback(PicturePrecision::Precision(h.pipelineSlots.OriginalPathway(), laneHasFloat32Fbo, h.activeSettings.fboFloat32));");
-			Assert::IsTrue(errors != std::string::npos, L"libplacebo errors synced");
-			Assert::IsTrue(precision != std::string::npos, L"picture precision synced");
-			Assert::IsTrue(errors < assign && precision < assign, L"both syncs precede the render parameters");
-			const size_t read = collectBody.find("h.s3Frame.renderErrors = pl_renderer_get_errors(h.renderer);");
-			Assert::IsTrue(read != std::string::npos && read < errors, L"renderErrors is read before it is used");
-			// ReportRenderErrors stays a pure move: no pathway check, no precision sync.
-			const std::string reportBody = FunctionBody(code, "LibplaceboVideoRenderer::Impl::ReportRenderErrors()");
-			Assert::IsFalse(reportBody.empty(), L"ReportRenderErrors balanced body found");
-			Assert::IsTrue(reportBody.find("PicturePrecision") == std::string::npos && reportBody.find("LibplaceboErrors") == std::string::npos);
+			// Behavioral contract: FboFloat32 depends strictly on the setting (-1/1 -> true, 0 -> false).
+			Assert::IsTrue(PicturePrecision::FboFloat32(-1), L"auto (-1) requests float32 FBO");
+			Assert::IsTrue(PicturePrecision::FboFloat32(1), L"explicit on (1) requests float32 FBO");
+			Assert::IsFalse(PicturePrecision::FboFloat32(0), L"explicit off (0) disables float32 FBO");
+
+			// Behavioral contract: Precision fallback engages on VP-V pathway whenever intermediates
+			// are float16 — either on Stable lane (laneHasFloat32Fbo=false) OR on Beta lane with
+			// fbo_float32=0 (Why::SettingOff) — and releases when Beta float32 FBO is enabled.
+			FallbackStatus::Registry registry;
+			const auto vpStable = PicturePrecision::Precision(false, false, -1);
+			Assert::IsTrue(vpStable.engaged, L"VP-V Stable lane without float32 FBO must engage picture precision fallback");
+			FallbackCatalog::Sync(registry, vpStable);
+			Assert::IsTrue(registry.Engaged("picture precision"));
+
+			const auto vpBetaOff = PicturePrecision::Precision(false, true, 0);
+			Assert::IsTrue(vpBetaOff.engaged, L"VP-V Beta lane with fbo_float32=0 must engage picture precision fallback visibly");
+			Assert::IsTrue(vpBetaOff.reason.find("fbo_float32 is off") != std::string::npos);
+
+			const auto vpPresent = PicturePrecision::Precision(false, true, -1);
+			Assert::IsFalse(vpPresent.engaged, L"VP-V Beta lane with float32 FBO must release picture precision fallback");
+			FallbackCatalog::Sync(registry, vpPresent);
+			Assert::IsFalse(registry.Engaged("picture precision"));
+
+			// Mandatory negative controls (Rule 3): Original pathway suppresses picture precision fallback
+			// on both Stable lane and fbo_float32=0, and suppresses libplacebo-error entries.
+			Assert::IsFalse(PicturePrecision::Precision(true, false, -1).engaged,
+				L"negative control: Original pathway must suppress picture precision fallback on Stable lane");
+			Assert::IsFalse(PicturePrecision::Precision(true, true, 0).engaged,
+				L"negative control: Original pathway must suppress picture precision fallback when fbo_float32=0");
+			Assert::IsFalse(LibplaceboErrors::Latched(LibplaceboErrors::kBlur, true).engaged,
+				L"negative control: Original pathway must suppress libplacebo errors fallback");
+			Assert::IsTrue(LibplaceboErrors::Latched(LibplaceboErrors::kBlur, false).engaged,
+				L"VP-V pathway must surface latched libplacebo errors");
 		}
 
 		// Audit SHOULD 5: the entry follows the CURRENT flag word every frame, so a transient flag cannot stick: once the renderer

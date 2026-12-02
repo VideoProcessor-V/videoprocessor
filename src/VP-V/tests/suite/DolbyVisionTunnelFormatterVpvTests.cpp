@@ -982,16 +982,13 @@ namespace Tests
                     test.scale, test.duration, false, test.padding);
                 // Five packets: the DM spans several raster lines.
                 picture.Embed(Packetize(DmBody(2048, true, 425)));
+                // P7-08 (05-#13): run SCALAR unconditionally on every host; assert AVX2 explicitly (no silent skip/continue).
+                Assert::IsTrue(CpuFeatures::SupportsAvx2Kernels(),
+                    L"x64 test host must support AVX2 kernels so AVX2 unpack parity is verified unconditionally");
+                std::vector<BYTE> scalarOut;
                 for (const auto method : { Formatter::ConversionMethod::SCALAR,
                     Formatter::ConversionMethod::AVX2 })
                 {
-                    if (method == Formatter::ConversionMethod::AVX2 &&
-                        !HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Hardware,
-                            "AllContainersTimingsAndRastersUnpackBitExact", CpuFeatures::SupportsAvx2Kernels(),
-                            "CPU/OS lacks AVX2 support"))
-                    {
-                        continue;
-                    }
                     Formatter formatter;
                     formatter.SetConversionMethod(method);
                     formatter.OnVideoState(picture.state);
@@ -1001,12 +998,40 @@ namespace Tests
                     Assert::AreEqual(test.high8 ? 1U : 2U,
                         static_cast<unsigned>(dm.rgbBitAlignment));
                     AssertExactSamples(picture, output);
+                    if (method == Formatter::ConversionMethod::SCALAR)
+                        scalarOut = output;
+                    else
+                        Assert::IsTrue(output == scalarOut, L"AVX2 and scalar unpack must match bit-for-bit");
+                }
+            }
+            // Mandatory negative control (Rule 3): flipping 1 bit in one packed tunnel input word must produce
+            // a mismatch against the unperturbed reference for both SCALAR and AVX2 unpackers.
+            {
+                SenderPicture clean(false, 256, 128, VideoFrameEncoding::R210, 24000, 1001, false, 0);
+                clean.Embed(Packetize(DmBody(2048, true, 425)));
+                SenderPicture flipped = clean;
+                const size_t targetByte = flipped.input.size() / 2;
+                flipped.input[targetByte] ^= 0x04u;   // single active bit flip in packed 10-bit pixel payload
+                for (const auto method : { Formatter::ConversionMethod::SCALAR, Formatter::ConversionMethod::AVX2 })
+                {
+                    Formatter refFmt, badFmt;
+                    refFmt.SetConversionMethod(method);
+                    badFmt.SetConversionMethod(method);
+                    refFmt.OnVideoState(clean.state);
+                    badFmt.OnVideoState(flipped.state);
+                    std::vector<BYTE> refOut, badOut;
+                    Deliver(refFmt, clean, 1, &refOut);
+                    Deliver(badFmt, flipped, 1, &badOut);
+                    Assert::IsTrue(refOut != badOut,
+                        L"negative control: 1-bit flip in packed tunnel input must alter unpacked samples");
                 }
             }
         }
 
         TEST_METHOD(R10ContainersCoverEveryTwelveBitCodeAndTails)
         {
+            Assert::IsTrue(CpuFeatures::SupportsAvx2Kernels(),
+                L"x64 test host must support AVX2 kernels (zero silent continue)");
             for (const auto encoding : { VideoFrameEncoding::R10b, VideoFrameEncoding::R10l })
             {
                 for (const bool high8 : { false, true })
@@ -1019,9 +1044,6 @@ namespace Tests
                         for (const auto method : { Formatter::ConversionMethod::SCALAR,
                             Formatter::ConversionMethod::AVX2 })
                         {
-                            if (method == Formatter::ConversionMethod::AVX2 &&
-                                !CpuFeatures::SupportsAvx2Kernels())
-                                continue;
                             Formatter formatter;
                             formatter.SetConversionMethod(method);
                             formatter.OnVideoState(picture.state);
@@ -1163,7 +1185,8 @@ namespace Tests
     // dv_tunnel_gpu_unpack (2026-10-16): the GPU path's two halves. The CPU keeps
     // the DM packet (AnalyzeFrame); the shader (transcribed in
     // DolbyVisionTunnelUnpackReference) must write exactly the CPU's planes.
-    TEST_CLASS(DolbyVisionTunnelGpuUnpackReferenceTests)
+    // P7-09 (05-#15): renamed from *GpuUnpackReferenceTests (pure CPU reference check, zero Cpu exemption).
+    TEST_CLASS(DolbyVisionTunnelUnpackReferenceTests)
     {
     public:
         TEST_METHOD(ShaderFetchAndStoreRoundTripsAreExact)
@@ -1179,6 +1202,8 @@ namespace Tests
 
         TEST_METHOD(ShaderReferenceMatchesCpuUnpackBitExactly)
         {
+            Assert::IsTrue(CpuFeatures::SupportsAvx2Kernels(),
+                L"x64 test host must support AVX2 kernels (zero silent continue)");
             // Sender pictures (every 12-bit code), then every pixel after the
             // packet replaced by arbitrary 32-bit words (the unused top bits and
             // the r210 bits outside the RGB8 placement set too) and the row
@@ -1208,8 +1233,6 @@ namespace Tests
                         }
                     for (const auto method : { Formatter::ConversionMethod::SCALAR, Formatter::ConversionMethod::AVX2 })
                     {
-                        if (method == Formatter::ConversionMethod::AVX2 && !CpuFeatures::SupportsAvx2Kernels())
-                            continue;
                         Formatter formatter;
                         formatter.SetConversionMethod(method);
                         formatter.OnVideoState(picture.state);

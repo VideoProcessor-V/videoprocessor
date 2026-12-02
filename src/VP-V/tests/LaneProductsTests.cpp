@@ -458,7 +458,7 @@ namespace LaneProductsTestsNs
 			Assert::IsTrue(EffectiveWalk(WalkSource::Lane, false) == WalkSource::Original, L"L,none: falls back");
 		}
 
-		TEST_METHOD(ChunkPlanAndGpuComputeJob)
+		TEST_METHOD(ChunkPlanAndComputeJob)
 		{
 			const uint32_t rowsList[] = { 0, 1, 7, 64, 1080, 4320 };
 			const double predicted[] = { 0.0, 0.5, 3.0, 40.0 };
@@ -549,7 +549,7 @@ namespace LaneProductsTestsNs
 		}
 
 		// M3: the device-cost prediction of a GPU-compute job.
-		TEST_METHOD(GpuJobPredictsChunkCost)
+		TEST_METHOD(ComputeJobPredictsChunkCost)
 		{
 			FakeDispatcher disp;
 			double ms = 3.0;
@@ -576,7 +576,7 @@ namespace LaneProductsTestsNs
 		}
 
 		// A cancelled job is no longer in progress: the prediction is the next job's plan again.
-		TEST_METHOD(GpuJobCancelEndsTheJob)
+		TEST_METHOD(ComputeJobCancelEndsTheJob)
 		{
 			FakeDispatcher disp;
 			double ms = 3.0;

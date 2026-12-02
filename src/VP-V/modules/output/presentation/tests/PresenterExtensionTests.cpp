@@ -13,6 +13,7 @@
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/modules/control/renderer/VpvHostAccess.h>
 #include <VP-V/modules/output/presentation/RenderAheadPolicy.h>
+#include <VP-V/modules/output/presentation/RenderAheadHostSteps.h>
 #include <VP-V/modules/output/presentation/PresenterExtension.h>
 #include <VP-V/modules/output/presentation/PresenterAfterPresent.h>
 #include <vprenderer/RendererExtension.h>
@@ -1179,6 +1180,92 @@ namespace VpvTests
 				ext.OnAfterPresent(cAfter, pc);
 				Assert::IsFalse(pc.outcome.committed);
 				Assert::IsFalse(p.schedule.Active(), L"negative control: render_ahead off must not activate schedule");
+			}
+		}
+
+		// P7-18 (05-#25): Dynamic cadence transitions (24p -> 60p -> 24p on a 60 Hz display)
+		// with swapchain buffer-depth hysteresis: transient glitches shorter than kChainSettleSeconds
+		// must NOT settle/recreate the chain, while sustained cadence transitions invalidate GateEpoch,
+		// settle ChainDepth cleanly, and hand off smoothly between matched-rate and 2.5x extras chains.
+		TEST_METHOD(DynamicCadenceTransitions24To60To24AndBufferHysteresis)
+		{
+			PresenterExtension ext;
+			Presenter p;
+			int host = 0;
+			const double displayHz = 60.0;
+			const double pd = 1.0 / displayHz;
+
+			// Phase 1: Establish 24p@60Hz (ratio = 2.5, maxExtras = 2).
+			const double ratio24 = displayHz / 24.0;
+			const double ratio60 = displayHz / 60.0;
+			Assert::AreEqual(2, RenderAhead::MaxExtras(ratio24));
+			Assert::AreEqual(0, RenderAhead::MaxExtras(ratio60));
+			Assert::IsTrue(p.epoch.Changed(1, ratio24));
+			Assert::IsFalse(p.epoch.Changed(1, ratio24), L"steady 24p@60Hz keeps same gate epoch");
+			p.chainDepth = RenderAhead::ChainDepthFor(true, false, ratio24);
+
+			// Negative control (hysteresis): brief 60p glitch (< kChainSettleSeconds) must NOT trigger chain settlement.
+			const RenderAhead::ChainDepth depth24 = RenderAhead::ChainDepthFor(true, false, ratio24);
+			const RenderAhead::ChainDepth depth60 = RenderAhead::ChainDepthFor(true, false, ratio60);
+			double wantedSince = -1.0;
+			if (!(depth24 == depth60))
+			{
+				Assert::IsFalse(RenderAhead::HostSteps::ChainDepthSettled(wantedSince, depth24, depth60, 10.0, ratio60, false));
+				Assert::IsFalse(RenderAhead::HostSteps::ChainDepthSettled(
+					wantedSince, depth24, depth60, 10.0 + RenderAhead::HostSteps::kChainSettleSeconds - 0.1, ratio60, false),
+					L"transient cadence blip below kChainSettleSeconds must not settle chain depth");
+				// Glitch ends, cadence returns to 24p: timer resets cleanly.
+				Assert::IsFalse(RenderAhead::HostSteps::ChainDepthSettled(wantedSince, depth24, depth24, 10.95, ratio24, false));
+				Assert::AreEqual(-1.0, wantedSince, 1e-9, L"returning to current depth resets hysteresis timer");
+			}
+
+			// Phase 2: Sustained transition 24p -> 60p@60Hz (matched rate).
+			Assert::IsTrue(p.epoch.Changed(1, ratio60), L"24p -> 60p transition must invalidate gate epoch");
+			if (!(depth24 == depth60))
+			{
+				Assert::IsFalse(RenderAhead::HostSteps::ChainDepthSettled(wantedSince, depth24, depth60, 20.0, ratio60, false));
+				Assert::IsTrue(RenderAhead::HostSteps::ChainDepthSettled(
+					wantedSince, depth24, depth60, 20.0 + RenderAhead::HostSteps::kChainSettleSeconds, ratio60, false),
+					L"sustained 60p transition must settle chain depth after kChainSettleSeconds");
+				p.chainDepth = depth60;
+			}
+			p.matchedRate.enabled = true;
+			p.matchedRate.sourceHz = 60.0;
+			p.matchedRate.displayHz = 60.0;
+			double t = 22.0;
+			for (int frame = 1; frame <= 4; ++frame)
+			{
+				RE::FrameContext cPlan = Frame(&host, RE::FramePhase::PlanPresent, frame);
+				RE::PresentPlan plan; plan.presenter = &p;
+				Assert::IsTrue(ext.OnPlanPresent(cPlan, plan));
+				RE::FrameContext cAfter = Frame(&host, RE::FramePhase::AfterPresent, frame);
+				RE::PresentContext pc;
+				pc.presenter = &p;
+				pc.kind = RE::AfterPresentKind::NoExtras;
+				pc.rendered = true; pc.submitted = true; pc.targetTimingKnown = true;
+				pc.now = t + 0.1 * pd;
+				ext.OnAfterPresent(cAfter, pc);
+				Assert::IsTrue(pc.outcome.committed && p.schedule.Active() && p.matchedRate.active,
+					L"60p@60Hz phase must keep matched-rate schedule alive");
+				t += pd;
+			}
+
+			// Phase 3: Sustained transition back 60p -> 24p@60Hz.
+			Assert::IsTrue(p.epoch.Changed(1, ratio24), L"60p -> 24p transition must invalidate gate epoch again");
+			p.matchedRate.sourceHz = 24.0;
+			p.matchedRate.displayHz = 60.0;
+			{
+				RE::FrameContext cPlan = Frame(&host, RE::FramePhase::PlanPresent, 5);
+				RE::PresentPlan plan; plan.presenter = &p;
+				ext.OnPlanPresent(cPlan, plan);
+				RE::FrameContext cAfter = Frame(&host, RE::FramePhase::AfterPresent, 5);
+				RE::PresentContext pc;
+				pc.presenter = &p;
+				pc.kind = RE::AfterPresentKind::NoExtras;
+				pc.rendered = true; pc.submitted = true; pc.now = t;
+				ext.OnAfterPresent(cAfter, pc);
+				Assert::IsFalse(p.matchedRate.active, L"returning to 24p@60Hz must exit matched-rate mode cleanly");
+				Assert::IsFalse(p.schedule.Active(), L"uncommitted non-matched frame breaks matched-rate chain cleanly");
 			}
 		}
 	};

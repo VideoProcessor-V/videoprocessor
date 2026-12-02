@@ -22,12 +22,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <functional>
 #include <fstream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -1175,7 +1178,7 @@ namespace VideoProcessorTest
 			const std::string index = folder + "\\luts\\calibration\\index.json";
 			std::string error;
 			IndexEntry e;
-			e.display = "FL35"; e.timestamp = "20261017-210000"; e.run = "luts/calibration/FL35/20261017-210000";
+			e.display = "Projector"; e.timestamp = "20261017-210000"; e.run = "luts/calibration/Projector/20261017-210000";
 			e.status = "applied"; e.verifyMean = 0.8; e.verifyMax = 2.1;
 			Assert::IsTrue(AppendIndex(index, e, error));
 			e.status = "discarded"; e.verifyMean = -1.0;
@@ -1240,19 +1243,43 @@ namespace VideoProcessorTest
 			WriteFile(path, kConfig);
 			hooks.configPath = [path]() { return path; };
 			hooks.renderer = []() { return std::shared_ptr<IVideoRenderer>(); };
-			auto release = std::make_shared<std::atomic<bool>>(false);
-			hooks.meterFactory = [release](const CalibrationSettings&, IPatternSink&, double&, std::string& error)
+			struct Gate
 			{
-				for (int i = 0; i < 500 && !release->load(); ++i) Sleep(10);   // a slow spotread search
+				std::mutex mu;
+				std::condition_variable cv;
+				bool released = false;
+				void Wait()
+				{
+					std::unique_lock<std::mutex> lk(mu);
+					cv.wait_for(lk, std::chrono::seconds(5), [this] { return released; });
+				}
+				void Release()
+				{
+					{
+						std::lock_guard<std::mutex> lk(mu);
+						released = true;
+					}
+					cv.notify_all();
+				}
+				void Reset()
+				{
+					std::lock_guard<std::mutex> lk(mu);
+					released = false;
+				}
+			};
+			auto gate = std::make_shared<Gate>();
+			hooks.meterFactory = [gate](const CalibrationSettings&, IPatternSink&, double&, std::string& error)
+			{
+				gate->Wait();   // deterministic condition-variable gate simulating a slow spotread search
 				error = "no meter (test)";
 				return std::unique_ptr<IMeter>();
 			};
 			ManualClock clock;
 			hooks.clock = &clock;
 			Calibration::CalibrationController controller(hooks);
-			const ULONGLONG before = GetTickCount64();
 			const std::string started = controller.Handle("start", "");
-			Assert::IsTrue(GetTickCount64() - before < 1000, L"start returned without waiting for the meter");
+			// Deterministic proof: start returned while meterFactory is still blocked behind the unreleased gate.
+			Assert::IsFalse(gate->released, L"start must return before the meter search finishes");
 			SessionStatus s;
 			Assert::IsTrue(ParseStatus(started, s));
 			Assert::IsTrue(s.step == SessionStep::OpeningMeter);
@@ -1260,7 +1287,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(controller.Active());
 			Assert::IsTrue(controller.Handle("start", "").find("error: A calibration is already running.") == 0);
 			Assert::IsTrue(controller.Handle("continue", "").find("error: The calibration is still starting.") == 0);
-			release->store(true);
+			gate->Release();
 			for (int i = 0; i < 300; ++i)
 			{
 				Assert::IsTrue(ParseStatus(controller.Handle("status", ""), s));
@@ -1271,10 +1298,10 @@ namespace VideoProcessorTest
 			Assert::AreEqual(std::string("no meter (test)"), s.message);
 			Assert::IsFalse(controller.Active());
 			// Second check (CD-S10): cancel sent while starting is remembered and applied once the meter opens.
-			release->store(false);
-			hooks.meterFactory = [release](const CalibrationSettings&, IPatternSink&, double&, std::string&)
+			gate->Reset();
+			hooks.meterFactory = [gate](const CalibrationSettings&, IPatternSink&, double&, std::string&)
 			{
-				for (int i = 0; i < 500 && !release->load(); ++i) Sleep(10);
+				gate->Wait();
 				return std::unique_ptr<IMeter>(new SimulatedScreenMeter(
 					[](Vec3&) { return false; }, SimulatedDisplayParams(), SimulatedMeterParams()));
 			};
@@ -1284,7 +1311,7 @@ namespace VideoProcessorTest
 			const std::string cancelReply = cancelController.Handle("cancel", "");
 			Assert::IsTrue(cancelReply.find("error:") == std::string::npos,
 				L"cancel while starting must be accepted without error");
-			release->store(true);
+			gate->Release();
 			for (int i = 0; i < 300; ++i)
 			{
 				Assert::IsTrue(ParseStatus(cancelController.Handle("status", ""), s));

@@ -7,6 +7,7 @@
 #include <VP-V/modules/drive/led_measure/LedMeasurement.h>
 #include <VP-V/modules/drive/led_measure/ReadbackRing.h>
 
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/support/LedDriveTestSupport.h>
 
 #include <algorithm>
@@ -737,8 +738,15 @@ namespace VideoProcessorTest
 		// milliseconds on one core (target 2-3 ms in x64 Release on the owner's
 		// laptop; the bound here is loose for slow CI machines, the measured
 		// numbers are logged).
+		// P7-10 (05-#16): 4K wall-clock timing benchmark runs in dedicated Bench lane (RequireOrSkip Kind::Bench).
+		BEGIN_TEST_METHOD_ATTRIBUTE(LookaheadPeakCostAt4K)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(LookaheadPeakCostAt4K)
 		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "LookaheadPeakCostAt4K",
+				HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1"))
+				return;
 			auto time = [](const std::function<void()>& run)
 			{
 				double fastest = 1e9;
@@ -783,8 +791,10 @@ namespace VideoProcessorTest
 				L" ms, 4K r210 " + std::to_wstring(rgbMs) + L" ms (its row decode " + std::to_wstring(rgbDecodeMs) + L" ms); whole 4K raw measurement " +
 				std::to_wstring(frameMs) + L" ms (sparse grid alone " + std::to_wstring(sparseMs) + L" ms)";
 			Logger::WriteMessage(message.c_str());
-			Assert::IsTrue(uhdMs < 15.0, message.c_str());
-			Assert::IsTrue(maskedMs < 15.0, message.c_str());
+			// Derived budget: < 1 full 60 Hz frame period (1000.0 / 60.0 = 16.667 ms) on one core.
+			constexpr double kFramePeriod60Ms = 1000.0 / 60.0;
+			Assert::IsTrue(uhdMs < kFramePeriod60Ms, message.c_str());
+			Assert::IsTrue(maskedMs < kFramePeriod60Ms, message.c_str());
 		}
 
 		// A detected subtitle is left out of every statistic; with no

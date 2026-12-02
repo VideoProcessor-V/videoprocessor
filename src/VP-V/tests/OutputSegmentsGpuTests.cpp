@@ -23,9 +23,8 @@
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
-// DRAFT (2026-10-24): GPU fixture for the output segments. WRITTEN, NOT RUN (no GPU tests today:
-// the timing gates and the DV suite own the machine). Category "GpuHardware" (the repo's trait name); run it single-threaded with
-// /TestCaseFilter:"FullyQualifiedName~OutputSegmentsGpu" (VP_TEST_GPU=hardware) /Logger:trx.
+// GPU fixture for the output segments (P7-06: Category "GpuWarp", runs on D3D11 WARP by default via
+// ExtendedRangeGpuProbe::TestDeviceParams, or on hardware with VP_TEST_GPU=hardware).
 //
 // It renders a grey ramp with BTB (code 4) and WTW (code 1019) columns through VP's real S2
 // stages (the SDR tone shape and LED compensation GLSL files from shaders\, the LED measurement
@@ -91,7 +90,7 @@ namespace OutputSegmentsGpuTestsNs
 	{
 	public:
 		BEGIN_TEST_METHOD_ATTRIBUTE(OutputSegmentsGpuSeparateIsByteIdenticalMergedWithinOneCode)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(OutputSegmentsGpuSeparateIsByteIdenticalMergedWithinOneCode)
 		{
@@ -205,7 +204,7 @@ namespace OutputSegmentsGpuTestsNs
 		// CS-E4: merged S3 (OutputFinishSegment: encoding repair + occlusion mask + real sigma-delta)
 		// keeps dither last, runs without disabled hooks/failures, and matches the separate S3 chain.
 		BEGIN_TEST_METHOD_ATTRIBUTE(OutputSegmentsGpuMergedS3SigmaDeltaMatchesSeparate)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(OutputSegmentsGpuMergedS3SigmaDeltaMatchesSeparate)
 		{

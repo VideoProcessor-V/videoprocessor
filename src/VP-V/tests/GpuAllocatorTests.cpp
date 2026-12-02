@@ -221,7 +221,7 @@ namespace GpuAllocatorTestsNs
 		return u;
 	}
 
-	TEST_CLASS(GpuAllocatorTests)
+	TEST_CLASS(ScratchArenaAllocatorTests)
 	{
 	public:
 		TEST_METHOD(TexFormatBytes)

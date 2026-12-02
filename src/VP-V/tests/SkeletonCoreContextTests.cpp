@@ -597,11 +597,7 @@ namespace SkeletonCoreContextTestsNs
 			Assert::IsTrue(m.Acquire(kP10GrainSplit, 13, AcquireForm::Cpu).cause == AcquireCause::OwnerDeclined, L"an empty reason is still a visible decline");
 		}
 
-		// Category Cpu: the name says GPU (the Gpu acquire form), the body is hardware-free (a fake lane; no device).
-		BEGIN_TEST_METHOD_ATTRIBUTE(GpuFormAndNonDefaultVariantNeverAskTheLane)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(GpuFormAndNonDefaultVariantNeverAskTheLane)
+		TEST_METHOD(DeviceFormAndNonDefaultVariantNeverAskTheLane)
 		{
 			SkeletonMemo m;
 			std::atomic<int> calls{ 0 };
@@ -691,11 +687,7 @@ namespace SkeletonCoreContextTestsNs
 			Assert::IsTrue(b.cpu[0] == uint8_t(0xA5 ^ 0xFF), L"pinned past the release");
 		}
 
-		// Category Cpu: the name says GPU (the Gpu acquire form), the body is hardware-free (a fake texture handle; no device).
-		BEGIN_TEST_METHOD_ATTRIBUTE(GpuAndRenderBoundFillsAreRefusedOffTheRenderThread)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(GpuAndRenderBoundFillsAreRefusedOffTheRenderThread)
+		TEST_METHOD(DeviceAndRenderBoundFillsAreRefusedOffTheRenderThread)
 		{
 			SkeletonMemo m;
 			m.SetRenderThread(std::this_thread::get_id());
@@ -1311,7 +1303,7 @@ namespace SkeletonCoreContextTestsNs
 		}
 	};
 
-	TEST_CLASS(MemoGpuGrantWithoutLaneTests)
+	TEST_CLASS(MemoDeviceGrantWithoutLaneTests)
 	{
 	public:
 		TEST_METHOD(PlanGrantsOrRefusesByTheLedgerRule)

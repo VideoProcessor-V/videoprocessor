@@ -664,10 +664,10 @@ namespace VideoProcessorTest
 		{
 			RunTimestamp ts;
 			ts.year = 2026; ts.month = 10; ts.day = 17; ts.hour = 9; ts.minute = 5; ts.second = 3;
-			const RunFolder f = BuildRunFolder("C:\\Videoprocessor\\vp", "Barco FL35 / main", ts);
+			const RunFolder f = BuildRunFolder("C:\\Videoprocessor\\vp", "Cinema Projector / main", ts);
 			Assert::AreEqual(std::string("C:\\Videoprocessor\\vp\\luts\\calibration\\index.json"), f.indexJson);
-			Assert::AreEqual(std::string("C:\\Videoprocessor\\vp\\luts\\calibration\\Barco_FL35___main\\20261017-090503"), f.runDir);
-			Assert::AreEqual(std::string("luts/calibration/Barco_FL35___main/20261017-090503/calibration_p3_d65.cube"),
+			Assert::AreEqual(std::string("C:\\Videoprocessor\\vp\\luts\\calibration\\Cinema_Projector___main\\20261017-090503"), f.runDir);
+			Assert::AreEqual(std::string("luts/calibration/Cinema_Projector___main/20261017-090503/calibration_p3_d65.cube"),
 				f.cubeConfigValue[1]);
 			Assert::AreEqual(f.runDir + "\\raw.jsonl", f.rawJournal);
 			Assert::AreEqual(f.runDir + "\\display_profile.cfg", f.displayProfile);
@@ -682,14 +682,14 @@ namespace VideoProcessorTest
 			Assert::IsTrue(v.gamut == DisplayGamut::Bt2020);   // the simulated narrow-band primaries
 			const double gamma = EffectiveGamma(c.model);
 			Assert::IsTrue(gamma > 2.1 && gamma < 2.4);
-			const std::string text = FormatDisplayProfile("FL35", v);
-			for (const char* key : { "[display.FL35]", "peak_nits: ", "black_nits: ", "eotf: ", "gamut: bt2020",
+			const std::string text = FormatDisplayProfile("Projector", v);
+			for (const char* key : { "[display.Projector]", "peak_nits: ", "black_nits: ", "eotf: ", "gamut: bt2020",
 				"link_bit_depth: 8", "dynamic_mapping: off", "output_fingerprint: 1920x1080@23.976" })
 				Assert::IsTrue(text.find(key) != std::string::npos);
 			// It parses as a VP configuration document.
 			ConfigEditorCore::ConfigDocument doc;
 			doc.LoadBytes(L"display_profile.cfg", text);
-			Assert::AreEqual(std::string("8"), doc.Get("display.FL35", "link_bit_depth"));
+			Assert::AreEqual(std::string("8"), doc.Get("display.Projector", "link_bit_depth"));
 		}
 
 		TEST_METHOD(ConfigEditsAreKeyOnly)
@@ -733,7 +733,7 @@ namespace VideoProcessorTest
 			results.compensationEotf = 2.36;
 			std::vector<ConfigEdit> edits = LedEdits(results, "projector.Default");
 			RunTimestamp ts;
-			const RunFolder folder = BuildRunFolder("C:\\vp", "FL35", ts);
+			const RunFolder folder = BuildRunFolder("C:\\vp", "Projector", ts);
 			const bool slots[3] = { true, true, false };
 			const std::vector<ConfigEdit> lutEdits = LutSlotEdits("vprenderer.color.Rec709", folder, slots);
 			edits.insert(edits.end(), lutEdits.begin(), lutEdits.end());
@@ -794,7 +794,7 @@ namespace VideoProcessorTest
 			for (size_t i = 0; i < updated.size(); ++i)
 				if (updated[i] == '\n') Assert::IsTrue(i > 0 && updated[i - 1] == '\r');
 			Assert::AreEqual(std::string("92"), doc.Get("projector.Default", "led_latency_ms"));
-			Assert::AreEqual(std::string("luts/calibration/FL35/19700101-000000/calibration_bt709.cube"),
+			Assert::AreEqual(std::string("luts/calibration/Projector/19700101-000000/calibration_bt709.cube"),
 				doc.Get("vprenderer.color.Rec709", "calibration_lut_bt709"));
 			Assert::AreEqual(std::string("keep me"), doc.Get("unknown.section", "something_unknown"));
 			// The produced values pass the LED drive's parser.

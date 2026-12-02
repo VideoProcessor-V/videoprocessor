@@ -2,6 +2,8 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/modules/drive/led_compensation/LedController.h>
+#include <VP-V/modules/drive/projector_control/ProjectorDriver.h>
+#include <VP-V/tests/support/LedDriveTestSupport.h>
 
 #include <cstdint>
 #include <cstdlib>
@@ -502,6 +504,85 @@ namespace VideoProcessorTest
 			stats.apl = 70;
 			stats.maximum = 205; // counts as a highlight at 200
 			Assert::AreEqual(51, controller.Tick(stats).contrast);
+		}
+
+		// P7-18 (05-#25): 200-frame synthetic brightness ramp wire-parity integration test:
+		// verifies ScriptController commands translate 1:1 to exact Barco ASCII wire frames
+		// (:LPW1<n>\r and :CNTR<n>\r) through BarcoAsciiDriver on deterministic TestClock,
+		// with a negative control proving wrong highlight threshold diverges cleanly.
+		TEST_METHOD(ScriptControllerWireParityOn200FrameBrightnessRamp)
+		{
+			auto projector = std::make_shared<FakeProjector>();
+			projector->light = 255;
+			projector->contrast = 50;
+			TestClock clock;
+			ProjectorConfig portCfg = FastBarcoPortConfig();
+			projector->clock = clock.clock;
+			auto driver = CreateProjectorDriver("barco_ascii", portCfg,
+				[projector] { return std::make_unique<FakePort>(projector); }, clock);
+			std::string err;
+			bool opened = false;
+			Assert::IsTrue(clock.During([&] { opened = driver->Open(err); }));
+			Assert::IsTrue(opened, std::wstring(err.begin(), err.end()).c_str());
+
+			LedDriveConfig cfg;
+			ScriptController controller(cfg);
+			controller.Reset(255, 50);
+
+			// Negative control controller with altered highlight threshold on exact same 200-frame ramp.
+			LedDriveConfig altCfg = cfg;
+			altCfg.scriptHighlightCode = 250; // ignores 225 highlights
+			ScriptController altController(altCfg);
+			altController.Reset(255, 50);
+
+			std::vector<std::string> expectedWire;
+			int highlightDivergences = 0;
+			for (int frame = 0; frame < 200; ++frame)
+			{
+				// Synthetic 200-frame brightness ramp: dark (10) -> mid (65) -> bright (130) -> highlight dip -> dark (15).
+				FrameStats stats;
+				if (frame < 50)
+					stats.apl = 10.0 + frame * 1.1;
+				else if (frame < 100)
+					stats.apl = 65.0 + (frame - 50) * 1.3;
+				else if (frame < 150)
+					stats.apl = 130.0 - (frame - 100) * 2.2;
+				else
+					stats.apl = 20.0 - (frame - 150) * 0.2;
+				stats.maximum = (frame >= 110 && frame < 130) ? 225 : static_cast<int>(stats.apl + 15.0);
+
+				const ControllerOutput out = controller.Tick(stats);
+				const ControllerOutput altOut = altController.Tick(stats);
+				if (out.contrast != altOut.contrast)
+					++highlightDivergences;
+
+				if (out.lightCommand >= 0)
+				{
+					Assert::IsTrue(driver->SendScript("LPW1", out.lightCommand));
+					expectedWire.push_back(":LPW1" + std::to_string(out.lightCommand) + "\r");
+				}
+				for (const auto& step : out.contrastSchedule)
+				{
+					Assert::IsTrue(driver->SendScript("CNTR", step.contrast));
+					expectedWire.push_back(":CNTR" + std::to_string(step.contrast) + "\r");
+				}
+			}
+			driver->Close();
+
+			// Extract every LPW1 / CNTR command sent to the projector (ignoring startup queries/ECHO).
+			std::vector<std::string> actualWire;
+			for (const auto& w : projector->Writes())
+			{
+				if ((w.rfind(":LPW1", 0) == 0 || w.rfind(":CNTR", 0) == 0) && w.find('?') == std::string::npos)
+					actualWire.push_back(w);
+			}
+			Assert::IsTrue(expectedWire.size() > 20, L"200-frame ramp must emit substantial LPW1/CNTR wire traffic");
+			Assert::AreEqual(expectedWire.size(), actualWire.size(), L"exact wire command count parity");
+			for (size_t i = 0; i < expectedWire.size(); ++i)
+				Assert::AreEqual(expectedWire[i], actualWire[i],
+					(L"wire command mismatch at index " + std::to_wstring(i)).c_str());
+			Assert::IsTrue(highlightDivergences > 0,
+				L"negative control: altered highlight threshold must diverge on highlight frames");
 		}
 	};
 }

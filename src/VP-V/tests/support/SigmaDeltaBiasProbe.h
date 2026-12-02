@@ -30,12 +30,12 @@ namespace SigmaDeltaBiasProbe
 	{
 		const char* name;
 		bool full;
-		int colorDepth;   // 8 = 8-in-10 (the FL35 link), 10 = true 10-bit
+		int colorDepth;   // 8 = 8-in-10 link, 10 = true 10-bit
 	};
 
 	inline std::vector<Mode> Modes()
 	{
-		return { { "8-in-10 limited (FL35)", false, 8 }, { "8-in-10 full", true, 8 },
+		return { { "8-in-10 limited", false, 8 }, { "8-in-10 full", true, 8 },
 			{ "10-bit limited", false, 10 }, { "10-bit full", true, 10 } };
 	}
 

@@ -256,6 +256,14 @@ namespace VideoProcessorTest
 			Assert::IsFalse(source.empty());
 			std::string reason;
 			Assert::IsTrue(CustomHookChain::ExpandVpIncludes(source, reason) && reason.empty());
+			CustomHookChain::TemplateValues tv;
+			tv.outputWidth = 1920;
+			tv.outputHeight = 1080;
+			tv.sourceWidth = 1920;
+			tv.sourceHeight = 1080;
+			tv.sigmaDeltaGrids = true;
+			Assert::IsTrue(CustomHookChain::ApplyTemplates(source, tv, {}, reason) && reason.empty(),
+				L"template substitution for Temporal sigma-delta.glsl must succeed");
 			const pl_hook* hook = pl_mpv_user_shader_parse(fixture.Gpu(), source.data(), source.size());
 			Assert::IsNotNull(hook, L"expanded Temporal sigma-delta.glsl must parse cleanly in libplacebo");
 			pl_mpv_user_shader_destroy(&hook);

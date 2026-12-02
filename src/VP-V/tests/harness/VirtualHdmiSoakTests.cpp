@@ -1315,6 +1315,7 @@ namespace VideoProcessorTest
 	{
 	public:
 		BEGIN_TEST_METHOD_ATTRIBUTE(VirtualHdmiLivingRoomChaos500FrameSoak)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(VirtualHdmiLivingRoomChaos500FrameSoak)
@@ -2218,6 +2219,7 @@ namespace VideoProcessorTest
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(VirtualHdmiPhase6ToggleStarvationAndSweepSoak)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(VirtualHdmiPhase6ToggleStarvationAndSweepSoak)

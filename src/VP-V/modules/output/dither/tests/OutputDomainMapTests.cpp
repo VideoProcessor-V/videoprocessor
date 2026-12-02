@@ -247,9 +247,6 @@ namespace OutputDomainMapTestsNs
 		// GEM-SD-VECTORS MUST-6 adversarial test: MapVector MUST reject non-finite displacements (NaN, +-Inf) in vx/vy
 		// and finite displacements that overflow or invalidate the endpoint, returning valid == false, inside == false,
 		// and finite zero displacement (0.0, 0.0) so NaN/Inf never propagates downstream.
-		BEGIN_TEST_METHOD_ATTRIBUTE(MapVectorRejectsNonFiniteDisplacementAndEndpoint)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(MapVectorRejectsNonFiniteDisplacementAndEndpoint)
 		{
 			const Config c = Letterbox();   // active (0,140)-(1920,940) -> output (0,280)-(3840,1880), 2x scale
