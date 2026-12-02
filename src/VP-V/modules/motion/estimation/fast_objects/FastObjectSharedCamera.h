@@ -52,6 +52,17 @@ namespace FastObjects
 		io.camNextUsable = false;
 		io.camSigmaPx = 0.0;
 		io.dynamicTextureVeto = false;
+		io.p7BlockResX = nullptr;
+		io.p7BlockResY = nullptr;
+		io.p7BlockModelX = nullptr;
+		io.p7BlockModelY = nullptr;
+		io.p7BlockLabels = nullptr;
+		io.p7BlockExcluded = nullptr;
+		io.p7GridW = 0;
+		io.p7GridH = 0;
+		io.p7BlockSrcPx = 16.0;
+		io.p7AbsThresholdPx = 0.0f;
+		io.p7RelThreshold = 0.0f;
 		double sigma = 0.0;
 
 		const bool prevMatches = prev != nullptr && prev->pairFrom == prevFrom && prev->pairTo == prevTo;
@@ -65,6 +76,34 @@ namespace FastObjects
 				io.camPrevUsable = true;
 				v.prevUsable = true;
 				sigma = std::fmax(sigma, SharedCameraSigmaPx(*prev));
+
+				if (prev->blocks)
+				{
+					const CameraModel::BlockData& b = *prev->blocks;
+					if (b.gridW > 0 && b.gridH > 0)
+					{
+						const size_t n = static_cast<size_t>(b.gridW) * static_cast<size_t>(b.gridH);
+						io.p7GridW = b.gridW;
+						io.p7GridH = b.gridH;
+						io.p7BlockSrcPx = (b.blockSize > 0.0) ? b.blockSize : 16.0;
+						io.p7AbsThresholdPx = static_cast<float>(b.absThresholdPx);
+						io.p7RelThreshold = static_cast<float>(b.relThreshold);
+						if (b.resX.size() >= n && b.resY.size() >= n)
+						{
+							io.p7BlockResX = b.resX.data();
+							io.p7BlockResY = b.resY.data();
+						}
+						if (b.modelX.size() >= n && b.modelY.size() >= n)
+						{
+							io.p7BlockModelX = b.modelX.data();
+							io.p7BlockModelY = b.modelY.data();
+						}
+						if (b.label.size() >= n)
+							io.p7BlockLabels = b.label.data();
+						if (b.excluded.size() >= n)
+							io.p7BlockExcluded = b.excluded.data();
+					}
+				}
 			}
 			else
 			{

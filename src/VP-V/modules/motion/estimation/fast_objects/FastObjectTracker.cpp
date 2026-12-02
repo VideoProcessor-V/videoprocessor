@@ -14,12 +14,36 @@
 
 namespace FastObjects
 {
-	FastObjectTracker::FastObjectTracker() = default;
+	FastObjectTracker::FastObjectTracker()
+	{
+		dormantScoutCumCam_ = IdentityHomography();
+	}
 
 	void FastObjectTracker::Reserve(int residualW, int residualH, int guardGridW, int guardGridH, int maxRefinePatch)
 	{
 		residualWs_.Reserve(residualW, residualH, guardGridW, guardGridH);
 		refineWs_.Reserve(maxRefinePatch);
+		if (residualW >= 4 && residualH >= 4)
+		{
+			const int q4W = residualW / 2;
+			const int q4H = residualH / 2;
+			const size_t q4N = static_cast<size_t>(q4W) * static_cast<size_t>(q4H);
+			q4Prev_.reserve(q4N);
+			q4Cur_.reserve(q4N);
+			q4Next_.reserve(q4N);
+			q4Ws_.Reserve(q4W, q4H, guardGridW, guardGridH);
+		}
+		if (guardGridW > 0 && guardGridH > 0)
+		{
+			const size_t gn = static_cast<size_t>(guardGridW) * static_cast<size_t>(guardGridH);
+			p7ScoutOutlier_.reserve(gn);
+			p7ScoutSpeeds_.reserve(gn);
+			p7ScoutVisited_.reserve(gn);
+		}
+		p7ScoutQueue_.reserve(64u);
+		p7ScoutComp_.reserve(64u);
+		p7ScoutFound_.reserve(16u);
+		tilePlanScratch_.reserve(kMaxActiveTilesHardCap);
 	}
 
 	void FastObjectTracker::SetBudgetTier(SchedulerMode tier)
@@ -29,12 +53,110 @@ namespace FastObjects
 			currentMode_ = tier;
 	}
 
+	void FastObjectTracker::ClearDormantScoutPrev()
+	{
+		dormantScoutPrevCount_ = 0u;
+		dormantScoutPrevFrame_ = 0u;
+		dormantScoutPrevTimeSec_ = 0.0;
+		hasDormantScoutPrev_ = false;
+		dormantScoutCumCam_ = IdentityHomography();
+		dormantScoutCumCamFrame_ = 0u;
+		dormantScoutCumCamSigma2_ = 0.0;
+		dormantScoutCumCamValid_ = false;
+	}
+
+	void FastObjectTracker::StoreDormantScoutPrev(
+		uint64_t frameIndex,
+		double timestampSec,
+		const DormantScoutCandidate* cands,
+		uint32_t count)
+	{
+		const uint32_t keep = std::min<uint32_t>(count, kMaxDormantScoutClusters);
+		dormantScoutPrevCount_ = keep;
+		for (uint32_t i = 0u; i < keep; ++i)
+			dormantScoutPrev_[i] = cands[i];
+		dormantScoutPrevFrame_ = frameIndex;
+		dormantScoutPrevTimeSec_ = timestampSec;
+		hasDormantScoutPrev_ = (keep > 0u);
+		dormantScoutCumCam_ = IdentityHomography();
+		dormantScoutCumCamFrame_ = frameIndex;
+		dormantScoutCumCamSigma2_ = 0.0;
+		dormantScoutCumCamValid_ = hasDormantScoutPrev_;
+	}
+
+	void FastObjectTracker::AdvanceDormantScoutCam(uint64_t frameIndex, const ResidualInput& in)
+	{
+		if (!hasDormantScoutPrev_ || frameIndex <= dormantScoutCumCamFrame_)
+			return;
+		if (!in.camPrevUsable)
+		{
+			dormantScoutCumCamValid_ = false;
+			dormantScoutCumCamFrame_ = frameIndex;
+			return;
+		}
+		if (!dormantScoutCumCamValid_)
+		{
+			dormantScoutCumCamFrame_ = frameIndex;
+			return;
+		}
+		const uint64_t steps = std::min<uint64_t>(frameIndex - dormantScoutCumCamFrame_, kDormantHeartbeatMaxFrames);
+		const double sig = std::fmax(0.0, in.camSigmaPx);
+		for (uint64_t s = 0u; s < steps; ++s)
+		{
+			bool ok = false;
+			dormantScoutCumCam_ = ComposeHomography(in.camPrevToCur, dormantScoutCumCam_, &ok);
+			if (!ok)
+			{
+				dormantScoutCumCamValid_ = false;
+				break;
+			}
+			dormantScoutCumCamSigma2_ += sig * sig;
+		}
+		dormantScoutCumCamFrame_ = frameIndex;
+	}
+
+	bool FastObjectTracker::ComputeEffectiveDormantScoutCam(
+		uint64_t frameIndex,
+		const ResidualInput& in,
+		CameraModel::Params& outCam,
+		double& outSigmaPx) const
+	{
+		outCam = IdentityHomography();
+		outSigmaPx = std::fmax(0.0, in.camSigmaPx);
+		if (!hasDormantScoutPrev_)
+			return false;
+		if (frameIndex == dormantScoutCumCamFrame_)
+		{
+			outCam = dormantScoutCumCam_;
+			outSigmaPx = std::fmax(std::sqrt(std::fmax(0.0, dormantScoutCumCamSigma2_)), std::fmax(0.0, in.camSigmaPx));
+			return dormantScoutCumCamValid_;
+		}
+		if (!dormantScoutCumCamValid_ || !in.camPrevUsable || frameIndex < dormantScoutCumCamFrame_)
+			return false;
+		CameraModel::Params cur = dormantScoutCumCam_;
+		double sig2 = dormantScoutCumCamSigma2_;
+		const uint64_t steps = std::min<uint64_t>(frameIndex - dormantScoutCumCamFrame_, kDormantHeartbeatMaxFrames);
+		const double sig = std::fmax(0.0, in.camSigmaPx);
+		for (uint64_t s = 0u; s < steps; ++s)
+		{
+			bool ok = false;
+			cur = ComposeHomography(in.camPrevToCur, cur, &ok);
+			if (!ok)
+				return false;
+			sig2 += sig * sig;
+		}
+		outCam = cur;
+		outSigmaPx = std::fmax(std::sqrt(std::fmax(0.0, sig2)), sig);
+		return true;
+	}
+
 	void FastObjectTracker::ResetScene()
 	{
 		trajectory_.ResetScene();
 		quietFrames_ = 0;
 		dormantTick_ = 0;
 		prevFrameWasOverflow_ = false;
+		ClearDormantScoutPrev();
 		stageARingCount_ = 0;
 		for (int i = 0; i < kWindowRingCapacity; ++i)
 			stageARing_[i] = StageADiagRecord{};
@@ -58,6 +180,14 @@ namespace FastObjects
 		if (cfg.dormantIdleFrames > 0u)
 			return cfg.dormantIdleFrames;
 		return FramesForSeconds(cfg.dormantIdleSec, dtSec, 1u, 1u << 20);
+	}
+
+	uint32_t FastObjectTracker::DormantHeartbeatFramesFor(const Config& cfg, double dtSec)
+	{
+		if (cfg.dormantHeartbeatFrames > 0u)
+			return cfg.dormantHeartbeatFrames;
+		return FramesForSeconds(cfg.dormantHeartbeatSec, dtSec,
+			kDormantHeartbeatMinFrames, kDormantHeartbeatMaxFrames);
 	}
 
 	void FastObjectTracker::NotePushed(uint64_t frameIndex)
@@ -127,8 +257,670 @@ namespace FastObjects
 		out.diag.usedNoiseStandIn = d.usedNoiseStandIn;
 		out.diag.detectionLagFrames = d.detectionLagFrames;
 		out.diag.noiseSigmaEst = d.noiseSigmaEst;
+		out.diag.activeTileCount = d.activeTileCount;
+		out.diag.activeTileCap = d.activeTileCap;
+		out.diag.tilesDroppedCap = d.tilesDroppedCap;
+		out.diag.activeTilesCapped = d.activeTilesCapped;
+		out.diag.tileOnlyActiveUsed = d.tileOnlyActiveUsed;
+		out.diag.dormantP7ScoutUsed = d.dormantP7ScoutUsed;
+		out.diag.dormantQ4Heartbeat = d.dormantQ4Heartbeat;
+		out.diag.p8SplitRecoveries = d.p8SplitRecoveries;
+		out.diag.largeBallNvofAccepted = d.largeBallNvofAccepted;
 		out.diag.clutterOverflowCount = totalClutterOverflows_;
 		out.diag.quietFrames = quietFrames_;
+	}
+
+	uint32_t FastObjectTracker::ScoutP7OutlierClusters(
+		const Config& cfg,
+		const ResidualInput& in,
+		DormantScoutCandidate* outClusters,
+		uint32_t cap) const
+	{
+		if (!cfg.enableDormantP7Scout || !outClusters || cap == 0u ||
+			!in.p7BlockResX || !in.p7BlockResY ||
+			in.p7GridW <= 0 || in.p7GridH <= 0 || !(in.p7BlockSrcPx > 0.0))
+		{
+			return 0u;
+		}
+
+		const int gw = in.p7GridW;
+		const int gh = in.p7GridH;
+		const size_t gn = static_cast<size_t>(gw) * static_cast<size_t>(gh);
+		CameraModel::Rect pic = in.picture;
+		if (pic.Empty() && in.width > 0 && in.height > 0 && in.sourceScale > 0.0f)
+		{
+			pic.left = 0;
+			pic.top = 0;
+			pic.right = static_cast<int>(std::lround(static_cast<double>(in.width) * static_cast<double>(in.sourceScale)));
+			pic.bottom = static_cast<int>(std::lround(static_cast<double>(in.height) * static_cast<double>(in.sourceScale)));
+		}
+		const double picH = pic.Empty() ? static_cast<double>(gh) * in.p7BlockSrcPx : static_cast<double>(pic.Height());
+		const double maxMinorDiam = cfg.maxMinorAxisFrac * picH;
+		const double baseLargeArea = (kPi / 4.0) * maxMinorDiam * maxMinorDiam;
+		const double maxScoutArea = cfg.enableLargeBallNvofGate ? (4.0 * baseLargeArea) : baseLargeArea;
+		const double blockArea = in.p7BlockSrcPx * in.p7BlockSrcPx;
+		const double absFloor = LargeBallNvofSpeedFloorPx(in);
+
+		p7ScoutOutlier_.assign(gn, 0u);
+		p7ScoutSpeeds_.assign(gn, 0.0f);
+		for (size_t i = 0; i < gn; ++i)
+		{
+			if (in.p7BlockExcluded && in.p7BlockExcluded[i] != 0u)
+				continue;
+			if (in.p7BlockLabels && in.p7BlockLabels[i] == static_cast<uint8_t>(CameraModel::Label::Overlay))
+				continue;
+			const double rx = static_cast<double>(in.p7BlockResX[i]);
+			const double ry = static_cast<double>(in.p7BlockResY[i]);
+			if (!CameraModel::IsFiniteBits(rx) || !CameraModel::IsFiniteBits(ry))
+				continue;
+			const double spd = std::hypot(rx, ry);
+			double modelSpd = 0.0;
+			if (in.p7BlockModelX && in.p7BlockModelY)
+			{
+				const double mx = static_cast<double>(in.p7BlockModelX[i]);
+				const double my = static_cast<double>(in.p7BlockModelY[i]);
+				if (CameraModel::IsFiniteBits(mx) && CameraModel::IsFiniteBits(my))
+					modelSpd = std::hypot(mx, my);
+			}
+			const double thresh = std::fmax(absFloor, static_cast<double>(in.p7RelThreshold) * modelSpd);
+			const bool labelObj = (in.p7BlockLabels && in.p7BlockLabels[i] == static_cast<uint8_t>(CameraModel::Label::Object));
+			if (spd >= thresh || (labelObj && spd >= 0.5 * absFloor))
+			{
+				p7ScoutOutlier_[i] = 1u;
+				p7ScoutSpeeds_[i] = static_cast<float>(spd);
+			}
+		}
+
+		// Build a view aligned to p7 grid for P8NvofEdgeDiscontinuous.
+		ResidualInput p7View = in;
+		p7View.guardGridW = gw;
+		p7View.guardGridH = gh;
+		p7View.guardBlockSrcPx = in.p7BlockSrcPx;
+
+		p7ScoutVisited_.assign(gn, 0u);
+		p7ScoutQueue_.clear();
+		p7ScoutComp_.clear();
+		p7ScoutFound_.clear();
+
+		const int dx4[4] = { -1, 1, 0, 0 };
+		const int dy4[4] = { 0, 0, -1, 1 };
+
+		for (int by = 0; by < gh; ++by)
+		{
+			for (int bx = 0; bx < gw; ++bx)
+			{
+				const size_t start = static_cast<size_t>(by) * static_cast<size_t>(gw) + static_cast<size_t>(bx);
+				if (p7ScoutOutlier_[start] == 0u || p7ScoutVisited_[start] != 0u)
+					continue;
+				p7ScoutQueue_.clear();
+				p7ScoutComp_.clear();
+				p7ScoutVisited_[start] = 1u;
+				p7ScoutQueue_.push_back(static_cast<int>(start));
+				size_t head = 0;
+				while (head < p7ScoutQueue_.size())
+				{
+					const int cur = p7ScoutQueue_[head++];
+					p7ScoutComp_.push_back(cur);
+					const int cx = cur % gw;
+					const int cy = cur / gw;
+					for (int k = 0; k < 4; ++k)
+					{
+						const int nx = cx + dx4[k];
+						const int ny = cy + dy4[k];
+						if (nx < 0 || nx >= gw || ny < 0 || ny >= gh)
+							continue;
+						const size_t nidx = static_cast<size_t>(ny) * static_cast<size_t>(gw) + static_cast<size_t>(nx);
+						if (p7ScoutOutlier_[nidx] == 0u || p7ScoutVisited_[nidx] != 0u)
+							continue;
+						if (cfg.enableP8NvofSplit && P8NvofEdgeDiscontinuous(p7View, cx, cy, nx, ny))
+							continue;
+						p7ScoutVisited_[nidx] = 1u;
+						p7ScoutQueue_.push_back(static_cast<int>(nidx));
+					}
+				}
+
+				const double compArea = static_cast<double>(p7ScoutComp_.size()) * blockArea;
+				if (compArea > maxScoutArea)
+					continue;
+
+				double sumW = 0.0, sumX = 0.0, sumY = 0.0;
+				float peakSpd = 0.0f;
+				for (int idx : p7ScoutComp_)
+				{
+					const double w = std::fmax(static_cast<double>(p7ScoutSpeeds_[static_cast<size_t>(idx)]), 1e-3);
+					const double sx = (static_cast<double>(idx % gw) + 0.5) * in.p7BlockSrcPx;
+					const double sy = (static_cast<double>(idx / gw) + 0.5) * in.p7BlockSrcPx;
+					sumW += w;
+					sumX += w * sx;
+					sumY += w * sy;
+					if (p7ScoutSpeeds_[static_cast<size_t>(idx)] > peakSpd)
+						peakSpd = p7ScoutSpeeds_[static_cast<size_t>(idx)];
+				}
+				if (!(sumW > 0.0))
+					continue;
+				const float centX = static_cast<float>(sumX / sumW);
+				const float centY = static_cast<float>(sumY / sumW);
+				if (!pic.Empty() && (centX < static_cast<float>(pic.left) || centX >= static_cast<float>(pic.right) ||
+					centY < static_cast<float>(pic.top) || centY >= static_cast<float>(pic.bottom)))
+					continue;
+				if (cfg.enableHotspotAutoMask && trajectory_.IsPointHotspotSuppressed(centX, centY, pic))
+					continue;
+
+				DormantScoutCandidate cand;
+				cand.cx = centX;
+				cand.cy = centY;
+				cand.radiusPx = static_cast<float>(std::sqrt(compArea / kPi));
+				cand.speedPx = peakSpd;
+				cand.peakSnr = 0.0f;
+				cand.fromP7 = true;
+				p7ScoutFound_.push_back(cand);
+			}
+		}
+
+		std::sort(p7ScoutFound_.begin(), p7ScoutFound_.end(), [](const DormantScoutCandidate& a, const DormantScoutCandidate& b) {
+			if (a.speedPx != b.speedPx)
+				return a.speedPx > b.speedPx;
+			if (a.cy != b.cy)
+				return a.cy < b.cy;
+			return a.cx < b.cx;
+		});
+
+		const uint32_t keep = std::min<uint32_t>(static_cast<uint32_t>(p7ScoutFound_.size()), cap);
+		for (uint32_t i = 0u; i < keep; ++i)
+			outClusters[i] = p7ScoutFound_[i];
+		return keep;
+	}
+
+	bool FastObjectTracker::HasConsistentDormantDisplacement(
+		const Config& cfg,
+		uint64_t frameIndex,
+		double timestampSec,
+		const ResidualInput& in,
+		double dtSec,
+		const DormantScoutCandidate* curClusters,
+		uint32_t curCount) const
+	{
+		if (!hasDormantScoutPrev_ || dormantScoutPrevCount_ == 0u || curCount == 0u || !(dtSec > 0.0))
+			return false;
+		if (frameIndex <= dormantScoutPrevFrame_ || frameIndex > dormantScoutPrevFrame_ + kDormantHeartbeatMaxFrames)
+			return false;
+		CameraModel::Rect pic = in.picture;
+		if (pic.Empty() && in.width > 0 && in.height > 0 && in.sourceScale > 0.0f)
+		{
+			pic.left = 0;
+			pic.top = 0;
+			pic.right = static_cast<int>(std::lround(static_cast<double>(in.width) * static_cast<double>(in.sourceScale)));
+			pic.bottom = static_cast<int>(std::lround(static_cast<double>(in.height) * static_cast<double>(in.sourceScale)));
+		}
+		const double picW = pic.Empty() ? static_cast<double>(std::max(1, in.width)) * std::fmax(1.0, static_cast<double>(in.sourceScale)) : static_cast<double>(pic.Width());
+		const double picCx = pic.CentreX();
+		const double picCy = pic.CentreY();
+
+		const double effDt = (timestampSec > dormantScoutPrevTimeSec_)
+			? (timestampSec - dormantScoutPrevTimeSec_)
+			: std::fmax(dtSec, static_cast<double>(frameIndex - dormantScoutPrevFrame_) * dtSec);
+		const double vMax = cfg.maxSpeedWidthFracPerSec * picW * effDt;
+
+		CameraModel::Params cumCam;
+		double cumSigmaPx = std::fmax(0.0, in.camSigmaPx);
+		const bool camValid = ComputeEffectiveDormantScoutCam(frameIndex, in, cumCam, cumSigmaPx);
+		const double camFloor = 3.0 * std::fmax(cumSigmaPx, 1.0);
+
+		for (uint32_t pi = 0u; pi < dormantScoutPrevCount_; ++pi)
+		{
+			const DormantScoutCandidate& prev = dormantScoutPrev_[pi];
+			double mappedX = static_cast<double>(prev.cx);
+			double mappedY = static_cast<double>(prev.cy);
+			if (camValid)
+			{
+				double ox = 0.0, oy = 0.0;
+				CameraModel::Apply(cumCam, mappedX - picCx, mappedY - picCy, &ox, &oy);
+				mappedX = ox + picCx;
+				mappedY = oy + picCy;
+			}
+			for (uint32_t ci = 0u; ci < curCount; ++ci)
+			{
+				const DormantScoutCandidate& cur = curClusters[ci];
+				if (prev.radiusPx > 0.0f && cur.radiusPx > 0.0f)
+				{
+					const float maxR = std::fmax(prev.radiusPx, cur.radiusPx);
+					if (std::fabs(prev.radiusPx - cur.radiusPx) > 0.5f * maxR + 1.0f)
+						continue;
+				}
+				const double dist = std::hypot(static_cast<double>(cur.cx) - mappedX, static_cast<double>(cur.cy) - mappedY);
+				const double rMin = std::fmax(1.0, static_cast<double>(std::fmin(prev.radiusPx, cur.radiusPx)));
+				const double vMin = (prev.fromP7 && cur.fromP7 && in.p7BlockSrcPx > 0.0)
+					? std::fmax(0.5 * in.p7BlockSrcPx, camFloor)
+					: std::fmax(2.0 * rMin, camFloor);
+				if (dist >= vMin && dist <= vMax)
+					return true;
+			}
+		}
+		return false;
+	}
+
+	bool FastObjectTracker::RunDormantQ4LumaHeartbeat(
+		const Config& cfg,
+		const ResidualInput& in,
+		ResidualOutput& outStageA,
+		DormantScoutCandidate* outClusters,
+		uint32_t& outClusterCount,
+		uint32_t clusterCap)
+	{
+		outStageA.Clear();
+		outClusterCount = 0u;
+		if (!in.lumaPrev || !in.lumaCur || !in.lumaNext || in.width <= 0 || in.height <= 0 || !(in.sourceScale > 0.0f))
+			return false;
+
+		Config q4Cfg = cfg;
+		q4Cfg.enableChromaResidual = false; // Strictly luma-only in Dormant
+
+		ResidualInput q4In = in;
+		q4In.cbPrev = q4In.cbCur = q4In.cbNext = nullptr;
+		q4In.crPrev = q4In.crCur = q4In.crNext = nullptr;
+		q4In.chromaWidth = q4In.chromaHeight = 0;
+		q4In.edgeMagMap = nullptr;
+
+		// Build compact quarter-res Q4 luma plane (scale = 4.0) whenever input is finer than Q4 and yields >= 1 cell (4x4).
+		constexpr float kQuarterResScale = 4.0f;
+		const int minInputForQ4Cell = 2 * kCellSizeHalfPx;
+		if (in.sourceScale < kQuarterResScale && in.width >= minInputForQ4Cell && in.height >= minInputForQ4Cell)
+		{
+			const int q4W = in.width / 2;
+			const int q4H = in.height / 2;
+			const size_t q4N = static_cast<size_t>(q4W) * static_cast<size_t>(q4H);
+			q4Prev_.resize(q4N);
+			q4Cur_.resize(q4N);
+			q4Next_.resize(q4N);
+
+			auto reducePlane2x = [](const float* src, int sw, int dw, int dh, std::vector<float>& dst)
+			{
+				for (int y = 0; y < dh; ++y)
+				{
+					const size_t r0 = static_cast<size_t>(y * 2) * static_cast<size_t>(sw);
+					const size_t r1 = static_cast<size_t>(y * 2 + 1) * static_cast<size_t>(sw);
+					const size_t dr = static_cast<size_t>(y) * static_cast<size_t>(dw);
+					for (int x = 0; x < dw; ++x)
+					{
+						const size_t sx = static_cast<size_t>(x * 2);
+						dst[dr + static_cast<size_t>(x)] = (src[r0 + sx] + src[r0 + sx + 1u] + src[r1 + sx] + src[r1 + sx + 1u]) / 4.0f;
+					}
+				}
+			};
+			reducePlane2x(in.lumaPrev, in.width, q4W, q4H, q4Prev_);
+			reducePlane2x(in.lumaCur, in.width, q4W, q4H, q4Cur_);
+			reducePlane2x(in.lumaNext, in.width, q4W, q4H, q4Next_);
+
+			q4In.lumaPrev = q4Prev_.data();
+			q4In.lumaCur = q4Cur_.data();
+			q4In.lumaNext = q4Next_.data();
+			q4In.width = q4W;
+			q4In.height = q4H;
+			q4In.sourceScale = in.sourceScale * 2.0f;
+			// Exact variance reduction of averaging 4 independent samples: Var_Q4 = Var_in / 4 => sigma_Q4 = sigma_in / 2.
+			if (in.uniformGrainSigma >= 0.0)
+				q4In.uniformGrainSigma = in.uniformGrainSigma * 0.5;
+			if (in.grainVarMap && in.grainGridW > 0 && in.grainGridH > 0)
+			{
+				const size_t gn = static_cast<size_t>(in.grainGridW) * static_cast<size_t>(in.grainGridH);
+				q4GrainVar_.resize(gn);
+				for (size_t i = 0; i < gn; ++i)
+					q4GrainVar_[i] = in.grainVarMap[i] / 4.0f;
+				q4In.grainVarMap = q4GrainVar_.data();
+			}
+		}
+
+		const bool ok = DetectFastObjectBlobs(q4Cfg, q4In, q4Ws_, outStageA);
+		if (!ok || outStageA.clutterOverflow)
+			return ok;
+
+		CameraModel::Rect pic = q4In.picture;
+		if (pic.Empty())
+		{
+			pic.left = 0;
+			pic.top = 0;
+			pic.right = static_cast<int>(std::lround(static_cast<double>(q4In.width) * static_cast<double>(q4In.sourceScale)));
+			pic.bottom = static_cast<int>(std::lround(static_cast<double>(q4In.height) * static_cast<double>(q4In.sourceScale)));
+		}
+
+		for (uint32_t i = 0u; i < outStageA.blobCount && outClusterCount < clusterCap; ++i)
+		{
+			const BlobCandidate& b = outStageA.blobs[i];
+			if (cfg.enableHotspotAutoMask && trajectory_.IsPointHotspotSuppressed(b.cx, b.cy, pic))
+				continue;
+			DormantScoutCandidate& c = outClusters[outClusterCount++];
+			c.cx = b.cx;
+			c.cy = b.cy;
+			c.radiusPx = b.radiusPx;
+			c.peakSnr = b.peakSnr;
+			c.speedPx = 0.0f;
+			c.fromP7 = false;
+		}
+
+		// Tiny P2-invisible 2-4 px puck / distant golf ball wake check: a 3 px puck fits inside 1 single Q4 sample
+		// (4x4 src px) and may have area == 1 < EffectiveMinBlobAreaSamples(2). Inspect active Q4 cells for an
+		// isolated >= kIsolatedWakeSigma (6 sigma) non-hotspot single-sample peak!
+		if (outClusterCount == 0u && outStageA.activeCells > 0u && outStageA.activeCells <= 4u &&
+			!q4Ws_.activeCellIndices.empty())
+		{
+			const int cellW = (q4In.width + kCellSizeHalfPx - 1) / kCellSizeHalfPx;
+			const float q4Scale = q4In.sourceScale;
+			uint32_t peakCount = 0u;
+			float bestSnr = 0.0f;
+			float bestCx = 0.0f, bestCy = 0.0f;
+			for (uint32_t cidx : q4Ws_.activeCellIndices)
+			{
+				const int cy = static_cast<int>(cidx) / cellW;
+				const int cx = static_cast<int>(cidx) % cellW;
+				const int y0 = cy * kCellSizeHalfPx;
+				const int y1 = std::min(y0 + kCellSizeHalfPx, q4In.height);
+				const int x0 = cx * kCellSizeHalfPx;
+				const int x1 = std::min(x0 + kCellSizeHalfPx, q4In.width);
+				for (int hy = y0; hy < y1; ++hy)
+				{
+					for (int hx = x0; hx < x1; ++hx)
+					{
+						const size_t idx = static_cast<size_t>(hy) * static_cast<size_t>(q4In.width) + static_cast<size_t>(hx);
+						const float absZ = std::fabs(q4Ws_.zMapY[idx]);
+						if (absZ < static_cast<float>(kIsolatedWakeSigma))
+							continue;
+						const float sx = (static_cast<float>(hx) + 0.5f) * q4Scale;
+						const float sy = (static_cast<float>(hy) + 0.5f) * q4Scale;
+						if (cfg.enableHotspotAutoMask && trajectory_.IsPointHotspotSuppressed(sx, sy, pic))
+							continue;
+						++peakCount;
+						if (absZ > bestSnr)
+						{
+							bestSnr = absZ;
+							bestCx = sx;
+							bestCy = sy;
+						}
+					}
+				}
+			}
+			if (peakCount >= 1u && peakCount <= 4u && bestSnr >= static_cast<float>(kIsolatedWakeSigma) && outClusterCount < clusterCap)
+			{
+				DormantScoutCandidate& c = outClusters[outClusterCount++];
+				c.cx = bestCx;
+				c.cy = bestCy;
+				c.radiusPx = 0.5f * q4Scale;
+				c.peakSnr = bestSnr;
+				c.speedPx = 0.0f;
+				c.fromP7 = false;
+			}
+		}
+		return true;
+	}
+
+	GpuDispatchAction FastObjectTracker::ConfigureGpuInput(
+		const Config& cfg,
+		const TrackerFrameInput& in,
+		GpuResidualInput& gpuIn,
+		GpuDispatchPlan& outPlan) const
+	{
+		outPlan = GpuDispatchPlan{};
+		gpuIn.activeTiles = nullptr;
+		gpuIn.activeTileCount = 0u;
+		gpuIn.totalRequestedTiles = 0u;
+
+		if (CheckFastOffGate(cfg, nullptr))
+		{
+			outPlan.action = GpuDispatchAction::SkipOff;
+			return outPlan.action;
+		}
+
+		const uint32_t idleFrames = DormantIdleFramesFor(cfg, in.dtFromPrevSec);
+		const bool budgetDormant = (budgetTier_ == SchedulerMode::Dormant);
+		const bool hasLockedTracks = trajectory_.HasConfirmedOrCoastingTracks();
+		const bool wantDormant = budgetDormant ||
+			(cfg.enableDormantScheduler && currentMode_ == SchedulerMode::Dormant && !hasLockedTracks) ||
+			(cfg.enableDormantScheduler && idleFrames > 0u && quietFrames_ >= idleFrames && !hasLockedTracks);
+
+		if (wantDormant)
+		{
+			const bool skipAllowed = budgetDormant || cfg.dormantSkipAlternateFrames;
+			// H4-A: PrePush skips every odd dormantTick_ under budget/alternate-frame shedding -> avoid wasted GPU dispatch!
+			if (skipAllowed && ((dormantTick_ & 1u) != 0u))
+			{
+				gpuIn.dormantCoarseMode = true;
+				gpuIn.forceLumaOnly = true;
+				outPlan.dormantQ4Heartbeat = false;
+				outPlan.action = GpuDispatchAction::ScoutP7OnlyNoGpu;
+				return outPlan.action;
+			}
+
+			const bool hasP7 = cfg.enableDormantP7Scout &&
+				in.residual.p7BlockResX != nullptr && in.residual.p7BlockResY != nullptr &&
+				in.residual.p7GridW > 0 && in.residual.p7GridH > 0;
+			bool p7WakeNow = false;
+			if (hasP7)
+			{
+				DormantScoutCandidate p7Scouts[kMaxDormantScoutClusters];
+				const uint32_t p7Count = ScoutP7OutlierClusters(cfg, in.residual, p7Scouts, kMaxDormantScoutClusters);
+				p7WakeNow = (p7Count > 0u && p7Count <= 4u &&
+					HasConsistentDormantDisplacement(cfg, in.frameIndex, in.timestampSec, in.residual, in.dtFromPrevSec, p7Scouts, p7Count));
+				outPlan.dormantP7ScoutUsed = true;
+			}
+			if (!p7WakeNow)
+			{
+				gpuIn.dormantCoarseMode = true;
+				gpuIn.forceLumaOnly = true; // Strictly luma-only in Dormant!
+				if (hasP7)
+				{
+					const uint32_t hbFrames = DormantHeartbeatFramesFor(cfg, in.dtFromPrevSec);
+					// Match PushFrame's post-PrePush tick parity (PrePush increments dormantTick_ before PushFrame when skipAllowed)
+					// so even hbFrames (24p/25p/30p/50p/120p) never deadlock against alternate-frame skipping!
+					const uint32_t effTick = skipAllowed ? (dormantTick_ + 1u) : dormantTick_;
+					const bool isHeartbeat = (hbFrames > 0u) && (((effTick + 1u) % hbFrames) == 0u);
+					outPlan.dormantQ4Heartbeat = isHeartbeat;
+					outPlan.action = isHeartbeat ? GpuDispatchAction::DormantQ4Luma : GpuDispatchAction::ScoutP7OnlyNoGpu;
+					return outPlan.action;
+				}
+				outPlan.dormantQ4Heartbeat = false;
+				outPlan.action = GpuDispatchAction::DormantQ4Luma;
+				return outPlan.action;
+			}
+		}
+
+		// Active tier: enable 4:2:0 / 1:1 chroma inside compact 64x64 active tiles!
+		gpuIn.dormantCoarseMode = false;
+		gpuIn.forceLumaOnly = false;
+
+		if (!cfg.enableTileOnlyActiveGpu || gpuIn.width <= 0 || gpuIn.height <= 0 || !(gpuIn.sourceScale > 0.0f))
+		{
+			outPlan.action = GpuDispatchAction::ActiveFullFrame;
+			return outPlan.action;
+		}
+
+		const uint32_t effCap = std::max<uint32_t>(1u, std::min<uint32_t>(cfg.activeTileCap, kMaxActiveTilesHardCap));   // VPV-FALLBACK none: config clamp; dropped tiles are counted (tilesDroppedCap, FallbackTileCap)
+		outPlan.tileCap = effCap;
+		gpuIn.activeTileCap = effCap;
+
+		CameraModel::Rect pic = in.residual.picture;
+		if (pic.Empty())
+		{
+			pic.left = 0;
+			pic.top = 0;
+			pic.right = static_cast<int>(std::lround(static_cast<double>(gpuIn.width) * static_cast<double>(gpuIn.sourceScale)));
+			pic.bottom = static_cast<int>(std::lround(static_cast<double>(gpuIn.height) * static_cast<double>(gpuIn.sourceScale)));
+		}
+
+		const float invScale = 1.0f / gpuIn.sourceScale;
+		tilePlanScratch_.clear();
+
+		auto addRegionTiles = [&](float cxSrc, float cySrc, float padSrc, uint32_t priority, bool wantChroma)
+		{
+			const float xMinW = (cxSrc - padSrc) * invScale;
+			const float xMaxW = (cxSrc + padSrc) * invScale;
+			const float yMinW = (cySrc - padSrc) * invScale;
+			const float yMaxW = (cySrc + padSrc) * invScale;
+			if (xMaxW < 0.0f || yMaxW < 0.0f ||
+				xMinW >= static_cast<float>(gpuIn.width) || yMinW >= static_cast<float>(gpuIn.height))
+			{
+				return;
+			}
+			const int tx0 = std::max(0, static_cast<int>(std::floor(xMinW)) / kActiveTileSamples);
+			const int tx1 = std::min((gpuIn.width - 1) / kActiveTileSamples, std::max(0, static_cast<int>(std::floor(xMaxW)) / kActiveTileSamples));
+			const int ty0 = std::max(0, static_cast<int>(std::floor(yMinW)) / kActiveTileSamples);
+			const int ty1 = std::min((gpuIn.height - 1) / kActiveTileSamples, std::max(0, static_cast<int>(std::floor(yMaxW)) / kActiveTileSamples));
+			for (int ty = ty0; ty <= ty1; ++ty)
+			{
+				for (int tx = tx0; tx <= tx1; ++tx)
+				{
+					const uint32_t ox = static_cast<uint32_t>(tx * kActiveTileSamples);
+					const uint32_t oy = static_cast<uint32_t>(ty * kActiveTileSamples);
+					bool merged = false;
+					for (GpuActiveTile& ex : tilePlanScratch_)
+					{
+						if (ex.originX == ox && ex.originY == oy)
+						{
+							if (priority < ex.priority)
+								ex.priority = priority;
+							if (cfg.enableChromaResidual && wantChroma)
+								ex.flags |= 1u;
+							merged = true;
+							break;
+						}
+					}
+					if (!merged)
+					{
+						GpuActiveTile t;
+						t.originX = ox;
+						t.originY = oy;
+						t.flags = (cfg.enableChromaResidual && wantChroma) ? 1u : 0u;
+						t.priority = priority;
+						tilePlanScratch_.push_back(t);
+					}
+				}
+			}
+		};
+
+		// Priority 0 (confirmed/coasting locked balls FIRST) & Priority 1 (tentative 2-pt tracks):
+		TrajectoryTracker::PredictedTileHint hints[kMaxTracksHardCap];
+		const uint32_t hintCount = trajectory_.CollectPredictedHints(
+			in.residual.camPrevToCur, in.residual.camPrevUsable, in.dtFromPrevSec, pic, hints, kMaxTracksHardCap);
+		for (uint32_t i = 0u; i < hintCount; ++i)
+			addRegionTiles(hints[i].cx, hints[i].cy, hints[i].padPx, hints[i].priority, hints[i].wantChroma);
+
+		// Priority 2: top compact non-hotspot P7 outlier scout clusters + fresh (<= 1 frame old) Dormant wake candidates.
+		const float cellHaloSrc = static_cast<float>(kCellSizeHalfPx) * gpuIn.sourceScale;
+		const float p7HalfBlkSrc = (in.residual.p7BlockSrcPx > 0.0)
+			? static_cast<float>(0.5 * in.residual.p7BlockSrcPx)
+			: cellHaloSrc;
+		DormantScoutCandidate p7Scouts[kMaxDormantScoutClusters];
+		const uint32_t p7Count = ScoutP7OutlierClusters(cfg, in.residual, p7Scouts, kMaxDormantScoutClusters);
+		for (uint32_t i = 0u; i < p7Count; ++i)
+		{
+			const float padSrc = std::fmax(2.0f * p7Scouts[i].radiusPx + 2.0f * cellHaloSrc, p7HalfBlkSrc + cellHaloSrc);
+			addRegionTiles(p7Scouts[i].cx, p7Scouts[i].cy, padSrc, 2u, true);
+		}
+		if (hasDormantScoutPrev_ && in.frameIndex <= dormantScoutPrevFrame_ + 1u)
+		{
+			for (uint32_t i = 0u; i < dormantScoutPrevCount_; ++i)
+			{
+				const float padSrc = std::fmax(2.0f * dormantScoutPrev_[i].radiusPx + 2.0f * cellHaloSrc, p7HalfBlkSrc + cellHaloSrc);
+				addRegionTiles(dormantScoutPrev_[i].cx, dormantScoutPrev_[i].cy, padSrc, 2u, true);
+			}
+		}
+
+		if (tilePlanScratch_.empty())
+		{
+			outPlan.action = GpuDispatchAction::ActiveFullFrame;
+			return outPlan.action;
+		}
+
+		// Guarantee locked tracks (priority 0) ALWAYS occupy the front of the tile buffer before capping!
+		std::stable_sort(tilePlanScratch_.begin(), tilePlanScratch_.end(), [](const GpuActiveTile& a, const GpuActiveTile& b) {
+			return a.priority < b.priority;
+		});
+
+		const uint32_t totalReq = static_cast<uint32_t>(tilePlanScratch_.size());
+		const uint32_t keep = std::min<uint32_t>(totalReq, effCap);
+		for (uint32_t i = 0u; i < keep; ++i)
+			outPlan.tiles[i] = tilePlanScratch_[i];
+		outPlan.tileCount = keep;
+		outPlan.totalRequestedTiles = totalReq;
+		outPlan.tilesDroppedCap = (totalReq > keep) ? (totalReq - keep) : 0u;
+		outPlan.activeTilesCapped = (outPlan.tilesDroppedCap > 0u);
+		outPlan.action = GpuDispatchAction::ActiveTileOnly;
+
+		gpuIn.activeTiles = outPlan.tiles;
+		gpuIn.activeTileCount = outPlan.tileCount;
+		gpuIn.activeTileCap = effCap;
+		gpuIn.totalRequestedTiles = totalReq;
+		return outPlan.action;
+	}
+
+	bool FastObjectTracker::StepDormantP7ScoutNoGpu(const Config& cfg, const TrackerFrameInput& in)
+	{
+		SchedulerMode activeTier = SchedulerMode::ActiveT1;
+		bool wasDormant = false;
+		const int pre = PrePush(cfg, in, activeTier, wasDormant, nullptr);
+		if (pre != 1)
+			return pre == 2;
+
+		const ResidualInput& effResidual = in.residual;
+		const bool sharedUnusable = !(effResidual.camPrevUsable && effResidual.camNextUsable);
+		const bool sharedNoise = effResidual.grainVarMap != nullptr || effResidual.uniformGrainSigma >= 0.0;
+		if (sharedUnusable || (!sharedNoise && !cfg.evaluationNoiseStandIn))
+		{
+			uint32_t reason = AbstainReason::None;
+			if (sharedUnusable) reason |= AbstainReason::NoUsableCamera;
+			if (!sharedNoise && !cfg.evaluationNoiseStandIn) reason |= AbstainReason::NoSharedNoise;
+			RecordAbstain(in, reason, currentMode_);
+			NotePushed(in.frameIndex);
+			prevFrameWasOverflow_ = false;
+			return false;
+		}
+
+		AdvanceDormantScoutCam(in.frameIndex, effResidual);
+		DormantScoutCandidate p7Clusters[kMaxDormantScoutClusters];
+		const uint32_t p7Count = ScoutP7OutlierClusters(cfg, effResidual, p7Clusters, kMaxDormantScoutClusters);
+		if (p7Count > 0u)
+			StoreDormantScoutPrev(in.frameIndex, in.timestampSec, p7Clusters, p7Count);
+		else if (hasDormantScoutPrev_ && in.frameIndex > dormantScoutPrevFrame_ + kDormantHeartbeatMaxFrames)
+			ClearDormantScoutPrev();
+
+		const bool skipAllowed = (budgetTier_ == SchedulerMode::Dormant) || cfg.dormantSkipAlternateFrames;
+		if (!skipAllowed)
+			++dormantTick_;
+		++quietFrames_;
+		currentMode_ = SchedulerMode::Dormant;
+
+		StageADiagRecord rec;
+		rec.frameIndex = in.frameIndex;
+		rec.abstainReason = effResidual.causalTwoBack ? AbstainReason::CausalNoLookAhead : AbstainReason::None;
+		rec.dormantP7ScoutUsed = true;
+		rec.dormantQ4Heartbeat = false;
+		rec.sharedCameraUnusable = false;
+		rec.usedNoiseStandIn = !sharedNoise && cfg.evaluationNoiseStandIn;
+		rec.mode = SchedulerMode::Dormant;
+		rec.valid = true;
+		RecordStageADiag(rec);
+
+		FrameObservation quietObs;
+		quietObs.frameIndex = in.frameIndex;
+		quietObs.timestampSec = in.timestampSec;
+		quietObs.dtFromPrevSec = in.dtFromPrevSec;
+		quietObs.camPrevToCur = effResidual.camPrevToCur;
+		quietObs.camPrevUsable = effResidual.camPrevUsable;
+		quietObs.camSigmaPx = effResidual.camSigmaPx;
+		quietObs.picture = effResidual.picture;
+		if (quietObs.picture.Empty() && effResidual.width > 0 && effResidual.height > 0 && effResidual.sourceScale > 0.0f)
+		{
+			quietObs.picture.left = 0;
+			quietObs.picture.top = 0;
+			quietObs.picture.right = static_cast<int>(std::lround(static_cast<double>(effResidual.width) * static_cast<double>(effResidual.sourceScale)));
+			quietObs.picture.bottom = static_cast<int>(std::lround(static_cast<double>(effResidual.height) * static_cast<double>(effResidual.sourceScale)));
+		}
+		quietObs.blobCount = 0;
+		quietObs.causalMode = effResidual.causalTwoBack;
+		quietObs.cameraBridgeOnly = false;
+		quietObs.valid = true;
+		prevFrameWasOverflow_ = false;
+		trajectory_.PushFrame(cfg, quietObs);
+		NotePushed(in.frameIndex);
+		return true;
 	}
 
 	bool FastObjectTracker::CheckFastOffGate(const Config& cfg, FastObjectTrackSet* outTrackSet) const
@@ -154,8 +946,9 @@ namespace FastObjects
 		return false;
 	}
 
-	int FastObjectTracker::PrePush(const Config& cfg, const TrackerFrameInput& in, SchedulerMode& activeTier, ResidualOutput* outStageA)
+	int FastObjectTracker::PrePush(const Config& cfg, const TrackerFrameInput& in, SchedulerMode& activeTier, bool& outWasDormant, ResidualOutput* outStageA)
 	{
+		outWasDormant = false;
 		if (outStageA)
 			outStageA->Clear();
 
@@ -242,13 +1035,19 @@ namespace FastObjects
 			return 0;
 		}
 
-		// Dormant / Active scheduler (spec C.4.1). Quiet for dormantIdleSec (M4, from the measured dt) with no active or
-		// coasting tracks -> Dormant. Audit L3: the idle Dormant scan still runs on EVERY frame (a serve / shot is seen on its
-		// first frame); alternate-frame skipping happens only when the budget forces Dormant or when explicitly configured.
+		// M9 clutter-proof Dormant / Active scheduler (spec C.4.1):
+		// Drop to Dormant whenever 0 tracks are Valid/Confirmed/Coasting for dormantIdleSec (M4, from measured dt) —
+		// stray clutter cells never reset the idle timer. Audit L3: alternate-frame full skips happen only under
+		// budget-forced Dormant or explicit dormantSkipAlternateFrames.
 		const uint32_t idleFrames = DormantIdleFramesFor(cfg, in.dtFromPrevSec);
 		const bool budgetDormant = (budgetTier_ == SchedulerMode::Dormant);
+		const bool hasLockedTracks = trajectory_.HasConfirmedOrCoastingTracks();
 		const bool wantDormant = budgetDormant ||
-			(cfg.enableDormantScheduler && idleFrames > 0u && quietFrames_ >= idleFrames && !trajectory_.HasActiveOrCoastingTracks());
+			(cfg.enableDormantScheduler && currentMode_ == SchedulerMode::Dormant && !hasLockedTracks) ||
+			(cfg.enableDormantScheduler && idleFrames > 0u && quietFrames_ >= idleFrames && !hasLockedTracks);
+		outWasDormant = wantDormant;
+		if (!wantDormant && currentMode_ == SchedulerMode::Dormant)
+			currentMode_ = activeTier;
 		if (wantDormant)
 		{
 			currentMode_ = SchedulerMode::Dormant;
@@ -256,6 +1055,7 @@ namespace FastObjects
 			const bool skipThisFrame = skipAllowed && ((dormantTick_++ & 1u) != 0u);
 			if (skipThisFrame)
 			{
+				AdvanceDormantScoutCam(in.frameIndex, in.residual);
 				++quietFrames_;
 				StageADiagRecord rec;
 				rec.frameIndex = in.frameIndex;
@@ -291,7 +1091,8 @@ namespace FastObjects
 	bool FastObjectTracker::PushFrame(const Config& cfg, const TrackerFrameInput& in, ResidualOutput* outStageA)
 	{
 		SchedulerMode activeTier = SchedulerMode::ActiveT1;
-		const int pre = PrePush(cfg, in, activeTier, outStageA);
+		bool wasDormant = false;
+		const int pre = PrePush(cfg, in, activeTier, wasDormant, outStageA);
 		if (pre != 1)
 			return pre == 2;
 
@@ -308,24 +1109,183 @@ namespace FastObjects
 
 		ResidualOutput stageA;
 		bool stageAOk = false;
+		bool dormantP7ScoutUsed = false;
+		bool dormantQ4Heartbeat = false;
+		bool wokeFromDormantByScout = false;
 		const bool sharedNoise = effResidual.grainVarMap != nullptr || effResidual.uniformGrainSigma >= 0.0;
 		if (!camReady)
+		{
 			stageA.abstainReason |= AbstainReason::NoUsableCamera;
+		}
 		else if (!sharedNoise && !cfg.evaluationNoiseStandIn)
+		{
 			stageA.abstainReason |= AbstainReason::NoSharedNoise;   // U1: the shared grain product only (no private MAD in production)
+		}
+		else if (wasDormant)
+		{
+			AdvanceDormantScoutCam(in.frameIndex, effResidual);
+			const bool hasP7Scout = cfg.enableDormantP7Scout &&
+				effResidual.p7BlockResX != nullptr && effResidual.p7BlockResY != nullptr &&
+				effResidual.p7GridW > 0 && effResidual.p7GridH > 0;
+			const bool skipAllowed = (budgetTier_ == SchedulerMode::Dormant) || cfg.dormantSkipAlternateFrames;
+
+			if (hasP7Scout)
+			{
+				dormantP7ScoutUsed = true;
+				DormantScoutCandidate p7Clusters[kMaxDormantScoutClusters];
+				const uint32_t p7Count = ScoutP7OutlierClusters(cfg, effResidual, p7Clusters, kMaxDormantScoutClusters);
+				// Evaluate BOTH P7 and Q4 against the PREVIOUS frame's dormantScoutPrev_ before updating history (H1).
+				const bool p7Wake = (p7Count > 0u && p7Count <= 4u &&
+					HasConsistentDormantDisplacement(cfg, in.frameIndex, in.timestampSec, effResidual, in.dtFromPrevSec, p7Clusters, p7Count));
+
+				if (p7Wake)
+				{
+					wokeFromDormantByScout = true;
+					StoreDormantScoutPrev(in.frameIndex, in.timestampSec, p7Clusters, p7Count);
+					// Wake immediately to Active and run full Stage A (including chroma if enabled) so frame t enters Stage B.
+					stageAOk = DetectFastObjectBlobs(cfg, effResidual, residualWs_, stageA);
+				}
+				else
+				{
+					const uint32_t hbFrames = DormantHeartbeatFramesFor(cfg, in.dtFromPrevSec);
+					const bool doQ4Heartbeat = (hbFrames > 0u) && (((dormantTick_ + 1u) % hbFrames) == 0u);
+					if (!skipAllowed)
+						++dormantTick_;
+
+					if (doQ4Heartbeat)
+					{
+						dormantQ4Heartbeat = true;
+						DormantScoutCandidate q4Clusters[kMaxDormantScoutClusters];
+						uint32_t q4Count = 0u;
+						ResidualOutput q4StageA;
+						const bool q4Ok = RunDormantQ4LumaHeartbeat(cfg, effResidual, q4StageA, q4Clusters, q4Count, kMaxDormantScoutClusters);
+						if (q4StageA.clutterOverflow)
+						{
+							if (p7Count > 0u)
+								StoreDormantScoutPrev(in.frameIndex, in.timestampSec, p7Clusters, p7Count);
+							else if (hasDormantScoutPrev_ && in.frameIndex > dormantScoutPrevFrame_ + kDormantHeartbeatMaxFrames)
+								ClearDormantScoutPrev();
+							stageA = q4StageA;
+							stageAOk = false;
+						}
+						else if (q4Ok)
+						{
+							float maxQ4Snr = 0.0f;
+							for (uint32_t i = 0u; i < q4Count; ++i)
+								if (q4Clusters[i].peakSnr > maxQ4Snr)
+									maxQ4Snr = q4Clusters[i].peakSnr;
+							const bool q4IsolatedStrong = (q4Count >= 1u && q4Count <= 2u && maxQ4Snr >= static_cast<float>(kIsolatedWakeSigma));
+							const bool q4Consistent = (q4Count > 0u && q4Count <= 4u &&
+								HasConsistentDormantDisplacement(cfg, in.frameIndex, in.timestampSec, effResidual, in.dtFromPrevSec, q4Clusters, q4Count));
+
+							// Update Dormant scout history ONCE after both P7 and Q4 consistency checks have completed.
+							if (q4Count > 0u)
+								StoreDormantScoutPrev(in.frameIndex, in.timestampSec, q4Clusters, q4Count);
+							else if (p7Count > 0u)
+								StoreDormantScoutPrev(in.frameIndex, in.timestampSec, p7Clusters, p7Count);
+							else if (hasDormantScoutPrev_ && in.frameIndex > dormantScoutPrevFrame_ + kDormantHeartbeatMaxFrames)
+								ClearDormantScoutPrev();
+
+							if (q4IsolatedStrong || q4Consistent)
+							{
+								wokeFromDormantByScout = true;
+								// Wake immediately and run full Active Stage A so tiny P2-invisible pucks enter Stage B cleanly.
+								stageAOk = DetectFastObjectBlobs(cfg, effResidual, residualWs_, stageA);
+							}
+							else
+							{
+								stageA = q4StageA;
+								stageAOk = true;
+							}
+						}
+					}
+					else
+					{
+						if (p7Count > 0u)
+							StoreDormantScoutPrev(in.frameIndex, in.timestampSec, p7Clusters, p7Count);
+						else if (hasDormantScoutPrev_ && in.frameIndex > dormantScoutPrevFrame_ + kDormantHeartbeatMaxFrames)
+							ClearDormantScoutPrev();
+
+						// 0 ms GPU / pixel-free P7 scout frame (quiet): stay asleep in Dormant without touching full-frame pixels.
+						stageA.abstainReason = effResidual.causalTwoBack ? AbstainReason::CausalNoLookAhead : AbstainReason::None;
+						stageA.causalMode = effResidual.causalTwoBack;
+						stageA.usedCameraFallback = usedCamFallback;
+						if (outStageA)
+							*outStageA = stageA;
+
+						++quietFrames_;
+						currentMode_ = SchedulerMode::Dormant;
+						StageADiagRecord rec;
+						rec.frameIndex = in.frameIndex;
+						rec.abstainReason = stageA.abstainReason;
+						rec.dormantP7ScoutUsed = true;
+						rec.dormantQ4Heartbeat = false;
+						rec.usedCameraFallback = usedCamFallback;
+						rec.sharedCameraUnusable = sharedUnusable;
+						rec.mode = SchedulerMode::Dormant;
+						rec.valid = true;
+						RecordStageADiag(rec);
+
+						FrameObservation quietObs;
+						quietObs.frameIndex = in.frameIndex;
+						quietObs.timestampSec = in.timestampSec;
+						quietObs.dtFromPrevSec = in.dtFromPrevSec;
+						quietObs.camPrevToCur = effResidual.camPrevToCur;
+						quietObs.camPrevUsable = effResidual.camPrevUsable;
+						quietObs.camSigmaPx = effResidual.camSigmaPx;
+						quietObs.picture = effResidual.picture;
+						if (quietObs.picture.Empty() && effResidual.width > 0 && effResidual.height > 0 && effResidual.sourceScale > 0.0f)
+						{
+							quietObs.picture.left = 0;
+							quietObs.picture.top = 0;
+							quietObs.picture.right = static_cast<int>(std::lround(static_cast<double>(effResidual.width) * static_cast<double>(effResidual.sourceScale)));
+							quietObs.picture.bottom = static_cast<int>(std::lround(static_cast<double>(effResidual.height) * static_cast<double>(effResidual.sourceScale)));
+						}
+						quietObs.blobCount = 0;
+						quietObs.causalMode = effResidual.causalTwoBack;
+						quietObs.usedCameraFallback = usedCamFallback;
+						quietObs.cameraBridgeOnly = false;
+						quietObs.valid = true;
+						prevFrameWasOverflow_ = false;
+						trajectory_.PushFrame(cfg, quietObs);
+						NotePushed(in.frameIndex);
+						return true;
+					}
+				}
+			}
+			else
+			{
+				// Dormant without P7 outlier map: strictly luma-only scan (never runs Cb/Cr chroma in Dormant!).
+				Config dormantCfg = cfg;
+				dormantCfg.enableChromaResidual = false;
+				ResidualInput dormantRes = effResidual;
+				dormantRes.cbPrev = dormantRes.cbCur = dormantRes.cbNext = nullptr;
+				dormantRes.crPrev = dormantRes.crCur = dormantRes.crNext = nullptr;
+				dormantRes.chromaWidth = dormantRes.chromaHeight = 0;
+				if (!skipAllowed)
+					++dormantTick_;
+				stageAOk = DetectFastObjectBlobs(dormantCfg, dormantRes, residualWs_, stageA);
+			}
+		}
 		else
+		{
 			stageAOk = DetectFastObjectBlobs(cfg, effResidual, residualWs_, stageA);
+		}
+
 		stageA.usedCameraFallback = stageA.usedCameraFallback || usedCamFallback;
 		if (outStageA)
 			*outStageA = stageA;
-		return PostStageA(cfg, in, effResidual, stageA, stageAOk, activeTier, sharedUnusable, 0u);
+		return PostStageA(cfg, in, effResidual, stageA, stageAOk, activeTier,
+			wasDormant && !wokeFromDormantByScout,
+			sharedUnusable, 0u, dormantP7ScoutUsed, dormantQ4Heartbeat, wokeFromDormantByScout, nullptr);
 	}
 
 	bool FastObjectTracker::PushFrameFromGpu(const Config& cfg, const TrackerFrameInput& in, const GpuReadbackResult& gpuCells,
 		uint64_t newestSubmittedFrame, ResidualOutput* outStageA)
 	{
 		SchedulerMode activeTier = SchedulerMode::ActiveT1;
-		const int pre = PrePush(cfg, in, activeTier, outStageA);
+		bool wasDormant = false;
+		const int pre = PrePush(cfg, in, activeTier, wasDormant, outStageA);
 		if (pre != 1)
 			return pre == 2;
 
@@ -366,11 +1326,84 @@ namespace FastObjects
 		stageA.usedNoiseStandIn = effResidual.grainVarMap == nullptr && effResidual.uniformGrainSigma < 0.0 && cfg.evaluationNoiseStandIn;
 		if (outStageA)
 			*outStageA = stageA;
-		return PostStageA(cfg, in, effResidual, stageA, stageAOk, activeTier, sharedUnusable, lag);
+
+		bool dormantP7ScoutUsed = false;
+		bool p7Wake = false;
+		if (wasDormant)
+		{
+			AdvanceDormantScoutCam(in.frameIndex, effResidual);
+			const bool hasP7 = cfg.enableDormantP7Scout &&
+				effResidual.p7BlockResX != nullptr && effResidual.p7BlockResY != nullptr &&
+				effResidual.p7GridW > 0 && effResidual.p7GridH > 0;
+			// H4-B: Mirror PushFrame's 2-frame P7 wake decision when ConfigureGpuInput dispatched Active GPU cells
+			// (!gpuCells.dormantCoarse) so valid 4-5.9 sigma small balls are never discarded by PostStageA.
+			if (hasP7 && !gpuCells.dormantCoarse)
+			{
+				dormantP7ScoutUsed = true;
+				DormantScoutCandidate p7Clusters[kMaxDormantScoutClusters];
+				const uint32_t p7Count = ScoutP7OutlierClusters(cfg, effResidual, p7Clusters, kMaxDormantScoutClusters);
+				p7Wake = (p7Count > 0u && p7Count <= 4u &&
+					HasConsistentDormantDisplacement(cfg, in.frameIndex, in.timestampSec, effResidual, in.dtFromPrevSec, p7Clusters, p7Count));
+				if (p7Wake)
+					StoreDormantScoutPrev(in.frameIndex, in.timestampSec, p7Clusters, p7Count);
+			}
+			if (!p7Wake && budgetTier_ != SchedulerMode::Dormant && !cfg.dormantSkipAlternateFrames)
+				++dormantTick_;
+		}
+
+		TileDispatchSummary tileMeta;
+		tileMeta.dispatchedTileCount = gpuCells.dispatchedTileCount;
+		tileMeta.activeTileCap = gpuCells.activeTileCap;
+		tileMeta.tilesDroppedCap = gpuCells.tilesDroppedCap;
+		tileMeta.tileOnlyActive = gpuCells.tileOnlyActive;
+		tileMeta.activeTilesCapped = gpuCells.activeTilesCapped;
+		const bool dormantQ4 = wasDormant && !p7Wake && gpuCells.dormantCoarse;
+		return PostStageA(cfg, in, effResidual, stageA, stageAOk, activeTier,
+			wasDormant && !p7Wake,
+			sharedUnusable, lag, dormantP7ScoutUsed, dormantQ4, p7Wake, &tileMeta);
+	}
+
+	bool FastObjectTracker::PushPreExtractedBlobs(const Config& cfg, const TrackerFrameInput& in, const ResidualOutput& stageA,
+		bool stageAOk, uint32_t lagFrames, const TileDispatchSummary* gpuTileMeta)
+	{
+		SchedulerMode activeTier = SchedulerMode::ActiveT1;
+		bool wasDormant = false;
+		const int pre = PrePush(cfg, in, activeTier, wasDormant, nullptr);
+		if (pre != 1)
+			return pre == 2;
+
+		const ResidualInput& effResidual = in.residual;
+		const bool sharedUnusable = !(effResidual.camPrevUsable && effResidual.camNextUsable);
+		bool ok = stageAOk;
+		ResidualOutput effStageA = stageA;
+		if (sharedUnusable && !effStageA.clutterOverflow)
+		{
+			effStageA.abstainReason |= AbstainReason::NoUsableCamera;
+			ok = false;
+		}
+		// U1: enforce shared-noise abstention on pre-extracted / async Stage B ingestion identically to PushFrame & PushFrameFromGpu.
+		if (effResidual.grainVarMap == nullptr && effResidual.uniformGrainSigma < 0.0 && !cfg.evaluationNoiseStandIn && !effStageA.clutterOverflow)
+		{
+			effStageA.abstainReason |= AbstainReason::NoSharedNoise;
+			ok = false;
+		}
+		effStageA.usedNoiseStandIn = effResidual.grainVarMap == nullptr && effResidual.uniformGrainSigma < 0.0 && cfg.evaluationNoiseStandIn;
+		if (wasDormant)
+		{
+			AdvanceDormantScoutCam(in.frameIndex, effResidual);
+			if (budgetTier_ != SchedulerMode::Dormant && !cfg.dormantSkipAlternateFrames)
+				++dormantTick_;
+		}
+		return PostStageA(cfg, in, effResidual, effStageA, ok, activeTier, wasDormant,
+			sharedUnusable, lagFrames, false, false, false, gpuTileMeta);
 	}
 
 	bool FastObjectTracker::PostStageA(const Config& cfg, const TrackerFrameInput& in, const ResidualInput& effResidual,
-		const ResidualOutput& stageA, bool stageAOk, SchedulerMode activeTier, bool sharedCameraUnusable, uint32_t lagFrames)
+		const ResidualOutput& stageA, bool stageAOk, SchedulerMode activeTier, bool wasDormant,
+		bool sharedCameraUnusable, uint32_t lagFrames,
+		bool dormantP7ScoutUsed, bool dormantQ4Heartbeat,
+		bool justWokeFromScout,
+		const TileDispatchSummary* gpuTileMeta)
 	{
 		NotePushed(in.frameIndex);
 
@@ -385,6 +1418,18 @@ namespace FastObjects
 		rec.usedNoiseStandIn = stageAOk && stageA.usedNoiseStandIn;
 		rec.detectionLagFrames = lagFrames;
 		rec.noiseSigmaEst = stageA.noiseSigmaEst;
+		rec.p8SplitRecoveries = stageA.p8SplitRecoveries;
+		rec.largeBallNvofAccepted = stageA.largeBallNvofAccepted;
+		rec.dormantP7ScoutUsed = dormantP7ScoutUsed;
+		rec.dormantQ4Heartbeat = dormantQ4Heartbeat;
+		if (gpuTileMeta)
+		{
+			rec.activeTileCount = gpuTileMeta->dispatchedTileCount;
+			rec.activeTileCap = gpuTileMeta->activeTileCap;
+			rec.tilesDroppedCap = gpuTileMeta->tilesDroppedCap;
+			rec.activeTilesCapped = gpuTileMeta->activeTilesCapped;
+			rec.tileOnlyActiveUsed = gpuTileMeta->tileOnlyActive;
+		}
 		rec.valid = true;
 
 		if (stageA.clutterOverflow)
@@ -435,27 +1480,7 @@ namespace FastObjects
 		}
 		prevFrameWasOverflow_ = false;
 
-		// Wake immediately from Dormant on the first active cell trigger.
-		if (stageA.activeCells > 0 || trajectory_.HasActiveOrCoastingTracks())
-		{
-			quietFrames_ = 0;
-			dormantTick_ = 0;
-			currentMode_ = activeTier;
-		}
-		else
-		{
-			++quietFrames_;
-			const uint32_t idleFrames = DormantIdleFramesFor(cfg, in.dtFromPrevSec);
-			if (cfg.enableDormantScheduler && idleFrames > 0u && quietFrames_ >= idleFrames)
-				currentMode_ = SchedulerMode::Dormant;
-			else
-				currentMode_ = activeTier;
-		}
-
-		rec.mode = currentMode_;
-		RecordStageADiag(rec);
-
-		// Stage B ingestion: push blobs into the ring and advance Hungarian association + bounce stitching.
+		// Build observation payload for Stage B (non-owning association luma pointers cleared before PushFrame returns).
 		FrameObservation obs;
 		obs.frameIndex = in.frameIndex;
 		obs.timestampSec = in.timestampSec;
@@ -482,9 +1507,134 @@ namespace FastObjects
 		obs.guardGridW = effResidual.guardGridW;
 		obs.guardGridH = effResidual.guardGridH;
 		obs.guardBlockSrcPx = effResidual.guardBlockSrcPx;
+		if (effResidual.lumaPrev && effResidual.lumaCur && effResidual.width > 0 && effResidual.height > 0 && effResidual.sourceScale > 0.0f)
+		{
+			obs.assocLumaPrev = effResidual.lumaPrev;
+			obs.assocLumaCur = effResidual.lumaCur;
+			obs.assocLumaW = effResidual.width;
+			obs.assocLumaH = effResidual.height;
+			obs.assocLumaScale = effResidual.sourceScale;
+		}
 		obs.valid = true;
 
+		if (wasDormant)
+		{
+			// When PushFrame already ran Hybrid P7 + Q4 heartbeat and kept Dormant asleep (including updating
+			// dormantScoutPrev_), avoid re-running the wake check or overwriting dormantScoutPrev_ a second time.
+			if (dormantP7ScoutUsed && dormantQ4Heartbeat)
+			{
+				++quietFrames_;
+				currentMode_ = SchedulerMode::Dormant;
+				rec.mode = SchedulerMode::Dormant;
+				RecordStageADiag(rec);
+				obs.blobCount = 0;
+				obs.assocLumaPrev = nullptr;
+				obs.assocLumaCur = nullptr;
+				trajectory_.PushFrame(cfg, obs);
+				return true;
+			}
+
+			// M9 clutter-resistant Dormant wake rule:
+			// Wake ONLY on a compact, non-hotspot candidate with either:
+			//   (a) isolated (1-2 blobs) >= kIsolatedWakeSigma (6 sigma) peak, OR
+			//   (b) compact (<= 4 blobs) 2-frame consistent displacement in [v_min, v_max] with conserved radius.
+			DormantScoutCandidate curCands[kMaxDormantScoutClusters];
+			uint32_t curCount = 0u;
+			uint32_t nonHotspotCount = 0u;
+			uint32_t suppressedInDormant = 0u;
+			float maxPeakSnr = 0.0f;
+			for (uint32_t i = 0u; i < stageA.blobCount; ++i)
+			{
+				const BlobCandidate& b = stageA.blobs[i];
+				if (cfg.enableHotspotAutoMask && trajectory_.IsPointHotspotSuppressed(b.cx, b.cy, obs.picture))
+				{
+					++suppressedInDormant;
+					continue;
+				}
+				++nonHotspotCount;
+				if (b.peakSnr > maxPeakSnr)
+					maxPeakSnr = b.peakSnr;
+				if (curCount < kMaxDormantScoutClusters)
+				{
+					DormantScoutCandidate& c = curCands[curCount++];
+					c.cx = b.cx;
+					c.cy = b.cy;
+					c.radiusPx = b.radiusPx;
+					c.peakSnr = b.peakSnr;
+					c.speedPx = 0.0f;
+					c.fromP7 = false;
+				}
+			}
+			rec.dormantHotspotSuppressed = suppressedInDormant;
+
+			const bool isolatedStrongSeed = (nonHotspotCount >= 1u && nonHotspotCount <= 2u && maxPeakSnr >= static_cast<float>(kIsolatedWakeSigma));
+			const bool consistentMover = (nonHotspotCount >= 1u && nonHotspotCount <= 4u && curCount > 0u &&
+				HasConsistentDormantDisplacement(cfg, in.frameIndex, in.timestampSec, effResidual, in.dtFromPrevSec, curCands, curCount));
+			const bool wakeNow = isolatedStrongSeed || consistentMover;
+
+			if (curCount > 0u)
+				StoreDormantScoutPrev(in.frameIndex, in.timestampSec, curCands, curCount);
+			else if (hasDormantScoutPrev_ && in.frameIndex > dormantScoutPrevFrame_ + kDormantHeartbeatMaxFrames)
+				ClearDormantScoutPrev();
+
+			if (wakeNow)
+			{
+				quietFrames_ = 0;
+				dormantTick_ = 0;
+				currentMode_ = activeTier;
+				rec.mode = currentMode_;
+				RecordStageADiag(rec);
+				trajectory_.PushFrame(cfg, obs);
+			}
+			else
+			{
+				// Stay cleanly asleep in Dormant: push observed empty frame (keeps camera chain & ages out dead seeds).
+				++quietFrames_;
+				currentMode_ = SchedulerMode::Dormant;
+				rec.mode = SchedulerMode::Dormant;
+				RecordStageADiag(rec);
+				obs.blobCount = 0;
+				obs.assocLumaPrev = nullptr;
+				obs.assocLumaCur = nullptr;
+				trajectory_.PushFrame(cfg, obs);
+			}
+			return true;
+		}
+
+		// Active tier (or freshly woken by P7 / Q4 scout): ingest blobs into Stage B FIRST, then update hysteresis.
 		trajectory_.PushFrame(cfg, obs);
+
+		if (trajectory_.HasConfirmedOrCoastingTracks() ||
+			(hasDormantScoutPrev_ && in.frameIndex > dormantScoutPrevFrame_ + 1u))
+		{
+			// Expire stale Dormant wake candidates once locked or past the immediate post-wake frame (M2).
+			ClearDormantScoutPrev();
+		}
+
+		if (justWokeFromScout || trajectory_.HasConfirmedOrCoastingTracks())
+		{
+			quietFrames_ = 0;
+			dormantTick_ = 0;
+			currentMode_ = activeTier;
+		}
+		else
+		{
+			// M9 clutter-proof sleep timer: stray clutter cells MUST NOT reset quietFrames_ while 0 confirmed/coasting tracks exist!
+			++quietFrames_;
+			const uint32_t idleFrames = DormantIdleFramesFor(cfg, in.dtFromPrevSec);
+			if (cfg.enableDormantScheduler && idleFrames > 0u && quietFrames_ >= idleFrames)
+			{
+				currentMode_ = SchedulerMode::Dormant;
+				dormantTick_ = 0;
+			}
+			else
+			{
+				currentMode_ = activeTier;
+			}
+		}
+
+		rec.mode = currentMode_;
+		RecordStageADiag(rec);
 		return true;
 	}
 
@@ -522,6 +1672,7 @@ namespace FastObjects
 
 		if (!trajectory_.ResolveAt(cfg, targetFrameIndex, outTrackSet))
 			return false;
+		outTrackSet.diag.hotspotSuppressedBlobs += frameDiag->dormantHotspotSuppressed;
 
 		// Stage B.5: ROI-only masked pyramid ZNCC refinement on confirmed Valid tracks (Predicted tracks have no t+1 to refine on).
 		const bool canRefine = cfg.enableMaskedRefine &&
@@ -719,5 +1870,289 @@ namespace FastObjects
 			return false;
 		}
 		return ResolveAt(cfg, previous, refinePlanes, outTrackSet);
+	}
+
+	// =========================================================================
+	// M9: Off-Render-Thread Async Stage B Worker
+	// =========================================================================
+
+	FastObjectAsyncWorker::FastObjectAsyncWorker() = default;
+
+	FastObjectAsyncWorker::~FastObjectAsyncWorker()
+	{
+		Stop();
+	}
+
+	void FastObjectAsyncWorker::Start()
+	{
+		std::lock_guard<std::mutex> lk(mtx_);
+		if (running_)
+			return;
+		stopRequested_ = false;
+		running_ = true;
+		workerThread_ = std::thread(&FastObjectAsyncWorker::WorkerLoop, this);
+		workerId_ = workerThread_.get_id();
+	}
+
+	void FastObjectAsyncWorker::Stop()
+	{
+		std::thread toJoin;
+		{
+			std::lock_guard<std::mutex> lk(mtx_);
+			if (!running_)
+				return;
+			stopRequested_ = true;
+			toJoin = std::move(workerThread_);
+		}
+		cvWork_.notify_one();
+		if (toJoin.joinable())
+			toJoin.join();
+		{
+			std::lock_guard<std::mutex> lk(mtx_);
+			running_ = false;
+			stopRequested_ = false;
+			resetSceneRequested_ = false;
+			resetSessionRequested_ = false;
+			processing_ = false;
+			qHead_ = 0u;
+			qTail_ = 0u;
+			qCount_ = 0u;
+			workerId_ = std::thread::id{};
+		}
+		cvIdle_.notify_all();
+	}
+
+	bool FastObjectAsyncWorker::IsRunning() const
+	{
+		std::lock_guard<std::mutex> lk(mtx_);
+		return running_;
+	}
+
+	std::thread::id FastObjectAsyncWorker::WorkerThreadId() const
+	{
+		std::lock_guard<std::mutex> lk(mtx_);
+		return workerId_;
+	}
+
+	bool FastObjectAsyncWorker::SubmitStageBJob(const AsyncStageBJob& job)
+	{
+		{
+			std::lock_guard<std::mutex> lk(mtx_);
+			if (!running_ || stopRequested_)
+				return false;
+			if (qCount_ >= kQueueCapacity)
+			{
+				queueDrops_.fetch_add(1u, std::memory_order_relaxed);
+				return false;
+			}
+			queue_[qTail_] = job;
+			qTail_ = (qTail_ + 1u) % kQueueCapacity;
+			++qCount_;
+		}
+		cvWork_.notify_one();
+		return true;
+	}
+
+	bool FastObjectAsyncWorker::TryGetLatestTrackSet(FastObjectTrackSet& outTrackSet) const
+	{
+		std::lock_guard<std::mutex> lk(mtx_);
+		if (!hasLatestResult_)
+			return false;
+		outTrackSet = latestResult_;
+		outTrackSet.diag.asyncQueueDrops = queueDrops_.load(std::memory_order_relaxed);
+		return true;
+	}
+
+	bool FastObjectAsyncWorker::TryGetResolvedTrackSet(uint64_t frameIndex, FastObjectTrackSet& outTrackSet) const
+	{
+		std::lock_guard<std::mutex> lk(mtx_);
+		for (int i = resolvedRingCount_ - 1; i >= 0; --i)
+		{
+			if (resolvedRing_[i].hasFrame && resolvedRing_[i].frameIndex == frameIndex)
+			{
+				outTrackSet = resolvedRing_[i];
+				outTrackSet.diag.asyncQueueDrops = queueDrops_.load(std::memory_order_relaxed);
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void FastObjectAsyncWorker::Flush()
+	{
+		std::unique_lock<std::mutex> lk(mtx_);
+		cvIdle_.wait(lk, [this]() {
+			return !running_ || (qCount_ == 0u && !processing_ && !resetSceneRequested_ && !resetSessionRequested_);
+		});
+	}
+
+	void FastObjectAsyncWorker::ResetScene()
+	{
+		{
+			std::lock_guard<std::mutex> lk(mtx_);
+			qHead_ = 0u;
+			qTail_ = 0u;
+			qCount_ = 0u;
+			hasLatestResult_ = false;
+			resolvedRingCount_ = 0;
+			if (!running_)
+			{
+				workerTracker_.ResetScene();
+				return;
+			}
+			resetSceneRequested_ = true;
+		}
+		cvWork_.notify_one();
+	}
+
+	void FastObjectAsyncWorker::ResetSession()
+	{
+		{
+			std::lock_guard<std::mutex> lk(mtx_);
+			qHead_ = 0u;
+			qTail_ = 0u;
+			qCount_ = 0u;
+			hasLatestResult_ = false;
+			resolvedRingCount_ = 0;
+			queueDrops_.store(0u, std::memory_order_relaxed);
+			if (!running_)
+			{
+				workerTracker_.ResetSession();
+				return;
+			}
+			resetSessionRequested_ = true;
+		}
+		cvWork_.notify_one();
+	}
+
+	void FastObjectAsyncWorker::WorkerLoop()
+	{
+		for (;;)
+		{
+			AsyncStageBJob job;
+			bool hasJob = false;
+			bool doResetScene = false;
+			bool doResetSession = false;
+			{
+				std::unique_lock<std::mutex> lk(mtx_);
+				cvWork_.wait(lk, [this]() {
+					return stopRequested_ || resetSessionRequested_ || resetSceneRequested_ || qCount_ > 0u;
+				});
+				if (stopRequested_)
+					break;
+				if (resetSessionRequested_)
+				{
+					doResetSession = true;
+					resetSessionRequested_ = false;
+					resetSceneRequested_ = false;
+					processing_ = true;
+				}
+				else if (resetSceneRequested_)
+				{
+					doResetScene = true;
+					resetSceneRequested_ = false;
+					processing_ = true;
+				}
+				else if (qCount_ > 0u)
+				{
+					job = queue_[qHead_];
+					qHead_ = (qHead_ + 1u) % kQueueCapacity;
+					--qCount_;
+					hasJob = true;
+					processing_ = true;
+				}
+			}
+
+			if (doResetSession)
+			{
+				workerTracker_.ResetSession();
+			}
+			else if (doResetScene)
+			{
+				workerTracker_.ResetScene();
+			}
+			else if (hasJob)
+			{
+				TrackerFrameInput tfi;
+				tfi.frameIndex = job.frameIndex;
+				tfi.timestampSec = job.timestampSec;
+				tfi.dtFromPrevSec = job.dtFromPrevSec;
+				tfi.resyncGeneration = job.resyncGeneration;
+				tfi.pairVectorsValid = job.pairVectorsValid;
+				tfi.repeatOfPrevious = job.repeatOfPrevious;
+				tfi.residual.camPrevToCur = job.camPrevToCur;
+				tfi.residual.camCurToNext = job.camCurToNext;
+				tfi.residual.camPrevUsable = job.camPrevUsable;
+				tfi.residual.camNextUsable = job.camNextUsable;
+				tfi.residual.camSigmaPx = job.camSigmaPx;
+				tfi.residual.picture = job.picture;
+				tfi.residual.sceneDiscontinuity = job.sceneDiscontinuity;
+				tfi.residual.causalTwoBack = job.causalTwoBack;
+				tfi.residual.dtFromPrevSec = job.dtFromPrevSec;
+				tfi.residual.uniformGrainSigma = job.hasSharedNoise ? 0.0 : -1.0;
+
+				FastObjectTracker::TileDispatchSummary tileMeta;
+				tileMeta.dispatchedTileCount = job.dispatchedTileCount;
+				tileMeta.activeTileCap = job.activeTileCap;
+				tileMeta.tilesDroppedCap = job.tilesDroppedCap;
+				tileMeta.tileOnlyActive = job.tileOnlyActive;
+				tileMeta.activeTilesCapped = job.activeTilesCapped;
+				const FastObjectTracker::TileDispatchSummary* metaPtr =
+					(job.tileOnlyActive || job.activeTilesCapped || job.dispatchedTileCount > 0u) ? &tileMeta : nullptr;
+
+				workerTracker_.PushPreExtractedBlobs(job.cfg, tfi, job.stageA, job.stageAOk, job.lagFrames, metaPtr);
+
+				FastObjectTrackSet resolved;
+				bool published = false;
+				if (job.doResolve)
+				{
+					workerTracker_.ResolveAt(job.cfg, job.resolveTargetFrameIndex, nullptr, resolved);
+					resolved.diag.asyncQueueDrops = queueDrops_.load(std::memory_order_relaxed);
+					published = resolved.hasFrame;
+				}
+
+				completedJobs_.fetch_add(1u, std::memory_order_release);
+
+				if (published)
+				{
+					std::lock_guard<std::mutex> lk(mtx_);
+					if (!resetSceneRequested_ && !resetSessionRequested_)
+					{
+						latestResult_ = resolved;
+						hasLatestResult_ = true;
+						bool replaced = false;
+						for (int i = 0; i < resolvedRingCount_; ++i)
+						{
+							if (resolvedRing_[i].hasFrame && resolvedRing_[i].frameIndex == resolved.frameIndex)
+							{
+								resolvedRing_[i] = resolved;
+								replaced = true;
+								break;
+							}
+						}
+						if (!replaced)
+						{
+							if (resolvedRingCount_ < kWindowRingCapacity)
+							{
+								resolvedRing_[resolvedRingCount_++] = resolved;
+							}
+							else
+							{
+								for (int i = 0; i < kWindowRingCapacity - 1; ++i)
+									resolvedRing_[i] = resolvedRing_[i + 1];
+								resolvedRing_[kWindowRingCapacity - 1] = resolved;
+							}
+						}
+					}
+				}
+			}
+
+			{
+				std::lock_guard<std::mutex> lk(mtx_);
+				processing_ = false;
+				if (qCount_ == 0u && !resetSceneRequested_ && !resetSessionRequested_)
+					cvIdle_.notify_all();
+			}
+		}
 	}
 }

@@ -107,6 +107,13 @@ namespace FastObjects
 		int guardGridW = 0;
 		int guardGridH = 0;
 		double guardBlockSrcPx = 16.0;
+		// M9: Optional non-owning working luma pair (Y_{t-1}, Y_t) for synchronous Stage B.5 template continuity
+		// during association (cleared before PushFrame returns).
+		const float* assocLumaPrev = nullptr;
+		const float* assocLumaCur = nullptr;
+		int assocLumaW = 0;
+		int assocLumaH = 0;
+		float assocLumaScale = 2.0f;
 		bool valid = false;
 	};
 
@@ -158,8 +165,33 @@ namespace FastObjects
 		// If targetFrameIndex is the latest frame in the ring (W_a == 0), flags causalMode visibly.
 		bool ResolveAt(const Config& cfg, uint64_t targetFrameIndex, FastObjectTrackSet& outSet);
 
-		// Queries whether any active or coasting track currently exists (for Dormant scheduler).
+		// Queries whether any active or coasting track currently exists (includes unconfirmed seeds).
 		bool HasActiveOrCoastingTracks() const;
+
+		// M9: Queries whether any CONFIRMED (Valid / Predicted / Coasting) track currently exists.
+		// Used by the clutter-proof Dormant idle timer so stray unconfirmed 1-frame clutter blobs never keep Dormant awake.
+		bool HasConfirmedOrCoastingTracks() const;
+
+		// M9: Read-only predicted active-tile hints for the next frame (priority 0 = confirmed/coasting, 1 = tentative 2-pt).
+		struct PredictedTileHint
+		{
+			float cx = 0.0f;
+			float cy = 0.0f;
+			float padPx = 0.0f;
+			uint32_t priority = 2u;
+			bool wantChroma = true;
+		};
+		uint32_t CollectPredictedHints(
+			const CameraModel::Params& camPrevToCur,
+			bool camPrevUsable,
+			double dtSec,
+			const CameraModel::Rect& picture,
+			PredictedTileHint* outHints,
+			uint32_t cap) const;
+
+		// M9: Public read-only hotspot suppression query for Dormant scout candidates.
+		bool IsPointHotspotSuppressed(float x, float y, const CameraModel::Rect& picture) const;
+		uint32_t LastTemplateRejected() const { return lastTemplateRejected_; }
 
 		// Diagnostic accessors (read-only).
 		const SessionBallPrior& Prior() const { return sessionPrior_; }
@@ -223,6 +255,9 @@ namespace FastObjects
 			BlobCandidate blob;
 			double nis = 0.0;
 			bool crossingAmbiguous = false;
+			bool templateVerified = false;
+			bool nvofSupported = false;
+			bool polarityFlipped = false;
 			bool valid = false;
 		};
 
@@ -232,6 +267,8 @@ namespace FastObjects
 			bool active = false;
 			bool confirmed = false;
 			bool priorMatched = false;
+			bool polarityFlipSurvived = false;
+			bool templateVerified = false;
 			TrajectoryType lastType = TrajectoryType::Unknown;
 			double lastNis = 0.0;
 			double coastElapsedSec = 0.0;
@@ -295,6 +332,7 @@ namespace FastObjects
 		SessionBallPrior sessionPrior_;
 		uint32_t lastHotspotSuppressed_ = 0;
 		uint32_t lastBirthsRefused_ = 0;
+		uint32_t lastTemplateRejected_ = 0;
 		DebugReject debugRejects_[kDebugRejectCap];
 		uint32_t debugRejectCount_ = 0;   // births refused at the live-track cap in the latest frame
 	};

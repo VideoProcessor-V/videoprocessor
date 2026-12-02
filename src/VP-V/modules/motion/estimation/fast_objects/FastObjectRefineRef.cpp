@@ -635,4 +635,119 @@ namespace FastObjects
 		out.matchMargin = matchMargin;
 		out.usedCentroidFallback = false;
 	}
+
+	bool ComputeMaskedTemplateCorrelation(
+		const float* lumaPrev,
+		const float* lumaCur,
+		int width,
+		int height,
+		float planeScale,
+		const BlobCandidate& prevBlob,
+		const BlobCandidate& curBlob,
+		float& outCorr)
+	{
+		outCorr = 0.0f;
+		if (!lumaPrev || !lumaCur || width <= 0 || height <= 0 || !(planeScale > 0.0f))
+			return false;
+		if (prevBlob.radiusPx < kMinRadiusForZnccPx || curBlob.radiusPx < kMinRadiusForZnccPx)
+			return false;
+		if (prevBlob.polarity == 0 || curBlob.polarity == 0)
+			return false;
+
+		const float invScale = 1.0f / planeScale;
+		const float radSamples = std::fmax(prevBlob.radiusPx, curBlob.radiusPx) * invScale;
+		// Compact stack-allocated square ROI (<= 29x29 working samples = 58x58 src px at P1, zero heap allocs).
+		// Blobs wider than this stack ROI cleanly abstain from association template correlation rather than silently cropping.
+		constexpr int kPatchMaxSide = 29;
+		constexpr int kPatchMaxBuf = kPatchMaxSide * kPatchMaxSide;
+		constexpr int kPadB = 1; // +/-1 working-sample centroid jitter tolerance
+		constexpr int kPatchMaxSideB = kPatchMaxSide + 2 * kPadB;
+		constexpr int kPatchMaxBufB = kPatchMaxSideB * kPatchMaxSideB;
+
+		const int rawHalfR = static_cast<int>(std::ceil(radSamples)) + 1;
+		const int halfR = (rawHalfR < 2) ? 2 : rawHalfR;
+		if (halfR > (kPatchMaxSide - 1) / 2)
+			return false;
+		const int sideA = 2 * halfR + 1;
+		const int sideB = sideA + 2 * kPadB;
+
+		const float prevCxS = prevBlob.cx * invScale - 0.5f;
+		const float prevCyS = prevBlob.cy * invScale - 0.5f;
+		const float curCxS = curBlob.cx * invScale - 0.5f;
+		const float curCyS = curBlob.cy * invScale - 0.5f;
+
+		if (prevCxS < static_cast<float>(halfR) || prevCxS > static_cast<float>(width - 1 - halfR) ||
+			prevCyS < static_cast<float>(halfR) || prevCyS > static_cast<float>(height - 1 - halfR) ||
+			curCxS < static_cast<float>(halfR + kPadB) || curCxS > static_cast<float>(width - 1 - halfR - kPadB) ||
+			curCyS < static_cast<float>(halfR + kPadB) || curCyS > static_cast<float>(height - 1 - halfR - kPadB))
+		{
+			return false;
+		}
+
+		float patchA[kPatchMaxBuf];
+		uint8_t maskA[kPatchMaxBuf];
+		float patchB[kPatchMaxBufB];
+
+		// Minimum mask disc radius in working samples: half of kMinRadiusForZnccPx (exact P1 half-res scale).
+		constexpr float kMinMaskDiscRadSamples = 0.5f * kMinRadiusForZnccPx;
+		const float discR2 = std::fmax(radSamples * radSamples, kMinMaskDiscRadSamples * kMinMaskDiscRadSamples);
+		int maskCount = 0;
+		for (int py = 0; py < sideA; ++py)
+		{
+			const float dy = static_cast<float>(py - halfR);
+			const float sy = prevCyS + dy;
+			const float srcY = (sy + 0.5f) * planeScale;
+			for (int px = 0; px < sideA; ++px)
+			{
+				const float dx = static_cast<float>(px - halfR);
+				const float sx = prevCxS + dx;
+				const float srcX = (sx + 0.5f) * planeScale;
+				const int idx = py * sideA + px;
+				patchA[idx] = SampleBilinearClamp(lumaPrev, width, height, sx, sy);
+
+				bool inMask = (dx * dx + dy * dy <= discR2);
+				if (prevBlob.hasMaskBits && !prevBlob.maskBox.Empty())
+				{
+					inMask = inMask || MaskContainsPoint(prevBlob.maskBox, prevBlob.maskBits, true, srcX, srcY);
+				}
+				maskA[idx] = inMask ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0);
+				if (inMask)
+					++maskCount;
+			}
+		}
+		if (maskCount < 4)
+			return false;
+
+		for (int py = 0; py < sideB; ++py)
+		{
+			const float sy = curCyS + static_cast<float>(py - halfR - kPadB);
+			for (int px = 0; px < sideB; ++px)
+			{
+				const float sx = curCxS + static_cast<float>(px - halfR - kPadB);
+				patchB[py * sideB + px] = SampleBilinearClamp(lumaCur, width, height, sx, sy);
+			}
+		}
+
+		bool anyValid = false;
+		float bestCorr = -2.0f;
+		for (int oy = 0; oy <= 2 * kPadB; ++oy)
+		{
+			for (int ox = 0; ox <= 2 * kPadB; ++ox)
+			{
+				float zncc = 0.0f;
+				if (EvalMaskedZncc(patchA, maskA, sideA, sideA, patchB, sideB, sideB, ox, oy, zncc))
+				{
+					if (!anyValid || zncc > bestCorr)
+					{
+						anyValid = true;
+						bestCorr = zncc;
+					}
+				}
+			}
+		}
+		if (!anyValid)
+			return false;
+		outCorr = bestCorr;
+		return true;
+	}
 }

@@ -18,6 +18,8 @@ namespace FastObjects
 		constexpr uint8_t kSampleGrow = 1u << 2;
 		constexpr uint8_t kSampleStreakEligible = 1u << 3;
 		constexpr uint8_t kSampleNearLargeObj = 1u << 4;
+		constexpr uint8_t kSampleP8Split = 1u << 5;
+		constexpr uint8_t kSampleLargeObjBorder = 1u << 6;
 
 		constexpr uint8_t kCellActive = 1u << 0;
 		constexpr uint8_t kCellStreakTrigger = 1u << 1;
@@ -182,18 +184,26 @@ namespace FastObjects
 		}
 
 		// Marks connected P8 Label::Object components whose area exceeds (pi/4) * (maxMinorAxisFrac * picH)^2.
+		// M9: Splits components across P7 NVOF velocity/angle discontinuities and allows 6-sigma recovery on
+		// the 1-block boundary of large components with a genuine interior (matching BuildGpuGuardGridIntoScratch).
 		void BuildLargeObjectMasks(
 			const ResidualInput& in,
 			double maxLargeObjAreaSrcPx2,
+			bool enableP8NvofSplit,
 			ResidualWorkspace& ws)
 		{
 			const int gw = in.guardGridW;
 			const int gh = in.guardGridH;
 			const size_t gcount = (gw > 0 && gh > 0) ? static_cast<size_t>(gw) * static_cast<size_t>(gh) : 0;
 			ws.largeObjectBlocks.assign(gcount, 0);
+			ws.largeObjectBorderBlocks.assign(gcount, 0);
+			ws.p8SplitBlocks.assign(gcount, 0);
 			ws.nearLargeObjectBlocks.assign(gcount, 0);
 			if (!in.blockLabels || gcount == 0 || !(in.guardBlockSrcPx > 0.0))
 				return;
+
+			const bool hasP7Flow = enableP8NvofSplit && (in.p7BlockResX != nullptr && in.p7BlockResY != nullptr &&
+				in.p7GridW > 0 && in.p7GridH > 0 && in.p7BlockSrcPx > 0.0);
 
 			ws.visited.assign(gcount, 0);
 			const double blockArea = in.guardBlockSrcPx * in.guardBlockSrcPx;
@@ -214,6 +224,7 @@ namespace FastObjects
 					ws.componentIndices.clear();
 					ws.visited[start] = 1;
 					ws.bfsQueue.push_back(static_cast<int>(start));
+					bool hadNvofSplitEdge = false;
 					size_t head = 0;
 					while (head < ws.bfsQueue.size())
 					{
@@ -228,9 +239,14 @@ namespace FastObjects
 							if (nx < 0 || nx >= gw || ny < 0 || ny >= gh)
 								continue;
 							const size_t nidx = static_cast<size_t>(ny) * static_cast<size_t>(gw) + static_cast<size_t>(nx);
-							if (ws.visited[nidx] != 0)
-								continue;
 							if (in.blockLabels[nidx] != static_cast<uint8_t>(CameraModel::Label::Object))
+								continue;
+							if (hasP7Flow && P8NvofEdgeDiscontinuous(in, cx, cy, nx, ny))
+							{
+								hadNvofSplitEdge = true;
+								continue;
+							}
+							if (ws.visited[nidx] != 0)
 								continue;
 							ws.visited[nidx] = 1;
 							ws.bfsQueue.push_back(static_cast<int>(nidx));
@@ -242,6 +258,62 @@ namespace FastObjects
 					{
 						for (int idx : ws.componentIndices)
 							ws.largeObjectBlocks[static_cast<size_t>(idx)] = 1;
+
+						int interiorCount = 0;
+						if (enableP8NvofSplit)
+						{
+							for (int idx : ws.componentIndices)
+							{
+								const int cx = idx % gw;
+								const int cy = idx / gw;
+								bool allIn = (cx > 0 && cx + 1 < gw && cy > 0 && cy + 1 < gh);
+								if (allIn)
+								{
+									for (int k = 0; k < 4; ++k)
+									{
+										const size_t nidx = static_cast<size_t>(cy + dy4[k]) * static_cast<size_t>(gw) + static_cast<size_t>(cx + dx4[k]);
+										if (ws.largeObjectBlocks[nidx] == 0)
+										{
+											allIn = false;
+											break;
+										}
+									}
+								}
+								if (allIn)
+									++interiorCount;
+							}
+						}
+
+						if (enableP8NvofSplit && interiorCount > 0)
+						{
+							for (int idx : ws.componentIndices)
+							{
+								const size_t uidx = static_cast<size_t>(idx);
+								if ((in.blockExcluded && in.blockExcluded[uidx] != 0) ||
+									(in.waterProb && static_cast<double>(in.waterProb[uidx]) >= kWaterProbThreshold))
+								{
+									continue;
+								}
+								const int cx = idx % gw;
+								const int cy = idx / gw;
+								for (int k = 0; k < 4; ++k)
+								{
+									const int nx = cx + dx4[k];
+									const int ny = cy + dy4[k];
+									if (nx < 0 || nx >= gw || ny < 0 || ny >= gh ||
+										ws.largeObjectBlocks[static_cast<size_t>(ny) * static_cast<size_t>(gw) + static_cast<size_t>(nx)] == 0)
+									{
+										ws.largeObjectBorderBlocks[uidx] = 1;
+										break;
+									}
+								}
+							}
+						}
+					}
+					else if (hadNvofSplitEdge)
+					{
+						for (int idx : ws.componentIndices)
+							ws.p8SplitBlocks[static_cast<size_t>(idx)] = 1;
 					}
 				}
 			}
@@ -311,11 +383,15 @@ namespace FastObjects
 		{
 			const size_t gn = static_cast<size_t>(guardGridW) * static_cast<size_t>(guardGridH);
 			largeObjectBlocks.reserve(gn);
+			largeObjectBorderBlocks.reserve(gn);
+			p8SplitBlocks.reserve(gn);
 			nearLargeObjectBlocks.reserve(gn);
 			cachedGuardGrid.reserve(gn);
 			cachedGuardLabels.reserve(gn);
 			cachedGuardExcluded.reserve(gn);
 			cachedGuardWater.reserve(gn);
+			cachedGuardP7ResX.reserve(gn);
+			cachedGuardP7ResY.reserve(gn);
 			guardVisited.reserve(gn);
 			guardLargeObj.reserve(gn);
 			guardBfsQueue.reserve(64);
@@ -1018,7 +1094,7 @@ namespace FastObjects
 		const double maxValidCY = static_cast<double>(chromaH - 1);
 		out.chromaUsed = hasChroma;
 
-		BuildLargeObjectMasks(in, maxLargeObjAreaSrcPx2, ws);
+		BuildLargeObjectMasks(in, maxLargeObjAreaSrcPx2, cfg.enableP8NvofSplit, ws);
 
 		ws.gpuSparseClean = false;
 		ws.diffMinus.assign(n, 0.0f);
@@ -1082,7 +1158,13 @@ namespace FastObjects
 						isCameraBlock = (lbl == static_cast<uint8_t>(CameraModel::Label::Camera));
 					}
 					if (!ws.largeObjectBlocks.empty() && ws.largeObjectBlocks[gidx] != 0)
-						continue;
+					{
+						if (ws.largeObjectBorderBlocks.empty() || ws.largeObjectBorderBlocks[gidx] == 0)
+							continue;
+						sflags |= kSampleLargeObjBorder | kSampleNearLargeObj;
+					}
+					if (!ws.p8SplitBlocks.empty() && ws.p8SplitBlocks[gidx] != 0)
+						sflags |= kSampleP8Split;
 					if (!ws.nearLargeObjectBlocks.empty() && ws.nearLargeObjectBlocks[gidx] != 0)
 						sflags |= kSampleNearLargeObj;
 				}
@@ -1284,7 +1366,8 @@ namespace FastObjects
 						const double gradY = in.edgeMagMap ? static_cast<double>(in.edgeMagMap[idx]) : SobelGradMag(in.lumaCur, w, h, hx, hy);
 						const double regTermY = sigmaHInSamples * gradY;
 						const double bilinY = static_cast<double>(ws.bilinErrY[idx]);
-						const double sigmaY = std::sqrt(std::fmax(diffVar + regTermY * regTermY + bilinY * bilinY, 1e-24));
+						const double borderVarMul = ((ws.sampleMask[idx] & kSampleLargeObjBorder) != 0) ? kLargeObjBorderVarMul : 1.0;
+						const double sigmaY = std::sqrt(std::fmax((diffVar + regTermY * regTermY + bilinY * bilinY) * borderVarMul, 1e-24));
 						const double zY = static_cast<double>(ws.signedResY[idx]) / sigmaY;
 						const double absZY = std::fabs(zY);
 
@@ -1316,8 +1399,8 @@ namespace FastObjects
 							const double regCr = sigmaHInChromaSamples * gradCr;
 							const double bilinCb = static_cast<double>(ws.bilinErrCb[idx]);
 							const double bilinCr = static_cast<double>(ws.bilinErrCr[idx]);
-							const double sigmaCb = std::sqrt(std::fmax(cVarCb + regCb * regCb + bilinCb * bilinCb, 1e-24));
-							const double sigmaCr = std::sqrt(std::fmax(cVarCr + regCr * regCr + bilinCr * bilinCr, 1e-24));
+							const double sigmaCb = std::sqrt(std::fmax((cVarCb + regCb * regCb + bilinCb * bilinCb) * borderVarMul, 1e-24));
+							const double sigmaCr = std::sqrt(std::fmax((cVarCr + regCr * regCr + bilinCr * bilinCr) * borderVarMul, 1e-24));
 							const double zCb = static_cast<double>(ws.signedResCb[idx]) / sigmaCb;
 							const double zCr = static_cast<double>(ws.signedResCr[idx]) / sigmaCr;
 							const double chi2 = zY * zY + zCb * zCb + zCr * zCr;
@@ -1477,7 +1560,27 @@ namespace FastObjects
 					const size_t area = ws.componentIndices.size();
 					const double minBlobSamples = EffectiveMinBlobAreaSamples(cfg, scale);
 					if (static_cast<double>(area) < minBlobSamples)
-						continue;
+					{
+						// M9: Sub-Nyquist tiny puck/golf-ball support (2-4 px diameter spans 2-3 connected samples).
+						// Requires >= 2 connected samples (rejects 1-sample hot pixels) and peak >= kIsolatedWakeSigma (6 sigma).
+						bool allowSubNyquistPuck = false;
+						if (area >= 2u && cfg.minBlobAreaHalfPx <= kMinBlobAreaHalfPx)
+						{
+							double compPeakSnr = 0.0;
+							for (int idxInt : ws.componentIndices)
+							{
+								const size_t idx = static_cast<size_t>(idxInt);
+								const double s = hasChroma
+									? std::sqrt(std::fmax(static_cast<double>(ws.chi2Map[idx]), 0.0))
+									: std::fabs(static_cast<double>(ws.zMapY[idx]));
+								if (s > compPeakSnr)
+									compPeakSnr = s;
+							}
+							allowSubNyquistPuck = (compPeakSnr >= kIsolatedWakeSigma);
+						}
+						if (!allowSubNyquistPuck)
+							continue;
+					}
 
 					// Weighted spatial moments & conserved photometric invariants.
 					double sumW = 0.0;
@@ -1491,6 +1594,8 @@ namespace FastObjects
 					double sumBg = 0.0;
 					double peakSnr = 0.0;
 					bool nearLarge = false;
+					bool touchedP8Split = false;
+					bool touchedLargeBorder = false;
 					int minHx = w, maxHx = -1, minHy = h, maxHy = -1;
 
 					for (int idxInt : ws.componentIndices)
@@ -1526,8 +1631,13 @@ namespace FastObjects
 						const double syNoise = static_cast<double>(ws.sigmaDiffY[idx]);
 						sumSigma2Y += syNoise * syNoise;
 						sumBg += static_cast<double>(ws.bgLuma[idx]);
-						if ((ws.sampleMask[idx] & kSampleNearLargeObj) != 0)
+						const uint8_t smask = ws.sampleMask[idx];
+						if ((smask & kSampleNearLargeObj) != 0)
 							nearLarge = true;
+						if ((smask & kSampleP8Split) != 0)
+							touchedP8Split = true;
+						if ((smask & kSampleLargeObjBorder) != 0)
+							touchedLargeBorder = true;
 					}
 
 					if (!(sumW > 0.0))
@@ -1564,10 +1674,73 @@ namespace FastObjects
 					const double rEst = 2.0 * std::sqrt(lambda2);
 					const double lEst = std::sqrt(12.0 * std::fmax(0.0, lambda1 - lambda2));
 					const double angle = 0.5 * std::atan2(2.0 * mxy, diff);
+					const double areaSrcPx2 = static_cast<double>(area) * scale * scale;
+					const double circularity = ComputeBlobCircularity(areaSrcPx2, lambda1, lambda2, rEst, lEst);
 
-					// Minor-axis size gate (bounds 2*r_est only; never rejects long motion-blurred streaks).
+					CameraModel::Rect bbox;
+					bbox.left = static_cast<int>(std::floor(static_cast<double>(minHx) * scale));
+					bbox.top = static_cast<int>(std::floor(static_cast<double>(minHy) * scale));
+					bbox.right = static_cast<int>(std::ceil(static_cast<double>(maxHx + 1) * scale));
+					bbox.bottom = static_cast<int>(std::ceil(static_cast<double>(maxHy + 1) * scale));
+
+					float nvofDx = 0.0f, nvofDy = 0.0f, nvofResSpd = 0.0f;
+					const bool hasNvof = SampleSharedP7FlowAt(in, centX, centY, bbox, nvofDx, nvofDy, nvofResSpd);
+
+					// Minor-axis size gate (bounds 2*r_est only; M9 allows up to 2*maxMinorDiamSrcPx near balls
+					// when high circularity + shared P2/P7 NVOF vector support confirm a coherent near ball).
+					bool largeNearGated = false;
 					if (2.0 * rEst > maxMinorDiamSrcPx)
-						continue;
+					{
+						const double largeMaxDiam = 2.0 * maxMinorDiamSrcPx;
+						const double nvofFloor = LargeBallNvofSpeedFloorPx(in);
+						if (!cfg.enableLargeBallNvofGate ||
+							2.0 * rEst > largeMaxDiam ||
+							circularity < kLargeBallMinCircularity ||
+							!hasNvof ||
+							static_cast<double>(nvofResSpd) < nvofFloor)
+						{
+							continue;
+						}
+						largeNearGated = true;
+					}
+					// High-SNR 1-block P8 border erosion (without P7 velocity split): reject non-compact moving player
+					// silhouettes and any player body/jersey fragment continuously truncated against the hard-masked interior.
+					if (touchedLargeBorder && !touchedP8Split)
+					{
+						if (circularity < kLargeBallMinCircularity)
+							continue;
+						bool touchesHardLargeInterior = false;
+						if (hasGuardGrid && !ws.largeObjectBlocks.empty())
+						{
+							for (int idxInt : ws.componentIndices)
+							{
+								const int hx = idxInt % w;
+								const int hy = idxInt / w;
+								for (int k = 0; k < 8; ++k)
+								{
+									const int nx = hx + dx8[k];
+									const int ny = hy + dy8[k];
+									if (nx < 0 || nx >= w || ny < 0 || ny >= h)
+										continue;
+									const double nsx = (static_cast<double>(nx) + 0.5) * scale;
+									const double nsy = (static_cast<double>(ny) + 0.5) * scale;
+									const int ngbx = std::min(std::max(static_cast<int>(std::floor(nsx * invGuardBlock)), 0), in.guardGridW - 1);
+									const int ngby = std::min(std::max(static_cast<int>(std::floor(nsy * invGuardBlock)), 0), in.guardGridH - 1);
+									const size_t ngidx = static_cast<size_t>(ngby) * static_cast<size_t>(in.guardGridW) + static_cast<size_t>(ngbx);
+									if (ws.largeObjectBlocks[ngidx] != 0 &&
+										(ws.largeObjectBorderBlocks.empty() || ws.largeObjectBorderBlocks[ngidx] == 0))
+									{
+										touchesHardLargeInterior = true;
+										break;
+									}
+								}
+								if (touchesHardLargeInterior)
+									break;
+							}
+						}
+						if (touchesHardLargeInterior)
+							continue;
+					}
 
 					const double rmsSigmaY = std::sqrt(std::fmax(sumSigma2Y / static_cast<double>(area), 1e-24));
 					const double lumaIntSnr = std::fabs(sumFluxY) / (rmsSigmaY * std::sqrt(static_cast<double>(area)));
@@ -1611,6 +1784,18 @@ namespace FastObjects
 					}
 					blob.meanBgLuma = static_cast<float>(sumBg / static_cast<double>(area));
 					blob.nearLargeObject = nearLarge;
+					blob.samplePitchPx = in.sourceScale;
+					blob.circularity = static_cast<float>(circularity);
+					blob.nvofDispX = nvofDx;
+					blob.nvofDispY = nvofDy;
+					blob.nvofResSpeedPx = nvofResSpd;
+					blob.hasNvofVector = hasNvof;
+					blob.largeNearBallGated = largeNearGated;
+					blob.recoveredFromP8Split = touchedP8Split || touchedLargeBorder;
+					if (blob.recoveredFromP8Split)
+						++out.p8SplitRecoveries;
+					if (largeNearGated)
+						++out.largeBallNvofAccepted;
 					if (hasGuardGrid)
 					{
 						const int cgbx = std::min(std::max(static_cast<int>(std::floor(centX * invGuardBlock)), 0), in.guardGridW - 1);
@@ -1622,10 +1807,7 @@ namespace FastObjects
 							blob.overlapsWater = true;
 					}
 
-					blob.maskBox.left = static_cast<int>(std::floor(static_cast<double>(minHx) * scale));
-					blob.maskBox.top = static_cast<int>(std::floor(static_cast<double>(minHy) * scale));
-					blob.maskBox.right = static_cast<int>(std::ceil(static_cast<double>(maxHx + 1) * scale));
-					blob.maskBox.bottom = static_cast<int>(std::ceil(static_cast<double>(maxHy + 1) * scale));
+					blob.maskBox = bbox;
 					MaskClear(blob.maskBits);
 					const int spanX = std::max(1, maxHx - minHx + 1);
 					const int spanY = std::max(1, maxHy - minHy + 1);

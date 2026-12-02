@@ -24,6 +24,7 @@ namespace FastObjects
 	constexpr const char* kFallbackEvaluationCameraId = "fast objects evaluation camera";
 	constexpr const char* kFallbackNoiseId = "fast objects noise";
 	constexpr const char* kFallbackEvaluationNoiseId = "fast objects evaluation noise";
+	constexpr const char* kFallbackTileCapId = "fast objects active tile cap";
 
 	// The shared camera product said "unusable" for a pair: detection pauses (no private camera replaces it).
 	inline FallbackCatalog::Decision FallbackCamera(bool enabled, bool unusable)
@@ -65,6 +66,14 @@ namespace FastObjects
 			: FallbackCatalog::Released(kFallbackEvaluationNoiseId);
 	}
 
+	// M9: Active 64x64 tile budget saturated: confirmed/coasting balls stay prioritized first while excess scout tiles are dropped visibly.
+	inline FallbackCatalog::Decision FallbackTileCap(bool enabled, bool capped)
+	{
+		return (enabled && capped)
+			? FallbackCatalog::Engaged(kFallbackTileCapId, "active 64x64 tile cap reached: locked balls kept first while extra scout regions were skipped")
+			: FallbackCatalog::Released(kFallbackTileCapId);
+	}
+
 	// The one-time notice sentence of an id ("" when the id is not one of these).
 	inline const char* FallbackSentence(const std::string& id)
 	{
@@ -78,6 +87,8 @@ namespace FastObjects
 			return "Ball protection is paused because the picture's noise level is not available for this frame";
 		if (id == kFallbackEvaluationNoiseId)
 			return "A test-only noise estimate is in use for the ball tracker (evaluation, not for normal viewing)";
+		if (id == kFallbackTileCapId)
+			return "Too many moving regions competed for the ball scan budget; locked balls were kept first and extra search spots were skipped";
 		return "";
 	}
 
@@ -94,6 +105,7 @@ namespace FastObjects
 		out.push_back(FallbackEvaluationCamera(on, cfg.evaluationCameraStandIn));
 		out.push_back(FallbackNoise(on, (set.abstainReason & AbstainReason::NoSharedNoise) != 0u));
 		out.push_back(FallbackEvaluationNoise(on, cfg.evaluationNoiseStandIn));
+		out.push_back(FallbackTileCap(on, set.diag.activeTilesCapped || set.diag.tilesDroppedCap > 0u));
 		return out;
 	}
 }

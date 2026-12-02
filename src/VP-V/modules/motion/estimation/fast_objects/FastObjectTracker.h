@@ -15,7 +15,12 @@
 // track is at most Predicted, and no consumer accessor uses Predicted vectors.
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 #include "FastObjectGpu.h"
 #include "FastObjectRefineRef.h"
@@ -57,6 +62,41 @@ namespace FastObjects
 		CameraModel::Rect picture;
 	};
 
+	// M9: Scheduler-to-GPU dispatch action (wires CPU scheduler -> gpuIn.dormantCoarseMode, luma-only Dormant, and 64x64 Active tiles).
+	enum class GpuDispatchAction : uint8_t
+	{
+		SkipOff = 0,          // Feature OFF, OriginalPathway, or BudgetShed -> 0 GPU dispatches
+		ScoutP7OnlyNoGpu = 1, // Dormant frame covered by 0 ms CPU P7 block-outlier scout (skip GPU dispatch)
+		DormantQ4Luma = 2,    // Dormant coarse / Q4 luma-only heartbeat scan (dormantCoarseMode=true, forceLumaOnly=true)
+		ActiveTileOnly = 3,   // Active compact 64x64 tile-only dispatch (locked tracks first, chroma inside active tiles)
+		ActiveFullFrame = 4   // Active full-frame scan (cold start / post-wake / no tile seeds / tile-only disabled)
+	};
+
+	// M9: Caller-owned buffer holding the prioritized 64x64 active tile plan referenced by GpuResidualInput::activeTiles.
+	struct GpuDispatchPlan
+	{
+		GpuDispatchAction action = GpuDispatchAction::SkipOff;
+		uint32_t tileCount = 0;
+		uint32_t tileCap = 0;
+		uint32_t totalRequestedTiles = 0;
+		uint32_t tilesDroppedCap = 0;
+		bool activeTilesCapped = false;
+		bool dormantP7ScoutUsed = false;
+		bool dormantQ4Heartbeat = false;
+		GpuActiveTile tiles[kMaxActiveTilesHardCap];
+	};
+
+	// M9: Compact Dormant scout cluster candidate (from P7 block outliers or Q4 luma heartbeat).
+	struct DormantScoutCandidate
+	{
+		float cx = 0.0f;
+		float cy = 0.0f;
+		float radiusPx = 0.0f;
+		float peakSnr = 0.0f;
+		float speedPx = 0.0f;
+		bool fromP7 = false;
+	};
+
 	class FastObjectTracker
 	{
 	public:
@@ -89,6 +129,33 @@ namespace FastObjects
 		bool PushFrameFromGpu(const Config& cfg, const TrackerFrameInput& in, const GpuReadbackResult& gpuCells,
 			uint64_t newestSubmittedFrame, ResidualOutput* outStageA = nullptr);
 
+		struct TileDispatchSummary
+		{
+			uint32_t dispatchedTileCount = 0;
+			uint32_t activeTileCap = 0;
+			uint32_t tilesDroppedCap = 0;
+			bool tileOnlyActive = false;
+			bool activeTilesCapped = false;
+		};
+
+		// M9: Ingests pre-extracted compact Stage A blobs (<= 32 blobs) directly into Stage B without touching full-frame
+		// pixel planes (used by FastObjectAsyncWorker to run Stage B completely off the render thread).
+		bool PushPreExtractedBlobs(const Config& cfg, const TrackerFrameInput& in, const ResidualOutput& stageA,
+			bool stageAOk, uint32_t lagFrames = 0u, const TileDispatchSummary* gpuTileMeta = nullptr);
+
+		// M9: Plans the next GPU Stage A dispatch from scheduler state, wiring gpuIn.dormantCoarseMode,
+		// gpuIn.forceLumaOnly (strictly luma-only in Dormant), and prioritized 64x64 Active tiles
+		// (confirmed/coasting tracks FIRST, then top scout candidates under cfg.activeTileCap).
+		GpuDispatchAction ConfigureGpuInput(
+			const Config& cfg,
+			const TrackerFrameInput& in,
+			GpuResidualInput& gpuIn,
+			GpuDispatchPlan& outPlan) const;
+
+		// M9: Advances scheduler state, 0 ms P7 Dormant scout history, camera chain, and Q4 heartbeat counter
+		// on frames where ConfigureGpuInput returned GpuDispatchAction::ScoutP7OnlyNoGpu (zero GPU dispatch).
+		bool StepDormantP7ScoutNoGpu(const Config& cfg, const TrackerFrameInput& in);
+
 		// Stage B resolution + Stage B.5 ROI-only masked refinement at `targetFrameIndex`.
 		// Populates `outTrackSet` with full tracks, scheduler mode, abstain reason, and diagnostics.
 		// The target frame must have its own Stage A record (audit L2: never borrowed from another frame).
@@ -119,8 +186,12 @@ namespace FastObjects
 		const ResidualWorkspace& StageAWorkspace() const { return residualWs_; }
 		// The quiet-frame count that sends the scheduler to Dormant at pair duration dtSec (M4; 0 = never, dt unknown).
 		static uint32_t DormantIdleFramesFor(const Config& cfg, double dtSec);
+		// M9: The rate-independent Q4 luma heartbeat cadence in Dormant (derived from dormantHeartbeatSec & dt, clamped [2, 6]).
+		static uint32_t DormantHeartbeatFramesFor(const Config& cfg, double dtSec);
 
 	private:
+		static constexpr uint32_t kMaxDormantScoutClusters = 8u;
+
 		struct StageADiagRecord
 		{
 			uint64_t frameIndex = 0;
@@ -136,6 +207,16 @@ namespace FastObjects
 			bool repeatFrame = false;
 			uint32_t detectionLagFrames = 0;
 			float noiseSigmaEst = 0.0f;
+			uint32_t activeTileCount = 0;
+			uint32_t activeTileCap = 0;
+			uint32_t tilesDroppedCap = 0;
+			bool activeTilesCapped = false;
+			bool tileOnlyActiveUsed = false;
+			bool dormantP7ScoutUsed = false;
+			bool dormantQ4Heartbeat = false;
+			uint32_t p8SplitRecoveries = 0;
+			uint32_t largeBallNvofAccepted = 0;
+			uint32_t dormantHotspotSuppressed = 0;
 			SchedulerMode mode = SchedulerMode::Off;
 			bool valid = false;
 		};
@@ -146,12 +227,29 @@ namespace FastObjects
 		void RecordAbstain(const TrackerFrameInput& in, uint32_t reason, SchedulerMode mode);
 		void CopyDiag(const StageADiagRecord& d, FastObjectTrackSet& out) const;
 		void NotePushed(uint64_t frameIndex);
+		uint32_t ScoutP7OutlierClusters(const Config& cfg, const ResidualInput& in,
+			DormantScoutCandidate* outClusters, uint32_t cap) const;
+		void ClearDormantScoutPrev();
+		void StoreDormantScoutPrev(uint64_t frameIndex, double timestampSec,
+			const DormantScoutCandidate* cands, uint32_t count);
+		void AdvanceDormantScoutCam(uint64_t frameIndex, const ResidualInput& in);
+		bool ComputeEffectiveDormantScoutCam(uint64_t frameIndex, const ResidualInput& in,
+			CameraModel::Params& outCam, double& outSigmaPx) const;
+		bool HasConsistentDormantDisplacement(const Config& cfg, uint64_t frameIndex, double timestampSec,
+			const ResidualInput& in, double dtSec,
+			const DormantScoutCandidate* curClusters, uint32_t curCount) const;
+		bool RunDormantQ4LumaHeartbeat(const Config& cfg, const ResidualInput& in, ResidualOutput& outStageA,
+			DormantScoutCandidate* outClusters, uint32_t& outClusterCount, uint32_t clusterCap);
 		// Shared front half of PushFrame / PushFrameFromGpu: gates, resets, M1 validity, M4 duration, Dormant scheduler.
 		// Returns 1 = continue to Stage A, 0 = handled (PushFrame returns false), 2 = handled (PushFrame returns true).
-		int PrePush(const Config& cfg, const TrackerFrameInput& in, SchedulerMode& activeTier, ResidualOutput* outStageA);
+		int PrePush(const Config& cfg, const TrackerFrameInput& in, SchedulerMode& activeTier, bool& outWasDormant, ResidualOutput* outStageA);
 		// Shared back half: Stage B ingestion of one Stage A result.
 		bool PostStageA(const Config& cfg, const TrackerFrameInput& in, const ResidualInput& effResidual,
-			const ResidualOutput& stageA, bool stageAOk, SchedulerMode activeTier, bool sharedCameraUnusable, uint32_t lagFrames);
+			const ResidualOutput& stageA, bool stageAOk, SchedulerMode activeTier, bool wasDormant,
+			bool sharedCameraUnusable, uint32_t lagFrames,
+			bool dormantP7ScoutUsed = false, bool dormantQ4Heartbeat = false,
+			bool justWokeFromScout = false,
+			const TileDispatchSummary* gpuTileMeta = nullptr);
 
 		ResidualWorkspace residualWs_;
 		RefineWorkspace refineWs_;
@@ -166,6 +264,31 @@ namespace FastObjects
 		uint32_t totalClutterOverflows_ = 0;
 		bool prevFrameWasOverflow_ = false; // M7-AUD-M3: cap cameraBridgeOnly strictly to 1 consecutive overflow frame
 
+		// M9: Dormant scout history + multi-frame composed camera chain (exact across K-frame Q4 heartbeat gaps).
+		DormantScoutCandidate dormantScoutPrev_[kMaxDormantScoutClusters];
+		uint32_t dormantScoutPrevCount_ = 0u;
+		uint64_t dormantScoutPrevFrame_ = 0u;
+		double dormantScoutPrevTimeSec_ = 0.0;
+		bool hasDormantScoutPrev_ = false;
+		CameraModel::Params dormantScoutCumCam_;
+		uint64_t dormantScoutCumCamFrame_ = 0u;
+		double dormantScoutCumCamSigma2_ = 0.0;
+		bool dormantScoutCumCamValid_ = false;
+
+		// M9: Reusable Q4 quarter-res luma heartbeat & P7/tile planning scratch buffers (zero steady-state heap allocations).
+		std::vector<float> q4Prev_;
+		std::vector<float> q4Cur_;
+		std::vector<float> q4Next_;
+		std::vector<float> q4GrainVar_;
+		ResidualWorkspace q4Ws_;
+		mutable std::vector<uint8_t> p7ScoutOutlier_;
+		mutable std::vector<float> p7ScoutSpeeds_;
+		mutable std::vector<uint8_t> p7ScoutVisited_;
+		mutable std::vector<int> p7ScoutQueue_;
+		mutable std::vector<int> p7ScoutComp_;
+		mutable std::vector<DormantScoutCandidate> p7ScoutFound_;
+		mutable std::vector<GpuActiveTile> tilePlanScratch_;
+
 		// Per-frame Stage A diagnostics ring (eliminates look-ahead diag skew across [t, t + W_a]).
 		StageADiagRecord stageARing_[kWindowRingCapacity];
 		int stageARingCount_ = 0;
@@ -174,5 +297,103 @@ namespace FastObjects
 		bool hasLastPushedFrame_ = false;
 		uint64_t prevPushedFrame_ = 0;      // the frame pushed before it (ProcessFrame's look-ahead resolve target)
 		bool hasPrevPushedFrame_ = false;
+	};
+
+	// M9: Self-contained value-copied Stage B job payload for off-render-thread async execution.
+	// Holds zero render-thread pixel pointers so the producer can recycle GPU/CPU frame surfaces immediately.
+	struct AsyncStageBJob
+	{
+		Config cfg;
+		uint64_t frameIndex = 0;
+		double timestampSec = 0.0;
+		double dtFromPrevSec = 0.0;
+		uint64_t resyncGeneration = 0;
+		bool pairVectorsValid = true;
+		bool repeatOfPrevious = false;
+
+		CameraModel::Params camPrevToCur;
+		CameraModel::Params camCurToNext;
+		bool camPrevUsable = false;
+		bool camNextUsable = false;
+		double camSigmaPx = 0.0;
+		CameraModel::Rect picture;
+		bool sceneDiscontinuity = false;
+		bool causalTwoBack = false;
+		bool hasSharedNoise = true;
+
+		ResidualOutput stageA;
+		bool stageAOk = true;
+		uint32_t lagFrames = 0;
+		uint32_t dispatchedTileCount = 0;
+		uint32_t activeTileCap = 0;
+		uint32_t tilesDroppedCap = 0;
+		bool tileOnlyActive = false;
+		bool activeTilesCapped = false;
+
+		bool doResolve = true;
+		uint64_t resolveTargetFrameIndex = 0;
+	};
+
+	// M9: Off-render-thread Stage B consumer running FastObjectTracker on a dedicated background std::thread.
+	// SubmitStageBJob and TryGetLatestTrackSet/TryGetResolvedTrackSet are O(1) non-blocking on the render thread;
+	// queue saturation is visibly counted in QueueDrops() and published in Diagnostics::asyncQueueDrops (Rule 4).
+	class FastObjectAsyncWorker
+	{
+	public:
+		static constexpr size_t kQueueCapacity = 8u;
+
+		FastObjectAsyncWorker();
+		~FastObjectAsyncWorker();
+
+		void Start();
+		void Stop();
+		bool IsRunning() const;
+
+		// Non-blocking render-thread submit: returns false and increments QueueDrops() when queue is full.
+		bool SubmitStageBJob(const AsyncStageBJob& job);
+
+		// Non-blocking render-thread reads of published Stage B track sets.
+		bool TryGetLatestTrackSet(FastObjectTrackSet& outTrackSet) const;
+		bool TryGetResolvedTrackSet(uint64_t frameIndex, FastObjectTrackSet& outTrackSet) const;
+
+		// Deterministic drain barrier (for tests & teardown; never call on the render thread).
+		void Flush();
+		void ResetScene();
+		void ResetSession();
+
+		uint64_t CompletedJobs() const { return completedJobs_.load(std::memory_order_acquire); }
+		uint32_t QueueDrops() const { return queueDrops_.load(std::memory_order_acquire); }
+		std::thread::id WorkerThreadId() const;
+
+	private:
+		FastObjectAsyncWorker(const FastObjectAsyncWorker&) = delete;
+		FastObjectAsyncWorker& operator=(const FastObjectAsyncWorker&) = delete;
+
+		void WorkerLoop();
+
+		FastObjectTracker workerTracker_;
+		std::thread workerThread_;
+		mutable std::mutex mtx_;
+		std::condition_variable cvWork_;
+		std::condition_variable cvIdle_;
+		bool running_ = false;
+		bool stopRequested_ = false;
+		bool resetSceneRequested_ = false;
+		bool resetSessionRequested_ = false;
+		bool processing_ = false;
+
+		AsyncStageBJob queue_[kQueueCapacity];
+		size_t qHead_ = 0;
+		size_t qTail_ = 0;
+		size_t qCount_ = 0;
+
+		FastObjectTrackSet latestResult_;
+		bool hasLatestResult_ = false;
+		FastObjectTrackSet resolvedRing_[kWindowRingCapacity];
+		int resolvedRingCount_ = 0;
+
+		std::thread::id workerId_{};
+		std::atomic<uint64_t> completedJobs_{ 0 };
+		std::atomic<uint32_t> queueDrops_{ 0 };
 	};
 }

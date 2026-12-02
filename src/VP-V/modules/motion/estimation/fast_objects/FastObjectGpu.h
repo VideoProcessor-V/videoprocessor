@@ -72,12 +72,27 @@ namespace FastObjects
 	// Guard bitmask flags packed into optional guardMap SRV (DXGI_FORMAT_R32_UINT, guardGridW x guardGridH).
 	namespace GpuGuardBits
 	{
-		constexpr uint32_t kExcluded = 1u << 0;       // Bar / text-guard / P8 Overlay / CE-WATER >= 0.5 / large P8 Object
+		constexpr uint32_t kExcluded = 1u << 0;       // Bar / text-guard / P8 Overlay / CE-WATER >= 0.5 / large P8 Object interior
 		constexpr uint32_t kNearLargeObj = 1u << 1;   // Within 1 block of a large P8 Label::Object
 		constexpr uint32_t kOverlay = 1u << 2;        // P8 Label::Overlay
 		constexpr uint32_t kWater = 1u << 3;          // CE-WATER waterProb >= 0.5
 		constexpr uint32_t kNonCamera = 1u << 4;      // P8 blockLabels != Label::Camera (excluded from MAD noise floor)
+		constexpr uint32_t kLargeObjBorder = 1u << 5;   // M9: outer 1-block boundary of large P8 Object w/ interior (1.5x sigma recovery)
+		constexpr uint32_t kP8Split = 1u << 6;          // M9: Object block split off from large Object by P7 NVOF velocity discontinuity
+		constexpr uint32_t kLargeObjInterior = 1u << 7; // M9: hard-masked interior of large P8 Object component (rejects interior-abutting player fragments)
 	}
+
+	// M9: 16-byte active tile descriptor for tile-only ACTIVE GPU dispatch (64x64 working-plane samples snapped to 64).
+	// Flags bit 0 (kTileFlagChroma): evaluate 4:2:0 / 1:1 chroma inside this tile; 0 -> luma-only.
+	// Priority: 0 = confirmed/coasting locked track (never evicted by clutter), 1 = tentative track, 2 = scout candidate.
+	struct GpuActiveTile
+	{
+		uint32_t originX = 0;   // Working-plane sample X origin (snapped to multiple of kActiveTileSamples = 64)
+		uint32_t originY = 0;   // Working-plane sample Y origin (snapped to multiple of kActiveTileSamples = 64)
+		uint32_t flags = 1u;    // Bit 0: allow chroma evaluation in this tile
+		uint32_t priority = 0;  // 0 = locked ball (highest), 1 = tentative track, 2 = scout
+	};
+	static_assert(sizeof(GpuActiveTile) == 16, "GpuActiveTile must be 16 bytes for CS 5.0 StructuredBuffer<uint4>");
 
 	// GPU Stage A inputs (D3D11 SRVs on the caller's device; zero private copies required).
 	struct GpuResidualInput
@@ -119,10 +134,18 @@ namespace FastObjects
 		bool sceneDiscontinuity = false;
 		bool causalTwoBack = false;
 		bool dormantCoarseMode = false; // True -> 2x2 decimated coarse wake-up pass (~1/4 threads, <= 0.06 ms @ 4K)
+		bool forceLumaOnly = false;     // M9: Dormant scheduler sets true so Dormant stays strictly luma-only (default false preserves direct GPU tests)
 		bool allowSteadyMadReuse = false; // True -> elide CSComputeMadAndClear on steady non-cut frames (refreshed every kSteadyMadRefreshSec)
 		double dtFromPrevSec = 0.0;       // Measured pair duration (M4): the steady-MAD refresh period in frames derives from it; 0 = no reuse
 		bool writeZMap = false;         // Optional R32_FLOAT half-res z-map UAV (default false: saves 8.3 MB VRAM & writes @ 4K)
 		bool writeCellGrid = false;     // Optional R32G32B32A32_FLOAT cell-grid UAV (default false: saves 2.07 MB VRAM & writes @ 4K)
+
+		// M9: Optional tile-only ACTIVE dispatch list (non-overlapping 64x64 working-plane tiles around locked tracks + top scouts).
+		// Leave activeTiles == nullptr / activeTileCount == 0 for standard full-frame dispatch (exact 16,784 B VRAM unchanged).
+		const GpuActiveTile* activeTiles = nullptr;
+		uint32_t activeTileCount = 0;
+		uint32_t activeTileCap = kDefaultActiveTileCap;
+		uint32_t totalRequestedTiles = 0; // Total tiles before capping (for visible tilesDroppedCap reporting)
 
 		// Optional P4 fade normalization.
 		bool fadePrev = false;
@@ -151,7 +174,12 @@ namespace FastObjects
 	struct GpuTiming
 	{
 		bool valid = false;
-		double gpuMs = 0.0; // Total Pass 0 + Pass 1 + Pass 2 GPU dispatch time (ms) via D3D11 timestamp queries
+		double gpuMs = 0.0;          // Total Pass 0 + Pass 1 + Pass 2 + Copy GPU time (ms) via D3D11 timestamp queries
+		double clearMadMs = 0.0;     // Pass 0: CSClearHeader / CSComputeMadAndClear GPU duration (ms)
+		double warpResidualMs = 0.0; // Pass 1: warp/residual/reduce (fused with blob/seed compaction) GPU duration (ms)
+		double blobSeedMs = 0.0;     // Pass 2: separate blob/seed compaction GPU duration (ms; 0.0 when fused in Pass 1)
+		double readbackMs = 0.0;     // GPU CopyResource to staging ring slot duration (ms)
+		bool blobSeedFusedInPass1 = true;
 	};
 
 	// Compact GPU->CPU readback result (4,128 B base tier; lazily expands to <= 32,800 B ceiling on busy 1080p/4K frames).
@@ -172,6 +200,11 @@ namespace FastObjects
 		bool chromaUsed = false;
 		bool causalMode = false;
 		bool dormantCoarse = false;
+		uint32_t dispatchedTileCount = 0;    // M9: number of 64x64 active tiles dispatched (0 = full-frame or dormant)
+		uint32_t activeTileCap = 0;          // M9: effective tile cap applied
+		uint32_t tilesDroppedCap = 0;        // M9: excess scout tiles dropped when activeTileCap saturated (Rule 4 visible)
+		bool tileOnlyActive = false;         // M9: true when compact tile-only ACTIVE dispatch executed
+		bool activeTilesCapped = false;      // M9: true when requested tiles exceeded activeTileCap
 		float noiseSigmaEst = 0.0f;          // Estimated baseline diff noise floor sqrt(baseDiffVarLuma) (incl. GPU MAD)
 		float noiseSigmaCbEst = 0.0f;        // Estimated baseline Cb diff noise floor sqrt(baseDiffVarCb)
 		float noiseSigmaCrEst = 0.0f;        // Estimated baseline Cr diff noise floor sqrt(baseDiffVarCr)
@@ -195,6 +228,11 @@ namespace FastObjects
 			chromaUsed = false;
 			causalMode = false;
 			dormantCoarse = false;
+			dispatchedTileCount = 0;
+			activeTileCap = 0;
+			tilesDroppedCap = 0;
+			tileOnlyActive = false;
+			activeTilesCapped = false;
 			noiseSigmaEst = 0.0f;
 			noiseSigmaCbEst = 0.0f;
 			noiseSigmaCrEst = 0.0f;
@@ -206,11 +244,12 @@ namespace FastObjects
 	std::string FastObjectGpuHlslSource();
 
 	// Builds the packed uint32 guard grid (GpuGuardBits) from P8 labels/excluded/CE-WATER maps,
-	// matching FastObjectResidualRef's large-object connected-component exclusion exactly.
+	// matching FastObjectResidualRef's large-object connected-component exclusion (and M9 P7 NVOF split / border recovery) exactly.
 	void BuildGpuGuardGrid(
 		const ResidualInput& in,
 		double maxMinorAxisFrac,
-		std::vector<uint32_t>& outGuardGrid);
+		std::vector<uint32_t>& outGuardGrid,
+		bool enableP8NvofSplit = true);
 
 	// Sparse CPU blob moment extractor operating strictly over the <= 256 active 4x4 cells returned by GPU Pass 2
 	// (+ 1-cell border halo for hysteresis connectivity). Produces exact BlobCandidates matching DetectFastObjectBlobs
@@ -252,7 +291,8 @@ namespace FastObjects
 			bool writeZMap = false,
 			bool enabled = true,
 			bool writeCellGrid = false,
-			uint32_t compactCapacity = kMaxActiveCells);
+			uint32_t compactCapacity = kMaxActiveCells,
+			uint32_t activeTileBufCap = 0u);
 
 		void EnableTiming(bool on) { timingEnabled_ = on; }
 		bool TimingEnabled() const { return timingEnabled_; }

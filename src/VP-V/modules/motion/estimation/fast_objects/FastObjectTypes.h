@@ -44,12 +44,18 @@ namespace FastObjects
 	constexpr int kHotspotGridH = 36;
 	constexpr int kHotspotGridCells = kHotspotGridW * kHotspotGridH;
 	constexpr uint32_t kDormantIdleFrames = static_cast<uint32_t>(VpSkeleton::kAheadCeiling); // Frame CAP of the quiet run (ring-bound)
+	constexpr int kActiveTileSamples = 64;                     // 64x64 working-plane tile = 16x16 active cells of 4x4 samples
+	constexpr uint32_t kDefaultActiveTileCap = 32u;            // 32 tiles x 64x64 = 131,072 samples (~6.3% of 4K half-res)
+	constexpr uint32_t kMaxActiveTilesHardCap = 64u;           // Fixed hard cap for zero-alloc GPU tile buffer (64 x 16 B = 1,024 B)
 
 	// Rate-independent windows (vp-general-not-fixed, audit M4): every rule is stated in SECONDS and converted to frames with
 	// the MEASURED pair duration, then capped by the structural ring (kWindowBackMax / kWindowAheadMax frames, which follow
 	// VpSkeleton::kAheadCeiling). The second values reproduce the original 6- and 4-frame rules at 60p exactly.
 	constexpr double kWindowBackSec = 0.25;                    // Look-back span (6 f at 24p; the ring caps it at 6 f above 24p)
 	constexpr double kDormantIdleSec = 0.1;                    // Quiet time before Dormant (6 f at 60p, 3 f at 30p, 12 f at 120p)
+	constexpr double kDormantHeartbeatSec = 0.08;              // Dormant Q4 luma heartbeat period (4-5 f at 60p, clamped [2, 6])
+	constexpr uint32_t kDormantHeartbeatMinFrames = 2u;        // Never more frequent than every 2nd dormant frame
+	constexpr uint32_t kDormantHeartbeatMaxFrames = 6u;        // Ring-bound ceiling so tiny pucks wake within 6 frames
 	constexpr double kOcclusionCoastSec = 4.0 / 60.0;          // P8-occlusion coast ceiling (4 f at 60p, 2 f at 30p, 8 f at 120p)
 	constexpr double kSteadyMadRefreshSec = 0.1;               // GPU steady-MAD reuse refresh (6 f at 60p, 3 f at 30p; ring-capped at 6 f)
 
@@ -78,11 +84,18 @@ namespace FastObjects
 	constexpr double kInvSqrt12 = 0.28867513459481288225;      // Uniform quantization sigma = delta / sqrt(12)
 	constexpr double kMadToSigma = 1.4826022185056020;         // 1 / Phi^-1(0.75), matches RobustStats::kMadToSigma
 	constexpr double kSeedSigma = 4.0;                         // 4-sigma Bonferroni bound (~10^6 half-res px)
+	constexpr double kIsolatedWakeSigma = 1.5 * kSeedSigma;    // 6-sigma isolated single-frame wake & P8-border recovery bound
+	constexpr double kLargeObjBorderSigmaRatio = kIsolatedWakeSigma / kSeedSigma; // Exact 6/4 = 3/2 threshold ratio for P8 outer-border recovery
+	constexpr double kLargeObjBorderVarMul = kLargeObjBorderSigmaRatio * kLargeObjBorderSigmaRatio; // Exact variance multiplier (9/4 = 2.25)
 	constexpr double kGrowSigma = 3.0;                         // VP-V universal 3-sigma contract
 	constexpr double kChi2Dof2_99 = 9.2103403719761836;        // Exact -2 * ln(0.01) for chi^2(2, 0.99)
 	constexpr double kElongationRatioMin = 1.1547005383792515; // sqrt(4/3): exact L_est > r_est boundary
 	constexpr double kMinBlobAreaHalfPx = 4.0;                 // 2x2 Nyquist sampling limit at half-res
 	constexpr double kMaxMinorAxisFrac = 0.03;                 // 3% of active picture height (Plan 73 s2.2)
+	constexpr double kLargeBallMaxMinorAxisFrac = 2.0 * kMaxMinorAxisFrac; // Up to 6% H_pic (~65 px @1080p) with circularity + NVOF support
+	constexpr double kLargeBallMinCircularity = 0.5;           // Elementary 1/2 compactness bound (disc fill & axis ratio) for near balls
+	constexpr double kP8AngleSplitCos = 0.5;                   // Exact cos(pi/3) = 1/2 (60 deg NVOF direction split for ball leaving player)
+	constexpr double kEpipolarMaxParallaxSpeedRatio = 0.75;    // Elementary 3/4 ratio: depth parallax behind pitch plane drifts slower than |v_cam|
 	constexpr double kMaxSpeedWidthFracPerSec = 2.0;           // 2.0 * W_pic px/s (Plan 73 s2.3)
 	constexpr double kWaterProbThreshold = 0.5;                // CE-WATER exclusion threshold (DynamicTexture.h)
 	constexpr double kCoastMaxSec = 0.200;                     // 200 ms occlusion coasting ceiling
@@ -294,6 +307,10 @@ namespace FastObjects
 		constexpr uint32_t kCameraFallback2Dof = 1u << 9;// Camera from the EVALUATION-ONLY 2-DOF stand-in (Config::evaluationCameraStandIn)
 		constexpr uint32_t kOcclusionRelock = 1u << 10;  // 1-frame ballistic/WLS re-acquisition after P8 occlusion coast (M7-2)
 		constexpr uint32_t kFastTwoFrameBirth = 1u << 11;// High-SNR streak-aligned / isolated 2-frame airborne birth (M7-3)
+		constexpr uint32_t kLargeNearBall = 1u << 12;    // Near ball above kMaxMinorAxisFrac accepted via circularity + P2 NVOF support
+		constexpr uint32_t kRecoveredFromP8Split = 1u << 13; // Recovered from P8 Object mask via NVOF velocity split / high-SNR border
+		constexpr uint32_t kTemplateVerified = 1u << 14; // Stage B.5 masked template correlation supported association
+		constexpr uint32_t kPolarityFlipSurvived = 1u << 15; // Confirmed track survived patterned-ball polarity flip
 	}
 
 	// -------------------------------------------------------------------------
@@ -496,6 +513,14 @@ namespace FastObjects
 		bool overlapsOverlay = false;  // Touched P8 Label::Overlay
 		bool overlapsWater = false;    // Touched CE-WATER waterProb >= 0.5
 		bool nearLargeObject = false;  // Within 2*r + blockSize of a large P8 Label::Object (active strike check)
+		float samplePitchPx = 1.0f;    // Working-plane sample spacing in source px (2.0 for P1, 4.0 for Q4; 1.0 for direct synthetic unit tests)
+		float circularity = 1.0f;      // Derived compactness in [0, 1] (min(minor/major, areaFill); 1.0 for direct synthetic unit tests)
+		float nvofDispX = 0.0f;        // Sampled P7 NVOF total displacement (model + res) at blob centroid (source px)
+		float nvofDispY = 0.0f;
+		float nvofResSpeedPx = 0.0f;   // Sampled P7 camera-relative NVOF speed |res| at blob (source px)
+		bool hasNvofVector = false;    // True when shared P7 block vectors covered this blob
+		bool largeNearBallGated = false;   // Accepted above kMaxMinorAxisFrac via circularity + P2 NVOF support
+		bool recoveredFromP8Split = false; // Recovered from P8 Object mask via NVOF velocity split or high-SNR border
 		CameraModel::Rect maskBox;     // Bounding box in source px (right/bottom exclusive)
 		uint64_t maskBits[4] = { 0ull, 0ull, 0ull, 0ull };
 		bool hasMaskBits = false;
@@ -577,6 +602,18 @@ namespace FastObjects
 		bool usedNoiseStandIn = false;     // Review MEDIUM-2: the EVALUATION-ONLY MAD noise floor (not the shared P10g grain) set this frame's noise
 		uint32_t detectionLagFrames = 0;   // L1: frames between the newest GPU submit and the frame these detections belong to
 		float noiseSigmaEst = 0.0f;
+		uint32_t activeTileCount = 0;      // M9: 64x64 active tiles dispatched on GPU
+		uint32_t activeTileCap = 0;        // M9: configured active tile cap
+		uint32_t tilesDroppedCap = 0;      // M9: scout tiles dropped when activeTileCap saturated (locked balls prioritized first)
+		bool activeTilesCapped = false;    // M9: visible saturation flag (Rule 4)
+		bool tileOnlyActiveUsed = false;   // M9: true when Active ran compact tile-only dispatch instead of full-frame
+		bool dormantP7ScoutUsed = false;   // M9: true when Dormant ran 0 ms P7 outlier-cluster scout
+		bool dormantQ4Heartbeat = false;   // M9: true when Dormant ran Q4 luma heartbeat scan
+		uint32_t epipolarParallaxRejected = 0; // M9: tracks rejected as camera-pan epipolar depth parallax
+		uint32_t p8SplitRecoveries = 0;    // M9: blobs recovered from P8 Object mask via NVOF split / high-SNR border
+		uint32_t largeBallNvofAccepted = 0;// M9: near balls (> kMaxMinorAxisFrac) accepted via circularity + P2 NVOF support
+		uint32_t templateRejectedAssociations = 0; // M9: Stage B.5 masked template mismatches penalized/rejected
+		uint32_t asyncQueueDrops = 0;      // M9: Stage B async worker queue drops (Rule 4 visible counter)
 	};
 
 	struct FastObjectTrackSet
@@ -655,6 +692,13 @@ namespace FastObjects
 				std::snprintf(cap, sizeof(cap), ", track cap: %u dropped, %u births refused", diag.tracksDroppedCap, diag.birthsRefusedCap);
 				s += cap;
 			}
+			if (diag.activeTilesCapped || diag.tilesDroppedCap > 0u)
+			{
+				char tcap[96];
+				std::snprintf(tcap, sizeof(tcap), ", active tile cap (%u/%u tiles, %u dropped)",
+					diag.activeTileCount, diag.activeTileCap, diag.tilesDroppedCap);
+				s += tcap;
+			}
 			return s;
 		}
 	};
@@ -687,11 +731,21 @@ namespace FastObjects
 		// with this switch, e.g. in the truth-set harness, which has no P10g producer.
 		bool evaluationNoiseStandIn = false;
 		bool enableFastTwoFrameBirth = true;                       // High-SNR streak-aligned / isolated 2-frame airborne birth promotion (M7-3)
+		bool enableTileOnlyActiveGpu = true;                       // M9: dispatch compact 64x64 tiles around locked tracks + scouts in Active
+		bool enableDormantP7Scout = true;                          // M9: walk P7 block outliers every dormant frame + Q4 luma heartbeat
+		bool enableLargeBallNvofGate = true;                       // M9: allow 2*kMaxMinorAxisFrac near balls when circularity + NVOF support pass
+		bool enableP8NvofSplit = true;                             // M9: split P8 Object mask by NVOF discontinuity / high-SNR border erosion
+		bool enableEpipolarParallaxFilter = true;                  // M9: reject camera-pan depth parallax drifting slowly along -v_cam
+		bool enableAssociationTemplateCheck = true;                // M9: integrate Stage B.5 masked template continuity into Stage B association
+		bool enableConfirmedPolarityRelax = true;                  // M9: relax hard polarity veto on already-confirmed tracks (spinning panels)
 
 		uint32_t maxTracks = kMaxTracksDefault;                    // Clamped to [1, kMaxTracksHardCap]
 		uint32_t maxActiveCells = kMaxActiveCells;                 // Base clutter overflow floor (256); explicit override disables area scaling
+		uint32_t activeTileCap = kDefaultActiveTileCap;            // M9: max 64x64 active tiles per frame (clamped [1, kMaxActiveTilesHardCap])
 		uint32_t dormantIdleFrames = 0;                            // 0 = derive from dormantIdleSec and the measured dt (M4); > 0 = override
 		double dormantIdleSec = kDormantIdleSec;                   // 0.1 s quiet before Dormant
+		uint32_t dormantHeartbeatFrames = 0;                       // M9: 0 = derive from dormantHeartbeatSec & dt (clamped [2, 6]); > 0 = override
+		double dormantHeartbeatSec = kDormantHeartbeatSec;         // M9: 0.08 s Q4 luma heartbeat cadence in Dormant (4-5 f at 60p)
 		// L3: the idle Dormant scan runs on EVERY frame so a serve / shot is seen on its first frame. Alternate-frame skipping
 		// happens only when the OverloadArbiter forces Dormant (SetBudgetTier(Dormant)) or when this is set.
 		bool dormantSkipAlternateFrames = false;

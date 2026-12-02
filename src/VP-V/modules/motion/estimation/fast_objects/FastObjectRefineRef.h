@@ -83,4 +83,19 @@ namespace FastObjects
 		const RefineInput& in,
 		RefineWorkspace& ws,
 		RefineOutput& out);
+
+	// M9: Lightweight zero-allocation Stage B.5 masked template continuity check between two blobs on
+	// working luma planes (used during Stage B association to verify photometric pattern continuity).
+	// Evaluates masked correlation over prevBlob's compact support mask with +/-1 working-sample jitter.
+	// Returns true and writes outCorr in [-1, 1] when both patches have non-degenerate texture; returns
+	// false for tiny (r < 3 px), isoluminant, or flat untextured discs (never penalizes flat targets).
+	bool ComputeMaskedTemplateCorrelation(
+		const float* lumaPrev,
+		const float* lumaCur,
+		int width,
+		int height,
+		float planeScale,
+		const BlobCandidate& prevBlob,
+		const BlobCandidate& curBlob,
+		float& outCorr);
 }
