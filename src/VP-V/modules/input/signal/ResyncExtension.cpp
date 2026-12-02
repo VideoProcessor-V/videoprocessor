@@ -163,6 +163,7 @@ namespace Vpv
 				else
 				{
 					h.drive.Detach();   // R3: the readers' pending changes are dropped when not `on`
+					(void)h.dv.Take();  // drop any latched DV pending mask when leaving Driving()
 					if (h.motionBound)   // W1-C2a A1: off again: the motion epoch is immediate again (never deferred to a seal that will not come)
 						VpMotion::VectorEngine::BindResyncFor(h.host, nullptr);
 					h.motionBound = false;
@@ -364,6 +365,15 @@ namespace Vpv
 			if (h->dvRelatchWired.exchange(wired, std::memory_order_acq_rel) != wired)
 			{
 				std::lock_guard<std::mutex> stateLock(h->stateMutex);
+				if (wired)
+				{
+					// Discard only stale pre-enable pending events from earlier sealed frames (seq < lastSealedSeq,
+					// e.g. ancient seq=1 Start FULL) without swallowing a genuine same-frame transition event
+					// (seq == lastSealedSeq, e.g. R12B -> R210 kFull or dv_display_mapping original -> vp kSettingsOutput).
+					const VpDvResync::Reader::Pending& pending = h->dv.Peek();
+					if ((pending.relatch || pending.hold) && pending.seq < h->lastSealedSeq)
+						(void)h->dv.Take();
+				}
 				if (h->shadow.Driving())
 					RefreshDriveStatus(*h);
 			}
@@ -372,7 +382,10 @@ namespace Vpv
 		VpDvResync::Reader::Pending ResyncExtension::TakeDvPending(const void* host)
 		{
 			const std::shared_ptr<HostResync> h = SnapshotFor(host);
-			return (h && h->shadow.Driving()) ? h->dv.Take() : VpDvResync::Reader::Pending();
+			if (!h)
+				return VpDvResync::Reader::Pending();
+			std::lock_guard<std::mutex> stateLock(h->stateMutex);
+			return h->shadow.Driving() ? h->dv.Take() : VpDvResync::Reader::Pending();
 		}
 
 		size_t ResyncExtension::BoundHosts()

@@ -167,10 +167,39 @@ namespace EntranceSegment
 		++entranceGeneration;
 	}
 
+	namespace
+	{
+		// NEW-04: single canonical Route4k key mixer shared by planKey, EpochFor, and RingKeyFor.
+		// Includes Bicubic (B, C) so "bicubic" (0, 0.5) and "mitchell" (1/3, 1/3) never collide,
+		// plus cfg.wBase and cfg.safeAntiring so live weight/antiring switches invalidate caches.
+		void AddRoute4kKey(EntranceEpoch::Key& key, const Route4k::Config& cfg, const Route4k::Terms& termDefaults)
+		{
+			key.Add(static_cast<int>(cfg.mode))
+				.Add(static_cast<int>(cfg.sharpFilter.kind)).Add(cfg.sharpFilter.radius)
+				.Add(cfg.sharpFilter.B).Add(cfg.sharpFilter.C)
+				.Add(static_cast<int>(cfg.safeFilter.kind)).Add(cfg.safeFilter.radius)
+				.Add(cfg.safeFilter.B).Add(cfg.safeFilter.C)
+				.Add(static_cast<double>(cfg.sharpAntiring))
+				.Add(static_cast<double>(cfg.safeAntiring))
+				.Add(static_cast<double>(cfg.wBase))
+				.Add(cfg.preferFloat32 ? 1 : 0)
+				.Add(static_cast<double>(termDefaults.edgeLo))
+				.Add(static_cast<double>(termDefaults.edgeHi))
+				.Add(static_cast<double>(termDefaults.grainLo))
+				.Add(static_cast<double>(termDefaults.grainHi))
+				.Add(static_cast<double>(termDefaults.grainFloor))
+				.Add(static_cast<double>(termDefaults.motionStrength))
+				.Add(static_cast<double>(termDefaults.motionSpeedLo))
+				.Add(static_cast<double>(termDefaults.motionSpeedHi))
+				.Add(static_cast<double>(termDefaults.motionFloor))
+				.Add(static_cast<double>(termDefaults.motionSmoothMs));
+		}
+	}
+
 	void Segment::PlanRoute4k(const std::string& mode, const std::string& sharp, const std::string& safe,
 		double sharpAntiring, int fboFloat32, int deliveredW, int deliveredH, const pl_rect2df& targetCrop,
 		int targetTexW, int targetTexH, bool temporal, const pl_rect2df& sourceCrop,
-		const AdaptiveDownscale::Settings* adaptive, float frameSeconds)
+		const AdaptiveDownscale::Settings* adaptive, float frameSeconds, double wBase)
 	{
 		if (!route4k)
 			route4k.reset(new Route4kState());
@@ -181,6 +210,8 @@ namespace EntranceSegment
 		const double ar = std::isfinite(sharpAntiring) ? (std::max)(0.0, (std::min)(1.0, sharpAntiring)) : 0.5;
 		cfg.sharpAntiring = static_cast<float>(ar);
 		// W23-NX-S1-H3 / S5-L1: keep cfg.safeAntiring at Route4k::Config's default (0.5f); sharpAntiring is sharp-branch only.
+		// NEW-03 (HybridBlend.h:14): thread live wBase = adaptiveUpscaleWBase * BitrateScale (B1/B2 parity).
+		cfg.wBase = HybridBlend::SanitizeUnit(static_cast<float>(wBase));
 		cfg.preferFloat32 = (fboFloat32 != 0);
 		// W23-NX-S5-H1 / S1-M2: derive the display-fit full raster target from active crop scale (targetCrop / sourceCrop)
 		// so pre-cropped scope/aspect-ratio bars and windowed outputs never distort or double-upscale Route4k.
@@ -225,24 +256,10 @@ namespace EntranceSegment
 		route4k->planned = Route4k::PlanResult();
 		route4k->hasPlan = true;
 		EntranceEpoch::Key pk;
-		pk.Add(static_cast<int>(cfg.mode))
-			.Add(deliveredW).Add(deliveredH)
+		pk.Add(deliveredW).Add(deliveredH)
 			.Add(outW).Add(outH)
-			.Add(fx).Add(fy)
-			.Add(static_cast<int>(cfg.sharpFilter.kind)).Add(cfg.sharpFilter.radius)
-			.Add(static_cast<int>(cfg.safeFilter.kind)).Add(cfg.safeFilter.radius)
-			.Add(static_cast<double>(cfg.sharpAntiring))
-			.Add(cfg.preferFloat32 ? 1 : 0)
-			.Add(static_cast<double>(termDefaults.edgeLo))
-			.Add(static_cast<double>(termDefaults.edgeHi))
-			.Add(static_cast<double>(termDefaults.grainLo))
-			.Add(static_cast<double>(termDefaults.grainHi))
-			.Add(static_cast<double>(termDefaults.grainFloor))
-			.Add(static_cast<double>(termDefaults.motionStrength))
-			.Add(static_cast<double>(termDefaults.motionSpeedLo))
-			.Add(static_cast<double>(termDefaults.motionSpeedHi))
-			.Add(static_cast<double>(termDefaults.motionFloor))
-			.Add(static_cast<double>(termDefaults.motionSmoothMs));
+			.Add(fx).Add(fy);
+		AddRoute4kKey(pk, cfg, termDefaults);
 		const uint64_t planKey = pk.Value();
 		if (planKey != route4k->failKey)
 			route4k->mainFailed = false;
@@ -465,24 +482,10 @@ namespace EntranceSegment
 			key.Add(static_cast<int>(id));
 		if (route4k && route4k->cfg.mode != Route4k::Mode::Off && !route4k->temporal)
 		{
-			key.Add(static_cast<int>(route4k->cfg.mode))
-				.Add(route4k->deliveredW).Add(route4k->deliveredH)
+			key.Add(route4k->deliveredW).Add(route4k->deliveredH)
 				.Add(route4k->outputW).Add(route4k->outputH)
-				.Add(static_cast<int>(route4k->cfg.sharpFilter.kind)).Add(route4k->cfg.sharpFilter.radius)
-				.Add(static_cast<int>(route4k->cfg.safeFilter.kind)).Add(route4k->cfg.safeFilter.radius)
-				.Add(static_cast<double>(route4k->cfg.sharpAntiring))
-				.Add(route4k->cfg.preferFloat32 ? 1 : 0)
-				.Add(static_cast<double>(route4k->termDefaults.edgeLo))
-				.Add(static_cast<double>(route4k->termDefaults.edgeHi))
-				.Add(static_cast<double>(route4k->termDefaults.grainLo))
-				.Add(static_cast<double>(route4k->termDefaults.grainHi))
-				.Add(static_cast<double>(route4k->termDefaults.grainFloor))
-				.Add(static_cast<double>(route4k->termDefaults.motionStrength))
-				.Add(static_cast<double>(route4k->termDefaults.motionSpeedLo))
-				.Add(static_cast<double>(route4k->termDefaults.motionSpeedHi))
-				.Add(static_cast<double>(route4k->termDefaults.motionFloor))
-				.Add(static_cast<double>(route4k->termDefaults.motionSmoothMs))
 				.Add(route4k->mainFailed ? 1 : 0);
+			AddRoute4kKey(key, route4k->cfg, route4k->termDefaults);
 		}
 		return key.Value();
 	}
@@ -728,24 +731,10 @@ namespace EntranceSegment
 			key.Add(static_cast<int>(id));
 		if (route4k && route4k->cfg.mode != Route4k::Mode::Off && !route4k->temporal)
 		{
-			key.Add(static_cast<int>(route4k->cfg.mode))
-				.Add(route4k->deliveredW).Add(route4k->deliveredH)
+			key.Add(route4k->deliveredW).Add(route4k->deliveredH)
 				.Add(route4k->outputW).Add(route4k->outputH)
-				.Add(static_cast<int>(route4k->cfg.sharpFilter.kind)).Add(route4k->cfg.sharpFilter.radius)
-				.Add(static_cast<int>(route4k->cfg.safeFilter.kind)).Add(route4k->cfg.safeFilter.radius)
-				.Add(static_cast<double>(route4k->cfg.sharpAntiring))
-				.Add(route4k->cfg.preferFloat32 ? 1 : 0)
-				.Add(static_cast<double>(route4k->termDefaults.edgeLo))
-				.Add(static_cast<double>(route4k->termDefaults.edgeHi))
-				.Add(static_cast<double>(route4k->termDefaults.grainLo))
-				.Add(static_cast<double>(route4k->termDefaults.grainHi))
-				.Add(static_cast<double>(route4k->termDefaults.grainFloor))
-				.Add(static_cast<double>(route4k->termDefaults.motionStrength))
-				.Add(static_cast<double>(route4k->termDefaults.motionSpeedLo))
-				.Add(static_cast<double>(route4k->termDefaults.motionSpeedHi))
-				.Add(static_cast<double>(route4k->termDefaults.motionFloor))
-				.Add(static_cast<double>(route4k->termDefaults.motionSmoothMs))
 				.Add(route4k->mainFailed ? 1 : 0);
+			AddRoute4kKey(key, route4k->cfg, route4k->termDefaults);
 		}
 		return key.Value();
 	}
@@ -1744,15 +1733,17 @@ namespace EntranceSegment
 		}
 		const int slot = (run.path == Path::Main) ? 0 : (run.path == Path::Extra ? 1 : 2);
 		Route4k::Terms terms = route4k->termDefaults;
+		terms.liveTermsRequested = true;
 		const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
 		const uint64_t termSeq = run.pictureSequence != 0 ? run.pictureSequence
 			: (run.sequence != 0 ? run.sequence : static_cast<uint64_t>(cf.seq > 0 ? cf.seq : 0));
 		terms.sequence = termSeq;
 		terms.deliveredW = delivW;
 		terms.deliveredH = delivH;
-		// HIGH-1: never acquire kP3AnalysisField on Path::Extra (FieldAhead failed; matches Deband & RebaseOwnerFills H-02).
-		const bool wantMotion = (run.path != Path::Extra) && !plan.oneAxis &&
-			AdaptiveDownscale::MotionSanitizeUnit(terms.motionStrength) > 0.0f;
+		// HIGH-1 + NEW-02: never acquire kP3AnalysisField on Path::Extra (FieldAhead failed; matches Deband & RebaseOwnerFills H-02).
+		// When motion is enabled on a 2-axis frame, Path::Extra degrades conservatively to motionFloor and reports why visibly.
+		const bool motionEnabled = !plan.oneAxis && AdaptiveDownscale::MotionSanitizeUnit(terms.motionStrength) > 0.0f;
+		const bool wantMotion = (run.path != Path::Extra) && motionEnabled;
 		VpSkeleton::AcquireResult rEdge, rP10g, rField;
 		if (cf.Valid() && termSeq != 0)
 		{
@@ -1762,6 +1753,8 @@ namespace EntranceSegment
 				rEdge = fm.memo->Acquire(VpSkeleton::kEdgeMap, termSeq, VpSkeleton::AcquireForm::Gpu);
 				if (rEdge.Ok() && rEdge.gpu.Valid() && rEdge.gpu.resource != nullptr)
 					terms.edgeTex = static_cast<pl_tex>(rEdge.gpu.resource);
+				else
+					terms.edgeMissingWhy = rEdge.Ok() ? "invalid GPU handle" : VpSkeleton::Token(rEdge.cause);
 
 				rP10g = fm.memo->Acquire(VpSkeleton::kP10gGrainLevel, termSeq, VpSkeleton::AcquireForm::Gpu);
 				if (rP10g.Ok() && rP10g.gpu.Valid() && rP10g.gpu.resource != nullptr)
@@ -1774,6 +1767,10 @@ namespace EntranceSegment
 						if (gf->blockPx > 0)
 							terms.p10gBlockPx = gf->blockPx;
 					}
+				}
+				else
+				{
+					terms.p10gMissingWhy = rP10g.Ok() ? "invalid GPU handle" : VpSkeleton::Token(rP10g.cause);
 				}
 
 				if (wantMotion)
@@ -1790,13 +1787,42 @@ namespace EntranceSegment
 							if (vf->scaleToSourcePx > 0.0f && std::isfinite(vf->scaleToSourcePx))
 								terms.fieldScaleToSourcePx = vf->scaleToSourcePx;
 						}
+						if (terms.frameTrust == nullptr)
+							terms.motionMissingWhy = "P3 frameTrust missing";
+					}
+					else
+					{
+						terms.motionMissingWhy = rField.Ok() ? "invalid GPU handle" : VpSkeleton::Token(rField.cause);
 					}
 
 					::FrameAnalysis::Scene scene{};
 					if (Vpv::Skeleton::SceneGroupOf(cf.host, termSeq, scene))
 						terms.cut = scene.cut;
 				}
+				else if (motionEnabled && run.path == Path::Extra)
+				{
+					terms.motionMissingWhy = "Path::Extra gated (FieldAhead unavailable)";
+				}
 			}
+			else
+			{
+				terms.edgeMissingWhy = "no skeleton memo";
+				terms.p10gMissingWhy = "no skeleton memo";
+				if (motionEnabled)
+					terms.motionMissingWhy = (run.path == Path::Extra)
+						? "Path::Extra gated (FieldAhead unavailable)"
+						: "no skeleton memo";
+			}
+		}
+		else
+		{
+			const char* why = !cf.Valid() ? "no frame context" : "sequence 0";
+			terms.edgeMissingWhy = why;
+			terms.p10gMissingWhy = why;
+			if (motionEnabled)
+				terms.motionMissingWhy = (run.path == Path::Extra)
+					? "Path::Extra gated (FieldAhead unavailable)"
+					: why;
 		}
 		pl_frame routed{};
 		route4k->gpuAllocated = true;

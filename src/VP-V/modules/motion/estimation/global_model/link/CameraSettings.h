@@ -58,8 +58,11 @@ namespace Vpv
 		{
 			bool grain = false, detail = false, dither = false, deband = false, filler = false, dejudder = false, drive = false;
 			bool Any() const { return grain || detail || dither || deband || filler || dejudder || drive; }
-			// SLICE7-H-01: only consumers actually wired downstream may trigger P8 GPU label work.
-			bool WiredAny() const { return dejudder || drive; }
+			// SLICE7-H-01: only consumers actually wired downstream to P8 per-block GPU labels may trigger P8 label work.
+			// camera_use_drive consumes scalar P7/P9 camera pan speed only and never reads P8 labels.
+			bool LabelsWiredAny() const { return dejudder; }
+			bool WiredConsumersAny() const { return dejudder || drive; }
+			bool WiredAny() const { return LabelsWiredAny(); }
 			bool operator==(const UseSwitches& o) const
 			{
 				return grain == o.grain && detail == o.detail && dither == o.dither && deband == o.deband &&

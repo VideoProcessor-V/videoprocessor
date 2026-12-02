@@ -196,15 +196,15 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
     h.dvStage.SyncProjectionEpoch(h.pictureProcessingEpoch);
     // R2-FIX-DVFID H1: the DV metadata switches (DvFidelitySwitches.h), each off until the owner judges it; all off on Original / dv_display_mapping original.
     const DvFidelity::Switches dvSwitches = (!h.pipelineSlots.OriginalPathway() && dvVpMapping) ? h.activeSettings.dvFidelity : DvFidelity::Switches();
-    Vpv::Resync::ResyncExtension::SetDvRelatchWired(&h, dvSwitches.resyncRelatch);   // L4: the DV relatch on a resync FULL only with dv_resync_relatch
-    if (dvSwitches.resyncRelatch)
+    Vpv::Resync::ResyncExtension::SetDvRelatchWired(&h, dvSwitches.resyncRelatch);   // L4: the DV relatch on a resync FULL only with dv_resync_relatch (discards only stale seq < lastSealedSeq, preserving same-frame transition events)
+    // Always drain TakeDvPending per frame on the render thread so stale pending masks never accumulate while
+    // dv_resync_relatch is off or during non-DV playback; conversion-thread VpvDvTunnelSession resets on queue
+    // generation changes in CaptureConvert (never from the lagging render thread mid-prefill).
+    const VpDvResync::Reader::Pending dvPending = Vpv::Resync::ResyncExtension::TakeDvPending(&h);
+    if (dvSwitches.resyncRelatch && dvPending.relatch)
     {
-        const VpDvResync::Reader::Pending dvPending = Vpv::Resync::ResyncExtension::TakeDvPending(&h);
-        const bool fullRelatch = dvPending.relatch && (dvPending.counters & VpIndicator::Bit(VpIndicator::kFull)) != 0;
-        if (fullRelatch)
-            h.dvUnpack.Tunnel().Reset(h.formatterMutex);
-        if (dvPending.relatch)
-            h.dvStage.OnDvResyncRelatch(fullRelatch ? h.temporalRenderer.ProcessingRenderer(h.renderer) : nullptr);
+        const bool fullRelatch = (dvPending.counters & VpIndicator::Bit(VpIndicator::kFull)) != 0;
+        h.dvStage.OnDvResyncRelatch(fullRelatch ? h.temporalRenderer.ProcessingRenderer(h.renderer) : nullptr);
     }
     const DvFidelity::FrameExtension* dvFidelity = (dvSwitches.Any() && convertedPayload) ? DvFidelity::ExtensionFromPayloadSlot(convertedPayload->extension) : nullptr;
     const bool dolbyStyleWanted = dvNeedsView && !target.lut &&

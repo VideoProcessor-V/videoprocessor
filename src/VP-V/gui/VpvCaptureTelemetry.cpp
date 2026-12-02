@@ -10,6 +10,7 @@
 #include <DiagnosticHistory.h>
 #include <DolbyVisionTunnelHandoff.h>
 #include <RawCaptureRecorder.h>
+#include <VP-V/core/FallbackPlainText.h>
 
 #include <algorithm>
 #include <atomic>
@@ -199,17 +200,18 @@ void CVideoProcessorDlg::UpdateFallbacksStatus(const std::string& heading)
 
 void CVideoProcessorDlg::ShowFallbackNotice(const std::string& id, const std::string& heading)
 {
+	const std::string notice = FallbackPlainText::FormatHeadingNotice(id, heading);
 	DebugLog::Log("Fallback notice: %s (%s)", id.c_str(), heading.c_str()); // VPV-FALLBACK gui-notice-presenter: this function is the GUI presenter that displays FallbackStatus::Notices on OSD toast or status line
 	if (m_profileChangeDisplaySeconds == 0)
 	{
 		// The overlay is switched off: say it on the status line instead.
-		OnRendererDetailString(CString(CStringA(("Fallback engaged: " + id).c_str())),
+		OnRendererDetailString(CString(CStringA(("Fallback engaged: " + notice).c_str())),
 			m_rendererGeneration.load(std::memory_order_acquire));
 		return;
 	}
 	ProfileChangeOverlay::Item item;
 	item.group = "fallback";
 	item.label = "Fallback engaged";
-	item.value = id;
+	item.value = notice;
 	ShowProfileOverlayItems({ item }, false, "fallback");
 }

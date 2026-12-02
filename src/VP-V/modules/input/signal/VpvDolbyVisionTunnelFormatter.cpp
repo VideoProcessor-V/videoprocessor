@@ -1664,20 +1664,42 @@ bool VpvDolbyVisionTunnelFormatter::FormatVideoFrame(
 	return true;
 }
 
+VpvDolbyVisionTunnelFormatter::WordLayout VpvDolbyVisionTunnelFormatter::WordLayoutForEncoding(
+	VideoFrameEncoding encoding)
+{
+	return encoding == VideoFrameEncoding::R10b ? WordLayout::R10_BIG_ENDIAN :
+		encoding == VideoFrameEncoding::R10l ? WordLayout::R10_LITTLE_ENDIAN :
+		encoding == VideoFrameEncoding::ARGB_8BIT ? WordLayout::RGB8_ARGB :
+		encoding == VideoFrameEncoding::BGRA_8BIT ? WordLayout::RGB8_BGRA : WordLayout::R210;
+}
+
 void VpvDolbyVisionTunnelFormatter::ConvertPicture(
 	const uint8_t* source, uint16_t* outputWords, bool leftAligned)
+{
+	ConvertPicture(source, outputWords, m_width, m_height, m_stride, m_encoding, m_wordLayout, leftAligned);
+}
+
+void VpvDolbyVisionTunnelFormatter::ConvertPicture(
+	const uint8_t* source, uint16_t* outputWords,
+	uint32_t width, uint32_t height, uint32_t stride,
+	VideoFrameEncoding encoding, WordLayout wordLayout, bool leftAligned)
 {
 	// MED-3: derive parallelisation threshold from worker count (>= 64 rows and >= 512 KiPx per worker)
 	// rather than hardcoding a display resolution.
 	const uint32_t segments = m_workerCount + 1u;
 	if (m_workerCount > 0 &&
-		m_height >= segments * 64u &&
-		static_cast<uint64_t>(m_width) * m_height >= static_cast<uint64_t>(segments) * (1ULL << 19))
+		height >= segments * 64u &&
+		static_cast<uint64_t>(width) * height >= static_cast<uint64_t>(segments) * (1ULL << 19))
 	{
 		m_workerSource = source;
 		m_workerOutput = outputWords;
+		m_workerWidth = width;
+		m_workerHeight = height;
+		m_workerStride = stride;
+		m_workerEncoding = encoding;
+		m_workerWordLayout = wordLayout;
 		m_workerLeftAligned = leftAligned;
-		const uint32_t rowsPerSegment = m_height / (m_workerCount + 1);
+		const uint32_t rowsPerSegment = height / (m_workerCount + 1);
 		uint32_t firstRow = 0;
 		for (uint32_t i = 0; i < m_workerCount; ++i)
 		{
@@ -1686,12 +1708,13 @@ void VpvDolbyVisionTunnelFormatter::ConvertPicture(
 			firstRow += rowsPerSegment;
 			SubmitThreadpoolWork(m_conversionWork[i]);
 		}
-		ConvertRows(source, outputWords, firstRow, m_height - firstRow, leftAligned);
+		ConvertRows(source, outputWords, width, height, stride, encoding, wordLayout,
+			firstRow, height - firstRow, leftAligned);
 		for (uint32_t i = 0; i < m_workerCount; ++i)
 			WaitForThreadpoolWorkCallbacks(m_conversionWork[i], FALSE);
 	}
 	else
-		ConvertRows(source, outputWords, 0, m_height, leftAligned);
+		ConvertRows(source, outputWords, width, height, stride, encoding, wordLayout, 0, height, leftAligned);
 }
 
 bool VpvDolbyVisionTunnelFormatter::UnpackPicture(
@@ -1703,48 +1726,72 @@ bool VpvDolbyVisionTunnelFormatter::UnpackPicture(
 	return true;
 }
 
+bool VpvDolbyVisionTunnelFormatter::UnpackPicture(
+	const void* source, BYTE* output, VideoFrameEncoding rawEncoding,
+	size_t rawRowBytes, uint32_t width, uint32_t height, bool highAligned)
+{
+	if (!source || !output || width == 0 || height == 0 || (width & 1U) != 0)
+		return false;
+	if (rawRowBytes < static_cast<size_t>(width) * 4U ||
+		rawRowBytes > static_cast<size_t>((std::numeric_limits<uint32_t>::max)()))
+		return false;
+	const bool r10Container = m_acceptR10Containers &&
+		(rawEncoding == VideoFrameEncoding::R10b || rawEncoding == VideoFrameEncoding::R10l);
+	if (!(DolbyVisionTunnelEncodingSupported(rawEncoding) || r10Container))
+		return false;
+	const uint64_t outputBytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ULL;
+	if (outputBytes > static_cast<uint64_t>((std::numeric_limits<LONG>::max)()))
+		return false;
+	ConvertPicture(static_cast<const uint8_t*>(source), reinterpret_cast<uint16_t*>(output),
+		width, height, static_cast<uint32_t>(rawRowBytes), rawEncoding, WordLayoutForEncoding(rawEncoding), highAligned);
+	return true;
+}
+
 void VpvDolbyVisionTunnelFormatter::ConvertRows(
-	const uint8_t* source, uint16_t* output, uint32_t firstRow,
-	uint32_t rowCount, bool leftAligned) const
+	const uint8_t* source, uint16_t* output,
+	uint32_t width, uint32_t height, uint32_t stride,
+	VideoFrameEncoding encoding, WordLayout wordLayout,
+	uint32_t firstRow, uint32_t rowCount, bool leftAligned) const
 {
 	if (m_hasAVX2 && m_conversionMethod != ConversionMethod::SCALAR)
 	{
-		ConvertRowsAVX2(source, output, firstRow, rowCount, leftAligned);
+		ConvertRowsAVX2(source, output, width, height, stride, encoding, wordLayout,
+			firstRow, rowCount, leftAligned);
 		return;
 	}
 	// audit 2026-10-16: R10b/R10l = r210 masks with Shift + 2 (R10l also
 	// little-endian). The r210 and RGB8 branches below are unchanged.
-	if (m_wordLayout == WordLayout::R10_BIG_ENDIAN)
+	if (wordLayout == WordLayout::R10_BIG_ENDIAN)
 	{
 		if (leftAligned)
-			ConvertRowsScalar<4, VideoFrameEncoding::R10b>(source, output, m_width, m_height, m_stride,
+			ConvertRowsScalar<4, VideoFrameEncoding::R10b>(source, output, width, height, stride,
 				firstRow, rowCount);
 		else
-			ConvertRowsScalar<2, VideoFrameEncoding::R10b>(source, output, m_width, m_height, m_stride,
+			ConvertRowsScalar<2, VideoFrameEncoding::R10b>(source, output, width, height, stride,
 				firstRow, rowCount);
 		return;
 	}
-	if (m_wordLayout == WordLayout::R10_LITTLE_ENDIAN)
+	if (wordLayout == WordLayout::R10_LITTLE_ENDIAN)
 	{
 		if (leftAligned)
-			ConvertRowsScalar<4, VideoFrameEncoding::R10l>(source, output, m_width, m_height, m_stride,
+			ConvertRowsScalar<4, VideoFrameEncoding::R10l>(source, output, width, height, stride,
 				firstRow, rowCount);
 		else
-			ConvertRowsScalar<2, VideoFrameEncoding::R10l>(source, output, m_width, m_height, m_stride,
+			ConvertRowsScalar<2, VideoFrameEncoding::R10l>(source, output, width, height, stride,
 				firstRow, rowCount);
 		return;
 	}
-	if (m_encoding == VideoFrameEncoding::ARGB_8BIT)
+	if (encoding == VideoFrameEncoding::ARGB_8BIT)
 		ConvertRowsScalar<0, VideoFrameEncoding::ARGB_8BIT>(source, output,
-			m_width, m_height, m_stride, firstRow, rowCount);
-	else if (m_encoding == VideoFrameEncoding::BGRA_8BIT)
+			width, height, stride, firstRow, rowCount);
+	else if (encoding == VideoFrameEncoding::BGRA_8BIT)
 		ConvertRowsScalar<0, VideoFrameEncoding::BGRA_8BIT>(source, output,
-			m_width, m_height, m_stride, firstRow, rowCount);
+			width, height, stride, firstRow, rowCount);
 	else if (leftAligned)
-		ConvertRowsScalar<2>(source, output, m_width, m_height, m_stride,
+		ConvertRowsScalar<2>(source, output, width, height, stride,
 			firstRow, rowCount);
 	else
-		ConvertRowsScalar<0>(source, output, m_width, m_height, m_stride,
+		ConvertRowsScalar<0>(source, output, width, height, stride,
 			firstRow, rowCount);
 }
 
@@ -1759,6 +1806,8 @@ void CALLBACK VpvDolbyVisionTunnelFormatter::ConversionWorkCallback(
 	if (index == formatter->m_workerCount)
 		return;
 	formatter->ConvertRows(formatter->m_workerSource, formatter->m_workerOutput,
+		formatter->m_workerWidth, formatter->m_workerHeight, formatter->m_workerStride,
+		formatter->m_workerEncoding, formatter->m_workerWordLayout,
 		formatter->m_workerFirstRow[index], formatter->m_workerRowCount[index],
 		formatter->m_workerLeftAligned);
 }
@@ -1767,10 +1816,12 @@ struct VpvDvTunnelSession::State
 {
 	std::unique_ptr<VpvDolbyVisionTunnelFormatter> formatter;
 	VideoStateComPtr videoState;
+	uint64_t lastQueueGeneration = 0;
 	std::atomic<bool> fixesWanted{ true };
-	std::atomic<bool> fidelityWanted{ false };   // R2-FIX-DVFID L2: any DV-FID switch on (else no sidecar per frame)
+	std::atomic<bool> fidelityWanted{ false };        // R2-FIX-DVFID L2: any DV-FID switch on (else no sidecar per frame)
+	std::atomic<bool> resyncRelatchWanted{ false };   // dv_resync_relatch + resync_event=on: reset DM at queue generation boundaries
 
-	VpvDolbyVisionTunnelFormatter& EnsureFormatterLocked(VideoStateComPtr& state)
+	VpvDolbyVisionTunnelFormatter& EnsureFormatterLocked(VideoStateComPtr& state, uint64_t queueGeneration)
 	{
 		if (!state)
 			throw std::runtime_error("Dolby Vision tunnel frame state unavailable");
@@ -1782,18 +1833,27 @@ struct VpvDvTunnelSession::State
 			formatter->SetBugHuntFixes(fixes);
 			formatter->SetAcceptR10Containers(fixes);
 		}
-		if (!videoState ||
+		const bool generationChanged =
+			queueGeneration != 0 &&
+			lastQueueGeneration != 0 &&
+			queueGeneration != lastQueueGeneration &&
+			resyncRelatchWanted.load(std::memory_order_acquire);
+		const bool stateChanged =
+			!videoState ||
 			videoState->colorspace != state->colorspace ||
 			videoState->videoFrameEncoding != state->videoFrameEncoding ||
 			videoState->displayMode != state->displayMode ||
 			videoState->tunnelSdrRgbRange != state->tunnelSdrRgbRange ||
 			videoState->rgbTunnelBytesPreserved != state->rgbTunnelBytesPreserved ||
 			videoState->BytesPerRow() != state->BytesPerRow() ||
-			videoState->invertedVertical != state->invertedVertical)
+			videoState->invertedVertical != state->invertedVertical;
+		if (stateChanged || generationChanged)
 		{
 			formatter->OnVideoState(state);
 			videoState = state;
 		}
+		if (queueGeneration != 0)
+			lastQueueGeneration = queueGeneration;
 		return *formatter;
 	}
 };
@@ -1828,11 +1888,22 @@ bool VpvDvTunnelSession::FidelityWanted() const
 	return m_state->fidelityWanted.load(std::memory_order_acquire);
 }
 
+void VpvDvTunnelSession::ApplyResyncRelatch(bool active)
+{
+	m_state->resyncRelatchWanted.store(active, std::memory_order_release);
+}
+
+bool VpvDvTunnelSession::ResyncRelatchWanted() const
+{
+	return m_state->resyncRelatchWanted.load(std::memory_order_acquire);
+}
+
 void VpvDvTunnelSession::Reset(std::mutex& formatterMutex)
 {
 	std::lock_guard<std::mutex> guard(formatterMutex);
 	m_state->formatter.reset();
 	m_state->videoState = nullptr;
+	m_state->lastQueueGeneration = 0;
 }
 
 DvFidelity::FrameExtension VpvDolbyVisionTunnelFormatter::GetDolbyVisionFidelityMetadata() const
@@ -1850,11 +1921,11 @@ DvFidelity::FrameExtension VpvDolbyVisionTunnelFormatter::GetDolbyVisionFidelity
 
 VpvDvTunnelSession::AnalyzeOutcome VpvDvTunnelSession::AnalyzeFrame(
 	std::mutex& formatterMutex, VideoStateComPtr& state, const VideoFrame& frame,
-	bool* outHasFidelity)
+	bool* outHasFidelity, uint64_t queueGeneration)
 {
 	AnalyzeOutcome out;
 	std::lock_guard<std::mutex> guard(formatterMutex);
-	VpvDolbyVisionTunnelFormatter& dv = m_state->EnsureFormatterLocked(state);
+	VpvDolbyVisionTunnelFormatter& dv = m_state->EnsureFormatterLocked(state, queueGeneration);
 	out.byteCount = dv.GetOutFrameSize();
 	if (out.byteCount <= 0)
 		throw std::runtime_error("formatter returned an empty frame size");
@@ -1874,11 +1945,11 @@ VpvDvTunnelSession::AnalyzeOutcome VpvDvTunnelSession::AnalyzeFrame(
 
 VpvDvTunnelSession::FormatOutcome VpvDvTunnelSession::FormatFrame(
 	std::mutex& formatterMutex, VideoStateComPtr& state, const VideoFrame& frame,
-	std::vector<BYTE>& pixels, bool* outHasFidelity)
+	std::vector<BYTE>& pixels, bool* outHasFidelity, uint64_t queueGeneration)
 {
 	FormatOutcome out;
 	std::lock_guard<std::mutex> guard(formatterMutex);
-	VpvDolbyVisionTunnelFormatter& dv = m_state->EnsureFormatterLocked(state);
+	VpvDolbyVisionTunnelFormatter& dv = m_state->EnsureFormatterLocked(state, queueGeneration);
 	const LONG byteCount = dv.GetOutFrameSize();
 	if (byteCount <= 0)
 		throw std::runtime_error("formatter returned an empty frame size");
@@ -1899,15 +1970,23 @@ bool VpvDvTunnelSession::UnpackPicture(
 	std::mutex& formatterMutex, const void* rawData, VideoFrameEncoding rawEncoding,
 	size_t rawRowBytes, int width, int height, bool highAligned, std::vector<BYTE>& pixels)
 {
-	if (!rawData || width <= 0 || height <= 0)
+	if (!rawData || width <= 0 || height <= 0 || (width & 1) != 0)
+		return false;
+	const uint32_t w = static_cast<uint32_t>(width);
+	const uint32_t h = static_cast<uint32_t>(height);
+	if (rawRowBytes < static_cast<size_t>(w) * 4U ||
+		rawRowBytes > static_cast<size_t>((std::numeric_limits<uint32_t>::max)()))
+		return false;
+	const uint64_t bytes64 = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ULL;
+	if (bytes64 > static_cast<uint64_t>((std::numeric_limits<LONG>::max)()))
 		return false;
 	std::lock_guard<std::mutex> guard(formatterMutex);
-	const size_t bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
-	if (!m_state->formatter || !m_state->videoState || !m_state->videoState->displayMode ||
-		m_state->videoState->videoFrameEncoding != rawEncoding ||
-		static_cast<size_t>(m_state->formatter->GetOutFrameSize()) != bytes ||
-		static_cast<size_t>(m_state->videoState->BytesPerRow()) != rawRowBytes)
+	if (!m_state->formatter)
 		return false;
-	pixels.resize(bytes);
-	return m_state->formatter->UnpackPicture(rawData, pixels.data(), highAligned);
+	const bool r10Container = m_state->formatter->AcceptR10Containers() &&
+		(rawEncoding == VideoFrameEncoding::R10b || rawEncoding == VideoFrameEncoding::R10l);
+	if (!(DolbyVisionTunnelEncodingSupported(rawEncoding) || r10Container))
+		return false;
+	pixels.resize(static_cast<size_t>(bytes64));
+	return m_state->formatter->UnpackPicture(rawData, pixels.data(), rawEncoding, rawRowBytes, w, h, highAligned);
 }

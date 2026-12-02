@@ -150,38 +150,40 @@ namespace
 }
 
 void VpvDolbyVisionTunnelFormatter::ConvertRowsAVX2(
-	const uint8_t* source, uint16_t* output, uint32_t firstRow,
-	uint32_t rowCount, bool leftAligned) const
+	const uint8_t* source, uint16_t* output,
+	uint32_t width, uint32_t height, uint32_t stride,
+	VideoFrameEncoding encoding, WordLayout wordLayout,
+	uint32_t firstRow, uint32_t rowCount, bool leftAligned) const
 {
 	// audit 2026-10-16: R10b/R10l dispatch; the r210 branch is unchanged.
-	if (m_wordLayout == WordLayout::R10_BIG_ENDIAN)
+	if (wordLayout == WordLayout::R10_BIG_ENDIAN)
 	{
 		if (leftAligned)
-			ConvertRowsImpl<4>(source, output, m_width, m_height, m_stride,
+			ConvertRowsImpl<4>(source, output, width, height, stride,
 				firstRow, rowCount);
 		else
-			ConvertRowsImpl<2>(source, output, m_width, m_height, m_stride,
+			ConvertRowsImpl<2>(source, output, width, height, stride,
 				firstRow, rowCount);
 		return;
 	}
-	if (m_wordLayout == WordLayout::R10_LITTLE_ENDIAN)
+	if (wordLayout == WordLayout::R10_LITTLE_ENDIAN)
 	{
 		if (leftAligned)
-			ConvertRowsImpl<4, false>(source, output, m_width, m_height, m_stride,
+			ConvertRowsImpl<4, false>(source, output, width, height, stride,
 				firstRow, rowCount);
 		else
-			ConvertRowsImpl<2, false>(source, output, m_width, m_height, m_stride,
+			ConvertRowsImpl<2, false>(source, output, width, height, stride,
 				firstRow, rowCount);
 		return;
 	}
-	if (m_encoding == VideoFrameEncoding::ARGB_8BIT)
-		ConvertRgb8Rows<false>(source, output, m_width, m_height, m_stride, firstRow, rowCount);
-	else if (m_encoding == VideoFrameEncoding::BGRA_8BIT)
-		ConvertRgb8Rows<true>(source, output, m_width, m_height, m_stride, firstRow, rowCount);
+	if (encoding == VideoFrameEncoding::ARGB_8BIT)
+		ConvertRgb8Rows<false>(source, output, width, height, stride, firstRow, rowCount);
+	else if (encoding == VideoFrameEncoding::BGRA_8BIT)
+		ConvertRgb8Rows<true>(source, output, width, height, stride, firstRow, rowCount);
 	else if (leftAligned)
-		ConvertRowsImpl<2>(source, output, m_width, m_height, m_stride,
+		ConvertRowsImpl<2>(source, output, width, height, stride,
 			firstRow, rowCount);
 	else
-		ConvertRowsImpl<0>(source, output, m_width, m_height, m_stride,
+		ConvertRowsImpl<0>(source, output, width, height, stride,
 			firstRow, rowCount);
 }

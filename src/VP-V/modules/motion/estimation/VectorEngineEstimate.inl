@@ -309,10 +309,10 @@ bool LibplaceboVideoRenderer::Impl::RunDejudderEstimate(const Dejudder::Planes& 
 		// MotionValidity step 1 D: a stored pair only for adjacent frames of the current
 		// epoch (otherwise the matcher runs).
 		// GF-P4 MUST-11: asked ONCE per estimate (PairValidAt counts confirmed-cut refusals and ConfirmedCutAt unjudged pairs),
-		// and the on-demand gate below reuses the answer (the same expression, so one consistent verdict per pair).
-		const bool pairServes = motionValidity.PairServes(aSequence, bSequence, motionValidity.EpochOfLastKept(),
-			motionValidity.Epoch());   // W1-C2a A1 / S2
-		MotionAhead::FlowPtr flow = pairServes
+		// and the on-demand gate below reuses the answer (via EvaluateEstimatePairGate, one consistent verdict per pair).
+		const MotionValidity::EstimatePairGate pairGate = MotionValidity::EvaluateEstimatePairGate(
+			motionValidity, aSequence, bSequence, motionValidity.EpochOfLastKept(), motionValidity.Epoch());   // W1-C2a A1 / S2
+		MotionAhead::FlowPtr flow = pairGate.pairServes
 			? vectorEngine.FindCurrent(aSequence, bSequence) : nullptr;   // SK-MV: P2 read through the view; C2a-F 2: current stream generation only
 		if (flow) ++vectorEngine.motionAheadHits; else ++vectorEngine.motionAheadMisses;
 		// Latch review 2026-10-17: the engine's whole-frame motion (z < 0.9 usable) for
@@ -323,10 +323,8 @@ bool LibplaceboVideoRenderer::Impl::RunDejudderEstimate(const Dejudder::Planes& 
 		// budget; adjacent pairs only where the vectors-valid state accepts them, gap pairs only across a plain gap.
 		// GEM VE-GLOBAL (MUST-4): BEFORE the global and the record sample below, so a pair filled on demand feeds them too (one sample per pair).
 		{
-			const bool onDemandAllowed = bSequence > aSequence + 1 ? motionValidity.LastCause() == MotionValidity::Cause::Gap :
-				pairServes;
 			FallbackCatalog::NoPairCause onDemandCause = FallbackCatalog::NoPairCause::None;
-			flow = vectorEngine.OnDemandFill(std::move(flow), aSequence, bSequence, onDemandAllowed, onDemandCause);
+			flow = vectorEngine.OnDemandFill(std::move(flow), aSequence, bSequence, pairGate.onDemandAllowed, onDemandCause);
 		}
 		vectorEngine.NoteGlobalPair(flow != nullptr && bSequence == aSequence + 1);   // VPV-HOOK; GEM-W1A S3: adjacent pairs only, as the sample below (a gap pair feeds no global)
 		// W1-C4: the pair's ONE sample (MotionRecord::EstimatePair, audit MUST 1) is read by the engine's CPU record (K4:

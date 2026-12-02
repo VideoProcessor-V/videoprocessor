@@ -991,8 +991,11 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 				const bool semiPlanarCbCr = (plane == 1 && inComps == 2 && ncomp == 2 && source.num_planes == 2);
 				std::string guardFbReason;
 
-				// 15b A3: acquire shared P10 (luma) / P10c (planar Cb/Cr or semi-planar P010/P210 CbCr) grain split and P11 contour tensor (re_s1).
-				if (params.memo != nullptr && params.sequence != 0u && ycbcr)
+				// 15b A3 + HIGH-NEW-02: acquire shared P10 (luma) / P10c (planar Cb/Cr or semi-planar P010/P210 CbCr)
+				// grain split when uncropped. kP10GrainSplit / kP10cGrainSplitChroma have no crop axis and LaneSlot P10
+				// is always uncropped, so skip shared P10/P10c whenever hasActiveCrop excludes bars (matching P11/P12/kEdgeMap/kBandMemo)
+				// so crop-clamped SplitLowBand runs below without black-bar pull-down bleed.
+				if (!hasActiveCrop && params.memo != nullptr && params.sequence != 0u && ycbcr)
 				{
 					const double planeCu = VpvGpu::CodeUnit(in, source.repr.bits, safeDepth);
 					const int expectedB = GrainSplit::Gpu::BlockFor(splitScale);
@@ -1069,8 +1072,14 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 						guardFbReason = "RGB plane (P10/P10c/P11 serve YCbCr planes)";
 					else if (params.memo == nullptr)
 						guardFbReason = "no skeleton memo bound";
-					else
+					else if (params.sequence == 0u)
 						guardFbReason = "frame sequence 0 (unkeyed)";
+					else
+					{
+						guardFbReason = "active crop excludes bars (uncropped P10/P10c skipped to prevent bar bleed)";
+						if (!p11Why.empty())
+							guardFbReason += "; " + p11Why;
+					}
 				}
 
 				if (p10Frame != nullptr && p11TensorTex != nullptr)

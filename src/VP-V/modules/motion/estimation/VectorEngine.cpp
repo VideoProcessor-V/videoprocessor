@@ -290,6 +290,7 @@ namespace VpMotion
 				? (motionProducer->Error().empty() ? std::string("producer stopped before running") : motionProducer->Error())
 				: std::string();
 			motionEnginePairsBase += motionProducer->GetStats().pairs;   // W2-C1: Work().producerPairs keeps them
+			motionProducer->SetComputeStampSource(nullptr);   // B6 M-2: detach raw `this` before Stop / release
 			motionProducer->Stop();
 			PublishProducer(nullptr);   // hardening: a loop copy keeps the stopped producer alive until its use ends
 			NoteFlowSourceSize(0, 0, 0, 0);   // GEM-110 (VE-SCALE): never carry a stopped session's raster / target size into a new stream
@@ -1012,6 +1013,7 @@ namespace VpMotion
 			Vpv::FrameAnalysis::NoteP1CpuDemand(host, false);
 		if (!producer)
 			return false;
+		producer->SetComputeStampSource(nullptr);   // B6 M-2: barrier and detach raw `this` before Stop / external drop
 		producer->Stop();   // joins its worker; a render-loop copy still held only sees a stopped producer
 		return true;
 	}
@@ -1263,8 +1265,10 @@ namespace VpMotion
 	{
 		if (!matcher_ || seq == 0)
 			return false;
-		// Y1a / Y1b: scan all slots (0 = live, 1..D = snapshot/ahead) keyed by `to`, taking the first that is both
-		// epoch-current and matcher-backed (matching AheadFieldSeqs) so a stale live slot never shadows a valid snapshot/ahead slot.
+		// Y1a / Y1b: scan all slots (0 = live, 1..D = snapshot/ahead) keyed by `to`, taking the first that is
+		// epoch-current, adjacent, and matcher-backed (matching AheadFieldSeqs) so a stale live slot never shadows
+		// a valid snapshot/ahead slot, then evaluate PairServes ONCE on the matched candidate (GF-P4 MUST-11:
+		// never double-count ConfirmedCutRefusals across duplicate live/snapshot slots).
 		const FieldRecord* matched = nullptr;
 		pl_tex fwd = nullptr;
 		pl_tex trust = nullptr;
@@ -1272,7 +1276,9 @@ namespace VpMotion
 		for (size_t i = 0; i < kFieldSlots; ++i)
 		{
 			const FieldRecord& rec = fields_[i];
-			if (rec.from == 0 || rec.to != seq || !motionValidity.PairServes(rec.from, rec.to, rec.epoch, motionValidity.Epoch()))
+			if (rec.from == 0 || rec.to != seq ||
+				!MotionValidity::Adjacent(rec.from, rec.to) ||
+				!motionValidity.Current(rec.epoch))
 				continue;
 			pl_tex candidate = nullptr;
 			if (i == 0)
@@ -1307,7 +1313,7 @@ namespace VpMotion
 				break;
 			}
 		}
-		if (!matched || !fwd)
+		if (!matched || !fwd || !motionValidity.PairServes(matched->from, matched->to, matched->epoch, motionValidity.Epoch()))
 			return false;
 		out = VerifiedField();
 		out.seq = matched->to;
@@ -1334,7 +1340,9 @@ namespace VpMotion
 		for (size_t i = 0; i < kFieldSlots; ++i)
 		{
 			const FieldRecord& rec = fields_[i];
-			if (rec.from == 0 || rec.to == 0 || !motionValidity.Current(rec.epoch))
+			if (rec.from == 0 || rec.to == 0 ||
+				!MotionValidity::Adjacent(rec.from, rec.to) ||
+				!motionValidity.Current(rec.epoch))
 				continue;
 			if (i == 0)
 			{
@@ -1343,10 +1351,18 @@ namespace VpMotion
 			}
 			else
 			{
-				if (rec.matcherSlot < 0 || matcher_->SnapFieldFromAt(rec.matcherSlot) != rec.from ||
-					matcher_->SnapFieldAt(rec.matcherSlot) == nullptr)
+				if (rec.matcherSlot < 0 || matcher_->SnapFieldFromAt(rec.matcherSlot) != rec.from)
+					continue;
+				const uint64_t snapTo = matcher_->SnapFieldToAt(rec.matcherSlot);
+				if (snapTo != 0 && snapTo != rec.to)
+					continue;
+				if (matcher_->SnapFieldAt(rec.matcherSlot) == nullptr)
 					continue;
 			}
+			// B4 + Z3 parity with FieldOf: non-counting validity filter (never advertises a pair FieldOf will refuse).
+			if (motionValidity.SpanStatus(rec.from, rec.to) == MotionValidity::State::SpanState::Invalid ||
+				motionValidity.IsConfirmedCut(rec.to))
+				continue;
 			bool dup = false;
 			for (size_t j = 0; j < count; ++j)
 				if (seqs[j] == rec.to) { dup = true; break; }
@@ -2341,10 +2357,13 @@ namespace MotionAhead
 	}
 
 	P1GateAction EvaluateP1Gate(const void* host, uint64_t seq, bool engineViewDiffers, size_t maxPasses,
-		uint64_t* waitSeq, unsigned long long* waitPasses, unsigned long long* outWaitedPasses)
+		uint64_t* waitSeq, unsigned long long* waitPasses, unsigned long long* outWaitedPasses,
+		bool* outInPlaceAttempted)
 	{
 		if (outWaitedPasses)
 			*outWaitedPasses = 0;
+		if (outInPlaceAttempted)
+			*outInPlaceAttempted = false;
 		if (engineViewDiffers)
 			return P1GateAction::SubmitClean;
 		Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand();
@@ -2369,8 +2388,11 @@ namespace MotionAhead
 				// Bug 4A: when lane-bound with !LaneGranted(), decode P1 through the shared U3 owner fill on the render
 				// thread before submitting so the worker hits the memo instead of falling back to private U3.
 				// Return SubmitDecodedInPlace when the render-thread owner fill succeeds so the walk visibly records the
-				// in-place decode fallback; if a real SkeletonMemo is wired and the owner fill fails, fail closed (SkipBypass).
+				// in-place decode fallback; if a real SkeletonMemo is wired and the owner fill fails, fail closed (SkipBypass)
+				// and flag *outInPlaceAttempted so RunQueueWalk does not invoke DecodeP1InPlace a second time on the same frame.
 				const InPlaceP1Result res = DecodeP1InPlaceStatus(host, seq);
+				if (outInPlaceAttempted)
+					*outInPlaceAttempted = true;
 				if (res == InPlaceP1Result::Failed)
 					return P1GateAction::SkipBypass;
 				if (res == InPlaceP1Result::Decoded)

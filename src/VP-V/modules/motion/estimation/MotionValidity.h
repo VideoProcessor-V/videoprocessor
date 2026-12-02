@@ -742,4 +742,23 @@ namespace MotionValidity
 		uint64_t boundFrom = 0, boundTo = 0, boundEpoch = 0;
 		uint64_t uses = 0, fallbacks = 0;
 	};
+
+	// GF-P4 MUST-11: single-ask pair-validity + on-demand gate used by RunDejudderEstimate so PairServes
+	// is evaluated ONCE per estimate (counting confirmed-cut refusals once) and reused by onDemandAllowed.
+	struct EstimatePairGate
+	{
+		bool pairServes = false;
+		bool onDemandAllowed = false;
+	};
+
+	inline EstimatePairGate EvaluateEstimatePairGate(const State& validity,
+		uint64_t from, uint64_t to, uint64_t epochAtFrom, uint64_t epochAtTo)
+	{
+		EstimatePairGate gate;
+		gate.pairServes = validity.PairServes(from, to, epochAtFrom, epochAtTo);
+		gate.onDemandAllowed = to > from + 1
+			? validity.LastCause() == Cause::Gap
+			: gate.pairServes;
+		return gate;
+	}
 }

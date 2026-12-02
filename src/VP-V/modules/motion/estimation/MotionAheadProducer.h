@@ -496,8 +496,9 @@ namespace MotionAhead
 		std::atomic<bool> r6WorkerStarted{ false };  // fast atomic gate: avoids locking r6ExtrasWorker when default OFF
 		std::atomic<uint64_t> r6AsyncPublished{ 0 }; // monotonic count incremented on async worker thread before P2 publish
 		std::atomic<int> targetW{ 0 }, targetH{ 0 };
-		std::mutex p1Mutex;                                 // guards p1Source and computeStampFn (set from the render thread, read by the worker)
+		std::mutex p1Mutex;                                 // guards p1Source (set from the render thread, read by the worker)
 		std::shared_ptr<VpSkeleton::IP1Source> p1Source;
+		mutable std::mutex computeStampMutex;               // B6 M-2: held across computeStampFn call so SetComputeStampSource(nullptr) barriers in-flight worker calls on teardown
 		ComputeStampFn computeStampFn;
 		bool CaptureComputeStamp(uint64_t toSeq, VpIndicator::Stamp& out) const;
 		std::vector<uint8_t> quarterBuffer;

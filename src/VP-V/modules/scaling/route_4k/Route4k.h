@@ -96,6 +96,14 @@ namespace Route4k
 		int fieldBlockPx = 16;
 		int refinedBlockPx = 8;
 		float fieldScaleToSourcePx = 1.0f;
+		// NEW-02: true when the caller is driving live per-frame maps (e.g. EntranceSegment::Route4k).
+		// Missing live P10g resolves conservatively to grainFloor, missing/gated motion (!oneAxis && motionStrength > 0)
+		// resolves conservatively to HybridBlend::MotionTerm(false, 1, motionFloor, motionStrength), and any
+		// unavailable live map is surfaced visibly in Fallback() and Status().
+		bool liveTermsRequested = false;
+		std::string edgeMissingWhy;
+		std::string p10gMissingWhy;
+		std::string motionMissingWhy;
 	};
 
 	struct Config
@@ -215,6 +223,7 @@ namespace Route4k
 		std::string error;
 		std::string formatNote;
 		std::string status;
+		std::string liveMapDegradedReason;
 		bool staticWeightsActive = false;
 		unsigned long long failures = 0;
 	};

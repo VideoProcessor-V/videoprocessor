@@ -248,7 +248,8 @@ namespace EntranceSegment
 		void PlanRoute4k(const std::string& mode, const std::string& sharp, const std::string& safe,
 			double sharpAntiring, int fboFloat32, int deliveredW, int deliveredH, const pl_rect2df& targetCrop,
 			int targetTexW, int targetTexH, bool temporal, const pl_rect2df& sourceCrop = {},
-			const AdaptiveDownscale::Settings* adaptive = nullptr, float frameSeconds = 0.0f);
+			const AdaptiveDownscale::Settings* adaptive = nullptr, float frameSeconds = 0.0f,
+			double wBase = 1.0);
 		void ResetRoute4k();
 		double PostScalingFactorX() const;
 		double PostScalingFactorY() const;

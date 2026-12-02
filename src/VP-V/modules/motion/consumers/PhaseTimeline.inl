@@ -10,6 +10,7 @@
 // Render thread (RenderLocked, renderMutex held); ReleaseDejudder also from RetireOutput (stop path, renderMutex).
 #pragma once
 
+#include <VP-V/modules/motion/consumers/DejudderPolicyRunner.h>
 #include <VP-V/modules/motion/consumers/MotionHostHelpers.h>
 #include <VP-V/modules/motion/consumers/TimelinePlanner.h>
 #include <VP-V/modules/motion/estimation/DitherVectorSource.h>
@@ -187,7 +188,8 @@ void LibplaceboVideoRenderer::Impl::ReleaseDejudder()
 	dejudder.reset();
 	VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserMotionMatcher);   // W2-C1 C1-3: the matcher's memory is freed
 	VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserInterpolator);    // W23-IR-H5
-	SyncFallback(FallbackCatalog::Released("product.motion_warp")); SyncFallback(FallbackCatalog::Released("motion.u7_scene")); SyncFallback(FallbackCatalog::Released("motion.pair_global_unavailable"));
+	VpMotion::SyncPolicyMotionWarpRelease(VpMotion::DecisionOutcome::ReleaseBranch,
+		[this](const FallbackCatalog::Decision& d) { SyncFallback(d); });
 	SyncFallback(FallbackCatalog::Released("product.interpolator")); Vpv::MotionHost::SyncDejudderCameraSettings(dejudderPolicy.cameraBindings, this, true);
 	dejudderLiveFieldFrom = 0;
 	motionSegment.Retract(VpMotion::Direction::Forward);

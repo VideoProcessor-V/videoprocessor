@@ -11,6 +11,7 @@
 #include <VP-V/modules/input/capture/CapturePayload.h>
 #include <VP-V/modules/input/capture/CaptureRouteFacts.h>
 #include <VP-V/modules/input/capture/CaptureRoutes.h>
+#include <VP-V/modules/input/signal/ResyncCallSites.h>
 
 // Item f (P10-2): the live capture switches, from the applied settings. Was two copies of these stores in the
 // renderer (Initialize after UpdatePipelineSlots, and the live apply after it); now raised by UpdatePipelineSlots'
@@ -31,7 +32,10 @@ void LibplaceboVideoRenderer::Impl::CaptureApplySettings()
 	if (!activeSettings.nativeRgbIngest) { rgbGpuFailed.store(false, std::memory_order_release); rgbGpuLogged = false; ReleaseFallback("native RGB GPU unpack"); }
 	if (!activeSettings.dvTunnelGpuUnpack) { dvGpuFailed.store(false, std::memory_order_release); ReleaseFallback("Dolby Vision GPU unpack"); }
 	dvUnpack.Tunnel().ApplySettings(activeSettings.dvTunnelFixes, formatterMutex);   // OQ1(a): VP-V DV reader fixes switch
-	dvUnpack.Tunnel().ApplyFidelity(!activeSettings.pipelineOriginalPathway && activeSettings.dvDisplayMapping != "original" && activeSettings.dvFidelity.Any());   // R2-FIX-DVFID L2 / review L-1
+	const bool dvFidelityScope = !activeSettings.pipelineOriginalPathway && activeSettings.dvDisplayMapping != "original";
+	dvUnpack.Tunnel().ApplyFidelity(dvFidelityScope && activeSettings.dvFidelity.Any());   // R2-FIX-DVFID L2 / review L-1
+	dvUnpack.Tunnel().ApplyResyncRelatch(dvFidelityScope && activeSettings.dvFidelity.resyncRelatch &&
+		VpResync::ModeFromSetting(activeSettings.resyncEvent, activeSettings.pipelineOriginalPathway) == VpResync::Shadow::Mode::On);
 }
 
 // Item d (P10-2): the capture unpackers, the RGB luma and the early-upload pool at the renderer's GPU release.
@@ -203,10 +207,22 @@ bool LibplaceboVideoRenderer::Impl::CaptureConvert(RendererExtension::ConvertCon
 			}
 			else if (vpDvCpu)   // OQ1(a): VP-V DV reader CPU unpack (Original took Bill's formatter above)
 			{
+				uint64_t frameGeneration = 0;
+				{
+					std::lock_guard<std::mutex> queueGuard(host->m_queueMutex);
+					for (const QueuedFrame& item : host->m_frameQueue)
+					{
+						if (item.conversionInProgress)
+						{
+							frameGeneration = item.generation;
+							break;
+						}
+					}
+				}
 				converted = host->AcquireConversionPayload();
 				bool hasFidelity = false;
 				const VpvDvTunnelSession::FormatOutcome out =
-					dvUnpack.Tunnel().FormatFrame(formatterMutex, state, frame, converted->pixels, &hasFidelity);
+					dvUnpack.Tunnel().FormatFrame(formatterMutex, state, frame, converted->pixels, &hasFidelity, frameGeneration);
 				converted->contract = out.contract;
 				converted->dolby = out.dolby;   // R2-FIX-DVFID L2: the DV-FID sidecar only while a switch is on (default: the base's slot)
 				if (hasFidelity)
@@ -219,9 +235,21 @@ bool LibplaceboVideoRenderer::Impl::CaptureConvert(RendererExtension::ConvertCon
 			}
 			else   // ConvertRoute::DvAnalyse
 			{
+				uint64_t frameGeneration = 0;
+				{
+					std::lock_guard<std::mutex> queueGuard(host->m_queueMutex);
+					for (const QueuedFrame& item : host->m_frameQueue)
+					{
+						if (item.conversionInProgress)
+						{
+							frameGeneration = item.generation;
+							break;
+						}
+					}
+				}
 				bool hasFidelity = false;
 				const VpvDvTunnelSession::AnalyzeOutcome out =
-					dvUnpack.Tunnel().AnalyzeFrame(formatterMutex, state, frame, &hasFidelity);
+					dvUnpack.Tunnel().AnalyzeFrame(formatterMutex, state, frame, &hasFidelity, frameGeneration);
 				if (out.result == VpvDolbyVisionTunnelFormatter::FrameResult::PICTURE)
 				{
 					std::shared_ptr<Vpv::Capture::PayloadExtension> capture;

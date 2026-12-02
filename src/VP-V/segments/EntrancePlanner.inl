@@ -412,14 +412,26 @@ void LibplaceboVideoRenderer::Impl::PlanEntrance(pl_frame& renderImage, pl_frame
 			DebugLog::Log("%s", restoreState.c_str());
 		}
 	}
-	// S3-B2: plan scaling.route_4k (pre-render 4K route) so CoreSegments sees effective post-entrance scaling factors.
+	// S3-B2 / NEW-03: plan scaling.route_4k (pre-render 4K route) so CoreSegments sees effective post-entrance scaling factors.
+	// Thread activeSettings.adaptiveUpscaleWBase * AdaptiveDownscale::BitrateScale (B1/B2 HybridBlend.h:14 parity).
 	const pl_tex targetLuma = (target.num_planes > 0) ? target.planes[0].texture : nullptr;
 	const float route4kFrameSeconds = nominalSourceRateHz > 0.0
 		? static_cast<float>(1.0 / nominalSourceRateHz) : AdaptiveFallbackFramePeriod();
+	double route4kBitrateScale = 1.0;
+	if (pipelineSlots.Runs(PipelineSlots::Id::ScalingRoute4k) && activeSettings.lowBitrateHandling != "off")
+	{
+		const SourceResolutionMonitor::Snapshot snap = vpv.sourceAnalysis.sourceMonitor.Read();
+		double quality = snap.reading
+			? vpv.sourceAnalysis.sourceMonitor.SharedQuality(snap, SourceIdentity::QualityConsumer::AdaptiveScaling)
+			: 1.0;
+		if (activeSettings.lowBitrateHandling == "on") quality = (std::min)(quality, 0.4);
+		route4kBitrateScale = AdaptiveDownscale::BitrateScale(quality, activeSettings.ssimBitrateFloor);
+	}
+	const double route4kWBase = activeSettings.adaptiveUpscaleWBase * route4kBitrateScale;
 	entrance.PlanRoute4k(activeSettings.upscaleRoute, activeSettings.upscaleSharp, activeSettings.upscaleSafe,
 		activeSettings.upscaleSharpAntiring, activeSettings.fboFloat32, luma ? luma->params.w : 0, nativeHeight,
 		target.crop, targetLuma ? targetLuma->params.w : 0, targetLuma ? targetLuma->params.h : 0,
-		temporal, renderImage.crop, &activeSettings.adaptive, route4kFrameSeconds);
+		temporal, renderImage.crop, &activeSettings.adaptive, route4kFrameSeconds, route4kWBase);
 }
 }
 

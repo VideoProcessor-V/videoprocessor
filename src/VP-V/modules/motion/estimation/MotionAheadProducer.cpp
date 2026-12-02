@@ -486,18 +486,16 @@ namespace MotionAhead
 
 	void Producer::SetComputeStampSource(ComputeStampFn fn)
 	{
-		std::lock_guard<std::mutex> lock(p1Mutex);
+		std::lock_guard<std::mutex> lock(computeStampMutex);
 		computeStampFn = std::move(fn);
 	}
 
 	bool Producer::CaptureComputeStamp(uint64_t toSeq, VpIndicator::Stamp& out) const
 	{
-		ComputeStampFn fn;
-		{
-			std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(p1Mutex));
-			fn = computeStampFn;
-		}
-		return fn ? fn(toSeq, out) : false;
+		// B6 M-2: hold computeStampMutex across the lock-free callback (mirroring P2Slot::observerMutex_)
+		// so SetComputeStampSource(nullptr) during VectorEngine teardown blocks until any in-flight call returns.
+		std::lock_guard<std::mutex> lock(computeStampMutex);
+		return computeStampFn ? computeStampFn(toSeq, out) : false;
 	}
 
 	void Producer::EnsureR6ExtrasWorkerStarted()

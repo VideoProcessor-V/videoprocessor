@@ -4,6 +4,7 @@
 
 #include <VP-V/core/FallbackCatalog.h>
 
+#include <algorithm>
 #include <string>
 
 // One plain sentence per FallbackCatalog id, for the one-time on-screen notice (ADR-0001: no
@@ -123,6 +124,51 @@ namespace FallbackPlainText
 			{ "skeleton_vram_users", "Shared graphics memory accounting fell back to per-step limits" },
 			{ "motion.pair_global_unavailable", "Whole-frame motion could not be measured for this frame, so motion estimation was skipped" },
 			{ "motion.u7_scene", "Scene-change guidance is temporarily unavailable, so motion estimation uses its own continuity checks" },
+			// Host, module, and segment runtime fallback IDs engaged directly outside FallbackCatalog::AllIds().
+			{ "global shortcuts", "Global keyboard shortcuts could not be registered" },
+			{ "frame analysis", "Background frame analysis fell behind and skipped work" },
+			{ "entrance segment S1", "Merged entrance processing fell back to separate shader steps" },
+			{ "output segment S2", "Merged output processing fell back to separate shader steps" },
+			{ "output segment S3", "Merged final output processing fell back to separate shader steps" },
+			{ "entrance once", "Per-source entrance processing fell back to per-picture steps" },
+			{ "entrance once fill", "Source-warp occlusion fill is off on pre-processed frames" },
+			{ "re-base precision", "Resolution re-basing is running at lower intermediate precision" },
+			{ "ingress switches", "Capture-thread settings switches could not be updated; keeping built-in defaults" },
+			{ "extended range one-pass carry", "Extended-range highlight and shadow protection is running in multi-pass fallback" },
+			{ "temporal entrance", "Temporal entrance history was paused for this frame" },
+			{ "presentation owner", "Every-refresh presentation was withheld for this frame" },
+			{ "repeat reuse", "Repeated-frame reuse fell back to full rendering" },
+			{ "LED measurement", "Dynamic drive light measurement fell back to a simpler readback" },
+			{ "gamma boost", "Dynamic drive gamma boost was not applied; using plain output gamma" },
+			{ "Dynamic Drive", "Dynamic drive settings fell back to safe defaults" },
+			{ "LED drive", "Dynamic LED drive is held at full brightness" },
+			{ "projector", "Projector connection is unavailable; LED drive is running in dry-run mode" },
+			{ "LED cut" " judge", "Scene-change detection for dynamic LED drive is unavailable on this frame" },
+			{ "LED look-ahead cut" " judge", "Look-ahead scene-change prediction for dynamic LED drive is unavailable" },
+			{ "projector framing", "Projector command framing fell back to script mode after no response" },
+			{ "nets: bypassed", "One or more neural-network passes were bypassed" },
+			{ "nets: degraded", "One or more neural-network passes are running in a degraded mode" },
+			{ "capture GPU unpack", "Capture-card frames are being unpacked on the processor instead of the graphics card" },
+			{ "native RGB GPU unpack", "Native RGB capture frames are being converted on the processor instead of the graphics card" },
+			{ "delay budget", "Playback queue timing was adjusted to stay within the delay budget" },
+			{ "look-ahead", "Playback look-ahead is holding fewer frames than the full design depth" },
+			{ "queue analysis floor", "The playback queue floor was raised to give frame analysis enough headroom" },
+			{ "render-ahead", "Render-ahead was switched off because it did not fit the delay budget" },
+			{ "calibration LUT BTB/WTW", "The calibration table could not preserve blacker-than-black and whiter-than-white detail" },
+			{ "calibration LUT stage", "VP's calibration table stage was disabled" },
+			{ "calibration LUT slope", "Calibration table edge-slope extension was unavailable" },
+			{ "vector_engine_refined_field", "Refined optical-flow vectors were unavailable for this frame" },
+			{ "vector_engine_long_pair", "Long-range optical-flow vectors were unavailable for this frame" },
+			{ "grain_" "level_temporal", "Temporal film-grain tracking fell back to single-frame measurement" },
+			{ "Dolby Vision metadata", "Dolby Vision metadata was missing or invalid; presenting safely until it recovers" },
+			{ "Dolby Vision source range", "Dolby Vision source range metadata was invalid; using the static range" },
+			{ "Dolby Vision scene metadata", "Per-scene Dolby Vision light metadata was absent; using static tone mapping" },
+			{ "Dolby Vision GPU unpack", "Dolby Vision tunnel unpacking fell back from the graphics card to the processor" },
+			{ "Dolby Vision trims", "Dolby Vision trims shader could not be applied" },
+			{ "DV tone mapping", "Dolby Vision tone mapping fell back to the standard path" },
+			{ "VP deband", "VP's debander failed, so the picture is rendered without it" },
+			{ "4K route", "4K upscaling route fell back to the safe default scaler" },
+			{ "display repeat", "Fixed every-refresh presentation was paused while the motion timeline schedules refreshes" },
 		};
 		for (const Entry& e : table)
 			if (id == e.id)
@@ -139,6 +185,80 @@ namespace FallbackPlainText
 		if (sentence.empty())
 			return "A processing step was switched off: " + id;
 		return reason.empty() ? sentence : sentence + " (" + reason + ")";
+	}
+
+	// Extracts the top-level parenthesised reason for `id` from a FallbackStatus::Format() heading
+	// ("Fallbacks engaged: id1 (reason1); id2 (reason2)"), respecting nested parentheses and "; " inside reasons.
+	inline std::string ExtractReasonFromHeading(const std::string& id, const std::string& heading)
+	{
+		if (id.empty() || heading.empty())
+			return std::string();
+		const std::string prefix = FallbackStatus::kHeading;
+		std::string body = heading.compare(0, prefix.size(), prefix) == 0 ? heading.substr(prefix.size()) : heading;
+		if (body.empty() || body == FallbackStatus::kNone)
+			return std::string();
+		auto trim = [](const std::string& s) -> std::string {
+			const size_t start = s.find_first_not_of(' ');
+			if (start == std::string::npos)
+				return std::string();
+			const size_t end = s.find_last_not_of(' ');
+			return s.substr(start, end - start + 1);
+		};
+		int depth = 0;
+		bool inReason = false;
+		std::string curId;
+		std::string curReason;
+		for (size_t i = 0; i <= body.size(); ++i)
+		{
+			const bool atEnd = (i == body.size());
+			const bool atSep = (!atEnd && depth == 0 && body[i] == ';' && i + 1 < body.size() && body[i + 1] == ' ');
+			if (atEnd || atSep)
+			{
+				if (trim(curId) == id)
+					return trim(curReason);
+				curId.clear();
+				curReason.clear();
+				inReason = false;
+				if (atSep)
+					++i;
+				continue;
+			}
+			const char c = body[i];
+			if (c == '(')
+			{
+				if (depth++ == 0 && !inReason)
+				{
+					inReason = true;
+					continue;
+				}
+				if (inReason)
+					curReason += c;
+				continue;
+			}
+			if (c == ')')
+			{
+				if (depth > 0)
+				{
+					--depth;
+					if (depth == 0)
+						continue;
+				}
+				if (inReason)
+					curReason += c;
+				continue;
+			}
+			if (depth == 0 && !inReason)
+				curId += c;
+			else if (depth > 0 && inReason)
+				curReason += c;
+		}
+		return std::string();
+	}
+
+	// Formats a user-facing plain-English notice for `id` using its matching reason from `heading` (if any).
+	inline std::string FormatHeadingNotice(const std::string& id, const std::string& heading)
+	{
+		return FallbackNoticeText(id, ExtractReasonFromHeading(id, heading));
 	}
 }
 

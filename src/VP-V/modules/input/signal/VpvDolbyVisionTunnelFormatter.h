@@ -63,6 +63,10 @@ public:
 	// unpack's fallback for a frame already handed on raw), with the same row
 	// workers. Not concurrent with FormatVideoFrame (callers hold one lock).
 	bool UnpackPicture(const void* source, BYTE* output, bool highAligned);
+	// Explicit-geometry unpack for already-queued dvTunnelRaw payloads so conversion-thread
+	// DM resets or format transitions never break CPU fallback unpack on in-flight frames.
+	bool UnpackPicture(const void* source, BYTE* output, VideoFrameEncoding rawEncoding,
+		size_t rawRowBytes, uint32_t width, uint32_t height, bool highAligned);
 
 	// DV input fixes 2026-10-18: the formatter's own rules on a raw raster,
 	// without formatter state (the GUI's tunnel hand-off probe runs them on
@@ -125,10 +129,18 @@ private:
 	void BeginTitle();
 	void LogTitleLevels(const char* reason);
 	// Every row, split over the row workers at 1080p and above.
+	static WordLayout WordLayoutForEncoding(VideoFrameEncoding encoding);
 	void ConvertPicture(const uint8_t* source, uint16_t* output, bool leftAligned);
+	void ConvertPicture(const uint8_t* source, uint16_t* output,
+		uint32_t width, uint32_t height, uint32_t stride,
+		VideoFrameEncoding encoding, WordLayout wordLayout, bool leftAligned);
 	void ConvertRows(const uint8_t* source, uint16_t* output,
+		uint32_t width, uint32_t height, uint32_t stride,
+		VideoFrameEncoding encoding, WordLayout wordLayout,
 		uint32_t firstRow, uint32_t rowCount, bool leftAligned) const;
 	void ConvertRowsAVX2(const uint8_t* source, uint16_t* output,
+		uint32_t width, uint32_t height, uint32_t stride,
+		VideoFrameEncoding encoding, WordLayout wordLayout,
 		uint32_t firstRow, uint32_t rowCount, bool leftAligned) const;
 	static void CALLBACK ConversionWorkCallback(
 		PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_WORK work);
@@ -204,6 +216,11 @@ private:
 	uint32_t m_workerCount = 0;
 	const uint8_t* m_workerSource = nullptr;
 	uint16_t* m_workerOutput = nullptr;
+	uint32_t m_workerWidth = 0;
+	uint32_t m_workerHeight = 0;
+	uint32_t m_workerStride = 0;
+	VideoFrameEncoding m_workerEncoding = VideoFrameEncoding::UNKNOWN;
+	WordLayout m_workerWordLayout = WordLayout::R210;
 	bool m_workerLeftAligned = false;
 	uint32_t m_workerFirstRow[MAX_WORKERS] = {};
 	uint32_t m_workerRowCount[MAX_WORKERS] = {};
@@ -242,11 +259,13 @@ public:
 	void ApplySettings(bool dvTunnelFixes, std::mutex& formatterMutex);
 	void ApplyFidelity(bool anySwitchOn);
 	bool FidelityWanted() const;   // R2-FIX-DVFID L2
+	void ApplyResyncRelatch(bool active);
+	bool ResyncRelatchWanted() const;
 	void Reset(std::mutex& formatterMutex);
 	AnalyzeOutcome AnalyzeFrame(std::mutex& formatterMutex, VideoStateComPtr& state, const VideoFrame& frame,
-		bool* outHasFidelity = nullptr);
+		bool* outHasFidelity = nullptr, uint64_t queueGeneration = 0);
 	FormatOutcome FormatFrame(std::mutex& formatterMutex, VideoStateComPtr& state, const VideoFrame& frame,
-		std::vector<BYTE>& pixels, bool* outHasFidelity = nullptr);
+		std::vector<BYTE>& pixels, bool* outHasFidelity = nullptr, uint64_t queueGeneration = 0);
 	bool UnpackPicture(std::mutex& formatterMutex, const void* rawData, VideoFrameEncoding rawEncoding,
 		size_t rawRowBytes, int width, int height, bool highAligned, std::vector<BYTE>& pixels);
 

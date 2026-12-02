@@ -693,13 +693,17 @@ if (p.x < sz.x && p.y < sz.y) {
 			return true;
 		}
 
-		// B7 M-2 / RP-04 (REPAIR #33): when P11 cannot serve a cropped or rebased plane, acquire post-rebase /
-		// active-picture P10 (kP10GrainSplit) whose blocks texture already carries (N, e3, e1, e2) with zero duplicate band pass.
-		// Refuses any upstreamProcessed (deband/pulse) plane and any non-rebased upstreamModified plane.
+		// B7 M-2 / RP-04 / HIGH-NEW-01 (REPAIR #33): when P11 cannot serve an uncropped rebased/non-P11 plane,
+		// acquire shared P10 (kP10GrainSplit) whose blocks texture carries (N, e3, e1, e2) with zero duplicate band pass.
+		// Refuses any cropped active-picture plane (kP10GrainSplit VariantKey has no crop axis and LaneSlot P10 is always
+		// uncropped, mirroring TemporalDetailGpu), any upstreamProcessed (deband/pulse) plane, and any non-rebased upstreamModified plane.
 		bool TryAcquireP10Blocks(const Params& params, int w, int h, double scale, double cu, bool upstreamModified, bool rescaled,
 			VpSkeleton::AcquireResult& pin, const GrainSplit::Gpu::Frame*& p10Out)
 		{
 			p10Out = nullptr;
+			int picBounds[4] = {};
+			if (PictureBounds(params.picture, w, h, picBounds))
+				return false;
 			if (params.upstreamProcessed || (upstreamModified && !rescaled) || params.memo == nullptr || params.sequence == 0u)
 				return false;
 			auto tryScale = [&](double candScale) -> bool {
@@ -837,7 +841,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		if (localSplitFallback)
 		{
 			const int gsB = GrainSplit::Gpu::BlockFor(Scale(planeH));
-			std::vector<VpSkeleton::ArenaRequest> gs = GrainSplit::Gpu::Splitter::ArenaRequests(gpu, planeW, planeH, gsB, GrainSplit::Storage::Full);
+			std::vector<VpSkeleton::ArenaRequest> gs = GrainSplit::Gpu::Splitter::ArenaRequests(gpu, planeW, planeH, gsB, GrainSplit::Storage::Compact);
 			for (VpSkeleton::ArenaRequest& q : gs)
 			{
 				q.tier = VpSkeleton::Tier::T1;
@@ -1083,29 +1087,42 @@ if (p.x < sz.x && p.y < sz.y) {
 		const GrainSplit::Gpu::Frame* p10Frame = nullptr;
 		int p11Block = 0;
 		std::string p11Why;
+		std::string localSplitFallbackReason;
 		bool usedLocalSplit = false;
 		if (!repeat)
 		{
+			int picBounds[4] = {};
+			const bool hasCrop = PictureBounds(params.picture, w, h, picBounds);
 			const bool rescaled = (params.fieldScale != 1.0 || (params.fieldScaleX > 0.0 && params.fieldScaleX != 1.0));
 			const bool useP11 = TryAcquireP11Bands(params, w, h, upstreamModified, memoP11, p11Tex, p11Block, p11Why);
 			bool useP10 = false;
 			if (!useP11 || p11Tex.s4 == nullptr)
 			{
 				memoP11 = VpSkeleton::AcquireResult();
-				useP10 = TryAcquireP10Blocks(params, w, h, scale, cu, upstreamModified, rescaled, memoP11, p10Frame);
+				// HIGH-NEW-01: mirror TemporalDetailGpu — kP10GrainSplit VariantKey has no crop axis and LaneSlot
+				// P10 is always uncropped (and SourcePlanes lacks P5 letterbox/pillarbox bounds), so skip shared
+				// P10 whenever PictureBounds excludes bars.
+				if (!hasCrop)
+					useP10 = TryAcquireP10Blocks(params, w, h, scale, cu, upstreamModified, rescaled, memoP11, p10Frame);
 			}
-			if ((!useP11 || p11Tex.s4 == nullptr) && !useP10 && !params.upstreamProcessed && upstreamModified && rescaled)
+			const bool memoHasP10Source = params.memo != nullptr && params.sequence != 0u
+				&& (params.memo->LaneBound() || params.memo->HasOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Gpu));
+			const bool allowLocalSplit = !params.upstreamProcessed && !(upstreamModified && !rescaled)
+				&& ((hasCrop && memoHasP10Source) || (upstreamModified && rescaled));
+			if ((!useP11 || p11Tex.s4 == nullptr) && !useP10 && allowLocalSplit)
 			{
-				// B7 M-2 / RP-04: purely rebased plane (deband/pulse did not run) when shared post-rebase P10 was
-				// unavailable on memo. Run on-plane GrainSplit honoring PictureBounds and params.arena as an honest
-				// visible fallback (counted in p11EnergyFallbacks below; never a silent hit).
+				// B7 M-2 / RP-04 / HIGH-NEW-01: active-picture cropped plane (shared P11/P10 span full frame with no
+				// crop axis) or purely rebased plane without shared post-rebase P10. Run on-plane GrainSplit honoring
+				// PictureBounds and params.arena using Compact storage (TextureRestore reads only blocks, avoiding the
+				// rgba32f Full split texture; ChooseStorage downgrades float planes cleanly) as a visible fallback
+				// (counted in p11EnergyFallbacks below; never a silent hit).
 				GrainSplit::Params gsLaw = GrainSplit::DefaultParams();
 				gsLaw.sourceBits = params.colorDepth;
 				GrainSplit::Gpu::Options gsOpts;
+				gsOpts.storage = GrainSplit::Storage::Compact;
 				gsOpts.seq = params.sequence;
 				gsOpts.arena = params.arena;
-				int picBounds[4] = {};
-				if (PictureBounds(params.picture, w, h, picBounds))
+				if (hasCrop)
 				{
 					gsOpts.activeX0 = picBounds[0];
 					gsOpts.activeY0 = picBounds[1];
@@ -1118,7 +1135,9 @@ if (p.x < sz.x && p.y < sz.y) {
 					if (m.localSplit.ScratchShort())
 						scratchShort = true;
 					++p11EnergyFallbacks;
-					lastP11EnergyFallback = "on-plane GrainSplit fallback failed (rebased): " + m.localSplit.LastError();
+					lastP11EnergyFallback = std::string("on-plane GrainSplit fallback failed (")
+						+ (hasCrop ? (rescaled ? "cropped+rebased" : "cropped") : "rebased")
+						+ "): " + m.localSplit.LastError();
 					error = m.localSplit.LastError();
 					++failures;
 					m.have = false;
@@ -1127,6 +1146,14 @@ if (p.x < sz.x && p.y < sz.y) {
 				p10Frame = &m.localSplit.Out();
 				useP10 = (p10Frame != nullptr && p10Frame->blocks != nullptr);
 				usedLocalSplit = useP10;
+				if (usedLocalSplit)
+				{
+					localSplitFallbackReason = hasCrop
+						? (rescaled
+							? "on-plane GrainSplit fallback (active-picture crop + rebased; shared P11/P10 uncropped)"
+							: "on-plane GrainSplit fallback (active-picture crop; shared P11/P10 uncropped)")
+						: "on-plane GrainSplit fallback (rebased, no shared P10)";
+				}
 			}
 			if ((!useP11 || p11Tex.s4 == nullptr) && !useP10)
 			{
@@ -1280,7 +1307,7 @@ if (p.x < sz.x && p.y < sz.y) {
 				if (usedLocalSplit)
 				{
 					++p11EnergyFallbacks;
-					lastP11EnergyFallback = "on-plane GrainSplit fallback (rebased, no shared P10)";
+					lastP11EnergyFallback = localSplitFallbackReason;
 				}
 				else
 				{

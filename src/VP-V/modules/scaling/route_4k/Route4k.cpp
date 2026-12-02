@@ -383,6 +383,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		motionState = nullptr;
 		activeMotionSlot = -1;
 		lastMotionReset = false;
+		liveMapDegradedReason.clear();
 		staticWeightsActive = false;
 	}
 
@@ -531,6 +532,8 @@ if (p.x < sz.x && p.y < sz.y) {
 			return FallbackCatalog::Engaged("4K route", "4K route: off (" + error + ")");
 		if (staticWeightsActive)
 			return FallbackCatalog::Engaged("4K route", "4K route: static hybrid weights (live e/g/m maps not wired)");
+		if (!liveMapDegradedReason.empty())
+			return FallbackCatalog::Engaged("4K route", "4K route: degraded live maps (" + liveMapDegradedReason + ")");
 		return FallbackCatalog::Released("4K route");
 	}
 
@@ -538,6 +541,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		const Config& cfg, pl_frame& out, int slot, const Terms& terms)
 	{
 		error.clear();
+		liveMapDegradedReason.clear();
 		staticWeightsActive = false;
 		if (!plan.shouldRun)
 		{
@@ -548,6 +552,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		}
 		auto fail = [this](const std::string& why) {
 			error = why;
+			liveMapDegradedReason.clear();
 			staticWeightsActive = false;
 			status = "4K route: off (" + why + ")";
 			++failures;
@@ -680,8 +685,10 @@ if (p.x < sz.x && p.y < sz.y) {
 		const bool hasLiveEdge = terms.edgeTex != nullptr;
 		const bool hasLiveP10g = terms.p10gTex != nullptr;
 		const float motionStrength = AdaptiveDownscale::MotionSanitizeUnit(terms.motionStrength);
+		const bool wantLiveMotion = !plan.oneAxis && motionStrength > 0.0f;
 		bool hasLiveMotion = false;
-		if (!plan.oneAxis && motionStrength > 0.0f && terms.field && terms.frameTrust)
+		bool motionDispatchFailed = false;
+		if (wantLiveMotion && terms.field && terms.frameTrust)
 		{
 			pl_rect2df motionCrop{};
 			const pl_rect2df* motionCropPtr = nullptr;
@@ -698,22 +705,59 @@ if (p.x < sz.x && p.y < sz.y) {
 				motionCropPtr = &motionCrop;
 			}
 			hasLiveMotion = UpdateMotion(gpu, dispatch, terms, motionCropPtr);
+			motionDispatchFailed = !hasLiveMotion;
 		}
 		const bool anyLiveMaps = hasLiveEdge || hasLiveP10g || hasLiveMotion;
 		const float wBase = HybridBlend::SanitizeUnit(cfg.wBase);
-		const float edgeTerm = HybridBlend::SanitizeUnit(cfg.edgeTerm);
-		const float grainTerm = HybridBlend::SanitizeUnit(cfg.grainTerm);
-		const float motionTerm = HybridBlend::SanitizeUnit(cfg.motionTerm);
+		// NEW-02 / Audit #671 LOW-02 (HybridBlend.h:15, 17, 48-55; SCALING #4 / #16): in live-map mode,
+		// absent kEdgeMap forces e = 0 (matching "kEdgeMap unavailable (e=0)" telemetry), absent kP10gGrainLevel
+		// resolves conservatively to grainFloor (never full sharp 1.0), and absent/gated motion when
+		// !plan.oneAxis && motionStrength > 0 resolves to HybridBlend::MotionTerm(false, 1, motionFloor, motionStrength).
+		const float edgeTerm = (terms.liveTermsRequested && !hasLiveEdge)
+			? 0.0f
+			: HybridBlend::SanitizeUnit(cfg.edgeTerm);
+		const float grainTerm = (terms.liveTermsRequested && !hasLiveP10g)
+			? HybridBlend::SanitizeUnit(terms.grainFloor)
+			: HybridBlend::SanitizeUnit(cfg.grainTerm);
+		const float motionTerm = (wantLiveMotion && !hasLiveMotion)
+			? HybridBlend::MotionTerm(false, 1.0f, terms.motionFloor, motionStrength)
+			: HybridBlend::SanitizeUnit(cfg.motionTerm);
 		HybridBlend::Terms blendTerms;
 		blendTerms.wBase = wBase;
 		blendTerms.edge = edgeTerm;
 		blendTerms.grain = grainTerm;
 		blendTerms.motion = motionTerm;
 		const float effW = HybridBlend::Weight(blendTerms);
-		const bool safeOnly = plan.oneAxis || (!anyLiveMaps && effW <= 0.0f) || wBase <= 0.0f;
+		const bool safeOnly = plan.oneAxis || wBase <= 0.0f || (!hasLiveMotion && motionTerm <= 0.0f) || (!anyLiveMaps && effW <= 0.0f);
 		const bool sameBranch = SameKernel(cfg.sharpFilter, cfg.safeFilter) &&
 			std::fabs(cfg.sharpAntiring - cfg.safeAntiring) < 1e-6f;
 		const bool sharpOnly = !safeOnly && (sameBranch || (!anyLiveMaps && effW >= 1.0f));
+
+		// NEW-02 / Rule 4: surface every unavailable or gated live map visibly even when another map (e.g. kEdgeMap)
+		// succeeded or when conservative motion_floor/grain_floor forces safeOnly.
+		std::string degradedReason;
+		if (!plan.oneAxis && !sameBranch && wBase > 0.0f)
+		{
+			if (terms.liveTermsRequested)
+			{
+				if (!hasLiveEdge)
+					AppendNote(degradedReason, !terms.edgeMissingWhy.empty()
+						? ("kEdgeMap: " + terms.edgeMissingWhy) : "kEdgeMap unavailable (e=0)");
+				if (!hasLiveP10g)
+					AppendNote(degradedReason, !terms.p10gMissingWhy.empty()
+						? ("kP10gGrainLevel: " + terms.p10gMissingWhy + " (grain_floor)")
+						: "kP10gGrainLevel unavailable (grain_floor)");
+			}
+			if (wantLiveMotion && !hasLiveMotion)
+			{
+				if (motionDispatchFailed)
+					AppendNote(degradedReason, "kP3AnalysisField: UpdateMotion dispatch failed (motion_floor)");
+				else if (!terms.motionMissingWhy.empty())
+					AppendNote(degradedReason, "kP3AnalysisField: " + terms.motionMissingWhy + " (motion_floor)");
+				else
+					AppendNote(degradedReason, "kP3AnalysisField unavailable (motion_floor)");
+			}
+		}
 		pl_tex lumaSampleTex = lumaIn;
 		if (!clampPlaneToActiveCrop(lumaIn, 0, lumaSampleTex))
 			return fail("active crop edge clamp failed for plane 0");
@@ -829,12 +873,15 @@ if (p.x < sz.x && p.y < sz.y) {
 				static_cast<float>(kwD[2])
 			};
 
-			// C2-M4 + HIGH #4 + LOW #12: scale limited-range Y gradients by 255/219 to match full-range 8-bit edge thresholds,
-			// derive limited-Y un-ranging via VpvGpu::CodeUnit (handles float, MSB-aligned P010, and LSB-aligned 10-bit r16
-			// with bit_shift == 0) before hb_grain_slope(y_ref), and pass normalized active source.crop UV bounds so
-			// R4K_EDGE_TEX/P10G/MOTION never sample bar borders.
+			// C2-M4 + HIGH #4 + LOW #12 + NEW-01: FillEdgeMapDefault outputs un-normalized 4-sum Sobel |G|
+			// in 10-bit source codes (EdgeMapFill.h:83,151: full-range [0..1023], limited-range [64..940]
+			// span 876 = 219*4 across 8/10/12-bit sources). Divide by 4 and convert 10-bit codes -> full-range
+			// 8-bit codes [0..255] before hb_edge_ramp(grad, edge_lo=8, edge_hi=40); derive limited-Y un-ranging
+			// via VpvGpu::CodeUnit before hb_grain_slope(y_ref), and pass normalized active source.crop UV bounds.
 			const bool limitedY = (source.repr.levels == PL_COLOR_LEVELS_LIMITED);
-			const float edgeCodeScale = limitedY ? (0.25f * (255.0f / 219.0f)) : 0.25f;
+			const float edgeCodeScale = limitedY
+				? (0.25f * (255.0f / 876.0f))
+				: (0.25f * (255.0f / 1023.0f));
 			const int srcBits = (source.repr.bits.color_depth >= 8 && source.repr.bits.color_depth <= 16)
 				? source.repr.bits.color_depth
 				: ((lumaIn->params.format->type == PL_FMT_UNORM &&
@@ -1002,12 +1049,18 @@ if (p.x < sz.x && p.y < sz.y) {
 
 		out = result;
 		formatNote = note;
-		staticWeightsActive = !safeOnly && !sharpOnly && !anyLiveMaps;
+		liveMapDegradedReason = degradedReason;
+		staticWeightsActive = !safeOnly && !sharpOnly && !anyLiveMaps && !terms.liveTermsRequested;
+		const char* mapLabel = !liveMapDegradedReason.empty()
+			? "degraded live maps"
+			: (anyLiveMaps ? "live e/g/m" : "static e/g/m");
 		char buf[256];
 		std::snprintf(buf, sizeof buf, "4K route: %s (%s, w=%.2f, %s), %dx%d -> %dx%d",
 			ModeName(cfg.mode), branchLabel, static_cast<double>(effW),
-			anyLiveMaps ? "live e/g/m" : "static e/g/m", srcW, srcH, dstW, dstH);
+			mapLabel, srcW, srcH, dstW, dstH);
 		status = buf;
+		if (!liveMapDegradedReason.empty())
+			status += " [" + liveMapDegradedReason + "]";
 		return true;
 	}
 }
