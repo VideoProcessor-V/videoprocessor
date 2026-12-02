@@ -1575,6 +1575,11 @@ public:
 					}
 
 					// Fine-band RMS retention relative to received frame (checks zero plastic grain wipe).
+					// Own-grain HF preservation ratio + linear 5-tap Laplacian temporal-innovation OLS slope on interior frames:
+					// Subtracting 0.5*(lap(rec_{t-1}) + lap(rec_{t+1})) cancels stationary scene edges identically while isolating
+					// per-frame iid film grain (exact theoretical slope = 1/3 for naive 3-frame averaging, ~1.0 for shipping P0).
+					const bool interiorGrainFrame = (t > 0 && t + 1 < nFrames);
+					double dotOgOut = 0.0, dotOgOg = 0.0;
 					double recHfE = 0.0, outHfE = 0.0;
 					for (int y = 1; y < cropH - 1; ++y)
 					{
@@ -1586,22 +1591,22 @@ public:
 								outY.at(x + 1, y) - outY.at(x, y - 1) - outY.at(x, y + 1);
 							recHfE += lapRec * lapRec;
 							outHfE += lapOut * lapOut;
+							if (interiorGrainFrame)
+							{
+								const double lapPrev = 4.0 * recFrames[t - 1].y.at(x, y) - recFrames[t - 1].y.at(x - 1, y) -
+									recFrames[t - 1].y.at(x + 1, y) - recFrames[t - 1].y.at(x, y - 1) - recFrames[t - 1].y.at(x, y + 1);
+								const double lapNext = 4.0 * recFrames[t + 1].y.at(x, y) - recFrames[t + 1].y.at(x - 1, y) -
+									recFrames[t + 1].y.at(x + 1, y) - recFrames[t + 1].y.at(x, y - 1) - recFrames[t + 1].y.at(x, y + 1);
+								const double midNbr = 0.5 * (lapPrev + lapNext);
+								const double dRec = lapRec - midNbr;
+								const double dOut = lapOut - midNbr;
+								dotOgOut += dOut * dRec;
+								dotOgOg += dRec * dRec;
+							}
 						}
 					}
 					if (recHfE > 1e-9) { sumHfRatio += std::sqrt(outHfE / recHfE); ++cntHf; }
-					// Own-grain OLS retention slope on interior frames (isolates film grain from stationary scene edges):
-					if (t > 0 && t + 1 < nFrames)
-					{
-						double dotOgOut = 0.0, dotOgOg = 0.0;
-						for (size_t i = 0; i < outY.v.size(); ++i)
-						{
-							const double og = recFrames[t].y.v[i] - recCleanY[t].v[i];
-							const double oRes = outY.v[i] - recCleanY[t].v[i];
-							dotOgOut += oRes * og;
-							dotOgOg += og * og;
-						}
-						if (dotOgOg > 1e-6) { sumOwnGrainBeta += (dotOgOut / dotOgOg); ++cntGrainBeta; }
-					}
+					if (interiorGrainFrame && dotOgOg > 1e-6) { sumOwnGrainBeta += (dotOgOut / dotOgOg); ++cntGrainBeta; }
 
 					// W4 colored chroma edges PSNR delta (Cb+Cr combined MSE on W4 chroma-edge pixels).
 					if (isValley)

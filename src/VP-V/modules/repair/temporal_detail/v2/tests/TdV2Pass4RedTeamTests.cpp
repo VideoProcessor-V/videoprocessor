@@ -1171,6 +1171,9 @@ public:
 		cIn.gridStatus = ChromaGridStatus::Identified;
 		cIn.receivedCb = vCb;
 		cIn.receivedCr = vCr;
+		cIn.hasCleanSplit = true;
+		cIn.cleanCb = vCb;
+		cIn.cleanCr = vCr;
 		cIn.hasStepPrior = true;
 		cIn.estimatedStepDelta = 12.0;
 		cIn.prevPeak.cleanCb = &pCb;
@@ -1772,14 +1775,14 @@ public:
 			WMsg("Foreground Object cell (speed 1.12 < 2.0) must recover using its own MV: objMse=%.3f vs rec=%.3f",
 				objMseHomog, objMseRec).c_str());
 
-		// Subtest (B): Genuine projective perspective tilt (h6 = 1.5e-4, h7 = -1.0e-4) vs bilinear MV interpolation
-		// (enableSmoothWarpVectors = true): bilinear interpolation is exact for affine maps but incurs O(h6 * L^2)
-		// projective curvature error on perspective tilt!
+		// Subtest (B): Genuine projective perspective tilt (h6 = 9.0e-4, h7 = -6.0e-4; |w - 1| <= 0.09, ~0.23 px intra-cell
+		// projective curvature) vs bilinear MV interpolation (enableSmoothWarpVectors = true): bilinear interpolation is exact
+		// for affine maps but incurs O(h6 * L^2) projective curvature error on perspective tilt!
 		{
 			const double hProj[9] = {
 				1.005, -0.008, 0.25,
 				0.008,  1.005, -0.20,
-				1.5e-4, -1.0e-4, 1.0
+				9.0e-4, -6.0e-4, 1.0
 			};
 			const Homography3x3 projH = Homography3x3::FromRowMajor9(hProj, true);
 			TdV2Plane projMaster(w, h, 0.0);
