@@ -4152,7 +4152,7 @@ namespace TdV2
 				res.codecModelPbStandInCells = numCells;
 			}
 
-			std::vector<uint8_t> edgePlaneNonFiniteCell(numCells, 0u);
+			std::vector<int> edgePlaneNonFiniteCell(numCells, 0);
 			for (int y = active.y0; y < active.y1; ++y)
 			{
 				const int cy = (std::min)(res.cellsH - 1, y / cellPx);
@@ -4184,7 +4184,7 @@ namespace TdV2
 							const double ev = in.edgeMapPlane->at(x, y);
 							if (!std::isfinite(ev))
 							{
-								edgePlaneNonFiniteCell[cIdx] = 1u;
+								edgePlaneNonFiniteCell[cIdx] = 1;
 								if (standIns != nullptr)
 									standIns->Engage(StandInKind::NonFiniteClosure, "TdV2ReferenceEngine non-finite edgeMapPlane");
 								deltaPlane.at(x, y) = 0.0;
@@ -4669,7 +4669,7 @@ namespace TdV2
 
 			// Tally harmonized unique-cell non-finite counter.
 			for (size_t ci = 0; ci < numCells; ++ci)
-				if (nonFiniteCellFlag[ci] != 0u || edgePlaneNonFiniteCell[ci] != 0u) ++res.nonFiniteCells;
+				if (nonFiniteCellFlag[ci] != 0u || edgePlaneNonFiniteCell[ci] != 0) ++res.nonFiniteCells;
 
 			// Update legacy recurrent carry-forward buffer strictly with the grain-free estimate `candClean`.
 			// M1 (s3.5): Do NOT overwrite carryClean_ on 3:2 pulldown repeat frames!
@@ -4731,7 +4731,7 @@ namespace TdV2
 								const bool barred = (cIdx < nextSpanBarredCells.size() && nextSpanBarredCells[cIdx] != 0u) ||
 								                    (cIdx < anchorBarredCells_.size() && anchorBarredCells_[cIdx] != 0u);
 								const bool agreed = !barred && !isFaceMaskedCell(cIdx) &&
-								                    nonFiniteCellFlag[cIdx] == 0u && edgePlaneNonFiniteCell[cIdx] == 0u &&
+								                    nonFiniteCellFlag[cIdx] == 0u && edgePlaneNonFiniteCell[cIdx] == 0 &&
 								                    !focusCells[cIdx].focusChange && !focusCells[cIdx].explicitFocusChange &&
 								                    cellDpbVoterGateArr[cIdx] > 0.5 &&
 								                    ancRef.motionGate.gateL[cIdx] > 0.5 &&
