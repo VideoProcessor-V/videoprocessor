@@ -20,6 +20,7 @@
 #include <VP-V/modules/control/diagnostics/DiagnosticHistory.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticsReportRun.h>
 #include <VP-V/modules/control/diagnostics/RawCaptureRecorder.h>
+#include <VP-V/modules/drive/led_compensation/DynamicDriveHost.h>
 #include <VP-V/modules/input/queue_timing/IngressPolicy.h>
 #include <VP-V/modules/input/signal/HdrInferenceChoice.h>
 #include <VP-V/tests/support/UniqueTempPath.h>
@@ -30,6 +31,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <vector>
@@ -299,13 +301,15 @@ namespace VpvGuiDecisionTestsNs
 				L"AllowAutomatic succeeds once idle and autoReport is enabled");
 		}
 
-		// B9 L-3 / MEDIUM #14: Real runtime verification of StatusMethods.inl (DynamicDriveContext() const
-		// via SuspendLedDriveForTest / ResumeLedDriveAfterTest + GetLedDriveStatus on the built
-		// VideoProcessorVPRenderer.dll) AND Vpv::Ingress binding isolation (zero side-effect without BindImplHost).
+		// B9 L-3 / MED-6: Real runtime verification of compiled StatusMethods.inl via VideoProcessorVPRenderer.dll
+		// (SuspendLedDriveForTest / ResumeLedDriveAfterTest exercising DynamicDriveContext() const, plus
+		// GetLedDriveStatus) AND an honest same-DLL DynamicDriveHost + Vpv::Ingress binding-isolation check
+		// (verifying read-only context/status calls never mutate Vpv::Ingress bindings, with an explicit
+		// BindImplHost positive control in the same DLL's Hub/Ingress tables).
 		TEST_METHOD(StatusMethodsDynamicDriveContextRuntimeAndIngressIsolation)
 		{
-			// 1. Load real VideoProcessorVPRenderer.dll and exercise compiled StatusMethods.inl methods that call
-			//    DynamicDriveContext() const (SuspendLedDriveForTest, ResumeLedDriveAfterTest) plus GetLedDriveStatus.
+			// 1. Load real built VideoProcessorVPRenderer.dll and exercise compiled StatusMethods.inl methods
+			//    that invoke DynamicDriveContext() const (SuspendLedDriveForTest, ResumeLedDriveAfterTest) and GetLedDriveStatus.
 			HMODULE testModule = nullptr;
 			Assert::IsTrue(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
 				GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -338,7 +342,6 @@ namespace VpvGuiDecisionTestsNs
 				void OnRendererDetailString(const CString&, uint32_t) override {}
 			} cb;
 
-			const size_t boundBefore = Vpv::Ingress::BoundHosts();
 			IVideoRenderer* renderer = createFn(&cb, 1u, nullptr, nullptr, false, 4u,
 				VideoConversionOverride::VIDEOCONVERSION_NONE, nullptr, nullptr);
 			struct RendGuard {
@@ -348,7 +351,6 @@ namespace VpvGuiDecisionTestsNs
 			} rendGuard{ renderer, destroyFn };
 			Assert::IsNotNull(renderer, L"real VideoProcessorVPRenderer instance must construct");
 
-			// Runtime call into StatusMethods.inl DynamicDriveContext() const via SuspendLedDriveForTest / ResumeLedDriveAfterTest:
 			CString reason;
 			Assert::IsTrue(VpvCalls::SuspendLedDriveForTest(renderer, reason),
 				L"SuspendLedDriveForTest (calling DynamicDriveContext() const) must succeed cleanly when idle");
@@ -357,21 +359,56 @@ namespace VpvGuiDecisionTestsNs
 			CString ledStatus;
 			Assert::IsTrue(VpvCalls::GetLedDriveStatus(renderer, ledStatus),
 				L"GetLedDriveStatus on real plugin renderer must answer cleanly");
-			Assert::AreEqual(boundBefore, Vpv::Ingress::BoundHosts(),
-				L"StatusMethods.inl DynamicDriveContext() const calls must not mutate host-side Vpv::Ingress bindings");
+			Assert::IsFalse(ledStatus.IsEmpty(), L"GetLedDriveStatus must return a non-empty status string");
 
-			// 2. Host-side Vpv::Ingress positive/negative control: a bound host only changes OriginalPathwayOf via
-			//    explicit NoteOriginalPathway / BindImplHost, never passively on reads.
+			// 2. Honest same-DLL DynamicDriveHost + Vpv::Ingress isolation test (zero cross-DLL static confusion):
+			//    Register a renderer host in THIS DLL's Vpv::Ingress table and publish an Original-pathway
+			//    SettingsApplied fact for fakeImpl in THIS DLL's ExtensionHub. Constructing HostContext and calling
+			//    DynamicDriveHost::SuspendForTest / ResumeAfterTest / StatusText must NOT bind fakeImpl or flip
+			//    OriginalPathwayOf(&fakeHost); only an explicit BindImplHost(&fakeHost, &fakeImpl) syncs it.
 			int fakeHost = 0;
+			int fakeImpl = 0;
+			struct HubCleanup {
+				const void* impl;
+				~HubCleanup() {
+					RendererExtension::LifecycleFacts shut;
+					shut.host = impl;
+					shut.kind = RendererExtension::Lifecycle::Shutdown;
+					Vpv::Hub::ExtensionHub::Instance().OnLifecycle(shut);
+				}
+			} hubCleanup{ &fakeImpl };
+
 			const Vpv::Ingress::DecideFn noopDecide = [](void*, RendererExtension::IngressContext&) -> bool { return false; };
 			Vpv::Ingress::HostBinding binding(&fakeHost, noopDecide, nullptr);
 			Assert::IsTrue(binding.Registered());
 			Vpv::Ingress::NoteOriginalPathway(&fakeHost, false);
 			Assert::IsFalse(Vpv::Ingress::OriginalPathwayOf(&fakeHost));
-			Vpv::Ingress::NoteOriginalPathway(&fakeHost, true);
-			Assert::IsTrue(Vpv::Ingress::OriginalPathwayOf(&fakeHost));
-			Vpv::Ingress::NoteOriginalPathway(&fakeHost, false);
-			Assert::IsFalse(Vpv::Ingress::OriginalPathwayOf(&fakeHost));
+
+			RendererExtension::LifecycleFacts applied;
+			applied.host = &fakeImpl;
+			applied.kind = RendererExtension::Lifecycle::SettingsApplied;
+			applied.code = 1; // Original pathway active on fakeImpl
+			Vpv::Hub::ExtensionHub::Instance().OnLifecycle(applied);
+			Assert::IsTrue(Vpv::Hub::ExtensionHub::Instance().OriginalPathway(&fakeImpl),
+				L"precondition: same-DLL ExtensionHub records OriginalPathway on fakeImpl");
+
+			// Read-only DynamicDriveHost calls with a fresh HostContext must NOT mutate Vpv::Ingress bindings.
+			std::mutex stateMutex;
+			LedDrive::DynamicDriveHost driveHost(stateMutex);
+			LedDrive::HostContext ctx;
+			ctx.implInitialized = true;
+			ctx.projectorAllowed = true;
+			std::string why;
+			Assert::IsTrue(driveHost.SuspendForTest(ctx, why));
+			driveHost.ResumeAfterTest(ctx);
+			Assert::IsFalse(driveHost.StatusText().empty());
+			Assert::IsFalse(Vpv::Ingress::OriginalPathwayOf(&fakeHost),
+				L"MED-6: read-only DynamicDriveHost calls must not implicitly bind implHost or flip OriginalPathwayOf");
+
+			// Positive control in the EXACT SAME DLL: explicit BindImplHost syncs OriginalPathwayOf(&fakeHost) -> true.
+			Vpv::Ingress::BindImplHost(&fakeHost, &fakeImpl);
+			Assert::IsTrue(Vpv::Ingress::OriginalPathwayOf(&fakeHost),
+				L"MED-6 positive control: explicit same-DLL BindImplHost syncs OriginalPathwayOf from ExtensionHub");
 		}
 	};
 }

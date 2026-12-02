@@ -6,6 +6,7 @@
 #include <VP-V/modules/control/diagnostics/StateReport.h>
 #include <VP-V/modules/control/diagnostics/StateReportSettings.h>
 #include <VP-V/modules/control/diagnostics/StoreZipWriter.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 
 #include <algorithm>
 #include <fstream>
@@ -24,47 +25,17 @@ namespace
 		return std::wstring(text.begin(), text.end());
 	}
 
-	void RemoveTree(const std::string& folder)
+	// A fresh, process- and call-unique folder under %TEMP% with RAII recursive cleanup.
+	VpvTestSupport::ScopedTempDir TempFolder(const char* name)
 	{
-		WIN32_FIND_DATAA found{};
-		const HANDLE search = FindFirstFileA((folder + "\*").c_str(), &found);
-		if (search != INVALID_HANDLE_VALUE)
-		{
-			do
-			{
-				const std::string name = found.cFileName;
-				if (name == "." || name == "..")
-					continue;
-				const std::string path = folder + "\\" + name;
-				if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-					RemoveTree(path);
-				else
-					DeleteFileA(path.c_str());
-			} while (FindNextFileA(search, &found));
-			FindClose(search);
-		}
-		RemoveDirectoryA(folder.c_str());
+		const std::string prefix = std::string("vp-state-report-") + name;
+		return VpvTestSupport::ScopedTempDir(prefix.c_str());
 	}
 
-	// A fresh, empty folder under %TEMP%.
-	std::string TempFolder(const char* name)
+	std::string ParentOf(const std::string& folder)
 	{
-		char base[MAX_PATH] = {};
-		GetTempPathA(MAX_PATH, base);
-		const std::string folder = std::string(base) + "vp-state-report-" + name;
-		RemoveTree(folder);
-		CreateDirectoryA(folder.c_str(), nullptr);
-		return folder;
-	}
-
-	std::string TempParent()
-	{
-		char base[MAX_PATH] = {};
-		GetTempPathA(MAX_PATH, base);
-		std::string parent(base);
-		while (!parent.empty() && (parent.back() == '\\' || parent.back() == '/'))
-			parent.pop_back();
-		return parent;
+		const size_t slash = folder.find_last_of("\\/");
+		return (slash != std::string::npos) ? folder.substr(0, slash) : folder;
 	}
 
 	void WriteFileText(const std::string& path, const std::string& text)
@@ -226,7 +197,8 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(RetentionRemovesExactlyTheOldestByName)
 		{
-			const std::string folder = TempFolder("retention");
+			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("retention");
+			const std::string& folder = tempDir.path;
 			for (int i = 0; i < 25; ++i)
 			{
 				char name[64];
@@ -253,7 +225,8 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(WriteProducesTheDocumentedBundle)
 		{
-			const std::string folder = TempFolder("write");
+			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("write");
+			const std::string& folder = tempDir.path;
 			const std::string vp = folder + "\\vp";
 			CreateDirectoryA(vp.c_str(), nullptr);
 			WriteFileText(folder + "\\a.bin", "binary A");
@@ -348,7 +321,7 @@ namespace VideoProcessorTest
 				"{\"src\":\"renderer\",\"ring\":\"frame\"}\n", Find(entries, "state-history.jsonl")->data.c_str());
 
 			// Nothing personal or secret in any entry.
-			const std::string parent = TempParent();
+			const std::string parent = ParentOf(folder);
 			for (const auto& entry : entries)
 			{
 				Assert::IsFalse(Contains(entry.data, parent), Widen("temp path in " + entry.name).c_str());
@@ -373,7 +346,8 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(ThumbnailSwitch)
 		{
-			const std::string folder = TempFolder("thumbnail");
+			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("thumbnail");
+			const std::string& folder = tempDir.path;
 			StateReport::Inputs inputs;
 			inputs.vpRoot = Widen(folder);
 			inputs.reportsDirectory = Widen(folder + "\\reports");
@@ -411,7 +385,8 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(WriteAppliesRetentionIncludingTheNewReport)
 		{
-			const std::string folder = TempFolder("write-retention");
+			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("write-retention");
+			const std::string& folder = tempDir.path;
 			const std::string reports = folder + "\\reports";
 			CreateDirectoryA(reports.c_str(), nullptr);
 			for (int i = 0; i < 20; ++i)
@@ -540,7 +515,8 @@ namespace VideoProcessorTest
 		// progress, perhaps another instance's).
 		TEST_METHOD(RetentionRemovesStalePartialWrites)
 		{
-			const std::string folder = TempFolder("partial");
+			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("partial");
+			const std::string& folder = tempDir.path;
 			WriteFileText(folder + "\\vp-report-20261017-120000-000.zip.partial", "x");
 			WriteFileText(folder + "\\vp-report-20261017-130000-000.zip.partial", "y");
 			// Age the first one by ten minutes.
@@ -590,7 +566,8 @@ namespace VideoProcessorTest
 	public:
 		TEST_METHOD(AbsentKeysAreOff)
 		{
-			const std::string folder = TempFolder("settings-absent");
+			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("settings-absent");
+			const std::string& folder = tempDir.path;
 			ConfigFile config;
 			Assert::IsTrue(LoadConfig(config, folder, "[logging]\nlevel: info\n"));
 			StateReportSettings::Settings settings;
@@ -605,7 +582,8 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(BooleansAreRead)
 		{
-			const std::string folder = TempFolder("settings-true");
+			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("settings-true");
+			const std::string& folder = tempDir.path;
 			ConfigFile config;
 			Assert::IsTrue(LoadConfig(config, folder, "[logging]\nauto_report: true\nreport_thumbnail: true\n"));
 			StateReportSettings::Settings settings;
@@ -623,7 +601,8 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(AnInvalidBooleanKeepsFalseAndReportsAnError)
 		{
-			const std::string folder = TempFolder("settings-bad");
+			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("settings-bad");
+			const std::string& folder = tempDir.path;
 			ConfigFile config;
 			Assert::IsTrue(LoadConfig(config, folder, "[logging]\nauto_report: maybe\n"));
 			StateReportSettings::Settings settings;
@@ -665,7 +644,8 @@ namespace VideoProcessorTest
 			Assert::AreEqual(static_cast<int>('D'), static_cast<int>(accel.key));
 			Assert::IsTrue(error.empty());
 
-			const std::string folder = TempFolder("shortcut");
+			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("shortcut");
+			const std::string& folder = tempDir.path;
 			ConfigFile absent;
 			Assert::IsTrue(LoadConfig(absent, folder, "[shortcuts]\nshow_profiles: Ctrl+P\n"));
 			accel = ACCEL();

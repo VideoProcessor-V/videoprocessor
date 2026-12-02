@@ -50,6 +50,30 @@ namespace VpvTestSupport
 		return dir;
 	}
 
+	inline void RemoveTreeA(const std::string& folder)
+	{
+		if (folder.empty())
+			return;
+		WIN32_FIND_DATAA found{};
+		const HANDLE search = FindFirstFileA((folder + "\\*").c_str(), &found);
+		if (search != INVALID_HANDLE_VALUE)
+		{
+			do
+			{
+				const std::string name = found.cFileName;
+				if (name == "." || name == "..")
+					continue;
+				const std::string child = folder + "\\" + name;
+				if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+					RemoveTreeA(child);
+				else
+					DeleteFileA(child.c_str());
+			} while (FindNextFileA(search, &found));
+			FindClose(search);
+		}
+		RemoveDirectoryA(folder.c_str());
+	}
+
 	struct ScopedTempFile
 	{
 		std::string path;
@@ -61,5 +85,44 @@ namespace VpvTestSupport
 		}
 		ScopedTempFile(const ScopedTempFile&) = delete;
 		ScopedTempFile& operator=(const ScopedTempFile&) = delete;
+		ScopedTempFile(ScopedTempFile&& other) noexcept : path(std::move(other.path)) { other.path.clear(); }
+		ScopedTempFile& operator=(ScopedTempFile&& other) noexcept
+		{
+			if (this != &other)
+			{
+				if (!path.empty())
+					DeleteFileA(path.c_str());
+				path = std::move(other.path);
+				other.path.clear();
+			}
+			return *this;
+		}
+	};
+
+	struct ScopedTempDir
+	{
+		std::string path;
+		explicit ScopedTempDir(const char* prefix)
+			: path(UniqueTempPath(prefix))
+		{
+			CreateDirectoryA(path.c_str(), nullptr);
+		}
+		~ScopedTempDir()
+		{
+			RemoveTreeA(path);
+		}
+		ScopedTempDir(const ScopedTempDir&) = delete;
+		ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+		ScopedTempDir(ScopedTempDir&& other) noexcept : path(std::move(other.path)) { other.path.clear(); }
+		ScopedTempDir& operator=(ScopedTempDir&& other) noexcept
+		{
+			if (this != &other)
+			{
+				RemoveTreeA(path);
+				path = std::move(other.path);
+				other.path.clear();
+			}
+			return *this;
+		}
 	};
 }

@@ -635,10 +635,9 @@ namespace VideoProcessorTest
 		// PRE_OUTPUT) into rgba32f stay strictly monotonic with steps bounded by IEEE-754 FBO physics:
 		//   - Beta libplacebo (PL_RENDER_PARAMS_FBO_FLOAT32 & PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32):
 		//     rgba32f intermediate FBO -> <= 1.05 codes across all 4096 codes (>= 4090 advancing).
-		//   - Standard libplacebo-360 (two rgba16f intermediate FBOs around PRE_OUTPUT, D3D11 WARP RTZ):
-		//     <= 1.05 * (1/2048) across lower half [0..2046] (2-ULP binary16 cascade),
-		//     <= 1.05 * (1/1024) across upper half [2047..4094] (2-ULP binary16 cascade),
-		//     >= 2048 advancing levels (IEEE-754 binary16 11-bit significand floor, 8x finer than 8-bit).
+		//   - Standard libplacebo-360 (rgba16f intermediate FBO):
+		//     <= 1.05 codes across lower half [0, 0.5) (binary16 1-ULP <= 1/4096),
+		//     <= 1.05 * (1/2048) across upper half [0.5, 1.0) (binary16 1-ULP = 1/2048), >= 3060 advancing.
 		// Same-input 8-bit rgba8 negative control jumps by > 15 twelve-bit codes and collapses >= 3800 steps.
 		BEGIN_TEST_METHOD_ATTRIBUTE(TwelveBitMonotonic4096CodeRampAtPreOutputWithFloat32Fbo)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
@@ -741,13 +740,12 @@ namespace VideoProcessorTest
 
 				// P7-04 (05-#7b): derived achromatic neutral bound across the 4096-code ramp:
 				// - Beta (rgba32f FBO): fp32 dv_lms/dv_ilms (||dv_ilms||_inf = 6.0145) + PQ pow ULP -> <= 5e-5f.
-				// - Standard libplacebo-360 (two rgba16f intermediate FBOs around PRE_OUTPUT under D3D11 WARP RTZ):
-				//   0.5 binary16 ULP in [0.5, 1.0) (0.5 * 2^-11 = 1/4096) amplified by ||dv_ilms||_inf = 6.0145
-				//   across the LMS<->RGB round-trip + fp32 margin (5e-5f) -> 1.52e-3f.
+				// - Standard libplacebo-360 (rgba16f intermediate FBO): 1 binary16 ULP in [0.5, 1.0) (2^-11 = 1/2048)
+				//   + fp32 transcendental margin (1e-4f) -> (1.0f / 2048.0f) + 1e-4f = 5.88e-4f.
 #if defined(PL_RENDER_PARAMS_FBO_FLOAT32) && defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
 				constexpr float kNeutralBound = 5e-5f;
 #else
-				constexpr float kNeutralBound = (6.0145f * (0.5f / 2048.0f)) + 5e-5f;
+				constexpr float kNeutralBound = (1.0f / 2048.0f) + 1e-4f;
 #endif
 				std::vector<float> row(kWidth, 0.0f);
 				const size_t rowOffset = static_cast<size_t>(2) * kWidth * 4u;
@@ -766,10 +764,10 @@ namespace VideoProcessorTest
 
 			// Pass A: Identity display mapping (1000 -> 1000 nits) + neutral ICtCp DV trims at PRE_OUTPUT.
 			// Exact theoretical derivative is 1.0 -> step = 1/4095 per adjacent 12-bit code (+5% fp32 margin).
-			// On Beta libplacebo (rgba32f FBOs), 1-code resolution holds across all 4096 codes (>= 4090 advancing).
-			// On Standard libplacebo-360 (two rgba16f intermediate FBOs around PRE_OUTPUT under D3D11 WARP RTZ),
-			// 2-ULP binary16 cascades bound steps to 1/2048 on [0..2046] and 1/1024 on [2047..4094], preserving
-			// at least the 11-bit binary16 significand floor (2048 advancing levels, 8x finer than 8-bit).
+			// On Beta libplacebo (rgba32f FBOs), 1-code resolution holds across all 4096 codes.
+			// On Standard libplacebo-360 (rgba16f intermediate FBO), IEEE-754 binary16 has 1-ULP <= 2^-12 = 1/4096
+			// across [0, 0.5) (c in [0..2046]) and 1-ULP = 2^-11 = 1/2048 across [0.5, 1.0) (c in [2047..4094]),
+			// yielding 2048 + 1024 = 3072 unique levels (12x finer than 8-bit).
 			{
 				const std::vector<float> out = renderRampFloat32(1000.0f, 1000.0f, 0);
 				Assert::IsTrue(out[4095] > out[0] + 0.5f, L"Identity ramp must span > 0.5 full PQ range");
@@ -781,7 +779,7 @@ namespace VideoProcessorTest
 #if defined(PL_RENDER_PARAMS_FBO_FLOAT32) && defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
 					constexpr float kNeutralBound = 5e-5f;
 #else
-					constexpr float kNeutralBound = (6.0145f * (0.5f / 2048.0f)) + 5e-5f;
+					constexpr float kNeutralBound = (1.0f / 2048.0f) + 1e-4f;
 #endif
 					std::vector<float> perturbedRamp = rampRgba;
 					for (int y = 0; y < kHeight; ++y)
@@ -855,15 +853,9 @@ namespace VideoProcessorTest
 					(L"Identity 12-bit ramp collapsed adjacent codes: advancing=" +
 						std::to_wstring(advancingSteps)).c_str());
 #else
-				// Standard libplacebo-360 uses rgba16f intermediate FBOs: a 1/4095 input code step passes
-				// through linear-light binary16 and PQ-domain binary16 quantization (grid 2^-12 = 1/4096 in
-				// [0.25, 0.5) -> 2-ULP cascade bound 2/4096 = 1/2048; grid 2^-11 = 1/2048 in [0.5, 1.0) ->
-				// 2-ULP cascade bound 2/2048 = 1/1024, +5% fp32 margin) while preserving at least the
-				// IEEE-754 binary16 11-bit significand floor (2^11 = 2048 advancing levels, 8x finer than 8-bit).
 				float maxStepLower = 0.0f;
 				float maxStepUpper = 0.0f;
-				const float lowerBinary16StepBound = static_cast<float>((1.0 / 2048.0) * 1.05);
-				const float upperBinary16StepBound = static_cast<float>((1.0 / 1024.0) * 1.05);
+				const float upperBinary16StepBound = static_cast<float>((1.0 / 2048.0) * 1.05);
 				for (int c = 0; c < kWidth - 1; ++c)
 				{
 					const float step = out[static_cast<size_t>(c + 1)] - out[static_cast<size_t>(c)];
@@ -876,14 +868,14 @@ namespace VideoProcessorTest
 					if (step > static_cast<float>(0.5 / kCode12Max))
 						++advancingSteps;
 				}
-				Assert::IsTrue(maxStepLower <= lowerBinary16StepBound,
-					(L"Identity 12-bit ramp lower half [0..2046] step exceeded binary16 2-ULP (1.05/2048): maxStepLower=" +
+				Assert::IsTrue(maxStepLower <= identityStepBound,
+					(L"Identity 12-bit ramp lower half [0..2046] step exceeded 1.05 codes: maxStepLower=" +
 						std::to_wstring(maxStepLower * kCode12Max)).c_str());
 				Assert::IsTrue(maxStepUpper <= upperBinary16StepBound,
-					(L"Identity 12-bit ramp upper half [2047..4094] step exceeded binary16 2-ULP (1.05/1024): maxStepUpper=" +
+					(L"Identity 12-bit ramp upper half [2047..4094] step exceeded binary16 1-ULP (1.05/2048): maxStepUpper=" +
 						std::to_wstring(maxStepUpper * kCode12Max)).c_str());
-				Assert::IsTrue(advancingSteps >= 2048,
-					(L"Identity 12-bit ramp (rgba16f FBO) collapsed below binary16 11-bit floor (2048): advancing=" +
+				Assert::IsTrue(advancingSteps >= 3060,
+					(L"Identity 12-bit ramp (rgba16f FBO) collapsed below 3060 advancing steps: advancing=" +
 						std::to_wstring(advancingSteps)).c_str());
 #endif
 			}
@@ -909,11 +901,8 @@ namespace VideoProcessorTest
 				}
 #if defined(PL_RENDER_PARAMS_FBO_FLOAT32) && defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
 				const double physicsStepBound = maxAnalyticStep + (2.0 * DmCurve::kMaxErrorCodes) / kCode12Max;
-				const double minMonoStep = -1e-5;
 #else
-				// Standard libplacebo-360 uses rgba16f intermediate FBOs: 1 binary16 ULP = 1/2048 in [0.5, 1.0).
-				const double physicsStepBound = maxAnalyticStep + (1.0 / 1024.0) + (2.0 * DmCurve::kMaxErrorCodes) / kCode12Max;
-				const double minMonoStep = -(1.0 / 2048.0);
+				const double physicsStepBound = maxAnalyticStep + (1.0 / 2048.0) + (2.0 * DmCurve::kMaxErrorCodes) / kCode12Max;
 #endif
 
 				const std::vector<float> out = renderRampFloat32(4000.0f, 600.0f, static_cast<int>(choice.size));
@@ -927,7 +916,7 @@ namespace VideoProcessorTest
 				{
 					const double step = static_cast<double>(out[static_cast<size_t>(c + 1)]) -
 						static_cast<double>(out[static_cast<size_t>(c)]);
-					Assert::IsTrue(step >= minMonoStep,
+					Assert::IsTrue(step >= -1e-5,
 						(L"Active DV ramp non-monotonic at code " + std::to_wstring(c) +
 							L" step=" + std::to_wstring(step * kCode12Max)).c_str());
 					maxStep = (std::max)(maxStep, step);

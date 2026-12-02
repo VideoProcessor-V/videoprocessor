@@ -2,6 +2,7 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/modules/control/diagnostics/CrashState.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 #include <DebugLog.h>
 
 #include <atomic>
@@ -15,23 +16,10 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 // state (N).txt" (newest 10) when a run does not exit cleanly.
 namespace
 {
-	std::string TempFolder(const char* name)
+	VpvTestSupport::ScopedTempDir TempFolder(const char* name)
 	{
-		char base[MAX_PATH] = {};
-		GetTempPathA(MAX_PATH, base);
-		const std::string folder = std::string(base) + "vp-crash-state-" + name;
-		CreateDirectoryA(folder.c_str(), nullptr);
-		WIN32_FIND_DATAA found{};
-		const HANDLE search = FindFirstFileA((folder + "\\*").c_str(), &found);
-		if (search != INVALID_HANDLE_VALUE)
-		{
-			do
-				if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-					DeleteFileA((folder + "\\" + found.cFileName).c_str());
-			while (FindNextFileA(search, &found));
-			FindClose(search);
-		}
-		return folder;
+		const std::string prefix = std::string("vp-crash-state-") + name;
+		return VpvTestSupport::ScopedTempDir(prefix.c_str());
 	}
 
 	bool Exists(const std::string& path)
@@ -65,7 +53,8 @@ namespace VideoProcessorTest
 	public:
 		TEST_METHOD(LeftoverIsKeptNumberedAndTheOldestPruned)
 		{
-			const std::string folder = TempFolder("keep");
+			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("keep");
+			const std::string& folder = tempDir.path;
 			Assert::IsTrue(CrashState::PreserveLeftover(folder).empty(), L"nothing left over: nothing kept");
 			std::ofstream(folder + "\\crash-state.txt") << "first";
 			std::ofstream(folder + "\\crash-state.dmp") << "dump";
@@ -92,7 +81,8 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(CleanExitDeletesTheStateAnUncleanOneLeavesIt)
 		{
-			const std::string folder = TempFolder("rolling");
+			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("rolling");
+			const std::string& folder = tempDir.path;
 			LogRingScope logRing;
 			DebugLog::Log("crash state test marker %d", 42);
 			{
@@ -126,7 +116,8 @@ namespace VideoProcessorTest
 		// have its live state filed as a crash by another instance's start.
 		TEST_METHOD(UnlockedInstanceIsNeverKeptAsAFalseCrash)
 		{
-			const std::string folder = TempFolder("unlocked");
+			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("unlocked");
+			const std::string& folder = tempDir.path;
 			const unsigned long id = 4242;
 			// Something else holds the lock name exclusively: the recorder cannot take it.
 			const std::string lockPath = folder + "\\" + CrashState::InstanceFileName(id, ".lock");
@@ -151,7 +142,8 @@ namespace VideoProcessorTest
 		// crash with the recent lines of the last periodic write.
 		TEST_METHOD(HandlerWriteDoesNotBlockOnAHeldWriterLock)
 		{
-			const std::string folder = TempFolder("handler");
+			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("handler");
+			const std::string& folder = tempDir.path;
 			std::atomic<bool> block{ false };
 			std::atomic<bool> entered{ false };
 			CrashState::Recorder recorder;
@@ -234,7 +226,8 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(MinidumpIsWrittenBesideTheState)
 		{
-			const std::string folder = TempFolder("dump");
+			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("dump");
+			const std::string& folder = tempDir.path;
 			CrashState::Recorder recorder;
 			recorder.Start(folder, {}, 1000);
 			Assert::IsTrue(recorder.WriteMinidump(nullptr), L"MiniDumpWriteDump succeeded");

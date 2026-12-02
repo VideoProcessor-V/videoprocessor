@@ -16,6 +16,7 @@
 #include <IRenderer.h>
 #include <RendererProfileConfig.h>
 #include <SettingsExtension.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 #include "../../../VideoProcessor-GUI/DialogExtension.h"
 
 #include <cstdio>
@@ -74,17 +75,16 @@ namespace HookLayerSettingsTest
 		// A config file with the given text (the Lib's ConfigFile loads from disk only).
 		struct TempConfig
 		{
-			std::string path;
+			VpvTestSupport::ScopedTempFile file;
+			const std::string& path;
 			ConfigFile config;
 			explicit TempConfig(const std::string& text)
+				: file(VpvTestSupport::UniqueTempPath("vp-hooklayer-settings", ".cfg"))
+				, path(file.path)
 			{
-				char temp[MAX_PATH + 1] = {};
-				GetTempPathA(MAX_PATH, temp);
-				path = std::string(temp) + "hooklayer-settings-tests.cfg";
 				{ std::ofstream(path, std::ios::trunc) << text; }
 				config.Load(path, ConfigFile::ReadPolicy::Fresh);
 			}
-			~TempConfig() { std::remove(path.c_str()); }
 		};
 
 		class MinimalRenderer : public IVideoRenderer

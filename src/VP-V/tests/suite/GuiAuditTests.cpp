@@ -5,6 +5,7 @@
 // canonicalisation and startup display-recovery quarantine.
 
 #include <DisplayTopologySession.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 
 #include <cmath>
 #include <fstream>
@@ -47,11 +48,9 @@ namespace Tests
 		TEST_METHOD(StartupRecoveryQuarantinesUnreadableRecordAndKeepsOtherKeys)
 		{
 			// The record cannot decode, so no SetDisplayConfig call is made.
-			char temporaryDirectory[MAX_PATH] = {};
-			Assert::IsTrue(GetTempPathA(ARRAYSIZE(temporaryDirectory), temporaryDirectory) > 0);
-			const std::string path = std::string(temporaryDirectory) +
-				"VideoProcessor-gui-audit-display-recovery.state";
-			DeleteFileA(path.c_str());
+			VpvTestSupport::ScopedTempFile tempFile(
+				VpvTestSupport::UniqueTempPath("vp-gui-audit-display-recovery", ".state"));
+			const std::string& path = tempFile.path;
 			{
 				std::ofstream file(path, std::ios::out | std::ios::trunc);
 				file << "# Managed by VideoProcessor.\n"
@@ -79,16 +78,13 @@ namespace Tests
 			const size_t quarantinedKey = text.find("display_recovery.v1.quarantined-");
 			Assert::IsTrue(quarantinedKey != std::string::npos);
 			Assert::IsTrue(text.find(": DEADBEEF", quarantinedKey) != std::string::npos);
-			DeleteFileA(path.c_str());
 		}
 
 		TEST_METHOD(StartupRecoveryWithoutRecordIsANoOp)
 		{
-			char temporaryDirectory[MAX_PATH] = {};
-			Assert::IsTrue(GetTempPathA(ARRAYSIZE(temporaryDirectory), temporaryDirectory) > 0);
-			const std::string path = std::string(temporaryDirectory) +
-				"VideoProcessor-gui-audit-display-recovery-empty.state";
-			DeleteFileA(path.c_str());
+			VpvTestSupport::ScopedTempFile tempFile(
+				VpvTestSupport::UniqueTempPath("vp-gui-audit-display-recovery-empty", ".state"));
+			const std::string& path = tempFile.path;
 			bool restored = true;
 			bool quarantined = true;
 			std::string error;

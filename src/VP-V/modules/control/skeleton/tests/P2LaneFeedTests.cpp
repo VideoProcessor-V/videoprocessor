@@ -699,5 +699,114 @@ namespace P2LaneFeedTestsNs
 				L"positive control: hdr.honoured matches offer-time stamp");
 			Assert::AreEqual(uint64_t(1), feed->Read().published);
 		}
+
+		// HIGH-3 (B6 M-2): compute-start stamp captured BEFORE pair estimation in MotionAheadProducer must
+		// reject stale vectors if Indicator(kFull) advances between compute-start and Offer(), and Attempt()
+		// must re-check generation_() after reading the stamp to close the TOCTOU window.
+		TEST_METHOD(ComputeStartStampMismatchBeforeOfferRejectsStalePairAndGenerationToctou)
+		{
+			// 1. Direct P2Published computeStamp mismatch between compute-start and Offer() (P1 already published):
+			{
+				FeedRig rig;
+				Assert::IsTrue(rig.PublishP1(1));
+				std::shared_ptr<P2LaneFeed> feed = rig.MakeFeed();
+				const SlotSet* p2Set = rig.table->Find(kP2VectorPair);
+				Assert::IsNotNull(p2Set);
+
+				// Capture compute-start stamp BEFORE kFull discontinuity arrives.
+				VpMotion::P2Published stalePair = Pair(1);
+				stalePair.hasComputeStamp = true;
+				stalePair.computeStamp = rig.indicator->StampOf(1);
+
+				// kFull discontinuity arrives BEFORE Offer() is called!
+				rig.indicator->Advance(VpIndicator::kFull, VpResync::Cause::LiveQueueReset, 1);
+
+				// Offer() MUST see the stale compute-start stamp and reject as Stale (never masking it with post-kFull StampOf).
+				Assert::IsTrue(feed->Offer(stalePair) == Outcome::Stale,
+					L"HIGH-3: kFull between compute-start stamp capture and Offer() must reject as Outcome::Stale");
+				Assert::IsFalse(p2Set->HonouredOf(1, nullptr),
+					L"HIGH-3: rejected pre-kFull pair must not populate P2 slot");
+				Assert::AreEqual(uint64_t(0), feed->Read().published);
+				Assert::AreEqual(uint64_t(1), feed->Read().stale);
+			}
+
+			// 2. End-to-end MotionAhead::Producer compute-start capture -> P2Slot::Publish -> P2LaneFeed::Offer:
+			{
+				FeedRig rig(6);
+				Assert::IsTrue(rig.PublishP1(1));
+				Assert::IsTrue(rig.PublishP1(2));
+				Assert::IsTrue(rig.PublishP1(3));
+				std::shared_ptr<P2LaneFeed> feed = rig.MakeFeed();
+				const SlotSet* p2Set = rig.table->Find(kP2VectorPair);
+				Assert::IsNotNull(p2Set);
+
+				auto slot = std::make_shared<VpMotion::P2Slot>(16);
+				slot->SetGeneration(1);
+				slot->SetObserver([feed](const VpMotion::P2Published& p, const MotionAhead::FlowPtr&) {
+					(void)feed->Offer(p);
+				});
+
+				MotionAhead::Producer producer;
+				producer.SetSlot(slot);
+				VpIndicator::Indicator* ind = rig.indicator.get();
+				producer.SetComputeStampSource([ind](uint64_t toSeq, VpIndicator::Stamp& out) {
+					out = ind->StampOf(toSeq);
+					return true;
+				});
+
+				auto engine = std::make_shared<MotionAhead::Producer::TestEngine>();
+				engine->job = [ind](uint64_t seq, uint64_t) {
+					// Simulate a kFull discontinuity arriving mid-estimation of pair (1->2).
+					if (seq == 2)
+						ind->Advance(VpIndicator::kFull, VpResync::Cause::LiveQueueReset, 2);
+					return true;
+				};
+				Assert::IsTrue(producer.StartForTest(engine));
+				AnalysisLumaSource emptyLuma;
+				producer.Submit(1, 1, emptyLuma, false);
+				producer.Submit(2, 1, emptyLuma, false);
+				producer.Submit(3, 1, emptyLuma, false);
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+				while (feed->Read().offered < 2 && std::chrono::steady_clock::now() < deadline)
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				producer.Stop();
+				slot->SetObserver(VpMotion::P2Slot::Observer());
+
+				const P2LaneFeed::Counters c = feed->Read();
+				Assert::AreEqual(uint64_t(2), c.offered, L"producer published pairs (1->2) and (2->3)");
+				Assert::AreEqual(uint64_t(1), c.stale, L"HIGH-3: mid-estimation kFull on pair (1->2) must reject as Stale");
+				Assert::AreEqual(uint64_t(1), c.published, L"positive control: clean pair (2->3) must publish");
+				Assert::IsFalse(p2Set->HonouredOf(2, nullptr), L"stale pair (1->2) must not be in P2 slot");
+				Assert::IsTrue(p2Set->HonouredOf(3, nullptr), L"clean pair (2->3) must be in P2 slot");
+			}
+
+			// 3. Generation TOCTOU re-check after stamp read + clean positive control:
+			{
+				FeedRig rig;
+				Assert::IsTrue(rig.PublishP1(1));
+				Assert::IsTrue(rig.PublishP1(2));
+				std::atomic<int> genCalls{ 0 };
+				std::shared_ptr<P2LaneFeed> feed = rig.MakeFeed([&genCalls]() -> uint64_t {
+					// First check at Attempt() entry sees matching gen=7; post-stamp re-check sees moved gen=8.
+					return genCalls.fetch_add(1, std::memory_order_relaxed) == 0 ? 7u : 8u;
+				});
+				VpMotion::P2Published p = Pair(1, 7u);
+				p.hasComputeStamp = true;
+				p.computeStamp = rig.indicator->StampOf(1);
+				Assert::IsTrue(feed->Offer(p) == Outcome::GenerationMoved,
+					L"HIGH-3: generation move between entry check and post-stamp check must reject as GenerationMoved");
+				Assert::AreEqual(uint64_t(1), feed->Read().generationDropped);
+				Assert::IsFalse(rig.table->Find(kP2VectorPair)->HonouredOf(1, nullptr));
+
+				// Positive control: stable generation + matching computeStamp publishes cleanly.
+				VpMotion::P2Published clean = Pair(2, 8u);
+				clean.hasComputeStamp = true;
+				clean.computeStamp = rig.indicator->StampOf(2);
+				Assert::IsTrue(feed->Offer(clean) == Outcome::Published);
+				VpIndicator::Stamp h2;
+				Assert::IsTrue(rig.table->Find(kP2VectorPair)->HonouredOf(2, &h2));
+				Assert::IsTrue(h2.era == clean.computeStamp.era && h2.v == clean.computeStamp.v);
+			}
+		}
 	};
 }

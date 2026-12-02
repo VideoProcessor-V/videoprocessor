@@ -792,6 +792,40 @@ namespace VideoProcessorTest
 				{ 60, 0.25 }, { 100, 0.45 }, { 180, 0.75 }, { 255, std::numeric_limits<double>::infinity() } }), o);
 			Assert::IsFalse(refInf.ok, L"+Inf reference level reading must be rejected by FitFluxTable");
 			Assert::IsFalse(refInf.error.empty(), L"rejected +Inf reference must report a diagnostic error");
+
+			// Negative control E: multi-sample step {0.45, NaN, 0.45} must fail closed BEFORE RobustStats::Median
+			// (avoiding std::sort UB and preventing Median from silently returning 0.45).
+			{
+				std::vector<FluxStep> multiNanSteps = makeSteps({ { 60, 0.25 }, { 100, 0.45 }, { 180, 0.75 }, { 255, 1.00 } });
+				for (FluxStep& s : multiNanSteps)
+					if (s.lpw == 100 && s.direction == StepDirection::Up)
+						s.samples = { { 1.0, 0.45 }, { 1.5, std::numeric_limits<double>::quiet_NaN() }, { 2.0, 0.45 } };
+				const FluxFit multiNan = FitFluxTable(multiNanSteps, o);
+				Assert::IsFalse(multiNan.ok, L"multi-sample {0.45, NaN, 0.45} step must be rejected before Median");
+				Assert::IsFalse(multiNan.error.empty(), L"rejected multi-sample NaN step must report a diagnostic error");
+			}
+
+			// Negative control F: NaN timestamp must fail closed BEFORE settled filtering (never silently yielding 0.0).
+			{
+				std::vector<FluxStep> nanTimeSteps = makeSteps({ { 60, 0.25 }, { 100, 0.45 }, { 180, 0.75 }, { 255, 1.00 } });
+				for (FluxStep& s : nanTimeSteps)
+					if (s.lpw == 100 && s.direction == StepDirection::Up)
+						s.samples = { { 1.0, 0.45 }, { std::numeric_limits<double>::quiet_NaN(), 0.45 }, { 2.0, 0.45 } };
+				const FluxFit nanTime = FitFluxTable(nanTimeSteps, o);
+				Assert::IsFalse(nanTime.ok, L"NaN sample timestamp must be rejected before settled filtering");
+				Assert::IsFalse(nanTime.error.empty(), L"rejected NaN-timestamp step must report a diagnostic error");
+			}
+
+			// Negative control G: negative luminance inside a multi-sample step {0.45, -0.01, 0.45} must fail closed.
+			{
+				std::vector<FluxStep> negSampleSteps = makeSteps({ { 60, 0.25 }, { 100, 0.45 }, { 180, 0.75 }, { 255, 1.00 } });
+				for (FluxStep& s : negSampleSteps)
+					if (s.lpw == 100 && s.direction == StepDirection::Up)
+						s.samples = { { 1.0, 0.45 }, { 1.5, -0.01 }, { 2.0, 0.45 } };
+				const FluxFit negSample = FitFluxTable(negSampleSteps, o);
+				Assert::IsFalse(negSample.ok, L"negative sample in multi-sample step must be rejected before Median");
+				Assert::IsFalse(negSample.error.empty(), L"rejected negative sample step must report a diagnostic error");
+			}
 		}
 
 		// -------------------------------------------------- the LED run

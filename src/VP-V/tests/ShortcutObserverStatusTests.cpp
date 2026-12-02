@@ -14,6 +14,7 @@
 #include <VP-V/core/FallbackStatus.h>
 #include <VP-V/gui/ShortcutObserverStatus.h>
 #include <VP-V/gui/VpStatusAdapter.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 
 #include <fstream>
 #include <string>
@@ -87,17 +88,14 @@ namespace ShortcutObserverStatusTest
 		// A configuration file with `text`, read fresh (not from the cache) the way the dialog reads one.
 		ConfigFile LoadText(const std::string& text)
 		{
-			char base[MAX_PATH] = {};
-			GetTempPathA(MAX_PATH, base);
-			const std::string folder = std::string(base) + "vp-shortcut-observer-status";
-			CreateDirectoryA(folder.c_str(), nullptr);
-			const std::string path = folder + "\\settings.cfg";
+			VpvTestSupport::ScopedTempFile tempFile(
+				VpvTestSupport::UniqueTempPath("vp-shortcut-observer-status", ".cfg"));
 			{
-				std::ofstream file(path, std::ios::binary | std::ios::trunc);
+				std::ofstream file(tempFile.path, std::ios::binary | std::ios::trunc);
 				file << text;
 			}
 			ConfigFile config;
-			Assert::IsTrue(config.Load(path, ConfigFile::ReadPolicy::Fresh));
+			Assert::IsTrue(config.Load(tempFile.path, ConfigFile::ReadPolicy::Fresh));
 			return config;
 		}
 	}

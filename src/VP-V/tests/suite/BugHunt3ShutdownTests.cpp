@@ -23,6 +23,7 @@
 #include <VP-V/modules/drive/projector_control/ProjectorDriver.h>
 
 #include <VP-V/tests/support/LedDriveTestSupport.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 
 #include <atomic>
 #include <chrono>
@@ -95,23 +96,10 @@ namespace
 			HWND_MESSAGE, nullptr, windowClass.hInstance, nullptr);
 	}
 
-	std::string TempFolder(const char* name)
+	VpvTestSupport::ScopedTempDir TempFolder(const char* name)
 	{
-		char base[MAX_PATH] = {};
-		GetTempPathA(MAX_PATH, base);
-		const std::string folder = std::string(base) + "vp-hunt3-" + name;
-		CreateDirectoryA(folder.c_str(), nullptr);
-		WIN32_FIND_DATAA found{};
-		const HANDLE search = FindFirstFileA((folder + "\\*").c_str(), &found);
-		if (search != INVALID_HANDLE_VALUE)
-		{
-			do
-				if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-					DeleteFileA((folder + "\\" + found.cFileName).c_str());
-			while (FindNextFileA(search, &found));
-			FindClose(search);
-		}
-		return folder;
+		const std::string prefix = std::string("vp-hunt3-") + name;
+		return VpvTestSupport::ScopedTempDir(prefix.c_str());
 	}
 
 	bool Exists(const std::string& path) { return GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
@@ -517,7 +505,8 @@ namespace VideoProcessorTest
 		// instance's leftover is kept (and counted).
 		TEST_METHOD(CrashStateFilesArePerInstance)
 		{
-			const std::string folder = TempFolder("instances");
+			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("instances");
+			const std::string& folder = tempDir.path;
 			CrashState::Recorder first, second;
 			Assert::IsTrue(first.Start(folder, [] { return std::vector<std::string>{ "first" }; }, 100, 101));
 			Assert::IsTrue(second.Start(folder, [] { return std::vector<std::string>{ "second" }; }, 100, 202));
@@ -544,7 +533,8 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(KilledInstanceLeftoverIsKeptButALiveOneIsNot)
 		{
-			const std::string folder = TempFolder("killed");
+			const VpvTestSupport::ScopedTempDir tempDir = TempFolder("killed");
+			const std::string& folder = tempDir.path;
 			// A leftover of an instance that is gone (no lock held) and of the
 			// single name earlier versions used.
 			std::ofstream(folder + "\\" + CrashState::InstanceFileName(777, ".txt")) << "killed";

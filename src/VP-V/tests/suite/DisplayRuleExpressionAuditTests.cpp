@@ -10,6 +10,7 @@
 #include <StateVariables.h>
 #include <VideoState.h>
 #include <microsoft_directshow/MadVRShaderLoader.h>
+#include <VP-V/tests/support/UniqueTempPath.h>
 
 #include <algorithm>
 #include <cmath>
@@ -51,15 +52,14 @@ namespace
 
 	struct TemporaryConfig
 	{
-		std::string path;
+		VpvTestSupport::ScopedTempFile file;
+		const std::string& path;
 		explicit TemporaryConfig(const char* name, const std::string& contents)
+			: file(VpvTestSupport::UniqueTempPath("vp-display-rule", (std::string("-") + name).c_str()))
+			, path(file.path)
 		{
-			char directory[MAX_PATH] = {};
-			Assert::IsTrue(GetTempPathA(ARRAYSIZE(directory), directory) > 0);
-			path = std::string(directory) + name;
 			std::ofstream(path, std::ios::out | std::ios::trunc) << contents;
 		}
-		~TemporaryConfig() { DeleteFileA(path.c_str()); }
 	};
 }
 
