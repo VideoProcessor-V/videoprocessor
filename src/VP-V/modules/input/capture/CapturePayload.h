@@ -21,6 +21,7 @@
 // C++14.
 
 #include <VideoFrameEncoding.h>
+#include <VP-V/modules/input/signal/DvFidelityMetadata.h>
 
 #include <cstddef>
 #include <memory>
@@ -59,6 +60,9 @@ namespace Vpv
 			// propagated into SourceRing::Entry so queued P13 GPU unpack honors Cause::FullRangeYuv and DV_FULL_BODY.
 			bool rawFullRange = false;
 			bool rawBt2020 = false;
+			// Tier 1 DV fidelity metadata extension (scene_refresh_flag, L9 custom primaries, separate L8 trims, L3 offsets).
+			bool hasDvFidelity = false;
+			DvFidelity::FrameExtension dvFidelity;
 		};
 
 		inline int EncodeSourceRangeOverride(const std::string& sourceRange) noexcept

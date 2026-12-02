@@ -187,6 +187,9 @@ inline void VpvDumpRendererSettings(const RendererSettings& s, std::ostream& o)
 	Put(o, "dvToneMapping", s.dvToneMapping);
 	Put(o, "dvCompareCaptureFolder", s.dvCompareCaptureFolder);
 	Put(o, "dvTunnelFixes", s.dvTunnelFixes);
+	// Declared at file scope in VpvRendererSettings.h (this header is included inside an anonymous namespace
+	// in LibplaceboVideoRenderer.cpp, so out-of-line helpers must not be declared here).
+	::VpvRendererSettings::PutDvFidelity(o, s.dvFidelity);
 	Put(o, "dejudderPulldown", s.dejudderPulldown);
 	Put(o, "dejudderPixelTrustLo", s.dejudderPixelTrustLo);
 	Put(o, "dejudderPixelTrustHi", s.dejudderPixelTrustHi);

@@ -22,7 +22,12 @@
     "tools": [],
     "config_keys": [
       "dv_display_mapping",
-      "dv_trims"
+      "dv_trims",
+      "dv_l8_targets",
+      "dv_l8_gamut_match",
+      "dv_l254_trim_level",
+      "dv_trims_ictcp_hue",
+      "dv_trims_tone_chroma"
     ],
     "upstream_modules": [
       "colour.sdr_tone_shape"

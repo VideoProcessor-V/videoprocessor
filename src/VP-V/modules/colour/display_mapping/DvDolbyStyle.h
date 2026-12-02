@@ -40,6 +40,7 @@
 // around the trims and the curve continues above the scene peak with its end slope.
 #include <VP-V/modules/colour/display_mapping/DvMath.h>
 #include <VP-V/modules/colour/display_mapping/DvTrimSelection.h>
+#include <VP-V/modules/colour/display_mapping/DvHostFidelity.h>
 
 #include <algorithm>
 #include <cmath>
@@ -73,6 +74,8 @@ namespace DvDolbyStyle
 
 		double Core(double x) const { return (c1 + c2 * x) / (1.0 + c3 * x); }
 		double Slope(double x) const { const double d = 1.0 + c3 * x; return (c2 - c1 * c3) / (d * d); }
+		DvFidelity::ToneCurveParams ToToneCurveParams() const { return { !identity, sMin, sMax, tMin, tMax, c1, c2, c3, Slope(sMin), Slope(sMax) }; }
+		double InverseMap(double y) const { return DvFidelity::InverseToneMapIntensity(ToToneCurveParams(), y); }
 
 		double Map(double x) const
 		{
@@ -152,16 +155,21 @@ namespace DvDolbyStyle
 		return c;
 	}
 
-	// The curve for a DM and a target (nits). Source anchors: static mastering sourceMinPq (matching
-	// DolbyVisionLuminancePolicy + GPU MapLut, W23-DV-M2) and L1 scene avg/max when present, else sourceMaxPq.
-	inline Curve ForDm(const DolbyVisionTunnelFrameMetadata& dm, double targetMinNits, double targetMaxNits)
+	// T1.4: ITU-R BT.2035 0.05-nit black floor bounds per-scene L1+L3 min_pq against fog/veil crush.
+	constexpr double kSceneMinAdaptCeilingNits = 0.05;
+	inline double BoundedSceneMinPq(const DolbyVisionTunnelFrameMetadata& dm, const DvFidelity::FrameExtension* ext = nullptr) { return DvFidelity::ComputeBoundedSceneMinPq(dm, ext); }
+
+	// The curve for a DM and a target (nits). Base: static sourceMinPq (W23-DV-M2) + L1 scene avg/max when present, else
+	// sourceMaxPq. R2-FIX-DVFID: sceneMin (dv_l3_scene_min) = the bounded per-scene black and L1 + L3 (T1.4).
+	inline Curve ForDm(const DolbyVisionTunnelFrameMetadata& dm, double targetMinNits, double targetMaxNits, const DvFidelity::FrameExtension* ext = nullptr, bool sceneMin = false)
 	{
-		const double sMin = dm.sourceMinPq / 4095.0;
+		const double sMin = sceneMin ? BoundedSceneMinPq(dm, ext) : dm.sourceMinPq / 4095.0;
 		double sMax = dm.sourceMaxPq / 4095.0, sAvg = 0.0;
-		if (dm.hasSceneMetadata && dm.sceneMaxPq > dm.sceneMinPq)
+		const DvFidelity::EffectiveL1 eff = DvSignalLevels::ComputeEffectiveL1(dm, sceneMin ? ext : nullptr);
+		if (sceneMin ? (eff.valid && eff.maxPq > eff.minPq) : (dm.hasSceneMetadata && dm.sceneMaxPq > dm.sceneMinPq))
 		{
-			sMax = dm.sceneMaxPq / 4095.0;
-			sAvg = dm.sceneAvgPq / 4095.0;
+			sMax = (sceneMin ? eff.maxPq : dm.sceneMaxPq) / 4095.0;
+			sAvg = (sceneMin ? eff.avgPq : dm.sceneAvgPq) / 4095.0;
 		}
 		return Build(sMin, sAvg, sMax, DolbyVisionTrims::PqFromNits(targetMinNits), DolbyVisionTrims::PqFromNits(targetMaxNits));
 	}
@@ -242,7 +250,8 @@ namespace DvDolbyStyle
 	// target peak, chroma (Ct, Cp) by saturation gain x per-hue gain x (I'/I)^chroma_weight,
 	// rotated by the per-hue vector. Below-black parts are carried around unchanged; a result
 	// that would push an in-range channel below black has its chroma reduced (bisection).
-	inline void ApplyPixelIctcp(double rgb[3], const DvTrimSelection::ExtParams& p, const IctcpSignal& is)
+	// R2-FIX-DVFID H1: toneCurve (dv_trims_tone_chroma) = T2.1; ictcpHue (dv_trims_ictcp_hue) = T2.2; both off = the base.
+	inline void ApplyPixelIctcp(double rgb[3], const DvTrimSelection::ExtParams& p, const IctcpSignal& is, const Curve* toneCurve = nullptr, bool ictcpHue = false)
 	{
 		const DolbyVisionTrims::Signal& s = is.signal;
 		double L[3], pos[3], carry[3];
@@ -262,20 +271,21 @@ namespace DvDolbyStyle
 		const double t = ictcp[0] / peakPq;
 		const double t2 = DvTrimSelection::Curve(t, p, DolbyVisionTrims::kOffsetFadePq / peakPq);
 		const double I2 = t2 * peakPq;
-		// Hue (for the per-hue vectors): the RGB hexagon of the linear chroma, as the L2 path.
-		const double Y = s.kr * pos[0] + s.kg * pos[1] + s.kb * pos[2];
-		double C[3] = { pos[0] - Y, pos[1] - Y, pos[2] - Y }, hx = 0.0, hy = 0.0, degrees = 0.0;
-		double hueSat = 1.0, turn = 0.0;
+		double hueSat = 1.0, deltaRad = 0.0;
 		const bool sat = !DvTrimSelection::SatVectorNeutral(p), rotate = !DvTrimSelection::HueVectorNeutral(p);
-		if ((sat || rotate) && DvTrimSelection::HueOf(C, hx, hy, degrees))
+		if (ictcpHue)
+			DvFidelity::IctcpHueEval(ictcp[1], ictcp[2], p.saturation, p.hueDegrees, sat, rotate, hueSat, deltaRad);
+		else
+			DvHostFidelity::RgbHexagonHueEval(pos, s.kr, s.kg, s.kb, p.saturation, p.hueDegrees, sat, rotate, hueSat, deltaRad);
+		double ratio = I2 / ictcp[0];
+		if (toneCurve)
 		{
-			if (sat) hueSat = DvTrimSelection::HueInterp(p.saturation, degrees);
-			if (rotate) turn = DvTrimSelection::HueInterp(p.hueDegrees, degrees);
+			const DvFidelity::ToneCurveParams tc = toneCurve->ToToneCurveParams();
+			ratio = DvFidelity::ChromaWeightRatio(ictcp[0], I2, &tc);
 		}
-		const double ratio = I2 / ictcp[0];
 		const double gain = DolbyVisionTrims::Clamp(p.base.saturationGain * hueSat *
 			(p.base.chromaWeight == 0.0 ? 1.0 : std::pow(ratio > 1e-6 ? ratio : 1e-6, p.base.chromaWeight)), 0.0, 2.0);
-		const double a = turn * DvTrimSelection::kPi / 180.0, ca = std::cos(a), sa = std::sin(a);
+		const double ca = std::cos(deltaRad), sa = std::sin(deltaRad);
 		const double ct = ictcp[1] * ca - ictcp[2] * sa, cp = ictcp[1] * sa + ictcp[2] * ca;
 		double k = gain, out[3];
 		{
@@ -361,7 +371,7 @@ namespace DvDolbyStyle
 	};
 
 	inline ReferenceConditions Conditions(const DolbyVisionTunnelFrameMetadata& dm, const DvTrimSelection::Selection& trims,
-		bool dolbyStyle, const std::string& curveName)
+		bool dolbyStyle, const std::string& curveName, const DvFidelity::FrameExtension* ext = nullptr)
 	{
 		ReferenceConditions r;
 		r.valid = dm.valid;
@@ -371,9 +381,11 @@ namespace DvDolbyStyle
 		r.trimApplied = trims.apply;
 		auto targetOf = [&](int index, double& minNits, double& maxNits)
 		{
-			if (index < 0 || index >= dm.trimCount)
+			const bool fromExt = trims.l8FromExtension && ext != nullptr;
+			const int limit = fromExt ? static_cast<int>(ext->l8TrimCount) : static_cast<int>(dm.trimCount);
+			if (index < 0 || index >= limit)
 				return false;
-			const auto& t = dm.trims[index];
+			const auto& t = fromExt ? ext->l8Trims[index] : dm.trims[index];
 			if (t.level == 2)
 			{
 				maxNits = DolbyVisionTrims::NitsFromPq(t.targetMaxPq / 4095.0);
@@ -386,7 +398,7 @@ namespace DvDolbyStyle
 				minNits = DolbyVisionTrims::NitsFromPq(td->minPq / 4095.0);
 				return true;
 			}
-			const int pq = DvTrimSelection::PredefinedTargetMaxPq(t.targetDisplayIndex);
+			const int pq = DvTrimSelection::PredefinedTargetMaxPq(t.targetDisplayIndex, trims.l8Cmv40);
 			if (pq < 0)
 				return false;
 			maxNits = DolbyVisionTrims::NitsFromPq(pq / 4095.0);

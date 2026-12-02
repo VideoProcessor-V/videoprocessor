@@ -18,6 +18,7 @@
 #include "Cam16Uniforms.h"
 #include "RoomLight.h"
 #include <VP-V/modules/colour/display_mapping/DvMath.h>
+#include <VP-V/modules/input/signal/DvFidelityMetadata.h>
 
 #include <algorithm>
 #include <cmath>
@@ -59,6 +60,7 @@ namespace AppearanceStage
 		bool signalPq = false;                 // the output transfer is PQ (else a power-law gamma)
 		double outputGamma = 2.4;
 		bool l11ReferenceMode = false;         // the picture carries the L11 reference-mode flag
+		uint8_t l11Whitepoint = 0;             // T2.4: L11 intended whitepoint code (0 = D65/default, 1..15 = 6504+wp*375K)
 		bool honourL11 = true;                 // appearance_honour_l11
 		double rgbToXyz[9] = {};               // output primaries, white Y = 1 (row-major); BT.709 / D65 until set
 		bool calibrationLutBefore = false;     // FIX1 MUST 2: libplacebo applies a calibration LUT before this pass (target.lut)
@@ -169,7 +171,7 @@ namespace AppearanceStage
 		p.push_back({ "apx_gamma", in.outputGamma });
 		p.push_back({ "apx_trc_kind", static_cast<double>(in.transferKind) });
 		p.push_back({ "apx_trc_param", in.transferParam });
-		p.push_back({ "apx_knee", std::min(0.5, std::max(0.0, in.toeKnee)) });   // FIX1 SHOULD 3: gamma_boost_knee, not a fixed 0
+		p.push_back({ "apx_knee", (std::min)(0.5, (std::max)(0.0, in.toeKnee)) });   // FIX1 SHOULD 3: gamma_boost_knee, not a fixed 0
 		for (int i = 0; i < 9; ++i)
 			p.push_back({ mat[i], in.rgbToXyz[i] });
 		// NIT 1: the inverse is published so the shader does not invert per pixel. Singular: the BT.709 inverse.
@@ -248,12 +250,16 @@ namespace AppearanceStage
 		ui.veilNits = d.room.veilNits;
 		ui.strength = in.strength;
 		WhiteXyz(in.rgbToXyz, ui.whiteXyz);   // FIX1 SHOULD 3: the output's own white
+		const int wpCct = (in.honourL11 && in.l11Whitepoint > 0) ? DvFidelity::L11WhitepointCct(in.l11Whitepoint) : 0;
+		ui.hasReferenceWhiteXyz = wpCct > 0 && DvFidelity::L11WhitepointXyz(in.l11Whitepoint, ui.referenceWhiteXyz);
 		d.uniforms = Cam16::PackUniforms(ui);
 		d.huntGain = HuntChromaGain(ui, in.rgbToXyz);
 		d.huntScale = HuntScale(in.trimApplied, in.trimSaturationGain, d.huntGain);
 		d.parameters = ShaderParameters(d.uniforms, in, d.huntScale);
 		d.active = d.uniforms.strength > 0.0f;
-		d.status = std::string("appearance on: ") + d.room.status + (in.screenWhiteMeasured ? "" : " (screen white not measured)");
+		d.status = std::string("appearance on: ") + d.room.status
+			+ (ui.hasReferenceWhiteXyz ? (" (L11 whitepoint " + std::to_string(wpCct) + "K)") : "")
+			+ (in.screenWhiteMeasured ? "" : " (screen white not measured)");
 		return d;
 	}
 }

@@ -21,6 +21,7 @@
 #include <vprenderer/DetailPulse.h>
 #include <vprenderer/EdgeBlanking.h>
 #include <vprenderer/TextureRestore.h>
+#include "../../input/signal/DvFidelitySwitches.h"
 
 namespace VpvRenderer
 {
@@ -112,6 +113,7 @@ namespace VpvRenderer
 		// SDR alignment probe, the grey SDR exit, the loss limit in source pictures
 		// and L2 trims before L8 (CRGBDolbyVisionTunnelFormatter). Off = before them.
 		bool dvTunnelFixes = true;
+		DvFidelity::Switches dvFidelity;   // R2-FIX-DVFID H1 (115 COLOUR 23): dv_l1_authority ... dv_resync_relatch, each its own switch, off until judged
 		// Pulldown detection (owner 2026-10-14, off): film carried in a faster
 		// signal by repeated frames is found and shown at its film rate.
 		bool dejudderPulldown = false;

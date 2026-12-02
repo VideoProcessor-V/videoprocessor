@@ -147,6 +147,7 @@ namespace
 	struct ParsedPacket
 	{
 		DolbyVisionTunnelFrameMetadata metadata;
+		DvFidelity::FrameExtension fidelity;
 		uint8_t affectedId = 0;
 		uint8_t currentId = 0;
 		bool noMetadata = false;
@@ -184,6 +185,9 @@ namespace
 	//       saturation_gain, ms_weight(signed)                     = 13 bytes
 	//       [+ target_mid_contrast, clip_trim] [+ 6 saturation] [+ 6 hue]
 	// A short/odd trim block is skipped; it never rejects the DM.
+	// R2-FIX-DVFID M6: the tunnel carries 16-bit containers only (L2 = 14+ bytes, L8 = 13+ bytes), so this is the base
+	// parse, unchanged: no RPU bit-packed decode and no length heuristic here (DvFidelity::ParseTrimPayload is for an
+	// RPU source). A block too short for the container is skipped and logged once per title (the first-trim log line).
 	bool ParseTrim(const uint8_t* payload, size_t length, uint8_t level,
 		DolbyVisionTunnelFrameMetadata::Trim& trim)
 	{
@@ -350,7 +354,9 @@ namespace
 		if (dm[60] != 12 || (dm[61] != 0 && dm[61] != 2))
 			return false; // This unpacker accepts 12-bit opponent color only.
 		DolbyVisionTunnelFrameMetadata parsed;
+		DvFidelity::FrameExtension parsedFidelity;
 		parsed.valid = true;
+		parsedFidelity.sceneRefreshFlag = (dm[1] & 0x01U) != 0;   // T1.1: ETSI Table 3 scene_refresh_flag
 		parsed.fullRange = dm[63] != 0;
 		parsed.sourceMinPq = ReadUnsigned16(dm + 64);
 		parsed.sourceMaxPq = ReadUnsigned16(dm + 66);
@@ -375,6 +381,7 @@ namespace
 		size_t extension = 71;
 		DolbyVisionTunnelFrameMetadata::Trim l8Trims[DolbyVisionTunnelFrameMetadata::kMaxTrims];
 		uint8_t l8Count = 0; // Bug hunt 2026-10-17: L8 after L2, see below
+		bool l9Seen = false;   // R2-FIX-DVFID: the first L9 block's custom primaries (as the metadata extension's first-block rule)
 		for (unsigned block = 0; block < dm[70]; ++block)
 		{
 			if (length - extension < 5)
@@ -422,6 +429,19 @@ namespace
 					parsed.trimOverflow = true;
 				else if (ParseTrim(payload, payloadLength, level, l8Trims[l8Count]))
 					++l8Count;
+				// R2-FIX-DVFID: every L8 block also goes to the DV-FID sidecar's own store (16 slots, never crowded by L2); read
+				// only with dv_l8_targets on. dm.trims[] above is the base's, unchanged.
+				if (level == 8)
+				{
+					DolbyVisionTunnelFrameMetadata::Trim sidecarL8;
+					if (ParseTrim(payload, payloadLength, 8, sidecarL8))
+					{
+						if (parsedFidelity.l8TrimCount >= DvFidelity::FrameExtension::kMaxL8Trims)
+							parsedFidelity.l8TrimOverflow = true;
+						else
+							parsedFidelity.l8Trims[parsedFidelity.l8TrimCount++] = sidecarL8;
+					}
+				}
 			}
 			if (level == 1)
 			{
@@ -445,8 +465,27 @@ namespace
 				ParseL6(dm + extension + 5, payloadLength, parsed);
 			else if (level == 11 && !parsed.hasL11)
 				ParseL11(dm + extension + 5, payloadLength, parsed);
-			else if (metadataExtension)   // levels this parser does not handle (DolbyVisionMetadataExtension.h)
-				metadataExtension->ParseExtensionBlock(level, dm + extension + 5, payloadLength, parsed);
+			else
+			{
+				// R2-FIX-DVFID H1: L3 / L254 and L9's custom primaries go to the DV-FID sidecar only; the DM itself is the
+				// base's (L9's index still comes from the metadata extension, dv_tunnel_fixes, exactly as before).
+				if (level == 3)
+					DvSignalLevels::ParseL3(dm + extension + 5, payloadLength, parsedFidelity);
+				else if (level == 254)
+					DvFidelity::ParseL254Block(dm + extension + 5, payloadLength, parsedFidelity);
+				else if (level == 9 && !l9Seen && (payloadLength == 1 || payloadLength == 17))
+				{
+					l9Seen = true;
+					DvFidelity::RawPrimaries custom;
+					if (payloadLength == 17 && DvFidelity::ParseL9CustomPrimaries(dm + extension + 5, payloadLength, custom))
+					{
+						parsedFidelity.hasL9CustomPrimaries = true;
+						parsedFidelity.l9CustomPrimaries = custom;
+					}
+				}
+				if (metadataExtension)   // levels this parser does not handle (DolbyVisionMetadataExtension.h)
+					metadataExtension->ParseExtensionBlock(level, dm + extension + 5, payloadLength, parsed);
+			}
 			extension = end;
 		}
 		for (uint8_t i = 0; i < l8Count; ++i)
@@ -459,6 +498,7 @@ namespace
 			parsed.trims[parsed.trimCount++] = l8Trims[i];
 		}
 		result.metadata = parsed;
+		result.fidelity = parsedFidelity;
 		return true;
 	}
 
@@ -796,7 +836,10 @@ void VpvDolbyVisionTunnelFormatter::OnVideoState(VideoStateComPtr& state)
 	m_haveDiagnosticIds = false;
 	m_seenExtensionLevels.fill(false);
 	m_metadata = {};
+	m_fidelity = {};
+	m_currentPictureSceneRefresh = false;
 	m_pendingMetadata = {};
+	m_pendingFidelity = {};
 	m_hasPendingMetadata = false;
 	m_pendingAffectedId = 0;
 	m_pendingCurrentId = 0;
@@ -1010,6 +1053,7 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 		return FrameResult::REJECTED;
 	const auto* source = static_cast<const uint8_t*>(frame.GetData());
 	const uint64_t counter = frame.GetCounter(); // audit 2026-10-16
+	m_currentPictureSceneRefresh = false;
 	// EOS changes the immediate next picture to SDR even when its packet
 	// has no metadata body. A source counter gap can skip that picture, but
 	// every later captured picture is still beyond the HDR stream boundary.
@@ -1017,8 +1061,10 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 		frame.GetCounter() > m_endOfStreamAfterCounter)
 	{
 		m_metadata = {};
+		m_fidelity = {};
 		m_hasActiveMetadataId = false;
 		m_hasPendingMetadata = false;
+		m_pendingFidelity = {};
 		m_hasEndOfStream = false;
 		m_tunnelConfirmed = false;
 		m_sdrSuspect = false; // audit 2026-10-16
@@ -1032,6 +1078,9 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 		frame.GetCounter() == m_pendingAfterCounter + 1U)
 	{
 		m_metadata = m_pendingMetadata;
+		m_fidelity = m_pendingFidelity;
+		m_currentPictureSceneRefresh = m_fidelity.sceneRefreshFlag;
+		m_pendingFidelity = {};
 		m_activeMetadataId = m_pendingAffectedId;
 		m_hasActiveMetadataId = true;
 		m_hasPendingMetadata = false;
@@ -1145,6 +1194,9 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 				DebugLog::Log("Dolby Vision RGB tunnel: %llu pictures since the last valid header; 4-bit metadata IDs may have wrapped, cached DM discarded until fresh DM",
 					static_cast<unsigned long long>(counter - m_lastHeaderCounter));
 			m_metadata = {};
+			m_fidelity = {};
+			m_pendingFidelity = {};
+			m_currentPictureSceneRefresh = false;
 			m_hasActiveMetadataId = false;
 			m_hasPendingMetadata = false;
 			++m_idAmbiguityResets;
@@ -1175,21 +1227,29 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 			if (parsed.currentId == m_pendingAffectedId)
 			{
 				m_metadata = m_pendingMetadata;
+				m_fidelity = m_pendingFidelity;
+				m_currentPictureSceneRefresh = m_fidelity.sceneRefreshFlag;
+				m_pendingFidelity = {};
 				m_activeMetadataId = m_pendingAffectedId;
 				m_hasActiveMetadataId = true;
 				m_hasPendingMetadata = false;
 			}
 			else if (parsed.currentId != m_pendingCurrentId)
+			{
 				m_hasPendingMetadata = false;
+				m_pendingFidelity = {};
+			}
 		}
 		if (m_hasActiveMetadataId && parsed.currentId != m_activeMetadataId)
 		{
 			m_metadata = {};
+			m_fidelity = {};
 			m_hasActiveMetadataId = false;
 		}
 		if (parsed.endOfStream)
 		{
 			m_hasPendingMetadata = false;
+			m_pendingFidelity = {};
 			m_endOfStreamAfterCounter = frame.GetCounter();
 			m_hasEndOfStream = true;
 		}
@@ -1354,12 +1414,15 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 		else if (parsed.affectedId == parsed.currentId)
 		{
 			m_metadata = parsed.metadata;
+			m_fidelity = parsed.fidelity;
+			m_currentPictureSceneRefresh = parsed.fidelity.sceneRefreshFlag;
 			m_activeMetadataId = parsed.currentId;
 			m_hasActiveMetadataId = true;
 		}
 		else if (!parsed.endOfStream)
 		{
 			m_pendingMetadata = parsed.metadata;
+			m_pendingFidelity = parsed.fidelity;
 			m_pendingAffectedId = parsed.affectedId;
 			m_pendingCurrentId = parsed.currentId;
 			m_pendingAfterCounter = frame.GetCounter();
@@ -1418,6 +1481,9 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 		if (m_tunnelConfirmed && m_missingPacketFrames >= m_packetLossLimit && !keepPastLossLimit)
 		{
 			m_metadata = {};
+			m_fidelity = {};
+			m_pendingFidelity = {};
+			m_currentPictureSceneRefresh = false;
 			m_hasActiveMetadataId = false;
 			m_hasPendingMetadata = false;
 		}
@@ -1435,6 +1501,9 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 		if (m_metadataExtension->OnPicture(picture))
 		{
 			m_metadata = {};
+			m_fidelity = {};
+			m_pendingFidelity = {};
+			m_currentPictureSceneRefresh = false;
 			m_hasActiveMetadataId = false;
 			m_hasPendingMetadata = false;
 		}
@@ -1462,6 +1531,9 @@ VpvDolbyVisionTunnelFormatter::AnalyzeFrame(const VideoFrame& frame)
 				static_cast<double>(counter - m_sdrSuspectStartCounter + 1) / m_frameRate,
 				m_frameRate);
 			m_metadata = {};
+			m_fidelity = {};
+			m_pendingFidelity = {};
+			m_currentPictureSceneRefresh = false;
 			m_hasActiveMetadataId = false;
 			m_hasPendingMetadata = false;
 			m_hasEndOfStream = false;
@@ -1696,6 +1768,7 @@ struct VpvDvTunnelSession::State
 	std::unique_ptr<VpvDolbyVisionTunnelFormatter> formatter;
 	VideoStateComPtr videoState;
 	std::atomic<bool> fixesWanted{ true };
+	std::atomic<bool> fidelityWanted{ false };   // R2-FIX-DVFID L2: any DV-FID switch on (else no sidecar per frame)
 
 	VpvDolbyVisionTunnelFormatter& EnsureFormatterLocked(VideoStateComPtr& state)
 	{
@@ -1745,6 +1818,16 @@ void VpvDvTunnelSession::ApplySettings(bool dvTunnelFixes, std::mutex& formatter
 	}
 }
 
+void VpvDvTunnelSession::ApplyFidelity(bool anySwitchOn)
+{
+	m_state->fidelityWanted.store(anySwitchOn, std::memory_order_release);
+}
+
+bool VpvDvTunnelSession::FidelityWanted() const
+{
+	return m_state->fidelityWanted.load(std::memory_order_acquire);
+}
+
 void VpvDvTunnelSession::Reset(std::mutex& formatterMutex)
 {
 	std::lock_guard<std::mutex> guard(formatterMutex);
@@ -1752,8 +1835,22 @@ void VpvDvTunnelSession::Reset(std::mutex& formatterMutex)
 	m_state->videoState = nullptr;
 }
 
+DvFidelity::FrameExtension VpvDolbyVisionTunnelFormatter::GetDolbyVisionFidelityMetadata() const
+{
+	DvFidelity::FrameExtension ext = m_fidelity;
+	const DolbyVisionTunnelFrameMetadata dm = GetDolbyVisionTunnelMetadata();
+	if (!dm.valid || dm.reusedPreviousDm || !m_currentPictureHasValidHeader)
+		ext.sceneRefreshFlag = false;
+	else
+		ext.sceneRefreshFlag = m_currentPictureSceneRefresh;
+	if (dm.dmHoldPhase == static_cast<uint8_t>(DvMetadataHold::Phase::Static) && m_currentPictureHasValidHeader)
+		DvFidelity::StripDynamicToStatic(ext);
+	return ext;
+}
+
 VpvDvTunnelSession::AnalyzeOutcome VpvDvTunnelSession::AnalyzeFrame(
-	std::mutex& formatterMutex, VideoStateComPtr& state, const VideoFrame& frame)
+	std::mutex& formatterMutex, VideoStateComPtr& state, const VideoFrame& frame,
+	bool* outHasFidelity)
 {
 	AnalyzeOutcome out;
 	std::lock_guard<std::mutex> guard(formatterMutex);
@@ -1767,12 +1864,17 @@ VpvDvTunnelSession::AnalyzeOutcome VpvDvTunnelSession::AnalyzeFrame(
 	out.highAligned = dv.PlanesHighAligned();
 	out.contract = dv.GetOutputContract();
 	out.dolby = dv.GetDolbyVisionTunnelMetadata();
+	const bool wantFidelity = FidelityWanted();
+	if (wantFidelity)
+		out.dolbyFidelity = dv.GetDolbyVisionFidelityMetadata();
+	if (outHasFidelity)
+		*outHasFidelity = wantFidelity;
 	return out;
 }
 
 VpvDvTunnelSession::FormatOutcome VpvDvTunnelSession::FormatFrame(
 	std::mutex& formatterMutex, VideoStateComPtr& state, const VideoFrame& frame,
-	std::vector<BYTE>& pixels)
+	std::vector<BYTE>& pixels, bool* outHasFidelity)
 {
 	FormatOutcome out;
 	std::lock_guard<std::mutex> guard(formatterMutex);
@@ -1785,6 +1887,11 @@ VpvDvTunnelSession::FormatOutcome VpvDvTunnelSession::FormatFrame(
 		throw std::runtime_error("frame conversion failed");
 	out.contract = dv.GetOutputContract();
 	out.dolby = dv.GetDolbyVisionTunnelMetadata();
+	const bool wantFidelity = FidelityWanted();
+	if (wantFidelity)
+		out.dolbyFidelity = dv.GetDolbyVisionFidelityMetadata();
+	if (outHasFidelity)
+		*outHasFidelity = wantFidelity;
 	return out;
 }
 

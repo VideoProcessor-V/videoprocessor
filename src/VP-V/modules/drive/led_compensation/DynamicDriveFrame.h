@@ -34,6 +34,7 @@
 #include <QueuedFrameStatistics.h>
 #include <SubtitleBoxDetector.h>
 #include <SubtitleCutPaste.h>
+#include <video_frame_formatter/IVideoFrameFormatter.h>
 
 #include <libplacebo/renderer.h>
 
@@ -86,6 +87,8 @@ namespace LedDrive
 		// Which LED slots the registry runs this frame.
 		bool measureSlotRuns = false;
 		bool compensationSlotRuns = false;
+		// T2.3: DV L5 active-area metadata for frame-0 cold-start bar exclusion before automatic_crop settles.
+		const DolbyVisionTunnelFrameMetadata* dvMetadata = nullptr;
 	};
 
 	class DynamicDriveFrame : public DynamicDriveShared
@@ -131,6 +134,8 @@ namespace LedDrive
 		void CollectMeasurements();
 		// The measurement pass (the de-judder extras leave it out).
 		const pl_hook* MeasurementHookPointer() const { return measurement.Hook(); }
+		// True when DecideFrame used DV L5 cold-start bounds for LED measurement on this frame.
+		bool LastFrameUsedL5() const { return frameUsedL5; }
 		// Renderer teardown / GPU reset: hooks released, the chain reconfigured on next use.
 		void Release();
 
@@ -183,6 +188,7 @@ namespace LedDrive
 		double frameBoostExponent = 1.0;
 		bool frameCompensationIdentity = false;
 		bool frameBlock = false;             // the gamma boost entry is engaged (audit N1)
+		bool frameUsedL5 = false;            // T2.3: L5 cold-start bounds actually seeded LED measurement this frame
 		std::vector<std::string> mergedModuleFallbackIds; // module entry ids engaged last frame (audit N1; GEM-185)
 		std::vector<FallbackStatus::Entry> scratchModuleEntries;
 		std::vector<std::string> scratchModuleIds;

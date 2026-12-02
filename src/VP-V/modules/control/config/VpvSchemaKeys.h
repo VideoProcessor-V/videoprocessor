@@ -84,7 +84,7 @@ namespace ProfileSchemaHooks
 				key == "dejudder_fade_match" || key == "dejudder_verify" || key == "dejudder_pixel_trust" ||
 				key == "dejudder_landing_check" || key == "dejudder_pulldown" || key == "native_rgb_ingest" ||
 				key == "dv_tunnel_gpu_unpack" || key == "dv_trims" ||
-				key == "dv_tunnel_fixes")   // restore switch 2026-10-17
+				key == "dv_tunnel_fixes" || key == "dv_l1_authority" || key == "dv_l1_cie_y" || key == "dv_l3_scene_min" || key == "dv_l9_primaries" || key == "dv_scene_refresh_reset" || key == "dv_l5_bounds" || key == "dv_ms_weight" || key == "dv_l8_targets" || key == "dv_l8_gamut_match" || key == "dv_l254_trim_level" || key == "dv_trims_ictcp_hue" || key == "dv_trims_tone_chroma" || key == "dv_l11_whitepoint" || key == "dv_resync_relatch")   // restore switch 2026-10-17; R2-FIX-DVFID DV metadata switches
 				return V(IsChoice(value, { "on", "off" }));
 			// Motion fixes (owner 2026-10-13 night): M1 texture tolerance, M3's
 			// cut test, the coarse search range, the forward/backward agreement.

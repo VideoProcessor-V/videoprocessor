@@ -666,6 +666,19 @@ namespace VideoProcessorTest
 
 			Assert::AreEqual(170, liveFieldsChecked, L"Every single one of the 170 CopyLive fields must be checked individually");
 
+			allLiveEdited.dvFidelity = DvFidelity::AllSwitchesOn();
+			{
+				VpvRenderer::Fields dvCand = base;
+				dvCand.dvFidelity = DvFidelity::AllSwitchesOn();
+				const std::string dvCandFp = VpvRendererSettings::Fingerprint(dvCand, false);
+				Assert::AreNotEqual(baseFp, dvCandFp,
+					L"Mutation did not change Fingerprint(..., false) for live field: dvFidelity");
+				VpvRenderer::Fields dvCopied = base;
+				VpvRendererSettings::CopyLive(dvCopied, dvCand);
+				Assert::AreEqual(dvCandFp, VpvRendererSettings::Fingerprint(dvCopied, false),
+					L"CopyLive missed live-safe field: dvFidelity");
+			}
+
 			VpvRenderer::Fields copiedAll = base;
 			VpvRendererSettings::CopyLive(copiedAll, allLiveEdited);
 			Assert::AreEqual(VpvRendererSettings::Fingerprint(allLiveEdited, false),
@@ -692,6 +705,32 @@ namespace VideoProcessorTest
 			checkRestartKeyNotCopied("frame_analysis_store", [](VpvRenderer::Fields& f) { f.frameAnalysisStore = !f.frameAnalysisStore; });
 			checkRestartKeyNotCopied("resync_event", [](VpvRenderer::Fields& f) { f.resyncEvent = "on"; });
 			checkRestartKeyNotCopied("entrance_gpu_drain", [](VpvRenderer::Fields& f) { f.entranceGpuDrain = "finish"; });
+		}
+
+		// C1-AUDIT-FIX HIGH-1: toggling any of the 14 DV metadata fidelity switches must be live-copied
+		// by CopyLive so LiveProfileSettingsCompatible stays true (no full renderer restart).
+		TEST_METHOD(CopyLiveCopiesEveryDvFidelitySwitchIndependently)
+		{
+			VpvRenderer::Fields base;
+			(void)VpvRendererSettings::PostLoad(base, false);
+			const std::string baseFp = VpvRendererSettings::Fingerprint(base, false);
+			const DvFidelity::SwitchKey* keys = DvFidelity::SwitchKeys();
+			Assert::AreEqual<size_t>(14, DvFidelity::SwitchCount(), L"14 DV fidelity switches");
+			for (size_t i = 0; i < DvFidelity::SwitchCount(); ++i)
+			{
+				VpvRenderer::Fields next = base;
+				next.dvFidelity.*(keys[i].member) = true;
+				const std::string nextFp = VpvRendererSettings::Fingerprint(next, false);
+				Assert::AreNotEqual(baseFp, nextFp,
+					(std::wstring(L"Fingerprint must hash DV fidelity switch: ") + std::wstring(keys[i].key, keys[i].key + std::strlen(keys[i].key))).c_str());
+
+				VpvRenderer::Fields copied = base;
+				VpvRendererSettings::CopyLive(copied, next);
+				Assert::IsTrue(copied.dvFidelity.*(keys[i].member),
+					(std::wstring(L"CopyLive must copy DV fidelity switch: ") + std::wstring(keys[i].key, keys[i].key + std::strlen(keys[i].key))).c_str());
+				Assert::AreEqual(nextFp, VpvRendererSettings::Fingerprint(copied, false),
+					(std::wstring(L"CopyLive must match Fingerprint for DV fidelity switch: ") + std::wstring(keys[i].key, keys[i].key + std::strlen(keys[i].key))).c_str());
+			}
 		}
 	};
 }

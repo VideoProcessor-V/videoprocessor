@@ -28,6 +28,7 @@
 #include <VP-V/modules/colour/display_mapping/DmPreDeband.h>
 #include <VP-V/modules/colour/appearance/Cam16LutCache.h>
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/modules/colour/display_mapping/DvHostFidelity.h>
 #include <VP-V/modules/colour/display_mapping/DvTrimSelection.h>
 #include <VP-V/modules/input/signal/DvCompareCapture.h>
 #include <VP-V/modules/input/signal/DvMetadataHold.h>
@@ -65,7 +66,38 @@ public:
 		uint64_t counter;                     // the frame counter
 		bool trimsStageRuns = true;           // the colour.dm_trims slot runs this frame (CF-1 P3; trailing so older initialisers compile)
 		const SourceIdentity::QualityView* quality = nullptr;   // CF-1 P4: the P14 view for the contrast-recovery need (null = leave libplacebo's value)
+		const DvFidelity::FrameExtension* dvFidelity = nullptr; // Tier 1 DV fidelity sidecar (scene_refresh_flag, L9 custom primaries, separate L8 trims, L3 offsets)
 	};
+
+	// R2-FIX-DVFID H1: the frame's first DV call latches the switches (all off = the base) for PrepareToneAndTrims.
+	void PrepareDvFidelityFrame(pl_frame& renderImage, const DvHostFidelity::FrameInputs& in)
+	{
+		m_fidelitySwitches = in.switches;
+		DvHostFidelity::PrepareDvFidelityFrame(m_fidelityFrame, renderImage, in);   // VPV-FALLBACK DV metadata switches (M3)
+		if (m_fidelityFrame.heldByTemporal)
+			m_engage("DV metadata switches", "held off while the temporal renderer (smooth motion / deinterlace) runs: "
+				+ DvHostFidelity::HeldSwitches(m_fidelitySwitches));
+		else
+			m_release("DV metadata switches");
+	}
+	void NoteL5Used(bool used) { m_fidelityFrame.l5Used = used; }
+	bool HasAuthoritativeDvL1() const { return m_fidelityFrame.authoritativeDvL1; }
+	bool LastFrameSceneRefresh() const { return m_fidelityFrame.lastFrameSceneRefresh; }
+	bool TrimsShaderMissing() const { return m_trimsShaderMissing; }
+	bool ApplyL5PeakDetectCrop(bool trustedAvail, int tL, int tT, int tR, int tB,
+		const DolbyVisionTunnelFrameMetadata* dm, int w, int h, pl_render_params& fp, const pl_rect2df* imageCrop = nullptr)
+	{
+		return DvHostFidelity::ApplyL5PeakDetectCrop(trustedAvail, tL, tT, tR, tB, dm, w, h,
+			m_fidelityFrame.peakDetectScratch, fp, imageCrop);
+	}
+	void OnDvResyncRelatch(pl_renderer processingRenderer = nullptr)
+	{
+		m_lutKeyValid = false;
+		m_lastToneCurve = DvDolbyStyle::Curve();
+		m_toneSwitch.Reset();
+		m_mapSwitch.Reset();
+		DvHostFidelity::OnDvResyncRelatch(m_fidelityFrame, m_fidelitySwitch, processingRenderer);
+	}
 
 	DvHostStage(CustomHookChain::Loader loader, Engage engage, Release release)
 		: m_trimsHook(loader), m_dmPreHook(loader), m_appearanceHook(std::move(loader)), m_engage(std::move(engage)), m_release(std::move(release)) {}
@@ -110,11 +142,12 @@ public:
 		if (row.engaged) m_engage(row.id.c_str(), row.reason); else m_release(row.id.c_str());
 	}
 
-	// The tail of the ingress status line for a DV tunnel picture.
+	// The tail of the ingress status line for a DV tunnel picture (+ the DV metadata switches on; none = the base's line).
 	std::string IngressSuffix(const DolbyVisionTunnelFrameMetadata& dm) const
 	{
+		const std::string fidelity = DvHostFidelity::StatusText(m_fidelitySwitches, m_fidelityFrame, m_fidelitySwitch);
 		return "; " + m_trimsStatus + "; " + m_toneStatus + DvMetadataHold::StatusSuffix(dm) +
-			DvTunnelPolicy::DebandStatus(m_debandSkipped, m_vpDebandSkipped);
+			DvTunnelPolicy::DebandStatus(m_debandSkipped, m_vpDebandSkipped) + (fidelity.empty() ? std::string() : "; " + fidelity);
 	}
 
 	// feat/dv-l8 (owner 2026-10-24, DvTunnelPolicy.h): VP's debander works on the source planes, which
@@ -156,7 +189,7 @@ public:
 	void ReleaseHooks() { m_trimsHook.Clear(); m_trimsConfigured = false; m_dmPreHook.Clear(); m_dmPreConfigured = false; m_appearanceHook.Clear(); m_appearanceConfigured = false; m_appearanceLut.Release(); m_trimsShaderMissing = false; }
 
 	// Called right after ConfigureRenderParams replaces colorMapParams with a fresh configured projection.
-	void ResetParameterSwitches() { m_toneSwitch.Reset(); m_mapSwitch.Reset(); }
+	void ResetParameterSwitches() { m_toneSwitch.Reset(); m_mapSwitch.Reset(); DvHostFidelity::ResetColorMapSwitch(m_fidelitySwitch); }
 	void SyncProjectionEpoch(uint64_t epoch) { if (epoch != m_lastProjectionEpoch) { m_lastProjectionEpoch = epoch; ResetParameterSwitches(); } }
 
 	// CF-DV P5 (colour.dm_pre): post-decode I-only DV debander (DmPreDeband.h, shaders/vp_dm_pre_deband.glsl).
@@ -223,9 +256,9 @@ public:
 	bool DisplayMappingWantsLutAfter() const { return m_dmWantsLutAfter; }
 	// displayedCuts: the intent interpreter's running count of displayed cuts (a change = the room change may land now).
 	const AppearanceStage::Decision& PrepareAppearance(AppearanceStage::Inputs in, const CustomHookChain::TemplateValues& hookTemplates,
-		uint64_t displayedCuts, pl_gpu gpu = nullptr)
+		uint64_t displayedCuts, pl_gpu gpu = nullptr, bool dvSceneRefresh = false)
 	{
-		in.atCut = displayedCuts != m_cutsSeen;
+		in.atCut = (displayedCuts != m_cutsSeen) || dvSceneRefresh;
 		m_cutsSeen = displayedCuts;
 		m_appearanceDecision = AppearanceStage::Decide(in, m_roomSmoother);
 		if (m_appearanceDecision.active)
@@ -282,6 +315,7 @@ public:
 			m_trimsShaderMissing = false;   // GEM-009 (Gemini SHOULD-4, as written): dv_trims off clears the missing-shader flag
 		m_pending.lut = f.target.lut != nullptr;
 		m_pending.dm = f.dm;
+		m_pending.dvFidelity = f.dvFidelity;
 		m_pending.libplaceboCurve = f.libplaceboCurve;
 		// dv_trims (owner 2026-10-17; default on since the DV synthetic validation 2026-10-24): the Dolby Vision L2 trim for the
 		// display's peak, after libplacebo's tone mapping (PRE_OUTPUT, before
@@ -301,12 +335,20 @@ public:
 		const std::string dvToneFallback = DvDolbyStyle::CannotRun(dvToneDolby && dvTonePicture, target.lut != nullptr,
 			target.color.transfer, f.colourStageRuns, f.trims && m_trimsShaderMissing);
 		m_toneDolbyRunning = dvToneDolby && dvTonePicture && dvToneFallback.empty();
+		m_fidelityFrame.ictcpHueNeedsDolbyStyle = m_fidelitySwitches.ictcpHue && dvTonePicture && !m_toneDolbyRunning;
 		// CF1-FIN SHOULD A: a DV picture whose VP display mapping (the trims or the Dolby-style curve) wants to run: both stop
 		// with libplacebo's LUT before them, so calibration_lut_stage auto takes the VP stage for them (from the next frame).
 		m_dmWantsLutAfter = dvTonePicture && ((f.trims && f.trimsStageRuns) || dvToneDolby);
 		m_toneSwitch.Apply(colorMapParams, m_toneDolbyRunning ? &DvDolbyStyle::Function() : !dvToneFallback.empty() ? &pl_tone_map_bt2390 : nullptr);
-		// CF-1 P4 (DmCurve.h): the tone LUT size from the interpolation measurement and the contrast recovery from the P14 need,
-		// Dolby-style DV pictures only; everything else gets the configured values back (Original = Bill).
+		pl_color_space display = target.color;
+		pl_color_space_infer(&display);
+		const DvFidelity::GamutClass displayGamut = DvHostFidelity::GamutFromPlPrimaries(display.primaries);
+		DvTrimSelection::Selection preSelection;
+		const bool hasPreSelection = dvTonePicture && (m_toneDolbyRunning || f.trims);
+		if (hasPreSelection)
+			preSelection = DvTrimSelection::Select(*f.dm, display.hdr.max_luma, displayGamut, f.dvFidelity, &m_fidelitySwitches);
+		// CF-1 P4 (DmCurve.h): the tone LUT size from the interpolation measurement and the contrast recovery from the P14 need
+		// (+ T1.5 ms_weight), Dolby-style DV pictures only; everything else gets the configured values back (Original = Bill).
 		{
 			DmCurve::LutChoice lutChoice;
 			if (m_toneDolbyRunning)
@@ -317,28 +359,50 @@ public:
 				pl_color_space screen = target.color;
 				pl_color_space_infer_map(&srcSpace, &screen);
 				const pl_hdr_metadata& src = srcSpace.hdr;
+				// W23-DV-M2: the inferred src.min_luma MapLut sees (its PL_COLOR_HDR_BLACK floor = 0 only with dv_l3_scene_min).
+				const double sMin = (m_fidelitySwitches.l3SceneMin && src.min_luma <= PL_COLOR_HDR_BLACK) ? 0.0 : DvMath::PqFromNits(src.min_luma);
 				const double sMax = src.max_pq_y > 0.0f ? src.max_pq_y : DvMath::PqFromNits(src.max_luma);
-				const double key[5] = { DvMath::PqFromNits(src.min_luma), src.avg_pq_y, sMax,
+				const double key[5] = { sMin, src.avg_pq_y, sMax,
 					DvMath::PqFromNits(screen.hdr.min_luma), DvMath::PqFromNits(screen.hdr.max_luma) };
 				if (!m_lutKeyValid || !std::equal(key, key + 5, m_lutKey))
 				{
 					std::copy(key, key + 5, m_lutKey);
 					m_lutKeyValid = true;
-					m_lutChoice = DmCurve::ChooseLutSize(DvDolbyStyle::Build(key[0], key[1], key[2], key[3], key[4]));
+					m_lastToneCurve = DvDolbyStyle::Build(key[0], key[1], key[2], key[3], key[4]);
+					m_lutChoice = DmCurve::ChooseLutSize(m_lastToneCurve);
 				}
 				lutChoice = m_lutChoice;
 			}
 			DmCurve::Recovery recovery;
+			// R2-FIX-DVFID H5: the P14 need decides (CF-1 P4); dv_ms_weight may only lower it; no view = configured (base).
+			const int dvMsWeight = (m_fidelitySwitches.msWeight && hasPreSelection && preSelection.level != DvTrimSelection::Level::None)
+				? preSelection.msWeight : DmCurve::kMsWeightUnspecified;
 			const bool useRecovery = m_toneDolbyRunning && f.quality != nullptr;
 			if (useRecovery)
-				recovery = DmCurve::RecoveryFromNeed(*f.quality, m_mapSwitch.ConfiguredRecovery(colorMapParams));
+				recovery = DmCurve::RecoveryFromNeed(*f.quality, m_mapSwitch.ConfiguredRecovery(colorMapParams), dvMsWeight);
 			m_mapSwitch.Apply(colorMapParams, m_toneDolbyRunning, lutChoice.size, useRecovery, recovery.value);
 			m_recoveryStatus = recovery.status;
 			m_lutStatus = m_toneDolbyRunning && lutChoice.size > 0 && !lutChoice.withinBudget ?
 				"DV tone LUT: largest size misses the interpolation budget" : std::string();
-			if (!m_recoveryStatus.empty()) m_engage("DV contrast recovery", m_recoveryStatus); else m_release("DV contrast recovery"); if (!m_lutStatus.empty()) m_engage("DV tone LUT", m_lutStatus); else m_release("DV tone LUT");
+			if (!m_recoveryStatus.empty())
+				m_engage("DV contrast recovery", m_recoveryStatus);
+			else
+				m_release("DV contrast recovery");
+			if (!m_lutStatus.empty())
+				m_engage("DV tone LUT", m_lutStatus);
+			else
+				m_release("DV tone LUT");
 		}
-		if (!dvToneFallback.empty()) m_engage("DV tone mapping", dvToneFallback + ": " + DvDolbyStyle::FallbackName(f.trims)); else m_release("DV tone mapping");
+		// T1.1: CIE_Y on valid L1 (dv_l1_cie_y); beta dolby_style + dv_l1_authority: dynamic_target / film_strength. Off / held = configured.
+		const bool dvL1Valid = dvTonePicture && f.colourStageRuns && !m_fidelityFrame.heldByTemporal &&
+			DvSignalLevels::ComputeEffectiveL1(*f.dm, m_fidelitySwitches.l3SceneMin ? f.dvFidelity : nullptr).valid;
+		DvHostFidelity::ApplyColorMapSwitch(m_fidelitySwitch, colorMapParams,
+			m_fidelitySwitches.l1CieY && dvL1Valid,
+			m_fidelitySwitches.l1Authority && m_toneDolbyRunning && !m_fidelityFrame.heldByTemporal);
+		if (!dvToneFallback.empty())
+			m_engage("DV tone mapping", dvToneFallback + ": " + DvDolbyStyle::FallbackName(f.trims));
+		else
+			m_release("DV tone mapping");
 		// Audit 7: libplacebo's input_avg / input_max for the curve come from L1 via hdr.avg_pq_y / max_pq_y.
 		const bool dvToneL1Missing = m_toneDolbyRunning && !(renderImage.color.hdr.max_pq_y > 0.0f && renderImage.color.hdr.avg_pq_y > 0.0f);
 		// No silent fallbacks (ADR-0001; N3 fallback coverage, C4 chkfix): the curve running on mid-range scene values is
@@ -364,7 +428,6 @@ public:
 			std::string state;
 			const bool dvPicture = state.empty() && renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION &&
 				f.dm && f.dm->valid;
-			pl_color_space display = target.color; pl_color_space_infer(&display);
 			const ExtendedRange::OutputTransfer trimsTrc = ExtendedRange::DescribeOutputTransfer(target.color);
 			const bool pq = trimsTrc.pq, gammaSignal = trimsTrc.supported && !trimsTrc.pq;
 			std::string params;
@@ -379,7 +442,7 @@ public:
 				state = "off for this output transfer (PQ, gamma, BT.1886 or sRGB outputs only)";
 			else
 			{
-				selection = DvTrimSelection::Select(*f.dm, display.hdr.max_luma);
+				selection = hasPreSelection ? preSelection : DvTrimSelection::Select(*f.dm, display.hdr.max_luma, displayGamut, f.dvFidelity, &m_fidelitySwitches);
 				m_trimsSelection = selection; m_trimsEvaluated = true;
 				m_trimsTargetNits = display.hdr.max_luma;
 				if (!selection.apply)
@@ -391,43 +454,23 @@ public:
 					const bool trimsLoaded = m_trimsHook.SubmittedCount(false) > 0;
 					m_trimsWillRun = trimsLoaded; m_trimsSaturationGain = trimsLoaded ? DvTrimSelection::PeakSaturationGain(selection.params) : 1.0;   // S2-M1 / FIX1 SHOULD 2
 					m_trimAuthoredTargetNits = trimsLoaded ? selection.targetMaxNits : 0.0;   // W23-DV-H1
-					// Review C4: the luminance coefficients of the output's own primaries.
-					// GEM-016 (Gemini colour-dv-hdr PERF-6, as written): kr / kg / kb and the toLms / fromLms parameters
-					// cached, keyed by display.primaries (and the ICtCp switch), instead of recomputed (a matrix inversion) per frame.
-					if (!m_primariesCache.valid || m_primariesCache.primaries != display.primaries ||
-						m_primariesCache.ictcp != m_toneDolbyRunning)
-					{
-						const pl_raw_primaries* prim = pl_raw_primaries_get(display.primaries);
-						double kr = LumaCoeff::kBt709Kr, kg = LumaCoeff::kBt709Kg, kb = LumaCoeff::kBt709Kb;
-						if (prim)
-						{
-							const double red[2] = { prim->red.x, prim->red.y }, green[2] = { prim->green.x, prim->green.y };
-							const double blue[2] = { prim->blue.x, prim->blue.y }, white[2] = { prim->white.x, prim->white.y };
-							DolbyVisionTrims::LuminanceWeights(red, green, blue, white, kr, kg, kb);
-						}
-						m_primariesCache.valid = true;
-						m_primariesCache.primaries = display.primaries;
-						m_primariesCache.ictcp = m_toneDolbyRunning;
-						m_primariesCache.kr = kr;
-						m_primariesCache.kb = kb;
-						m_primariesCache.ictcpParams = DvDolbyStyle::ShaderParameters(m_toneDolbyRunning, prim);   // dv_space + output RGB -> LMS
-					}
-					const double kr = m_primariesCache.kr, kb = m_primariesCache.kb;
-					const ParameterList& ictcp = m_primariesCache.ictcpParams;
-					// The parameters in the order the host always set them; the S2 segment sets them.
+					// Review C4 / GEM-016: cached output primaries luminance weights + ICtCp matrices and shader parameters.
+					DvHostFidelity::RefreshPrimariesCache(m_primariesCache, display.primaries, m_toneDolbyRunning);
 					trimsWanted = true;
-					DvTrimSelection::AppendShaderParameters(selection.params, trimsParams);   // GEM-016: into the reused buffer
-					trimsParams.insert(trimsParams.end(), ictcp.begin(), ictcp.end());
-					trimsParams.push_back({ "dv_signal_pq", pq ? 1.0 : 0.0 });
-					trimsParams.push_back({ "dv_gamma", f.outputGamma });
-					trimsParams.push_back({ "dv_trc_kind", static_cast<double>(trimsTrc.kind) });   // GEM-008: 0 power, 1 BT.1886, 2 sRGB
-					trimsParams.push_back({ "dv_trc_param", trimsTrc.param });                      // GEM-008: BT.1886 black offset b
-					trimsParams.push_back({ "dv_peak_nits", display.hdr.max_luma });
-					// GEM-012 (AMEND): the per-pixel constants once per frame on the CPU, from the CPU reference's own maths.
-					trimsParams.push_back({ "dv_peak_pq", DvMath::PqFromNits(display.hdr.max_luma) });
-					trimsParams.push_back({ "dv_near_black_nits", DvMath::NitsFromPq(DolbyVisionTrims::kNearBlackPq) });
-					trimsParams.push_back({ "dv_kr", kr });
-					trimsParams.push_back({ "dv_kb", kb });
+					DvHostFidelity::TrimsFrameParams tfp;
+					tfp.extParams = &selection.params;
+					tfp.primaries = &m_primariesCache;
+					tfp.pq = pq;
+					tfp.outputGamma = f.outputGamma;
+					tfp.trcKind = trimsTrc.kind;
+					tfp.trcParam = trimsTrc.param;
+					tfp.peakNits = display.hdr.max_luma;
+					tfp.toneChroma = m_fidelitySwitches.toneChroma;
+					tfp.toneDolbyRunning = m_toneDolbyRunning;
+					tfp.toneCurve = (m_fidelitySwitches.toneChroma && m_toneDolbyRunning)
+						? m_lastToneCurve.ToToneCurveParams() : DvFidelity::ToneCurveParams();
+					tfp.ictcpHue = m_fidelitySwitches.ictcpHue;
+					DvHostFidelity::AppendTrimsFrameParams(tfp, trimsParams);
 					m_pending.collect = true;   // state and params once the segment has collected
 				}
 			}
@@ -451,7 +494,7 @@ public:
 		// trims when they ran) for EVERY DV picture with DM - the CAM16 stage needs them with or
 		// without dv_trims.
 		if (p.dvTonePicture) {
-			m_referenceConditions = DvDolbyStyle::Conditions(*p.dm, p.selection, m_toneDolbyRunning, p.libplaceboCurve);
+			m_referenceConditions = DvDolbyStyle::Conditions(*p.dm, p.selection, m_toneDolbyRunning, p.libplaceboCurve, p.selection.l8FromExtension ? p.dvFidelity : nullptr);
 			if (!m_trimsWillRun || (p.collect && collected == 0)) m_referenceConditions.trimApplied = false;
 		} else m_referenceConditions = DvDolbyStyle::ReferenceConditions(); // no DV reference after DV -> HDR10 (bug hunt 37 S10)
 		if (!p.ran)
@@ -514,18 +557,11 @@ private:
 		std::string state, params, libplaceboCurve;
 		DvTrimSelection::Selection selection;
 		const DolbyVisionTunnelFrameMetadata* dm = nullptr;
+		const DvFidelity::FrameExtension* dvFidelity = nullptr;
 	};
 	Pending m_pending;
 	// GEM-016: the output primaries' luminance weights and ICtCp matrices, recomputed only when the primaries change.
-	struct PrimariesCache
-	{
-		bool valid = false;
-		pl_color_primaries primaries = PL_COLOR_PRIM_UNKNOWN;
-		bool ictcp = false;
-		double kr = 0.0, kb = 0.0;
-		ParameterList ictcpParams;
-	};
-	PrimariesCache m_primariesCache;
+	DvHostFidelity::PrimariesCache m_primariesCache;
 	ParameterList m_trimsParameterBuffer;   // GEM-016: TrimsParameterBuffer
 	CustomHookChain::Chain m_trimsHook;      // DV L2 trims (dv_trims)
 	CustomHookChain::Chain m_dmPreHook;      // CF-DV P5: post-decode I-only DV debander (colour.dm_pre)
@@ -562,8 +598,12 @@ private:
 	// reference viewing conditions of the last DV picture (for the later CAM16 stage).
 	DvDolbyStyle::ToneSwitch m_toneSwitch;
 	DmCurve::MapSwitch m_mapSwitch;   // CF-1 P4
+	DvHostFidelity::ColorMapSwitchState m_fidelitySwitch;
+	DvHostFidelity::FrameState m_fidelityFrame;
+	DvFidelity::Switches m_fidelitySwitches;
 	double m_lutKey[5] = {};
 	bool m_lutKeyValid = false;
+	DvDolbyStyle::Curve m_lastToneCurve;
 	DmCurve::LutChoice m_lutChoice;
 	std::string m_recoveryStatus, m_lutStatus;
 	bool m_toneDolbyRunning = false;
