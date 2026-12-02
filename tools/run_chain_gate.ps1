@@ -88,7 +88,7 @@ param(
     [string]$CoverageFilter = "",# optional names-only filter for check_trx_coverage.py when using -EvaluateTrx
     [switch]$NoTrxCoverage,      # skip tools/check_trx_coverage.py (default OFF: coverage runs on every live vstest run)
     [switch]$RunIdentityOnly,    # run only the build/installer identity checks and exit (for self-tests)
-    [string[]]$IdentityScripts = @("test_build_identity.ps1", "test_installer_identity.ps1")
+    [string[]]$IdentityScripts = @("test_build_identity.ps1", "test_installer_identity.ps1", "test_face_model_packaging.ps1", "test_runtime_packaging_onnx.ps1")
 )
 $ErrorActionPreference = "Stop"
 function ConvertTo-VpNamesOnlyFilter([string]$FilterText) {

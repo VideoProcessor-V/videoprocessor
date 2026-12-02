@@ -33,6 +33,24 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import categories_lib as lib  # noqa: E402
 
 
+BETA_HOST_ONLY_SUFFIXES = (
+    'src/vp-v/tests/beta_gpu/betatesthost.cpp',
+)
+
+
+def _is_beta_host_only(path):
+    """True for test sources compiled only into VideoProcessor-BetaTestsHost.dll (never VideoProcessor-Test.dll)."""
+    norm = path.replace('\\', '/').lower()
+    return any(norm == s or norm.endswith('/' + s) for s in BETA_HOST_ONLY_SUFFIXES)
+
+
+def _native_test_sources(root):
+    """Test sources belonging to VideoProcessor-Test.dll (excludes Beta-host-only BetaTestHost.cpp)."""
+    for path in lib.test_sources(root):
+        if not _is_beta_host_only(path):
+            yield path
+
+
 def clause(entry, negate):
     kind, value = entry['kind'], entry['value']
     bang = '!' if negate else ''
@@ -46,7 +64,7 @@ def clause(entry, negate):
 def attribute_names(manifest, cats):
     """Methods carrying a Category attribute in cats that no manifest entry of cats already covers."""
     names = []
-    for path in lib.test_sources(lib.repo_root()):
+    for path in _native_test_sources(lib.repo_root()):
         for t in lib.scan_file(path):
             t_cats = t.get('categories') or ([t['category']] if t['category'] else [])
             if not any(c in cats for c in t_cats):
@@ -96,7 +114,7 @@ def shadowed_in_warp_classes(manifest):
     entries = manifest['entries']
     warp_classes = [e for e in entries if e['category'] == 'GpuWarp' and e['kind'] in ('class', 'classPrefix')]
     out = []
-    for path in lib.test_sources(lib.repo_root()):
+    for path in _native_test_sources(lib.repo_root()):
         for t in lib.scan_file(path):
             cls, method = t['cls'], t['method']
             if not any(lib.entry_matches(e, cls, method) for e in warp_classes):
@@ -131,20 +149,24 @@ def gpuwarp_filter(manifest):
 
 
 def explicit_tests_list(manifest, mode='cpu', cats=None):
-    """Explicit sorted unique test method names for vstest /Tests: (B11 M5).
+    """Explicit sorted unique Class::Method tokens for vstest /Tests: (B11 M5).
 
-    Enumerates every TEST_METHOD from source and applies both in-code Category attributes and the most specific
-    manifest entry (best_entry), guaranteeing that excluded categories (GpuHardware, GpuOnScreen, MeterHardware,
-    ProjectorHardware, Slow, LoopRig, Footage, Corpus, Bench, ParkedNets, UpstreamStale) never appear in a
-    CPU or GpuWarp explicit list.
+    Enumerates every native TEST_METHOD from source (excluding Beta-host-only BetaTestHost.cpp) and applies both
+    in-code Category attributes and the most specific manifest entry (best_entry), guaranteeing that excluded
+    categories (GpuHardware, GpuOnScreen, MeterHardware, ProjectorHardware, Slow, LoopRig, Footage, Corpus, Bench,
+    ParkedNets, UpstreamStale) never appear in a CPU or GpuWarp explicit list. Emits Class::Method (never bare
+    unqualified method names) and fails closed with ScanError if any emitted token is a case-insensitive substring
+    of any excluded test's Class::Method or method name under vstest /Tests: matching.
     """
     entries = manifest['entries']
     target_cats = set(lib.GPU_DEFAULT_EXCLUDED if cats is None else cats)
     selected = []
+    excluded = []
     seen = set()
-    for path in lib.test_sources(lib.repo_root()):
+    for path in _native_test_sources(lib.repo_root()):
         for t in lib.scan_file(path):
             cls, method = t['cls'], t['method']
+            token = f'{cls}::{method}' if cls else method
             attr_cats = t.get('categories') or ([t['category']] if t['category'] else [])
             best = lib.best_entry(entries, cls, method)
             effective = set(attr_cats)
@@ -162,10 +184,24 @@ def explicit_tests_list(manifest, mode='cpu', cats=None):
                     keep = any(c in target_cats for c in effective)
             else:
                 raise ValueError(f'unknown mode {mode!r}')
-            if keep and method not in seen:
-                seen.add(method)
-                selected.append(method)
-    return sorted(selected)
+            if keep:
+                if token not in seen:
+                    seen.add(token)
+                    selected.append(token)
+            else:
+                excluded.append((token, method))
+    selected.sort()
+    # Fail-closed guard: vstest /Tests: matches by case-insensitive substring, so no emitted token may
+    # substring-match any excluded test's Class::Method or bare method name.
+    excluded_lower = [(fqn.lower(), meth.lower(), fqn) for fqn, meth in excluded]
+    for tok in selected:
+        tl = tok.lower()
+        for ex_fqn_l, ex_meth_l, ex_fqn in excluded_lower:
+            if tl in ex_fqn_l or tl in ex_meth_l:
+                raise lib.ScanError(
+                    f'explicit /Tests: token {tok!r} is a case-insensitive substring of excluded test {ex_fqn!r}'
+                )
+    return selected
 
 
 def main():

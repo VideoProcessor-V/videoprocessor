@@ -6,6 +6,19 @@
 # merge, and exact shader-tree filename verification (no count-only bypass, no substring false positives).
 # Tested by tools/test_runtime_packaging_onnx.ps1.
 
+if (-not (Get-Command -Name 'Get-VpFileVersion' -ErrorAction SilentlyContinue)) {
+    $runtimeCommon = Join-Path $PSScriptRoot '..\packaging\prerequisites\runtime-common.ps1'
+    if (Test-Path -LiteralPath $runtimeCommon -PathType Leaf) {
+        . $runtimeCommon
+    } else {
+        function Get-VpFileVersion {
+            param([Parameter(Mandatory = $true)][string]$FilePath)
+            $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($FilePath)
+            return [version]::new($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart)
+        }
+    }
+}
+
 $script:VpDetectorRuntimeFiles = @(
     'onnxruntime.dll',
     'DirectML.dll',

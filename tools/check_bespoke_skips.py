@@ -38,12 +38,36 @@ def _compliance():
 
 C = _compliance()
 BASELINE = "tools/bespoke-skips-baseline.json"
-CALL_RE = re.compile(r"\bLogger::WriteMessage\s*\(")
+# B11 M3: catch Logger::WriteMessage as well as house log wrappers (Log, LogLine, Suite::Log).
+CALL_RE = re.compile(r"\b(?:Logger::WriteMessage|Suite::Log|LogLine|Log)\s*\(")
 SKIP_WORDS = re.compile(
     r"\bskip(?:s|ped|ping)?\b|not run\b|nothing run\b|cannot run\b|not available\b|\bPENDING\b",
     re.I,
 )
-MARKER = re.compile(r"SKIP-[A-Z]")
+# B11 M3: closed allow-list of known HardwarePrerequisites / chain-gate SKIP-* markers (rejects arbitrary SKIP-FOO tokens).
+KNOWN_SKIP_MARKERS = (
+    "SKIP-NO-HARDWARE",
+    "SKIP-NO-GPU",
+    "SKIP-NO-METER",
+    "SKIP-NO-PROJECTOR",
+    "SKIP-NO-FOOTAGE",
+    "SKIP-NO-CORPUS",
+    "SKIP-OPT-IN",
+    "SKIP-PARKED-NETS",
+    "SKIP-NO-BASELINE",
+    "SKIP-INCOMPATIBLE-BASELINE",
+    "SKIP-NO-PQ-OUTPUT",
+    "SKIP-NO-DISPLAY-TIMING",
+    "SKIP-FORK-ONLY-PL0004",
+    "SKIP-NO-CLIP",
+    "SKIP-NO-BEFORE",
+    "SKIP-NO-ENGINE",
+    "SKIP-NO-ORIGINAL",
+    "SKIP-READBACK",
+    "SKIP-NO-LOOPBACK",
+    "SKIP-NO-RECORDINGS",
+)
+MARKER = re.compile(r"\b(?:" + "|".join(re.escape(m) for m in KNOWN_SKIP_MARKERS) + r")\b")
 BAIL_RE = re.compile(r"\s*(?:return|continue)\s*;")
 # Cleanup/logging statements allowed between a bespoke skip log and a bare return;/continue; within 5 lines (Blueprint 5a).
 CLEANUP_STMT_RE = re.compile(
@@ -134,7 +158,9 @@ SELFTEST_BAD = (
     'TEST_CLASS(C)\n{\n'
     '\tTEST_METHOD(Skips)\n\t{\n\t\tif (!x) { Logger::WriteMessage("clip missing: skipped\\n"); return; }\n\t}\n'
     '\tTEST_METHOD(NotAvailableWindow)\n\t{\n\t\tif (!x) {\n\t\t\tLogger::WriteMessage("feature not available\\n");\n'
-    '\t\t\tstd::free(p);\n\t\t\treturn;\n\t\t}\n\t}\n};\n'
+    '\t\t\tstd::free(p);\n\t\t\treturn;\n\t\t}\n\t}\n'
+    '\tTEST_METHOD(InventedMarker)\n\t{\n\t\tif (!x) { Logger::WriteMessage("SKIP-INVENTED-TOKEN: skipped\\n"); return; }\n\t}\n'
+    '\tTEST_METHOD(WrapperLogSkip)\n\t{\n\t\tif (!x) { Log("SKIPPED: corpus missing\\n"); return; }\n\t}\n};\n'
 )
 SELFTEST_FORK_BAD = 'TEST_CLASS(C)\n{\n\tTEST_METHOD(ForkSkip)\n\t{\n\t\tVP_FORK_ONLY_PL0004_OR_RETURN(L"C::ForkSkip");\n\t}\n};\n'
 SELFTEST_GOOD = ('TEST_CLASS(C)\n{\n\tTEST_METHOD(Marked)\n\t{\n\t\tif (!x) { Logger::WriteMessage("SKIP-NO-FOOTAGE Marked: skipped\\n"); return; }\n\t}\n'
@@ -148,8 +174,11 @@ def main(argv=None):
     if "--selftest" in argv:
         bad_hits = scan_text("a.cpp", SELFTEST_BAD)
         fork_hits = scan_text("src/VP-V/a.cpp", SELFTEST_FORK_BAD)
-        ok = (len(bad_hits) == 2
-              and [h["file"] for h in bad_hits] == ["a.cpp::C::Skips", "a.cpp::C::NotAvailableWindow"]
+        ok = (len(bad_hits) == 4
+              and [h["file"] for h in bad_hits] == [
+                  "a.cpp::C::Skips", "a.cpp::C::NotAvailableWindow",
+                  "a.cpp::C::InventedMarker", "a.cpp::C::WrapperLogSkip",
+              ]
               and len(fork_hits) == 1 and fork_hits[0]["file"] == "src/VP-V/a.cpp::C::ForkSkip"
               and not scan_text("src/VideoProcessor-BetaTests/a.cpp", SELFTEST_FORK_BAD)
               and not scan_text("a.cpp", SELFTEST_GOOD))
