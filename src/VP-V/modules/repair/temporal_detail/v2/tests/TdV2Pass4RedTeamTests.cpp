@@ -55,10 +55,11 @@ namespace TdV2Pass4RedNs
 
 	constexpr double kPi = 3.14159265358979323846;
 
-	static std::wstring WMsg(const char* fmt, double a = 0.0, double b = 0.0, double c = 0.0)
+	template<typename... Args>
+	static std::wstring WMsg(const char* fmt, Args... args)
 	{
 		char buf[512];
-		std::snprintf(buf, sizeof(buf), fmt, a, b, c);
+		std::snprintf(buf, sizeof(buf), fmt, args...);
 		std::string s(buf);
 		return std::wstring(s.begin(), s.end());
 	}
