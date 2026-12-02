@@ -30,6 +30,7 @@
 // Last: DiagnosticOverrides.h includes <windows.h> without NOMINMAX; the headers above use (std::min/max) forms that its macros break.
 #include <VP-V/modules/control/diagnostics/DiagnosticOverridesModule.h>
 #include <VP-V/modules/control/diagnostics/ComputeOnceModule.h>
+#include <VP-V/modules/control/diagnostics/ActivityToastGpu.h>
 
 namespace
 {
@@ -74,6 +75,7 @@ namespace
 		VpMotion::RegisterDejudderExtension();
 		Vpv::Diagnostics::RegisterDiagnosticOverridesModule();   // status only: the diagnostic override line
 		Vpv::Diagnostics::RegisterComputeOnceModule();           // compute-once detectors 2 + 3 (status / report / log; off by default)
+		Vpv::Diagnostics::ActivityToastGpu::RegisterActivityToastGpuModule();   // GPU toast overlay cleanup on GpuReleased / Shutdown
 		Vpv::Hub::RegisterHub();
 		return 1;
 	}

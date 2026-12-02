@@ -9,6 +9,8 @@
 #include <led/LedDriveConfig.h>
 #include <calibration/CalibrationConfig.h>
 #include <ShortcutDefaults.h>
+#include <VP-V/core/ActivityToastModel.h>
+#include <VP-V/gui/VpExtendedShortcuts.h>
 
 #include <algorithm>
 #include <cmath>
@@ -29,7 +31,7 @@ namespace Vpv
 				const size_t end = list.find(',', start);
 				const std::string item = ConfigFile::NormalizeName(ConfigFile::Trim(
 					list.substr(start, end == std::string::npos ? std::string::npos : end - start)));
-				if (!item.empty() && !FindShortcutDefault(item.c_str()))
+				if (!item.empty() && !FindShortcutDefault(item.c_str()) && !VpvShortcuts::FindVpDefault(item.c_str()))
 				{
 					unknown = item;
 					return false;
@@ -41,8 +43,46 @@ namespace Vpv
 			return true;
 		}
 
+		bool IsKnownVpvUiKey(const std::string& key)
+		{
+			return key == "activity_toast" ||
+				key == "activity_toast_corner" ||
+				key == "activity_toast_seconds";
+		}
+
+		bool ValidateVpvUiKey(const std::string& key, const std::string& value)
+		{
+			if (key == "activity_toast")
+			{
+				VpvActivityToast::Mode mode = VpvActivityToast::Mode::Off;
+				return VpvActivityToast::ParseMode(value, mode);
+			}
+			if (key == "activity_toast_corner")
+			{
+				VpvActivityToast::Corner corner = VpvActivityToast::Corner::BottomLeft;
+				return VpvActivityToast::ParseCorner(value, corner);
+			}
+			if (key == "activity_toast_seconds")
+			{
+				int seconds = 0;
+				return VpvActivityToast::ParseSeconds(value, seconds);
+			}
+			return false;
+		}
+
 		bool ValidateExtraSections(const ConfigFile& config, std::string& error)
 		{
+			if (const auto* vpvValues = config.GetSectionValues("vpv"))
+			{
+				for (const auto& value : *vpvValues)
+				{
+					if (IsKnownVpvUiKey(value.first) && !ValidateVpvUiKey(value.first, value.second))
+					{
+						error = "[vpv] invalid " + value.first + " '" + value.second + "'";
+						return false;
+					}
+				}
+			}
 			if (const auto* camValues = config.GetSectionValues("vpv.camera"))
 			{
 				static const char* const kCamBools[] = {
@@ -233,6 +273,8 @@ namespace Vpv
 				const std::string key = ConfigurationApplyPolicy::NormalizeSection(change.key);
 				if (IsVpvRestartKey(section, key))
 					return ConfigurationApplyPolicy::Action::RestartRenderer;
+				if (section == "vpv" && Vpv::Schema::IsKnownVpvUiKey(key))
+					return ConfigurationApplyPolicy::Action::ApplyInterface;
 				if (IsVpvLiveSection(section))
 					return ConfigurationApplyPolicy::Action::ApplyProfiles;
 				return ConfigurationApplyPolicy::ClassifyChange(change, directShowActive);

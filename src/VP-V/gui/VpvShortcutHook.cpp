@@ -4,11 +4,12 @@
 #include <pch.h>
 
 #include "VideoProcessorDlg.h"
+#include "VpvDialogState.h"
 
 #include <ConfigurationLiveApply.h>
 #include <DebugLog.h>
 #include <ShortcutDefaults.h>
-#include <VP-V/gui/VpShortcuts.h>
+#include <VP-V/gui/VpExtendedShortcuts.h>
 #include <VP-V/modules/control/diagnostics/StateReportSettings.h>
 #include <resource.h>
 
@@ -283,22 +284,28 @@ bool IsRepeatableShortcutCommand(WORD command)
 
 const std::vector<ShortcutDefinition>& AllShortcutDefinitions()
 {
-	static const std::vector<ShortcutDefinition> all = VpvShortcuts::Merge(kHostShortcutDefinitions);
+	static const std::vector<ShortcutDefinition> all = VpvShortcuts::MergeAll(kHostShortcutDefinitions);
 	return all;
 }
 
 bool TryGetCompiledDefault(const char* configKey, const char*& chord, bool& rendererSpecific)
 {
 	const ShortcutDefault* compiled = FindShortcutDefault(configKey);
-	if (!compiled)
+	if (compiled)
 	{
-		chord = "";
-		rendererSpecific = false;
-		return false;
+		chord = compiled->chord;
+		rendererSpecific = compiled->rendererSpecific;
+		return true;
 	}
-	chord = compiled->chord;
-	rendererSpecific = compiled->rendererSpecific;
-	return true;
+	if (const VpvShortcuts::VpDefault* vp = VpvShortcuts::FindVpDefault(configKey))
+	{
+		chord = vp->chord;
+		rendererSpecific = vp->rendererSpecific;
+		return true;
+	}
+	chord = "";
+	rendererSpecific = false;
+	return false;
 }
 
 // Bug hunt 3 (SH10): Config's grammar (ShortcutChord.h), not a second copy.
@@ -374,6 +381,8 @@ void StopObserverForDialog()
 
 void CVideoProcessorDlg::StopGlobalShortcutObserver()
 {
+	if (m_extensionState)
+		VpvGuiInternal::StateOf(m_extensionState).activityToast.Shutdown();
 	DialogShortcuts::StopObserverForDialog();
 }
 

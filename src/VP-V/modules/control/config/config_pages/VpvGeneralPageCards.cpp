@@ -8,6 +8,7 @@
 #include "VpvGeneralPageCards.h"
 #include "VpvBothPathwayCards.h"
 #include "VpvConfigFormApi.h"
+#include <VP-V/core/ActivityToastModel.h>
 #include <VP-V/core/AheadCeiling.h>
 
 #include <QAbstractSpinBox>
@@ -227,12 +228,129 @@ namespace Vpv
 				QStringLiteral("Local files played in MPC-HC / MPC-BE through VP's processing. Read by the filter when it starts and when this file changes."),
 				filePlayback };
 		}
+
+		// VP-V only (Output > Main): Live Activity Corner Toast settings ([vpv] activity_toast*).
+		// Hosted under the Output unit tab (vpvOnlyTabs), so Original pathway greys it cleanly;
+		// runtime is strictly off on the Original pathway as well.
+		UnitCard ActivityToastCard(EditorKit& kit)
+		{
+			EditorKit* k = &kit;
+			const QString section = QStringLiteral("vpv");
+			auto* body = new QWidget;
+			QFormLayout* form = Form(body);
+
+			// Mode: off (default) | brief | detailed
+			{
+				auto* combo = new QComboBox;
+				combo->setObjectName(kit.controlName(section, QStringLiteral("activity_toast")));
+				combo->setAccessibleName(QStringLiteral("Live activity corner toast mode"));
+				combo->addItem(QStringLiteral("Off (default)"), QStringLiteral("off"));
+				combo->addItem(QStringLiteral("Brief (major events)"), QStringLiteral("brief"));
+				combo->addItem(QStringLiteral("Detailed (all transitions)"), QStringLiteral("detailed"));
+				VpvActivityToast::Mode mode = VpvActivityToast::Mode::Off;
+				const QString raw = kit.value(section, QStringLiteral("activity_toast"), QString());
+				if (!raw.trimmed().isEmpty())
+					VpvActivityToast::ParseMode(raw.toStdString(), mode);
+				const int idx = combo->findData(QString::fromLatin1(VpvActivityToast::ModeName(mode)));
+				combo->setCurrentIndex(idx >= 0 ? idx : 0);
+				combo->setToolTip(QStringLiteral(
+					"Shows brief plain-English corner notifications when VP-V adapts to a new aspect ratio, lens, "
+					"cadence lock, refresh rate, re-base, Dolby Vision/HDR mode, Dynamic Drive, or fallback. "
+					"Detailed adds subtitle relocation, active crop changes, resync, and de-judder transitions. "
+					"Default: Off. Live-applied without restarting playback. Key: [vpv] activity_toast."));
+				QObject::connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), combo, [k, combo, section](int)
+				{
+					k->setKnown(section, QStringLiteral("activity_toast"), combo->currentData().toString());
+					k->markDirty(combo);
+				});
+				form->addRow(QStringLiteral("Activity toast"), combo);
+			}
+
+			// Corner: bottom-left (default) | bottom-right
+			{
+				auto* combo = new QComboBox;
+				combo->setObjectName(kit.controlName(section, QStringLiteral("activity_toast_corner")));
+				combo->setAccessibleName(QStringLiteral("Live activity corner toast placement"));
+				combo->addItem(QStringLiteral("Bottom-left (default)"), QStringLiteral("bottom-left"));
+				combo->addItem(QStringLiteral("Bottom-right"), QStringLiteral("bottom-right"));
+				VpvActivityToast::Corner corner = VpvActivityToast::Corner::BottomLeft;
+				const QString raw = kit.value(section, QStringLiteral("activity_toast_corner"), QString());
+				if (!raw.trimmed().isEmpty())
+					VpvActivityToast::ParseCorner(raw.toStdString(), corner);
+				const int idx = combo->findData(QString::fromLatin1(VpvActivityToast::CornerName(corner)));
+				combo->setCurrentIndex(idx >= 0 ? idx : 0);
+				combo->setToolTip(QStringLiteral(
+					"Corner of the active picture where live activity toasts stack upward. "
+					"Honours anamorphic lens scaling and screen bounds. Default: Bottom-left. Key: [vpv] activity_toast_corner."));
+				QObject::connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), combo, [k, combo, section](int)
+				{
+					k->setKnown(section, QStringLiteral("activity_toast_corner"), combo->currentData().toString());
+					k->markDirty(combo);
+				});
+				form->addRow(QStringLiteral("Corner"), combo);
+			}
+
+			// Duration: 1..60 seconds (default 4)
+			{
+				auto* row = new QWidget;
+				auto* rowLayout = new QHBoxLayout(row);
+				rowLayout->setContentsMargins(0, 0, 0, 0);
+				auto* spin = new QSpinBox;
+				spin->setObjectName(kit.controlName(section, QStringLiteral("activity_toast_seconds")));
+				spin->setAccessibleName(QStringLiteral("Live activity toast duration in seconds"));
+				spin->setRange(VpvActivityToast::kMinDisplaySeconds, VpvActivityToast::kMaxDisplaySeconds);
+				spin->setSingleStep(1);
+				spin->setSuffix(QStringLiteral(" s"));
+				spin->setButtonSymbols(QAbstractSpinBox::UpDownArrows);
+				spin->setAlignment(Qt::AlignRight);
+				spin->setMaximumWidth(128);
+				int seconds = VpvActivityToast::kDefaultDisplaySeconds;
+				const QString raw = kit.value(section, QStringLiteral("activity_toast_seconds"), QString());
+				if (!raw.trimmed().isEmpty())
+					VpvActivityToast::ParseSeconds(raw.toStdString(), seconds);
+				spin->setValue(seconds);
+				spin->setToolTip(QStringLiteral(
+					"How long each notification stays visible before fading out (%1 to %2 seconds; default %3 s). "
+					"Key: [vpv] activity_toast_seconds.")
+					.arg(VpvActivityToast::kMinDisplaySeconds)
+					.arg(VpvActivityToast::kMaxDisplaySeconds)
+					.arg(VpvActivityToast::kDefaultDisplaySeconds));
+				QObject::connect(spin, qOverload<int>(&QSpinBox::valueChanged), spin, [k, spin, section](int value)
+				{
+					k->setKnown(section, QStringLiteral("activity_toast_seconds"), QString::number(value));
+					k->markDirty(spin);
+				});
+				auto* reset = new QToolButton;
+				reset->setObjectName(spin->objectName() + QStringLiteral(".reset"));
+				reset->setIcon(reset->style()->standardIcon(QStyle::SP_BrowserReload));
+				reset->setFixedSize(26, 26);
+				reset->setToolTip(QStringLiteral("Reset toast duration to %1 s (default)").arg(VpvActivityToast::kDefaultDisplaySeconds));
+				reset->setAccessibleName(reset->toolTip());
+				QObject::connect(reset, &QToolButton::clicked, spin, [spin] { spin->setValue(VpvActivityToast::kDefaultDisplaySeconds); });
+				rowLayout->addWidget(spin);
+				rowLayout->addWidget(reset);
+				rowLayout->addStretch(1);
+				form->addRow(QStringLiteral("Display time"), row);
+			}
+
+			auto* note = Note(kit, QStringLiteral(
+				"Press Ctrl+Alt+T during playback (customisable on the Shortcuts page) to cycle Off, Brief, and Detailed "
+				"for the current session. Always off on the Original pathway."));
+			note->setObjectName(QStringLiteral("vpv.output.activity_toast.note"));
+			form->addRow(note);
+
+			return { QStringLiteral("output"), QStringLiteral("activity_toast"), QStringLiteral("Live Activity Toast"),
+				QStringLiteral("Translucent corner notifications for live VP-V transitions (default off; applies live)."),
+				body };
+		}
 	}
 
 	std::vector<UnitCard> WithGeneralPageCards(EditorKit& kit, const QString& unitId, std::vector<UnitCard> taken)
 	{
 		if (unitId == QStringLiteral("developer"))
 			taken.push_back(CaptureFixesCard(kit));
+		else if (unitId == QStringLiteral("output"))
+			taken.push_back(ActivityToastCard(kit));
 		else if (unitId == QStringLiteral("both"))
 		{
 			taken.push_back(RoomLightsCard(kit));

@@ -6,7 +6,9 @@
 
 #include <vprenderer/LibplaceboVideoRenderer.h>
 #include <VP-V/abi/VpvAbi.h>
+#include <VP-V/abi/VpvActivityToastInterface.h>
 #include <VP-V/abi/VpvAttachGate.h>
+#include <VP-V/modules/control/renderer/VpvHostAccess.h>
 
 #include <DebugLog.h>
 
@@ -53,8 +55,46 @@ namespace Vpv
 		return false;
 	}
 
+	namespace
+	{
+		class LibplaceboAbiBridge final : public RendererAbiBridge
+		{
+		public:
+			explicit LibplaceboAbiBridge(LibplaceboVideoRenderer& renderer)
+				: activityToast_(renderer)
+				, inner_(renderer)
+			{
+			}
+
+			void* Query(const char* iid) override
+			{
+				if (iid && std::strcmp(iid, IVpvActivityToast::Iid()) == 0)
+					return static_cast<IVpvActivityToast*>(&activityToast_);
+				return inner_.Query(iid);
+			}
+
+		private:
+			struct ActivityToastImpl final : IVpvActivityToast
+			{
+				explicit ActivityToastImpl(LibplaceboVideoRenderer& r) : renderer(r) {}
+				bool SetOverlay(const uint32_t* bgraPixels, int width, int height, int strideBytes, int corner) override
+				{
+					return HostAccess::SetActivityToastOverlay(renderer, bgraPixels, width, height, strideBytes, corner);
+				}
+				bool GetSnapshot(VpvActivityToast::LiveActivitySnapshot& snapshot) const override
+				{
+					return HostAccess::GetActivityToastSnapshot(renderer, snapshot);
+				}
+				LibplaceboVideoRenderer& renderer;
+			};
+
+			ActivityToastImpl activityToast_;
+			RendererAbiBridgeT<LibplaceboVideoRenderer> inner_;
+		};
+	}
+
 	std::unique_ptr<RendererAbiBridge> MakeRendererAbiBridge(LibplaceboVideoRenderer& renderer)
 	{
-		return std::unique_ptr<RendererAbiBridge>(new RendererAbiBridgeT<LibplaceboVideoRenderer>(renderer));
+		return std::unique_ptr<RendererAbiBridge>(new LibplaceboAbiBridge(renderer));
 	}
 }

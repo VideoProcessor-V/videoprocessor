@@ -15,6 +15,7 @@
 #include <IRenderer.h>
 #include <QueueLatency.h>
 #include <VP-V/core/FallbackStatus.h>
+#include <VP-V/gui/VpvActivityToast.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticsReportRun.h>
 #include <VP-V/modules/control/diagnostics/StateReportSettings.h>
 #include <VP-V/modules/output/calibration_lut/calibration/CalibrationController.h>
@@ -104,6 +105,11 @@ struct DialogState
 	std::unique_ptr<Calibration::CalibrationController> calibration;
 	std::shared_ptr<ConfigurationRpcServer::Pending> projectorTestPending;
 	bool projectorTestSuspendedRenderer = false;
+
+	// Live Activity Corner Toast state (UI thread only; timer active only while toasts visible)
+	VpvActivityToast::Config activityToastConfigured;
+	VpvActivityToast::Config stagedActivityToast;
+	VpvGui::ActivityToastController activityToast;
 };
 
 inline DialogState& StateOf(const std::shared_ptr<void>& slot)

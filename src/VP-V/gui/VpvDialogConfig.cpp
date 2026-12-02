@@ -203,6 +203,14 @@ void CVideoProcessorDlg::LoadStartupDialogSettings(const ConfigFile& profileConf
 			DebugLog::Log("Room lights: %s (%s)", s.ambientValue.c_str(), Ambient::Name(s.ambientConfigured.mode));
 	}
 	{
+		std::string toastError;
+		if (!VpvGui::ReadActivityToastConfig(profileConfig, s.activityToastConfigured, toastError))
+			DebugLog::Log("Activity toast settings retained defaults: %s", toastError.c_str());
+		const bool originalPathway = HdrInferenceChoice::FromConfig(profileConfig).originalPathway;
+		s.activityToast.ApplyConfigured(s.activityToastConfigured, originalPathway,
+			std::atomic_load_explicit(&m_videoRenderer, std::memory_order_acquire), true);
+	}
+	{
 		std::string configFolder = profileConfig.GetLoadedPath();
 		const size_t slash = configFolder.find_last_of("\\/");
 		configFolder = slash == std::string::npos ? std::string(".") : configFolder.substr(0, slash);
@@ -233,6 +241,8 @@ bool CVideoProcessorDlg::StageDelta6RuntimeSettings(const ConfigFile& config, st
 			m_stagedRuntimeSettings.captureDisplayFixes, error))   // post-merge audit 2026-10-17
 		return false;
 	if (!Ambient::Read(config, s.stagedAmbient, error))
+		return false;
+	if (!VpvGui::ReadActivityToastConfig(config, s.stagedActivityToast, error))
 		return false;
 	return true;
 }
@@ -286,6 +296,25 @@ void CVideoProcessorDlg::PublishDelta6RuntimeSettings()
 			hc.originalPathway, hc.problem,
 			HdrInferenceChoice::StartupLine(true, hc),
 			HdrInferenceChoice::StartupLine(false, hc), false);
+	}
+	const std::shared_ptr<IVideoRenderer> liveRenderer = std::atomic_load_explicit(&m_videoRenderer, std::memory_order_acquire);
+	if (s.stagedActivityToast != s.activityToastConfigured)
+	{
+		const bool modeChanged = s.stagedActivityToast.mode != s.activityToastConfigured.mode;
+		s.activityToastConfigured = s.stagedActivityToast;
+		if (modeChanged || s.dvTunnelOriginalPathway)
+			m_keyOverrides.erase("activity toast");
+		s.activityToast.ApplyConfigured(s.activityToastConfigured, s.dvTunnelOriginalPathway, liveRenderer, modeChanged);
+		DebugLog::Log("Activity toast applied live: mode=%s corner=%s seconds=%d",
+			VpvActivityToast::ModeName(s.activityToastConfigured.mode),
+			VpvActivityToast::CornerName(s.activityToastConfigured.corner),
+			s.activityToastConfigured.displaySeconds);
+	}
+	else
+	{
+		if (s.dvTunnelOriginalPathway)
+			m_keyOverrides.erase("activity toast");
+		s.activityToast.SetOriginalPathway(s.dvTunnelOriginalPathway, liveRenderer);
 	}
 	MagewellBackend::SetRecoverFaults(s.dvTunnelOriginalPathway ? false : m_stagedRuntimeSettings.magewellRecoverFaults);
 	// Restore switch (post-merge audit 2026-10-17): [general] capture_display_fixes.

@@ -7,6 +7,7 @@
 #include <ConfigFile.h>
 #include <RendererProfileConfig.h>
 #include <ShortcutDefaults.h>
+#include <VP-V/gui/VpExtendedShortcuts.h>
 
 #include <QKeySequence>
 #include <QLineEdit>
@@ -55,6 +56,7 @@ const FixedShortcutField kApplicationShortcutFields[] = {
     { "Toggle fullscreen", "fullscreen_toggle", ShortcutDefaultChord("fullscreen_toggle") },
     { "Exit fullscreen", "fullscreen_exit", ShortcutDefaultChord("fullscreen_exit") },
     { "Toggle statistics", "toggle_stats_overlay", ShortcutDefaultChord("toggle_stats_overlay") },
+    { "Toggle live activity toast", "toggle_activity_toast", VpvShortcuts::VpDefaultChord("toggle_activity_toast") },
     { "Screenshot", "capture_rendered_output", ShortcutDefaultChord("capture_rendered_output") },
     { "Save problem report", "state_report", ShortcutDefaultChord("state_report") },
     { "Re-apply rules", "reapply_rules", ShortcutDefaultChord("reapply_rules") },

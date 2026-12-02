@@ -17,6 +17,8 @@
 #include <vprenderer/RendererExtension.h>
 #include <VP-V/modules/colour/display_mapping/DvSceneMinPolicy.h>
 
+namespace VpvActivityToast { struct LiveActivitySnapshot; }
+
 class LibplaceboVideoRenderer;
 class VideoFrame;
 class VideoState;
@@ -71,6 +73,10 @@ namespace Vpv
 		static void BeforeResetLiveQueue(LibplaceboVideoRenderer& r);
 		static void BeforeDisplayChange(LibplaceboVideoRenderer& r);
 		static bool IsRebaseWarmupPending(const LibplaceboVideoRenderer& r);
+		static bool SetActivityToastOverlay(LibplaceboVideoRenderer& r, const uint32_t* bgraPixels,
+			int width, int height, int strideBytes, int corner);
+		static bool GetActivityToastSnapshot(const LibplaceboVideoRenderer& r,
+			VpvActivityToast::LiveActivitySnapshot& snapshot);
 
 		template<class HostImpl>
 		static bool PresentDejudderExtras(HostImpl& i, const Dejudder::ExtrasFrame& f);

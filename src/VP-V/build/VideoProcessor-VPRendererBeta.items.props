@@ -24,6 +24,12 @@
     <ClCompile Include="..\VP-V\modules\output\presentation\MonitorRefreshQuery.cpp" />
     <ClCompile Include="..\VP-V\modules\colour\display_mapping\DvDisplayProfileAdapter.cpp" />
     <ClCompile Include="..\VP-V\modules\control\diagnostics\RendererDiagExport.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\diagnostics\ActivityToastGpuCore.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\control\diagnostics\ActivityToastGpu.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\motion\consumers\OcclusionMaskHook.cpp" />
     <ClCompile Include="..\VP-V\modules\colour\extended_range\ExtendedRange.cpp" />
     <ClCompile Include="..\VP-V\modules\colour\appearance\Cam16LutCache.cpp">

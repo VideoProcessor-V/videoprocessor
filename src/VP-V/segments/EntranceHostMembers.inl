@@ -237,10 +237,12 @@ template<class HostImpl>
 bool Vpv::HostAccess::DrawFrame(HostImpl& h, const pl_frame& source, const pl_frame& destination, pl_render_params& parameters, const pl_frame& image, uint64_t sourceSequence, uint64_t nextSourceSequence, bool cadenceRepeat)
 {
     if (!h.pipelineSlots.OriginalPathway()) h.outputFinish.OnDraw(parameters, h.dejudderMaskParamSet);   // GEM-025(b): the 2nd draw of a frame is the NLS retry
+    pl_frame destWithToast = destination;
+    Vpv::Diagnostics::ActivityToastGpu::ReattachOnRetry(&h, h.pipelineSlots.OriginalPathway(), destination, destWithToast);
     // output_segments_merged: S2/S3 as one hook each for this draw only (restored after).
     OutputSegments::Merger::Scope mergedOutput(h.outputMerger.get(), parameters, &h.s3Frame.renderErrors);
     // WP-24 repeat reuse, call 2 of 3 (upstreamable): a reusable repeat runs the OUTPUT stage only.
-    if (h.repeatReuse.TryDrawRepeat(h.repeatReuse.Key(), h.renderer, destination, parameters))
+    if (h.repeatReuse.TryDrawRepeat(h.repeatReuse.Key(), h.renderer, destWithToast, parameters))
         return true;
     // Stage 12 step A: the planes libplacebo samples, re-based.
     pl_frame frame = source;
@@ -249,7 +251,7 @@ bool Vpv::HostAccess::DrawFrame(HostImpl& h, const pl_frame& source, const pl_fr
     // it gets the captured picture's own crop (never a re-based one).
     if (!h.s3Frame.temporalEntrance.runEntrance)
     {
-        return h.temporalRenderer.Render(h.renderer,frame,destination,parameters,h.pictureProcessingEpoch,
+        return h.temporalRenderer.Render(h.renderer,frame,destWithToast,parameters,h.pictureProcessingEpoch,
             h.s3Frame.extendedRangeRelabelled ? &source.color : nullptr);
     }
     // Stage B: the picture at this refresh's phase in place of A's planes (a
@@ -303,7 +305,7 @@ bool Vpv::HostAccess::DrawFrame(HostImpl& h, const pl_frame& source, const pl_fr
             // Hunt 3 F1: mixed in the output signal domain by VP's PRE_OUTPUT hooks
             // (CrossfadeMix.h): BTB/WTW carried exactly, the extended-range late restore
             // (calibration LUT, wide gamut) once per path before the mix.
-            if (VpvImpl::RenderCrossfadeMix(h, from, frame, destination, parameters,
+            if (VpvImpl::RenderCrossfadeMix(h, from, frame, destWithToast, parameters,
                 h.s3Frame.extendedRangeRelabelled ? &source.color : nullptr, h.rebaseFade))
                 return true;
             // The fallback: libplacebo's frame mixer (linear light: BTB clipped while it runs).
@@ -324,7 +326,7 @@ bool Vpv::HostAccess::DrawFrame(HostImpl& h, const pl_frame& source, const pl_fr
             pl_render_params fade = parameters;
             fade.frame_mixer = &pl_filter_triangle;
             fade.preserve_mixing_cache = false;
-            if (pl_render_image_mix(h.renderer, &mix, &destination, &fade))
+            if (pl_render_image_mix(h.renderer, &mix, &destWithToast, &fade))
                 return true;
             if (!h.rebaseFadeFailedLogged)
             {
@@ -334,7 +336,7 @@ bool Vpv::HostAccess::DrawFrame(HostImpl& h, const pl_frame& source, const pl_fr
         }
     }
     VpvImpl::DrainEntranceBeforeRender(h);   // entrance_gpu_drain: once, after the draw's last entrance run
-    return h.temporalRenderer.Render(h.renderer,frame,destination,parameters,h.pictureProcessingEpoch,
+    return h.temporalRenderer.Render(h.renderer,frame,destWithToast,parameters,h.pictureProcessingEpoch,
         h.s3Frame.extendedRangeRelabelled ? &source.color : nullptr);   // Bill's epoch + VP-V history relabel
 }
 

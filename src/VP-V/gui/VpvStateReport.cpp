@@ -10,6 +10,7 @@
 #include "version.h"
 
 #include <VP-V/abi/VpvHostCalls.h>
+#include <VP-V/gui/VpExtendedShortcuts.h>
 #include <VP-V/gui/VpStatusAdapter.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticHistory.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticsReportRun.h>
@@ -26,6 +27,24 @@
 // VP-V (WP-11): VP's shortcuts (src/VP-V/gui/VpShortcuts.h) dispatch in one place.
 void CVideoProcessorDlg::OnVpCommand(UINT commandId)
 {
+	if (VpvShortcuts::DispatchExtendedCommand(commandId, [this]
+	{
+		if (!m_extensionState)
+			return;
+		auto& s = VpvGuiInternal::StateOf(m_extensionState);
+		std::string statusLine;
+		bool overrideActive = false;
+		std::string overrideValue;
+		s.activityToast.CycleHotkey(std::atomic_load_explicit(&m_videoRenderer, std::memory_order_acquire),
+			GetTickCount64(), statusLine, overrideActive, overrideValue);
+		if (overrideActive)
+			NoteKeyOverride("activity toast", CString(overrideValue.c_str()));
+		else
+			m_keyOverrides.erase("activity toast");
+		if (!statusLine.empty())
+			OnRendererDetailString(CString(statusLine.c_str()), m_rendererGeneration.load(std::memory_order_acquire));
+	}))
+		return;
 	VpvGui::CommandHost host;
 	host.roomLights = [this] { OnCommandRoomLights(); };
 	host.stateReport = [this] { SaveStateReport("hotkey"); };
@@ -120,6 +139,10 @@ void CVideoProcessorDlg::SaveStateReport(const char* trigger)
 		"fullscreen" : "windowed");
 	settings.emplace_back("video_only_ui", m_hideUI ? "true" : "false");
 	settings.emplace_back("stats_overlay", m_statsOverlay ? "true" : "false");
+	const VpvActivityToast::Config toastCfg = s.activityToast.EffectiveConfig();
+	settings.emplace_back("vpv.activity_toast", VpvActivityToast::ModeName(toastCfg.mode));
+	settings.emplace_back("vpv.activity_toast_corner", VpvActivityToast::CornerName(toastCfg.corner));
+	settings.emplace_back("vpv.activity_toast_seconds", std::to_string(toastCfg.displaySeconds));
 	settings.emplace_back("profile_change_display_seconds", std::to_string(m_profileChangeDisplaySeconds));
 	settings.emplace_back("shortcuts.foreground_only", m_shortcutsForegroundOnly ? "true" : "false");
 	settings.emplace_back("shortcuts.global_hotkeys", m_shortcutsGlobalHotkeys ? "true" : "false");

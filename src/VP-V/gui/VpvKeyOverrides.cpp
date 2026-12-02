@@ -49,6 +49,9 @@ void CVideoProcessorDlg::ApplyNewLldvHeuristicChoice(
 	HdrInferenceOptions options = s.hdrInference.Options(); options.originalHeuristic = eff; s.hdrInference.SetOptions(options);
 	s.hdrInferenceProblem = issueText;
 	s.dvTunnelOriginalPathway = isOriginalPath; if (s.dvTunnelOriginalPathway) MagewellBackend::SetRecoverFaults(false);
+	if (isOriginalPath)
+		m_keyOverrides.erase("activity toast");
+	s.activityToast.SetOriginalPathway(isOriginalPath, std::atomic_load_explicit(&m_videoRenderer, std::memory_order_acquire));
 	if (s.dvTunnelOriginalPathway)
 		DebugLog::Log("dv_tunnel_handoff: not used (the Original pathway keeps Bill's tunnel gate)");
 	DebugLog::Log("hdr_inference: %s", (eff ? logWhenOriginal : logWhenVp).c_str());
@@ -180,7 +183,7 @@ bool CVideoProcessorDlg::FullscreenOutputHasFocus() const
 
 std::shared_ptr<void> CVideoProcessorDlg::PollDialogStatusAndRecordCrashState(double refreshRateHz)
 {
-	const auto& s = VpvGuiInternal::StateOf(m_extensionState);
+	auto& s = VpvGuiInternal::StateOf(m_extensionState);
 	// VP-V (WP-11): one poll of the renderer's VP lines for the crash state and the overlay.
 	auto snapshot = std::make_shared<VpvGui::Snapshot>(VpvGui::Poll(m_videoRenderer.get()));
 	// Crash state (owner 2026-10-15): the key facts of this moment, kept in
@@ -216,7 +219,10 @@ std::shared_ptr<void> CVideoProcessorDlg::PollDialogStatusAndRecordCrashState(do
 	// VP-V (WP-11): the renderer-owned keys ("-" for each without a renderer).
 	VpvGui::RecordCrashState(crashState, m_videoRenderer.get(), *snapshot,
 		m_videoRenderer ? ContentIntentLine() : CString(), s.intentStatus);
-	UpdateFallbacksStatus(VpvGui::FallbacksHeading(*snapshot));   // r6 fix 7
+	const std::string fallbacksHeading = VpvGui::FallbacksHeading(*snapshot);
+	UpdateFallbacksStatus(fallbacksHeading);   // r6 fix 7
+	s.activityToast.Poll(std::atomic_load_explicit(&m_videoRenderer, std::memory_order_acquire),
+		s.hdrInferredApplied, DvTunnelHandedOff(), fallbacksHeading, GetTickCount64());
 	return snapshot;
 }
 

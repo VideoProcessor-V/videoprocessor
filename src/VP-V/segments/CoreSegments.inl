@@ -8,6 +8,7 @@
 // Render thread (renderMutex held; Initialize and ApplyProfileSettingsLiveLocked), as before.
 #pragma once
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/modules/control/diagnostics/ActivityToastGpuHooks.h>
 #include <VP-V/modules/scaling/chroma_upscale/CflHookOffsets.h>
 #include <VP-V/segments/CoreSegmentCaches.h>
 static bool ReadHookListTraceEnv() { char f[4] = {}; return GetEnvironmentVariableA("VP_HOOK_LIST_TRACE", f, sizeof(f)) != 0 && f[0] == '1'; }
@@ -40,6 +41,7 @@ void LibplaceboVideoRenderer::Impl::UpdatePipelineSlots(const RendererSettings& 
 		vpPhasePlanesValid = false;
 		const VpRebaseWarmup::Controller::Outcome warm = rebaseWarmup.EnterOriginalPathway();
 		if (warm.fallbackChanged) SyncFallback(warm.fallback);
+		Vpv::Diagnostics::ActivityToastGpu::ReleaseForOriginalPathway(this);
 		ResetEntrancePlan();
 	}
 	VpFrameAnalysis::Host::SetLimitedDomain(settings.sourceCodingFixes);   // DIV-AN-01 either/or (Original: off = Bill's codes)
@@ -205,6 +207,7 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
     {
         const bool fullRelatch = (dvPending.counters & VpIndicator::Bit(VpIndicator::kFull)) != 0;
         h.dvStage.OnDvResyncRelatch(fullRelatch ? h.temporalRenderer.ProcessingRenderer(h.renderer) : nullptr);
+        Vpv::Diagnostics::ActivityToastGpu::NoteDvRelatch(&h);
     }
     const DvFidelity::FrameExtension* dvFidelity = (dvSwitches.Any() && convertedPayload) ? DvFidelity::ExtensionFromPayloadSlot(convertedPayload->extension) : nullptr;
     const bool dolbyStyleWanted = dvNeedsView && !target.lut &&
@@ -815,5 +818,15 @@ Vpv::S3FrameGuard<HostImpl> Vpv::HostAccess::CollectFrameHooks(HostImpl& h, pl_f
         h.ReleaseFallback(TemporalHistoryPolicy::FallbackId());
     if (!h.pipelineSlots.OriginalPathway())   // Original: no recorder, not even its environment read
         TraceFrameHookList(&h, frameParams, h.frameSlotHooks, h.customHooks, submittedNls);   // P4 f test recorder (VP_HOOK_LIST_TRACE), after the moved body
+    if (h.pipelineSlots.OriginalPathway()) Vpv::Diagnostics::ActivityToastGpu::UpdateFrameAndOverlay(&h, true, { &h });
+    else {
+        const float outW = baseTarget.planes[0].texture ? static_cast<float>(baseTarget.planes[0].texture->params.w) : (baseTarget.crop.x1 - baseTarget.crop.x0);
+        const float outH = baseTarget.planes[0].texture ? static_cast<float>(baseTarget.planes[0].texture->params.h) : (baseTarget.crop.y1 - baseTarget.crop.y0);
+        const AnamorphicPresentation::Screen scr = AnamorphicPresentation::FitScreen(h.configuredScreenTarget, h.configuredScreenAspect, h.anamorphicScale, { 0.0, 0.0, static_cast<double>(outW), static_cast<double>(outH) }, ResolveVerticalPictureAlignment(h.verticalAlignment), h.screenEdgePadding);
+        const std::shared_ptr<VpIndicator::Indicator> ind = h.resync.GetIndicator();
+        const bool dvRgbFb = state.dolbyVisionTunnel && convertedPayload && (DolbyVisionTunnelSdrPassthrough(state.videoFrameEncoding, convertedPayload->dolby) || (h.activeSettings.dvTunnelFixes && DolbyVisionTunnelR10SdrPassthrough(state.videoFrameEncoding, convertedPayload->dolby)));
+        const double loadedDispHz = h.renderLoadDisplayRefreshHz.load(std::memory_order_acquire), dispHz = loadedDispHz > 0.0 ? loadedDispHz : h.customHookRefreshHz;
+        Vpv::Diagnostics::ActivityToastGpu::UpdateFrameAndOverlay(&h, false, { &h, h.d3d11 ? h.d3d11->gpu : nullptr, &baseTarget, &renderImage, &target, sourceSequence, width, height, h.configuredScreenTarget, h.activeSettings.scaleOsd, hdrTrustedPicture.available, h.configuredScreenAspect, h.anamorphicScale, scr.valid ? static_cast<float>(scr.rect.left) : 0.0f, scr.valid ? static_cast<float>(scr.rect.top) : 0.0f, scr.valid ? static_cast<float>(scr.rect.right) : outW, scr.valid ? static_cast<float>(scr.rect.bottom) : outH, scr.valid ? static_cast<float>(scr.rect.bottom - scr.rect.top) : outH, scr.valid ? scr.physicalAspect : (h.configuredScreenTarget ? h.configuredScreenAspect : (outH > 0.0f ? (static_cast<double>(outW) / static_cast<double>(outH)) * h.anamorphicScale : 0.0)), hdrTrustedPicture.left, hdrTrustedPicture.top, hdrTrustedPicture.right, hdrTrustedPicture.bottom, static_cast<uint8_t>(h.nlsDecision.mode), submittedNls != nullptr, h.subtitleBoxResult.bounds.Valid(), subtitleCompositionSucceeded && relocatedSubtitle.valid && relocatedSubtitle.source.Valid() && relocatedSubtitle.destination.Valid(), relocatedSubtitle.fromTopBar, static_cast<int32_t>(relocatedSubtitle.destination.top - relocatedSubtitle.source.top), h.pulldownFilmHz, h.pulldownAcquiring, dispHz, captureRateHz, static_cast<uint8_t>(h.dejudderReason), h.rebaseFactor, h.rebaseFactorX, h.rebaseFade, h.rebaseWarmup.Pending(), static_cast<uint64_t>(h.resyncLibplaceboFlushes), ind != nullptr, ind ? ind->Era() : 0u, ind ? ind->Total(VpIndicator::kFull) : 0u, state.dolbyVisionTunnel && !dvRgbFb, dvRgbFb, dvVpMapping, dvVpMapping && dolbyStyleWanted, state.eotf == EOTF::PQ ? 1 : (state.eotf == EOTF::HLG ? 2 : 0), h.dynamicDrive.Module(), h.fallbacks.Heading() });
+    }
     return Vpv::S3FrameGuard<HostImpl>(&h);
 }

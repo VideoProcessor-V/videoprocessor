@@ -371,7 +371,7 @@ namespace ProfileSchemaHooks
 			"pipeline_slots_off", "calibration_lut_stage", "pipeline_entrance_once", "output_segments_merged", "frame_analysis_store", "resync_event", "entrance_gpu_drain", "dither_need", "hdr_inference" };
 		bool known = false;
 		for (const char* candidate : vpvKeys) known = known || key == candidate;
-		for (const char* candidate : { "retirement_a", "retirement_b", "retirement_c", "retirement_d" }) known = known || key == candidate;   // UI-only decisions
+		for (const char* candidate : { "retirement_a", "retirement_b", "retirement_c", "retirement_d", "activity_toast", "activity_toast_corner", "activity_toast_seconds" }) known = known || key == candidate;   // UI-only decisions
 		return known;
 	}
 
@@ -388,7 +388,7 @@ namespace ProfileSchemaHooks
 					error = "[vpv] unknown key '" + value.first + "'";
 					return false;
 				}
-				if (!ValidateBaseSetting(value.first, value.second))
+				if (value.first.compare(0, 14, "activity_toast") != 0 && !ValidateBaseSetting(value.first, value.second))
 				{
 					error = "[vpv] invalid " + value.first + " '" + value.second + "'";
 					return false;
