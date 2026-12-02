@@ -1301,8 +1301,10 @@ public:
 					Assert::IsTrue(mAligned.vRec >= 90.0,
 						L"AlignedSharpnessA2e blind role detector must achieve >= 90.0% valley recall against x265 CSV");
 				}
-				if (mAligned.detPeaks > 0u)
+				if (mAligned.encPeaks > 0u)
 				{
+					Assert::IsTrue(mAligned.detPeaks > 0u,
+						L"AlignedSharpnessA2e blind role detector must detect > 0 peaks whenever x265 CSV contains encoded peaks");
 					Assert::IsTrue(mAligned.prec >= 50.0,
 						L"AlignedSharpnessA2e blind role detector must achieve >= 50.0% peak precision against x265 CSV");
 				}
@@ -1678,6 +1680,7 @@ public:
 					p0MeanHfRatio = meanHfRatio;
 					p0OwnGrainBeta = meanOwnGrainBeta;
 					Assert::IsTrue(allOutputsFinite, L"Shipping P0 real-clip outputs must be 100% finite");
+					Assert::IsTrue(cntGlobal > 0u, L"Shipping P0 real-clip evaluation must score > 0 frames");
 					Assert::IsTrue(std::isfinite(p5Ratio) && p5Ratio <= 1.05,
 						L"Shipping P0 real-clip P5 0.5-4Hz flicker ratio must not amplify (> 1.05)");
 					Assert::IsTrue(meanWorst5 >= -0.05,
@@ -1686,13 +1689,15 @@ public:
 						L"Shipping P0 real-clip worsened cell fraction (> 0.1 dB drop) must stay <= 5.0%");
 					if (cs.isGrainy)
 					{
-						Assert::IsTrue(meanHfRatio >= 0.96,
+						Assert::IsTrue(cntHf > 0u && meanHfRatio >= 0.96,
 							L"Shipping P0 must preserve high-frequency grain ratio >= 0.96 on grainy footage");
 						Assert::IsTrue(cntGrainBeta > 0u && meanOwnGrainBeta >= 0.95,
 							L"Shipping P0 must preserve own-grain OLS retention beta >= 0.95 on grainy footage");
 					}
-					else if (cntW3 > 0u)
+					else
 					{
+						Assert::IsTrue(cntW3 > 0u,
+							L"Shipping P0 must evaluate > 0 valley W3 frames on clean multi-GOP compressed footage");
 						Assert::IsTrue(meanW3 > 0.0,
 							L"Shipping P0 must achieve positive valley W3 delta-dB on clean compressed footage");
 					}
