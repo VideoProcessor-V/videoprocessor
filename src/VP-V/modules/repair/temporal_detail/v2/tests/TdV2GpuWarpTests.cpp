@@ -4764,44 +4764,66 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 						L"Zero-copy mis-sized ref texture must engage GpuDispatchFailed");
 				}
 
-				// (C) PROD-9.1 / #8: Paired Finite-Baseline Blast-Radius Isolation on Zero-Copy GPU!
-				//     With enableA2eEmpiricalPrior=true, enableEmpiricalBayesShrinkage=true, enableCarryForward=true,
-				//     a single injected NaN at (8, 8) in cell (0, 0) on a 128x128 (8x8 cell) frame MUST:
+				// (C) PROD-9.1 / #8: Non-Vacuous Paired Finite-Baseline A2e/EB Blast-Radius Isolation on Zero-Copy GPU!
+				//     Uses a 224x224 (14x14 cell) periodic 16x16-tiled scene with distinct refA != refB and hasStepPrior=false
+				//     so useA2ePrior + Empirical-Bayes shrinkage genuinely run. A single injected NaN at (4, 4) in cell (0, 0) MUST:
 				//       1. Engage StandInKind::NonFiniteClosure and report nonFiniteCells >= 1.
 				//       2. Hard-close poisoned cell (0, 0) to exact tdDelta == 0.0 (outputY == receivedY bit-for-bit).
 				//       3. Produce exact 0.0 diff vs paired finite baseline on all distant cells outside local filter+pool
-				//          support (cx >= 5 && cy >= 5, pixels [80..128)x[80..128), zero A2e/EB/5x5 blast-radius spread!).
-				//       4. Keep seq + 1 (finite inputs) carry state uncontaminated (exact 0.0 diff on [80..128)x[80..128)).
+				//          support (cx >= 8 && cy >= 8, pixels [128..224)x[128..224), zero A2e/EB/5x5 blast-radius spread!).
+				//       4. Keep seq + 1 (finite inputs) carry state uncontaminated (exact 0.0 diff on [128..224)x[128..224)).
 				{
-					const int isoW = 128, isoH = 128, isoCw = 8, isoCh = 8;
+					const int isoW = 224, isoH = 224, isoCw = 14, isoCh = 14;
 					const ActiveRect isoFull = ActiveRect::Full(isoW, isoH);
 					const CellMotionField isoStill = CellMotionField::Uniform(isoCw, isoCh, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
-					const TdV2Plane isoBase = RenderScene(isoW, isoH, 0.0, 0.0);
-					const TdV2Plane isoCur  = AddCodingDamage(isoBase, 7.0, 1310u, 0.2, isoFull);
-					const TdV2Plane isoCur2 = AddCodingDamage(isoBase, 7.0, 1319u, 0.2, isoFull);
+
+					TdV2Plane isoCur(isoW, isoH, 0.0), isoCur2(isoW, isoH, 0.0);
+					TdV2Plane isoRefA(isoW, isoH, 0.0), isoRefB(isoW, isoH, 0.0);
+					for (int y = 0; y < isoH; ++y)
+					{
+						const int ty = y & 15;
+						for (int x = 0; x < isoW; ++x)
+						{
+							const int tx = x & 15;
+							const double masterV = 500.0 + 40.0 * std::sin(2.0 * kPi * tx / 16.0) * std::cos(2.0 * kPi * ty / 16.0);
+							const double mCur = 8.0 * std::cos(2.0 * kPi * (tx + 0.5) / 4.0) * std::cos(2.0 * kPi * (ty + 0.5) / 4.0);
+							const double mA = 3.0 * std::cos(2.0 * kPi * (tx + 0.5) / 4.0);
+							const double mB = 3.0 * std::cos(2.0 * kPi * (ty + 0.5) / 4.0);
+							const double hCur = 8.0 * static_cast<double>((((tx + ty) & 1) * 2) - 1);
+							const double hA = 3.0 * static_cast<double>(((tx & 1) * 2) - 1);
+							const double hB = 3.0 * static_cast<double>(((ty & 1) * 2) - 1);
+							isoCur.at(x, y)  = static_cast<double>(static_cast<float>(masterV + 9.0 + mCur + hCur));
+							isoCur2.at(x, y) = static_cast<double>(static_cast<float>(masterV - 8.0 - 0.85 * mCur - 0.85 * hCur));
+							isoRefA.at(x, y) = static_cast<double>(static_cast<float>(masterV + 2.5 + mA + hA));
+							isoRefB.at(x, y) = static_cast<double>(static_cast<float>(masterV - 2.5 + mB + hB));
+						}
+					}
 					TdV2Plane isoNanCur = isoCur;
-					isoNanCur.at(8, 8) = std::numeric_limits<double>::quiet_NaN();
+					isoNanCur.at(4, 4) = std::numeric_limits<double>::quiet_NaN();
 
 					// Negative control (Rule 3): unguarded Gaussian band decomposition spreads 1 NaN into >= 7x7 (49-px) NaN block!
 					{
 						const ThreeBandPlanes unguardedBands = DecomposeActiveBands(isoNanCur, isoFull);
 						size_t spreadNaNs = 0;
-						for (int y = 5; y <= 11; ++y)
-							for (int x = 5; x <= 11; ++x)
+						for (int y = 1; y <= 7; ++y)
+							for (int x = 1; x <= 7; ++x)
 								if (!std::isfinite(unguardedBands.H.at(x, y)) || !std::isfinite(unguardedBands.M.at(x, y)))
 									++spreadNaNs;
 						Assert::AreEqual(static_cast<size_t>(49u), spreadNaNs,
 							L"Negative control: unguarded Gaussian blur of single NaN must poison all 49 pixels in 7x7 block");
 					}
 
-					OwnedTex tIsoRec(ctx.gpu), tIsoCleanFin(ctx.gpu), tIsoCleanNan(ctx.gpu), tIsoClean2(ctx.gpu), tIsoRef(ctx.gpu);
-					OwnedTex tIsoOutYFin(ctx.gpu), tIsoOutYNan(ctx.gpu), tIsoOutCleanNan(ctx.gpu), tIsoDeltaNan(ctx.gpu);
+					OwnedTex tIsoRec(ctx.gpu), tIsoCleanFin(ctx.gpu), tIsoCleanNan(ctx.gpu), tIsoClean2(ctx.gpu);
+					OwnedTex tIsoRefA(ctx.gpu), tIsoRefB(ctx.gpu);
+					OwnedTex tIsoOutYFin(ctx.gpu), tIsoOutYNoA2e(ctx.gpu), tIsoOutYNan(ctx.gpu), tIsoOutCleanNan(ctx.gpu), tIsoDeltaNan(ctx.gpu);
 					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoRec.tex, isoW, isoH, fmtR32, true, false, true, false));
 					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoCleanFin.tex, isoW, isoH, fmtR32, true, false, true, false));
 					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoCleanNan.tex, isoW, isoH, fmtR32, true, false, true, false));
 					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoClean2.tex, isoW, isoH, fmtR32, true, false, true, false));
-					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoRef.tex, isoW, isoH, fmtR32, true, false, true, false));
+					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoRefA.tex, isoW, isoH, fmtR32, true, false, true, false));
+					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoRefB.tex, isoW, isoH, fmtR32, true, false, true, false));
 					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoOutYFin.tex, isoW, isoH, fmtR32, true, true, false, true));
+					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoOutYNoA2e.tex, isoW, isoH, fmtR32, true, true, false, true));
 					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoOutYNan.tex, isoW, isoH, fmtR32, true, true, false, true));
 					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoOutCleanNan.tex, isoW, isoH, fmtR32, true, true, false, true));
 					Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tIsoDeltaNan.tex, isoW, isoH, fmtRG32, true, true, false, true));
@@ -4809,14 +4831,37 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 					Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tIsoCleanFin.tex, isoCur));
 					Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tIsoCleanNan.tex, isoNanCur));
 					Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tIsoClean2.tex, isoCur2));
-					Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tIsoRef.tex, isoBase));
+					Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tIsoRefA.tex, isoRefA));
+					Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tIsoRefB.tex, isoRefB));
 
 					Config cfgIso = MakePreset(Preset::Reference, Mode::On);
 					cfgIso.enableLongAnchor = false;
 					cfgIso.enableCarryForward = true;
 					cfgIso.enableA2eEmpiricalPrior = true;
 					cfgIso.enableEmpiricalBayesShrinkage = true;
+
+					// Non-vacuity check 1: verify CPU A2e empiricalOwnError.valid == true on this exact distinct-ref scene!
+					{
+						FrameProcessInput cpuCheckIn{};
+						cpuCheckIn.seq = 1313u;
+						cpuCheckIn.receivedY = isoCur;
+						cpuCheckIn.cleanY = isoCur;
+						cpuCheckIn.hasCleanSplit = true;
+						cpuCheckIn.activeRect = isoFull;
+						cpuCheckIn.prevPeak = { &isoRefA, &isoStill, false };
+						cpuCheckIn.nextPeak = { &isoRefB, &isoStill, false };
+						cpuCheckIn.hasStepPrior = false;
+						const FrameProcessResult cpuCheckRes = TdV2ReferenceEngine(cfgIso).ProcessFrame(cpuCheckIn);
+						Assert::IsTrue(cpuCheckRes.empiricalOwnError.valid,
+							L"Non-vacuity: distinct periodic refs with hasStepPrior=false must produce valid A2e empiricalOwnError");
+					}
+
+					Config cfgNoA2e = cfgIso;
+					cfgNoA2e.enableA2eEmpiricalPrior = false;
+					cfgNoA2e.enableEmpiricalBayesShrinkage = false;
+
 					GpuEngineGuard guardFin(ctx.gpu, cfgIso);
+					GpuEngineGuard guardNoA2e(ctx.gpu, cfgNoA2e);
 					GpuEngineGuard guardNan(ctx.gpu, cfgIso);
 
 					auto buildIsoIn = [&](uint64_t seq, pl_tex recT, pl_tex clnT) -> GpuFrameInput
@@ -4827,16 +4872,15 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 						gi.cleanYTex = clnT;
 						gi.hasCleanSplit = true;
 						gi.activeRect = isoFull;
-						gi.prevPeak = { tIsoRef.tex, &isoStill, false };
-						gi.nextPeak = { tIsoRef.tex, &isoStill, false };
-						gi.hasStepPrior = true;
-						gi.estimatedStepDelta = 20.0;
-						gi.zeroCoeffFraction = 0.35;
+						gi.prevPeak = { tIsoRefA.tex, &isoStill, false };
+						gi.nextPeak = { tIsoRefB.tex, &isoStill, false };
+						gi.hasStepPrior = false; // Force A2e empirical prior + EB shrinkage active!
 						return gi;
 					};
 
-					GpuFrameOutput finOut1{}, nanOut1{};
+					GpuFrameOutput finOut1{}, noA2eOut1{}, nanOut1{};
 					finOut1.outputYTex = tIsoOutYFin.tex;
+					noA2eOut1.outputYTex = tIsoOutYNoA2e.tex;
 					nanOut1.outputYTex = tIsoOutYNan.tex;
 					nanOut1.outputCleanTex = tIsoOutCleanNan.tex;
 					nanOut1.tdDeltaTex = tIsoDeltaNan.tex;
@@ -4844,15 +4888,17 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 					StandInRegistry nanSi;
 
 					Assert::IsTrue(guardFin.engine.ProcessFrameGpu(ctx.gpu, ctx.dispatch, buildIsoIn(1313u, tIsoRec.tex, tIsoCleanFin.tex), finOut1, nullptr, nullptr));
+					Assert::IsTrue(guardNoA2e.engine.ProcessFrameGpu(ctx.gpu, ctx.dispatch, buildIsoIn(1313u, tIsoRec.tex, tIsoCleanFin.tex), noA2eOut1, nullptr, nullptr));
 					Assert::IsTrue(guardNan.engine.ProcessFrameGpu(ctx.gpu, ctx.dispatch, buildIsoIn(1313u, tIsoRec.tex, tIsoCleanNan.tex), nanOut1, nullptr, &nanSi),
 						L"Zero-copy single injected NaN must complete cleanly");
 					Assert::IsTrue(nanOut1.nonFiniteCells >= 1u, L"Zero-copy single NaN must report nonFiniteCells >= 1");
 					Assert::IsTrue(nanSi.IsActive(StandInKind::NonFiniteClosure),
 						L"Zero-copy single injected NaN must engage StandInKind::NonFiniteClosure");
 
-					TdV2Plane finOutY1, nanOutY1, nanOutClean1, nanDelta1;
+					TdV2Plane finOutY1, noA2eOutY1, nanOutY1, nanOutClean1, nanDelta1;
 					bool anyBnd = false;
 					Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, tIsoOutYFin.tex, isoW, isoH, finOutY1));
+					Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, tIsoOutYNoA2e.tex, isoW, isoH, noA2eOutY1));
 					Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, tIsoOutYNan.tex, isoW, isoH, nanOutY1));
 					Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, tIsoOutCleanNan.tex, isoW, isoH, nanOutClean1));
 					Assert::IsTrue(Detail::DownloadDeltaRG32F(ctx.gpu, tIsoDeltaNan.tex, isoW, isoH, nanDelta1, anyBnd));
@@ -4865,11 +4911,16 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 					const ActiveRect poisonedCell{ 0, 0, 16, 16 };
 					Assert::AreEqual(0.0, MaxAbsPlane(nanDelta1, poisonedCell),
 						L"PROD-9.1: GPU poisoned cell (0,0) must hard-close to exact tdDelta == 0.0");
+					Assert::AreEqual(0.0, MaxAbsDiffRect(nanOutY1, isoCur, poisonedCell),
+						L"PROD-9.1: GPU poisoned cell (0,0) outputY must match receivedY bit-for-bit");
 
-					// Distant cells strictly outside local Gaussian + 5x5 L-band pool support ([80..128)x[80..128)) MUST have exact 0.0 diff!
-					const ActiveRect distantRect{ 80, 80, isoW, isoH };
+					// Distant cells strictly outside local Gaussian + 5x5 L-band pool support ([128..224)x[128..224)) MUST have exact 0.0 diff!
+					const ActiveRect distantRect{ 128, 128, isoW, isoH };
 					const double distantActiveDelta = MaxAbsDiffRect(finOutY1, isoCur, distantRect);
+					const double a2eToggleDelta = MaxAbsDiffRect(finOutY1, noA2eOutY1, distantRect);
 					Assert::IsTrue(distantActiveDelta > 0.5, L"Non-vacuity: distant cells must be actively repaired");
+					Assert::IsTrue(a2eToggleDelta > 0.5,
+						L"Non-vacuity: toggling A2e+EB OFF must change distant-cell GPU output by > 0.5 code");
 					Assert::AreEqual(0.0, MaxAbsDiffRect(nanOutY1, finOutY1, distantRect),
 						L"PROD-9.1: Single NaN cell MUST have exact 0.0 blast-radius spread on distant cells (A2e/EB/pool isolated)");
 

@@ -6059,41 +6059,43 @@ namespace Tests
 
 			// =========================================================================
 			// PROD-9.1 / #8: Chroma Paired Finite-Baseline Non-Finite Blast-Radius Isolation
-			// Covers prevPeak.cleanCb, retainedGrainVarCb, and lumaMotion with A2e+EB active!
+			// Covers prevPeak.cleanCb, retainedGrainVarCb, and lumaMotion with non-vacuous
+			// A2e+EB genuinely active (distinct refA != refB, hasStepPrior = false)!
 			// =========================================================================
 			TEST_METHOD(ChromaNonFiniteBlastRadiusIsolationPairedBaseline)
 			{
-				const int lumaW = 128, lumaH = 128, cw = 8, ch = 8;
-				const int cW = lumaW / 2, cH = lumaH / 2;
+				const int lumaW = 224, lumaH = 224, cw = 14, ch = 14;
+				const int cW = lumaW / 2, cH = lumaH / 2; // 112x112 coded 4:2:0
 				const double qNaN = std::numeric_limits<double>::quiet_NaN();
 				const CellMotionField stillMf = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
 
-				// Periodic 8x8 coded cell tile (16x16 luma cell) repeated across all 8x8 cells so every finite cell
-				// has identical statistics; excluding 1 poisoned cell from A2e/EB keeps the 63-cell prior algebraically
-				// identical to the 64-cell finite baseline (exact 0.0 diff on distant cells if zero leak occurs!).
-				TdV2Plane tileCb(8, 8, 0.0), tileCr(8, 8, 0.0), noiseCb(8, 8, 0.0), noiseCr(8, 8, 0.0);
-				std::mt19937 rng(8842u);
-				std::normal_distribution<double> nd(0.0, 8.0);
-				for (int y = 0; y < 8; ++y)
-				{
-					for (int x = 0; x < 8; ++x)
-					{
-						tileCb.at(x, y) = 520.0 + 45.0 * std::sin(2.0 * kPi * x / 8.0) * std::cos(2.0 * kPi * y / 8.0);
-						tileCr.at(x, y) = 490.0 + 38.0 * std::cos(2.0 * kPi * x / 8.0) * std::sin(2.0 * kPi * y / 8.0);
-						noiseCb.at(x, y) = nd(rng);
-						noiseCr.at(x, y) = nd(rng);
-					}
-				}
-				TdV2Plane masterCb(cW, cH, 0.0), masterCr(cW, cH, 0.0);
+				// Periodic 8x8 coded cell tile (16x16 luma cell) repeated across 14x14 cells with distinct
+				// refA != refB (orthogonal L+M+H errors -> C[0][0]+C[1][1]-2*C[0][1] >> collinearFloor) so
+				// useA2ePrior + EB shrinkage genuinely run and excluding poisoned cell (0,0) keeps the interior
+				// median A2e prior & tau^2 bit-identical (0.0 diff on distant cells [64..112)^2).
 				TdV2Plane curCb(cW, cH, 0.0), curCr(cW, cH, 0.0);
+				TdV2Plane refACb(cW, cH, 0.0), refACr(cW, cH, 0.0);
+				TdV2Plane refBCb(cW, cH, 0.0), refBCr(cW, cH, 0.0);
 				for (int y = 0; y < cH; ++y)
 				{
+					const int ty = y & 7;
 					for (int x = 0; x < cW; ++x)
 					{
-						masterCb.at(x, y) = tileCb.at(x & 7, y & 7);
-						masterCr.at(x, y) = tileCr.at(x & 7, y & 7);
-						curCb.at(x, y) = masterCb.at(x, y) + noiseCb.at(x & 7, y & 7);
-						curCr.at(x, y) = masterCr.at(x, y) + noiseCr.at(x & 7, y & 7);
+						const int tx = x & 7;
+						const double mCb = 520.0 + 40.0 * std::sin(2.0 * kPi * tx / 8.0) * std::cos(2.0 * kPi * ty / 8.0);
+						const double mCr = 490.0 + 36.0 * std::cos(2.0 * kPi * tx / 8.0) * std::sin(2.0 * kPi * ty / 8.0);
+						const double midCur = 8.0 * std::cos(2.0 * kPi * (tx + 0.5) / 4.0) * std::cos(2.0 * kPi * (ty + 0.5) / 4.0);
+						const double midA = 3.0 * std::cos(2.0 * kPi * (tx + 0.5) / 4.0);
+						const double midB = 3.0 * std::cos(2.0 * kPi * (ty + 0.5) / 4.0);
+						const double hiCur = 8.0 * static_cast<double>((((tx + ty) & 1) * 2) - 1);
+						const double hiA = 3.0 * static_cast<double>(((tx & 1) * 2) - 1);
+						const double hiB = 3.0 * static_cast<double>(((ty & 1) * 2) - 1);
+						curCb.at(x, y)  = mCb + 9.0 + midCur + hiCur;
+						refACb.at(x, y) = mCb + 2.5 + midA + hiA;
+						refBCb.at(x, y) = mCb - 2.5 + midB + hiB;
+						curCr.at(x, y)  = mCr - 9.0 - midCur - hiCur;
+						refACr.at(x, y) = mCr - 2.5 - midA - hiA;
+						refBCr.at(x, y) = mCr + 2.5 - midB - hiB;
 					}
 				}
 				const std::vector<double> baseGrain(static_cast<size_t>(cw * ch), 2.0);
@@ -6116,10 +6118,9 @@ namespace Tests
 					in.hasCleanSplit = true;
 					in.retainedGrainVarCb = baseGrain;
 					in.retainedGrainVarCr = baseGrain;
-					in.prevPeak = { &masterCb, &masterCr, &stillMf, false };
-					in.nextPeak = { &masterCb, &masterCr, &stillMf, false };
-					in.hasStepPrior = true;
-					in.estimatedStepDelta = 18.0;
+					in.prevPeak = { &refACb, &refACr, &stillMf, false };
+					in.nextPeak = { &refBCb, &refBCr, &stillMf, false };
+					in.hasStepPrior = false; // Force A2e empirical prior + EB shrinkage active!
 					return in;
 				};
 
@@ -6129,13 +6130,26 @@ namespace Tests
 				AssertPlaneAllFinite(finRes.outputCb, L"Chroma finite baseline outputCb");
 				AssertPlaneAllFinite(finRes.outputCr, L"Chroma finite baseline outputCr");
 
-				// Distant coded region [40..64) x [40..64) (luma [80..128)^2, cells cx>=5 && cy>=5):
-				// Verify non-vacuous active repair on finite baseline first!
-				double maxDistantDelta = 0.0;
-				for (int y = 40; y < cH; ++y)
-					for (int x = 40; x < cW; ++x)
+				// Non-vacuity check: toggling A2e+EB OFF must materially change distant-cell output (> 0.5 code)!
+				Config cfgNoA2e = cfg;
+				cfgNoA2e.enableA2eEmpiricalPrior = false;
+				cfgNoA2e.enableEmpiricalBayesShrinkage = false;
+				const ChromaProcessResult noA2eRes = TdV2ChromaEngine(cfgNoA2e).ProcessFrame(finIn, nullptr);
+
+				// Distant coded region [64..112) x [64..112) (luma [128..224)^2, cells cx>=8 && cy>=8):
+				double maxDistantDelta = 0.0, maxA2eToggleCb = 0.0, maxA2eToggleCr = 0.0;
+				for (int y = 64; y < cH; ++y)
+				{
+					for (int x = 64; x < cW; ++x)
+					{
 						maxDistantDelta = (std::max)(maxDistantDelta, std::fabs(finRes.outputCb.at(x, y) - curCb.at(x, y)));
+						maxA2eToggleCb = (std::max)(maxA2eToggleCb, std::fabs(finRes.outputCb.at(x, y) - noA2eRes.outputCb.at(x, y)));
+						maxA2eToggleCr = (std::max)(maxA2eToggleCr, std::fabs(finRes.outputCr.at(x, y) - noA2eRes.outputCr.at(x, y)));
+					}
+				}
 				Assert::IsTrue(maxDistantDelta > 0.5, L"Non-vacuity: distant chroma cells must be actively repaired");
+				Assert::IsTrue(maxA2eToggleCb > 0.5 && maxA2eToggleCr > 0.5,
+					L"Non-vacuity: toggling A2e+EB OFF must change distant chroma Cb/Cr outputs by > 0.5 code");
 
 				auto checkIsolation = [&](const ChromaProcessInput& badIn, const wchar_t* tag)
 				{
@@ -6153,19 +6167,19 @@ namespace Tests
 							Assert::AreEqual(curCb.at(x, y), badRes.outputCb.at(x, y), 0.0, tag);
 							Assert::AreEqual(curCr.at(x, y), badRes.outputCr.at(x, y), 0.0, tag);
 						}
-					// Distant cells [40..64)x[40..64) MUST match finite baseline bit-for-bit (0.0 blast-radius spread)!
-					for (int y = 40; y < cH; ++y)
-						for (int x = 40; x < cW; ++x)
+					// Distant cells [64..112)x[64..112) MUST match finite baseline bit-for-bit (0.0 blast-radius spread)!
+					for (int y = 64; y < cH; ++y)
+						for (int x = 64; x < cW; ++x)
 						{
 							Assert::AreEqual(finRes.outputCb.at(x, y), badRes.outputCb.at(x, y), 0.0, tag);
 							Assert::AreEqual(finRes.outputCr.at(x, y), badRes.outputCr.at(x, y), 0.0, tag);
 						}
 				};
 
-				// (a) Single NaN in prevPeak.cleanCb at coded (4, 4) inside cell (0, 0)
+				// (a) Single NaN in prevPeak.cleanCb at coded (2, 2) inside cell (0, 0)
 				{
-					TdV2Plane nanRefCb = masterCb;
-					nanRefCb.at(4, 4) = qNaN;
+					TdV2Plane nanRefCb = refACb;
+					nanRefCb.at(2, 2) = qNaN;
 					ChromaProcessInput inA = makeBaseIn();
 					inA.prevPeak.cleanCb = &nanRefCb;
 					checkIsolation(inA, L"PROD-9.1 Chroma: prevPeak.cleanCb NaN isolation");

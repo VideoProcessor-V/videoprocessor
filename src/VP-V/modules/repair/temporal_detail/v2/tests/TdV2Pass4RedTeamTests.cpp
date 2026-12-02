@@ -853,73 +853,143 @@ namespace TdV2Pass4RedNs
 		Assert::IsTrue(goVram.bandRingHits >= 2u, L"Expected >= 2 bandRing hits on clean frame 2");
 		Assert::AreEqual(static_cast<size_t>(0), goVram.nonFiniteCells, L"Clean frame must have 0 nonFiniteCells");
 
-		// Paired finite-baseline run vs single-NaN run in a newly cached reference texture (seq 12):
+		// Paired finite-baseline vs single-NaN band-ring blast-radius isolation on a 224x224 (14x14 cell)
+		// periodic 16x16-tiled scene with distinct refA != refB and A2e/EB active (hasStepPrior = false):
 		// Frame 3 caches seq 12 (miss), Frame 4 re-hits seq 12 from bandRing_!
-		LumaGpuGuard gVramBase(gpu, cfgVram);
-		agVram.arena.BeginFrame();
 		{
-			GpuFrameInput giB1 = giVram; giB1.seq = 1u;
-			GpuFrameOutput goB1 = goVram;
-			Assert::IsTrue(gVramBase.eng.ProcessFrameGpu(gpu, dispatch, giB1, goB1, &agVram.arena));
-		}
-		agVram.arena.BeginFrame();
-		{
-			GpuFrameInput giB2 = giVram; giB2.seq = 2u;
-			GpuFrameOutput goB2 = goVram;
-			Assert::IsTrue(gVramBase.eng.ProcessFrameGpu(gpu, dispatch, giB2, goB2, &agVram.arena));
-		}
+			constexpr int isoW = 224, isoH = 224;
+			constexpr int isoCw = isoW / cellPx, isoCh = isoH / cellPx;
+			const CellMotionField isoStillMv = CellMotionField::Uniform(isoCw, isoCh, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
 
-		TdV2Plane nanRef = refPrevMixed;
-		nanRef.at(8, 8) = std::numeric_limits<double>::quiet_NaN(); // Poison cell (0, 0) only!
-		TexGuard tNanRef = UploadR32Tex(gpu, nanRef);
-		TexGuard tCleanRef12 = UploadR32Tex(gpu, refPrevMixed);
-
-		for (uint64_t stepSeq = 3u; stepSeq <= 4u; ++stepSeq)
-		{
-			GpuFrameInput giBase = giVram;
-			giBase.seq = stepSeq;
-			giBase.prevPeak.cleanTex = tCleanRef12.tex;
-			giBase.prevPeak.cleanSeq = 12u;
-			GpuFrameOutput goBase{};
-			goBase.outputYTex = tOutY.tex;
-			goBase.outputCleanTex = tOutCl.tex;
-			goBase.readbackCellDiagnostics = true;
-			agVram.arena.BeginFrame();
-			Assert::IsTrue(gVramBase.eng.ProcessFrameGpu(gpu, dispatch, giBase, goBase, &agVram.arena));
-			const TdV2Plane baseOut = DownloadR32Tex(gpu, tOutY.tex);
-
-			GpuFrameInput giNan = giVram;
-			giNan.seq = stepSeq;
-			giNan.prevPeak.cleanTex = tNanRef.tex;
-			giNan.prevPeak.cleanSeq = 12u; // Cached on stepSeq == 3, ring-hit on stepSeq == 4!
-			StandInRegistry nanSi;
-			GpuFrameOutput goNan{};
-			goNan.outputYTex = tOutY.tex;
-			goNan.outputCleanTex = tOutCl.tex;
-			goNan.readbackCellDiagnostics = true;
-			agVram.arena.BeginFrame();
-			Assert::IsTrue(gVram.eng.ProcessFrameGpu(gpu, dispatch, giNan, goNan, &agVram.arena, &nanSi));
-
-			const TdV2Plane nanOut = DownloadR32Tex(gpu, tOutY.tex);
-			for (double v : nanOut.v)
-				Assert::IsTrue(std::isfinite(v), L"NaN leaked into GPU outputYTex!");
-			Assert::IsTrue(goNan.nonFiniteCells > 0u,
-				L"bandRing_ hasNonFinite flag must propagate nonFiniteCells > 0 on both miss and ring hit!");
-			Assert::IsTrue(nanSi.IsActive(StandInKind::NonFiniteClosure),
-				L"NonFiniteClosure stand-in must engage visibly on cached NaN reference!");
-			// Blast-radius isolation: distant cell (cx=3, cy=2 -> x in [48..64), y in [32..48)) must stay finite and bounded!
-			for (int y = 32; y < h; ++y)
+			TdV2Plane curIso(isoW, isoH, 0.0), refAIso(isoW, isoH, 0.0), refBIso(isoW, isoH, 0.0);
+			for (int y = 0; y < isoH; ++y)
 			{
-				for (int x = 48; x < w; ++x)
+				const int ty = y & 15;
+				for (int x = 0; x < isoW; ++x)
 				{
-					Assert::IsTrue(std::isfinite(nanOut.at(x, y)) && std::isfinite(baseOut.at(x, y)),
-						L"Distant cell must remain finite");
+					const int tx = x & 15;
+					const double masterV = 500.0 + 40.0 * std::sin(2.0 * kPi * tx / 16.0) * std::cos(2.0 * kPi * ty / 16.0);
+					const double mCur = 8.0 * std::cos(2.0 * kPi * (tx + 0.5) / 4.0) * std::cos(2.0 * kPi * (ty + 0.5) / 4.0);
+					const double mA = 3.0 * std::cos(2.0 * kPi * (tx + 0.5) / 4.0);
+					const double mB = 3.0 * std::cos(2.0 * kPi * (ty + 0.5) / 4.0);
+					const double hCur = 8.0 * static_cast<double>((((tx + ty) & 1) * 2) - 1);
+					const double hA = 3.0 * static_cast<double>(((tx & 1) * 2) - 1);
+					const double hB = 3.0 * static_cast<double>(((ty & 1) * 2) - 1);
+					curIso.at(x, y) = static_cast<double>(static_cast<float>(masterV + 9.0 + mCur + hCur));
+					refAIso.at(x, y) = static_cast<double>(static_cast<float>(masterV + 2.5 + mA + hA));
+					refBIso.at(x, y) = static_cast<double>(static_cast<float>(masterV - 2.5 + mB + hB));
 				}
+			}
+			TdV2Plane nanRef = refAIso;
+			nanRef.at(4, 4) = std::numeric_limits<double>::quiet_NaN(); // Poison cell (0, 0) only (4 + rBase=8 < 16)!
+
+			Config cfgIso = cfgVram;
+			cfgIso.enableA2eEmpiricalPrior = true;
+			cfgIso.enableEmpiricalBayesShrinkage = true;
+
+			ArenaGuard agIso(gpu);
+			Assert::IsTrue(agIso.arena.Reserve(VpSkeleton::PlanArena(
+				TdV2GpuEngine::ArenaRequestsForConfig(gpu, isoW, isoH, cfgIso), VpSkeleton::Tier::T2)));
+			LumaGpuGuard gIsoBase(gpu, cfgIso);
+			LumaGpuGuard gIsoNan(gpu, cfgIso);
+
+			TexGuard tIsoCur = UploadR32Tex(gpu, curIso);
+			TexGuard tIsoRefA = UploadR32Tex(gpu, refAIso);
+			TexGuard tIsoRefB = UploadR32Tex(gpu, refBIso);
+			TexGuard tIsoNanRef = UploadR32Tex(gpu, nanRef);
+			TexGuard tIsoOutY = CreateStorableTex(gpu, isoW, isoH, VpSkeleton::TexFormat::R32F);
+			TexGuard tIsoOutCl = CreateStorableTex(gpu, isoW, isoH, VpSkeleton::TexFormat::R32F);
+
+			auto makeIsoIn = [&](uint64_t seq, pl_tex prevTex, uint64_t prevSeq) -> GpuFrameInput
+			{
+				GpuFrameInput gi{};
+				gi.seq = seq;
+				gi.w = isoW;
+				gi.h = isoH;
+				gi.receivedYTex = tIsoCur.tex;
+				gi.cleanYTex = tIsoCur.tex;
+				gi.hasCleanSplit = true;
+				gi.hasStepPrior = false; // Force A2e empirical prior + EB shrinkage active!
+				gi.prevPeak.cleanTex = prevTex;
+				gi.prevPeak.cleanSeq = prevSeq;
+				gi.prevPeak.motion = &isoStillMv;
+				gi.nextPeak.cleanTex = tIsoRefB.tex;
+				gi.nextPeak.cleanSeq = 11u;
+				gi.nextPeak.motion = &isoStillMv;
+				return gi;
+			};
+
+			// Warm up frames 1..2 identically on both engines so carry + ring state match before seq 12.
+			for (uint64_t warmSeq = 1u; warmSeq <= 2u; ++warmSeq)
+			{
+				GpuFrameOutput goWarm{};
+				goWarm.outputYTex = tIsoOutY.tex;
+				goWarm.outputCleanTex = tIsoOutCl.tex;
+				agIso.arena.BeginFrame();
+				Assert::IsTrue(gIsoBase.eng.ProcessFrameGpu(gpu, dispatch, makeIsoIn(warmSeq, tIsoRefA.tex, 10u), goWarm, &agIso.arena));
+				agIso.arena.BeginFrame();
+				Assert::IsTrue(gIsoNan.eng.ProcessFrameGpu(gpu, dispatch, makeIsoIn(warmSeq, tIsoRefA.tex, 10u), goWarm, &agIso.arena));
+			}
+
+			for (uint64_t stepSeq = 3u; stepSeq <= 4u; ++stepSeq)
+			{
+				GpuFrameOutput goBase{};
+				goBase.outputYTex = tIsoOutY.tex;
+				goBase.outputCleanTex = tIsoOutCl.tex;
+				goBase.readbackCellDiagnostics = true;
+				agIso.arena.BeginFrame();
+				Assert::IsTrue(gIsoBase.eng.ProcessFrameGpu(gpu, dispatch, makeIsoIn(stepSeq, tIsoRefA.tex, 12u), goBase, &agIso.arena));
+				const TdV2Plane baseOut = DownloadR32Tex(gpu, tIsoOutY.tex);
+
+				StandInRegistry nanSi;
+				GpuFrameOutput goNan{};
+				goNan.outputYTex = tIsoOutY.tex;
+				goNan.outputCleanTex = tIsoOutCl.tex;
+				goNan.readbackCellDiagnostics = true;
+				agIso.arena.BeginFrame();
+				Assert::IsTrue(gIsoNan.eng.ProcessFrameGpu(gpu, dispatch, makeIsoIn(stepSeq, tIsoNanRef.tex, 12u), goNan, &agIso.arena, &nanSi));
+				const TdV2Plane nanOut = DownloadR32Tex(gpu, tIsoOutY.tex);
+
+				for (double v : nanOut.v)
+					Assert::IsTrue(std::isfinite(v), L"NaN leaked into GPU outputYTex!");
+				Assert::IsTrue(goNan.nonFiniteCells > 0u,
+					L"bandRing_ hasNonFinite flag must propagate nonFiniteCells > 0 on both miss and ring hit!");
+				Assert::IsTrue(nanSi.IsActive(StandInKind::NonFiniteClosure),
+					L"NonFiniteClosure stand-in must engage visibly on cached NaN reference!");
+				if (stepSeq == 4u)
+				{
+					Assert::IsTrue(goNan.bandRingHits >= 1u,
+						L"Frame 4 must hit cached bandRing_ entry (cleanSeq=12) while propagating hasNonFinite!");
+				}
+
+				// Poisoned cell (0, 0) must hard-close to exact receivedY passthrough (0.0 delta).
+				for (int y = 0; y < cellPx; ++y)
+				{
+					for (int x = 0; x < cellPx; ++x)
+					{
+						Assert::AreEqual(curIso.at(x, y), nanOut.at(x, y), 0.0,
+							L"Poisoned cell (0,0) must close to exact receivedY passthrough (0.0 diff)");
+					}
+				}
+
+				// Non-vacuity + exact 0.0 blast-radius isolation on distant cells (cx >= 8 && cy >= 8 -> [128..224)^2):
+				double maxDistantActive = 0.0;
+				for (int y = 128; y < isoH; ++y)
+				{
+					for (int x = 128; x < isoW; ++x)
+					{
+						maxDistantActive = (std::max)(maxDistantActive, std::fabs(baseOut.at(x, y) - curIso.at(x, y)));
+						Assert::AreEqual(baseOut.at(x, y), nanOut.at(x, y), 0.0,
+							L"Distant cells outside filter+pool support must match finite baseline bit-for-bit (0.0 diff)");
+					}
+				}
+				Assert::IsTrue(maxDistantActive > 0.5,
+					L"Non-vacuity: paired finite band-ring baseline must actively repair distant cells by > 0.5 code");
 			}
 		}
 
 		// -----------------------------------------------------------------
-		// (6) PROD-9.2 (#10b) Standalone Optical Bokeh CPU vs GPU Parity (No External P11):
+		// (6) PROD-9.2 (#10b) Standalone Optical Bokeh & Rack-Focus CPU vs GPU Parity (No External P11):
 		// -----------------------------------------------------------------
 		{
 			TdV2Plane optScene(w, h, 0.0);
@@ -966,6 +1036,53 @@ namespace TdV2Pass4RedNs
 				WMsg("Standalone optical bokeh CPU vs GPU parity maxAbsDiff=%.6f exceeded 1e-3", bokDiff).c_str());
 			Assert::IsTrue(MaxAbsPlaneDiff(optCur, gpuBokRes.outputY) > 0.5,
 				L"Standalone optical bokeh GPU must actively repair L+M banding");
+
+			// GPU rack-focus negative control (sharp refs vs blurred cur): CPU/GPU parity + direct tdMaps M/H veto check!
+			const TdV2Plane sharpRefA = AddZeroMeanUniformNoise(optScene, 1.5, 4304u);
+			const TdV2Plane sharpRefB = AddZeroMeanUniformNoise(optScene, 1.5, 4305u);
+			FrameProcessInput fRackGpu = fBok;
+			fRackGpu.prevPeak.cleanPlane = &sharpRefA;
+			fRackGpu.nextPeak.cleanPlane = &sharpRefB;
+			fRackGpu.estimatedStepDelta = 2.0;
+
+			TdV2ReferenceEngine cpuRack(cfgBok);
+			const FrameProcessResult cpuRackRes = cpuRack.ProcessFrame(fRackGpu);
+			LumaGpuGuard gpuRack(gpu, cfgBok);
+			ag.arena.BeginFrame();
+			const GpuProcessResult gpuRackRes = gpuRack.eng.ProcessFrame(gpu, dispatch, fRackGpu, &ag.arena);
+			Assert::IsTrue(gpuRackRes.succeeded, L"GPU rack-focus ProcessFrame failed");
+			const double rackDiff = MaxAbsPlaneDiff(cpuRackRes.outputY, gpuRackRes.outputY);
+			Assert::IsTrue(rackDiff <= 1e-3,
+				WMsg("GPU rack-focus CPU vs GPU parity maxAbsDiff=%.6f exceeded 1e-3", rackDiff).c_str());
+			Assert::IsTrue(cpuRackRes.focusVetoCells > 0u,
+				L"CPU rack-focus negative control must engage focusVetoCells > 0");
+			Assert::AreEqual(cpuRackRes.focusVetoCells, gpuRackRes.focusVetoCells,
+				L"GPU rack-focus focusVetoCells must match CPU exactly");
+			Assert::AreEqual(nCells, cpuRackRes.tdMaps.size(), L"CPU rack-focus tdMaps size mismatch");
+			Assert::AreEqual(nCells, gpuRackRes.tdMaps.size(), L"GPU rack-focus tdMaps size mismatch");
+
+			size_t gpuRackVetoedMhCells = 0u;
+			for (size_t c = 0; c < nCells; ++c)
+			{
+				const unsigned cpuMask = static_cast<unsigned>(std::lround(cpuRackRes.tdMaps[c].f[TdMapsView::kBandMask]));
+				const unsigned gpuMask = static_cast<unsigned>(std::lround(gpuRackRes.tdMaps[c].f[TdMapsView::kBandMask]));
+				Assert::AreEqual(cpuMask, gpuMask, L"GPU rack-focus tdMaps kBandMask must match CPU on every cell");
+				if ((gpuMask & (2u | 4u)) == 0u)
+				{
+					++gpuRackVetoedMhCells;
+					Assert::AreEqual(0.0f, gpuRackRes.tdMaps[c].f[TdMapsView::kTrailConfidence1], 1e-6f,
+						L"GPU rack-focus vetoed cell must have tdMaps W_M (kTrailConfidence1) == 0");
+					for (int k = 0; k < 2; ++k)
+					{
+						Assert::AreEqual(0.0, cpuRackRes.lumaCellWeights[1][k][c], 1e-12,
+							L"Rack-focus vetoed cell must have W_M == 0");
+						Assert::AreEqual(0.0, cpuRackRes.lumaCellWeights[2][k][c], 1e-12,
+							L"Rack-focus vetoed cell must have W_H == 0");
+					}
+				}
+			}
+			Assert::IsTrue(gpuRackVetoedMhCells >= gpuRackRes.focusVetoCells,
+				L"Every rack-focus vetoed cell must force W_M == 0 and W_H == 0 in tdMaps");
 		}
 	}
 } // namespace TdV2Pass4RedNs
@@ -1519,7 +1636,7 @@ public:
 				WMsg("Standalone optical bokeh must keep L and M active: sumWL=%.3f sumWM=%.3f",
 					sumWlStand / nCells, sumWmStand / nCells).c_str());
 
-			// Negative control: rack-focus (sharp refs vs blurred cur) MUST veto M and H!
+			// Negative control: rack-focus (sharp refs vs blurred cur) MUST veto M and H directly in weights & tdMaps!
 			const TdV2Plane sharpRefA = AddZeroMeanUniformNoise(optScene, 1.5, 6104u);
 			const TdV2Plane sharpRefB = AddZeroMeanUniformNoise(optScene, 1.5, 6105u);
 			FrameProcessInput fRack = fStand;
@@ -1530,6 +1647,27 @@ public:
 			const FrameProcessResult rRack = engRack.ProcessFrame(fRack);
 			Assert::IsTrue(rRack.focusVetoCells > 0u,
 				L"Negative control: rack-focus (sharp ref vs blurred cur) must engage focusVetoCells > 0");
+			Assert::AreEqual(nCells, rRack.tdMaps.size(), L"Rack-focus tdMaps size mismatch");
+			size_t rackVetoedMhCells = 0u;
+			for (size_t c = 0; c < nCells; ++c)
+			{
+				const unsigned bMask = static_cast<unsigned>(std::lround(rRack.tdMaps[c].f[TdMapsView::kBandMask]));
+				if ((bMask & (2u | 4u)) == 0u)
+				{
+					++rackVetoedMhCells;
+					Assert::AreEqual(0.0f, rRack.tdMaps[c].f[TdMapsView::kTrailConfidence1], 1e-6f,
+						L"Rack-focus vetoed cell must have tdMaps W_M (kTrailConfidence1) == 0");
+					for (int k = 0; k < 2; ++k)
+					{
+						Assert::AreEqual(0.0, rRack.lumaCellWeights[1][k][c], 1e-12,
+							L"Rack-focus vetoed cell must force W_M == 0");
+						Assert::AreEqual(0.0, rRack.lumaCellWeights[2][k][c], 1e-12,
+							L"Rack-focus vetoed cell must force W_H == 0");
+					}
+				}
+			}
+			Assert::IsTrue(rackVetoedMhCells >= rRack.focusVetoCells,
+				L"Every rack-focus vetoed cell must have W_M == 0 and W_H == 0 directly in lumaCellWeights and tdMaps");
 		}
 	}
 

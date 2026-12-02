@@ -1256,7 +1256,16 @@ public:
 			const std::vector<EncoderFrameCsvEntry> csv = ParseX265CsvDisplayOrder(cs.x265CsvPath, nFrames);
 			if (static_cast<int>(csv.size()) >= nFrames)
 			{
-				auto evalRoleMode = [&](const char* modeLabel, const std::vector<QualityPattern::Record>& recs)
+				struct RoleModeMetrics
+				{
+					size_t encPeaks = 0;
+					size_t detPeaks = 0;
+					size_t encValleys = 0;
+					double prec = 0.0;
+					double vRec = 0.0;
+					double rho = 0.0;
+				};
+				auto evalRoleMode = [&](const char* modeLabel, const std::vector<QualityPattern::Record>& recs) -> RoleModeMetrics
 				{
 					size_t encPeaks = 0, detPeaks = 0, truePosPeaks = 0, encValleys = 0, detTrueValleys = 0;
 					std::vector<double> scores, negQp;
@@ -1284,8 +1293,19 @@ public:
 					std::snprintf(row, sizeof(row), "| %s | %s | %zu | %zu | %.1f%% | %.1f%% | %+.3f |\n",
 						cs.id, modeLabel, encPeaks, detPeaks, prec, vRec, rho);
 					roleReport << row;
+					return { encPeaks, detPeaks, encValleys, prec, vRec, rho };
 				};
-				evalRoleMode("AlignedSharpnessA2e", rolesAligned);
+				const RoleModeMetrics mAligned = evalRoleMode("AlignedSharpnessA2e", rolesAligned);
+				if (mAligned.encValleys > 0u)
+				{
+					Assert::IsTrue(mAligned.vRec >= 90.0,
+						L"AlignedSharpnessA2e blind role detector must achieve >= 90.0% valley recall against x265 CSV");
+				}
+				if (mAligned.detPeaks > 0u)
+				{
+					Assert::IsTrue(mAligned.prec >= 50.0,
+						L"AlignedSharpnessA2e blind role detector must achieve >= 50.0% peak precision against x265 CSV");
+				}
 				evalRoleMode("NonBlockPictureStep", rolesNonBlock);
 				evalRoleMode("LegacyBlockEdge8px", rolesLeg8);
 
@@ -1648,6 +1668,7 @@ public:
 					: (std::isfinite(outFlickerE) ? 1.0 : std::numeric_limits<double>::quiet_NaN());
 				const double meanW3 = cntW3 ? (sumW3DeltaDb / cntW3) : 0.0;
 				const double meanWorst5 = cntGlobal ? (sumWorst5Db / cntGlobal) : 0.0;
+				const double meanWorsenedPct = cntGlobal ? (sumWorsened / cntGlobal) : 0.0;
 				const double meanHfRatio = cntHf ? (sumHfRatio / cntHf) : 1.0;
 				const double meanOwnGrainBeta = cntGrainBeta ? (sumOwnGrainBeta / cntGrainBeta) : 1.0;
 
@@ -1661,6 +1682,8 @@ public:
 						L"Shipping P0 real-clip P5 0.5-4Hz flicker ratio must not amplify (> 1.05)");
 					Assert::IsTrue(meanWorst5 >= -0.05,
 						L"Shipping P0 real-clip worst-5% trackable delta-dB must not regress below -0.05 dB");
+					Assert::IsTrue(meanWorsenedPct <= 5.0,
+						L"Shipping P0 real-clip worsened cell fraction (> 0.1 dB drop) must stay <= 5.0%");
 					if (cs.isGrainy)
 					{
 						Assert::IsTrue(meanHfRatio >= 0.96,

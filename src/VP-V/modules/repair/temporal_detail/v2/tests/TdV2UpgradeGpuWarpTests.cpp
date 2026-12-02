@@ -1557,6 +1557,397 @@ public:
 		refArena.Release();
 		rtArena.Release();
 	}
+
+	// 8. GPU Chroma PROD-9.1 Non-Finite Blast-Radius Isolation (curCleanCb, prevPeak.cleanCb, retainedGrainVarCb;
+	//    reuseLumaW = false & true + realTimeLmOnly C4-LM-Only) & BokehMode::LowMidCellOnly CPU-vs-GPU Parity!
+	BEGIN_TEST_METHOD_ATTRIBUTE(GpuChromaProd91NonFiniteIsolationAndLowMidBokehParity)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(GpuChromaProd91NonFiniteIsolationAndLowMidBokehParity)
+	{
+		using namespace TdV2UpgradeWarpNs;
+		constexpr double kPi = 3.14159265358979323846;
+		const double qNaN = std::numeric_limits<double>::quiet_NaN();
+		WarpContext ctx;
+		VpSkeleton::PlTexBackend backend(ctx.gpu);
+
+		// ---- Part (A): GPU Chroma PROD-9.1 Single-NaN Blast-Radius Isolation (reuseLumaW = false & true + C4-LM-Only) ----
+		{
+			constexpr int lumaW = 224, lumaH = 224, cellPx = kCanonicalBlockPx;
+			constexpr int cw = lumaW / cellPx, ch = lumaH / cellPx; // 14x14 cells
+			constexpr int cW = lumaW / 2, cH = lumaH / 2;           // 112x112 coded 4:2:0
+			constexpr size_t nCells = static_cast<size_t>(cw * ch);
+			const CellMotionField stillMv = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+
+			// Periodic 8x8 coded L+M+H tile with distinct refA != refB quantized to exact FP32 so
+			// useA2ePrior + EB shrinkage genuinely run and distant cells [64..112)^2 stay bit-identical (0.0 diff).
+			TdV2Plane curCb(cW, cH, 0.0), curCr(cW, cH, 0.0);
+			TdV2Plane refACb(cW, cH, 0.0), refACr(cW, cH, 0.0);
+			TdV2Plane refBCb(cW, cH, 0.0), refBCr(cW, cH, 0.0);
+			for (int y = 0; y < cH; ++y)
+			{
+				const int ty = y & 7;
+				for (int x = 0; x < cW; ++x)
+				{
+					const int tx = x & 7;
+					const double mCb = 520.0 + 40.0 * std::sin(2.0 * kPi * tx / 8.0) * std::cos(2.0 * kPi * ty / 8.0);
+					const double mCr = 490.0 + 36.0 * std::cos(2.0 * kPi * tx / 8.0) * std::sin(2.0 * kPi * ty / 8.0);
+					const double midCur = 8.0 * std::cos(2.0 * kPi * (tx + 0.5) / 4.0) * std::cos(2.0 * kPi * (ty + 0.5) / 4.0);
+					const double midA = 3.0 * std::cos(2.0 * kPi * (tx + 0.5) / 4.0);
+					const double midB = 3.0 * std::cos(2.0 * kPi * (ty + 0.5) / 4.0);
+					const double hiCur = 8.0 * static_cast<double>((((tx + ty) & 1) * 2) - 1);
+					const double hiA = 3.0 * static_cast<double>(((tx & 1) * 2) - 1);
+					const double hiB = 3.0 * static_cast<double>(((ty & 1) * 2) - 1);
+					curCb.at(x, y)  = static_cast<double>(static_cast<float>(mCb + 9.0 + midCur + hiCur));
+					refACb.at(x, y) = static_cast<double>(static_cast<float>(mCb + 2.5 + midA + hiA));
+					refBCb.at(x, y) = static_cast<double>(static_cast<float>(mCb - 2.5 + midB + hiB));
+					curCr.at(x, y)  = static_cast<double>(static_cast<float>(mCr - 9.0 - midCur - hiCur));
+					refACr.at(x, y) = static_cast<double>(static_cast<float>(mCr - 2.5 - midA - hiA));
+					refBCr.at(x, y) = static_cast<double>(static_cast<float>(mCr + 2.5 - midB - hiB));
+				}
+			}
+			const std::vector<double> baseGrain(nCells, 2.0);
+			std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> lumaWts;
+			for (int b = 0; b < 3; ++b)
+			{
+				lumaWts[b][0].assign(nCells, 0.35);
+				lumaWts[b][1].assign(nCells, 0.35);
+			}
+			const RefRole kRoles[2] = { RefRole::PrevPeak, RefRole::NextPeak };
+
+			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> cIsoArena(backend);
+			Assert::IsTrue(cIsoArena.Reserve(VpSkeleton::PlanArena(
+				TdV2ChromaGpuEngine::ArenaRequests(ctx.gpu, lumaW, lumaH, ChromaSubsampling::Yuv420, DeliveredChromaFormat::Yuv420, cellPx),
+				VpSkeleton::Tier::T2)));
+
+			auto assertAllFinite = [](const TdV2Plane& p, const wchar_t* label)
+			{
+				for (double v : p.v)
+					Assert::IsTrue(std::isfinite(v), label);
+			};
+
+			for (bool reuseLumaW : { false, true })
+			{
+				Config cfg = MakePreset(Preset::Reference, Mode::On);
+				cfg.chromaReuseLumaWeights = reuseLumaW;
+				cfg.enableA2eEmpiricalPrior = true;
+				cfg.enableEmpiricalBayesShrinkage = true;
+				cfg.enableSmoothLayer4Guard = true;
+
+				auto makeIn = [&]() -> ChromaProcessInput
+				{
+					ChromaProcessInput in{};
+					in.seq = 1u;
+					in.lumaW = lumaW; in.lumaH = lumaH;
+					in.deliveredFormat = DeliveredChromaFormat::Yuv420;
+					in.codedSubsampling = ChromaSubsampling::Yuv420;
+					in.gridStatus = ChromaGridStatus::Identified;
+					in.siting = SitingSpec::Left();
+					in.receivedCb = curCb; in.receivedCr = curCr;
+					in.cleanCb = curCb; in.cleanCr = curCr;
+					in.hasCleanSplit = true;
+					in.retainedGrainVarCb = baseGrain;
+					in.retainedGrainVarCr = baseGrain;
+					in.prevPeak = { &refACb, &refACr, &stillMv, false };
+					in.nextPeak = { &refBCb, &refBCr, &stillMv, false };
+					in.hasStepPrior = false; // Force A2e empirical prior + EB shrinkage active!
+					if (reuseLumaW)
+					{
+						in.lumaCellWeights = &lumaWts;
+						in.lumaRefRoles = kRoles;
+						in.lumaActiveRefCount = 2;
+					}
+					return in;
+				};
+
+				const ChromaProcessInput finIn = makeIn();
+				ChromaGpuGuard finEng(ctx.gpu, cfg);
+				cIsoArena.BeginFrame();
+				const ChromaGpuProcessResult finRes = finEng.eng.ProcessChromaPlanes(ctx.gpu, ctx.dispatch, finIn, &cIsoArena);
+				Assert::IsTrue(finRes.succeeded, L"GPU Chroma PROD-9.1 finite baseline failed");
+				Assert::AreEqual(static_cast<size_t>(0u), finRes.nonFiniteCells, L"Finite baseline must have 0 nonFiniteCells");
+				assertAllFinite(finRes.outputCb, L"Finite baseline outputCb");
+				assertAllFinite(finRes.outputCr, L"Finite baseline outputCr");
+
+				// Non-vacuity: verify active repair AND A2e/EB toggle sensitivity (> 0.5 code) on distant cells [64..112)^2!
+				Config cfgNoA2e = cfg;
+				cfgNoA2e.enableA2eEmpiricalPrior = false;
+				cfgNoA2e.enableEmpiricalBayesShrinkage = false;
+				ChromaGpuGuard noA2eEng(ctx.gpu, cfgNoA2e);
+				cIsoArena.BeginFrame();
+				const ChromaGpuProcessResult noA2eRes = noA2eEng.eng.ProcessChromaPlanes(ctx.gpu, ctx.dispatch, finIn, &cIsoArena);
+				Assert::IsTrue(noA2eRes.succeeded, L"GPU Chroma PROD-9.1 no-A2e control failed");
+
+				double maxDistDelta = 0.0, maxToggleCb = 0.0, maxToggleCr = 0.0;
+				for (int y = 64; y < cH; ++y)
+				{
+					for (int x = 64; x < cW; ++x)
+					{
+						maxDistDelta = (std::max)(maxDistDelta, std::fabs(finRes.outputCb.at(x, y) - curCb.at(x, y)));
+						maxToggleCb = (std::max)(maxToggleCb, std::fabs(finRes.outputCb.at(x, y) - noA2eRes.outputCb.at(x, y)));
+						maxToggleCr = (std::max)(maxToggleCr, std::fabs(finRes.outputCr.at(x, y) - noA2eRes.outputCr.at(x, y)));
+					}
+				}
+				Assert::IsTrue(maxDistDelta > 0.5, L"Non-vacuity: GPU chroma finite baseline must actively repair distant cells");
+				Assert::IsTrue(maxToggleCb > 0.5 && maxToggleCr > 0.5,
+					L"Non-vacuity: toggling A2e+EB OFF must change GPU chroma distant output by > 0.5 code");
+
+				auto checkGpuIso = [&](const ChromaProcessInput& badIn, const wchar_t* tag)
+				{
+					ChromaGpuGuard badEng(ctx.gpu, cfg);
+					StandInRegistry badSi;
+					cIsoArena.BeginFrame();
+					const ChromaGpuProcessResult badRes = badEng.eng.ProcessChromaPlanes(ctx.gpu, ctx.dispatch, badIn, &cIsoArena, &badSi);
+					Assert::IsTrue(badRes.succeeded, tag);
+					assertAllFinite(badRes.outputCb, tag);
+					assertAllFinite(badRes.outputCr, tag);
+					assertAllFinite(badRes.codedDeltaCb, tag);
+					assertAllFinite(badRes.codedDeltaCr, tag);
+					Assert::IsTrue(badRes.nonFiniteCells >= 1u, tag);
+					Assert::IsTrue(badSi.IsActive(StandInKind::NonFiniteClosure), tag);
+					// Poisoned cell (0,0) -> coded [0..8)^2 must hard-close to exact 0.0 delta (zero C4/C4B neighbor bleed)!
+					for (int y = 0; y < 8; ++y)
+					{
+						for (int x = 0; x < 8; ++x)
+						{
+							Assert::AreEqual(0.0, badRes.codedDeltaCb.at(x, y), 0.0, tag);
+							Assert::AreEqual(0.0, badRes.codedDeltaCr.at(x, y), 0.0, tag);
+							Assert::AreEqual(curCb.at(x, y), badRes.outputCb.at(x, y), 0.0, tag);
+							Assert::AreEqual(curCr.at(x, y), badRes.outputCr.at(x, y), 0.0, tag);
+						}
+					}
+					// Distant cells [64..112)^2 MUST match paired finite GPU baseline bit-for-bit (0.0 diff)!
+					for (int y = 64; y < cH; ++y)
+					{
+						for (int x = 64; x < cW; ++x)
+						{
+							Assert::AreEqual(finRes.outputCb.at(x, y), badRes.outputCb.at(x, y), 0.0, tag);
+							Assert::AreEqual(finRes.outputCr.at(x, y), badRes.outputCr.at(x, y), 0.0, tag);
+						}
+					}
+				};
+
+				// (i) Single NaN in curCleanCb at coded (2, 2)
+				{
+					ChromaProcessInput inCur = makeIn();
+					inCur.cleanCb.at(2, 2) = qNaN;
+					checkGpuIso(inCur, reuseLumaW
+						? L"GPU Chroma PROD-9.1 (reuseLumaW=true): curCleanCb NaN isolation"
+						: L"GPU Chroma PROD-9.1 (reuseLumaW=false): curCleanCb NaN isolation");
+				}
+				// (ii) Single NaN in prevPeak.cleanCb at coded (2, 2)
+				{
+					TdV2Plane nanRefCb = refACb;
+					nanRefCb.at(2, 2) = qNaN;
+					ChromaProcessInput inRef = makeIn();
+					inRef.prevPeak.cleanCb = &nanRefCb;
+					checkGpuIso(inRef, reuseLumaW
+						? L"GPU Chroma PROD-9.1 (reuseLumaW=true): prevPeak.cleanCb NaN isolation"
+						: L"GPU Chroma PROD-9.1 (reuseLumaW=false): prevPeak.cleanCb NaN isolation");
+				}
+				// (iii) Single NaN in retainedGrainVarCb[0]
+				{
+					ChromaProcessInput inGrain = makeIn();
+					inGrain.retainedGrainVarCb[0] = qNaN;
+					checkGpuIso(inGrain, reuseLumaW
+						? L"GPU Chroma PROD-9.1 (reuseLumaW=true): retainedGrainVarCb NaN isolation"
+						: L"GPU Chroma PROD-9.1 (reuseLumaW=false): retainedGrainVarCb NaN isolation");
+				}
+			}
+
+			// Also verify C4-LM-Only (`realTimeLmOnly = true`) GPU Chroma NaN isolation!
+			{
+				Config cfgLm = MakePreset(Preset::RealTime, Mode::On);
+				cfgLm.realTimeLmOnly = true;
+				cfgLm.enableA2eEmpiricalPrior = true;
+				cfgLm.enableEmpiricalBayesShrinkage = true;
+
+				ChromaProcessInput inLmFin{};
+				inLmFin.seq = 1u;
+				inLmFin.lumaW = lumaW; inLmFin.lumaH = lumaH;
+				inLmFin.deliveredFormat = DeliveredChromaFormat::Yuv420;
+				inLmFin.codedSubsampling = ChromaSubsampling::Yuv420;
+				inLmFin.gridStatus = ChromaGridStatus::Identified;
+				inLmFin.siting = SitingSpec::Left();
+				inLmFin.receivedCb = curCb; inLmFin.receivedCr = curCr;
+				inLmFin.cleanCb = curCb; inLmFin.cleanCr = curCr;
+				inLmFin.hasCleanSplit = true;
+				inLmFin.retainedGrainVarCb = baseGrain;
+				inLmFin.retainedGrainVarCr = baseGrain;
+				inLmFin.prevPeak = { &refACb, &refACr, &stillMv, false };
+				inLmFin.nextPeak = { &refBCb, &refBCr, &stillMv, false };
+				inLmFin.hasStepPrior = false;
+
+				ChromaGpuGuard lmFinEng(ctx.gpu, cfgLm);
+				cIsoArena.BeginFrame();
+				const ChromaGpuProcessResult lmFinRes = lmFinEng.eng.ProcessChromaPlanes(ctx.gpu, ctx.dispatch, inLmFin, &cIsoArena);
+				Assert::IsTrue(lmFinRes.succeeded && lmFinRes.realTimeLmOnlyActive, L"GPU Chroma C4-LM-Only baseline failed");
+
+				TdV2Plane nanRefCb = refACb;
+				nanRefCb.at(2, 2) = qNaN;
+				ChromaProcessInput inLmNan = inLmFin;
+				inLmNan.prevPeak.cleanCb = &nanRefCb;
+
+				ChromaGpuGuard lmNanEng(ctx.gpu, cfgLm);
+				StandInRegistry lmSi;
+				cIsoArena.BeginFrame();
+				const ChromaGpuProcessResult lmNanRes = lmNanEng.eng.ProcessChromaPlanes(ctx.gpu, ctx.dispatch, inLmNan, &cIsoArena, &lmSi);
+				Assert::IsTrue(lmNanRes.succeeded && lmNanRes.realTimeLmOnlyActive && lmNanRes.nonFiniteCells >= 1u &&
+				               lmSi.IsActive(StandInKind::NonFiniteClosure),
+					L"GPU Chroma C4-LM-Only must cleanly isolate NaN with nonFiniteCells >= 1");
+				for (int y = 0; y < 8; ++y)
+					for (int x = 0; x < 8; ++x)
+					{
+						Assert::AreEqual(0.0, lmNanRes.codedDeltaCb.at(x, y), 0.0, L"C4-LM-Only poisoned cell deltaCb == 0");
+						Assert::AreEqual(0.0, lmNanRes.codedDeltaCr.at(x, y), 0.0, L"C4-LM-Only poisoned cell deltaCr == 0");
+					}
+				for (int y = 64; y < cH; ++y)
+					for (int x = 64; x < cW; ++x)
+					{
+						Assert::AreEqual(lmFinRes.outputCb.at(x, y), lmNanRes.outputCb.at(x, y), 0.0, L"C4-LM-Only distant Cb == 0 diff");
+						Assert::AreEqual(lmFinRes.outputCr.at(x, y), lmNanRes.outputCr.at(x, y), 0.0, L"C4-LM-Only distant Cr == 0 diff");
+					}
+			}
+
+			cIsoArena.Release();
+		}
+
+		// ---- Part (B): GPU Chroma BokehMode::LowMidCellOnly CPU-vs-GPU Parity (<= 1e-3, reuseLumaW = false & true) ----
+		{
+			constexpr int w = 64, h = 48, cellPx = kCanonicalBlockPx;
+			constexpr int cw = w / cellPx, ch = h / cellPx; // 4x3 cells
+			constexpr int cW = w / 2, cH = h / 2;           // 32x24 coded 4:2:0
+			constexpr size_t nCells = static_cast<size_t>(cw * ch);
+			const CellMotionField stillMv = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+
+			// Left half (cx < 2) defocused, right half (cx >= 2) sharp. Strong L+M coding error + own fine grain so
+			// M-band repair AND Layer-4 guard bokeh skip are both genuinely exercised!
+			std::vector<uint8_t> defocus(nCells, 0u);
+			for (int cy = 0; cy < ch; ++cy)
+				for (int cx = 0; cx < cw / 2; ++cx)
+					defocus[static_cast<size_t>(cy) * cw + cx] = 1u;
+
+			TdV2Plane cleanCb(cW, cH, 0.0), cleanCr(cW, cH, 0.0);
+			TdV2Plane recCb(cW, cH, 0.0), recCr(cW, cH, 0.0);
+			TdV2Plane refACb(cW, cH, 0.0), refACr(cW, cH, 0.0);
+			TdV2Plane refBCb(cW, cH, 0.0), refBCr(cW, cH, 0.0);
+			std::mt19937 rngG(9107u);
+			std::normal_distribution<double> grainNd(0.0, 2.5);
+			for (int y = 0; y < cH; ++y)
+			{
+				for (int x = 0; x < cW; ++x)
+				{
+					const double baseCb = 512.0 + 35.0 * std::sin(2.0 * kPi * x / 16.0) * std::cos(2.0 * kPi * y / 12.0);
+					const double baseCr = 500.0 + 30.0 * std::cos(2.0 * kPi * x / 16.0) * std::sin(2.0 * kPi * y / 12.0);
+					const double mErr = 10.0 * std::cos(2.0 * kPi * (x + 0.5) / 4.0) * std::cos(2.0 * kPi * (y + 0.5) / 4.0);
+					const double mA = 2.0 * std::cos(2.0 * kPi * (x + 0.5) / 4.0);
+					const double mB = 2.0 * std::cos(2.0 * kPi * (y + 0.5) / 4.0);
+					const double gCb = grainNd(rngG);
+					const double gCr = grainNd(rngG);
+					cleanCb.at(x, y) = baseCb + 6.0 + mErr;
+					cleanCr.at(x, y) = baseCr - 6.0 - mErr;
+					recCb.at(x, y)   = cleanCb.at(x, y) + gCb;
+					recCr.at(x, y)   = cleanCr.at(x, y) + gCr;
+					refACb.at(x, y)  = baseCb + 1.5 + mA;
+					refACr.at(x, y)  = baseCr - 1.5 - mA;
+					refBCb.at(x, y)  = baseCb - 1.5 + mB;
+					refBCr.at(x, y)  = baseCr + 1.5 - mB;
+				}
+			}
+			const std::vector<double> grainVar(nCells, 6.25);
+			std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> lumaWts;
+			for (int b = 0; b < 3; ++b)
+			{
+				lumaWts[b][0].assign(nCells, 0.35);
+				lumaWts[b][1].assign(nCells, 0.35);
+			}
+			const RefRole kRoles[2] = { RefRole::PrevPeak, RefRole::NextPeak };
+
+			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> cBokArena(backend);
+			Assert::IsTrue(cBokArena.Reserve(VpSkeleton::PlanArena(
+				TdV2ChromaGpuEngine::ArenaRequests(ctx.gpu, w, h, ChromaSubsampling::Yuv420, DeliveredChromaFormat::Yuv420, cellPx),
+				VpSkeleton::Tier::T2)));
+
+			for (bool reuseLumaW : { false, true })
+			{
+				for (bool smoothGuard : { true, false })
+				{
+					Config cfgLowMid = MakePreset(Preset::Reference, Mode::On);
+					cfgLowMid.chromaReuseLumaWeights = reuseLumaW;
+					cfgLowMid.bokehMode = BokehMode::LowMidCellOnly;
+					cfgLowMid.skipFineBandInBokeh = true;
+					cfgLowMid.enableSmoothLayer4Guard = smoothGuard;
+					cfgLowMid.pixelBoundKappa = 2.5;
+
+					ChromaProcessInput cIn{};
+					cIn.seq = 1u;
+					cIn.lumaW = w; cIn.lumaH = h;
+					cIn.deliveredFormat = DeliveredChromaFormat::Yuv420;
+					cIn.codedSubsampling = ChromaSubsampling::Yuv420;
+					cIn.gridStatus = ChromaGridStatus::Identified;
+					cIn.siting = SitingSpec::Left();
+					cIn.receivedCb = recCb; cIn.receivedCr = recCr;
+					cIn.cleanCb = cleanCb; cIn.cleanCr = cleanCr;
+					cIn.hasCleanSplit = true;
+					cIn.retainedGrainVarCb = grainVar;
+					cIn.retainedGrainVarCr = grainVar;
+					cIn.explicitDefocusedCells = &defocus;
+					cIn.hasStepPrior = true;
+					cIn.estimatedStepDelta = 16.0;
+					cIn.prevPeak = { &refACb, &refACr, &stillMv, false };
+					cIn.nextPeak = { &refBCb, &refBCr, &stillMv, false };
+					if (reuseLumaW)
+					{
+						cIn.lumaCellWeights = &lumaWts;
+						cIn.lumaRefRoles = kRoles;
+						cIn.lumaActiveRefCount = 2;
+					}
+
+					const ChromaProcessResult cpuR = TdV2ChromaEngine(cfgLowMid).ProcessFrame(cIn);
+					ChromaGpuGuard gpuEng(ctx.gpu, cfgLowMid);
+					cBokArena.BeginFrame();
+					const ChromaGpuProcessResult gpuR = gpuEng.eng.ProcessChromaPlanes(ctx.gpu, ctx.dispatch, cIn, &cBokArena);
+					Assert::IsTrue(gpuR.succeeded, L"GPU Chroma LowMidCellOnly ProcessChromaPlanes failed");
+					const double diffCb = MaxAbsPlaneDiff(cpuR.outputCb, gpuR.outputCb);
+					const double diffCr = MaxAbsPlaneDiff(cpuR.outputCr, gpuR.outputCr);
+					const double diffDCb = MaxAbsPlaneDiff(cpuR.codedDeltaCb, gpuR.codedDeltaCb);
+					const double diffDCr = MaxAbsPlaneDiff(cpuR.codedDeltaCr, gpuR.codedDeltaCr);
+					Assert::IsTrue(diffCb <= kParityTol && diffCr <= kParityTol && diffDCb <= kParityTol && diffDCr <= kParityTol,
+						WMsg("GPU Chroma LowMidCellOnly parity exceeded 1e-3 (reuse=%.0f, smooth=%.0f): maxDiff=%.6f",
+							reuseLumaW ? 1.0 : 0.0, smoothGuard ? 1.0 : 0.0,
+							(std::max)((std::max)(diffCb, diffCr), (std::max)(diffDCb, diffDCr))).c_str());
+
+					// Negative control (Rule 3): LowBandCellOnly on the exact same input vetoes M-band on defocused cells,
+					// proving LowMidCellOnly genuinely keeps M-band active on GPU for BOTH reuseLumaW = false & true!
+					Config cfgLowOnly = cfgLowMid;
+					cfgLowOnly.bokehMode = BokehMode::LowBandCellOnly;
+					const ChromaProcessResult cpuLowOnly = TdV2ChromaEngine(cfgLowOnly).ProcessFrame(cIn);
+					ChromaGpuGuard gpuLowOnlyEng(ctx.gpu, cfgLowOnly);
+					cBokArena.BeginFrame();
+					const ChromaGpuProcessResult gpuLowOnly = gpuLowOnlyEng.eng.ProcessChromaPlanes(ctx.gpu, ctx.dispatch, cIn, &cBokArena);
+					Assert::IsTrue(gpuLowOnly.succeeded &&
+					               MaxAbsPlaneDiff(cpuLowOnly.outputCb, gpuLowOnly.outputCb) <= kParityTol &&
+					               MaxAbsPlaneDiff(cpuLowOnly.outputCr, gpuLowOnly.outputCr) <= kParityTol,
+						L"GPU Chroma LowBandCellOnly control must also match CPU within 1e-3");
+
+					double maxDefocDiffCb = 0.0, maxDefocDiffCr = 0.0;
+					for (int y = 0; y < cH; ++y)
+					{
+						for (int x = 0; x < cW / 2; ++x)
+						{
+							maxDefocDiffCb = (std::max)(maxDefocDiffCb, std::fabs(gpuR.outputCb.at(x, y) - gpuLowOnly.outputCb.at(x, y)));
+							maxDefocDiffCr = (std::max)(maxDefocDiffCr, std::fabs(gpuR.outputCr.at(x, y) - gpuLowOnly.outputCr.at(x, y)));
+						}
+					}
+					Assert::IsTrue(maxDefocDiffCb > 0.25 && maxDefocDiffCr > 0.25,
+						WMsg("Negative control: LowMidCellOnly must differ from LowBandCellOnly on defocused cells (> 0.25): Cb=%.4f Cr=%.4f (reuse=%.0f)",
+							maxDefocDiffCb, maxDefocDiffCr, reuseLumaW ? 1.0 : 0.0).c_str());
+				}
+			}
+
+			cBokArena.Release();
+		}
+	}
 };
 
 } // namespace Tests

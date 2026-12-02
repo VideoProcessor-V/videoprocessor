@@ -3352,21 +3352,38 @@ namespace Tests
 			// =========================================================================
 			// 14. PROD-9.1 / #8: CPU Paired Finite-Baseline Non-Finite Blast-Radius
 			//     Isolation (prevPeak.cleanPlane, retainedGrainVar, CellMotionField)
-			//     with A2e + EB + 5x5 L-band Pooling + CarryForward (seq + 1) Active!
+			//     with Non-Vacuous A2e + EB + 5x5 L-band Pooling + CarryForward (seq + 1)!
 			// =========================================================================
 			TEST_METHOD(CpuNonFiniteBlastRadiusIsolationPairedBaselineAndCarrySeqPlus1)
 			{
-				const int w = 128, h = 128, cellPx = kCanonicalBlockPx;
-				const int cw = w / cellPx, ch = h / cellPx;
+				const int w = 224, h = 224, cellPx = kCanonicalBlockPx;
+				const int cw = w / cellPx, ch = h / cellPx; // 14x14 cells
 				const double qNaN = std::numeric_limits<double>::quiet_NaN();
 				const ActiveRect full = ActiveRect::Full(w, h);
 				const CellMotionField stillMf = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
 
-				const TdV2Plane master = RenderMaster(w, h, 0.0, 0.0);
-				const TdV2Plane cur1   = AddCodingError(master, 9.0, 8101u, 0.0);
-				const TdV2Plane cur2   = AddCodingError(master, 9.0, 8102u, 0.0);
-				const TdV2Plane refA   = AddCodingError(master, 1.2, 8103u, 0.0);
-				const TdV2Plane refB   = AddCodingError(master, 1.2, 8104u, 0.0);
+				// Periodic 16x16-tiled scene with distinct refA != refB and hasStepPrior = false so
+				// useA2ePrior + Empirical-Bayes shrinkage genuinely run with bit-identical interior median prior!
+				TdV2Plane cur1(w, h, 0.0), cur2(w, h, 0.0), refA(w, h, 0.0), refB(w, h, 0.0);
+				for (int y = 0; y < h; ++y)
+				{
+					const int ty = y & 15;
+					for (int x = 0; x < w; ++x)
+					{
+						const int tx = x & 15;
+						const double masterV = 500.0 + 40.0 * std::sin(2.0 * kPi * tx / 16.0) * std::cos(2.0 * kPi * ty / 16.0);
+						const double mCur = 8.0 * std::cos(2.0 * kPi * (tx + 0.5) / 4.0) * std::cos(2.0 * kPi * (ty + 0.5) / 4.0);
+						const double mA = 3.0 * std::cos(2.0 * kPi * (tx + 0.5) / 4.0);
+						const double mB = 3.0 * std::cos(2.0 * kPi * (ty + 0.5) / 4.0);
+						const double hCur = 8.0 * static_cast<double>((((tx + ty) & 1) * 2) - 1);
+						const double hA = 3.0 * static_cast<double>(((tx & 1) * 2) - 1);
+						const double hB = 3.0 * static_cast<double>(((ty & 1) * 2) - 1);
+						cur1.at(x, y) = masterV + 9.0 + mCur + hCur;
+						cur2.at(x, y) = masterV - 8.0 - 0.85 * mCur - 0.85 * hCur;
+						refA.at(x, y) = masterV + 2.5 + mA + hA;
+						refB.at(x, y) = masterV - 2.5 + mB + hB;
+					}
+				}
 				const std::vector<double> baseGrain(static_cast<size_t>(cw * ch), 2.5);
 
 				Config cfg = MakePreset(Preset::Reference, Mode::On);
@@ -3386,9 +3403,7 @@ namespace Tests
 					in.retainedGrainVar = baseGrain;
 					in.prevPeak = { &refA, &stillMf, false };
 					in.nextPeak = { &refB, &stillMf, false };
-					in.hasStepPrior = true;
-					in.estimatedStepDelta = 20.0;
-					in.zeroCoeffFraction = 0.35;
+					in.hasStepPrior = false; // Force A2e empirical prior + EB shrinkage active!
 					return in;
 				};
 
@@ -3397,13 +3412,28 @@ namespace Tests
 				const FrameProcessResult fin2 = finEng.ProcessFrame(makeIn(2u, cur2), nullptr);
 				AssertAllFinite(fin1.outputY, L"Finite baseline seq 1 outputY");
 				AssertAllFinite(fin2.outputY, L"Finite baseline seq 2 outputY");
+				Assert::IsTrue(fin1.empiricalOwnError.valid,
+					L"Non-vacuity: distinct periodic refs with hasStepPrior=false must produce valid A2e empiricalOwnError");
 
-				// Distant cells cx >= 5 && cy >= 5 (pixels [80..128)^2) strictly outside 18-px Gaussian + 5x5 L-band pool support.
-				double maxDistantDelta = 0.0;
-				for (int y = 80; y < h; ++y)
-					for (int x = 80; x < w; ++x)
+				// Non-vacuity check: toggling A2e+EB OFF must materially change distant-cell output (> 0.5 code)!
+				Config cfgNoA2e = cfg;
+				cfgNoA2e.enableA2eEmpiricalPrior = false;
+				cfgNoA2e.enableEmpiricalBayesShrinkage = false;
+				const FrameProcessResult noA2e1 = TdV2ReferenceEngine(cfgNoA2e).ProcessFrame(makeIn(1u, cur1), nullptr);
+
+				// Distant cells cx >= 8 && cy >= 8 (pixels [128..224)^2) strictly outside Gaussian + 5x5 L-band pool support.
+				double maxDistantDelta = 0.0, maxA2eToggleDelta = 0.0;
+				for (int y = 128; y < h; ++y)
+				{
+					for (int x = 128; x < w; ++x)
+					{
 						maxDistantDelta = (std::max)(maxDistantDelta, std::fabs(fin1.outputY.at(x, y) - cur1.at(x, y)));
+						maxA2eToggleDelta = (std::max)(maxA2eToggleDelta, std::fabs(fin1.outputY.at(x, y) - noA2e1.outputY.at(x, y)));
+					}
+				}
 				Assert::IsTrue(maxDistantDelta > 0.5, L"Non-vacuity: distant cells must be actively repaired");
+				Assert::IsTrue(maxA2eToggleDelta > 0.5,
+					L"Non-vacuity: toggling A2e+EB OFF must change distant-cell CPU output by > 0.5 code");
 
 				auto checkIsolation = [&](const FrameProcessInput& badIn1, const wchar_t* tag)
 				{
@@ -3421,23 +3451,23 @@ namespace Tests
 							Assert::AreEqual(cur1.at(x, y), bad1.outputY.at(x, y), 0.0, tag);
 							Assert::AreEqual(cur1.at(x, y), bad1.outputClean.at(x, y), 0.0, tag);
 						}
-					// Distant cells [80..128)^2 MUST match paired finite baseline bit-for-bit (0.0 blast-radius spread)!
-					for (int y = 80; y < h; ++y)
-						for (int x = 80; x < w; ++x)
+					// Distant cells [128..224)^2 MUST match paired finite baseline bit-for-bit (0.0 blast-radius spread)!
+					for (int y = 128; y < h; ++y)
+						for (int x = 128; x < w; ++x)
 							Assert::AreEqual(fin1.outputY.at(x, y), bad1.outputY.at(x, y), 0.0, tag);
 
 					// Frame seq + 1 (all finite inputs): carry state MUST NOT contaminate distant cells!
 					const FrameProcessResult bad2 = badEng.ProcessFrame(makeIn(2u, cur2), nullptr);
 					AssertAllFinite(bad2.outputY, tag);
-					for (int y = 80; y < h; ++y)
-						for (int x = 80; x < w; ++x)
+					for (int y = 128; y < h; ++y)
+						for (int x = 128; x < w; ++x)
 							Assert::AreEqual(fin2.outputY.at(x, y), bad2.outputY.at(x, y), 0.0, tag);
 				};
 
-				// (a) Single NaN in prevPeak.cleanPlane inside cell (0,0)
+				// (a) Single NaN in prevPeak.cleanPlane at (4, 4) inside cell (0, 0)
 				{
 					TdV2Plane nanRef = refA;
-					nanRef.at(8, 8) = qNaN;
+					nanRef.at(4, 4) = qNaN;
 					FrameProcessInput inA = makeIn(1u, cur1);
 					inA.prevPeak.cleanPlane = &nanRef;
 					checkIsolation(inA, L"PROD-9.1 CPU: prevPeak.cleanPlane NaN isolation");

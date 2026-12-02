@@ -2526,6 +2526,220 @@ namespace TdV2SchedulerConfigNs
 			Assert::IsTrue(negRes2.residualRejectedPixels >= static_cast<size_t>(stepStrip.Width() * stepStrip.Height()),
 				L"Negative control: unaligned scene cut on frame 2 MUST report residualRejectedPixels >= strip size");
 		}
+
+		// =========================================================================
+		// 10. P9-06: VpvSchemaKeys.h TD Choice Lists & Ranges Equal ParseTdV2Settings
+		//     Key-By-Key (With Explicit Invalid-Enum Negative Control)
+		// =========================================================================
+		TEST_METHOD(SchemaKeysTdListsEqualTheModuleParserKeyByKey)
+		{
+			using V = RendererProfileConfig::ProfileSchemaHooks::Verdict;
+
+			const std::string schemaPath = RepoRootFromFile() +
+				"src\\VP-V\\modules\\control\\config\\VpvSchemaKeys.h";
+			const std::string schemaText = ReadWholeTextFile(schemaPath);
+			const size_t fnStart = schemaText.find("inline Verdict Input(");
+			Assert::IsTrue(fnStart != std::string::npos, L"Could not find ProfileSchemaHooks::Detail::Input in VpvSchemaKeys.h");
+			const size_t fnEnd = schemaText.find("inline Verdict ", fnStart + 20u);
+			Assert::IsTrue(fnEnd != std::string::npos && fnEnd > fnStart,
+				L"Could not locate end of ProfileSchemaHooks::Detail::Input in VpvSchemaKeys.h");
+			const std::string body = schemaText.substr(fnStart, fnEnd - fnStart);
+
+			struct SchemaTdEntry
+			{
+				std::string key;
+				bool isNumericRange = false;
+				std::vector<std::string> choices;
+			};
+
+			auto isTdKey = [](const std::string& k) -> bool
+			{
+				return k == "temporal_detail" || (k.size() >= 3u && k.compare(0u, 3u, "td_") == 0);
+			};
+
+			std::vector<SchemaTdEntry> schemaEntries;
+			size_t pos = 0;
+			while ((pos = body.find("if (key == \"", pos)) != std::string::npos)
+			{
+				const size_t openParen = pos + 3u;
+				int depth = 0;
+				size_t closeParen = openParen;
+				for (; closeParen < body.size(); ++closeParen)
+				{
+					if (body[closeParen] == '(') ++depth;
+					else if (body[closeParen] == ')')
+					{
+						--depth;
+						if (depth == 0) break;
+					}
+				}
+				Assert::IsTrue(closeParen < body.size() && depth == 0,
+					L"Unmatched parentheses while parsing if (key == ...) in VpvSchemaKeys.h");
+				const std::string cond = body.substr(openParen, closeParen - openParen + 1u);
+
+				// Extract all `key == "<name>"` keys from this condition.
+				std::vector<std::string> condKeys;
+				size_t kp = 0;
+				while ((kp = cond.find("key == \"", kp)) != std::string::npos)
+				{
+					const size_t q0 = kp + 8u;
+					const size_t q1 = cond.find('"', q0);
+					Assert::IsTrue(q1 != std::string::npos, L"Unterminated key string literal in VpvSchemaKeys.h");
+					condKeys.push_back(cond.substr(q0, q1 - q0));
+					kp = q1 + 1u;
+				}
+
+				bool anyTd = false, allTd = !condKeys.empty();
+				for (const std::string& k : condKeys)
+				{
+					if (isTdKey(k)) anyTd = true;
+					else allTd = false;
+				}
+				if (anyTd)
+				{
+					Assert::IsTrue(allTd,
+						L"TD keys in VpvSchemaKeys.h must not be mixed with non-TD keys in the same if-clause");
+					const size_t semi = body.find(';', closeParen + 1u);
+					Assert::IsTrue(semi != std::string::npos, L"Missing semicolon after TD validator statement in VpvSchemaKeys.h");
+					const std::string stmt = body.substr(closeParen + 1u, semi - (closeParen + 1u));
+
+					SchemaTdEntry proto;
+					const size_t choicePos = stmt.find("IsChoice(value, {");
+					const size_t rangePos = stmt.find("IsNumberInRange(value,");
+					if (choicePos != std::string::npos)
+					{
+						const size_t b0 = stmt.find('{', choicePos);
+						const size_t b1 = stmt.find('}', b0);
+						Assert::IsTrue(b0 != std::string::npos && b1 != std::string::npos && b1 > b0,
+							L"Malformed IsChoice initializer list in VpvSchemaKeys.h");
+						const std::string listBody = stmt.substr(b0 + 1u, b1 - b0 - 1u);
+						size_t vp = 0;
+						while ((vp = listBody.find('"', vp)) != std::string::npos)
+						{
+							const size_t vq = listBody.find('"', vp + 1u);
+							Assert::IsTrue(vq != std::string::npos, L"Unterminated choice literal in VpvSchemaKeys.h");
+							proto.choices.push_back(listBody.substr(vp + 1u, vq - vp - 1u));
+							vp = vq + 1u;
+						}
+						Assert::IsFalse(proto.choices.empty(), L"Extracted empty IsChoice list for TD key in VpvSchemaKeys.h");
+					}
+					else if (rangePos != std::string::npos)
+					{
+						proto.isNumericRange = true;
+					}
+					else
+					{
+						Assert::Fail(L"Unexpected validator form for TD key in VpvSchemaKeys.h (expected IsChoice or IsNumberInRange)");
+					}
+
+					for (const std::string& k : condKeys)
+					{
+						SchemaTdEntry e = proto;
+						e.key = k;
+						schemaEntries.push_back(std::move(e));
+					}
+					pos = semi + 1u;
+				}
+				else
+				{
+					pos = closeParen + 1u;
+				}
+			}
+
+			// 1. Key-set bijection: VpvSchemaKeys.h TD keys MUST equal VpvTdV2Settings::Fields key-for-key (zero drift!).
+			size_t fieldCount = 0;
+			const VpvTdV2Settings::FieldRef* fields = VpvTdV2Settings::Fields(fieldCount);
+			Assert::AreEqual(fieldCount, schemaEntries.size(),
+				L"VpvSchemaKeys.h TD key count must equal VpvTdV2Settings::Fields count");
+			for (size_t i = 0; i < fieldCount; ++i)
+			{
+				const std::string fk = fields[i].key;
+				size_t matchCount = 0;
+				for (const SchemaTdEntry& se : schemaEntries)
+					if (se.key == fk) ++matchCount;
+				Assert::AreEqual(static_cast<size_t>(1u), matchCount,
+					std::wstring(L"Key missing or duplicated in VpvSchemaKeys.h: " + std::wstring(fk.begin(), fk.end())).c_str());
+			}
+
+			// Collect union of ALL extracted valid TD tokens + numeric probes + explicit invalid-enum negative controls.
+			std::vector<std::string> allProbeTokens = {
+				"bogus_td_enum", "invalid_choice", "realtime", "reference", "auto", "true", "false", "",
+				"0.99", "1.0", "2.0", "3.0", "3.01", "nan", "inf"
+			};
+			auto addUniqueToken = [&](const std::string& tok)
+			{
+				if (std::find(allProbeTokens.begin(), allProbeTokens.end(), tok) == allProbeTokens.end())
+					allProbeTokens.push_back(tok);
+			};
+			for (const SchemaTdEntry& se : schemaEntries)
+				for (const std::string& c : se.choices)
+					addUniqueToken(c);
+
+			// 2. Key-by-key exact agreement between VpvSchemaKeys.h (ProfileSchemaHooks::Detail::Input)
+			//    and TdV2Settings.h (ParseTdV2Settings) across EVERY choice, cross-key token, range boundary, & invalid enum!
+			for (const SchemaTdEntry& se : schemaEntries)
+			{
+				const std::wstring wKey(se.key.begin(), se.key.end());
+
+				// Every listed choice in VpvSchemaKeys.h MUST be accepted by BOTH compiled schema AND ParseTdV2Settings!
+				for (const std::string& c : se.choices)
+				{
+					const V sv = RendererProfileConfig::ProfileSchemaHooks::Detail::Input(se.key, c);
+					TdV2RuntimeSettings parsed{};
+					std::string prob;
+					const bool ok = ParseTdV2Settings(se.key, c, parsed, prob);
+					const std::wstring msg = L"Schema-listed choice rejected for key '" + wKey +
+						L"' value '" + std::wstring(c.begin(), c.end()) + L"'";
+					Assert::AreEqual(static_cast<int>(V::Valid), static_cast<int>(sv), msg.c_str());
+					Assert::IsTrue(ok && prob.empty(), msg.c_str());
+				}
+
+				// Full probe matrix: schema acceptance MUST equal ParseTdV2Settings acceptance bit-for-bit!
+				for (const std::string& tok : allProbeTokens)
+				{
+					const V sv = RendererProfileConfig::ProfileSchemaHooks::Detail::Input(se.key, tok);
+					Assert::AreNotEqual(static_cast<int>(V::NotMine), static_cast<int>(sv),
+						(L"Shipping TD key unexpectedly returned Verdict::NotMine: " + wKey).c_str());
+					const bool schemaValid = (sv == V::Valid);
+					TdV2RuntimeSettings parsed{};
+					std::string prob;
+					const bool parserOk = ParseTdV2Settings(se.key, tok, parsed, prob);
+					const std::wstring msg = L"Schema vs ParseTdV2Settings mismatch for key '" + wKey +
+						L"' value '" + std::wstring(tok.begin(), tok.end()) + L"'";
+					Assert::AreEqual(schemaValid, parserOk, msg.c_str());
+					if (!parserOk)
+						Assert::IsFalse(prob.empty(), (L"Rejected value must populate diagnostic problem: " + msg).c_str());
+				}
+
+				// Mandatory negative control: invalid enum "bogus_td_enum" MUST be rejected by BOTH schema AND parser!
+				{
+					const V badSchema = RendererProfileConfig::ProfileSchemaHooks::Detail::Input(se.key, "bogus_td_enum");
+					TdV2RuntimeSettings parsed{};
+					std::string prob;
+					const bool badParser = ParseTdV2Settings(se.key, "bogus_td_enum", parsed, prob);
+					Assert::AreEqual(static_cast<int>(V::Invalid), static_cast<int>(badSchema),
+						(L"Negative control: VpvSchemaKeys.h must reject bogus_td_enum for key " + wKey).c_str());
+					Assert::IsFalse(badParser,
+						(L"Negative control: ParseTdV2Settings must reject bogus_td_enum for key " + wKey).c_str());
+					Assert::IsFalse(prob.empty(),
+						(L"Negative control: ParseTdV2Settings must explain bogus_td_enum rejection for key " + wKey).c_str());
+				}
+			}
+
+			// 3. Harness-only key negative control: td_preset is intentionally absent from user profile schema (NotMine)
+			//    while strictly validated by ParseTdV2Settings.
+			Assert::AreEqual(static_cast<int>(V::NotMine),
+				static_cast<int>(RendererProfileConfig::ProfileSchemaHooks::Detail::Input("td_preset", "realtime")),
+				L"Harness-only key td_preset must remain Verdict::NotMine in VpvSchemaKeys.h");
+			{
+				TdV2RuntimeSettings s{};
+				std::string prob;
+				Assert::IsTrue(ParseTdV2Settings("td_preset", "realtime", s, prob) && prob.empty());
+				Assert::IsTrue(ParseTdV2Settings("td_preset", "reference", s, prob) && prob.empty());
+				Assert::IsFalse(ParseTdV2Settings("td_preset", "bogus_td_enum", s, prob));
+				Assert::IsFalse(prob.empty());
+			}
+		}
 	};
 } // namespace TdV2SchedulerConfigNs
 } // namespace Tests

@@ -90,6 +90,39 @@ namespace TdV2GpuHwTimingNs
 		return ToLowerAscii(hay).find(ToLowerAscii(needle)) != std::string::npos;
 	}
 
+	// P9-10 step 3: Query GPU graphics clock, memory clock, P-state, and temperature via nvidia-smi.
+	// Gracefully returns an "unavailable" string if nvidia-smi is absent or fails (zero hard failure).
+	static std::string QueryNvidiaSmiTelemetry()
+	{
+		FILE* pipe = _popen(
+			"nvidia-smi --query-gpu=clocks.current.graphics,clocks.current.memory,pstate,temperature.gpu "
+			"--format=csv,noheader 2>NUL",
+			"r");
+		if (pipe == nullptr)
+			return "unavailable (nvidia-smi pipe failed)";
+		std::string line;
+		char buf[256] = {};
+		if (std::fgets(buf, static_cast<int>(sizeof(buf)), pipe) != nullptr)
+			line = buf;
+		const int rc = _pclose(pipe);
+		while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+			line.pop_back();
+		if (rc != 0 || line.empty())
+			return "unavailable (nvidia-smi absent or query failed)";
+		std::vector<std::string> fields;
+		std::stringstream ss(line);
+		std::string tok;
+		while (std::getline(ss, tok, ','))
+		{
+			const size_t a = tok.find_first_not_of(" \t");
+			const size_t b = tok.find_last_not_of(" \t");
+			fields.push_back((a == std::string::npos) ? std::string() : tok.substr(a, b - a + 1u));
+		}
+		if (fields.size() >= 4u)
+			return "gfx=" + fields[0] + ", mem=" + fields[1] + ", pstate=" + fields[2] + ", temp=" + fields[3] + "C";
+		return line;
+	}
+
 	struct NvidiaD3d11Context
 	{
 		pl_log log = nullptr;
@@ -452,18 +485,21 @@ public:
 		DispatchPassCollector collector;
 		pl_dispatch_callback(ctx.dispatch, &collector, &DispatchPassCollector::Callback);
 
+		const std::string initialTelemetry = QueryNvidiaSmiTelemetry();
 		std::ostringstream outLog;
-		char hdrLine[512];
+		char hdrLine[768];
 		std::snprintf(
 			hdrLine, sizeof(hdrLine),
 			"\n=== [TD-U6] REAL HARDWARE GPU TIMING & VRAM REPORT ===\n"
-			"Bound D3D11 Hardware Adapter: %s (Vendor=0x%04X, Device=0x%04X, DedicatedVRAM=%.1f MiB, Warmup=%d, Timed=%d)\n",
+			"Bound D3D11 Hardware Adapter: %s (Vendor=0x%04X, Device=0x%04X, DedicatedVRAM=%.1f MiB, Warmup=%d, Timed=%d)\n"
+			"Initial GPU Telemetry (nvidia-smi): %s\n",
 			ctx.adapterDescription.c_str(),
 			ctx.vendorId,
 			ctx.deviceId,
 			static_cast<double>(ctx.dedicatedVramBytes) / (1024.0 * 1024.0),
 			nWarmup,
-			nTimed);
+			nTimed,
+			initialTelemetry.c_str());
 		outLog << hdrLine;
 
 		outLog << "\n### 1. Luma Zero-Copy GPU Timings (1080p & 4K, RealTime vs Reference, K = 1, 2, 3)\n"
@@ -479,6 +515,11 @@ public:
 		chromaLog << "\n### 3. Chroma GPU Timings & Plan 6.6 `chromaReuseLumaWeights` ABAB Comparison (1080p & 4K)\n"
 		          << "| Resolution | Format | Preset | ReuseLuma (ABAB) | Dispatches | KernelSum p50 (ms) | KernelSum p95 (ms) | SyncedWall p50 (ms) | SyncedWall p95 (ms) | Chroma Arena MiB | Chroma Persist MiB |\n"
 		          << "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|\n";
+
+		std::ostringstream telemetryLog;
+		telemetryLog << "\n### 5. GPU Clock, P-State & Thermal Telemetry (Pre/Post Timed Blocks via nvidia-smi)\n"
+		             << "| Timed Block | Pre-Block (gfx / mem / pstate / temp) | Post-Block (gfx / mem / pstate / temp) |\n"
+		             << "|---|---|---|\n";
 
 		const int resolutions[2][2] = { { 1920, 1080 }, { 3840, 2160 } };
 
@@ -544,6 +585,7 @@ public:
 					wallMs.reserve(static_cast<size_t>(nTimed));
 					int dispatchesObserved = 0;
 
+					const std::string lumaPreTel = QueryNvidiaSmiTelemetry();
 					for (int f = -nWarmup; f < nTimed; ++f)
 					{
 						GpuFrameInput gIn{};
@@ -585,6 +627,9 @@ public:
 							wallMs.push_back(wMs);
 						}
 					}
+					const std::string lumaPostTel = QueryNvidiaSmiTelemetry();
+					telemetryLog << "| Luma " << resName << " " << PresetToken(preset) << " K=" << K
+					             << " | " << lumaPreTel << " | " << lumaPostTel << " |\n";
 
 					const PercentilePair kp = ComputePercentiles(kernelMs);
 					const PercentilePair wp = ComputePercentiles(wallMs);
@@ -670,6 +715,7 @@ public:
 				// canceling laptop GPU boost/thermal drift identically between ReuseLuma OFF and ON!
 				const int halfTimed = (std::max)(20, nTimed / 2);
 				const bool ababOrder[4] = { false, true, false, true };
+				const std::string chromaPreTel = QueryNvidiaSmiTelemetry();
 				for (int blk = 0; blk < 4; ++blk)
 				{
 					const bool reuseOn = ababOrder[blk];
@@ -722,6 +768,9 @@ public:
 						}
 					}
 				}
+				const std::string chromaPostTel = QueryNvidiaSmiTelemetry();
+				telemetryLog << "| Chroma " << resName << " " << fmtLabel << " ABAB"
+				             << " | " << chromaPreTel << " | " << chromaPostTel << " |\n";
 
 				const PercentilePair kOff = ComputePercentiles(kernOff), wOff = ComputePercentiles(wallOff);
 				const PercentilePair kOn = ComputePercentiles(kernOn), wOn = ComputePercentiles(wallOn);
@@ -774,7 +823,7 @@ public:
 			static_cast<double>(TdV2GpuLateCarryController::EstimatedPersistentVramBytes(3840, 2160)) / (1024.0 * 1024.0));
 
 		pl_dispatch_callback(ctx.dispatch, nullptr, nullptr);
-		const std::string fullReport = outLog.str() + passBreakdownLog.str() + chromaLog.str() + lcLine;
+		const std::string fullReport = outLog.str() + passBreakdownLog.str() + chromaLog.str() + lcLine + telemetryLog.str();
 		Logger::WriteMessage(fullReport.c_str());
 	}
 };
