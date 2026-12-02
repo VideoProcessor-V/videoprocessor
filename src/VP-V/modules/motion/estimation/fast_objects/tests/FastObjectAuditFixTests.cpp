@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -862,6 +863,1447 @@ namespace VideoProcessorTest
 			}
 			Assert::IsTrue(gpuValid >= 3u, L"H3: the GPU-fed tracker tracks the ball");
 			Assert::IsTrue(gpuValid + 1u >= cpuValid && cpuValid + 1u >= gpuValid, L"H3: GPU-fed and CPU paths agree");
+		}
+
+		// =========================================================================
+		// M9 Deliverable 2 + 4(b): Hybrid Dormant Scout (0 ms P7 + Q4 Luma Heartbeat)
+		// & Clutter-Proof Hysteresis with Same-Input Negative Controls.
+		// =========================================================================
+		TEST_METHOD(M9HybridDormantScoutClutterProofSleepP7WakeAndTinyPuckQ4Heartbeat)
+		{
+			const double kStepDt = 1.0 / 60.0;
+
+			// -----------------------------------------------------------------
+			// A. Clutter-Proof Dormant Sleep, Multi-Frame Camera-Pan Static Clutter
+			//    (H2), and Budget-Dormant Exit (M1) — All With Real Negative Controls
+			// -----------------------------------------------------------------
+			{
+				const int hw = 240;
+				const int hh = 135;
+				const size_t n = static_cast<size_t>(hw) * static_cast<size_t>(hh);
+				const std::vector<float> bg(n, 0.30f);
+
+				Config cfg;
+				cfg.enabled = true;
+				cfg.enableMaskedRefine = false;
+				cfg.enableChromaResidual = false;
+				cfg.enableDormantScheduler = true;
+				cfg.quantizationStepOverride = 1e-6;
+
+				Config cfgNoDormant = cfg;
+				cfgNoDormant.enableDormantScheduler = false;
+
+				auto trackerPtr = std::make_unique<FastObjectTracker>();
+				FastObjectTracker& tracker = *trackerPtr;
+				auto activeOnlyTrackerPtr = std::make_unique<FastObjectTracker>();
+				FastObjectTracker& activeOnlyTracker = *activeOnlyTrackerPtr;
+				int dormantFramesUnderClutter = 0;
+				int activeFramesWithoutDormant = 0;
+				uint32_t falseValidLocks = 0u;
+				uint32_t seed = 91001u;
+				auto nextRand = [&]() -> uint32_t
+				{
+					seed = seed * 1664525u + 1013904223u;
+					return seed;
+				};
+
+				// 16 frames of 6 disjoint weak 4.6-sigma stray crowd clutter specks every single frame.
+				const float weakDelta = static_cast<float>(4.6 * kSqrt2 * 0.01);
+				for (int fi = 0; fi < 16; ++fi)
+				{
+					std::vector<float> cur = bg;
+					for (int c = 0; c < 6; ++c)
+					{
+						const int bx = 12 + c * 36 + static_cast<int>(nextRand() % 14u);
+						const int by = 12 + static_cast<int>(nextRand() % static_cast<uint32_t>(hh - 24));
+						for (int dy = 0; dy < 2; ++dy)
+							for (int dx = 0; dx < 2; ++dx)
+								cur[static_cast<size_t>(by + dy) * static_cast<size_t>(hw) + static_cast<size_t>(bx + dx)] = 0.30f + weakDelta;
+					}
+
+					TrackerFrameInput tfi;
+					tfi.frameIndex = static_cast<uint64_t>(fi);
+					tfi.timestampSec = static_cast<double>(fi) * kStepDt;
+					tfi.dtFromPrevSec = kStepDt;
+					tfi.residual.lumaPrev = bg.data();
+					tfi.residual.lumaCur = cur.data();
+					tfi.residual.lumaNext = bg.data();
+					tfi.residual.width = hw;
+					tfi.residual.height = hh;
+					tfi.residual.sourceScale = 2.0f;
+					tfi.residual.camPrevToCur = IdentityHomography();
+					tfi.residual.camCurToNext = IdentityHomography();
+					tfi.residual.camPrevUsable = true;
+					tfi.residual.camNextUsable = true;
+					tfi.residual.uniformGrainSigma = 0.01;
+
+					ResidualOutput stageA;
+					Assert::IsTrue(tracker.PushFrame(cfg, tfi, &stageA));
+					Assert::IsTrue(stageA.activeCells >= 6u, L"Clutter scene must activate >= 6 cells per frame");
+					Assert::IsTrue(activeOnlyTracker.PushFrame(cfgNoDormant, tfi, nullptr));
+
+					if (fi >= 6 && tracker.CurrentMode() == SchedulerMode::Dormant)
+						++dormantFramesUnderClutter;
+					if (activeOnlyTracker.CurrentMode() == SchedulerMode::ActiveT1)
+						++activeFramesWithoutDormant;
+					if (fi >= 1)
+					{
+						FastObjectTrackSet ts;
+						if (tracker.ResolveAt(cfg, static_cast<uint64_t>(fi - 1), nullptr, ts))
+							falseValidLocks += ts.diag.validTracks;
+					}
+				}
+
+				Assert::AreEqual(16, activeFramesWithoutDormant,
+					L"Control: disabling Dormant scheduler keeps tracker ActiveT1 on all 16 frames");
+				Assert::AreEqual(10, dormantFramesUnderClutter,
+					L"M9 clutter-proof hysteresis must enter Dormant after idleFrames and stay asleep on all 10 cluttered frames");
+				Assert::AreEqual(0u, falseValidLocks, L"Sustained crowd clutter must yield 0 valid tracks");
+
+				// Positive control: a single isolated >= 6-sigma ball on frame 16 immediately wakes Dormant!
+				std::vector<float> wakeCur = bg;
+				for (int dy = 0; dy < 3; ++dy)
+					for (int dx = 0; dx < 3; ++dx)
+						wakeCur[static_cast<size_t>(60 + dy) * static_cast<size_t>(hw) + static_cast<size_t>(100 + dx)] = 0.85f;
+				TrackerFrameInput wakeTfi;
+				wakeTfi.frameIndex = 16u;
+				wakeTfi.timestampSec = 16.0 * kStepDt;
+				wakeTfi.dtFromPrevSec = kStepDt;
+				wakeTfi.residual.lumaPrev = bg.data();
+				wakeTfi.residual.lumaCur = wakeCur.data();
+				wakeTfi.residual.lumaNext = bg.data();
+				wakeTfi.residual.width = hw;
+				wakeTfi.residual.height = hh;
+				wakeTfi.residual.sourceScale = 2.0f;
+				wakeTfi.residual.camPrevToCur = IdentityHomography();
+				wakeTfi.residual.camCurToNext = IdentityHomography();
+				wakeTfi.residual.camPrevUsable = true;
+				wakeTfi.residual.camNextUsable = true;
+				wakeTfi.residual.uniformGrainSigma = 0.01;
+				Assert::IsTrue(tracker.PushFrame(cfg, wakeTfi, nullptr));
+				Assert::AreEqual(static_cast<int>(SchedulerMode::ActiveT1), static_cast<int>(tracker.CurrentMode()),
+					L"Isolated >= 6-sigma ball must wake Dormant immediately");
+
+				// M1 regression check: budget-forced Dormant with enableDormantScheduler=false exits immediately when budget restores!
+				activeOnlyTracker.SetBudgetTier(SchedulerMode::Dormant);
+				TrackerFrameInput bTfi = wakeTfi;
+				bTfi.frameIndex = 17u;
+				bTfi.timestampSec = 17.0 * kStepDt;
+				bTfi.residual.lumaCur = bg.data();
+				Assert::IsTrue(activeOnlyTracker.PushFrame(cfgNoDormant, bTfi, nullptr));
+				Assert::AreEqual(static_cast<int>(SchedulerMode::Dormant), static_cast<int>(activeOnlyTracker.CurrentMode()));
+				activeOnlyTracker.SetBudgetTier(SchedulerMode::ActiveT1);
+				bTfi.frameIndex = 18u;
+				bTfi.timestampSec = 18.0 * kStepDt;
+				Assert::IsTrue(activeOnlyTracker.PushFrame(cfgNoDormant, bTfi, nullptr));
+				Assert::AreEqual(static_cast<int>(SchedulerMode::ActiveT1), static_cast<int>(activeOnlyTracker.CurrentMode()),
+					L"M1: restoring budget tier with enableDormantScheduler=false must exit Dormant immediately");
+
+				// H2 multi-frame camera-pan static-clutter test across K=4 Q4 heartbeat frames!
+				const int pw = 480;
+				const int ph = 270;
+				const size_t pn = static_cast<size_t>(pw) * static_cast<size_t>(ph);
+				const int p7W = 60;
+				const int p7H = 34;
+				const std::vector<float> panBg(pn, 0.30f);
+				const std::vector<float> zeroP7(static_cast<size_t>(p7W) * static_cast<size_t>(p7H), 0.0f);
+				CameraModel::Params panCam = IdentityHomography();
+				panCam.h[2] = -10.0; // -10 src px/step camera pan
+
+				Config panCfg;
+				panCfg.enabled = true;
+				panCfg.enableMaskedRefine = false;
+				panCfg.enableChromaResidual = false;
+				panCfg.enableDormantScheduler = true;
+				panCfg.enableDormantP7Scout = true;
+				panCfg.dormantIdleFrames = 3u;
+				panCfg.dormantHeartbeatFrames = 4u;
+				panCfg.quantizationStepOverride = 1e-6;
+
+				// World-static weak 4.8-sigma (at Q4) blinking clutter light flashing ONLY on Q4 heartbeats (frames 6 and 10):
+				// image pos = (600, 260) on frame 6 and (560, 260) on frame 10 (exact 4 * -10 = -40 px camera pan!).
+				const float q4WeakDelta = static_cast<float>(4.8 * kSqrt2 * 0.005);
+				auto stampWorldBlink = [&](int srcX0, int srcY0) -> std::vector<float>
+				{
+					std::vector<float> img = panBg;
+					const int hx0 = srcX0 / 2;
+					const int hy0 = srcY0 / 2;
+					for (int dy = 0; dy < 4; ++dy)
+						for (int dx = 0; dx < 4; ++dx)
+							img[static_cast<size_t>(hy0 + dy) * static_cast<size_t>(pw) + static_cast<size_t>(hx0 + dx)] = 0.30f + q4WeakDelta;
+					return img;
+				};
+				const std::vector<float> blinkF6 = stampWorldBlink(600, 260);
+				const std::vector<float> blinkF10Static = stampWorldBlink(560, 260);  // Exact 4 * (-10) = -40 px camera pan (world-static!)
+				const std::vector<float> blinkF10Moving = stampWorldBlink(592, 260);  // +32 src px real world displacement across K=4!
+
+				auto runPanScenario = [&](const std::vector<float>& f10Img, const CameraModel::Params& camUsed,
+					int& outHbSeen, uint32_t& outBlobsF6, uint32_t& outBlobsF10, SchedulerMode& outModeF10)
+				{
+					auto trkPtr = std::make_unique<FastObjectTracker>();
+					FastObjectTracker& trk = *trkPtr;
+					outHbSeen = 0;
+					outBlobsF6 = 0u;
+					outBlobsF10 = 0u;
+					outModeF10 = SchedulerMode::Off;
+					for (int f = 0; f <= 11; ++f)
+					{
+						TrackerFrameInput pIn;
+						pIn.frameIndex = static_cast<uint64_t>(f);
+						pIn.timestampSec = static_cast<double>(f) * kStepDt;
+						pIn.dtFromPrevSec = kStepDt;
+						pIn.residual.lumaPrev = panBg.data();
+						pIn.residual.lumaCur = (f == 6) ? blinkF6.data() : ((f == 10) ? f10Img.data() : panBg.data());
+						pIn.residual.lumaNext = panBg.data();
+						pIn.residual.width = pw;
+						pIn.residual.height = ph;
+						pIn.residual.sourceScale = 2.0f;
+						pIn.residual.camPrevToCur = camUsed;
+						pIn.residual.camCurToNext = camUsed;
+						pIn.residual.camPrevUsable = true;
+						pIn.residual.camNextUsable = true;
+						pIn.residual.camSigmaPx = 0.0;
+						pIn.residual.uniformGrainSigma = 0.01;
+						pIn.residual.p7BlockResX = zeroP7.data();
+						pIn.residual.p7BlockResY = zeroP7.data();
+						pIn.residual.p7GridW = p7W;
+						pIn.residual.p7GridH = p7H;
+						pIn.residual.p7BlockSrcPx = 16.0;
+
+						ResidualOutput stA;
+						Assert::IsTrue(trk.PushFrame(panCfg, pIn, &stA));
+						if (f == 6) outBlobsF6 = stA.blobCount;
+						if (f == 10)
+						{
+							outBlobsF10 = stA.blobCount;
+							outModeF10 = trk.CurrentMode();
+						}
+						FastObjectTrackSet pTs;
+						if (trk.ResolveAt(panCfg, static_cast<uint64_t>(f), nullptr, pTs) && pTs.diag.dormantQ4Heartbeat)
+							++outHbSeen;
+					}
+				};
+
+				// 1. M9 with exact K=4 composed pan: Q4 detects BOTH 4.8-sigma blinks (blobCount==1), yet stays Dormant!
+				int staticHb = 0;
+				uint32_t staticB6 = 0u, staticB10 = 0u;
+				SchedulerMode staticModeF10 = SchedulerMode::Off;
+				runPanScenario(blinkF10Static, panCam, staticHb, staticB6, staticB10, staticModeF10);
+				Assert::AreEqual(1u, staticB6, L"H2: Q4 heartbeat on frame 6 must detect the 4.8-sigma blinking clutter spot");
+				Assert::AreEqual(1u, staticB10, L"H2: Q4 heartbeat on frame 10 must detect the 4.8-sigma blinking clutter spot");
+				Assert::IsTrue(staticHb >= 2, L"H2: >= 2 consecutive Q4 heartbeats must execute under camera pan");
+				Assert::AreEqual(static_cast<int>(SchedulerMode::Dormant), static_cast<int>(staticModeF10),
+					L"H2: multi-frame composed pan must keep world-static 4.8-sigma clutter asleep across K=4 Q4 heartbeats");
+
+				// 2. Real Tracker Negative Control (uncompensated pan = Identity): same pixels falsely wake to ActiveT1!
+				int uncompHb = 0;
+				uint32_t uncompB6 = 0u, uncompB10 = 0u;
+				SchedulerMode uncompModeF10 = SchedulerMode::Off;
+				runPanScenario(blinkF10Static, IdentityHomography(), uncompHb, uncompB6, uncompB10, uncompModeF10);
+				Assert::AreEqual(static_cast<int>(SchedulerMode::ActiveT1), static_cast<int>(uncompModeF10),
+					L"H2 negative control: without camera-pan compensation across K=4, the static blink falsely wakes Dormant");
+
+				// 3. Real Tracker Positive Control (world-moving 4.8-sigma target under pan): wakes cleanly via HasConsistentDormantDisplacement!
+				int moveHb = 0;
+				uint32_t moveB6 = 0u, moveB10 = 0u;
+				SchedulerMode moveModeF10 = SchedulerMode::Off;
+				runPanScenario(blinkF10Moving, panCam, moveHb, moveB6, moveB10, moveModeF10);
+				Assert::AreEqual(static_cast<int>(SchedulerMode::ActiveT1), static_cast<int>(moveModeF10),
+					L"H2 positive control: genuinely moving 4.8-sigma target under pan must wake Dormant via K=4 composed displacement");
+			}
+
+			// -----------------------------------------------------------------
+			// B. Hybrid 0 ms P7 Block-Outlier Scout Wake (1-Frame Blip Stays Asleep;
+			//    2-Frame Consistent P7 Moving Ball Wakes Active)
+			// -----------------------------------------------------------------
+			{
+				const int hw = 480;
+				const int hh = 270;
+				const size_t n = static_cast<size_t>(hw) * static_cast<size_t>(hh);
+				const int p7W = 60;
+				const int p7H = 34;
+				const size_t p7N = static_cast<size_t>(p7W) * static_cast<size_t>(p7H);
+				const std::vector<float> bg(n, 0.30f);
+				const std::vector<float> zeroP7(p7N, 0.0f);
+
+				Config cfg;
+				cfg.enabled = true;
+				cfg.enableMaskedRefine = false;
+				cfg.enableChromaResidual = false;
+				cfg.enableDormantScheduler = true;
+				cfg.enableDormantP7Scout = true;
+				cfg.dormantIdleFrames = 3u;
+				cfg.dormantHeartbeatFrames = 6u;
+
+				auto trackerPtr = std::make_unique<FastObjectTracker>();
+				FastObjectTracker& tracker = *trackerPtr;
+				auto makeTfi = [&](uint64_t idx, const float* curY, const float* rx, const float* ry)
+				{
+					TrackerFrameInput tfi;
+					tfi.frameIndex = idx;
+					tfi.timestampSec = static_cast<double>(idx) * kStepDt;
+					tfi.dtFromPrevSec = kStepDt;
+					tfi.residual.lumaPrev = bg.data();
+					tfi.residual.lumaCur = curY;
+					tfi.residual.lumaNext = bg.data();
+					tfi.residual.width = hw;
+					tfi.residual.height = hh;
+					tfi.residual.sourceScale = 2.0f;
+					tfi.residual.camPrevToCur = IdentityHomography();
+					tfi.residual.camCurToNext = IdentityHomography();
+					tfi.residual.camPrevUsable = true;
+					tfi.residual.camNextUsable = true;
+					tfi.residual.uniformGrainSigma = 0.005;
+					tfi.residual.p7BlockResX = rx;
+					tfi.residual.p7BlockResY = ry;
+					tfi.residual.p7GridW = p7W;
+					tfi.residual.p7GridH = p7H;
+					tfi.residual.p7BlockSrcPx = 16.0;
+					tfi.residual.p7AbsThresholdPx = 2.0f;
+					tfi.residual.p7RelThreshold = 0.10f;
+					return tfi;
+				};
+
+				// 3 quiet frames -> enter Dormant.
+				for (uint64_t f = 0; f < 3; ++f)
+					Assert::IsTrue(tracker.PushFrame(cfg, makeTfi(f, bg.data(), zeroP7.data(), zeroP7.data()), nullptr));
+				Assert::AreEqual(static_cast<int>(SchedulerMode::Dormant), static_cast<int>(tracker.CurrentMode()));
+
+				// Frame 3: single-frame P7 outlier blip at block (12, 10) -> stays Dormant via 0 ms P7 scout!
+				std::vector<float> rx3(p7N, 0.0f), ry3(p7N, 0.0f);
+				rx3[static_cast<size_t>(10 * p7W + 12)] = 16.0f;
+				Assert::IsTrue(tracker.PushFrame(cfg, makeTfi(3u, bg.data(), rx3.data(), ry3.data()), nullptr));
+				Assert::AreEqual(static_cast<int>(SchedulerMode::Dormant), static_cast<int>(tracker.CurrentMode()),
+					L"1-frame P7 blip must NOT prematurely wake Dormant");
+				FastObjectTrackSet ts3;
+				Assert::IsTrue(tracker.ResolveAt(cfg, 3u, nullptr, ts3));
+				Assert::IsTrue(ts3.diag.dormantP7ScoutUsed && !ts3.diag.dormantQ4Heartbeat,
+					L"Non-heartbeat Dormant frame must use 0 ms P7 scout without pixel scan");
+
+				// Frame 4: consistent 16 px P7 displacement to block (13, 10) + visible ball in luma -> wakes Active!
+				std::vector<float> rx4(p7N, 0.0f), ry4(p7N, 0.0f);
+				rx4[static_cast<size_t>(10 * p7W + 13)] = 16.0f;
+				std::vector<float> ball4 = bg;
+				// Block (13, 10) center = (216, 168) src px -> working (108, 84)
+				for (int y = 81; y <= 87; ++y)
+					for (int x = 105; x <= 111; ++x)
+						ball4[static_cast<size_t>(y) * static_cast<size_t>(hw) + static_cast<size_t>(x)] = 0.85f;
+				ResidualOutput stageA4;
+				Assert::IsTrue(tracker.PushFrame(cfg, makeTfi(4u, ball4.data(), rx4.data(), ry4.data()), &stageA4));
+				Assert::AreEqual(static_cast<int>(SchedulerMode::ActiveT1), static_cast<int>(tracker.CurrentMode()),
+					L"2-frame consistent P7 moving ball must wake Dormant cleanly to ActiveT1");
+				Assert::AreEqual(1u, stageA4.blobCount, L"Woken Active frame must extract the P7-detected ball");
+
+				// H4: GPU-path Dormant P7 scout lifecycle via ConfigureGpuInput + StepDormantP7ScoutNoGpu!
+				Config gpuScoutCfg = cfg;
+				gpuScoutCfg.dormantHeartbeatFrames = 4u;
+				auto gpuScoutTrkPtr = std::make_unique<FastObjectTracker>();
+				FastObjectTracker& gpuScoutTrk = *gpuScoutTrkPtr;
+				for (uint64_t f = 0; f < 3; ++f)
+					Assert::IsTrue(gpuScoutTrk.PushFrame(gpuScoutCfg, makeTfi(f, bg.data(), zeroP7.data(), zeroP7.data()), nullptr));
+				Assert::AreEqual(static_cast<int>(SchedulerMode::Dormant), static_cast<int>(gpuScoutTrk.CurrentMode()));
+
+				// Quiet frames 3, 4, 5 -> ScoutP7OnlyNoGpu stepped via StepDormantP7ScoutNoGpu; frame 6 -> DormantQ4Luma heartbeat!
+				for (uint64_t f = 3; f <= 5; ++f)
+				{
+					GpuResidualInput gin;
+					gin.width = hw; gin.height = hh; gin.sourceScale = 2.0f;
+					GpuDispatchPlan plan;
+					const TrackerFrameInput qIn = makeTfi(f, bg.data(), zeroP7.data(), zeroP7.data());
+					Assert::AreEqual(static_cast<int>(GpuDispatchAction::ScoutP7OnlyNoGpu),
+						static_cast<int>(gpuScoutTrk.ConfigureGpuInput(gpuScoutCfg, qIn, gin, plan)),
+						L"H4: non-heartbeat quiet Dormant P7 frame must plan ScoutP7OnlyNoGpu");
+					Assert::IsTrue(gpuScoutTrk.StepDormantP7ScoutNoGpu(gpuScoutCfg, qIn));
+				}
+				{
+					GpuResidualInput gin;
+					gin.width = hw; gin.height = hh; gin.sourceScale = 2.0f;
+					GpuDispatchPlan plan;
+					const TrackerFrameInput hbIn = makeTfi(6u, bg.data(), zeroP7.data(), zeroP7.data());
+					Assert::AreEqual(static_cast<int>(GpuDispatchAction::DormantQ4Luma),
+						static_cast<int>(gpuScoutTrk.ConfigureGpuInput(gpuScoutCfg, hbIn, gin, plan)),
+						L"H4: StepDormantP7ScoutNoGpu must advance dormantTick so Q4 heartbeat fires on cadence");
+					Assert::IsTrue(plan.dormantQ4Heartbeat && gin.dormantCoarseMode && gin.forceLumaOnly);
+				}
+				// Now arm 1st P7 ball cluster on frame 7 via StepDormantP7ScoutNoGpu -> frame 8 wakes to ActiveTileOnly
+				// AND H4-B end-to-end PushFrameFromGpu ingests a 4.8-sigma small (r <= 3.5 px) ball cleanly without discarding it!
+				Assert::IsTrue(gpuScoutTrk.StepDormantP7ScoutNoGpu(gpuScoutCfg, makeTfi(7u, bg.data(), rx3.data(), ry3.data())));
+				{
+					std::vector<float> smallBall8 = bg;
+					const float smallDelta = static_cast<float>(4.8 * kSqrt2 * 0.005);
+					// 2x2 working samples inside cell (27, 21) -> r_est ~ 2.26 src px <= 3.5 px, peakSnr ~ 4.8 < 6.0!
+					for (int y = 84; y <= 85; ++y)
+						for (int x = 108; x <= 109; ++x)
+							smallBall8[static_cast<size_t>(y) * static_cast<size_t>(hw) + static_cast<size_t>(x)] = 0.30f + smallDelta;
+					GpuResidualInput gin;
+					gin.width = hw; gin.height = hh; gin.sourceScale = 2.0f;
+					GpuDispatchPlan plan;
+					const TrackerFrameInput wakeIn = makeTfi(8u, smallBall8.data(), rx4.data(), ry4.data());
+					Assert::AreEqual(static_cast<int>(GpuDispatchAction::ActiveTileOnly),
+						static_cast<int>(gpuScoutTrk.ConfigureGpuInput(gpuScoutCfg, wakeIn, gin, plan)),
+						L"H4: StepDormantP7ScoutNoGpu must arm dormantScoutPrev so 2-frame P7 mover wakes GPU to ActiveTileOnly");
+					Assert::IsTrue(plan.tileCount >= 1u && !gin.dormantCoarseMode && !gin.forceLumaOnly);
+
+					std::unique_ptr<GpuReadbackResult> wakeRb(new GpuReadbackResult());
+					wakeRb->Clear();
+					wakeRb->frameIndex = 8u;
+					wakeRb->dormantCoarse = false;
+					wakeRb->tileOnlyActive = true;
+					wakeRb->dispatchedTileCount = plan.tileCount;
+					wakeRb->activeTileCap = plan.tileCap;
+					wakeRb->cellW = static_cast<uint32_t>(hw / kCellSizeHalfPx);
+					wakeRb->cellH = static_cast<uint32_t>(hh / kCellSizeHalfPx);
+					wakeRb->totalActiveCells = 1u;
+					wakeRb->cellCount = 1u;
+					wakeRb->cells[0].cellXY = 27u | (21u << 16u);
+					wakeRb->cells[0].maxAbsZ = 4.8f;
+					wakeRb->cells[0].zCell = 4.8f;
+					wakeRb->cells[0].flagsGrow = 1u | (4u << 16u);
+
+					ResidualOutput gpuWakeA;
+					Assert::IsTrue(gpuScoutTrk.PushFrameFromGpu(gpuScoutCfg, wakeIn, *wakeRb, 8u, &gpuWakeA));
+					Assert::AreEqual(1u, gpuWakeA.blobCount);
+					Assert::IsTrue(gpuWakeA.blobs[0].radiusPx <= 3.5f && gpuWakeA.blobs[0].peakSnr < static_cast<float>(kIsolatedWakeSigma),
+						L"H4-B: test ball must be small (r <= 3.5 px) and sub-6-sigma");
+					Assert::AreEqual(static_cast<int>(SchedulerMode::ActiveT1), static_cast<int>(gpuScoutTrk.CurrentMode()),
+						L"H4-B: PushFrameFromGpu must honor P7 wake and snap cleanly to ActiveT1");
+					Assert::IsTrue(gpuScoutTrk.Trajectory().HasActiveOrCoastingTracks(),
+						L"H4-B: P7-woken small 4.8-sigma ball must be ingested into Stage B (never discarded as Dormant)");
+				}
+
+				// H4-A end-to-end test: budget-forced Dormant with even hbFrames=4u delivers GPU Q4 heartbeats cleanly
+				// without PrePush alternate-frame skip deadlocking or wasting odd-tick GPU dispatches!
+				{
+					auto budgetGpuTrkPtr = std::make_unique<FastObjectTracker>();
+					FastObjectTracker& budgetGpuTrk = *budgetGpuTrkPtr;
+					budgetGpuTrk.SetBudgetTier(SchedulerMode::Dormant);
+					int deliveredHeartbeats = 0;
+					int skippedByPrePush = 0;
+					for (uint64_t f = 0u; f < 8u; ++f)
+					{
+						const TrackerFrameInput bIn = makeTfi(f, bg.data(), zeroP7.data(), zeroP7.data());
+						GpuResidualInput gin;
+						gin.width = hw; gin.height = hh; gin.sourceScale = 2.0f;
+						GpuDispatchPlan plan;
+						const GpuDispatchAction act = budgetGpuTrk.ConfigureGpuInput(gpuScoutCfg, bIn, gin, plan);
+						if (act == GpuDispatchAction::ScoutP7OnlyNoGpu)
+						{
+							Assert::IsTrue(budgetGpuTrk.StepDormantP7ScoutNoGpu(gpuScoutCfg, bIn));
+						}
+						else
+						{
+							Assert::AreEqual(static_cast<int>(GpuDispatchAction::DormantQ4Luma), static_cast<int>(act));
+							std::unique_ptr<GpuReadbackResult> hbRb(new GpuReadbackResult());
+							hbRb->Clear();
+							hbRb->frameIndex = f;
+							hbRb->dormantCoarse = true;
+							hbRb->cellW = static_cast<uint32_t>(hw / (2 * kCellSizeHalfPx));
+							hbRb->cellH = static_cast<uint32_t>(hh / (2 * kCellSizeHalfPx));
+							Assert::IsTrue(budgetGpuTrk.PushFrameFromGpu(gpuScoutCfg, bIn, *hbRb, f, nullptr));
+							FastObjectTrackSet hbTs;
+							Assert::IsTrue(budgetGpuTrk.ResolveAt(gpuScoutCfg, f, nullptr, hbTs));
+							Assert::IsFalse(hbTs.diag.scanSkippedDormant,
+								L"H4-A: GPU Q4 heartbeat planned by ConfigureGpuInput must NEVER be discarded by PrePush");
+							if (hbTs.diag.dormantQ4Heartbeat)
+								++deliveredHeartbeats;
+						}
+						FastObjectTrackSet checkTs;
+						if (!budgetGpuTrk.ResolveAt(gpuScoutCfg, f, nullptr, checkTs) && checkTs.diag.scanSkippedDormant)
+							++skippedByPrePush;
+					}
+					Assert::AreEqual(2, deliveredHeartbeats,
+						L"H4-A: budget-forced Dormant with even hbFrames=4 must deliver 2 non-discarded Q4 heartbeats across 8 frames");
+					Assert::IsTrue(skippedByPrePush >= 2, L"Budget-forced Dormant still skips odd ticks via ScoutP7OnlyNoGpu");
+				}
+			}
+
+			// -----------------------------------------------------------------
+			// C. P2-Invisible 3 px Hockey Puck Wakes via Q4 Luma Heartbeat
+			//    + Same-Input Negative Control (P7-Only Without Q4 Heartbeat)
+			// -----------------------------------------------------------------
+			{
+				const int hw = 480;
+				const int hh = 270;
+				const size_t n = static_cast<size_t>(hw) * static_cast<size_t>(hh);
+				const int p7W = 60;
+				const int p7H = 34;
+				const size_t p7N = static_cast<size_t>(p7W) * static_cast<size_t>(p7H);
+				const std::vector<float> iceBg(n, 0.82f);
+				const std::vector<float> zeroP7(p7N, 0.0f); // P2/P7 completely blind to the 3 px puck!
+
+				auto renderPuckFrame = [&](double srcCx, double srcCy) -> std::vector<float>
+				{
+					std::vector<float> img = iceBg;
+					// 3 px diameter dark hockey puck (r = 1.5 src px) anti-aliased into 2x half-res samples:
+					const double rPx = 1.5;
+					const int hx0 = std::max(0, static_cast<int>(std::floor((srcCx - 3.0) / 2.0)));
+					const int hx1 = std::min(hw - 1, static_cast<int>(std::ceil((srcCx + 3.0) / 2.0)));
+					const int hy0 = std::max(0, static_cast<int>(std::floor((srcCy - 3.0) / 2.0)));
+					const int hy1 = std::min(hh - 1, static_cast<int>(std::ceil((srcCy + 3.0) / 2.0)));
+					for (int hy = hy0; hy <= hy1; ++hy)
+					{
+						for (int hx = hx0; hx <= hx1; ++hx)
+						{
+							int hits = 0;
+							for (int sy = 0; sy < 4; ++sy)
+							{
+								for (int sx = 0; sx < 4; ++sx)
+								{
+									const double px = static_cast<double>(hx * 2) + (static_cast<double>(sx) + 0.5) * 0.5;
+									const double py = static_cast<double>(hy * 2) + (static_cast<double>(sy) + 0.5) * 0.5;
+									if (std::hypot(px - srcCx, py - srcCy) <= rPx)
+										++hits;
+								}
+							}
+							if (hits > 0)
+							{
+								const float cov = static_cast<float>(hits) / 16.0f;
+								img[static_cast<size_t>(hy) * static_cast<size_t>(hw) + static_cast<size_t>(hx)] =
+									0.82f - 0.72f * cov;
+							}
+						}
+					}
+					return img;
+				};
+
+				std::vector<std::vector<float>> frames(14);
+				for (int f = 0; f < 4; ++f)
+					frames[static_cast<size_t>(f)] = iceBg;
+				for (int f = 4; f < 14; ++f)
+					frames[static_cast<size_t>(f)] = renderPuckFrame(160.0 + 20.0 * static_cast<double>(f - 4), 240.0);
+
+				auto runPuckSequence = [&](uint32_t hbCadence, bool& outSawHeartbeat, bool& outWoke, uint32_t& outValid)
+				{
+					Config cfg;
+					cfg.enabled = true;
+					cfg.enableMaskedRefine = false;
+					cfg.enableChromaResidual = false;
+					cfg.enableDormantScheduler = true;
+					cfg.enableDormantP7Scout = true;
+					cfg.dormantIdleFrames = 3u;
+					cfg.dormantHeartbeatFrames = hbCadence;
+
+					auto trkPtr = std::make_unique<FastObjectTracker>();
+					FastObjectTracker& trk = *trkPtr;
+					outSawHeartbeat = false;
+					outWoke = false;
+					outValid = 0u;
+					for (int f = 1; f + 1 < 14; ++f)
+					{
+						TrackerFrameInput tfi;
+						tfi.frameIndex = static_cast<uint64_t>(f);
+						tfi.timestampSec = static_cast<double>(f) * kStepDt;
+						tfi.dtFromPrevSec = kStepDt;
+						tfi.residual.lumaPrev = frames[static_cast<size_t>(f - 1)].data();
+						tfi.residual.lumaCur = frames[static_cast<size_t>(f)].data();
+						tfi.residual.lumaNext = frames[static_cast<size_t>(f + 1)].data();
+						tfi.residual.width = hw;
+						tfi.residual.height = hh;
+						tfi.residual.sourceScale = 2.0f;
+						tfi.residual.camPrevToCur = IdentityHomography();
+						tfi.residual.camCurToNext = IdentityHomography();
+						tfi.residual.camPrevUsable = true;
+						tfi.residual.camNextUsable = true;
+						tfi.residual.uniformGrainSigma = 0.008;
+						tfi.residual.p7BlockResX = zeroP7.data();
+						tfi.residual.p7BlockResY = zeroP7.data();
+						tfi.residual.p7GridW = p7W;
+						tfi.residual.p7GridH = p7H;
+						tfi.residual.p7BlockSrcPx = 16.0;
+						tfi.residual.p7AbsThresholdPx = 2.0f;
+						tfi.residual.p7RelThreshold = 0.10f;
+
+						Assert::IsTrue(trk.PushFrame(cfg, tfi, nullptr));
+						if (f >= 4 && trk.CurrentMode() == SchedulerMode::ActiveT1)
+							outWoke = true;
+						if (f >= 2)
+						{
+							FastObjectTrackSet ts;
+							if (trk.ResolveAt(cfg, static_cast<uint64_t>(f - 1), nullptr, ts))
+							{
+								if (ts.diag.dormantQ4Heartbeat)
+									outSawHeartbeat = true;
+								outValid += ts.diag.validTracks;
+							}
+						}
+					}
+				};
+
+				// Negative Control: P7-only without Q4 heartbeat misses the P2-invisible 3 px puck completely!
+				bool negHb = false, negWoke = false;
+				uint32_t negValid = 0u;
+				runPuckSequence(9999u, negHb, negWoke, negValid);
+				Assert::IsFalse(negWoke, L"Negative control: P7-only without Q4 heartbeat must stay blind to 3 px puck");
+				Assert::AreEqual(0u, negValid);
+
+				// M9 Hybrid Dormant Scout with Q4 luma heartbeat (every 4 frames): wakes & locks Valid on the 3 px puck!
+				bool m9Hb = false, m9Woke = false;
+				uint32_t m9Valid = 0u;
+				runPuckSequence(4u, m9Hb, m9Woke, m9Valid);
+				Assert::IsTrue(m9Hb, L"Q4 luma heartbeat must fire on cadence in Dormant");
+				Assert::IsTrue(m9Woke, L"Q4 luma heartbeat must wake Dormant on P2-invisible 3 px puck");
+				Assert::IsTrue(m9Valid >= 2u, L"Once woken by Q4 heartbeat, Stage A+B must track the 3 px puck as Valid");
+			}
+		}
+
+		// =========================================================================
+		// M9 Deliverable 3 + 4(c): P8 Player-Touching-Ball Split, Spinning Polarity
+		// Flip Survival, 44 px Near Ball NVOF Gate, and Camera-Pan Epipolar Parallax
+		// + Template Continuity Rejection (all with Same-Input Negative Controls).
+		// =========================================================================
+		TEST_METHOD(M9StageBP8SplitSpinningPolarityLargeNearBallAndEpipolarParallax)
+		{
+			const double kStepDt = 1.0 / 60.0;
+
+			// -----------------------------------------------------------------
+			// A. P8 Player-Touching-Ball Split (NVOF Discontinuity + Border Recovery)
+			//    + Same-Input Negative Control (Swallowed Without Split)
+			// -----------------------------------------------------------------
+			{
+				const int hw = 960;
+				const int hh = 540;
+				const size_t n = static_cast<size_t>(hw) * static_cast<size_t>(hh);
+				const int gw = 120;
+				const int gh = 68;
+				const size_t gn = static_cast<size_t>(gw) * static_cast<size_t>(gh);
+				const std::vector<float> bg(n, 0.30f);
+				std::vector<float> cur = bg;
+
+				// 4x4 P8 Object player (16 blocks = 4096 px^2 > 824.5 px^2) at blocks bx=30..33, by=20..23
+				// moving slowly right (+2, 0), touched on right edge by 2x1 Object ball cluster (512 px^2 < 824.5 px^2)
+				// at bx=34..35, by=21 moving fast (+22, -14)!
+				std::vector<uint8_t> labels(gn, static_cast<uint8_t>(CameraModel::Label::Camera));
+				std::vector<float> p7Rx(gn, 0.0f);
+				std::vector<float> p7Ry(gn, 0.0f);
+				for (int by = 20; by <= 23; ++by)
+				{
+					for (int bx = 30; bx <= 33; ++bx)
+					{
+						const size_t gi = static_cast<size_t>(by) * static_cast<size_t>(gw) + static_cast<size_t>(bx);
+						labels[gi] = static_cast<uint8_t>(CameraModel::Label::Object);
+						p7Rx[gi] = 2.0f;
+						p7Ry[gi] = 0.0f;
+					}
+				}
+				for (int bx = 34; bx <= 35; ++bx)
+				{
+					const size_t gi = static_cast<size_t>(21 * gw + bx);
+					labels[gi] = static_cast<uint8_t>(CameraModel::Label::Object);
+					p7Rx[gi] = 22.0f;
+					p7Ry[gi] = -14.0f;
+				}
+				// Stamp bright ball at block (34, 21) center = (552, 344) src px -> working (276, 172), r = 6 src px (3 working).
+				for (int y = 169; y <= 175; ++y)
+				{
+					for (int x = 273; x <= 279; ++x)
+					{
+						const float dx = static_cast<float>(x) - 276.0f;
+						const float dy = static_cast<float>(y) - 172.0f;
+						if (dx * dx + dy * dy <= 9.0f)
+							cur[static_cast<size_t>(y) * static_cast<size_t>(hw) + static_cast<size_t>(x)] = 0.85f;
+					}
+				}
+
+				ResidualInput rin;
+				rin.lumaPrev = bg.data();
+				rin.lumaCur = cur.data();
+				rin.lumaNext = bg.data();
+				rin.width = hw;
+				rin.height = hh;
+				rin.sourceScale = 2.0f;
+				rin.camPrevToCur = IdentityHomography();
+				rin.camCurToNext = IdentityHomography();
+				rin.camPrevUsable = true;
+				rin.camNextUsable = true;
+				rin.uniformGrainSigma = 0.005;
+				rin.blockLabels = labels.data();
+				rin.guardGridW = gw;
+				rin.guardGridH = gh;
+				rin.guardBlockSrcPx = 16.0;
+				rin.p7BlockResX = p7Rx.data();
+				rin.p7BlockResY = p7Ry.data();
+				rin.p7BlockLabels = labels.data();
+				rin.p7GridW = gw;
+				rin.p7GridH = gh;
+				rin.p7BlockSrcPx = 16.0;
+				rin.p7AbsThresholdPx = 2.0f;
+				rin.p7RelThreshold = 0.10f;
+
+				ResidualWorkspace ws;
+				Config negCfg;
+				negCfg.enabled = true;
+				negCfg.enableChromaResidual = false;
+				negCfg.enableP8NvofSplit = false;
+				ResidualOutput negOut;
+				Assert::IsTrue(DetectFastObjectBlobs(negCfg, rin, ws, negOut));
+				Assert::AreEqual(0u, negOut.blobCount,
+					L"Negative control: without P8 NVOF split, player-touching ball is swallowed by P8 large-object mask");
+
+				Config m9Cfg = negCfg;
+				m9Cfg.enableP8NvofSplit = true;
+				ResidualOutput m9Out;
+				Assert::IsTrue(DetectFastObjectBlobs(m9Cfg, rin, ws, m9Out));
+				Assert::AreEqual(1u, m9Out.blobCount, L"M9 P8 NVOF split must recover the ball leaving the player");
+				Assert::IsTrue(m9Out.blobs[0].recoveredFromP8Split && m9Out.p8SplitRecoveries >= 1u);
+				Assert::IsTrue(std::hypot(m9Out.blobs[0].cx - 553.0, m9Out.blobs[0].cy - 345.0) < 2.0);
+
+				// H6: 1-block high-SNR outer-border recovery on 4x4 player (NO P7 flow!):
+				// recovers >= 6-sigma compact border ball while suppressing 4.8-sigma border limb AND interior body!
+				std::vector<uint8_t> playerOnlyLabels(gn, static_cast<uint8_t>(CameraModel::Label::Camera));
+				for (int by = 20; by <= 23; ++by)
+					for (int bx = 30; bx <= 33; ++bx)
+						playerOnlyLabels[static_cast<size_t>(by) * static_cast<size_t>(gw) + static_cast<size_t>(bx)] =
+							static_cast<uint8_t>(CameraModel::Label::Object);
+				std::vector<float> borderCur = bg;
+				// High-SNR compact ball on outer border block (33, 21) -> src (536, 344) -> working (268, 172), r=3 working:
+				for (int y = 169; y <= 175; ++y)
+					for (int x = 265; x <= 271; ++x)
+						if ((x - 268) * (x - 268) + (y - 172) * (y - 172) <= 9)
+							borderCur[static_cast<size_t>(y) * static_cast<size_t>(hw) + static_cast<size_t>(x)] = 0.85f;
+				// Weak 4.8-sigma 2x2 limb artifact on outer border block (30, 21) -> working (242..243, 170..171)
+				// (4.8 / 1.5 = 3.2 < 4.0 seed AND cell matched-filter 4*3.2/4 = 3.2 < 4.0 -> suppressed by kLargeObjBorderVarMul!):
+				const float limbDelta = static_cast<float>(4.8 * kSqrt2 * 0.005);
+				for (int y = 170; y <= 171; ++y)
+					for (int x = 242; x <= 243; ++x)
+						borderCur[static_cast<size_t>(y) * static_cast<size_t>(hw) + static_cast<size_t>(x)] = 0.30f + limbDelta;
+				// Bright spot inside interior block (31, 21) -> working (252, 172) -> stays hard-masked!
+				for (int y = 170; y <= 174; ++y)
+					for (int x = 250; x <= 254; ++x)
+						borderCur[static_cast<size_t>(y) * static_cast<size_t>(hw) + static_cast<size_t>(x)] = 0.90f;
+				// High-SNR compact 4x4 jersey/shoulder patch on outer border block (31, 23) directly abutting
+				// hard-masked interior block (31, 22) at y=183 -> MUST be rejected as interior-truncated player body!
+				for (int y = 184; y <= 187; ++y)
+					for (int x = 250; x <= 253; ++x)
+						borderCur[static_cast<size_t>(y) * static_cast<size_t>(hw) + static_cast<size_t>(x)] = 0.85f;
+
+				ResidualInput borderIn = rin;
+				borderIn.lumaCur = borderCur.data();
+				borderIn.blockLabels = playerOnlyLabels.data();
+				borderIn.p7BlockResX = nullptr;
+				borderIn.p7BlockResY = nullptr;
+				borderIn.p7BlockLabels = nullptr;
+				borderIn.p7GridW = 0;
+				borderIn.p7GridH = 0;
+				ResidualOutput borderNegOut, borderM9Out;
+				Assert::IsTrue(DetectFastObjectBlobs(negCfg, borderIn, ws, borderNegOut));
+				Assert::AreEqual(0u, borderNegOut.blobCount,
+					L"Negative control: without border recovery, high-SNR ball on player outer block is swallowed");
+				Assert::IsTrue(DetectFastObjectBlobs(m9Cfg, borderIn, ws, borderM9Out));
+				Assert::AreEqual(1u, borderM9Out.blobCount,
+					L"M9 1-block border recovery must recover ONLY the >= 6-sigma outer-border ball (suppressing 4.8-sigma limb & interior)");
+				Assert::IsTrue(borderM9Out.blobs[0].recoveredFromP8Split && borderM9Out.p8SplitRecoveries >= 1u);
+				Assert::IsTrue(std::hypot(borderM9Out.blobs[0].cx - 537.0, borderM9Out.blobs[0].cy - 345.0) < 2.0);
+			}
+
+			// -----------------------------------------------------------------
+			// B. Spinning Patterned Ball Polarity Flips (Confirmed Survives;
+			//    Unconfirmed Still Vetoed; Hard-Veto Negative Control Drops Lock)
+			// -----------------------------------------------------------------
+			{
+				const int hw = 480;
+				const int hh = 270;
+				const size_t n = static_cast<size_t>(hw) * static_cast<size_t>(hh);
+				const std::vector<float> bg(n, 0.50f);
+				// Polarity pattern across frames 0..10: + + + + + - + - + + +
+				const float signs[11] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, 1.0f };
+				std::vector<std::vector<float>> frames(11, bg);
+				for (int f = 0; f < 11; ++f)
+				{
+					const float cxH = 80.0f + 10.0f * static_cast<float>(f); // 20 src px/step
+					const float cyH = 135.0f;
+					for (int y = 131; y <= 139; ++y)
+					{
+						for (int x = static_cast<int>(cxH) - 4; x <= static_cast<int>(cxH) + 4; ++x)
+						{
+							const float dx = static_cast<float>(x) - cxH;
+							const float dy = static_cast<float>(y) - cyH;
+							if (dx * dx + dy * dy <= 9.0f)
+								frames[static_cast<size_t>(f)][static_cast<size_t>(y) * static_cast<size_t>(hw) + static_cast<size_t>(x)] =
+									0.50f + 0.35f * signs[f];
+						}
+					}
+				}
+
+				auto runSpinning = [&](bool allowRelax, uint32_t& outValidAcrossFlips, bool& outSameId, bool& outSawFlipFlag)
+				{
+					Config cfg;
+					cfg.enabled = true;
+					cfg.enableMaskedRefine = false;
+					cfg.enableChromaResidual = false;
+					cfg.enableDormantScheduler = false;
+					cfg.enableConfirmedPolarityRelax = allowRelax;
+
+					auto trkPtr = std::make_unique<FastObjectTracker>();
+					FastObjectTracker& trk = *trkPtr;
+					uint32_t lockedId = 0u;
+					outValidAcrossFlips = 0u;
+					outSameId = true;
+					outSawFlipFlag = false;
+					for (int f = 1; f + 1 < 11; ++f)
+					{
+						TrackerFrameInput tfi;
+						tfi.frameIndex = static_cast<uint64_t>(f);
+						tfi.timestampSec = static_cast<double>(f) * kStepDt;
+						tfi.dtFromPrevSec = kStepDt;
+						tfi.residual.lumaPrev = frames[static_cast<size_t>(f - 1)].data();
+						tfi.residual.lumaCur = frames[static_cast<size_t>(f)].data();
+						tfi.residual.lumaNext = frames[static_cast<size_t>(f + 1)].data();
+						tfi.residual.width = hw;
+						tfi.residual.height = hh;
+						tfi.residual.sourceScale = 2.0f;
+						tfi.residual.camPrevToCur = IdentityHomography();
+						tfi.residual.camCurToNext = IdentityHomography();
+						tfi.residual.camPrevUsable = true;
+						tfi.residual.camNextUsable = true;
+						tfi.residual.uniformGrainSigma = 0.005;
+						Assert::IsTrue(trk.PushFrame(cfg, tfi, nullptr));
+
+						if (f >= 4)
+						{
+							FastObjectTrackSet ts;
+							if (trk.ResolveAt(cfg, static_cast<uint64_t>(f - 1), nullptr, ts) && ts.diag.validTracks == 1u)
+							{
+								const FastObjectTrack& t = ts.tracks[0];
+								if (lockedId == 0u)
+									lockedId = t.id;
+								else if (t.id != lockedId)
+									outSameId = false;
+								if (f - 1 >= 5 && f - 1 <= 8)
+									++outValidAcrossFlips;
+								if ((t.flags & TrackFlags::kPolarityFlipSurvived) != 0u)
+									outSawFlipFlag = true;
+							}
+						}
+					}
+				};
+
+				uint32_t negValid = 0u, m9Valid = 0u;
+				bool negSameId = false, m9SameId = false;
+				bool negFlipFlag = false, m9FlipFlag = false;
+				runSpinning(false, negValid, negSameId, negFlipFlag);
+				runSpinning(true, m9Valid, m9SameId, m9FlipFlag);
+				Assert::IsTrue(negValid < 4u,
+					L"Negative control: hard same-polarity veto on confirmed tracks breaks lock on spinning polarity flips");
+				Assert::AreEqual(4u, m9Valid,
+					L"M9 relaxed confirmed polarity gate must keep Valid lock across every alternating panel flip");
+				Assert::IsTrue(m9SameId, L"Confirmed spinning ball must keep its exact trackId across polarity flips");
+				Assert::IsTrue(m9FlipFlag, L"Confirmed spinning ball must surface TrackFlags::kPolarityFlipSurvived");
+
+				// H6 explicit guardrail: unconfirmed track flipping polarity every frame MUST remain hard-vetoed!
+				{
+					Config unconfCfg;
+					unconfCfg.enabled = true;
+					unconfCfg.enableMaskedRefine = false;
+					unconfCfg.enableChromaResidual = false;
+					unconfCfg.enableDormantScheduler = false;
+					unconfCfg.enableConfirmedPolarityRelax = true;
+
+					const float altSigns[6] = { 1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f };
+					std::vector<std::vector<float>> altFrames(6, bg);
+					for (int f = 0; f < 6; ++f)
+					{
+						const float cxH = 80.0f + 10.0f * static_cast<float>(f);
+						for (int y = 131; y <= 139; ++y)
+							for (int x = static_cast<int>(cxH) - 4; x <= static_cast<int>(cxH) + 4; ++x)
+								if ((x - static_cast<int>(cxH)) * (x - static_cast<int>(cxH)) + (y - 135) * (y - 135) <= 9)
+									altFrames[static_cast<size_t>(f)][static_cast<size_t>(y) * static_cast<size_t>(hw) + static_cast<size_t>(x)] =
+										0.50f + 0.35f * altSigns[f];
+					}
+					auto unconfTrkPtr = std::make_unique<FastObjectTracker>();
+					FastObjectTracker& unconfTrk = *unconfTrkPtr;
+					uint32_t unconfValid = 0u;
+					for (int f = 1; f + 1 < 6; ++f)
+					{
+						TrackerFrameInput tfi;
+						tfi.frameIndex = static_cast<uint64_t>(f);
+						tfi.timestampSec = static_cast<double>(f) * kStepDt;
+						tfi.dtFromPrevSec = kStepDt;
+						tfi.residual.lumaPrev = altFrames[static_cast<size_t>(f - 1)].data();
+						tfi.residual.lumaCur = altFrames[static_cast<size_t>(f)].data();
+						tfi.residual.lumaNext = altFrames[static_cast<size_t>(f + 1)].data();
+						tfi.residual.width = hw;
+						tfi.residual.height = hh;
+						tfi.residual.sourceScale = 2.0f;
+						tfi.residual.camPrevToCur = IdentityHomography();
+						tfi.residual.camCurToNext = IdentityHomography();
+						tfi.residual.camPrevUsable = true;
+						tfi.residual.camNextUsable = true;
+						tfi.residual.uniformGrainSigma = 0.005;
+						Assert::IsTrue(unconfTrk.PushFrame(unconfCfg, tfi, nullptr));
+						if (f >= 2)
+						{
+							FastObjectTrackSet ts;
+							if (unconfTrk.ResolveAt(unconfCfg, static_cast<uint64_t>(f - 1), nullptr, ts))
+								unconfValid += ts.diag.validTracks;
+						}
+					}
+					Assert::AreEqual(0u, unconfValid,
+						L"Unconfirmed polarity flips must remain strictly vetoed even with enableConfirmedPolarityRelax=true");
+				}
+			}
+
+			// -----------------------------------------------------------------
+			// C. Full Size Domain: 44 px Near Ball with Circularity + P2 NVOF Gate
+			//    + Same-Input Negative Controls (Gate Off, Missing NVOF, Irregular Torso)
+			// -----------------------------------------------------------------
+			{
+				const int hw = 960;
+				const int hh = 540;
+				const size_t n = static_cast<size_t>(hw) * static_cast<size_t>(hh);
+				const int p7W = 120;
+				const int p7H = 68;
+				const size_t p7N = static_cast<size_t>(p7W) * static_cast<size_t>(p7H);
+				const std::vector<float> bg(n, 0.25f);
+
+				auto renderNearBall = [&](float cxH, float cyH, float rxH, float ryH) -> std::vector<float>
+				{
+					std::vector<float> img = bg;
+					const int x0 = std::max(0, static_cast<int>(std::floor(cxH - rxH - 1.0f)));
+					const int x1 = std::min(hw - 1, static_cast<int>(std::ceil(cxH + rxH + 1.0f)));
+					const int y0 = std::max(0, static_cast<int>(std::floor(cyH - ryH - 1.0f)));
+					const int y1 = std::min(hh - 1, static_cast<int>(std::ceil(cyH + ryH + 1.0f)));
+					for (int y = y0; y <= y1; ++y)
+					{
+						for (int x = x0; x <= x1; ++x)
+						{
+							const float nx = (static_cast<float>(x) - cxH) / rxH;
+							const float ny = (static_cast<float>(y) - cyH) / ryH;
+							if (nx * nx + ny * ny <= 1.0f)
+								img[static_cast<size_t>(y) * static_cast<size_t>(hw) + static_cast<size_t>(x)] = 0.85f;
+						}
+					}
+					return img;
+				};
+
+				// 44 src px diameter circular ball (r = 22 src px -> 11 working samples; exceeds 3% of 1080 = 32.4 px!).
+				std::vector<std::vector<float>> ballFrames(7);
+				for (int f = 0; f < 7; ++f)
+					ballFrames[static_cast<size_t>(f)] = renderNearBall(140.0f + 26.0f * static_cast<float>(f), 270.0f, 11.0f, 11.0f);
+				// Irregular 44x120 px torso shape at frame 2 for shape-gate negative control:
+				const std::vector<float> torsoCur = renderNearBall(192.0f, 270.0f, 11.0f, 30.0f);
+
+				std::vector<float> zeroP7(p7N, 0.0f);
+				auto buildNvofForCenter = [&](float srcCx, float srcCy, float vxSrc) -> std::vector<float>
+				{
+					std::vector<float> rx(p7N, 0.0f);
+					const int bx0 = std::max(0, static_cast<int>(std::floor((srcCx - 28.0f) / 16.0f)));
+					const int bx1 = std::min(p7W - 1, static_cast<int>(std::ceil((srcCx + 28.0f) / 16.0f)));
+					const int by0 = std::max(0, static_cast<int>(std::floor((srcCy - 28.0f) / 16.0f)));
+					const int by1 = std::min(p7H - 1, static_cast<int>(std::ceil((srcCy + 28.0f) / 16.0f)));
+					for (int by = by0; by <= by1; ++by)
+						for (int bx = bx0; bx <= bx1; ++bx)
+							rx[static_cast<size_t>(by) * static_cast<size_t>(p7W) + static_cast<size_t>(bx)] = vxSrc;
+					return rx;
+				};
+
+				const std::vector<float> nvofF2 = buildNvofForCenter(384.0f, 540.0f, 52.0f);
+				ResidualInput nearIn;
+				nearIn.lumaPrev = ballFrames[1].data();
+				nearIn.lumaCur = ballFrames[2].data();
+				nearIn.lumaNext = ballFrames[3].data();
+				nearIn.width = hw;
+				nearIn.height = hh;
+				nearIn.sourceScale = 2.0f;
+				nearIn.camPrevToCur = IdentityHomography();
+				nearIn.camCurToNext = IdentityHomography();
+				nearIn.camPrevUsable = true;
+				nearIn.camNextUsable = true;
+				nearIn.uniformGrainSigma = 0.005;
+				nearIn.p7BlockResX = nvofF2.data();
+				nearIn.p7BlockResY = zeroP7.data();
+				nearIn.p7GridW = p7W;
+				nearIn.p7GridH = p7H;
+				nearIn.p7BlockSrcPx = 16.0;
+				nearIn.p7AbsThresholdPx = 2.0f;
+
+				ResidualWorkspace ws;
+				Config cfgOff;
+				cfgOff.enabled = true;
+				cfgOff.enableChromaResidual = false;
+				cfgOff.enableLargeBallNvofGate = false;
+				ResidualOutput outOff;
+				Assert::IsTrue(DetectFastObjectBlobs(cfgOff, nearIn, ws, outOff));
+				Assert::AreEqual(0u, outOff.blobCount,
+					L"Negative control 1: disabling large-ball NVOF gate hard-drops the 44 px near ball");
+
+				Config cfgOn = cfgOff;
+				cfgOn.enableLargeBallNvofGate = true;
+				cfgOn.enableMaskedRefine = false;
+				cfgOn.enableDormantScheduler = false;
+
+				ResidualInput noNvofIn = nearIn;
+				noNvofIn.p7BlockResX = zeroP7.data();
+				ResidualOutput outNoNvof;
+				Assert::IsTrue(DetectFastObjectBlobs(cfgOn, noNvofIn, ws, outNoNvof));
+				Assert::AreEqual(0u, outNoNvof.blobCount,
+					L"Negative control 2: 44 px blob without P2 NVOF support must be rejected");
+
+				ResidualInput torsoIn = nearIn;
+				torsoIn.lumaCur = torsoCur.data();
+				ResidualOutput outTorso;
+				Assert::IsTrue(DetectFastObjectBlobs(cfgOn, torsoIn, ws, outTorso));
+				Assert::AreEqual(0u, outTorso.blobCount,
+					L"Negative control 3: irregular 44x120 px torso shape must be rejected despite NVOF support");
+
+				// Full end-to-end Stage A + Stage B tracking of the 44 px near ball with NVOF support!
+				auto nearTrackerPtr = std::make_unique<FastObjectTracker>();
+				FastObjectTracker& nearTracker = *nearTrackerPtr;
+				uint32_t validNear = 0u;
+				bool sawLargeFlag = false;
+				for (int f = 1; f + 1 < 7; ++f)
+				{
+					const float srcCx = (140.0f + 26.0f * static_cast<float>(f)) * 2.0f;
+					const std::vector<float> rxF = buildNvofForCenter(srcCx, 540.0f, 52.0f);
+					TrackerFrameInput tfi;
+					tfi.frameIndex = static_cast<uint64_t>(f);
+					tfi.timestampSec = static_cast<double>(f) * kStepDt;
+					tfi.dtFromPrevSec = kStepDt;
+					tfi.residual = nearIn;
+					tfi.residual.lumaPrev = ballFrames[static_cast<size_t>(f - 1)].data();
+					tfi.residual.lumaCur = ballFrames[static_cast<size_t>(f)].data();
+					tfi.residual.lumaNext = ballFrames[static_cast<size_t>(f + 1)].data();
+					tfi.residual.p7BlockResX = rxF.data();
+					ResidualOutput stA;
+					Assert::IsTrue(nearTracker.PushFrame(cfgOn, tfi, &stA));
+					Assert::AreEqual(1u, stA.blobCount, L"M9 circularity+NVOF gate must detect 44 px near ball");
+					Assert::IsTrue(stA.blobs[0].largeNearBallGated && stA.largeBallNvofAccepted == 1u);
+					if (f >= 4)
+					{
+						FastObjectTrackSet ts;
+						if (nearTracker.ResolveAt(cfgOn, static_cast<uint64_t>(f - 1), nullptr, ts) && ts.diag.validTracks == 1u)
+						{
+							++validNear;
+							if ((ts.tracks[0].flags & TrackFlags::kLargeNearBall) != 0u)
+								sawLargeFlag = true;
+						}
+					}
+				}
+				Assert::IsTrue(validNear >= 2u, L"44 px near ball with NVOF support must lock Valid in Stage B");
+				Assert::IsTrue(sawLargeFlag, L"44 px near ball must carry TrackFlags::kLargeNearBall");
+			}
+
+			// -----------------------------------------------------------------
+			// D. Camera-Pan Epipolar Parallax Rejection + Template Continuity Check
+			//    (Both with Same-Input Negative Controls)
+			// -----------------------------------------------------------------
+			{
+				CameraModel::Rect pic;
+				pic.left = 0; pic.top = 0; pic.right = 1920; pic.bottom = 1080;
+				CameraModel::Params panCam = IdentityHomography();
+				panCam.h[2] = -24.0; // Pitch plane moves -24 px/step (camera pans right at +24 px/step)
+
+				auto runParallax = [&](bool enableFilter, uint32_t& outBallValid, uint32_t& outCrowdValid, uint32_t& outRejected)
+				{
+					Config cfg;
+					cfg.enabled = true;
+					cfg.enableEpipolarParallaxFilter = enableFilter;
+					cfg.enableAssociationTemplateCheck = false;
+					auto trajPtr = std::make_unique<TrajectoryTracker>();
+					TrajectoryTracker& traj = *trajPtr;
+					outBallValid = 0u;
+					outCrowdValid = 0u;
+					outRejected = 0u;
+
+					for (int f = 0; f < 7; ++f)
+					{
+						FrameObservation obs;
+						obs.frameIndex = static_cast<uint64_t>(f);
+						obs.timestampSec = static_cast<double>(f) * kStepDt;
+						obs.dtFromPrevSec = kStepDt;
+						obs.camPrevToCur = panCam;
+						obs.camPrevUsable = true;
+						obs.camSigmaPx = 0.5;
+						obs.picture = pic;
+						obs.valid = true;
+						obs.blobCount = 2u;
+
+						// Blob 0: Distant crowd/hoarding behind pitch plane moving only -12 px/step in raw image
+						// -> in stabilized pitch plane, drifts +12 px/step strictly along -v_cam (0.5 * |v_cam|, vPerp = 0)!
+						BlobCandidate& crowd = obs.blobs[0];
+						crowd.cx = static_cast<float>(900.0 - 12.0 * static_cast<double>(f));
+						crowd.cy = 240.0f;
+						crowd.radiusPx = 5.0f;
+						crowd.areaHalfPx = 20.0f;
+						crowd.flux = 6.0f;
+						crowd.lumaIntSnr = 20.0f;
+						crowd.peakSnr = 12.0f;
+						crowd.intSnr = 20.0f;
+						crowd.polarity = 1;
+						crowd.samplePitchPx = 2.0f;
+
+						// Blob 1: Real flying ball with diagonal velocity (+18, -10) stabilized -> (-6, -10) raw image!
+						BlobCandidate& ball = obs.blobs[1];
+						ball.cx = static_cast<float>(500.0 - 6.0 * static_cast<double>(f));
+						ball.cy = static_cast<float>(720.0 - 10.0 * static_cast<double>(f));
+						ball.radiusPx = 5.0f;
+						ball.areaHalfPx = 20.0f;
+						ball.flux = 6.0f;
+						ball.lumaIntSnr = 20.0f;
+						ball.peakSnr = 12.0f;
+						ball.intSnr = 20.0f;
+						ball.polarity = 1;
+						ball.samplePitchPx = 2.0f;
+
+						traj.PushFrame(cfg, obs);
+						if (f >= 4)
+						{
+							FastObjectTrackSet ts;
+							ts.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+							if (traj.ResolveAt(cfg, static_cast<uint64_t>(f - 1), ts))
+							{
+								outRejected += ts.diag.epipolarParallaxRejected;
+								for (uint32_t ti = 0u; ti < ts.count; ++ti)
+								{
+									if (ts.tracks[ti].state != ValidityState::Valid)
+										continue;
+									if (ts.tracks[ti].cy < 400.0f)
+										++outCrowdValid;
+									else
+										++outBallValid;
+								}
+							}
+						}
+					}
+				};
+
+				uint32_t negBall = 0u, negCrowd = 0u, negRej = 0u;
+				uint32_t m9Ball = 0u, m9Crowd = 0u, m9Rej = 0u;
+				runParallax(false, negBall, negCrowd, negRej);
+				runParallax(true, m9Ball, m9Crowd, m9Rej);
+				Assert::IsTrue(negCrowd >= 2u,
+					L"Negative control: disabling epipolar parallax filter locks falsely on slow crowd drift along -v_cam");
+				Assert::AreEqual(0u, m9Crowd,
+					L"M9 epipolar parallax filter must reject slow crowd/hoarding drift along -v_cam");
+				Assert::IsTrue(m9Rej > 0u, L"Epipolar parallax rejection counter must be visibly non-zero");
+				Assert::IsTrue(m9Ball >= 2u, L"Real flying ball must remain Valid under camera pan");
+
+				// Association Template Continuity Check (Same-Polarity Same-Flux Inverted Texture Impostor):
+				const int tw = 960;
+				const int th = 160;
+				const size_t tn = static_cast<size_t>(tw) * static_cast<size_t>(th);
+				auto renderStripedPatch = [&](float cx, float cy, bool topBright) -> std::vector<float>
+				{
+					std::vector<float> img(tn, 0.30f);
+					for (int y = static_cast<int>(cy) - 7; y <= static_cast<int>(cy) + 7; ++y)
+					{
+						for (int x = static_cast<int>(cx) - 7; x <= static_cast<int>(cx) + 7; ++x)
+						{
+							if (x < 0 || x >= tw || y < 0 || y >= th)
+								continue;
+							const float dx = static_cast<float>(x) - cx;
+							const float dy = static_cast<float>(y) - cy;
+							if (dx * dx + dy * dy <= 49.0f)
+							{
+								const bool hi = topBright ? (dy < 0.0f) : (dy >= 0.0f);
+								img[static_cast<size_t>(y) * static_cast<size_t>(tw) + static_cast<size_t>(x)] =
+									hi ? 0.85f : 0.35f; // Mean +0.30 above bg -> identical +1 polarity & flux!
+							}
+						}
+					}
+					return img;
+				};
+
+				const std::vector<float> p0 = renderStripedPatch(60.0f, 60.0f, true);
+				const std::vector<float> p1Mismatch = renderStripedPatch(80.0f, 60.0f, false);
+				const std::vector<float> p2Mismatch = renderStripedPatch(100.0f, 60.0f, true);
+				const std::vector<float> p3Mismatch = renderStripedPatch(120.0f, 60.0f, false);
+				const std::vector<float> p1Match = renderStripedPatch(80.0f, 60.0f, true);
+				const std::vector<float> p2Match = renderStripedPatch(100.0f, 60.0f, true);
+				const std::vector<float> p3Match = renderStripedPatch(120.0f, 60.0f, true);
+				CameraModel::Rect tPic;
+				tPic.left = 0; tPic.top = 0; tPic.right = tw; tPic.bottom = th;
+
+				auto makeTplObs = [&](uint64_t idx, float cx, const std::vector<float>& prevImg, const std::vector<float>& curImg)
+				{
+					FrameObservation o;
+					o.frameIndex = idx;
+					o.timestampSec = static_cast<double>(idx) * kStepDt;
+					o.dtFromPrevSec = kStepDt;
+					o.camPrevToCur = IdentityHomography();
+					o.camPrevUsable = true;
+					o.camSigmaPx = 0.2;
+					o.picture = tPic;
+					o.valid = true;
+					o.blobCount = 1u;
+					BlobCandidate& b = o.blobs[0];
+					b.cx = cx; b.cy = 60.0f; b.radiusPx = 7.0f; b.areaHalfPx = 40.0f;
+					b.flux = 10.0f; b.lumaIntSnr = 25.0f; b.peakSnr = 15.0f; b.intSnr = 25.0f;
+					b.polarity = 1; b.samplePitchPx = 1.0f;
+					o.assocLumaPrev = prevImg.data();
+					o.assocLumaCur = curImg.data();
+					o.assocLumaW = tw; o.assocLumaH = th; o.assocLumaScale = 1.0f;
+					return o;
+				};
+
+				// Mismatched alternating-texture impostor sequence:
+				// Negative control (disabled template check) falsely locks Valid; M9 rejects it cleanly to 0 Valid!
+				Config tplOff;
+				tplOff.enabled = true;
+				tplOff.enableAssociationTemplateCheck = false;
+				auto tOffPtr = std::make_unique<TrajectoryTracker>();
+				TrajectoryTracker& tOff = *tOffPtr;
+				tOff.PushFrame(tplOff, makeTplObs(0u, 60.0f, p0, p0));
+				tOff.PushFrame(tplOff, makeTplObs(1u, 80.0f, p0, p1Mismatch));
+				tOff.PushFrame(tplOff, makeTplObs(2u, 100.0f, p1Mismatch, p2Mismatch));
+				tOff.PushFrame(tplOff, makeTplObs(3u, 120.0f, p2Mismatch, p3Mismatch));
+				FastObjectTrackSet tsOff;
+				tsOff.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+				Assert::IsTrue(tOff.ResolveAt(tplOff, 2u, tsOff));
+				Assert::AreEqual(1u, tsOff.diag.validTracks,
+					L"Negative control: disabled template continuity falsely locks Valid on inverted-texture impostor");
+
+				Config tplOn = tplOff;
+				tplOn.enableAssociationTemplateCheck = true;
+				auto tOnPtr = std::make_unique<TrajectoryTracker>();
+				TrajectoryTracker& tOn = *tOnPtr;
+				tOn.PushFrame(tplOn, makeTplObs(0u, 60.0f, p0, p0));
+				tOn.PushFrame(tplOn, makeTplObs(1u, 80.0f, p0, p1Mismatch));
+				const uint32_t rejOnStep1 = tOn.LastTemplateRejected();
+				tOn.PushFrame(tplOn, makeTplObs(2u, 100.0f, p1Mismatch, p2Mismatch));
+				tOn.PushFrame(tplOn, makeTplObs(3u, 120.0f, p2Mismatch, p3Mismatch));
+				FastObjectTrackSet tsOn;
+				tsOn.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+				tOn.ResolveAt(tplOn, 2u, tsOn);
+				Assert::IsTrue(rejOnStep1 >= 1u,
+					L"M9 template continuity must reject inverted-texture clutter impostor on unconfirmed track");
+				Assert::AreEqual(0u, tsOn.diag.validTracks,
+					L"M9 template continuity must produce 0 Valid locks on alternating inverted-texture impostors");
+
+				// Matching textured ball confirms cleanly with TrackFlags::kTemplateVerified!
+				auto tMatchPtr = std::make_unique<TrajectoryTracker>();
+				TrajectoryTracker& tMatch = *tMatchPtr;
+				tMatch.PushFrame(tplOn, makeTplObs(0u, 60.0f, p0, p0));
+				tMatch.PushFrame(tplOn, makeTplObs(1u, 80.0f, p0, p1Match));
+				tMatch.PushFrame(tplOn, makeTplObs(2u, 100.0f, p1Match, p2Match));
+				tMatch.PushFrame(tplOn, makeTplObs(3u, 120.0f, p2Match, p3Match));
+				FastObjectTrackSet tsMatch;
+				tsMatch.Clear(SchedulerMode::ActiveT1, AbstainReason::None);
+				Assert::IsTrue(tMatch.ResolveAt(tplOn, 2u, tsMatch));
+				Assert::AreEqual(1u, tsMatch.diag.validTracks, L"Matching textured ball must lock Valid");
+				Assert::IsTrue((tsMatch.tracks[0].flags & TrackFlags::kTemplateVerified) != 0u,
+					L"Matching textured ball must set TrackFlags::kTemplateVerified");
+			}
+		}
+
+		// =========================================================================
+		// M9 Deliverable 3: Off-Render-Thread Async Stage B Worker Parity & Clean RAII
+		// =========================================================================
+		TEST_METHOD(M9OffRenderThreadStageBAsyncWorkerParityAndNonBlockingHandoff)
+		{
+			const double kSeqRate = 60.0;
+			const SynthSequence seq = MakeSoccerParabolicLobScene(kSeqRate, 12);
+			Config cfg;
+			cfg.enabled = true;
+			cfg.enableMaskedRefine = false;
+			cfg.enableDormantScheduler = false;
+
+			auto syncTrackerPtr = std::make_unique<FastObjectTracker>();
+			FastObjectTracker& syncTracker = *syncTrackerPtr;
+			auto workerPtr = std::make_unique<FastObjectAsyncWorker>();
+			FastObjectAsyncWorker& worker = *workerPtr;
+			Assert::IsFalse(worker.IsRunning());
+			worker.Start();
+			Assert::IsTrue(worker.IsRunning());
+			Assert::IsTrue(worker.WorkerThreadId() != std::this_thread::get_id(),
+				L"Async Stage B worker must execute on a dedicated background thread");
+
+			ResidualWorkspace ws;
+			std::vector<FastObjectTrackSet> syncResults;
+			uint64_t submitted = 0u;
+			for (int fi = 1; fi + 1 < static_cast<int>(seq.frames.size()); ++fi)
+			{
+				const TrackerFrameInput tfi = BuildTrackerFrameInput(seq, fi, true);
+				ResidualOutput stageA;
+				const bool okA = DetectFastObjectBlobs(cfg, tfi.residual, ws, stageA);
+				Assert::IsTrue(okA);
+
+				// Synchronous baseline via PushPreExtractedBlobs (zero pixel pointers in Stage B!):
+				TrackerFrameInput metaOnly = tfi;
+				metaOnly.residual.lumaPrev = nullptr;
+				metaOnly.residual.lumaCur = nullptr;
+				metaOnly.residual.lumaNext = nullptr;
+				metaOnly.residual.cbPrev = metaOnly.residual.cbCur = metaOnly.residual.cbNext = nullptr;
+				metaOnly.residual.crPrev = metaOnly.residual.crCur = metaOnly.residual.crNext = nullptr;
+				metaOnly.residual.grainVarMap = nullptr;
+				metaOnly.residual.uniformGrainSigma = 0.0;
+				Assert::IsTrue(syncTracker.PushPreExtractedBlobs(cfg, metaOnly, stageA, okA, 0u, nullptr));
+
+				FastObjectTrackSet syncTs;
+				if (fi >= 2)
+				{
+					syncTracker.ResolveAt(cfg, tfi.frameIndex - 1u, nullptr, syncTs);
+					syncResults.push_back(syncTs);
+				}
+
+				AsyncStageBJob job;
+				job.cfg = cfg;
+				job.frameIndex = tfi.frameIndex;
+				job.timestampSec = tfi.timestampSec;
+				job.dtFromPrevSec = tfi.dtFromPrevSec;
+				job.resyncGeneration = tfi.resyncGeneration;
+				job.pairVectorsValid = tfi.pairVectorsValid;
+				job.repeatOfPrevious = tfi.repeatOfPrevious;
+				job.camPrevToCur = tfi.residual.camPrevToCur;
+				job.camCurToNext = tfi.residual.camCurToNext;
+				job.camPrevUsable = tfi.residual.camPrevUsable;
+				job.camNextUsable = tfi.residual.camNextUsable;
+				job.camSigmaPx = tfi.residual.camSigmaPx;
+				job.picture = tfi.residual.picture;
+				job.sceneDiscontinuity = tfi.residual.sceneDiscontinuity;
+				job.causalTwoBack = tfi.residual.causalTwoBack;
+				job.hasSharedNoise = true;
+				job.stageA = stageA;
+				job.stageAOk = okA;
+				job.doResolve = (fi >= 2);
+				job.resolveTargetFrameIndex = (fi >= 2) ? (tfi.frameIndex - 1u) : tfi.frameIndex;
+
+				Assert::IsTrue(worker.SubmitStageBJob(job), L"Non-blocking submit must succeed under queue capacity");
+				++submitted;
+				// Drain periodically so queue capacity (8) is never saturated in normal streaming.
+				if ((submitted % 4u) == 0u)
+					worker.Flush();
+			}
+
+			worker.Flush();
+			Assert::AreEqual(submitted, worker.CompletedJobs(), L"Worker must complete every submitted Stage B job");
+			Assert::AreEqual(0u, worker.QueueDrops(), L"Zero queue drops under normal streaming cadence");
+
+			uint32_t validMatches = 0u;
+			for (const FastObjectTrackSet& syncTs : syncResults)
+			{
+				FastObjectTrackSet asyncTs;
+				Assert::IsTrue(worker.TryGetResolvedTrackSet(syncTs.frameIndex, asyncTs),
+					L"Resolved track set must be retrievable non-blockingly by frameIndex");
+				Assert::AreEqual(syncTs.count, asyncTs.count);
+				Assert::AreEqual(syncTs.diag.validTracks, asyncTs.diag.validTracks);
+				if (syncTs.diag.validTracks == 1u)
+				{
+					Assert::AreEqual(syncTs.tracks[0].id, asyncTs.tracks[0].id);
+					Assert::AreEqual(syncTs.tracks[0].cx, asyncTs.tracks[0].cx, 0.0f);
+					Assert::AreEqual(syncTs.tracks[0].cy, asyncTs.tracks[0].cy, 0.0f);
+					Assert::AreEqual(syncTs.tracks[0].vx, asyncTs.tracks[0].vx, 0.0f);
+					Assert::AreEqual(syncTs.tracks[0].vy, asyncTs.tracks[0].vy, 0.0f);
+					++validMatches;
+				}
+			}
+			Assert::IsTrue(validMatches >= 4u, L"Async Stage B worker must match synchronous Stage B tracks bit-for-bit");
+
+			FastObjectTrackSet latestTs;
+			Assert::IsTrue(worker.TryGetLatestTrackSet(latestTs));
+			Assert::AreEqual(0u, latestTs.diag.asyncQueueDrops);
+
+			// H3 Negative Control: missing shared noise (hasSharedNoise = false) must abstain with NoSharedNoise!
+			{
+				worker.ResetScene();
+				worker.Flush();
+				AsyncStageBJob noNoiseJob;
+				noNoiseJob.cfg = cfg;
+				noNoiseJob.cfg.evaluationNoiseStandIn = false;
+				noNoiseJob.frameIndex = 100u;
+				noNoiseJob.timestampSec = 100.0 / kSeqRate;
+				noNoiseJob.dtFromPrevSec = 1.0 / kSeqRate;
+				noNoiseJob.camPrevToCur = IdentityHomography();
+				noNoiseJob.camCurToNext = IdentityHomography();
+				noNoiseJob.camPrevUsable = true;
+				noNoiseJob.camNextUsable = true;
+				noNoiseJob.picture.right = 1920;
+				noNoiseJob.picture.bottom = 1080;
+				noNoiseJob.hasSharedNoise = false;
+				noNoiseJob.stageA.blobCount = 1u;
+				noNoiseJob.stageA.blobs[0].cx = 400.0f;
+				noNoiseJob.stageA.blobs[0].cy = 300.0f;
+				noNoiseJob.stageA.blobs[0].radiusPx = 6.0f;
+				noNoiseJob.stageA.blobs[0].peakSnr = 12.0f;
+				noNoiseJob.stageA.blobs[0].polarity = 1;
+				noNoiseJob.stageAOk = true;
+				noNoiseJob.doResolve = true;
+				noNoiseJob.resolveTargetFrameIndex = 100u;
+				Assert::IsTrue(worker.SubmitStageBJob(noNoiseJob));
+				worker.Flush();
+				FastObjectTrackSet abstainTs;
+				Assert::IsTrue(worker.TryGetResolvedTrackSet(100u, abstainTs));
+				Assert::IsTrue((abstainTs.abstainReason & AbstainReason::NoSharedNoise) != 0u,
+					L"H3: async Stage B worker must enforce U1 AbstainReason::NoSharedNoise when hasSharedNoise=false");
+				Assert::AreEqual(0u, abstainTs.count);
+			}
+
+			// H6 + Rule 4 Negative Control: bounded queue saturation (kQueueCapacity = 8) visibly drops & counts
+			// asyncQueueDrops without blocking, AND Stop() -> Start() discards abandoned queued jobs cleanly (M4)!
+			{
+				worker.ResetSession();
+				worker.Flush();
+				AsyncStageBJob heavyJob;
+				heavyJob.cfg = cfg;
+				heavyJob.dtFromPrevSec = 1.0 / kSeqRate;
+				heavyJob.camPrevToCur = IdentityHomography();
+				heavyJob.camCurToNext = IdentityHomography();
+				heavyJob.camPrevUsable = true;
+				heavyJob.camNextUsable = true;
+				heavyJob.picture.right = 1920;
+				heavyJob.picture.bottom = 1080;
+				heavyJob.hasSharedNoise = true;
+				heavyJob.stageAOk = true;
+				heavyJob.doResolve = true;
+				heavyJob.stageA.blobCount = kMaxBlobs;
+				for (uint32_t bi = 0u; bi < kMaxBlobs; ++bi)
+				{
+					BlobCandidate& b = heavyJob.stageA.blobs[bi];
+					b.cx = 80.0f + static_cast<float>(bi % 8u) * 200.0f;
+					b.cy = 100.0f + static_cast<float>(bi / 8u) * 220.0f;
+					b.radiusPx = 5.0f;
+					b.areaHalfPx = 20.0f;
+					b.flux = 6.0f;
+					b.lumaIntSnr = 18.0f;
+					b.peakSnr = 10.0f;
+					b.intSnr = 18.0f;
+					b.polarity = 1;
+					b.samplePitchPx = 2.0f;
+				}
+
+				// Publish 1 initial job so TryGetLatestTrackSet is unconditionally populated before saturation burst.
+				heavyJob.frameIndex = 199u;
+				heavyJob.timestampSec = 199.0 / kSeqRate;
+				heavyJob.resolveTargetFrameIndex = 199u;
+				Assert::IsTrue(worker.SubmitStageBJob(heavyJob));
+				worker.Flush();
+				const uint64_t baselineCompleted = worker.CompletedJobs();
+
+				bool sawQueueFullReject = false;
+				for (uint64_t j = 0u; j < 256u; ++j)
+				{
+					heavyJob.frameIndex = 200u + j;
+					heavyJob.timestampSec = static_cast<double>(200u + j) / kSeqRate;
+					heavyJob.resolveTargetFrameIndex = 200u + j;
+					for (uint32_t bi = 0u; bi < kMaxBlobs; ++bi)
+						heavyJob.stageA.blobs[bi].cx += 3.0f;
+					if (!worker.SubmitStageBJob(heavyJob))
+						sawQueueFullReject = true;
+				}
+				// Wait for at least 1 saturated job to finish, then Stop() directly under saturation load!
+				while (worker.CompletedJobs() <= baselineCompleted)
+					std::this_thread::yield();
+				worker.Stop();
+				Assert::IsFalse(worker.IsRunning());
+				Assert::IsTrue(sawQueueFullReject && worker.QueueDrops() > 0u,
+					L"H6/Rule 4: saturating bounded 8-slot async queue must return false and visibly increment QueueDrops()");
+				const uint64_t completedAtStop = worker.CompletedJobs();
+				FastObjectTrackSet satTs;
+				Assert::IsTrue(worker.TryGetLatestTrackSet(satTs),
+					L"M-Test: published TrackSet must unconditionally expose diag.asyncQueueDrops after saturation");
+				Assert::IsTrue(satTs.diag.asyncQueueDrops > 0u);
+				Assert::AreEqual(worker.QueueDrops(), satTs.diag.asyncQueueDrops);
+
+				// M4: restarting after Stop() must NOT execute abandoned pre-Stop queued jobs!
+				worker.Start();
+				worker.Flush();
+				Assert::AreEqual(completedAtStop, worker.CompletedJobs(),
+					L"M4: Stop() must clear abandoned queued jobs so Start() begins with an empty queue");
+				worker.Stop();
+				Assert::IsFalse(worker.IsRunning());
+			}
+
+			AsyncStageBJob afterStop;
+			Assert::IsFalse(worker.SubmitStageBJob(afterStop), L"Stopped worker must refuse submissions cleanly");
 		}
 	};
 }

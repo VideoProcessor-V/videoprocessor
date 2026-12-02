@@ -22,6 +22,7 @@
 //      - Speedup #3/#4: 8-DOF perspective broadcast homography exercising widened fitsSharedTile + 2.39:1 bar early-outs.
 //  5. Non-flaky Hardware GPU (RTX 3050 Ti) D3D11 timestamp diagnostic benchmark (4K60 Active/Dormant, 1080p60 Active/Dormant,
 //     4K60 2-Ball Active, and exact allocated VRAM bytes).
+#include <VP-V/modules/motion/estimation/fast_objects/FastObjectFallbacks.h>
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectGpu.h>
 #include <VP-V/modules/motion/estimation/fast_objects/tests/FastObjectSynthScenes.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
@@ -4971,6 +4972,535 @@ namespace VideoProcessorTest
 				const double errNext = std::hypot(fb.camCurToNext.h[2] - (panWx * 2.0), fb.camCurToNext.h[5] - (panWy * 2.0));
 				Assert::IsTrue(errPrev < 0.25 && errNext < 0.25,
 					L"M7-AUD-M4: fine-texture (-64,-48 src px) pan recovery error must be < 0.25 px");
+			}
+		}
+
+		// =========================================================================
+		// M9 Deliverable 1 + 4(a): Per-Pass GPU Timestamps, 64x64 Tile-Only ACTIVE
+		// Dispatch Parity (Luma + Active-Tile 4:2:0 Chroma vs Luma-Only Dormant),
+		// and Priority-Sorted tileCap Saturation with Naive FIFO Negative Control.
+		// =========================================================================
+		BEGIN_TEST_METHOD_ATTRIBUTE(M9PerPassGpuTimestampsTileOnlyActiveParityAndPriorityCap)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M9PerPassGpuTimestampsTileOnlyActiveParityAndPriorityCap)
+		{
+			using namespace FastObjects;
+			using namespace FastObjectSynth;
+
+			Microsoft::WRL::ComPtr<ID3D11Device> device;
+			Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+			const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(
+				nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &level, 1, D3D11_SDK_VERSION,
+				&device, nullptr, &context)), L"WARP device creation");
+
+			FastObjectGpu gpu;
+			FastObjectGpuUploader uploader;
+			std::string why;
+			Assert::IsTrue(gpu.Init(device.Get(), &why), L"FastObjectGpu Init on WARP");
+			Assert::IsTrue(uploader.Init(device.Get(), &why), L"FastObjectGpuUploader Init on WARP");
+			gpu.EnableTiming(true);
+
+			Config cfg;
+			cfg.enabled = true;
+			cfg.enableMaskedRefine = false;
+			cfg.enableChromaResidual = true;
+			cfg.enableTileOnlyActiveGpu = true;
+
+			// -----------------------------------------------------------------
+			// Part A: Per-Pass GPU Timestamps + Active Tile-Only Parity vs Full-Frame
+			// -----------------------------------------------------------------
+			const double kSeqRate = 60.0;
+			const SynthSequence soccerSeq = MakeSoccerParabolicLobScene(kSeqRate, 9);
+			auto trackerPtr = std::make_unique<FastObjectTracker>();
+			FastObjectTracker& tracker = *trackerPtr;
+			for (int fi = 1; fi <= 3; ++fi)
+			{
+				const TrackerFrameInput tfi = BuildTrackerFrameInput(soccerSeq, fi, true);
+				Assert::IsTrue(tracker.PushFrame(cfg, tfi, nullptr));
+			}
+
+			const TrackerFrameInput in4 = BuildTrackerFrameInput(soccerSeq, 4, true);
+			GpuResidualInput ginFull;
+			Assert::IsTrue(uploader.Upload(context.Get(), cfg, in4.residual, ginFull, &why));
+			ginFull.dtFromPrevSec = in4.dtFromPrevSec;
+
+			std::unique_ptr<GpuReadbackResult> rbFull(new GpuReadbackResult());
+			Assert::IsTrue(gpu.RunSync(context.Get(), cfg, ginFull, *rbFull, in4.frameIndex));
+			Assert::IsFalse(rbFull->tileOnlyActive, L"Full-frame dispatch must not flag tileOnlyActive");
+			Assert::IsTrue(rbFull->timing.valid, L"Per-pass GPU timing must be valid when EnableTiming(true)");
+			Assert::IsTrue(rbFull->timing.gpuMs >= 0.0 && rbFull->timing.clearMadMs >= 0.0 &&
+				rbFull->timing.warpResidualMs >= 0.0 && rbFull->timing.blobSeedMs >= 0.0 &&
+				rbFull->timing.readbackMs >= 0.0, L"All per-pass GPU durations must be non-negative");
+			Assert::IsTrue(rbFull->timing.blobSeedFusedInPass1 && rbFull->timing.blobSeedMs == 0.0,
+				L"Fused Pass-1 blob/seed compaction must be flagged transparently");
+			const double sumPassesMs = rbFull->timing.clearMadMs + rbFull->timing.warpResidualMs +
+				rbFull->timing.blobSeedMs + rbFull->timing.readbackMs;
+			Assert::IsTrue(std::fabs(sumPassesMs - rbFull->timing.gpuMs) <= 0.05,
+				L"Per-pass GPU timestamp sum must match total gpuMs");
+
+			const size_t vramFullOnly = gpu.AllocatedVramBytes();
+			Assert::AreEqual(FastObjectGpu::EstimatedVramBytes(in4.residual.width, in4.residual.height, false, true, false),
+				vramFullOnly, L"Full-frame default VRAM must remain unchanged before tile-only use");
+
+			ResidualWorkspace ws;
+			ResidualOutput fullBlobs;
+			Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, in4.residual, *rbFull, ws, fullBlobs));
+			Assert::AreEqual(1u, fullBlobs.blobCount, L"Full-frame GPU must detect the soccer ball");
+
+			// Plan compact 64x64 Active tiles from tracker state (confirmed track -> Priority 0).
+			GpuResidualInput ginTile = ginFull;
+			GpuDispatchPlan plan;
+			const GpuDispatchAction act = tracker.ConfigureGpuInput(cfg, in4, ginTile, plan);
+			Assert::AreEqual(static_cast<int>(GpuDispatchAction::ActiveTileOnly), static_cast<int>(act),
+				L"Locked tracker in Active mode must plan ActiveTileOnly dispatch");
+			Assert::IsTrue(plan.tileCount >= 1u && plan.tileCount <= 6u, L"Compact 64x64 tiles around single ball");
+			Assert::AreEqual(0u, plan.tiles[0].priority, L"Confirmed track tile must carry highest priority (0)");
+			Assert::IsFalse(ginTile.dormantCoarseMode);
+			Assert::IsFalse(ginTile.forceLumaOnly);
+
+			std::unique_ptr<GpuReadbackResult> rbTile(new GpuReadbackResult());
+			Assert::IsTrue(gpu.RunSync(context.Get(), cfg, ginTile, *rbTile, in4.frameIndex));
+			Assert::IsTrue(rbTile->tileOnlyActive, L"Tile-only ACTIVE dispatch must set tileOnlyActive");
+			Assert::AreEqual(plan.tileCount, rbTile->dispatchedTileCount);
+			Assert::IsFalse(rbTile->activeTilesCapped);
+			Assert::IsTrue(rbTile->timing.valid);
+			Assert::AreEqual(
+				FastObjectGpu::EstimatedVramBytes(in4.residual.width, in4.residual.height, false, true, false, kMaxActiveCells, kMaxActiveTilesHardCap),
+				gpu.AllocatedVramBytes(), L"Lazy activeTileBuf allocation must match EstimatedVramBytes exactly");
+
+			ResidualOutput tileBlobs;
+			Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, in4.residual, *rbTile, ws, tileBlobs));
+			Assert::AreEqual(1u, tileBlobs.blobCount, L"Tile-only ACTIVE dispatch must detect the locked ball");
+			const double tileVsFullErr = std::hypot(tileBlobs.blobs[0].cx - fullBlobs.blobs[0].cx,
+				tileBlobs.blobs[0].cy - fullBlobs.blobs[0].cy);
+			Assert::IsTrue(tileVsFullErr < 0.05,
+				L"Tile-only ACTIVE centroid must match full-frame GPU within 0.05 px");
+
+			// H6: Also exercise non-Tile16 general ActiveTiles shader (csResidualChromaActiveTiles, dispatch 4x8xN) via writeZMap=true!
+			{
+				GpuResidualInput ginTileGen = ginTile;
+				ginTileGen.writeZMap = true;
+				std::unique_ptr<GpuReadbackResult> rbTileGen(new GpuReadbackResult());
+				Assert::IsTrue(gpu.RunSync(context.Get(), cfg, ginTileGen, *rbTileGen, 5u));
+				Assert::IsTrue(rbTileGen->tileOnlyActive);
+				ResidualOutput genBlobs;
+				Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, in4.residual, *rbTileGen, ws, genBlobs));
+				Assert::AreEqual(1u, genBlobs.blobCount, L"General non-Tile16 ActiveTiles shader must detect locked ball");
+				Assert::IsTrue(std::hypot(genBlobs.blobs[0].cx - fullBlobs.blobs[0].cx,
+					genBlobs.blobs[0].cy - fullBlobs.blobs[0].cy) < 0.05,
+					L"Non-Tile16 ActiveTiles centroid must match full-frame GPU within 0.05 px");
+			}
+
+			// -----------------------------------------------------------------
+			// Part B: Active-Tile 1:1 & Native 4:2:0 Chroma vs Luma-Only Dormant
+			// -----------------------------------------------------------------
+			const SynthSequence isoSeq = MakeChromaOnlyIsoLumaBallScene(6, 0.005);
+			const TrackerFrameInput isoIn = BuildTrackerFrameInput(isoSeq, 2, true);
+			const GroundTruthBall& isoGt = isoSeq.frames[2].gtBalls[0];
+			GpuResidualInput ginIso;
+			Assert::IsTrue(uploader.Upload(context.Get(), cfg, isoIn.residual, ginIso, &why));
+			ginIso.dtFromPrevSec = isoIn.dtFromPrevSec;
+
+			// Negative Control: Dormant forces luma-only (forceLumaOnly = true) -> isoluminant ball is invisible in Dormant!
+			GpuResidualInput ginIsoDormant = ginIso;
+			ginIsoDormant.dormantCoarseMode = true;
+			ginIsoDormant.forceLumaOnly = true;
+			std::unique_ptr<GpuReadbackResult> rbIsoDormant(new GpuReadbackResult());
+			Assert::IsTrue(gpu.RunSync(context.Get(), cfg, ginIsoDormant, *rbIsoDormant, 20u));
+			Assert::IsFalse(rbIsoDormant->chromaUsed, L"Dormant forceLumaOnly must keep Dormant strictly luma-only");
+			Assert::AreEqual(0u, rbIsoDormant->totalActiveCells, L"Luma-only Dormant sees 0 cells on iso-luma ball");
+
+			// Active 64x64 tile with chroma enabled (tile.flags = 1u) detects the isoluminant yellow ball!
+			const float isoWx = static_cast<float>(isoGt.cx / static_cast<double>(isoIn.residual.sourceScale));
+			const float isoWy = static_cast<float>(isoGt.cy / static_cast<double>(isoIn.residual.sourceScale));
+			GpuActiveTile isoTile;
+			isoTile.originX = static_cast<uint32_t>(std::max(0, (static_cast<int>(std::floor(isoWx)) / kActiveTileSamples) * kActiveTileSamples));
+			isoTile.originY = static_cast<uint32_t>(std::max(0, (static_cast<int>(std::floor(isoWy)) / kActiveTileSamples) * kActiveTileSamples));
+			isoTile.flags = 1u;
+			isoTile.priority = 0u;
+			GpuResidualInput ginIsoActiveTile = ginIso;
+			ginIsoActiveTile.dormantCoarseMode = false;
+			ginIsoActiveTile.forceLumaOnly = false;
+			ginIsoActiveTile.activeTiles = &isoTile;
+			ginIsoActiveTile.activeTileCount = 1u;
+			ginIsoActiveTile.activeTileCap = 4u;
+			ginIsoActiveTile.totalRequestedTiles = 1u;
+			std::unique_ptr<GpuReadbackResult> rbIsoTile(new GpuReadbackResult());
+			Assert::IsTrue(gpu.RunSync(context.Get(), cfg, ginIsoActiveTile, *rbIsoTile, 21u));
+			Assert::IsTrue(rbIsoTile->tileOnlyActive && rbIsoTile->chromaUsed,
+				L"Active 64x64 tile must run chroma on compact active tile");
+			ResidualOutput isoBlobs;
+			Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, isoIn.residual, *rbIsoTile, ws, isoBlobs));
+			Assert::AreEqual(1u, isoBlobs.blobCount, L"Active-tile chroma must detect the isoluminant ball");
+			Assert::IsTrue(std::hypot(isoBlobs.blobs[0].cx - isoGt.cx, isoBlobs.blobs[0].cy - isoGt.cy) < 1.5);
+
+			// H6: Native 4:2:0 Active-Tile Chroma (chroma = W/2 x H/2 -> exercises csResidualChroma420Tile16ActiveTiles)!
+			{
+				const int yw = 960;
+				const int yh = 540;
+				const int cw = yw / 2;
+				const int ch = yh / 2;
+				const std::vector<float> flatY(static_cast<size_t>(yw) * static_cast<size_t>(yh), 0.50f);
+				const std::vector<float> zeroC(static_cast<size_t>(cw) * static_cast<size_t>(ch), 0.0f);
+				std::vector<float> cbCur = zeroC;
+				std::vector<float> crCur = zeroC;
+				// Place iso-luma optic-yellow ball at chroma (110, 110) -> luma working (220, 220) -> inside tile (192, 192).
+				for (int y = 107; y <= 113; ++y)
+				{
+					for (int x = 107; x <= 113; ++x)
+					{
+						if ((x - 110) * (x - 110) + (y - 110) * (y - 110) <= 9)
+						{
+							const size_t ci = static_cast<size_t>(y) * static_cast<size_t>(cw) + static_cast<size_t>(x);
+							cbCur[ci] = -0.25f;
+							crCur[ci] = 0.20f;
+						}
+					}
+				}
+				ResidualInput r420;
+				r420.lumaPrev = flatY.data();
+				r420.lumaCur = flatY.data();
+				r420.lumaNext = flatY.data();
+				r420.cbPrev = zeroC.data();
+				r420.cbCur = cbCur.data();
+				r420.cbNext = zeroC.data();
+				r420.crPrev = zeroC.data();
+				r420.crCur = crCur.data();
+				r420.crNext = zeroC.data();
+				r420.width = yw;
+				r420.height = yh;
+				r420.chromaWidth = cw;
+				r420.chromaHeight = ch;
+				r420.sourceScale = 2.0f;
+				r420.camPrevToCur = IdentityHomography();
+				r420.camCurToNext = IdentityHomography();
+				r420.camPrevUsable = true;
+				r420.camNextUsable = true;
+				r420.uniformGrainSigma = 0.005;
+				r420.uniformChromaGrainSigma = 0.005;
+
+				ResidualOutput cpu420;
+				Assert::IsTrue(DetectFastObjectBlobs(cfg, r420, ws, cpu420));
+				Assert::AreEqual(1u, cpu420.blobCount);
+
+				GpuResidualInput gin420;
+				Assert::IsTrue(uploader.Upload(context.Get(), cfg, r420, gin420, &why));
+				gin420.dtFromPrevSec = 1.0 / kSeqRate;
+
+				// Dormant luma-only negative control on 4:2:0 plane:
+				GpuResidualInput gin420Dormant = gin420;
+				gin420Dormant.dormantCoarseMode = true;
+				gin420Dormant.forceLumaOnly = true;
+				std::unique_ptr<GpuReadbackResult> rb420Dormant(new GpuReadbackResult());
+				Assert::IsTrue(gpu.RunSync(context.Get(), cfg, gin420Dormant, *rb420Dormant, 22u));
+				Assert::IsFalse(rb420Dormant->chromaUsed);
+				Assert::AreEqual(0u, rb420Dormant->totalActiveCells);
+
+				// Compact 64x64 Active tile running native 4:2:0 csResidualChroma420Tile16ActiveTiles:
+				GpuActiveTile tile420{ 192u, 192u, 1u, 0u };
+				GpuResidualInput gin420Tile = gin420;
+				gin420Tile.activeTiles = &tile420;
+				gin420Tile.activeTileCount = 1u;
+				gin420Tile.activeTileCap = 4u;
+				gin420Tile.totalRequestedTiles = 1u;
+				std::unique_ptr<GpuReadbackResult> rb420Tile(new GpuReadbackResult());
+				Assert::IsTrue(gpu.RunSync(context.Get(), cfg, gin420Tile, *rb420Tile, 23u));
+				Assert::IsTrue(rb420Tile->tileOnlyActive && rb420Tile->chromaUsed);
+				ResidualOutput gpu420;
+				Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, r420, *rb420Tile, ws, gpu420));
+				Assert::AreEqual(1u, gpu420.blobCount, L"Native 4:2:0 ActiveTiles shader must detect iso-luma ball");
+				Assert::IsTrue(std::hypot(gpu420.blobs[0].cx - cpu420.blobs[0].cx,
+					gpu420.blobs[0].cy - cpu420.blobs[0].cy) < 0.5,
+					L"Native 4:2:0 ActiveTiles centroid must match CPU reference within 0.5 px");
+			}
+
+			// -----------------------------------------------------------------
+			// Part C: tileCap Saturation Priority (Locked Balls Survive Clutter)
+			//         + Mandatory Naive Unprioritized FIFO Negative Control
+			// -----------------------------------------------------------------
+			const int wHalf = 960;
+			const int hHalf = 540;
+			const size_t nHalf = static_cast<size_t>(wHalf) * static_cast<size_t>(hHalf);
+			std::vector<float> bgPlane(nHalf, 0.25f);
+			std::vector<float> dualBallCur = bgPlane;
+			auto stampDisc = [&](std::vector<float>& img, float cxH, float cyH, float radH, float val)
+			{
+				const int x0 = std::max(0, static_cast<int>(std::floor(cxH - radH - 1.0f)));
+				const int x1 = std::min(wHalf - 1, static_cast<int>(std::ceil(cxH + radH + 1.0f)));
+				const int y0 = std::max(0, static_cast<int>(std::floor(cyH - radH - 1.0f)));
+				const int y1 = std::min(hHalf - 1, static_cast<int>(std::ceil(cyH + radH + 1.0f)));
+				for (int y = y0; y <= y1; ++y)
+				{
+					for (int x = x0; x <= x1; ++x)
+					{
+						const float dx = (static_cast<float>(x) + 0.5f) - cxH;
+						const float dy = (static_cast<float>(y) + 0.5f) - cyH;
+						if (dx * dx + dy * dy <= radH * radH)
+							img[static_cast<size_t>(y) * static_cast<size_t>(wHalf) + static_cast<size_t>(x)] = val;
+					}
+				}
+			};
+			// Ball A inside tile (1, 1) -> working (96, 96); Ball B inside tile (11, 6) -> working (736, 416).
+			stampDisc(dualBallCur, 96.0f, 96.0f, 4.0f, 0.85f);
+			stampDisc(dualBallCur, 736.0f, 416.0f, 4.0f, 0.85f);
+
+			TrackerFrameInput capTfi;
+			capTfi.frameIndex = 40u;
+			capTfi.timestampSec = 40.0 / kSeqRate;
+			capTfi.dtFromPrevSec = 1.0 / kSeqRate;
+			capTfi.residual.lumaPrev = bgPlane.data();
+			capTfi.residual.lumaCur = dualBallCur.data();
+			capTfi.residual.lumaNext = bgPlane.data();
+			capTfi.residual.width = wHalf;
+			capTfi.residual.height = hHalf;
+			capTfi.residual.sourceScale = 2.0f;
+			capTfi.residual.camPrevToCur = IdentityHomography();
+			capTfi.residual.camCurToNext = IdentityHomography();
+			capTfi.residual.camPrevUsable = true;
+			capTfi.residual.camNextUsable = true;
+			capTfi.residual.uniformGrainSigma = 0.005;
+
+			Config lumaCapCfg = cfg;
+			lumaCapCfg.enableChromaResidual = false;
+			lumaCapCfg.activeTileCap = 4u;
+
+			GpuResidualInput ginDual;
+			Assert::IsTrue(uploader.Upload(context.Get(), lumaCapCfg, capTfi.residual, ginDual, &why));
+			ginDual.dtFromPrevSec = capTfi.dtFromPrevSec;
+
+			// Put 20 clutter scout tiles (priority 2) BEFORE the 2 locked ball tiles (priority 0)!
+			std::vector<GpuActiveTile> tiles;
+			for (uint32_t tx = 0u; tx < 15u; ++tx)
+			{
+				GpuActiveTile sc;
+				sc.originX = tx * static_cast<uint32_t>(kActiveTileSamples);
+				sc.originY = 0u;
+				sc.flags = 0u;
+				sc.priority = 2u;
+				tiles.push_back(sc);
+			}
+			for (uint32_t tx = 0u; tx < 5u; ++tx)
+			{
+				GpuActiveTile sc;
+				sc.originX = tx * static_cast<uint32_t>(kActiveTileSamples);
+				sc.originY = 8u * static_cast<uint32_t>(kActiveTileSamples);
+				sc.flags = 0u;
+				sc.priority = 2u;
+				tiles.push_back(sc);
+			}
+			GpuActiveTile ballATile{ 64u, 64u, 0u, 0u };
+			GpuActiveTile ballBTile{ 704u, 384u, 0u, 0u };
+			tiles.push_back(ballATile);
+			tiles.push_back(ballBTile);
+
+			// Mandatory Naive Negative Control: unprioritized FIFO cap taking first 4 tiles drops BOTH locked balls!
+			GpuResidualInput ginNaive = ginDual;
+			ginNaive.activeTiles = tiles.data();
+			ginNaive.activeTileCount = 4u;
+			ginNaive.activeTileCap = 4u;
+			ginNaive.totalRequestedTiles = static_cast<uint32_t>(tiles.size());
+			std::unique_ptr<GpuReadbackResult> rbNaive(new GpuReadbackResult());
+			Assert::IsTrue(gpu.RunSync(context.Get(), lumaCapCfg, ginNaive, *rbNaive, 39u));
+			Assert::AreEqual(0u, rbNaive->totalActiveCells,
+				L"Negative control: unprioritized FIFO tile cap evicts both locked balls under scout saturation");
+
+			// Protected M9 Priority-Sorted Tile Cap: locked balls (priority 0) ALWAYS survive!
+			GpuResidualInput ginCap = ginDual;
+			ginCap.activeTiles = tiles.data();
+			ginCap.activeTileCount = static_cast<uint32_t>(tiles.size());
+			ginCap.activeTileCap = 4u;
+			ginCap.totalRequestedTiles = static_cast<uint32_t>(tiles.size());
+			std::unique_ptr<GpuReadbackResult> rbCap(new GpuReadbackResult());
+			Assert::IsTrue(gpu.RunSync(context.Get(), lumaCapCfg, ginCap, *rbCap, capTfi.frameIndex));
+			Assert::IsTrue(rbCap->tileOnlyActive);
+			Assert::AreEqual(4u, rbCap->dispatchedTileCount);
+			Assert::AreEqual(4u, rbCap->activeTileCap);
+			Assert::AreEqual(18u, rbCap->tilesDroppedCap);
+			Assert::IsTrue(rbCap->activeTilesCapped, L"Visible activeTilesCapped flag must be set when capped");
+
+			ResidualOutput capBlobs;
+			Assert::IsTrue(ExtractBlobsFromGpuCells(lumaCapCfg, capTfi.residual, *rbCap, ws, capBlobs));
+			Assert::AreEqual(2u, capBlobs.blobCount,
+				L"Priority-sorted tileCap must retain BOTH locked balls despite 20 leading scout tiles");
+
+			// Verify visible status string and FallbackCatalog StandIn visibility through FastObjectTracker!
+			auto capTrackerPtr = std::make_unique<FastObjectTracker>();
+			FastObjectTracker& capTracker = *capTrackerPtr;
+			Assert::IsTrue(capTracker.PushFrameFromGpu(lumaCapCfg, capTfi, *rbCap, capTfi.frameIndex, nullptr));
+			FastObjectTrackSet capTs;
+			Assert::IsTrue(capTracker.ResolveAt(lumaCapCfg, capTfi.frameIndex, nullptr, capTs));
+			Assert::IsTrue(capTs.diag.tileOnlyActiveUsed);
+			Assert::IsTrue(capTs.diag.activeTilesCapped);
+			Assert::AreEqual(18u, capTs.diag.tilesDroppedCap);
+			Assert::IsTrue(capTs.FormatStatus().find("active tile cap") != std::string::npos,
+				L"FormatStatus must visibly report active tile cap saturation");
+			const auto decs = FallbackDecisions(lumaCapCfg, capTs);
+			bool foundTileCap = false;
+			for (const auto& d : decs)
+			{
+				if (d.id == kFallbackTileCapId)
+				{
+					foundTileCap = true;
+					Assert::IsTrue(d.engaged, L"FallbackTileCap StandIn must be engaged when tile cap drops scouts");
+					Assert::IsTrue(std::string(FallbackSentence(d.id)).size() > 0u);
+				}
+			}
+			Assert::IsTrue(foundTileCap, L"FallbackDecisions must include kFallbackTileCapId");
+
+			// L3 check: duplicate merged tiles must NOT be miscounted as tilesDroppedCap!
+			{
+				GpuActiveTile dupTiles[2] = { { 64u, 64u, 0u, 2u }, { 64u, 64u, 0u, 0u } };
+				GpuResidualInput ginDup = ginDual;
+				ginDup.activeTiles = dupTiles;
+				ginDup.activeTileCount = 2u;
+				ginDup.activeTileCap = 4u;
+				ginDup.totalRequestedTiles = 2u;
+				std::unique_ptr<GpuReadbackResult> rbDup(new GpuReadbackResult());
+				Assert::IsTrue(gpu.RunSync(context.Get(), lumaCapCfg, ginDup, *rbDup, 41u));
+				Assert::AreEqual(1u, rbDup->dispatchedTileCount);
+				Assert::AreEqual(0u, rbDup->tilesDroppedCap, L"L3: merged duplicate tiles must report 0 tilesDroppedCap");
+				Assert::IsFalse(rbDup->activeTilesCapped);
+			}
+
+			// -----------------------------------------------------------------
+			// Part D (H6): WARP GPU Parity for P8 NVOF Split & 1-Block High-SNR
+			//              Outer-Border Recovery (with Swallowed Negative Controls)
+			// -----------------------------------------------------------------
+			{
+				const int gw = 120;
+				const int gh = 68;
+				const size_t gn = static_cast<size_t>(gw) * static_cast<size_t>(gh);
+				std::vector<uint8_t> labels(gn, static_cast<uint8_t>(CameraModel::Label::Camera));
+				std::vector<float> p7Rx(gn, 0.0f);
+				std::vector<float> p7Ry(gn, 0.0f);
+				for (int by = 20; by <= 23; ++by)
+				{
+					for (int bx = 30; bx <= 33; ++bx)
+					{
+						const size_t gi = static_cast<size_t>(by) * static_cast<size_t>(gw) + static_cast<size_t>(bx);
+						labels[gi] = static_cast<uint8_t>(CameraModel::Label::Object);
+						p7Rx[gi] = 2.0f;
+					}
+				}
+				for (int bx = 34; bx <= 35; ++bx)
+				{
+					const size_t gi = static_cast<size_t>(21 * gw + bx);
+					labels[gi] = static_cast<uint8_t>(CameraModel::Label::Object);
+					p7Rx[gi] = 22.0f;
+					p7Ry[gi] = -14.0f;
+				}
+				std::vector<float> splitCur = bgPlane;
+				stampDisc(splitCur, 276.0f, 172.0f, 3.0f, 0.85f);
+
+				ResidualInput splitIn;
+				splitIn.lumaPrev = bgPlane.data();
+				splitIn.lumaCur = splitCur.data();
+				splitIn.lumaNext = bgPlane.data();
+				splitIn.width = wHalf;
+				splitIn.height = hHalf;
+				splitIn.sourceScale = 2.0f;
+				splitIn.camPrevToCur = IdentityHomography();
+				splitIn.camCurToNext = IdentityHomography();
+				splitIn.camPrevUsable = true;
+				splitIn.camNextUsable = true;
+				splitIn.uniformGrainSigma = 0.005;
+				splitIn.blockLabels = labels.data();
+				splitIn.guardGridW = gw;
+				splitIn.guardGridH = gh;
+				splitIn.guardBlockSrcPx = 16.0;
+				splitIn.p7BlockResX = p7Rx.data();
+				splitIn.p7BlockResY = p7Ry.data();
+				splitIn.p7BlockLabels = labels.data();
+				splitIn.p7GridW = gw;
+				splitIn.p7GridH = gh;
+				splitIn.p7BlockSrcPx = 16.0;
+				splitIn.p7AbsThresholdPx = 2.0f;
+
+				Config splitOff = lumaCapCfg;
+				splitOff.enableP8NvofSplit = false;
+				Config splitOn = lumaCapCfg;
+				splitOn.enableP8NvofSplit = true;
+
+				// 1. P8 NVOF Split: CPU vs WARP GPU parity + negative control (splitOff -> 0 blobs on both).
+				ResidualOutput cpuSplitOff, cpuSplitOn, gpuSplitOff, gpuSplitOn;
+				Assert::IsTrue(DetectFastObjectBlobs(splitOff, splitIn, ws, cpuSplitOff));
+				Assert::AreEqual(0u, cpuSplitOff.blobCount);
+				Assert::IsTrue(DetectFastObjectBlobs(splitOn, splitIn, ws, cpuSplitOn));
+				Assert::AreEqual(1u, cpuSplitOn.blobCount);
+
+				GpuResidualInput ginSplitOff, ginSplitOn;
+				Assert::IsTrue(uploader.Upload(context.Get(), splitOff, splitIn, ginSplitOff, &why));
+				ginSplitOff.dtFromPrevSec = 1.0 / kSeqRate;
+				std::unique_ptr<GpuReadbackResult> rbSplitOff(new GpuReadbackResult());
+				Assert::IsTrue(gpu.RunSync(context.Get(), splitOff, ginSplitOff, *rbSplitOff, 50u));
+				Assert::IsTrue(ExtractBlobsFromGpuCells(splitOff, splitIn, *rbSplitOff, ws, gpuSplitOff));
+				Assert::AreEqual(0u, gpuSplitOff.blobCount,
+					L"WARP negative control: disabled P8 NVOF split must swallow touching ball");
+
+				Assert::IsTrue(uploader.Upload(context.Get(), splitOn, splitIn, ginSplitOn, &why));
+				ginSplitOn.dtFromPrevSec = 1.0 / kSeqRate;
+				std::unique_ptr<GpuReadbackResult> rbSplitOn(new GpuReadbackResult());
+				Assert::IsTrue(gpu.RunSync(context.Get(), splitOn, ginSplitOn, *rbSplitOn, 51u));
+				Assert::IsTrue(ExtractBlobsFromGpuCells(splitOn, splitIn, *rbSplitOn, ws, gpuSplitOn));
+				Assert::AreEqual(1u, gpuSplitOn.blobCount, L"WARP P8 NVOF split must recover ball leaving player");
+				Assert::IsTrue(gpuSplitOn.blobs[0].recoveredFromP8Split);
+				Assert::IsTrue(std::hypot(gpuSplitOn.blobs[0].cx - cpuSplitOn.blobs[0].cx,
+					gpuSplitOn.blobs[0].cy - cpuSplitOn.blobs[0].cy) < 0.05,
+					L"WARP P8 NVOF split centroid must match CPU within 0.05 px");
+
+				// 2. 1-Block High-SNR Outer-Border Recovery (NO P7 flow): CPU vs WARP GPU parity!
+				std::vector<uint8_t> playerOnly(gn, static_cast<uint8_t>(CameraModel::Label::Camera));
+				for (int by = 20; by <= 23; ++by)
+					for (int bx = 30; bx <= 33; ++bx)
+						playerOnly[static_cast<size_t>(by) * static_cast<size_t>(gw) + static_cast<size_t>(bx)] =
+							static_cast<uint8_t>(CameraModel::Label::Object);
+				std::vector<float> borderCur = bgPlane;
+				stampDisc(borderCur, 268.0f, 172.0f, 3.0f, 0.85f); // High-SNR ball on outer border block (33, 21)
+				const float weakLimb = static_cast<float>(4.8 * kSqrt2 * 0.005);
+				for (int y = 170; y <= 171; ++y)
+					for (int x = 242; x <= 243; ++x)
+						borderCur[static_cast<size_t>(y) * static_cast<size_t>(wHalf) + static_cast<size_t>(x)] = 0.25f + weakLimb;
+				stampDisc(borderCur, 252.0f, 172.0f, 2.5f, 0.90f); // Interior block (31, 21) stays hard-masked
+				// High-SNR compact 4x4 jersey patch on outer border block (31, 23) abutting interior (31, 22) at y=183 -> rejected!
+				for (int y = 184; y <= 187; ++y)
+					for (int x = 250; x <= 253; ++x)
+						borderCur[static_cast<size_t>(y) * static_cast<size_t>(wHalf) + static_cast<size_t>(x)] = 0.85f;
+
+				ResidualInput bIn = splitIn;
+				bIn.lumaCur = borderCur.data();
+				bIn.blockLabels = playerOnly.data();
+				bIn.p7BlockResX = nullptr;
+				bIn.p7BlockResY = nullptr;
+				bIn.p7BlockLabels = nullptr;
+				bIn.p7GridW = 0;
+				bIn.p7GridH = 0;
+
+				ResidualOutput cpuBorderOn, gpuBorderOff, gpuBorderOn;
+				Assert::IsTrue(DetectFastObjectBlobs(splitOn, bIn, ws, cpuBorderOn));
+				Assert::AreEqual(1u, cpuBorderOn.blobCount);
+
+				GpuResidualInput ginBorderOff, ginBorderOn;
+				Assert::IsTrue(uploader.Upload(context.Get(), splitOff, bIn, ginBorderOff, &why));
+				ginBorderOff.dtFromPrevSec = 1.0 / kSeqRate;
+				std::unique_ptr<GpuReadbackResult> rbBorderOff(new GpuReadbackResult());
+				Assert::IsTrue(gpu.RunSync(context.Get(), splitOff, ginBorderOff, *rbBorderOff, 52u));
+				Assert::IsTrue(ExtractBlobsFromGpuCells(splitOff, bIn, *rbBorderOff, ws, gpuBorderOff));
+				Assert::AreEqual(0u, gpuBorderOff.blobCount,
+					L"WARP negative control: disabled border recovery must swallow border ball");
+
+				Assert::IsTrue(uploader.Upload(context.Get(), splitOn, bIn, ginBorderOn, &why));
+				ginBorderOn.dtFromPrevSec = 1.0 / kSeqRate;
+				std::unique_ptr<GpuReadbackResult> rbBorderOn(new GpuReadbackResult());
+				Assert::IsTrue(gpu.RunSync(context.Get(), splitOn, ginBorderOn, *rbBorderOn, 53u));
+				Assert::IsTrue(ExtractBlobsFromGpuCells(splitOn, bIn, *rbBorderOn, ws, gpuBorderOn));
+				Assert::AreEqual(1u, gpuBorderOn.blobCount,
+					L"WARP 1-block border recovery must match CPU (recover >=6-sigma ball, suppress 4.8-sigma limb & interior)");
+				Assert::IsTrue(gpuBorderOn.blobs[0].recoveredFromP8Split);
+				Assert::IsTrue(std::hypot(gpuBorderOn.blobs[0].cx - cpuBorderOn.blobs[0].cx,
+					gpuBorderOn.blobs[0].cy - cpuBorderOn.blobs[0].cy) < 0.05,
+					L"WARP 1-block border recovery centroid must match CPU within 0.05 px");
 			}
 		}
 	};
