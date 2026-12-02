@@ -3073,9 +3073,50 @@ float td_c3_accum_ref(bool refOk, int k, int wSlot, bool reuseLumaW, int ownActi
     }
     return (wEff > 0.0) ? (-wEff * diff) : 0.0;
 }
+
+bool td_c3_corner_band_vetoed(int b, bool leanLumaReuse, int K, vec4 cPrior, float cFaceVal, float cDiagCb0W,
+                              vec4 mg0, vec4 mg1, vec4 mg2)
+{
+    bool cFace = (u_has_face_mask > 0.5) && (cFaceVal > 0.5);
+    float cRawScale = (u_cell_prior_has_step_scale > 0.5) ? cPrior.z : 1.0;
+    int cExpBits = int(round(cPrior.y));
+    bool cNonFin = (!leanLumaReuse && (cDiagCb0W < -1.5)) ||
+                   td_is_bad(cPrior.x) || (cPrior.x < 0.0) ||
+                   (u_cell_prior_has_cr_grain > 0.5 && (td_is_bad(cPrior.w) || (cPrior.w < 0.0))) ||
+                   (u_cell_prior_has_step_scale > 0.5 && (td_is_bad(cRawScale) || !(cRawScale > 0.0))) ||
+                   (K > 0 && mg0.z > 0.5) || (K > 1 && mg1.z > 0.5) || (K > 2 && mg2.z > 0.5);
+    bool cFocusVeto = ((cExpBits & 1) != 0) || (!leanLumaReuse && (cDiagCb0W < -0.5));
+    bool cDefoc = ((cExpBits & 2) != 0);
+    bool cBokehAllowL = (u_bokeh_mode > 0.5);
+    return cFace || cNonFin || cFocusVeto ||
+           (cDefoc && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !cBokehAllowL)) ||
+           ((u_realtime_lm_only > 0.5) && (b == 2));
+}
+
+vec4 td_c3_sanitize_luma_w(vec4 w)
+{
+    return vec4(
+        (!td_is_bad(w.x) && w.x > 0.0) ? w.x : 0.0,
+        (!td_is_bad(w.y) && w.y > 0.0) ? w.y : 0.0,
+        (!td_is_bad(w.z) && w.z > 0.0) ? w.z : 0.0,
+        w.w);
+}
+
+vec4 td_c3_fetch_masked_luma_w(int b, int ncx, int ncy, bool leanLumaReuse, int K)
+{
+    vec4 cPrior = texelFetch(cell_prior, ivec2(ncx, ncy), 0);
+    float cFace = (u_has_face_mask > 0.5) ? texelFetch(face_mask, ivec2(ncx, ncy), 0).x : 0.0;
+    float cDiag0W = leanLumaReuse ? 0.0 : texelFetch(cell_diag_cb, ivec2(ncx, ncy), 0).w;
+    vec4 mg0 = (K > 0) ? texelFetch(motion_gate, ivec2(0 * TD_CW + ncx, ncy), 0) : vec4(0.0);
+    vec4 mg1 = (K > 1) ? texelFetch(motion_gate, ivec2(1 * TD_CW + ncx, ncy), 0) : vec4(0.0);
+    vec4 mg2 = (K > 2) ? texelFetch(motion_gate, ivec2(2 * TD_CW + ncx, ncy), 0) : vec4(0.0);
+    if (td_c3_corner_band_vetoed(b, leanLumaReuse, K, cPrior, cFace, cDiag0W, mg0, mg1, mg2))
+        return vec4(0.0);
+    return td_c3_sanitize_luma_w(texelFetch(cell_weights_cb, ivec2(b * TD_CW + ncx, ncy), 0));
+}
 )GLSL";
 
-		constexpr const char* kPassChromaBlendBound = R"GLSL(
+		constexpr const char* kPassChromaBlendBoundPart1 = R"GLSL(
 ivec2 wg = ivec2(gl_WorkGroupID.xy);
 ivec2 loc = ivec2(gl_LocalInvocationID.xy);
 int tid = loc.y * 16 + loc.x;
@@ -3147,6 +3188,26 @@ if (cellCacheOk)
 }
 memoryBarrierShared();
 barrier();
+// Mask & sanitize reused luma weights per-cell per-band (mirrors CPU TdV2Chroma.h:3701-3710) so bilinear
+// corners adjacent to bokeh/rack-focus/face/non-finite cells NEVER bleed unmasked weights across boundaries!
+if (reuseLumaW)
+{
+    if (cellCacheOk && tid < cellCount * 3)
+    {
+        int bIdx = tid / cellCount;
+        int ci = tid - bIdx * cellCount;
+        int slot = bIdx * 16 + ci;
+        vec4 mg0 = (K > 0) ? td_c3_mg[ci] : vec4(0.0);
+        vec4 mg1 = (K > 1) ? td_c3_mg[16 + ci] : vec4(0.0);
+        vec4 mg2 = (K > 2) ? td_c3_mg[32 + ci] : vec4(0.0);
+        if (td_c3_corner_band_vetoed(bIdx, leanLumaReuse, K, td_c3_prior[ci], td_c3_face[ci], td_c3_cd_cb[ci].w, mg0, mg1, mg2))
+            td_c3_cw_cb[slot] = vec4(0.0);
+        else
+            td_c3_cw_cb[slot] = td_c3_sanitize_luma_w(td_c3_cw_cb[slot]);
+    }
+    memoryBarrierShared();
+    barrier();
+}
 
 if (p.x >= TD_CH_W || p.y >= TD_CH_H)
     return;
@@ -3245,7 +3306,9 @@ if (refOk2) refMH2.xy = refMH2.xy - refL2;
 int wSlot0 = reuseLumaW ? td_luma_slot(0) : 0;
 int wSlot1 = reuseLumaW ? td_luma_slot(1) : 1;
 int wSlot2 = reuseLumaW ? td_luma_slot(2) : 2;
+)GLSL";
 
+		constexpr const char* kPassChromaBlendBoundPart2 = R"GLSL(
 bool realTimeLmOnly = (u_realtime_lm_only > 0.5);
 vec2 totalDelta = vec2(0.0);
 vec2 sumBandVar = vec2(0.0);
@@ -3253,8 +3316,7 @@ for (int b = 0; b < 3; ++b)
 {
     if (realTimeLmOnly && b == 2)
         continue;
-    if (reuseLumaW && (cellFocusVeto || (cellDefoc && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL))))
-        continue;
+    bool bandFocusVeto = cellFocusVeto || (cellDefoc && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL));
     vec2 curB = (b == 0) ? curL : ((b == 1) ? curMH.xy : curMH.zw);
     vec2 r0B  = (b == 0) ? refL0 : ((b == 1) ? refMH0.xy : refMH0.zw);
     vec2 r1B  = (b == 0) ? refL1 : ((b == 1) ? refMH1.xy : refMH1.zw);
@@ -3285,12 +3347,17 @@ for (int b = 0; b < 3; ++b)
         }
         else
         {
-            ownW = useCbWeights ? texelFetch(cell_weights_cb, ivec2(b * TD_CW + cx, cy), 0) : texelFetch(cell_weights_cr, ivec2(b * TD_CW + cx, cy), 0);
+            ownW = reuseLumaW ? td_c3_fetch_masked_luma_w(b, cx, cy, leanLumaReuse, K)
+                              : (useCbWeights ? texelFetch(cell_weights_cb, ivec2(b * TD_CW + cx, cy), 0) : texelFetch(cell_weights_cr, ivec2(b * TD_CW + cx, cy), 0));
             ownD = useCbDiag ? texelFetch(cell_diag_cb, ivec2(b * TD_CW + cx, cy), 0) : texelFetch(cell_diag_cr, ivec2(b * TD_CW + cx, cy), 0);
-            w00 = useCbWeights ? texelFetch(cell_weights_cb, ivec2(b * TD_CW + x0, y0), 0) : texelFetch(cell_weights_cr, ivec2(b * TD_CW + x0, y0), 0);
-            w10 = useCbWeights ? texelFetch(cell_weights_cb, ivec2(b * TD_CW + x1, y0), 0) : texelFetch(cell_weights_cr, ivec2(b * TD_CW + x1, y0), 0);
-            w01 = useCbWeights ? texelFetch(cell_weights_cb, ivec2(b * TD_CW + x0, y1), 0) : texelFetch(cell_weights_cr, ivec2(b * TD_CW + x0, y1), 0);
-            w11 = useCbWeights ? texelFetch(cell_weights_cb, ivec2(b * TD_CW + x1, y1), 0) : texelFetch(cell_weights_cr, ivec2(b * TD_CW + x1, y1), 0);
+            w00  = reuseLumaW ? td_c3_fetch_masked_luma_w(b, x0, y0, leanLumaReuse, K)
+                              : (useCbWeights ? texelFetch(cell_weights_cb, ivec2(b * TD_CW + x0, y0), 0) : texelFetch(cell_weights_cr, ivec2(b * TD_CW + x0, y0), 0));
+            w10  = reuseLumaW ? td_c3_fetch_masked_luma_w(b, x1, y0, leanLumaReuse, K)
+                              : (useCbWeights ? texelFetch(cell_weights_cb, ivec2(b * TD_CW + x1, y0), 0) : texelFetch(cell_weights_cr, ivec2(b * TD_CW + x1, y0), 0));
+            w01  = reuseLumaW ? td_c3_fetch_masked_luma_w(b, x0, y1, leanLumaReuse, K)
+                              : (useCbWeights ? texelFetch(cell_weights_cb, ivec2(b * TD_CW + x0, y1), 0) : texelFetch(cell_weights_cr, ivec2(b * TD_CW + x0, y1), 0));
+            w11  = reuseLumaW ? td_c3_fetch_masked_luma_w(b, x1, y1, leanLumaReuse, K)
+                              : (useCbWeights ? texelFetch(cell_weights_cb, ivec2(b * TD_CW + x1, y1), 0) : texelFetch(cell_weights_cr, ivec2(b * TD_CW + x1, y1), 0));
             d00 = useCbDiag ? texelFetch(cell_diag_cb, ivec2(b * TD_CW + x0, y0), 0) : texelFetch(cell_diag_cr, ivec2(b * TD_CW + x0, y0), 0);
             d10 = useCbDiag ? texelFetch(cell_diag_cb, ivec2(b * TD_CW + x1, y0), 0) : texelFetch(cell_diag_cr, ivec2(b * TD_CW + x1, y0), 0);
             d01 = useCbDiag ? texelFetch(cell_diag_cb, ivec2(b * TD_CW + x0, y1), 0) : texelFetch(cell_diag_cr, ivec2(b * TD_CW + x0, y1), 0);
@@ -3305,8 +3372,8 @@ for (int b = 0; b < 3; ++b)
 
         float curV = (chIdx == 0) ? curB.x : curB.y;
         int ownActiveMask = int(round(ownW.w));
-        bool allowBlend = true;
-        if (reuseLumaW)
+        bool allowBlend = !bandFocusVeto;
+        if (allowBlend && reuseLumaW)
         {
             float ownBandSum = 0.0;
             if (K > 0 && wSlot0 >= 0) { float w = td_vec_comp(ownW, wSlot0); if (!td_is_bad(w) && w > 0.0) ownBandSum += w; }
@@ -3351,6 +3418,11 @@ vec2 safeD = vec2(td_is_bad(totalDelta.x) ? 0.0 : totalDelta.x,
                   td_is_bad(totalDelta.y) ? 0.0 : totalDelta.y);
 imageStore(coded_delta_raw, p, vec4(safeD, 0.0, 0.0));
 )GLSL";
+
+		inline std::string BuildPassChromaBlendBoundBody()
+		{
+			return std::string(kPassChromaBlendBoundPart1) + kPassChromaBlendBoundPart2;
+		}
 
 		// ---- PASS C4: Fused Layer-4 TdGuardPort Grain-Preserving Signed-Delta Output (Cb & Cr in ONE pass!) ----
 		// Dispatch: TD_CW x TD_CH workgroups of 8x8 (64 threads/cell, 14x14 halo, 8.2 KB LDS -> 3x higher occupancy!).
@@ -6538,7 +6610,8 @@ float td_huber_taper(float diffSq, float diagC)
 					VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly)
 				};
 				const size_t shC3 = (48u * 16u + 48u * 4u + 16u * 5u) * sizeof(float);
-				if (!runPass("td_v2_c3_blend_bound", c3Hdr, ChromaShaders::kPassChromaBlendBound, d3, 17, v3, 26, cGx, cGy, 16, 16, shC3))
+				const std::string c3Body = ChromaShaders::BuildPassChromaBlendBoundBody();
+				if (!runPass("td_v2_c3_blend_bound", c3Hdr, c3Body.c_str(), d3, 17, v3, 26, cGx, cGy, 16, 16, shC3))
 					return failVisible("td_v2_c3_blend_bound dispatch failed", StandInKind::GpuDispatchFailed);
 				if (standIns != nullptr)
 					standIns->Engage(StandInKind::TransformUnknownBound);
