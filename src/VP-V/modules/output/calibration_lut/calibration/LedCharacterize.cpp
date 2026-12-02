@@ -194,13 +194,35 @@ namespace Calibration
 		if (!(norm > 0.0)) { fit.error = "no light at the reference level"; return fit; }
 
 		std::vector<double> raw;
+		double rawMin = 1e300, rawMax = -1e300;
 		for (auto& e : points)
 		{
 			FluxPoint& p = e.second;
 			p.up /= norm;
 			p.down /= norm;
 			p.flux = mean(p);
+			rawMin = (std::min)(rawMin, p.flux);
+			rawMax = (std::max)(rawMax, p.flux);
 			raw.push_back(p.flux);
+		}
+		// Reject corrupt sweeps visibly instead of fabricating a +1e-6/step table via IsotonicUnweighted:
+		// 1) stuck/constant meter (zero meaningful light change across the LPW1 sweep),
+		// 2) non-monotonic inversion where higher LPW1 drops by >10% of the measured light span.
+		const double span = rawMax - rawMin;
+		if (!(span > 1e-3 * rawMax) || raw.back() <= raw.front())
+		{
+			fit.error = "meter readings did not rise across LPW1 steps (stuck or unresponsive meter)";
+			return fit;
+		}
+		double runningPeak = raw.front();
+		for (size_t k = 1; k < raw.size(); ++k)
+		{
+			if (raw[k] < runningPeak - 0.1 * span)
+			{
+				fit.error = "meter sweep is non-monotonic (light dropped sharply as LPW1 increased)";
+				return fit;
+			}
+			runningPeak = (std::max)(runningPeak, raw[k]);
 		}
 		const std::vector<double> mono = IsotonicUnweighted(raw);
 		size_t i = 0;

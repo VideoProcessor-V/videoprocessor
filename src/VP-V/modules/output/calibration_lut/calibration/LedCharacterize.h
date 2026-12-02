@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
-// Automatic calibration (docs/VP-auto-calibration-design.md, "FL35 LED
+// Automatic calibration (docs/VP-auto-calibration-design.md, "Projector LED
 // measurements"): fits for the LED values that are guesses today.
 //  - flux_table: LPW1 -> relative flux, measured in both directions so the
 //    up/down hysteresis is visible (the table is their mean).

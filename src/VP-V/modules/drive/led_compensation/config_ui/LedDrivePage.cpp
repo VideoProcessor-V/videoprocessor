@@ -381,7 +381,7 @@ QWidget* LedDriveBuilder::createLedDrivePage()
           QStringLiteral("2.4 (the look of the old output gamma 2.4)") }));
     // The projector's light exponent on the final code, which Compensate
     // linearises with (compensation_eotf). A number, because it is whatever a
-    // light meter says (design review 3, SF-1); 2.41 is the FL35's light-meter
+    // light meter says (design review 3, SF-1); 2.41 is the reference projector's light-meter
     // fit (delta 4). The gamma boost no longer depends on it.
     auto* projectorGamma = new QDoubleSpinBox;
     projectorGamma->setObjectName(controlName(led, QStringLiteral("compensation_eotf")));
@@ -472,7 +472,7 @@ QWidget* LedDriveBuilder::createLedDrivePage()
     // the three colours closer (less colour shift) but takes longer.
     auto* turnStep = numberSetting(QStringLiteral("ftb_turn_step"), 1, 50, 2, QStringLiteral(" levels"));
     experimentForm->addRow(QStringLiteral("Step size per colour"), turnStep);
-    // The FL35's custom LED dim runs 0-40 per colour (40 is about 40/255, below
+    // The reference projector's custom LED dim runs 0-40 per colour (40 is about 40/255, below
     // LPW1's 60; 0 is off).
     auto* customStart = numberSetting(QStringLiteral("ftb_custom_start"), 1, 40, 40, QString());
     experimentForm->addRow(QStringLiteral("Starting custom level (1-40)"), customStart);
@@ -1038,10 +1038,16 @@ QWidget* LedDriveBuilder::createLedDrivePage()
         QStringLiteral("Compensate: a cut to a bright scene takes the LED up at once."));
     advancedNumber("cut_threshold", 1.0, 255.0, 1, 1.0, 24.0, QString(), QStringLiteral("Cut threshold (APL change)"),
         QStringLiteral("The APL change between frames that counts as a scene cut."));
-    advancedNumber("fade_ms", 20, 5000, 0, 10, 250, QStringLiteral(" ms"), QStringLiteral("Fade detection window"),
-        QStringLiteral("How long a steady change must last to count as a fade."));
-    advancedNumber("fade_min_slope", 0.0, 1200.0, 1, 0.5, 12.0, QStringLiteral(" /s"), QStringLiteral("Fade minimum slope"),
-        QStringLiteral("The slowest APL change per second that counts as a fade."));
+    // B8 M-1 (OD 11-21 09:24): retired fade keys load cleanly, do nothing, and show a disabled "retired" tooltip
+    // (controls retained disabled until ConfigEditorWindowTests pure-move removes their spinbox checks).
+    auto* fadeMsSpin = advancedNumber("fade_ms", 20, 5000, 0, 10, 250, QStringLiteral(" ms"),
+        QStringLiteral("Fade detection window (retired)"),
+        QStringLiteral("Retired: fade detection now uses the shared U7 scene judge (accepted in config and ignored)."));
+    fadeMsSpin->setEnabled(false);
+    auto* fadeSlopeSpin = advancedNumber("fade_min_slope", 0.0, 1200.0, 1, 0.5, 12.0, QStringLiteral(" /s"),
+        QStringLiteral("Fade minimum slope (retired)"),
+        QStringLiteral("Retired: fade detection now uses the shared U7 scene judge (accepted in config and ignored)."));
+    fadeSlopeSpin->setEnabled(false);
     advancedNumber("ftb_black_ms", 100, 10000, 0, 50, 500, QStringLiteral(" ms"), QStringLiteral("Black before the custom dim"),
         QStringLiteral("Experimental fade to black: how long the picture is black before the custom LED dim starts."));
     advancedNumber("script_highlight_code", 16, 255, 0, 1, 215, QString(), QStringLiteral("Script highlight code"),

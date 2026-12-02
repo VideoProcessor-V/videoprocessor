@@ -92,8 +92,14 @@ vec4 hook()
     float by = 2.0 * u;
     if (centre.x < bx || centre.y < by || centre.x >= bx + 18.0 * u || centre.y >= by + 7.0 * u)
         return color;
-    int col = int(floor((centre.x - bx) / u)) - 1;
-    int row = int(floor((centre.y - by) / u)) - 1;
+    int kx = int(floor((centre.x - bx) / u));
+    if (centre.x < bx + float(kx) * u) kx -= 1;
+    else if (centre.x >= bx + float(kx + 1) * u) kx += 1;
+    int ky = int(floor((centre.y - by) / u));
+    if (centre.y < by + float(ky) * u) ky -= 1;
+    else if (centre.y >= by + float(ky + 1) * u) ky += 1;
+    int col = kx - 1;
+    int row = ky - 1;
     float v = 0.0;
     if (col >= 0 && col < 16 && row >= 0 && row < 5) {
         if (row == 0) {

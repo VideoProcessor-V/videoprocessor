@@ -292,7 +292,7 @@ namespace DvTrimSelection
 		s.lowerIndex = lower >= 0 ? cands[lower].trimIndex : -1;
 		s.upperIndex = upper >= 0 ? cands[upper].trimIndex : -1;
 		const bool sourcePeak = dm.sourceMaxPq > dm.sourceMinPq && dm.sourceMaxPq <= 4095;
-		if (sourcePeak && s.displayPq >= dm.sourceMaxPq)
+		if (sourcePeak && s.displayPq >= static_cast<double>(dm.sourceMaxPq) - 0.5)   // 12-bit RPU integer rounding <= 0.5 code
 		{
 			s.lowerIndex = s.upperIndex = -1;
 			s.reason = "display at or above the mastering peak (identity)";

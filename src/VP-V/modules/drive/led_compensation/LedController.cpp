@@ -676,13 +676,15 @@ namespace LedDrive
 			}
 		}
 
-		// W4-6.9 (T2#6) + W4-SEAL-FIX (M-3): P7 camera pan-energy damping during sustained fast pans
-		// (panNorm > kPanThreshold = 0.005 = 0.5% picture width/frame). Declines when panFrameWidth <= 0
+		// W4-6.9 (T2#6) + W4-SEAL-FIX (M-3) + B8 M-2: P7 camera pan-energy damping during sustained fast pans
+		// (panNorm > kPanThreshold = 0.005 = 0.5% picture width/frame), gated behind config.cameraUseDrive
+		// (default OFF per Owner OD 11-23 / 1048 pending camera acceptance). Declines when panFrameWidth <= 0
 		// (never assumes hardcoded 1920.0), and attenuates by the inverse squared speed ratio
 		// E_0 / E = (kPanThreshold / panNorm)^2 (second-order motion-energy law; zero magic constants).
 		// Strictly bypassed for bright cuts, pre-lifts, and upward highlight-ceiling safety (exceeds || highlightFloor > level).
 		double panDamp = 1.0;
-		if (stats.panValid && std::isfinite(stats.panSpeedPxPerFrame) && stats.panSpeedPxPerFrame > 0.0f && stats.panFrameWidth > 0)
+		if (config.cameraUseDrive && stats.panValid && std::isfinite(stats.panSpeedPxPerFrame) &&
+			stats.panSpeedPxPerFrame > 0.0f && stats.panFrameWidth > 0)
 		{
 			const double width = static_cast<double>(stats.panFrameWidth);
 			const double panNorm = static_cast<double>(stats.panSpeedPxPerFrame) / width;
@@ -790,11 +792,13 @@ namespace LedDrive
 			double step = std::min(maxDown, level * (1.0 - ratio));
 			if (stats.fadeKeep >= 0.0f && std::isfinite(stats.fadeKeep))
 			{
-				// W4-6.9 (T2#6): continuous U7 fadeKeep in [0, 1] modulates fade-follow smoothly
-				// (0.0 = steep fade -> 1.0x follow; 1.0 = gentle fade -> 0.5x damped follow, never stalling).
-				// Legacy behavior preserved identically when stats.fadeKeep < 0.
+				// W4-6.9 (T2#6) + B8 L-4: continuous U7 fadeKeep in [0, 1] interpolates between
+				// full rate (1.0x at fadeKeep=0, steep fade) and half rate (1/2 = 0.5x at fadeKeep=1,
+				// gentle fade — elementary 1:2 dyadic ratio so fade follow never stalls while halving
+				// slew on gentle fades). Legacy 1.0x behavior preserved identically when stats.fadeKeep < 0.
+				constexpr double kGentleFadeFloor = 0.5;   // 1/2 dyadic slew floor at fadeKeep == 1
 				const double keep = std::max(0.0, std::min(static_cast<double>(stats.fadeKeep), 1.0));
-				step *= (1.0 - 0.5 * keep);
+				step *= (1.0 - (1.0 - kGentleFadeFloor) * keep);
 			}
 			level = std::max(static_cast<double>(target), level - step);
 		}
@@ -835,6 +839,7 @@ namespace LedDrive
 		lastLog.seenCut = seenCut;
 		lastLog.brightDump = brightDump;
 		lastLog.covered = covered;
+		lastLog.panDamping = panDamp;
 		if (wantLog || out.lightCommand >= 0)
 			out.log = FormatLastLog(out);
 		return out;
@@ -850,6 +855,8 @@ namespace LedDrive
 			<< (lastLog.cut ? " cut" : "") << (lastLog.fade ? " fade" : "")
 			<< (lastLog.seenCut ? " cut-jump" : lastLog.brightDump ? " bright-dump" : "") << (out.cutLeadHold ? " cut-lead" : "")
 			<< (lastLog.covered ? "" : " reactive");
+		if (lastLog.panDamping < 1.0)
+			log << " pan-damp=" << lastLog.panDamping;
 		return log.str();
 	}
 

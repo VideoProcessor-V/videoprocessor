@@ -100,6 +100,9 @@ namespace LedDrive
 		// W4-SEAL-FIX (M-3): actual active/source picture width (px) for P7/P9 pan-velocity normalisation when camera picture rect is empty.
 		void SetSourceFrameWidth(int width) { sourceFrameWidth.store(width > 0 ? width : 0, std::memory_order_relaxed); }
 		int SourceFrameWidth() const { return sourceFrameWidth.load(std::memory_order_relaxed); }
+		// B8 M-2: camera_use_drive gate (default OFF) and visible pan-damping telemetry for Ctrl+I status.
+		void SetCameraUseDrive(bool enabled);
+		double LastPanDamping() const;
 		// W4-SEAL-FIX (H-2): visible P11 look-ahead hit / fallback diagnostics for DynamicDriveHost::StatusText.
 		unsigned long long P11LookaheadHits() const { return lookahead.P11LookaheadHits(); }
 		unsigned long long P11LookaheadFallbacks() const { return lookahead.P11LookaheadFallbacks(); }
@@ -534,6 +537,7 @@ namespace LedDrive
 		// Its own small lock (not `mutex`): the walk thread reads it per frame while the module's thread may hold `mutex` across a measure.
 		mutable std::mutex sceneReaderMutex;
 		SceneCutFn sceneReader_;
+		std::atomic<bool> cameraUseDriveAtomic{ false };
 		void StartHoldJumpLocked(bool wasHolding);
 	};
 }

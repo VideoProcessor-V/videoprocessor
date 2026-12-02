@@ -19,7 +19,6 @@ LedDrive::HostContext LibplaceboVideoRenderer::DynamicDriveContext() const
 	LedDrive::HostContext context;
 	if (m_impl)
 	{
-		Vpv::Ingress::BindImplHost(this, m_impl.get());
 		context.frame = &m_impl->dynamicDrive;
 		context.implInitialized = m_implInitialized.load(std::memory_order_acquire);
 		context.projectorAllowed = m_impl->pipelineSlots.Runs(PipelineSlots::Id::DriveProjectorControl);

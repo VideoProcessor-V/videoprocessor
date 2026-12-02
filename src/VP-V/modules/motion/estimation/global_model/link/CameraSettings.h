@@ -56,14 +56,14 @@ namespace Vpv
 		// One flag per consumer of the camera (camera_use_<name>).
 		struct UseSwitches
 		{
-			bool grain = false, detail = false, dither = false, deband = false, filler = false, dejudder = false;
-			bool Any() const { return grain || detail || dither || deband || filler || dejudder; }
+			bool grain = false, detail = false, dither = false, deband = false, filler = false, dejudder = false, drive = false;
+			bool Any() const { return grain || detail || dither || deband || filler || dejudder || drive; }
 			// SLICE7-H-01: only consumers actually wired downstream may trigger P8 GPU label work.
-			bool WiredAny() const { return dejudder; }
+			bool WiredAny() const { return dejudder || drive; }
 			bool operator==(const UseSwitches& o) const
 			{
 				return grain == o.grain && detail == o.detail && dither == o.dither && deband == o.deband &&
-					filler == o.filler && dejudder == o.dejudder;
+					filler == o.filler && dejudder == o.dejudder && drive == o.drive;
 			}
 		};
 
@@ -74,7 +74,7 @@ namespace Vpv
 			"camera_meas_static_gate", "camera_meas_cut_skip", "camera_meas_fade_normalised", "camera_meas_flash_bridge",
 			"camera_meas_temporal_seed", "camera_meas_tiny_mover_roi",
 			"camera_use_grain", "camera_use_detail", "camera_use_dither", "camera_use_deband", "camera_use_filler",
-			"camera_use_dejudder" };
+			"camera_use_dejudder", "camera_use_drive" };
 		constexpr size_t kCameraKeyCount = sizeof(kCameraKeys) / sizeof(kCameraKeys[0]);
 		// Keys of the section that steer the camera LINK (how the fit is fed), not the model: parsed and validated here like the others,
 		// but not on the Config card (Config placement: none yet; see the module README). Not in kCameraKeys / KeyValues on purpose
@@ -147,6 +147,7 @@ namespace Vpv
 				if (key == "camera_use_deband") return &s.use.deband;
 				if (key == "camera_use_filler") return &s.use.filler;
 				if (key == "camera_use_dejudder") return &s.use.dejudder;
+				if (key == "camera_use_drive") return &s.use.drive;
 				if (key == "camera_ahead_fit") return &s.aheadFit;
 				return nullptr;
 			}

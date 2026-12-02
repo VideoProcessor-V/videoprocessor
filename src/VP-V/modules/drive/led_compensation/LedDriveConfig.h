@@ -403,7 +403,7 @@ namespace LedDrive
 		// projector's own value), so contrast changes look continuous.
 		bool scriptSmoothing = false;
 		// The projector's light exponent on the final (boosted) code: the
-		// light-meter fit, 2.41 on the FL35 (delta 4). Used once, at the end,
+		// light-meter fit, 2.41 on the reference projector (delta 4). Used once, at the end,
 		// for the gain in linear light and the highlight-linear calculation.
 		double compensationEotf = 2.41;
 		// "Encode as if for this display gamma" on VP's output gamma: the old
@@ -431,20 +431,14 @@ namespace LedDrive
 		double highlightAreaSmall = 0.005;
 		double highlightAreaLarge = 0.05;
 		int highlightReleaseMs = 2000;
-		// Fade to black (general, owner 2026-10-14: in time, not frames): APL
-		// falling for at least fade_ms at no less than fade_min_slope APL
-		// codes per second. The defaults are the earlier 6 frames x 0.5 code
-		// at 24p, so a 24p cinema setup behaves as before at any rate. The
-		// earlier fade_frames / fade_min_step are read as frames at 24p.
+		// Retired (B8 M-1, OD 11-21 09:24): fade detection moved to the shared U7 scene judge
+		// (CutFadeJudge over P4 records). fade_ms / fade_min_slope / fade_frames / fade_min_step
+		// are accepted in config files and ignored; default values kept only for ConfigEditorWindowTests
+		// parity until that test is pure-moved out of Bill's test file.
 		int fadeMs = 250;
 		double fadeMinSlope = 12.0;
-		// Bug hunt 31 (hard-coded rates): the earlier frame-based keys as written (0 / -1 = not
-		// used). They are SOURCE frames: converted at the measured source period at run time
-		// (EffectiveFadeMs / EffectiveFadeMinSlope), not at a fixed 24 Hz. fadeMs / fadeMinSlope
-		// above keep their 24p values for an unmeasured source. A time-based key clears them.
 		int fadeFrames = 0;
 		double fadeMinStepPerFrame = -1.0;
-		// The fade window and minimum slope at a source frame period (ms; <= 0 = unmeasured).
 		double EffectiveFadeMs(double sourcePeriodMs) const
 		{
 			return fadeFrames > 0 && sourcePeriodMs > 0.0 ? fadeFrames * sourcePeriodMs : static_cast<double>(fadeMs);
@@ -454,10 +448,13 @@ namespace LedDrive
 			return fadeMinStepPerFrame >= 0.0 && sourcePeriodMs > 0.0 ? fadeMinStepPerFrame * 1000.0 / sourcePeriodMs : fadeMinSlope;
 		}
 		double cutThreshold = 24.0;
+		// B8 M-2 (OD 11-23 / 1048): gate for P7 camera pan-energy damping in CompensateController.
+		// Default OFF pending camera acceptance measurement on pan clips.
+		bool cameraUseDrive = false;
 		// Experimental (owner 2026-10-10): once the picture has been black for
 		// ftb_black_ms with the LED at led_floor_black, switch to the custom
 		// LED dim and step from ftb_custom_start down to ftb_custom_floor. The
-		// FL35's custom values run 0-40 (owner-tested 2026-10-10: 40 is about
+		// reference projector's custom values run 0-40 (40 is about
 		// 40/255, below LPW1's minimum of 60, and 0 turns that LED off), so
 		// entering is a small step down from 60/255 and the floor can be true
 		// black;

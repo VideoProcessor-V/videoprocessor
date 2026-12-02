@@ -27,8 +27,10 @@ namespace PipelineSlots
 		return l == Light::Source ? "the source signal" : l == Light::Target ? "target light" : "projector codes";
 	}
 
-	// Accepts or rejects a whole order (every slot exactly once). The reason is plain language.
-	inline bool Validate(const std::vector<Id>& order, std::string* reason)
+	// Accepts or rejects a whole order (every slot exactly once) using a contract provider.
+	// Enforces GAP G19 / SKELETON #90: no undocumented stateful stage downstream of a frame-varying stage.
+	template <class ContractFn>
+	inline bool ValidateWithContracts(const std::vector<Id>& order, ContractFn&& contractOf, std::string* reason)
 	{
 		auto fail = [reason](const std::string& text) { if (reason) *reason = text; return false; };
 		if (order.size() != kCount)
@@ -58,7 +60,7 @@ namespace PipelineSlots
 		// 2. A fixed slot keeps its place relative to every other slot of its zone.
 		for (const Info& a : Slots())
 		{
-			if (ContractOf(a.id).movable || ZoneOf(a.id) == Zone::Host)
+			if (contractOf(a.id).movable || ZoneOf(a.id) == Zone::Host)
 				continue;
 			for (const Info& b : Slots())
 			{
@@ -80,9 +82,33 @@ namespace PipelineSlots
 			const int from = position[static_cast<size_t>(Id::DriveLedMeasure)];
 			const int to = position[static_cast<size_t>(Id::DriveLedCompensation)];
 			for (int i = from + 1; i < to; ++i)
-				if (ContractOf(order[static_cast<size_t>(i)]).modifies)
+				if (contractOf(order[static_cast<size_t>(i)]).modifies)
 					return fail(std::string(Get(order[static_cast<size_t>(i)]).name) +
 						" cannot run between drive.led_measure and drive.led_compensation: the compensation must act on the measured picture");
+		}
+		// 3c. GAP G19 / SKELETON #90: an undocumented stateful stage must not run downstream of a frame-varying stage.
+		{
+			bool seenFrameVarying = false;
+			Id frameVaryingBy = Id::Count;
+			for (Id id : order)
+			{
+				if (ZoneOf(id) == Zone::Host)
+					continue;
+				const Contract c = contractOf(id);
+				if (seenFrameVarying && c.stateful)
+				{
+					const bool documented = c.allowAfterFrameVarying && c.statefulExceptionReason != nullptr
+						&& c.statefulExceptionReason[0] != '\0';
+					if (!documented)
+						return fail(std::string(Get(id).name) + " is stateful and cannot run after frame-varying stage " +
+							Get(frameVaryingBy).name + " without a documented exception");
+				}
+				if (c.frameVaryingParams && !seenFrameVarying)
+				{
+					seenFrameVarying = true;
+					frameVaryingBy = id;
+				}
+			}
 		}
 		// 4. The domain walk through each movable zone, with every slot assumed on, so the
 		// validity of an order never depends on which slots happen to be enabled.
@@ -93,7 +119,7 @@ namespace PipelineSlots
 			{
 				if (ZoneOf(id) != zone)
 					continue;
-				const Contract c = ContractOf(id);
+				const Contract c = contractOf(id);
 				const std::string name = Get(id).name;
 				if (!(c.needRes & s.res))
 					return fail(name + " needs " + ResNeedName(c.needRes) + ", but at that position it gets " + ResName(s.res) +
@@ -123,5 +149,11 @@ namespace PipelineSlots
 			return false;
 		if (reason) reason->clear();
 		return true;
+	}
+
+	// Accepts or rejects a whole order (every slot exactly once). The reason is plain language.
+	inline bool Validate(const std::vector<Id>& order, std::string* reason)
+	{
+		return ValidateWithContracts(order, ContractOf, reason);
 	}
 }

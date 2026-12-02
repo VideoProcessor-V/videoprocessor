@@ -2295,6 +2295,7 @@ namespace Vpv
 				{ "camera_use_deband", "Use in the debander (not yet wired)", "Key camera_use_deband. Not yet wired in downstream modules (disabled).", true },
 				{ "camera_use_filler", "Use in the occlusion filler (not yet wired)", "Key camera_use_filler. Not yet wired in downstream modules (disabled).", true },
 				{ "camera_use_dejudder", "Use in the de-judder", "Key camera_use_dejudder.", false },
+				{ "camera_use_drive", "Use in Dynamic Drive (pan damping)", "Key camera_use_drive. Enables P7 camera pan-energy damping in LED Dynamic Drive (default off).", false },
 			};
 			const QString camSection = QStringLiteral("vpv.camera");
 			CardBox card = MakeCard(ObjectName(QStringLiteral("developer.card.camera_debug")), QStringLiteral("Camera diagnostics (experimental, developer)"),

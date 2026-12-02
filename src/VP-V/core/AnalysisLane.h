@@ -960,7 +960,7 @@ public:
             *backend = st->graph.nodes[size_t(idx)].backend;
         return true;
     }
-    bool RegulatorDropped(ProductId id) const { return regulator_.StateOf(id) == ProductState::Dropped; }
+    bool RegulatorDropped(ProductId id) const { return regulator_.StateOf(id) == ProductState::Dropped || (!optionalFillsAllowed_.load(std::memory_order_acquire) && IsOptionalFill(id)); }
     // Bytes of a CPU product's frame buffer in the current graph (0 = not a CPU node / no graph).
     size_t CpuBytesOf(ProductId id) const
     {
@@ -1259,8 +1259,8 @@ public:
         const VpIndicator::Stamp stamp = ind_->StampOf(seq);
         LaneState* sp = st.get();
         auto fill = [this, sp](const Node& n, uint64_t s, int live, Header& hdr, uint32_t missing) {
-            if (regulator_.StateOf(n.id) == ProductState::Dropped)
-                return false;   // dropped by the regulator: declined, visible
+            if (RegulatorDropped(n.id))
+                return false;   // dropped by the regulator or FillOff: declined, visible
             return LiveFillOf(*sp, n, s, live, hdr, missing);
         };
         st->table->SetDeterministicSeal(det_);   // B3 X1: a deterministic run seals lagged-seal products at the final seal only

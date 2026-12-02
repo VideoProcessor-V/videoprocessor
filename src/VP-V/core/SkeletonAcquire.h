@@ -391,6 +391,10 @@ public:
     bool UnbindLane(const void* token);
     bool LaneBound() const { std::lock_guard<std::mutex> g(mutex_); return bool(lane_.read) || bool(lane_.copyPublished); }
     uint64_t LaneBinds() const { std::lock_guard<std::mutex> g(mutex_); return laneBinds_; }
+    // B6 H-1 / M-3: OverloadArbiter FillOff sheds JobClass::Fill owner fills (including P6 entrance-ahead) cleanly as RegulatorDropped.
+    void SetOptionalFillsAllowed(bool allowed) { std::lock_guard<std::mutex> g(mutex_); optionalFillsAllowed_ = allowed; }
+    bool OptionalFillsAllowed() const { std::lock_guard<std::mutex> g(mutex_); return optionalFillsAllowed_; }
+
     // The render thread (the skeleton, every Begin). Not declared = every thread counts as the render thread.
     void SetRenderThread(std::thread::id id) { std::lock_guard<std::mutex> g(mutex_); renderThread_ = id; }
     bool OnRenderThread() const { std::lock_guard<std::mutex> g(mutex_); return OnRenderThreadLocked(); }
@@ -842,6 +846,8 @@ private:
     uint64_t lastSeal_ = 0;
     bool numberingMayRestart_ = false;   // a BumpEpoch since the last seal (the released numbering was reset)
     bool stalledAcrossBump_ = false;     // audit MUST 4: PresentsStalled latched across BumpEpoch until next seal/window/present
+    bool optionalFillsAllowed_ = true;   // B6 H-1 / M-3: false when OverloadArbiter enters FillOff
+    std::set<Key> discardedInFlightKeys_; // B6 L-1: keys evicted while Entry::Filling stay refused as FrameReleased
 };
 
 }  // namespace VpSkeleton

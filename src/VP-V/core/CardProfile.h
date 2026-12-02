@@ -40,6 +40,7 @@ struct CardProfile {
     // Measured once per adapter + driver (cached).
     double copyGBps = 0.0;        // device-local copy bandwidth
     double uploadGBps = 0.0;      // system RAM -> VRAM
+    double readbackGBps = 0.0;    // VRAM -> system RAM (0 = fall back to symmetric uploadGBps; < 0 = unavailable)
     double computeScale = 1.0;    // compute relative to the reference card (RTX 3050 Ti laptop = 1.0)
     bool ofaPresent = false;      // NvOF caps query
     double ofaMsPerPairRef = 0.0; // measured ms per pair at the reference size (1920x1080)

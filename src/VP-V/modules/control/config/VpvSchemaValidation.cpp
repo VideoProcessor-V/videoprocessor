@@ -52,7 +52,7 @@ namespace Vpv
 					"camera_meas_fade_normalised", "camera_meas_flash_bridge", "camera_meas_temporal_seed",
 					"camera_meas_tiny_mover_roi",
 					"camera_use_grain", "camera_use_detail", "camera_use_dither",
-					"camera_use_deband", "camera_use_filler", "camera_use_dejudder",
+					"camera_use_deband", "camera_use_filler", "camera_use_dejudder", "camera_use_drive",
 					"camera_ahead_fit"
 				};
 				for (const auto& value : *camValues)

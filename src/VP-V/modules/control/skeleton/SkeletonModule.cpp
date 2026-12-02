@@ -4016,8 +4016,12 @@ namespace Vpv
 				std::string notice;
 				if (st->overload.TakeFillNotice(&notice))
 					st->lastOverloadFillNotice = notice;
+				const bool fillsAllowed = VpSkeleton::FillAllowed(ov);
 				if (const std::shared_ptr<Bundle> b = std::atomic_load(&st->bundle))
-					b->lane.SetOptionalFillsAllowed(VpSkeleton::FillAllowed(ov));
+					b->lane.SetOptionalFillsAllowed(fillsAllowed);
+				if (const std::shared_ptr<MemoHost> mh = MemoEntryOf(st->host))
+					if (mh->memo)
+						mh->memo->SetOptionalFillsAllowed(fillsAllowed);
 				if (p.presenter != nullptr)
 					p.presenter->SyncOverloadState(true, VpSkeleton::ExtrasAllowed(ov));
 			}
@@ -4394,8 +4398,12 @@ namespace Vpv
 								}
 							}
 					st.overload.SetOptionalFills(fillNames.empty() ? nullptr : fillNames.data(), fillNames.size());
+					const bool fillsAllowed = VpSkeleton::FillAllowed(st.overload.State());
 					b->lane.SetOptionalFillProducts(std::move(fillIds));
-					b->lane.SetOptionalFillsAllowed(VpSkeleton::FillAllowed(st.overload.State()));
+					b->lane.SetOptionalFillsAllowed(fillsAllowed);
+					if (const std::shared_ptr<MemoHost> mh = MemoEntryOf(st.host))
+						if (mh->memo)
+							mh->memo->SetOptionalFillsAllowed(fillsAllowed);
 				}
 				// GF-P2b (gate G6 C2): the lane fills take the configured consumers' declared ahead depths (rebound when they move: also after
 				// an extMoved Configure whose only change is a depth, which keeps the graph).

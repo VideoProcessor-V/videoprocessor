@@ -384,6 +384,7 @@ namespace LedDrive
 			bool seenCut = false;
 			bool brightDump = false;
 			bool covered = false;
+			double panDamping = 1.0;
 		} lastLog;
 	};
 

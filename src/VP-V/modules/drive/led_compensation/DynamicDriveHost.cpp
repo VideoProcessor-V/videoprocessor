@@ -617,6 +617,15 @@ namespace LedDrive
 			if (const auto* values = config.GetSectionValues(section))
 				for (const auto& value : *values)
 					next += section + "." + value.first + "=" + value.second + "\n";
+		// B8 M-2: [vpv.camera] camera_model + camera_use_drive gate pan-energy damping; track in signature so live edits apply.
+		{
+			std::string camModel, camDrive;
+			const bool modelOn = config.TryGetString("vpv.camera", "camera_model", camModel) &&
+				ConfigFile::NormalizeName(camModel) == "on";
+			const bool driveOn = config.TryGetString("vpv.camera", "camera_use_drive", camDrive) &&
+				ConfigFile::NormalizeName(camDrive) == "on";
+			next += std::string("vpv.camera.camera_use_drive=") + ((modelOn && driveOn) ? "on\n" : "off\n");
+		}
 		// Both spellings in one file: [led_drive.*] wins; said once per change.
 		const std::string conflict = LedDriveAliasConflict(config);
 		if (conflict != aliasConflict && !conflict.empty())
@@ -900,6 +909,13 @@ namespace LedDrive
 			driver.lastSentLight, driver.lastLight, driver.lastSentContrast, driver.commands, driver.timeouts,
 			gain.active ? "on" : "off", gain.gain);
 		std::string out(text);
+		const double panDamp = led->LastPanDamping();
+		if (panDamp < 1.0)
+		{
+			char panText[48];
+			snprintf(panText, sizeof(panText), ", pan damping %.2f", panDamp);
+			out += panText;
+		}
 		const unsigned long long p11Fb = led->P11LookaheadFallbacks();
 		if (p11Fb > 0)
 		{

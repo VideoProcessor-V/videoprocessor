@@ -53,6 +53,10 @@ namespace PipelineSlots
 		bool needsOriginal = false;  // must see the untouched delivered frame
 		bool modifies = false;       // changes the picture
 		bool movable = true;         // may move within its zone
+		bool stateful = false;                 // holds cross-frame temporal/history state (GAP G19 / SKELETON #90)
+		bool frameVaryingParams = false;       // applies frame-varying tone/gain/trim parameters
+		bool allowAfterFrameVarying = false;   // documented architectural exception downstream of a frame-varying stage
+		const char* statefulExceptionReason = nullptr; // mandatory non-empty rationale when allowAfterFrameVarying is true
 	};
 
 	inline Contract ContractOf(Id id)
@@ -65,24 +69,54 @@ namespace PipelineSlots
 		case Id::ScalingRebase: c.needRes = Res::Delivered; c.giveRes = Res::Encoded; c.modifies = true; break;
 		case Id::RepairEncoding: c.needRes = inputRes; c.modifies = true; break;   // A_motion's vectors are optional (A_single)
 		case Id::RepairDeband: c.needRes = inputRes; c.modifies = true; break;
-		case Id::RepairTextureRestore: c.needRes = inputRes; c.needsVectors = true; c.modifies = true; break;
+		case Id::RepairTextureRestore: c.needRes = inputRes; c.needsVectors = true; c.modifies = true; c.stateful = true; break;
 		case Id::ScalingRoute4k: c.needRes = inputRes; c.giveRes = Res::Processing; c.modifies = true; break;
 		case Id::ScalingRefine: c.needRes = Res::Processing; c.modifies = true; break;
 		case Id::ScalingChromaUpscale: c.needLayout = Layout::Subsampled; c.giveLayout = Layout::Full; c.modifies = true; break;
-		case Id::MotionConsumers: c.needsVectors = true; c.modifies = true; c.movable = false; break;
-		case Id::ColourSdrToneShape: case Id::ColourAppearance: case Id::DriveLedMeasure:
-		case Id::DriveLedCompensation: case Id::DriveBlackLevel:
+		case Id::MotionConsumers: c.needsVectors = true; c.modifies = true; c.movable = false; c.stateful = true; break;
+		case Id::ColourSdrToneShape:
 			c.needLight = Light::Target;
-			c.modifies = id != Id::DriveLedMeasure;
+			c.modifies = true;
+			c.frameVaryingParams = true;
+			break;
+		case Id::ColourAppearance:
+			c.needLight = Light::Target;
+			c.modifies = true;
+			c.frameVaryingParams = true;
+			break;
+		case Id::DriveLedMeasure:
+			c.needLight = Light::Target;
+			c.modifies = false;
+			c.stateful = true;
+			c.allowAfterFrameVarying = true;
+			c.statefulExceptionReason = "LED measurement tracks the post-tone/appearance target picture by design to drive the backlight";
+			break;
+		case Id::DriveLedCompensation:
+			c.needLight = Light::Target;
+			c.modifies = true;
+			c.frameVaryingParams = true;
+			break;
+		case Id::DriveBlackLevel:
+			c.needLight = Light::Target;
+			c.modifies = true;
 			break;
 		// DV display mapping: dm_pre is built (CF-DV P5: post-decode I-only DV debander, fixed in its zone).
 		// dm_curve and dm_trims are built (CF-1 P3): they work on target light and change the picture.
 		case Id::ColourDmPre: c.modifies = true; c.movable = false; break;
-		case Id::ColourDmCurve: case Id::ColourDmTrims: c.needLight = Light::Target; c.modifies = true; c.movable = (id != Id::ColourDmCurve); break;
+		case Id::ColourDmCurve: c.needLight = Light::Target; c.modifies = true; c.movable = false; c.frameVaryingParams = true; break;
+		case Id::ColourDmTrims: c.needLight = Light::Target; c.modifies = true; c.movable = true; c.frameVaryingParams = true; break;
 		case Id::OutputCalibrationLut: c.needLight = Light::Target; c.giveLight = Light::Codes; c.modifies = true; break;
 		default:
 			// Host, libplacebo-internal, quantiser and presentation slots stay where they are.
 			c.movable = false;
+			if (id == Id::ColourToneGamut)
+				c.frameVaryingParams = true;
+			if (id == Id::OutputDither)
+			{
+				c.stateful = true;
+				c.allowAfterFrameVarying = true;
+				c.statefulExceptionReason = "sigma-delta temporal dither carries quantisation error across frames at the final output domain by design";
+			}
 			// Fail safe (net-runner audit 2026-10-24): a slot changes the picture unless it is known
 			// not to. Net fingerprints compare only picture-changing upstream slots, so a wrong "no"
 			// could hide a changed pipeline; a wrong "yes" only bypasses a net visibly.

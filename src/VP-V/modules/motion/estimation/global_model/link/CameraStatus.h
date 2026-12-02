@@ -105,11 +105,11 @@ namespace Vpv
 
 			inline std::vector<ConsumerFact> UseRows(const StatusInput& in)
 			{
-				static const char* const names[] = { "grain", "detail", "dither", "deband", "filler", "dejudder" };
+				static const char* const names[] = { "grain", "detail", "dither", "deband", "filler", "dejudder", "drive" };
 				const bool flags[] = { in.cam.use.grain, in.cam.use.detail, in.cam.use.dither, in.cam.use.deband, in.cam.use.filler,
-					in.cam.use.dejudder };
+					in.cam.use.dejudder, in.cam.use.drive };
 				std::vector<ConsumerFact> rows;
-				for (size_t i = 0; i < 6; ++i)
+				for (size_t i = 0; i < 7; ++i)
 				{
 					ConsumerFact f;
 					f.name = names[i];

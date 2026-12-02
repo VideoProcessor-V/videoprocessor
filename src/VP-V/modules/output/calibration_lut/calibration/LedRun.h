@@ -3,7 +3,7 @@
 #pragma once
 
 // Automatic calibration phase 2: the Dynamic Drive (LED) characterisation run
-// on a projector with an RS-232 LED drive (the Barco F35 / FL35; design "FL35
+// on a projector with an RS-232 LED drive (design "Projector
 // LED measurements"). With VP's own patches on the screen and VP's Dynamic
 // Drive stopped (the renderer stops it while patterns show, so the port is
 // free), the run opens its own connection to the projector with the LED

@@ -200,9 +200,12 @@ void SkeletonMemo::Discard(uint64_t seq)
     std::vector<std::shared_ptr<Entry>> drop;
     {
         std::lock_guard<std::mutex> g(mutex_);
-        for (auto& kv : memo_)
+        for (auto& kv : memo_) {
             if (kv.second->seq == seq && kv.second->state == Entry::Ready)
                 ++counters_[kv.second->id].discarded;
+            else if (kv.second->seq == seq && kv.second->state == Entry::Filling)
+                discardedInFlightKeys_.insert(kv.first);   // B6 L-1: block redundant second fill while discarded fill is in flight
+        }
         ReleaseIfLocked([seq](const Entry& e) { return e.seq == seq; }, drop);
         RetireCompletedLocked(drop);
     }
@@ -237,6 +240,7 @@ void SkeletonMemo::BumpEpoch(InvalidateCause cause)
         if (kv.second->state == Entry::Ready && kv.second->epoch == epoch_)
             invalidatedKeys_.insert(kv.first);
     ++epoch_;
+    discardedInFlightKeys_.clear();
     fillsPerFrame_.clear();         // the new epoch measures its own occupancy (r2 MUST-1)
     haveReleased_ = false;          // the numbering may restart after a discontinuity: nothing older is refused
     releasedThrough_ = 0;
@@ -425,8 +429,8 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
             EvictStaleLocked(it);
             it = memo_.end();
         }
-        if (it == memo_.end() && ReleasedForOwnerLocked(seq, ow))
-            return Fail(c, id, seq, AcquireCause::FrameReleased);   // a released frame is never recomputed (lane slots above stay readable)
+        if (it == memo_.end() && (ReleasedForOwnerLocked(seq, ow) || discardedInFlightKeys_.count(key) != 0))
+            return Fail(c, id, seq, AcquireCause::FrameReleased);   // a released or in-flight-discarded frame is never recomputed (lane slots above stay readable)
         if (it != memo_.end()) {
             const std::shared_ptr<Entry> e = it->second;
             if (e->state == Entry::Filling) {
@@ -437,6 +441,8 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
                 waitingOn_[self] = e;
                 cv_.wait(lk, [&e]() { return e->state != Entry::Filling; });
                 waitingOn_.erase(self);
+                if (e->orphaned)
+                    return Fail(c, id, seq, AcquireCause::FrameReleased);
                 if (e->epoch != epoch_) {
                     const auto cur = memo_.find(key);
                     if (cur != memo_.end() && cur->second == e)
@@ -465,6 +471,8 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     if (!CheckAheadAdmittedLocked(id, seq, v, aheadCause))
         return Fail(c, id, seq, aheadCause);
     if (renderThread && lane_.dropped && lane_.dropped(id))
+        return Fail(c, id, seq, AcquireCause::RegulatorDropped);
+    if (!optionalFillsAllowed_ && ow != nullptr && ow->jobClass == JobClass::Fill)
         return Fail(c, id, seq, AcquireCause::RegulatorDropped);
     // QKP slice C: a lane product AHEAD of the render frame (admitted above) is made by the lane's own claim, not twice.
     if (renderThread && v.IsDefault() && form == AcquireForm::Cpu && !laneAheadTried && lane_.aheadNow && lane_.read && haveSealed_ && seq > lastSeal_) {
@@ -763,6 +771,13 @@ void SkeletonMemo::OnSeal(uint64_t seq)
             if (!haveReleased_ || edge - 1u > releasedThrough_)
                 releasedThrough_ = edge - 1u;
             haveReleased_ = true;
+            for (auto dk = discardedInFlightKeys_.begin(); dk != discardedInFlightKeys_.end();)
+            {
+                if (dk->seq <= releasedThrough_)
+                    dk = discardedInFlightKeys_.erase(dk);
+                else
+                    ++dk;
+            }
         }
         RetireCompletedLocked(drop);
     }
@@ -783,6 +798,7 @@ void SkeletonMemo::Clear()
                 drop.push_back(std::move(s));
         }
         stale_.clear();
+        discardedInFlightKeys_.clear();
         RetireCompletedLocked(drop);
         fillsPerFrame_.clear();   // a new graph measures its own occupancy (r2 MUST-1)
         haveReleased_ = false;

@@ -485,6 +485,8 @@ namespace LedDrive
 		stats.sustainedHighlight = WindowMinimum(highlightHistory, timeMs, stats.highlight,
 			config.highlightPersistMs);
 
+		// B8 M-1: sourcePeriodMs is kept in the Build() signature for callsite compatibility;
+		// fade detection moved to the shared U7 scene judge below.
 		(void)sourcePeriodMs;
 
 		// FIX-LED-CUT-U7 + O#2 L1: both cut and fade are the shared scene judge's verdict (U7, CutFadeJudge over P4 records) for this

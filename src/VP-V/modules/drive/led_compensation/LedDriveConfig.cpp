@@ -341,10 +341,12 @@ namespace LedDrive
 			Number("highlight_area_small", 0.0, 1.0),
 			Number("highlight_area_large", 0.0, 1.0),
 			Integer("highlight_release_ms", 0, 60000),
-			Integer("fade_ms", 20, 5000),
-			Number("fade_min_slope", 0.0, 1200.0),
-			Integer("fade_frames", 2, 120), // GENERAL-REF: legacy config schema frame-count upper bound (scaled by measured source period)
-			Number("fade_min_step", 0.0, 50.0),
+			// B8 M-1 (OD 11-21 09:24): fade detection moved to the shared U7 scene judge (CutFadeJudge over P4).
+			// Retired keys load cleanly and do nothing.
+			Custom("fade_ms", [](const std::string&) { return true; }, "retired (ignored: U7 scene judge owns fade detection)"),
+			Custom("fade_min_slope", [](const std::string&) { return true; }, "retired (ignored: U7 scene judge owns fade detection)"),
+			Custom("fade_frames", [](const std::string&) { return true; }, "retired (ignored: U7 scene judge owns fade detection)"),
+			Custom("fade_min_step", [](const std::string&) { return true; }, "retired (ignored: U7 scene judge owns fade detection)"),
 			Number("cut_threshold", 1.0, 255.0),
 		};
 	}
@@ -664,26 +666,8 @@ namespace LedDrive
 		readNumber("highlight_area_small", result.highlightAreaSmall);
 		readNumber("highlight_area_large", result.highlightAreaLarge);
 		readInt("highlight_release_ms", 0, 60000, result.highlightReleaseMs);
-		{
-			// The earlier frame-based keys, as frames at 24p; the time-based
-			// keys win when both are present.
-			int fadeFrames = 0;
-			double fadeMinStep = -1.0;
-			readInt("fade_frames", 2, 120, fadeFrames); // GENERAL-REF: legacy config key frame-count upper bound (scaled by measured source period)
-			readNumber("fade_min_step", fadeMinStep);
-			if (fadeFrames > 0)
-				result.fadeMs = static_cast<int>(std::lround(fadeFrames * 1000.0 / 24.0)); // GENERAL-REF: 24p reference default fallback when source period is unmeasured
-			if (fadeMinStep >= 0.0)
-				result.fadeMinSlope = fadeMinStep * 24.0; // GENERAL-REF: 24p reference default fallback when source period is unmeasured
-			result.fadeFrames = fadeFrames;
-			result.fadeMinStepPerFrame = fadeMinStep;
-		}
-		if (config.TryGetString(section, "fade_ms", value))
-			result.fadeFrames = 0;              // the time-based key wins
-		if (config.TryGetString(section, "fade_min_slope", value))
-			result.fadeMinStepPerFrame = -1.0;
-		readInt("fade_ms", 20, 5000, result.fadeMs);
-		readNumber("fade_min_slope", result.fadeMinSlope);
+		// B8 M-1: fade_ms / fade_min_slope / fade_frames / fade_min_step are retired (accepted by schema, ignored here:
+		// fade detection uses the shared U7 scene judge).
 		readNumber("cut_threshold", result.cutThreshold);
 		if (config.TryGetString(section, "ftb_custom_dim", value))
 		{
@@ -732,6 +716,16 @@ namespace LedDrive
 		}
 		ApplyLedDriveSection(config, ResolveLedDriveSection(config), result);
 		ApplyCommandSource(result);
+		// B8 M-2: [vpv.camera] camera_use_drive (default OFF) gates P7 pan-energy damping in LED Dynamic Drive
+		// only when camera_model is also enabled.
+		{
+			std::string camModel, camDrive;
+			const bool modelOn = config.TryGetString("vpv.camera", "camera_model", camModel) &&
+				ConfigFile::NormalizeName(camModel) == "on";
+			const bool driveOn = config.TryGetString("vpv.camera", "camera_use_drive", camDrive) &&
+				ConfigFile::NormalizeName(camDrive) == "on";
+			result.cameraUseDrive = modelOn && driveOn;
+		}
 		return result;
 	}
 

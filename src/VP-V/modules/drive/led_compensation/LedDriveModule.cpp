@@ -81,6 +81,7 @@ namespace LedDrive
 	{
 		gain.knee = led.knee;
 		gain.eotf = led.compensationEotf;
+		cameraUseDriveAtomic.store(led.cameraUseDrive, std::memory_order_relaxed);
 		compensator.Reset(led.ledCeiling);
 		ConfigureModelsLocked();
 	}
@@ -342,9 +343,25 @@ namespace LedDrive
 
 	bool LedDriveModule::ReadPanSpeed(uint64_t sourceSequence, float& panSpeedPxPerFrame, int& frameWidth) const
 	{
-		if (sourceSequence == 0u)
+		if (sourceSequence == 0u || !cameraUseDriveAtomic.load(std::memory_order_relaxed))
 			return false;
 		return VpSkeleton::SceneRecordReader::AcquireCameraPan(sourceSequence, panSpeedPxPerFrame, frameWidth);
+	}
+
+	void LedDriveModule::SetCameraUseDrive(bool enabled)
+	{
+		std::lock_guard<std::mutex> guard(mutex);
+		if (led.cameraUseDrive == enabled)
+			return;
+		led.cameraUseDrive = enabled;
+		cameraUseDriveAtomic.store(enabled, std::memory_order_relaxed);
+		compensator.Reconfigure(led, flux);
+	}
+
+	double LedDriveModule::LastPanDamping() const
+	{
+		std::lock_guard<std::mutex> guard(mutex);
+		return compensator.LastPanDamping();
 	}
 
 	void LedDriveModule::SetCompensationAvailable(bool available, const std::string& reason)
@@ -618,6 +635,7 @@ namespace LedDrive
 		const bool wasScript = led.mode == Mode::Script;
 		projector = projectorIn;
 		led = ledIn;
+		cameraUseDriveAtomic.store(led.cameraUseDrive, std::memory_order_relaxed);
 		flux = FluxModel(projector.fluxTable);
 		statsBuilder = StatsBuilder(led);
 		compensator.Reconfigure(led, flux);

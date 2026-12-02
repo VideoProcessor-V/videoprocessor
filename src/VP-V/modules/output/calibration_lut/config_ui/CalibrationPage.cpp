@@ -388,7 +388,12 @@ QWidget* CalibrationPage::Build(State& st)
     runKind->addItem(QStringLiteral("Display calibration (3D LUTs)"), QStringLiteral("calibration"));
     runKind->addItem(QStringLiteral("Dynamic Drive characterisation (projector LED / CNTR)"), QStringLiteral("led"));
     runKind->addItem(QStringLiteral("Ambient-light check (screen reflectance)"), QStringLiteral("ambient"));
-    runKind->addItem(QStringLiteral("HDR (PQ) verify"), QStringLiteral("hdr_verify"));
+    runKind->addItem(QStringLiteral("HDR (PQ) verify (unavailable: SDR-only output)"), QStringLiteral("hdr_verify"));
+    // B8 L-1: current host output target is SDR-only (HdrVerify refuses SDR), so disable the unreachable choice visibly.
+    runKind->setItemData(runKind->count() - 1, QVariant(0), Qt::UserRole - 1);
+    runKind->setItemData(runKind->count() - 1,
+        QStringLiteral("Disabled: HDR (PQ) verify requires a PQ output target; the current host output is SDR only."),
+        Qt::ToolTipRole);
     Vpv::MakeComboShrinkable(runKind);   // FX-CFG14 (ported at the cal landing)
     runKind->setToolTip(QStringLiteral("Display calibration builds the LUTs. Dynamic Drive measures the flux table, the "
         "CNTR curve and (with a fast sensor) the LED timing. Ambient-light measures black and white with the room "
@@ -533,12 +538,15 @@ QWidget* CalibrationPage::Build(State& st)
     auto* hdrCurve = bindChoiceField(section, QStringLiteral("hdr_verify_tone_curve"),
         { QStringLiteral("vp"), QStringLiteral("bt2390"), QStringLiteral("none") },
         { QStringLiteral("VP's own tone mapping"), QStringLiteral("BT.2390 model"), QStringLiteral("None (PQ as sent)") });
-    hdrCurve->setToolTip(QStringLiteral("HDR verify: the target for each PQ patch. VP's own = the tone curve VP uses for "
-        "the playing HDR source (falls back to BT.2390 before the first HDR frame)."));
+    hdrCurve->setToolTip(QStringLiteral("Disabled: HDR (PQ) verify requires a PQ output target; the current host output is SDR only. "
+        "(Target for each PQ patch once PQ output is enabled.)"));
+    hdrCurve->setEnabled(false);
     Vpv::MakeComboShrinkable(hdrCurve);
     runsForm->addRow(QStringLiteral("HDR verify target"), hdrCurve);
-    runsForm->addRow(QStringLiteral("HDR source peak (model)"),
-        number(QStringLiteral("hdr_verify_source_peak"), 100.0, 10000.0, 1000.0, 0, QStringLiteral("cd/m²")));
+    auto* hdrPeak = number(QStringLiteral("hdr_verify_source_peak"), 100.0, 10000.0, 1000.0, 0, QStringLiteral("cd/m²"));
+    hdrPeak->setToolTip(QStringLiteral("Disabled: HDR (PQ) verify requires a PQ output target; the current host output is SDR only."));
+    hdrPeak->setEnabled(false);
+    runsForm->addRow(QStringLiteral("HDR source peak (model)"), hdrPeak);
     advancedLayout->addWidget(createCard(QStringLiteral("Dynamic Drive, Room Light & HDR Runs"), QStringLiteral(
         "Choose the run in Calibrate. The Dynamic Drive run steps the projector's LED and CNTR within its ranges and "
         "always restores full light and CNTR 50."), runs));

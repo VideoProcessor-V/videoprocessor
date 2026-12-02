@@ -293,4 +293,7 @@ namespace FallbackCatalog
 	Decision PairGlobalUnavailable(bool unavailable, const std::string& detail = std::string());
 	Decision MotionFieldAhead(bool degraded, const std::string& reason = std::string());
 	Decision DvPostDecodeDeband(bool engaged, const std::string& reason = std::string());
+
+	// Every static and dynamic catalog id (excluding product.* entries, which are listed by ProductEntries).
+	std::vector<std::string> AllIds();
 }
