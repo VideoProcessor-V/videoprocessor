@@ -320,6 +320,8 @@ namespace TdV2
 					outWarped.at(x, y) = bVal;
 					if (std::isfinite(bVal) && !footprintHasNonFinite(ix0, iy0, ix0 + 1, iy0 + 1))
 						outValid[static_cast<size_t>(y) * w + x] = 1u;
+					else if (outNonFiniteCells != nullptr && cIdx < outNonFiniteCells->size())
+						(*outNonFiniteCells)[cIdx] = 1u;
 				}
 				else if (!useBilinearWarp && VpComposed::SampleBicubic(view, sxLocal, syLocal, val) && std::isfinite(val))
 				{
@@ -328,6 +330,8 @@ namespace TdV2
 					outWarped.at(x, y) = val;
 					if (!footprintHasNonFinite(ix0 - 1, iy0 - 1, ix0 + 2, iy0 + 2))
 						outValid[static_cast<size_t>(y) * w + x] = 1u;
+					else if (outNonFiniteCells != nullptr && cIdx < outNonFiniteCells->size())
+						(*outNonFiniteCells)[cIdx] = 1u;
 				}
 				else if (inBilinBounds)
 				{
@@ -339,6 +343,8 @@ namespace TdV2
 					++diag.borderBilinearPixels;
 					if (std::isfinite(bVal) && !footprintHasNonFinite(ix0, iy0, ix0 + 1, iy0 + 1))
 						outValid[static_cast<size_t>(y) * w + x] = 1u;
+					else if (outNonFiniteCells != nullptr && cIdx < outNonFiniteCells->size())
+						(*outNonFiniteCells)[cIdx] = 1u;
 				}
 				else
 				{
@@ -2001,6 +2007,18 @@ namespace TdV2
 			std::vector<WarpedRef> refs;
 			refs.reserve(refSpecs.size());
 			std::vector<uint8_t> nonFiniteCellFlag(numCells, 0u);
+			for (int y = active.y0; y < active.y1; ++y)
+			{
+				const int cy = (std::min)(res.cellsH - 1, y / cellPx);
+				for (int x = active.x0; x < active.x1; ++x)
+				{
+					if (!std::isfinite(curClean.at(x, y)))
+					{
+						const int cx = (std::min)(res.cellsW - 1, x / cellPx);
+						nonFiniteCellFlag[static_cast<size_t>(cy) * res.cellsW + cx] = 1u;
+					}
+				}
+			}
 
 			for (const RefSpec& spec : refSpecs)
 			{
@@ -2016,21 +2034,6 @@ namespace TdV2
 					cfg_.enableSmoothWarpVectors,
 					(cfg_.preset == Preset::RealTime) && cfg_.enableBilinearHardwareWarp);
 				res.borderBilinearPixels += wDiag.borderBilinearPixels;
-				if (wDiag.nonFinitePixels > 0)
-				{
-					for (int y = active.y0; y < active.y1; ++y)
-					{
-						const int cy = (std::min)(res.cellsH - 1, y / cellPx);
-						for (int x = active.x0; x < active.x1; ++x)
-						{
-							if (!std::isfinite(spec.cleanPlane->at(x, y)))
-							{
-								const int cx = (std::min)(res.cellsW - 1, x / cellPx);
-								nonFiniteCellFlag[static_cast<size_t>(cy) * res.cellsW + cx] = 1u;
-							}
-						}
-					}
-				}
 				wr.bands = DecomposeActiveBands(wr.clean, active, standIns, useHalfLowSplit);
 				wr.motionGate = EvaluateCameraRelativeMotionGate(
 					*spec.motion, standIns, cfg_.enableHardFbOcclusionGate, spec.frameSpan,

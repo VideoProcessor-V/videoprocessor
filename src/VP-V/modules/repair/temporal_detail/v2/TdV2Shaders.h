@@ -6481,7 +6481,7 @@ bool deferSmoothGuard = (u_smooth_guard > 0.5);
 vec4 p4Focus = texelFetch(cell_focus, cell, 0);
 int p4FocusBits = int(round(p4Focus.x));
 bool cellIsFace = (p4Focus.w > 0.5);
-bool cellNonFinGuard = ((p4FocusBits & (32 | 128)) != 0);
+bool cellNonFinGuard = ((p4FocusBits & (32 | 128)) != 0) || (texelFetch(cell_diag_flags, cell, 0).y > 0.5);
 bool cellBokehSkipGuard = (u_skip_fine_in_bokeh > 0.5) && ((p4FocusBits & 64) != 0);
 
 // Pass 3A Phase A + Speedup #4 (BLOCKER-C FXC cs_5_0 X3663 safe!):
@@ -7223,7 +7223,8 @@ if (tid < 9)
 if (tid == 0)
 {
     vec4 sgF = texelFetch(cell_focus, ivec2(wgCx, wgCy), 0);
-    td_sg_face = ((sgF.w > 0.5) || ((int(round(sgF.x)) & (32 | 128)) != 0)) ? 1.0 : 0.0;
+    bool sgNf = (texelFetch(cell_diag_flags, ivec2(wgCx, wgCy), 0).y > 0.5);
+    td_sg_face = ((sgF.w > 0.5) || ((int(round(sgF.x)) & (32 | 128)) != 0) || sgNf) ? 1.0 : 0.0;
 }
 memoryBarrierShared();
 barrier();
@@ -7256,7 +7257,8 @@ if (td_sg_face > 0.5)
 int cx = min(TD_CW - 1, p.x / TD_CELL_PX);
 int cy = min(TD_CH - 1, p.y / TD_CELL_PX);
 vec4 sgF = texelFetch(cell_focus, ivec2(cx, cy), 0);
-if (sgF.w > 0.5 || ((int(round(sgF.x)) & (32 | 128)) != 0))
+bool sgNf = (texelFetch(cell_diag_flags, ivec2(cx, cy), 0).y > 0.5);
+if (sgF.w > 0.5 || ((int(round(sgF.x)) & (32 | 128)) != 0) || sgNf)
 {
     imageStore(out_y, p, vec4(curOut, 0.0, 0.0, 0.0));
     return;
@@ -7315,7 +7317,9 @@ int ax1 = int(round(u_ax1));
 int ay1 = int(round(u_ay1));
 bool validRect = (ax1 > ax0) && (ay1 > ay0);
 bool shadowMode = (u_shadow_mode > 0.5);
-bool cellIsFace = (texelFetch(cell_focus, cell, 0).w > 0.5);
+vec4 lmF = texelFetch(cell_focus, cell, 0);
+bool cellIsFace = (lmF.w > 0.5);
+bool cellNonFinGuard = ((int(round(lmF.x)) & (32 | 128)) != 0) || (texelFetch(cell_diag_flags, cell, 0).y > 0.5);
 
 uint pxBits = 0u;
 int subTiles = (TD_CELL_PX + 15) / 16;
@@ -7338,7 +7342,7 @@ for (int subY = 0; subY < subTiles; ++subY)
         bool badRecOrClean = td_is_bad(rawRec) || td_is_bad(rawClean);
         float recV = td_is_bad(rawRec) ? 0.0 : rawRec;
         float cleanV = td_is_bad(rawClean) ? 0.0 : rawClean;
-        if (!inAct || cellIsFace)
+        if (!inAct || cellIsFace || cellNonFinGuard)
         {
             if (inAct && badRecOrClean)
                 pxBits |= 4u;
@@ -7497,7 +7501,7 @@ vec2 td_sample_coded_delta_sited(ivec2 dp, out int diagFlags)
 
 #if defined(TD_CHROMA_APPLY_HAS_VETO) && TD_CHROMA_APPLY_HAS_VETO
     bool vDefocLowOnly = false;
-    if (u_has_face_mask > 0.5 || u_has_cell_prior > 0.5)
+    if (u_has_face_mask > 0.5 || u_has_cell_prior > 0.5 || u_has_warp_diag > 0.5)
     {
         float vlx = (float(dp.x) + 0.5) * float(TD_DSUB_X) - 0.5 + u_dshift_x;
         float vly = (float(dp.y) + 0.5) * float(TD_DSUB_Y) - 0.5 + u_dshift_y;
@@ -7506,9 +7510,16 @@ vec2 td_sample_coded_delta_sited(ivec2 dp, out int diagFlags)
         ivec2 vcell = ivec2(vcx, vcy);
         if (u_has_face_mask > 0.5 && texelFetch(face_mask, vcell, 0).x > 0.5)
             return vec2(0.0);
+        if (u_has_warp_diag > 0.5 && ((int(round(texelFetch(warp_diag, vcell, 0).y)) & (7 | 16 | 32)) != 0))
+            return vec2(0.0);
         if (u_has_cell_prior > 0.5)
         {
-            int vBits = int(round(texelFetch(cell_prior, vcell, 0).y));
+            vec4 vPrior = texelFetch(cell_prior, vcell, 0);
+            if (td_is_bad(vPrior.x) || (vPrior.x < 0.0) ||
+                (u_cell_prior_has_cr_grain > 0.5 && (td_is_bad(vPrior.w) || (vPrior.w < 0.0))) ||
+                (u_cell_prior_has_step_scale > 0.5 && (td_is_bad(vPrior.z) || !(vPrior.z > 0.0))))
+                return vec2(0.0);
+            int vBits = int(round(vPrior.y));
             bool vFocus = ((vBits & 1) != 0);
             bool vDefoc = ((vBits & 2) != 0);
             if (vFocus || (vDefoc && u_bokeh_mode < 0.5))

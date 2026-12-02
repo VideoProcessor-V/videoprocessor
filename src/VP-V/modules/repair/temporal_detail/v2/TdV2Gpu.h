@@ -5668,13 +5668,14 @@ namespace Gpu
 				lmHdr += Shaders::kCoreHelpers;
 				lmHdr += Shaders::kPass4ApplyLmOnlyHeader;
 
-				pl_shader_desc dlm[8] = {};
+				pl_shader_desc dlm[9] = {};
 				int nDlm = 0;
 				dlm[nDlm++] = VpvGpu::Sampled("rec_y", p.recYTex);
 				if (!sameCleanRec)
 					dlm[nDlm++] = VpvGpu::Sampled("cur_clean", p.curCleanTex);
 				dlm[nDlm++] = VpvGpu::Sampled("delta_in", dstOutDelta);
 				dlm[nDlm++] = VpvGpu::Sampled("cell_focus", sc.cellFocus);
+				dlm[nDlm++] = VpvGpu::Sampled("cell_diag_flags", dstDiagFlags);
 				if (p4WriteOutClean)
 					dlm[nDlm++] = VpvGpu::Storage("out_clean", dstOutClean);
 				if (p4WriteCarryClean)
@@ -5716,13 +5717,14 @@ namespace Gpu
 				p4Hdr += Shaders::kCoreHelpers;
 				p4Hdr += Shaders::kPass4FusedApplyGuardHeader;
 
-				pl_shader_desc d4[10] = {};
+				pl_shader_desc d4[11] = {};
 				int nD4 = 0;
 				d4[nD4++] = VpvGpu::Sampled("rec_y", p.recYTex);
 				d4[nD4++] = VpvGpu::Sampled("cur_clean", sameCleanRec ? sc.motionGate : p.curCleanTex);
 				d4[nD4++] = VpvGpu::Sampled("delta_tex", dstOutDelta);
 				d4[nD4++] = VpvGpu::Sampled("cell_prior", cellPriorTex);
 				d4[nD4++] = VpvGpu::Sampled("cell_focus", sc.cellFocus);
+				d4[nD4++] = VpvGpu::Sampled("cell_diag_flags", dstDiagFlags);
 				if (p4HasTdMaps)
 					d4[nD4++] = VpvGpu::Sampled("td_maps_in", dstTdMaps);
 				if (p4WriteOutClean)
@@ -5759,10 +5761,11 @@ namespace Gpu
 			if (runSmoothGuard)
 			{
 				std::string sgHdr = staticGeom + Shaders::kCoreHelpers + Shaders::kPass4SmoothGuardHeader;
-				pl_shader_desc dsg[4] = {
+				pl_shader_desc dsg[5] = {
 					VpvGpu::Sampled("cand_fdiff", p4SmoothTex),
 					VpvGpu::Sampled("guard_cell", dstGuardCell),
 					VpvGpu::Sampled("cell_focus", sc.cellFocus),
+					VpvGpu::Sampled("cell_diag_flags", dstDiagFlags),
 					VpvGpu::Storage("out_y", dstOutY)
 				};
 				pl_shader_var vsg[4] = {
@@ -5773,7 +5776,7 @@ namespace Gpu
 				};
 				const size_t shmemSg = 10u * sizeof(float);
 				if (!runPass("td_v2_p4b_smooth_guard", sgHdr, Shaders::kPass4SmoothGuardApply,
-				             dsg, 4, vsg, 4, fullGx, fullGy, 16, 16, shmemSg))
+				             dsg, 5, vsg, 4, fullGx, fullGy, 16, 16, shmemSg))
 				{
 					resetCarryIfActive();
 					return failCore("td_v2_p4b_smooth_guard dispatch failed", StandInKind::GpuDispatchFailed);
