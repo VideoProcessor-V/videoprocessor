@@ -7167,6 +7167,59 @@ namespace
 				"W6-4a: explicit analysis_lane=on must reload cleanly into expert.analysis_lane");
 		}
 	}
+
+	// C2 H-3 (HIGH-3): upscale_sharp, upscale_safe, and upscale_sharp_antiring on VP-V > Scaling > Advanced
+	// are shared by scaling.output (adaptive_upscale) and scaling.route_4k (upscale_route), so the card uses
+	// multi-master lock "adaptive_upscale|upscale_route": enabled when EITHER is on, disabled when BOTH are off.
+	void testHybridUpscalerBranchControlsFollowAdaptiveUpscaleOrRoute()
+	{
+		QTemporaryDir dir;
+		const QString path = WriteFixture(dir,
+			"[vprenderer]\nadaptive_upscale: off\nupscale_route: off\n"
+			"[queue]\ntarget_latency_ms: 250\n");
+		ConfigEditorWindow window(path, 0, true);
+		QCoreApplication::processEvents();
+
+		auto* adaptiveUpscale = control<QComboBox>(window, Vpv::ObjectName("scaling.adaptive_upscale"));
+		auto* upscaleRoute = control<QComboBox>(window, Vpv::ObjectName("scaling.upscale_route"));
+		auto* upscaleSharp = control<QComboBox>(window, Vpv::ObjectName("scaling.upscale_sharp"));
+		auto* upscaleSafe = control<QComboBox>(window, Vpv::ObjectName("scaling.upscale_safe"));
+		auto* upscaleSharpAr = control<QDoubleSpinBox>(window, Vpv::ObjectName("scaling.upscale_sharp_antiring"));
+
+		// Verify stale 4K-route-only copy is gone from the antiring tooltip.
+		require(!upscaleSharpAr->toolTip().contains(QStringLiteral("active when 4K route pre-render upscale is on")),
+			"C2 H-3: upscale_sharp_antiring tooltip must no longer claim 4K-route-only activation");
+		require(upscaleSharpAr->toolTip().contains(QStringLiteral("grain-aware upscale or 4K route pre-render upscale")),
+			"C2 H-3: upscale_sharp_antiring tooltip must name both adaptive_upscale and upscale_route");
+
+		// Negative control 1: both off -> all three branch controls disabled.
+		require(!upscaleSharp->isEnabled() && !upscaleSafe->isEnabled() && !upscaleSharpAr->isEnabled(),
+			"C2 H-3 negative control: all three branch controls must be disabled when both adaptive_upscale and upscale_route are off");
+
+		// Positive control 1: adaptive_upscale = on, upscale_route = off -> all three branch controls enabled!
+		adaptiveUpscale->setCurrentIndex(adaptiveUpscale->findData(QStringLiteral("on")));
+		QCoreApplication::processEvents();
+		require(upscaleSharp->isEnabled() && upscaleSafe->isEnabled() && upscaleSharpAr->isEnabled(),
+			"C2 H-3: all three branch controls must be enabled when adaptive_upscale=on and upscale_route=off");
+
+		// Negative control 2: turning adaptive_upscale back off re-disables all three controls.
+		adaptiveUpscale->setCurrentIndex(adaptiveUpscale->findData(QStringLiteral("off")));
+		QCoreApplication::processEvents();
+		require(!upscaleSharp->isEnabled() && !upscaleSafe->isEnabled() && !upscaleSharpAr->isEnabled(),
+			"C2 H-3: all three branch controls must re-disable when both adaptive_upscale and upscale_route return to off");
+
+		// Positive control 2: upscale_route = rebased_only, adaptive_upscale = off -> all three branch controls enabled!
+		upscaleRoute->setCurrentIndex(upscaleRoute->findData(QStringLiteral("rebased_only")));
+		QCoreApplication::processEvents();
+		require(upscaleSharp->isEnabled() && upscaleSafe->isEnabled() && upscaleSharpAr->isEnabled(),
+			"C2 H-3: all three branch controls must be enabled when upscale_route=rebased_only and adaptive_upscale=off");
+
+		// Turning upscale_route back off re-disables all three controls.
+		upscaleRoute->setCurrentIndex(upscaleRoute->findData(QStringLiteral("off")));
+		QCoreApplication::processEvents();
+		require(!upscaleSharp->isEnabled() && !upscaleSafe->isEnabled() && !upscaleSharpAr->isEnabled(),
+			"C2 H-3: all three branch controls must disable again when upscale_route returns to off");
+	}
 }
 
 // A2 (owner 11-29 ~11:00): testDejudderBoxPresetsAndMask moved here from Bill's ConfigEditorWindowTests.cpp; the three
@@ -7390,5 +7443,6 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: W23-CFG developer camera/skeleton controls, link warning, legacy Original greying, and inherited warp", testW23CfgDeveloperCameraSkeletonAndInheritedWarp);
 	failures += run("VP-V: W5-1a AA#3 ConfigFormApi::document() null before load, live after load, and safe after close", testW5Aa3ConfigFormApiDocumentNullBeforeLoadLiveAfterAndSafeOnClose);
 	failures += run("VP-V: W6-4a Core Settings UI polish, W4-6 defaults/statuses, and Rule Q-1 zero dead TD/SID controls", testW64aCoreSettingsUiPolishAndRuleQ1ZeroDeadControls);
+	failures += run("VP-V: C2 H-3 hybrid upscaler branch controls follow adaptive_upscale or upscale_route", testHybridUpscalerBranchControlsFollowAdaptiveUpscaleOrRoute);
 	return failures;
 }

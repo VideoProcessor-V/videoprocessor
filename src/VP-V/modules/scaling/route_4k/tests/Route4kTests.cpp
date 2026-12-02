@@ -2283,12 +2283,21 @@ namespace Route4kTestsNs
 			{
 				pl_gpu gpu = nullptr;
 				pl_dispatch dispatch = nullptr;
+				bool fieldAheadReady = false;
+				int fieldAheadCalls = 0;
 				WarpSegHost(pl_gpu g, pl_dispatch d) : gpu(g), dispatch(d) {}
 				pl_gpu Gpu() const override { return gpu; }
 				pl_dispatch Dispatch() override { return dispatch; }
 				void EngageFallback(const std::string&, const std::string&) override {}
 				void ReleaseFallback(const std::string&) override {}
-				bool FieldAhead(uint64_t, uint64_t, std::string& why) override { why = "test fallback to Path::Extra"; return false; }
+				bool FieldAhead(uint64_t, uint64_t, std::string& why) override
+				{
+					++fieldAheadCalls;
+					if (fieldAheadReady)
+						return true;
+					why = "test fallback to Path::Extra";
+					return false;
+				}
 				Field FieldOf(uint64_t) const override { return Field(); }
 				NextUpload Next() const override { return NextUpload(); }
 			};
@@ -2570,6 +2579,98 @@ namespace Route4kTestsNs
 			Assert::IsTrue(maxABDiff > 2e-3f,
 				(L"HIGH #3 negative control: frame B Path::Extra output must diverge from frame A (not inherit aSequence terms), diff=" +
 					std::to_wstring(maxABDiff)).c_str());
+
+			// (d) HIGH-1: with motionStrength == 1.0f, ScalingRoute4k is STATEFUL (StatelessNow() == false):
+			//     (d1) when FieldAhead returns false, ProcessedB falls back to Path::Extra (Role::B, NOT Role::A),
+			//          gates kP3AnalysisField acquire OFF (0 acquires, zero OwnerDeclined poison), and does NOT
+			//          poison frame 31's subsequent ProcessedA (which acquires P3 and produces motion-adapted output);
+			//     (d2) when FieldAhead returns true, ProcessedB runs ProcessBAsA (Path::Main on seq 41), acquires P3,
+			//          caches motion-adapted B as Role::A, and frame 41's subsequent ProcessedA reuses that exact entry!
+			fc.seq = 30;
+			fc.nextSeq = 31;
+			Vpv::Hub::RecordCurrentFrame(fc);
+			seg.PlanRoute4k("always_4k", "lanczos3", "hermite", 0.0, 1, sw, sh, targetCrop, dw, dh, false, src.crop, &adOn, 1.0f / 24.0f);
+			segHost.fieldAheadReady = false;
+			segHost.fieldAheadCalls = 0;
+			const EntranceSegment::OwnedEntrance* owned30 = seg.ProcessedA(src, 30u, 31u, &src);
+			Assert::IsNotNull(owned30);
+			p3AcquireCount = 0;
+			segHost.fieldAheadCalls = 0;
+			const EntranceSegment::OwnedEntrance* owned31Extra = seg.ProcessedB(src, 31u, 30u);
+			Assert::IsNotNull(owned31Extra);
+			Assert::AreEqual(1, segHost.fieldAheadCalls,
+				L"HIGH-1: motion-active Route4k must be stateful (StatelessNow()==false) and query FieldAhead");
+			Assert::AreEqual(0, p3AcquireCount,
+				L"HIGH-1: Path::Extra fallback after failed FieldAhead must gate kP3AnalysisField acquire OFF");
+			Assert::IsTrue(seg.BAsAFor() != 30u,
+				L"HIGH-1: failed FieldAhead must fall back to Role::B (never mark BAsAFor)");
+			std::vector<float> px31Extra;
+			Assert::IsTrue(DownloadFloats(gpu, owned31Extra->frame.planes[0].texture, px31Extra));
+
+			// Frame 31's own ProcessedA must NOT reuse the un-motion-adapted Role::B entry: it acquires P3 and adapts!
+			fc.seq = 31;
+			fc.nextSeq = 32;
+			Vpv::Hub::RecordCurrentFrame(fc);
+			const EntranceSegment::OwnedEntrance* owned31Main = seg.ProcessedA(src, 31u, 32u, &src);
+			Assert::IsNotNull(owned31Main);
+			Assert::IsTrue(owned31Main != owned31Extra,
+				L"HIGH-1: Role::B fallback must not poison Role::A for frame 31's own draw");
+			Assert::IsTrue(p3AcquireCount >= 1,
+				L"HIGH-1: frame 31's own ProcessedA must acquire kP3AnalysisField and apply motion adaptation");
+			std::vector<float> px31Main;
+			Assert::IsTrue(DownloadFloats(gpu, owned31Main->frame.planes[0].texture, px31Main));
+			float max31ExtraVsMainDiff = 0.0f;
+			for (int y = 8; y < dh - 8; ++y)
+				for (int x = dw / 2 + 8; x < dw - 8; ++x)
+				{
+					const size_t i = static_cast<size_t>(y) * dw + x;
+					max31ExtraVsMainDiff = (std::max)(max31ExtraVsMainDiff, std::fabs(px31Main[i] - px31Extra[i]));
+				}
+			Assert::IsTrue(max31ExtraVsMainDiff > 2e-3f,
+				(L"HIGH-1 negative control: frame 31 Main motion-adapted right half must diverge from Path::Extra fallback, diff=" +
+					std::to_wstring(max31ExtraVsMainDiff)).c_str());
+
+			// (d2) FieldAhead succeeds -> ProcessBAsA runs for frame 41, acquires P3, caches motion-adapted B as Role::A!
+			fc.seq = 40;
+			fc.nextSeq = 41;
+			Vpv::Hub::RecordCurrentFrame(fc);
+			segHost.fieldAheadReady = true;
+			const EntranceSegment::OwnedEntrance* owned40 = seg.ProcessedA(src, 40u, 41u, &src);
+			Assert::IsNotNull(owned40);
+			p3AcquireCount = 0;
+			segHost.fieldAheadCalls = 0;
+			const EntranceSegment::OwnedEntrance* owned41BAsA = seg.ProcessedB(src, 41u, 40u);
+			Assert::IsNotNull(owned41BAsA);
+			Assert::AreEqual(1, segHost.fieldAheadCalls,
+				L"HIGH-1: stateful motion-active ProcessedB must call FieldAhead");
+			Assert::AreEqual(40ull, seg.BAsAFor(),
+				L"HIGH-1: succeeded FieldAhead must run ProcessBAsA and record BAsAFor=40");
+			Assert::IsTrue(p3AcquireCount >= 1,
+				L"HIGH-1: ProcessBAsA must acquire kP3AnalysisField for ahead frame 41");
+			std::vector<float> px41BAsA;
+			Assert::IsTrue(DownloadFloats(gpu, owned41BAsA->frame.planes[0].texture, px41BAsA));
+			float max41RightErrSafe = 0.0f, max41RightDiffNoMotion = 0.0f;
+			for (int y = 8; y < dh - 8; ++y)
+				for (int x = dw / 2 + 8; x < dw - 8; ++x)
+				{
+					const size_t i = static_cast<size_t>(y) * dw + x;
+					max41RightErrSafe = (std::max)(max41RightErrSafe, std::fabs(px41BAsA[i] - safePx[i]));
+					max41RightDiffNoMotion = (std::max)(max41RightDiffNoMotion, std::fabs(px41BAsA[i] - noMotionPx[i]));
+				}
+			Assert::IsTrue(max41RightErrSafe <= 2e-4f && max41RightDiffNoMotion > 2e-3f,
+				(L"HIGH-1: Role::A from ProcessBAsA must carry motion-adapted B (safe on fast right half), errSafe=" +
+					std::to_wstring(max41RightErrSafe) + L" diffNoMotion=" + std::to_wstring(max41RightDiffNoMotion)).c_str());
+
+			// Frame 41's own ProcessedA reuses the exact Role::A ring entry with 0 extra P3 acquires!
+			const int p3BeforeReuse = p3AcquireCount;
+			fc.seq = 41;
+			fc.nextSeq = 42;
+			Vpv::Hub::RecordCurrentFrame(fc);
+			const EntranceSegment::OwnedEntrance* reused41 = seg.ProcessedA(src, 41u, 42u, &src);
+			Assert::IsTrue(reused41 == owned41BAsA,
+				L"HIGH-1: frame 41 ProcessedA must reuse motion-adapted Role::A entry produced by ProcessBAsA");
+			Assert::AreEqual(p3BeforeReuse, p3AcquireCount,
+				L"HIGH-1: Role::A reuse must not re-run Route4k or re-acquire P3");
 		}
 	};
 }

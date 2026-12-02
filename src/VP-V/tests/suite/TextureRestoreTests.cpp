@@ -2562,10 +2562,14 @@ namespace TextureRestoreTestsNs
 			}
 		}
 
-		// Audit CRITICAL #2 + HIGH #5 (B7 M-2 / RP-04): production path with upstreamModified = true on a 0.5x rebased,
-		// letterbox-cropped frame runs intentional on-plane GrainSplit honoring PictureBounds, counting as healthy hits
-		// (never permanently engaging "product.texture_restore" fallback), actively restoring interior texture, and
-		// keeping bars bit-exact with zero bar-level bleed.
+		// Audit CRITICAL #2 + HIGH-2 (B7 M-2 / RP-04): purely rebased (upstreamProcessed=false, upstreamModified=true,
+		// fieldScale=0.5) letterbox-cropped frame:
+		//  (a) with memo==nullptr, runs visible on-plane GrainSplit fallback honoring PictureBounds and ArenaRequests
+		//      (honestly counted in P11EnergyFallbacks, never silently claimed as a hit), restores active interior,
+		//      and keeps bars bit-exact with zero bar-level bleed;
+		//  (b) with shared post-rebase P10 on memo, acquires shared P10 FIRST (2 hits, 0 fallbacks);
+		//  (c) negative control with upstreamProcessed=true + rescaled (deband/pulse + rebase), declines P10/P11
+		//      visibly and holds exact neutral unit gain (never re-estimating grain from a processed plane).
 		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreUpstreamModifiedRebasedCroppedRestoresActiveOnly)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -2610,7 +2614,8 @@ namespace TextureRestoreTestsNs
 				return o;
 			};
 
-			auto runUpstreamMod = [&](double barLevel, bool useCrop, Image& outImg, Image& srcImg) {
+			auto runUpstreamMod = [&](double barLevel, bool useCrop, Image& outImg, Image& srcImg,
+				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>* arena = nullptr) {
 				const Image f0 = stamp(sharpFull, barLevel);
 				const Image f1 = stamp(coarseFull, barLevel);
 				srcImg = f1;
@@ -2624,16 +2629,23 @@ namespace TextureRestoreTestsNs
 				p0.sceneReader = p1.sceneReader = &NoCutReader;
 				p0.fieldScale = p0.fieldScaleX = 0.5;
 				p1.fieldScale = p1.fieldScaleX = 0.5;
+				p0.arena = p1.arena = arena;
 				if (useCrop) { p0.picture = picRect; p1.picture = picRect; }
 
 				pl_frame o0{}, o1{};
+				if (arena) arena->BeginFrame();
 				Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, LumaFrame(t0.tex), p0, o0, true), Wide(mod.mod.LastError()).c_str());
+				if (arena) arena->BeginFrame();
 				Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, LumaFrame(t1.tex), p1, o1, true), Wide(mod.mod.LastError()).c_str());
 				Assert::IsTrue(o1.planes[0].texture != t1.tex,
-					L"upstreamModified=true on rebased cropped plane must actively restore (never neutral pass-through)");
-				Assert::AreEqual(2ull, mod.mod.P11EnergyHits(), L"healthy rebased on-plane GrainSplit counts as band-energy hits");
-				Assert::AreEqual(0ull, mod.mod.P11EnergyFallbacks(), L"healthy rebased on-plane GrainSplit must not permanently engage product fallback");
-				Assert::IsTrue(mod.mod.LastP11EnergyFallback().empty(), L"healthy rebased on-plane GrainSplit clears lastP11EnergyFallback");
+					L"rebased cropped plane without shared P10 must actively restore via visible on-plane fallback");
+				Assert::AreEqual(0ull, mod.mod.P11EnergyHits(),
+					L"rebased on-plane GrainSplit fallback with memo==nullptr must not silently claim P11/P10 hits");
+				Assert::AreEqual(2ull, mod.mod.P11EnergyFallbacks(),
+					L"rebased on-plane GrainSplit fallback with memo==nullptr must record 2 visible fallbacks");
+				Assert::IsTrue(mod.mod.LastP11EnergyFallback().find("on-plane GrainSplit fallback") != std::string::npos,
+					L"rebased on-plane GrainSplit fallback must record non-empty fallback reason");
+				if (arena) Assert::IsFalse(mod.mod.ScratchShort(), L"arena-backed rebased fallback has zero scratch shortage");
 				outImg = Download(gpu, o1.planes[0].texture);
 			};
 
@@ -2669,6 +2681,23 @@ namespace TextureRestoreTestsNs
 			runUpstreamMod(64.0, true, outDark, srcDark);
 			runUpstreamMod(512.0, true, outBright, srcBright);
 
+			// Arena accounting check (HIGH-2): TextureRestore::ArenaRequests covers localSplit working textures cleanly.
+			{
+				VpSkeleton::PlTexBackend backend(gpu);
+				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+				const auto reqs = TextureRestore::ArenaRequests(gpu, W, H);
+				Assert::IsFalse(reqs.empty(), L"TextureRestore::ArenaRequests returns mapped arena shapes");
+				Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(reqs, VpSkeleton::Tier::T2)), L"arena reserve");
+				Image outArena, srcArena;
+				runUpstreamMod(64.0, true, outArena, srcArena, &arena);
+				Assert::AreEqual(uint64_t(0), arena.Exhausted(), L"arena-backed localSplit fallback never exhausts");
+				Assert::AreEqual(uint64_t(0), arena.Shed(), L"arena-backed localSplit fallback is not shed at T2");
+				Assert::IsTrue(arena.Acquired() > 0, L"arena-backed localSplit fallback actually acquires scratch textures");
+				Assert::IsFalse(arena.FrameDecision().engaged, L"scratch_arena remains released");
+				Assert::AreEqual(0.0, MaxAbsDiff(outArena, outDark), 0.0, L"arena-backed rebased fallback matches private output bit-for-bit");
+				arena.Release();
+			}
+
 			double maxBarDiff = 0.0, maxInteriorBleed = 0.0, maxInteriorRestore = 0.0;
 			for (int y = 0; y < H; ++y)
 				for (int x = 0; x < W; ++x)
@@ -2684,9 +2713,59 @@ namespace TextureRestoreTestsNs
 						maxInteriorRestore = (std::max)(maxInteriorRestore, std::fabs(outDark.at(x, y) - srcDark.at(x, y)));
 					}
 				}
-			Assert::AreEqual(0.0, maxBarDiff, 0.0, L"upstreamModified rebased letterbox bars remain bit-exact");
-			Assert::AreEqual(0.0, maxInteriorBleed, 0.05, L"upstreamModified rebased active interior has zero bar bleed");
-			Assert::IsTrue(maxInteriorRestore > 0.5, L"upstreamModified rebased active interior restores > 0.5 code");
+			Assert::AreEqual(0.0, maxBarDiff, 0.0, L"rebased letterbox bars remain bit-exact");
+			Assert::AreEqual(0.0, maxInteriorBleed, 0.05, L"rebased active interior has zero bar bleed");
+			Assert::IsTrue(maxInteriorRestore > 0.5, L"rebased active interior restores > 0.5 code");
+
+			// (b) Shared post-rebase P10 on memo + (c) upstreamProcessed=true negative control (deband/pulse + rebase).
+			{
+				const Image f0 = stamp(sharpFull, 64.0);
+				const Image f1 = stamp(coarseFull, 64.0);
+				TexGuard t0(gpu, UploadLuma(gpu, f0));
+				TexGuard t1(gpu, UploadLuma(gpu, f1));
+				Assert::IsTrue(t0.tex && t1.tex);
+
+				P11MemoRig rig(gpu);
+				const pl_frame pf0 = LumaFrame(t0.tex), pf1 = LumaFrame(t1.tex);
+				const double cu = VpvGpu::CodeUnit(t0.tex, pf0.repr.bits, 10);
+				const double trScale = TextureRestore::Scale(H);
+				rig.OfferP10(dev.dispatch, 3201u, t0.tex, cu, trScale, 0, y0, W, y1);
+				rig.OfferP10(dev.dispatch, 3202u, t1.tex, cu, trScale, 0, y0, W, y1);
+
+				// (b) Purely rebased (upstreamProcessed=false, upstreamModified=true, fieldScale=0.5) queries shared P10 FIRST.
+				ModGuard modShared(gpu);
+				TextureRestore::Params ps0 = Frame(3201u, 2.0);
+				TextureRestore::Params ps1 = Frame(3202u, 2.0);
+				ps0.sceneReader = ps1.sceneReader = &NoCutReader;
+				ps0.fieldScale = ps0.fieldScaleX = 0.5;
+				ps1.fieldScale = ps1.fieldScaleX = 0.5;
+				ps0.picture = ps1.picture = picRect;
+				ps0.memo = ps1.memo = &rig.memo;
+				pl_frame os0{}, os1{};
+				Assert::IsTrue(modShared.mod.Apply(gpu, dev.dispatch, pf0, ps0, os0, true), Wide(modShared.mod.LastError()).c_str());
+				Assert::IsTrue(modShared.mod.Apply(gpu, dev.dispatch, pf1, ps1, os1, true), Wide(modShared.mod.LastError()).c_str());
+				Assert::IsTrue(os1.planes[0].texture != t1.tex, L"shared post-rebase P10 actively restores");
+				Assert::AreEqual(2ull, modShared.mod.P11EnergyHits(), L"shared post-rebase P10 counts 2 energy hits");
+				Assert::AreEqual(0ull, modShared.mod.P11EnergyFallbacks(), L"shared post-rebase P10 records 0 fallbacks");
+				Assert::IsTrue(modShared.mod.LastP11EnergyFallback().empty(), L"shared post-rebase P10 clears fallback reason");
+
+				// (c) Negative control: upstreamProcessed=true + rescaled (deband/pulse + rebase) declines visibly
+				//     even when memo offers P10, never re-estimating grain from a processed plane and holding neutral gain.
+				ModGuard modProc(gpu);
+				TextureRestore::Params pp0 = ps0, pp1 = ps1;
+				pp0.upstreamProcessed = pp1.upstreamProcessed = true;
+				pl_frame op0{}, op1{};
+				Assert::IsTrue(modProc.mod.Apply(gpu, dev.dispatch, pf0, pp0, op0, true), Wide(modProc.mod.LastError()).c_str());
+				Assert::IsTrue(modProc.mod.Apply(gpu, dev.dispatch, pf1, pp1, op1, true), Wide(modProc.mod.LastError()).c_str());
+				Assert::IsTrue(op0.planes[0].texture == t0.tex && op1.planes[0].texture == t1.tex,
+					L"upstreamProcessed=true + rescaled must hold exact neutral pass-through (0 GPU passes)");
+				Assert::AreEqual(0ull, modProc.mod.P11EnergyHits(), L"upstreamProcessed=true + rescaled must record 0 P11/P10 hits");
+				Assert::AreEqual(2ull, modProc.mod.P11EnergyFallbacks(), L"upstreamProcessed=true + rescaled must record 2 visible fallbacks");
+				Assert::IsTrue(modProc.mod.LastP11EnergyFallback().find("deband/pulse") != std::string::npos,
+					L"upstreamProcessed=true + rescaled records deband/pulse decline reason");
+				Assert::AreEqual(0.0, MaxAbsDiff(Download(gpu, op1.planes[0].texture), f1), 0.0,
+					L"upstreamProcessed=true + rescaled output is bit-identical to input");
+			}
 
 			// Same-input negative control (uncropped): omitting PictureBounds bleeds bar level across boundary.
 			Image uncroppedDark, dummyA, uncroppedBright, dummyB;
