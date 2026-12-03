@@ -9,7 +9,6 @@
 // using-declarations for upstream's depth/rate helpers and VP's OWN copy of the two thresholds
 // the VP backlog rule uses (so upstream's later threshold changes - e.g. v1.4.02's depth-scaled
 // stale age - change only the upstream policy, never VP's).
-// Callers that still say AlphaQueuePolicy::X get these through AlphaQueuePolicyVpCompat.h.
 
 #include <VP-V/core/OnePole.h>
 #include <VP-V/core/RateBounds.h>

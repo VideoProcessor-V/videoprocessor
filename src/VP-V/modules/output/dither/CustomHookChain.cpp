@@ -97,23 +97,6 @@ namespace CustomHookChain
         }
     }
 
-    std::vector<ConfiguredShaderRule> SelectRules(
-        const std::vector<ConfiguredShaderRule>& selection)
-    {
-        std::vector<ConfiguredShaderRule> rules;
-        for (const ConfiguredShaderRule& rule : selection)
-            if (!rule.nls && !rule.none && !rule.filename.empty())
-                rules.push_back(rule);
-        std::stable_sort(rules.begin(), rules.end(),
-            [](const ConfiguredShaderRule& a, const ConfiguredShaderRule& b)
-            {
-                if (a.profileSelectionOrder != b.profileSelectionOrder)
-                    return a.profileSelectionOrder < b.profileSelectionOrder;
-                return a.stageOrder < b.stageOrder;
-            });
-        return rules;
-    }
-
     std::vector<VpvConfiguredShaderRule> SelectVpvRules(
         const std::vector<VpvConfiguredShaderRule>& selection)
     {
@@ -156,15 +139,6 @@ namespace CustomHookChain
             return false;
         }
         return true;
-    }
-
-    std::string TemplateKey(const std::string& source, const TemplateValues& values)
-    {
-        std::string key;
-        for (const BuiltIn& builtIn : BuiltIns(values))
-            if (source.find(Token(builtIn.name)) != std::string::npos)
-                key += std::string(builtIn.name) + "=" + builtIn.value + ";";
-        return key;
     }
 
     // ApplyHookParameters and SetHookParameter: inline in CustomHookParameters.h (moved verbatim, GRANT #11b).

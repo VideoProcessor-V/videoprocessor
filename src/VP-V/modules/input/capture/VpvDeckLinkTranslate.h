@@ -40,7 +40,6 @@ DisplayModeSharedPtr TranslateDeckLinkDisplayMode(
 	BMDTimeScale timeScale,
 	BMDFieldDominance dominance);
 DisplayModeSharedPtr TranslateDeckLinkDisplayMode(IDeckLinkDisplayMode* mode);
-EOTF TranslateEOTF(LONGLONG electroOpticalTransferFuncValue, bool* reserved);
 ColorSpace Translate(
 	BMDColorspace colorSpace,
 	uint32_t verticalLines,

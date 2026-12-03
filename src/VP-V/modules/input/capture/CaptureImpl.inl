@@ -414,7 +414,7 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 
 	// Frames in flight (queue, de-judder next/ahead, filling, cadence repeat) + margin of 3;
 	// capped at 1 GB and a quarter of card memory; follows queue target.
-	const int slots = AlphaQueuePolicy::EarlyUploadSlots(
+	const int slots = VpQueueRules::EarlyUploadSlots(
 		self.earlyUploadQueueTarget.load(std::memory_order_acquire));
 	EarlyUploadPolicy::Input guard;
 	guard.mode = self.earlyWanted.load(std::memory_order_acquire)

@@ -51,8 +51,6 @@ namespace CustomHookChain
 
     // Rules this chain owns, in execution order. Like the madVR path, the
     // profile list order leads and the per-rule stage order breaks ties.
-    std::vector<ConfiguredShaderRule> SelectRules(
-        const std::vector<ConfiguredShaderRule>& selection);
     std::vector<VpvConfiguredShaderRule> SelectVpvRules(
         const std::vector<VpvConfiguredShaderRule>& selection);
 
@@ -67,11 +65,6 @@ namespace CustomHookChain
 
     bool ApplyTemplates(std::string& source, const TemplateValues& values,
         const std::map<std::string, std::string>& parameters, std::string& reason);
-
-    // Identifies the built-in template values a shader source depends on, so
-    // unrelated changes (for example source size for an OUTPUT hook) never
-    // rebuild it and discard its storage textures.
-    std::string TemplateKey(const std::string& source, const TemplateValues& values);
 
     // ApplyHookParameters, SetHookParameter and HooksOutput (//!PARAM access on a parsed hook) are in the MFC-free
     // CustomHookParameters.h, included above (GRANT #11b: DitherNeedGpu.h's HookGuard uses them without this header).

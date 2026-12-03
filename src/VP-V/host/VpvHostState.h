@@ -70,7 +70,7 @@
 #include <VP-V/modules/input/capture/GpuCaptureUnpack.h>
 #include <VP-V/modules/input/capture/GpuRgbUnpack.h>
 #include <VP-V/modules/input/capture/UploadReuse.h>
-#include <VP-V/modules/input/queue_timing/AlphaQueuePolicyVpCompat.h>
+#include <VP-V/modules/input/queue_timing/VpQueueRules.h>
 #include <VP-V/modules/input/queue_timing/IngressPolicy.h>
 #include <VP-V/modules/input/queue_timing/IngressState.h>
 #include <VP-V/modules/input/queue_timing/PulldownDetector.h>

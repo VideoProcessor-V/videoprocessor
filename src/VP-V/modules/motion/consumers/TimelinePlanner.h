@@ -90,7 +90,7 @@ namespace VpMotion
 		double& vpOutputPhase = st.vpOutputPhase;
 		double& vpCaptureRateHz = st.vpCaptureRateHz;
 		bool& vpTimelineLogged = st.vpTimelineLogged;
-		AlphaQueuePolicy::TimelineQueueSteering& vpQueueSteering = st.vpQueueSteering;
+		VpQueueRules::TimelineQueueSteering& vpQueueSteering = st.vpQueueSteering;
 		uint64_t& vpQueueGeneration = st.vpQueueGeneration;
 		std::atomic<bool>& vpQueueErrorReset = st.vpQueueErrorReset;
 		std::vector<double>& motionOutputs = *plan.outputs;

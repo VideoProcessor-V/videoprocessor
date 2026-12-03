@@ -72,7 +72,6 @@
     <ClInclude Include="..\VP-V\core\lib\QueuedFrameStatistics.h" />
     <ClInclude Include="..\VP-V\modules\control\diagnostics\CrashState.h" />
     <ClInclude Include="..\VP-V\modules\control\diagnostics\DiagnosticHistory.h" />
-    <ClInclude Include="..\VP-V\modules\control\diagnostics\LogRollover.h" />
     <ClInclude Include="..\VP-V\modules\control\diagnostics\DiagnosticsAdapter.h" />
     <ClInclude Include="..\VP-V\modules\control\diagnostics\DiagnosticsReportRun.h" />
     <ClInclude Include="..\VP-V\modules\control\diagnostics\RendererDiagnosticCodes.h" />
@@ -217,7 +216,6 @@
     </ClCompile>
     <ClCompile Include="..\VP-V\modules\input\queue_timing\VpFixedBudgetPolicy.cpp" />
     <ClCompile Include="..\VP-V\modules\control\diagnostics\CrashState.cpp" />
-    <ClCompile Include="..\VP-V\modules\control\diagnostics\LogRollover.cpp" />
     <ClCompile Include="..\VP-V\modules\control\diagnostics\StateReport.cpp" />
     <ClCompile Include="..\VP-V\modules\control\diagnostics\StatusExtension.cpp" />
     <ClCompile Include="..\VP-V\abi\VpBuildIdentity.cpp" />

@@ -173,30 +173,6 @@ bool ReadVpvDeckLinkCaptureFormatPreferences(
 	return ReadDeckLinkCaptureFormatPreferences(config, preferences, error);
 }
 
-EOTF TranslateEOTF(LONGLONG electroOpticalTransferFuncValue, bool* reserved)
-{
-	if (reserved)
-		*reserved = false;
-
-	// CTA-861.3 EOTF values 0..3; reserved values 4..7 map to SDR and set *reserved
-	// (Bug hunt 2 L10: avoids rejecting the whole video state).
-	switch (electroOpticalTransferFuncValue)
-	{
-	case 0:
-		return EOTF::SDR;
-	case 1:
-		return EOTF::HDR;
-	case 2:
-		return EOTF::PQ;
-	case 3:
-		return EOTF::HLG;
-	}
-
-	if (reserved)
-		*reserved = true;
-	return EOTF::SDR;
-}
-
 ColorSpace Translate(
 	BMDColorspace colorSpace,
 	uint32_t verticalLines,

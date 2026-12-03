@@ -18,7 +18,7 @@
 // vsync output identity (CComPtr / swap-chain pointers, P5c), dejudderHoldLog (the diagnostics adapter),
 // the phase picture planes (Dejudder::Planes, GPU textures; drawn in place), the extras' stats (P5c).
 
-#include <VP-V/modules/input/queue_timing/AlphaQueuePolicyVpCompat.h>
+#include <VP-V/modules/input/queue_timing/VpQueueRules.h>
 #include <VP-V/modules/motion/estimation/MotionResyncReaders.h>
 #include <VP-V/modules/motion/consumers/InterpolationPolicy.h>
 #include <VP-V/modules/motion/consumers/InterpolationTimeline.h>
@@ -79,7 +79,7 @@ namespace VpMotion
 		bool vpTimelineLogged = false;   // engaged / released, logged on change
 		double vpCaptureRateHz = 0.0;     // the content rate the loop schedules with (film or measured capture)
 		float vpGapPhaseScale = 1.0f;     // Bug hunt 3 F5: a standalone gap pair's phases x the de-judder strength
-		AlphaQueuePolicy::TimelineQueueSteering vpQueueSteering;   // smoothed (queued - target) frames: the timeline's steering
+		VpQueueRules::TimelineQueueSteering vpQueueSteering;   // smoothed (queued - target) frames: the timeline's steering
 		uint64_t vpQueueGeneration = 0;   // the queue generation vpQueueSteering belongs to
 		std::atomic<bool> vpQueueErrorReset{ false };   // a backlog flush: the steering starts over
 		// The display rate the timeline schedules at: measured when known, else the monitor's.
