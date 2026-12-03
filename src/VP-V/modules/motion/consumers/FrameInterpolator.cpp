@@ -5,6 +5,7 @@
 #include <VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h>
 #include <VP-V/modules/repair/grain_split/BandMemo.h>
 #include <VP-V/core/GpuAttributionPl.h>
+#include <VP-V/core/ShaderHeaderCache.h>
 
 #include <VP-V/core/vprenderer/GrainPreserve.h>
 
@@ -580,17 +581,46 @@ if (q.x < size.x && q.y < size.y)
 			return k;
 		}
 
+		// Content-based lookup key for Plane() shader headers (replaces raw &header pointer keying).
+		struct PlaneHeaderKeyRef
+		{
+			uint32_t mask;
+			const std::string* base;
+		};
+
+		struct PlaneHeaderKey
+		{
+			uint32_t mask = 0u;
+			std::string base;
+			PlaneHeaderKey() = default;
+			explicit PlaneHeaderKey(const PlaneHeaderKeyRef& r) : mask(r.mask), base(*r.base) {}
+		};
+
+		struct PlaneHeaderKeyLess
+		{
+			using is_transparent = void;
+			bool operator()(const PlaneHeaderKey& a, const PlaneHeaderKey& b) const
+			{
+				return a.mask != b.mask ? a.mask < b.mask : a.base < b.base;
+			}
+			bool operator()(const PlaneHeaderKey& a, const PlaneHeaderKeyRef& b) const
+			{
+				return a.mask != b.mask ? a.mask < b.mask : a.base < *b.base;
+			}
+			bool operator()(const PlaneHeaderKeyRef& a, const PlaneHeaderKey& b) const
+			{
+				return a.mask != b.mask ? a.mask < b.mask : *a.base < b.base;
+			}
+		};
+
 		// Shared U2 emitter text for the fallback path when kBandMemo is unavailable/chroma.
 		const std::string& BandLowGlsl(int planeLines)
 		{
-			static std::mutex lock;
-			static std::map<int, std::string> cache;
-			std::lock_guard<std::mutex> guard(lock);
+			static Vpv::BasicShaderHeaderCache<int> cache;
 			const int key = planeLines > 2160 ? planeLines : 0;
-			auto it = cache.find(key);
-			if (it == cache.end())
-				it = cache.emplace(key, VpUnit::BandMemo::GlslOf(LowBandKey(planeLines, 0, 0))).first;
-			return it->second;
+			return cache.GetString(key, [&]() {
+				return VpUnit::BandMemo::GlslOf(LowBandKey(planeLines, 0, 0));
+			});
 		}
 
 		// Acquire shared kBandMemo GPU product for single-component luma plane; false = visible fallback reason in `why`.
@@ -938,23 +968,13 @@ if (q.x < size.x && q.y < size.y)
 		}
 		pl_custom_shader custom{};
 		custom.description = description;
-		const char* fullHeader = nullptr;
-		{
-			const uint32_t planeMask = (same ? 1u : 0u) | (sameLow ? 2u : 0u) | (hasBands ? 4u : 0u);
-			const std::pair<const void*, uint32_t> key(static_cast<const void*>(&header), planeMask);
-			static std::mutex cacheMutex;
-			static std::map<std::pair<const void*, uint32_t>, std::string> cache;
-			std::lock_guard<std::mutex> lock(cacheMutex);
-			auto it = cache.find(key);
-			if (it == cache.end())
-			{
-				std::string assembled = std::string(same ? "#define src_b src_a\n" : "") +
-					(sameLow ? "#define low_b low_a\n" : "") + header +
-					(hasBands ? std::string(GrainPreserve::CatmullGlsl()) + PRESERVE_HEADER : std::string());
-				it = cache.emplace(key, std::move(assembled)).first;
-			}
-			fullHeader = it->second.c_str();
-		}
+		static Vpv::BasicShaderHeaderCache<PlaneHeaderKey, PlaneHeaderKeyLess> planeHeaderCache;
+		const uint32_t planeMask = (same ? 1u : 0u) | (sameLow ? 2u : 0u) | (hasBands ? 4u : 0u);
+		const char* fullHeader = planeHeaderCache.Get(PlaneHeaderKeyRef{ planeMask, &header }, [&]() {
+			return std::string(same ? "#define src_b src_a\n" : "") +
+				(sameLow ? "#define low_b low_a\n" : "") + header +
+				(hasBands ? std::string(GrainPreserve::CatmullGlsl()) + PRESERVE_HEADER : std::string());
+		});
 		custom.header = fullHeader;
 		custom.body = hasBands ? PRESERVE_BODY : INTERPOLATE_BODY;
 		custom.input = PL_SHADER_SIG_NONE;
@@ -1058,26 +1078,18 @@ if (q.x < size.x && q.y < size.y)
 			(hasLabels ? 32u : 0u) |
 			(labelsRgba ? 64u : 0u) |
 			(use.softOcclusion ? 128u : 0u);
-		const std::string& header = [&]() -> const std::string& {
-			static std::mutex cacheMutex;
-			static std::map<uint32_t, std::string> cache;
-			std::lock_guard<std::mutex> lock(cacheMutex);
-			auto it = cache.find(runHeaderKey);
-			if (it == cache.end())
-			{
-				std::string assembled = std::string(processed ? "#define EXACT_EQUAL 1\n" : "") +
-					std::string(blendFallback ? "#define FALLBACK_BLEND 1\n" : "") +
-					(use.occlusionB ? "#define OCCLUSION 1\n" : "") +
-					(use.softOcclusion ? "#define SOFT_OCCLUSION 1\n" : "") +
-					(use.hasHomography ? "#define HAS_HOMOGRAPHY 1\n" : "") +
-					(hasLabels ? (labelsRgba ? "#define HAS_CAMERA_LABELS 1\n#define P8_LABEL_CHANNEL a\n"
-						: "#define HAS_CAMERA_LABELS 1\n#define P8_LABEL_CHANNEL r\n") : "") +
-					"#define FIELD_PITCH field_pitch\n" +
-					(use.subField ? Dejudder::FieldVectorGlslSplit() : Dejudder::FieldVectorGlsl()) + BILERP_HEADER;
-				it = cache.emplace(runHeaderKey, std::move(assembled)).first;
-			}
-			return it->second;
-		}();
+		static Vpv::ShaderHeaderCache runHeaderCache;
+		const std::string& header = runHeaderCache.GetString(runHeaderKey, [&]() {
+			return std::string(processed ? "#define EXACT_EQUAL 1\n" : "") +
+				std::string(blendFallback ? "#define FALLBACK_BLEND 1\n" : "") +
+				(use.occlusionB ? "#define OCCLUSION 1\n" : "") +
+				(use.softOcclusion ? "#define SOFT_OCCLUSION 1\n" : "") +
+				(use.hasHomography ? "#define HAS_HOMOGRAPHY 1\n" : "") +
+				(hasLabels ? (labelsRgba ? "#define HAS_CAMERA_LABELS 1\n#define P8_LABEL_CHANNEL a\n"
+					: "#define HAS_CAMERA_LABELS 1\n#define P8_LABEL_CHANNEL r\n") : "") +
+				"#define FIELD_PITCH field_pitch\n" +
+				(use.subField ? Dejudder::FieldVectorGlslSplit() : Dejudder::FieldVectorGlsl()) + BILERP_HEADER;
+		});
 		// interpolation_grain preserve: each plane's low band of A and B
 		// first (blend: today's pass alone, byte for byte).
 		const bool preserve = grain == InterpolationPolicy::Grain::Preserve;

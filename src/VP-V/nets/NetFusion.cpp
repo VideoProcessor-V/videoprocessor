@@ -1,5 +1,7 @@
 #include "NetFusion.h"
 
+#include <VP-V/core/VpvGpuPassPl.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -101,15 +103,6 @@ namespace VpNets
 			prefix = save.substr(0, i);
 			index = std::atoi(save.c_str() + i);
 			return true;
-		}
-
-		std::string F(double v)
-		{
-			char b[48];
-			std::snprintf(b, sizeof b, "%.9g", static_cast<float>(v));
-			std::string s = b;
-			if (s.find_first_of(".eEn") == std::string::npos) s += ".0";
-			return s;
 		}
 	}
 
@@ -283,7 +276,7 @@ namespace VpNets
 						for (int dx = 0; dx < 3; ++dx)
 							u += Gm[a][dy] * L.mat[L.Index(o, g, dy * 3 + dx)][c * 4 + r] * Gm[b][dx];
 					if (u != 0.0) nonzero = true;
-					lit += (c || r ? ", " : "") + F(u);
+					lit += (c || r ? ", " : "") + VpvGpu::Num(static_cast<float>(u));
 				}
 			return lit + ")";
 		};

@@ -184,6 +184,16 @@ namespace ExtendedRange
 		const float* data = nullptr;
 	};
 	bool LutCarryable(const pl_custom_lut* lut); size_t CountNonPositiveBoundarySlopes(const pl_custom_lut* lut);
+	// Shared 3D LUT rgba32f upload staging (COL-10): validates the LUT and GPU limits, packs
+	// RGB triplets into rgba32f (alpha = 1), fills texParams (initial_data -> rgba.data()),
+	// and computes clamped boundary slopes. Callers issue their own GPU texture allocation.
+	struct CarryableLut3dUpload
+	{
+		std::vector<float> rgba;
+		pl_tex_params texParams{};
+		size_t clampedBoundarySlopes = 0;
+	};
+	bool PrepareCarryableLut3dUpload(pl_gpu gpu, const pl_custom_lut* lut, CarryableLut3dUpload& out);
 	// Trilinear, input clamped to 0..1 (as libplacebo clamps).
 	void LutSample(const LutView& lut, const float p[3], float out[3]);
 	// The slope along axis at the in-range point c from the edge cell:

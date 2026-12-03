@@ -1,7 +1,7 @@
 #include <pch.h>
 #include <VP-V/modules/repair/texture_restore/TextureRestore.h>
 
-#include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
+#include <VP-V/core/VpvGpuPassPl.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
@@ -522,14 +522,12 @@ if (p.x < sz.x && p.y < sz.y) {
 				" && (p).y >= " + std::to_string(b[1]) + " && (p).y <= " + std::to_string(b[3]) + ")\n";
 		}
 
-		std::string Num(double v)
-		{
-			char s[48];
-			snprintf(s, sizeof(s), "%.9g", v);
-			std::string r = s;
-			if (r.find_first_of(".eE") == std::string::npos) r += ".0";
-			return r;
-		}
+		using VpvGpu::Num;
+		using VpvGpu::FloatFormat;
+		using VpvGpu::StorableLike;
+		using VpvGpu::Sampled;
+		using VpvGpu::Storage;
+		using VpvGpu::Pass;
 
 		// float NAME(int k), k in -R..R.
 		template <typename F>
@@ -546,69 +544,6 @@ if (p.x < sz.x && p.y < sz.y) {
 			return s + ");\n    return w[k + " + radiusName + "];\n}\n";
 		}
 
-		pl_fmt FloatFormat(pl_gpu gpu, int components)
-		{
-			const auto caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE);
-			for (int n = (std::max)(1, components); n <= 4; ++n)
-				if (pl_fmt f = pl_find_fmt(gpu, PL_FMT_FLOAT, n, 32, 32, caps))
-					return f;
-			return nullptr;
-		}
-
-		pl_fmt StorableLike(pl_gpu gpu, pl_fmt like) { return VpvGpu::StorableLike(gpu, like); }
-
-		pl_shader_desc Sampled(const char* name, pl_tex tex)
-		{
-			pl_shader_desc d{};
-			d.desc.name = name;
-			d.desc.type = PL_DESC_SAMPLED_TEX;
-			d.binding.object = tex;
-			d.binding.address_mode = PL_TEX_ADDRESS_CLAMP;
-			d.binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
-			return d;
-		}
-
-		pl_shader_desc Storage(const char* name, pl_tex tex)
-		{
-			pl_shader_desc d{};
-			d.desc.name = name;
-			d.desc.type = PL_DESC_STORAGE_IMG;
-			d.desc.access = PL_DESC_ACCESS_WRITEONLY;
-			d.binding.object = tex;
-			return d;
-		}
-
-		bool Pass(pl_dispatch dispatch, const char* description, const std::string& header, const char* body,
-			const pl_shader_desc* desc, int numDesc, const pl_shader_var* vars, int numVars, int groupsX, int groupsY, size_t shmem)
-		{
-			pl_custom_shader custom{};
-			custom.description = description;
-			custom.header = header.c_str();
-			custom.body = body;
-			custom.input = PL_SHADER_SIG_NONE;
-			custom.output = PL_SHADER_SIG_NONE;
-			custom.descriptors = desc;
-			custom.num_descriptors = numDesc;
-			custom.variables = vars;
-			custom.num_variables = numVars;
-			custom.compute = true;
-			custom.compute_shmem = shmem;
-			custom.compute_group_size[0] = 16;
-			custom.compute_group_size[1] = 16;
-			pl_shader sh = pl_dispatch_begin(dispatch);
-			if (!pl_shader_custom(sh, &custom))
-			{
-				pl_dispatch_abort(dispatch, &sh);
-				return false;
-			}
-			pl_dispatch_compute_params compute{};
-			compute.shader = &sh;
-			compute.dispatch_size[0] = (std::max)(1, groupsX);
-			compute.dispatch_size[1] = (std::max)(1, groupsY);
-			compute.dispatch_size[2] = 1;
-			return pl_dispatch_compute(dispatch, &compute);
-		}
-
 		// SA1: opens the arena scope of one Apply / ApplyForeign call; closes it on every exit path.
 		struct ArenaScopeGuard
 		{
@@ -622,13 +557,7 @@ if (p.x < sz.x && p.y < sz.y) {
 
 		bool Ensure(pl_gpu gpu, pl_tex& tex, int w, int h, pl_fmt fmt, bool blitSrc = false)
 		{
-			pl_tex_params tp{};
-			tp.w = w;
-			tp.h = h;
-			tp.format = fmt;
-			tp.sampleable = true;
-			tp.storable = true;
-			tp.blit_src = blitSrc;
+			const pl_tex_params tp = VpvGpu::MakeStorablePlaneParams(w, h, fmt, false, blitSrc);
 			return fmt && pl_tex_recreate(gpu, &tex, &tp);
 		}
 
@@ -979,10 +908,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			fTmpTex = m.fTmp;
 			fLowTex = m.fLow;
 		}
-		const int sampleDepth = source.repr.bits.sample_depth > 0 ? source.repr.bits.sample_depth : luma->params.format->component_depth[0];
-		const double cu = luma->params.format->type == PL_FMT_FLOAT ?
-			1.0 / (std::pow(2.0, params.colorDepth) - 1.0) :
-			std::pow(2.0, source.repr.bits.bit_shift) / (std::pow(2.0, sampleDepth) - 1.0);
+		const double cu = VpvGpu::CodeUnit(luma, source.repr.bits, params.colorDepth);
 		const double fineSigma = VpUnit::BandFromBase::kSigmaFine * scale;
 		const int r1 = VpUnit::BandFromBase::BandRadius(fineSigma);
 		const std::string w1 = WeightsGlsl("w1", "R1", r1, [&](int k) { return VpUnit::BandFromBase::BandWeight(k, fineSigma); });

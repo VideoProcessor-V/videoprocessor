@@ -1,5 +1,6 @@
 #include "PlNetRunner.h"
 
+#include <VP-V/core/VpvGpuPassPl.h>
 #include <libplacebo/dispatch.h>
 #include <libplacebo/gpu.h>
 #include <libplacebo/shaders.h>
@@ -25,15 +26,6 @@ namespace VpNets
 			if (comps <= 1) return half ? "r16f" : "r32f";
 			if (comps == 2) return half ? "rg16f" : "rg32f";
 			return half ? "rgba16f" : "rgba32f";
-		}
-
-		std::string FloatLiteral(float v)
-		{
-			char b[48];
-			std::snprintf(b, sizeof b, "%.9g", v);
-			std::string s = b;
-			if (s.find_first_of(".eE") == std::string::npos) s += ".0";
-			return s;
 		}
 	}
 
@@ -179,68 +171,28 @@ namespace VpNets
 		for (size_t g = 0; g < ins.size(); ++g)
 		{
 			names.push_back("NFI" + std::to_string(g) + "_raw");
-			pl_shader_desc d{};
-			d.desc.name = names.back().c_str();
-			d.desc.type = PL_DESC_SAMPLED_TEX;
-			d.binding.object = ins[g];
-			d.binding.address_mode = PL_TEX_ADDRESS_CLAMP;
-			d.binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
-			descs.push_back(d);
+			descs.push_back(VpvGpu::Sampled(names.back().c_str(), ins[g]));
 		}
 		if (gate)
-		{
-			pl_shader_desc d{};
-			d.desc.name = "NFG_raw";
-			d.desc.type = PL_DESC_SAMPLED_TEX;
-			d.binding.object = gate;
-			d.binding.address_mode = PL_TEX_ADDRESS_CLAMP;
-			d.binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
-			descs.push_back(d);
-		}
+			descs.push_back(VpvGpu::Sampled("NFG_raw", gate));
 		for (size_t o = 0; o < outs.size(); ++o)
 		{
 			names.push_back("NFO" + std::to_string(o));
-			pl_shader_desc d{};
-			d.desc.name = names.back().c_str();
-			d.desc.type = PL_DESC_STORAGE_IMG;
-			d.desc.access = PL_DESC_ACCESS_WRITEONLY;
-			d.binding.object = outs[o];
-			descs.push_back(d);
+			descs.push_back(VpvGpu::Storage(names.back().c_str(), outs[o]));
 		}
 		const int size[2] = { w, h };
 		pl_shader_var sv{};
 		sv.var = pl_var_ivec2("nf_size");
 		sv.data = size;
-		pl_custom_shader cs{};
-		cs.header = fs.glsl.c_str();
-		cs.description = "VP fused conv layer";
-		cs.body = "hook();";
-		cs.input = PL_SHADER_SIG_NONE;
-		cs.output = PL_SHADER_SIG_NONE;
-		cs.descriptors = descs.data();
-		cs.num_descriptors = static_cast<int>(descs.size());
-		cs.variables = &sv;
-		cs.num_variables = 1;
-		cs.compute = true;
-		cs.compute_shmem = fs.sharedBytes;
-		cs.compute_group_size[0] = fs.groupX;
-		cs.compute_group_size[1] = fs.groupY;
-		pl_shader sh = pl_dispatch_begin(dispatch);
-		if (!sh || !pl_shader_custom(sh, &cs))
+		const VpvGpu::PassStatus st = VpvGpu::PassDetailed(dispatch, "VP fused conv layer", fs.glsl.c_str(), "hook();",
+			descs.data(), static_cast<int>(descs.size()), &sv, 1,
+			(w + fs.tileX - 1) / fs.tileX, (h + fs.tileY - 1) / fs.tileY,
+			fs.sharedBytes, fs.groupX, fs.groupY, static_cast<pl_timer>(timerPtr));
+		if (st != VpvGpu::PassStatus::Ok)
 		{
-			if (sh) pl_dispatch_abort(dispatch, &sh);
-			if (error) *error = m.pkg.name + ": fused layer refused by pl_shader_custom";
-			return -1;
-		}
-		pl_dispatch_compute_params dp{};
-		dp.shader = &sh;
-		dp.dispatch_size[0] = (w + fs.tileX - 1) / fs.tileX;
-		dp.dispatch_size[1] = (h + fs.tileY - 1) / fs.tileY;
-		dp.dispatch_size[2] = 1;
-		dp.timer = static_cast<pl_timer>(timerPtr);
-		if (!pl_dispatch_compute(dispatch, &dp))
-		{
-			if (error) *error = m.pkg.name + ": fused layer dispatch failed";
+			if (error)
+				*error = m.pkg.name + (st == VpvGpu::PassStatus::DispatchFailed
+					? ": fused layer dispatch failed" : ": fused layer refused by pl_shader_custom");
 			return -1;
 		}
 		for (size_t o = 0; o < outs.size(); ++o)
@@ -664,34 +616,21 @@ namespace VpNets
 			{
 				const pl_tex t = m.Lookup(b, pass.hook);
 				if (!t) return fail("texture " + b + " not bound");
-				names.push_back(b + "_raw");
-				pl_shader_desc d{};
-				d.desc.name = names.back().c_str();
-				d.desc.type = PL_DESC_SAMPLED_TEX;
-				d.binding.object = t;
-				d.binding.address_mode = PL_TEX_ADDRESS_CLAMP;
 				const bool filterable = (t->params.format->caps & PL_FMT_CAP_LINEAR) != 0;
 				if (!filterable && pass.body.find(b + "_tex(") != std::string::npos)
 					return fail(b + " is sampled bilinearly (" + b + "_tex) but its format is not linear-filterable");
-				d.binding.sample_mode = filterable ? PL_TEX_SAMPLE_LINEAR : PL_TEX_SAMPLE_NEAREST;   // NEAREST only where unsampled
-				descs.push_back(d);
+				names.push_back(b + "_raw");
+				descs.push_back(VpvGpu::Sampled(names.back().c_str(), t, filterable));
 				const float mul = m.MulOf(b, pass.hook);
 				header += "#define " + b + "_pos VPNN_POS\n";
 				header += "#define " + b + "_size vec2(textureSize(" + b + "_raw, 0))\n";
 				header += "#define " + b + "_pt (vec2(1.0) / " + b + "_size)\n";
-				header += "#define " + b + "_mul " + FloatLiteral(mul) + "\n";
+				header += "#define " + b + "_mul " + VpvGpu::Num(mul) + "\n";
 				header += "#define " + b + "_tex(pos) (" + b + "_mul * textureLod(" + b + "_raw, pos, 0.0))\n";
 				header += "#define " + b + "_texOff(off) " + b + "_tex(" + b + "_pos + " + b + "_pt * vec2(off))\n";
 			}
 			if (pass.IsCompute())
-			{
-				pl_shader_desc d{};
-				d.desc.name = "out_image";
-				d.desc.type = PL_DESC_STORAGE_IMG;
-				d.desc.access = PL_DESC_ACCESS_WRITEONLY;
-				d.binding.object = target;
-				descs.push_back(d);
-			}
+				descs.push_back(VpvGpu::Storage("out_image", target));
 			std::vector<pl_shader_var> vars;
 			const float outSize[2] = { static_cast<float>(w), static_cast<float>(h) };
 			pl_shader_var sv{};
@@ -724,57 +663,19 @@ namespace VpNets
 			const std::string fullHeader = header + pass.body;
 			if (isLast && m.params.outputScale != 1.0f && pass.IsCompute())
 				return fail("an output scale needs a fragment output pass");
-			const std::string scaledBody = "color = hook() * " + FloatLiteral(m.params.outputScale) + ";";
-			pl_custom_shader cs{};
-			cs.header = fullHeader.c_str();
-			cs.description = pass.desc.c_str();
-			cs.input = PL_SHADER_SIG_NONE;
-			cs.descriptors = descs.data();
-			cs.num_descriptors = static_cast<int>(descs.size());
-			cs.variables = vars.data();
-			cs.num_variables = static_cast<int>(vars.size());
-			if (pass.IsCompute())
-			{
-				cs.compute = true;
-				cs.compute_group_size[0] = pass.computeX;
-				cs.compute_group_size[1] = pass.computeY;
-				cs.output = PL_SHADER_SIG_NONE;
-				cs.body = "hook();";
-			}
-			else
-			{
-				cs.output = PL_SHADER_SIG_COLOR;
-				cs.body = (isLast && m.params.outputScale != 1.0f) ? scaledBody.c_str() : "color = hook();";
-			}
-			pl_shader sh = pl_dispatch_begin(dispatch);
-			if (!sh) return fail("pl_dispatch_begin failed");
-			if (!pl_shader_custom(sh, &cs))
-			{
-				pl_dispatch_abort(dispatch, &sh);
-				return fail("pl_shader_custom refused the pass (compute or shared memory unsupported?)");
-			}
-			bool ok;
-			if (pass.IsCompute())
-			{
-				pl_dispatch_compute_params dp{};
-				dp.shader = &sh;
-				dp.dispatch_size[0] = (w + pass.computeX - 1) / pass.computeX;
-				dp.dispatch_size[1] = (h + pass.computeY - 1) / pass.computeY;
-				dp.dispatch_size[2] = 1;
-				dp.width = w;
-				dp.height = h;
-				dp.timer = m.timers[i];
-				ok = pl_dispatch_compute(dispatch, &dp);
-			}
-			else
-			{
-				pl_dispatch_params dp{};
-				dp.shader = &sh;
-				dp.target = target;
-				dp.timer = m.timers[i];
-				ok = pl_dispatch_finish(dispatch, &dp);
-			}
-			if (!ok) return fail("dispatch failed (shader compile or execution)");
+			const std::string scaledBody = "color = hook() * " + VpvGpu::Num(m.params.outputScale) + ";";
+			const VpvGpu::PassStatus st = pass.IsCompute()
+				? VpvGpu::PassDetailed(dispatch, pass.desc.c_str(), fullHeader.c_str(), "hook();",
+					descs.data(), static_cast<int>(descs.size()), vars.data(), static_cast<int>(vars.size()),
+					(w + pass.computeX - 1) / pass.computeX, (h + pass.computeY - 1) / pass.computeY,
+					0, pass.computeX, pass.computeY, m.timers[i], w, h)
+				: VpvGpu::PassFragmentDetailed(dispatch, target, pass.desc.c_str(), fullHeader.c_str(),
+					(isLast && m.params.outputScale != 1.0f) ? scaledBody.c_str() : "color = hook();",
+					descs.data(), static_cast<int>(descs.size()), vars.data(), static_cast<int>(vars.size()),
+					m.timers[i]);
+			if (st == VpvGpu::PassStatus::BeginFailed) return fail("pl_dispatch_begin failed");
+			if (st == VpvGpu::PassStatus::ShaderRejected) return fail("pl_shader_custom refused the pass (compute or shared memory unsupported?)");
+			if (st != VpvGpu::PassStatus::Ok) return fail("dispatch failed (shader compile or execution)");
 			if (pass.save.empty())
 			{
 				m.current["@stage:" + pass.hook] = target;

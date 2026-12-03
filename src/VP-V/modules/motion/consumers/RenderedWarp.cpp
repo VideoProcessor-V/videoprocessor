@@ -5,6 +5,7 @@
 #include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
 #include <VP-V/modules/motion/consumers/OcclusionMaskHook.h>
 #include <VP-V/core/GpuAttributionPl.h>
+#include <VP-V/core/ShaderHeaderCache.h>
 
 #include <libplacebo/shaders/custom.h>
 
@@ -776,32 +777,23 @@ if (b.x < size.x && b.y < size.y) {
 			(useHomography ? 4096u : 0u) |
 			(hasLabels ? 8192u : 0u) |
 			(labelsRgba ? 16384u : 0u);
-		const char* header = nullptr;
-		{
-			static std::mutex cacheMutex;
-			static std::map<uint32_t, std::string> cache;
-			std::lock_guard<std::mutex> lock(cacheMutex);
-			auto it = cache.find(headerKey);
-			if (it == cache.end())
-			{
-				std::string assembled = std::string(pixel ? "#define PIXEL_TRUST\n" : "") + (writeDisp ? "#define WRITE_DISP 1\n" : "") +
-					(pixel && ms.pixelTrustedVectors ? "#define PIXEL_TRUSTED_VECTORS 1\n" : "") +
-					(pixel && vectorOk ? "#define PIXEL_OWN_VECTORS 1\n" : "") +
-					(pixel && ms.pixelTrustMotion ? "#define PIXEL_MOTION 1\n" : "") +
-					(landCheck ? "#define LAND_A 1\n" : "") +
-					(useHomography ? "#define CAMERA_HOMOGRAPHY 1\n" : "") +
-					(hasLabels ? "#define CAMERA_LABELS 1\n" : "") +
-					(labelsRgba ? "#define CAMERA_LABELS_RGBA 1\n" : "") +
-					OcclusionMask::NlsMapGlsl() +
-					Dejudder::WarpHeader(ms, subField != nullptr, object && camera) + (g.numHolds > 0 ? HOLDS_GLSL : "") +
-					(pixel ? Dejudder::FieldAllGlsl() : "") +
-					(useHomography ? CAMERA_HOMOGRAPHY_GLSL : "") +
-					WARP_FUNCTIONS_SOURCE_ONLY +
-					VpComposed::CubicGlslClamped();
-				it = cache.emplace(headerKey, std::move(assembled)).first;
-			}
-			header = it->second.c_str();
-		}
+		static Vpv::ShaderHeaderCache warpHeaderCache;
+		const char* header = warpHeaderCache.Get(headerKey, [&]() {
+			return std::string(pixel ? "#define PIXEL_TRUST\n" : "") + (writeDisp ? "#define WRITE_DISP 1\n" : "") +
+				(pixel && ms.pixelTrustedVectors ? "#define PIXEL_TRUSTED_VECTORS 1\n" : "") +
+				(pixel && vectorOk ? "#define PIXEL_OWN_VECTORS 1\n" : "") +
+				(pixel && ms.pixelTrustMotion ? "#define PIXEL_MOTION 1\n" : "") +
+				(landCheck ? "#define LAND_A 1\n" : "") +
+				(useHomography ? "#define CAMERA_HOMOGRAPHY 1\n" : "") +
+				(hasLabels ? "#define CAMERA_LABELS 1\n" : "") +
+				(labelsRgba ? "#define CAMERA_LABELS_RGBA 1\n" : "") +
+				OcclusionMask::NlsMapGlsl() +
+				Dejudder::WarpHeader(ms, subField != nullptr, object && camera) + (g.numHolds > 0 ? HOLDS_GLSL : "") +
+				(pixel ? Dejudder::FieldAllGlsl() : "") +
+				(useHomography ? CAMERA_HOMOGRAPHY_GLSL : "") +
+				WARP_FUNCTIONS_SOURCE_ONLY +
+				VpComposed::CubicGlslClamped();
+		});
 		if (!Compute(dispatch, "VideoProcessor de-judder: warp the rendered picture (6d)", header, WARP_BODY,
 			descriptors, numDesc, used, n, w, h))
 		{
@@ -958,26 +950,17 @@ if (b.x < size.x && b.y < size.y) {
 			(useHomography ? 64u : 0u) |
 			(hasLabels ? 128u : 0u) |
 			(labelsRgba ? 256u : 0u);
-		const char* header = nullptr;
-		{
-			static std::mutex cacheMutex;
-			static std::map<uint32_t, std::string> cache;
-			std::lock_guard<std::mutex> lock(cacheMutex);
-			auto it = cache.find(headerKey);
-			if (it == cache.end())
-			{
-				std::string assembled = std::string(toNext ? "#define TO_NEXT 1\n" : "") +
-					(useHomography ? "#define CAMERA_HOMOGRAPHY 1\n" : "") +
-					(hasLabels ? "#define CAMERA_LABELS 1\n" : "") +
-					(labelsRgba ? "#define CAMERA_LABELS_RGBA 1\n" : "") +
-					OcclusionMask::NlsMapGlsl() +
-					Dejudder::WarpHeader(fieldSettings, subField != nullptr, object && camera) + (g.numHolds > 0 ? HOLDS_GLSL : "") +
-					(useHomography ? CAMERA_HOMOGRAPHY_GLSL : "") +
-					WARP_FUNCTIONS_SOURCE_ONLY;
-				it = cache.emplace(headerKey, std::move(assembled)).first;
-			}
-			header = it->second.c_str();
-		}
+		static Vpv::ShaderHeaderCache fieldHeaderCache;
+		const char* header = fieldHeaderCache.Get(headerKey, [&]() {
+			return std::string(toNext ? "#define TO_NEXT 1\n" : "") +
+				(useHomography ? "#define CAMERA_HOMOGRAPHY 1\n" : "") +
+				(hasLabels ? "#define CAMERA_LABELS 1\n" : "") +
+				(labelsRgba ? "#define CAMERA_LABELS_RGBA 1\n" : "") +
+				OcclusionMask::NlsMapGlsl() +
+				Dejudder::WarpHeader(fieldSettings, subField != nullptr, object && camera) + (g.numHolds > 0 ? HOLDS_GLSL : "") +
+				(useHomography ? CAMERA_HOMOGRAPHY_GLSL : "") +
+				WARP_FUNCTIONS_SOURCE_ONLY;
+		});
 		if (!Compute(dispatch, toNext ? "VideoProcessor sigma-delta vectors to the next frame (de-judder field)" :
 			"VideoProcessor sigma-delta vectors from the de-judder field (delta 8 R1)", header,
 			FIELD_BODY, descriptors, numDesc, used, n, bw, bh))

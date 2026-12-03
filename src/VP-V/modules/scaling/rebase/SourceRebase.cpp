@@ -2,6 +2,7 @@
 #include <VP-V/modules/scaling/rebase/SourceRebase.h>
 
 #include <VP-V/core/ChromaSiting.h>   // VP-V: the plane shifts after the resample
+#include <VP-V/core/VpvGpuPassPl.h>
 
 #include <VP-V/modules/scaling/rebase/KernelInverse.h>
 #include <libplacebo/shaders/custom.h>
@@ -134,11 +135,7 @@ if (p.x < size.x && p.y < size.y) {
 		for (int t = 0; t < taps; ++t) weights[t] = c.weights[static_cast<size_t>(t)];
 		const int first = c.first;
 		auto pass = [&](pl_tex src, pl_tex dst, int horizontal, int ow, int oh) {
-			pl_shader_desc d[2] = {};
-			d[0].desc.name = "src"; d[0].desc.type = PL_DESC_SAMPLED_TEX;
-			d[0].binding.object = src; d[0].binding.address_mode = PL_TEX_ADDRESS_CLAMP; d[0].binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
-			d[1].desc.name = "dst"; d[1].desc.type = PL_DESC_STORAGE_IMG; d[1].desc.access = PL_DESC_ACCESS_WRITEONLY;
-			d[1].binding.object = dst;
+			const pl_shader_desc d[2] = { VpvGpu::Sampled("src", src), VpvGpu::Storage("dst", dst) };
 			pl_var weightVar = pl_var_float("weights");
 			weightVar.dim_a = 80;
 			const pl_shader_var v[4] = {
@@ -146,30 +143,9 @@ if (p.x < size.x && p.y < size.y) {
 				{ pl_var_int("taps"), &taps, false },
 				{ pl_var_int("first"), &first, false },
 				{ pl_var_int("horizontal"), &horizontal, false } };
-			pl_custom_shader custom{};
-			custom.description = horizontal ? "VideoProcessor re-base: kernel inverse across" : "VideoProcessor re-base: kernel inverse down";
-			custom.body = INVERSE_BODY;
-			custom.input = PL_SHADER_SIG_NONE;
-			custom.output = PL_SHADER_SIG_NONE;
-			custom.descriptors = d;
-			custom.num_descriptors = 2;
-			custom.variables = v;
-			custom.num_variables = 4;
-			custom.compute = true;
-			custom.compute_group_size[0] = 16;
-			custom.compute_group_size[1] = 16;
-			pl_shader sh = pl_dispatch_begin(dispatch);
-			if (!pl_shader_custom(sh, &custom))
-			{
-				pl_dispatch_abort(dispatch, &sh);
-				return false;
-			}
-			pl_dispatch_compute_params compute{};
-			compute.shader = &sh;
-			compute.dispatch_size[0] = (ow + 15) / 16;
-			compute.dispatch_size[1] = (oh + 15) / 16;
-			compute.dispatch_size[2] = 1;
-			return pl_dispatch_compute(dispatch, &compute);
+			const char* desc = horizontal ? "VideoProcessor re-base: kernel inverse across" : "VideoProcessor re-base: kernel inverse down";
+			return VpvGpu::Pass(dispatch, desc, static_cast<const char*>(nullptr), INVERSE_BODY,
+				d, 2, v, 4, (ow + 15) / 16, (oh + 15) / 16);
 		};
 		if (acrossInverse && downInverse)
 		{
@@ -267,13 +243,9 @@ if (p.x < size.x && p.y < size.y) {
 			if (params.format->component_depth[0] < 16)
 			{
 				const int comps = params.format->num_components;
-				pl_fmt wide = pl_find_fmt(gpu, PL_FMT_UNORM, comps, 16, 16, renderCaps);
-				if (!wide && comps == 3)
-					wide = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16, renderCaps);
+				pl_fmt wide = VpvGpu::FindFormatWideningRgb(gpu, PL_FMT_UNORM, comps, 16, renderCaps);
 				if (!wide)
-					wide = pl_find_fmt(gpu, PL_FMT_FLOAT, comps, 32, 32, renderCaps);
-				if (!wide && comps == 3)
-					wide = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, renderCaps);
+					wide = VpvGpu::FindFormatWideningRgb(gpu, PL_FMT_FLOAT, comps, 32, renderCaps);
 				if (wide)
 					params.format = wide;
 				else
@@ -291,16 +263,10 @@ if (p.x < size.x && p.y < size.y) {
 				// 32-bit first (C19 / hunt 2 07-L4: fp16 holds 11 bits, about half a 10-bit code near
 				// white, below the 16 bits asked for), half float only when 32-bit is not renderable.
 				const pl_fmt wanted = params.format;
-				params.format = pl_find_fmt(gpu, PL_FMT_FLOAT, wanted->num_components, 32, 32, renderCaps);
-				if (!params.format && wanted->num_components == 3)
-					params.format = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, renderCaps);
+				params.format = VpvGpu::FindFormatWideningRgb(gpu, PL_FMT_FLOAT, wanted->num_components, 32, renderCaps);
 				const bool half = !params.format;
 				if (half)
-				{
-					params.format = pl_find_fmt(gpu, PL_FMT_FLOAT, wanted->num_components, 16, 16, renderCaps);
-					if (!params.format && wanted->num_components == 3)
-						params.format = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 16, renderCaps);
-				}
+					params.format = VpvGpu::FindFormatWideningRgb(gpu, PL_FMT_FLOAT, wanted->num_components, 16, renderCaps);
 				if (!params.format)
 				{
 					error = "no renderable format for plane " + std::to_string(plane);

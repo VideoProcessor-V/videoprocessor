@@ -16,6 +16,7 @@
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/core/RobustStatsShaders.h>
 #include <VP-V/core/GpuAttributionPl.h>
+#include <VP-V/core/ShaderHeaderCache.h>
 
 #include <chrono>
 
@@ -2227,21 +2228,8 @@ if (q.x < size.x && q.y < size.y) {
 			return desc;
 		}
 
-		// GEM-147: thread-safe bitmask-keyed shader header cache (std::map node addresses stay stable across inserts).
-		struct ShaderHeaderCache
-		{
-			std::mutex mutex;
-			std::map<uint32_t, std::string> entries;
-			template <typename Builder>
-			const char* Get(uint32_t key, Builder&& build)
-			{
-				std::lock_guard<std::mutex> lock(mutex);
-				auto it = entries.find(key);
-				if (it == entries.end())
-					it = entries.emplace(key, build()).first;
-				return it->second.c_str();
-			}
-		};
+		// GEM-147 / MOT-11: unified pointer-stable bitmask-keyed shader header cache (core/ShaderHeaderCache.h).
+		using Vpv::ShaderHeaderCache;
 	}
 
 	MotionWarp::MotionWarp(pl_log logIn, pl_gpu gpuIn, const Settings& settingsIn)

@@ -4,6 +4,7 @@
 #endif
 #include "LedRawTransfer.h"
 
+#include <VP-V/modules/colour/display_mapping/DvMath.h>
 #include <libplacebo/tone_mapping.h>
 
 #include <algorithm>
@@ -49,18 +50,14 @@ namespace LedDrive
 
 		double PqToNits(double x)
 		{
-			const double m1 = 2610.0 / 16384.0, m2 = 2523.0 / 4096.0 * 128.0;
-			const double c1 = 3424.0 / 4096.0, c2 = 2413.0 / 4096.0 * 32.0, c3 = 2392.0 / 4096.0 * 32.0;
-			const double n = std::pow(std::max(x, 0.0), 1.0 / m2);
-			return 10000.0 * std::pow(std::max(n - c1, 0.0) / (c2 - c3 * n), 1.0 / m1);
+			return DvMath::NitsFromPq(x);
 		}
 
 		double NitsToPq(double nits)
 		{
-			const double m1 = 2610.0 / 16384.0, m2 = 2523.0 / 4096.0 * 128.0;
-			const double c1 = 3424.0 / 4096.0, c2 = 2413.0 / 4096.0 * 32.0, c3 = 2392.0 / 4096.0 * 32.0;
-			const double p = std::pow(std::max(0.0, std::min(nits / 10000.0, 1.0)), m1);
-			return std::pow((c1 + c2 * p) / (1.0 + c3 * p), m2);
+			// Preserve [0, 10000] nit clamping (including NaN -> 0 and +Inf -> 10000) before DvMath::PqFromNits.
+			const double clamped = !(nits > 0.0) ? 0.0 : (nits > 10000.0 ? 10000.0 : nits);
+			return DvMath::PqFromNits(clamped);
 		}
 
 		double HlgToNits(double x)

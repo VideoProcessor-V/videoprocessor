@@ -1158,6 +1158,37 @@ color.a = 1.0;
 		return res;
 	}
 
+	bool PrepareCarryableLut3dUpload(pl_gpu gpu, const pl_custom_lut* lut, CarryableLut3dUpload& out)
+	{
+		out = CarryableLut3dUpload();
+		if (!gpu || !LutCarryable(lut))
+			return false;
+		const int maxDim = (std::max)({ lut->size[0], lut->size[1], lut->size[2] });
+		if (gpu->limits.max_tex_3d_dim < static_cast<uint32_t>(maxDim))
+			return false;
+		const pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+		if (!fmt)
+			return false;
+		const size_t count = static_cast<size_t>(lut->size[0]) * lut->size[1] * lut->size[2];
+		out.rgba.resize(count * 4);
+		for (size_t i = 0; i < count; ++i)
+		{
+			out.rgba[i * 4 + 0] = lut->data[i * 3 + 0];
+			out.rgba[i * 4 + 1] = lut->data[i * 3 + 1];
+			out.rgba[i * 4 + 2] = lut->data[i * 3 + 2];
+			out.rgba[i * 4 + 3] = 1.0f;
+		}
+		out.texParams = pl_tex_params{};
+		out.texParams.w = lut->size[0];
+		out.texParams.h = lut->size[1];
+		out.texParams.d = lut->size[2];
+		out.texParams.format = fmt;
+		out.texParams.sampleable = true;
+		out.texParams.initial_data = out.rgba.data();
+		out.clampedBoundarySlopes = CountNonPositiveBoundarySlopes(lut);
+		return true;
+	}
+
 	// Audit 2026-10-16: the target LUT as VP's own rgba32f 3D texture
 	// (texelFetch only), re-uploaded when the LUT changes.
 	bool Hooks::EnsureLut(pl_gpu gpu)
@@ -1170,36 +1201,17 @@ color.a = 1.0;
 			return true;
 		if (lutTex)
 			pl_tex_destroy(gpu, &lutTex);
-		const int maxDim = (std::max)({ lut->size[0], lut->size[1], lut->size[2] });
-		if (gpu->limits.max_tex_3d_dim < static_cast<uint32_t>(maxDim))
+		CarryableLut3dUpload upload;
+		if (!PrepareCarryableLut3dUpload(gpu, lut, upload))
 			return false;
-		const pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
-		if (!fmt)
-			return false;
-		const size_t count = static_cast<size_t>(lut->size[0]) * lut->size[1] * lut->size[2];
-		std::vector<float> rgba(count * 4);
-		for (size_t i = 0; i < count; ++i)
-		{
-			rgba[i * 4 + 0] = lut->data[i * 3 + 0];
-			rgba[i * 4 + 1] = lut->data[i * 3 + 1];
-			rgba[i * 4 + 2] = lut->data[i * 3 + 2];
-			rgba[i * 4 + 3] = 1.0f;
-		}
-		pl_tex_params tp{};
-		tp.w = lut->size[0];
-		tp.h = lut->size[1];
-		tp.d = lut->size[2];
-		tp.format = fmt;
-		tp.sampleable = true;
-		tp.initial_data = rgba.data();
-		lutTex = pl_tex_create(gpu, &tp);
+		lutTex = pl_tex_create(gpu, &upload.texParams);
 		if (!lutTex)
 			return false;
 		lutSignature = lut->signature;
 		lutData = lut->data;
 		for (int i = 0; i < 3; ++i)
 			lutSize[i] = lut->size[i];
-		lutClampedBoundarySlopes = CountNonPositiveBoundarySlopes(lut);
+		lutClampedBoundarySlopes = upload.clampedBoundarySlopes;
 		return true;
 	}
 

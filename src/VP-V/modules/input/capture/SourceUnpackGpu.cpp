@@ -6,6 +6,7 @@
 #include <VP-V/modules/input/signal/DvTunnelTapLaw.h>
 #include <VP-V/modules/input/signal/DvTunnelGlsl.h>
 #include <VP-V/modules/input/capture/CaptureUnpackGlsl.h>
+#include <VP-V/core/VpvGpuPassPl.h>
 
 #include <libplacebo/shaders/custom.h>
 
@@ -73,27 +74,6 @@ if (g.x < frame_width && g.y < frame_height) {
 }
 )GLSL";
 
-	pl_shader_desc Sampled(const char* name, pl_tex tex)
-	{
-		pl_shader_desc desc{};
-		desc.desc.name = name;
-		desc.desc.type = PL_DESC_SAMPLED_TEX;
-		desc.binding.object = tex;
-		desc.binding.address_mode = PL_TEX_ADDRESS_CLAMP;
-		desc.binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
-		return desc;
-	}
-
-	pl_shader_desc Storage(const char* name, pl_tex tex)
-	{
-		pl_shader_desc desc{};
-		desc.desc.name = name;
-		desc.desc.type = PL_DESC_STORAGE_IMG;
-		desc.desc.access = PL_DESC_ACCESS_WRITEONLY;
-		desc.binding.object = tex;
-		return desc;
-	}
-
 	pl_tex CreateDvRangeTable(pl_gpu gpu)
 	{
 		const enum pl_fmt_caps caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE);
@@ -104,12 +84,7 @@ if (g.x < frame_width && g.y < frame_height) {
 		DvTunnelTapLaw::BuildRangeTable(table);
 		for (int i = 0; i < DvTunnelTapLaw::kLevels; ++i)
 			table[i] = static_cast<uint16_t>(table[i] << 4);   // the tap's 16-bit form
-		pl_tex_params params{};
-		params.w = DvTunnelTapLaw::kLevels;
-		params.h = 1;
-		params.format = r16;
-		params.sampleable = true;
-		params.host_writable = true;
+		pl_tex_params params = VpvGpu::MakeRawUploadParams(DvTunnelTapLaw::kLevels, 1, r16);
 		params.initial_data = table;
 		return pl_tex_create(gpu, &params);
 	}
@@ -130,46 +105,24 @@ if (g.x < frame_width && g.y < frame_height) {
 			static_cast<int>(DolbyVisionTunnelUnpackReference::ContainerShift(request.container, request.rgbBitAlignment == 1)) : 0;
 		const int bigEndian = request.packing == SourceUnpack::Packing::DvTunnel &&
 			DolbyVisionTunnelUnpackReference::ContainerBigEndian(request.container) ? 1 : 0;
-		pl_shader_desc descriptors[3] = { Sampled("raw", source), Storage("dst", dstOut), {} };
+		pl_shader_desc descriptors[3] = { VpvGpu::Sampled("raw", source), VpvGpu::Storage("dst", dstOut), {} };
 		int descriptorCount = 2;
 		if (dvFull)
-			descriptors[descriptorCount++] = Sampled("range_tab", rangeTable);
+			descriptors[descriptorCount++] = VpvGpu::Sampled("range_tab", rangeTable);
 		const pl_shader_var variables[4] = {
 			{ pl_var_int("frame_width"), &request.width, false },
 			{ pl_var_int("frame_height"), &request.height, false },
 			{ pl_var_int("shift"), &shift, false },
 			{ pl_var_int("big_endian"), &bigEndian, false } };
-		pl_custom_shader custom{};
-		custom.description = "VideoProcessor capture: P13 luma plane unpack (GPU)";
-		custom.header = UnpackHeader().c_str();
-		custom.body = body;
-		custom.input = PL_SHADER_SIG_NONE;
-		custom.output = PL_SHADER_SIG_NONE;
-		custom.descriptors = descriptors;
-		custom.num_descriptors = descriptorCount;
-		custom.variables = variables;
-		custom.num_variables = 4;
-		custom.compute = true;
-		custom.compute_group_size[0] = 16;
-		custom.compute_group_size[1] = 16;
-		pl_shader sh = pl_dispatch_begin(dispatch);
-		if (!pl_shader_custom(sh, &custom))
+		const VpvGpu::PassStatus st = VpvGpu::PassDetailed(dispatch,
+			"VideoProcessor capture: P13 luma plane unpack (GPU)", UnpackHeader().c_str(), body,
+			descriptors, descriptorCount, variables, 4, (request.width + 15) / 16, (request.height + 15) / 16,
+			0, 16, 16, timer);
+		if (st != VpvGpu::PassStatus::Ok)
 		{
-			pl_dispatch_abort(dispatch, &sh);
-			causeOut = SourceUnpack::Cause::ShaderRejected;
-			errorOut = "P13 unpack shader rejected";
-			return false;
-		}
-		pl_dispatch_compute_params compute{};
-		compute.shader = &sh;
-		compute.dispatch_size[0] = (request.width + 15) / 16;
-		compute.dispatch_size[1] = (request.height + 15) / 16;
-		compute.dispatch_size[2] = 1;
-		compute.timer = timer;
-		if (!pl_dispatch_compute(dispatch, &compute))
-		{
-			causeOut = SourceUnpack::Cause::DispatchFailed;
-			errorOut = "P13 unpack dispatch failed";
+			const bool dispatchFailed = st == VpvGpu::PassStatus::DispatchFailed;
+			causeOut = dispatchFailed ? SourceUnpack::Cause::DispatchFailed : SourceUnpack::Cause::ShaderRejected;
+			errorOut = dispatchFailed ? "P13 unpack dispatch failed" : "P13 unpack shader rejected";
 			return false;
 		}
 		return true;
@@ -292,23 +245,14 @@ namespace SourceUnpack
 		pl_tex tempRaw = nullptr;
 		if (!uploaded)
 		{
-			pl_fmt rgba8 = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8, PL_FMT_CAP_SAMPLEABLE);
+			pl_fmt rgba8 = VpvGpu::RawRgba8Format(gpu);
 			if (!rgba8)
 				return fail(Cause::NoFormat, "no rgba8 format");
-			pl_tex_params rawParams{};
-			rawParams.w = texelsPerRow;
-			rawParams.h = request.height;
-			rawParams.format = rgba8;
-			rawParams.sampleable = true;
-			rawParams.host_writable = true;
+			const pl_tex_params rawParams = VpvGpu::MakeRawUploadParams(texelsPerRow, request.height, rgba8);
 			tempRaw = pl_tex_create(gpu, &rawParams);
 			if (!tempRaw)
 				return fail(Cause::RawUploadFailed, "cannot create the raw texture");
-			pl_tex_transfer_params upload{};
-			upload.tex = tempRaw;
-			upload.ptr = const_cast<void*>(data);
-			upload.row_pitch = request.rowBytes;
-			if (!pl_tex_upload(gpu, &upload))
+			if (!VpvGpu::UploadPlane(gpu, tempRaw, data, request.rowBytes))
 			{
 				pl_tex_destroy(gpu, &tempRaw);
 				return fail(Cause::RawUploadFailed, "raw upload failed");
@@ -348,28 +292,17 @@ namespace SourceUnpack
 			return Fail(invalid, CauseName(invalid));
 		if (!data && !uploaded)
 			return Fail(Cause::BadGeometry, "no raw bytes and no uploaded texture");
-		pl_fmt rgba8 = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8, PL_FMT_CAP_SAMPLEABLE);
-		const enum pl_fmt_caps planeCaps = static_cast<enum pl_fmt_caps>(
-			PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR);
-		pl_fmt r16 = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16, planeCaps);
+		pl_fmt rgba8 = VpvGpu::RawRgba8Format(gpu);
+		pl_fmt r16 = VpvGpu::Unorm16Linear(gpu, 1);
 		if (!rgba8 || !r16)
 			return Fail(Cause::NoFormat, "no rgba8 / storable r16 format");
 		const int texelsPerRow = static_cast<int>(request.rowBytes / 4);
 		if (!uploaded)
 		{
-			pl_tex_params rawParams{};
-			rawParams.w = texelsPerRow;
-			rawParams.h = request.height;
-			rawParams.format = rgba8;
-			rawParams.sampleable = true;
-			rawParams.host_writable = true;
+			const pl_tex_params rawParams = VpvGpu::MakeRawUploadParams(texelsPerRow, request.height, rgba8);
 			if (!pl_tex_recreate(gpu, &raw, &rawParams))
 				return Fail(Cause::RawUploadFailed, "cannot create the raw texture");
-			pl_tex_transfer_params upload{};
-			upload.tex = raw;
-			upload.ptr = const_cast<void*>(data);
-			upload.row_pitch = request.rowBytes;
-			if (!pl_tex_upload(gpu, &upload))
+			if (!VpvGpu::UploadPlane(gpu, raw, data, request.rowBytes))
 				return Fail(Cause::RawUploadFailed, "raw upload failed");
 		}
 		else if (uploaded->params.w != texelsPerRow || uploaded->params.h < request.height)
@@ -378,13 +311,7 @@ namespace SourceUnpack
 		const bool dvFull = request.packing == Packing::DvTunnel && request.fullRange;
 		if (dvFull && !EnsureRangeTable())
 			return Fail(Cause::RangeTableFailed, "cannot create the DV range table");
-		pl_tex_params outParams{};
-		outParams.w = request.width;
-		outParams.h = request.height;
-		outParams.format = r16;
-		outParams.sampleable = true;
-		outParams.storable = true;
-		outParams.host_readable = hostReadable && (r16->caps & PL_FMT_CAP_HOST_READABLE);
+		const pl_tex_params outParams = VpvGpu::MakeStorablePlaneParams(request.width, request.height, r16, hostReadable);
 		if (!pl_tex_recreate(gpu, out, &outParams))
 			return Fail(Cause::OutputCreateFailed, "cannot create the P13 plane");
 
