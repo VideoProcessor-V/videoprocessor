@@ -14,7 +14,7 @@
 #include <VP-V/host/ProfileSchemaHooks.h>
 #include <TimingClock.h>
 #include <vprenderer/AlphaQueuePolicy.h>
-#include <VP-V/modules/input/queue_timing/AlphaQueuePolicyVpCompat.h>
+#include <VP-V/modules/input/queue_timing/VpQueueRules.h>
 #include <VP-V/modules/output/presentation/OpenLoopDisplayRate.h>
 
 #include <algorithm>
@@ -117,7 +117,7 @@ namespace Tests
 				}
 			};
 			auto nextArrival = [&]() { return arrivalTime(nextIndex) + jitterFor(nextIndex); };
-			AlphaQueuePolicy::TimelineQueueSteering steering;
+			VpQueueRules::TimelineQueueSteering steering;
 			bool startup = true;
 			double now = 0.0;
 			while (now < seconds)
@@ -142,7 +142,7 @@ namespace Tests
 				const double oldestAgeMs = queue.empty() ? 0.0 : (now - queue.front()) * 1000.0;
 				if (legacyStaleRule ?
 					LegacyShouldRecoverBacklog(queue.size(), target, oldestAgeMs, cycle * 1000.0, flushRateHz) :
-					AlphaQueuePolicy::ShouldRecoverBacklog(queue.size(), target, oldestAgeMs,
+					VpQueueRules::ShouldRecoverBacklog(queue.size(), target, oldestAgeMs,
 						cycle * 1000.0, flushRateHz, fixes))
 				{
 					while (queue.size() > target)
@@ -238,23 +238,23 @@ namespace Tests
 					// The front frame waited (depth-1) periods plus almost a period.
 					const size_t depth = target + extra;
 					const double ageMs = (static_cast<double>(depth - 1) + 0.99) * periodMs;
-					Assert::IsFalse(AlphaQueuePolicy::ShouldRecoverBacklog(depth, target, ageMs, periodMs, rate, true),
+					Assert::IsFalse(VpQueueRules::ShouldRecoverBacklog(depth, target, ageMs, periodMs, rate, true),
 						(L"target+" + std::to_wstring(extra) + L" at " + std::to_wstring(rate)).c_str());
 				}
 				const double backlogAgeMs = target * periodMs +
 					AlphaQueuePolicy::StaleBacklogAgeThresholdMs(rate) + 1.0;
-				Assert::IsTrue(AlphaQueuePolicy::ShouldRecoverBacklog(target + 8, target, backlogAgeMs, periodMs, rate, true),
+				Assert::IsTrue(VpQueueRules::ShouldRecoverBacklog(target + 8, target, backlogAgeMs, periodMs, rate, true),
 					(L"a real backlog at " + std::to_wstring(rate)).c_str());
-				Assert::IsTrue(AlphaQueuePolicy::ShouldRecoverBacklog(target + 1, target, 0.0,
+				Assert::IsTrue(VpQueueRules::ShouldRecoverBacklog(target + 1, target, 0.0,
 					AlphaQueuePolicy::RenderStallThresholdMs(rate), rate, true),
 					(L"a render stall at " + std::to_wstring(rate)).c_str());
 			}
 			// Fixes off = upstream's rule. At 83b7ffea target+1 at 24 Hz was already stale at 5.5 periods;
 			// v1.4.02 (merged 2026-10-31) scales the stale age with the target depth ((5 + 1) periods), so
 			// that age is no longer stale and 6.01 periods is.
-			Assert::IsFalse(AlphaQueuePolicy::ShouldRecoverBacklog(6, 5, 5.5 * 1000.0 / 24.0, 41.7, 24.0, false));
-			Assert::IsTrue(AlphaQueuePolicy::ShouldRecoverBacklog(6, 5, 6.01 * 1000.0 / 24.0, 41.7, 24.0, false));
-			Assert::IsFalse(AlphaQueuePolicy::ShouldRecoverBacklog(5, 5, 1000.0, 41.7, 24.0, true), L"at the target: never");
+			Assert::IsFalse(VpQueueRules::ShouldRecoverBacklog(6, 5, 5.5 * 1000.0 / 24.0, 41.7, 24.0, false));
+			Assert::IsTrue(VpQueueRules::ShouldRecoverBacklog(6, 5, 6.01 * 1000.0 / 24.0, 41.7, 24.0, false));
+			Assert::IsFalse(VpQueueRules::ShouldRecoverBacklog(5, 5, 1000.0, 41.7, 24.0, true), L"at the target: never");
 		}
 
 		// H1 at 3:2 pulldown: a 60 Hz signal, 24 Hz film frames in the queue. With the
@@ -268,9 +268,9 @@ namespace Tests
 			{
 				const size_t depth = target + extra;
 				const double ageMs = (static_cast<double>(depth - 1) + 0.99) * filmPeriodMs;
-				Assert::IsFalse(AlphaQueuePolicy::ShouldRecoverBacklog(depth, target, ageMs, 1000.0 / 60.0, 24.0, true),
+				Assert::IsFalse(VpQueueRules::ShouldRecoverBacklog(depth, target, ageMs, 1000.0 / 60.0, 24.0, true),
 					L"film rate: no flush");
-				Assert::IsTrue(AlphaQueuePolicy::ShouldRecoverBacklog(depth, target, ageMs, 1000.0 / 60.0, 60.0, true),
+				Assert::IsTrue(VpQueueRules::ShouldRecoverBacklog(depth, target, ageMs, 1000.0 / 60.0, 60.0, true),
 					L"the signal's period would flush the film queue");
 			}
 			const QueueTimingSim::Result film = QueueTimingSim::Run(24.0, 50.0, 3.0, true, 900.0);
@@ -285,9 +285,9 @@ namespace Tests
 		// ~208 ms old, minus 5 signal periods 83 ms = 125 ms >= 100 ms).
 		TEST_METHOD(PulldownThreeTwoSteadyStateNeverFlushes)
 		{
-			Assert::AreEqual(24.0, AlphaQueuePolicy::QueueFrameRateHz(24.0, 60.0), L"locked: the film rate");
-			Assert::AreEqual(60.0, AlphaQueuePolicy::QueueFrameRateHz(0.0, 60.0), L"not locked: the signal");
-			const double queueRate = AlphaQueuePolicy::QueueFrameRateHz(24.0, 60.0);
+			Assert::AreEqual(24.0, VpQueueRules::QueueFrameRateHz(24.0, 60.0), L"locked: the film rate");
+			Assert::AreEqual(60.0, VpQueueRules::QueueFrameRateHz(0.0, 60.0), L"not locked: the signal");
+			const double queueRate = VpQueueRules::QueueFrameRateHz(24.0, 60.0);
 			for (double ppm : { 0.0, 100.0, -100.0 })
 			{
 				const QueueTimingSim::Result film = QueueTimingSim::Run(24.0, ppm, 1.0, true, 900.0, 5, 60.0, queueRate);
@@ -299,7 +299,7 @@ namespace Tests
 			Assert::IsTrue(signal.flushes >= 1, L"judged at the signal's rate the film queue flushes");
 			// 23.976 film on 59.94 too.
 			const QueueTimingSim::Result ntsc = QueueTimingSim::Run(24000.0 / 1001.0, 0.0, 1.0, true, 900.0, 5,
-				60000.0 / 1001.0, AlphaQueuePolicy::QueueFrameRateHz(24000.0 / 1001.0, 60000.0 / 1001.0));
+				60000.0 / 1001.0, VpQueueRules::QueueFrameRateHz(24000.0 / 1001.0, 60000.0 / 1001.0));
 			Assert::AreEqual(0, ntsc.flushes, L"23.976 on 59.94: no flush");
 		}
 
@@ -308,12 +308,12 @@ namespace Tests
 		{
 			for (double rate : { 24.0, 60.0, 120.0 })
 			{
-				const double w = AlphaQueuePolicy::TimelineQueueSteering::Weight(rate, true);
+				const double w = VpQueueRules::TimelineQueueSteering::Weight(rate, true);
 				const double framesInTau = -1.0 / std::log(1.0 - w);
-				Assert::AreEqual(AlphaQueuePolicy::TimelineQueueSteering::kSmoothingSeconds, framesInTau / rate, 1e-9);
-				Assert::AreEqual(0.05, AlphaQueuePolicy::TimelineQueueSteering::Weight(rate, false));
+				Assert::AreEqual(VpQueueRules::TimelineQueueSteering::kSmoothingSeconds, framesInTau / rate, 1e-9);
+				Assert::AreEqual(0.05, VpQueueRules::TimelineQueueSteering::Weight(rate, false));
 			}
-			AlphaQueuePolicy::TimelineQueueSteering steering;
+			VpQueueRules::TimelineQueueSteering steering;
 			for (int i = 0; i < 1000; ++i)
 				steering.Update(3, 5, 25.0, true);   // two below the target
 			Assert::AreEqual(-2.0, steering.Error(), 1e-6);
@@ -326,8 +326,8 @@ namespace Tests
 		// L1: an overflow drop merges the dropped frame's gap into its successor's.
 		TEST_METHOD(OverflowDropKeepsTheDroppedFramesGap)
 		{
-			using AlphaQueuePolicy::GapState;
-			using AlphaQueuePolicy::MergeDroppedGap;
+			using VpQueueRules::GapState;
+			using VpQueueRules::MergeDroppedGap;
 			// The dropped frame carried a no-fill gap (a timestamp break): it survives.
 			GapState merged = MergeDroppedGap(GapState{ true, 0 }, GapState{ false, 0 }, true);
 			Assert::IsTrue(merged.gapBefore);
@@ -523,16 +523,16 @@ namespace Tests
 		// L3/L4: frame counts where time is meant.
 		TEST_METHOD(FailureLimitAndPoolFollowTimeAndTarget)
 		{
-			Assert::AreEqual(120u, AlphaQueuePolicy::ConsecutiveFailureLimit(24.0, true));
-			Assert::AreEqual(600u, AlphaQueuePolicy::ConsecutiveFailureLimit(120.0, true));
-			Assert::AreEqual(300u, AlphaQueuePolicy::ConsecutiveFailureLimit(24.0, false));
-			Assert::AreEqual(300u, AlphaQueuePolicy::ConsecutiveFailureLimit(0.0, true));
-			Assert::AreEqual<size_t>(24, AlphaQueuePolicy::FramesForSeconds(1.0, 24.0, 24, true));
-			Assert::AreEqual<size_t>(120, AlphaQueuePolicy::FramesForSeconds(1.0, 120.0, 24, true));
-			Assert::AreEqual<size_t>(24, AlphaQueuePolicy::FramesForSeconds(1.0, 120.0, 24, false));
-			Assert::AreEqual(11, AlphaQueuePolicy::EarlyUploadSlots(5), L"the default target: the old 8 + 3");
-			Assert::AreEqual(22, AlphaQueuePolicy::EarlyUploadSlots(16), L"target_frames 16: its frames in flight");
-			Assert::AreEqual(11, AlphaQueuePolicy::EarlyUploadSlots(1));
+			Assert::AreEqual(120u, VpQueueRules::ConsecutiveFailureLimit(24.0, true));
+			Assert::AreEqual(600u, VpQueueRules::ConsecutiveFailureLimit(120.0, true));
+			Assert::AreEqual(300u, VpQueueRules::ConsecutiveFailureLimit(24.0, false));
+			Assert::AreEqual(300u, VpQueueRules::ConsecutiveFailureLimit(0.0, true));
+			Assert::AreEqual<size_t>(24, VpQueueRules::FramesForSeconds(1.0, 24.0, 24, true));
+			Assert::AreEqual<size_t>(120, VpQueueRules::FramesForSeconds(1.0, 120.0, 24, true));
+			Assert::AreEqual<size_t>(24, VpQueueRules::FramesForSeconds(1.0, 120.0, 24, false));
+			Assert::AreEqual(11, VpQueueRules::EarlyUploadSlots(5), L"the default target: the old 8 + 3");
+			Assert::AreEqual(22, VpQueueRules::EarlyUploadSlots(16), L"target_frames 16: its frames in flight");
+			Assert::AreEqual(11, VpQueueRules::EarlyUploadSlots(1));
 		}
 
 		// 05-renderahead M5: the whole-hertz mode ranks below the vblank cadence.

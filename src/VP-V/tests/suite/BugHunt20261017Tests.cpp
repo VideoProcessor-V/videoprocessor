@@ -1,12 +1,10 @@
 #include "pch.h"
 #include "CppUnitTest.h"
-#include <VP-V/modules/scaling/output/nls/VpvNlsHookRecovery.h>
 
 #include <VP-V/core/vprenderer/CaptureTimestampGap.h>
 #include <VP-V/core/vprenderer/DisplayRateHold.h>
 #include <VP-V/modules/motion/consumers/DejudderPolicy.h>
 #include <VP-V/modules/motion/consumers/InterpolationTimeline.h>
-#include <vprenderer/NlsHookRecovery.h>
 #include <VP-V/modules/input/queue_timing/PulldownDetector.h>
 
 #include <cmath>
@@ -261,31 +259,6 @@ namespace BugHunt20261017Test
 			Assert::IsFalse(DolbyVisionPairTrusted(true, black, black));
 			// Off the tunnel the rule does not apply.
 			Assert::IsTrue(DolbyVisionPairTrusted(false, dv, black));
-		}
-	};
-
-	TEST_CLASS(NlsHookRecoveryListTests)
-	{
-	public:
-		// The retry's withdrawal edits the caller's list and points the parameters at it
-		// (never at storage local to the recovery: the de-judder extras read them later).
-		TEST_METHOD(NlsWithdrawRepointsParametersAtTheCallerList)
-		{
-			pl_hook a{}, nls{}, b{};
-			std::vector<const pl_hook*> hooks = { &a, &nls, &b };
-			pl_render_params params{};
-			params.hooks = hooks.data();
-			params.num_hooks = static_cast<int>(hooks.size());
-			Assert::IsTrue(Vpv::NlsHookRecovery::WithdrawHook(hooks, params, &nls));
-			Assert::AreEqual(size_t{ 2 }, hooks.size());
-			Assert::IsTrue(params.hooks == hooks.data());
-			Assert::AreEqual(2, params.num_hooks);
-			Assert::IsTrue(params.hooks[0] == &a && params.hooks[1] == &b);
-			Assert::IsFalse(Vpv::NlsHookRecovery::WithdrawHook(hooks, params, &nls));
-			std::vector<const pl_hook*> only = { &nls };
-			Assert::IsTrue(Vpv::NlsHookRecovery::WithdrawHook(only, params, &nls));
-			Assert::IsTrue(params.hooks == nullptr);
-			Assert::AreEqual(0, params.num_hooks);
 		}
 	};
 }

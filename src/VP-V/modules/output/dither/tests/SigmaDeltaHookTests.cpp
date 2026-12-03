@@ -60,6 +60,7 @@ namespace VideoProcessorTest
 			measurement.SetFrame({}, weights);
 			OutputEncodingRepair::Hook repair;
 			std::string allLog;   // every render's libplacebo log (clean apart from the known message)
+#if PL_API_VER < 377
 			for (const enum pl_color_levels levels : { PL_COLOR_LEVELS_LIMITED, PL_COLOR_LEVELS_FULL })
 			{
 				pl_color_repr targetRepr{};
@@ -213,6 +214,164 @@ namespace VideoProcessorTest
 			Assert::IsTrue(OutputEncodingRepair::Needed({ disabledHook.Hook(), compensation[0] }, &errors),
 				L"Another, active PRE_OUTPUT hook still does");
 			Assert::IsFalse(OutputEncodingRepair::Needed({ compensation[0] }, nullptr, PL_LUT_CONVERSION));
+#else
+			// libplacebo >= 377 applies output encoding after PRE_OUTPUT hooks itself (matching
+			// BetaGpuTests.cpp:275-298): OutputEncodingRepair::Needed must stay false and
+			// PRE_OUTPUT / LED+sigma-delta chains must preserve exact limited (235/16) and full
+			// (255/0) codes WITHOUT repair.Get().
+			for (const enum pl_color_levels levels : { PL_COLOR_LEVELS_LIMITED, PL_COLOR_LEVELS_FULL })
+			{
+				for (const RgbaPixel source : { RgbaPixel{ 255, 0, 0, 255 }, RgbaPixel{ 128, 64, 200, 255 } })
+				{
+					const RgbaPixel plain = RenderWithHooks(fixture, {}, levels, source, allLog);
+					const std::vector<const pl_hook*> hooks = { measurement.Hook() };
+					Assert::IsFalse(OutputEncodingRepair::Needed(hooks),
+						L"PL_API_VER >= 377 must NOT request OutputEncodingRepair for PRE_OUTPUT hooks");
+					const RgbaPixel alone = RenderWithHooks(fixture, hooks, levels, source, allLog);
+					const std::wstring label = (levels == PL_COLOR_LEVELS_LIMITED ? L"limited" : L"full") +
+						std::wstring(L": plain ") + std::to_wstring(plain.r) + L"/" + std::to_wstring(plain.g) +
+						L"/" + std::to_wstring(plain.b) + L", PRE_OUTPUT alone " + std::to_wstring(alone.r) + L"/" +
+						std::to_wstring(alone.g) + L"/" + std::to_wstring(alone.b);
+					Assert::IsTrue(std::abs(plain.r - alone.r) <= 1 && std::abs(plain.g - alone.g) <= 1 &&
+						std::abs(plain.b - alone.b) <= 1, label.c_str());
+				}
+			}
+			AssertCleanLibplaceboLog(allLog);
+
+			pl_color_repr limited{};
+			limited.sys = PL_COLOR_SYSTEM_RGB;
+			limited.levels = PL_COLOR_LEVELS_LIMITED;
+			std::string log;
+			const RgbaPixel plainWhite = RenderWithHooks(fixture, {}, PL_COLOR_LEVELS_LIMITED, { 255, 255, 255, 255 }, log);
+			const RgbaPixel aloneWhite = RenderWithHooks(fixture, { measurement.Hook() }, PL_COLOR_LEVELS_LIMITED,
+				{ 255, 255, 255, 255 }, log);
+			const RgbaPixel aloneBlack = RenderWithHooks(fixture, { measurement.Hook() }, PL_COLOR_LEVELS_LIMITED,
+				{ 0, 0, 0, 255 }, log);
+			const RgbaPixel fullWhite = RenderWithHooks(fixture, { measurement.Hook() }, PL_COLOR_LEVELS_FULL,
+				{ 255, 255, 255, 255 }, log);
+			const RgbaPixel fullBlack = RenderWithHooks(fixture, { measurement.Hook() }, PL_COLOR_LEVELS_FULL,
+				{ 0, 0, 0, 255 }, log);
+			Assert::AreEqual(235, static_cast<int>(plainWhite.r));
+			Assert::AreEqual(235, static_cast<int>(aloneWhite.r),
+				L"PRE_OUTPUT hook alone must preserve limited white 235 on libplacebo >= 377");
+			Assert::AreEqual(16, static_cast<int>(aloneBlack.r),
+				L"PRE_OUTPUT hook alone must preserve limited black 16 on libplacebo >= 377");
+			Assert::AreEqual(255, static_cast<int>(fullWhite.r),
+				L"PRE_OUTPUT hook alone must preserve full white 255 on libplacebo >= 377");
+			Assert::AreEqual(0, static_cast<int>(fullBlack.r),
+				L"PRE_OUTPUT hook alone must preserve full black 0 on libplacebo >= 377");
+
+			// In-test negative control: forcing repair.Get() on libplacebo >= 377 double-encodes
+			// limited white away from 235 (16 + 219 * 235/255 = 217.8, ~217-218).
+			repair.SetTarget(limited);
+			const RgbaPixel doubleEncoded = RenderWithHooks(fixture, { repair.Get(), measurement.Hook() },
+				PL_COLOR_LEVELS_LIMITED, { 255, 255, 255, 255 }, log);
+			Assert::IsTrue(repair.Applied() > 0, L"Negative control: forced repair hook must run");
+			Assert::AreNotEqual(235, static_cast<int>(doubleEncoded.r),
+				L"Negative control: forcing OutputEncodingRepair on >= 377 must double-encode limited white away from 235");
+			Assert::IsTrue(doubleEncoded.r >= 215 && doubleEncoded.r <= 219,
+				(L"Negative control: forced OutputEncodingRepair double-encoded white expected ~217-218, got " +
+					std::to_wstring(doubleEncoded.r)).c_str());
+			measurement.Release();
+
+			// Neutral LED compensation shader alone (without repair.Get()) preserves limited range.
+			CustomHookChain::Chain chain({
+				[](const std::string& file, std::string& source, std::string& reason)
+				{
+					source = LoadBundledShader(file.c_str());
+					reason = "bundled shader not found";
+					return !source.empty();
+				},
+				[&fixture](const std::string& source) -> const pl_hook*
+				{
+					return pl_mpv_user_shader_parse(fixture.Gpu(), source.data(), source.size());
+				},
+				[](const pl_hook*& hook) { pl_mpv_user_shader_destroy(&hook); } });
+			ConfiguredShaderRule rule;
+			rule.name = "led_compensation";
+			rule.filename = "LED compensation.glsl";
+			chain.Configure({ rule });
+			CustomHookChain::TemplateValues values;
+			values.outputWidth = values.outputHeight = 64;
+			chain.Ensure(values);
+			std::vector<const pl_hook*> compensation;
+			chain.Collect(false, compensation);
+			Assert::AreEqual(size_t{ 1 }, compensation.size(), L"libplacebo rejected LED compensation.glsl");
+			for (const char* name : { "gain", "boost" })
+				Assert::IsTrue(CustomHookChain::SetHookParameter(compensation[0], name, 1.0));
+			Assert::IsTrue(CustomHookChain::SetHookParameter(compensation[0], "gain_domain", 0.0));
+			Assert::IsTrue(CustomHookChain::SetHookParameter(compensation[0], "knee", 0.08));
+			Assert::IsTrue(CustomHookChain::SetHookParameter(compensation[0], "compensation_eotf", 2.2));
+			Assert::IsFalse(OutputEncodingRepair::Needed({ compensation[0] }));
+			for (const RgbaPixel source : { RgbaPixel{ 255, 0, 0, 255 }, RgbaPixel{ 128, 64, 200, 255 } })
+			{
+				const RgbaPixel reference = RenderWithHooks(fixture, {}, PL_COLOR_LEVELS_LIMITED, source, log);
+				const RgbaPixel withComp = RenderWithHooks(fixture, { compensation[0] },
+					PL_COLOR_LEVELS_LIMITED, source, log);
+				Assert::IsTrue(std::abs(reference.r - withComp.r) <= 1 && std::abs(reference.g - withComp.g) <= 1 &&
+					std::abs(reference.b - withComp.b) <= 1,
+					(L"LED compensation, limited: plain " + std::to_wstring(reference.r) + L"/" +
+						std::to_wstring(reference.g) + L"/" + std::to_wstring(reference.b) + L", without repair " +
+						std::to_wstring(withComp.r) + L"/" + std::to_wstring(withComp.g) + L"/" +
+						std::to_wstring(withComp.b)).c_str());
+			}
+
+			// Domain contract: LED + sigma-delta WITHOUT repair.Get() preserves limited 235/16 and full 255/0.
+			for (const enum pl_color_levels levels : { PL_COLOR_LEVELS_LIMITED, PL_COLOR_LEVELS_FULL })
+			{
+				const bool isLimited = levels == PL_COLOR_LEVELS_LIMITED;
+				CustomHookChain::Chain sigmaChain({
+					[](const std::string& file, std::string& source, std::string& reason)
+					{
+						source = LoadBundledShader(file.c_str());
+						reason = "bundled shader not found";
+						return !source.empty();
+					},
+					[&fixture](const std::string& source) -> const pl_hook*
+					{
+						return pl_mpv_user_shader_parse(fixture.Gpu(), source.data(), source.size());
+					},
+					[](const pl_hook*& hook) { pl_mpv_user_shader_destroy(&hook); } });
+				ConfiguredShaderRule sigma;
+				sigma.name = "sigma_delta";
+				sigma.filename = "Temporal sigma-delta.glsl";
+				sigma.parameters = { { "enabled", "1" }, { "levels_full", isLimited ? "0" : "1" },
+					{ "swapchain_bits", "8" }, { "noise_amplitude", "0" } };
+				sigmaChain.Configure({ sigma });
+				CustomHookChain::TemplateValues sigmaValues;
+				sigmaValues.outputWidth = sigmaValues.outputHeight = 2;
+				sigmaChain.Ensure(sigmaValues);
+				std::vector<const pl_hook*> sigmaHooks;
+				sigmaChain.Collect(false, sigmaHooks);
+				Assert::AreEqual(size_t{ 1 }, sigmaHooks.size(), L"libplacebo rejected the sigma-delta");
+				LedDrive::MeasurementHook led;
+				led.SetFrame({}, weights);
+				const std::vector<const pl_hook*> chainHooks = { led.Hook(), sigmaHooks[0] };
+				Assert::IsFalse(OutputEncodingRepair::Needed(chainHooks));
+				const RgbaPixel white = RenderWithHooks(fixture, chainHooks, levels, { 255, 255, 255, 255 }, log);
+				const RgbaPixel black = RenderWithHooks(fixture, chainHooks, levels, { 0, 0, 0, 255 }, log);
+				if (isLimited)
+				{
+					// Negative control on the LED+sigma-delta chain: forcing repair.Get() double-encodes white.
+					repair.SetTarget(limited);
+					const RgbaPixel forcedWhite = RenderWithHooks(fixture, { repair.Get(), led.Hook(), sigmaHooks[0] },
+						levels, { 255, 255, 255, 255 }, log);
+					Assert::IsTrue(forcedWhite.g >= 215 && forcedWhite.g <= 219,
+						(L"Negative control: forced repair on LED+sigma-delta double-encoded white expected ~217-218, got " +
+							std::to_wstring(forcedWhite.g)).c_str());
+				}
+				led.Release();
+				Assert::AreEqual(isLimited ? 235 : 255, static_cast<int>(white.g),
+					isLimited ? L"Limited white with LED hook and sigma-delta (no repair on >= 377)" :
+						L"Full white with LED hook and sigma-delta (no repair on >= 377)");
+				Assert::AreEqual(isLimited ? 16 : 0, static_cast<int>(black.g),
+					isLimited ? L"Limited black with LED hook and sigma-delta (no repair on >= 377)" :
+						L"Full black with LED hook and sigma-delta (no repair on >= 377)");
+			}
+
+			Assert::IsFalse(OutputEncodingRepair::Needed({ repair.Get() }));
+			Assert::IsFalse(OutputEncodingRepair::Needed({ compensation[0] }, nullptr, PL_LUT_CONVERSION));
+#endif
 		}
 
 		// The cinema path (stage 6a re-audit): limited range on a 10-bit
@@ -336,7 +495,9 @@ namespace VideoProcessorTest
 			limited.bits.color_depth = 8;
 			limited.bits.bit_shift = 2;
 			repair.SetTarget(limited);
-			const std::vector<const pl_hook*> hooks = { repair.Get(), led.Hook(), sigmaHooks[0] };
+			std::vector<const pl_hook*> hooks = { led.Hook(), sigmaHooks[0] };
+			if (OutputEncodingRepair::Needed(hooks))
+				hooks.insert(hooks.begin(), repair.Get());
 			auto describe = [](const std::vector<int>& codes)
 			{
 				std::wstring text;

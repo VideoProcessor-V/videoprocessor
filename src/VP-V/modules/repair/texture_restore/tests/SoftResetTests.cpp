@@ -22,7 +22,6 @@
 #include <VP-V/modules/control/config/config_pages/VpvTierTable.generated.h>
 #include <VP-V/modules/input/source_analysis/events/shared/CutFadeJudge.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
-#include <VP-V/modules/repair/temporal_detail/SharedSceneSource.h>
 #include <VP-V/modules/repair/temporal_detail/TemporalDetailModel.h>
 #include <VP-V/modules/repair/temporal_detail/TemporalDetailMotion.h>
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
@@ -248,7 +247,7 @@ namespace SoftResetTestsNs
 	{
 		std::vector<std::vector<double>> pictures;
 		std::vector<TemporalDetail::Diagnostics> diag;
-		unsigned long long softResets = 0, waiting = 0, missing = 0;   // the SharedSceneSource's counters (plan runs only)
+		unsigned long long softResets = 0, waiting = 0, missing = 0;   // the consumers' counters (plan runs only)
 	};
 
 	// Textured scene with 32 px quiet windows (period 64, matching TemporalDetailModelTests::Master/Code) so GrainSplit
@@ -317,14 +316,31 @@ namespace SoftResetTestsNs
 		return r;
 	}
 
-	// The same run on the production consumers' answer: a SharedSceneSource on PlanReader with cut_soft_reset = softReset.
+	// The same run on the production consumers' answer: SceneRestartOf + SoftResetWatch on PlanReader with cut_soft_reset = softReset.
 	TdRun RunTemporalDetailOnPlan(int frames, bool softReset)
 	{
-		TemporalDetail::SharedSceneSource source(&PlanReader, softReset);
-		TdRun r = RunTemporalDetail(frames, [&source](uint64_t seq) { return source.Read(seq); });
-		r.softResets = source.SoftResets();
-		r.waiting = source.SoftWaiting();
-		r.missing = source.Missing();
+		VpDetailRestore::SoftResetWatch watch;
+		unsigned long long softResets = 0, missing = 0;
+		TdRun r = RunTemporalDetail(frames, [&](uint64_t seq) {
+			const VpDetailRestore::SceneRestartAnswer a = VpDetailRestore::SceneRestartOf(seq, &PlanReader, softReset);
+			watch.Note(a);
+			softResets += a.softPartial ? 1u : 0u;
+			missing += a.fromRecord ? 0u : 1u;
+			TemporalDetail::SceneRestartInput s;
+			s.given = true;
+			s.restart = a.restart;
+			s.fromRecord = a.fromRecord;
+			s.fadeWithoutKeep = a.fadeWithoutKeep;
+			s.fadePartial = a.fadePartial;
+			s.softPartial = a.softPartial;
+			s.historyKeep = a.historyKeep;
+			s.strength = a.softPartial ? a.strength : 0.0;
+			s.statusNote = VpDetailRestore::SoftResetStatusText(softReset, watch.Inactive());
+			return s;
+		});
+		r.softResets = softResets;
+		r.waiting = watch.waiting;
+		r.missing = missing;
 		return r;
 	}
 
@@ -627,78 +643,6 @@ namespace SoftResetTestsNs
 			Assert::IsFalse(TextureRestore::Module().SceneSoftResetInactive());
 			Assert::AreEqual(0ull, DetailPulse::Module().SceneSoftResets());
 			Assert::AreEqual(0ull, TextureRestore::Module().SceneSoftResets());
-		}
-
-		// Temporal detail reads the same soft-reset product as detail pulse and texture restore.
-		// TemporalDetail::SharedSceneSource copies the consumers' VpDetailRestore::SceneRestartAnswer field for field.
-
-		// The adapter: SceneRestartOf's answer, field for field, for every case the rule tells apart; the consumers' status note; their
-		// M3 watch.
-		TEST_METHOD(TemporalDetailSceneSourceCopiesTheConsumersAnswer)
-		{
-			auto same = [](const VpDetailRestore::SceneRestartAnswer& a, const TemporalDetail::SceneRestartInput& s, const std::string& what) {
-				const std::wstring m = Wide(what);
-				Assert::IsTrue(s.given, m.c_str());
-				Assert::AreEqual(a.restart, s.restart, m.c_str());
-				Assert::AreEqual(a.fromRecord, s.fromRecord, m.c_str());
-				Assert::AreEqual(a.fadeWithoutKeep, s.fadeWithoutKeep, m.c_str());
-				Assert::AreEqual(a.fadePartial, s.fadePartial, m.c_str());
-				Assert::AreEqual(a.softPartial, s.softPartial, m.c_str());
-				Assert::AreEqual(double(a.historyKeep), s.historyKeep, m.c_str());
-				Assert::AreEqual(a.softPartial ? double(a.strength) : 0.0, s.strength, m.c_str());
-			};
-			const char* names[] = { "a confirmed candidate at the bar", "0.99: below the bar", "a provisional candidate", "the delivered cut",
-				"the frame's own cut verdict", "a flash", "a candidate inside a fade", "no scene group", "a plain frame" };
-			for (int k = 0; k < 9; ++k)
-			{
-				g_plan = Plan();
-				g_plan.softAt = 7;
-				switch (k)
-				{
-				case 1: g_plan.softStrength = 0.99f; break;
-				case 2: g_plan.softConfirmed = false; break;
-				case 3: g_plan.softAt = 0; g_plan.cutAt = 7; break;
-				case 4: g_plan.softAt = 0; g_plan.cutHereAt = 7; break;
-				case 5: g_plan.softAt = 0; g_plan.flashAt = 7; break;
-				case 6: g_plan.fadeFrom = 5; g_plan.fadeTo = 10; break;
-				case 7: g_plan.missingAt = 7; break;
-				case 8: g_plan.softAt = 0; break;
-				default: break;
-				}
-				for (int on = 0; on < 2; ++on)
-				{
-					const std::string what = std::string(names[k]) + (on ? " (on)" : " (off)");
-					const VpDetailRestore::SceneRestartAnswer a = VpDetailRestore::SceneRestartOf(7, &PlanReader, on != 0);
-					TemporalDetail::SharedSceneSource source(&PlanReader, on != 0);
-					const TemporalDetail::SceneRestartInput s = source.Read(7);
-					same(a, s, what);
-					same(a, TemporalDetail::SharedSceneSource::From(a), what + ", From");
-					Assert::AreEqual(std::string(VpDetailRestore::SoftResetStatusText(on != 0, false)), std::string(s.statusNote), Wide(what).c_str());
-					Assert::AreEqual(a.softPartial ? 1ull : 0ull, source.SoftResets(), Wide(what).c_str());
-					Assert::AreEqual(a.fromRecord ? 0ull : 1ull, source.Missing(), Wide(what).c_str());
-				}
-			}
-			// As the TD input: only the confirmed candidate at the bar is a soft reset, keep 0.5 at strength 1, and only when on.
-			g_plan = Plan();
-			g_plan.softAt = 7;
-			const TemporalDetail::SceneRestartInput on = TemporalDetail::SharedSceneSource(&PlanReader, true).Read(7);
-			const TemporalDetail::SceneRestartInput off = TemporalDetail::SharedSceneSource(&PlanReader, false).Read(7);
-			Assert::IsTrue(on.softPartial && !on.restart && !on.fadePartial && on.historyKeep == 0.5 && on.strength == 1.0, L"on: the soft reset");
-			Assert::IsTrue(!off.softPartial && !off.restart && off.historyKeep == 1.0 && off.strength == 0.0, L"off: nothing");
-			Assert::AreEqual(std::string(""), std::string(on.statusNote), L"on and able to act: no note");
-			Assert::AreEqual(std::string(", soft reset: off"), std::string(off.statusNote));
-			// The consumers' M3 watch: kSoftResetInactiveGroups provisional groups make the note "inactive"; Forget starts it over.
-			g_plan.allProvisional = true;
-			TemporalDetail::SharedSceneSource watch(&PlanReader, true);
-			TemporalDetail::SceneRestartInput last;
-			for (int k = 1; k <= VpDetailRestore::kSoftResetInactiveGroups; ++k)
-				last = watch.Read(uint64_t(k));
-			Assert::IsTrue(watch.SoftResetInactive(), L"only provisional verdicts: inactive");
-			Assert::AreEqual(std::string(", soft reset: on (inactive: provisional verdicts only)"), std::string(last.statusNote));
-			Assert::AreEqual(1ull, watch.SoftWaiting(), L"the provisional candidate is counted as waiting");
-			Assert::AreEqual(0ull, watch.SoftResets(), L"and never fires");
-			watch.Forget();
-			Assert::IsFalse(watch.SoftResetInactive(), L"Forget: the provisional run starts over");
 		}
 
 		// The TD model on the consumers' answer: off = no soft reset and exactly the pictures of the stream without the candidate; on =

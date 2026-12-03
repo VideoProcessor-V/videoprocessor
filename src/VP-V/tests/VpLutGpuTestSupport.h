@@ -1623,6 +1623,9 @@ namespace
 #if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
 				params.output_fbo_float32 = c.outputFloat32;
 #endif
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+				params.fbo_float32 = c.outputFloat32;
+#endif
 				params.sigmoid_params = c.sigmoid ? &pl_sigmoid_default_params : nullptr;
 				params.disable_linear_scaling = !c.linear;
 				if (!m.peakDetection)
@@ -1673,13 +1676,22 @@ namespace
 			return more;
 		}
 
+#if PL_API_VER >= 377
+		// VP-V patch 0002 (libplacebo >= 377) clamps 10-bit limited RGB to ITU-R BT.709/2100 legal range [4, 1019].
+		constexpr int kErMinCode = 4;
+		constexpr int kErMaxCode = 1019;
+#else
+		constexpr int kErMinCode = 0;
+		constexpr int kErMaxCode = 1023;
+#endif
+
 		// 64 + 876 * Eout^-1(Esrc(v)), v = (code - 64) / 876: the carry's
 		// transfer conversion on a grey, from the decision's own transfers.
 		static int ErExpected(const ExtendedRange::Decision& d, int code)
 		{
 			const double v = (code - 64) / 876.0;
 			const double o = ExtendedRange::FromLinear(d.output, ExtendedRange::ToLinear(d.source, v));
-			return (std::min)((std::max)(static_cast<int>(std::lround(64 + 876 * o)), 0), 1023);
+			return (std::min)((std::max)(static_cast<int>(std::lround(64 + 876 * o)), kErMinCode), kErMaxCode);
 		}
 
 		// Limited 10-bit YCbCr codes of R'G'B' (any values) for matrix kr / kb.
@@ -1788,11 +1800,11 @@ namespace
 						if (codes[i] >= 64 && codes[i] <= 940)
 							Assert::IsTrue(std::abs(got[i] - offCodes[i]) <= 1,
 								ToWide(name + ": in-range grey " + std::to_string(codes[i]) + " differs from switch-off\n" + report).c_str());
-						// Strictly increasing except where the 10-bit output saturates:
-						// sRGB/BT.1886 -> a power output expands BTB (sRGB code 4 ->
-						// about -17, below code 0), so the deepest greys may all read 0
-						// (GPU run 2026-10-16: 0 0 11 64 ...); 1023 likewise at the top.
-						const bool rail = got[i] == 0 || got[i] == 1023;
+						// Strictly increasing except where the 10-bit output saturates at the
+						// range rails ([0, 1023] on < 377; [4, 1019] ITU-R reserved-code exclusion
+						// on >= 377): sRGB/BT.1886 -> a power output expands BTB below the floor,
+						// so the deepest greys may all saturate at kErMinCode; kErMaxCode at top.
+						const bool rail = got[i] == kErMinCode || got[i] == kErMaxCode;
 						Assert::IsTrue(rail ? got[i] >= previous : got[i] > previous,
 							ToWide(name + ": not monotonic\n" + report).c_str());
 						previous = got[i];

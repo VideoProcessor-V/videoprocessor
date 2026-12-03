@@ -18,7 +18,7 @@
 //    SelectActivePicturePreparation (v1.4.02, reference copy below).
 
 #include <VP-V/core/RateBounds.h>
-#include <VP-V/modules/input/queue_timing/AlphaQueuePolicyVpCompat.h>
+#include <VP-V/modules/input/queue_timing/VpQueueRules.h>
 #include <VP-V/modules/input/queue_timing/VpFixedBudgetPolicy.h>
 #include <VP-V/core/vprenderer/QueueLookaheadWalk.h>
 #include <VP-V/core/vprenderer/QueueTimingPolicy.h>
@@ -100,7 +100,7 @@ namespace
 		if (!useFrameQueue)
 			return 1;
 		const size_t desired = hold.active ? AlphaQueuePolicy::ClampDesiredDepthToCapacity(hold.targetFrames, capacity) : lockedFilmTarget;
-		return AlphaQueuePolicy::CombineQueueTarget(desired, credit, floor, fixes);
+		return VpQueueRules::CombineQueueTarget(desired, credit, floor, fixes);
 	}
 
 	int64_t FrozenTicks(const FrozenHold& hold, bool timeline, bool fileFrame, int64_t arrival, bool arrivalIsFrameStart, int64_t enqueue,
@@ -124,18 +124,18 @@ namespace
 		double signalRateHz, double frontFilmHz, bool fixes, bool file, bool qpc, const FrozenHold& hold, double headAgeMs, bool headIsFrameStart, unsigned& run)
 	{
 		FrozenBacklog r;
-		const double queueRateHz = fixes ? AlphaQueuePolicy::QueueFrameRateHz(frontFilmHz, signalRateHz) : captureRateHz;
-		r.recovered = !file && AlphaQueuePolicy::ShouldRecoverBacklog(queueBefore, target, oldestMs, cycleMs, queueRateHz, fixes);
+		const double queueRateHz = fixes ? VpQueueRules::QueueFrameRateHz(frontFilmHz, signalRateHz) : captureRateHz;
+		r.recovered = !file && VpQueueRules::ShouldRecoverBacklog(queueBefore, target, oldestMs, cycleMs, queueRateHz, fixes);
 		const bool heldEvaluated = !r.recovered && hold.active && qpc && !file && queueBefore > 0;
 		if (!heldEvaluated)
 			run = 0;
 		if (heldEvaluated)
 		{
 			const double heldMs = DelayBudget::WaitAfterTimestampMs(hold.holdMs, hold.transferMs, headIsFrameStart);
-			r.held = AlphaQueuePolicy::ShouldShedHeldBacklog(queueBefore, target, headAgeMs, heldMs, queueRateHz) ||
-				AlphaQueuePolicy::ShouldShedHeldExcess(queueBefore, target, headAgeMs, heldMs, queueRateHz, run, hold.holdMs);
+			r.held = VpQueueRules::ShouldShedHeldBacklog(queueBefore, target, headAgeMs, heldMs, queueRateHz) ||
+				VpQueueRules::ShouldShedHeldExcess(queueBefore, target, headAgeMs, heldMs, queueRateHz, run, hold.holdMs);
 			if (r.held)
-				r.heldDrop = AlphaQueuePolicy::HeldShedFrames(queueBefore, target, headAgeMs, heldMs, queueRateHz);
+				r.heldDrop = VpQueueRules::HeldShedFrames(queueBefore, target, headAgeMs, heldMs, queueRateHz);
 			r.recovered = r.held && r.heldDrop > 0;
 		}
 		return r;
@@ -430,7 +430,7 @@ namespace VpvTests
 				r.activePictureConfigured = rng() % 6; r.maxActivePicture = 1 + rng() % 4; r.statisticsDepth = rng() % 8;
 				r.outwardFutureFrames = rng() % 4;
 				const auto walk = QueueLookaheadWalk::SelectWalk(queue, r);
-				const auto old = AlphaQueuePolicy::SelectLookaheadWalk(queue, r.activePictureConfigured, r.statisticsDepth, r.maxActivePicture);
+				const auto old = VpQueueRules::SelectLookaheadWalk(queue, r.activePictureConfigured, r.statisticsDepth, r.maxActivePicture);
 				Assert::IsTrue(old.window.indices == walk.window.indices);
 				Assert::AreEqual(old.window.availableFutureFrames, walk.window.availableFutureFrames);
 				Assert::AreEqual(old.window.effectiveFutureFrames, walk.window.effectiveFutureFrames);

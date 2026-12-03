@@ -20,8 +20,9 @@ $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
 
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 $exe = Join-Path $OutDir 'PatternLibSelfTest.exe'
+$srcRoot = (Resolve-Path (Join-Path $here '..\..\..\..\..')).Path
 $sources = @('ColorMath.cpp', 'PatternCodes.cpp', 'PatternPlan.cpp', 'tests\PatternLibSelfTest.cpp') | ForEach-Object { '"' + (Join-Path $here $_) + '"' }
-$cl = 'cl.exe /nologo /std:c++17 /EHsc /W4 /WX /permissive- /Fo"' + $OutDir + '\\" /Fe"' + $exe + '" ' + ($sources -join ' ')
+$cl = 'cl.exe /nologo /std:c++17 /EHsc /W4 /WX /permissive- /I"' + $srcRoot + '" /Fo"' + $OutDir + '\\" /Fe"' + $exe + '" ' + ($sources -join ' ')
 cmd /c "`"$vcvars`" >nul && $cl"
 if ($LASTEXITCODE -ne 0) { throw "compile failed ($LASTEXITCODE)" }
 & $exe

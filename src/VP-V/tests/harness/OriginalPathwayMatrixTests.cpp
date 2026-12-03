@@ -366,83 +366,191 @@ namespace
 	};
 
 	// Negative Control B (Blueprint Section 12.1): Test-only RAII perturbation guard (zero Bill-file edits).
-	// Stages an exact 1-LSB (1.0 / 1023.0) ten-bit R-channel perturbation mpv user shader inside a
-	// temporary shader directory pointed to by VP_TEST_SHADER_DIR and exposes the [shader.standard.*]
-	// stanza + profile name so the harness injects a deterministic 1-code leak WHILE
-	// `pipeline_original_pathway: on` is active. Exiting scope deletes the temp shader folder and
-	// restores VP_TEST_SHADER_DIR unconditionally so clean Original runs restore cleanOriginalHash == billHash.
-	// Wave 4 durability note: because Bill's renderer honors explicit user shaders via SelectShaderProfiles,
-	// this probe remains valid on Original pathway; if a future change ever alters user-shader gating on
-	// Original pathway, the test fails closed on `shadersSelected` / hash equality (never silently vacuous).
+	// Stages an explicit 1-LSB (1/1023) R-channel perturbation mpv GLSL hook in
+	// <CurrentExeDir>\shaders\VpvTest1LsbProbe.glsl (using the same backup/restore RAII cleanup as
+	// StagedExeNlsShaderGuard, because Bill's unmodified ReadUserShader loads strictly from
+	// <CurrentExeDir>\shaders\ and Bill only executes `shader_type: nls` hooks on Original pathway).
+	// Pairing with `[vprenderer.viewport] anamorphic_scale: 1.25` (no `screen_aspect`) engages
+	// `NlsMappingMode::ACTIVE` while keeping `source.crop` and `target.crop` bit-identical to clean
+	// Bill (zero geometry distortion; pure 1-LSB perturbation in `//!HOOK OUTPUT`).
+	// Exiting scope unconditionally restores/removes the staged file and directory so clean Original
+	// runs restore cleanOriginalHash == billHash (Rule 2 zero-leakage proof).
 	class TestPerturbationGuard
 	{
 	public:
 		TestPerturbationGuard()
 		{
-			const DWORD sz = GetEnvironmentVariableW(L"VP_TEST_SHADER_DIR", nullptr, 0);
-			if (sz > 0)
+			const std::string shaderText =
+				"//!PARAM stretch_ratio\n"
+				"//!DESC Active-picture stretch ratio supplied by VideoProcessor\n"
+				"//!TYPE DYNAMIC float\n"
+				"//!MINIMUM 1.0\n"
+				"//!MAXIMUM 1.5\n"
+				"1.0\n"
+				"\n"
+				"//!PARAM warp_axis\n"
+				"//!DESC 0 for horizontal mapping, 1 for vertical mapping\n"
+				"//!TYPE DYNAMIC float\n"
+				"//!MINIMUM 0.0\n"
+				"//!MAXIMUM 1.0\n"
+				"0.0\n"
+				"\n"
+				"//!HOOK OUTPUT\n"
+				"//!BIND HOOKED\n"
+				"//!DESC VP-V Test-Only 1-LSB Original Pathway Leak Probe\n"
+				"\n"
+				"vec4 hook()\n"
+				"{\n"
+				"    vec4 c = HOOKED_tex(HOOKED_pos);\n"
+				"    // Keep stretch_ratio/warp_axis live while applying an exact 1-code (1/1023) perturbation without clipping.\n"
+				"    float active = step(0.0, stretch_ratio + warp_axis);\n"
+				"    float delta = active * float({{strength}}) / 1023.0;\n"
+				"    c.r = c.r < 0.5 ? (c.r + delta) : (c.r - delta);\n"
+				"    return c;\n"
+				"}\n";
+
+			std::vector<wchar_t> exeBuf(32768, L'\0');
+			const DWORD exeLen = GetModuleFileNameW(nullptr, exeBuf.data(), static_cast<DWORD>(exeBuf.size()));
+			Assert::IsTrue(exeLen > 0 && exeLen < exeBuf.size(),
+				L"TestPerturbationGuard: GetModuleFileNameW(nullptr) failed");
+			const std::wstring exePath(exeBuf.data(), exeLen);
+			const size_t slash = exePath.find_last_of(L"\\/");
+			Assert::IsTrue(slash != std::wstring::npos,
+				L"TestPerturbationGuard: current executable path has no directory separator");
+
+			shadersDir_ = exePath.substr(0, slash) + L"\\shaders";
+			targetPath_ = shadersDir_ + L"\\VpvTest1LsbProbe.glsl";
+
+			const DWORD dirAttr = GetFileAttributesW(shadersDir_.c_str());
+			if (dirAttr == INVALID_FILE_ATTRIBUTES)
 			{
-				prevShaderDir_.resize(sz, L'\0');
-				const DWORD got = GetEnvironmentVariableW(L"VP_TEST_SHADER_DIR", &prevShaderDir_[0], sz);
-				prevShaderDir_.resize(got < sz ? got : sz - 1);
-				hadPrevShaderDir_ = true;
+				const BOOL created = CreateDirectoryW(shadersDir_.c_str(), nullptr);
+				const DWORD err = GetLastError();
+				Assert::IsTrue(created != FALSE,
+					(L"TestPerturbationGuard: failed to create <CurrentExeDir>\\shaders (" + shadersDir_ +
+						L", win32=" + std::to_wstring(err) + L")").c_str());
+				createdShadersDir_ = true;
 			}
-			wchar_t tempPath[MAX_PATH] = {};
-			GetTempPathW(MAX_PATH, tempPath);
-			rootDir_ = std::wstring(tempPath) + L"vp-orig-leak-probe-" + std::to_wstring(GetCurrentProcessId());
-			const std::wstring shadersDir = rootDir_ + L"\\shaders";
-			CreateDirectoryW(rootDir_.c_str(), nullptr);
-			CreateDirectoryW(shadersDir.c_str(), nullptr);
-			const std::wstring glslPath = shadersDir + L"\\VpvTest1LsbProbe.glsl";
+			else
 			{
-				std::ofstream out(glslPath, std::ios::trunc | std::ios::binary);
-				Assert::IsTrue(out.is_open(), L"TestPerturbationGuard failed to open temp shader file");
-				out << "//!HOOK OUTPUT\n"
-					<< "//!BIND HOOKED\n"
-					<< "//!DESC VP-V Test-Only 1-LSB Original Pathway Leak Probe\n"
-					<< "vec4 hook()\n"
-					<< "{\n"
-					<< "    vec4 c = HOOKED_tex(HOOKED_pos);\n"
-					<< "    // Exact 1-code perturbation (1 / 1023) without clipping at 0 or 1.\n"
-					<< "    c.r = c.r < 0.5 ? (c.r + (1.0 / 1023.0)) : (c.r - (1.0 / 1023.0));\n"
-					<< "    return c;\n"
-					<< "}\n";
-				out.flush();
-				Assert::IsTrue(out.good(), L"TestPerturbationGuard failed to write temp shader file");
+				Assert::IsTrue((dirAttr & FILE_ATTRIBUTE_DIRECTORY) != 0,
+					(L"TestPerturbationGuard: <CurrentExeDir>\\shaders exists but is not a directory: " + shadersDir_).c_str());
 			}
-			SetBothEnvW(L"VP_TEST_SHADER_DIR", &rootDir_);
+
+			const DWORD targetAttr = GetFileAttributesW(targetPath_.c_str());
+			if (targetAttr != INVALID_FILE_ATTRIBUTES)
+			{
+				Assert::IsTrue((targetAttr & FILE_ATTRIBUTE_DIRECTORY) == 0,
+					(L"TestPerturbationGuard: <CurrentExeDir>\\shaders\\VpvTest1LsbProbe.glsl is a directory: " + targetPath_).c_str());
+				std::ifstream existing(targetPath_, std::ios::binary | std::ios::ate);
+				Assert::IsTrue(existing.is_open(),
+					(L"TestPerturbationGuard: failed to back up existing probe shader: " + targetPath_).c_str());
+				const std::streamoff existingLen = existing.tellg();
+				Assert::IsTrue(existingLen >= 0, L"TestPerturbationGuard: failed to measure existing probe shader");
+				backupBytes_.resize(static_cast<size_t>(existingLen));
+				if (existingLen > 0)
+				{
+					existing.seekg(0, std::ios::beg);
+					Assert::IsTrue(static_cast<bool>(existing.read(&backupBytes_[0], static_cast<std::streamsize>(existingLen))),
+						(L"TestPerturbationGuard: failed to read existing probe shader backup: " + targetPath_).c_str());
+				}
+				hadExistingTarget_ = true;
+				if (backupBytes_ == shaderText)
+					return;
+			}
+
+			bool wrote = false;
+			DWORD writeErr = 0;
+			{
+				std::ofstream out(targetPath_, std::ios::binary | std::ios::trunc);
+				if (out.is_open())
+				{
+					out.write(shaderText.data(), static_cast<std::streamsize>(shaderText.size()));
+					out.flush();
+					wrote = out.good();
+				}
+				if (!wrote)
+					writeErr = GetLastError();
+			}
+			if (!wrote)
+			{
+				if (!hadExistingTarget_)
+					DeleteFileW(targetPath_.c_str());
+				if (createdShadersDir_)
+					RemoveDirectoryW(shadersDir_.c_str());
+				Assert::Fail((L"TestPerturbationGuard: failed to stage VpvTest1LsbProbe.glsl at " + targetPath_ +
+					L" (win32=" + std::to_wstring(writeErr) + L")").c_str());
+			}
+			staged_ = true;
 		}
 		TestPerturbationGuard(const TestPerturbationGuard&) = delete;
 		TestPerturbationGuard& operator=(const TestPerturbationGuard&) = delete;
-		~TestPerturbationGuard()
+		~TestPerturbationGuard() noexcept
 		{
-			SetBothEnvW(L"VP_TEST_SHADER_DIR", hadPrevShaderDir_ ? &prevShaderDir_ : nullptr);
-			RemoveFolderTreeW(rootDir_);
+			try
+			{
+				if (staged_)
+				{
+					if (hadExistingTarget_)
+					{
+						std::ofstream out(targetPath_, std::ios::binary | std::ios::trunc);
+						if (out.is_open())
+						{
+							if (!backupBytes_.empty())
+								out.write(backupBytes_.data(), static_cast<std::streamsize>(backupBytes_.size()));
+							out.flush();
+						}
+					}
+					else
+					{
+						SetFileAttributesW(targetPath_.c_str(), FILE_ATTRIBUTE_NORMAL);
+						DeleteFileW(targetPath_.c_str());
+					}
+				}
+				if (createdShadersDir_)
+					RemoveDirectoryW(shadersDir_.c_str());
+			}
+			catch (...)
+			{
+			}
 		}
 
 		std::string ShaderConfigStanza() const
 		{
 			return
-				"[shader.standard]\n"
-				"type: multi\n"
+				"[vprenderer.viewport]\n"
+				"anamorphic_scale: 1.25\n"
+				"[shader.nls]\n"
 				"label: Off\n"
-				"[shader.standard.vpv_test_1lsb_probe]\n"
-				"shader_type: custom\n"
+				"[shader.nls.vpv_test_1lsb_probe]\n"
+				"shader_type: nls\n"
 				"label: Test 1-LSB Leak Probe\n"
-				"stage: post_resize\n"
-				"order: 99\n"
-				"glsl_file: VpvTest1LsbProbe.glsl\n";
+				"stage: pre_resize\n"
+				"order: 10\n"
+				"glsl_file: VpvTest1LsbProbe.glsl\n"
+				"quality: high\n"
+				"geometry: classic\n"
+				"strength: 1.0\n"
+				"curve: 2.0\n"
+				"tolerance_percent: 5\n"
+				"max_stretch_ratio: 1.4\n"
+				"aspect_direction: narrower_only\n"
+				"vprenderer_max_crop_percent: 0\n"
+				"vprenderer_crop_preference: preserve_image\n";
 		}
 
 		std::vector<std::string> ShaderProfiles() const
 		{
-			return { "standard.vpv_test_1lsb_probe" };
+			return { "nls.vpv_test_1lsb_probe" };
 		}
 
 	private:
-		bool hadPrevShaderDir_ = false;
-		std::wstring prevShaderDir_;
-		std::wstring rootDir_;
+		std::wstring shadersDir_;
+		std::wstring targetPath_;
+		std::string backupBytes_;
+		bool createdShadersDir_ = false;
+		bool hadExistingTarget_ = false;
+		bool staged_ = false;
 	};
 
 	std::string ResolveNlsSourceFile(const std::string& dllPath)
@@ -1290,6 +1398,10 @@ namespace
 			(void)(Vpv::PluginGuard::Check(dll, attachReason) && Vpv::PluginGuard::Attach(dll, attachReason));
 		}
 
+		const std::string onscreenEnv = MatrixEnvText("VP_TEST_HARNESS_ONSCREEN");
+		const bool onscreen = onscreenEnv == "1" || onscreenEnv == "true" || onscreenEnv == "on";
+		const int winX = onscreen ? 40 : -4000;
+		const int winY = onscreen ? 40 : -4000;
 		WNDCLASSA wc{};
 		wc.lpfnWndProc = DefWindowProcA;
 		wc.hInstance = GetModuleHandleA(nullptr);
@@ -1300,10 +1412,10 @@ namespace
 			wc.lpszClassName,
 			"VP Original Matrix Harness",
 			WS_POPUP,
-			-4000, -4000, winWidth, winHeight,
+			winX, winY, winWidth, winHeight,
 			nullptr, nullptr, wc.hInstance, nullptr);
 		resources.SetWindow(hwnd);
-		Assert::IsNotNull(hwnd, L"off-screen harness window created");
+		Assert::IsNotNull(hwnd, L"harness window created");
 		ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
 		IVideoRenderer* renderer = create(
@@ -1528,7 +1640,7 @@ namespace
 			}
 		}
 
-		result.presented = renderer->HasPresentedLiveFrame();
+		const bool presentedLive = renderer->HasPresentedLiveFrame();
 		resources.ReleaseRenderer();
 		resources.Release();
 		result.adapterParsed = LastRunAdapterName(result.adapterName);
@@ -1536,6 +1648,14 @@ namespace
 			std::lock_guard<std::mutex> guard(g_matrixLogMutex);
 			result.log = g_matrixLog;
 		}
+		// Fail-closed: on-screen runs require real HasPresentedLiveFrame(); default off-screen (-4000, -4000)
+		// runs accept Bill's DXGI_STATUS_OCCLUDED live-render signal only with a completed capture and zero
+		// render_failed drops (pixel-hash and non-degenerate stdDev assertions remain strictly enforced).
+		result.presented = presentedLive ||
+			(!onscreen &&
+				result.Logged("rendered_but_occluded=1") &&
+				!result.captureMetadata.empty() &&
+				!result.Logged("Alpha dropped frame: reason=render_failed"));
 		result.captureHash = ParseCaptureHash(result.captureMetadata);
 		result.stdDev = ComputeR10StdDev(result.captureMetadata);
 		return result;
@@ -1712,6 +1832,10 @@ namespace Tests
 					std::string(),
 					failures);
 
+				if (oursRes.Logged("unified renderer configuration ignored:"))
+					failures += std::string(c.name) + ": ours unified renderer configuration ignored; ";
+				if (billRes.Logged("unified renderer configuration ignored:"))
+					failures += std::string(c.name) + ": bill unified renderer configuration ignored; ";
 				if (!oursRes.presented || !billRes.presented)
 					failures += std::string(c.name) + ": renderer failed to present frames; ";
 				if (c.dolbyVision)
@@ -1794,6 +1918,8 @@ namespace Tests
 					const MatrixRunResult activeRes = ExecuteWithSingleRetry(opt, dvFrameFor(*nc.stimulus));
 					Logger::WriteMessage((std::string("== ") + nc.label + ": vpv=" + activeRes.captureHash +
 						" (std=" + std::to_string(activeRes.stdDev) + "), bill=" + *nc.billHash + "\n").c_str());
+					if (activeRes.Logged("unified renderer configuration ignored:"))
+						failures += std::string(nc.label) + ": unified renderer configuration ignored; ";
 					if (activeRes.captureHash.empty())
 						failures += std::string(nc.label) + ": capture missing; ";
 					else if (activeRes.stdDev <= kMinTenBitContrastStdDev)
@@ -1825,6 +1951,7 @@ namespace Tests
 				{
 					{
 						const TestPerturbationGuard leakGuard;
+						SetBothEnvA("VP_TEST_SHADER_DIR", nullptr);
 						SetBothEnvA("VP_TEST_ENTRANCE_ONCE", nullptr);
 						SetBothEnvA("VP_TEST_ADAPTER", nullptr);
 						MatrixRunOptions leakOpt;
@@ -1837,12 +1964,18 @@ namespace Tests
 						leakOpt.extraConfig = oursConfig + leakGuard.ShaderConfigStanza();
 						leakOpt.shaderProfiles = leakGuard.ShaderProfiles();
 						const MatrixRunResult leakRes = ExecuteWithSingleRetry(leakOpt, dvFrameFor(*target.stimulus));
+						const bool leakHookLoaded = leakRes.Logged("Alpha shaders: loaded mpv GLSL hook");
 						Logger::WriteMessage((std::string("== ") + target.label + " [ACTIVE]: perturbedOriginal=" +
 							leakRes.captureHash + " (std=" + std::to_string(leakRes.stdDev) +
 							", selected=" + (leakRes.shadersSelected ? "yes" : "NO") +
+							", nlsHook=" + (leakHookLoaded ? "yes" : "NO") +
 							"), bill=" + *target.billHash + "\n").c_str());
+						if (leakRes.Logged("unified renderer configuration ignored:"))
+							failures += std::string(target.label) + ": unified renderer configuration ignored; ";
 						if (!leakRes.shadersSelected)
 							failures += std::string(target.label) + ": 1-LSB perturbation shader was not selected; ";
+						if (!leakHookLoaded)
+							failures += std::string(target.label) + ": 1-LSB perturbation mpv GLSL hook did not load; ";
 						if (leakRes.captureHash.empty())
 							failures += std::string(target.label) + ": perturbed capture missing; ";
 						else if (leakRes.stdDev <= kMinTenBitContrastStdDev)
@@ -1852,6 +1985,7 @@ namespace Tests
 					}
 
 					// Immediately after RAII TestPerturbationGuard exits: clean Original MUST match Bill again (Rule 2).
+					SetBothEnvA("VP_TEST_SHADER_DIR", nullptr);
 					SetBothEnvA("VP_TEST_ENTRANCE_ONCE", origOnceEnv.empty() ? nullptr : &origOnceEnv);
 					SetBothEnvA("VP_TEST_ADAPTER", nullptr);
 					MatrixRunOptions cleanOpt;
@@ -1865,6 +1999,8 @@ namespace Tests
 					const MatrixRunResult cleanRes = ExecuteWithSingleRetry(cleanOpt, dvFrameFor(*target.stimulus));
 					Logger::WriteMessage((std::string("== ") + target.label + " [POST-SCOPE CLEAN]: cleanOriginal=" +
 						cleanRes.captureHash + ", bill=" + *target.billHash + "\n").c_str());
+					if (cleanRes.Logged("unified renderer configuration ignored:"))
+						failures += std::string(target.label) + " post-scope clean: unified renderer configuration ignored; ";
 					if (cleanRes.captureHash.empty())
 						failures += std::string(target.label) + " post-scope clean: capture missing; ";
 					else if (!target.billHash->empty() && cleanRes.captureHash != *target.billHash)
@@ -1882,7 +2018,7 @@ namespace Tests
 		//       paired attached negative control (attachVpv=true diverges on the same config).
 		//   (b) Upscale + NLS (960x540 V210 -> 1920x1080 target, ewa_lanczossharp + NLS.glsl) +
 		//       paired nearest-upscaler and NLS-off negative controls (proving both upscaler and NLS warp pixels).
-		//   (e) Dolby Vision invalid-packet / SDR-fallback (corrupted R210 tunnel packet 0 across
+		//   (e) Dolby Vision invalid-packet / SDR-fallback (corrupted BGRA_8BIT tunnel packet 0 across
 		//       all 3 CRC copies -> both DLLs enter Bill's SDR RGB8 fallback with identical hashes) +
 		//       paired valid-DV negative control (proving locked DV diverges from SDR fallback).
 		BEGIN_TEST_METHOD_ATTRIBUTE(OriginalPathwayExtendedBillIdentity)
@@ -1951,6 +2087,10 @@ namespace Tests
 					std::string(),
 					failures);
 
+				if (unattachedRes.Logged("unified renderer configuration ignored:"))
+					failures += label + ": ours(unattached) unified renderer configuration ignored; ";
+				if (billRes.Logged("unified renderer configuration ignored:"))
+					failures += label + ": bill unified renderer configuration ignored; ";
 				if (!unattachedRes.presented || !billRes.presented)
 					failures += label + ": renderer failed to present frames; ";
 				if (!unattachedRes.Logged("without VP-V extension attach"))
@@ -1977,6 +2117,8 @@ namespace Tests
 				Logger::WriteMessage(("== " + label + " [NegControl attached]: ours(attached)=" +
 					attachedRes.captureHash + " (std=" + std::to_string(attachedRes.stdDev) +
 					"), bill=" + billRes.captureHash + "\n").c_str());
+				if (attachedRes.Logged("unified renderer configuration ignored:"))
+					failures += label + " [NegControl attached]: unified renderer configuration ignored; ";
 				if (!attachedRes.presented)
 					failures += label + " [NegControl attached]: renderer failed to present frames; ";
 				if (attachedRes.Logged("without VP-V extension attach"))
@@ -1999,7 +2141,6 @@ namespace Tests
 					"[vprenderer.viewport]\n"
 					"screen_aspect: 2.35:1\n"
 					"[shader.nls]\n"
-					"type: single\n"
 					"label: Off\n"
 					"[shader.nls.standard]\n"
 					"shader_type: nls\n"
@@ -2066,6 +2207,10 @@ namespace Tests
 					std::string(),
 					failures);
 
+				if (oursRes.Logged("unified renderer configuration ignored:"))
+					failures += label + ": ours unified renderer configuration ignored; ";
+				if (billRes.Logged("unified renderer configuration ignored:"))
+					failures += label + ": bill unified renderer configuration ignored; ";
 				if (!oursRes.presented || !billRes.presented)
 					failures += label + ": renderer failed to present frames; ";
 				if (!oursRes.shadersSelected || !billRes.shadersSelected)
@@ -2105,6 +2250,8 @@ namespace Tests
 					nearestRes.captureHash + " (std=" + std::to_string(nearestRes.stdDev) +
 					", nlsHook=" + (nearestNlsHookLoaded ? "yes" : "no") +
 					"), bill(ewa_lanczossharp)=" + billRes.captureHash + "\n").c_str());
+				if (nearestRes.Logged("unified renderer configuration ignored:"))
+					failures += label + " [NegControl nearest]: unified renderer configuration ignored; ";
 				if (!nearestRes.presented || nearestRes.captureHash.empty())
 					failures += label + " [NegControl nearest]: capture missing; ";
 				else if (nearestRes.stdDev <= kMinTenBitContrastStdDev)
@@ -2126,6 +2273,8 @@ namespace Tests
 					nlsOffRes.captureHash + " (std=" + std::to_string(nlsOffRes.stdDev) +
 					", nlsHook=" + (nlsOffHookLoaded ? "yes" : "no") +
 					"), bill(NLS-on)=" + billRes.captureHash + "\n").c_str());
+				if (nlsOffRes.Logged("unified renderer configuration ignored:"))
+					failures += label + " [NegControl NLS-off]: unified renderer configuration ignored; ";
 				if (!nlsOffRes.presented || nlsOffRes.captureHash.empty())
 					failures += label + " [NegControl NLS-off]: capture missing; ";
 				else if (nlsOffRes.stdDev <= kMinTenBitContrastStdDev)
@@ -2139,30 +2288,30 @@ namespace Tests
 
 			// ---- M-5(e): DV invalid-packet / SDR-fallback + valid-DV negative control ----
 			{
-				const std::string label = "M-5e DV R210 invalid-packet SDR-fallback";
-				const std::vector<BYTE> corruptedDvR210 =
-					BuildCorruptedDvTunnelFrame(VideoFrameEncoding::R210, kMatrixWidth, kMatrixHeight);
-				const std::vector<BYTE> validDvR210 =
-					BuildDvTunnelFrame(VideoFrameEncoding::R210, kMatrixWidth, kMatrixHeight);
+				const std::string label = "M-5e DV BGRA_8BIT invalid-packet SDR-fallback";
+				const std::vector<BYTE> corruptedDvBgra =
+					BuildCorruptedDvTunnelFrame(VideoFrameEncoding::BGRA_8BIT, kMatrixWidth, kMatrixHeight);
+				const std::vector<BYTE> validDvBgra =
+					BuildDvTunnelFrame(VideoFrameEncoding::BGRA_8BIT, kMatrixWidth, kMatrixHeight);
 
 				SetBothEnvA("VP_TEST_ENTRANCE_ONCE", nullptr);
 				SetBothEnvA("VP_TEST_ADAPTER", nullptr);
 				MatrixRunOptions billOpt;
-				billOpt.encoding = VideoFrameEncoding::R210;
+				billOpt.encoding = VideoFrameEncoding::BGRA_8BIT;
 				billOpt.film = true;
 				billOpt.moving = false;
 				billOpt.dolbyVision = true;
 				billOpt.plainConfig = true;
 				billOpt.rendererDll = billDll;
 				billOpt.extraConfig = pureBillConfig;
-				const MatrixRunResult billRes = ExecuteWithSingleRetry(billOpt, &corruptedDvR210);
+				const MatrixRunResult billRes = ExecuteWithSingleRetry(billOpt, &corruptedDvBgra);
 
 				SetBothEnvA("VP_TEST_ENTRANCE_ONCE", origOnceEnv.empty() ? nullptr : &origOnceEnv);
 				SetBothEnvA("VP_TEST_ADAPTER", nullptr);
 				MatrixRunOptions oursOpt = billOpt;
 				oursOpt.rendererDll.clear();
 				oursOpt.extraConfig = oursOriginalConfig;
-				const MatrixRunResult oursRes = ExecuteWithSingleRetry(oursOpt, &corruptedDvR210);
+				const MatrixRunResult oursRes = ExecuteWithSingleRetry(oursOpt, &corruptedDvBgra);
 
 				Logger::WriteMessage(("== " + label + ": ours(original)=" + oursRes.captureHash +
 					" (std=" + std::to_string(oursRes.stdDev) + "), bill=" + billRes.captureHash +
@@ -2175,6 +2324,10 @@ namespace Tests
 					std::string(),
 					failures);
 
+				if (oursRes.Logged("unified renderer configuration ignored:"))
+					failures += label + ": ours unified renderer configuration ignored; ";
+				if (billRes.Logged("unified renderer configuration ignored:"))
+					failures += label + ": bill unified renderer configuration ignored; ";
 				if (!oursRes.presented || !billRes.presented)
 					failures += label + ": renderer failed to present frames; ";
 				if (oursRes.Logged("Dolby Vision RGB tunnel: CRC-validated"))
@@ -2200,12 +2353,16 @@ namespace Tests
 
 				// Negative control: uncorrupted DV tunnel frame on the exact same config must lock DV
 				// (CRC-validated) and produce a distinct capture hash from the SDR-fallback output.
-				const MatrixRunResult validDvRes = ExecuteWithSingleRetry(oursOpt, &validDvR210);
+				const MatrixRunResult validDvRes = ExecuteWithSingleRetry(oursOpt, &validDvBgra);
 				Logger::WriteMessage(("== " + label + " [NegControl valid DV]: validDv=" +
 					validDvRes.captureHash + " (std=" + std::to_string(validDvRes.stdDev) +
 					"), fallback=" + billRes.captureHash + "\n").c_str());
-				if (!validDvRes.presented || !validDvRes.Logged("Dolby Vision RGB tunnel: CRC-validated"))
-					failures += label + " [NegControl valid DV]: valid DV tunnel failed to lock; ";
+				if (validDvRes.Logged("unified renderer configuration ignored:"))
+					failures += label + " [NegControl valid DV]: unified renderer configuration ignored; ";
+				if (!validDvRes.presented)
+					failures += label + " [NegControl valid DV]: renderer failed to present frames; ";
+				if (!validDvRes.Logged("Dolby Vision RGB tunnel: CRC-validated"))
+					failures += label + " [NegControl valid DV]: valid DV tunnel failed to lock (CRC-validated missing); ";
 				if (validDvRes.captureHash.empty() || validDvRes.stdDev <= kMinTenBitContrastStdDev)
 					failures += label + " [NegControl valid DV]: valid DV capture missing or degenerate; ";
 				else if (!billRes.captureHash.empty() && validDvRes.captureHash == billRes.captureHash)

@@ -13,7 +13,6 @@
 #include <VP-V/core/Ramp.h>
 #include <VP-V/modules/repair/temporal_detail/TemporalDetailMotion.h>
 #include <VP-V/core/Products.h>
-#include <VP-V/modules/repair/temporal_detail/TemporalDetailShaders.h>
 
 #include <algorithm>
 #include <cmath>
@@ -1485,7 +1484,6 @@ namespace VideoProcessorTest
 				Assert::AreEqual(std::string("td.memory"), std::string(reg.Get(VpSkeleton::kTdRefstore).token), L"id 17 is td.memory in unit v2 (doc 72)");
 				Assert::AreEqual(0, static_cast<int>(reg.Get(VpSkeleton::kTdRefstore).history), L"td.memory is the whole budget-governed store (v2): no per-slot history");
 			}
-			Assert::IsTrue(Shaders::kMeasBody != nullptr && Shaders::kCleanBody != nullptr && Shaders::kWeightBody != nullptr && Shaders::kTransferBody != nullptr, L"shaders declared");
 		}
 
 		TEST_METHOD(TemporalDetailBoostAndAutoDefaults)

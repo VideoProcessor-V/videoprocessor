@@ -18,7 +18,7 @@
 #include <ConfigFile.h>
 #include <RendererProfileConfig.h>
 #include <vprenderer/AlphaQueuePolicy.h>
-#include <VP-V/modules/input/queue_timing/AlphaQueuePolicyVpCompat.h>
+#include <VP-V/modules/input/queue_timing/VpQueueRules.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/SettingsTestSupport.h>
 #include <chrono>
@@ -700,7 +700,7 @@ namespace Tests
             for (uint64_t s = 1; s <= 6; ++s)
                 queue.push_back(Entry{ s == 4, s });   // one cadence repeat
             // active_picture_lookahead_frames 0, no LED: only the intent depth.
-            const auto walk = AlphaQueuePolicy::SelectLookaheadWalk(queue, 0, (std::max)(size_t{0},
+            const auto walk = VpQueueRules::SelectLookaheadWalk(queue, 0, (std::max)(size_t{0},
                 IntentInterpreter::WantedWalkFrames(queue.size())), 8);
             Assert::AreEqual(size_t(0), walk.activePictureFrames, L"no active-picture work");
             Assert::AreEqual(size_t(5), walk.window.indices.size(), L"the current frame and the queue ahead (repeat skipped)");
@@ -729,7 +729,7 @@ namespace Tests
             IntentInterpreter::Observer observer;
             observer.Configure(sw, ms);
             std::vector<Entry> queue = { Entry{ false, 1 } };
-            const auto walk = AlphaQueuePolicy::SelectLookaheadWalk(queue, 0, IntentInterpreter::WantedWalkFrames(queue.size()), 8);
+            const auto walk = VpQueueRules::SelectLookaheadWalk(queue, 0, IntentInterpreter::WantedWalkFrames(queue.size()), 8);
             Assert::AreEqual(size_t(1), walk.window.indices.size(), L"current frame only");
             // Frame by frame as they arrive: a cut has no measured pair yet when shown, so
             // it waits (the missed-cut rule); nothing changes mid-shot.

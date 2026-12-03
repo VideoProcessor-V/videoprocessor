@@ -53,7 +53,7 @@
 #include <VP-V/modules/motion/estimation/MotionValidity.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionDetector.h>
 #include <vprenderer/AlphaQueuePolicy.h>
-#include <VP-V/modules/input/queue_timing/AlphaQueuePolicyVpCompat.h>
+#include <VP-V/modules/input/queue_timing/VpQueueRules.h>
 #include <VP-V/core/vprenderer/CaptureTimestampGap.h>
 #include <VP-V/modules/motion/consumers/DejudderPolicy.h>
 #include <VP-V/modules/motion/consumers/InterpolationTimeline.h>
@@ -999,7 +999,7 @@ namespace RealFootage
 		const double vblank = (1.0 / displayHz) * (1.0 + ppm * 1e-6);
 		std::deque<size_t> queue;
 		size_t next = 0;
-		AlphaQueuePolicy::TimelineQueueSteering steering;
+		VpQueueRules::TimelineQueueSteering steering;
 		bool startup = true;
 		double sourceClock = 0.0, nextFrameAt = 0.0;   // seconds of source consumed / the next frame's start
 		const double t0 = kept.front().enqueue;
@@ -1043,10 +1043,10 @@ namespace RealFootage
 				// The backlog check after the frame's render.
 				const double frontFilm = queue.empty() ? 0.0 : kept[queue.front()].filmHz;
 				const double signalRate = f.signalHz;
-				const double queueRate = fixes ? AlphaQueuePolicy::QueueFrameRateHz(frontFilm, signalRate) : rate;
+				const double queueRate = fixes ? VpQueueRules::QueueFrameRateHz(frontFilm, signalRate) : rate;
 				const double renderCycleMs = (std::max)(1.0, std::floor(displayHz / rate)) * vblank * 1000.0;
 				const double oldestAgeMs = queue.empty() ? 0.0 : (now - enqueueAt(queue.front())) * 1000.0;
-				if (AlphaQueuePolicy::ShouldRecoverBacklog(queue.size(), target, oldestAgeMs, renderCycleMs, queueRate, fixes))
+				if (VpQueueRules::ShouldRecoverBacklog(queue.size(), target, oldestAgeMs, renderCycleMs, queueRate, fixes))
 				{
 					while (queue.size() > target)
 						queue.pop_front();

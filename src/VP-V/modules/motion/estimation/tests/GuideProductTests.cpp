@@ -8,7 +8,9 @@
 // Camera link K4-1/2: the p7g_camera_guide declaration pins (d = 0: P7 read at lag 0), and lane == live (the same unit
 // BuildGuide, byte-equal); a late lane result is discarded. CPU only.
 #include "CameraLinkTestSupport.h"
-#include <VP-V/modules/motion/estimation/global_model/link/CameraGuideProduct.h>
+#include <VP-V/core/ProductCatalog.h>
+#include <VP-V/core/Products.h>
+#include <VP-V/modules/motion/estimation/global_model/CameraProducts.h>
 #include <VP-V/modules/motion/estimation/global_model/link/GuidanceScheduler.h>
 
 #include <map>
@@ -59,12 +61,12 @@ namespace VideoProcessorTest
 		TEST_METHOD(DeclarationIsPinned)
 		{
 			using namespace VpSkeleton;
-			Assert::AreEqual(int(kSourceIdentity) + 1, int(CameraLink::kP7gCameraGuide), L"registered right after P14 (doc 72 item 1)");
+			Assert::AreEqual(int(kSourceIdentity) + 1, int(kP7gCameraGuide), L"registered right after P14 (doc 72 item 1)");
 			const Registry reg = SkeletonProducts();
 			const char* why = "";
 			Assert::IsTrue(reg.Validate(&why), L"dense, inputs known, no cycle");
 			Assert::AreEqual(size_t(kSkeletonProductEnd), reg.Size());
-			const ProductDecl& p = reg.Get(CameraLink::kP7gCameraGuide);
+			const ProductDecl& p = reg.Get(kP7gCameraGuide);
 			Assert::AreEqual(std::string("p7g_camera_guide"), std::string(p.token));
 			Assert::IsTrue(p.backend == Backend::Cpu && p.tier == Tier::T0 && p.residency == Residency::SystemRam);
 			Assert::AreEqual(2, int(p.inputCount));
@@ -77,28 +79,33 @@ namespace VideoProcessorTest
 			d4k.width = 3840; d4k.height = 2160;
 			Assert::AreEqual(uint64_t(240u * 135u * 20u + 256u), BytesOf(p.size, d4k), L"about 0.6 MB at 4K");
 			Assert::AreEqual(0, int(kGuideDefaultLag), L"the registered lag is 0: there is no measured lag and no late path");
-			// The row and the consumer.
-			const Catalog::ProductRow row = CameraLink::GuideRow();
-			Assert::AreEqual(int(CameraLink::kP7gCameraGuide), int(row.id));
-			Assert::AreEqual(CameraLink::kCameraUnitVersion, row.unitVersion, L"same unit as P7..P9");
-			const ConsumerDecl c = CameraLink::GuideConsumerDecl();
+			// The row and the consumer (registered in core/ProductCatalog.h).
+			const Catalog::ProductRow* row = Catalog::RowOf(kP7gCameraGuide);
+			Assert::IsNotNull(row);
+			Assert::AreEqual(int(kP7gCameraGuide), int(row->id));
+			Assert::AreEqual(CameraLink::kCameraUnitVersion, row->unitVersion, L"same unit as P7..P9");
+			const auto consumers = Catalog::ConsumersOf(kP7gCameraGuide);
+			Assert::AreEqual(size_t(1), consumers.size());
+			const ConsumerDecl& c = consumers[0]->decl;
 			Assert::AreEqual(1, int(c.count));
-			Assert::AreEqual(int(CameraLink::kP7gCameraGuide), int(c.consumes[0].product));
+			Assert::AreEqual(int(kP7gCameraGuide), int(c.consumes[0].product));
 		}
 
 		TEST_METHOD(AGraphWithTheGuideConsumerReadsP7AtLagZeroAndBuilds)
 		{
 			using namespace VpSkeleton;
 			const Registry reg = SkeletonProducts();
+			const auto consumers = Catalog::ConsumersOf(kP7gCameraGuide);
+			Assert::AreEqual(size_t(1), consumers.size());
 			std::vector<ConsumerDecl> cs;
-			cs.push_back(CameraLink::GuideConsumerDecl());
+			cs.push_back(consumers[0]->decl);
 			const Graph g = BuildGraph(reg, cs, CameraLinkTest::Settings(2));
 			Assert::IsTrue(g.valid, L"valid graph");
-			Assert::IsTrue(g.Has(CameraLink::kP7gCameraGuide) && g.Has(kP7CameraFit) && g.Has(kP4SourceStats));
+			Assert::IsTrue(g.Has(kP7gCameraGuide) && g.Has(kP7CameraFit) && g.Has(kP4SourceStats));
 			Assert::AreEqual(int(reg.Get(kP7CameraFit).history), int(g.Find(kP7CameraFit)->historyFull),
 				L"d = 0: the guide keeps no extra P7 history");
 			const Graph none = BuildGraph(reg, {}, CameraLinkTest::Settings(2));
-			Assert::IsFalse(none.Has(CameraLink::kP7gCameraGuide), L"absent when nobody wants it");
+			Assert::IsFalse(none.Has(kP7gCameraGuide), L"absent when nobody wants it");
 		}
 
 		TEST_METHOD(LaneAndLiveResultsAreByteEqual)

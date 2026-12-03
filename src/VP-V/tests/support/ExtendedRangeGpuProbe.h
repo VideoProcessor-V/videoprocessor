@@ -223,6 +223,9 @@ namespace ExtendedRangeGpuProbe
 			// As the VP Renderer (S2): the output pass in rgba32f.
 			params.output_fbo_float32 = c.outputFloat32;
 #endif
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+			params.fbo_float32 = c.outputFloat32;
+#endif
 			if (!c.params)
 			{
 				params.sigmoid_params = c.sigmoid ? &pl_sigmoid_default_params : nullptr;

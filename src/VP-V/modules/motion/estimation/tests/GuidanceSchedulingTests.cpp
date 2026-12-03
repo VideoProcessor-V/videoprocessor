@@ -9,7 +9,6 @@
 // switches off gives nullptr on every pair (nothing bound, byte-identical); the hook binds null when refused and counts the
 // escalations a frame later. CPU only.
 #include "CameraLinkTestSupport.h"
-#include <VP-V/modules/motion/estimation/global_model/link/CameraGuideProduct.h>
 #include <VP-V/modules/motion/estimation/global_model/link/GuidanceScheduler.h>
 
 #include <map>

@@ -92,22 +92,6 @@ namespace VideoProcessorTest
 			Assert::IsFalse(DeckLinkRateIs625Family(std::numeric_limits<double>::quiet_NaN()));
 		}
 
-		TEST_METHOD(DeckLinkReservedEotfIsSdrNotRejected)
-		{
-			bool reserved = true;
-			Assert::IsTrue(TranslateEOTF(0, &reserved) == EOTF::SDR);
-			Assert::IsFalse(reserved);
-			Assert::IsTrue(TranslateEOTF(2, &reserved) == EOTF::PQ);
-			Assert::IsFalse(reserved);
-			Assert::IsTrue(TranslateEOTF(3) == EOTF::HLG);
-			for (LONGLONG value = 4; value <= 7; ++value)
-			{
-				reserved = false;
-				Assert::IsTrue(TranslateEOTF(value, &reserved) == EOTF::SDR);
-				Assert::IsTrue(reserved);
-			}
-		}
-
 		TEST_METHOD(DeckLinkYCbCr12DefaultKeepsBtbWtw)
 		{
 			using Choice = VpvDeckLinkCaptureFormatPreferences::YCbCr12Capture;

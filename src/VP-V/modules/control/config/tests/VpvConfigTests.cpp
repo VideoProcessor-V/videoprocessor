@@ -1671,10 +1671,18 @@ namespace
 			requireVpReads(goodPath);
 			ConfigFile goodVpv;
 			require(goodVpv.Load(VpvPath(goodPath).toStdString(), ConfigFile::ReadPolicy::Fresh), "load good vpv.cfg");
-			RendererProfileConfig::Model billModel;
 			std::string billErr;
-			require(!RendererProfileConfig::Read(goodVpv, billModel, billErr),
-				"Negative control: untouched Bill RendererProfileConfig must reject [vpv] section");
+			require(!RendererProfileConfig::ValidateOwnedSections(goodVpv, billErr) && billErr.find("vpv") != std::string::npos,
+				"Negative control: untouched Bill ValidateOwnedSections must reject [vpv] section");
+			QTemporaryDir mixedDir;
+			const QString mixedPath = WriteRawFixture(mixedDir,
+				"[vprenderer]\nquality: high\n[vpv]\nretirement_a: Approve\nretirement_d: keep\n");
+			ConfigFile mixedVp0079WithVpv;
+			require(mixedVp0079WithVpv.Load(mixedPath.toStdString(), ConfigFile::ReadPolicy::Fresh), "load mixed VP-0079 + [vpv] fixture");
+			RendererProfileConfig::Model billModel;
+			billErr.clear();
+			require(!RendererProfileConfig::Read(mixedVp0079WithVpv, billModel, billErr) && billErr.find("vpv") != std::string::npos,
+				"Negative control: untouched Bill RendererProfileConfig::Read must reject [vpv] in VP-0079 config");
 		}
 		auto liveCandidates = [](QWidget& root)
 		{

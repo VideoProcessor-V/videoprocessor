@@ -8,7 +8,7 @@
 #include <VP-V/modules/drive/led_compensation/LedDriveModule.h>
 #include <VP-V/modules/drive/led_measure/LedLookahead.h>
 #include <vprenderer/AlphaQueuePolicy.h>
-#include <VP-V/modules/input/queue_timing/AlphaQueuePolicyVpCompat.h>
+#include <VP-V/modules/input/queue_timing/VpQueueRules.h>
 #include <VP-V/modules/input/capture/UploadReuse.h>
 
 #include <chrono>
@@ -171,7 +171,7 @@ namespace
 				entry.frame = f;
 				queue.push_back(entry);
 			}
-			const auto walk = AlphaQueuePolicy::SelectLookaheadWalk(queue, 0, LedDrive::LedDriveModule::WHOLE_QUEUE, 8);
+			const auto walk = VpQueueRules::SelectLookaheadWalk(queue, 0, LedDrive::LedDriveModule::WHOLE_QUEUE, 8);
 			observer.BeginWalk(walk.window.indices.empty() ? 0 : walk.window.indices.size() - 1);
 			for (size_t index = 0; index < walk.window.indices.size(); ++index)
 			{

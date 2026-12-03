@@ -4,13 +4,12 @@
 // input.source_analysis/focus_map (S18 F1): v2 edge-map-only CPU reference
 // (DefocusBlockEdge ramp, rack-focus clip, change along motion, camera stand-in, visible fallbacks, packed form)
 // and the lag >= 1 owner fill (ZERO lag-0 kEdgeMap CPU requests, ZERO v1 interim fallback, non-latched
-// ReadbackPending propagation, lag-2 retention vs FrameReleased, kHasGpuMirror == false). CPU only.
+// ReadbackPending propagation, lag-2 retention vs FrameReleased). CPU only.
 #include "pch.h"
 #include "CppUnitTest.h"
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 #include <VP-V/modules/input/source_analysis/focus_map/FocusMapFill.h>
-#include <VP-V/modules/input/source_analysis/focus_map/FocusMapGlsl.h>
 #include <VP-V/modules/input/source_analysis/regions/BusyEdge.h>
 #include <VP-V/modules/input/source_analysis/regions/EdgeMapFill.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
@@ -145,7 +144,6 @@ namespace VideoProcessorTest
 			// uncovered / flat blocks carry zero confidence; unserved EdgeInput in ComputeGrid produces zero valid blocks (no v1 fallback).
 			TEST_METHOD(DefocusRampIsMonotone)
 			{
-				Assert::IsFalse(FocusMap::kHasGpuMirror, L"v1 interim GLSL mirror deleted in S18 F1 (kHasGpuMirror == false)");
 				Assert::AreEqual(uint32_t(2), FocusMap::kUnitVersion, L"FocusMap unit version stays pinned at v2");
 
 				const Params p;

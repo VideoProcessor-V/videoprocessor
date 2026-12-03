@@ -522,7 +522,8 @@ namespace CalibrationLutHostTests
 				Assert::IsTrue(baseCols.front() < 64 && baseCols.back() > 940, L"BTB/WTW probes must reach hook");
 
 				c.extraHooks = { hook.Get() };
-				c.firstHook = repair.Get();
+				if (OutputEncodingRepair::Needed(c.extraHooks))
+					c.firstHook = repair.Get();
 				FallbackStatus::Registry registry;
 
 				// 1. Carryable LUT: edge slope 0.50 extrapolates BTB/WTW, fallback stays disengaged.

@@ -322,7 +322,9 @@ namespace VideoProcessorTest
 			limited.bits.color_depth = 8;
 			limited.bits.bit_shift = 2;
 			repair.SetTarget(limited);
-			const std::vector<const pl_hook*> hooks = { repair.Get(), hook };
+			std::vector<const pl_hook*> hooks = { hook };
+			if (OutputEncodingRepair::Needed(hooks))
+				hooks.insert(hooks.begin(), repair.Get());
 			auto set = [hook](double gain, double boost)
 			{
 				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "boost", boost));
@@ -511,7 +513,9 @@ namespace VideoProcessorTest
 			limited.bits.sample_depth = 10;
 			limited.bits.color_depth = 10;
 			repair.SetTarget(limited);
-			const std::vector<const pl_hook*> hooks = { repair.Get(), hook };
+			std::vector<const pl_hook*> hooks = { hook };
+			if (OutputEncodingRepair::Needed(hooks))
+				hooks.insert(hooks.begin(), repair.Get());
 			const double boost = 2.2 / 2.4, knee = 0.08, eotf = 2.41;
 			auto set = [hook, knee, eotf](double gain, double b, double domain)
 			{
@@ -1517,7 +1521,9 @@ namespace VideoProcessorTest
 			fullRepr.bits.sample_depth = 10;
 			fullRepr.bits.color_depth = 10;
 			repair.SetTarget(fullRepr);
-			const std::vector<const pl_hook*> hooks = { repair.Get(), hook };
+			std::vector<const pl_hook*> hooks = { hook };
+			if (OutputEncodingRepair::Needed(hooks))
+				hooks.insert(hooks.begin(), repair.Get());
 
 			using Rgb = std::array<double, 3>;
 			auto luma = [](const Rgb& c) { return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };

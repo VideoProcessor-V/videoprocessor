@@ -207,15 +207,6 @@ namespace Tests
 			Assert::AreEqual<unsigned>(static_cast<unsigned>(ycc10), static_cast<unsigned>(DeckLinkYCbCr12AsRgb12(ycc10)));
 			Assert::AreEqual<unsigned>(static_cast<unsigned>(rgb12), static_cast<unsigned>(DeckLinkYCbCr12AsV210(rgb12)));
 
-			// CTA-861.3 EOTF translation (0..3 valid, reserved -> SDR + reserved=true).
-			bool reserved = true;
-			Assert::IsTrue(TranslateEOTF(0, &reserved) == EOTF::SDR && !reserved);
-			Assert::IsTrue(TranslateEOTF(1, &reserved) == EOTF::HDR && !reserved);
-			Assert::IsTrue(TranslateEOTF(2, &reserved) == EOTF::PQ && !reserved);
-			Assert::IsTrue(TranslateEOTF(3, &reserved) == EOTF::HLG && !reserved);
-			Assert::IsTrue(TranslateEOTF(4, &reserved) == EOTF::SDR && reserved, L"negative control: reserved EOTF maps to SDR with reserved=true");
-			Assert::IsTrue(TranslateEOTF(7, &reserved) == EOTF::SDR && reserved);
-
 			// Rec.601 capture_display_fixes on vs off + non-SD raster rate-family fallback.
 			bool otherRaster = true;
 			Assert::IsTrue(Translate(bmdColorspaceRec709, 1080, true, 59.94, &otherRaster) == ColorSpace::REC_709 && !otherRaster);

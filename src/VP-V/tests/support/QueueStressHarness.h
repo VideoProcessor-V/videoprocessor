@@ -30,7 +30,7 @@
 #include <DisplayRefreshRatePolicy.h>
 #include <VP-V/modules/motion/estimation/MotionValidity.h>
 #include <vprenderer/AlphaQueuePolicy.h>
-#include <VP-V/modules/input/queue_timing/AlphaQueuePolicyVpCompat.h>
+#include <VP-V/modules/input/queue_timing/VpQueueRules.h>
 #include <VP-V/core/vprenderer/CaptureTimestampGap.h>
 #include <VP-V/modules/motion/consumers/DejudderPolicy.h>
 #include <VP-V/modules/motion/consumers/InterpolationTimeline.h>
@@ -898,7 +898,7 @@ namespace QueueStress
 				desired = Pulldown::LockedQueueTarget(desired, Pulldown::FilmToSignalRatio(cadence >> 16, cadence & 0xffff), minimum);
 			}
 			// The renderer's own rule (PrefillTargetLocked): credit, look-ahead floor capped at desired.
-			return AlphaQueuePolicy::CombineQueueTarget(desired, credit, lookahead, sc.sw.queueFixes);
+			return VpQueueRules::CombineQueueTarget(desired, credit, lookahead, sc.sw.queueFixes);
 		}
 
 		void Enqueue(const Kept& k)
@@ -918,10 +918,10 @@ namespace QueueStress
 				queue.pop_front();
 				++result.stats.overflowDrops;
 				dropped = true;
-				const AlphaQueuePolicy::GapState droppedGap{ victim.k.gapBefore, victim.k.gapFrames };
+				const VpQueueRules::GapState droppedGap{ victim.k.gapBefore, victim.k.gapFrames };
 				QItem* successor = queue.empty() ? &item : &queue.front();
-				const AlphaQueuePolicy::GapState merged = AlphaQueuePolicy::MergeDroppedGap(droppedGap,
-					AlphaQueuePolicy::GapState{ successor->k.gapBefore, successor->k.gapFrames }, sc.sw.queueFixes);
+				const VpQueueRules::GapState merged = VpQueueRules::MergeDroppedGap(droppedGap,
+					VpQueueRules::GapState{ successor->k.gapBefore, successor->k.gapFrames }, sc.sw.queueFixes);
 				successor->k.gapBefore = merged.gapBefore;
 				successor->k.gapFrames = merged.gapFrames;
 				successor->queueDropBefore = true;
@@ -1198,10 +1198,10 @@ namespace QueueStress
 			const size_t recoveryTarget = Target();
 			const double oldestMs = queue.empty() ? 0.0 : (now - queue.front().k.enqueue) * 1000.0;
 			const double signalRate = a.k.signalHz;
-			const double queueRate = sc.sw.queueFixes ? AlphaQueuePolicy::QueueFrameRateHz(
+			const double queueRate = sc.sw.queueFixes ? VpQueueRules::QueueFrameRateHz(
 				queue.empty() ? 0.0 : queue.front().k.filmHz, signalRate) : (a.k.filmHz > 0.0 ? a.k.filmHz : signalRate);
 			if (mutation != Mutation::NoBacklogFlush &&
-				AlphaQueuePolicy::ShouldRecoverBacklog(queue.size(), recoveryTarget, oldestMs, renderCycleMs, queueRate, sc.sw.queueFixes))
+				VpQueueRules::ShouldRecoverBacklog(queue.size(), recoveryTarget, oldestMs, renderCycleMs, queueRate, sc.sw.queueFixes))
 			{
 				size_t dropped = 0;
 				long long lostTruth = 0;
@@ -1595,7 +1595,7 @@ namespace QueueStress
 		uint64_t generation = 1, sourceSequence = 0;
 		int cadence = 0;
 		double displayHz = 60.0, lastRate = 0.0, lastDequeueAt = 0.0, readySince = 0.0;
-		AlphaQueuePolicy::TimelineQueueSteering steering;
+		VpQueueRules::TimelineQueueSteering steering;
 		MotionValidity::State mv;
 		InterpolationTimeline::Timeline timeline;
 		bool haveTimeline = false;

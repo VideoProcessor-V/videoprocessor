@@ -8,7 +8,7 @@
 #include <RendererProfileConfig.h>
 #include <VP-V/host/ProfileSchemaHooks.h>
 #include <vprenderer/AlphaQueuePolicy.h>
-#include <VP-V/modules/input/queue_timing/AlphaQueuePolicyVpCompat.h>
+#include <VP-V/modules/input/queue_timing/VpQueueRules.h>
 #include <VP-V/core/EntranceStages.h>
 #include <VP-V/core/OutputHookOrder.h>
 #include <VP-V/core/SlotRegistry.h>
@@ -366,38 +366,38 @@ namespace PipelineSkeletonTestsNs
 			// Gate 5 (2026-10-24): a held queue's head waits the hold by design; only a head older than
 			// the hold by more than two frames (and a queue above target) is a backlog to shed.
 			const double hold = 192.5;
-			Assert::IsFalse(AlphaQueuePolicy::ShouldShedHeldBacklog(14, 11, hold + 10.0, hold, 60.0));    // jitter
-			Assert::IsTrue(AlphaQueuePolicy::ShouldShedHeldBacklog(16, 11, hold + 40.0, hold, 60.0));     // 2.4 frames late
-			Assert::IsFalse(AlphaQueuePolicy::ShouldShedHeldBacklog(11, 11, hold + 400.0, hold, 60.0));   // at target
-			Assert::IsFalse(AlphaQueuePolicy::ShouldShedHeldBacklog(16, 11, hold + 400.0, 0.0, 60.0));    // no hold
-			Assert::IsFalse(AlphaQueuePolicy::ShouldShedHeldBacklog(8, 4, 167.0 + 80.0, 167.0, 23.976));  // < 2 film frames
-			Assert::IsTrue(AlphaQueuePolicy::ShouldShedHeldBacklog(8, 4, 167.0 + 90.0, 167.0, 23.976));
+			Assert::IsFalse(VpQueueRules::ShouldShedHeldBacklog(14, 11, hold + 10.0, hold, 60.0));    // jitter
+			Assert::IsTrue(VpQueueRules::ShouldShedHeldBacklog(16, 11, hold + 40.0, hold, 60.0));     // 2.4 frames late
+			Assert::IsFalse(VpQueueRules::ShouldShedHeldBacklog(11, 11, hold + 400.0, hold, 60.0));   // at target
+			Assert::IsFalse(VpQueueRules::ShouldShedHeldBacklog(16, 11, hold + 400.0, 0.0, 60.0));    // no hold
+			Assert::IsFalse(VpQueueRules::ShouldShedHeldBacklog(8, 4, 167.0 + 80.0, 167.0, 23.976));  // < 2 film frames
+			Assert::IsTrue(VpQueueRules::ShouldShedHeldBacklog(8, 4, 167.0 + 90.0, 167.0, 23.976));
 			// One frame behind for good: shed after half a second of late heads, never on jitter.
 			unsigned run = 0;
 			for (int i = 0; i < 29; ++i)
-				Assert::IsFalse(AlphaQueuePolicy::ShouldShedHeldExcess(14, 11, hold + 22.0, hold, 60.0, run));
-			Assert::IsTrue(AlphaQueuePolicy::ShouldShedHeldExcess(14, 11, hold + 22.0, hold, 60.0, run));
+				Assert::IsFalse(VpQueueRules::ShouldShedHeldExcess(14, 11, hold + 22.0, hold, 60.0, run));
+			Assert::IsTrue(VpQueueRules::ShouldShedHeldExcess(14, 11, hold + 22.0, hold, 60.0, run));
 			Assert::AreEqual(0u, run);
 			for (int i = 0; i < 100; ++i)   // jitter: late every other frame (at the normal depth)
-				Assert::IsFalse(AlphaQueuePolicy::ShouldShedHeldExcess(13, 11, hold + (i % 2 ? 22.0 : 5.0), hold, 60.0, run));
+				Assert::IsFalse(VpQueueRules::ShouldShedHeldExcess(13, 11, hold + (i % 2 ? 22.0 : 5.0), hold, 60.0, run));
 			// Jitter at depth 14 where 14 is the normal depth (a 210 ms hold: 13 hold frames + 1 arriving).
 			run = 0;
 			for (int i = 0; i < 100; ++i)
-				Assert::IsFalse(AlphaQueuePolicy::ShouldShedHeldExcess(14, 11, 210.0 + (i % 2 ? 22.0 : 5.0), 210.0, 60.0, run));
+				Assert::IsFalse(VpQueueRules::ShouldShedHeldExcess(14, 11, 210.0 + (i % 2 ? 22.0 : 5.0), 210.0, 60.0, run));
 			// Audit MED 6: by depth too (an extra frame at a locked rate, due at once): 12 hold frames
 			// + 1 arriving = 13 normal, 14 = one too many.
 			run = 0;
 			for (int i = 0; i < 29; ++i)
-				Assert::IsFalse(AlphaQueuePolicy::ShouldShedHeldExcess(14, 11, hold + 2.0, hold, 60.0, run));
-			Assert::IsTrue(AlphaQueuePolicy::ShouldShedHeldExcess(14, 11, hold + 2.0, hold, 60.0, run));
+				Assert::IsFalse(VpQueueRules::ShouldShedHeldExcess(14, 11, hold + 2.0, hold, 60.0, run));
+			Assert::IsTrue(VpQueueRules::ShouldShedHeldExcess(14, 11, hold + 2.0, hold, 60.0, run));
 			run = 0;
 			for (int i = 0; i < 60; ++i)
-				Assert::IsFalse(AlphaQueuePolicy::ShouldShedHeldExcess(13, 11, hold + 2.0, hold, 60.0, run));
+				Assert::IsFalse(VpQueueRules::ShouldShedHeldExcess(13, 11, hold + 2.0, hold, 60.0, run));
 			// The shed drops exactly the late frames, at least one, never below the target.
-			Assert::AreEqual(static_cast<size_t>(1), AlphaQueuePolicy::HeldShedFrames(14, 11, hold + 22.0, hold, 60.0));
-			Assert::AreEqual(static_cast<size_t>(3), AlphaQueuePolicy::HeldShedFrames(16, 11, hold + 55.0, hold, 60.0));
-			Assert::AreEqual(static_cast<size_t>(1), AlphaQueuePolicy::HeldShedFrames(12, 11, hold + 200.0, hold, 60.0));
-			Assert::AreEqual(static_cast<size_t>(0), AlphaQueuePolicy::HeldShedFrames(11, 11, hold + 200.0, hold, 60.0));
+			Assert::AreEqual(static_cast<size_t>(1), VpQueueRules::HeldShedFrames(14, 11, hold + 22.0, hold, 60.0));
+			Assert::AreEqual(static_cast<size_t>(3), VpQueueRules::HeldShedFrames(16, 11, hold + 55.0, hold, 60.0));
+			Assert::AreEqual(static_cast<size_t>(1), VpQueueRules::HeldShedFrames(12, 11, hold + 200.0, hold, 60.0));
+			Assert::AreEqual(static_cast<size_t>(0), VpQueueRules::HeldShedFrames(11, 11, hold + 200.0, hold, 60.0));
 		}
 
 		TEST_METHOD(TransferCountedOnceWhateverTheTimestampMarks)

@@ -11,7 +11,7 @@
 // fallback and log calls recorded). Bill's lines in the block (temporalRenderer.outputs, the
 // UseRepeatCadence request, the cadence owner) are facts or copied unchanged, as marked.
 
-#include <VP-V/modules/input/queue_timing/AlphaQueuePolicyVpCompat.h>
+#include <VP-V/modules/input/queue_timing/VpQueueRules.h>
 #include <VP-V/modules/motion/consumers/InterpolationPolicy.h>
 #include <VP-V/modules/motion/consumers/InterpolationTimeline.h>
 #include <VP-V/modules/motion/consumers/DejudderPolicy.h>
@@ -71,7 +71,7 @@ namespace TimelinePlanLegacy
 		bool dejudderExtrasAllowed = false;
 
 		InterpolationTimeline::Timeline vpTimeline;
-		AlphaQueuePolicy::TimelineQueueSteering vpQueueSteering;
+		VpQueueRules::TimelineQueueSteering vpQueueSteering;
 		uint64_t vpQueueGeneration = 0;
 		std::atomic<bool> vpQueueErrorReset{ false };
 		bool vpTimelineActive = false;

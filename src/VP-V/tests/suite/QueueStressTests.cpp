@@ -372,7 +372,7 @@ namespace QueueStressTest
 				for (Q& q : queue) q.cadenceRepeat = r.P(0.3);
 				const size_t ap = static_cast<size_t>(r.I(0, 10)), led = r.P(0.2) ? static_cast<size_t>(-1) / 2 : static_cast<size_t>(r.I(0, 50));
 				const size_t maxAp = 8;
-				const AlphaQueuePolicy::LookaheadWalk w = AlphaQueuePolicy::SelectLookaheadWalk(queue, ap, led, maxAp);
+				const VpQueueRules::LookaheadWalk w = VpQueueRules::SelectLookaheadWalk(queue, ap, led, maxAp);
 				size_t previous = 0;
 				for (size_t k = 0; k < w.window.indices.size(); ++k)
 				{

@@ -3,7 +3,7 @@
 
 #include <VP-V/modules/drive/led_compensation/LedDriveModule.h>
 #include <vprenderer/AlphaQueuePolicy.h>
-#include <VP-V/modules/input/queue_timing/AlphaQueuePolicyVpCompat.h>
+#include <VP-V/modules/input/queue_timing/VpQueueRules.h>
 #include <VP-V/modules/input/queue_timing/VpFixedBudgetPolicy.h>
 #include <VP-V/modules/motion/consumers/DejudderPolicy.h>
 #include <VP-V/modules/motion/consumers/InterpolationTimeline.h>
@@ -1020,7 +1020,7 @@ namespace RenderAheadPolicyTest
 		TEST_METHOD(LedDeeperThanActivePictureWalksMore)
 		{
 			const std::deque<QueuedFrame> queue(10);
-			const auto walk = AlphaQueuePolicy::SelectLookaheadWalk(queue, 2, 5, 8);
+			const auto walk = VpQueueRules::SelectLookaheadWalk(queue, 2, 5, 8);
 			Assert::AreEqual<size_t>(6, walk.window.indices.size(), L"current + 5 for the LED");
 			Assert::AreEqual<size_t>(5, walk.window.effectiveFutureFrames);
 			Assert::AreEqual<size_t>(9, walk.window.availableFutureFrames);
@@ -1028,7 +1028,7 @@ namespace RenderAheadPolicyTest
 			for (size_t i = 0; i < walk.window.indices.size(); ++i)
 				Assert::AreEqual(i, walk.window.indices[i]);
 			// Beyond the active picture's own cap.
-			const auto deep = AlphaQueuePolicy::SelectLookaheadWalk(queue, 20, 9, 8);
+			const auto deep = VpQueueRules::SelectLookaheadWalk(queue, 20, 9, 8);
 			Assert::AreEqual<size_t>(10, deep.window.indices.size());
 			Assert::AreEqual<size_t>(9, deep.activePictureFrames, L"active picture capped at 8 future frames");
 		}
@@ -1036,10 +1036,10 @@ namespace RenderAheadPolicyTest
 		TEST_METHOD(LedAloneWithActivePictureOff)
 		{
 			const std::deque<QueuedFrame> queue(10);
-			const auto walk = AlphaQueuePolicy::SelectLookaheadWalk(queue, 0, 4, 8);
+			const auto walk = VpQueueRules::SelectLookaheadWalk(queue, 0, 4, 8);
 			Assert::AreEqual<size_t>(5, walk.window.indices.size());
 			Assert::AreEqual<size_t>(0, walk.activePictureFrames);
-			const auto none = AlphaQueuePolicy::SelectLookaheadWalk(queue, 0, 0, 8);
+			const auto none = VpQueueRules::SelectLookaheadWalk(queue, 0, 0, 8);
 			Assert::IsTrue(none.window.indices.empty());
 			Assert::AreEqual<size_t>(0, none.activePictureFrames);
 		}
@@ -1052,7 +1052,7 @@ namespace RenderAheadPolicyTest
 			for (size_t ap = 0; ap <= 10; ++ap)
 				for (size_t led = 0; led <= std::min<size_t>(ap, 8); ++led)
 				{
-					const auto walk = AlphaQueuePolicy::SelectLookaheadWalk(queue, ap, led, 8);
+					const auto walk = VpQueueRules::SelectLookaheadWalk(queue, ap, led, 8);
 					const auto preview = AlphaQueuePolicy::SelectActivePicturePreview(queue, ap, 8);
 					Assert::AreEqual(preview.availableFutureFrames, walk.window.availableFutureFrames);
 					Assert::AreEqual(preview.effectiveFutureFrames, walk.window.effectiveFutureFrames);
@@ -1064,13 +1064,13 @@ namespace RenderAheadPolicyTest
 		TEST_METHOD(BoundedByQueuedFramesAndSkipsRepeats)
 		{
 			const std::deque<QueuedFrame> shortQueue(3);
-			const auto bounded = AlphaQueuePolicy::SelectLookaheadWalk(shortQueue, 1, 6, 8);
+			const auto bounded = VpQueueRules::SelectLookaheadWalk(shortQueue, 1, 6, 8);
 			Assert::AreEqual<size_t>(3, bounded.window.indices.size());
 			Assert::AreEqual<size_t>(2, bounded.window.availableFutureFrames);
 			Assert::AreEqual<size_t>(2, bounded.activePictureFrames);
 
 			const std::deque<QueuedFrame> queue = { { false }, { true }, { false }, { true }, { false }, { false }, { true }, { false } };
-			const auto walk = AlphaQueuePolicy::SelectLookaheadWalk(queue, 1, 3, 8);
+			const auto walk = VpQueueRules::SelectLookaheadWalk(queue, 1, 3, 8);
 			Assert::AreEqual<size_t>(4, walk.window.indices.size());
 			Assert::AreEqual<size_t>(0, walk.window.indices[0]);
 			Assert::AreEqual<size_t>(2, walk.window.indices[1]);
@@ -1081,7 +1081,7 @@ namespace RenderAheadPolicyTest
 
 			std::deque<QueuedFrame> repeatedCurrent(6);
 			repeatedCurrent.front().cadenceRepeat = true;
-			const auto skipped = AlphaQueuePolicy::SelectLookaheadWalk(repeatedCurrent, 2, 4, 8);
+			const auto skipped = VpQueueRules::SelectLookaheadWalk(repeatedCurrent, 2, 4, 8);
 			Assert::IsTrue(skipped.window.indices.empty(), L"a repeated current frame schedules no work");
 			Assert::AreEqual<size_t>(0, skipped.activePictureFrames);
 		}

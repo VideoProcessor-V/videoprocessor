@@ -416,63 +416,8 @@ namespace GrainNodeTestsNs
 			const std::string compact = GrainSplit::Gpu::ViewGlsl(GrainSplit::Storage::Compact, cu10in16);
 			const std::string define = "#define GS_UNIT_VERSION " + std::to_string(GrainSplit::kUnitVersion);
 			Assert::IsTrue(full.find(define) != std::string::npos && compact.find(define) != std::string::npos, L"the GLSL embeds the unit version");
-		}
-
-		TEST_METHOD(TemporalDetailShadersReverseToTheirPreAccessorText)
-		{
-			// The accessor switch is mechanical: replacing gs_fetch(P) by texelFetch(split, P, 0) and gs_blocks(B) by
-			// texelFetch(gblocks, B, 0) in the SA2 shader text gives back, byte for byte, the accessor-free text
-			// (K0 + U7 v3 + TD-NONFINITE + 15b A4 + W6B2-TD-NONFINITE-SPREAD; pinned by size and FNV-1a 64).
-			// Also verify structural accessor exclusivity and ViewGlsl Full/Compact definitions.
-			const std::string root = SettingsTestSupport::RepoRoot();
-			std::string text = SettingsTestSupport::ReadFile(root + "src\\VP-V\\modules\\repair\\temporal_detail\\TemporalDetailShaders.h");
-			Assert::IsTrue(!text.empty(), L"TemporalDetailShaders.h is readable");
-			Assert::IsTrue(text.find("gs_fetch(") != std::string::npos, L"TemporalDetailShaders.h reads split pixels via gs_fetch");
-			Assert::IsTrue(text.find("gs_blocks(") != std::string::npos, L"TemporalDetailShaders.h reads split blocks via gs_blocks");
-			Assert::IsTrue(text.find("texelFetch(split,") == std::string::npos, L"no raw texelFetch(split,) bypassing gs_fetch");
-			Assert::IsTrue(text.find("texelFetch(gblocks,") == std::string::npos, L"no raw texelFetch(gblocks,) bypassing gs_blocks");
-			for (GrainSplit::Storage st : { GrainSplit::Storage::Full, GrainSplit::Storage::Compact })
-			{
-				const std::string glsl = GrainSplit::Gpu::ViewGlsl(st, 64.0 / 65535.0);
-				Assert::IsTrue(glsl.find("vec4 gs_fetch(") != std::string::npos, L"ViewGlsl defines gs_fetch");
-				Assert::IsTrue(glsl.find("vec2 gs_blocks(") != std::string::npos, L"ViewGlsl defines gs_blocks");
-			}
-			text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
-			auto replaceCalls = [](const std::string& t, const std::string& name, const std::string& before, const std::string& after) {
-				std::string out;
-				size_t i = 0;
-				for (;;)
-				{
-					const size_t j = t.find(name + "(", i);
-					if (j == std::string::npos)
-					{
-						out += t.substr(i);
-						break;
-					}
-					out += t.substr(i, j - i);
-					const size_t k = j + name.size() + 1;
-					size_t m = k;
-					int depth = 1;
-					while (depth > 0 && m < t.size())
-					{
-						depth += (t[m] == '(') - (t[m] == ')');
-						++m;
-					}
-					out += before + t.substr(k, m - 1 - k) + after;
-					i = m;
-				}
-				return out;
-			};
-			text = replaceCalls(text, "gs_fetch", "texelFetch(split, ", ", 0)");
-			text = replaceCalls(text, "gs_blocks", "texelFetch(gblocks, ", ", 0)");
-			uint64_t h = 14695981039346656037ull;
-			for (unsigned char c : text)
-			{
-				h ^= c;
-				h *= 1099511628211ull;
-			}
-			Assert::AreEqual(size_t(50668), text.size(), L"the reversed text has the accessor-free (K0 + U7 v3 + TD-NONFINITE + 15b A4 + W6B2-TD-NONFINITE-SPREAD) size");
-			Assert::AreEqual(uint64_t(0xbabdc53269eb8341ull), h, L"the reversed text hashes to the accessor-free (K0 + U7 v3 + TD-NONFINITE + 15b A4 + W6B2-TD-NONFINITE-SPREAD) shader text");
+			Assert::IsTrue(full.find("vec4 gs_fetch(") != std::string::npos && compact.find("vec4 gs_fetch(") != std::string::npos, L"ViewGlsl defines gs_fetch");
+			Assert::IsTrue(full.find("vec2 gs_blocks(") != std::string::npos && compact.find("vec2 gs_blocks(") != std::string::npos, L"ViewGlsl defines gs_blocks");
 		}
 
 		// Finisher MUST 2: the node's declaration is built from the GRANTED storage (NodeLayout::decl = GrainDecl(choice.storage)),

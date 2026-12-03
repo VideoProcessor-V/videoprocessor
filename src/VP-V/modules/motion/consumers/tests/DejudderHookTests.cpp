@@ -5,7 +5,6 @@
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraGuidanceGpu.h>
-#include <VP-V/modules/scaling/output/nls/VpvNlsHookRecovery.h>
 
 namespace VideoProcessorTest
 {
@@ -50,7 +49,7 @@ namespace VideoProcessorTest
                 pl_frame target=TargetLutGpuFixture::MakeRgbFrame(output);
                 const pl_frame fullTarget=target;
                 target.crop=nlsScreen;
-                const auto result=Vpv::NlsHookRecovery::RenderOwned(fixture.Renderer(),gpu,image,target,fullTarget,params,hooks,&broken,
+                const auto result=::NlsHookRecovery::Render(fixture.Renderer(),gpu,image,target,fullTarget,params,&broken,
                     [&]() {target.crop=linearFit;if(fixed) cache.Invalidate();},
                     [&](const pl_frame& s,const pl_frame& d,pl_render_params& p) {
                         return pl_render_image(fixture.Renderer(),&s,&d,&p);});

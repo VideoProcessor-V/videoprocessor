@@ -589,7 +589,8 @@ public:
 					for (int f = -nWarmup; f < nTimed; ++f)
 					{
 						GpuFrameInput gIn{};
-						gIn.seq = static_cast<uint64_t>(f + nWarmup + 10);
+						// Continuous from K == 3 pre-seed (seq 0, 1 -> timing loop starts at 2); also continuous for K == 1, 2.
+						gIn.seq = static_cast<uint64_t>(f + nWarmup + 2);
 						gIn.w = w; gIn.h = h;
 						gIn.receivedYTex = recY;
 						gIn.cleanYTex = cleanY;

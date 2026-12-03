@@ -530,10 +530,13 @@ namespace VpScaleRenderMotionTests
 		if (!motion)
 			kv += "vector_demand: off\n";
 		{
-			std::ofstream cfg(folder + "\\render.cfg", std::ios::trunc);
-			cfg << "[general]\npersist_profile_selection: false\n[vprenderer]\n" << kv << "[vprenderer.Default]\n" << kv
+			std::ostringstream mixedCfg;
+			mixedCfg << "[general]\npersist_profile_selection: false\n[vprenderer]\n" << kv << "[vprenderer.Default]\n" << kv
 				<< "[shader.standard]\ntype: multi\nlabel: Off\n[shader.standard.ssim_downscaler]\nshader_type: custom\nlabel: SSimDownscaler\n"
 				"stage: post_resize\norder: 20\nglsl_file: SSimDownscaler.glsl\n";
+			// Stage C: keep Bill's render.cfg pure-Bill and write VP-V-only keys (adaptive_chroma_ssim,
+			// adaptive_grain_map, adaptive_downscale, occlusion_mask, vector_demand, etc.) to sibling vpv.cfg.
+			SettingsTestSupport::WriteSplitConfigFiles(folder + "\\render.cfg", mixedCfg.str());
 		}
 		DeleteFileA((folder + "\\result.txt").c_str());
 		DeleteFileA((folder + "\\vp.log").c_str());

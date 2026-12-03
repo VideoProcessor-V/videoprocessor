@@ -93,18 +93,19 @@ namespace VideoProcessorTest
 	public:
 		TEST_METHOD(ChainOrderFollowsSelectionThenStageAndExcludesNlsAndOff)
 		{
-			ConfiguredShaderRule nls = CustomRule("nls", "NLS.glsl", 10, 0);
+			using CustomHookChain::VpvConfiguredShaderRule;
+			VpvConfiguredShaderRule nls(CustomRule("nls", "NLS.glsl", 10, 0));
 			nls.nls = true;
-			ConfiguredShaderRule off;
+			VpvConfiguredShaderRule off;
 			off.none = true;
-			ConfiguredShaderRule fileless = CustomRule("base", "", 0, 0);
-			const auto rules = CustomHookChain::SelectRules({
-				CustomRule("sigma", "Temporal sigma-delta.glsl", 90, 2),
+			VpvConfiguredShaderRule fileless(CustomRule("base", "", 0, 0));
+			const auto rules = CustomHookChain::SelectVpvRules({
+				VpvConfiguredShaderRule(CustomRule("sigma", "Temporal sigma-delta.glsl", 90, 2)),
 				nls, off, fileless,
-				CustomRule("ssim", "SSimDownscaler.glsl", 20, 1),
-				CustomRule("cfl", "CfL_Prediction.glsl", 10, 0),
-				CustomRule("late", "Late.glsl", 5),
-				CustomRule("early", "Early.glsl", 1) });
+				VpvConfiguredShaderRule(CustomRule("ssim", "SSimDownscaler.glsl", 20, 1)),
+				VpvConfiguredShaderRule(CustomRule("cfl", "CfL_Prediction.glsl", 10, 0)),
+				VpvConfiguredShaderRule(CustomRule("late", "Late.glsl", 5)),
+				VpvConfiguredShaderRule(CustomRule("early", "Early.glsl", 1)) });
 			Assert::AreEqual(size_t{ 5 }, rules.size());
 			Assert::AreEqual(std::string("cfl"), rules[0].name);
 			Assert::AreEqual(std::string("ssim"), rules[1].name);
@@ -138,7 +139,14 @@ namespace VideoProcessorTest
 			Assert::IsTrue(CustomHookChain::ApplyTemplates(source, on, {}, reason));
 			Assert::AreEqual(std::string("//!SIZE 641 401\n//!SIZE 161 101"), source);
 			// The switch is part of the template key: toggling it rebuilds the hook.
-			Assert::AreNotEqual(CustomHookChain::TemplateKey(text, Output2560x1600()), CustomHookChain::TemplateKey(text, on));
+			FakeShaders shaders;
+			shaders.files["sd.glsl"] = "OUTPUT " + text;
+			CustomHookChain::Chain chain(shaders.Loader());
+			chain.Configure({ CustomRule("sigma", "sd.glsl", 90) });
+			Assert::IsTrue(chain.Ensure(Output2560x1600()));
+			Assert::IsFalse(chain.Ensure(Output2560x1600()));
+			Assert::IsTrue(chain.Ensure(on), L"toggling sigmaDeltaGrids rebuilds the hook");
+			Assert::AreEqual(size_t{ 2 }, shaders.parsed.size());
 		}
 
 		TEST_METHOD(TemplatesResolveBuiltInsAndParametersAndRejectLeftovers)
@@ -168,19 +176,6 @@ namespace VideoProcessorTest
 			Assert::IsTrue(CustomHookChain::ApplyTemplates(builtIn, Output2560x1600(),
 				{ { "output_width", "1" } }, reason));
 			Assert::AreEqual(std::string("2560"), builtIn);
-		}
-
-		TEST_METHOD(TemplateKeyTracksOnlyBuiltInsTheShaderUses)
-		{
-			auto values = Output2560x1600();
-			const std::string output = "//!SIZE {{output_width}} {{output_height}}";
-			const std::string key = CustomHookChain::TemplateKey(output, values);
-			values.sourceWidth = 1920;
-			values.sourceFps = 59.94;
-			Assert::AreEqual(key, CustomHookChain::TemplateKey(output, values));
-			values.outputWidth = 1920;
-			Assert::AreNotEqual(key, CustomHookChain::TemplateKey(output, values));
-			Assert::AreEqual(std::string(), CustomHookChain::TemplateKey("no templates", values));
 		}
 
 		TEST_METHOD(HookParametersAreSetByNameAndClampedToDeclaredRange)
@@ -505,17 +500,6 @@ namespace VideoProcessorTest
 			Assert::IsFalse(chain.Ensure(values));
 			Assert::AreEqual(size_t{ 2 }, shaders.parsed.size());
 		}
-
-		TEST_METHOD(TemplateKeyListsUsedBuiltInsInOrder)
-		{
-			auto values = Output2560x1600();
-			values.sigmaDeltaGrids = true;
-			const std::string source = "{{source_fps}} {{output_height_q4}} {{output_width}} {{output_width_b16}}";
-			const std::string key = CustomHookChain::TemplateKey(source, values);
-			Assert::AreEqual(std::string("output_width=2560;output_height_q4=401;output_width_b16=161;source_fps=23.976;"), key);
-			Assert::AreEqual(std::string(), CustomHookChain::TemplateKey("none", values));
-		}
-
 
 		TEST_METHOD(LoadFailuresListsReadAndParseFailuresButNotQuantizers)
 		{

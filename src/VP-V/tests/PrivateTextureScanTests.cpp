@@ -36,7 +36,6 @@ namespace PrivateTextureScanTestsNs
 		// Wrapper definition and wrapper callers (VpvGpu::Ensure / Ensure / EnsureFloat around pl_tex_recreate):
 		{ "src/VP-V/modules/repair/grain_split/GpuPassUtil.h", "src/VP-V/modules/repair/grain_split/README.md" },
 		{ "src/VP-V/modules/repair/grain_split/GrainSplitGpu.cpp", "src/VP-V/modules/repair/grain_split/README.md" },
-		{ "src/VP-V/modules/repair/temporal_detail/TemporalDetailGpu.cpp", "src/VP-V/modules/repair/temporal_detail/README.md" },
 		{ "src/VP-V/modules/repair/temporal_detail/v2/TdV2Gpu.h", "src/VP-V/modules/repair/temporal_detail/README.md" },
 		{ "src/VP-V/modules/scaling/chroma_upscale/ChromaCflGpu.cpp", "src/VP-V/modules/scaling/chroma_upscale/README.md" },
 		// BasicChromaGpu::Module::m_out: the stage's OUTPUT texture, handed to the caller and kept across frames (not a per-call temporary).
