@@ -2,9 +2,9 @@
  "schema": 1,
  "counts": {
   "R": 23,
-  "X": 7,
-  "N": 9,
-  "NP": 29
+  "X": 6,
+  "N": 6,
+  "NP": 33
  },
  "products": [
   {
@@ -820,13 +820,11 @@
    "noOfaSubstitute": null,
    "shortQueueSubstitute": null,
    "lane": "L-B2",
-   "producer_files": [
-    "repair/temporal_detail/TemporalDetailGpu.cpp"
-   ],
+   "producer_files": [],
    "producer_text": "reserved (engine: reset 2)",
-   "reserved": false,
-   "no_producer": false,
-   "no_producer_owner": "",
+   "reserved": true,
+   "no_producer": true,
+   "no_producer_owner": "102b PRODUCER-NP-TD (new row): TD engine phase 1 (doc 99 TD-P); lane L-B2",
    "edges": [
     {
      "input": "kP10GrainSplit",
@@ -835,21 +833,10 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "X",
-     "evidence": [
-      [
-       "repair/temporal_detail/TemporalDetailGpu.cpp",
-       399,
-       "const GrainSplit::Gpu::FitResult fit = GrainSplit::Gpu::CheckFit(sharedSplit, w, h, g.B, g.scale, cu, 0, param"
-      ],
-      [
-       "repair/temporal_detail/TemporalDetailGpu.cpp",
-       430,
-       "if (GrainSplit::Gpu::CheckFit(split, w, h, g.B, g.scale, cu, 0, params.seq) != GrainSplit::Gpu::FitResult::Fit"
-      ]
-     ],
-     "kind": "recompute",
-     "note": "",
+     "status": "NP",
+     "evidence": [],
+     "kind": "",
+     "note": "no production producer",
      "interim": ""
     },
     {
@@ -859,10 +846,10 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "N",
+     "status": "NP",
      "evidence": [],
      "kind": "",
-     "note": "",
+     "note": "no production producer",
      "interim": ""
     },
     {
@@ -872,10 +859,10 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "N",
+     "status": "NP",
      "evidence": [],
      "kind": "",
-     "note": "",
+     "note": "no production producer",
      "interim": ""
     },
     {
@@ -885,10 +872,10 @@
      ],
      "leads": [],
      "declared": true,
-     "status": "N",
+     "status": "NP",
      "evidence": [],
      "kind": "",
-     "note": "",
+     "note": "no production producer",
      "interim": ""
     }
    ]

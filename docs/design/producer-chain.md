@@ -4,7 +4,7 @@
 
 Machine-checked (refs/129 L-PROD). R = read shape found (a regex hit on the owner fill, NOT proven Acquire); X = it recomputes it privately or reads it outside Acquire; N = declared but never read; NP = the product has no production producer. Fix owners are the lanes of refs/129. Counts count declared (product, input) pairs.
 
-Counts: R 23, X 7, N 9, NP 29.
+Counts: R 23, X 6, N 6, NP 33.
 
 | Product | Lane | Producer files | Input (lag/lead) | St | Evidence / note |
 |---|---|---|---|---|---|
@@ -33,10 +33,10 @@ Counts: R 23, X 7, N 9, NP 29.
 | **P12** p12_light_level | L-B5 | LaneGpuLightKernel.cpp | P11 | R | LaneGpuLightKernel.cpp:183 |
 |  |  |  | P4 | R | LaneGpuLightKernel.cpp:201 |
 | **P13** p13_source_ring | - | SourcePlanes.h | (no inputs) | - | |
-| **td.blocks** td.blocks | L-B2 | TemporalDetailGpu.cpp | P10 | X | recompute: TemporalDetailGpu.cpp:399; TemporalDetailGpu.cpp:430 |
-|  |  |  | P11 | N |  |
-|  |  |  | P13 | N |  |
-|  |  |  | td.blocks lag1 | N |  |
+| **td.blocks** td.blocks | L-B2 | - | P10 | NP | no production producer |
+|  |  |  | P11 | NP | no production producer |
+|  |  |  | P13 | NP | no production producer |
+|  |  |  | td.blocks lag1 | NP | no production producer |
 | **td.memory** td.memory | L-B2 | - | td.blocks | NP | no production producer |
 |  |  |  | P10 | NP | no production producer |
 |  |  |  | P3 | NP | no production producer |
@@ -90,6 +90,7 @@ Each carries an owner lane or a 102b trigger (A1c: NP is allowed with a trigger,
 
 | Product | Lane | Owner / 102b trigger |
 |---|---|---|
+| **td.blocks** td.blocks | L-B2 | 102b PRODUCER-NP-TD (new row): TD engine phase 1 (doc 99 TD-P); lane L-B2 |
 | **td.memory** td.memory | L-B2 | 102b PRODUCER-NP-TD (new row): TD engine phase 1 (doc 99 TD-P); lane L-B2 |
 | **td.anchor_pass** td.anchor_pass | L-B2 | 102b PRODUCER-NP-TD: TD engine phase 1; lane L-B2 |
 | **P15** quality_pattern | L-B5 | 102b TD-CORE-P15 PRODUCER BUILD (trigger: R2-9 P15-DECL landed + TD phase 1); lane L-B5 |
