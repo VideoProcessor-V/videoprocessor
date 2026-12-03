@@ -249,9 +249,7 @@
     "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectAuditFixTests.cpp",
     "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectTruthEvalTests.cpp"
   ],
-  "forwarding_headers": [
-    "src/VP-V/modules/motion/vector_delivery/MotionSegment.h"
-  ],
+  "forwarding_headers": [],
   "components": {
     "files": {
       "required": [],

@@ -41,7 +41,6 @@
     "src/VP-V/modules/control/config/VpvProfileOverridePolicy.cpp",
     "src/VP-V/modules/control/config/TargetShaderPolicy.cpp",
     "src/VideoProcessor-Lib/RendererProfileConfig.h",
-    "src/VP-V/modules/control/config/config_pages/ConfigEditorAccess.inl",
     "src/VP-V/modules/control/config/config_pages/VpvBothPathwayCards.h",
     "src/VP-V/modules/control/config/config_pages/VpvConfigFormApi.h",
     "src/VP-V/modules/control/config/config_pages/VpvConfigPages.h",
@@ -65,10 +64,8 @@
     "src/VP-V/modules/control/config/config_pages/VpvSetBy.h",
     "src/VP-V/modules/control/config/config_pages/VpvTierModel.h",
     "src/VP-V/modules/control/config/config_pages/VpvTierTable.generated.h",
-    "src/VP-V/modules/control/config/editor/ApplyEffects.h",
     "src/VP-V/modules/control/config/editor/Helpers.h",
     "src/VP-V/modules/control/config/editor/Helpers.cpp",
-    "src/VP-V/modules/control/config/editor/Migrations.h",
     "src/VP-V/modules/control/config/editor/Migrations.cpp",
     "src/VP-V/modules/control/config/editor/SharpResidualMigration.h",
     "src/VP-V/modules/control/config/editor/VpvAppMainHelpers.cpp",
@@ -79,15 +76,7 @@
     "src/VP-V/modules/control/config/editor/VpvShortcutValidation.cpp",
     "src/VP-V/modules/control/config/editor/VpvStandardShaderSettings.cpp"
   ],
-  "forwarding_headers": [
-    "src/VP-V/config/VpvConfigFormApi.h",
-    "src/VP-V/config/VpvConfigPages.h",
-    "src/VP-V/config/VpvConfigProviders.h",
-    "src/VP-V/config/VpvDitherChoiceSet.h",
-    "src/VP-V/config/VpvFormLayout.h",
-    "src/VP-V/config/VpvRenderingDefaults.h",
-    "src/VP-V/config/VpvSection.h"
-  ],
+  "forwarding_headers": [],
   "components": {
     "files": {
       "required": [],

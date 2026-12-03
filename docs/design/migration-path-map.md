@@ -11,16 +11,3 @@ the old path until M2 so files on active branches keep building.
 
 | Old path | New path | Commit | Note |
 |---|---|---|---|
-| `src/VP-V/modules/colour/appearance/AmbientAdaptation.h` | `src/VP-V/modules/colour/appearance/AmbientAdaptation.h` | ? | fwd |
-| `src/VP-V/modules/colour/sdr_tone_shape/DolbyVisionTrims.h` | `src/VP-V/modules/colour/sdr_tone_shape/DolbyVisionTrims.h` | ? | fwd |
-| `src/VP-V/modules/colour/sdr_tone_shape/DvDolbyStyle.h` | `src/VP-V/modules/colour/sdr_tone_shape/DvDolbyStyle.h` | ? | fwd |
-| `src/VP-V/modules/colour/sdr_tone_shape/DvHostStage.h` | `src/VP-V/modules/colour/sdr_tone_shape/DvHostStage.h` | ? | fwd |
-| `src/VP-V/modules/colour/sdr_tone_shape/DvTrimSelection.h` | `src/VP-V/modules/colour/sdr_tone_shape/DvTrimSelection.h` | ? | fwd |
-| `src/VP-V/config/VpvConfigFormApi.h` | `src/VP-V/modules/control/config/config_pages/VpvConfigFormApi.h` | ? | fwd |
-| `src/VP-V/config/VpvConfigPages.h` | `src/VP-V/modules/control/config/config_pages/VpvConfigPages.h` | ? | fwd |
-| `src/VP-V/config/VpvConfigProviders.h` | `src/VP-V/modules/control/config/config_pages/VpvConfigProviders.h` | ? | fwd |
-| `src/VP-V/config/VpvDitherChoiceSet.h` | `src/VP-V/modules/control/config/config_pages/VpvDitherChoiceSet.h` | ? | fwd |
-| `src/VP-V/config/VpvFormLayout.h` | `src/VP-V/modules/control/config/config_pages/VpvFormLayout.h` | ? | fwd |
-| `src/VP-V/config/VpvRenderingDefaults.h` | `src/VP-V/modules/control/config/config_pages/VpvRenderingDefaults.h` | ? | fwd |
-| `src/VP-V/config/VpvSection.h` | `src/VP-V/modules/control/config/config_pages/VpvSection.h` | ? | fwd |
-| `src/VP-V/modules/motion/vector_delivery/MotionSegment.h` | `src/VP-V/modules/motion/estimation/MotionSegment.h` | ? | fwd |

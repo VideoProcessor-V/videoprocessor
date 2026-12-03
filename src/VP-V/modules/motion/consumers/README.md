@@ -326,7 +326,7 @@ Tiers: the Motion tier (Classic / Low / Mid / Upper) sets only `dejudder_est_qpe
 
 ## Folded in: the former `motion/vector_delivery` folder (slot `motion.vector_delivery`)
 
-The folder was retired by consolidation W0-1 (2026-11-10, pure renames): `DejudderPolicy.h` now lives in this folder, `DejudderWarp.h` and `DejudderWarp.cpp` in `../estimation/matcher/` (the P3 producer), `MotionSegment.h` in `../estimation/`. `src/VP-V/core/VectorScale.h` is listed in this module's MANIFEST. One forwarder remains at the old path `vector_delivery/MotionSegment.h` (LibplaceboVideoRenderer.cpp:13 includes it; Bill's file takes no hunk) and goes at the next Bill-merge window. The slot id `motion.vector_delivery` stays in the slot table. Its former README follows, unchanged except for the paths.
+The folder was retired by consolidation W0-1 (2026-11-10, pure renames): `DejudderPolicy.h` now lives in this folder, `DejudderWarp.h` and `DejudderWarp.cpp` in `../estimation/matcher/` (the P3 producer), `MotionSegment.h` in `../estimation/`. `src/VP-V/core/VectorScale.h` is listed in this module's MANIFEST. The temporary `vector_delivery/MotionSegment.h` forwarder was retired in Wave P1a. The slot id `motion.vector_delivery` stays in the slot table. Its former README follows, unchanged except for the paths.
 
 Unit: **motion** | side: processing | order: 130 | status: **partial** | hook point: host
 

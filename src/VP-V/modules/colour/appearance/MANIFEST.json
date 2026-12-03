@@ -44,7 +44,5 @@
   },
   "fallback_when_missing": "Failure -> off, previous gamma boost/saturation restored.",
   "fallback_entry": "Appearance: off (shader failed)",
-  "forwarding_headers": [
-    "src/VP-V/modules/colour/appearance/AmbientAdaptation.h"
-  ]
+  "forwarding_headers": []
 }

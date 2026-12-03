@@ -200,11 +200,10 @@ GPU (not run by agents): `DolbyVisionTrimShaderMatchesItsReference`,
 Code location: **partly migrated** (M2 step 6; the shaders stay in `shaders/`, the runtime layout). The authoritative list is `live_files` in [MANIFEST.json](MANIFEST.json).
 
 - `src/VP-V/modules/colour/sdr_tone_shape/SdrToneShape.h`
-- `src/VP-V/modules/colour/sdr_tone_shape/DolbyVisionTrims.h`
-- `src/VP-V/modules/colour/sdr_tone_shape/DvTrimSelection.h`
-- `src/VP-V/modules/colour/sdr_tone_shape/DvDolbyStyle.h`
 - `shaders/SDR tone shape.glsl`
 - `shaders/DV trims.glsl`
+
+Note: `DolbyVisionTrims.h`, `DvTrimSelection.h`, `DvDolbyStyle.h`, and `DvHostStage.h` live in `src/VP-V/modules/colour/display_mapping/` (the legacy forwarding headers here were retired in Wave P1a).
 
 Forwarding headers (removed in M2 step 0): `src/VideoProcessor-Lib/vprenderer/SdrToneShape.h` and `DolbyVisionTrims.h`, kept for the renderer host and Bill's `LibplaceboLutParserTests.cpp`.
 
