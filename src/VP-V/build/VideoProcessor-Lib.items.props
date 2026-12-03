@@ -144,8 +144,6 @@
     <ClInclude Include="..\VP-V\modules\input\signal\dv_loopback\DvLoopbackPattern.h" />
     <ClInclude Include="..\VP-V\modules\input\signal\dv_loopback\DvMetadataModel.h" />
     <ClInclude Include="..\VP-V\modules\input\signal\dv_loopback\DvLoopbackAnalyzer.h" />
-    <ClInclude Include="..\VP-V\modules\input\signal\dv_loopback\DvSimulatedLoop.h" />
-    <ClInclude Include="..\VP-V\modules\input\signal\dv_loopback\DvLoopbackHarness.h" />
     <ClInclude Include="..\VP-V\modules\input\capture\CTwoPlane420VideoFrameFormatter.h" />
     <ClInclude Include="..\VP-V\core\vprenderer\FileFrameClock.h" />
     <ClInclude Include="..\VP-V\core\vprenderer\FileFrameSlotGate.h" />
@@ -299,33 +297,6 @@
       <WholeProgramOptimization>false</WholeProgramOptimization>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
-    <!-- Fast Objects M9 -->
-    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectResidualRef.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-    </ClCompile>
-    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTrajectory.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-    </ClCompile>
-    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectRefineRef.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-    </ClCompile>
-    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTracker.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-    </ClCompile>
-    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectGpu.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-    </ClCompile>
-  </ItemGroup>
-  <ItemGroup>
-    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTypes.h" />
-    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectResidualRef.h" />
-    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTrajectory.h" />
-    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectRefineRef.h" />
-    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectOverlay.h" />
-    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTracker.h" />
-    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectGpu.h" />
-    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectSharedCamera.h" />
-    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectFallbacks.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="..\..\shaders\Temporal sigma-delta.glsl">

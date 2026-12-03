@@ -1776,7 +1776,27 @@
     <ClCompile Include="..\VP-V\tests\harness\VirtualHdmiSoakInvariantMathTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
-    <!-- Fast Objects M9 (sealed 577bef907) -->
+    <!-- Fast Objects M9 (sealed 577bef907; parked unwired module compiled test-only) -->
+    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectResidualRef.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTrajectory.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectRefineRef.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTracker.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectGpu.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\tests\FastObjectResidualTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <LanguageStandard>stdcpp17</LanguageStandard>
@@ -1811,9 +1831,20 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="..\VP-V\modules\input\signal\dv_loopback\DvSimulatedLoop.h" />
+    <ClInclude Include="..\VP-V\modules\input\signal\dv_loopback\DvLoopbackHarness.h" />
     <ClInclude Include="..\VP-V\modules\input\source_analysis\light_level\tests\LightLevelBlocksGolden.generated.h" />
     <ClInclude Include="..\VP-V\tests\harness\VirtualHdmiSoakCommon.h" />
     <ClInclude Include="..\VP-V\tests\harness\VirtualHdmiSoakInvariants.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTypes.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectResidualRef.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTrajectory.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectRefineRef.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectOverlay.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTracker.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectGpu.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectSharedCamera.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectFallbacks.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\tests\FastObjectSynthScenes.h" />
   </ItemGroup>
 </Project>
