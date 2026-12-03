@@ -23,9 +23,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <fstream>
 #include <functional>
@@ -340,7 +342,16 @@ namespace VpScaleRenderCore
 			std::string motionConfig = job.shots + "\\vp-scale-render-motion.cfg";
 			std::string motionVpvPath = Vpv::SidecarConfig::ResolveVpvConfigPath(motionConfig);
 			const std::string srcVpvPath = Vpv::SidecarConfig::ResolveVpvConfigPath(job.configPath);
-			if (_stricmp(motionVpvPath.c_str(), srcVpvPath.c_str()) == 0)
+			auto canonicalFullPath = [](const std::string& p) -> std::string
+			{
+				if (p.empty()) return p;
+				std::vector<char> buf(32768, '\0');
+				const DWORD len = GetFullPathNameA(p.c_str(), static_cast<DWORD>(buf.size()), buf.data(), nullptr);
+				if (len > 0 && len < buf.size())
+					return std::string(buf.data(), len);
+				return p;
+			};
+			if (_stricmp(canonicalFullPath(motionVpvPath).c_str(), canonicalFullPath(srcVpvPath).c_str()) == 0)
 			{
 				const std::string isolatedDir = job.shots + "\\vp-scale-render-motion-cfg";
 				CreateDirectoryA(isolatedDir.c_str(), nullptr);
@@ -378,8 +389,17 @@ namespace VpScaleRenderCore
 						}
 					}
 					if (!line.empty() && line.back() == '\r') line.pop_back();
+					for (size_t i = 0; i < line.size(); ++i)
+					{
+						const char c = line[i];
+						if ((c == '#' || c == ';') && (i == 0 || std::isspace(static_cast<unsigned char>(line[i - 1]))))
+						{
+							line.erase(i);
+							break;
+						}
+					}
 					const std::string trimmed = ConfigFile::Trim(line);
-					if (trimmed.empty() || trimmed[0] == '#' || trimmed[0] == ';') continue;
+					if (trimmed.empty()) continue;
 					if (trimmed.front() == '[' && trimmed.back() == ']' && trimmed.size() >= 2)
 					{
 						const std::string hdr = ConfigFile::Trim(trimmed.substr(1, trimmed.size() - 2));
