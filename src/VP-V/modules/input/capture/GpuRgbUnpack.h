@@ -4,6 +4,7 @@
 #include <libplacebo/gpu.h>
 
 #include <VideoFrameEncoding.h>
+#include <video_frame_formatter/IVideoFrameFormatter.h>
 
 #include <atomic>
 #include <functional>
@@ -66,6 +67,16 @@ public:
 		if (FullRange(encoding))
 			return 4;
 		return encoding == VideoFrameEncoding::R210 ? 0 : 6;
+	}
+	static VideoFrameFormatterOutputContract Contract(VideoFrameEncoding encoding)
+	{
+		VideoFrameFormatterOutputContract contract{};
+		contract.sampleRange = FullRange(encoding)
+			? VideoFrameSampleRange::FULL
+			: VideoFrameSampleRange::LIMITED;
+		contract.colorDepth = static_cast<uint8_t>(ColorDepth(encoding));
+		contract.bitShift = static_cast<uint8_t>(BitShift(encoding));
+		return contract;
 	}
 
 	// data: the raw frame, rowBytes per row, width x height pixels (even

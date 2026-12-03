@@ -196,11 +196,7 @@ bool VpvHostAccess::ImplState::CaptureConvert(RendererExtension::ConvertContext&
 			auto raw = makeRaw(capture);
 			if (rgbRaw)
 			{
-				raw->contract.sampleRange = GpuRgbUnpack::FullRange(state->videoFrameEncoding)
-					? VideoFrameSampleRange::FULL
-					: VideoFrameSampleRange::LIMITED;
-				raw->contract.colorDepth = 10;
-				raw->contract.bitShift = 6;
+				raw->contract = GpuRgbUnpack::Contract(state->videoFrameEncoding);
 			}
 			else
 			{

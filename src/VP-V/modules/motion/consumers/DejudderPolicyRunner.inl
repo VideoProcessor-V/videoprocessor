@@ -48,18 +48,22 @@ namespace
 			const auto& contract = call.contract;
 			const auto classifyDv = [&](const auto& p)
 			{
-				const VideoFrameEncoding rawEnc = Vpv::Capture::RawEncodingOf(p);
-				const VideoFrameEncoding enc = rawEnc != VideoFrameEncoding::UNKNOWN
-					? rawEnc
+				const VideoFrameEncoding capEnc = Vpv::Capture::CaptureEncodingOf(p);
+				const VideoFrameEncoding enc = capEnc != VideoFrameEncoding::UNKNOWN
+					? capEnc
 					: (impl.bill.formatterState
 						? impl.bill.formatterState->videoFrameEncoding
 						: VideoFrameEncoding::UNKNOWN);
+				const bool sdrFallbackRenders =
+					enc == VideoFrameEncoding::R210 ||
+					(impl.vpvSettings.dvTunnelFixes &&
+						(enc == VideoFrameEncoding::R10b || enc == VideoFrameEncoding::R10l));
 				return DejudderPolicy::ClassifyDolbyVisionFrame(
 					p.dolby.valid,
 					p.dolby.requiresBlackFrame,
 					p.dolby.allowSdrFallback,
 					p.dolby.rgbBitAlignment == 1 || p.dolby.rgbBitAlignment == 2,
-					enc == VideoFrameEncoding::R210);
+					sdrFallbackRenders);
 			};
 			return next && current &&
 				Vpv::Capture::BytesOf(*next) == Vpv::Capture::BytesOf(*current) &&
@@ -67,7 +71,7 @@ namespace
 				(!Vpv::Capture::IsRaw(*next) ||
 					Vpv::Capture::RawEncodingOf(*next) == Vpv::Capture::RawEncodingOf(*current)) &&
 				Vpv::Capture::DvTunnelRawOf(*next) == Vpv::Capture::DvTunnelRawOf(*current) &&
-				next->contract.sampleRange == contract.sampleRange &&
+				next->contract.sampleRange == current->contract.sampleRange &&
 				next->contract.colorDepth == contract.colorDepth &&
 				next->contract.bitShift == contract.bitShift &&
 				DejudderPolicy::DolbyVisionPairTrusted(

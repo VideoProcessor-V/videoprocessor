@@ -16,7 +16,9 @@
 
 #include "ProjectorCards.h"
 
+#include <ConfigFile.h>
 #include <ConfigurationRpcClient.h>
+#include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/modules/control/config/editor/VpvRpcClient.h>
 
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
@@ -42,6 +44,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <string>
 
@@ -232,8 +235,48 @@ ProjectorCards::Connection ProjectorCards::BuildConnection()
                 }
                 return;
             }
+            if (configPath.empty())
+            {
+                outcome->summary = QStringLiteral("FAIL: could not read the configuration");
+                return;
+            }
+            const size_t slash = configPath.find_last_of("\\/");
+            const std::string fileName = (slash == std::string::npos)
+                ? configPath
+                : configPath.substr(slash + 1);
+            const std::string vpvPath = Vpv::SidecarConfig::ResolveVpvConfigPath(configPath);
+            std::string hostCandidate = configPath;
+            if (_stricmp(fileName.c_str(), Vpv::SidecarConfig::kFilename) == 0)
+            {
+                hostCandidate = (slash == std::string::npos)
+                    ? std::string(ConfigFile::DEFAULT_FILENAME)
+                    : configPath.substr(0, slash + 1) + ConfigFile::DEFAULT_FILENAME;
+            }
             ConfigFile config;
-            if (configPath.empty() || !config.Load(configPath))
+            ConfigFile hostConfig;
+            std::string sidecarError;
+            if (hostConfig.Load(hostCandidate, ConfigFile::ReadPolicy::Fresh))
+            {
+                if (!Vpv::SidecarConfig::LoadEffective(hostConfig, config, nullptr, &sidecarError))
+                {
+                    outcome->summary = QStringLiteral("FAIL: could not read vpv.cfg: ") +
+                        QString::fromStdString(sidecarError.empty() ? std::string("invalid or unreadable sidecar") : sidecarError);
+                    return;
+                }
+            }
+            else if (Vpv::SidecarConfig::SidecarExistsFor(configPath))
+            {
+                if (!config.Load(vpvPath, ConfigFile::ReadPolicy::Fresh) || !config.GetWarnings().empty())
+                {
+                    const std::string detail = !config.GetWarnings().empty()
+                        ? config.GetWarnings().front()
+                        : std::string("failed to load vpv.cfg");
+                    outcome->summary = QStringLiteral("FAIL: could not read vpv.cfg: ") +
+                        QString::fromStdString(detail);
+                    return;
+                }
+            }
+            else
             {
                 outcome->summary = QStringLiteral("FAIL: could not read the configuration");
                 return;

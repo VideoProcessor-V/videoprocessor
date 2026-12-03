@@ -1247,13 +1247,15 @@ bool DvHostStage::ApplyL5PeakDetectCrop(bool trustedAvail, int tL, int tT, int t
 		m_fidelityFrame.peakDetectScratch, fp, imageCrop);
 }
 
-void DvHostStage::OnDvResyncRelatch(pl_renderer processingRenderer)
+void DvHostStage::OnDvResyncRelatch(pl_renderer processingRenderer, pl_color_map_params* colorMapParams)
 {
 	m_lutKeyValid = false;
 	m_lastToneCurve = DvDolbyStyle::Curve();
-	m_toneSwitch.Reset();
-	m_mapSwitch.Reset();
-	DvHostFidelity::OnDvResyncRelatch(m_fidelityFrame, m_fidelitySwitch, processingRenderer);
+	// Reverse override order of PrepareToneAndTrims (m_toneSwitch -> m_mapSwitch -> m_fidelitySwitch):
+	// restore saved configured baselines into colorMapParams (when supplied) BEFORE clearing override latches.
+	DvHostFidelity::OnDvResyncRelatch(m_fidelityFrame, m_fidelitySwitch, processingRenderer, colorMapParams);
+	m_mapSwitch.Reset(colorMapParams);
+	m_toneSwitch.Reset(colorMapParams);
 }
 
 void DvHostStage::OnTunnelState(bool tunnelActive, const VpvDolbyVisionMetadata* dm)

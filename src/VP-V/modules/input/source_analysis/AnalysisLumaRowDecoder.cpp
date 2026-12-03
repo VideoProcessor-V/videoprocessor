@@ -50,6 +50,23 @@ namespace
 			(static_cast<uint32_t>(address[3]) << 24);
 	}
 
+	bool IsR10TunnelContainer(VideoFrameEncoding encoding) noexcept
+	{
+		return encoding == VideoFrameEncoding::R10b ||
+			encoding == VideoFrameEncoding::R10l;
+	}
+
+	uint32_t ReadSdrTunnelWord(const uint8_t* address, VideoFrameEncoding encoding)
+	{
+		// R10b / R10l pack [R10 G10 B10 00] big / little endian; shifting right by 2
+		// aligns their three 10-bit lanes with canonical r210 ([00 R10 G10 B10]).
+		if (encoding == VideoFrameEncoding::R10b)
+			return ReadBigEndian32(address) >> 2;
+		if (encoding == VideoFrameEncoding::R10l)
+			return ReadLittleEndian32(address) >> 2;
+		return ReadDolbyVisionTunnelWord(address, encoding);
+	}
+
 	uint16_t Expand8To10(uint8_t value)
 	{
 		return static_cast<uint16_t>((static_cast<uint32_t>(value) * 1023 + 127) / 255);
@@ -316,6 +333,9 @@ bool VpvAnalysisLumaSource::IsValid() const
 		return DolbyVisionTunnelUnpackReference::SupportsContainer(encoding) && (width & 1) == 0 &&
 			(rgbBitAlignment == 1 || rgbBitAlignment == 2) &&
 			rowBytes >= static_cast<size_t>(width) * 4;
+	if (format == AnalysisLumaFormat::SdrTunnelRgb && IsR10TunnelContainer(encoding))
+		return (rgbBitAlignment == 1 || rgbBitAlignment == 2) &&
+			rowBytes >= static_cast<size_t>(width) * 4;
 	return AnalysisLumaSource::IsValid();
 }
 
@@ -395,7 +415,9 @@ bool VpvAnalysisLumaSource::SampleUnchecked(int x, int y, AnalysisLumaSample& re
 		toLimited(result);
 		return true;
 	}
-	if (!limitedDomain)
+	const bool r10SdrTunnel =
+		format == AnalysisLumaFormat::SdrTunnelRgb && IsR10TunnelContainer(encoding);
+	if (!limitedDomain && !r10SdrTunnel)
 		return AnalysisLumaSource::Sample(x, y, result);
 
 	uint16_t red = 0;
@@ -406,7 +428,7 @@ bool VpvAnalysisLumaSource::SampleUnchecked(int x, int y, AnalysisLumaSample& re
 		// PRECISION-OK WIRE-BYTES: raw packed 4-byte SDR tunnel pixel
 		const uint8_t* pixel = data + static_cast<size_t>(y) * rowBytes +
 			static_cast<size_t>(x) * 4;
-		const uint32_t word = ReadDolbyVisionTunnelWord(pixel, encoding);
+		const uint32_t word = ReadSdrTunnelWord(pixel, encoding);
 		auto channel = [this](uint16_t code)
 		{
 			const uint8_t byte = static_cast<uint8_t>(rgbBitAlignment == 1 ?
@@ -422,7 +444,7 @@ bool VpvAnalysisLumaSource::SampleUnchecked(int x, int y, AnalysisLumaSample& re
 		return false;
 
 	const bool bt2020 = colorspace == ColorSpace::BT_2020;
-	const bool bt601 = IsBt601(colorspace); // audit 2026-10-16 (VP-V DIV-AN-01; limitedDomain is true here)
+	const bool bt601 = limitedDomain && IsBt601(colorspace); // audit 2026-10-16 (VP-V DIV-AN-01; limitedDomain is true here)
 	const bool limitedRgb = (format == AnalysisLumaFormat::SdrTunnelRgb && range == AnalysisLumaRange::Limited) ||
 		(format != AnalysisLumaFormat::SdrTunnelRgb &&
 		(encoding == VideoFrameEncoding::R210 ||
@@ -453,13 +475,27 @@ bool VpvAnalysisLumaSource::SampleUnchecked(int x, int y, AnalysisLumaSample& re
 			static_cast<int64_t>(coefficients.crB) * b));
 		return true;
 	}
+	if (!limitedDomain)
+	{
+		const FullRgbCoefficients& full = bt2020 ? BT2020_FULL : BT709_FULL;
+		const int r = static_cast<int>(red);
+		const int g = static_cast<int>(green);
+		const int b = static_cast<int>(blue);
+		result.luma = Clamp10((full.yR * r + full.yG * g + full.yB * b + 32768) >> 16);
+		result.chromaU = Clamp10(((full.cbR * r + full.cbG * g + full.cbB * b + 32768) >> 16) + 512);
+		result.chromaV = Clamp10(((full.crR * r + full.crG * g + full.crB * b + 32768) >> 16) + 512);
+		return true;
+	}
 	return Vpv::AnalysisDomain::MapFullRgb(bt2020, bt601, red, green, blue, result);
 }
 
 bool VpvAnalysisLumaSource::SampleRow(int y, int x, int step,
 	AnalysisLumaSample* samples, size_t count) const
 {
-	if (!limitedDomain && !fullRangeYuv && format != Vpv::AnalysisLuma::kPackedDolbyVision422)
+	const bool r10SdrTunnel =
+		format == AnalysisLumaFormat::SdrTunnelRgb && IsR10TunnelContainer(encoding);
+	if (!limitedDomain && !fullRangeYuv && !r10SdrTunnel &&
+		format != Vpv::AnalysisLuma::kPackedDolbyVision422)
 		return AnalysisLumaSource::SampleRow(y, x, step, samples, count);
 	if (!samples || !count || step <= 0 || x < 0 || x >= width || y < 0 || y >= height ||
 		count - 1 > static_cast<size_t>((width - 1 - x) / step) || !IsValid())
@@ -473,7 +509,10 @@ bool VpvAnalysisLumaSource::SampleRow(int y, int x, int step,
 bool VpvAnalysisLumaSource::MeasureLumaRowContent(int y, int x0, int x1, int step,
 	uint16_t threshold, AnalysisLumaRowContent& result) const
 {
-	if (!fullRangeYuv && ((!limitedDomain && format != Vpv::AnalysisLuma::kPackedDolbyVision422) ||
+	const bool r10SdrTunnel =
+		format == AnalysisLumaFormat::SdrTunnelRgb && IsR10TunnelContainer(encoding);
+	if (!fullRangeYuv && ((!limitedDomain && !r10SdrTunnel &&
+		format != Vpv::AnalysisLuma::kPackedDolbyVision422) ||
 		format == AnalysisLumaFormat::P010 || format == AnalysisLumaFormat::P210 ||
 		format == AnalysisLumaFormat::DecodedDolbyVision422))
 		return AnalysisLumaSource::MeasureLumaRowContent(y, x0, x1, step, threshold, result);
@@ -504,7 +543,10 @@ bool VpvAnalysisLumaSource::MeasureLumaRowContent(int y, int x0, int x1, int ste
 bool VpvAnalysisLumaSource::RowWithinLimits(int y, uint16_t lumaMax,
 	uint16_t chromaDeviation, bool& withinLimits, size_t& samplesChecked) const
 {
-	if (!fullRangeYuv && ((!limitedDomain && format != Vpv::AnalysisLuma::kPackedDolbyVision422) ||
+	const bool r10SdrTunnel =
+		format == AnalysisLumaFormat::SdrTunnelRgb && IsR10TunnelContainer(encoding);
+	if (!fullRangeYuv && ((!limitedDomain && !r10SdrTunnel &&
+		format != Vpv::AnalysisLuma::kPackedDolbyVision422) ||
 		format == AnalysisLumaFormat::P010 || format == AnalysisLumaFormat::P210 ||
 		format == AnalysisLumaFormat::DecodedDolbyVision422))
 		return AnalysisLumaSource::RowWithinLimits(y, lumaMax, chromaDeviation,
@@ -906,12 +948,15 @@ VpvPreparedAnalysisFrame VpvPrepareAnalysisFrame(
 		{
 			// A missing/invalid packet cannot unlock the packed RGB transport.
 			// The formatter alone can authorize a proven SDR alignment.
-			// Bill's gate (R210 / ARGB / BGRA only) excludes R10b/R10l, which the
-			// render's SDR fallback cannot upload (Bug hunt 2026-10-17).
+			// VP-V dv_tunnel_fixes: accept R10b / R10l SDR passthrough alongside Bill's
+			// R210 / ARGB / BGRA tunnel containers (matching DolbyVisionTunnelR10SdrPassthrough).
+			const bool sdrEncodingSupported =
+				DolbyVisionTunnelEncodingSupported(input.encoding) ||
+				IsR10TunnelContainer(input.encoding);
 			if (!input.dolby.allowSdrFallback || input.tunnelSdrRgbRange == TunnelSdrRgbRange::Unknown ||
 				(input.dolby.rgbBitAlignment != 1 &&
 					input.dolby.rgbBitAlignment != 2) ||
-				!DolbyVisionTunnelEncodingSupported(input.encoding) ||
+				!sdrEncodingSupported ||
 				!input.nativeOwner)
 				return fail(input.convertedOwner ? "dolby-sdr-fallback-unavailable" : "dolby-converted-payload-missing");
 			backing = native(AnalysisLumaFormat::SdrTunnelRgb, ColorSpace::REC_709);

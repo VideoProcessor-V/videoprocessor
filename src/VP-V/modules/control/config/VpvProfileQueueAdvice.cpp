@@ -232,31 +232,90 @@ namespace Vpv
 				}
 				return hasValue ? found : fallback;
 			}
+			void ApplyOriginalPathwayToQueue(RendererProfileConfig::ResolvedQueue& queue,
+				QueueExtras* extras)
+			{
+				if (extras)
+				{
+					extras->hasTargetLatencyMs = true;
+					extras->targetLatencyMs = 0;
+					extras->hasLowLatencyPath = true;
+					extras->lowLatencyPath = false;
+				}
+				if (!queue.hasActivePictureLookaheadFrames)
+				{
+					queue.hasActivePictureLookaheadFrames = true;
+					queue.activePictureLookaheadFrames = 0;
+				}
+			}
+
+			QueueExtras ResolveQueueExtrasFromLoaded(const ConfigFile& vpvCfg,
+				const ConfigFile& hostConfig, const std::string& profileName)
+			{
+				QueueExtras out;
+				std::string defSec = FindDefaultQueueSection(vpvCfg);
+				if (defSec.empty())
+					defSec = FindDefaultQueueSection(hostConfig);
+				if (!defSec.empty())
+					ReadQueueLatencyFromSection(vpvCfg, hostConfig, defSec, out, false);
+				const std::string norm = ConfigFile::NormalizeName(profileName);
+				if (!norm.empty())
+				{
+					const std::string directSec = "queue." + norm;
+					const std::string legacySec = "profiles.queue." + norm;
+					if (vpvCfg.HasSection(directSec) || hostConfig.HasSection(directSec))
+					{
+						ReadQueueLatencyFromSection(vpvCfg, hostConfig, directSec, out, directSec != defSec);
+						ReadQueueLowLatencyFromSection(vpvCfg, directSec, out);
+					}
+					else if (vpvCfg.HasSection(legacySec) || hostConfig.HasSection(legacySec))
+					{
+						ReadQueueLatencyFromSection(vpvCfg, hostConfig, legacySec, out, legacySec != defSec);
+						ReadQueueLowLatencyFromSection(vpvCfg, legacySec, out);
+					}
+					else if (vpvCfg.HasSection("queue"))
+					{
+						ReadQueueLowLatencyFromSection(vpvCfg, "queue", out);
+					}
+					if (!out.hasLowLatencyPath && norm == "low_latency")
+					{
+						out.hasLowLatencyPath = true;
+						out.lowLatencyPath = true;
+					}
+				}
+				else if (!defSec.empty())
+				{
+					ReadQueueLowLatencyFromSection(vpvCfg, defSec, out);
+				}
+				return out;
+			}
 		}
 
 		bool BillQueueOnOriginal(const ConfigFile* config, RendererProfileConfig::ResolvedQueue& queue,
 			QueueExtras* extras)
 		{
-			ConfigFile vpvCfg;
-			const ConfigFile* effective = nullptr;
-			if (config && Vpv::SidecarConfig::LoadEffective(*config, vpvCfg))
-				effective = &vpvCfg;
-			const bool original = effective && Vpv::RunningPathway::Store(OriginalPathwayForConfig(
-				[effective](const char* section, const char* key, std::string& out) { return effective->TryGetString(section, key, out); }));
+			bool original = false;
+			if (config)
+			{
+				ConfigFile vpvCfg;
+				std::string sidecarErr;
+				if (Vpv::SidecarConfig::LoadEffective(*config, vpvCfg, nullptr, &sidecarErr))
+				{
+					original = Vpv::RunningPathway::Store(OriginalPathwayForConfig(
+						[&vpvCfg](const char* section, const char* key, std::string& out) { return vpvCfg.TryGetString(section, key, out); }));
+				}
+				else
+				{
+					// VPV-FALLBACK vpv-sidecar-load: corrupt/unreadable vpv.cfg fails closed onto Original pathway (matching renderer)
+					DebugLog::Log(
+						"vpv.cfg: BillQueueOnOriginal rejected sidecar config; falling back to Original pathway: %s",
+						sidecarErr.empty() ? "failed to load vpv.cfg" : sidecarErr.c_str());
+					original = Vpv::RunningPathway::Store(true);
+				}
+			}
 			if (!original)
 				return false;
-			if (extras)
-			{
-				extras->hasTargetLatencyMs = true;
-				extras->targetLatencyMs = 0;
-				extras->hasLowLatencyPath = true;
-				extras->lowLatencyPath = false;
-			}
-			if (!queue.hasActivePictureLookaheadFrames)
-			{
-				queue.hasActivePictureLookaheadFrames = true;
-				queue.activePictureLookaheadFrames = 0;
-			}
+			ApplyOriginalPathwayToQueue(queue, extras);
 			return true;
 		}
 
@@ -288,41 +347,7 @@ namespace Vpv
 			ConfigFile vpvCfg;
 			if (!Vpv::SidecarConfig::LoadEffective(hostConfig, vpvCfg))
 				return out;
-			std::string defSec = FindDefaultQueueSection(vpvCfg);
-			if (defSec.empty())
-				defSec = FindDefaultQueueSection(hostConfig);
-			if (!defSec.empty())
-				ReadQueueLatencyFromSection(vpvCfg, hostConfig, defSec, out, false);
-			const std::string norm = ConfigFile::NormalizeName(profileName);
-			if (!norm.empty())
-			{
-				const std::string directSec = "queue." + norm;
-				const std::string legacySec = "profiles.queue." + norm;
-				if (vpvCfg.HasSection(directSec) || hostConfig.HasSection(directSec))
-				{
-					ReadQueueLatencyFromSection(vpvCfg, hostConfig, directSec, out, directSec != defSec);
-					ReadQueueLowLatencyFromSection(vpvCfg, directSec, out);
-				}
-				else if (vpvCfg.HasSection(legacySec) || hostConfig.HasSection(legacySec))
-				{
-					ReadQueueLatencyFromSection(vpvCfg, hostConfig, legacySec, out, legacySec != defSec);
-					ReadQueueLowLatencyFromSection(vpvCfg, legacySec, out);
-				}
-				else if (vpvCfg.HasSection("queue"))
-				{
-					ReadQueueLowLatencyFromSection(vpvCfg, "queue", out);
-				}
-				if (!out.hasLowLatencyPath && norm == "low_latency")
-				{
-					out.hasLowLatencyPath = true;
-					out.lowLatencyPath = true;
-				}
-			}
-			else if (!defSec.empty())
-			{
-				ReadQueueLowLatencyFromSection(vpvCfg, defSec, out);
-			}
-			return out;
+			return ResolveQueueExtrasFromLoaded(vpvCfg, hostConfig, profileName);
 		}
 
 		SnapshotAdvice ForSnapshot(const UnifiedProfileRuntime::Snapshot& snapshot)
@@ -333,29 +358,49 @@ namespace Vpv
 			const ConfigFile* config = snapshot.configuration.get();
 			ConfigFile vpvCfg;
 			bool usedLegacyFallback = false;
+			std::string sidecarErr;
 			const bool hasEffective = config &&
-				Vpv::SidecarConfig::LoadEffective(*config, vpvCfg, &usedLegacyFallback);
-			if (config)
-				out.queue = ResolveQueueExtras(*config, snapshot.queue.profile);
+				Vpv::SidecarConfig::LoadEffective(*config, vpvCfg, &usedLegacyFallback, &sidecarErr);
 			RendererProfileConfig::ResolvedQueue queueCopy = snapshot.queue;
-			out.originalPathway = BillQueueOnOriginal(config, queueCopy, &out.queue);
-			if (out.originalPathway || !config || usedLegacyFallback)
+			if (config && !hasEffective)
 			{
+				// VPV-FALLBACK vpv-sidecar-load: corrupt/unreadable vpv.cfg fails closed onto Original pathway (matching renderer)
+				DebugLog::Log(
+					"vpv.cfg: ProfileQueueAdvice::ForSnapshot rejected sidecar config; falling back to Original pathway: %s",
+					sidecarErr.empty() ? "failed to load vpv.cfg" : sidecarErr.c_str());
+				out.originalPathway = Vpv::RunningPathway::Store(true);
+				ApplyOriginalPathwayToQueue(queueCopy, &out.queue);
 				out.hasActivePictureLookaheadFrames = queueCopy.hasActivePictureLookaheadFrames;
 				out.activePictureLookaheadFrames = queueCopy.activePictureLookaheadFrames;
 			}
-			else if (hasEffective)
+			else if (config && hasEffective)
 			{
-				ResolveActivePictureLookaheadFromVpv(
-					vpvCfg, *config, snapshot.queue.profile,
-					out.hasActivePictureLookaheadFrames, out.activePictureLookaheadFrames);
+				out.queue = ResolveQueueExtrasFromLoaded(vpvCfg, *config, snapshot.queue.profile);
+				out.originalPathway = Vpv::RunningPathway::Store(OriginalPathwayForConfig(
+					[&vpvCfg](const char* section, const char* key, std::string& outVal) { return vpvCfg.TryGetString(section, key, outVal); }));
+				if (out.originalPathway)
+				{
+					ApplyOriginalPathwayToQueue(queueCopy, &out.queue);
+					out.hasActivePictureLookaheadFrames = queueCopy.hasActivePictureLookaheadFrames;
+					out.activePictureLookaheadFrames = queueCopy.activePictureLookaheadFrames;
+				}
+				else if (usedLegacyFallback)
+				{
+					out.hasActivePictureLookaheadFrames = queueCopy.hasActivePictureLookaheadFrames;
+					out.activePictureLookaheadFrames = queueCopy.activePictureLookaheadFrames;
+				}
+				else
+				{
+					ResolveActivePictureLookaheadFromVpv(
+						vpvCfg, *config, snapshot.queue.profile,
+						out.hasActivePictureLookaheadFrames, out.activePictureLookaheadFrames);
+				}
 			}
 			else
 			{
-				// Fail closed when sibling vpv.cfg exists and fails to load:
-				// never inherit stale active_picture_lookahead_frames from VideoProcessor.cfg.
-				out.hasActivePictureLookaheadFrames = false;
-				out.activePictureLookaheadFrames = 0;
+				out.originalPathway = false;
+				out.hasActivePictureLookaheadFrames = queueCopy.hasActivePictureLookaheadFrames;
+				out.activePictureLookaheadFrames = queueCopy.activePictureLookaheadFrames;
 			}
 			const double sourceHz = ParseSourceCadenceHz(snapshot);
 			auto setting = [&](const char* key, const std::string& fallback) {

@@ -11,6 +11,7 @@
 #include <VP-V/gui/VpExtendedShortcuts.h>
 #include <VP-V/gui/VpvShortcutPolicy.h>
 #include <VP-V/abi/VpvHostCalls.h>
+#include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/host/CaptureDeliveryHook.h>
 #include <VP-V/host/DialogExtension.h>
 #include <VP-V/modules/control/config/VpvProfileQueueAdvice.h>
@@ -431,10 +432,37 @@ struct VpvGuiHost::Detail
 		else
 		{
 			ConfigFile effectiveCfg;
-			if (VpvGui::LoadEffectiveVpvConfig(effectiveCfg))
+			std::string effectivePath;
+			bool usingSidecar = false;
+			if (VpvGui::LoadEffectiveVpvConfig(effectiveCfg, nullptr, &effectivePath, &usingSidecar))
 			{
 				ReadLookaheadFromConfig(effectiveCfg, profileName,
 					lookaheadConfigured, configuredLookahead);
+			}
+			else if (usingSidecar)
+			{
+				// VPV-FALLBACK vpv-sidecar-load: corrupt/unreadable vpv.cfg fails closed onto Original pathway in GUI queue sync
+				DebugLog::Log(
+					"vpv.cfg: SyncQueueDelayBudget rejected corrupt sidecar '%s'; falling back to Original pathway",
+					effectivePath.c_str());
+				Vpv::RunningPathway::Store(true);
+				state.dvTunnelOriginalPathway.store(true, std::memory_order_release);
+				if (state.lastSyncedQueueDelayRenderer != renderer ||
+					state.lastSyncedQueueDelayBudgetMs != 0)
+				{
+					VpvCalls::SetQueueDelayBudget(renderer, 0);
+					state.lastSyncedQueueDelayRenderer = renderer;
+					state.lastSyncedQueueDelayBudgetMs = 0;
+				}
+				if (lookSync.renderer == renderer && lookSync.synced && lookSync.automatic)
+					VpvCalls::SetActivePictureLookaheadAutomatic(renderer, false);
+				state.activePictureLookaheadConfigured = false;
+				state.activePictureLookaheadAutomatic = false;
+				lookSync.renderer = renderer;
+				lookSync.synced = false;
+				lookSync.automatic = false;
+				lookSync.frames = 0;
+				return;
 			}
 		}
 
@@ -1184,7 +1212,18 @@ void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
 		dlg.SetTimer(ASPECT_OSD_TIMER_ID, 150, nullptr);
 		dlg.ApplyStatsOverlayForActiveRenderer();
 	}
-	const auto hc = HdrInferenceChoice::FromConfig(startupConfig);
+	HdrInferenceChoice::Resolved hc = HdrInferenceChoice::FromConfig(startupConfig);
+	if (!startupConfigLoaded && usingSidecar)
+	{
+		// VPV-FALLBACK vpv-sidecar-load: corrupt/unreadable vpv.cfg fails closed onto Original pathway in GUI startup
+		DebugLog::Log(
+			"vpv.cfg: OnInitDialog rejected corrupt sidecar '%s'; falling back to Original pathway",
+			effectivePath.c_str());
+		Vpv::RunningPathway::Store(true);
+		hc.originalPathway = true;
+		hc.effective = HdrInferenceChoice::Mode::Original;
+		hc.problem = "vpv.cfg load/parse failed (failing closed onto Original pathway)";
+	}
 	VpvGui::ApplyNewLldvHeuristicChoice(*state,
 		hc.effective == HdrInferenceChoice::Mode::Original,
 		hc.originalPathway, hc.problem,
