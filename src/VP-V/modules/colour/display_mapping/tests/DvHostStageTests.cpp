@@ -1268,5 +1268,353 @@ namespace Tests
 			Assert::AreEqual(0u, negMatch, L"perturbed metadata must not record a match");
 			Assert::AreEqual(sourceBit, negMismatch, L"perturbed metadata must visibly record mismatchLoggedSources");
 		}
+
+		// Interconnect HIGH-1: DvHostStage::OnDvResyncRelatch(..., &colorMapParams) must restore the saved
+		// configured pl_color_map_params baseline in reverse override order BEFORE clearing override latches,
+		// so a mid-stream DV resync never poisons m_configured* with DV-mutated fields across non-DV or DV
+		// continuations (with cold-start safety, SyncProjectionEpoch coexistence, and same-input negative controls).
+		TEST_METHOD(OnDvResyncRelatchRestoresConfiguredColorMapBaselineAcrossNonDvAndDvContinuations)
+		{
+			using namespace DvHost;
+			using Trim = VpvDolbyVisionMetadata::Trim;
+			auto makeL8 = [](int16_t msWeight) -> Trim {
+				Trim t;
+				t.level = 8;
+				t.targetDisplayIndex = 1;
+				t.slope = 2048;
+				t.offset = 2048;
+				t.power = 2048;
+				t.chromaWeight = 2048;
+				t.saturationGain = 2048;
+				t.msWeight = msWeight;
+				return t;
+			};
+
+			VpvDolbyVisionMetadata dm;
+			dm.valid = true;
+			dm.sourceMinPq = 62;
+			dm.sourceMaxPq = 3696;
+			dm.hasSceneMetadata = true;
+			dm.sceneMinPq = 62;
+			dm.sceneAvgPq = 1500;
+			dm.sceneMaxPq = 3000;
+
+			DvFidelity::FrameExtension extMsZero;
+			extMsZero.l8Trims[extMsZero.l8TrimCount++] = makeL8(0);
+			DvFidelity::FrameExtension extMsNeutral;
+			extMsNeutral.l8Trims[extMsNeutral.l8TrimCount++] = makeL8(2048);
+
+			SourceIdentity::ClassicalQuality noisyCq;
+			noisyCq.reading = true;
+			noisyCq.bitrateQuality = 0.20;
+			const SourceIdentity::QualityView noisyView = SourceIdentity::View(nullptr, noisyCq, false, 0);
+			Assert::IsTrue(SourceIdentity::ContrastRecoveryActive(noisyView), L"fixture: noisy view requests contrast recovery");
+			Assert::AreEqual(0.45, DmCurve::RecoveryFromNeed(noisyView, 0.45, 2048).value, 1e-6,
+				L"fixture: neutral ms_weight preserves configured 0.45 contrast recovery");
+
+			pl_frame dvImage = Picture(true);
+			dvImage.color.hdr.min_luma = 0.005f;
+			dvImage.color.hdr.max_luma = 4000.0f;
+			dvImage.color.hdr.max_pq_y = static_cast<float>(DvMath::PqFromNits(4000.0));
+			dvImage.color.hdr.avg_pq_y = static_cast<float>(DvMath::PqFromNits(100.0));
+
+			pl_frame hdr10Image = Picture(false);
+			hdr10Image.color.hdr.min_luma = 0.005f;
+			hdr10Image.color.hdr.max_luma = 1000.0f;
+
+			pl_frame target = Target(PL_COLOR_TRC_PQ, 100.0f);
+			target.color.primaries = PL_COLOR_PRIM_DISPLAY_P3;
+
+			pl_color_map_params baseline = pl_color_map_default_params;
+			baseline.tone_mapping_function = &pl_tone_map_spline;
+			baseline.lut_size = 128;
+			baseline.contrast_recovery = 0.45f;
+			baseline.metadata = PL_HDR_METADATA_HDR10;
+#if defined(VP_LIBPLACEBO_BETA)
+			baseline.dynamic_target = true;
+			baseline.film_strength = 0.38f;
+#endif
+
+			const DvFidelity::Switches allOn = DvFidelity::AllSwitchesOn();
+			const std::string dolbyMode = "dolby_style", curve = "spline", folder;
+			CustomHookChain::TemplateValues templates;
+			VideoState state;
+
+			auto runDvFrame = [&](DvHostStage& stage, pl_color_map_params& cmp,
+				const DvFidelity::FrameExtension* ext, uint64_t seq)
+			{
+				pl_frame img = dvImage;
+				DvHostFidelity::FrameInputs in;
+				in.dm = &dm;
+				in.ext = ext;
+				in.switches = allOn;
+				in.dolbyStyleWanted = true;
+				in.isFreshFrame = true;
+				in.sourceSequence = seq;
+				stage.PrepareDvFidelityFrame(img, in);
+				bool trimsWanted = false;
+				DvHostStage::ParameterList trimsParams;
+				stage.PrepareToneAndTrims(
+					{ dolbyMode, false, curve, folder, true, img, target, &dm, 2.4, state, nullptr, seq, true, &noisyView, ext },
+					cmp, templates, trimsWanted, trimsParams);
+				stage.FinishTrims(0);
+			};
+
+			auto runNonDvFrame = [&](DvHostStage& stage, pl_color_map_params& cmp, uint64_t seq)
+			{
+				pl_frame img = hdr10Image;
+				DvHostFidelity::FrameInputs in;
+				in.dm = nullptr;
+				in.ext = nullptr;
+				in.switches = DvFidelity::Switches();
+				in.dolbyStyleWanted = false;
+				in.isFreshFrame = true;
+				in.sourceSequence = seq;
+				stage.PrepareDvFidelityFrame(img, in);
+				bool trimsWanted = false;
+				DvHostStage::ParameterList trimsParams;
+				stage.PrepareToneAndTrims(
+					{ dolbyMode, false, curve, folder, true, img, target, nullptr, 2.4, state, nullptr, seq, true, &noisyView, nullptr },
+					cmp, templates, trimsWanted, trimsParams);
+				stage.FinishTrims(0);
+			};
+
+			auto assertBaseline = [&](const pl_color_map_params& cmp, const wchar_t* ctx)
+			{
+				const std::wstring prefix = std::wstring(ctx) + L": ";
+				Assert::IsTrue(cmp.tone_mapping_function == baseline.tone_mapping_function,
+					(prefix + L"tone_mapping_function restored to spline").c_str());
+				Assert::AreEqual(baseline.lut_size, cmp.lut_size,
+					(prefix + L"lut_size restored to 128").c_str());
+				Assert::AreEqual(baseline.contrast_recovery, cmp.contrast_recovery, 1e-6f,
+					(prefix + L"contrast_recovery restored to 0.45f").c_str());
+				Assert::IsTrue(cmp.metadata == baseline.metadata,
+					(prefix + L"metadata restored to HDR10").c_str());
+#if defined(VP_LIBPLACEBO_BETA)
+				Assert::IsTrue(cmp.dynamic_target,
+					(prefix + L"dynamic_target restored to true").c_str());
+				Assert::AreEqual(baseline.film_strength, cmp.film_strength, 1e-6f,
+					(prefix + L"film_strength restored to 0.38f").c_str());
+#endif
+			};
+
+			auto assertMutatedByDvZero = [&](const pl_color_map_params& cmp, const wchar_t* ctx)
+			{
+				const std::wstring prefix = std::wstring(ctx) + L": ";
+				Assert::IsTrue(cmp.tone_mapping_function == &DvDolbyStyle::Function(),
+					(prefix + L"tone_mapping_function mutated to DvDolbyStyle").c_str());
+				Assert::IsTrue(cmp.lut_size >= 256,
+					(prefix + L"lut_size mutated to >= 256").c_str());
+				Assert::AreEqual(0.0f, cmp.contrast_recovery, 1e-6f,
+					(prefix + L"contrast_recovery mutated to 0.0f by ms_weight=0").c_str());
+				Assert::IsTrue(cmp.metadata == PL_HDR_METADATA_CIE_Y,
+					(prefix + L"metadata mutated to CIE_Y").c_str());
+#if defined(VP_LIBPLACEBO_BETA)
+				Assert::IsFalse(cmp.dynamic_target,
+					(prefix + L"dynamic_target mutated to false").c_str());
+				Assert::AreEqual(0.0f, cmp.film_strength, 1e-6f,
+					(prefix + L"film_strength mutated to 0.0f when contrast_recovery==0").c_str());
+#endif
+			};
+
+			// (a) Cold-start safety: calling OnDvResyncRelatch before any DV frame must not clobber baseline.
+			{
+				Registry reg;
+				DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
+				pl_color_map_params params = baseline;
+				stage.OnDvResyncRelatch(nullptr, &params);
+				Assert::AreEqual(0, std::memcmp(&baseline, &params, sizeof(params)),
+					L"cold-start OnDvResyncRelatch must leave un-overridden colorMapParams byte-identical");
+			}
+
+			// (b) DV -> OnDvResyncRelatch(nullptr, &params) -> Non-DV HDR10 restores & keeps exact baseline,
+			//     whereas the same-input negative control (nullptr) leaves non-DV permanently poisoned.
+			{
+				Registry regFixed, regBroken;
+				DvHostStage fixedStage(NoShaders(), regFixed.Engage(), regFixed.Release());
+				DvHostStage brokenStage(NoShaders(), regBroken.Engage(), regBroken.Release());
+				pl_color_map_params fixedParams = baseline;
+				pl_color_map_params brokenParams = baseline;
+
+				runDvFrame(fixedStage, fixedParams, &extMsZero, 1);
+				runDvFrame(brokenStage, brokenParams, &extMsZero, 1);
+				assertMutatedByDvZero(fixedParams, L"precondition fixed frame 1");
+				assertMutatedByDvZero(brokenParams, L"precondition broken frame 1");
+
+				// Protected path: relatch restores baseline immediately, is idempotent, and stays clean on non-DV.
+				fixedStage.OnDvResyncRelatch(nullptr, &fixedParams);
+				assertBaseline(fixedParams, L"immediately after OnDvResyncRelatch(..., &params)");
+				fixedStage.OnDvResyncRelatch(nullptr, &fixedParams);
+				assertBaseline(fixedParams, L"idempotent second OnDvResyncRelatch(..., &params)");
+				runNonDvFrame(fixedStage, fixedParams, 2);
+				assertBaseline(fixedParams, L"subsequent non-DV HDR10 frame after resync");
+
+				// Mandatory same-input negative control: resetting switches with nullptr leaves colorMapParams mutated
+				// and poisons the subsequent non-DV HDR10 frame permanently.
+				brokenStage.OnDvResyncRelatch(nullptr, nullptr);
+				assertMutatedByDvZero(brokenParams, L"negative control: nullptr relatch leaves colorMapParams mutated");
+				runNonDvFrame(brokenStage, brokenParams, 2);
+				assertMutatedByDvZero(brokenParams, L"negative control: subsequent non-DV frame stays poisoned");
+			}
+
+			// (c) DV (ms_weight=0) -> OnDvResyncRelatch -> DV (ms_weight=2048) preserves ConfiguredRecovery & Beta
+			//     configuredFilmStrength (and restores cleanly on a later non-DV frame); negative control stays poisoned at 0.
+			{
+				Registry regFixed, regBroken;
+				DvHostStage fixedStage(NoShaders(), regFixed.Engage(), regFixed.Release());
+				DvHostStage brokenStage(NoShaders(), regBroken.Engage(), regBroken.Release());
+				pl_color_map_params fixedParams = baseline;
+				pl_color_map_params brokenParams = baseline;
+
+				runDvFrame(fixedStage, fixedParams, &extMsZero, 1);
+				runDvFrame(brokenStage, brokenParams, &extMsZero, 1);
+				assertMutatedByDvZero(fixedParams, L"DV continuation precondition");
+
+				fixedStage.OnDvResyncRelatch(nullptr, &fixedParams);
+				runDvFrame(fixedStage, fixedParams, &extMsNeutral, 2);
+				Assert::IsTrue(fixedParams.tone_mapping_function == &DvDolbyStyle::Function());
+				Assert::AreEqual(0.45f, fixedParams.contrast_recovery, 1e-6f,
+					L"DV frame after resync must preserve original ConfiguredRecovery() == 0.45f");
+				Assert::IsTrue(fixedParams.metadata == PL_HDR_METADATA_CIE_Y);
+#if defined(VP_LIBPLACEBO_BETA)
+				Assert::IsFalse(fixedParams.dynamic_target);
+				Assert::AreEqual(0.38f, fixedParams.film_strength, 1e-6f,
+					L"DV frame after resync must preserve original configuredFilmStrength == 0.38f");
+#endif
+				runNonDvFrame(fixedStage, fixedParams, 3);
+				assertBaseline(fixedParams, L"non-DV frame after DV -> resync -> DV");
+
+				// Same-input negative control: nullptr relatch latches poisoned 0.0f recovery / film_strength as new baseline.
+				brokenStage.OnDvResyncRelatch(nullptr, nullptr);
+				runDvFrame(brokenStage, brokenParams, &extMsNeutral, 2);
+				Assert::AreEqual(0.0f, brokenParams.contrast_recovery, 1e-6f,
+					L"negative control: nullptr relatch poisons ConfiguredRecovery() to 0.0f");
+#if defined(VP_LIBPLACEBO_BETA)
+				Assert::AreEqual(0.0f, brokenParams.film_strength, 1e-6f,
+					L"negative control: nullptr relatch poisons configuredFilmStrength to 0.0f");
+#endif
+			}
+
+			// (d) Coexistence with SyncProjectionEpoch: when ConfigureRenderParams replaces colorMapParams and bumps
+			//     epoch right before a kSettingsOutput resync on the same frame, OnDvResyncRelatch must not clobber
+			//     the newly applied user profile back to the pre-rebuild baseline.
+			{
+				Registry reg;
+				DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
+				pl_color_map_params params = baseline;
+				stage.SyncProjectionEpoch(1);
+				runDvFrame(stage, params, &extMsZero, 1);
+				const int appliedDvLut = params.lut_size;
+				assertMutatedByDvZero(params, L"epoch coexistence precondition");
+
+				// Simulate live ConfigureRenderParams applying a new user profile matching old applied DV values:
+				params = pl_color_map_default_params;
+				params.tone_mapping_function = &pl_tone_map_mobius;
+				params.lut_size = appliedDvLut;
+				params.contrast_recovery = 0.0f;
+				params.metadata = PL_HDR_METADATA_CIE_Y;
+#if defined(VP_LIBPLACEBO_BETA)
+				params.dynamic_target = false;
+				params.film_strength = 0.0f;
+#endif
+				stage.SyncProjectionEpoch(2);
+				stage.OnDvResyncRelatch(nullptr, &params);
+				Assert::IsTrue(params.tone_mapping_function == &pl_tone_map_mobius,
+					L"SyncProjectionEpoch + OnDvResyncRelatch must preserve fresh user tone_mapping_function");
+				Assert::AreEqual(appliedDvLut, params.lut_size,
+					L"SyncProjectionEpoch + OnDvResyncRelatch must preserve fresh user lut_size");
+				Assert::AreEqual(0.0f, params.contrast_recovery, 1e-6f,
+					L"SyncProjectionEpoch + OnDvResyncRelatch must preserve fresh user contrast_recovery");
+				Assert::IsTrue(params.metadata == PL_HDR_METADATA_CIE_Y,
+					L"SyncProjectionEpoch + OnDvResyncRelatch must preserve fresh user metadata");
+#if defined(VP_LIBPLACEBO_BETA)
+				Assert::IsFalse(params.dynamic_target,
+					L"SyncProjectionEpoch + OnDvResyncRelatch must preserve fresh user dynamic_target");
+				Assert::AreEqual(0.0f, params.film_strength, 1e-6f,
+					L"SyncProjectionEpoch + OnDvResyncRelatch must preserve fresh user film_strength");
+#endif
+			}
+		}
+
+		// Interconnect HIGH-1 unit contract: ToneSwitch::Reset, MapSwitch::Reset, and DvHostFidelity::ResetColorMapSwitch
+		// restore active overrides matching m_applied* when given non-null params, skip externally updated fields,
+		// remain no-ops when not overridden, and leave params untouched when given nullptr (negative control).
+		TEST_METHOD(ColorMapSwitchResetRestoresOnlyUnchangedOverridesAndRespectsExternalUpdates)
+		{
+			pl_color_map_params baseline = pl_color_map_default_params;
+			baseline.tone_mapping_function = &pl_tone_map_spline;
+			baseline.lut_size = 128;
+			baseline.contrast_recovery = 0.45f;
+			baseline.metadata = PL_HDR_METADATA_HDR10;
+#if defined(VP_LIBPLACEBO_BETA)
+			baseline.dynamic_target = true;
+			baseline.film_strength = 0.38f;
+#endif
+
+			// 1. Cold-start Reset(&params) is a strict no-op.
+			{
+				pl_color_map_params cold = baseline;
+				DvDolbyStyle::ToneSwitch toneSw;
+				DmCurve::MapSwitch mapSw;
+				DvHostFidelity::ColorMapSwitchState fidSw;
+				DvHostFidelity::ResetColorMapSwitch(fidSw, &cold);
+				mapSw.Reset(&cold);
+				toneSw.Reset(&cold);
+				Assert::AreEqual(0, std::memcmp(&baseline, &cold, sizeof(cold)),
+					L"cold-start Reset(&params) must not touch un-overridden colorMapParams");
+			}
+
+			// 2. Active override -> partial external update -> Reset(&params) preserves external edit and restores unchanged override.
+			{
+				pl_color_map_params cmp = baseline;
+				DvDolbyStyle::ToneSwitch toneSw;
+				DmCurve::MapSwitch mapSw;
+				DvHostFidelity::ColorMapSwitchState fidSw;
+
+				toneSw.Apply(cmp, &DvDolbyStyle::Function());
+				mapSw.Apply(cmp, true, 1024, true, 0.0);
+				DvHostFidelity::ApplyColorMapSwitch(fidSw, cmp, true, true);
+
+				// Copy active state for same-input nullptr negative control:
+				pl_color_map_params negCmp = cmp;
+				DvDolbyStyle::ToneSwitch negTone = toneSw;
+				DmCurve::MapSwitch negMap = mapSw;
+				DvHostFidelity::ColorMapSwitchState negFid = fidSw;
+				DvHostFidelity::ResetColorMapSwitch(negFid, nullptr);
+				negMap.Reset(nullptr);
+				negTone.Reset(nullptr);
+				Assert::IsTrue(negCmp.tone_mapping_function == &DvDolbyStyle::Function(),
+					L"negative control: Reset(nullptr) leaves tone_mapping_function overridden");
+				Assert::AreEqual(1024, negCmp.lut_size,
+					L"negative control: Reset(nullptr) leaves lut_size overridden");
+				Assert::AreEqual(0.0f, negCmp.contrast_recovery, 1e-6f,
+					L"negative control: Reset(nullptr) leaves contrast_recovery overridden");
+				Assert::IsTrue(negCmp.metadata == PL_HDR_METADATA_CIE_Y,
+					L"negative control: Reset(nullptr) leaves metadata overridden");
+#if defined(VP_LIBPLACEBO_BETA)
+				Assert::IsFalse(negCmp.dynamic_target,
+					L"negative control: Reset(nullptr) leaves dynamic_target overridden");
+				Assert::AreEqual(0.0f, negCmp.film_strength, 1e-6f,
+					L"negative control: Reset(nullptr) leaves film_strength overridden");
+#endif
+
+				// External edit on lut_size only (512 != applied 1024); all other overridden fields remain applied.
+				cmp.lut_size = 512;
+				DvHostFidelity::ResetColorMapSwitch(fidSw, &cmp);
+				mapSw.Reset(&cmp);
+				toneSw.Reset(&cmp);
+
+				Assert::IsTrue(cmp.tone_mapping_function == &pl_tone_map_spline, L"tone_mapping_function restored");
+				Assert::AreEqual(512, cmp.lut_size, L"externally modified lut_size must not be clobbered");
+				Assert::AreEqual(0.45f, cmp.contrast_recovery, 1e-6f, L"unmodified overridden contrast_recovery restored");
+				Assert::IsTrue(cmp.metadata == PL_HDR_METADATA_HDR10, L"metadata restored");
+				Assert::IsFalse(fidSw.metaOverridden || fidSw.dolbyOverridden || fidSw.filmStrengthZeroWithRecovery,
+					L"fidelity override latches cleared");
+#if defined(VP_LIBPLACEBO_BETA)
+				Assert::IsTrue(cmp.dynamic_target, L"dynamic_target restored");
+				Assert::AreEqual(0.38f, cmp.film_strength, 1e-6f, L"film_strength restored");
+#endif
+			}
+		}
 	};
 }

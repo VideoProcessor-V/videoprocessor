@@ -7938,6 +7938,109 @@ namespace
 		require(hostApply->isEnabled(),
 			"H3 negative control: editing Bill's own queue_size on hostWin must enable hostWin applyConfiguration");
 	}
+
+	// Carbon High #950 HIGH-1 + LOW-1 regression:
+	// Bill's QualityProfileMigration::Apply mutates m_sections in place when [vprenderer] carries a valid
+	// moved key (dithering, chroma_upscaler) alongside an invalid value in [vprenderer.scaling.Default].
+	// ValidateVpvConfig and SaveDocument MUST validate raw on-disk (key, value) pairs unconditionally
+	// (never skipping keys present in migrated *values), fail closed on ConfigFile parser warnings
+	// (duplicate keys, malformed lines), and reject Bill-only legacy keys (quality, deband).
+	void testCarbonHigh1QualityMigrationCannotMaskInvalidScalingKey()
+	{
+		auto checkRejected = [](const char* label, const char* content, const char* expectedNeedle,
+			bool expectMigrationOverwrite, const char* migratedKey, const char* migratedVal)
+		{
+			QTemporaryDir dir;
+			const QString rawPath = dir.filePath(QStringLiteral("raw-vpv.cfg"));
+			{
+				QFile f(rawPath);
+				require(f.open(QIODevice::WriteOnly | QIODevice::Truncate), "Carbon HIGH-1: write raw test vpv.cfg");
+				f.write(content);
+			}
+			ConfigFile cfg;
+			require(cfg.Load(rawPath.toStdString(), ConfigFile::ReadPolicy::Fresh),
+				(std::string("Carbon HIGH-1 (") + label + "): ConfigFile::Load must succeed on test fixture").c_str());
+			if (expectMigrationOverwrite)
+			{
+				std::string actual;
+				require(cfg.TryGetString("vprenderer.scaling.default", migratedKey, actual) && actual == migratedVal,
+					(std::string("Carbon HIGH-1 (") + label + "): precondition failed - QualityProfileMigration did not overwrite [vprenderer.scaling.default]." + migratedKey + " with " + migratedVal).c_str());
+			}
+			std::string valErr;
+			require(!Vpv::SidecarConfig::ValidateVpvConfig(cfg, valErr) && !valErr.empty(),
+				(std::string("Carbon HIGH-1 (") + label + "): ValidateVpvConfig must reject invalid vpv.cfg").c_str());
+			if (expectedNeedle && expectedNeedle[0])
+			{
+				require(valErr.find(expectedNeedle) != std::string::npos,
+					(std::string("Carbon HIGH-1 (") + label + "): expected '" + expectedNeedle + "' in error, got '" + valErr + "'").c_str());
+			}
+
+			const QString saveDest = dir.filePath(QStringLiteral("saved-vpv.cfg"));
+			ConfigEditorCore::ConfigDocument doc;
+			doc.path = saveDest.toStdWString();
+			doc.ReplaceContents(content);
+			std::string saveErr;
+			require(!Vpv::SidecarConfig::SaveDocument(doc, saveErr) && !saveErr.empty(),
+				(std::string("Carbon HIGH-1 (") + label + "): SaveDocument must reject invalid vpv.cfg").c_str());
+			require(!QFile::exists(saveDest),
+				(std::string("Carbon HIGH-1 (") + label + "): rejected SaveDocument must not create destination vpv.cfg").c_str());
+		};
+
+		// (a) Invalid [vprenderer.scaling.Default] values masked by QualityProfileMigration overwrite from [vprenderer].
+		checkRejected("dithering overwrite",
+			"[vprenderer]\ndithering: blue_noise\n[vprenderer.scaling.Default]\ndithering: INVALID_GARBAGE\n",
+			"dithering", true, "dithering", "blue_noise");
+		checkRejected("chroma_upscaler overwrite",
+			"[vprenderer]\nchroma_upscaler: catmull_rom\n[vprenderer.scaling.Default]\nchroma_upscaler: INVALID_GARBAGE\n",
+			"chroma_upscaler", true, "chroma_upscaler", "catmull_rom");
+		checkRejected("invalid when on scaling",
+			"[vprenderer]\ndithering: blue_noise\nwhen: $hdr_inferred == true\n[vprenderer.scaling.Default]\nwhen: $bad_expr(\n",
+			"when", false, nullptr, nullptr);
+		// Carbon LOW-1: legacy Bill-only keys quality & deband must be rejected before serialization too.
+		checkRejected("bill-only legacy quality",
+			"[vprenderer]\nquality: high\n",
+			"quality", false, nullptr, nullptr);
+		checkRejected("bill-only legacy deband",
+			"[vprenderer]\ndeband: on\n",
+			"deband", false, nullptr, nullptr);
+
+		// (b) Duplicate key & parser-warning rejection on direct ValidateVpvConfig.
+		checkRejected("duplicate key with invalid first value",
+			"[vprenderer.scaling.Default]\ndithering: INVALID_GARBAGE\ndithering: ordered_lut\n",
+			"duplicate", false, nullptr, nullptr);
+		checkRejected("malformed keyless line warning",
+			"[vpv]\npipeline_original_pathway: off\nstray_broken_line_without_separator\n",
+			"expected key: value", false, nullptr, nullptr);
+
+		// (c) Positive control: valid [vprenderer] + valid [vprenderer.scaling.Default] passes both ValidateVpvConfig and SaveDocument.
+		{
+			QTemporaryDir dir;
+			const char* validContent =
+				"[vprenderer]\ndithering: blue_noise\n[vprenderer.scaling.Default]\ndithering: ordered_lut\n";
+			const QString rawPath = dir.filePath(QStringLiteral("valid-vpv.cfg"));
+			{
+				QFile f(rawPath);
+				require(f.open(QIODevice::WriteOnly | QIODevice::Truncate), "Carbon HIGH-1 positive: write valid vpv.cfg");
+				f.write(validContent);
+			}
+			ConfigFile cfg;
+			require(cfg.Load(rawPath.toStdString(), ConfigFile::ReadPolicy::Fresh) && cfg.GetWarnings().empty(),
+				"Carbon HIGH-1 positive: valid vpv.cfg must load without warnings");
+			std::string valErr;
+			require(Vpv::SidecarConfig::ValidateVpvConfig(cfg, valErr),
+				("Carbon HIGH-1 positive: ValidateVpvConfig rejected valid vpv.cfg: " + valErr).c_str());
+
+			const QString saveDest = dir.filePath(QStringLiteral("valid-saved-vpv.cfg"));
+			ConfigEditorCore::ConfigDocument doc;
+			doc.path = saveDest.toStdWString();
+			doc.ReplaceContents(validContent);
+			std::string saveErr;
+			require(Vpv::SidecarConfig::SaveDocument(doc, saveErr),
+				("Carbon HIGH-1 positive: SaveDocument rejected valid vpv.cfg: " + saveErr).c_str());
+			require(QFile::exists(saveDest),
+				"Carbon HIGH-1 positive: SaveDocument did not write valid destination vpv.cfg");
+		}
+	}
 }
 
 // A2 (owner 11-29 ~11:00): testDejudderBoxPresetsAndMask moved here from Bill's ConfigEditorWindowTests.cpp; the three
@@ -8169,5 +8272,6 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: C2 H-3 hybrid upscaler branch controls follow adaptive_upscale or upscale_route", testHybridUpscalerBranchControlsFollowAdaptiveUpscaleOrRoute);
 	failures += run("VP-V: Stage C detached dialog leaves Bill's window and VideoProcessor.cfg untouched", testStageCDetachedDialogLeavesBillsWindowAndCfgUntouched);
 	failures += run("VP-V: Stage C H3 detached dialog never mutates host window or Bill document", testStageCDetachedDialogNeverMutatesHostWindowOrBillDocument);
+	failures += run("VP-V: Carbon HIGH-1 QualityProfileMigration cannot mask invalid scaling keys", testCarbonHigh1QualityMigrationCannotMaskInvalidScalingKey);
 	return failures;
 }

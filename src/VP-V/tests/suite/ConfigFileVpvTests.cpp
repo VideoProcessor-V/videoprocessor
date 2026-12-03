@@ -3349,5 +3349,175 @@ namespace VideoProcessorTest
 					L"L-2: invalid value without baseline must visibly log rejection");
 			}
 		}
+
+		// Interconnect #951 MEDIUM-1 regression: corrupt sibling vpv.cfg MUST fail closed onto
+		// Original pathway in Vpv::ProfileQueueAdvice::ForSnapshot & BillQueueOnOriginal (matching
+		// the renderer's fail-closed contract): originalPathway == true, RunningPathway::Original() == true,
+		// generalRateFixes == false, lookAheadQueueFrames == 0, neutralized VP-V queue extras, and no
+		// VP-V active_picture_lookahead_frames override (paired with valid vpv.cfg negative control).
+		TEST_METHOD(InterconnectM1CorruptVpvCfgFailsClosedInQueueAdvice)
+		{
+			struct ScopedPathwayGuard
+			{
+				int saved;
+				ScopedPathwayGuard() : saved(Vpv::RunningPathway::Value().load(std::memory_order_acquire)) {}
+				~ScopedPathwayGuard() { Vpv::RunningPathway::SetForTesting(saved); }
+			} pathwayGuard;
+
+			struct LogCapture
+			{
+				static std::mutex& Mutex()
+				{
+					static std::mutex m;
+					return m;
+				}
+				static std::vector<std::string>& Lines()
+				{
+					static std::vector<std::string> lines;
+					return lines;
+				}
+				static void __cdecl Sink(const char* message)
+				{
+					std::lock_guard<std::mutex> lock(Mutex());
+					Lines().emplace_back(message ? message : "");
+				}
+				LogCapture()
+				{
+					Clear();
+					DebugLog::SetExternalSink(&Sink);
+				}
+				LogCapture(const LogCapture&) = delete;
+				LogCapture& operator=(const LogCapture&) = delete;
+				~LogCapture()
+				{
+					DebugLog::SetExternalSink(nullptr);
+					Clear();
+				}
+				void Clear() const
+				{
+					std::lock_guard<std::mutex> lock(Mutex());
+					Lines().clear();
+				}
+				bool Contains(const std::string& needle) const
+				{
+					std::lock_guard<std::mutex> lock(Mutex());
+					for (const std::string& line : Lines())
+						if (line.find(needle) != std::string::npos)
+							return true;
+					return false;
+				}
+			} logCapture;
+
+			auto evalSnapshot = [&](const std::string& hostText, const std::string& vpvText,
+				int initialPathway) -> Vpv::ProfileQueueAdvice::SnapshotAdvice
+			{
+				ScopedSidecarDir dir;
+				dir.WriteHost(hostText);
+				dir.WriteVpv(vpvText);
+				ConfigFile hostCfg;
+				Assert::IsTrue(hostCfg.Load(dir.hostPath, ConfigFile::ReadPolicy::Fresh));
+				std::string error;
+				UnifiedProfileRuntime::Runtime runtime;
+				Assert::IsTrue(runtime.Initialize(hostCfg, {}, error),
+					std::wstring(error.begin(), error.end()).c_str());
+				const auto snapshot = runtime.GetSnapshot();
+				Assert::IsTrue(snapshot != nullptr);
+				Vpv::RunningPathway::SetForTesting(initialPathway);
+				logCapture.Clear();
+				return Vpv::ProfileQueueAdvice::ForSnapshot(*snapshot);
+			};
+
+			const std::string hostWithLookahead =
+				"[general]\npersist_profile_selection: false\n"
+				"[queue.Normal]\nqueue_size: 32\ntarget_frames: 4\nactive_picture_lookahead_frames: 1\n"
+				"[vprenderer.Cinema]\nquality: high\n";
+			const std::string hostWithoutLookahead =
+				"[general]\npersist_profile_selection: false\n"
+				"[queue.Normal]\nqueue_size: 32\ntarget_frames: 4\n"
+				"[vprenderer.Cinema]\nquality: high\n";
+			const std::string validVpv =
+				"[vpv]\npipeline_original_pathway: off\n"
+				"[queue.Normal]\ntarget_latency_ms: 250\nlow_latency_path: on\nactive_picture_lookahead_frames: 3\n"
+				"[vprenderer.Cinema]\ndejudder_strength: 0.25\n";
+			const std::string corruptVpv = validVpv + "stray_corrupt_line_without_separator\n";
+
+			// 1. Corrupt vpv.cfg alongside host with explicit lookahead=1: must fail closed to Original pathway,
+			//    flip RunningPathway from kVpv -> kOriginal, disable generalRateFixes & VP-V lookahead override,
+			//    and log the fallback visibly.
+			{
+				const auto adv = evalSnapshot(hostWithLookahead, corruptVpv, Vpv::RunningPathway::kVpv);
+				Assert::IsTrue(adv.originalPathway,
+					L"M1: corrupt vpv.cfg must fail closed with originalPathway == true");
+				Assert::IsTrue(Vpv::RunningPathway::Original(),
+					L"M1: corrupt vpv.cfg must flip RunningPathway::Original() to true");
+				Assert::IsFalse(adv.generalRateFixes,
+					L"M1: corrupt vpv.cfg must disable VP-V generalRateFixes");
+				Assert::AreEqual<size_t>(0, adv.lookAheadQueueFrames,
+					L"M1: corrupt vpv.cfg must disable motion lookAheadQueueFrames");
+				Assert::IsTrue(adv.queue.hasTargetLatencyMs && adv.queue.targetLatencyMs == 0,
+					L"M1: corrupt vpv.cfg must neutralize VP-V target_latency_ms");
+				Assert::IsTrue(adv.queue.hasLowLatencyPath && !adv.queue.lowLatencyPath,
+					L"M1: corrupt vpv.cfg must neutralize VP-V low_latency_path");
+				Assert::IsTrue(adv.hasActivePictureLookaheadFrames && adv.activePictureLookaheadFrames == 1,
+					L"M1: corrupt vpv.cfg must yield to Bill's host lookahead (1), not corrupt vpv.cfg's 3");
+				Assert::IsTrue(logCapture.Contains("Original pathway"),
+					L"M1: corrupt vpv.cfg fail-closed must emit visible DebugLog message");
+			}
+
+			// 2. Corrupt vpv.cfg alongside host without explicit lookahead: must match Original pathway
+			//    (Bill's 0 lookahead, not VP-V's 3 or automatic lookahead).
+			{
+				const auto adv = evalSnapshot(hostWithoutLookahead, corruptVpv, Vpv::RunningPathway::kVpv);
+				Assert::IsTrue(adv.originalPathway,
+					L"M1: corrupt vpv.cfg (no host lookahead) must fail closed with originalPathway == true");
+				Assert::IsFalse(adv.generalRateFixes,
+					L"M1: corrupt vpv.cfg (no host lookahead) must disable generalRateFixes");
+				Assert::IsTrue(adv.hasActivePictureLookaheadFrames && adv.activePictureLookaheadFrames == 0,
+					L"M1: corrupt vpv.cfg without host lookahead must yield Bill's 0 lookahead");
+			}
+
+			// 3. Direct BillQueueOnOriginal call on corrupt vpv.cfg must also fail closed & flip RunningPathway.
+			{
+				ScopedSidecarDir dir;
+				dir.WriteHost(hostWithoutLookahead);
+				dir.WriteVpv(corruptVpv);
+				ConfigFile hostCfg;
+				Assert::IsTrue(hostCfg.Load(dir.hostPath, ConfigFile::ReadPolicy::Fresh));
+				RendererProfileConfig::ResolvedQueue q{};
+				Vpv::ProfileQueueAdvice::QueueExtras extras{};
+				extras.hasTargetLatencyMs = true;
+				extras.targetLatencyMs = 250;
+				extras.hasLowLatencyPath = true;
+				extras.lowLatencyPath = true;
+				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kVpv);
+				Assert::IsTrue(Vpv::ProfileQueueAdvice::BillQueueOnOriginal(&hostCfg, q, &extras),
+					L"M1: BillQueueOnOriginal must return true on corrupt vpv.cfg");
+				Assert::IsTrue(Vpv::RunningPathway::Original(),
+					L"M1: BillQueueOnOriginal must flip RunningPathway to Original on corrupt vpv.cfg");
+				Assert::IsTrue(extras.hasTargetLatencyMs && extras.targetLatencyMs == 0);
+				Assert::IsTrue(extras.hasLowLatencyPath && !extras.lowLatencyPath);
+				Assert::IsTrue(q.hasActivePictureLookaheadFrames && q.activePictureLookaheadFrames == 0);
+			}
+
+			// 4. Negative control: valid vpv.cfg (exact same settings without the stray line) yields
+			//    originalPathway == false and active VP-V settings (generalRateFixes, latency, lookahead=3).
+			{
+				const auto adv = evalSnapshot(hostWithLookahead, validVpv, Vpv::RunningPathway::kOriginal);
+				Assert::IsFalse(adv.originalPathway,
+					L"M1 negative control: valid vpv.cfg must run VP-V pathway (originalPathway == false)");
+				Assert::IsFalse(Vpv::RunningPathway::Original(),
+					L"M1 negative control: valid vpv.cfg must update RunningPathway to VP-V");
+				Assert::IsTrue(adv.generalRateFixes,
+					L"M1 negative control: valid vpv.cfg must enable generalRateFixes");
+				Assert::AreEqual<size_t>(5, adv.lookAheadQueueFrames,
+					L"M1 negative control: valid vpv.cfg with dejudder_strength must request look-ahead");
+				Assert::IsTrue(adv.queue.hasTargetLatencyMs && adv.queue.targetLatencyMs == 250,
+					L"M1 negative control: valid vpv.cfg must apply target_latency_ms=250");
+				Assert::IsTrue(adv.queue.hasLowLatencyPath && adv.queue.lowLatencyPath,
+					L"M1 negative control: valid vpv.cfg must apply low_latency_path=on");
+				Assert::IsTrue(adv.hasActivePictureLookaheadFrames && adv.activePictureLookaheadFrames == 3,
+					L"M1 negative control: valid vpv.cfg must override Bill's 1 with VP-V's 3");
+			}
+		}
 	};
 }

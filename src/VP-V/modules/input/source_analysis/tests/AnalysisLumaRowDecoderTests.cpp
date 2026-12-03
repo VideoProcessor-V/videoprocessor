@@ -8,6 +8,7 @@
 #endif
 #include "CppUnitTest.h"
 
+#include <DolbyVisionTunnelInput.h>
 #include <VP-V/modules/input/source_analysis/VpvAnalysisLuma.h>
 
 #include <algorithm>
@@ -724,6 +725,151 @@ namespace Tests
 				if (origFullRow[x] != vpvFullRow[x])
 					anyRemapDiff = true;
 			Assert::IsTrue(anyRemapDiff, L"negative control: vpLimitedDomain flip must change full-range DV decoded luma");
+		}
+
+		// Interconnect MEDIUM-3 (Item 10): R10b / R10l DV tunnel SDR passthrough parity alongside R210
+		// across VpvPrepareAnalysisFrame, IsValid, Sample, SampleRow, SampleLumaRow, MeasureLumaRowContent,
+		// and RowWithinLimits, plus negative controls proving naive ReadDolbyVisionTunnelWord mangles R10b/R10l
+		// and invalid encodings/alignments/flags are rejected.
+		TEST_METHOD(SdrTunnelRgbR10bAndR10lMatchR210AcrossPrepareAndSampling)
+		{
+			constexpr int W = 8, H = 4;
+			const size_t rowBytes = static_cast<size_t>(W) * 4;
+			auto r210Buf = std::make_shared<std::vector<uint8_t>>(rowBytes * H, 0);
+			auto r10bBuf = std::make_shared<std::vector<uint8_t>>(rowBytes * H, 0);
+			auto r10lBuf = std::make_shared<std::vector<uint8_t>>(rowBytes * H, 0);
+
+			for (int y = 0; y < H; ++y)
+			{
+				for (int x = 0; x < W; ++x)
+				{
+					const uint32_t r10 = static_cast<uint32_t>((64 + x * 97 + y * 53) & 0x3ffu);
+					const uint32_t g10 = static_cast<uint32_t>((80 + x * 61 + y * 109) & 0x3ffu);
+					const uint32_t b10 = static_cast<uint32_t>((96 + x * 43 + y * 131) & 0x3ffu);
+					const uint32_t r210Word = (r10 << 20) | (g10 << 10) | b10;
+					// R10b / R10l carry [R10 G10 B10 00] (plus arbitrary low-2 pad bits that must be ignored).
+					const uint32_t r10Word = (r10 << 22) | (g10 << 12) | (b10 << 2) | static_cast<uint32_t>((x + y) & 3u);
+					const size_t off = (static_cast<size_t>(y) * W + static_cast<size_t>(x)) * 4;
+					WriteBigEndian32(r210Buf->data() + off, r210Word);
+					WriteBigEndian32(r10bBuf->data() + off, r10Word);
+					WriteLittleEndian32(r10lBuf->data() + off, r10Word);
+				}
+			}
+
+			// Negative control (Rule 3): prove the naive Bill ReadDolbyVisionTunnelWord path mangles R10b & R10l.
+			const uint32_t refWord0 = ReadDolbyVisionTunnelWord(r210Buf->data(), VideoFrameEncoding::R210);
+			const uint32_t naiveR10b0 = ReadDolbyVisionTunnelWord(r10bBuf->data(), VideoFrameEncoding::R10b);
+			const uint32_t naiveR10l0 = ReadDolbyVisionTunnelWord(r10lBuf->data(), VideoFrameEncoding::R10l);
+			Assert::AreNotEqual<unsigned>(refWord0, naiveR10b0,
+				L"negative control: naive ReadDolbyVisionTunnelWord must diverge on R10b (missing >> 2 shift)");
+			Assert::AreNotEqual<unsigned>(refWord0, naiveR10l0,
+				L"negative control: naive ReadDolbyVisionTunnelWord must diverge on R10l (wrong endian + shift)");
+
+			const auto makeInput = [&](VideoFrameEncoding enc, const std::shared_ptr<std::vector<uint8_t>>& buf,
+				uint8_t align, TunnelSdrRgbRange rng, bool vpLim)
+			{
+				VpvAnalysisFrameInput in{};
+				in.nativeData = buf->data();
+				in.nativeBytes = buf->size();
+				in.nativeRowBytes = rowBytes;
+				in.nativeOwner = buf;
+				in.width = W;
+				in.height = H;
+				in.encoding = enc;
+				in.colorspace = ColorSpace::REC_709;
+				in.sourceGeneration = 17;
+				in.dolbyVisionTunnel = true;
+				in.tunnelSdrRgbRange = rng;
+				in.vpLimitedDomain = vpLim;
+				in.dolby.valid = false;
+				in.dolby.requiresBlackFrame = false;
+				in.dolby.allowSdrFallback = true;
+				in.dolby.rgbBitAlignment = align;
+				return in;
+			};
+
+			for (uint8_t align : { uint8_t(1), uint8_t(2) })
+			{
+				for (TunnelSdrRgbRange rng : { TunnelSdrRgbRange::Limited, TunnelSdrRgbRange::Full })
+				{
+					for (int vpLim = 0; vpLim < 2; ++vpLim)
+					{
+						const char* refErr = nullptr;
+						const VpvPreparedAnalysisFrame ref = VpvPrepareAnalysisFrame(
+							makeInput(VideoFrameEncoding::R210, r210Buf, align, rng, vpLim != 0), &refErr);
+						Assert::IsTrue(ref.IsValid(), L"R210 SDR tunnel baseline must prepare cleanly");
+
+						const VideoFrameEncoding r10Encs[2] = { VideoFrameEncoding::R10b, VideoFrameEncoding::R10l };
+						const std::shared_ptr<std::vector<uint8_t>> r10Bufs[2] = { r10bBuf, r10lBuf };
+						for (int k = 0; k < 2; ++k)
+						{
+							const char* err = nullptr;
+							const VpvPreparedAnalysisFrame got = VpvPrepareAnalysisFrame(
+								makeInput(r10Encs[k], r10Bufs[k], align, rng, vpLim != 0), &err);
+							Assert::IsTrue(got.IsValid(), L"R10b/R10l SDR tunnel passthrough must prepare cleanly");
+							Assert::AreEqual(static_cast<int>(AnalysisFrameDomain::SdrTunnelRgb),
+								static_cast<int>(got.domain));
+							Assert::AreEqual<unsigned>(8u, got.colorDepth);
+							Assert::AreEqual<unsigned>(align, got.rgbBitAlignment);
+							Assert::IsTrue(got.sampleRange == ref.sampleRange);
+
+							for (int y = 0; y < H; ++y)
+							{
+								std::vector<AnalysisLumaSample> refRow(W), gotRow(W);
+								Assert::IsTrue(ref.source.SampleRow(y, 0, 1, refRow.data(), W));
+								Assert::IsTrue(got.source.SampleRow(y, 0, 1, gotRow.data(), W));
+								std::vector<uint16_t> refLuma(W), gotLuma(W);
+								Assert::IsTrue(ref.source.SampleLumaRow(0, y, W, refLuma.data()));
+								Assert::IsTrue(got.source.SampleLumaRow(0, y, W, gotLuma.data()));
+								for (int x = 0; x < W; ++x)
+								{
+									AnalysisLumaSample refPx{}, gotPx{};
+									Assert::IsTrue(ref.source.Sample(x, y, refPx));
+									Assert::IsTrue(got.source.Sample(x, y, gotPx));
+									Assert::AreEqual<unsigned>(refPx.luma, gotPx.luma, L"luma parity");
+									Assert::AreEqual<unsigned>(refPx.chromaU, gotPx.chromaU, L"chromaU parity");
+									Assert::AreEqual<unsigned>(refPx.chromaV, gotPx.chromaV, L"chromaV parity");
+									Assert::AreEqual<unsigned>(refRow[static_cast<size_t>(x)].luma,
+										gotRow[static_cast<size_t>(x)].luma, L"SampleRow parity");
+									Assert::AreEqual<unsigned>(refLuma[static_cast<size_t>(x)],
+										gotLuma[static_cast<size_t>(x)], L"SampleLumaRow parity");
+								}
+
+								AnalysisLumaRowContent refContent{}, gotContent{};
+								Assert::IsTrue(ref.source.MeasureLumaRowContent(y, 0, W, 1, 200, refContent));
+								Assert::IsTrue(got.source.MeasureLumaRowContent(y, 0, W, 1, 200, gotContent));
+								Assert::AreEqual<size_t>(refContent.samples, gotContent.samples);
+								Assert::AreEqual(refContent.left, gotContent.left);
+								Assert::AreEqual(refContent.right, gotContent.right);
+
+								bool refWithin = false, gotWithin = false;
+								size_t refChecked = 0, gotChecked = 0;
+								Assert::IsTrue(ref.source.RowWithinLimits(y, 940, 256, refWithin, refChecked));
+								Assert::IsTrue(got.source.RowWithinLimits(y, 940, 256, gotWithin, gotChecked));
+								Assert::AreEqual(refWithin, gotWithin);
+								Assert::AreEqual<size_t>(refChecked, gotChecked);
+							}
+						}
+					}
+				}
+			}
+
+			// Negative controls: unsupported encoding, bad alignment, disallowed fallback, or black-frame requirement must reject.
+			const char* failReason = nullptr;
+			const VpvPreparedAnalysisFrame badEnc = VpvPrepareAnalysisFrame(
+				makeInput(VideoFrameEncoding::R12B, r10bBuf, 1, TunnelSdrRgbRange::Limited, true), &failReason);
+			Assert::IsFalse(badEnc.IsValid(), L"negative control: R12B must not pass DV SDR passthrough gate");
+			Assert::IsNotNull(failReason);
+
+			const VpvPreparedAnalysisFrame badAlign = VpvPrepareAnalysisFrame(
+				makeInput(VideoFrameEncoding::R10b, r10bBuf, 0, TunnelSdrRgbRange::Limited, true), &failReason);
+			Assert::IsFalse(badAlign.IsValid(), L"negative control: alignment=0 must reject R10b SDR passthrough");
+
+			VpvAnalysisFrameInput disallowed = makeInput(
+				VideoFrameEncoding::R10l, r10lBuf, 2, TunnelSdrRgbRange::Full, true);
+			disallowed.dolby.allowSdrFallback = false;
+			Assert::IsFalse(VpvPrepareAnalysisFrame(disallowed).IsValid(),
+				L"negative control: allowSdrFallback=false must reject R10l SDR passthrough");
 		}
 	};
 }
