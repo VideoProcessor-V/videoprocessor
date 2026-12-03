@@ -1,0 +1,273 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+#include "pch.h"
+#include "CppUnitTest.h"
+#include <VP-V/modules/output/presentation/DisplayTopologyPolicy.h>
+
+#include <DisplayRefreshRatePolicy.h>
+#include <VP-V/core/RateBounds.h>
+#include <DisplayTopologySession.h>
+#include <VP-V/modules/output/presentation/PresentationHostHelpers.h>
+#include <VP-V/modules/output/presentation/RenderAheadHostSteps.h>
+#include <VP-V/modules/output/presentation/RepeatReuseGlue.h>
+
+#include <atomic>
+#include <cmath>
+#include <string>
+#include <vector>
+
+// Declared in MonitorRefreshQuery.cpp (compiled into VideoProcessor-Lib).
+double ExtractDisplayConfigRefreshHz(const DISPLAYCONFIG_PATH_INFO& path,
+	const DISPLAYCONFIG_MODE_INFO* modes, UINT32 modeCount);
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+namespace VideoProcessorTest
+{
+	namespace
+	{
+		bool FakeDwm60(double& hz, int64_t& vblankQpc)
+		{
+			hz = 60.0;
+			vblankQpc = 10'000'000; // 10.0 s at 1 MHz QPC
+			return true;
+		}
+
+		bool FakeDwm75(double& hz, int64_t& vblankQpc)
+		{
+			hz = 75.0;
+			vblankQpc = 10'000'000;
+			return true;
+		}
+
+		bool FakeDwmFail(double&, int64_t&)
+		{
+			return false;
+		}
+	}
+
+	TEST_CLASS(PresentationHostHelpersTests)
+	{
+	public:
+		TEST_METHOD(ChainRatioComputesDisplayOverSourceAndRejectsNonPositive)
+		{
+			Assert::AreEqual(2.5, Vpv::PresentationHost::RenderAheadChainRatio(24.0, 60.0), 1e-12);
+			Assert::AreEqual(2.0, Vpv::PresentationHost::RenderAheadChainRatio(25.0, 50.0), 1e-12);
+			// Negative controls: zero or negative source/display rates return 0.0.
+			Assert::AreEqual(0.0, Vpv::PresentationHost::RenderAheadChainRatio(0.0, 60.0), 1e-12);
+			Assert::AreEqual(0.0, Vpv::PresentationHost::RenderAheadChainRatio(24.0, 0.0), 1e-12);
+			Assert::AreEqual(0.0, Vpv::PresentationHost::RenderAheadChainRatio(-24.0, 60.0), 1e-12);
+		}
+
+		TEST_METHOD(OpenLoopGridVsyncAcceptsAgreeingDwmAndRejectsDriftOrStale)
+		{
+			const double qpcFreq = 1'000'000.0;
+			// Agreeing DWM (60 Hz vs 60 Hz) and recent vblank (10.0 s vs now=10.2 s): accepted.
+			Assert::AreEqual(10.0,
+				Vpv::PresentationHost::OpenLoopGridVsync(60.0, 10.2, qpcFreq, &FakeDwm60), 1e-9);
+			// Negative controls:
+			// 1. DWM rate disagrees with displayHz (75 Hz vs 60 Hz).
+			Assert::AreEqual(0.0,
+				Vpv::PresentationHost::OpenLoopGridVsync(60.0, 10.2, qpcFreq, &FakeDwm75), 1e-9);
+			// 2. Stale vblank (>= 1.0 s from now).
+			Assert::AreEqual(0.0,
+				Vpv::PresentationHost::OpenLoopGridVsync(60.0, 11.5, qpcFreq, &FakeDwm60), 1e-9);
+			// 3. Failing or null DWM callback.
+			Assert::AreEqual(0.0,
+				Vpv::PresentationHost::OpenLoopGridVsync(60.0, 10.2, qpcFreq, &FakeDwmFail), 1e-9);
+			Assert::AreEqual(0.0,
+				Vpv::PresentationHost::OpenLoopGridVsync(60.0, 10.2, qpcFreq, nullptr), 1e-9);
+		}
+
+		TEST_METHOD(DisplayLutSignatureIsDeterministicAndSensitiveToEveryField)
+		{
+			const uint64_t base = Vpv::PresentationHost::DisplayLutSignature(1024, 999999, true, true);
+			Assert::AreEqual(base, Vpv::PresentationHost::DisplayLutSignature(1024, 999999, true, true));
+			// Negative controls: changing any single field must change the signature.
+			Assert::AreNotEqual(base, Vpv::PresentationHost::DisplayLutSignature(2048, 999999, true, true));
+			Assert::AreNotEqual(base, Vpv::PresentationHost::DisplayLutSignature(1024, 999998, true, true));
+			Assert::AreNotEqual(base, Vpv::PresentationHost::DisplayLutSignature(1024, 999999, false, true));
+			Assert::AreNotEqual(base, Vpv::PresentationHost::DisplayLutSignature(1024, 999999, true, false));
+		}
+
+		TEST_METHOD(UpdateRenderAheadBudgetEngagesVetoAndReleasesWhenDisabled)
+		{
+			bool veto = false;
+			size_t credit = 0;
+			std::atomic<double> displayHz{ 60.0 };
+			std::atomic<size_t> queueTarget{ 1 }; // too small for 24p->60Hz render-ahead delay budget -> veto
+			AlphaPresentationTelemetry telemetry;
+			RenderAhead::Presenter presenter;
+			RenderAhead::PresenterCommit commit;
+			commit.nextFirstVsync = 10.0;
+			commit.nextInterval = 2;
+			presenter.Commit(commit, { { 1u, 9.98 } });
+
+			std::string engagedId, engagedReason;
+			std::vector<std::string> releasedIds;
+			Vpv::PresentationHost::BudgetHost host{
+				true, true, veto, credit, displayHz, queueTarget, telemetry, presenter,
+				[&](const char* id, const std::string& reason) { engagedId = id; engagedReason = reason; },
+				[&](const char* id) { releasedIds.emplace_back(id); }
+			};
+
+			// 1. Unknown capture rate leaves prior state undecided (negative control).
+			Vpv::PresentationHost::UpdateRenderAheadBudget(host, 0.0);
+			Assert::IsFalse(veto, L"zero capture rate must leave budget undecided");
+			Assert::IsTrue(presenter.schedule.Active());
+
+			// 2. Active capture rate with 1-frame queue triggers budget veto, breaks schedule, engages fallback.
+			Vpv::PresentationHost::UpdateRenderAheadBudget(host, 24.0);
+			Assert::IsTrue(veto, L"1-frame queue must veto render-ahead at 24->60 Hz");
+			Assert::AreEqual(size_t{ 0 }, credit);
+			Assert::IsFalse(presenter.schedule.Active(), L"veto must break active schedule");
+			Assert::AreEqual(std::string("render-ahead"), engagedId);
+			Assert::IsFalse(engagedReason.empty());
+
+			// 3. Disabling render-ahead clears veto/credit and releases both fallbacks.
+			releasedIds.clear();
+			host.renderAheadEnabled = false;
+			Vpv::PresentationHost::UpdateRenderAheadBudget(host, 24.0);
+			Assert::IsFalse(veto);
+			Assert::AreEqual(size_t{ 0 }, credit);
+			Assert::IsTrue(releasedIds.size() >= 2, L"disabling render-ahead must release both fallback IDs");
+		}
+
+		TEST_METHOD(DispatchAfterPresentOriginalPathwayReturnsHostLeadUntouched)
+		{
+			RenderAhead::Presenter presenter;
+			presenter.matchedRate.enabled = false;
+			presenter.matchedRate.sourceHz = 0.0;
+			presenter.matchedRate.displayHz = 0.0;
+			const double returned = Vpv::PresentationHost::DispatchAfterPresentWithSwapchain(
+				nullptr, true /* originalPathway */, 1, 1,
+				RendererExtension::AfterPresentKind::Plain, presenter, nullptr,
+				true, 24.0, 60.0, 60.0, true, true, false, false, 0, true, 17.25, 4.0, 24.0);
+			Assert::AreEqual(17.25, returned, 1e-9, L"Original pathway must return hostTargetLeadMs unchanged");
+			Assert::IsFalse(presenter.matchedRate.enabled, L"Original pathway must not mutate presenter.matchedRate");
+			Assert::AreEqual(0.0, presenter.matchedRate.sourceHz, 1e-9);
+		}
+
+		TEST_METHOD(RenderAheadHostStepsSettleAndDelayBudgetContracts)
+		{
+			// Delay budget: zero rates undecided; ample queue fits without veto.
+			const auto undecided = RenderAhead::HostSteps::StepDelayBudget(false, 0.0, 60.0, 8, true);
+			Assert::IsFalse(undecided.decided, L"zero capture rate must be undecided");
+
+			const auto fits = RenderAhead::HostSteps::StepDelayBudget(false, 24.0, 60.0, 8, true);
+			Assert::IsTrue(fits.decided);
+			Assert::IsFalse(fits.veto, L"8-frame queue must fit 24p->60Hz delay budget");
+			Assert::IsFalse(fits.changed);
+
+			// Chain depth settle: requires >= kChainSettleSeconds of persistent difference.
+			const RenderAhead::ChainDepth cur = RenderAhead::ChainDepthFor(false, false, 2.5);
+			const RenderAhead::ChainDepth want = RenderAhead::ChainDepthFor(true, false, 2.5);
+			Assert::IsFalse(cur == want, L"precondition: active vs inactive depth differs");
+			double wantedSince = -1.0;
+			Assert::IsFalse(RenderAhead::HostSteps::ChainDepthSettled(wantedSince, cur, want, 10.0, 2.5, false));
+			Assert::AreEqual(10.0, wantedSince, 1e-9);
+			// Negative control: before kChainSettleSeconds elapses, must not settle.
+			Assert::IsFalse(RenderAhead::HostSteps::ChainDepthSettled(
+				wantedSince, cur, want, 10.0 + RenderAhead::HostSteps::kChainSettleSeconds - 0.05, 2.5, false));
+			// At/after kChainSettleSeconds: settles.
+			Assert::IsTrue(RenderAhead::HostSteps::ChainDepthSettled(
+				wantedSince, cur, want, 10.0 + RenderAhead::HostSteps::kChainSettleSeconds, 2.5, false));
+			// Returning to current resets wantedSince to -1.0.
+			Assert::IsFalse(RenderAhead::HostSteps::ChainDepthSettled(wantedSince, cur, cur, 12.0, 2.5, false));
+			Assert::AreEqual(-1.0, wantedSince, 1e-9);
+		}
+
+		TEST_METHOD(RepeatReuseGlueInactiveGuardAndSubtitleSignature)
+		{
+			int released = 0;
+			VpRepeatReuse::Glue glue(nullptr, [&](const char*) { ++released; });
+			// Negative control: inactive glue ignores PrepareFirstPresent & NoteSubtitleComposition.
+			Assert::IsFalse(glue.Active());
+			std::vector<const pl_hook*> hooks;
+			RepeatRenderReuse::RepeatFrameKey hostKey;
+			hostKey.sourceSequence = 5;
+			glue.PrepareFirstPresent(hostKey, hooks);
+			Assert::IsTrue(hooks.empty());
+
+			// Enabling repeat reuse activates glue; Release() resets cleanly.
+			VpRepeatReuse::Options opts;
+			opts.enabled = true;
+			glue.SetOptions(opts);
+			Assert::IsTrue(glue.Active());
+
+			// Negative control: originalPathway disables glue even when enabled is true.
+			VpRepeatReuse::Options origOpts = opts;
+			origOpts.originalPathway = true;
+			glue.SetOptions(origOpts);
+			Assert::IsFalse(glue.Active(), L"Original pathway must disable repeat reuse");
+			glue.SetOptions(opts);
+			Assert::IsTrue(glue.Active());
+
+			SubtitleCutPasteGeometry geom{};
+			geom.valid = true;
+			geom.source = { 0, 900, 1920, 1080 };
+			geom.destination = { 0, 820, 1920, 1000 };
+			glue.NoteSubtitleComposition(geom, 1, true);
+			// Without a cache, TryDrawRepeat safely returns false (no crash / silent corruption).
+			pl_frame dummyDest{};
+			pl_render_params dummyParams{};
+			Assert::IsFalse(glue.TryDrawRepeat(hostKey, nullptr, dummyDest, dummyParams));
+			glue.Release();
+			Assert::IsFalse(glue.StatusLine().empty());
+		}
+
+		TEST_METHOD(DisplayTopologyPolicyCanonicalizesRatesAndPrefersNativeProgressive)
+		{
+			Assert::AreEqual(23.976, Vpv::DisplayTopologyPolicy::CanonicalRefreshRateHz(23.976023976), 1e-6);
+			Assert::AreEqual(59.94, Vpv::DisplayTopologyPolicy::CanonicalRefreshRateHz(59.94005994), 1e-6);
+			// Non-fractional 60.0 Hz stays exact 60.0 Hz.
+			Assert::AreEqual(60.0, Vpv::DisplayTopologyPolicy::CanonicalRefreshRateHz(60.0), 1e-9);
+
+			std::vector<Vpv::DisplayTopologyPolicy::DisplayModeCandidate> modes;
+			Vpv::DisplayTopologyPolicy::DisplayModeCandidate hd120{ 1920, 1080, 120, 32, false };
+			Vpv::DisplayTopologyPolicy::DisplayModeCandidate uhd60Interlaced{ 3840, 2160, 60, 32, true };
+			Vpv::DisplayTopologyPolicy::DisplayModeCandidate uhd60{ 3840, 2160, 60, 32, false };
+			Vpv::DisplayTopologyPolicy::DisplayModeCandidate oversized{ 4096, 2160, 60, 32, false };
+			modes.push_back(hd120);
+			modes.push_back(uhd60Interlaced);
+			modes.push_back(uhd60);
+			modes.push_back(oversized);
+
+			// With fixes=true and native 3840x2160: selects index 2 (native progressive 3840x2160@60),
+			// skipping interlaced (index 1) and oversized 4096x2160 (index 3).
+			Assert::AreEqual(2, Vpv::DisplayTopologyPolicy::ChooseMaximumMode(modes, 3840, 2160, true));
+			// Negative control: fixes=false ranks purely by highest refresh rate first -> index 0 (120 Hz).
+			Assert::AreEqual(0, Vpv::DisplayTopologyPolicy::ChooseMaximumMode(modes, 3840, 2160, false));
+		}
+
+		TEST_METHOD(ExtractDisplayConfigRefreshHzHandlesRationalAndInvalidInputs)
+		{
+			DISPLAYCONFIG_PATH_INFO path{};
+			DISPLAYCONFIG_MODE_INFO mode{};
+			mode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
+			mode.targetMode.targetVideoSignalInfo.vSyncFreq = { 60000u, 1001u };
+			path.targetInfo.modeInfoIdx = 0;
+			path.targetInfo.targetAvailable = TRUE;
+			path.targetInfo.refreshRate = { 60u, 1u };
+
+			// Target mode's exact rational vSyncFreq takes precedence over integer path refreshRate.
+			Assert::AreEqual(60000.0 / 1001.0, ExtractDisplayConfigRefreshHz(path, &mode, 1), 1e-6);
+
+			// Fallback to path.targetInfo.refreshRate when modeInfoIdx is invalid.
+			path.targetInfo.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+			Assert::AreEqual(60.0, ExtractDisplayConfigRefreshHz(path, &mode, 1), 1e-6);
+
+			// Negative controls: zero denominator, out-of-bounds refresh rate, unavailable target -> 0.0.
+			path.targetInfo.refreshRate = { 60000u, 0u };
+			Assert::AreEqual(0.0, ExtractDisplayConfigRefreshHz(path, nullptr, 0), 1e-9,
+				L"zero denominator must return 0.0 safely");
+			path.targetInfo.refreshRate = { 5000u, 1u }; // above DisplayRefreshBounds
+			Assert::AreEqual(0.0, ExtractDisplayConfigRefreshHz(path, nullptr, 0), 1e-9,
+				L"out-of-bounds rate must return 0.0");
+			path.targetInfo.refreshRate = { 60u, 1u };
+			path.targetInfo.targetAvailable = FALSE;
+			Assert::AreEqual(0.0, ExtractDisplayConfigRefreshHz(path, nullptr, 0), 1e-9,
+				L"unavailable target with invalid mode index must return 0.0");
+		}
+	};
+}

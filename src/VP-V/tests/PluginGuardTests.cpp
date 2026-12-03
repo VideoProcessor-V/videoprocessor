@@ -1,0 +1,490 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+#include "pch.h"
+#include "CppUnitTest.h"
+
+// M2 P2 (D-P2b): the extension-ABI pairing guard (VpvPluginGuard.h). A plugin without the export (a Bill DLL, a
+// VP-V DLL of the old 45-number line) or with another number is refused with a visible reason; the built
+// renderer DLLs (both flavours) pass. The DLL check needs the Release renderer DLLs next to the test DLL, like
+// LibplaceboPluginProxyTestsVpv::RendererDllExportsTheHostBuildId.
+
+#include <VP-V/abi/VpvAbi.h>
+#include <VP-V/abi/VpvActivityToastInterface.h>
+#include <VP-V/abi/VpvAttachGate.h>
+#include <VP-V/abi/VpvInterfaces.h>
+#include <VP-V/abi/VpvPluginGuard.h>
+#include <VP-V/abi/VpvRendererAccess.h>
+#include <vprenderer/LibplaceboRendererPluginApi.h>
+#include <vprenderer/OptionalRendererLayout.h>
+#include <ConfigFile.h>
+#include <UnifiedProfileRuntime.h>
+#include <VideoState.h>
+#include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/modules/control/config/VpvProfileQueueAdvice.h>
+#include <VP-V/tests/SettingsTestSupport.h>
+
+#include <algorithm>
+#include <atomic>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+namespace PluginGuardTestsNs
+{
+	namespace
+	{
+		uint32_t __cdecl Matching() { return Vpv::kVpvExtensionAbi; }
+		uint32_t __cdecl Older() { return Vpv::kVpvExtensionAbi - 1; }
+		uint32_t __cdecl Newer() { return Vpv::kVpvExtensionAbi + 1; }
+
+		bool Contains(const std::string& text, const char* part) { return text.find(part) != std::string::npos; }
+
+		bool __cdecl AcceptsMatching(uint32_t abi) { return abi == Vpv::kVpvExtensionAbi; }
+		bool __cdecl RefusesEverything(uint32_t) { return false; }
+
+		std::string g_factoryLog;
+		void __cdecl CollectFactoryLog(const char* message) { if (message) g_factoryLog += std::string(message) + "\n"; }
+
+		struct NoopRendererCallback final : IRendererCallback
+		{
+			void OnRendererState(RendererState, uint32_t) override {}
+			void OnRendererDetailString(const CString&, uint32_t) override {}
+		};
+	}
+
+	TEST_CLASS(PluginGuardTests)
+	{
+	public:
+		TEST_METHOD(AMatchingExportIsAccepted)
+		{
+			std::string reason = "stale";
+			Assert::IsTrue(Vpv::PluginGuard::CheckAbiFunction(&Matching, reason));
+			Assert::IsTrue(reason.empty());
+		}
+
+		TEST_METHOD(AMissingExportIsRefusedWithAVisibleReason)
+		{
+			std::string reason;
+			Assert::IsFalse(Vpv::PluginGuard::CheckAbiFunction(nullptr, reason));
+			Assert::IsTrue(Contains(reason, "VP Renderer DLL refused"));
+			Assert::IsTrue(Contains(reason, Vpv::kVpvAbiExport), L"the reason names the missing export");
+			Assert::IsTrue(Contains(reason, "Redeploy"), L"the reason says what to do");
+		}
+
+		TEST_METHOD(AMismatchedNumberIsRefusedWithBothNumbers)
+		{
+			std::string reason;
+			Assert::IsFalse(Vpv::PluginGuard::CheckAbiFunction(&Newer, reason));
+			Assert::IsTrue(Contains(reason, ("extension ABI " + std::to_string(Vpv::kVpvExtensionAbi + 1)).c_str()));
+			Assert::IsTrue(Contains(reason, ("expects " + std::to_string(Vpv::kVpvExtensionAbi)).c_str()));
+			reason.clear();
+			Assert::IsFalse(Vpv::PluginGuard::CheckAbiFunction(&Older, reason));
+			Assert::IsTrue(Contains(reason, ("extension ABI " + std::to_string(Vpv::kVpvExtensionAbi - 1)).c_str()));
+		}
+
+		TEST_METHOD(ANullModuleIsRefused)
+		{
+			std::string reason;
+			Assert::IsFalse(Vpv::PluginGuard::Check(nullptr, reason));
+			Assert::IsTrue(Contains(reason, "VP Renderer DLL refused"));
+		}
+
+		// A module that has no such export at all (the test host itself).
+		TEST_METHOD(AModuleWithoutTheExportIsRefused)
+		{
+			HMODULE self = nullptr;
+			Assert::IsTrue(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&Matching), &self) != FALSE);
+			std::string reason;
+			Assert::IsFalse(Vpv::PluginGuard::Check(self, reason));
+			Assert::IsTrue(Contains(reason, Vpv::kVpvAbiExport));
+		}
+
+		// ---- the attach handshake (F1 of the P2 opus gate) --------------------------------------------------
+		TEST_METHOD(TheGateIsClosedUntilAttachedWithTheMatchingNumber)
+		{
+			Vpv::AttachGate gate;
+			Assert::IsFalse(gate.IsAttached(), L"a fresh DLL is unattached");
+			Assert::IsFalse(gate.Attach(0));
+			Assert::IsFalse(gate.Attach(Vpv::kVpvExtensionAbi - 1));
+			Assert::IsFalse(gate.Attach(Vpv::kVpvExtensionAbi + 1));
+			Assert::IsFalse(gate.IsAttached(), L"a wrong number never opens the gate");
+			Assert::IsTrue(gate.Attach(Vpv::kVpvExtensionAbi));
+			Assert::IsTrue(gate.IsAttached());
+			Assert::IsFalse(gate.Attach(Vpv::kVpvExtensionAbi + 1));
+			Assert::IsTrue(gate.IsAttached(), L"a later wrong number does not close it");
+		}
+
+		TEST_METHOD(AttachFunctionRefusesAMissingOrRefusingExportWithAReason)
+		{
+			std::string reason;
+			Assert::IsTrue(Vpv::PluginGuard::AttachFunction(&AcceptsMatching, reason));
+			Assert::IsTrue(reason.empty());
+			Assert::IsFalse(Vpv::PluginGuard::AttachFunction(nullptr, reason));
+			Assert::IsTrue(Contains(reason, "VP Renderer DLL refused"));
+			Assert::IsTrue(Contains(reason, Vpv::kVpvAttachExport), L"the reason names the missing export");
+			Assert::IsTrue(Contains(reason, "Redeploy"));
+			reason.clear();
+			Assert::IsFalse(Vpv::PluginGuard::AttachFunction(&RefusesEverything, reason));
+			Assert::IsTrue(Contains(reason, ("extension ABI " + std::to_string(Vpv::kVpvExtensionAbi)).c_str()));
+			Assert::IsTrue(Contains(reason, "Redeploy"));
+		}
+
+		TEST_METHOD(AttachToANullOrForeignModuleIsRefused)
+		{
+			std::string reason;
+			Assert::IsFalse(Vpv::PluginGuard::Attach(nullptr, reason));
+			Assert::IsTrue(Contains(reason, Vpv::kVpvAttachExport));
+			HMODULE self = nullptr;
+			Assert::IsTrue(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&Matching), &self) != FALSE);
+			Assert::IsFalse(Vpv::PluginGuard::Attach(self, reason), L"a Bill DLL has no attach export");
+		}
+
+		// S4A A5: the loaders' single call refuses exactly where Check or Attach would, with the same reason.
+		TEST_METHOD(CheckAndAttachRefusesANullOrForeignModuleWithTheSingleStepReason)
+		{
+			// Unconditional: the combined call must equal the two steps it replaces, name a reason, and refuse.
+			HMODULE self = nullptr;
+			Assert::IsTrue(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&Matching), &self) != FALSE);
+			for (const HMODULE module : { static_cast<HMODULE>(nullptr), self })
+			{
+				std::string combined, steps;
+				const bool stepsAccepted = Vpv::PluginGuard::Check(module, steps) && Vpv::PluginGuard::Attach(module, steps);
+				Assert::IsFalse(Vpv::PluginGuard::CheckAndAttach(module, combined));
+				Assert::IsFalse(stepsAccepted);
+				Assert::IsFalse(combined.empty(), L"a refusal names its reason");
+				Assert::AreEqual(steps, combined);
+			}
+		}
+
+		// Owner ruling (#791): Bill's VideoState / DolbyVisionLuminanceStatus are untouched, so an unattached direct-DLL
+		// caller (including Bill's untouched LibplaceboPluginProxyTests & DolbyVisionTunnelFormatterTests) succeeds in
+		// CreateRenderer strictly locked on Bill's Original pathway with all VP-V extensions blocked (QueryExtension ==
+		// nullptr). Negative control: after VideoProcessorLibplaceboVpvAttach(kVpvExtensionAbi), QueryExtension succeeds.
+		// CC-06: isolate each probe via a uniquely named temp copy + AddDllDirectory(pluginDir).
+		TEST_METHOD(AnUnattachedHostGetsOriginalPathwayOnlyAndNoVpvExtensions)
+		{
+			HMODULE testModule = nullptr;
+			Assert::IsTrue(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&Matching), &testModule) != FALSE);
+			wchar_t modulePath[MAX_PATH] = {};
+			GetModuleFileNameW(testModule, modulePath, MAX_PATH);
+			const std::wstring fullPath(modulePath);
+			const std::wstring root = fullPath.substr(0, fullPath.find_last_of(L"\\/"));
+			wchar_t tempDir[MAX_PATH] = {};
+			Assert::IsTrue(GetTempPathW(MAX_PATH, tempDir) != 0, L"GetTempPathW failed");
+			static std::atomic<uint64_t> s_probeSeq{ 0 };
+			for (const bool beta : { false, true })
+			{
+				const std::wstring pluginPath = SettingsTestSupport::ResolveBesideOrParentW(root,
+					std::wstring(OptionalRendererLayout::DirectoryName(beta)) + L"\\" + OptionalRendererLayout::PluginFileName(beta));
+				const std::wstring pluginDir = pluginPath.substr(0, pluginPath.find_last_of(L"\\/"));
+				const std::wstring probePath = std::wstring(tempDir) + L"vp-pluginguard-probe-" +
+					std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(++s_probeSeq) +
+					(beta ? L"-beta.dll" : L"-stable.dll");
+				struct ProbeGuard
+				{
+					HMODULE plugin = nullptr;
+					DLL_DIRECTORY_COOKIE dirCookie = nullptr;
+					std::wstring tempFile;
+					~ProbeGuard()
+					{
+						if (plugin) FreeLibrary(plugin);
+						if (dirCookie) RemoveDllDirectory(dirCookie);
+						if (!tempFile.empty()) DeleteFileW(tempFile.c_str());
+					}
+				} guard;
+				guard.tempFile = probePath;
+				Assert::IsTrue(CopyFileW(pluginPath.c_str(), probePath.c_str(), FALSE) != FALSE,
+					L"Build the Release renderer DLLs before this test (CopyFileW failed)");
+				guard.dirCookie = AddDllDirectory(pluginDir.c_str());
+				Assert::IsNotNull(guard.dirCookie, L"AddDllDirectory failed for renderer plugin folder");
+				Assert::IsNull(GetModuleHandleW(probePath.c_str()),
+					L"fresh probe DLL copy must not already be loaded before probing the unattached branch");
+				guard.plugin = LoadLibraryExW(probePath.c_str(), nullptr,
+					LOAD_LIBRARY_SEARCH_USER_DIRS | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+				Assert::IsNotNull(guard.plugin, L"Build the Release renderer DLLs before this test");
+				const auto create = reinterpret_cast<VideoProcessorLibplaceboCreateRendererFn>(
+					GetProcAddress(guard.plugin, VP_LIBPLACEBO_CREATE_EXPORT));
+				const auto attach = reinterpret_cast<Vpv::VpvAttachFn>(GetProcAddress(guard.plugin, Vpv::kVpvAttachExport));
+				Assert::IsTrue(create != nullptr && attach != nullptr, L"the DLL exports the factory and the attach");
+				// Wrong ABI numbers are always refused.
+				Assert::IsFalse(attach(Vpv::kVpvExtensionAbi + 1));
+				Assert::IsFalse(attach(0));
+				// Unattached null callback logs unattached Original lock and still rejects null callback.
+				g_factoryLog.clear();
+				Assert::IsNull(create(nullptr, 1, nullptr, nullptr, true, 4, VideoConversionOverride::VIDEOCONVERSION_NONE, "", &CollectFactoryLog));
+				Assert::IsTrue(Contains(g_factoryLog, "without VP-V extension attach"), L"unattached DLL must log unattached Original lock");
+				Assert::IsTrue(Contains(g_factoryLog, "Original pathway"), L"unattached DLL must report Original pathway lock");
+				Assert::IsTrue(Contains(g_factoryLog, "rejected a null renderer callback"), L"null callback must still be rejected");
+				// Unattached valid callback succeeds strictly on Original pathway with VP-V extensions blocked.
+				NoopRendererCallback callback;
+				g_factoryLog.clear();
+				std::unique_ptr<IVideoRenderer> unattachedRenderer(create(&callback, 1, nullptr, nullptr, true, 4,
+					VideoConversionOverride::VIDEOCONVERSION_NONE, "", &CollectFactoryLog));
+				Assert::IsNotNull(unattachedRenderer.get(), L"unattached caller must succeed on Bill's Original pathway");
+				Assert::IsTrue(Contains(g_factoryLog, "without VP-V extension attach"));
+				Assert::IsNull(Vpv::QueryExtension(unattachedRenderer.get(), Vpv::IVpvStatus::Iid()),
+					L"unattached renderer must block IVpvStatus extension");
+				Assert::IsNull(Vpv::Query<Vpv::IVpvStatus>(unattachedRenderer.get()),
+					L"unattached renderer must block Vpv::Query<IVpvStatus>");
+				Assert::IsNull(Vpv::QueryExtension(unattachedRenderer.get(), Vpv::IVpvModules::Iid()),
+					L"unattached renderer must block IVpvModules extension");
+				Assert::IsNull(Vpv::QueryExtension(unattachedRenderer.get(), Vpv::IVpvActivityToast::Iid()),
+					L"unattached renderer must block IVpvActivityToast extension");
+				VideoStateComPtr validState = new VideoState();
+				validState->valid = true;
+				validState->displayMode = std::make_shared<DisplayMode>(320, 180, false, 60000, 1001);
+				validState->videoFrameEncoding = VideoFrameEncoding::BGRA_8BIT;
+				validState->eotf = EOTF::SDR;
+				validState->colorspace = ColorSpace::REC_709;
+				Assert::IsTrue(unattachedRenderer->OnVideoState(validState),
+					L"unattached renderer must handle OnVideoState cleanly on Bill's Original pathway");
+				// Negative/Positive control: attaching with kVpvExtensionAbi unlocks VP-V extensions on subsequent
+				// renderers while the pre-existing unattached renderer remains locked on Bill's Original pathway.
+				Assert::IsTrue(attach(Vpv::kVpvExtensionAbi), L"positive control: matching ABI attaches");
+				Assert::IsNull(Vpv::QueryExtension(unattachedRenderer.get(), Vpv::IVpvStatus::Iid()),
+					L"existing unattached renderer must remain locked even after later VpvAttach");
+				Assert::IsTrue(unattachedRenderer->OnVideoState(validState),
+					L"existing unattached renderer must remain consistent across OnVideoState after later VpvAttach");
+				VideoStateComPtr missingState = new VideoState();
+				missingState->valid = false;
+				Assert::IsFalse(unattachedRenderer->OnVideoState(missingState),
+					L"transitioning from valid to invalid VideoState must still request rebuild per Bill's Original contract");
+				unattachedRenderer.reset();
+				g_factoryLog.clear();
+				std::unique_ptr<IVideoRenderer> attachedRenderer(create(&callback, 2, nullptr, nullptr, true, 4,
+					VideoConversionOverride::VIDEOCONVERSION_NONE, "", &CollectFactoryLog));
+				Assert::IsNotNull(attachedRenderer.get(), L"attached caller constructs renderer");
+				Assert::IsFalse(Contains(g_factoryLog, "without VP-V extension attach"), L"attached DLL must not log unattached lock");
+				Assert::IsNotNull(Vpv::QueryExtension(attachedRenderer.get(), Vpv::IVpvStatus::Iid()),
+					L"attached renderer must expose IVpvStatus extension");
+				Assert::IsNotNull(Vpv::Query<Vpv::IVpvStatus>(attachedRenderer.get()),
+					L"attached renderer must expose Vpv::Query<IVpvStatus>");
+				Assert::IsNotNull(Vpv::QueryExtension(attachedRenderer.get(), Vpv::IVpvModules::Iid()),
+					L"attached renderer must expose IVpvModules extension");
+				Assert::IsNotNull(Vpv::QueryExtension(attachedRenderer.get(), Vpv::IVpvActivityToast::Iid()),
+					L"attached renderer must expose IVpvActivityToast extension");
+				attachedRenderer.reset();
+				create(nullptr, 1, nullptr, nullptr, true, 4, VideoConversionOverride::VIDEOCONVERSION_NONE, "", nullptr);   // drop the test's log sink
+			}
+			// Structural cross-thread invariant: m_renderThread OnSettingsLoaded & PrepareGpuDevice keep lock sticky.
+			const std::string hostAccess = SettingsTestSupport::ReadFile(
+				SettingsTestSupport::RepoRoot() + "src\\VP-V\\host\\LvrHostAccess.inl");
+			Assert::IsFalse(hostAccess.empty(), L"LvrHostAccess.inl readable");
+			Assert::IsTrue(hostAccess.find("!Vpv::IsAttached()") != std::string::npos,
+				L"OnSettingsLoaded/PrepareGpuDevice must enforce silent !Vpv::IsAttached() across m_renderThread");
+			Assert::IsTrue(hostAccess.find("s.unattachedOriginalLock.load(std::memory_order_acquire) ||") != std::string::npos,
+				L"PrepareGpuDevice must keep s.unattachedOriginalLock sticky instead of overwriting from TLS");
+		}
+
+		TEST_METHOD(TheExportNameIsTheDocumentedOne)
+		{
+			Assert::AreEqual(std::string("VideoProcessorLibplaceboVpvAbi"), std::string(Vpv::kVpvAbiExport));
+			Assert::AreEqual(std::string("VideoProcessorLibplaceboVpvAttach"), std::string(Vpv::kVpvAttachExport));
+			Assert::AreEqual(std::string("VideoProcessorLibplaceboVpvQueryExtension"), std::string(Vpv::kVpvQueryExtensionExport));
+			Assert::AreEqual(uint32_t(2), Vpv::kVpvExtensionAbi);
+		}
+
+		TEST_METHOD(TheBuiltRendererDllsPassTheGuard)
+		{
+			HMODULE testModule = nullptr;
+			Assert::IsTrue(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&Matching), &testModule) != FALSE);
+			wchar_t modulePath[MAX_PATH] = {};
+			GetModuleFileNameW(testModule, modulePath, MAX_PATH);
+			const std::wstring fullPath(modulePath);
+			const std::wstring root = fullPath.substr(0, fullPath.find_last_of(L"\\/"));
+			for (const bool beta : { false, true })
+			{
+				const std::wstring pluginPath = SettingsTestSupport::ResolveBesideOrParentW(root,
+					std::wstring(OptionalRendererLayout::DirectoryName(beta)) + L"\\" + OptionalRendererLayout::PluginFileName(beta));
+				HMODULE plugin = LoadLibraryExW(pluginPath.c_str(), nullptr,
+					LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+				Assert::IsNotNull(plugin, L"Build the Release renderer DLLs before this test");
+				std::string reason;
+				bool ok = Vpv::PluginGuard::Check(plugin, reason);
+				if (ok) ok = Vpv::PluginGuard::Attach(plugin, reason);
+				const auto getAbi = reinterpret_cast<Vpv::VpvAbiFn>(GetProcAddress(plugin, Vpv::kVpvAbiExport));
+				const auto getApi = reinterpret_cast<VideoProcessorLibplaceboGetApiVersionFn>(
+					GetProcAddress(plugin, VP_LIBPLACEBO_VERSION_EXPORT));
+				const uint32_t abi = getAbi ? getAbi() : 0;
+				const uint32_t api = getApi ? getApi() : 0;
+				FreeLibrary(plugin);
+				Assert::IsTrue(ok, std::wstring(reason.begin(), reason.end()).c_str());
+				Assert::AreEqual(Vpv::kVpvExtensionAbi, abi);
+				Assert::AreEqual(VP_LIBPLACEBO_PLUGIN_API_VERSION, api, L"the DLL reports Bill's number");
+			}
+		}
+
+		// Audit #861 m2 / Stage C §7: pair sibling vpv.cfg ([vpv] pipeline_original_pathway: on)
+		// with an attached renderer and verify Vpv::QueryExtension remains live while Original-pathway
+		// settings & queue behavior match Bill's untouched defaults (with VP-V pathway negative control).
+		TEST_METHOD(AttachedRendererWithOriginalPathwaySidecarEnforcesOriginalPathway)
+		{
+			struct LatchReset
+			{
+				LatchReset() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+				~LatchReset() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+			} latchReset;
+
+			const std::string billHost =
+				"[general]\n"
+				"persist_profile_selection: false\n"
+				"[vprenderer.Default]\n"
+				"quality: high\n"
+				"chroma_upscaler: bicubic\n"
+				"dithering: blue_noise\n"
+				"[queue.Normal]\n"
+				"target_frames: 3\n";
+			const std::string sharedVpvSettings =
+				"[vprenderer.Default]\n"
+				"chroma_upscaler: catmull_rom\n"
+				"dithering: error_diffusion_floyd_steinberg\n"
+				"deband_vp: on\n"
+				"source_geometry_detect: conventional\n"
+				"[queue.Normal]\n"
+				"low_latency_path: on\n"
+				"target_latency_ms: 250\n";
+
+			SettingsTestSupport::ScopedSplitConfigDir origCfg(
+				"vp-pluginguard-orig", billHost,
+				"[vpv]\npipeline_original_pathway: on\n" + sharedVpvSettings);
+			SettingsTestSupport::ScopedSplitConfigDir vpvCfg(
+				"vp-pluginguard-vpv", billHost,
+				"[vpv]\npipeline_original_pathway: off\n" + sharedVpvSettings);
+
+			const std::string dllPath = SettingsTestSupport::ResolveBesideOrParent(
+				SettingsTestSupport::Here(), "vprenderer\\VideoProcessorVPRenderer.dll");
+			HMODULE plugin = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+			struct DllGuard { HMODULE m; ~DllGuard() { if (m) FreeLibrary(m); } } dllGuard{ plugin };
+			Assert::IsNotNull(plugin, L"Build VideoProcessorVPRenderer.dll before this test");
+
+			std::string reason;
+			Assert::IsTrue(Vpv::PluginGuard::Check(plugin, reason), std::wstring(reason.begin(), reason.end()).c_str());
+			Assert::IsTrue(Vpv::PluginGuard::Attach(plugin, reason), std::wstring(reason.begin(), reason.end()).c_str());
+
+			const auto createFn = reinterpret_cast<VideoProcessorLibplaceboCreateRendererFn>(
+				GetProcAddress(plugin, VP_LIBPLACEBO_CREATE_EXPORT));
+			const auto destroyFn = reinterpret_cast<VideoProcessorLibplaceboDestroyRendererFn>(
+				GetProcAddress(plugin, VP_LIBPLACEBO_DESTROY_EXPORT));
+			using DumpExport = int(__cdecl*)(const char*, char*, int);
+			const auto dumpFn = reinterpret_cast<DumpExport>(
+				GetProcAddress(plugin, "VideoProcessorLibplaceboSettingsDumpForTest"));
+			Assert::IsTrue(createFn != nullptr && destroyFn != nullptr && dumpFn != nullptr,
+				L"renderer DLL must export Create, Destroy, and SettingsDumpForTest");
+
+			auto loadSnapshot = [](const std::string& hostPath) -> std::shared_ptr<const UnifiedProfileRuntime::Snapshot> {
+				ConfigFile cfg;
+				Assert::IsTrue(cfg.Load(hostPath, ConfigFile::ReadPolicy::Fresh), L"pure-Bill host cfg loads");
+				UnifiedProfileRuntime::Runtime runtime;
+				std::string err;
+				Assert::IsTrue(runtime.Initialize(cfg, {}, err), std::wstring(err.begin(), err.end()).c_str());
+				const auto snap = runtime.GetSnapshot();
+				Assert::IsTrue(static_cast<bool>(snap), L"snapshot created");
+				return snap;
+			};
+
+			auto dumpSettings = [&](const std::string& hostPath) -> std::string {
+				std::vector<char> buf(1 << 20);
+				const int n = dumpFn(hostPath.c_str(), buf.data(), static_cast<int>(buf.size()));
+				Assert::IsTrue(n > 0, L"SettingsDumpForTest succeeded");
+				std::string out(buf.data());
+				out.erase(std::remove(out.begin(), out.end(), '\r'), out.end());
+				return out;
+			};
+
+			VideoStateComPtr validState = new VideoState();
+			validState->valid = true;
+			validState->displayMode = std::make_shared<DisplayMode>(1920, 1080, false, 24000, 1001);
+			validState->videoFrameEncoding = VideoFrameEncoding::BGRA_8BIT;
+			validState->eotf = EOTF::SDR;
+			validState->colorspace = ColorSpace::REC_709;
+			NoopRendererCallback callback;
+
+			struct RendGuard
+			{
+				IVideoRenderer* r = nullptr;
+				VideoProcessorLibplaceboDestroyRendererFn destroy = nullptr;
+				~RendGuard() { if (r && destroy) destroy(r); }
+			};
+
+			// 1. Attached renderer + sibling vpv.cfg [vpv] pipeline_original_pathway: on.
+			{
+				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+				RendGuard origRend{ createFn(&callback, 10, nullptr, nullptr, true, 4,
+					VideoConversionOverride::VIDEOCONVERSION_NONE, origCfg.hostPath.c_str(), nullptr), destroyFn };
+				Assert::IsNotNull(origRend.r, L"attached Original-pathway renderer constructed");
+				// Attached renderer keeps extension bridge queryable (unlike unattached direct-DLL callers).
+				Assert::IsNotNull(Vpv::QueryExtension(origRend.r, Vpv::IVpvStatus::Iid()),
+					L"attached Original-pathway renderer exposes IVpvStatus via Vpv::QueryExtension");
+				Assert::IsNotNull(Vpv::Query<Vpv::IVpvModules>(origRend.r),
+					L"attached Original-pathway renderer exposes IVpvModules");
+				auto* ledExt = Vpv::Query<Vpv::IVpvLed>(origRend.r);
+				Assert::IsNotNull(ledExt, L"attached Original-pathway renderer exposes IVpvLed");
+				Assert::IsTrue(origRend.r->OnVideoState(validState));
+				const auto origSnap = loadSnapshot(origCfg.hostPath);
+				CString activeState;
+				bool restart = false, live = false;
+				Assert::IsTrue(origRend.r->ApplyApplicationState(*origSnap, activeState, restart, live));
+				Vpv::StringSink ledStatus;
+				Assert::IsTrue(ledExt->Status(ledStatus));
+				Assert::AreEqual(std::string("off"), ledStatus.text,
+					L"Original pathway must keep Dynamic Drive off");
+
+				const auto origAdvice = Vpv::ProfileQueueAdvice::ForSnapshot(*origSnap);
+				Assert::IsTrue(origAdvice.originalPathway, L"ForSnapshot sees Original pathway from sibling vpv.cfg");
+				Assert::IsFalse(origAdvice.queue.lowLatencyPath, L"Original pathway neutralises low_latency_path");
+				Assert::AreEqual(0, origAdvice.queue.targetLatencyMs, L"Original pathway neutralises target_latency_ms");
+
+				const std::string origDump = dumpSettings(origCfg.hostPath);
+				Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(origDump, "pipelineOriginalPathway"),
+					L"Original pathway latched from sibling vpv.cfg");
+				Assert::AreEqual(std::string("bicubic"), SettingsTestSupport::DescribeValue(origDump, "chromaUpscaler"),
+					L"Original pathway preserves Bill's chroma_upscaler");
+				Assert::AreEqual(std::string("blue_noise"), SettingsTestSupport::DescribeValue(origDump, "dithering"),
+					L"Original pathway preserves Bill's dithering");
+				Assert::AreEqual(std::string("off"), SettingsTestSupport::DescribeValue(origDump, "debandVp"),
+					L"Original pathway forces deband_vp off");
+				Assert::AreEqual(std::string("all"), SettingsTestSupport::DescribeValue(origDump, "sourceGeometryDetect"),
+					L"Original pathway forces source_geometry_detect to default");
+			}
+
+			// 2. Negative control: identical host VideoProcessor.cfg with sibling vpv.cfg pipeline_original_pathway: off.
+			{
+				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+				RendGuard vpvRend{ createFn(&callback, 11, nullptr, nullptr, true, 4,
+					VideoConversionOverride::VIDEOCONVERSION_NONE, vpvCfg.hostPath.c_str(), nullptr), destroyFn };
+				Assert::IsNotNull(vpvRend.r, L"attached VP-V renderer constructed");
+				Assert::IsNotNull(Vpv::QueryExtension(vpvRend.r, Vpv::IVpvStatus::Iid()),
+					L"attached VP-V renderer exposes IVpvStatus via Vpv::QueryExtension");
+				Assert::IsTrue(vpvRend.r->OnVideoState(validState));
+				const auto vpvSnap = loadSnapshot(vpvCfg.hostPath);
+				CString activeState;
+				bool restart = false, live = false;
+				Assert::IsTrue(vpvRend.r->ApplyApplicationState(*vpvSnap, activeState, restart, live));
+
+				const auto vpvAdvice = Vpv::ProfileQueueAdvice::ForSnapshot(*vpvSnap);
+				Assert::IsFalse(vpvAdvice.originalPathway, L"VP-V pathway negative control: originalPathway must be false");
+				Assert::IsTrue(vpvAdvice.queue.lowLatencyPath, L"VP-V pathway keeps low_latency_path from sibling vpv.cfg");
+				Assert::AreEqual(250, vpvAdvice.queue.targetLatencyMs, L"VP-V pathway keeps target_latency_ms from sibling vpv.cfg");
+
+				const std::string vpvDump = dumpSettings(vpvCfg.hostPath);
+				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(vpvDump, "pipelineOriginalPathway"),
+					L"VP-V pathway negative control: pipelineOriginalPathway must be 0");
+				Assert::AreEqual(std::string("catmull_rom"), SettingsTestSupport::DescribeValue(vpvDump, "chromaUpscaler"),
+					L"VP-V pathway applies chroma_upscaler from sibling vpv.cfg");
+				Assert::AreEqual(std::string("error_diffusion_floyd_steinberg"), SettingsTestSupport::DescribeValue(vpvDump, "dithering"),
+					L"VP-V pathway applies dithering from sibling vpv.cfg");
+				Assert::AreEqual(std::string("on"), SettingsTestSupport::DescribeValue(vpvDump, "debandVp"),
+					L"VP-V pathway applies deband_vp from sibling vpv.cfg");
+				Assert::AreEqual(std::string("conventional"), SettingsTestSupport::DescribeValue(vpvDump, "sourceGeometryDetect"),
+					L"VP-V pathway applies source_geometry_detect from sibling vpv.cfg");
+			}
+		}
+	};
+}

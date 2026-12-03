@@ -1,0 +1,1272 @@
+/*
+ * Copyright(C) 2026 VP-V contributors
+ * SPDX-License-Identifier: GPL-3.0-only
+ */
+// WP-14 (2026-10-25): the DV glue moved out of the renderer host (DvHostStage.h,
+// DvGpuUnpackSession.h). CPU only, no GPU device: the fallback entries each hook point engages
+// and releases, the ingress status tail, the tunnel deband skips, the Dolby-style curve switch
+// and its fallback, the trims' states (idle, calibration LUT, shader missing) and the carry of
+// "shader missing" into the next frame's curve decision, the GPU unpack session's log/fallback
+// rules. The GPU sides (trim shader parity, the unpack itself) stay with the DV GPU checks.
+#include "pch.h"
+#include <VP-V/modules/input/signal/VpvDolbyVisionMetadata.h>
+#include "CppUnitTest.h"
+
+#include <VP-V/modules/colour/display_mapping/DvHostStage.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
+#include <VP-V/modules/input/signal/DvGpuUnpackSession.h>
+#include <VP-V/segments/OutputSegments.h>
+#include <VP-V/modules/output/calibration_lut/CalibrationLutStage.h>
+#include <VP-V/modules/drive/led_measure/LedMeasurementHook.h>
+#include <VP-V/core/lib/DisplayProfile.h>
+#include <VP-V/core/lib/MappingPolicy.h>
+#include <VP-V/core/lib/SceneDescriptor.h>
+
+// Declared in DvDisplayProfileAdapter.cpp (compiled into VideoProcessor-Lib).
+DisplayProfile BuildRendererDisplayProfile(double targetNits, double renderBlackNits,
+	enum pl_color_transfer transfer, enum pl_color_primaries primaries,
+	const std::string& displayBitDepth);
+DisplayProfile EvaluateSceneDisplayProfileShadow(const SceneDescriptor& frameScene,
+	const pl_hdr_metadata& imageHdr, double targetNits, double renderBlackNits,
+	enum pl_color_transfer transfer, enum pl_color_primaries primaries,
+	const std::string& displayBitDepth,
+	uint32_t& matchLoggedSources, uint32_t& mismatchLoggedSources);
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+namespace Tests
+{
+	namespace DvHost
+	{
+		// The fallback registry as the host sees it: id -> reason while engaged.
+		struct Registry
+		{
+			std::map<std::string, std::string> engaged;
+			std::vector<std::string> released;
+			DvHostStage::Engage Engage() { return [this](const char* id, const std::string& r) { engaged[id] = r; }; }
+			DvHostStage::Release Release() { return [this](const char* id) { engaged.erase(id); released.push_back(id); }; }
+			bool Has(const char* id) const { return engaged.count(id) != 0; }
+		};
+
+		// A loader whose shader files never load (no GPU, no shaders folder in the test).
+		inline CustomHookChain::Loader NoShaders()
+		{
+			return {
+				[](const std::string&, std::string&, std::string& reason) { reason = "not found (test)"; return false; },
+				[](const std::string&) -> const pl_hook* { return nullptr; },
+				[](const pl_hook*& hook) { hook = nullptr; } };
+		}
+
+		inline VpvDolbyVisionMetadata TrimmedDm()
+		{
+			VpvDolbyVisionMetadata dm;
+			dm.valid = true;
+			dm.sourceMinPq = 62;
+			dm.sourceMaxPq = 3696;
+			dm.hasSceneMetadata = true;
+			dm.sceneMinPq = 62;
+			dm.sceneAvgPq = 1500;
+			dm.sceneMaxPq = 3000;
+			VpvDolbyVisionMetadata::Trim t;
+			t.level = 2;
+			t.targetMaxPq = 2081;   // ~100 nits
+			t.slope = 2400;
+			t.offset = 2048;
+			t.power = 2048;
+			t.chromaWeight = 2048;
+			t.saturationGain = 2048;
+			dm.trims[dm.trimCount++] = t;
+			return dm;
+		}
+
+		inline pl_frame Picture(bool dolbyVision)
+		{
+			pl_frame f{};
+			f.repr = pl_color_repr_unknown;
+			f.repr.sys = dolbyVision ? PL_COLOR_SYSTEM_DOLBYVISION : PL_COLOR_SYSTEM_BT_2020_NC;
+			f.color = pl_color_space_hdr10;
+			return f;
+		}
+
+		inline pl_frame Target(enum pl_color_transfer trc, float peakNits)
+		{
+			pl_frame f{};
+			f.color.primaries = PL_COLOR_PRIM_BT_2020;
+			f.color.transfer = trc;
+			f.color.hdr.max_luma = peakNits;
+			return f;
+		}
+
+		// A loader whose files always "load" as one dummy hook (no GPU): counts the emitted hooks.
+		inline const pl_hook* DummyHook()
+		{
+			// A known stage (CustomHookChain drops a hook with no //!HOOK stage).
+			static const pl_hook hook = []() { pl_hook h{}; h.stages = PL_HOOK_PRE_OUTPUT; return h; }();
+			return &hook;
+		}
+		inline CustomHookChain::Loader DummyShaders()
+		{
+			return {
+				[](const std::string&, std::string& source, std::string&) { source = "//!HOOK MAIN\n"; return true; },
+				[](const std::string&) -> const pl_hook* { return DummyHook(); },
+				[](const pl_hook*& hook) { hook = nullptr; } };
+		}
+
+		// The value of a named shader parameter, or nullptr when the list does not carry it.
+		inline const double* Param(const DvHostStage::ParameterList& list, const char* name)
+		{
+			for (const auto& entry : list)
+				if (std::strcmp(entry.first, name) == 0)
+					return &entry.second;
+			return nullptr;
+		}
+		inline double ParamOr(const DvHostStage::ParameterList& list, const char* name, double missing)
+		{
+			const double* v = Param(list, name);
+			return v ? *v : missing;
+		}
+
+		// One render frame as the host runs it (group D): DvHostStage phase 1, the S2 output
+		// segment collecting (the ONE emitter of the trims hook), DvHostStage phase 2.
+		struct Run
+		{
+			std::string mode = "libplacebo";
+			bool trims = true;
+			std::string curve = "bt2390";
+			std::string folder;
+			bool colourRuns = true;
+			int trimsSlot = -1;                          // -1: the dm_trims slot follows colourRuns; 0 / 1: forced off / on (GEM-004)
+			DvHostStage::ParameterList lastParams;       // the trims parameters phase 1 handed to the segment this frame
+			bool lastTrimsWanted = false;
+			VideoState state;
+			size_t trimsHooks = 0;                       // the segment's count this frame
+			std::vector<PipelineSlots::Id> tags;         // the slots the segment tagged this frame
+
+			void Frame(DvHostStage& stage, const pl_frame& image, const pl_frame& target,
+				const VpvDolbyVisionMetadata* dm, pl_color_map_params& params, std::vector<const pl_hook*>& hooks)
+			{
+				CustomHookChain::TemplateValues templates;
+				OutputSegments::ColourFrame colourFrame;
+				std::vector<const pl_hook*> user;
+				colourFrame.userPreOutput = &user;
+				const bool trimsRuns = trimsSlot < 0 ? colourRuns : trimsSlot != 0;
+				stage.PrepareToneAndTrims({ mode, trims, curve, folder, colourRuns, image, target, dm, 2.4, state, nullptr, 1, trimsRuns },
+					params, templates, colourFrame.dvTrims, colourFrame.dv);
+				lastParams = colourFrame.dv;
+				lastTrimsWanted = colourFrame.dvTrims;
+				CustomHookChain::Chain tone(NoShaders()), comp(NoShaders());
+				LedDrive::MeasurementHook measure;
+				CalibrationLutStage::Hook lut;
+				OutputSegments::OutputColourSegment s2(tone, stage.TrimsHook(), measure, comp, lut);
+				PipelineSlots::Registry registry;
+				registry.SetEnabled(PipelineSlots::Id::ColourDmTrims, trimsRuns);
+				registry.SetEnabled(PipelineSlots::Id::ColourDmCurve, colourRuns);
+				tags.clear();
+				const OutputSegments::ColourCounts counts = s2.Collect(colourFrame, registry, hooks,
+					[this, &hooks](size_t start, PipelineSlots::Id slot) { for (size_t i = start; i < hooks.size(); ++i) tags.push_back(slot); });
+				trimsHooks = counts.dvTrims;
+				stage.FinishTrims(counts.dvTrims);
+			}
+		};
+	}
+
+	TEST_CLASS(DvHostStageTests)
+	{
+	public:
+		TEST_METHOD(MetadataHoldEngagesAndOutsideATunnelEverythingIsReleased)
+		{
+			using namespace DvHost;
+			Registry reg;
+			DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
+			VpvDolbyVisionMetadata dm = TrimmedDm();
+			dm.reusedPreviousDm = true;
+			dm.dmHoldPhase = static_cast<uint8_t>(DvMetadataHold::Phase::Held);
+			stage.OnTunnelState(true, &dm);
+			Assert::IsTrue(reg.Has("DV metadata"));
+			Assert::AreEqual(std::string("packet rejected: the previous picture's DM held"), reg.engaged["DV metadata"]);
+			stage.OnTunnelState(true, nullptr);   // no payload: released
+			Assert::IsFalse(reg.Has("DV metadata"));
+			reg.released.clear();
+			stage.OnTunnelState(false, &dm);       // outside a tunnel: the tunnel's entries released
+			Assert::IsFalse(reg.Has("DV metadata"));
+			for (const char* id : { "Dolby Vision metadata", "Dolby Vision source range", "Dolby Vision scene metadata", "Dolby Vision trims" })
+				Assert::IsTrue(std::find(reg.released.begin(), reg.released.end(), id) != reg.released.end());
+		}
+
+		TEST_METHOD(DebandSkipsOnlyOnTunnelPicturesAndShowInTheIngressLine)
+		{
+			using namespace DvHost;
+			Registry reg;
+			DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
+			VpvDolbyVisionMetadata dm;
+			Assert::AreEqual(std::string("; DV trims: off; DV tone mapping: libplacebo"), stage.IngressSuffix(dm));
+			std::string debandState;
+			Assert::IsFalse(stage.SkipVpDeband(false, true, debandState));
+			Assert::IsTrue(debandState.empty());
+			Assert::IsFalse(reg.Has("VP deband"));
+			Assert::IsFalse(stage.SkipVpDeband(true, false, debandState));   // VP deband off, or repair.deband off
+			Assert::IsTrue(debandState.empty() && !reg.Has("VP deband"), L"slot / deband off: no entry, no state");
+			Assert::IsTrue(stage.SkipVpDeband(true, true, debandState));
+			Assert::IsTrue(reg.Has("VP deband"));
+			Assert::IsFalse(debandState.empty());
+			Assert::IsFalse(stage.SkipPlaneDeband(true, true, false));   // no deband requested
+			Assert::IsFalse(stage.SkipPlaneDeband(true, false, true));
+			Assert::IsFalse(stage.SkipPlaneDeband(false, true, true), L"dv_tunnel_fixes off (Original pathway): Bill's deband kept");
+			Assert::AreEqual(std::string("; DV trims: off; DV tone mapping: libplacebo; VP deband off on the tunnel (12-bit IPT; no deband after decode yet)"),
+				stage.IngressSuffix(dm), L"fixes off: no plane-deband note");
+			Assert::IsTrue(stage.SkipPlaneDeband(true, true, true));
+			const std::string tail = stage.IngressSuffix(dm);
+			Assert::IsTrue(tail.find("libplacebo and VP deband off on the tunnel") != std::string::npos);
+			Assert::IsFalse(stage.SkipVpDeband(false, true, debandState));
+			Assert::IsFalse(reg.Has("VP deband"));
+		}
+
+		TEST_METHOD(NonDolbyVisionPictureLeavesTheCurveAndIdlesTheTrims)
+		{
+			using namespace DvHost;
+			Registry reg;
+			DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
+			Run run;
+			run.mode = "dolby_style";
+			pl_color_map_params params = pl_color_map_default_params;
+			params.tone_mapping_function = &pl_tone_map_spline;
+			std::vector<const pl_hook*> hooks;
+			const VpvDolbyVisionMetadata dm = TrimmedDm();
+			run.Frame(stage, Picture(false), Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			Assert::IsTrue(params.tone_mapping_function == &pl_tone_map_spline, L"no DV picture: the configured curve");
+			Assert::IsTrue(hooks.empty());
+			Assert::IsFalse(reg.Has("DV tone mapping"));
+			Assert::IsFalse(reg.Has("Dolby Vision trims"));
+			Assert::AreEqual(std::string("DV trims: none"), stage.TrimsStatus());
+		}
+
+		TEST_METHOD(DolbyStyleRunsOnADolbyVisionPictureAndFallsBackVisiblyWithALut)
+		{
+			using namespace DvHost;
+			Registry reg;
+			DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
+			Run run;
+			run.mode = "dolby_style";
+			run.trims = false;
+			pl_color_map_params params = pl_color_map_default_params;
+			params.tone_mapping_function = &pl_tone_map_spline;
+			std::vector<const pl_hook*> hooks;
+			const VpvDolbyVisionMetadata dm = TrimmedDm();
+			const pl_frame image = Picture(true);
+			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			Assert::IsTrue(params.tone_mapping_function == &DvDolbyStyle::Function(), L"the Dolby-style curve");
+			Assert::IsFalse(reg.Has("DV tone mapping"));
+			// A calibration LUT: bt2390, listed.
+			pl_frame lutTarget = Target(PL_COLOR_TRC_PQ, 100.0f);
+			static const int dummy = 0;
+			lutTarget.lut = reinterpret_cast<const pl_custom_lut*>(&dummy);
+			hooks.clear();
+			run.Frame(stage, image, lutTarget, &dm, params, hooks);
+			Assert::IsTrue(params.tone_mapping_function == &pl_tone_map_bt2390);
+			Assert::IsTrue(reg.Has("DV tone mapping"));
+			Assert::AreEqual(std::string("a calibration LUT is active: bt2390"), reg.engaged["DV tone mapping"]);
+			// libplacebo mode again: the configured curve comes back, the entry goes.
+			run.mode = "libplacebo";
+			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			Assert::IsTrue(params.tone_mapping_function == &pl_tone_map_spline);
+			Assert::IsFalse(reg.Has("DV tone mapping"));
+		}
+
+		// C4 chkfix (N3 fallback coverage, ADR-0001 no silent fallbacks): the Dolby-style curve running without the L1
+		// scene values (mid-range fallback) is listed under its own entry while it lasts, not only logged; released when
+		// the values arrive, when the curve does not run (a LUT fallback, libplacebo mode) and with the slot off.
+		TEST_METHOD(DolbyStyleWithoutSceneValuesIsListedNotOnlyLogged)
+		{
+			using namespace DvHost;
+			Registry reg;
+			DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
+			Run run;
+			run.mode = "dolby_style";
+			run.trims = false;
+			pl_color_map_params params = pl_color_map_default_params;
+			std::vector<const pl_hook*> hooks;
+			const VpvDolbyVisionMetadata dm = TrimmedDm();
+			pl_frame image = Picture(true);
+			image.color.hdr.max_pq_y = 0.0f;
+			image.color.hdr.avg_pq_y = 0.0f;
+			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			Assert::IsTrue(params.tone_mapping_function == &DvDolbyStyle::Function(), L"the Dolby-style curve runs");
+			Assert::IsTrue(reg.Has("DV tone mapping scene values"), L"no L1 values: listed");
+			Assert::AreEqual(std::string("L1 missing: the Dolby-style curve uses mid-range scene values"), reg.engaged["DV tone mapping scene values"]);
+			Assert::IsTrue(stage.ToneStatus().find("L1 missing -> mid-range fallback") != std::string::npos, L"and in the status");
+			// One value zero is still missing.
+			image.color.hdr.max_pq_y = 3000.0f / 4095.0f;
+			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			Assert::IsTrue(reg.Has("DV tone mapping scene values"), L"avg_pq_y 0: still listed");
+			// Both values: released.
+			image.color.hdr.avg_pq_y = 1500.0f / 4095.0f;
+			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			Assert::IsFalse(reg.Has("DV tone mapping scene values"), L"L1 values present: released");
+			// Missing again, then a LUT stops the curve: released (the LUT fallback is listed instead).
+			image.color.hdr.max_pq_y = image.color.hdr.avg_pq_y = 0.0f;
+			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			Assert::IsTrue(reg.Has("DV tone mapping scene values"));
+			pl_frame lutTarget = Target(PL_COLOR_TRC_PQ, 100.0f);
+			static const int dummy = 0;
+			lutTarget.lut = reinterpret_cast<const pl_custom_lut*>(&dummy);
+			run.Frame(stage, image, lutTarget, &dm, params, hooks);
+			Assert::IsFalse(reg.Has("DV tone mapping scene values"), L"the curve does not run: not listed");
+			Assert::IsTrue(reg.Has("DV tone mapping"));
+			// libplacebo mode and the slot off: never listed.
+			run.mode = "libplacebo";
+			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			Assert::IsFalse(reg.Has("DV tone mapping scene values"), L"libplacebo mode: not listed");
+			run.mode = "dolby_style";
+			run.colourRuns = false;
+			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			Assert::IsTrue(reg.engaged.empty(), L"slot off: nothing listed");
+		}
+
+		TEST_METHOD(TrimsListTheirFallbacksAndAMissingShaderStopsTheDolbyStyleCurve)
+		{
+			using namespace DvHost;
+			Registry reg;
+			DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
+			Run run;
+			pl_color_map_params params = pl_color_map_default_params;
+			std::vector<const pl_hook*> hooks;
+			const VpvDolbyVisionMetadata dm = TrimmedDm();
+			const pl_frame image = Picture(true);
+			// A calibration LUT: the trims cannot act - listed with the reason.
+			pl_frame lutTarget = Target(PL_COLOR_TRC_PQ, 100.0f);
+			static const int dummy = 0;
+			lutTarget.lut = reinterpret_cast<const pl_custom_lut*>(&dummy);
+			run.Frame(stage, image, lutTarget, &dm, params, hooks);
+			Assert::IsTrue(reg.Has("Dolby Vision trims"));
+			Assert::AreEqual(std::string("off with a calibration LUT (it would act after the LUT)"), reg.engaged["Dolby Vision trims"]);
+			// PQ output, no LUT: the L2 trim applies, but the shader does not load here.
+			hooks.clear();
+			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			Assert::IsTrue(hooks.empty());
+			Assert::IsTrue(reg.Has("Dolby Vision trims"));
+			Assert::AreEqual(0, reg.engaged["Dolby Vision trims"].compare(0, 11, "NOT applied"));
+			Assert::AreEqual(std::string("DV trims: L2"), stage.TrimsStatus());
+			const DvDolbyStyle::ReferenceConditions& rc = stage.ReferenceConditions();
+			Assert::IsFalse(rc.dolbyStyleCurve);
+			Assert::AreEqual(std::string("bt2390"), rc.curve);
+			// The next frame asks for the Dolby-style curve: the missing trims shader stops it, visibly.
+			run.mode = "dolby_style";
+			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			Assert::IsTrue(reg.Has("DV tone mapping"));
+			Assert::AreEqual(std::string("shaders/DV trims.glsl did not load: bt2390 + trims"), reg.engaged["DV tone mapping"]);
+			Assert::IsTrue(params.tone_mapping_function == &pl_tone_map_bt2390);
+			// Trims off: the trims entry is released and the status says off.
+			run.trims = false;
+			run.mode = "libplacebo";
+			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			Assert::IsFalse(reg.Has("Dolby Vision trims"));
+			Assert::AreEqual(std::string("DV trims: off"), stage.TrimsStatus());
+		}
+
+		// Audit M-3 (2026-10-25): the reference conditions follow every DV picture with DM, with the
+		// trims off too (the CAM16 stage needs the curve and the mastering display either way).
+		TEST_METHOD(ReferenceConditionsFollowDolbyVisionPicturesWithTrimsOff)
+		{
+			using namespace DvHost;
+			Registry reg;
+			DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
+			Assert::IsFalse(stage.ReferenceConditions().valid);
+			Run run;
+			run.trims = false;
+			pl_color_map_params params = pl_color_map_default_params;
+			std::vector<const pl_hook*> hooks;
+			const VpvDolbyVisionMetadata dm = TrimmedDm();
+			run.Frame(stage, Picture(true), Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			const DvDolbyStyle::ReferenceConditions& rc = stage.ReferenceConditions();
+			Assert::IsTrue(rc.valid);
+			Assert::IsFalse(rc.trimApplied);
+			Assert::AreEqual(std::string("bt2390"), rc.curve);
+			Assert::IsTrue(rc.masteringPeakNits > 1000.0, L"the DM's source range (L0) when there is no L6");
+			// A non-DV picture clears the record: CAM16 must not keep the last DV title's L6/L9/L11
+			// (bug hunt 37 S10).
+			run.Frame(stage, Picture(false), Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			Assert::IsFalse(stage.ReferenceConditions().valid);
+		}
+
+		// Owner rule (2026-10-25): colour.sdr_tone_shape switched off (pipeline_slots_off, Original
+		// pathway) = byte-identical to no slot: no hook, the configured curve, nothing listed - with
+		// dolby_style and dv_trims requested on a DV picture. On again: both act again.
+		TEST_METHOD(SlotOffIsOffNotAFallback)
+		{
+			using namespace DvHost;
+			Registry reg;
+			DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
+			Run run;
+			run.mode = "dolby_style";
+			run.trims = true;
+			run.colourRuns = false;
+			pl_color_map_params params = pl_color_map_default_params;
+			params.tone_mapping_function = &pl_tone_map_spline;
+			std::vector<const pl_hook*> hooks;
+			const VpvDolbyVisionMetadata dm = TrimmedDm();
+			const pl_frame image = Picture(true);
+			for (int k = 0; k < 3; ++k)
+				run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			Assert::IsTrue(params.tone_mapping_function == &pl_tone_map_spline, L"slot off: the configured curve");
+			Assert::IsTrue(hooks.empty(), L"slot off: no hook");
+			Assert::IsTrue(reg.engaged.empty(), L"slot off: nothing under Fallbacks engaged");
+			Assert::AreEqual(std::string("DV tone mapping: libplacebo (bt2390)"), stage.ToneStatus());
+			run.colourRuns = true;
+			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			Assert::IsTrue(reg.Has("Dolby Vision trims"), L"slot on: the trims act (here: shader missing, listed)");
+			run.colourRuns = false;
+			hooks.clear();
+			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			Assert::IsTrue(reg.engaged.empty() && hooks.empty(), L"off again: released");
+			Assert::IsTrue(params.tone_mapping_function == &pl_tone_map_spline);
+		}
+
+		// Group D (2026-10-25): the S2 output segment is the ONE emitter of the DV trims hook. Per frame
+		// exactly one trims hook, tagged to colour.sdr_tone_shape, recorded once as a segment member
+		// (what output_segments_merged fuses at draw time - the fused render itself is GPU-only,
+		// OutputSegmentsGpuTests); none with the slot off; DvHostStage itself pushes nothing.
+		TEST_METHOD(TrimsHookExactlyOncePerFrameAndNoneWithTheSlotOff)
+		{
+			using namespace DvHost;
+			Registry reg;
+			DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
+			Run run;
+			pl_color_map_params params = pl_color_map_default_params;
+			const VpvDolbyVisionMetadata dm = TrimmedDm();
+			const pl_frame image = Picture(true);
+			for (int frame = 0; frame < 4; ++frame)
+			{
+				std::vector<const pl_hook*> hooks;
+				run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+				Assert::AreEqual<size_t>(1, run.trimsHooks, L"one trims hook from the segment");
+				Assert::AreEqual<ptrdiff_t>(1, std::count(hooks.begin(), hooks.end(), DummyHook()), L"exactly once in the frame");
+				Assert::IsTrue(run.tags.size() == 1 && run.tags[0] == PipelineSlots::Id::ColourDmTrims, L"tagged to its slot");
+				Assert::IsFalse(reg.Has("Dolby Vision trims"), L"active: no fallback");
+				Assert::AreEqual(std::string("DV trims: L2"), stage.TrimsStatus());
+			}
+			// Phase 1 alone never emits: the hook list stays empty without the segment.
+			{
+				OutputSegments::ColourFrame colourFrame;
+				CustomHookChain::TemplateValues templates;
+				stage.PrepareToneAndTrims({ run.mode, true, run.curve, run.folder, true, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, 2.4,
+					run.state, nullptr, 9 }, params, templates, colourFrame.dvTrims, colourFrame.dv);
+				Assert::IsTrue(colourFrame.dvTrims && !colourFrame.dv.empty(), L"the parameters go to the segment");
+				stage.FinishTrims(1);
+			}
+			run.colourRuns = false;
+			for (int frame = 0; frame < 2; ++frame)
+			{
+				std::vector<const pl_hook*> hooks;
+				run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+				Assert::AreEqual<size_t>(0, run.trimsHooks, L"slot off: no trims hook");
+				Assert::IsTrue(hooks.empty() && run.tags.empty());
+				Assert::IsTrue(reg.engaged.empty(), L"slot off: nothing listed");
+			}
+		}
+
+		// GEM-004 part 2 ([C]:97(b), AMEND: the dm_trims slot, not the colour slot): dv_trims on, a DV picture with DM, a
+		// calibration LUT, the colour slot ON but the colour.dm_trims slot OFF: the trims are OFF (F-12), not a fallback.
+		// Before the fix the trims engaged "Dolby Vision trims" (off with a calibration LUT) whatever the trims slot said.
+		TEST_METHOD(TrimsSlotOffWithALutIsOffNotAFallback)
+		{
+			using namespace DvHost;
+			Registry reg;
+			DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
+			Run run;
+			run.trims = true;
+			run.colourRuns = true;
+			run.trimsSlot = 0;   // colour.dm_trims off
+			pl_color_map_params params = pl_color_map_default_params;
+			std::vector<const pl_hook*> hooks;
+			const VpvDolbyVisionMetadata dm = TrimmedDm();
+			const pl_frame image = Picture(true);
+			pl_frame lutTarget = Target(PL_COLOR_TRC_PQ, 100.0f);
+			static const int dummy = 0;
+			lutTarget.lut = reinterpret_cast<const pl_custom_lut*>(&dummy);
+			for (int k = 0; k < 3; ++k)
+				run.Frame(stage, image, lutTarget, &dm, params, hooks);
+			Assert::IsFalse(reg.Has("Dolby Vision trims"), L"trims slot off + LUT: off, not listed as a fallback");
+			Assert::AreEqual(std::string("DV trims: off"), stage.TrimsStatus());
+			Assert::IsTrue(hooks.empty());
+			// The same without a LUT: still off, no shader-missing entry either.
+			hooks.clear();
+			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			Assert::IsFalse(reg.Has("Dolby Vision trims"), L"trims slot off, no LUT: nothing listed");
+			Assert::AreEqual(std::string("DV trims: off"), stage.TrimsStatus());
+			Assert::IsFalse(run.lastTrimsWanted, L"no trims parameters for the segment");
+			// Control: the slot back on, the same LUT: the fallback is listed with its reason.
+			run.trimsSlot = 1;
+			run.Frame(stage, image, lutTarget, &dm, params, hooks);
+			Assert::IsTrue(reg.Has("Dolby Vision trims"));
+			Assert::AreEqual(std::string("off with a calibration LUT (it would act after the LUT)"), reg.engaged["Dolby Vision trims"]);
+			// And off again: released.
+			run.trimsSlot = 0;
+			run.Frame(stage, image, lutTarget, &dm, params, hooks);
+			Assert::IsFalse(reg.Has("Dolby Vision trims"));
+		}
+
+		// GEM-009 ([C]:131): a new device loads the trims shader afresh - ReleaseHooks clears the missing-shader flag, so the
+		// Dolby-style curve is not held back by the previous device's failure. Before the fix the flag survived the release
+		// and the next frame still fell back to bt2390 + trims.
+		TEST_METHOD(ReleaseHooksClearsTheMissingShaderFlag)
+		{
+			using namespace DvHost;
+			Registry reg;
+			DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
+			Run run;
+			run.mode = "dolby_style";
+			pl_color_map_params params = pl_color_map_default_params;
+			params.tone_mapping_function = &pl_tone_map_spline;
+			std::vector<const pl_hook*> hooks;
+			const VpvDolbyVisionMetadata dm = TrimmedDm();
+			const pl_frame image = Picture(true);
+			// Frame 1: the trims shader does not load (the flag is set after the frame); frame 2: the curve is held back.
+			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			Assert::IsTrue(reg.Has("DV tone mapping"), L"precondition: the missing shader stops the Dolby-style curve");
+			Assert::IsTrue(params.tone_mapping_function == &pl_tone_map_bt2390);
+			// The device is released: the flag is cleared, so the next frame runs the Dolby-style curve again.
+			stage.ReleaseHooks();
+			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+			Assert::IsFalse(reg.Has("DV tone mapping"), L"after ReleaseHooks the curve is not held back by the old failure");
+			Assert::IsTrue(params.tone_mapping_function == &DvDolbyStyle::Function());
+		}
+
+		// S2-M1: when shaders/DV trims.glsl fails to load (NoShaders()), DvHostStage must report TrimsWillRun() == false
+		// and neutral TrimsSaturationGain() == 1.0 to CAM16 (both right after PrepareToneAndTrims - where CoreSegments.inl
+		// feeds AppearanceStage - and after FinishTrims, on frame 1 AND frame 2), while keeping the visible "NOT applied..."
+		// fallback engaged (Rule 4). The same-input negative control (DummyShaders()) proves the trim genuinely carries
+		// PeakSaturationGain == 1.25 (> 1.2) when loaded, and subsequent non-DV / trims-off frames reset both cleanly.
+		TEST_METHOD(MissingTrimsShaderReportsNoTrimAppliedAndNeutralSaturationGain)
+		{
+			using namespace DvHost;
+			VpvDolbyVisionMetadata dm = TrimmedDm();
+			dm.trims[0].slope = 2400;
+			dm.trims[0].saturationGain = 3072;   // 3072/4096 + 0.5 = 1.25 (> 1.2; non-neutral L2 saturation gain)
+			const DvTrimSelection::Selection expectedSel = DvTrimSelection::Select(dm, 100.0);
+			Assert::IsTrue(expectedSel.apply, L"test setup: L2 trim must select and apply at 100 nits");
+			const double expectedGain = DvTrimSelection::PeakSaturationGain(expectedSel.params);
+			Assert::AreEqual(1.25, expectedGain, 1e-12, L"test setup: L2 saturationGain=3072 decodes to 1.25");
+			Assert::IsTrue(expectedGain > 1.2, L"test setup: non-neutral saturation gain clearly above 1.0");
+
+			const pl_frame dvImage = Picture(true);
+			const pl_frame nonDvImage = Picture(false);
+			const pl_frame pqTarget = Target(PL_COLOR_TRC_PQ, 100.0f);
+			const std::string mode = "libplacebo";
+			const std::string curve = "bt2390";
+			const std::string folder;
+
+			// Mirrors CoreSegments.inl's two-phase sequence: CAM16 reads TrimsWillRun() and TrimsSaturationGain()
+			// immediately after PrepareToneAndTrims (before s2.Collect / FinishTrims), then we re-verify after FinishTrims.
+			auto runFrame = [&](DvHostStage& stage, const pl_frame& image, bool trimsOn, uint64_t frameCounter,
+				bool expectWillRun, double expectGain, size_t expectHooks, const wchar_t* label)
+			{
+				pl_color_map_params params = pl_color_map_default_params;
+				CustomHookChain::TemplateValues templates;
+				OutputSegments::ColourFrame colourFrame;
+				std::vector<const pl_hook*> user;
+				colourFrame.userPreOutput = &user;
+				VideoState state;
+				stage.PrepareToneAndTrims({ mode, trimsOn, curve, folder, true, image, pqTarget, &dm, 2.4, state, nullptr, frameCounter, true },
+					params, templates, colourFrame.dvTrims, colourFrame.dv);
+
+				const std::wstring prefix = std::wstring(label) + L": ";
+				if (expectWillRun)
+					Assert::IsTrue(stage.TrimsWillRun(), (prefix + L"TrimsWillRun true after PrepareToneAndTrims").c_str());
+				else
+					Assert::IsFalse(stage.TrimsWillRun(), (prefix + L"TrimsWillRun false after PrepareToneAndTrims").c_str());
+
+				if (expectGain == 1.0)
+					Assert::AreEqual(1.0, stage.TrimsSaturationGain(), 0.0, (prefix + L"neutral TrimsSaturationGain after PrepareToneAndTrims").c_str());
+				else
+				{
+					Assert::IsTrue(stage.TrimsSaturationGain() > 1.2, (prefix + L"TrimsSaturationGain > 1.2 after PrepareToneAndTrims").c_str());
+					Assert::AreEqual(expectGain, stage.TrimsSaturationGain(), 1e-12, (prefix + L"PeakSaturationGain after PrepareToneAndTrims").c_str());
+				}
+
+				CustomHookChain::Chain tone(NoShaders()), comp(NoShaders());
+				LedDrive::MeasurementHook measure;
+				CalibrationLutStage::Hook lut;
+				OutputSegments::OutputColourSegment s2(tone, stage.TrimsHook(), measure, comp, lut);
+				PipelineSlots::Registry registry;
+				registry.SetEnabled(PipelineSlots::Id::ColourDmTrims, true);
+				registry.SetEnabled(PipelineSlots::Id::ColourDmCurve, true);
+				std::vector<const pl_hook*> hooks;
+				const OutputSegments::ColourCounts counts = s2.Collect(colourFrame, registry, hooks,
+					[](size_t, PipelineSlots::Id) {});
+				Assert::AreEqual<size_t>(expectHooks, counts.dvTrims, (prefix + L"collected trims hook count").c_str());
+				stage.FinishTrims(counts.dvTrims);
+
+				if (expectWillRun)
+					Assert::IsTrue(stage.TrimsWillRun(), (prefix + L"TrimsWillRun true after FinishTrims").c_str());
+				else
+					Assert::IsFalse(stage.TrimsWillRun(), (prefix + L"TrimsWillRun false after FinishTrims").c_str());
+
+				if (expectGain == 1.0)
+					Assert::AreEqual(1.0, stage.TrimsSaturationGain(), 0.0, (prefix + L"neutral TrimsSaturationGain after FinishTrims").c_str());
+				else
+					Assert::AreEqual(expectGain, stage.TrimsSaturationGain(), 1e-12, (prefix + L"PeakSaturationGain after FinishTrims").c_str());
+			};
+
+			// Missing shader case (NoShaders()): frame 1 AND frame 2 report no trim applied and neutral 1.0 gain,
+			// while preserving the visible "NOT applied..." fallback entry (Rule 4).
+			{
+				Registry reg;
+				DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
+				Assert::IsFalse(stage.TrimsWillRun(), L"fresh stage: TrimsWillRun starts false");
+				Assert::AreEqual(1.0, stage.TrimsSaturationGain(), 0.0, L"fresh stage: TrimsSaturationGain starts neutral 1.0");
+
+				runFrame(stage, dvImage, true, 1, false, 1.0, 0, L"NoShaders frame 1");
+				Assert::IsFalse(stage.ReferenceConditions().trimApplied,
+					L"missing trims shader must not mark ReferenceConditions::trimApplied true");
+				Assert::IsTrue(reg.Has("Dolby Vision trims"), L"NoShaders frame 1: visible fallback engaged");
+				Assert::AreEqual(0, reg.engaged["Dolby Vision trims"].compare(0, 11, "NOT applied"),
+					L"NoShaders frame 1: fallback states NOT applied");
+
+				runFrame(stage, dvImage, true, 2, false, 1.0, 0, L"NoShaders frame 2");
+				Assert::IsFalse(stage.ReferenceConditions().trimApplied,
+					L"missing trims shader must not mark ReferenceConditions::trimApplied true");
+				Assert::IsTrue(reg.Has("Dolby Vision trims"), L"NoShaders frame 2: visible fallback stays engaged");
+				Assert::AreEqual(0, reg.engaged["Dolby Vision trims"].compare(0, 11, "NOT applied"),
+					L"NoShaders frame 2: fallback still states NOT applied");
+			}
+
+			// Mandatory in-test negative control (exact same DV metadata & frame with DummyShaders()):
+			// when the shader loads, TrimsWillRun() is true and TrimsSaturationGain() reports PeakSaturationGain (> 1.2).
+			// Subsequent non-DV and trims=false frames on the same stage must reset both to false / 1.0 (no stale leak).
+			{
+				Registry reg;
+				DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
+				runFrame(stage, dvImage, true, 1, true, expectedGain, 1, L"DummyShaders active DV frame 1");
+				Assert::IsTrue(stage.ReferenceConditions().trimApplied,
+					L"loaded trims shader marks ReferenceConditions::trimApplied true");
+				Assert::IsFalse(reg.Has("Dolby Vision trims"), L"DummyShaders active DV: no fallback engaged");
+
+				runFrame(stage, nonDvImage, true, 2, false, 1.0, 0, L"DummyShaders non-DV frame");
+				Assert::IsFalse(reg.Has("Dolby Vision trims"), L"DummyShaders non-DV: no fallback");
+
+				runFrame(stage, dvImage, true, 3, true, expectedGain, 1, L"DummyShaders active DV frame 3");
+				runFrame(stage, dvImage, false, 4, false, 1.0, 0, L"DummyShaders trims=false frame");
+				Assert::IsFalse(reg.Has("Dolby Vision trims"), L"DummyShaders trims=false: no fallback");
+			}
+		}
+
+		// GEM-008: the trims shader gets the OUTPUT transfer's kind (0 power, 1 BT.1886, 2 sRGB) and its parameter (the
+		// BT.1886 black offset b from ExtendedRange::DescribeTransfer with piecewise = true) next to dv_gamma. A power-law
+		// output keeps kind 0. Before the fix neither parameter existed (BT.1886 and sRGB were a pure power law).
+		TEST_METHOD(TrimsCarryTheOutputTransferKind)
+		{
+			using namespace DvHost;
+			const VpvDolbyVisionMetadata dm = TrimmedDm();
+			const pl_frame image = Picture(true);
+			pl_color_map_params params = pl_color_map_default_params;
+			struct Case { enum pl_color_transfer trc; ExtendedRange::TransferKind kind; const wchar_t* name; };
+			const Case cases[] = {
+				{ PL_COLOR_TRC_BT_1886, ExtendedRange::TransferKind::Bt1886, L"BT.1886" },
+				{ PL_COLOR_TRC_SRGB, ExtendedRange::TransferKind::Srgb, L"sRGB" },
+				{ PL_COLOR_TRC_GAMMA24, ExtendedRange::TransferKind::Power, L"gamma 2.4" },
+				{ PL_COLOR_TRC_PQ, ExtendedRange::TransferKind::Power, L"PQ" },
+			};
+			for (const Case& c : cases)
+			{
+				Registry reg;
+				DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
+				Run run;
+				pl_frame target = Target(c.trc, 100.0f);
+				target.color.hdr.min_luma = 0.05f;   // a non-zero black: the BT.1886 offset b is then non-zero
+				std::vector<const pl_hook*> hooks;
+				run.Frame(stage, image, target, &dm, params, hooks);
+				const std::wstring name = c.name;
+				Assert::IsTrue(run.lastTrimsWanted, (name + L": the trims act").c_str());
+				const double* kind = Param(run.lastParams, "dv_trc_kind");
+				const double* param = Param(run.lastParams, "dv_trc_param");
+				Assert::IsNotNull(kind, (name + L": dv_trc_kind is pushed").c_str());
+				Assert::IsNotNull(param, (name + L": dv_trc_param is pushed").c_str());
+				Assert::AreEqual(static_cast<double>(static_cast<int>(c.kind)), *kind, 0.0, (name + L": the transfer kind").c_str());
+				if (c.kind == ExtendedRange::TransferKind::Bt1886)
+				{
+					pl_color_space display = target.color;
+					pl_color_space_infer(&display);
+					ExtendedRange::Transfer expected{};
+					Assert::IsTrue(ExtendedRange::DescribeTransfer(display, true, expected));
+					Assert::AreEqual(static_cast<double>(expected.param), *param, 0.0, L"BT.1886 b from the inferred display");
+					Assert::IsTrue(*param > 0.0, L"a non-zero black gives a non-zero b");
+				}
+				else
+					Assert::AreEqual(0.0, *param, 0.0, (name + L": no parameter").c_str());
+				if (c.trc == PL_COLOR_TRC_GAMMA24)
+					Assert::AreEqual(2.4, ParamOr(run.lastParams, "dv_gamma", -1.0), 0.0, L"dv_gamma stays the power-law gamma");
+			}
+		}
+
+		// GEM-012 (AMEND): the per-pixel constants the shader used to recompute for every pixel are host parameters, from the
+		// CPU reference's own maths: dv_peak_pq = PQ(display peak) and dv_near_black_nits = NitsFromPq(64 / 4095) (the CPU
+		// reference's near-black threshold, NOT a truncated literal). Before the fix neither parameter was pushed.
+		TEST_METHOD(TrimsParametersCarryThePeakPqAndNearBlackNits)
+		{
+			using namespace DvHost;
+			const VpvDolbyVisionMetadata dm = TrimmedDm();
+			const pl_frame image = Picture(true);
+			pl_color_map_params params = pl_color_map_default_params;
+			for (const float peak : { 100.0f, 120.0f })
+			{
+				Registry reg;
+				DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
+				Run run;
+				std::vector<const pl_hook*> hooks;
+				run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, peak), &dm, params, hooks);
+				Assert::IsTrue(run.lastTrimsWanted, L"the trims act");
+				const double* peakPq = Param(run.lastParams, "dv_peak_pq");
+				const double* nearBlack = Param(run.lastParams, "dv_near_black_nits");
+				Assert::IsNotNull(peakPq, L"dv_peak_pq is pushed");
+				Assert::IsNotNull(nearBlack, L"dv_near_black_nits is pushed");
+				Assert::AreEqual(DvMath::PqFromNits(peak), *peakPq, 0.0, L"the PQ code of the display peak");
+				Assert::AreEqual(static_cast<double>(peak), ParamOr(run.lastParams, "dv_peak_nits", -1.0), 0.0, L"dv_peak_nits is the display peak");
+				Assert::AreEqual(DvMath::NitsFromPq(64.0 / 4095.0), *nearBlack, 0.0, L"the CPU reference's near-black threshold, exactly");
+				Assert::AreEqual(DvMath::NitsFromPq(DolbyVisionTrims::kNearBlackPq), *nearBlack, 0.0);
+			}
+		}
+
+		// GEM-016 ([C]:171): kr / kg / kb and the ICtCp matrices are cached keyed by display.primaries (and the ICtCp switch).
+		// A primaries switch must be followed, and a frame after the switch must carry exactly what a stage that never saw the
+		// old primaries computes: the cache never serves a stale value.
+		TEST_METHOD(CachedPrimariesFollowAPrimariesSwitch)
+		{
+			using namespace DvHost;
+			const VpvDolbyVisionMetadata dm = TrimmedDm();
+			const pl_frame image = Picture(true);
+			pl_color_map_params params = pl_color_map_default_params;
+			pl_frame bt2020 = Target(PL_COLOR_TRC_PQ, 100.0f), bt709 = bt2020;
+			bt709.color.primaries = PL_COLOR_PRIM_BT_709;
+			auto frame = [&](DvHostStage& stage, const char* mode, const pl_frame& target)
+			{
+				Run run;
+				run.mode = mode;
+				std::vector<const pl_hook*> hooks;
+				run.Frame(stage, image, target, &dm, params, hooks);
+				Assert::IsTrue(run.lastTrimsWanted, L"the trims act");
+				return run.lastParams;
+			};
+			auto same = [](const DvHostStage::ParameterList& a, const DvHostStage::ParameterList& b)
+			{
+				if (a.size() != b.size()) return false;
+				for (size_t i = 0; i < a.size(); ++i)
+					if (std::strcmp(a[i].first, b[i].first) != 0 || a[i].second != b[i].second) return false;
+				return true;
+			};
+			for (const char* mode : { "libplacebo", "dolby_style" })
+			{
+				Registry regFresh, regCached;
+				DvHostStage fresh(DummyShaders(), regFresh.Engage(), regFresh.Release());
+				const DvHostStage::ParameterList want709 = frame(fresh, mode, bt709);
+				DvHostStage cached(DummyShaders(), regCached.Engage(), regCached.Release());
+				const DvHostStage::ParameterList first2020 = frame(cached, mode, bt2020);
+				Assert::IsFalse(same(first2020, want709), L"the two primaries give different parameters");
+				const double* krA = Param(first2020, "dv_kr");
+				const double* krB = Param(want709, "dv_kr");
+				Assert::IsTrue(krA && krB && *krA != *krB, L"dv_kr differs between BT.2020 and BT.709");
+				// The reference value for BT.709, from the same maths the stage uses.
+				{
+					const pl_raw_primaries* prim = pl_raw_primaries_get(PL_COLOR_PRIM_BT_709);
+					const double red[2] = { prim->red.x, prim->red.y }, green[2] = { prim->green.x, prim->green.y };
+					const double blue[2] = { prim->blue.x, prim->blue.y }, white[2] = { prim->white.x, prim->white.y };
+					double kr = 0, kg = 0, kb = 0;
+					DolbyVisionTrims::LuminanceWeights(red, green, blue, white, kr, kg, kb);
+					Assert::AreEqual(kr, *krB, 1e-15, L"dv_kr is the BT.709 luminance weight");
+					Assert::AreEqual(kb, ParamOr(want709, "dv_kb", -1.0), 1e-15, L"dv_kb is the BT.709 luminance weight");
+				}
+				const DvHostStage::ParameterList after = frame(cached, mode, bt709);
+				Assert::IsTrue(same(after, want709), L"after the switch: identical to a stage that never saw BT.2020");
+				const DvHostStage::ParameterList back = frame(cached, mode, bt2020);
+				Assert::IsTrue(same(back, first2020), L"switching back restores the BT.2020 values");
+				const DvHostStage::ParameterList steady = frame(cached, mode, bt2020);
+				Assert::IsTrue(same(steady, first2020), L"a steady frame (cache hit) repeats the values");
+			}
+			// The ICtCp switch is part of the key: the same primaries, the Dolby-style curve on, then off.
+			Registry reg;
+			DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
+			const DvHostStage::ParameterList plain = frame(stage, "libplacebo", bt709);
+			const DvHostStage::ParameterList ictcp = frame(stage, "dolby_style", bt709);
+			const DvHostStage::ParameterList plainAgain = frame(stage, "libplacebo", bt709);
+			Assert::AreEqual(0.0, ParamOr(plain, "dv_space", -1.0), 0.0);
+			Assert::AreEqual(1.0, ParamOr(ictcp, "dv_space", -1.0), 0.0);
+			Assert::IsNotNull(Param(ictcp, "dv_lms00"), L"the ICtCp matrices are present with the Dolby-style curve");
+			Assert::IsNull(Param(plainAgain, "dv_lms00"), L"and gone when it stops");
+			Assert::IsTrue(same(plain, plainAgain), L"the libplacebo-mode parameters come back unchanged");
+		}
+
+		// GEM-016 (the speed-up method: the timing test lands BEFORE the fix commit's measurement): the QPC median of 2,000
+		// PrepareToneAndTrims calls on a DV picture with the trims acting. The median is logged for the gate to quote before and
+		// after; every call must still produce the trims parameters (a faster no-op would not pass).
+		// P7-10 (05-#16): QPC timing loop isolated to dedicated Bench lane (RequireOrSkip Kind::Bench).
+		BEGIN_TEST_METHOD_ATTRIBUTE(DvHostStageCpuTiming)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DvHostStageCpuTiming)
+		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "DvHostStageCpuTiming",
+				HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1"))
+				return;
+			using namespace DvHost;
+			Registry reg;
+			DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
+			const VpvDolbyVisionMetadata dm = TrimmedDm();
+			const pl_frame image = Picture(true);
+			const pl_frame target = Target(PL_COLOR_TRC_PQ, 100.0f);
+			pl_color_map_params params = pl_color_map_default_params;
+			const std::string mode = "dolby_style", curve = "bt2390", folder;
+			VideoState state;
+			DvHostStage::ParameterList list;
+			CustomHookChain::TemplateValues templates;
+			LARGE_INTEGER freq{};
+			QueryPerformanceFrequency(&freq);
+			std::vector<double> micros;
+			micros.reserve(2000);
+			for (int k = 0; k < 2000; ++k)
+			{
+				bool wanted = false;
+				LARGE_INTEGER t0{}, t1{};
+				QueryPerformanceCounter(&t0);
+				stage.PrepareToneAndTrims({ mode, true, curve, folder, true, image, target, &dm, 2.4, state, nullptr, static_cast<uint64_t>(k + 1), true },
+					params, templates, wanted, list);
+				QueryPerformanceCounter(&t1);
+				micros.push_back(static_cast<double>(t1.QuadPart - t0.QuadPart) * 1e6 / static_cast<double>(freq.QuadPart));
+				Assert::IsTrue(wanted, L"the trims act on every call");
+				Assert::IsNotNull(Param(list, "dv_peak_nits"), L"and carry their parameters");
+				Assert::IsTrue(list.size() > 10, L"the full parameter list");
+				stage.FinishTrims(1);
+			}
+			std::sort(micros.begin(), micros.end());
+			char line[160];
+			std::snprintf(line, sizeof line, "DvHostStageCpuTiming: PrepareToneAndTrims median %.3f us over %zu calls (min %.3f us)",
+				micros[micros.size() / 2], micros.size(), micros.front());
+			Logger::WriteMessage((std::string(line) + "\n").c_str());
+		}
+
+		TEST_METHOD(HardwareUnpackSessionLogsOnceAndSwitchesToScalarOnce)
+		{
+			DvGpuUnpackSession session;
+			std::atomic<bool> failed{ false };
+			int engaged = 0;
+			std::string reason;
+			const auto engage = [&](const char* id, const std::string& r) { ++engaged; reason = std::string(id) + ": " + r; };
+			GpuDolbyVisionTunnelUnpack& unpack = session.Unpacker(nullptr, nullptr);   // no GPU: every unpack fails
+			Assert::IsTrue(&unpack == &session.Unpacker(nullptr, nullptr), L"one unpack object per device");
+			pl_tex planes[2] = {};
+			const uint32_t pixels[4] = {};
+			const bool unpacked = unpack.Unpack(VideoFrameEncoding::R210, pixels, 8, 2, 2, false, planes);
+			Assert::IsFalse(unpacked);
+			Assert::IsTrue(session.Finish(true, 2, 2, false, true, failed, engage), L"a success passes through");
+			Assert::IsFalse(session.Finish(unpacked, 2, 2, false, false, failed, engage), L"a de-judder frame: skipped");
+			Assert::IsFalse(failed.load());
+			Assert::AreEqual(0, engaged);
+			Assert::IsFalse(session.Finish(unpacked, 2, 2, false, true, failed, engage));
+			Assert::IsTrue(failed.load());
+			Assert::AreEqual(1, engaged);
+			Assert::AreEqual(std::string("Dolby Vision GPU unpack: CPU unpack for the session: ") + unpack.Error(), reason);
+			Assert::IsFalse(session.Finish(unpacked, 2, 2, false, true, failed, engage));
+			Assert::AreEqual(1, engaged, L"engaged once per session");
+			session.Reset();
+			Assert::IsTrue(session.Unpacker(nullptr, nullptr).Error().empty(), L"a new unpack object after the reset");
+		}
+
+		// H2 (W23-DV-H1): TrimAuthoredTargetNits() returns the trim's authored target peak (~100 nits for L2 pq=2081)
+		// rather than the 48-nit cinema display peak (TrimsTargetNits() == 48.0), so AppearanceStage::ReferenceWhite
+		// uses the authored 100-nit mastering reference instead of mis-treating the trim as 48-nit reference white.
+		TEST_METHOD(TrimAuthoredTargetNitsPreservesMasteringTrimTargetOnCinemaDisplay)
+		{
+			using namespace DvHost;
+			Registry reg;
+			DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
+			const VpvDolbyVisionMetadata dm = TrimmedDm();   // L2 targetMaxPq = 2081 (~100 nits)
+			const DvTrimSelection::Selection sel48 = DvTrimSelection::Select(dm, 48.0);
+			Assert::IsTrue(sel48.apply);
+			Assert::AreEqual(DvMath::NitsFromPq(2081.0 / 4095.0), sel48.targetMaxNits, 1e-9);
+			Assert::IsTrue(sel48.targetMaxNits > 99.0 && sel48.targetMaxNits < 101.0);
+
+			Run run;
+			pl_color_map_params params = pl_color_map_default_params;
+			std::vector<const pl_hook*> hooks;
+			run.Frame(stage, Picture(true), Target(PL_COLOR_TRC_PQ, 48.0f), &dm, params, hooks);
+
+			Assert::IsTrue(stage.TrimsWillRun());
+			Assert::AreEqual(48.0, stage.TrimsTargetNits(), 1e-6, L"TrimsTargetNits reports the 48-nit cinema display peak");
+			Assert::AreEqual(sel48.targetMaxNits, stage.TrimAuthoredTargetNits(), 1e-9,
+				L"W23-DV-H1: TrimAuthoredTargetNits must report the trim's ~100-nit authored target, not 48 nits");
+
+			// Feed AppearanceStage::ReferenceWhite with TrimAuthoredTargetNits vs the wrong TrimsTargetNits negative control:
+			AppearanceStage::Inputs apIn;
+			apIn.sourceSdr = false;
+			apIn.sdrTargetNits = 203.0;
+			apIn.trimApplied = stage.TrimsWillRun();
+			apIn.trimTargetNits = stage.TrimAuthoredTargetNits();
+			Assert::AreEqual(sel48.targetMaxNits, AppearanceStage::ReferenceWhite(apIn), 1e-9,
+				L"CAM16 ReferenceWhite must follow the ~100-nit authored trim target");
+
+			AppearanceStage::Inputs wrongIn = apIn;
+			wrongIn.trimTargetNits = stage.TrimsTargetNits();
+			Assert::AreEqual(48.0, AppearanceStage::ReferenceWhite(wrongIn), 1e-9,
+				L"negative control: feeding TrimsTargetNits() wrongly collapses CAM16 ReferenceWhite to 48 nits");
+
+			// Missing trims shader or non-DV frame resets TrimAuthoredTargetNits to 0.0.
+			DvHostStage noShaderStage(NoShaders(), reg.Engage(), reg.Release());
+			run.Frame(noShaderStage, Picture(true), Target(PL_COLOR_TRC_PQ, 48.0f), &dm, params, hooks);
+			Assert::AreEqual(0.0, noShaderStage.TrimAuthoredTargetNits(), 0.0,
+				L"missing trims shader must report TrimAuthoredTargetNits == 0.0");
+			run.Frame(stage, Picture(false), Target(PL_COLOR_TRC_PQ, 48.0f), &dm, params, hooks);
+			Assert::AreEqual(0.0, stage.TrimAuthoredTargetNits(), 0.0,
+				L"non-DV picture must reset TrimAuthoredTargetNits to 0.0");
+		}
+
+		// H2 (W23-REG-H2): SyncProjectionEpoch(epoch) clears m_toneSwitch and m_mapSwitch override latches
+		// when ConfigureRenderParams re-applies live user settings (even if the new user value equals the
+		// previous DV override), whereas leaving epoch unchanged (negative control) clobbers the user change.
+		TEST_METHOD(SyncProjectionEpochAdoptsLiveUserToneMappingReapplyWithoutStaleClobber)
+		{
+			using namespace DvHost;
+			VpvDolbyVisionMetadata dm = TrimmedDm();
+			pl_frame dvImage = Picture(true);
+			dvImage.color.hdr.min_luma = 0.005f;
+			dvImage.color.hdr.max_luma = 4000.0f;
+			dvImage.color.hdr.max_pq_y = static_cast<float>(DvMath::PqFromNits(4000.0));
+			dvImage.color.hdr.avg_pq_y = static_cast<float>(DvMath::PqFromNits(150.0));
+			const pl_frame target = Target(PL_COLOR_TRC_PQ, 300.0f);
+
+			SourceIdentity::ClassicalQuality cleanCq;
+			cleanCq.reading = true;
+			cleanCq.bitrateQuality = 0.99;   // clean source -> DmCurve sets contrast_recovery = 0.0f
+			const SourceIdentity::QualityView cleanView = SourceIdentity::View(nullptr, cleanCq, false, 0);
+
+			auto runWithEpoch = [&](bool bumpEpochOnLiveReapply, pl_color_map_params& outParams, int& outAppliedDvLut)
+			{
+				Registry reg;
+				DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
+				pl_color_map_params params = pl_color_map_default_params;
+				params.tone_mapping_function = &pl_tone_map_spline;
+				params.lut_size = 128;   // below DmCurve::Candidates() ladder (256..4096) so appliedDvLut != 128 always
+				params.contrast_recovery = 0.45f;
+
+				stage.SyncProjectionEpoch(1);
+				CustomHookChain::TemplateValues templates;
+				bool trimsWanted = false;
+				DvHostStage::ParameterList trimsParams;
+				VideoState state;
+				const std::string dolbyMode = "dolby_style", libplaceboMode = "libplacebo", curve = "mobius", folder;
+				stage.PrepareToneAndTrims({ dolbyMode, true, curve, folder, true, dvImage, target, &dm, 2.4, state, nullptr, 1, true, &cleanView },
+					params, templates, trimsWanted, trimsParams);
+				stage.FinishTrims(1);
+				Assert::IsTrue(params.tone_mapping_function == &DvDolbyStyle::Function());
+				Assert::AreEqual(0.0f, params.contrast_recovery, 1e-6f, L"Dolby-style clean source overrides recovery to 0.0f");
+				const int appliedDvLut = params.lut_size;
+				Assert::IsTrue(appliedDvLut >= 256, L"DmCurve::ChooseLutSize must select a candidate >= 256 (!= initial 128)");
+				outAppliedDvLut = appliedDvLut;
+
+				// Live user settings re-apply: user chooses mobius, lut_size == appliedDvLut, contrast_recovery == 0.0f
+				// (deliberately matching m_appliedLut / m_appliedRecovery to expose stale-latch clobbering) and switches
+				// dv_tone_mapping to "libplacebo".
+				params = pl_color_map_default_params;
+				params.tone_mapping_function = &pl_tone_map_mobius;
+				params.lut_size = appliedDvLut;
+				params.contrast_recovery = 0.0f;
+				stage.SyncProjectionEpoch(bumpEpochOnLiveReapply ? 2 : 1);
+
+				stage.PrepareToneAndTrims({ libplaceboMode, true, curve, folder, true, dvImage, target, &dm, 2.4, state, nullptr, 2, true, &cleanView },
+					params, templates, trimsWanted, trimsParams);
+				stage.FinishTrims(1);
+				outParams = params;
+			};
+
+			// Mandatory in-test negative control: un-bumped epoch (1 -> 1) clobbers user's new 0.0f / appliedDvLut back to old 0.45f / 128!
+			pl_color_map_params unbumpedParams = pl_color_map_default_params;
+			int unbumpedAppliedLut = 0;
+			runWithEpoch(false, unbumpedParams, unbumpedAppliedLut);
+			Assert::AreEqual(0.45f, unbumpedParams.contrast_recovery, 1e-6f,
+				L"negative control: un-bumped epoch clobbers new user contrast_recovery=0.0f back to stale 0.45f");
+			Assert::AreEqual(128, unbumpedParams.lut_size,
+				L"negative control: un-bumped epoch clobbers new user lut_size back to stale 128");
+
+			// Protected path: bumped epoch (1 -> 2) preserves user's new mobius curve, appliedDvLut, and contrast_recovery=0.0f.
+			pl_color_map_params bumpedParams = pl_color_map_default_params;
+			int bumpedAppliedLut = 0;
+			runWithEpoch(true, bumpedParams, bumpedAppliedLut);
+			Assert::AreNotEqual(128, bumpedAppliedLut);
+			Assert::IsTrue(bumpedParams.tone_mapping_function == &pl_tone_map_mobius);
+			Assert::AreEqual(0.0f, bumpedParams.contrast_recovery, 1e-6f,
+				L"W23-REG-H2: SyncProjectionEpoch bump must preserve user's new contrast_recovery=0.0f");
+			Assert::AreEqual(bumpedAppliedLut, bumpedParams.lut_size,
+				L"W23-REG-H2: SyncProjectionEpoch bump must preserve user's new lut_size == appliedDvLut");
+		}
+
+		// H2: DvHostStage::PrepareDmPreDeband and FinishDmPreDeband surface missing-shader and missing-input
+		// fallbacks under "DV deband" (Rule 4) and release cleanly when active, off, or on Original pathway.
+		TEST_METHOD(DmPreDebandHostWrapperEngagesAndReleasesFallbackCatalogEntry)
+		{
+			using namespace DvHost;
+			CustomHookChain::TemplateValues templates;
+			templates.outputWidth = 1920;
+			templates.outputHeight = 1080;
+
+			DmPreDeband::Inputs activeIn;
+			activeIn.mode = "auto";
+			activeIn.dolbyVisionPicture = true;
+			activeIn.slotRuns = true;
+			activeIn.originalPathway = false;
+			activeIn.tapAvailable = true;
+			activeIn.qualityAvailable = true;
+			activeIn.effectiveBits = 8.0;
+			activeIn.bitrateQuality = 0.35;
+
+			// 1. Missing shader (NoShaders -> collected == 0 while decision.active == true): engages "DV deband".
+			{
+				Registry reg;
+				DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
+				const DmPreDeband::Decision& d = stage.PrepareDmPreDeband(activeIn, templates);
+				Assert::IsTrue(d.active);
+				std::vector<const pl_hook*> hooks;
+				stage.DmPreDebandHook().Collect(false, hooks);
+				Assert::AreEqual<size_t>(0, hooks.size());
+				stage.FinishDmPreDeband(hooks.size());
+				Assert::IsTrue(reg.Has("DV deband"), L"missing vp_dm_pre_deband.glsl must engage 'DV deband'");
+				Assert::AreEqual(std::string("shaders\\vp_dm_pre_deband.glsl did not load"), reg.engaged["DV deband"]);
+				Assert::AreEqual(std::string("DV deband: off (shaders\\vp_dm_pre_deband.glsl did not load)"), stage.DmPreDebandStatus());
+			}
+
+			// 2. Loaded shader (DummyShaders -> collected == 1): releases "DV deband", then missing tap engages it,
+			//    and Original pathway / mode="off" releases it without engaging any fallback.
+			{
+				Registry reg;
+				DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
+
+				DmPreDeband::Inputs noTap = activeIn;
+				noTap.tapAvailable = false;
+				stage.PrepareDmPreDeband(noTap, templates);
+				stage.FinishDmPreDeband(0);
+				Assert::IsTrue(reg.Has("DV deband"), L"absent tap must engage 'DV deband'");
+
+				const DmPreDeband::Decision& dOk = stage.PrepareDmPreDeband(activeIn, templates);
+				Assert::IsTrue(dOk.active);
+				std::vector<const pl_hook*> hooks;
+				stage.DmPreDebandHook().Collect(false, hooks);
+				Assert::AreEqual<size_t>(1, hooks.size(), L"DummyShaders must collect 1 dm_pre hook");
+				stage.FinishDmPreDeband(hooks.size());
+				Assert::IsFalse(reg.Has("DV deband"), L"healthy collected dm_pre hook must release 'DV deband'");
+				Assert::AreEqual(dOk.status, stage.DmPreDebandStatus());
+
+				// Re-engage via absent P14 quality, then prove Original pathway releases cleanly:
+				DmPreDeband::Inputs noP14 = activeIn;
+				noP14.qualityAvailable = false;
+				stage.PrepareDmPreDeband(noP14, templates);
+				stage.FinishDmPreDeband(0);
+				Assert::IsTrue(reg.Has("DV deband"));
+
+				DmPreDeband::Inputs origIn = noP14;
+				origIn.originalPathway = true;
+				const DmPreDeband::Decision& dOrig = stage.PrepareDmPreDeband(origIn, templates);
+				Assert::IsFalse(dOrig.active);
+				Assert::IsFalse(dOrig.fallbackEngaged);
+				stage.FinishDmPreDeband(0);
+				Assert::IsFalse(reg.Has("DV deband"), L"Original pathway must release 'DV deband'");
+			}
+		}
+
+		// M5: Full DvHostStage frame lifecycle transition from active VP DV + appearance (with engaged fallbacks
+		// and overridden pl_color_map_params) into Original pathway (Original == Bill): zero hooks emitted,
+		// colorMapParams byte-restored to Bill's configured baseline, and all DV/appearance fallbacks released.
+		TEST_METHOD(OriginalPathwayRestoresExactBillParamsAndReleasesAllDvAndAppearanceFallbacks)
+		{
+			using namespace DvHost;
+			Registry reg;
+			DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
+			CustomHookChain::TemplateValues templates;
+			templates.outputWidth = 1920;
+			templates.outputHeight = 1080;
+
+			pl_color_map_params billBaseline = pl_color_map_default_params;
+			billBaseline.tone_mapping_function = &pl_tone_map_spline;
+			billBaseline.lut_size = 256;
+			billBaseline.contrast_recovery = 0.40f;
+			pl_color_map_params params = billBaseline;
+
+			VpvDolbyVisionMetadata dm = TrimmedDm();
+			dm.reusedPreviousDm = true;
+			dm.dmHoldPhase = static_cast<uint8_t>(DvMetadataHold::Phase::Held);
+			pl_frame dvImage = Picture(true);
+			dvImage.color.hdr.min_luma = 0.005f;
+			dvImage.color.hdr.max_luma = 4000.0f;
+			dvImage.color.hdr.max_pq_y = 0.0f;   // missing L1 -> engages "DV tone mapping scene values"
+			dvImage.color.hdr.avg_pq_y = 0.0f;
+			const pl_frame target = Target(PL_COLOR_TRC_PQ, 300.0f);
+
+			SourceIdentity::ClassicalQuality cq;
+			cq.reading = true;
+			cq.bitrateQuality = 0.25;
+			const SourceIdentity::QualityView classicalFallbackView = SourceIdentity::View(nullptr, cq, /*consensusOn=*/true, 0);
+
+			// Frame 1 (active VP pathway with fallbacks across tunnel, container, cal-LUT, dm_pre, dm_curve, trims, appearance):
+			stage.OnTunnelState(true, &dm);
+			(void)stage.SyncContainer(true, "R12B", "auto");
+			stage.SyncCalibrationLut("auto", "vp", true);
+
+			DmPreDeband::Inputs preIn;
+			preIn.mode = "auto";
+			preIn.dolbyVisionPicture = true;
+			preIn.slotRuns = true;
+			preIn.originalPathway = false;
+			preIn.tapAvailable = false;   // engages "DV deband"
+			preIn.qualityAvailable = true;
+			stage.PrepareDmPreDeband(preIn, templates);
+			stage.FinishDmPreDeband(0);
+
+			OutputSegments::ColourFrame vpFrame;
+			std::vector<const pl_hook*> userHooks;
+			vpFrame.userPreOutput = &userHooks;
+			VideoState state;
+			const std::string dolbyMode = "dolby_style", origMode = "original", curve = "spline", folder;
+			stage.PrepareToneAndTrims({ dolbyMode, true, curve, folder, true, dvImage, target, &dm, 2.4, state, nullptr, 1, true, &classicalFallbackView },
+				params, templates, vpFrame.dvTrims, vpFrame.dv);
+
+			AppearanceStage::Inputs apIn;
+			apIn.on = true;
+			apIn.screenWhiteNits = 48.0;
+			apIn.l11ReferenceMode = true;   // engages "appearance: L11 reference mode"
+			const AppearanceStage::Decision& apDec = stage.PrepareAppearance(apIn, templates, 1);
+			vpFrame.appearance = apDec.active;
+			vpFrame.appearanceParams = apDec.parameters;
+			vpFrame.appearanceChain = &stage.AppearanceHook();
+
+			CustomHookChain::Chain tone(NoShaders()), comp(NoShaders());
+			LedDrive::MeasurementHook measure;
+			CalibrationLutStage::Hook lut;
+			OutputSegments::OutputColourSegment s2(tone, stage.TrimsHook(), measure, comp, lut);
+			PipelineSlots::Registry slots;
+			std::vector<const pl_hook*> vpHooks;
+			const OutputSegments::ColourCounts vpCounts = s2.Collect(vpFrame, slots, vpHooks, [](size_t, PipelineSlots::Id) {});
+			stage.FinishTrims(vpCounts.dvTrims);
+			stage.FinishAppearance(vpCounts.appearance);
+
+			// Precondition (in-test contrast): VP frame emitted trims + appearance hooks, overrode colorMapParams,
+			// and engaged fallbacks across DV and appearance.
+			Assert::AreEqual<size_t>(2, vpHooks.size(), L"active VP frame must emit trims + appearance hooks");
+			Assert::IsTrue(params.tone_mapping_function == &DvDolbyStyle::Function());
+			Assert::IsTrue(reg.Has("DV metadata"));
+			Assert::IsTrue(reg.Has("DV display mapping: container"));
+			Assert::IsTrue(reg.Has("calibration LUT: display mapping"));
+			Assert::IsTrue(reg.Has("DV deband"));
+			Assert::IsTrue(reg.Has("DV tone mapping scene values"));
+			Assert::IsTrue(reg.Has("DV contrast recovery"));
+			Assert::IsTrue(reg.Has("appearance: L11 reference mode"));
+
+			// Frame 2: Switch to Original pathway (pipelineSlots.ApplyOriginalPathway() + Original settings).
+			slots.ApplyOriginalPathway();
+			Assert::IsFalse(slots.Runs(PipelineSlots::Id::ColourDmPre));
+			Assert::IsFalse(slots.Runs(PipelineSlots::Id::ColourDmCurve));
+			Assert::IsFalse(slots.Runs(PipelineSlots::Id::ColourDmTrims));
+			Assert::IsFalse(slots.Runs(PipelineSlots::Id::ColourAppearance));
+
+			// Original pathway clears tunnel/container/LUT/dm_pre/tone/trims/appearance overrides & fallbacks:
+			stage.OnTunnelState(false, nullptr);
+			Assert::IsFalse(stage.SyncContainer(true, "R12B", origMode), L"Original dv_display_mapping must return false");
+			stage.SyncCalibrationLut("auto", "libplacebo", true);
+
+			DmPreDeband::Inputs origPre = preIn;
+			origPre.originalPathway = true;
+			origPre.slotRuns = slots.Runs(PipelineSlots::Id::ColourDmPre);
+			stage.PrepareDmPreDeband(origPre, templates);
+			stage.FinishDmPreDeband(0);
+
+			OutputSegments::ColourFrame origFrame;
+			origFrame.userPreOutput = &userHooks;
+			stage.PrepareToneAndTrims({ origMode, false, curve, folder,
+				slots.Runs(PipelineSlots::Id::ColourDmCurve), dvImage, target, &dm, 2.4, state, nullptr, 2,
+				slots.Runs(PipelineSlots::Id::ColourDmTrims), &classicalFallbackView },
+				params, templates, origFrame.dvTrims, origFrame.dv);
+
+			AppearanceStage::Inputs origAp = apIn;
+			origAp.on = false;
+			const AppearanceStage::Decision& origApDec = stage.PrepareAppearance(origAp, templates, 1);
+			Assert::IsFalse(origApDec.active);
+			origFrame.appearance = origApDec.active;
+			origFrame.appearanceChain = &stage.AppearanceHook();
+
+			std::vector<const pl_hook*> origHooks;
+			const OutputSegments::ColourCounts origCounts = s2.Collect(origFrame, slots, origHooks, [](size_t, PipelineSlots::Id) {});
+			stage.FinishTrims(origCounts.dvTrims);
+			stage.FinishAppearance(origCounts.appearance);
+
+			Assert::IsTrue(origHooks.empty(), L"Original pathway must emit zero VP colour/DV/appearance hooks");
+			Assert::IsTrue(params.tone_mapping_function == billBaseline.tone_mapping_function,
+				L"Original pathway must restore Bill's configured tone_mapping_function");
+			Assert::AreEqual(billBaseline.lut_size, params.lut_size,
+				L"Original pathway must restore Bill's configured lut_size");
+			Assert::AreEqual(billBaseline.contrast_recovery, params.contrast_recovery, 1e-6f,
+				L"Original pathway must restore Bill's configured contrast_recovery");
+			Assert::IsTrue(reg.engaged.empty(),
+				L"Original pathway must release every DV and appearance fallback");
+		}
+
+		// P7-07: DvDisplayProfileAdapter direct unit coverage (BuildRendererDisplayProfile +
+		// EvaluateSceneDisplayProfileShadow with mismatch negative control).
+		TEST_METHOD(DvDisplayProfileAdapterMapsTransfersGamutsAndDetectsShadowMismatch)
+		{
+			const DisplayProfile sdr = BuildRendererDisplayProfile(
+				120.0, 0.005, PL_COLOR_TRC_BT_1886, PL_COLOR_PRIM_BT_709, "8");
+			Assert::AreEqual(120.0f, sdr.peakNits, 1e-4f);
+			Assert::IsTrue(sdr.eotf == DisplayEotf::Bt1886);
+			Assert::IsTrue(sdr.gamut == DisplayGamut::Bt709);
+			Assert::AreEqual(8, sdr.linkBitDepth);
+			Assert::IsFalse(sdr.doesOwnDynamicMapping);
+
+			const DisplayProfile hdr = BuildRendererDisplayProfile(
+				1000.0, 0.0005, PL_COLOR_TRC_PQ, PL_COLOR_PRIM_BT_2020, "10");
+			Assert::AreEqual(1000.0f, hdr.peakNits, 1e-4f);
+			Assert::IsTrue(hdr.eotf == DisplayEotf::Pq);
+			Assert::IsTrue(hdr.gamut == DisplayGamut::Bt2020);
+			Assert::AreEqual(10, hdr.linkBitDepth);
+
+			const DisplayProfile p3 = BuildRendererDisplayProfile(
+				250.0, 0.01, PL_COLOR_TRC_GAMMA22, PL_COLOR_PRIM_DISPLAY_P3, "auto");
+			Assert::IsTrue(p3.eotf == DisplayEotf::Gamma22);
+			Assert::IsTrue(p3.gamut == DisplayGamut::DisplayP3);
+			Assert::AreEqual(0, p3.linkBitDepth);
+
+			// Positive case: EvaluateSceneDisplayProfileShadow with matching mapped HDR metadata sets match bit.
+			SceneDescriptor scene;
+			scene.source = SceneMetadataSource::Hdr10Static;
+			scene.valid = true;
+			scene.mastering.min = SceneLuminance::FromNits(0.005f);
+			scene.mastering.peak = SceneLuminance::FromNits(1000.0f);
+			scene.maxCll = SceneLuminance::FromNits(600.0f);
+			scene.maxFall = SceneLuminance::FromNits(180.0f);
+
+			const pl_hdr_metadata expected = MappingPolicies::ToLibplaceboHdrMetadata(
+				scene, sdr, MappingPolicies::Default());
+			uint32_t matchMask = 0, mismatchMask = 0;
+			const DisplayProfile shadowProfile = EvaluateSceneDisplayProfileShadow(
+				scene, expected, 120.0, 0.005, PL_COLOR_TRC_BT_1886, PL_COLOR_PRIM_BT_709, "8",
+				matchMask, mismatchMask);
+			const uint32_t sourceBit = 1u << static_cast<unsigned>(scene.source);
+			Assert::AreEqual(sourceBit, matchMask, L"matching metadata must set matchLoggedSources bit");
+			Assert::AreEqual(0u, mismatchMask, L"matching metadata must leave mismatchLoggedSources clear");
+			Assert::AreEqual(sdr.peakNits, shadowProfile.peakNits, 1e-4f);
+
+			// Negative control: perturbing imageHdr.max_luma must visibly set mismatchLoggedSources bit.
+			pl_hdr_metadata perturbed = expected;
+			perturbed.max_luma = expected.max_luma + 50.0f;
+			uint32_t negMatch = 0, negMismatch = 0;
+			EvaluateSceneDisplayProfileShadow(
+				scene, perturbed, 120.0, 0.005, PL_COLOR_TRC_BT_1886, PL_COLOR_PRIM_BT_709, "8",
+				negMatch, negMismatch);
+			Assert::AreEqual(0u, negMatch, L"perturbed metadata must not record a match");
+			Assert::AreEqual(sourceBit, negMismatch, L"perturbed metadata must visibly record mismatchLoggedSources");
+		}
+	};
+}

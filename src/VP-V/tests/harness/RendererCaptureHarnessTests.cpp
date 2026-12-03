@@ -1,0 +1,8968 @@
+#include "pch.h"
+#include <VP-V/core/DelayBudgetLadder.h>   // VP-V delay budget (the ladder test)
+#include <VP-V/core/OriginalPathway.h>   // the Original pathway override table (slot-off test)
+#include <VP-V/core/SlotRegistry.h>   // the slot table and which switches are honoured
+#include <VP-V/tests/SlotOverrideLayout.h>   // where the slot-off test writes each override (CPU-checked)
+#include <VP-V/core/lib/FileFrameTiming.h>
+#include <VP-V/abi/VpvHostCalls.h>   // the 22 former IVideoRenderer virtuals, through the extension interfaces (M2 P2)
+#include <VP-V/abi/VpvPluginGuard.h>
+#include <wincodec.h>
+#include <atlbase.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "dwmapi.lib")
+#include <dwmapi.h>
+#include "CppUnitTest.h"
+
+#include <VP-V/core/ComputeOnce.h>
+#include <VP-V/modules/motion/estimation/MotionAhead.h>
+#include <VP-V/modules/motion/estimation/NvOpticalFlow.h>
+#include <VP-V/tests/SettingsTestSupport.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
+#include <VP-V/tests/support/BaselineRenderer.h>
+
+#include <DisplayMode.h>
+#include <IRenderer.h>
+#include <ITimingClock.h>
+#include <VideoFrame.h>
+#include <VideoState.h>
+#include <vprenderer/LibplaceboRendererPluginApi.h>
+#include <ConfigFile.h>
+#include <UnifiedProfileRuntime.h>
+#include <VP-V/core/RateBounds.h>
+#include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/modules/input/queue_timing/QueueLookahead.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <functional>
+#include <cstring>
+#include <set>
+#include <sstream>
+#include <map>
+#include <random>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <VP-V/tests/support/DolbyVisionTunnelSender.h>
+#include <VP-V/tests/support/CpuSampleProfiler.h>
+#include <VP-V/modules/input/signal/dv_loopback/DvLoopbackPattern.h>
+#include <VP-V/modules/input/signal/dv_loopback/DvCaptureContainer.h>
+#include <VP-V/modules/control/diagnostics/RawCaptureCorpus.h>
+#include <VP-V/core/lib/DolbyVisionTunnelSourceState.h>
+#include <HDRData.h>
+#include <VP-V/modules/output/calibration_lut/calibration/CalibrationController.h>
+#include <VP-V/modules/output/calibration_lut/calibration/CalibrationSimulation.h>
+#include <VP-V/modules/output/calibration_lut/pattern_lib/PatternCodes.h>
+#include <VP-V/tests/support/RealClipLibrary.h>   // B3 real-clip acceptance (decoded clip frames into the harness)
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+// capture_path (owner 2026-10-13): the shipped VP renderer DLL driven like the
+// player drives it, with fake DeckLink frames (moving synthetic V210 / UYVY at
+// 59.94 Hz through OnVideoFrame), a rule selecting the low-latency input
+// profile, and its log read back to see which capture path ran. Hardware
+// only (VP_TEST_GPU=hardware): the renderer opens the real GPU, a swapchain on
+// a small off-screen window.
+namespace
+{
+	// The primary display's exact refresh (e.g. 59.940 or 119.88), not the rounded integer
+	// EnumDisplaySettings reports: the display configuration's rational rate for the active
+	// path whose source is the primary monitor (source mode at 0,0), else the DWM composition
+	// rate, else the rounded mode frequency, else 60.
+	double ExactMonitorHz()
+	{
+		UINT32 pathCount = 0, modeCount = 0;
+		if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) == ERROR_SUCCESS && pathCount > 0)
+		{
+			std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+			std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+			if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) == ERROR_SUCCESS)
+			{
+				for (UINT32 i = 0; i < pathCount; ++i)
+				{
+					const UINT32 sourceIndex = paths[i].sourceInfo.modeInfoIdx;
+					if (sourceIndex >= modeCount || modes[sourceIndex].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+						continue;
+					const POINTL position = modes[sourceIndex].sourceMode.position;
+					if (position.x != 0 || position.y != 0)
+						continue;
+					const DISPLAYCONFIG_RATIONAL rate = paths[i].targetInfo.refreshRate;
+					if (rate.Numerator > 0 && rate.Denominator > 0)
+						return static_cast<double>(rate.Numerator) / static_cast<double>(rate.Denominator);
+				}
+			}
+		}
+		DWM_TIMING_INFO timing{};
+		timing.cbSize = sizeof(timing);
+		if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &timing)) && timing.rateRefresh.uiDenominator > 0 &&
+			timing.rateRefresh.uiNumerator > 0)
+			return static_cast<double>(timing.rateRefresh.uiNumerator) / static_cast<double>(timing.rateRefresh.uiDenominator);
+		DEVMODEW mode{};
+		mode.dmSize = sizeof(mode);
+		if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1)
+			return static_cast<double>(mode.dmDisplayFrequency);
+		return 60.0;
+	}
+}
+
+namespace
+{
+	std::mutex g_logMutex;
+	std::vector<std::string> g_log;
+
+	void __cdecl CaptureLog(const char* message)
+	{
+		std::lock_guard<std::mutex> guard(g_logMutex);
+		g_log.emplace_back(message ? message : "");
+		// Diagnostics: VP_TEST_LOG_FILE also appends every line to a file, flushed
+		// per line, so the last lines survive a crash of the test host.
+		static FILE* file = [] {
+			char* v = nullptr;
+			size_t n = 0;
+			FILE* f = nullptr;
+			if (_dupenv_s(&v, &n, "VP_TEST_LOG_FILE") == 0 && v && v[0]) fopen_s(&f, v, "a");
+			std::free(v);
+			return f;
+		}();
+		if (file)
+		{
+			fprintf(file, "%s\n", message ? message : "");
+			fflush(file);
+		}
+	}
+
+	struct Callback : IRendererCallback
+	{
+		std::atomic<int> state{ -1 };
+		void OnRendererState(RendererState s, uint32_t) override { state = static_cast<int>(s); }
+		void OnRendererDetailString(const CString&, uint32_t) override {}
+	};
+
+	// The frames' source buffer (DeckLink's frame object stands here): VP
+	// takes references while it holds a frame; the ring keeps the bytes.
+	struct SourceBuffer : IUnknown
+	{
+		std::atomic<long> references{ 1 };
+		HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override
+		{
+			if (riid == __uuidof(IUnknown)) { *out = this; AddRef(); return S_OK; }
+			*out = nullptr;
+			return E_NOINTERFACE;
+		}
+		ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++references); }
+		ULONG STDMETHODCALLTYPE Release() override { return static_cast<ULONG>(--references); }
+	};
+
+	struct Clock : ITimingClock
+	{
+		timingclocktime_t TimingClockNow() override
+		{
+			LARGE_INTEGER now{};
+			QueryPerformanceCounter(&now);
+			return now.QuadPart;
+		}
+		timingclocktime_t TimingClockTicksPerSecond() const override
+		{
+			LARGE_INTEGER frequency{};
+			QueryPerformanceFrequency(&frequency);
+			return frequency.QuadPart;
+		}
+		const TCHAR* TimingClockDescription() override { return TEXT("test QPC"); }
+	};
+
+	bool OnHardware()
+	{
+		char* v = nullptr;
+		size_t n = 0;
+		const bool on = _dupenv_s(&v, &n, "VP_TEST_GPU") == 0 && v && std::string(v) == "hardware";
+		std::free(v);
+		return on;
+	}
+
+	bool EnvIs(const char* name, const char* want)
+	{
+		char* v = nullptr;
+		size_t n = 0;
+		const bool is = _dupenv_s(&v, &n, name) == 0 && v && std::string(v) == want;
+		std::free(v);
+		return is;
+	}
+
+	// VP_TEST_REQUIRE_GPU=1: a gate run that must exercise the GPU; a hardware test that would
+	// skip fails instead.
+	bool RequireGpu()
+	{
+		return EnvIs("VP_TEST_REQUIRE_GPU", "1") || EnvIs("VP_TEST_REQUIRE_ALL", "1");
+	}
+
+	// The hardware tests' guard: true when the test can run (VP_TEST_GPU=hardware). Otherwise,
+	// under VP_TEST_REQUIRE_GPU=1 or VP_TEST_REQUIRE_ALL=1 the test fails; without it the test
+	// logs the fixed marker "SKIP-NO-GPU <name>: ..." (searchable in the TRX) and returns false.
+	bool RequireHardwareOrSkip(const char* name)
+	{
+		return HardwarePrerequisites::RequireOrSkip(
+			HardwarePrerequisites::Kind::Gpu, name, OnHardware(), "VP_TEST_GPU is not hardware");
+	}
+
+	std::wstring HarnessWide(const std::string& text)
+	{
+		return std::wstring(text.begin(), text.end());
+	}
+
+	std::string Here()
+	{
+		char here[MAX_PATH] = {};
+		HMODULE self = nullptr;
+		GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+			reinterpret_cast<LPCSTR>(&CaptureLog), &self);
+		GetModuleFileNameA(self, here, MAX_PATH);
+		const std::string binary(here);
+		return binary.substr(0, binary.find_last_of("\\/") + 1);
+	}
+
+	// Deletes a folder and everything under it (the cold-cache measurement's private shader cache).
+	void RemoveFolderTree(const std::string& folder)
+	{
+		WIN32_FIND_DATAA found;
+		const HANDLE search = FindFirstFileA((folder + "\\*").c_str(), &found);
+		if (search != INVALID_HANDLE_VALUE)
+		{
+			do
+			{
+				const std::string name = found.cFileName;
+				if (name == "." || name == "..") continue;
+				const std::string path = folder + "\\" + name;
+				if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) RemoveFolderTree(path);
+				else
+				{
+					SetFileAttributesA(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+					DeleteFileA(path.c_str());
+				}
+			} while (FindNextFileA(search, &found));
+			FindClose(search);
+		}
+		RemoveDirectoryA(folder.c_str());
+	}
+
+	// Letterbox bars (black rows at the top and bottom) in the V210 frames; 0 = none.
+	int g_harnessBarRows = 0;
+	// A picture for the V210 frames (10-bit luma codes, width x height; chroma neutral), the same
+	// every frame; empty = the moving test pattern (2026-10-16: the chain test).
+	std::vector<uint16_t> g_harnessLumaPicture;
+	// The picture moving (2026-10-17, the mixed-screen rule test): shifted left by this many
+	// pixels per content step (0 = still), except the top g_harnessLumaStaticRows rows (a static
+	// overlay); g_harnessShotFrames > 0 adds a cut (the picture moved a third of the width on and a
+	// brightness jump) every that many content steps.
+	int g_harnessLumaShift = 0;
+	int g_harnessLumaStaticRows = 0;
+	int g_harnessShotFrames = 0;
+
+	// One moving frame: vertical bars in luma, a chroma ramp, shifted by n.
+	void FillV210(std::vector<BYTE>& frame, int width, int height, size_t rowBytes, int n)
+	{
+		for (int y = 0; y < height; ++y)
+		{
+			uint32_t* row = reinterpret_cast<uint32_t*>(frame.data() + rowBytes * y);
+			const bool bar = y < g_harnessBarRows || y >= height - g_harnessBarRows;
+			for (int pack = 0; pack < (width + 5) / 6; ++pack)
+			{
+				const bool picture = g_harnessLumaPicture.size() == static_cast<size_t>(width) * height;
+				auto luma = [&](int x) {
+					if (picture)
+					{
+						const bool moving = y >= g_harnessLumaStaticRows;
+						long long sx = (std::min)(x, width - 1);
+						// A cut moves the picture too (gate fix 2026-10-17): the latch fixes judge a
+						// cut by the tile pattern's decorrelation, so a brightness jump alone is an
+						// in-shot flash. Each shot starts a third of the width further on (an even
+						// offset: a 2x upscale keeps its phase).
+						const long long shotOffset = moving && g_harnessShotFrames > 0 ?
+							static_cast<long long>((n / g_harnessShotFrames) % 3) * ((width / 3) & ~1) : 0;
+						if (moving && (g_harnessLumaShift != 0 || shotOffset != 0))
+						{
+							sx = (sx + static_cast<long long>(g_harnessLumaShift) * n + shotOffset) % width;
+							if (sx < 0) sx += width;
+						}
+						int value = g_harnessLumaPicture[static_cast<size_t>(y) * width + static_cast<size_t>(sx)];
+						if (moving && g_harnessShotFrames > 0)
+						{
+							static const int cut[3] = { 0, 100, -100 };
+							value = (std::min)(1000, (std::max)(16, value + cut[(n / g_harnessShotFrames) % 3]));
+						}
+						return static_cast<uint32_t>(value);
+					}
+					return bar ? 64u : static_cast<uint32_t>(64 + ((x + 4 * n) / 32 % 2) * 700 + (y % 64)); };
+				auto chroma = [&](int x) { return bar || picture ? 512u : static_cast<uint32_t>(512 + ((x + y) % 128) - 64); };
+				const int x = pack * 6;
+				row[pack * 4 + 0] = chroma(x) | (luma(x) << 10) | (chroma(x + 1) << 20);
+				row[pack * 4 + 1] = luma(x + 1) | (chroma(x + 2) << 10) | (luma(x + 2) << 20);
+				row[pack * 4 + 2] = chroma(x + 3) | (luma(x + 3) << 10) | (chroma(x + 4) << 20);
+				row[pack * 4 + 3] = luma(x + 4) | (chroma(x + 5) << 10) | (luma(x + 5) << 20);
+			}
+		}
+	}
+
+	// Packed RGB (R12B / R12L / r210): a moving byte pattern (any bytes are
+	// legal codes; the content only has to change from frame to frame).
+	void FillPackedRgb(std::vector<BYTE>& frame, int height, size_t rowBytes, int n)
+	{
+		for (int y = 0; y < height; ++y)
+			for (size_t x = 0; x < rowBytes; ++x)
+				frame[static_cast<size_t>(y) * rowBytes + x] = static_cast<BYTE>(x * 7 + y * 3 + n * 5);
+	}
+
+	void FillUyvy(std::vector<BYTE>& frame, int width, int height, size_t rowBytes, int n)
+	{
+		for (int y = 0; y < height; ++y)
+		{
+			BYTE* row = frame.data() + rowBytes * y;
+			for (int x = 0; x < width; x += 2)
+			{
+				const BYTE luma = static_cast<BYTE>(16 + ((x + 4 * n) / 32 % 2) * 180 + (y % 16));
+				row[x * 2 + 0] = static_cast<BYTE>(128 + ((x + y) % 64) - 32);
+				row[x * 2 + 1] = luma;
+				row[x * 2 + 2] = static_cast<BYTE>(128 - ((x + y) % 64) + 32);
+				row[x * 2 + 3] = luma;
+			}
+		}
+	}
+
+	struct RunResult
+	{
+		bool created = false, presented = false;
+		// Run(..., stopWhenLogged): the seconds since the frame loop started when that text was first
+		// logged (-1: it never was, the run lasted its full `seconds`).
+		double stopSeenSeconds = -1.0;
+		std::vector<std::string> log;
+		std::string dejudderStatus, presentationStatus;   // the stats lines at the end
+		std::string ledStatus;   // the crash state's LED drive line (GetLedDriveStatus)
+		std::string fallbacksStatus;   // r6 fix 7: "Fallbacks engaged: ..." (GetFallbacksStatus)
+		std::string sourceStatus;   // the crash state's source resolution line (Stage 12)
+		std::string captureMetadata;   // the rendered-output capture's JSON sidecar (plan->captureAtSeconds)
+		// test/dv-synthetic 2026-10-24: every capture's sidecar, in completion order (plan->captureTimes).
+		std::vector<std::string> captureMetadataList;
+		// Sampled once per sent frame through the second half of the run: the renderer's queue depth
+		// (GetFrameQueueSize) and its capture-to-output delay (ExitLatencyMs).
+		std::vector<size_t> queueDepths;
+		std::vector<double> exitLatencyMs;
+		// Sampled once per sent frame through the whole run (render-ahead latency trend):
+		// seconds since the start, ExitLatencyMs, the queue depth and the dropped-frame count.
+		struct TrendSample { double seconds; double exitLatencyMs; size_t queueDepth; uint64_t dropped; };
+		std::vector<TrendSample> trend;
+		bool Logged(const std::string& text) const
+		{
+			for (const std::string& line : log)
+				if (line.find(text) != std::string::npos) return true;
+			return false;
+		}
+		std::wstring Tail() const
+		{
+			std::string text;
+			for (size_t i = log.size() > 25 ? log.size() - 25 : 0; i < log.size(); ++i) text += log[i] + "\n";
+			return std::wstring(text.begin(), text.end());
+		}
+		// vector_demand (on by default): the vector engine runs whenever any consumer wants vectors (source
+		// monitor, entrance segment, output dither, grain map, ...), also under libplacebo smooth motion for
+		// the analysis consumers (owner-agreed exception). "De-judder: motion estimated" therefore no longer
+		// means that VP's de-judder or interpolation ran. Where VP must not synthesise motion, check that
+		// instead: no de-judder active, no interpolation, and any estimate is the vector engine's forward
+		// analysis estimate (its status line names it). Empty = no violation.
+		std::string VpMotionSynthesisViolations() const
+		{
+			std::string v;
+			if (Logged("De-judder: active")) v += "the de-judder was active; ";
+			if (Logged("Interpolation: interpolating")) v += "VP interpolated; ";
+			if (Logged("Interpolation timeline: engaged")) v += "the interpolation timeline engaged; ";
+			if (Logged("De-judder: motion estimated") && !Logged("Vector engine: on (forward)"))
+				v += "motion estimated without the vector engine's analysis serving a consumer; ";
+			return v;
+		}
+	};
+
+	// dv_tunnel_gpu_unpack (2026-10-16): a Dolby Vision tunnel signal. The frames
+	// are the given r210 pictures (FrameStep::content picks one, modulo the count),
+	// each exactly BytesPerFrame long.
+	bool g_harnessDolbyVision = false;
+	std::vector<std::vector<BYTE>> g_harnessDvFrames;
+	// test/dv-synthetic 2026-10-24: a PQ BT.2020 source that is not a tunnel (an LLDV-like
+	// V210 signal as VP sees it after newlldv's inference): mastering / MaxCLL nits, 0 = off
+	// (the harness's SDR / Rec.709 state).
+	double g_harnessPqSourceNits = 0.0;
+
+	// The harness's frame size (1080p unless a test sets it; the 4K stress run).
+	int g_harnessWidth = 1920, g_harnessHeight = 1080;
+	// The window (the output) off the screen: 640 x 360 unless a test sets it.
+	int g_harnessWindowWidth = 640, g_harnessWindowHeight = 360;
+	// The queue target (0: 4 for film, 3 otherwise) and, as the app does, the profile snapshot
+	// applied before Build (the queue profile reaches the renderer that way).
+	size_t g_harnessQueueTarget = 0;
+	// VP-V delay budget (ADR-0020): the total delay the app sends (SetQueueDelayBudget); 0 = none.
+	int g_harnessDelayBudgetMs = 0;
+	// The renderer's FIFO capacity (queue_size); 8 unless a test sets it (the delay ladder: 60p holds ~12).
+	size_t g_harnessQueueCapacity = 8;
+	// Another renderer DLL to run instead of this build's (the byte-identity test against the r6
+	// baseline build); empty = this build's.
+	std::string g_harnessRendererDll;
+	// Plain configuration: Run writes only [general] and `extra` (no input-profile section, no capture_path
+	// line, no $source_rate rule), for a renderer whose config schema predates them (Original = Bill test).
+	bool g_harnessPlainConfig = false;
+	// Bug hunt 3 F7: the active-picture look-ahead given to the renderer after Build, as the
+	// app does (-1: not called; the renderer's own 0). g_harnessLookaheadAutomatic: told as automatic.
+	int g_harnessActivePictureLookahead = -1;
+	bool g_harnessLookaheadAutomatic = false;
+	bool g_harnessApplySnapshot = false;
+	// Shader profile sections the run selects after Build (e.g. "standard.sigma_delta";
+	// their [shader.*] sections go in the configuration's extra text).
+	std::vector<std::string> g_harnessShaderProfiles;
+	bool g_harnessShadersSelected = false;
+	// On-screen window mode for Run(): -1 = VP_TEST_HARNESS_FULLSCREEN (1 = fullscreen), 0 =
+	// windowed, 1 = fullscreen. A test that runs both modes (OnScreenModes) sets it per pass.
+	int g_harnessFullscreen = -1;
+	// The folder (beside the test DLL) of the persistent shader cache Run() uses; empty = the shared
+	// "vp-harness-shader-cache". A test that measures a COLD cache points it at a fresh folder.
+	std::string g_harnessShaderCacheName;
+
+	// Stream faults (owner 2026-10-14): what each captured frame does. The
+	// default plan is the plain stream at the run's rate.
+	struct FrameStep
+	{
+		bool send = true;                // false = the capture missed this frame
+		int content = 0;                 // the picture: equal content = a bit-exact repeat
+		int64_t timestampOffsetUs = 0;   // <= 0: the hardware timestamp earlier (jitter)
+	};
+	struct FramePlan
+	{
+		int rateNumerator = 0;           // the signal's rate (0 = the run's own)
+		int rateDenominator = 1001;
+		double paceScale = 1.0;          // < 1: the source clock runs fast (drift)
+		// r6 fix 5: > 0 sends timed file frames (OnTimedVideoFrame, as a file player or an offline
+		// render tool does) at this film rate (numerator / fileRateDenominator), the signal's mode
+		// unchanged; pace them with paceScale.
+		unsigned fileRateNumerator = 0;
+		unsigned fileRateDenominator = 1;
+		double resetAtSeconds = -1.0;    // an HDMI resync (renderer Reset) at this time
+		double captureAtSeconds = -1.0;  // a rendered-output capture (VP-0133) at this time
+		// T4 (2026-10-31): a captureAtSeconds request the renderer refuses ("requires an active VP
+		// Renderer": start-up not finished) is asked again every 0.25 s until accepted or the run ends.
+		bool retryRefusedCapture = false;
+		// test/dv-synthetic 2026-10-24: more captures, one at each of these times (seconds); the
+		// sidecars come back in RunResult::captureMetadataList.
+		std::vector<double> captureTimes;
+		std::function<FrameStep(int)> step;
+		// Called once per loop iteration with the seconds since the start (automatic
+		// calibration: patterns shown through the running renderer).
+		std::function<void(IVideoRenderer&, double)> tick;
+	};
+
+	// Every harness global and the environment variables the tests set, saved and restored
+	// (HarnessScope, RAII), and reset to the defaults after every test (TEST_METHOD_CLEANUP), so a
+	// test that fails half-way never leaves a 4K frame size, a DV stream, a forced unpack failure
+	// or a screenshot folder to the next test.
+	struct HarnessGlobals
+	{
+		int barRows = 0;
+		std::vector<uint16_t> lumaPicture;
+		int lumaShift = 0;
+		int lumaStaticRows = 0;
+		int shotFrames = 0;
+		bool dolbyVision = false;
+		std::vector<std::vector<BYTE>> dvFrames;
+		double pqSourceNits = 0.0;
+		int width = 1920, height = 1080;
+		int windowWidth = 640, windowHeight = 360;
+		size_t queueTarget = 0;
+		int delayBudgetMs = 0;
+		size_t queueCapacity = 8;
+		std::string rendererDll;
+		bool plainConfig = false;
+		int activePictureLookahead = -1;
+		bool lookaheadAutomatic = false;
+		bool applySnapshot = false;
+		std::vector<std::string> shaderProfiles;
+		bool shadersSelected = false;
+		int fullscreen = -1;
+		std::string shaderCacheName;
+	};
+
+	HarnessGlobals CaptureHarnessGlobals()
+	{
+		HarnessGlobals g;
+		g.barRows = g_harnessBarRows;
+		g.lumaPicture = g_harnessLumaPicture;
+		g.lumaShift = g_harnessLumaShift;
+		g.lumaStaticRows = g_harnessLumaStaticRows;
+		g.shotFrames = g_harnessShotFrames;
+		g.dolbyVision = g_harnessDolbyVision;
+		g.dvFrames = g_harnessDvFrames;
+		g.pqSourceNits = g_harnessPqSourceNits;
+		g.width = g_harnessWidth;
+		g.height = g_harnessHeight;
+		g.windowWidth = g_harnessWindowWidth;
+		g.windowHeight = g_harnessWindowHeight;
+		g.queueTarget = g_harnessQueueTarget;
+		g.delayBudgetMs = g_harnessDelayBudgetMs;
+		g.queueCapacity = g_harnessQueueCapacity;
+		g.rendererDll = g_harnessRendererDll;
+		g.plainConfig = g_harnessPlainConfig;
+		g.activePictureLookahead = g_harnessActivePictureLookahead;
+		g.lookaheadAutomatic = g_harnessLookaheadAutomatic;
+		g.applySnapshot = g_harnessApplySnapshot;
+		g.shaderProfiles = g_harnessShaderProfiles;
+		g.shadersSelected = g_harnessShadersSelected;
+		g.fullscreen = g_harnessFullscreen;
+		g.shaderCacheName = g_harnessShaderCacheName;
+		return g;
+	}
+
+	void RestoreHarnessGlobals(const HarnessGlobals& g)
+	{
+		g_harnessBarRows = g.barRows;
+		g_harnessLumaPicture = g.lumaPicture;
+		g_harnessLumaShift = g.lumaShift;
+		g_harnessLumaStaticRows = g.lumaStaticRows;
+		g_harnessShotFrames = g.shotFrames;
+		g_harnessDolbyVision = g.dolbyVision;
+		g_harnessDvFrames = g.dvFrames;
+		g_harnessPqSourceNits = g.pqSourceNits;
+		g_harnessWidth = g.width;
+		g_harnessHeight = g.height;
+		g_harnessWindowWidth = g.windowWidth;
+		g_harnessWindowHeight = g.windowHeight;
+		g_harnessQueueTarget = g.queueTarget;
+		g_harnessDelayBudgetMs = g.delayBudgetMs;
+		g_harnessQueueCapacity = g.queueCapacity;
+		g_harnessRendererDll = g.rendererDll;
+		g_harnessPlainConfig = g.plainConfig;
+		g_harnessActivePictureLookahead = g.activePictureLookahead;
+		g_harnessLookaheadAutomatic = g.lookaheadAutomatic;
+		g_harnessApplySnapshot = g.applySnapshot;
+		g_harnessShaderProfiles = g.shaderProfiles;
+		g_harnessShadersSelected = g.shadersSelected;
+		g_harnessFullscreen = g.fullscreen;
+		g_harnessShaderCacheName = g.shaderCacheName;
+	}
+
+	// The window modes an on-screen test runs (render-ahead follow-up 2026-10-17):
+	// VP_TEST_HARNESS_FULLSCREEN=1 fullscreen only, =both windowed then fullscreen, otherwise
+	// windowed only. Each pass sets g_harnessFullscreen; the report names the mode.
+	std::vector<int> OnScreenModes()
+	{
+		char* v = nullptr;
+		size_t n = 0;
+		const std::string value = _dupenv_s(&v, &n, "VP_TEST_HARNESS_FULLSCREEN") == 0 && v ? v : "";
+		std::free(v);
+		if (value == "both") return { 0, 1 };
+		if (value == "1") return { 1 };
+		return { 0 };
+	}
+
+	const char* OnScreenModeName(int fullscreen) { return fullscreen == 1 ? "fullscreen" : "windowed"; }
+
+	// "De-judder: hold (<reason>; <n> holds since the last line, ...)" -> per reason, the holds
+	// (the line is rate-limited, so the count, not the lines).
+	std::map<std::string, long long> HoldCounts(const std::vector<std::string>& log)
+	{
+		std::map<std::string, long long> holds;
+		for (const std::string& line : log)
+		{
+			const size_t at = line.find("De-judder: hold (");
+			if (at == std::string::npos)
+				continue;
+			const size_t semi = line.find(';', at);
+			if (semi == std::string::npos)
+				continue;
+			const long long count = std::atoll(line.c_str() + semi + 1);
+			holds[line.substr(at + 17, semi - at - 17)] += count > 0 ? count : 1;
+		}
+		return holds;
+	}
+
+	const wchar_t* const kHarnessEnvironment[] = { L"VP_TEST_SCREENSHOT_DIR", L"VP_TEST_CAPTURE_UNPACK_FAIL", L"VP_TEST_HARNESS_BETA",
+		L"VP_TEST_DV_UNPACK_FAIL", L"VP_TEST_SHADER_DIR", L"VP_HOOK_LIST_TRACE",
+		L"VP_DEBUG_COMPUTE_ONCE", L"VP_TEST_ENTRANCE_ONCE_FALLBACK_EVERY",
+		L"VP_TEST_SOURCE_MONITOR_DIGEST", L"VP_TEST_SHADER_CACHE_DIR" };
+
+	// Both copies of the environment: the tests set these through the Win32 block
+	// (SetEnvironmentVariable) and through the CRT (_putenv_s).
+	void SetHarnessEnvironment(const wchar_t* name, const std::wstring* value)
+	{
+		if (value)
+		{
+			_wputenv_s(name, value->c_str());
+			SetEnvironmentVariableW(name, value->c_str());
+		}
+		else
+		{
+			_wputenv_s(name, L"");
+			SetEnvironmentVariableW(name, nullptr);
+		}
+	}
+
+	class HarnessScope
+	{
+	public:
+		HarnessScope() : globals(CaptureHarnessGlobals())
+		{
+			for (const wchar_t* name : kHarnessEnvironment)
+			{
+				const DWORD size = GetEnvironmentVariableW(name, nullptr, 0);
+				if (size == 0)
+				{
+					environment.push_back(std::make_pair(false, std::wstring()));
+					continue;
+				}
+				std::wstring value(size, L'\0');
+				const DWORD got = GetEnvironmentVariableW(name, &value[0], size);
+				value.resize(got < size ? got : size - 1);
+				environment.push_back(std::make_pair(true, value));
+			}
+		}
+		HarnessScope(const HarnessScope&) = delete;
+		HarnessScope& operator=(const HarnessScope&) = delete;
+		~HarnessScope()
+		{
+			RestoreHarnessGlobals(globals);
+			for (size_t i = 0; i < environment.size(); ++i)
+				SetHarnessEnvironment(kHarnessEnvironment[i], environment[i].first ? &environment[i].second : nullptr);
+			ComputeOnce::RefreshFromEnvironment();
+		}
+
+	private:
+		HarnessGlobals globals;
+		std::vector<std::pair<bool, std::wstring>> environment;
+	};
+
+	void ResetHarnessDefaults()
+	{
+		RestoreHarnessGlobals(HarnessGlobals());
+		for (const wchar_t* name : kHarnessEnvironment)
+			SetHarnessEnvironment(name, nullptr);
+		ComputeOnce::RefreshFromEnvironment();
+	}
+
+	// Releases what Run() created even when an Assert fails part-way (Asserts throw): the
+	// renderer stopped and destroyed, then its window, so the next run starts clean.
+	class RunResources
+	{
+	public:
+		using Destroy = void(__cdecl*)(IVideoRenderer*);
+		RunResources() = default;
+		RunResources(const RunResources&) = delete;
+		RunResources& operator=(const RunResources&) = delete;
+		~RunResources()
+		{
+			try { Release(); }
+			catch (...) {}
+		}
+		void SetModule(HMODULE module) { dll = module; }
+		void SetWindow(HWND window) { hwnd = window; }
+		void SetRenderer(IVideoRenderer* created, Destroy destroyFunction) { renderer = created; destroy = destroyFunction; }
+		void Started() { started = true; }
+		void ReleaseRenderer()
+		{
+			if (renderer)
+			{
+				if (started)
+					renderer->Stop();
+				if (destroy)
+					destroy(renderer);
+			}
+			renderer = nullptr;
+			started = false;
+		}
+		void Release()
+		{
+			ReleaseRenderer();
+			if (hwnd)
+				DestroyWindow(hwnd);
+			hwnd = nullptr;
+			if (dll)
+				FreeLibrary(dll);
+			dll = nullptr;
+		}
+
+	private:
+		HMODULE dll = nullptr;
+		IVideoRenderer* renderer = nullptr;
+		Destroy destroy = nullptr;
+		bool started = false;
+		HWND hwnd = nullptr;
+	};
+
+	// A writable folder for rendered-output captures (the test runner lives in Program Files).
+	std::wstring HarnessTempFolder(const wchar_t* name)
+	{
+		wchar_t tempPath[MAX_PATH] = {};
+		GetTempPathW(MAX_PATH, tempPath);
+		const std::wstring folder = std::wstring(tempPath) + name;
+		CreateDirectoryW(folder.c_str(), nullptr);
+		return folder;
+	}
+
+	// The capture's raw_r10_sha256 (VP-0133 sidecar); empty when missing.
+	std::string CaptureHash(const RunResult& r)
+	{
+		if (r.captureMetadata.empty())
+			return std::string();
+		std::ifstream in(std::wstring(r.captureMetadata.begin(), r.captureMetadata.end()));
+		std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+		const size_t k = text.find("\"raw_r10_sha256\": \"");
+		return k == std::string::npos ? std::string() : text.substr(k + 19, 64);
+	}
+
+	// The capture's PNG (16-bit, R10 code c stored as (c << 6) | (c >> 4)) as R10 codes, three per
+	// pixel (R, G, B); empty when it cannot be read.
+	std::vector<int> LoadCaptureRgb(const std::string& json, int& w, int& h)
+	{
+		std::vector<int> codes;
+		w = h = 0;
+		if (json.size() < 5)
+			return codes;
+		const std::string png = json.substr(0, json.size() - 5) + ".png";
+		const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		struct ComGuard { bool uninit; ~ComGuard() { if (uninit) CoUninitialize(); } } comGuard{ SUCCEEDED(comHr) };
+		CComPtr<IWICImagingFactory> factory;
+		if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return codes;
+		CComPtr<IWICBitmapDecoder> decoder;
+		const std::wstring wpng(png.begin(), png.end());
+		if (FAILED(factory->CreateDecoderFromFilename(wpng.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder))) return codes;
+		CComPtr<IWICBitmapFrameDecode> frame;
+		if (FAILED(decoder->GetFrame(0, &frame))) return codes;
+		CComPtr<IWICFormatConverter> converter;
+		if (FAILED(factory->CreateFormatConverter(&converter))) return codes;
+		if (FAILED(converter->Initialize(frame, GUID_WICPixelFormat64bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0,
+			WICBitmapPaletteTypeCustom))) return codes;
+		UINT uw = 0, uh = 0;
+		converter->GetSize(&uw, &uh);
+		std::vector<uint16_t> rgba(static_cast<size_t>(uw) * uh * 4);
+		if (FAILED(converter->CopyPixels(nullptr, uw * 8, static_cast<UINT>(rgba.size() * 2), reinterpret_cast<BYTE*>(rgba.data()))))
+			return codes;
+		w = static_cast<int>(uw);
+		h = static_cast<int>(uh);
+		codes.resize(static_cast<size_t>(w) * h * 3);
+		for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i)
+			for (size_t c = 0; c < 3; ++c)
+				codes[i * 3 + c] = rgba[i * 4 + c] >> 6;
+		return codes;
+	}
+
+	// The capture's PNG codes WITHOUT a WIC colour conversion (48bppRGB, the file's own samples):
+	// exact pixel comparisons (the 64bppRGBA converter of LoadCaptureRgb applies a gamma change).
+	std::vector<int> LoadCaptureCodesExact(const std::string& json, int& w, int& h)
+	{
+		std::vector<int> codes;
+		w = h = 0;
+		if (json.size() < 5)
+			return codes;
+		const std::string png = json.substr(0, json.size() - 5) + ".png";
+		const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		struct ComGuard { bool uninit; ~ComGuard() { if (uninit) CoUninitialize(); } } comGuard{ SUCCEEDED(comHr) };
+		CComPtr<IWICImagingFactory> factory;
+		if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return codes;
+		CComPtr<IWICBitmapDecoder> decoder;
+		const std::wstring wpng(png.begin(), png.end());
+		if (FAILED(factory->CreateDecoderFromFilename(wpng.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder))) return codes;
+		CComPtr<IWICBitmapFrameDecode> frame;
+		if (FAILED(decoder->GetFrame(0, &frame))) return codes;
+		WICPixelFormatGUID format{};
+		frame->GetPixelFormat(&format);
+		// The capture's own 16-bit samples, RGB or RGBA (no conversion).
+		const bool rgba = format == GUID_WICPixelFormat64bppRGBA;
+		if (!rgba && format != GUID_WICPixelFormat48bppRGB) return codes;
+		const size_t channels = rgba ? 4 : 3;
+		UINT uw = 0, uh = 0;
+		frame->GetSize(&uw, &uh);
+		std::vector<uint16_t> samples(static_cast<size_t>(uw) * uh * channels);
+		if (FAILED(frame->CopyPixels(nullptr, static_cast<UINT>(uw * channels * 2), static_cast<UINT>(samples.size() * 2),
+			reinterpret_cast<BYTE*>(samples.data()))))
+			return codes;
+		w = static_cast<int>(uw);
+		h = static_cast<int>(uh);
+		codes.resize(static_cast<size_t>(uw) * uh * 3);
+		for (size_t i = 0; i < static_cast<size_t>(uw) * uh; ++i)
+			for (size_t c = 0; c < 3; ++c)
+				codes[i * 3 + c] = samples[i * channels + c] >> 6;
+		return codes;
+	}
+
+	template <typename T>
+	double Median(std::vector<T> values)
+	{
+		if (values.empty())
+			return -1.0;
+		std::sort(values.begin(), values.end());
+		return static_cast<double>(values[values.size() / 2]);
+	}
+
+	// The renderer from its DLL, a profile with capture_path, frames for
+	// `seconds`, then stopped and destroyed (also when an Assert fails part-way: RunResources).
+	RunResult Run(VideoFrameEncoding encoding, const std::string& capturePath, double seconds,
+		bool film = false, const std::string& extra = std::string(), bool onScreen = false,
+		const FramePlan* plan = nullptr, const std::string& stopWhenLogged = std::string(), double stopGraceSeconds = 0.0)
+	{
+		RunResult result;
+		{
+			std::lock_guard<std::mutex> guard(g_logMutex);
+			g_log.clear();
+		}
+		const std::string folder = Here();
+		// stopWhenLogged (optional, default off): `seconds` becomes the longest the run may last; it ends
+		// stopGraceSeconds after the first log line containing that text (result.stopSeenSeconds says when).
+		// The shader pre-warm passes and the cold-cache measurement use it; no other caller sets it.
+		// A persistent shader cache beside the test DLL (gate fix 2026-10-17), as a deployed VP
+		// keeps one beside its exe: only the first renderer of a build compiles its shaders, so a
+		// cold compile (up to ~3 s of render stall under load) no longer lands inside a test's
+		// timed window. The renderer reads VP_TEST_SHADER_CACHE_DIR in place of the exe folder.
+		{
+			const std::string cache = folder + (g_harnessShaderCacheName.empty() ? std::string("vp-harness-shader-cache") : g_harnessShaderCacheName);
+			CreateDirectoryA(cache.c_str(), nullptr);
+			CreateDirectoryA((cache + "\\vprenderer").c_str(), nullptr);
+			CreateDirectoryA((cache + "\\vprenderer-beta").c_str(), nullptr);
+			SetEnvironmentVariableA("VP_TEST_SHADER_CACHE_DIR", cache.c_str());
+		}
+		// r6 fix 5: VP_TEST_HARNESS_BETA=1 runs the Beta flavour (libplacebo Beta) instead.
+		const bool betaFlavour = [] { char* v = nullptr; size_t n = 0; const bool on = _dupenv_s(&v, &n,
+			"VP_TEST_HARNESS_BETA") == 0 && v && v[0] == '1'; std::free(v); return on; }();
+		const std::string dllPath = !g_harnessRendererDll.empty() ? g_harnessRendererDll :
+			SettingsTestSupport::ResolveBesideOrParent(folder, betaFlavour ? "vprenderer-beta\\VideoProcessorVPRendererBeta.dll" : "vprenderer\\VideoProcessorVPRenderer.dll");
+		// Stage C: split mixed config text into pure-Bill VideoProcessor.cfg + sibling vpv.cfg
+		// in an isolated temp folder destroyed AFTER RunResources tears down the renderer.
+		std::ostringstream rawConfig;
+		if (g_harnessPlainConfig)
+			rawConfig << "[general]\npersist_profile_selection: false\n" << extra;
+		else
+			rawConfig << "[general]\npersist_profile_selection: false\n"
+				"[vprenderer.input.low_latency]\nwhen: $source_rate > " << (film || plan ? 0 : 59) << "\ncapture_path: " << capturePath << "\n"
+				<< extra;
+		// B3 acceptance (ADR-0024): VP_TEST_ENTRANCE_ONCE=1 runs any harness test with the
+		// motion pictures from the processed frames (criteria 4, 8, 9 with the existing tests).
+		{
+			char* once = nullptr;
+			size_t onceLength = 0;
+			if (_dupenv_s(&once, &onceLength, "VP_TEST_ENTRANCE_ONCE") == 0 && once && std::string(once) == "1" &&
+				extra.find("pipeline_entrance_once") == std::string::npos)
+				rawConfig << "\n[vpv]\npipeline_entrance_once: on\n";
+			std::free(once);
+		}
+		SettingsTestSupport::ScopedSplitConfigDir splitCfg("vp-capture-harness", rawConfig.str());
+		const std::string& configPath = splitCfg.hostPath;
+
+		Callback callback;
+		Clock clock;
+		RunResources resources;
+		HMODULE dll = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+		resources.SetModule(dll);
+		Assert::IsNotNull(dll, (L"cannot load " + std::wstring(dllPath.begin(), dllPath.end())).c_str());
+		using Create = IVideoRenderer* (__cdecl*)(IRendererCallback*, uint32_t, HWND, ITimingClock*, bool, size_t,
+			VideoConversionOverride, const char*, VideoProcessorLibplaceboLogSink);
+		using Destroy = void(__cdecl*)(IVideoRenderer*);
+		const auto create = reinterpret_cast<Create>(GetProcAddress(dll, "VideoProcessorLibplaceboCreateRenderer"));
+		const auto destroy = reinterpret_cast<Destroy>(GetProcAddress(dll, "VideoProcessorLibplaceboDestroyRenderer"));
+		Assert::IsTrue(create && destroy, L"the renderer DLL's factory");
+		// The factory builds nothing for a host that has not attached (F1); a Bill baseline DLL has no attach export and
+		// needs none, so a failed attach only means the extension interfaces stay off for it.
+		std::string attachReason;
+		const bool attached = Vpv::PluginGuard::Check(dll, attachReason) && Vpv::PluginGuard::Attach(dll, attachReason);
+		// A small window off the screen.
+		WNDCLASSA wc{};
+		wc.lpfnWndProc = DefWindowProcA;
+		wc.hInstance = GetModuleHandleA(nullptr);
+		wc.lpszClassName = "VpCaptureHarness";
+		RegisterClassA(&wc);
+		// Off the screen, or (onScreen) in the primary screen's bottom-right
+		// corner so the swapchain gets real refresh statistics.
+		const int screenW = GetSystemMetrics(SM_CXSCREEN), screenH = GetSystemMetrics(SM_CYSCREEN);
+		// VP_TEST_HARNESS_FULLSCREEN=1 (owner allows overnight): the whole
+		// primary screen, so the swapchain gets display statistics and the
+		// live extras planner runs.
+		char* fs = nullptr;
+		size_t fsn = 0;
+		const bool fullscreenEnv = _dupenv_s(&fs, &fsn, "VP_TEST_HARNESS_FULLSCREEN") == 0 && fs && std::string(fs) == "1";
+		std::free(fs);
+		const bool fullscreen = onScreen && (g_harnessFullscreen >= 0 ? g_harnessFullscreen == 1 : fullscreenEnv);
+		// Fullscreen: an ordinary activated window (foreground, covering the
+		// screen) so presentation can bypass composition and report statistics.
+		HWND hwnd = CreateWindowExA(fullscreen ? WS_EX_TOPMOST : (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | (onScreen ? WS_EX_TOPMOST : 0)), wc.lpszClassName,
+			"VP capture harness", WS_POPUP, fullscreen ? 0 : onScreen ? screenW - 660 : -4000, fullscreen ? 0 : onScreen ? screenH - 420 : -4000,
+			fullscreen ? screenW : g_harnessWindowWidth, fullscreen ? screenH : g_harnessWindowHeight, nullptr, nullptr, wc.hInstance, nullptr);
+		resources.SetWindow(hwnd);
+		Assert::IsNotNull(hwnd);
+		ShowWindow(hwnd, fullscreen ? SW_SHOW : SW_SHOWNOACTIVATE);
+		if (fullscreen)
+			SetForegroundWindow(hwnd);
+		IVideoRenderer* renderer = create(&callback, 1, hwnd, &clock, true, g_harnessQueueCapacity,
+			VideoConversionOverride::VIDEOCONVERSION_NONE, configPath.c_str(), &CaptureLog);
+		result.created = renderer != nullptr;
+		resources.SetRenderer(renderer, destroy);
+		// The VP-V interfaces exist only on a DLL of this extension ABI: a Bill baseline DLL (g_harnessRendererDll) has no
+		// QueryExtension slot in its vtable, so it is never asked.
+		IVideoRenderer* const extension = renderer && attached ? renderer : nullptr;
+		if (renderer)
+		{
+			const int width = g_harnessWidth, height = g_harnessHeight;
+			VideoStateComPtr state = new VideoState();
+			state->valid = true;
+			const int rateNumerator = plan && plan->rateNumerator > 0 ? plan->rateNumerator : film ? 24000 : 60000;
+			const int rateDenominator = plan && plan->rateNumerator > 0 ? plan->rateDenominator : 1001;
+			state->displayMode = std::make_shared<DisplayMode>(width, height, false, rateNumerator, rateDenominator);
+			state->videoFrameEncoding = encoding;
+			state->colorspace = ColorSpace::REC_709;
+			state->eotf = EOTF::SDR;
+			state->dolbyVisionTunnel = g_harnessDolbyVision;
+			// test/dv-synthetic 2026-10-24: the tunnel's source state exactly as the app builds it
+			// (PQ / BT.2020 with static defaults; DolbyVisionTunnelSourceState.h). Before this the
+			// harness rendered the decoded tunnel as SDR / Rec.709 (gamma), unlike VP.
+			if (g_harnessDolbyVision)
+				ApplyDolbyVisionTunnelSourceState(*state);
+			else if (g_harnessPqSourceNits > 0.0)
+			{
+				state->eotf = EOTF::PQ;
+				state->colorspace = ColorSpace::BT_2020;
+				state->hdrData = std::make_shared<HDRData>();
+				state->hdrData->displayPrimaryRedX = ColorSpaceToCie1931RedX(ColorSpace::BT_2020);
+				state->hdrData->displayPrimaryRedY = ColorSpaceToCie1931RedY(ColorSpace::BT_2020);
+				state->hdrData->displayPrimaryGreenX = ColorSpaceToCie1931GreenX(ColorSpace::BT_2020);
+				state->hdrData->displayPrimaryGreenY = ColorSpaceToCie1931GreenY(ColorSpace::BT_2020);
+				state->hdrData->displayPrimaryBlueX = ColorSpaceToCie1931BlueX(ColorSpace::BT_2020);
+				state->hdrData->displayPrimaryBlueY = ColorSpaceToCie1931BlueY(ColorSpace::BT_2020);
+				state->hdrData->whitePointX = ColorSpaceToCie1931WpX(ColorSpace::BT_2020);
+				state->hdrData->whitePointY = ColorSpaceToCie1931WpY(ColorSpace::BT_2020);
+				state->hdrData->masteringDisplayMinLuminance = 0.0001;
+				state->hdrData->masteringDisplayMaxLuminance = g_harnessPqSourceNits;
+				state->hdrData->maxCll = g_harnessPqSourceNits;
+				state->hdrData->maxFall = g_harnessPqSourceNits / 4.0;
+			}
+			renderer->OnVideoState(state);
+			if (g_harnessApplySnapshot)
+			{
+				ConfigFile profileConfig;
+				std::string error;
+				UnifiedProfileRuntime::Runtime runtime;
+				// CC W4 B2: each run is a fresh "process": its own configuration latches the running pathway for its
+				// snapshot, and the latch is cleared again after it (the test DLL is one process for every run).
+				struct LatchReset
+				{
+					LatchReset() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+					~LatchReset() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+				} unlatched;
+				if (profileConfig.Load(configPath, ConfigFile::ReadPolicy::Fresh) && runtime.Initialize(profileConfig, {}, error))
+				{
+					const auto snapshot = runtime.GetSnapshot();
+					CString activeState;
+					bool restart = false, live = false;
+					if (snapshot) renderer->ApplyApplicationState(*snapshot, activeState, restart, live);
+				}
+				else
+					CaptureLog(("harness: the profile snapshot failed: " + error).c_str());
+			}
+			renderer->Build();
+			// As the app does: the monitor's refresh rate (smooth motion needs it;
+			// it does not come from the window's frame statistics).
+			{
+				renderer->SetRenderLoadDisplayRefreshRate(ExactMonitorHz());
+			}
+			g_harnessShadersSelected = false;
+			if (!g_harnessShaderProfiles.empty())
+			{
+				CString activeShaders;
+				bool restart = false;
+				g_harnessShadersSelected = renderer->SelectShaderProfiles(g_harnessShaderProfiles, activeShaders, restart);
+				if (restart)
+					renderer->Build();
+			}
+			renderer->SetQueueFramePolicy(2, g_harnessQueueTarget ? g_harnessQueueTarget : (film ? 4 : 3), true);
+			if (g_harnessDelayBudgetMs > 0)   // VP-V delay budget (plugin API 42; never called on an older DLL)
+				VpvCalls::SetQueueDelayBudget(extension, g_harnessDelayBudgetMs);
+			if (g_harnessActivePictureLookahead >= 0)
+			{
+				VpvCalls::SetActivePictureLookaheadAutomatic(extension, g_harnessLookaheadAutomatic);
+				renderer->SetActivePictureLookaheadFrames(static_cast<size_t>(g_harnessActivePictureLookahead));
+			}
+			renderer->Start();
+			resources.Started();
+			// A ring of frames that outlives anything the queue holds.
+			const size_t rowBytes = static_cast<size_t>(state->BytesPerRow());
+			const size_t ringCount = (std::max)(size_t(24), g_harnessQueueCapacity + 4);
+			std::vector<std::vector<BYTE>> ring(ringCount, std::vector<BYTE>(static_cast<size_t>(state->BytesPerFrame())));
+			std::vector<SourceBuffer> buffers(ring.size());
+			const auto start = std::chrono::steady_clock::now();
+			const auto period = std::chrono::microseconds(static_cast<int64_t>(
+				1e6 * rateDenominator / rateNumerator * (plan ? plan->paceScale : 1.0)));
+			const double ticksPerUs = static_cast<double>(clock.TimingClockTicksPerSecond()) / 1e6;
+			bool resetDone = false, captureRequested = false;
+			double captureRetryAt = -1.0;   // retryRefusedCapture: the next attempt (seconds); < 0 = none
+			size_t capturesRequested = 0, nextCaptureTime = 0;
+			const timingclocktime_t startTicks = clock.TimingClockNow();
+			// test/dv-synthetic 2026-10-24: a capture is taken at the next MAIN render; a still picture
+			// (bit-exact repeats) may not render again before the run ends, so the stream continues
+			// (up to 6 s more) until every requested capture has completed.
+			auto capturesPending = [&]() {
+				const size_t wanted = capturesRequested + (captureRequested ? 1 : 0);
+				if (wanted == 0) return false;
+				size_t done = 0;
+				std::lock_guard<std::mutex> guard(g_logMutex);
+				for (const std::string& line : g_log)
+					done += line.find("Rendered-output capture complete") != std::string::npos ? 1 : 0;
+				return done < wanted; };
+			// stopWhenLogged: the log is scanned (new lines only) every 100 ms.
+			bool stopSeen = false;
+			std::chrono::steady_clock::time_point stopSeenAt, nextStopScan = start;
+			size_t stopScanned = 0;
+			auto stopRequested = [&]() {
+				if (stopWhenLogged.empty()) return false;
+				const auto now = std::chrono::steady_clock::now();
+				if (!stopSeen && now >= nextStopScan)
+				{
+					nextStopScan = now + std::chrono::milliseconds(100);
+					std::lock_guard<std::mutex> guard(g_logMutex);
+					for (; stopScanned < g_log.size() && !stopSeen; ++stopScanned)
+						if (g_log[stopScanned].find(stopWhenLogged) != std::string::npos)
+						{
+							stopSeen = true;
+							stopSeenAt = now;
+							result.stopSeenSeconds = std::chrono::duration<double>(now - start).count();
+						}
+				}
+				return stopSeen && now - stopSeenAt >= std::chrono::duration<double>(stopGraceSeconds); };
+			auto keepRunning = [&]() {
+				const auto elapsed = std::chrono::steady_clock::now() - start;
+				if (elapsed < std::chrono::duration<double>(seconds)) return !stopRequested();
+				return elapsed < std::chrono::duration<double>(seconds + 6.0) && capturesPending(); };
+			for (int n = 0; keepRunning(); ++n)
+			{
+				const FrameStep step = plan && plan->step ? plan->step(n) : FrameStep{ true, n, 0 };
+				if (plan && !resetDone && plan->resetAtSeconds >= 0.0 &&
+					std::chrono::steady_clock::now() - start >= std::chrono::duration<double>(plan->resetAtSeconds))
+				{
+					// The player's HDMI re-sync: Reset, then the (same) signal again.
+					renderer->Reset();
+					renderer->OnVideoState(state);
+					resetDone = true;
+				}
+				if (plan && !captureRequested && plan->captureAtSeconds >= 0.0 &&
+					std::chrono::steady_clock::now() - start >= std::chrono::duration<double>(
+						captureRetryAt >= 0.0 ? captureRetryAt : plan->captureAtSeconds))
+				{
+					CString captureStatus;
+					const bool accepted = renderer->RequestRenderedOutputCapture(captureStatus);
+					Logger::WriteMessage(("capture request: " + std::string(accepted ? "accepted - " : "refused - ") +
+						CStringA(captureStatus).GetString() + "\n").c_str());
+					const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+					if (!accepted && plan->retryRefusedCapture && now + 0.25 < seconds)
+						captureRetryAt = now + 0.25;   // asked again (logged each time), until accepted or the run ends
+					else
+						captureRequested = true;
+				}
+				while (plan && nextCaptureTime < plan->captureTimes.size() &&
+					std::chrono::steady_clock::now() - start >= std::chrono::duration<double>(plan->captureTimes[nextCaptureTime]))
+				{
+					CString captureStatus;
+					if (renderer->RequestRenderedOutputCapture(captureStatus))
+						++capturesRequested;
+					else
+						Logger::WriteMessage(("capture request refused at " + std::to_string(plan->captureTimes[nextCaptureTime]) + " s: " +
+							CStringA(captureStatus).GetString() + "\n").c_str());
+					++nextCaptureTime;
+				}
+				if (plan && plan->tick)
+					plan->tick(*renderer, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+				if (step.send)
+				{
+					std::vector<BYTE>& buffer = ring[n % ring.size()];
+					if (!g_harnessDvFrames.empty())
+					{
+						const std::vector<BYTE>& picture = g_harnessDvFrames[static_cast<size_t>(step.content) % g_harnessDvFrames.size()];
+						std::copy(picture.begin(), picture.begin() + (std::min)(picture.size(), buffer.size()), buffer.begin());
+					}
+					else if (encoding == VideoFrameEncoding::V210) FillV210(buffer, width, height, rowBytes, step.content);
+					else if (encoding == VideoFrameEncoding::R12B || encoding == VideoFrameEncoding::R12L ||
+						encoding == VideoFrameEncoding::R210 || encoding == VideoFrameEncoding::R10b ||
+						encoding == VideoFrameEncoding::R10l || encoding == VideoFrameEncoding::ARGB_8BIT ||
+						encoding == VideoFrameEncoding::BGRA_8BIT)
+						FillPackedRgb(buffer, height, rowBytes, step.content);
+					else FillUyvy(buffer, width, height, rowBytes, step.content);
+					// The hardware timestamp: the frame's scheduled time, as a
+					// capture card stamps it, not when this (busy) loop sent it.
+					const timingclocktime_t stamp = startTicks +
+						static_cast<timingclocktime_t>(static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(
+							period * n).count() + step.timestampOffsetUs) * ticksPerUs);
+					VideoFrame frame(buffer.data(), static_cast<uint64_t>(n + 1), stamp, &buffers[n % ring.size()], stamp);
+					if (plan && plan->fileRateNumerator > 0)
+					{
+						FileFrameTiming timing;
+						timing.sourceRateNumerator = plan->fileRateNumerator;
+						timing.sourceRateDenominator = plan->fileRateDenominator;
+						timing.sourceRateHz = static_cast<double>(plan->fileRateNumerator) / plan->fileRateDenominator;
+						timing.sampleStart100ns = static_cast<int64_t>(n) * 10000000LL * plan->fileRateDenominator / plan->fileRateNumerator;
+						timing.sampleStop100ns = static_cast<int64_t>(n + 1) * 10000000LL * plan->fileRateDenominator / plan->fileRateNumerator;
+						timing.discontinuity = n == 0;
+						Assert::IsNotNull(extension, L"file frames need a renderer DLL with the VP-V extension interfaces");
+						VpvCalls::OnTimedVideoFrame(extension, frame, timing);
+					}
+					else
+						renderer->OnVideoFrame(frame);
+				}
+				MSG msg;
+				while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageA(&msg); }
+				result.trend.push_back({ std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
+					renderer->ExitLatencyMs(), renderer->GetFrameQueueSize(), renderer->DroppedFrameCount() });
+				if (std::chrono::steady_clock::now() - start >= std::chrono::duration<double>(seconds * 0.5))
+				{
+					result.queueDepths.push_back(renderer->GetFrameQueueSize());
+					result.exitLatencyMs.push_back(renderer->ExitLatencyMs());
+				}
+				std::this_thread::sleep_until(start + period * (n + 1));
+			}
+			if (captureRequested)
+			{
+				// The capture's file is written asynchronously: wait for its log line.
+				const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+				while (std::chrono::steady_clock::now() < until && result.captureMetadata.empty())
+				{
+					MSG msg;
+					while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageA(&msg); }
+					std::vector<std::string> found;
+					{
+						std::lock_guard<std::mutex> guard(g_logMutex);
+						for (const std::string& line : g_log)
+						{
+							const size_t at = line.find("Rendered-output capture complete");
+							const size_t m = line.find("metadata=");
+							if (at != std::string::npos && m != std::string::npos)
+							{
+								const size_t end = line.find(" raw_bytes=", m);
+								found.push_back(line.substr(m + 9, end == std::string::npos ? std::string::npos : end - m - 9));
+							}
+						}
+					}
+					if (!found.empty())
+					{
+						result.captureMetadata = found.back();
+						if (capturesRequested == 0)
+							result.captureMetadataList = found;
+						break;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(20));
+				}
+			}
+			if (capturesRequested > 0)
+			{
+				const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+				for (;;)
+				{
+					MSG msg;
+					while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageA(&msg); }
+					std::vector<std::string> found;
+					{
+						std::lock_guard<std::mutex> guard(g_logMutex);
+						for (const std::string& line : g_log)
+						{
+							const size_t at = line.find("Rendered-output capture complete");
+							const size_t m = line.find("metadata=");
+							if (at != std::string::npos && m != std::string::npos)
+							{
+								const size_t end = line.find(" raw_bytes=", m);
+								found.push_back(line.substr(m + 9, end == std::string::npos ? std::string::npos : end - m - 9));
+							}
+						}
+					}
+					if (found.size() >= capturesRequested + (captureRequested ? 1 : 0) || std::chrono::steady_clock::now() >= until)
+					{
+						result.captureMetadataList = found;
+						break;
+					}
+					std::this_thread::sleep_for(std::chrono::milliseconds(20));
+				}
+			}
+			result.presented = renderer->HasPresentedLiveFrame();
+			CString status;
+			if (VpvCalls::GetDejudderStatus(extension, status)) result.dejudderStatus = CStringA(status).GetString();
+			if (VpvCalls::GetLedDriveStatus(extension, status)) result.ledStatus = CStringA(status).GetString();
+			if (VpvCalls::GetFallbacksStatus(extension, status)) result.fallbacksStatus = CStringA(status).GetString();
+			if (VpvCalls::GetSourceResolutionStatus(extension, status)) result.sourceStatus = CStringA(status).GetString();
+			status.Empty();
+			if (renderer->GetPresentationTimingStatus(status)) result.presentationStatus = CStringA(status).GetString();
+			resources.ReleaseRenderer();
+		}
+		resources.Release();
+		{
+			std::lock_guard<std::mutex> guard(g_logMutex);
+			result.log = g_log;
+		}
+		return result;
+	}
+
+	// ---- Pipeline-slot determinism / Original-pathway tests: helpers (2026-10-31) ----
+	std::string HarnessEnvText(const char* name)
+	{
+		char* v = nullptr;
+		size_t n = 0;
+		const std::string text = _dupenv_s(&v, &n, name) == 0 && v ? v : "";
+		std::free(v);
+		return text;
+	}
+
+	// The slot ids pipeline_slots_off accepts: every registry slot whose switch is honoured
+	// (the renderer refuses the others, "has no slot switch yet"). From the registry at runtime.
+	std::vector<std::string> SwitchableSlotNames()
+	{
+		std::vector<std::string> names;
+		for (const PipelineSlots::Info& info : PipelineSlots::Slots())
+			if (PipelineSlots::SwitchHonoured(info.id))
+				names.push_back(info.name);
+		return names;
+	}
+
+	// The keys the [vpv] section owns: one list, SlotOverrideLayout::IsVpvSectionKey (src/VP-V/tests/
+	// SlotOverrideLayout.h; SettingsFingerprintStructureTests checks it against RendererProfileConfig.h).
+	bool IsVpvSectionKey(const std::string& key)
+	{
+		return SlotOverrideLayout::IsVpvSectionKey(key);
+	}
+
+	// The configuration text without VP-only content, for Bill's renderer DLL: the [vpv] / [vpv.*]
+	// sections are removed, and so is any stray line that sets a [vpv] key.
+	std::string StripVpOnlyConfig(const std::string& text)
+	{
+		std::istringstream in(text);
+		std::string line, out;
+		bool inVpv = false;
+		while (std::getline(in, line))
+		{
+			const size_t first = line.find_first_not_of(" \t\r");
+			if (first != std::string::npos && line[first] == '[')
+			{
+				const size_t close = line.find(']', first);
+				const std::string section = close == std::string::npos ? std::string() : line.substr(first + 1, close - first - 1);
+				inVpv = section == "vpv" || section.rfind("vpv.", 0) == 0;
+			}
+			if (inVpv) continue;
+			const size_t colon = line.find(':');
+			if (colon != std::string::npos && first != std::string::npos && line[first] != '#' && line[first] != ';')
+			{
+				std::string key = line.substr(first, colon - first);
+				while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.pop_back();
+				if (IsVpvSectionKey(key)) continue;
+			}
+			out += line + "\n";
+		}
+		return out;
+	}
+
+	// A scratch folder for the rendered-output captures, handed to the renderer through
+	// VP_TEST_SCREENSHOT_DIR; emptied and removed again when it goes out of scope (also on a failure).
+	struct ScratchCaptureFolder
+	{
+		explicit ScratchCaptureFolder(const wchar_t* name)
+		{
+			wchar_t tempPath[MAX_PATH] = {};
+			GetTempPathW(MAX_PATH, tempPath);
+			path = std::wstring(tempPath) + name;
+			CreateDirectoryW(path.c_str(), nullptr);
+			Clear();
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", path.c_str());
+		}
+		ScratchCaptureFolder(const ScratchCaptureFolder&) = delete;
+		ScratchCaptureFolder& operator=(const ScratchCaptureFolder&) = delete;
+		~ScratchCaptureFolder()
+		{
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
+			Clear();
+			RemoveDirectoryW(path.c_str());
+		}
+		void Clear() const
+		{
+			WIN32_FIND_DATAW data{};
+			HANDLE find = FindFirstFileW((path + L"\\*").c_str(), &data);
+			if (find == INVALID_HANDLE_VALUE) return;
+			do
+			{
+				if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+					DeleteFileW((path + L"\\" + data.cFileName).c_str());
+			} while (FindNextFileW(find, &data));
+			FindClose(find);
+		}
+		std::wstring path;
+	};
+
+	// One still-picture run (5 s, capture from 2.5 s) and the capture's raw R10 hash ("" = no capture).
+	// RTX run 2026-10-31: a start-up slower than 2.5 s refused the request ("requires an active VP
+	// Renderer"); the request is now asked again every 0.25 s (retryRefusedCapture), and a run that still
+	// has no capture is repeated once (logged RETRY), so only a persistent failure reports "missing".
+	std::string StillPictureHash(VideoFrameEncoding encoding, const std::string& capturePath, bool film,
+		const std::string& extra)
+	{
+		FramePlan plan;
+		plan.captureAtSeconds = 2.5;
+		plan.retryRefusedCapture = true;
+		plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
+		std::string hash = CaptureHash(Run(encoding, capturePath, 5.0, film, extra, false, &plan));
+		if (hash.empty())
+		{
+			Logger::WriteMessage("RETRY still picture: no capture in the first run, running once more\n");
+			hash = CaptureHash(Run(encoding, capturePath, 5.0, film, extra, false, &plan));
+		}
+		return hash;
+	}
+
+	// Dithering and deband off: VP's dither is temporal, so only then are two captures comparable.
+	const char* const kStillPictureSettings = "[vprenderer.Default]\ndithering: off\ndeband: off\n";
+
+	std::wstring WideOf(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+
+	// The adapter the last render used, from g_log: "libplacebo DXGI adapter: name=<gpu> luid=..."
+	// (Bill's build logs only this one), else VP-V's "libplacebo initialized: D3D11 on <gpu>, ..." line.
+	// Returns false (name empty) when neither line is present: a parse failure is never a match.
+	bool LastRunAdapterName(std::string& name)
+	{
+		const std::string dxgiKey = "libplacebo DXGI adapter: name=";
+		const std::string initKey = "libplacebo initialized: D3D11 on ";
+		name.clear();
+		std::lock_guard<std::mutex> guard(g_logMutex);
+		for (const std::string& line : g_log)
+		{
+			const size_t at = line.find(dxgiKey);
+			if (at == std::string::npos) continue;
+			const size_t from = at + dxgiKey.size();
+			const size_t end = line.find(" luid=", from);
+			name = line.substr(from, end == std::string::npos ? std::string::npos : end - from);
+			return !name.empty();
+		}
+		for (const std::string& line : g_log)
+		{
+			const size_t at = line.find(initKey);
+			if (at == std::string::npos) continue;
+			const size_t from = at + initKey.size();
+			const size_t comma = line.find(',', from);
+			name = line.substr(from, comma == std::string::npos ? std::string::npos : comma - from);
+			return !name.empty();
+		}
+		return false;
+	}
+
+	// Logs both renders' DXGI/D3D11 adapters (matching a1-gpu-identity.ps1's regex) and appends
+	// any parse failure, cross-adapter mismatch, or VP_TEST_ADAPTER mismatch to `failures`.
+	void VerifyAdapterPair(const std::string& label, const std::string& tagA, const std::string& adapterA, bool parsedA,
+		const std::string& tagB, const std::string& adapterB, bool parsedB,
+		const std::string& wantAdapter, std::string& failures)
+	{
+		if (parsedA)
+			Logger::WriteMessage(("   D3D11 on " + adapterA + "\n").c_str());
+		if (parsedB)
+			Logger::WriteMessage(("   D3D11 on " + adapterB + "\n").c_str());
+		Logger::WriteMessage(("   adapter: " + tagA + " " + (parsedA ? adapterA : std::string("(not logged)")) +
+			", " + tagB + " " + (parsedB ? adapterB : std::string("(not logged)")) + "\n").c_str());
+		if (!parsedA)
+		{
+			Logger::WriteMessage(("   ADAPTER-NOT-PARSED " + tagA + ": " + label + "\n").c_str());
+			failures += label + ": " + tagA + " adapter was not logged (unverified); ";
+		}
+		if (!parsedB)
+		{
+			Logger::WriteMessage(("   ADAPTER-NOT-PARSED " + tagB + ": " + label + "\n").c_str());
+			failures += label + ": " + tagB + " adapter was not logged (unverified); ";
+		}
+		if (parsedA && parsedB && adapterA != adapterB)
+			failures += label + ": the two renders used different adapters (" + tagA + " " + adapterA +
+				", " + tagB + " " + adapterB + "); ";
+		if (!wantAdapter.empty())
+		{
+			if (parsedA && adapterA.find(wantAdapter) == std::string::npos)
+				failures += label + ": " + tagA + " adapter '" + adapterA + "' does not match VP_TEST_ADAPTER='" + wantAdapter + "'; ";
+			if (parsedB && adapterB.find(wantAdapter) == std::string::npos)
+				failures += label + ": " + tagB + " adapter '" + adapterB + "' does not match VP_TEST_ADAPTER='" + wantAdapter + "'; ";
+		}
+	}
+
+	// Returns true when `unit` (e.g. "U6") has a counted row in the final Compute-once report of `log`.
+	bool ComputeOnceUnitSeenInLastReport(const std::vector<std::string>& log, const std::string& unit)
+	{
+		size_t from = log.size();
+		for (size_t i = 0; i < log.size(); ++i)
+			if (log[i].find("Compute-once report (") != std::string::npos)
+				from = i;
+		const std::string needle = "Compute-once unit " + unit + " variant ";
+		for (size_t i = from; i < log.size(); ++i)
+			if (log[i].find(needle) != std::string::npos)
+				return true;
+		return false;
+	}
+
+	struct ComputeOnceEnvGuard
+	{
+		bool active = true;
+		ComputeOnceEnvGuard()
+		{
+			const std::wstring one = L"1";
+			SetHarnessEnvironment(L"VP_DEBUG_COMPUTE_ONCE", &one);
+			ComputeOnce::RefreshFromEnvironment();
+		}
+		void Clear()
+		{
+			if (active)
+			{
+				SetHarnessEnvironment(L"VP_DEBUG_COMPUTE_ONCE", nullptr);
+				ComputeOnce::RefreshFromEnvironment();
+				active = false;
+			}
+		}
+		~ComputeOnceEnvGuard() { Clear(); }
+	};
+
+	void ParseAndAssertComputeOnceLeg(const RunResult& r, const char* legTag, const std::string& expect,
+		const std::string& expectLogLine, bool isBaseline)
+	{
+		// The last report in the log (an earlier periodic one is superseded).
+		size_t from = r.log.size();
+		for (size_t i = 0; i < r.log.size(); ++i)
+			if (r.log[i].find("Compute-once report (") != std::string::npos)
+				from = i;
+		std::string summary;
+		int printed = 0;
+		for (size_t i = from; i < r.log.size(); ++i)
+		{
+			const std::string& l = r.log[i];
+			if (l.find("Compute-once summary ") != std::string::npos)
+				summary = l;
+			if (l.find("Compute-once DUPLICATE ") != std::string::npos || l.find("Compute-once HIDDEN-COPY ") != std::string::npos
+				|| l.find("Compute-once gap ") != std::string::npos || l.find("Compute-once gpu UNATTRIBUTED ") != std::string::npos
+				|| l.find("Compute-once gpu HIDDEN-COPY ") != std::string::npos || l.find("Compute-once gpu owner ") != std::string::npos
+				|| l.find("Compute-once unit ") != std::string::npos || l.find("Compute-once not-instrumented ") != std::string::npos
+				|| l.find("Compute-once gpu rule-unmatched ") != std::string::npos)
+			{
+				Logger::WriteMessage(("   " + l + (l.empty() || l.back() != '\n' ? "\n" : "")).c_str());
+				++printed;
+			}
+		}
+		const std::string tagPrefix = (legTag && *legTag) ? (std::string("[") + legTag + "] ") : std::string();
+		const std::wstring wTagPrefix(tagPrefix.begin(), tagPrefix.end());
+		Logger::WriteMessage(("== compute-once " + tagPrefix + "real clip: presented " + std::string(r.presented ? "yes" : "NO") + ", " + std::to_string(printed)
+			+ " report rows; " + (summary.empty() ? std::string("NO SUMMARY\n") : summary + (summary.back() != '\n' ? "\n" : ""))).c_str());
+		Logger::WriteMessage(("   " + r.fallbacksStatus + "\n").c_str());
+		Assert::IsTrue(r.presented, (wTagPrefix + L"the clip was presented").c_str());
+		Assert::IsFalse(summary.empty(), (wTagPrefix + L"no compute-once report in the log (was VP_DEBUG_COMPUTE_ONCE read before this test?)").c_str());
+		auto field = [&summary](const char* name) {
+			const std::string key = std::string(" ") + name + " ";
+			const size_t at = summary.find(key);
+			return at == std::string::npos ? -1LL : std::atoll(summary.c_str() + at + key.size());
+		};
+		const long long duplicates = field("duplicates"), unattributed = field("gpu-unattributed"), passes = field("gpu-passes");
+		const long long gaps = field("gaps"), hidden = field("hidden-copies"), gpuHidden = field("gpu-hidden-copies");
+		const long long rulesMatched = field("gpu-rules-matched"), privateRulesMatched = field("gpu-private-rules-matched");
+		Logger::WriteMessage(expectLogLine.c_str());
+		std::string missing;
+		for (size_t at = 0; at <= expect.size();)
+		{
+			size_t end = expect.find(',', at);
+			if (end == std::string::npos)
+				end = expect.size();
+			const std::string unit = expect.substr(at, end - at);
+			at = end + 1;
+			if (unit.empty())
+				continue;
+			bool seen = false;
+			for (size_t i = from; i < r.log.size() && !seen; ++i)
+				seen = r.log[i].find("Compute-once unit " + unit + " variant ") != std::string::npos;
+			if (!seen)
+				missing += (missing.empty() ? "" : " ") + unit;
+		}
+		Logger::WriteMessage(("== compute-once " + tagPrefix + std::string(isBaseline ? "BEFORE (baseline)" : "AFTER") + ": hidden-copies cpu "
+			+ std::to_string(hidden) + " gpu " + std::to_string(gpuHidden) + ", gaps " + std::to_string(gaps) + ", gpu rules matched "
+			+ std::to_string(rulesMatched) + " (private " + std::to_string(privateRulesMatched) + "), expected units missing: "
+			+ (missing.empty() ? std::string("none") : missing) + "\n").c_str());
+		Assert::IsTrue(passes > 0, (wTagPrefix + L"the GPU attribution saw no pass").c_str());
+		Assert::IsTrue(rulesMatched > 0, (wTagPrefix + L"no seeded GPU rule matched a pass (the attribution rules see nothing)").c_str());
+		Assert::IsTrue(missing.empty(), (wTagPrefix + L"expected units never counted (mis-keyed or not run): "
+			+ std::wstring(missing.begin(), missing.end())).c_str());
+		Assert::AreEqual(0LL, gaps, (wTagPrefix + L"units noted without a source frame (seq < 0): see the gap lines").c_str());
+		if (isBaseline)
+		{
+			// BEFORE: the known private copies must be SEEN, so the AFTER zero is not vacuous. Reported, not hidden.
+			Assert::IsTrue(hidden + gpuHidden > 0, L"BEFORE run: no hidden copy detected (the private-copy rows see nothing)");
+			return;
+		}
+		Assert::AreEqual(0LL, duplicates, (wTagPrefix + L"shared units computed more than once per (frame, variant): see the DUPLICATE lines").c_str());
+		Assert::AreEqual(0LL, unattributed, (wTagPrefix + L"GPU passes without an owner: see the gpu UNATTRIBUTED lines").c_str());
+		Assert::AreEqual(0LL, hidden, (wTagPrefix + L"CPU hidden copies of shared units: see the HIDDEN-COPY lines").c_str());
+		Assert::AreEqual(0LL, gpuHidden, (wTagPrefix + L"GPU hidden copies of shared units: see the gpu HIDDEN-COPY lines").c_str());
+	}
+}
+
+namespace Tests
+{
+	TEST_CLASS(RendererCaptureHarnessTests)
+	{
+	public:
+		// Whatever a test left (a failed test skips its own restores): the harness defaults and no
+		// test environment variables for the next test.
+		TEST_METHOD_CLEANUP(ResetHarness)
+		{
+			ResetHarnessDefaults();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(OnScreenLiveExtrasAndEstimateAhead)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuOnScreen")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OnScreenLiveExtrasAndEstimateAhead)
+		{
+			const HarnessScope harnessScope;
+			// Overnight only (owner 2026-10-13): VP_TEST_HARNESS_ONSCREEN=1 with
+			// VP_TEST_GPU=hardware. A small window on the screen gets real
+			// refresh statistics, so VP's live extras planner and estimate ahead
+			// run: 23.976p with the de-judder (standard and gpu, ahead on and
+			// off) and 59.94p (standard and gpu). A report: the de-judder and
+			// presentation lines and the log's de-judder summary per run.
+			char* v = nullptr;
+			size_t n = 0;
+			const bool on = _dupenv_s(&v, &n, "VP_TEST_HARNESS_ONSCREEN") == 0 && v && std::string(v) == "1";
+			std::free(v);
+			if (!on)
+			{
+				Logger::WriteMessage("SKIP-OPT-IN OnScreenLiveExtrasAndEstimateAhead: VP_TEST_HARNESS_ONSCREEN=1 only; not run\n");
+				return;
+			}
+			if (!RequireHardwareOrSkip("OnScreenLiveExtrasAndEstimateAhead")) return;
+			char* sv = nullptr;
+			const double seconds = _dupenv_s(&sv, &n, "VP_TEST_HARNESS_SECONDS") == 0 && sv ? std::atof(sv) : 60.0;
+			std::free(sv);
+			struct Case { const char* name; const char* path; bool film; const char* extra; };
+			const Case cases[] = {
+				{ "23.976p standard, ahead on", "standard", true, "dejudder_strength: 0.25@occlusion_mask: on@" },
+				{ "23.976p gpu, ahead on", "gpu", true, "dejudder_strength: 0.25@occlusion_mask: on@" },
+				{ "23.976p standard, ahead off", "standard", true, "dejudder_strength: 0.25@occlusion_mask: on@dejudder_estimate_ahead: off@" },
+				{ "23.976p gpu, ahead off", "gpu", true, "dejudder_strength: 0.25@occlusion_mask: on@dejudder_estimate_ahead: off@" },
+				{ "59.94p standard", "standard", false, "" },
+				{ "59.94p gpu", "gpu", false, "" } };
+			// Render-ahead follow-up 2026-10-17: this test runs the per-refresh planner (render_ahead
+			// off), which needs DXGI frame statistics. On a display without them (the laptop's
+			// internal panel) every film case held with "timing not known: display rate" and the
+			// test passed vacuously. Such a run is now reported INCONCLUSIVE with the marker
+			// SKIP-NO-DISPLAY-TIMING (run_chain_gate.ps1 fails on it when on-screen is requested).
+			// VP_TEST_HARNESS_FULLSCREEN=1|both: the fullscreen pass (reported separately).
+			int failures = 0;
+			for (const int mode : OnScreenModes())
+			{
+			g_harnessFullscreen = mode;
+			const std::string modeName = OnScreenModeName(mode);
+			int noTiming = 0, filmCases = 0, filmWithExtras = 0;
+			for (const Case& c : cases)
+			{
+				std::string extra = c.extra;
+				for (char& ch : extra) if (ch == '@') ch = '\n';
+				const RunResult r = Run(VideoFrameEncoding::V210, c.path, seconds > 5.0 ? seconds : 60.0, c.film, extra, true);
+				Logger::WriteMessage((std::string("== [") + modeName + "] " + c.name + ": presented " + (r.presented ? "yes" : "NO")).c_str());
+				Logger::WriteMessage(("   de-judder: " + r.dejudderStatus).c_str());
+				Logger::WriteMessage(("   presentation: " + r.presentationStatus).c_str());
+				std::string lastAhead, lastHold, phase;
+				int extrasLines = 0;
+				for (const std::string& line : r.log)
+				{
+					if (line.find("De-judder estimate ahead:") != std::string::npos) lastAhead = line;
+					if (line.find("De-judder: hold") != std::string::npos) lastHold = line;
+					if (line.find("De-judder phase:") != std::string::npos) phase = line;
+					if (line.find("De-judder extra:") != std::string::npos) ++extrasLines;
+				}
+				Logger::WriteMessage(("   " + phase).c_str());
+				Logger::WriteMessage(("   " + lastAhead).c_str());
+				Logger::WriteMessage(("   " + lastHold).c_str());
+				Logger::WriteMessage(("   extras logged: " + std::to_string(extrasLines)).c_str());
+				// The GPU used, the dither's vector source and every hold reason.
+				std::map<std::string, int> holds;
+				for (const std::string& line : r.log)
+				{
+					if (line.find("VP_TEST_ADAPTER") != std::string::npos || line.find("Sigma-delta vectors") != std::string::npos)
+						Logger::WriteMessage(("   " + line).c_str());
+					const size_t at = line.find("De-judder: hold (");
+					if (at != std::string::npos)
+						++holds[line.substr(at + 17, line.find(';', at) - at - 17)];
+				}
+				for (const auto& hold : holds)
+					Logger::WriteMessage(("   hold: " + hold.first + " x" + std::to_string(hold.second)).c_str());
+				if (c.film)
+				{
+					++filmCases;
+					filmWithExtras += extrasLines > 0 ? 1 : 0;
+					// No statistics: the display rate never became known, so nothing was tested.
+					if (extrasLines == 0 && holds.count("timing not known: display rate") > 0)
+					{
+						++noTiming;
+						Logger::WriteMessage("   INCONCLUSIVE: the display gave no frame statistics (timing not known: display rate)");
+					}
+				}
+				failures += r.presented ? 0 : 1;
+			}
+			Logger::WriteMessage(("-- [" + modeName + "] film cases with extras " + std::to_string(filmWithExtras) + " of " +
+				std::to_string(filmCases) + ", without display timing " + std::to_string(noTiming)).c_str());
+			if (noTiming > 0)
+				Logger::WriteMessage(("SKIP-NO-DISPLAY-TIMING OnScreenLiveExtrasAndEstimateAhead: [" + modeName + "] " +
+					std::to_string(noTiming) + " film case(s) held for want of DXGI frame statistics; outcome INCONCLUSIVE "
+					"(the per-refresh planner needs statistics; render_ahead runs open loop: see OnScreenRenderAheadExtras)\n").c_str());
+			}
+			Assert::AreEqual(0, failures, L"every on-screen run presented frames");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(RecordedStreamReplaysThroughTheRenderer)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RecordedStreamReplaysThroughTheRenderer)
+		{
+			const HarnessScope harnessScope;
+			// Owner 2026-10-15: a recording from VideoProcessorStreamRecorder
+			// (frames.csv: hardware times, periods since the previous frame,
+			// bit-exact repeats) replayed through the real renderer with
+			// pulldown on - its timing, gaps, jitter and repeat cadence as
+			// captured. VP_TEST_STREAM_DIR=<recording folder>; without it a
+			// synthetic recording (24p in 29.97 Hz with a 2-frame gap) checks
+			// the replay itself. Hardware only.
+			if (!RequireHardwareOrSkip("RecordedStreamReplaysThroughTheRenderer")) return;
+			char* dirValue = nullptr;
+			size_t dn = 0;
+			std::string dir = _dupenv_s(&dirValue, &dn, "VP_TEST_STREAM_DIR") == 0 && dirValue ? dirValue : "";
+			std::free(dirValue);
+			const bool synthetic = dir.empty();
+			if (synthetic)
+			{
+				// 29.97 Hz, 24p carried with one repeat in five, frames 90-91 missed.
+				dir = Here() + "stream-replay-synthetic";
+				CreateDirectoryA(dir.c_str(), nullptr);
+				std::ofstream csv(dir + "\\frames.csv", std::ios::trunc);
+				csv << "index,hw_time_100ns,hw_duration_100ns,stream_time,stream_duration,callback_qpc,periods_since_previous,buffered,flags,no_input,hash,exact_repeat,callback_us\n";
+				const long long duration = 333667;   // 100 ns units at 29.97 Hz
+				int index = 0;
+				long long lastSlot = -1;
+				for (long long slot = 0; slot < 300; ++slot)
+				{
+					if (slot == 90 || slot == 91)
+						continue;
+					const bool repeat = slot % 5 == 4;
+					csv << index++ << "," << slot * duration + (slot * 7919 % 2000) << "," << duration << ",0,0,0,"
+						<< (lastSlot < 0 ? 0 : slot - lastSlot) << ",0,0x0,0,0," << (repeat ? 1 : 0) << ",0\n";
+					lastSlot = slot;
+				}
+			}
+			// The recording: per frame its hardware time, periods and repeat.
+			struct Row { long long time = 0, duration = 0; int periods = 0; bool repeat = false; };
+			std::vector<Row> rows;
+			{
+				std::ifstream csv(dir + "\\frames.csv");
+				Assert::IsTrue(csv.good(), L"stream replay: no frames.csv");
+				std::string line;
+				std::getline(csv, line);   // header
+				while (std::getline(csv, line))
+				{
+					std::vector<std::string> f;
+					std::stringstream ss(line);
+					std::string cell;
+					while (std::getline(ss, cell, ',')) f.push_back(cell);
+					if (f.size() < 12) continue;
+					Row r;
+					r.time = std::atoll(f[1].c_str());
+					r.duration = std::atoll(f[2].c_str());
+					r.periods = std::atoi(f[6].c_str());
+					r.repeat = f[11] == "1";
+					if (f.size() > 9 && f[9] == "1") continue;   // no input
+					rows.push_back(r);
+				}
+			}
+			Assert::IsTrue(rows.size() > 30, L"stream replay: too few frames");
+			std::vector<long long> durations;
+			for (const Row& r : rows) if (r.duration > 0) durations.push_back(r.duration);
+			std::sort(durations.begin(), durations.end());
+			const long long duration = durations[durations.size() / 2];
+			const double signalHz = 1.0e7 / static_cast<double>(duration);
+			// Signal slots: a frame's slot from the periods; missed slots are
+			// not sent; the jitter is the hardware time against the slot.
+			struct Slot { bool send = false; int content = 0; long long offset100ns = 0; };
+			std::vector<Slot> slots;
+			int content = 0;
+			for (size_t i = 0; i < rows.size(); ++i)
+			{
+				const int step = i == 0 ? 1 : std::max(1, rows[i].periods);
+				for (int k = 1; k < step; ++k) slots.push_back(Slot{});   // missed
+				if (!rows[i].repeat) ++content;
+				Slot s;
+				s.send = true;
+				s.content = content;
+				const long long ideal = rows[0].time + static_cast<long long>(slots.size()) * duration;
+				s.offset100ns = rows[i].time - ideal;
+				slots.push_back(s);
+			}
+			long long maxOffset = 0;
+			for (const Slot& s : slots) if (s.send) maxOffset = std::max(maxOffset, s.offset100ns);
+			FramePlan plan;
+			plan.rateNumerator = static_cast<int>(std::lround(signalHz * 1000.0));
+			plan.rateDenominator = 1000;
+			plan.step = [slots, maxOffset](int n)
+			{
+				FrameStep f;
+				if (n >= static_cast<int>(slots.size())) { f.send = false; return f; }
+				f.send = slots[n].send;
+				f.content = slots[n].content;
+				f.timestampOffsetUs = (slots[n].offset100ns - maxOffset) / 10;   // never ahead of its slot
+				return f;
+			};
+			const double seconds = std::min(60.0, slots.size() / signalHz);
+			const RunResult r = Run(VideoFrameEncoding::V210, "standard", seconds, false,
+				"dejudder_strength: 0.25\ndejudder_pulldown: on\n", false, &plan);
+			char head[160];
+			std::snprintf(head, sizeof(head), "== stream replay (%s): %zu frames at %.3f Hz, %.1f s",
+				synthetic ? "synthetic" : dir.c_str(), rows.size(), signalHz, seconds);
+			Logger::WriteMessage(head);
+			Logger::WriteMessage(("   de-judder: " + r.dejudderStatus).c_str());
+			int locks = 0, missed = 0, invalidations = 0;
+			for (const std::string& line : r.log)
+			{
+				if (line.find("Pulldown:") != std::string::npos) { ++locks; Logger::WriteMessage(("   " + line).c_str()); }
+				if (line.find("capture missed") != std::string::npos) { ++missed; Logger::WriteMessage(("   " + line).c_str()); }
+				if (line.find("motion invalidated") != std::string::npos) ++invalidations;
+			}
+			Logger::WriteMessage(("   pulldown lines " + std::to_string(locks) + ", missed lines " + std::to_string(missed) +
+				", invalidations " + std::to_string(invalidations)).c_str());
+			Assert::IsTrue(r.presented, (L"stream replay: frames presented\n" + r.Tail()).c_str());
+			if (synthetic)
+			{
+				Assert::IsTrue(r.Logged("(4 new of 5)"), (L"synthetic replay: pulldown locks\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("capture missed"), (L"synthetic replay: the gap is counted\n" + r.Tail()).c_str());
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(OpticalFlowIsTheDefaultMotionSource)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OpticalFlowIsTheDefaultMotionSource)
+		{
+			const HarnessScope harnessScope;
+			// docs/VP-nvof-ahead.md (owner 2026-10-16): the optical-flow engine is the
+			// established default motion source; optical_flow: off = the block searches.
+			// Without the engine (not NVIDIA) the default falls back to the searches.
+			if (!RequireHardwareOrSkip("OpticalFlowIsTheDefaultMotionSource")) return;
+			auto source = [](const RunResult& r) {
+				std::string last;
+				for (const std::string& line : r.log)
+					if (line.find("De-judder motion:") != std::string::npos) last = line;
+				return last;
+			};
+			const FramePlan plan = RatePlan(HarnessMonitorHz() * 0.4);
+			const RunResult on = Run(VideoFrameEncoding::V210, "gpu", 4.0, false, "dejudder_strength: 0.25\n", false, &plan);
+			const RunResult off = Run(VideoFrameEncoding::V210, "gpu", 4.0, false, "dejudder_strength: 0.25\noptical_flow: off\n", false, &plan);
+			Logger::WriteMessage(("default: " + source(on) + "\n").c_str());
+			Logger::WriteMessage(("off: " + source(off) + "\n").c_str());
+			// The producer ahead (docs/VP-nvof-ahead.md): its decisions and statistics.
+			for (const std::string& line : on.log)
+				if (line.find("Motion ahead") != std::string::npos || line.find("De-judder motion:") != std::string::npos)
+					Logger::WriteMessage(("  " + line + "\n").c_str());
+			Assert::IsTrue(on.presented && off.presented, L"both runs presented");
+			Assert::IsFalse(source(on).empty(), (L"the default run reports its motion source\n" + on.Tail()).c_str());
+			Assert::IsTrue(source(on).find("optical_flow off") == std::string::npos, L"the default is not off");
+			Assert::IsTrue(source(off).find("block searches (optical_flow off)") != std::string::npos,
+				(L"optical_flow: off runs the searches\n" + off.Tail()).c_str());
+			if (source(on).find("optical-flow engine") == std::string::npos)
+				Logger::WriteMessage("note: no optical-flow engine on this GPU - the default fell back to the searches\n");
+			// Planner Q1: with the pair computed ahead, the camera motion comes from the engine.
+			bool ahead = false, cameraFromEngine = false;
+			for (const std::string& line : on.log)
+			{
+				ahead = ahead || line.find("optical-flow engine (computed ahead") != std::string::npos;
+				cameraFromEngine = cameraFromEngine || line.find("camera from the engine") != std::string::npos;
+			}
+			if (ahead)
+				Assert::IsTrue(cameraFromEngine, (L"pairs computed ahead: the camera from the engine\n" + on.Tail()).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(FallbacksEngagedIsPopulatedByTheCaptureUnpackFallback)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FallbacksEngagedIsPopulatedByTheCaptureUnpackFallback)
+		{
+			const HarnessScope harnessScope;
+			// r6 fix 7 (vp-no-silent-fallbacks): the capture GPU unpack's automatic CPU fallback is
+			// listed under "Fallbacks engaged"; a clean run says "none".
+			if (!RequireHardwareOrSkip("FallbacksEngagedIsPopulatedByTheCaptureUnpackFallback")) return;
+			// WAIVER-C5-FBCLEAN (lead 18): "none" is only true where every OTHER entry is legitimately released, so both legs run:
+			//  - the Beta lane (fbo_float32 at its default auto = float32 intermediates): "picture precision" is released there
+			//    (PicturePrecision::Classify); the Stable 7.360 lane has no float32 switch and lists it by design (S-12BIT);
+			//  - B1 (plan d7, gate-union-b1 condition 3): the `vector_demand: off` override is deleted. With the engine ON at its
+			//    defaults the W2-C1 (B9) NoStarter entries "vector_engine" and "motion engine" (a 59.94p video source starts no
+			//    de-judder) are released by B1's engine switch (DecideForHost), so the clean leg must still read "none".
+			// The same configuration on the forced-fallback leg, so the capture GPU unpack is the first (only) entry listed.
+			const std::string released;   // no override: the engine ON at its defaults
+			_putenv_s("VP_TEST_HARNESS_BETA", "1");
+			{
+				const RunResult clean = Run(VideoFrameEncoding::V210, "gpu", 2.0, false, released);
+				Assert::AreEqual(std::string("Fallbacks engaged: none"), clean.fallbacksStatus, (L"clean\n" + clean.Tail()).c_str());
+			}
+			_putenv_s("VP_TEST_CAPTURE_UNPACK_FAIL", "1");
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 2.0, false, released);
+			_putenv_s("VP_TEST_CAPTURE_UNPACK_FAIL", "");
+			_putenv_s("VP_TEST_HARNESS_BETA", "");
+			Logger::WriteMessage(("fallbacks: " + r.fallbacksStatus + "\n").c_str());
+			Assert::IsTrue(r.fallbacksStatus.find("Fallbacks engaged: capture GPU unpack (CPU formatters") == 0,
+				(L"the fallback listed\n" + r.Tail()).c_str());
+			Assert::IsTrue(r.Logged("Fallbacks engaged: capture GPU unpack"), (L"logged once\n" + r.Tail()).c_str());
+			Assert::IsTrue(r.presented, (L"frames presented on the CPU path\n" + r.Tail()).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(LowFrameRateSourcesDoNotCrash)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LowFrameRateSourcesDoNotCrash)
+		{
+			const HarnessScope harnessScope;
+			// r6 fix 5 (queue item 25): a 6 fps source crashed the Beta renderer. Low rates (below
+			// CaptureRateBounds' 10 Hz floor too) run through the real renderer with the de-judder,
+			// interpolation and render-ahead on, on both capture paths, without a crash.
+			if (!RequireHardwareOrSkip("LowFrameRateSourcesDoNotCrash")) return;
+			// numerator/denominator: the frames' rate. The signal's mode stays at 24p (a DisplayMode
+			// below 10 Hz is refused upstream); file: timed file frames carrying the low film rate,
+			// else captured frames delivered at the low rate under the 24p mode.
+			struct Case { int numerator; int denominator; bool file; const char* path; const char* extra; };
+			const Case cases[] = {
+				{ 6000, 1000, true, "gpu", "dejudder_strength: 0.25\n" },
+				{ 6000, 1000, true, "standard", "dejudder_strength: 0.25\ninterpolation: auto\n" },
+				{ 6000, 1001, true, "gpu", "dejudder_strength: 0.25\nrender_ahead: on\nrender_ahead_queue_credit: on\n" },
+				{ 6000, 1000, false, "gpu", "dejudder_strength: 0.25\ninterpolation: auto\n" },
+				{ 8000, 1000, true, "gpu", "interpolation: always\n" },
+				{ 12000, 1000, false, "gpu", "dejudder_strength: 0.25\n" },
+				{ 3000, 1000, true, "gpu", "dejudder_strength: 0.25\n" } };
+			for (const bool beta : { false, true })
+			for (const Case& c : cases)
+			{
+				_putenv_s("VP_TEST_HARNESS_BETA", beta ? "1" : "");
+				FramePlan plan;
+				plan.rateNumerator = 24000;
+				plan.rateDenominator = 1001;
+				plan.paceScale = (24000.0 / 1001.0) / (static_cast<double>(c.numerator) / c.denominator);
+				if (c.file)
+				{
+					plan.fileRateNumerator = static_cast<unsigned>(c.numerator);
+					plan.fileRateDenominator = static_cast<unsigned>(c.denominator);
+				}
+				plan.step = [](int n) { FrameStep f; f.content = n; return f; };
+				const RunResult r = Run(VideoFrameEncoding::V210, c.path, 4.0, true, c.extra, false, &plan);
+				char name[160];
+				snprintf(name, sizeof(name), "%s %.3f fps %s %s [%s]", beta ? "Beta" : "Default",
+					static_cast<double>(c.numerator) / c.denominator, c.file ? "file" : "captured", c.path, c.extra);
+				Logger::WriteMessage((std::string("== ") + name + ": presented " + (r.presented ? "yes" : "NO") +
+					"; " + r.dejudderStatus + "; " + r.fallbacksStatus + "\n").c_str());
+				const std::wstring wname(name, name + strlen(name));
+				Assert::IsTrue(r.created, (wname + L": renderer created\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.presented, (wname + L": frames presented\n" + r.Tail()).c_str());
+			}
+			_putenv_s("VP_TEST_HARNESS_BETA", "");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ByteIdenticalToTheR6BaselineWithThePlaceholdersOff)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ByteIdenticalToTheR6BaselineWithThePlaceholdersOff)
+		{
+			const HarnessScope harnessScope;
+			// The skeleton's promise (ADR-0015): with every placeholder slot off (the default) the
+			// rendered output is byte-identical to the build before the skeleton (fix/r6-baseline).
+			// VP_TEST_BASELINE_RENDERER_DLL names that build's VideoProcessorVPRenderer.dll; the same
+			// still picture is rendered by both DLLs and the rendered-output captures' raw R10 hashes
+			// compared (dither and deband off, so the picture is deterministic).
+			// W6 fix A1: a missing or incompatible baseline logs SKIP-NO-BASELINE / SKIP-INCOMPATIBLE-BASELINE (the chain gate
+			// fails on both) and fails under VP_TEST_REQUIRE_HARDWARE=1, as at W1.
+			// VP_TEST_BASELINE_CONFIGS=extraction (W6 extraction identity, bill-extraction H2; refs/108 s5.2) adds the VP-V
+			// pathway configurations below to each case; without it the test is unchanged.
+			if (!RequireHardwareOrSkip("ByteIdenticalToTheR6BaselineWithThePlaceholdersOff")) return;
+			std::string baseline;
+			if (!HardwarePrerequisites::BaselineRendererOrSkip("ByteIdenticalToTheR6BaselineWithThePlaceholdersOff",
+				"VP_TEST_BASELINE_RENDERER_DLL", VP_LIBPLACEBO_PLUGIN_API_VERSION, baseline))
+				return;
+			const ScratchCaptureFolder shots(L"vp-byte-identity");
+			const std::string wantAdapter = HarnessEnvText("VP_TEST_ADAPTER");
+			FramePlan plan;
+			plan.captureAtSeconds = 2.5;
+			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
+			// The default (B3 on since 2026-10-24) and the explicit pre-B3 path (the r6 reference).
+			const std::string extra = "[vprenderer.Default]\ndithering: off\ndeband: off\n";
+			const std::string preB3 = extra + "[vpv]\npipeline_entrance_once: off\n";
+			struct Case { const char* name; VideoFrameEncoding encoding; const char* path; bool film; };
+			const Case cases[] = { { "v210 gpu 23.976", VideoFrameEncoding::V210, "gpu", true },
+				{ "v210 standard 59.94", VideoFrameEncoding::V210, "standard", false } };
+			std::string failures;
+			for (const Case& c : cases)
+			{
+				g_harnessRendererDll.clear();
+				const RunResult ours = Run(c.encoding, c.path, 3.5, c.film, extra, false, &plan);
+				std::string adapterOurs;
+				const bool oursParsed = LastRunAdapterName(adapterOurs);
+				const RunResult oursPreB3 = Run(c.encoding, c.path, 3.5, c.film, preB3, false, &plan);
+				std::string adapterPreB3;
+				const bool preB3Parsed = LastRunAdapterName(adapterPreB3);
+				g_harnessRendererDll = baseline;
+				const RunResult theirs = Run(c.encoding, c.path, 3.5, c.film, extra, false, &plan);
+				std::string adapterTheirs;
+				const bool theirsParsed = LastRunAdapterName(adapterTheirs);
+				g_harnessRendererDll.clear();
+				const std::string a = CaptureHash(ours), a0 = CaptureHash(oursPreB3), b = CaptureHash(theirs);
+				Logger::WriteMessage((std::string("== ") + c.name + ": skeleton (B3 default) " + a + ", skeleton (B3 off) " + a0 +
+					", r6 " + b + "\n").c_str());
+				VerifyAdapterPair(c.name, "after", adapterOurs, oursParsed, "before", adapterTheirs, theirsParsed, wantAdapter, failures);
+				VerifyAdapterPair(std::string(c.name) + " (B3 off)", "after", adapterPreB3, preB3Parsed, "before", adapterTheirs, theirsParsed, wantAdapter, failures);
+				if (a.empty() || a0.empty() || b.empty())
+					failures += std::string(c.name) + ": a capture is missing; ";
+				else
+				{
+					if (a != b)
+						failures += std::string(c.name) + ": the output (B3 default) differs from the r6 baseline; ";
+					if (a0 != b)
+						failures += std::string(c.name) + ": the output (B3 off) differs from the r6 baseline; ";
+				}
+				// The extraction configurations, each written explicitly for both DLLs (the before DLL's own defaults differ:
+				// analysis_lane was off at W5). (a) the 57f9a545a shipping defaults (lane on, as sealed); (a0) lane off (the W5
+				// default and A2's restored one); (b) render_ahead with the queue credit and the de-judder (the refs/108 s5.2
+				// profile); (c) lane + resync_event on; (d) the Original pathway. A mismatch re-runs ours once and reports
+				// whether ours is self-consistent, so a nondeterministic configuration is told apart from a changed one.
+				if (HarnessEnvText("VP_TEST_BASELINE_CONFIGS") != "extraction")
+					continue;
+				struct Config { const char* name; const char* text; };
+				static const Config kExtraction[] = {
+					{ "(a) shipping defaults, analysis_lane on", "[vpv.skeleton]\nanalysis_lane: on\n" },
+					{ "(a0) analysis_lane off", "[vpv.skeleton]\nanalysis_lane: off\n" },
+					{ "(b) render_ahead on", "render_ahead: on\nrender_ahead_queue_credit: on\ndejudder_strength: 0.25\n[vpv.skeleton]\nanalysis_lane: on\n" },
+					{ "(c) analysis_lane + resync_event on", "[vpv]\nresync_event: on\n[vpv.skeleton]\nanalysis_lane: on\n" },
+					{ "(d) original pathway", "[vpv]\npipeline_original_pathway: on\n" } };
+				for (const Config& k : kExtraction)
+				{
+					const std::string text = extra + k.text;
+					g_harnessRendererDll.clear();
+					const std::string after = CaptureHash(Run(c.encoding, c.path, 3.5, c.film, text, false, &plan));
+					std::string adapterAfter;
+					const bool afterParsed = LastRunAdapterName(adapterAfter);
+					g_harnessRendererDll = baseline;
+					const std::string before = CaptureHash(Run(c.encoding, c.path, 3.5, c.film, text, false, &plan));
+					std::string adapterBefore;
+					const bool beforeParsed = LastRunAdapterName(adapterBefore);
+					g_harnessRendererDll.clear();
+					const std::string label = std::string(c.name) + " " + k.name;
+					Logger::WriteMessage(("== extraction " + label + ": after " + after + ", before " + before + "\n").c_str());
+					VerifyAdapterPair("extraction " + label, "after", adapterAfter, afterParsed, "before", adapterBefore, beforeParsed, wantAdapter, failures);
+					if (after.empty() || before.empty())
+						failures += label + ": a capture is missing; ";
+					else if (after != before)
+					{
+						const std::string again = CaptureHash(Run(c.encoding, c.path, 3.5, c.film, text, false, &plan));
+						Logger::WriteMessage(("   mismatch: ours again " + again +
+							(again == after ? " (ours self-consistent)" : " (ours NOT self-consistent)") + "\n").c_str());
+						failures += label + ": the output differs from the baseline" +
+							(again == after ? std::string() : std::string(" (ours not self-consistent)")) + "; ";
+					}
+				}
+			}
+			Assert::IsTrue(failures.empty(), std::wstring(failures.begin(), failures.end()).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(DeterminismRunTwiceEverySlotConfigurationWithTheDrain)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DeterminismRunTwiceEverySlotConfigurationWithTheDrain)
+		{
+			const HarnessScope harnessScope;
+			// A still picture rendered twice under the same configuration gives the same output codes
+			// (raw_r10_sha256) with entrance_gpu_drain: finish, for the default, the Original pathway
+			// and each slot pipeline_slots_off accepts (from the registry's table). All failures are
+			// collected and asserted once. A second pass with the drain off only REPORTS differences.
+			// VP_TEST_DETERMINISM_SUBSET=1: the default, the Original pathway and the first 2 slots.
+			if (!RequireHardwareOrSkip("DeterminismRunTwiceEverySlotConfigurationWithTheDrain")) return;
+			const std::string wantAdapter = HarnessEnvText("VP_TEST_ADAPTER");
+			struct Config { std::string name, vpv; };
+			std::vector<Config> configs = { { "default", "" }, { "original pathway", "pipeline_original_pathway: on\n" } };
+			std::vector<std::string> slots = SwitchableSlotNames();
+			if (HarnessEnvText("VP_TEST_DETERMINISM_SUBSET") == "1" && slots.size() > 2)
+				slots.resize(2);
+			for (const std::string& slot : slots)
+				configs.push_back({ "slot off " + slot, "pipeline_slots_off: " + slot + "\n" });
+			const ScratchCaptureFolder shots(L"vp-determinism");
+			auto extraFor = [](const Config& c, const char* drain) {
+				return std::string(kStillPictureSettings) + "[vpv]\nentrance_gpu_drain: " + drain + "\n" + c.vpv;
+			};
+			std::string failures;
+			for (const Config& c : configs)
+			{
+				const std::string a = StillPictureHash(VideoFrameEncoding::V210, "gpu", true, extraFor(c, "finish"));
+				std::string adapterA;
+				const bool parsedA = LastRunAdapterName(adapterA);
+				const std::string b = StillPictureHash(VideoFrameEncoding::V210, "gpu", true, extraFor(c, "finish"));
+				std::string adapterB;
+				const bool parsedB = LastRunAdapterName(adapterB);
+				Logger::WriteMessage(("== drain finish " + c.name + ": " + a + " vs " + b + "\n").c_str());
+				VerifyAdapterPair("drain finish " + c.name, "run1", adapterA, parsedA, "run2", adapterB, parsedB, wantAdapter, failures);
+				if (a.empty() || b.empty())
+					failures += c.name + ": a capture is missing; ";
+				else if (a != b)
+					failures += c.name + ": two runs differ with the drain (" + a + " vs " + b + "); ";
+			}
+			for (const Config& c : configs)
+			{
+				const std::string a = StillPictureHash(VideoFrameEncoding::V210, "gpu", true, extraFor(c, "off"));
+				const std::string b = StillPictureHash(VideoFrameEncoding::V210, "gpu", true, extraFor(c, "off"));
+				if (a != b)
+					Logger::WriteMessage(("REPORT drain off " + c.name + ": " + a + " vs " + b + "\n").c_str());
+			}
+			Assert::IsTrue(failures.empty(), WideOf(failures).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(OriginalPathwayByteIdenticalToBill)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OriginalPathwayByteIdenticalToBill)
+		{
+			const HarnessScope harnessScope;
+			// ADR-0019: with pipeline_original_pathway on, the output equals Bill's v1.4.02 build's.
+			// VP_TEST_BILL_RENDERER_DLL names that build's renderer DLL; the same still picture is
+			// rendered by both with a PLAIN configuration (no input-profile section, no capture_path;
+			// Bill's schema predates them), Bill's minus the [vpv] section and VP-only keys.
+			// The harness drives the renderer through this build's plugin ABI, so only a Bill build
+			// with the SAME API version can be driven (the forks number their versions independently).
+			if (!RequireHardwareOrSkip("OriginalPathwayByteIdenticalToBill")) return;
+			// W6 fix A1: a missing or incompatible Bill DLL logs SKIP-NO-BASELINE / SKIP-INCOMPATIBLE-BASELINE (the chain gate
+			// fails on both) and fails under VP_TEST_REQUIRE_HARDWARE=1, as at W1.
+			std::string bill;
+			if (!HardwarePrerequisites::BaselineRendererOrSkip("OriginalPathwayByteIdenticalToBill",
+				"VP_TEST_BILL_RENDERER_DLL", VP_LIBPLACEBO_PLUGIN_API_VERSION, bill))
+				return;
+			// A mismatch is allowed ONLY for a registered fix. Every entry needs a divergence-register id
+			// registered by the owner (testCase is "<case name> vs bill"); the list is empty on purpose.
+			// Never add an entry without that id.
+			struct AllowedMismatch { const char* testCase; const char* divergenceId; const char* reason; };
+			static const std::array<AllowedMismatch, 0> kRegisteredFixes = {};
+			auto allowed = [&](const std::string& testCase) {
+				for (const AllowedMismatch& f : kRegisteredFixes)
+					if (testCase == f.testCase) return true;
+				return false;
+			};
+			const ScratchCaptureFolder shots(L"vp-original-vs-bill");
+			const std::string ours = std::string(kStillPictureSettings) + "[vpv]\npipeline_original_pathway: on\n";
+			const std::string theirs = StripVpOnlyConfig(ours);
+			struct Case
+			{
+				const char* name;
+				VideoFrameEncoding encoding;
+				bool film;
+				bool moving;
+				double pqNits;
+				bool applySnapshot;
+			};
+			// CC-02: preserve original static V210 SDR cases and expand with moving cadence (24 moving frames
+			// settling to deterministic content=24 across the capture window), P010 HDR10 PQ, and applySnapshot=true.
+			const Case cases[] = {
+				{ "v210 59.94", VideoFrameEncoding::V210, false, false, 0.0, false },
+				{ "v210 23.976", VideoFrameEncoding::V210, true, false, 0.0, false },
+				{ "v210 23.976 moving", VideoFrameEncoding::V210, true, true, 0.0, false },
+				{ "p010 hdr10 pq 59.94", VideoFrameEncoding::P010, false, false, 1000.0, false },
+				{ "v210 59.94 snapshot", VideoFrameEncoding::V210, false, false, 0.0, true }
+			};
+			// Non-triviality helper: computes R10 normalized pixel standard deviation from the exact captured PNG
+			// (derived bound: > 1.0 / 1023.0 = at least 1 ten-bit code of spatial contrast).
+			auto captureHashAndStdDev = [&](const Case& c, const std::string& extra, double& outStdDev) -> std::string {
+				outStdDev = 0.0;
+				FramePlan plan;
+				plan.captureAtSeconds = 2.5;
+				plan.retryRefusedCapture = true;
+				if (c.moving)
+					plan.step = [](int n) { return FrameStep{ true, n < 24 ? n : 24, 0 }; };
+				else
+					plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
+				g_harnessPqSourceNits = c.pqNits;
+				g_harnessApplySnapshot = c.applySnapshot;
+				RunResult r = Run(c.encoding, "standard", 5.0, c.film, extra, false, &plan);
+				std::string hash = CaptureHash(r);
+				if (hash.empty())
+				{
+					Logger::WriteMessage("RETRY original-vs-bill: no capture in the first run, running once more\n");
+					r = Run(c.encoding, "standard", 5.0, c.film, extra, false, &plan);
+					hash = CaptureHash(r);
+				}
+				if (!hash.empty() && !r.captureMetadata.empty())
+				{
+					int cw = 0, ch = 0;
+					const std::vector<int> codes = LoadCaptureCodesExact(r.captureMetadata, cw, ch);
+					if (cw > 0 && ch > 0 && !codes.empty())
+					{
+						double sum = 0.0, sumSq = 0.0;
+						for (int v : codes)
+						{
+							const double x = static_cast<double>(v) / 1023.0;
+							sum += x;
+							sumSq += x * x;
+						}
+						const double mean = sum / static_cast<double>(codes.size());
+						const double var = (std::max)(0.0, sumSq / static_cast<double>(codes.size()) - mean * mean);
+						outStdDev = std::sqrt(var);
+					}
+				}
+				return hash;
+			};
+			constexpr double kMinTenBitContrastStdDev = 1.0 / 1023.0;
+			g_harnessPlainConfig = true;   // restored by HarnessScope
+			// DIV-ORIG-01 (CLOSED 2026-11-11), owner decision R14-49: a SAME-ADAPTER comparison on the Windows
+			// default adapter. VP_TEST_ADAPTER is honoured only by VP-V's renderer and Bill's build has no adapter
+			// selection, so the variable is cleared for BOTH renders (it never steers ours here). Each render's
+			// adapter is parsed from its own log and the test requires both parsed and equal.
+			// VP_TEST_ADAPTER and VP_TEST_ENTRANCE_ONCE are restored even when an assert throws.
+			struct EnvRestore
+			{
+				std::string adapter, once;
+				EnvRestore() : adapter(HarnessEnvText("VP_TEST_ADAPTER")), once(HarnessEnvText("VP_TEST_ENTRANCE_ONCE")) {}
+				~EnvRestore()
+				{
+					_putenv_s("VP_TEST_ADAPTER", adapter.c_str());
+					_putenv_s("VP_TEST_ENTRANCE_ONCE", once.c_str());
+				}
+			} envRestore;
+			_putenv_s("VP_TEST_ADAPTER", "");
+			std::string failures;
+			std::string v210BillHash;
+			for (const Case& c : cases)
+			{
+				// Bill first, then ours, both with the variable cleared (default adapter).
+				// The harness adds a [vpv] section itself when VP_TEST_ENTRANCE_ONCE=1: not for Bill's build.
+				_putenv_s("VP_TEST_ENTRANCE_ONCE", "");
+				_putenv_s("VP_TEST_ADAPTER", "");
+				g_harnessRendererDll = bill;
+				double billStdDev = 0.0;
+				const std::string b = captureHashAndStdDev(c, theirs, billStdDev);
+				std::string adapterBill;
+				const bool billParsed = LastRunAdapterName(adapterBill);
+				g_harnessRendererDll.clear();
+				_putenv_s("VP_TEST_ENTRANCE_ONCE", envRestore.once.c_str());
+				_putenv_s("VP_TEST_ADAPTER", "");
+				double oursStdDev = 0.0;
+				const std::string a = captureHashAndStdDev(c, ours, oursStdDev);
+				std::string adapterOurs;
+				const bool oursParsed = LastRunAdapterName(adapterOurs);
+				if (std::string(c.name) == "v210 59.94")
+					v210BillHash = b;
+				Logger::WriteMessage((std::string("== ") + c.name + ": ours (original) " + a + " (std=" + std::to_string(oursStdDev) +
+					"), bill " + b + " (std=" + std::to_string(billStdDev) + ")\n").c_str());
+				Logger::WriteMessage((std::string("   adapter: ours ") + (oursParsed ? adapterOurs : std::string("(not logged)")) +
+					", bill " + (billParsed ? adapterBill : std::string("(not logged)")) + "\n").c_str());
+				if (!envRestore.adapter.empty())
+					Logger::WriteMessage((std::string("   VP_TEST_ADAPTER=") + envRestore.adapter +
+						" ignored by this test: both renders ran on the Windows default adapter\n").c_str());
+				if (!billParsed)
+				{
+					Logger::WriteMessage((std::string("   ADAPTER-NOT-PARSED bill: ") + c.name + "\n").c_str());
+					failures += std::string(c.name) + ": Bill's adapter was not logged (unverified); ";
+				}
+				if (!oursParsed)
+				{
+					Logger::WriteMessage((std::string("   ADAPTER-NOT-PARSED ours: ") + c.name + "\n").c_str());
+					failures += std::string(c.name) + ": our adapter was not logged (unverified); ";
+				}
+				if (billParsed && oursParsed && adapterBill != adapterOurs)
+					failures += std::string(c.name) + ": the two renders used different adapters (ours " + adapterOurs +
+						", bill " + adapterBill + "); ";
+				const std::string vsBill = std::string(c.name) + " vs bill";
+				if (a.empty() || b.empty())
+					failures += std::string(c.name) + ": a capture is missing; ";
+				else
+				{
+					if (oursStdDev <= kMinTenBitContrastStdDev || billStdDev <= kMinTenBitContrastStdDev)
+						failures += std::string(c.name) + ": degenerate uniform capture (std ours=" +
+							std::to_string(oursStdDev) + ", bill=" + std::to_string(billStdDev) + "); ";
+					if (a != b && !allowed(vsBill))
+						failures += vsBill + ": the Original pathway output differs (" + a + " vs " + b + "); ";
+				}
+			}
+			// CC-02 mandatory in-test negative control: on the exact same V210 59.94 stimulus, running VP-V
+			// with pipeline_original_pathway off and a deterministic active VP-V stage (sdr_tone_shape knee
+			// + white headroom) MUST produce a different capture hash than Bill (vpvHash != billHash).
+			{
+				g_harnessRendererDll.clear();
+				_putenv_s("VP_TEST_ENTRANCE_ONCE", "");
+				_putenv_s("VP_TEST_ADAPTER", "");
+				const std::string vpvActive = std::string(kStillPictureSettings) +
+					"sdr_tone_shape: knee\nsdr_knee_start: 0.5\nsdr_knee_strength: 1.0\nsdr_white_headroom: 0.2\n"
+					"[vpv]\npipeline_original_pathway: off\n";
+				double vpvStdDev = 0.0;
+				const std::string vpvHash = captureHashAndStdDev(cases[0], vpvActive, vpvStdDev);
+				Logger::WriteMessage((std::string("== negative control (VP-V active vs Bill): vpv ") + vpvHash +
+					" (std=" + std::to_string(vpvStdDev) + "), bill " + v210BillHash + "\n").c_str());
+				if (vpvHash.empty())
+					failures += "negative control (VP-V active): capture missing; ";
+				else if (vpvStdDev <= kMinTenBitContrastStdDev)
+					failures += "negative control (VP-V active): degenerate uniform capture; ";
+				else if (!v210BillHash.empty() && vpvHash == v210BillHash)
+					failures += "negative control (VP-V active): vpvHash unexpectedly equals billHash; ";
+			}
+			Assert::IsTrue(failures.empty(), WideOf(failures).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(EverySlotOffEqualsItsOriginalOverrides)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EverySlotOffEqualsItsOriginalOverrides)
+		{
+			const HarnessScope harnessScope;
+			// The slot switch's promise (ADR-0019): switching a slot off equals writing that slot's
+			// Original-pathway overrides (OriginalPathway::Overrides()) explicitly, and all slots off
+			// equals pipeline_original_pathway on. Where each override is written is
+			// SlotOverrideLayout::ForSlot (input-profile keys first, rendering-profile keys such as
+			// downscale_light in [vprenderer.Default], [vpv] keys in [vpv]); SlotOverrideLayoutTests (CPU)
+			// proves every slot's layout loads with the overrides applied. The slot-off side has
+			// "finish" in [vpv] and the slot switch then applies the slot's overrides, including
+			// entrance_gpu_drain: off for scaling.rebase; the explicit side writes the drain line once,
+			// with the slot's own override value when it has one, else "finish". Failures are collected
+			// and asserted once.
+			if (!RequireHardwareOrSkip("EverySlotOffEqualsItsOriginalOverrides")) return;
+			const ScratchCaptureFolder shots(L"vp-slot-overrides");
+			const std::vector<std::string> slots = SwitchableSlotNames();
+			const std::string drain = "[vpv]\nentrance_gpu_drain: finish\n";
+			std::string failures;
+			for (const std::string& slot : slots)
+			{
+				// OD 11-15 12:20 (A2): preserve_extended_range is retired, so colour.extended_range has no
+				// user-writable off key; skip the retired-key written-override comparison here (allOff == original below still covers it).
+				if (slot == "colour.extended_range")
+					continue;
+				const std::string name = "slot " + slot;
+				const SlotOverrideLayout::Layout layout = SlotOverrideLayout::ForSlot(slot, "gpu", "finish");
+				const std::string slotOff = StillPictureHash(VideoFrameEncoding::V210, "gpu", true,
+					std::string(kStillPictureSettings) + drain + "pipeline_slots_off: " + slot + "\n");
+				const std::string written = StillPictureHash(VideoFrameEncoding::V210, layout.capturePath, true,
+					SlotOverrideLayout::Extra(layout, kStillPictureSettings));
+				Logger::WriteMessage(("== " + name + ": off " + slotOff + ", overrides " + written + "\n").c_str());
+				if (slotOff.empty() || written.empty())
+					failures += name + ": a capture is missing; ";
+				else if (slotOff != written)
+					failures += name + ": the switched-off output differs from the written overrides; ";
+			}
+			std::string all;
+			for (const std::string& slot : slots) all += (all.empty() ? "" : ", ") + slot;
+			// Rows on slots without an honoured switch (Bill merge 2026-10-31: Bill's chroma default on the
+			// placeholder scaling.chroma_upscale) are out of pipeline_slots_off's reach: written explicitly.
+			const SlotOverrideLayout::Layout unswitchable = SlotOverrideLayout::ForUnswitchableSlots("gpu", "finish");
+			const std::string allOff = StillPictureHash(VideoFrameEncoding::V210, unswitchable.capturePath, true,
+				SlotOverrideLayout::Extra(unswitchable, kStillPictureSettings) + "pipeline_slots_off: " + all + "\n");
+			const std::string original = StillPictureHash(VideoFrameEncoding::V210, "gpu", true,
+				std::string(kStillPictureSettings) + drain + "pipeline_original_pathway: on\n");
+			Logger::WriteMessage(("== all slots off " + allOff + ", original pathway " + original + "\n").c_str());
+			if (allOff.empty() || original.empty())
+				failures += "all slots off: a capture is missing; ";
+			else if (allOff != original)
+				failures += "all slots off differs from pipeline_original_pathway on; ";
+			Assert::IsTrue(failures.empty(), WideOf(failures).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(DelayBudgetFrameLadderHoldsTheTotalAtEveryRate)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DelayBudgetFrameLadderHoldsTheTotalAtEveryRate)
+		{
+			const HarnessScope harnessScope;
+			// The frame fallback ladder through the real renderer (owner 2026-10-20 item 41, 2026-10-24:
+			// ADR-0020). For the 4-, 3- and 2-frame budgets at 23.976/25/30/50/60p, with the motion
+			// engine, the de-judder, hiccup repair and the active-picture look-ahead on:
+			//   - the renderer plans the expected look-ahead frames, and below 4 says so under
+			//     "Fallbacks engaged: look-ahead (...)" (visible, not silent);
+			//   - frames are presented with no stall and no renderer failure;
+			//   - the capture-to-output delay (ExitLatencyMs, the queue hold plus the render) is the
+			//     SAME at every rate for one budget, within a refresh plus measurement jitter;
+			//   - recovery: after a one-second capture gap the delay returns to its level.
+			if (!RequireHardwareOrSkip("DelayBudgetFrameLadderHoldsTheTotalAtEveryRate")) return;
+			const double refreshHz = ExactMonitorHz();
+			DelayBudget::Model model;
+			model.refreshHz = refreshHz;
+			struct Rate { int numerator, denominator; };
+			const Rate rates[] = { { 24000, 1001 }, { 25000, 1000 }, { 30000, 1000 }, { 50000, 1000 }, { 60000, 1000 } };
+			std::vector<double> rateList;
+			for (const Rate& r : rates) rateList.push_back(static_cast<double>(r.numerator) / r.denominator);
+			const double refreshMs = 1000.0 / refreshHz;
+			std::string failures;
+			// The deployed queue_size (32) holds a 267 ms total at 60p (~12 frames); 20 stays inside the
+			// harness's 24-buffer source ring.
+			g_harnessQueueCapacity = 20;
+			for (int frames : { 4, 3, 2 })
+			{
+				const int budget = static_cast<int>(DelayBudget::BudgetForFrames(frames, rateList, model));
+				g_harnessDelayBudgetMs = budget;
+				double low = 1e9, high = -1e9;
+				for (const Rate& rate : rates)
+				{
+					const double fps = static_cast<double>(rate.numerator) / rate.denominator;
+					const DelayBudget::Plan plan = DelayBudget::Compute(DelayBudget::InputsFor(budget, fps, model));
+					FramePlan framePlan;
+					framePlan.rateNumerator = rate.numerator;
+					framePlan.rateDenominator = rate.denominator;
+					framePlan.step = [](int n) { FrameStep f; f.content = n; return f; };
+					const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 6.0, true, "dejudder_strength: 0.25\n", false, &framePlan);
+					char name[96];
+					snprintf(name, sizeof(name), "%d-frame %d ms @%.3f", frames, budget, fps);
+					const double median = Median(r.exitLatencyMs);
+					char expected[64];
+					snprintf(expected, sizeof(expected), "%d look-ahead frames", plan.queueFrames);
+					Logger::WriteMessage((std::string("== ") + name + ": presented " + (r.presented ? "yes" : "NO") +
+						", delay " + std::to_string(median) + " ms, planned hold " + std::to_string(plan.holdMs) + " ms; " +
+						r.fallbacksStatus + "\n").c_str());
+					if (!r.presented) failures += std::string(name) + ": not presented; ";
+					if (!r.Logged(expected)) failures += std::string(name) + ": no '" + expected + "' plan; ";
+					const bool ladderNote = r.fallbacksStatus.find("look-ahead") != std::string::npos;
+					if (ladderNote != (plan.queueFrames < DelayBudget::kDesignDepth))
+						failures += std::string(name) + ": look-ahead fallback note " + (ladderNote ? "shown" : "missing") + "; ";
+					if (r.Logged("marking renderer failed") || r.Logged("Render stall"))
+						failures += std::string(name) + ": stall/failure; ";
+					if (median > 0.0)
+					{
+						// The TOTAL input-to-light delay (owner 2026-10-24: the same at every rate, equal to the
+						// budget). The measured delay runs from the frame's START (the capture timestamp, audit
+						// MED 7) to the present: the capture transfer (one SIGNAL frame - the age gate waits it
+						// before the hold, as a real card delivers a frame only once it is received), the hold
+						// and the render. Outside it, MODELLED constants: the swapchain's 2 refreshes and the
+						// display phase (no input-to-light bench yet). So
+						//   total = measured + (fixed - processing allowance - transfer)
+						// = "hold + transfer + render measured, swapchain + display phase modelled".
+						const double renderAllowanceMs = DelayBudget::kProcessingAllowanceMs;
+						const double transferMs = 1000.0 / fps;   // the signal is the content rate here
+						const double total = median + plan.fixedMs - renderAllowanceMs - transferMs;
+						low = (std::min)(low, total);
+						high = (std::max)(high, total);
+						char line[200];
+						snprintf(line, sizeof(line), "   %s: TOTAL %.1f ms (budget %d; measured %.1f + modelled swapchain/phase %.1f)\n",
+							name, total, budget, median, plan.fixedMs - renderAllowanceMs - transferMs);
+						Logger::WriteMessage(line);
+						// ABSOLUTE: the total within half a refresh below the budget and one refresh plus the
+						// render allowance above it (vblank phase and render-time jitter).
+						if (total < budget - 0.5 * refreshMs || total > budget + refreshMs + renderAllowanceMs)
+							failures += std::string(name) + ": total " + std::to_string(total) + " ms vs budget " +
+								std::to_string(budget) + " ms; ";
+					}
+				}
+				// The same TOTAL at every rate: it varies by at most a refresh plus 50% of one
+				// (render-time and vblank jitter on a desktop GPU).
+				char spread[160];
+				snprintf(spread, sizeof(spread), "%d-frame %d ms: TOTAL %.1f .. %.1f ms across rates", frames, budget, low, high);
+				Logger::WriteMessage((std::string(spread) + "\n").c_str());
+				if (high - low > 1.5 * refreshMs)
+					failures += std::string(spread) + " (spread above 1.5 refreshes); ";
+			}
+			// Recovery: a one-second capture gap at 23.976 with the 3-frame budget; the delay of the
+			// last second is back at the level before the gap (within a refresh).
+			{
+				g_harnessDelayBudgetMs = static_cast<int>(DelayBudget::BudgetForFrames(3, rateList, model));
+				FramePlan framePlan;
+				framePlan.rateNumerator = 24000;
+				framePlan.rateDenominator = 1001;
+				const int gapStart = 72, gapEnd = 96;   // frames 3 s .. 4 s
+				framePlan.step = [gapStart, gapEnd](int n) { FrameStep f; f.content = n; f.send = n < gapStart || n >= gapEnd; return f; };
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 9.0, true, "dejudder_strength: 0.25\n", false, &framePlan);
+				std::vector<double> before, after;
+				for (const auto& t : r.trend)
+				{
+					if (t.seconds > 1.5 && t.seconds < 2.9) before.push_back(t.exitLatencyMs);
+					if (t.seconds > 7.5) after.push_back(t.exitLatencyMs);
+				}
+				const double b = Median(before), a = Median(after);
+				Logger::WriteMessage(("== recovery: delay before the gap " + std::to_string(b) + " ms, after " +
+					std::to_string(a) + " ms; " + r.fallbacksStatus + "\n").c_str());
+				if (!r.presented) failures += "recovery: not presented; ";
+				if (b > 0.0 && a > 0.0 && std::fabs(a - b) > refreshMs)
+					failures += "recovery: the delay did not return (" + std::to_string(b) + " -> " + std::to_string(a) + " ms); ";
+			}
+			// render_ahead on: its constant total across rates is not verified yet (PENDING-RA), so the
+			// renderer says so under "Fallbacks engaged: delay budget (render-ahead ...)" - never silent.
+			{
+				g_harnessDelayBudgetMs = static_cast<int>(DelayBudget::BudgetForFrames(4, rateList, model));
+				FramePlan framePlan;
+				framePlan.rateNumerator = 24000;
+				framePlan.rateDenominator = 1001;
+				framePlan.step = [](int n) { FrameStep f; f.content = n; return f; };
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 6.0, true,
+					"dejudder_strength: 0.25\nrender_ahead: on\nrender_ahead_queue_credit: on\n", false, &framePlan);
+				Logger::WriteMessage(("== render_ahead on: " + r.fallbacksStatus + "\n").c_str());
+				const bool renderAheadRan = r.Logged("Render-ahead") || r.Logged("render-ahead");
+				if (renderAheadRan && r.fallbacksStatus.find("delay budget") == std::string::npos &&
+					r.fallbacksStatus.find("render-ahead") == std::string::npos)
+					failures += "render_ahead on: no visible delay-budget note; ";
+			}
+			// A queue_size too small for the hold (8 slots, the 4-frame total at 60p needs ~13): the hold
+			// is cut to what the queue holds - a steady, shorter delay, never the overflow's drop cycle -
+			// and "Fallbacks engaged: delay budget (queue_size ...)" says so.
+			{
+				g_harnessQueueCapacity = 8;
+				g_harnessDelayBudgetMs = static_cast<int>(DelayBudget::BudgetForFrames(4, rateList, model));
+				FramePlan framePlan;
+				framePlan.rateNumerator = 60000;
+				framePlan.rateDenominator = 1000;
+				framePlan.step = [](int n) { FrameStep f; f.content = n; return f; };
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 6.0, true, "dejudder_strength: 0.25\n", false, &framePlan);
+				// The measured delay counts from the frame's start: the transfer (one frame) + the hold.
+				const double reachable = DelayBudget::HoldForCapacity(8, 1000.0 / 60.0) + 1000.0 / 60.0;
+				const double median = Median(r.exitLatencyMs);
+				Logger::WriteMessage(("== queue_size 8 @60: delay " + std::to_string(median) + " ms (reachable hold " +
+					std::to_string(reachable) + " ms); " + r.fallbacksStatus + "\n").c_str());
+				if (r.fallbacksStatus.find("queue_size") == std::string::npos)
+					failures += "queue_size 8 @60: no visible queue_size note; ";
+				if (median > 0.0 && (median < reachable - 2.0 * refreshMs || median > reachable + 2.0 * refreshMs + DelayBudget::kProcessingAllowanceMs))
+					failures += "queue_size 8 @60: delay " + std::to_string(median) + " ms vs the reachable hold " + std::to_string(reachable) + " ms; ";
+				// After the cut hold engaged (the start-up prefill before the display rate is known is
+				// the frame-count queue): no overflow.
+				bool cut = false, overflowAfter = false;
+				for (const std::string& line : r.log)
+				{
+					if (line.find("raise queue_size") != std::string::npos) cut = true;
+					else if (cut && line.find("Alpha queue hard overflow") != std::string::npos) overflowAfter = true;
+				}
+				// Reported, not failed: a 60.00x source on a 60 Hz display drifts, and with a queue this
+				// tight the overflow drops the drift's frame before the cadence correction does.
+				if (overflowAfter)
+					Logger::WriteMessage("   queue_size 8 @60: an overflow after the hold was cut (drift at a tight queue_size)\n");
+			}
+			g_harnessQueueCapacity = 8;
+			g_harnessDelayBudgetMs = 0;
+			Assert::IsTrue(failures.empty(), std::wstring(failures.begin(), failures.end()).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(StreamFaultsKeepTheDejudderSafeAndRecovering)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(StreamFaultsKeepTheDejudderSafeAndRecovering)
+		{
+			const HarnessScope harnessScope;
+			// Stream robustness and pulldown (owner 2026-10-14): each fault
+			// class injected into a 23.976p de-judder run, plus the pulldown
+			// cadences, through the real renderer. Hardware only.
+			if (!RequireHardwareOrSkip("StreamFaultsKeepTheDejudderSafeAndRecovering")) return;
+			const std::string dejudder = "dejudder_strength: 0.25\n";
+			auto after = [](const RunResult& r, const std::string& marker, const std::string& text)
+			{
+				bool seen = false;
+				for (const std::string& line : r.log)
+				{
+					if (line.find(marker) != std::string::npos) seen = true;
+					else if (seen && line.find(text) != std::string::npos) return true;
+				}
+				return false;
+			};
+			auto report = [](const char* name, const RunResult& r)
+			{
+				Logger::WriteMessage((std::string("== ") + name + ": " + r.dejudderStatus).c_str());
+				for (const std::string& line : r.log)
+					if (line.find("missed") != std::string::npos || line.find("discontinuity") != std::string::npos ||
+						line.find("motion invalidated") != std::string::npos || line.find("Pulldown") != std::string::npos ||
+						line.find("De-judder") != std::string::npos || line.find("Interpolation") != std::string::npos)
+						Logger::WriteMessage(("   " + line).c_str());
+			};
+			// Missed frames: two, then three, lost mid-stream. Counted (no rate
+			// reset), the motion history forgotten, and the de-judder estimates again.
+			{
+				FramePlan plan;
+				plan.step = [](int n) { FrameStep f; f.content = n; f.send = !(n == 60 || n == 61 || (n >= 90 && n <= 92)); return f; };
+				const RunResult r = Run(VideoFrameEncoding::V210, "standard", 5.0, true, dejudder, false, &plan);
+				report("missed frames", r);
+				Assert::IsTrue(r.Logged("capture missed"), (L"missed: counted\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("capture timestamp discontinuity"), (L"missed: no rate reset\n" + r.Tail()).c_str());
+				// The history is forgotten after the gap (the cause may read
+				// "backlog flush" when an off-screen stall flushes the queue then).
+				Assert::IsTrue(after(r, "capture missed", "motion invalidated"),(L"missed: history forgotten\n" + r.Tail()).c_str());
+				Assert::IsTrue(after(r, "motion invalidated", "De-judder: estimating again"), (L"missed: recovers\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.presented);
+			}
+			// A duplicated picture (same content, on time): not a gap.
+			{
+				FramePlan plan;
+				plan.step = [](int n) { FrameStep f; f.content = n == 50 ? 49 : n; return f; };
+				const RunResult r = Run(VideoFrameEncoding::V210, "standard", 4.0, true, dejudder, false, &plan);
+				report("duplicate", r);
+				Assert::IsFalse(r.Logged("capture missed"), (L"duplicate: not a gap\n" + r.Tail()).c_str());
+				// (An off-screen run may flush a backlog while shaders compile;
+				// only a duplicate-caused invalidation would be wrong.)
+				Assert::IsFalse(r.Logged("motion invalidated (missed frames") || r.Logged("motion invalidated (frame gap"),
+					(L"duplicate: no invalidation from it\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("De-judder: motion estimated"));
+				Assert::IsTrue(r.presented);
+			}
+			// Timestamp jitter up to 3 ms: no gap, no rate reset.
+			{
+				FramePlan plan;
+				plan.step = [](int n) { FrameStep f; f.content = n; f.timestampOffsetUs = -static_cast<int64_t>((n * 7919) % 3000); return f; };
+				const RunResult r = Run(VideoFrameEncoding::V210, "standard", 4.0, true, dejudder, false, &plan);
+				report("jitter", r);
+				Assert::IsFalse(r.Logged("capture missed"), (L"jitter: not a gap\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("capture timestamp discontinuity"), (L"jitter: no rate reset\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("motion invalidated (missed frames") || r.Logged("motion invalidated (frame gap"),
+					(L"jitter: no invalidation from it\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("De-judder: motion estimated"));
+			}
+			// Clock drift: the source 0.1% fast (far beyond real ppm).
+			{
+				FramePlan plan;
+				plan.paceScale = 0.999;
+				plan.step = [](int n) { FrameStep f; f.content = n; return f; };
+				const RunResult r = Run(VideoFrameEncoding::V210, "standard", 4.0, true, dejudder, false, &plan);
+				report("drift", r);
+				Assert::IsFalse(r.Logged("capture missed"), (L"drift: not a gap\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("motion invalidated (missed frames") || r.Logged("motion invalidated (frame gap"),
+					(L"drift: no invalidation from it\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("De-judder: motion estimated"));
+			}
+			// A mid-stream HDMI re-sync: the de-judder released, then back.
+			{
+				FramePlan plan;
+				plan.resetAtSeconds = 2.0;
+				plan.step = [](int n) { FrameStep f; f.content = n; return f; };
+				const RunResult r = Run(VideoFrameEncoding::V210, "standard", 5.0, true, dejudder, false, &plan);
+				report("resync", r);
+				Assert::IsTrue(r.Logged("motion invalidated (resync"), (L"resync: released\n" + r.Tail()).c_str());
+				Assert::IsTrue(after(r, "motion invalidated (resync", "De-judder: estimating again"), (L"resync: recovers\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.presented);
+			}
+			// Pulldown: 24p carried in 29.97 (one repeat in five), in 59.94 (2:3)
+			// and 30p in 59.94 (2:2): locked, the repeats skipped, the de-judder
+			// on the film frames.
+			struct Cadence { const char* name; int rate; const char* pattern; const char* lockText; const char* cycleText; const char* extra; };
+			const Cadence cadences[] = {
+				{ "24p in 29.97", 30000, "NNNNR", "p film in 29.9", "(4 new of 5)", "dejudder_strength: 0.25\n" },
+				{ "24p in 59.94", 60000, "NRNRR", "p film in 59.9", "(2 new of 5)", "dejudder_strength: 0.25\n" },
+				{ "30p in 59.94", 60000, "NR", "p film in 59.9", "(1 new of 2)", "dejudder_strength: 0.25\ndejudder_strength_even: 0.5\ndejudder_even_rates: 30_and_29.97\n" } };
+			for (const Cadence& c : cadences)
+			{
+				FramePlan plan;
+				plan.rateNumerator = c.rate;
+				const std::string pattern = c.pattern;
+				plan.step = [pattern](int n)
+				{
+					// The film frame index: advances on each 'N' slot.
+					FrameStep f;
+					int film = 0;
+					for (int i = 1; i <= n; ++i) film += pattern[i % pattern.size()] == 'N' ? 1 : 0;
+					f.content = film;
+					return f;
+				};
+				const RunResult on = Run(VideoFrameEncoding::V210, "standard", 5.0, false,
+					std::string(c.extra) + "dejudder_pulldown: on\n", false, &plan);
+				report(c.name, on);
+				Assert::IsTrue(on.Logged(c.lockText) && on.Logged(c.cycleText), (std::wstring(L"pulldown locks: ") +
+					std::wstring(c.name, c.name + std::strlen(c.name)) + L"\n" + on.Tail()).c_str());
+				Assert::IsTrue(on.dejudderStatus.find("repeats skipped") != std::string::npos,
+					(L"pulldown on the stats line\n" + on.Tail()).c_str());
+				// vector_demand: the analysis estimates start before the lock, so the one-time "motion
+				// estimated" line can precede it. After the lock (which invalidates the vectors) the
+				// estimate restarts on the film frames, and the de-judder is active.
+				Assert::IsTrue((after(on, "Pulldown: ", "De-judder: motion estimated") || after(on, "Pulldown: ", "De-judder: estimating again")) &&
+					after(on, "Pulldown: ", "De-judder: active"),
+					(L"the de-judder runs on the film frames\n" + on.Tail()).c_str());
+				Assert::IsTrue(on.presented);
+				// Off (the default): nothing is detected or skipped.
+				const RunResult off = Run(VideoFrameEncoding::V210, "standard", 3.0, false, c.extra, false, &plan);
+				Assert::IsFalse(off.Logged("Pulldown:"), (L"pulldown off by default\n" + off.Tail()).c_str());
+			}
+			// Film then video: the lock is lost and no new picture is skipped.
+			{
+				FramePlan plan;
+				plan.rateNumerator = 30000;
+				plan.step = [](int n)
+				{
+					FrameStep f;
+					const int switchAt = 90;   // 3 s of 24-in-30, then 30p video
+					int film = 0;
+					for (int i = 1; i <= (n < switchAt ? n : switchAt); ++i) film += i % 5 != 4 ? 1 : 0;
+					f.content = n < switchAt ? film : film + (n - switchAt) + 1;
+					return f;
+				};
+				const RunResult r = Run(VideoFrameEncoding::V210, "standard", 5.0, false,
+					dejudder + "dejudder_pulldown: on\n", false, &plan);
+				report("film then video", r);
+				Assert::IsTrue(r.Logged("(4 new of 5)"), (L"locks on the film\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("Pulldown: lost"), (L"loses the lock on video\n" + r.Tail()).c_str());
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Stress4K60Rgb12EarlyUpload)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Stress4K60Rgb12EarlyUpload)
+		{
+			const HarnessScope harnessScope;
+			// The maximum stress case (owner 2026-10-15): 3840x2160 12-bit RGB (R12B,
+			// the largest capture frame, 37 MB) at 59.94 Hz through the renderer, with
+			// early upload on and off. Checked: frames presented, no unpack failures;
+			// reported: frames read early, no-free-slot counts, the most frames held
+			// at once and the presentation stats (drops) of both runs. Whether the
+			// whole chain holds 4K60 in real time is the RTX 3090's to show; the
+			// laptop shows the upload pipeline under the heaviest load.
+			if (!RequireHardwareOrSkip("Stress4K60Rgb12EarlyUpload")) return;
+			g_harnessWidth = 3840;
+			g_harnessHeight = 2160;
+			for (const bool early : { true, false })
+			{
+				const RunResult r = Run(VideoFrameEncoding::R12B, "gpu", 6.0, false, early ? "capture_upload: early\n" : "");
+				const std::wstring name = early ? L"4K60 R12B early" : L"4K60 R12B render upload";
+				Logger::WriteMessage((std::string(early ? "[early] " : "[render] ") + "presentation: " + r.presentationStatus + "\n").c_str());
+				for (const std::string& line : r.log)
+					if (line.find("Early upload:") != std::string::npos || line.find("Capture raw route") != std::string::npos ||
+						line.find("Native RGB ingest") != std::string::npos || line.find("VP_TEST_ADAPTER selects") != std::string::npos ||
+						line.find("libplacebo initialized") != std::string::npos)
+						Logger::WriteMessage(line.c_str());
+				Assert::IsTrue(r.created, (name + L": renderer not created\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("GPU unpack failed"), (name + L": no unpack failure\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Early upload: not available"), (name + L": the pool opened\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.presented, (name + L": frames presented\n" + r.Tail()).c_str());
+			}
+			g_harnessWidth = 1920;
+			g_harnessHeight = 1080;
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(SourceResolutionRebasesThroughTheRenderer)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SourceResolutionRebasesThroughTheRenderer)
+		{
+			const HarnessScope harnessScope;
+			// Stage 12 step A (owner 2026-10-15): a 4K source set to 1080 is
+			// re-based for libplacebo (the log names the sizes) and presents; any
+			// height works (900); native (the default) never re-bases.
+			if (!RequireHardwareOrSkip("SourceResolutionRebasesThroughTheRenderer")) return;
+			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
+			g_harnessWidth = 3840;
+			g_harnessHeight = 2160;
+			struct Case { const char* extra; const char* expected; const wchar_t* name; };
+			const Case cases[] = { Case{ "source_resolution: 1080\n", "Re-base: 3840x2160 -> 1920x1080", L"1080" },
+				Case{ "source_resolution: 900\n", "Re-base: 3840x2160 -> 1600x900", L"900" },
+				Case{ "source_resolution: 1080\ndejudder_strength: 0.25\n", "Re-base: 3840x2160 -> 1920x1080", L"1080 with the de-judder" },
+				Case{ "source_resolution: 1080\ncapture_upload: early\n", "Re-base: 3840x2160 -> 1920x1080", L"1080 with the early upload" } };
+			// Shader pre-warm (FX-RBT, coordinator 2026-11-08). The timed windows below are 2-4 s, shorter than a
+			// COLD first frame (~4.8 s of shader compile) plus the re-base's own warm-up hold (~2.6 s cold), so the
+			// test used to pass only on a warm harness shader cache. Before any timed window, each configuration
+			// the test checks runs once, untimed and unasserted, through the same renderer set-up (same 4K source,
+			// same extra text, film flag and target size, so the same re-base variant): each ends 3 s after its
+			// re-base starts (so the first frames at the new size compiled too) or after 30 s, and the renderer's
+			// release saves the harness shader cache the timed runs then load. Nothing in the timed part compiles.
+			// The cold cost is not hidden: SourceResolutionRebaseColdCacheCost measures it.
+			for (const Case& c : cases)
+			{
+				const bool film = std::string(c.extra).find("dejudder") != std::string::npos;
+				const RunResult warm = Run(VideoFrameEncoding::V210, "gpu", 30.0, film, c.extra, false, nullptr,
+					"Re-base: 3840x2160 ->", 3.0);
+				Logger::WriteMessage((std::wstring(L"pre-warm ") + c.name + L": re-base seen after " +
+					(warm.stopSeenSeconds >= 0.0 ? std::to_wstring(warm.stopSeenSeconds) + L" s" : std::wstring(L"never (30 s)")) + L"\n").c_str());
+			}
+			// The native (default, auto) and auto runs: the 4K path and the source monitor's shaders.
+			Run(VideoFrameEncoding::V210, "gpu", 30.0, false, "source_resolution: auto\n", false, nullptr,
+				"Source resolution look-ahead: watching", 3.0);
+			for (const Case& c : cases)
+			{
+				const bool film = std::string(c.extra).find("dejudder") != std::string::npos;
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 4.0, film, c.extra);
+				Assert::IsTrue(r.Logged(c.expected), (std::wstring(c.name) + L": re-based\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Re-base failed"), (std::wstring(c.name) + L": no failure\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.presented, (std::wstring(c.name) + L": frames presented\n" + r.Tail()).c_str());
+			}
+			{
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 2.0);
+				Assert::IsFalse(r.Logged("Re-base: 3840x2160"), (L"native: never re-based\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.presented, (L"native: frames presented\n" + r.Tail()).c_str());
+				// Step B reads every source (the crash-state line).
+				Logger::WriteMessage(("native: " + r.sourceStatus + "\n").c_str());
+				Assert::IsTrue(r.sourceStatus.find("Source resolution:") == 0, (L"native: status line\n" + r.Tail()).c_str());
+				// The default is auto (owner 2026-10-16: the Picture slider's Standard); the 4K
+				// harness picture stays native under it.
+				Assert::IsTrue(r.sourceStatus.find("source_resolution auto") != std::string::npos, (L"default: auto\n" + r.Tail()).c_str());
+			}
+			{
+				// Auto through the renderer (owner 2026-10-15): the harness picture
+				// is generated at 4K, so auto reads it and stays native within a
+				// short run (it needs several shots and a minute before acting).
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 4.0, false, "source_resolution: auto\n");
+				Logger::WriteMessage(("auto: " + r.sourceStatus + "\n").c_str());
+				Assert::IsTrue(r.presented, (L"auto: frames presented\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Source resolution: the tile") || r.Logged("Source resolution: cannot") ||
+					r.Logged("Source resolution: the readback"), (L"auto: no GPU failure\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.sourceStatus.find("source_resolution auto") != std::string::npos, (L"auto: status line\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.sourceStatus.find("not read") == std::string::npos, (L"auto: the source is read\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Re-base: 3840x2160"), (L"auto: not re-based within a short run\n" + r.Tail()).c_str());
+				// Look-ahead verification (owner 2026-10-16): the queued frames reach the monitor.
+				Assert::IsTrue(r.Logged("Source resolution look-ahead: watching"), (L"auto: the frames ahead are watched\n" + r.Tail()).c_str());
+			}
+			g_harnessWidth = savedW;
+			g_harnessHeight = savedH;
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(SourceResolutionRebaseColdCacheCost)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SourceResolutionRebaseColdCacheCost)
+		{
+			const HarnessScope harnessScope;
+			// FX-RBT measurement row (coordinator 2026-11-08): the COLD-cache cost of a source_resolution re-base,
+			// kept visible now that SourceResolutionRebasesThroughTheRenderer pre-warms. A private, empty harness
+			// shader cache (deleted afterwards; the shared cache is untouched) runs one 4K -> 1080 re-base and
+			// reports the first frame's render time (the cold shader compile), the re-base's own warm-up hold, the
+			// time until "Re-base: 3840x2160 -> 1920x1080" was logged and the wall time of the whole run. Expected
+			// on the laptop (RTX 3050 Ti): ~4.8 s + ~2.6 s, about 7.4 s until re-based. It reports; it does not
+			// gate on those numbers. Asserted: sanity only. The re-base happens, does not fail and frames present,
+			// within kColdRebaseBoundSeconds (30 s, about four times the expected total; beyond it the background
+			// shader warm-up is stuck, not slow).
+			if (!RequireHardwareOrSkip("SourceResolutionRebaseColdCacheCost")) return;
+			const double kColdRebaseBoundSeconds = 30.0;
+			g_harnessWidth = 3840;
+			g_harnessHeight = 2160;
+			const std::string coldName = "vp-harness-shader-cache-cold-" + std::to_string(GetCurrentProcessId());
+			const std::string coldFolder = Here() + coldName;
+			struct ColdFolder
+			{
+				std::string path;
+				explicit ColdFolder(const std::string& p) : path(p) { RemoveFolderTree(path); }
+				~ColdFolder() { RemoveFolderTree(path); }
+			} cold(coldFolder);
+			g_harnessShaderCacheName = coldName;
+			const auto wallStart = std::chrono::steady_clock::now();
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", kColdRebaseBoundSeconds, false, "source_resolution: 1080\n", false, nullptr,
+				"Re-base: 3840x2160 -> 1920x1080", 1.0);
+			const double wallSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - wallStart).count();
+			// The number after `key` in the first log line containing `anchor` and `key`; -1 when absent.
+			auto numberAfter = [&](const char* anchor, const char* key) {
+				for (const std::string& line : r.log)
+				{
+					const size_t at = line.find(key);
+					if (line.find(anchor) != std::string::npos && at != std::string::npos)
+						return std::atof(line.c_str() + at + std::strlen(key));
+				}
+				return -1.0;
+			};
+			const double firstFrameMs = numberAfter("Alpha presentation telemetry:", " render_ms=");
+			const double holdMs = numberAfter("VP re-base background warm-up:", "elapsed_ms=");
+			Logger::WriteMessage(("COLD-CACHE RE-BASE COST (4K -> 1080, empty shader cache): first frame render " +
+				std::to_string(firstFrameMs) + " ms (cold shader compile), re-base warm-up hold " + std::to_string(holdMs) +
+				" ms, re-based " + std::to_string(r.stopSeenSeconds) + " s after the first frame was sent, run wall time " +
+				std::to_string(wallSeconds) + " s (expected ~4.8 s + ~2.6 s; sanity bound " + std::to_string(kColdRebaseBoundSeconds) +
+				" s; -1 = not logged)\n").c_str());
+			for (const std::string& line : r.log)
+				if (line.find("Re-base shader warm-up ready") != std::string::npos || line.find("persistent shader cache") != std::string::npos)
+					Logger::WriteMessage((line + "\n").c_str());
+			Assert::IsTrue(r.created, L"cold: renderer created");
+			Assert::IsFalse(r.Logged("Re-base failed"), (L"cold: no re-base failure\n" + r.Tail()).c_str());
+			Assert::IsTrue(r.stopSeenSeconds >= 0.0 && r.stopSeenSeconds < kColdRebaseBoundSeconds,
+				(L"cold: re-based within the sanity bound\n" + r.Tail()).c_str());
+			Assert::IsTrue(r.presented, (L"cold: frames presented\n" + r.Tail()).c_str());
+		}
+
+		// CC-10: the 6 pure-CPU DLL-export settings tests moved to src/VP-V/tests/RendererHarnessSettingsCpuTests.cpp
+		// so they run in the default Cpu lane without Cpu exemptions.
+
+		// For the lead's lead (never run by the plumbing agent): the source-resolution monitor reads the
+		// original frame, so its reading is the same with both stages on and off. The same still 4K
+		// picture, source_resolution auto (the monitor reads it every run), once with both stages off and
+		// once with both on: the status line (effective size, bitrate quality, bits) is identical, the
+		// stages ran in the second (logged) and not in the first, and neither failed.
+		BEGIN_TEST_METHOD_ATTRIBUTE(DetailRestoreGpuSourceMonitorUnchanged)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DetailRestoreGpuSourceMonitorUnchanged)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("DetailRestoreGpuSourceMonitorUnchanged")) return;
+			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
+			g_harnessWidth = 3840;
+			g_harnessHeight = 2160;
+			FramePlan plan;
+			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };   // one still picture
+			const std::string common = "source_resolution: auto\n[vprenderer.Default]\ndithering: off\ndeband: off\n";
+			const std::string stagesOn = "detail_pulse_stabilise: on\ntexture_restore: statistical\n" + common;
+			// Gate r3 (2026-10-18): the first renderer with the stages on compiles their 4K
+			// shaders (measured: with a cold cache nothing is presented in the 4 s window); one
+			// warm-up run fills the harness shader cache, so the two runs compared see warm shaders.
+			Run(VideoFrameEncoding::V210, "gpu", 4.0, false, stagesOn, false, &plan);
+			// The tiles the monitor read, as a digest per readback (VP_TEST_SOURCE_MONITOR_DIGEST):
+			// the still picture gives the same tiles in every readback of both runs.
+			SetEnvironmentVariableW(L"VP_TEST_SOURCE_MONITOR_DIGEST", L"1");
+			const RunResult off = Run(VideoFrameEncoding::V210, "gpu", 4.0, false,
+				"detail_pulse_stabilise: off\ntexture_restore: off\n" + common, false, &plan);
+			const RunResult on = Run(VideoFrameEncoding::V210, "gpu", 4.0, false, stagesOn, false, &plan);
+			SetEnvironmentVariableW(L"VP_TEST_SOURCE_MONITOR_DIGEST", nullptr);
+			Logger::WriteMessage(("off: " + off.sourceStatus + "\non:  " + on.sourceStatus + "\n").c_str());
+			Assert::IsTrue(off.presented, (L"frames presented (off)\n" + off.Tail()).c_str());
+			Assert::IsTrue(on.presented, (L"frames presented (on)\n" + on.Tail()).c_str());
+			auto digests = [](const RunResult& r)
+			{
+				std::set<std::string> found;
+				for (const std::string& line : r.log)
+				{
+					const size_t at = line.find("Source resolution input digest: ");
+					if (at != std::string::npos) found.insert(line.substr(at));
+				}
+				return found;
+			};
+			const std::set<std::string> offDigests = digests(off), onDigests = digests(on);
+			for (const std::string& d : offDigests) Logger::WriteMessage(("off " + d + "\n").c_str());
+			for (const std::string& d : onDigests) Logger::WriteMessage(("on  " + d + "\n").c_str());
+			Assert::IsTrue(offDigests.size() == 1 && onDigests == offDigests,
+				L"the source-resolution monitor's input is bit-identical with the stages on (one digest in both runs)");
+			Assert::IsFalse(off.Logged("Detail pulse stabilise: on") || off.Logged("Texture restore: statistical"), (L"off: the stages are not called\n" + off.Tail()).c_str());
+			Assert::IsTrue(on.Logged("Detail pulse stabilise: on") && on.Logged("Texture restore: statistical"), (L"on: the stages are set up\n" + on.Tail()).c_str());
+			Assert::IsFalse(on.Logged("Detail pulse stabilise failed") || on.Logged("Texture restore failed"), (L"on: no failure\n" + on.Tail()).c_str());
+			Assert::IsTrue(off.sourceStatus.find("Source resolution:") == 0, L"the monitor read the source (off)");
+			// WAIVER-DRSM-01 (fix-B, lead 19): the READING is compared (effective size, bitrate quality, bits, the auto state, the
+			// notes, the frame-bound mode and its D), exactly as before. Since FX-DV (bd3508448, 2026-11-14, after this test) the
+			// status line also carries the frame-bound lane's timing-loss counters ("held, dropped, stale, jobs dropped, copies
+			// skipped, waits missed, clock steps back" and "analyses were lost to timing"), which count how late the worker's
+			// results arrived (source_analysis/README.md "Frame-bound mode": GPU and thread timing, shown, never hidden); they are
+			// not the monitor's reading, and the stages' extra GPU work legitimately moves them (C4 rch06 and rchB04: waits missed
+			// 1 off, 2 on, identical readings and identical input digests). Only that counter span is left out of the comparison;
+			// both full lines stay in the log above.
+			auto readingOf = [](std::string s) {
+				const std::string head = "; frame-bound D=", tail = "clock steps back ";
+				const size_t at = s.find(head);
+				if (at == std::string::npos) return s;
+				const size_t colon = s.find(':', at + head.size());
+				const size_t clock = s.find(tail, at);
+				if (colon == std::string::npos || clock == std::string::npos) return s;
+				size_t end = clock + tail.size();
+				while (end < s.size() && std::isdigit(static_cast<unsigned char>(s[end]))) ++end;
+				s.erase(colon, end - colon);   // keeps "; frame-bound D=<n>"
+				const std::string lost = " (analyses were lost to timing: this run is not reproducible)";
+				const size_t l = s.find(lost);
+				if (l != std::string::npos) s.erase(l, lost.size());
+				return s;
+			};
+			Assert::AreEqual(readingOf(off.sourceStatus), readingOf(on.sourceStatus), L"the source-resolution monitor's reading is identical with the stages on");
+			g_harnessWidth = savedW;
+			g_harnessHeight = savedH;
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(NativeAndNewSettingsOffArePixelIdentical)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(NativeAndNewSettingsOffArePixelIdentical)
+		{
+			const HarnessScope harnessScope;
+			// Stage 12 (owner 2026-10-16): the exact output codes (VP-0133's
+			// raw_r10_sha256 of the presented frame) of a still picture with no
+			// Stage 12 keys, with source_resolution native, with auto (a short
+			// run stays native) and with every new setting off are identical; a
+			// 1080 re-base differs (the check can see a change).
+			if (!RequireHardwareOrSkip("NativeAndNewSettingsOffArePixelIdentical")) return;
+			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
+			g_harnessWidth = 3840;
+			g_harnessHeight = 2160;
+			// Captures into a writable temporary folder (the test runner lives in Program Files).
+			wchar_t tempPath[MAX_PATH] = {};
+			GetTempPathW(MAX_PATH, tempPath);
+			const std::wstring shots = std::wstring(tempPath) + L"vp-pixel-identity";
+			CreateDirectoryW(shots.c_str(), nullptr);
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			FramePlan plan;
+			plan.captureAtSeconds = 2.5;
+			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };   // one still picture
+			auto hashOf = [&](const char* extra, const wchar_t* name) {
+				// Dithering off in the rendering profile: VP's dither is temporal (its noise changes every
+				// frame, so captures of different frames differ by design). A [vprenderer] / [display]
+				// section would switch the file to the display-level layout and the input profile with the
+				// settings under test would not apply (measured).
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 3.5, false, std::string(extra) + "[vprenderer.Default]\ndithering: off\ndeband: off\n", false, &plan);
+				if (r.captureMetadata.empty())
+					for (const std::string& line : r.log)
+						if (line.find("apture") != std::string::npos && line.find("capture_") == std::string::npos)
+							Logger::WriteMessage(("  " + line + "\n").c_str());
+				Assert::IsFalse(r.captureMetadata.empty(), (std::wstring(name) + L": capture written\n" + r.Tail()).c_str());
+				std::ifstream in(std::wstring(r.captureMetadata.begin(), r.captureMetadata.end()));
+				std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+				const size_t k = text.find("\"raw_r10_sha256\": \"");
+				Assert::IsTrue(k != std::string::npos, (std::wstring(name) + L": hash in the sidecar").c_str());
+				const std::string hash = text.substr(k + 19, 64);
+				Logger::WriteMessage((std::string(name, name + wcslen(name)) + ": " + hash + "\n").c_str());
+				return hash;
+			};
+			const std::string base = hashOf("", L"default");
+			const std::string again = hashOf("", L"default again");
+			Assert::AreEqual(base, hashOf("", L"default third"), L"and a third time");
+			Assert::AreEqual(base, again, L"the capture is deterministic (same settings, same codes)");
+			Assert::AreEqual(base, hashOf("source_resolution: native\n", L"native"), L"native: identical");
+			Assert::AreEqual(base, hashOf("source_resolution: auto\n", L"auto (short run)"), L"auto before it acts: identical");
+			Assert::AreEqual(base, hashOf("deband_vp: off\nlow_bitrate_handling: off\ncnn_residual_stabilise: off\n"
+				"ssim_residual_stabilise: off\nssim_bitrate_aware: off\n", L"new settings off"), L"every new setting off: identical");
+			Assert::AreNotEqual(base, hashOf("source_resolution: 1080\n", L"re-based 1080"), L"a re-base changes the codes (the check sees changes)");
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
+			g_harnessWidth = savedW;
+			g_harnessHeight = savedH;
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ResyncShadowIsPixelIdentical)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ResyncShadowIsPixelIdentical)
+		{
+			const HarnessScope harnessScope;
+			// R1 (resync_event): the shadow only observes. The exact output codes (raw_r10_sha256) of a
+			// still picture are identical with no key, resync_event off and resync_event shadow; the
+			// shadow run logs the start FULL event ("Resync (shadow): FULL at seq"), the others do not.
+			if (!RequireHardwareOrSkip("ResyncShadowIsPixelIdentical")) return;
+			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
+			g_harnessWidth = 3840;
+			g_harnessHeight = 2160;
+			wchar_t tempPath[MAX_PATH] = {};
+			GetTempPathW(MAX_PATH, tempPath);
+			const std::wstring shots = std::wstring(tempPath) + L"vp-resync-identity";
+			CreateDirectoryW(shots.c_str(), nullptr);
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			FramePlan plan;
+			plan.captureAtSeconds = 2.5;
+			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };   // one still picture
+			bool fullLogged = false;
+			auto hashOf = [&](const char* extra, const wchar_t* name) {
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 3.5, false, std::string(extra) + "[vprenderer.Default]\ndithering: off\ndeband: off\n", false, &plan);
+				fullLogged = r.Logged("Resync (shadow): FULL at seq");
+				Assert::IsFalse(r.captureMetadata.empty(), (std::wstring(name) + L": capture written\n" + r.Tail()).c_str());
+				std::ifstream in(std::wstring(r.captureMetadata.begin(), r.captureMetadata.end()));
+				std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+				const size_t k = text.find("\"raw_r10_sha256\": \"");
+				Assert::IsTrue(k != std::string::npos, (std::wstring(name) + L": hash in the sidecar").c_str());
+				const std::string hash = text.substr(k + 19, 64);
+				Logger::WriteMessage((std::string(name, name + wcslen(name)) + ": " + hash + "\n").c_str());
+				return hash;
+			};
+			const std::string base = hashOf("", L"no key");
+			Assert::IsFalse(fullLogged, L"no key: no shadow event is logged");
+			Assert::AreEqual(base, hashOf("[vpv]\nresync_event: off\n", L"resync_event off"), L"off: identical");
+			Assert::IsFalse(fullLogged, L"off: no shadow event is logged");
+			Assert::AreEqual(base, hashOf("[vpv]\nresync_event: shadow\n", L"resync_event shadow"), L"shadow: identical pixels");
+			Assert::IsTrue(fullLogged, L"shadow: the start FULL event is logged");
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
+			g_harnessWidth = savedW;
+			g_harnessHeight = savedH;
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ResyncOnStillAndRebaseAxes)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ResyncOnStillAndRebaseAxes)
+		{
+			const HarnessScope harnessScope;
+			// R3 / L1 / R4a (resync_event on). On a still picture the readers act only at the start FULL
+			// (nothing to reset yet, libplacebo's flush has no history), so the exact output codes equal
+			// off; the on run logs "Resync (on): FULL at seq". The Original pathway ignores on. With a
+			// fixed per-axis re-base (no fade), on equals off for H-only, V-only, both and anamorphic, and
+			// logs exactly the axes whose stamp moved at the first frame.
+			if (!RequireHardwareOrSkip("ResyncOnStillAndRebaseAxes")) return;
+			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
+			g_harnessWidth = 3840;
+			g_harnessHeight = 2160;
+			wchar_t tempPath[MAX_PATH] = {};
+			GetTempPathW(MAX_PATH, tempPath);
+			const std::wstring shots = std::wstring(tempPath) + L"vp-resync-on";
+			CreateDirectoryW(shots.c_str(), nullptr);
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			FramePlan plan;
+			plan.captureAtSeconds = 2.5;
+			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };   // one still picture
+			RunResult last;
+			auto hashOf = [&](const std::string& extra, const wchar_t* name, const std::string& defaults = std::string()) {
+				last = Run(VideoFrameEncoding::V210, "gpu", 3.5, false, extra + "[vprenderer.Default]\ndithering: off\ndeband: off\n" + defaults, false, &plan);
+				Assert::IsFalse(last.captureMetadata.empty(), (std::wstring(name) + L": capture written\n" + last.Tail()).c_str());
+				std::ifstream in(std::wstring(last.captureMetadata.begin(), last.captureMetadata.end()));
+				std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+				const size_t k = text.find("\"raw_r10_sha256\": \"");
+				Assert::IsTrue(k != std::string::npos, (std::wstring(name) + L": hash in the sidecar").c_str());
+				const std::string hash = text.substr(k + 19, 64);
+				Logger::WriteMessage((std::string(name, name + wcslen(name)) + ": " + hash + "\n").c_str());
+				return hash;
+			};
+			const std::string off = hashOf("[vpv]\nresync_event: off\n", L"off");
+			Assert::IsFalse(last.Logged("Resync (on)"), L"off: nothing from the readers");
+			Assert::AreEqual(off, hashOf("[vpv]\nresync_event: on\n", L"on"), L"on: a still picture is identical");
+			Assert::IsTrue(last.Logged("Resync (on): FULL at seq"), L"on: the start FULL is logged");
+			const std::string original = hashOf("[vpv]\npipeline_original_pathway: on\n", L"original");
+			Assert::AreEqual(original, hashOf("[vpv]\npipeline_original_pathway: on\nresync_event: on\n", L"original + on"),
+				L"the Original pathway ignores resync_event");
+			Assert::IsFalse(last.Logged("Resync (on)"), L"Original: no reader acts");
+			struct Axis { const char* setting; const char* logged; const wchar_t* name; };
+			const Axis axes[] = {
+				{ "1920x2160", "Resync (on): re-base H stamp", L"H only" },
+				{ "3840x1080", "Resync (on): re-base V stamp", L"V only" },
+				{ "1920x1080", "Resync (on): re-base H+V stamp", L"both" },
+				{ "1440x1080", "Resync (on): re-base H+V stamp", L"anamorphic" },
+			};
+			// WAIVER-RSAX-01 (fix-B, lead 19): the re-base warm-up (FX-RB, scaling/rebase/RebaseWarmup.h) holds a re-base to a NEW
+			// plane size on the native path until its shaders are compiled, visibly ("Re-base pending shader warm-up"). The capture
+			// is at a fixed 2.5 s, so a cold variant made the first (off) run capture the HELD native frame (its hash = the native
+			// still's) and the second (on) run, on the cache the first filled, the re-based one: two different pictures compared.
+			// As SourceResolutionRebasesThroughTheRenderer's FX-RBT pre-warm: each axis variant runs once first, untimed and
+			// unasserted, until 3 s after its re-base starts (the harness shader cache is then warm); and every compared capture
+			// must now follow the re-base's start in its run's log, so a capture of a held (native) frame fails instead of
+			// passing or failing by timing. The off == on comparison is unchanged.
+			FramePlan warmPlan = plan;
+			warmPlan.captureAtSeconds = -1.0;   // the pre-warm takes no capture
+			auto rebasedBeforeCapture = [](const RunResult& r, const std::string& rebased) {
+				size_t rebaseAt = std::string::npos, captureAt = std::string::npos;
+				for (size_t i = 0; i < r.log.size(); ++i)
+				{
+					if (rebaseAt == std::string::npos && r.log[i].find(rebased) != std::string::npos) rebaseAt = i;
+					if (captureAt == std::string::npos && r.log[i].find("Rendered-output capture complete") != std::string::npos) captureAt = i;
+				}
+				return rebaseAt != std::string::npos && captureAt != std::string::npos && rebaseAt < captureAt;
+			};
+			for (const Axis& a : axes)
+			{
+				const std::string key = std::string("source_resolution: ") + a.setting + "\n";
+				const std::string rebased = std::string("Re-base: 3840x2160 -> ") + a.setting + " ";
+				const RunResult warm = Run(VideoFrameEncoding::V210, "gpu", 30.0, false,
+					"[vpv]\nresync_event: off\n[vprenderer.Default]\ndithering: off\ndeband: off\n" + key, false, &warmPlan, rebased, 3.0);
+				Logger::WriteMessage((std::wstring(L"pre-warm ") + a.name + L": re-base seen after " +
+					(warm.stopSeenSeconds >= 0.0 ? std::to_wstring(warm.stopSeenSeconds) + L" s" : std::wstring(L"never (30 s)")) + L"\n").c_str());
+				const std::string baseHash = hashOf("[vpv]\nresync_event: off\n", a.name, key);
+				Assert::IsTrue(rebasedBeforeCapture(last, rebased),
+					(std::wstring(a.name) + L": off: the capture follows the re-base's start (not a held native frame)\n" + last.Tail()).c_str());
+				Assert::AreEqual(baseHash, hashOf("[vpv]\nresync_event: on\n", a.name, key),
+					(std::wstring(a.name) + L": a fixed re-base is identical with on").c_str());
+				Assert::IsTrue(rebasedBeforeCapture(last, rebased),
+					(std::wstring(a.name) + L": on: the capture follows the re-base's start (not a held native frame)\n" + last.Tail()).c_str());
+				Assert::IsTrue(last.Logged(a.logged), (std::wstring(a.name) + L": the moved axes are stamped\n" + last.Tail()).c_str());
+			}
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
+			g_harnessWidth = savedW;
+			g_harnessHeight = savedH;
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(EfficiencyFixesArePixelIdentical)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EfficiencyFixesArePixelIdentical)
+		{
+			const HarnessScope harnessScope;
+			// Efficiency round 2026-10-18 (efficiency_fixes): with the de-judder estimating (24p film),
+			// the frame shown takes the planes uploaded for it as the next frame (UploadReuse.h). The
+			// presented codes (VP-0133's raw_r10_sha256) are identical with the fix on and off, on the
+			// default route (capture_path gpu: raw V210 + GPU unpack) and the CPU route (standard: P210),
+			// and the reuse really engages (logged) only with the fix on. The picture changes every 2 s
+			// (48 frames) and the capture is taken mid-segment (3 s), so every frame around it is the
+			// same picture (dithering off): a reuse showing stale or wrong planes would differ from off.
+			if (!RequireHardwareOrSkip("EfficiencyFixesArePixelIdentical")) return;
+			wchar_t tempPath[MAX_PATH] = {};
+			GetTempPathW(MAX_PATH, tempPath);
+			const std::wstring shots = std::wstring(tempPath) + L"vp-efficiency-identity";
+			CreateDirectoryW(shots.c_str(), nullptr);
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			FramePlan plan;
+			plan.captureAtSeconds = 3.0;
+			plan.step = [](int n) { return FrameStep{ true, n / 48, 0 }; };
+			struct Outcome { std::string hash; bool reused = false; bool estimated = false; std::string missed; };
+			auto run = [&](const char* capturePath, bool fixes, const wchar_t* name) {
+				// Gate r3 (2026-10-18, on the GeForce): with dejudder_strength 1.0 the capture landed on a
+				// main present or on a de-judder extra (the warped rendered picture) depending on timing,
+				// so the same still picture gave one of two codes in either mode (off and on swapped them
+				// run to run). The occlusion mask alone keeps the estimate on film (B uploaded, the reuse
+				// path exercised) without extras: every present is a main one.
+				// W2-C1 C1-4 (3472fd439, VectorDemand.h: "the occlusion mask alone, with no starter running, is a refused start";
+				// DejudderPolicy::Decide reads occlusionMaskServed): the mask alone no longer runs the estimate, so the estimate
+				// gets the de-judder's standing demand (dejudder_strength 0.25, as T-TH-SM-01 9056bddea did). Gate r3's concern:
+				// the run is off screen (onScreen false: never fullscreen), where the extras hold for want of display timing
+				// ("timing not known: display rate"), and render_ahead is pinned off (no open-loop extras), so every present is
+				// a main one. If a machine does present extras off screen (r3 saw it at strength 1.0), the identity assertion below shows it.
+				const std::string extra = std::string("dejudder_strength: 0.25\nocclusion_mask: on\nrender_ahead: off\nefficiency_fixes: ") + (fixes ? "on" : "off") +
+					"\n[vprenderer.Default]\ndithering: off\ndeband: off\n";
+				const RunResult r = Run(VideoFrameEncoding::V210, capturePath, 4.5, true, extra, false, &plan);
+				Assert::IsFalse(r.captureMetadata.empty(), (std::wstring(name) + L": capture written\n" + r.Tail()).c_str());
+				std::ifstream in(std::wstring(r.captureMetadata.begin(), r.captureMetadata.end()));
+				std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+				const size_t k = text.find("\"raw_r10_sha256\": \"");
+				Assert::IsTrue(k != std::string::npos, (std::wstring(name) + L": hash in the sidecar").c_str());
+				Outcome o;
+				o.hash = text.substr(k + 19, 64);
+				o.reused = r.Logged("Efficiency: the frame shown took the planes uploaded for the motion estimate");
+				o.estimated = r.Logged("De-judder: motion estimated");
+				for (const std::string& line : r.log)
+					if (line.find("Efficiency: the next frame's planes not reused") != std::string::npos)
+						o.missed += line + "\n";
+				Logger::WriteMessage((std::string(name, name + wcslen(name)) + ": " + o.hash + (o.reused ? " (reused)" : "") +
+					(o.estimated ? " (estimated)" : "") + "\n" + o.missed).c_str());
+				return o;
+			};
+			for (const char* capturePath : { "gpu", "standard" })
+			{
+				const std::wstring route = capturePath[0] == 'g' ? L"gpu route" : L"CPU route";
+				const Outcome off = run(capturePath, false, (route + L", efficiency_fixes off").c_str());
+				const Outcome on = run(capturePath, true, (route + L", efficiency_fixes on").c_str());
+				Assert::IsTrue(off.estimated && on.estimated, (route + L": the de-judder estimated (the next frame was uploaded)").c_str());
+				Assert::IsFalse(off.reused, (route + L": off never reuses").c_str());
+				Assert::IsTrue(on.reused, (route + L": on reuses the next frame's planes").c_str());
+				Assert::AreEqual(off.hash, on.hash, (route + L": identical presented codes").c_str());
+			}
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(OneAxisRebaseKeepsTheAspectRatio)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OneAxisRebaseKeepsTheAspectRatio)
+		{
+			const HarnessScope harnessScope;
+			// Owner 2026-10-16 ("and that the aspect ratio doesn't change"): a re-base of the
+			// height alone (3840x1080: a source upscaled vertically) and a uniform one leave
+			// the picture's geometry where it is - the strong edges across and down land
+			// at the same output positions as without a re-base.
+			if (!RequireHardwareOrSkip("OneAxisRebaseKeepsTheAspectRatio")) return;
+			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
+			g_harnessWidth = 3840;
+			g_harnessHeight = 2160;
+			wchar_t tempPath[MAX_PATH] = {};
+			GetTempPathW(MAX_PATH, tempPath);
+			const std::wstring shots = std::wstring(tempPath) + L"vp-aspect";
+			CreateDirectoryW(shots.c_str(), nullptr);
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			FramePlan plan;
+			plan.captureAtSeconds = 2.5;
+			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
+			// The capture's PNG (16-bit, R10 code << 6): the green channel as codes.
+			auto load = [](const std::string& json, int& w, int& h) {
+				std::vector<int> codes;
+				std::string png = json.substr(0, json.size() - 5) + ".png";
+				CComPtr<IWICImagingFactory> factory;
+				if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return codes;
+				CComPtr<IWICBitmapDecoder> decoder;
+				const std::wstring wpng(png.begin(), png.end());
+				if (FAILED(factory->CreateDecoderFromFilename(wpng.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder))) return codes;
+				CComPtr<IWICBitmapFrameDecode> frame;
+				decoder->GetFrame(0, &frame);
+				CComPtr<IWICFormatConverter> converter;
+				factory->CreateFormatConverter(&converter);
+				converter->Initialize(frame, GUID_WICPixelFormat64bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+				UINT uw = 0, uh = 0;
+				converter->GetSize(&uw, &uh);
+				w = static_cast<int>(uw); h = static_cast<int>(uh);
+				std::vector<uint16_t> rgba(static_cast<size_t>(w) * h * 4);
+				converter->CopyPixels(nullptr, static_cast<UINT>(w * 8), static_cast<UINT>(rgba.size() * 2), reinterpret_cast<BYTE*>(rgba.data()));
+				codes.resize(static_cast<size_t>(w) * h);
+				for (size_t i = 0; i < codes.size(); ++i) codes[i] = rgba[i * 4 + 1] >> 6;
+				return codes;
+			};
+			auto capture = [&](const char* extra, int& w, int& h) {
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 3.5, false, std::string(extra) + "[vprenderer.Default]\ndithering: off\ndeband: off\n", false, &plan);
+				Assert::IsFalse(r.captureMetadata.empty(), (L"capture written\n" + r.Tail()).c_str());
+				for (const std::string& line : r.log)
+					if (line.find("Re-base:") != std::string::npos) Logger::WriteMessage(("  " + line + "\n").c_str());
+				return load(r.captureMetadata, w, h);
+			};
+			// The harness pattern is periodic (bars every 32 source pixels, a 64-row ramp), so its
+			// edges all have the same height: ranking "the strongest edges" picks an arbitrary
+			// subset decided by sub-code differences, and a different subset in each capture reads
+			// as a move of a whole bar (the false "26 px" of 2026-10-17, with the pictures
+			// identical to 0.00 px). Instead: (1) the local shift, per quarter of the profile, by
+			// normalised correlation at sub-pixel steps within +-3 px (under half the output period,
+			// so never a whole-period alias) - a moved or stretched picture moves the quarters;
+			// (2) the profile's period (first autocorrelation peak, sub-pixel) - the scale on that
+			// axis, so a changed aspect ratio changes it directly.
+			auto correlation = [](const std::vector<double>& p0, const std::vector<double>& p1, int lo, int hi, double s) {
+				double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+				int n = 0;
+				for (int i = lo; i < hi; ++i)
+				{
+					const double x = i + s;
+					const int i0 = static_cast<int>(std::floor(x));
+					if (i0 < 0 || i0 + 1 >= static_cast<int>(p1.size())) continue;
+					const double f = x - i0, a = p0[static_cast<size_t>(i)], b = p1[static_cast<size_t>(i0)] * (1.0 - f) + p1[static_cast<size_t>(i0) + 1] * f;
+					sa += a; sb += b; saa += a * a; sbb += b * b; sab += a * b; ++n;
+				}
+				if (n < 2) return -1.0;
+				const double va = saa - sa * sa / n, vb = sbb - sb * sb / n;
+				return (va > 1e-12 && vb > 1e-12) ? (sab - sa * sb / n) / std::sqrt(va * vb) : -1.0;
+			};
+			// The worst local shift (px) and the lowest best correlation over four windows.
+			auto localShifts = [&](const std::vector<double>& ref, const std::vector<double>& got, double& worstShift, double& lowestCorr) {
+				worstShift = 0.0;
+				lowestCorr = 1.0;
+				const int n = static_cast<int>(ref.size()), lo = 16, hi = n - 16, span = (hi - lo) / 4;
+				for (int k = 0; k < 4; ++k)
+				{
+					double bestC = -2.0, bestS = 0.0;
+					for (int t = -60; t <= 60; ++t)
+					{
+						const double c = correlation(ref, got, lo + k * span, lo + (k + 1) * span, t * 0.05);
+						if (c > bestC) { bestC = c; bestS = t * 0.05; }
+					}
+					worstShift = (std::max)(worstShift, std::fabs(bestS));
+					lowestCorr = (std::min)(lowestCorr, bestC);
+				}
+			};
+			// The period (px): the first autocorrelation peak above 0.5 after it has gone negative,
+			// refined by a parabola; 0 when the profile is not periodic.
+			auto period = [&](const std::vector<double>& p) {
+				const int n = static_cast<int>(p.size());
+				std::vector<double> ac(static_cast<size_t>(n / 3) + 2, 0.0);
+				for (int lag = 1; lag < static_cast<int>(ac.size()); ++lag) ac[static_cast<size_t>(lag)] = correlation(p, p, 0, n - lag, lag);
+				bool wentNegative = false;
+				for (int lag = 2; lag + 1 < static_cast<int>(ac.size()); ++lag)
+				{
+					const double a = ac[static_cast<size_t>(lag) - 1], b = ac[static_cast<size_t>(lag)], c = ac[static_cast<size_t>(lag) + 1];
+					wentNegative = wentNegative || b < 0.0;
+					if (wentNegative && b > 0.5 && b >= a && b >= c)
+					{
+						const double d = a - 2.0 * b + c;
+						return lag + (std::fabs(d) > 1e-12 ? 0.5 * (a - c) / d : 0.0);
+					}
+				}
+				return 0.0;
+			};
+			auto profiles = [](const std::vector<int>& c, int w, int h, std::vector<double>& across, std::vector<double>& down) {
+				across.assign(w, 0.0); down.assign(h, 0.0);
+				for (int y = 0; y < h; ++y)
+					for (int x = 0; x < w; ++x) { across[x] += c[static_cast<size_t>(y) * w + x]; down[y] += c[static_cast<size_t>(y) * w + x]; }
+				for (double& v : across) v /= h;
+				for (double& v : down) v /= w;
+			};
+			CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+			int w0 = 0, h0 = 0, w1 = 0, h1 = 0, w2 = 0, h2 = 0;
+			const std::vector<int> native = capture("source_resolution: native\n", w0, h0);
+			const std::vector<int> oneAxis = capture("source_resolution: 3840x1080\n", w1, h1);
+			const std::vector<int> uniform = capture("source_resolution: 1080\n", w2, h2);
+			g_harnessWidth = savedW;
+			g_harnessHeight = savedH;
+			Assert::IsTrue(!native.empty() && !oneAxis.empty() && !uniform.empty(), L"captures read");
+			Assert::IsTrue(w0 == w1 && h0 == h1 && w0 == w2 && h0 == h2, L"the same output size");
+			std::vector<double> a0, d0, a1, d1, a2, d2;
+			profiles(native, w0, h0, a0, d0);
+			profiles(oneAxis, w1, h1, a1, d1);
+			profiles(uniform, w2, h2, a2, d2);
+			const double pa0 = period(a0), pd0 = period(d0);
+			// One re-based capture against native: true when its geometry is kept on both axes.
+			auto kept = [&](const char* name, const std::vector<double>& a, const std::vector<double>& d) {
+				double shiftA = 0, corrA = 0, shiftD = 0, corrD = 0;
+				localShifts(a0, a, shiftA, corrA);
+				localShifts(d0, d, shiftD, corrD);
+				const double pa = period(a), pd = period(d);
+				const double scaleA = pa0 > 0 && pa > 0 ? pa / pa0 : 0.0, scaleD = pd0 > 0 && pd > 0 ? pd / pd0 : 0.0;
+				char line[320];
+				snprintf(line, sizeof(line), "%s: moved across %.2f px (corr %.4f), down %.2f px (corr %.4f); period across %.3f/%.3f (x%.4f), down %.3f/%.3f (x%.4f) (output %dx%d)\n",
+					name, shiftA, corrA, shiftD, corrD, pa, pa0, scaleA, pd, pd0, scaleD, w0, h0);
+				Logger::WriteMessage(line);
+				const bool periodsKept = (pa0 <= 0 || std::fabs(scaleA - 1.0) <= 0.01) && (pd0 <= 0 || std::fabs(scaleD - 1.0) <= 0.01);
+				return shiftA <= 1.0 && shiftD <= 1.0 && corrA >= 0.97 && corrD >= 0.97 && periodsKept;
+			};
+			Assert::IsTrue(pa0 > 0 && pd0 > 0, L"the native capture's period found on both axes (the scale check runs)");
+			const bool oneKept = kept("one-axis", a1, d1);
+			const bool uniKept = kept("uniform", a2, d2);
+			Assert::IsTrue(oneKept, L"a one-axis re-base keeps the geometry (aspect ratio)");
+			Assert::IsTrue(uniKept, L"a uniform re-base keeps the geometry");
+		}
+
+		// M2 P4 f (refs/110 s1.3, Q3): the frame's hook list - frameParams.hooks, tagged by slot / nls / quantiser / prescaler and in
+		// order - recorded by CollectFrameHooks' test recorder (VP_HOOK_LIST_TRACE) for the default rule set and for NLS on a scope
+		// screen. The lists are pinned: the move is byte-identical (dedent only), so the order the collection produced before the move is
+		// the order it produces now; a change to the collection must show up here.
+		BEGIN_TEST_METHOD_ATTRIBUTE(P4fFrameHookListIsPinned)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P4fFrameHookListIsPinned)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("P4fFrameHookListIsPinned")) return;
+			const std::vector<std::string> savedShaders = g_harnessShaderProfiles;
+			const std::string here = Here();
+			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
+			SetEnvironmentVariableW(L"VP_HOOK_LIST_TRACE", L"1");
+			auto lists = [](const RunResult& r)
+			{
+				std::vector<std::string> found;
+				for (const std::string& line : r.log)
+				{
+					const size_t at = line.find("VP hook list: ");
+					if (at != std::string::npos) found.push_back(line.substr(at + 14));
+				}
+				return found;
+			};
+			const std::string nlsShader =
+				"[shader.nls.standard]\nshader_type: nls\nlabel: Nonlinear Stretch\nstage: pre_resize\norder: 10\nglsl_file: NLS.glsl\nquality: high\n"
+				"geometry: classic\nstrength: 1.0\ncurve: 2.0\ntolerance_percent: 5\nmax_stretch_ratio: 1.4\naspect_direction: narrower_only\n"
+				"vprenderer_max_crop_percent: 0\nvprenderer_crop_preference: preserve_image\n";
+			g_harnessShaderProfiles.clear();
+			const RunResult plain = Run(VideoFrameEncoding::V210, "gpu", 4.0);
+			g_harnessShaderProfiles = { "nls.standard" };
+			const RunResult nls = Run(VideoFrameEncoding::V210, "gpu", 4.0, false, "[vprenderer.viewport]\nscreen_aspect: 2.35:1\n" + nlsShader);
+			SetEnvironmentVariableW(L"VP_HOOK_LIST_TRACE", nullptr);
+			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", nullptr);
+			g_harnessShaderProfiles = savedShaders;
+			const std::vector<std::string> plainLists = lists(plain), nlsLists = lists(nls);
+			std::string report = "default rules:\n";
+			for (const std::string& l : plainLists) report += "  " + l + "\n";
+			report += "NLS on a scope screen:\n";
+			for (const std::string& l : nlsLists) report += "  " + l + "\n";
+			Logger::WriteMessage(report.c_str());
+			Assert::IsTrue(plain.presented && nls.presented, (L"frames presented\n" + plain.Tail() + nls.Tail()).c_str());
+			// Pinned from the first GPU run after the move (2026-11-12, TRX p4fg-trx-gpu1); no pre-move binary had the recorder.
+			const std::vector<std::string> plainPinned = { "n=2 [other, other]" };
+			const std::vector<std::string> nlsPinned = { "n=2 [other, other]", "n=3 [other, nls, other]" };
+			Assert::IsTrue(plainLists == plainPinned, WideOf("default rules: the hook list differs from the pinned list\n" + report).c_str());
+			Assert::IsTrue(nlsLists == nlsPinned, WideOf("NLS: the hook list differs from the pinned list\n" + report).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(RebaseKeepsTheLayoutWithCropZoomNlsAndBlanking)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RebaseKeepsTheLayoutWithCropZoomNlsAndBlanking)
+		{
+			const HarnessScope harnessScope;
+			// Owner 2026-10-16 ("black bar detection and the resizing ... touch inside ... edge
+			// blanking"): the re-base must not move the picture. Per setup, the output with
+			// source_resolution native and 1080: the picture's edges and the strong edges in it
+			// at the same output pixels. NLS: the stretched sides' sharpness against the centre's
+			// (NLS stretches the source before the upscale, so on the re-based grid).
+			if (!RequireHardwareOrSkip("RebaseKeepsTheLayoutWithCropZoomNlsAndBlanking")) return;
+			const int savedW = g_harnessWidth, savedH = g_harnessHeight, savedWW = g_harnessWindowWidth, savedWH = g_harnessWindowHeight, savedBars = g_harnessBarRows;
+			const std::vector<std::string> savedShaders = g_harnessShaderProfiles;
+			g_harnessWidth = 3840;
+			g_harnessHeight = 2160;
+			g_harnessWindowWidth = 3840;
+			g_harnessWindowHeight = 2160;
+			wchar_t tempPath[MAX_PATH] = {};
+			GetTempPathW(MAX_PATH, tempPath);
+			const std::wstring shots = std::wstring(tempPath) + L"vp-layout";
+			CreateDirectoryW(shots.c_str(), nullptr);
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			// NLS.glsl from the build's shaders folder (the runner's executable lives elsewhere).
+			const std::string here = Here();
+			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
+			FramePlan plan;
+			// Gate fix 2026-10-17: capture at 5 s, not 3 s. Each Run starts a renderer with an empty
+			// shader cache (the test host keeps no cache file), so the first frames stall 1.9-2.1 s on
+			// shader compilation and a backlog flush; the automatic crop then engages at source frame
+			// 95-103, and a 3-s capture sometimes took frame 93 - the letterboxed frame before the
+			// crop, pillarboxed at 16:9 (x 508-3363), which read as a moved layout. The crop decision
+			// itself was identical in the passing and failing runs.
+			plan.captureAtSeconds = 5.0;
+			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
+			// The source frame of the capture and of the automatic crop's first application: a
+			// capture before the crop engaged is reported as such, not as a layout move.
+			auto capturedFrame = [](const RunResult& r) -> long long {
+				const std::string marker = "Rendered-output capture complete: source=";
+				for (const std::string& line : r.log)
+				{
+					const size_t at = line.find(marker);
+					if (at != std::string::npos)
+						return std::atoll(line.c_str() + at + marker.size());
+				}
+				return -1;
+			};
+			auto cropFrame = [](const RunResult& r) -> long long {
+				const std::string marker = "Alpha source crop: sequence=";
+				for (const std::string& line : r.log)
+				{
+					const size_t at = line.find(marker);
+					if (at != std::string::npos && line.find(" applied=1 ") != std::string::npos)
+						return std::atoll(line.c_str() + at + marker.size());
+				}
+				return -1;
+			};
+			auto load = [](const std::string& json, int& w, int& h) {
+				std::vector<int> codes;
+				std::string png = json.substr(0, json.size() - 5) + ".png";
+				CComPtr<IWICImagingFactory> factory;
+				if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return codes;
+				CComPtr<IWICBitmapDecoder> decoder;
+				const std::wstring wpng(png.begin(), png.end());
+				if (FAILED(factory->CreateDecoderFromFilename(wpng.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder))) return codes;
+				CComPtr<IWICBitmapFrameDecode> frame;
+				decoder->GetFrame(0, &frame);
+				CComPtr<IWICFormatConverter> converter;
+				factory->CreateFormatConverter(&converter);
+				converter->Initialize(frame, GUID_WICPixelFormat64bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+				UINT uw = 0, uh = 0;
+				converter->GetSize(&uw, &uh);
+				w = static_cast<int>(uw); h = static_cast<int>(uh);
+				std::vector<uint16_t> rgba(static_cast<size_t>(w) * h * 4);
+				converter->CopyPixels(nullptr, static_cast<UINT>(w * 8), static_cast<UINT>(rgba.size() * 2), reinterpret_cast<BYTE*>(rgba.data()));
+				codes.resize(static_cast<size_t>(w) * h);
+				for (size_t i = 0; i < codes.size(); ++i) codes[i] = rgba[i * 4 + 1] >> 6;
+				return codes;
+			};
+			auto profiles = [](const std::vector<int>& c, int w, int h, std::vector<double>& across, std::vector<double>& down) {
+				across.assign(w, 0.0); down.assign(h, 0.0);
+				for (int y = 0; y < h; ++y)
+					for (int x = 0; x < w; ++x) { across[x] += c[static_cast<size_t>(y) * w + x]; down[y] += c[static_cast<size_t>(y) * w + x]; }
+				for (double& v : across) v /= h;
+				for (double& v : down) v /= w;
+			};
+			// The picture's extent: the first and last line whose mean stands clear of the black matte.
+			auto extent = [](const std::vector<double>& profile, int& first, int& last) {
+				const double black = (std::min)(profile.front(), profile.back());
+				first = -1; last = -1;
+				for (int i = 0; i < static_cast<int>(profile.size()); ++i)
+					if (profile[static_cast<size_t>(i)] > black + 20.0) { if (first < 0) first = i; last = i; }
+			};
+			// Sharpness across: the mean absolute step between neighbouring columns, rows in the picture.
+			auto sharpness = [](const std::vector<int>& c, int w, int x0, int x1, int y0, int y1) {
+				double sum = 0.0;
+				long count = 0;
+				for (int y = y0; y < y1; y += 4)
+					for (int x = x0 + 1; x < x1; ++x) { sum += std::abs(c[static_cast<size_t>(y) * w + x] - c[static_cast<size_t>(y) * w + x - 1]); ++count; }
+				return count ? sum / count : 0.0;
+			};
+			const std::string nlsShader =
+				"[shader.nls.standard]\nshader_type: nls\nlabel: Nonlinear Stretch\nstage: pre_resize\norder: 10\nglsl_file: NLS.glsl\nquality: high\n"
+				"geometry: classic\nstrength: 1.0\ncurve: 2.0\ntolerance_percent: 5\nmax_stretch_ratio: 1.4\naspect_direction: narrower_only\n"
+				"vprenderer_max_crop_percent: 0\nvprenderer_crop_preference: preserve_image\n";
+			const std::string blanking = "blank_left: 48\nblank_top: 24\nblank_right: 16\n";
+			struct Case { const char* name; std::string viewport; int bars; bool nls; };
+			const Case cases[] = {
+				{ "scope screen, 16:9 picture, touch inside", "[vprenderer.viewport]\nscreen_aspect: 2.35:1\ncrop_narrower_content_to_fill_screen: true\n" + blanking, 0, false },
+				{ "scope screen, 16:9 picture, NLS", "[vprenderer.viewport]\nscreen_aspect: 2.35:1\n" + blanking, 0, true },
+				{ "scope screen, letterboxed 2.39 source, auto crop", "[vprenderer.viewport]\nscreen_aspect: 2.35:1\nautomatic_crop: true\n" + blanking, 276, false } };
+			CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+			int failures = 0;
+			for (const Case& c : cases)
+			{
+				g_harnessBarRows = c.bars;
+				g_harnessShaderProfiles.clear();
+				if (c.nls) g_harnessShaderProfiles.push_back("nls.standard");
+				int w[2] = {}, h[2] = {};
+				std::vector<int> shot[2];
+				const char* resolutions[2] = { "source_resolution: native\n", "source_resolution: 1080\n" };
+				for (int i = 0; i < 2; ++i)
+				{
+					const std::string extra = std::string(resolutions[i]) + "[vprenderer.Default]\ndithering: off\ndeband: off\n" + c.viewport + (c.nls ? nlsShader : std::string());
+					const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 6.0, false, extra, false, &plan);
+					if (c.bars > 0)
+					{
+						const long long captured = capturedFrame(r);
+						const long long cropped = cropFrame(r);
+						char text[200];
+						snprintf(text, sizeof(text), "  source_resolution %s: crop first applied at source frame %lld, captured frame %lld\n",
+							i == 0 ? "native" : "1080", cropped, captured);
+						Logger::WriteMessage(text);
+						Assert::IsTrue(cropped >= 0 && captured >= cropped,
+							(HarnessWide(std::string("the capture follows the automatic crop\n") + text) + r.Tail()).c_str());
+					}
+					Assert::IsFalse(r.captureMetadata.empty(), (L"capture written\n" + r.Tail()).c_str());
+					int shown = 0;
+					for (const std::string& line : r.log)
+						if ((line.find("Re-base:") != std::string::npos || line.find("NLS") != std::string::npos || line.find("blank") != std::string::npos) && shown < 8)
+						{
+							Logger::WriteMessage(("  " + line + "\n").c_str());
+							++shown;
+						}
+					if (c.nls)
+						Logger::WriteMessage((std::string("  NLS selected: ") + (g_harnessShadersSelected ? "yes" : "no") + "\n").c_str());
+					shot[i] = load(r.captureMetadata, w[i], h[i]);
+				}
+				Assert::IsTrue(!shot[0].empty() && !shot[1].empty() && w[0] == w[1] && h[0] == h[1], L"two captures of one size");
+				std::vector<double> a[2], d[2];
+				int x0[2], x1[2], y0[2], y1[2];
+				for (int i = 0; i < 2; ++i)
+				{
+					profiles(shot[i], w[i], h[i], a[i], d[i]);
+					extent(a[i], x0[i], x1[i]);
+					extent(d[i], y0[i], y1[i]);
+				}
+				const int boundMove = (std::max)((std::max)(std::abs(x0[0] - x0[1]), std::abs(x1[0] - x1[1])), (std::max)(std::abs(y0[0] - y0[1]), std::abs(y1[0] - y1[1])));
+				// The shift that best matches the two profiles inside the picture (the stripes are
+				// periodic, so strongest-edge matching is ambiguous); 0 = not moved.
+				auto bestShift = [](const std::vector<double>& p0, const std::vector<double>& p1, int lo, int hi) {
+					int best = 0;
+					double bestError = 1e300;
+					for (int sft = -12; sft <= 12; ++sft)
+					{
+						double e = 0.0;
+						for (int i = lo + 16; i < hi - 16; ++i) e += std::fabs(p0[static_cast<size_t>(i)] - p1[static_cast<size_t>(i + sft)]);
+						if (e < bestError) { bestError = e; best = sft; }
+					}
+					return best;
+				};
+				const int edgeAcross = x0[0] >= 0 ? std::abs(bestShift(a[0], a[1], x0[0], x1[0])) : 99;
+				const int edgeDown = y0[0] >= 0 ? std::abs(bestShift(d[0], d[1], y0[0], y1[0])) : 99;
+				char line[320];
+				snprintf(line, sizeof(line), "%s (output %dx%d): picture x %d-%d y %d-%d native, x %d-%d y %d-%d re-based; bounds moved %d px, edges moved across %d down %d\n",
+					c.name, w[0], h[0], x0[0], x1[0], y0[0], y1[0], x0[1], x1[1], y0[1], y1[1], boundMove, edgeAcross, edgeDown);
+				Logger::WriteMessage(line);
+				if (x0[0] < 0 || boundMove > 1 || edgeAcross > 2 || edgeDown > 2) ++failures;
+				// NLS really ran: the 16:9 picture stretched across most of the scope screen
+				// (the linear fallback pillarboxes it at 16:9).
+				if (c.nls && (x0[0] < 0 || (x1[0] - x0[0]) < (y1[0] - y0[0]) * 2.0))
+				{
+					Logger::WriteMessage("  NLS did not stretch the picture (the fallback ran)\n");
+					++failures;
+				}
+				if (c.nls && x0[0] >= 0)
+				{
+					const int pw = x1[0] - x0[0], my0 = y0[0] + (y1[0] - y0[0]) / 4, my1 = y1[0] - (y1[0] - y0[0]) / 4;
+					const int side = pw / 8, centre0 = x0[0] + pw * 2 / 5, centre1 = x0[0] + pw * 3 / 5;
+					double ratioSide = 0.0, ratioCentre = 0.0;
+					const double sideN = sharpness(shot[0], w[0], x0[0] + 4, x0[0] + side, my0, my1) + sharpness(shot[0], w[0], x1[0] - side, x1[0] - 4, my0, my1);
+					const double sideR = sharpness(shot[1], w[1], x0[0] + 4, x0[0] + side, my0, my1) + sharpness(shot[1], w[1], x1[0] - side, x1[0] - 4, my0, my1);
+					const double centreN = sharpness(shot[0], w[0], centre0, centre1, my0, my1), centreR = sharpness(shot[1], w[1], centre0, centre1, my0, my1);
+					ratioSide = sideN > 0 ? sideR / sideN : 0.0;
+					ratioCentre = centreN > 0 ? centreR / centreN : 0.0;
+					snprintf(line, sizeof(line), "  NLS sharpness re-based / native: sides %.3f, centre %.3f (sides %.1f%% of the centre's)\n",
+						ratioSide, ratioCentre, ratioCentre > 0 ? 100.0 * ratioSide / ratioCentre : 0.0);
+					Logger::WriteMessage(line);
+				}
+			}
+			g_harnessWidth = savedW;
+			g_harnessHeight = savedH;
+			g_harnessWindowWidth = savedWW;
+			g_harnessWindowHeight = savedWH;
+			g_harnessBarRows = savedBars;
+			g_harnessShaderProfiles = savedShaders;
+			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", nullptr);
+			Assert::AreEqual(0, failures, L"the re-base keeps the layout in every setup");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(TemporalDitherChoiceControlsTheSigmaDelta)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TemporalDitherChoiceControlsTheSigmaDelta)
+		{
+			const HarnessScope harnessScope;
+			// Owner 2026-10-16: temporal_dither sigma_delta loads VP's sigma-delta whatever the shader list
+			// says; libplacebo (or off) leaves it out even when the list selects it.
+			if (!RequireHardwareOrSkip("TemporalDitherChoiceControlsTheSigmaDelta")) return;
+			const std::string here = Here();
+			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
+			const std::vector<std::string> saved = g_harnessShaderProfiles;
+			auto customCount = [](const RunResult& r) {
+				for (auto it = r.log.rbegin(); it != r.log.rend(); ++it)
+				{
+					const size_t at = it->find("custom hook(s)");
+					if (at != std::string::npos)
+					{
+						const size_t open = it->rfind(", ", at);
+						return std::atoi(it->c_str() + (open == std::string::npos ? 0 : open + 2));
+					}
+				}
+				return -1;
+			};
+			auto logged = [](const RunResult& r, const char* text) { return r.Logged(text); };
+			// No shader list selection, temporal_dither: sigma_delta.
+			g_harnessShaderProfiles.clear();
+			const RunResult added = Run(VideoFrameEncoding::V210, "gpu", 3.0, true, "temporal_dither: sigma_delta\n");
+			// The list selects the sigma-delta, temporal_dither: libplacebo.
+			const std::string shaders =
+				"[shader.standard]\ntype: multi\nlabel: Off\n"
+				"[shader.standard.sigma_delta]\nshader_type: custom\nlabel: Temporal sigma-delta\nstage: post_resize\norder: 90\nglsl_file: Temporal sigma-delta.glsl\n";
+			g_harnessShaderProfiles = { "standard.sigma_delta" };
+			const RunResult listed = Run(VideoFrameEncoding::V210, "gpu", 3.0, true, std::string("temporal_dither: auto\n") + shaders);
+			const RunResult removed = Run(VideoFrameEncoding::V210, "gpu", 3.0, true, std::string("temporal_dither: libplacebo\n") + shaders);
+			g_harnessShaderProfiles = saved;
+			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", nullptr);
+			char line[200];
+			snprintf(line, sizeof(line), "custom hooks: sigma_delta with no list %d; list + auto %d; list + libplacebo %d\n",
+				customCount(added), customCount(listed), customCount(removed));
+			Logger::WriteMessage(line);
+			Assert::IsTrue(logged(added, "Temporal dither: sigma_delta"), (L"sigma_delta logged\n" + added.Tail()).c_str());
+			Assert::IsTrue(logged(added, "custom hook"), (L"sigma_delta: the sigma-delta loaded with no shader list\n" + added.Tail()).c_str());
+			Assert::IsTrue(logged(removed, "Temporal dither: libplacebo"), (L"libplacebo logged\n" + removed.Tail()).c_str());
+			Assert::IsFalse(logged(removed, "custom hook"), (L"libplacebo: the listed sigma-delta left out\n" + removed.Tail()).c_str());
+			Assert::IsTrue(logged(listed, "custom hook"), (L"auto: the listed sigma-delta loads as before\n" + listed.Tail()).c_str());
+		}
+
+		// W2-C8 (sigma-delta with motion compensation through the real renderer): the shader list rule of the C8 runs.
+		static std::string C8SigmaRule(const char* ditherVectors)
+		{
+			return std::string("temporal_dither: auto\ndither_vectors: ") + ditherVectors + "\n"
+				"[shader.standard]\ntype: multi\nlabel: Off\n"
+				"[shader.standard.sigma_delta]\nshader_type: custom\nlabel: Temporal sigma-delta\nstage: post_resize\norder: 90\n"
+				"glsl_file: Temporal sigma-delta.glsl\nparam_motion_compensation: 1\n";
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(C8OwnSearchSplitShaderMatchesTheOriginalFile)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(C8OwnSearchSplitShaderMatchesTheOriginalFile)
+		{
+			const HarnessScope harnessScope;
+			// W2-C8 step 1, GPU form: dither_vectors own (the moved output-domain search) renders the same codes from the split
+			// shader (this build's shaders folder: `// VP_INCLUDE motion.output_domain_search`) and from the b5ae6eda5 file + the
+			// GEM-W1B MUST-1 quantiser hunk (a folder VP_C8_ORIG_SHADER_DIR holding shaders\ with that unsplit file). With the sigma-delta on the capture is
+			// temporal, so the two folders are compared at the same captured source frame (see the loop: FAIL, never REPORT,
+			// when no shared frame is reached or one folder is not repeatable at a fixed frame).
+			if (!RequireHardwareOrSkip("C8OwnSearchSplitShaderMatchesTheOriginalFile")) return;
+			const std::string original = HarnessEnvText("VP_C8_ORIG_SHADER_DIR");
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus,
+				"C8OwnSearchSplitShaderMatchesTheOriginalFile", !original.empty(), "set VP_C8_ORIG_SHADER_DIR"))
+				return;
+			const std::string here = Here();
+			const std::vector<std::string> saved = g_harnessShaderProfiles;
+			g_harnessShaderProfiles = { "standard.sigma_delta" };
+			const ScratchCaptureFolder shots(L"vp-c8-own");
+			// Lead 19 fix-D: the comparison is void unless both folders really load their sigma-delta. The renderer reads
+			// <VP_TEST_SHADER_DIR>\shaders\<glsl_file> (MadVRShaderLoader::ResolveShaderFilename), so VP_C8_ORIG_SHADER_DIR must
+			// name a folder HOLDING shaders\Temporal sigma-delta.glsl, the b5ae6eda5 file with the GEM-W1B V1 sigma-delta MUST-1
+			// quantiser hunk applied (9db725b55; LF text 46429 bytes, FNV-1a 64 0d641f7c4ab28cb3, the OutputDomainSearchTests pin;
+			// re-pinned under the A20-GEM rule-28 WAIVER, the plain b5ae6eda5 file was 46000 / d631910eb881f914). Build it with
+			// `git show b5ae6eda5:"shaders/Temporal sigma-delta.glsl"` + `git diff dbbef8c07 9db725b55 -- "shaders/Temporal
+			// sigma-delta.glsl"`. A copy beside shaders\ is never read: the original run then
+			// renders with no sigma-delta ("Custom hooks: ... not loaded: cannot open shader file") and differs from the split.
+			{
+				std::ifstream originalFile(original + "\\shaders\\Temporal sigma-delta.glsl", std::ios::binary);
+				Assert::IsTrue(originalFile.is_open(), WideOf("VP_C8_ORIG_SHADER_DIR=" + original +
+					" holds no shaders\\Temporal sigma-delta.glsl (the renderer reads <dir>\\shaders\\<file>)").c_str());
+				const std::string originalText((std::istreambuf_iterator<char>(originalFile)), std::istreambuf_iterator<char>());
+				std::string originalLf;
+				for (size_t i = 0; i < originalText.size(); ++i)
+					if (!(originalText[i] == '\r' && i + 1 < originalText.size() && originalText[i + 1] == '\n'))
+						originalLf += originalText[i];
+				uint64_t originalFnv = 0xcbf29ce484222325ull;
+				for (const unsigned char ch : originalLf)
+				{
+					originalFnv ^= ch;
+					originalFnv *= 0x100000001b3ull;
+				}
+				Assert::IsTrue(originalLf.size() == 46429 && originalFnv == 0x0d641f7c4ab28cb3ull,
+					WideOf("VP_C8_ORIG_SHADER_DIR=" + original + ": shaders\\Temporal sigma-delta.glsl is not the b5ae6eda5 + MUST-1 file").c_str());
+				const std::string splitFolder = here.substr(0, here.size() - 1);
+				for (const std::string& folder : { splitFolder, original })
+				{
+					SetEnvironmentVariableA("VP_TEST_SHADER_DIR", folder.c_str());
+					const RunResult probe = Run(VideoFrameEncoding::V210, "standard", 3.0, false, C8SigmaRule("own"));
+					bool loaded = false, refused = false;
+					for (const std::string& line : probe.log)
+					{
+						if (line.find("Custom hooks:") == std::string::npos || line.find("Temporal sigma-delta.glsl") == std::string::npos)
+							continue;
+						if (line.find("Custom hooks: loaded") != std::string::npos) loaded = true;
+						if (line.find("not loaded") != std::string::npos || line.find("disabled by libplacebo") != std::string::npos) refused = true;
+					}
+					Assert::IsTrue(loaded && !refused, (WideOf(folder + ": the sigma-delta did not load from this folder\n") + probe.Tail()).c_str());
+				}
+			}
+			struct Case { const char* name; VideoFrameEncoding encoding; const char* path; bool film; bool moving; };
+			const Case cases[] = { { "v210 gpu 23.976 still", VideoFrameEncoding::V210, "gpu", true, false },
+				{ "v210 standard 59.94 still", VideoFrameEncoding::V210, "standard", false, false },
+				{ "v210 gpu 23.976 moving", VideoFrameEncoding::V210, "gpu", true, true } };
+			// Capacity 32 (533 ms at 59.94 fps; restored by HarnessScope) prevents startup shader-compile stalls on
+			// standard 59.94 from overflowing the default 8-frame queue and offsetting sigma-delta's rendered-frame IGN phase
+			// (frame / 5) relative to enqueue source=.
+			g_harnessQueueCapacity = 32;
+			std::string failures, report;
+			for (const Case& c : cases)
+			{
+				FramePlan plan;
+				// On still cases (including 59.94 still), a 15-capture burst across 2.0..3.4 s guarantees shared frames without
+				// perturbing content; on moving cases, a single capture at 2.5 s avoids mid-run readback stalls disturbing temporal carry.
+				if (!c.moving)
+				{
+					for (int ci = 0; ci < 15; ++ci)
+						plan.captureTimes.push_back(2.0 + 0.10 * ci);
+				}
+				else
+				{
+					plan.captureAtSeconds = 2.5;
+					plan.retryRefusedCapture = true;
+				}
+				const bool moving = c.moving;
+				plan.step = [moving](int n) { FrameStep f; f.content = moving ? n : 0; return f; };
+				// Lead 19 fix-D (rule 28: no pass without repeatability). Captures are compared at the SAME captured source frame:
+				// up to kTries runs per folder, alternating, until both folders share at least one frame, and EVERY shared frame
+				// must match bit-for-bit; two hashes from one folder at one frame = FAIL; no shared frame = FAIL.
+				struct Sample { int source; std::string hash; };
+				std::string droppedFailures;
+				auto sampleWith = [&](const std::string& dir, const char* role, int tryIndex) {
+					SetEnvironmentVariableA("VP_TEST_SHADER_DIR", dir.c_str());
+					const RunResult r = Run(c.encoding, c.path, 4.0, c.film, C8SigmaRule("own"), false, &plan);
+					static const std::string kDonePrefix = "Rendered-output capture complete";
+					std::vector<std::string> completionLines;
+					for (const std::string& logLine : r.log)
+					{
+						if (logLine.find(kDonePrefix) != std::string::npos)
+							completionLines.push_back(logLine);
+					}
+					std::vector<Sample> out;
+					const std::string runTag = std::string(c.name) + " " + role + " try " + std::to_string(tryIndex);
+					if (r.Logged("Alpha queue hard overflow:") || r.Logged("Alpha backlog recovery:"))
+						droppedFailures += runTag + ": queue drop occurred (breaks 1:1 source= to sigma-delta frame/5 phase lock); ";
+					if (completionLines.empty() || completionLines.size() != r.captureMetadataList.size())
+					{
+						droppedFailures += runTag + ": capture count mismatch (completionLines=" +
+							std::to_string(completionLines.size()) + ", captureMetadataList=" +
+							std::to_string(r.captureMetadataList.size()) + "); ";
+						if (!c.moving && completionLines.size() != plan.captureTimes.size())
+						{
+							droppedFailures += runTag + ": still burst expected " +
+								std::to_string(plan.captureTimes.size()) + " captures, got completionLines=" +
+								std::to_string(completionLines.size()) + "; ";
+						}
+						return out;
+					}
+					if (!c.moving && completionLines.size() != plan.captureTimes.size())
+					{
+						droppedFailures += runTag + ": still burst expected " +
+							std::to_string(plan.captureTimes.size()) + " captures, got completionLines=" +
+							std::to_string(completionLines.size()) + " (captureMetadataList=" +
+							std::to_string(r.captureMetadataList.size()) + "); ";
+					}
+					for (size_t i = 0; i < completionLines.size(); ++i)
+					{
+						int src = -1;
+						bool validSource = false;
+						const size_t srcAt = completionLines[i].find("source=");
+						if (srcAt != std::string::npos)
+						{
+							const char* start = completionLines[i].c_str() + srcAt + 7;
+							if (*start != '\0' && std::isdigit(static_cast<unsigned char>(*start)))
+							{
+								char* end = nullptr;
+								const long parsed = std::strtol(start, &end, 10);
+								if (end != start && parsed >= 0 && parsed <= 0x7fffffffL)
+								{
+									src = static_cast<int>(parsed);
+									validSource = true;
+								}
+							}
+						}
+						RunResult one;
+						one.captureMetadata = r.captureMetadataList[i];
+						const std::string h = CaptureHash(one);
+						if (!validSource)
+							droppedFailures += runTag + " cap[" + std::to_string(i) + "]: missing or invalid source= in completion log; ";
+						if (h.empty())
+							droppedFailures += runTag + " cap[" + std::to_string(i) + "]: empty capture hash for metadata=" +
+								r.captureMetadataList[i] + "; ";
+						if (validSource && !h.empty())
+							out.push_back(Sample{ src, h });
+					}
+					return out;
+				};
+				const std::string split = here.substr(0, here.size() - 1);
+				const int kTries = c.moving ? 8 : 4;
+				std::vector<Sample> splitRuns, originalRuns;
+				std::set<int> sharedSources;
+				for (int t = 0; t < kTries && sharedSources.empty(); ++t)
+				{
+					const auto sr = sampleWith(split, "split", t);
+					const auto orun = sampleWith(original, "original", t);
+					splitRuns.insert(splitRuns.end(), sr.begin(), sr.end());
+					originalRuns.insert(originalRuns.end(), orun.begin(), orun.end());
+					for (const Sample& s : splitRuns)
+						for (const Sample& o : originalRuns)
+							if (s.source >= 0 && s.source == o.source && !s.hash.empty() && !o.hash.empty())
+								sharedSources.insert(s.source);
+				}
+				std::string line = std::string("== ") + c.name + ":";
+				const bool missing = splitRuns.empty() || originalRuns.empty();
+				bool unrepeatable = false;
+				std::map<int, std::string> splitBySource, origBySource;
+				auto scan = [&](const std::vector<Sample>& runs, std::map<int, std::string>& bySource, const char* role) {
+					line += std::string(" ") + role + "(" + std::to_string(runs.size()) + " caps):";
+					for (const Sample& s : runs)
+					{
+						line += " " + std::to_string(s.source) + "@" + s.hash;
+						auto it = bySource.find(s.source);
+						if (it == bySource.end())
+							bySource[s.source] = s.hash;
+						else if (it->second != s.hash)
+							unrepeatable = true;
+					}
+					line += ";";
+				};
+				scan(splitRuns, splitBySource, "split");
+				scan(originalRuns, origBySource, "original");
+				std::string mismatch;
+				for (int src : sharedSources)
+				{
+					if (splitBySource[src] != origBySource[src])
+						mismatch += "source@" + std::to_string(src) + " ";
+				}
+				report += line + (!sharedSources.empty()
+					? " compared " + std::to_string(sharedSources.size()) + " shared frame(s) (first source " + std::to_string(*sharedSources.begin()) + ")"
+					: std::string(" no shared frame")) + "\n";
+				if (!droppedFailures.empty())
+					failures += droppedFailures;
+				if (missing)
+					failures += std::string(c.name) + ": a capture (or its source frame) is missing; ";
+				if (unrepeatable)
+					failures += std::string(c.name) + ": one folder gave two hashes at the same captured frame (not repeatable at a fixed phase); ";
+				if (sharedSources.empty())
+					failures += std::string(c.name) + ": no captured frame shared by split and original in " + std::to_string(kTries) +
+						" runs each (phase not pinned: no comparison is not a pass); ";
+				else if (!mismatch.empty())
+					failures += std::string(c.name) + ": the split shader's output differs from the original file's at the same frame (" + mismatch + "); ";
+			}
+			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", nullptr);
+			g_harnessShaderProfiles = saved;
+			Logger::WriteMessage(report.c_str());
+			Assert::IsTrue(failures.empty(), WideOf(failures + "\n" + report).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(C8MotionCompensationDefaultBeforeAfter)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(C8MotionCompensationDefaultBeforeAfter)
+		{
+			const HarnessScope harnessScope;
+			// Owner 2026-11-11 22:39 (doc 91:108): the sigma-delta's motion compensation defaults ON. BEFORE = the rule set to 0 (the
+			// shader default, the behaviour before the decision), AFTER = the rule without the parameter (the new default). REPORT:
+			// each case's capture hash before / after (+ a repeat of AFTER for determinism) and the compensation status segment.
+			// Asserted: both captures exist, AFTER shows "dither motion compensation:", BEFORE says "rule".
+			if (!RequireHardwareOrSkip("C8MotionCompensationDefaultBeforeAfter")) return;
+			const std::string here = Here();
+			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
+			const std::vector<std::string> saved = g_harnessShaderProfiles;
+			g_harnessShaderProfiles = { "standard.sigma_delta" };
+			const ScratchCaptureFolder shots(L"vp-c8-mc");
+			auto rule = [](bool before) {
+				return std::string("temporal_dither: auto\n"
+					"[shader.standard]\ntype: multi\nlabel: Off\n"
+					"[shader.standard.sigma_delta]\nshader_type: custom\nlabel: Temporal sigma-delta\nstage: post_resize\norder: 90\n"
+					"glsl_file: Temporal sigma-delta.glsl\n") + (before ? "param_motion_compensation: 0\n" : "");
+			};
+			struct Case { const char* name; const char* path; bool film; bool moving; };
+			const Case cases[] = { { "v210 gpu 23.976 still", "gpu", true, false }, { "v210 standard 59.94 still", "standard", false, false },
+				{ "v210 gpu 23.976 moving", "gpu", true, true } };
+			std::string failures, report;
+			for (const Case& c : cases)
+			{
+				FramePlan plan;
+				plan.captureAtSeconds = 2.5;
+				plan.retryRefusedCapture = true;
+				const bool moving = c.moving;
+				plan.step = [moving](int n) { FrameStep f; f.content = moving ? n : 0; return f; };
+				const RunResult before = Run(VideoFrameEncoding::V210, c.path, 4.0, c.film, rule(true), false, &plan);
+				const RunResult after = Run(VideoFrameEncoding::V210, c.path, 4.0, c.film, rule(false), false, &plan);
+				const RunResult after2 = Run(VideoFrameEncoding::V210, c.path, 4.0, c.film, rule(false), false, &plan);
+				const std::string b = CaptureHash(before), a = CaptureHash(after), a2 = CaptureHash(after2);
+				auto segmentOf = [](const RunResult& r) {
+					const size_t at = r.dejudderStatus.find("dither motion compensation:");
+					return at == std::string::npos ? std::string() : r.dejudderStatus.substr(at);
+				};
+				report += std::string("== ") + c.name + ": before (rule 0) " + b + ", after (default) " + a + ", after again " + a2 +
+					(a == b ? " (UNCHANGED)" : " (CHANGED)") + (a == a2 ? "" : " (after not deterministic)") +
+					"\n  before: " + segmentOf(before) + "\n  after: " + segmentOf(after) + "\n  fallbacks after: " + after.fallbacksStatus + "\n";
+				if (b.empty() || a.empty())
+					failures += std::string(c.name) + ": a capture is missing; ";
+				if (segmentOf(after).empty())
+					failures += std::string(c.name) + ": no motion compensation status after; ";
+				if (segmentOf(before).find("rule") == std::string::npos)
+					failures += std::string(c.name) + ": before does not say the rule set 0; ";
+			}
+			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", nullptr);
+			g_harnessShaderProfiles = saved;
+			Logger::WriteMessage(report.c_str());
+			Assert::IsTrue(failures.empty(), WideOf(failures + "\n" + report).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(C8DitherVectorsAutoVersusOwn)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(C8DitherVectorsAutoVersusOwn)
+		{
+			const HarnessScope harnessScope;
+			// W2-C8 step 7 (the owner's default decision, doc 93 :280): the sigma-delta with motion compensation, the moving
+			// pattern, dither_vectors auto vs own, at VP_C8_W x VP_C8_H and VP_C8_FPS (1080p60 / 4K30 by the run script). REPORT
+			// only: the chain's step shares (status segment), the sigma-delta pass GPU times (the pass-timer readout lines) and
+			// the "Fallbacks engaged" line. Assertions: both runs present, own never reuses, the status line exists.
+			if (!RequireHardwareOrSkip("C8DitherVectorsAutoVersusOwn")) return;
+			const int w = std::atoi(HarnessEnvText("VP_C8_W").c_str()), h = std::atoi(HarnessEnvText("VP_C8_H").c_str());
+			const int fps = std::atoi(HarnessEnvText("VP_C8_FPS").c_str());
+			const double seconds = std::max(8.0, std::atof(HarnessEnvText("VP_C8_SECONDS").c_str()));
+			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
+			if (w > 0 && h > 0) { g_harnessWidth = w; g_harnessHeight = h; }
+			const std::string here = Here();
+			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
+			const std::vector<std::string> saved = g_harnessShaderProfiles;
+			g_harnessShaderProfiles = { "standard.sigma_delta" };
+			FramePlan plan;
+			plan.rateNumerator = (fps > 0 ? fps : 60) * 1000;
+			plan.rateDenominator = 1001;
+			plan.step = [](int n) { FrameStep f; f.content = n; return f; };
+			std::string report = "C8 A/B " + std::to_string(g_harnessWidth) + "x" + std::to_string(g_harnessHeight) + " @" +
+				std::to_string(fps > 0 ? fps : 60) + "000/1001, " + std::to_string(seconds) + " s\n";
+			std::string failures;
+			for (const char* mode : { "auto", "own" })
+			{
+				// A starter (the de-judder's standing demand) runs the engine: the sigma-delta is a reuse-only consumer (doc 91 D
+				// 2026-11-11 06:30), so without one the chain is never asked (it searches itself, "not served").
+				const std::string starter = HarnessEnvText("VP_C8_NO_STARTER") == "1" ? std::string() : std::string("dejudder_strength: 0.25\n");
+				// VPVEC can be bound only on the Beta flavour (libplacebo with the fork's set-texture call; the default flavour
+				// searches itself: "no fork patch 0004"), as VectorEngineSmoothMotionKeepsAnalysis. A 24p source on the ~60 Hz
+				// harness display is cadence-eligible, so the de-judder's standing demand starts the engine.
+				const bool beta = HarnessEnvText("VP_C8_BETA") == "1";
+				if (beta)
+					_putenv_s("VP_TEST_HARNESS_BETA", "1");
+				const bool film = fps > 0 && fps < 30;
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", seconds, film, starter + C8SigmaRule(mode), false, &plan);
+				if (beta)
+					_putenv_s("VP_TEST_HARNESS_BETA", "");
+				if (!r.presented)
+					failures += std::string(mode) + ": nothing presented; ";
+				std::string chain, passes;
+				for (const std::string& line : r.log)
+				{
+					if (line.find("Sigma-delta vectors") != std::string::npos)
+						chain = line;
+					if (line.find("sigma-delta") != std::string::npos && line.find(" ms") != std::string::npos &&
+						line.find("Sigma-delta vectors") == std::string::npos)
+						passes += "    " + line + "\n";
+				}
+				const size_t at = r.dejudderStatus.find("dither vectors:");
+				const std::string segment = at == std::string::npos ? std::string() : r.dejudderStatus.substr(at);
+				report += std::string("-- ") + mode + "\n  status: " + segment + "\n  last chain log: " + chain +
+					"\n  fallbacks: " + r.fallbacksStatus + "\n  sigma-delta pass lines:\n" + passes;
+				if (segment.empty())
+					failures += std::string(mode) + ": no \"dither vectors:\" status segment; ";
+				else if (std::string(mode) == "own" && (segment.find("shared 0,") == std::string::npos ||
+					segment.find("matcher 0,") == std::string::npos || segment.find("on-demand 0,") == std::string::npos))
+					failures += "own: the chain reused vectors; ";
+			}
+			g_harnessShaderProfiles = saved;
+			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", nullptr);
+			g_harnessWidth = savedW;
+			g_harnessHeight = savedH;
+			Logger::WriteMessage(report.c_str());
+			Assert::IsTrue(failures.empty(), WideOf(failures + "\n" + report).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(MotionAheadEngagesAtFourQueuedAheadAndFollowsTheQueue)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MotionAheadEngagesAtFourQueuedAheadAndFollowsTheQueue)
+		{
+			const HarnessScope harnessScope;
+			// Owner 2026-10-16 + r6 time-based depth: the look-ahead engages once MotionAhead::DepthAt(4, srcHz)
+			// frames are queued ahead; a non-integer 2.5:1 display/source ratio (HarnessMonitorHz() * 0.4)
+			// guarantees active de-judder estimation on 60/120/240 Hz displays without skipping on integer multiples.
+			if (!RequireHardwareOrSkip("MotionAheadEngagesAtFourQueuedAheadAndFollowsTheQueue")) return;
+			if (VectorTestSkip("MotionAheadEngagesAtFourQueuedAheadAndFollowsTheQueue")) return;
+			auto lines = [](const RunResult& r, const char* text) {
+				std::string out;
+				for (const std::string& line : r.log)
+					if (line.find(text) != std::string::npos) out += "  " + line + "\n";
+				return out;
+			};
+			const double srcHz = HarnessMonitorHz() * 0.4;
+			const int expectedDepth = MotionAhead::DepthAt(MotionAhead::kDefaultDepth, srcHz);
+			const FramePlan basePlan = RatePlan(srcHz);
+			for (const size_t target : { static_cast<size_t>(expectedDepth + 3), static_cast<size_t>(expectedDepth + 4) })
+			{
+				g_harnessQueueTarget = target;
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 8.0, false, "dejudder_strength: 0.25\n", false, &basePlan);
+				g_harnessQueueTarget = 0;
+				const std::string source = lines(r, "De-judder motion:");
+				Assert::IsTrue(source.find("optical-flow engine") != std::string::npos,
+					(L"target " + std::to_wstring(target) + L": expected optical-flow engine active at non-integer ratio\n" + r.Tail()).c_str());
+				Logger::WriteMessage(("queue target " + std::to_string(target) + ":\n" + lines(r, "Motion ahead:")).c_str());
+				Assert::IsTrue(r.Logged("Motion ahead: engaged"), (L"target " + std::to_wstring(target) + L": the look-ahead engaged\n" + r.Tail()).c_str());
+			}
+			// A reset (resync) mid-run: disengaged, then engaged again at expectedDepth.
+			FramePlan plan = RatePlan(srcHz);
+			plan.resetAtSeconds = 3.0;
+			g_harnessQueueTarget = static_cast<size_t>(expectedDepth + 3);
+			const RunResult reset = Run(VideoFrameEncoding::V210, "gpu", 7.0, false, "dejudder_strength: 0.25\n", false, &plan);
+			g_harnessQueueTarget = 0;
+			Logger::WriteMessage(("reset at 3 s:\n" + lines(reset, "Motion ahead: engaged") + lines(reset, "Motion ahead: waiting for")).c_str());
+			int engaged = 0;
+			for (const std::string& line : reset.log) engaged += line.find("Motion ahead: engaged") != std::string::npos ? 1 : 0;
+			const std::string waitingToken = "Motion ahead: waiting for " + std::to_string(expectedDepth);
+			Assert::IsTrue(engaged >= 2 && reset.Logged(waitingToken),
+				(L"a reset disengages and it re-engages at the time-based depth\n" + reset.Tail()).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(LowLatencyQueueFromTheFirstFrame)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LowLatencyQueueFromTheFirstFrame)
+		{
+			const HarnessScope harnessScope;
+			// The bug found 2026-10-16: the low-latency flag was lost on a Build. With the queue profile
+			// applied before Build (as the app does), the renderer starts in the low-latency path: the
+			// de-judder off and the producer never started.
+			if (!RequireHardwareOrSkip("LowLatencyQueueFromTheFirstFrame")) return;
+			g_harnessApplySnapshot = true;
+			// The harness sets the queue target itself after the snapshot (SetQueueFramePolicy; 4 for film by
+			// default): match the profile's target_frames 1 (competitive, no frame queued ahead). With the
+			// default 4 the queue held 3 frames ahead, which the vector engine may use (owner 2026-11-01).
+			g_harnessQueueTarget = 1;
+			const RunResult low = Run(VideoFrameEncoding::V210, "gpu", 4.0, true,
+				"dejudder_strength: 0.25\n[queue.Low_Latency]\nqueue_size: 4\ntarget_frames: 1\n");
+			g_harnessQueueTarget = 0;
+			const RunResult normal = Run(VideoFrameEncoding::V210, "gpu", 4.0, true,
+				"dejudder_strength: 0.25\n[queue.Normal]\nqueue_size: 32\ntarget_frames: 5\n");
+			g_harnessApplySnapshot = false;
+			for (const std::string& line : low.log)
+				if (line.find("De-judder:") != std::string::npos || line.find("Motion ahead") != std::string::npos)
+					Logger::WriteMessage(("  low: " + line + "\n").c_str());
+			Assert::IsTrue(low.presented && normal.presented, L"both runs presented");
+			Assert::IsTrue(low.Logged("low-latency queue"), (L"the de-judder off for the low-latency queue\n" + low.Tail()).c_str());
+			Assert::IsFalse(low.Logged("Motion ahead: engaged"), (L"no look-ahead in low latency\n" + low.Tail()).c_str());
+			// Anchor: the Normal run's log is there and its de-judder ran (so "not low latency" is seen, not missed).
+			Assert::IsTrue(normal.Logged("De-judder: motion estimated"), (L"the Normal queue runs the de-judder\n" + normal.Tail()).c_str());
+			Assert::IsFalse(normal.Logged("low-latency queue"), (L"the Normal queue is not low latency\n" + normal.Tail()).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(LowLatencyPathPropertyAndAutoEarlyUpload)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LowLatencyPathPropertyAndAutoEarlyUpload)
+		{
+			const HarnessScope harnessScope;
+			// Owner 2026-10-16: low_latency_path on any queue profile takes the low-latency path. With
+			// capture_upload auto (the default) and efficiency_fixes on (the default, EarlyUploadPolicy::Requested)
+			// early upload opens in EVERY mode (VRAM-guarded); with efficiency_fixes off the old rule holds:
+			// early upload only in the low-latency path, not on the regular one.
+			if (!RequireHardwareOrSkip("LowLatencyPathPropertyAndAutoEarlyUpload")) return;
+			g_harnessApplySnapshot = true;
+			const RunResult game = Run(VideoFrameEncoding::V210, "gpu", 4.0, true,
+				"dejudder_strength: 0.25\n[queue.Game]\nqueue_size: 4\ntarget_frames: 1\nlow_latency_path: on\n");
+			const RunResult normal = Run(VideoFrameEncoding::V210, "gpu", 4.0, true,
+				"dejudder_strength: 0.25\n[queue.Normal]\nqueue_size: 32\ntarget_frames: 5\n");
+			const RunResult normalOff = Run(VideoFrameEncoding::V210, "gpu", 4.0, true,
+				"dejudder_strength: 0.25\nefficiency_fixes: off\n[queue.Normal]\nqueue_size: 32\ntarget_frames: 5\n");
+			g_harnessApplySnapshot = false;
+			Assert::IsTrue(game.Logged("low-latency queue"), (L"low_latency_path on: the low-latency path\n" + game.Tail()).c_str());
+			Assert::IsTrue(game.Logged("Early upload: on"), (L"capture_upload auto: early upload in low latency\n" + game.Tail()).c_str());
+			// Anchor: the regular run presented and its de-judder ran.
+			Assert::IsTrue(normal.presented, (L"the Normal run presented\n" + normal.Tail()).c_str());
+			Assert::IsTrue(normal.Logged("De-judder: motion estimated"), (L"the Normal queue runs the de-judder\n" + normal.Tail()).c_str());
+			Assert::IsTrue(normal.Logged("Early upload: on"), (L"auto + efficiency_fixes on: early upload on the regular path too\n" + normal.Tail()).c_str());
+			Assert::IsFalse(normal.Logged("low-latency queue"), (L"the Normal queue is regular\n" + normal.Tail()).c_str());
+			// efficiency_fixes off: the old rule (auto = early only in the low-latency path).
+			Assert::IsTrue(normalOff.presented, (L"the Normal run (efficiency_fixes off) presented\n" + normalOff.Tail()).c_str());
+			Assert::IsFalse(normalOff.Logged("Early upload: on"), (L"efficiency_fixes off: no early upload on the regular path\n" + normalOff.Tail()).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(RebaseDebandAndCnnBlendKeepTheRecoveredDetail)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RebaseDebandAndCnnBlendKeepTheRecoveredDetail)
+		{
+			const HarnessScope harnessScope;
+			// Owner 2026-10-16: the adaptive scaling must not destroy the detail recovery (the re-base)
+			// or the debanding. A 1080p master with fine texture and a sky banded in 8-bit steps; the
+			// reference is the master fed at 1080 through the chain; the test feeds the master upscaled
+			// 2x by a player (Lanczos-3) at 4K with source_resolution 1080. Per variant (plain, + VP
+			// deband, + CNN upscaler with its blend) the 4K outputs are compared (picture and sky), and
+			// the sky's band edges counted.
+			if (!RequireHardwareOrSkip("RebaseDebandAndCnnBlendKeepTheRecoveredDetail")) return;
+			const int w = 1920, h = 1080, sky = h / 4;
+			std::vector<double> master(static_cast<size_t>(w) * h);
+			{
+				std::mt19937 rng(5);
+				std::uniform_real_distribution<double> u(0.0, 1.0);
+				struct Wave { double fx, fy, phase, amp; };
+				std::vector<Wave> waves;
+				for (int i = 0; i < 60; ++i)
+				{
+					const double f = 0.01 * std::pow(0.45 / 0.01, u(rng)), a = u(rng) * 3.14159265;
+					waves.push_back({ f * std::cos(a), f * std::sin(a), u(rng) * 6.2831853, 0.02 / std::sqrt(f) });
+				}
+				for (int y = 0; y < h; ++y)
+					for (int x = 0; x < w; ++x)
+					{
+						double v;
+						if (y < sky)
+							v = std::round((0.35 + 0.25 * y / static_cast<double>(sky)) * 255.0) / 255.0;   // 8-bit steps
+						else
+						{
+							v = 0.45;
+							for (const Wave& wv : waves) v += wv.amp * std::cos(6.2831853 * (wv.fx * x + wv.fy * y) + wv.phase);
+						}
+						master[static_cast<size_t>(y) * w + x] = (std::min)(0.95, (std::max)(0.05, v));
+					}
+			}
+			auto toCodes = [](const std::vector<double>& v) {
+				std::vector<uint16_t> c(v.size());
+				for (size_t i = 0; i < v.size(); ++i) c[i] = static_cast<uint16_t>(std::lround(64.0 + v[i] * 876.0));   // limited range
+				return c;
+			};
+			// The player's 2x Lanczos-3 (separable).
+			std::vector<double> up(static_cast<size_t>(w) * 2 * h * 2);
+			{
+				auto lanczos = [](double x) { x = std::fabs(x); if (x < 1e-9) return 1.0; if (x >= 3.0) return 0.0;
+					const double px = 3.14159265358979 * x; return 3.0 * std::sin(px) * std::sin(px / 3.0) / (px * px); };
+				std::vector<double> rows(static_cast<size_t>(w) * 2 * h);
+				auto line = [&](const double* src, int n, int stride, double* dst, int dstStride) {
+					for (int o = 0; o < 2 * n; ++o)
+					{
+						const double centre = (o + 0.5) / 2.0 - 0.5;
+						double sum = 0.0, wsum = 0.0;
+						for (int k = static_cast<int>(std::floor(centre)) - 2; k <= static_cast<int>(std::floor(centre)) + 3; ++k)
+						{
+							const int kk = (std::min)(n - 1, (std::max)(0, k));
+							const double wt = lanczos(centre - k);
+							sum += wt * src[static_cast<size_t>(kk) * stride];
+							wsum += wt;
+						}
+						dst[static_cast<size_t>(o) * dstStride] = sum / wsum;
+					}
+				};
+				for (int y = 0; y < h; ++y) line(&master[static_cast<size_t>(y) * w], w, 1, &rows[static_cast<size_t>(y) * 2 * w], 1);
+				for (int x = 0; x < 2 * w; ++x) line(&rows[x], h, 2 * w, &up[x], 2 * w);
+			}
+			for (double& v : up) v = (std::min)(1.0, (std::max)(0.0, v));
+			const std::vector<uint16_t> masterCodes = toCodes(master), upCodes = toCodes(up);
+			const int savedW = g_harnessWidth, savedH = g_harnessHeight, savedWW = g_harnessWindowWidth, savedWH = g_harnessWindowHeight;
+			const std::vector<std::string> savedShaders = g_harnessShaderProfiles;
+			g_harnessWindowWidth = 3840;
+			g_harnessWindowHeight = 2160;
+			wchar_t tempPath[MAX_PATH] = {};
+			GetTempPathW(MAX_PATH, tempPath);
+			const std::wstring shots = std::wstring(tempPath) + L"vp-chain";
+			CreateDirectoryW(shots.c_str(), nullptr);
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			const std::string here = Here();
+			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
+			FramePlan plan;
+			plan.captureAtSeconds = 3.0;
+			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
+			auto load = [](const std::string& json, int& lw, int& lh) {
+				std::vector<int> codes;
+				std::string png = json.substr(0, json.size() - 5) + ".png";
+				CComPtr<IWICImagingFactory> factory;
+				if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return codes;
+				CComPtr<IWICBitmapDecoder> decoder;
+				const std::wstring wpng(png.begin(), png.end());
+				if (FAILED(factory->CreateDecoderFromFilename(wpng.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder))) return codes;
+				CComPtr<IWICBitmapFrameDecode> frame;
+				decoder->GetFrame(0, &frame);
+				CComPtr<IWICFormatConverter> converter;
+				factory->CreateFormatConverter(&converter);
+				converter->Initialize(frame, GUID_WICPixelFormat64bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+				UINT uw = 0, uh = 0;
+				converter->GetSize(&uw, &uh);
+				lw = static_cast<int>(uw); lh = static_cast<int>(uh);
+				std::vector<uint16_t> rgba(static_cast<size_t>(lw) * lh * 4);
+				converter->CopyPixels(nullptr, static_cast<UINT>(lw * 8), static_cast<UINT>(rgba.size() * 2), reinterpret_cast<BYTE*>(rgba.data()));
+				codes.resize(static_cast<size_t>(lw) * lh);
+				for (size_t i = 0; i < codes.size(); ++i) codes[i] = rgba[i * 4 + 1] >> 6;
+				return codes;
+			};
+			const std::string cnnShader =
+				"[shader.standard]\ntype: multi\nlabel: Off\n"
+				"[shader.standard.cnn]\nshader_type: custom\nlabel: FSRCNNX\nstage: pre_resize\norder: 10\nglsl_file: FSRCNNX_x2_16-0-4-1.glsl\n";
+			struct Variant { const char* name; std::string extra; bool cnn; };
+			const Variant variants[] = {
+				{ "plain", "deband_vp: off\nadaptive_upscale: off\n", false },
+				{ "VP deband", "deband_vp: on\nadaptive_upscale: off\n", false },
+				{ "VP deband + CNN + blend", "deband_vp: on\nadaptive_upscale: on\n", true } };
+			CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+			auto capture = [&](bool source4k, const Variant& v, int& cw, int& ch) {
+				g_harnessWidth = source4k ? 2 * w : w;
+				g_harnessHeight = source4k ? 2 * h : h;
+				g_harnessLumaPicture = source4k ? upCodes : masterCodes;
+				g_harnessShaderProfiles.clear();
+				if (v.cnn) g_harnessShaderProfiles.push_back("standard.cnn");
+				const std::string extra = std::string(source4k ? "source_resolution: 1080\n" : "source_resolution: native\n") +
+					"[vprenderer.Default]\ndithering: off\ndeband: off\n" + v.extra + (v.cnn ? cnnShader : std::string());
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 4.0, false, extra, false, &plan);
+				for (const std::string& line : r.log)
+					if (line.find("Re-base:") != std::string::npos || line.find("Re-base kernel") != std::string::npos ||
+						line.find("VP deband") != std::string::npos || line.find("Adaptive upscale") != std::string::npos ||
+						line.find("rejected") != std::string::npos)
+						Logger::WriteMessage(("    " + line + "\n").c_str());
+				Assert::IsFalse(r.captureMetadata.empty(), (L"capture written\n" + r.Tail()).c_str());
+				return load(r.captureMetadata, cw, ch);
+			};
+			for (const Variant& v : variants)
+			{
+				int aw = 0, ah = 0, bw = 0, bh = 0;
+				const std::vector<int> ref = capture(false, v, aw, ah);
+				const std::vector<int> got = capture(true, v, bw, bh);
+				Assert::IsTrue(!ref.empty() && aw == bw && ah == bh, L"two captures of one size");
+				const int skyOut = ah / 4;
+				double ePic = 0.0, eSky = 0.0;
+				long nPic = 0, nSky = 0;
+				auto bandEdges = [&](const std::vector<int>& c) {
+					long edges = 0, count = 0;
+					for (int y = 8; y < skyOut - 8; ++y)
+						for (int x = 16; x < aw - 16; x += 4)
+						{
+							edges += std::abs(c[static_cast<size_t>(y) * aw + x] - c[static_cast<size_t>(y - 1) * aw + x]) >= 3 ? 1 : 0;
+							++count;
+						}
+					return count ? 100.0 * edges / count : 0.0;
+				};
+				for (int y = 8; y < ah - 8; ++y)
+					for (int x = 16; x < aw - 16; x += 2)
+					{
+						const double e = static_cast<double>(got[static_cast<size_t>(y) * aw + x] - ref[static_cast<size_t>(y) * aw + x]);
+						if (y < skyOut - 8) { eSky += e * e; ++nSky; }
+						else if (y > skyOut + 24) { ePic += e * e; ++nPic; }
+					}
+				char line[300];
+				snprintf(line, sizeof(line), "%-26s re-based vs the 1080 master through the same chain: picture %.2f codes RMS, sky %.2f; sky band edges: reference %.2f%%, re-based %.2f%%\n",
+					v.name, std::sqrt(ePic / (std::max)(1L, nPic)), std::sqrt(eSky / (std::max)(1L, nSky)), bandEdges(ref), bandEdges(got));
+				Logger::WriteMessage(line);
+			}
+			g_harnessLumaPicture.clear();
+			g_harnessWidth = savedW; g_harnessHeight = savedH;
+			g_harnessWindowWidth = savedWW; g_harnessWindowHeight = savedWH;
+			g_harnessShaderProfiles = savedShaders;
+			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", nullptr);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(VpDebanderRunsThroughTheRenderer)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(VpDebanderRunsThroughTheRenderer)
+		{
+			const HarnessScope harnessScope;
+			// Stage 12 §2b/§2d (owner 2026-10-15): VP's debander through the
+			// renderer - on its own, with the de-judder (vectors held), and on a
+			// re-based source; never a failure; off is the default.
+			if (!RequireHardwareOrSkip("VpDebanderRunsThroughTheRenderer")) return;
+			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
+			g_harnessWidth = 3840;
+			g_harnessHeight = 2160;
+			struct Case { const char* extra; bool film; const wchar_t* name; };
+			for (const Case& c : { Case{ "deband_vp: on\n", false, L"on" },
+				Case{ "deband_vp: on\ndejudder_strength: 0.25\n", true, L"on with the de-judder" },
+				Case{ "deband_vp: on\nsource_resolution: 1080\n", false, L"on, re-based" },
+				Case{ "deband_vp: auto\nlow_bitrate_handling: on\n", false, L"auto, low-bitrate on" } })
+			{
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 3.0, c.film, c.extra);
+				Assert::IsTrue(r.presented, (std::wstring(c.name) + L": frames presented\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("VP deband: threshold"), (std::wstring(c.name) + L": the debander ran\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("VP deband failed"), (std::wstring(c.name) + L": no failure\n" + r.Tail()).c_str());
+			}
+			{
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 2.0);
+				Assert::IsFalse(r.Logged("VP deband: threshold"), (L"default: off\n" + r.Tail()).c_str());
+			}
+			g_harnessWidth = savedW;
+			g_harnessHeight = savedH;
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(MotionEnginesCoexistWithVpShaders)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MotionEnginesCoexistWithVpShaders)
+		{
+			const HarnessScope harnessScope;
+			// v1.4.02 merge (owner 2026-10-15): libplacebo's smooth motion (Bill's)
+			// and VP's motion handling are one or the other (motion_engine), and
+			// VP's shaders keep working with either: the sigma-delta dither, the
+			// SSIM downscaler with the adaptive blend, the de-judder settings. Off
+			// the screen: the harness gives the renderer the monitor's refresh rate
+			// as the app does.
+			if (!RequireHardwareOrSkip("MotionEnginesCoexistWithVpShaders")) return;
+			const std::string shaders =
+				"[shader.standard]\ntype: multi\nlabel: Off\n"
+				"[shader.standard.ssim_downscaler]\nshader_type: custom\nlabel: SSimDownscaler\nstage: post_resize\norder: 20\nglsl_file: SSimDownscaler.glsl\n"
+				"[shader.standard.sigma_delta]\nshader_type: custom\nlabel: Temporal sigma-delta\nstage: post_resize\norder: 90\nglsl_file: Temporal sigma-delta.glsl\n";
+			g_harnessShaderProfiles = { "standard.ssim_downscaler", "standard.sigma_delta" };
+			struct Case { const char* name; bool film; const char* profile; const char* motion; bool smooth; };
+			const Case cases[] = {
+				{ "23.976p, smooth motion selected", true, "dejudder_strength: 0.25\nadaptive_downscale: on\n",
+					"motion_engine: smooth_motion\nsmooth_motion: always\n", true },
+				{ "23.976p, VP selected", true, "dejudder_strength: 0.25\nadaptive_downscale: on\n",
+					"motion_engine: vp\nsmooth_motion: always\n", false },
+				{ "23.976p, auto with only smooth motion set", true, "adaptive_downscale: on\n",
+					"smooth_motion: always\n", true },
+				{ "59.94p, smooth motion selected", false, "adaptive_downscale: on\n",
+					"motion_engine: smooth_motion\nsmooth_motion: always\n", true } };
+			int failures = 0;
+			for (const Case& c : cases)
+			{
+				const std::string extra = std::string(c.profile) + "[vprenderer.motion]\n" + c.motion + shaders;
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 5.0, c.film, extra);
+				const std::wstring name(c.name, c.name + strlen(c.name));
+				Logger::WriteMessage((std::string(c.name) + ": shaders selected " + (g_harnessShadersSelected ? "yes" : "no")).c_str());
+				for (const std::string& line : r.log)
+					if (line.find("Motion engine:") != std::string::npos || line.find("Motion: smooth motion mixing") != std::string::npos ||
+						line.find("De-judder: smooth motion") != std::string::npos || line.find("Sigma-delta vectors") != std::string::npos)
+						Logger::WriteMessage(("   " + line).c_str());
+				Assert::IsTrue(g_harnessShadersSelected, (name + L": the shaders were selected\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.presented, (name + L": frames presented\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("extra render failed") || r.Logged("extra present failed"),
+					(name + L": no render failure\n" + r.Tail()).c_str());
+				if (c.smooth)
+				{
+					Assert::IsTrue(r.Logged("Motion engine: libplacebo smooth motion"), (name + L": smooth motion is the engine\n" + r.Tail()).c_str());
+					Assert::IsTrue(r.Logged("Motion: smooth motion mixing on"), (name + L": frames were mixed\n" + r.Tail()).c_str());
+					Assert::IsFalse(r.Logged("De-judder: active"), (name + L": the de-judder never active\n" + r.Tail()).c_str());
+					// vector_demand: analysis vectors may run under smooth motion (owner-agreed); no VP synthesis.
+					const std::string synthesis = r.VpMotionSynthesisViolations();
+					Assert::IsTrue(synthesis.empty(), (name + L": no VP motion synthesis: " + std::wstring(synthesis.begin(), synthesis.end()) + L"\n" + r.Tail()).c_str());
+				}
+				else
+				{
+					Assert::IsTrue(r.Logged("Motion engine: VP"), (name + L": VP is the engine\n" + r.Tail()).c_str());
+					Assert::IsFalse(r.Logged("Motion: smooth motion mixing on"), (name + L": no mixing\n" + r.Tail()).c_str());
+					Assert::IsTrue(r.Logged("De-judder: motion estimated"), (name + L": the de-judder ran\n" + r.Tail()).c_str());
+				}
+				// The crash state's LED line (no LED drive configured here).
+				Assert::AreEqual(std::string("off"), r.ledStatus, (name + L": the LED drive status line").c_str());
+				failures += r.presented ? 0 : 1;
+			}
+			g_harnessShaderProfiles.clear();
+			Assert::AreEqual(0, failures);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(EarlyUploadRunsThroughTheRenderer)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EarlyUploadRunsThroughTheRenderer)
+		{
+			const HarnessScope harnessScope;
+			// capture_upload: early (owner 2026-10-15, experimental): frames uploaded
+			// on the conversion thread are read by the render (V210 and 12-bit RGB,
+			// both capture paths' raw route), and the 24p de-judder's next frames
+			// come from the same early textures. Each run logs how many frames were
+			// read early at teardown.
+			if (!RequireHardwareOrSkip("EarlyUploadRunsThroughTheRenderer")) return;
+			struct Case { VideoFrameEncoding encoding; bool film; const char* extra; const wchar_t* name; };
+			for (const Case& c : { Case{ VideoFrameEncoding::V210, false, "capture_upload: early\n", L"V210 early" },
+				Case{ VideoFrameEncoding::R12B, false, "capture_upload: early\n", L"R12B early" },
+				Case{ VideoFrameEncoding::V210, true, "capture_upload: early\ndejudder_strength: 0.25\n", L"film V210 early" },
+				Case{ VideoFrameEncoding::R12B, true, "capture_upload: early\ndejudder_strength: 0.25\n", L"film R12B early" } })
+			{
+				const RunResult r = Run(c.encoding, "gpu", c.film ? 5.0 : 3.0, c.film, c.extra);
+				Assert::IsTrue(r.Logged("Early upload: on"), (std::wstring(c.name) + L": the pool opened\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Early upload: not available"), (std::wstring(c.name) + L": available\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("GPU unpack failed"), (std::wstring(c.name) + L": no unpack failure\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.presented, (std::wstring(c.name) + L": frames presented\n" + r.Tail()).c_str());
+				if (c.film)
+					Assert::IsTrue(r.Logged("De-judder: motion estimated"), (std::wstring(c.name) + L": the de-judder estimated\n" + r.Tail()).c_str());
+				// The CPU analysis keeps reading the captured frame (the early upload
+				// copies it to the GPU; the original stays the CPU's).
+				Assert::IsFalse(r.Logged("Alpha analysis unavailable"), (std::wstring(c.name) + L": the CPU analysis ran\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("Alpha raw-frame analysis: the CPU reads the captured frame"),
+					(std::wstring(c.name) + L": the CPU analysis read the captured frame\n" + r.Tail()).c_str());
+				bool readEarly = false;
+				for (const std::string& line : r.log)
+					if (line.find("Capture raw route") != std::string::npos)
+						Logger::WriteMessage(line.c_str());
+					else if (line.find("Early upload: closed") != std::string::npos)
+					{
+						Logger::WriteMessage(line.c_str());
+						readEarly = line.find("(0 frames read early") == std::string::npos;
+					}
+				Assert::IsTrue(readEarly, (std::wstring(c.name) + L": frames were read early\n" + r.Tail()).c_str());
+			}
+			// Default (capture_upload auto): the pool opens (early upload in every mode, VRAM-guarded).
+			{
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 2.0);
+				Assert::IsTrue(r.Logged("Early upload: on"), (L"default: the pool opened\n" + r.Tail()).c_str());
+			}
+			// capture_upload: render - the pool never opens; the render uploads.
+			{
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 2.0, false, "capture_upload: render\n");
+				Assert::IsFalse(r.Logged("Early upload: on"), (L"render: no early upload\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Alpha analysis unavailable"), (L"render: the CPU analysis ran\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("Alpha raw-frame analysis: the CPU reads the captured frame"),
+					(L"render: the CPU analysis read the captured frame\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.presented, (L"render: frames presented\n" + r.Tail()).c_str());
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(EarlyUploadAndTheOpticalFlowProducerTogether)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EarlyUploadAndTheOpticalFlowProducerTogether)
+		{
+			const HarnessScope harnessScope;
+			// Owner 2026-10-16: the two second D3D11 devices - early upload (capture_upload: early) and the
+			// optical-flow producer - must play nicely: 4K 24p film with the de-judder, each combination,
+			// then the low-latency path at 60 Hz with early upload on and off. Reports the presentation
+			// timing; asserts no failures, frames read early, the producer engaged and never stopped.
+			if (!RequireHardwareOrSkip("EarlyUploadAndTheOpticalFlowProducerTogether")) return;
+			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
+			g_harnessWidth = 3840;
+			g_harnessHeight = 2160;
+			auto report = [](const std::string& name, const RunResult& r) {
+				std::string out = name + ":\n  presentation: " + r.presentationStatus + "\n";
+				for (const std::string& line : r.log)
+					if (line.find("Early upload: closed") != std::string::npos || line.find("Motion ahead: engaged") != std::string::npos ||
+						line.find("pairs taken") != std::string::npos || line.find("producer stopped") != std::string::npos ||
+						line.find("producer did not start") != std::string::npos)
+						out += "  " + line + "\n";
+				Logger::WriteMessage(out.c_str());
+			};
+			int failures = 0;
+			for (const bool early : { false, true })
+				for (const bool ahead : { false, true })
+				{
+					std::string extra = "dejudder_strength: 0.25\n";
+					extra += early ? "capture_upload: early\n" : "capture_upload: render\n";
+					extra += ahead ? "motion_ahead_frames: 4\n" : "motion_ahead_frames: 0\n";
+					g_harnessQueueTarget = 5;
+					const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 8.0, true, extra);
+					g_harnessQueueTarget = 0;
+					const std::string name = std::string("early upload ") + (early ? "on" : "off") + ", look-ahead " + (ahead ? "on" : "off");
+					report(name, r);
+					bool readEarly = !early;
+					for (const std::string& line : r.log)
+						if (line.find("Early upload: closed") != std::string::npos)
+							readEarly = line.find("(0 frames read early") == std::string::npos;
+					const bool engineHere = r.Logged("optical-flow engine");
+					const bool ok = r.presented && !r.Logged("GPU unpack failed") && !r.Logged("Early upload: not available") &&
+						readEarly && !r.Logged("producer stopped") && r.Logged("De-judder: motion estimated") &&
+						(!ahead || !engineHere || r.Logged("Motion ahead: engaged"));
+					if (!ok) { ++failures; Logger::WriteMessage(("  FAILED: " + name + "\n" + std::string()).c_str()); }
+				}
+			// The low-latency path at 60 Hz (the queue profile applied before Build), early upload off / on.
+			FramePlan plan60;
+			plan60.rateNumerator = 60000;
+			plan60.step = [](int) { return FrameStep{ true, 0, 0 }; };
+			g_harnessApplySnapshot = true;
+			for (const bool early : { false, true })
+			{
+				const std::string extra = std::string(early ? "capture_upload: early\n" : "capture_upload: render\n") +
+					"[queue.Low_Latency]\nqueue_size: 4\ntarget_frames: 1\n";
+				g_harnessQueueTarget = 1;   // as the profile's target_frames 1 (competitive: no frame queued ahead)
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 6.0, false, extra, false, &plan60);
+				g_harnessQueueTarget = 0;
+				const std::string name = std::string("low latency 60 Hz, early upload ") + (early ? "on" : "off");
+				report(name, r);
+				bool readEarly = !early;
+				for (const std::string& line : r.log)
+					if (line.find("Early upload: closed") != std::string::npos)
+						readEarly = line.find("(0 frames read early") == std::string::npos;
+				if (!r.presented || r.Logged("GPU unpack failed") || !readEarly || r.Logged("Motion ahead: engaged"))
+				{
+					++failures;
+					Logger::WriteMessage(("  FAILED: " + name + "\n").c_str());
+				}
+			}
+			g_harnessApplySnapshot = false;
+			g_harnessWidth = savedW;
+			g_harnessHeight = savedH;
+			Assert::AreEqual(0, failures, L"early upload and the optical-flow producer work in every combination and in low latency");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(NativeRgbIngestRunsThroughTheRenderer)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(NativeRgbIngestRunsThroughTheRenderer)
+		{
+			const HarnessScope harnessScope;
+			// Roadmap item 2 (owner 2026-10-15): DeckLink 12-bit RGB (both byte
+			// orders) and r210 reach the renderer as native RGB, unpacked on the
+			// GPU, on the standard capture path as well as the gpu one; with
+			// native_rgb_ingest: off the CPU conversion as before.
+			if (!RequireHardwareOrSkip("NativeRgbIngestRunsThroughTheRenderer")) return;
+			const std::string failed = "Native RGB ingest: the GPU unpack failed";
+			struct Case { VideoFrameEncoding encoding; const char* path; const char* line; };
+			for (const Case& c : { Case{ VideoFrameEncoding::R12B, "standard", "Native RGB ingest: R12B unpacked on the GPU" },
+				Case{ VideoFrameEncoding::R12L, "gpu", "Native RGB ingest: R12L unpacked on the GPU" },
+				Case{ VideoFrameEncoding::R210, "standard", "Native RGB ingest: r210 unpacked on the GPU" },
+				Case{ VideoFrameEncoding::R10b, "standard", "Native RGB ingest: R10b unpacked on the GPU" },
+				Case{ VideoFrameEncoding::R10l, "gpu", "Native RGB ingest: R10l unpacked on the GPU" },
+				Case{ VideoFrameEncoding::ARGB_8BIT, "standard", "Native RGB ingest: ARGB unpacked on the GPU" },
+				Case{ VideoFrameEncoding::BGRA_8BIT, "standard", "Native RGB ingest: BGRA unpacked on the GPU" } })
+			{
+				const RunResult r = Run(c.encoding, c.path, 2.0);
+				const std::wstring name = std::wstring(c.line, c.line + strlen(c.line));
+				Assert::IsTrue(r.created, (name + L": renderer not created\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged(c.line), (name + L": the native path ran\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged(failed), (name + L": no fallback\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Alpha conversion failed"), (name + L": no conversion failure\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.presented, (name + L": frames presented\n" + r.Tail()).c_str());
+			}
+			// native_rgb_ingest: off: 8-bit ARGB (e.g. a receiver's 8-bit RGB
+			// 4:4:4) and BGRA on libplacebo's native upload (Bill's path, unchanged).
+			struct Existing { VideoFrameEncoding encoding; const char* label; };
+			std::string existingFailures;
+			for (const Existing& c : { Existing{ VideoFrameEncoding::ARGB_8BIT, "ingress=Native ARGB -> RGB" },
+				Existing{ VideoFrameEncoding::BGRA_8BIT, "ingress=Native BGRA -> RGB" } })
+			{
+				// Every format tried; the failures listed together.
+				const RunResult r = Run(c.encoding, "standard", 2.0, false, "native_rgb_ingest: off\n");
+				const bool ok = r.presented && r.Logged(c.label) && !r.Logged("Native RGB ingest:") && !r.Logged("Alpha conversion failed") &&
+					!r.Logged("Failed picking any compatible texture format");
+				Logger::WriteMessage((std::string("existing native RGB ") + c.label + ": " + (ok ? "presented" : "NOT presented") +
+					" (presented " + std::to_string(r.presented) + ", native label " + std::to_string(r.Logged(c.label)) +
+					", new unpack " + std::to_string(r.Logged("Native RGB ingest:")) + ")\n").c_str());
+				if (!ok)
+					for (const std::string& line : r.log)
+						if (line.find("RGB") != std::string::npos || line.find("onversion") != std::string::npos ||
+							line.find("profile") != std::string::npos)
+							Logger::WriteMessage(("    " + line).c_str());
+				if (!ok)
+					existingFailures += std::string(c.label) + "; ";
+			}
+			Assert::IsTrue(existingFailures.empty(), (L"existing native RGB formats not presented: " +
+				std::wstring(existingFailures.begin(), existingFailures.end())).c_str());
+			// Off: the CPU conversion, the native path never runs (R10b/R10l too:
+			// the P010 formatter, now that libplacebo's upload cannot take them).
+			for (const VideoFrameEncoding e : { VideoFrameEncoding::R10b, VideoFrameEncoding::R10l })
+			{
+				const RunResult r = Run(e, "standard", 2.0, false, "native_rgb_ingest: off\n");
+				Assert::IsFalse(r.Logged("Native RGB ingest:"), (L"R10 off: no native path\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.presented, (L"R10 off: frames presented (CPU conversion)\n" + r.Tail()).c_str());
+			}
+			{
+				const RunResult r = Run(VideoFrameEncoding::R12B, "standard", 2.0, false, "native_rgb_ingest: off\n");
+				Assert::IsFalse(r.Logged("Native RGB ingest:"), (L"off: no native path\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.presented, (L"off: frames presented\n" + r.Tail()).c_str());
+			}
+			// 23.976p with the de-judder on (roadmap item 2): on RGB the matcher runs
+			// on the unpack's luma, its next and ahead frames unpacked luma-only,
+			// with the rendered warp (the default) - 12-bit RGB and 8-bit ARGB (a
+			// receiver's RGB 4:4:4). With the source warp it holds (RGB capture).
+			for (const VideoFrameEncoding e : { VideoFrameEncoding::R12B, VideoFrameEncoding::ARGB_8BIT })
+			{
+				const std::wstring name = e == VideoFrameEncoding::R12B ? L"film R12B" : L"film ARGB";
+				const RunResult r = Run(e, "standard", 5.0, true, "dejudder_strength: 0.25\n");
+				Assert::IsTrue(r.Logged("Native RGB ingest:"), (name + L": the native path ran\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("De-judder: motion estimated"), (name + L": the de-judder estimated on RGB\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("uploading the next frame failed"), (name + L": the next frames unpacked\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("de-judder frame's GPU unpack failed"), (name + L": no next-frame unpack failure\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Capture path gpu: the GPU unpack failed"), (name + L": the V210/UYVY unpack untouched\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.presented, (name + L": frames presented\n" + r.Tail()).c_str());
+				for (const std::string& line : r.log)
+					if (line.find("De-judder") != std::string::npos)
+						Logger::WriteMessage(line.c_str());
+			}
+			{
+				const RunResult r = Run(VideoFrameEncoding::R12B, "standard", 3.0, true,
+					"dejudder_strength: 0.25\ndejudder_warp_stage: source\n");
+				Assert::IsTrue(r.Logged("De-judder: RGB capture"), (L"film R12B, source warp: holds (RGB capture)\n" + r.Tail()).c_str());
+				// vector_demand: the analysis consumers may estimate on the unpack's luma; the de-judder holds.
+				const std::string synthesis = r.VpMotionSynthesisViolations();
+				Assert::IsTrue(synthesis.empty(), (L"film R12B, source warp: no de-judder synthesis: " + std::wstring(synthesis.begin(), synthesis.end()) + L"\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.presented, (L"film R12B, source warp: frames presented\n" + r.Tail()).c_str());
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(DolbyVisionGpuUnpackMatchesTheCpuUnpackThroughTheRenderer)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DolbyVisionGpuUnpackMatchesTheCpuUnpackThroughTheRenderer)
+		{
+			const HarnessScope harnessScope;
+			// dv_tunnel_gpu_unpack (owner 2026-10-16): a synthetic 1080p23.976 DV
+			// tunnel (sender picture + CRC-valid DM) through the renderer. The
+			// presented codes (VP-0133 raw_r10_sha256 of a still picture, dither and
+			// deband off) are identical with the GPU unpack off, on, and on with the
+			// GPU unpack forced to fail (VP_TEST_DV_UNPACK_FAIL=1: the CPU fallback).
+			// Then a stream that loses its DM packets (CRC damaged) goes black in
+			// every mode and comes back. Hardware only.
+			if (!RequireHardwareOrSkip("DolbyVisionGpuUnpackMatchesTheCpuUnpackThroughTheRenderer")) return;
+			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
+			g_harnessWidth = 1920;
+			g_harnessHeight = 1080;
+			// The pictures: 0 = a tunnel picture with CRC-valid DM, 1 = the same
+			// with every copy of the first packet damaged (no trusted header).
+			Tests::DvSender::SenderPicture picture(false, 1920, 1080);
+			for (size_t i = 0; i < picture.intensity.size(); ++i)
+			{
+				// A smooth picture (intensity ramp, near-neutral chroma) so the
+				// render is meaningful; the sender embeds the DM's parity bits.
+				const size_t x = i % 1920, y = i / 1920;
+				picture.intensity[i] = static_cast<uint16_t>(256 + (x * 3000) / 1920 + (y & 63));
+				picture.chroma[i] = static_cast<uint16_t>(2048 + ((x / 8 + y / 8) & 255) - 128);
+				picture.Pack(i);
+			}
+			picture.Embed(Tests::DvSender::Packetize(Tests::DvSender::DmBody()));
+			Tests::DvSender::SenderPicture damaged = picture;
+			damaged.CorruptAllCopies(0);
+			g_harnessDolbyVision = true;
+			g_harnessDvFrames = { picture.input, damaged.input };
+			wchar_t tempPath[MAX_PATH] = {};
+			GetTempPathW(MAX_PATH, tempPath);
+			const std::wstring shots = std::wstring(tempPath) + L"vp-dv-gpu-unpack";
+			CreateDirectoryW(shots.c_str(), nullptr);
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			const std::string settings = "[vprenderer.Default]\ndithering: off\ndeband: off\n";
+			const std::string gpuLine = "Dolby Vision RGB tunnel: picture unpacked on the GPU";
+			const std::string failLine = "Dolby Vision RGB tunnel: the GPU unpack failed";
+			FramePlan still;
+			still.rateNumerator = 24000;
+			still.captureAtSeconds = 2.5;
+			still.step = [](int) { return FrameStep{ true, 0, 0 }; };
+			// The first render can stall for seconds while shaders compile (another process on
+			// the GPU, a cold cache): the capture is asked again until the renderer accepts it.
+			still.retryRefusedCapture = true;
+			auto hashOf = [&](const std::string& extra, const wchar_t* name, RunResult& r) {
+				r = Run(VideoFrameEncoding::R210, "standard", 3.5, true, extra + settings, false, &still);
+				Assert::IsTrue(r.presented, (std::wstring(name) + L": frames presented\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.captureMetadata.empty(), (std::wstring(name) + L": capture written\n" + r.Tail()).c_str());
+				std::ifstream in(std::wstring(r.captureMetadata.begin(), r.captureMetadata.end()));
+				std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+				const size_t k = text.find("\"raw_r10_sha256\": \"");
+				Assert::IsTrue(k != std::string::npos, (std::wstring(name) + L": hash in the sidecar").c_str());
+				const std::string hash = text.substr(k + 19, 64);
+				Logger::WriteMessage((std::string(name, name + wcslen(name)) + ": " + hash + "\n").c_str());
+				return hash;
+			};
+			RunResult off, on, fallback;
+			const std::string cpuHash = hashOf("dv_tunnel_gpu_unpack: off\n", L"CPU unpack", off);
+			Assert::IsFalse(off.Logged(gpuLine), (L"off: no GPU unpack\n" + off.Tail()).c_str());
+			const std::string gpuHash = hashOf("dv_tunnel_gpu_unpack: on\n", L"GPU unpack", on);
+			Assert::IsTrue(on.Logged(gpuLine), (L"on: the GPU unpack ran\n" + on.Tail()).c_str());
+			Assert::IsFalse(on.Logged(failLine), (L"on: no fallback\n" + on.Tail()).c_str());
+			Assert::AreEqual(cpuHash, gpuHash, L"the GPU unpack presents the CPU unpack's codes");
+			// dv_trims on: this DM carries no L2 trim, so the stage reports neutral and
+			// the picture is unchanged (the wiring, not the maths: DolbyVisionTrimsTests).
+			{
+				RunResult trims;
+				const std::string trimHash = hashOf("dv_tunnel_gpu_unpack: on\ndv_trims: on\n", L"GPU unpack + dv_trims", trims);
+				Assert::IsTrue(trims.Logged("Dolby Vision trims (non-certified): neutral: no L2/L8 trim"),
+					(L"dv_trims: neutral without L2\n" + trims.Tail()).c_str());
+				Assert::AreEqual(cpuHash, trimHash, L"dv_trims without L2: unchanged");
+			}
+			SetEnvironmentVariableW(L"VP_TEST_DV_UNPACK_FAIL", L"1");
+			const std::string fallbackHash = hashOf("dv_tunnel_gpu_unpack: on\n", L"GPU unpack forced to fail", fallback);
+			Assert::IsTrue(fallback.Logged(failLine), (L"fail: the fallback ran\n" + fallback.Tail()).c_str());
+			Assert::IsFalse(fallback.Logged(gpuLine), (L"fail: no GPU picture\n" + fallback.Tail()).c_str());
+			Assert::AreEqual(cpuHash, fallbackHash, L"the CPU fallback presents the same codes");
+			// DM loss in every mode: black while the header is untrusted, the
+			// picture back after it (never the packed pixels or a stale picture).
+			// The damaged window is counted from the first picture the renderer analysed with a
+			// CRC-valid header (the DV lock), not from the first frame sent: while the first render
+			// stalls (shader compile, a busy GPU) the renderer's queue drops the early frames, and
+			// a window counted from the start fell before any lock (no DV lock: SDR passthrough, no
+			// black; or the whole run before the first presented frame). The run is long enough
+			// for a 5 s start-up stall plus the window and the restore.
+			FramePlan loss;
+			loss.rateNumerator = 24000;
+			loss.step = [lockN = -1](int n) mutable {
+				if (n == 0)
+					lockN = -1;   // one plan serves the three modes: each run counts from its own lock
+				if (lockN < 0)
+				{
+					std::lock_guard<std::mutex> guard(g_logMutex);
+					for (const std::string& line : g_log)
+						if (line.find("Dolby Vision RGB tunnel: CRC-validated") != std::string::npos) { lockN = n; break; }
+				}
+				const int m = lockN < 0 ? 0 : n - lockN;
+				return FrameStep{ true, lockN >= 0 && m >= 36 && m < 60 ? 1 : 0, 0 }; };
+			for (int mode = 0; mode < 3; ++mode)
+			{
+				SetEnvironmentVariableW(L"VP_TEST_DV_UNPACK_FAIL", mode == 2 ? L"1" : nullptr);
+				const wchar_t* name = mode == 0 ? L"loss, CPU" : mode == 1 ? L"loss, GPU" : L"loss, GPU failing";
+				const RunResult r = Run(VideoFrameEncoding::R210, "standard", 12.0, true,
+					std::string(mode == 0 ? "dv_tunnel_gpu_unpack: off\n" : "dv_tunnel_gpu_unpack: on\n") + settings, false, &loss);
+				Assert::IsTrue(r.presented, (std::wstring(name) + L": frames presented\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("Dolby Vision RGB tunnel: CRC-validated"), (std::wstring(name) + L": the DV lock before the loss window\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("Dolby Vision transition: presenting black"), (std::wstring(name) + L": black on DM loss\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("Dolby Vision transition: trusted DV picture restored"), (std::wstring(name) + L": picture restored\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Alpha conversion failed"), (std::wstring(name) + L": no conversion failure\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("could not be unpacked on the GPU or the CPU"), (std::wstring(name) + L": no unrecoverable picture\n" + r.Tail()).c_str());
+			}
+			SetEnvironmentVariableW(L"VP_TEST_DV_UNPACK_FAIL", nullptr);
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
+			g_harnessDolbyVision = false;
+			g_harnessDvFrames.clear();
+			g_harnessWidth = savedW;
+			g_harnessHeight = savedH;
+		}
+
+		// DV loopback (2026-10-17), GPU: the loop pattern (scenes with advance
+		// metadata and no_md, an EOS -> SDR -> DV segment, the every-code and
+		// ramp pictures; VPV packer -> r210 low8 container) through the
+		// renderer with the CPU and the GPU unpack. Both run the whole stream
+		// without conversion failures, lock DV, take the EOS SDR passthrough,
+		// and present identical codes for a still ramp picture.
+		BEGIN_TEST_METHOD_ATTRIBUTE(DvAutotestGpuLoopPatternRendersThroughTheRenderer)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DvAutotestGpuLoopPatternRendersThroughTheRenderer)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("DvAutotestGpuLoopPatternRendersThroughTheRenderer")) return;
+			g_harnessWidth = 1920;
+			g_harnessHeight = 1080;
+			DvLoopback::SequenceConfig config;
+			config.width = 1920;
+			config.height = 1080;
+			config.sceneFrames = 12;
+			config.sdrStart = 48;
+			config.sdrLength = 24;
+			config.period = 96;
+			const DvLoopback::PatternSequence sequence(config);
+			DvLoopback::ContainerOptions container;
+			container.rowBytes = ((1920 + 63) / 64) * 256;
+			g_harnessDvFrames.clear();
+			for (uint32_t k = 0; k < config.period; ++k)
+			{
+				std::vector<BYTE> bytes;
+				DvLoopback::WrapRgb8(sequence.Make(k).rgb8, 1920, 1080, container, bytes);
+				g_harnessDvFrames.push_back(bytes);
+			}
+			g_harnessDolbyVision = true;
+			wchar_t tempPath[MAX_PATH] = {};
+			GetTempPathW(MAX_PATH, tempPath);
+			const std::wstring shots = std::wstring(tempPath) + L"vp-dv-autotest";
+			CreateDirectoryW(shots.c_str(), nullptr);
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			const std::string settings = "[vprenderer.Default]\ndithering: off\ndeband: off\n";
+			FramePlan stream;
+			stream.rateNumerator = 24000;
+			stream.step = [](int n) { return FrameStep{ true, n % 96, 0 }; };
+			for (const bool gpu : { false, true })
+			{
+				const std::string name = gpu ? "GPU unpack" : "CPU unpack";
+				const RunResult r = Run(VideoFrameEncoding::R210, "standard", 9.0, true,
+					std::string(gpu ? "dv_tunnel_gpu_unpack: on\n" : "dv_tunnel_gpu_unpack: off\n") + settings, false, &stream);
+				Assert::IsTrue(r.presented, HarnessWide(name + ": frames presented\n").c_str());
+				Assert::IsTrue(r.Logged("CRC-validated r210 RGB8 alignment"), HarnessWide(name + ": DV lock").c_str());
+				Assert::IsTrue(r.Logged("EOS boundary; allowing SDR RGB passthrough"), HarnessWide(name + ": EOS -> SDR").c_str());
+				Assert::IsFalse(r.Logged("Alpha conversion failed"), (HarnessWide(name) + L": conversion\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("could not be unpacked on the GPU or the CPU"), HarnessWide(name).c_str());
+				if (gpu)
+					Assert::IsTrue(r.Logged("Dolby Vision RGB tunnel: picture unpacked on the GPU"), L"the GPU unpack ran");
+			}
+			// A still ramp picture (scene 1): CPU and GPU unpack present the same codes.
+			FramePlan still;
+			still.rateNumerator = 24000;
+			still.captureAtSeconds = 2.5;
+			still.step = [](int) { return FrameStep{ true, 14, 0 }; };
+			std::string hashes[2];
+			for (int gpu = 0; gpu < 2; ++gpu)
+			{
+				const RunResult r = Run(VideoFrameEncoding::R210, "standard", 3.5, true,
+					std::string(gpu ? "dv_tunnel_gpu_unpack: on\n" : "dv_tunnel_gpu_unpack: off\n") + settings, false, &still);
+				hashes[gpu] = CaptureHash(r);
+				Assert::IsFalse(hashes[gpu].empty(), (L"capture written\n" + r.Tail()).c_str());
+			}
+			Assert::AreEqual(hashes[0], hashes[1], L"CPU and GPU unpack present the same codes for the loop pattern");
+		}
+
+		// DV loopback (2026-10-17), GPU: a neutral IPT ramp (Ct = Cp = 2048,
+		// 16 I levels, profile-5 IPTPQc2 matrices) renders as neutral grey bars
+		// (R = G = B within a few codes) that brighten monotonically with I:
+		// the decode -> reshaping -> LMS -> RGB chain keeps neutrals neutral
+		// and order. A reference-free render check of the whole DV path.
+		BEGIN_TEST_METHOD_ATTRIBUTE(DvAutotestGpuNeutralIptRampRendersNeutralAndMonotonic)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DvAutotestGpuNeutralIptRampRendersNeutralAndMonotonic)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("DvAutotestGpuNeutralIptRampRendersNeutralAndMonotonic")) return;
+			const uint32_t w = 1920, h = 1080;
+			g_harnessWidth = static_cast<int>(w);
+			g_harnessHeight = static_cast<int>(h);
+			DvLoopback::IptPicture picture;
+			picture.Resize(w, h);
+			for (uint32_t y = 0; y < h; ++y)
+				for (uint32_t x = 0; x < w; ++x)
+					picture.i[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(400 + (x * 16 / w) * 200);
+			DvLoopback::DmFields dm = DvLoopback::DmFields::Ipt();
+			dm.ext.push_back(DvLoopback::Ext::L1(0, 3500, 1500));
+			DvLoopback::PacketHeader header;
+			header.currentId = header.affectedId = 1;
+			std::vector<uint8_t> rgb;
+			Assert::IsTrue(DvLoopback::BuildTunnelRgb8(picture, dm, header, rgb));
+			DvLoopback::ContainerOptions container;
+			container.rowBytes = ((w + 63) / 64) * 256;
+			std::vector<BYTE> bytes;
+			DvLoopback::WrapRgb8(rgb, w, h, container, bytes);
+			g_harnessDvFrames = { bytes };
+			g_harnessDolbyVision = true;
+			wchar_t tempPath[MAX_PATH] = {};
+			GetTempPathW(MAX_PATH, tempPath);
+			const std::wstring shots = std::wstring(tempPath) + L"vp-dv-autotest";
+			CreateDirectoryW(shots.c_str(), nullptr);
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			FramePlan still;
+			still.rateNumerator = 24000;
+			still.captureAtSeconds = 2.5;
+			still.step = [](int) { return FrameStep{ true, 0, 0 }; };
+			const RunResult r = Run(VideoFrameEncoding::R210, "standard", 3.5, true,
+				"[vprenderer.Default]\ndithering: off\ndeband: off\n", false, &still);
+			Assert::IsFalse(r.captureMetadata.empty(), (L"capture written\n" + r.Tail()).c_str());
+			int cw = 0, ch = 0;
+			const std::vector<int> codes = LoadCaptureRgb(r.captureMetadata, cw, ch);
+			Assert::IsFalse(codes.empty(), L"capture PNG readable");
+			int previous = -1;
+			for (int bar = 0; bar < 16; ++bar)
+			{
+				const int x = (2 * bar + 1) * cw / 32, y = ch / 2;
+				const size_t at = (static_cast<size_t>(y) * cw + x) * 3;
+				const int R = codes[at], G = codes[at + 1], B = codes[at + 2];
+				Logger::WriteMessage(("bar " + std::to_string(bar) + ": " + std::to_string(R) + " " + std::to_string(G) + " " + std::to_string(B) + "\n").c_str());
+				Assert::IsTrue(std::abs(R - G) <= 8 && std::abs(B - G) <= 8, (L"bar " + std::to_wstring(bar) + L" is not neutral").c_str());
+				if (G > 70)   // above output black: strictly brighter with I
+					Assert::IsTrue(G > previous, (L"bar " + std::to_wstring(bar) + L" not brighter than the previous").c_str());
+				previous = (std::max)(previous, G);
+			}
+		}
+
+		// R2-FIX-DVFID H1 / H4 (audit 2026-11-28): with the DEFAULT settings the DV-tunnel picture is the base's. Real path:
+		// the shipped renderer DLL, a real ETSI tunnel stream (the independent dv_loopback packer) carrying L1 (under-
+		// reported max, so peak detection matters), L3, L5 (letterbox), L9 (index 0 = P3-D65, the commonest value in the
+		// public dovi_tool CM v4.0 fixtures), L254 and scene_refresh_flag = 1, saturated chroma bands, peak detection on.
+		// The stream has no L2/L8 trims, so in the base the default (dv_display_mapping vp) and dv_display_mapping
+		// original render the same codes; every DV-FID behaviour of 9062e1560 (peak detection removed, CIE_Y forced,
+		// L9 hdr.prim, L1 scene stats, L5 crop, cache flush) acted on the default only and broke that equality (RED on
+		// 9062e1560). Positive control: with every DV metadata switch on, the picture changes (the stimulus reaches
+		// the behaviours; the test is not vacuous).
+		BEGIN_TEST_METHOD_ATTRIBUTE(DvFidelityDefaultsRenderTheBaseTunnelPicture)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DvFidelityDefaultsRenderTheBaseTunnelPicture)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("DvFidelityDefaultsRenderTheBaseTunnelPicture")) return;
+			std::string baseline;
+			if (!HardwarePrerequisites::BaselineRendererOrSkip("DvFidelityDefaultsRenderTheBaseTunnelPicture",
+				"VP_TEST_BASELINE_RENDERER_DLL", VP_LIBPLACEBO_PLUGIN_API_VERSION, baseline))
+				return;
+			const uint32_t w = 1920, h = 1080;
+			g_harnessWidth = static_cast<int>(w);
+			g_harnessHeight = static_cast<int>(h);
+			DvLoopback::IptPicture picture;
+			picture.Resize(w, h);
+			for (uint32_t y = 0; y < h; ++y)
+				for (uint32_t x = 0; x < w; ++x)
+				{
+					const size_t p = static_cast<size_t>(y) * w + x;
+					picture.i[p] = static_cast<uint16_t>(300 + (x * 2900) / w);   // up to ~1500+ nits: above the L1 max
+					const int band = static_cast<int>(y * 7 / h);                // band 0 neutral, 1-6 six hues
+					if (band > 0)
+					{
+						const double a = (band - 1) * 1.0471975511965976;
+						picture.Chroma(p) = static_cast<uint16_t>(2048 + std::lround(((x & 1) ? std::sin(a) : std::cos(a)) * 700.0));
+					}
+				}
+			auto pq12 = [](double nits) { return static_cast<uint16_t>(std::lround(std::pow((0.8359375 + 18.8515625 * std::pow(nits / 10000.0, 0.1593017578125)) /
+				(1.0 + 18.6875 * std::pow(nits / 10000.0, 0.1593017578125)), 78.84375) * 4095.0)); };
+			DvLoopback::DmFields dm = DvLoopback::DmFields::Ipt();
+			dm.sceneRefresh = 1;
+			dm.ext.push_back(DvLoopback::Ext::L1(62, pq12(600.0), pq12(80.0)));
+			dm.ext.push_back(DvLoopback::Ext::Raw(3, { 0x08, 0x00, 0x08, 0x60, 0x08, 0x10 }));   // L3 offsets 0 / +96 / +16
+			dm.ext.push_back(DvLoopback::Ext::L5(0, 0, 132, 132));
+			dm.ext.push_back(DvLoopback::Ext::Raw(9, { 0 }));            // L9 source primaries index 0 (P3-D65)
+			dm.ext.push_back(DvLoopback::Ext::Raw(254, { 0, 2 }));       // L254 dm_mode 0, dm_version_index 2
+			DvLoopback::PacketHeader header;
+			header.currentId = header.affectedId = 1;
+			std::vector<uint8_t> rgb;
+			Assert::IsTrue(DvLoopback::BuildTunnelRgb8(picture, dm, header, rgb));
+			DvLoopback::ContainerOptions container;
+			container.rowBytes = ((w + 63) / 64) * 256;
+			std::vector<BYTE> bytes;
+			DvLoopback::WrapRgb8(rgb, w, h, container, bytes);
+			g_harnessDvFrames = { bytes };
+			g_harnessDolbyVision = true;
+			const ScratchCaptureFolder shots(L"vp-dv-fidelity-defaults");
+			const std::string wantAdapter = HarnessEnvText("VP_TEST_ADAPTER");
+			auto shaderDirForDll = [](const std::string& dllPath) -> std::string
+			{
+				auto hasTrimsShader = [](const std::string& dir) {
+					return !dir.empty() && GetFileAttributesA((dir + "\\shaders\\DV trims.glsl").c_str()) != INVALID_FILE_ATTRIBUTES;
+				};
+				if (!dllPath.empty())
+				{
+					const size_t slash1 = dllPath.find_last_of("\\/");
+					if (slash1 != std::string::npos)
+					{
+						const std::string dllDir = dllPath.substr(0, slash1);
+						if (hasTrimsShader(dllDir))
+							return dllDir;
+						const size_t slash2 = dllDir.find_last_of("\\/");
+						if (slash2 != std::string::npos)
+						{
+							const std::string buildDir = dllDir.substr(0, slash2);
+							if (hasTrimsShader(buildDir))
+								return buildDir;
+						}
+					}
+					Assert::Fail(HarnessWide("baseline renderer DLL has no sibling shaders\\DV trims.glsl (refusing to silently use current build shaders): " + dllPath).c_str());
+					return std::string();
+				}
+				std::string here = Here();
+				while (!here.empty() && (here.back() == '\\' || here.back() == '/'))
+					here.pop_back();
+				return hasTrimsShader(here) ? here : std::string();
+			};
+			FramePlan still;
+			still.rateNumerator = 24000;
+			still.captureAtSeconds = 2.5;
+			still.step = [](int) { return FrameStep{ true, 0, 0 }; };
+			const std::string base = "[vprenderer.Default]\ndithering: off\ndeband: off\npeak_detection: on\n";
+			const std::string allOn = "dv_l1_authority: on\ndv_l1_cie_y: on\ndv_l3_scene_min: on\ndv_l9_primaries: on\n"
+				"dv_scene_refresh_reset: on\ndv_l5_bounds: on\ndv_ms_weight: on\ndv_l8_targets: on\ndv_l8_gamut_match: on\n"
+				"dv_l254_trim_level: on\ndv_trims_ictcp_hue: on\ndv_trims_tone_chroma: on\ndv_l11_whitepoint: on\ndv_resync_relatch: on\n";
+			struct RenderCapture
+			{
+				std::string hash;
+				std::string adapter;
+				bool adapterParsed = false;
+			};
+			auto render = [&](const std::string& name, const std::string& extra, const std::string& dllPath = std::string())
+			{
+				const std::string shaderDir = shaderDirForDll(dllPath);
+				SetEnvironmentVariableA("VP_TEST_SHADER_DIR", shaderDir.empty() ? nullptr : shaderDir.c_str());
+				g_harnessRendererDll = dllPath;
+				const RunResult r = Run(VideoFrameEncoding::R210, "standard", 3.5, true, base + extra, false, &still);
+				g_harnessRendererDll.clear();
+				Assert::IsTrue(r.presented, (HarnessWide(name + ": frames presented\n") + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("CRC-validated r210 RGB8 alignment"), HarnessWide(name + ": DV lock").c_str());
+				RenderCapture cap;
+				cap.hash = CaptureHash(r);
+				cap.adapterParsed = LastRunAdapterName(cap.adapter);
+				Assert::IsFalse(cap.hash.empty(), (HarnessWide(name + ": capture written\n") + r.Tail()).c_str());
+				Logger::WriteMessage((name + ": " + cap.hash + "\n").c_str());
+				return cap;
+			};
+			const RenderCapture defaults = render("defaults", "");
+			const RenderCapture original = render("dv_display_mapping original", "dv_display_mapping: original\n");
+			const RenderCapture switchesOn = render("every DV metadata switch on", allOn);
+			// Review M-1: dv_display_mapping original keeps every switch off even when they are set (the dvVpMapping gate).
+			const RenderCapture originalAllOn = render("dv_display_mapping original + every switch on", "dv_display_mapping: original\n" + allOn);
+			// Review M-2 / 10-NEW-02: a trims-bearing stream (L2 and L8 index 1 at 100 nits, the L8 with saturation and hue
+			// vectors) so the changed DV trims.glsl runs on the default path. Compare both standard and dolby_style default
+			// renders directly against the live baseline renderer DLL (VP_TEST_BASELINE_RENDERER_DLL) on the same GPU adapter.
+			DvLoopback::DmFields dmTrims = dm;
+			const uint8_t sat[6] = { 150, 110, 128, 140, 100, 128 }, hue[6] = { 140, 128, 118, 128, 135, 128 };
+			dmTrims.ext.push_back(DvLoopback::Ext::L2(pq12(100.0), 2300, 1800, 2200, 2048, 2400, 2048));
+			dmTrims.ext.push_back(DvLoopback::Ext::L8(1, 2300, 1900, 2150, 2200, 2350, 2048, 3, 2200, 2100, sat, hue));
+			std::vector<uint8_t> rgbTrims;
+			Assert::IsTrue(DvLoopback::BuildTunnelRgb8(picture, dmTrims, header, rgbTrims));
+			std::vector<BYTE> bytesTrims;
+			DvLoopback::WrapRgb8(rgbTrims, w, h, container, bytesTrims);
+			g_harnessDvFrames = { bytesTrims };
+			const RenderCapture trimsDefaults = render("trims stream, defaults", "");
+			const RenderCapture trimsOff = render("trims stream, dv_trims off", "dv_trims: off\n");
+			const RenderCapture trimsBase = render("trims stream, baseline defaults", "", baseline);
+			// BLOCKER-4: dv_trims_ictcp_hue and dv_trims_tone_chroma act inside dv_hook_ictcp (dv_space=1),
+			// which requires dv_tone_mapping: dolby_style; exercise dolby_style explicitly so the modified
+			// dv_hook_ictcp path and both positive controls are genuinely verified end-to-end on GPU.
+			const RenderCapture trimsDolbyDefaults = render("trims stream, dolby_style defaults", "dv_tone_mapping: dolby_style\n");
+			const RenderCapture trimsDolbyOff = render("trims stream, dolby_style dv_trims off", "dv_tone_mapping: dolby_style\ndv_trims: off\n");
+			const RenderCapture trimsDolbyHue = render("trims stream, dolby_style dv_trims_ictcp_hue on", "dv_tone_mapping: dolby_style\ndv_trims_ictcp_hue: on\n");
+			const RenderCapture trimsDolbyChroma = render("trims stream, dolby_style dv_trims_tone_chroma on", "dv_tone_mapping: dolby_style\ndv_trims_tone_chroma: on\n");
+			const RenderCapture trimsDolbyBase = render("trims stream, baseline dolby_style defaults", "dv_tone_mapping: dolby_style\n", baseline);
+			std::string adapterFailures;
+			VerifyAdapterPair("trims stream, defaults", "after", trimsDefaults.adapter, trimsDefaults.adapterParsed,
+				"before", trimsBase.adapter, trimsBase.adapterParsed, wantAdapter, adapterFailures);
+			VerifyAdapterPair("trims stream, dolby_style defaults", "after", trimsDolbyDefaults.adapter, trimsDolbyDefaults.adapterParsed,
+				"before", trimsDolbyBase.adapter, trimsDolbyBase.adapterParsed, wantAdapter, adapterFailures);
+			Assert::IsTrue(adapterFailures.empty(), HarnessWide(adapterFailures).c_str());
+			Assert::AreEqual(original.hash, defaults.hash,
+				L"defaults must render the base's DV-tunnel picture (the same codes as dv_display_mapping original for a stream without trims)");
+			Assert::AreNotEqual(defaults.hash, switchesOn.hash, L"positive control: the DV metadata switches reach the picture");
+			Assert::AreEqual(original.hash, originalAllOn.hash, L"dv_display_mapping original: the switches do nothing (M-1)");
+			Assert::AreNotEqual(trimsDefaults.hash, trimsOff.hash, L"the trims shader runs on the trims stream (M-2)");
+			Assert::AreNotEqual(trimsDolbyDefaults.hash, trimsDolbyOff.hash, L"the trims shader (dv_hook_ictcp) runs under dolby_style (BLOCKER-4)");
+			Assert::AreNotEqual(trimsDolbyDefaults.hash, trimsDolbyHue.hash, L"positive control: dv_trims_ictcp_hue reaches dv_hook_ictcp under dolby_style");
+			Assert::AreNotEqual(trimsDolbyDefaults.hash, trimsDolbyChroma.hash, L"positive control: dv_trims_tone_chroma reaches dv_hook_ictcp under dolby_style");
+			Assert::AreEqual(trimsBase.hash, trimsDefaults.hash,
+				L"trims stream, defaults: must match the live baseline renderer DLL on the same GPU adapter (M-2)");
+			Assert::AreEqual(trimsDolbyBase.hash, trimsDolbyDefaults.hash,
+				L"trims stream, dolby_style defaults: must match the live baseline renderer DLL on the same GPU adapter");
+		}
+
+		// LLDV-vs-tunnel check (2026-10-17), GPU, opt-in: renders frames of a
+		// recorded DV tunnel corpus through VP to the LLDV EDID's target, one
+		// still capture per frame, for tools/dv_compare/dv_lldv_vs_tunnel.py
+		// (--tunnel-render). VP_TEST_DV_RENDER_CORPUS = the tunnel recording
+		// segment, VP_TEST_DV_RENDER_OUT = the output folder,
+		// VP_TEST_DV_RENDER_EVERY = every k-th frame (default 6),
+		// VP_TEST_DV_RENDER_EXTRA = renderer profile lines, "\n" for new lines
+		// (e.g. "[vprenderer.Default]\nsdr_target_nits: 1000\nsdr_black_nits: 0.005\ntarget_primaries: bt2020").
+		BEGIN_TEST_METHOD_ATTRIBUTE(DvAutotestGpuRendersTunnelCorpusForLldvCompare)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DvAutotestGpuRendersTunnelCorpusForLldvCompare)
+		{
+			const HarnessScope harnessScope;
+			auto env = [](const char* name) {
+				char* v = nullptr;
+				size_t n = 0;
+				std::string out;
+				if (_dupenv_s(&v, &n, name) == 0 && v) out = v;
+				std::free(v);
+				return out; };
+			const std::string corpus = env("VP_TEST_DV_RENDER_CORPUS"), out = env("VP_TEST_DV_RENDER_OUT");
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus,
+				"DvAutotestGpuRendersTunnelCorpusForLldvCompare", !corpus.empty() && !out.empty(),
+				"set VP_TEST_DV_RENDER_CORPUS and VP_TEST_DV_RENDER_OUT"))
+				return;
+			if (!RequireHardwareOrSkip("DvAutotestGpuRendersTunnelCorpusForLldvCompare")) return;
+			std::string extra = env("VP_TEST_DV_RENDER_EXTRA");
+			for (size_t at = extra.find("\\n"); at != std::string::npos; at = extra.find("\\n", at))
+				extra.replace(at, 2, "\n");
+			const std::string everyText = env("VP_TEST_DV_RENDER_EVERY");
+			const int every = (std::max)(1, everyText.empty() ? 6 : std::atoi(everyText.c_str()));
+			RawCorpusSegment seg;
+			std::string error;
+			Assert::IsTrue(LoadRawCorpusSegment(corpus, seg, error), HarnessWide(error).c_str());
+			g_harnessWidth = static_cast<int>(seg.width);
+			g_harnessHeight = static_cast<int>(seg.height);
+			// test/dv-synthetic 2026-10-24: rendered at the source raster (no output scaling in
+			// the comparison) and in the recording's own container (r210, R10b or R10l).
+			g_harnessWindowWidth = static_cast<int>(seg.width);
+			g_harnessWindowHeight = static_cast<int>(seg.height);
+			const VideoFrameEncoding replayEncoding = seg.ReplayEncoding(true);
+			g_harnessDolbyVision = true;
+			CreateDirectoryA(out.c_str(), nullptr);
+			wchar_t tempPath[MAX_PATH] = {};
+			GetTempPathW(MAX_PATH, tempPath);
+			const std::wstring shots = std::wstring(tempPath) + L"vp-dv-render";
+			CreateDirectoryW(shots.c_str(), nullptr);
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			size_t rendered = 0;
+			for (size_t j = 0; j < seg.frames.size(); j += static_cast<size_t>(every))
+			{
+				std::vector<uint8_t> bytes;
+				if (!seg.LoadFrame(j, bytes)) continue;
+				g_harnessDvFrames = { std::vector<BYTE>(bytes.begin(), bytes.end()) };
+				FramePlan still;
+				still.rateNumerator = static_cast<int>(seg.rateNumerator);
+				still.rateDenominator = static_cast<int>(seg.rateDenominator);
+				still.captureAtSeconds = 2.0;
+				still.step = [](int) { return FrameStep{ true, 0, 0 }; };
+				const RunResult r = Run(replayEncoding, "standard", 3.0, true, extra, false, &still);
+				if (r.captureMetadata.size() < 5) continue;
+				const std::string png = r.captureMetadata.substr(0, r.captureMetadata.size() - 5) + ".png";
+				char name[64];
+				snprintf(name, sizeof(name), "\\frame_%06zu.png", j + 1);
+				if (CopyFileA(png.c_str(), (out + name).c_str(), FALSE))
+					++rendered;
+			}
+			Logger::WriteMessage(("rendered " + std::to_string(rendered) + " tunnel frames to " + out + "\n").c_str());
+			Assert::IsTrue(rendered > 0, L"no frame rendered");
+		}
+
+		// ---- Synthetic DV tunnel validation (test/dv-synthetic, 2026-10-24) ----
+		// The corpus: tools/dv_synth/make_corpus.py (an independent Python implementation of the
+		// tunnel; VP_TEST_DV_SYNTH_CORPUS = its root). tools/dv_synth/run_dv_synth.ps1 runs it all.
+		static std::string DvSynthEnv(const char* name)
+		{
+			char* v = nullptr;
+			size_t n = 0;
+			std::string out;
+			if (_dupenv_s(&v, &n, name) == 0 && v) out = v;
+			std::free(v);
+			return out;
+		}
+
+		// A corpus segment's frames into the harness (each frame file once; content index = frame).
+		static bool DvSynthLoadSegment(const std::string& folder, RawCorpusSegment& seg, std::vector<size_t>& contentOfFrame,
+			size_t maxFrames = 100000)
+		{
+			std::string error;
+			if (!LoadRawCorpusSegment(folder, seg, error))
+				return false;
+			g_harnessDvFrames.clear();
+			contentOfFrame.clear();
+			std::map<std::string, size_t> byFile;
+			std::vector<uint8_t> bytes;
+			for (size_t i = 0; i < seg.frames.size() && i < maxFrames; ++i)
+			{
+				const auto it = byFile.find(seg.frames[i].file);
+				if (it != byFile.end())
+				{
+					contentOfFrame.push_back(it->second);
+					continue;
+				}
+				if (!seg.LoadFrame(i, bytes))
+					return false;
+				byFile[seg.frames[i].file] = g_harnessDvFrames.size();
+				contentOfFrame.push_back(g_harnessDvFrames.size());
+				g_harnessDvFrames.push_back(std::vector<BYTE>(bytes.begin(), bytes.end()));
+			}
+			g_harnessWidth = g_harnessWindowWidth = static_cast<int>(seg.width);
+			g_harnessHeight = g_harnessWindowHeight = static_cast<int>(seg.height);
+			return true;
+		}
+
+		// The generator's stamp read back from a rendered capture (R10 codes, the source raster):
+		// 32 cells across the stamp band; a cell is a one when brighter than the midpoint of the
+		// darkest and brightest cells. False unless the magic byte 0xA5 is there.
+		static bool DvSynthReadStamp(const std::vector<int>& codes, int w, int h, uint32_t& word)
+		{
+			const int y = static_cast<int>(72.0 * h / 1080.0);
+			int cell[32], lo = 4096, hi = -1;
+			for (int bit = 0; bit < 32; ++bit)
+			{
+				const int x = (bit * w / 32 + (bit + 1) * w / 32) / 2;
+				cell[bit] = codes[(static_cast<size_t>(y) * w + x) * 3 + 1];
+				lo = (std::min)(lo, cell[bit]);
+				hi = (std::max)(hi, cell[bit]);
+			}
+			word = 0;
+			for (int bit = 0; bit < 32; ++bit)
+				word = (word << 1) | (cell[bit] * 2 > lo + hi ? 1u : 0u);
+			return hi - lo > 40 && (word >> 24) == 0xA5;
+		}
+
+		// Owner direction 2026-10-24: the faithful DV path. Every VP stage off, so only the capture unpack,
+		// the DM extraction and libplacebo's Dolby Vision decode / tone mapping run (identical to FAITHFUL
+		// in tools/dv_synth/run_dv_synth.py).
+		static const char* DvSynthFaithfulSettings()
+		{
+			return			"source_resolution: native\nsource_resolution_crossfade_s: 0\ndeband: off\ndeband_vp: off\n"
+			"detail_pulse_stabilise: off\ntexture_restore: off\ndejudder_strength: 0\ninterpolation: off\n"
+			"interpolation_fill_gaps: off\nintent_motion: off\nintent_content: off\n"
+			"intent_black: off\nintent_display: off\ndithering: off\ntemporal_dither: off\n"
+			"adaptive_upscale: off\nadaptive_downscale: off\nadaptive_grain_map: off\nadaptive_chroma_ssim: off\n";
+		}
+
+		// The VP stages a faithful run must not show active, from the renderer's own log and status
+		// (empty when clean): motion engine / de-judder / interpolation / hiccup repair, re-base and its
+		// crossfade, VP deband, detail pulse, texture restore, sigma-delta / dither, adaptive scaling,
+		// the profile's libplacebo deband and dithering.
+		static std::string DvSynthFaithfulViolations(const RunResult& r)
+		{
+			std::string bad;
+			const char* const activeMarkers[] = { "Motion engine: loaded", "Motion engine: created", "De-judder: motion estimated",
+				"Interpolation: interpolating", "Interpolation: filling", "Detail pulse stabilise: on", "Texture restore: on",
+				"Texture restore: statistical", "Re-base: active", "Re-base: on", "Source resolution: re-base", "Source resolution: crossfade",
+				"VP deband: on", "VP deband: active", "Sigma-delta vectors", "Adaptive upscale: on", "Adaptive downscale: on" };
+			for (const char* m : activeMarkers)
+				if (r.Logged(m))
+					bad += std::string("[") + m + "] ";
+			bool settingsSeen = false;
+			for (const std::string& l : r.log)
+				if (l.find("libplacebo settings:") != std::string::npos)
+				{
+					settingsSeen = true;
+					if (l.find(" dithering=off") == std::string::npos) bad += "[libplacebo dithering not off] ";
+					if (l.find(" deband=off") == std::string::npos && l.find("deband=auto/off") == std::string::npos &&
+						l.find("deband=off/off") == std::string::npos) bad += "[libplacebo deband not off] ";
+				}
+			if (!settingsSeen) bad += "[no libplacebo settings line] ";
+			if (r.dejudderStatus.find("Motion: Off") == std::string::npos && !r.dejudderStatus.empty())
+				bad += "[motion status: " + r.dejudderStatus + "] ";
+			return bad;
+		}
+
+		// fix/dv-dolby-style-dark audit MEDIUM-1: the job's requested settings against what the capture
+		// reports it rendered with (empty when they agree). A dropped or misspelled setting (the
+		// 2026-10-24 Dolby-style jobs rendered bt2390 at the 203-nit sRGB default) fails the job.
+		// Checked only for the keys the job sets: dv_tone_mapping (the ingress "DV tone mapping:"),
+		// sdr_target_nits (target_nits), target_primaries, output_gamma (actual_pixel_transfer).
+		static std::string DvSynthSettingsMismatch(const std::string& settings, const std::string& capture)
+		{
+			auto requested = [&](const char* key) -> std::string {
+				const std::string k = std::string(key) + ":";
+				size_t at = 0;
+				std::string value;   // the last occurrence wins, as in a profile
+				while ((at = settings.find(k, at)) != std::string::npos)
+				{
+					if (at == 0 || settings[at - 1] == '\n')
+					{
+						const size_t end = settings.find('\n', at);
+						value = settings.substr(at + k.size(), end == std::string::npos ? std::string::npos : end - at - k.size());
+						value.erase(0, value.find_first_not_of(" \t"));
+						value.erase(value.find_last_not_of(" \t\r") + 1);
+					}
+					at += k.size();
+				}
+				return value;
+			};
+			auto reported = [&](const char* field) -> std::string {
+				const std::string k = std::string("\"") + field + "\":";
+				size_t at = capture.find(k);
+				if (at == std::string::npos)
+					return std::string();
+				at = capture.find_first_not_of(" \t", at + k.size());
+				if (at == std::string::npos)
+					return std::string();
+				if (capture[at] == '"')
+				{
+					const size_t end = capture.find('"', at + 1);
+					return end == std::string::npos ? std::string() : capture.substr(at + 1, end - at - 1);
+				}
+				const size_t end = capture.find_first_of(",}\r\n", at);
+				return capture.substr(at, end == std::string::npos ? std::string::npos : end - at);
+			};
+			auto squash = [](const std::string& s) {
+				std::string out;
+				for (char c : s)
+					if (std::isalnum(static_cast<unsigned char>(c)))
+						out += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+				return out;
+			};
+			std::string bad;
+			const std::string tone = requested("dv_tone_mapping");
+			if (!tone.empty())
+			{
+				const std::string ingress = reported("ingress");
+				const std::string want = tone == "dolby_style" ? "DV tone mapping: Dolby-style" : "DV tone mapping: libplacebo";
+				if (ingress.find(want) == std::string::npos)
+					bad += "[dv_tone_mapping " + tone + " requested, ingress: " + ingress + "] ";
+			}
+			const std::string nits = requested("sdr_target_nits");
+			if (!nits.empty())
+			{
+				const std::string got = reported("target_nits");
+				if (got.empty() || std::fabs(std::atof(got.c_str()) - std::atof(nits.c_str())) > 0.5)
+					bad += "[sdr_target_nits " + nits + " requested, target_nits " + got + "] ";
+			}
+			const std::string primaries = requested("target_primaries");
+			if (!primaries.empty() && squash(reported("target_primaries")) != squash(primaries))
+				bad += "[target_primaries " + primaries + " requested, reported " + reported("target_primaries") + "] ";
+			const std::string gamma = requested("output_gamma");
+			if (!gamma.empty())
+			{
+				const std::string transfer = reported("actual_pixel_transfer");
+				if (transfer.find("Gamma " + gamma) == std::string::npos)
+					bad += "[output_gamma " + gamma + " requested, actual_pixel_transfer " + transfer + "] ";
+			}
+			return bad;
+		}
+
+		// CPU only: the settings check against the 2026-10-24 captures (abridged). The split Dolby-style
+		// job rendered bt2390 at the 203-nit sRGB default: all four requested settings are flagged.
+		TEST_METHOD(DvSynthSettingsCheckFlagsDroppedSettings)
+		{
+			const std::string job = "dv_tunnel_gpu_unpack: on\ndv_trims: off\n[vprenderer.Default]\ntone_mapping: bt2390\n"
+				"dv_tone_mapping: dolby_style\npeak_detection: off\nsdr_target_nits: 100\noutput_gamma: 2.2\ntarget_primaries: p3_d65\n";
+			const std::string dropped = "{\n  \"ingress\": \"Dolby Vision RGB tunnel (12-bit 4:2:2, GPU unpack); DV trims: off; DV tone mapping: libplacebo (bt2390)\",\n"
+				"  \"actual_pixel_transfer\": \"sRGB\",\n  \"target_primaries\": \"Rec.709\",\n  \"target_nits\": 203,\n  \"black_nits\": 0\n}";
+			const std::string bad = DvSynthSettingsMismatch(job, dropped);
+			for (const char* key : { "[dv_tone_mapping", "[sdr_target_nits", "[target_primaries", "[output_gamma" })
+				Assert::IsTrue(bad.find(key) != std::string::npos, (L"flagged: " + std::wstring(key, key + std::strlen(key))).c_str());
+			const std::string applied = "{\n  \"ingress\": \"Dolby Vision RGB tunnel (12-bit 4:2:2, GPU unpack); DV trims: off; DV tone mapping: Dolby-style (approx.)\",\n"
+				"  \"actual_pixel_transfer\": \"Pure Gamma 2.2\",\n  \"target_primaries\": \"P3-D65\",\n  \"target_nits\": 100,\n  \"black_nits\": 0\n}";
+			Assert::AreEqual(std::string(), DvSynthSettingsMismatch(job, applied), L"applied settings: no mismatch");
+			// A Dolby-style request that fell back to bt2390 is flagged; keys a job does not set are not checked.
+			const std::string fellBack = "{\"ingress\": \"...; DV tone mapping: bt2390 + trims (Dolby-style could not run: a calibration LUT is active)\"}";
+			Assert::IsFalse(DvSynthSettingsMismatch("dv_tone_mapping: dolby_style\n", fellBack).empty());
+			Assert::AreEqual(std::string(), DvSynthSettingsMismatch("[vprenderer.Default]\ndithering: off\n", dropped));
+			// BT2020 requested, "BT.2020" reported; target 1000 with a 2.2 output.
+			Assert::AreEqual(std::string(), DvSynthSettingsMismatch("sdr_target_nits: 1000\noutput_gamma: 2.2\ntarget_primaries: BT2020\n",
+				"{\"actual_pixel_transfer\": \"Pure Gamma 2.2\", \"target_primaries\": \"BT.2020\", \"target_nits\": 1000}"));
+		}
+
+		// Mean green code over a rectangle of a capture.
+		static double DvSynthMean(const std::vector<int>& codes, int w, int x0, int y0, int x1, int y1, int channel = 1)
+		{
+			double sum = 0.0;
+			size_t n = 0;
+			for (int y = y0; y < y1; ++y)
+				for (int x = x0; x < x1; ++x)
+				{
+					sum += codes[(static_cast<size_t>(y) * w + x) * 3 + channel];
+					++n;
+				}
+			return n ? sum / n : -1.0;
+		}
+
+		// Renders the jobs a jobs file lists (written by tools/dv_synth/run_dv_synth.py) and copies
+		// each capture to VP_TEST_DV_SYNTH_OUT for the Python analysis (decode accuracy against
+		// the reference render, BTB/WTW, policy, LLDV vs tunnel). One line per job:
+		//   job id=<name> segment=<folder> frame=<k> seconds=<s> capture=<s> [pq=<nits>] [frames=a-b]
+		//       [captures=t1,t2,...] settings=<profile lines, "\n" for new lines>   (settings last)
+		BEGIN_TEST_METHOD_ATTRIBUTE(DvSynthGpuRendersJobs)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DvSynthGpuRendersJobs)
+		{
+			const HarnessScope harnessScope;
+			const std::string jobsPath = DvSynthEnv("VP_TEST_DV_SYNTH_JOBS"), out = DvSynthEnv("VP_TEST_DV_SYNTH_OUT");
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Corpus, "DvSynthGpuRendersJobs",
+				!jobsPath.empty() && !out.empty(),
+				"VP_TEST_DV_SYNTH_JOBS / VP_TEST_DV_SYNTH_OUT not set"))
+				return;
+			if (!RequireHardwareOrSkip("DvSynthGpuRendersJobs")) return;
+			CreateDirectoryA(out.c_str(), nullptr);
+			const std::wstring shots = HarnessTempFolder(L"vp-dv-synth");
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			// The shaders beside the test DLL (dv_trims' DV trims.glsl), as beside VP's exe.
+			{
+				const std::string here = Here();
+				SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
+			}
+			std::ifstream jobs(jobsPath);
+			Assert::IsTrue(static_cast<bool>(jobs), HarnessWide("cannot read " + jobsPath).c_str());
+			std::string line;
+			// fix/dv-dolby-style-dark: a real new line inside a job's settings split the job, which then
+			// ran silently without everything after it (the 2026-10-24 Dolby-style jobs rendered bt2390
+			// at the 203-nit default). Before any render: job lines, blank lines and # comments only.
+			while (std::getline(jobs, line))
+			{
+				const size_t first = line.find_first_not_of(" \t\r");   // indentation allowed (audit LOW-2)
+				Assert::IsTrue(first == std::string::npos || line[first] == '#' || line.compare(first, 4, "job ") == 0,
+					HarnessWide("jobs file: a line that is not a job (a real new line inside settings? write \\n): " + line.substr(0, 80)).c_str());
+			}
+			jobs.clear();
+			jobs.seekg(0);
+			size_t done = 0, failed = 0, faithfulFailures = 0, settingsFailures = 0;
+			std::string loadedSegment;
+			RawCorpusSegment seg;
+			std::vector<size_t> contentOfFrame;
+			while (std::getline(jobs, line))
+			{
+				line.erase(0, line.find_first_not_of(" \t"));
+				if (line.compare(0, 4, "job ") != 0)
+					continue;
+				std::map<std::string, std::string> key;
+				const size_t settingsAt = line.find(" settings=");
+				std::string settings = settingsAt == std::string::npos ? std::string() : line.substr(settingsAt + 10);
+				for (size_t at = settings.find("\\n"); at != std::string::npos; at = settings.find("\\n", at))
+					settings.replace(at, 2, "\n");
+				std::stringstream ss(line.substr(0, settingsAt));
+				std::string word;
+				while (ss >> word)
+				{
+					const size_t eq = word.find('=');
+					if (eq != std::string::npos)
+						key[word.substr(0, eq)] = word.substr(eq + 1);
+				}
+				const std::string id = key["id"];
+				if (key["segment"] != loadedSegment)
+				{
+					Assert::IsTrue(DvSynthLoadSegment(key["segment"], seg, contentOfFrame), HarnessWide("segment " + key["segment"]).c_str());
+					loadedSegment = key["segment"];
+				}
+				const bool lldv = key.count("pq") > 0;
+				g_harnessDolbyVision = !lldv;
+				g_harnessPqSourceNits = lldv ? std::atof(key["pq"].c_str()) : 0.0;
+				const double seconds = key.count("seconds") ? std::atof(key["seconds"].c_str()) : 3.0;
+				FramePlan plan;
+				plan.rateNumerator = static_cast<int>(seg.rateNumerator);
+				plan.rateDenominator = static_cast<int>(seg.rateDenominator);
+				const std::vector<size_t> content = contentOfFrame;
+				if (key.count("frames"))
+				{
+					// A stream: frames a..b in order, looping.
+					const size_t dash = key["frames"].find('-');
+					const int a = std::atoi(key["frames"].substr(0, dash).c_str());
+					const int b = std::atoi(key["frames"].substr(dash + 1).c_str());
+					plan.step = [content, a, b](int n) { return FrameStep{ true, static_cast<int>(content[static_cast<size_t>(a + n % (b - a + 1))]), 0 }; };
+					std::stringstream ts(key["captures"]);
+					std::string t;
+					while (std::getline(ts, t, ','))
+						plan.captureTimes.push_back(std::atof(t.c_str()));
+				}
+				else
+				{
+					const int frame = std::atoi(key["frame"].c_str());
+					plan.step = [content, frame](int) { return FrameStep{ true, static_cast<int>(content[static_cast<size_t>(frame)]), 0 }; };
+					plan.captureAtSeconds = key.count("capture") ? std::atof(key["capture"].c_str()) : seconds - 1.0;
+				}
+				RunResult r = Run(seg.ReplayEncoding(true), "standard", seconds, true, settings, false, &plan);
+				if (r.captureMetadataList.empty() && r.captureMetadata.empty())
+					r = Run(seg.ReplayEncoding(true), "standard", seconds + 1.0, true, settings, false, &plan);   // one retry
+				std::vector<std::string> captures = r.captureMetadataList;
+				if (captures.empty() && !r.captureMetadata.empty())
+					captures.push_back(r.captureMetadata);
+				for (size_t k = 0; k < captures.size(); ++k)
+				{
+					const std::string json = captures[k];
+					if (json.size() < 5) continue;
+					const std::string png = json.substr(0, json.size() - 5) + ".png";
+					const std::string stem = out + "\\" + id + (captures.size() > 1 || key.count("frames") ? "_" + std::to_string(k) : std::string());
+					CopyFileA(png.c_str(), (stem + ".png").c_str(), FALSE);
+					CopyFileA(json.c_str(), (stem + ".json").c_str(), FALSE);
+					{
+						std::ifstream in(json, std::ios::binary);
+						const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+						const std::string mismatch = DvSynthSettingsMismatch(settings, text);
+						if (!mismatch.empty())
+						{
+							++settingsFailures;
+							Logger::WriteMessage(("SETTINGS NOT APPLIED " + id + ": " + mismatch + "\n").c_str());
+						}
+					}
+					// The R10 codes as raw little-endian uint16 (R, G, B per pixel) for the analysis.
+					int cw = 0, ch = 0;
+					const std::vector<int> codes = LoadCaptureRgb(json, cw, ch);
+					std::vector<uint16_t> packed(codes.begin(), codes.end());
+					std::ofstream raw(stem + ".r10", std::ios::binary | std::ios::trunc);
+					raw.write(reinterpret_cast<const char*>(packed.data()), static_cast<std::streamsize>(packed.size() * 2));
+				}
+				const bool faithful = key["faithful"] == "1";
+				const std::string violations = faithful ? DvSynthFaithfulViolations(r) : std::string();
+				if (!violations.empty())
+				{
+					++faithfulFailures;
+					Logger::WriteMessage(("FAITHFUL VIOLATION " + id + ": " + violations + "\n").c_str());
+				}
+				{
+					std::ofstream log(out + "\\" + id + ".log", std::ios::trunc);
+					log << "presented=" << (r.presented ? 1 : 0) << "\ncaptures=" << captures.size() << "\nfallbacks=" << r.fallbacksStatus << "\n";
+					log << "faithful=" << (faithful ? 1 : 0) << "\nfaithful_violations=" << violations << "\ndejudder_status=" << r.dejudderStatus <<
+						"\nsource_status=" << r.sourceStatus << "\npresentation_status=" << r.presentationStatus << "\n";
+					for (const std::string& l : r.log)
+						if (l.find("Dolby Vision") != std::string::npos || l.find("Fallbacks engaged") != std::string::npos ||
+							l.find("tone") != std::string::npos || l.find("SDR_GAMMA") != std::string::npos ||
+							l.find("failed") != std::string::npos || l.find("Rendered-output capture") != std::string::npos ||
+							l.find("output diagnostic") != std::string::npos || l.find("newlldv") != std::string::npos)
+							log << l << "\n";
+				}
+				++done;
+				failed += (r.presented && !captures.empty()) ? 0 : 1;
+				Logger::WriteMessage(("job " + id + ": presented " + (r.presented ? "yes" : "NO") + ", " + std::to_string(captures.size()) +
+					" capture(s); " + r.fallbacksStatus + "\n").c_str());
+			}
+			Logger::WriteMessage(("DvSynthGpuRendersJobs: " + std::to_string(done) + " jobs, " + std::to_string(failed) + " without a capture\n").c_str());
+			Assert::IsTrue(done > 0, L"no jobs");
+			Assert::AreEqual<size_t>(0, failed, L"every job presents and captures");
+			Assert::AreEqual<size_t>(0, faithfulFailures, L"a faithful job showed a VP stage active (FAITHFUL VIOLATION lines)");
+			Assert::AreEqual<size_t>(0, settingsFailures, L"a capture did not render with the job's settings (SETTINGS NOT APPLIED lines)");
+		}
+
+		// (c) RPU <-> frame alignment through the whole renderer: the cut segments streamed at their
+		// rate with captures through the run. Each capture's stamp names the frame (and scene) the
+		// output came from; its brightness must be its own scene's (from a still render of each
+		// scene), never the neighbouring scene's (a one-frame metadata misalignment = a flash at
+		// the cut). Cinema-like tone mapping (spline, peak_detection off: L1 drives the curve).
+		// Faithful (owner direction 2026-10-24): every VP stage off (kDvSynthFaithful), asserted inactive
+		// on every run. The full pipeline (VP's stages at their defaults) is the separate, labelled
+		// DvSynthGpuAlignmentAtCutsFullPipeline.
+		BEGIN_TEST_METHOD_ATTRIBUTE(DvSynthGpuAlignmentAtCuts)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DvSynthGpuAlignmentAtCuts)
+		{
+			DvSynthAlignment(true, "DvSynthGpuAlignmentAtCuts");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(DvSynthGpuAlignmentAtCutsFullPipeline)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DvSynthGpuAlignmentAtCutsFullPipeline)
+		{
+			DvSynthAlignment(false, "DvSynthGpuAlignmentAtCutsFullPipeline");
+		}
+
+		static void DvSynthAlignment(bool faithful, const char* testName)
+		{
+			const HarnessScope harnessScope;
+			const std::string root = DvSynthEnv("VP_TEST_DV_SYNTH_CORPUS");
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Corpus, testName,
+				!root.empty(), "VP_TEST_DV_SYNTH_CORPUS not set"))
+				return;
+			if (!RequireHardwareOrSkip(testName)) return;
+			const std::wstring shots = HarnessTempFolder(L"vp-dv-synth-cuts");
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			const std::string settings = std::string("[vprenderer.Default]\n") + (faithful ? DvSynthFaithfulSettings() : "dithering: off\n") +
+				"tone_mapping: spline\npeak_detection: off\nsdr_target_nits: 100\ncontrast_recovery: 0\n" + DvSynthEnv("VP_TEST_DV_SYNTH_EXTRA");
+			auto checkFaithful = [faithful](const RunResult& r, const std::string& what)
+			{
+				if (!faithful) return;
+				const std::string bad = DvSynthFaithfulViolations(r);
+				Assert::IsTrue(bad.empty(), HarnessWide("faithful run with a VP stage active (" + what + "): " + bad).c_str());
+			};
+			Logger::WriteMessage(faithful ? "ALIGNMENT mode: FAITHFUL (every VP stage off, asserted)\n" :
+				"ALIGNMENT mode: FULL PIPELINE (VP's stages at their defaults)\n");
+			size_t totalMisaligned = 0, totalReadable = 0, totalCaptures = 0;
+			for (const std::string& folder : FindRawCorpusSegments(root))
+			{
+				if (folder.find("cuts-") == std::string::npos)
+					continue;
+				RawCorpusSegment seg;
+				std::vector<size_t> contentOfFrame;
+				Assert::IsTrue(DvSynthLoadSegment(folder, seg, contentOfFrame), HarnessWide(folder).c_str());
+				g_harnessDolbyVision = true;
+				// Scenes from truth.txt: frame -> scene.
+				std::vector<int> sceneOf;
+				{
+					std::ifstream truth(folder + "\\truth.txt");
+					std::string l;
+					while (std::getline(truth, l))
+					{
+						const size_t at = l.find(" scene=");
+						if (l.compare(0, 6, "frame ") == 0 && at != std::string::npos)
+							sceneOf.push_back(std::atoi(l.c_str() + at + 7));
+					}
+				}
+				Assert::AreEqual(seg.frames.size(), sceneOf.size(), L"truth frames");
+				const int w = static_cast<int>(seg.width), h = static_cast<int>(seg.height);
+				// The measurement area: below the stamp band, a centre rectangle.
+				const int x0 = w / 4, x1 = 3 * w / 4, y0 = static_cast<int>(0.40 * h), y1 = static_cast<int>(0.55 * h);
+				// 1. Each scene still (its first frame repeated): the scene's brightness. Advance-metadata
+				// frames are not self-contained (a cut frame says no_md; the frame before announces the
+				// next DM), so their stills come from the same-frame twin segment (identical pictures and
+				// per-scene DM); the stream below is the advance segment itself.
+				std::map<int, double> sceneMean;
+				const size_t advanceAt = folder.find("-advance");
+				if (advanceAt != std::string::npos)
+				{
+					RawCorpusSegment twin;
+					std::vector<size_t> twinContent;
+					Assert::IsTrue(DvSynthLoadSegment(folder.substr(0, advanceAt) + "-same", twin, twinContent), L"same-frame twin");
+					contentOfFrame = twinContent;
+				}
+				for (size_t f = 0; f < sceneOf.size(); ++f)
+				{
+					if (sceneMean.count(sceneOf[f]))
+						continue;
+					FramePlan still;
+					still.rateNumerator = static_cast<int>(seg.rateNumerator);
+					still.rateDenominator = static_cast<int>(seg.rateDenominator);
+					still.captureAtSeconds = 2.2;
+					const int content = static_cast<int>(contentOfFrame[f]);
+					still.step = [content](int) { return FrameStep{ true, content, 0 }; };
+					RunResult r = Run(seg.ReplayEncoding(true), "standard", 3.2, true, settings, false, &still);
+					if (r.captureMetadata.empty())   // one retry (a capture request can be refused while the queue warms up)
+						r = Run(seg.ReplayEncoding(true), "standard", 4.0, true, settings, false, &still);
+					int cw = 0, ch = 0;
+					const std::vector<int> codes = LoadCaptureRgb(r.captureMetadata, cw, ch);
+					if (codes.empty())
+					{
+						const std::string temp = DvSynthEnv("TEMP");
+						std::ofstream full((temp.empty() ? std::string(".") : temp) + "\\vp-dv-synth-cuts-still.log", std::ios::trunc);
+						for (const std::string& l : r.log)
+							full << l << "\n";
+					}
+					Assert::IsTrue(!codes.empty() && cw == w && ch == h, (HarnessWide("scene still capture: metadata '" + r.captureMetadata +
+						"' size " + std::to_string(cw) + "x" + std::to_string(ch) + " presented " + (r.presented ? "yes" : "no") + "\n") + r.Tail()).c_str());
+					checkFaithful(r, "scene still");
+					sceneMean[sceneOf[f]] = DvSynthMean(codes, w, x0, y0, x1, y1);
+				}
+				// 2. The stream with captures every ~0.07 s after a warm-up.
+				if (advanceAt != std::string::npos)
+					Assert::IsTrue(DvSynthLoadSegment(folder, seg, contentOfFrame), HarnessWide(folder).c_str());
+				FramePlan stream;
+				stream.rateNumerator = static_cast<int>(seg.rateNumerator);
+				stream.rateDenominator = static_cast<int>(seg.rateDenominator);
+				const std::vector<size_t> content = contentOfFrame;
+				stream.step = [content](int n) { return FrameStep{ true, static_cast<int>(content[static_cast<size_t>(n) % content.size()]), 0 }; };
+				const double loop = static_cast<double>(seg.frames.size()) * seg.rateDenominator / seg.rateNumerator;
+				const double seconds = 1.5 + 2.0 * loop;
+				for (double t = 1.5; t < seconds - 0.3; t += 0.07)
+					stream.captureTimes.push_back(t);
+				const RunResult r = Run(seg.ReplayEncoding(true), "standard", seconds, true, settings, false, &stream);
+				Assert::IsTrue(r.presented, (L"stream presented\n" + r.Tail()).c_str());
+				checkFaithful(r, "stream");
+				size_t readable = 0, misaligned = 0, nearCut = 0;
+				std::string first;
+				for (const std::string& json : r.captureMetadataList)
+				{
+					int cw = 0, ch = 0;
+					const std::vector<int> codes = LoadCaptureRgb(json, cw, ch);
+					uint32_t word = 0;
+					if (codes.empty() || cw != w || ch != h || !DvSynthReadStamp(codes, w, h, word))
+						continue;
+					const size_t frame = (word >> 8) & 0xFFFF;
+					const int scene = static_cast<int>(word & 0xFF);
+					if (frame >= sceneOf.size() || sceneOf[frame] != scene)
+						continue;
+					++readable;
+					const double m = DvSynthMean(codes, w, x0, y0, x1, y1);
+					const double own = sceneMean[scene];
+					double nearestOther = 1e9;
+					for (const auto& kv : sceneMean)
+						if (kv.first != scene && std::fabs(kv.second - own) > 2.0)
+							nearestOther = (std::min)(nearestOther, std::fabs(m - kv.second));
+					const bool atCut = (frame > 0 && sceneOf[frame - 1] != scene) || (frame + 1 < sceneOf.size() && sceneOf[frame + 1] != scene);
+					nearCut += atCut ? 1 : 0;
+					if (std::fabs(m - own) > 1.5 && std::fabs(m - own) > nearestOther * 0.5)
+					{
+						++misaligned;
+						if (first.empty())
+							first = "frame " + std::to_string(frame) + " scene " + std::to_string(scene) + (atCut ? " (at a cut)" : "") +
+							": mean " + std::to_string(m) + ", own scene " + std::to_string(own);
+					}
+				}
+				const std::string name = folder.substr(folder.find_last_of("\\/") + 1);
+				std::string means;
+				for (const auto& kv : sceneMean) means += std::to_string(kv.first) + ":" + std::to_string(static_cast<int>(kv.second + 0.5)) + " ";
+				Logger::WriteMessage(("GPU ALIGNMENT " + name + ": scene means " + means + "| captures " + std::to_string(r.captureMetadataList.size()) +
+					", stamped " + std::to_string(readable) + " (" + std::to_string(nearCut) + " next to a cut), misaligned " +
+					std::to_string(misaligned) + (first.empty() ? "" : "; first " + first) + "\n").c_str());
+				totalMisaligned += misaligned;
+				totalReadable += readable;
+				totalCaptures += r.captureMetadataList.size();
+			}
+			Assert::IsTrue(totalReadable > totalCaptures / 2, L"most captures carry a readable stamp");
+			Assert::AreEqual<size_t>(0, totalMisaligned, L"a capture showed another scene's tone mapping (metadata misaligned)");
+		}
+
+		// (b) Robustness through the whole renderer: the robustness segment (missing, damaged,
+		// truncated, malformed, extreme metadata; EOS -> SDR -> DV) streamed with the CPU unpack,
+		// the GPU unpack, and the GPU unpack forced to fail. Never a crash or a conversion failure;
+		// black on DM loss and the picture restored; every fallback under "Fallbacks engaged".
+		BEGIN_TEST_METHOD_ATTRIBUTE(DvSynthGpuRobustnessThroughTheRenderer)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DvSynthGpuRobustnessThroughTheRenderer)
+		{
+			const HarnessScope harnessScope;
+			const std::string root = DvSynthEnv("VP_TEST_DV_SYNTH_CORPUS");
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Corpus, "DvSynthGpuRobustnessThroughTheRenderer",
+				!root.empty(), "VP_TEST_DV_SYNTH_CORPUS not set"))
+				return;
+			if (!RequireHardwareOrSkip("DvSynthGpuRobustnessThroughTheRenderer")) return;
+			RawCorpusSegment seg;
+			std::vector<size_t> contentOfFrame;
+			Assert::IsTrue(DvSynthLoadSegment(root + "\\robust-1080p24", seg, contentOfFrame), L"robust-1080p24");
+			g_harnessDolbyVision = true;
+			g_harnessWindowWidth = 640;
+			g_harnessWindowHeight = 360;
+			const std::string settings = "[vprenderer.Default]\ndithering: off\ndeband: off\n";
+			FramePlan stream;
+			stream.rateNumerator = static_cast<int>(seg.rateNumerator);
+			stream.rateDenominator = static_cast<int>(seg.rateDenominator);
+			const std::vector<size_t> content = contentOfFrame;
+			stream.step = [content](int n) { return FrameStep{ true, static_cast<int>(content[(std::min)(static_cast<size_t>(n), content.size() - 1)]), 0 }; };
+			const double seconds = 1.0 + static_cast<double>(seg.frames.size()) * seg.rateDenominator / seg.rateNumerator;
+			for (int mode = 0; mode < 3; ++mode)
+			{
+				SetEnvironmentVariableW(L"VP_TEST_DV_UNPACK_FAIL", mode == 2 ? L"1" : nullptr);
+				const char* name = mode == 0 ? "CPU unpack" : mode == 1 ? "GPU unpack" : "GPU unpack failing";
+				const RunResult r = Run(seg.ReplayEncoding(true), "standard", seconds, true,
+					std::string(mode == 0 ? "dv_tunnel_gpu_unpack: off\n" : "dv_tunnel_gpu_unpack: on\n") + settings, false, &stream);
+				size_t blacks = 0, restores = 0, fallbackLines = 0;
+				std::string headings;
+				{
+					// The whole log, for the report (%TEMP%\vp-dv-synth-robust-<mode>.log).
+					const std::string temp = DvSynthEnv("TEMP");
+					std::ofstream full((temp.empty() ? std::string(".") : temp) + "\\vp-dv-synth-robust-" +
+						std::to_string(mode) + ".log", std::ios::trunc);
+					for (const std::string& l : r.log)
+						full << l << "\n";
+				}
+				for (const std::string& l : r.log)
+				{
+					blacks += l.find("Dolby Vision transition: presenting black") != std::string::npos ? 1 : 0;
+					restores += l.find("Dolby Vision transition: trusted") != std::string::npos ? 1 : 0;
+					if (l.find("Fallbacks engaged:") != std::string::npos)
+					{
+						++fallbackLines;
+						if (headings.size() < 600) headings += "\n   " + l;
+					}
+				}
+				Logger::WriteMessage((std::string("GPU ROBUST ") + name + ": presented " + (r.presented ? "yes" : "NO") + ", black episodes " +
+					std::to_string(blacks) + ", restores " + std::to_string(restores) + ", final status '" + r.fallbacksStatus + "'" + headings + "\n").c_str());
+				Assert::IsTrue(r.presented, HarnessWide(std::string(name) + ": presented\n").c_str());
+				Assert::IsTrue(blacks >= 3, (HarnessWide(std::string(name) + ": black on DM loss\n") + r.Tail()).c_str());
+				Assert::IsTrue(restores >= 3, (HarnessWide(std::string(name) + ": the picture restored\n") + r.Tail()).c_str());
+				// A truncated transfer is rejected by the formatter (the previous picture stays): that is
+				// the only conversion failure allowed. No libplacebo error anywhere (the SDR passthrough
+				// after EOS used to fail every picture: "Failed swapping endianness").
+				size_t conversionFailures = 0, truncated = 0, libplaceboErrors = 0;
+				for (const std::string& l : r.log)
+				{
+					conversionFailures += l.find("Alpha conversion failed") != std::string::npos ? 1 : 0;
+					truncated += l.find("incomplete frame (last row blank") != std::string::npos ? 1 : 0;
+					libplaceboErrors += l.find("libplacebo [error]") != std::string::npos ? 1 : 0;
+				}
+				Logger::WriteMessage(("   conversion failures " + std::to_string(conversionFailures) + " (truncated transfers rejected " +
+					std::to_string(truncated) + "), libplacebo errors " + std::to_string(libplaceboErrors) + "\n").c_str());
+				Assert::IsTrue(conversionFailures <= truncated, (HarnessWide(name) + L": conversion\n" + r.Tail()).c_str());
+				Assert::AreEqual<size_t>(0, libplaceboErrors, (HarnessWide(name) + L": libplacebo errors\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("could not be unpacked on the GPU or the CPU"), HarnessWide(name).c_str());
+				Assert::IsTrue(r.Logged("EOS boundary; allowing SDR RGB passthrough"), (HarnessWide(name) + L": EOS -> SDR\n" + r.Tail()).c_str());
+				// Owner rule (no silent fallbacks): the DM loss is listed while it lasts and released after.
+				Assert::IsTrue(r.Logged("Fallbacks engaged: ") && r.Logged("Dolby Vision metadata"),
+					(HarnessWide(name) + L": the DM loss under Fallbacks engaged\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.fallbacksStatus.find("Dolby Vision metadata") == std::string::npos,
+					HarnessWide(std::string(name) + ": released after recovery: " + r.fallbacksStatus).c_str());
+				if (mode == 2)
+					Assert::IsTrue(r.Logged("Dolby Vision GPU unpack"), (HarnessWide(name) + L": the unpack fallback listed\n" + r.Tail()).c_str());
+			}
+			SetEnvironmentVariableW(L"VP_TEST_DV_UNPACK_FAIL", nullptr);
+		}
+
+		// GPU vs CPU tunnel unpack at 4K: the 2160p corpus streamed at its rate (60p and 24p) with
+		// each route; frames dropped, queue and exit latency, and the presentation timing line.
+		BEGIN_TEST_METHOD_ATTRIBUTE(DvSynthGpuUnpackPerformance4K)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Corpus")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DvSynthGpuUnpackPerformance4K)
+		{
+			const HarnessScope harnessScope;
+			const std::string root = DvSynthEnv("VP_TEST_DV_SYNTH_CORPUS");
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Corpus, "DvSynthGpuUnpackPerformance4K",
+				!root.empty(), "VP_TEST_DV_SYNTH_CORPUS not set"))
+				return;
+			if (!RequireHardwareOrSkip("DvSynthGpuUnpackPerformance4K")) return;
+			const std::string extra = DvSynthEnv("VP_TEST_DV_SYNTH_EXTRA");
+			for (const char* name : { "acc-2160p60-p5-r210-high8", "acc-2160p24-p5-r210-low8" })
+			{
+				RawCorpusSegment seg;
+				std::vector<size_t> contentOfFrame;
+				Assert::IsTrue(DvSynthLoadSegment(root + "\\" + name, seg, contentOfFrame), HarnessWide(name).c_str());
+				g_harnessDolbyVision = true;
+				g_harnessWindowWidth = 1920;   // a 1080p window: the 4K picture scaled, as a projector chain might
+				g_harnessWindowHeight = 1080;
+				FramePlan stream;
+				stream.rateNumerator = static_cast<int>(seg.rateNumerator);
+				stream.rateDenominator = static_cast<int>(seg.rateDenominator);
+				const std::vector<size_t> content = contentOfFrame;
+				stream.step = [content](int n) { return FrameStep{ true, static_cast<int>(content[static_cast<size_t>(n) % content.size()]), 0 }; };
+				for (const bool gpu : { false, true })
+				{
+					const RunResult r = Run(seg.ReplayEncoding(true), "standard", 8.0, true,
+						std::string(gpu ? "dv_tunnel_gpu_unpack: on\n" : "dv_tunnel_gpu_unpack: off\n") +
+						"[vprenderer.Default]\ndithering: off\n" + extra, false, &stream);
+					const uint64_t dropped = r.trend.empty() ? 0 : r.trend.back().dropped;
+					const uint64_t droppedHalf = r.trend.empty() ? 0 : r.trend[r.trend.size() / 2].dropped;
+					char line[1024];
+					snprintf(line, sizeof(line), "GPU PERF %s %s unpack: presented %s, frames sent %zu, dropped %llu (second half %llu), median queue %.1f, median exit latency %.1f ms; %s\n",
+						name, gpu ? "GPU" : "CPU", r.presented ? "yes" : "NO", r.trend.size(), (unsigned long long)dropped,
+						(unsigned long long)(dropped - droppedHalf), Median(r.queueDepths), Median(r.exitLatencyMs), r.presentationStatus.c_str());
+					Logger::WriteMessage(line);
+					for (const std::string& l : r.log)
+						if (l.find("unpacked on the GPU") != std::string::npos || l.find("render time") != std::string::npos ||
+							l.find("Frame timing") != std::string::npos)
+							Logger::WriteMessage(("   " + l).c_str());
+					Assert::IsTrue(r.presented, HarnessWide(std::string(name) + ": presented").c_str());
+					if (gpu)
+						Assert::IsTrue(r.Logged("Dolby Vision RGB tunnel: picture unpacked on the GPU"), L"the GPU unpack ran");
+				}
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(CapturePathRunsThroughTheRendererWithFakeDeckLinkFrames)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CapturePathRunsThroughTheRendererWithFakeDeckLinkFrames)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("CapturePathRunsThroughTheRendererWithFakeDeckLinkFrames")) return;
+			const std::string gpuLine = "Capture path gpu: ", failed = "Capture path gpu: the GPU unpack failed";
+			// gpu, V210: unpacked on the GPU, never failed, frames presented.
+			{
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 3.0);
+				Assert::IsTrue(r.created, (L"V210 gpu: renderer not created\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("Capture path gpu: V210 unpacked on the GPU"), (L"V210 gpu: the GPU path ran\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged(failed), (L"V210 gpu: no fallback\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Alpha conversion failed"), (L"V210 gpu: no conversion failure\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.presented, (L"V210 gpu: frames presented\n" + r.Tail()).c_str());
+			}
+			// gpu, UYVY.
+			{
+				const RunResult r = Run(VideoFrameEncoding::UYVY, "gpu", 2.0);
+				Assert::IsTrue(r.Logged("Capture path gpu: UYVY/HDYC unpacked on the GPU"), (L"UYVY gpu: the GPU path ran\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged(failed), (L"UYVY gpu: no fallback\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.presented, (L"UYVY gpu: frames presented\n" + r.Tail()).c_str());
+			}
+			// standard: the CPU formatters, the GPU path never runs.
+			{
+				const RunResult r = Run(VideoFrameEncoding::V210, "standard", 2.0);
+				Assert::IsFalse(r.Logged(gpuLine), (L"standard: no GPU path\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.presented, (L"standard: frames presented\n" + r.Tail()).c_str());
+			}
+			// 23.976p with the de-judder (and estimate ahead, a queue of 4):
+			// its next and ahead frames come from raw payloads, unpacked on the
+			// GPU too.
+			{
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 5.0, true,
+					"dejudder_strength: 0.25\nocclusion_mask: on\n");
+				Assert::IsTrue(r.Logged("Capture path gpu: V210 unpacked on the GPU"), (L"film gpu: the GPU path ran\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("De-judder: motion estimated"), (L"film gpu: the de-judder estimated from GPU planes\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("uploading the next frame failed"), (L"film gpu: the next frames unpacked\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged(failed), (L"film gpu: no fallback\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.presented, (L"film gpu: frames presented\n" + r.Tail()).c_str());
+				for (const std::string& line : r.log)
+					if (line.find("De-judder") != std::string::npos || line.find("Capture path") != std::string::npos)
+						Logger::WriteMessage(line.c_str());
+			}
+			// gpu with the unpack forced to fail: the fallback, logged once, and
+			// the CPU formatters keep the picture going.
+			{
+				_putenv_s("VP_TEST_CAPTURE_UNPACK_FAIL", "1");
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 3.0);
+				_putenv_s("VP_TEST_CAPTURE_UNPACK_FAIL", "");
+				Assert::IsTrue(r.Logged(failed), (L"forced failure: the fallback is logged\n" + r.Tail()).c_str());
+				int failures = 0;
+				for (const std::string& line : r.log) failures += line.find(failed) != std::string::npos ? 1 : 0;
+				Assert::AreEqual(1, failures, L"logged once");
+				Assert::IsTrue(r.presented, (L"forced failure: frames still presented (CPU path)\n" + r.Tail()).c_str());
+			}
+		}
+
+		// --- VP's 50/60p interpolation through the renderer (docs/VP-interpolator-50-60-plan.md) ---
+		// The source rate is derived from the monitor's refresh (5/6 of it: 50p on a 60 Hz
+		// display, whatever the display), never a fixed rate (owner [[vp-general-not-fixed]]).
+		static double HarnessMonitorHz()
+		{
+			return ExactMonitorHz();
+		}
+
+		static FramePlan RatePlan(double sourceHz)
+		{
+			FramePlan plan;
+			plan.rateNumerator = static_cast<int>(std::lround(sourceHz * 1000.0));
+			plan.rateDenominator = 1000;
+			plan.step = [](int n) { FrameStep f; f.content = n; return f; };
+			return plan;
+		}
+
+		static void ReportInterpolation(const char* name, const RunResult& r)
+		{
+			Logger::WriteMessage((std::string("== ") + name + ": " + r.dejudderStatus).c_str());
+			for (const std::string& line : r.log)
+				if (line.find("Interpolation") != std::string::npos || line.find("motion invalidated") != std::string::npos ||
+					line.find("interpolated=1") != std::string::npos || line.find("Motion engine") != std::string::npos)
+					Logger::WriteMessage(("   " + line).c_str());
+		}
+
+		// B3 (ADR-0024): the counters the renderer logs with pipeline_entrance_once on (the last line).
+		struct EntranceOnceCounters
+		{
+			bool found = false;
+			unsigned long long a = 0, b = 0, reused = 0, pictures = 0, fallbacks = 0, breaks = 0;
+			unsigned long long fallbackFrames = 0;   // source frames that fell back (once per frame)
+		};
+		static EntranceOnceCounters ReadEntranceOnce(const RunResult& r)
+		{
+			EntranceOnceCounters c;
+			for (const std::string& line : r.log)
+			{
+				const size_t at = line.find("entrance once (B3): A ");
+				if (at == std::string::npos)
+					continue;
+				unsigned long long a = 0, b = 0, reused = 0, pictures = 0, fallbacks = 0, breaks = 0, fallbackFrames = 0;
+				const int n = sscanf_s(line.c_str() + at, "entrance once (B3): A %llu, B ahead %llu, ring reuses %llu, pictures from processed planes %llu, fallbacks %llu, history breaks %llu, fallback frames %llu",
+					&a, &b, &reused, &pictures, &fallbacks, &breaks, &fallbackFrames);
+				if (n >= 6)
+				{
+					c.found = true;
+					c.a = a; c.b = b; c.reused = reused; c.pictures = pictures; c.fallbacks = fallbacks; c.breaks = breaks;
+					c.fallbackFrames = n == 7 ? fallbackFrames : fallbacks;   // an older line: the per-picture count
+				}
+			}
+			return c;
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(EntranceOnceMotionPicturesFromTheProcessedFrames)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EntranceOnceMotionPicturesFromTheProcessedFrames)
+		{
+			const HarnessScope harnessScope;
+			// B3 (pipeline_entrance_once, ADR-0024) through the real renderer, with entrance stages that
+			// change the picture (a 1080 source re-based to 720, VP's debander forced on):
+			//   - interpolated pictures between frames come from the processed A and B (counted), no
+			//     fallback note, no failure; with a stateful stage (the debander's hold) B is processed
+			//     ahead once per source frame (A + B per frame at most), re-base alone promotes B ahead
+			//     to B's own A (the input side once per source frame);
+			//   - a hiccup gap pair (interpolation_fill_gaps) comes from the processed planes too;
+			//   - source-warp de-judder extras warp the processed A;
+			//   - off (the default): none of it runs (no B3 counters).
+			if (!RequireHardwareOrSkip("EntranceOnceMotionPicturesFromTheProcessedFrames")) return;
+			const double display = HarnessMonitorHz();
+			const std::string on = "[vpv]\npipeline_entrance_once: on\n";
+			std::string failures;
+			// expectFallback: the run must SHOW the fallback (audit HIGH 2); forceEvery: every Nth picture
+			// between frames takes a late fallback (VP_TEST_ENTRANCE_ONCE_FALLBACK_EVERY, audit HIGH 1).
+			struct Case { const char* name; double rate; bool film; std::string extra; bool interpolation; bool stateless; bool gap; bool b3;
+				bool expectFallback; unsigned forceEvery; };
+			const std::string stages = "source_resolution: 720\ndeband_vp: on\n";
+			const Case cases[] = {
+				{ "interpolation, stateful stages", display * 5.0 / 6.0, false, "interpolation: auto\n" + stages + on, true, false, false, true },
+				{ "interpolation, re-base only", display * 5.0 / 6.0, false, "interpolation: auto\nsource_resolution: 720\ndeband_vp: off\ndetail_pulse_stabilise: off\n" + on, true, true, false, true },
+				{ "hiccup gap pair", display * 5.0 / 6.0, false, "interpolation: auto\ninterpolation_fill_gaps: on\n" + stages + on, true, false, true, true },
+				{ "source-warp extras", 24000.0 / 1001.0, true, "dejudder_strength: 0.25\ndejudder_warp_stage: source\n" + stages + on, false, false, false, true },
+				// Render-ahead plans the extras from the monitor's rate (open loop) when a window gets no
+				// DXGI statistics: the source-path extras run off screen too.
+				{ "source-warp extras, render-ahead", 24000.0 / 1001.0, true,
+					"dejudder_strength: 0.25\ndejudder_warp_stage: source\nrender_ahead: on\nrender_ahead_queue_credit: on\n" + stages + on, false, false, false, true },
+				{ "off (explicit diagnostic)", display * 5.0 / 6.0, false, "interpolation: auto\n" + stages + "[vpv]\npipeline_entrance_once: off\n", true, false, false, false },
+				// The true default (no key): B3 on since 2026-10-24 (ADR-0024).
+				{ "default (no key): on", display * 5.0 / 6.0, false, "interpolation: auto\n" + stages, true, false, false, true },
+				// HIGH 2: without the estimate ahead every B is processed per picture - shown, not silent.
+				{ "estimate ahead off: B per picture, shown", display * 5.0 / 6.0, false,
+					"interpolation: auto\ndejudder_estimate_ahead: off\n" + stages + on, true, false, false, true, true, 0u },
+				// HIGH 1: late fallbacks of A after B was processed as B's A never restart the history.
+				{ "forced late fallbacks: no history restart", display * 5.0 / 6.0, false, "interpolation: auto\n" + stages + on,
+					true, false, false, true, true, 3u },
+			};
+			// B3's stateful path needs C (the frame after B) queued to estimate B's field ahead: the
+			// look-ahead queue the delay budget keeps (4 frames); the harness default (3) is too short.
+			g_harnessQueueTarget = 5;
+			for (const Case& c : cases)
+			{
+				FramePlan plan = RatePlan(c.rate);
+				if (c.film)
+				{
+					plan.rateNumerator = 24000;
+					plan.rateDenominator = 1001;
+				}
+				const int gap = static_cast<int>(c.rate * 5.0);
+				if (c.gap)
+					plan.step = [gap](int n) { FrameStep f; f.content = n; f.send = n != gap; return f; };
+				if (c.forceEvery)
+					SetEnvironmentVariableA("VP_TEST_ENTRANCE_ONCE_FALLBACK_EVERY", std::to_string(c.forceEvery).c_str());
+				// Diagnostic A/B (2026-10-26): VP_TEST_EO_UPLOAD = render | early pins capture_upload for every
+				// case (prepended, so it stays in the renderer section before the [vpv] lines).
+				const std::string upload = RealClip::Env("VP_TEST_EO_UPLOAD");
+				const std::string extra = upload.empty() ? c.extra : "capture_upload: " + upload + "\n" + c.extra;
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", c.gap ? 8.5 : 7.0, c.film, extra, false, &plan);
+				if (c.forceEvery)
+					SetEnvironmentVariableA("VP_TEST_ENTRANCE_ONCE_FALLBACK_EVERY", nullptr);
+				const EntranceOnceCounters k = ReadEntranceOnce(r);
+				char line[320];
+				snprintf(line, sizeof(line), "== %s: presented %s; B3 counters %s: A %llu, B ahead %llu, ring reuses %llu, pictures %llu, fallbacks %llu, fallback frames %llu, history breaks %llu; %s\n",
+					c.name, r.presented ? "yes" : "NO", k.found ? "found" : "none", k.a, k.b, k.reused, k.pictures, k.fallbacks, k.fallbackFrames, k.breaks,
+					r.fallbacksStatus.c_str());
+				Logger::WriteMessage(line);
+				const std::string name = c.name;
+				const size_t failuresBefore = failures.size();
+				{
+					// The fallback reasons this run showed (evidence; each distinct heading once).
+					std::set<std::string> reasons;
+					for (const std::string& logLine : r.log)
+						if ((logLine.find("entrance once (") != std::string::npos && logLine.find("Fallbacks engaged") != std::string::npos) ||
+							logLine.find("out of sequence") != std::string::npos)
+							reasons.insert(logLine);
+					for (const std::string& reason : reasons)
+						Logger::WriteMessage(("   " + reason).c_str());
+				}
+				if (!r.presented) failures += name + ": not presented; ";
+				if (r.Logged("Interpolation: failed") || r.Logged("warp failed") || r.Logged("marking renderer failed"))
+					failures += name + ": a failure was logged; ";
+				if (!c.b3)
+				{
+					if (k.found || r.Logged("entrance once (B3) on"))
+						failures += name + ": B3 ran while off; ";
+					continue;
+				}
+				if (!r.Logged("entrance once (B3) on"))
+					failures += name + ": the pipeline state does not say B3 is on; ";
+				const bool shown = r.fallbacksStatus.find("entrance once") != std::string::npos;
+				if (c.expectFallback)
+				{
+					if (c.forceEvery == 0 && !shown)
+						failures += name + ": the fallback is not shown at the end (" + r.fallbacksStatus + "); ";
+					if (k.fallbacks == 0)
+						failures += name + ": no fallback counted; ";
+				}
+				else
+				{
+					if (shown)
+						failures += name + ": B3 fell back (" + r.fallbacksStatus + "); ";
+					// Start-up only (C not yet queued): a fixed allowance of 3 source frames, plus one per
+					// gap in the case (a gap leaves no frame after next); judged per source frame, not per
+					// picture (the per-picture count stays logged), and never scaled with the run length.
+					const unsigned long long gapsInCase = c.gap ? 1ull : 0ull;
+					const unsigned long long allowed = 3ull + gapsInCase;
+					if (k.found && k.fallbackFrames > allowed)
+					{
+						failures += name + ": " + std::to_string(k.fallbackFrames) + " fallback frames (allows " +
+							std::to_string(allowed) + "; " + std::to_string(k.fallbacks) + " per-picture fallbacks); ";
+						std::vector<size_t> depths;
+						for (const RunResult::TrendSample& t : r.trend)
+							if (t.seconds >= 2.0) depths.push_back(t.queueDepth);
+						if (!depths.empty())
+						{
+							std::sort(depths.begin(), depths.end());
+							Logger::WriteMessage(("   queue depth after 2 s: min " + std::to_string(depths.front()) + ", 5th percentile " +
+								std::to_string(depths[depths.size() * 5 / 100]) + " (" + std::to_string(depths.size()) + " samples)\n").c_str());
+						}
+						for (const std::string& logLine : r.log)
+							if (logLine.find("De-judder estimate ahead") != std::string::npos && logLine.find("no frame after next") != std::string::npos)
+								Logger::WriteMessage(("   " + logLine + "\n").c_str());
+					}
+				}
+				// HIGH 1: the stateful stages never ran out of sequence (gaps excepted: they skip sequences).
+				if (!c.gap && k.found && k.breaks > 0)
+					failures += name + ": " + std::to_string(k.breaks) + " stateful history breaks; ";
+				if (c.interpolation)
+				{
+					if (!k.found || k.pictures == 0)
+						failures += name + ": no picture from the processed planes; ";
+					// The input side per source frame: A + B ahead (stateful), A alone (stateless: B ahead
+					// becomes B's A, so A is almost never computed in the draw).
+					if (k.found && k.b > 0)
+					{
+						if (c.stateless && k.a * 5 > k.b)
+							failures += name + ": B ahead was not reused as B's A (A " + std::to_string(k.a) + ", B " + std::to_string(k.b) + "); ";
+						if (!c.stateless && (k.a + k.b) > 2 * (k.b + 2))
+							failures += name + ": more than A + B per source frame; ";
+					}
+				}
+				if (c.gap && !r.Logged("Interpolation: gap pair across"))
+					failures += name + ": no gap pair; ";
+				// On a failure, the renderer's own lines about the pipeline and the timeline (evidence).
+				if (failures.size() != failuresBefore)
+					for (const std::string& logLine : r.log)
+						if (logLine.find("Entrance") != std::string::npos || logLine.find("Pipeline:") != std::string::npos ||
+							logLine.find("Interpolation") != std::string::npos || logLine.find("entrance once") != std::string::npos ||
+							logLine.find("Fallbacks engaged") != std::string::npos)
+							Logger::WriteMessage(("   " + logLine + "\n").c_str());
+				if (!c.interpolation)
+					Logger::WriteMessage(("   " + name + ": " + r.dejudderStatus + "\n").c_str());
+				if (!c.interpolation && (!k.found || k.pictures == 0))
+				{
+					// Extras need the display's measured rate, which an off-screen window does not get
+					// (DXGI statistics): strict on screen (VP_TEST_HARNESS_ONSCREEN=1), else reported.
+					char* onScreen = nullptr;
+					size_t length = 0;
+					const bool strictExtras = _dupenv_s(&onScreen, &length, "VP_TEST_HARNESS_ONSCREEN") == 0 && onScreen &&
+						std::string(onScreen) == "1";
+					std::free(onScreen);
+					// The run itself shows the renderer knew the display's rate: the de-judder logs its
+					// "De-judder phase: cadence ... display X Hz" line only after the timing checks passed
+					// (source rate, display rate from the statistics or the open loop, arrival), with X > 0.
+					// A known rate means extras must be rendered: strict. Unknown (the line absent, as on
+					// an off-screen window without DXGI statistics): reported as PENDING-ONSCREEN below.
+					bool displayRateKnown = false;
+					for (const std::string& line : r.log)
+					{
+						const size_t at = line.find("De-judder phase: cadence");
+						const size_t hz = at == std::string::npos ? std::string::npos : line.find(", display ", at);
+						if (hz != std::string::npos && std::atof(line.c_str() + hz + 10) > 0.0)
+							displayRateKnown = true;
+					}
+					// Render-ahead plans its extras open loop from the monitor's rate: strict everywhere. The
+					// closed-loop extras need DXGI statistics, which this laptop's panel never gives (an
+					// iGPU-driven panel: windowed or fullscreen) - strict only where they exist.
+					if (strictExtras || displayRateKnown || name.find("render-ahead") != std::string::npos)
+						failures += name + ": no extra from the processed A; ";
+					else
+						Logger::WriteMessage(("   PENDING-ONSCREEN " + name + ": no extra rendered off screen (" + r.dejudderStatus + ")\n").c_str());
+				}
+			}
+			Assert::IsTrue(failures.empty(), std::wstring(failures.begin(), failures.end()).c_str());
+		}
+
+		// CC-16: dedicated on-screen leg for closed-loop source-warp extras (runs under run_chain_gate.ps1 -OnScreen).
+		// Fails closed when display timing is absent (SKIP-NO-DISPLAY-TIMING fails -OnScreen) and asserts real
+		// processed-A extras with zero history breaks plus a same-input pipeline_entrance_once: off negative control.
+		BEGIN_TEST_METHOD_ATTRIBUTE(EntranceOnceClosedLoopSourceWarpExtrasOnScreen)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuOnScreen")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EntranceOnceClosedLoopSourceWarpExtrasOnScreen)
+		{
+			const HarnessScope harnessScope;
+			if (!OnScreenOptIn("EntranceOnceClosedLoopSourceWarpExtrasOnScreen")) return;
+			if (!RequireHardwareOrSkip("EntranceOnceClosedLoopSourceWarpExtrasOnScreen")) return;
+			g_harnessQueueTarget = 5;
+			const std::string stages = "source_resolution: 720\ndeband_vp: on\n";
+			const std::string baseExtra = "dejudder_strength: 0.25\ndejudder_warp_stage: source\n" + stages;
+			FramePlan plan = RatePlan(24000.0 / 1001.0);
+			plan.rateNumerator = 24000;
+			plan.rateDenominator = 1001;
+			const RunResult onRun = Run(VideoFrameEncoding::V210, "gpu", 7.0, true,
+				baseExtra + "[vpv]\npipeline_entrance_once: on\n", true, &plan);
+			bool displayRateKnown = false;
+			for (const std::string& line : onRun.log)
+			{
+				const size_t at = line.find("De-judder phase: cadence");
+				const size_t hz = at == std::string::npos ? std::string::npos : line.find(", display ", at);
+				if (hz != std::string::npos && std::atof(line.c_str() + hz + 10) > 0.0)
+					displayRateKnown = true;
+			}
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::DisplayTiming,
+				"EntranceOnceClosedLoopSourceWarpExtrasOnScreen", displayRateKnown, onRun.dejudderStatus))
+				return;
+			const EntranceOnceCounters kOn = ReadEntranceOnce(onRun);
+			Assert::IsTrue(onRun.presented, (L"on-screen closed-loop run presented\n" + onRun.Tail()).c_str());
+			Assert::IsTrue(kOn.found && kOn.pictures > 0, (L"closed-loop source-warp extras rendered from processed A\n" + onRun.Tail()).c_str());
+			Assert::AreEqual(0ull, kOn.breaks, (L"zero stateful history breaks\n" + onRun.Tail()).c_str());
+			// Same-input negative control: pipeline_entrance_once: off must not emit B3 counters.
+			const RunResult offRun = Run(VideoFrameEncoding::V210, "gpu", 7.0, true,
+				baseExtra + "[vpv]\npipeline_entrance_once: off\n", true, &plan);
+			const EntranceOnceCounters kOff = ReadEntranceOnce(offRun);
+			Assert::IsTrue(offRun.presented, (L"negative control run presented\n" + offRun.Tail()).c_str());
+			Assert::IsFalse(kOff.found, (L"negative control: B3 counters absent when pipeline_entrance_once is off\n" + offRun.Tail()).c_str());
+		}
+
+		// ---- B3 real-clip acceptance (ADR-0024) ------------------------------------------------
+		// A real clip's frames (yuv422p10le from ffmpeg, letterboxed into 1920x1080) as v210 buffers
+		// for the harness's picture list (g_harnessDvFrames: one raw frame per content index).
+		static bool LoadClipV210(const std::string& id, int frames, std::vector<std::vector<BYTE>>& out, std::string& error)
+		{
+			const RealClip::Manifest manifest = RealClip::Manifest::Load();
+			const RealClip::Clip* clip = manifest.Loaded() ? manifest.Find(id) : nullptr;
+			if (!clip)
+			{
+				error = manifest.Loaded() ? "clip " + id + " not in the manifest" : "no clip manifest (" + manifest.error + ")";
+				return false;
+			}
+			const int w = 1920, h = 1080;
+			RealClip::Decoder decoder;
+			const std::string filter = "scale=1920:-2,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,format=yuv422p10le";
+			if (!decoder.OpenRaw(manifest, *clip, filter, "yuv422p10le", error))
+				return false;
+			const size_t lumaBytes = static_cast<size_t>(w) * h * 2, chromaBytes = static_cast<size_t>(w / 2) * h * 2;
+			const size_t rowBytes = static_cast<size_t>((w + 47) / 48) * 128;
+			std::vector<uint8_t> raw;
+			out.clear();
+			for (int i = 0; i < frames && decoder.NextRaw(raw, lumaBytes + 2 * chromaBytes); ++i)
+			{
+				const uint16_t* Y = reinterpret_cast<const uint16_t*>(raw.data());
+				const uint16_t* U = reinterpret_cast<const uint16_t*>(raw.data() + lumaBytes);
+				const uint16_t* V = reinterpret_cast<const uint16_t*>(raw.data() + lumaBytes + chromaBytes);
+				std::vector<BYTE> frame(rowBytes * h, 0);
+				for (int y = 0; y < h; ++y)
+				{
+					uint32_t* row = reinterpret_cast<uint32_t*>(frame.data() + rowBytes * y);
+					const uint16_t* yl = Y + static_cast<size_t>(y) * w;
+					const uint16_t* ul = U + static_cast<size_t>(y) * (w / 2);
+					const uint16_t* vl = V + static_cast<size_t>(y) * (w / 2);
+					auto L = [&](int x) { return static_cast<uint32_t>(yl[(std::min)(x, w - 1)] & 0x3FF); };
+					auto Cb = [&](int x) { return static_cast<uint32_t>(ul[(std::min)(x, w / 2 - 1)] & 0x3FF); };
+					auto Cr = [&](int x) { return static_cast<uint32_t>(vl[(std::min)(x, w / 2 - 1)] & 0x3FF); };
+					for (int pack = 0; pack < (w + 5) / 6; ++pack)
+					{
+						const int x = pack * 6, c = pack * 3;
+						row[pack * 4 + 0] = Cb(c) | (L(x) << 10) | (Cr(c) << 20);
+						row[pack * 4 + 1] = L(x + 1) | (Cb(c + 1) << 10) | (L(x + 2) << 20);
+						row[pack * 4 + 2] = Cr(c + 1) | (L(x + 3) << 10) | (Cb(c + 2) << 20);
+						row[pack * 4 + 3] = L(x + 4) | (Cr(c + 2) << 10) | (L(x + 5) << 20);
+					}
+				}
+				out.push_back(std::move(frame));
+			}
+			decoder.Close();
+			if (out.empty())
+				error = "no frame decoded from " + id;
+			return !out.empty();
+		}
+
+		// The mean high-band energy (|4c - the 4 neighbours|) of a capture's green channel inside the
+		// picture rows: the grain/texture measure of the B3 grain criterion.
+		static double CaptureHighBand(const std::string& json)
+		{
+			int w = 0, h = 0;
+			const std::vector<int> rgb = LoadCaptureRgb(json, w, h);
+			if (w < 8 || h < 8 || rgb.size() < static_cast<size_t>(w) * h * 3)
+				return 0.0;
+			double sum = 0.0;
+			long count = 0;
+			const int top = h * 15 / 100, bottom = h * 85 / 100;   // inside the letterbox
+			for (int y = (std::max)(1, top); y < (std::min)(h - 1, bottom); ++y)
+				for (int x = 1; x < w - 1; ++x)
+				{
+					auto g = [&](int xx, int yy) { return rgb[(static_cast<size_t>(yy) * w + xx) * 3 + 1]; };
+					sum += std::abs(4 * g(x, y) - g(x - 1, y) - g(x + 1, y) - g(x, y - 1) - g(x, y + 1));
+					++count;
+				}
+			return count ? sum / count : 0.0;
+		}
+
+		struct EntranceCost { bool found = false; unsigned long long runs = 0, frames = 0; };
+		static EntranceCost ReadEntranceCost(const RunResult& r)
+		{
+			EntranceCost c;
+			for (const std::string& line : r.log)
+			{
+				const size_t at = line.find("Entrance cost: ");
+				unsigned long long runs = 0, frames = 0;
+				if (at != std::string::npos &&
+					sscanf_s(line.c_str() + at, "Entrance cost: %llu input-side runs for %llu source frames", &runs, &frames) == 2)
+				{
+					c.found = true; c.runs = runs; c.frames = frames;
+				}
+			}
+			return c;
+		}
+
+		// Near-black investigation (2026-10-24): a still real frame, the plain draws (interpolation off)
+		// against the timeline's pictures (interpolation auto), B3 off, with VP_TEST_NEAR_BLACK_PROFILE
+		// (input-profile keys) and VP_TEST_NEAR_BLACK_DEFAULT ([vprenderer.Default] keys) appended, so
+		// candidate stages can be switched off without a rebuild. Reports the hashes and whether the
+		// timeline pictures equal the plain frame; fails only on a missing capture.
+		BEGIN_TEST_METHOD_ATTRIBUTE(NearBlackTimelineVsPlainProbe)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(NearBlackTimelineVsPlainProbe)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("NearBlackTimelineVsPlainProbe")) return;
+			std::vector<std::vector<BYTE>> clip;
+			std::string error;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
+				"NearBlackTimelineVsPlainProbe", LoadClipV210("tos_1920x800_24p", 48, clip, error), error))
+				return;
+			wchar_t tempPath[MAX_PATH] = {};
+			GetTempPathW(MAX_PATH, tempPath);
+			const std::wstring shots = std::wstring(tempPath) + L"vp-near-black";
+			CreateDirectoryW(shots.c_str(), nullptr);
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			g_harnessWindowWidth = 1920;
+			g_harnessWindowHeight = 1080;
+			g_harnessDvFrames = { clip[clip.size() / 2] };
+			const std::string profile = RealClip::Env("VP_TEST_NEAR_BLACK_PROFILE");
+			const std::string defaults = RealClip::Env("VP_TEST_NEAR_BLACK_DEFAULT");
+			auto unescape = [](std::string t) { size_t k; while ((k = t.find("\\n")) != std::string::npos) t.replace(k, 2, "\n"); return t; };
+			const std::string sourceResolution = RealClip::Env("VP_TEST_NEAR_BLACK_SRCRES");   // default 720 (the re-base)
+			const std::string stages = "source_resolution: " + (sourceResolution.empty() ? std::string("720") : sourceResolution) +
+				"\ndeband_vp: off\ndetail_pulse_stabilise: off\n" + unescape(profile) +
+				"[vprenderer.Default]\ndithering: off\ndeband: off\ntemporal_dither: off\n" + unescape(defaults) +
+				"[vpv]\npipeline_entrance_once: " + (RealClip::Env("VP_TEST_NEAR_BLACK_B3") == "on" ? "on" : "off") + "\n";
+			std::string configErrors;
+			auto capturesOf = [&](const std::string& extra) {
+				FramePlan plan;
+				plan.rateNumerator = 24000;
+				plan.rateDenominator = 1001;
+				plan.step = [](int) { FrameStep f; f.content = 0; return f; };
+				plan.captureTimes = { 3.6, 4.2, 4.8, 5.4 };   // after the start-up settling (~3 s)
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 6.5, false, extra, false, &plan);
+				for (const std::string& line : r.log)
+				{
+					// A rejected configuration silently runs the defaults: the probe's result would be
+					// meaningless (2026-10-24: an invalid key dropped the whole profile).
+					if (line.find("configuration ignored") != std::string::npos ||
+						(line.find("profile '") != std::string::npos && line.find("': invalid ") != std::string::npos))
+						configErrors += line;
+					if (line.find("DEBUG phase A/B") != std::string::npos || line.find("DEBUG draw trace") != std::string::npos)
+						Logger::WriteMessage(("   " + line).c_str());
+				}
+				return r.captureMetadataList; };
+			// VP_TEST_NEAR_BLACK_SECOND overrides the second run's interpolation line (e.g. "off": plain
+			// against plain, the run-to-run baseline).
+			const std::string second = RealClip::Env("VP_TEST_NEAR_BLACK_SECOND");
+			const std::vector<std::string> plain = capturesOf("interpolation: off\n" + stages);
+			const std::vector<std::string> timeline = capturesOf("interpolation: " + (second.empty() ? std::string("auto") : second) + "\n" + stages);
+			Assert::IsTrue(configErrors.empty(), (L"the probe's configuration was rejected: " + std::wstring(configErrors.begin(), configErrors.end())).c_str());
+			// Re-audit MED 2: a regression threshold - the timeline's pictures of a still frame differ
+			// from the plain draw in at most 64 pixels (the known residual is ~15 at codes 0-3; it was
+			// ~2500 before the interpolator's still rule).
+			// The capture sidecar's draw description (picture type, phase, crop/target rectangles).
+			auto drawDebugOf = [](const std::string& path) {
+				std::ifstream in(path);
+				const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+				const size_t at = text.find("\"draw_debug\": \"");
+				if (at == std::string::npos) return std::string("(no draw_debug)");
+				const size_t from = at + 15, to = text.find('"', from);
+				return text.substr(from, to == std::string::npos ? std::string::npos : to - from); };
+			int pw = 0, ph = 0;
+			const std::vector<int> reference = plain.empty() ? std::vector<int>() : LoadCaptureCodesExact(plain.back(), pw, ph);
+			auto countDiffering = [](const std::vector<int>& a, const std::vector<int>& b) -> size_t {
+				if (a.size() != b.size() || a.empty()) return static_cast<size_t>(-1);
+				size_t differing = 0;
+				for (size_t i = 0; i + 2 < a.size(); i += 3)
+					differing += (a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2]) ? 1 : 0;
+				return differing;
+			};
+			size_t worst = 0;
+			std::string counts;
+			for (const std::string& json : timeline)
+			{
+				int w = 0, h = 0;
+				const std::vector<int> rgb = LoadCaptureCodesExact(json, w, h);
+				const size_t differing = (w > 0 && w == pw && h == ph) ? countDiffering(rgb, reference) : static_cast<size_t>(-1);
+				worst = (std::max)(worst, differing);
+				counts += std::to_string(differing) + " ";
+				Logger::WriteMessage(("   capture " + std::to_string(differing) + " px: " + drawDebugOf(json) + "\n").c_str());
+			}
+			for (const std::string& json : plain)
+				Logger::WriteMessage(("   plain: " + drawDebugOf(json) + "\n").c_str());
+			Logger::WriteMessage(("== near-black probe [" + profile + " | " + defaults + "]: timeline pictures differing from the plain draw (pixels): " +
+				counts + "\n").c_str());
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
+			Assert::IsFalse(plain.empty() || timeline.empty(), L"captures");
+			Assert::IsTrue(pw == 1920 && ph == 1080, L"reference capture must be 1920x1080");
+			Assert::IsTrue(worst != static_cast<size_t>(-1), L"every timeline capture must match reference dimensions");
+			// CC-07 in-test negative control: perturbing 65 pixels by >1 code must trip the >64 threshold.
+			{
+				std::vector<int> perturbed = reference;
+				for (size_t px = 0; px < 65 && px * 3 < perturbed.size(); ++px)
+					perturbed[px * 3] = (perturbed[px * 3] + 2) & 1023;
+				Assert::AreEqual<size_t>(65, countDiffering(perturbed, reference),
+					L"negative control: 65 perturbed pixels must exceed the 64-pixel bar");
+			}
+			// CC-07: unconditionally enforce worst <= 64 (removed VP_TEST_NEAR_BLACK_STRICT opt-in gate).
+			Assert::IsTrue(worst <= 64, (L"timeline pictures differ from the plain draw in " + std::to_wstring(worst) + L" pixels (at most 64)").c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ComputeOnceRealClipAcceptance)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ComputeOnceRealClipAcceptance)
+		{
+			const HarnessScope harnessScope;
+			// COMPUTE-ONCE acceptance (refs/129 addendum 2026-11-13, iface-L-DET section 3): a real film clip in isolated
+			// legs (ComputeOnceModule::OnLifecycle(GpuCreated) resets ComputeOnce::Global() and
+			// GpuAttribution::Global() at the start of each Run()) with the detectors on (VP_DEBUG_COMPUTE_ONCE=1, read
+			// by the renderer DLL's own copy of ComputeOnce.h when it first checks the flag: run this test in its own
+			// vstest process):
+			//   Leg 0 (shipping-default, skipped in baseline mode): zero overrides (analysis_lane=off per OD 11-29 (1));
+			//     verifies U3,U8,U10 counted, lane-only units U6/U7 absent, and zero duplicates/gaps/unattributed/hidden-copies.
+			//   Leg 2 (lane-on): enables analysis_lane/frame_analysis_store/resync_event/skeleton_gpu_gap to exercise the
+			//     full shared lane (U3,U4,U6,U7,U8,U9,U10) with zero duplicates, zero gpu-unattributed, zero gaps, and zero
+			//     CPU/GPU hidden copies.
+			// (Leg 1 default-chain with analysis_lane=on lives in ComputeOnceRealClipAcceptance_LaneOnDefaultChain so
+			// tracking its pre-existing B4 hidden-U3 defect never masks Leg 0 shipping-default or Leg 2.)
+			// VP_COMPUTE_ONCE_BASELINE=1 is the BEFORE run (Leg 2 only): the hidden copies must be non-zero (reported).
+			// Every DUPLICATE / HIDDEN-COPY / gap / UNATTRIBUTED line is printed with its callers.
+			if (!RequireHardwareOrSkip("ComputeOnceRealClipAcceptance")) return;
+			std::vector<std::vector<BYTE>> clip;
+			std::string error;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
+				"ComputeOnceRealClipAcceptance", LoadClipV210("tos_1920x800_24p", 72, clip, error), error))
+				return;
+			ComputeOnceEnvGuard computeOnceEnv;
+			g_harnessWindowWidth = 1920;
+			g_harnessWindowHeight = 1080;
+			g_harnessDvFrames = clip;
+			const int frames = static_cast<int>(clip.size());
+			FramePlan plan;
+			plan.rateNumerator = 24000;
+			plan.rateDenominator = 1001;
+			plan.step = [frames](int n) { FrameStep f; f.content = n % frames; return f; };
+			plan.captureTimes = { 4.0 };
+			const bool baseline = RealClip::Env("VP_COMPUTE_ONCE_BASELINE") == "1";
+
+			// Leg 0 - the SHIPPING configuration, zero overrides (skipped in baseline mode; A2 grant audit condition 1).
+			// OD 11-29 (1): analysis_lane, frame_analysis_store, resync_event and skeleton_gpu_gap are all off. Required units
+			// (each must be counted; ParseAndAssertComputeOnceLeg checks presence, plus zero duplicates / gaps / unattributed / hidden
+			// copies over EVERY unit counted), derived from the slots that run at the shipping defaults (not from a run):
+			//   U10 global_motion - motion.estimation: optical_flow on (VpvRendererFields.h:173), motion look-ahead at
+			//       MotionAhead::kDefaultDepth (:171) -> MotionAheadProducer notes U10 per pair (MotionAheadProducer.cpp:412/452);
+			//   U8 active_picture_rect - motion.consumers: the de-judder matcher runs (warmed at source start) and notes the one
+			//       picture rect per frame (DejudderWarp.cpp:4098), independent of the lane;
+			//   U3 half_luma_downsample - the motion producer acquires kP1HalfLuma; with no lane it is served by the zero-wait
+			//       no-lane P1CpuFill owner fill (HubBootstrap.cpp:69 RegisterP1CpuModule; counted at LaneCpuProducts.h:100).
+			// The same set the zero-override leg asserted before W6-1 made the lane default on (e7d39d29e).
+			// Profile/tier: the VP-V pathway with NO tier selected - the harness file holds only persist_profile_selection and the
+			// [vprenderer.input.low_latency] rule profile (capture_path), so every other key is the renderer's built-in default
+			// (cpu-defaults.golden case "empty": optical_flow=on), which is what a fresh install ships; the optical_flow=off rows
+			// of that golden are the Original pathway and the Classic / Low tiers, which a user must choose.
+			if (!baseline)
+			{
+				const RunResult rShipping = Run(VideoFrameEncoding::V210, "gpu", 8.0, false, "", false, &plan);
+				ParseAndAssertComputeOnceLeg(rShipping, "shipping-default", "U3,U8,U10",
+					"== compute-once [shipping-default] expected units: U3,U8,U10 (zero overrides; lane off per OD 11-29 (1); U3 via the no-lane P1CpuFill owner fill)\n",
+					false);
+				// SHOULD-10: verify analysis_lane genuinely stayed OFF in Leg 0 (U6/U7 have zero callers outside SkeletonModule).
+				Assert::IsFalse(ComputeOnceUnitSeenInLastReport(rShipping.log, "U6"),
+					L"[shipping-default] analysis_lane defaults OFF: lane-only unit U6 must not run");
+				Assert::IsFalse(ComputeOnceUnitSeenInLastReport(rShipping.log, "U7"),
+					L"[shipping-default] analysis_lane defaults OFF: lane-only unit U7 must not run");
+			}
+
+			// Leg 2 - Lane-On Chain.
+			// SkeletonSettings.h:8,13 (analysis_lane: off, skeleton_gpu_gap: off) and VpFrameAnalysisHost.h:88
+			// (frame_analysis_store: off) are default-off; enabling them exercises the full shared lane
+			// (U3,U4,U6,U7,U8,U9,U10) and publishes P1 ahead for MotionAhead::Producer.
+			// The CPU side (tools/compute_once/run_cpu_sample.ps1 sets VP_TEST_CPU_SAMPLE=1): reported, not asserted.
+			const bool cpuSample = RealClip::Env("VP_TEST_CPU_SAMPLE") == "1";
+			VpTest::CpuSampleProfiler cpu("VideoProcessorVPRenderer.dll");
+			if (cpuSample)
+				cpu.Start();
+			const RunResult rLaneOn = Run(VideoFrameEncoding::V210, "gpu", 8.0, false,
+				"[vpv]\nresync_event: on\nframe_analysis_store: on\n[vpv.skeleton]\nanalysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 4000\n", false, &plan);
+			cpu.Stop();
+			computeOnceEnv.Clear();
+			if (cpuSample)
+				for (const std::string& l : cpu.Report())
+					Logger::WriteMessage(("   " + l + "\n").c_str());
+
+			// Non-vacuity (audit L-DET MUST 2): the units the lane-on chain runs on this clip each have a counted row. The set
+			// is VP_COMPUTE_ONCE_EXPECT (comma-separated ids) when given, else the full lane-on set below.
+			std::string expect = RealClip::Env("VP_COMPUTE_ONCE_EXPECT");
+			const bool expectFromEnv = !expect.empty();
+			if (expect.empty())
+				expect = "U3,U4,U6,U7,U8,U9,U10";
+			// WAIVER-LDET-1 condition: the run reports the expected-unit set it used (a narrowed set needs its own waiver).
+			const std::string expectLogLine = "== compute-once expected units: " + expect
+				+ (expectFromEnv ? " (from VP_COMPUTE_ONCE_EXPECT, NOT the default set)\n" : " (default set, VP_COMPUTE_ONCE_EXPECT unset)\n");
+			ParseAndAssertComputeOnceLeg(rLaneOn, "", expect, expectLogLine, baseline);
+		}
+
+		// B4 split (audit T1 Condition #1): Leg 1 (S-3a default-chain with explicit analysis_lane: on) separated from
+		// ComputeOnceRealClipAcceptance so allow-listing the pre-existing B4 hidden-U3 defect never masks Leg 0 (shipping-default) or Leg 2.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ComputeOnceRealClipAcceptance_LaneOnDefaultChain)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ComputeOnceRealClipAcceptance_LaneOnDefaultChain)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("ComputeOnceRealClipAcceptance_LaneOnDefaultChain")) return;
+			std::vector<std::vector<BYTE>> clip;
+			std::string error;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
+				"ComputeOnceRealClipAcceptance_LaneOnDefaultChain", LoadClipV210("tos_1920x800_24p", 72, clip, error), error))
+				return;
+			if (RealClip::Env("VP_COMPUTE_ONCE_BASELINE") == "1")
+				return;
+			ComputeOnceEnvGuard computeOnceEnv;
+			g_harnessWindowWidth = 1920;
+			g_harnessWindowHeight = 1080;
+			g_harnessDvFrames = clip;
+			const int frames = static_cast<int>(clip.size());
+			FramePlan plan;
+			plan.rateNumerator = 24000;
+			plan.rateDenominator = 1001;
+			plan.step = [frames](int n) { FrameStep f; f.content = n % frames; return f; };
+			plan.captureTimes = { 4.0 };
+
+			// Leg 1 - S-3a lane chain over the defaults. OD 11-29 (1): analysis_lane is OFF by default until camera
+			// acceptance, so this leg states analysis_lane=on (its only override); P-11 then demand-raises
+			// frame_analysis_store + ResyncExtension FrameSeal while skeleton_gpu_gap stays OFF.
+			const RunResult rDefault = Run(VideoFrameEncoding::V210, "gpu", 8.0, false, "[vpv.skeleton]\nanalysis_lane: on\n", false, &plan);
+			computeOnceEnv.Clear();
+			// SHOULD-10: verify analysis_lane genuinely started under analysis_lane: on (U6/U7 counted).
+			Assert::IsTrue(rDefault.presented, L"[default-chain] the clip was presented");
+			Assert::IsTrue(ComputeOnceUnitSeenInLastReport(rDefault.log, "U6"),
+				L"[default-chain] analysis_lane: on must start the lane and count lane-only unit U6");
+			Assert::IsTrue(ComputeOnceUnitSeenInLastReport(rDefault.log, "U7"),
+				L"[default-chain] analysis_lane: on must start the lane and count lane-only unit U7");
+			ParseAndAssertComputeOnceLeg(rDefault, "default-chain", "U3,U8,U10",
+				"== compute-once [default-chain] expected units: U3,U8,U10 (defaults + analysis_lane=on (OD 11-29 (1)) via S-3a + P-11 demand-raising; skeleton_gpu_gap=off)\n",
+				false);
+		}
+
+		// W6-2 (L-DET multi-clip real-clip replay suite): exercises real encoded clips from the
+		// configured real-clip manifest (RealClip::Manifest) across 24p film, dark animation, 59.94p
+		// native video, 3:2 pulldown, and 4K HDR10 PQ under explicit analysis_lane: on (OD 11-29 (1):
+		// lane is off by default until camera acceptance), asserting computed <= 1 per (frame, variant)
+		// (duplicates == 0) AND gpu-unattributed == 0, plus zero gaps / hidden copies.
+		// Emits `== ldet-replay ...` rows for tools/check_ldet_replay.py.
+		BEGIN_TEST_METHOD_ATTRIBUTE(LDETRealClipReplaySuite)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LDETRealClipReplaySuite)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("LDETRealClipReplaySuite")) return;
+
+			const RealClip::Manifest manifest = RealClip::Manifest::Load();
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
+				"LDETRealClipReplaySuite", manifest.Loaded(),
+				manifest.Loaded() ? std::string() : ("no clip manifest (" + manifest.error + ")")))
+				return;
+
+			struct ReplayClipCase
+			{
+				const char* name;
+				const char* clipId;
+				int width;
+				int height;
+				int rateNum;
+				int rateDen;
+				int decodeFrames;
+				double seconds;
+				double pqNits;
+				const char* expectUnits;
+			};
+			const ReplayClipCase cases[] = {
+				{ "tos_24p_1080p_sdr",       "tos_1920x800_24p",     1920, 1080, 24000, 1001, 64, 6.0,    0.0, "U3,U6,U7,U8,U10" },
+				{ "cosmos_24p_1080p_sdr",    "cosmos_1920x800_24p",  1920, 1080, 24000, 1001, 64, 6.0,    0.0, "U3,U6,U7,U8,U10" },
+				{ "meridian_60p_1080p_sdr",  "meridian_1920x800_60p",1920, 1080, 60000, 1001, 72, 5.0,    0.0, "U3,U6,U7,U8,U10" },
+				{ "tos_32pulldown_5994p_sdr","tos_32_5994p_3min",    1920, 1080, 60000, 1001, 72, 5.0,    0.0, "U3,U6,U7,U8,U10" },
+				{ "tos_4k_24p_hdr10",        "tos_1920x800_24p",     3840, 2160, 24000, 1001, 24, 5.0, 1000.0, "U3,U6,U7,U8,U10" },
+			};
+
+			const std::string clipFilter = RealClip::Env("VP_LDET_CLIPS");
+			// SLICE7-M-02: reject unknown/misspelled clip tokens in VP_LDET_CLIPS instead of silently ignoring them.
+			if (!clipFilter.empty())
+			{
+				for (size_t at = 0; at <= clipFilter.size();)
+				{
+					size_t end = clipFilter.find(',', at);
+					if (end == std::string::npos)
+						end = clipFilter.size();
+					const std::string token = clipFilter.substr(at, end - at);
+					if (!token.empty())
+					{
+						bool known = false;
+						for (const ReplayClipCase& c : cases)
+							if (token == c.name) { known = true; break; }
+						if (!known)
+							Assert::Fail((L"VP_LDET_CLIPS contains unknown clip token: " +
+								std::wstring(token.begin(), token.end())).c_str());
+					}
+					at = end + 1;
+				}
+			}
+			auto clipSelected = [&clipFilter](const char* name) {
+				if (clipFilter.empty())
+					return true;
+				for (size_t at = 0; at <= clipFilter.size();)
+				{
+					size_t end = clipFilter.find(',', at);
+					if (end == std::string::npos)
+						end = clipFilter.size();
+					if (clipFilter.substr(at, end - at) == name)
+						return true;
+					at = end + 1;
+				}
+				return false;
+			};
+
+			auto loadV210Scaled = [&manifest](const std::string& id, int w, int h, int maxFrames,
+				std::vector<std::vector<BYTE>>& out, std::string& error) -> bool {
+				const RealClip::Clip* clip = manifest.Find(id);
+				if (!clip)
+				{
+					error = "clip " + id + " not in manifest";
+					return false;
+				}
+				RealClip::Decoder decoder;
+				const std::string filter = "scale=" + std::to_string(w) + ":-2,pad=" + std::to_string(w) + ":" + std::to_string(h)
+					+ ":(ow-iw)/2:(oh-ih)/2:black,format=yuv422p10le";
+				if (!decoder.OpenRaw(manifest, *clip, filter, "yuv422p10le", error))
+					return false;
+				const size_t lumaBytes = static_cast<size_t>(w) * h * 2;
+				const size_t chromaBytes = static_cast<size_t>(w / 2) * h * 2;
+				const size_t rowBytes = static_cast<size_t>((w + 47) / 48) * 128;
+				std::vector<uint8_t> raw;
+				out.clear();
+				for (int i = 0; i < maxFrames && decoder.NextRaw(raw, lumaBytes + 2 * chromaBytes); ++i)
+				{
+					const uint16_t* Y = reinterpret_cast<const uint16_t*>(raw.data());
+					const uint16_t* U = reinterpret_cast<const uint16_t*>(raw.data() + lumaBytes);
+					const uint16_t* V = reinterpret_cast<const uint16_t*>(raw.data() + lumaBytes + chromaBytes);
+					std::vector<BYTE> frame(rowBytes * h, 0);
+					for (int y = 0; y < h; ++y)
+					{
+						uint32_t* row = reinterpret_cast<uint32_t*>(frame.data() + rowBytes * y);
+						const uint16_t* yl = Y + static_cast<size_t>(y) * w;
+						const uint16_t* ul = U + static_cast<size_t>(y) * (w / 2);
+						const uint16_t* vl = V + static_cast<size_t>(y) * (w / 2);
+						auto L = [&](int x) { return static_cast<uint32_t>(yl[(std::min)(x, w - 1)] & 0x3FF); };
+						auto Cb = [&](int x) { return static_cast<uint32_t>(ul[(std::min)(x, w / 2 - 1)] & 0x3FF); };
+						auto Cr = [&](int x) { return static_cast<uint32_t>(vl[(std::min)(x, w / 2 - 1)] & 0x3FF); };
+						for (int pack = 0; pack < (w + 5) / 6; ++pack)
+						{
+							const int x = pack * 6, c = pack * 3;
+							row[pack * 4 + 0] = Cb(c) | (L(x) << 10) | (Cr(c) << 20);
+							row[pack * 4 + 1] = L(x + 1) | (Cb(c + 1) << 10) | (L(x + 2) << 20);
+							row[pack * 4 + 2] = Cr(c + 1) | (L(x + 3) << 10) | (Cb(c + 2) << 20);
+							row[pack * 4 + 3] = L(x + 4) | (Cr(c + 2) << 10) | (L(x + 5) << 20);
+						}
+					}
+					out.push_back(std::move(frame));
+				}
+				decoder.Close();
+				if (out.empty())
+					error = "no frame decoded from " + id;
+				return !out.empty();
+			};
+
+			struct LdetEnvGuard
+			{
+				bool active = true;
+				LdetEnvGuard()
+				{
+					const std::wstring one = L"1";
+					SetHarnessEnvironment(L"VP_DEBUG_COMPUTE_ONCE", &one);
+					ComputeOnce::RefreshFromEnvironment();
+				}
+				void Clear()
+				{
+					if (active)
+					{
+						SetHarnessEnvironment(L"VP_DEBUG_COMPUTE_ONCE", nullptr);
+						ComputeOnce::RefreshFromEnvironment();
+						active = false;
+					}
+				}
+				~LdetEnvGuard() { Clear(); }
+			} computeOnceEnv;
+
+			int executed = 0;
+			int skipped = 0;
+			for (const ReplayClipCase& c : cases)
+			{
+				if (!clipSelected(c.name))
+					continue;
+				std::vector<std::vector<BYTE>> clip;
+				std::string error;
+				if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
+					(std::string("LDETRealClipReplaySuite:") + c.name).c_str(),
+					loadV210Scaled(c.clipId, c.width, c.height, c.decodeFrames, clip, error), error))
+				{
+					++skipped;
+					continue;
+				}
+
+				g_harnessDolbyVision = false;
+				g_harnessPqSourceNits = c.pqNits;
+				g_harnessWidth = c.width;
+				g_harnessHeight = c.height;
+				g_harnessWindowWidth = c.width;
+				g_harnessWindowHeight = c.height;
+				g_harnessDvFrames = std::move(clip);
+
+				const int frames = static_cast<int>(g_harnessDvFrames.size());
+				FramePlan plan;
+				plan.rateNumerator = c.rateNum;
+				plan.rateDenominator = c.rateDen;
+				plan.step = [frames](int n) { FrameStep f; f.content = n % frames; return f; };
+				plan.captureTimes = { c.seconds * 0.5 };
+
+				// Full lane-on config matching ComputeOnceRealClipAcceptance Leg 2 (OD 11-29 (1): lane defaults OFF until
+				// camera acceptance; enabling the full lane with skeleton_gpu_gap avoids the ungranted-lane B4 seam while
+				// exercising U3,U6,U7,U8,U10 across all 5 clips).
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", c.seconds, false,
+					"[vpv]\nresync_event: on\nframe_analysis_store: on\n[vpv.skeleton]\nanalysis_lane: on\nskeleton_gpu_gap: after_render\nanalysis_lane_chunk_us: 4000\n", false, &plan);
+				g_harnessDvFrames.clear();
+				++executed;
+
+				size_t from = r.log.size();
+				for (size_t i = 0; i < r.log.size(); ++i)
+					if (r.log[i].find("Compute-once report (") != std::string::npos)
+						from = i;
+				std::string summary;
+				for (size_t i = from; i < r.log.size(); ++i)
+				{
+					const std::string& l = r.log[i];
+					if (l.find("Compute-once summary ") != std::string::npos)
+						summary = l;
+					if (l.find("Compute-once DUPLICATE ") != std::string::npos || l.find("Compute-once HIDDEN-COPY ") != std::string::npos
+						|| l.find("Compute-once gap ") != std::string::npos || l.find("Compute-once gpu UNATTRIBUTED ") != std::string::npos
+						|| l.find("Compute-once gpu HIDDEN-COPY ") != std::string::npos || l.find("Compute-once unit ") != std::string::npos)
+					{
+						Logger::WriteMessage(("   [" + std::string(c.name) + "] " + l + (l.empty() || l.back() != '\n' ? "\n" : "")).c_str());
+					}
+				}
+
+				auto field = [&summary](const char* name) {
+					const std::string key = std::string(" ") + name + " ";
+					const size_t at = summary.find(key);
+					return at == std::string::npos ? -1LL : std::atoll(summary.c_str() + at + key.size());
+				};
+				const long long duplicates = field("duplicates");
+				const long long unattributed = field("gpu-unattributed");
+				const long long passes = field("gpu-passes");
+				const long long gaps = field("gaps");
+				const long long hidden = field("hidden-copies");
+				const long long gpuHidden = field("gpu-hidden-copies");
+				const long long rulesMatched = field("gpu-rules-matched");
+
+				const std::string expect = RealClip::Env("VP_COMPUTE_ONCE_EXPECT").empty()
+					? std::string(c.expectUnits) : RealClip::Env("VP_COMPUTE_ONCE_EXPECT");
+				std::string missing;
+				std::string checkedList;
+				size_t checkedUnits = 0;
+				for (size_t at = 0; at <= expect.size();)
+				{
+					size_t end = expect.find(',', at);
+					if (end == std::string::npos)
+						end = expect.size();
+					std::string unit = expect.substr(at, end - at);
+					at = end + 1;
+					const size_t first = unit.find_first_not_of(" \t\r\n");
+					if (first == std::string::npos)
+						continue;
+					unit = unit.substr(first, unit.find_last_not_of(" \t\r\n") - first + 1);
+					++checkedUnits;
+					checkedList += (checkedList.empty() ? "" : ",") + unit;
+					bool seen = false;
+					for (size_t i = from; i < r.log.size() && !seen; ++i)
+						seen = r.log[i].find("Compute-once unit " + unit + " variant ") != std::string::npos;
+					if (!seen)
+						missing += (missing.empty() ? "" : ",") + unit;
+				}
+
+				const std::string hdrTag = c.pqNits > 0.0 ? ("pq" + std::to_string(static_cast<int>(c.pqNits))) : std::string("sdr");
+				Logger::WriteMessage(("== ldet-replay clip=" + std::string(c.name)
+					+ " source=" + std::string(c.clipId)
+					+ " dims=" + std::to_string(c.width) + "x" + std::to_string(c.height)
+					+ " rate=" + std::to_string(c.rateNum) + "/" + std::to_string(c.rateDen)
+					+ " hdr=" + hdrTag
+					+ " presented=" + std::string(r.presented ? "yes" : "NO")
+					+ " duplicates=" + std::to_string(duplicates)
+					+ " gpu-unattributed=" + std::to_string(unattributed)
+					+ " gpu-passes=" + std::to_string(passes)
+					+ " gaps=" + std::to_string(gaps)
+					+ " hidden-copies=" + std::to_string(hidden)
+					+ " gpu-hidden-copies=" + std::to_string(gpuHidden)
+					+ " gpu-rules-matched=" + std::to_string(rulesMatched)
+					+ " expected=" + (checkedList.empty() ? std::string("none") : checkedList)
+					+ " missing=" + (missing.empty() ? std::string("none") : missing) + "\n").c_str());
+
+				const std::string tagStr = std::string("[") + c.name + "] ";
+				const std::wstring wTag(tagStr.begin(), tagStr.end());
+				Assert::IsTrue(checkedUnits > 0u, (wTag + L"VP_COMPUTE_ONCE_EXPECT produced 0 valid expected units").c_str());
+				Assert::IsTrue(r.presented, (wTag + L"clip must present frames").c_str());
+				Assert::IsFalse(summary.empty(), (wTag + L"missing Compute-once summary in log").c_str());
+				Assert::IsTrue(passes > 0, (wTag + L"GPU attribution must see >0 passes").c_str());
+				Assert::IsTrue(rulesMatched > 0, (wTag + L"GPU attribution rules must match >0 passes").c_str());
+				Assert::IsTrue(missing.empty(), (wTag + L"expected units missing: " + std::wstring(missing.begin(), missing.end())).c_str());
+				Assert::AreEqual(0LL, duplicates, (wTag + L"computed <= 1 per (frame, variant) violated (duplicates > 0)").c_str());
+				Assert::AreEqual(0LL, unattributed, (wTag + L"gpuUnattributed must be 0").c_str());
+				Assert::AreEqual(0LL, gaps, (wTag + L"Compute-once gaps must be 0").c_str());
+				Assert::AreEqual(0LL, hidden, (wTag + L"CPU hidden-copies must be 0").c_str());
+				Assert::AreEqual(0LL, gpuHidden, (wTag + L"GPU hidden-copies must be 0").c_str());
+			}
+			computeOnceEnv.Clear();
+			if (executed == 0)
+			{
+				Assert::IsTrue(skipped > 0, L"VP_LDET_CLIPS matched no clips and no SKIP-NO-FOOTAGE occurred");
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(EntranceOnceRealClipAcceptance)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EntranceOnceRealClipAcceptance)
+		{
+			const HarnessScope harnessScope;
+			// B3 acceptance on a real film clip (ADR-0024), 24p in the display's rate with interpolation
+			// (the timeline: B3's main case), entrance stages that change the picture (re-base to 720,
+			// VP deband on, detail pulse on by default), the output captured at 1920x1080:
+			//   1 identity: a still real frame - every capture (pictures between frames included) is
+			//     byte-identical to the plain processed frame (interpolation off), B3 on;
+			//   2 continuity: B processed ahead IS B drawn as A (B's own field ahead; the draw never
+			//     recomputes A), no fallback;
+			//   5 grain: the captures' high-band energy with B3 on is at least 90% of B3 off;
+			//   6 cost: input-side runs per source frame drop (reported; target 2-3x);
+			//   8 signal: interpolation off, B3 on is byte-identical to B3 off (the ring's copy exact).
+			if (!RequireHardwareOrSkip("EntranceOnceRealClipAcceptance")) return;
+			std::vector<std::vector<BYTE>> clip;
+			std::string error;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage,
+				"EntranceOnceRealClipAcceptance", LoadClipV210("tos_1920x800_24p", 72, clip, error), error))
+				return;
+			wchar_t tempPath[MAX_PATH] = {};
+			GetTempPathW(MAX_PATH, tempPath);
+			const std::wstring shots = std::wstring(tempPath) + L"vp-b3-acceptance";
+			CreateDirectoryW(shots.c_str(), nullptr);
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			g_harnessWindowWidth = 1920;
+			g_harnessWindowHeight = 1080;
+			const std::string stages = "source_resolution: 720\ndeband_vp: on\n[vprenderer.Default]\ndithering: off\ndeband: off\n";
+			const std::string on = "[vpv]\npipeline_entrance_once: on\n";
+			const std::string off = "[vpv]\npipeline_entrance_once: off\n";   // explicit: never overridden by VP_TEST_ENTRANCE_ONCE
+			std::string failures;
+			const int frames = static_cast<int>(clip.size());
+			g_harnessQueueTarget = 5;   // C queued for B's field ahead (the delay budget's look-ahead)
+			auto motionPlan = [frames]() {
+				FramePlan p;
+				p.rateNumerator = 24000;
+				p.rateDenominator = 1001;
+				p.step = [frames](int n) { FrameStep f; f.content = n % frames; return f; };
+				p.captureTimes = { 3.0, 4.0, 5.0, 6.0, 7.0 };
+				return p; };
+			// 5 + 6 (+2): motion, B3 off then on.
+			double band[2] = { 0.0, 0.0 };
+			EntranceCost cost[2];
+			for (int b3 = 0; b3 < 2; ++b3)
+			{
+				g_harnessDvFrames = clip;
+				FramePlan plan = motionPlan();
+				// film = false: interpolation's timeline at 23.976 (the de-judder profile would take the
+				// rendered warp instead: B3 has nothing to do there).
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 8.0, false, "interpolation: auto\ndejudder_strength: 0\n" + stages + (b3 ? on : off), false, &plan);
+				double sum = 0.0;
+				int n = 0;
+				for (const std::string& json : r.captureMetadataList)
+				{
+					const double e = CaptureHighBand(json);
+					if (e > 0.0) { sum += e; ++n; }
+				}
+				band[b3] = n ? sum / n : 0.0;
+				cost[b3] = ReadEntranceCost(r);
+				{
+					std::ofstream dump(std::wstring(shots) + (b3 ? L"\\b3-motion-on.log" : L"\\b3-motion-off.log"), std::ios::trunc);
+					for (const std::string& logLine : r.log) dump << logLine;
+				}
+				for (const std::string& logLine : r.log)
+					if (logLine.find("nterpolat") != std::string::npos || logLine.find("De-judder:") != std::string::npos ||
+						logLine.find("Motion engine") != std::string::npos || logLine.find("Pipeline:") != std::string::npos)
+						Logger::WriteMessage(("   " + logLine).c_str());
+				const EntranceOnceCounters k = ReadEntranceOnce(r);
+				char line[400];
+				snprintf(line, sizeof(line), "== real clip motion, B3 %s: presented %s, captures %d, high band %.3f, input-side runs %llu for %llu source frames; "
+					"B3 A %llu, B ahead %llu, pictures %llu, fallbacks %llu; %s\n", b3 ? "on" : "off", r.presented ? "yes" : "NO", n, band[b3],
+					cost[b3].runs, cost[b3].frames, k.a, k.b, k.pictures, k.fallbacks, r.fallbacksStatus.c_str());
+				Logger::WriteMessage(line);
+				if (!r.presented) failures += std::string("motion B3 ") + (b3 ? "on" : "off") + ": not presented; ";
+				if (n == 0) failures += std::string("motion B3 ") + (b3 ? "on" : "off") + ": no capture; ";
+				if (b3)
+				{
+					if (!k.found || k.pictures == 0) failures += "motion B3 on: no picture from the processed planes; ";
+					if (r.fallbacksStatus.find("entrance once") != std::string::npos)
+						failures += "motion B3 on: fell back (" + r.fallbacksStatus + "); ";
+					// 2: the draw found B's A made ahead (the input side once per source frame).
+					// Audit HIGH 1/2: start-up fallbacks only, and the stateful history never restarted.
+					if (k.found && k.fallbackFrames > 3)
+						failures += "motion B3 on: " + std::to_string(k.fallbackFrames) + " fallback frames (start-up allows 3; " +
+							std::to_string(k.fallbacks) + " per-picture); ";
+					if (k.found && k.breaks > 0)
+						failures += "motion B3 on: " + std::to_string(k.breaks) + " stateful history breaks; ";
+					if (k.found && k.b > 10 && k.a * 10 > k.b)
+						failures += "motion B3 on: B ahead was not B's A (A " + std::to_string(k.a) + ", B " + std::to_string(k.b) + "); ";
+				}
+			}
+			if (band[0] > 0.0 && band[1] < 0.9 * band[0])
+				failures += "grain: high band " + std::to_string(band[1]) + " with B3 vs " + std::to_string(band[0]) + " without (below 90%); ";
+			if (cost[0].found && cost[1].found && cost[0].frames > 0 && cost[1].frames > 0)
+			{
+				const double off = static_cast<double>(cost[0].runs) / cost[0].frames, onRuns = static_cast<double>(cost[1].runs) / cost[1].frames;
+				char line[200];
+				snprintf(line, sizeof(line), "== input-side runs per source frame: B3 off %.2f, on %.2f (%.2fx lower)\n", off, onRuns, onRuns > 0.0 ? off / onRuns : 0.0);
+				Logger::WriteMessage(line);
+				if (!(onRuns < off))
+					failures += "cost: input-side runs per source frame did not drop; ";
+			}
+			else
+				failures += "cost: the counters were not logged; ";
+			// 1 + 8: a still real frame, captured four times in each of three runs - B3 off and on
+			// without motion pictures (the plain processed frame), and B3 on with interpolation. The
+			// stages that change the picture without temporal state (re-base, VP deband) - the plain
+			// frame must be deterministic for an identity criterion; the runs check that first.
+			{
+				g_harnessDvFrames = { clip[clip.size() / 2] };
+				// The VP debander's threshold follows the source readings (bitrate quality), which move
+				// over a run: re-base alone gives a deterministic plain frame.
+				const std::string stillStages = "source_resolution: 720\ndeband_vp: off\ndetail_pulse_stabilise: off\n"
+					"[vprenderer.Default]\ndithering: off\ndeband: off\ntemporal_dither: off\ncnn_residual_stabilise: off\nssim_residual_stabilise: off\nadaptive_upscale: off\nadaptive_downscale: off\n";
+				auto hashesOf = [&](const std::string& extra) {
+					FramePlan plan;
+					plan.rateNumerator = 24000;
+					plan.rateDenominator = 1001;
+					plan.step = [](int) { FrameStep f; f.content = 0; return f; };
+					plan.captureTimes = { 3.6, 4.2, 4.8, 5.4 };   // after the start-up settling (~3 s)
+					const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 6.5, false, extra, false, &plan);
+					{
+						static int runIndex = 0;
+						std::ofstream dump(std::wstring(shots) + L"\\b3-still-" + std::to_wstring(runIndex++ % 4) + L".log", std::ios::trunc);
+						for (const std::string& logLine : r.log) dump << logLine;
+						for (const std::string& json : r.captureMetadataList) dump << "CAPTURE " << json << "\n";
+					}
+					std::set<std::string> hashes;
+					for (const std::string& json : r.captureMetadataList)
+					{
+						RunResult one;
+						one.captureMetadata = json;
+						const std::string hsh = CaptureHash(one);
+						if (!hsh.empty()) hashes.insert(hsh);
+					}
+					return hashes; };
+				auto list = [](const std::set<std::string>& hashes) {
+					std::string out;
+					for (const std::string& hsh : hashes) out += hsh.substr(0, 12) + " ";
+					return out.empty() ? std::string("none ") : out; };
+				const std::set<std::string> plainOff = hashesOf("interpolation: off\n" + stillStages + off);
+				const std::set<std::string> plainOn = hashesOf("interpolation: off\n" + stillStages + on);
+				const std::set<std::string> motionOn = hashesOf("interpolation: auto\n" + stillStages + on);
+				// Reference (reported): today's motion path (B3 off) on the same still.
+				const std::set<std::string> motionOff = hashesOf("interpolation: auto\n" + stillStages + off);
+				Logger::WriteMessage(("== still real frame: interpolation B3 off " + list(motionOff) + "\n").c_str());
+				Logger::WriteMessage(("== still real frame: plain B3 off " + list(plainOff) + "| plain B3 on " + list(plainOn) +
+					"| interpolation B3 on " + list(motionOn) + "\n").c_str());
+				if (plainOff.empty() || plainOn.empty() || motionOn.empty())
+					failures += "still: a capture is missing; ";
+				else if (plainOff.size() != 1)
+					failures += "still: the plain processed frame is not deterministic with B3 off (" + list(plainOff) + "); ";
+				else
+				{
+					if (plainOn != plainOff)
+						failures += "still: B3 on differs from B3 off without motion pictures (criterion 8); ";
+					// Criterion 1 at the output: the timeline's pictures between frames differ from the
+					// plain draws by 1 code in ~0.01% of pixels WITH B3 OFF TOO (downstream of the entrance;
+					// docs/design 3.8c), so the output comparison is reported, and criterion 1 is asserted
+					// at B3's own boundary (EntranceOnceInterpolatorIsExactOnStillOrInvalidVectors).
+					if (motionOn != plainOff)
+						Logger::WriteMessage(("   still: timeline pictures differ from the plain frame at the output (B3 on "
+							+ std::to_string(motionOn.size()) + " hashes; B3 off " + std::to_string(motionOff.size()) + " hashes, same behaviour)\n").c_str());
+				}
+			}
+			g_harnessDvFrames.clear();
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
+			Assert::IsTrue(failures.empty(), std::wstring(failures.begin(), failures.end()).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(InterpolationRunsAtAMeasuredRateMismatch)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(InterpolationRunsAtAMeasuredRateMismatch)
+		{
+			const HarnessScope harnessScope;
+			// auto at a non-integer ratio interpolates (the estimate runs for a video-rate
+			// source); at the display's own rate it passes through; off logs nothing.
+			if (!RequireHardwareOrSkip("InterpolationRunsAtAMeasuredRateMismatch")) return;
+			const double display = HarnessMonitorHz();
+			{
+				const FramePlan plan = RatePlan(display * 5.0 / 6.0);
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 4.0, false, "interpolation: auto\n", false, &plan);
+				ReportInterpolation("mismatch, auto", r);
+				Assert::IsTrue(r.presented, (L"mismatch: frames presented\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("Interpolation: interpolating"), (L"mismatch: interpolating\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("De-judder: motion estimated"), (L"mismatch: the motion estimated for the video source\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Interpolation: failed"), (L"mismatch: no interpolation failure\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("extra render failed") || r.Logged("extra present failed"), (L"mismatch: no render failure\n" + r.Tail()).c_str());
+			}
+			{
+				const FramePlan plan = RatePlan(display);
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 3.0, false, "interpolation: auto\n", false, &plan);
+				ReportInterpolation("display rate, auto", r);
+				Assert::IsTrue(r.Logged("Interpolation: whole ratio: passes through"), (L"1:1: untouched\n" + r.Tail()).c_str());
+				// vector_demand: the analysis consumers may estimate; VP synthesises nothing at 1:1.
+				const std::string synthesis = r.VpMotionSynthesisViolations();
+				Assert::IsTrue(synthesis.empty(), (L"1:1: no VP motion synthesis: " + std::wstring(synthesis.begin(), synthesis.end()) + L"\n" + r.Tail()).c_str());
+			}
+			{
+				const FramePlan plan = RatePlan(display * 5.0 / 6.0);
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 3.0, false, "", false, &plan);
+				// Anchor: the run presented and its log was captured (the GPU capture path ran).
+				Assert::IsTrue(r.presented, (L"off: frames presented\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("Capture path gpu: V210 unpacked on the GPU"), (L"off: the run's log is there\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Interpolation:"), (L"off by default\n" + r.Tail()).c_str());
+				const std::string synthesis = r.VpMotionSynthesisViolations();
+				Assert::IsTrue(synthesis.empty(), (L"off: no VP motion synthesis: " + std::wstring(synthesis.begin(), synthesis.end()) + L"\n" + r.Tail()).c_str());
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(InterpolationLowLatencyFromTheFirstFrame)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(InterpolationLowLatencyFromTheFirstFrame)
+		{
+			const HarnessScope harnessScope;
+			// Zero queue / low latency: never interpolate, never wait for B (today's output),
+			// from the first frame (the queue profile applied before Build, as the app does).
+			if (!RequireHardwareOrSkip("InterpolationLowLatencyFromTheFirstFrame")) return;
+			const FramePlan plan = RatePlan(HarnessMonitorHz() * 5.0 / 6.0);
+			g_harnessApplySnapshot = true;
+			g_harnessQueueTarget = 1;   // as the profile's target_frames 1 (the harness overrides the snapshot's target)
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 4.0, false,
+				"interpolation: auto\n[queue.Low_Latency]\nqueue_size: 4\ntarget_frames: 1\n", false, &plan);
+			g_harnessQueueTarget = 0;
+			g_harnessApplySnapshot = false;
+			ReportInterpolation("low latency", r);
+			Assert::IsTrue(r.presented, (L"frames presented\n" + r.Tail()).c_str());
+			Assert::IsTrue(r.Logged("Interpolation: low-latency queue"), (L"off in low latency\n" + r.Tail()).c_str());
+			Assert::IsFalse(r.Logged("Interpolation: interpolating"), (L"never interpolating\n" + r.Tail()).c_str());
+			Assert::IsFalse(r.Logged("Motion ahead: engaged"), (L"no look-ahead\n" + r.Tail()).c_str());
+			// interpolated=1 lines come from the live extras planner (on screen only); off screen the
+			// anchor is the capture path's line, so the negative checks read a real log.
+			Assert::IsTrue(r.Logged("Capture path gpu: V210 unpacked on the GPU"), (L"the run's log is there\n" + r.Tail()).c_str());
+			Assert::IsFalse(r.Logged("interpolated=1"), (L"no interpolated picture\n" + r.Tail()).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(InterpolationStreamFaultsFallBackAndRecover)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(InterpolationStreamFaultsFallBackAndRecover)
+		{
+			const HarnessScope harnessScope;
+			// Missed frames and a resync during interpolation: the vectors are invalidated
+			// (MotionValidity), the interpolator holds, and it estimates again on a fresh pair.
+			if (!RequireHardwareOrSkip("InterpolationStreamFaultsFallBackAndRecover")) return;
+			const double source = HarnessMonitorHz() * 5.0 / 6.0;
+			auto after = [](const RunResult& r, const std::string& marker, const std::string& text)
+			{
+				bool seen = false;
+				for (const std::string& line : r.log)
+				{
+					if (line.find(marker) != std::string::npos) seen = true;
+					else if (seen && line.find(text) != std::string::npos) return true;
+				}
+				return false;
+			};
+			{
+				FramePlan plan = RatePlan(source);
+				plan.step = [](int n) { FrameStep f; f.content = n; f.send = !(n == 80 || n == 81 || (n >= 120 && n <= 122)); return f; };
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 5.0, false, "interpolation: auto\n", false, &plan);
+				ReportInterpolation("missed frames", r);
+				Assert::IsTrue(r.Logged("capture missed"), (L"missed: counted\n" + r.Tail()).c_str());
+				Assert::IsTrue(after(r, "capture missed", "motion invalidated"), (L"missed: vectors invalidated\n" + r.Tail()).c_str());
+				Assert::IsTrue(after(r, "motion invalidated", "De-judder: estimating again"), (L"missed: recovers\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Interpolation: failed"), (L"missed: no failure\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.presented);
+			}
+			{
+				FramePlan plan = RatePlan(source);
+				plan.resetAtSeconds = 2.0;
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 5.0, false, "interpolation: auto\n", false, &plan);
+				ReportInterpolation("resync", r);
+				Assert::IsTrue(r.Logged("motion invalidated (resync"), (L"resync: released\n" + r.Tail()).c_str());
+				Assert::IsTrue(after(r, "motion invalidated (resync", "De-judder: estimating again"), (L"resync: recovers\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.presented);
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(InterpolationIsExclusiveWithSmoothMotion)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(InterpolationIsExclusiveWithSmoothMotion)
+		{
+			const HarnessScope harnessScope;
+			// One motion engine (owner 2026-10-15): with libplacebo's smooth motion selected,
+			// VP's interpolation and de-judder stay off. Analysis vectors may still run for the
+			// source analysis consumers (vector_demand, owner-agreed exception); the output dither
+			// falls back while smooth motion owns the output.
+			if (!RequireHardwareOrSkip("InterpolationIsExclusiveWithSmoothMotion")) return;
+			const FramePlan plan = RatePlan(HarnessMonitorHz() * 5.0 / 6.0);
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 4.0, false,
+				"interpolation: auto\n[vprenderer.motion]\nmotion_engine: smooth_motion\nsmooth_motion: always\n", false, &plan);
+			ReportInterpolation("smooth motion selected", r);
+			Assert::IsTrue(r.presented, (L"frames presented\n" + r.Tail()).c_str());
+			Assert::IsTrue(r.Logged("Motion engine: libplacebo smooth motion"), (L"smooth motion is the engine\n" + r.Tail()).c_str());
+			Assert::IsFalse(r.Logged("Interpolation: interpolating"), (L"VP's interpolation off\n" + r.Tail()).c_str());
+			const std::string synthesis = r.VpMotionSynthesisViolations();
+			Assert::IsTrue(synthesis.empty(), (L"no VP motion synthesis under smooth motion: " + std::wstring(synthesis.begin(), synthesis.end()) + L"\n" + r.Tail()).c_str());
+			// The output dither is never among the served consumers while smooth motion runs (it may only
+			// appear in the "... without vectors (...)" part of the status line).
+			bool ditherServed = false;
+			for (const std::string& line : r.log)
+			{
+				const size_t at = line.find("Vector engine: on (forward) for ");
+				if (at == std::string::npos) continue;
+				const size_t servedEnd = line.find(';', at);
+				const std::string served = line.substr(at, servedEnd == std::string::npos ? std::string::npos : servedEnd - at);
+				ditherServed |= served.find("output dither") != std::string::npos;
+			}
+			Assert::IsFalse(ditherServed, (L"the output dither is not served under smooth motion\n" + r.Tail()).c_str());
+			Assert::IsTrue(r.presented);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(InterpolationTimelineAtEveryRatio)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(InterpolationTimelineAtEveryRatio)
+		{
+			const HarnessScope harnessScope;
+			// Stage B: the per-refresh timeline engages above and below 1 (5/6 and 6/5 of the
+			// display rate: 50p on 60 Hz, 60p on 50 Hz, whatever the display); below 1 it skips
+			// source frames instead of letting drift correction drop them; no failures.
+			if (!RequireHardwareOrSkip("InterpolationTimelineAtEveryRatio")) return;
+			const double display = HarnessMonitorHz();
+			struct Case { double factor; const char* name; bool skips; };
+			for (const Case& c : { Case{ 5.0 / 6.0, "slower than the display", false }, Case{ 6.0 / 5.0, "faster than the display", true },
+				Case{ 0.4, "film-like rate without the de-judder", false } })
+			{
+				const FramePlan plan = RatePlan(display * c.factor);
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 5.0, false, "interpolation: auto\n", false, &plan);
+				ReportInterpolation(c.name, r);
+				const std::wstring name(c.name, c.name + strlen(c.name));
+				Assert::IsTrue(r.presented, (name + L": frames presented\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("Interpolation: interpolating"), (name + L": interpolating\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("Interpolation timeline: engaged"), (name + L": the timeline engaged\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("Interpolation timeline: pictures"), (name + L": pictures between frames\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Interpolation: failed"), (name + L": no failure\n" + r.Tail()).c_str());
+				Assert::AreEqual(c.skips, r.Logged("first source frame skipped"),
+					(name + (c.skips ? L": source frames skipped\n" : L": no source frame skipped\n") + r.Tail()).c_str());
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(InterpolationGapFillPairsAcrossMissedFrames)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(InterpolationGapFillPairsAcrossMissedFrames)
+		{
+			const HarnessScope harnessScope;
+			// interpolation_fill_gaps: on - a pair across one or two missed capture frames
+			// (the timeline spans them); off (default) - no pair across the gap.
+			if (!RequireHardwareOrSkip("InterpolationGapFillPairsAcrossMissedFrames")) return;
+			const double source = HarnessMonitorHz() * 5.0 / 6.0;
+			// Gate fix 2026-10-17: the gaps sit after the warm-up. Every Run builds a new renderer
+			// whose shader cache starts empty (the test host has no persistent cache file), so the
+			// first interpolated pictures compile their shaders: 0.2-0.6 s per HLSL shader here, up
+			// to 2.9 s of render stall with a CPU build running beside it, ending in a backlog flush
+			// that invalidates the vectors. The old gaps (frames 90 and 150-151, 1.8 s and 3.1 s)
+			// fell inside that window, so the pair was never made - on the base build too (3 of 3
+			// runs failed under load, integration 2 of 3). At 5.0 s and 6.5 s they test the pairing.
+			const int gapA = static_cast<int>(source * 5.0), gapB = static_cast<int>(source * 6.5);
+			for (const bool fill : { true, false })
+			{
+				FramePlan plan = RatePlan(source);
+				plan.step = [gapA, gapB](int n) { FrameStep f; f.content = n; f.send = !(n == gapA || (n >= gapB && n <= gapB + 1)); return f; };
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 8.5, false,
+					std::string("interpolation: auto\ninterpolation_fill_gaps: ") + (fill ? "on" : "off") + "\n", false, &plan);
+				ReportInterpolation(fill ? "gap fill on" : "gap fill off", r);
+				Assert::IsTrue(r.Logged("capture missed"), (L"the gaps were counted\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Interpolation: failed"), (L"no failure\n" + r.Tail()).c_str());
+				Assert::AreEqual(fill, r.Logged("Interpolation: gap pair across"),
+					(std::wstring(fill ? L"on: gap pairs made\n" : L"off: no gap pair\n") + r.Tail()).c_str());
+				Assert::IsTrue(r.presented);
+			}
+		}
+
+		// Bug hunt 3 F4 (owner 2026-10-18): hiccup repair on a video-rate source with a de-judder
+		// profile (strength 0.5: the de-judder idles there, IneligibleCadence) keeps the motion
+		// engine loaded and idle: the second gap pair does not create it again. Reports the
+		// creation count and the render_ms of the frames around each gap (frame pacing trace).
+		BEGIN_TEST_METHOD_ATTRIBUTE(H3IdleMotionEngineKeptAcrossHiccups)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(H3IdleMotionEngineKeptAcrossHiccups)
+		{
+			RunH3IdleMotionEngineKeptAcrossHiccups("H3IdleMotionEngineKeptAcrossHiccups", "");
+		}
+
+		// W2-C1 (C1-4): the same with detail pulse off (a reuse-only consumer gone): the warm-up and the kept engine come from hiccup
+		// repair, a starter, not from a reuse-only want. Same assertions.
+		BEGIN_TEST_METHOD_ATTRIBUTE(H3IdleMotionEngineKeptAcrossHiccupsDetailPulseOff)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(H3IdleMotionEngineKeptAcrossHiccupsDetailPulseOff)
+		{
+			RunH3IdleMotionEngineKeptAcrossHiccups("H3IdleMotionEngineKeptAcrossHiccupsDetailPulseOff", "detail_pulse_stabilise: off\n");
+		}
+
+		static void RunH3IdleMotionEngineKeptAcrossHiccups(const char* name, const char* extraSettings)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip(name)) return;
+			const double source = HarnessMonitorHz();
+			const int gapA = static_cast<int>(source * 5.0), gapB = static_cast<int>(source * 6.5);
+			FramePlan plan = RatePlan(source);
+			plan.step = [gapA, gapB](int n) { FrameStep f; f.content = n; f.send = !(n == gapA || n == gapB); return f; };
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 8.5, false,
+				std::string("dejudder_strength: 0.5\ninterpolation: off\ninterpolation_fill_gaps: on\n") + extraSettings, false, &plan);
+			int creates = 0, pairs = 0, idleReleases = 0, stallsAfterGap = 0;
+			bool loadedBeforeGap = false;
+			for (const std::string& line : r.log)
+			{
+				if (line.find("Motion engine: loaded idle") != std::string::npos && pairs == 0)
+				{
+					loadedBeforeGap = true;
+					Logger::WriteMessage(("  " + line + "\n").c_str());
+				}
+				if (pairs > 0 && line.find("Alpha backlog recovery") != std::string::npos && line.find("render_stall") != std::string::npos)
+					++stallsAfterGap;
+				if (line.find("Motion engine: created") != std::string::npos) { ++creates; Logger::WriteMessage(("  " + line + "\n").c_str()); }
+				if (line.find("gap pair across") != std::string::npos) { ++pairs; Logger::WriteMessage(("  " + line + "\n").c_str()); }
+				if (line.find("Motion engine: released while idle") != std::string::npos) ++idleReleases;
+				if (line.find("De-judder:") != std::string::npos && line.find("strength") != std::string::npos)
+					Logger::WriteMessage(("  " + line + "\n").c_str());
+			}
+			char text[200];
+			snprintf(text, sizeof(text), "H3-F4 source %.3f Hz: gap pairs %d, motion engine created %d time(s), idle releases %d, "
+				"loaded before the first gap %d, render-stall flushes after it %d\n",
+				source, pairs, creates, idleReleases, loadedBeforeGap ? 1 : 0, stallsAfterGap);
+			Logger::WriteMessage(text);
+			if (pairs < 2)   // the evidence when a gap was not paired
+			for (const std::string& line : r.log)
+				if (line.find("missed") != std::string::npos || line.find("gap") != std::string::npos ||
+					line.find("flush") != std::string::npos || line.find("Interpolation") != std::string::npos ||
+					line.find("De-judder:") != std::string::npos || line.find("backlog") != std::string::npos ||
+					line.find("discontinu") != std::string::npos || line.find("not paired") != std::string::npos)
+					Logger::WriteMessage(("  | " + line + "\n").c_str());
+			Assert::IsTrue(r.presented, (L"presented\n" + r.Tail()).c_str());
+			Assert::IsTrue(pairs >= 2, HarnessWide(std::string("both gaps paired\n") + text).c_str());
+			Assert::AreEqual(1, creates, HarnessWide(std::string("created once, kept idle between the gaps\n") + text).c_str());
+			Assert::AreEqual(0, idleReleases, HarnessWide(std::string("no low-memory release\n") + text).c_str());
+			Assert::IsTrue(loadedBeforeGap, HarnessWide(std::string("loaded idle at the source's start, before any gap\n") + text).c_str());
+		}
+
+		// Bug hunt 3 F7 (opt-in, VP_TEST_H3_LOOKAHEAD=1, hardware): the automatic active-picture
+		// look-ahead's cost, measured. 4K 59.94 P010 (the CPU formatter), letterboxed 2.39 with the
+		// automatic crop on the scope screen and the classic subtitles, queue target 5: the key
+		// absent (automatic: 4 frames) against an explicit 0. Reports lookahead_avg_ms /
+		// lookahead_max_ms from the renderer's pre-render timing lines; asserts only that both ran.
+		BEGIN_TEST_METHOD_ATTRIBUTE(H3LookaheadCostCropSubtitle4K)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(H3LookaheadCostCropSubtitle4K)
+		{
+			const HarnessScope harnessScope;
+			char* opt = nullptr;
+			size_t optLength = 0;
+			const bool legacyOpt = _dupenv_s(&opt, &optLength, "VP_TEST_H3_LOOKAHEAD") == 0 && opt && std::string(opt) == "1";
+			std::free(opt);
+			const bool optIn = HardwarePrerequisites::BenchOptedIn() || legacyOpt;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
+				"H3LookaheadCostCropSubtitle4K", optIn, "set VP_TEST_BENCH=1 (or VP_TEST_H3_LOOKAHEAD=1)")) return;
+			if (!RequireHardwareOrSkip("H3LookaheadCostCropSubtitle4K")) return;
+			g_harnessWidth = 3840;
+			g_harnessHeight = 2160;
+			g_harnessBarRows = 276;
+			g_harnessQueueTarget = 5;
+			const std::string extra = "[vprenderer.viewport]\nscreen_aspect: 2.35:1\nautomatic_crop: true\n"
+				"[vprenderer.subtitles.Classic]\ntype: classic\n";
+			auto number = [](const std::string& line, const std::string& key) -> double {
+				const size_t at = line.find(key + "=");
+				return at == std::string::npos ? -1.0 : std::atof(line.c_str() + at + key.size() + 1);
+			};
+			struct PassStats
+			{
+				bool presented = false;
+				int lookaheadDepth = 0;
+				int windows = 0;
+				double avgMs = 0.0;
+				double maxMs = 0.0;
+			};
+			PassStats stats[2];
+			std::string summary = "H3-F7 active-picture look-ahead cost (4K 59.94 P010, crop + subtitles, target 5):\n";
+			for (int pass = 0; pass < 2; ++pass)
+			{
+				const bool automatic = pass == 0;
+				g_harnessActivePictureLookahead = automatic ?
+					static_cast<int>(QueueLookahead::ResolveActivePictureLookahead(false, 0, false, 5, 32)) : 0;
+				g_harnessLookaheadAutomatic = automatic;
+				const RunResult r = Run(VideoFrameEncoding::V210, "standard", 12.0, false, extra);
+				double avgSum = 0.0, maxMs = 0.0;
+				int windows = 0;
+				for (const std::string& line : r.log)
+					if (line.find("Alpha pre-render timing:") != std::string::npos)
+					{
+						const double avg = number(line, "lookahead_avg_ms"), peak = number(line, "lookahead_max_ms");
+						if (avg >= 0.0) { avgSum += avg; ++windows; }
+						if (peak > maxMs) maxMs = peak;
+					}
+				stats[pass].presented = r.presented;
+				stats[pass].lookaheadDepth = g_harnessActivePictureLookahead;
+				stats[pass].windows = windows;
+				stats[pass].avgMs = windows ? avgSum / windows : 0.0;
+				stats[pass].maxMs = maxMs;
+				char line[260];
+				snprintf(line, sizeof(line), "  key %s (look-ahead %d): lookaheadMs avg %.3f (over %d windows), max %.3f, presented %d\n",
+					automatic ? "absent" : "0", stats[pass].lookaheadDepth, stats[pass].avgMs, windows, maxMs,
+					r.presented ? 1 : 0);
+				summary += line;
+				Logger::WriteMessage(line);
+			}
+			Logger::WriteMessage(summary.c_str());
+			// CC-03: derived 59.94 Hz source frame period ceiling (1001 / 60 ms = 16.6833 ms).
+			constexpr double kSourceFramePeriodMs = 1001.0 / 60.0;
+			Assert::IsTrue(stats[0].presented && stats[1].presented, HarnessWide("both runs presented\n" + summary).c_str());
+			Assert::IsTrue(stats[0].lookaheadDepth > 0, HarnessWide("automatic pass resolved lookaheadDepth > 0\n" + summary).c_str());
+			Assert::IsTrue(stats[0].windows > 0, HarnessWide("automatic pass must log > 0 pre-render timing windows\n" + summary).c_str());
+			Assert::IsTrue(std::isfinite(stats[0].avgMs) && stats[0].avgMs >= 0.0 && stats[0].avgMs < kSourceFramePeriodMs,
+				HarnessWide("automatic pass avgMs must be finite and within one 59.94 Hz frame period\n" + summary).c_str());
+			Assert::IsTrue(std::isfinite(stats[0].maxMs) && stats[0].maxMs >= stats[0].avgMs,
+				HarnessWide("automatic pass maxMs must be finite and >= avgMs\n" + summary).c_str());
+			// Negative control (look-ahead = 0): no look-ahead depth and bounded cost.
+			Assert::AreEqual(0, stats[1].lookaheadDepth, HarnessWide("explicit 0 pass lookaheadDepth == 0\n" + summary).c_str());
+			Assert::IsTrue(std::isfinite(stats[1].avgMs) && stats[1].avgMs >= 0.0 && stats[1].avgMs < kSourceFramePeriodMs,
+				HarnessWide("explicit 0 pass avgMs must be finite and within one 59.94 Hz frame period\n" + summary).c_str());
+		}
+
+		// Gate verify 2026-10-17 (opt-in, VP_TEST_BENCH=1 or VP_TEST_GATE_VERIFY=1): hiccup repair early and in steady
+		// state, with the persistent harness shader cache warm. Interpolation auto and standalone
+		// (interpolation off, the owner's set-up), gaps early (frames 90 and 150-151 at 5/6 of the
+		// display rate: the gate's old positions, 1.8 s and 3.1 s) and late (5.0 s and 6.5 s), each
+		// twice. Reports the gap pairs made of the two gaps; asserts that the late gaps are repaired.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GateVerifyGapFillEarlyAndSteady)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GateVerifyGapFillEarlyAndSteady)
+		{
+			const HarnessScope harnessScope;
+			char* opt = nullptr;
+			size_t optLength = 0;
+			const bool legacyOpt = _dupenv_s(&opt, &optLength, "VP_TEST_GATE_VERIFY") == 0 && opt && std::string(opt) == "1";
+			std::free(opt);
+			const bool optIn = HardwarePrerequisites::BenchOptedIn() || legacyOpt;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
+				"GateVerifyGapFillEarlyAndSteady", optIn, "set VP_TEST_BENCH=1 (or VP_TEST_GATE_VERIFY=1)")) return;
+			if (!RequireHardwareOrSkip("GateVerifyGapFillEarlyAndSteady")) return;
+			const double source = HarnessMonitorHz() * 5.0 / 6.0;
+			struct Case { const char* name; const char* extra; bool early; };
+			const Case cases[] = {
+				{ "auto, early gaps", "interpolation: auto\ninterpolation_fill_gaps: on\n", true },
+				{ "auto, late gaps", "interpolation: auto\ninterpolation_fill_gaps: on\n", false },
+				{ "standalone (interpolation off), early gaps", "interpolation: off\ninterpolation_fill_gaps: on\n", true },
+				{ "standalone (interpolation off), late gaps", "interpolation: off\ninterpolation_fill_gaps: on\n", false } };
+			int lateMissing = 0;
+			int notPresented = 0;
+			std::string summary = "GATE-VERIFY gap fill (source " + std::to_string(source) + " Hz):\n";
+			for (int repeat = 0; repeat < 2; ++repeat)
+				for (const Case& c : cases)
+				{
+					const int gapA = c.early ? 90 : static_cast<int>(source * 5.0), gapB = c.early ? 150 : static_cast<int>(source * 6.5);
+					FramePlan plan = RatePlan(source);
+					plan.step = [gapA, gapB](int n) { FrameStep f; f.content = n; f.send = !(n == gapA || (n >= gapB && n <= gapB + 1)); return f; };
+					const RunResult r = Run(VideoFrameEncoding::V210, "gpu", c.early ? 5.0 : 8.5, false, c.extra, false, &plan);
+					ReportInterpolation(c.name, r);
+					int pairs = 0, missed = 0, flushes = 0, compiles = 0;
+					for (const std::string& line : r.log)
+					{
+						if (line.find("gap pair across") != std::string::npos) ++pairs;
+						if (line.find("capture missed") != std::string::npos) ++missed;
+						if (line.find("flush") != std::string::npos || line.find("backlog") != std::string::npos) ++flushes;
+						if (line.find("HLSL") != std::string::npos || line.find("compil") != std::string::npos) ++compiles;
+					}
+					char line[300];
+					snprintf(line, sizeof(line), "  run %d %-45s gaps at frames %d and %d-%d: gap pairs %d of 2, capture-missed lines %d, flush/backlog lines %d, compile lines %d, presented %d\n",
+						repeat + 1, c.name, gapA, gapB, gapB + 1, pairs, missed, flushes, compiles, r.presented ? 1 : 0);
+					summary += line;
+					Logger::WriteMessage(line);
+					if (!r.presented) ++notPresented;
+					if (!c.early && pairs < 2) ++lateMissing;
+				}
+			Logger::WriteMessage(summary.c_str());
+			Assert::AreEqual(0, notPresented, HarnessWide("every gap-fill case presented\n" + summary).c_str());
+			Assert::AreEqual(0, lateMissing, HarnessWide("steady-state gaps repaired\n" + summary).c_str());
+		}
+
+		// Gate verify 2026-10-17 (opt-in, VP_TEST_GATE_VERIFY=1): the letterboxed 2.39 source with the
+		// automatic crop on the scope screen, source_resolution native and 1080, captured at several
+		// times after start: the picture's extent on the screen, the source frame captured and the
+		// crop's first application. A layout other than the settled one before the crop arrives is
+		// what a viewer sees at start-up.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GateVerifyCropLayoutAtStartUp)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GateVerifyCropLayoutAtStartUp)
+		{
+			const HarnessScope harnessScope;
+			char* opt = nullptr;
+			size_t optLength = 0;
+			const bool legacyOpt = _dupenv_s(&opt, &optLength, "VP_TEST_GATE_VERIFY") == 0 && opt && std::string(opt) == "1";
+			std::free(opt);
+			const bool optIn = HardwarePrerequisites::BenchOptedIn() || legacyOpt;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench,
+				"GateVerifyCropLayoutAtStartUp", optIn, "set VP_TEST_BENCH=1 (or VP_TEST_GATE_VERIFY=1)")) return;
+			if (!RequireHardwareOrSkip("GateVerifyCropLayoutAtStartUp")) return;
+			g_harnessWidth = 3840;
+			g_harnessHeight = 2160;
+			g_harnessWindowWidth = 3840;
+			g_harnessWindowHeight = 2160;
+			g_harnessBarRows = 276;
+			const std::wstring shots = HarnessTempFolder(L"vp-gate-verify-crop");
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			const std::string here = Here();
+			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
+			auto firstNumber = [](const RunResult& r, const std::string& marker, const char* need) -> long long {
+				for (const std::string& line : r.log)
+				{
+					const size_t at = line.find(marker);
+					if (at != std::string::npos && (!need || line.find(need) != std::string::npos))
+						return std::atoll(line.c_str() + at + marker.size());
+				}
+				return -1;
+			};
+			auto load = [](const std::string& json, int& w, int& h) {
+				std::vector<int> codes;
+				std::string png = json.substr(0, json.size() - 5) + ".png";
+				CComPtr<IWICImagingFactory> factory;
+				if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return codes;
+				CComPtr<IWICBitmapDecoder> decoder;
+				const std::wstring wpng(png.begin(), png.end());
+				if (FAILED(factory->CreateDecoderFromFilename(wpng.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder))) return codes;
+				CComPtr<IWICBitmapFrameDecode> frame;
+				decoder->GetFrame(0, &frame);
+				CComPtr<IWICFormatConverter> converter;
+				factory->CreateFormatConverter(&converter);
+				converter->Initialize(frame, GUID_WICPixelFormat64bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+				UINT uw = 0, uh = 0;
+				converter->GetSize(&uw, &uh);
+				w = static_cast<int>(uw); h = static_cast<int>(uh);
+				std::vector<uint16_t> rgba(static_cast<size_t>(w) * h * 4);
+				converter->CopyPixels(nullptr, static_cast<UINT>(w * 8), static_cast<UINT>(rgba.size() * 2), reinterpret_cast<BYTE*>(rgba.data()));
+				codes.resize(static_cast<size_t>(w) * h);
+				for (size_t i = 0; i < codes.size(); ++i) codes[i] = rgba[i * 4 + 1] >> 6;
+				return codes;
+			};
+			auto extent = [](const std::vector<int>& c, int w, int h, int& x0, int& x1, int& y0, int& y1) {
+				std::vector<double> across(w, 0.0), down(h, 0.0);
+				for (int y = 0; y < h; ++y)
+					for (int x = 0; x < w; ++x) { across[x] += c[static_cast<size_t>(y) * w + x]; down[y] += c[static_cast<size_t>(y) * w + x]; }
+				for (double& v : across) v /= h;
+				for (double& v : down) v /= w;
+				auto span = [](const std::vector<double>& p, int& first, int& last) {
+					const double black = (std::min)(p.front(), p.back());
+					first = last = -1;
+					for (int i = 0; i < static_cast<int>(p.size()); ++i)
+						if (p[static_cast<size_t>(i)] > black + 20.0) { if (first < 0) first = i; last = i; }
+				};
+				span(across, x0, x1);
+				span(down, y0, y1);
+			};
+			CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+			std::string summary = "GATE-VERIFY crop layout at start-up (letterboxed 2.39 in 16:9, scope screen 2.35, automatic crop, 59.94 Hz source):\n";
+			const char* resolutions[2] = { "source_resolution: native\n", "source_resolution: 1080\n" };
+			struct ExtentRec { double at; long long captured, cropped; int w, h, x0, x1, y0, y1; bool presented; };
+			std::vector<ExtentRec> recs[2];
+			std::string failures;
+			// Derived geometry: 3840x2160 with 276-row letterbox bars -> 3840x1608 (2.388:1) on a 2.35:1 scope window.
+			// Once cropped, active picture fills horizontal width (x0 <= 4, x1 >= w - 5) and >= 2.35/2.388 (~98.4%) of height
+			// (using >= 95% to allow 2-px rounding + scaler edge). Uncropped 16:9 pillarboxes to x ~ 508..3363 (~74% width).
+			for (int i = 0; i < 2; ++i)
+			{
+				for (const double at : { 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 5.0 })
+				{
+					FramePlan plan;
+					plan.captureAtSeconds = at;
+					plan.retryRefusedCapture = (at >= 2.0);
+					plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
+					const std::string extra = std::string(resolutions[i]) + "[vprenderer.Default]\ndithering: off\ndeband: off\n"
+						"[vprenderer.viewport]\nscreen_aspect: 2.35:1\nautomatic_crop: true\n";
+					const RunResult r = Run(VideoFrameEncoding::V210, "gpu", at + 1.0, false, extra, false, &plan);
+					int w = 0, h = 0, x0 = -1, x1 = -1, y0 = -1, y1 = -1;
+					if (!r.captureMetadata.empty())
+					{
+						const std::vector<int> shot = load(r.captureMetadata, w, h);
+						if (!shot.empty()) extent(shot, w, h, x0, x1, y0, y1);
+					}
+					const long long captured = firstNumber(r, "Rendered-output capture complete: source=", nullptr);
+					const long long cropped = firstNumber(r, "Alpha source crop: sequence=", " applied=1 ");
+					const long long firstLine = firstNumber(r, "Alpha source crop: sequence=", nullptr);
+					const std::string tag = std::string(i == 0 ? "native" : "1080") + " @" + std::to_string(at) + "s";
+					if (!r.presented)
+						failures += tag + ": presented=false; ";
+					if (r.Logged("Re-base failed"))
+						failures += tag + ": Re-base failed; ";
+					recs[i].push_back({ at, captured, cropped, w, h, x0, x1, y0, y1, r.presented });
+					char line[300];
+					snprintf(line, sizeof(line), "  %-6s capture at %.1f s: source frame %lld; crop first applied at frame %lld (first crop line at %lld); picture x %d-%d y %d-%d of %dx%d\n",
+						i == 0 ? "native" : "1080", at, captured, cropped, firstLine, x0, x1, y0, y1, w, h);
+					summary += line;
+					Logger::WriteMessage(line);
+					int shown = 0;
+					for (const std::string& l : r.log)
+						if ((l.find("Re-base:") != std::string::npos || l.find("stall") != std::string::npos || l.find("flush") != std::string::npos) && shown < 6)
+						{
+							Logger::WriteMessage(("     " + l + "\n").c_str());
+							++shown;
+						}
+				}
+				// Verify settled (at == 5.0 s) state: crop applied, capture written at 3840x2160, full-width cropped extent.
+				const ExtentRec& settled = recs[i].back();
+				const std::string mode = (i == 0) ? "native" : "1080";
+				if (settled.cropped < 0 || settled.captured < settled.cropped)
+					failures += mode + ": automatic crop did not apply before settled 5.0 s capture; ";
+				if (settled.w != 3840 || settled.h != 2160 || settled.x0 < 0 || settled.x1 <= settled.x0)
+					failures += mode + ": settled 5.0 s capture missing or wrong size; ";
+				else
+				{
+					if (settled.x0 > 4 || settled.x1 < settled.w - 5)
+						failures += mode + ": settled capture is pillarboxed/uncropped (x=" +
+							std::to_string(settled.x0) + ".." + std::to_string(settled.x1) + "); ";
+					if ((settled.y1 - settled.y0) < (settled.h * 95) / 100)
+						failures += mode + ": settled capture vertical extent too short; ";
+					// Every post-crop capture (captured >= cropped) must write a valid 4K capture and match
+					// the settled layout within <= 2 px (fail closed on missing/malformed post-crop PNGs).
+					for (const ExtentRec& rec : recs[i])
+					{
+						if (rec.cropped >= 0 && rec.captured >= rec.cropped)
+						{
+							if (rec.w != settled.w || rec.h != settled.h || rec.x0 < 0 || rec.x1 <= rec.x0 || rec.y0 < 0 || rec.y1 <= rec.y0)
+							{
+								failures += mode + " @" + std::to_string(rec.at) + "s: post-crop capture missing or wrong size (" +
+									std::to_string(rec.w) + "x" + std::to_string(rec.h) + "); ";
+							}
+							else
+							{
+								const int dMax = (std::max)((std::max)(std::abs(rec.x0 - settled.x0), std::abs(rec.x1 - settled.x1)),
+															(std::max)(std::abs(rec.y0 - settled.y0), std::abs(rec.y1 - settled.y1)));
+								if (dMax > 2)
+									failures += mode + " @" + std::to_string(rec.at) + "s: post-crop layout moved " +
+										std::to_string(dMax) + " px vs settled; ";
+							}
+						}
+					}
+				}
+			}
+			// Cross-resolution parity at settled 5.0 s: 1080 re-base must match native extent within <= 2 px.
+			if (recs[0].back().x0 >= 0 && recs[1].back().x0 >= 0)
+			{
+				const ExtentRec &n = recs[0].back(), &r1080 = recs[1].back();
+				const int crossMove = (std::max)((std::max)(std::abs(n.x0 - r1080.x0), std::abs(n.x1 - r1080.x1)),
+												 (std::max)(std::abs(n.y0 - r1080.y0), std::abs(n.y1 - r1080.y1)));
+				if (crossMove > 2)
+					failures += "native vs 1080 settled layout diverged by " + std::to_string(crossMove) + " px; ";
+			}
+			// Same-input negative control (Rule 3): with automatic_crop disabled on the exact same 276-row letterboxed
+			// native source at 5.0 s, the letterbox bars MUST remain intact ((y1 - y0) < 85% of height, not zoomed >= 95%).
+			{
+				FramePlan negPlan;
+				negPlan.captureAtSeconds = 5.0;
+				negPlan.retryRefusedCapture = true;
+				negPlan.step = [](int) { return FrameStep{ true, 0, 0 }; };
+				const std::string negExtra = std::string(resolutions[0]) + "[vprenderer.Default]\ndithering: off\ndeband: off\n"
+					"[vprenderer.viewport]\nscreen_aspect: 2.35:1\nautomatic_crop: false\n";
+				const RunResult nr = Run(VideoFrameEncoding::V210, "gpu", 6.0, false, negExtra, false, &negPlan);
+				int nw = 0, nh = 0, nx0 = -1, nx1 = -1, ny0 = -1, ny1 = -1;
+				if (!nr.captureMetadata.empty())
+				{
+					const std::vector<int> shot = load(nr.captureMetadata, nw, nh);
+					if (!shot.empty()) extent(shot, nw, nh, nx0, nx1, ny0, ny1);
+				}
+				char nline[240];
+				snprintf(nline, sizeof(nline), "  neg-control (automatic_crop=false) @5.0s: presented=%d picture x %d-%d y %d-%d of %dx%d\n",
+					nr.presented ? 1 : 0, nx0, nx1, ny0, ny1, nw, nh);
+				summary += nline;
+				Logger::WriteMessage(nline);
+				if (!nr.presented || nw != 3840 || nh != 2160 || ny0 < 0 || ny1 <= ny0)
+					failures += "neg-control (automatic_crop=false): capture missing or wrong size; ";
+				else if ((ny1 - ny0) >= (nh * 85) / 100)
+					failures += "neg-control (automatic_crop=false): letterbox bars unexpectedly zoomed out (y=" +
+						std::to_string(ny0) + ".." + std::to_string(ny1) + "); ";
+			}
+			Logger::WriteMessage(summary.c_str());
+			Assert::IsTrue(failures.empty(), HarnessWide(failures + "\n" + summary).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(InterpolationOnScreenFillsTheRepeatRefreshes)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuOnScreen")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(InterpolationOnScreenFillsTheRepeatRefreshes)
+		{
+			const HarnessScope harnessScope;
+			// On the screen only (VP_TEST_HARNESS_ONSCREEN=1, real refresh statistics): at
+			// 5/6 of the display rate one refresh in six would repeat a frame; Stage A shows
+			// an interpolated picture there (the extras planner's interpolated=1 lines).
+			char* v = nullptr;
+			size_t n = 0;
+			const bool on = _dupenv_s(&v, &n, "VP_TEST_HARNESS_ONSCREEN") == 0 && v && std::string(v) == "1";
+			std::free(v);
+			if (!on)
+			{
+				Logger::WriteMessage("SKIP-OPT-IN InterpolationOnScreenFillsTheRepeatRefreshes: VP_TEST_HARNESS_ONSCREEN=1 only; not run\n");
+				return;
+			}
+			if (!RequireHardwareOrSkip("InterpolationOnScreenFillsTheRepeatRefreshes")) return;
+			const FramePlan plan = RatePlan(HarnessMonitorHz() * 5.0 / 6.0);
+			for (const char* fallback : { "hold", "blend" })
+			{
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 8.0, false,
+					std::string("interpolation: auto\ninterpolation_fallback: ") + fallback + "\n", true, &plan);
+				ReportInterpolation(fallback, r);
+				const std::wstring name(fallback, fallback + strlen(fallback));
+				Assert::IsTrue(r.Logged("Interpolation timeline: pictures"), (name + L": interpolated pictures presented\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Interpolation: failed"), (name + L": no failure\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("extra render failed") || r.Logged("extra present failed"), (name + L": no render failure\n" + r.Tail()).c_str());
+			}
+		}
+
+		// The opt-in for the on-screen runs (VP_TEST_HARNESS_ONSCREEN=1).
+		static bool OnScreenOptIn(const char* name)
+		{
+			char* v = nullptr;
+			size_t n = 0;
+			const bool on = _dupenv_s(&v, &n, "VP_TEST_HARNESS_ONSCREEN") == 0 && v && std::string(v) == "1";
+			std::free(v);
+			if (!on)
+				Logger::WriteMessage((std::string("SKIP-OPT-IN ") + name + ": VP_TEST_HARNESS_ONSCREEN=1 only; not run\n").c_str());
+			return on;
+		}
+
+		// The count before a word in a log line ("..., 3 late, ..." -> 3); -1 when absent.
+		static long long CountBefore(const std::string& line, const std::string& word)
+		{
+			const size_t at = line.find(" " + word);
+			if (at == std::string::npos || at == 0)
+				return -1;
+			size_t begin = at;
+			while (begin > 0 && std::isdigit(static_cast<unsigned char>(line[begin - 1])))
+				--begin;
+			return begin == at ? -1 : std::atoll(line.substr(begin, at - begin).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(OnScreenRenderAheadExtras)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuOnScreen")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OnScreenRenderAheadExtras)
+		{
+			const HarnessScope harnessScope;
+			// docs/VP-render-ahead-design.md (on-screen, Claude on the GPU, overnight): 23.976p with
+			// the de-judder and render_ahead: on - the gate per source period and the old per-refresh
+			// rule, standard and gpu paths, plus the VP-owned DXGI presenter (the deeper swapchain
+			// applies only there), and render ahead off as the reference. A report per run: the
+			// "Render-ahead:" and "Render-ahead gate:" lines, the swapchain line, late frames and the
+			// presentation status. VP_TEST_HARNESS_ONSCREEN=1 with VP_TEST_GPU=hardware only.
+			if (!OnScreenOptIn("OnScreenRenderAheadExtras")) return;
+			if (!RequireHardwareOrSkip("OnScreenRenderAheadExtras")) return;
+			char* sv = nullptr;
+			size_t n = 0;
+			const double seconds = _dupenv_s(&sv, &n, "VP_TEST_HARNESS_SECONDS") == 0 && sv ? std::atof(sv) : 30.0;
+			std::free(sv);
+			const std::string dejudder = "dejudder_strength: 0.25\n";
+			// The unified section: a legacy [vpvr.display] next to [vprenderer.input.*] made the
+			// renderer ignore the whole unified configuration (VP-0079), so that case ran without
+			// the de-judder or render_ahead at all (render-ahead follow-up 2026-10-17).
+			const std::string vpOwned = "[vprenderer]\ndiagnostic_vp_owned_dxgi_presenter: true\n";
+			struct Case { const char* name; const char* path; std::string extra; bool renderAhead; };
+			const Case cases[] = {
+				{ "23.976p standard, render ahead, gate period", "standard", dejudder + "render_ahead: on\nrender_ahead_queue_credit: on\ndejudder_gate: period\n", true },
+				{ "23.976p gpu, render ahead, gate period", "gpu", dejudder + "render_ahead: on\nrender_ahead_queue_credit: on\ndejudder_gate: period\n", true },
+				{ "23.976p standard, render ahead, gate refresh", "standard", dejudder + "render_ahead: on\nrender_ahead_queue_credit: on\ndejudder_gate: refresh\n", true },
+				{ "23.976p gpu, render ahead, gate refresh", "gpu", dejudder + "render_ahead: on\nrender_ahead_queue_credit: on\ndejudder_gate: refresh\n", true },
+				{ "23.976p gpu, render ahead, gate auto, VP-owned presenter", "gpu",
+					dejudder + "render_ahead: on\nrender_ahead_queue_credit: on\ndejudder_gate: auto\n" + vpOwned, true },
+				{ "23.976p gpu, render ahead off (reference)", "gpu", dejudder + "render_ahead: off\n", false } };
+			// Strict (render-ahead follow-up 2026-10-17; the laptop's internal panel passed vacuously
+			// with every frame held "timing not known: display rate"). A render_ahead case FAILS unless:
+			// "Render-ahead:" lines > 0 with the gate level in them; queued extras > 0, or the gate
+			// dropped/held them (reported with its reason); no "timing not known: display rate" hold
+			// at all (render-ahead takes an open-loop rate without statistics), and other
+			// "timing not known" holds at most max(24, 10% of the frames) (start-up only). The
+			// render_ahead off reference keeps today's checks. VP_TEST_HARNESS_FULLSCREEN=1|both:
+			// the fullscreen pass, reported separately.
+			int failures = 0;
+			const double runSeconds = seconds > 5.0 ? seconds : 30.0;
+			// VP_TEST_RENDER_AHEAD_CASE: only the cases whose name contains it (diagnostics; a
+			// filtered run is not the gate and says so).
+			std::string caseFilter;
+			{
+				char* cf = nullptr;
+				size_t cfn = 0;
+				if (_dupenv_s(&cf, &cfn, "VP_TEST_RENDER_AHEAD_CASE") == 0 && cf) caseFilter = cf;
+				std::free(cf);
+			}
+			if (!caseFilter.empty())
+				Logger::WriteMessage(("FILTERED RUN (not the gate): cases containing \"" + caseFilter + "\"").c_str());
+			for (const int mode : OnScreenModes())
+			{
+			g_harnessFullscreen = mode;
+			const std::string modeName = OnScreenModeName(mode);
+			int modeFailures = 0;
+			for (const Case& c : cases)
+			{
+				if (!caseFilter.empty() && std::string(c.name).find(caseFilter) == std::string::npos)
+					continue;
+				const RunResult r = Run(VideoFrameEncoding::V210, c.path, runSeconds, true, c.extra, true);
+				std::string trendReport;
+				// Latency trend (report): the capture-to-present delay's median per fifth of the run
+				// after the first, the queue depth and the frames dropped in the second half.
+				{
+					std::string trendLine = "   exit latency ms by fifth:";
+					uint64_t droppedMid = 0, droppedEnd = 0;
+					for (int fifth = 1; fifth < 5; ++fifth)
+					{
+						std::vector<double> latency;
+						std::vector<size_t> depth;
+						for (const RunResult::TrendSample& t : r.trend)
+							if (t.seconds >= runSeconds * fifth / 5.0 && t.seconds < runSeconds * (fifth + 1) / 5.0)
+							{
+								latency.push_back(t.exitLatencyMs);
+								depth.push_back(t.queueDepth);
+							}
+						char text[96];
+						sprintf_s(text, " %.1f (queue %.1f)", Median(latency), Median(depth));
+						trendLine += text;
+					}
+					for (const RunResult::TrendSample& t : r.trend)
+					{
+						if (t.seconds < runSeconds * 0.5) droppedMid = t.dropped;
+						droppedEnd = t.dropped;
+					}
+					trendReport = trendLine + "; dropped frames, second half " + std::to_string(droppedEnd - droppedMid) +
+						" (total " + std::to_string(droppedEnd) + ")";
+				}
+				Logger::WriteMessage((std::string("== [") + modeName + "] " + c.name + ": presented " + (r.presented ? "yes" : "NO")).c_str());
+				Logger::WriteMessage(("   de-judder: " + r.dejudderStatus).c_str());
+				Logger::WriteMessage(("   presentation: " + r.presentationStatus).c_str());
+				Logger::WriteMessage(trendReport.c_str());
+				std::string lastRenderAhead;
+				int gateChanges = 0, renderAheadLines = 0, renderFailures = 0;
+				for (const std::string& line : r.log)
+				{
+					if (line.find("Render-ahead gate:") != std::string::npos)
+					{
+						++gateChanges;
+						Logger::WriteMessage(("   " + line).c_str());
+					}
+					else if (line.find("Render-ahead swapchain:") != std::string::npos || line.find("VP_TEST_ADAPTER") != std::string::npos ||
+						line.find("VP-owned DXGI presenter") != std::string::npos)
+						Logger::WriteMessage(("   " + line).c_str());
+					else if (line.find("Render-ahead:") != std::string::npos)
+					{
+						++renderAheadLines;
+						lastRenderAhead = line;
+					}
+					if (line.find("extra render failed") != std::string::npos || line.find("extra present failed") != std::string::npos)
+						++renderFailures;
+				}
+				Logger::WriteMessage(("   last " + (lastRenderAhead.empty() ? std::string("Render-ahead: (none)") : lastRenderAhead)).c_str());
+				Logger::WriteMessage(("   render-ahead lines " + std::to_string(renderAheadLines) + ", gate changes " +
+					std::to_string(gateChanges) + ", late " + std::to_string(CountBefore(lastRenderAhead, "late,")) +
+					", extras dropped " + std::to_string(CountBefore(lastRenderAhead, "extras dropped")) +
+					", render/present failures " + std::to_string(renderFailures)).c_str());
+				if (!c.renderAhead && renderAheadLines > 0)
+					Logger::WriteMessage("   UNEXPECTED: render-ahead lines with render_ahead off");
+				int caseFailures = (r.presented ? 0 : 1) + (renderFailures > 0 ? 1 : 0) + (!c.renderAhead && renderAheadLines > 0 ? 1 : 0);
+				if (c.renderAhead)
+				{
+					int queuedExtras = 0;
+					std::string rateLine, lastGateLine;
+					for (const std::string& line : r.log)
+					{
+						if (line.find("De-judder extra:") != std::string::npos && line.find("queued=1") != std::string::npos)
+							++queuedExtras;
+						if (line.find("Render-ahead: open loop") != std::string::npos ||
+							line.find("Render-ahead: closed loop") != std::string::npos ||
+							line.find("Render-ahead: no display rate") != std::string::npos)
+							rateLine = line;
+						if (line.find("Render-ahead gate:") != std::string::npos)
+							lastGateLine = line;
+					}
+					const std::map<std::string, long long> holds = HoldCounts(r.log);
+					long long displayRateHolds = 0, otherTimingHolds = 0;
+					for (const auto& hold : holds)
+					{
+						Logger::WriteMessage(("   hold: " + hold.first + " x" + std::to_string(hold.second)).c_str());
+						if (hold.first == "timing not known: display rate")
+							displayRateHolds += hold.second;
+						else if (hold.first.find("timing not known") == 0)
+							otherTimingHolds += hold.second;
+					}
+					const auto refreshGateHolds = holds.find("frame work too long for extras (the next frame could be late)");
+					const long long timingHoldLimit = std::max(24LL, static_cast<long long>(0.1 * runSeconds * 24000.0 / 1001.0));
+					const bool engaged = renderAheadLines > 0;
+					const bool gateLogged = engaged && lastRenderAhead.find(", gate ") != std::string::npos;
+					const long long dropped = CountBefore(lastRenderAhead, "extras dropped");
+					const bool gateHold = lastRenderAhead.find(", gate hold") != std::string::npos ||
+						lastGateLine.find("-> hold") != std::string::npos;
+					const bool refreshRuleHeld = std::string(c.extra).find("dejudder_gate: refresh") != std::string::npos &&
+						refreshGateHolds != holds.end() && refreshGateHolds->second > 0;
+					const bool gateExplains = dropped > 0 || gateHold || refreshRuleHeld;
+					Logger::WriteMessage(("   rate: " + (rateLine.empty() ? std::string("(no display-rate line)") : rateLine)).c_str());
+					Logger::WriteMessage(("   queued extras logged " + std::to_string(queuedExtras) + ", display-rate holds " +
+						std::to_string(displayRateHolds) + ", other timing holds " + std::to_string(otherTimingHolds) +
+						" (limit " + std::to_string(timingHoldLimit) + ")").c_str());
+					std::vector<std::string> why;
+					if (displayRateHolds > 0)
+						why.push_back("held for want of a display rate (" + std::to_string(displayRateHolds) + " holds)");
+					if (otherTimingHolds > timingHoldLimit)
+						why.push_back("timing-not-known hold storm (" + std::to_string(otherTimingHolds) + " holds)");
+					if (!engaged && !refreshRuleHeld)
+						why.push_back("no Render-ahead: line (render-ahead never engaged)");
+					if (c.extra.find(vpOwned) != std::string::npos && !r.Logged("VP-owned DXGI swapchain: created"))
+						why.push_back("the VP-owned presenter was not created");
+					if (engaged && !gateLogged)
+						why.push_back("the gate level is not in the Render-ahead: line");
+					if (queuedExtras == 0 && !gateExplains)
+						why.push_back("no queued extras and the gate did not drop or hold them");
+					if (queuedExtras == 0 && gateExplains)
+						Logger::WriteMessage(("   GATE-DROPPED: no queued extras; reason: " + (refreshRuleHeld ?
+							std::string("dejudder_gate refresh held (frame work too long for extras), ") +
+								std::to_string(refreshGateHolds->second) + " holds" :
+							!lastGateLine.empty() ? lastGateLine : "extras dropped " + std::to_string(dropped))).c_str());
+					for (const std::string& w : why)
+						Logger::WriteMessage(("   FAIL: " + w).c_str());
+					caseFailures += why.empty() ? 0 : 1;
+				}
+				Logger::WriteMessage(("   [" + modeName + "] " + (caseFailures == 0 ? "PASS" : "FAIL")).c_str());
+				modeFailures += caseFailures;
+			}
+			Logger::WriteMessage(("-- [" + modeName + "] OnScreenRenderAheadExtras: " + std::to_string(modeFailures) +
+				" failure(s)").c_str());
+			failures += modeFailures;
+			}
+			Assert::AreEqual(0, failures, L"render_ahead engaged with extras (or a gate reason) in every mode, no timing-hold storm, "
+				L"no extra failed, off logs no render-ahead");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(OnScreenHiccupRepairWithoutInterpolation)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuOnScreen")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OnScreenHiccupRepairWithoutInterpolation)
+		{
+			const HarnessScope harnessScope;
+			// Standalone hiccup repair (render-ahead 2026-10-17): interpolation off and
+			// interpolation_fill_gaps on, a stream that misses one and then two frames - at 5/6 of
+			// the display rate and at 23.976p with the de-judder - and the fill off as the
+			// reference. A report: the "gap pair across" lines, the timeline lines and the
+			// presentation status. VP_TEST_HARNESS_ONSCREEN=1 with VP_TEST_GPU=hardware only.
+			if (!OnScreenOptIn("OnScreenHiccupRepairWithoutInterpolation")) return;
+			if (!RequireHardwareOrSkip("OnScreenHiccupRepairWithoutInterpolation")) return;
+			const auto missed = [](int n) { FrameStep f; f.content = n; f.send = !(n == 90 || (n >= 150 && n <= 151)); return f; };
+			FramePlan video = RatePlan(HarnessMonitorHz() * 5.0 / 6.0);
+			video.step = missed;
+			FramePlan film;
+			film.rateNumerator = 24000;
+			film.rateDenominator = 1001;
+			film.step = missed;
+			struct Case { const char* name; const FramePlan* plan; bool film; std::string extra; bool fill; };
+			const Case cases[] = {
+				{ "5/6 display rate, fill on", &video, false, "interpolation: off\ninterpolation_fill_gaps: on\n", true },
+				{ "5/6 display rate, fill off", &video, false, "interpolation: off\ninterpolation_fill_gaps: off\n", false },
+				{ "23.976p de-judder, fill on", &film, true, "interpolation: off\ninterpolation_fill_gaps: on\ndejudder_strength: 0.25\n", true },
+				{ "23.976p de-judder, fill off", &film, true, "interpolation: off\ninterpolation_fill_gaps: off\ndejudder_strength: 0.25\n", false } };
+			int failures = 0;
+			for (const Case& c : cases)
+			{
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 10.0, c.film, c.extra, true, c.plan);
+				ReportInterpolation(c.name, r);
+				Logger::WriteMessage(("   presented " + std::string(r.presented ? "yes" : "NO") + "; presentation: " +
+					r.presentationStatus).c_str());
+				int gapPairs = 0, missedLines = 0;
+				for (const std::string& line : r.log)
+				{
+					if (line.find("gap pair across") != std::string::npos) ++gapPairs;
+					if (line.find("capture missed") != std::string::npos)
+					{
+						++missedLines;
+						Logger::WriteMessage(("   " + line).c_str());
+					}
+				}
+				Logger::WriteMessage(("   gap pair lines " + std::to_string(gapPairs) + ", capture missed lines " +
+					std::to_string(missedLines)).c_str());
+				if (!c.fill && gapPairs > 0)
+					Logger::WriteMessage("   UNEXPECTED: gap pairs with interpolation_fill_gaps off");
+				if (c.fill && gapPairs == 0)
+					Logger::WriteMessage("   NOTE: no gap pair with the fill on (report for the owner's judgement)");
+				failures += (r.presented ? 0 : 1) + (missedLines > 0 ? 0 : 1) + (!c.fill && gapPairs > 0 ? 1 : 0) +
+					(r.Logged("Interpolation: failed") ? 1 : 0);
+			}
+			Assert::AreEqual(0, failures, L"every run presented, the gaps were counted, off made no pair, no failure");
+		}
+
+		// --- Rule tests (test hardening 2026-10-17) ---
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(InterpolationOffIsPixelIdenticalAtAWholeRatio)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(InterpolationOffIsPixelIdenticalAtAWholeRatio)
+		{
+			// Rule: interpolation off changes nothing. A still picture at the display's own rate (a
+			// whole ratio, where auto passes through): the presented codes (VP-0133 raw_r10_sha256,
+			// dither and deband off) with no interpolation key, with interpolation: off and with
+			// interpolation: auto are identical.
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("InterpolationOffIsPixelIdenticalAtAWholeRatio")) return;
+			const std::wstring shots = HarnessTempFolder(L"vp-interpolation-off");
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			FramePlan plan = RatePlan(HarnessMonitorHz());
+			plan.captureAtSeconds = 2.5;
+			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };   // one still picture
+			auto hashOf = [&](const char* extra, const wchar_t* name, RunResult& r) {
+				r = Run(VideoFrameEncoding::V210, "gpu", 3.5, false,
+					std::string(extra) + "[vprenderer.Default]\ndithering: off\ndeband: off\n", false, &plan);
+				Assert::IsTrue(r.presented, (std::wstring(name) + L": frames presented\n" + r.Tail()).c_str());
+				const std::string hash = CaptureHash(r);
+				Assert::IsFalse(hash.empty(), (std::wstring(name) + L": capture written with its hash\n" + r.Tail()).c_str());
+				Logger::WriteMessage((std::string(name, name + wcslen(name)) + ": " + hash + "\n").c_str());
+				return hash;
+			};
+			RunResult none, again, off, autoRun;
+			const std::string base = hashOf("", L"no key", none);
+			Assert::AreEqual(base, hashOf("", L"no key again", again), L"the capture is deterministic");
+			Assert::AreEqual(base, hashOf("interpolation: off\n", L"interpolation: off", off), L"off: identical codes");
+			Assert::AreEqual(base, hashOf("interpolation: auto\n", L"interpolation: auto (whole ratio)", autoRun),
+				L"auto at a whole ratio: identical codes");
+			Assert::IsTrue(autoRun.Logged("Interpolation: whole ratio: passes through"),
+				(L"auto: the whole ratio was recognised (anchor)\n" + autoRun.Tail()).c_str());
+			Assert::IsFalse(off.Logged("Interpolation: interpolating") || autoRun.Logged("Interpolation: interpolating"),
+				L"nothing interpolated");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(BtbAndWtwSurviveTheRendererEndToEnd)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BtbAndWtwSurviveTheRendererEndToEnd)
+		{
+			// Owner rule: below black and above white are kept in all cases. A V210 picture of four
+			// flat bars - codes 4 and 40 (below black), 980 and 1019 (above white), chroma neutral -
+			// through the whole renderer (Run) to a limited-range output: the captured R10 codes of
+			// every channel inside each bar are within 2 codes of the input.
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("BtbAndWtwSurviveTheRendererEndToEnd")) return;
+			const int w = g_harnessWidth, h = g_harnessHeight;
+			const int codes[4] = { 4, 40, 980, 1019 };
+			g_harnessLumaPicture.assign(static_cast<size_t>(w) * h, 0);
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x)
+					g_harnessLumaPicture[static_cast<size_t>(y) * w + x] = static_cast<uint16_t>(codes[(std::min)(3, x * 4 / w)]);
+			const std::wstring shots = HarnessTempFolder(L"vp-btb-wtw");
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			FramePlan plan;
+			plan.captureAtSeconds = 2.5;
+			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 3.5, false,
+				"[vprenderer.Default]\ndithering: off\ndeband: off\noutput_range: limited\n", false, &plan);
+			Assert::IsTrue(r.presented, (L"frames presented\n" + r.Tail()).c_str());
+			Assert::IsFalse(r.captureMetadata.empty(), (L"capture written\n" + r.Tail()).c_str());
+			int cw = 0, ch = 0;
+			const std::vector<int> rgb = LoadCaptureRgb(r.captureMetadata, cw, ch);
+			Assert::IsFalse(rgb.empty(), L"capture PNG read");
+			std::string report;
+			int worst = 0;
+			for (int bar = 0; bar < 4; ++bar)
+			{
+				// The bar's inside (away from the scaler's edges), the middle half of the rows.
+				const int x0 = cw * bar / 4 + cw / 16, x1 = cw * (bar + 1) / 4 - cw / 16;
+				int lo[3] = { 1 << 20, 1 << 20, 1 << 20 }, hi[3] = { -1, -1, -1 };
+				for (int y = ch / 4; y < ch * 3 / 4; ++y)
+					for (int x = x0; x < x1; ++x)
+						for (int c = 0; c < 3; ++c)
+						{
+							const int v = rgb[(static_cast<size_t>(y) * cw + x) * 3 + c];
+							lo[c] = (std::min)(lo[c], v);
+							hi[c] = (std::max)(hi[c], v);
+							worst = (std::max)(worst, std::abs(v - codes[bar]));
+						}
+				char line[200];
+				snprintf(line, sizeof(line), "bar %d (in %d): R %d..%d G %d..%d B %d..%d\n", bar, codes[bar], lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]);
+				report += line;
+			}
+			Logger::WriteMessage(report.c_str());
+			Assert::IsTrue(worst <= 2, HarnessWide("BTB/WTW not kept end to end (worst " + std::to_string(worst) + " codes)\n" + report).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(LowLatencyQueueDepthAndDelayAreMeasured)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LowLatencyQueueDepthAndDelayAreMeasured)
+		{
+			// Low latency, measured (not only log lines): with the low-latency queue profile (target 1
+			// frame, as the app hands target_frames to the renderer) the renderer's queue depth and its
+			// capture-to-output delay (ExitLatencyMs), sampled through the second half of the run, are
+			// lower than with the Normal profile (target 5): at most 2 frames queued, and at least one
+			// source frame period less delay.
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("LowLatencyQueueDepthAndDelayAreMeasured")) return;
+			g_harnessApplySnapshot = true;
+			g_harnessQueueTarget = 1;
+			const RunResult low = Run(VideoFrameEncoding::V210, "gpu", 6.0, true,
+				"dejudder_strength: 0.25\n[queue.Low_Latency]\nqueue_size: 4\ntarget_frames: 1\n");
+			g_harnessQueueTarget = 5;
+			const RunResult normal = Run(VideoFrameEncoding::V210, "gpu", 6.0, true,
+				"dejudder_strength: 0.25\n[queue.Normal]\nqueue_size: 32\ntarget_frames: 5\n");
+			const double period = 1001.0 / 24.0;   // the run's source frame period (23.976p), ms
+			const double lowQueue = Median(low.queueDepths), normalQueue = Median(normal.queueDepths);
+			const double lowDelay = Median(low.exitLatencyMs), normalDelay = Median(normal.exitLatencyMs);
+			char line[300];
+			snprintf(line, sizeof(line), "queue depth median: low %.1f, normal %.1f (%zu / %zu samples); exit latency median: low %.1f ms, normal %.1f ms\n",
+				lowQueue, normalQueue, low.queueDepths.size(), normal.queueDepths.size(), lowDelay, normalDelay);
+			Logger::WriteMessage(line);
+			Assert::IsTrue(low.presented && normal.presented, L"both runs presented");
+			Assert::IsTrue(low.Logged("low-latency queue"), (L"the low-latency path ran (anchor)\n" + low.Tail()).c_str());
+			Assert::IsFalse(normal.Logged("low-latency queue"), (L"the Normal queue is regular\n" + normal.Tail()).c_str());
+			Assert::IsTrue(low.queueDepths.size() > 10 && normal.queueDepths.size() > 10, L"samples taken");
+			Assert::IsTrue(lowQueue <= 2.0, HarnessWide(std::string("low latency: queue depth too deep\n") + line).c_str());
+			Assert::IsTrue(normalQueue > lowQueue, HarnessWide(std::string("the measure sees the deeper Normal queue\n") + line).c_str());
+			Assert::IsTrue(lowDelay > 0.0 && normalDelay > 0.0, HarnessWide(std::string("exit latency measured\n") + line).c_str());
+			Assert::IsTrue(lowDelay + period <= normalDelay,
+				HarnessWide(std::string("low latency: at least one frame period less delay\n") + line).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(MixedScreenNativeUiOverAnUpscaleIsNotRebased)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MixedScreenNativeUiOverAnUpscaleIsNotRebased)
+		{
+			// Mixed screen through the renderer (source_resolution auto, evidence shortened to 1
+			// shot / 2 s): a moving 1080p picture upscaled 2x to 4K with cuts is re-based (the
+			// positive control: the check can see a re-base); the same picture with a static native
+			// 4K UI over its top half (a menu over the video) is never re-based.
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("MixedScreenNativeUiOverAnUpscaleIsNotRebased")) return;
+			const int mw = 1920, mh = 1080, w = 3840, h = 2160;
+			std::vector<double> master(static_cast<size_t>(mw) * mh);
+			{
+				std::mt19937 rng(11);
+				std::uniform_real_distribution<double> u(0.0, 1.0);
+				struct Wave { double fx, fy, phase, amp; };
+				std::vector<Wave> waves;
+				for (int i = 0; i < 40; ++i)
+				{
+					const double f = 0.01 * std::pow(0.45 / 0.01, u(rng)), a = u(rng) * 3.14159265;
+					waves.push_back({ f * std::cos(a), f * std::sin(a), u(rng) * 6.2831853, 0.02 / std::sqrt(f) });
+				}
+				for (int y = 0; y < mh; ++y)
+					for (int x = 0; x < mw; ++x)
+					{
+						double v = 0.45;
+						for (const Wave& wv : waves) v += wv.amp * std::cos(6.2831853 * (wv.fx * x + wv.fy * y) + wv.phase);
+						master[static_cast<size_t>(y) * mw + x] = (std::min)(0.95, (std::max)(0.05, v));
+					}
+			}
+			// The player's 2x Lanczos-3 (separable), as limited-range 10-bit codes.
+			std::vector<uint16_t> upscaled(static_cast<size_t>(w) * h);
+			{
+				auto lanczos = [](double x) { x = std::fabs(x); if (x < 1e-9) return 1.0; if (x >= 3.0) return 0.0;
+					const double px = 3.14159265358979 * x; return 3.0 * std::sin(px) * std::sin(px / 3.0) / (px * px); };
+				auto line = [&](const double* src, int n, int stride, double* dst, int dstStride) {
+					for (int o = 0; o < 2 * n; ++o)
+					{
+						const double centre = (o + 0.5) / 2.0 - 0.5;
+						double sum = 0.0, wsum = 0.0;
+						for (int k = static_cast<int>(std::floor(centre)) - 2; k <= static_cast<int>(std::floor(centre)) + 3; ++k)
+						{
+							const int kk = (std::min)(n - 1, (std::max)(0, k));
+							const double wt = lanczos(centre - k);
+							sum += wt * src[static_cast<size_t>(kk) * stride];
+							wsum += wt;
+						}
+						dst[static_cast<size_t>(o) * dstStride] = sum / wsum;
+					}
+				};
+				std::vector<double> rows(static_cast<size_t>(w) * mh), up(static_cast<size_t>(w) * h);
+				for (int y = 0; y < mh; ++y) line(&master[static_cast<size_t>(y) * mw], mw, 1, &rows[static_cast<size_t>(y) * w], 1);
+				for (int x = 0; x < w; ++x) line(&rows[x], mh, w, &up[x], w);
+				for (size_t i = 0; i < up.size(); ++i)
+					upscaled[i] = static_cast<uint16_t>(std::lround(64.0 + (std::min)(1.0, (std::max)(0.0, up[i])) * 876.0));
+			}
+			// The native UI: a panel with rows of 1-2 pixel glyph strokes (4K detail), top half.
+			std::vector<uint16_t> mixed = upscaled;
+			{
+				std::mt19937 rng(23);
+				for (int y = 0; y < h / 2; ++y)
+					for (int x = 0; x < w; ++x)
+						mixed[static_cast<size_t>(y) * w + x] = 180;
+				for (int row = 0; row * 48 + 60 < h / 2; ++row)
+					for (int glyph = 0; glyph * 18 + 80 < w - 80; ++glyph)
+					{
+						const unsigned long long bits = (static_cast<unsigned long long>(rng()) << 32) | rng();
+						for (int gy = 0; gy < 7; ++gy)
+							for (int gx = 0; gx < 5; ++gx)
+							{
+								if (!((bits >> (gy * 5 + gx)) & 1ull)) continue;
+								for (int py = 0; py < 3; ++py)
+									for (int px = 0; px < 2; ++px)
+									{
+										const int x = 80 + glyph * 18 + gx * 2 + px, y = 60 + row * 48 + gy * 3 + py;
+										mixed[static_cast<size_t>(y) * w + x] = 900;
+									}
+							}
+					}
+			}
+			g_harnessWidth = w;
+			g_harnessHeight = h;
+			g_harnessLumaShift = 2;     // 1 master pixel per frame: still an exact 2x upscale
+			g_harnessShotFrames = 36;   // a cut (new framing and a brightness jump) every 1.5 s at 24p
+			const FramePlan plan = RatePlan(24.0);
+			const std::string settings = "source_resolution: auto\nsource_resolution_evidence_shots: 1\nsource_resolution_evidence_seconds: 2\n";
+			auto report = [](const char* name, const RunResult& r) {
+				Logger::WriteMessage((std::string(name) + ": " + r.sourceStatus + "\n").c_str());
+				for (const std::string& line : r.log)
+					if (line.find("Re-base") != std::string::npos || line.find("Source resolution") != std::string::npos)
+						Logger::WriteMessage(("   " + line + "\n").c_str());
+			};
+			g_harnessLumaPicture = upscaled;
+			g_harnessLumaStaticRows = 0;
+			const RunResult plain = Run(VideoFrameEncoding::V210, "gpu", 14.0, false, settings, false, &plan);
+			report("upscale", plain);
+			g_harnessLumaPicture = mixed;
+			g_harnessLumaStaticRows = h / 2;
+			const RunResult menu = Run(VideoFrameEncoding::V210, "gpu", 14.0, false, settings, false, &plan);
+			report("native UI over the upscale", menu);
+			Assert::IsTrue(plain.presented && menu.presented, L"both runs presented");
+			Assert::IsTrue(plain.Logged("Re-base: 3840x2160 ->"),
+				(L"positive control: the plain 2x upscale is re-based under auto\n" + plain.Tail()).c_str());
+			Assert::IsTrue(menu.sourceStatus.find("source_resolution auto") != std::string::npos &&
+				menu.sourceStatus.find("not read") == std::string::npos, (L"the mixed screen was read (anchor)\n" + menu.Tail()).c_str());
+			Assert::IsFalse(menu.Logged("Re-base:"), (L"native UI over half the screen: never re-based\n" + menu.Tail()).c_str());
+		}
+
+		// Automatic calibration (docs/calibration/AUTO-CALIBRATION.md), GPU only
+		// (VP_TEST_GPU=hardware): patches through the running renderer. The
+		// backbuffer is read back (PatternReadback, 10-bit swapchains) to prove the
+		// codes are exact - no sigma-delta, dither, LUT or tone mapping on the patch -
+		// for full field, a 10% window with its surround, and a BTB code; then video
+		// resumes.
+		BEGIN_TEST_METHOD_ATTRIBUTE(CalibrationPatternsAreExactCodesInTheBackbuffer)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CalibrationPatternsAreExactCodesInTheBackbuffer)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("CalibrationPatternsAreExactCodesInTheBackbuffer")) return;
+			struct Shot
+			{
+				Calibration::PatternRequest request;
+				Calibration::PatternOutputInfo after;
+				bool shown = false, checked = false;
+				double shownAt = 0.0, checkedAt = 0.0;
+				std::string error;
+			};
+			Calibration::PatternOutputInfo format;
+			bool formatRead = false;
+			Shot shots[3];
+			bool ended = false;
+			FramePlan plan;
+			plan.tick = [&](IVideoRenderer& renderer, double t)
+			{
+				if (!formatRead && t >= 1.0)
+				{
+					formatRead = VpvCalls::GetCalibrationOutput(&renderer, format);
+					if (!formatRead) return;
+					std::string reason;
+					if (!Calibration::PatternFormatSupported(format, reason)) return;
+					const double grey = 0.5, btb = Calibration::LimitedCodeToSignal(4);
+					const Calibration::PatchCodes white = Calibration::CodesForSignal(format, { 1.0, 1.0, 1.0 });
+					const Calibration::PatchCodes mid = Calibration::CodesForSignal(format, { grey, grey * 0.5, grey * 0.25 });
+					const Calibration::PatchCodes black = Calibration::CodesForSignal(format, { 0.0, 0.0, 0.0 });
+					const Calibration::PatchCodes below = Calibration::CodesForSignal(format, { btb, btb, btb });
+					for (int c = 0; c < 3; ++c)
+					{
+						shots[0].request.patch[c] = white.container[c];
+						shots[1].request.patch[c] = mid.container[c];
+						shots[1].request.background[c] = black.container[c];
+						shots[2].request.patch[c] = format.limitedRange ? below.container[c] : black.container[c];
+					}
+					shots[1].request.windowAreaPercent = 10.0f;
+				}
+				// Each shot follows the previous one's check. A shot is checked once its generation was
+				// presented twice and read back, or 3 s after it was requested (an off-screen render loop can
+				// stall for shader compiles at the start; a fixed 0.6 s window then read generation 0).
+				for (int i = 0; i < 3; ++i)
+				{
+					const double at = i == 0 ? 1.2 : (shots[i - 1].checked ? shots[i - 1].checkedAt + 0.2 : 1e9);
+					if (formatRead && !shots[i].shown && t >= at)
+					{
+						shots[i].request.active = true;
+						shots[i].request.generation = static_cast<uint64_t>(i + 1);
+						shots[i].request.flags = Calibration::PatternReadback;
+						CString reason;
+						shots[i].shown = VpvCalls::SetCalibrationPattern(&renderer, shots[i].request, reason);
+						shots[i].error = CStringA(reason).GetString();
+						shots[i].shownAt = t;
+						if (!shots[i].shown) { shots[i].checked = true; shots[i].checkedAt = t; }
+					}
+					if (shots[i].shown && !shots[i].checked && t >= shots[i].shownAt + 0.6)
+					{
+						VpvCalls::GetCalibrationOutput(&renderer, shots[i].after);
+						const uint64_t generation = static_cast<uint64_t>(i + 1);
+						const bool done = shots[i].after.presentedGeneration == generation && shots[i].after.presentsOfGeneration >= 2 &&
+							(shots[i].after.containerBits != 10 || shots[i].after.readbackGeneration == generation);
+						if (done || t >= shots[i].shownAt + 3.0)
+						{
+							shots[i].checked = true;
+							shots[i].checkedAt = t;
+						}
+					}
+				}
+				if (!ended && shots[2].checked && t >= shots[2].checkedAt + 0.2)
+				{
+					Calibration::PatternRequest off;
+					CString reason;
+					ended = VpvCalls::SetCalibrationPattern(&renderer, off, reason);
+				}
+			};
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 12.0, false, std::string(), false, &plan);
+			for (const std::string& line : r.log)
+				if (line.find("Calibration patterns:") != std::string::npos || line.find("blit") != std::string::npos)
+					Logger::WriteMessage(("   " + line).c_str());
+			Logger::WriteMessage(("format: container " + std::to_string(format.containerBits) + " code " +
+				std::to_string(format.codeBits) + (format.limitedRange ? " limited" : " full") + " " +
+				std::to_string(format.width) + "x" + std::to_string(format.height) + " " +
+				std::to_string(format.refreshHz) + " Hz\n").c_str());
+			Assert::IsTrue(r.presented, (L"video presented before the patterns\n" + r.Tail()).c_str());
+			Assert::IsTrue(formatRead && format.available, L"GetCalibrationOutput reports the output");
+			std::string reason;
+			Assert::IsTrue(Calibration::PatternFormatSupported(format, reason), std::wstring(reason.begin(), reason.end()).c_str());
+			for (int i = 0; i < 3; ++i)
+			{
+				const Shot& s = shots[i];
+				const std::wstring shot = L"shot " + std::to_wstring(i) + L": ";
+				Assert::IsTrue(s.shown, (shot + std::wstring(s.error.begin(), s.error.end())).c_str());
+				Assert::AreEqual(static_cast<uint64_t>(i + 1), s.after.presentedGeneration, (shot + L"the patch was presented\n" + r.Tail()).c_str());
+				Assert::IsTrue(s.after.presentsOfGeneration >= 2, (shot + L"presented every refresh").c_str());
+			}
+			Assert::IsTrue(ended, L"patterns ended");
+			Assert::IsTrue(r.Logged("Calibration patterns: started"), r.Tail().c_str());
+			Assert::IsTrue(r.Logged("Calibration patterns: ended"), r.Tail().c_str());
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Hardware,
+				"CalibrationPatternsShowAndReadBackThroughTheRenderer", format.containerBits == 10,
+				"8-bit swapchain: 10-bit swapchain required for exact patch code readback"))
+				return;
+			for (int i = 0; i < 3; ++i)
+			{
+				const Shot& s = shots[i];
+				const std::wstring shot = L"shot " + std::to_wstring(i) + L": ";
+				Assert::AreEqual(static_cast<uint64_t>(i + 1), s.after.readbackGeneration, (shot + L"read back").c_str());
+				for (int c = 0; c < 3; ++c)
+				{
+					Assert::AreEqual(static_cast<int>(s.request.patch[c]), static_cast<int>(s.after.readbackCenter[c]),
+						(shot + L"the centre pixel holds the exact patch code").c_str());
+					const int cornerWant = i == 1 ? s.request.background[c] : s.request.patch[c];
+					Assert::AreEqual(cornerWant, static_cast<int>(s.after.readbackCorner[c]),
+						(shot + (i == 1 ? L"the corner holds the surround" : L"full field reaches the corner")).c_str());
+				}
+			}
+		}
+
+		// The whole session (Quick plan) through the running renderer with a
+		// simulated meter reading the codes the renderer was asked to show: the
+		// wizard's patch timing (present twice, then settle) and its end state
+		// (patterns off, video back) on the real GPU. GPU only.
+		BEGIN_TEST_METHOD_ATTRIBUTE(CalibrationDryRunThroughTheRenderer)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CalibrationDryRunThroughTheRenderer)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("CalibrationDryRunThroughTheRenderer")) return;
+			char base[MAX_PATH];
+			GetTempPathA(MAX_PATH, base);
+			const std::string folder = std::string(base) + "vp-calibration-gpu-" + std::to_string(GetTickCount64());
+			CreateDirectoryA(folder.c_str(), nullptr);
+			const std::string config = folder + "\\VideoProcessor.cfg";
+			{
+				std::ofstream file(config, std::ios::binary);
+				file << "[vprenderer.color.Rec709]\ncalibration_lut_enabled: false\ncalibration_lut_bt709: none\n";
+			}
+			std::shared_ptr<Calibration::RendererPatternSink> sink;
+			std::shared_ptr<Calibration::CalibrationSession> session;
+			std::unique_ptr<Calibration::ISessionClock> clock = Calibration::CreateSystemClock();
+			std::thread worker;
+			bool started = false;
+			double startT = 0.0;
+			bool timedOut = false;
+			std::string lastReason;
+			Calibration::SessionStatus final;
+			// Diagnostics: the patch index against time (one sample per tick), so a slow run shows
+			// where the seconds went, and the renderer's own pattern timing from its log.
+			struct PatchSample { double seconds; int patchIndex; };
+			std::vector<PatchSample> timeline;
+			FramePlan plan;
+			plan.tick = [&](IVideoRenderer& renderer, double t)
+			{
+				if (started && session && !final.measured)
+				{
+					const int index = session->Status().patchIndex;
+					if (timeline.empty() || timeline.back().patchIndex != index) timeline.push_back({ t, index });
+				}
+				// Start only once the renderer reports a usable output: at a fixed 1 s the render thread can still be
+				// initialising (cold shader cache), and the session would fail with "the renderer is not running".
+				Calibration::PatternOutputInfo ready;
+				if (!started && t >= 1.0)
+				{
+					const bool got = VpvCalls::GetCalibrationOutput(&renderer, ready);
+					lastReason = got ? std::string(ready.reason) : std::string("GetCalibrationOutput returned false");
+				}
+				if (!started && t >= 1.0 && ready.available)
+				{
+					started = true;
+					startT = t;
+					IVideoRenderer* raw = &renderer;
+					sink = std::make_shared<Calibration::RendererPatternSink>(
+						[raw]() { return std::shared_ptr<IVideoRenderer>(raw, [](IVideoRenderer*) {}); });
+					Calibration::CalibrationSettings settings;
+					settings.plan = Calibration::PlanChoice::Quick;
+					settings.warmupMinutes = 0;
+					settings.settleMs = 40;
+					settings.verifyAfter = false;
+					settings.lutSize = 17;
+					Calibration::SessionEnvironment env;
+					env.vpRoot = folder;
+					env.configPath = config;
+					env.displayName = "gpu-dry-run";
+					Calibration::RendererPatternSink* s = sink.get();
+					std::unique_ptr<Calibration::IMeter> meter(new Calibration::SimulatedScreenMeter(
+						[s](Calibration::Vec3& device) { return s->Showing(device); },
+						Calibration::SimulatedDisplayParams(), Calibration::SimulatedMeterParams(), nullptr));
+					session = std::make_shared<Calibration::CalibrationSession>(settings, env, std::move(meter), 0.002,
+						*sink, *clock);
+					session->Start();
+					worker = std::thread([session]()
+					{
+						while (session->Step())
+							if (session->Status().step == Calibration::SessionStep::Placement && session->Status().haveReading)
+								session->Continue();
+					});
+				}
+				if (started && worker.joinable() && (session->Finished() ||
+					session->Status().step == Calibration::SessionStep::Review ||
+					t >= (std::min)(startT + 27.0, 29.5)))
+				{
+					timedOut = !session->Finished() && session->Status().step != Calibration::SessionStep::Review;
+					if (session->Status().step != Calibration::SessionStep::Review) session->Cancel();
+					else session->Discard();
+					worker.join();
+					final = session->Status();
+				}
+			};
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 30.0, false, std::string(), false, &plan);
+			if (worker.joinable())
+			{
+				session->Cancel();
+				worker.join();
+			}
+			if (!started)
+				Assert::Fail((L"renderer never reported a usable calibration output within the run: " +
+					std::wstring(lastReason.begin(), lastReason.end())).c_str());
+			Logger::WriteMessage(("dry run: " + std::string(Calibration::ToString(final.step)) + " measured " +
+				std::to_string(final.measured) + " skipped " + std::to_string(final.skipped) + " format " + final.format +
+				"\n" + final.message + "\n" + final.review + "\n").c_str());
+			{
+				std::string trace;
+				for (const PatchSample& sample : timeline)
+					trace += "  t=" + std::to_string(sample.seconds) + " s: patch " + std::to_string(sample.patchIndex) + "\n";
+				Logger::WriteMessage(("patch timeline (a new line per patch):\n" + trace).c_str());
+				std::string lines;
+				for (const std::string& line : r.log)
+					if (line.find("Calibration") != std::string::npos || line.find("calibration patch") != std::string::npos)
+						lines += "  " + line + "\n";
+				Logger::WriteMessage(("renderer calibration log lines:\n" + lines).c_str());
+			}
+			Assert::IsTrue(r.presented, r.Tail().c_str());
+			Assert::IsFalse(timedOut, L"the session did not finish within its own budget after it started");
+			Assert::IsTrue(final.step == Calibration::SessionStep::Discarded,
+				(L"the dry run reached the review\n" + std::wstring(final.message.begin(), final.message.end())).c_str());
+			Assert::IsTrue(final.measured > 50);
+			Assert::IsTrue(r.Logged("Calibration patterns: ended"), r.Tail().c_str());
+		}
+
+		// Calibration phase 2 (HDR verify), GPU only: the renderer reports VP's own
+		// tone curve (libplacebo's, for the frame's colour mapping) and the HDR
+		// metadata it sends with the output format - on a PQ output only. On an SDR
+		// output the fields stay empty (the verify run refuses SDR).
+		BEGIN_TEST_METHOD_ATTRIBUTE(CalibrationToneCurveReportedWithTheOutput)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CalibrationToneCurveReportedWithTheOutput)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("CalibrationToneCurveReportedWithTheOutput")) return;
+			Calibration::PatternOutputInfo info;
+			bool read = false;
+			FramePlan plan;
+			plan.tick = [&](IVideoRenderer& renderer, double t)
+			{
+				if (!read && t >= 1.5) read = VpvCalls::GetCalibrationOutput(&renderer, info);
+			};
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 3.0, false, std::string(), false, &plan);
+			Assert::IsTrue(r.presented, r.Tail().c_str());
+			Assert::IsTrue(read, L"GetCalibrationOutput reports the output");
+			Logger::WriteMessage(("transfer " + std::to_string(static_cast<int>(info.transfer)) + " tone points " +
+				std::to_string(info.toneCurveCount) + " function " + info.toneFunction + " source peak " +
+				std::to_string(info.sourcePeakNits) + " target peak " + std::to_string(info.targetPeakNits) + "\n").c_str());
+			if (info.transfer != Calibration::SignalTransfer::Pq)
+			{
+				Assert::AreEqual(0u, info.toneCurveCount, L"no tone curve on an SDR output");
+				// PQ tone-curve assertions live in CalibrationToneCurveReportedWithTheOutput_HdrLeg (Kind::PqOutput).
+				return;
+			}
+			Assert::IsTrue(info.toneCurveCount >= 2);
+			Assert::IsTrue(info.targetPeakNits > 0.0f && info.sourcePeakNits > 0.0f);
+			for (uint32_t i = 1; i < info.toneCurveCount; ++i)
+			{
+				Assert::IsTrue(info.toneCurveSourceNits[i] > info.toneCurveSourceNits[i - 1]);
+				Assert::IsTrue(info.toneCurveOutputNits[i] >= info.toneCurveOutputNits[i - 1]);
+				Assert::IsTrue(info.toneCurveOutputNits[i] <= info.targetPeakNits * 1.01f + 0.01f);
+			}
+		}
+
+		// CALIB-TONECURVE-HDR-LEG (W6-3b): dedicated PQ/HDR10 tone-curve reporting leg.
+		// Emits exact SKIP-NO-HARDWARE when no physical HDR PQ display/output is active
+		// (and fails hard under VP_TEST_REQUIRE_HARDWARE=1); hardware-free PQ curve math
+		// is verified in CalibrationLutHostTests::SyntheticPqToneCurveReportingMatchesHdrVerifyContract.
+		BEGIN_TEST_METHOD_ATTRIBUTE(CalibrationToneCurveReportedWithTheOutput_HdrLeg)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CalibrationToneCurveReportedWithTheOutput_HdrLeg)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("CalibrationToneCurveReportedWithTheOutput_HdrLeg")) return;
+			// Request a 1000-nit PQ HDR10 source on an on-screen window so an HDR-enabled display
+			// produces a genuine PL_COLOR_TRC_PQ target and exercises Adapter::NoteToneCurve/FillOutputInfo.
+			g_harnessPqSourceNits = 1000.0;
+			Calibration::PatternOutputInfo info;
+			bool read = false;
+			FramePlan plan;
+			plan.tick = [&](IVideoRenderer& renderer, double t)
+			{
+				if (!read && t >= 1.5) read = VpvCalls::GetCalibrationOutput(&renderer, info);
+			};
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 3.0, false, std::string(), true, &plan);
+			Assert::IsTrue(r.presented, r.Tail().c_str());
+			Assert::IsTrue(read, L"GetCalibrationOutput reports the output");
+			if (info.transfer != Calibration::SignalTransfer::Pq)
+				Assert::AreEqual(0u, info.toneCurveCount, L"SDR output must not report a PQ tone curve");
+			// W6 fix B2 (S2, tests-tools M4): the PQ leg is a real prerequisite (Kind::PqOutput), not a bare log line. Under
+			// VP_TEST_REQUIRE_HARDWARE=1 (the chain gate) an SDR output FAILS this test, and the gate lists it as the known failure
+			// S5-HIGH-01 (run_chain_gate.ps1 $knownFailures) until the output policy can produce a PQ target.
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::PqOutput, "CalibrationToneCurveReportedWithTheOutput_HdrLeg",
+				info.transfer == Calibration::SignalTransfer::Pq,
+				"the output is not PQ: LibplaceboOutputPolicy implements SDR-only DXGI swapchain encodings (S5-HIGH-01, deferred; SDR "
+				"toneCurveCount=0 verified; the reporting contract is CalibrationLutHostTests::SyntheticPqToneCurveReportingMatchesHdrVerifyContract)"))
+				return;
+			Assert::IsTrue(info.toneCurveCount >= 2 && info.toneCurveCount <= Calibration::PatternOutputInfo::ToneCurveMax,
+				L"PQ output must report a valid tone curve sample count");
+			Assert::IsTrue(info.targetPeakNits > 0.0f && info.sourcePeakNits > 0.0f && info.targetBlackNits >= 0.0f,
+				L"PQ output must report positive source/target peak luminance");
+			Assert::IsTrue(info.toneFunction[0] != '\0', L"PQ output must name the active tone-mapping function");
+			Assert::IsTrue(info.sentMaxLuma >= 0.0f && info.sentMinLuma >= 0.0f,
+				L"PQ output must report non-negative HDR metadata");
+			for (uint32_t i = 1; i < info.toneCurveCount; ++i)
+			{
+				Assert::IsTrue(info.toneCurveSourceNits[i] > info.toneCurveSourceNits[i - 1],
+					L"PQ tone curve source nits must strictly increase");
+				Assert::IsTrue(info.toneCurveOutputNits[i] >= info.toneCurveOutputNits[i - 1],
+					L"PQ tone curve output nits must be monotonic");
+				Assert::IsTrue(info.toneCurveOutputNits[i] <= info.targetPeakNits * 1.01f + 0.01f,
+					L"PQ tone curve output must stay bounded by target peak");
+			}
+		}
+
+		// ---- Vector engine on demand (vector_demand). The renderer logs "Vector engine: <status>"
+		// on change, "Vector engine: vectors delivered (...)" once per mode and a 5 s statistics line.
+
+		// Probe NVIDIA Optical Flow hardware capability directly via DXGI + NvOpticalFlow::Engine (as in
+		// ProducerThroughputBench / NvOpticalFlowTests) rather than self-probing the renderer at 23.976p
+		// (which masked broken NVOF as SKIP-NO-ENGINE and failed on 120 Hz / integer-multiple displays).
+		static bool VectorTestEngineHere(std::string& outReason)
+		{
+			static int engineHere = -1;
+			static std::string cachedReason;
+			const std::string adapterFilter = HarnessEnvText("VP_TEST_ADAPTER");
+			if (adapterFilter.empty() && engineHere >= 0)
+			{
+				outReason = cachedReason;
+				return engineHere != 0;
+			}
+
+			CComPtr<IDXGIFactory1> factory;
+			if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
+			{
+				outReason = "CreateDXGIFactory1 failed";
+				return false;
+			}
+
+			std::string filterUpper = adapterFilter;
+			for (size_t i = 0; i < filterUpper.size(); ++i)
+				filterUpper[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(filterUpper[i])));
+
+			CComPtr<IDXGIAdapter1> chosen;
+			DXGI_ADAPTER_DESC1 chosenDesc{};
+			for (UINT i = 0; !chosen; ++i)
+			{
+				CComPtr<IDXGIAdapter1> adapter;
+				if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND)
+					break;
+				DXGI_ADAPTER_DESC1 desc{};
+				if (FAILED(adapter->GetDesc1(&desc)))
+					continue;
+				if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+					continue;
+				char nameBuf[256] = {};
+				WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, nameBuf, sizeof(nameBuf) - 1, nullptr, nullptr);
+				std::string nameUpper(nameBuf);
+				for (size_t k = 0; k < nameUpper.size(); ++k)
+					nameUpper[k] = static_cast<char>(std::toupper(static_cast<unsigned char>(nameUpper[k])));
+				if (!filterUpper.empty() && nameUpper.find(filterUpper) == std::string::npos)
+					continue;
+				if (desc.VendorId == 0x10DE || !filterUpper.empty())
+				{
+					chosen = adapter;
+					chosenDesc = desc;
+				}
+			}
+
+			if (!chosen || chosenDesc.VendorId != 0x10DE)
+			{
+				outReason = filterUpper.empty()
+					? "no hardware NVIDIA DXGI adapter found for NvOpticalFlow"
+					: ("selected VP_TEST_ADAPTER='" + adapterFilter + "' is not a hardware NVIDIA adapter");
+				if (adapterFilter.empty())
+				{
+					engineHere = 0;
+					cachedReason = outReason;
+				}
+				return false;
+			}
+
+			const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+			CComPtr<ID3D11Device> device;
+			CComPtr<ID3D11DeviceContext> context;
+			if (FAILED(D3D11CreateDevice(chosen, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels, 2,
+				D3D11_SDK_VERSION, &device, nullptr, &context)))
+			{
+				outReason = "D3D11CreateDevice failed on NVIDIA adapter";
+				return false;
+			}
+
+			NvOpticalFlow::Engine engine;
+			const bool opened = engine.Open(device, context, 960, 540, NvOpticalFlow::Preset::Fast);
+			outReason = opened ? std::string() : ("NvOpticalFlow::Engine::Open failed on NVIDIA adapter: " + engine.LastError());
+			if (adapterFilter.empty())
+			{
+				engineHere = opened ? 1 : 0;
+				cachedReason = outReason;
+			}
+			return opened;
+		}
+
+		// Vectors were delivered: the on-demand engine says so, or the look-ahead worker reports pair hits (periodic line, H > 0) or,
+		// at the end of the run, "pairs taken N" with N > 0 (the periodic line can be missed by a short run).
+		static bool VectorsDelivered(const RunResult& r)
+		{
+			if (r.Logged("Vector engine: vectors delivered"))
+				return true;
+			for (const std::string& line : r.log)
+			{
+				if (line.find("Vector engine: ") != std::string::npos && line.find("(ahead hits ") != std::string::npos &&
+					line.find("(ahead hits 0,") == std::string::npos)
+					return true;
+				const size_t at = line.find("Motion ahead: ");
+				const size_t taken = at == std::string::npos ? std::string::npos : line.find("pairs taken ", at);
+				if (taken != std::string::npos && std::atoll(line.c_str() + taken + 12) > 0)
+					return true;
+			}
+			return false;
+		}
+
+		static std::string VectorTestLines(const RunResult& r)
+		{
+			std::string out;
+			for (const std::string& line : r.log)
+				if (line.find("Vector engine:") != std::string::npos || line.find("Motion ahead") != std::string::npos)
+					out += "  " + line + "\n";
+			return out;
+		}
+
+		static bool VectorTestSkip(const char* name)
+		{
+			std::string reason;
+			const bool ok = VectorTestEngineHere(reason);
+			return !HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Gpu, name, ok,
+				reason.empty() ? "no NVIDIA optical-flow engine available" : reason);
+		}
+
+		// WAIVER-B1-ENGINE-04 (lead18 plan-motion-engine-switch.md (b)): the W2-C1 starter rule (WAIVER-C1-10) is retired: the motion
+		// engine is ONE switch and any registered want runs it. The "no starter" status wording ("idle (no starter)", "loaded idle for
+		// hiccup repair (no starter runs it)", "loaded, not running (no starter runs it)") never appears any more.
+		static bool StarterWordingLogged(const RunResult& r)
+		{
+			for (const std::string& line : r.log)
+				if (line.find("Vector engine: ") != std::string::npos && line.find("no starter") != std::string::npos)
+					return true;
+			return false;
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(VectorEngineDeliversAtEveryRate)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(VectorEngineDeliversAtEveryRate)
+		{
+			const HarnessScope harnessScope;
+			// WAIVER-B1-ENGINE-04 (lead18 plan-motion-engine-switch.md (d6); supersedes WAIVER-C1-10's leg A): the motion engine is ONE
+			// switch, default on, with no starter gate, so the original premise is back: VP's debander on as the vector consumer, the engine
+			// runs on demand at every source rate and delivers vectors.
+			// Leg A, shipped defaults (no de-judder), VP's debander on: the engine is on and delivers vectors at every rate; no starter
+			// wording; no extras, no de-judder, no interpolation (the deband hold is not a synthesis consumer).
+			// Leg B, the de-judder's standing demand (dejudder_strength): unchanged (the positive de-judder case).
+			// Leg C (new): vector_demand off with the debander on: no motion work, no "Vector engine:" line, the OFF status line names
+			// the deband hold (Ctrl+I), and it is not a Fallbacks entry (Q2).
+			// The signal rate is the source rate; the display is the machine's own (the engine keys on
+			// the source, never on the display: 30p on 60 Hz and 24p on 24 Hz are source-rate cases).
+			if (!RequireHardwareOrSkip("VectorEngineDeliversAtEveryRate")) return;
+			if (VectorTestSkip("VectorEngineDeliversAtEveryRate")) return;
+			struct Rate { const char* name; int numerator; int denominator; bool film; };
+			const Rate rates[] = { { "24p", 24000, 1001, true }, { "30p", 30000, 1001, false }, { "50p", 50000, 1000, false },
+				{ "60p", 60000, 1000, false }, { "59.94p", 60000, 1001, false } };
+			int positiveLegs = 0;
+			for (const Rate& rate : rates)
+			{
+				FramePlan plan;
+				plan.rateNumerator = rate.numerator;
+				plan.rateDenominator = rate.denominator;
+				plan.step = [](int n) { FrameStep f; f.content = n; return f; };
+				const std::wstring name = HarnessWide(rate.name);
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 6.0, rate.film, "deband_vp: on\n", false, &plan);
+				Logger::WriteMessage((std::string(rate.name) + " (deband_vp only):\n" + VectorTestLines(r)).c_str());
+				Assert::IsTrue(r.presented, (name + L": frames presented\n" + r.Tail()).c_str());
+				Assert::IsFalse(StarterWordingLogged(r), (name + L": the starter wording is retired\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("Vector engine: on"), (name + L": the vector engine is on for the deband hold\n" + r.Tail()).c_str());
+				Assert::IsTrue(VectorsDelivered(r), (name + L": vectors delivered to the deband hold\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("De-judder extras:"), (name + L": no extras ran\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("De-judder: active"), (name + L": the de-judder never active\n" + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Interpolation: interpolating"), (name + L": no interpolation ran\n" + r.Tail()).c_str());
+				const RunResult o = Run(VideoFrameEncoding::V210, "gpu", 6.0, rate.film, "vector_demand: off\ndeband_vp: on\n", false, &plan);
+				Logger::WriteMessage((std::string(rate.name) + " (vector_demand off):\n" + VectorTestLines(o) + "  status: " + o.dejudderStatus +
+					"\n  " + o.fallbacksStatus + "\n").c_str());
+				Assert::IsTrue(o.presented, (name + L": engine off: frames presented\n" + o.Tail()).c_str());
+				Assert::IsFalse(o.Logged("Vector engine:"), (name + L": engine off: no Vector engine line\n" + o.Tail()).c_str());
+				Assert::IsFalse(VectorsDelivered(o), (name + L": engine off: no vectors delivered\n" + o.Tail()).c_str());
+				Assert::IsTrue(o.dejudderStatus.find("motion engine off (setting): ") != std::string::npos &&
+					o.dejudderStatus.find("deband hold") != std::string::npos &&
+					o.dejudderStatus.find("use their non-motion path") != std::string::npos,
+					(name + L": engine off: the status line names the deband hold\n" + HarnessWide(o.dejudderStatus) + o.Tail()).c_str());
+				Assert::IsTrue(o.fallbacksStatus.find("motion engine") == std::string::npos &&
+					o.fallbacksStatus.find("without vectors") == std::string::npos,
+					(name + L": engine off is a setting, not a Fallbacks entry (Q2)\n" + HarnessWide(o.fallbacksStatus)).c_str());
+				const RunResult s = Run(VideoFrameEncoding::V210, "gpu", 6.0, rate.film, "deband_vp: on\ndejudder_strength: 0.25\n", false, &plan);
+				Logger::WriteMessage((std::string(rate.name) + " (de-judder standing demand = starter):\n" + VectorTestLines(s)).c_str());
+				Assert::IsTrue(s.presented, (name + L": starter run: frames presented\n" + s.Tail()).c_str());
+				// A source the de-judder serves by repeats alone (display rate an integer multiple of the source rate, e.g. 30p on ~60 Hz) or
+				// that is as fast as the display needs no motion estimate; derived from the measured display rate (never from a log string).
+				const double ratio = HarnessMonitorHz() / (double(rate.numerator) / double(rate.denominator));
+				// Video (50 Hz and up, 49 Hz with the 2% tolerance: DejudderPolicy kVideoRateFloorHz) is never de-juddered on any display; a film-like
+				// source on a display that is an integer multiple of it is served by repeats. Both follow from the measured rates, at any display rate.
+				const double sourceHz = double(rate.numerator) / double(rate.denominator);
+				const bool videoClass = sourceHz >= 49.0;
+				const bool repeatServed = videoClass || std::fabs(ratio - std::floor(ratio + 0.5)) < 0.02 * ratio || ratio < 1.25;
+				if (repeatServed)
+				{
+					// B1 (OD:813-814): starter gate retired; deband_vp: on delivers vectors at every rate while de-judder stays inactive on repeat-served sources.
+					Assert::IsTrue(s.Logged("Vector engine: on"), (name + L": repeat-served source with deband_vp still runs vector engine\n" + s.Tail()).c_str());
+					Assert::IsTrue(VectorsDelivered(s), (name + L": repeat-served source with deband_vp still delivers vectors\n" + s.Tail()).c_str());
+					Assert::IsFalse(s.Logged("De-judder extras:"), (name + L": repeat-served source runs no de-judder extras\n" + s.Tail()).c_str());
+					Assert::IsFalse(s.Logged("De-judder: active"), (name + L": repeat-served source keeps de-judder inactive\n" + s.Tail()).c_str());
+					continue;
+				}
+				++positiveLegs;
+				Assert::IsTrue(s.Logged("Vector engine: on"), (name + L": with a starter the vector engine is on\n" + s.Tail()).c_str());
+				Assert::IsTrue(VectorsDelivered(s), (name + L": with a starter vectors are delivered\n" + s.Tail()).c_str());
+			}
+			// Every film-like rate that is not repeat-served on this display must reach the positive leg (24p on a ~60 Hz display does);
+			// on a display that is an integer multiple of every film rate (e.g. 120 Hz) the product serves all of them by repeats and none is due.
+			int expectedPositive = 0;
+			for (const Rate& rate : rates)
+			{
+				const double hz = double(rate.numerator) / double(rate.denominator);
+				const double r = HarnessMonitorHz() / hz;
+				if (!(hz >= 49.0 || std::fabs(r - std::floor(r + 0.5)) < 0.02 * r || r < 1.25))
+					++expectedPositive;
+			}
+			Assert::AreEqual(expectedPositive, positiveLegs, L"every non-repeat-served film-like rate reached the positive starter leg");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ThirtyPDejudderStarterPresentsFrames)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ThirtyPDejudderStarterPresentsFrames)
+		{
+			const HarnessScope harnessScope;
+			// D-30P-DEJUDDER-STALL (102b; HF 2026-11-14 07:31): a 30p source with the de-judder starter (dejudder_strength) on a
+			// display (the ratio is logged; an integer multiple is the suspect case) must still present frames. The rate is the source's own and the
+			// display is the machine's (never a fixed 60 Hz: HarnessMonitorHz). New test only; the existing legs are unchanged.
+			// Overlap: VectorEngineDeliversAtEveryRate leg B (30p) makes the same Run and asserts presented; this is the focused
+			// regression + diagnostic leg for D-30P (adds the render_failed assert, the filtered lines and the full log).
+			// Batch B (WAIVER-B1-ENGINE-04, name only): "starter" here means the de-judder's standing demand (dejudder_strength); the
+			// starter gate is retired (the engine is one switch), the test name and its log tags stay for the D-30P records.
+			if (!RequireHardwareOrSkip("ThirtyPDejudderStarterPresentsFrames")) return;
+			if (VectorTestSkip("ThirtyPDejudderStarterPresentsFrames")) return;
+			// D-30P-COLD-START-STALL (102b): VP_TEST_D30P_COLD_CACHE=1 runs this test on a fresh, empty shader cache (removed
+			// before and after), so each rerun is a real cold start. Unset: the shared warm cache, as every other test.
+			struct ColdFolder
+			{
+				std::string path;
+				explicit ColdFolder(const std::string& p) : path(p) { if (!path.empty()) RemoveFolderTree(path); }
+				~ColdFolder() { if (!path.empty()) RemoveFolderTree(path); }
+			};
+			const bool coldCache = HarnessEnvText("VP_TEST_D30P_COLD_CACHE") == "1";
+			const std::string runTag = std::to_string(GetCurrentProcessId()) + "-" +
+				std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+			const std::string coldName = coldCache ? "vp-harness-shader-cache-d30p-cold-" + runTag : std::string();
+			const ColdFolder cold(coldCache ? Here() + coldName : std::string());
+			if (coldCache) g_harnessShaderCacheName = coldName;
+			Logger::WriteMessage(coldCache ? ("30p starter: cold shader cache " + coldName + "\n").c_str() : "30p starter: warm shader cache\n");
+			FramePlan plan;
+			plan.rateNumerator = 30000;
+			plan.rateDenominator = 1001;
+			plan.step = [](int n) { FrameStep f; f.content = n; return f; };
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 6.0, false, "deband_vp: on\ndejudder_strength: 0.25\n", false, &plan);
+			// The whole run's presentation-relevant lines (the 25-line Tail is too short to show why nothing presented).
+			std::string why;
+			int kept = 0;
+			for (const std::string& line : r.log)
+			{
+				if (kept >= 400) break;
+				if (line.find("render_failed") != std::string::npos || line.find("Present failed") != std::string::npos ||
+					line.find("Render-ahead") != std::string::npos || line.find("De-judder") != std::string::npos ||
+					line.find("Motion ahead") != std::string::npos || line.find("consecutive") != std::string::npos ||
+					line.find("paused") != std::string::npos || line.find("stale") != std::string::npos || line.find("Alpha dropped") != std::string::npos)
+				{
+					why += line.substr(0, 300) + "\n";
+					++kept;
+				}
+			}
+			{   // the whole run log, start to end, beside the TRX (the assert message carries only the filtered lines)
+				char* temp = nullptr; size_t n = 0;
+				if (_dupenv_s(&temp, &n, "TEMP") == 0 && temp)
+				{
+					// One file per run (PID + time), so reruns keep every log; the path is reported only when the write succeeded.
+					const std::string path = std::string(temp) + "\\d30p-starter-full-" + runTag + ".log";
+					free(temp);
+					std::ofstream out(path, std::ios::trunc);
+					for (const std::string& line : r.log) out << line << "\n";
+					out.flush();
+					Logger::WriteMessage(out.good() ? ("30p starter: full log " + path + "\n").c_str() : ("30p starter: full log NOT written (" + path + ")\n").c_str());
+				}
+			}
+			const double ratio = HarnessMonitorHz() / (30000.0 / 1001.0);
+			Logger::WriteMessage(("30p starter: display/source ratio " + std::to_string(ratio) + "\n" + why).c_str());
+			Assert::IsTrue(r.presented, (L"30p + de-judder starter: frames presented\n" + HarnessWide(why.c_str()) + r.Tail()).c_str());
+			Assert::IsFalse(r.Logged("Alpha dropped frame: reason=render_failed"), (L"30p + de-judder starter: no render_failed drops\n" + r.Tail()).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(VectorEngineGamesDepthOneEngagesAtOneAhead)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(VectorEngineGamesDepthOneEngagesAtOneAhead)
+		{
+			const HarnessScope harnessScope;
+			// B1 + ForwardShallow (owner 2026-11-01, 4ff748899, VectorDemand.h:211-228; B1 retired the starter gate,
+			// superseding WAIVER-C1-10): vectors never ADD queue depth, and a games queue (queue_size 4, target_frames 2,
+			// queueAheadCapacity == 1) runs forward look-ahead on its already-queued frames (ForwardShallow).
+			// Legs A (deband_vp alone) and B (deband_vp + dejudder_strength 0.25 at 24p) must:
+			//   1. engage forward shallow look-ahead and deliver real NVOF vectors (VectorsDelivered);
+			//   2. never add queue depth (policy target=2, prefill target=2, queue depth summary desired=2 healthy=1..2,
+			//      and runtime median queue depth <= 2.0).
+			// Leg C (Normal queue at 24p) remains the positive control on a full Normal queue.
+			if (!RequireHardwareOrSkip("VectorEngineGamesDepthOneEngagesAtOneAhead")) return;
+			if (VectorTestSkip("VectorEngineGamesDepthOneEngagesAtOneAhead")) return;
+			g_harnessApplySnapshot = true;
+			g_harnessQueueTarget = 2;   // the harness sets the target itself after the snapshot (SetQueueFramePolicy)
+			// LibplaceboVideoRenderer.cpp:28196 logs "Alpha queue depth summary:" every 5.0 s after first dequeue;
+			// 9.0 s wall-clock covers D3D11/libplacebo/NVOF cold-start init + prefill (~2.25 s) plus >= 5.0 s active dequeue.
+			const RunResult none = Run(VideoFrameEncoding::V210, "gpu", 9.0, false,
+				"deband_vp: on\n[queue.Low_Latency]\nqueue_size: 4\ntarget_frames: 2\n");
+			g_harnessQueueTarget = 2;
+			const FramePlan starterPlan = RatePlan(HarnessMonitorHz() * 0.4);
+			const RunResult lowStarter = Run(VideoFrameEncoding::V210, "gpu", 9.0, false,
+				"deband_vp: on\ndejudder_strength: 0.25\n[queue.Low_Latency]\nqueue_size: 4\ntarget_frames: 2\n", false, &starterPlan);
+			g_harnessQueueTarget = 0;
+			const RunResult normal = Run(VideoFrameEncoding::V210, "gpu", 9.0, false,
+				"deband_vp: on\ndejudder_strength: 0.25\n[queue.Normal]\nqueue_size: 32\ntarget_frames: 5\n", false, &starterPlan);
+			g_harnessApplySnapshot = false;
+			Logger::WriteMessage(("A deband_vp only (games shallow queue):\n" + VectorTestLines(none)).c_str());
+			Logger::WriteMessage(("B low latency with the de-judder demand (games shallow queue):\n" + VectorTestLines(lowStarter)).c_str());
+			Logger::WriteMessage(("C Normal queue:\n" + VectorTestLines(normal)).c_str());
+			struct ShallowTelemetry { long long statusCount = 0; long long logCount = 0; };
+			auto parseAfter = [](const std::string& text, const char* marker) -> long long {
+				const size_t pos = text.find(marker);
+				if (pos == std::string::npos)
+					return 0LL;
+				return std::atoll(text.c_str() + pos + std::strlen(marker));
+			};
+			auto logShallowTelemetry = [&parseAfter](const char* leg, const RunResult& r) -> ShallowTelemetry {
+				ShallowTelemetry tel;
+				std::string out = std::string(leg) + " shallow-queue stats:\n";
+				bool anyStats = false;
+				for (const std::string& line : r.log)
+				{
+					if (line.find("Vector engine: ") != std::string::npos && line.find(" pairs (ahead hits ") != std::string::npos)
+					{
+						out += "  [stats] " + line + "\n";
+						anyStats = true;
+						tel.logCount = (std::max)(tel.logCount, parseAfter(line, ", shallow backward "));
+					}
+					else if (line.find("ForwardShallow backward pairs served ") != std::string::npos)
+					{
+						out += "  [log-status] " + line + "\n";
+						tel.statusCount = (std::max)(tel.statusCount, parseAfter(line, "ForwardShallow backward pairs served "));
+					}
+				}
+				if (!anyStats)
+					out += "  [stats] (no periodic Vector engine pairs line logged)\n";
+				if (r.dejudderStatus.find("ForwardShallow backward pairs served ") != std::string::npos)
+				{
+					out += "  [status] " + r.dejudderStatus + "\n";
+					tel.statusCount = (std::max)(tel.statusCount, parseAfter(r.dejudderStatus, "ForwardShallow backward pairs served "));
+				}
+				else
+					out += "  [status] (no ForwardShallow backward pairs served in dejudderStatus)\n";
+				Logger::WriteMessage(out.c_str());
+				return tel;
+			};
+			const ShallowTelemetry telA = logShallowTelemetry("A", none);
+			const ShallowTelemetry telB = logShallowTelemetry("B", lowStarter);
+			const ShallowTelemetry telC = logShallowTelemetry("C", normal);
+			auto assertNoAddedQueueDepth = [](const RunResult& r, const wchar_t* leg) {
+				Assert::IsTrue(r.Logged("Alpha queue policy: target_frames=2 target=2"),
+					(std::wstring(leg) + L": queue policy keeps target_frames=2 target=2\n" + r.Tail()).c_str());
+				bool prefillTarget2 = false;
+				int summaryCount = 0;
+				bool allSummaryDesired2 = true;
+				for (const std::string& line : r.log)
+				{
+					if (line.find("Alpha queue startup prefill released:") != std::string::npos &&
+						line.find("target=2") != std::string::npos)
+						prefillTarget2 = true;
+					if (line.find("Alpha queue depth summary:") != std::string::npos)
+					{
+						++summaryCount;
+						if (line.find("desired=2 healthy=1..2") == std::string::npos)
+							allSummaryDesired2 = false;
+					}
+				}
+				Assert::IsTrue(prefillTarget2, (std::wstring(leg) + L": startup prefill stayed at target=2\n" + r.Tail()).c_str());
+				Assert::IsTrue(summaryCount > 0, (std::wstring(leg) + L": queue depth summary was logged\n" + r.Tail()).c_str());
+				Assert::IsTrue(allSummaryDesired2, (std::wstring(leg) + L": queue depth summary kept desired=2 healthy=1..2 (no added queue depth)\n" + r.Tail()).c_str());
+				Assert::IsTrue(r.queueDepths.size() > 10 && Median(r.queueDepths) <= 2.0,
+					(std::wstring(leg) + L": runtime median queue depth stayed <= 2.0 (median=" + std::to_wstring(Median(r.queueDepths)) + L")\n" + r.Tail()).c_str());
+			};
+			Assert::IsTrue(none.presented, (L"A: frames presented\n" + none.Tail()).c_str());
+			Assert::IsFalse(StarterWordingLogged(none), (L"A: the starter wording is retired\n" + none.Tail()).c_str());
+			bool debandNamed = false;
+			for (const std::string& line : none.log)
+				debandNamed = debandNamed || (line.find("Vector engine: on (forward)") != std::string::npos && line.find("deband hold") != std::string::npos);
+			Assert::IsTrue(debandNamed, (L"A: the vector engine is on (forward) and names the deband hold\n" + none.Tail()).c_str());
+			Assert::IsTrue(MotionAheadDepthLines(none) > 0, (L"A: games shallow queue gets look-ahead depth\n" + none.Tail()).c_str());
+			Assert::IsTrue(none.Logged("Motion ahead: engaged") && none.Logged("vector engine: shallow queue"),
+				(L"A: games queue engages shallow look-ahead\n" + none.Tail()).c_str());
+			Assert::IsTrue(VectorsDelivered(none), (L"A: games shallow queue delivers real vectors\n" + none.Tail()).c_str());
+			const long long shallowA = (std::max)(telA.statusCount, telA.logCount);
+			Assert::IsTrue(shallowA > 0, (L"A: games shallow queue must serve ForwardShallow backward pairs (count > 0)\n" + none.Tail()).c_str());
+			assertNoAddedQueueDepth(none, L"A");
+			Assert::IsTrue(lowStarter.presented, (L"B: frames presented\n" + lowStarter.Tail()).c_str());
+			Assert::IsTrue(MotionAheadDepthLines(lowStarter) > 0, (L"B: games shallow queue with de-judder demand gets look-ahead depth\n" + lowStarter.Tail()).c_str());
+			Assert::IsTrue(lowStarter.Logged("Motion ahead: engaged") && lowStarter.Logged("vector engine: shallow queue"),
+				(L"B: games queue with de-judder demand engages shallow look-ahead\n" + lowStarter.Tail()).c_str());
+			Assert::IsTrue(VectorsDelivered(lowStarter), (L"B: games shallow queue with de-judder demand delivers real vectors\n" + lowStarter.Tail()).c_str());
+			const long long shallowB = (std::max)(telB.statusCount, telB.logCount);
+			Assert::IsTrue(shallowB > 0,
+				(L"B: low-latency queue disables de-judder and runs ForwardShallow ServeStatistics substitution (count > 0)\n" + lowStarter.Tail()).c_str());
+			assertNoAddedQueueDepth(lowStarter, L"B");
+			Assert::IsTrue(normal.presented, (L"C: frames presented\n" + normal.Tail()).c_str());
+			Assert::IsTrue(normal.Logged("Motion ahead: engaged"), (L"C: a Normal queue engages the look-ahead\n" + normal.Tail()).c_str());
+			Assert::IsTrue(VectorsDelivered(normal), (L"C: Normal queue delivers vectors\n" + normal.Tail()).c_str());
+			Assert::AreEqual(0LL, (std::max)(telC.statusCount, telC.logCount),
+				(L"C: Normal queue must keep ForwardShallow backward pair counter at 0\n" + normal.Tail()).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(VectorEngineCompetitiveDepthZeroStaysMotionFree)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(VectorEngineCompetitiveDepthZeroStaysMotionFree)
+		{
+			const HarnessScope harnessScope;
+			// A competitive queue (target_frames 1) has no frame ahead and is motion-free (doc 91 C): the reuse-only debander hold
+			// may not start the engine (owner 2026-11-10 (2)), so no engine is created, no look-ahead gets a depth, and the hold is
+			// named as without vectors. WAIVER-C1-08 (coordinator 2026-11-11 15:36): the former expectations (backward pairs
+			// delivered; "needs a frame ahead") are obsolete under those rules; the no-look-ahead check is kept.
+			if (!RequireHardwareOrSkip("VectorEngineCompetitiveDepthZeroStaysMotionFree")) return;
+			if (VectorTestSkip("VectorEngineCompetitiveDepthZeroStaysMotionFree")) return;
+			g_harnessApplySnapshot = true;
+			g_harnessQueueTarget = 1;   // the harness overrides the snapshot's target_frames after it applies
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 6.0, false,
+				"deband_vp: on\nsource_resolution: auto\n[queue.Low_Latency]\nqueue_size: 4\ntarget_frames: 1\n");
+			g_harnessApplySnapshot = false;
+			g_harnessQueueTarget = 0;
+			Logger::WriteMessage(VectorTestLines(r).c_str());
+			Assert::IsTrue(r.presented, (L"frames presented\n" + r.Tail()).c_str());
+			// The status lists the unserved consumers together: "Vector engine: ...; deband hold, ... without vectors (...)".
+			bool named = false;
+			for (const std::string& line : r.log)
+				if (line.find("Vector engine: ") != std::string::npos && line.find("deband hold") != std::string::npos &&
+					line.find("without vectors") != std::string::npos)
+					named = true;
+			Assert::IsTrue(named, (L"the status names the deband hold as without vectors\n" + r.Tail()).c_str());
+			Assert::AreEqual(0, CountLogged(r, "Motion engine: created"), (L"competitive is motion-free: no engine\n" + r.Tail()).c_str());
+			Assert::AreEqual(0, MotionAheadDepthLines(r), (L"no look-ahead depth at depth zero\n" + r.Tail()).c_str());
+			Assert::IsFalse(r.Logged("Motion ahead: engaged"), (L"no look-ahead at depth zero\n" + r.Tail()).c_str());
+		}
+
+		// W2-C1 (C1-4, B9), batch B form (WAIVER-B1-ENGINE-04): reuse-only consumers on (deband hold, source monitor, detail pulse):
+		// (1) optical_flow off, de-judder off: the ON engine runs the named matcher fallback (Degraded), no look-ahead depth;
+		// (4) competitive low latency (target_frames 1, defaults otherwise): no matcher and no look-ahead depth (motion-free).
+		// The CPU twin (every scenario, 600 frames, the counters): EngineAbsentPipelineTests.
+		static int MotionAheadDepthLines(const RunResult& r)
+		{
+			int deep = 0;
+			for (const std::string& line : r.log)
+			{
+				const size_t at = line.find("Motion ahead: configured");
+				if (at == std::string::npos)
+					continue;
+				const size_t d = line.find(", depth ", at);
+				if (d != std::string::npos && std::atoi(line.c_str() + d + 8) > 0)
+					++deep;
+			}
+			return deep;
+		}
+		static int CountLogged(const RunResult& r, const char* text)
+		{
+			int n = 0;
+			for (const std::string& line : r.log)
+				if (line.find(text) != std::string::npos)
+					++n;
+			return n;
+		}
+		BEGIN_TEST_METHOD_ATTRIBUTE(EngineAbsentWithoutAStarterOnTheRenderer)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EngineAbsentWithoutAStarterOnTheRenderer)
+		{
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("EngineAbsentWithoutAStarterOnTheRenderer")) return;
+			const char* reuse = "deband_vp: on\nsource_resolution: auto\ndetail_pulse_stabilise: on\n";
+			const RunResult flowOff = Run(VideoFrameEncoding::V210, "gpu", 5.0, false, std::string(reuse) +
+				"optical_flow: off\ndejudder_strength: 0\ninterpolation: off\ninterpolation_fill_gaps: off\n");
+			g_harnessApplySnapshot = true;
+			g_harnessQueueTarget = 1;   // competitive: no frame ahead
+			const RunResult competitive = Run(VideoFrameEncoding::V210, "gpu", 5.0, false, std::string(reuse) +
+				"[queue.Low_Latency]\nqueue_size: 4\ntarget_frames: 1\n");
+			g_harnessApplySnapshot = false;
+			g_harnessQueueTarget = 0;
+			const RunResult* runs[] = { &flowOff, &competitive };
+			const char* names[] = { "optical_flow off, de-judder off", "competitive low latency" };
+			for (int i = 0; i < 2; ++i)
+			{
+				const RunResult& r = *runs[i];
+				Logger::WriteMessage(VectorTestLines(r).c_str());
+				const int creates = CountLogged(r, "Motion engine: created");
+				const int deep = MotionAheadDepthLines(r);
+				char text[200];
+				snprintf(text, sizeof(text), "C1-4 engine absent (%s): Motion engine created %d, Motion ahead lines with depth > 0: %d\n",
+					names[i], creates, deep);
+				Logger::WriteMessage(text);
+				Assert::IsTrue(r.presented, (L"presented\n" + r.Tail()).c_str());
+				Assert::AreEqual(0, deep, HarnessWide(std::string("no look-ahead depth\n") + text).c_str());
+				if (i == 0)
+				{
+					// WAIVER-B1-ENGINE-04 (plan d6): engine ON with optical flow off is Degraded with the NAMED matcher fallback: the field
+					// consumers (deband hold, detail pulse) are served by the matcher (so it is created), the source monitor is named
+					// without pairs. Was: no matcher (W2-C1: no starter ran the engine).
+					Assert::IsTrue(r.Logged("Vector engine: on (forward; matcher fallback, no optical-flow pairs)"),
+						(L"optical flow off: the matcher fallback is named\n" + r.Tail()).c_str());
+					bool monitorNamed = false;
+					for (const std::string& line : r.log)
+						monitorNamed = monitorNamed || (line.find("Vector engine: ") != std::string::npos &&
+							line.find("source monitor") != std::string::npos &&
+							line.find("without vectors (no optical-flow pairs") != std::string::npos);
+					Assert::IsTrue(monitorNamed, (L"optical flow off: the source monitor is named without pairs\n" + r.Tail()).c_str());
+					Assert::IsTrue(creates >= 1, HarnessWide(std::string("optical flow off: the matcher fallback creates the matcher\n") + text).c_str());
+				}
+				else
+					Assert::AreEqual(0, creates, HarnessWide(std::string("competitive is motion-free: no matcher\n") + text).c_str());
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(VectorEngineOffIsTodaysPath)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(VectorEngineOffIsTodaysPath)
+		{
+			const HarnessScope harnessScope;
+			// vector_demand: off logs no "Vector engine:" line even with a consumer on, and its picture is
+			// identical to a default run with no vector consumer active (the capture's raw hash).
+			if (!RequireHardwareOrSkip("VectorEngineOffIsTodaysPath")) return;
+			if (VectorTestSkip("VectorEngineOffIsTodaysPath")) return;
+			const RunResult off = Run(VideoFrameEncoding::V210, "gpu", 4.0, false, "vector_demand: off\ndeband_vp: on\n");
+			Logger::WriteMessage(VectorTestLines(off).c_str());
+			Assert::IsTrue(off.presented, (L"frames presented\n" + off.Tail()).c_str());
+			Assert::IsFalse(off.Logged("Vector engine:"), (L"vector_demand off: no Vector engine line\n" + off.Tail()).c_str());
+			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
+			g_harnessWidth = 3840;
+			g_harnessHeight = 2160;
+			wchar_t tempPath[MAX_PATH] = {};
+			GetTempPathW(MAX_PATH, tempPath);
+			const std::wstring shots = std::wstring(tempPath) + L"vp-vector-demand-identity";
+			CreateDirectoryW(shots.c_str(), nullptr);
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", shots.c_str());
+			FramePlan plan;
+			plan.captureAtSeconds = 2.5;
+			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };   // one still picture
+			auto hashOf = [&](const char* extra, const wchar_t* name) {
+				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 3.5, false, std::string(extra) + "[vprenderer.Default]\ndithering: off\ndeband: off\n", false, &plan);
+				Assert::IsFalse(r.captureMetadata.empty(), (std::wstring(name) + L": capture written\n" + r.Tail()).c_str());
+				std::ifstream in(std::wstring(r.captureMetadata.begin(), r.captureMetadata.end()));
+				std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+				const size_t k = text.find("\"raw_r10_sha256\": \"");
+				Assert::IsTrue(k != std::string::npos, (std::wstring(name) + L": hash in the sidecar").c_str());
+				return text.substr(k + 19, 64);
+			};
+			// No vector consumer in either run (the debander off): demand off and on are the same picture.
+			const std::string demandOff = hashOf("vector_demand: off\ndeband_vp: off\ndetail_pulse_stabilise: off\nlow_bitrate_handling: off\n", L"vector_demand off");
+			const std::string demandOn = hashOf("vector_demand: on\ndeband_vp: off\ndetail_pulse_stabilise: off\nlow_bitrate_handling: off\n", L"vector_demand on, no consumer");
+			SetEnvironmentVariableW(L"VP_TEST_SCREENSHOT_DIR", nullptr);
+			g_harnessWidth = savedW;
+			g_harnessHeight = savedH;
+			Assert::AreEqual(demandOff, demandOn, L"vector_demand off is pixel-identical to a default run with no vector consumer");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(VectorEngineSmoothMotionKeepsAnalysis)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(VectorEngineSmoothMotionKeepsAnalysis)
+		{
+			const HarnessScope harnessScope;
+			// With libplacebo's smooth motion as the motion engine VP's engine is off by exclusivity (batch B: VectorDemand::DecideForHost,
+			// SmoothMotionExclusive): the source consumers and the output dither are named as without vectors (WAIVER-THSM-02; the
+			// control, without smooth motion, serves the sigma-delta).
+			if (!RequireHardwareOrSkip("VectorEngineSmoothMotionKeepsAnalysis")) return;
+			if (VectorTestSkip("VectorEngineSmoothMotionKeepsAnalysis")) return;
+			const FramePlan plan = RatePlan(HarnessMonitorHz() * 0.4);
+			// The sigma-delta shader is found through VP_TEST_SHADER_DIR (as TemporalDitherChoiceControlsTheSigmaDelta does).
+			const std::string here = Here();
+			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
+			auto ditherLines = [](const RunResult& run) {
+				std::string out;
+				for (const std::string& line : run.log)
+					if (line.find("ither") != std::string::npos || line.find("igma-delta") != std::string::npos ||
+						line.find("custom hook") != std::string::npos || line.find("Vector engine:") != std::string::npos ||
+						line.find("Vector engine: off") != std::string::npos)
+						out += "  " + line.substr(0, 300) + "\n";
+				return out;
+			};
+			// The sigma-delta takes the engine's vectors only where libplacebo has the set-texture call (the Beta
+			// flavour, libplacebo 377); the default flavour (360) searches itself, so no vectors are asked of the
+			// engine there and this test must run on the Beta renderer.
+			_putenv_s("VP_TEST_HARNESS_BETA", "1");
+			// Control: the same run without smooth motion. The sigma-delta must run in this harness and be
+			// served (so the smooth-motion run's output-dither fallback means something).
+			// T-TH-SM-01 (approved 2026-11-12 09:17): since W2-C1 the engine runs only for a STARTER (de-judder standing demand,
+			// hiccup repair, camera fit); the sigma-delta is a reuse-only consumer, so without one the control's premise ("the
+			// sigma-delta is served") cannot hold ("Vector engine: idle (no starter)"). The control gets the de-judder's standing
+			// demand (dejudder_strength; this plan's source rate is cadence-eligible), which restores the premise. Rule 28: the
+			// assertions are unchanged; the smooth-motion run below is unchanged (smooth motion is the engine there).
+			const RunResult control = Run(VideoFrameEncoding::V210, "gpu", 6.0, false,
+				"deband_vp: on\ntemporal_dither: sigma_delta\ndejudder_strength: 0.25\n", false, &plan);
+			Logger::WriteMessage(("control (no smooth motion):\n" + ditherLines(control)).c_str());
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 6.0, false,
+				"deband_vp: on\ntemporal_dither: sigma_delta\n[vprenderer.motion]\nmotion_engine: smooth_motion\nsmooth_motion: always\n", false, &plan);
+			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", nullptr);
+			_putenv_s("VP_TEST_HARNESS_BETA", "");
+			Logger::WriteMessage(("smooth motion:\n" + ditherLines(r) + VectorTestLines(r)).c_str());
+			bool controlServed = false;
+			for (const std::string& line : control.log)
+				if (line.find("Vector engine: on") != std::string::npos && line.find("output dither") != std::string::npos &&
+					line.find("output dither without vectors") == std::string::npos)
+					controlServed = true;
+			Assert::IsTrue(controlServed, (L"control: the sigma-delta ran and is served (check the Sigma-delta lines above)\n" + control.Tail()).c_str());
+			Assert::IsTrue(r.presented, (L"frames presented\n" + r.Tail()).c_str());
+			Assert::IsTrue(r.Logged("Motion engine: libplacebo smooth motion"), (L"smooth motion is the engine\n" + r.Tail()).c_str());
+			// WAIVER-THSM-02 (coordinator 2026-11-12 18:42; owner 2026-11-12 18:47): under owner decision D (2026-11-11) and the
+			// motion-engine exclusivity, libplacebo's smooth motion owns the output and VP's engine is off by that exclusivity (batch B), so the reuse-only
+			// source consumers are NAMED as without vectors (a visible fallback), not served. The former assertion ("Vector engine: on
+			// (forward)" - a source consumer is served) is replaced by that naming; the control and the dither assertion stay.
+			bool sourceNamedWithout = false;
+			for (const std::string& line : r.log)
+				if (line.find("Vector engine: ") != std::string::npos && line.find("without vectors") != std::string::npos &&
+					(line.find("source monitor") != std::string::npos || line.find("entrance segment") != std::string::npos) &&
+					line.find("Vector engine: on (forward)") == std::string::npos)
+					sourceNamedWithout = true;
+			Assert::IsTrue(sourceNamedWithout, (L"the source consumers are named as without vectors under smooth motion (no starter)\n" + r.Tail()).c_str());
+			Assert::IsTrue(r.Logged("output dither without vectors") || r.fallbacksStatus.find("output dither") != std::string::npos,
+				(L"output dither is named as without vectors\n" + r.Tail() + HarnessWide(r.fallbacksStatus)).c_str());
+		}
+	};
+}

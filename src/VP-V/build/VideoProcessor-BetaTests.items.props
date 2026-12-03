@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Copyright(C) 2026 VP-V contributors
+  SPDX-License-Identifier: GPL-3.0-only
+  VP-V items for VideoProcessor-BetaTests; maintained by tools/m2/move_project_items.py;
+  Include paths are relative to the importing project's directory (MSBuild resolves item paths
+  against the project).
+-->
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <ClCompile Include="..\VP-V\tests\beta_gpu\BetaGpuTests.cpp"/>
+    <ClCompile Include="..\VP-V\tests\beta_gpu\BetaParametersVpvHooks.cpp"/>
+    <ClCompile Include="..\VP-V\modules\output\dither\OutputEncodingRepair.cpp"/>
+    <ClCompile Include="..\VP-V\modules\output\dither\DitherNeed.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\matcher\DejudderWarp.cpp"/>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\NvOpticalFlow.cpp"/>
+    <ClCompile Include="..\VP-V\modules\motion\consumers\OcclusionMaskHook.cpp"/>
+    <ClCompile Include="..\VP-V\modules\colour\extended_range\ExtendedRange.cpp"/>
+    <ClCompile Include="..\VP-V\modules\colour\appearance\Cam16LutCache.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\motion\consumers\RenderedWarp.cpp"/>
+    <ClCompile Include="..\VP-V\modules\scaling\output\AdaptiveDownscale.cpp"/>
+    <ClCompile Include="..\VP-V\modules\scaling\shared\ScalerPass.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\scaling\route_4k\Route4k.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\global_model\GlobalModelGeometry.cpp"/>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\global_model\GlobalModelTemporal.cpp"/>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\global_model\DynamicTexture.cpp"/>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\global_model\StaticHypothesis.cpp"/>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\global_model\GlobalModelObjects.cpp"/>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\global_model\GlobalModelFit.cpp"/>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\global_model\PhotometricRefine.cpp"/>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\global_model\GlobalModelSearchHints.cpp"/>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\global_model\GlobalModelMeasurement.cpp"/>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\global_model\link\GuidanceScheduler.cpp"/>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\MotionAheadProducer.cpp"/>
+    <ClCompile Include="..\VP-V\modules\input\source_analysis\lane\P1EngineHalf.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <!-- AnalysisLumaSource.cpp includes the Lib pch (MFC, DirectShow): not compilable here; the test stub implements what the producer calls. -->
+    <ClCompile Include="..\VP-V\tests\beta_gpu\AnalysisLumaSourceTestStub.cpp"/>
+    <!-- C5-BETALINK parity with VideoProcessor-BetaTestsHost.items.props: DejudderWarp.cpp calls VpFrameAnalysis::P1Gpu::BuildPyramidInto. -->
+    <ClCompile Include="..\VP-V\modules\input\source_analysis\lane\P1GpuFill.cpp"/>
+    <ClCompile Include="..\VP-V\core\hub\ExtensionHub.cpp"/>
+    <!-- M1#7: DejudderWarp.cpp reads U7 scene verdicts via SceneRecordReader::AcquireScene. -->
+    <ClCompile Include="..\VP-V\modules\control\skeleton\SceneRecordReader.cpp"/>
+    <ClCompile Include="..\VP-V\modules\input\source_analysis\events\shared\CutFadeJudge.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\core\ProductSlots.cpp"/>
+    <ClCompile Include="..\VP-V\core\SkeletonAcquire.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\core\FallbackCatalog.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+  </ItemGroup>
+</Project>

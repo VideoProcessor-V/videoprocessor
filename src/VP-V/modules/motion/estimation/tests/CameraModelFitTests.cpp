@@ -1,0 +1,2692 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+#include "pch.h"
+#include <VP-V/modules/motion/estimation/global_model/GlobalModelFit.h>
+#include <VP-V/modules/motion/estimation/global_model/GlobalModelGeometry.h>
+#include <VP-V/modules/motion/estimation/global_model/StaticHypothesis.h>
+#include "SyntheticCameraFields.h"
+#include <VP-V/tests/support/D0Time.h>
+#include <VP-V/tests/support/HardwarePrerequisites.h>
+#include "CppUnitTest.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <set>
+#include <string>
+#include <vector>
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+namespace VideoProcessorTest
+{
+	using namespace CameraModel;
+	using namespace CameraSynth;
+
+	namespace
+	{
+		const double kPairSeconds = 1.0 / 24;
+		const double kTol = 1e-3;   // of the picture diagonal
+
+		void Require(bool ok, const std::string& what)
+		{
+			if (ok) return;
+			Logger::WriteMessage(what.c_str());
+			Assert::Fail(std::wstring(what.begin(), what.end()).c_str());
+		}
+
+		std::string Fmt(const char* name, const CameraMotion& r)
+		{
+			return std::string(name) + ": " + Describe(r);
+		}
+
+		// Expect a clean, confident, correct camera fit with (almost) every block labelled Camera.
+		void ExpectGoodFit(const char* name, const CameraMotion& r, const Params& truth, const Field& f, int minType)
+		{
+			Require(r.valid, Fmt(name, r));
+			Require(r.reason == Reason::Ok, Fmt(name, r));
+			Require(r.confidence >= 0.5, Fmt(name, r));
+			Require(static_cast<int>(r.params.type) >= minType, Fmt(name, r));
+			const double err = ModelError(r, truth, f.picture);
+			Require(err < kTol, Fmt(name, r) + " corner error/diag=" + std::to_string(err));
+			Require(r.blocks != nullptr, name);
+			const int cam = CountLabel(r, Label::Camera);
+			Require(cam >= static_cast<int>(0.95 * f.Count()), Fmt(name, r) + " camera blocks=" + std::to_string(cam));
+		}
+
+		void KnownModel(const char* name, const GridSpec& g, const Params& truth, double noise, int minType, uint64_t seed)
+		{
+			Field f(g);
+			f.FromModel(truth);
+			if (noise > 0) f.AddNoise(noise, seed);
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+			ExpectGoodFit(name, r, truth, f, minType);
+		}
+
+		const int kTrans = static_cast<int>(ModelType::Translation);
+		const int kSim = static_cast<int>(ModelType::Similarity);
+		const int kHom = static_cast<int>(ModelType::Homography);
+
+		Params Pan4K() { return PanModel(12.3, -4.7); }
+		Params Persp4K() { return PerspectiveModel(3840.0, 3.0, -2.0); }
+		Params Rot1Deg() { return SimilarityModel(1.0, 0.01745329252, 0, 0); }
+
+		bool SameBlocks(const CameraMotion& a, const CameraMotion& b)
+		{
+			if (!a.blocks || !b.blocks) return a.blocks == b.blocks;
+			return a.blocks->label == b.blocks->label && a.blocks->resX == b.blocks->resX && a.blocks->resY == b.blocks->resY
+				&& a.blocks->modelX == b.blocks->modelX && a.blocks->modelY == b.blocks->modelY
+				&& a.blocks->objectId == b.blocks->objectId && a.blocks->tinyMover == b.blocks->tinyMover;
+		}
+
+		// Field-by-field, bitwise per double: Params and Signals have padding bytes, so no memcmp over the structs.
+		bool SameParams(const Params& a, const Params& b)
+		{
+			return a.type == b.type && std::memcmp(a.h, b.h, sizeof(a.h)) == 0;
+		}
+
+		bool SameBits(double a, double b) { return std::memcmp(&a, &b, sizeof(double)) == 0; }
+
+		bool SameSignals(const Signals& a, const Signals& b)
+		{
+			return SameBits(a.inlierShare, b.inlierShare) && SameBits(a.precision, b.precision) && SameBits(a.coverage, b.coverage)
+				&& SameBits(a.temporal, b.temporal) && SameBits(a.conditioning, b.conditioning) && SameBits(a.engineAgreement, b.engineAgreement)
+				&& SameBits(a.inverse, b.inverse) && SameBits(a.ambiguity, b.ambiguity) && SameBits(a.logit, b.logit)
+				&& a.haveBackward == b.haveBackward && a.haveEngine == b.haveEngine
+				&& SameBits(a.border, b.border) && SameBits(a.continuity, b.continuity)
+				&& SameBits(a.staticRing, b.staticRing) && SameBits(a.staticFit, b.staticFit);
+		}
+
+		int64_t g_fakeNow = 0;
+		int64_t FakeClock() { g_fakeNow += 1000000; return g_fakeNow; }
+	}
+
+	TEST_CLASS(CameraFitTests)
+	{
+	public:
+		// ---- known models ----
+		TEST_METHOD(KnownPan) { KnownModel("pan", Grid4K(), Pan4K(), 0, kTrans, 1); }
+		TEST_METHOD(KnownPanNoisy) { KnownModel("pan noisy", Grid4K(), Pan4K(), 0.05, kTrans, 2); }
+		TEST_METHOD(KnownZoomIn) { KnownModel("zoom 1.02", Grid4K(), ZoomModel(1.02), 0, kSim, 3); }
+		TEST_METHOD(KnownZoomInNoisy) { KnownModel("zoom 1.02 noisy", Grid4K(), ZoomModel(1.02), 0.05, kSim, 4); }
+		TEST_METHOD(KnownZoomOut) { KnownModel("zoom 0.97", Grid4K(), ZoomModel(0.97), 0, kSim, 5); }
+		TEST_METHOD(KnownZoomOutNoisy) { KnownModel("zoom 0.97 noisy", Grid4K(), ZoomModel(0.97), 0.05, kSim, 6); }
+		TEST_METHOD(KnownRotation) { KnownModel("rotation", Grid4K(), Rot1Deg(), 0, kSim, 7); }
+		TEST_METHOD(KnownRotationNoisy) { KnownModel("rotation noisy", Grid4K(), Rot1Deg(), 0.05, kSim, 8); }
+		TEST_METHOD(KnownPerspective) { KnownModel("perspective", Grid4K(), Persp4K(), 0, kHom, 9); }
+		TEST_METHOD(KnownPerspectiveNoisy) { KnownModel("perspective noisy", Grid4K(), Persp4K(), 0.05, kHom, 10); }
+
+		// ---- other grids ----
+		TEST_METHOD(Grid8KPan)
+		{
+			const GridSpec g = Grid8K();
+			KnownModel("8k pan", g, PanModel(0.77 * g.blockSize, -0.29 * g.blockSize), 0.05, kTrans, 11);
+			KnownModel("8k zoom", g, ZoomModel(1.02), 0.05, kSim, 12);
+		}
+		TEST_METHOD(Grid8KPerspective)
+		{
+			const GridSpec g = Grid8K();
+			KnownModel("8k perspective", g, PerspectiveModel(g.w * g.blockSize, 6.0, -4.0), 0.05, kHom, 13);
+		}
+		TEST_METHOD(GridOddPan)
+		{
+			const GridSpec g = GridOdd();
+			KnownModel("odd pan", g, PanModel(0.77 * g.blockSize, -0.29 * g.blockSize), 0.05, kTrans, 14);
+			KnownModel("odd zoom", g, ZoomModel(0.97), 0.05, kSim, 15);
+			KnownModel("odd perspective", g, PerspectiveModel(g.w * g.blockSize, 1.0, -1.0), 0.05, kHom, 16);
+		}
+
+		// ---- moving objects ----
+		TEST_METHOD(ObjectBlockPatch)
+		{
+			Field f(Grid4K());
+			const Params truth = Pan4K();
+			f.FromModel(truth);
+			f.AddNoise(0.05, 20);
+			f.AddObject(100, 60, 6, 4, -20, 15);
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+			Require(r.valid && r.confidence >= 0.5, Fmt("object patch", r));
+			Require(ModelError(r, truth, f.picture) < kTol, Fmt("object patch model", r));
+			Require(CountLabelInRect(r, f, 100, 60, 6, 4, Label::Object) == 24, Fmt("object patch object blocks", r));
+			Require(CountLabel(r, Label::Camera) == static_cast<int>(f.Count()) - 24, Fmt("object patch camera blocks", r));
+		}
+
+		TEST_METHOD(TinyFastObjectOneAndTwoBlocks)
+		{
+			const Params truth = Pan4K();
+			{
+				Field f(Grid4K());
+				f.FromModel(truth);
+				f.AddNoise(0.05, 21);
+				f.AddTinyObject(50, 40, 1, -90, 60);
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+				Require(r.valid && ModelError(r, truth, f.picture) < kTol, Fmt("tiny one", r));
+				Require(r.blocks->label[f.Index(50, 40)] == static_cast<uint8_t>(Label::Object), Fmt("tiny one block label", r));
+			}
+			{
+				Field f(Grid4K());
+				f.FromModel(truth);
+				f.AddNoise(0.05, 22);
+				f.AddTinyObject(50, 40, 2, -90, 60);
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+				Require(r.valid && ModelError(r, truth, f.picture) < kTol, Fmt("tiny two", r));
+				Require(CountLabelInRect(r, f, 50, 40, 2, 1, Label::Object) == 2, Fmt("tiny two block labels", r));
+				Require(CountLabelInRect(r, f, 50, 40, 2, 1, Label::Camera) == 0, Fmt("tiny two never camera", r));
+			}
+		}
+
+		TEST_METHOD(SubBlockBallThroughPixelResidual)
+		{
+			const Params truth = Pan4K();
+			Field f(Grid4K());
+			f.FromModel(truth);
+			f.AddNoise(0.05, 23);
+			f.SetPixelResidual(70, 70, 0.05);   // camera-like measured vector, but pixels disagree
+			f.SetUntrusted(120, 100, 1, 1, 1.0);   // untrusted textured block
+			f.SetPixelResidual(120, 100, 0.05);
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+			Require(r.valid && ModelError(r, truth, f.picture) < kTol, Fmt("ball model", r));
+			Require(r.blocks->label[f.Index(70, 70)] == static_cast<uint8_t>(Label::Object), Fmt("ball trusted label", r));
+			Require(r.blocks->tinyMover[f.Index(70, 70)] == 1, Fmt("ball tinyMover", r));
+			Require(r.blocks->label[f.Index(120, 100)] == static_cast<uint8_t>(Label::Object), Fmt("ball untrusted label", r));
+			Require(r.blocks->label[f.Index(120, 100)] != static_cast<uint8_t>(Label::Camera), Fmt("ball untrusted not camera", r));
+		}
+
+		// ---- flat sky ----
+		TEST_METHOD(FlatSkyIsFilledAsCamera)
+		{
+			const Params truth = Pan4K();
+			Field full(Grid4K());
+			full.FromModel(truth);
+			full.AddNoise(0.05, 24);
+			Fitter fa;
+			const CameraMotion rFull = fa.Fit(full.Input(kPairSeconds, 5));
+
+			Field sky(Grid4K());
+			sky.FromModel(truth);
+			sky.AddNoise(0.05, 24);
+			const int skyRows = sky.gridH / 3;
+			sky.SetUntrusted(0, 0, sky.gridW, skyRows, 0.05);
+			Fitter fb;
+			const CameraMotion rSky = fb.Fit(sky.Input(kPairSeconds, 5));
+			Require(rSky.valid && rSky.confidence >= 0.5, Fmt("sky", rSky));
+			Require(ModelError(rSky, truth, sky.picture) < kTol, Fmt("sky model", rSky));
+			Require(CountLabelInRect(rSky, sky, 0, 0, sky.gridW, skyRows, Label::Camera) == sky.gridW * skyRows, Fmt("sky labels", rSky));
+			Require(rSky.confidence <= rFull.confidence, Fmt("sky confidence", rSky) + " vs full " + std::to_string(rFull.confidence));
+		}
+
+		// ---- cut / fade / flash ----
+		TEST_METHOD(CutWithoutNext)
+		{
+			Field a(Grid4K());
+			a.FromModel(PanModel(10, 0));
+			Fitter f;
+			f.Fit(a.Input(kPairSeconds, 5));
+			PairInput c = a.Input(kPairSeconds, 6);
+			c.cut = true;
+			const CameraMotion r = f.Fit(c);
+			Require(r.reason == Reason::Cut && !r.valid && r.confidence == 0, Fmt("cut", r));
+		}
+
+		TEST_METHOD(CutSeededFromNext)
+		{
+			const Params pa = PanModel(10, 0), pb = PanModel(-8, 2);
+			Field a(Grid4K()), b(Grid4K());
+			a.FromModel(pa); a.AddNoise(0.05, 30);
+			b.FromModel(pb); b.AddNoise(0.05, 31);
+			const PairInput bin = b.Input(kPairSeconds, 7);
+			Fitter f;
+			f.Fit(a.Input(kPairSeconds, 5));
+			PairInput c = a.Input(kPairSeconds, 6);
+			c.cut = true;
+			c.next = &bin;
+			const CameraMotion r = f.Fit(c);
+			Require(r.reason == Reason::PostCutSeeded && r.valid && r.seededFromNext, Fmt("seeded", r));
+			Require(ModelError(r, pb, a.picture) < kTol, Fmt("seeded model", r));
+
+			// The next normal pair starts from the seed: far fewer hypotheses than a cold search.
+			const CameraMotion after = f.Fit(bin);
+			Fitter cold;
+			const CameraMotion coldRec = cold.Fit(bin);
+			Logger::WriteMessage((Fmt("after seed", after) + " | cold hyp=" + std::to_string(coldRec.hypotheses)).c_str());
+			Require(after.valid && ModelError(after, pb, a.picture) < kTol, Fmt("after seed", after));
+			Require(after.hypotheses <= coldRec.hypotheses, Fmt("after seed hypotheses", after));
+			Require(after.hypotheses <= 4, Fmt("after seed small hypotheses", after));
+		}
+
+		TEST_METHOD(FadeStaysValid)
+		{
+			Field a(Grid4K());
+			a.FromModel(Pan4K()); a.AddNoise(0.05, 32);
+			Fitter plain;
+			const CameraMotion r0 = plain.Fit(a.Input(kPairSeconds, 5));
+			PairInput fd = a.Input(kPairSeconds, 5);
+			fd.fade = true; fd.fadeGain = 0.7; fd.fadeOffset = 0.02;
+			Fitter faded;
+			const CameraMotion r1 = faded.Fit(fd);
+			Require(r1.valid && r1.inFade, Fmt("fade", r1));
+			Require(r1.confidence > 0 && std::fabs(r1.confidence - r0.confidence) < 0.1, Fmt("fade", r1) + " vs plain " + std::to_string(r0.confidence));
+		}
+
+		TEST_METHOD(FlashLeavesStateUntouched)
+		{
+			Field a(Grid4K()), a2(Grid4K());
+			a.FromModel(PanModel(10, 0)); a.AddNoise(0.05, 33);
+			a2.FromModel(PanModel(10.4, 0.1)); a2.AddNoise(0.05, 34);
+			Fitter withFlash, without;
+			withFlash.Fit(a.Input(kPairSeconds, 5));
+			without.Fit(a.Input(kPairSeconds, 5));
+			const CameraMotion beforePrev = *withFlash.Previous();
+			PairInput fl = a.Input(kPairSeconds, 6);
+			fl.flash = true;
+			const CameraMotion rf = withFlash.Fit(fl);
+			Require(rf.reason == Reason::Flash && !rf.valid && rf.confidence == 0, Fmt("flash", rf));
+			Require(withFlash.Previous() != nullptr && withFlash.Previous()->seq == beforePrev.seq
+				&& SameParams(withFlash.Previous()->params, beforePrev.params)
+				&& withFlash.Previous()->confidence == beforePrev.confidence, "flash changed Previous()");
+			const CameraMotion r1 = withFlash.Fit(a2.Input(kPairSeconds, 7));
+			const CameraMotion r2 = without.Fit(a2.Input(kPairSeconds, 7));
+			Require(SameParams(r1.params, r2.params) && r1.confidence == r2.confidence
+				&& r1.hypotheses == r2.hypotheses && SameSignals(r1.signals, r2.signals) && SameBlocks(r1, r2),
+				Fmt("after flash", r1) + " vs " + Fmt("no flash", r2));
+		}
+
+		TEST_METHOD(FlashBridgedWithNext)
+		{
+			Field a(Grid4K()), n(Grid4K());
+			a.FromModel(PanModel(10, 0)); a.AddNoise(0.05, 35);
+			n.FromModel(PanModel(14, 0)); n.AddNoise(0.05, 36);
+			const PairInput nin = n.Input(kPairSeconds, 7);
+			Fitter f;
+			f.Fit(a.Input(kPairSeconds, 5));
+			PairInput fl = a.Input(kPairSeconds, 6);
+			fl.flash = true;
+			fl.next = &nin;
+			const CameraMotion r = f.Fit(fl);
+			Require(r.reason == Reason::FlashBridged && r.valid && r.bridged, Fmt("bridged", r));
+			Require(r.params.h[2] > 10.2 && r.params.h[2] < 13.8, Fmt("bridged between", r) + " tx=" + std::to_string(r.params.h[2]));
+			Require(f.Previous()->seq == 5, "bridged changed Previous()");
+		}
+
+		// ---- ambiguous scenes ----
+		TEST_METHOD(ParallaxLowConfidence)
+		{
+			Field f(Grid4K());
+			f.FromModel(PanModel(4, 0));
+			f.AddObject(0, f.gridH / 2, f.gridW, f.gridH - f.gridH / 2, 14, 0);
+			f.AddNoise(0.05, 40);
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+			Require(r.confidence < 0.5, Fmt("parallax", r));
+		}
+
+		// The owner requires a pan behind many scattered movers to be FOUND (phase 1 called it "no dominant motion").
+		static Config Phase1Config()
+		{
+			Config c;
+			c.inlierShareLo = 0.4; c.inlierShareHi = 0.9;
+			c.temporalNoiseFloor = false; c.verdictGatesConfidence = false;
+			return c;
+		}
+
+		TEST_METHOD(CrowdUnderPanIsDominant)
+		{
+			Field f(Grid4K());
+			const Params truth = Pan4K();
+			f.FromModel(truth);
+			SplitMix64 rng(41);
+			int scattered = 0;
+			// Many small (2x2 block) movers, each with its own vector, on about 45% of the picture.
+			for (int y = 0; y + 1 < f.gridH; y += 2)
+				for (int x = 0; x + 1 < f.gridW; x += 2)
+					if (rng.Unit() < 0.45)
+					{
+						f.AddObject(x, y, 2, 2, (rng.Unit() - 0.5) * 80, (rng.Unit() - 0.5) * 80);
+						scattered += 4;
+					}
+			f.AddNoise(0.05, 42);
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+			const std::string msg = Fmt("crowd", r) + " scattered=" + std::to_string(scattered);
+			Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5, msg);
+			Require(ModelError(r, truth, f.picture) < kTol, msg + " err=" + std::to_string(ModelError(r, truth, f.picture)));
+			// Documents the phase-1 failure: the same field was "no dominant motion" (confidence could not reach 0.5).
+			Fitter old(Phase1Config());
+			const CameraMotion r1 = old.Fit(f.Input(kPairSeconds, 5));
+			Require(r1.confidence < 0.5, Fmt("crowd phase1", r1) + " scattered=" + std::to_string(scattered));
+		}
+
+		TEST_METHOD(NoDominantMotionRandomField)
+		{
+			Field f(Grid4K());
+			SplitMix64 rng(51);
+			for (size_t i = 0; i < f.Count(); ++i)
+			{
+				f.fx[i] = static_cast<float>((rng.Unit() - 0.5) * 80);
+				f.fy[i] = static_cast<float>((rng.Unit() - 0.5) * 80);
+			}
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+			Require(r.confidence < 0.5, Fmt("random field", r));
+		}
+
+		TEST_METHOD(TwoLayerHalfAndHalfIsAmbiguous)
+		{
+			Field f(Grid4K());
+			f.FromModel(PanModel(12, 0));
+			f.AddObject(f.gridW / 2, 0, f.gridW - f.gridW / 2, f.gridH, -12, 3);
+			f.AddNoise(0.05, 52);
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+			Require(r.confidence < 0.5 && r.reason == Reason::Ambiguous, Fmt("two layers 50/50", r));
+		}
+
+		// C4-B2 regression test: single-motion depth parallax whose residuals lie in the outer half-band (0.375 < 0.45 < 0.75 px)
+		// triggers bandCands + bendOnly, which rejects the split (demote = false). Neither the z >= 2.0 refit nor layerChoiceBySize
+		// may fall through and mutate the camera model. Negative control: a genuine 55/45 2-layer bend DOES split cleanly.
+		TEST_METHOD(OneMotionParallaxNeverFallsThroughBendCheck)
+		{
+			// 55/45 and 60/40 single-motion parallax (+0.45 vs -0.45 px around (0, 0), absThr = 0.75 px, half-band = 0.375 px):
+			// 100% of inliers sit in the outer half-band and the two halves differ by 0.90 > 0.75 px, yet the winner departs from
+			// each half by 0.45 < 0.75 px (not a bend -> demote = false). Without `if (demote)` both 55/45 (layerChoiceBySize)
+			// and 60/40 (z >= 2.0 refit) fall through and corrupt inlierShare / params / kVerdictLargerLayer.
+			for (const double leftShare : { 0.55, 0.60 })
+			{
+				Field f(Grid4K());
+				const int splitX = static_cast<int>(leftShare * f.gridW);
+				for (int y = 0; y < f.gridH; ++y)
+					for (int x = 0; x < f.gridW; ++x)
+					{
+						const size_t idx = static_cast<size_t>(y) * f.gridW + x;
+						f.fx[idx] = (x < splitX) ? 0.45f : -0.45f;
+						f.fy[idx] = 0.0f;
+					}
+				Config cfgR5;
+				Config cfgR4;
+				cfgR4.layerChoiceBySize = false;
+				cfgR4.exclusiveLayerSplit = false;
+				Fitter fR5(cfgR5), fR4(cfgR4);
+				const CameraMotion r5 = fR5.Fit(f.Input(1.0 / 30, 5));
+				const CameraMotion r4 = fR4.Fit(f.Input(1.0 / 30, 5));
+				const std::string tag = "parallax leftShare=" + std::to_string(leftShare);
+				Require(r5.valid && r5.reason == Reason::Ok && r5.confidence >= 0.5, Fmt((tag + " r5").c_str(), r5));
+				Require((r5.verdictFlags & kVerdictLargerLayer) == 0, tag + ": one-motion parallax must not set kVerdictLargerLayer");
+				Require(!r5.haveObjectLayer, tag + ": one-motion parallax must not emit objectLayer");
+				Require(r5.signals.inlierShare > 0.99, tag + ": one-motion parallax must keep full inlierShare");
+				Require(SameParams(r5.params, r4.params), tag + ": round-5 output must match round-4 on rejected bend");
+			}
+
+			// Negative control 1: genuine 55/45 2-layer bend (static 45% beside 1.5 + 1.5 px pan) splits and picks the larger layer.
+			{
+				Field f(Grid4K());
+				f.FromModel(PanModel(1.5, 1.5));
+				const int w = static_cast<int>(0.45 * f.gridW);
+				f.AddObject(f.gridW - w, 0, w, f.gridH, 0, 0);
+				f.AddNoise(0.15, 77);
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
+				Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5 && (r.verdictFlags & kVerdictLargerLayer) != 0,
+					Fmt("negative control: 55/45 two-layer bend splits cleanly", r));
+				Require(std::fabs(r.params.h[2] - 1.5) < 0.05 && std::fabs(r.params.h[5] - 1.5) < 0.05,
+					Fmt("negative control: larger layer is the 1.5 px pan", r));
+				Require(r.haveObjectLayer, Fmt("negative control: smaller layer published as objectLayer", r));
+			}
+
+			// Negative control 2 (BLOCKER-2): genuine 60%/40% asymmetric 2-layer bend (static 40% beside 1.5 + 1.5 px pan,
+			// 2.12 px step). Without a prohibited >= 50% outer-band gate, bandCands splits the asymmetric bend and recovers
+			// the 60% (1.5, 1.5) camera pan cleanly while rejecting the 40% static layer.
+			{
+				Field f(Grid4K());
+				f.FromModel(PanModel(1.5, 1.5));
+				const int w = static_cast<int>(0.40 * f.gridW);
+				f.AddObject(f.gridW - w, 0, w, f.gridH, 0, 0);
+				f.AddNoise(0.15, 79);
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
+				const double errPx = ModelError(r, PanModel(1.5, 1.5), f.picture) * f.Diagonal();
+				const double rawCamShare = static_cast<double>(CountLabel(r, Label::Camera)) / static_cast<double>(f.Count());
+				Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5,
+					Fmt("negative control: 60/40 asymmetric bend fit usable", r));
+				Require(errPx < 0.15,
+					Fmt("negative control: 60/40 asymmetric bend must recover 60% (1.5, 1.5) pan (not bent Homography)", r) +
+					" errPx=" + std::to_string(errPx));
+				Require(rawCamShare < 0.85,
+					Fmt("negative control: 60/40 asymmetric bend must reject 40% layer rather than bridging 100%", r) +
+					" rawCamShare=" + std::to_string(rawCamShare));
+			}
+		}
+
+		// C4-H1 regression test: LayerCoherenceZFromGrid counts each undirected 4-neighbour edge incident to L once
+		// against p = (nL - 1) / (2*N - nL - 1). Proves a borderline 50/50 grid sits below 2.0 sigma under the exact
+		// undirected formula while the buggy double-counted formula inflates z by sqrt(2 - q) = sqrt(1.5) past 2.0 sigma,
+		// and verifies end-to-end coherent vs scattered 55/45 split gating.
+		TEST_METHOD(LayerCoherenceZUndirectedEdgesAndCoherentVsScatteredControl)
+		{
+			// Build a 16x16 grid (N = 256, nL = 128, q = 0.5) with mild clustering (180 undirected edges incident to L,
+			// 71 undirected (L,L) edges => exact undirected z = (71 - 180*(127/383)) / sqrt(180*(127/383)*(256/383)) = 1.79 < 2.0,
+			// whereas double-counting (L,L) gives m_bug = 251, k_bug = 142, p_bug = 127/255 => z_bug = 2.15 > 2.0!).
+			// Start with an alternating 2x2-striped checkerboard (exact 128 zeros, 128 ones) and swap deterministic pairs
+			// until we hit an exact borderline grid with 1.65 < z_undirected < 1.95 and z_buggy > 2.0.
+			const int W = 16, H = 16;
+			std::vector<int8_t> grid(static_cast<size_t>(W) * H, 0);
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+					grid[static_cast<size_t>(y) * W + x] = static_cast<int8_t>(((x + y) & 1) ? 1 : 0);
+			// Make top 3 rows + part of row 3 clustered into 2x1 runs while keeping exact nL == 128.
+			auto buggyDoubleCountZ = [&](const std::vector<int8_t>& g, int L) -> double
+			{
+				int N = 0, nL = 0;
+				for (int8_t v : g) if (v >= 0) { ++N; if (v == L) ++nL; }
+				const double p = static_cast<double>(nL - 1) / (N - 1);
+				double m = 0, k = 0;
+				auto pairOf = [&](int8_t a, int8_t b)
+				{
+					if (a < 0 || b < 0) return;
+					if (a == L) { m += 1; if (b == L) k += 1; }
+					if (b == L) { m += 1; if (a == L) k += 1; }
+				};
+				for (int y = 0; y < H; ++y)
+					for (int x = 0; x < W; ++x)
+					{
+						const int8_t a = g[static_cast<size_t>(y) * W + x];
+						if (x + 1 < W) pairOf(a, g[static_cast<size_t>(y) * W + x + 1]);
+						if (y + 1 < H) pairOf(a, g[static_cast<size_t>(y + 1) * W + x]);
+					}
+				const double var = m * p * (1.0 - p);
+				return var > 0 ? (k - m * p) / std::sqrt(var) : 0.0;
+			};
+			// Deterministically build a 16x16 grid with exact nL = 128 whose undirected z lies in (1.70, 1.95):
+			// Place layer 1 in the first `band` rows + checkerboard in the remaining rows (exact 50% ones in every row!).
+			int chosenBand = -1;
+			double zFixed = 0.0, zBuggy = 0.0;
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+					grid[static_cast<size_t>(y) * W + x] = static_cast<int8_t>((x < W / 2) ? 1 : 0);
+			// Shuffle deterministic pairs from the fully-coherent half-frame until undirected z enters (1.70, 1.95).
+			SplitMix64 rng(0xC04E2E17ull);
+			for (int step = 0; step < 600; ++step)
+			{
+				const size_t a = rng.Below(static_cast<uint32_t>(grid.size()));
+				const size_t b = rng.Below(static_cast<uint32_t>(grid.size()));
+				std::swap(grid[a], grid[b]);
+				const double zf = LayerCoherenceZFromGrid(grid.data(), W, H, 1);
+				const double zb = buggyDoubleCountZ(grid, 1);
+				if (zf > 1.70 && zf < 1.95 && zb > 2.05)
+				{
+					chosenBand = step;
+					zFixed = zf;
+					zBuggy = zb;
+					break;
+				}
+			}
+			Assert::IsTrue(chosenBand >= 0, L"found deterministic borderline 16x16 grid");
+			Assert::IsTrue(zFixed < 2.0, L"undirected LayerCoherenceZ stays below 2.0 sigma on borderline grid");
+			Assert::IsTrue(zBuggy > 2.0, L"negative control: buggy double-counted variance inflates the same grid past 2.0 sigma");
+			Assert::IsTrue(zBuggy > zFixed * 1.15, L"double-counted z-score inflation exceeds 1.15x on q=0.5 grid");
+
+			// Coherent half-frame scores >> 2.0 sigma; checkerboard scores << 0.
+			std::vector<int8_t> half(static_cast<size_t>(W) * H, 0), checker(static_cast<size_t>(W) * H, 0);
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+				{
+					half[static_cast<size_t>(y) * W + x] = static_cast<int8_t>(x < W / 2 ? 1 : 0);
+					checker[static_cast<size_t>(y) * W + x] = static_cast<int8_t>((x + y) & 1);
+				}
+			Assert::IsTrue(LayerCoherenceZFromGrid(half.data(), W, H, 1) > 10.0, L"coherent half-frame has high z");
+			Assert::IsTrue(LayerCoherenceZFromGrid(checker.data(), W, H, 1) < -10.0, L"checkerboard has strongly negative z");
+
+			// End-to-end coherent vs scattered 55/45 split negative control.
+			for (const uint64_t seed : { 91ull, 95ull, 99ull })
+			{
+				Field scat(Grid4K());
+				scat.FromModel(PanModel(1.5, 1.5));
+				SplitMix64 srng(seed);
+				for (int y = 0; y + 3 < scat.gridH; y += 4)
+					for (int x = 0; x + 3 < scat.gridW; x += 4)
+						if (srng.Unit() < 0.55)
+							scat.AddObject(x, y, 4, 4, 0, 0);
+				scat.AddNoise(0.15, 92);
+				Fitter fScat;
+				const CameraMotion rScat = fScat.Fit(scat.Input(1.0 / 30, 5));
+				Require((rScat.verdictFlags & kVerdictLargerLayer) == 0 && !(rScat.valid && rScat.confidence >= 0.5),
+					Fmt("scattered 55% static must not become larger-layer camera", rScat));
+
+				Field coh(Grid4K());
+				coh.FromModel(PanModel(1.5, 1.5));
+				const int w = static_cast<int>(0.55 * coh.gridW);
+				coh.AddObject(coh.gridW - w, 0, w, coh.gridH, 0, 0);
+				coh.AddNoise(0.15, 92);
+				Fitter fCoh;
+				const CameraMotion rCoh = fCoh.Fit(coh.Input(1.0 / 30, 5));
+				Require(rCoh.valid && rCoh.reason == Reason::Ok && rCoh.confidence >= 0.5 && (rCoh.verdictFlags & kVerdictLargerLayer) != 0 &&
+					std::fabs(rCoh.params.h[2]) < 0.05 && std::fabs(rCoh.params.h[5]) < 0.05,
+					Fmt("coherent 55% static becomes larger-layer camera", rCoh));
+			}
+		}
+
+		TEST_METHOD(ObjectOverBackgroundSixtyForty)
+		{
+			Field f(Grid4K());
+			f.FromModel(PanModel(12, 0));
+			const int x0 = static_cast<int>(0.4 * f.gridW);
+			f.AddObject(x0, 0, f.gridW - x0, f.gridH, -30, 8);
+			f.AddNoise(0.05, 53);
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+			Require(r.confidence < 0.5 && r.reason == Reason::Ambiguous, Fmt("60% object over 40% pan", r));
+			// Is the verdict gate what keeps it below 0.5? (documentation: logged, not asserted either way)
+			Config noGate;
+			noGate.verdictGatesConfidence = false;
+			Fitter ungated(noGate);
+			const CameraMotion u = ungated.Fit(f.Input(kPairSeconds, 5));
+			Logger::WriteMessage((Fmt("without verdict gate", u)).c_str());
+			Require(u.confidence >= r.confidence, Fmt("gate must never raise confidence", u));
+		}
+
+		// Known limitation: a coherent object over ~50% of the picture, over a background of incoherent vectors, is
+		// indistinguishable from a pan behind a crowd: it IS the dominant motion. The ambiguity signal only catches a
+		// coherent competitor with at least about a third of the camera's support. The verdict is logged.
+		TEST_METHOD(CoherentObjectOverRandomBackgroundIsFittedAsDominant)
+		{
+			Field f(Grid4K());
+			SplitMix64 rng(71);
+			for (size_t i = 0; i < f.Count(); ++i)
+			{
+				f.fx[i] = static_cast<float>((rng.Unit() - 0.5) * 80);
+				f.fy[i] = static_cast<float>((rng.Unit() - 0.5) * 80);
+			}
+			const int x0 = f.gridW / 2;
+			f.AddObject(x0, 0, f.gridW - x0, f.gridH, -20, 6);
+			f.AddNoise(0.05, 72);
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+			Logger::WriteMessage(Fmt("50% coherent object over random background", r).c_str());
+			Require(r.valid && std::fabs(r.params.h[2] + 20) < 1.0 && std::fabs(r.params.h[5] - 6) < 1.0, Fmt("the object's motion is the fitted model", r));
+			Require(r.reason == Reason::Ok && r.confidence >= 0.5, Fmt("documented limitation: confident", r));
+		}
+
+		TEST_METHOD(NewDefaultsAreDeterministic)
+		{
+			Field f(Grid4K());
+			f.FromModel(Pan4K());
+			SplitMix64 rng(61);
+			for (int y = 0; y + 1 < f.gridH; y += 2)
+				for (int x = 0; x + 1 < f.gridW; x += 2)
+					if (rng.Unit() < 0.45) f.AddObject(x, y, 2, 2, (rng.Unit() - 0.5) * 80, (rng.Unit() - 0.5) * 80);
+			f.AddNoise(0.05, 62);
+			Fitter f1, f2;
+			for (uint64_t i = 0; i < 4; ++i)
+			{
+				const CameraMotion a = f1.Fit(f.Input(kPairSeconds, 5 + i));
+				const CameraMotion b = f2.Fit(f.Input(kPairSeconds, 5 + i));
+				Require(SameParams(a.params, b.params), "params differ");
+				Require(a.confidence == b.confidence && a.reason == b.reason && a.valid == b.valid, "confidence / reason differ");
+				Require(SameSignals(a.signals, b.signals), "signals differ");
+			}
+		}
+
+		TEST_METHOD(ObjectFillingMostOfFrameIsAmbiguous)
+		{
+			Field f(Grid4K());
+			f.FromModel(PanModel(12, 0));
+			f.AddObject(static_cast<int>(0.3 * f.gridW), 0, f.gridW - static_cast<int>(0.3 * f.gridW), f.gridH, -30, 8);
+			f.AddNoise(0.05, 43);
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+			Require(r.confidence < 0.5, Fmt("70% object", r));
+		}
+
+		// ---- overlays ----
+		TEST_METHOD(StaticLogoOverPan)
+		{
+			const Params truth = Pan4K();
+			for (int guarded = 0; guarded < 2; ++guarded)
+			{
+				Field f(Grid4K());
+				f.FromModel(truth);
+				f.AddNoise(0.05, 50);
+				f.AddLogo(10, 8, 4, 4, guarded == 1);
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+				const std::string tag = guarded ? "logo guarded" : "logo unguarded";
+				Require(r.valid && r.confidence >= 0.5 && ModelError(r, truth, f.picture) < kTol, Fmt(tag.c_str(), r));
+				Require(CountLabelInRect(r, f, 10, 8, 4, 4, Label::Overlay) == 16, Fmt(tag.c_str(), r) + " overlay blocks");
+				// Only a text guard excludes; an unguarded static logo is an Overlay that stays searchable.
+				const BlockData& bd = *r.blocks;
+				int excluded = 0;
+				for (int y = 8; y < 12; ++y)
+					for (int x = 10; x < 14; ++x)
+						excluded += bd.excluded[static_cast<size_t>(y) * bd.gridW + x];
+				Require(excluded == (guarded ? 16 : 0), Fmt(tag.c_str(), r) + " excluded flag");
+				Require(bd.absThresholdPx > 0.0f && bd.relThreshold > 0.0f, Fmt(tag.c_str(), r) + " stored thresholds");
+			}
+		}
+
+		TEST_METHOD(CreditsOverStaticPicture)
+		{
+			Field f(Grid4K());
+			f.FromModel(PanModel(0, 0));
+			f.AddNoise(0.02, 51);
+			f.AddTextTiles(60, 90, 120, 6, 52);
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+			Require(r.valid && r.confidence >= 0.5, Fmt("credits", r));
+			Require(ModelError(r, PanModel(0, 0), f.picture) < kTol, Fmt("credits model", r));
+			Require(CountLabelInRect(r, f, 60, 90, 120, 6, Label::Overlay) == 120 * 6, Fmt("credits overlay", r));
+			{
+				const BlockData& bd = *r.blocks;
+				int excluded = 0;
+				for (int x = 60; x < 180; ++x) excluded += bd.excluded[static_cast<size_t>(90) * bd.gridW + x];
+				Require(excluded == 120, Fmt("credits", r) + " guarded tiles excluded");
+			}
+		}
+
+		TEST_METHOD(LetterboxWithPan)
+		{
+			const Params truth = Pan4K();
+			Field plain(Grid4K());
+			plain.FromModel(truth);
+			plain.AddNoise(0.05, 53);
+			Field bars(Grid4K());
+			bars.FromModel(truth);
+			bars.AddNoise(0.05, 53);
+			bars.AddBars(17, 17);
+			Fitter fp, fb;
+			PairInput inPlain = plain.Input(kPairSeconds, 5);
+			inPlain.picture = bars.picture;   // same active picture, bars carry the model's vectors
+			const CameraMotion rp = fp.Fit(inPlain);
+			const CameraMotion rb = fb.Fit(bars.Input(kPairSeconds, 5));
+			Require(rb.valid && rb.confidence >= 0.5, Fmt("bars", rb));
+			Require(ModelError(rb, truth, bars.picture) < kTol, Fmt("bars model", rb));
+			Require(MaxCornerDifference(rb.params, rp.params, bars.picture) < kTol, Fmt("bars vs no bars", rb) + " / " + Fmt("plain", rp));
+			Require(CountLabelInRect(rb, bars, 0, 0, bars.gridW, 17, Label::Overlay) == bars.gridW * 17, Fmt("bars top", rb));
+			Require(CountLabelInRect(rb, bars, 0, bars.gridH - 17, bars.gridW, 17, Label::Overlay) == bars.gridW * 17, Fmt("bars bottom", rb));
+		}
+
+		// ---- temporal behaviour ----
+		TEST_METHOD(HandheldShakeTracksEveryFrame)
+		{
+			const GridSpec g = Grid4K();
+			SplitMix64 rng(60);
+			Fitter fitter;
+			for (int i = 0; i < 60; ++i)
+			{
+				const Params truth = ShakeModel(rng, g.w * g.blockSize);
+				Field f(g);
+				f.FromModel(truth);
+				f.AddNoise(0.05, 100 + i);
+				const CameraMotion r = fitter.Fit(f.Input(1.0 / 60, 10 + i));
+				const std::string tag = "shake frame " + std::to_string(i);
+				Require(r.valid, Fmt(tag.c_str(), r));
+				Require(r.confidence >= 0.5, Fmt(tag.c_str(), r));
+				const double err = ModelError(r, truth, f.picture);
+				Require(err < kTol, Fmt(tag.c_str(), r) + " err=" + std::to_string(err));
+			}
+		}
+
+		TEST_METHOD(PulldownRatesAgree)
+		{
+			// The same camera motion per second over a 1/24 and a 2.5/24 pair gives equal rates.
+			const double logScaleRate = 0.4, angleRate = 0.12, txRate = 90, tyRate = -30;
+			SimilarityRates rates;
+			rates.logScale = logScaleRate; rates.angle = angleRate; rates.tx = txRate; rates.ty = tyRate;
+			const double secs[2] = { 1.0 / 24, 2.5 / 24 };
+			CameraMotion rec[2];
+			for (int i = 0; i < 2; ++i)
+			{
+				Field f(Grid4K());
+				Params p = FromSimilarity(rates, secs[i]);
+				p.type = ModelType::Similarity;
+				f.FromModel(p);
+				
+				Fitter fitter;
+				rec[i] = fitter.Fit(f.Input(secs[i], 5));
+				Require(rec[i].valid && rec[i].confidence >= 0.5, Fmt("pulldown", rec[i]));
+			}
+			auto rel = [](double a, double b) { return std::fabs(a - b) / std::max(1e-9, std::max(std::fabs(a), std::fabs(b))); };
+			Require(rel(rec[0].rates.logScale, rec[1].rates.logScale) < kTol, "logScale rate " + std::to_string(rec[0].rates.logScale) + " vs " + std::to_string(rec[1].rates.logScale));
+			Require(rel(rec[0].rates.angle, rec[1].rates.angle) < kTol, "angle rate " + std::to_string(rec[0].rates.angle) + " vs " + std::to_string(rec[1].rates.angle));
+			Require(rel(rec[0].rates.tx, rec[1].rates.tx) < kTol, "tx rate " + std::to_string(rec[0].rates.tx) + " vs " + std::to_string(rec[1].rates.tx));
+			Require(rel(rec[0].rates.ty, rec[1].rates.ty) < kTol, "ty rate " + std::to_string(rec[0].rates.ty) + " vs " + std::to_string(rec[1].rates.ty));
+		}
+
+		TEST_METHOD(ZeroPairSecondsIsNoInput)
+		{
+			Field f(Grid4K());
+			f.FromModel(Pan4K());
+			Fitter fitter;
+			PairInput bad = f.Input(0.0, 5);
+			CameraMotion r = fitter.Fit(bad);
+			Require(r.reason == Reason::NoInput && !r.valid, Fmt("zero seconds", r));
+			bad.pairSeconds = -1.0 / 24;
+			r = fitter.Fit(bad);
+			Require(r.reason == Reason::NoInput && !r.valid, Fmt("negative seconds", r));
+		}
+
+		// ---- forward / backward ----
+		TEST_METHOD(BackwardConsistencyAndCorruption)
+		{
+			const Params truth = ZoomModel(1.02);
+			Field good(Grid4K());
+			good.FromModel(truth, true);
+			good.AddNoise(0.05, 80);
+			Fitter fg;
+			const CameraMotion rg = fg.Fit(good.Input(kPairSeconds, 5));
+			Require(rg.valid && rg.signals.haveBackward && rg.signals.inverse > 0.8, Fmt("backward consistent", rg));
+
+			Field bad(Grid4K());
+			bad.FromModel(truth, true);
+			bad.AddNoise(0.05, 80);
+			bad.CorruptBackward(30, 81);
+			Fitter fb;
+			const CameraMotion rb = fb.Fit(bad.Input(kPairSeconds, 5));
+			Require(rb.signals.haveBackward && rb.signals.inverse < 0.4, Fmt("backward corrupt", rb));
+			Require(rb.confidence < rg.confidence, Fmt("backward corrupt", rb) + " vs " + std::to_string(rg.confidence));
+		}
+
+		// ---- determinism ----
+		TEST_METHOD(DeterministicRecords)
+		{
+			Field f(Grid4K());
+			f.FromModel(PerspectiveModel(3840.0, 3.0, -2.0), true);
+			f.AddNoise(0.2, 90);
+			f.AddObject(100, 60, 6, 4, -20, 15);
+			f.AddTinyObject(30, 30, 1, -70, 50);
+			f.SetPixelResidual(70, 70, 0.05);
+			Config cfg;
+			cfg.objects = true;
+			Fitter f1(cfg), f2(cfg);
+			const PairInput in = f.Input(kPairSeconds, 5);
+			const CameraMotion a = f1.Fit(in);
+			const CameraMotion b = f2.Fit(in);
+			Require(SameParams(a.params, b.params), "params differ");
+			Require(a.confidence == b.confidence && a.hypotheses == b.hypotheses && a.samples == b.samples && a.reason == b.reason, "scalars differ");
+			Require(SameSignals(a.signals, b.signals), "signals differ");
+			Require(SameBlocks(a, b), "block data differ");
+			Require(a.objects.size() == b.objects.size(), "object count differs");
+			for (size_t i = 0; i < a.objects.size(); ++i)
+				Require(a.objects[i].id == b.objects[i].id && std::memcmp(a.objects[i].h, b.objects[i].h, sizeof(a.objects[i].h)) == 0, "object differs");
+		}
+
+		// ---- generations ----
+		static void GenerationChange(bool resync)
+		{
+			Field f(Grid4K());
+			f.FromModel(Pan4K());
+			f.AddNoise(0.05, 110);
+			Fitter fitter;
+			for (int i = 0; i < 3; ++i) fitter.Fit(f.Input(kPairSeconds, 5 + i));
+			const CameraMotion warm = fitter.Fit(f.Input(kPairSeconds, 8));
+
+			PairInput changed = f.Input(kPairSeconds, 9);
+			if (resync) changed.resyncGeneration = 1; else changed.rebaseGeneration = 1;
+			const CameraMotion after = fitter.Fit(changed);
+			Fitter fresh;
+			const CameraMotion cold = fresh.Fit(changed);
+			Logger::WriteMessage((Fmt("warm", warm) + " | " + Fmt("after change", after) + " | " + Fmt("cold", cold)).c_str());
+			Require(after.valid, Fmt("after change", after));
+			Require(after.hypotheses == cold.hypotheses, Fmt("after change", after) + " cold hyp=" + std::to_string(cold.hypotheses));
+			Require(warm.hypotheses <= cold.hypotheses, Fmt("warm", warm));
+			Require(after.resyncGeneration == changed.resyncGeneration && after.rebaseGeneration == changed.rebaseGeneration, "generation not carried");
+
+			// Too few samples straight after another change: GenerationReset, not TooFewSamples.
+			Field sparse(Grid4K());
+			sparse.FromModel(Pan4K());
+			sparse.SetUntrusted(0, 0, sparse.gridW, sparse.gridH, 1.0);
+			sparse.trust[sparse.Index(5, 5)] = 1.0f;
+			sparse.trust[sparse.Index(50, 50)] = 1.0f;
+			sparse.trust[sparse.Index(100, 100)] = 1.0f;
+			PairInput again = sparse.Input(kPairSeconds, 10);
+			again.resyncGeneration = changed.resyncGeneration + (resync ? 1 : 0);
+			again.rebaseGeneration = changed.rebaseGeneration + (resync ? 0 : 1);
+			const CameraMotion rr = fitter.Fit(again);
+			Require(!rr.valid && rr.reason == Reason::GenerationReset, Fmt("sparse after change", rr));
+			Require(rr.resyncGeneration == again.resyncGeneration && rr.rebaseGeneration == again.rebaseGeneration, "sparse generation not carried");
+			// Same sparse field without a change: plain TooFewSamples.
+			const CameraMotion plain = fitter.Fit(again);
+			Require(!plain.valid && plain.reason == Reason::TooFewSamples, Fmt("sparse without change", plain));
+		}
+		TEST_METHOD(ResyncGenerationResetsState) { GenerationChange(true); }
+		TEST_METHOD(RebaseGenerationResetsState) { GenerationChange(false); }
+
+		// ---- deadline ----
+		TEST_METHOD(DeadlineMissAndNoClock)
+		{
+			Field f(Grid4K());
+			f.FromModel(Pan4K());
+			SplitMix64 rng(119);
+			for (int y = 0; y + 1 < f.gridH; y += 2)
+				for (int x = 0; x + 1 < f.gridW; x += 2)
+					if (rng.Unit() < 0.45)
+						f.AddObject(x, y, 2, 2, (rng.Unit() - 0.5) * 80, (rng.Unit() - 0.5) * 80);
+			f.AddNoise(0.3, 120);
+			PairInput in = f.Input(kPairSeconds, 5);
+			in.deadlineMicros = 1;
+
+			// A deadline that has passed when the fit completes yields no model (valid=false,
+			// DeadlineMissed); the hypothesis search is also truncated once the deadline has passed.
+			Config cfg;
+			cfg.clock = &FakeClock;
+			g_fakeNow = 0;
+			Fitter late(cfg);
+			const CameraMotion r = late.Fit(in);
+
+			Fitter noClock;   // clock == nullptr: the deadline is not enforced
+			const CameraMotion ok = noClock.Fit(in);
+			Logger::WriteMessage((Fmt("deadline", r) + " | " + Fmt("no clock", ok)).c_str());
+			Require(ok.valid && ok.reason != Reason::DeadlineMissed, Fmt("no clock", ok));
+			Require(ok.hypotheses > 100, Fmt("no clock full search", ok));
+			Require(r.hypotheses < ok.hypotheses, Fmt("deadline truncated the search", r) + " vs " + std::to_string(ok.hypotheses));
+			Require(!r.valid && r.reason == Reason::DeadlineMissed && r.confidence == 0, Fmt("deadline missed -> no model", r));
+		}
+
+		// ---- object tracker through the fitter ----
+		TEST_METHOD(ObjectsPersistentIds)
+		{
+			Config cfg;
+			cfg.objects = true;
+			Fitter fitter(cfg);
+			std::vector<uint8_t> idsPerFrame[2];
+			for (int i = 0; i < 2; ++i)
+			{
+				Field f(Grid4K());
+				f.FromModel(Pan4K());
+				f.AddNoise(0.05, 130 + i);
+				f.AddObject(30 + i, 20, 24, 16, -25, 14);
+				f.AddObject(170 - i, 90, 24, 16, 30, -22);
+				const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5 + i));
+				Require(r.valid, Fmt("objects", r));
+				Require(r.objects.size() == 2, Fmt("objects", r) + " count=" + std::to_string(r.objects.size()));
+				for (const ObjectModel& o : r.objects) idsPerFrame[i].push_back(o.id);
+				std::sort(idsPerFrame[i].begin(), idsPerFrame[i].end());
+			}
+			Require(idsPerFrame[0] == idsPerFrame[1], "object ids not persistent");
+			Require(idsPerFrame[0][0] != 0 && idsPerFrame[0][1] != 0, "object id zero");
+
+			Fitter off;   // objects == false
+			Field f(Grid4K());
+			f.FromModel(Pan4K());
+			f.AddObject(30, 20, 24, 16, -25, 14);
+			const CameraMotion r = off.Fit(f.Input(kPairSeconds, 5));
+			Require(r.objects.empty(), Fmt("objects off", r));
+		}
+
+		// ---- model type step-down on the early-exit path ----
+		TEST_METHOD(HomographyStepsDownWhenTheMotionBecomesAPurePan)
+		{
+			// Perspective strength fades out over a few pairs (so every pair's previous model is a good start and the
+			// early-exit path is taken), then the motion is a pure pan: the model must relax by one type per pair.
+			const GridSpec g = Grid4K();
+			const double W = g.w * g.blockSize;
+			auto model = [&](double a)
+			{
+				const double h[9] = { 1, 0, 3.0, 0, 1, -2.0, 0.04 / W * a, 0.02 / W * a, 1 };
+				return MakeParams(a > 0 ? ModelType::Homography : ModelType::Translation, h);
+			};
+			const double strength[] = { 1.0, 0.6, 0.3, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+			Fitter fitter;
+			std::string types;
+			int firstLow = -1, firstZero = -1, sawHomography = 0;
+			for (int i = 0; i < 10; ++i)
+			{
+				Field f(g);
+				f.FromModel(model(strength[i]));
+				f.AddNoise(0.05, 300 + i);
+				const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5 + i));
+				const std::string tag = "pair " + std::to_string(i);
+				Require(r.valid && r.confidence >= 0.5, Fmt(tag.c_str(), r));
+				Require(ModelError(r, model(strength[i]), f.picture) < kTol, Fmt(tag.c_str(), r));
+				types += std::to_string(static_cast<int>(r.params.type));
+				if (r.params.type == ModelType::Homography) sawHomography = 1;
+				if (strength[i] == 0.0)
+				{
+					if (firstZero < 0) firstZero = i;
+					if (firstLow < 0 && static_cast<int>(r.params.type) <= kSim) firstLow = i;
+				}
+			}
+			Logger::WriteMessage(("CAMERA_STEPDOWN model types per pair (1 trans, 2 sim, 3 affine, 4 homography): " + types + "\n").c_str());
+			Require(sawHomography == 1, "the sequence never reached a homography: " + types);
+			Require(firstLow >= 0 && firstLow - firstZero <= 3, "the model did not relax to Similarity or Translation within 4 pure-pan pairs: " + types);
+		}
+
+		// ---- recycled block data while an earlier record is held ----
+		struct Snapshot
+		{
+			double h[9];
+			double confidence;
+			std::vector<uint8_t> label, objectId, tinyMover, excluded;
+			std::vector<float> resX, resY, modelX, modelY;
+			float absThr, relThr;
+			explicit Snapshot(const CameraMotion& r)
+			{
+				std::memcpy(h, r.params.h, sizeof(h));
+				confidence = r.confidence;
+				const BlockData& b = *r.blocks;
+				label = b.label; objectId = b.objectId; tinyMover = b.tinyMover; excluded = b.excluded;
+				resX = b.resX; resY = b.resY; modelX = b.modelX; modelY = b.modelY;
+				absThr = b.absThresholdPx; relThr = b.relThreshold;
+			}
+			bool operator==(const Snapshot& o) const
+			{
+				return std::memcmp(h, o.h, sizeof(h)) == 0 && std::memcmp(&confidence, &o.confidence, sizeof(confidence)) == 0 &&
+					label == o.label && objectId == o.objectId && tinyMover == o.tinyMover && excluded == o.excluded &&
+					resX == o.resX && resY == o.resY && modelX == o.modelX && modelY == o.modelY &&
+					std::memcmp(&absThr, &o.absThr, 4) == 0 && std::memcmp(&relThr, &o.relThr, 4) == 0;
+			}
+		};
+
+		static Field PairFor(int i)
+		{
+			Field f(Grid4K());
+			f.FromModel(PanModel(10.0 + 0.7 * i, -4.0 + 0.3 * i));
+			f.AddNoise(0.05, 400 + i);
+			if (i % 2 == 1) f.AddObject(100 + i, 60, 6, 4, -20, 15);
+			if (i % 3 == 0) f.AddLogo(10, 8, 4, 4, false);
+			return f;
+		}
+
+		TEST_METHOD(HeldRecordSurvivesPoolRecyclingAndRefitIsBitwiseEqual)
+		{
+			std::vector<Snapshot> first;
+			Fitter fitter;
+			CameraMotion held;
+			std::vector<const BlockData*> addresses;
+			for (int i = 0; i < 6; ++i)
+			{
+				Field f = PairFor(i);
+				CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5 + i));
+				Require(r.valid && r.blocks != nullptr, Fmt("pair", r));
+				first.push_back(Snapshot(r));
+				if (i == 0)
+					held = r;   // HOLD pair 1's record (keeps its BlockData alive); the rest are dropped
+				else
+					addresses.push_back(r.blocks.get());
+			}
+			Require(held.blocks != nullptr, "held record has blocks");
+			for (const BlockData* a : addresses)
+				Require(a != held.blocks.get(), "a held BlockData was recycled");
+			// Pool recycling happened for the unheld records: fewer distinct buffers than records.
+			std::set<const BlockData*> distinct(addresses.begin(), addresses.end());
+			Require(distinct.size() < addresses.size(), "no BlockData was recycled (" + std::to_string(distinct.size()) + " distinct of " +
+				std::to_string(addresses.size()) + ")");
+			// The held record is bitwise what it was right after fitting.
+			Require(Snapshot(held) == first[0], "the held record's blocks changed after pool recycling");
+
+			// A fresh Fitter over the same sequence gives bitwise-equal records for every pair.
+			Fitter again;
+			for (int i = 0; i < 6; ++i)
+			{
+				Field f = PairFor(i);
+				const CameraMotion r = again.Fit(f.Input(kPairSeconds, 5 + i));
+				Require(Snapshot(r) == first[static_cast<size_t>(i)], "refit differs at pair " + std::to_string(i));
+			}
+		}
+
+		// Gemini SHOULD-3 (69d48423c): with the full-resolution final refine the signals Finish publishes are rebuilt on the REFINED model.
+		// Sampling keeps the highest-trust block of every 5 x 5 cell, here the lattice blocks (bx and by multiples of 4, trust 1, vector
+		// M_a: one lies in every cell). Every other block (trust 0.3) is 0.5 px away from M_a. The sampled fit is M_a exactly (zero
+		// residual, precision 1); the refine over every cell, weighted by trust, moves toward the bulk. Before the fix the published
+		// precision/inlier signals were still those of M_a on the sampled blocks (rms 0, precision 1.0); after it they are measured
+		// against the published, moved model, so the sampled blocks show the shift as a residual and the precision falls.
+		TEST_METHOD(FullFinalRefineRefreshesSignalsForPublishedModel)
+		{
+			const double ax = 6.0, ay = -2.0;
+			Field f(Grid4K());
+			f.FromModel(PanModel(ax, ay));
+			for (int y = 0; y < f.gridH; ++y)
+				for (int x = 0; x < f.gridW; ++x)
+				{
+					const size_t i = f.Index(x, y);
+					if (x % 4 == 0 && y % 4 == 0)
+						f.trust[i] = 1.0f;
+					else
+					{
+						f.fx[i] = static_cast<float>(ax + 0.5);
+						f.trust[i] = 0.3f;
+					}
+				}
+			PairInput in = f.Input(kPairSeconds, 5);
+			Fitter plain;
+			const CameraMotion s = plain.Fit(in);
+			Require(s.valid && s.finalRefineCells == 0, "premise: the sampled fit has no full refine: " + Describe(s));
+			Require(s.signals.precision > 0.97, "premise: the sampled fit is M_a on its own samples, precision " + std::to_string(s.signals.precision));
+			in.fullFinalRefine = true;
+			Fitter full;
+			const CameraMotion r = full.Fit(in);
+			Require(r.valid && r.finalRefineCells > 0, "premise: the full final refine ran: " + Describe(r));
+			double dx = 0, dy = 0;
+			Displacement(r.params, 0.0, 0.0, &dx, &dy);
+			const double shift = std::sqrt((dx - ax) * (dx - ax) + (dy - ay) * (dy - ay));
+			Require(shift >= 0.25 && shift <= 0.55, "premise: the refine moved the model toward the bulk by " + std::to_string(shift) + " px: " + Describe(r));
+			// The signal must be the one measured on the sampled blocks against the PUBLISHED model: rms = shift for every sampled block.
+			const double expected = 1.0 / (1.0 + (shift / (2.0 * 0.25)) * (shift / (2.0 * 0.25)));
+			Require(r.signals.precision < 0.9, "stale signal: precision still " + std::to_string(r.signals.precision) + " after a refine of " + std::to_string(shift) + " px");
+			Require(std::fabs(r.signals.precision - expected) < 0.1, "precision " + std::to_string(r.signals.precision) + " vs the published-model value "
+				+ std::to_string(expected));
+			Require(r.signals.precision < s.signals.precision, "the full refine reports the shift the sampled fit cannot see");
+		}
+	};
+
+	// Two-layer foreground fix (K10a, Config::twoLayer). Every test states its Config explicitly.
+	TEST_CLASS(CameraTwoLayerTests)
+	{
+	public:
+		static Config TL() { Config c; c.twoLayer = true; return c; }
+
+		static void RandomField(Field& f, uint64_t seed, double amplitude)
+		{
+			SplitMix64 rng(seed);
+			for (size_t i = 0; i < f.Count(); ++i)
+			{
+				f.fx[i] = static_cast<float>((rng.Unit() - 0.5) * 2 * amplitude);
+				f.fy[i] = static_cast<float>((rng.Unit() - 0.5) * 2 * amplitude);
+			}
+		}
+
+		static std::string Flags(const CameraMotion& r)
+		{
+			return Describe(r) + " flags=" + std::to_string(static_cast<int>(r.layerFlags)) + " risk=" + std::to_string(r.layerRisk)
+				+ " obj=" + std::to_string(r.haveObjectLayer ? r.objectLayer.id : 0);
+		}
+
+		static double ObjectError(const CameraMotion& r, const Params& truth, const Rect& pic)
+		{
+			Params p;
+			p.type = r.objectLayer.type;
+			for (int i = 0; i < 9; ++i) p.h[i] = r.objectLayer.h[i];
+			return MaxCornerDifference(p, truth, pic);
+		}
+
+		// (a) twoLayer off keeps today's verdict on a coherent object over a random background (documented limitation);
+		// the original test CoherentObjectOverRandomBackgroundIsFittedAsDominant holds it. (b) The same field, twoLayer on:
+		// a right-half object touches three picture edges, so there is no border evidence against it. The verdict is logged.
+		TEST_METHOD(RightHalfObjectOverRandomBackgroundTwoLayerVerdictIsLogged)
+		{
+			Field f(Grid4K());
+			RandomField(f, 71, 40);
+			const int x0 = f.gridW / 2;
+			f.AddObject(x0, 0, f.gridW - x0, f.gridH, -20, 6);
+			f.AddNoise(0.05, 72);
+			Fitter off;
+			const CameraMotion ro = off.Fit(f.Input(kPairSeconds, 5));
+			Require(ro.layerFlags == 0 && !ro.haveObjectLayer && ro.layerRisk == 0, "twoLayer off: no layer fields " + Flags(ro));
+			Fitter on(TL());
+			const CameraMotion r = on.Fit(f.Input(kPairSeconds, 5));
+			Logger::WriteMessage(("right-half object over random background, twoLayer on: " + Flags(r)).c_str());
+			Require((r.layerFlags & 1) != 0, "the two-layer path ran " + Flags(r));
+			// Known limitation (no border evidence, no camera in the field): the object is still reported as dominant. The
+			// two-layer path must never be MORE confident than today.
+			Require(r.confidence <= ro.confidence + 1e-12, "no more lenient than off: " + Flags(r) + " vs " + Flags(ro));
+		}
+
+		// (c) A centred object (~50 % of the picture, away from the border) over a random background: the border evidence
+		// makes the verdict Ambiguous, never usable, and the record says why (ForegroundSuspect).
+		TEST_METHOD(CentredObjectOverRandomBackgroundIsForegroundSuspect)
+		{
+			Field f(Grid4K());
+			RandomField(f, 71, 40);
+			f.AddObject(36, 19, 168, 97, -20, 6);   // 70 % x 72 % of the grid, inside the border ring
+			f.AddNoise(0.05, 73);
+			Fitter fitter(TL());
+			const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+			Require(r.reason == Reason::Ambiguous && r.confidence < 0.5, "centred object: " + Flags(r));
+			Require((r.layerFlags & 8) != 0, "ForegroundSuspect flag: " + Flags(r));
+			Require(r.haveObjectLayer && r.objectLayer.id >= 1, "the suspect layer is reported as the object layer: " + Flags(r));
+			Require(r.signals.border < 0.35, "border signal " + std::to_string(r.signals.border));
+			Fitter off;
+			const CameraMotion ro = off.Fit(f.Input(kPairSeconds, 5));
+			Logger::WriteMessage(("same field, twoLayer off: " + Flags(ro)).c_str());
+		}
+
+		// (d) A centred object over a pan background with 40 % of the background random: the object is the RANSAC dominant
+		// motion but the camera is the pan (the layer touching the border).
+		TEST_METHOD(CentredObjectOverPanWithRandomPartKeepsThePanAsCamera)
+		{
+			const Params pan = PanModel(12, -3);
+			Field f(Grid4K());
+			f.FromModel(pan);
+			SplitMix64 rng(81);
+			for (int y = 0; y < f.gridH; ++y)
+				for (int x = 0; x < f.gridW; ++x)
+					if (rng.Unit() < 0.4)
+					{
+						f.fx[f.Index(x, y)] = static_cast<float>((rng.Unit() - 0.5) * 80);
+						f.fy[f.Index(x, y)] = static_cast<float>((rng.Unit() - 0.5) * 80);
+					}
+			f.AddObject(36, 19, 168, 97, -20, 6);
+			f.AddNoise(0.05, 82);
+			Fitter fitter(TL());
+			const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+			Require(r.valid && ModelError(r, pan, f.picture) < kTol, "camera is the pan: " + Flags(r) + " err=" + std::to_string(ModelError(r, pan, f.picture)));
+			Require((r.layerFlags & 4) != 0, "camera is the RANSAC runner-up: " + Flags(r));
+			Require(r.haveObjectLayer && ObjectError(r, PanModel(-20, 6), f.picture) < 2e-3, "object layer is the object motion: " + Flags(r));
+			Fitter off;
+			const CameraMotion ro = off.Fit(f.Input(kPairSeconds, 5));
+			Logger::WriteMessage(("same field, twoLayer off: " + Flags(ro) + " err=" + std::to_string(ModelError(ro, pan, f.picture))).c_str());
+		}
+
+		// A centred coherent boat over water (small random vectors plus a weak drift): never a usable fit.
+		TEST_METHOD(BoatLikeForegroundOverWaterIsNeverUsable)
+		{
+			for (uint64_t seed = 0; seed < 4; ++seed)
+			{
+				Field f(Grid4K());
+				RandomField(f, 90 + seed, 3.0);
+				for (size_t i = 0; i < f.Count(); ++i) { f.fx[i] += 0.3f; }
+				f.AddObject(78, 44, 84, 47, 4, -1);     // ~12 % of the grid, centred
+				f.AddNoise(0.05, 95 + seed);
+				Fitter fitter(TL());
+				const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5 + seed));
+				Require(!(r.valid && r.confidence >= 0.5), "boat over water must not be usable: " + Flags(r));
+			}
+		}
+
+		// The camera follows a nearly static subject: the subject (120 x 108 of 240 x 135 blocks = 40 %, centred) is the minority layer, the panning
+		// background is the camera.
+		TEST_METHOD(TrackedSubjectPanningBackground)
+		{
+			const Params pan = PanModel(-12, 2);
+			Field f(Grid4K());
+			f.FromModel(pan);
+			f.AddObject(60, 14, 120, 108, 0, 0);
+			f.AddNoise(0.05, 101);
+			Fitter fitter(TL());
+			const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+			Require(r.valid && ModelError(r, pan, f.picture) < kTol, "camera is the pan: " + Flags(r));
+			Require(r.haveObjectLayer && ObjectError(r, PanModel(0, 0), f.picture) < 2e-3, "object layer is the static subject: " + Flags(r));
+			// 60/40 stays Ambiguous exactly as with twoLayer off: continuity and border evidence choose the layer, they never
+			// make a record confident.
+			Fitter off;
+			const CameraMotion ro = off.Fit(f.Input(kPairSeconds, 5));
+			Require(r.confidence <= ro.confidence + 1e-12, "no more lenient than off: " + Flags(r) + " vs " + Flags(ro));
+		}
+
+		// An object enters from the right edge and grows to ~55 % of the picture over a pan: the camera stays the pan.
+		TEST_METHOD(ObjectEntersFromEdgeCameraStaysThePan)
+		{
+			const Params pan = PanModel(12, -3);
+			Fitter fitter(TL());
+			for (int i = 0; i < 14; ++i)
+			{
+				Field f(Grid4K());
+				f.FromModel(pan);
+				const int w = std::min(static_cast<int>(0.55 * f.gridW), 4 * i * f.gridW / 100 * 2);
+				if (w > 0) f.AddObject(f.gridW - w, 4, w, f.gridH - 8, -30, 8);
+				f.AddNoise(0.05, 110 + i);
+				const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5 + i));
+				const double e = ModelError(r, pan, f.picture);
+				Logger::WriteMessage(("enter pair " + std::to_string(i) + " w=" + std::to_string(w) + ": " + Flags(r) + " err=" + std::to_string(e)).c_str());
+				Require(r.valid && e < kTol, "pair " + std::to_string(i) + ": camera must stay the pan: " + Flags(r) + " err=" + std::to_string(e));
+			}
+		}
+
+		// Sequence P (pan) 80 % / Q (-12, 3) 20 %, then Q 85 % / P 15 %: Q now wins the score but is not continuous with the
+		// reference, P still is. P is held for M-1 pairs, Q is accepted at pair M (flags 32, layerRisk 1, decaying to 0 over M pairs).
+		static void SwapHysteresisAt(double pairSeconds, uint64_t seqBase)
+		{
+			const Params P = PanModel(12, 0), Q = PanModel(-12, 3);
+			const int M = std::max(1, static_cast<int>(std::lround(Config().layerSwapSeconds / pairSeconds)));
+			Fitter fitter(TL());
+			auto fieldPQ = [&](int pFraction100, uint64_t seed)
+			{
+				Field f(Grid4K());
+				f.FromModel(P);
+				const int qw = f.gridW * (100 - pFraction100) / 100;
+				f.AddObject(f.gridW - qw, 0, qw, f.gridH, -12, 3);
+				f.AddNoise(0.05, seed);
+				return f;
+			};
+			uint64_t seq = seqBase;
+			for (int i = 0; i < 3; ++i)
+			{
+				Field f = fieldPQ(80, 120 + i);
+				const CameraMotion r = fitter.Fit(f.Input(pairSeconds, seq++));
+				Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5 && ModelError(r, P, f.picture) < kTol, "establish P: " + Flags(r));
+			}
+			double prevRisk = 2;
+			for (int i = 1; i <= 2 * M + 2; ++i)
+			{
+				Field f = fieldPQ(15, 130 + i);
+				const CameraMotion r = fitter.Fit(f.Input(pairSeconds, seq++));
+				const std::string tag = "M=" + std::to_string(M) + " pair " + std::to_string(i) + ": " + Flags(r);
+				Logger::WriteMessage(tag.c_str());
+				if (i < M)
+				{
+					Require(ModelError(r, P, f.picture) < kTol, "held on P " + tag);
+					Require((r.layerFlags & 16) != 0 && (r.layerFlags & 32) == 0, "SwapPending " + tag);
+				}
+				else if (i == M)
+				{
+					Require(ModelError(r, Q, f.picture) < kTol, "accepted Q " + tag);
+					Require((r.layerFlags & 32) != 0 && (r.layerFlags & 16) == 0 && r.layerRisk == 1.0, "Swapped, layerRisk 1 " + tag);
+					prevRisk = r.layerRisk;
+				}
+				else
+				{
+					Require(ModelError(r, Q, f.picture) < kTol, "stays Q " + tag);
+					Require((r.layerFlags & 32) == 0, "swap reported once " + tag);
+					if (i - M < M)
+						Require(r.layerRisk < prevRisk && r.layerRisk > 0, "risk decays " + tag);
+					else
+						Require(r.layerRisk == 0, "risk gone " + tag);
+					prevRisk = r.layerRisk;
+				}
+			}
+		}
+
+		TEST_METHOD(SwapHysteresisAt24PairsPerSecond) { SwapHysteresisAt(1.0 / 24, 200); }
+		TEST_METHOD(SwapHysteresisAt60PairsPerSecond) { SwapHysteresisAt(1.0 / 60, 300); }
+
+		// A single layer that changes its motion (a whip pan) is accepted at once: no hold, no risk.
+		TEST_METHOD(WhipPanSingleLayerAcceptedAtOnce)
+		{
+			Fitter fitter(TL());
+			const Params slow = PanModel(8, 0), fast = PanModel(70, -20);
+			for (int i = 0; i < 4; ++i)
+			{
+				Field f(Grid4K());
+				f.FromModel(slow);
+				f.AddNoise(0.05, 140 + i);
+				const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5 + i));
+				Require(r.valid && r.confidence >= 0.5, "establish: " + Flags(r));
+			}
+			Field w(Grid4K());
+			w.FromModel(fast);
+			w.AddNoise(0.05, 150);
+			const CameraMotion r = fitter.Fit(w.Input(kPairSeconds, 20));
+			Require(r.valid && ModelError(r, fast, w.picture) < kTol, "whip pan fitted at once: " + Flags(r));
+			Require((r.layerFlags & 16) == 0 && r.layerRisk == 0, "no hold, no risk: " + Flags(r));
+		}
+
+		// Two layers present, the reference layer vanishes (both layers change motion): the new layer is accepted at once.
+		TEST_METHOD(WhipPanTwoLayersReferenceVanishesAcceptedAtOnce)
+		{
+			Fitter fitter(TL());
+			const Params P = PanModel(12, 0), P2 = PanModel(60, -15);
+			for (int i = 0; i < 3; ++i)
+			{
+				Field f(Grid4K());
+				f.FromModel(P);
+				const int qw = f.gridW * 20 / 100;
+				f.AddObject(f.gridW - qw, 0, qw, f.gridH, -12, 3);
+				f.AddNoise(0.05, 160 + i);
+				const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5 + i));
+				Require(r.valid && r.confidence >= 0.5, "establish: " + Flags(r));
+			}
+			Field f(Grid4K());
+			f.FromModel(P2);
+			const int qw = f.gridW * 20 / 100;
+			f.AddObject(f.gridW - qw, 0, qw, f.gridH, -40, 20);
+			f.AddNoise(0.05, 170);
+			const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 20));
+			Require(ModelError(r, P2, f.picture) < kTol, "new layer accepted at once: " + Flags(r));
+			Require((r.layerFlags & 32) != 0 && (r.layerFlags & 16) == 0, "Swapped, not held: " + Flags(r));
+		}
+
+		// A cut clears the two-layer state (reference, hold count, risk), also with a queued next pair for the post-cut seed.
+		TEST_METHOD(CutClearsTwoLayerState)
+		{
+			const Params P = PanModel(12, 0);
+			auto fieldPQ = [&](int pPercent, uint64_t seed)
+			{
+				Field f(Grid4K());
+				f.FromModel(P);
+				const int qw = f.gridW * (100 - pPercent) / 100;
+				f.AddObject(f.gridW - qw, 0, qw, f.gridH, -12, 3);
+				f.AddNoise(0.05, seed);
+				return f;
+			};
+			Fitter fitter(TL());
+			uint64_t seq = 5;
+			for (int i = 0; i < 3; ++i)
+				fitter.Fit(fieldPQ(80, 180 + i).Input(kPairSeconds, seq++));
+			const CameraMotion held = fitter.Fit(fieldPQ(15, 190).Input(kPairSeconds, seq++));
+			Require((held.layerFlags & 16) != 0 && (held.layerFlags & 64) != 0, "hold in progress before the cut: " + Flags(held));
+			Field after = fieldPQ(15, 191);
+			PairInput cut = fieldPQ(15, 192).Input(kPairSeconds, seq++);
+			cut.cut = true;
+			const PairInput nextIn = after.Input(kPairSeconds, seq++);
+			cut.next = &nextIn;
+			const CameraMotion rc = fitter.Fit(cut);
+			Require(rc.reason == Reason::PostCutSeeded || rc.reason == Reason::Cut, "cut record: " + Flags(rc));
+			const CameraMotion r = fitter.Fit(after.Input(kPairSeconds, seq++));
+			Require((r.layerFlags & (16 | 64)) == 0 && r.layerRisk == 0, "no hold, no continuity reference after the cut: " + Flags(r));
+		}
+
+		static std::vector<CameraMotion> Sequence(const Config& c)
+		{
+			Fitter fitter(c);
+			std::vector<CameraMotion> out;
+			for (int i = 0; i < 8; ++i)
+			{
+				Field f(Grid4K());
+				f.FromModel(PanModel(10.0 + 0.7 * i, -4.0 + 0.3 * i));
+				f.AddNoise(0.05, 400 + i);
+				if (i % 2 == 1) f.AddObject(100 + i, 60, 6, 4, -20, 15);
+				if (i % 3 == 0) f.AddLogo(10, 8, 4, 4, false);
+				if (i >= 4) f.AddObject(36, 19, 100, 60, -25, 7);
+				out.push_back(fitter.Fit(f.Input(kPairSeconds, 5 + i)));
+			}
+			return out;
+		}
+
+		static bool SameRecord(const CameraMotion& a, const CameraMotion& b)
+		{
+			return a.valid == b.valid && a.reason == b.reason && SameBits(a.confidence, b.confidence) && SameParams(a.params, b.params)
+				&& SameSignals(a.signals, b.signals) && SameBlocks(a, b) && a.layerFlags == b.layerFlags
+				&& a.haveObjectLayer == b.haveObjectLayer && a.objectLayer.id == b.objectLayer.id && SameBits(a.layerRisk, b.layerRisk)
+				&& SameBits(a.objectLayer.h[2], b.objectLayer.h[2]) && SameBits(a.objectLayer.h[5], b.objectLayer.h[5]);
+		}
+
+		// Identity with the pre-change fitter is shown by the camf comparison of camera_eval vs camera_eval_base.exe (real clips,
+		// bit-identical .camf); this test shows that, with twoLayer off, the other two-layer constants change nothing and that
+		// the layer fields stay empty.
+		// twoLayer = false: the records equal the default-configuration records bit for bit, whatever the other two-layer
+		// constants are, and carry no layer fields.
+		TEST_METHOD(TwoLayerOffIsByteIdentical)
+		{
+			Config odd;
+			odd.twoLayer = false;
+			odd.borderRingFraction = 0.3; odd.layerSwapSeconds = 2; odd.borderVetoRatio = 0.9; odd.continuityFloor = 0.9; odd.competitorMinRatio = 0.9;
+			const std::vector<CameraMotion> a = Sequence(Config()), b = Sequence(odd);
+			for (size_t i = 0; i < a.size(); ++i)
+			{
+				Require(SameRecord(a[i], b[i]), "record " + std::to_string(i) + " differs");
+				Require(a[i].layerFlags == 0 && !a[i].haveObjectLayer && a[i].layerRisk == 0, "no layer fields when off: " + Flags(a[i]));
+				Require(a[i].signals.border == 0.5 && a[i].signals.continuity == 0.5, "neutral diagnostics when off");
+			}
+		}
+
+		TEST_METHOD(TwoLayerIsDeterministic)
+		{
+			const std::vector<CameraMotion> a = Sequence(TL()), b = Sequence(TL());
+			for (size_t i = 0; i < a.size(); ++i)
+				Require(SameRecord(a[i], b[i]), "record " + std::to_string(i) + " differs between two runs");
+		}
+
+		// The verdicts of the existing single-layer tests survive twoLayer on.
+		TEST_METHOD(ExistingVerdictsSurviveTwoLayerOn)
+		{
+			{
+				Field f(Grid4K());
+				f.FromModel(PanModel(12, 0));
+				f.AddObject(f.gridW / 2, 0, f.gridW - f.gridW / 2, f.gridH, -12, 3);
+				f.AddNoise(0.05, 52);
+				Fitter fitter(TL());
+				const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+				Require(r.confidence < 0.5 && r.reason == Reason::Ambiguous, Fmt("50/50", r));
+			}
+			{
+				Field f(Grid4K());
+				f.FromModel(PanModel(12, 0));
+				const int x0 = static_cast<int>(0.4 * f.gridW);
+				f.AddObject(x0, 0, f.gridW - x0, f.gridH, -30, 8);
+				f.AddNoise(0.05, 53);
+				Fitter fitter(TL());
+				const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+				Require(r.confidence < 0.5 && r.reason == Reason::Ambiguous, Fmt("60/40", r));
+			}
+			{
+				Field f(Grid4K());
+				f.FromModel(PanModel(12, 0));
+				f.AddObject(static_cast<int>(0.3 * f.gridW), 0, f.gridW - static_cast<int>(0.3 * f.gridW), f.gridH, -30, 8);
+				f.AddNoise(0.05, 43);
+				Fitter fitter(TL());
+				const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+				Require(r.confidence < 0.5, Fmt("70% object", r));
+			}
+			{
+				const Params truth = Pan4K();
+				Field f(Grid4K());
+				f.FromModel(truth);
+				SplitMix64 rng(41);
+				for (int y = 0; y + 1 < f.gridH; y += 2)
+					for (int x = 0; x + 1 < f.gridW; x += 2)
+						if (rng.Unit() < 0.45) f.AddObject(x, y, 2, 2, (rng.Unit() - 0.5) * 80, (rng.Unit() - 0.5) * 80);
+				f.AddNoise(0.05, 42);
+				Fitter fitter(TL());
+				const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+				Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5 && ModelError(r, truth, f.picture) < kTol, Fmt("crowd under pan", r));
+			}
+			{
+				const Params truth = Pan4K();
+				Field bars(Grid4K());
+				bars.FromModel(truth);
+				bars.AddNoise(0.05, 53);
+				bars.AddBars(17, 17);
+				Fitter fitter(TL());
+				const CameraMotion rb = fitter.Fit(bars.Input(kPairSeconds, 5));
+				Require(rb.valid && rb.confidence >= 0.5 && ModelError(rb, truth, bars.picture) < kTol, Fmt("letterbox", rb));
+			}
+		}
+	};
+
+	// R1-GATES: the dynamic-texture (water-like) detector (Config::dynTexture).
+	TEST_CLASS(CameraDynTextureTests)
+	{
+	public:
+		static Config DT() { Config c; c.dynTexture = true; return c; }
+
+		// A pan whose reliable block per cell (trust 1) follows the camera while every other block is water: random vectors
+		// (amplitude 3 px) of lower trust, different in every pair. The fitter samples one block per cell, so the fit itself is
+		// clean; the detector sees the whole block field.
+		static Field AnchoredWater(uint64_t seed, double amplitude, double waterShareOfBlocks = 1.0)
+		{
+			Field f(Grid4K());
+			f.FromModel(Pan4K());
+			SplitMix64 rng(seed);
+			for (int y = 0; y < f.gridH; ++y)
+				for (int x = 0; x < f.gridW; ++x)
+				{
+					const size_t i = f.Index(x, y);
+					const bool anchor = (x % 5 == 2) && (y % 5 == 2);
+					if (anchor) continue;
+					f.trust[i] = 0.9f;
+					if (rng.Unit() <= waterShareOfBlocks)
+					{
+						f.fx[i] += static_cast<float>((rng.Unit() - 0.5) * 2 * amplitude);
+						f.fy[i] += static_cast<float>((rng.Unit() - 0.5) * 2 * amplitude);
+					}
+				}
+			return f;
+		}
+
+		static std::vector<CameraMotion> WaterSequence(const Config& c, int pairs)
+		{
+			Fitter fitter(c);
+			std::vector<CameraMotion> out;
+			for (int i = 0; i < pairs; ++i)
+			{
+				Field f = AnchoredWater(700 + i, 3.0);
+				out.push_back(fitter.Fit(f.Input(kPairSeconds, 5 + i)));
+			}
+			return out;
+		}
+
+		TEST_METHOD(WaterLikeFieldIsAmbiguousWithReasonCode)
+		{
+			// Premise: without the detector the clean anchors make the fit usable.
+			const std::vector<CameraMotion> off = WaterSequence(Config(), 3);
+			for (const CameraMotion& r : off)
+				Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5 && r.verdictFlags == 0, "premise (detector off): " + Describe(r));
+			const std::vector<CameraMotion> on = WaterSequence(DT(), 3);
+			for (size_t i = 0; i < on.size(); ++i)
+			{
+				const CameraMotion& r = on[i];
+				Require(r.valid && r.reason == Reason::Ambiguous && r.confidence < 0.5 && (r.verdictFlags & kVerdictDynamicTexture) != 0,
+					"water-like field must be Ambiguous with the dynamic-texture flag, pair " + std::to_string(i) + ": " + Describe(r));
+				Require(!ReasonUsable(r.reason), "never usable by a consumer");
+				Require(std::string(ReasonTextOf(r.reason, r.verdictFlags)).find("dynamic texture") != std::string::npos, "status text names the cause");
+				Require(r.signals.dynShare >= 0.5 && r.signals.dynSpatial >= 0.5, "statistics recorded: share=" + std::to_string(r.signals.dynShare)
+					+ " spatial=" + std::to_string(r.signals.dynSpatial));
+				if (i > 0)
+					Require(r.signals.dynTemporal >= 0.6, "temporal incoherence recorded: " + std::to_string(r.signals.dynTemporal));
+			}
+		}
+
+		// An invalid fit between two water pairs resets the detector history: the pair after it has no previous residual field.
+		TEST_METHOD(InvalidFitResetsTheDetectorHistory)
+		{
+			Fitter fitter(DT());
+			const CameraMotion a = fitter.Fit(AnchoredWater(900, 3.0).Input(kPairSeconds, 5));
+			Require(a.valid, "premise: first water pair fits: " + Describe(a));
+			Field empty(Grid4K());
+			empty.FromModel(Pan4K());
+			for (size_t i = 0; i < empty.trust.size(); ++i) empty.trust[i] = 0.0f;
+			const CameraMotion bad = fitter.Fit(empty.Input(kPairSeconds, 6));
+			Require(!bad.valid, "premise: a field without trusted blocks is not a valid fit: " + Describe(bad));
+			const CameraMotion c = fitter.Fit(AnchoredWater(901, 3.0).Input(kPairSeconds, 7));
+			Require(c.valid && c.signals.dynTemporal == 0.0, "no temporal term across an invalid pair, got " + std::to_string(c.signals.dynTemporal));
+			Fitter control(DT());
+			control.Fit(AnchoredWater(900, 3.0).Input(kPairSeconds, 5));
+			const CameraMotion d = control.Fit(AnchoredWater(901, 3.0).Input(kPairSeconds, 6));
+			Require(d.signals.dynTemporal > 0.0, "control: consecutive valid pairs do have a temporal term");
+		}
+
+		// Real-looking content stays usable: a pan, a pan with a coherent 40 % foreground, a pan with a small-object crowd
+		// (45 % of the blocks in 2 x 2 movers with random vectors).
+		TEST_METHOD(PansCrowdsAndForegroundsAreNotFlagged)
+		{
+			Fitter fitter(DT());
+			for (int i = 0; i < 4; ++i)
+			{
+				Field f(Grid4K());
+				f.FromModel(Pan4K());
+				f.AddNoise(0.05, 800 + i);
+				const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5 + i));
+				Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5 && r.verdictFlags == 0, "pan: " + Describe(r));
+			}
+			{
+				Fitter fc(DT());
+				for (int i = 0; i < 3; ++i)
+				{
+					Field f(Grid4K());
+					f.FromModel(Pan4K());
+					SplitMix64 rng(41 + i);
+					for (int y = 0; y + 1 < f.gridH; y += 2)
+						for (int x = 0; x + 1 < f.gridW; x += 2)
+							if (rng.Unit() < 0.45) f.AddObject(x, y, 2, 2, (rng.Unit() - 0.5) * 80, (rng.Unit() - 0.5) * 80);
+					f.AddNoise(0.05, 42 + i);
+					const CameraMotion r = fc.Fit(f.Input(kPairSeconds, 5 + i));
+					Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5 && r.verdictFlags == 0, "crowd under pan: " + Describe(r));
+				}
+			}
+			{
+				Fitter ff(DT());
+				for (int i = 0; i < 3; ++i)
+				{
+					Field f(Grid4K());
+					f.FromModel(Pan4K());
+					f.AddObject(10, 10, 60, 60, -12, 9);
+					f.AddNoise(0.05, 60 + i);
+					const CameraMotion r = ff.Fit(f.Input(kPairSeconds, 5 + i));
+					Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5 && r.verdictFlags == 0, "coherent foreground: " + Describe(r));
+				}
+			}
+		}
+
+		// Off: the detector state is never touched, the record carries no detector fields, whatever the thresholds are.
+		TEST_METHOD(DetectorOffIsBitIdentical)
+		{
+			Config odd;
+			odd.dynTexture = false;
+			odd.dynTextureCfg.minShare = 0.0; odd.dynTextureCfg.minTemporal = 0.0; odd.dynTextureCfg.minSpatial = 0.0; odd.dynTextureCfg.agreeRatio = 0.01;
+			const std::vector<CameraMotion> a = WaterSequence(Config(), 4), b = WaterSequence(odd, 4);
+			for (size_t i = 0; i < a.size(); ++i)
+			{
+				Require(a[i].valid == b[i].valid && a[i].reason == b[i].reason && SameBits(a[i].confidence, b[i].confidence)
+					&& SameParams(a[i].params, b[i].params) && SameSignals(a[i].signals, b[i].signals) && SameBlocks(a[i], b[i]), "record " + std::to_string(i) + " differs");
+				Require(a[i].verdictFlags == 0 && a[i].signals.dynShare == 0 && a[i].signals.dynTemporal == 0 && a[i].signals.dynSpatial == 0, "no detector fields when off");
+			}
+		}
+
+		TEST_METHOD(DetectorIsDeterministic)
+		{
+			const std::vector<CameraMotion> a = WaterSequence(DT(), 4), b = WaterSequence(DT(), 4);
+			for (size_t i = 0; i < a.size(); ++i)
+				Require(a[i].valid == b[i].valid && a[i].reason == b[i].reason && SameBits(a[i].confidence, b[i].confidence) && SameParams(a[i].params, b[i].params)
+					&& SameBits(a[i].signals.dynShare, b[i].signals.dynShare) && SameBits(a[i].signals.dynTemporal, b[i].signals.dynTemporal)
+					&& SameBits(a[i].signals.dynSpatial, b[i].signals.dynSpatial) && a[i].verdictFlags == b[i].verdictFlags, "record " + std::to_string(i) + " differs between runs");
+		}
+
+		// A cut clears the previous residual field: the first water pair after a cut has no temporal term (detected on share and spatial alone).
+		TEST_METHOD(CutClearsDetectorHistory)
+		{
+			Fitter fitter(DT());
+			Field w = AnchoredWater(900, 3.0);
+			fitter.Fit(w.Input(kPairSeconds, 5));
+			PairInput cut = w.Input(kPairSeconds, 6);
+			cut.cut = true;
+			fitter.Fit(cut);
+			Field w2 = AnchoredWater(901, 3.0);
+			const CameraMotion r = fitter.Fit(w2.Input(kPairSeconds, 7));
+			Require(r.reason == Reason::Ambiguous && r.signals.dynTemporal == 0.0, "after a cut: " + Describe(r) + " temporal=" + std::to_string(r.signals.dynTemporal));
+		}
+
+		// Gemini SHOULD-2 (5bf62a248): the detector verdict is applied BEFORE Labels, so a demoted pair (confidence x 0.495) stamps no
+		// Overlay (which needs a confident record) and does not run the object tracker. Before the fix Labels ran on the confident
+		// pre-verdict record: a zero-motion logo over the water became Overlay and the objects were tracked, then the demotion followed.
+		TEST_METHOD(DemotedDynTextureAndStaticDoNotStampOverlayOrPolluteObjects)
+		{
+			auto make = [](uint64_t seed)
+			{
+				Field f = AnchoredWater(seed, 3.0);
+				f.AddLogo(100, 60, 6, 4, false);          // a static logo: zero vectors, trust 1
+				f.AddObject(30, 20, 48, 32, -25, 14);     // a coherent mover for the object tracker (1536 blocks: above its 1 % support floor with margin)
+				return f;
+			};
+			// Control: detector off, the confident pair stamps the logo as Overlay and tracks the object.
+			Config offCfg; offCfg.objects = true;
+			Fitter off(offCfg);
+			Field f0 = make(1000);
+			const CameraMotion a = off.Fit(f0.Input(kPairSeconds, 5));
+			Require(a.valid && a.confidence >= 0.5 && ReasonUsable(a.reason), "premise (detector off): the pair is confident: " + Describe(a));
+			Require(CountLabelInRect(a, f0, 100, 60, 6, 4, Label::Overlay) > 0, "premise (detector off): the logo is stamped Overlay: " + Describe(a));
+			Require(!a.objects.empty(), "premise (detector off): the object tracker ran: " + Describe(a));
+			// Detector on: the pair is demoted, and none of the above happens.
+			Config onCfg = DT(); onCfg.objects = true;
+			Fitter on(onCfg);
+			for (int i = 0; i < 2; ++i)
+			{
+				Field f = make(1000 + i);
+				const CameraMotion r = on.Fit(f.Input(kPairSeconds, 5 + i));
+				Require(r.valid && r.reason == Reason::Ambiguous && (r.verdictFlags & kVerdictDynamicTexture) != 0, "demoted, pair " + std::to_string(i) + ": " + Describe(r));
+				Require(CountLabel(r, Label::Overlay) == 0, "a demoted pair stamps no Overlay, pair " + std::to_string(i) + ": " + Describe(r) + " overlay="
+					+ std::to_string(CountLabel(r, Label::Overlay)));
+				Require(r.objects.empty(), "a demoted pair does not run the object tracker, pair " + std::to_string(i) + ": " + Describe(r));
+			}
+		}
+
+		// Gemini NIT-1 (840f28a02): a record that carries a verdict flag seeds no h0 and so triggers no early exit on the next pair.
+		// rec.hypotheses counts the candidates tried: an h0 that explains the field exits early after one (the refined h0), no h0 runs the
+		// full search (more than one). Control: after a clean pan the next clean pan exits early; after a demoted water pair it does not.
+		TEST_METHOD(DemotedPreviousDoesNotTriggerEarlyExit)
+		{
+			Fitter ctl(DT());
+			Field c1(Grid4K()); c1.FromModel(Pan4K()); c1.AddNoise(0.05, 3000);
+			const CameraMotion p1 = ctl.Fit(c1.Input(kPairSeconds, 5));
+			Require(p1.valid && p1.verdictFlags == 0, "premise: a clean pan carries no verdict: " + Describe(p1));
+			Field c2(Grid4K()); c2.FromModel(Pan4K()); c2.AddNoise(0.05, 3001);
+			const CameraMotion p2 = ctl.Fit(c2.Input(kPairSeconds, 6));
+			Require(p2.valid && p2.hypotheses == 1, "premise (control): a clean previous seeds h0 and the pair exits early, hypotheses=" + std::to_string(p2.hypotheses));
+			Fitter on(DT());
+			Field w = AnchoredWater(3002, 3.0);
+			const CameraMotion d = on.Fit(w.Input(kPairSeconds, 5));
+			Require(d.valid && d.reason == Reason::Ambiguous && (d.verdictFlags & kVerdictDynamicTexture) != 0, "premise: the first pair is demoted: " + Describe(d));
+			double mx = 0, my = 0;
+			Displacement(d.params, 0.0, 0.0, &mx, &my);
+			Require(std::fabs(mx - 12.3) < 0.5 && std::fabs(my + 4.7) < 0.5, "premise: the demoted record's model would explain the pan, model=(" + std::to_string(mx) + ", " + std::to_string(my) + ")");
+			Field c3(Grid4K()); c3.FromModel(Pan4K()); c3.AddNoise(0.05, 3001);
+			const CameraMotion n = on.Fit(c3.Input(kPairSeconds, 6));
+			Require(n.valid && n.reason == Reason::Ok && n.verdictFlags == 0, "the pair after the demotion is a clean fit: " + Describe(n));
+			Require(n.hypotheses > 1, "a demoted previous seeds no h0 and no early exit, hypotheses=" + std::to_string(n.hypotheses));
+		}
+
+		// Audit4 (2de379b5b, SHOULD-4): the previous pair's residual is read where this block's content WAS (centre minus its own vector /
+		// k), not at the same index. The detector is run directly, one state, on the exact model.
+		static std::vector<DynTextureResult> RunDetector(const std::vector<Field>& fields, const Params& model)
+		{
+			DynTextureState state;
+			std::vector<DynTextureResult> out;
+			for (size_t i = 0; i < fields.size(); ++i)
+				out.push_back(DetectDynamicTexture(DynTextureConfig(), fields[i].Input(kPairSeconds, 5 + i), model, state));
+			return out;
+		}
+
+		// (a) a uniform pan: nothing disagrees, the advected raw-vector comparison is coherent everywhere (field == 0), no verdict.
+		TEST_METHOD(DynTextureRejectsInfTrustAndAdvectsTemporalResidualsUnderPan)
+		{
+			std::vector<Field> fields;
+			for (int i = 0; i < 3; ++i) { Field f(Grid4K()); f.FromModel(Pan4K()); fields.push_back(f); }
+			const std::vector<DynTextureResult> r = RunDetector(fields, Pan4K());
+			for (size_t i = 0; i < r.size(); ++i)
+				Require(r[i].computed && r[i].share == 0.0 && r[i].field == 0.0 && r[i].temporal == 0.0 && !r[i].detected,
+					"uniform pan, pair " + std::to_string(i) + ": share=" + std::to_string(r[i].share) + " field=" + std::to_string(r[i].field)
+					+ " temporal=" + std::to_string(r[i].temporal));
+			// An infinite trust is not a trusted block: one block in seven carries trust +inf and a vector 50 px off the pan. They are
+			// skipped (share stays 0); counted, they would be 14 % disagreeing blocks.
+			std::vector<Field> bad;
+			for (int i = 0; i < 3; ++i)
+			{
+				Field f(Grid4K());
+				f.FromModel(Pan4K());
+				for (size_t b = 0; b < f.Count(); b += 7) { f.trust[b] = std::numeric_limits<float>::infinity(); f.fx[b] += 50.0f; f.fy[b] -= 50.0f; }
+				bad.push_back(f);
+			}
+			const std::vector<DynTextureResult> rb = RunDetector(bad, Pan4K());
+			for (size_t i = 0; i < rb.size(); ++i)
+				Require(rb[i].computed && rb[i].share == 0.0 && !rb[i].detected, "infinite-trust blocks are skipped, pair " + std::to_string(i) + " share=" + std::to_string(rb[i].share));
+		}
+
+		// (b) a coherent mover (25 % patch, about 6 px per pair relative to the camera) over a panned background. The mover is TEXTURED: each
+		// block carries a content-attached residual offset (+-3 px, a fixed pattern indexed by its position inside the patch) that moves with
+		// the object, one block per pair. Only the advected lookup (this block's centre minus its own vector) finds the same content in the
+		// previous pair; the same-index lookup of the earlier code compares different content. Sensitivity control: the same mover with the
+		// pattern re-drawn at random every pair must read as incoherent.
+		static Field TexturedMover(int pair, bool randomPattern)
+		{
+			Field f(Grid4K());
+			f.FromModel(Pan4K());
+			SplitMix64 rng(3300 + pair);
+			const int x0 = 40 + pair, y0 = 50, w = 120, h = 68;
+			for (int v = 0; v < h; ++v)
+				for (int u = 0; u < w; ++u)
+				{
+					const size_t i = f.Index(x0 + u, y0 + v);
+					double ox = ((u * 7 + v * 13) % 5 - 2) * 1.5, oy = ((u * 3 + v * 7) % 5 - 2) * 1.5;
+					if (randomPattern) { ox = (rng.Unit() - 0.5) * 12.0; oy = (rng.Unit() - 0.5) * 12.0; }
+					f.fx[i] = static_cast<float>(18.3 + ox);
+					f.fy[i] = static_cast<float>(-4.7 + oy);
+					f.trust[i] = 1.0f;
+				}
+			return f;
+		}
+
+		TEST_METHOD(CamfixR2FDynTextureCoherentMoverIsNotIncoherent)
+		{
+			std::vector<Field> fields, shuffled;
+			for (int i = 0; i < 4; ++i) { fields.push_back(TexturedMover(i, false)); shuffled.push_back(TexturedMover(i, true)); }
+			// Premise: a same-index lookup would call this textured mover incoherent (the old comparison), so the advected one earns the pass.
+			{
+				const Field& a = fields[0];
+				const Field& b = fields[1];
+				int compared = 0, incoh = 0;
+				for (int v = 0; v < 68; ++v)
+					for (int u = 0; u < 120; ++u)
+					{
+						const size_t i = b.Index(41 + u, 50 + v);
+						const double rx = b.fx[i] - 12.3, ry = b.fy[i] + 4.7, px = a.fx[i] - 12.3, py = a.fy[i] + 4.7;
+						const double rm = std::sqrt(rx * rx + ry * ry), pm = std::sqrt(px * px + py * py);
+						++compared;
+						if (std::sqrt((rx - px) * (rx - px) + (ry - py) * (ry - py)) > std::max(0.75, 0.5 * std::max(rm, pm))) ++incoh;
+					}
+				Require(static_cast<double>(incoh) / compared >= 0.4, "premise: a same-index lookup sees this mover as incoherent, share=" + std::to_string(static_cast<double>(incoh) / compared));
+			}
+			const std::vector<DynTextureResult> r = RunDetector(fields, Pan4K());
+			const std::vector<DynTextureResult> s = RunDetector(shuffled, Pan4K());
+			for (size_t i = 1; i < r.size(); ++i)
+			{
+				Require(r[i].computed && r[i].share > 0.15 && r[i].share < 0.4, "premise: the mover is about a quarter of the blocks, pair " + std::to_string(i)
+					+ " share=" + std::to_string(r[i].share));
+				Require(r[i].haveTemporal, "premise: the mover blocks are compared with the previous pair, pair " + std::to_string(i));
+				Require(r[i].temporal < 0.2 && !r[i].detected, "a coherent textured mover must stay coherent, pair " + std::to_string(i) + " temporal=" + std::to_string(r[i].temporal));
+				Require(s[i].haveTemporal && s[i].temporal >= 0.6, "sensitivity control: a re-drawn pattern is incoherent, pair " + std::to_string(i) + " temporal=" + std::to_string(s[i].temporal));
+			}
+		}
+
+		// (c) water over the same pan: random residuals, no coherence across pairs or neighbours.
+		TEST_METHOD(CamfixR2FDynTextureWaterIsDetectedUnderPan)
+		{
+			std::vector<Field> fields;
+			for (int i = 0; i < 3; ++i) fields.push_back(AnchoredWater(3100 + i, 3.0));
+			const std::vector<DynTextureResult> r = RunDetector(fields, Pan4K());
+			for (size_t i = 1; i < r.size(); ++i)
+				Require(r[i].computed && r[i].haveTemporal && r[i].share >= 0.5 && r[i].temporal >= 0.6 && r[i].spatial >= 0.5 && r[i].detected,
+					"water, pair " + std::to_string(i) + " share=" + std::to_string(r[i].share) + " temporal=" + std::to_string(r[i].temporal)
+					+ " spatial=" + std::to_string(r[i].spatial));
+		}
+
+		// Gemini SHOULD-1 (e34f08a3e): with resolvedPrecPx > 0 the detector uses the fit's final precision for its threshold (3 x it); 0 keeps
+		// the nominal precision. Water of +-1.2 px: against the nominal 0.25 px (threshold 0.75) it disagrees; against a final precision
+		// of 1.0 px (threshold 3) every residual agrees.
+		TEST_METHOD(CamfixR2FDynTextureAndStaticUseFitPrecision)
+		{
+			Field f = AnchoredWater(3200, 1.2);
+			auto run = [&](double resolved)
+			{
+				DynTextureState s;
+				const PairInput in = f.Input(kPairSeconds, 5);
+				return DetectDynamicTexture(DynTextureConfig(), in, Pan4K(), s, resolved);
+			};
+			const DynTextureResult nominal = run(0.0), same = run(0.25), widened = run(1.0);
+			Require(nominal.computed && nominal.share >= 0.5, "premise: against the nominal precision the water disagrees, share=" + std::to_string(nominal.share));
+			Require(same.share == nominal.share, "premise: an explicit 0.25 is the nominal value");
+			Require(widened.computed && widened.share == 0.0 && !widened.detected, "the fit's final precision sets the threshold, share=" + std::to_string(widened.share));
+		}
+
+		// F-05: Per-scene physical invariants across pans, zooms, rotation, perspective, multi-object, dynamic texture,
+		// coherent/incoherent movers, near-threshold boundary, and 4K 8-px FullFinalRefine / DynamicTexture / ObjectTracker.
+		// Replaces brittle raw-double FNV-1a pin with derived pose error, verdict, object-count, and negative-control checks.
+		TEST_METHOD(McCpuCameraCorpusPhysicalInvariants)
+		{
+			Config cfg = DT();
+			cfg.staticCamera = true;
+			cfg.objects = true;
+			cfg.maxObjects = 4;
+
+			// Rigid synthetic camera motions: pose error <= 0.25 px (2x NVOF 1/8-px grid precision) & usable.
+			const Params rigidTruths[4] = { Pan4K(), ZoomModel(1.02), Rot1Deg(), Persp4K() };
+			for (int i = 0; i < 4; ++i)
+			{
+				Field f(Grid4K());
+				f.FromModel(rigidTruths[i]);
+				f.AddNoise(0.05, 1001 + i);
+				Fitter fitter(cfg);
+				PairInput in = f.Input(kPairSeconds, 50 + i);
+				in.fullFinalRefine = true;
+				const CameraMotion r = fitter.Fit(in);
+				const double errPx = ModelError(r, rigidTruths[i], f.picture) * std::hypot(f.picture.Width(), f.picture.Height());
+				Require(r.valid && ReasonUsable(r.reason) && r.confidence >= 0.5 && r.finalRefineCells > 0,
+					Fmt(("rigid scene " + std::to_string(i)).c_str(), r));
+				Require(errPx <= 0.25, "rigid scene " + std::to_string(i) + " pose error px=" + std::to_string(errPx));
+				Require((r.verdictFlags & kVerdictDynamicTexture) == 0, "rigid scene has no dynamic-texture flag");
+			}
+
+			// Multi-object pan: recovers true camera pan + >= 3 distinct movers (each >= 1% of 240x135 = 324 blocks).
+			{
+				Field f(Grid4K());
+				f.FromModel(Pan4K());
+				f.AddObject(20, 15, 24, 20, -15.0, 8.0);
+				f.AddObject(100, 20, 24, 20, 18.0, -6.0);
+				f.AddObject(180, 70, 24, 20, -9.0, -14.0);
+				f.AddNoise(0.05, 1005);
+				Fitter fitter(cfg);
+				PairInput in = f.Input(kPairSeconds, 54);
+				in.fullFinalRefine = true;
+				const CameraMotion r = fitter.Fit(in);
+				const double errPx = ModelError(r, Pan4K(), f.picture) * std::hypot(f.picture.Width(), f.picture.Height());
+				Require(r.valid && ReasonUsable(r.reason) && r.confidence >= 0.5 && errPx <= 0.25,
+					Fmt("multi-object pan", r) + " errPx=" + std::to_string(errPx));
+				Require(r.objects.size() >= 3, "expected >= 3 tracked objects");
+			}
+
+			// Anchored water sequence (3 frames): demoted by dynamic-texture detector.
+			{
+				Fitter fitter(cfg);
+				CameraMotion last;
+				for (uint64_t s = 0; s < 3; ++s)
+				{
+					Field f = AnchoredWater(1100 + s, 3.0);
+					PairInput in = f.Input(kPairSeconds, 55 + s);
+					in.fullFinalRefine = true;
+					last = fitter.Fit(in);
+				}
+				Require(last.valid && (!ReasonUsable(last.reason) || last.confidence < 0.5),
+					Fmt("anchored water must not be usable", last));
+			}
+
+			// Textured movers (coherent vs incoherent) + near-threshold boundary:
+			// Use a 100x64 local textured mover on Grid4K (19.8% area -> ratio 0.247 < 0.325 kAmbiguousGate and
+			// dynShare ~ 0.20 > 0.15) so the coherent mover remains a genuinely usable camera pan (ReasonUsable,
+			// confidence >= 0.5, no static/dynTexture veto, errPx <= 0.25, dynTemporal < 0.2), while the matching
+			// randomly re-drawn mover on the exact same region shows high temporal incoherence (dynTemporal >= 0.5).
+			{
+				auto makeMover20 = [](int pair, bool randomPattern) {
+					Field f(Grid4K());
+					f.FromModel(Pan4K());
+					SplitMix64 rng(3300 + pair);
+					const int x0 = 40 + pair, y0 = 35, w = 100, h = 64;
+					for (int v = 0; v < h; ++v)
+						for (int u = 0; u < w; ++u)
+						{
+							const size_t i = f.Index(x0 + u, y0 + v);
+							double ox = ((u * 7 + v * 13) % 5 - 2) * 1.5;
+							double oy = ((u * 3 + v * 7) % 5 - 2) * 1.5;
+							if (randomPattern)
+							{
+								ox = (rng.Unit() - 0.5) * 12.0;
+								oy = (rng.Unit() - 0.5) * 12.0;
+							}
+							f.fx[i] = static_cast<float>(18.3 + ox);
+							f.fy[i] = static_cast<float>(-4.7 + oy);
+							f.trust[i] = 1.0f;
+						}
+					return f;
+				};
+
+				Fitter coherentFitter(cfg);
+				double coherentLastTemp = 0.0;
+				for (int p = 0; p < 3; ++p)
+				{
+					Field f = makeMover20(p, false);
+					PairInput in = f.Input(kPairSeconds, 60 + p);
+					in.fullFinalRefine = true;
+					const CameraMotion r = coherentFitter.Fit(in);
+					const double errPx = ModelError(r, Pan4K(), f.picture) * std::hypot(f.picture.Width(), f.picture.Height());
+					Require(r.valid && ReasonUsable(r.reason) && r.confidence >= 0.5 &&
+						(r.verdictFlags & kVerdictStaticCamera) == 0 &&
+						(r.verdictFlags & kVerdictDynamicTexture) == 0 &&
+						errPx <= 0.25,
+						Fmt(("coherent mover pair " + std::to_string(p)).c_str(), r) + " errPx=" + std::to_string(errPx));
+					if (p >= 1)
+					{
+						Require(std::isfinite(r.signals.dynTemporal) && r.signals.dynTemporal < 0.2,
+							"coherent mover must stay temporally coherent, dynTemporal=" + std::to_string(r.signals.dynTemporal));
+						coherentLastTemp = r.signals.dynTemporal;
+					}
+				}
+
+				Fitter incoherentFitter(cfg);
+				for (int p = 0; p < 3; ++p)
+				{
+					Field f = makeMover20(p, true);
+					PairInput in = f.Input(kPairSeconds, 70 + p);
+					in.fullFinalRefine = true;
+					const CameraMotion r = incoherentFitter.Fit(in);
+					Require(r.valid && std::isfinite(r.confidence) && std::isfinite(r.signals.dynShare) &&
+						r.signals.dynShare > 0.15,
+						"incoherent mover must show elevated dynShare, got=" + std::to_string(r.signals.dynShare));
+					if (p >= 1)
+					{
+						Require(std::isfinite(r.signals.dynTemporal) && r.signals.dynTemporal >= 0.5 &&
+							r.signals.dynTemporal > coherentLastTemp + 0.3,
+							"incoherent mover must have high dynTemporal vs coherent mover, incoh=" +
+							std::to_string(r.signals.dynTemporal) + " coh=" + std::to_string(coherentLastTemp));
+					}
+				}
+
+				Fitter boundaryFitter(cfg);
+				Field fb(Grid4K());
+				fb.FromModel(PanModel(4.0, 3.0));
+				const double thr = std::max(cfg.dynTextureCfg.absSigmas * 0.25, cfg.dynTextureCfg.rel * 5.0);
+				for (size_t i = 0; i < fb.Count(); ++i)
+				{
+					const double eps = (static_cast<int>(i % 7) - 3) * 1e-6;
+					fb.fx[i] = static_cast<float>(4.0 + (thr + eps) * ((i & 1) ? 0.6 : 1.0));
+					fb.fy[i] = static_cast<float>(3.0 + (thr + eps) * ((i & 1) ? 0.8 : 0.0));
+				}
+				PairInput inB = fb.Input(kPairSeconds, 80);
+				inB.fullFinalRefine = true;
+				const CameraMotion rB = boundaryFitter.Fit(inB);
+				const double errBPx = ModelError(rB, PanModel(4.0, 3.0), fb.picture) * std::hypot(fb.picture.Width(), fb.picture.Height());
+				Require(rB.valid && std::isfinite(rB.confidence) && std::isfinite(rB.signals.dynShare) && errBPx <= 1.0,
+					Fmt("boundary scene well-formed", rB) + " errPx=" + std::to_string(errBPx));
+			}
+
+			// 4K 8-px functional parity: 3-object pan + 15% dynamic texture + zero-noise rigid negative control.
+			GridSpec g4k8;
+			g4k8.w = 480; g4k8.h = 270; g4k8.blockSize = 8;
+			Field fPan(g4k8);
+			fPan.FromModel(Pan4K());
+			fPan.AddObject(20, 20, 96, 72, -14.0, 9.0);
+			fPan.AddObject(280, 30, 88, 68, 17.0, -7.0);
+			fPan.AddObject(120, 140, 100, 76, -8.0, -13.0);
+			fPan.AddNoise(0.05, 2001);
+
+			Config fitCfg;
+			fitCfg.maxObjects = 4;
+			Fitter fit4k(fitCfg);
+			PairInput pin = fPan.Input(kPairSeconds, 1);
+			pin.fullFinalRefine = true;
+			const CameraMotion ref4k = fit4k.Fit(pin);
+			const double err4kPx = ModelError(ref4k, Pan4K(), fPan.picture) * std::hypot(fPan.picture.Width(), fPan.picture.Height());
+			Require(ref4k.valid && ReasonUsable(ref4k.reason) && ref4k.finalRefineCells > 0 && err4kPx <= 0.25,
+				Fmt("4k8 3-object pan", ref4k) + " errPx=" + std::to_string(err4kPx));
+
+			ObjectInput oIn;
+			oIn.fwdX = fPan.fx.data(); oIn.fwdY = fPan.fy.data(); oIn.trust = fPan.trust.data();
+			oIn.label = ref4k.blocks->label.data();
+			oIn.gridW = g4k8.w; oIn.gridH = g4k8.h; oIn.blockSize = g4k8.blockSize;
+			oIn.picture = fPan.picture; oIn.precisionPx = 0.125; oIn.seed = 42;
+			ObjectConfig oCfg; oCfg.maxObjects = 4;
+			ObjectTracker tracker;
+			std::vector<uint8_t> objIds;
+			const std::vector<ObjectModel> oRef = tracker.Update(oIn, oCfg, objIds);
+			Require(oRef.size() >= 3, "4k8 objects found >= 3");
+
+			Field fDynA(g4k8), fDynB(g4k8);
+			fDynA.FromModel(Pan4K()); fDynA.AddNoise(0.05, 2002);
+			fDynB.FromModel(Pan4K()); fDynB.AddNoise(0.05, 2003);
+			{
+				SplitMix64 rng(2004);
+				for (size_t i = 0; i < fDynA.Count(); ++i)
+					if (rng.Unit() < 0.15)
+					{
+						fDynA.fx[i] += static_cast<float>((rng.Unit() - 0.5) * 16.0);
+						fDynA.fy[i] += static_cast<float>((rng.Unit() - 0.5) * 16.0);
+						fDynB.fx[i] += static_cast<float>((rng.Unit() - 0.5) * 16.0);
+						fDynB.fy[i] += static_cast<float>((rng.Unit() - 0.5) * 16.0);
+					}
+			}
+			DynTextureState dtState;
+			const DynTextureConfig dtCfg;
+			DetectDynamicTexture(dtCfg, fDynA.Input(kPairSeconds, 1), Pan4K(), dtState, 0.25);
+			const DynTextureResult dtRef = DetectDynamicTexture(dtCfg, fDynB.Input(kPairSeconds, 2), Pan4K(), dtState, 0.25);
+			Require(dtRef.computed && std::isfinite(dtRef.share) && dtRef.share > 0.05, "4k8 dynamic-texture share elevated");
+
+			// Negative control: zero-noise rigid 4K pan yields zero dynamic texture and zero objects.
+			Field fClean(g4k8);
+			fClean.FromModel(Pan4K());
+			Fitter cleanFit(fitCfg);
+			PairInput cleanIn = fClean.Input(kPairSeconds, 1);
+			cleanIn.fullFinalRefine = true;
+			const CameraMotion cleanRec = cleanFit.Fit(cleanIn);
+			Require(cleanRec.valid && ReasonUsable(cleanRec.reason) && cleanRec.objects.empty(), "negative control: clean pan has no objects");
+			DynTextureState dtCleanState;
+			DetectDynamicTexture(dtCfg, fClean.Input(kPairSeconds, 1), Pan4K(), dtCleanState, 0.25);
+			const DynTextureResult dtClean = DetectDynamicTexture(dtCfg, fClean.Input(kPairSeconds, 2), Pan4K(), dtCleanState, 0.25);
+			Require(dtClean.computed && !dtClean.detected && dtClean.share < 0.01, "negative control: clean pan is not dynamic texture");
+		}
+
+		// F-05: 15-iteration 4K 8-px timing harness moved out of Cpu into dedicated Bench lane.
+		BEGIN_TEST_METHOD_ATTRIBUTE(McCpuCamera4KCostBench)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(McCpuCamera4KCostBench)
+		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "McCpuCamera4KCostBench",
+				HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1 to run 4K CPU camera timing benchmark"))
+				return;
+			GridSpec g4k8;
+			g4k8.w = 480; g4k8.h = 270; g4k8.blockSize = 8;
+			Field fPan(g4k8);
+			fPan.FromModel(Pan4K());
+			fPan.AddObject(20, 20, 96, 72, -14.0, 9.0);
+			fPan.AddObject(280, 30, 88, 68, 17.0, -7.0);
+			fPan.AddObject(120, 140, 100, 76, -8.0, -13.0);
+			fPan.AddNoise(0.05, 2001);
+
+			Field fDynA(g4k8), fDynB(g4k8);
+			fDynA.FromModel(Pan4K()); fDynA.AddNoise(0.05, 2002);
+			fDynB.FromModel(Pan4K()); fDynB.AddNoise(0.05, 2003);
+			{
+				SplitMix64 rng(2004);
+				for (size_t i = 0; i < fDynA.Count(); ++i)
+					if (rng.Unit() < 0.15)
+					{
+						fDynA.fx[i] += static_cast<float>((rng.Unit() - 0.5) * 16.0);
+						fDynA.fy[i] += static_cast<float>((rng.Unit() - 0.5) * 16.0);
+						fDynB.fx[i] += static_cast<float>((rng.Unit() - 0.5) * 16.0);
+						fDynB.fy[i] += static_cast<float>((rng.Unit() - 0.5) * 16.0);
+					}
+			}
+
+			Config fitCfg;
+			fitCfg.maxObjects = 4;
+			Fitter benchFit(fitCfg);
+			PairInput pin = fPan.Input(kPairSeconds, 1);
+			pin.fullFinalRefine = true;
+			const CameraMotion ref4k = benchFit.Fit(pin);
+			const int kIters = 15;
+			std::vector<double> fitUs(kIters), dynUs(kIters), objUs(kIters);
+			for (int it = 0; it < kIters; ++it)
+			{
+				PairInput p = fPan.Input(kPairSeconds, 2 + it);
+				p.fullFinalRefine = true;
+				const auto t0 = std::chrono::steady_clock::now();
+				const CameraMotion r = benchFit.Fit(p);
+				fitUs[it] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+				Require(r.valid && r.finalRefineCells > 0, "4k8 fit valid");
+			}
+
+			DynTextureState dtState;
+			const DynTextureConfig dtCfg;
+			const PairInput dInA = fDynA.Input(kPairSeconds, 1);
+			const PairInput dInB = fDynB.Input(kPairSeconds, 2);
+			DetectDynamicTexture(dtCfg, dInA, Pan4K(), dtState, 0.25);
+			for (int it = 0; it < kIters; ++it)
+			{
+				const auto t0 = std::chrono::steady_clock::now();
+				const DynTextureResult r = DetectDynamicTexture(dtCfg, (it & 1) ? dInA : dInB, Pan4K(), dtState, 0.25);
+				dynUs[it] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+				Require(r.computed, "4k8 dyn computed");
+			}
+
+			ObjectInput oIn;
+			oIn.fwdX = fPan.fx.data(); oIn.fwdY = fPan.fy.data(); oIn.trust = fPan.trust.data();
+			oIn.label = ref4k.blocks->label.data();
+			oIn.gridW = g4k8.w; oIn.gridH = g4k8.h; oIn.blockSize = g4k8.blockSize;
+			oIn.picture = fPan.picture; oIn.precisionPx = 0.125; oIn.seed = 42;
+			ObjectConfig oCfg; oCfg.maxObjects = 4;
+			ObjectTracker tracker;
+			std::vector<uint8_t> objIds;
+			const std::vector<ObjectModel> oRef = tracker.Update(oIn, oCfg, objIds);
+			Require(oRef.size() >= 3, "4k8 objects found");
+			for (int it = 0; it < kIters; ++it)
+			{
+				tracker.Reset();
+				const auto t0 = std::chrono::steady_clock::now();
+				const std::vector<ObjectModel> om = tracker.Update(oIn, oCfg, objIds);
+				objUs[it] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+				Require(om.size() == oRef.size(), "4k8 objects stable");
+			}
+
+			std::sort(fitUs.begin(), fitUs.end());
+			std::sort(dynUs.begin(), dynUs.end());
+			std::sort(objUs.begin(), objUs.end());
+			char report[512];
+			std::snprintf(report, sizeof(report),
+				"MC-CPU-CAMERA 4K-8px timing (p50/p95 us): Fit+FullFinalRefine %.1f/%.1f, DynamicTexture %.1f/%.1f, ObjectTracker %.1f/%.1f\n",
+				fitUs[kIters / 2], fitUs[(kIters * 95) / 100],
+				dynUs[kIters / 2], dynUs[(kIters * 95) / 100],
+				objUs[kIters / 2], objUs[(kIters * 95) / 100]);
+			Logger::WriteMessage(report);
+		}
+	};
+
+	// Static-camera hypothesis (R1-STATIC, Config::staticCamera). Every test states its Config explicitly.
+	TEST_CLASS(CameraStaticHypothesisTests)
+	{
+	public:
+		// The shipped thresholds (StaticCameraConfig defaults) are tuned on the real clips (README, tuning table). The synthetic fields
+		// below make the fitter confident only when the water is strong enough that static explains about a third of the ring, so the
+		// end-to-end tests lower minStaticShare to 0.3 (margin as shipped). The evaluator test uses the shipped defaults.
+		static Config SC() { Config c; c.staticCamera = true; c.staticCfg.minStaticShare = 0.3; return c; }
+
+		static bool Usable(const CameraMotion& r) { return r.valid && r.confidence >= 0.5 && ReasonUsable(r.reason); }
+
+		// A near-static camera over water (random vectors of +-1.15 px in every block, so the identity model explains about a third of any
+		// block set) with a coherent foreground object that does not touch the border: 168 x 95 of 240 x 135 blocks = 49 %, 36 blocks
+		// from the side edges, 20 from top and bottom, moving (1.2, -0.36) px. Without the hypothesis the object is fitted as the camera.
+		static Field BoatLike(uint64_t seed)
+		{
+			Field f(Grid4K());
+			SplitMix64 rng(seed);
+			for (size_t i = 0; i < f.Count(); ++i)
+			{
+				f.fx[i] = static_cast<float>((rng.Unit() - 0.5) * 2.3);
+				f.fy[i] = static_cast<float>((rng.Unit() - 0.5) * 2.3);
+			}
+			f.AddObject(36, 20, 168, 95, 1.2, -0.36);
+			f.AddNoise(0.05, seed + 1000);
+			return f;
+		}
+
+		static std::string Flags(const CameraMotion& r)
+		{
+			return Describe(r) + " verdictFlags=" + std::to_string(static_cast<int>(r.verdictFlags)) + " staticRing=" + std::to_string(r.signals.staticRing)
+				+ " staticFit=" + std::to_string(r.signals.staticFit);
+		}
+
+		TEST_METHOD(BoatLikeForegroundOverWater)
+		{
+			for (uint64_t seed = 0; seed < 4; ++seed)
+			{
+				Field f = BoatLike(40 + seed);
+				Fitter off;
+				const CameraMotion a = off.Fit(f.Input(kPairSeconds, 5 + seed));
+				// Premise: the fitter without the hypothesis takes the object as the camera, confidently.
+				Require(Usable(a) && std::fabs(a.params.h[2] - 1.2) < 0.3 && std::fabs(a.params.h[5] + 0.36) < 0.3, "premise (off): " + Flags(a));
+				Fitter on(SC());
+				const CameraMotion r = on.Fit(f.Input(kPairSeconds, 5 + seed));
+				Require(r.valid && r.reason == Reason::Ambiguous && r.confidence < 0.5 && (r.verdictFlags & kVerdictStaticCamera) != 0, "demoted: " + Flags(r));
+				Require(!Usable(r), "never usable: " + Flags(r));
+				Require(r.signals.staticRing >= 0.3 && r.signals.staticRing >= r.signals.staticFit - 0.2, "static explains the ring: " + Flags(r));
+				Require(std::string(ReasonTextOf(r.reason, r.verdictFlags)).find("static background") != std::string::npos, "status text names the cause");
+			}
+		}
+
+		TEST_METHOD(AlreadyAmbiguousRecordsAreNotJudged)
+		{
+			// A static ring around a centred coherent object (56 % of the blocks): the fitter's own ambiguity signal already refuses it (two
+			// competing coherent motions), so the hypothesis does not run on it: the record is the same with and without it.
+			Field f(Grid4K());
+			f.AddObject(30, 17, 180, 101, 5, 2);
+			f.AddNoise(0.05, 7);
+			Fitter off, on(SC());
+			const CameraMotion a = off.Fit(f.Input(kPairSeconds, 5)), r = on.Fit(f.Input(kPairSeconds, 5));
+			Require(!Usable(a) && a.reason == Reason::Ambiguous, "premise (off): " + Flags(a));
+			Require(r.reason == a.reason && SameBits(r.confidence, a.confidence) && SameParams(r.params, a.params) && r.verdictFlags == 0 && r.signals.staticRing > 0.9,
+				"unchanged, statistics recorded: " + Flags(r));
+		}
+
+		TEST_METHOD(RealPanStillFitted)
+		{
+			// A global pan, a pan with a crowd (40 % random blocks), a pan with a centred mover and a zoom: the ring follows the camera, static never wins.
+			std::vector<std::string> names;
+			std::vector<Field> fields;
+			{ Field f(Grid4K()); f.FromModel(Pan4K()); f.AddNoise(0.05, 1); names.push_back("pan"); fields.push_back(f); }
+			{
+				Field f(Grid4K()); f.FromModel(Pan4K());
+				SplitMix64 rng(2);
+				for (size_t i = 0; i < f.Count(); ++i)
+					if (rng.Unit() < 0.4) { f.fx[i] = static_cast<float>((rng.Unit() - 0.5) * 30); f.fy[i] = static_cast<float>((rng.Unit() - 0.5) * 30); }
+				f.AddNoise(0.05, 3); names.push_back("crowd pan"); fields.push_back(f);
+			}
+			{ Field f(Grid4K()); f.FromModel(Pan4K()); f.AddObject(80, 40, 80, 50, -9, 6); f.AddNoise(0.05, 4); names.push_back("pan + centred mover"); fields.push_back(f); }
+			{ Field f(Grid4K()); f.FromModel(ZoomModel(1.02)); f.AddNoise(0.05, 5); names.push_back("zoom"); fields.push_back(f); }
+			for (size_t i = 0; i < fields.size(); ++i)
+			{
+				Fitter off, on(SC());
+				const CameraMotion a = off.Fit(fields[i].Input(kPairSeconds, 5)), r = on.Fit(fields[i].Input(kPairSeconds, 5));
+				Require(Usable(a), names[i] + " premise: " + Flags(a));
+				Require(Usable(r) && r.verdictFlags == 0 && r.reason == a.reason && SameBits(r.confidence, a.confidence) && SameParams(r.params, a.params),
+					"real camera motion must stay fitted: " + names[i] + ": " + Flags(r));
+			}
+		}
+
+		TEST_METHOD(SubNoisePanIsLeftAlone)
+		{
+			// A pan below the vector noise floor (0.2 px, under 3 x precision): static and fit are the same model within noise; nothing is demoted.
+			Field f(Grid4K());
+			f.FromModel(PanModel(0.2, 0.0));
+			f.AddNoise(0.02, 9);
+			Fitter off, on(SC());
+			const CameraMotion a = off.Fit(f.Input(kPairSeconds, 5)), r = on.Fit(f.Input(kPairSeconds, 5));
+			Require(a.reason == r.reason && SameBits(a.confidence, r.confidence) && SameParams(a.params, r.params) && r.verdictFlags == 0, "unchanged: " + Flags(r));
+		}
+
+		TEST_METHOD(OffIsByteIdentical)
+		{
+			Config odd;
+			odd.staticCamera = false;
+			odd.staticCfg.margin = 5.0; odd.staticCfg.minStaticShare = 0.0; odd.staticCfg.minRingBlocks = 1; odd.staticCfg.requireMotion = false;
+			for (uint64_t seed = 0; seed < 3; ++seed)
+			{
+				Field f = BoatLike(60 + seed);
+				Fitter a, b(odd);
+				const CameraMotion x = a.Fit(f.Input(kPairSeconds, 5)), y = b.Fit(f.Input(kPairSeconds, 5));
+				Require(x.valid == y.valid && x.reason == y.reason && SameBits(x.confidence, y.confidence) && SameParams(x.params, y.params)
+					&& SameSignals(x.signals, y.signals) && SameBlocks(x, y) && x.verdictFlags == 0 && y.verdictFlags == 0
+					&& x.signals.staticRing == 0 && y.signals.staticRing == 0 && y.signals.staticFit == 0, "off must not touch the record");
+			}
+		}
+
+		TEST_METHOD(IsDeterministic)
+		{
+			for (int rep = 0; rep < 2; ++rep)
+			{
+				Fitter a(SC()), b(SC());
+				for (uint64_t seed = 0; seed < 4; ++seed)
+				{
+					Field f = BoatLike(80 + seed);
+					const CameraMotion x = a.Fit(f.Input(kPairSeconds, 5 + seed)), y = b.Fit(f.Input(kPairSeconds, 5 + seed));
+					Require(x.valid == y.valid && x.reason == y.reason && SameBits(x.confidence, y.confidence) && SameParams(x.params, y.params)
+						&& SameBits(x.signals.staticRing, y.signals.staticRing) && SameBits(x.signals.staticFit, y.signals.staticFit) && x.verdictFlags == y.verdictFlags, "differs between runs");
+				}
+			}
+		}
+
+		TEST_METHOD(NeverCreatesAUsableVerdict)
+		{
+			// Over a mixed set (pans, crowds, boat-like, random, object over static, letterbox) the hypothesis only ever demotes: wherever it is
+			// on and the record is usable, the same pair without it is usable with the same parameters.
+			std::vector<Field> set;
+			for (uint64_t s = 0; s < 3; ++s) set.push_back(BoatLike(100 + s));
+			{ Field f(Grid4K()); f.FromModel(Pan4K()); f.AddNoise(0.05, 11); set.push_back(f); }
+			{ Field f(Grid4K()); f.FromModel(PanModel(1.5, 0.5)); f.AddObject(80, 40, 80, 50, -3, 2); f.AddNoise(0.05, 12); set.push_back(f); }
+			{
+				Field f(Grid4K());
+				SplitMix64 rng(13);
+				for (size_t i = 0; i < f.Count(); ++i) { f.fx[i] = static_cast<float>((rng.Unit() - 0.5) * 20); f.fy[i] = static_cast<float>((rng.Unit() - 0.5) * 20); }
+				set.push_back(f);
+			}
+			{ Field f(Grid4K()); f.AddObject(30, 17, 180, 101, 5, 2); f.AddNoise(0.05, 14); set.push_back(f); }
+			Rect lb; lb.left = 0; lb.top = 160; lb.right = 3840; lb.bottom = 2000;
+			{ Field f(Grid4K(), lb); f.FromModel(PanModel(2.0, 0.0)); f.AddNoise(0.05, 15); set.push_back(f); }
+			int demoted = 0, usableCount = 0;
+			for (size_t i = 0; i < set.size(); ++i)
+			{
+				Fitter off, on(SC());   // a fresh pair of fitters per case: no state carries over
+				const CameraMotion a = off.Fit(set[i].Input(kPairSeconds, 5 + i)), r = on.Fit(set[i].Input(kPairSeconds, 5 + i));
+				if (Usable(r))
+				{
+					++usableCount;
+					Require(Usable(a) && SameParams(a.params, r.params) && r.verdictFlags == 0, "no new usable verdict, case " + std::to_string(i) + ": " + Flags(r));
+				}
+				if ((r.verdictFlags & kVerdictStaticCamera) != 0)
+				{
+					++demoted;
+					Require(Usable(a) && r.reason == Reason::Ambiguous && r.confidence < 0.5, "a demotion only follows a usable record, case " + std::to_string(i));
+				}
+			}
+			Require(demoted > 0 && demoted <= 3, "expected 1..3 boat-like demotions, got " + std::to_string(demoted));
+			Require(usableCount > 0, "expected at least one usable non-demoted case, got 0");
+		}
+
+		TEST_METHOD(DemotedPairDoesNotFeedTheCameraPrediction)
+		{
+			// After a demoted pair, a clean pan is accepted at once and sees the neutral temporal signal (0.5):
+			// the temporal filter never learned the demoted object's motion. Same-input negative control (staticCamera off):
+			// without demotion, the boat fit feeds m_temporal and drives the following pan's temporal consistency near 0.
+			Field boat = BoatLike(120);
+			Field pan(Grid4K()); pan.FromModel(Pan4K()); pan.AddNoise(0.05, 21);
+			Fitter off;
+			const CameraMotion dOff = off.Fit(boat.Input(kPairSeconds, 5));
+			Require(Usable(dOff) && dOff.verdictFlags == 0, "negative control premise (off): " + Flags(dOff));
+			const CameraMotion rOff = off.Fit(pan.Input(kPairSeconds, 6));
+			Require(rOff.signals.temporal < 0.1, "negative control (off): un-demoted boat must pollute temporal prediction, got " + std::to_string(rOff.signals.temporal));
+			Fitter on(SC());
+			const CameraMotion d = on.Fit(boat.Input(kPairSeconds, 5));
+			Require((d.verdictFlags & kVerdictStaticCamera) != 0, "premise: " + Flags(d));
+			const CameraMotion r = on.Fit(pan.Input(kPairSeconds, 6));
+			Require(Usable(r) && std::fabs(r.params.h[2] - 12.3) < 0.2, "clean pan after a demotion: " + Flags(r));
+			Assert::AreEqual(0.5, r.signals.temporal, 0.0, L"demoted pair must not feed m_temporal (expected exact neutral 0.5)");
+		}
+
+		// F-27: deterministic unit checks stay in Cpu; 200+200 iter wall-clock loops move to Bench.
+		TEST_METHOD(EvaluatorUnitBehaviour)
+		{
+			Field f(Grid4K());
+			f.AddObject(30, 17, 180, 101, 5, 2);
+			const PairInput in = f.Input(kPairSeconds, 5);
+			const Params obj = PanModel(5, 2), none = PanModel(0, 0);
+			const StaticCameraConfig cfg;
+			const StaticCameraResult w = EvaluateStaticCamera(cfg, in, obj);
+			Require(w.computed && w.detected && w.staticShare > 0.99 && w.fitShare < 0.01, "object model on a static ring: static wins");
+			const StaticCameraResult same = EvaluateStaticCamera(cfg, in, none);
+			Require(same.computed && !same.detected, "an identity fit is left alone (requireMotion)");
+			Params nothing; nothing.type = ModelType::None;
+			Require(!EvaluateStaticCamera(cfg, in, nothing).computed, "no model, no verdict");
+			StaticCameraConfig few = cfg; few.minRingBlocks = 1000000;
+			Require(!EvaluateStaticCamera(few, in, obj).computed, "too few ring blocks, no verdict");
+			GridSpec g1080; g1080.w = 120; g1080.h = 68; g1080.blockSize = 16;
+			Field f2(g1080);
+			f2.AddObject(15, 9, 90, 50, 5, 2);
+			const StaticCameraResult w1080 = EvaluateStaticCamera(cfg, f2.Input(kPairSeconds, 5), obj);
+			Require(w1080.computed && w1080.detected && w1080.staticShare > 0.99, "1080p grid static ring detected");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(EvaluatorCostBench)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EvaluatorCostBench)
+		{
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Bench, "EvaluatorCostBench",
+				HardwarePrerequisites::BenchOptedIn(), "set VP_TEST_BENCH=1 to run EvaluateStaticCamera timing benchmark"))
+				return;
+			Field f(Grid4K());
+			f.AddObject(30, 17, 180, 101, 5, 2);
+			const PairInput in = f.Input(kPairSeconds, 5);
+			const Params obj = PanModel(5, 2);
+			const StaticCameraConfig cfg;
+			const auto t0 = std::chrono::steady_clock::now();
+			int hits = 0;
+			for (int i = 0; i < 200; ++i) hits += EvaluateStaticCamera(cfg, in, obj).detected ? 1 : 0;
+			const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 200;
+			Logger::WriteMessage(("EvaluateStaticCamera on the 240 x 135 grid: " + std::to_string(us) + " us per call (hits " + std::to_string(hits) + ")").c_str());
+			Require(hits == 200 && us < 40000.0, "cost bound (loose; indicative only): " + std::to_string(us) + " us");
+			GridSpec g1080; g1080.w = 120; g1080.h = 68; g1080.blockSize = 16;
+			Field f2(g1080);
+			f2.AddObject(15, 9, 90, 50, 5, 2);
+			const PairInput in2 = f2.Input(kPairSeconds, 5);
+			const auto t1 = std::chrono::steady_clock::now();
+			int hits2 = 0;
+			for (int i = 0; i < 200; ++i) hits2 += EvaluateStaticCamera(cfg, in2, obj).detected ? 1 : 0;
+			const double us2 = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count() / 200;
+			Logger::WriteMessage(("EvaluateStaticCamera on the 120 x 68 grid: " + std::to_string(us2) + " us per call (hits " + std::to_string(hits2) + ")").c_str());
+			Require(hits2 == 200 && us2 < 20000.0, "1080p cost bound (loose; indicative only): " + std::to_string(us2) + " us");
+		}
+
+		// ---- Camfix R2 (doc 103 s4 R2): an NVOF field's precision floor is its quantum; competitors need max(3 sigma, 2 quanta). ----
+
+		// Round every forward vector to the quantum q (the NVOF output grid in source px).
+		static void QuantizeField(Field& f, double q)
+		{
+			for (size_t i = 0; i < f.Count(); ++i)
+			{
+				f.fx[i] = static_cast<float>(std::floor(f.fx[i] / q + 0.5) * q);
+				f.fy[i] = static_cast<float>(std::floor(f.fy[i] / q + 0.5) * q);
+			}
+		}
+
+		// A pan between two quanta splits the vectors into two clusters one quantum apart; with the quantum declared they are
+		// one motion, not a second layer.
+		TEST_METHOD(CamfixR2QuantizedPanIsNotAmbiguous)
+		{
+			Field f(Grid4K());
+			f.FromModel(PanModel(12.4, -4.6));
+			f.AddNoise(0.3, 71);
+			QuantizeField(f, 1.0);
+			Fitter plain;
+			const CameraMotion r0 = plain.Fit(f.Input(kPairSeconds, 5));
+			Logger::WriteMessage(Fmt("quantized pan, no quantum declared (negative control)", r0).c_str());
+			Assert::IsFalse(Usable(r0), L"negative control: quantized pan with quantumPx == 0 must not be usable");
+			Assert::IsTrue(r0.reason == Reason::Ambiguous, L"negative control: quantized pan with quantumPx == 0 must report Reason::Ambiguous");
+			PairInput in = f.Input(kPairSeconds, 5);
+			in.quantumPx = 1.0;
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(in);
+			Logger::WriteMessage(Fmt("quantized pan, quantum 1.0", r).c_str());
+			Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5, Fmt("quantized pan, quantum 1.0", r));
+			const double err = ModelError(r, PanModel(12.4, -4.6), f.picture);
+			Require(err * f.Diagonal() < 0.25, Fmt("quantized pan error", r) + " corner error px=" + std::to_string(err * f.Diagonal()));
+		}
+
+		// A real second motion far beyond the separation stays flagged with the quantum declared.
+		TEST_METHOD(CamfixR2TwoMotionsStayAmbiguousWithQuantum)
+		{
+			Field f(Grid4K());
+			f.FromModel(PanModel(12, 0));
+			const int x0 = static_cast<int>(0.4 * f.gridW);
+			f.AddObject(x0, 0, f.gridW - x0, f.gridH, -30, 8);
+			f.AddNoise(0.3, 72);
+			QuantizeField(f, 1.0);
+			PairInput in = f.Input(kPairSeconds, 5);
+			in.quantumPx = 1.0;
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(in);
+			Require(r.confidence < 0.5 && r.reason == Reason::Ambiguous, Fmt("60% object over 40% pan, quantum 1.0", r));
+		}
+
+		// Camfix audit SHOULD 4: the 1080p-half quantum (0.5 px) with two layers far beyond the separation stays flagged.
+		TEST_METHOD(CamfixR2TwoLayersStayAmbiguousWithHalfPixelQuantum)
+		{
+			Field f(Grid4K());
+			f.FromModel(PanModel(12, 0));
+			const int x0 = static_cast<int>(0.4 * f.gridW);
+			f.AddObject(x0, 0, f.gridW - x0, f.gridH, -30, 8);
+			f.AddNoise(0.3, 76);
+			QuantizeField(f, 0.5);
+			PairInput in = f.Input(kPairSeconds, 5);
+			in.quantumPx = 0.5;
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(in);
+			Require(r.confidence < 0.5 && r.reason == Reason::Ambiguous, Fmt("60% object over 40% pan, quantum 0.5", r));
+		}
+
+		// Camfix audit SHOULD 4: at noise sigma about 2 px (separation max(3 sigma, 2 quanta) about 8 px) a real second motion 42 px away
+		// is still a second layer: the widened separation must not hide it.
+		TEST_METHOD(CamfixR2WidenedSeparationDoesNotHideARealSecondLayer)
+		{
+			Field f(Grid4K());
+			f.FromModel(PanModel(12, 0));
+			const int x0 = static_cast<int>(0.4 * f.gridW);
+			f.AddObject(x0, 0, f.gridW - x0, f.gridH, -30, 8);
+			f.AddNoise(2.0, 77);
+			PairInput in = f.Input(kPairSeconds, 5);
+			in.quantumPx = 0.5;
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(in);
+			Require(r.confidence < 0.5 && r.reason == Reason::Ambiguous, Fmt("noisy two motions, quantum 0.5", r));
+		}
+
+		// Noise well above the quantum floor: the threshold follows 1.4826 x MAD of the residuals, not the floor.
+		// Camfix R8D: the d = 0 GPU-time tolerance grows with the A/A spread but is capped at max(5% of off, 0.25 ms); a spread above
+		// the cap is a noisy run (INCONCLUSIVE in the harness), never a widened limit.
+		TEST_METHOD(CamfixR8DTimeToleranceIsCappedAndNoisyIsFlagged)
+		{
+			using CameraAccuracy::GpuTimeToleranceFor;
+			const auto quiet = GpuTimeToleranceFor(10.0, 0.05);
+			Assert::AreEqual(0.2, quiet.tolerance, 1e-9, L"2% of 10 ms");
+			Assert::IsFalse(quiet.noisy);
+			const auto floorTol = GpuTimeToleranceFor(1.0, 0.0);
+			Assert::AreEqual(0.1, floorTol.tolerance, 1e-9, L"0.1 ms floor");
+			const auto spread = GpuTimeToleranceFor(10.0, 0.4);
+			Assert::AreEqual(0.4, spread.tolerance, 1e-9, L"A/A spread within the cap (0.5 ms)");
+			Assert::IsFalse(spread.noisy);
+			const auto noisy = GpuTimeToleranceFor(10.0, 2.0);
+			Assert::AreEqual(0.5, noisy.tolerance, 1e-9, L"capped at 5% of off");
+			Assert::IsTrue(noisy.noisy, L"a 2 ms A/A spread is noisy: INCONCLUSIVE, never PASS");
+			const auto smallOff = GpuTimeToleranceFor(1.0, 0.3);
+			Assert::AreEqual(0.25, smallOff.tolerance, 1e-9, L"0.25 ms absolute cap");
+			Assert::IsTrue(smallOff.noisy);
+		}
+
+		TEST_METHOD(CamfixR2RobustScaleRaisesThreshold)
+		{
+			Field f(Grid4K());
+			f.FromModel(Pan4K());
+			f.AddNoise(2.0, 73);   // uniform, sigma 2 px (MAD-scale about 2.6 px)
+			PairInput in = f.Input(kPairSeconds, 5);
+			in.quantumPx = 0.5;
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(in);
+			Require(r.valid && r.blocks != nullptr, Fmt("noisy pan, quantum 0.5", r));
+			Logger::WriteMessage((Fmt("noisy pan, quantum 0.5", r) + " absThresholdPx=" + std::to_string(r.blocks->absThresholdPx)).c_str());
+			// Camfix R2F: uniform noise has no mode, so the floor winner sits anywhere on the plateau (about 2.8 px off here) and
+			// moves when refined under the raised gate; the scale is then kept at the floor and the pair is not confident. Either
+			// outcome is allowed - the raised scale with the camera's share and model, or no confident fit - never a confident
+			// wrong one. The raise itself on a stable winner is CamfixR2FStableWinnerStillRaisesTheScale.
+			const double err = ModelError(r, Pan4K(), f.picture) * f.Diagonal();
+			if (r.blocks->absThresholdPx >= 4.5)
+			{
+				const int cam = CountLabel(r, Label::Camera);
+				Require(cam >= static_cast<int>(0.9 * f.Count()), Fmt("noisy pan camera share", r) + " camera blocks=" + std::to_string(cam));
+				Require(err < 0.5, Fmt("noisy pan, raised scale", r) + " corner error px=" + std::to_string(err));
+			}
+			else
+				Require(r.confidence < 0.5, Fmt("noisy pan at the floor must not be confident", r) + " corner error px=" + std::to_string(err));
+		}
+
+		// Camfix R2 audit (sigma ratchet, GlobalModelFit.cpp Fitter::Run): a slow mover a few quanta off the camera (a quarter of the
+		// picture, 2.5 px and 4.5 px at a 1.0 px quantum) must not raise the robust scale until it is absorbed: the camera model stays
+		// on the pan, the threshold stays near the quantum floor, and the 4.5 px mover stays an object.
+		static void SlowMover(double offsetPx, unsigned seed, CameraMotion* out, Field* field)
+		{
+			Field& f = *field;
+			f.FromModel(PanModel(12.4, -4.6));
+			const int x0 = static_cast<int>(0.6 * f.gridW), w = f.gridW / 4;
+			f.AddObject(x0, 0, w, f.gridH, 12.4 + offsetPx, -4.6);
+			f.AddNoise(0.3, seed);
+			QuantizeField(f, 1.0);
+			PairInput in = f.Input(kPairSeconds, 5);
+			in.quantumPx = 1.0;
+			Fitter fitter;
+			*out = fitter.Fit(in);
+		}
+
+		TEST_METHOD(CamfixR2SlowMoverDoesNotRatchetTheScale)
+		{
+			for (const double offset : { 2.5, 4.5 })
+			{
+				Field f(Grid4K());
+				CameraMotion r;
+				SlowMover(offset, 74, &r, &f);
+				const std::string tag = "slow mover " + std::to_string(offset) + " px, quantum 1.0";
+				Require(r.valid && r.blocks != nullptr, Fmt(tag.c_str(), r));
+				Logger::WriteMessage((Fmt(tag.c_str(), r) + " absThresholdPx=" + std::to_string(r.blocks->absThresholdPx)).c_str());
+				const double err = ModelError(r, PanModel(12.4, -4.6), f.picture) * f.Diagonal();
+				Require(err < 0.25, tag + ": camera model corner error px=" + std::to_string(err));
+				Require(r.blocks->absThresholdPx <= 3.0 * 1.5, tag + ": threshold ratcheted by the mover: " + std::to_string(r.blocks->absThresholdPx));
+			}
+			Field f(Grid4K());
+			CameraMotion r;
+			SlowMover(4.5, 75, &r, &f);
+			const int x0 = static_cast<int>(0.6 * f.gridW), w = f.gridW / 4;
+			const int moverBlocks = w * f.gridH;
+			const int notCamera = moverBlocks - CountLabelInRect(r, f, x0, 0, w, f.gridH, Label::Camera);
+			Require(notCamera >= static_cast<int>(0.9 * moverBlocks), Fmt("4.5 px mover", r) + " not-camera blocks=" + std::to_string(notCamera) +
+				" of " + std::to_string(moverBlocks));
+		}
+
+		// ---- Camfix R2F (CE-FIX-R2, regression of R2 on the real sets "sol" and "crowd") ----
+
+		// sol: a winner that only a minority of the field supports at the floor (8-19 % on sol_1080p_vlow nvof) must not become
+		// confident because the robust scale measured its own gate. R2 raised sigma 0.5 -> 1.96 -> 5.9 -> 9.0 px there (never settling),
+		// the gate then admitted 85-98 % of the blocks and 11 pairs became confident 2.9-11.6 px away from the true camera. Here a
+		// 15 % strip moves exactly with pan A and the dominant 85 % moves 4 px away with uniform noise (sigma 2 px): reporting A as the
+		// camera with the whole field as its inliers is a confident-wrong fit.
+		TEST_METHOD(CamfixR2FRobustScaleDoesNotAdoptADifferentMotion)
+		{
+			Field f(Grid4K());
+			const Params a = PanModel(12.4, -4.6), bulk = PanModel(16.4, -4.6);
+			f.FromModel(bulk);
+			SplitMix64 rng(81);
+			const double amp = 2.0 * std::sqrt(12.0);
+			const int strip = static_cast<int>(0.15 * f.gridW);
+			for (int y = 0; y < f.gridH; ++y)
+				for (int x = 0; x < f.gridW; ++x)
+				{
+					const size_t i = static_cast<size_t>(y) * f.gridW + x;
+					if (x < strip) { f.fx[i] = 12.4f; f.fy[i] = -4.6f; }
+					else { f.fx[i] += static_cast<float>((rng.Unit() - 0.5) * amp); f.fy[i] += static_cast<float>((rng.Unit() - 0.5) * amp); }
+				}
+			f.AddNoise(0.1, 82);
+			QuantizeField(f, 0.5);
+			PairInput in = f.Input(kPairSeconds, 5);
+			in.quantumPx = 0.5;
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(in);
+			const double errBulk = ModelError(r, bulk, f.picture) * f.Diagonal();
+			Logger::WriteMessage((Fmt("minority winner over a 4 px-offset noisy bulk, quantum 0.5", r) + " bulk corner error px=" + std::to_string(errBulk) +
+				(r.blocks ? " absThresholdPx=" + std::to_string(r.blocks->absThresholdPx) : std::string())).c_str());
+			Require(!(r.confidence >= 0.5 && errBulk > 1.5), Fmt("confident-wrong: the robust scale adopted the bulk as the winner's noise", r) +
+				" bulk corner error px=" + std::to_string(errBulk));
+			if (r.blocks != nullptr)
+				Require(r.blocks->absThresholdPx < 4.0, "the gate opened over a different motion: " + std::to_string(r.blocks->absThresholdPx));
+		}
+
+		// crowd: movers about one quantum off the camera over 40 % of the picture. R2 used the quantum itself as sigma (gate 3 x 0.5 =
+		// 1.5 px at the 1080 half quantum), so the movers joined the camera's inliers and pulled the winner about 0.5 px (crowd_1080p_vlow
+		// nvof: 12 confident pairs 1.0-1.2 px off, 0.4 % -> 2.6 %). A rounding error is uniform over one quantum: sigma = q / sqrt(12).
+		TEST_METHOD(CamfixR2FQuantumFloorIsTheRoundingSigma)
+		{
+			Field f(Grid4K());
+			const Params cam = PanModel(12.4, -4.6);
+			f.FromModel(cam);
+			SplitMix64 rng(83);
+			for (size_t i = 0; i < f.Count(); ++i)   // scattered movers (people in a crowd), 40 % of the blocks, one 1080-half quantum x 2 off
+				if (rng.Unit() < 0.4)
+					f.fx[i] += 1.0f;
+			f.AddNoise(0.1, 85);
+			QuantizeField(f, 0.5);
+			PairInput in = f.Input(kPairSeconds, 5);
+			in.quantumPx = 0.5;
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(in);
+			const double err = ModelError(r, cam, f.picture) * f.Diagonal();
+			Logger::WriteMessage((Fmt("pan with 1 px movers over 40 %, quantum 0.5", r) + " corner error px=" + std::to_string(err) +
+				(r.blocks ? " absThresholdPx=" + std::to_string(r.blocks->absThresholdPx) : std::string())).c_str());
+			Require(r.valid && r.blocks != nullptr, Fmt("pan with 1 px movers", r));
+			Require(!(r.confidence >= 0.5 && err >= 0.25), Fmt("confident-wrong: the movers pulled the camera", r) + " corner error px=" + std::to_string(err));
+			Require(r.blocks->absThresholdPx < 3.0 * 0.5, "gate at the quantum itself: " + std::to_string(r.blocks->absThresholdPx));
+		}
+
+		// R2's intent is kept: noise above the floor around a winner that the widened inlier set does not move still raises the
+		// threshold (a peaked field: most vectors within a quantum, a wide noisy share around the same camera).
+		TEST_METHOD(CamfixR2FStableWinnerStillRaisesTheScale)
+		{
+			Field f(Grid4K());
+			f.FromModel(PanModel(12.4, -4.6));
+			SplitMix64 rng(84);
+			for (size_t i = 0; i < f.Count(); ++i)
+			{
+				const double amp = (rng.Unit() < 0.5 ? 0.6 : 3.0) * std::sqrt(12.0);
+				f.fx[i] += static_cast<float>((rng.Unit() - 0.5) * amp);
+				f.fy[i] += static_cast<float>((rng.Unit() - 0.5) * amp);
+			}
+			QuantizeField(f, 0.5);
+			PairInput in = f.Input(kPairSeconds, 5);
+			in.quantumPx = 0.5;
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(in);
+			Require(r.valid && r.blocks != nullptr, Fmt("peaked noisy pan, quantum 0.5", r));
+			const double err = ModelError(r, PanModel(12.4, -4.6), f.picture) * f.Diagonal();
+			// Audit 55ec5b497 SHOULD 3: the raise is bounded from the field itself. The generated noise's robust sigma (1.4826 x MAD of
+			// the per-axis residuals from the true pan, quantisation included) is measured here; the raised gate must reach
+			// absThresholdSigmas x 0.8 x that sigma (0.8: the fitter's MAD runs on its gated inliers, a little narrower than the
+			// whole field). The floor gate (3 x 0.25 px) is far below it, so a token rise no longer passes.
+			Field truth(Grid4K());
+			truth.FromModel(PanModel(12.4, -4.6));
+			std::vector<double> res;
+			res.reserve(f.Count() * 2);
+			for (size_t i = 0; i < f.Count(); ++i)
+			{
+				res.push_back(static_cast<double>(f.fx[i]) - truth.fx[i]);
+				res.push_back(static_cast<double>(f.fy[i]) - truth.fy[i]);
+			}
+			std::sort(res.begin(), res.end());
+			const double med = res[res.size() / 2];
+			for (double& v : res) v = std::fabs(v - med);
+			std::sort(res.begin(), res.end());
+			const double noiseSigma = 1.4826 * res[res.size() / 2];
+			const double wanted = Config().absThresholdSigmas * 0.8 * noiseSigma;
+			Logger::WriteMessage((Fmt("peaked noisy pan, quantum 0.5", r) + " corner error px=" + std::to_string(err) + " absThresholdPx=" +
+				std::to_string(r.blocks->absThresholdPx) + " field noise sigma px=" + std::to_string(noiseSigma) + " bound px=" +
+				std::to_string(wanted)).c_str());
+			Require(noiseSigma > 2.0 * 0.25, "the generated field is not noisier than the floor: sigma " + std::to_string(noiseSigma));
+			Require(r.blocks->absThresholdPx >= wanted, "the scale did not follow the noise: " + std::to_string(r.blocks->absThresholdPx) +
+				" < " + std::to_string(wanted));
+			Require(err < 0.25, "corner error px=" + std::to_string(err));
+		}
+
+		// Gemini SHOULD-2 (5bf62a248), static-camera side: the verdict is applied before Labels, so the demoted boat-like pair stamps no
+		// Overlay and runs no object tracker (before the fix the confident pre-verdict record did, then was demoted).
+		TEST_METHOD(DemotedDynTextureAndStaticDoNotStampOverlayOrPolluteObjects)
+		{
+			auto make = [](uint64_t seed)
+			{
+				Field f = BoatLike(seed);
+				f.AddLogo(5, 5, 6, 4, false);   // a zero-motion logo in the static water margin, outside the object
+				f.AddObject(2, 30, 32, 48, -25, 14);   // a coherent mover in the free left margin (the boat spans blocks 36-203), for the object tracker (1536 blocks)
+				return f;
+			};
+			Config offCfg; offCfg.objects = true;
+			Fitter off(offCfg);
+			Field f0 = make(40);
+			const CameraMotion a = off.Fit(f0.Input(kPairSeconds, 5));
+			Require(Usable(a), "premise (off): the boat is taken as the camera, confidently: " + Flags(a));
+			Require(CountLabelInRect(a, f0, 5, 5, 6, 4, Label::Overlay) > 0, "premise (off): the logo is stamped Overlay: " + Flags(a));
+			Require(!a.objects.empty(), "premise (off): the object tracker ran: " + Flags(a));
+			Config onCfg = SC(); onCfg.objects = true;
+			Fitter on(onCfg);
+			const CameraMotion r = on.Fit(f0.Input(kPairSeconds, 5));
+			Require(r.valid && r.reason == Reason::Ambiguous && (r.verdictFlags & kVerdictStaticCamera) != 0, "demoted: " + Flags(r));
+			Require(CountLabel(r, Label::Overlay) == 0, "a demoted pair stamps no Overlay: " + Flags(r) + " overlay=" + std::to_string(CountLabel(r, Label::Overlay)));
+			Require(r.objects.empty(), "a demoted pair does not run the object tracker: " + Flags(r));
+		}
+
+		// Gemini SHOULD-1 (e34f08a3e), static-camera side: resolvedPrecPx > 0 sets the ring threshold (3 x it); 0 keeps the nominal 0.25 px.
+		TEST_METHOD(CamfixR2FDynTextureAndStaticUseFitPrecision)
+		{
+			Field f = BoatLike(40);
+			const PairInput in = f.Input(kPairSeconds, 5);
+			const Params model = PanModel(1.2, -0.36);
+			const StaticCameraConfig cfg;
+			const StaticCameraResult nominal = EvaluateStaticCamera(cfg, in, model);
+			const StaticCameraResult same = EvaluateStaticCamera(cfg, in, model, 0.25);
+			const StaticCameraResult widened = EvaluateStaticCamera(cfg, in, model, 3.0);
+			Require(nominal.computed && nominal.staticShare < 0.6, "premise: against the nominal precision the water margin is not static, staticShare=" + std::to_string(nominal.staticShare));
+			Require(same.staticShare == nominal.staticShare, "premise: an explicit 0.25 is the nominal value");
+			Require(widened.computed && widened.staticShare > 0.99, "the fit's final precision sets the threshold, staticShare=" + std::to_string(widened.staticShare));
+		}
+	};
+}

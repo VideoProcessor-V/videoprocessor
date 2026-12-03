@@ -1,0 +1,635 @@
+// Built without the test project's precompiled header: keep windows.h from defining min/max.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "CppUnitTest.h"
+
+// The silent-fallbacks batch (module findings 2026-10-24; ADR-0001): every builder in
+// src/VP-V/core/FallbackCatalog.h engages exactly when the downgrade is in force, releases
+// otherwise, keeps its stable id, and Sync() changes the heading only on a real change.
+
+#include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/FallbackPlainText.h>
+#include <VP-V/modules/motion/estimation/ProducerRecovery.h>
+#include <VP-V/modules/control/diagnostics/DiagnosticOverrides.h>
+
+#include <cmath>
+#include <string>
+#include <vector>
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+using namespace FallbackCatalog;
+
+namespace FallbackCatalogTest
+{
+	namespace
+	{
+		bool Has(const Decision& d, const char* text) { return d.reason.find(text) != std::string::npos; }
+	}
+
+	TEST_CLASS(FallbackCatalogTests)
+	{
+	public:
+		TEST_METHOD(SyncEngagesReleasesAndReportsChangesOnce)
+		{
+			FallbackStatus::Registry registry;
+			const Decision on = Dither(true, DitherDrop::ShaderNotLoaded);
+			Assert::IsTrue(Sync(registry, on));
+			Assert::IsFalse(Sync(registry, on), L"the same decision again changes nothing");
+			Assert::IsTrue(registry.Engaged("dither"));
+			Assert::IsTrue(Sync(registry, Dither(true, DitherDrop::None)));
+			Assert::IsFalse(registry.Engaged("dither"));
+			Assert::IsFalse(Sync(registry, Dither(true, DitherDrop::None)), L"releasing twice changes nothing");
+			Assert::AreEqual(std::string("Fallbacks engaged: none"), registry.Heading());
+		}
+
+		TEST_METHOD(SourceResolutionHeldEngagesOnlyWithANote)
+		{
+			const Decision off = SourceResolutionHeld(std::string());
+			Assert::AreEqual(std::string("source resolution held"), off.id);
+			Assert::IsFalse(off.engaged);
+			const Decision on = SourceResolutionHeld("single-axis re-base held (H 0.7500; two axes are required)");
+			Assert::AreEqual(std::string("source resolution held"), on.id);
+			Assert::IsTrue(on.engaged);
+			Assert::IsTrue(on.reason.find("single-axis re-base held") == 0 && on.reason.find("native size") != std::string::npos);
+			FallbackStatus::Registry registry;
+			Assert::IsTrue(Sync(registry, on));
+			Assert::IsFalse(Sync(registry, on), L"one notice per episode");
+			Assert::IsTrue(Sync(registry, off));
+		}
+
+		TEST_METHOD(DitherNeedEngagesOnlyWhenRequestedAndAnInputIsMissing)
+		{
+			Assert::IsFalse(DitherNeed(false, "no grain split").engaged, L"not requested");
+			Assert::IsFalse(DitherNeed(true, "").engaged, L"nothing missing");
+			const Decision d = DitherNeed(true, "no grain split");
+			Assert::IsTrue(d.engaged);
+			Assert::AreEqual(std::string("dither need"), d.id);
+			Assert::AreEqual(std::string("Dither need: unavailable (no grain split); sigma-delta at its base amplitude"), d.reason);
+		}
+
+		TEST_METHOD(DitherOnlyWhenTheSigmaDeltaWasAskedFor)
+		{
+			Assert::IsFalse(Dither(false, DitherDrop::UnsupportedDomain).engaged, L"not requested: libplacebo's dither is the setting");
+			Assert::IsFalse(Dither(true, DitherDrop::None).engaged);
+			const Decision domain = Dither(true, DitherDrop::UnsupportedDomain, "limited range, 16-bit");
+			Assert::IsTrue(domain.engaged);
+			Assert::AreEqual(std::string("dither"), domain.id);
+			Assert::IsTrue(Has(domain, "8- or 10-bit") && Has(domain, "16-bit"));
+			Assert::IsTrue(Has(Dither(true, DitherDrop::DisabledByLibplacebo), "disabled by libplacebo"));
+		}
+
+		TEST_METHOD(BtbWtwNamesWhatClips)
+		{
+			Assert::IsFalse(BtbWtw(false, BtbWtwClip::HookFailed).engaged, L"preserve off: nothing promised");
+			Assert::IsFalse(BtbWtw(true, BtbWtwClip::None).engaged);
+			Assert::IsTrue(Has(BtbWtw(true, BtbWtwClip::HookFailed), "hook"));
+			Assert::IsTrue(Has(BtbWtw(true, BtbWtwClip::FrameMixing), "frame mix"));
+			const Decision mix = BtbWtw(true, BtbWtwClip::MixClipsBtb);
+			Assert::AreEqual(std::string("BTB/WTW"), mix.id);
+			Assert::IsTrue(Has(mix, "BTB clipped") && Has(mix, "smooth motion"));
+		}
+
+		TEST_METHOD(RebaseFactorsAreOneWhenTheRebaseDoesNotRun)
+		{
+			const RebaseFactors off = EffectiveRebaseFactors(false, 2.0, 2.0);
+			Assert::AreEqual(1.0, off.x);
+			Assert::AreEqual(1.0, off.y);
+			const RebaseFactors on = EffectiveRebaseFactors(true, 2.0, 1.5);
+			Assert::AreEqual(2.0, on.x);
+			Assert::AreEqual(1.5, on.y);
+			const RebaseFactors bad = EffectiveRebaseFactors(true, 0.0, -1.0);
+			Assert::AreEqual(1.0, bad.x);
+			Assert::AreEqual(1.0, bad.y);
+			Assert::IsTrue(RebasePaused(true, 20.0, "no format").engaged);
+			Assert::IsTrue(Has(RebasePaused(true, 20.0, ""), "20 s"));
+			Assert::IsFalse(RebasePaused(false, 20.0, "x").engaged);
+		}
+
+		TEST_METHOD(DebandSubstitutesOnlyForAFailedVpDebander)
+		{
+			// VP's debander runs: libplacebo yields as configured, nothing engaged.
+			DebandPlan plan = PlanDeband(true, true, false, false);
+			Assert::IsTrue(plan.libplaceboYields);
+			Assert::IsFalse(plan.fallback.engaged);
+			// VP's failed: libplacebo debands, visibly.
+			plan = PlanDeband(true, true, true, false, "texture");
+			Assert::IsFalse(plan.libplaceboYields);
+			Assert::IsTrue(plan.fallback.engaged);
+			Assert::AreEqual(std::string("deband"), plan.fallback.id);
+			Assert::IsTrue(Has(plan.fallback, "failed") && Has(plan.fallback, "texture"));
+			// The slot switched off is a choice: no substitute, no entry (even after a failure).
+			plan = PlanDeband(true, false, false, false);
+			Assert::IsTrue(plan.libplaceboYields);
+			Assert::IsFalse(plan.fallback.engaged);
+			plan = PlanDeband(true, false, true, false);
+			Assert::IsTrue(plan.libplaceboYields);
+			Assert::IsFalse(plan.fallback.engaged);
+			// Dolby Vision tunnel pictures: never substituted.
+			plan = PlanDeband(true, true, true, true);
+			Assert::IsTrue(plan.libplaceboYields);
+			Assert::IsFalse(plan.fallback.engaged);
+			// No yield by the settings: libplacebo's deband is the user's own setting, nothing engaged.
+			plan = PlanDeband(false, true, true, false);
+			Assert::IsFalse(plan.libplaceboYields);
+			Assert::IsFalse(plan.fallback.engaged);
+		}
+
+		TEST_METHOD(VpDebandEngagesOnlyWhenActiveWithoutYieldAndFailed)
+		{
+			// Engaged when VP deband runs without libplacebo yielding and fails (empty error).
+			const Decision emptyErr = VpDeband(true, false, true, true, false);
+			Assert::IsTrue(emptyErr.engaged);
+			Assert::AreEqual(std::string("vp deband"), emptyErr.id);
+			Assert::IsTrue(Has(emptyErr, "rendered without VP deband"));
+			Assert::AreEqual(std::string("rendered without VP deband (VP debander failed)"), emptyErr.reason);
+
+			// Engaged with a non-empty error string: carries both the fallback wording and the error text.
+			const Decision withErr = VpDeband(true, false, true, true, false, "no dummy weight texture");
+			Assert::IsTrue(withErr.engaged);
+			Assert::AreEqual(std::string("vp deband"), withErr.id);
+			Assert::IsTrue(Has(withErr, "rendered without VP deband") && Has(withErr, "no dummy weight texture"));
+
+			// Released when each guard flips individually.
+			const Decision notActive = VpDeband(false, false, true, true, false, "err");
+			Assert::IsFalse(notActive.engaged, L"vpActive=false releases");
+			Assert::AreEqual(std::string("vp deband"), notActive.id);
+
+			const Decision yields = VpDeband(true, true, true, true, false, "err");
+			Assert::IsFalse(yields.engaged, L"libplaceboYieldsToVp=true releases (handled by 'deband')");
+			Assert::AreEqual(std::string("vp deband"), yields.id);
+
+			const Decision slotOff = VpDeband(true, false, false, true, false, "err");
+			Assert::IsFalse(slotOff.engaged, L"slotRuns=false releases");
+			Assert::AreEqual(std::string("vp deband"), slotOff.id);
+
+			const Decision notFailed = VpDeband(true, false, true, false, false, "err");
+			Assert::IsFalse(notFailed.engaged, L"vpFailed=false releases");
+			Assert::AreEqual(std::string("vp deband"), notFailed.id);
+
+			const Decision dvTunnel = VpDeband(true, false, true, true, true, "err");
+			Assert::IsFalse(dvTunnel.engaged, L"dvTunnelPicture=true releases");
+			Assert::AreEqual(std::string("vp deband"), dvTunnel.id);
+
+			// Sync engage + release round-trip.
+			FallbackStatus::Registry registry;
+			Assert::IsTrue(Sync(registry, withErr));
+			Assert::IsTrue(registry.Engaged("vp deband"));
+			Assert::IsFalse(Sync(registry, withErr), L"same decision again changes nothing");
+			Assert::IsTrue(Sync(registry, notFailed));
+			Assert::IsFalse(registry.Engaged("vp deband"));
+			Assert::IsFalse(Sync(registry, notFailed), L"releasing twice changes nothing");
+		}
+
+		TEST_METHOD(MotionPresentationAndRefresh)
+		{
+			Assert::IsFalse(Motion(true, false, false).engaged);
+			Assert::IsFalse(Motion(false, true, true).engaged, L"optical flow not requested");
+			Assert::IsTrue(Has(Motion(true, true, false, "NvOFExecute"), "matcher only"));
+			Assert::IsTrue(Has(Motion(true, false, true), "look-ahead"));
+			// SK-MV: the no-pair causes. A deliberate choice is informational (released); the others are engaged with their own words.
+			Assert::IsFalse(Motion(true, false, false, "", NoPairCause::None).engaged);
+			Assert::IsFalse(Motion(true, false, false, "", NoPairCause::Deliberate).engaged, L"motion_ahead_frames 0 is a choice, not a fallback");
+			Assert::IsTrue(std::string(NoPairNote(NoPairCause::Deliberate)).find("by setting") != std::string::npos);
+			Assert::IsTrue(Has(Motion(true, false, false, "nvofapi64.dll not found", NoPairCause::ProducerNotRunning), "producer is not running"));
+			Assert::IsTrue(Has(Motion(true, false, false, "nvofapi64.dll not found", NoPairCause::ProducerNotRunning), "nvofapi64.dll not found"));
+			Assert::IsTrue(Has(Motion(true, false, false, "", NoPairCause::SizeMismatch), "does not fit"));
+			Assert::IsTrue(Has(Motion(true, false, false, "", NoPairCause::Missing), "no optical-flow pair"));
+			// W2-C5b: the on-demand request causes are engaged fallbacks, each in its own words.
+			Assert::IsTrue(Has(Motion(true, false, false, "", NoPairCause::OnDemandLate), "not ready within the frame budget"));
+			Assert::IsTrue(Has(Motion(true, false, false, "", NoPairCause::OnDemandUnavailable), "could not be made"));
+			Assert::IsTrue(Has(Motion(true, false, false, "", NoPairCause::OnDemandNoBudget), "no time left in the frame"));
+			Assert::IsFalse(Motion(false, false, false, "", NoPairCause::Missing).engaged, L"optical flow not requested");
+			Assert::IsTrue(Has(Motion(true, true, false, "NvOFExecute", NoPairCause::Missing), "optical flow failed"), L"a real failure wins");
+			Assert::IsFalse(TdMotionSource(false, "x").engaged);
+			Assert::IsTrue(Has(TdMotionSource(true, "no pair computed ahead"), "no pair computed ahead"), L"TD's absent motion is visible with its reason");
+			Assert::IsFalse(MotionEnginePressure(false).engaged);
+			Assert::IsTrue(Has(MotionEnginePressure(true), "standing optical-flow demand is dropped"), L"dropping the standing demand is visible");
+			{
+				// W2-C1 (B9): the one motion-engine entry, from the engine state.
+				using VectorDemand::MotionEngineReason;
+				using VectorDemand::MotionEngineState;
+				VectorDemand::MotionEngineStatus st;
+				Assert::IsFalse(MotionEngine(st).engaged, L"off with nothing affected: released");
+				Assert::AreEqual(std::string("motion engine"), MotionEngine(st).id);
+				st.reason = MotionEngineReason::NoStarter;
+				st.reasons = 1u << static_cast<int>(MotionEngineReason::NoStarter);
+				st.affected = (1u << static_cast<int>(VectorDemand::Consumer::DetailPulse)) |
+					(1u << static_cast<int>(VectorDemand::Consumer::SourceMonitorPan));
+				const Decision off = MotionEngine(st);
+				Assert::IsTrue(off.engaged && off.id == "motion engine");
+				Assert::IsTrue(Has(off, "motion engine off: no starter"), L"state and leading reason");
+				Assert::IsTrue(Has(off, "take their non-motion path"), L"what runs instead");
+				Assert::IsTrue(Has(off, VectorDemand::Name(VectorDemand::Consumer::DetailPulse)), L"the consumers are named");
+				st.reasons |= 1u << static_cast<int>(MotionEngineReason::VramRelease);
+				Assert::IsTrue(Has(MotionEngine(st), "video memory pressure"), L"every reason is listed");
+				st.state = MotionEngineState::Degraded;
+				st.reason = MotionEngineReason::OpticalFlowOff;
+				st.reasons = 1u << static_cast<int>(MotionEngineReason::OpticalFlowOff);
+				Assert::IsFalse(MotionEngine(st).engaged, L"optical_flow off is a deliberate setting: no fallback");
+				st.reason = MotionEngineReason::NvofUnavailable;
+				st.reasons |= 1u << static_cast<int>(MotionEngineReason::NvofUnavailable);
+				Assert::IsTrue(Has(MotionEngine(st), "motion engine degraded: NVIDIA optical flow is not available"));
+				Assert::IsTrue(Has(MotionEngine(st), "block searches without optical-flow pairs"));
+				st.reason = MotionEngineReason::None;
+				st.reasons = 0;
+				Assert::IsFalse(MotionEngine(st).engaged, L"the producer's first frames: no fallback");
+				st.state = MotionEngineState::On;
+				st.reasons = 1u << static_cast<int>(MotionEngineReason::Resync);
+				Assert::IsFalse(MotionEngine(st).engaged, L"on: released");
+			}
+			{
+				SnapshotLeaseNotes notes;
+				Assert::IsFalse(notes.Note(1000, 0).engaged, L"no lost read: released");
+				Assert::IsTrue(Has(notes.Note(2000, 3), "replaced or invalidated"), L"a lost snapshot lease is visible with its count");
+				Assert::IsTrue(notes.Note(2000 + 4999, 3).engaged, L"still shown while recent");
+				Assert::IsFalse(notes.Note(2000 + 5000, 3).engaged, L"released after the hold without a new lost read");
+				Assert::IsTrue(notes.Note(9000, 4).engaged, L"a new lost read engages it again");
+			}
+			// The one-engine guard's entry.
+			Assert::IsFalse(NvofSessions(0, 0).engaged);
+			Assert::IsFalse(NvofSessions(1, 0).engaged, L"one session per GPU is the rule");
+			Assert::IsTrue(Has(NvofSessions(2, 1), "2 optical-flow engine sessions"));
+			Assert::IsFalse(Presentation(false, false).engaged);
+			Assert::IsTrue(Has(Presentation(true, false), "open loop"));
+			Assert::IsTrue(Has(Presentation(false, true), "de-judder held"));
+			const Decision kept = RefreshRate(true, 23.976, 60.0, "no matching mode");
+			Assert::IsTrue(kept.engaged);
+			Assert::IsTrue(Has(kept, "60.000") && Has(kept, "23.976") && Has(kept, "no matching mode"));
+			Assert::IsFalse(RefreshRate(false, 23.976, 60.0, "x").engaged);
+			Assert::IsFalse(RefreshRate(true, 0.0, 60.0, "x").engaged, L"unknown input rate: nothing to claim");
+		}
+
+		TEST_METHOD(HandedOffSitesHaveStableIds)
+		{
+			Assert::AreEqual(std::string("calibration LUT"), CalibrationLutDropped(true, "e").id);
+			Assert::AreEqual(std::string("calibration patch"), CalibrationPatchFullField(true, "").id);
+			Assert::AreEqual(std::string("output range"), OutputRangeComposed(true, "").id);
+			Assert::AreEqual(std::string("output request"), OutputRequestRejected(true, "Limited/2.4", "").id);
+			Assert::AreEqual(std::string("geometry"), GeometrySafeFit(true).id);
+			Assert::AreEqual(std::string("subtitle detection"), SubtitleDetection(SubtitleLoss::CueDropped).id);
+			Assert::AreEqual(std::string("SDR tone shape"), SdrToneShape(true, false, "shader did not load").id);
+			Assert::AreEqual(std::string("output scaling"), OutputScaling(true, 1, false).id);
+			Assert::AreEqual(std::string("early upload"), EarlyUpload(true, false, "device").id);
+			Assert::IsFalse(CalibrationLutDropped(false, "e").engaged);
+			Assert::IsFalse(SubtitleDetection(SubtitleLoss::None).engaged);
+			Assert::IsFalse(SdrToneShape(false, false, "").engaged, L"not requested");
+			Assert::IsFalse(SdrToneShape(true, true, "").engaged);
+			Assert::IsFalse(OutputScaling(false, 3, true).engaged);
+			Assert::IsTrue(Has(OutputScaling(true, 0, true), "SSimDownscaler"));
+			Assert::IsFalse(EarlyUpload(true, true, "").engaged);
+		}
+
+		TEST_METHOD(NativeReadbackNamesAMissingFenceAndALateFlush)
+		{
+			Assert::AreEqual(std::string("native readback"), NativeReadback(0, 0).id);
+			Assert::IsFalse(NativeReadback(0, 0).engaged, L"fences everywhere and the flush ran: nothing to show");
+			const Decision noFence = NativeReadback(2, 0);
+			Assert::IsTrue(noFence.engaged);
+			Assert::IsTrue(Has(noFence, "no D3D11 fence") && Has(noFence, "2 readback(s)"));
+			Assert::IsFalse(Has(noFence, "late"), L"only the missing fence is named");
+			const Decision late = NativeReadback(0, 3);
+			Assert::IsTrue(late.engaged);
+			Assert::IsTrue(Has(late, "3 readback copy") && Has(late, "a frame late"));
+			Assert::IsFalse(Has(late, "no D3D11 fence"));
+			const Decision both = NativeReadback(1, 1);
+			Assert::IsTrue(Has(both, "no D3D11 fence") && Has(both, " and 1 readback copy"));
+			Assert::IsTrue(both.reason.find("; ") == std::string::npos, L"the catalog splits on a top-level semicolon");
+		}
+
+		TEST_METHOD(ExtraRebaseAndDetailFailuresAreVisible)
+		{
+			const Decision extra = RebaseExtraNative("no format");
+			Assert::IsTrue(extra.engaged);
+			Assert::AreEqual(std::string("re-base"), extra.id, L"shares RebasePaused's id");
+			Assert::AreEqual(std::string("extra picture: native frame (no format)"), extra.reason);
+			Assert::AreEqual(std::string("extra picture: native frame"), RebaseExtraNative("").reason);
+			FallbackStatus::Registry registry;
+			Assert::IsTrue(Sync(registry, extra));
+			Assert::IsTrue(Sync(registry, RebasePaused(true, 5.0, "no format")), L"the pause takes the entry over");
+			Assert::IsTrue(Sync(registry, RebasePaused(false, 5.0, "")));
+			Assert::IsFalse(registry.Engaged("re-base"));
+
+			const Decision pulse = DetailPulseFailed(true, "gpu");
+			Assert::IsTrue(pulse.engaged);
+			Assert::AreEqual(std::string("detail pulse"), pulse.id);
+			Assert::IsTrue(Has(pulse, "(gpu)"));
+			Assert::IsFalse(DetailPulseFailed(false, "gpu").engaged);
+			Assert::AreEqual(std::string("detail pulse"), DetailPulseFailed(false, "").id);
+			const Decision restore = TextureRestoreFailed(true, "");
+			Assert::IsTrue(restore.engaged);
+			Assert::AreEqual(std::string("texture restore"), restore.id);
+			Assert::IsFalse(TextureRestoreFailed(false, "x").engaged);
+			Assert::AreEqual(std::string("texture restore"), TextureRestoreFailed(false, "x").id);
+		}
+
+		TEST_METHOD(SceneJudgeUnavailableIsVisibleAndReleases)
+		{
+			const Decision d = SceneJudgeUnavailable("detail pulse", true, "no frame analysis store");
+			Assert::IsTrue(d.engaged);
+			Assert::AreEqual(std::string("detail pulse scene judge"), d.id);
+			Assert::IsTrue(Has(d, "scene judge unavailable (no frame analysis store)"));
+			FallbackStatus::Registry registry;
+			Assert::IsTrue(Sync(registry, d));
+			Assert::IsTrue(registry.Engaged("detail pulse scene judge"));
+			Assert::IsTrue(Sync(registry, SceneJudgeUnavailable("detail pulse", false, "")));
+			Assert::IsFalse(registry.Engaged("detail pulse scene judge"));
+			Assert::AreEqual(std::string("texture restore scene judge"), SceneJudgeUnavailable("texture restore", false, "").id);
+		}
+
+		TEST_METHOD(CustomHooksNotLoadedListsTheFailedHooks)
+		{
+			const Decision none = CustomHooksNotLoaded({});
+			Assert::IsFalse(none.engaged);
+			Assert::AreEqual(std::string("custom hooks"), none.id);
+			const Decision two = CustomHooksNotLoaded({ "a.glsl", "b.glsl" });
+			Assert::IsTrue(two.engaged);
+			Assert::AreEqual(std::string("custom hooks"), two.id);
+			Assert::AreEqual(std::string("not loaded: a.glsl, b.glsl (the picture renders without them)"), two.reason);
+			const Decision many = CustomHooksNotLoaded({ "a", "b", "c", "d", "e" });
+			Assert::AreEqual(std::string("not loaded: a, b, c +2 more (the picture renders without them)"), many.reason);
+			Assert::AreEqual(std::string("not loaded: a, b, c (the picture renders without them)"),
+				CustomHooksNotLoaded({ "a", "b", "c" }).reason);
+		}
+
+		// Batch B review M2: a gated camera fit alone (nothing else wants vectors) is Off with the gate's cause named; Off with an affected
+		// consumer is an entry even for the deliberate OpticalFlowOff reason (only Degraded-by-setting is released). Never a blank reason.
+		TEST_METHOD(MotionEngineOffForAGatedCameraFitNamesTheCause)
+		{
+			using VectorDemand::MotionEngineReason;
+			using VectorDemand::MotionEngineState;
+			VectorDemand::MotionEngineStatus st;
+			st.state = MotionEngineState::Off;
+			st.affected = 1u << static_cast<int>(VectorDemand::Consumer::CameraFit);
+			st.reason = MotionEngineReason::OpticalFlowOff;
+			st.reasons = 1u << static_cast<int>(MotionEngineReason::OpticalFlowOff);
+			const Decision of = MotionEngine(st);
+			Assert::IsTrue(of.engaged, L"off with the camera fit affected: engaged");
+			Assert::AreEqual(std::string("motion engine off: optical flow is off (the matcher runs alone); camera fit take their non-motion path"),
+				of.reason);
+			st.reason = MotionEngineReason::NvofUnavailable;
+			st.reasons = 1u << static_cast<int>(MotionEngineReason::NvofUnavailable);
+			Assert::AreEqual(std::string("motion engine off: NVIDIA optical flow is not available; camera fit take their non-motion path"),
+				MotionEngine(st).reason, L"the start back-off gate names NVOF");
+			st.state = MotionEngineState::Degraded;
+			st.reason = MotionEngineReason::OpticalFlowOff;
+			st.reasons = 1u << static_cast<int>(MotionEngineReason::OpticalFlowOff);
+			Assert::IsFalse(MotionEngine(st).engaged, L"degraded by the setting alone: released (unchanged)");
+		}
+
+		// Bug hunt 35 #1: the vector producer restarts with a back-off instead of stopping for the
+		// session, and the stop is visible to every vector consumer while it waits.
+		TEST_METHOD(VectorProducerRestartBackOffAndEntry)
+		{
+			using MotionAhead::ProducerRecovery;
+			const unsigned long long first = ProducerRecovery::kFirstDelayMs, later = ProducerRecovery::kLaterDelayMs,
+				healthy = ProducerRecovery::kHealthyMs;
+			ProducerRecovery r;
+			Assert::IsFalse(r.Recovering());
+			Assert::AreEqual(first, static_cast<unsigned long long>(r.OnStopped(1000)));
+			Assert::IsTrue(r.Recovering());
+			Assert::AreEqual(first - 1000, static_cast<unsigned long long>(r.RemainingMs(2000)));
+			r.OnRestarted(6000);
+			Assert::IsFalse(r.Recovering());
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(r.RemainingMs(6000)));
+			// Failing again soon after the restart: the long wait, and it stays long.
+			Assert::AreEqual(later, static_cast<unsigned long long>(r.OnStopped(7000)));
+			r.OnRestarted(67000);
+			Assert::AreEqual(later, static_cast<unsigned long long>(r.OnStopped(67000 + healthy - 1)));
+			// A restart that ran healthy for the healthy interval forgives: the short wait again.
+			const uint64_t t = 200000;
+			r.OnRestarted(t);
+			Assert::AreEqual(first, static_cast<unsigned long long>(r.OnStopped(t + healthy)));
+			Assert::AreEqual(4u, r.Stops());
+			Assert::AreEqual(3u, r.Restarts());
+			// A stop that never restarted (no device) keeps growing the wait.
+			ProducerRecovery n;
+			n.OnStopped(0);
+			Assert::AreEqual(later, static_cast<unsigned long long>(n.OnStopped(first)));
+
+			const Decision off = VectorProducer(false, true, 1, "x");
+			Assert::IsFalse(off.engaged);
+			Assert::AreEqual(std::string("vector producer"), off.id);
+			Assert::IsFalse(VectorProducer(true, false, 3, "x").engaged);   // running again: released
+			const Decision on = VectorProducer(true, true, 2, "cannot create its textures");
+			Assert::IsTrue(on.engaged);
+			Assert::AreEqual(std::string("vector producer"), on.id);
+			Assert::IsTrue(Has(on, "cannot create its textures"));
+			Assert::IsTrue(Has(on, "restarting with back-off (stop 2)"));
+			FallbackStatus::Registry registry;
+			Assert::IsTrue(Sync(registry, on));
+			Assert::IsFalse(Sync(registry, on));   // the same stop: no heading churn
+			Assert::IsTrue(Sync(registry, VectorProducer(true, false, 2)));
+			Assert::IsFalse(registry.Engaged("vector producer"));
+		}
+
+		TEST_METHOD(VectorProducerBehindIsVisibleAndNeverSilent)
+		{
+			const Decision offNotWanted = VectorProducerBehind(false, true, 22.4, 16.7, 3);
+			Assert::IsFalse(offNotWanted.engaged);
+			Assert::AreEqual(std::string("vector producer behind"), offNotWanted.id);
+			Assert::IsFalse(VectorProducerBehind(true, false, 10.0, 16.7, 0).engaged);
+
+			const Decision on = VectorProducerBehind(true, true, 24.5, 16.7, 5);
+			Assert::IsTrue(on.engaged);
+			Assert::AreEqual(std::string("vector producer behind"), on.id);
+			Assert::IsTrue(Has(on, "vector producer: behind (service 24.5 ms > period 16.7 ms"));
+			Assert::IsTrue(Has(on, "5 late skipped, luma kept"));
+
+			FallbackStatus::Registry registry;
+			Assert::IsTrue(Sync(registry, on));
+			Assert::IsFalse(Sync(registry, on), L"idempotent sync does not churn");
+			Assert::IsTrue(Sync(registry, VectorProducerBehind(true, false, 12.0, 16.7, 5)));
+			Assert::IsFalse(registry.Engaged("vector producer behind"));
+		}
+
+		// Bug hunt 31 H3: a look-ahead worker exception is visible at once and released after a run of
+		// good batches (each batch retries on its own).
+		TEST_METHOD(LookAheadWorkerExceptionsAreVisibleThenRecover)
+		{
+			LookAheadFailures motion = MotionAheadWorker();
+			Assert::IsFalse(motion.Note(false).engaged);
+			const Decision failed = motion.Note(true, "bad allocation");
+			Assert::IsTrue(failed.engaged);
+			Assert::AreEqual(std::string("motion look-ahead"), failed.id);
+			Assert::IsTrue(Has(failed, "worker exception: bad allocation"));
+			for (int i = 0; i < 7; ++i)
+				Assert::IsTrue(motion.Note(false).engaged, L"held through seven good batches");
+			Assert::IsFalse(motion.Note(false).engaged, L"released after eight");
+			Assert::IsTrue(motion.Note(true).engaged);
+			Assert::IsTrue(motion.Note(false).engaged, L"a new failure restarts the count");
+			LookAheadFailures source = SourceResolutionWorker();
+			const Decision s = source.Note(true, "x");
+			Assert::AreEqual(std::string("source resolution look-ahead"), s.id);
+			Assert::IsTrue(Has(s, "resolution judged on arrival only"));
+			Assert::IsFalse(source.Note(false, std::string(), 1).engaged);
+		}
+
+		// Bug hunt 39 #6/#7: test and debug switches are visible outside a test harness; numbers
+		// from the environment are parsed strictly.
+		TEST_METHOD(DiagnosticOverridesAreVisibleAndNumbersStrict)
+		{
+			using namespace VpDiagnostics;
+			const wchar_t block[] = L"=C:=C:\\x\0PATH=C:\\Windows\0vp_test_adapter=Intel\0VP_DEBUG_PHASE_AB=1\0"
+				L"VP_CROP_TRACE_FRAMES=10\0VP_RAW_CAPTURE_PATH=D:\\raw\0VP_TEST_EMPTY=\0VP_DISABLE_AVX2=1\0"
+				L"VP_RENDERER_FILTER_LOG=x\0VP_TEST_ADAPTER=dup\0\0";
+			const std::vector<std::string> names = ScanEnvironmentBlock(block);
+			const std::vector<std::string> want = { "VP_DEBUG_PHASE_AB", "VP_DISABLE_AVX2", "VP_RAW_CAPTURE_PATH", "VP_TEST_ADAPTER" };
+			Assert::IsTrue(names == want, L"overrides only: no trace/log switches, no empty values, unique, sorted");
+			Assert::IsTrue(ScanEnvironmentBlock(nullptr).empty());
+			Assert::IsTrue(IsTestHarnessImage("testhost.exe") && IsTestHarnessImage("vstest.console.exe") &&
+				IsTestHarnessImage("TE.ProcessHost.exe"));
+			Assert::IsFalse(IsTestHarnessImage("VideoProcessor.exe"));
+			Assert::IsTrue(OverridesToShow(names, true).empty(), L"inside the harness: nothing shown");
+			Assert::AreEqual(std::string("diagnostic override active: VP_DEBUG_PHASE_AB, VP_DISABLE_AVX2, VP_RAW_CAPTURE_PATH, VP_TEST_ADAPTER"),
+				StatusLine(OverridesToShow(names, false)));
+			Assert::AreEqual(std::string(), StatusLine({}));
+			const Decision d = DiagnosticOverrides(names);
+			Assert::IsTrue(d.engaged);
+			Assert::AreEqual(std::string("diagnostic override"), d.id);
+			Assert::IsTrue(Has(d, "active: VP_DEBUG_PHASE_AB, "));
+			Assert::IsFalse(DiagnosticOverrides({}).engaged);
+			// This process is a test host: nothing to show whatever is set.
+			Assert::IsTrue(IsTestHarnessProcess());
+			Assert::IsTrue(OverridesToShow().empty());
+
+			double v = 0.0;
+			Assert::IsTrue(ParseStrictNumber(" 12.5 ", v));
+			Assert::AreEqual(12.5, v);
+			Assert::IsTrue(ParseStrictNumber("-1", v) && v == -1.0);
+			Assert::IsTrue(ParseStrictNumber("1e3", v) && v == 1000.0);
+			for (const char* bad : { "", " ", "nan", "NaN", "inf", "-inf", "infinity", "12abc", "0x10", "1e999", "1.2.3x", "--" })
+				Assert::IsFalse(ParseStrictNumber(bad, v), L"rejected");
+			Assert::AreEqual(7.0, StrictNumber("nan", 7.0, 0.0, 10.0), L"the fallback");
+			Assert::AreEqual(10.0, StrictNumber("1e30", 7.0, 0.0, 10.0), L"clamped, never an undefined cast");
+			Assert::AreEqual(0.0, StrictNumber("-5", 7.0, 0.0, 10.0));
+		}
+
+		TEST_METHOD(MotionConsumerDeviceFailuresAreVisibleWhileRecent)
+		{
+			// Group D audit D3: warp / interpolation failures are listed, timing reasons are not.
+			MotionConsumerFailures f;
+			Assert::IsFalse(f.Note(1000, nullptr).engaged);
+			Assert::IsFalse(f.Note(1100, "too late for the refresh").engaged);
+			Decision d = f.Note(1200, "interpolation failed");
+			Assert::IsTrue(d.engaged);
+			Assert::AreEqual(std::string("motion consumers"), d.id);
+			Assert::IsTrue(Has(d, "interpolation failed"));
+			Assert::IsTrue(Has(d, "source frame"));
+			Assert::IsTrue(f.Note(3000, nullptr).engaged);           // still recent
+			Assert::IsTrue(Has(f.Note(4000, "rendered warp failed"), "rendered warp failed"));
+			Assert::IsFalse(f.Note(9001, nullptr).engaged);          // 5 s without a failure
+			Assert::IsTrue(f.Note(9100, "warp failed").engaged);
+			Assert::IsFalse(f.Current(14100).engaged);
+		}
+
+		TEST_METHOD(CaptureUnboundIsVisibleAndReleased)
+		{
+			const FallbackCatalog::Decision on = FallbackCatalog::CaptureUnbound(true);
+			Assert::IsTrue(on.engaged);
+			Assert::AreEqual(std::string("capture extension"), on.id);
+			Assert::IsTrue(on.reason.find("CPU formatters") != std::string::npos);
+			const FallbackCatalog::Decision off = FallbackCatalog::CaptureUnbound(false);
+			Assert::IsFalse(off.engaged);
+			Assert::AreEqual(std::string("capture extension"), off.id);
+		}
+
+		TEST_METHOD(EarlyUploadRenderUploadsAreVisibleAboveTheShare)
+		{
+			FallbackCatalog::EarlyUploadRenderUploads f;
+			// Window 1 (0..2000 ms): 100 payloads, 1 late: at or below 5 %, and below the 2-frame floor.
+			for (int i = 0; i < 100; ++i)
+				Assert::IsFalse(f.Note(static_cast<unsigned long long>(i) * 20 + (i == 99 ? 100 : 0), i == 10, false, false).engaged);
+			// Window 2: 40 payloads, 3 late + 2 no slot + 1 waited: 5 of 40 > 5 %: engaged at the window's end.
+			FallbackCatalog::Decision d;
+			for (int i = 0; i < 40; ++i)
+				d = f.Note(2100 + static_cast<unsigned long long>(i) * 50 + (i == 39 ? 100 : 0), i < 3, i == 5 || i == 6, i == 9);
+			Assert::IsTrue(d.engaged);
+			Assert::AreEqual(std::string("early upload frames"), d.id);
+			Assert::IsTrue(d.reason.find("5 of 40 frames took the render upload (3 before the early upload started, 2 no slot), 1 waited") == 0,
+				std::wstring(d.reason.begin(), d.reason.end()).c_str());
+			// Still engaged between windows; released after a clean window.
+			Assert::IsTrue(f.Note(4300, false, false, false).engaged);
+			for (int i = 0; i < 50; ++i)
+				d = f.Note(4400 + static_cast<unsigned long long>(i) * 50, false, false, false);
+			Assert::IsFalse(d.engaged);
+			// Engaged again, then no eligible payloads for two windows: released by Current.
+			for (int i = 0; i < 10; ++i)
+				d = f.Note(7000 + static_cast<unsigned long long>(i) * 250, true, false, false);
+			Assert::IsTrue(d.engaged);
+			Assert::IsTrue(f.Current(10000).engaged);
+			Assert::IsFalse(f.Current(14000).engaged);
+		}
+
+		// Owner 2026-11-11 22:39 (doc 91:108): the motion compensation fallback row.
+		TEST_METHOD(DitherMotionCompensationRowHasAStableIdAndText)
+		{
+			const Decision on = DitherMotionCompensationOff(true, "a dropped frame");
+			Assert::AreEqual(std::string("dither motion compensation"), on.id);
+			Assert::IsTrue(on.engaged);
+			Assert::IsTrue(on.reason.find("dither: motion compensation off: a dropped frame") != std::string::npos);
+			Assert::IsTrue(DitherMotionCompensationOff(true, "").engaged && !DitherMotionCompensationOff(true, "").reason.empty());
+			const Decision off = DitherMotionCompensationOff(false, "x");
+			Assert::AreEqual(std::string("dither motion compensation"), off.id);
+			Assert::IsFalse(off.engaged);
+		}
+
+		TEST_METHOD(DitherVectorRowsHaveStableIdsAndTexts)
+		{
+			// W2-C8: the four automatic steps down of the sigma-delta's vector chain (motion.estimation DitherVectorSource.h).
+			const Decision matcher = DitherVectorsMatcherField(true);
+			const Decision onDemand = DitherVectorsOnDemand(true);
+			const Decision own = DitherVectorsOwnSearch(true, "no field for this pair");
+			const Decision unvalidated = DitherVectorsUnvalidated(true);
+			Assert::AreEqual(std::string("dither vectors matcher"), matcher.id);
+			Assert::AreEqual(std::string("dither vectors on demand"), onDemand.id);
+			Assert::AreEqual(std::string("dither vectors own search"), own.id);
+			Assert::AreEqual(std::string("dither vectors unvalidated"), unvalidated.id);
+			Assert::IsTrue(matcher.engaged && onDemand.engaged && own.engaged && unvalidated.engaged);
+			Assert::IsFalse(matcher.reason.empty());
+			Assert::IsFalse(onDemand.reason.empty());
+			Assert::IsFalse(own.reason.empty());
+			Assert::IsFalse(unvalidated.reason.empty());
+			// The own-search entry carries the reason it was passed.
+			Assert::IsTrue(own.reason.find("no field for this pair") != std::string::npos);
+
+			// Released: same ids, not engaged.
+			const Decision released[4] = { DitherVectorsMatcherField(false), DitherVectorsOnDemand(false),
+				DitherVectorsOwnSearch(false, "ignored"), DitherVectorsUnvalidated(false) };
+			const char* ids[4] = { "dither vectors matcher", "dither vectors on demand", "dither vectors own search",
+				"dither vectors unvalidated" };
+			for (int i = 0; i < 4; ++i)
+			{
+				Assert::AreEqual(std::string(ids[i]), released[i].id);
+				Assert::IsFalse(released[i].engaged);
+			}
+		}
+
+		// GEM-025(a) (G-T3): OcclusionMaskDisabled catalog decision and FallbackPlainText sentence.
+		TEST_METHOD(OcclusionMaskDisabledCatalogAndPlainText)
+		{
+			const Decision on = OcclusionMaskDisabled(true);
+			Assert::IsTrue(on.engaged);
+			Assert::AreEqual(std::string("occlusion mask"), on.id);
+			Assert::IsTrue(Has(on, "disabled by libplacebo"));
+			const Decision off = OcclusionMaskDisabled(false);
+			Assert::IsFalse(off.engaged);
+			Assert::AreEqual(std::string("occlusion mask"), off.id);
+			const std::string plain = FallbackPlainText::Sentence("occlusion mask");
+			Assert::IsFalse(plain.empty(), L"FallbackPlainText must define a plain sentence for occlusion mask");
+			Assert::IsTrue(plain.find("occlusion mask") != std::string::npos);
+		}
+
+		// W6-SEAL (PROD-H-02): MotionAheadP1Deferral catalog decision has stable id and clear reason.
+		TEST_METHOD(MotionAheadP1DeferralRowHasStableIdAndText)
+		{
+			const Decision on = MotionAheadP1Deferral(true, 42u, 4ull);
+			Assert::AreEqual(std::string("motion ahead P1"), on.id);
+			Assert::IsTrue(on.engaged);
+			Assert::IsTrue(Has(on, "42") && Has(on, "4"));
+			const Decision off = MotionAheadP1Deferral(false, 42u, 4ull);
+			Assert::AreEqual(std::string("motion ahead P1"), off.id);
+			Assert::IsFalse(off.engaged);
+		}
+	};
+}

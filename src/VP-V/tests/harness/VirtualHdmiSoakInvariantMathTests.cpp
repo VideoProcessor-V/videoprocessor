@@ -1,0 +1,994 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Standalone pure-CPU unit tests for VirtualHdmiSoakInvariants.h (MUST-6):
+//   - Zero graphics/device headers, zero Footage/Bench categories (runs in < 1 s in CPU CI).
+//   - Proves every pixel evaluator, transfer-curve helper, synthetic pattern generator, OLS leak
+//     regressor, and Phase 13 deterministic chaos planner passes on valid signals and deterministically
+//     fails on same-input negative controls (Rule 3).
+
+#include "pch.h"
+#include "CppUnitTest.h"
+
+#include <ConfigFile.h>
+#include <MainConfigSchema.h>
+#include <RendererProfileConfig.h>
+#include <UnifiedProfileRuntime.h>
+#include <VP-V/modules/control/config/VpvSidecarConfig.h>
+#include <VP-V/modules/drive/projector_control/SerialPort.h>
+#include <VP-V/tests/harness/VirtualHdmiSoakInvariants.h>
+
+#include <Windows.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+using namespace SoakInvariants;
+
+namespace
+{
+	// Helper: renders a P010 buffer analytically onto CapturedImage10 using exact bilinear chroma
+	// resampling with explicit vertical siting assumption (LEFT = +0.5 luma row, TOP_LEFT = 0.0).
+	CapturedImage10 RenderP010Analytically(const std::vector<uint8_t>& p010, int width, int height,
+		ChromaSitingKind assumedSiting, bool bt2020)
+	{
+		CapturedImage10 img;
+		img.width = width;
+		img.height = height;
+		img.rgb.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 3u, 0);
+		const uint16_t* yPlane = reinterpret_cast<const uint16_t*>(p010.data());
+		const uint16_t* uvPlane = reinterpret_cast<const uint16_t*>(
+			p010.data() + static_cast<size_t>(width) * static_cast<size_t>(height) * 2u);
+		const int cw = width / 2;
+		const int ch = height / 2;
+		const double offsetY = (assumedSiting == ChromaSitingKind::Left) ? 0.5 : 0.0;
+
+		auto sampleUv = [&](double lx, double ly, double& outCb, double& outCr) {
+			const double cx = ClampDouble(lx * 0.5, 0.0, static_cast<double>(cw - 1));
+			const double cy = ClampDouble((ly - offsetY) * 0.5, 0.0, static_cast<double>(ch - 1));
+			const int x0 = static_cast<int>(std::floor(cx));
+			const int y0 = static_cast<int>(std::floor(cy));
+			const int x1 = (std::min)(cw - 1, x0 + 1);
+			const int y1 = (std::min)(ch - 1, y0 + 1);
+			const double fx = cx - static_cast<double>(x0);
+			const double fy = cy - static_cast<double>(y0);
+			auto fetch = [&](int x, int y, int comp) -> double {
+				const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(cw) + static_cast<size_t>(x)) * 2u + static_cast<size_t>(comp);
+				return static_cast<double>(uvPlane[idx] >> 6);
+			};
+			const double cb0 = fetch(x0, y0, 0) * (1.0 - fx) + fetch(x1, y0, 0) * fx;
+			const double cb1 = fetch(x0, y1, 0) * (1.0 - fx) + fetch(x1, y1, 0) * fx;
+			const double cr0 = fetch(x0, y0, 1) * (1.0 - fx) + fetch(x1, y0, 1) * fx;
+			const double cr1 = fetch(x0, y1, 1) * (1.0 - fx) + fetch(x1, y1, 1) * fx;
+			outCb = cb0 * (1.0 - fy) + cb1 * fy;
+			outCr = cr0 * (1.0 - fy) + cr1 * fy;
+		};
+
+		for (int y = 0; y < height; ++y)
+		{
+			for (int x = 0; x < width; ++x)
+			{
+				const double y10 = static_cast<double>(yPlane[static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)] >> 6);
+				double cb10 = 512.0, cr10 = 512.0;
+				sampleUv(static_cast<double>(x), static_cast<double>(y), cb10, cr10);
+				double r = 0.0, g = 0.0, b = 0.0;
+				YCbCr10ToRgb10(y10, cb10, cr10, bt2020, true, r, g, b);
+				img.Set(x, y, ClampCode10(r), ClampCode10(g), ClampCode10(b));
+			}
+		}
+		return img;
+	}
+}
+
+namespace VideoProcessorTest
+{
+	TEST_CLASS(VirtualHdmiSoakInvariantMathTests)
+	{
+	public:
+		TEST_METHOD(SecantC0ContinuityAndCliffNegativeControl)
+		{
+			// Smooth C1 ramp with realistic 10-bit quantization rounding passes secant law |y(c+1)-y(c)| <= s_loc + 2.
+			std::array<double, 1024> smooth{};
+			for (int c = 0; c < 1024; ++c)
+			{
+				const double x = static_cast<double>(c) / 1023.0;
+				// Smooth shoulder curve with varying derivative up to ~1.5 codes/code
+				const double y = std::pow(x, 0.85) * 1023.0;
+				smooth[static_cast<size_t>(c)] = std::floor(y + 0.5);
+			}
+			const C0ContinuityResult ok = CheckC0TileGridSecantContinuity(smooth);
+			Assert::IsTrue(ok.passed, L"Smooth C1 quantized ramp must pass secant continuity");
+			Assert::IsTrue(ok.worstJump <= ok.worstSecantLimit);
+
+			// Negative control (Rule 3): inject a +4-code cliff at c = 940 (limited-white 1.0 boundary).
+			// With local slope ~1, s_loc + 2 == 3, so a +4-code cliff MUST fail deterministically!
+			std::array<double, 1024> cliff = smooth;
+			for (int c = 941; c < 1024; ++c)
+				cliff[static_cast<size_t>(c)] += 4.0;
+			const C0ContinuityResult bad = CheckC0TileGridSecantContinuity(cliff);
+			Assert::IsFalse(bad.passed, L"Negative control: +4-code cliff at white boundary must fail secant continuity");
+			Assert::AreEqual(940, bad.worstCode, L"Worst discontinuity must pinpoint c = 940");
+			Assert::IsTrue(bad.worstJump > bad.worstSecantLimit);
+
+			// L6 Negative control: 2-code split cliff (3+3 across adjacent codes 940->941->942 on a unit-slope ramp).
+			// Each single-code step is exactly 3.0 == s_loc + 2.0 (passes 1-code check alone!),
+			// while the 2-code jump is 6.0 > 2*1.0 + 3.0 = 5.0 and MUST be caught by the split-cliff check!
+			std::array<double, 1024> unitRamp{};
+			for (int c = 0; c < 1024; ++c)
+				unitRamp[static_cast<size_t>(c)] = static_cast<double>(c);
+			Assert::IsTrue(CheckC0TileGridSecantContinuity(unitRamp).passed, L"Linear unit ramp must pass C0 + split-cliff check");
+			std::array<double, 1024> splitCliff = unitRamp;
+			splitCliff[941] += 2.0; // step 940->941 = 3.0 (passes single-step bound 3.0)
+			for (int c = 942; c < 1024; ++c)
+				splitCliff[static_cast<size_t>(c)] += 4.0; // step 941->942 = 3.0; 2-code jump 940->942 = 6.0 > 5.0!
+			const C0ContinuityResult badSplit = CheckC0TileGridSecantContinuity(splitCliff);
+			Assert::IsFalse(badSplit.passed, L"L6 negative control: 3+3 split cliff must fail 2-code secant continuity");
+			Assert::IsTrue(badSplit.splitCliffFailed, L"L6 negative control: splitCliffFailed flag must be set");
+			Assert::AreEqual(940, badSplit.worstCode, L"L6 negative control: split cliff must pinpoint c = 940");
+
+			// Verify 2D tile grid generator & center-4x4 sampler round-trip all 1,024 codes accurately.
+			const int w = 512, h = 384;
+			const std::vector<uint8_t> tileP010 = BuildExtendedRangeTileGrid256x256(w, h, 0, false, 64, 64);
+			const CapturedImage10 tileImg = RenderP010Analytically(tileP010, w, h, ChromaSitingKind::Left, false);
+			const TileGridSamples sampled = SampleTileGrid256x256(tileImg, 64, 64, false);
+			// In-range limited [64..940] expands linearly to full [0..1023] with zero discontinuities.
+			const C0ContinuityResult tileC0 = CheckC0TileGridSecantContinuity(sampled.meanY, 66, 938);
+			Assert::IsTrue(tileC0.passed, L"2D 8x8 tile grid center-4x4 samples must satisfy C0 secant continuity");
+		}
+
+		TEST_METHOD(ChromaEdgeCentroidSitingAndMatrixNegativeControls)
+		{
+			const int w = 320, h = 240;
+
+			// 1. LEFT siting probe rendered with LEFT assumption -> center vertical centroid offset <= 0.15 px.
+			const std::vector<uint8_t> leftP010 = BuildChromaEdgeProbeP010(w, h, ChromaSitingKind::Left, false);
+			const CapturedImage10 leftMatched = RenderP010Analytically(leftP010, w, h, ChromaSitingKind::Left, false);
+			const RectInt centerStrip{ w / 2 - 16, h / 2 - 16, w / 2 + 16, h / 2 + 16 };
+			const CentroidResult cLeft = MeasureEdgeCentroidOffsetPx(leftMatched, centerStrip, true, false);
+			Assert::IsTrue(cLeft.valid, L"LEFT center edge centroid must be valid");
+			Assert::IsTrue(cLeft.cbOffsetPx <= 0.15 && cLeft.crOffsetPx <= 0.15,
+				L"Matched LEFT siting must align chroma within <= 0.15 px");
+
+			// 2. TOP_LEFT siting probe rendered with TOP_LEFT assumption -> <= 0.15 px.
+			const std::vector<uint8_t> topLeftP010 = BuildChromaEdgeProbeP010(w, h, ChromaSitingKind::TopLeft, true);
+			const CapturedImage10 topLeftMatched = RenderP010Analytically(topLeftP010, w, h, ChromaSitingKind::TopLeft, true);
+			const CentroidResult cTopLeft = MeasureEdgeCentroidOffsetPx(topLeftMatched, centerStrip, true, true);
+			Assert::IsTrue(cTopLeft.valid, L"TOP_LEFT center edge centroid must be valid");
+			Assert::IsTrue(cTopLeft.cbOffsetPx <= 0.15 && cTopLeft.crOffsetPx <= 0.15,
+				L"Matched TOP_LEFT siting must align chroma within <= 0.15 px");
+
+			// 3. Negative control (BLIND-SPOT-2): TOP_LEFT probe decoded as LEFT shifts vertical centroid by ~0.50 px!
+			const CapturedImage10 mismatched = RenderP010Analytically(topLeftP010, w, h, ChromaSitingKind::Left, true);
+			const CentroidResult cBad = MeasureEdgeCentroidOffsetPx(mismatched, centerStrip, true, true);
+			Assert::IsTrue(cBad.valid);
+			Assert::IsTrue(cBad.cbOffsetPx >= 0.35 && cBad.crOffsetPx >= 0.35,
+				L"Negative control: mismatched TOP_LEFT vs LEFT siting must shift centroid by ~0.50 px > 0.35 px");
+
+			// 4. BT.709 vs BT.2020 matrix check on saturated red patch (y in [0.70 H .. 0.82 H], x < W/3).
+			const int patchX = w / 6;
+			const int patchY = static_cast<int>(h * 0.76);
+			const double expectedR = 0.85 * 1023.0;
+			const double expectedG = 0.05 * 1023.0;
+			const double matchedErr709 = std::fabs(static_cast<double>(leftMatched.At(patchX, patchY, 0)) - expectedR) +
+				std::fabs(static_cast<double>(leftMatched.At(patchX, patchY, 1)) - expectedG);
+			Assert::IsTrue(matchedErr709 <= 6.0, L"Matched BT.709 matrix must recover red patch accurately");
+
+			// Negative control: decoding BT.2020 red patch with BT.709 matrix causes > 35-code error!
+			const CapturedImage10 wrongMatrix = RenderP010Analytically(topLeftP010, w, h, ChromaSitingKind::TopLeft, false);
+			const double wrongGreenErr = std::fabs(static_cast<double>(wrongMatrix.At(patchX, patchY, 1)) - expectedG);
+			Assert::IsTrue(wrongGreenErr > 35.0,
+				L"Negative control: BT.2020 decoded with BT.709 matrix must shift green by > 35 codes");
+
+			// 5. Analytical naive-rounding drift negative control for Phase 9 odd target (1920 -> 2561):
+			const double drift = NaiveRoundedChromaEdgeDriftPx(1920, 2561, 0.90);
+			Assert::IsTrue(drift >= 0.80,
+				L"Negative control: naive lround(960 * 2561/1920) must predict >= 0.80 px drift at 0.90 W");
+		}
+
+		TEST_METHOD(OlsSlopeRisingStepsAndLeakNegativeControl)
+		{
+			// 1. Flat 3,000-frame series with +-64 KiB (0.0625 MiB) WDDM page jitter passes OLS <= 0.005 MiB/100f.
+			std::vector<double> frames;
+			std::vector<double> flatVram;
+			for (int f = 0; f <= 3000; f += 20)
+			{
+				frames.push_back(static_cast<double>(f));
+				const double jitter = ((f / 20) % 2 == 0) ? 0.0625 : -0.0625;
+				flatVram.push_back(420.0 + jitter);
+			}
+			const double flatSlope = ComputeOlsSlopePer100Frames(frames, flatVram);
+			Assert::IsTrue(std::fabs(flatSlope) <= 0.005, L"Flat VRAM with 64 KiB jitter must pass <= 0.005 MiB/100f");
+			Assert::AreEqual(0, CountRisingSteps(flatVram, 0.5), L"64 KiB jitter must produce 0 rising steps > 0.5 MiB");
+
+			// 2. Negative control (Rule 3): +0.02 MiB/100f slow leak fails the 0.005 MiB/100f bound by 4x!
+			std::vector<double> leakyVram;
+			for (size_t i = 0; i < frames.size(); ++i)
+				leakyVram.push_back(420.0 + (frames[i] / 100.0) * 0.02);
+			const double leakSlope = ComputeOlsSlopePer100Frames(frames, leakyVram);
+			Assert::IsTrue(leakSlope > 0.019 && leakSlope < 0.021, L"OLS must recover exact +0.02 MiB/100f leak slope");
+			Assert::IsTrue(leakSlope > 0.005, L"Negative control: +0.02 MiB/100f leak must violate 0.005 MiB/100f ceiling");
+
+			// 3. Monotonic rising-steps negative control (+1.0 MiB per checkpoint).
+			std::vector<double> monotonicSteps = { 400.0, 401.0, 402.0, 403.0, 404.0, 405.0 };
+			Assert::AreEqual(5, CountRisingSteps(monotonicSteps, 0.5));
+
+			// 4. Timing percentile statistics check.
+			const TimingStats ts = ComputeTimingStats({ 10.0, 2.0, 8.0, 4.0, 6.0 });
+			Assert::AreEqual(size_t{ 5 }, ts.count);
+			Assert::AreEqual(6.0, ts.p50, 1e-6);
+			Assert::AreEqual(10.0, ts.maxMs, 1e-6);
+
+			// 5. B1 Negative control: concatenating heterogeneous 1080p (420 MiB) then 4K (680 MiB) legs with
+			//    ZERO actual leak produces a huge false-positive OLS slope (> 0.5 MiB/100f >> 0.005), proving
+			//    why Phase 13 must regress only homogeneous canonical active & post-close quiescent checkpoints!
+			std::vector<double> heteroFrames, heteroVram;
+			for (int f = 0; f <= 3000; f += 20)
+			{
+				heteroFrames.push_back(static_cast<double>(f));
+				heteroVram.push_back(f < 1500 ? 420.0 : 680.0);
+			}
+			const double heteroSlope = ComputeOlsSlopePer100Frames(heteroFrames, heteroVram);
+			Assert::IsTrue(heteroSlope > 5.0, L"B1 negative control: heterogeneous 1080p->4K mix must false-fail OLS");
+
+			// 6. B1 Rate-aware median latency ceiling: 23.976p allows ~310 ms (6 queued frames + 60 ms) vs 60p ~160 ms!
+			const double max23976 = RateAwareMaxMedianLatencyMs(24000, 1001);
+			const double max60 = RateAwareMaxMedianLatencyMs(60000, 1001);
+			Assert::IsTrue(max23976 > 300.0 && max23976 < 320.0, L"23.976p rate-aware ceiling should be ~310 ms");
+			Assert::IsTrue(max60 > 155.0 && max60 < 165.0, L"59.94p rate-aware ceiling should be ~160 ms");
+		}
+
+		TEST_METHOD(HighPassGrainStdBorderBleedBarOvershootAndDebandReduction)
+		{
+			// 1. High-pass grain std-dev recovery on calibrated synthetic grain (sigmaY=4.0 -> ~4.67 full-range codes).
+			const int w = 256, h = 256;
+			const std::vector<uint8_t> grainP010 = BuildGrainAndEdgeFrameP010(w, h, 12345ULL, 4.0, 3.0, 400, 0);
+			const CapturedImage10 grainImg = RenderP010Analytically(grainP010, w, h, ChromaSitingKind::Left, false);
+			const RectInt roi{ 32, 32, 224, 224 };
+			const GrainMetrics gm = MeasureHighPassGrainStd(grainImg, roi, false);
+			Assert::IsTrue(gm.sigmaY > 2.5 && gm.sigmaY < 7.0, L"High-pass grain estimator must recover synthetic luma grain");
+			Assert::IsTrue(gm.sigmaCb > 1.0 && gm.sigmaCr > 1.0, L"High-pass grain estimator must recover synthetic chroma grain");
+
+			// Negative control: 3x3 box-blurred image collapses high-pass grain std-dev by > 50%.
+			CapturedImage10 blurred = grainImg;
+			for (int y = 1; y < h - 1; ++y)
+			{
+				for (int x = 1; x < w - 1; ++x)
+				{
+					uint16_t avg[3] = {};
+					for (int c = 0; c < 3; ++c)
+					{
+						int sum = 0;
+						for (int dy = -1; dy <= 1; ++dy)
+							for (int dx = -1; dx <= 1; ++dx)
+								sum += grainImg.At(x + dx, y + dy, c);
+						avg[c] = static_cast<uint16_t>(sum / 9);
+					}
+					blurred.Set(x, y, avg[0], avg[1], avg[2]);
+				}
+			}
+			const GrainMetrics gmBlur = MeasureHighPassGrainStd(blurred, roi, false);
+			Assert::IsTrue(gmBlur.sigmaY < 0.45 * gm.sigmaY,
+				L"Negative control: spatial smoothing must collapse high-pass grain std-dev by > 55%");
+
+			// 2. Border bleed & bar overshoot negative controls.
+			CapturedImage10 scopeImg;
+			scopeImg.width = 128;
+			scopeImg.height = 128;
+			scopeImg.rgb.assign(128u * 128u * 3u, 0u);
+			for (int y = 32; y < 96; ++y)
+				for (int x = 0; x < 128; ++x)
+					scopeImg.Set(x, y, 800, 800, 800);
+			double barOv = 0.0, actUn = 0.0;
+			MeasureBarOvershoot(scopeImg, { 0, 26, 128, 32 }, { 0, 32, 128, 38 }, { 0, 48, 128, 80 }, false, barOv, actUn);
+			Assert::IsTrue(barOv <= 0.1 && actUn <= 0.1, L"Clean sharp scope border must have 0 overshoot/undershoot");
+			// Negative control: inject +18-code Lanczos ringing inside bar strip.
+			scopeImg.Set(64, 31, 18, 18, 18);
+			MeasureBarOvershoot(scopeImg, { 0, 26, 128, 32 }, { 0, 32, 128, 38 }, { 0, 48, 128, 80 }, false, barOv, actUn);
+			Assert::IsTrue(barOv >= 15.0, L"Negative control: +18-code bar overshoot must violate <= 2-code ceiling");
+
+			// 3. Deband staircase step reduction check + raw negative control.
+			const std::vector<uint8_t> stairP010 = BuildStaircaseDebandProbeP010(256, 192, 16);
+			const CapturedImage10 stairRaw = RenderP010Analytically(stairP010, 256, 192, ChromaSitingKind::Left, false);
+			const DebandStepResult rawMetrics = MeasureDebandStepMetrics(stairRaw, { 16, 16, 240, 112 }, 16, { 96, 140, 160, 180 }, false);
+			Assert::IsTrue(rawMetrics.stepY >= 1.8 && rawMetrics.sharpEdgeSlope >= 35.0,
+				L"Raw staircase probe must expose >= 1.8-code steps and >= 35-code sharp edge");
+			Assert::AreEqual(0.0, MeasureDebandStepReduction(rawMetrics.stepY, rawMetrics.stepY), 1e-6);
+			Assert::IsTrue(MeasureDebandStepReduction(rawMetrics.stepY, rawMetrics.stepY * 0.35) >= 0.60);
+		}
+
+		TEST_METHOD(AnamorphicBoxFwhmAspectAndPqTransferAccuracy)
+		{
+			// 1. Anamorphic 1.3333x stretched box passes <= 2% FWHM aspect check; 1.0x unstretched fails!
+			auto makeBoxImg = [](int boxW, int boxH) {
+				CapturedImage10 img;
+				img.width = 400;
+				img.height = 400;
+				img.rgb.assign(400u * 400u * 3u, 120u);
+				const int x0 = 200 - boxW / 2;
+				const int y0 = 200 - boxH / 2;
+				for (int y = y0; y < y0 + boxH; ++y)
+					for (int x = x0; x < x0 + boxW; ++x)
+						img.Set(x, y, 900, 900, 900);
+				return img;
+			};
+			const RectInt roi{ 40, 40, 360, 360 };
+			const BoxFwhmResult stretched = MeasureBoxFwhmAspect(makeBoxImg(120, 160), roi, false);
+			Assert::IsTrue(stretched.valid);
+			const double relErr = std::fabs((stretched.heightOverWidth / 1.3333333) - 1.0);
+			Assert::IsTrue(relErr <= 0.02, L"1.3333x stretched box must match target FWHM aspect within <= 2%");
+
+			// Negative control: unstretched 120x120 box violates 1.3333x aspect target by 25%!
+			const BoxFwhmResult unstretched = MeasureBoxFwhmAspect(makeBoxImg(120, 120), roi, false);
+			Assert::IsTrue(unstretched.valid);
+			Assert::IsTrue(std::fabs((unstretched.heightOverWidth / 1.3333333) - 1.0) > 0.20,
+				L"Negative control: unstretched 1.0x box must fail 1.3333x aspect target");
+
+			// 2. ST.2084 PQ round-trip across [10, 50, 100, 203, 400, 700, 1000] nits within <= 1%.
+			const double nitsSamples[] = { 10.0, 50.0, 100.0, 203.0, 400.0, 700.0, 1000.0 };
+			for (double nits : nitsSamples)
+			{
+				const double code = NitsToPq10Bit(nits);
+				const double back = Pq10BitToNits(code);
+				Assert::IsTrue(std::fabs(back - nits) <= nits * 0.01 + 1e-4,
+					L"ST.2084 PQ EOTF/OETF round-trip must hold within 1%");
+			}
+			Assert::AreEqual(1.0, Gamma10BitToLinear(1023.0, 2.4), 1e-6);
+			Assert::AreEqual(0.0, Gamma10BitToLinear(0.0, 2.4), 1e-6);
+
+			// 3. Cross-cut pixel diff evaluator check.
+			const CapturedImage10 a = makeBoxImg(64, 64);
+			CapturedImage10 b = a;
+			const DiffMetrics zeroDiff = MeasureMaxAbsAndMeanDiff(a, b, roi);
+			Assert::AreEqual(0.0, zeroDiff.maxAbsCode, 1e-6);
+			b.Set(200, 200, 905, 900, 900);
+			const DiffMetrics oneDiff = MeasureMaxAbsAndMeanDiff(a, b, roi);
+			Assert::AreEqual(5.0, oneDiff.maxAbsCode, 1e-6);
+		}
+
+		TEST_METHOD(Phase13ChaosRunPlanDeterminismAndCoverage)
+		{
+			// 1. Strict bit-exact determinism: identical (seed, runIndex) yields identical manifest JSON & config.
+			const uint64_t seed = 0x20261127CAFEBABEULL;
+			const ChaosRunPlan a = GenerateChaosRunPlan(seed, 63);
+			const ChaosRunPlan b = GenerateChaosRunPlan(seed, 63);
+			Assert::AreEqual(a.ToManifestJson(), b.ToManifestJson(),
+				L"Phase 13 GenerateChaosRunPlan must be 100% deterministic for identical (seed, runIndex)");
+			Assert::AreEqual(a.BuildConfigText(), b.BuildConfigText(),
+				L"Phase 13 generated config text must be 100% deterministic");
+
+			// Negative control: different runIndex produces a distinct plan.
+			const ChaosRunPlan c = GenerateChaosRunPlan(seed, 64);
+			Assert::AreNotEqual(a.ToManifestJson(), c.ToManifestJson(),
+				L"Adjacent Phase 13 run indices must generate distinct randomized plans");
+
+			// 2. Coverage across 64 runs: every format, transfer, aspect, event kind, and feature flag is exercised,
+			//    and every generated plan respects hard validity invariants (DV strictly R210/BGRA, SDR tone shape only on SDR).
+			std::set<int> formats, transfers, aspects, events;
+			int sawDeband = 0, sawDejudder = 0, sawAppearance = 0, sawLed = 0, sawRenderAhead = 0, sawOrigToggle = 0;
+			for (uint64_t run = 0; run < 64; ++run)
+			{
+				const ChaosRunPlan p = GenerateChaosRunPlan(seed, run);
+				formats.insert(static_cast<int>(p.format));
+				transfers.insert(static_cast<int>(p.transfer));
+				aspects.insert(static_cast<int>(p.aspect));
+				if (p.features.debandVp) ++sawDeband;
+				if (p.features.dejudderOn) ++sawDejudder;
+				if (p.features.appearanceOn) ++sawAppearance;
+				if (p.features.ledDrive) ++sawLed;
+				if (p.features.renderAhead) ++sawRenderAhead;
+				if (p.features.liveOriginalToggle) ++sawOrigToggle;
+
+				// Validity invariants
+				if (p.format == ChaosFormat::R210DvTunnel || p.format == ChaosFormat::BgraDvTunnel)
+					Assert::IsTrue(p.transfer == ChaosTransfer::DvTunnel, L"DV tunnel format must pair with DvTunnel transfer");
+				else
+					Assert::IsTrue(p.transfer != ChaosTransfer::DvTunnel, L"Non-DV format must not pair with DvTunnel transfer");
+				if (p.features.sdrToneShape)
+					Assert::IsTrue(p.transfer == ChaosTransfer::Sdr709, L"sdr_tone_shape must only activate on SDR");
+				if (p.features.dvTrims)
+					Assert::IsTrue(p.transfer == ChaosTransfer::DvTunnel, L"dv_trims must only activate on DV tunnel");
+				Assert::IsTrue(p.events.size() >= 3u, L"Every Phase 13 run must inject >= 3 chaos events");
+				for (size_t i = 0; i < p.events.size(); ++i)
+				{
+					events.insert(static_cast<int>(p.events[i].kind));
+					if (i > 0)
+						Assert::IsTrue(p.events[i].atFrame >= p.events[i - 1].atFrame,
+							L"Chaos event timeline must be sorted chronologically");
+				}
+			}
+			Assert::AreEqual(size_t{ 5 }, formats.size(), L"64 Phase 13 runs must cover all 5 formats");
+			Assert::AreEqual(size_t{ 4 }, transfers.size(), L"64 Phase 13 runs must cover all 4 transfer types");
+			Assert::AreEqual(size_t{ 4 }, aspects.size(), L"64 Phase 13 runs must cover all 4 aspect/resolution modes");
+			Assert::AreEqual(size_t{ 9 }, events.size(), L"64 Phase 13 runs must cover all 9 chaos event kinds");
+			Assert::IsTrue(sawDeband > 0 && sawDejudder > 0 && sawAppearance > 0 && sawLed > 0 && sawRenderAhead > 0 && sawOrigToggle > 0,
+				L"64 Phase 13 runs must exercise all randomized VP-V feature toggles");
+		}
+
+		TEST_METHOD(ModuleProbeRegistryCompletenessAndSlotIntegrity)
+		{
+			const auto& probes = DefaultModuleProbes();
+			Assert::IsTrue(probes.size() >= 23u, L"DefaultModuleProbes must cover all >= 23 Wave 2-3 modules");
+			std::set<int> seenIds;
+			for (const SoakModuleProbe& p : probes)
+			{
+				Assert::IsTrue(p.slotId != PipelineSlots::Id::Count, L"Every probe must reference a valid PipelineSlots::Id");
+				const PipelineSlots::Info& info = PipelineSlots::Get(p.slotId);
+				Assert::AreEqual(std::string(info.name), std::string(p.slotName),
+					L"Probe slotName must match PipelineSlots::Get(slotId).name exactly");
+				Assert::IsTrue(seenIds.insert(static_cast<int>(p.slotId)).second,
+					L"Duplicate PipelineSlots::Id in DefaultModuleProbes");
+			}
+		}
+
+		TEST_METHOD(LumaOnlyEdgeCentroidAndPerPixelMinNegativeControls)
+		{
+			// 1. BLOCKER-1: MeasureLumaEdgeCentroidPx recovers exact parabolic pan edge on flat-chroma P010
+			//    even where MeasureEdgeCentroidOffsetPx returns valid == false due to flat Cb=Cr=512!
+			const int w = 640, h = 360;
+			const int frameIdx = 7;
+			const std::vector<uint8_t> panP010 = Build4kAcceleratingPanP010(w, h, frameIdx, 10.0, 1.2);
+			const CapturedImage10 panImg = RenderP010Analytically(panP010, w, h, ChromaSitingKind::Left, false);
+			const double expectedX = ParabolicPanEdgeX(w, static_cast<double>(frameIdx), 10.0, 1.2);
+			const int sx = static_cast<int>(std::llround(expectedX));
+			const RectInt strip{ (std::max)(0, sx - 24), (h * 900) / 2160, (std::min)(w, sx + 24), (h * 1260) / 2160 };
+
+			// Negative control: chroma-dependent centroid fails on flat neutral chroma
+			const CentroidResult chromaDep = MeasureEdgeCentroidOffsetPx(panImg, strip, false, false);
+			Assert::IsFalse(chromaDep.valid, L"Neutral flat chroma must return valid==false in chroma-offset evaluator");
+
+			// Luma-only evaluator succeeds with subpixel accuracy <= 0.15 px (well inside <= 0.35 px budget)
+			const LumaCentroidResult lumaC = MeasureLumaEdgeCentroidPx(panImg, strip, false, false);
+			Assert::IsTrue(lumaC.valid, L"MeasureLumaEdgeCentroidPx must succeed on flat-chroma pan bar");
+			Assert::IsTrue(std::fabs(lumaC.centroidPx - expectedX) <= 0.15,
+				L"MeasureLumaEdgeCentroidPx must track clean-band ParabolicPanEdgeX within <= 0.15 px");
+
+			// 2. HIGH-5: Per-pixel min detects single-column WTW-edge BTB inversion missed by ROI mean!
+			CapturedImage10 edgeImg;
+			edgeImg.width = 64; edgeImg.height = 32;
+			edgeImg.rgb.assign(64u * 32u * 3u, 800u);
+			// Inject a 1-column BTB inversion (code 0) right at boundary x = 47 while mean stays ~775
+			for (int y = 0; y < 32; ++y)
+				edgeImg.Set(47, y, 0, 0, 0);
+			const double meanVal = MeasureMeanLuma10(edgeImg, { 0, 0, 48, 32 }, false);
+			const int minRgb = MeasureMinRgbCode10(edgeImg, { 40, 0, 48, 32 });
+			const double minY = MeasureMinLumaCode10(edgeImg, { 40, 0, 48, 32 }, false);
+			Assert::IsTrue(meanVal > 700.0, L"ROI mean masks a single inverted boundary column");
+			Assert::AreEqual(0, minRgb, L"Per-pixel min RGB must pinpoint boundary BTB inversion");
+			Assert::IsTrue(minY <= 0.5, L"Per-pixel min luma must pinpoint boundary BTB inversion");
+
+			// Analytical negative control (DELTA-HIGH-3): exact SDR tone shape.glsl:115-162 unclamped numerator
+			// on isolated 1x1 magenta (1.0, 0.0, 1.0) surrounded by WTW white (1.0956) at gamma 2.4 goes negative!
+			const double surroundLin = std::pow(1.095605, 2.4);
+			const double unclampedNum = AnalyticalUnclampedSdrRecoveryNumerator(
+				1.0, 0.0, 1.0, surroundLin, 0.50, 1.0, 0.0, 2.0);
+			Assert::IsTrue(unclampedNum < -0.01,
+				L"Un-clamped SDR tone shape recovery=2.0 on isolated magenta next to WTW white must invert below 0.0");
+			const std::vector<uint8_t> btbR12L = BuildSdrRecoveryBtbProbeR12L(128, 128, 16, 16, 64, 64);
+			Assert::AreEqual(R12LRowBytes(128) * 128u, btbR12L.size(),
+				L"BuildSdrRecoveryBtbProbeR12L must produce exact 12-bit R12L frame byte count");
+
+			// 3. Dedicated dark-bleed probe, P210 asymmetric highlight probe, and synthetic non-identity .cube LUT.
+			const std::vector<uint8_t> darkP010 = BuildDarkBorderBleedProbeP010(128, 128, 76);
+			Assert::AreEqual(P010FrameBytes(128, 128), darkP010.size());
+			const std::vector<uint8_t> asymP210 = BuildAsymmetricHighlightGrainP210(128, 128, 42ULL, 0, 0, 128, 112);
+			Assert::AreEqual(P210FrameBytes(128, 128), asymP210.size());
+			const std::string cubeLut = BuildSyntheticNonIdentityCubeLutText(17);
+			Assert::IsTrue(cubeLut.find("LUT_3D_SIZE 17") != std::string::npos);
+			Assert::IsTrue(cubeLut.size() > 100000u);
+		}
+
+		TEST_METHOD(Sinusoidal4kPanLooInnovationAndPhysicalBacklightModel)
+		{
+			// 1. DELTA-BLOCKER-4 negative control: quadratic parabolic pan has ZERO 2nd-difference LOO innovation!
+			{
+				const double dm1 = ParabolicPanEdgeX(3840, 15.0, 10.0, 1.2) - ParabolicPanEdgeX(3840, 14.0, 10.0, 1.2);
+				const double d0 = ParabolicPanEdgeX(3840, 16.0, 10.0, 1.2) - ParabolicPanEdgeX(3840, 15.0, 10.0, 1.2);
+				const double dp1 = ParabolicPanEdgeX(3840, 17.0, 10.0, 1.2) - ParabolicPanEdgeX(3840, 16.0, 10.0, 1.2);
+				const double quadLoo = std::fabs(d0 - 0.5 * (dm1 + dp1));
+				Assert::IsTrue(quadLoo < 1e-9, L"Quadratic pan LOO innovation must be identically 0.0 px");
+			}
+
+			// 2. DELTA-BLOCKER-4 sinusoidal pan: peak LOO innovation sits strictly inside (0.75, 1.84) px!
+			const double sinLoo16 = SinusoidalPanLooInnovationPx(16);
+			Assert::IsTrue(sinLoo16 > 0.75 && sinLoo16 < 1.84,
+				L"Sinusoidal 4K pan LOO innovation at k=16 must sit strictly inside Pod 1 HIGH-2 (0.75, 1.84) px window");
+			const int w = 640, h = 360;
+			const std::vector<uint8_t> sinP010 = Build4kSinusoidalPanP010(w, h, 8, 120.0, 12.0, 24.0, 16.0);
+			const CapturedImage10 sinImg = RenderP010Analytically(sinP010, w, h, ChromaSitingKind::Left, false);
+			const double expectedX = SinusoidalPanEdgeX(8.0, 120.0, 12.0, 24.0, 16.0);
+			const int sx = static_cast<int>(std::llround(expectedX));
+			const RectInt strip{ (std::max)(0, sx - 24), (h * 900) / 2160, (std::min)(w, sx + 24), (h * 1260) / 2160 };
+			const LumaCentroidResult cSin = MeasureLumaEdgeCentroidPx(sinImg, strip, false, false);
+			Assert::IsTrue(cSin.valid && std::fabs(cSin.centroidPx - expectedX) <= 0.15,
+				L"MeasureLumaEdgeCentroidPx must recover sinusoidal pan edge within <= 0.15 px");
+
+			// 3. DELTA-BLOCKER-3 independent physical backlight model: synced (-84 ms lead) vs unsynced (0 ms lead)!
+			const std::vector<WireLpwEvent> syncedCmds = { { 100.0, 100 }, { 1000.0 - 84.0, 255 } };
+			const std::vector<WireLpwEvent> unsyncedCmds = { { 100.0, 100 }, { 1000.0, 255 } };
+			const double ledSynced = EvaluatePhysicalBacklightFraction(syncedCmds, 255, 255, 1000.0, 84.0, 0.0);
+			const double ledUnsynced = EvaluatePhysicalBacklightFraction(unsyncedCmds, 255, 255, 1000.0, 84.0, 0.0);
+			Assert::AreEqual(1.0, ledSynced, 1e-6,
+				L"Pre-sent wire LPW1 command (t_cut - 84 ms) must land at full 1.00 backlight at t_cut");
+			Assert::IsTrue(std::fabs(ledUnsynced - (100.0 / 255.0)) < 1e-6 && (1.0 - ledUnsynced) > 0.40,
+				L"Negative control: unsynced wire LPW1 command at t_cut must still lag at dimmed floor (> 40% error)");
+		}
+
+		TEST_METHOD(AllGeneratedUnifiedConfigsPassTargetModelSchema)
+		{
+			char tempDir[MAX_PATH] = {};
+			GetTempPathA(MAX_PATH, tempDir);
+			const std::string basePrefix = std::string(tempDir) + "vp-soak-schema-cpu-" +
+				std::to_string(GetCurrentProcessId());
+			const std::string hostCfgPath = basePrefix + "-host.cfg";
+			const std::string vpvCfgPath = basePrefix + "-vpv.cfg";
+			struct CleanupGuard {
+				std::string hostP, vpvP;
+				~CleanupGuard() { DeleteFileA(hostP.c_str()); DeleteFileA(vpvP.c_str()); }
+			} cleanup{ hostCfgPath, vpvCfgPath };
+
+			auto validateText = [&](const std::string& text, std::string& outErr) -> bool {
+				std::string hostText, vpvText;
+				std::string currentHeader, currentNorm;
+				bool hostHeaderEmitted = false, vpvHeaderEmitted = false;
+				std::istringstream in(text);
+				std::string line;
+				while (std::getline(in, line))
+				{
+					if (!line.empty() && line.back() == '\r')
+						line.pop_back();
+					const std::string trimmed = ConfigFile::Trim(line);
+					if (trimmed.empty() || trimmed[0] == '#')
+						continue;
+					if (trimmed.size() >= 2 && trimmed.front() == '[' && trimmed.back() == ']')
+					{
+						currentHeader = trimmed;
+						currentNorm = ConfigFile::NormalizeName(trimmed.substr(1, trimmed.size() - 2));
+						hostHeaderEmitted = false;
+						vpvHeaderEmitted = false;
+						continue;
+					}
+					const size_t sep = trimmed.find_first_of(":=");
+					bool toVpv = Vpv::SidecarConfig::IsVpvOwnedSection(currentNorm);
+					if (!toVpv && sep != std::string::npos)
+					{
+						const std::string normKey = ConfigFile::NormalizeName(trimmed.substr(0, sep));
+						const std::string rawVal = ConfigFile::Trim(trimmed.substr(sep + 1));
+						toVpv = Vpv::SidecarConfig::IsVpvOwnedKey(currentNorm, normKey, rawVal);
+					}
+					if (toVpv)
+					{
+						if (!vpvHeaderEmitted && !currentHeader.empty())
+						{
+							vpvText += currentHeader + "\n";
+							vpvHeaderEmitted = true;
+						}
+						vpvText += line + "\n";
+					}
+					else
+					{
+						if (!hostHeaderEmitted && !currentHeader.empty())
+						{
+							hostText += currentHeader + "\n";
+							hostHeaderEmitted = true;
+						}
+						hostText += line + "\n";
+					}
+				}
+				{
+					std::ofstream out(hostCfgPath, std::ios::trunc | std::ios::binary);
+					out << hostText;
+				}
+				ConfigFile cfg;
+				if (!cfg.Load(hostCfgPath, ConfigFile::ReadPolicy::Fresh))
+				{
+					outErr = "ConfigFile::Load failed on host config";
+					return false;
+				}
+				if (!MainConfigSchema::Validate(cfg, outErr))
+					return false;
+				RendererProfileConfig::Model model;
+				if (!RendererProfileConfig::Read(cfg, model, outErr))
+					return false;
+				if (!model.warnings.empty())
+				{
+					outErr = "warning: " + model.warnings.front();
+					return false;
+				}
+				UnifiedProfileRuntime::Runtime runtime;
+				if (!runtime.Initialize(cfg, {}, outErr))
+					return false;
+				if (!vpvText.empty())
+				{
+					{
+						std::ofstream out(vpvCfgPath, std::ios::trunc | std::ios::binary);
+						out << vpvText;
+					}
+					ConfigFile vpvCfg;
+					if (!vpvCfg.Load(vpvCfgPath, ConfigFile::ReadPolicy::Fresh))
+					{
+						outErr = "ConfigFile::Load failed on vpv sidecar config";
+						return false;
+					}
+					if (!Vpv::SidecarConfig::ValidateVpvConfig(vpvCfg, outErr))
+						return false;
+				}
+				return true;
+			};
+
+			std::string err;
+			// 1. Validate ALL 24 DefaultModuleProbes() (both ON and OFF configurations)!
+			const auto& probes = DefaultModuleProbes();
+			for (const SoakModuleProbe& probe : probes)
+			{
+				SoakProfileSections onSec = probe.sectionsOn;
+				SoakProfileSections offSec = probe.sectionsOff;
+				if (probe.slotId == PipelineSlots::Id::OutputCalibrationLut)
+				{
+					const std::string calBlock =
+						"calibration_lut_enabled: true\n"
+						"calibration_lut_bt709: soak_test.cube\n"
+						"calibration_lut_p3_d65: soak_test.cube\n"
+						"calibration_lut_bt2020: soak_test.cube\n";
+					onSec.color += calBlock;
+					offSec.color += calBlock;
+				}
+				const std::string cap = (probe.signal == ProbeSignalKind::DvTunnelR210 &&
+					probe.slotId != PipelineSlots::Id::InputCapture) ? "standard" : "gpu";
+				Assert::IsTrue(validateText(onSec.Build(cap, true), err),
+					(std::wstring(L"Probe ON rejected: ") + std::wstring(probe.slotName, probe.slotName + std::strlen(probe.slotName)) +
+						L" -> " + std::wstring(err.begin(), err.end())).c_str());
+				Assert::IsTrue(validateText(offSec.Build(cap, true), err),
+					(std::wstring(L"Probe OFF rejected: ") + std::wstring(probe.slotName, probe.slotName + std::strlen(probe.slotName)) +
+						L" -> " + std::wstring(err.begin(), err.end())).c_str());
+			}
+
+			// 2. Validate ALL 64 Phase 13 ChaosRunPlan::BuildConfigText() configs!
+			const uint64_t seed = 0x20261127CAFEBABEULL;
+			for (uint64_t run = 0; run < 64; ++run)
+			{
+				const ChaosRunPlan plan = GenerateChaosRunPlan(seed, run);
+				const bool isDv = (plan.format == ChaosFormat::R210DvTunnel || plan.format == ChaosFormat::BgraDvTunnel);
+				Assert::IsTrue(validateText(plan.BuildConfigText(isDv ? "standard" : "gpu"), err),
+					(std::wstring(L"ChaosRunPlan ") + std::to_wstring(run) + L" rejected: " +
+						std::wstring(err.begin(), err.end())).c_str());
+			}
+
+			// 3. Validate representative Phase 7-12 special configs (NLS, base blanking, LED queue, R12L gamma, Original w/ VP-V keys).
+			{
+				SoakProfileSections nlsSec = MakeProbeSec("temporal_dither: sigma_delta\n", "", "automatic_crop: true\n",
+					"", "", "", "dither_need: auto\n", "",
+					"[shader.nls.standard]\nwhen: $source_rate > 0\nshader_type: nls\nglsl_file: NLS.glsl\n");
+				Assert::IsTrue(validateText(nlsSec.Build("gpu", true), err),
+					(std::wstring(L"NLS config rejected: ") + std::wstring(err.begin(), err.end())).c_str());
+
+				SoakProfileSections baseBlankSec = MakeProbeSec("");
+				baseBlankSec.base += "blank_left: 48\nblank_bottom: 24\n";
+				Assert::IsTrue(validateText(baseBlankSec.Build("gpu", true), err),
+					(std::wstring(L"Base blanking config rejected: ") + std::wstring(err.begin(), err.end())).c_str());
+
+				const std::string ledCutExtra = LoopbackBarcoProjectorSection(84, 0, 200) +
+					"dmd_clip_cntr: 74\n"
+					"[led_drive.default]\nenabled: true\nmode: compensate\nsoftware_first: false\n"
+					"cntr_assist: true\ncntr_assist_max: 74\ncntr_pair_predict: false\nshaped_recovery: false\n"
+					"gamma_boost: 2.4\nled_floor: 100\nhighlight_percentile: 90.0\n"
+					"rate_min_down: 2000\nrate_max_down: 5000\nrate_min_up: 2000\nrate_max_up: 5000\nhighlight_release_ms: 0\n"
+					"[vpv.camera]\ncamera_model: on\n";
+				Assert::IsTrue(ledCutExtra.find("port: COM256\n") != std::string::npos,
+					L"L4: LoopbackBarcoProjectorSection must use COM256 (never low COM1..COM9)");
+				SoakProfileSections ledCutSec = MakeProbeSec(
+					"sdr_tone_shape: knee\nsdr_knee_start: 0.99\nsdr_knee_strength: 1.0\nsdr_contrast_recovery: 2.0\n",
+					"", "", "output_gamma: 2.4\n", "", "target_latency_ms: 270\nlow_latency_path: off\n",
+					"", "", ledCutExtra.c_str());
+				Assert::IsTrue(validateText(ledCutSec.Build("gpu", true), err),
+					(std::wstring(L"LED/SDR/Queue config rejected: ") + std::wstring(err.begin(), err.end())).c_str());
+
+				SoakProfileSections btbNoSkelSec = MakeProbeSec(
+					"preserve_extended_range: on\nextended_range_more_cases: on\nfbo_float32: on\n"
+					"sdr_tone_shape: knee\nsdr_knee_start: 0.50\nsdr_knee_strength: 1.0\nsdr_contrast_recovery: 2.0\n",
+					"", "", "output_gamma: 2.4\n", "", "",
+					"frame_analysis_store: off\n", "analysis_lane: off\n");
+				Assert::IsTrue(validateText(btbNoSkelSec.Build("gpu", false), err),
+					(std::wstring(L"BTB no-skeleton config rejected: ") + std::wstring(err.begin(), err.end())).c_str());
+			}
+
+			// 4. Negative controls (DELTA-BLOCKER-1 & DELTA-HIGH-4): prove every prior schema violation fails!
+			const std::vector<std::pair<const char*, std::string>> badConfigs = {
+				{ "dithering in input", "[general]\npersist_profile_selection: false\n[vprenderer.input.soak]\nwhen: $source_rate > 0\ndithering: off\n" },
+				{ "deband in input", "[general]\npersist_profile_selection: false\n[vprenderer.input.soak]\nwhen: $source_rate > 0\ndeband: off\n" },
+				{ "automatic_crop in input", "[general]\npersist_profile_selection: false\n[vprenderer.input.soak]\nwhen: $source_rate > 0\nautomatic_crop: true\n" },
+				{ "calibration_lut in input", "[general]\npersist_profile_selection: false\n[vprenderer.input.soak]\nwhen: $source_rate > 0\ncalibration_lut_enabled: true\n" },
+				{ "target_latency_ms in input", "[general]\npersist_profile_selection: false\n[vprenderer.input.soak]\nwhen: $source_rate > 0\ntarget_latency_ms: 120\n" },
+				{ "sdr_knee_start=1.0", "[general]\npersist_profile_selection: false\n[vprenderer.input.soak]\nwhen: $source_rate > 0\nsdr_knee_start: 1.0\n" },
+				{ "gamma_boost=0.15", "[general]\npersist_profile_selection: false\n[led_drive.default]\nenabled: true\ngamma_boost: 0.15\n" },
+				{ "unknown_test_key in led_drive", "[general]\npersist_profile_selection: false\n[led_drive.default]\nenabled: true\nunknown_test_key: invalid\n" },
+				{ "shader.nls type=single", "[general]\npersist_profile_selection: false\n[shader.nls]\ntype: single\n[shader.nls.standard]\nwhen: $source_rate > 0\nshader_type: nls\nglsl_file: NLS.glsl\n" }
+			};
+			for (const auto& bc : badConfigs)
+			{
+				Assert::IsFalse(validateText(bc.second, err),
+					(std::wstring(L"Negative control unexpectedly passed schema validation: ") +
+						std::wstring(bc.first, bc.first + std::strlen(bc.first))).c_str());
+			}
+		}
+
+		// H6: Embedded 18-patch verification strip & P210 fade/letterbox helpers + negative controls.
+		TEST_METHOD(SoakVerificationStripAndP210HelpersWithNegativeControls)
+		{
+			const int w = 1280, h = 720;
+			std::vector<uint8_t> p010 = BuildGrainAndEdgeFrameP010(w, h, 0xABCDULL, 2.0, 1.5);
+			EmbedSoakVerificationStripP010(p010, w, h);
+			const CapturedImage10 cleanImg = RenderP010Analytically(p010, w, h, ChromaSitingKind::Left, false);
+
+			const SoakStripResult ok = EvaluateSoakVerificationStrip(cleanImg, w, h, false, false);
+			Assert::IsTrue(ok.valid && ok.Passed(), L"Clean embedded 18-patch P010 verification strip must pass");
+			Assert::IsTrue(ok.rampSpan >= 900.0, L"Clean 10-bit ramp span should cover full [0..1023]");
+
+			// Negative control 1 (inverted ramp): flip strip horizontally -> monotonicPassed MUST fail!
+			CapturedImage10 inverted = cleanImg;
+			const int patchW = (std::max)(16, (w / 64) & ~1);
+			const int patchH = (std::max)(24, (h / 32) & ~1);
+			const int xStart = (w / 4) & ~1;
+			const int yStart = (h / 4) & ~1;
+			for (int y = yStart; y < yStart + patchH; ++y)
+			{
+				for (int p = 0; p < kSoakStripPatches; ++p)
+				{
+					const uint16_t invCode = static_cast<uint16_t>((kSoakStripPatches - 1 - p) * 55);
+					for (int dx = 0; dx < patchW; ++dx)
+						inverted.Set(xStart + p * patchW + dx, y, invCode, invCode, invCode);
+				}
+			}
+			const SoakStripResult invRes = EvaluateSoakVerificationStrip(inverted, w, h, false, false);
+			Assert::IsFalse(invRes.Passed(), L"Negative control: inverted verification strip must fail");
+			Assert::IsFalse(invRes.monotonicPassed, L"Negative control: inverted strip must fail monotonicity");
+
+			// Negative control 2 (collapsed ramp): uniform flat grey -> monotonicPassed MUST fail (span < 350)!
+			CapturedImage10 flat = cleanImg;
+			for (int y = yStart; y < yStart + patchH; ++y)
+				for (int x = xStart; x < xStart + kSoakStripPatches * patchW; ++x)
+					flat.Set(x, y, 300, 300, 300);
+			const SoakStripResult flatRes = EvaluateSoakVerificationStrip(flat, w, h, false, false);
+			Assert::IsFalse(flatRes.Passed(), L"Negative control: collapsed flat strip must fail");
+			Assert::IsTrue(flatRes.rampSpan < 5.0);
+
+			// Negative control 3 (huge discontinuity cliff): step > 3*meanStep + 80 -> secantPassed MUST fail!
+			CapturedImage10 cliff = cleanImg;
+			for (int y = yStart; y < yStart + patchH; ++y)
+			{
+				for (int p = 0; p < kSoakStripPatches; ++p)
+				{
+					const uint16_t code = (p < 9) ? 100u : 900u;
+					for (int dx = 0; dx < patchW; ++dx)
+						cliff.Set(xStart + p * patchW + dx, y, code, code, code);
+				}
+			}
+			const SoakStripResult cliffRes = EvaluateSoakVerificationStrip(cliff, w, h, false, false);
+			Assert::IsFalse(cliffRes.secantPassed, L"Negative control: 800-code step cliff must fail secant check");
+			// HIGH-4: With checkUniformSecant=false (PQ->SDR mode), steep monotonic curve passes while inverted still fails!
+			const SoakStripResult pqModeCliff = EvaluateSoakVerificationStrip(cliff, w, h, false, false, false);
+			Assert::IsTrue(pqModeCliff.Passed(), L"HIGH-4: checkUniformSecant=false permits steep monotonic PQ->SDR curve");
+			Assert::IsFalse(EvaluateSoakVerificationStrip(inverted, w, h, false, false, false).Passed(),
+				L"HIGH-4 negative control: inverted strip must still fail when checkUniformSecant=false");
+			// HIGH-4: checkWtwAboveWhite=true passes unclipped WTW (patch 17 > patch 16) and rejects clipped WTW!
+			CapturedImage10 extWtw = cleanImg;
+			for (int y = yStart; y < yStart + patchH; ++y)
+			{
+				for (int p = 0; p < kSoakStripPatches; ++p)
+				{
+					const uint16_t c = static_cast<uint16_t>(SoakStripCodeForPatch(p));
+					for (int dx = 0; dx < patchW; ++dx)
+						extWtw.Set(xStart + p * patchW + dx, y, c, c, c);
+				}
+			}
+			Assert::IsTrue(EvaluateSoakVerificationStrip(extWtw, w, h, false, true, true).Passed(),
+				L"HIGH-4: checkWtwAboveWhite=true must pass unclipped extended-range strip (patch 17 > patch 16)");
+			CapturedImage10 clippedWtw = extWtw;
+			const uint16_t p16Code = static_cast<uint16_t>(SoakStripCodeForPatch(16));
+			for (int y = yStart; y < yStart + patchH; ++y)
+				for (int dx = 0; dx < patchW; ++dx)
+					clippedWtw.Set(xStart + 17 * patchW + dx, y, p16Code, p16Code, p16Code);
+			Assert::IsFalse(EvaluateSoakVerificationStrip(clippedWtw, w, h, false, true, true).btbWtwOrderPassed,
+				L"HIGH-4 negative control: checkWtwAboveWhite=true must reject hard-clipped WTW patch 17");
+
+			// P210 helpers: EmbedSoakVerificationStripP210, ApplyFadeScaleP210, ApplyLetterboxP210.
+			std::vector<uint8_t> p210 = BuildGrainAndEdgeFrameP210(w, h, 0x210ULL, 0.0, 0.0, 500, 0);
+			const uint16_t* yPlane = reinterpret_cast<const uint16_t*>(p210.data());
+			Assert::AreEqual(uint16_t{ 500 }, static_cast<uint16_t>(yPlane[static_cast<size_t>(h / 2) * w + w / 2] >> 6));
+			ApplyFadeScaleP210(p210, w, h, 0.5);
+			// 64 + 0.5 * (500 - 64) = 282
+			Assert::AreEqual(uint16_t{ 282 }, static_cast<uint16_t>(yPlane[static_cast<size_t>(h / 2) * w + w / 2] >> 6));
+			ApplyLetterboxP210(p210, w, h, 90, 90);
+			Assert::AreEqual(uint16_t{ 64 }, static_cast<uint16_t>(yPlane[10 * w + w / 2] >> 6));
+			Assert::AreEqual(uint16_t{ 282 }, static_cast<uint16_t>(yPlane[static_cast<size_t>(h / 2) * w + w / 2] >> 6));
+			EmbedSoakVerificationStripP210(p210, w, h);
+			Assert::AreEqual(uint16_t{ static_cast<uint16_t>(SoakStripCodeForPatch(0)) },
+				static_cast<uint16_t>(yPlane[static_cast<size_t>(yStart + 4) * w + xStart + 4] >> 6));
+		}
+
+		// L1, L2, L3, L5: Pure-CPU unit tests for NamedPipeLoopbackPort validation, round-trip,
+		// partial-line timeout retention, DiscardInput, ERROR_PIPE_BUSY retry, and peer disconnect!
+		TEST_METHOD(NamedPipeLoopbackPortValidationRoundTripBusyAndDisconnect)
+		{
+			struct EnvRestorer
+			{
+				std::string prev;
+				bool hadPrev = false;
+				EnvRestorer()
+				{
+					char buf[512] = {};
+					const DWORD got = GetEnvironmentVariableA("VP_TEST_LED_LOOPBACK_PIPE", buf, static_cast<DWORD>(sizeof(buf)));
+					if (got > 0 && got < sizeof(buf))
+					{
+						hadPrev = true;
+						prev.assign(buf, got);
+					}
+				}
+				~EnvRestorer()
+				{
+					SetEnvironmentVariableA("VP_TEST_LED_LOOPBACK_PIPE", hadPrev ? prev.c_str() : nullptr);
+				}
+			} envGuard;
+
+			// 1. L1 negative controls: invalid prefixes, path traversal, empty suffix, and spaces MUST be rejected
+			//    (falling back to Win32SerialPort, never opening arbitrary Win32 devices via path normalization!).
+			const char* kBadValues[] = {
+				"\\\\.\\pipe\\vp-test-x\\..\\..\\COM256",
+				"\\\\.\\pipe\\other-pipe-1",
+				"\\\\.\\pipe\\vp-test-",
+				"\\\\.\\pipe\\vp-test-bad space",
+				"\\\\.\\pipe\\vp-test-dot.name",
+				"COM256"
+			};
+			for (const char* badVal : kBadValues)
+			{
+				SetEnvironmentVariableA("VP_TEST_LED_LOOPBACK_PIPE", badVal);
+				std::unique_ptr<LedDrive::ISerialPort> p = LedDrive::CreateWin32SerialPort();
+				Assert::IsNotNull(dynamic_cast<LedDrive::Win32SerialPort*>(p.get()),
+					L"L1 negative control: invalid VP_TEST_LED_LOOPBACK_PIPE value must be rejected");
+			}
+
+			// 2. Valid pipe name selects NamedPipeLoopbackPort; test round-trip, partial timeout, DiscardInput,
+			//    ERROR_PIPE_BUSY retry, and peer disconnect closing the handle!
+			static std::atomic<uint64_t> s_unitSeq{ 0 };
+			const std::string pipeName = "\\\\.\\pipe\\vp-test-unit-" +
+				std::to_string(GetCurrentProcessId()) + "-" + std::to_string(++s_unitSeq);
+			SetEnvironmentVariableA("VP_TEST_LED_LOOPBACK_PIPE", pipeName.c_str());
+
+			HANDLE serverPipe = CreateNamedPipeA(
+				pipeName.c_str(),
+				PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+				PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+				1, 4096, 4096, 50, nullptr);
+			Assert::IsTrue(serverPipe != INVALID_HANDLE_VALUE, L"L5: failed to create test named pipe server");
+
+			std::atomic_bool firstConnected{ false };
+			std::atomic_bool part1Written{ false };
+			std::atomic_bool noiseWritten{ false };
+			std::atomic_bool serverError{ false };
+			std::thread serverThread([&]() {
+				// Connection #1: hold briefly so client #2 hits ERROR_PIPE_BUSY, then disconnect!
+				if (ConnectNamedPipe(serverPipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED)
+				{
+					firstConnected = true;
+					std::this_thread::sleep_for(std::chrono::milliseconds(60));
+					DisconnectNamedPipe(serverPipe);
+				}
+				else
+				{
+					serverError = true;
+					return;
+				}
+				// Connection #2 (from client #2 after ERROR_PIPE_BUSY retry): run partial-line + noise + disconnect!
+				if (ConnectNamedPipe(serverPipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED)
+				{
+					char req[64] = {};
+					DWORD got = 0;
+					if (ReadFile(serverPipe, req, 7, &got, nullptr) && got == 7)
+					{
+						DWORD w = 0;
+						const char* part1 = "%001 ";
+						WriteFile(serverPipe, part1, 5, &w, nullptr);
+						// MEDIUM-2: Do NOT call FlushFileBuffers(serverPipe) here — on Win32 named pipes it blocks
+						// until the client reads, which would deadlock against client spinning on part1Written!
+						part1Written = true;
+						std::this_thread::sleep_for(std::chrono::milliseconds(80));
+						const char* part2 = "ECHO 000001\r";
+						WriteFile(serverPipe, part2, 12, &w, nullptr);
+						// Send unsolicited noise for DiscardInput check, then wait for ping before disconnect.
+						const char* noise = "STALE_NOISE\r";
+						WriteFile(serverPipe, noise, 12, &w, nullptr);
+						noiseWritten = true;
+						char donePing[8] = {};
+						DWORD got2 = 0;
+						ReadFile(serverPipe, donePing, 4, &got2, nullptr);
+					}
+					else
+					{
+						serverError = true;
+					}
+					DisconnectNamedPipe(serverPipe);
+				}
+				else
+				{
+					serverError = true;
+				}
+			});
+			struct ServerCleanup
+			{
+				HANDLE& pipe;
+				std::thread& thr;
+				~ServerCleanup()
+				{
+					if (pipe != INVALID_HANDLE_VALUE)
+						CancelIoEx(pipe, nullptr);
+					if (thr.joinable())
+						thr.join();
+					if (pipe != INVALID_HANDLE_VALUE)
+					{
+						CloseHandle(pipe);
+						pipe = INVALID_HANDLE_VALUE;
+					}
+				}
+			} serverCleanup{ serverPipe, serverThread };
+
+			std::unique_ptr<LedDrive::ISerialPort> p1 = LedDrive::CreateWin32SerialPort();
+			Assert::IsNull(dynamic_cast<LedDrive::Win32SerialPort*>(p1.get()),
+				L"L5: valid VP_TEST_LED_LOOPBACK_PIPE must select NamedPipeLoopbackPort");
+			std::string err1;
+			Assert::IsTrue(p1->Open("COM256", 115200, err1), L"L5: client #1 Open failed");
+			Assert::IsTrue(p1->IsOpen());
+
+			// Wait until server holds connection #1, then open client #2 while pipe is busy -> exercises ERROR_PIPE_BUSY retry!
+			for (int i = 0; i < 100 && !firstConnected.load(); ++i)
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+			std::unique_ptr<LedDrive::ISerialPort> p2 = LedDrive::CreateWin32SerialPort();
+			std::string err2;
+			Assert::IsTrue(p2->Open("COM256", 115200, err2),
+				L"L5: client #2 Open must succeed after ERROR_PIPE_BUSY retry once client #1 disconnects");
+			p1->Close();
+
+			std::string writeErr;
+			Assert::IsTrue(p2->Write(":ECHO1\r", writeErr), L"L5: client #2 Write failed");
+
+			// Wait until partial "%001 " is flushed so ReadLine(25) deterministically buffers partial bytes & times out!
+			for (int i = 0; i < 100 && !part1Written.load(); ++i)
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+
+			std::string line;
+			Assert::IsFalse(p2->ReadLine(25, line), L"L5: short timeout on partial reply must return false");
+			Assert::IsTrue(p2->IsOpen(), L"L5: timeout must leave NamedPipeLoopbackPort open");
+			Assert::IsTrue(line.empty(), L"L5: timed-out ReadLine must return empty line");
+
+			// Second ReadLine receives remainder and assembles complete reply!
+			Assert::IsTrue(p2->ReadLine(500, line), L"L5: second ReadLine must assemble complete reply");
+			Assert::AreEqual(std::string("%001 ECHO 000001"), line, L"L5: partial-line reassembly mismatch");
+
+			// DiscardInput drops queued unsolicited noise once flushed by server!
+			for (int i = 0; i < 100 && !noiseWritten.load(); ++i)
+				std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			p2->DiscardInput();
+			Assert::IsFalse(p2->ReadLine(20, line), L"L5: DiscardInput must drain queued input");
+
+			// Trigger server disconnect -> ReadLine must detect broken pipe and close port (IsOpen() == false)!
+			Assert::IsTrue(p2->Write("BYE\r", writeErr));
+			serverThread.join();
+			CloseHandle(serverPipe);
+			serverPipe = INVALID_HANDLE_VALUE;
+			Assert::IsFalse(serverError.load(), L"L5: loopback server thread encountered unexpected I/O error");
+			Assert::IsFalse(p2->ReadLine(200, line), L"L5: ReadLine after peer disconnect must return false");
+			Assert::IsFalse(p2->IsOpen(), L"L5: peer disconnect must close NamedPipeLoopbackPort (IsOpen() == false)");
+		}
+	};
+}
