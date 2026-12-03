@@ -93,13 +93,13 @@ namespace DvHostFidelity
 	DvFidelity::GamutClass GamutFromPlPrimaries(enum pl_color_primaries prim);
 	void PrepareDvFidelityFrame(FrameState& st, pl_frame& renderImage, const FrameInputs& in);
 	void ApplyColorMapSwitch(ColorMapSwitchState& st, pl_color_map_params& params, bool wantCieY, bool wantDolbyStyle);
-	void ResetColorMapSwitch(ColorMapSwitchState& st);
+	void ResetColorMapSwitch(ColorMapSwitchState& st, pl_color_map_params* params = nullptr);
 	void AppendToneCurveParams(const DvFidelity::ToneCurveParams& tc, std::vector<std::pair<const char*, double>>& out);
 	void RefreshPrimariesCache(PrimariesCache& cache, enum pl_color_primaries primaries, bool ictcp);
 	void AppendTrimsFrameParams(const TrimsFrameParams& in, std::vector<std::pair<const char*, double>>& out);
 	const VpvDolbyVisionMetadata* EffectiveDvMetadataForStage(bool originalPathway, bool dvVpMapping, const VpvDolbyVisionMetadata* dm);
 	bool ApplyL5PeakDetectCrop(bool trustedAvailable, int trustedLeft, int trustedTop, int trustedRight, int trustedBottom, const VpvDolbyVisionMetadata* dm, int width, int height, pl_peak_detect_params& scratch, pl_render_params& frameParams, const pl_rect2df* imageCrop);
-	void OnDvResyncRelatch(FrameState& st, ColorMapSwitchState& sw, pl_renderer processingRenderer);
+	void OnDvResyncRelatch(FrameState& st, ColorMapSwitchState& sw, pl_renderer processingRenderer, pl_color_map_params* colorMapParams = nullptr);
 	std::string StatusText(const DvFidelity::Switches& sw, const FrameState& st, const ColorMapSwitchState& cm);
 	std::string HeldSwitches(const DvFidelity::Switches& sw);   // review M-3: the switches the temporal hold holds
 	void RgbHexagonHueEval(const double pos[3], double kr, double kg, double kb, const double sat[6], const double hueDeg[6], bool evalSat, bool evalHue, double& outSat, double& outDeltaRad);

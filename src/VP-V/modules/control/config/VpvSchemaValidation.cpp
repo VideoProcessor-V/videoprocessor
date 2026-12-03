@@ -276,8 +276,7 @@ namespace Vpv
 			{
 				bool available = false;
 				std::set<std::string> sections;
-				std::set<std::pair<std::string, std::string>> keys;
-				std::map<std::string, std::map<std::string, std::string>> values;
+				std::map<std::string, std::vector<std::pair<std::string, std::string>>> entries;
 			};
 
 			RawDiskInventory ParseRawDiskInventory(const ConfigFile& config)
@@ -326,8 +325,7 @@ namespace Vpv
 					const std::string val = ConfigFile::Trim(line.substr(separatorPos + 1));
 					if (!key.empty())
 					{
-						inv.keys.insert(std::make_pair(currentSection, key));
-						inv.values[currentSection][key] = val;
+						inv.entries[currentSection].push_back(std::make_pair(key, val));
 					}
 				}
 				if (file.bad())
@@ -476,32 +474,32 @@ namespace Vpv
 			bool ValidateVpvRendererSection(const ConfigFile& config, const std::string& sec,
 				const std::string& specificGroup, const RawDiskInventory* rawDisk, std::string& error)
 			{
-				const auto* values = config.GetSectionValues(sec);
-				if (!values)
-					return true;
 				const bool allowChromaDither = specificGroup.empty() || specificGroup == "scaling";
 				const bool filterSynthetic = rawDisk && rawDisk->available &&
 					(sec == "vprenderer" || sec.rfind("vprenderer.", 0) == 0);
-				for (const auto& kv : *values)
-				{
-					if (filterSynthetic && rawDisk->keys.count(std::make_pair(sec, kv.first)) == 0)
-						continue;
-					if (!ValidateVpvRendererKey(sec, specificGroup, allowChromaDither, kv.first, kv.second, error))
-						return false;
-				}
 				if (filterSynthetic)
 				{
-					const auto rawSecIt = rawDisk->values.find(sec);
-					if (rawSecIt != rawDisk->values.end())
+					// Validate every raw on-disk (key, value) pair unconditionally so Bill's
+					// QualityProfileMigration in-place overwrites on [vprenderer.scaling*]
+					// and duplicate keys can never mask invalid values.
+					const auto rawSecIt = rawDisk->entries.find(sec);
+					if (rawSecIt != rawDisk->entries.end())
 					{
 						for (const auto& rawKv : rawSecIt->second)
 						{
-							if (values->find(rawKv.first) != values->end())
-								continue;
 							if (!ValidateVpvRendererKey(sec, specificGroup, allowChromaDither, rawKv.first, rawKv.second, error))
 								return false;
 						}
 					}
+					return true;
+				}
+				const auto* values = config.GetSectionValues(sec);
+				if (!values)
+					return true;
+				for (const auto& kv : *values)
+				{
+					if (!ValidateVpvRendererKey(sec, specificGroup, allowChromaDither, kv.first, kv.second, error))
+						return false;
 				}
 				return true;
 			}
@@ -510,6 +508,11 @@ namespace Vpv
 		bool ValidateVpvConfig(const ConfigFile& config, std::string& error)
 		{
 			error.clear();
+			if (!config.GetWarnings().empty())
+			{
+				error = config.GetWarnings().front();
+				return false;
+			}
 			const RawDiskInventory rawDisk = ParseRawDiskInventory(config);
 			const std::vector<std::string> sections = config.GetSectionNames();
 			for (const std::string& rawSection : sections)

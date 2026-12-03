@@ -70,8 +70,20 @@ namespace DmCurve
 		void Apply(pl_color_map_params& params, bool active, size_t lutSize, bool setRecovery, double recovery);
 
 		// Live ConfigureRenderParams replaced `params` with a fresh configured baseline: clear the override latch
-		// without overwriting `params` so a new configured value equal to the old applied override is never missed.
-		void Reset() { m_overridden = false; }
+		// without overwriting `params` (params == nullptr) so a new configured value equal to the old applied override
+		// is never missed. When `params != nullptr` (mid-stream resync without a settings rebuild), restore any active
+		// override back to the saved configured baseline before clearing the latch.
+		void Reset(pl_color_map_params* params = nullptr)
+		{
+			if (params && m_overridden)
+			{
+				if (params->lut_size == m_appliedLut)
+					params->lut_size = m_configuredLut;
+				if (params->contrast_recovery == m_appliedRecovery)
+					params->contrast_recovery = m_configuredRecovery;
+			}
+			m_overridden = false;
+		}
 
 		// The profile's own contrast_recovery: the stored one while our override is in place, else the live one.
 		float ConfiguredRecovery(const pl_color_map_params& params) const;

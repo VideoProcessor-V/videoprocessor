@@ -317,8 +317,8 @@ VpRepeatReuse::VpContext VpvHostAccess::ImplState::RepeatReuseContext(
 		calibrationHost.Stage().Get(),
 		extendedRangeHooks,
 		adaptiveDownscale,
-		rebaseFactor,
-		rebaseFactorX,
+		entrance.PostScalingFactorY(),
+		entrance.PostScalingFactorX(),
 		sourceRebase.Kernel(),
 		DisplayLutSignature(),
 		fallbacks.Heading(),
@@ -1986,7 +1986,7 @@ size_t VpvHostAccess::ResolveQueueTarget(
 // VPV-GATED
 bool VpvHostAccess::PrepareRawPayload(
 	void* h,
-	const VideoState& /*state*/,
+	const VideoState& state,
 	const void* convertedPayloadPtr,
 	VideoFrameFormatterOutputContract& formattedContract)
 {
@@ -1999,6 +1999,16 @@ bool VpvHostAccess::PrepareRawPayload(
 	if (!convertedPayload || !Vpv::Capture::IsRaw(*convertedPayload))
 		return false;
 	formattedContract = convertedPayload->contract;
+	if (!state.dolbyVisionTunnel)
+	{
+		const ImplState* s = VpvHostStore::FindImpl(h);
+		if (s && !s->pipelineSlots.OriginalPathway() && s->vpvSettings.sourceRange != "auto")
+		{
+			formattedContract.sampleRange = s->vpvSettings.sourceRange == "full"
+				? VideoFrameSampleRange::FULL
+				: VideoFrameSampleRange::LIMITED;
+		}
+	}
 	return true;
 }
 
@@ -2348,8 +2358,9 @@ int VpvHostAccess::TryUploadRawOrDv(
 		image.num_planes = 1;
 		const VideoFrameEncoding enc = Vpv::Capture::RawEncodingOf(*convertedPayload);
 		image.repr.sys = PL_COLOR_SYSTEM_RGB;
-		image.repr.levels = GpuRgbUnpack::FullRange(enc) ?
-			PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
+		image.repr.levels = s.vpvSettings.sourceRange != "auto"
+			? (s.vpvSettings.sourceRange == "full" ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED)
+			: (GpuRgbUnpack::FullRange(enc) ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED);
 		image.repr.bits.sample_depth = 16;
 		image.repr.bits.color_depth = GpuRgbUnpack::ColorDepth(enc);
 		image.repr.bits.bit_shift = GpuRgbUnpack::BitShift(enc);
@@ -2459,10 +2470,13 @@ void VpvHostAccess::FinishUploadedImageRepr(
 		image.repr.bits.bit_shift = 0;
 		return;
 	}
-	if (!state.dolbyVisionTunnel &&
+	const bool nativeRgbUploaded = !state.dolbyVisionTunnel &&
+		image.repr.sys == PL_COLOR_SYSTEM_RGB;
+	const bool rgbRawUpload = !state.dolbyVisionTunnel &&
 		convertedPayload &&
 		Vpv::Capture::IsRaw(*convertedPayload) &&
-		GpuRgbUnpack::Supports(Vpv::Capture::RawEncodingOf(*convertedPayload)))
+		GpuRgbUnpack::Supports(Vpv::Capture::RawEncodingOf(*convertedPayload));
+	if (rgbRawUpload)
 	{
 		const VideoFrameEncoding enc = Vpv::Capture::RawEncodingOf(*convertedPayload);
 		image.repr.sys = PL_COLOR_SYSTEM_RGB;
@@ -2472,6 +2486,33 @@ void VpvHostAccess::FinishUploadedImageRepr(
 		image.repr.bits.sample_depth = 16;
 		image.repr.bits.color_depth = GpuRgbUnpack::ColorDepth(enc);
 		image.repr.bits.bit_shift = GpuRgbUnpack::BitShift(enc);
+	}
+	// source_range full / limited: honor the captured codes' range across all non-DV-tunnel
+	// formats whose uploaded picture still carries them (P010, P210, V210, UYVY, HDYC,
+	// native-RGB, and GPU-RGB-unpack). RGB converted on the CPU to 4:2:0 was converted with
+	// the format's range: leave untouched and log once.
+	if (!state.dolbyVisionTunnel)
+	{
+		ImplState* s = VpvHostStore::FindImpl(h);
+		if (s && !s->pipelineSlots.OriginalPathway() && s->vpvSettings.sourceRange != "auto")
+		{
+			const bool cpuRgb = !nativeRgbUploaded && !rgbRawUpload &&
+				GpuRgbUnpack::Supports(state.videoFrameEncoding);
+			if (!cpuRgb)
+			{
+				image.repr.levels = s->vpvSettings.sourceRange == "full"
+					? PL_COLOR_LEVELS_FULL
+					: PL_COLOR_LEVELS_LIMITED;
+			}
+			else if (!s->sourceRangeCpuLogged)
+			{
+				s->sourceRangeCpuLogged = true;
+				DebugLog::Log(
+					"source_range %s: not applied to RGB on the CPU conversion path (native_rgb_ingest off); "
+					"the picture uses the format's range",
+					s->vpvSettings.sourceRange.c_str());
+			}
+		}
 	}
 }
 

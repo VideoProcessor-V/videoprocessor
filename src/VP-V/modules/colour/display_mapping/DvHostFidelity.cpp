@@ -220,8 +220,22 @@ namespace DvHostFidelity
 #endif
 	}
 
-	void ResetColorMapSwitch(ColorMapSwitchState& st)
+	void ResetColorMapSwitch(ColorMapSwitchState& st, pl_color_map_params* params)
 	{
+		if (params)
+		{
+#if defined(VP_LIBPLACEBO_BETA)
+			if (st.dolbyOverridden)
+			{
+				if (params->dynamic_target == st.appliedDynamicTarget)
+					params->dynamic_target = st.configuredDynamicTarget;
+				if (params->film_strength == st.appliedFilmStrength)
+					params->film_strength = st.configuredFilmStrength;
+			}
+#endif
+			if (st.metaOverridden && params->metadata == st.appliedMeta)
+				params->metadata = st.configuredMeta;
+		}
 		st.metaOverridden = false;
 		st.dolbyOverridden = false;
 		st.filmStrengthZeroWithRecovery = false;
@@ -371,14 +385,15 @@ namespace DvHostFidelity
 	}
 
 	// T2.4: clean DV fidelity state relatch on mid-stream VpDvResync FULL / output-settings transitions.
-	void OnDvResyncRelatch(FrameState& st, ColorMapSwitchState& sw, pl_renderer processingRenderer)
+	void OnDvResyncRelatch(FrameState& st, ColorMapSwitchState& sw, pl_renderer processingRenderer,
+		pl_color_map_params* colorMapParams)
 	{
 		st.authoritativeDvL1 = false;
 		st.lastFrameSceneRefresh = false;
 		st.hasSceneRefreshSequence = false;
 		st.lastSceneRefreshSequence = 0;
 		st.haveLastReset = false;
-		ResetColorMapSwitch(sw);
+		ResetColorMapSwitch(sw, colorMapParams);
 		if (processingRenderer)
 			pl_renderer_flush_cache(processingRenderer);
 	}

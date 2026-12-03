@@ -136,10 +136,12 @@ namespace
 		return normKey == "upscaler" ||
 			normKey == "downscaler" ||
 			normKey == "sigmoid" ||
+			normKey == "deband" ||
 			normKey == "deband_strength" ||
 			normKey == "display_bit_depth" ||
 			normKey == "peak_detection" ||
-			normKey == "contrast_recovery";
+			normKey == "contrast_recovery" ||
+			normKey == "quality";
 	}
 
 	bool RejectBillOnlyRendererKeys(const ConfigEditorCore::ConfigDocument& doc, std::string& error)

@@ -41,9 +41,6 @@ namespace
 		// Fixed fan-out order (doc 63 section 1): resync / FrameSeal first, so every later module
 		// sees the frame already sealed.
 		Vpv::Resync::RegisterResyncExtension();
-		// The capture routes (M2 P10): the conversion route, the early upload after the publish, the live capture
-		// switches and the unpackers' GPU release, for the renderer registered under the hook's host.
-		Vpv::Capture::RegisterCaptureExtension();
 		// R15 DecideIngress (M2 P10-5): pulldown detection, the film clock and the stale-delivery gap of the renderer
 		// registered under the hook's host.
 		Vpv::Ingress::RegisterIngressPolicy();
@@ -60,6 +57,11 @@ namespace
 		Vpv::Capture::RegisterSourcePlanesModule();
 		// Activation (all off by default, [vpv.skeleton]): the analysis lane, then the camera link (report).
 		Vpv::Skeleton::RegisterSkeletonModule();
+		// The capture routes (M2 P10): the conversion route, the early upload after the publish, the live capture
+		// switches and the unpackers' GPU release, for the renderer registered under the hook's host.
+		// Registered AFTER VectorEngineExtension and SkeletonModule because ExtensionHub::OnLifecycle iterates in
+		// forward order: MotionAheadProducer stops and SkeletonModule joins its lane worker before EarlyUpload::Close().
+		Vpv::Capture::RegisterCaptureExtension();
 		VpRebase::OwnerFills::RegisterRebaseOwnerModule();   // W6-3d / P-10: kP0RebaseDecision (Cpu) + kP6EntranceAhead (Gpu) owner fills
 		Vpv::Regions::RegisterEdgeMapModule();   // L-B5: kEdgeMap owner fill (rule 3; needs the skeleton + P13 views)
 		GrainSplit::Gpu::RegisterGrainSplitOwnerModule();   // 15b A1: kP10GrainSplit + kP10cGrainSplitChroma variant owner fills (before P10g)

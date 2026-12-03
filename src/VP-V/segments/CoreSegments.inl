@@ -292,6 +292,55 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     Vpv::RenderParameters::ApplyDisplayBitDepthOverride(
         h.activeSettings.displayBitDepth, target.repr);
 
+    // Ambient adaptation & black/display intent (Interconnect HIGH-2, 0 Bill edits):
+    // runs strictly on the VP-V pathway (after the OriginalPathway early return above)
+    // and before colour/DV/Dynamic-Drive stages consume target.color or ambientSdrLift.
+    {
+        const VpvDolbyVisionMetadata intentDvMeta = convertedPayload
+            ? Vpv::Capture::DvMetadataOf(*convertedPayload)
+            : VpvDolbyVisionMetadata{};
+        const bool intentTunnelRgbFallback = state.dolbyVisionTunnel && convertedPayload && (
+            DolbyVisionTunnelSdrPassthrough(state.videoFrameEncoding, intentDvMeta) ||
+            (h.vpvSettings.dvTunnelFixes &&
+                DolbyVisionTunnelR10SdrPassthrough(state.videoFrameEncoding, intentDvMeta)));
+        const bool inputIsSdr = state.eotf == EOTF::SDR || intentTunnelRgbFallback;
+        const double renderBlackNits = h.IntentFrameBlackNits(sourceSequence, inputIsSdr, renderImage);
+        h.calibrationHost.NoteVideoTarget(static_cast<int>(baseTarget.color.transfer));
+        if (renderBlackNits != h.sdrBlackNits)
+        {
+            LibplaceboRenderParameters::ApplyTargetLuminance(
+                inputIsSdr, static_cast<float>(h.sdrTargetNits),
+                static_cast<float>(renderBlackNits), baseTarget.color);
+            LibplaceboRenderParameters::ApplyTargetLuminance(
+                inputIsSdr, static_cast<float>(h.sdrTargetNits),
+                static_cast<float>(renderBlackNits), target.color);
+        }
+        SceneDescriptor frameScene = intentTunnelRgbFallback
+            ? SceneDescriptor{}
+            : SceneDescriptorParsers::FromStaticHdr(state.hdrData.get());
+        if (state.dolbyVisionTunnel && !intentTunnelRgbFallback && convertedPayload)
+            frameScene = SceneDescriptorParsers::FromDolbyVisionTunnel(intentDvMeta, frameScene);
+        const DisplayProfile dp = EvaluateSceneDisplayProfileShadow(
+            frameScene, renderImage.color.hdr, h.sdrTargetNits, renderBlackNits,
+            baseTarget.color.transfer, baseTarget.color.primaries,
+            h.activeSettings.displayBitDepth,
+            h.sceneMappingMatchLoggedSources, h.sceneMappingMismatchLoggedSources);
+        {
+            std::lock_guard<std::mutex> guard(h.ingressStatusMutex);
+            h.sceneDescriptor = frameScene;
+            h.sceneDisplayProfile = dp;
+            h.sceneDescriptorObserved = true;
+        }
+        if (h.vpvSettings.intentBlack != BlackIntentMode::Off ||
+            h.vpvSettings.intentDisplay ||
+            h.vpvSettings.ambientAdapt ||
+            h.vpv.led.intent.ledIntentLimitsSent.shadowMinimumShare != 0.0 ||
+            h.vpv.led.intent.ledIntentLimitsSent.ambientBlackNits != 0.0)
+        {
+            h.EvaluateIntentBlackDisplay(frameScene, dp);
+        }
+    }
+
     SaveS3RenderParams(&h, &frameParams, frameParams);
     VpvS3FrameGuard guard(&h, &ReleaseS3FrameState);
     h.s3Frame.nextVectorGuard.Release();
@@ -435,7 +484,9 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     if (dvSwitches.resyncRelatch && dvPending.relatch)
     {
         const bool fullRelatch = (dvPending.counters & VpIndicator::Bit(VpIndicator::kFull)) != 0;
-        h.dvStage.OnDvResyncRelatch(fullRelatch ? h.temporalRenderer.ProcessingRenderer(h.renderer) : nullptr);
+        h.dvStage.OnDvResyncRelatch(
+            fullRelatch ? h.temporalRenderer.ProcessingRenderer(h.renderer) : nullptr,
+            &h.bill.colorMapParams);
         Vpv::Diagnostics::ActivityToastGpu::NoteDvRelatch(&h);
     }
     const VpvDolbyVisionMetadata dvMeta = convertedPayload ?
@@ -1067,8 +1118,12 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                         }
                     }
                 }
+                const double dmHeightFactor = h.entrance.PostScalingFactorY() > 0.0
+                    ? h.entrance.PostScalingFactorY()
+                    : 1.0;
+                const int dmFrameHeight = SourceRebase::Scaled(height, dmHeightFactor);
                 const auto dmParams = DmPreDeband::ShaderParameters(
-                    dmDec, height, false,
+                    dmDec, dmFrameHeight, false,
                     DmPreDeband::IntersectNormalizedActiveRect(
                         dmCropX0, dmCropY0, dmCropX1, dmCropY1,
                         hdrTrustedPicture.available,

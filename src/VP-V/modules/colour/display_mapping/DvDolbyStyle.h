@@ -153,8 +153,15 @@ namespace DvDolbyStyle
 		void Apply(pl_color_map_params& params, const pl_tone_map_function* want);
 
 		// Live ConfigureRenderParams replaced `params` with a fresh configured baseline: clear the override latch
-		// without overwriting `params` so a new configured curve equal to the old applied fallback is never missed.
-		void Reset() { m_overridden = false; }
+		// without overwriting `params` (params == nullptr) so a new configured curve equal to the old applied fallback
+		// is never missed. When `params != nullptr` (mid-stream resync without a settings rebuild), restore any active
+		// override back to the saved configured baseline before clearing the latch.
+		void Reset(pl_color_map_params* params = nullptr)
+		{
+			if (params && m_overridden && params->tone_mapping_function == m_applied)
+				params->tone_mapping_function = m_configured;
+			m_overridden = false;
+		}
 
 	private:
 		const pl_tone_map_function* m_configured = nullptr;

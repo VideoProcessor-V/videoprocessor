@@ -388,6 +388,7 @@ struct HostBridge
     std::function<QStringList(const QString&)> profileSections;
     std::function<QWidget*(const QString&, const QString&, QWidget*)> createCard;
     std::function<QWidget*(const QString&, const QString&, QWidget*)> createPage;
+    std::function<QWidget*()> pagesRoot;
     std::function<void()> notifyVideoProcessor;
 };
 
@@ -1101,8 +1102,11 @@ QListWidget* VpvConfigDialog::createMirroredProfileList(QWidget* parent, const Q
         ? vpvControlName(sectionPrefix, QStringLiteral("profiles"))
         : listObjectName);
 
-    QPointer<QListWidget> billList = hostWin_
-        ? hostWin_->findChild<QListWidget*>(vpvControlName(sectionPrefix, QStringLiteral("profiles")))
+    QWidget* hostSearchRoot = (hostBridge_.pagesRoot && hostBridge_.pagesRoot())
+        ? hostBridge_.pagesRoot()
+        : static_cast<QWidget*>(hostWin_.data());
+    QPointer<QListWidget> billList = hostSearchRoot
+        ? hostSearchRoot->findChild<QListWidget*>(vpvControlName(sectionPrefix, QStringLiteral("profiles")))
         : nullptr;
 
     QPointer<VpvConfigDialog> self(this);
@@ -1691,9 +1695,12 @@ void VpvConfigDialog::buildStagedQueueCard(QWidget* stagingParent)
         Vpv::RefreshQueueRows(original, *fields);
     };
 
-    if (hostWin_)
+    QWidget* hostSearchRoot = (hostBridge_.pagesRoot && hostBridge_.pagesRoot())
+        ? hostBridge_.pagesRoot()
+        : static_cast<QWidget*>(hostWin_.data());
+    if (hostSearchRoot)
     {
-        if (auto* policyPreset = hostWin_->findChild<QComboBox*>(QStringLiteral("config.queue.policy_preset")))
+        if (auto* policyPreset = hostSearchRoot->findChild<QComboBox*>(QStringLiteral("config.queue.policy_preset")))
         {
             connect(policyPreset, qOverload<int>(&QComboBox::currentIndexChanged), queueList,
                 [self, queueList, policyPreset, state, fields](int idx)
@@ -2248,6 +2255,8 @@ void VpvConfigEditorAccess::MountVpvEntry(ConfigEditorWindow& win, QVBoxLayout* 
         }
     });
     navLayout->addWidget(launch);
+    if (auto* vpv = dynamic_cast<VpvConfigDialog*>(state.vpvDialog.data()))
+        vpv->rebuildPages();
 }
 
 void VpvConfigEditorAccess::OnBillField(ConfigEditorWindow& win, const QString& sectionPrefix,
@@ -2305,6 +2314,10 @@ QDialog* VpvConfigEditorAccess::OpenVpvDialog(ConfigEditorWindow& win)
         bridge.createPage = [host](const QString& title, const QString& help, QWidget* body)
         {
             return host ? host->createPage(title, help, body) : body;
+        };
+        bridge.pagesRoot = [host]() -> QWidget*
+        {
+            return (host && host->pages_) ? static_cast<QWidget*>(host->pages_) : static_cast<QWidget*>(host.data());
         };
         bridge.notifyVideoProcessor = [host]()
         {

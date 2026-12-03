@@ -80,7 +80,7 @@ public:
 	bool TrimsShaderMissing() const { return m_trimsShaderMissing; }
 	bool ApplyL5PeakDetectCrop(bool trustedAvail, int tL, int tT, int tR, int tB,
 		const VpvDolbyVisionMetadata* dm, int w, int h, pl_render_params& fp, const pl_rect2df* imageCrop = nullptr);
-	void OnDvResyncRelatch(pl_renderer processingRenderer = nullptr);
+	void OnDvResyncRelatch(pl_renderer processingRenderer = nullptr, pl_color_map_params* colorMapParams = nullptr);
 
 	void OnTunnelState(bool tunnelActive, const VpvDolbyVisionMetadata* dm);
 	bool SyncContainer(bool dolbyVisionTunnel, const std::string& containerName, const std::string& dvDisplayMapping);
