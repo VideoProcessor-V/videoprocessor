@@ -40,8 +40,7 @@
     "kSourceGeometry": {"files": ["input/source_analysis/identity/SourceGeometryProduct.h"]},
     "kRoomLight": {"files": ["colour/appearance/RoomLight.h"]},
     "kCodingEvidence": {"files": ["input/source_analysis/regions/CodingEvidence.cpp"], "note": "P16 is a real producer since L-P16 (r2/job1-p16): CPU per-tile owner fill registered in SkeletonModule.cpp, measure in regions/CodingEvidence.cpp; no self read since 15d J5 (the fill reads no history; the GPU fused pass re-declares lag 1)"},
-    "kFocusMap": {"files": ["input/source_analysis/focus_map/FocusMapFill.h"], "note": "P17 focus_map owner fill (S18 F0..F5): acquires kEdgeMap, kP11RegionBlockStats, kP2VectorPair, kP7CameraFit through the memo"},
-    "kTdBlocks": {"files": ["repair/temporal_detail/TemporalDetailGpu.cpp"], "ignore_reserved": true, "note": "catalog says reserved; the legacy TemporalDetailGpu pass is the only code that computes td.blocks today, so it is scanned"}
+    "kFocusMap": {"files": ["input/source_analysis/focus_map/FocusMapFill.h"], "note": "P17 focus_map owner fill (S18 F0..F5): acquires kEdgeMap, kP11RegionBlockStats, kP2VectorPair, kP7CameraFit through the memo"}
   },
   "edges": {
     "kP4SourceStats<-kP1HalfLuma": {"read": ["\\binputData\\[0\\]"]},
@@ -53,8 +52,7 @@
     "kP10GrainSplit<-kP4SourceStats": {"note": "shared dispatcher read; its picture feeds the ownsTap (P10) tap build"},
     "kP11RegionBlockStats<-kP4SourceStats": {"files": ["input/source_analysis/lane/LaneGpuRegionKernel.cpp"], "read": ["\\bc\\.picture\\b"], "note": "P4 reaches the kernel as c.picture, set by the shared dispatcher (generic read, not per product)"},
     "kP10GrainSplit<-kP13SourceRing": {"interim": "interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)"},
-    "kP11RegionBlockStats<-kP13SourceRing": {"interim": "interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)"},
-    "kTdBlocks<-kP10GrainSplit": {"read": ["\\bparams\\.grain\\.Gpu\\("]}
+    "kP11RegionBlockStats<-kP13SourceRing": {"interim": "interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)"}
   },
   "bypass": [
     {"input": "kP1HalfLuma", "products": ["kP2VectorPair"], "regex": "\\b(HalfLuma8|LumaAtTarget)\\(", "kind": "recompute"},
@@ -64,8 +62,7 @@
     {"input": "kP2VectorPair", "products": ["kP7CameraFit"], "regex": "\\b(FlowOf|SeedFieldOf)\\(", "kind": "outside-acquire"},
     {"input": "kP3AnalysisField", "products": ["kP8CameraLabels"], "regex": "\\bFieldOf\\(", "kind": "outside-acquire"},
     {"input": "kP7CameraFit", "products": ["kP9CameraSmoothed"], "regex": "\\bm_pool->Get\\(", "kind": "outside-acquire"},
-    {"input": "kP7CameraFit", "products": ["kP8CameraLabels"], "regex": "\\bm_link\\.CausalRecord\\(", "kind": "partial"},
-    {"input": "kP10GrainSplit", "products": ["kTdBlocks"], "regex": "\\b(GrainSplit::Gpu::Splitter\\s+split|GrainSplit::Gpu::CheckFit|m\\.split\\.Out\\()", "kind": "recompute"}
+    {"input": "kP7CameraFit", "products": ["kP8CameraLabels"], "regex": "\\bm_link\\.CausalRecord\\(", "kind": "partial"}
   ],
   "undeclared_external": [
     {"product": "kP7CameraFit", "input": "kP2VectorPair", "note": "undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView)"}
@@ -75,6 +72,7 @@
     "kQualityPattern": "102b TD-CORE-P15 PRODUCER BUILD (trigger: R2-9 P15-DECL landed + TD phase 1); lane L-B5",
     "kQualityPatternCausal": "102b TD-CORE-P15 PRODUCER BUILD (same job as P15); lane L-B5",
     "kRefinedField": "102b row 'P3r refined-field binding' (trigger: TD round, doc 99 phase TD-5 after P3b)",
+    "kTdBlocks": "102b PRODUCER-NP-TD (new row): TD engine phase 1 (doc 99 TD-P); lane L-B2",
     "kTdMemory": "102b PRODUCER-NP-TD (new row): TD engine phase 1 (doc 99 TD-P); lane L-B2",
     "kTdAnchorPass": "102b PRODUCER-NP-TD: TD engine phase 1; lane L-B2",
     "kTdAnchorRefs": "102b PRODUCER-NP-TD: TD engine phase 1; lane L-B2",

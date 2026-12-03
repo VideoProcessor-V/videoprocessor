@@ -1,6 +1,6 @@
 {
  "classes": {
-  "cap": 24,
+  "cap": 22,
   "catalog": 8,
   "log": 105,
   "plerr": 4
@@ -45,7 +45,6 @@
   "src/VP-V/modules/output/dither/CustomHookChain.cpp": 1,
   "src/VP-V/modules/output/presentation/RenderAheadPolicy.h": 3,
   "src/VP-V/modules/output/presentation/RepeatReuseAdapter.h": 1,
-  "src/VP-V/modules/repair/temporal_detail/TemporalDetailGpu.cpp": 2,
   "src/VP-V/modules/repair/texture_restore/DetailPulse.h": 1,
   "src/VP-V/modules/scaling/output/AdaptiveDownscaleStage.cpp": 1,
   "src/VideoProcessor-Lib/EventActionLauncher.cpp": 1,
@@ -68,5 +67,5 @@
   "src/VideoProcessor-Lib/vprenderer/NlsPipelinePreparation.h": 1
  },
  "tool": "N3 fallback-coverage",
- "total": 141
+ "total": 139
 }

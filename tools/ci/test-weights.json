@@ -3,7 +3,6 @@
     "BugHunt20261017Test::DisplayRateHoldTests::*":  0,
     "BugHunt20261017Test::DolbyVisionPairingTests::*":  0,
     "BugHunt20261017Test::FilmClockRebaseTests::*":  0.001,
-    "BugHunt20261017Test::NlsHookRecoveryListTests::*":  0,
     "GrainPreservationTest::GrainPreservationTests::*":  0.181,
     "Integration20261017Test::GrainObjectDefaultTests::*":  0,
     "Integration20261017Test::MotionAheadBreakTests::*":  0,

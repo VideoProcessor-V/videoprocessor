@@ -1,6 +1,6 @@
 {
  "classes": {
-  "drive-d": 2014,
+  "drive-d": 2009,
   "owner-display": 224,
   "users-path": 16
  },
@@ -163,13 +163,10 @@
   "src/VP-V/modules/repair/deband/README.md": 1,
   "src/VP-V/modules/repair/grain_split/README.md": 2,
   "src/VP-V/modules/repair/temporal_detail/README.md": 2,
-  "src/VP-V/modules/repair/temporal_detail/SharedSceneSource.h": 1,
   "src/VP-V/modules/repair/temporal_detail/tests/README.md": 1,
-  "src/VP-V/modules/repair/temporal_detail/tests/TemporalDetailGpuTests.cpp": 1,
   "src/VP-V/modules/repair/texture_restore/DetailPulse.h": 1,
   "src/VP-V/modules/repair/texture_restore/README.md": 3,
   "src/VP-V/modules/repair/texture_restore/tests/README.md": 2,
-  "src/VP-V/modules/repair/texture_restore/tests/SoftResetTests.cpp": 3,
   "src/VP-V/modules/scaling/chroma_upscale/README.md": 1,
   "src/VP-V/modules/scaling/chroma_upscale/basic/README.md": 1,
   "src/VP-V/modules/scaling/output/README.md": 1,
@@ -991,14 +988,8 @@
    "19046bc12436",
    "1d7a5be7df08"
   ],
-  "src/VP-V/modules/repair/temporal_detail/SharedSceneSource.h": [
-   "3c1e330379f7"
-  ],
   "src/VP-V/modules/repair/temporal_detail/tests/README.md": [
    "0a1d27178018"
-  ],
-  "src/VP-V/modules/repair/temporal_detail/tests/TemporalDetailGpuTests.cpp": [
-   "d1e491356657"
   ],
   "src/VP-V/modules/repair/texture_restore/DetailPulse.h": [
    "7ab5f9e30fea"
@@ -1011,11 +1002,6 @@
   "src/VP-V/modules/repair/texture_restore/tests/README.md": [
    "04b0cb3560ab",
    "c007152c3aa5"
-  ],
-  "src/VP-V/modules/repair/texture_restore/tests/SoftResetTests.cpp": [
-   "653120123996",
-   "b7e2cbcc0038",
-   "fae8cad4389c"
   ],
   "src/VP-V/modules/scaling/chroma_upscale/README.md": [
    "a91406a93ff5"
@@ -3160,5 +3146,5 @@
   ]
  },
  "tool": "N5 public-hygiene",
- "total": 2254
+ "total": 2249
 }

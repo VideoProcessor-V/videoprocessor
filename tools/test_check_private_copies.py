@@ -361,20 +361,20 @@ class Synthetic(unittest.TestCase):
     def test_d1_and_x7_narrowed_planted_fixtures(self):
         # 15b A5: D1 catches m_prevGin / ema[7] (not scalar `double guard`); X7 catches `own grain split` (not CheckFit).
         tdm = M + "repair/temporal_detail/TemporalDetailModel.h"
-        tdg = M + "repair/temporal_detail/TemporalDetailGpu.cpp"
+        tdv2 = M + "repair/temporal_detail/v2/TdV2Gpu.cpp"
         cfl = M + "scaling/chroma_upscale/ChromaCflGpu.cpp"
         root = make_tree({
             tdm: "double guard = 1.0;\n",
-            tdg: "auto fit = GrainSplit::Gpu::CheckFit(s, w, h, b, sc, cu, 0, seq);\n",
+            tdv2: "auto fit = GrainSplit::Gpu::CheckFit(s, w, h, b, sc, cu, 0, seq);\n",
         })
         self.assertFalse([h for h in N1.scan(root) if h["site"] in ("D1", "X7")])
         root2 = make_tree({
             tdm: "m_prevGin = 0.5;\nema[7] = 1.0;\n",
-            tdg: 'const char* s = "own grain split";\n',
+            tdv2: 'const char* s = "own grain split";\n',
             cfl: 'const char* s = "own grain split";\n',
         })
         hs = sorted((h["site"], h["file"]) for h in N1.scan(root2) if h["site"].startswith(("D1", "X7")))
-        self.assertEqual(hs, [("D1", tdm), ("D1", tdm), ("X7", tdg), ("X7~moved", cfl)])
+        self.assertEqual(hs, [("D1", tdm), ("D1", tdm), ("X7", tdv2), ("X7", cfl)])
 
     def test_x3_x5_x6_planted_fixtures(self):
         # W4-4: planted fixtures prove X3 (TR/DP STATS_BODY), X5 (AdaptiveDownscale MEASURE_BODY), X6 (flat-block test) stay active.

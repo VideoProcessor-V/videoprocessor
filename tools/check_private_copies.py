@@ -123,9 +123,8 @@ SITES = [
     {"id": "X7", "product": "kP10GrainSplit", "refs": "126 s4 X7",
      "what": "TD own grain split when the shared one does not fit",
      # 15b A5 (coreplan-C10-15b:31): TD's private Splitter is deleted; GrainSplit::Gpu::CheckFit is only a reader fit check.
-     "re": r"\bown grain split\b", "raw": True,
-     "wide": r"\bown grain split\b",
-     "only": [_M + "repair/temporal_detail/TemporalDetailGpu.cpp"]},
+     # Wave P1b: legacy TemporalDetailGpu.cpp retired; scan all production files directly for any reintroduced "own grain split".
+     "re": r"\bown grain split\b", "raw": True},
 ]
 
 # Rule c (refs/126 s1.3): a call of an owner compute symbol OUTSIDE the owning folder, in a file that shows no

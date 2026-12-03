@@ -123,20 +123,6 @@
    "note": "CAM16 appearance PRE_OUTPUT shader tests; WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
   },
   {
-   "kind": "method",
-   "value": "TemporalDetailGpuTests::TemporalDetailGpuTiming",
-   "category": "Bench",
-   "file": "src/VP-V/modules/repair/temporal_detail/tests/TemporalDetailGpuTests.cpp",
-   "note": "RP-14: opt-in Bench (VP_TEST_BENCH=1) on hardware GPU (VP_TEST_GPU=hardware)."
-  },
-  {
-   "kind": "class",
-   "value": "TemporalDetailGpuTests",
-   "category": "GpuWarp",
-   "file": "src/VP-V/modules/repair/temporal_detail/tests/TemporalDetailGpuTests.cpp",
-   "note": "WARP unless VP_TEST_GPU=hardware; TemporalDetailGpuTiming carries Category Bench."
-  },
-  {
    "kind": "class",
    "value": "ChromaCflGpuTests",
    "category": "GpuWarp",

@@ -17,9 +17,11 @@
 #include <vprenderer/LibplaceboRendererPluginApi.h>
 #include <VP-V/abi/VpvHostCalls.h>
 #include <VP-V/abi/VpvPluginGuard.h>
+#include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <ConfigFile.h>
 #include <RendererProfileConfig.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -333,10 +335,89 @@ namespace VpScaleRenderCore
 		if (job.motion)
 		{
 			// The motion overrides in a configuration of the tool's own (the job's file is not changed),
-			// validated with the renderer's own reader before anything renders.
-			const std::string motionConfig = job.shots + "\\vp-scale-render-motion.cfg";
+			// split cleanly into pure Bill config + sibling vpv.cfg (preserving any existing sibling vpv.cfg)
+			// and validated with both Bill's reader and VP-V's sidecar validator before anything renders.
+			std::string motionConfig = job.shots + "\\vp-scale-render-motion.cfg";
+			std::string motionVpvPath = Vpv::SidecarConfig::ResolveVpvConfigPath(motionConfig);
+			const std::string srcVpvPath = Vpv::SidecarConfig::ResolveVpvConfigPath(job.configPath);
+			if (_stricmp(motionVpvPath.c_str(), srcVpvPath.c_str()) == 0)
+			{
+				const std::string isolatedDir = job.shots + "\\vp-scale-render-motion-cfg";
+				CreateDirectoryA(isolatedDir.c_str(), nullptr);
+				motionConfig = isolatedDir + "\\vp-scale-render-motion.cfg";
+				motionVpvPath = Vpv::SidecarConfig::ResolveVpvConfigPath(motionConfig);
+			}
+			const std::string srcVpvText = Vpv::SidecarConfig::SidecarExistsFor(job.configPath) ? ReadText(srcVpvPath) : std::string();
 			Seq::SectionPlan plan;
-			std::ofstream(motionConfig, std::ios::binary | std::ios::trunc) << Seq::WithMotionOverrides(ReadText(job.configPath), &plan);
+			const std::string overridden = Seq::WithMotionOverrides(ReadText(job.configPath), &plan);
+			std::string pureBillOut, motionVpvOut;
+			Vpv::SidecarConfig::SplitMixedConfigText(overridden, pureBillOut, motionVpvOut);
+			std::ofstream(motionConfig, std::ios::binary | std::ios::trunc) << pureBillOut;
+
+			// Merge sibling vpv.cfg with motion overrides without emitting duplicate section headers.
+			std::vector<std::string> sectionOrder;
+			std::map<std::string, std::string> sectionHeaders;
+			std::map<std::string, std::vector<std::string>> keyOrder;
+			std::map<std::string, std::map<std::string, std::string>> sectionValues;
+			auto mergeIni = [&](const std::string& text)
+			{
+				std::istringstream in(text);
+				std::string line, currentNorm;
+				bool firstLine = true;
+				while (std::getline(in, line))
+				{
+					if (firstLine)
+					{
+						firstLine = false;
+						if (line.size() >= 3 &&
+							static_cast<unsigned char>(line[0]) == 0xEF &&
+							static_cast<unsigned char>(line[1]) == 0xBB &&
+							static_cast<unsigned char>(line[2]) == 0xBF)
+						{
+							line.erase(0, 3);
+						}
+					}
+					if (!line.empty() && line.back() == '\r') line.pop_back();
+					const std::string trimmed = ConfigFile::Trim(line);
+					if (trimmed.empty() || trimmed[0] == '#' || trimmed[0] == ';') continue;
+					if (trimmed.front() == '[' && trimmed.back() == ']' && trimmed.size() >= 2)
+					{
+						const std::string hdr = ConfigFile::Trim(trimmed.substr(1, trimmed.size() - 2));
+						currentNorm = ConfigFile::NormalizeName(hdr);
+						if (!currentNorm.empty() && sectionHeaders.find(currentNorm) == sectionHeaders.end())
+						{
+							sectionOrder.push_back(currentNorm);
+							sectionHeaders[currentNorm] = hdr;
+						}
+						continue;
+					}
+					const size_t colon = trimmed.find(':');
+					const size_t eq = trimmed.find('=');
+					const size_t sep = colon == std::string::npos ? eq : (eq == std::string::npos ? colon : (std::min)(colon, eq));
+					if (sep == std::string::npos || currentNorm.empty()) continue;
+					const std::string key = ConfigFile::NormalizeName(trimmed.substr(0, sep));
+					const std::string val = ConfigFile::Trim(trimmed.substr(sep + 1));
+					if (key.empty()) continue;
+					auto& vals = sectionValues[currentNorm];
+					if (vals.find(key) == vals.end()) keyOrder[currentNorm].push_back(key);
+					vals[key] = val;
+				}
+			};
+			mergeIni(srcVpvText);
+			mergeIni(motionVpvOut);
+			std::ostringstream mergedVpv;
+			for (const std::string& sec : sectionOrder)
+			{
+				mergedVpv << "[" << sectionHeaders[sec] << "]\n";
+				for (const std::string& k : keyOrder[sec])
+					mergedVpv << k << ": " << sectionValues[sec][k] << "\n";
+			}
+			const std::string mergedVpvText = mergedVpv.str();
+			if (!mergedVpvText.empty())
+				std::ofstream(motionVpvPath, std::ios::binary | std::ios::trunc) << mergedVpvText;
+			else
+				DeleteFileA(motionVpvPath.c_str());
+
 			job.configPath = motionConfig;
 			std::string targets;
 			for (const std::string& t : plan.targets) targets += (targets.empty() ? "" : ", ") + ("[" + t + "]");
@@ -349,6 +430,21 @@ namespace VpScaleRenderCore
 				say("ASSERT: configuration rejected: " + cfgError);
 				outcome.rc = 8;
 				return outcome;
+			}
+			if (!mergedVpvText.empty())
+			{
+				ConfigFile vpvCfg;
+				std::string vpvErr;
+				if (!vpvCfg.Load(motionVpvPath, ConfigFile::ReadPolicy::Fresh) || !vpvCfg.GetWarnings().empty() ||
+					!Vpv::SidecarConfig::ValidateVpvConfig(vpvCfg, vpvErr))
+				{
+					if (vpvErr.empty())
+						vpvErr = !vpvCfg.GetWarnings().empty() ? vpvCfg.GetWarnings().front() : ("cannot load " + motionVpvPath);
+					CaptureLog(("VpScaleRender: VPV SIDECAR REJECTED (with the motion overrides): " + vpvErr).c_str());
+					say("ASSERT: vpv sidecar rejected: " + vpvErr);
+					outcome.rc = 8;
+					return outcome;
+				}
 			}
 		}
 		{
