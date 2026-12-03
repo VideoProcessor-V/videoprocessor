@@ -1646,7 +1646,7 @@ void AnalysisLane::CarryCpuFrom(const LaneState& oldSt, LaneState& newSt, uint64
         // kGraph was just advanced by GraphOwner::Update for this non-discontinuity rebuild; check every other
         // honoured counter (kFull, kContinuity, kSettings*, era, ancient) so a discontinuity never leaks stale bytes.
         const VpIndicator::CounterMask carryMask = cn.reads & ~VpIndicator::Bit(VpIndicator::kGraph);
-        const uint64_t keepHistory = (std::max)<uint64_t>(uint64_t(nn.history) + uint64_t(newSt.graph.maxSealLag), 1u);
+        const uint64_t keepHistory = (std::max)(uint64_t(nn.history) + uint64_t(newSt.graph.maxSealLag), uint64_t(1u));
         const SlotSet& cset = oldSt.table->At(ci);
         if (oldSt.runner) {
             for (uint16_t k = 0; k < cset.Ring(); ++k) {
@@ -1720,7 +1720,7 @@ void AnalysisLane::PruneCarriedCpu(uint64_t sealedSeq, const LaneState& st)
         const int idx = st.IndexOf(id);
         if (idx < 0)
             return 0u;
-        return (std::max)<uint64_t>(uint64_t(st.table->NodeAt(size_t(idx)).history) + uint64_t(st.graph.maxSealLag), 1u);
+        return (std::max)(uint64_t(st.table->NodeAt(size_t(idx)).history) + uint64_t(st.graph.maxSealLag), uint64_t(1u));
     });
 }
 
@@ -1741,7 +1741,7 @@ std::shared_ptr<LaneState> AnalysisLane::BuildState(const Registry& reg, const s
     st->firstSeq = fromSeq;
     st->nextExpectedRetire = fromSeq;
     st->generation = stateGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1u;
-    st->ring.reset(new LaneSourceRing((std::max)<size_t>(st->graph.framesInFlight, 4u)));
+    st->ring.reset(new LaneSourceRing((std::max)(size_t(st->graph.framesInFlight), size_t(4u))));
     st->table.reset(new SlotTable(st->graph));
     st->table->SeedFrom(fromSeq);
     assert(st->table->Valid());

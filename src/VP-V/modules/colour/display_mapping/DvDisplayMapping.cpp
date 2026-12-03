@@ -5,6 +5,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <pch.h>
 #include <VP-V/modules/colour/display_mapping/DvHostStage.h>
 
 #include <algorithm>
