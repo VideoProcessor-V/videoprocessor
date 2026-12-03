@@ -12,6 +12,11 @@
 #include <VP-V/modules/input/capture/MagewellCapturePolicy.h>
 
 #include <VP-V/modules/input/capture/DeckLinkCapturePolicy.h>
+#pragma warning(push)
+#pragma warning(disable : 4201 4244 4324)
+#include <VP-V/modules/input/capture/GpuRgbUnpack.h>
+#pragma warning(pop)
+#include <VP-V/tests/SettingsTestSupport.h>
 #include <blackmagic_decklink/BlackMagicDeckLinkCaptureDevice.h>
 #include <blackmagic_decklink/BlackMagicDeckLinkTranslate.h>
 #include <magewell/MagewellBackend.h>
@@ -275,6 +280,74 @@ namespace Tests
 				rgb10Flags, prefs, [canonical](BMDPixelFormat fmt) { return fmt == canonical; }, usedFallback);
 			Assert::AreEqual<unsigned>(static_cast<unsigned>(canonical), static_cast<unsigned>(fallbackFmt));
 			Assert::IsTrue(usedFallback, L"negative control: unsupported preferred format must fall back to canonical with usedFallback=true");
+		}
+
+		// Interconnect MEDIUM-2 (Item 9): GpuRgbUnpack contract precision (colorDepth / bitShift / fullRange)
+		// matches the 16-bit rgba16 container for 12-bit R12B/R12L (12/4), 10-bit R10b/R10l (10/6),
+		// 16-bit limited R210 (16/0), and 8-bit ARGB/BGRA (8/8) — never hardcoded 10/6 on 12-bit captures.
+		TEST_METHOD(RawRgbUnpackContractPrecisionMatchesBitDepthForR12R10R210And8Bit)
+		{
+			struct Case
+			{
+				VideoFrameEncoding enc;
+				bool fullRange;
+				int colorDepth;
+				int bitShift;
+			};
+			const Case cases[] = {
+				{ VideoFrameEncoding::R12B,      true,  12, 4 },
+				{ VideoFrameEncoding::R12L,      true,  12, 4 },
+				{ VideoFrameEncoding::R10b,      false, 10, 6 },
+				{ VideoFrameEncoding::R10l,      false, 10, 6 },
+				{ VideoFrameEncoding::R210,      false, 16, 0 },
+				{ VideoFrameEncoding::ARGB_8BIT, true,   8, 8 },
+				{ VideoFrameEncoding::BGRA_8BIT, true,   8, 8 },
+			};
+			for (const Case& c : cases)
+			{
+				Assert::IsTrue(GpuRgbUnpack::Supports(c.enc), L"RGB encoding must be supported by GpuRgbUnpack");
+				const VideoFrameFormatterOutputContract contract = GpuRgbUnpack::Contract(c.enc);
+				Assert::AreEqual(c.fullRange, contract.sampleRange == VideoFrameSampleRange::FULL);
+				Assert::AreEqual<int>(c.colorDepth, static_cast<int>(contract.colorDepth));
+				Assert::AreEqual<int>(c.bitShift, static_cast<int>(contract.bitShift));
+				Assert::AreEqual(16, static_cast<int>(contract.colorDepth) + static_cast<int>(contract.bitShift),
+					L"rgba16 container invariant: colorDepth + bitShift == 16");
+			}
+
+			// Negative controls (Rule 3): 12-bit R12B/R12L Contract must NOT report the old hardcoded 10/6,
+			// and non-RGB YCbCr encodings must not be accepted by GpuRgbUnpack::Supports.
+			const VideoFrameFormatterOutputContract r12b = GpuRgbUnpack::Contract(VideoFrameEncoding::R12B);
+			const VideoFrameFormatterOutputContract r12l = GpuRgbUnpack::Contract(VideoFrameEncoding::R12L);
+			Assert::AreNotEqual<int>(10, static_cast<int>(r12b.colorDepth));
+			Assert::AreNotEqual<int>(6, static_cast<int>(r12b.bitShift));
+			Assert::AreNotEqual<int>(10, static_cast<int>(r12l.colorDepth));
+			Assert::AreNotEqual<int>(6, static_cast<int>(r12l.bitShift));
+			Assert::IsFalse(GpuRgbUnpack::Supports(VideoFrameEncoding::V210));
+			Assert::IsFalse(GpuRgbUnpack::Supports(VideoFrameEncoding::UYVY));
+			Assert::IsFalse(GpuRgbUnpack::Supports(VideoFrameEncoding::P010));
+		}
+
+		// Interconnect LOW-3 (Item 14): ExtensionHub::OnLifecycle iterates modules in forward order, so
+		// HubBootstrap MUST register CaptureExtension AFTER VectorEngineExtension and SkeletonModule
+		// (ensuring MotionAheadProducer stops and SkeletonModule joins its lane worker before EarlyUpload::Close()).
+		TEST_METHOD(HubBootstrapOrdersCaptureExtensionAfterVectorEngineAndSkeleton)
+		{
+			const std::string boot = SettingsTestSupport::ReadFile(
+				SettingsTestSupport::RepoRoot() + "src\\VP-V\\core\\hub\\HubBootstrap.cpp");
+			Assert::IsFalse(boot.empty(), L"HubBootstrap.cpp must be readable");
+			const size_t posVec = boot.find("VpMotion::RegisterVectorEngineExtension();");
+			const size_t posPlanes = boot.find("Vpv::Capture::RegisterSourcePlanesModule();");
+			const size_t posSkel = boot.find("Vpv::Skeleton::RegisterSkeletonModule();");
+			const size_t posCap = boot.find("Vpv::Capture::RegisterCaptureExtension();");
+			Assert::IsTrue(posVec != std::string::npos && posPlanes != std::string::npos &&
+				posSkel != std::string::npos && posCap != std::string::npos,
+				L"All required hub registrations must exist in HubBootstrap.cpp");
+			Assert::IsTrue(posPlanes < posSkel,
+				L"SourcePlanesModule must remain strictly before SkeletonModule (H-01)");
+			Assert::IsTrue(posVec < posCap,
+				L"LOW-3: VectorEngineExtension must precede CaptureExtension so MotionAheadProducer stops before EarlyUpload::Close()");
+			Assert::IsTrue(posSkel < posCap,
+				L"LOW-3: SkeletonModule must precede CaptureExtension so lane workers join before EarlyUpload::Close()");
 		}
 	};
 }
