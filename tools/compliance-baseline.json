@@ -1,0 +1,4 @@
+{
+ "since": "acdb150ce",
+ "why": "Clean-slate v2.0.11-beta re-graft tree baseline (d17f10f0d..acdb150ce off 246353416); N2/N3/N4 diff checks gate all post-regraft commits while full baselines enforce whole-tree ceilings."
+}

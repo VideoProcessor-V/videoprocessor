@@ -1,0 +1,103 @@
+{
+ "schema": 1,
+ "base_ref": "246353416",
+ "totals": {
+  "exec_stmts": 58,
+  "call_sites": 54,
+  "decls_and_directives": 19,
+  "build_units": 1,
+  "total_units": 78,
+  "renderer_exec_stmts": 45,
+  "renderer_total_units": 54,
+  "production_exec_stmts": 58,
+  "production_total_units": 77,
+  "tests_exec_stmts": 0,
+  "project_build_units": 1
+ },
+ "files": {
+  "Directory.Build.targets": {
+   "call_sites": 0,
+   "exec_stmts": 0,
+   "decls_and_directives": 0,
+   "build_units": 1
+  },
+  "src/VideoProcessor-Config/ConfigEditorWindow.cpp": {
+   "call_sites": 2,
+   "exec_stmts": 2,
+   "decls_and_directives": 1,
+   "build_units": 0
+  },
+  "src/VideoProcessor-Config/ConfigEditorWindow.h": {
+   "call_sites": 0,
+   "exec_stmts": 0,
+   "decls_and_directives": 1,
+   "build_units": 0
+  },
+  "src/VideoProcessor-GUI/VideoProcessorApp.cpp": {
+   "call_sites": 1,
+   "exec_stmts": 1,
+   "decls_and_directives": 1,
+   "build_units": 0
+  },
+  "src/VideoProcessor-GUI/VideoProcessorDlg.cpp": {
+   "call_sites": 3,
+   "exec_stmts": 4,
+   "decls_and_directives": 1,
+   "build_units": 0
+  },
+  "src/VideoProcessor-GUI/VideoProcessorDlg.h": {
+   "call_sites": 0,
+   "exec_stmts": 0,
+   "decls_and_directives": 1,
+   "build_units": 0
+  },
+  "src/VideoProcessor-Lib/DebugLog.h": {
+   "call_sites": 2,
+   "exec_stmts": 3,
+   "decls_and_directives": 1,
+   "build_units": 0
+  },
+  "src/VideoProcessor-Lib/VideoState.h": {
+   "call_sites": 0,
+   "exec_stmts": 0,
+   "decls_and_directives": 1,
+   "build_units": 0
+  },
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp": {
+   "call_sites": 3,
+   "exec_stmts": 6,
+   "decls_and_directives": 1,
+   "build_units": 0
+  },
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.h": {
+   "call_sites": 1,
+   "exec_stmts": 0,
+   "decls_and_directives": 1,
+   "build_units": 0
+  },
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": {
+   "call_sites": 38,
+   "exec_stmts": 38,
+   "decls_and_directives": 3,
+   "build_units": 0
+  },
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.h": {
+   "call_sites": 0,
+   "exec_stmts": 0,
+   "decls_and_directives": 3,
+   "build_units": 0
+  },
+  "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h": {
+   "call_sites": 3,
+   "exec_stmts": 3,
+   "decls_and_directives": 3,
+   "build_units": 0
+  },
+  "src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp": {
+   "call_sites": 1,
+   "exec_stmts": 1,
+   "decls_and_directives": 1,
+   "build_units": 0
+  }
+ }
+}

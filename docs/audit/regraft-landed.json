@@ -1,0 +1,7 @@
+{
+ "schema": 1,
+ "bill_base": "246353416",
+ "bill_tag": "origin/v2.0.11-beta",
+ "regraft_date": "2026-12-02",
+ "note": "Clean-slate Stage B+C re-graft onto Bill origin/v2.0.11-beta (246353416): 14 Bill files (13 prod + Directory.Build.targets), 58 executable statements (45 renderer), 111 honest prod H2 lines, LVR.cpp TU 1130 (COR-01), 0 Bill test edits, 0 Bill .vcxproj edits, 0 out-of-line Bill methods under src/VP-V/, 0 temporary A3 exceptions."
+}

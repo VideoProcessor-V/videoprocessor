@@ -1,0 +1,1437 @@
+{
+ "schema": 1,
+ "units": {
+  "U1": {
+   "name": "grain_estimate",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/input/source_analysis/SourceResolutionDetector.cpp",
+     "pattern": "noiseLevel",
+     "kind": "false_positive",
+     "reason": "noiseLevel is a rounding-floor threshold (flatSpreadCodes x code step), not a grain estimate (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/SourceResolutionDetector.h",
+     "pattern": "noiseLevel",
+     "kind": "false_positive",
+     "reason": "noiseLevel is a rounding-floor threshold (flatSpreadCodes x code step), not a grain estimate (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/regions/RegionEvidence.h",
+     "pattern": "split\\.f\\.get|GrainView",
+     "kind": "false_positive",
+     "reason": "GrainView reads the P10 Wiener share f: a consumer read (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/temporal_detail/TemporalDetail.h",
+     "pattern": "kSignificanceLo|kGrainBudget|kCleanKappa|significanceLo|baseGrainSigmas",
+     "kind": "false_positive",
+     "reason": "consumer threshold in units of the shared grain level / holder of the shared N (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/temporal_detail/TemporalDetailModel.h",
+     "pattern": "std::vector<double> N;",
+     "kind": "false_positive",
+     "reason": "holder of the shared block grain level N, not an estimate (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/texture_restore/TextureRestore.h",
+     "pattern": "kGrainExcess|kTextureMargin|kTextureSigLo|kLowChangeNoise",
+     "kind": "false_positive",
+     "reason": "TR thresholds in grain-level units, not an estimator (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/temporal_detail/TemporalDetailModel.h",
+     "pattern": "p\\.grainCal = kGrainCal",
+     "kind": "shared_function_use",
+     "reason": "CPU reference model calls the owner function GrainSplit::Compute for tests (switch to GrainSplit::DefaultParams with the GPU fix) (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/texture_restore/TextureRestore.h",
+     "pattern": "^\\s*constexpr (int|double) \\w+ = kGrainLaw\\.\\w+;",
+     "kind": "false_positive",
+     "reason": "reads the U1 grain law by name (GrainSplit::DefaultParams), not a private copy (B2 unit move, ND04; verified at r2/job1-b2 f2a63dd3e)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/composed/ComposedVectorPlan.h",
+     "pattern": "^enum class Reader : uint8_t \\{ P10gGrainLevel = 0, TemporalDetail, kCount \\};$|^\\s*case Reader::P10gGrainLevel: return \"grain level\";$",
+     "kind": "false_positive",
+     "reason": "reader identity of the composed-vectors depth law (enum Reader::P10gGrainLevel :35 and its Ctrl+I display name \"grain level\" :40): names the P10g reader, computes no grain estimate (ECV3 audit c5-audit-ecv3.md; WAIVER-ECV-U1-KFP)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/texture_restore/TextureRestore.cpp",
+     "pattern": "kWienerKappa|required for grain level N",
+     "kind": "false_positive",
+     "reason": "TR consumer Wiener kappa constant (from U1 kGrainLaw) and P11 re_s4 diagnostic message (GRAIN_BODY deleted in W4-4; WAIVER-SHARED-UNITS-ZERO)"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscale.cpp",
+     "pattern": "grain_level|grainLevel|GrainLevelEnergyScale|useGrainLevelNls|grainNlsActive",
+     "kind": "false_positive",
+     "reason": "CF-2 M1 + W4-3d G9: consumer read/NLS flag of published kP10gGrainLevel texture/scale in blend pass (not a private grain estimate; WAIVER-CF2-M1-U1; WAIVER-SHARED-UNITS-ZERO)"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscale.h",
+     "pattern": "GrainLevelSource|GrainLevelEnergyScale|SetGrainLevel|ClearGrainLevel|grainLevel|kP10gGrainLevel",
+     "kind": "false_positive",
+     "reason": "CF-2 M1: consumer API/holder for published kP10gGrainLevel product (not a private grain estimate; WAIVER-CF2-M1-U1)"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscaleStage.cpp",
+     "pattern": "kP10gGrainLevel|GrainLevelSource|SetGrainLevel|ClearGrainLevel|no grain level",
+     "kind": "false_positive",
+     "reason": "CF-2 M1: skeleton Acquire/status seam reading published kP10gGrainLevel (not a private grain estimate; WAIVER-CF2-M1-U1)"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscaleStage.h",
+     "pattern": "kP10gGrainLevel",
+     "kind": "false_positive",
+     "reason": "CF-2 M1: comment/struct documenting kP10gGrainLevel consumer seam (not a private grain estimate; WAIVER-CF2-M1-U1)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectGpu.cpp",
+     "pattern": "noiseSigma(Cb|Cr)?Est",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectGpu.h",
+     "pattern": "noiseSigma(Cb|Cr)?Est",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectResidualRef.cpp",
+     "pattern": "noiseSigma(Cb|Cr)?Est",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectResidualRef.h",
+     "pattern": "noiseSigma(Cb|Cr)?Est",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTracker.cpp",
+     "pattern": "noiseSigma(Cb|Cr)?Est",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTracker.h",
+     "pattern": "noiseSigma(Cb|Cr)?Est",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTypes.h",
+     "pattern": "noiseSigma(Cb|Cr)?Est",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectGpuParityTests.cpp",
+     "pattern": "noiseSigma(Cb|Cr)?Est",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectResidualTests.cpp",
+     "pattern": "noiseSigma(Cb|Cr)?Est",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectTruthEvalTests.cpp",
+     "pattern": "noiseSigma(Cb|Cr)?Est",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: Stage A residual-floor diagnostics; the only private MAD estimate runs behind Config::evaluationNoiseStandIn (default OFF, evaluation only); production takes the shared P10g grain (grainVarMap) or abstains (AbstainReason::NoSharedNoise) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectFallbacks.h",
+     "pattern": "no private noise estimate|grain / noise product|noise level is not available|test-only noise estimate",
+     "kind": "false_positive",
+     "reason": "FastObjects review MEDIUM-2 (work lane 2026-11-28): plain-language fallback catalog text naming the missing shared P10g grain product and the evaluation-only noise stand-in; no estimate is computed here"
+    }
+   ]
+  },
+  "U2": {
+   "name": "gaussian_band_split",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/input/source_analysis/regions/RegionEvidence.h",
+     "pattern": "GrainSplit\\.h",
+     "kind": "false_positive",
+     "reason": "reads the U1 grain-split product (GrainSplit::Compute), not a band-split copy"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/regions/RegionEvidence.h",
+     "pattern": "refMsSplit",
+     "kind": "false_positive",
+     "reason": "cost constant in a comment-trailing config line, no kernel"
+    },
+    {
+     "file": "src/VP-V/modules/repair/temporal_detail/TemporalDetailModel.h",
+     "pattern": "GrainSplit\\.h",
+     "kind": "false_positive",
+     "reason": "reads the U1 grain-split product (GrainSplit::Compute), not a band-split copy"
+    },
+    {
+     "file": "src/VP-V/modules/repair/temporal_detail/TemporalDetailModel.h",
+     "pattern": "std::exp\\(-0\\.5 \\* sig",
+     "kind": "false_positive",
+     "reason": "analytic Gaussian frequency response of a sigma, not a spatial kernel"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/chroma_upscale/ChromaCfl.h",
+     "pattern": "GrainSplit\\.h",
+     "kind": "false_positive",
+     "reason": "reads the U1 grain-split product (GrainSplit::Compute), not a band-split copy"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/global_model/GlobalModelTemporal.cpp",
+     "pattern": "std::exp\\(-0\\.5 \\* d \\* d\\)",
+     "kind": "false_positive",
+     "reason": "temporal weight law of the camera fit, not a spatial band split"
+    },
+    {
+     "file": "src/VP-V/modules/repair/texture_restore/TextureRestore.h",
+     "pattern": "kSigma1 = 1\\.0",
+     "kind": "false_positive",
+     "reason": "the sigma constants themselves; the Gaussian law now lives in the unit"
+    },
+    {
+     "file": "src/VP-V/modules/motion/consumers/FrameInterpolator.cpp",
+     "pattern": "gp_w\\(i\\)",
+     "kind": "residual",
+     "reason": "Bill-owned low-band law (GrainPreserve::LowWeightsGlsl / gp_w); the consumer calls Bill's function, so the law cannot move into the unit without editing Bill's header or a GPU run proving the emitted shader unchanged; migrate with the SA5 repair package"
+    },
+    {
+     "file": "src/VP-V/modules/motion/consumers/FrameInterpolator.cpp",
+     "pattern": "LowWeightsGlsl",
+     "kind": "residual",
+     "reason": "Bill-owned low-band law (GrainPreserve::LowWeightsGlsl / gp_w); the consumer calls Bill's function, so the law cannot move into the unit without editing Bill's header or a GPU run proving the emitted shader unchanged; migrate with the SA5 repair package"
+    },
+    {
+     "file": "src/VP-V/modules/repair/deband/VpDebander.cpp",
+     "pattern": "gp_w\\(i\\)",
+     "kind": "residual",
+     "reason": "Bill-owned low-band law (GrainPreserve::LowWeightsGlsl / gp_w); the consumer calls Bill's function, so the law cannot move into the unit without editing Bill's header or a GPU run proving the emitted shader unchanged; migrate with the SA5 repair package"
+    },
+    {
+     "file": "src/VP-V/modules/repair/deband/VpDebander.cpp",
+     "pattern": "LowWeightsGlsl",
+     "kind": "residual",
+     "reason": "Bill-owned low-band law (GrainPreserve::LowWeightsGlsl / gp_w); the consumer calls Bill's function, so the law cannot move into the unit without editing Bill's header or a GPU run proving the emitted shader unchanged; migrate with the SA5 repair package"
+    },
+    {
+     "file": "src/VP-V/modules/repair/texture_restore/DetailPulse.cpp",
+     "pattern": "gp_w\\(k\\)",
+     "kind": "residual",
+     "reason": "Bill-owned low-band law (GrainPreserve::LowWeightsGlsl / gp_w); the consumer calls Bill's function, so the law cannot move into the unit without editing Bill's header or a GPU run proving the emitted shader unchanged; migrate with the SA5 repair package"
+    },
+    {
+     "file": "src/VP-V/modules/repair/texture_restore/DetailPulse.cpp",
+     "pattern": "LowWeightsGlsl",
+     "kind": "residual",
+     "reason": "Bill-owned low-band law (GrainPreserve::LowWeightsGlsl / gp_w); the consumer calls Bill's function, so the law cannot move into the unit without editing Bill's header or a GPU run proving the emitted shader unchanged; migrate with the SA5 repair package"
+    },
+    {
+     "file": "src/VP-V/modules/repair/texture_restore/TextureRestore.h",
+     "pattern": "return VpUnit::BandFromBase::HalfSigma",
+     "kind": "false_positive",
+     "reason": "thin forwarder of HalfSigma to the unit; the law lives in BandFromBase"
+    },
+    {
+     "file": "src/VP-V/modules/repair/texture_restore/TextureRestore.h",
+     "pattern": "^\\s*inline int Radius1\\(",
+     "kind": "false_positive",
+     "reason": "thin forwarder of Radius1 to VpUnit::BandFromBase::BandRadius; the law lives in BandFromBase (WAIVER-SHARED-UNITS-ZERO)"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/identity/FrameQuality.h",
+     "pattern": "1\\.4826",
+     "kind": "false_positive",
+     "reason": "MAD-to-sigma constant of the noise estimate (sigma = 1.4826 * median), not a band-split sigma"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/light_level/LightLevelBlocksGlsl.h",
+     "pattern": "exp\\(-0\\.5 \\* d[xy] \\* d[xy]\\)",
+     "kind": "false_positive",
+     "reason": "Gaussian surround weight over the P11 block grid (J_surround), not a band split of the picture"
+    },
+    {
+     "file": "src/VP-V/modules/repair/temporal_detail/TemporalDetail.h",
+     "pattern": "^#include <VP-V/modules/repair/grain_split/GrainSplit\\.h>$",
+     "kind": "false_positive",
+     "reason": "include of the U1 grain law header: TD reads blockPx, no band-split copy (B2 unit move, ND04; verified at r2/job1-b2 f2a63dd3e)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/texture_restore/TextureRestore.h",
+     "pattern": "^#include <VP-V/modules/repair/grain_split/GrainSplit\\.h>$",
+     "kind": "false_positive",
+     "reason": "include of the U1 grain law header: TR reads tile/sub-blocks/calibration/kappa, no band-split copy (B2 unit move, ND04; verified at r2/job1-b2 f2a63dd3e)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/texture_restore/TextureRestore.h",
+     "pattern": "^\\s*constexpr double kSigma1 = VpUnit::BandFromBase::kSigmaFine, kSigma2 = VpUnit::BandFromBase::kSigmaBase, kSigma3 = VpUnit::BandFromBase::kSigmaLow;",
+     "kind": "false_positive",
+     "reason": "reads the U2 unit sigma table; band splits is a trailing comment (B2 unit move, ND04; verified at r2/job1-b2 f2a63dd3e)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTypes.h",
+     "pattern": "exp\\(-0\\.5",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: normal / chi-square density terms of the exact statistical tail helpers, not a Gaussian band split"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectRefineRef.h",
+     "pattern": "ceil\\(3\\*",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: field note: 3-sigma search radius, not a Gaussian kernel"
+    },
+    {
+     "file": "src/VP-V/modules/repair/temporal_detail/v2/TdV2Config.h",
+     "pattern": "enableHalfResLowBandSplit|HalfResLowBandSplitActive",
+     "kind": "false_positive",
+     "reason": "TD v2 SC-05 boolean config flag and predicate naming the half-res low-band split mode (the Gaussian kernel taps come from U2 VpUnit::BandFromBase::HalfSigma/Taps/BlurTaps)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/temporal_detail/v2/TdV2Gpu.h",
+     "pattern": "HalfResLowBandSplitActive|HalfResLowBandSplit|midPassbandPeak = std::exp\\(-0\\.5",
+     "kind": "false_positive",
+     "reason": "TD v2 SC-05 config predicate, stand-in diagnostic text, and analytic Gaussian frequency response midPassbandPeak (not a spatial band-split kernel)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h",
+     "pattern": "HalfResLowBandSplit|halfResLowBandSplit",
+     "kind": "false_positive",
+     "reason": "TD v2 SC-05 CPU twin delegates directly to U2 VpUnit::BandFromBase::HalfSigma / Taps / BlurTaps (function/parameter name matches band-split regex only)"
+    },
+    {
+     "file": "src/VP-V/core/vprenderer/GrainPreserve.h",
+     "pattern": "LowHalfSigma|LowWeightsGlsl|gp_w|std::exp\\(-0\\.5",
+     "kind": "relocated_preexisting",
+     "reason": "Pre-existing VP-V helper relocated out of src/VideoProcessor-Lib/vprenderer/GrainPreserve.h during v2.0.11-beta re-graft (previously classified [bill] before relocation; migrate with SA5 repair package)"
+    }
+   ]
+  },
+  "U3": {
+   "name": "half_luma_downsample",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/colour/appearance/Cam16LutCache.cpp",
+     "pattern": "^float ap_ecc\\(float h\\) \\{ return 0\\.25 \\* \\(cos\\(h \\+ 2\\.0\\) \\+ 3\\.8\\); \\}$",
+     "kind": "false_positive",
+     "reason": "CIECAM16 eccentricity factor e_t = 0.25*(cos(h+2)+3.8) inside 3D LUT generator, not a 2x2 half-luma box (W4-6.6; WAIVER-SHARED-UNITS-ZERO)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/consumers/FrameInterpolator.cpp",
+     "pattern": "vec3 lap = c - 0\\.25 \\* \\(n0 \\+ n1 \\+ n2 \\+ n3\\);",
+     "kind": "false_positive",
+     "reason": "4-neighbor RGB local-contrast Laplacian for soft occlusion weight, not a 2x2 half-luma downsample (W4-6.2; WAIVER-SHARED-UNITS-ZERO)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/matcher/DejudderWarp.cpp",
+     "pattern": "^\\s*const char\\* const DOWNSAMPLE_BODY = R\"GLSL\\($|^\\s*bool MotionWarp::Downsample\\(pl_tex luma, pl_tex half,|^\\s*header\\.c_str\\(\\), DOWNSAMPLE_BODY,$|(^\\s*return |[!:(] ?)Downsample\\([ab]\\.luma, half[AB], l1[AB], l2[AB], [ab]\\.fullRange,",
+     "kind": "false_positive",
+     "reason": "names only: the DOWNSAMPLE_BODY raw-string opener (:33), the MotionWarp::Downsample definition (:2694), its Dispatch argument (:2706) and its four calls (:3831/:3906/:3907/:3930). The body's 2x2 box already calls the shared accessor `vpu_half_luma(src, p) * codes` (:48, since 5b43fc22a, gated ca7a194aa), header VpUnit::HalfLuma::Glsl() (:2704); no private box remains (U3 one copy, verified at r2/u3-one-copy). The 4x4 pyramid step is the unit's VpUnit::HalfLuma::GlslBox4x4LevelBody() (PyramidBody, r2/c3-u3-one; line numbers at r2/c3-u3-one)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/matcher/DejudderWarp.h",
+     "pattern": "^\\s*bool Downsample\\(pl_tex luma, pl_tex half, pl_tex l1, pl_tex l2, bool fullRange,",
+     "kind": "false_positive",
+     "reason": "declaration of MotionWarp::Downsample (:659); its body calls the shared accessor vpu_half_luma (DejudderWarp.cpp:48, since 5b43fc22a); no private box (U3 one copy, verified at r2/u3-one-copy)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/consumers/FrameInterpolator.cpp",
+     "pattern": "^DEFINE_LOWBI\\(low_half_[ab], low_[ab]\\)$|^#define LOW_[AB]\\(P\\) low_half_[ab]\\(\\(P\\) \\* 0\\.5\\)$|^\\s*const char\\* const LOW_HALF_BODY = R\"GLSL\\($|Compute\\(dispatch, description, halfHeader, LOW_HALF_BODY, passHalf,",
+     "kind": "false_positive",
+     "reason": "names only: DEFINE_LOWBI(low_half_a/b) (:171/:172) instantiate a BILINEAR read (mix of 4 taps at fractional weights) of the half-resolution low band, and LOW_A/LOW_B (:174/:175) call it at p * 0.5 (a coordinate scale); the LOW_HALF_BODY raw-string opener (:329) and its Compute call in LowBand (:500). The 2x2 box itself calls the shared accessor vpu_half_luma_rgba_at(src, ivec2(0), q) (:333, header VpUnit::HalfLuma::GlslRgbaAt() :498) since r2/u3-one-copy b6584ab9b; no private box remains"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/MotionAheadProducer.cpp",
+     "pattern": "LumaOf",
+     "kind": "false_positive",
+     "reason": "RGB structure-luma formula (R + 2G + B + 2) >> 2, not a downsample"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/MotionAheadProducer.cpp",
+     "pattern": "HalfLuma8\\(",
+     "kind": "false_positive",
+     "reason": "the NVOF producer entry point; its 2x2 box now calls the unit (C1)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/MotionAheadProducer.cpp",
+     "pattern": "HalfLumaPool::",
+     "kind": "false_positive",
+     "reason": "CB-16 P2 persistent row-parallel worker thread pool (dispatches lambdas over row ranges, contains no downsample)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/MotionAheadProducer.cpp",
+     "pattern": "FusedPlanar16HalfLuma8Row",
+     "kind": "false_positive",
+     "reason": "call site to R6LumaPass.h::FusedPlanar16HalfLuma8Row which delegates directly to VpUnit::HalfLuma::Box4/FinishEngine8"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/R6LumaPass.h",
+     "pattern": "FusedPlanar16HalfLuma8Row|sum >> 4u|\\+ 2u\\) >> 2u|kR6HalfLumaHlsl",
+     "kind": "false_positive",
+     "reason": "R6 (0a) FusedPlanar16HalfLuma8Row delegates to VpUnit::HalfLuma::Box4/FinishEngine8; HlslHalfTexelMirror/HlslQuarterTexelMirror and kR6HalfLumaHlsl/kR6QuarterLumaHlsl are opt-in CS 5.0 HLSL shader constants and exact bit-identity CPU test mirrors"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/MotionAheadProducer.h",
+     "pattern": "HalfLuma8\\(",
+     "kind": "false_positive",
+     "reason": "declaration of the NVOF producer entry point"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/MotionAheadProducer.h",
+     "pattern": "HalfLumaPool",
+     "kind": "false_positive",
+     "reason": "CB-16 P2 persistent row-parallel worker thread pool class/member declaration (no downsample)"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/SourceResolutionMonitor.cpp",
+     "pattern": "0\\.25 \\* \\(",
+     "kind": "false_positive",
+     "reason": "exponential smoothing factor of a quality/bits statistic, not a 2x2 box"
+    },
+    {
+     "file": "src/VP-V/modules/colour/appearance/Cam16.h",
+     "pattern": "inline double Eccentricity",
+     "kind": "false_positive",
+     "reason": "CAM16 eccentricity factor e_t = 0.25 (cos(h + 2) + 3.8) (Li et al. 2017, CIECAM02 eq. 9): a colour-appearance constant, not a 2x2 half-luma box"
+    },
+    {
+     "file": "src/VP-V/modules/control/skeleton/SkeletonModule.cpp",
+     "pattern": "kP1HalfLuma|HalfLumaProducer|ComputeHalfLuma",
+     "kind": "false_positive",
+     "reason": "registers/consumes the lane's own P1 producer (VpLaneProducts, the U3 owner); no private downsample"
+    },
+    {
+     "file": "src/VP-V/modules/repair/temporal_detail/products/TdProductContracts.h",
+     "pattern": "kP1HalfLuma",
+     "kind": "false_positive",
+     "reason": "the refined_field contract lists P1 (half luma) as an input reference, not a downsample"
+    },
+    {
+     "file": "src/VP-V/modules/repair/deband/VpDebander.cpp",
+     "pattern": "avg = 0\\.25 \\* \\(texture",
+     "kind": "false_positive",
+     "reason": "4-tap ring average around the pixel (deband sampling), not a downsample (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/matcher/DejudderWarp.cpp",
+     "pattern": "vec2 vpt = use_temporal",
+     "kind": "false_positive",
+     "reason": "previous-frame vector scale (x 0.25), not a 2x2 box (gate-C1-batch2 row 0a9e66738: verified FP)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/texture_restore/DetailPulse.cpp",
+     "pattern": "h[0-3] \\* \\(1\\.0 - 0\\.(75|25)\\) \\+ h[0-3] \\* 0\\.(75|25)",
+     "kind": "false_positive",
+     "reason": "linear interpolation weights 0.25/0.75 between smoothed rows, not a 2x2 box (gate-C1-batch2 row 0a9e66738: verified FP, pattern narrowed to the statement as the gate prescribed)"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscale.cpp",
+     "pattern": "length\\(vec2\\(gx, gy\\)\\) \\* 0\\.25",
+     "kind": "false_positive",
+     "reason": "Sobel gradient normalisation, not a downsample (gate-C1-batch2 row 0a9e66738: verified FP)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/grain_split/BandMemoFill.h",
+     "pattern": "out\\.declineReason = half \\? \"band_memo: no GPU half luma plane",
+     "kind": "false_positive",
+     "reason": "diagnostic decline string naming P1 Acquire failure, not a 2x2 downsample (C8 slice 8 BandMemoFill.h:126)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectRefineRef.cpp",
+     "pattern": "Downsample(Masked)?2x",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: 2x2 decimation of a <= 96 px ROI patch (support-mask weighted for frame A) inside the Stage B.5 refine; not the frame half luma (Stage A consumes P1)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTrajectory.cpp",
+     "pattern": "gNis",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: NIS confidence factor (x 0.25), not a downsample"
+    }
+   ]
+  },
+  "U4": {
+   "name": "block_statistics",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/control/skeleton/SceneRecordReader.cpp",
+     "pattern": "lease,\\s*VpSkeleton::kP11RegionBlockStats,",
+     "kind": "false_positive",
+     "reason": "continuation line of ReadPublishedBytes(lease, kP11RegionBlockStats, ...) reading published P11 bytes (W4-T3C-FIX; WAIVER-SHARED-UNITS-ZERO)"
+    },
+    {
+     "file": "src/VP-V/modules/control/skeleton/SkeletonModule.cpp",
+     "pattern": "AddGpuJob\\(VpSkeleton::kP11RegionBlockStats",
+     "kind": "false_positive",
+     "reason": "owner/coordinator-approved 2026-11-08, product-id reference, not a U4 law copy (registers the lane's own P11 GPU job)"
+    },
+    {
+     "file": "src/VP-V/modules/control/skeleton/SkeletonModule.cpp",
+     "pattern": "kP11RegionBlockStats, VpSkeleton::kP12LightLevel",
+     "kind": "false_positive",
+     "reason": "owner/coordinator-approved 2026-11-08, product-id reference, not a U4 law copy (lists P11 among the products the report consumer reads)"
+    },
+    {
+     "file": "src/VP-V/modules/control/skeleton/SkeletonModule.cpp",
+     "pattern": "kP10GrainSplit, VpSkeleton::kP11RegionBlockStats",
+     "kind": "false_positive",
+     "reason": "owner/coordinator-approved 2026-11-08, product-id reference, not a U4 law copy (names P11 in the VRAM shed status)"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/lane/LaneGpuJobs.h",
+     "pattern": "\\bkP11RegionBlockStats\\b",
+     "kind": "false_positive",
+     "reason": "the lane hosts the P11 GPU kernel: product-id reference (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/lane/LaneGpuLightKernel.cpp",
+     "pattern": "\\bkP11RegionBlockStats\\b",
+     "kind": "false_positive",
+     "reason": "the lane hosts the P11 GPU kernel: product-id reference (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.cpp",
+     "pattern": "region block statistics|kP11RegionBlockStats",
+     "kind": "false_positive",
+     "reason": "the lane hosts the P11 GPU kernel (co-owner of U4) (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h",
+     "pattern": "\\bkP11RegionBlockStats\\b",
+     "kind": "false_positive",
+     "reason": "the lane hosts the P11 GPU kernel (co-owner of U4) (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/grain_split/GrainSplit.h",
+     "pattern": "block means of d1|BlockMeans|region block stats \\(declared\\)",
+     "kind": "false_positive",
+     "reason": "P10 own block energies e1/e2/e3: inside the U1 owner, part of the split law (refs/126 s3, B0); narrowed to the exact file and symbol (S-CHK2 C1)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/grain_split/GrainSplitGpu.cpp",
+     "pattern": "block means of d1",
+     "kind": "false_positive",
+     "reason": "P10 own block energies e1/e2/e3: inside the U1 owner, part of the split law (refs/126 s3, B0); narrowed to the exact file and symbol (S-CHK2 C1)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/grain_split/GrainSplitGpu.h",
+     "pattern": "block mean of d3",
+     "kind": "false_positive",
+     "reason": "P10 own block energies e1/e2/e3: inside the U1 owner, part of the split law (refs/126 s3, B0); narrowed to the exact file and symbol (S-CHK2 C1)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/temporal_detail/TemporalDetailModel.h",
+     "pattern": "BlockState|m_blocks",
+     "kind": "false_positive",
+     "reason": "BlockState is TD per-block temporal slot state: name collision, not block statistics (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/control/skeleton/SkeletonModule.cpp",
+     "pattern": "P11 region block stats",
+     "kind": "false_positive",
+     "reason": "cost-name string (refs/126 s3, B0)"
+    }
+   ]
+  },
+  "U5": {
+   "name": "laplacian_ringing",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/repair/deband/VpDebander.cpp",
+     "pattern": "lapMin = static_cast<float>\\(GrainPreserve::GuardLaplacianCodes",
+     "kind": "false_positive",
+     "reason": "threshold from Bill's GrainPreserve constant passed to the owner kernel (bz_lap of RegionEvidence::BusyShareBodyGlsl; C7-6 U5 G1)"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscale.h",
+     "pattern": "grainLo = 2\\.0f",
+     "kind": "false_positive",
+     "reason": "config field (grainLo/grainHi thresholds); the real copy is the Laplacian pass (X5), which the regex misses (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/core/vprenderer/GrainPreserve.h",
+     "pattern": "GuardLaplacianCodes",
+     "kind": "false_positive",
+     "reason": "Relocated out of src/VideoProcessor-Lib/vprenderer/GrainPreserve.h during v2.0.11-beta re-graft: bit-depth threshold scalar conversion only, not a Laplacian ringing kernel"
+    }
+   ]
+  },
+  "U6": {
+   "name": "histogram_apl",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscale.cpp",
+     "pattern": "lastApl = verdict\\.apl;|stats\\.meanLuma = lastApl > 0\\.0f \\? lastApl : 0\\.0f;",
+     "kind": "false_positive",
+     "reason": "FIX-X5-CUT-P4: stores and reports the P4 record's mean taken from the CutVerdict; no histogram or private mean (the GPU pass computes none)"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscale.h",
+     "pattern": "float meanLuma = 0\\.0f;\\s+// the newest advanced frame's APL",
+     "kind": "false_positive",
+     "reason": "Stats field declaration; APL only in the comment naming the P4 source"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscaleCut.h",
+     "pattern": "float apl = -1\\.0f;|v\\.apl = static_cast<float>\\(cur\\.mean\\) / 257\\.0f;",
+     "kind": "false_positive",
+     "reason": "CutVerdict field and the 16->8-bit code conversion of the Acquired P4 SourceStatsRecord mean; no private mean or histogram; anchored to these exact forms so a new private law in this file is still caught"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscaleCut.h",
+     "pattern": "^\\s*std::string aplCause;\\s+// the APL was not read: why \\(shown; not a cut fault\\)$",
+     "kind": "false_positive",
+     "reason": "WAIVER-X5DUP-FP-ANCHORS: CutVerdict string field holding the memo Acquire's failure cause; APL only in its trailing comment; no histogram or mean is computed"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscaleStage.cpp",
+     "pattern": "^\\s*lines\\.push_back\\(\"Adaptive downscale: APL not read \\(\" \\+ module\\.AplCause\\(\\) \\+ \"\\)\"\\);$",
+     "kind": "false_positive",
+     "reason": "WAIVER-X5DUP-FP-ANCHORS: status-line text reporting that the P4 Acquire failed (no-silent-fallback rule); APL only in the string; no computation"
+    },
+    {
+     "file": "src/VP-V/core/FrameAnalysisStore.h",
+     "pattern": "kHistogramBins|histogram\\{\\}|histogram, mean/APL|average picture level",
+     "kind": "false_positive",
+     "reason": "declaration of the stored record shape (field names, bin count); no computation, the Reducer percentiles call the unit"
+    },
+    {
+     "file": "src/VP-V/modules/input/signal/HdrInference.cpp",
+     "pattern": "HISTOGRAM_BINS> bins\\{\\};|Histogram10 active;|m_lastHistogram = |SourceStats::HalfL1Distance<float>|stats\\.histogram\\.size\\(\\), 1\\.0f, 1\\.0f\\)|SourceStats::Fractions<float>|limits\\.histogram\\w* = HISTOGRAM_DISTANCE",
+     "kind": "false_positive",
+     "reason": "veto signature storage and arguments of the unit calls (SourceStats::Fractions / HalfL1Distance / Histogram10, CutFadeJudge::GridHistCut thresholds); anchored to those exact forms so a new private law in this file is still caught"
+    },
+    {
+     "file": "src/VP-V/modules/input/signal/HdrInference.h",
+     "pattern": "static constexpr int HISTOGRAM_BINS = 16;|std::array<float, HISTOGRAM_BINS> histogram\\{\\};|static constexpr float HISTOGRAM_DISTANCE(_ALONE)? = VpUnit::CutFadeJudge::|float LastHistogramDistance\\(\\) const|float m_lastHistogram = 0\\.0f;",
+     "kind": "false_positive",
+     "reason": "veto signature declarations and the detector tuning thresholds handed to CutFadeJudge::GridHistCut; no computation"
+    },
+    {
+     "file": "src/VP-V/modules/input/signal/HdrVetoCaptureGate.h",
+     "pattern": "float LastHistogramDistance\\(\\) const \\{ return m_cutDetector\\.LastHistogramDistance\\(\\); \\}",
+     "kind": "false_positive",
+     "reason": "diagnostic accessor forwarding the detector value"
+    },
+    {
+     "file": "src/VP-V/gui/VpvHdrInference.cpp",
+     "pattern": "float histogramDistance = 0\\.0f;|message->histogramDistance = s\\.hdrVetoGate\\.LastHistogramDistance\\(\\);|newlldv SDR veto: cut grid=%.1f histogram=%.3f measure_us=%u|message->gridDifference, message->histogramDistance,",
+     "kind": "false_positive",
+     "reason": "UI telemetry message field and DebugLog format relocated verbatim from Bill's VideoProcessorDlg.cpp (fbad40f5d); forwards HdrVetoCaptureGate::LastHistogramDistance() with zero histogram computation"
+    },
+    {
+     "file": "src/VP-V/modules/input/signal/SettingsStamp.h",
+     "pattern": "dejudder_cut_histogram",
+     "kind": "false_positive",
+     "reason": "configuration key name in the settings stamp list"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/OpticalFlowTrust.h",
+     "pattern": "size_t histogram\\[256\\] = \\{\\};|\\+\\+histogram\\[costs\\[i\\]\\]|seen \\+= histogram\\[m\\]|\\+= histogram\\[v\\]",
+     "kind": "false_positive",
+     "reason": "histogram of optical-flow MATCH COSTS (median and MAD of the cost), not a luma histogram"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/matcher/DejudderWarp.cpp",
+     "pattern": "settings\\.cutHistogram",
+     "kind": "false_positive",
+     "reason": "uniform feed of the dejudder_cut_histogram setting into the trust pass; the M3 histogram GLSL and its CPU twin are SourceStats::CoarseHistBody / CoarseL1 and the cut rule is CutFadeJudge::TrustCut"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/matcher/DejudderWarp.h",
+     "pattern": "cutHistogram",
+     "kind": "false_positive",
+     "reason": "the dejudder_cut_histogram setting (threshold handed to CutFadeJudge::TrustCut / the unit's trust cut lines); no histogram computation here"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/MatcherSettings.h",
+     "pattern": "settings\\.cutHistogram",
+     "kind": "false_positive",
+     "reason": "settings.cutHistogram feed of the dejudder_cut_histogram setting moved verbatim from LVR (P3-6); same class as the DejudderWarp.cpp settings\\.cutHistogram entry (cut rule is CutFadeJudge::TrustCut); WAIVER-SU-02 under WAIVER-SU-01"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/VectorEngineEstimate.inl",
+     "pattern": "current\\.cutHistogram != next\\.cutHistogram",
+     "kind": "false_positive",
+     "reason": "matcher-settings comparison (meaningChanged) moved verbatim from LVR RunDejudderEstimate (M2 P5a-5), not a histogram implementation; same class as the DejudderWarp.cpp settings.cutHistogram entry; source: LVR RunDejudderEstimate meaningChanged (bff1c35e); WAIVER-SU-03 (coordinator, under SU-01)"
+    },
+    {
+     "file": "src/VP-V/core/lib/BlackIntent.h",
+     "pattern": "histogram",
+     "kind": "relocated_preexisting",
+     "reason": "Pre-existing VP-V helper relocated out of src/VideoProcessor-Lib/BlackIntent.h during v2.0.11-beta re-graft (previously classified [bill] before relocation)"
+    },
+    {
+     "file": "src/VP-V/core/lib/ContentClassifier.h",
+     "pattern": "kCutHistogramDistance|cutFromScene|histogramDistance|Histogram16|m\\.cut = scene\\.cut",
+     "kind": "relocated_preexisting",
+     "reason": "Pre-existing VP-V helper relocated out of src/VideoProcessor-Lib/ContentClassifier.h during v2.0.11-beta re-graft (previously classified [bill]; production delegates to shared Scene record, fallback retained for unit tests)"
+    }
+   ]
+  },
+  "U7": {
+   "name": "cut_fade_flash_judge",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/input/signal/HdrInference.cpp",
+     "pattern": "^bool HdrVetoCutDetector::Observe\\(const HdrVetoFrameStats& stats\\)",
+     "kind": "false_positive",
+     "reason": "the veto detector's state machine (previous frame, entering/leaving black); its cut rule is CutFadeJudge::GridHistCut"
+    },
+    {
+     "file": "src/VP-V/modules/input/signal/HdrInference.h",
+     "pattern": "^class HdrVetoCutDetector\\b",
+     "kind": "false_positive",
+     "reason": "the veto detector's state machine (previous frame, entering/leaving black); its cut rule is CutFadeJudge::GridHistCut"
+    },
+    {
+     "file": "src/VP-V/modules/input/signal/HdrVetoCaptureGate.h",
+     "pattern": "m_cutDetector\\.(Reset|Observe|LastGridDifference|LastHistogramDistance)\\(|^\\s*HdrVetoCutDetector m_cutDetector;",
+     "kind": "false_positive",
+     "reason": "the veto detector's state machine (previous frame, entering/leaving black); its cut rule is CutFadeJudge::GridHistCut (owner member / forwarding)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/global_model/CameraMotion.h",
+     "pattern": "double fadeGain = 1, fadeOffset = 0;|\\.fadeGain = [\\w.]+;|\\.fadeGain = r\\.Get<double>\\(\\)|fadeGain, (in\\.)?fadeOffset|double fadeGain, double fadeOffset|Put\\(m\\.fadeGain\\)",
+     "kind": "false_positive",
+     "reason": "carries the unit fade gain / offset as data (record field or plumbing); no judgement is made here"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/global_model/GlobalModelFit.cpp",
+     "pattern": "double fadeGain = 1, fadeOffset = 0;|\\.fadeGain = [\\w.]+;|\\.fadeGain = r\\.Get<double>\\(\\)|fadeGain, (in\\.)?fadeOffset|double fadeGain, double fadeOffset|Put\\(m\\.fadeGain\\)",
+     "kind": "false_positive",
+     "reason": "carries the unit fade gain / offset as data (record field or plumbing); no judgement is made here"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/global_model/GlobalModelFit.h",
+     "pattern": "double fadeGain = 1, fadeOffset = 0;|\\.fadeGain = [\\w.]+;|\\.fadeGain = r\\.Get<double>\\(\\)|fadeGain, (in\\.)?fadeOffset|double fadeGain, double fadeOffset|Put\\(m\\.fadeGain\\)",
+     "kind": "false_positive",
+     "reason": "carries the unit fade gain / offset as data (record field or plumbing); no judgement is made here"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/global_model/GlobalModelMeasurement.cpp",
+     "pattern": "double fadeGain = 1, fadeOffset = 0;|\\.fadeGain = [\\w.]+;|\\.fadeGain = r\\.Get<double>\\(\\)|fadeGain, (in\\.)?fadeOffset|double fadeGain, double fadeOffset|Put\\(m\\.fadeGain\\)",
+     "kind": "false_positive",
+     "reason": "carries the unit fade gain / offset as data (record field or plumbing); no judgement is made here"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/global_model/GlobalModelMeasurement.h",
+     "pattern": "double fadeGain = 1, fadeOffset = 0;|\\.fadeGain = [\\w.]+;|\\.fadeGain = r\\.Get<double>\\(\\)|fadeGain, (in\\.)?fadeOffset|double fadeGain, double fadeOffset|Put\\(m\\.fadeGain\\)",
+     "kind": "false_positive",
+     "reason": "carries the unit fade gain / offset as data (record field or plumbing); no judgement is made here"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/global_model/GlobalModelSearchHints.cpp",
+     "pattern": "double fadeGain = 1, fadeOffset = 0;|\\.fadeGain = [\\w.]+;|\\.fadeGain = r\\.Get<double>\\(\\)|fadeGain, (in\\.)?fadeOffset|double fadeGain, double fadeOffset|Put\\(m\\.fadeGain\\)",
+     "kind": "false_positive",
+     "reason": "carries the unit fade gain / offset as data (record field or plumbing); no judgement is made here"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/global_model/GlobalModelSearchHints.h",
+     "pattern": "double fadeGain = 1, fadeOffset = 0;|\\.fadeGain = [\\w.]+;|\\.fadeGain = r\\.Get<double>\\(\\)|fadeGain, (in\\.)?fadeOffset|double fadeGain, double fadeOffset|Put\\(m\\.fadeGain\\)",
+     "kind": "false_positive",
+     "reason": "carries the unit fade gain / offset as data (record field or plumbing); no judgement is made here"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h",
+     "pattern": "double fadeGain = 1, fadeOffset = 0;|\\.fadeGain = [\\w.]+;|\\.fadeGain = r\\.Get<double>\\(\\)|fadeGain, (in\\.)?fadeOffset|double fadeGain, double fadeOffset|Put\\(m\\.fadeGain\\)",
+     "kind": "false_positive",
+     "reason": "carries the unit fade gain / offset as data (record field or plumbing); no judgement is made here"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/global_model/link/GuidanceScheduler.cpp",
+     "pattern": "double fadeGain = 1, fadeOffset = 0;|\\.fadeGain = [\\w.]+;|\\.fadeGain = r\\.Get<double>\\(\\)|fadeGain, (in\\.)?fadeOffset|double fadeGain, double fadeOffset|Put\\(m\\.fadeGain\\)",
+     "kind": "false_positive",
+     "reason": "carries the unit fade gain / offset as data (record field or plumbing); no judgement is made here"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/global_model/link/GuidanceScheduler.h",
+     "pattern": "double fadeGain = 1, fadeOffset = 0;|\\.fadeGain = [\\w.]+;|\\.fadeGain = r\\.Get<double>\\(\\)|fadeGain, (in\\.)?fadeOffset|double fadeGain, double fadeOffset|Put\\(m\\.fadeGain\\)",
+     "kind": "false_positive",
+     "reason": "carries the unit fade gain / offset as data (record field or plumbing); no judgement is made here"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/global_model/link/PairAssembly.h",
+     "pattern": "double fadeGain = 1, fadeOffset = 0;|\\.fadeGain = [\\w.]+;|\\.fadeGain = r\\.Get<double>\\(\\)|fadeGain, (in\\.)?fadeOffset|double fadeGain, double fadeOffset|Put\\(m\\.fadeGain\\)",
+     "kind": "false_positive",
+     "reason": "carries the unit fade gain / offset as data (record field or plumbing); no judgement is made here"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/global_model/CameraMotion.h",
+     "pattern": "scene cut",
+     "kind": "false_positive",
+     "reason": "diagnostic reason text, not a judgement"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/global_model/GlobalModelMeasurement.cpp",
+     "pattern": "scene cut",
+     "kind": "false_positive",
+     "reason": "diagnostic reason text; the cut flag is the unit event passed in"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/DitherVectorSource.h",
+     "pattern": "^\\s*case CompensationWhy::ConfirmedCut:\\s*return \"a confirmed scene cut\";\\s*$",
+     "kind": "false_positive",
+     "reason": "WAIVER-GEM-W1-U7-T1: status text of CompensationWhy::ConfirmedCut (CompensationWhyName name table); the cut is the skeleton scene product's verdict (FrameAnalysis::Store::PeekScene: Scene::confirmed && cutHere, SkeletonModule ConfirmedCutAt) read through MotionValidity::PairValidAt's veto and passed in as CompensationFacts::confirmedCut; no judgement here"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscale.h",
+     "pattern": "float meanLuma = 0\\.0f;",
+     "kind": "false_positive",
+     "reason": "carries the frame's mean luma (8-bit codes) read back from the scalar pass as data; the cut rule is CutFadeJudge::MeanStepCut / MeanStepCutLine"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscale.cpp",
+     "pattern": "^\\s*\\+\\+cutFadeFrames;\\s+// no snap on a fade \\(owner 09:20: partial reset, never a restart\\)$",
+     "kind": "false_positive",
+     "reason": "WAIVER-X5DUP-FP-ANCHORS: diagnostic counter increment; the fade flag is the skeleton scene product's Scene::fade carried in the CutVerdict (ResolveCut), no judgement here"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscale.h",
+     "pattern": "^\\s*unsigned long long CutFadeFrames\\(\\) const \\{ return cutFadeFrames; \\}$",
+     "kind": "false_positive",
+     "reason": "WAIVER-X5DUP-FP-ANCHORS: accessor of the diagnostic fade-without-snap counter; no judgement"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscale.h",
+     "pattern": "^\\s*unsigned long long cutFadeFrames = 0;$",
+     "kind": "false_positive",
+     "reason": "WAIVER-X5DUP-FP-ANCHORS: member declaration of the diagnostic fade-without-snap counter; no judgement"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscaleCut.h",
+     "pattern": "^\\s*inline CutSource SceneCutSource\\(\\)$",
+     "kind": "false_positive",
+     "reason": "WAIVER-X5DUP-FP-ANCHORS: name of the reader that returns the skeleton scene product's published groups (FrameAnalysis::Store::PeekScene -> VerdictFromScene reads Scene::cut/cutLate/fade); it classifies nothing and calls no CutFadeJudge law"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscaleStage.cpp",
+     "pattern": "^\\s*module\\.SetCutSource\\(AdaptiveDownscale::SceneCutSource\\(\\)\\);$",
+     "kind": "false_positive",
+     "reason": "WAIVER-X5DUP-FP-ANCHORS: call site binding the scene-product reader to the module; no judgement"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectGpu.cpp",
+     "pattern": "[Ff]ade(Gain|Off|Cfg|Prev|Next|To|From)|doFade|ApplyFadeNorm|scene cut/flash",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: applies the P4 fade gain / offset it is given (consumer of the P4 cut / fade / flash facts); no cut, fade or flash judgement is made here [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectGpu.h",
+     "pattern": "[Ff]ade(Gain|Off|Cfg|Prev|Next|To|From)|doFade|ApplyFadeNorm|scene cut/flash",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: applies the P4 fade gain / offset it is given (consumer of the P4 cut / fade / flash facts); no cut, fade or flash judgement is made here [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectResidualRef.cpp",
+     "pattern": "[Ff]ade(Gain|Off|Cfg|Prev|Next|To|From)|doFade|ApplyFadeNorm|scene cut/flash",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: applies the P4 fade gain / offset it is given (consumer of the P4 cut / fade / flash facts); no cut, fade or flash judgement is made here [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectResidualRef.h",
+     "pattern": "[Ff]ade(Gain|Off|Cfg|Prev|Next|To|From)|doFade|ApplyFadeNorm|scene cut/flash",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: applies the P4 fade gain / offset it is given (consumer of the P4 cut / fade / flash facts); no cut, fade or flash judgement is made here [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTypes.h",
+     "pattern": "[Ff]ade(Gain|Off|Cfg|Prev|Next|To|From)|doFade|ApplyFadeNorm|scene cut/flash",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: applies the P4 fade gain / offset it is given (consumer of the P4 cut / fade / flash facts); no cut, fade or flash judgement is made here [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectGpuParityTests.cpp",
+     "pattern": "[Ff]ade(Gain|Off|Cfg|Prev|Next|To|From)|doFade|ApplyFadeNorm|scene cut/flash",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: applies the P4 fade gain / offset it is given (consumer of the P4 cut / fade / flash facts); no cut, fade or flash judgement is made here [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectResidualTests.cpp",
+     "pattern": "[Ff]ade(Gain|Off|Cfg|Prev|Next|To|From)|doFade|ApplyFadeNorm|scene cut/flash",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: applies the P4 fade gain / offset it is given (consumer of the P4 cut / fade / flash facts); no cut, fade or flash judgement is made here [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/core/lib/ContentClassifier.h",
+     "pattern": "SceneCutFn|SceneHint Ask",
+     "kind": "false_positive",
+     "reason": "Relocated out of src/VideoProcessor-Lib/ContentClassifier.h during v2.0.11-beta re-graft: consumer reader interface delegating to shared VpSkeleton::SceneRecordReader::CutOf"
+    },
+    {
+     "file": "src/VP-V/core/lib/ContentIntentObserver.h",
+     "pattern": "SetSceneCutSource|m_sceneCut|m_sceneUse\\.Ask",
+     "kind": "false_positive",
+     "reason": "Relocated out of src/VideoProcessor-Lib/ContentIntentObserver.h during v2.0.11-beta re-graft: consumer hook reading shared VpSkeleton::SceneRecordReader::CutOf"
+    },
+    {
+     "file": "src/VP-V/core/lib/IntentInterpreterObserver.h",
+     "pattern": "SetSceneCutSource|m_sceneCut|m_sceneUse\\.Ask",
+     "kind": "false_positive",
+     "reason": "Relocated out of src/VideoProcessor-Lib/IntentInterpreterObserver.h during v2.0.11-beta re-graft: consumer hook reading shared VpSkeleton::SceneRecordReader::CutOf"
+    }
+   ],
+   "waiver": "WAIVER-JOB1-U7 EXPIRED at B6: the X2 copies are removed (L-B6), U7 measures 0 and the baseline is lowered 6 -> 0 (WAIVER-LB6-U7, gate C3)"
+  },
+  "U8": {
+   "name": "active_picture_rect",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/motion/estimation/matcher/DejudderWarp.cpp",
+     "pattern": "PictureArea\\(\\)|settings\\.pictureArea",
+     "kind": "false_positive",
+     "reason": "dispatcher / gate of the unit's rect pass (kernel text is PictureRect::KernelHeader/KernelBody)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/matcher/DejudderWarp.h",
+     "pattern": "pictureArea|PictureArea\\(\\)",
+     "kind": "false_positive",
+     "reason": "setting flag or texture binding of the unit's rect pass; the PICTURE kernel and its law moved to VpUnit::PictureRect"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/MatcherSettings.h",
+     "pattern": "settings\\.pictureArea",
+     "kind": "false_positive",
+     "reason": "settings.pictureArea flag assignment moved verbatim from LVR (P3-6), not a PictureRect implementation; same class as the DejudderWarp entries"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/VectorEngineEstimate.inl",
+     "pattern": "current\\.pictureArea != next\\.pictureArea",
+     "kind": "false_positive",
+     "reason": "matcher-settings comparison (meaningChanged) moved verbatim from LVR RunDejudderEstimate (M2 P5a-5), not a PictureRect implementation; same class as the MatcherSettings.h settings.pictureArea entry; source: LVR RunDejudderEstimate meaningChanged (bff1c35e); WAIVER-SU-03 (coordinator, under SU-01)"
+    }
+   ]
+  },
+  "U9": {
+   "name": "light_level",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": []
+  },
+  "U10": {
+   "name": "global_motion",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/core/FallbackPlainText.h",
+     "pattern": "vector_engine_global",
+     "kind": "false_positive",
+     "reason": "user text (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/core/FrameAnalysisStore.h",
+     "pattern": "globalX",
+     "kind": "false_positive",
+     "reason": "record field of the published motion summary (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/control/skeleton/SkeletonFacts.h",
+     "pattern": "EngineGlobal",
+     "kind": "false_positive",
+     "reason": "consumer read of IVectorEngine::EngineGlobal (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/control/skeleton/SkeletonModule.cpp",
+     "pattern": "EngineGlobal\\(",
+     "kind": "false_positive",
+     "reason": "consumer read of IVectorEngine::EngineGlobal (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/consumers/DejudderPolicy.h",
+     "pattern": "EngineGlobalSourcePixels",
+     "kind": "shared_function_use",
+     "reason": "unit conversion of the engine global (not an estimate) (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/matcher/DejudderWarp.cpp",
+     "pattern": "engineGlobal|opticalFlowGlobal",
+     "kind": "false_positive",
+     "reason": "matcher consumes the engine global / its settings (a read, not an estimate) (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/matcher/DejudderWarp.h",
+     "pattern": "engineGlobal|opticalFlowGlobal",
+     "kind": "false_positive",
+     "reason": "matcher consumes the engine global / its settings (a read, not an estimate) (refs/126 s3, B0)"
+    }
+   ],
+   "waiver": "X1 made fully visible (audit B0): the matcher Dispatch-label lines 4012-4062 are no longer suppressed (13 -> 19); target 0 at refs/126 B6"
+  },
+  "U11": {
+   "name": "camera_fit",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": []
+  },
+  "U12": {
+   "name": "source_quality",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": []
+  },
+  "U15": {
+   "name": "field_refine",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": []
+  },
+  "U19": {
+   "name": "td_maps_view",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": []
+  },
+  "U20": {
+   "name": "chroma_upsample_polyphase",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/core/ChromaSiting.h",
+     "pattern": "namespace ChromaSiting",
+     "kind": "shared_function_use",
+     "reason": "the shared siting law itself (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/rebase/SourceRebase.cpp",
+     "pattern": "ChromaSiting",
+     "kind": "shared_function_use",
+     "reason": "call of the shared siting law (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/route_4k/Route4k.cpp",
+     "pattern": "ChromaSiting",
+     "kind": "shared_function_use",
+     "reason": "call of the shared siting law (ChromaSiting::ShiftAfterResample), matching SourceRebase.cpp"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/chroma_upscale/CflHookOffsets.cpp",
+     "pattern": "ChromaSiting",
+     "kind": "shared_function_use",
+     "reason": "call of the shared siting law (ChromaSiting::ShiftAfterResample), matching SourceRebase.cpp and Route4k.cpp"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/identity/chain/ChainEstimator.cpp",
+     "pattern": "PolyphaseProposer",
+     "kind": "false_positive",
+     "reason": "source-identity polyphase EVIDENCE proposer (detection), not a chroma upsample (refs/126 s3, B0); narrowed to the exact file and symbol (S-CHK2 C1)"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/identity/chain/ChainEstimator.h",
+     "pattern": "PolyphaseProposer\\.h",
+     "kind": "false_positive",
+     "reason": "source-identity polyphase EVIDENCE proposer (detection), not a chroma upsample (refs/126 s3, B0); narrowed to the exact file and symbol (S-CHK2 C1)"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/identity/chain/PolyphaseProposer.h",
+     "pattern": "[Pp]olyphase",
+     "kind": "false_positive",
+     "reason": "source-identity polyphase EVIDENCE proposer (detection), not a chroma upsample (refs/126 s3, B0); narrowed to the exact file and symbol (S-CHK2 C1)"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/rebase/KernelInverse.cpp",
+     "pattern": "[Ll]anczos",
+     "kind": "false_positive",
+     "reason": "candidate scaler kernels for kernel inversion (re-base detection); code-reuse note: one core kernel table later (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/temporal_detail/v2/TdV2Chroma.h",
+     "pattern": "ChromaSiting",
+     "kind": "shared_function_use",
+     "reason": "call of the shared siting law (refs/126 s3, Fable M-7)"
+    }
+   ]
+  },
+  "U21": {
+   "name": "source_geometry",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": []
+  },
+  "U22": {
+   "name": "motion_engine_instance",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": []
+  },
+  "U13": {
+   "name": "coding_evidence",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternRecord.h",
+     "pattern": "gridPhase",
+     "kind": "false_positive",
+     "reason": "P15 record field names (held state in identity), not a recomputation (refs/126 s3, B0)"
+    }
+   ]
+  },
+  "U18": {
+   "name": "codec_model",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/repair/texture_restore/DetailPulse.cpp",
+     "pattern": "dead_zone|kDeadZone|deadZone",
+     "kind": "false_positive",
+     "reason": "gain-hysteresis dead zone of the pulse gain, not a codec quantisation bound (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/texture_restore/DetailPulse.h",
+     "pattern": "dead_zone|kDeadZone|deadZone",
+     "kind": "false_positive",
+     "reason": "gain-hysteresis dead zone of the pulse gain, not a codec quantisation bound (refs/126 s3, B0)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/texture_restore/TextureRestore.h",
+     "pattern": "dead zone",
+     "kind": "false_positive",
+     "reason": "gain dead zone comment, not a codec quantisation bound (refs/126 s3, B0)"
+    }
+   ]
+  },
+  "U14": {
+   "name": "trail_compose",
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/repair/grain_split/GrainLevel.h",
+     "pattern": "#include <VP-V/modules/motion/estimation/composed/ComposedVectors\\.h>",
+     "kind": "false_positive",
+     "reason": "consumer include of the ECV owner header (WarpFromComposed reads VpComposed::Plane::SampleLanded); no vector composition in grain_split"
+    },
+    {
+     "file": "src/VP-V/core/FallbackPlainText.h",
+     "pattern": "^\\s*\\{ \"composed vectors\", \"Motion followed across several frames reaches fewer frames than asked; the steps that use it work from fewer frames\" \\},$",
+     "kind": "false_positive",
+     "reason": "user text: the one-time notice row keyed by the fixed FallbackCatalog id \"composed vectors\" (FallbackCatalog.h:324-325); composes no vectors (precedent U10 vector_engine_global row, refs/126 s3 B0; WAIVER-C5-N3-ECV3-U14)"
+    }
+   ],
+   "blocking": true,
+   "baseline_duplicates": 0
+  },
+  "U16": {
+   "name": "lighting_fit",
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectRefineRef.cpp",
+     "pattern": "[Zz]ncc|ZNCC",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: masked ZNCC match score of the Stage B.5 ROI refine (a correlation, not a lighting / gain fit) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectRefineRef.h",
+     "pattern": "[Zz]ncc|ZNCC",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: masked ZNCC match score of the Stage B.5 ROI refine (a correlation, not a lighting / gain fit) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTracker.cpp",
+     "pattern": "[Zz]ncc|ZNCC",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: masked ZNCC match score of the Stage B.5 ROI refine (a correlation, not a lighting / gain fit) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTracker.h",
+     "pattern": "[Zz]ncc|ZNCC",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: masked ZNCC match score of the Stage B.5 ROI refine (a correlation, not a lighting / gain fit) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTypes.h",
+     "pattern": "[Zz]ncc|ZNCC",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: masked ZNCC match score of the Stage B.5 ROI refine (a correlation, not a lighting / gain fit) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectGpuParityTests.cpp",
+     "pattern": "[Zz]ncc|ZNCC",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: masked ZNCC match score of the Stage B.5 ROI refine (a correlation, not a lighting / gain fit) [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectRefineTests.cpp",
+     "pattern": "[Zz]ncc|ZNCC",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: masked ZNCC match score of the Stage B.5 ROI refine (a correlation, not a lighting / gain fit) [narrowed to this file, review L-e]"
+    }
+   ],
+   "blocking": true,
+   "baseline_duplicates": 0
+  },
+  "U23": {
+   "name": "one_pole_alpha",
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/repair/temporal_detail/TemporalDetailModel.h",
+     "pattern": "1\\.0 - std::exp\\(-0\\.5 \\* sigma",
+     "kind": "false_positive",
+     "reason": "H2 = 1 - exp(-0.5 sigma^2 w^2) is a Gaussian high-pass transfer function, not a time-constant smoother (C6-3 K4)"
+    }
+   ],
+   "blocking": true,
+   "baseline_duplicates": 0
+  },
+  "U24": {
+   "name": "robust_stats",
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/input/source_analysis/VpFrameAnalysis.cpp",
+     "pattern": "^\\s*uint16_t Percentile\\(const std::array<uint32_t, FrameAnalysis::kHistogramBins>& ",
+     "kind": "false_positive",
+     "reason": "U6 histogram-bin cumulative percentile, not U24: the smallest histogram bin reaching a cumulative count (U6 law, SourceStats::FirstBinReaching), not a sorted-sample order statistic (plan lead18/coreplan-C6-2-U24.md (d), planner ruling 2026-11-15; renaming U6 code is out of slice) [definition]"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/VpFrameAnalysis.cpp",
+     "pattern": "luma\\.p1 = Percentile\\(histogram, m_samples, 0\\.01\\);",
+     "kind": "false_positive",
+     "reason": "U6 histogram-bin cumulative percentile, not U24: the smallest histogram bin reaching a cumulative count (U6 law, SourceStats::FirstBinReaching), not a sorted-sample order statistic (plan lead18/coreplan-C6-2-U24.md (d), planner ruling 2026-11-15; renaming U6 code is out of slice) [p1 call]"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/VpFrameAnalysis.cpp",
+     "pattern": "luma\\.p50 = Percentile\\(histogram, m_samples, 0\\.50\\);",
+     "kind": "false_positive",
+     "reason": "U6 histogram-bin cumulative percentile, not U24: the smallest histogram bin reaching a cumulative count (U6 law, SourceStats::FirstBinReaching), not a sorted-sample order statistic (plan lead18/coreplan-C6-2-U24.md (d), planner ruling 2026-11-15; renaming U6 code is out of slice) [p50 call]"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/VpFrameAnalysis.cpp",
+     "pattern": "luma\\.p99 = Percentile\\(histogram, m_samples, 0\\.99\\);",
+     "kind": "false_positive",
+     "reason": "U6 histogram-bin cumulative percentile, not U24: the smallest histogram bin reaching a cumulative count (U6 law, SourceStats::FirstBinReaching), not a sorted-sample order statistic (plan lead18/coreplan-C6-2-U24.md (d), planner ruling 2026-11-15; renaming U6 code is out of slice) [p99 call]"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/lane/shared/SourceStats.h",
+     "pattern": "rec->p01 = Percentile\\(\\(n \\+ 99u\\) / 100u\\);",
+     "kind": "false_positive",
+     "reason": "U6 histogram-bin cumulative percentile, not U24: the smallest histogram bin reaching a cumulative count (U6 law, SourceStats::FirstBinReaching), not a sorted-sample order statistic (plan lead18/coreplan-C6-2-U24.md (d), planner ruling 2026-11-15; renaming U6 code is out of slice) [p01 call]"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/lane/shared/SourceStats.h",
+     "pattern": "rec->p50 = Percentile\\(\\(n \\+ 1u\\) / 2u\\);",
+     "kind": "false_positive",
+     "reason": "U6 histogram-bin cumulative percentile, not U24: the smallest histogram bin reaching a cumulative count (U6 law, SourceStats::FirstBinReaching), not a sorted-sample order statistic (plan lead18/coreplan-C6-2-U24.md (d), planner ruling 2026-11-15; renaming U6 code is out of slice) [p50 call]"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/lane/shared/SourceStats.h",
+     "pattern": "rec->p99 = Percentile\\(\\(n \\* 99u \\+ 99u\\) / 100u\\);",
+     "kind": "false_positive",
+     "reason": "U6 histogram-bin cumulative percentile, not U24: the smallest histogram bin reaching a cumulative count (U6 law, SourceStats::FirstBinReaching), not a sorted-sample order statistic (plan lead18/coreplan-C6-2-U24.md (d), planner ruling 2026-11-15; renaming U6 code is out of slice) [p99 call]"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/lane/shared/SourceStats.h",
+     "pattern": "^\\s*uint32_t Percentile\\(uint64_t target\\) const$",
+     "kind": "false_positive",
+     "reason": "U6 histogram-bin cumulative percentile, not U24: the smallest histogram bin reaching a cumulative count (U6 law, SourceStats::FirstBinReaching), not a sorted-sample order statistic (plan lead18/coreplan-C6-2-U24.md (d), planner ruling 2026-11-15; renaming U6 code is out of slice) [definition]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectGpu.cpp",
+     "pattern": "madReusedFromPrev|nth_element|kMadToSigma",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: parts of the evaluation-only MAD noise stand-in (Config::evaluationNoiseStandIn, default OFF) and its reuse flag; production uses the shared P10g grain [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectGpu.h",
+     "pattern": "madReusedFromPrev|nth_element|kMadToSigma",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: parts of the evaluation-only MAD noise stand-in (Config::evaluationNoiseStandIn, default OFF) and its reuse flag; production uses the shared P10g grain [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectResidualRef.cpp",
+     "pattern": "madReusedFromPrev|nth_element|kMadToSigma",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: parts of the evaluation-only MAD noise stand-in (Config::evaluationNoiseStandIn, default OFF) and its reuse flag; production uses the shared P10g grain [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/FastObjectTypes.h",
+     "pattern": "madReusedFromPrev|nth_element|kMadToSigma",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: parts of the evaluation-only MAD noise stand-in (Config::evaluationNoiseStandIn, default OFF) and its reuse flag; production uses the shared P10g grain [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectGpuParityTests.cpp",
+     "pattern": "madReusedFromPrev|nth_element|kMadToSigma",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: parts of the evaluation-only MAD noise stand-in (Config::evaluationNoiseStandIn, default OFF) and its reuse flag; production uses the shared P10g grain [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/modules/motion/estimation/fast_objects/tests/FastObjectTruthEvalTests.cpp",
+     "pattern": "madReusedFromPrev|nth_element|kMadToSigma",
+     "kind": "false_positive",
+     "reason": "FastObjects audit fix 2026-11-28: parts of the evaluation-only MAD noise stand-in (Config::evaluationNoiseStandIn, default OFF) and its reuse flag; production uses the shared P10g grain [narrowed to this file, review L-e]"
+    },
+    {
+     "file": "src/VP-V/core/lib/BlackIntent.h",
+     "pattern": "percentile\\(",
+     "kind": "relocated_preexisting",
+     "reason": "Pre-existing VP-V helper relocated out of src/VideoProcessor-Lib/BlackIntent.h during v2.0.11-beta re-graft (previously classified [bill] before relocation)"
+    },
+    {
+     "file": "src/VP-V/modules/input/capture/filesource/RationalRate.h",
+     "pattern": "MedianDelta100ns",
+     "kind": "false_positive",
+     "reason": "Relocated out of src/VideoProcessor-Lib/filesource/RationalRate.h during v2.0.11-beta re-graft: 100ns timestamp-delta median for rational frame-rate snapping, not pixel statistics"
+    },
+    {
+     "file": "src/VP-V/modules/input/signal/dv_loopback/DvLoopbackAnalyzer.cpp",
+     "pattern": "MedianOf|values\\[values\\.size\\(\\) / 2\\]",
+     "kind": "false_positive",
+     "reason": "Relocated out of src/VideoProcessor-Lib/dv_loopback/DvLoopbackAnalyzer.cpp during v2.0.11-beta re-graft: loopback harness latency/offset median, not video-frame statistics"
+    }
+   ],
+   "blocking": true,
+   "baseline_duplicates": 0
+  },
+  "U25": {
+   "name": "ramp_clamp_smoothstep",
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/motion/estimation/matcher/DejudderWarp.cpp",
+     "pattern": "\\bsmoothstep\\s*\\(",
+     "kind": "false_positive",
+     "reason": "GLSL built-in smoothstep() in shader text (:1888/:2021/:2058/:3370 at C6-1 U25 C7): the shading language's own law, not a private copy; core/Ramp.h keeps the GLSL built-in (no GLSL twin). Case-sensitive, lowercase only: a C++ Smoothstep/Clamp01/Ramp line without a GLSL smoothstep still counts (the 20 covered lines carry no C++ form, checked at C7). Follow-up 102b: the built-in is undefined when e0 >= e1"
+    },
+    {
+     "file": "src/VP-V/modules/repair/deband/VpDebander.cpp",
+     "pattern": "\\bsmoothstep\\s*\\(",
+     "kind": "false_positive",
+     "reason": "GLSL built-in smoothstep() in shader text (:60/:74/:107 at C6-1 U25 C7): the shading language's own law, not a private copy; core/Ramp.h keeps the GLSL built-in (no GLSL twin). Case-sensitive, lowercase only: a C++ Smoothstep/Clamp01/Ramp line without a GLSL smoothstep still counts (the 20 covered lines carry no C++ form, checked at C7). Follow-up 102b: the built-in is undefined when e0 >= e1"
+    },
+    {
+     "file": "src/VP-V/modules/repair/texture_restore/DetailPulse.cpp",
+     "pattern": "\\bsmoothstep\\s*\\(",
+     "kind": "false_positive",
+     "reason": "GLSL built-in smoothstep() in shader text (:234/:236/:713/:715 at C6-1 U25 C7): the shading language's own law, not a private copy; core/Ramp.h keeps the GLSL built-in (no GLSL twin). Case-sensitive, lowercase only: a C++ Smoothstep/Clamp01/Ramp line without a GLSL smoothstep still counts (the 20 covered lines carry no C++ form, checked at C7). Follow-up 102b: the built-in is undefined when e0 >= e1 (DetailPulse untrusted_share = 0)"
+    },
+    {
+     "file": "src/VP-V/modules/repair/texture_restore/TextureRestore.cpp",
+     "pattern": "\\bsmoothstep\\s*\\(",
+     "kind": "false_positive",
+     "reason": "GLSL built-in smoothstep() in shader text (:326-:330 at C6-1 U25 C7): the shading language's own law, not a private copy; core/Ramp.h keeps the GLSL built-in (no GLSL twin). Case-sensitive, lowercase only: a C++ Smoothstep/Clamp01/Ramp line without a GLSL smoothstep still counts (the 20 covered lines carry no C++ form, checked at C7). Follow-up 102b: the built-in is undefined when e0 >= e1"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscale.cpp",
+     "pattern": "\\bsmoothstep\\s*\\(",
+     "kind": "false_positive",
+     "reason": "GLSL built-in smoothstep() in shader text (:75/:129/:175/:394 at C6-1 U25 C7): the shading language's own law, not a private copy; core/Ramp.h keeps the GLSL built-in (no GLSL twin). Case-sensitive, lowercase only: a C++ Smoothstep/Clamp01/Ramp line without a GLSL smoothstep still counts (the 20 covered lines carry no C++ form, checked at C7). Follow-up 102b: the built-in is undefined when e0 >= e1"
+    },
+    {
+     "file": "src/VP-V/core/lib/MotionIntent.h",
+     "pattern": "Smoothstep",
+     "kind": "relocated_preexisting",
+     "reason": "Pre-existing VP-V helper relocated out of src/VideoProcessor-Lib/MotionIntent.h during v2.0.11-beta re-graft (previously classified [bill] before relocation)"
+    },
+    {
+     "file": "src/VP-V/core/vprenderer/GrainPreserve.h",
+     "pattern": "Smoothstep",
+     "kind": "relocated_preexisting",
+     "reason": "Pre-existing VP-V helper relocated out of src/VideoProcessor-Lib/vprenderer/GrainPreserve.h during v2.0.11-beta re-graft (previously classified [bill] before relocation)"
+    }
+   ],
+   "blocking": true,
+   "baseline_duplicates": 0
+  },
+  "U26": {
+   "name": "luma_from_rgb_weights",
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscale.cpp",
+     "pattern": "^float ad_luma\\(ivec2 p\\)\\s*$",
+     "kind": "false_positive",
+     "reason": "ad_luma is the GLSL consumer dot(c, AD_KW); AD_KW comes from LumaCoeff::ForSystem via DetailPulse::LumaWeights (transfer handling, no weights copy) (C6-3 K6: per line)"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscale.cpp",
+     "pattern": "float a = ad_luma\\(p \\+ ivec2\\(-1, -1\\)\\), b = ad_luma\\(p \\+ ivec2\\(0, -1\\)\\), c = ad_luma\\(p \\+ ivec2\\(1, -1\\)\\);",
+     "kind": "false_positive",
+     "reason": "ad_luma is the GLSL consumer dot(c, AD_KW); AD_KW comes from LumaCoeff::ForSystem via DetailPulse::LumaWeights (transfer handling, no weights copy) (C6-3 K6: per line)"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscale.cpp",
+     "pattern": "float d = ad_luma\\(p \\+ ivec2\\(-1, 0\\)\\), e = ad_luma\\(p\\), f = ad_luma\\(p \\+ ivec2\\(1, 0\\)\\);",
+     "kind": "false_positive",
+     "reason": "ad_luma is the GLSL consumer dot(c, AD_KW); AD_KW comes from LumaCoeff::ForSystem via DetailPulse::LumaWeights (transfer handling, no weights copy) (C6-3 K6: per line)"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/output/AdaptiveDownscale.cpp",
+     "pattern": "float g = ad_luma\\(p \\+ ivec2\\(-1, 1\\)\\), h = ad_luma\\(p \\+ ivec2\\(0, 1\\)\\), k = ad_luma\\(p \\+ ivec2\\(1, 1\\)\\);",
+     "kind": "false_positive",
+     "reason": "ad_luma is the GLSL consumer dot(c, AD_KW); AD_KW comes from LumaCoeff::ForSystem via DetailPulse::LumaWeights (transfer handling, no weights copy) (C6-3 K6: per line)"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/regions/BusyEdgeGlsl.h",
+     "pattern": "^float em_tap\\(ivec2 p\\) \\{ return ad_luma\\(p\\); \\}\\s*$",
+     "kind": "false_positive",
+     "reason": "S18 stage tap delegates to ad_luma (AD_KW comes from LumaCoeff::ForSystem via VpMeasure::LumaWeightsGlsl, no weights copy; CF2 M3)"
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/regions/MeasureDomainGlsl.h",
+     "pattern": "^float ad_luma\\(ivec2 p\\)\\s*$",
+     "kind": "false_positive",
+     "reason": "ad_luma moved verbatim from AdaptiveDownscale.cpp (C6-3 K6): GLSL consumer dot(c, AD_KW) where AD_KW comes from LumaCoeff::ForSystem (CF2 M3)"
+    },
+    {
+     "file": "src/VP-V/nets/PlNetRunner.cpp",
+     "pattern": "\\{ \\\"vp_kr\\\", opt\\.kr \\}",
+     "kind": "false_positive",
+     "reason": "vp_kr is the mpv parameter name; its value comes from LumaCoeff via opt (C6-3 K4)"
+    },
+    {
+     "file": "src/VP-V/nets/RgbLumaDelta.h",
+     "pattern": "//!PARAM vp_kr",
+     "kind": "false_positive",
+     "reason": "//!PARAM vp_kr declares the mpv parameter name; its default is VP_LUMA_BT709_KR_TEXT from LumaWeights (C6-3 K4)"
+    }
+   ],
+   "blocking": true,
+   "baseline_duplicates": 0
+  },
+  "U27": {
+   "name": "bicubic_catmull_rom",
+   "blocking": true,
+   "baseline_duplicates": 0,
+   "known_false_positive": [
+    {
+     "file": "src/VP-V/modules/scaling/shared/KernelTable.h",
+     "pattern": "^\\s*inline void CatmullRomTapWeights\\(",
+     "kind": "false_positive",
+     "reason": "ScalerKernels::CatmullRomTapWeights 1-D resampling filter tap table (exempted by near-dup D5; WAIVER-NEARDUP-D5)"
+    },
+    {
+     "file": "src/VP-V/modules/scaling/chroma_upscale/ChromaCfl.h",
+     "pattern": "CatmullRom(Weights|Clamped|At)\\(",
+     "kind": "false_positive",
+     "reason": "ChromaCfl.h thin forwarders delegating directly to VpComposed::CubicWeights / VpComposed::SampleBicubicClamped (near-dup D1/D5; WAIVER-NEARDUP-D5)"
+    }
+   ]
+  }
+ },
+ "note": "refs/126 B0 (2026-11-12): all registered units blocking at the measured true count; baselines only shrink. U10 baseline = the matcher D1 global search (X1, file-level owner scope), 0 at refs/126 B6. U7 0 at L-B6 (the X2 DetailPulse/TextureRestore private cut/fade shares are removed; was 6). U13 0 (P16 coding evidence moved to regions, df03734f7). U17 is undefined/reserved. U10 = 19 after the audit fix (Dispatch-label lines un-suppressed)."
+}

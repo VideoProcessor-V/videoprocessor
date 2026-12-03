@@ -1,0 +1,155 @@
+{
+  "schemaVersion": 1,
+  "baseManifest": "packaging/release-manifest.json",
+  "note": "VP-V release overlay (W6 fix B13): detector runtime (ONNX Runtime + DirectML + subtitle model), YuNet face model metadata (packaged from VP_FACE_MODEL_DIR, never committed), and VP-V shaders absent from Bill's base release-manifest.json. Merged in memory by tools/onnx_runtime_packaging.ps1 Get-VpMergedReleaseManifest with zero edits to Bill-owned packaging files.",
+  "thirdPartyRuntime": {
+    "note": "App-local third-party runtime beside VideoProcessor.exe (W6 fix B13). Verified in the staged layout by tools/onnx_runtime_packaging.ps1 Assert-VpThirdPartyRuntime: present, manifest sha256, x64 PE32+, file version at or above minimumVersion, valid Authenticode signature from O=Microsoft Corporation, and dependency closure over import and delay-import tables. onnxruntime_providers_shared.dll is deliberately not shipped.",
+    "files": [
+      {
+        "path": "onnxruntime.dll",
+        "minimumVersion": "1.24.0.0",
+        "floorSource": "GpuSubtitleDetector.cpp calls OrtApiBase::GetApi(ORT_API_VERSION) with ORT_API_VERSION 24 (3rdparty/onnxruntime_directml/include/onnxruntime_c_api.h); an older runtime returns no API table",
+        "dependsOn": [
+          "DirectML.dll"
+        ]
+      },
+      {
+        "path": "DirectML.dll",
+        "minimumVersion": "1.15.4.0",
+        "floorSource": "The DirectML redistributable tracked with this ONNX Runtime build (3rdparty/onnxruntime_directml/x64/DirectML.dll 1.15.4.0), the only tested pairing",
+        "dependsOn": []
+      }
+    ],
+    "systemImports": [
+      "^api-ms-win-[a-z0-9-]+\\.dll$",
+      "^(kernel32|advapi32|setupapi|dbghelp|d3d12|dxgi)\\.dll$"
+    ]
+  },
+  "files": [
+    {
+      "sourceRoot": "repository",
+      "source": "shaders/vp_cam16_appearance.glsl",
+      "destination": "shaders/vp_cam16_appearance.glsl",
+      "owner": "VideoProcessor shaders",
+      "sourceVersion": "Current source commit",
+      "consumer": "VideoProcessorVPRenderer.dll",
+      "loadMechanism": "Executable-relative shader lookup",
+      "reason": "CAM16 appearance hook (PREOUTPUT, colour.appearance); GPL-3.0-only."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "shaders/vp_dm_pre_deband.glsl",
+      "destination": "shaders/vp_dm_pre_deband.glsl",
+      "owner": "VideoProcessor shaders",
+      "sourceVersion": "Current source commit",
+      "consumer": "VideoProcessorVPRenderer.dll",
+      "loadMechanism": "Executable-relative shader lookup",
+      "reason": "Dolby Vision pre-deband hook (MAIN, colour.dm_pre); GPL-3.0-only."
+    },
+    {
+      "sourceRoot": "faceModel",
+      "source": "face_detection_yunet_2026may.onnx",
+      "destination": "face_detection_yunet_2026may.onnx",
+      "sha256": "EBAFCE4E3C118D6554634BE5C27AB333B4C047A9A8C3FAF1D7CF93101C22F0F0",
+      "owner": "OpenCV Zoo (YuNet)",
+      "sourceVersion": "opencv/opencv_zoo 26cc381e4d2594bb9f47a26eb8fd96c94a13660d (2026may, dynamic input)",
+      "consumer": "face.mask producer (input/source_analysis/face)",
+      "loadMechanism": "ONNX Runtime CreateSession from the exe directory",
+      "reason": "Shared face mask detector (owner 2026-11-28); packaged from a configured directory, never committed (owner 2026-11-29)."
+    },
+    {
+      "sourceRoot": "faceModel",
+      "source": "LICENSE-YuNet.txt",
+      "destination": "LICENSE-YuNet.txt",
+      "sha256": "7D2359DA81AE43A607F3803E55A78778AD07B51B044E6C2FBB2D17EA5F925D3A",
+      "owner": "OpenCV Zoo (YuNet)",
+      "sourceVersion": "MIT licence of the model directory, with source URL and sha256",
+      "consumer": "Operator",
+      "loadMechanism": "License",
+      "reason": "Retain the YuNet MIT licence beside the model."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "3rdparty/onnxruntime_directml/x64/onnxruntime.dll",
+      "destination": "onnxruntime.dll",
+      "sha256": "E7EEDEC6A6F26DC39DC948276A75EF6D2BEE3FFF944D874CEED0BBD3B97BFF40",
+      "owner": "Microsoft ONNX Runtime",
+      "sourceVersion": "Microsoft.ML.OnnxRuntime.DirectML 1.24 redistributable (file version 1.24.26.316), tracked in 3rdparty/onnxruntime_directml/x64",
+      "consumer": "GpuSubtitleDetector (subtitle_text_detection.onnx) and the face.mask producer (YuNet)",
+      "loadMechanism": "LoadLibraryExW of onnxruntime.dll in the exe directory with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR and LOAD_LIBRARY_SEARCH_DEFAULT_DIRS",
+      "reason": "App-local ONNX Runtime with the built-in DirectML execution provider; without it the detectors report ONNX Runtime not found."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "3rdparty/onnxruntime_directml/x64/DirectML.dll",
+      "destination": "DirectML.dll",
+      "sha256": "9C9E6D822561C6C41B90E6994B3E8857CF1D66DBFB1E0C4C799C7C89B4E92DA1",
+      "owner": "Microsoft DirectML",
+      "sourceVersion": "Microsoft.AI.DirectML 1.15.4 redistributable (file version 1.15.4.0), tracked in 3rdparty/onnxruntime_directml/x64",
+      "consumer": "onnxruntime.dll",
+      "loadMechanism": "Delay-load import of onnxruntime.dll, resolved from the application directory",
+      "reason": "App-local DirectML redistributable paired with ONNX Runtime; never the operating-system copy."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "3rdparty/onnxruntime_directml/LICENSE.txt",
+      "destination": "LICENSE-onnxruntime.txt",
+      "owner": "Microsoft ONNX Runtime",
+      "sourceVersion": "Microsoft.ML.OnnxRuntime.DirectML 1.24 redistributable (file version 1.24.26.316), tracked in 3rdparty/onnxruntime_directml/x64",
+      "consumer": "Redistribution",
+      "loadMechanism": "License",
+      "reason": "ONNX Runtime MIT licence beside the redistributed DLL."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "3rdparty/onnxruntime_directml/ThirdPartyNotices.txt",
+      "destination": "ThirdPartyNotices-onnxruntime.txt",
+      "owner": "Microsoft ONNX Runtime",
+      "sourceVersion": "Microsoft.ML.OnnxRuntime.DirectML 1.24 redistributable (file version 1.24.26.316), tracked in 3rdparty/onnxruntime_directml/x64",
+      "consumer": "Redistribution",
+      "loadMechanism": "License",
+      "reason": "ONNX Runtime third-party notices."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "3rdparty/onnxruntime_directml/LICENSE-DirectML.txt",
+      "destination": "LICENSE-DirectML.txt",
+      "owner": "Microsoft DirectML",
+      "sourceVersion": "Microsoft.AI.DirectML 1.15.4 redistributable (file version 1.15.4.0), tracked in 3rdparty/onnxruntime_directml/x64",
+      "consumer": "Redistribution",
+      "loadMechanism": "License",
+      "reason": "DirectML redistribution licence terms."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "3rdparty/onnxruntime_directml/ThirdPartyNotices-DirectML.txt",
+      "destination": "ThirdPartyNotices-DirectML.txt",
+      "owner": "Microsoft DirectML",
+      "sourceVersion": "Microsoft.AI.DirectML 1.15.4 redistributable (file version 1.15.4.0), tracked in 3rdparty/onnxruntime_directml/x64",
+      "consumer": "Redistribution",
+      "loadMechanism": "License",
+      "reason": "DirectML third-party notices."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "models/subtitle_text_detection.onnx",
+      "destination": "subtitle_text_detection.onnx",
+      "sha256": "03F550C6B406FDA8BF54BD8327815F6C7E2EDD98CEA02348C93D879254366587",
+      "owner": "PaddleOCR (PP-OCRv3 text detection)",
+      "sourceVersion": "Tracked models/subtitle_text_detection.onnx",
+      "consumer": "GpuSubtitleDetector",
+      "loadMechanism": "ONNX Runtime CreateSession from the exe directory",
+      "reason": "Subtitle text-region model; without it the advanced subtitle detector reports the model not found."
+    },
+    {
+      "sourceRoot": "repository",
+      "source": "models/LICENSE-PP-OCRv3.txt",
+      "destination": "LICENSE-PP-OCRv3.txt",
+      "owner": "PaddleOCR (PP-OCRv3 text detection)",
+      "sourceVersion": "Tracked models/LICENSE-PP-OCRv3.txt",
+      "consumer": "Operator",
+      "loadMechanism": "License",
+      "reason": "Retain the PP-OCRv3 licence beside the model."
+    }
+  ]
+}

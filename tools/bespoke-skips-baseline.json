@@ -1,0 +1,18 @@
+{
+ "classes": {},
+ "files": {
+  "src/VP-V/modules/repair/grain_split/tests/GrainSplitCompactGpuTests.cpp::GrainSplitCompactGpuTests::GrainSplitCompactMatchesFull": 1,
+  "src/VP-V/tests/suite/DvRawCorpusTests.cpp::DvRawCorpusTests::RecordedCorpusReplaysThroughTheTunnelPath": 1,
+  "src/VP-V/tests/suite/PulldownCorpusTests.cpp::PulldownCorpusTests::RealFootageFilmThroughEvents": 1,
+  "src/VideoProcessor-Test/DolbyVisionTunnelFormatterTests.cpp::DolbyVisionTunnelFormatterTests::AllTwelveBitCodesSurviveScalarAndAvx2WithPaddingAndTails": 1,
+  "src/VideoProcessor-Test/DolbyVisionTunnelFormatterTests.cpp::DolbyVisionTunnelFormatterTests::ThreadedRowsAndUnevenTailPreserveEverySample": 1,
+  "src/VideoProcessor-Test/SubtitleBoxLookaheadTests.cpp::SubtitleBoxLookaheadTests::NativeHeldCropBottomInspectionFindsCurrentCaption": 1,
+  "src/VideoProcessor-Test/SubtitleBoxLookaheadTests.cpp::SubtitleBoxLookaheadTests::NativePausedInspectionCandidateFindsCurrentCaptionWithoutSharedAuthority": 1,
+  "src/VideoProcessor-Test/SubtitleBoxLookaheadTests.cpp::SubtitleBoxLookaheadTests::NativePausedReplayReportsSubtitleBarReferenceSensitivity": 2,
+  "src/VideoProcessor-Test/SubtitleBoxLookaheadTests.cpp::SubtitleBoxLookaheadTests::NativePausedReplayRuntimeNearBar20ReuseDiagnostic": 2,
+  "src/VideoProcessor-Test/SubtitleBoxLookaheadTests.cpp::SubtitleBoxLookaheadTests::NativeReplayLocalGlyphProofSupportsSubtitleOnlyPlacement": 2,
+  "src/VideoProcessor-Test/VideoFrameFormatterTests.cpp::VideoFrameFormatterTests::OptionalCapturedDeckLink8BitYuvFrameReplay": 1
+ },
+ "tool": "TQ-X3 bespoke-skips",
+ "total": 14
+}

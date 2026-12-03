@@ -1,0 +1,987 @@
+{
+ "schema": 1,
+ "about": "Category of tests that use the GPU and carry no Category attribute (or whose file must stay untouched). Categories: GpuHardware, GpuOnScreen, MeterHardware, ProjectorHardware, Slow, LoopRig are excluded from the CPU run; UpstreamStale (Bill tests made stale by a later Bill commit, Bill code unchanged on both pathways) is excluded from the CPU run (select only it with gen_test_filters --gpu --categories UpstreamStale); Footage (real clips), Corpus (a generated or recorded corpus) and Bench (an opt-in timing benchmark) are excluded from the CPU run and from the default --gpu set: each runs only in its own job (gen_test_filters --gpu --categories Footage, env from --job-env Footage: VP_TEST_REQUIRE_FOOTAGE=1 / VP_TEST_REQUIRE_CORPUS=1 / VP_TEST_BENCH=1 and VP_TEST_REQUIRE_BENCH=1) so a missing clip, corpus or opt-in FAILS instead of logging SKIP-NO-FOOTAGE / SKIP-NO-CORPUS / SKIP-OPT-IN and passing; GpuWarp renders on WARP and stays in it; Cpu marks a reviewed false positive of the name heuristic. First matching entry wins. Checked by tools/check_test_categories.py; the CPU filter comes from tools/gen_test_filters.py. Copyright(C) 2026 VP-V contributors; SPDX-License-Identifier: GPL-3.0-only",
+ "scope": "Native-test sources under src. Every .cpp under src that declares a TEST_CLASS is scanned, not only *Tests.cpp (TQ-RG-C2). Not covered: the Beta host tests (VideoProcessor-BetaTests/BetaGpuTests.cpp) use no TEST_METHOD macros, so the scanner cannot see them; the checker also does not follow helper calls, so a test that reaches the GPU only through a helper needs a Gpu in its name or a manifest entry.",
+ "entries": [
+  {
+   "kind": "class",
+   "value": "RendererCaptureHarnessTests",
+   "category": "GpuHardware",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Every method also carries its own attribute; the class clause is how the CPU run and the chain gate select it."
+  },
+  {
+   "kind": "class",
+   "value": "OriginalPathwayMatrixTests",
+   "category": "GpuHardware",
+   "file": "src/VP-V/tests/harness/OriginalPathwayMatrixTests.cpp",
+   "note": "Step 0 multi-domain (SDR/HDR10/DV) multi-format (V210/P010/P210/R210/BGRA_8BIT) Original-pathway and baseline identity matrix with dual negative controls; every method also carries Category=GpuHardware."
+  },
+  {
+   "kind": "class",
+   "value": "D8SceneJudgeAgreementTests",
+   "category": "Footage",
+   "file": "src/VP-V/modules/repair/texture_restore/tests/D8SceneJudgeAgreementTests.cpp",
+   "note": "The 15 D8 rows are declared through D8_ROW_METHOD and require real clips via VP_TEST_CLIP_MANIFEST (RequireOrSkip Kind::Footage); runs only in the dedicated Footage lane."
+  },
+  {
+   "kind": "methodPrefix",
+   "value": "NlsHookFailureRetry",
+   "category": "GpuHardware",
+   "file": "src/VP-V/modules/motion/consumers/tests/DejudderHookTests.cpp",
+   "note": "The one method already has the attribute, the name clause is kept for the native adapter."
+  },
+  {
+   "kind": "methodPrefix",
+   "value": "DvAutotestGpu",
+   "category": "GpuHardware",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Harness tests; name clause kept for the native adapter."
+  },
+  {
+   "kind": "methodPrefix",
+   "value": "DolbyVisionGpuUnpack",
+   "category": "GpuHardware",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Harness test; name clause kept for the native adapter."
+  },
+  {
+   "kind": "class",
+   "value": "VpScaleRenderMotionGpu",
+   "category": "GpuHardware",
+   "file": "src/VP-V/tests/suite/VpScaleRenderMotionTests.cpp",
+   "note": "Real-adapter motion render tests."
+  },
+  {
+   "kind": "class",
+   "value": "PlNetRunnerGpuTests",
+   "category": "GpuHardware",
+   "file": "src/VP-V/nets/tests/PlNetRunnerGpuTests.cpp",
+   "note": "Net runner on the GPU (hardware timing, NVIDIA adapter)."
+  },
+  {
+   "kind": "method",
+   "value": "PlNetRunnerGpuTests::GpuMatchesCpuOnTheSmokeExports",
+   "category": "Corpus",
+   "file": "src/VP-V/nets/tests/PlNetRunnerGpuTests.cpp",
+   "note": "Dedicated Corpus lane (smoke net exports); excluded from default GpuHardware run (audit #671 HIGH-01)."
+  },
+  {
+   "kind": "method",
+   "value": "PlNetRunnerGpuTests::PostKernelHookEntryRunsD",
+   "category": "Corpus",
+   "file": "src/VP-V/nets/tests/PlNetRunnerGpuTests.cpp",
+   "note": "Dedicated Corpus lane (D_hybrid_refine export); excluded from default GpuHardware run (audit #671 HIGH-01)."
+  },
+  {
+   "kind": "method",
+   "value": "PlNetRunnerGpuTests::FusedLayersMatchTheCpuReference",
+   "category": "Corpus",
+   "file": "src/VP-V/nets/tests/PlNetRunnerGpuTests.cpp",
+   "note": "Dedicated Corpus lane (net exports); excluded from default GpuHardware run (audit #671 HIGH-01)."
+  },
+  {
+   "kind": "method",
+   "value": "PlNetRunnerGpuTests::FusedTimingVsExportedPasses",
+   "category": "Corpus",
+   "file": "src/VP-V/nets/tests/PlNetRunnerGpuTests.cpp",
+   "note": "Dedicated Corpus lane (D_hybrid_refine export); excluded from default GpuHardware run (audit #671 HIGH-01)."
+  },
+  {
+   "kind": "class",
+   "value": "NvOpticalFlowTests",
+   "category": "GpuHardware",
+   "file": "src/VP-V/tests/suite/NvOpticalFlowTests.cpp",
+   "note": "NVIDIA-only engine (the tests skip themselves elsewhere). Extends the canonical CPU filter; no CPU coverage lost."
+  },
+  {
+   "kind": "class",
+   "value": "LibplaceboLutParserTests",
+   "category": "GpuWarp",
+   "file": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp",
+   "note": "Bill's file, left untouched: renders on WARP (TargetLutGpuFixture), runs in the CPU CI."
+  },
+  {
+   "kind": "class",
+   "value": "AdaptiveScalingHookTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/scaling/output/tests/AdaptiveScalingHookTests.cpp",
+   "note": "Moved from LibplaceboLutParserTests (VP-added GPU hook tests); WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
+  },
+  {
+   "kind": "class",
+   "value": "AdaptiveScalingMotionHookTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/scaling/output/tests/AdaptiveScalingOneAxisMotionTests.cpp",
+   "note": "Motion-adapted blend and Stage 8b one-axis hook tests; WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture). The CPU class in the same file is AdaptiveScalingOneAxisMotionTests."
+  },
+  {
+   "kind": "class",
+   "value": "AppearanceShaderGpuTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/colour/appearance/tests/AppearanceShaderGpuTests.cpp",
+   "note": "CAM16 appearance PRE_OUTPUT shader tests; WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
+  },
+  {
+   "kind": "method",
+   "value": "TemporalDetailGpuTests::TemporalDetailGpuTiming",
+   "category": "Bench",
+   "file": "src/VP-V/modules/repair/temporal_detail/tests/TemporalDetailGpuTests.cpp",
+   "note": "RP-14: opt-in Bench (VP_TEST_BENCH=1) on hardware GPU (VP_TEST_GPU=hardware)."
+  },
+  {
+   "kind": "class",
+   "value": "TemporalDetailGpuTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/repair/temporal_detail/tests/TemporalDetailGpuTests.cpp",
+   "note": "WARP unless VP_TEST_GPU=hardware; TemporalDetailGpuTiming carries Category Bench."
+  },
+  {
+   "kind": "class",
+   "value": "ChromaCflGpuTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/scaling/chroma_upscale/tests/ChromaCflTests.cpp",
+   "note": "WARP unless VP_TEST_GPU=hardware."
+  },
+  {
+   "kind": "method",
+   "value": "ChromaCflGpuTests::ChromaCflGpuTiming",
+   "category": "Bench",
+   "file": "src/VP-V/modules/scaling/chroma_upscale/tests/ChromaCflTests.cpp",
+   "note": "Opt-in hardware benchmark (VP_TEST_BENCH=1 + VP_TEST_GPU=hardware)."
+  },
+  {
+   "kind": "method",
+   "value": "ScalerPassGpuTests::ScalerGpuTiming",
+   "category": "Bench",
+   "file": "src/VP-V/modules/scaling/shared/tests/ScalerPassTests.cpp",
+   "note": "SC-18: opt-in Bench (VP_TEST_BENCH=1) on hardware GPU (VP_TEST_GPU=hardware)."
+  },
+  {
+   "kind": "class",
+   "value": "ScalerPassGpuTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/scaling/shared/tests/ScalerPassTests.cpp",
+   "note": "WARP unless VP_TEST_GPU=hardware; ScalerGpuTiming carries Category Bench."
+  },
+  {
+   "kind": "class",
+   "value": "ScalerPassAdaptiveIdentityTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/scaling/shared/tests/ScalerPassAdaptiveIdentityTests.cpp",
+   "note": "WARP unless VP_TEST_GPU=hardware; drives the real AdaptiveDownscale module."
+  },
+  {
+   "kind": "class",
+   "value": "BasicChromaGpuTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/scaling/chroma_upscale/basic/tests/BasicChromaTests.cpp",
+   "note": "The GLSL pass vs the CPU model byte for byte; WARP unless VP_TEST_GPU=hardware (the chain gate runs it with VP_TEST_ADAPTER=NVIDIA)."
+  },
+  {
+   "kind": "class",
+   "value": "CaptureUnpackHookTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/input/capture/tests/CaptureUnpackHookTests.cpp",
+   "note": "Moved from LibplaceboLutParserTests (VP-added GPU hook tests); WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
+  },
+  {
+   "kind": "class",
+   "value": "CaptureWideLumaTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/input/capture/tests/CaptureWideLumaTests.cpp",
+   "note": "S-2a: GpuRgbUnpack wide R12 luma vs the CPU axis law; WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
+  },
+  {
+   "kind": "class",
+   "value": "DejudderHookTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/motion/consumers/tests/DejudderHookTests.cpp",
+   "note": "Moved from LibplaceboLutParserTests (VP-added GPU hook tests); WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
+  },
+  {
+   "kind": "method",
+   "value": "DvTunnelUnpackHookTests::GpuDolbyVisionTunnelUnpackMatchesTheSyntheticCorpus",
+   "category": "Corpus",
+   "file": "src/VP-V/modules/input/signal/tests/DvTunnelUnpackHookTests.cpp",
+   "note": "Requires synthetic DV corpus (VP_TEST_DV_SYNTH_CORPUS); runs in dedicated Corpus job."
+  },
+  {
+   "kind": "class",
+   "value": "DvTunnelUnpackHookTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/input/signal/tests/DvTunnelUnpackHookTests.cpp",
+   "note": "Moved from LibplaceboLutParserTests (VP-added GPU hook tests); WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
+  },
+  {
+   "kind": "class",
+   "value": "EstimatorHookTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/motion/estimation/tests/EstimatorHookTests.cpp",
+   "note": "Moved from LibplaceboLutParserTests (VP-added GPU hook tests); WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
+  },
+  {
+   "kind": "method",
+   "value": "ExtendedRangeHookTests::GemErSpeedupTimingBench",
+   "category": "Bench",
+   "file": "src/VP-V/modules/colour/extended_range/tests/ExtendedRangeHookTests.cpp",
+   "note": "Opt-in GEM ER timing benchmark (VP_TEST_BENCH=1); runs only in the dedicated Bench job."
+  },
+  {
+   "kind": "class",
+   "value": "ExtendedRangeHookTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/colour/extended_range/tests/ExtendedRangeHookTests.cpp",
+   "note": "Moved from LibplaceboLutParserTests (VP-added GPU hook tests); WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
+  },
+  {
+   "kind": "class",
+   "value": "InterpolatorHookTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/motion/consumers/tests/InterpolatorHookTests.cpp",
+   "note": "Moved from LibplaceboLutParserTests (VP-added GPU hook tests); WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
+  },
+  {
+   "kind": "class",
+   "value": "LedCompensationHookTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/drive/led_compensation/tests/LedCompensationHookTests.cpp",
+   "note": "Moved from LibplaceboLutParserTests (VP-added GPU hook tests); WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
+  },
+  {
+   "kind": "method",
+   "value": "LedMeasureHookTests::DdPerfMeasurementHookTimingBench",
+   "category": "Bench",
+   "file": "src/VP-V/modules/drive/led_measure/tests/LedMeasureHookTests.cpp",
+   "note": "Opt-in dynamic-drive measurement timing benchmark (VP_TEST_BENCH=1); runs only in the dedicated Bench job."
+  },
+  {
+   "kind": "class",
+   "value": "LedMeasureHookTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/drive/led_measure/tests/LedMeasureHookTests.cpp",
+   "note": "Moved from LibplaceboLutParserTests (VP-added GPU hook tests); WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
+  },
+  {
+   "kind": "class",
+   "value": "OcclusionMaskHookTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/motion/consumers/tests/OcclusionMaskHookTests.cpp",
+   "note": "Moved from LibplaceboLutParserTests (VP-added GPU hook tests); WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
+  },
+  {
+   "kind": "class",
+   "value": "ResidualHoldHookTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/scaling/output/tests/ResidualHoldHookTests.cpp",
+   "note": "Moved from scaling/refine/tests to scaling/output/tests (SC-15); WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
+  },
+  {
+   "kind": "class",
+   "value": "SdrToneShapeHookTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/colour/sdr_tone_shape/tests/SdrToneShapeHookTests.cpp",
+   "note": "Moved from LibplaceboLutParserTests (VP-added GPU hook tests); WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
+  },
+  {
+   "kind": "class",
+   "value": "SigmaDeltaHookTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/output/dither/tests/SigmaDeltaHookTests.cpp",
+   "note": "Moved from LibplaceboLutParserTests (VP-added GPU hook tests); WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
+  },
+  {
+   "kind": "class",
+   "value": "SourceRebaseHookTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/scaling/rebase/tests/SourceRebaseHookTests.cpp",
+   "note": "Moved from LibplaceboLutParserTests (VP-added GPU hook tests); WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
+  },
+  {
+   "kind": "class",
+   "value": "SourceResolutionHookTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/input/source_analysis/tests/SourceResolutionHookTests.cpp",
+   "note": "Moved from LibplaceboLutParserTests (VP-added GPU hook tests); WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
+  },
+  {
+   "kind": "class",
+   "value": "VpDebanderHookTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/repair/deband/tests/VpDebanderHookTests.cpp",
+   "note": "Moved from LibplaceboLutParserTests (VP-added GPU hook tests); WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
+  },
+  {
+   "kind": "method",
+   "value": "WholeHookChainHookTests::EfficiencyStageCostsOnThisGpu",
+   "category": "GpuHardware",
+   "file": "src/VP-V/tests/WholeHookChainHookTests.cpp",
+   "note": "Hardware GPU timing; runs only with VP_TEST_GPU=hardware (Category=GpuHardware)."
+  },
+  {
+   "kind": "class",
+   "value": "WholeHookChainHookTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/tests/WholeHookChainHookTests.cpp",
+   "note": "Moved from LibplaceboLutParserTests (VP-added GPU hook tests); WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture)."
+  },
+  {
+   "kind": "method",
+   "value": "DetailPulseTests::DetailPulseGpuTiming",
+   "category": "Bench",
+   "file": "src/VP-V/tests/suite/DetailPulseTests.cpp",
+   "note": "RP-14: opt-in Bench (VP_TEST_BENCH=1) on hardware GPU (VP_TEST_GPU=hardware)."
+  },
+  {
+   "kind": "method",
+   "value": "DetailPulseTests::DetailPulseRealClipBreathing",
+   "category": "Footage",
+   "file": "src/VP-V/tests/suite/DetailPulseTests.cpp",
+   "note": "RP-10: Real-footage breathing clip run; requires VP_TEST_REAL_FOOTAGE."
+  },
+  {
+   "kind": "methodPrefix",
+   "value": "DetailPulseGpu",
+   "category": "GpuWarp",
+   "file": "src/VP-V/tests/suite/DetailPulseTests.cpp",
+   "note": "WARP unless VP_TEST_GPU=hardware."
+  },
+  {
+   "kind": "method",
+   "value": "TextureRestoreTests::TextureRestoreRealClipBreathing",
+   "category": "Footage",
+   "file": "src/VP-V/tests/suite/TextureRestoreTests.cpp",
+   "note": "Real-footage breathing clip run; requires VP_TEST_REAL_FOOTAGE."
+  },
+  {
+   "kind": "method",
+   "value": "TextureRestoreGpuTests::TextureRestoreGpuTiming",
+   "category": "Bench",
+   "file": "src/VP-V/tests/suite/TextureRestoreTests.cpp",
+   "note": "Timing; opt-in Bench (VP_TEST_BENCH=1) on hardware GPU (VP_TEST_GPU=hardware)."
+  },
+  {
+   "kind": "class",
+   "value": "TextureRestoreGpuTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/tests/suite/TextureRestoreTests.cpp",
+   "note": "WARP unless VP_TEST_GPU=hardware."
+  },
+  {
+   "kind": "class",
+   "value": "CrossfadeMixGpuTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/tests/suite/CrossfadeMixTests.cpp",
+   "note": "WARP unless VP_TEST_GPU=hardware."
+  },
+  {
+   "kind": "class",
+   "value": "AmbientSdrGpuTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/colour/display_mapping/tests/AmbientAdaptationTests.cpp",
+   "note": "WARP unless VP_TEST_GPU=hardware."
+  },
+  {
+   "kind": "method",
+   "value": "MotionRendererTests::AllMixerFiltersRenderOnGpu",
+   "category": "GpuHardware",
+   "file": "src/VideoProcessor-Test/MotionRendererTests.cpp",
+   "note": "Uses the real GPU (setup sets only allow_software)."
+  },
+  {
+   "kind": "method",
+   "value": "AlphaRenderLoadMeterTests::RejectsInvalidGpuDurations",
+   "category": "Cpu",
+   "file": "src/VideoProcessor-Test/AlphaRenderLoadMeterTests.cpp",
+   "note": "Name mentions the GPU; the body is CPU only (reviewed)."
+  },
+  {
+   "kind": "methodPrefix",
+   "value": "RealClipCadenceAndFilmClock",
+   "category": "Footage",
+   "file": "src/VP-V/tests/suite/RealFootageSuiteTests.cpp",
+   "note": "Real-footage clip run; runs only in the dedicated Footage job (TQ-X2)."
+  },
+  {
+   "kind": "methodPrefix",
+   "value": "WholeHookChainCombinationMatrix",
+   "category": "Slow",
+   "file": "src/VP-V/tests/WholeHookChainHookTests.cpp",
+   "note": "Slow (>~95 s): excluded from the per-package CPU tier; runs in the nightly/slow tier and before merges touching its area (gen_test_filters --gpu --categories Slow)."
+  },
+  {
+   "kind": "methodPrefix",
+   "value": "RenditionsReBaseToTheirExactSize",
+   "category": "Slow",
+   "file": "src/VP-V/tests/suite/SourceResolutionLatchTests.cpp",
+   "note": "Slow (>~95 s): excluded from the per-package CPU tier; runs in the nightly/slow tier and before merges touching its area (gen_test_filters --gpu --categories Slow)."
+  },
+  {
+   "kind": "methodPrefix",
+   "value": "UpscalesEngageAtACutWithTheirClassAndKernel",
+   "category": "Slow",
+   "file": "src/VP-V/tests/suite/SourceResolutionLatchTests.cpp",
+   "note": "Slow (>~95 s): excluded from the per-package CPU tier; runs in the nightly/slow tier and before merges touching its area (gen_test_filters --gpu --categories Slow)."
+  },
+  {
+   "kind": "methodPrefix",
+   "value": "RealClipPlayerPulldown",
+   "category": "Footage",
+   "file": "src/VP-V/tests/suite/RealFootageSuiteTests.cpp",
+   "note": "Real-footage clip run; runs only in the dedicated Footage job (TQ-X2)."
+  },
+  {
+   "kind": "methodPrefix",
+   "value": "RealClipSourceResolutionCutsAndLatch",
+   "category": "Footage",
+   "file": "src/VP-V/tests/suite/RealFootageSuiteTests.cpp",
+   "note": "Real-footage clip run; runs only in the dedicated Footage job (TQ-X2)."
+  },
+  {
+   "kind": "methodPrefix",
+   "value": "StreamSwitchingRenditionsWithoutACut",
+   "category": "Slow",
+   "file": "src/VP-V/tests/suite/SourceResolutionDetectorTests.cpp",
+   "note": "Slow (>~95 s): excluded from the per-package CPU tier; runs in the nightly/slow tier and before merges touching its area (gen_test_filters --gpu --categories Slow)."
+  },
+  {
+   "kind": "methodPrefix",
+   "value": "SubtitleGpuComposesBeforeCropAcrossAspectChangesAndNlsRecovery",
+   "category": "Slow",
+   "file": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp",
+   "note": "Slow (>~95 s): excluded from the per-package CPU tier; runs in the nightly/slow tier and before merges touching its area (gen_test_filters --gpu --categories Slow)."
+  },
+  {
+   "kind": "methodPrefix",
+   "value": "SoftNativeScenesWithQuickCutsAreNeverDeclaredLower",
+   "category": "Slow",
+   "file": "src/VP-V/tests/suite/SourceResolutionDetectorTests.cpp",
+   "note": "Slow (>~95 s): excluded from the per-package CPU tier; runs in the nightly/slow tier and before merges touching its area (gen_test_filters --gpu --categories Slow)."
+  },
+  {
+   "kind": "methodPrefix",
+   "value": "RealClipDiscontinuities",
+   "category": "Footage",
+   "file": "src/VP-V/tests/suite/RealFootageSuiteTests.cpp",
+   "note": "Real-footage clip run; runs only in the dedicated Footage job (TQ-X2)."
+  },
+  {
+   "kind": "methodPrefix",
+   "value": "MixedScreenGuardOverAnEngagedUpscale",
+   "category": "Slow",
+   "file": "src/VP-V/tests/suite/SourceResolutionLatchTests.cpp",
+   "note": "Slow (>~95 s): excluded from the per-package CPU tier; runs in the nightly/slow tier and before merges touching its area (gen_test_filters --gpu --categories Slow)."
+  },
+  {
+   "kind": "methodPrefix",
+   "value": "GeneratedBlurSoftensWholeOverlayKeepingGlyphsAndOutsidePictureSharp",
+   "category": "Slow",
+   "file": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp",
+   "note": "Slow (>~95 s): excluded from the per-package CPU tier; runs in the nightly/slow tier and before merges touching its area (gen_test_filters --gpu --categories Slow)."
+  },
+  {
+   "kind": "methodPrefix",
+   "value": "SourceResolutionUnderQueueFaults",
+   "category": "Slow",
+   "file": "src/VP-V/tests/suite/QueueStressLaneTests.cpp",
+   "note": "Slow (>~95 s): excluded from the per-package CPU tier; runs in the nightly/slow tier and before merges touching its area (gen_test_filters --gpu --categories Slow)."
+  },
+  {
+   "kind": "methodPrefix",
+   "value": "SubtitleCutPasteGpuReadbackUsesCurrentPixelsAndDestinationFirstOverlap",
+   "category": "Slow",
+   "file": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp",
+   "note": "Slow (>~95 s): excluded from the per-package CPU tier; runs in the nightly/slow tier and before merges touching its area (gen_test_filters --gpu --categories Slow)."
+  },
+  {
+   "kind": "method",
+   "value": "OpposingBoundaryDiagnosticsTests::TrueDimPictureBoundaryHasNativeBarProofAndAdjacentContrast",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/OpposingBoundaryDiagnosticsTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes InspectHorizontalEdge to reject BuildOpposingFixture's Y=80 dim picture (delta=16 > rgbNoiseTolerance=4) with BAR_EDGE_REJECTED instead of BAR_ASYMMETRY; pending first live vstest confirmation on 246353416."
+  },
+  {
+   "kind": "method",
+   "value": "OpposingBoundaryDiagnosticsTests::SmallBarsKeepTheExistingEighteenCodeContrastRequirement",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/OpposingBoundaryDiagnosticsTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes InspectHorizontalEdge to reject BuildOpposingFixture's Y=80 dim picture with BAR_EDGE_REJECTED instead of BAR_ASYMMETRY; pending first live vstest confirmation on 246353416."
+  },
+  {
+   "kind": "method",
+   "value": "OpposingBoundaryDiagnosticsTests::P010P210AndNativeV210AgreeOnTheExactMirroredMeasurement",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/OpposingBoundaryDiagnosticsTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes InspectHorizontalEdge to reject BuildOpposingFixture's Y=80 dim picture with BAR_EDGE_REJECTED instead of BAR_ASYMMETRY; pending first live vstest confirmation on 246353416."
+  },
+  {
+   "kind": "method",
+   "value": "OpposingBoundaryDiagnosticsTests::ValidLayoutWithUnsupportedRgbDecoderCannotReportEvaluatedZeros",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/OpposingBoundaryDiagnosticsTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes InspectHorizontalEdge to reject BuildOpposingFixture's Y=80 dim picture with BAR_EDGE_REJECTED instead of BAR_ASYMMETRY; pending first live vstest confirmation on 246353416."
+  },
+  {
+   "kind": "method",
+   "value": "OpposingBoundaryDiagnosticsTests::InvalidSourceOrMismatchedProposedRasterUsesNoSamples",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/OpposingBoundaryDiagnosticsTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes InspectHorizontalEdge to reject BuildOpposingFixture's Y=80 dim picture with BAR_EDGE_REJECTED instead of BAR_ASYMMETRY; pending first live vstest confirmation on 246353416."
+  },
+  {
+   "kind": "method",
+   "value": "OpposingBoundaryDiagnosticsTests::UntrustedAsymmetryHorizontalConflictOrInconsistentFloorUsesNoSamples",
+   "category": "UpstreamStale",
+   "file": "src/VideoProcessor-Test/OpposingBoundaryDiagnosticsTests.cpp",
+   "note": "UpstreamStale: Bill's test, unmodified on v2.0.11-beta (246353416). Bill's 4f687eb07 (EdgeMatteReference / MatteSignalThreshold=16 / rgbNoiseTolerance=4) causes InspectHorizontalEdge to reject BuildOpposingFixture's Y=80 dim picture with BAR_EDGE_REJECTED instead of BAR_ASYMMETRY; pending first live vstest confirmation on 246353416."
+  },
+  {
+   "kind": "class",
+   "value": "GrainSplitV3GpuTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/repair/grain_split/tests/GrainSplitV3GpuTests.cpp",
+   "note": "libplacebo test device from ExtendedRangeGpuProbe::TestDeviceParams: WARP unless VP_TEST_GPU=hardware; stays in the CPU run."
+  },
+  {
+   "kind": "method",
+   "value": "DisplayRasterInfoTests::GpuScalingAndDrawingTagsRepresentDistinctStages",
+   "category": "Cpu",
+   "file": "src/VideoProcessor-Test/DisplayRasterInfoTests.cpp",
+   "note": "Reviewed false positive of the name heuristic: the name says Gpu but the body creates no device (string tags only)."
+  },
+  {
+   "kind": "method",
+   "value": "DisplayRasterInfoTests::WindowedDrawingSizeIsShownWithoutGpuScalingTag",
+   "category": "Cpu",
+   "file": "src/VideoProcessor-Test/DisplayRasterInfoTests.cpp",
+   "note": "Reviewed false positive of the name heuristic: the name says Gpu but the body creates no device (string tags only)."
+  },
+  {
+   "kind": "method",
+   "value": "DisplayRefreshRatePolicyTests::FullModeVerificationRejectsGpuScaledWireAndWrongDesktop",
+   "category": "Cpu",
+   "file": "src/VideoProcessor-Test/DisplayRefreshRatePolicyTests.cpp",
+   "note": "Reviewed false positive of the name heuristic: the name says Gpu but the body creates no device (policy values only)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererDependencyTests::GpuTestsLoadTheSelectedRendererDependency",
+   "category": "Cpu",
+   "file": "src/VideoProcessor-Test/RendererDependencyTests.cpp",
+   "note": "Reviewed false positive of the name heuristic: the name says Gpu but the body creates no device (checks the loaded libplacebo DLL version only)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererLivenessTests::GpuFailureCannotBeExcusedByOcclusionHiddenOrEmptyTarget",
+   "category": "Cpu",
+   "file": "src/VideoProcessor-Test/RendererLivenessTests.cpp",
+   "note": "Reviewed false positive of the name heuristic: the name says Gpu but the body creates no device (liveness predicate only)."
+  },
+  {
+   "kind": "method",
+   "value": "StatsOverlayLayoutTests::ProductionHdrAndGpuValuesFitOrWrapWithoutLosingDiagnosticNumbers",
+   "category": "Cpu",
+   "file": "src/VideoProcessor-Test/StatsOverlayLayoutTests.cpp",
+   "note": "Reviewed false positive of the name heuristic: the name says Gpu but the body creates no device (text layout only)."
+  },
+  {
+   "kind": "method",
+   "value": "TemporalPresentationLedgerTests::FailedLateGpuRevisionCannotReacquireOldSourceMapping",
+   "category": "Cpu",
+   "file": "src/VideoProcessor-Test/TemporalPresentationLedgerTests.cpp",
+   "note": "Reviewed false positive of the name heuristic: the name says Gpu but the body creates no device (ledger bookkeeping only)."
+  },
+  {
+   "kind": "method",
+   "value": "MotionRendererTests::SmoothSubtitlePacketHoldCannotCrossGpuOwners",
+   "category": "GpuWarp",
+   "file": "src/VideoProcessor-Test/MotionRendererTests.cpp",
+   "note": "GpuFixture creates a libplacebo D3D11 device with allow_software=true (software adapter allowed); the scanner does not follow the helper. Stays in the CPU run."
+  },
+  {
+   "kind": "method",
+   "value": "MotionRendererTests::SourceGapRendererProgramsCannotCrossGpuOwners",
+   "category": "GpuWarp",
+   "file": "src/VideoProcessor-Test/MotionRendererTests.cpp",
+   "note": "GpuFixture creates a libplacebo D3D11 device with allow_software=true (software adapter allowed); the scanner does not follow the helper. Stays in the CPU run."
+  },
+  {
+   "kind": "method",
+   "value": "MotionRendererTests::ClassicZeroOutputPacketReplaysItsOwnCropAtLaterGpuOutput",
+   "category": "GpuWarp",
+   "file": "src/VideoProcessor-Test/MotionRendererTests.cpp",
+   "note": "GpuFixture creates a libplacebo D3D11 device with allow_software=true (software adapter allowed); the scanner does not follow the helper. Stays in the CPU run."
+  },
+  {
+   "kind": "method",
+   "value": "MotionRendererTests::ZeroOutputPacketReplaysItsOwnCropAtLaterGpuOutput",
+   "category": "GpuWarp",
+   "file": "src/VideoProcessor-Test/MotionRendererTests.cpp",
+   "note": "GpuFixture creates a libplacebo D3D11 device with allow_software=true (software adapter allowed); the scanner does not follow the helper. Stays in the CPU run."
+  },
+  {
+   "kind": "method",
+   "value": "ReconstructionMotionTests::UhdLateCurrentCueReplacesNoCuePacketBeforeSealingSourceReuse",
+   "category": "GpuWarp",
+   "file": "src/VideoProcessor-Test/ReconstructionMotionTests.cpp",
+   "note": "ReconstructionMotionGpu creates a libplacebo D3D11 device with allow_software=true; stays in the CPU run."
+  },
+  {
+   "kind": "method",
+   "value": "SubtitleCutPasteTests::GlyphLocalRejectsAcceptedOldGlyphsOutsideCurrentSupport",
+   "category": "GpuWarp",
+   "file": "src/VideoProcessor-Test/SubtitleCutPasteTests.cpp",
+   "note": "SubtitleShaderGpuFixture creates a libplacebo D3D11 device with allow_software=true; stays in the CPU run."
+  },
+  {
+   "kind": "method",
+   "value": "SubtitleCutPasteShaderTests::FreshBarOnlyBackingLipAndOriginalWidthUseActualGpuCleanupAndLayer",
+   "category": "GpuWarp",
+   "file": "src/VideoProcessor-Test/SubtitleCutPasteTests.cpp",
+   "note": "SubtitleShaderGpuFixture creates a libplacebo D3D11 device with allow_software=true; stays in the CPU run."
+  },
+  {
+   "kind": "method",
+   "value": "SubtitleCutPasteShaderTests::PreparedBarErasureMatchesExactBlackAndReconstructionGpuFootprint",
+   "category": "GpuWarp",
+   "file": "src/VideoProcessor-Test/SubtitleCutPasteTests.cpp",
+   "note": "SubtitleShaderGpuFixture creates a libplacebo D3D11 device with allow_software=true; stays in the CPU run."
+  },
+  {
+   "kind": "method",
+   "value": "SubtitleCutPasteShaderTests::ViewportClippedBackingHasOpaqueGpuEdgesAtBothBars",
+   "category": "GpuWarp",
+   "file": "src/VideoProcessor-Test/SubtitleCutPasteTests.cpp",
+   "note": "SubtitleShaderGpuFixture creates a libplacebo D3D11 device with allow_software=true; stays in the CPU run."
+  },
+  {
+   "kind": "method",
+   "value": "SubtitleCutPasteShaderTests::MeasuredBackingIsCoveredByActualBlackAndReconstructionGpuLayers",
+   "category": "GpuWarp",
+   "file": "src/VideoProcessor-Test/SubtitleCutPasteTests.cpp",
+   "note": "SubtitleShaderGpuFixture creates a libplacebo D3D11 device with allow_software=true; stays in the CPU run."
+  },
+  {
+   "kind": "method",
+   "value": "SubtitleCutPasteShaderTests::PendingSharedGlyphOnlyGpuCleanupPreservesBrightInterlineAndPaddingPixels",
+   "category": "GpuWarp",
+   "file": "src/VideoProcessor-Test/SubtitleCutPasteTests.cpp",
+   "note": "SubtitleShaderGpuFixture creates a libplacebo D3D11 device with allow_software=true; stays in the CPU run."
+  },
+  {
+   "kind": "method",
+   "value": "EarlyUploadSecondReaderTests::SlotWaitsForBothReadersAndADeadReaderIsReleasedOnDetach",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/input/capture/tests/EarlyUploadSecondReaderTests.cpp",
+   "note": "TargetLutGpuFixture: WARP unless VP_TEST_GPU=hardware."
+  },
+  {
+   "kind": "method",
+   "value": "EngineLumaGpuTwinTests::GpuTwinEqualsTheCpuEngineLumaForEveryTwinFormat",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/input/source_analysis/lane/tests/EngineLumaGpuTwinTests.cpp",
+   "note": "TargetLutGpuFixture: WARP unless VP_TEST_GPU=hardware."
+  },
+  {
+   "kind": "method",
+   "value": "EngineLumaGpuTwinTests::GpuTwinRefusesWhatItCannotRead",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/input/source_analysis/lane/tests/EngineLumaGpuTwinTests.cpp",
+   "note": "TargetLutGpuFixture: WARP unless VP_TEST_GPU=hardware."
+  },
+  {
+   "kind": "method",
+   "value": "EngineLumaGpuTwinTests::GpuTwinReadsTheOneEarlyUploadOnTheReaderDevice",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/input/source_analysis/lane/tests/EngineLumaGpuTwinTests.cpp",
+   "note": "TargetLutGpuFixture: WARP unless VP_TEST_GPU=hardware."
+  },
+  {
+   "kind": "class",
+   "value": "LongPairBenchDumpTests",
+   "category": "Bench",
+   "file": "src/VP-V/modules/motion/estimation/tests/LongPairBenchDump.cpp",
+   "note": "TQ-RG-C2 / CT-L1: opt-in long-pair bench dump on the adapter; carries Category=Bench and runs only in the dedicated Bench job."
+  },
+  {
+   "kind": "class",
+   "value": "GrainSplitV3CostBench",
+   "category": "Bench",
+   "file": "src/VP-V/modules/repair/grain_split/tests/GrainSplitV3CostBench.cpp",
+   "note": "RP-14: opt-in Bench (VP_TEST_BENCH=1) on hardware GPU (VP_TEST_GPU=hardware)."
+  },
+  {
+   "kind": "class",
+   "value": "ProducerThroughputBench",
+   "category": "Bench",
+   "file": "src/VP-V/tests/beta_gpu/ProducerThroughputBench.cpp",
+   "note": "TQ-RG-MISS-1: opt-in producer throughput bench in the Beta test host (VP_PT_BENCH=1 or VP_TEST_BENCH=1). Without the opt-in it logs SKIP-OPT-IN (not executed) and fails under VP_TEST_REQUIRE_BENCH=1 / VP_TEST_REQUIRE_ALL=1; runs only in the Bench job."
+  },
+  {
+   "kind": "class",
+   "value": "X5AbCaptureTests",
+   "category": "Bench",
+   "file": "src/VP-V/modules/scaling/output/tests/X5AbCaptureTests.inl",
+   "note": "CT-H1: opt-in X5 A/B capture bench included via .inl; carries Category=Bench and runs only in the dedicated Bench job."
+  },
+  {
+   "kind": "class",
+   "value": "ProducerPipelineIdentityGpuTests",
+   "category": "GpuHardware",
+   "file": "src/VP-V/tests/beta_gpu/ProducerPipelineIdentityGpuTests.cpp",
+   "note": "CT-H1: 600-frame NVOF serial-vs-pipelined GPU bit-identity test in Beta test host; requires real NVIDIA hardware."
+  },
+  {
+   "kind": "class",
+   "value": "SourceUnpackGpuTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/input/capture/tests/SourceUnpackGpuTests.cpp",
+   "note": "CT-H1: TargetLutGpuFixture inside class Harness; WARP unless VP_TEST_GPU=hardware."
+  },
+  {
+   "kind": "class",
+   "value": "GrainUnitGpuTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/repair/grain_split/tests/GrainUnitGpuTests.cpp",
+   "note": "CT-H1: libplacebo test device from ExtendedRangeGpuProbe::TestDeviceParams; WARP unless VP_TEST_GPU=hardware."
+  },
+  {
+   "kind": "class",
+   "value": "GrainSplitCompactGpuTests",
+   "category": "GpuWarp",
+   "file": "src/VP-V/modules/repair/grain_split/tests/GrainSplitCompactGpuTests.cpp",
+   "note": "CT-H1: libplacebo test device from ExtendedRangeGpuProbe::TestDeviceParams; WARP unless VP_TEST_GPU=hardware."
+  },
+  {
+   "kind": "class",
+   "value": "TemporalCleanPacketGpuTests",
+   "category": "GpuWarp",
+   "file": "src/VideoProcessor-Test/MotionRendererTests.cpp",
+   "note": "CT-H1: Bill's file, left untouched; GpuFixture creates a libplacebo D3D11 device with allow_software=true."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::DvSynthSettingsCheckFlagsDroppedSettings",
+   "category": "Cpu",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "CT-H1: CPU-only settings check inside RendererCaptureHarnessTests (no GPU device created)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::OnScreenLiveExtrasAndEstimateAhead",
+   "category": "GpuOnScreen",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "CT-L1: matches Category=GpuOnScreen attribute on this method inside GpuHardware class."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::InterpolationOnScreenFillsTheRepeatRefreshes",
+   "category": "GpuOnScreen",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "CT-L1: matches Category=GpuOnScreen attribute on this method inside GpuHardware class."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::OnScreenRenderAheadExtras",
+   "category": "GpuOnScreen",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "CT-L1: matches Category=GpuOnScreen attribute on this method inside GpuHardware class."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::OnScreenHiccupRepairWithoutInterpolation",
+   "category": "GpuOnScreen",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "CT-L1: matches Category=GpuOnScreen attribute on this method inside GpuHardware class."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::EntranceOnceClosedLoopSourceWarpExtrasOnScreen",
+   "category": "GpuOnScreen",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Closed-loop source-warp extras on-screen timing gate (CC-16)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::C8OwnSearchSplitShaderMatchesTheOriginalFile",
+   "category": "Corpus",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Corpus lane (VP_C8_ORIG_SHADER_DIR); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::DvAutotestGpuRendersTunnelCorpusForLldvCompare",
+   "category": "Corpus",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Corpus lane (VP_TEST_DV_RENDER_CORPUS); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::DvSynthGpuRendersJobs",
+   "category": "Corpus",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Corpus lane (VP_TEST_DV_SYNTH_JOBS); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::DvSynthGpuAlignmentAtCuts",
+   "category": "Corpus",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Corpus lane (VP_TEST_DV_SYNTH_CORPUS); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::DvSynthGpuAlignmentAtCutsFullPipeline",
+   "category": "Corpus",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Corpus lane (VP_TEST_DV_SYNTH_CORPUS); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::DvSynthGpuRobustnessThroughTheRenderer",
+   "category": "Corpus",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Corpus lane (VP_TEST_DV_SYNTH_CORPUS); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::DvSynthGpuUnpackPerformance4K",
+   "category": "Corpus",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Corpus lane (VP_TEST_DV_SYNTH_CORPUS); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::NearBlackTimelineVsPlainProbe",
+   "category": "Footage",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Footage lane (tos_1920x800_24p); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::ComputeOnceRealClipAcceptance",
+   "category": "Footage",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Footage lane (tos_1920x800_24p); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::ComputeOnceRealClipAcceptance_LaneOnDefaultChain",
+   "category": "Footage",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Footage lane (tos_1920x800_24p); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::LDETRealClipReplaySuite",
+   "category": "Footage",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Footage lane (real clip manifest); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::EntranceOnceRealClipAcceptance",
+   "category": "Footage",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Footage lane (real film clip); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::H3LookaheadCostCropSubtitle4K",
+   "category": "Bench",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Bench lane (VP_TEST_BENCH=1); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::GateVerifyGapFillEarlyAndSteady",
+   "category": "Bench",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Bench lane (VP_TEST_BENCH=1); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "RendererCaptureHarnessTests::GateVerifyCropLayoutAtStartUp",
+   "category": "Bench",
+   "file": "src/VP-V/tests/harness/RendererCaptureHarnessTests.cpp",
+   "note": "Dedicated Bench lane (VP_TEST_BENCH=1); excluded from default GpuHardware run (10-NEW-01)."
+  },
+  {
+   "kind": "method",
+   "value": "WholeHookChainHookTests::Stage12PassCostsAt4K",
+   "category": "Bench",
+   "file": "src/VP-V/tests/WholeHookChainHookTests.cpp",
+   "note": "4K multi-stage pass cost benchmark (CC-11); requires VP_TEST_BENCH=1 and VP_TEST_GPU=hardware."
+  },
+  {
+   "kind": "method",
+   "value": "StatsOverlayLayoutTests::ProcessingRowsKeepTwoSecondCpuCountsSeparateFromAsyncGpuCoverage",
+   "category": "Cpu",
+   "file": "src/VideoProcessor-Test/StatsOverlayLayoutTests.cpp",
+   "note": "Bill v2.0.11-beta untouched file (pure CPU GDI CreateCompatibleDC layout test; method name contains AsyncGpuCoverage); Bill test files must stay untouched at re-graft."
+  },
+  {
+   "kind": "method",
+   "value": "CaptureLayerAuditTests::DisplayModeConstructorFollowsRefreshPolicy",
+   "category": "UpstreamPrPending",
+   "file": "src/VP-V/tests/suite/CaptureLayerAuditTests.cpp",
+   "note": "UpstreamPrPending (ruling #798, DIV-RATE-01): asserts 144/240/15 Hz acceptance on untouched Bill DisplayMode.cpp (Bill-Reset 0); Vpv::DisplayModePolicy and ValidateDisplayModeRefreshRatePolicy remain active in CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "CaptureLayerAuditTests::BitsPerPixelCoversEveryDeckLinkRgbPacking",
+   "category": "UpstreamPrPending",
+   "file": "src/VP-V/tests/suite/CaptureLayerAuditTests.cpp",
+   "note": "UpstreamPrPending (ruling #798, DIV-CAP-07): asserts R10b/R10l/R12L bpp on untouched Bill VideoFrameEncoding.cpp (Bill-Reset 0); Vpv::FileEncoding::BitsPerPixel covers them in CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "FileFrameFormatterTests::NoopFormatterDeclaresTheFileContracts",
+   "category": "UpstreamPrPending",
+   "file": "src/VP-V/tests/suite/FileFrameTests.cpp",
+   "note": "UpstreamPrPending (ruling #798, DIV-CAP-08): asserts NV12/P010/P016 contracts on untouched Bill CNoopVideoFrameFormatter.cpp (Bill-Reset 0); VP-V CTwoPlane420VideoFrameFormatter tests remain active in CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "DisplayRuleExpressionAuditTests::UnknownVariableIsConsistentAcrossNotEqualAndNegation",
+   "category": "UpstreamPrPending",
+   "file": "src/VP-V/tests/suite/DisplayRuleExpressionAuditTests.cpp",
+   "note": "UpstreamPrPending (ruling #798, DIV-RULE-01): asserts Kleene 3-valued negation on untouched Bill DisplayRuleExpression.h evaluator (Bill-Reset 0)."
+  },
+  {
+   "kind": "method",
+   "value": "DisplayRuleExpressionAuditTests::ExponentNumbersAreNotSplitAsRanges",
+   "category": "UpstreamPrPending",
+   "file": "src/VP-V/tests/suite/DisplayRuleExpressionAuditTests.cpp",
+   "note": "UpstreamPrPending (ruling #798, DIV-RULE-01 / DR-P3-RANGE): asserts 1e-3 exponent parsing on untouched Bill DisplayRuleExpression.h (Bill-Reset 0)."
+  },
+  {
+   "kind": "method",
+   "value": "DisplayRuleExpressionAuditTests::SourceRateRoundsToTheNearestWholeRate",
+   "category": "UpstreamPrPending",
+   "file": "src/VP-V/tests/suite/DisplayRuleExpressionAuditTests.cpp",
+   "note": "UpstreamPrPending (ruling #798, DIV-RULE-01): asserts StateVariables::LookupVideoState rounding on untouched Bill StateVariables.cpp (Bill-Reset 0)."
+  },
+  {
+   "kind": "method",
+   "value": "BugHunt20261017CaptureTests::DeckLinkRec601MapsActiveLinesToTheStandard",
+   "category": "UpstreamPrPending",
+   "file": "src/VP-V/tests/suite/BugHunt20261017CaptureTests.cpp",
+   "note": "UpstreamPrPending (ruling #798, DIV-CAP-04): asserts 2-arg Rec.601 Translate on untouched Bill BlackMagicDeckLinkTranslate.cpp (Bill-Reset 0); VP-V 3/4-arg Translate tests remain active in CPU lane."
+  },
+  {
+   "kind": "method",
+   "value": "BugHunt2CaptureTests::TimingClockDiffKeepsSubMillisecondPrecision",
+   "category": "UpstreamPrPending",
+   "file": "src/VP-V/tests/suite/BugHunt2CaptureTests.cpp",
+   "note": "UpstreamPrPending (ruling #798, DIV-TIM-02): asserts sub-ms double precision / zero-div guard on untouched Bill TimingClock.cpp (Bill-Reset 0)."
+  },
+  {
+   "kind": "method",
+   "value": "QueueTimingFixesTests::TimingClockDiffKeepsTheFraction",
+   "category": "UpstreamPrPending",
+   "file": "src/VP-V/tests/suite/QueueTimingFixesTests.cpp",
+   "note": "UpstreamPrPending (ruling #798, DIV-TIM-02): asserts sub-ms double precision / zero-div guard on untouched Bill TimingClock.cpp (Bill-Reset 0)."
+  }
+ ]
+}

@@ -1,0 +1,35 @@
+{
+ "_note": "Per-file ceiling on VPV-HOOK SITES in Bill-owned files (tools/check_hook_gating.py; a site = one maximal run of consecutive VPV-HOOK lines (vp_footprint hook_line_set widened to any line carrying `// VPV-HOOK`) in a Bill-owned file (present at the base ref, outside src/VP-V/); matched by file + whitespace-insensitive text; the anchor (enclosing symbol, Bill lines before / after) is for the re-graft script). Ratchet: lower a value when a site is collapsed into a seam; never raise one without a HOOK-APPROVAL id (rule 32). A file not listed has a ceiling of 0.",
+ "base_ref": "246353416",
+ "generated_at": "2026-12-03",
+ "files": {
+  "src/VideoProcessor-Config/ConfigEditorWindow.cpp": 3,
+  "src/VideoProcessor-Config/ConfigEditorWindow.h": 1,
+  "src/VideoProcessor-GUI/VideoProcessorApp.cpp": 2,
+  "src/VideoProcessor-GUI/VideoProcessorDlg.cpp": 3,
+  "src/VideoProcessor-GUI/VideoProcessorDlg.h": 1,
+  "src/VideoProcessor-Lib/DebugLog.h": 3,
+  "src/VideoProcessor-Lib/VideoState.h": 1,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp": 5,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.h": 1,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 40,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.h": 3,
+  "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h": 8,
+  "src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp": 2
+ },
+ "h2_ceiling": {
+  "src/VideoProcessor-Config/ConfigEditorWindow.cpp": 3,
+  "src/VideoProcessor-Config/ConfigEditorWindow.h": 1,
+  "src/VideoProcessor-GUI/VideoProcessorApp.cpp": 2,
+  "src/VideoProcessor-GUI/VideoProcessorDlg.cpp": 4,
+  "src/VideoProcessor-GUI/VideoProcessorDlg.h": 1,
+  "src/VideoProcessor-Lib/DebugLog.h": 4,
+  "src/VideoProcessor-Lib/VideoState.h": 1,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp": 10,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.h": 1,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 67,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.h": 3,
+  "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h": 11,
+  "src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp": 3
+ }
+}

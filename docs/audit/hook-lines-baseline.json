@@ -1,0 +1,53 @@
+{
+ "_note": "Honest H2 per Bill-owned file (tools/check_hook_gating.py, CC-audit-1): non-blank added or changed lines vs the Bill baseline, tagged or not, plus the non-blank lines of every VP-authored file included at class or function scope; production, tests and project files (documentation files are reported, not gated). tu (G-CC1 (7)): per Bill includer, the non-blank lines of VP-authored files reached from its added FILE-scope includes (shared VP-V headers that a VP-V production .cpp also compiles are excluded); combined = h2 + tu per includer. Ratchet: every ceiling only shrinks (measure = ceiling); a tu / combined raise needs a RELOCATION waiver recorded in _updates. Written with --write-hook-lines-baseline.",
+ "version": 2,
+ "metric": "H2",
+ "tu_measure": 4,
+ "base_ref": "246353416",
+ "measured_at": "acdb150ce",
+ "total": 111,
+ "totals": {
+  "production": 111,
+  "tests": 0,
+  "project": 0,
+  "renderer_information": 84
+ },
+ "files": {
+  "src/VideoProcessor-Config/ConfigEditorWindow.cpp": 3,
+  "src/VideoProcessor-Config/ConfigEditorWindow.h": 1,
+  "src/VideoProcessor-GUI/VideoProcessorApp.cpp": 2,
+  "src/VideoProcessor-GUI/VideoProcessorDlg.cpp": 4,
+  "src/VideoProcessor-GUI/VideoProcessorDlg.h": 1,
+  "src/VideoProcessor-Lib/DebugLog.h": 4,
+  "src/VideoProcessor-Lib/VideoState.h": 1,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp": 10,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.h": 1,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 67,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.h": 3,
+  "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h": 11,
+  "src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp": 3
+ },
+ "tu": {
+  "src/VideoProcessor-Config/ConfigEditorWindow.cpp": 1,
+  "src/VideoProcessor-GUI/VideoProcessorApp.cpp": 14,
+  "src/VideoProcessor-GUI/VideoProcessorDlg.cpp": 3,
+  "src/VideoProcessor-Lib/DebugLog.h": 18,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp": 60,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 1130,
+  "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h": 61,
+  "src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp": 8
+ },
+ "combined": {
+  "src/VideoProcessor-Config/ConfigEditorWindow.cpp": 4,
+  "src/VideoProcessor-GUI/VideoProcessorApp.cpp": 16,
+  "src/VideoProcessor-GUI/VideoProcessorDlg.cpp": 7,
+  "src/VideoProcessor-Lib/DebugLog.h": 22,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp": 70,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 1197,
+  "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h": 72,
+  "src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp": 11
+ },
+ "_updates": [
+  "2026-12-02 REGRAFT-BASELINES (pending Owner/Claude waiver): clean-slate re-graft onto Bill origin/v2.0.11-beta (246353416); H2 reduced 11532 -> 111 (-99.0%), 0 Bill test edits, 0 Bill .vcxproj edits, 0 A3 exceptions."
+ ]
+}

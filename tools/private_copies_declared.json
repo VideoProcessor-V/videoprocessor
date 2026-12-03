@@ -1,0 +1,398 @@
+{
+ "note": "Rule t of tools/check_private_copies.py (W6 fix B2, coordinator 11-29): VP-V test functions that are deliberate copies of a Bill test helper. Each entry needs a ruling (decision). An undeclared copy fails --strict; never add an entry to make the checker pass.",
+ "declared": [
+  {
+   "file": "src/VP-V/modules/control/config/tests/VpvConfigTests.cpp",
+   "symbol": "readBytes",
+   "origin": "src/VideoProcessor-ConfigTests/ConfigEditorWindowTests.cpp:402 readBytes",
+   "branch": "r2/w6-fix-a2-defaults (W6 fix A2)",
+   "reason": "A2's tests moved out of Bill's ConfigEditorWindowTests.cpp as a pure move; the helper is copied because Bill's own tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; copies of the helpers the moved tests need are allowed and declared here (coordinator 11-29 item 15)"
+  },
+  {
+   "file": "src/VP-V/modules/control/config/tests/VpvConfigTests.cpp",
+   "symbol": "requireControl",
+   "origin": "src/VideoProcessor-ConfigTests/ConfigEditorWindowTests.cpp:438 requireControl",
+   "branch": "r2/w6-fix-a2-defaults (W6 fix A2)",
+   "reason": "A2's tests moved out of Bill's ConfigEditorWindowTests.cpp as a pure move; the helper is copied because Bill's own tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; copies of the helpers the moved tests need are allowed and declared here (coordinator 11-29 item 15)"
+  },
+  {
+   "file": "src/VP-V/modules/control/config/tests/VpvConfigTests.cpp",
+   "symbol": "selectData",
+   "origin": "src/VideoProcessor-ConfigTests/ConfigEditorWindowTests.cpp:446 selectData",
+   "branch": "r2/w6-fix-a2-defaults (W6 fix A2)",
+   "reason": "A2's tests moved out of Bill's ConfigEditorWindowTests.cpp as a pure move; the helper is copied because Bill's own tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; copies of the helpers the moved tests need are allowed and declared here (coordinator 11-29 item 15)"
+  },
+  {
+   "file": "src/VP-V/modules/control/skeleton/tests/SkeletonModuleTests.cpp",
+   "symbol": "Write",
+   "line": 106,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:54 Write",
+   "similarity": 0.916,
+   "reason": "member of a local fixture class: not a shared computation (a Write method of this file's own test class, matching the Bill fixture's method of the same name)",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/modules/motion/estimation/tests/CameraLiveWiringTests.cpp",
+   "symbol": "Gpu",
+   "line": 245,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:502 Gpu",
+   "similarity": 0.952,
+   "reason": "member of a local fixture class: not a shared computation (a Gpu method of this file's own test class, matching the Bill fixture's method of the same name)",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/modules/motion/estimation/tests/OnDemandEstimateTests.cpp",
+   "symbol": "WaitEntered",
+   "line": 65,
+   "origin": "src/VideoProcessor-Test/Bt2020SignalControllerTests.cpp:43 WaitEntered",
+   "similarity": 0.948,
+   "reason": "member of a local fixture class: not a shared computation (a WaitEntered method of this file's own test class, matching the Bill fixture's method of the same name)",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/modules/motion/estimation/tests/ProducerPipelineTests.cpp",
+   "symbol": "WaitEntered",
+   "line": 385,
+   "origin": "src/VideoProcessor-Test/Bt2020SignalControllerTests.cpp:43 WaitEntered",
+   "similarity": 0.948,
+   "reason": "member of a local fixture class: not a shared computation (a WaitEntered method of this file's own test class, matching the Bill fixture's method of the same name)",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/modules/repair/grain_split/tests/GrainLevelFillTests.cpp",
+   "symbol": "Gpu",
+   "line": 139,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:502 Gpu",
+   "similarity": 0.952,
+   "reason": "member of a local fixture class: not a shared computation (a Gpu method of this file's own test class, matching the Bill fixture's method of the same name)",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/modules/scaling/rebase/tests/SourceRebaseScalerPassTests.cpp",
+   "symbol": "Gpu",
+   "line": 59,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:502 Gpu",
+   "similarity": 0.952,
+   "reason": "member of a local fixture class: not a shared computation (a Gpu method of this file's own test class, matching the Bill fixture's method of the same name)",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/modules/scaling/route_4k/tests/Route4kTests.cpp",
+   "symbol": "Gpu",
+   "line": 69,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:502 Gpu",
+   "similarity": 0.952,
+   "reason": "member of a local fixture class: not a shared computation (a Gpu method of this file's own test class, matching the Bill fixture's method of the same name)",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/segments/tests/CoreSegmentCachesTests.cpp",
+   "symbol": "Gpu",
+   "line": 133,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:502 Gpu",
+   "similarity": 0.952,
+   "reason": "member of a local fixture class: not a shared computation (a Gpu method of this file's own test class, matching the Bill fixture's method of the same name)",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/VpLutGpuTestSupport.h",
+   "symbol": "Write",
+   "line": 108,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:54 Write",
+   "similarity": 1.0,
+   "reason": "member of a local fixture class: not a shared computation (a Write method of this file's own test class, matching the Bill fixture's method of the same name)",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/VpLutGpuTestSupport.h",
+   "symbol": "ResizeTo",
+   "line": 114,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:60 ResizeTo",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/VpLutGpuTestSupport.h",
+   "symbol": "Callback",
+   "line": 244,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:190 Callback",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/VpLutGpuTestSupport.h",
+   "symbol": "ReplaceShaderToken",
+   "line": 288,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:228 ReplaceShaderToken",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/VpLutGpuTestSupport.h",
+   "symbol": "ParseBundledNlsShader",
+   "line": 300,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:240 ParseBundledNlsShader",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/VpLutGpuTestSupport.h",
+   "symbol": "BindNlsShader",
+   "line": 325,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:265 BindNlsShader",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/VpLutGpuTestSupport.h",
+   "symbol": "TestTransfer",
+   "line": 361,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:301 TestTransfer",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/VpLutGpuTestSupport.h",
+   "symbol": "PixelDistance",
+   "line": 379,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:319 PixelDistance",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/VpLutGpuTestSupport.h",
+   "symbol": "Render",
+   "line": 422,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:359 Render",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/VpLutGpuTestSupport.h",
+   "symbol": "RenderGammaRamp",
+   "line": 504,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:441 RenderGammaRamp",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/VpLutGpuTestSupport.h",
+   "symbol": "ResetFailedHook",
+   "line": 560,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:497 ResetFailedHook",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/VpLutGpuTestSupport.h",
+   "symbol": "Gpu",
+   "line": 565,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:502 Gpu",
+   "similarity": 1.0,
+   "reason": "member of a local fixture class: not a shared computation (a Gpu method of this file's own test class, matching the Bill fixture's method of the same name)",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/VpLutGpuTestSupport.h",
+   "symbol": "Errors",
+   "line": 590,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:507 Errors",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/VpLutGpuTestSupport.h",
+   "symbol": "DetectedHdrMetadata",
+   "line": 595,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:512 DetectedHdrMetadata",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/VpLutGpuTestSupport.h",
+   "symbol": "RenderCoordinateField",
+   "line": 745,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:517 RenderCoordinateField",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/VpLutGpuTestSupport.h",
+   "symbol": "RenderSubtitlePattern",
+   "line": 882,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:654 RenderSubtitlePattern",
+   "similarity": 0.995,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/VpLutGpuTestSupport.h",
+   "symbol": "CheckSdrSwapchain",
+   "line": 1043,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:883 CheckSdrSwapchain",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/VpLutGpuTestSupport.h",
+   "symbol": "MakeRgbFrame",
+   "line": 1081,
+   "origin": "src/VideoProcessor-Test/LibplaceboLutParserTests.cpp:922 MakeRgbFrame",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/suite/ConfigEditorCoreVpvTests.cpp",
+   "symbol": "MakeTemporaryConfigPath",
+   "line": 22,
+   "origin": "src/VideoProcessor-Test/ConfigEditorCoreTests.cpp:19 MakeTemporaryConfigPath",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/suite/ConfigEditorCoreVpvTests.cpp",
+   "symbol": "WriteBytes",
+   "line": 34,
+   "origin": "src/VideoProcessor-Test/ConfigEditorCoreTests.cpp:31 WriteBytes",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/suite/ConfigEditorCoreVpvTests.cpp",
+   "symbol": "ReadBytes",
+   "line": 40,
+   "origin": "src/VideoProcessor-Test/ConfigEditorCoreTests.cpp:37 ReadBytes",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/suite/ConfigFileVpvTests.cpp",
+   "symbol": "Write",
+   "line": 71,
+   "origin": "src/VideoProcessor-Test/ConfigFileTests.cpp:61 Write",
+   "similarity": 1.0,
+   "reason": "member of a local fixture class: not a shared computation (a Write method of this file's own test class, matching the Bill fixture's method of the same name); it writes DIFFERENT content from the other VP-V Write methods (\"[general]\\nvalue: <value>\\n\", truncating text mode), the content of its origin ConfigFileTests.cpp Write: never fold it with them",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/suite/DolbyVisionTunnelFormatterVpvTests.cpp",
+   "symbol": "Deliver",
+   "line": 54,
+   "origin": "src/VideoProcessor-Test/DolbyVisionTunnelTestSender.h:253 Deliver",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/suite/DolbyVisionTunnelFormatterVpvTests.cpp",
+   "symbol": "AssertPeak",
+   "line": 134,
+   "origin": "src/VideoProcessor-Test/DolbyVisionTunnelTestSender.h:282 AssertPeak",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/suite/LibplaceboPluginProxyVpvTests.cpp",
+   "symbol": "SnapshotTestLog",
+   "line": 37,
+   "origin": "src/VideoProcessor-Test/LibplaceboPluginProxyTests.cpp:32 SnapshotTestLog",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/suite/LibplaceboRenderParametersVpvTests.cpp",
+   "symbol": "NativeData",
+   "line": 29,
+   "origin": "src/VideoProcessor-Test/LibplaceboRenderParametersTests.cpp:28 NativeData",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/suite/LibplaceboRenderParametersVpvTests.cpp",
+   "symbol": "BuildOrFail",
+   "line": 43,
+   "origin": "src/VideoProcessor-Test/LibplaceboRenderParametersTests.cpp:42 BuildOrFail",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/suite/LibplaceboRenderParametersVpvTests.cpp",
+   "symbol": "AssertSameData",
+   "line": 51,
+   "origin": "src/VideoProcessor-Test/LibplaceboRenderParametersTests.cpp:50 AssertSameData",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/suite/MotionRendererVpvTests.cpp",
+   "symbol": "Upload",
+   "line": 59,
+   "origin": "src/VideoProcessor-Test/MotionRendererTests.cpp:55 Upload",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/support/DolbyVisionTunnelSender.h",
+   "symbol": "Embed",
+   "line": 300,
+   "origin": "src/VideoProcessor-Test/DolbyVisionTunnelTestSender.h:189 Embed",
+   "similarity": 1.0,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/support/LedDriveTestSupport.h",
+   "symbol": "Writes",
+   "line": 89,
+   "origin": "src/VideoProcessor-Test/Bt2020SignalControllerTests.cpp:70 Writes",
+   "similarity": 0.924,
+   "reason": "copied with the VP-V tests moved out of a Bill test file (pure move); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/support/VpvTestText.h",
+   "symbol": "Wide",
+   "line": 16,
+   "origin": "src/VideoProcessor-Test/LibplaceboRenderParametersTests.cpp:22 Wide",
+   "similarity": 1.0,
+   "reason": "the ONE VP-V copy of Bill's Wide, folded from six VP-V test files by W6 fix B2 (pure move, body unchanged); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  },
+  {
+   "file": "src/VP-V/tests/support/VpvTestText.h",
+   "symbol": "WriteFile",
+   "line": 18,
+   "origin": "src/VideoProcessor-Test/DebugLogRetentionTests.cpp:55 WriteFile",
+   "similarity": 0.906,
+   "reason": "the ONE VP-V copy of Bill's WriteFile, folded from two VP-V test files by W6 fix B2 (pure move, body unchanged); Bill's tests still use the original",
+   "decision": "owner 2026-11-29 ~11:00: no edits to existing lines of Bill's files; coordinator ruling 11-29 (via the W6 fix lead): declare the copies that Bill's tests still use, fold only VP-V-side duplicates (item 15)"
+  }
+ ]
+}
