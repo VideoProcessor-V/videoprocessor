@@ -38,7 +38,7 @@
 // pending flags with Take(). MetadataHolder below is the concrete adapter around the real
 // DvMetadataHold::Tracker, used by the tests and as the pattern for the formatter's call site.
 //
-// Header-only, C++14. Render thread only (callbacks, Take, counters). The Reader must outlive the
+// C++14. Render thread only (callbacks, Take, counters). The Reader must outlive the
 // Indicator's callbacks (they hold its address).
 namespace VpDvResync {
 
@@ -52,21 +52,7 @@ struct ReaderSpec {
     std::array<Policy, VpIndicator::kCounterCount> policies;
 };
 
-inline const ReaderSpec& Spec()
-{
-    using namespace VpIndicator;
-    static const ReaderSpec spec = {
-        "dv-metadata",
-        Bit(kFull) | Bit(kContinuity) | Bit(kSettingsOutput),
-        [] {
-            std::array<Policy, kCounterCount> p{};
-            p[kFull] = Policy::Relatch;
-            p[kContinuity] = Policy::Hold;
-            p[kSettingsOutput] = Policy::Relatch;
-            return p;
-        }() };
-    return spec;
-}
+const ReaderSpec& Spec();
 
 class Reader {
 public:
@@ -96,11 +82,7 @@ public:
     Reader& operator=(const Reader&) = delete;
 
     // Host setup: called inside the callback, on the render thread, at the seal of the carrying frame.
-    void SetHooks(Hook onRelatch, Hook onHold)
-    {
-        m_onRelatch = std::move(onRelatch);
-        m_onHold = std::move(onHold);
-    }
+    void SetHooks(Hook onRelatch, Hook onHold);
     // Told about every act (name, carrying seq): feeds ResyncEventMetrics::OnReaderAct.
     void SetActObserver(std::function<void(const char*, uint64_t)> observer) { m_observer = std::move(observer); }
 
@@ -109,41 +91,11 @@ public:
     // taken yet are KEPT (a relatch owed from the old era is still owed).
     // An Indicator that refused the registration (already observed) leaves ReaderId() == -1, never acts,
     // and says so in StatusText.
-    void RegisterOn(const std::shared_ptr<VpIndicator::Indicator>& indicator)
-    {
-        if (!indicator)
-            return;
-        if (indicator == m_keepAlive)
-            return;
-        m_keepAlive = indicator;
-        RegisterOn(*indicator);
-    }
-
-    void RegisterOn(VpIndicator::Indicator& indicator)
-    {
-        if (m_haveKey && m_keyAddress == &indicator && m_keyEra == indicator.Era())
-            return;
-        m_haveKey = true;
-        m_keyAddress = &indicator;
-        m_keyEra = indicator.Era();
-        m_latched = false;
-        m_haveAct = false;
-        m_lastActSeq = 0;
-        m_latchBaseline = indicator.LatchBaseline();
-        ++m_eras;
-        const ReaderSpec& spec = Spec();
-        VpIndicator::Indicator* ind = &indicator;
-        m_id = indicator.Register(spec.name, spec.reads, spec.policies,
-            [this, ind](const VpIndicator::Indicator::Change& c) { OnChange(*ind, c); });
-    }
+    void RegisterOn(const std::shared_ptr<VpIndicator::Indicator>& indicator);
+    void RegisterOn(VpIndicator::Indicator& indicator);
 
     // The flags the reader set since the last Take (then cleared).
-    Pending Take()
-    {
-        const Pending p = m_pending;
-        m_pending = Pending();
-        return p;
-    }
+    Pending Take();
     const Pending& Peek() const { return m_pending; }
 
     int ReaderId() const { return m_id; }
@@ -153,57 +105,10 @@ public:
     uint64_t Duplicates() const { return m_duplicates; }
     uint32_t Eras() const { return m_eras; }
 
-    std::string StatusText() const
-    {
-        std::string s = "dv-metadata reader: ";
-        if (m_id < 0 && m_haveKey)
-            return s + "NOT registered (the Indicator refused it: already observed); metadata is never relatched on resync";
-        if (!m_haveKey)
-            return s + "not registered";
-        return s + std::to_string(m_relatches) + " relatches, " + std::to_string(m_holds) + " holds, " +
-            std::to_string(m_eras) + " era(s)";
-    }
+    std::string StatusText() const;
 
 private:
-    void OnChange(const VpIndicator::Indicator& ind, const VpIndicator::Indicator::Change& c)
-    {
-        ++m_calls;
-        CounterMask rel = c.relevant;
-        if (!m_latched) {
-            m_latched = true;
-            rel &= VpIndicator::ChangedSinceLatch(ind, m_latchBaseline, c.seq);
-        }
-        if (rel == 0)
-            return;
-        if (m_haveAct && c.seq <= m_lastActSeq) {
-            ++m_duplicates;
-            return;
-        }
-        m_haveAct = true;
-        m_lastActSeq = c.seq;
-        Act act;
-        act.seq = c.seq;
-        act.counters = rel;
-        // A FULL (or an output settings change) relatches; a continuity-only change holds.
-        if ((rel & (Bit(VpIndicator::kFull) | Bit(VpIndicator::kSettingsOutput))) != 0) {
-            act.action = Action::Relatch;
-            ++m_relatches;
-            m_pending.relatch = true;
-            ++m_pending.relatches;
-        } else {
-            act.action = Action::Hold;
-            ++m_holds;
-            m_pending.hold = true;
-            ++m_pending.holds;
-        }
-        m_pending.seq = c.seq;
-        m_pending.counters |= rel;
-        const Hook& hook = act.action == Action::Relatch ? m_onRelatch : m_onHold;
-        if (hook)
-            hook(act);
-        if (m_observer)
-            m_observer(kName, c.seq);
-    }
+    void OnChange(const VpIndicator::Indicator& ind, const VpIndicator::Indicator::Change& c);
 
     Hook m_onRelatch;
     Hook m_onHold;
@@ -231,16 +136,7 @@ enum class Mode : uint8_t { Tunnel, Lldv, Hdr10, Sdr };
 
 inline bool ModeCarriesMetadata(Mode m) { return m == Mode::Tunnel || m == Mode::Lldv; }
 
-inline const char* ModeName(Mode m)
-{
-    switch (m) {
-    case Mode::Tunnel: return "tunnel";
-    case Mode::Lldv: return "lldv";
-    case Mode::Hdr10: return "hdr10";
-    case Mode::Sdr: return "sdr";
-    }
-    return "tunnel";
-}
+const char* ModeName(Mode m);
 
 // The concrete adapter around the real DvMetadataHold::Tracker: the held ("retained") metadata, the
 // tunnel detection state and the HDR inference epoch the reader must leave alone. `Metadata` is the
@@ -274,9 +170,9 @@ public:
     {
         m_mode = mode;
         if (!ModeCarriesMetadata(mode)) {
-        	m_lostFrames = 0;
-        	m_lossCarriedAcrossRelatch = false;
-        	m_hold.Reset();
+            m_lostFrames = 0;
+            m_lossCarriedAcrossRelatch = false;
+            m_hold.Reset();
         }
     }
     Mode GetMode() const { return m_mode; }
@@ -378,7 +274,7 @@ public:
     bool SpanLost() const
     {
         return m_lossCarriedAcrossRelatch || m_hold.CurrentPhase() == DvMetadataHold::Phase::Static || m_hold.RunSpan() > m_hold.HoldPictures() ||
-        	m_lostFrames > m_hold.HoldPictures();
+            m_lostFrames > m_hold.HoldPictures();
     }
     uint64_t RelatchCount() const { return m_relatchCount; }    // reader acts: held metadata dropped
     uint64_t Relatched() const { return m_relatched; }          // re-latched from a valid picture afterwards

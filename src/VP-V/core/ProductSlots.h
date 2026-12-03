@@ -15,7 +15,7 @@
 #include <vector>
 
 // Skeleton S1: product slots and the ownership protocol (design doc 25 B3/B4, audit 25a §3 and
-// N2-N4, owner decisions doc 21 item 6). Header-only, pure C++14, no Windows, no GPU calls: the
+// N2-N4, owner decisions doc 21 item 6). Pure C++14, no Windows, no GPU calls: the
 // fence values are plain numbers the caller signals and polls (render Wait / lane poll).
 //
 // One SlotSet per product, sized at graph build (ring + live pool, nothing allocated per frame).
@@ -75,24 +75,7 @@ enum class SlotState : uint8_t {
     Claimed = 11,       // phase-1 claim: lane reserved the slot, has not called StartWriting/Begin yet
 };
 
-inline const char* Token(SlotState s)
-{
-    switch (s) {
-    case SlotState::Empty: return "empty";
-    case SlotState::Writing: return "writing";
-    case SlotState::Published: return "published";
-    case SlotState::Sealed: return "sealed";
-    case SlotState::Abandoned: return "abandoned";
-    case SlotState::Rejected: return "rejected";
-    case SlotState::RejectedLaneOwned: return "rejected_lane_owned";
-    case SlotState::Live: return "live";
-    case SlotState::LiveLaneOwned: return "live_lane_owned";
-    case SlotState::Released: return "released";
-    case SlotState::ReleasedLaneOwned: return "released_lane_owned";
-    case SlotState::Claimed: return "claimed";
-    }
-    return "?";
-}
+const char* Token(SlotState s);
 
 constexpr uint64_t kSlotSeqBits = 40;
 constexpr uint64_t kSlotSeqMask = (uint64_t(1) << kSlotSeqBits) - 1u;
@@ -176,30 +159,7 @@ enum class SealReason : uint8_t {
     AwaitingFinalSeal,   // B3 X1: a lagged-seal frame not accepted on time (Pending): its final seal comes at N + sealLag
 };
 
-inline const char* Token(SealReason r)
-{
-    switch (r) {
-    case SealReason::Accepted: return "accepted";
-    case SealReason::LaneLate: return "lane_late";
-    case SealReason::LaneMissing: return "lane_missing";
-    case SealReason::InRenderOnly: return "in_render_only";
-    case SealReason::StampMismatch: return "stamp_mismatch";
-    case SealReason::AncientStamp: return "ancient_stamp";
-    case SealReason::SpanBroken: return "span_broken";
-    case SealReason::AncestryIncomplete: return "ancestry_incomplete";
-    case SealReason::AncestorGone: return "ancestor_gone";
-    case SealReason::AncestorReplaced: return "ancestor_replaced";
-    case SealReason::AncestorInvalid: return "ancestor_invalid";
-    case SealReason::Overrun: return "overrun";
-    case SealReason::OrderError: return "order_error";
-    case SealReason::AlreadySealed: return "already_sealed";
-    case SealReason::NoLiveBuffer: return "no_live_buffer";
-    case SealReason::FillDeclined: return "fill_declined";
-    case SealReason::InputMissing: return "input_missing";
-    case SealReason::AwaitingFinalSeal: return "awaiting_final_seal";
-    }
-    return "?";
-}
+const char* Token(SealReason r);
 
 struct SealResult {
     SealOutcome outcome = SealOutcome::Unavailable;
@@ -283,24 +243,7 @@ struct SlotCounters {
 
 class SlotSet {
 public:
-    SlotSet(ProductId product, uint16_t ring, uint16_t livePool)
-        : product_(product)
-        , ring_(ring == 0 ? 1 : ring)
-        , livePool_(livePool)   // 0 = lane-only: no live fill (a single-store product, ProductDecl::singletonStore)
-        , slots_(ring_)
-        , liveOwner_(livePool_, 0)
-        , livePins_(livePool_)
-    {
-        for (std::atomic<uint32_t>& pin : livePins_)
-            pin.store(0, std::memory_order_relaxed);
-        for (std::atomic<uint64_t>& m : renderMade_)
-            m.store(0, std::memory_order_relaxed);
-        for (uint16_t i = 0; i < ring_; ++i) {
-            SlotWord w;
-            w.seq = i;   // = biased(i - ring): frame i is the slot's first claimable frame
-            slots_[i].word.store(Pack(w), std::memory_order_relaxed);
-        }
-    }
+    SlotSet(ProductId product, uint16_t ring, uint16_t livePool);
 
     SlotSet(const SlotSet&) = delete;
     SlotSet& operator=(const SlotSet&) = delete;
@@ -327,19 +270,11 @@ public:
     // Withdraw the mark of frame `seq` when its Publish failed (RunAheadNow: "the seal took the frame first"): the frame was not made
     // by the render, so neither the worker (workerReused) nor the seal (aheadSealReused) may count it reused. Only this frame's own
     // mark is cleared (a newer frame's mark in the same entry is kept).
-    void ClearRenderMade(uint64_t seq)
-    {
-        uint64_t expected = seq + 1u;
-        renderMade_[size_t(seq % kRenderMadeMarks)].compare_exchange_strong(expected, 0u, std::memory_order_acq_rel, std::memory_order_acquire);
-    }
+    void ClearRenderMade(uint64_t seq);
 
     // Any thread: the decoded word of the slot that frame `seq` maps to (diagnostics, tests).
     SlotWord WordFor(uint64_t seq) const { return Unpack(slots_[SlotOf(seq)].word.load(std::memory_order_acquire)); }
-    SlotState StateOf(uint64_t seq) const
-    {
-        const SlotWord w = WordFor(seq);
-        return w.seq == Biased(seq) ? w.state : SlotState::Empty;
-    }
+    SlotState StateOf(uint64_t seq) const;
     // The frame seq a slot word holds (UINT64_MAX before its first use).
     uint64_t FrameOf(const SlotWord& w) const { return w.seq < ring_ ? ~uint64_t(0) : w.seq - ring_; }
 
@@ -358,23 +293,13 @@ public:
     bool Unclaim(LaneTicket& t);
 
     // Lane: a reader of the previous tenant may still hold a pin; write only once this is true.
-    bool Writable(const LaneTicket& t) const
-    {
-        return t.valid && slots_[t.slot].pins.load(std::memory_order_seq_cst) == 0;
-    }
+    bool Writable(const LaneTicket& t) const;
 
     // Lane: the header to fill between Claim and Publish (lane-private until Publish).
     Header& LaneHeader(const LaneTicket& t) { return slots_[t.slot].laneHdr; }
 
     // Lane, between chunks: false once the seal took the frame (cancel; then Abandon).
-    bool LaneContinue(const LaneTicket& t) const
-    {
-        if (!t.valid)
-            return false;
-        const SlotWord w = Unpack(slots_[t.slot].word.load(std::memory_order_acquire));
-        return w.seq == Biased(t.seq) && w.gen == t.gen
-               && (w.state == SlotState::Claimed || w.state == SlotState::Writing);
-    }
+    bool LaneContinue(const LaneTicket& t) const;
 
     // Lane: publish after the write AND the producer fence (stamp last). producerSignal = the
     // value the producer device signalled after its last write, producerCompleted = the polled
@@ -395,12 +320,7 @@ public:
     bool PinRef(uint64_t seq, AncestorRef* out, int* liveIndex = nullptr, bool renderValidOnly = false);
 
     // liveIndex = what PinRef returned for this pin.
-    void Unpin(uint64_t seq, int liveIndex = -1)
-    {
-        if (liveIndex >= 0 && size_t(liveIndex) < livePins_.size())
-            livePins_[size_t(liveIndex)].fetch_sub(1, std::memory_order_release);
-        slots_[SlotOf(seq)].pins.fetch_sub(1, std::memory_order_release);
-    }
+    void Unpin(uint64_t seq, int liveIndex = -1);
 
     // ---- render side (the render thread only) ----
 
@@ -558,14 +478,7 @@ public:
     int BeginLive(uint64_t seq);
 
     // Render: give a live buffer back without committing (the fill declined).
-    void CancelLive(uint64_t seq)
-    {
-        Slot& s = slots_[SlotOf(seq)];
-        if (s.liveIndex >= 0 && liveOwner_[size_t(s.liveIndex)] == Biased(seq)) {
-            liveOwner_[size_t(s.liveIndex)] = 0;
-            s.liveIndex = -1;
-        }
-    }
+    void CancelLive(uint64_t seq);
 
     // Render: commit the live fill (after BeginLive and the render's write). `hdr` supplies the
     // reads, honoured stamp, ancestors, cost and provenance (LiveRender or LiveFallback); the seq
@@ -591,64 +504,20 @@ public:
 
     // Lane: frame `seq` is Rejected (the render owns it, no content yet): the live fill has not made it, or declined,
     // or found no live buffer. An ordered-chain successor then waits (Transient), visibly (chainWaitRejected).
-    bool RejectedAwaitingLive(uint64_t seq) const
-    {
-        const SlotWord w = Unpack(slots_[SlotOf(seq)].word.load(std::memory_order_acquire));
-        return w.seq == Biased(seq) && (w.state == SlotState::Rejected || w.state == SlotState::RejectedLaneOwned);
-    }
+    bool RejectedAwaitingLive(uint64_t seq) const;
 
     // Lane: frame `seq` is Published and its seal has not run yet. An ordered-chain successor then waits (Transient),
     // visibly (chainWaitUnsealed): only a render-valid predecessor is pinned.
-    bool PublishedAwaitingSeal(uint64_t seq) const
-    {
-        const SlotWord w = Unpack(slots_[SlotOf(seq)].word.load(std::memory_order_acquire));
-        return w.seq == Biased(seq) && w.state == SlotState::Published;
-    }
+    bool PublishedAwaitingSeal(uint64_t seq) const;
 
     // Lane: why PinRef(seq) failed. Absent = the frame will never have content from this lane (never claimed, abandoned,
     // released, or the slot moved on); Transient = it may still get content (being written, rejected awaiting the live
     // fill, or the word changed under the pin). An ordered chain carries forward only on Absent.
     enum class Absence : uint8_t { Absent, Transient };
-    Absence AbsenceOf(uint64_t seq) const
-    {
-        const Slot& s = slots_[SlotOf(seq)];
-        const SlotWord w = Unpack(s.word.load(std::memory_order_acquire));
-        if (w.seq != Biased(seq))
-            return Absence::Absent;
-        switch (w.state) {
-        case SlotState::Empty:
-        case SlotState::Abandoned:
-        case SlotState::Released:
-        case SlotState::ReleasedLaneOwned:
-            return Absence::Absent;
-        default:
-            return Absence::Transient;
-        }
-    }
+    Absence AbsenceOf(uint64_t seq) const;
 
     // Render: what the ancestry check sees of slot `slotIndex`.
-    VpAncestry::SlotView ViewAt(uint16_t slotIndex) const
-    {
-        VpAncestry::SlotView v;
-        if (slotIndex >= ring_)
-            return v;
-        const Slot& s = slots_[slotIndex];
-        const SlotWord w = Unpack(s.word.load(std::memory_order_acquire));
-        if (w.seq < ring_ || w.state == SlotState::Empty || w.state == SlotState::Released
-            || w.state == SlotState::ReleasedLaneOwned)
-            return v;   // never used, or released: gone
-        v.present = true;
-        v.seq = w.seq - ring_;
-        if (UsesLaneHeader(w.state))
-            v.cgen = s.laneHdr.cgen;
-        else if (UsesLiveHeader(w.state))
-            v.cgen = s.liveHdr.cgen;
-        else
-            v.cgen = 0u;
-        v.valid = ValidForRender(w.state);
-        v.lanePublished = w.state == SlotState::Published;
-        return v;
-    }
+    VpAncestry::SlotView ViewAt(uint16_t slotIndex) const;
 
     // Render: the stamp the content of frame `seq` was computed under (lane or live header); false without content.
     bool HonouredOf(uint64_t seq, VpIndicator::Stamp* out) const;
@@ -690,13 +559,7 @@ private:
 
     uint64_t Biased(uint64_t seq) const { return seq + ring_; }
 
-    static uint32_t NewCgen(Slot& s)
-    {
-        uint32_t g = s.cgenCounter.fetch_add(1, std::memory_order_relaxed) + 1u;
-        while (g == 0)
-            g = s.cgenCounter.fetch_add(1, std::memory_order_relaxed) + 1u;
-        return g;
-    }
+    static uint32_t NewCgen(Slot& s);
 
     // Lane: return a lane-owned buffer (matched by the claim generation: one ticket per slot).
     void Ack(LaneTicket& t);
@@ -721,13 +584,7 @@ struct LaneInputs {
     std::array<uint64_t, kMaxInputs> seqs{};
     std::array<int, kMaxInputs> liveIndex{};   // -1: read the ring slot; else this live buffer
 
-    void Unpin()
-    {
-        for (size_t i = 0; i < count; ++i)
-            if (sets[i])
-                sets[i]->Unpin(seqs[i], liveIndex[i]);
-        count = 0;
-    }
+    void Unpin();
 };
 
 // Per-frame result of SlotTable::Resolve, one per graph node (topological order).
@@ -756,39 +613,8 @@ public:
     // ancestor own reads. The stamp of a frame that has not been resolved yet comes from the injected source
     // (SetStampSource: the Indicator StampOf); without one a lead ancestor is refused visibly (AncestryIncomplete,
     // counted), never accepted unchecked. The table is always valid.
-    explicit SlotTable(const Graph& g) : nodes_(g.nodes)
-    {
-        sets_.reserve(nodes_.size());
-        size_t maxRing = 1;
-        for (const Node& n : nodes_) {
-            sets_.emplace_back(new SlotSet(n.id, n.ring, n.livePool));
-            if (n.ring > maxRing)
-                maxRing = n.ring;
-        }
-        sealed_.resize(maxRing + 1);
-        results_.resize(nodes_.size());
-        leadMark_.resize(nodes_.size());
-        for (const Node& n : nodes_)
-            if (n.sealLag > maxSealLag_)
-                maxSealLag_ = n.sealLag;
-        if (maxSealLag_ > 0) {   // B3 X1: only a graph with a lagged-seal product allocates these
-            lagResults_.resize(nodes_.size());
-            pendingMark_.resize(nodes_.size());
-            for (size_t i = 0; i < nodes_.size(); ++i)
-                pendingMark_[i].assign(size_t(nodes_[i].ring == 0 ? 1 : nodes_[i].ring), 0u);
-        }
-        chainWaitSeen_.assign(nodes_.size(), 0u);
-        chainWaitUnsealedSeen_.assign(nodes_.size(), 0u);
-        storeWaitSeen_.assign(nodes_.size() * kMaxInputs, 0u);
-        pendingLead_.reserve(kMaxInputs);   // the Check in flight pushes at most one entry per input: no allocation on the render thread
-        for (size_t i = 0; i < nodes_.size(); ++i)
-            leadMark_[i].assign(size_t(nodes_[i].ring == 0 ? 1 : nodes_[i].ring), 0u);
-    }
-    ~SlotTable()
-    {
-        for (SlotSet* s : sets_)
-            delete s;
-    }
+    explicit SlotTable(const Graph& g);
+    ~SlotTable();
     SlotTable(const SlotTable&) = delete;
     SlotTable& operator=(const SlotTable&) = delete;
 
@@ -808,20 +634,8 @@ public:
     size_t Count() const { return sets_.size(); }
     const Node& NodeAt(size_t i) const { return nodes_[i]; }
     SlotSet& At(size_t i) { return *sets_[i]; }
-    SlotSet* Find(ProductId id)
-    {
-        for (size_t i = 0; i < nodes_.size(); ++i)
-            if (nodes_[i].id == id)
-                return sets_[i];
-        return nullptr;
-    }
-    const Node* NodeOf(ProductId id) const
-    {
-        for (const Node& n : nodes_)
-            if (n.id == id)
-                return &n;
-        return nullptr;
-    }
+    SlotSet* Find(ProductId id);
+    const Node* NodeOf(ProductId id) const;
 
     // Lane: pin every declared input of product `id` at frame `seq` and record them as the
     // header's ancestors. False (nothing pinned) when an input has no content yet.
@@ -829,115 +643,15 @@ public:
     // per-frame dedupe entries (chainWaitSeen_, chainWaitUnsealedSeen_, storeWaitSeen_) are not touched, so
     // only the product's lane thread ever writes them. Nothing is hidden: the lane worker still counts the
     // wait once, and the ahead caller reports its own decline ("an input is not published yet").
-    bool LaneAncestors(ProductId id, uint64_t seq, Header& hdr, LaneInputs& pins, bool countWaits = true)
-    {
-        pins.count = 0;
-        const Node* n = NodeOf(id);
-        if (!n)
-            return false;
-        hdr.ancestorCount = 0;
-        hdr.chainReduced = false;
-        for (size_t k = 0; k < n->inputCount; ++k) {
-            const InputRef& in = n->inputs[k];
-            SlotSet* set = Find(in.product);
-            AncestorRef ref;
-            int live = -1;
-            uint64_t aseq = 0;
-            const bool haveSeq = InputSeq(in, seq, &aseq);
-            // Ordered chain: the self input at lag >= 1 is optional. Absent (chain start, a predecessor that never
-            // published, a skipped range) it is NOT waited for (our own lane finished frame seq-1 before this job
-            // began: it will never appear): the job carries forward in its declared reduced form.
-            // The chain pins only a RENDER-VALID predecessor (Sealed / Live): a Published-unsealed one could still be
-            // rejected and live-filled at its seal, which would replace the ancestor this job recorded and make every
-            // later frame fail with AncestorReplaced (a permanent per-frame live fill). It counts as Transient: the job waits.
-            const bool chainSelf = n->orderedChain && in.product == id && in.lag > 0;
-            if (!set || !haveSeq || !set->PinRef(aseq, &ref, &live, chainSelf)) {
-                if (chainSelf && set && (!haveSeq || set->AbsenceOf(aseq) == SlotSet::Absence::Absent)) {
-                    AncestorRef empty;
-                    empty.productId = in.product;
-                    empty.seq = haveSeq ? aseq : 0;
-                    pins.sets[pins.count] = nullptr;   // positional: no pin, nothing to unpin
-                    pins.seqs[pins.count] = empty.seq;
-                    pins.liveIndex[pins.count] = -1;
-                    ++pins.count;
-                    hdr.ancestors[k] = empty;
-                    hdr.ancestorCount = uint8_t(k + 1);
-                    hdr.chainReduced = true;
-                    continue;
-                }
-                if (countWaits && chainSelf && set && haveSeq) {
-                    // Waiting on a Rejected predecessor: it waits for the live fill (which may decline or find no live
-                    // buffer: then it never comes and this chain stalls until the frame is released). Or on a Published
-                    // one whose seal has not run. Counted once per frame, not per poll: the entries are private to this
-                    // product's lane thread.
-                    const int ni = IndexOfNode(id);
-                    if (ni >= 0 && set->RejectedAwaitingLive(aseq)) {
-                        if (chainWaitSeen_[size_t(ni)] != seq + 1u) {
-                            chainWaitSeen_[size_t(ni)] = seq + 1u;
-                            set->MutableCounters().chainWaitRejected.fetch_add(1, std::memory_order_relaxed);
-                        }
-                    } else if (ni >= 0 && set->PublishedAwaitingSeal(aseq)) {
-                        if (chainWaitUnsealedSeen_[size_t(ni)] != seq + 1u) {
-                            chainWaitUnsealedSeen_[size_t(ni)] = seq + 1u;
-                            set->MutableCounters().chainWaitUnsealed.fetch_add(1, std::memory_order_relaxed);
-                        }
-                    }
-                }
-                if (countWaits && !chainSelf && set && haveSeq) {
-                    // A reader of a SINGLE-STORE or HELD-STATE product (P14 / P14g: livePool 0) whose frame is Rejected (the seal refused it or the writer made none): it has no live pool, so the
-                    // frame never gets content and the reader's lane job does not run for that frame (this call returns false; the render makes
-                    // the reader live in its declared reduced form, or it is unavailable). Counted once per reader frame AND per store input (not
-                    // per poll) on the store's set, so the wait is visible (status line "single-store / held-state reader frames waited ...").
-                    const Node* src = NodeOf(in.product);
-                    const int ni = IndexOfNode(id);
-                    if (src && (src->singletonStore || src->heldState) && ni >= 0 && set->RejectedAwaitingLive(aseq)) {
-                        uint64_t& seen = storeWaitSeen_[size_t(ni) * kMaxInputs + k];
-                        if (seen != seq + 1u) {
-                            seen = seq + 1u;
-                            set->MutableCounters().storeWaitRejected.fetch_add(1, std::memory_order_relaxed);
-                        }
-                    }
-                }
-                pins.Unpin();
-                hdr.ancestorCount = 0;
-                hdr.chainReduced = false;
-                return false;
-            }
-            pins.sets[pins.count] = set;
-            pins.seqs[pins.count] = aseq;
-            pins.liveIndex[pins.count] = live;
-            ++pins.count;
-            hdr.ancestors[k] = ref;
-            hdr.ancestorCount = uint8_t(k + 1);
-        }
-        hdr.reads = n->reads;
-        return true;
-    }
+    bool LaneAncestors(ProductId id, uint64_t seq, Header& hdr, LaneInputs& pins, bool countWaits = true);
 
     // The sealed (frozen) stamp of a recent frame; false when not recorded or overwritten.
-    bool SealedStamp(uint64_t seq, VpIndicator::Stamp* out) const
-    {
-        const SealedRecord& r = sealed_[size_t(seq % sealed_.size())];
-        if (!r.set || r.seq != seq)
-            return false;
-        if (out)
-            *out = r.stamp;
-        return true;
-    }
+    bool SealedStamp(uint64_t seq, VpIndicator::Stamp* out) const;
 
     // Render, after frame `seq` is done (presented, or its render-ahead slot retired): releases, for
     // every product, the frame that just left its history (seq - history). This is the N2 rule:
     // an ancestor stays until every descendant that may record it has been sealed.
-    void ReleaseAfter(uint64_t seq, uint64_t releaseValue = 0)
-    {
-        for (size_t i = 0; i < nodes_.size(); ++i) {
-            // B3 X1: with a lagged-seal product every release runs maxSealLag frames later (a frame and its ancestors stay until its
-            // final seal; Graph::maxSealLag sized the rings for it). 0 = today.
-            const uint64_t h = uint64_t(nodes_[i].history) + maxSealLag_;
-            if (seq >= h)
-                sets_[i]->Release(seq - h, releaseValue);
-        }
-    }
+    void ReleaseAfter(uint64_t seq, uint64_t releaseValue = 0);
 
     uint64_t LiveFills() const { return liveFills_; }
     uint64_t FillDeclines() const { return fillDeclines_; }
@@ -1198,118 +912,20 @@ private:
         VpIndicator::Stamp stamp;
     };
 
-    int IndexOfNode(ProductId id) const
-    {
-        for (size_t i = 0; i < nodes_.size(); ++i)
-            if (nodes_[i].id == id)
-                return int(i);
-        return -1;
-    }
+    int IndexOfNode(ProductId id) const;
 
     // Remember that frame seq + lead of the input's product was used as a lead ancestor: its own seal comes later (render thread).
-    void MarkLeadAccepted(const InputRef& in, uint64_t seq)
-    {
-        const int j = IndexOfNode(in.product);
-        if (j < 0)
-            return;
-        const uint64_t a = seq + in.lead;
-        leadMark_[size_t(j)][size_t(sets_[size_t(j)]->SlotOf(a))] = a + 1u;
-    }
+    void MarkLeadAccepted(const InputRef& in, uint64_t seq);
 
     // K1: the content of frame `aseq` of a lead ancestor product must have been computed under the stamp of that frame.
     // Accepted, or why not (AncestryIncomplete without a stamp source or content, AncientStamp, StampMismatch).
-    SealReason LeadStampReason(ProductId product, uint64_t aseq)
-    {
-        SlotSet* src = Find(product);
-        const Node* an = NodeOf(product);
-        VpIndicator::Stamp honoured;
-        if (!stampOf_ || !src || !an || !src->HonouredOf(aseq, &honoured))
-            return SealReason::AncestryIncomplete;
-        const VpIndicator::Stamp want = stampOf_(aseq);
-        if (want.ancient || honoured.ancient)
-            return SealReason::AncientStamp;
-        if (!VpIndicator::SameFor(honoured, want, an->reads))
-            return SealReason::StampMismatch;
-        return SealReason::Accepted;
-    }
+    SealReason LeadStampReason(ProductId product, uint64_t aseq);
 
     // The seal's validation of a published lane header for frame `seq` (design B4 (a)/(b)).
     // RENDER THREAD ONLY (the single caller of Resolve -> Seal -> Check): leadMark_, pendingLead_ and pendingChain_ are
     // plain members with no synchronisation. Check may run more than once per product and frame (SlotSet::Seal retries
     // the CAS), so it starts from empty pending state: counts are taken once, by Resolve, after the seal took effect.
-    SealReason Check(const Node& n, uint64_t seq, const VpIndicator::Stamp& stampN, const Header& h)
-    {
-        pendingLead_.clear();
-        pendingChain_ = false;
-        if (stampN.ancient || h.honoured.ancient)
-            return SealReason::AncientStamp;
-        if (h.seq != seq || h.cgen == 0)
-            return SealReason::OrderError;
-        if (!VpIndicator::SameFor(h.honoured, stampN, n.reads))
-            return SealReason::StampMismatch;
-        if (h.ancestorCount != n.inputCount)
-            return SealReason::AncestryIncomplete;
-        for (size_t k = 0; k < n.inputCount; ++k) {
-            const InputRef& in = n.inputs[k];
-            const AncestorRef& ref = h.ancestors[k];
-            // Ordered chain carry-forward: the job declared its self lag input absent (Header::chainReduced) and
-            // recorded an empty ancestor: accepted (visible in the counters), nothing to validate.
-            if (h.chainReduced && n.orderedChain && in.product == n.id && in.lag > 0 && ref.productId == in.product
-                && ref.cgen == 0) {
-                // Carry-forward is only for a truly absent predecessor: if frame N-1 has valid content by now (sealed or
-                // live-filled), the reduced result is rejected and the frame is made in full by the live fill.
-                uint64_t pseq = 0;
-                if (InputSeq(in, seq, &pseq)) {
-                    SlotSet* self = Find(n.id);
-                    const VpAncestry::SlotView pv = self->ViewAt(self->SlotOf(pseq));
-                    if (pv.present && pv.seq == pseq && (pv.valid || pv.lanePublished))
-                        return SealReason::AncestryIncomplete;
-                }
-                pendingChain_ = true;
-                continue;
-            }
-            uint64_t aseq = 0;
-            if (!InputSeq(in, seq, &aseq) || ref.productId != in.product || ref.seq != aseq)
-                return SealReason::AncestryIncomplete;
-            SlotSet* src = Find(ref.productId);
-            if (!src || ref.slotIndex != src->SlotOf(ref.seq))
-                return SealReason::AncestryIncomplete;
-            const VpAncestry::SlotView v = src->ViewAt(ref.slotIndex);
-            if (!v.present || v.seq != ref.seq)
-                return SealReason::AncestorGone;
-            if (v.cgen != ref.cgen)
-                return v.cgen == 0 ? SealReason::AncestorInvalid : SealReason::AncestorReplaced;
-            if (in.lead > 0 && n.sealLag >= in.lead) {
-                // B3 X1: the final seal of a reader whose seal lag covers the lead: the lead ancestor was sealed at its own frame
-                // (before this seal), so it must be render-valid (Sealed / Live); a Published-only one is not accepted.
-                if (!v.valid)
-                    return SealReason::AncestorInvalid;
-                continue;
-            }
-            if (in.lead > 0) {
-                // K1: the lead ancestor needs a result (Published is enough) computed under the stamp of ITS frame.
-                if (!v.valid && !v.lanePublished)
-                    return SealReason::AncestorInvalid;
-                const SealReason lr = LeadStampReason(ref.productId, ref.seq);
-                if (lr != SealReason::Accepted)
-                    return lr;
-                pendingLead_.push_back(ref.productId);
-                continue;
-            }
-            if (!v.valid)
-                return SealReason::AncestorInvalid;
-            if (in.lag > 0 && n.spanMask != 0) {
-                VpIndicator::Stamp past;
-                if (!SealedStamp(ref.seq, &past)) {
-                    src->MutableCounters().spanUnknown.fetch_add(1, std::memory_order_relaxed);
-                    return SealReason::AncestorGone;
-                }
-                if (!VpIndicator::SameFor(past, stampN, n.spanMask))
-                    return SealReason::SpanBroken;
-            }
-        }
-        return SealReason::Accepted;
-    }
+    SealReason Check(const Node& n, uint64_t seq, const VpIndicator::Stamp& stampN, const Header& h);
 
     bool valid_ = true;
     const char* error_ = "";
@@ -1339,12 +955,7 @@ private:
 // Preallocated CPU storage for a CPU product: one buffer per ring slot and per live buffer.
 class CpuBuffers {
 public:
-    explicit CpuBuffers(const Node& n)
-        : bytes_(size_t(n.bufferBytes))
-        , ring_(size_t(n.ring) * size_t(n.bufferBytes))
-        , live_(size_t(n.livePool) * size_t(n.bufferBytes))
-    {
-    }
+    explicit CpuBuffers(const Node& n);
     size_t Bytes() const { return bytes_; }
     uint8_t* Ring(size_t slot) { return ring_.data() + slot * bytes_; }
     uint8_t* Live(size_t index) { return live_.data() + index * bytes_; }

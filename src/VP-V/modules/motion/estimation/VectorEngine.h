@@ -24,6 +24,10 @@
 #include <VP-V/modules/motion/estimation/matcher/MatcherPyramidSource.h>
 #include <VP-V/modules/motion/estimation/VectorEngineState.h>
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
+// VectorEngineHookTests.cpp:83 calls std::make_shared<CameraModel::GuidanceFrame>() without directly
+// including CameraGuidanceGpu.h; keep the complete definition reachable from VectorEngine.h while
+// VectorEngineInterface.h itself stays decoupled (20 interface-only TUs drop CameraGuidanceGpu.h).
+#include <VP-V/modules/motion/estimation/global_model/CameraGuidanceGpu.h>
 #include <VP-V/core/lib/IntentInterpreterObserver.h>
 
 #include <libplacebo/gpu.h>

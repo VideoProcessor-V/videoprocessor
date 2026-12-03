@@ -1,6 +1,7 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
-#include <cmath>
 #include <cstdint>
 #include <string>
 
@@ -38,130 +39,25 @@ namespace Ambient
 		return mode == Mode::Manual ? "manual" : mode == Mode::Sensor ? "sensor" : "off";
 	}
 
-	inline bool ParseMode(const std::string& value, Mode& mode)
-	{
-		if (value == "off") {
-			mode = Mode::Off;
-			return true;
-		}
-		if (value == "manual") {
-			mode = Mode::Manual;
-			return true;
-		}
-		if (value == "sensor") {
-			mode = Mode::Sensor;
-			return true;
-		}
-		return false;
-	}
-
-	inline bool ParseRoom(const std::string& value, Room& room)
-	{
-		if (value == "dark") {
-			room = Room::Dark;
-			return true;
-		}
-		if (value == "lit") {
-			room = Room::Lit;
-			return true;
-		}
-		return false;
-	}
+	bool ParseMode(const std::string& value, Mode& mode);
+	bool ParseRoom(const std::string& value, Room& room);
 
 	// Times are seconds on one monotonic clock.
 	class State
 	{
 	public:
-		void Configure(const Settings& value)
-		{
-			if (value == settings)
-				return;
-			// A different detector (mode, port, speed) starts over from the
-			// saved room: its next reading decides at once. New thresholds, a
-			// new hold or a new saved room keep what was sensed (audit
-			// stage8-3-9-10b item 1: a Config Apply switched the profiles to
-			// the saved room and back a second later).
-			const bool detectorChanged = value.mode != settings.mode || value.port != settings.port ||
-				value.baud != settings.baud;
-			settings = value;
-			candidateSince = -1.0;
-			if (detectorChanged || !sensed)
-			{
-				sensorRoom = settings.room;
-				sensed = false;
-			}
-		}
-
+		void Configure(const Settings& value);
 		// A detector reading (lux). Returns true when the sensed room changed.
-		bool AddReading(double lux, double now)
-		{
-			lastReading = now;
-			haveReading = true;
-			lastLux = lux;
-			if (settings.mode != Mode::Sensor || !std::isfinite(lux))
-				return false;
-			Room wanted = sensorRoom;
-			if (lux > settings.luxLit) wanted = Room::Lit;
-			else if (lux < settings.luxDark) wanted = Room::Dark;
-			if (!sensed)
-			{
-				// The first reading decides at once (no hold at start).
-				sensed = true;
-				const bool changed = wanted != sensorRoom;
-				sensorRoom = wanted;
-				candidateSince = -1.0;
-				return changed;
-			}
-			if (wanted == sensorRoom)
-			{
-				candidateSince = -1.0;
-				return false;
-			}
-			if (candidateSince < 0.0 || candidateRoom != wanted)
-			{
-				candidateRoom = wanted;
-				candidateSince = now;
-			}
-			if (now - candidateSince >= settings.holdSeconds)
-			{
-				sensorRoom = wanted;
-				candidateSince = -1.0;
-				return true;
-			}
-			return false;
-		}
-
+		bool AddReading(double lux, double now);
 		// The detector is lost after lostSeconds without a reading (the room
 		// then falls back to the saved `room`). Call periodically.
-		bool DetectorLost(double now) const
-		{
-			return !haveReading || now - lastReading > settings.lostSeconds;
-		}
-
+		bool DetectorLost(double now) const;
 		// The room for the rules, or false when ambient switching is off
 		// (the variable is then empty and no `ambient` rule matches).
-		bool Current(double now, Room& room) const
-		{
-			switch (settings.mode)
-			{
-			case Mode::Off: return false;
-			case Mode::Manual:
-			room = settings.room;
-			return true;
-			case Mode::Sensor:
-			room = sensed && !DetectorLost(now) ? sensorRoom : settings.room;
-			return true;
-			}
-			return false;
-		}
-
+		bool Current(double now, Room& room) const;
 		// Called when the detector is lost, so the next reading decides at
 		// once again.
-		void ResetSensor()
-		{
-			sensed = false;
-			candidateSince = -1.0;
-		}
+		void ResetSensor();
 
 		bool Sensed() const { return sensed; }
 		double LastLux() const { return lastLux; }
