@@ -14,7 +14,6 @@
 
 #include <functional>
 
-class ConfigEditorWindow;
 class QComboBox;
 
 namespace Vpv
@@ -99,12 +98,5 @@ namespace Vpv
 		const ConfigEditorCore::ConfigDocument* document() const override { return documentFn ? documentFn() : nullptr; }
 	};
 
-	// S4A A4 (refs/112 pattern P2): the editor's VP-V seams, defined in ConfigEditorAccess.inl (included once, at the end
-	// of ConfigEditorWindow.cpp). The editor names this struct as its only friend line for them.
-	struct ConfigEditorAccess
-	{
-		static void BindFormApi(::ConfigEditorWindow& window);
-		static void BuildVpvPages(::ConfigEditorWindow& window);
-	};
 	void ApplyMotionAheadText(QComboBox* motionAhead);
 }

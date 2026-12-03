@@ -507,9 +507,8 @@ if (i < READBACK_WORDS) {
 		if (fullPeak)
 		{
 			// Hunt 2: every pixel of the rectangle counts towards the peak.
-			const pl_shader_var peakVariables[12] = {
+			const pl_shader_var peakVariables[11] = {
 				{ pl_var_vec4("rect_px"), rectPx, true },
-				{ pl_var_vec2("block_step"), step, true },
 				{ pl_var_vec3("weights"), weights, true },
 				{ pl_var_float("boost"), &boost, true },
 				{ pl_var_vec4("mask0"), maskPx[0], true },
@@ -529,7 +528,7 @@ if (i < READBACK_WORDS) {
 			peak.descriptors = descriptors;
 			peak.num_descriptors = 2;
 			peak.variables = peakVariables;
-			peak.num_variables = 12;
+			peak.num_variables = 11;
 			peak.compute = true;
 			peak.compute_group_size[0] = 16;
 			peak.compute_group_size[1] = 16;

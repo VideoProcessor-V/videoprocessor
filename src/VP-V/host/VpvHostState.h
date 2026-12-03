@@ -51,9 +51,9 @@
 #include <VP-V/host/RendererExtension.h>
 #include <VP-V/host/RendererSettingsExtension.h>
 #include <VP-V/modules/colour/display_mapping/AmbientAdaptation.h>
+#include <VP-V/modules/colour/display_mapping/DvHostStage.h>
 #include <VP-V/modules/colour/extended_range/ExtendedRange.h>
 #include <VP-V/modules/colour/extended_range/ExtendedRangeStage.h>
-#include <VP-V/modules/colour/sdr_tone_shape/DvHostStage.h>
 #include <VP-V/modules/colour/sdr_tone_shape/SdrToneShape.h>
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
@@ -104,10 +104,10 @@
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
 #include <VP-V/modules/motion/estimation/MotionAheadWalk.h>
 #include <VP-V/modules/motion/estimation/MotionEngineIdle.h>
+#include <VP-V/modules/motion/estimation/MotionSegment.h>
 #include <VP-V/modules/motion/estimation/MotionValidity.h>
 #include <VP-V/modules/motion/estimation/VectorEngineHost.h>
 #include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
-#include <VP-V/modules/motion/vector_delivery/MotionSegment.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHost.h>
 #include <VP-V/modules/output/calibration_lut/pattern_lib/CalibrationPattern.h>
 #include <VP-V/modules/output/dither/CustomHookChain.h>

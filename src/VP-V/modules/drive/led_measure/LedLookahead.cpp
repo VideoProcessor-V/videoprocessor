@@ -17,23 +17,6 @@ namespace LedDrive
 		return identity;
 	}
 
-	namespace
-	{
-		bool FullRangeRgbEncoding(VideoFrameEncoding encoding)
-		{
-			switch (encoding)
-			{
-			case VideoFrameEncoding::BGRA_8BIT:
-			case VideoFrameEncoding::ARGB_8BIT:
-			case VideoFrameEncoding::R12B:
-			case VideoFrameEncoding::R12L:
-				return true;
-			default:
-				return false;
-			}
-		}
-	}
-
 	bool SampleRemapsFullRange(const VpvAnalysisLumaSource& luma)
 	{
 		// audit 2026-10-16: Sample() maps natively full-range sources (8-bit

@@ -15,8 +15,6 @@
 // only the inline default/key tables without pulling non-inline ConfigEditorWindow member definitions.
 #ifndef VPV_RENDERING_DEFAULTS_PURE
 #include <VP-V/modules/control/config/editor/Helpers.h>
-#include <VP-V/modules/control/config/editor/Migrations.h>   // the VP-only load-time migrations (P9 row a)
-#include <VP-V/modules/control/config/editor/ApplyEffects.h>   // the VP-only apply/save effects (P9 row d)
 #endif
 
 #include <algorithm>
