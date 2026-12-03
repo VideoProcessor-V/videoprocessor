@@ -1,0 +1,444 @@
+# VideoProcessor release sample configuration
+#
+# This file is read at startup from the same directory as VideoProcessor.exe.
+# Leave a setting commented out unless it is appropriate for your hardware.
+
+[general]
+# VP-0179 recovery policy (Config: Startup). Restart VP after changing this value.
+# false: legacy invalid-state recovery, including frame-counter retention.
+# true (default): bounded 1500 ms grace; only valid capture state cancels recovery.
+bounded_invalid_capture_recovery: true
+
+# The portable internal baseline starts visibly on the first Quad HDMI input
+# with VP Renderer. Change either value in Config for different hardware.
+capture_device: DeckLink Quad HDMI Recorder (1)
+# Optional connection type for devices that expose more than one connection.
+# A Quad HDMI channel normally supports only HDMI, so this may stay omitted.
+#capture_input: HDMI
+# VP Renderer uses the promoted master-based fork and is the default.
+# VP Renderer (Legacy) keeps 7.360.1 and must be selected explicitly.
+# Existing VP Renderer and VP Renderer (Beta) selections load VP Renderer.
+renderer: VP Renderer
+# Hide legacy DirectShow renderer registrations from the Windows system folders.
+hide_legacy_renderers: true
+fullscreen: false
+windowed_fullscreen_mode: false
+noui: false
+startminimized: false
+#fullscreen_monitor_name: <Windows monitor friendly name>
+#fullscreen_monitor_session_mode: target-only
+scene_detect: false
+switch_refresh_rate: true
+# VP Renderer only: submit on every display refresh, repeating the processed
+# image as needed. Independent of smooth motion; disabled by default.
+present_every_vsync: false
+# Maximum pending output presentations (1..8); independent of capture Queue.
+presentation_queue_depth: 2
+# Total time for the profile-change overlay, including its fade. 0 disables it.
+profile_change_display_seconds: 5
+# VP Renderer DirectShow filter (local files in MPC-HC / MPC-BE) only:
+# picture offset against the audio in ms, -2000 to 2000 (positive = later).
+#file_av_offset_ms: 0
+# Keep Dynamic Drive running this long between files so the projector does not flash
+# to full light while the player rebuilds its graph; 0 to 30000 ms, 0 = off.
+#file_led_holdover_ms: 3000
+# Shared input-processing defaults. Leave a renderer-owned value omitted to
+# inherit these values; set it under [directshow] or [vprenderer.input_processing] only when
+# that backend needs a different ingress policy.
+#video_conversion: V210_TO_P010
+#container_colorspace: BT2020
+hdr_colorspace: FOLLOW_INPUT
+hdr_luminance: FOLLOW_INPUT
+# Treat BT.2020 without an HDR flag as HDR (LLDV/HDR10): a BT.2020, 10/12-bit
+# signal without an HDR InfoFrame is shown as PQ after 1.5 s, metadata from the
+# [lldv] profile. The SDR veto (default on) returns real SDR to SDR.
+#newlldv: true
+#newlldv_sdr_veto: true
+# TV-led Dolby Vision RGB tunnel from Vertex2/DeckLink r210 to VP Renderer.
+# Requires a real Dolby Vision EDID and no Vertex2 scaling.
+#dolby_vision_tunnel: true
+
+# The first profile in each group is the default. Alternate profiles are
+# chosen in Config or by when: rules; the shortcut: keys shipped below are only
+# a backup for A/B comparison. A key's choice lasts until restart or a profile
+# change ([general] persist_profile_selection: true keeps it across restarts).
+
+# Optional host-memory packing requested from DeckLink for detected RGB input.
+# AUTO preserves the established ARGB/r210/R12B defaults. The active device and
+# mode are checked; unsupported alternatives fall back safely and are logged.
+[decklink]
+rgb_8bit_packing: AUTO
+rgb_10bit_packing: AUTO
+rgb_12bit_packing: AUTO
+
+[queue.Normal]
+queue_size: 32
+lead_frames: 4
+startup_preroll_frames: 0
+# 5 holds 4 source frames ahead of the picture for the motion vectors (docs/VP-nvof-ahead.md).
+target_frames: 5
+# Active-picture look-ahead: absent = automatic, it follows the queue (queue = look-ahead):
+# a normal profile looks min(target_frames - 1, queue_size - 1, 8) queued frames ahead, a
+# low-latency profile 0. A number from 0 to 8 overrides it, including 0 (none).
+#active_picture_lookahead_frames: 0
+#reset_after_render_restart_seconds: 5
+#reset_queue_too_large_percent: 70
+
+shortcut: Shift+Q
+[queue.Low_Latency]
+queue_size: 1
+lead_frames: 1
+startup_preroll_frames: 0
+target_frames: 1
+# Active-picture look-ahead: absent = automatic, it follows the queue (queue = look-ahead):
+# a normal profile looks min(target_frames - 1, queue_size - 1, 8) queued frames ahead, a
+# low-latency profile 0. A number from 0 to 8 overrides it, including 0 (none).
+#active_picture_lookahead_frames: 0
+#reset_after_render_restart_seconds: 5
+#reset_queue_too_large_percent: 75
+
+reset_queue_too_large_percent: 200
+shortcut: Shift+L
+[directshow]
+# Optional Input processing overrides. Omitted values inherit [general].
+#video_conversion: V210_TO_P010
+#container_colorspace: BT2020
+#hdr_colorspace: FOLLOW_INPUT_LLDV
+#hdr_luminance: FOLLOW_INPUT_LLDV
+renderer_start_stop_time_method: CLOCK_SMART
+frame_offset: AUTO
+renderer_nominal_range: AUTO
+
+[directshow.conversion]
+conversion_method: SIMD
+# Helper counts exclude the calling thread; omitted min/max both default to 1.
+min_core_count: 1
+max_core_count: 1
+# AVERAGE (default) averages adjacent chroma rows.
+# LEGACY takes zero-based even-row chroma and skips averaging.
+# ADVANCED uses 12-tap Lanczos-3 vertical downsampling (more CPU; possible ringing).
+chroma_downsampling: AVERAGE
+
+[directshow.ppm]
+ppm: AUTO
+
+# Ordered LLDV profiles. The first profile is the default.
+# DV profiles retain the lldv section name for compatibility.
+# Each profile may choose true (DV Tunneling) or false (LLDV).
+# Omitted mode inherits the first profile, then the legacy general flag.
+[lldv.default]
+#dolby_vision_tunnel: false
+#max_cll: 1000
+#max_fall: 401
+#mastering_min_luminance: 0.001
+#mastering_max_luminance: 4000
+
+[logging]
+#debug_log_retention: 10
+
+# VP Renderer input overrides. Omitted values inherit [general].
+#[vprenderer.input_processing]
+#video_conversion: V210_TO_P010
+#container_colorspace: BT2020
+#hdr_colorspace: FOLLOW_INPUT_LLDV
+#hdr_luminance: FOLLOW_INPUT_LLDV
+
+# VP Renderer policy is independent from display calibration. Keep quality,
+# tone mapping, scaling, and display precision here. Calibration stays in Color.
+[vprenderer.Default]
+# HDR-to-SDR tone-map destination only; SDR input levels are unaffected.
+# HDR target white: above 0.000001 through 10000 nits, and above target black.
+sdr_target_nits: 100
+sdr_black_nits: 0
+peak_detection: high_quality
+contrast_recovery: 0.3
+# Every libplacebo intermediate in 32-bit float (fbo_float32: auto, the
+# default, = on everywhere, the low-latency path too); off saves GPU bandwidth at
+# the cost of highlight precision (half-float rounds above white by up to
+# 0.84 of a 10-bit step).
+#fbo_float32: auto
+
+# Hiccup repair (on by default, owner 2026-10-18): when a stream loses one to three
+# frames, the frames either side are paired and the missing refreshes get pictures at
+# their true time (untrusted areas hold). Separate from motion smoothing, which stays
+# off (interpolation: off). off keeps the last frame on screen until the next arrives.
+#interpolation_fill_gaps: on
+
+[vprenderer.HDR]
+when: $eotf=="pq" || $eotf=="hlg"
+sdr_target_nits: 100
+sdr_black_nits: 0
+peak_detection: high_quality
+contrast_recovery: 0.3
+
+# Scaling, debanding and dithering belong to the Scaling profiles (v1.4.02 layout; Config
+# moves older files here on load, with a backup). This file is already in that form, so it
+# opens with no pending changes.
+[vprenderer.scaling.Default]
+upscaler: ewa_lanczossharp
+downscaler: hermite
+sigmoid: on
+deband_strength: default
+dithering: blue_noise
+display_bit_depth: 10
+
+# HDR sources (PQ / HLG, LLDV included): libplacebo's debanding off. In the
+# HDR path its grain turns about 1 bright pixel in 10^4 black on each frame
+# (measured on WARP and a GeForce, 2026-10-12; a libplacebo bug). 10/12-bit
+# HDR has no source banding to remove, and output banding is the
+# sigma-delta's job. SDR keeps debanding available (Default: default).
+[vprenderer.scaling.HDR]
+when: $eotf=="pq" || $eotf=="hlg"
+deband_strength: off
+
+# Playback monitor and complete output mode (Display page). Auto keeps the desktop
+# resolution and the safe refresh-rate ranking.
+[output_display.Default]
+monitor: auto
+mode_policy: auto
+restore_previous_mode: true
+
+# Color Config profiles select the calibrated Rec.709 or BT.2020 response.
+# Each selection supplies display calibration and source-transfer handling
+# without changing the Rendering profile or Screen Config.
+[vprenderer.color.Rec709]
+# One profile owns the display reference and its calibration files.
+calibration_lut_enabled: false
+calibration_lut_bt709: none
+calibration_lut_p3_d65: none
+calibration_lut_bt2020: none
+# HDR output gamma before a usable LUT; inactive for SDR and without a LUT.
+hdr_tone_map_target_gamma: 2.2
+# Optional SDR encoding into the LUT, independent of HDR. No conversion by default.
+sdr_lut_input_gamma: passthrough
+# Color and Output are selected together by this profile.
+output_presentation: AUTO
+output_range: full
+output_transport_gamma: 2.2
+diagnostic_allow_limited_g22: false
+# Display calibration transfer. This controls VP's color-managed render target;
+# it does not request a different Windows or HDMI RGB transport.
+output_gamma: 2.2
+sdr_input_transfer: 2.4
+target_primaries: REC709
+report_bt2020_to_display: false
+# Without a usable LUT, ON converts the expected SDR response to display gamma.
+# PASSTHROUGH disables that gamma adjustment. With a usable LUT, the separate
+# sdr_lut_input_gamma controls encoding; sdr_input_transfer always describes decoding.
+sdr_adjust_gamma: passthrough
+
+shortcut: F5
+[vprenderer.color.BT2020]
+# Display calibration transfer. Set a measured pure-power value (for example
+# 2.2) only when this display profile is calibrated to that response.
+output_gamma: 2.2
+sdr_input_transfer: 2.4
+target_primaries: BT2020
+report_bt2020_to_display: true
+
+# The first named profile is the default screen configuration. screen_aspect accepts a ratio
+# (2.1:1), decimal (2.1), or dimensions (2100x1000), and drives presentation,
+# crop/subtitle policy, and NLS. Named screen profiles can override it.
+shortcut: F6
+[vprenderer.viewport.viewport_16x9]
+label: 16x9
+
+# NLS is off by default. Named shader profiles remain available in Config.
+# Both bundled implementations must remain in the executable's shaders directory.
+screen_aspect: 16:9
+# Resting placement when a fitted picture leaves vertical space. Subtitle fit
+# may still shift the HDMI picture temporarily for top or bottom subtitles.
+vertical_alignment: center
+
+# Optional scope presentation (F2 as an A/B key; or select it in Config) after
+# matching it to the physical screen or masking aperture.
+shortcut: F3
+[vprenderer.viewport.scope]
+label: Scope
+screen_aspect: 2.35:1
+vertical_alignment: center
+shortcut: F2
+
+# Zoom profiles (crop and HDR analysis area), in the layout Config saves.
+[vprenderer.zoom.viewport_16x9]
+label: 16x9
+# Default-off experiment: when enabled, a current trusted active-picture
+# rectangle limits libplacebo HDR peak/average analysis. Missing or stale
+# geometry falls back to full-frame analysis.
+hdr_peak_analysis_picture_only: false
+hdr_peak_analysis_motion_compensation: false
+hdr_peak_analysis_height_percent: 75
+automatic_crop: false
+shortcut: F3
+[vprenderer.zoom.scope]
+label: Scope
+automatic_crop: true
+shortcut: F2
+[shader.nls.off]
+shader_type: nls
+label: Off
+shortcut: N
+
+[shader.nls.standard]
+shader_type: nls
+label: Nonlinear Stretch
+# madVR must run NLS on the source surface. Post-resize execution applies the
+# multi-tap warp to madVR's enlarged presentation surface and can exhaust the
+# render queue at 4K60.
+stage: pre_resize
+order: 10
+hlsl_file: NLS.hlsl
+glsl_file: NLS.glsl
+quality: high
+geometry: classic
+strength: 1.0
+curve: 2.0
+tolerance_percent: 5
+max_stretch_ratio: 1.4
+aspect_direction: narrower_only
+vprenderer_max_crop_percent: 0
+vprenderer_crop_preference: preserve_image
+
+shortcut: Shift+N
+[shader.nls.protected]
+shader_type: nls
+label: Nonlinear Stretch Protected
+stage: pre_resize
+order: 10
+hlsl_file: NLS.hlsl
+glsl_file: NLS.glsl
+quality: high
+geometry: protected
+max_stretch_ratio: 1.4
+strength: 1.0
+center_protection: 0.35
+curve: 2.0
+tolerance_percent: 5
+aspect_direction: narrower_only
+vprenderer_max_crop_percent: 0
+vprenderer_crop_preference: preserve_image
+shortcut: Shift+P
+
+[shader.nls.plus]
+shader_type: nls
+label: NLS+
+stage: pre_resize
+order: 11
+glsl_file: NLSPlus.glsl
+quality: high
+geometry: protected
+strength: 1.0
+horizontal_center_protection: 0.35
+vertical_center_protection: 0.25
+curve: 2.0
+axis_balance: 0.25
+max_center_zoom: 1.08
+tolerance_percent: 5
+max_stretch_ratio: 1.4
+aspect_direction: any
+vprenderer_max_crop_percent: 2
+vprenderer_crop_preference: minimize_distortion
+
+[shader.nls.vertical]
+shader_type: nls
+label: NLS-V
+stage: pre_resize
+order: 12
+glsl_file: NLS.glsl
+quality: high
+geometry: protected
+strength: 1.0
+center_protection: 0.35
+curve: 2.0
+tolerance_percent: 5
+max_stretch_ratio: 1.22
+aspect_direction: wider_only
+vprenderer_max_crop_percent: 6
+vprenderer_crop_preference: preserve_image
+
+[shader.standard]
+type: multi
+label: Off
+
+[shader.standard.debanding_mild]
+shader_type: custom
+label: Debanding Mild
+stage: pre_resize
+order: 10
+hlsl_file: Debanding mild.hlsl
+
+[shader.standard.denoise]
+shader_type: custom
+label: Denoise
+stage: pre_resize
+order: 20
+hlsl_file: Denoise.hlsl
+
+[shader.standard.adaptive_sharpen]
+shader_type: custom
+label: Adaptive Sharpen
+stage: post_resize
+order: 10
+hlsl_file: Adaptive sharpen.hlsl
+
+[shader.standard.invert]
+shader_type: custom
+label: Invert
+stage: post_resize
+order: 20
+hlsl_file: Invert.hlsl
+
+[shortcuts]
+# false keeps the existing global shortcut behavior. When true, VP processes
+# shortcuts only while its presentation window is in the foreground and makes
+# one bounded focus request after startup, renderer changes, and Config handoff.
+# Shortcuts act only while VP (its window or its fullscreen picture) has focus.
+# global_actions lists the actions that also act while another application
+# (MPC-HC, a browser) has focus, e.g. "global_actions: config_editor"; empty or
+# absent = none. Built-in defaults are Ctrl/Alt combinations; Esc exits
+# fullscreen only while fullscreen is on and VP has focus.
+foreground_only: false
+render.1: Shift+A
+
+# Subtitle profiles are independent of Screen and Zoom. Positive source-pixel
+# offsets move bottom cues up / top cues down. Old subtitle keys elsewhere are ignored.
+[vprenderer.subtitles.Classic]
+type: classic
+offset_pixels: 0
+cycle_shortcut: Ctrl+Shift+T
+
+[vprenderer.subtitles.Generated_Gray]
+label: Generated Gray
+type: generated_gray
+offset_pixels: 15
+cycle_shortcut: Ctrl+Shift+T
+# White preserves source text; gray dims it in both moved subtitle styles.
+subtitle_text_color: FFFFFF
+subtitle_generated_gray_color: 040404
+subtitle_generated_gray_opacity: 0.85
+subtitle_generated_gray_blur_px: 30
+
+[vprenderer.subtitles.Black]
+type: black
+offset_pixels: 15
+cycle_shortcut: Ctrl+Shift+T
+
+[vprenderer.subtitles.Off]
+type: off
+offset_pixels: 0
+cycle_shortcut: Ctrl+Shift+T
+
+# VP Renderer comparison, per rendering profile:
+# custom_tone_mapping: false  # Gamut overflow correction (Experimental): Off = original mapping; On = residual correction after gamut mapping.
+# Correction may reduce brightness or saturation; gamut_mapping remains active.
+# These values are retained and ignored by VP Renderer (Legacy).
+
+[vprenderer.motion.Default]
+label: Default
+smooth_motion: off
+frame_mixer: oversample
+deinterlace: auto
+deinterlace_algorithm: bwdif
+field_order: auto
+deinterlace_cadence: field
+deinterlace_skip_spatial: false

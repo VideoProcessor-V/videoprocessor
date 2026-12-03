@@ -1,0 +1,1395 @@
+{
+  "schema": "vpv-tiers/1",
+  "updated": "2026-10-24",
+  "slots_file": "docs/design/slots.json",
+  "notes": [
+    "The VP-V Config section's data table (owner 2026-10-24: one VP-V master section, sub-pages per unit, global tier + 'Fallbacks engaged').",
+    "tools/gen_vpv_tiers.py turns this file + slots.json into src/VideoProcessor-Config/vpv/VpvTierTable.generated.h; '--check' fails when the header is stale or a slot/key reference is wrong.",
+    "Tier keys live in the RENDERER PROFILE section (vprenderer / vprenderer.<name>); no new renderer key stores a tier: the tier is read back from the key values (slider scheme: keep the underlying keys).",
+    "A unit lists only the tiers it can really distinguish today (owner: fewer tiers where a unit lacks the granularity). The global tier maps to each unit's highest listed tier at or below it; 'planned_tiers' are shown as 'not yet implemented'.",
+    "'set' keys define AND write a tier. 'on_enter' keys are written only when the current value equals 'from' (e.g. leaving Classic restores the default motion taste); they never decide which tier is shown.",
+    "'taste' keys (the motion slider) are never greyed in upstream pages; 'managed' keys are greyed there with 'managed by VP-V' while the VP-V pathway is on.",
+    "Defaults are the renderer's built-in values when the key is absent (LibplaceboVideoRenderer / RendererProfileConfig parsers, checked 2026-10-24).",
+    "Coverage audit 2026-10-24 (docs/settings/coverage-audit.md): toggles added for VP's own per-profile keys that had a control only on the Rendering page; 'more_settings' names where the rest of a unit's settings are; 'proposed_retirement' lists the guide's section-12 candidates, shown on the VP-V page and marked on their upstream controls (visible, never removed) until the owner approves."
+  ],
+  "vpv_section": {
+    "section": "vpv",
+    "pathway_key": "pipeline_original_pathway",
+    "pathway_values": [
+      "off",
+      "on"
+    ],
+    "pathway_default": "off",
+    "expert_keys": [
+      "pipeline_order",
+      "pipeline_slots_off",
+      "calibration_lut_stage"
+    ],
+    "note": "[vpv] holds VP-V's global (not per-profile) keys; the renderer reads them there first (then [vprenderer], the skeleton's original place). pipeline_original_pathway on = the Original pathway (every VP addition off, ADR-0019); absent/off = the VP-V pathway."
+  },
+  "delay": {
+    "section": "queue",
+    "key": "target_latency_ms",
+    "recommended_frames": 4,
+    "ladder": [
+      4,
+      3,
+      2
+    ],
+    "note": "Owner 2026-10-24: ONE total delay, the same at every frame rate (padded); 4 queued frames recommended (about 267 ms at 23.976 on 60 Hz, measured; the owner's estimate was 250); lower settings fall back to 3/2 frames with every feature still working."
+  },
+  "defaults": {
+    "optical_flow": "on",
+    "motion_ahead_frames": "4",
+    "vector_demand": "on",
+    "interpolation": "off",
+    "interpolation_fill_gaps": "on",
+    "dejudder_est_split": "off",
+    "dejudder_est_qpel": "on",
+    "dejudder_estimate_ahead": "on",
+    "dejudder_strength": "0",
+    "dejudder_strength_even": "0",
+    "render_ahead": "off",
+    "dither_vectors": "auto",
+    "deband_vp": "off",
+    "deband_vp_grain_guard": "on",
+    "deband_vp_exclusive": "on",
+    "texture_restore": "off",
+    "detail_pulse_stabilise": "off",
+    "detail_pulse_fast": "on",
+    "cut_soft_reset": "on",
+    "source_resolution": "auto",
+    "rebase_kernel_match": "off",
+    "adaptive_downscale": "off",
+    "adaptive_w_base": "1.0",
+    "adaptive_faithful": "auto",
+    "temporal_dither": "auto",
+    "capture_path": "gpu",
+    "capture_upload": "auto",
+    "native_rgb_ingest": "on",
+    "dv_tunnel_gpu_unpack": "on",
+    "sdr_tone_shape": "off",
+    "source_range": "auto",
+    "dv_display_mapping": "vp",
+    "dv_trims": "on",
+    "dv_l1_authority": "off",
+    "dv_l1_cie_y": "off",
+    "dv_l3_scene_min": "off",
+    "dv_l9_primaries": "off",
+    "dv_scene_refresh_reset": "off",
+    "dv_l5_bounds": "off",
+    "dv_ms_weight": "off",
+    "dv_l8_targets": "off",
+    "dv_l8_gamut_match": "off",
+    "dv_l254_trim_level": "off",
+    "dv_trims_ictcp_hue": "off",
+    "dv_trims_tone_chroma": "off",
+    "dv_l11_whitepoint": "off",
+    "dv_resync_relatch": "off",
+    "intent_content": "off",
+    "interpolation_fallback": "hold",
+    "intent_motion": "off",
+    "low_bitrate_handling": "auto",
+    "source_resolution_text_guard": "on",
+    "source_resolution_mixed_guard": "on",
+    "adaptive_upscale": "off",
+    "upscale_route": "off",
+    "upscale_sharp": "lanczos3",
+    "upscale_safe": "catmull_rom",
+    "adaptive_grain_map": "on",
+    "ssim_bitrate_aware": "on",
+    "ssim_residual_stabilise": "on",
+    "cnn_residual_stabilise": "on",
+    "sharp_residual_stabilise": "on",
+    "fbo_float32": "auto",
+    "ambient_adapt": "off",
+    "appearance": "off",
+    "appearance_room": "cinema",
+    "appearance_honour_l11": "on",
+    "appearance_screen_white_measured": "off",
+    "occlusion_mask": "off",
+    "optical_flow_on_demand": "auto",
+    "source_resolution_frame_bound": "on",
+    "temporal_detail": "off",
+    "td_limit_kappa": "1.0",
+    "td_mode": "cell",
+    "td_overlay": "off",
+    "td_solver": "active_set",
+    "td_quality_signal": "aligned_a2e",
+    "td_stats_pooling": "band_shrink",
+    "td_anchored_carry": "off",
+    "td_smooth_warp": "on",
+    "td_hard_fb_gate": "on",
+    "td_chroma_weights": "independent",
+    "td_smooth_grain_guard": "on",
+    "td_subpixel_debias": "off",
+    "td_edge_upsample": "off",
+    "td_neighborhood_clamp": "off",
+    "td_region_tailoring": "off",
+    "td_bokeh_match_delta": "off",
+    "td_region_deband": "off"
+  },
+  "units": [
+    {
+      "id": "input",
+      "name": "Input",
+      "summary": "Takes the picture from the capture card at full precision, works out the signal type and holds it for the fixed delay.",
+      "slots": [
+        "input.capture",
+        "input.signal",
+        "input.queue_timing",
+        "input.source_analysis"
+      ],
+      "tiers": [],
+      "untiered_reason": "Always on: capture and timing have no quality steps, only paths (the toggles below).",
+      "presets": {},
+      "toggles": [
+        {
+          "key": "capture_path",
+          "label": "Capture unpack on the GPU",
+          "values": [
+            "gpu",
+            "standard"
+          ],
+          "slot": "input.capture"
+        },
+        {
+          "key": "capture_upload",
+          "label": "Upload frames as they arrive",
+          "values": [
+            "auto",
+            "render",
+            "early"
+          ],
+          "slot": "input.capture"
+        },
+        {
+          "key": "native_rgb_ingest",
+          "label": "Native 10/12-bit RGB capture",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "input.capture"
+        },
+        {
+          "key": "dv_tunnel_gpu_unpack",
+          "label": "Dolby Vision tunnel: GPU unpack",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "input.signal"
+        },
+        {
+          "key": "source_range",
+          "label": "Source range (when the source mislabels it)",
+          "values": [
+            "auto",
+            "full",
+            "limited"
+          ],
+          "slot": "input.signal"
+        },
+        {
+          "key": "intent_content",
+          "label": "Content labels for profile rules (film / video / sports)",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "input.source_analysis"
+        }
+      ],
+      "planned": [
+        {
+          "key": "label_detector",
+          "label": "Label-detector net (codec family, film grain)",
+          "slot": "input.source_analysis"
+        }
+      ],
+      "more_settings": "Target delay: Input > Main (queue profiles and Target frames: Queue page). Signal detection (DV tunnel hand-off, new LLDV): System tab (also on DV page). Capture card and packing: General page."
+    },
+    {
+      "id": "motion",
+      "name": "Motion",
+      "summary": "Measures motion once on the untouched picture and feeds the de-judder, hiccup repair and dither.",
+      "slots": [
+        "motion.estimation",
+        "motion.vector_delivery",
+        "motion.consumers"
+      ],
+      "tiers": [
+        "Classic",
+        "Low",
+        "Mid",
+        "Upper"
+      ],
+      "presets": {
+        "Classic": {
+          "description": "VP's basic motion search only: whole-pixel matching, no NVIDIA engine, nothing computed ahead. Your de-judder amount still applies (choose As shot for no motion processing). With the Motion engine ON this is the degraded mode: VP's matcher does the work.",
+          "cost": "low",
+          "set": {
+            "optical_flow": "off",
+            "motion_ahead_frames": "0",
+            "dejudder_est_split": "off",
+            "dejudder_est_qpel": "off"
+          }
+        },
+        "Low": {
+          "description": "VP's own motion search at quarter-pixel precision (no NVIDIA engine, nothing computed ahead). With the Motion engine ON this is the degraded mode: VP's matcher does the work.",
+          "cost": "low",
+          "set": {
+            "optical_flow": "off",
+            "motion_ahead_frames": "0",
+            "dejudder_est_split": "off",
+            "dejudder_est_qpel": "on"
+          }
+        },
+        "Mid": {
+          "description": "NVIDIA optical-flow engine plus VP's matcher, vectors computed 4 frames ahead (the default motion engine).",
+          "cost": "medium",
+          "set": {
+            "optical_flow": "on",
+            "motion_ahead_frames": "4",
+            "dejudder_est_split": "off",
+            "dejudder_est_qpel": "on"
+          }
+        },
+        "Upper": {
+          "description": "As Mid, and poorly matched blocks are searched again as quarter blocks (small objects on moving backgrounds get their own motion).",
+          "cost": "medium-high",
+          "set": {
+            "optical_flow": "on",
+            "motion_ahead_frames": "4",
+            "dejudder_est_split": "on",
+            "dejudder_est_qpel": "on"
+          }
+        }
+      },
+      "taste": [
+        "dejudder_strength",
+        "dejudder_strength_even"
+      ],
+      "toggles": [
+        {
+          "key": "interpolation_fill_gaps",
+          "label": "Fill dropped frames (hiccup repair)",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "motion.consumers"
+        },
+        {
+          "key": "interpolation",
+          "label": "Frame interpolation",
+          "values": [
+            "off",
+            "auto",
+            "always"
+          ],
+          "slot": "motion.consumers"
+        },
+        {
+          "key": "dejudder_estimate_ahead",
+          "label": "Estimate motion ahead",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "motion.estimation"
+        },
+        {
+          "key": "vector_demand",
+          "label": "Motion engine",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "motion.estimation"
+        },
+        {
+          "key": "dither_vectors",
+          "label": "Dither reuses the de-judder's motion",
+          "values": [
+            "auto",
+            "own"
+          ],
+          "slot": "motion.consumers"
+        },
+        {
+          "key": "render_ahead",
+          "label": "De-judder: render ahead (default off, under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "output.presentation"
+        },
+        {
+          "key": "interpolation_fallback",
+          "label": "Where motion is not trusted: hold or blend",
+          "values": [
+            "hold",
+            "blend"
+          ],
+          "slot": "motion.consumers"
+        },
+        {
+          "key": "intent_motion",
+          "label": "Ease the de-judder per shot (only ever lower)",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "motion.consumers"
+        },
+        {
+          "key": "optical_flow_on_demand",
+          "label": "Optical flow on demand (when look-ahead misses)",
+          "values": [
+            "auto",
+            "on",
+            "off"
+          ],
+          "slot": "motion.estimation"
+        }
+      ],
+      "planned": [
+        {
+          "key": "motion_ahead_ms",
+          "label": "Motion look-ahead in milliseconds (time-based)",
+          "slot": "motion.estimation"
+        }
+      ],
+      "more_settings": "Smooth motion (libplacebo) vs VP's de-judder, and deinterlacing: VP Renderer > Motion. Everything else of this unit is on Main and Advanced here."
+    },
+    {
+      "id": "repair",
+      "name": "Repair",
+      "summary": "Cleans streaming damage at the picture's real size: encoding repair (planned), deband, breathing and texture restore.",
+      "slots": [
+        "repair.encoding",
+        "repair.deband",
+        "repair.texture_restore"
+      ],
+      "tiers": [
+        "Classic",
+        "Low",
+        "Mid"
+      ],
+      "planned_tiers": {
+        "Upper": "temporal detail restore is not built yet"
+      },
+      "presets": {
+        "Classic": {
+          "description": "No VP repair: libplacebo's own deband only, no breathing reduction, no texture restore. Shipped default.",
+          "cost": "none",
+          "set": {
+            "deband_vp": "off",
+            "detail_pulse_stabilise": "off",
+            "texture_restore": "off"
+          }
+        },
+        "Low": {
+          "description": "VP's grain-safe debander runs automatically when banding is detected; detail pulse stabilise and texture restore stay off (explicit choice only).",
+          "cost": "low",
+          "set": {
+            "deband_vp": "auto",
+            "detail_pulse_stabilise": "off",
+            "texture_restore": "off"
+          }
+        },
+        "Mid": {
+          "description": "VP's grain-safe debander replaces libplacebo's. Detail pulse stabilise and texture restore stay off (explicit choice only).",
+          "cost": "low-medium",
+          "set": {
+            "deband_vp": "on",
+            "detail_pulse_stabilise": "off",
+            "texture_restore": "off"
+          }
+        }
+      },
+      "toggles": [
+        {
+          "key": "deband_vp_grain_guard",
+          "label": "VP deband leaves grain alone",
+          "values": [
+            "on",
+            "veto",
+            "off"
+          ],
+          "slot": "repair.deband"
+        },
+        {
+          "key": "deband_vp_exclusive",
+          "label": "VP deband replaces libplacebo's",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "repair.deband"
+        },
+        {
+          "key": "detail_pulse_fast",
+          "label": "Detail pulse: fast path",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "repair.texture_restore"
+        },
+        {
+          "key": "low_bitrate_handling",
+          "label": "Deband reacts to compression",
+          "values": [
+            "auto",
+            "off",
+            "on"
+          ],
+          "slot": "repair.deband"
+        },
+        {
+          "key": "cut_soft_reset",
+          "label": "Soft reset on a near-cut (high bar)",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "repair.texture_restore"
+        },
+        {
+          "key": "temporal_detail",
+          "label": "Temporal detail (library ready, not wired to live renderer yet)",
+          "values": [
+            "off",
+            "shadow",
+            "on"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_limit_kappa",
+          "label": "Temporal detail: output limit strictness (kappa)",
+          "values": [
+            "1.0",
+            "1.5",
+            "2.0",
+            "2.5",
+            "3.0"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_mode",
+          "label": "Temporal detail: 8x8 residual mode (inactive when transform unknown)",
+          "values": [
+            "cell",
+            "strict"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_overlay",
+          "label": "Temporal detail: diagnostic overlay",
+          "values": [
+            "off",
+            "weights",
+            "maps",
+            "focus",
+            "motion"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_solver",
+          "label": "Blend solver (U2)",
+          "values": [
+            "active_set",
+            "legacy_clip"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_quality_signal",
+          "label": "Quality and own-error estimator (U1 / D1)",
+          "values": [
+            "aligned_a2e",
+            "non_block_step",
+            "legacy_block_8px"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_stats_pooling",
+          "label": "Statistics pooling and shrinkage (U4 / D4)",
+          "values": [
+            "band_shrink",
+            "two_frame_same_role",
+            "legacy_1x1"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_anchored_carry",
+          "label": "Single-resample anchored carry (U5 / D2)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_smooth_warp",
+          "label": "Smooth bilinear warp vectors (6.1)",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_hard_fb_gate",
+          "label": "Hard > 1 px forward/backward occlusion gate (6.2)",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_chroma_weights",
+          "label": "Chroma blend weights (6.6)",
+          "values": [
+            "independent",
+            "reuse_luma"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_smooth_grain_guard",
+          "label": "Smooth bilinear grain-guard add-back (L-3)",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_subpixel_debias",
+          "label": "Sub-pixel H-band warp attenuation debias (SOTA-2)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_edge_upsample",
+          "label": "Luma-guided edge-aware weight upsampling (SOTA-4)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_neighborhood_clamp",
+          "label": "3x3 neighborhood soft clamp on M/H refs (SOTA-5)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_region_tailoring",
+          "label": "Continuous per-region smoothstep & edge-aware blending (A4-1)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_bokeh_match_delta",
+          "label": "Matched-focus bokeh tolerance |dfocus| (A4-1)",
+          "values": [
+            "off",
+            "0.125",
+            "0.25",
+            "0.375"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_region_deband",
+          "label": "Direct L-band region-aware debanding -> td.maps (A4-1)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "repair.encoding"
+        }
+      ],
+      "planned": [
+        {
+          "key": "encoding_repair",
+          "label": "Encoding repair (net A or VP restore)",
+          "slot": "repair.encoding"
+        }
+      ],
+      "more_settings": "libplacebo's own debander (Deband strength): VP Renderer > Scaling / Quality."
+    },
+    {
+      "id": "scaling",
+      "name": "Scaling",
+      "summary": "Undoes the player's upscale (re-base), brings the picture to 4K and scales it to the projector.",
+      "slots": [
+        "scaling.rebase",
+        "scaling.route_4k",
+        "scaling.refine",
+        "scaling.chroma_upscale",
+        "scaling.shared",
+        "scaling.geometry",
+        "scaling.output"
+      ],
+      "tiers": [
+        "Classic",
+        "Low",
+        "Mid"
+      ],
+      "planned_tiers": {
+        "Upper": "a sharper 4K scaling step is not built yet"
+      },
+      "presets": {
+        "Classic": {
+          "description": "Straight to the projector size with classical scaling: no re-base, no SSIM blend.",
+          "cost": "none",
+          "set": {
+            "source_resolution": "native",
+            "adaptive_downscale": "off"
+          }
+        },
+        "Low": {
+          "description": "Re-base: a picture upscaled before VP is worked from its real size; plain scaling to the projector size. The shipped default.",
+          "cost": "low",
+          "set": {
+            "source_resolution": "auto",
+            "adaptive_downscale": "off"
+          }
+        },
+        "Mid": {
+          "description": "Re-base, then VP's grain-true downscale blend (weight 0.2) to the projector size.",
+          "cost": "medium",
+          "set": {
+            "source_resolution": "auto",
+            "adaptive_downscale": "on",
+            "adaptive_w_base": "0.2"
+          }
+        }
+      },
+      "toggles": [
+        {
+          "key": "rebase_kernel_match",
+          "label": "Re-base: undo the player's upscaler",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "scaling.rebase"
+        },
+        {
+          "key": "adaptive_faithful",
+          "label": "Grain-true downscale filter",
+          "values": [
+            "auto",
+            "ortho"
+          ],
+          "slot": "scaling.output"
+        },
+        {
+          "key": "source_resolution_text_guard",
+          "label": "Re-base ignores the player's own subtitles",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "scaling.rebase"
+        },
+        {
+          "key": "source_resolution_mixed_guard",
+          "label": "Never re-base a mixed screen (menu, picture-in-picture)",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "scaling.rebase"
+        },
+        {
+          "key": "adaptive_grain_map",
+          "label": "Grain map steers the downscale",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "scaling.output"
+        },
+        {
+          "key": "ssim_bitrate_aware",
+          "label": "Gentler sharpening on poor streams",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "scaling.output"
+        },
+        {
+          "key": "ssim_residual_stabilise",
+          "label": "Steady the downscaler's added detail along motion",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "scaling.output"
+        },
+        {
+          "key": "sharp_residual_stabilise",
+          "label": "Steady the sharp upscaler's added detail along motion",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "scaling.output"
+        },
+        {
+          "key": "adaptive_upscale",
+          "label": "Grain-aware upscale for small sources",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "scaling.output"
+        },
+        {
+          "key": "upscale_route",
+          "label": "4K route pre-render upscale",
+          "values": [
+            "off",
+            "rebased_only",
+            "always_4k"
+          ],
+          "slot": "scaling.route_4k"
+        },
+        {
+          "key": "upscale_sharp",
+          "label": "Hybrid upscaler: sharp branch filter",
+          "values": [
+            "lanczos3",
+            "ewa_lanczossharp",
+            "catmull_rom",
+            "lanczos2",
+            "lanczos4",
+            "bicubic"
+          ],
+          "slot": "scaling.output"
+        },
+        {
+          "key": "upscale_safe",
+          "label": "Hybrid upscaler: alias-safe branch filter",
+          "values": [
+            "hermite",
+            "lanczos3",
+            "catmull_rom",
+            "ewa_lanczossharp",
+            "bicubic",
+            "bilinear"
+          ],
+          "slot": "scaling.output"
+        },
+        {
+          "key": "source_resolution_frame_bound",
+          "label": "Re-base: decide on a fixed frame delay",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "input.source_analysis"
+        }
+      ],
+      "planned": [
+        {
+          "key": "refine_net",
+          "label": "4K refine net",
+          "slot": "scaling.refine"
+        },
+        {
+          "key": "hybrid_refine_d",
+          "label": "Extra detail-recovery step under the hybrid scaler",
+          "slot": "scaling.output"
+        }
+      ],
+      "more_settings": "The upscaler, downscaler and chroma filters (libplacebo): VP Renderer > Scaling / Quality."
+    },
+    {
+      "id": "colour",
+      "name": "Colour",
+      "summary": "libplacebo tone and gamut mapping, below-black/above-white kept, SDR tone shape, CAM16 room and screen appearance (off by default).",
+      "slots": [
+        "colour.tone_gamut",
+        "colour.extended_range",
+        "colour.sdr_tone_shape",
+        "colour.appearance",
+        "colour.dm_pre",
+        "colour.dm_curve",
+        "colour.dm_trims"
+      ],
+      "tiers": [],
+      "untiered_reason": "libplacebo does the colour in every tier; the cheaper combined HDR->SDR LUT for Classic/Low is not yet implemented.",
+      "presets": {},
+      "toggles": [
+        {
+          "key": "dv_display_mapping",
+          "label": "Dolby Vision display mapping",
+          "values": [
+            "vp",
+            "original"
+          ],
+          "slot": "colour.dm_curve"
+        },
+        {
+          "key": "dv_trims",
+          "label": "Dolby-style trims for your display (approximation)",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "colour.dm_trims"
+        },
+        {
+          "key": "dv_l1_authority",
+          "label": "DV L1 scene values replace peak detection (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_curve"
+        },
+        {
+          "key": "dv_l1_cie_y",
+          "label": "DV tone mapping reads the L1 metadata only (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_curve"
+        },
+        {
+          "key": "dv_l3_scene_min",
+          "label": "DV L3 offsets and per-scene black, Dolby-style curve (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_curve"
+        },
+        {
+          "key": "dv_l9_primaries",
+          "label": "DV L9 mastering primaries (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_curve"
+        },
+        {
+          "key": "dv_scene_refresh_reset",
+          "label": "DV scene refresh resets peak detection (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_curve"
+        },
+        {
+          "key": "dv_l5_bounds",
+          "label": "DV L5 active area for the LED and peak measurement (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_curve"
+        },
+        {
+          "key": "dv_ms_weight",
+          "label": "DV ms_weight may lower contrast recovery (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_curve"
+        },
+        {
+          "key": "dv_l8_targets",
+          "label": "DV L8 predefined targets, CM v4.0 (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_trims"
+        },
+        {
+          "key": "dv_l8_gamut_match",
+          "label": "DV L8 trims matched by display gamut (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_trims"
+        },
+        {
+          "key": "dv_l254_trim_level",
+          "label": "DV L254 version keeps L2 trims (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_trims"
+        },
+        {
+          "key": "dv_trims_ictcp_hue",
+          "label": "DV trims: hue sectors in ICtCp (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_trims"
+        },
+        {
+          "key": "dv_trims_tone_chroma",
+          "label": "DV trims: chroma weight through the tone curve (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_trims"
+        },
+        {
+          "key": "dv_l11_whitepoint",
+          "label": "Appearance: L11 whitepoint as reference white (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.appearance"
+        },
+        {
+          "key": "dv_resync_relatch",
+          "label": "DV state relatch on a resync (under test)",
+          "values": [
+            "off",
+            "on"
+          ],
+          "slot": "colour.dm_curve"
+        },
+        {
+          "key": "sdr_tone_shape",
+          "label": "SDR tone shape",
+          "values": [
+            "off",
+            "knee"
+          ],
+          "slot": "colour.sdr_tone_shape"
+        },
+        {
+          "key": "fbo_float32",
+          "label": "Full precision for every tier (32-bit float intermediates)",
+          "values": [
+            "auto",
+            "on",
+            "off"
+          ],
+          "slot": "colour.tone_gamut"
+        },
+        {
+          "key": "ambient_adapt",
+          "label": "Room-light adaptation (experimental)",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "colour.appearance"
+        },
+        {
+          "key": "appearance",
+          "label": "Room and appearance (CAM16, experimental)",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "colour.appearance"
+        },
+        {
+          "key": "appearance_room",
+          "label": "Room lighting",
+          "values": [
+            "cinema",
+            "living_low",
+            "living_lit",
+            "auto"
+          ],
+          "slot": "colour.appearance"
+        },
+        {
+          "key": "appearance_screen_white_measured",
+          "label": "Appearance: screen white measured",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "colour.appearance"
+        },
+        {
+          "key": "appearance_honour_l11",
+          "label": "Appearance: honour the L11 reference mode",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "colour.appearance"
+        }
+      ],
+      "planned": [
+        {
+          "key": "combined_hdr_lut",
+          "label": "Combined HDR->SDR LUT (low-end cards)",
+          "slot": "colour.tone_gamut"
+        }
+      ],
+      "more_settings": "Tone mapping, HDR target, gamut and output gamma: VP Renderer > Tone Mapping and Color / Output. The calibration LUT file: Color / Output."
+    },
+    {
+      "id": "drive",
+      "name": "Dynamic Drive",
+      "summary": "Projector LED and contrast control from the picture: measurement, compensation, black level (planned).",
+      "slots": [
+        "drive.led_measure",
+        "drive.led_compensation",
+        "drive.black_level",
+        "drive.projector_control"
+      ],
+      "tiers": [],
+      "untiered_reason": "Not a quality/cost choice: Dynamic Drive is set up on its own page (projector, script/compensate).",
+      "presets": {},
+      "toggles": [],
+      "planned": [
+        {
+          "key": "black_level_correction",
+          "label": "Black level correction",
+          "slot": "drive.black_level"
+        }
+      ],
+      "more_settings": "Everything Dynamic Drive does is set on the Dynamic Drive page: the projector connection, the command source (script / compensate / none), the LED and contrast tuning and its fixes under test."
+    },
+    {
+      "id": "output",
+      "name": "Output",
+      "summary": "The calibration LUT, the dither for the 8-bit link and the presentation.",
+      "slots": [
+        "output.calibration_lut",
+        "output.dither",
+        "output.presentation"
+      ],
+      "tiers": [
+        "Classic",
+        "Low",
+        "Mid"
+      ],
+      "planned_tiers": {
+        "Upper": "there is no extra output step yet"
+      },
+      "presets": {
+        "Classic": {
+          "description": "libplacebo's own dither.",
+          "cost": "none",
+          "set": {
+            "temporal_dither": "libplacebo"
+          }
+        },
+        "Low": {
+          "description": "As shipped: the shader list decides the dither (the cinema list uses VP's own motion-aware dither).",
+          "cost": "low",
+          "set": {
+            "temporal_dither": "auto"
+          }
+        },
+        "Mid": {
+          "description": "Always VP's own motion-aware dither: the finest steps through the 8-bit projector link.",
+          "cost": "low",
+          "set": {
+            "temporal_dither": "sigma_delta"
+          }
+        }
+      },
+      "toggles": [
+        {
+          "key": "occlusion_mask",
+          "label": "Dither: no smear where new picture appears",
+          "values": [
+            "on",
+            "off"
+          ],
+          "slot": "output.dither"
+        }
+      ],
+      "planned": [],
+      "more_settings": "Display bit depth: VP Renderer > Color / Output. libplacebo's dithering: VP Renderer > Scaling / Quality. Where the calibration LUT runs: Output > Advanced."
+    }
+  ],
+  "proposed_retirement": {
+    "note": "These settings are proposed for retirement. Every one still works exactly as before. For each group below, choose Approve or Keep: your choice is only RECORDED here. Nothing is hidden, turned off or removed until a later clean-up run, which reads your choice. Groups: A proven fixes (kept on), B experiments that lost, C superseded by the new design, D kept but hidden as diagnostics.",
+    "groups": {
+      "A": "Fixes under test that are proven",
+      "B": "Experiments that lost",
+      "C": "Superseded by the new design",
+      "D": "Keep, but hide as diagnostics"
+    },
+    "keys": [
+      {
+        "section": "vprenderer",
+        "key": "pulldown_fixes",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "vprenderer",
+        "key": "timing_continuity_fixes",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "vprenderer",
+        "key": "cadence_class_fixes",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "vprenderer",
+        "key": "motion_history_fixes",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "vprenderer",
+        "key": "queue_timing_fixes",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "vprenderer",
+        "key": "general_rate_fixes",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "vprenderer",
+        "key": "efficiency_fixes",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "vprenderer",
+        "key": "source_coding_fixes",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "vprenderer",
+        "key": "source_resolution_latch_fixes",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "vprenderer",
+        "key": "source_resolution_cut_fixes",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "vprenderer",
+        "key": "active_picture_startup_hold",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "vprenderer",
+        "key": "extended_range_more_cases",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "vprenderer",
+        "key": "dv_tunnel_fixes",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "vprenderer",
+        "key": "residual_stabilise_grain_guard",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "general",
+        "key": "magewell_recover_faults",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "general",
+        "key": "capture_display_fixes",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "led_drive",
+        "key": "led_peak_full_coverage",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "led_drive",
+        "key": "led_picture_only",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "led_drive",
+        "key": "script_resend_failed_writes",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "led_drive",
+        "key": "correction_weight_by_time",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "led_drive",
+        "key": "preposition_black_only",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "led_drive",
+        "key": "led_landing_ms",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "led_drive",
+        "key": "led_wtw_passthrough",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "led_drive",
+        "key": "led_btb_passthrough",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "led_drive",
+        "key": "cntr_pair_predict",
+        "group": "A",
+        "reason": "Fix under test that is proven: fold the fix in (keep its ON behaviour) and drop the switch, after one clean chain gate."
+      },
+      {
+        "section": "vprenderer",
+        "key": "optical_flow_cost_trust",
+        "group": "B",
+        "reason": "Experiment that lost: no measurable difference."
+      },
+      {
+        "section": "vprenderer",
+        "key": "dejudder_warp_stage",
+        "group": "B",
+        "reason": "Experiment that lost: the 'source' value is the old path, kept only for A/B."
+      },
+      {
+        "section": "vprenderer",
+        "key": "dejudder_occlusion_fill",
+        "group": "B",
+        "reason": "Experiment that lost: off and experimental."
+      },
+      {
+        "section": "vprenderer",
+        "key": "dejudder_block_taper",
+        "group": "B",
+        "reason": "Experiment that lost: off and experimental."
+      },
+      {
+        "section": "vprenderer",
+        "key": "dejudder_taper_sad",
+        "group": "B",
+        "reason": "Experiment that lost: off and experimental."
+      },
+      {
+        "section": "vprenderer",
+        "key": "interpolation_grain",
+        "group": "B",
+        "reason": "Experiment that lost: the 'blend' value loses grain."
+      },
+      {
+        "section": "vprenderer",
+        "key": "dejudder_source_warp_filter",
+        "group": "B",
+        "reason": "Experiment that lost: the 'bilinear' value loses grain."
+      },
+      {
+        "section": "vprenderer",
+        "key": "nls_sampling",
+        "group": "B",
+        "reason": "Experiment that lost: the 'bilinear' value loses grain."
+      },
+      {
+        "section": "vprenderer",
+        "key": "deband_grain",
+        "group": "B",
+        "reason": "Experiment that lost: VP's dither does that job."
+      },
+      {
+        "section": "vprenderer",
+        "key": "detail_pulse_fast",
+        "group": "C",
+        "reason": "Superseded: the picture is identical, so the fast path can always be on."
+      },
+      {
+        "section": "vprenderer",
+        "key": "dither_vectors",
+        "group": "C",
+        "reason": "Superseded: auto always does the right thing."
+      },
+      {
+        "section": "queue",
+        "key": "target_frames",
+        "group": "C",
+        "reason": "Superseded for normal profiles: one total delay (target_latency_ms) replaces it."
+      },
+      {
+        "section": "vprenderer",
+        "key": "dejudder_verify",
+        "group": "D",
+        "reason": "Keep, but hide as a diagnostic (testing only)."
+      },
+      {
+        "section": "vprenderer",
+        "key": "dejudder_verify_share",
+        "group": "D",
+        "reason": "Keep, but hide as a diagnostic (testing only)."
+      }
+    ]
+  }
+}

@@ -1,0 +1,2250 @@
+{
+  "schema": "vp-slots/1",
+  "frozen": "2026-10-24",
+  "design_doc": "docs/design/VP-pipeline-final.md",
+  "notes": [
+    "The pixel-path order is the 'order' field (gaps of 10 leave room). Control slots (order >= 900) are outside the pixel path.",
+    "unit = the owner's eight units (vp-pipeline-units); side = the owner's grouping (input side / processing / output side / control).",
+    "status: built = a real component exists; partial = some of the slot exists; placeholder = pass-through slot only (zero cost when off).",
+    "hook_point names where the slot runs: 'capture' (CPU/GPU ingest), 'prepass' (VP's own GPU passes on the source planes before libplacebo samples them), 'libplacebo' (inside pl_render_image), 'PRE_OUTPUT'/'OUTPUT' (VP hooks handed to libplacebo, in this order), 'present', 'host' (CPU side).",
+    "tests: placeholder = byte-identity on/off + zero cost; isolation = fixed inputs -> expected outputs + cost; contract = formats/geometry/fallback entry; chain = end to end at 200/250 ms with 4/3/2 queued frames.",
+    "settings_keys lists existing Config keys; keys in 'planned_keys' do not exist yet (the settings agent creates them).",
+    "Order of scaling.rebase vs repair.encoding is PENDING the round-2 A diagnostic (ADR-0005); re-base first is the proposed order.",
+    "Barrier-scan rules (docs/design/VP-barriers-2026-10-24.md): input-side slots run ONCE per source frame into the entrance cache (B3); one slot registry, hooks registered only when active (R2); nets run in the VP NetRunner on VP-owned textures, fp16 default (B1/R3).",
+    "origin/original_pathway (ADR-0019): the ORIGINAL PATHWAY baseline turns every 'vp' slot off and runs every 'mixed' slot in its upstream form with the listed settings; it must reproduce Bill's original pathway (golden comparison, documented exceptions in VP-pipeline-final.md 3.7).",
+    "zone/movable (ADR-0021): a custom order (setting pipeline_order) moves slots only within their zone; SlotContracts.h ContractOf / OrderValidator.h Validate hold the needs/gives contracts and reject invalid orders with a plain reason.",
+    "Code location (ADR-0022): all VP-V code under src/VP-V (core/ skeleton headers, modules/<unit>/<slot>/, nets/, config/, tests/). The slot table mirror is src/VP-V/core/PipelineSlots.h.",
+    "original_pathway settings are generated from src/VP-V/core/OriginalPathway.h (verified against bill-v1.4.02; drift-checked)."
+  ],
+  "tiers": [
+    "Classic",
+    "Low",
+    "Mid",
+    "Upper"
+  ],
+  "slots": [
+    {
+      "id": "input.capture",
+      "name": "Capture",
+      "unit": "input",
+      "side": "input",
+      "order": 10,
+      "status": "built",
+      "hook_point": "capture",
+      "purpose": "Bring frames in from DeckLink/Magewell (or a file source) without losing precision: GPU unpack of v210/UYVY to P210 4:2:2, native RGB ingest for r210/R12B/R12L, upload reuse and early upload.",
+      "contract": {
+        "input": "capture-card frames: v210, UYVY, r210, R12B, R12L, P010 (file source), DV tunnel (12-bit RGB container)",
+        "output": "GPU planes: P210 4:2:2 (YCbCr) or RGB 4:4:4 (native RGB); 10-16 bit",
+        "geometry": "delivered size (the HDMI signal size), no crop",
+        "delay_share": "0 frames; upload inside the frame period",
+        "lookahead": "none"
+      },
+      "settings_keys": [
+        "capture_path",
+        "capture_upload",
+        "native_rgb_ingest"
+      ],
+      "planned_keys": [],
+      "tiers": "not tiered (always on); manual paths in Config",
+      "fallback": {
+        "entry": "capture GPU unpack: CPU formatters for the session: <error> | native RGB GPU unpack: CPU conversion to 10-bit 4:2:0 for the session: <error> | early upload: the render upload (<error>)",
+        "behaviour": "A GPU unpack failure switches to the CPU formatters for the session; early upload unavailable takes the render upload (entry and releases: WP-4 / perf, FallbackCatalog::EarlyUpload)."
+      },
+      "upstream": [],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "GpuCaptureUnpack byte checks (VideoProcessor-Test)",
+          "GpuRgbUnpack native RGB checks"
+        ],
+        "contract": [
+          "capture fallback appears under 'Fallbacks engaged'"
+        ],
+        "chain": [
+          "chain gate subset: capture formats x 24/50/60p"
+        ]
+      },
+      "open_items": [
+        "CPU fallback keeps 4:2:2 (CV210toP210) instead of 4:2:0 (item 44, low priority)",
+        "RGB capture luma path for net A (item 49)"
+      ],
+      "decisions": [
+        "ADR-0010"
+      ],
+      "origin": "mixed",
+      "original_pathway": {
+        "mode": "upstream form",
+        "settings": {
+          "capture_path": "standard",
+          "capture_upload": "render",
+          "native_rgb_ingest": "off",
+          "efficiency_fixes": "off"
+        }
+      },
+      "zone": "host",
+      "movable": false
+    },
+    {
+      "id": "input.signal",
+      "name": "Signal",
+      "unit": "input",
+      "side": "input",
+      "order": 20,
+      "status": "built",
+      "hook_point": "host",
+      "purpose": "Identify the signal (SDR / HDR10 / LLDV / DV tunnel), its metadata and its colorimetry, and unpack the DV tunnel, so every later stage knows what the pixels mean.",
+      "contract": {
+        "input": "capture state + InfoFrames / DV RPU",
+        "output": "signal descriptor (transfer, primaries, range, HDR metadata, DV state) attached to each frame",
+        "geometry": "n/a",
+        "delay_share": "0 frames",
+        "lookahead": "none"
+      },
+      "settings_keys": [
+        "newlldv",
+        "newlldv_sdr_veto",
+        "dv_tunnel_handoff",
+        "dv_tunnel_gpu_unpack",
+        "dv_tunnel_fixes",
+        "dv_compare_capture_folder",
+        "hdr_inference",
+        "resync_event"
+      ],
+      "planned_keys": [],
+      "tiers": "not tiered",
+      "fallback": {
+        "entry": "Dolby Vision GPU unpack: CPU unpack for the session: <error> | DV metadata: <held | static>",
+        "behaviour": "A failed DV tunnel GPU unpack switches the session to the CPU unpack; a rejected DM is held briefly, then static metadata, then black."
+      },
+      "upstream": [
+        "input.capture"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "DV tunnel unpack reference tests",
+          "HdrInference tests"
+        ],
+        "contract": [
+          "nets never run on raw DV IPT (net slots bypass on DV IPT input)"
+        ],
+        "chain": [
+          "chain gate: SDR / HDR10 / LLDV / tunnel"
+        ]
+      },
+      "open_items": [
+        "internal software DV pathway for synthetic RPU tests (item 60)"
+      ],
+      "decisions": [],
+      "origin": "mixed",
+      "original_pathway": {
+        "mode": "upstream form",
+        "settings": {
+          "dv_tunnel_gpu_unpack": "off",
+          "dv_tunnel_fixes": "off",
+          "dv_compare_capture_folder": "",
+          "hdr_inference": "original"
+        }
+      },
+      "zone": "host",
+      "movable": false
+    },
+    {
+      "id": "input.queue_timing",
+      "name": "Queue + timing",
+      "unit": "input",
+      "side": "input",
+      "order": 30,
+      "status": "built",
+      "hook_point": "host",
+      "purpose": "Hold ONE user-set total delay (lip sync with the AVR's fixed audio delay), the SAME at every frame rate (padded); 4 queued frames recommended (about 267 ms at 23.976 on 60 Hz, measured) with a graceful 4/3/2 ladder; cadence/pulldown detection and the film clock; stale-burst handling.",
+      "contract": {
+        "input": "captured frames with timestamps",
+        "output": "frames released at a constant end-to-end delay, with cadence/film-clock phase",
+        "geometry": "n/a",
+        "delay_share": "TOTAL-DELAY BUDGET (ADR-0020): queue frames = floor((total - fixed costs) / frame period), capped at 4, ladder 4/3/2; fixed costs = swapchain depth + render-ahead + processing (+ capture transfer where covered); padding makes the total identical at every rate. DelayBudget.h.",
+        "lookahead": "provides the shared look-ahead window: queue depth = deepest single look-ahead + hiccup spare (features share, never add)"
+      },
+      "settings_keys": [
+        "active_picture_lookahead_frames",
+        "cadence_class_fixes",
+        "general_rate_fixes",
+        "low_latency_path",
+        "pulldown_fixes",
+        "queue_auto_reset",
+        "queue_size",
+        "queue_timing_fixes",
+        "reset_after_render_restart_seconds",
+        "reset_queue_too_large_percent",
+        "startup_preroll_frames",
+        "target_frames",
+        "target_latency_ms",
+        "timing_continuity_fixes",
+        "use_frame_queue"
+      ],
+      "planned_keys": [],
+      "tiers": "not tiered; one user-set total delay (recommended = 4 frames at the slowest rate)",
+      "fallback": {
+        "entry": "look-ahead: <n> of 4 queued frames (delay budget <ms>); delay budget: <why the total is not exact>",
+        "behaviour": "The 4/3/2 ladder shortens the look-ahead when the budget cannot hold 4 frames (\"look-ahead\"); an infeasible budget, unknown display refresh or a queue_size cut falls back to the frame-count queue (\"delay budget\"). The total delay never changes silently."
+      },
+      "upstream": [
+        "input.capture"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "QueueStressHarness",
+          "H3TimingTests",
+          "film clock tests"
+        ],
+        "contract": [
+          "queue minimum follows the configured/time depth (no forced 5-frame minimum)"
+        ],
+        "chain": [
+          "delay gate: the recommended total and lower totals (4/3/2 frames) at 23.976/24/25/30/50/60p; identical measured total across rates; no stalls; recovery when frames return"
+        ]
+      },
+      "open_items": [
+        "remove the forced 5-frame minimum (fix/r6-baseline)",
+        "motion_ahead time-based (fix/r6-baseline)",
+        "render-ahead inside the delay budget (fix/r6-baseline)",
+        "QueueLatency.h rounds UP (ceil) today: 200 ms at 23.976 = 5 frames (barrier B2)"
+      ],
+      "decisions": [
+        "ADR-0003",
+        "ADR-0020"
+      ],
+      "origin": "mixed",
+      "original_pathway": {
+        "mode": "upstream form",
+        "settings": {
+          "queue_timing_fixes": "off",
+          "pulldown_fixes": "off",
+          "timing_continuity_fixes": "off",
+          "cadence_class_fixes": "off",
+          "general_rate_fixes": "off"
+        },
+        "note": "upstream has no target_latency_ms; the queue follows target_frames"
+      },
+      "zone": "host",
+      "movable": false
+    },
+    {
+      "id": "input.source_analysis",
+      "name": "Source analysis",
+      "unit": "input",
+      "side": "input",
+      "order": 40,
+      "status": "partial",
+      "hook_point": "host",
+      "purpose": "Analyse the ORIGINAL delivered frame before anything changes it: source resolution + scaler kernel pre-analysis (per axis), active picture/crop, cut/fade/black, subtitle detection, and the labels net A needs (bit depth, ratio, kernel, bitrate tier, codec family).",
+      "contract": {
+        "input": "the delivered frame (untouched), luma at delivered size",
+        "output": "per-frame analysis: per-axis source ratio + kernel class + confidence, active area, scene events, subtitle boxes, A labels (label schema v1) + state flag (re-based / native / un-reversed)",
+        "geometry": "delivered size; reports active area in delivered coordinates",
+        "delay_share": "0 frames (past-only detectors); latch confirmation is time-based",
+        "lookahead": "uses queued frames where available (subtitles, active picture), never waits"
+      },
+      "settings_keys": [
+        "source_resolution",
+        "source_resolution_auto_min_confidence",
+        "source_resolution_evidence_shots",
+        "source_resolution_evidence_seconds",
+        "source_resolution_text_guard",
+        "source_resolution_mixed_guard",
+        "source_resolution_latch_fixes",
+        "source_resolution_cut_fixes",
+        "source_geometry_detect",
+        "source_resolution_frame_bound",
+        "source_resolution_engage_max_wait_s",
+        "source_resolution_crossfade_s",
+        "source_resolution_release_fade_s",
+        "subtitle_fit",
+        "subtitle_reposition",
+        "subtitle_type",
+        "source_coding_fixes",
+        "frame_analysis_store"
+      ],
+      "planned_keys": [
+        "label_detector",
+        "source_id_abr_notice",
+        "source_id_consensus"
+      ],
+      "tiers": "not tiered; label-detector net optional",
+      "fallback": {
+        "entry": "Source analysis: labels unknown (<reason>)",
+        "behaviour": "Low confidence -> 'unknown' labels (A is trained with ~12% unknown); un-identified kernel -> Lanczos re-base or no re-base."
+      },
+      "upstream": [
+        "input.capture",
+        "input.signal"
+      ],
+      "fingerprint": "label schema v1 (shared with repair.encoding)",
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "SourceResolutionDetector tests",
+          "SceneDetector tests",
+          "subtitle corpus probes"
+        ],
+        "contract": [
+          "analysis reads the original frame even when re-base/repair are on"
+        ],
+        "chain": [
+          "srcres latch + crossfade checks"
+        ]
+      },
+      "open_items": [
+        "blind kernel estimation for the re-base (item 18)",
+        "label-detector / identification net (round 2; owner idea: identification net feeding the kernel-matched re-base)",
+        "estimator gap analysis vs ground truth (item 8)"
+      ],
+      "decisions": [
+        "ADR-0004"
+      ],
+      "origin": "mixed",
+      "original_pathway": {
+        "mode": "upstream form",
+        "settings": {
+          "source_resolution": "native",
+          "source_coding_fixes": "off",
+          "source_resolution_latch_fixes": "off",
+          "source_resolution_cut_fixes": "off",
+          "source_resolution_frame_bound": "off",
+          "source_geometry_detect": "all",
+          "active_picture_startup_hold": "off",
+          "frame_analysis_store": "off"
+        }
+      },
+      "zone": "host",
+      "movable": false
+    },
+    {
+      "id": "motion.estimation",
+      "name": "Motion estimation + vector store",
+      "unit": "motion",
+      "side": "input",
+      "order": 50,
+      "status": "built",
+      "hook_point": "prepass",
+      "purpose": "Estimate motion on the ORIGINAL frame at SOURCE size (NVOF seed + VP matcher) with a time-based look-ahead, and keep ONE vectors-valid state that every consumer obeys (invalidated at cuts, drops, repeats, drift, resyncs).",
+      "contract": {
+        "input": "original frame luma at source (delivered) size; queued next frames",
+        "output": "vector fields at source size + validity state; forward/backward as configured",
+        "geometry": "source size; consumers map through motion.vector_delivery",
+        "delay_share": "0 extra frames: motion ahead is time-based inside the queue (~67 ms)",
+        "lookahead": "motion_ahead (time-based, falls back to the matcher on a short queue)"
+      },
+      "settings_keys": [
+        "dejudder_consistency_px",
+        "dejudder_cut_histogram",
+        "dejudder_est_candidates",
+        "dejudder_est_gate",
+        "dejudder_est_lambda",
+        "dejudder_est_qpel",
+        "dejudder_est_split",
+        "dejudder_est_split_sad",
+        "dejudder_estimate_ahead",
+        "dejudder_fade_floor",
+        "dejudder_fade_match",
+        "dejudder_global_prior",
+        "dejudder_global_two",
+        "dejudder_low_res",
+        "dejudder_match_tolerance",
+        "dejudder_regional_hold",
+        "dejudder_search_range",
+        "dejudder_texture_tolerance",
+        "dejudder_vector_smooth",
+        "dejudder_verify",
+        "dejudder_verify_share",
+        "general_rate_fixes",
+        "motion_ahead_frames",
+        "motion_engine",
+        "motion_history_fixes",
+        "optical_flow",
+        "optical_flow_cost_trust",
+        "optical_flow_fb_check",
+        "optical_flow_global",
+        "optical_flow_global_fallback",
+        "optical_flow_on_demand",
+        "vector_demand"
+      ],
+      "planned_keys": [
+        "motion_ahead_ms"
+      ],
+      "tiers": "Classic off .. Upper full (NVOF + matcher)",
+      "fallback": {
+        "entry": "motion: matcher only (optical flow failed: <error>) / no optical-flow look-ahead (producer stopped: <error>)",
+        "behaviour": "NVOF failed or the look-ahead producer stopped -> VP's matcher (entry from FallbackCatalog::Motion, wired by WP-4's silent-fallbacks patch; log-only until it lands); vectors invalid -> every consumer takes its no-motion form (by design, no entry)."
+      },
+      "upstream": [
+        "input.queue_timing",
+        "input.source_analysis"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "NvOpticalFlow tests",
+          "DejudderWarp estimator tests",
+          "MotionValidity tests"
+        ],
+        "contract": [
+          "vectors estimated at source size, never on repaired/re-based pictures"
+        ],
+        "chain": [
+          "vector validity across cuts/drops at 24/30/60p"
+        ]
+      },
+      "open_items": [
+        "A_motion needs these vectors BEFORE it runs (forced order)"
+      ],
+      "decisions": [
+        "ADR-0006"
+      ],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {
+          "optical_flow": "off",
+          "motion_ahead_frames": "0",
+          "motion_history_fixes": "off",
+          "vector_demand": "off",
+          "dejudder_estimate_ahead": "off",
+          "dejudder_est_still_zero": "off"
+        }
+      },
+      "zone": "front_end",
+      "movable": true
+    },
+    {
+      "id": "scaling.rebase",
+      "name": "Re-base (entrance stage 2a)",
+      "unit": "scaling",
+      "side": "input",
+      "order": 60,
+      "order_alternative": 75,
+      "status": "built",
+      "hook_point": "prepass",
+      "purpose": "Undo the player's upscale per axis: a 1-D kernel-matched inverse (or Lanczos) H then V back to the ENCODED grid, so later stages work on the real picture, not on scaler artifacts. Proposed FIRST, on the untouched delivered frame (the kernel inverse needs an exact kernel upscale as its input).",
+      "contract": {
+        "input": "delivered planes (P210/P010/RGB) at delivered size, untouched",
+        "output": "planes at the encoded size per axis (x and y factors may differ); r16 intermediate; pass order H then V",
+        "geometry": "per-axis factor sx, sy <= 1; crop/active area mapped by the same factors",
+        "delay_share": "0 frames; GPU time only",
+        "lookahead": "none"
+      },
+      "settings_keys": [
+        "source_resolution",
+        "rebase_kernel_match",
+        "entrance_gpu_drain"
+      ],
+      "planned_keys": [
+        "entrance_rebase"
+      ],
+      "tiers": "Classic off; Low off; Mid/Upper on",
+      "fallback": {
+        "entry": "re-base precision: <the re-base's float-intermediate note>",
+        "behaviour": "A failed pass renders the native frame (already in code); unknown kernel -> Lanczos; off -> straight to output scaling."
+      },
+      "upstream": [
+        "input.source_analysis"
+      ],
+      "fingerprint": "1-D shader identity (kernel-matched inverse / Lanczos, H->V, r16) is part of every downstream net fingerprint",
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "KernelInverse tests",
+          "SourceRebase port vs kit (within 1 LSB)"
+        ],
+        "contract": [
+          "per-axis factors; crossfade on latch changes"
+        ],
+        "chain": [
+          "re-base x A-lens/NLS x vectors (high-risk combo)"
+        ]
+      },
+      "open_items": [
+        "ORDER vs repair.encoding PENDING the round-2 A diagnostic (both orders measured)"
+      ],
+      "decisions": [
+        "ADR-0005",
+        "ADR-0007"
+      ],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {
+          "rebase_kernel_match": "off",
+          "entrance_gpu_drain": "off"
+        }
+      },
+      "zone": "front_end",
+      "movable": true
+    },
+    {
+      "id": "repair.encoding",
+      "name": "Encoding repair (entrance stage 1)",
+      "unit": "repair",
+      "side": "input",
+      "order": 70,
+      "status": "placeholder",
+      "hook_point": "prepass (VP NetRunner, once per source frame)",
+      "purpose": "Remove codec damage (blocking, ringing, mosquito, smear) at the ENCODED resolution, where the damage lives. Choices: net A (A_motion / A_single) / VP restore module / off.",
+      "contract": {
+        "input": "luma at the encoded size (after re-base; or delivered size when native/un-reversed) + A labels + state flag; A_motion also takes neighbour frames and vectors; RGB capture: the r16 matcher luma is repaired and the luma delta added to R, G, B (barrier B1)",
+        "output": "same size and format; luma only (chroma untouched); bounded residual",
+        "geometry": "active area only, mirror padding (crop/A-lens/NLS safe)",
+        "delay_share": "0 extra frames (A_motion uses already-queued neighbours)",
+        "lookahead": "A_motion: neighbours in the queue; A_single: none (low latency)"
+      },
+      "settings_keys": [],
+      "planned_keys": [
+        "encoding_repair"
+      ],
+      "tiers": "Classic off; Low VP restore or small A; Mid A; Upper A_motion",
+      "fallback": {
+        "entry": "Repair: bypassed (net fingerprint mismatch / missing weights / DV IPT input)",
+        "behaviour": "Bypass = pass-through; shown under 'Fallbacks engaged'."
+      },
+      "upstream": [
+        "input.source_analysis",
+        "motion.estimation",
+        "scaling.rebase"
+      ],
+      "fingerprint": "label schema, pass order H->V, r16 intermediate, re-base shader identity, VP commit",
+      "tests": {
+        "placeholder": [
+          "byte-identical with the slot off",
+          "zero GPU passes when off"
+        ],
+        "isolation": [
+          "A vs the clean frame at the encoded size; grain >= 90-95%"
+        ],
+        "contract": [
+          "luma-only; active-area mirror pad; bypass on DV IPT"
+        ],
+        "chain": [
+          "nets + low latency; DV tunnel + repair"
+        ]
+      },
+      "open_items": [
+        "round-2 DIAGNOSTIC decides whether A is kept (>= ~0.5-1 dB on low-bitrate streams with grain kept), else VP restore",
+        "RGB-capture luma path",
+        "real Apple TV validation before default-on"
+      ],
+      "decisions": [
+        "ADR-0005",
+        "ADR-0008",
+        "ADR-0009"
+      ],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {}
+      },
+      "zone": "front_end",
+      "movable": true
+    },
+    {
+      "id": "repair.deband",
+      "name": "Deband",
+      "unit": "repair",
+      "side": "input",
+      "order": 80,
+      "status": "built",
+      "hook_point": "prepass",
+      "purpose": "Remove banding at source resolution, after repair (cheaper and correct for source-resolution bands).",
+      "contract": {
+        "input": "planes at the processing-entry size (encoded or delivered)",
+        "output": "same size and format; grain guard keeps grain",
+        "geometry": "same as input",
+        "delay_share": "0 frames",
+        "lookahead": "slot hold uses the current frame only"
+      },
+      "settings_keys": [
+        "deband_vp",
+        "deband_vp_exclusive",
+        "deband_vp_grain_guard",
+        "deband",
+        "deband_strength",
+        "deband_grain",
+        "low_bitrate_handling"
+      ],
+      "planned_keys": [],
+      "tiers": "Classic libplacebo deband; Low..Upper VP deband",
+      "fallback": {
+        "entry": "deband: libplacebo deband (VP debander failed: <error>) / VP deband: off on the DV tunnel planes (no deband after decode yet)",
+        "behaviour": "A failed VP debander: libplacebo's deband stands in (FallbackCatalog::PlanDeband, WP-4). On the DV tunnel the VP debander is skipped (raw opponent planes before the decode; DvHostStage) and listed; temporal frames keep libplacebo's deband."
+      },
+      "upstream": [
+        "repair.encoding"
+      ],
+      "fingerprint": "deband on/off is an unlabelled robustness input to the refine net",
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "VpDebander GPU tests",
+          "real-pan shimmer x52 (queue item 1)"
+        ],
+        "contract": [
+          "source-resolution run"
+        ],
+        "chain": [
+          "deband + re-base + 4K route"
+        ]
+      },
+      "open_items": [
+        "NEED with A on (does A remove most banding?) - decide from the results",
+        "x52 pan shimmer on 1080->1600 (item 1)"
+      ],
+      "decisions": [
+        "ADR-0009"
+      ],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {
+          "deband_vp": "off",
+          "deband_vp_exclusive": "off",
+          "low_bitrate_handling": "off"
+        }
+      },
+      "zone": "front_end",
+      "movable": true
+    },
+    {
+      "id": "colour.dm_pre",
+      "name": "DV display mapping: pre (RGB input)",
+      "unit": "colour",
+      "side": "input",
+      "order": 85,
+      "status": "built",
+      "hook_point": "HOST",
+      "purpose": "Post-decode I-only Dolby Vision debander (CF-DV P5): runs on the decoded PQ picture before libplacebo's colour map, debanding strictly BT.2100 ICtCp intensity I from the shared D5 12-bit tap and P14 coding quality.",
+      "contract": {
+        "input": "decoded PQ picture + shared D5 12-bit tap + P14 coding quality",
+        "output": "same domain (BTB/WTW preserved; Ct and Cp untouched)",
+        "geometry": "delivered size",
+        "delay_share": "0 frames (one MAIN hook when active; zero hooks when off)",
+        "lookahead": "none"
+      },
+      "settings_keys": [
+        "dv_post_decode_deband"
+      ],
+      "planned_keys": [],
+      "tiers": "not tiered (default off)",
+      "fallback": {
+        "entry": "DV deband: off (<reason>)",
+        "behaviour": "Off by default (zero hooks). With dv_post_decode_deband = auto on a DV picture, absent D5 12-bit tap, absent P14 coding quality, or missing shaders/vp_dm_pre_deband.glsl leaves the picture untouched and engages the DV deband fallback visibly (no private decode)."
+      },
+      "upstream": [
+        "input.source_analysis"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": [
+          "byte-identical with the slot off",
+          "zero hooks when off"
+        ],
+        "isolation": [
+          "DmPreDeband CPU policy + tap law + shader parameter tests",
+          "vp_dm_pre_deband.glsl GPU I-only, grain-guard, and BTB/WTW tests"
+        ],
+        "contract": [
+          "slot off: no pass and no hook, pipeline byte-identical",
+          "absent tap or quality engages DV deband fallback visibly (no private decode)"
+        ],
+        "chain": []
+      },
+      "open_items": [],
+      "decisions": [
+        "VP-V DV display mapping proposal (refs 125)",
+        "CF-DV P5 post-decode I-only DV debander"
+      ],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {
+          "dv_post_decode_deband": "off"
+        }
+      },
+      "zone": "host",
+      "movable": false
+    },
+    {
+      "id": "repair.texture_restore",
+      "name": "Texture restore + breathing add-on",
+      "unit": "repair",
+      "side": "input",
+      "order": 90,
+      "status": "built",
+      "hook_point": "prepass",
+      "purpose": "Long-memory add-on on A's output: texture restore (~2 s peak-hold fine-band reference along vectors) and breathing reduction (detail_pulse_stabilise, the GOP pulse). Premium, needs an efficiency rebuild (9.8 ms at 4K on the 3050 Ti).",
+      "contract": {
+        "input": "planes after repair + deband; vectors (validity-gated)",
+        "output": "same size and format",
+        "geometry": "same as input",
+        "delay_share": "0 frames",
+        "lookahead": "detail pulse may measure the next queued frame (optional)"
+      },
+      "settings_keys": [
+        "texture_restore",
+        "texture_restore_cap",
+        "detail_pulse_stabilise",
+        "detail_pulse_cap",
+        "detail_pulse_fast",
+        "cut_soft_reset"
+      ],
+      "planned_keys": [],
+      "tiers": "none. Both stages are off in every Repair tier (Classic, Low, Mid) from 2026-11-11 (owner decision, doc 91:111); on only by explicit choice of the key",
+      "fallback": {
+        "entry": "Texture restore: inactive (<reason>)",
+        "behaviour": "Failure renders without it (already counted in the status)."
+      },
+      "upstream": [
+        "repair.encoding",
+        "repair.deband",
+        "motion.estimation"
+      ],
+      "fingerprint": "on/off is an unlabelled robustness input to the refine net",
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "TextureRestoreGpuTiming",
+          "DetailPulse tests"
+        ],
+        "contract": [
+          "never runs with libplacebo smooth motion / deinterlacing"
+        ],
+        "chain": [
+          "stacked A -> texture restore (double-boost check)"
+        ]
+      },
+      "open_items": [
+        "efficiency rebuild (fused passes, shared-memory tile stats)",
+        "redesign to measure in the A-cleaned domain"
+      ],
+      "decisions": [
+        "ADR-0009"
+      ],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {
+          "detail_pulse_stabilise": "off",
+          "texture_restore": "off"
+        }
+      },
+      "zone": "front_end",
+      "movable": true
+    },
+    {
+      "id": "scaling.route_4k",
+      "name": "4K route (entrance stage 2b)",
+      "unit": "scaling",
+      "side": "input",
+      "order": 100,
+      "status": "built",
+      "hook_point": "prepass",
+      "purpose": "Upscale planes to derived processing geometry = max(input, max(delivered, output)) via ScalerPass + HybridBlend (SourceGeometrySet ratios; never downscales an axis, zero fixed x2 shaders). Controlled by upscale_route (off | rebased_only | always_4k); off = zero GPU passes, byte-identical straight to output scaling.",
+      "contract": {
+        "input": "planes at the encoded/rebased/repaired size",
+        "output": "planes at the derived processing size (f32 default; f16 fallback visibly named in FormatNote); chroma subsampling, ChromaSiting::ShiftAfterResample and crop mapped",
+        "geometry": "derived per-axis scale from active delivered/output geometry and SourceGeometrySet; never downscales an axis",
+        "delay_share": "0 frames",
+        "lookahead": "none"
+      },
+      "settings_keys": [
+        "upscale_route"
+      ],
+      "planned_keys": [],
+      "tiers": "off by default across tiers (rebased_only / always_4k opt-in until M4 sweep)",
+      "fallback": {
+        "entry": "4K route: off (<reason>)",
+        "behaviour": "Off or failed -> libplacebo scales straight to output (FallbackCatalog::Engaged(\"4K route\", ...))."
+      },
+      "upstream": [
+        "scaling.rebase",
+        "repair.texture_restore"
+      ],
+      "fingerprint": "ScalerPass kernel spec + HybridBlend law (single source of truth)",
+      "tests": {
+        "placeholder": [
+          "byte-identical with the slot off",
+          "zero GPU passes when off"
+        ],
+        "isolation": [
+          "1-D x2 port vs kit within 1 LSB"
+        ],
+        "contract": [
+          "processing size rule recomputed on output-profile change (vectors invalidated)",
+          "8K placeholder unit tests"
+        ],
+        "chain": [
+          "4K60 load at the 1080p60 shadow leg"
+        ]
+      },
+      "open_items": [
+        "confirm the downstream engine runs at arbitrary processing sizes (off = output size)"
+      ],
+      "decisions": [
+        "ADR-0007"
+      ],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {
+          "upscale_route": "off"
+        }
+      },
+      "zone": "front_end",
+      "movable": true
+    },
+    {
+      "id": "scaling.refine",
+      "name": "Refine net",
+      "unit": "scaling",
+      "side": "input",
+      "order": 110,
+      "status": "placeholder",
+      "hook_point": "prepass (VP NetRunner, once per source frame)",
+      "purpose": "ONE refine net at the end of the 4K route, trained to the truth: inputs = picture + continuous per-axis scale (sx, sy) + A-ran flag. Corrects the combined artifacts of the fixed 1-D chain. Per-axis C is dropped (harmful in round 1).",
+      "contract": {
+        "input": "planes at the processing size + sx, sy + A flag (+ path: re-based / native)",
+        "output": "same size and format; bounded residual",
+        "geometry": "active area, mirror pad",
+        "delay_share": "0 frames; target ~A-class 4K cost (~4 ms worst case before fp16/tile skip)",
+        "lookahead": "none"
+      },
+      "settings_keys": [],
+      "planned_keys": [
+        "refine_net"
+      ],
+      "tiers": "Upper only (Mid optional if cheap)",
+      "fallback": {
+        "entry": "Refine: bypassed (fingerprint mismatch / group underperforms / low latency)",
+        "behaviour": "Bypass per combination group; off in low latency unless a cheap variant exists."
+      },
+      "upstream": [
+        "scaling.route_4k",
+        "repair.encoding"
+      ],
+      "fingerprint": "A version + state, 1-D chain identity, texture restore/deband robustness, VP commit",
+      "tests": {
+        "placeholder": [
+          "byte-identical with the slot off",
+          "zero GPU passes when off"
+        ],
+        "isolation": [
+          "per combination group quality + MTF/HF energy/grain kept; no ringing"
+        ],
+        "contract": [
+          "fingerprint bypass shows under 'Fallbacks engaged'"
+        ],
+        "chain": [
+          "Upper preset at 24p/200 ms on the 3090"
+        ]
+      },
+      "open_items": [
+        "single net TOLD whether A ran vs two versions (owner: one told, if cost is identical) - decide from round 2",
+        "low-latency variant or rule"
+      ],
+      "decisions": [
+        "ADR-0008"
+      ],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {}
+      },
+      "zone": "front_end",
+      "movable": true
+    },
+    {
+      "id": "scaling.chroma_upscale",
+      "name": "Chroma upscale (placeholder)",
+      "unit": "scaling",
+      "side": "input",
+      "order": 120,
+      "status": "placeholder",
+      "hook_point": "prepass",
+      "purpose": "Reserve a VP-owned chroma upscale right after the input stages, in case libplacebo's chroma upscaling (chroma_upscaler auto / CfL) proves a compromise. When active, libplacebo must receive 4:4:4 and not re-upsample.",
+      "contract": {
+        "input": "luma + subsampled chroma (4:2:2 / 4:2:0) at the processing size",
+        "output": "2 planes: luma + full-resolution CbCr (4:4:4 in a 2-plane layout; barrier R4), at the processing size",
+        "geometry": "chroma siting respected; active area",
+        "delay_share": "0 frames",
+        "lookahead": "none"
+      },
+      "settings_keys": [
+        "chroma_upscaler",
+        "chroma_upscale_vp"
+      ],
+      "planned_keys": [],
+      "tiers": "not tiered until a component exists",
+      "fallback": {
+        "entry": "Chroma upscale: libplacebo (<reason>)",
+        "behaviour": "Off = libplacebo's chroma upscaler (today's behaviour)."
+      },
+      "upstream": [
+        "scaling.refine"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": [
+          "byte-identical with the slot off",
+          "zero GPU passes when off"
+        ],
+        "isolation": [
+          "CPU model: flat/BTB-WTW exact, siting at chroma sites, luma-correlated edge vs Catmull-Rom, 4:2:2, chroma-grain isolate within 5%, active picture bars",
+          "GPU vs CPU model within 0.02 codes on WARP (4:2:0 left/co-sited, 4:2:2, letterbox/pillarbox), off returns the frame, determinism"
+        ],
+        "contract": [
+          "libplacebo does not re-upsample when the slot outputs 4:4:4"
+        ],
+        "chain": []
+      },
+      "open_items": [
+        "VERIFY what libplacebo does with 4:2:2/4:2:0 chroma in our path (item 61)",
+        "interference with crop/A-lens/NLS, BTB/WTW, DV tunnel, subtitles"
+      ],
+      "decisions": [
+        "ADR-0011"
+      ],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {}
+      },
+      "zone": "front_end",
+      "movable": true
+    },
+    {
+      "id": "scaling.shared",
+      "name": "Shared scaler unit (ScalerPass)",
+      "unit": "scaling",
+      "side": "input",
+      "order": 125,
+      "status": "placeholder",
+      "hook_point": "host",
+      "purpose": "One shared separable scaler unit (ScalerPass + kernel table) that the scaling slots will call instead of each carrying its own copy (rule 20). Function-only today: nothing in the pipeline calls it yet, so it changes no picture.",
+      "contract": {
+        "input": "a texture and a destination size (any plane layout the caller names)",
+        "output": "a scaled texture, valid until the next Apply of that scaler slot",
+        "geometry": "per-axis ratios; ortho or polar kernels; siting per plane",
+        "delay_share": "0 frames",
+        "lookahead": "none"
+      },
+      "settings_keys": [],
+      "planned_keys": [],
+      "tiers": "not tiered: a library unit, no user setting",
+      "fallback": {
+        "entry": "Scaler pass: caller's own path (<reason>)",
+        "behaviour": "A failed pass returns false with LastError and the caller keeps its own path."
+      },
+      "upstream": [
+        "scaling.chroma_upscale"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": [
+          "byte-identical with no caller"
+        ],
+        "isolation": [
+          "ScalerPass model tests; GPU vs CPU model; migration identity vs AdaptiveDownscale faithful-ortho"
+        ],
+        "contract": [],
+        "chain": []
+      },
+      "open_items": [
+        "linear-light scaling refused until B1",
+        "antiring/polar reference gap",
+        "UPSC1-KERNEL-DUPLICATE (102b)"
+      ],
+      "decisions": [],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {}
+      },
+      "zone": "host",
+      "movable": false
+    },
+    {
+      "id": "motion.vector_delivery",
+      "name": "Vector delivery",
+      "unit": "motion",
+      "side": "processing",
+      "order": 130,
+      "status": "partial",
+      "hook_point": "host",
+      "purpose": "Hand source-size vectors to consumers at the processing size: PER-AXIS scaling (re-base/4K route give different x/y factors), mapping through crop/A-lens/NLS, and an optional +-1 px local refinement for precision consumers.",
+      "contract": {
+        "input": "vectors at source size + per-axis factors + geometry",
+        "output": "vectors in the consumer's coordinate space (scale x, scale y separately)",
+        "geometry": "source -> processing -> output, per axis",
+        "delay_share": "0 frames",
+        "lookahead": "none"
+      },
+      "settings_keys": [
+        "dejudder_even_rates",
+        "dejudder_strength",
+        "dejudder_strength_even",
+        "general_rate_fixes",
+        "motion_engine",
+        "motion_history_fixes",
+        "occlusion_mask",
+        "timing_continuity_fixes",
+        "vector_demand"
+      ],
+      "planned_keys": [],
+      "tiers": "follows motion.estimation",
+      "fallback": {
+        "entry": "motion: matcher (optical flow unavailable)",
+        "behaviour": "The sustained matcher delivery (MotionSegment::FallbackEntry) is listed. Invalid vectors at a discontinuity make every consumer take its no-motion form (by design, momentary, not a downgrade)."
+      },
+      "upstream": [
+        "motion.estimation",
+        "scaling.rebase",
+        "scaling.route_4k",
+        "scaling.geometry"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "per-axis scaling unit tests (VectorScale)"
+        ],
+        "contract": [
+          "sx != sy maps exactly; identity factors leave vectors unchanged"
+        ],
+        "chain": [
+          "single-axis re-base + de-judder"
+        ]
+      },
+      "open_items": [
+        "+-1 px refinement for temporal dither / scaler refinements / texture restore"
+      ],
+      "decisions": [
+        "ADR-0006"
+      ],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {}
+      },
+      "zone": "host",
+      "movable": false
+    },
+    {
+      "id": "motion.consumers",
+      "name": "Motion consumers",
+      "unit": "motion",
+      "side": "processing",
+      "order": 140,
+      "status": "built",
+      "hook_point": "prepass",
+      "purpose": "De-judder, hiccup repair, optional interpolation (exclusive with libplacebo smooth motion), and the temporal consumers (dither vectors, scaler refinements).",
+      "contract": {
+        "input": "pictures at the processing size + delivered vectors + validity",
+        "output": "the picture for this refresh's phase",
+        "geometry": "processing size",
+        "delay_share": "0 extra frames; uses the shared queue",
+        "lookahead": "de-judder pair (1), estimate-ahead (2), hiccup spare (1) - all degrade on a short queue"
+      },
+      "settings_keys": [
+        "cadence_class_fixes",
+        "dejudder_block_taper",
+        "dejudder_estimate_ahead",
+        "dejudder_even_rates",
+        "dejudder_frame_trust",
+        "dejudder_hold_feather_px",
+        "dejudder_hold_hysteresis",
+        "dejudder_landing_check",
+        "dejudder_motion_rolloff",
+        "dejudder_motion_scale_hi",
+        "dejudder_motion_scale_lo",
+        "dejudder_object_strength",
+        "dejudder_occlusion_fill",
+        "dejudder_pixel_trust",
+        "dejudder_pixel_trust_hi",
+        "dejudder_pixel_trust_lo",
+        "dejudder_roll_floor",
+        "dejudder_roll_hi",
+        "dejudder_roll_lo",
+        "dejudder_source_warp_filter",
+        "dejudder_strength",
+        "dejudder_strength_even",
+        "dejudder_taper_sad",
+        "dejudder_trust_scale",
+        "dejudder_warp_stage",
+        "dither_vectors",
+        "frame_mixer",
+        "general_rate_fixes",
+        "interpolation",
+        "interpolation_fallback",
+        "interpolation_fill_gaps",
+        "interpolation_grain",
+        "occlusion_mask",
+        "smooth_motion",
+        "source_class"
+      ],
+      "planned_keys": [],
+      "tiers": "Classic off .. Upper full",
+      "fallback": {
+        "entry": "motion consumers: <warp failed | rendered warp failed | interpolation failed>: the source frame is shown instead",
+        "behaviour": "Each consumer falls back as the vector rules say. Failed GPU passes (de-judder warp, rendered warp, interpolation) are listed while recent (FallbackCatalog::MotionConsumerFailures, 5 s hold; group D audit D3); the B3 entries \"entrance once fill\" / \"entrance once\" and \"look-ahead\" (short queue) as before."
+      },
+      "upstream": [
+        "motion.vector_delivery"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "DejudderWarp tests",
+          "InterpolationTimeline tests",
+          "PulldownDetector tests"
+        ],
+        "contract": [
+          "exclusive with libplacebo smooth motion by profile rules"
+        ],
+        "chain": [
+          "24p in 60 at 200 ms, 4/3/2 frames"
+        ]
+      },
+      "open_items": [
+        "KNOWN GAP (audit item 3): today the consumers run BEFORE the entrance (they warp native planes, then the entrance re-runs); fixed, not reorderable, and outside UpstreamKey until B3 lands",
+        "B3 (ADR-0024): warp the cached PROCESSED frame; hard gate with 9 real-clip acceptance criteria; default ON once accepted"
+      ],
+      "decisions": [
+        "ADR-0006",
+        "ADR-0024"
+      ],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {
+          "dejudder_strength": "0",
+          "dejudder_strength_even": "0",
+          "interpolation": "off",
+          "interpolation_fill_gaps": "off",
+          "occlusion_mask": "off",
+          "dejudder_source_warp_filter": "bilinear",
+          "interpolation_fallback": "hold"
+        }
+      },
+      "zone": "front_end",
+      "movable": false
+    },
+    {
+      "id": "scaling.geometry",
+      "name": "Geometry",
+      "unit": "scaling",
+      "side": "processing",
+      "order": 150,
+      "status": "built",
+      "hook_point": "libplacebo",
+      "purpose": "Crop/active picture, A-lens (anamorphic), NLS, zoom/viewport.",
+      "contract": {
+        "input": "processing-size picture + active area",
+        "output": "source and target rectangles for libplacebo; NLS hook",
+        "geometry": "defines output active size (feeds the processing-size rule)",
+        "delay_share": "0 frames",
+        "lookahead": "active-picture decisions use queued frames"
+      },
+      "settings_keys": [
+        "anamorphic_scale",
+        "nls",
+        "nls_active",
+        "nls_curve",
+        "nls_geometry",
+        "nls_protect",
+        "nls_sampling",
+        "nls_scale"
+      ],
+      "planned_keys": [],
+      "tiers": "not tiered",
+      "fallback": {
+        "entry": "Geometry: NLS safe fit (hook failure)",
+        "behaviour": "NLS failure redraws with the linear safe fit (already in code)."
+      },
+      "upstream": [
+        "input.source_analysis"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "NlsGeometryPolicy tests",
+          "AnamorphicPresentation tests"
+        ],
+        "contract": [
+          "active area propagated to every net slot"
+        ],
+        "chain": [
+          "A-lens/NLS + re-base + vectors"
+        ]
+      },
+      "open_items": [],
+      "decisions": [],
+      "origin": "mixed",
+      "original_pathway": {
+        "mode": "upstream form",
+        "settings": {
+          "nls_sampling": "bilinear"
+        }
+      },
+      "zone": "libplacebo",
+      "movable": false
+    },
+    {
+      "id": "scaling.output",
+      "name": "Output scaling (hybrid SSIM + D)",
+      "unit": "scaling",
+      "side": "processing",
+      "order": 160,
+      "status": "partial",
+      "hook_point": "libplacebo",
+      "purpose": "Scale to the output active size inside libplacebo: hybrid SSIM downscale (adaptive_w_base 0.2) with the optional D refine add-on; Lanczos fallback; polar retired.",
+      "contract": {
+        "input": "processing-size picture; D runs in the VP NetRunner inside AdaptiveDownscale's POST_KERNEL hook (light domain locked in its fingerprint, barrier R8)",
+        "output": "output-size picture (linear or gamma light per downscale_light)",
+        "geometry": "output active area",
+        "delay_share": "0 frames",
+        "lookahead": "none"
+      },
+      "settings_keys": [
+        "adaptive_downscale",
+        "adaptive_w_base",
+        "adaptive_edge_lo",
+        "adaptive_edge_hi",
+        "adaptive_grain_lo",
+        "adaptive_grain_hi",
+        "adaptive_grain_floor",
+        "adaptive_grain_smooth_ms",
+        "adaptive_grain_shadow_bias",
+        "adaptive_chroma_ssim",
+        "adaptive_grain_map",
+        "adaptive_grain_map_smooth_ms",
+        "adaptive_faithful",
+        "adaptive_upscale",
+        "adaptive_upscale_w_base",
+        "adaptive_upscale_superres_scale",
+        "downscale_light",
+        "upscale_light",
+        "ssim_bitrate_aware",
+        "ssim_bitrate_floor",
+        "cnn_residual_stabilise",
+        "sharp_residual_stabilise",
+        "ssim_residual_stabilise",
+        "residual_stabilise_grain_guard",
+        "fbo_float32",
+        "adaptive_motion",
+        "adaptive_motion_speed_lo",
+        "adaptive_motion_speed_hi",
+        "adaptive_motion_floor",
+        "adaptive_motion_smooth_ms",
+        "upscale_sharp",
+        "upscale_safe",
+        "upscale_sharp_antiring"
+      ],
+      "planned_keys": [
+        "hybrid_refine_d"
+      ],
+      "tiers": "Classic Lanczos; Low..Upper hybrid; Upper + D",
+      "fallback": {
+        "entry": "Output scaling: Lanczos (hybrid unavailable: <reason>)",
+        "behaviour": "SSIM shader missing -> Lanczos."
+      },
+      "upstream": [
+        "scaling.chroma_upscale",
+        "motion.consumers",
+        "scaling.geometry"
+      ],
+      "fingerprint": "D: hybrid shader identity + VP commit",
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "AdaptiveDownscale tests",
+          "D cost measured in VP first"
+        ],
+        "contract": [
+          "D counts only without sharpness/detail/grain loss"
+        ],
+        "chain": [
+          "pan shimmer test"
+        ]
+      },
+      "open_items": [
+        "D cost unknown in VP (PyTorch bound 35.8 ms at 4K)",
+        "D grain gate FAIL (0.75)"
+      ],
+      "decisions": [
+        "ADR-0012"
+      ],
+      "origin": "mixed",
+      "original_pathway": {
+        "mode": "upstream form",
+        "settings": {
+          "adaptive_downscale": "off",
+          "adaptive_upscale": "off",
+          "ssim_bitrate_aware": "off",
+          "downscale_light": "linear",
+          "fbo_float32": "off",
+          "ssim_residual_stabilise": "off",
+          "cnn_residual_stabilise": "off",
+          "sharp_residual_stabilise": "off",
+          "residual_stabilise_grain_guard": "off",
+          "adaptive_motion": "off",
+          "upscale_sharp": "lanczos3",
+          "upscale_safe": "catmull_rom",
+          "upscale_sharp_antiring": "0.5"
+        }
+      },
+      "zone": "libplacebo",
+      "movable": false
+    },
+    {
+      "id": "colour.tone_gamut",
+      "name": "Tone + gamut map",
+      "unit": "colour",
+      "side": "processing",
+      "order": 170,
+      "status": "built",
+      "hook_point": "libplacebo",
+      "purpose": "libplacebo tone/gamut mapping (keeps all of its colour science) OR, for low-end cards, the combined static HDR->SDR 3D LUT in the same slot.",
+      "contract": {
+        "input": "output-size picture in the source colour space",
+        "output": "picture in the target colour space (linear target light needed by LED compensation)",
+        "geometry": "output size",
+        "delay_share": "0 frames",
+        "lookahead": "peak detection (off keeps DTM off)"
+      },
+      "settings_keys": [
+        "tone_mapping",
+        "tone_mapping_tuning",
+        "gamut_mapping",
+        "peak_detection"
+      ],
+      "planned_keys": [
+        "combined_hdr_lut"
+      ],
+      "tiers": "Classic/Low may use the combined LUT; Mid/Upper libplacebo",
+      "fallback": {
+        "entry": "Tone map: libplacebo (combined LUT missing)",
+        "behaviour": "Missing/invalid combined LUT -> libplacebo tone mapping."
+      },
+      "upstream": [
+        "scaling.output"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "libplacebo gamut probe"
+        ],
+        "contract": [
+          "combined LUT must output linear light or teach compensation the display response (ADR-0013)"
+        ],
+        "chain": [
+          "LED + Stage 13 + LUT + black level combo"
+        ]
+      },
+      "open_items": [
+        "combined LUT vs LED compensation catch (decide when building the LUT option)"
+      ],
+      "decisions": [
+        "ADR-0013",
+        "ADR-0002",
+        "ADR-0016"
+      ],
+      "origin": "upstream",
+      "original_pathway": {
+        "mode": "as is",
+        "settings": {}
+      },
+      "zone": "libplacebo",
+      "movable": false
+    },
+    {
+      "id": "colour.dm_curve",
+      "name": "DV display mapping: curve",
+      "unit": "colour",
+      "side": "processing",
+      "order": 172,
+      "status": "built",
+      "hook_point": "LIBPLACEBO",
+      "purpose": "Stage dm.curve of the DV display-mapping split (built in CF-1 P3): the Dolby-style tone curve inside libplacebo's colour map, gated by this slot instead of colour.sdr_tone_shape.",
+      "contract": {
+        "input": "libplacebo colour-map input",
+        "output": "same domain",
+        "geometry": "processing size",
+        "delay_share": "0 frames (one libplacebo tone function)",
+        "lookahead": "none"
+      },
+      "settings_keys": ["dv_display_mapping", "dv_tone_mapping", "dv_l1_authority", "dv_l1_cie_y", "dv_l3_scene_min", "dv_l9_primaries", "dv_scene_refresh_reset", "dv_l5_bounds", "dv_ms_weight", "dv_resync_relatch"],
+      "planned_keys": [],
+      "tiers": "all tiers (libplacebo tone function)",
+      "fallback": {
+        "entry": "DV display mapping (curve): off (<reason>)",
+        "behaviour": "Off (slot switched off or Original pathway) = the configured libplacebo curve, nothing listed; a curve that cannot run lists \"DV tone mapping\" under Fallbacks engaged."
+      },
+      "upstream": [
+        "colour.tone_gamut"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": [
+          "byte-identical with the slot off",
+          "zero hooks when off"
+        ],
+        "isolation": [],
+        "contract": [
+          "slot off: no pass and no hook, pipeline byte-identical"
+        ],
+        "chain": []
+      },
+      "open_items": [
+        "DV display mapping (docs refs 125): phase P1 reserves the slot; the stage lands in a later phase"
+      ],
+      "decisions": [
+        "VP-V DV display mapping proposal (refs 125)"
+      ],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {}
+      },
+      "zone": "libplacebo",
+      "movable": false
+    },
+    {
+      "id": "colour.extended_range",
+      "name": "BTB/WTW preservation",
+      "unit": "colour",
+      "side": "processing",
+      "order": 175,
+      "status": "built",
+      "hook_point": "libplacebo",
+      "purpose": "Keep below-black and above-white codes through every conversion (owner rule: both kept in all cases). Cross-cutting: VP relabels the source and its hooks do the conversion.",
+      "contract": {
+        "input": "picture + source/target colour",
+        "output": "same, with BTB/WTW carried",
+        "geometry": "n/a",
+        "delay_share": "0 frames",
+        "lookahead": "none"
+      },
+      "settings_keys": [
+        "extended_range_more_cases"
+      ],
+      "planned_keys": [],
+      "tiers": "always on",
+      "fallback": {
+        "entry": "BTB/WTW: clipped (<reason>)",
+        "behaviour": "Hook failure or libplacebo frame mixing clips BTB (today log-only)."
+      },
+      "upstream": [
+        "colour.tone_gamut"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "ExtendedRange tests"
+        ],
+        "contract": [
+          "BTB/WTW probe codes identical with every output slot on and off"
+        ],
+        "chain": [
+          "chain gate BTB/WTW probes"
+        ]
+      },
+      "open_items": [],
+      "decisions": [
+        "ADR-0002"
+      ],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {
+          "preserve_extended_range": "off",
+          "extended_range_more_cases": "off"
+        }
+      },
+      "zone": "libplacebo",
+      "movable": false
+    },
+    {
+      "id": "colour.sdr_tone_shape",
+      "name": "SDR tone shape + DV trims",
+      "unit": "colour",
+      "side": "output",
+      "order": 200,
+      "status": "built",
+      "hook_point": "PRE_OUTPUT",
+      "purpose": "Delta 13's SDR tone shape and headroom, and the (non-certified) DV trims; first at PRE_OUTPUT.",
+      "contract": {
+        "input": "target-light picture at output size",
+        "output": "same domain",
+        "geometry": "output size",
+        "delay_share": "0 frames",
+        "lookahead": "none"
+      },
+      "settings_keys": [
+        "sdr_tone_shape",
+        "sdr_white_headroom",
+        "sdr_knee_start",
+        "sdr_knee_strength",
+        "sdr_contrast_recovery"
+      ],
+      "planned_keys": [],
+      "tiers": "not tiered",
+      "fallback": {
+        "entry": "DV tone mapping: <why>: bt2390[ + trims] | Dolby Vision trims: <state> | SDR tone shape: not applied (<why>)",
+        "behaviour": "A shader failure skips the stage; the Dolby-style curve falls back to bt2390 (+ the luminance trims). SDR tone shape entry: call site in WP-4's silent-fallbacks patch."
+      },
+      "upstream": [
+        "colour.tone_gamut"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "SdrToneShape tests",
+          "DolbyVisionTrims tests"
+        ],
+        "contract": [
+          "output encoding repair present when a PRE_OUTPUT hook runs"
+        ],
+        "chain": []
+      },
+      "open_items": [],
+      "decisions": [
+        "ADR-0002"
+      ],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {
+          "dv_trims": "off",
+          "dv_tone_mapping": "libplacebo",
+          "sdr_tone_shape": "off"
+        }
+      },
+      "zone": "output_hooks",
+      "movable": true
+    },
+    {
+      "id": "colour.dm_trims",
+      "name": "DV display mapping: trims",
+      "unit": "colour",
+      "side": "output",
+      "order": 205,
+      "status": "built",
+      "hook_point": "PRE_OUTPUT",
+      "purpose": "Stage dm.trims of the DV display-mapping split (built in CF-1 P3): the L8 / L2 trims at PRE_OUTPUT, after the SDR tone shape and before CAM16, gated by this slot instead of colour.sdr_tone_shape.",
+      "contract": {
+        "input": "target-light picture at output size",
+        "output": "same domain",
+        "geometry": "output size",
+        "delay_share": "0 frames (one PRE_OUTPUT hook)",
+        "lookahead": "none"
+      },
+      "settings_keys": ["dv_display_mapping", "dv_trims", "dv_l8_targets", "dv_l8_gamut_match", "dv_l254_trim_level", "dv_trims_ictcp_hue", "dv_trims_tone_chroma"],
+      "planned_keys": [],
+      "tiers": "all tiers (CPU-side selection; one hook)",
+      "fallback": {
+        "entry": "DV display mapping (trims): off (<reason>)",
+        "behaviour": "Off (slot switched off or Original pathway) = no trims, nothing listed; trims that cannot run list \"Dolby Vision trims\" under Fallbacks engaged."
+      },
+      "upstream": [
+        "colour.sdr_tone_shape"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": [
+          "byte-identical with the slot off",
+          "zero hooks when off"
+        ],
+        "isolation": [],
+        "contract": [
+          "slot off: no pass and no hook, pipeline byte-identical"
+        ],
+        "chain": []
+      },
+      "open_items": [
+        "DV display mapping (docs refs 125): phase P1 reserves the slot; the stage lands in a later phase"
+      ],
+      "decisions": [
+        "VP-V DV display mapping proposal (refs 125)"
+      ],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {}
+      },
+      "zone": "output_hooks",
+      "movable": false
+    },
+    {
+      "id": "colour.appearance",
+      "name": "Stage 13 appearance (CAM16)",
+      "unit": "colour",
+      "side": "output",
+      "order": 210,
+      "status": "built",
+      "hook_point": "PRE_OUTPUT",
+      "purpose": "CAM16 Stevens/Hunt appearance matching from reference to dim-screen conditions (static per viewing setup), replacing the manual gamma boost + saturation. Off by default; on after the i1Pro screen-white measurement.",
+      "contract": {
+        "input": "linear target RGB at output size",
+        "output": "same domain; BTB/WTW codes pass through unchanged",
+        "geometry": "output size",
+        "delay_share": "0 frames; a few dozen ALU ops per pixel",
+        "lookahead": "none"
+      },
+      "settings_keys": [
+        "appearance",
+        "appearance_honour_l11",
+        "appearance_room",
+        "appearance_screen_white_measured",
+        "appearance_screen_white_nits",
+        "appearance_strength",
+        "dv_l11_whitepoint"
+      ],
+      "planned_keys": [],
+      "tiers": "every tier when on (cost ~0)",
+      "fallback": {
+        "entry": "Colour appearance (shader missing: shaders\\vp_cam16_appearance.glsl did not load)",
+        "behaviour": "Failure -> off, previous gamma boost/saturation restored."
+      },
+      "upstream": [
+        "colour.sdr_tone_shape"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": [
+          "byte-identical with the slot off",
+          "zero hooks when off"
+        ],
+        "isolation": [
+          "identity at equal conditions; reference CAM16 grey ramp / primaries / skin; monotonic J; hue within 1 degree"
+        ],
+        "contract": [
+          "BTB/WTW probe codes identical on and off"
+        ],
+        "chain": [
+          "constant output across synthetic LED dimming with compensation on"
+        ]
+      },
+      "open_items": [
+        "one owner per correction with the ambient light sensor (no double correction)"
+      ],
+      "decisions": [
+        "ADR-0014"
+      ],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {
+          "appearance": "off",
+          "appearance_room": "cinema"
+        }
+      },
+      "zone": "output_hooks",
+      "movable": true
+    },
+    {
+      "id": "drive.led_measure",
+      "name": "LED measurement",
+      "unit": "drive",
+      "side": "output",
+      "order": 220,
+      "status": "built",
+      "hook_point": "PRE_OUTPUT",
+      "purpose": "Measure the picture's light (pre-compensation content, after Stage 13) for the LED drive; peaks picture-only, full coverage.",
+      "contract": {
+        "input": "target-light picture at output size",
+        "output": "unchanged picture + measurement readback",
+        "geometry": "picture area only (bars excluded)",
+        "delay_share": "LED latency ~80 ms (time-based, inside the queue)",
+        "lookahead": "LED look-ahead (ms-based)"
+      },
+      "settings_keys": [
+        "apl_persist_ms",
+        "apl_weights",
+        "fade_min_slope",
+        "fade_ms",
+        "highlight_percentile",
+        "highlight_persist_ms",
+        "led_highlight_grain_suppress",
+        "led_lookahead_ms",
+        "led_peak_full_coverage",
+        "led_picture_only",
+        "lookahead",
+        "script_highlight_code",
+        "script_lookahead"
+      ],
+      "planned_keys": [],
+      "tiers": "not tiered",
+      "fallback": {
+        "entry": "LED measurement (<reason>; the LED follows the last statistics)",
+        "behaviour": "Compensate holds the LED at full drive while its measurement is off (slot off or the pass disabled by libplacebo): 'LED drive (held at full: measurement off (...))' (owner 2026-10-25). Readbacks late or frames not measured: the controllers keep the last statistics, shown as 'LED measurement (...)'."
+      },
+      "upstream": [
+        "colour.appearance"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "LedMeasurement tests",
+          "LED correlation harness"
+        ],
+        "contract": [
+          "measures after Stage 13, before compensation",
+          "picture-only masks (Dynamic Drive adapter tests)"
+        ],
+        "chain": [
+          "LED + subtitles at a 2-frame queue"
+        ]
+      },
+      "open_items": [],
+      "decisions": [
+        "ADR-0013"
+      ],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {
+          "[led_drive.*] enabled": "false (host LED config; the renderer also drops the hook)"
+        }
+      },
+      "zone": "output_hooks",
+      "movable": true
+    },
+    {
+      "id": "drive.led_compensation",
+      "name": "LED compensation (adaptive gamma)",
+      "unit": "drive",
+      "side": "output",
+      "order": 230,
+      "status": "built",
+      "hook_point": "PRE_OUTPUT",
+      "purpose": "Compensate the picture for the LED drive change so content light stays constant; CNTR never above need.",
+      "contract": {
+        "input": "target-light picture",
+        "output": "compensated picture (BTB/WTW passthrough parameters)",
+        "geometry": "output size",
+        "delay_share": "aligned to the LED latency",
+        "lookahead": "LED look-ahead"
+      },
+      "settings_keys": [
+        "adaptive_gamma",
+        "cut_threshold",
+        "gamma_boost",
+        "intent_black",
+        "led_drive",
+        "shadow_lift_ansi"
+      ],
+      "planned_keys": [],
+      "tiers": "not tiered",
+      "fallback": {
+        "entry": "LED drive (held at full: picture compensation unavailable (<reason>))",
+        "behaviour": "Compensation unavailable (shader not loaded, disabled by libplacebo, or slot off) -> compensate holds the LED at full drive (led_ceiling); script mode is not held. A configured gamma boost that cannot apply shows 'gamma boost (not applied: ...)'."
+      },
+      "upstream": [
+        "drive.led_measure"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "LED compensation shader tests",
+          "LedController tests",
+          "Dynamic Drive adapter tests"
+        ],
+        "contract": [
+          "CNTR never above need",
+          "compensation unavailable holds full drive, visibly"
+        ],
+        "chain": [
+          "LED + Stage 13 + LUT + black level"
+        ]
+      },
+      "open_items": [],
+      "decisions": [
+        "ADR-0013"
+      ],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {
+          "[led_drive.*] enabled": "false (host LED config; the renderer also drops the hook)"
+        }
+      },
+      "zone": "output_hooks",
+      "movable": true
+    },
+    {
+      "id": "drive.black_level",
+      "name": "Black level correction",
+      "unit": "drive",
+      "side": "output",
+      "order": 240,
+      "status": "placeholder",
+      "hook_point": "PRE_OUTPUT",
+      "purpose": "Compensate the projector black floor as LED/CNTR change (delta 11 toe / ANSI lift interplay), after compensation, before the calibration LUT.",
+      "contract": {
+        "input": "compensated target-light picture + current LED/CNTR state",
+        "output": "same domain",
+        "geometry": "output size",
+        "delay_share": "aligned to the LED latency",
+        "lookahead": "none"
+      },
+      "settings_keys": [],
+      "planned_keys": [
+        "black_level_correction"
+      ],
+      "tiers": "not tiered",
+      "fallback": {
+        "entry": "Black level: off (<reason>)",
+        "behaviour": "Off = pass-through."
+      },
+      "upstream": [
+        "drive.led_compensation"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": [
+          "byte-identical with the slot off",
+          "zero hooks when off"
+        ],
+        "isolation": [],
+        "contract": [
+          "dark-hair scene check"
+        ],
+        "chain": []
+      },
+      "open_items": [
+        "design not yet specified beyond the position"
+      ],
+      "decisions": [
+        "ADR-0013"
+      ],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {}
+      },
+      "zone": "output_hooks",
+      "movable": true
+    },
+    {
+      "id": "output.calibration_lut",
+      "name": "Projector calibration LUT",
+      "unit": "output",
+      "side": "output",
+      "order": 250,
+      "status": "partial",
+      "hook_point": "PRE_OUTPUT",
+      "purpose": "The LAST colour op: SDR target -> projector codes, applied BY VP at the end of its PRE_OUTPUT hooks, after LED compensation and black level (calibration_lut_stage vp). The default is still libplacebo's target LUT, which runs BEFORE VP's hooks (wrong order).",
+      "contract": {
+        "input": "final target-light picture",
+        "output": "projector codes",
+        "geometry": "output size",
+        "delay_share": "0 frames",
+        "lookahead": "none"
+      },
+      "settings_keys": [
+        "calibration_lut_bt2020",
+        "calibration_lut_bt709",
+        "calibration_lut_enabled",
+        "calibration_lut_input_transfer",
+        "calibration_lut_p3_d65",
+        "calibration_lut_stage"
+      ],
+      "planned_keys": [
+        "calibration_lut_reload"
+      ],
+      "tiers": "not tiered",
+      "fallback": {
+        "entry": "calibration LUT (the VP stage failed; libplacebo's target LUT (before the LED compensation))",
+        "behaviour": "The VP stage fails: the LUT runs as libplacebo's target LUT (the old order, before the LED compensation) for the renderer instance. A LUT dropped after a libplacebo render error engages the same id (no projector LUT for the renderer instance)."
+      },
+      "upstream": [
+        "drive.black_level"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": [
+          "byte-identical while the VP stage is off (libplacebo LUT path unchanged)"
+        ],
+        "isolation": [
+          "LibplaceboDisplayLut tests"
+        ],
+        "contract": [
+          "applied after LED compensation"
+        ],
+        "chain": [
+          "BTB/WTW probes with the LUT"
+        ]
+      },
+      "open_items": [
+        "the VP stage (calibration_lut_stage vp) is built; open: its GPU test, the OutputEncodingRepair check, switching the default after measurement (LED measurement then sees target light, not projector codes)",
+        "calibration_lut_reload (auto = VP's file probe | apply = Bill's explicit Apply; the Original pathway selects apply): the policy is in CalibrationLutHostPolicy.h; wire the key with the Bill merge (WP-21) and the settings readers (WP-18)"
+      ],
+      "decisions": [
+        "ADR-0013"
+      ],
+      "origin": "mixed",
+      "original_pathway": {
+        "mode": "upstream form",
+        "settings": {
+          "calibration_lut_stage": "libplacebo"
+        }
+      },
+      "zone": "output_hooks",
+      "movable": true
+    },
+    {
+      "id": "output.dither",
+      "name": "Dither / sigma-delta",
+      "unit": "output",
+      "side": "output",
+      "order": 260,
+      "status": "built",
+      "hook_point": "OUTPUT",
+      "purpose": "Quantise last for the 8-bit FL35 link: temporal sigma-delta (with vectors) or libplacebo dither; 12-bit / DV output paths later.",
+      "contract": {
+        "input": "projector codes in float",
+        "output": "link bit depth codes",
+        "geometry": "output size",
+        "delay_share": "0 frames",
+        "lookahead": "none"
+      },
+      "settings_keys": [
+        "temporal_dither",
+        "dithering",
+        "dither_vectors",
+        "dither_grain_tolerance_scale",
+        "output_segments_merged",
+        "dither_need"
+      ],
+      "planned_keys": [],
+      "tiers": "Classic libplacebo dither; Low..Upper sigma-delta",
+      "fallback": {
+        "entry": "Dither: libplacebo (sigma-delta dropped: <reason>)",
+        "behaviour": "Unsupported code domain drops the sigma-delta (logged)."
+      },
+      "upstream": [
+        "output.calibration_lut"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "SigmaDeltaDomain tests",
+          "SegmentRunnerTests.DitherSlotOffRemovesTheSigmaDelta (switch honoured: output.dither off submits no sigma-delta)",
+          "SegmentRunnerTests.DitherFallbackOnlyForDomainOrShaderNotForSlotOff"
+        ],
+        "contract": [
+          "the quantiser is the last OUTPUT hook"
+        ],
+        "chain": []
+      },
+      "open_items": [],
+      "decisions": [],
+      "origin": "mixed",
+      "original_pathway": {
+        "mode": "upstream form",
+        "settings": {
+          "temporal_dither": "libplacebo",
+          "output_segments_merged": "off"
+        }
+      },
+      "zone": "quantise",
+      "movable": false
+    },
+    {
+      "id": "output.presentation",
+      "name": "Presentation",
+      "unit": "output",
+      "side": "output",
+      "order": 270,
+      "status": "built",
+      "hook_point": "present",
+      "purpose": "Swapchain, refresh, render-ahead (inside the delay budget), subtitle placement, transient confirmations (no always-on OSD).",
+      "contract": {
+        "input": "final frame",
+        "output": "display",
+        "geometry": "display mode",
+        "delay_share": "render-ahead counted inside the fixed delay",
+        "lookahead": "render-ahead"
+      },
+      "settings_keys": [
+        "dejudder_gate",
+        "render_ahead",
+        "render_ahead_queue_credit",
+        "render_ahead_utilisation",
+        "repeat_render_reuse"
+      ],
+      "planned_keys": [],
+      "tiers": "not tiered",
+      "fallback": {
+        "entry": "presentation: open loop: no display statistics, estimated rate / de-judder held: display rate not known",
+        "behaviour": "Window / iGPU panel without DXGI statistics -> render-ahead open loop on an estimated rate (entry from FallbackCatalog::Presentation, wired by WP-4's silent-fallbacks patch; log-only until it lands)."
+      },
+      "upstream": [
+        "output.dither"
+      ],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "RenderAheadPolicy tests",
+          "AlphaPresentationTelemetry tests",
+          "PresenterExtensionTests (src/VP-V/modules/output/presentation/tests/, the seam handlers)"
+        ],
+        "contract": [
+          "render-ahead at 24p fits 200 ms"
+        ],
+        "chain": [
+          "delay gate"
+        ]
+      },
+      "open_items": [],
+      "decisions": [
+        "ADR-0003"
+      ],
+      "origin": "mixed",
+      "original_pathway": {
+        "mode": "upstream form",
+        "settings": {
+          "render_ahead": "off",
+          "repeat_render_reuse": "off"
+        }
+      },
+      "zone": "present",
+      "movable": false
+    },
+    {
+      "id": "drive.projector_control",
+      "name": "Projector control",
+      "unit": "drive",
+      "side": "control",
+      "order": 900,
+      "status": "built",
+      "hook_point": "host",
+      "purpose": "RS-232 projector driver: LED (LPW1) + CNTR commands, script intent / internal script / compensate modes, latency timing.",
+      "contract": {
+        "input": "LED drive decisions",
+        "output": "serial commands",
+        "geometry": "n/a",
+        "delay_share": "led_latency_ms aligns commands with the picture",
+        "lookahead": "LED look-ahead"
+      },
+      "settings_keys": [
+        "projector"
+      ],
+      "planned_keys": [],
+      "tiers": "not tiered",
+      "fallback": {
+        "entry": "projector (not connected: <error>; LED drive off (dry run))",
+        "behaviour": "No serial projector (or another process owns the port) -> dry run: the LED is not driven and the picture is not compensated."
+      },
+      "upstream": [],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "BarcoAsciiDriver tests",
+          "LedDriveArbiter tests"
+        ],
+        "contract": [
+          "dry run engages the projector fallback (DynamicDriveAdapterTests)"
+        ],
+        "chain": []
+      },
+      "open_items": [
+        "separate CNTR latency if measured different (phone slow-mo)"
+      ],
+      "decisions": [],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {
+          "[led_drive.*] enabled": "false (or command_source: none)"
+        }
+      },
+      "zone": "host",
+      "movable": false
+    },
+    {
+      "id": "control.net_runtime",
+      "name": "Net runtime + fingerprints",
+      "unit": "control",
+      "side": "control",
+      "order": 910,
+      "status": "placeholder",
+      "hook_point": "host",
+      "purpose": "VP-side NetRunner: executes the exporter's mpv-format passes on VP-owned textures via pl_dispatch (fp16 intermediates by default), in the front end and inside the hybrid scaler's POST_KERNEL hook; loads net packages, checks fingerprints (label schema, pass order, intermediate format, upstream versions/states, VP commit) and bypasses on mismatch with a visible entry.",
+      "contract": {
+        "input": "net packages (shader + parameters + fingerprint)",
+        "output": "hooks/passes for repair.encoding, scaling.refine, scaling.output D",
+        "geometry": "n/a",
+        "delay_share": "n/a",
+        "lookahead": "n/a"
+      },
+      "settings_keys": [],
+      "planned_keys": [
+        "nets_enabled"
+      ],
+      "tiers": "n/a",
+      "fallback": {
+        "entry": "Nets: bypassed (<net>: <reason>)",
+        "behaviour": "Mismatch/missing -> bypass that net only."
+      },
+      "upstream": [],
+      "fingerprint": "defines the fingerprint format",
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "fingerprint match/mismatch unit tests"
+        ],
+        "contract": [],
+        "chain": []
+      },
+      "open_items": [
+        "rgba32f vs fp16 intermediates (fp16 preferred where quality allows)"
+      ],
+      "decisions": [
+        "ADR-0008"
+      ],
+      "origin": "vp",
+      "original_pathway": {
+        "mode": "off",
+        "settings": {}
+      },
+      "zone": "host",
+      "movable": false
+    },
+    {
+      "id": "control.diagnostics",
+      "name": "Status, fallbacks + diagnostics",
+      "unit": "control",
+      "side": "control",
+      "order": 920,
+      "status": "partial",
+      "hook_point": "host",
+      "purpose": "One 'Fallbacks engaged: (list)' heading in the Ctrl+I overlay, Config status and the Ctrl+Alt+D bundle; crash state ring; logs.",
+      "contract": {
+        "input": "fallback events from every slot",
+        "output": "status lines + one-time transient notices",
+        "geometry": "n/a",
+        "delay_share": "n/a",
+        "lookahead": "n/a"
+      },
+      "settings_keys": [
+        "state_report",
+        "raw_capture",
+        "auto_report",
+        "report_thumbnail",
+        "intent_display"
+      ],
+      "planned_keys": [],
+      "tiers": "n/a",
+      "fallback": {
+        "entry": null,
+        "behaviour": "Owns the format: 'Fallbacks engaged: none' when clean."
+      },
+      "upstream": [],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "FallbackRegistry unit tests"
+        ],
+        "contract": [
+          "every slot's fallback entry reaches the overlay, Config status and Ctrl+Alt+D"
+        ],
+        "chain": []
+      },
+      "open_items": [
+        "audit all log-only fallbacks (item 45)",
+        "reuse the FallbackRegistry built on fix/r6-baseline (barrier R5); do not duplicate"
+      ],
+      "decisions": [
+        "ADR-0001"
+      ],
+      "origin": "mixed",
+      "original_pathway": {
+        "mode": "upstream form",
+        "settings": {}
+      },
+      "zone": "host",
+      "movable": false
+    },
+    {
+      "id": "control.config",
+      "name": "Config + tiers",
+      "unit": "control",
+      "side": "control",
+      "order": 930,
+      "status": "partial",
+      "hook_point": "host",
+      "purpose": "Per-unit Classic/Low/Mid/Upper tier sliders + global, toggles listed beneath, unbuilt slots shown as 'not yet implemented'; settings preview exe.",
+      "contract": {
+        "input": "slots.json + config schema",
+        "output": "Config UI + validated settings",
+        "geometry": "n/a",
+        "delay_share": "n/a",
+        "lookahead": "n/a"
+      },
+      "settings_keys": [],
+      "planned_keys": [],
+      "tiers": "n/a",
+      "fallback": {
+        "entry": null,
+        "behaviour": "n/a"
+      },
+      "upstream": [],
+      "fingerprint": null,
+      "tests": {
+        "placeholder": null,
+        "isolation": [
+          "ConfigFileTests",
+          "ConfigEditorWindowTests"
+        ],
+        "contract": [
+          "every planned key exists once the settings agent lands"
+        ],
+        "chain": []
+      },
+      "open_items": [
+        "settings reference guide (item 54)"
+      ],
+      "decisions": [
+        "ADR-0015"
+      ],
+      "origin": "mixed",
+      "original_pathway": {
+        "mode": "upstream form",
+        "settings": {
+          "intent_content": "off",
+          "intent_motion": "off",
+          "intent_display": "off",
+          "intent_black": "off",
+          "ambient_adapt": "off"
+        }
+      },
+      "zone": "host",
+      "movable": false
+    }
+  ]
+}
