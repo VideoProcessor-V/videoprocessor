@@ -42,6 +42,7 @@ namespace ConfigEditorPlacement
 
 class ConfigEditorWindow final : public QMainWindow
 {
+    friend struct VpvConfigEditorAccess; // VPV-HOOK
 public:
     struct Target
     {

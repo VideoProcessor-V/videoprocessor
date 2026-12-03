@@ -1,0 +1,303 @@
+#pragma once
+
+#include <VP-V/core/FallbackStatus.h>
+#include <VP-V/modules/motion/estimation/VectorDemand.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+// The "Fallbacks engaged" entries of the renderer's automatic downgrades, built in ONE place
+// (module findings 2026-10-24, the silent-fallbacks batch; ADR-0001 no silent fallbacks).
+//
+// Why: the review of the blocked modules found the sigma-delta drop, BTB/WTW clipping, the
+// debander failing, the optical-flow engine failing, open-loop presentation, a failed refresh
+// switch and more reaching only the log. The rule "host = call sites only" keeps the renderer to
+// one line per site: it passes the facts it already has to a builder here and hands the result
+// to Sync(), which engages or releases the entry. The wording, the stable ids and the decision
+// of WHEN an entry is engaged live here and are CPU-tested (src/VP-V/tests/FallbackCatalogTests.cpp).
+//
+// Each builder returns a Decision for exactly one id: engaged with a reason, or released. Ids are
+// stable short names (the GUI's one-time notice keys on them); reasons say what runs instead.
+// Pure C++14 (bodies in core/FallbackCatalog.cpp; no Windows, no clock): shared by the renderer DLL, the EXE and tests.
+namespace FallbackCatalog
+{
+	struct Decision
+	{
+		std::string id;
+		bool engaged = false;
+		std::string reason;
+	};
+
+	inline Decision Released(const char* id) {
+		Decision d;
+		d.id = id;
+		return d;
+	}
+	inline Decision Engaged(const char* id, const std::string& reason)
+	{
+		Decision d;
+		d.id = id;
+		d.engaged = true;
+		d.reason = reason;
+		return d;
+	}
+
+	// Applies a decision; true when the heading changed (the caller logs the new heading once).
+	inline bool Sync(FallbackStatus::Registry& registry, const Decision& decision)
+	{
+		return decision.engaged ? registry.Engage(decision.id, decision.reason) : registry.Release(decision.id);
+	}
+
+	// ---- input.source_resolution: a held re-base (SID r2) ----------------------------------------
+	Decision SourceResolutionHeld(const std::string& note);
+
+	// ---- input.source_analysis: source_geometry_detect named unknown entries (SID r2) -----------
+	Decision GeometryDetectUnknown(const std::string& unknownIds);
+
+	// ---- output.dither: dither need (dither_need = auto) ----------------------------------------
+	Decision DitherNeed(bool requested, const std::string& missing);
+	Decision DitherNeedInactive(bool requested, const std::string& reason);
+
+	// ---- output.dither --------------------------------------------------------------------------
+	enum class DitherDrop
+	{
+		None,                // the sigma-delta runs
+		UnsupportedDomain,   // the target is not an 8- or 10-bit code domain (hook removed)
+		ShaderNotLoaded,     // the shader file did not load or parse
+		DisabledByLibplacebo // libplacebo disabled the hook at runtime
+	};
+	Decision Dither(bool requested, DitherDrop drop, const std::string& detail = std::string());
+
+	// ---- output.dither: where the sigma-delta's block vectors come from (W2-C8) -----------------------
+	Decision DitherVectorsMatcherField(bool recent);
+	Decision DitherVectorsOnDemand(bool recent);
+	Decision DitherVectorsOwnSearch(bool recent, const std::string& why);
+	Decision DitherVectorsUnvalidated(bool recent);
+	Decision DitherMotionCompensationOff(bool recent, const std::string& why);
+
+	// ---- colour.extended_range (ADR-0002) -------------------------------------------------------
+	enum class BtbWtwClip
+	{
+		None,           // BTB and WTW both carried
+		HookFailed,     // libplacebo disabled the carry hook (latched for the session)
+		FrameMixing,    // a late restore cannot follow libplacebo's frame mix (ForTemporal)
+		MixClipsBtb     // libplacebo smooth motion: mixed refreshes clip BTB (WTW kept)
+	};
+	Decision BtbWtw(bool preserveRequested, BtbWtwClip clip, const std::string& detail = std::string());
+
+	// ---- scaling.rebase -------------------------------------------------------------------------
+	struct RebaseFactors { double x = 1.0; double y = 1.0; };
+	RebaseFactors EffectiveRebaseFactors(bool rebaseRuns, double factorX, double factorY);
+	Decision RebasePaused(bool paused, double pauseSeconds, const std::string& error);
+	Decision RebaseExtraNative(const std::string& error);
+	Decision DetailPulseFailed(bool failed, const std::string& error);
+	Decision TextureRestoreFailed(bool failed, const std::string& error);
+	Decision SceneJudgeUnavailable(const char* module, bool unavailable, const std::string& why);
+	Decision CustomHooksNotLoaded(const std::vector<std::string>& names);
+
+	// ---- repair.deband --------------------------------------------------------------------------
+	struct DebandPlan
+	{
+		bool libplaceboYields = false;   // keep libplacebo's deband off for this frame (as configured)
+		Decision fallback;
+	};
+	DebandPlan PlanDeband(bool vpRequested, bool slotRuns, bool vpFailed, bool dvTunnelPicture,
+		const std::string& error = std::string());
+	Decision VpDeband(bool vpActive, bool libplaceboYieldsToVp, bool slotRuns, bool vpFailed,
+		bool dvTunnelPicture, const std::string& error = std::string());
+
+	// ---- motion.estimation ----------------------------------------------------------------------
+	enum class NoPairCause : unsigned char
+	{
+		None,
+		Deliberate,            // motion_ahead_frames is 0 or the low-latency path runs without look-ahead
+		ProducerNotRunning,    // wanted but not started / stopped: `error` carries the producer's real reason
+		SizeMismatch,          // a pair was computed but not at the matcher's search size
+		Missing,               // the producer runs but had no pair for these frames (short queue, a gap, a resync)
+		// W2-C5b: the on-demand request (VectorEngine::RequestPair / AwaitPair; OnDemandEstimate.h) did not deliver a pair in time.
+		OnDemandLate,          // asked, but not answered within the frame budget (or the asker gave up): the matcher ran instead
+		OnDemandUnavailable,   // asked, but the producer was not running / stopping / restarting, or the request was refused or failed
+		OnDemandNoBudget,      // not asked: no time left in this frame for an engine run
+		OnDemandUncached,      // not asked: a frame's luma analysis was not cached at the dequeue (the hook never decodes; low latency)
+	};
+	const char* NoPairNote(NoPairCause cause);
+	Decision Motion(bool opticalFlowRequested, bool engineFailed, bool aheadProducerStopped,
+		const std::string& error = std::string(), NoPairCause noPair = NoPairCause::None);
+	Decision TdMotionSource(bool sustainedAbsent, const std::string& why);
+	Decision ComposedVectors(bool engaged, const std::string& text);
+	std::string NvofTemporalHintsText(bool cameraActive, bool inForce, bool cameraOn, bool otherOn);
+	Decision NvofTemporalHints(bool cameraActive, bool inForce, bool cameraOn, bool otherOn);
+	Decision MotionEnginePressure(bool pressured);
+	Decision MotionEngine(const VectorDemand::MotionEngineStatus& st);
+
+	// W2-C1: the entry synced every frame, rebuilt only when what it says changes (state, reasons, leading reason, affected).
+	struct MotionEngineEntry
+	{
+		const Decision& For(const VectorDemand::MotionEngineStatus& st);
+		Decision decision;
+		VectorDemand::MotionEngineState state = VectorDemand::MotionEngineState::Off;
+		VectorDemand::MotionEngineReason reason = VectorDemand::MotionEngineReason::None;
+		unsigned reasons = 0, affected = 0;
+		bool valid = false;
+	};
+
+	struct SnapshotLeaseNotes
+	{
+		unsigned long long seenReads = 0;
+		unsigned long long lastLostMs = 0;
+		Decision Note(unsigned long long nowMs, unsigned long long reads, unsigned long long holdMs = 5000);
+	};
+
+	Decision NvofSessions(int mostOnOneGpu, unsigned long long violations);
+	Decision MotionLookaheadCapped(bool capped, int cap, int asked = 0);
+	Decision VectorProducer(bool wanted, bool recovering, unsigned stops, const std::string& error = std::string());
+	Decision VectorProducerBehind(bool wanted, bool behind, double serviceMs, double periodMs, unsigned long long lateSkips = 0); Decision MotionAheadP1Deferral(bool bypassed, uint64_t seq = 0, unsigned long long passes = 0);
+
+	// ---- look-ahead workers (bug hunt 31 H3) ----------------------------------------------------
+	struct LookAheadFailures
+	{
+		const char* id = "look-ahead";
+		const char* without = "frames skipped";
+		unsigned long long failures = 0;
+		unsigned goodSince = 0;
+		bool engaged = false;
+		std::string what;
+		LookAheadFailures(const char* idIn, const char* withoutIn) : id(idIn), without(withoutIn) {}
+		Decision Note(bool failed, const std::string& whatIn = std::string(), unsigned releaseAfterGood = 8);
+	};
+	LookAheadFailures MotionAheadWorker();
+	LookAheadFailures SourceResolutionWorker();
+	LookAheadFailures PreEstimateHookFailures();
+
+	// ---- control.diagnostics: diagnostic overrides (bug hunt 39 #6) -----------------------------
+	Decision DiagnosticOverrides(const std::vector<std::string>& names);
+
+	// ---- motion.consumers -----------------------------------------------------------------------
+	bool IsMotionConsumerGpuFailure(const char* failure);
+	struct MotionConsumerFailures
+	{
+		unsigned long long count = 0;
+		unsigned long long lastFailureMs = 0;
+		std::string what;
+		Decision Note(unsigned long long nowMs, const char* failure, unsigned long long holdMs = 5000);
+		Decision Current(unsigned long long nowMs, unsigned long long holdMs = 5000) const;
+	};
+
+	// ---- output.presentation --------------------------------------------------------------------
+	Decision Presentation(bool openLoop, bool dejudderHeldNoDisplayRate, const std::string& detail = std::string());
+	Decision RefreshRate(bool switchWanted, double inputHz, double keptHz, const std::string& why);
+
+	// ---- the handed-off log-only sites (module findings 2026-10-24, part 1 item 2) ---------------
+	Decision CalibrationLutDropped(bool dropped, const std::string& error);
+	Decision CalibrationPatchFullField(bool fullField, const std::string& why);
+	Decision OcclusionMaskDisabled(bool disabled);
+	Decision OutputRangeComposed(bool composed, const std::string& reason);
+	Decision OutputRequestRejected(bool rejected, const std::string& requested, const std::string& reason);
+	Decision GeometrySafeFit(bool safeFit);
+	enum class SubtitleLoss { None, CueDropped, JobsDropped, WorkerError };
+	Decision SubtitleDetection(SubtitleLoss loss);
+	Decision SdrToneShape(bool requested, bool applied, const std::string& why);
+	Decision CalibrationLutDisplayMapping(bool vpStageForMapping);
+	Decision DvDisplayMappingContainer(bool unsupported, const std::string& container);
+	Decision AppearanceShader(bool missing, const std::string& path = "shaders\\vp_cam16_appearance.glsl");
+	Decision RoomLightSensor(bool held, bool decaying, bool missing);
+	Decision AppearanceL11Reference(bool ignored);
+	Decision AmbientAdaptReplaced(bool replaced);
+	Decision GammaBoostReplaced(bool replaced);
+	Decision SaturationReplaced(bool replaced, int configured);
+	Decision AppearanceCalibrationLut(bool conflict);
+	Decision AppearanceOutputTransfer(bool unsupported);
+	Decision AppearanceLut(bool fallback, const std::string& reason = std::string());
+	Decision OutputScaling(bool adaptiveRequested, unsigned long long newFailures, bool ssimShaderMissing);
+	Decision OutputScalingUpscale(bool requested, bool failureHeld, const std::string& scalerError, bool motionFloor,
+		const std::string& motionCause);
+	Decision NativeReadback(unsigned liveWithoutFence, unsigned long long copiesIssuedLate, unsigned long long signalsRefused = 0,
+		unsigned long long framesNotEnded = 0);
+	Decision EarlyUpload(bool requested, bool open, const std::string& error);
+
+	struct EarlyUploadRenderUploads
+	{
+		static constexpr double kShare = 0.05;
+		static constexpr unsigned long long kMinFrames = 2;
+		unsigned long long windowStartMs = 0, lastNoteMs = 0;
+		unsigned long long frames = 0, late = 0, noSlot = 0, waited = 0;   // the current window
+		bool started = false;
+		Decision last = Released("early upload frames");
+		Decision Note(unsigned long long nowMs, bool isLate, bool isNoSlot, bool isWaited, unsigned long long windowMs = 2000);
+		Decision Current(unsigned long long nowMs, unsigned long long windowMs = 2000);
+	};
+
+	// ---- motion.estimation: Vector engine on demand ---------------------------------------------
+	Decision VectorEngine(const VectorDemand::Decision& demand);
+	Decision VectorEngineProducer(bool sizeSkipSustained);
+	Decision VectorEngineGlobal(bool sustainedMiss);
+
+	// ---- core: the shared seal (FrameSeal / AnalysisLane external-seal mode) ----------------------
+	Decision ResyncSeal(unsigned long long frameMisses, unsigned lateProviders, unsigned rejectedReaders = 0);
+
+	// ---- input.signal: resync storm hold (G8 / D4) ----------------------------------------------
+	Decision ResyncStorm(bool held, int fullCount);
+
+	// ---- skeleton analysis lane -----------------------------------------------------------------
+	std::string JoinNames(const std::vector<std::string>& names);
+	Decision AnalysisLane(const std::vector<std::string>& dropped, const std::vector<std::string>& forcedLive,
+		bool pinnedAtMinimum, bool t0InRender);
+	Decision AnalysisLaneDeterminism(unsigned long long missedBounds);
+	Decision SourceStatsWalk(bool laneRequested, bool laneUnavailable);
+
+	// ---- skeleton activation (modules/control/skeleton, modules/motion/estimation/global_model/link) ----
+	Decision SkeletonLane(const std::string& waiting);
+	Decision SkeletonGpuDevice(bool missing);
+	Decision SkeletonGpuShadow(bool shadow);
+	Decision SkeletonGpuLive(bool waiting);
+	Decision SkeletonGpuGapAhead(bool ahead);
+	Decision SkeletonGpuGapOff(bool off);
+	Decision SkeletonGpuShed(const std::string& products);
+	Decision SkeletonAdmission(const std::string& note);
+	Decision SkeletonOverload(bool engaged, const std::string& line);
+	Decision SkeletonGpuMemory(const std::string& why);
+	Decision SkeletonGpuFailed(uint64_t failures, const std::string& lastError);
+	Decision SkeletonGpuLightPending(uint64_t count);
+	Decision SkeletonGpuChroma(bool declined);
+	Decision SkeletonTapSource(const std::string& note);
+	Decision SkeletonHistoryCapped(const std::string& note);
+	Decision SkeletonQueueNotWired(const std::string& unwired);
+	Decision SkeletonQueueStarve(unsigned lead, unsigned peak, const std::string& reduced, uint64_t events);
+	Decision SkeletonLaneLeadCapped(const std::string& note);
+	Decision SkeletonRegulatorInput(bool derived, uint64_t noted = 0, double lastNotedMs = 0.0);
+	Decision SkeletonVramUsers(const std::string& names);
+	Decision SkeletonEngineFeed(bool noEngine);
+	Decision SkeletonSceneVeto(const std::string& why);
+	Decision SkeletonSceneNoGrid(uint64_t verdicts);
+	Decision SkeletonVramKnown(const std::string& names);
+	Decision SkeletonLeadChain(const std::string& note);
+	Decision AnalysisSealLagZero(const std::vector<std::string>& products);
+	Decision SkeletonKeys(const std::string& problems);
+	Decision CameraLinkReport(const std::string& problem);
+
+	// ---- product graph (core/ProductCatalog.h) ----------------------------------------------------
+	struct ProductEntry
+	{
+		const char* id;
+		const char* text;
+	};
+	const ProductEntry* ProductEntries(size_t* count);
+	const ProductEntry* FindProductEntry(const char* id);
+
+	// ---- input.capture: the capture extension's renderer binding (M2 P10) ------------------------
+	Decision CaptureUnbound(bool unbound);
+	Decision GrainSepRepeatGateOff(bool keyOff, int offered, int judged);
+	std::string GrainSepRepeatStatus(bool keyOff, int offered, int blockTestRuns, int droppedByBlockTest);
+	std::string GrainSepRepeatDiagLine(bool keyOff, int offered, int droppedByFacts, int droppedByBlockTest, int blockTestRuns);
+	Decision ProductFallback(const char* id, const std::string& why);
+	Decision AmbientAdaptLedShadowCapSaved(bool stale);
+	Decision PairGlobalUnavailable(bool unavailable, const std::string& detail = std::string());
+	Decision MotionFieldAhead(bool degraded, const std::string& reason = std::string());
+	Decision DvPostDecodeDeband(bool engaged, const std::string& reason = std::string());
+
+	// Every static and dynamic catalog id (excluding product.* entries, which are listed by ProductEntries).
+	std::vector<std::string> AllIds();
+}

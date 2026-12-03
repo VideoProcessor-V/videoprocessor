@@ -1,0 +1,391 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+#include <pch.h>
+#include "VpvProfileQueueAdvice.h"
+#include "VpvSidecarConfig.h"
+
+#include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/modules/input/queue_timing/QueueLookahead.h>
+#include <VP-V/modules/motion/estimation/MotionAhead.h>
+#include <ConfigFile.h>
+#include <DebugLog.h>
+#include <RendererProfileConfig.h>
+#include <UnifiedProfileRuntime.h>
+#include <VP-V/core/lib/ShortcutDefaults.h>   // OriginalPathwayForConfig: the pathway read as the renderer reads it
+
+#include <cmath>
+#include <cstdlib>
+#include <vector>
+
+namespace Vpv
+{
+	namespace ProfileQueueAdvice
+	{
+		namespace
+		{
+			bool ParseIntClamped(const std::string& raw, int lo, int hi, int& out)
+			{
+				const std::string t = ConfigFile::Trim(raw);
+				if (t.empty()) return false;
+				char* end = nullptr;
+				const long v = std::strtol(t.c_str(), &end, 10);
+				if (end == t.c_str() || *end != '\0' || v < lo || v > hi) return false;
+				out = static_cast<int>(v);
+				return true;
+			}
+
+			bool ParseOnOffBool(const std::string& raw, bool& out)
+			{
+				const std::string n = ConfigFile::NormalizeName(raw);
+				if (n == "on" || n == "true" || n == "1" || n == "yes") { out = true; return true; }
+				if (n == "off" || n == "false" || n == "0" || n == "no") { out = false; return true; }
+				return false;
+			}
+
+			double ParseSourceCadenceHz(const UnifiedProfileRuntime::Snapshot& snapshot)
+			{
+				std::string text;
+				if (snapshot.LookupVariable("source_rate", text) || snapshot.LookupVariable("cadence", text))
+				{
+					const double v = std::atof(text.c_str());
+					if (std::isfinite(v) && v > 0.0) return v;
+				}
+				return 0.0;
+			}
+
+			std::string FindDefaultQueueSection(const ConfigFile& config)
+			{
+				if (config.HasSection("queue")) return "queue";
+				if (config.HasSection("queue.normal")) return "queue.normal";
+				if (config.HasSection("profiles.queue.default")) return "profiles.queue.default";
+				if (config.HasSection("profiles.queue.standard")) return "profiles.queue.standard";
+				for (const std::string& sec : config.GetSectionNames())
+				{
+					if (sec.rfind("queue.", 0) == 0 && sec.find('.', 6) == std::string::npos)
+						return sec;
+				}
+				return {};
+			}
+
+			void ReadQueueLatencyFromSection(const ConfigFile& vpvConfig, const ConfigFile& hostConfig,
+				const std::string& section, QueueExtras& out, bool isVariant)
+			{
+				if (section.empty()) return;
+				std::string raw;
+				int latency = 0;
+				const bool hasOwnLatency = vpvConfig.HasSection(section) &&
+					vpvConfig.TryGetString(section, "target_latency_ms", raw) &&
+					ParseIntClamped(raw, 0, 1000, latency);
+				if (hasOwnLatency)
+				{
+					out.hasTargetLatencyMs = true;
+					out.targetLatencyMs = latency;
+				}
+				else if (isVariant)
+				{
+					std::string tf;
+					const bool hasOwnFrames =
+						(vpvConfig.HasSection(section) &&
+							(vpvConfig.TryGetString(section, "target_frames", tf) ||
+							 vpvConfig.TryGetString(section, "steady_reserve_frames", tf))) ||
+						(hostConfig.HasSection(section) &&
+							(hostConfig.TryGetString(section, "target_frames", tf) ||
+							 hostConfig.TryGetString(section, "steady_reserve_frames", tf)));
+					if (hasOwnFrames)
+					{
+						out.hasTargetLatencyMs = false;
+						out.targetLatencyMs = 0;
+					}
+				}
+			}
+
+			void ReadQueueLowLatencyFromSection(const ConfigFile& config, const std::string& section,
+				QueueExtras& out)
+			{
+				if (section.empty() || !config.HasSection(section)) return;
+				std::string raw;
+				bool lowLatency = false;
+				if (config.TryGetString(section, "low_latency_path", raw) &&
+					ParseOnOffBool(raw, lowLatency))
+				{
+					out.hasLowLatencyPath = true;
+					out.lowLatencyPath = lowLatency;
+				}
+			}
+
+			void ApplyLookaheadValue(const std::string& section,
+				const std::string& raw,
+				bool& hasValue, size_t& value)
+			{
+				const std::string norm = ConfigFile::NormalizeName(raw);
+				if (norm == "auto" || norm == "-1")
+				{
+					hasValue = false;
+					value = 0;
+					return;
+				}
+				int parsed = 0;
+				const int maxFrames = static_cast<int>(QueueLookahead::kMaxActivePictureLookahead);
+				if (ParseIntClamped(raw, 0, maxFrames, parsed))
+				{
+					hasValue = true;
+					value = static_cast<size_t>(parsed);
+				}
+				else
+				{
+					// VPV-FALLBACK vpv-queue-lookahead-invalid: invalid active_picture_lookahead_frames rejected; prior/default value retained
+					DebugLog::Log(
+						"vpv.cfg [%s]: invalid active_picture_lookahead_frames='%s' (expected auto, -1, or 0..%d); ignoring value",
+						section.c_str(),
+						raw.c_str(),
+						maxFrames);
+				}
+			}
+
+			void ResolveActivePictureLookaheadFromVpv(const ConfigFile& vpvCfg,
+				const ConfigFile& hostCfg,
+				const std::string& profileName,
+				bool& hasValue, size_t& value)
+			{
+				hasValue = false;
+				value = 0;
+
+				auto applySection = [&](const std::string& section) {
+					if (section.empty() || !vpvCfg.HasSection(section))
+						return;
+					std::string raw;
+					if (vpvCfg.TryGetString(section, "active_picture_lookahead_frames", raw))
+						ApplyLookaheadValue(section, raw, hasValue, value);
+				};
+
+				// Base sections: [vprenderer], then [queue].
+				applySection("vprenderer");
+				applySection("queue");
+
+				// Default queue profile section in hostCfg (e.g. [queue.normal]) supplies the
+				// baseline inherited by variant profiles, read strictly from vpvCfg.
+				const std::string hostDefSec = FindDefaultQueueSection(hostCfg);
+				if (!hostDefSec.empty() && hostDefSec != "queue")
+					applySection(hostDefSec);
+
+				// Matched queue profile section in snapshot (exact override; "auto" / -1 clears
+				// any inherited base setting back to automatic).
+				const std::string norm = ConfigFile::NormalizeName(profileName);
+				if (!norm.empty())
+				{
+					const std::string directSec = "queue." + norm;
+					const std::string legacySec = "profiles.queue." + norm;
+					if (vpvCfg.HasSection(directSec))
+						applySection(directSec);
+					else if (vpvCfg.HasSection(legacySec))
+						applySection(legacySec);
+				}
+				else if (hostDefSec.empty())
+				{
+					const std::string vpvDefSec = FindDefaultQueueSection(vpvCfg);
+					if (!vpvDefSec.empty() && vpvDefSec != "queue")
+						applySection(vpvDefSec);
+				}
+			}
+
+			std::string LookupEffectiveSetting(const ConfigFile& config,
+				const RendererProfileConfig::Selections& effective,
+				const char* key, const std::string& fallback)
+			{
+				std::string found;
+				bool hasValue = false;
+				auto checkSection = [&](const std::string& sec) {
+					std::string val;
+					if (config.TryGetString(sec, key, val))
+					{
+						found = ConfigFile::NormalizeName(val);
+						hasValue = true;
+					}
+				};
+				checkSection("vprenderer");
+				checkSection("vpvr.display");
+				checkSection("display");
+				checkSection("vpv");
+				static const char* const kGroupOrder[] = {
+					"display", "scaling", "motion", "output", "viewport", "input"
+				};
+				for (const char* group : kGroupOrder)
+				{
+					const auto it = effective.find(group);
+					if (it == effective.end()) continue;
+					for (const std::string& profile : it->second)
+					{
+						if (std::string(group) == "display")
+						{
+							checkSection("vprenderer." + profile);
+							checkSection("profiles.display." + profile);
+						}
+						else
+						{
+							checkSection(std::string("vprenderer.") + group + "." + profile);
+							checkSection(std::string("profiles.") + group + "." + profile);
+						}
+					}
+				}
+				return hasValue ? found : fallback;
+			}
+		}
+
+		bool BillQueueOnOriginal(const ConfigFile* config, RendererProfileConfig::ResolvedQueue& queue,
+			QueueExtras* extras)
+		{
+			ConfigFile vpvCfg;
+			const ConfigFile* effective = nullptr;
+			if (config && Vpv::SidecarConfig::LoadEffective(*config, vpvCfg))
+				effective = &vpvCfg;
+			const bool original = effective && Vpv::RunningPathway::Store(OriginalPathwayForConfig(
+				[effective](const char* section, const char* key, std::string& out) { return effective->TryGetString(section, key, out); }));
+			if (!original)
+				return false;
+			if (extras)
+			{
+				extras->hasTargetLatencyMs = true;
+				extras->targetLatencyMs = 0;
+				extras->hasLowLatencyPath = true;
+				extras->lowLatencyPath = false;
+			}
+			if (!queue.hasActivePictureLookaheadFrames)
+			{
+				queue.hasActivePictureLookaheadFrames = true;
+				queue.activePictureLookaheadFrames = 0;
+			}
+			return true;
+		}
+
+		Advice Compute(const Setting& setting, double sourceHz, bool originalPathway)
+		{
+			Advice advice;
+			if (originalPathway)
+			{
+				advice.generalRateFixes = false;
+				advice.lookAheadQueueFrames = 0;
+				return advice;
+			}
+			const bool engine = setting("vector_demand", "on") != "off";
+			const bool flow = setting("optical_flow", "on") != "off";
+			const bool ahead = std::atof(setting("motion_ahead_frames", "4").c_str()) > 0.0;
+			const bool dejudder = std::atof(setting("dejudder_strength", "0").c_str()) > 0.0 ||
+				std::atof(setting("dejudder_strength_even", "0").c_str()) > 0.0;
+			const bool interpolation = setting("interpolation", "off") != "off";
+			advice.generalRateFixes = setting("general_rate_fixes", "on") != "off";
+			if (engine && flow && ahead && (dejudder || interpolation))
+				advice.lookAheadQueueFrames = MotionAhead::QueueFramesFor(
+					MotionAhead::DepthAt(MotionAhead::kDefaultDepth, sourceHz, advice.generalRateFixes));
+			return advice;
+		}
+
+		QueueExtras ResolveQueueExtras(const ConfigFile& hostConfig, const std::string& profileName)
+		{
+			QueueExtras out;
+			ConfigFile vpvCfg;
+			if (!Vpv::SidecarConfig::LoadEffective(hostConfig, vpvCfg))
+				return out;
+			std::string defSec = FindDefaultQueueSection(vpvCfg);
+			if (defSec.empty())
+				defSec = FindDefaultQueueSection(hostConfig);
+			if (!defSec.empty())
+				ReadQueueLatencyFromSection(vpvCfg, hostConfig, defSec, out, false);
+			const std::string norm = ConfigFile::NormalizeName(profileName);
+			if (!norm.empty())
+			{
+				const std::string directSec = "queue." + norm;
+				const std::string legacySec = "profiles.queue." + norm;
+				if (vpvCfg.HasSection(directSec) || hostConfig.HasSection(directSec))
+				{
+					ReadQueueLatencyFromSection(vpvCfg, hostConfig, directSec, out, directSec != defSec);
+					ReadQueueLowLatencyFromSection(vpvCfg, directSec, out);
+				}
+				else if (vpvCfg.HasSection(legacySec) || hostConfig.HasSection(legacySec))
+				{
+					ReadQueueLatencyFromSection(vpvCfg, hostConfig, legacySec, out, legacySec != defSec);
+					ReadQueueLowLatencyFromSection(vpvCfg, legacySec, out);
+				}
+				else if (vpvCfg.HasSection("queue"))
+				{
+					ReadQueueLowLatencyFromSection(vpvCfg, "queue", out);
+				}
+				if (!out.hasLowLatencyPath && norm == "low_latency")
+				{
+					out.hasLowLatencyPath = true;
+					out.lowLatencyPath = true;
+				}
+			}
+			else if (!defSec.empty())
+			{
+				ReadQueueLowLatencyFromSection(vpvCfg, defSec, out);
+			}
+			return out;
+		}
+
+		SnapshotAdvice ForSnapshot(const UnifiedProfileRuntime::Snapshot& snapshot)
+		{
+			SnapshotAdvice out;
+			out.hasActivePictureLookaheadFrames = snapshot.queue.hasActivePictureLookaheadFrames;
+			out.activePictureLookaheadFrames = snapshot.queue.activePictureLookaheadFrames;
+			const ConfigFile* config = snapshot.configuration.get();
+			ConfigFile vpvCfg;
+			bool usedLegacyFallback = false;
+			const bool hasEffective = config &&
+				Vpv::SidecarConfig::LoadEffective(*config, vpvCfg, &usedLegacyFallback);
+			if (config)
+				out.queue = ResolveQueueExtras(*config, snapshot.queue.profile);
+			RendererProfileConfig::ResolvedQueue queueCopy = snapshot.queue;
+			out.originalPathway = BillQueueOnOriginal(config, queueCopy, &out.queue);
+			if (out.originalPathway || !config || usedLegacyFallback)
+			{
+				out.hasActivePictureLookaheadFrames = queueCopy.hasActivePictureLookaheadFrames;
+				out.activePictureLookaheadFrames = queueCopy.activePictureLookaheadFrames;
+			}
+			else if (hasEffective)
+			{
+				ResolveActivePictureLookaheadFromVpv(
+					vpvCfg, *config, snapshot.queue.profile,
+					out.hasActivePictureLookaheadFrames, out.activePictureLookaheadFrames);
+			}
+			else
+			{
+				// Fail closed when sibling vpv.cfg exists and fails to load:
+				// never inherit stale active_picture_lookahead_frames from VideoProcessor.cfg.
+				out.hasActivePictureLookaheadFrames = false;
+				out.activePictureLookaheadFrames = 0;
+			}
+			const double sourceHz = ParseSourceCadenceHz(snapshot);
+			auto setting = [&](const char* key, const std::string& fallback) {
+				if (!hasEffective) return fallback;
+				return LookupEffectiveSetting(vpvCfg, snapshot.effectiveSelections, key, fallback);
+			};
+			const Advice advice = Compute(setting, sourceHz, out.originalPathway);
+			out.lookAheadQueueFrames = advice.lookAheadQueueFrames;
+			out.generalRateFixes = advice.generalRateFixes;
+			return out;
+		}
+
+		ViewportBlanking ReadViewportBlanking(const ConfigFile& hostConfig, const std::string& profileName)
+		{
+			ViewportBlanking out;
+			ConfigFile config;
+			if (!Vpv::SidecarConfig::LoadEffective(hostConfig, config))
+				return out;
+			auto readSec = [&](const std::string& sec) {
+				std::string raw;
+				int v = 0;
+				if (config.TryGetString(sec, "blank_left", raw) && ParseIntClamped(raw, 0, 100000, v)) out.left = v;
+				if (config.TryGetString(sec, "blank_top", raw) && ParseIntClamped(raw, 0, 100000, v)) out.top = v;
+				if (config.TryGetString(sec, "blank_right", raw) && ParseIntClamped(raw, 0, 100000, v)) out.right = v;
+				if (config.TryGetString(sec, "blank_bottom", raw) && ParseIntClamped(raw, 0, 100000, v)) out.bottom = v;
+			};
+			readSec("vprenderer");
+			if (!profileName.empty())
+			{
+				readSec("vprenderer.viewport." + profileName);
+				readSec("profiles.viewport." + profileName);
+			}
+			return out;
+		}
+	}
+}

@@ -1,0 +1,249 @@
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+
+#include <VP-V/core/lib/GeneralRate.h>
+#include <VP-V/core/AheadCeiling.h>
+
+// How far ahead the optical-flow engine works (docs/VP-nvof-ahead.md; owner
+// 2026-10-16: "by default accumulate the optical flow vectors to 4 frame max
+// depth. Low latency disables. Would ensure baseline queue defaults allow for
+// at least a 4 frame lookahead and adjusts when set lower").
+//
+// The depth used for each frame is the configured depth (motion_ahead_frames,
+// 0..4, default 4), off in low latency or without the engine, and never more
+// than the source frames actually queued after the current one - a shallower
+// queue means fewer pairs ahead, never waiting or added latency. Whatever is
+// not computed ahead is computed by the matcher as today.
+// B1 (2026-11-10): the frames really computed ahead are the LEAD (LeadFor below): every frame
+// queued ahead, at least the depth, at most kMaxLead. motion_ahead_frames is now the minimum
+// (queue floor + engage threshold; 0 = off); it no longer bounds the lead.
+namespace MotionAhead
+{
+	// Single canonical definition of the P1 look-ahead gate outcome (B4 L1).
+	enum class P1GateAction : unsigned char { SubmitClean, Defer, SkipBypass, SubmitDecodedInPlace };
+	constexpr int kMaxDepth = 4;
+	constexpr int kDefaultDepth = 4;
+	// HISTORY (superseded by r6 fix 3 below; kept for kMaxGeneralDepth):
+	// Fixed-constant batch B3 (2026-10-18, sweep #7, general_rate_fixes): the depth is a time with
+	// a frame floor. motion_ahead_frames (0..4) is the depth at and below 60 Hz, unchanged (4 frames:
+	// 167 ms at 24p, 67 ms at 60p); above 60 Hz the depth keeps the 60 Hz time (4 frames at 60 Hz =
+	// 66.7 ms: 8 at 120 Hz, 16 at 240 Hz) instead of shrinking to 33 / 17 ms. kMaxGeneralDepth bounds
+	// it (the 60 Hz time at 240 Hz); the queue still bounds what is really used (ShallowQueue).
+	constexpr int kMaxGeneralDepth = 16;
+	// r6 fix 3 (2026-10-24, look-ahead inventory item 41): the depth is a TIME at every rate. The
+	// configured depth is frames at the 60 Hz reference (4 = 66.7 ms); a source rate turns it into
+	// whole frames covering at least that time, at least one: 23.976/24/25/30p 2, 50p 4, 59.94/60p 4,
+	// 120p 8, 240p 16 (kMaxGeneralDepth). Before, 24p held 4 (167 ms) and pushed the queue past the
+	// 200 ms budget. An unmeasured rate keeps the configured frames, and general_rate_fixes off the
+	// legacy count; either way the queue bounds what is really used (Decide: ShallowQueue).
+	inline double AheadMs(int configured)
+	{
+		return static_cast<double>((std::max)(0, (std::min)(kMaxDepth, configured))) * 1000.0 / GeneralRate::kFrameCountReferenceHz;
+	}
+	inline int DepthAt(int configured, double sourceHz, bool general = true)
+	{
+		const int base = (std::max)(0, (std::min)(kMaxDepth, configured));
+		if (base == 0)
+			return 0;
+		if (!general || !GeneralRate::Measured(sourceHz))
+			return base;
+		const double exact = AheadMs(base) * sourceHz / 1000.0;
+		const double timed = std::ceil(exact * (1.0 - GeneralRate::kRateTolerance));
+		return static_cast<int>((std::max)(1.0, (std::min)(static_cast<double>(kMaxGeneralDepth), timed)));
+	}
+
+	enum class Reason
+	{
+		Active,         // the configured depth, fully queued
+		ShallowQueue,   // fewer frames queued than configured: what is there
+		NoFramesAhead,  // nothing queued after the current frame
+		Off,            // motion_ahead_frames: 0
+		Disabled,       // optical_flow: off (the matcher only)
+		LowLatency,     // a low-latency profile
+		NoEngine,       // no optical-flow engine (not NVIDIA, failed self-check, not built yet)
+		NoConsumer,     // neither the de-judder nor the interpolator estimates for this source (idle)
+		// Batch B fold: BackwardPairs (low latency, no frame ahead: backward pairs on arrival) is retired with the backward pairs
+		// (competitive low latency is motion-free, VectorDemand::DecideForHost); it was the last value, so no index moved.
+	};
+
+	struct Decision
+	{
+		int configured = kDefaultDepth;
+		int available = 0;
+		int depth = 0;
+		Reason reason = Reason::NoEngine;
+	};
+
+	// `opticalFlow`: the optical_flow setting (owner 2026-10-16: the engine is the
+	// established default; optical_flow: off disables it).
+	// consumer: a motion estimate would run for this source (the de-judder or the interpolator:
+	// DejudderPolicy Active / NoNextFrame / NextFrameDiffers). Without one no frames are submitted
+	// (intent audit 2026-10-16: pairs were computed for 60p after film); the producer stays alive, idle.
+	inline Decision Decide(int configured, bool lowLatency, bool engineAvailable, size_t availableFutureFrames, bool opticalFlow = true,
+		bool consumer = true)
+	{
+		Decision d;
+		// `configured`: DepthAt(motion_ahead_frames, rate) - motion_ahead_frames itself at 60 Hz and below.
+		d.configured = (std::max)(0, (std::min)(kMaxGeneralDepth, configured));
+		d.available = static_cast<int>((std::min)(availableFutureFrames, static_cast<size_t>(1000)));
+		if (!opticalFlow) d.reason = Reason::Disabled;
+		else if (d.configured == 0) d.reason = Reason::Off;
+		else if (lowLatency) d.reason = Reason::LowLatency;
+		else if (!consumer) d.reason = Reason::NoConsumer;
+		else if (!engineAvailable) d.reason = Reason::NoEngine;
+		else if (d.available == 0) d.reason = Reason::NoFramesAhead;
+		else
+		{
+			d.depth = (std::min)(d.configured, d.available);
+			d.reason = d.depth < d.configured ? Reason::ShallowQueue : Reason::Active;
+		}
+		return d;
+	}
+
+	inline const char* Describe(Reason reason)
+	{
+		switch (reason)
+		{
+		case Reason::Active: return "active";
+		case Reason::ShallowQueue: return "fewer frames queued than configured";
+		case Reason::NoFramesAhead: return "no frames queued ahead";
+		case Reason::Off: return "off (motion_ahead_frames 0)";
+		case Reason::Disabled: return "off (optical_flow off: the matcher runs)";
+		case Reason::LowLatency: return "off in low latency";
+		case Reason::NoEngine: return "no optical-flow engine (the matcher runs)";
+		case Reason::NoConsumer: return "idle (no motion estimate runs for this source)";
+		}
+		return "?";
+	}
+
+	// B1 (owner 2026-11-10; doc 91 C "Precompute lane runs the FULL queue depth, tied dynamically"): the LEAD, the frames the walk
+	// actually hands the producer ahead of the render, is every frame queued after the current one, whatever made the queue that deep
+	// (queue mode By frames or By time; the queue target is not changed here). The measurement is the render loop's one count of the
+	// non-repeat frames queued after the current one (window.availableFutureFrames -> queuedFutureFrames, the same count Decide's
+	// `available` reads); no second measurement. `depth` (Decide, DepthAt of motion_ahead_frames) keeps its meaning and every reader
+	// of it (the queue floor m_queueTargetFloor / LockedFilmQueueTarget, the engage threshold, the no-pair tracker) is unchanged: it is
+	// the MINIMUM the queue is kept deep enough for, never the source of the lead. Reading the lead there instead would feed the queue
+	// size back into its own floor (a ratchet: the queue could never shrink).
+	// The structural bound: the P2 slot ring holds kP2RingPairs pairs (VectorEngineState::p2Slot and the standalone Producer::slot
+	// are built with it) and keeps kPairsKeptBehind of them for frames already at the render (the current pair (N-1, N) and the two
+	// Prune keeps behind it: VectorEngineState::PruneBehindRender(renderSeq), i.e. Prune(renderSeq - 2)); a lead above the rest would evict the pairs of the next frames
+	// to show before they are read (NVOF work thrown away, a matcher run instead). kRingMaxLead 13. Unchanged.
+	constexpr int kP2RingPairs = 16;
+	constexpr int kPairsKeptBehind = 3;
+	constexpr int kRingMaxLead = kP2RingPairs - kPairsKeptBehind;
+	// The cap (BEHAVIOUR-CHANGE OD-11-14-AHEAD-CAP, owner question window 2026-11-14; lead10/design-queue-keyed-products.md s10): the
+	// look-ahead computes at most the ahead-compute ceiling, core/AheadCeiling.h kAheadCeiling 6, ahead of the render. BEFORE it was
+	// kRingMaxLead 13 (every queued frame up to the ring; 217 ms at 60p). The frames further down the queue get their pairs as they
+	// come within the lead (computed once, on approach). The queue length is not changed by it (the lane lead L still counts every
+	// queued frame); the ring keeps its size. 6 = 100 ms at 60p, 250 ms at 24p.
+	constexpr int kMaxLead = int(VpSkeleton::kAheadCeiling);
+	static_assert(kMaxLead >= 1 && kMaxLead <= kRingMaxLead, "the ahead-compute ceiling fits the P2 ring (else raise the ring, never evict)");
+	// The lead for a frame: 0 while the look-ahead is not running (depth 0: off, low latency, no engine, nothing queued; the walk then
+	// hands the producer no frame), else the queued frames ahead, never below the depth, and never above kMaxLead
+	// (also when the depth is larger: 120p's time-based depth 8 and 240p's 16 are held to the ceiling). Where the queue held exactly the
+	// depth (60p with 4 queued ahead) the lead is the depth: the old behaviour.
+	inline int LeadFor(int depth, size_t queuedAhead)
+	{
+		if (depth <= 0)
+			return 0;
+		const int queued = static_cast<int>((std::min)(queuedAhead, static_cast<size_t>(kMaxLead)));
+		return (std::min)(kMaxLead, (std::max)(depth, queued));
+	}
+	// refs/109 F1 (AUDIT-R, owner accepted 2026-11-11): the cap BINDS when the look-ahead runs and either the queue holds more frames
+	// ahead than kMaxLead (60p with the standard 250 ms queue: 14-15 ahead, lead 6) or the depth itself is above it (120p's 8, 240p's 16).
+	// It was log-only (the "Motion ahead:" line, whose re-log key leaves the lead out); it is now visible (no silent fallbacks):
+	// the vector engine status line while it binds SUSTAINED (LeadCapTracker); the fallback entry only as LeadShortOfDepth below.
+	// R3 (lead 12, on OD 11-14): the lead held at the ceiling while MORE are queued is the DESIGNED state (the owner's 6), not a
+	// downgrade: it is the Ctrl+I info line only (VectorDemand::StatusLine), no fallback entry. LeadCapped says it binds at all.
+	inline bool LeadCapped(int depth, size_t queuedAhead)
+	{
+		return depth > 0 && (depth > kMaxLead || queuedAhead > static_cast<size_t>(kMaxLead));
+	}
+	// The consumer gets LESS than it asked: its declared depth (motion_ahead_frames at the rate, DepthAt: 120p's 8, 240p's 16) is above
+	// the ceiling. Only this is the visible "motion_lookahead_capped" entry (no silent fallbacks), while it holds sustained.
+	inline bool LeadShortOfDepth(int depth)
+	{
+		return depth > kMaxLead;
+	}
+	// The queue level swings by a frame as frames arrive and are shown: the visible state changes only after kLeadCapRun frames in a
+	// row either way (the same 24-frame run as the global-pair miss, VectorEngine::NoteGlobalPair). Render thread.
+	struct LeadCapTracker
+	{
+		static constexpr unsigned kLeadCapRun = 24;
+		bool sustained = false;
+		unsigned boundRun = 0;
+		unsigned freeRun = 0;
+		void Note(bool binds)
+		{
+			if (binds) {
+				++boundRun;
+				freeRun = 0;
+				if (boundRun >= kLeadCapRun) sustained = true;
+			}
+			else {
+				++freeRun;
+				boundRun = 0;
+				if (freeRun >= kLeadCapRun) sustained = false;
+			}
+		}
+	};
+
+	// R3 (audit S5): the cap's two views composed, noted once per frame by PlanProducer and read by UpdateVectorEngine: the INFO
+	// text (the ceiling binds sustained: the designed state) and the fallback ENTRY (the depth asks more than the ceiling, sustained),
+	// with the depth asked for the entry's words. Both only while the forward look-ahead runs. Render thread.
+	struct LeadCapState
+	{
+		LeadCapTracker atCeiling;      // LeadCapped: binds at all
+		LeadCapTracker shortOfDepth;   // LeadShortOfDepth: the consumer gets less than it asks
+		int asked = 0;                 // the last depth above the ceiling
+		void Note(int depth, size_t queuedAhead)
+		{
+			atCeiling.Note(LeadCapped(depth, queuedAhead));
+			shortOfDepth.Note(LeadShortOfDepth(depth));
+			if (LeadShortOfDepth(depth))
+				asked = depth;
+		}
+		bool InfoShown(bool forward) const { return forward && atCeiling.sustained; }
+		bool EntryShown(bool forward) const { return forward && shortOfDepth.sustained; }
+	};
+
+	// The queue (current frame plus the frames after it) that holds `depth` ahead.
+	inline size_t QueueFramesFor(int depth) { return static_cast<size_t>((std::max)(0, depth)) + 1; }
+	// The producer's pending submissions before the oldest is dropped: 6 at the default depth
+	// (unchanged), the depth plus the current frame plus one above it. B1: the producer sizes it for
+	// the larger of the depth and the lead (Producer::SetDepth / SetLead), so a walk that hands it the
+	// whole queue at an engage (up to lead + 1 frames in one pass) drops nothing.
+	inline size_t PendingJobsFor(int depth) { return (std::max)(size_t{ 6 }, QueueFramesFor(depth) + 1); }
+
+	// Slice 16 D1 (refs/105 s3.4): per-job deadline from the MEASURED source frame period and the capped lead
+	// (always clamped to kMaxLead, never kRingMaxLead). Unknown period (<= 0 or non-finite) returns a zero
+	// time_point meaning "no deadline -> never skip".
+	inline double DeadlineBudgetMs(int lead, double periodMs)
+	{
+		if (!(periodMs > 0.0) || !std::isfinite(periodMs))
+			return 0.0;
+		const int cappedLead = (std::max)(1, (std::min)(kMaxLead, lead)); // VPV-FALLBACK motion_lookahead_capped: lead cap reported via FallbackCatalog::MotionLookaheadCapped
+		return static_cast<double>(cappedLead) * periodMs;
+	}
+
+	template <class TimePoint>
+	inline TimePoint DeadlineFor(TimePoint submit, int lead, double periodMs)
+	{
+		const double budgetMs = DeadlineBudgetMs(lead, periodMs);
+		if (!(budgetMs > 0.0))
+			return TimePoint{};
+		const auto delta = std::chrono::duration_cast<typename TimePoint::duration>(
+			std::chrono::duration<double, std::milli>(budgetMs));
+		return submit + delta;
+	}
+
+	template <class TimePoint>
+	inline bool PastDeadline(TimePoint now, TimePoint deadline)
+	{
+		return deadline.time_since_epoch().count() != 0 && now > deadline;
+	}
+}

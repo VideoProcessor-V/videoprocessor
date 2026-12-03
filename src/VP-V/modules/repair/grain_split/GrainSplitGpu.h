@@ -1,0 +1,353 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// repair.grain_split on the GPU: the shared grain-free picture of one plane, as compute passes that mirror the CPU
+// reference model GrainSplit::Compute (GrainSplit.h, the v3 law of refs/116: the base and low bands at half
+// resolution, the fine band and the estimator at full resolution). Plane-generic: luma for temporal_detail,
+// luma and each chroma plane for the chroma upscaler's grain guard.
+//
+// Passes (all compute, nothing read back; the structure of texture_restore's HALF / LOWH / LOWV / STATS / GRAIN / APPLY):
+//   1. HALF   the U3 half plane (vpu_half_luma_comp, shared memory), base / low across -> tmp (rg32f, half size)
+//   2. DOWN   the base / low Gaussians down                                           -> low  (Gb, G6; rg32f, half size)
+//   3. STATS  one workgroup per block: G1 in shared memory, D = d1 + d2, the sub-block energies (one thread per
+//             sub-block, fixed order), the quietest x cal, the block means of d3^2, d1^2, d2^2 -> quiet (block grid)
+//   4. NMIN   per block: the minimum over (2 n + 1)^2 blocks                          -> blocks (N, e3, e1, e2)
+//   5. APPLY  16 x 16 px per workgroup: G1 in shared memory, D over a 1 px border, e3x3 = mean3x3(D^2),
+//             f = clamp(1 - kappa N / max(e, floor), 0, 1)                            -> the product (Full or Compact)
+// Values are codes of the signal (the plane's value / CodeUnit). clean = base + s1 + s2 and G = Y - clean are formed by
+// the reader (Y = clean + G exactly by construction).
+//
+// Cost (refs/116 s3 estimate; the committed bench measures): no full-size intermediates; reads the plane twice; writes
+// the product (Compact 8 B/px) and two half-size rg32f planes. Target <= 2 ms at 3840x2160 on the RTX 3050 Ti laptop.
+// Deterministic: fixed loop orders, no atomics.
+#pragma once
+
+#include <VP-V/core/ScratchArena.h>
+#include <VP-V/modules/control/skeleton/PlTexBackend.h>
+#include <VP-V/modules/repair/grain_split/GrainSplit.h>
+
+#include <libplacebo/dispatch.h>
+#include <libplacebo/gpu.h>
+#include <libplacebo/shaders/custom.h>
+
+#include <VP-V/core/FallbackCatalog.h>
+
+#include <cstdint>
+#include <initializer_list>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace VpSkeleton
+{
+	class OwnerGpuContext;   // core/SkeletonAcquire.h: the sanctioned GPU context of a GPU owner fill
+}
+
+namespace GrainSplit
+{
+	namespace Gpu
+	{
+		// Scratch-arena scope of one Compute (one render stage = one scope; GpuAllocator.h).
+		constexpr uint16_t kArenaScope = 0x0201;
+
+		// The product of one frame of one plane (valid until the next Compute of the same Splitter).
+		// Owner rule (2026-10-31): ONE producer, many readers. The host computes it once, early, on the decoded source
+		// (its active picture), publishes it as the shared `grain.split` product (RegionEvidence::GrainProduct::gpu, read through GrainView), and every repair
+		// reads the same Frame; the exact original grain is added back once, at the end of the source-domain block. A reader
+		// never re-estimates grain from a processed frame; its own Splitter is only a visible fallback.
+		struct Frame
+		{
+			// Full:    split = w x h rgba32f (s1 = f d1, s2 = f d2, f, base; codes); blocks = bw x bh rgba32f (N, e3, 0, 0).
+			// Compact: split = texture A, w x h rg16f (s1, s2 in codes); splitB = texture B, w x h rg16 unorm (f, base x
+			//          codeUnit, i.e. the plane value); blocks = bw x bh rgba32f (N, e3, e1, e2). Read ONLY through ViewGlsl / BindView.
+			pl_tex split = nullptr;
+			pl_tex blocks = nullptr;   // N (grain level, codes^2 of D), e3 (block mean of d3^2)
+			int w = 0, h = 0, bw = 0, bh = 0, B = 16;
+			double scale = 1.0;
+			double codeUnit = 0.0;     // the plane's code unit it was computed with
+			int component = -1;        // the plane component it was computed on
+			GrainSplit::Storage storage = GrainSplit::Storage::Full;
+			pl_tex splitB = nullptr;   // Compact only (texture B)
+			uint64_t seq = 0;          // the source frame it was computed for (Options::seq)
+			uint32_t version = 0;      // GrainSplit::kUnitVersion of the unit that made it (0 = not made by a Splitter)
+		};
+
+		inline bool Compact(const Frame* f) { return f && f->storage == GrainSplit::Storage::Compact; }
+
+		constexpr uint64_t kAnySeq = ~uint64_t(0);
+
+		enum class FitResult : uint8_t { Fits, Missing, WrongSize, Stale };
+
+		// Whether a published product fits a reader's plane: same unit version, the expected source frame (kAnySeq = the
+		// reader does not know it), size, block, scale, code unit and component. Else the reader falls back visibly (a
+		// product of another bit depth, chroma channel, frame or unit version is never accepted silently):
+		// Missing = nothing usable, Stale = another frame or version, WrongSize = another geometry/unit/component.
+		inline FitResult CheckFit(const Frame* f, int w, int h, int B, double scale, double codeUnit, int component,
+			uint64_t expectedSeq = kAnySeq)
+		{
+			if (!f || !f->split || !f->blocks || (f->storage == GrainSplit::Storage::Compact && !f->splitB))
+				return FitResult::Missing;
+			if (f->version != GrainSplit::kUnitVersion || (expectedSeq != kAnySeq && f->seq != expectedSeq))
+				return FitResult::Stale;
+			if (f->w != w || f->h != h || f->B != B || f->scale != scale || f->codeUnit != codeUnit || f->component != component)
+				return FitResult::WrongSize;
+			return FitResult::Fits;
+		}
+
+		inline bool Fits(const Frame* f, int w, int h, int B, double scale, double codeUnit, int component,
+			uint64_t expectedSeq = kAnySeq)
+		{
+			return CheckFit(f, w, h, B, scale, codeUnit, component, expectedSeq) == FitResult::Fits;
+		}
+
+		// The storage a Compute really uses. Compact is refused (Full instead, visibly) when it would be wrong:
+		//  - the plane is not UNORM/UINT: a float plane can hold blacker-than-black / whiter-than-white that the unorm
+		//    base of the compact layout would clamp;
+		//  - 1 / codeUnit > 4096 (more than 12 bits of codes): the fp16 s1/s2 would lose precision (and overflow).
+		struct StorageChoice
+		{
+			GrainSplit::Storage storage = GrainSplit::Storage::Full;
+			bool downgraded = false;
+			std::string why;
+		};
+
+		inline StorageChoice ChooseStorage(GrainSplit::Storage requested, pl_fmt planeFormat, double codeUnit)
+		{
+			StorageChoice c;
+			c.storage = requested;
+			if (requested != GrainSplit::Storage::Compact)
+				return c;
+			if (!planeFormat || !(planeFormat->type == PL_FMT_UNORM || planeFormat->type == PL_FMT_UINT))
+				c.why = "the plane is not an integer format (compact would clamp blacker-than-black and whiter-than-white)";
+			else if (!(codeUnit > 0.0) || 1.0 / codeUnit > 4096.0)
+				c.why = "more than 12 bits of codes (compact fp16 would lose precision)";
+			if (!c.why.empty())
+			{
+				c.storage = GrainSplit::Storage::Full;
+				c.downgraded = true;
+			}
+			return c;
+		}
+
+		inline FallbackCatalog::Decision StorageFallback(const StorageChoice& c)
+		{
+			if (!c.downgraded)
+				return FallbackCatalog::Released("grain split storage");
+			return FallbackCatalog::Engaged("grain split storage", "compact refused, using full: " + c.why);
+		}
+
+		// Output textures supplied by the caller (a skeleton node's slot); null = the Splitter owns them as before.
+		// Full: split = w x h rgba32f, blocks = bw x bh rgba32f. Compact: split = w x h rg16f (A), splitB = w x h rg16 unorm
+		// (B), blocks = bw x bh rgba32f (both layouts). Never destroyed by the Splitter.
+		struct Targets { pl_tex split = nullptr, splitB = nullptr, blocks = nullptr; };
+
+		// Intermediates supplied by the caller: all five or none, and never with an arena. tmp + low = half size (HalfOf w x
+		// HalfOf h), two-channel float; part = the grain level pass's partial sums and quiet = the block grid, four-channel float;
+		// level = the levelBins x 1 noise level table, four-channel float. Never destroyed by the Splitter (the context entry below
+		// makes them through a fill's GPU context).
+		struct Scratch
+		{
+			pl_tex tmp = nullptr, low = nullptr, part = nullptr, quiet = nullptr, level = nullptr;
+			bool Any() const { return tmp || low || part || quiet || level; }
+			bool All() const { return tmp && low && part && quiet && level; }
+		};
+
+		struct Options
+		{
+			GrainSplit::Storage storage = GrainSplit::Storage::Full;
+			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>* arena = nullptr;   // intermediates; null = private textures
+			Scratch scratch;    // caller-supplied intermediates (all or none; not with an arena); none = the arena or private textures
+			Targets targets;
+			uint64_t seq = 0;   // the source frame this split is for: stamped into Frame::seq
+			pl_timer timer = nullptr;   // optional: device time of every pass (the skeleton dispatcher's cost measurement)
+			// Active picture rect in plane pixels ([activeX0, activeX1) x [activeY0, activeY1)); empty = full plane.
+			int activeX0 = 0, activeY0 = 0, activeX1 = 0, activeY1 = 0;
+			// True for chroma planes (Cb/Cr): guards neutral-chroma bins (bin == levelBins/2, levelBins/2 - 1) against zero-energy bar collapse.
+			bool isChroma = false;
+		};
+
+		// THE size law of a Compute made through a fill's GPU context (Full layout): every texture it makes. The four working
+		// intermediates have the shapes of ArenaRequests / WorkingBytes (one source, WorkingOf in GrainSplitGpu.cpp), plus the
+		// levelBins x 1 level table and the two outputs (split w x h, blocks bw x bh). t2 / t4 are the device's two- and four-
+		// channel float formats; the defaults (rg32f / rgba32f) size an owner's reserve before any device is asked. Bytes() is the
+		// sum the context is granted; Valid() is false for a degenerate size or law (nothing is made then).
+		struct ContextShapes
+		{
+			VpSkeleton::TexShape tmp, low, part, quiet, level, split, blocks;
+			bool Valid() const
+			{
+				for (const VpSkeleton::TexShape* s : { &tmp, &low, &part, &quiet, &level, &split, &blocks })
+					if (s->w == 0 || s->h == 0)
+						return false;
+				return true;
+			}
+			uint64_t Bytes() const
+			{
+				if (!Valid())
+					return 0;
+				uint64_t b = 0;
+				for (const VpSkeleton::TexShape* s : { &tmp, &low, &part, &quiet, &level, &split, &blocks })
+					b += VpSkeleton::ShapeBytes(*s);
+				return b;
+			}
+		};
+		ContextShapes ContextShapesOf(int w, int h, int B, const Params& params, VpSkeleton::TexFormat t2 = VpSkeleton::TexFormat::RG32F,
+			VpSkeleton::TexFormat t4 = VpSkeleton::TexFormat::RGBA32F);
+
+		// What a context Compute keeps: the keep-alive of each texture still read (after a successful Compute: split and blocks
+		// only, GF-P1 S6; the context's device frees each once the last holder lets go: never the Splitter, never the caller)
+		// and their bytes.
+		struct ContextHold
+		{
+			std::vector<std::shared_ptr<void>> keep;
+			uint64_t bytes = 0;
+		};
+
+		class Splitter
+		{
+		public:
+			Splitter() = default;
+			~Splitter() = default;   // textures belong to the gpu: Release
+			Splitter(const Splitter&) = delete;
+			Splitter& operator=(const Splitter&) = delete;
+
+			// The split of `plane` (component `component`, 0..3) whose values are codes x codeUnit. scale multiplies
+			// the sigmas, B is the block edge in plane pixels. False (with LastError) on any failure.
+			bool Compute(pl_gpu gpu, pl_dispatch dispatch, pl_tex plane, int component, double codeUnit, double scale, int B,
+				const Params& params = Params());
+			// The same with a storage layout, the scratch arena for the intermediates and caller-supplied outputs.
+			// Options() = the call above, byte for byte. Arena shortage: false, ScratchShort() true, LastError "scratch memory
+			// short (grain split)..." (no private temporaries are made instead; the caller falls back visibly).
+			bool Compute(pl_gpu gpu, pl_dispatch dispatch, pl_tex plane, int component, double codeUnit, double scale, int B,
+				const Params& params, const Options& options);
+			// The same split made ENTIRELY through a fill's GPU context (core/SkeletonAcquire.h OwnerGpuContext; valid during the
+			// fill only). R19-27: no device handle is taken. The passes run on the context's dispatch (house form, at the call),
+			// the shared-memory check uses ctx.MaxSharedMemory(), and every texture (both outputs, the four intermediates and
+			// the level table: ContextShapesOf, rg32f / rgba32f) is ctx.Allocate'd, accounted against the fill's reserve. The
+			// made textures are validated by their formats (no device lookup). On success `hold` keeps only the two outputs
+			// (split, blocks; GF-P1 S6): the five scratch textures are let go after the last pass (the device retires them and
+			// frees them at FlushReleases), and `hold.bytes` is the outputs' bytes; the context's Used() stays the seven-texture
+			// peak. Full layout, no arena, no private texture (Release has nothing to free). False with LastError on any refusal
+			// (a closed context, an unknown shared-memory limit, an allocation over the reserve: the context's reason), and
+			// `hold` is then empty. Out() is valid while `hold` is held. Byte-identical to Compute(gpu, dispatch, plane, ...,
+			// Options{seq}) on the same inputs (GrainUnitGpuTests::GrainUnitContextEntryEqualsCompute).
+			bool Compute(VpSkeleton::OwnerGpuContext& ctx, pl_tex plane, int component, double codeUnit, double scale, int B,
+				const Params& params, uint64_t seq, ContextHold& hold,
+				int activeX0 = 0, int activeY0 = 0, int activeX1 = 0, int activeY1 = 0, bool isChroma = false);
+			// The seven passes of Compute as separate calls (70b lane form: one chunk per pass): Step(0..6) with the SAME arguments
+			// and options on every call records exactly Compute's dispatches in order (half, low, grain level per chunk, per-block reduce, noise level, minimum, Wiener
+			// share), so Compute == the step loop byte for byte. sigmaBase and sigmaLow x scale must be >= GrainSplit::kV3MinLowSigma
+			// ("invalid law" otherwise); a device whose shared memory is below the passes' need is refused with the numbers. Step 0 validates and resolves the outputs and intermediates
+			// (private textures survive between steps and gaps; with options.arena the CALLER holds the arena scope kArenaScope
+			// across the seven steps); Out() is valid after step 6. A failing or out-of-order step returns false and ends the run.
+			static constexpr uint32_t StepCount() { return 7; }
+			bool Step(pl_gpu gpu, pl_dispatch dispatch, pl_tex plane, int component, double codeUnit, double scale, int B, const Params& params,
+				const Options& options, uint32_t step);
+			// The scratch-arena requests of one Compute (scope kArenaScope, owner "grain_split", T0): two half-size rg32f planes,
+			// the rgba32f per-(sub-block, chunk) partial sums of the grain level pass and the rgba32f block grid (the same for both layouts).
+			static std::vector<VpSkeleton::ArenaRequest> ArenaRequests(pl_gpu gpu, int w, int h, int B, GrainSplit::Storage storage);
+			bool ScratchShort() const { return m_scratchShort; }
+			// "" or why the requested Compact storage was replaced by Full (ChooseStorage); StorageDecision() is the
+			// FallbackCatalog entry (engaged while the last Compute had to fall back).
+			const std::string& StorageNote() const { return m_storageNote; }
+			FallbackCatalog::Decision StorageDecision() const
+			{
+				StorageChoice c;
+				c.downgraded = !m_storageNote.empty();
+				c.why = m_storageNote;
+				return StorageFallback(c);
+			}
+			const Frame& Out() const { return m_out; }
+			void Release(pl_gpu gpu);
+			const std::string& LastError() const { return m_error; }
+
+		private:
+			// The run of the step API: set by step 0, cleared after the last step or on a failure.
+			struct Run
+			{
+				bool active = false;
+				uint32_t next = 0;
+				bool compact = false;
+				GrainSplit::Storage storage = GrainSplit::Storage::Full;
+				int w = 0, h = 0, bw = 0, bh = 0;
+				pl_tex tmp = nullptr, low = nullptr, part = nullptr, quiet = nullptr, level = nullptr, blocks = nullptr, outFull = nullptr, outA = nullptr, outB = nullptr;
+			};
+			// What a run knows of its device: the handle for the private-texture and format paths (null on the context entry,
+			// which supplies every texture), and the compute shared-memory limit (bytes).
+			struct Device
+			{
+				pl_gpu gpu = nullptr;
+				uint64_t maxShmem = 0;
+			};
+			bool StepOn(const Device& dev, pl_dispatch dispatch, pl_tex plane, int component, double codeUnit, double scale, int B,
+				const Params& params, const Options& options, uint32_t step);
+			bool Begin(const Device& dev, pl_dispatch dispatch, pl_tex plane, int component, double codeUnit, int B, const Params& params,
+				const Options& options, double scale);
+			Run m_run;
+			pl_tex m_tmp = nullptr, m_low = nullptr, m_part = nullptr, m_quiet = nullptr, m_level = nullptr, m_blocks = nullptr, m_outFull = nullptr, m_outA = nullptr, m_outB = nullptr;
+			Frame m_out;
+			std::string m_error;
+			bool m_scratchShort = false;
+			std::string m_storageNote;
+		};
+
+		// Bytes of one Splitter's working set at w x h, block edge B, `sub` sub-blocks per block axis: the four intermediates
+		// of Splitter::ArenaRequests (built from the same shapes, so the two cannot drift): tmp + low (half-size rg32f, 8 B per
+		// texel), part (the grain level pass's rgba32f partial sums, PartialSize = bw*sub*span x bh*sub*span, 16 B) and quiet
+		// (the rgba32f block grid, 16 B). The product textures are the caller's slots and the levelBins x 1 level table is
+		// not counted. 0 for a degenerate size.
+		uint64_t WorkingBytes(int w, int h, int B, int sub);
+
+		// The Gaussian weights of GrainSplit::Gauss (radius max(1, ceil(3 sigma)), normalised over the taps).
+		int GaussRadius(double sigma);
+		double GaussWeight(int k, double sigma);
+
+		// THE ONE READ ACCESSOR. GLSL prelude defining vec4 gs_fetch(ivec2 p) -> (s1, s2, f, base) in CODES and
+		// vec2 gs_blocks(ivec2 b) -> (N, e3), for either layout. Full samplers: `split`, `gblocks`; Compact: `gs_a`, `gs_b`,
+		// `gblocks` (libplacebo declares them from the descriptor names: BindView supplies them; do not declare uniforms).
+		// Modifier accessors (same prelude): vec2 gs_energies(ivec2 b) -> (e1, e2) block means of d1^2, d2^2 (codes^2) or (-1, -1)
+		// when the layout has none (Full); float gs_tilt(ivec2 b) = log2((e1 + 1e-3) / (e2 + 1e-3)) (0 when unavailable);
+		// `#define GS_HAS_ENERGIES 1|0` tells a shader which. A reader treats "unavailable" as absent and derives its own.
+		std::string ViewGlsl(GrainSplit::Storage storage, double codeUnit); std::string ViewGlslCr(GrainSplit::Storage storage, double codeUnit);
+		// Appends the sampled descriptors ViewGlsl reads (Full: split, gblocks; Compact: gs_a, gs_b, gblocks).
+		void BindView(const Frame& f, std::vector<pl_shader_desc>& out); void BindViewCr(const Frame& f, std::vector<pl_shader_desc>& out);
+
+		// THE EXPLICIT FIELD TABLE of both layouts (owner decision: one main map plus small modifier fields). Base = the main
+		// split map (s1, s2, base); Modifiers = what steers a derivation: per-pixel Wiener share f, per-block grain level N,
+		// focus-band energy e3 and, in Compact only, the block mean band energies e1, e2 (the spectral tilt is DERIVED from them:
+		// gs_tilt = log2((e1 + 1e-3) / (e2 + 1e-3)), never stored). Full leaves blocks.zw at 0: gs_energies returns (-1, -1) and
+		// gs_tilt 0 there (GS_HAS_ENERGIES 0) and readers derive their own.
+		enum class FieldRole : uint8_t { Base, Modifier };
+		enum class FieldDomain : uint8_t { Pixel, Block };
+
+		struct GrainField
+		{
+			const char* name;
+			FieldRole role;
+			FieldDomain domain;
+			const char* textureFull;      // texture and channel in the Full layout ("-" = not stored)
+			const char* textureCompact;   // ... and in the Compact layout
+		};
+
+		inline const GrainField* GrainFieldTable(size_t* count)
+		{
+			static const GrainField kTable[] = {
+				{ "s1", FieldRole::Base, FieldDomain::Pixel, "split.x", "A.x" },
+				{ "s2", FieldRole::Base, FieldDomain::Pixel, "split.y", "A.y" },
+				{ "base", FieldRole::Base, FieldDomain::Pixel, "split.w", "B.y (x codeUnit)" },
+				{ "f", FieldRole::Modifier, FieldDomain::Pixel, "split.z", "B.x" },
+				{ "N", FieldRole::Modifier, FieldDomain::Block, "blocks.x", "blocks.x" },
+				{ "e3", FieldRole::Modifier, FieldDomain::Block, "blocks.y", "blocks.y" },
+				{ "e1", FieldRole::Modifier, FieldDomain::Block, "-", "blocks.z" },
+				{ "e2", FieldRole::Modifier, FieldDomain::Block, "-", "blocks.w" },
+			};
+			if (count) *count = sizeof(kTable) / sizeof(kTable[0]);
+			return kTable;
+		}
+
+		// FNV-1a 64 of the pass texts (headers and bodies of half, down, low_s, stats, minimum, apply; carriage returns
+		// skipped), in that order. A test pins it: any intended change of the law bumps GrainSplit::kUnitVersion AND this pin
+		// (v3: WAIVER-P10V3-01 replaced the pre-SA2 v2 pin).
+		uint64_t FullShaderFingerprint();
+	}
+}

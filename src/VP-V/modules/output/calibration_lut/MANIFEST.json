@@ -1,0 +1,52 @@
+{
+  "schema": "vp-module-manifest/1",
+  "slot": "output.calibration_lut",
+  "unit": "output",
+  "order": 250,
+  "status": "partial",
+  "code_location": "partly migrated",
+  "live_files": [
+    "src/VP-V/modules/output/calibration_lut/CalibrationLutStage.h",
+    "src/VP-V/modules/output/calibration_lut/CalibrationStatusState.h",
+    "src/VP-V/modules/output/calibration_lut/CalibrationLutStage.cpp",
+    "src/VP-V/modules/output/calibration_lut/CalibrationLutHost.h",
+    "src/VP-V/modules/output/calibration_lut/CalibrationLutHost.cpp",
+    "src/VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h",
+    "src/VP-V/modules/output/calibration_lut/calibration",
+    "src/VP-V/modules/output/calibration_lut/pattern_lib",
+    "src/VP-V/modules/output/calibration_lut/config_ui",
+    "src/VideoProcessor-Lib/vprenderer/LibplaceboDisplayLut.cpp",
+    "src/VideoProcessor-Lib/vprenderer/LibplaceboDisplayLut.h",
+    "src/VideoProcessor-Lib/vprenderer/LibplaceboCalibrationLutPolicy.h"
+  ],
+  "forwarding_headers": [],
+  "components": {
+    "files": {
+      "required": [],
+      "optional": []
+    },
+    "hardware": {
+      "required": [],
+      "optional": [
+        "meter + ArgyllCMS to build the LUT"
+      ]
+    },
+    "tools": [
+      "ArgyllCMS (optional, building the LUT)"
+    ],
+    "config_keys": [
+      "calibration_lut_bt2020",
+      "calibration_lut_bt709",
+      "calibration_lut_enabled",
+      "calibration_lut_input_transfer",
+      "calibration_lut_p3_d65",
+      "calibration_lut_reload",
+      "calibration_lut_stage"
+    ],
+    "upstream_modules": [
+      "drive.black_level"
+    ]
+  },
+  "fallback_when_missing": "The VP stage fails: the LUT runs as libplacebo's target LUT (the old order, before the LED compensation) for the renderer instance. A LUT dropped after a libplacebo render error engages the same id (no projector LUT for the renderer instance).",
+  "fallback_entry": "calibration LUT (the VP stage failed; libplacebo's target LUT (before the LED compensation))"
+}

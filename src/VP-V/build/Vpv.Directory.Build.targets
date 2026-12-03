@@ -1,0 +1,108 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- Copyright(C) 2026 VP-V contributors -->
+  <!-- SPDX-License-Identifier: GPL-3.0-only -->
+  <!-- Single VP-V MSBuild entry point imported via 1 line in root Directory.Build.targets.
+       Zero edits required in any Bill .vcxproj or MagewellSdk.props file. -->
+
+  <!-- 1. Global VP-V include root: <VP-V/...> resolves cleanly from every project. -->
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(MSBuildThisFileDirectory)..\..</AdditionalIncludeDirectories>
+    </ClCompile>
+  </ItemDefinitionGroup>
+
+  <!-- 2. VideoProcessor-Lib: single writer of VpBuildIdentity.generated.h + CI VpCiNoMagewell support. -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'VideoProcessor-Lib'">
+    <VpBuildIdentityDir>$([System.IO.Path]::GetFullPath('$(MSBuildProjectDirectory)\$(IntDir)vp-build-identity'))</VpBuildIdentityDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(MSBuildProjectName)' == 'VideoProcessor-Lib'">
+    <ClCompile>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(VpBuildIdentityDir)</AdditionalIncludeDirectories>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <Target Name="VpGenerateBuildIdentity" BeforeTargets="ClCompile"
+          Condition="'$(MSBuildProjectName)' == 'VideoProcessor-Lib'">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\..\..\tools\generate_build_identity.ps1&quot; -RepositoryRoot &quot;$(MSBuildThisFileDirectory)..\..\..&quot; -OutputFile &quot;$(VpBuildIdentityDir)\VpBuildIdentity.generated.h&quot; -BuildInputs &quot;Configuration=$(Configuration);Platform=$(Platform);PlatformToolset=$(PlatformToolset);VCToolsVersion=$(VCToolsVersion);VpCiNoMagewell=$(VpCiNoMagewell)&quot;" />
+  </Target>
+  <ItemDefinitionGroup Condition="'$(VpCiNoMagewell)' == 'true' and '$(MSBuildProjectName)' == 'VideoProcessor-Lib'">
+    <ClCompile>
+      <PreprocessorDefinitions>VP_NO_MAGEWELL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup Condition="'$(VpCiNoMagewell)' == 'true' and '$(MSBuildProjectName)' == 'VideoProcessor-Lib'">
+    <ClCompile Remove="magewell\MagewellSdkInstance.cpp;magewell\MagewellSdkApi.cpp;magewell\MagewellCaptureDevice.cpp;magewell\MagewellCaptureDeviceDiscoverer.cpp" />
+  </ItemGroup>
+  <Target Name="CheckMagewellDevelopmentHeaders" BeforeTargets="PrepareForBuild"
+          Condition="'$(VpCiNoMagewell)' != 'true' and ('$(MSBuildProjectName)' == 'VideoProcessor-Lib' or '$(MSBuildProjectName)' == 'VideoProcessor-Test.vcxproj')">
+    <Error Condition="'$(MagewellSdkRoot)' != '' and !Exists('$(MagewellSdkRoot)\Include\LibMWCapture\MWCapture.h')"
+           Text="Set MagewellSdkRoot (or VP_MAGEWELL_SDK_ROOT) to the official MWCapture SDK's SDKv3 directory. Only the build machine needs these headers; users do not need the development SDK." />
+  </Target>
+
+  <!-- 3. VideoProcessor-VPRenderer / VideoProcessor-VPRendererBeta / BetaTests / Test:
+          Sidecar VP-V patched libplacebo-388 SDK (leaves Bill's 3rdparty/libplacebo-beta untouched)
+          + NVOF headers. -->
+  <ItemDefinitionGroup Condition="'$(MSBuildProjectName)' == 'VideoProcessor-VPRenderer' or '$(MSBuildProjectName)' == 'VideoProcessor-VPRendererBeta' or '$(MSBuildProjectName)' == 'VideoProcessor-Test.vcxproj' or '$(MSBuildProjectName)' == 'VideoProcessor-BetaTests' or '$(MSBuildProjectName)' == 'VideoProcessor-BetaTestsHost'">
+    <ClCompile>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(MSBuildThisFileDirectory)..\..\..\3rdparty\nvidia-optical-flow</AdditionalIncludeDirectories>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(MSBuildProjectName)' == 'VideoProcessor-VPRendererBeta' or '$(MSBuildProjectName)' == 'VideoProcessor-BetaTests' or '$(MSBuildProjectName)' == 'VideoProcessor-BetaTestsHost' or ('$(MSBuildProjectName)' == 'VideoProcessor-Test.vcxproj' and '$(VPTestLibplacebo)' == 'beta')">
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)..\third_party\libplacebo-vpv\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <AdditionalLibraryDirectories>$(MSBuildThisFileDirectory)..\third_party\libplacebo-vpv\lib;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+    </Link>
+  </ItemDefinitionGroup>
+  <Target Name="VpvStagePatchedLibplacebo" AfterTargets="PostBuildEvent"
+          Condition="'$(MSBuildProjectName)' == 'VideoProcessor-VPRendererBeta' or '$(MSBuildProjectName)' == 'VideoProcessor-BetaTests' or '$(MSBuildProjectName)' == 'VideoProcessor-BetaTestsHost' or ('$(MSBuildProjectName)' == 'VideoProcessor-Test.vcxproj' and '$(VPTestLibplacebo)' == 'beta')">
+    <Copy SourceFiles="$(MSBuildThisFileDirectory)..\third_party\libplacebo-vpv\bin\libplacebo-388.dll"
+          DestinationFolder="$(OutDir)"
+          SkipUnchangedFiles="true" />
+  </Target>
+
+  <!-- 4. VideoProcessor-Test.vcxproj: disable /GL+/LTCG (LNK1103 incremental corruption guard),
+          link D3D11/DXGI for GPU tests, CI Magewell removal. -->
+  <ItemDefinitionGroup Condition="'$(MSBuildProjectName)' == 'VideoProcessor-Test.vcxproj'">
+    <Link>
+      <AdditionalDependencies>d3d11.lib;dxgi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(MSBuildProjectName)' == 'VideoProcessor-Test.vcxproj' and '$(Configuration)|$(Platform)' == 'Release|x64'">
+    <ClCompile>
+      <WholeProgramOptimization>false</WholeProgramOptimization>
+    </ClCompile>
+    <Link>
+      <LinkTimeCodeGeneration>Default</LinkTimeCodeGeneration>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup Condition="'$(VpCiNoMagewell)' == 'true' and '$(MSBuildProjectName)' == 'VideoProcessor-Test.vcxproj'">
+    <ClCompile Remove="Magewell*.cpp" />
+  </ItemGroup>
+
+  <!-- 5. VideoProcessor-BetaTests: include project dir & VideoProcessor-Lib. -->
+  <ItemDefinitionGroup Condition="'$(MSBuildProjectName)' == 'VideoProcessor-BetaTests'">
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(ProjectDir);..\VideoProcessor-Lib;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+  </ItemDefinitionGroup>
+
+  <!-- 6. VideoProcessor-Config / VideoProcessor-ConfigTests: /bigobj + ATL side-by-side fallback. -->
+  <PropertyGroup Condition="('$(MSBuildProjectName)' == 'VideoProcessor-Config' or '$(MSBuildProjectName)' == 'VideoProcessor-ConfigTests') and !Exists('$(VCToolsInstallDir)atlmfc\include\atlbase.h') and Exists('$(VCInstallDir)Tools\MSVC\14.29.30133\atlmfc\include\atlbase.h')">
+    <VpAtlFallbackInclude>$(VCInstallDir)Tools\MSVC\14.29.30133\atlmfc\include;</VpAtlFallbackInclude>
+    <VpAtlFallbackLib>$(VCInstallDir)Tools\MSVC\14.29.30133\atlmfc\lib\x64;</VpAtlFallbackLib>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(MSBuildProjectName)' == 'VideoProcessor-Config' or '$(MSBuildProjectName)' == 'VideoProcessor-ConfigTests'">
+    <ClCompile>
+      <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalIncludeDirectories>$(VpAtlFallbackInclude)%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <AdditionalLibraryDirectories>$(VpAtlFallbackLib)%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+    </Link>
+  </ItemDefinitionGroup>
+
+  <!-- 7. Auto-import each project's VP-V items.props without editing any Bill .vcxproj. -->
+  <Import Project="$(MSBuildThisFileDirectory)$(MSBuildProjectName).items.props"
+          Condition="Exists('$(MSBuildThisFileDirectory)$(MSBuildProjectName).items.props')" />
+</Project>

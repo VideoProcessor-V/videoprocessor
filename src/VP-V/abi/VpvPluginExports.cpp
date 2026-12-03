@@ -1,0 +1,94 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+#include <pch.h>
+
+// VP-V renderer-DLL C exports (compiled into VideoProcessor-VPRenderer and
+// VideoProcessor-VPRendererBeta via .items.props so Bill's LibplaceboPluginExports.cpp
+// stays at 2 minimal seam units: 1 #include + 1 CreateRenderer call).
+
+#include <IRenderer.h>
+#include <VP-V/abi/RendererAbiBridge.h>
+#include <VP-V/abi/VpBuildIdentity.h>
+#include <VP-V/abi/VpvAbi.h>
+#include <VP-V/modules/drive/led_compensation/LedDriveHoldover.h>
+
+#include <mutex>
+#include <unordered_map>
+
+namespace
+{
+	std::mutex g_liveBridgeMutex;
+	std::unordered_map<const IVideoRenderer*, Vpv::RendererAbiBridge*> g_liveBridges;
+}
+
+namespace Vpv
+{
+	void RegisterLiveBridge(const IVideoRenderer* renderer, RendererAbiBridge* bridge)
+	{
+		if (!renderer || !bridge)
+			return;
+		std::lock_guard<std::mutex> lock(g_liveBridgeMutex);
+		g_liveBridges[renderer] = bridge;
+	}
+
+	void UnregisterLiveBridge(const IVideoRenderer* renderer) noexcept
+	{
+		if (!renderer)
+			return;
+		try
+		{
+			std::lock_guard<std::mutex> lock(g_liveBridgeMutex);
+			g_liveBridges.erase(renderer);
+		}
+		catch (...)
+		{
+		}
+	}
+
+	void* QueryLiveBridge(const IVideoRenderer* renderer, const char* iid) noexcept
+	{
+		if (!renderer || !iid)
+			return nullptr;
+		try
+		{
+			Vpv::RendererAbiBridge* bridge = nullptr;
+			{
+				std::lock_guard<std::mutex> lock(g_liveBridgeMutex);
+				const auto it = g_liveBridges.find(renderer);
+				if (it == g_liveBridges.end())
+					return nullptr;
+				bridge = it->second;
+			}
+			return bridge ? bridge->Query(iid) : nullptr;
+		}
+		catch (...)
+		{
+			return nullptr;
+		}
+	}
+}
+
+extern "C" __declspec(dllexport) const char* __cdecl
+VideoProcessorLibplaceboGetBuildId()
+{
+	return VpBuildIdentity::Id();
+}
+
+extern "C" __declspec(dllexport) int __cdecl
+VideoProcessorLibplaceboEndHeldLedDrive()
+{
+	try
+	{
+		return LedDrive::EndHeldLedDrive("the VP Renderer filter is closing") ? 1 : 0;
+	}
+	catch (...)
+	{
+		return 0;
+	}
+}
+
+extern "C" __declspec(dllexport) void* __cdecl
+VideoProcessorLibplaceboVpvQueryExtension(const IVideoRenderer* renderer, const char* iid)
+{
+	return Vpv::QueryLiveBridge(renderer, iid);
+}

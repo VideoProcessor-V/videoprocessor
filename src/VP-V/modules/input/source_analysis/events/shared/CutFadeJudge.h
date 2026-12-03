@@ -1,0 +1,514 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Shared unit U7 "cut / fade / flash judge" (doc 62 section 1.2): one cut/fade/flash decision from two P4 records,
+// shared by ClassifyEvents, SkeletonModule, and HdrVetoCutDetector::Observe. v5: 576-cell affine fade law with motion
+// compensation + gridless fallback + reader-selectable vector-veto axis (default off). Pure C++14, bodies in CutFadeJudge.cpp.
+#pragma once
+
+#include <VP-V/core/ComputeOnce.h>
+#include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+namespace VpSkeleton
+{
+class SkeletonMemo;
+}
+
+namespace VpUnit
+{
+namespace CutFadeJudge
+{
+// Bump on ANY change of a threshold, a rule above or the meaning of an output.
+constexpr uint32_t kUnitVersion = 6;
+
+constexpr double kCutHistFrac = 0.50;          // normalised L1 distance / 2 above this: a different picture
+constexpr double kCutPossibleHistFrac = 0.25;  // above this (or a continuity slip): a cut is possible
+constexpr int64_t kFadeMinDiv = 64;            // fade: |mean step| >= spread / 64 ...
+constexpr int64_t kFadeMaxDiv = 4;             // ... and < spread / 4 (more is a jump, not a ramp)
+constexpr int64_t kFlashMeanDiv = 4;           // flash: |mean step| >= spread / 4 with the spread kept within spread / 4
+
+// The fade law's numbers, one set for the CPU twin and the kernel text (FadeKernelBody carries the same literals; the pinned
+// kernel hash and FadeKernelCarriesTheLawsNumbers in SharedUnitsW1Tests tie the two).
+constexpr float kFadeMinStepCodes = 0.75f;   // |mean step| window per frame at the reference rate (the caller scales it to the source rate)
+constexpr float kFadeMaxStepCodes = 24.0f;
+constexpr float kFadeMinBlack = -12.0f;      // plausible implied black level (codes)
+constexpr float kFadeMaxBlack = 48.0f;
+constexpr float kFadeScaleEps = 0.01f;       // |1 - g| at or below this: the spread did not scale (a pan), no implied black
+constexpr float kFadeGainMin = 0.5f;         // gain = clamp(sa / sb, min, max)
+constexpr float kFadeGainMax = 2.0f;
+constexpr float kFadeMinSpread = 1.0f;       // both frames' spread (codes) must exceed this
+constexpr float kFadeDivGuard = 1e-3f;       // floor of a spread used as a divisor
+constexpr float kFadeNoBlack = 1e9f;         // the implied black when the spread did not scale
+
+constexpr double kFadeRunMinGain = 0.02;      // |1 - gain| of the run (first record -> this one) above this: the picture was scaled
+constexpr double kP4CodesPerEightBit = 256.0; // P4 records hold 16-bit half-plane codes: one 8-bit-like code = 256 P4 codes
+constexpr uint32_t kFadeRunMinPairs = 2;      // a run needs two pairs (as FadeFit needs the previous pair's step): one pair is not a ramp
+
+// Derived P4-scale constants (16-bit half-plane codes).
+constexpr uint32_t kP4HistBinWidth = 65536u / SourceStats::kHistBins;                // 64: 1 10-bit P4 histogram bin
+constexpr uint32_t kBlackSpreadP4 = uint32_t(kFadeMinSpread * kP4CodesPerEightBit);  // 256: 1 8-bit code
+constexpr uint32_t kBlackMeanMaxP4 = uint32_t(kFadeMaxBlack * kP4CodesPerEightBit);  // 12288: 48 codes
+constexpr int64_t kMaxFadeStepP4 = int64_t(kFadeMaxStepCodes * kP4CodesPerEightBit); // 6144: 24 codes
+constexpr int64_t kMinFadeStepP4 = int64_t(kFadeMinStepCodes * kP4CodesPerEightBit); // 192: 0.75 codes
+constexpr double kBlackMinP4 = double(kFadeMinBlack) * kP4CodesPerEightBit;          // -3072: -12 codes
+constexpr double kBlackMaxP4 = double(kFadeMaxBlack) * kP4CodesPerEightBit;          // 12288: 48 codes
+
+// Elementary textbook ratios for the 576-cell spatial affine fade law.
+constexpr double kFadeResidualReduction = 0.5;                // 50% reduction bar: lit-cell L2 variance explained > 50% (V_fade < 0.5 * V_id) & AlignGrid shift-improvement check
+constexpr double kFadeSpatialConsensus = 0.75;                // >= 3/4 of changing lit cells move in the fade direction
+constexpr double kFadeSpatialCoverage = 0.5;                  // >= 1/2 of lit cells participate in the fade direction (and >= 1/2 of 4x2 tiles lit / stationary-background guard)
+constexpr double kFadeCellStepEps = 0.5 * double(kFadeMinSpread); // 0.5 8-bit code = half-LSB quantization floor
+// ITU-R BT.709-6 / Rec.601 studio-swing nominal peak white (8-bit code 235 on kGridScale = 1/256).
+constexpr double kStudioPeakWhiteCodes = 235.0;
+
+// ---- the record-sequence cut law "T2" (U7-accuracy, v2) constants & grid helpers -----------------------------------------
+constexpr int kGridW = int(SourceStats::kGridCols);
+constexpr int kGridH = int(SourceStats::kGridRows);
+constexpr int kLocalRadius = 2;                // L: the +-cell neighbourhood
+constexpr int kShiftRadius = 1;                // S: the +-cell shifts
+// Whole-picture lit-area floor derived from kFadeMaxDiv (4): 392 / 4 = 98 interior cells (25%), below letterboxed scenes (~56-75%) while rejecting localized graphics on black.
+constexpr int kFadeMinLitCells = ((kGridH - 2 * kLocalRadius) * (kGridW - 2 * kLocalRadius)) / int(kFadeMaxDiv);
+constexpr double kGridScale = 1.0 / 256.0;     // 16-bit cell codes to the grid scale of the thresholds
+constexpr double kLogOffset = 4.0;             // log(g + 4)
+constexpr double kSpikeL = 6.0;
+constexpr double kSpikeRatio = 1.8;
+constexpr double kSpikeEps = 1.0;
+constexpr double kLowTierL = 4.0;
+constexpr double kLowTierS = 0.2;
+constexpr double kHardH = 0.5;
+constexpr double kHardG = 6.0;
+constexpr double kSameStructure = 0.4;
+constexpr double kFlatF = 0.02;
+constexpr double kReturnFraction = 3.0;        // flash: the k-1 -> k+1 return under a third of the step
+constexpr int kBackFrames = 3;
+constexpr int kRefFrames = 4;
+
+struct Grid {
+    double g[kGridH][kGridW];
+    double hn[SourceStats::kHistBins];
+    bool valid = false;
+};
+
+void GridOf(const SourceStats::Record& r, Grid* out);
+double MeanCellDifference(const Grid& a, const Grid& b);
+double HistHalfL1(const Grid& a, const Grid& b);
+// L and the fitted gain A of prev -> cur.
+void LocalResidual(const Grid& prev, const Grid& cur, double* residual, double* gain);
+
+struct Gradients {
+    double h[kGridH][kGridW - 1];
+    double v[kGridH - 1][kGridW];
+};
+
+void GradientsOf(const Grid& a, Gradients* out);
+double Flatness(const Grid& a);
+
+// Shared blank / black / flat verdict derived strictly from P4 + U7 contract constants (O#5 M1; out-of-line in CutFadeJudge.cpp).
+struct BlankVerdict {
+    bool blank = false;
+    bool black = false;
+    bool flat = false;
+};
+BlankVerdict BlankOf(const SourceStats::Record& rec);
+
+// ---- 576-cell spatial affine fade helpers -------------------------------------------------------------------------------
+
+struct GridFadeFit {
+    bool valid = false;
+    int dir = 0;
+    double gain = 1.0;
+    double black = double(kFadeNoBlack);
+    double eId = 0.0;
+    double eFade = 0.0;
+    double vx = 0.0;
+    double vy = 0.0;
+    int litCells = 0;
+    int sameSign = 0;
+    int oppSign = 0;
+};
+
+template <typename CellT>
+inline void LoadGridCodes(const CellT* cells, double out[kGridH][kGridW])
+{
+    for (int y = 0; y < kGridH; ++y)
+        for (int x = 0; x < kGridW; ++x)
+            out[y][x] = double(cells[y * kGridW + x]) * kGridScale;
+}
+
+double BilinearGrid(const double g[kGridH][kGridW], double y, double x);
+
+struct InteriorCurStats {
+    double curCentered[kGridH][kGridW];
+    double my = 0.0;
+    double syy = 0.0;
+};
+
+// Out-of-line non-template alignment and affine fade-fit helpers in CutFadeJudge.cpp (VideoProcessor-Lib).
+// Precompute cur's zero-mean interior once for all (2 * rad + 1)^2 integer shifts.
+void ComputeInteriorCurStats(const double cur[kGridH][kGridW], InteriorCurStats* out);
+
+// Evaluates (a, c, sxx, corr) for integer shift (sy, sx) with zero copies and zero BilinearGrid calls.
+// Precondition: |sy| <= kLocalRadius and |sx| <= kLocalRadius (guarantees y + sy and x + sx stay in-bounds).
+void EvalIntShiftCorr(const double ref[kGridH][kGridW], const InteriorCurStats& cs,
+                      int sy, int sx, double* outA, double* outC, double* outSxx, double* outCorr);
+
+// Evaluates L1 affine residual for integer shift (sy, sx), called lazily only for (0, 0) and improving shifts.
+double EvalIntShiftEFade(const double ref[kGridH][kGridW], const double cur[kGridH][kGridW],
+                         int sy, int sx, double a, double c);
+
+struct HoistedBilinear {
+    int oy0 = 0, oy1 = 0, ox0 = 0, ox1 = 0;
+    double w00 = 1.0, w01 = 0.0, w10 = 0.0, w11 = 0.0;
+    bool exactInt = true;
+};
+
+// Precomputed constant-offset bilinear stencil for uniform shift (shiftY, shiftX) (out-of-line in CutFadeJudge.cpp).
+HoistedBilinear MakeHoistedBilinear(double shiftY, double shiftX);
+double SampleHoisted(const double g[kGridH][kGridW], int y, int x, const HoistedBilinear& hb);
+double SampleHoistedClamped(const double g[kGridH][kGridW], int y, int x, const HoistedBilinear& hb);
+void EvalInteriorAffine(const double aligned[kGridH][kGridW], const double cur[kGridH][kGridW],
+                        double* outA, double* outC, double* outSxx, double* outCorr, double* outEFade);
+void SampleInteriorPairShifted(const double ref[kGridH][kGridW], const double cur[kGridH][kGridW],
+                               int iy, int ix, double fy, double fx,
+                               double refS[kGridH][kGridW], double curS[kGridH][kGridW]);
+// Decoupled global translation alignment (integer Pearson + symmetric sub-cell Gauss-Newton).
+void AlignGrid(const double ref[kGridH][kGridW], const double cur[kGridH][kGridW], int searchRadius,
+               double refAligned[kGridH][kGridW], double curAligned[kGridH][kGridW],
+               double* outVx, double* outVy);
+GridFadeFit FitGridFadeAligned(const double refAligned[kGridH][kGridW], const double curAligned[kGridH][kGridW],
+                               double vx, double vy);
+GridFadeFit FitMotionTolerantFade(const double refAligned[kGridH][kGridW], const double curAligned[kGridH][kGridW],
+                                  double vx, double vy, bool allowNearBlackCollapse = false, bool activeFade = false);
+bool HighlightScalingConsistent(uint32_t refP99P4, uint32_t curP99P4, double gain, double black, int dir,
+                                double clippedMinDrop = 1.0 / double(kFadeMaxDiv));
+
+GridFadeFit FitGridFadeGrid(const double ref[kGridH][kGridW], const double cur[kGridH][kGridW], int searchRadius);
+
+// Reusable per-pair kShiftRadius alignment and adjacent fit shared between ClassifyEvents and FoldFadeRun.
+struct AlignedPairCache {
+    bool valid = false;
+    double prevAligned[kGridH][kGridW] = {};
+    double curAligned[kGridH][kGridW] = {};
+    double vx = 0.0;
+    double vy = 0.0;
+    GridFadeFit adjFit;
+    bool adjFitValid = false;
+};
+
+template <typename RefT, typename CurT>
+inline GridFadeFit FitGridFade(const RefT* refCells, const CurT* curCells, int searchRadius)
+{
+    double ref[kGridH][kGridW], cur[kGridH][kGridW];
+    LoadGridCodes(refCells, ref);
+    LoadGridCodes(curCells, cur);
+    return FitGridFadeGrid(ref, cur, searchRadius);
+}
+
+// Count interior cells brightening / darkening beyond half-LSB between two grids (for black-boundary monotonicity checks).
+void CountCellStepSigns(const uint32_t* prevCells, const uint32_t* curCells, int* outBrightened, int* outDarkened);
+
+struct EventSignals {
+    bool cut = false;
+    bool cutPossible = false;
+    bool fade = false;
+    bool flash = false;
+    uint32_t histDistance = 0;   // normalised L1 distance, 0..65535 (65535 = disjoint histograms)
+};
+
+uint32_t HistDistance(const SourceStats::Record& a, const SourceStats::Record& b);
+
+// Out-of-line in CutFadeJudge.cpp (VideoProcessor-Lib).
+EventSignals ClassifyEvents(const SourceStats::Record& prev, const SourceStats::Record& cur, bool fullBetween,
+                            bool continuityBetween, AlignedPairCache* outCache = nullptr);
+
+enum class Strength { None, Minor, Full };
+
+inline Strength StrengthOf(const EventSignals& e) { return e.cut ? Strength::Full : e.cutPossible ? Strength::Minor : Strength::None; }
+
+// ---- the record-sequence cut law "T2" (U7-accuracy, v2) ------------------------------------------------------------------
+double ShiftedCorrelation(const Gradients& p, const Gradients& c, int sy, int sx);
+double StructureCorrelation(const Grid& prev, const Grid& cur);
+
+struct PairScore {
+    double L = 0.0, A = 1.0, G = 0.0, H = 0.0, S = 0.0;
+};
+
+PairScore ScorePair(const Grid& prev, const Grid& cur);
+
+struct CutVerdict {
+    uint64_t seq = 0;
+    bool known = false;
+    bool confirmed = false;
+    bool cut = false;
+    bool flash = false;
+    bool candidate = false;
+    bool partStart = false;
+    bool gridLaw = false;
+    float strength = 0.0f;
+    float bar = 0.0f;
+    PairScore score;
+};
+
+class CutTracker {
+public:
+    void Reset();
+    CutVerdict Push(uint64_t seq, const SourceStats::Record& rec);
+    CutVerdict Provisional();
+
+private:
+    struct Entry {
+        uint64_t seq = 0;
+        Grid grid;
+        SourceStats::Record rec;
+        bool fallbackRec = false;
+        bool partStart = false;
+        bool flat = false;
+        double F = 1.0;
+        PairScore score;
+        bool scored = false;
+        CutVerdict verdict;
+    };
+    static constexpr int kHistory = kRefFrames + 1;
+
+    static CutVerdict StartVerdict(uint64_t seq);
+    const Entry* Back(int i) const;
+    void ScoreAgainst(const Entry& prev, Entry* cur) const;
+    void Commit(const Entry& e);
+    static bool Lit(const Entry& j, const Entry* before);
+    CutVerdict Judge(Entry* k, const Entry* ahead) const;
+
+    Entry history_[kHistory];
+    int head_ = 0;
+    int count_ = 0;
+    Entry pending_;
+    bool hasPending_ = false;
+};
+
+// ---- the soft reset on a high-confidence non-cut candidate (cut_soft_reset; C5 batch B) --------------------------------------
+constexpr float kSoftResetBar = 1.0f;
+constexpr float kSoftResetDepth = 0.5f;
+
+inline float SoftResetStrength(bool confirmed, bool candidate, bool cut, bool flash, bool fade, float strength)
+{
+    if (!confirmed || !candidate || cut || flash || fade || !(strength >= kSoftResetBar))
+        return 0.0f;
+    return strength < 1.0f ? strength : 1.0f;
+}
+
+inline float SoftResetKeep(float softStrength)
+{
+    const float s = softStrength > 0.0f ? (softStrength < 1.0f ? softStrength : 1.0f) : 0.0f;
+    return 1.0f - kSoftResetDepth * s;
+}
+
+// ---- the veto detector's rule (HdrVetoCutDetector) ---------------------------------------------------------------------
+constexpr float kGridDifference = 24.0f;
+constexpr float kHistogramDistance = 0.15f;
+constexpr float kHistogramDistanceAlone = 0.35f;
+
+struct GridHistThresholds {
+    float gridDifference = kGridDifference;
+    float histogramDistance = kHistogramDistance;
+    float histogramDistanceAlone = kHistogramDistanceAlone;
+};
+
+template <class T>
+inline T MeanAbsDifference(const T* a, const T* b, size_t n)
+{
+    T sum = T(0);
+    for (size_t i = 0; i < n; ++i)
+        sum += std::fabs(a[i] - b[i]);
+    return sum / static_cast<T>(n);
+}
+
+inline bool GridHistCut(float grid, float histogram, const GridHistThresholds& t = GridHistThresholds())
+{
+    return (grid >= t.gridDifference && histogram >= t.histogramDistance) || histogram >= t.histogramDistanceAlone;
+}
+
+// ---- the fade fit (M4) -------------------------------------------------------------------------------------------------
+struct FadeParams {
+    bool enabled = true;
+    float minStepCodes = kFadeMinStepCodes;
+    float maxStepCodes = kFadeMaxStepCodes;
+    float minBlack = kFadeMinBlack;
+    float maxBlack = kFadeMaxBlack; bool u7FadeConfirmed = false; // matches #ifdef U7_FADE_CONFIRMED in FadeKernelBody()
+};
+
+struct FadeIn {
+    float meanA = 0, meanB = 0, spreadA = 0, spreadB = 0;
+    float previousStep = 0;
+};
+
+struct FadeOut {
+    bool fading = false;
+    float gain = 1.0f;
+    float offset = 0.0f;
+    float step = 0.0f;
+};
+
+FadeOut FadeFit(const FadeIn& in, const FadeParams& p = FadeParams());
+
+// ---- the multi-frame fade law (unit version 5) ---------------------------------------------------------------------------
+
+struct FadeRun {
+    int32_t direction = 0;      // +1 the picture brightens, -1 it darkens, 0 no run
+    uint32_t pairs = 0;         // pairs in the run
+    uint32_t fadePairs = 0;     // confirmed fade pairs inside the run
+    uint32_t baseMean = 0;      // the run's anchor record: mean and p99 (P4 codes)
+    uint32_t baseP99 = 0;
+    uint32_t midP99 = 0;        // p99 of the midCells anchor snapshot (kept in sync across pan leapfrogs)
+    uint32_t blackBaseMean = 0; // original flat-black origin mean / p99 when blackOrigin is true
+    uint32_t blackBaseP99 = 0;
+    uint32_t refSpread = 0;     // the largest p99 - p01 inside the run
+    uint32_t endPixels = 0;     // the record the run ends at
+    uint32_t endMean = 0, endP01 = 0, endP50 = 0, endP99 = 0;
+    bool baseGridValid = false;
+    bool midGridValid = false;
+    bool blackOrigin = false;
+    uint16_t baseCells[kGridW * kGridH] = {};
+    uint16_t midCells[kGridW * kGridH] = {};
+    uint16_t blackBaseCells[kGridW * kGridH] = {};
+    double cumVx = 0.0, cumVy = 0.0;
+    double midCumVx = 0.0, midCumVy = 0.0;
+    double anchorKeep = 1.0;
+    double midAnchorKeep = 1.0;
+    double keep = 1.0;
+};
+
+inline bool FadeRunEndsAt(const FadeRun& run, const SourceStats::Record& r)
+{
+    return run.endPixels == r.pixelCount && run.endMean == r.mean && run.endP01 == r.p01 && run.endP50 == r.p50 && run.endP99 == r.p99;
+}
+
+inline void FadeRunEndAt(FadeRun& run, const SourceStats::Record& r)
+{
+    run.endPixels = r.pixelCount;
+    run.endMean = r.mean;
+    run.endP01 = r.p01;
+    run.endP50 = r.p50;
+    run.endP99 = r.p99;
+}
+
+inline void CopyCellsTo16(const uint32_t* src, uint16_t* dst)
+{
+    for (int i = 0; i < kGridW * kGridH; ++i)
+        dst[i] = uint16_t(src[i] > 65535u ? 65535u : src[i]);
+}
+
+// Out-of-line in CutFadeJudge.cpp (VideoProcessor-Lib).
+bool FoldFadeRun(const SourceStats::Record& prev, const SourceStats::Record& cur, const EventSignals& e, FadeRun& run,
+                 double* frameKeep = nullptr, const AlignedPairCache* preAligned = nullptr);
+
+// ---- the partial reset on fades (unit version 4) -------------------------------------------------------------------------
+double PairFadeKeep(const SourceStats::Record& prev, const SourceStats::Record& cur);
+double FrameFadeKeep(const SourceStats::Record& prev, const SourceStats::Record& cur, bool pairFade, bool runFade, double runKeep);
+
+// ---- the matcher's trust cut (M3) ---------------------------------------------------------------------------------------------
+constexpr float kTrustCutShareAlone = 0.05f;
+
+inline bool TrustCut(float share, float minShare, float histDistance, float cutHistogram, bool regional)
+{
+    return regional ? (share < minShare && (histDistance > cutHistogram || share < kTrustCutShareAlone)) : share < minShare;
+}
+
+// ---- GLSL -----------------------------------------------------------------------------------------------------------------
+inline const char* FadeKernelHeader()
+{
+    return R"GLSL(
+shared vec4 fm_[256];
+shared float fn_[256];
+)GLSL";
+}
+
+inline const char* FadeKernelBody()
+{
+    return R"GLSL(
+uint i = gl_LocalInvocationIndex;
+ivec2 ls = textureSize(l2_a, 0);
+int lc = ls.x * ls.y;
+vec4 acc = vec4(0.0);
+float an = 0.0;
+#ifdef PICTURE
+vec4 pa_r = texelFetch(picture, ivec2(0), 0);
+#endif
+for (int k = int(i); k < lc; k += 256) {
+    ivec2 p = ivec2(k % ls.x, k / ls.x);
+#ifdef PICTURE
+    // Black bars: the picture's mean and spread only.
+    vec2 c_ = (vec2(p) + vec2(0.5)) * 32.0;
+    if (c_.x < pa_r.x || c_.y < pa_r.y || c_.x >= pa_r.z || c_.y >= pa_r.w)
+        continue;
+#endif
+    float a = texelFetch(l2_a, p, 0).r, b = texelFetch(l2_b, p, 0).r;
+    acc += vec4(a, b, a * a, b * b);
+    an += 1.0;
+}
+fm_[i] = acc;
+fn_[i] = an;
+barrier();
+for (uint st = 128u; st > 0u; st >>= 1) {
+    if (i < st) {
+        fm_[i] += fm_[i + st];
+        fn_[i] += fn_[i + st];
+    }
+    barrier();
+}
+if (i == 0u) {
+    float n = max(fn_[0], 1.0);
+    float ma = fm_[0].x / n, mb = fm_[0].y / n;
+    float sa = sqrt(max(fm_[0].z / n - ma * ma, 0.0)), sb = sqrt(max(fm_[0].w / n - mb * mb, 0.0));
+    vec4 prev = imageLoad(state_io, ivec2(0));
+    float d = mb - ma;
+    // A fade scales the picture about its black level: B ~ black + g x (A -
+    // black), with g = B's spread over A's. A pan moves the mean with the
+    // content entering and leaving while the spread stays (g ~ 1), which puts
+    // the implied black level far outside the plausible range.
+    float g = sb / max(sa, 1e-3);
+    float black = abs(1.0 - g) > 0.01 ? (mb - g * ma) / (1.0 - g) : 1e9;
+    bool scaled = abs(1.0 - g) > 0.01 && black > -12.0 && black < 48.0;
+#ifdef U7_FADE_CONFIRMED
+    bool fade_on = scaled && abs(d) > fade_lo && abs(d) < fade_hi && sa > 1.0 && sb > 1.0;
+#else
+    bool fade_on = scaled && abs(d) > fade_lo && abs(d) < fade_hi && abs(prev.w) > fade_lo && sign(d) == sign(prev.w) && sa > 1.0 && sb > 1.0;
+#endif
+    float gain = clamp(sa / max(sb, 1e-3), 0.5, 2.0);
+    imageStore(state_io, ivec2(0), vec4(gain, ma - gain * mb, fade_on ? 1.0 : 0.0, d));
+}
+)GLSL";
+}
+
+inline const char* TrustCutRegionalLine()
+{
+    return R"GLSL(    bool cut = share < min_share && (hist_d > cut_hist || share < 0.05);
+)GLSL";
+}
+
+inline const char* TrustCutPlainLine()
+{
+    return R"GLSL(    bool cut = share < min_share;
+)GLSL";
+}
+
+// B6-D8-VECTOR-VETO: reader-selectable vector-veto axis (default OFF: preserves every existing U7 gate).
+// Trust threshold derived from the 1/2 majority bar (kCutHistFrac = 0.50; matches OpticalFlowTrust w > 0.5 & DetailPulse kTrustMin).
+extern const double kVectorVetoMinTrust;
+struct VectorVeto {
+    bool enabled = false;  // default OFF
+    bool trusted = false;  // true only when upstream motion vectors verify continuity
+    double trust = -1.0;   // < 0: boolean trusted mode; >= 0: requires trust >= kVectorVetoMinTrust (NaN fails closed)
+};
+bool ShouldVetoCut(const VectorVeto& v);
+bool ApplyVectorVeto(bool cut, const VectorVeto& v);
+bool ApplyVectorVeto(bool cut, const VectorVeto& v, bool* vetoedOut);
+bool ReadMemoVectorTrust(VpSkeleton::SkeletonMemo* memo, uint64_t seq);
+bool ReadMemoVectorTrust(VpSkeleton::SkeletonMemo* memo, uint64_t seq, double* trustOut);
+bool ResolveSceneVectorVeto(uint64_t seq, bool cut, bool (*trustReader)(uint64_t, double*), VpSkeleton::SkeletonMemo* memo, bool* vetoedOut);
+
+} // namespace CutFadeJudge
+} // namespace VpUnit

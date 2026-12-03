@@ -1,0 +1,493 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// VP-V status and control methods on VpvHostAccess::RendererState plus the thin
+// VpvHostAccess::* static ABI bridge dispatchers (declared in VpvLvrSeam.h).
+// Included ONCE at the bottom of LvrHostAccess.inl; zero LibplaceboVideoRenderer::*
+// out-of-line method definitions.
+#pragma once
+
+// Dynamic Drive (WP-15): what the host adapter needs from this renderer, built per call.
+LedDrive::HostContext VpvHostAccess::RendererState::DynamicDriveContext() const
+{
+	LedDrive::HostContext context;
+	if (ImplState* impl = FindImpl())
+	{
+		context.frame = &impl->dynamicDrive;
+		context.implInitialized = m_implInitialized.load(std::memory_order_acquire);
+		context.projectorAllowed =
+			impl->pipelineSlots.Runs(PipelineSlots::Id::DriveProjectorControl);
+		context.lastRenderStartedTick =
+			impl->libplaceboRenderStartedTick.load(std::memory_order_acquire);
+	}
+	return context;
+}
+
+// RS-232 connection test: stop the LED drive (it restores full light and
+// closes the port), unless video is playing; ResumeLedDriveAfterTest starts it
+// again from the saved settings.
+bool VpvHostAccess::RendererState::GetCalibrationOutput(
+	Calibration::PatternOutputInfo& info) const
+{
+	info = Calibration::PatternOutputInfo();
+	auto setReason = [&info](const char* text) {
+		strncpy_s(info.reason, sizeof(info.reason), text, _TRUNCATE);
+	};
+	ImplState* impl = FindImpl();
+	if (!impl || !m_implInitialized.load(std::memory_order_acquire))
+	{
+		setReason("the VP Renderer is not running (start VP with any source)");
+		return false;
+	}
+	if (m_state.load(std::memory_order_acquire) != ::RendererState::RENDERSTATE_RENDERING)
+	{
+		setReason("the VP Renderer is not rendering (start VP with any source)");
+		return false;
+	}
+	return impl->calibrationHost.CollectOutputInfo(
+		impl->renderMutex,
+		m_calibrationPatternActive.load(std::memory_order_acquire),
+		[this, impl]() -> CalibrationLutHost::OutputFacts {   // runs with renderMutex held
+			double hz = impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
+			if (!(hz > 0.0))
+				hz = MonitorRefreshHz(m_videoHwnd);
+			const bool limitedLevels =
+				impl->bill.EncodingLevels(impl->actualOutput.encoding) == PL_COLOR_LEVELS_LIMITED;
+			return {
+				impl->negotiatedSwapchainFormat,
+				impl->activeSettings.displayBitDepth,
+				limitedLevels,
+				impl->bill.TargetIsBt2020(),
+				hz,
+				impl->swapchain != nullptr && !impl->outputResourcesRetired
+			};
+		},
+		info);
+}
+
+bool VpvHostAccess::RendererState::SetCalibrationPattern(
+	const Calibration::PatternRequest& request, CString& reason)
+{
+	reason.Empty();
+	ImplState* impl = FindImpl();
+	if (!impl)
+	{
+		reason = TEXT("the VP Renderer is not running");
+		return !request.active;
+	}
+	if (request.active)
+	{
+		if (m_state.load(std::memory_order_acquire) != ::RendererState::RENDERSTATE_RENDERING)
+		{
+			reason = TEXT("the VP Renderer is not rendering (start VP with any source)");
+			return false;
+		}
+	}
+	return impl->calibrationHost.SetPatterns(
+		request,
+		m_calibrationPatternActive,
+		{
+			[this]() { return m_dynamicDrive.SuspendForCalibration(DynamicDriveContext()); },
+			[this](const char* why) { bill.BeginQueueGeneration(why); },
+			[this]() { m_queueChanged.notify_all(); },
+			[this]() { m_dynamicDrive.ResumeAfterCalibration(DynamicDriveContext()); },
+			[impl]() { impl->ReleaseFallback("calibration patch"); }
+		});
+}
+
+bool VpvHostAccess::RendererState::SuspendLedDriveForTest(CString& reason)
+{
+	reason.Empty();
+	std::string why;
+	const bool suspended = m_dynamicDrive.SuspendForTest(DynamicDriveContext(), why);
+	if (!suspended)
+		reason = CString(why.c_str());
+	return suspended;
+}
+
+// Integration 2026-10-17: the forced shutdown's LED stop. The render state lock may be
+// held by the blocked retirement, so the module comes from the render loop's atomic copy
+// (or the host adapter's when the lock is free at once). Stop() restores full light.
+bool VpvHostAccess::RendererState::StopLedDriveForShutdown()
+{
+	// Only the render side's module copy and a lock that is free at once (never pipelineSlots:
+	// the render thread may be rebuilding it while a blocked retirement holds the state lock).
+	LedDrive::HostContext context;
+	if (ImplState* impl = FindImpl())
+		context.frame = &impl->dynamicDrive;
+	return m_dynamicDrive.StopForShutdown(context);
+}
+
+void VpvHostAccess::RendererState::ResumeLedDriveAfterTest()
+{
+	m_dynamicDrive.ResumeAfterTest(DynamicDriveContext());
+}
+
+bool VpvHostAccess::RendererState::GetDejudderStatus(CString& status) const
+{
+	status.Empty();
+	const ImplState* impl = FindImpl();
+	if (!impl)
+		return false;
+	std::lock_guard<std::mutex> guard(impl->dejudderStatusMutex);
+	if (impl->dejudderStatus.empty())
+		return false;
+	status = CString(impl->dejudderStatus.c_str());
+	return true;
+}
+
+bool VpvHostAccess::RendererState::GetFallbacksStatus(CString& status) const
+{
+	status.Empty();
+	const ImplState* impl = FindImpl();
+	if (!impl)
+		return false;
+	const std::string line = RendererExtension::WithStatusLines(
+		RendererExtension::StatusKind::Fallbacks,
+		impl,
+		impl->fallbacks.Heading());
+	status = CString(line.c_str());
+	return true;
+}
+
+// VP-V (WP-11): the renderer's VP lines through the generic module status entry; the keys and
+// format live in src/VP-V/core/StatusText.h, the lines come from the getters above.
+bool VpvHostAccess::RendererState::GetModuleStatus(
+	const char* module, CString& status) const
+{
+	std::wstring text;
+	const ImplState* impl = FindImpl();
+	const bool answered = VpStatusText::RendererModuleStatus<wchar_t>(
+		module,
+		[this, impl](VpStatusText::RendererLines<wchar_t>& lines)
+		{
+			CString line;   // read after each getter (argument order is unspecified)
+			const auto take = [&line](VpStatusText::Line<wchar_t>& to, bool known) {
+				to.Set(known, line.GetString());
+			};
+			take(lines.dejudder, GetDejudderStatus(line));
+			take(lines.fallbacks, GetFallbacksStatus(line));
+			take(lines.ledDrive, GetLedDriveStatus(line));
+			take(lines.sourceResolution, GetSourceResolutionStatus(line));
+			if (impl && !impl->pipelineSlots.OriginalPathway())
+			{
+				// CF-1 FIX1 SHOULD 5: colour.appearance in Ctrl+I, OFF included (silent on Original)
+				const CString appearance(impl->dvStage.AppearanceStatusShown().c_str());
+				lines.appearance.Set(true, appearance.GetString());
+				// A2: silent on Original
+				const CString btbWtw(
+					impl->extendedRange.StatusShown(&impl->passTimerHook).c_str());
+				lines.btbWtw.Set(true, btbWtw.GetString());
+			}
+			std::vector<std::string> extensionLines;
+			RendererExtension::CollectStatusLines(
+				RendererExtension::StatusKind::Lines, impl, extensionLines);
+			VpStatusText::SetExtensionLines(
+				lines,
+				extensionLines,
+				[](const std::string& s) {
+					return std::wstring(CString(s.c_str()).GetString());
+				});
+		},
+		text);
+	status = text.c_str();
+	return answered;
+}
+
+bool VpvHostAccess::RendererState::InvokeModuleCommand(
+	const char* module, const char* command, CString& reply)
+{
+	std::string text;
+	const bool handled = RendererExtension::CommandFor(FindImpl(), module, command, text);
+	reply = CString(text.c_str());
+	return handled;
+}
+
+// feat/dv-l8 WIP (plugin API 43): the dv_compare_capture shortcut (DvCompareCapture.h).
+bool VpvHostAccess::RendererState::ToggleDvCompareCapture(CString& status)
+{
+	status.Empty();
+	ImplState* impl = FindImpl();
+	if (!impl)
+		return false;
+	std::string reply;
+	if (!impl->captures.Invoke(DvCompareCapture::kCommand, reply))
+		return false;
+	status = CString(reply.c_str());
+	return true;
+}
+
+bool VpvHostAccess::RendererState::GetLedDriveStatus(CString& status) const
+{
+	status = CString(m_dynamicDrive.StatusText().c_str());
+	return true;
+}
+
+bool VpvHostAccess::RendererState::GetSourceResolutionStatus(CString& status) const
+{
+	status.Empty();
+	const ImplState* impl = FindImpl();
+	if (!impl)
+		return false;
+	const auto& monitor = impl->vpv.sourceAnalysis.sourceMonitor;
+	const std::string selection = monitor.Selection();
+	std::string line = SourceResolutionMonitor::Describe(
+		monitor.Read(), monitor.AutoRatio(), selection == "auto");
+	line += "; source_resolution " + selection;
+	std::string p0Line;   // R4a (resync_event on): the per-axis re-base and its source-time fades
+	if (impl->rebaseP0Status.Text(p0Line))
+		line += "; " + p0Line;
+	status = CString(line.c_str());
+	return true;
+}
+
+bool VpvHostAccess::RendererState::GetContentIntentStatus(
+	ContentIntentStatus& status) const
+{
+	status = {};
+	const ImplState* impl = FindImpl();
+	if (!impl)
+		return false;
+	status = impl->contentIntent->Status();
+	return status.enabled;
+}
+
+// Intent interpreter items 2-5 (2026-10-17): what the GUI shows (stats overlay,
+// crash state, log). False when every one of the four functions is off.
+bool VpvHostAccess::RendererState::GetIntentStatus(IntentStatus& status) const
+{
+	status = {};
+	ImplState* impl = FindImpl();
+	if (!impl)
+		return false;
+	status.motion = impl->vpv.motion.intent.intentInterpreter->MotionStatus();
+	auto& ledIntent = impl->vpv.led.intent;
+	std::lock_guard<std::mutex> guard(ledIntent.intentMutex);
+	const double ownerBlack = impl->sdrBlackNits;
+	const double appliedBlack = ledIntent.ambientAppliedBlackNits > 0.0 ?
+		ledIntent.ambientAppliedBlackNits : ownerBlack;
+	AmbientAdapt::FillStatus(
+		ledIntent.ambientSettings,
+		ledIntent.ambientFilter,
+		ownerBlack,
+		appliedBlack,
+		status.ambient);
+	status.ambient.enabled = ledIntent.ambientSettings.enabled;
+	if (status.ambient.enabled && !status.ambient.sensorValid)
+		CopyIntentText(status.ambient.reason, "no room reading (detector off or lost)");
+	else if (status.ambient.enabled && !(ledIntent.ambientSettings.strength > 0.0))
+		CopyIntentText(status.ambient.reason, "strength 0");
+	if (ledIntent.intentBlackPublished != BlackIntentMode::Off)
+	{
+		status.black = ledIntent.blackIntentStatus;
+		status.black.mode = ledIntent.intentBlackPublished;
+	}
+	if (ledIntent.intentDisplayPublished)
+	{
+		status.display = ledIntent.displayIntentStatus;
+		status.display.enabled = true;
+	}
+	return status.motion.enabled || status.ambient.enabled ||
+		status.black.mode != BlackIntentMode::Off || status.display.enabled;
+}
+
+// The GUI's [ambient] detector reading, about once a second (IRenderer contract).
+void VpvHostAccess::RendererState::SetAmbientLux(
+	double lux, bool valid, double nowSeconds)
+{
+	ImplState* impl = FindImpl();
+	if (!impl)
+		return;
+	auto& ledIntent = impl->vpv.led.intent;
+	std::lock_guard<std::mutex> guard(ledIntent.intentMutex);
+	if (!ledIntent.ambientSettings.enabled && !ledIntent.roomLightFeed)
+		return;
+	if (valid && std::isfinite(lux))
+		ledIntent.ambientFilter.AddReading(lux < 0.0 ? 0.0 : lux, nowSeconds);
+	else
+		ledIntent.ambientFilter.Tick(nowSeconds);
+	// CF-1 CAM-2: the one filter, published as the room_light product.
+	ledIntent.roomLight.Publish(RoomLight::MakeRecord(ledIntent.ambientFilter, 0));
+}
+
+// =========================================================================
+// Cross-TU ABI bridge static dispatchers (declared in VpvLvrSeam.h)
+// =========================================================================
+
+bool VpvHostAccess::GetModuleStatus(
+	const LibplaceboVideoRenderer& r, const char* module, CString& status)
+{
+	const RendererState* rs = VpvHostStore::FindRenderer(&r);
+	if (!rs)
+	{
+		status.Empty();
+		return false;
+	}
+	return rs->GetModuleStatus(module, status);
+}
+
+bool VpvHostAccess::InvokeModuleCommand(
+	LibplaceboVideoRenderer& r, const char* module, const char* command, CString& reply)
+{
+	return VpvHostStore::RendererOf(r).InvokeModuleCommand(module, command, reply);
+}
+
+bool VpvHostAccess::GetDejudderStatus(
+	const LibplaceboVideoRenderer& r, CString& status)
+{
+	const RendererState* rs = VpvHostStore::FindRenderer(&r);
+	if (!rs)
+	{
+		status.Empty();
+		return false;
+	}
+	return rs->GetDejudderStatus(status);
+}
+
+bool VpvHostAccess::GetSourceResolutionStatus(
+	const LibplaceboVideoRenderer& r, CString& status)
+{
+	const RendererState* rs = VpvHostStore::FindRenderer(&r);
+	if (!rs)
+	{
+		status.Empty();
+		return false;
+	}
+	return rs->GetSourceResolutionStatus(status);
+}
+
+bool VpvHostAccess::GetFallbacksStatus(
+	const LibplaceboVideoRenderer& r, CString& status)
+{
+	const RendererState* rs = VpvHostStore::FindRenderer(&r);
+	if (!rs)
+	{
+		status.Empty();
+		return false;
+	}
+	return rs->GetFallbacksStatus(status);
+}
+
+bool VpvHostAccess::GetLedDriveStatus(
+	const LibplaceboVideoRenderer& r, CString& status)
+{
+	const RendererState* rs = VpvHostStore::FindRenderer(&r);
+	if (!rs)
+	{
+		status.Empty();
+		return false;
+	}
+	return rs->GetLedDriveStatus(status);
+}
+
+bool VpvHostAccess::SuspendLedDriveForTest(
+	LibplaceboVideoRenderer& r, CString& reason)
+{
+	return VpvHostStore::RendererOf(r).SuspendLedDriveForTest(reason);
+}
+
+void VpvHostAccess::ResumeLedDriveAfterTest(LibplaceboVideoRenderer& r)
+{
+	VpvHostStore::RendererOf(r).ResumeLedDriveAfterTest();
+}
+
+bool VpvHostAccess::StopLedDriveForShutdown(LibplaceboVideoRenderer& r)
+{
+	RendererState* rs = VpvHostStore::FindRenderer(&r);
+	return rs ? rs->StopLedDriveForShutdown() : true;
+}
+
+bool VpvHostAccess::GetIntentStatus(
+	const LibplaceboVideoRenderer& r, IntentStatus& status)
+{
+	const RendererState* rs = VpvHostStore::FindRenderer(&r);
+	if (!rs)
+	{
+		status = {};
+		return false;
+	}
+	return rs->GetIntentStatus(status);
+}
+
+bool VpvHostAccess::GetContentIntentStatus(
+	const LibplaceboVideoRenderer& r, ContentIntentStatus& status)
+{
+	const RendererState* rs = VpvHostStore::FindRenderer(&r);
+	if (!rs)
+	{
+		status = {};
+		return false;
+	}
+	return rs->GetContentIntentStatus(status);
+}
+
+void VpvHostAccess::SetAmbientLux(
+	LibplaceboVideoRenderer& r, double lux, bool valid, double nowSeconds)
+{
+	VpvHostStore::RendererOf(r).SetAmbientLux(lux, valid, nowSeconds);
+}
+
+bool VpvHostAccess::GetCalibrationOutput(
+	const LibplaceboVideoRenderer& r, Calibration::PatternOutputInfo& info)
+{
+	const RendererState* rs = VpvHostStore::FindRenderer(&r);
+	if (!rs)
+	{
+		info = Calibration::PatternOutputInfo();
+		strncpy_s(
+			info.reason,
+			sizeof(info.reason),
+			"the VP Renderer is not running (start VP with any source)",
+			_TRUNCATE);
+		return false;
+	}
+	return rs->GetCalibrationOutput(info);
+}
+
+bool VpvHostAccess::SetCalibrationPattern(
+	LibplaceboVideoRenderer& r,
+	const Calibration::PatternRequest& request,
+	CString& reason)
+{
+	return VpvHostStore::RendererOf(r).SetCalibrationPattern(request, reason);
+}
+
+bool VpvHostAccess::SupportsTimedFileFrames(const LibplaceboVideoRenderer&)
+{
+	return true;
+}
+
+void VpvHostAccess::OnTimedVideoFrame(
+	LibplaceboVideoRenderer& r, VideoFrame& videoFrame, const FileFrameTiming& timing)
+{
+	VpvHostStore::RendererOf(r).OnTimedVideoFrame(videoFrame, timing);
+}
+
+bool VpvHostAccess::WaitForFileFrameSlot(
+	LibplaceboVideoRenderer& r, uint32_t timeoutMs)
+{
+	return VpvHostStore::RendererOf(r).WaitForFileFrameSlot(timeoutMs);
+}
+
+void VpvHostAccess::CancelFileFrameWait(LibplaceboVideoRenderer& r)
+{
+	VpvHostStore::RendererOf(r).CancelFileFrameWait();
+}
+
+void VpvHostAccess::SetQueueDelayBudget(LibplaceboVideoRenderer& r, int totalMs)
+{
+	VpvHostStore::RendererOf(r).SetQueueDelayBudget(totalMs);
+}
+
+void VpvHostAccess::SetActivePictureLookaheadAutomatic(
+	LibplaceboVideoRenderer& r, bool automatic)
+{
+	VpvHostStore::RendererOf(r).m_activePictureLookaheadAutomatic.store(
+		automatic, std::memory_order_release);
+}
+
+bool VpvHostAccess::ToggleDvCompareCapture(
+	LibplaceboVideoRenderer& r, CString& status)
+{
+	return VpvHostStore::RendererOf(r).ToggleDvCompareCapture(status);
+}

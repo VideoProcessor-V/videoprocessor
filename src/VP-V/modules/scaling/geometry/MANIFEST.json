@@ -1,0 +1,49 @@
+{
+  "schema": "vp-module-manifest/1",
+  "slot": "scaling.geometry",
+  "unit": "scaling",
+  "order": 150,
+  "status": "built",
+  "code_location": "legacy",
+  "live_files": [
+    "src/VideoProcessor-Lib/NlsGeometryPolicy.cpp",
+    "src/VP-V/modules/scaling/output/NlsMaskMapping.h",
+    "src/VP-V/modules/scaling/geometry/SourceGeometrySet.h",
+    "src/VP-V/modules/scaling/geometry/tests/SourceGeometrySetTests.cpp",
+    "src/VideoProcessor-Lib/vprenderer/NlsHookRecovery.h",
+    "src/VideoProcessor-Lib/vprenderer/AnamorphicPresentation.h",
+    "src/VideoProcessor-Lib/vprenderer/AlphaSourceCropPolicy.cpp",
+    "shaders/NLS.glsl",
+    "shaders/NLSPlus.glsl"
+  ],
+  "forwarding_headers": [],
+  "components": {
+    "files": {
+      "required": [
+        "shaders/NLS.glsl",
+        "shaders/NLSPlus.glsl"
+      ],
+      "optional": []
+    },
+    "hardware": {
+      "required": [],
+      "optional": []
+    },
+    "tools": [],
+    "config_keys": [
+      "anamorphic_scale",
+      "nls",
+      "nls_active",
+      "nls_curve",
+      "nls_geometry",
+      "nls_protect",
+      "nls_sampling",
+      "nls_scale"
+    ],
+    "upstream_modules": [
+      "input.source_analysis"
+    ]
+  },
+  "fallback_when_missing": "NLS failure redraws with the linear safe fit (already in code).",
+  "fallback_entry": "Geometry: NLS safe fit (hook failure)"
+}

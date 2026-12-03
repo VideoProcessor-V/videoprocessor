@@ -1,0 +1,50 @@
+{
+  "schema": "vp-module-manifest/1",
+  "slot": "colour.appearance",
+  "unit": "colour",
+  "order": 210,
+  "status": "built",
+  "code_location": "module (ambient adaptation config/logic, SdrAmbientLift; CAM16 appearance pass (AppearanceStage + shaders/vp_cam16_appearance.glsl), CPU reference CAM16 + uniform pack + room_light reader; the appearance switch and its keys (CAM-4), off by default; AppearanceStatus the Config status sentence)",
+  "live_files": [
+    "src/VP-V/modules/colour/appearance/SdrAmbientLift.h",
+    "src/VP-V/modules/colour/appearance/AmbientConfig.h",
+    "src/VP-V/modules/colour/appearance/Cam16.h",
+    "src/VP-V/modules/colour/appearance/Cam16Uniforms.h",
+    "src/VP-V/modules/colour/appearance/RoomLight.h",
+    "src/VP-V/modules/colour/appearance/AppearanceStage.h",
+    "src/VP-V/modules/colour/appearance/Cam16LutCache.h",
+    "src/VP-V/modules/colour/appearance/Cam16LutCache.cpp",
+    "shaders/vp_cam16_appearance.glsl"
+  ],
+  "components": {
+    "files": {
+      "required": [],
+      "optional": []
+    },
+    "hardware": {
+      "required": [],
+      "optional": [
+        "i1Pro screen-white measurement (placeholder value 48 nits until then)",
+        "ambient light sensor (surround)"
+      ]
+    },
+    "tools": [],
+    "config_keys": [
+      "appearance",
+      "appearance_honour_l11",
+      "appearance_room",
+      "appearance_screen_white_measured",
+      "appearance_screen_white_nits",
+      "appearance_strength",
+      "dv_l11_whitepoint"
+    ],
+    "upstream_modules": [
+      "colour.sdr_tone_shape"
+    ]
+  },
+  "fallback_when_missing": "Failure -> off, previous gamma boost/saturation restored.",
+  "fallback_entry": "Appearance: off (shader failed)",
+  "forwarding_headers": [
+    "src/VP-V/modules/colour/appearance/AmbientAdaptation.h"
+  ]
+}

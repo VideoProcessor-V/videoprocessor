@@ -7,6 +7,7 @@
 #include <ConfigFile.h>
 #include <DebugLog.h>
 #include <AnalysisDiagnosticHooks.h>
+#include <VP-V/abi/VpvPluginGuard.h> // VPV-HOOK
 
 #include <stdexcept>
 #include <string>
@@ -131,6 +132,8 @@ namespace
 			FreeLibrary(result.module);
 			return PluginExports{};
 		}
+		if (!Vpv::PluginGuard::CheckAndAttachModule(result.module, pluginPath.c_str())) // VPV-HOOK
+			return PluginExports{}; // VPV-HOOK
 		result.getHdrStatus = reinterpret_cast<VideoProcessorLibplaceboGetHdrStatusFn>(
 			GetProcAddress(result.module, VP_LIBPLACEBO_HDR_STATUS_EXPORT));
 
@@ -218,12 +221,14 @@ LibplaceboPluginVideoRenderer::LibplaceboPluginVideoRenderer(
 	m_getHdrStatus = plugin.getHdrStatus;
     activeDiagnosticProducers.fetch_add(1, std::memory_order_relaxed);
     AnalysisDiagnosticTrace::Instance().SetProducerAvailable(true,true);
+	Vpv::PluginGuard::BindProxy(this, m_renderer, plugin.module); // VPV-HOOK
 }
 
 
 LibplaceboPluginVideoRenderer::~LibplaceboPluginVideoRenderer()
 {
     TraceLifecycle("renderer-destroy; detector and worker state will be discarded; trace retained");
+	Vpv::PluginGuard::UnbindProxy(this); // VPV-HOOK
 	if (m_renderer && m_destroyRenderer)
 		m_destroyRenderer(m_renderer);
 	m_renderer = nullptr;
@@ -495,6 +500,12 @@ bool LibplaceboPluginVideoRenderer::GetRenderStallStatus(
 {
 	return m_renderer->GetRenderStallStatus(status);
 }
+
+void LibplaceboPluginVideoRenderer::SetPostStallResetTelemetrySuppressedUntil(uint64_t untilMs) // VPV-HOOK
+{ // VPV-HOOK
+	if (m_renderer) // VPV-HOOK
+		m_renderer->SetPostStallResetTelemetrySuppressedUntil(untilMs); // VPV-HOOK
+} // VPV-HOOK
 
 
 bool LibplaceboPluginVideoRenderer::RefreshShaderRule(

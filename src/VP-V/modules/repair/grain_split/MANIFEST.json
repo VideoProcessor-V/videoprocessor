@@ -1,0 +1,62 @@
+{
+  "schema": "vp-module-manifest/1",
+  "slot": "repair.grain_split",
+  "unit": "repair",
+  "order": 85,
+  "status": "draft",
+  "successor_of": "repair.texture_restore",
+  "code_location": "migrated",
+  "live_files": [
+    "src/VP-V/modules/repair/grain_split/GrainSplit.h",
+    "src/VP-V/modules/repair/grain_split/GrainLevel.h",
+    "src/VP-V/modules/repair/grain_split/tests/GrainLevelLawTests.cpp",
+    "src/VP-V/modules/repair/grain_split/tests/GrainLevelDetailLossTests.cpp",
+    "src/VP-V/modules/repair/grain_split/tests/GrainLevelShiftBench.cpp",
+    "src/VP-V/modules/repair/grain_split/tests/GrainLevelRepeatGateTests.cpp",
+    "src/VP-V/modules/repair/grain_split/tests/GrainLevelRepeatFactsTests.cpp",
+    "src/VP-V/modules/repair/grain_split/GrainCameraRefine.h",
+    "src/VP-V/modules/repair/grain_split/tests/GrainCameraRefineTests.cpp",
+    "src/VP-V/modules/repair/grain_split/ResidualCameraAlign.h",
+    "src/VP-V/modules/repair/grain_split/tests/ResidualCameraAlignTests.cpp",
+    "src/VP-V/modules/repair/grain_split/GrainSplitGpu.h",
+    "src/VP-V/modules/repair/grain_split/GrainSplitGpu.cpp",
+    "src/VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h",
+    "src/VP-V/modules/repair/grain_split/GrainLevelGpu.h",
+    "src/VP-V/modules/repair/grain_split/P10gCpu.h",
+    "src/VP-V/modules/repair/grain_split/tests/GrainLevelFillTests.cpp",
+    "src/VP-V/modules/input/source_analysis/lane/LaneGpuGrainKernel.h",
+    "src/VP-V/modules/input/source_analysis/lane/LaneGpuGrainKernel.cpp",
+    "src/VP-V/modules/repair/grain_split/GpuPassUtil.h",
+    "src/VP-V/modules/repair/grain_split/GrainGuard.h",
+    "src/VP-V/modules/repair/grain_split/GrainGuardGlsl.h",
+    "src/VP-V/modules/repair/grain_split/shared/BandFromBase.h",
+    "src/VP-V/modules/repair/grain_split/BandMemo.h",
+    "src/VP-V/modules/repair/grain_split/BandMemoFill.h",
+    "src/VP-V/modules/repair/grain_split/shared/README.md",
+    "src/VP-V/modules/repair/grain_split/shared/MANIFEST.json",
+    "src/VP-V/modules/repair/grain_split/README.md",
+    "src/VP-V/modules/repair/grain_split/tests/README.md",
+    "src/VP-V/modules/repair/grain_split/tests/GrainSplitV3Tests.cpp",
+    "src/VP-V/modules/repair/grain_split/tests/GrainSplitAxisLawTests.cpp",
+    "src/VP-V/modules/repair/grain_split/tests/GrainGuardUnitTests.cpp"
+  ],
+  "forwarding_headers": [],
+  "components": {
+    "files": {
+      "required": [],
+      "optional": []
+    },
+    "hardware": {
+      "required": [],
+      "optional": []
+    },
+    "tools": [],
+    "config_keys": [],
+    "upstream_modules": [
+      "repair.encoding",
+      "repair.deband"
+    ]
+  },
+  "fallback_when_missing": "Draft: not wired; when wired, a reader without the split product runs without its grain-free path and says so in its status.",
+  "fallback_entry": "Grain split: inactive (<reason>)"
+}

@@ -1,0 +1,706 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// M2 P5a-5 (doc 52 section 3.1 item f): the vector engine's estimate - the plane uploads for estimation
+// (UploadDejudderPlanes, TakeNextPlanes), the matcher run (RunDejudderEstimate, the engine's Estimate) and the
+// estimate ahead (EstimateAhead). Moved VERBATIM out of LibplaceboVideoRenderer.cpp; the only changes inside the
+// bodies are the K4 pre-estimate hook (VectorEngine::Estimate wraps the matcher's Estimate call; with no hook
+// registered it calls the matcher exactly as before and nothing else) and RunDejudderEstimate's `ahead` argument
+// (default false at the declaration; true only from EstimateAhead's estimate step, for EstimateContext::ahead).
+// These are out-of-line member definitions of the renderer's Impl: LibplaceboVideoRenderer.cpp includes this file
+// ONCE, right after the Impl struct; no other translation unit may include it. Callers in the de-judder policy zone
+// (UpdateDejudderEstimate, EntranceOnceFieldAhead, the extras) call the same Impl member names, unchanged.
+// Render thread (renderMutex held), as before. The estimate state lives in VpMotion::EstimateState (EstimateState.h)
+// and VpMotion::VectorEngineState, reached through the Impl aliases (HOOKS.md section 4).
+#pragma once
+
+#include "EngineKeeper.inl"
+
+// The next frames' planes (B, or C ahead) in B's layout.
+// upload (efficiency_fixes): filled with how the planes were made, for the reuse when this
+// frame is shown; cleared first (a failed or luma-only upload is never reused).
+bool VpvHostAccess::ImplFn::UploadDejudderPlanes(
+	VpvHostAccess::ImplState& self,
+	const std::shared_ptr<const VpvHostAccess::ImplState::ConvertedPayload>& payloadPtr,
+	pl_tex (&dst)[2],
+	VpvHostAccess::ImplState::DejudderPlaneUpload* upload,
+	uint64_t sequence)
+{
+	if (upload)
+		upload->Clear();
+	if (!payloadPtr)
+		return false;
+	const VpvHostAccess::ImplState::ConvertedPayload& payload = *payloadPtr;
+	const VpvHostAccess::ImplState::DejudderUploadLayout& l = self.dejudderLayout;
+	if (!l.valid || Vpv::Capture::BytesOf(payload) != l.pixelBytes)
+		return false;
+	auto record = [&](bool raw, const pl_plane* planes)
+	{
+		if (!upload)
+			return;
+		upload->record.valid = true;
+		upload->record.payload = payloadPtr.get();
+		// Gate r3 (2026-10-18, measured on the GeForce): the payload's source frame. It was never
+		// recorded, so CanReuse (r.sequence == q.sequence) refused every reuse as "layout differs".
+		upload->record.sequence = sequence;
+		upload->record.width = l.width;
+		upload->record.height = l.height;
+		upload->record.chromaHeight = l.chromaHeight;
+		upload->record.rowBytes = l.rowBytes;
+		upload->record.raw = raw;
+		upload->payload = payloadPtr;
+		if (planes)
+		{
+			upload->planes[0] = planes[0];
+			upload->planes[1] = planes[1];
+		}
+	};
+	// native_rgb_ingest: an RGB raw frame gives the matcher its luma only
+	// (dst[0]; dst[1] untouched), unpacked as the frame A was.
+	const Vpv::Capture::PayloadExtension* const cap = Vpv::Capture::RawOf(payload);   // the raw capture frame's slot
+	if (cap && !cap->dvTunnelRaw && GpuRgbUnpack::Supports(cap->rawEncoding))
+	{
+		if (!l.raw || !l.rgb || cap->rawEncoding != l.rawEncoding || !self.d3d11)
+			return false;
+		if (!self.rgbUnpack)
+			self.rgbUnpack = std::make_unique<GpuRgbUnpack>(self.log, self.d3d11->gpu);
+		EarlyUpload::Slot* slot = nullptr;
+		const pl_tex early = VpvImpl::EarlyTexture(self, payload, slot);
+		bool unpacked = self.rgbUnpack->Unpack(cap->rawEncoding, l.bt2020, cap->rawFrame->GetData(), cap->rawRowBytes,
+			l.width, l.height, self.dejudderRgbScratch, dst[0], true, early);
+		if (slot)
+			self.earlyUpload->Used(*slot);
+		if (!unpacked && early)
+			unpacked = self.rgbUnpack->Unpack(cap->rawEncoding, l.bt2020, cap->rawFrame->GetData(), cap->rawRowBytes,
+				l.width, l.height, self.dejudderRgbScratch, dst[0], true);
+		if (unpacked)
+			return true;
+		DebugLog::Log("Native RGB ingest: a de-judder frame's GPU unpack failed (%s); that frame skipped",
+			self.rgbUnpack->Error().c_str());
+		return false;
+	}
+	if (cap)
+	{
+		// capture_path: gpu; the route and format must be B's (A's layout).
+		if (!l.raw || cap->rawEncoding != l.rawEncoding || cap->dvTunnelRaw != l.dvTunnelRaw)
+			return false;
+		if (!self.UnpackRawPayload(payload, l.width, l.height, dst, false))
+			return false;
+		record(true, nullptr);
+		return true;
+	}
+	struct pl_plane_data planes[2]{};
+	const BYTE* yPixels = payload.pixels.data();
+	const BYTE* uvPixels = yPixels + l.rowBytes * static_cast<size_t>(l.height);
+	planes[0].type = PL_FMT_UNORM;
+	planes[0].width = l.width;
+	planes[0].height = l.height;
+	planes[0].component_size[0] = 16;
+	planes[0].component_map[0] = PL_CHANNEL_Y;
+	planes[0].pixel_stride = sizeof(uint16_t);
+	planes[0].row_stride = l.rowBytes;
+	planes[0].pixels = yPixels;
+	planes[1] = planes[0];
+	planes[1].width = (l.width + 1) / 2;
+	planes[1].height = l.chromaHeight;
+	planes[1].component_size[1] = 16;
+	planes[1].component_map[0] = PL_CHANNEL_CB;
+	planes[1].component_map[1] = PL_CHANNEL_CR;
+	planes[1].pixel_stride = sizeof(uint16_t) * 2;
+	planes[1].pixels = uvPixels;
+	pl_plane uploaded[2]{};
+	for (int plane = 0; plane < 2; ++plane)
+		if (!pl_upload_plane(self.d3d11->gpu, &uploaded[plane], &dst[plane], &planes[plane]))
+			return false;
+	record(false, uploaded);
+	return true;
+}
+
+// efficiency_fixes (UploadReuse.h): the frame about to be shown was the last frame's B,
+// uploaded (or GPU-unpacked) for the motion estimate from this same payload in this same
+// layout. Its planes are swapped in as the frame's own (bit-identical: the same bytes,
+// route and formats) and `out` receives the planes the upload would have made. False:
+// upload as before. YCbCr routes only (the RGB route uploads the matcher's luma alone).
+bool VpvHostAccess::ImplState::TakeNextPlanes(
+	const std::shared_ptr<const ConvertedPayload>& payload,
+	uint64_t sourceSequence,
+	int width,
+	int height,
+	int chromaHeight,
+	size_t rowBytes,
+	bool flipped,
+	pl_plane* out)
+{
+	if (!payload)
+		return false;
+	UploadReuse::Record record = dejudderNextUpload.record;
+	// The recorded payload's identity holds only while that payload is alive.
+	const auto alive = dejudderNextUpload.payload.lock();
+	record.payload = alive.get();
+	UploadReuse::Request request;
+	request.enabled = vpvSettings.efficiencyFixes;
+	request.payload = payload.get();
+	request.sequence = sourceSequence;
+	request.width = width;
+	request.height = height;
+	request.chromaHeight = chromaHeight;
+	request.rowBytes = rowBytes;
+	request.raw = Vpv::Capture::IsRaw(*payload);
+	request.texturesPresent = dejudderNextTextures[0] && dejudderNextTextures[1];
+	request.uploadedSequenceMatches = sourceSequence != 0 && dejudderNextUploadedSequence == sourceSequence;
+	if (!UploadReuse::CanReuse(record, request))
+	{
+		// The next frame's planes were there but could not be taken: counted (and the first
+		// few logged), so an on-screen run shows whether the saving engages.
+		if (request.enabled && request.uploadedSequenceMatches && ++uploadsReuseMissed <= 5)
+			DebugLog::Log("Efficiency: the next frame's planes not reused for frame %llu (%s)",
+				static_cast<unsigned long long>(sourceSequence),
+				!record.valid ? "not recorded" : record.payload != request.payload ? "another payload" :
+				!request.texturesPresent ? "no planes" : "layout differs");
+		return false;
+	}
+	std::swap(textures[0], dejudderNextTextures[0]);
+	std::swap(textures[1], dejudderNextTextures[1]);
+	if (request.raw)
+	{
+		// As the GPU unpack's planes are described below (UnpackRawPayload).
+		out[0] = pl_plane{};
+		out[0].texture = textures[0];
+		out[0].components = 1;
+		out[0].component_mapping[0] = PL_CHANNEL_Y;
+		out[1] = pl_plane{};
+		out[1].texture = textures[1];
+		out[1].components = 2;
+		out[1].component_mapping[0] = PL_CHANNEL_CB;
+		out[1].component_mapping[1] = PL_CHANNEL_CR;
+	}
+	else
+		for (int plane = 0; plane < 2; ++plane)
+		{
+			// pl_upload_plane's description of the same upload, on the swapped-in texture.
+			out[plane] = dejudderNextUpload.planes[plane];
+			out[plane].texture = textures[plane];
+			out[plane].shift_x = 0.0f;
+			out[plane].shift_y = 0.0f;
+		}
+	for (int plane = 0; plane < 2; ++plane)
+		out[plane].flipped = flipped;
+	// dejudderNextTextures now hold the previous frame's planes: nothing valid there.
+	dejudderNextUploadedSequence = 0;
+	dejudderNextUpload.Clear();
+	if (++uploadsReused == 1 || uploadsReused % 2400 == 0)
+		DebugLog::Log("Efficiency: the frame shown took the planes uploaded for the motion estimate (%llu frames, "
+			"no second upload; %llu not reused)", uploadsReused, uploadsReuseMissed);
+	return true;
+}
+
+// The matcher on (a, b): its settings from the profile, b's occlusion mask
+// into the slot not holding a's.
+bool VpvHostAccess::ImplState::RunDejudderEstimate(
+	const Dejudder::Planes& a,
+	const Dejudder::Planes& b,
+	uint64_t aSequence,
+	uint64_t bSequence,
+	bool ahead)
+{
+	const uint64_t motionShadowEpoch = motionValidity.Epoch();
+	// The matcher's settings from the profile, refinements included.
+	auto wanted = [&](Dejudder::Settings settings)
+	{
+		Dejudder::Settings result = MatcherSettingsFromProfile::MatcherSettings(vpvSettings, settings);
+		result.sourceHz = dejudderSourceHz;
+		result.generalRates = vpvSettings.generalRateFixes;
+		return result;
+	};
+	if (vpvSettings.dejudderOcclusionFill && vpvSettings.dejudderWarpRendered && !dejudderFillIgnoredLogged)
+	{
+		DebugLog::Log("De-judder occlusion fill: source warp path only; ignored with dejudder_warp_stage: rendered");
+		dejudderFillIgnoredLogged = true;
+	}
+	if (!dejudder)
+	{
+		dejudder = std::make_unique<Dejudder::MotionWarp>(log, d3d11->gpu, wanted(Dejudder::Settings()));
+		++vectorEngine.WorkCounters().matcherCreates;
+		vectorEngine.NoteVramRelease(false);
+		VpSkeleton::VramUsers::Instance().DeclareStepped(this, VpSkeleton::kUserMotionMatcher,
+			MotionEngineIdle::IdleBytes(a.luma ? a.luma->params.w : 0, a.luma ? a.luma->params.h : 0), VpSkeleton::Tier::T1,
+			"released (recreated when needed)");
+		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserMotionMatcher, true);
+		if (++vectorEstimate.dejudderCreates <= 20 || vectorEstimate.dejudderCreates % 100 == 0)
+			DebugLog::Log("Motion engine: created (%llu times this renderer; hiccup repair %s)",
+				vectorEstimate.dejudderCreates,
+				vpvSettings.interpolationFillGaps ? "on: kept loaded and idle between gaps" : "off");
+	}
+	else
+	{
+		const Dejudder::Settings current = dejudder->GetSettings();
+		const Dejudder::Settings next = wanted(current);
+		const bool meaningChanged = current.matchTolerance != next.matchTolerance || current.minTrustedShare != next.minTrustedShare ||
+			current.globalPrior != next.globalPrior || current.vectorSmooth != next.vectorSmooth ||
+			current.motionScaleLo != next.motionScaleLo || current.motionScaleHi != next.motionScaleHi ||
+			current.trustScaleFull != next.trustScaleFull || current.occlusionFill != next.occlusionFill ||
+			current.estCandidates != next.estCandidates || current.estLambda != next.estLambda ||
+			current.estQpel != next.estQpel || current.estStillZero != next.estStillZero || current.estGate != next.estGate ||
+			current.estSplit != next.estSplit || current.estSplitSad != next.estSplitSad ||
+			current.lowRes != next.lowRes || current.lowResAll != next.lowResAll ||
+			current.holdFeatherPx != next.holdFeatherPx || current.holdHysteresis != next.holdHysteresis ||
+			current.blockTaper != next.blockTaper || current.taperSad != next.taperSad ||
+			current.motionRolloff != next.motionRolloff || current.rollLo != next.rollLo ||
+			current.rollHi != next.rollHi || current.rollFloor != next.rollFloor ||
+			current.objectStrength != next.objectStrength ||
+			// The motion fixes (audit 2026-10-14: these never reached a live matcher).
+			current.textureTolerance != next.textureTolerance || current.globalTwo != next.globalTwo ||
+			current.regionalHold != next.regionalHold || current.cutHistogram != next.cutHistogram ||
+			current.coarseRange != next.coarseRange || current.consistencyPixels != next.consistencyPixels ||
+			current.fadeMatch != next.fadeMatch || current.fadeFloor != next.fadeFloor ||
+			current.verifyPixels != next.verifyPixels || current.verifyShare != next.verifyShare ||
+			current.pixelTrust != next.pixelTrust || current.pixelTrustLo != next.pixelTrustLo ||
+			current.pixelTrustHi != next.pixelTrustHi || current.pixelTrustedVectors != next.pixelTrustedVectors ||
+			current.landingCheck != next.landingCheck || current.pictureArea != next.pictureArea ||
+			current.sourceWarpCatmull != next.sourceWarpCatmull ||
+			current.referenceHeight != next.referenceHeight ||
+			current.generalRates != next.generalRates ||   // fixed-constant batch B4 2026-10-18
+			// The optical-flow engine and its camera estimate (audit 2026-10-16: never reached a live matcher).
+			current.opticalFlow != next.opticalFlow || current.opticalFlowGlobal != next.opticalFlowGlobal ||
+			current.opticalFlowGlobalFallback != next.opticalFlowGlobalFallback ||
+			current.opticalFlowCostTrust != next.opticalFlowCostTrust || current.opticalFlowFbCheck != next.opticalFlowFbCheck;
+		// The measured content rate (it follows the source; converts the per-frame values) and
+		// the switch itself change no vector's meaning.
+		if (meaningChanged || current.sourceHz != next.sourceHz || current.referenceRateHz != next.referenceRateHz ||
+			current.historyFixes != next.historyFixes)
+			dejudder->SetSettings(next);
+		// Hunt 2 04 L3 (motion_history_fixes): a matcher setting that changes what the vectors
+		// mean invalidates them (the consumers fall back until a fresh pair) and this pair is
+		// estimated without the old history.
+		if (meaningChanged && vpvSettings.motionHistoryFixes)
+		{
+			RequestMotionInvalidate(MotionValidity::Cause::SettingsChange);
+			dejudder->ForgetHistory();
+		}
+	}
+	// Hunt 2 04 L3 (motion_history_fixes): the motion source (the optical-flow engine on or
+	// off, the producer ahead wanted or not) changed while the matcher kept its history.
+	{
+		const int sourceKey = !vpvSettings.opticalFlow ? 0 : vpvSettings.motionAheadFrames > 0 ? 2 : 1;
+		if (vpvSettings.motionHistoryFixes && vectorEstimate.dejudderMotionSourceKey >= 0 &&
+			sourceKey != vectorEstimate.dejudderMotionSourceKey)
+		{
+			RequestMotionInvalidate(MotionValidity::Cause::MotionSourceChange);
+			dejudder->ForgetHistory();
+		}
+		vectorEstimate.dejudderMotionSourceKey = sourceKey;
+	}
+	// 6c: B's occlusion mask into the slot not holding the mask for the
+	// frame A (now showing, or B itself ahead), so A's survives until it
+	// is rendered.
+	int maskSlot = -1;
+	if (vpvSettings.occlusionMask)
+		maskSlot = dejudderExtras.dejudderMaskSequence[0] == aSequence ? 1 : 0;
+	// Black bars: the latest trusted active picture when it is this
+	// raster's (else the matcher finds the bars itself).
+	const int width = a.luma ? a.luma->params.w : 0, height = a.luma ? a.luma->params.h : 0;
+	if (dejudderPicture.available && dejudderPicture.rasterWidth == width && dejudderPicture.rasterHeight == height &&
+		dejudderPicture.right > dejudderPicture.left && dejudderPicture.bottom > dejudderPicture.top)
+		dejudder->SetPictureArea(dejudderPicture.left, dejudderPicture.top, dejudderPicture.right, dejudderPicture.bottom);
+	else
+		dejudder->SetPictureArea(0, 0, 0, 0);
+	// The frame numbers let a pair whose A is the last pair's B reuse its
+	// planes (2026-10-15; a gap or resync forgets them).
+	Dejudder::Planes sa = a, sb = b;
+	sa.sequence = aSequence;
+	sb.sequence = bSequence;
+	if (vectorEngine.motionProducer && vectorEngine.motionProducer->Running() && !vectorEstimate.motionEngineWarming)
+	{
+		int engineW = 0, engineH = 0, halvings = 0;
+		if (width > 0 && height > 0)
+		{
+			VpMotion::VectorEngine::SizeFor(dejudder->GetSettings().lowRes, width, height, engineW, engineH, halvings);
+			vectorEngine.NoteFlowSourceSize(width, height, engineW, engineH);
+			vectorEngine.motionProducer->SetTargetSize(engineW, engineH);
+		}
+		else if (dejudder->EngineInputSize(engineW, engineH))
+			vectorEngine.motionProducer->SetTargetSize(engineW, engineH);
+		// MotionValidity step 1 D: a stored pair only for adjacent frames of the current
+		// epoch (otherwise the matcher runs).
+		// GF-P4 MUST-11: asked ONCE per estimate (PairValidAt counts confirmed-cut refusals and ConfirmedCutAt unjudged pairs),
+		// and the on-demand gate below reuses the answer (via EvaluateEstimatePairGate, one consistent verdict per pair).
+		const MotionValidity::EstimatePairGate pairGate = MotionValidity::EvaluateEstimatePairGate(
+			motionValidity, aSequence, bSequence, motionValidity.EpochOfLastKept(), motionValidity.Epoch());   // W1-C2a A1 / S2
+		MotionAhead::FlowPtr flow = pairGate.pairServes
+			? vectorEngine.FindCurrent(aSequence, bSequence) : nullptr;   // SK-MV: P2 read through the view; C2a-F 2: current stream generation only
+		if (flow) ++vectorEngine.motionAheadHits;
+		else ++vectorEngine.motionAheadMisses;
+		// Latch review 2026-10-17: the engine's whole-frame motion (z < 0.9 usable) for
+		// source_resolution auto's fast-pan switch. Bug hunt 3 F1: one cell is 8 source px
+		// per halving of the search input (4K 16, 8K 32), not 8 at every size.
+		const int searchHalvings = dejudder->SearchHalvings();
+		// W2-C5b: a pair not computed ahead is filled from the request the dequeue issued (OnDemandIssue.h), within the frame
+		// budget; adjacent pairs only where the vectors-valid state accepts them, gap pairs only across a plain gap.
+		// GEM VE-GLOBAL (MUST-4): BEFORE the global and the record sample below, so a pair filled on demand feeds them too (one sample per pair).
+		{
+			FallbackCatalog::NoPairCause onDemandCause = FallbackCatalog::NoPairCause::None;
+			flow = vectorEngine.OnDemandFill(std::move(flow), aSequence, bSequence, pairGate.onDemandAllowed, onDemandCause);
+		}
+		vectorEngine.NoteGlobalPair(flow != nullptr && bSequence == aSequence + 1);   // VPV-HOOK; GEM-W1A S3: adjacent pairs only, as the sample below (a gap pair feeds no global)
+		// W1-C4: the pair's ONE sample (MotionRecord::EstimatePair, audit MUST 1) is read by the engine's CPU record (K4:
+		// IVectorEngine::EngineGlobal) and feeds the source monitor's fast-pan motion and the motion intent (the same whole-frame
+		// motion for this valid pair, in picture heights per frame; read-only) through the one feed (MotionRecord::Feed). This path
+		// never runs on a frame ServeStatistics fed (that requires !vectorDemand.estimate and no legacy estimate consumer); its gates
+		// are the demand's Serves while vector_demand is on (MotionRecord::EstimateGate, audit MUST 2, WAIVER-C4-01).
+		{
+			const int pictureHeight = dejudderPicture.available && dejudderPicture.rasterHeight == height &&
+				dejudderPicture.bottom > dejudderPicture.top ? dejudderPicture.bottom - dejudderPicture.top : height;
+			auto statisticsHost = VpMotion::MakeVectorEngineHost(*this);
+			VpMotion::MotionRecord::EstimatePair(vectorEngine, vectorDemand, aSequence, bSequence, (flow && bSequence == aSequence + 1) ? flow->global[0] : nullptr,
+				searchHalvings, pictureHeight, statisticsHost);
+		}
+		if (flow)
+		{
+			// Hiccup gap seed: remember this shared pair's whole-frame motion (a copy of 8 floats, no standing cost).
+			for (int d = 0; d < 2; ++d)
+				for (int k = 0; k < 4; ++k) vectorEngine.motionLastSharedGlobal[d][k] = flow->global[d][k];
+			vectorEngine.motionLastSharedValid = true;
+			vectorEngine.motionLastSharedTo = bSequence;
+			vectorEngine.motionLastSharedEpoch = motionShadowEpoch;
+		}
+		dejudder->SetExternalFlow(std::move(flow));
+		if (!ahead)   // GEM VE-P2-LIFE: an ahead estimate's frame is past the render frame: it never prunes (the render path does)
+			vectorEngine.PruneBehindRender(aSequence);
+	}
+	bool gapSeedHanded = false;   // a valid seed was given to the matcher: counted "seeded" only if its D1 actually started from it (SearchSeedUsed)
+	if (!vectorEstimate.motionEngineWarming && bSequence > aSequence + 1 && vectorEngine.OnDemandServed(aSequence, bSequence))
+		vectorEngine.NoteOnDemandGapServed();   // W2-C5b: the gap pair itself was computed on demand (no seed needed)
+	else if (!vectorEstimate.motionEngineWarming && bSequence > aSequence + 1)
+	{
+		// A fill pair across a gap (hiccup repair): start D1 from the last valid shared pair when the state moved only for this gap; else the
+		// estimate runs unseeded exactly as before (GapSeed::Make says why).
+		const VpMotion::GapSeed seed = VpMotion::GapSeed::Make(vectorEngine.motionLastSharedValid ? vectorEngine.motionLastSharedGlobal : nullptr,
+			vectorEngine.motionLastSharedTo, aSequence, bSequence, vectorEngine.motionLastSharedEpoch, motionValidity.Epoch(),
+			motionValidity.LastCause() == MotionValidity::Cause::Gap);
+		if (seed.valid)
+		{
+			dejudder->SetSearchSeed(seed.global);   // forwarded to the lowRes inner by the matcher, like the pair computed ahead
+			gapSeedHanded = true;
+		}
+		else
+			++vectorEngine.motionGapUnseeded;
+	}
+	SyncFallback(vectorEstimate.SnapshotLeaseDecision(GetTickCount64()));   // SK-MV: a lost snapshot lease is shown while recent
+	// L-B4 (BBP-B B3 + HIGH-1): the shared luma pyramid read seam. B's planes (B's and C's ahead) are the unpacked planes of those
+	// queued frames: offered as P13 views before the estimate (VP-V code; no host line), so the P1 owner fill finds its source and
+	// the seam its identity. A of a render-time pair is the render frame itself: never offered (its P13 stays the Entrance image);
+	// its levels are the product made when it was B. The ahead pair's A is the next frame's B, offered. The named exceptions of
+	// plan (b) are not offered and are shown as such.
+	const char* const pyramidException = dejudderLayout.rgb ? "RGB source: the matcher's luma comes from the RGB unpack" :
+		dejudderLayout.dvTunnelRaw ? "Dolby Vision tunnel: the matcher's luma is the DV unpack output" : nullptr;
+	vectorEngine.NoteMatcherEpoch(motionValidity.Epoch());   // an epoch change forgets the offers: no A across a discontinuity
+	if (pyramidException == nullptr)
+	{
+		if (ahead)
+			vectorEngine.OfferMatcherPlanes(aSequence, a.luma, a.chroma, a.fullRange);
+		vectorEngine.OfferMatcherPlanes(bSequence, b.luma, b.chroma, b.fullRange);
+	}
+	dejudder->SetPyramidSource(vectorEngine.MatcherPyramidSource(pyramidException));
+	dejudder->SetFieldSource(&vectorEstimate);   // SK-MV pass-through (TEMPORARY until P5c): Field/FrameTrust/SubField read the shared view
+	dejudderLiveFieldFrom = 0;   // the live outputs are being replaced
+	motionSegment.Retract(VpMotion::Direction::Forward);
+	dejudder->SetPassSampling(passTimerHook.Sampling());   // efficiency timers T3: polled, never drained
+	// K4 (camera-guided matching): the pre-estimate hook binds the camera guidance right before the matcher's Estimate
+	// and reads what it did right after. No hook registered (camera guidance off) = the matcher's Estimate only, as
+	// before: nothing bound, no extra GPU work. Never for the warm-up's dummy A -> A estimate.
+	dejudder->SetWarmUp(vectorEstimate.motionEngineWarming);
+	VpMotion::MatcherSkeletonMemoScope<Dejudder::MotionWarp> memoScope(*dejudder,
+		vectorEstimate.motionEngineWarming ? std::shared_ptr<VpSkeleton::SkeletonMemo>() : vectorEngine.SkeletonMemoFor(bSequence), bSequence);
+	const bool motionEstimated = vectorEngine.Estimate(aSequence, bSequence, ahead, dejudderSourceHz, motionShadowEpoch,
+		!vectorEstimate.motionEngineWarming, *dejudder, [&]() { return dejudder->Estimate(sa, sb, maskSlot, adaptiveGrainMapWanted); },
+		[this](const FallbackCatalog::Decision& decision) { SyncFallback(decision); });
+	memoScope.Release();
+	if (!vectorEstimate.motionEngineWarming) Vpv::MotionHost::SyncEstimatorFallbacks(*dejudder, [this](const FallbackCatalog::Decision& decision) { SyncFallback(decision); });
+	dejudder->SetWarmUp(false);
+	if (motionEstimated && !vectorEstimate.motionEngineWarming)
+		++vectorEngine.WorkCounters().matcherEstimates;   // W2-C1 (B9): the warm-up's dummy estimate is counted as a warm-up
+	dejudder->ClearSearchSeed();
+	if (gapSeedHanded)
+	{
+		// Counted from what happened, not from what was handed over: an engine global (or the camera model) wins over the seed, and a failed estimate used none.
+		if (motionEstimated && dejudder->SearchSeedUsed())
+			++vectorEngine.motionGapSeeded;
+		else if (motionEstimated && dejudder->SearchSeedRejected())
+		{
+			// Visible, never silent: a separate counter and a log line (the first, then each 10th) naming what happened.
+			if (++vectorEngine.motionGapRejected == 1 || vectorEngine.motionGapRejected % 10 == 0)
+				DebugLog::Log("De-judder: gap seed rejected (it did not beat the zero vector on this pair; the unseeded global search ran); %llu rejected, %llu seeded, %llu unseeded",
+					vectorEngine.motionGapRejected, vectorEngine.motionGapSeeded, vectorEngine.motionGapUnseeded);
+		}
+		else
+			++vectorEngine.motionGapUnseeded;
+	}
+	passTimerHook.AddGpuGroups("motion: ", dejudder->TakePassGpuMs());
+	if (!motionEstimated)
+	{
+		// Bug hunt 3 F4: a texture the engine could not create (low video memory).
+		if (dejudder->LastError().find("cannot create") != std::string::npos)
+			vectorEstimate.motionEngineIdle.NoteAllocationFailure(static_cast<double>(GetTickCount64()) / 1000.0);
+		if (++dejudderFailures == 1 || dejudderFailures % 2400 == 0)
+			DebugLog::Log("De-judder: motion estimate failed (%s; %llu failures)",
+				dejudder->LastError().c_str(), dejudderFailures);
+		return false;
+	}
+	dejudderLiveFieldFrom = aSequence;
+	// W2-C5b: an engine pair served on demand (the dequeue's request, computed at render time) is told apart from one computed
+	// ahead everywhere it is shown: the segment's source, the motion-source line and the vector-delivery note (visible truth).
+	const bool onDemandPair = dejudder->ExternalFlowUsed() && vectorEngine.OnDemandServed(aSequence, bSequence);
+	vectorEstimate.dejudderLiveFieldTo = bSequence;   // T-AR3-N1: the pair the live outputs hold, for the P3 view's pair gate
+	if (pipelineSlots.Runs(PipelineSlots::Id::MotionVectorDelivery))
+	{
+		VpMotion::Source motionSrc = VpMotion::Source::Matcher;
+		if (onDemandPair)
+			motionSrc = VpMotion::Source::EngineAtRender;
+		else if (dejudder->ExternalFlowUsed())
+			motionSrc = VpMotion::Source::EngineAhead;
+		motionSegment.Publish(VpMotion::Direction::Forward, aSequence, bSequence,
+			MotionShadowField{ aSequence, bSequence, dejudder->Field(), dejudder->FrameTrust(), dejudder->SubField(), dejudder->Camera(), dejudder->GrainError() },   // SK-MV: P3 (+P2/P2m by the source) published with its textures
+			motionSrc,   // W2-C5b: EngineAtRender = served on demand
+			motionShadowEpoch, 0, bSequence != aSequence + 1);
+	}
+	if (vectorEstimate.motionEngineWarming)
+		return true;   // r6 fix 1: warm-up only; nothing counted, logged or handed on
+	if (maskSlot >= 0)
+	{
+		dejudderExtras.dejudderMaskSequence[maskSlot] = bSequence;
+		dejudderExtras.dejudderMaskEpoch[maskSlot] = motionValidity.Epoch();
+	}
+	if (vectorEngine.motionRecoveryLogPending)
+	{
+		DebugLog::Log("De-judder: estimating again on a fresh contiguous pair");
+		vectorEngine.motionRecoveryLogPending = false;
+	}
+	// The motion source: the optical-flow engine, or the block searches (logged on change).
+	{
+		const char* source = "block searches (no engine)";
+		if (onDemandPair)
+		{
+			source = dejudder->GlobalFromEngine()
+				? "optical-flow engine (computed on demand, camera from the engine)"
+				: "optical-flow engine (computed on demand)";
+		}
+		else if (dejudder->ExternalFlowUsed())
+		{
+			source = dejudder->GlobalFromEngine()
+				? "optical-flow engine (computed ahead, camera from the engine)"
+				: "optical-flow engine (computed ahead)";
+		}
+		else if (dejudder->OpticalFlowUsed())
+			source = "optical-flow engine";
+		else if (!dejudder->GetSettings().opticalFlow)
+			source = "block searches (optical_flow off)";
+		else if (dejudder->NoPairAhead())
+		{
+			const bool deliberateNoAhead = !vectorEngine.motionProducer &&
+				(vectorEngine.motionAheadSetting == 0 || vectorEngine.motionLowLatencyNoVectors);
+			source = deliberateNoAhead
+				? "block searches (no optical-flow look-ahead by setting: motion_ahead_frames 0 or the low-latency path)"
+				: "block searches (no optical-flow pair computed ahead)";
+		}
+		if (motionSourceLogged != source)
+		{
+			motionSourceLogged = source;
+			if (!dejudder->OpticalFlowUsed() && dejudder->GetSettings().opticalFlow && !dejudder->OpticalFlowError().empty())
+				DebugLog::Log("De-judder motion: %s - %s", source, dejudder->OpticalFlowError().c_str());
+			else
+				DebugLog::Log("De-judder motion: %s", source);
+		}
+		// Silent-fallbacks batch: the matcher standing in for the optical-flow engine is visible.
+		const bool flowFailed = !dejudder->OpticalFlowUsed() && !dejudder->ExternalFlowUsed() &&
+			!dejudder->OpticalFlowError().empty();
+		const bool producerStopped = vectorEngine.motionProducer && !vectorEngine.motionProducer->Running();
+		// SK-MV (MV2): the P2m path is shown, with its SPECIFIC cause. A sustained run (longer than the look-ahead depth at the measured
+		// rate, never fewer than NoPairTracker::kFloor) or a sustained partial miss ratio is the visible "motion" entry; a single miss (the
+		// start-up fill, a refill) is a counter only. A deliberate choice (motion_ahead_frames 0, the low-latency path) is informational
+		// (the source log line), never an engaged fallback.
+		FallbackCatalog::NoPairCause noPairCause = FallbackCatalog::NoPairCause::None;
+		std::string noPairDetail;
+		const bool noPairNow = dejudder->GetSettings().opticalFlow && dejudder->NoPairAhead();
+		const int noPairDepth = vectorEngine.motionAheadConfigured.load(std::memory_order_acquire);
+		if (dejudder->GetSettings().opticalFlow)
+			vectorEngine.motionNoPair.Note(noPairNow, noPairDepth);
+		else
+			vectorEngine.motionNoPair.Reset();
+		if (noPairNow)
+		{
+			if (!vectorEngine.motionProducer && (vectorEngine.motionAheadSetting == 0 || vectorEngine.motionLowLatencyNoVectors))
+				noPairCause = FallbackCatalog::NoPairCause::Deliberate;
+			else if (!vectorEngine.motionProducer)
+			{
+				noPairCause = FallbackCatalog::NoPairCause::ProducerNotRunning;
+				noPairDetail = vectorEngine.motionProducerStartError.empty() ? std::string("not started yet (waiting for frames ahead)") :
+					vectorEngine.motionProducerStartError;
+			}
+			else if (!vectorEngine.motionProducer->Running())
+			{
+				noPairCause = FallbackCatalog::NoPairCause::ProducerNotRunning;
+				noPairDetail = vectorEngine.motionProducer->Error();
+			}
+			else if (dejudder->PairSizeMismatch())
+				noPairCause = FallbackCatalog::NoPairCause::SizeMismatch;
+			else if (vectorEngine.OnDemandLastCause() != FallbackCatalog::NoPairCause::None)
+				noPairCause = vectorEngine.OnDemandLastCause();   // W2-C5b: asked on demand; late / unavailable / no budget
+			else
+				noPairCause = FallbackCatalog::NoPairCause::Missing;
+		}
+		// The entry stays engaged for as long as the miss is SUSTAINED, with the cause of the last miss: a pair that does arrive in
+		// between (a partial ratio) must not toggle it off and on.
+		if (noPairCause != FallbackCatalog::NoPairCause::None && noPairCause != FallbackCatalog::NoPairCause::Deliberate)
+		{
+			vectorEngine.motionNoPairCause = static_cast<unsigned char>(noPairCause);
+			vectorEngine.motionNoPairDetail = noPairDetail;
+		}
+		const bool noPairShown = vectorEngine.motionNoPairCause != 0 && vectorEngine.motionNoPair.Sustained(noPairDepth);
+		if (!vectorEngine.motionNoPair.Sustained(noPairDepth) || noPairCause == FallbackCatalog::NoPairCause::Deliberate)
+		{
+			if (noPairCause == FallbackCatalog::NoPairCause::None || noPairCause == FallbackCatalog::NoPairCause::Deliberate)
+				vectorEngine.motionNoPairCause = 0;
+			vectorEngine.motionNoPairDetail.clear();
+		}
+		if (noPairShown)
+		{
+			noPairCause = static_cast<FallbackCatalog::NoPairCause>(vectorEngine.motionNoPairCause);
+			const std::string how = vectorEngine.motionNoPair.Describe(noPairDepth);
+			noPairDetail = vectorEngine.motionNoPairDetail.empty() ? how : vectorEngine.motionNoPairDetail + "; " + how;
+		}
+		std::string motionDetail;
+		if (flowFailed)
+			motionDetail = dejudder->OpticalFlowError();
+		else if (producerStopped)
+			motionDetail = vectorEngine.motionProducer->Error();
+		else if (noPairShown)
+			motionDetail = noPairDetail;
+		SyncFallback(FallbackCatalog::Motion(dejudder->GetSettings().opticalFlow, flowFailed, producerStopped,
+			motionDetail,
+			noPairShown ? noPairCause : FallbackCatalog::NoPairCause::None));
+		// SK-MV: the one-engine guard is visible (Ctrl+I / Fallbacks) while more than one Engine session is open on one GPU. Synced here,
+		// not in VectorEngineFallbackSync (VectorEngineTests pins that group's exact sync counts, WAIVER-T1-01).
+		// L-B4 (BBP-B B3): the matcher built its own luma pyramid because the shared one was not served (visible, never log-only).
+		// The id is the catalog's matcher row 13 fallback (ProductCatalog.h, product.motion_warp): one row for one downgrade (LOW-2).
+		// The lowRes inner's own decline is included (MED-1).
+		const std::string pyramidWhy = dejudder->PyramidFallbackWhy();
+		SyncFallback(pyramidWhy.empty() ? FallbackCatalog::Released("product.motion_warp") :
+			FallbackCatalog::ProductFallback("product.motion_warp", pyramidWhy));
+		SyncFallback(FallbackCatalog::NvofSessions(NvOpticalFlow::Sessions::MostOpenOnOneGpu(NvOpticalFlow::SessionKind::Engine),
+			NvOpticalFlow::Sessions::Violations()));
+	}
+	if (vectorDemand.estimate)
+	{
+		++vectorEngine.vectorPairs;
+		const char* delivered = "matcher";
+		if (onDemandPair)
+			delivered = "engine on demand";
+		else if (dejudder->ExternalFlowUsed())
+			delivered = "engine ahead";
+		else if (dejudder->OpticalFlowUsed())
+			delivered = "engine";
+		vectorEngine.NoteVectorsDelivered(delivered);   // VPV-HOOK
+	}
+	static GeneralRate::LogInterval motionAheadStatsLog = GeneralRate::LogInterval::ForFrames(2400);   // fixed-constant batch B7 2026-10-18: seconds, not frames
+	if (vectorEngine.motionProducer && dejudderEstimates + 1 >= 24 && motionAheadStatsLog.DueOr((dejudderEstimates + 1) == 24))   // as the other periodic logs (audit 2026-10-16)
+	{
+		std::string counts;
+		for (size_t n = 0; n < queuedAheadCounts.size(); ++n)
+		{
+			const unsigned long long c = queuedAheadCounts[n].load(std::memory_order_relaxed);
+			if (c) counts += (counts.empty() ? "" : " ") + std::to_string(n) + (n == 9 ? "+" : "") + ":" + std::to_string(c);
+		}
+		DebugLog::Log("Motion ahead: frames queued ahead when taken (count:frames) %s", counts.c_str());
+		const auto ps = vectorEngine.motionProducer->GetStats();
+		const unsigned long long handoffs = motionHandoffCount.load(std::memory_order_relaxed);
+		const unsigned long long p1Deferred = vectorEngine.motionAheadP1Deferred.load(std::memory_order_relaxed);
+		if (p1Deferred > 0)
+			DebugLog::Log("Motion ahead: %llu frames, %llu pairs (last %.1f ms, luma %.1f ms, on the worker), %llu dropped; pairs taken %llu, missed %llu, P1 deferred %llu; render-loop hand-off mean %.3f ms, max %.3f ms",
+				ps.frames, ps.pairs, ps.lastPairMs, ps.lumaMs, ps.dropped, vectorEngine.motionAheadHits, vectorEngine.motionAheadMisses, p1Deferred,
+				handoffs ? motionHandoffTotalMs.load(std::memory_order_relaxed) / handoffs : 0.0, motionHandoffMaxMs.load(std::memory_order_relaxed));
+		else
+			DebugLog::Log("Motion ahead: %llu frames, %llu pairs (last %.1f ms, luma %.1f ms, on the worker), %llu dropped; pairs taken %llu, missed %llu; render-loop hand-off mean %.3f ms, max %.3f ms",
+				ps.frames, ps.pairs, ps.lastPairMs, ps.lumaMs, ps.dropped, vectorEngine.motionAheadHits, vectorEngine.motionAheadMisses,
+				handoffs ? motionHandoffTotalMs.load(std::memory_order_relaxed) / handoffs : 0.0, motionHandoffMaxMs.load(std::memory_order_relaxed));
+		DebugLog::Log("Motion ahead extras: %.2f ms per pair on the worker; engine trust weights %s; camera from the search when unclear %llu times",
+			ps.extrasMs, dejudder->EngineWeightsUsed() ? "applied" : "not applied", dejudder->GlobalFallbacks());
+	}
+	static GeneralRate::LogInterval estimatesLog = GeneralRate::LogInterval::ForFrames(2400);   // fixed-constant batch B7 2026-10-18: seconds, not frames
+	if (estimatesLog.DueOr(++dejudderEstimates == 1))
+		DebugLog::Log("De-judder: motion estimated for %llu source frames (%dx%d, %s)",
+			dejudderEstimates, dejudderLayout.width, dejudderLayout.height,
+			dejudderLayout.rgb ? "RGB, luma from the unpack" : dejudderLayout.lossless422 ? "4:2:2" : "4:2:0");
+	return true;
+}
+
+// Owner 2026-10-13 (estimate ahead): after an extra of A, with C (the
+// frame after B) already queued, the next pair (B, C) is estimated in
+// that extra's spare refresh, so B's own refresh holds only its render.
+// The extras still to come read a copy of (A, B)'s field. Without C, or
+// with anything not matching, B is estimated before its render as before.
+// renderedPath: the extras of this frame really use the rendered warp (the
+// cache exists). With the source warp they read the matcher's live field,
+// which an ahead estimate would replace (audit 2026-10-14).
+// timing (render-ahead gate, E): the estimate's GPU stages - the snapshot and the
+// estimate. The next frame's upload is left out: its CPU copy runs between the
+// timestamps with the GPU idle and was measured as GPU time (p95 20-37 ms on a
+// 3050 Ti for an estimate of a few ms; render-ahead follow-up 2026-10-17).
+// forEntranceOnce: B3's B ahead (any path: its consumers read the snapshot; ProcessedB).
+bool VpvHostAccess::ImplFn::EstimateAhead(
+	VpvHostAccess::ImplState& self,
+	uint64_t sourceSequence,
+	uint64_t nextSourceSequence,
+	bool renderedPath,
+	Vpv::Dejudder::FrameGpuTimingScope* timing,
+	bool forEntranceOnce)
+{
+	::Dejudder::AheadSchedule::Conditions c;
+	c.enabled = self.vpvSettings.dejudderEstimateAhead;
+	c.renderedWarp = forEntranceOnce || (self.vpvSettings.dejudderWarpRendered && renderedPath);
+	c.active = self.dejudder && self.dejudderReason == DejudderPolicy::Reason::Active &&
+		self.dejudderNextTextures[0] && (self.dejudderNextTextures[1] || self.dejudderLayout.rgb);
+	c.source = sourceSequence;
+	c.next = nextSourceSequence;
+	c.after = self.dejudderAheadPayload ? self.dejudderAheadPayloadSequence : 0;
+	c.estimated = self.dejudderEstimatedSequence;
+	c.layoutMatches = self.dejudderAheadPayload && self.dejudderLayout.valid &&
+		Vpv::Capture::BytesOf(*self.dejudderAheadPayload) == self.dejudderLayout.pixelBytes &&
+		Vpv::Capture::IsRaw(*self.dejudderAheadPayload) == self.dejudderLayout.raw &&
+		(!self.dejudderLayout.raw || Vpv::Capture::RawEncodingOf(*self.dejudderAheadPayload) == self.dejudderLayout.rawEncoding) &&
+		Vpv::Capture::DvTunnelRawOf(*self.dejudderAheadPayload) == self.dejudderLayout.dvTunnelRaw &&
+		self.dejudderAheadPayload->contract.sampleRange == self.dejudderLayout.contract.sampleRange &&
+		self.dejudderAheadPayload->contract.colorDepth == self.dejudderLayout.contract.colorDepth &&
+		self.dejudderAheadPayload->contract.bitShift == self.dejudderLayout.contract.bitShift;
+	::Dejudder::AheadSchedule::Steps steps;
+	steps.snapshot = [&self, timing]()
+	{
+		if (timing) timing->BeginStage(AlphaD3D11FrameGpuTimer::Stage::CoreRender);
+		const bool done = self.dejudder->SnapshotForWarp();
+		if (done) self.vectorEngine.NoteSnapshotTaken(self.dejudderLiveFieldFrom);
+		if (timing) timing->EndStage();
+		return done;
+	};
+	steps.uploadAfter = [&self]() { return VpvImpl::UploadDejudderPlanes(self, self.dejudderAheadPayload, self.dejudderAheadTextures, &self.dejudderAheadUpload,
+		self.dejudderAheadPayloadSequence); };
+	steps.estimate = [&self, timing, sourceSequence](uint64_t bSequence, uint64_t cSequence)
+	{
+		::Dejudder::Planes b, c;
+		b.luma = self.dejudderNextTextures[0];
+		b.chroma = self.dejudderLayout.rgb ? nullptr : self.dejudderNextTextures[1];
+		b.chromaShiftX = 1;
+		b.chromaShiftY = self.dejudderLayout.lossless422 ? 0 : 1;
+		b.fullRange = self.dejudderLayout.fullRange;
+		c = b;
+		c.luma = self.dejudderAheadTextures[0];
+		c.chroma = self.dejudderLayout.rgb ? nullptr : self.dejudderAheadTextures[1];
+		if (timing) timing->BeginStage(AlphaD3D11FrameGpuTimer::Stage::CoreRender);
+		const bool done = self.RunDejudderEstimate(b, c, bSequence, cSequence, true);   // ahead: EstimateContext::ahead for the K4 hook
+		if (timing) timing->EndStage();
+		// GEM-W1A N1: doc 91's 3-behind rule in estimate-ahead mode too (the regular estimate, which prunes, is skipped for a pair
+		// estimated ahead). Pruned at the RENDER frame (c.source), never at b: that would drop the render frame's pair.
+		if (self.vectorEngine.motionProducer && self.vectorEngine.motionProducer->Running())
+			self.vectorEngine.PruneBehindRender(sourceSequence);
+		return done;
+	};
+	return self.dejudderAhead.TryAhead(c, steps);
+}

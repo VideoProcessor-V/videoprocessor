@@ -1,0 +1,64 @@
+{
+  "schema": "vp-module-manifest/1",
+  "slot": "drive.led_compensation",
+  "unit": "drive",
+  "order": 230,
+  "status": "built",
+  "code_location": "partly migrated",
+  "live_files": [
+    "src/VP-V/modules/drive/led_compensation/LedDriveModule.cpp",
+    "src/VP-V/modules/drive/led_compensation/LedDriveModule.h",
+    "src/VP-V/modules/drive/led_compensation/LedDriveHoldover.cpp",
+    "src/VP-V/modules/drive/led_compensation/LedDriveHoldover.h",
+    "shaders/LED compensation.glsl",
+    "src/VP-V/modules/drive/led_compensation/LedController.cpp",
+    "src/VP-V/modules/drive/led_compensation/LedController.h",
+    "src/VP-V/modules/drive/led_compensation/LedRawTransfer.cpp",
+    "src/VP-V/modules/drive/led_compensation/LedRawTransfer.h",
+    "src/VP-V/modules/drive/led_compensation/LedDriveConfig.cpp",
+    "src/VP-V/modules/drive/led_compensation/LedDriveConfig.h",
+    "src/VP-V/modules/drive/led_compensation/VpvDynamicDriveSection.h",
+    "src/VP-V/modules/drive/led_compensation/DynamicDriveHost.cpp",
+    "src/VP-V/modules/drive/led_compensation/DynamicDriveHost.h",
+    "src/VP-V/modules/drive/led_compensation/DynamicDriveFrame.cpp",
+    "src/VP-V/modules/drive/led_compensation/DynamicDriveFrame.h",
+    "src/VP-V/modules/drive/led_compensation/LedResyncPolicy.h",
+    "src/VP-V/modules/drive/led_compensation/LedIntentState.h",
+    "src/VP-V/modules/drive/led_compensation/LedIntentMethods.h",
+    "src/VP-V/modules/drive/led_compensation/LedIntentMethods.cpp",
+    "src/VP-V/modules/drive/led_compensation/LedSdrLiftState.h",
+    "src/VP-V/modules/drive/led_compensation/LedSdrLiftMethods.h",
+    "src/VP-V/modules/drive/led_compensation/LedSdrLiftMethods.cpp",
+    "src/VP-V/modules/drive/led_compensation/tests/LedSdrLiftMethodsTests.cpp",
+    "src/VP-V/modules/drive/led_compensation/config_ui"
+  ],
+  "forwarding_headers": [],
+  "components": {
+    "files": {
+      "required": [
+        "shaders/LED compensation.glsl"
+      ],
+      "optional": []
+    },
+    "hardware": {
+      "required": [],
+      "optional": [
+        "serial projector"
+      ]
+    },
+    "tools": [],
+    "config_keys": [
+      "adaptive_gamma",
+      "cut_threshold",
+      "gamma_boost",
+      "intent_black",
+      "led_drive",
+      "shadow_lift_ansi"
+    ],
+    "upstream_modules": [
+      "drive.led_measure"
+    ]
+  },
+  "fallback_when_missing": "Compensation unavailable (shader not loaded, disabled by libplacebo, or slot off) -> compensate holds the LED at full drive (led_ceiling); script mode is not held. A configured gamma boost that cannot apply shows 'gamma boost (not applied: ...)'.",
+  "fallback_entry": "LED drive (held at full: picture compensation unavailable (<reason>))"
+}

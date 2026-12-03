@@ -34,8 +34,9 @@ class ConfigFile;
 
 // In-process D3D11 renderer. HDR input is color-managed and tone-mapped to
 // an SDR Rec.709 swapchain; this backend deliberately does not emit HDR.
-class LibplaceboVideoRenderer final : public IVideoRenderer
+class LibplaceboVideoRenderer : public IVideoRenderer // VPV-HOOK
 {
+	friend struct VpvHostAccess; // VPV-HOOK
 public:
 	LibplaceboVideoRenderer(
 		IRendererCallback& callback,
@@ -157,6 +158,7 @@ private:
 			DolbyVisionTunnelFrameMetadata dolby;
 			double conversionCpuMs = 0.0;
 			int64_t completedQpc = 0;
+			std::shared_ptr<void> extension; // VPV-HOOK
 		};
         struct LookaheadMeasurement {
             AnalysisLumaSource source;

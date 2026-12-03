@@ -1,0 +1,38 @@
+{
+  "schema": "vp-module-manifest/1",
+  "slot": "scaling.chroma_upscale",
+  "unit": "scaling",
+  "order": 120,
+  "status": "placeholder",
+  "code_location": "migrated",
+  "live_files": [
+    "src/VP-V/modules/scaling/chroma_upscale/CflHookOffsets.h",
+    "src/VP-V/modules/scaling/chroma_upscale/CflHookOffsets.cpp",
+    "src/VP-V/modules/scaling/chroma_upscale/ChromaCfl.h",
+    "src/VP-V/modules/scaling/chroma_upscale/ChromaCflGpu.h",
+    "src/VP-V/modules/scaling/chroma_upscale/ChromaCflGpu.cpp",
+    "src/VP-V/modules/scaling/chroma_upscale/README.md",
+    "src/VP-V/modules/scaling/chroma_upscale/tests/ChromaCflTests.cpp",
+    "src/VP-V/modules/scaling/chroma_upscale/tests/README.md"
+  ],
+  "components": {
+    "files": {
+      "required": [],
+      "optional": []
+    },
+    "hardware": {
+      "required": [],
+      "optional": []
+    },
+    "tools": [],
+    "config_keys": [
+      "chroma_upscale_vp",
+      "chroma_upscaler"
+    ],
+    "upstream_modules": [
+      "scaling.refine"
+    ]
+  },
+  "fallback_when_missing": "Off = libplacebo's chroma upscaler (today's behaviour).",
+  "fallback_entry": "Chroma upscale: libplacebo (<reason>)"
+}

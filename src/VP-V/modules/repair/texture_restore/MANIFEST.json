@@ -1,0 +1,48 @@
+{
+  "schema": "vp-module-manifest/1",
+  "slot": "repair.texture_restore",
+  "unit": "repair",
+  "order": 90,
+  "status": "built",
+  "code_location": "migrated",
+  "live_files": [
+    "src/VP-V/modules/repair/texture_restore/DetailPulse.cpp",
+    "src/VP-V/modules/repair/texture_restore/DetailPulse.h",
+    "src/VP-V/modules/repair/texture_restore/TextureRestore.cpp",
+    "src/VP-V/modules/repair/texture_restore/TextureRestore.h",
+    "src/VP-V/modules/repair/texture_restore/SceneRestart.h",
+    "src/VP-V/modules/repair/texture_restore/tests/D8SceneJudgeAgreementTests.cpp",
+    "src/VP-V/modules/repair/texture_restore/tests/SoftResetTests.cpp",
+    "src/VP-V/modules/repair/texture_restore/tests/SceneRestartVectorVetoTests.cpp",
+    "src/VP-V/segments/EntranceSegment.cpp",
+    "src/VP-V/segments/EntranceSegment.h",
+    "docs/VP-detail-restore.md"
+  ],
+  "forwarding_headers": [],
+  "components": {
+    "files": {
+      "required": [],
+      "optional": []
+    },
+    "hardware": {
+      "required": [],
+      "optional": []
+    },
+    "tools": [],
+    "config_keys": [
+      "cut_soft_reset",
+      "detail_pulse_cap",
+      "detail_pulse_fast",
+      "detail_pulse_stabilise",
+      "texture_restore",
+      "texture_restore_cap"
+    ],
+    "upstream_modules": [
+      "repair.encoding",
+      "repair.deband",
+      "motion.estimation"
+    ]
+  },
+  "fallback_when_missing": "Failure renders without it (already counted in the status).",
+  "fallback_entry": "Texture restore: inactive (<reason>)"
+}

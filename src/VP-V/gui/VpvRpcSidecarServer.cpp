@@ -1,0 +1,370 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+#include <pch.h>
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+#include <VP-V/gui/VpvRpcSidecarServer.h>
+#include <VP-V/modules/control/config/VpvSidecarRpcWire.h>
+
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <system_error>
+#include <vector>
+
+#pragma comment(lib, "Ws2_32.lib")
+
+namespace
+{
+using namespace ConfigurationRpcProtocol;
+
+constexpr DWORD kUiWaitMilliseconds = 15000;
+constexpr DWORD kStartedUiWaitMilliseconds = 30000;
+constexpr int kSocketWaitMilliseconds = 5000;
+
+Frame MakeErrorResponse(uint16_t requestOperation, const std::string& message)
+{
+	Frame result;
+	result.operation = static_cast<uint16_t>(requestOperation |
+		ResponseFlag | ErrorFlag);
+	WriteString(result.payload, message);
+	return result;
+}
+
+bool PrivatePeer(const sockaddr_in& peer)
+{
+	const uint32_t address = ntohl(peer.sin_addr.s_addr);
+	const uint8_t first = static_cast<uint8_t>(address >> 24);
+	const uint8_t second = static_cast<uint8_t>(address >> 16);
+	return first == 127 || first == 10 ||
+		(first == 172 && second >= 16 && second <= 31) ||
+		(first == 192 && second == 168) ||
+		(first == 169 && second == 254);
+}
+
+bool ReceiveExact(SOCKET sock, uint8_t* data, size_t length)
+{
+	const ULONGLONG started = GetTickCount64();
+	while (length != 0)
+	{
+		if (GetTickCount64() - started >= static_cast<ULONGLONG>(kSocketWaitMilliseconds))
+			return false;
+		const int chunk = static_cast<int>((std::min<size_t>)(length,
+			static_cast<size_t>((std::numeric_limits<int>::max)())));
+		const int received = recv(sock, reinterpret_cast<char*>(data), chunk, 0);
+		if (received <= 0)
+			return false;
+		data += received;
+		length -= static_cast<size_t>(received);
+	}
+	return true;
+}
+
+bool SendExact(SOCKET sock, const uint8_t* data, size_t length)
+{
+	while (length != 0)
+	{
+		const int chunk = static_cast<int>((std::min<size_t>)(length,
+			static_cast<size_t>((std::numeric_limits<int>::max)())));
+		const int sent = send(sock, reinterpret_cast<const char*>(data), chunk, 0);
+		if (sent <= 0)
+			return false;
+		data += sent;
+		length -= static_cast<size_t>(sent);
+	}
+	return true;
+}
+} // namespace
+
+VpvRpcSidecarServer::Pending::Pending()
+{
+	completion = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+}
+
+VpvRpcSidecarServer::Pending::~Pending()
+{
+	if (completion)
+		::CloseHandle(static_cast<HANDLE>(completion));
+}
+
+VpvRpcSidecarServer::~VpvRpcSidecarServer()
+{
+	Stop();
+}
+
+bool VpvRpcSidecarServer::Start(void* dialogWindow, unsigned int requestMessage,
+	uint16_t tcpPort, std::string& error)
+{
+	if (worker_.joinable() || socketsStarted_ || !dialogWindow ||
+		!::IsWindow(static_cast<HWND>(dialogWindow)) || !requestMessage)
+	{
+		error = "Invalid VP-V sidecar RPC server state.";
+		return false;
+	}
+	WSADATA data{};
+	if (WSAStartup(MAKEWORD(2, 2), &data) != 0)
+	{
+		error = "Winsock initialization failed.";
+		return false;
+	}
+	socketsStarted_ = true;
+
+	const SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+	if (listener == INVALID_SOCKET)
+	{
+		error = "Could not create the VP-V sidecar RPC socket.";
+		Stop();
+		return false;
+	}
+	BOOL exclusive = TRUE;
+	if (setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+		reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) == SOCKET_ERROR)
+	{
+		error = "Could not reserve the VP-V sidecar RPC port.";
+		closesocket(listener);
+		Stop();
+		return false;
+	}
+	sockaddr_in address{};
+	address.sin_family = AF_INET;
+	address.sin_addr.s_addr = htonl(INADDR_ANY);
+	address.sin_port = htons(tcpPort);
+	if (bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR ||
+		listen(listener, 8) == SOCKET_ERROR)
+	{
+		error = "Could not bind VP-V sidecar RPC TCP port " + std::to_string(tcpPort) + ".";
+		closesocket(listener);
+		Stop();
+		return false;
+	}
+	sockaddr_in bound{};
+	int boundSize = sizeof(bound);
+	if (getsockname(listener, reinterpret_cast<sockaddr*>(&bound), &boundSize) == SOCKET_ERROR)
+	{
+		error = "Could not inspect the VP-V sidecar RPC port.";
+		closesocket(listener);
+		Stop();
+		return false;
+	}
+
+	boundTcpPort_ = ntohs(bound.sin_port);
+	dialogWindow_ = dialogWindow;
+	requestMessage_ = requestMessage;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		activeClient_ = static_cast<uintptr_t>(-1);
+	}
+	stopping_.store(false);
+	listener_.store(static_cast<uintptr_t>(listener));
+	try
+	{
+		worker_ = std::thread(&VpvRpcSidecarServer::Run, this);
+	}
+	catch (const std::system_error&)
+	{
+		error = "Could not start VP-V sidecar RPC worker thread.";
+		Stop();
+		return false;
+	}
+	return true;
+}
+
+void VpvRpcSidecarServer::Stop()
+{
+	stopping_.store(true);
+	const uintptr_t listener = listener_.exchange(static_cast<uintptr_t>(-1));
+	if (listener != static_cast<uintptr_t>(-1))
+		closesocket(static_cast<SOCKET>(listener));
+	SOCKET activeClient = INVALID_SOCKET;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (activeClient_ != static_cast<uintptr_t>(-1))
+		{
+			activeClient = static_cast<SOCKET>(activeClient_);
+			activeClient_ = static_cast<uintptr_t>(-1);
+		}
+		for (auto& entry : pending_)
+		{
+			if (entry.second && entry.second->completion)
+				::SetEvent(static_cast<HANDLE>(entry.second->completion));
+		}
+	}
+	if (activeClient != INVALID_SOCKET)
+	{
+		shutdown(activeClient, SD_BOTH);
+		closesocket(activeClient);
+	}
+	if (worker_.joinable())
+		worker_.join();
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		pending_.clear();
+	}
+	if (socketsStarted_)
+	{
+		WSACleanup();
+		socketsStarted_ = false;
+	}
+	boundTcpPort_ = 0;
+}
+
+std::shared_ptr<VpvRpcSidecarServer::Pending> VpvRpcSidecarServer::TakePending(uint64_t id)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	const auto found = pending_.find(id);
+	if (found == pending_.end() || stopping_.load())
+		return {};
+	found->second->started = true;
+	return found->second;
+}
+
+void VpvRpcSidecarServer::Complete(const std::shared_ptr<Pending>& pending)
+{
+	if (pending && pending->completion)
+		::SetEvent(static_cast<HANDLE>(pending->completion));
+}
+
+ConfigurationRpcProtocol::Frame VpvRpcSidecarServer::Dispatch(const Frame& request)
+{
+	const auto pending = std::make_shared<Pending>();
+	if (!pending->completion)
+		return MakeErrorResponse(request.operation,
+			"Could not allocate a VP-V sidecar RPC completion event.");
+	pending->request = request;
+	uint64_t id = 0;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (stopping_.load())
+			return MakeErrorResponse(request.operation, "VideoProcessor is stopping.");
+		id = nextId_++;
+		pending_.emplace(id, pending);
+	}
+	if (!::PostMessageW(static_cast<HWND>(dialogWindow_), requestMessage_,
+		static_cast<WPARAM>(id), 0))
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		pending_.erase(id);
+		return MakeErrorResponse(request.operation,
+			"The VideoProcessor VP-V sidecar owner is unavailable.");
+	}
+	DWORD waited = ::WaitForSingleObject(
+		static_cast<HANDLE>(pending->completion), kUiWaitMilliseconds);
+	if (waited == WAIT_TIMEOUT)
+	{
+		bool started = false;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			started = pending->started;
+			if (!started)
+				pending_.erase(id);
+		}
+		if (started)
+		{
+			waited = ::WaitForSingleObject(
+				static_cast<HANDLE>(pending->completion), kStartedUiWaitMilliseconds);
+		}
+	}
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		pending_.erase(id);
+	}
+	if (waited != WAIT_OBJECT_0 || stopping_.load())
+		return MakeErrorResponse(request.operation,
+			"VP-V sidecar request timed out; refresh the target before retrying.");
+	return pending->response;
+}
+
+void VpvRpcSidecarServer::HandleClient(uintptr_t rawSocket)
+{
+	const SOCKET client = static_cast<SOCKET>(rawSocket);
+	const int timeout = kSocketWaitMilliseconds;
+	setsockopt(client, SOL_SOCKET, SO_RCVTIMEO,
+		reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+	setsockopt(client, SOL_SOCKET, SO_SNDTIMEO,
+		reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+
+	std::array<uint8_t, VpvSidecarRpc::kHeaderBytes> header{};
+	if (!ReceiveExact(client, header.data(), header.size()))
+		return;
+	uint16_t operation = 0;
+	uint32_t payloadBytes = 0;
+	if (!VpvSidecarRpc::ParseHeader(header.data(), header.size(), operation, payloadBytes) ||
+		(operation & (ResponseFlag | ErrorFlag)) != 0)
+	{
+		return;
+	}
+	Frame request;
+	request.operation = operation;
+	request.payload.resize(payloadBytes);
+	if (stopping_.load())
+		return;
+	if (payloadBytes != 0 && !ReceiveExact(client, request.payload.data(), payloadBytes))
+		return;
+
+	const Frame response = Dispatch(request);
+	if (stopping_.load())
+		return;
+	const std::vector<uint8_t> encoded = VpvSidecarRpc::EncodeFrame(response);
+	SendExact(client, encoded.data(), encoded.size());
+}
+
+void VpvRpcSidecarServer::Run()
+{
+	while (!stopping_.load())
+	{
+		const uintptr_t current = listener_.load();
+		if (current == static_cast<uintptr_t>(-1))
+			break;
+		fd_set ready;
+		FD_ZERO(&ready);
+		FD_SET(static_cast<SOCKET>(current), &ready);
+		timeval timeout{};
+		timeout.tv_usec = 200000;
+		const int selected = select(0, &ready, nullptr, nullptr, &timeout);
+		if (selected <= 0)
+			continue;
+		sockaddr_in peer{};
+		int peerSize = sizeof(peer);
+		const SOCKET client = accept(static_cast<SOCKET>(current),
+			reinterpret_cast<sockaddr*>(&peer), &peerSize);
+		if (client == INVALID_SOCKET)
+			continue;
+		if (PrivatePeer(peer))
+		{
+			bool shouldHandle = false;
+			{
+				std::lock_guard<std::mutex> lock(mutex_);
+				if (!stopping_.load())
+				{
+					activeClient_ = static_cast<uintptr_t>(client);
+					shouldHandle = true;
+				}
+			}
+			if (shouldHandle)
+			{
+				HandleClient(static_cast<uintptr_t>(client));
+				SOCKET toClose = INVALID_SOCKET;
+				{
+					std::lock_guard<std::mutex> lock(mutex_);
+					if (activeClient_ == static_cast<uintptr_t>(client))
+					{
+						activeClient_ = static_cast<uintptr_t>(-1);
+						toClose = client;
+					}
+				}
+				if (toClose != INVALID_SOCKET)
+					closesocket(toClose);
+			}
+			else
+			{
+				closesocket(client);
+			}
+		}
+		else
+		{
+			closesocket(client);
+		}
+	}
+}

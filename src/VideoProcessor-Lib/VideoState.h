@@ -62,7 +62,7 @@ public:
 
 private:
 
-	std::atomic<ULONG> m_refCount;
+	std::atomic<ULONG> m_refCount{ 0 }; // VPV-HOOK
 };
 
 

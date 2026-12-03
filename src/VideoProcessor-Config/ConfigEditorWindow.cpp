@@ -7,6 +7,7 @@
 #include <dxgi1_2.h>
 
 #include "ConfigEditorWindow.h"
+#include <VP-V/modules/control/config/editor/VpvConfigEditorAccess.h> // VPV-HOOK
 #include "ConfigWheelGuard.h"
 #include "SettingsNavigationIcons.h"
 #include "DisplayMonitorInventory.h"
@@ -4344,6 +4345,7 @@ QWidget* ConfigEditorWindow::createShell()
     QPushButton* vpNavigation = addLeaf(QStringLiteral("VP Renderer"), 2);
     QPushButton* directShowNavigation = addLeaf(QStringLiteral("DirectShow"), 3);
     addLeaf(QStringLiteral("Updates"), 20)->setObjectName(QStringLiteral("config.openUpdates"));
+    VpvConfigEditorAccess::MountVpvEntry(*this, navLayout, navGroup); // VPV-HOOK
     navLayout->addStretch();
 
     auto* pageHost = new QWidget;
@@ -8346,6 +8348,7 @@ QWidget* ConfigEditorWindow::createProfilePage(const QString& title, const QStri
             }
             field.widget->style()->unpolish(field.widget);
             field.widget->style()->polish(field.widget);
+            VpvConfigEditorAccess::OnBillField(*this, sectionPrefix, field.key, field.widget); // VPV-HOOK
             if (field.kind == Field::Text)
             {
                 QString displayed = configured.compare(

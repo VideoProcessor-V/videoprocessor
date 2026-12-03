@@ -1,0 +1,1507 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+// Per-renderer and per-Impl VP-V state (included ONLY by src/VP-V/host/VpvHostImpl.cpp
+// via LvrHostAccess.inl, completely outside Bill's LibplaceboVideoRenderer.cpp TU).
+//
+// Zero VP-V members or methods live in Bill's LibplaceboVideoRenderer or Impl; both
+// VpvHostAccess::ImplState and VpvHostAccess::RendererState are nested classes of
+// friend struct VpvHostAccess (C++14 [class.access.nest]) and therefore inherit full
+// private access to Bill's LibplaceboVideoRenderer while reaching Impl via Vpv::HostBridge.
+
+#include <VP-V/host/VpvHostBridge.h>
+#include <VP-V/abi/VpvInterfaces.h>
+#include <VP-V/modules/input/source_analysis/VpvAnalysisLuma.h>
+#include <VP-V/core/DelayBudgetLadder.h>
+#include <VP-V/core/EntranceEpoch.h>
+#include <VP-V/core/EntranceStages.h>
+#include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/FallbackStatus.h>
+#include <VP-V/core/OutputHookOrder.h>
+#include <VP-V/core/SlotRegistry.h>
+#include <VP-V/core/SlotSwitchSettings.h>
+#include <VP-V/core/StatusText.h>
+#include <VP-V/core/hub/HostState.h>
+#include <VP-V/core/lib/BlackIntent.h>
+#include <VP-V/core/lib/ContentIntentObserver.h>
+#include <VP-V/core/lib/DisplayIntent.h>
+#include <VP-V/core/lib/DisplayProfile.h>
+#include <VP-V/core/lib/DolbyVisionTunnelPresentation.h>
+#include <VP-V/core/lib/GeneralRateLog.h>
+#include <VP-V/core/lib/IntentInterpreterObserver.h>
+#include <VP-V/core/lib/IntentInterpreterSupport.h>
+#include <VP-V/core/lib/MappingPolicy.h>
+#include <VP-V/core/lib/QueuedFrameStatistics.h>
+#include <VP-V/core/lib/RefreshKey.h>
+#include <VP-V/core/lib/SceneDescriptor.h>
+#include <VP-V/core/vprenderer/CaptureTimestampGap.h>
+#include <VP-V/core/vprenderer/DisplayRateHold.h>
+#include <VP-V/core/vprenderer/EarlyUploadPolicy.h>
+#include <VP-V/core/vprenderer/EdgeBlanking.h>
+#include <VP-V/core/vprenderer/FeatureTextureIdle.h>
+#include <VP-V/core/vprenderer/FileFrameClock.h>
+#include <VP-V/core/vprenderer/FileFrameSlotGate.h>
+#include <VP-V/core/vprenderer/GpuSpanTimers.h>
+#include <VP-V/core/vprenderer/GrainPreserve.h>
+#include <VP-V/core/vprenderer/PassTimerHook.h>
+#include <VP-V/core/vprenderer/QueueLookaheadWalk.h>
+#include <VP-V/core/vprenderer/QueueTimingPolicy.h>
+#include <VP-V/core/vprenderer/StartupCropHold.h>
+#include <VP-V/host/RendererExtension.h>
+#include <VP-V/host/RendererSettingsExtension.h>
+#include <VP-V/modules/colour/display_mapping/AmbientAdaptation.h>
+#include <VP-V/modules/colour/extended_range/ExtendedRange.h>
+#include <VP-V/modules/colour/extended_range/ExtendedRangeStage.h>
+#include <VP-V/modules/colour/sdr_tone_shape/DvHostStage.h>
+#include <VP-V/modules/colour/sdr_tone_shape/SdrToneShape.h>
+#include <VP-V/modules/control/config/VpvRendererSettings.h>
+#include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
+#include <VP-V/modules/control/skeleton/RendererHostHelpers.h>
+#include <VP-V/modules/drive/led_compensation/DynamicDriveFrame.h>
+#include <VP-V/modules/drive/led_compensation/DynamicDriveHost.h>
+#include <VP-V/modules/drive/led_compensation/LedIntentMethods.h>
+#include <VP-V/modules/drive/led_compensation/LedSdrLiftMethods.h>
+#include <VP-V/modules/input/capture/CTwoPlane420VideoFrameFormatter.h>
+#include <VP-V/modules/input/capture/CaptureHost.h>
+#include <VP-V/modules/input/capture/CapturePayload.h>
+#include <VP-V/modules/input/capture/EarlyUpload.h>
+#include <VP-V/modules/input/capture/EarlyUploadHandoff.h>
+#include <VP-V/modules/input/capture/GpuCaptureUnpack.h>
+#include <VP-V/modules/input/capture/GpuRgbUnpack.h>
+#include <VP-V/modules/input/capture/UploadReuse.h>
+#include <VP-V/modules/input/queue_timing/AlphaQueuePolicyVpCompat.h>
+#include <VP-V/modules/input/queue_timing/IngressPolicy.h>
+#include <VP-V/modules/input/queue_timing/IngressState.h>
+#include <VP-V/modules/input/queue_timing/PulldownDetector.h>
+#include <VP-V/modules/input/queue_timing/QueueLookahead.h>
+#include <VP-V/modules/input/queue_timing/TimedFileState.h>
+#include <VP-V/modules/input/queue_timing/VpFixedBudgetPolicy.h>
+#include <VP-V/modules/input/signal/DvCompareCaptureSink.h>
+#include <VP-V/modules/input/signal/DvGpuUnpackSession.h>
+#include <VP-V/modules/input/signal/ResyncCallSites.h>
+#include <VP-V/modules/input/signal/ResyncExtension.h>
+#include <VP-V/modules/input/source_analysis/SourceAheadWalk.h>
+#include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
+#include <VP-V/modules/input/source_analysis/VpFrameAnalysisHost.h>
+#include <VP-V/modules/motion/consumers/DejudderAhead.h>
+#include <VP-V/modules/motion/consumers/DejudderCacheStage.h>
+#include <VP-V/modules/motion/consumers/DejudderEstimateCall.h>
+#include <VP-V/modules/motion/consumers/DejudderExtension.h>
+#include <VP-V/modules/motion/consumers/DejudderExtrasPresent.h>
+#include <VP-V/modules/motion/consumers/DejudderHistory.h>
+#include <VP-V/modules/motion/consumers/DejudderPolicy.h>
+#include <VP-V/modules/motion/consumers/DejudderViews.h>
+#include <VP-V/modules/motion/consumers/FrameInterpolator.h>
+#include <VP-V/modules/motion/consumers/IntentMotionMethods.h>
+#include <VP-V/modules/motion/consumers/InterpolationPolicy.h>
+#include <VP-V/modules/motion/consumers/InterpolationTimeline.h>
+#include <VP-V/modules/motion/consumers/MotionHostHelpers.h>
+#include <VP-V/modules/motion/consumers/OcclusionMaskHook.h>
+#include <VP-V/modules/motion/consumers/RenderedWarp.h>
+#include <VP-V/modules/motion/consumers/TemporalHistoryPolicy.h>
+#include <VP-V/modules/motion/estimation/MotionAhead.h>
+#include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
+#include <VP-V/modules/motion/estimation/MotionAheadWalk.h>
+#include <VP-V/modules/motion/estimation/MotionEngineIdle.h>
+#include <VP-V/modules/motion/estimation/MotionValidity.h>
+#include <VP-V/modules/motion/estimation/VectorEngineHost.h>
+#include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
+#include <VP-V/modules/motion/vector_delivery/MotionSegment.h>
+#include <VP-V/modules/output/calibration_lut/CalibrationLutHost.h>
+#include <VP-V/modules/output/calibration_lut/pattern_lib/CalibrationPattern.h>
+#include <VP-V/modules/output/dither/CustomHookChain.h>
+#include <VP-V/modules/output/dither/DitherSlot.h>
+#include <VP-V/modules/output/dither/OutputEncodingRepair.h>
+#include <VP-V/modules/output/dither/SigmaDeltaDomain.h>
+#include <VP-V/modules/output/dither/SigmaDeltaVectors.h>
+#include <VP-V/modules/output/presentation/OpenLoopDisplayRate.h>
+#include <VP-V/modules/output/presentation/PresentationHostHelpers.h>
+#include <VP-V/modules/output/presentation/PresentationOwner.h>
+#include <VP-V/modules/output/presentation/RenderAheadPolicy.h>
+#include <VP-V/modules/output/presentation/RepeatReuseGlue.h>
+#include <VP-V/modules/output/presentation/RepeatReuseRegistryKey.h>
+#include <VP-V/modules/repair/deband/VpDebander.h>
+#include <VP-V/modules/repair/texture_restore/CrossfadeMix.h>
+#include <VP-V/modules/repair/texture_restore/DetailPulse.h>
+#include <VP-V/modules/repair/texture_restore/TextureRestore.h>
+#include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
+#include <VP-V/modules/scaling/output/AdaptiveDownscaleStage.h>
+#include <VP-V/modules/scaling/output/DownscaleLight.h>
+#include <VP-V/modules/scaling/output/NlsMaskMapping.h>
+#include <VP-V/modules/scaling/rebase/EntranceGpuDrain.h>
+#include <VP-V/modules/scaling/rebase/KernelInverse.h>
+#include <VP-V/modules/scaling/rebase/RebaseDecision.h>
+#include <VP-V/modules/scaling/rebase/RebaseWarmupJob.h>
+#include <VP-V/modules/scaling/rebase/SourceRebase.h>
+#include <VP-V/segments/EntranceSegment.h>
+#include <VP-V/segments/OutputSegments.h>
+#include <VP-V/segments/OutputSegmentsMerge.h>
+
+#pragma warning(push)
+#pragma warning(disable : 4201 4244 4324)
+#include <libplacebo/shaders/colorspace.h>
+#include <libplacebo/tone_mapping.h>
+#pragma warning(pop)
+
+#include <dwmapi.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+double MonitorRefreshHz(HWND);
+double ExtractDisplayConfigRefreshHz(
+	const DISPLAYCONFIG_PATH_INFO&,
+	const DISPLAYCONFIG_MODE_INFO*,
+	UINT32);
+bool DwmCompositionTiming(double&, int64_t&);
+DisplayProfile BuildRendererDisplayProfile(
+	double,
+	double,
+	enum pl_color_transfer,
+	enum pl_color_primaries,
+	const std::string&);
+DisplayProfile EvaluateSceneDisplayProfileShadow(
+	const SceneDescriptor&,
+	const pl_hdr_metadata&,
+	double,
+	double,
+	enum pl_color_transfer,
+	enum pl_color_primaries,
+	const std::string&,
+	uint32_t&,
+	uint32_t&);
+
+namespace VpvHostBridgeStore
+{
+	inline Vpv::LvrStaticHooks& LvrHooks() noexcept
+	{
+		static Vpv::LvrStaticHooks hooks{};
+		return hooks;
+	}
+}
+
+namespace VpvLvrUtil
+{
+	inline bool SameDejudderVideoState(const VideoStateComPtr& a, const VideoStateComPtr& b)
+	{
+		if (!a || !b || !a->valid || !b->valid)
+			return false;
+		if (a->videoFrameEncoding != b->videoFrameEncoding ||
+			a->eotf != b->eotf ||
+			a->colorspace != b->colorspace ||
+			a->invertedVertical != b->invertedVertical)
+		{
+			return false;
+		}
+		if (!a->displayMode || !b->displayMode)
+			return a->displayMode == b->displayMode;
+		return *a->displayMode == *b->displayMode;
+	}
+
+	inline double MonitorDisplayConfigHz(HWND window)
+	{
+		const auto fn = VpvHostBridgeStore::LvrHooks().monitorDisplayConfigHz;
+		return fn ? fn(window) : 0.0;
+	}
+
+	inline bool DebandYieldsToVp(
+		const std::string& debandStrength,
+		bool debandIsAuto,
+		const RendererSettingsExtension& vpvSettings)
+	{
+		return vpvSettings.debandVpExclusive &&
+			vpvSettings.debandVp != "off" &&
+			vpvSettings.debandVpGrainGuard &&
+			debandStrength == "auto" &&
+			debandIsAuto;
+	}
+}
+
+// Per-sequence metadata stored off Bill's QueuedFrame so Bill's QueuedFrame stays untouched.
+struct VpvQueuedFrameMeta
+{
+	int64_t arrivalQpc = 0;
+	bool arrivalIsFrameStart = false;
+	bool gapBefore = false;
+	const char* gapCause = nullptr;
+	uint32_t gapFrames = 0;
+	double filmHz = 0.0;
+	bool filmUpdate = false;
+	Vpv::Ingress::CadenceFacts cadenceFacts;
+	bool fileFrame = false;
+	int64_t filePresentationQpc = 0;
+	bool filePaused = false;
+	bool fileMotionOff = false;
+	bool fileDiscontinuity = false;
+};
+
+struct VpvHostAccess::ImplState
+{
+	using ConvertedPayload = LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload;
+	using QueuedFrame = LibplaceboVideoRenderer::QueuedFrame;
+	using DejudderEstimateCall =
+		VpMotion::DejudderEstimateCallT<ConvertedPayload, VideoFrameFormatterOutputContract>;
+	using OwnedEntrance = EntranceSegment::OwnedEntrance;
+
+	struct EarlyTake
+	{
+		bool late = false;
+		double waitedMs = 0.0;
+	};
+
+	struct DejudderPlaneUpload
+	{
+		UploadReuse::Record record;
+		std::weak_ptr<const ConvertedPayload> payload;
+		pl_plane planes[2] = {};
+		void Clear()
+		{
+			record = UploadReuse::Record{};
+			payload.reset();
+			planes[0] = pl_plane{};
+			planes[1] = pl_plane{};
+		}
+	};
+
+	struct BillActiveSettingsView
+	{
+		explicit BillActiveSettingsView(const Vpv::BillActiveSettingsPtrs& p) noexcept
+			: calibrationLutEnabled(*p.calibrationLutEnabled)
+			, displayBitDepth(*p.displayBitDepth)
+			, motion(*p.motion)
+			, subtitleBoxPadding(*p.subtitleBoxPadding)
+			, toneMapping(*p.toneMapping)
+			, sdrTargetNits(*p.sdrTargetNits)
+			, sdrBlackNits(*p.sdrBlackNits)
+			, downscaler(*p.downscaler)
+			, quality(*p.quality)
+			, hdrToneMapTargetGamma(*p.hdrToneMapTargetGamma)
+			, toneTuning(*p.toneTuning)
+			, sdrInputTransfer(*p.sdrInputTransfer)
+			, outputGamma(*p.outputGamma)
+			, hasContrastRecovery(*p.hasContrastRecovery)
+			, contrastRecovery(*p.contrastRecovery)
+			, scaleOsd(*p.scaleOsd)
+			, presentEveryVsync(*p.presentEveryVsync)
+			, chromaUpscaler(*p.chromaUpscaler)
+			, dithering(*p.dithering)
+			, debandStrength(*p.debandStrength)
+		{
+		}
+
+		bool& calibrationLutEnabled;
+		std::string& displayBitDepth;
+		MotionConfig::Settings& motion;
+		SubtitleBoxPadding& subtitleBoxPadding;
+		std::string& toneMapping;
+		double& sdrTargetNits;
+		double& sdrBlackNits;
+		std::string& downscaler;
+		std::string& quality;
+		std::string& hdrToneMapTargetGamma;
+		ToneMappingTuning::Overrides& toneTuning;
+		std::string& sdrInputTransfer;
+		std::string& outputGamma;
+		bool& hasContrastRecovery;
+		float& contrastRecovery;
+		bool& scaleOsd;
+		bool& presentEveryVsync;
+		std::string& chromaUpscaler;
+		std::string& dithering;
+		std::string& debandStrength;
+	};
+
+	struct BillSubtitleSourcePrepView
+	{
+		explicit BillSubtitleSourcePrepView(const Vpv::BillSubtitleSourcePrepPtrs& p) noexcept
+			: valid(*p.valid)
+			, generation(*p.generation)
+			, sequence(*p.sequence)
+			, padding(*p.padding)
+		{
+		}
+
+		bool& valid;
+		uint64_t& generation;
+		uint64_t& sequence;
+		SubtitleBoxPadding& padding;
+	};
+
+	struct BillImplFacade
+	{
+		explicit BillImplFacade(const Vpv::HostBridge& b) noexcept
+			: bridge(b)
+			, formatterState(*bridge.formatterState)
+			, subtitleSourcePreparation(bridge.subtitleSourcePreparation)
+			, colorMapParams(*bridge.colorMapParams)
+			, configuredScreenTarget(*bridge.configuredScreenTarget)
+			, configuredScreenAspect(*bridge.configuredScreenAspect)
+			, anamorphicScale(*bridge.anamorphicScale)
+			, verticalAlignment(*bridge.verticalAlignment)
+			, screenEdgePadding(*bridge.screenEdgePadding)
+			, appliedPresentationDepth(*bridge.appliedPresentationDepth)
+		{
+		}
+
+		Vpv::HostBridge bridge;
+		VideoStateComPtr& formatterState;
+		BillSubtitleSourcePrepView subtitleSourcePreparation;
+		struct pl_color_map_params& colorMapParams;
+		bool& configuredScreenTarget;
+		double& configuredScreenAspect;
+		double& anamorphicScale;
+		std::string& verticalAlignment;
+		int& screenEdgePadding;
+		UINT& appliedPresentationDepth;
+
+		bool RecreateSwapchain(bool blit, bool suppressLimited, const char* reason)
+		{
+			return bridge.recreateSwapchain(bridge.impl, blit, suppressLimited, reason);
+		}
+		void EnsureAutoLimitedFallback(const char* trigger)
+		{
+			bridge.ensureAutoLimitedFallback(bridge.impl, trigger);
+		}
+		void LoadDisplayLut(bool forceReload = false)
+		{
+			bridge.loadDisplayLutFromActive(bridge.impl, forceReload);
+		}
+		bool ReadR10Texture(
+			ID3D11Texture2D* backbuffer,
+			std::vector<uint32_t>& pixels,
+			D3D11_TEXTURE2D_DESC& desc,
+			std::string& err)
+		{
+			return bridge.readR10Texture(bridge.impl, backbuffer, pixels, desc, err);
+		}
+		void PublishSettingsState()
+		{
+			bridge.publishActiveSettingsState(bridge.impl);
+		}
+		bool TargetIsBt2020() const
+		{
+			return bridge.targetIsBt2020(bridge.impl);
+		}
+		bool ActiveDebandIsAuto() const
+		{
+			return bridge.activeDebandIsAuto(bridge.impl);
+		}
+		std::map<std::string, std::string> FixedNlsParameters(
+			const ConfiguredShaderRule& rule) const
+		{
+			const auto fn = VpvHostBridgeStore::LvrHooks().fixedNlsParameters;
+			return fn ? fn(rule) : std::map<std::string, std::string>{};
+		}
+		enum pl_color_levels EncodingLevels(LibplaceboOutput::DxgiEncoding encoding) const
+		{
+			const auto fn = VpvHostBridgeStore::LvrHooks().encodingLevels;
+			return fn ? fn(encoding) : PL_COLOR_LEVELS_LIMITED;
+		}
+	};
+
+	explicit ImplState(const Vpv::HostBridge& billBridge)
+		: bill(billBridge)
+	{
+	}
+
+	~ImplState();
+
+	ImplState(const ImplState&) = delete;
+	ImplState& operator=(const ImplState&) = delete;
+
+	// ---- Bridge facade to Bill's Impl and direct references to Bill members ----
+	BillImplFacade bill;
+	SceneDetector& sceneDetector = *bill.bridge.sceneDetector;
+	AlphaPresentationTelemetry& presentationTelemetry = *bill.bridge.presentationTelemetry;
+	pl_log& log = *bill.bridge.log;
+	pl_d3d11& d3d11 = *bill.bridge.d3d11;
+	pl_cache& cache = *bill.bridge.cache;
+	pl_swapchain& swapchain = *bill.bridge.swapchain;
+	CComPtr<IDXGISwapChain1>& vpOwnedSwapchain = *bill.bridge.vpOwnedSwapchain;
+	DXGI_FORMAT& negotiatedSwapchainFormat = *bill.bridge.negotiatedSwapchainFormat;
+	pl_renderer& renderer = *bill.bridge.renderer;
+	std::atomic<ULONGLONG>& libplaceboRenderStartedTick = *bill.bridge.libplaceboRenderStartedTick;
+	pl_tex (&textures)[2] = *bill.bridge.textures;
+	AlphaD3D11FrameGpuTimer& gpuFrameTimer = *bill.bridge.gpuFrameTimer;
+	CComPtr<ID3D11DeviceContext>& renderTimingContext = *bill.bridge.renderTimingContext;
+	TemporalRenderer& temporalRenderer = *bill.bridge.temporalRenderer;
+	pl_custom_lut*& displayLut = *bill.bridge.displayLut;
+	LibplaceboDisplayLut::AppliedCache& displayLutCache = *bill.bridge.displayLutCache;
+	bool& displayLutParsed = *bill.bridge.displayLutParsed;
+	std::string& displayLutPath = *bill.bridge.displayLutPath;
+	std::string& displayLutStatus = *bill.bridge.displayLutStatus;
+	std::unique_ptr<IVideoFrameFormatter>& formatter = *bill.bridge.formatter;
+	std::mutex& formatterMutex = *bill.bridge.formatterMutex;
+	LibplaceboOutput::Actual& actualOutput = *bill.bridge.actualOutput;
+	bool& outputResourcesRetired = *bill.bridge.outputResourcesRetired;
+	bool& swapchainBlit = *bill.bridge.swapchainBlit;
+	bool& suppressLimitedNegotiation = *bill.bridge.suppressLimitedNegotiation;
+	HWND& videoHwnd = *bill.bridge.videoHwnd;
+	BillActiveSettingsView activeSettings{ bill.bridge.activeSettings };
+	std::atomic<double>& renderLoadDisplayRefreshHz = *bill.bridge.renderLoadDisplayRefreshHz;
+	std::mutex& renderMutex = *bill.bridge.renderMutex;
+	std::mutex& shaderStatusMutex = *bill.bridge.shaderStatusMutex;
+	std::mutex& ingressStatusMutex = *bill.bridge.ingressStatusMutex;
+	ConfiguredShaderRule& nlsRule = *bill.bridge.nlsRule;
+	NlsMappingDecision& nlsDecision = *bill.bridge.nlsDecision;
+	double& sdrTargetNits = *bill.bridge.sdrTargetNits;
+	double& sdrBlackNits = *bill.bridge.sdrBlackNits;
+	bool& shaderCacheEnabled = *bill.bridge.shaderCacheEnabled;
+	bool& nlsPreparationNoCompute = *bill.bridge.nlsPreparationNoCompute;
+	uint64_t& nlsPreparationRevision = *bill.bridge.nlsPreparationRevision;
+	uint64_t& pictureProcessingEpoch = *bill.bridge.pictureProcessingEpoch;
+	struct pl_render_params& renderParams = *bill.bridge.renderParams;
+	struct pl_deband_params& debandParams = *bill.bridge.debandParams;
+	SubtitleBoxResult& subtitleBoxResult = *bill.bridge.subtitleBoxResult;
+
+	// ---- VP-V settings (separate from Bill's RendererSettings) ----
+	RendererSettingsExtension vpvSettings;
+	std::atomic<bool> unattachedOriginalLock{ false };
+	bool hasLockedBillChromaUpscaler = false;
+	std::string lockedBillChromaUpscaler;
+	mutable std::mutex publishedVpvMutex;
+	RendererSettingsExtension publishedVpvSettings;
+	bool publishedVpvAvailable = false;
+	std::mutex pendingVpvMutex;
+	RendererSettingsExtension pendingVpvSettings;
+	bool hasPendingVpvSettings = false;
+	uint64_t activeSettingsGeneration = 0;
+
+	// ---- Capture / GPU unpack / early upload ----
+	std::atomic<bool> captureGpuWanted{ true };
+	std::atomic<bool> captureGpuFailed{ false };
+	std::unique_ptr<GpuCaptureUnpack> captureUnpack;
+	bool captureGpuLogged = false;
+	std::atomic<bool> rgbGpuWanted{ true };
+	std::shared_ptr<std::atomic<int>> rawBuffersHeld = std::make_shared<std::atomic<int>>(0);
+	std::atomic<bool> earlyWanted{ false };
+	std::atomic<bool> earlyAuto{ false };
+	std::atomic<bool> earlyGuardBlocked{ false };
+	std::atomic<bool> earlyEfficiency{ false };
+	bool earlyGuardChecked = false;
+	SteadyClock::time_point earlyGuardCheckedAt{};
+	const std::unique_ptr<EarlyUpload> earlyUpload = std::make_unique<EarlyUpload>();
+	bool earlyOpenFailed = false;
+	std::atomic<size_t> earlyUploadQueueTarget{ AlphaQueuePolicy::DEFAULT_DESIRED_DEPTH + 1 };
+	uint64_t rawAnalysisLoggedGeneration = 0;
+	uint64_t earlyUsed = 0;
+	uint64_t earlyFallback = 0;
+	uint64_t earlyLate = 0;
+	uint64_t earlyWaited = 0;
+	FallbackCatalog::EarlyUploadRenderUploads earlyRenderUploads;
+	std::atomic<int> rawBuffersPeak{ 0 };
+	std::atomic<bool> rgbGpuFailed{ false };
+	std::unique_ptr<GpuRgbUnpack> rgbUnpack;
+	std::atomic<bool> dvGpuWanted{ false };
+	std::atomic<bool> dvGpuFailed{ false };
+	DvGpuUnpackSession dvUnpack;
+	bool dvUnrecoverableLogged = false;
+	pl_tex rgbIngestLuma = nullptr;
+	pl_tex dejudderRgbLuma = nullptr;
+	bool dejudderRgbBt2020 = false;
+	pl_tex dejudderRgbScratch = nullptr;
+	bool rgbGpuLogged = false;
+	std::vector<BYTE> dvFallbackPixels;
+	std::vector<uint32_t> tunnelSdrBgra;
+
+	// ---- Re-base / entrance stages / repair ----
+	SourceRebase::Module sourceRebase;
+	pl_dispatch rebaseDispatch = nullptr;
+	double rebaseFactor = 1.0;
+	double rebaseFade = 1.0;
+	double rebaseFromFactor = 1.0;
+	double rebaseFromFactorX = 1.0;
+	uint64_t rebaseFadeRender = 0;
+	bool rebaseFadeFailedLogged = false;
+	CrossfadeMix::Mixer crossfadeMixer;
+	int crossfadeMixLogged = -1;
+	pl_color_adjustment frameColorAdjustment{};
+	unsigned long long rebaseFailuresSeen = 0;
+	SteadyClock::time_point rebasePausedUntil{};
+	int rebasePauseSeconds = 5;
+	double rebaseFactorX = 1.0;
+	std::string rebaseLogged;
+	VpRebaseWarmup::Controller rebaseWarmup;
+	VpDebander::Module debander;
+	VpDebander::Params vpDebandParams;
+	double debandThreshold = 0.0;
+	std::string debandLogged;
+	DetailPulse::Module detailPulse;
+	DetailPulse::Params detailPulseParams;
+	TextureRestore::Module textureRestore;
+	TextureRestore::Params textureRestoreParams;
+	bool detailPulseRuns = false;
+	bool textureRestoreRuns = false;
+	std::string detailPulseLogged;
+	std::string textureRestoreLogged;
+	uint64_t detailPulseAheadSequence = 0;
+	std::string detailPulseInactive;
+	std::string textureRestoreInactive;
+	double bitrateWeightScale = 1.0;
+	EntranceGpuDrain::Drain entranceDrain;
+
+	// ---- Pipeline skeleton & slots (declared before entranceHost / entrance) ----
+	PipelineSlots::Registry pipelineSlots;
+	std::string pipelineStateLogged;
+	bool renderAheadBudgetVeto = false;
+	size_t renderAheadBudgetCredit = 0;
+	bool customHooksPublishedLowLatency = false;
+	double customHookRefreshHz = 0.0;
+	ULONGLONG customHookRefreshTick = 0;
+	struct pl_color_adjustment colorAdjustment = pl_color_adjustment_neutral;
+	float billDebandGrain = 0.0f;
+	bool hasBillDebandGrain = false;
+	struct pl_deband_params yieldedDebandParams{};
+	bool debandYieldedToVp = false;
+	bool yieldedDebandOn = false;
+	bool yieldedDebandLogged = false;
+	EdgeBlanking::Insets edgeBlanking;
+	bool edgeBlankingLogged = false;
+
+	// ---- Entrance-once & B3 state ----
+	uint64_t entranceOnceSnapFor = 0;
+	uint64_t entranceOnceSnapEpoch = 0;
+	bool entranceOnceAheadNow = false;
+	uint64_t entranceOnceAheadFailedFor = 0;
+	std::string entranceOnceAheadFailure;
+	pl_frame entranceOnceExtraFrame{};
+
+	// ---- De-judder policy, extras, render-ahead & timeline ----
+	VpMotion::DejudderPolicyState dejudderPolicy;
+	DejudderPolicy::Reason& dejudderReason = dejudderPolicy.dejudderReason;
+	unsigned long long& dejudderReasonChangesNotLogged = dejudderPolicy.dejudderReasonChangesNotLogged;
+	uint32_t& diagLastHoldCode = dejudderPolicy.diagLastHoldCode;
+	bool& dejudderExtrasAllowed = dejudderPolicy.dejudderExtrasAllowed;
+	bool& interpolating = dejudderPolicy.interpolating;
+	float& dejudderEffectiveStrength = dejudderPolicy.dejudderEffectiveStrength;
+	int& dejudderEvenCycle = dejudderPolicy.dejudderEvenCycle;
+	bool& smoothMotionEngine = dejudderPolicy.smoothMotionEngine;
+	double& dejudderSourceHz = dejudderPolicy.dejudderSourceHz;
+	DejudderPolicy::LatencyFloor& dejudderLatencyFloor = dejudderPolicy.dejudderLatencyFloor;
+	double& dejudderCallLatency = dejudderPolicy.dejudderCallLatency;
+	double& dejudderLoggedFloor = dejudderPolicy.dejudderLoggedFloor;
+	uint64_t& dejudderPhaseGeneration = dejudderPolicy.dejudderPhaseGeneration;
+	bool& dejudderPhaseLogPending = dejudderPolicy.dejudderPhaseLogPending;
+	double& dejudderPredictedVsync = dejudderPolicy.dejudderPredictedVsync;
+	uint64_t& dejudderPredictedGeneration = dejudderPolicy.dejudderPredictedGeneration;
+	uint64_t& dejudderPredictedSequence = dejudderPolicy.dejudderPredictedSequence;
+	bool& vpTimelineActive = dejudderPolicy.vpTimelineActive;
+	bool& vpSkipOutput = dejudderPolicy.vpSkipOutput;
+	double& vpOutputPhase = dejudderPolicy.vpOutputPhase;
+	unsigned long long motionEngineIdleReleasesLogged = 0;
+	unsigned long long dejudderEstimates = 0;
+	unsigned long long dejudderFailures = 0;
+	HdrPeakAnalysisCrop::TrustedPicture dejudderPicture;
+	Vpv::Dejudder::ExtrasState dejudderExtras;
+	VpDiagnostics::HoldLog dejudderHoldLog;
+	RenderAhead::Presenter renderAheadPresenter;
+	RenderAhead::Schedule& renderAheadSchedule = renderAheadPresenter.schedule;
+	RenderAhead::CostWindow& renderAheadNewFrameCost = renderAheadPresenter.newFrameCost;
+	RenderAhead::KnownCost& renderAheadExtraCostOwn = renderAheadPresenter.extraCostOwn;
+	RenderAhead::KnownCost& renderAheadExtraCostExternal = renderAheadPresenter.extraCostExternal;
+	RenderAhead::KnownCost& renderAheadEstimateCost = renderAheadPresenter.estimateCost;
+	RenderAhead::GateEpoch& renderAheadEpoch = renderAheadPresenter.epoch;
+	RenderAhead::SustainedLateness& renderAheadDriftLateness = renderAheadPresenter.driftLateness;
+	RenderAhead::CreditLatch& renderAheadCredit = renderAheadPresenter.credit;
+	RenderAhead::ChainDepth& renderAheadChainDepth = renderAheadPresenter.chainDepth;
+	std::atomic<int> delaySwapchainFrames{ DelayBudget::kSwapchainFrames };
+	double renderAheadChainWantedSince = -1.0;
+	AlphaD3D11FrameGpuTimer renderAheadExtraTimer;
+	AlphaD3D11FrameGpuTimer renderAheadEstimateTimer;
+	bool renderAheadTimersReady = false;
+	OpenLoopDisplayRate::Choice dejudderDisplayRateLogged;
+	ULONGLONG openLoopCandidatesTick = 0;
+	ULONGLONG openLoopCadenceTick = 0;
+	double openLoopDisplayConfigHz = 0.0;
+	double openLoopModeIntegerHz = 0.0;
+	OpenLoopDisplayRate::VBlankCadence openLoopCadence;
+	OpenLoopDisplayRate::VBlankGridRate openLoopGridRate;
+	bool openLoopGridRateLogged = false;
+	uint32_t diagRendererGeneration = 0;
+	uint64_t diagExtrasCounter = 0;
+	uint64_t diagExtrasSequence = 0;
+	bool dejudderDolbyVisionTunnel = false;
+	uint64_t dejudderNextSourceSequence = 0;
+	std::shared_ptr<const ConvertedPayload> dejudderNextConvertedPayload;
+	int64_t dejudderArrivalQpc = 0;
+	bool dejudderArrivalIsFrameStart = false;
+	bool dejudderExtrasSpentTime = false;
+	double lastRenderMs = 0.0;
+	std::unique_ptr<Interpolator::FrameInterpolator> frameInterpolator;
+	bool vpPhasePlanesValid = false;
+	Dejudder::Planes vpPhasePlanes;
+	bool vpPhaseDeferred = false;
+	bool vpPhaseVectors = false;
+	Dejudder::Planes vpPhaseA;
+	Dejudder::Planes vpPhaseB;
+	Interpolator::Motion vpPhaseMotion;
+	float vpPhaseT = 0.0f;
+	uint64_t dejudderNextUploadedSequence = 0;
+	DejudderPlaneUpload dejudderNextUpload;
+	DejudderPlaneUpload dejudderAheadUpload;
+	unsigned long long uploadsReused = 0;
+	unsigned long long uploadsReuseMissed = 0;
+	ULONGLONG uploadReuseLogTick = 0;
+	uint64_t vpFillNextSequence = 0;
+	int vpFillMaxSpan = InterpolationTimeline::kMaxSpanFrames;
+	uint32_t vpFillGapFrames = 0;
+	bool vpGapFillStandalone = false;
+	pl_plane vpUploadedPlanes[2] = {};
+	uint64_t vpUploadedSequence = 0;
+	uint64_t vpUploadedGeneration = 0;
+	unsigned long long vpUploadsSaved = 0;
+	std::atomic<bool> motionLastStateReset{ false };
+	unsigned long long vpSkippedFrames = 0;
+	unsigned long long vpPhasePictures = 0;
+	unsigned long long vpHeldPictures = 0;
+	unsigned long long vpGapPairs = 0;
+	unsigned long long vpGapPairsRefused = 0;
+	bool dejudderMaskParamSet = false;
+	bool grainToleranceParamSet = false;
+	bool dejudderFillIgnoredLogged = false;
+	bool sourceRangeCpuLogged = false;
+	int sigmaDeltaDomainLogged = -1;
+	bool sigmaDeltaReorderLogged = false;
+	bool dejudderMaskNoSigmaLogged = false;
+	bool dejudderMaskNlsLogged = false;
+	ULONGLONG dejudderMaskUsedTick = 0;
+	std::string dejudderMaskState;
+	unsigned long long dejudderMaskFrames = 0;
+	OcclusionMask::Hook occlusionMaskHook;
+	bool repeatNextQueued = false;
+	VpRepeatReuse::Glue repeatReuse{
+		[this](const char* id, const std::string& reason) { EngageFallback(id, reason); },
+		[this](const char* id) { ReleaseFallback(id); }
+	};
+	DejudderCacheStage::Stage dejudderCacheStage{
+		dejudderExtras.dejudderCache,
+		dejudderExtras.dejudderGeometry,
+		dejudderExtras.dejudderGeometryValid
+	};
+	AdaptiveDownscale::Module adaptiveDownscale;
+	bool adaptiveNoSsimLogged = false;
+	bool adaptiveGrainMapWanted = false;
+
+	// ---- Vector engine & estimate state ----
+	VpMotion::VectorEngine vectorEngine{ this, &VpMotion::InvalidateHost<ImplState> };
+	VectorDemand::Decision& vectorDemand = vectorEngine.vectorDemand;
+	std::atomic<int>& queueAheadCapacity = vectorEngine.queueAheadCapacity;
+	MotionValidity::State& motionValidity = vectorEngine.motionValidity;
+	using MotionShadowField = VpMotion::VectorEngineState::MotionShadowField;
+	VpMotion::MotionSegment<MotionShadowField>& motionSegment = vectorEngine.motionSegment;
+	std::atomic<double>& motionHandoffMaxMs = vectorEngine.motionHandoffMaxMs;
+	std::atomic<double>& motionHandoffTotalMs = vectorEngine.motionHandoffTotalMs;
+	std::atomic<unsigned long long>& motionHandoffCount = vectorEngine.motionHandoffCount;
+	uint64_t& motionInvalidations = vectorEngine.motionInvalidations;
+	VpMotion::EstimateState<ConvertedPayload> vectorEstimate{ vectorEngine };
+	pl_tex (&dejudderNextTextures)[2] = vectorEstimate.dejudderNextTextures;
+	std::shared_ptr<const ConvertedPayload>& dejudderAheadPayload =
+		vectorEstimate.dejudderAheadPayload;
+	uint64_t& dejudderAheadPayloadSequence = vectorEstimate.dejudderAheadPayloadSequence;
+	pl_tex (&dejudderAheadTextures)[2] = vectorEstimate.dejudderAheadTextures;
+	Dejudder::AheadSchedule& dejudderAhead = vectorEstimate.dejudderAhead;
+	using DejudderUploadLayout =
+		VpMotion::EstimateState<ConvertedPayload>::DejudderUploadLayout;
+	DejudderUploadLayout& dejudderLayout = vectorEstimate.dejudderLayout;
+	std::unique_ptr<Dejudder::MotionWarp>& dejudder = vectorEstimate.dejudder;
+	uint64_t& dejudderEstimatedSequence = vectorEstimate.dejudderEstimatedSequence;
+	uint64_t& dejudderEstimatedEpoch = vectorEstimate.dejudderEstimatedEpoch;
+	CComPtr<IDXGIAdapter3>& motionEngineBudgetAdapter = vectorEstimate.motionEngineBudgetAdapter;
+	bool& motionEngineWarmPending = vectorEstimate.motionEngineWarmPending;
+	uint64_t& dejudderLiveFieldFrom = vectorEstimate.dejudderLiveFieldFrom;
+	bool sigmaDeltaRanLast = false;
+	const bool debugPhaseNoVectors = [] {
+		char f[4] = {};
+		return GetEnvironmentVariableA("VP_DEBUG_PHASE_NOVECTORS", f, sizeof(f)) > 0 && f[0] == '1';
+	}();
+	const bool debugPhaseAb = [] {
+		char f[4] = {};
+		return GetEnvironmentVariableA("VP_DEBUG_PHASE_AB", f, sizeof(f)) > 0 && f[0] == '1';
+	}();
+	AdaptiveDownscaleStage::Stage adaptiveStage{ adaptiveDownscale };
+	ExtendedRangeStage::Stage extendedRange;
+	ExtendedRange::Hooks& extendedRangeHooks = extendedRange.CarryHooks();
+	mutable std::mutex dejudderStatusMutex;
+	std::string dejudderStatus;
+	ULONGLONG dejudderStatusTick = 0;
+
+	// ---- Diagnostics, scene, startup hold, hooks, LED & segments ----
+	bool subtitleCueLossInWindow = false;
+	bool subtitleWorkerLoss = false;
+	bool subtitleFloat32Last = false;
+	SceneDescriptor sceneDescriptor;
+	DisplayProfile sceneDisplayProfile;
+	bool sceneDescriptorObserved = false;
+	uint32_t sceneMappingMatchLoggedSources = 0;
+	uint32_t sceneMappingMismatchLoggedSources = 0;
+	StartupCropHold startupCropHold;
+	std::atomic<uint64_t> startupHoldRequests{ 1 };
+	uint64_t startupHoldSeen = 0;
+	bool startupHoldBlack = false;
+	StartupCropHold::Action startupHoldLogged = StartupCropHold::Action::Present;
+	CustomHookChain::Chain customHooks{ GlslHookLoader() };
+	std::shared_ptr<QueuedFrameStatistics::IObserver> queuedFrameObserver;
+	const std::shared_ptr<ContentIntent::Observer> contentIntent =
+		std::make_shared<ContentIntent::Observer>();
+	OutputEncodingRepair::Hook outputEncodingRepair;
+	bool outputEncodingRepairLogged = false;
+	CustomHookChain::Chain sdrToneShape{ GlslHookLoader() };
+	FallbackStatus::Registry fallbacks;
+	DvHostStage dvStage{
+		GlslHookLoader(),
+		[this](const char* id, const std::string& reason) { EngageFallback(id, reason); },
+		[this](const char* id) { ReleaseFallback(id); }
+	};
+	VpDiagnostics::RenderedFrameCaptures captures = DvCompareCapture::RendererCaptures();
+	bool sdrToneShapeConfigured = false;
+	int sdrToneShapeLogged = -1;
+	std::vector<const pl_hook*> frameHooks;
+	std::vector<std::pair<const pl_hook*, PipelineSlots::Id>> frameSlotHooks;
+	struct S3FrameState
+	{
+		SigmaDeltaVectors::NextVectorGuard nextVectorGuard;
+		TemporalHistoryPolicy::Decision temporalEntrance;
+		pl_render_errors renderErrors{};
+		bool extendedRangeRelabelled = false;
+	} s3Frame;
+	CalibrationLutHost::Adapter calibrationHost;
+	std::vector<const pl_hook*> userFrameHooks;
+	std::unique_ptr<OutputSegments::Merger> outputMerger;
+	std::vector<std::string> activeCustomShaders;
+	std::atomic<bool> lowLatencyQueueActive{ false };
+	std::atomic<size_t> queuedFutureFrames{ 0 };
+	std::array<std::atomic<unsigned long long>, 10> queuedAheadCounts{};
+	std::atomic<bool> sourceAutoActive{ false };
+	bool sourceAheadLogged = false;
+	std::string motionSourceLogged;
+	VpFrameAnalysis::Host frameAnalysis;
+	VpResync::Shadow resync;
+	VpResync::Drive resyncDrive;
+	Vpv::Resync::HostBinding resyncBinding{ this, resync, resyncDrive };
+	VpRebase::DecisionTracker rebaseDecision;
+	VpRebase::StatusCell rebaseP0Status;
+	unsigned long long resyncLibplaceboFlushes = 0;
+	// dynamicDrive MUST precede outputColour (outputColour holds references into dynamicDrive).
+	LedDrive::DynamicDriveFrame dynamicDrive{ queuedFrameObserver, fallbacks, GlslHookLoader() };
+	OutputSegments::OutputColourSegment outputColour{
+		sdrToneShape,
+		dvStage.TrimsHook(),
+		dynamicDrive.Measurement(),
+		dynamicDrive.Compensation(),
+		calibrationHost.Stage()
+	};
+	OutputSegments::OutputFinishSegment outputFinish{ outputEncodingRepair, occlusionMaskHook };
+	PassTimerHook::Hook passTimerHook;
+	GpuSpanTimers entranceSpans;
+	FeatureTextureIdle::Releaser extendedRangeIdle;
+	FallbackCatalog::LookAheadFailures motionAheadFailures = FallbackCatalog::MotionAheadWorker();
+	FallbackCatalog::LookAheadFailures sourceAheadFailures =
+		FallbackCatalog::SourceResolutionWorker();
+	double pulldownFilmHz = 0.0;
+	bool fileFrameSource = false;
+	int pulldownCadence = 0;
+	bool pulldownAcquiring = false;
+	uint64_t pulldownSkipped = 0;
+	std::vector<ConfiguredShaderRule> requestedShaderSelection;
+	std::string requestedShaderSelectorRaw;
+	bool requestedShaderSelectionSet = false;
+	std::string appliedTemporalDither = "auto";
+	std::vector<double> vpPlannedPhases;
+	size_t vpPlannedDrawIndex = 0;
+	uint64_t lastRenderLockedGeneration = 0;
+	bool lastLossless422Upload = false;
+	bool lastRawFullRange = false;
+	LibplaceboVideoRenderer* ownerRenderer = nullptr;
+	int64_t entranceStartQpc = 0;
+	uint64_t currentFrameCounter = 0;
+	int64_t currentCallbackQpc = 0;
+	std::function<bool()> dejudderNextFrameArrived;
+
+	// ---- Adapters & bindings (destroyed in reverse order BEFORE the members above!) ----
+	EntranceSegment::HostAdapter<ImplState> entranceHost{ *this };
+	EntranceSegment::Segment entrance{ entranceHost, EntranceBindings() };
+	VpMotion::DejudderView dejudderView{
+		dejudderPolicy,
+		dejudderEstimatedSequence,
+		[](void* self, const char* why) { static_cast<ImplState*>(self)->DejudderHold(why); },
+		this
+	};
+	VpMotion::PhaseTimelineView phaseTimelineView{ dejudderPolicy };
+	VpMotion::DejudderHostBinding dejudderBinding{
+		this,
+		VpMotion::DejudderBindingSpec{
+			&dejudderView,
+			&phaseTimelineView,
+			[](void* self, RendererExtension::OutputPlan& plan) {
+				return static_cast<ImplState*>(self)->PlanVpOutputs(plan);
+			},
+			[](void* self) {
+				static_cast<ImplState*>(self)->dejudderPolicy.vpQueueErrorReset.store(
+					true, std::memory_order_release);
+			},
+			this
+		}
+	};
+	Vpv::Capture::HostBinding captureBinding{ this, Vpv::Capture::MakeCaptureHost(*this) };
+	// S8 state anchor: LAST member (destroyed first, before captureBinding).
+	Vpv::HostState vpv;
+
+	// ---- Inline convenience predicates ----
+	bool EntranceOnce() const { return entrance.Once(); }
+	bool EntranceOnceCrossfading() const { return rebaseFade < 1.0 && !temporalRenderer.Active(); }
+	bool RenderAheadActive() const { return vpvSettings.renderAhead && !renderAheadBudgetVeto; }
+
+	// ---- Thin Bill forwarding helpers ----
+	bool RecreateSwapchain(bool blit, bool suppressLimited, const char* reason)
+	{
+		return bill.RecreateSwapchain(blit, suppressLimited, reason);
+	}
+	void EnsureAutoLimitedFallback(const char* trigger)
+	{
+		bill.EnsureAutoLimitedFallback(trigger);
+	}
+	void LoadDisplayLut(const BillActiveSettingsView&, bool forceReload = false)
+	{
+		bill.LoadDisplayLut(forceReload);
+	}
+	void LoadDisplayLut(bool forceReload = false)
+	{
+		bill.LoadDisplayLut(forceReload);
+	}
+	bool ReadR10Texture(
+		ID3D11Texture2D* backbuffer,
+		std::vector<uint32_t>& pixels,
+		D3D11_TEXTURE2D_DESC& desc,
+		std::string& err)
+	{
+		return bill.ReadR10Texture(backbuffer, pixels, desc, err);
+	}
+
+	// ---- Method declarations (implemented in LvrHostAccess.inl & refactored .inl files) ----
+	void FlushDejudderHolds();
+	void DejudderHold(const char* why);
+	bool EarlyRequested() const;
+	bool EarlyActive() const;
+	void CaptureApplySettings();
+	void CaptureReleaseGpu();
+	bool CaptureConvert(RendererExtension::ConvertContext& cc);
+	void CaptureAfterPublish(RendererExtension::PublishView& pv);
+	bool UnpackRgbPayload(
+		const ConvertedPayload& payload,
+		int width,
+		int height,
+		bool bt2020,
+		pl_tex& rgb,
+		pl_tex& luma);
+	bool UnpackDolbyVisionOnCpu(
+		const ConvertedPayload& payload,
+		int width,
+		int height,
+		std::vector<BYTE>& pixels);
+	bool UnpackRawPayload(
+		const ConvertedPayload& payload,
+		int width,
+		int height,
+		pl_tex (&planes)[2],
+		bool sessionFallback = true);
+	void PlanEntrance(
+		pl_frame& renderImage,
+		pl_frame& target,
+		const pl_frame& image,
+		uint64_t sourceSequence,
+		double captureRateHz,
+		double nominalSourceRateHz,
+		const VideoState& state);
+	void ResetEntrancePlan();
+	bool EntranceOnceSnapshotFor(uint64_t aSequence) const;
+	bool EntranceOnceFieldAhead(uint64_t aSequence, uint64_t bSequence, std::string& why);
+	bool DejudderLiveFieldFor(uint64_t sequence) const;
+	double TimelineDisplayHz() const;
+	void PrepareVpPhasePicture(
+		uint64_t sourceSequence,
+		uint64_t nextSourceSequence,
+		bool lossless422,
+		bool fullRange);
+	bool VpStageBFrame(
+		uint64_t sourceSequence,
+		uint64_t nextSourceSequence,
+		bool phaseUploadable,
+		bool lossless422Upload,
+		bool fullRange);
+	template<class AsADone>
+	bool DrawVpPhasePicture(
+		const pl_frame& source,
+		const pl_frame& image,
+		pl_frame& frame,
+		uint64_t sourceSequence,
+		uint64_t nextSourceSequence,
+		bool& entranceOnceDone,
+		bool& bAlreadyA,
+		const AsADone& bAsADone);
+	MotionConfig::Settings ResolveMotionEngine(bool fileMotionOff);
+	bool PlanVpOutputs(RendererExtension::OutputPlan& plan);
+	void NoteTimelinePlanned(bool planned);
+	void RegisterDejudderCacheFrame(
+		const pl_frame& target,
+		const pl_frame& renderImage,
+		const SubtitleCutPasteGeometry& relocatedSubtitle,
+		bool subtitleCompositionSucceeded,
+		bool nlsSubmitted,
+		bool cadenceRepeat,
+		uint64_t sourceSequence);
+	void PublishDejudderStatus(bool force = false);
+	void ReleaseDejudder();
+	void BuildSigmaDeltaVectorsWithoutExtras(uint64_t sourceSequence, uint64_t nextSourceSequence);
+	void UpdatePipelineSlots(const RendererSettingsExtension& settings);
+	void OrderFrameSlotHooks();
+	void ReportRenderErrors();
+	void RunDejudderPolicy(const DejudderEstimateCall& call);
+	static VpvPreparedAnalysisFrame PrepareFrameAnalysis(
+		const VideoFrame& frame,
+		const VideoState& state,
+		const std::shared_ptr<const ConvertedPayload>& converted,
+		const std::shared_ptr<LibplaceboVideoRenderer::QueuedFrame::AnalysisPayload>& cache,
+		AnalysisSourceProfile profile,
+		uint64_t generation,
+		bool rendererUsesNative = false,
+		bool converted422 = false,
+		const char** failureReason = nullptr);
+	bool TakeNextPlanes(
+		const std::shared_ptr<const ConvertedPayload>& payload,
+		uint64_t sourceSequence,
+		int width,
+		int height,
+		int chromaHeight,
+		size_t rowBytes,
+		bool flipped,
+		pl_plane* out);
+	bool RunDejudderEstimate(
+		const Dejudder::Planes& a,
+		const Dejudder::Planes& b,
+		uint64_t aSequence,
+		uint64_t bSequence,
+		bool ahead = false);
+	void UpdateDejudderEstimate(
+		const std::shared_ptr<const ConvertedPayload>& next,
+		const std::shared_ptr<const ConvertedPayload>& current,
+		const VideoFrameFormatterOutputContract& contract,
+		int width,
+		int height,
+		size_t rowBytes,
+		int chromaHeight,
+		bool lossless422,
+		bool flipped,
+		uint64_t sourceSequence,
+		bool cadenceRepeat,
+		bool nativeRgb,
+		bool interlaced,
+		double sourceHz,
+		uint64_t nextSourceSequence);
+	void ConfigureIntentInterpreter();
+	void ConfigureIntentMotion();
+	void ConfigureIntentAmbient();
+	double IntentTargetBlackNits(uint64_t sourceSequence);
+	double EaseBlackShare(double measured, bool haveMeasurement);
+	void EvaluateIntentBlackDisplay(const SceneDescriptor& scene, const DisplayProfile& display);
+	double IntentFrameBlackNits(uint64_t sourceSequence, bool inputIsSdr, const pl_frame& image);
+	void UpdateAmbientSdrLift(double renderBlackNits, bool inputIsSdr, const pl_frame& image);
+	static double LedDisplayGamma(enum pl_color_transfer transfer);
+	bool PresentCalibrationPattern();
+	static double RenderAheadNow();
+	void RenderAheadBreak();
+	void ResetRenderAheadGate(const char* why);
+	static double OpenLoopGridVsync(double displayHz, double now, double qpcFrequency);
+	void ResolveRenderAheadTimers();
+	int UpdateRenderAheadGate(
+		double now,
+		double sourcePeriod,
+		double displayPeriod,
+		bool late,
+		int maxExtras);
+	UINT DejudderExtrasBetween(UINT from, UINT to) const;
+	void AdjustSampleForDejudderExtras(
+		AlphaDxgiPresentationSample& sample,
+		IDXGISwapChain* native) const;
+	double RenderAheadChainRatio() const;
+	uint64_t DisplayLutSignature() const;
+	OpenLoopDisplayRate::Choice SelectDejudderDisplayRate();
+	void UpdateRenderAheadBudget(double captureRateHz);
+	void CheckRenderAheadChainDepthLocked();
+	VpRepeatReuse::VpContext RepeatReuseContext(const pl_frame& image, const pl_frame& target);
+	bool MotionVectorsRun() const;
+	bool DitherVectorsSupported() const;
+	static bool SameGeometry(const DejudderRendered::Geometry& a, const DejudderRendered::Geometry& b);
+	float AdaptiveFallbackFramePeriod() const;
+	Dejudder::Settings RenderedWarpSettings(int outputHeight) const;
+	double SourceRateHz(const VideoState& state) const;
+	void RequestMotionInvalidate(MotionValidity::Cause cause);
+	void ApplyResyncLibplaceboFlush(uint64_t sourceSequence);
+	VectorDemand::Input VectorDemandInput(bool interlaced) const;
+	void ApplyMotionInvalidate();
+	void EnsureRebaseDispatch();
+	void TagSlotHooks(size_t start, PipelineSlots::Id slot);
+	void EngageFallback(const char* id, const std::string& reason);
+	void ReleaseFallback(const char* id);
+	void SyncFallback(const FallbackCatalog::Decision& decision);
+	CustomHookChain::Loader GlslHookLoader();
+	void MaybeReloadDisplayLut();
+	static bool IsSigmaDeltaRule(const ConfiguredShaderRule& rule);
+	static std::vector<ConfiguredShaderRule> TemporalDitherSelection(
+		const std::vector<ConfiguredShaderRule>& requested,
+		const std::string& mode);
+	NlsMaskMapping::Mapping KnownNlsMapping() const;
+	static void SetNlsSampling(const struct pl_hook* hook, bool catmull);
+	void PublishCustomShaderStatus();
+	EntranceSegment::Bindings EntranceBindings();
+	void PlanMotionProducer();
+};
+
+struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
+{
+	using QueuedFrame = LibplaceboVideoRenderer::QueuedFrame;
+	using QueueHold = QueueTimingPolicy::HoldPlan;
+
+	explicit RendererState(LibplaceboVideoRenderer& billRenderer)
+		: bill(billRenderer)
+		, m_dynamicDrive(billRenderer.m_stateMutex)
+		, m_ingressBinding(
+			&billRenderer,
+			&RendererState::IngressDecideThunk,
+			this,
+			&RendererState::QueueTargetThunk,
+			&RendererState::IngressFaultThunk)
+	{
+	}
+
+	~RendererState();
+
+	RendererState(const RendererState&) = delete;
+	RendererState& operator=(const RendererState&) = delete;
+
+	// ---- Reference to Bill's LibplaceboVideoRenderer and its members ----
+	LibplaceboVideoRenderer& bill;
+	std::mutex& m_stateMutex = bill.m_stateMutex;
+	std::mutex& m_queueMutex = bill.m_queueMutex;
+	std::condition_variable& m_queueChanged = bill.m_queueChanged;
+	std::deque<QueuedFrame>& m_frameQueue = bill.m_frameQueue;
+	std::atomic<::RendererState>& m_state = bill.m_state;
+	ITimingClock*& m_timingClock = bill.m_timingClock;
+	HWND& m_videoHwnd = bill.m_videoHwnd;
+	VideoStateComPtr& m_videoState = bill.m_videoState;
+	std::atomic<uint64_t>& m_droppedFrames = bill.m_droppedFrames;
+	std::atomic<uint64_t>& m_missingFrameStateDrops = bill.m_missingFrameStateDrops;
+	std::atomic<uint64_t>& m_frameCounter = bill.m_frameCounter;
+	std::atomic<double>& m_measuredFrameRate = bill.m_measuredFrameRate;
+	std::atomic<double>& m_presentationTargetLeadMs = bill.m_presentationTargetLeadMs;
+	std::atomic_bool& m_presentationTargetTimingKnown = bill.m_presentationTargetTimingKnown;
+	std::atomic<size_t>& m_activePictureLookaheadFrames = bill.m_activePictureLookaheadFrames;
+	std::atomic_bool& m_implInitialized = bill.m_implInitialized;
+	uint64_t& m_queueGeneration = bill.m_queueGeneration;
+	bool& m_stopRequested = bill.m_stopRequested;
+	bool& m_useFrameQueue = bill.m_useFrameQueue;
+	size_t& m_frameQueueMaxSize = bill.m_frameQueueMaxSize;
+	size_t& m_frameQueueDesiredDepth = bill.m_frameQueueDesiredDepth;
+	const uint32_t& m_callbackGeneration = bill.m_callbackGeneration;
+	VideoConversionOverride& m_videoConversionOverride = bill.m_videoConversionOverride;
+	std::shared_ptr<const ConfigFile>& m_rendererConfiguration = bill.m_rendererConfiguration;
+	std::shared_ptr<const ConfigFile>& m_applicationConfiguration = bill.m_applicationConfiguration;
+	std::map<std::string, std::string>& m_manualUnifiedProfiles = bill.m_manualUnifiedProfiles;
+
+	// ---- VP-V outer-renderer state ----
+	FileFrameSlotGate m_fileSlotGate;
+	Vpv::QueueTiming::TimedFileState m_timedFile;
+	std::atomic<int> m_queueDelayBudgetMs{ 0 };
+	mutable std::mutex m_queueHoldMutex;
+	QueueHold m_queueHold;
+	std::string m_queueHoldLogged;
+	VpQueueTiming::VpFixedBudgetPolicy m_vpQueuePolicy;
+	QueueTimingPolicy::BillQueuePolicy m_upstreamQueuePolicy;
+	QueueTimingPolicy::BacklogRunState m_backlogRun;
+	std::atomic<bool> m_activePictureLookaheadAutomatic{ false };
+	std::atomic<uint64_t> m_captureMissedFrames{ 0 };
+	std::atomic<bool> m_motionHistoryFixes{ true };
+	uint32_t m_repeatPreservingDrops = 0;
+	std::atomic<bool> m_queueTimingFixes{ true };
+	std::atomic<size_t> m_queueTargetFloor{ 0 };
+	std::atomic<ULONGLONG> m_captureMissedLogTick{ 0 };
+	std::string m_requestedShaderFingerprint;
+	LedDrive::DynamicDriveHost m_dynamicDrive;
+	bool m_lowLatencyQueue = false;
+	std::atomic<bool> m_unattachedOriginalLock{ false };
+	std::atomic_bool m_calibrationPatternActive{ false };
+	struct VpvMotionAheadFrame : public QueuedFrame
+	{
+		double filmHz = 0.0;
+		int64_t arrivalQpc = 0;
+		bool gapBefore = false;
+		bool filmUpdate = false;
+		VideoFrameEncoding payloadCaptureEncoding = VideoFrameEncoding::UNKNOWN;
+
+		VpvMotionAheadFrame() = default;
+		VpvMotionAheadFrame(const QueuedFrame& base)
+			: QueuedFrame(base)
+		{
+		}
+	};
+
+	VideoStateComPtr m_motionLastState;
+	std::vector<VpvMotionAheadFrame> m_motionAheadFrames;
+	std::vector<QueuedFrame> m_sourceAheadFrames;
+	// Pending ingress decision captured by DecideIngress and attached in OnFrameEnqueued (capture thread).
+	VpvQueuedFrameMeta m_pendingIngressMeta;
+	bool m_hasPendingIngressMeta = false;
+	// Bounded map of per-sequence metadata (under m_queueMutex; pruned on dequeue/flush).
+	std::unordered_map<uint64_t, VpvQueuedFrameMeta> m_frameMeta;
+	// Last-dequeued frame metadata (render thread only).
+	VpvQueuedFrameMeta m_currentFrameMeta;
+	// Pointer to the Impl currently paired with this renderer (for clean teardown).
+	LibplaceboVideoRenderer::Impl* m_boundImpl = nullptr;
+	// Unique ConfigFile* cloned for an unattached renderer's build so m_renderThread
+	// OnSettingsLoaded enforces Original pathway before PublishSettingsState / ConfigureRenderParams.
+	const ConfigFile* m_unattachedBuildConfig = nullptr;
+	// Last member: unregisters before any state above is destroyed.
+	Vpv::Ingress::HostBinding m_ingressBinding;
+
+	// ---- Helpers for ImplState access ----
+	ImplState* FindImpl() const;
+	ImplState& EnsureImpl() const;
+
+	// ---- Methods implemented in Queue/Ingress/TimedFile/Status .inl files ----
+	LedDrive::HostContext DynamicDriveContext() const;
+	void IngressHardwareArrival(VideoFrame& videoFrame);
+	void IngressCountersBefore();
+	void IngressAfterRate(int64_t callbackQpc);
+	bool IngressPulldown(RendererExtension::IngressContext& ic);
+	static bool IngressDecideThunk(void* self, RendererExtension::IngressContext& ic);
+	static void QueueTargetThunk(const void* self, RendererExtension::QueueTargetContext& qc);
+	static void IngressFaultThunk(void* self);
+	size_t QueueTargetVp() const;
+	size_t LockedFilmQueueTarget(size_t desired) const;
+	void SetQueueDelayBudget(int totalMs);
+	QueueHold CurrentQueueHold() const;
+	double CurrentQueueHoldFraction() const;
+	const QueueTimingPolicy::IQueueTimingPolicy& QueuePolicy() const;
+	void UpdateQueueDelayHold(double sourceRateHz, double signalRateHz);
+	int64_t HoldTicksUntilDueLocked() const;
+	void WaitForDequeueLocked(
+		std::unique_lock<std::mutex>& lock,
+		bool wakeOnCalibrationPattern = false);
+	void OnTimedVideoFrame(VideoFrame& videoFrame, const FileFrameTiming& timing);
+	bool FileFrameSlotFreeLocked() const;
+	bool WaitForFileFrameSlot(uint32_t timeoutMs);
+	void CancelFileFrameWait();
+	int64_t FileHeadTicksUntilDueLocked() const;
+	bool GetCalibrationOutput(Calibration::PatternOutputInfo& info) const;
+	bool SetCalibrationPattern(const Calibration::PatternRequest& request, CString& reason);
+	bool SuspendLedDriveForTest(CString& reason);
+	bool StopLedDriveForShutdown();
+	void ResumeLedDriveAfterTest();
+	bool GetDejudderStatus(CString& status) const;
+	bool GetFallbacksStatus(CString& status) const;
+	bool GetModuleStatus(const char* module, CString& status) const;
+	bool InvokeModuleCommand(const char* module, const char* command, CString& reply);
+	bool ToggleDvCompareCapture(CString& status);
+	bool GetLedDriveStatus(CString& status) const;
+	bool GetSourceResolutionStatus(CString& status) const;
+	bool GetContentIntentStatus(ContentIntentStatus& status) const;
+	bool GetIntentStatus(IntentStatus& status) const;
+	void SetAmbientLux(double lux, bool valid, double nowSeconds);
+};
+
+struct VpvHostAccess::ImplFn
+{
+	static void SyncEarlyUpload(VpvHostAccess::ImplState& self, size_t frameBytes);
+	static pl_tex EarlyTexture(
+		VpvHostAccess::ImplState& self,
+		const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload& payload,
+		EarlyUpload::Slot*& slot,
+		VpvHostAccess::ImplState::EarlyTake* take = nullptr);
+	static void BookUploadTimers(
+		VpvHostAccess::ImplState& self,
+		pl_tex early,
+		const VpvHostAccess::ImplState::EarlyTake& take,
+		double startMs);
+	static bool UnpackDolbyVisionPayload(
+		VpvHostAccess::ImplState& self,
+		const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload& payload,
+		int width,
+		int height,
+		pl_tex (&planes)[2],
+		bool sessionFallback);
+	static void DrainEntranceBeforeRender(VpvHostAccess::ImplState& self);
+	static bool EntranceOncePhasePicture(
+		VpvHostAccess::ImplState& self,
+		const pl_frame& source,
+		uint64_t sequence,
+		uint64_t nextSequence,
+		const pl_frame* image,
+		pl_frame& frame,
+		const EntranceSegment::OwnedEntrance** heldA = nullptr);
+	static bool EntranceOnceExtra(
+		VpvHostAccess::ImplState& self,
+		const pl_frame& image,
+		uint64_t sequence,
+		uint64_t nextSequence,
+		bool interpolating,
+		const ::Dejudder::Planes& a,
+		::Dejudder::Planes& processedA,
+		::Dejudder::Planes& processedB,
+		const pl_frame*& processedFrame);
+	static bool RenderCrossfadeMix(
+		VpvHostAccess::ImplState& self,
+		const pl_frame& from,
+		const pl_frame& to,
+		const pl_frame& destination,
+		const pl_render_params& parameters,
+		const pl_color_space* historyColor,
+		double weight);
+	static bool RunVpPhaseInterpolation(VpvHostAccess::ImplState& self);
+	static bool VpTimelineWanted(const VpvHostAccess::ImplState& self);
+	static bool VpPhaseDrawn(const VpvHostAccess::ImplState& self, const pl_frame& image);
+	static void LogVpTimeline(VpvHostAccess::ImplState& self, const char* what);
+	static void WarmIdleMotionEngine(
+		VpvHostAccess::ImplState& self,
+		const VideoFrameFormatterOutputContract& contract,
+		bool lossless422,
+		bool nativeRgb);
+	static void PollMotionEngineBudget(
+		VpvHostAccess::ImplState& self,
+		int width,
+		int height,
+		bool engineHeld);
+	static bool QueryMotionEngineBudget(
+		VpvHostAccess::ImplState& self,
+		uint64_t& usage,
+		uint64_t& budget);
+	static void LogInterpolationDecision(
+		VpvHostAccess::ImplState& self,
+		const InterpolationPolicy::Input& in);
+	static void LogDejudderAhead(VpvHostAccess::ImplState& self);
+	static bool UploadDejudderPlanes(
+		VpvHostAccess::ImplState& self,
+		const std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>& payloadPtr,
+		pl_tex (&dst)[2],
+		VpvHostAccess::ImplState::DejudderPlaneUpload* upload = nullptr,
+		uint64_t sequence = 0);
+	static bool EstimateAhead(
+		VpvHostAccess::ImplState& self,
+		uint64_t sourceSequence,
+		uint64_t nextSourceSequence,
+		bool renderedPath,
+		Vpv::Dejudder::FrameGpuTimingScope* timing = nullptr,
+		bool forEntranceOnce = false);
+};
+using VpvImpl = VpvHostAccess::ImplFn;
+
+namespace VpvHostStore
+{
+	struct MatchedRule
+	{
+		const ConfigFile* config = nullptr;
+		std::string section;
+		std::string name;
+		bool contentGated = false;
+	};
+
+	struct ThreadSettingsStaging
+	{
+		std::vector<MatchedRule> matchedRules;
+		RendererSettingsExtension lastLoaded;
+		bool hasLastLoaded = false;
+		bool unattachedOriginalLock = false;
+		bool allowSettingsLoadInTest = false;
+		bool hasPreOverrideBillSettings = false;
+		bool preOverridePresentEveryVsync = false;
+		std::string preOverrideChromaUpscaler;
+		std::string preOverrideDithering;
+	};
+
+	inline ThreadSettingsStaging& ThreadSettings()
+	{
+		static thread_local ThreadSettingsStaging s;
+		return s;
+	}
+
+	inline std::mutex& StoreMutex()
+	{
+		static std::mutex m;
+		return m;
+	}
+
+	inline std::set<const ConfigFile*>& UnattachedBuildConfigSet()
+	{
+		static std::set<const ConfigFile*> configs;
+		return configs;
+	}
+
+	inline void RegisterUnattachedBuildConfig(const ConfigFile* cfg)
+	{
+		if (!cfg)
+			return;
+		std::lock_guard<std::mutex> lock(StoreMutex());
+		UnattachedBuildConfigSet().insert(cfg);
+	}
+
+	inline void UnregisterUnattachedBuildConfig(const ConfigFile* cfg) noexcept
+	{
+		if (!cfg)
+			return;
+		try
+		{
+			std::lock_guard<std::mutex> lock(StoreMutex());
+			UnattachedBuildConfigSet().erase(cfg);
+		}
+		catch (...)
+		{
+		}
+	}
+
+	inline bool IsUnattachedBuildConfig(const ConfigFile* cfg) noexcept
+	{
+		if (!cfg)
+			return false;
+		try
+		{
+			std::lock_guard<std::mutex> lock(StoreMutex());
+			return UnattachedBuildConfigSet().count(cfg) != 0;
+		}
+		catch (...)
+		{
+			return false;
+		}
+	}
+
+	inline std::unordered_map<const void*, std::unique_ptr<VpvHostAccess::ImplState>>& ImplMap()
+	{
+		static std::unordered_map<
+			const void*,
+			std::unique_ptr<VpvHostAccess::ImplState>> map;
+		return map;
+	}
+
+	inline std::unordered_map<const LibplaceboVideoRenderer*, std::unique_ptr<VpvHostAccess::RendererState>>& RendererMap()
+	{
+		static std::unordered_map<
+			const LibplaceboVideoRenderer*,
+			std::unique_ptr<VpvHostAccess::RendererState>> map;
+		return map;
+	}
+
+	inline VpvHostAccess::ImplState& ImplOf(void* billImpl)
+	{
+		std::lock_guard<std::mutex> lock(StoreMutex());
+		auto& slot = ImplMap()[static_cast<const void*>(billImpl)];
+		if (!slot)
+		{
+			const auto& hooks = VpvHostBridgeStore::LvrHooks();
+			if (!hooks.buildHostBridge)
+				throw std::runtime_error("VpvHostBridge factory was not registered");
+			slot.reset(new VpvHostAccess::ImplState(hooks.buildHostBridge(billImpl)));
+		}
+		return *slot;
+	}
+
+	inline VpvHostAccess::ImplState* FindImpl(const void* billImpl)
+	{
+		if (!billImpl)
+			return nullptr;
+		std::lock_guard<std::mutex> lock(StoreMutex());
+		const auto it = ImplMap().find(billImpl);
+		return it != ImplMap().end() ? it->second.get() : nullptr;
+	}
+
+	inline void DestroyImpl(const void* billImpl) noexcept
+	{
+		if (!billImpl)
+			return;
+		std::unique_ptr<VpvHostAccess::ImplState> doomed;
+		try
+		{
+			std::lock_guard<std::mutex> lock(StoreMutex());
+			const auto it = ImplMap().find(billImpl);
+			if (it != ImplMap().end())
+			{
+				doomed = std::move(it->second);
+				ImplMap().erase(it);
+			}
+		}
+		catch (...)
+		{
+		}
+		// Destroy outside StoreMutex so destructors/callbacks cannot deadlock on StoreMutex.
+		doomed.reset();
+	}
+
+	inline VpvHostAccess::RendererState& RendererOf(LibplaceboVideoRenderer& billRenderer)
+	{
+		std::lock_guard<std::mutex> lock(StoreMutex());
+		auto& slot = RendererMap()[&billRenderer];
+		if (!slot)
+			slot.reset(new VpvHostAccess::RendererState(billRenderer));
+		return *slot;
+	}
+
+	inline VpvHostAccess::RendererState* FindRenderer(const LibplaceboVideoRenderer* billRenderer)
+	{
+		if (!billRenderer)
+			return nullptr;
+		std::lock_guard<std::mutex> lock(StoreMutex());
+		const auto it = RendererMap().find(billRenderer);
+		return it != RendererMap().end() ? it->second.get() : nullptr;
+	}
+
+	inline void DestroyRenderer(const LibplaceboVideoRenderer* billRenderer) noexcept
+	{
+		if (!billRenderer)
+			return;
+		std::unique_ptr<VpvHostAccess::RendererState> doomed;
+		try
+		{
+			std::lock_guard<std::mutex> lock(StoreMutex());
+			const auto it = RendererMap().find(billRenderer);
+			if (it != RendererMap().end())
+			{
+				doomed = std::move(it->second);
+				RendererMap().erase(it);
+			}
+		}
+		catch (...)
+		{
+		}
+		doomed.reset();
+	}
+}
+
+inline VpvHostAccess::RendererState::~RendererState()
+{
+	VpvHostStore::UnregisterUnattachedBuildConfig(m_unattachedBuildConfig);
+	m_unattachedBuildConfig = nullptr;
+}
+
+inline VpvHostAccess::ImplState* VpvHostAccess::RendererState::FindImpl() const
+{
+	return VpvHostStore::FindImpl(bill.m_impl.get());
+}
+
+inline VpvHostAccess::ImplState& VpvHostAccess::RendererState::EnsureImpl() const
+{
+	return VpvHostStore::ImplOf(bill.m_impl.get());
+}

@@ -1,0 +1,454 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+// Plan 58 T1 / B4 (call-site group B): the motion look-ahead hand-off, moved out of the renderer's
+// render loop (LibplaceboVideoRenderer::Render*, "motionAheadFrames" pass). The try-body is the old
+// code verbatim (one tab less, `m_impl->` -> `impl.`, queue vector -> `view.frames`); only the catch
+// is new: besides the log line and the generic ReportWorker hook it now engages the visible
+// FallbackCatalog::MotionAheadWorker() entry (released after 8 good batches).
+//
+// Threading: the render-loop thread, outside renderMutex (as before). The LookAheadFailures counter
+// (Impl::motionAheadFailures) is touched by that thread only; no atomics.
+// Hardening (P5a-rest): impl.vectorEngine.motionProducer is a shared_ptr published with std::atomic_store; the walk takes
+// ONE std::atomic_load copy per frame and null-checks and submits through it. PlanProducer runs on this same
+// OS thread (RenderLocked is called only from RenderLoop), so no race existed; the copy keeps the walk safe
+// should a writer ever run elsewhere (the retirement writer runs only after the render thread is joined).
+// Same checks, same order as before. HOOKS.md section 2, row `motionProducer`.
+//
+// Templated on the host Impl / queued-frame / timing-clock types so the walk is testable with a fake
+// host. Impl provides the fields the body names, SyncFallback() and motionAheadFailures; Queued
+// provides the QueuedFrame fields the body names.
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <exception>
+#include <memory>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include <AnalysisFrame.h>
+#include <DebugLog.h>
+#include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/modules/motion/estimation/MotionAhead.h>
+#include <VP-V/modules/motion/estimation/OnDemandEstimate.h>   // OnDemandIssue.h: the on-demand stage (rule 32)
+#include <VP-V/modules/motion/estimation/VectorDemand.h>
+#include <VP-V/modules/motion/consumers/DejudderPolicy.h>
+#include <VP-V/modules/control/skeleton/SkeletonAccess.h>
+#include <VP-V/modules/input/source_analysis/VpFrameAnalysis.h>
+#include <VP-V/host/RendererExtension.h>
+#include <VP-V/core/SourceRingFeed.h>
+
+namespace MotionAhead
+{
+	P1GateAction EvaluateP1Gate(const void* host, uint64_t seq, bool engineViewDiffers, size_t maxPasses,
+		uint64_t* waitSeq, unsigned long long* waitPasses, unsigned long long* outWaitedPasses,
+		bool* outInPlaceAttempted = nullptr);
+	bool DecodeP1InPlace(const void* host, uint64_t seq);
+	namespace detail
+	{
+		template <class...> struct P1DeferVoid { using type = void; };
+		template <class Engine, class = void> struct HasP1DeferCounters : std::false_type {};
+		template <class Engine> struct HasP1DeferCounters<Engine, typename P1DeferVoid<
+			decltype(std::declval<Engine&>().motionAheadP1Deferred),
+			decltype(std::declval<Engine&>().motionAheadP1LastDeferredSeq),
+			decltype(std::declval<Engine&>().motionAheadP1DeferStreak),
+			decltype(std::declval<Engine&>().motionAheadP1DeferMaxStreak)>::type> : std::true_type {};
+
+		template <class Engine>
+		void NoteP1DeferredImpl(Engine& engine, uint64_t seq, std::true_type)
+		{
+			engine.motionAheadP1Deferred.fetch_add(1, std::memory_order_relaxed);
+			engine.motionAheadP1LastDeferredSeq.store(seq, std::memory_order_relaxed);
+			const unsigned long long streak = engine.motionAheadP1DeferStreak.fetch_add(1, std::memory_order_relaxed) + 1;
+			unsigned long long curMax = engine.motionAheadP1DeferMaxStreak.load(std::memory_order_relaxed);
+			while (streak > curMax && !engine.motionAheadP1DeferMaxStreak.compare_exchange_weak(
+				curMax, streak, std::memory_order_relaxed, std::memory_order_relaxed))
+			{
+			}
+		}
+		template <class Engine>
+		void NoteP1DeferredImpl(Engine&, uint64_t, std::false_type) {}
+
+		template <class Engine> void ResetP1DeferStreakImpl(Engine& engine, std::true_type) { engine.motionAheadP1DeferStreak.store(0, std::memory_order_relaxed); }
+		template <class Engine> void ResetP1DeferStreakImpl(Engine&, std::false_type) {}
+		template <class Engine, class = void> struct HasP1DeferCap : std::false_type {};
+		template <class Engine> struct HasP1DeferCap<Engine, typename P1DeferVoid<decltype(std::declval<Engine&>().motionAheadP1WaitSeq),
+			decltype(std::declval<Engine&>().motionAheadP1WaitPasses), decltype(std::declval<Engine&>().motionAheadP1BypassShown)>::type> : std::true_type {
+		};
+		template <class Engine> P1GateAction RunP1GateImpl(const void* h, Engine& e, uint64_t seq, bool d, size_t m, unsigned long long& w, bool& inPlaceAttempted, std::true_type) {
+			return EvaluateP1Gate(h, seq, d, m, &e.motionAheadP1WaitSeq, &e.motionAheadP1WaitPasses, &w, &inPlaceAttempted);
+		}
+		template <class Engine> P1GateAction RunP1GateImpl(const void* h, Engine&, uint64_t seq, bool d, size_t m, unsigned long long& w, bool& inPlaceAttempted, std::false_type) {
+			return EvaluateP1Gate(h, seq, d, m, nullptr, nullptr, &w, &inPlaceAttempted);
+		}
+		template <class Engine> void ClearP1WaitImpl(Engine& e, std::true_type) {
+			e.motionAheadP1WaitSeq = 0;
+			e.motionAheadP1WaitPasses = 0;
+		}
+		template <class Impl, class = void> struct HasVpvSettings : std::false_type {};
+		template <class Impl> struct HasVpvSettings<Impl, typename P1DeferVoid<decltype(std::declval<const Impl&>().vpvSettings)>::type> : std::true_type {};
+		template <class Impl> const auto& VpvSettingsOfImpl(const Impl& impl, std::true_type) { return impl.vpvSettings; }
+		template <class Impl> const auto& VpvSettingsOfImpl(const Impl& impl, std::false_type) { return impl.activeSettings; }
+		template <class Impl> const auto& VpvSettingsOf(const Impl& impl) { return VpvSettingsOfImpl(impl, HasVpvSettings<Impl>()); }
+		template <class Payload, class = void> struct HasCaptureEncoding : std::false_type {};
+		template <class Payload> struct HasCaptureEncoding<Payload, typename P1DeferVoid<decltype(std::declval<const Payload&>().captureEncoding)>::type> : std::true_type {};
+		template <class Queued, class Payload>
+		VideoFrameEncoding PayloadCaptureEncodingImpl(const Queued&, const Payload& p, std::true_type)
+		{
+			return p.captureEncoding;
+		}
+		template <class Queued, class Payload>
+		VideoFrameEncoding PayloadCaptureEncodingImpl(const Queued& q, const Payload&, std::false_type)
+		{
+			return q.payloadCaptureEncoding;
+		}
+		template <class Queued, class Payload>
+		VideoFrameEncoding PayloadCaptureEncodingOf(const Queued& q, const Payload& p)
+		{
+			return PayloadCaptureEncodingImpl(q, p, HasCaptureEncoding<Payload>());
+		}
+		template <class Engine> void ClearP1WaitImpl(Engine&, std::false_type) {}
+		template <class Engine, class = void> struct HasP1LastBypassed : std::false_type {};
+		template <class Engine> struct HasP1LastBypassed<Engine, typename P1DeferVoid<decltype(std::declval<Engine&>().motionAheadLastBypassedSeq)>::type> : std::true_type {};
+		template <class Engine> uint64_t LastBypassedSeqImpl(const Engine& e, std::true_type) { return e.motionAheadLastBypassedSeq; }
+		template <class Engine> uint64_t LastBypassedSeqImpl(const Engine&, std::false_type) { return 0; }
+		template <class Engine> void NoteP1BypassedSeqImpl(Engine& e, uint64_t seq, std::true_type) { if (seq > e.motionAheadLastBypassedSeq) e.motionAheadLastBypassedSeq = seq; }
+		template <class Engine> void NoteP1BypassedSeqImpl(Engine&, uint64_t, std::false_type) {}
+		template <class Engine> void ClearP1BypassedSeqImpl(Engine& e, std::true_type) { e.motionAheadLastBypassedSeq = 0; }
+		template <class Engine> void ClearP1BypassedSeqImpl(Engine&, std::false_type) {}
+		template <class Impl> void SyncP1BypassImpl(Impl& impl, bool bypassed, uint64_t seq, unsigned long long passes, std::true_type) {
+			if (bypassed || impl.vectorEngine.motionAheadP1BypassShown) {
+				impl.vectorEngine.motionAheadP1BypassShown = bypassed;
+				impl.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(bypassed, seq, passes));
+			}
+		}
+		template <class Impl> void SyncP1BypassImpl(Impl& impl, bool bypassed, uint64_t seq, unsigned long long passes, std::false_type) {
+			if (bypassed) impl.SyncFallback(FallbackCatalog::MotionAheadP1Deferral(true, seq, passes));
+		}
+		template <class Engine> void NoteP1Deferred(Engine& e, uint64_t seq) { NoteP1DeferredImpl(e, seq, HasP1DeferCounters<Engine>()); }
+		template <class Engine> void ResetP1DeferStreak(Engine& e) {
+			ResetP1DeferStreakImpl(e, HasP1DeferCounters<Engine>());
+			ClearP1WaitImpl(e, HasP1DeferCap<Engine>());
+		}
+		template <class Engine> uint64_t LastBypassedSeq(const Engine& e) { return LastBypassedSeqImpl(e, HasP1LastBypassed<Engine>()); }
+		template <class Engine> void NoteP1BypassedSeq(Engine& e, uint64_t seq) { NoteP1BypassedSeqImpl(e, seq, HasP1LastBypassed<Engine>()); }
+		template <class Engine> void ClearP1BypassedSeq(Engine& e) { ClearP1BypassedSeqImpl(e, HasP1LastBypassed<Engine>()); }
+		template <class Engine> P1GateAction RunP1Gate(const void* h, Engine& e, uint64_t seq, bool d, size_t m, unsigned long long& w, bool& inPlaceAttempted) {
+			return RunP1GateImpl(h, e, seq, d, m, w, inPlaceAttempted, HasP1DeferCap<Engine>());
+		}
+		template <class Impl> void SyncP1DeferFallback(Impl& impl, bool b, uint64_t seq, unsigned long long p) {
+			SyncP1BypassImpl(impl, b, seq, p, HasP1DeferCap<decltype(impl.vectorEngine)>());
+		}
+		template <class Impl>
+		void SyncP1DecodedInPlaceImpl(Impl& impl, std::true_type)
+		{
+			impl.vectorEngine.motionAheadP1BypassShown = true;
+			impl.SyncFallback(FallbackCatalog::Engaged("motion ahead P1", "motion ahead: P1 decoded in place"));
+		}
+		template <class Impl>
+		void SyncP1DecodedInPlaceImpl(Impl& impl, std::false_type)
+		{
+			impl.SyncFallback(FallbackCatalog::Engaged("motion ahead P1", "motion ahead: P1 decoded in place"));
+		}
+		template <class Impl>
+		void SyncP1DecodedInPlaceFallback(Impl& impl)
+		{
+			SyncP1DecodedInPlaceImpl(impl, HasP1DeferCap<decltype(impl.vectorEngine)>());
+		}
+	}
+
+	// P10 D5 phase A (refs/118 s3), carrier (a): fills one core-level AheadFrame (core/SourceRingFeed.h) from a queued frame (seq, size, the extension slot as an opaque pointer). The
+	// walk is templated over fake hosts whose queued frame may lack `converted->extension`; the C++14 detector accepts both
+	// shapes (absent: empty). Neither the ring's key epoch nor its capacity is read here: the ring takes the epoch as
+	// max(its published window's epoch, the queue-fact epoch) and derives its capacity (RingWindowFrames) from that window.
+	namespace AheadSlotDetail
+	{
+		template <class Q>
+		auto ExtensionSlot(const Q& q, int) -> decltype(static_cast<const std::shared_ptr<void>&>(q.converted->extension))
+		{
+			static const std::shared_ptr<void> none;
+			return q.converted ? static_cast<const std::shared_ptr<void>&>(q.converted->extension) : none;
+		}
+		template <class Q>
+		const std::shared_ptr<void>& ExtensionSlot(const Q&, long) {
+			static const std::shared_ptr<void> none;
+			return none;
+		}
+
+		// The queued frame's width when it carries one (a fake host's frame may not): 0 = not delivered.
+		template <class Q>
+		auto WidthOf(const Q& q, int) -> decltype(static_cast<int32_t>(q.state->displayMode->FrameWidth()))
+		{
+			return (q.state && q.state->displayMode) ? static_cast<int32_t>(q.state->displayMode->FrameWidth()) : 0;
+		}
+		template <class Q>
+		int32_t WidthOf(const Q&, long) { return 0; }
+
+		// The queued frame's height when it carries one: 0 = not delivered.
+		template <class Q>
+		auto HeightOf(const Q& q, int) -> decltype(static_cast<int32_t>(q.state->displayMode->FrameHeight()))
+		{
+			return (q.state && q.state->displayMode) ? static_cast<int32_t>(q.state->displayMode->FrameHeight()) : 0;
+		}
+		template <class Q>
+		int32_t HeightOf(const Q&, long) { return 0; }
+
+		// Opaque: the extension slot is handed on as it is; input.capture's ring decodes it (motion never includes capture).
+		template <class Q>
+		void Fill(const Q& q, VpSkeleton::AheadFrame& slot)
+		{
+			slot = VpSkeleton::AheadFrame();
+			slot.seq = static_cast<uint64_t>(q.sourceSequence);
+			slot.width = WidthOf(q, 0);
+			slot.height = HeightOf(q, 0);
+			slot.extension = ExtensionSlot(q, 0);
+		}
+	}
+
+	// The references the walk needs besides the Impl: the frames the render loop selected (the walk
+	// does not release them), the timing clock (null when none) and the measured source rate.
+	template <class Impl, class Queued, class Clock>
+	struct AheadView
+	{
+		Impl& impl;
+		std::vector<Queued>& frames;
+		const Clock* timingClock;
+		const std::atomic<double>& measuredFrameRate;
+	};
+
+	// M2 P5a-rest (item h): the look-ahead copy, moved verbatim out of the render loop's queue pass (the
+	// "Optical flow ahead" block; `m_impl->` -> `impl->`, `m_frameQueue` -> `queue`). Render-loop thread, the
+	// caller holds m_queueMutex (as before): the frames to submit are copied (and AddRef'd) into the loop's own
+	// list, which RunQueueWalk then submits and the loop releases. Templated like RunQueueWalk (a direct call,
+	// not the R5 CollectAhead hook: its QueueView is opaque; the lane-lead feed below raises that phase with the count only). The producer is read through one std::atomic_load
+	// copy (the same object the renderer's vectorEngine.LoopProducer() returns).
+	template <class Impl, class Queue, class Frames>
+	void CollectQueueAhead(Impl* impl, const Queue& queue, Frames& motionAheadFrames)
+	{
+		// Optical flow ahead (docs/VP-nvof-ahead.md): the current frame and up to the
+		// depth after it, each once (only frames already queued: an empty or short
+		// queue gives fewer).
+		if (!impl)
+			return;
+		// The lane-lead feed (doc 91 C tail, refs/93-td-readiness-audit.md section 3 + (a)1): the SAME count the lead below reads
+		// (queuedFutureFrames, no second measurement) goes to the R5 CollectAhead phase as QueueView::size, so the skeleton lane's
+		// QueueShape.laneLead is the frames actually queued ahead (SkeletonModule::PublishLaneLead via OnCollectAhead; the lane caps it to its
+		// ring-slot budget and shows the cap). Fed every pass, before the producer check: the lane lead does not depend on the motion
+		// producer. The phase is first-wins and the skeleton never takes it over; inert without extensions. Host = the Impl, as at Begin.
+		const size_t queuedAhead = impl->queuedFutureFrames.load(std::memory_order_acquire);
+		{
+			RendererExtension::QueueView laneView;
+			laneView.size = queuedAhead;
+			RendererExtension::FrameContext laneContext;
+			laneContext.host = impl;
+			laneContext.phase = RendererExtension::FramePhase::CollectAhead;
+			laneContext.phaseData = &laneView;
+			RendererExtension::Frame(laneContext);
+		}
+		// P10 D5, carrier (a): the queue's frames up to the lane lead go to this host's source ring through the core interface
+		// (core/SourceRingFeed.h; found by host, one lock-free lookup, one acquire load while nobody wants a list). Not a phase,
+		// not a hook: the walk is the existing S2 call site and the ring registered itself with its host binding.
+		if (const std::shared_ptr<VpSkeleton::ISourceRingFeed> feed = VpSkeleton::SourceRingFeeds::Find(impl))
+			if (feed->Wanted())
+			{
+				VpSkeleton::AheadFrame frames[VpSkeleton::kMaxFeedFrames];
+				const size_t maxFeed = (!queue.empty() && queue.front().cadenceRepeat) ? queuedAhead : queuedAhead + 1;
+				size_t n = 0;
+				for (size_t index = 0; index < queue.size() && n < VpSkeleton::kMaxFeedFrames && n < maxFeed; ++index)
+				{
+					const auto& q = queue[index];
+					if (q.cadenceRepeat || !q.state) continue;
+					AheadSlotDetail::Fill(q, frames[n]);
+					++n;
+				}
+				feed->Feed(frames, n);   // an empty list is an update too: the frames that left the queue go to the graveyard
+			}
+		const auto aheadProducer = std::atomic_load(&impl->vectorEngine.motionProducer);
+		if (!aheadProducer)
+			return;
+		// B1 (owner 2026-11-10, doc 91 C): the frames taken are the LEAD, every frame queued ahead (the render loop's one count,
+		// queuedFutureFrames, stored by the same pass just before this call), never below the depth, at most MotionAhead::kMaxLead;
+		// 0 while the depth is 0, and then nothing is taken (batch B fold: the backward pairs that took the current frame at depth 0
+		// are retired). The producer's pending capacity follows the lead (SetLead, every pass, so a stopped look-ahead hands its
+		// capacity back to the depth's).
+		const int aheadDepth = impl->vectorEngine.motionAheadDepth.load(std::memory_order_acquire);
+		const int lead = MotionAhead::LeadFor(aheadDepth, queuedAhead);
+		aheadProducer->SetLead(lead);
+		if (aheadDepth > 0)
+		{
+			const size_t depth = static_cast<size_t>(lead);
+			const size_t maxCollect = (!queue.empty() && queue.front().cadenceRepeat) ? depth : depth + 1;
+			const uint64_t last = (std::max)(aheadProducer->LastSubmitted(), detail::LastBypassedSeq(impl->vectorEngine));
+			size_t taken = 0;
+			for (size_t index = 0; index < queue.size() && taken < maxCollect; ++index)
+			{
+				const auto& q = queue[index];
+				if (q.cadenceRepeat || !q.state) continue;
+				++taken;
+				if (q.sourceSequence <= last) continue;
+				motionAheadFrames.push_back(q);
+				motionAheadFrames.back().frame.SourceBufferAddRef();
+			}
+		}
+		// W2-C5b, rule 32: the on-demand pair is staged here, at this existing call (no hook line of its own): the predicted
+		// dequeue pair, copies only (OnDemandIssue.h). Posted from Impl::ResolveMotionEngine after the queue block.
+		StageOnDemandIfHosted(impl, queue);
+	}
+
+	template <class Impl, class Queued, class Clock>
+	void RunQueueWalk(AheadView<Impl, Queued, Clock>& view)
+	{
+		Impl& impl = view.impl;
+		try
+		{
+			// The stream generation (resync / queue reset / seek / format change), as before
+			// step 1: a gap moves only the epoch, so the ahead pairs after it are kept.
+			const uint64_t generation = impl.motionValidity.StreamGeneration();
+			// Owner 2026-10-16: the look-ahead engages once 4 frames are queued ahead (the startup
+			// fill, a refilled queue), disengages with none queued or a broken sequence (a new
+			// generation: skip, seek, reset) and waits for 4 again; disengaged, the producer gets
+			// no work (no pair could be used before its frames are shown).
+			const size_t queuedAhead = impl.queuedFutureFrames.load(std::memory_order_acquire);
+			const size_t engageAhead = detail::VpvSettingsOf(impl).vectorDemand ?
+				static_cast<size_t>(VectorDemand::EngageAhead(impl.vectorEngine.motionAheadConfigured.load(std::memory_order_acquire),
+					impl.queueAheadCapacity.load(std::memory_order_acquire))) :
+				static_cast<size_t>((std::max)(1, impl.vectorEngine.motionAheadConfigured.load(std::memory_order_acquire)));
+			// Batch B fold: the backward pairs (engaged while they ran, without the engage wait) are retired; only the engagement below
+			// hands the producer frames.
+			// A break always disengages and the next pass must see 4 queued ahead again (a re-engage
+			// in the same pass would skip the refill wait: the reset test, 2026-10-16).
+			if (impl.vectorEngine.motionAheadEngaged &&
+				(queuedAhead == 0 || generation != impl.vectorEngine.motionAheadEngagedGeneration))
+			{
+				impl.vectorEngine.motionAheadEngaged = false;
+				detail::ResetP1DeferStreak(impl.vectorEngine);
+				detail::ClearP1BypassedSeq(impl.vectorEngine);
+				DebugLog::Log("Motion ahead: waiting for %zu frames queued ahead (%s)", engageAhead,
+					queuedAhead == 0 ? "the queue holds none" : "the sequence broke: skip, seek or reset");
+			}
+			else if (!impl.vectorEngine.motionAheadEngaged && queuedAhead >= engageAhead)
+			{
+				if (generation != impl.vectorEngine.motionAheadEngagedGeneration)
+				{
+					detail::ResetP1DeferStreak(impl.vectorEngine);
+					detail::ClearP1BypassedSeq(impl.vectorEngine);
+				}
+				impl.vectorEngine.motionAheadEngaged = true;
+				impl.vectorEngine.motionAheadEngagedGeneration = generation;
+				DebugLog::Log("Motion ahead: engaged (%zu frames queued ahead, lead %d%s)", queuedAhead,
+					MotionAhead::LeadFor(impl.vectorEngine.motionAheadDepth.load(std::memory_order_acquire), queuedAhead),
+					impl.vectorDemand.lowLatencyAllowed ? "; vector engine: shallow queue" : "");
+			}
+			const bool framesAhead = impl.vectorEngine.motionAheadEngaged;
+			// A frame's time as the dequeue reads it (the film clock when pulldown is locked,
+			// else the capture timestamp; 0 = not known).
+			LARGE_INTEGER aheadQpcFrequency{};
+			const bool aheadQpcKnown = QueryPerformanceFrequency(&aheadQpcFrequency) && aheadQpcFrequency.QuadPart > 0;
+			auto aheadTime = [&](const Queued& q) -> double {
+				if (q.filmHz > 0.0 && q.arrivalQpc > 0 && aheadQpcKnown)
+					return static_cast<double>(q.arrivalQpc) / static_cast<double>(aheadQpcFrequency.QuadPart);
+				if (view.timingClock && view.timingClock->TimingClockTicksPerSecond() > 0)
+					return static_cast<double>(q.frame.GetTimingTimestamp()) / static_cast<double>(view.timingClock->TimingClockTicksPerSecond());
+				return 0.0;
+			};
+			bool p1Bypassed = false;
+			bool p1DecodedInPlace = false;
+			bool p1Submitted = false;
+			uint64_t p1BypassSeq = 0;
+			unsigned long long p1BypassPasses = 0;
+			for (Queued& ahead : view.frames)
+			{
+				const auto& aheadState = *ahead.state;
+				const auto producer = std::atomic_load(&impl.vectorEngine.motionProducer);   // hardening: one copy per frame
+				if (!framesAhead || !aheadState.displayMode || !producer) continue;
+				// The luma source keeps the frame's own buffer alive for the producer's worker.
+				const auto prepared = Impl::PrepareFrameAnalysis(ahead.frame, aheadState, ahead.converted, ahead.analysis,
+					AnalysisSourceProfile::QueuedCapture, ahead.activePictureIdentity.sourceFormatGeneration, false,
+					aheadState.dolbyVisionTunnel);
+				// The first frame not ready yet (a conversion pending) stops this pass: the producer's
+				// high-water mark would otherwise pass it and its pairs would never exist (audit 2026-10-16).
+				if (!prepared.source.IsValid())
+					break;
+				// Integration 2026-10-17: also a break when the pair's times are not adjacent
+				// (the dequeue's AdjacentPairTimes rule, with timing_continuity_fixes) or, on the
+				// DV tunnel, when the pair is not trusted (DolbyVisionPairTrusted).
+				DejudderPolicy::MotionAheadFrame aheadFrame;
+				aheadFrame.time = aheadTime(ahead);
+				aheadFrame.filmClock = ahead.filmHz > 0.0;
+				// Hunt 2 02-dv L1: the kind by the payload's capture encoding, as the dequeue
+				// classifies it (ClassifyDolbyVisionPayload), not the walk's state encoding.
+				if (ahead.converted)
+				{
+					aheadFrame.kind = DejudderPolicy::ClassifyDolbyVisionPayload(
+						*ahead.converted,
+						detail::PayloadCaptureEncodingOf(ahead, *ahead.converted));
+					aheadFrame.matrices = DejudderPolicy::DolbyVisionMatricesOf(ahead.converted->dolby);
+				}
+				double aheadRateHz = ahead.filmHz;
+				if (!(aheadRateHz > 0.0))
+				{
+					const double measuredRate = view.measuredFrameRate.load(std::memory_order_relaxed);
+					aheadRateHz = measuredRate > 0.0 ? measuredRate : aheadState.displayMode->RefreshRateHz();
+				}
+				const bool havePrev = impl.vectorEngine.motionAheadPrevKnown && impl.vectorEngine.motionAheadPrevGeneration == generation;
+				const bool breakBefore = DejudderPolicy::MotionAheadBreakBefore(ahead.gapBefore, ahead.filmUpdate,
+					detail::VpvSettingsOf(impl).timingContinuityFixes, aheadRateHz, aheadState.dolbyVisionTunnel,
+					havePrev, impl.vectorEngine.motionAheadPrev, aheadFrame, detail::VpvSettingsOf(impl).motionHistoryFixes);
+				// Wait up to kLeadCapRun passes for laned P1 (Ring or Live); never stall on !LaneGranted(), Ring/Live, or terminal absence (H-02).
+				const size_t maxP1DeferPasses = static_cast<size_t>(MotionAhead::LeadCapTracker::kLeadCapRun);
+				unsigned long long p1WaitedPasses = 0;
+				bool p1InPlaceAttempted = false;
+				const P1GateAction p1Action = detail::RunP1Gate(&impl, impl.vectorEngine, ahead.sourceSequence,
+					VpFrameAnalysis::P1EngineViewDiffersFromProducer(prepared.source), maxP1DeferPasses, p1WaitedPasses, p1InPlaceAttempted);
+				if (p1Action == P1GateAction::Defer)
+				{
+					detail::NoteP1Deferred(impl.vectorEngine, ahead.sourceSequence);
+					break;
+				}
+				if (p1Action == P1GateAction::SubmitDecodedInPlace)
+				{
+					p1DecodedInPlace = true;
+				}
+				else if (p1Action == P1GateAction::SkipBypass)
+				{
+					if (!p1InPlaceAttempted && DecodeP1InPlace(&impl, ahead.sourceSequence))
+					{
+						p1DecodedInPlace = true;
+					}
+					else
+					{
+						p1Bypassed = true;
+						p1BypassSeq = ahead.sourceSequence;
+						p1BypassPasses = p1WaitedPasses;
+						detail::NoteP1BypassedSeq(impl.vectorEngine, ahead.sourceSequence);
+						continue;
+					}
+				}
+				detail::ResetP1DeferStreak(impl.vectorEngine);
+				producer->Submit(ahead.sourceSequence, generation, prepared.source, breakBefore);
+				p1Submitted = true;
+				impl.vectorEngine.motionAheadPrevKnown = true;
+				impl.vectorEngine.motionAheadPrevGeneration = generation;
+				impl.vectorEngine.motionAheadPrev = aheadFrame;
+			}
+			if (p1Bypassed)
+				detail::SyncP1DeferFallback(impl, true, p1BypassSeq, p1BypassPasses);
+			else if (p1DecodedInPlace)
+				detail::SyncP1DecodedInPlaceFallback(impl);
+			else if (p1Submitted)
+				detail::SyncP1DeferFallback(impl, false, 0, 0);
+		}
+		catch (const std::exception& e)
+		{
+			DebugLog::Log("Motion ahead: frames skipped: %s", e.what());
+			RendererExtension::ReportWorker(&impl, "motion-ahead", e.what());
+			impl.SyncFallback(impl.motionAheadFailures.Note(true, e.what()));
+			return;
+		}
+		impl.SyncFallback(impl.motionAheadFailures.Note(false));
+	}
+}

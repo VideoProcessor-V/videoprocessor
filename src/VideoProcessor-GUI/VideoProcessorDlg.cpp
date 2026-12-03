@@ -51,6 +51,7 @@ static UINT vpUpdateExitMessage = RegisterWindowMessageW(L"VideoProcessor.Update
 #include <resource.h>
 #include <StringUtils.h>
 #include <VideoProcessorApp.h>
+#include <VP-V/gui/VpvGuiHost.h> // VPV-HOOK
 #include <microsoft_directshow/video_renderers/DirectShowVideoRenderers.h>
 #include <microsoft_directshow/video_renderers/DirectShowMPCVideoRenderer.h>
 #include <microsoft_directshow/video_renderers/DirectShowEnhancedVideoRenderer.h>
@@ -8485,6 +8486,8 @@ void CVideoProcessorDlg::OnCaptureDeviceVideoFrame(
 	assert(m_captureDeviceState == CaptureDeviceState::CAPTUREDEVICESTATE_CAPTURING);
 	assert(m_rendererState == RendererState::RENDERSTATE_RENDERING);
 
+	const auto vpvCapture = VpvGuiHost::EnterCaptureFrame(*this, renderer.get(), videoFrame); // VPV-HOOK
+	if (!vpvCapture) return; // VPV-HOOK
 	renderer->OnVideoFrame(videoFrame);
 	if (renderer->HasPresentedLiveFrame() &&
 		!m_transitionRevealPosted.exchange(
@@ -13884,6 +13887,7 @@ BOOL CVideoProcessorDlg::OnInitDialog()
 				info.instanceId.c_str());
 	}
 	
+	VpvGuiHost::OnInitDialog(*this); // VPV-HOOK
 	return TRUE;
 }
 

@@ -1,0 +1,630 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+#pragma once
+
+// Minimal C++14 seam declaration included once at the top of LibplaceboVideoRenderer.cpp.
+// Declares ONLY struct VpvHostAccess and its two concrete RAII guards (zero heavy VP-V
+// headers at the top of Bill's TU; zero VP-V members or methods in LibplaceboVideoRenderer
+// or LibplaceboVideoRenderer::Impl). Thin template thunks live in src/VP-V/host/LvrHostThunk.inl
+// (included once at the bottom of LibplaceboVideoRenderer.cpp), and all heavy compiled bodies
+// live in src/VP-V/host/VpvHostImpl.cpp (including VpvHostState.h and LvrHostAccess.inl).
+
+#include <cstddef>
+#include <cstdint>
+#include <iosfwd>
+#include <memory>
+#include <string>
+#include <vector>
+
+class ConfigFile;
+class IVideoFrameFormatter;
+class LibplaceboVideoRenderer;
+class VideoFrame;
+class VideoState;
+struct ID3D11Device;
+struct SceneDetectorResult;
+struct VideoFrameFormatterOutputContract;
+struct pl_d3d11_params;
+struct pl_frame;
+struct pl_hook;
+struct pl_render_params;
+enum class VideoConversionOverride;
+enum class VideoFrameEncoding;
+struct IntentStatus;
+struct ContentIntentStatus;
+struct FileFrameTiming;
+extern "C" typedef void(__cdecl* VpDiagnosticHistorySink)(
+	void* context, const char* data, size_t length);
+namespace Calibration
+{
+	struct PatternOutputInfo;
+	struct PatternRequest;
+}
+namespace UnifiedProfileRuntime
+{
+	struct Snapshot;
+}
+namespace VpvActivityToast
+{
+	struct LiveActivitySnapshot;
+}
+namespace Vpv
+{
+	struct HostBridge;
+	struct LvrStaticHooks;
+	namespace Ingress
+	{
+		class CallbackGate;
+	}
+}
+
+struct VpvDeviceParamsGuard
+{
+	void* adapter = nullptr;
+	void (*releaseFn)(void*) noexcept = nullptr;
+
+	VpvDeviceParamsGuard() noexcept = default;
+	VpvDeviceParamsGuard(void* ptr, void (*fn)(void*) noexcept) noexcept
+		: adapter(ptr), releaseFn(fn)
+	{
+	}
+	~VpvDeviceParamsGuard() noexcept { Release(); }
+	VpvDeviceParamsGuard(const VpvDeviceParamsGuard&) = delete;
+	VpvDeviceParamsGuard& operator=(const VpvDeviceParamsGuard&) = delete;
+	VpvDeviceParamsGuard(VpvDeviceParamsGuard&& other) noexcept
+		: adapter(other.adapter), releaseFn(other.releaseFn)
+	{
+		other.adapter = nullptr;
+		other.releaseFn = nullptr;
+	}
+	VpvDeviceParamsGuard& operator=(VpvDeviceParamsGuard&&) = delete;
+
+	void Release() noexcept
+	{
+		if (adapter && releaseFn)
+		{
+			void* ptr = adapter;
+			adapter = nullptr;
+			releaseFn(ptr);
+		}
+	}
+};
+
+struct VpvS3FrameGuard
+{
+	void* host = nullptr;
+	void (*releaseFn)(void*) noexcept = nullptr;
+
+	VpvS3FrameGuard() noexcept = default;
+	VpvS3FrameGuard(void* ptr, void (*fn)(void*) noexcept) noexcept
+		: host(ptr), releaseFn(fn)
+	{
+	}
+	~VpvS3FrameGuard() noexcept { Release(); }
+	VpvS3FrameGuard(const VpvS3FrameGuard&) = delete;
+	VpvS3FrameGuard& operator=(const VpvS3FrameGuard&) = delete;
+	VpvS3FrameGuard(VpvS3FrameGuard&& other) noexcept
+		: host(other.host), releaseFn(other.releaseFn)
+	{
+		other.host = nullptr;
+		other.releaseFn = nullptr;
+	}
+	VpvS3FrameGuard& operator=(VpvS3FrameGuard&&) = delete;
+
+	void Release() noexcept
+	{
+		if (host && releaseFn)
+		{
+			void* ptr = host;
+			host = nullptr;
+			releaseFn(ptr);
+		}
+	}
+};
+
+struct VpvHostAccess
+{
+	struct ImplState;
+	struct RendererState;
+	struct ImplFn;
+
+	// ---- Static LVR hook registration & test settings-dump helpers (compiled in VpvHostImpl.cpp) ----
+	static Vpv::HostBridge BuildHostBridge(void* rawImpl);
+	static void RegisterStaticHooksFromLvr() noexcept;
+	static void RegisterLvrStaticHooks(const Vpv::LvrStaticHooks& hooks) noexcept;
+	static bool BeginTestSettingsLoad() noexcept;
+	static void EndTestSettingsLoad(bool previous) noexcept;
+	static std::string GetStagedVpvFingerprint(bool includeLive);
+	static void AppendStagedVpvSettingsDump(std::ostream& out);
+	static std::string DescribeStagedVpvSettings(
+		const std::string& motionFingerprint,
+		const std::string& rule);
+
+	// ---- S6: Settings load & display-rule tracking ----
+	static void OnProfileRuleApplied(
+		const ConfigFile& config,
+		const std::string& section,
+		const std::string& ruleName);
+
+	static void OnSettingsLoaded(
+		const ConfigFile& config,
+		bool& presentEveryVsync,
+		std::string& chromaUpscaler,
+		std::string& dithering);
+
+	template<class SettingsT>
+	static void OnSettingsLoaded(const ConfigFile& config, SettingsT& settings);
+
+	// ---- S7: GPU & queue lifecycle ----
+	static VpvDeviceParamsGuard PrepareGpuDevice(void* h, pl_d3d11_params& deviceParams);
+
+	template<class HostImpl, class DeviceParamsT>
+	static VpvDeviceParamsGuard PrepareGpuDevice(HostImpl& h, DeviceParamsT& deviceParams);
+
+	static void OnGpuCreated(void* h, const void* gpu, ID3D11Device* device);
+
+	template<class HostImpl, class GpuT>
+	static void OnGpuCreated(HostImpl& h, GpuT gpu, ID3D11Device* device);
+
+	static void OnGpuReleased(void* h);
+
+	template<class HostImpl>
+	static void OnGpuReleased(HostImpl& h);
+
+	static void OnQueueFlush(
+		LibplaceboVideoRenderer& r,
+		uint64_t generation,
+		const char* reason);
+
+	static void OnBacklogDrop(
+		LibplaceboVideoRenderer& r,
+		size_t droppedFrames);
+
+	static void OnStateAccepted(
+		LibplaceboVideoRenderer& r,
+		bool materialSourceTransition);
+
+	// ---- S1: Ingress & conversion ----
+	static bool DecideIngress(
+		LibplaceboVideoRenderer& r,
+		VideoFrame& videoFrame,
+		const void* frameStatePtr);
+
+	template<class VideoStatePtrT>
+	static bool DecideIngress(
+		LibplaceboVideoRenderer& r,
+		VideoFrame& videoFrame,
+		const VideoStatePtrT& frameState);
+
+	static void OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFramePtr);
+
+	template<class QueuedFrameT>
+	static void OnFrameEnqueued(
+		LibplaceboVideoRenderer& r,
+		QueuedFrameT& queued);
+
+	static bool ConvertFrame(
+		LibplaceboVideoRenderer& r,
+		const VideoFrame& frame,
+		const void* statePtr,
+		void* convertedPtr,
+		std::string& error);
+
+	template<class VideoStatePtrT, class ConvertedPtrT>
+	static bool ConvertFrame(
+		LibplaceboVideoRenderer& r,
+		const VideoFrame& frame,
+		const VideoStatePtrT& state,
+		ConvertedPtrT& converted,
+		std::string& error);
+
+	static void OnConvertedPublished(
+		LibplaceboVideoRenderer& r,
+		bool ok,
+		const VideoFrame& frame,
+		const void* statePtr,
+		uint64_t sequence);
+
+	template<class VideoStatePtrT>
+	static void OnConvertedPublished(
+		LibplaceboVideoRenderer& r,
+		bool ok,
+		const VideoFrame& frame,
+		const VideoStatePtrT& state,
+		uint64_t sequence);
+
+	// ---- S2: RenderLoop lookahead, dequeue, output planning & queue target ----
+	static void CollectPreviewAhead(LibplaceboVideoRenderer& r);
+	static void RunPreviewAheadWalks(LibplaceboVideoRenderer& r);
+
+	static void OnFrameDequeued(
+		LibplaceboVideoRenderer& r,
+		const void* statePtr,
+		uint64_t sourceSequence,
+		uint64_t frameGeneration,
+		bool discontinuity);
+
+	template<class VideoStatePtrT>
+	static void OnFrameDequeued(
+		LibplaceboVideoRenderer& r,
+		const VideoStatePtrT& state,
+		uint64_t sourceSequence,
+		uint64_t frameGeneration,
+		bool discontinuity);
+
+	static void PlanOutputs(
+		LibplaceboVideoRenderer& r,
+		uint64_t sourceSequence,
+		uint64_t frameGeneration,
+		double captureRateHz,
+		const void* statePtr,
+		const VideoFrame& frame,
+		size_t queueDepthAfterDequeue,
+		size_t desiredQueueDepth);
+
+	template<class VideoStatePtrT>
+	static void PlanOutputs(
+		LibplaceboVideoRenderer& r,
+		uint64_t sourceSequence,
+		uint64_t frameGeneration,
+		double captureRateHz,
+		const VideoStatePtrT& state,
+		const VideoFrame& frame,
+		size_t queueDepthAfterDequeue,
+		size_t desiredQueueDepth);
+
+	static size_t ResolveQueueTarget(
+		const LibplaceboVideoRenderer& r,
+		size_t billTarget);
+
+	// ---- S3 / S4 / S5: RenderLocked upload, analysis, entrance, hooks, draw, present ----
+	static bool PrepareRawPayload(
+		void* h,
+		const VideoState& state,
+		const void* convertedPayloadPtr,
+		VideoFrameFormatterOutputContract& formattedContract);
+
+	template<class HostImpl, class ConvertedPayloadPtr>
+	static bool PrepareRawPayload(
+		HostImpl& h,
+		const VideoState& state,
+		const ConvertedPayloadPtr& convertedPayload,
+		VideoFrameFormatterOutputContract& formattedContract);
+
+	static bool ConsumeSceneDetectorSentinel(void* h) noexcept;
+
+	static SceneDetectorResult AnalyzeScene(
+		void* h,
+		bool cadenceRepeat,
+		const void* analysisSourcePtr,
+		// PRECISION-OK 119#1: byte-addressable pointer to 16-bit P010 luma rows (p010RowBytes)
+		const uint8_t* yPixels,
+		int width,
+		int height,
+		size_t p010RowBytes,
+		uint64_t sourceSequence,
+		int64_t timingTimestamp,
+		uint64_t sceneDetectorGeneration,
+		const VideoState& state,
+		bool enabled);
+
+	template<class HostImpl, class AnalysisSourceT>
+	static SceneDetectorResult AnalyzeScene(
+		HostImpl& h,
+		bool cadenceRepeat,
+		const AnalysisSourceT& analysisSource,
+		// PRECISION-OK 119#1: byte-addressable pointer to 16-bit P010 luma rows (p010RowBytes)
+		const uint8_t* yPixels,
+		int width,
+		int height,
+		size_t p010RowBytes,
+		uint64_t sourceSequence,
+		int64_t timingTimestamp,
+		uint64_t sceneDetectorGeneration,
+		const VideoState& state,
+		bool enabled);
+
+	static void RestoreLockedBillChroma(void* h);
+
+	static void ApplyRenderParameters(
+		void* h,
+		const std::string& chromaUpscaler);
+
+	template<class HostImpl, class SettingsT>
+	static void ApplyRenderParameters(
+		HostImpl& h,
+		const SettingsT& settings);
+
+	static std::unique_ptr<IVideoFrameFormatter> TryCreateAlphaFormatter(
+		VideoFrameEncoding encoding,
+		bool dolbyVisionTunnel);
+
+	static void FillNativeAnalysisBytes(
+		const VideoState& state,
+		size_t& nativeBytes,
+		size_t& nativeRowBytes);
+
+	template<class StateT, class InputT>
+	static void FillNativeAnalysisBytes(const StateT& state, InputT& input);
+
+	static void AppendProfileDeltaText(const void* h, std::string& changedFields);
+
+	template<class HostImpl>
+	static void AppendProfileDeltaText(const HostImpl& h, std::string& changedFields);
+
+	static bool IsExtraTunnelRgbFallback(
+		void* h,
+		const VideoState& state,
+		const void* convertedPayloadPtr);
+
+	template<class HostImpl, class ConvertedPayloadPtr>
+	static bool IsExtraTunnelRgbFallback(
+		HostImpl& h,
+		const VideoState& state,
+		const ConvertedPayloadPtr& convertedPayload);
+
+	static bool IsRawRgbUpload(
+		void* h,
+		const VideoState& state,
+		const void* convertedPayloadPtr,
+		bool tunnelRgbFallback);
+
+	template<class HostImpl, class ConvertedPayloadPtr>
+	static bool IsRawRgbUpload(
+		HostImpl& h,
+		const VideoState& state,
+		const ConvertedPayloadPtr& convertedPayload,
+		bool tunnelRgbFallback);
+
+	static int TryUploadRawOrDv(
+		void* h,
+		const VideoState& state,
+		const VideoFrame& videoFrame,
+		const void* convertedPayloadPtr,
+		int width,
+		int height,
+		pl_frame& image,
+		bool nativeRgbUpload,
+		bool lossless422Upload,
+		bool tunnelRgbFallback,
+		void* statusCtx,
+		void (*setIngressStatus)(void*, const std::string&));
+
+	template<class HostImpl, class ConvertedPayloadPtr, class SetStatusFn>
+	static int TryUploadRawOrDv(
+		HostImpl& h,
+		const VideoState& state,
+		const VideoFrame& videoFrame,
+		const ConvertedPayloadPtr& convertedPayload,
+		int width,
+		int height,
+		pl_frame& image,
+		bool nativeRgbUpload,
+		bool lossless422Upload,
+		bool tunnelRgbFallback,
+		const SetStatusFn& setIngressStatus);
+
+	static void FinishUploadedImageRepr(
+		void* h,
+		const VideoState& state,
+		const void* convertedPayloadPtr,
+		bool tunnelRgbFallback,
+		pl_frame& image);
+
+	template<class HostImpl, class ConvertedPayloadPtr>
+	static void FinishUploadedImageRepr(
+		HostImpl& h,
+		const VideoState& state,
+		const ConvertedPayloadPtr& convertedPayload,
+		bool tunnelRgbFallback,
+		pl_frame& image);
+
+	static void OnEntrance(
+		void* h,
+		pl_frame& renderImage,
+		pl_frame& target,
+		const pl_frame& image,
+		uint64_t sourceSequence,
+		double captureRateHz,
+		const VideoState& state,
+		const void* convertedPayloadPtr,
+		const VideoFrame& videoFrame,
+		VideoConversionOverride videoConversionOverride);
+
+	template<class HostImpl, class ConvertedPayloadPtr>
+	static void OnEntrance(
+		HostImpl& h,
+		pl_frame& renderImage,
+		pl_frame& target,
+		const pl_frame& image,
+		uint64_t sourceSequence,
+		double captureRateHz,
+		const VideoState& state,
+		const ConvertedPayloadPtr& convertedPayload,
+		const VideoFrame& videoFrame,
+		VideoConversionOverride videoConversionOverride);
+
+	static VpvS3FrameGuard CollectFrameHooks(
+		void* hostImpl,
+		pl_frame& baseTarget,
+		pl_frame& renderImage,
+		pl_frame& target,
+		int width,
+		int height,
+		bool cadenceRepeat,
+		uint64_t frameGeneration,
+		uint64_t sourceSequence,
+		double captureRateHz,
+		const VideoState& state,
+		const VideoFrame& videoFrame,
+		const void* convertedPayloadPtr,
+		void* hdrTrustedPicturePtr,
+		void* relocatedSubtitlePtr,
+		bool subtitleCompositionSucceeded,
+		const pl_hook* submittedNls,
+		pl_render_params& frameParams);
+
+	template<class HostImpl, class ConvertedPayloadPtr, class TrustedPicture, class RelocatedSub>
+	static VpvS3FrameGuard CollectFrameHooks(
+		HostImpl& h,
+		pl_frame& baseTarget,
+		pl_frame& renderImage,
+		pl_frame& target,
+		int width,
+		int height,
+		bool cadenceRepeat,
+		uint64_t frameGeneration,
+		uint64_t sourceSequence,
+		double captureRateHz,
+		const VideoState& state,
+		const VideoFrame& videoFrame,
+		const ConvertedPayloadPtr& convertedPayload,
+		TrustedPicture& hdrTrustedPicture,
+		RelocatedSub& relocatedSubtitle,
+		bool subtitleCompositionSucceeded,
+		const pl_hook* submittedNls,
+		pl_render_params& frameParams);
+
+	static bool IsOriginalPathway(const void* h) noexcept;
+
+	template<class HostImpl>
+	static bool IsOriginalPathway(const HostImpl& h) noexcept;
+
+	static bool DrawFrame(
+		void* h,
+		const pl_frame& source,
+		const pl_frame& destination,
+		pl_render_params& parameters,
+		const pl_frame& image,
+		uint64_t sourceSequence,
+		bool cadenceRepeat);
+
+	template<class HostImpl>
+	static bool DrawFrame(
+		HostImpl& h,
+		const pl_frame& source,
+		const pl_frame& destination,
+		pl_render_params& parameters,
+		const pl_frame& image,
+		uint64_t sourceSequence,
+		bool cadenceRepeat);
+
+	static void AfterRender(
+		void* h,
+		uint64_t sourceSequence,
+		uint64_t frameGeneration,
+		bool rendered,
+		bool retried,
+		uint32_t errors);
+
+	template<class HostImpl>
+	static void AfterRender(
+		HostImpl& h,
+		uint64_t sourceSequence,
+		uint64_t frameGeneration,
+		bool rendered,
+		bool retried,
+		uint32_t errors);
+
+	static unsigned int PlanPresentInterval(void* h);
+
+	template<class HostImpl>
+	static unsigned int PlanPresentInterval(HostImpl& h);
+
+	static void AfterPresent(
+		void* h,
+		const pl_frame& renderImage,
+		const pl_frame& target,
+		const pl_render_params& frameParams,
+		uint64_t sourceSequence,
+		uint64_t frameGeneration,
+		bool rendered,
+		bool submitted,
+		bool cadenceRepeat,
+		int64_t swapEndQpc,
+		bool targetTimingKnown,
+		double& presentationTargetLeadMs,
+		double captureRateHz);
+
+	template<class HostImpl>
+	static void AfterPresent(
+		HostImpl& h,
+		const pl_frame& renderImage,
+		const pl_frame& target,
+		const pl_render_params& frameParams,
+		uint64_t sourceSequence,
+		uint64_t frameGeneration,
+		bool rendered,
+		bool submitted,
+		bool cadenceRepeat,
+		int64_t swapEndQpc,
+		bool targetTimingKnown,
+		double& presentationTargetLeadMs,
+		double captureRateHz);
+
+	// ---- Cross-TU hooks called from Vpv::Renderer (VpvRenderer.cpp) ----
+	static Vpv::Ingress::CallbackGate& IngressGate(LibplaceboVideoRenderer& r);
+	static void SetUnattachedOriginalLock(LibplaceboVideoRenderer& r, bool locked);
+	static void BeginThreadUnattachedLock(const LibplaceboVideoRenderer& r) noexcept;
+	static void ClearThreadStagedSettings() noexcept;
+	static void BeforeBuild(LibplaceboVideoRenderer& r);
+	static void AfterBuild(LibplaceboVideoRenderer& r);
+	static void BeforeStop(LibplaceboVideoRenderer& r) noexcept;
+	static void AfterRetire(LibplaceboVideoRenderer& r) noexcept;
+	static void BeforeRendererDestroying(LibplaceboVideoRenderer& r) noexcept;
+	static void BeforeReset(LibplaceboVideoRenderer& r);
+	static void BeforeResetLiveQueue(LibplaceboVideoRenderer& r);
+	static void BeforeDisplayChange(LibplaceboVideoRenderer& r);
+	static bool IsRebaseWarmupPending(const LibplaceboVideoRenderer& r);
+	static bool IsRendererOriginalPathway(const LibplaceboVideoRenderer& r) noexcept;
+	static uint64_t GetPostStallResetTelemetrySuppressedUntilForTest(const LibplaceboVideoRenderer& r) noexcept;
+	static bool OnVideoStateCheckRebuild(LibplaceboVideoRenderer& r);
+	static void AppendActiveCustomShaders(
+		const LibplaceboVideoRenderer& r,
+		std::vector<CString>& shaders);
+	static void AppendPresentationTimingStatus(
+		const LibplaceboVideoRenderer& r,
+		CString& status);
+	static void OnQueueFramePolicyUpdated(LibplaceboVideoRenderer& r);
+	static void OnFrameQueueMaxSizeUpdated(LibplaceboVideoRenderer& r);
+	static void OnApplyApplicationState(
+		LibplaceboVideoRenderer& r,
+		const UnifiedProfileRuntime::Snapshot& snapshot,
+		bool accepted,
+		bool& rendererRestartRequired,
+		bool& liveResetRequired);
+
+	// ---- Cross-TU ABI bridge methods (zero LibplaceboVideoRenderer::* OOL methods!) ----
+	static bool GetModuleStatus(const LibplaceboVideoRenderer& r, const char* module, CString& status);
+	static bool InvokeModuleCommand(LibplaceboVideoRenderer& r, const char* module, const char* command, CString& reply);
+	static bool GetDejudderStatus(const LibplaceboVideoRenderer& r, CString& status);
+	static bool GetSourceResolutionStatus(const LibplaceboVideoRenderer& r, CString& status);
+	static bool GetFallbacksStatus(const LibplaceboVideoRenderer& r, CString& status);
+	static bool WriteDiagnosticHistory(const LibplaceboVideoRenderer& r, VpDiagnosticHistorySink sink, void* context, int64_t referenceQpc);
+	static bool GetLedDriveStatus(const LibplaceboVideoRenderer& r, CString& status);
+	static bool SuspendLedDriveForTest(LibplaceboVideoRenderer& r, CString& reason);
+	static void ResumeLedDriveAfterTest(LibplaceboVideoRenderer& r);
+	static bool StopLedDriveForShutdown(LibplaceboVideoRenderer& r);
+	static bool GetIntentStatus(const LibplaceboVideoRenderer& r, IntentStatus& status);
+	static bool GetContentIntentStatus(const LibplaceboVideoRenderer& r, ContentIntentStatus& status);
+	static void SetAmbientLux(LibplaceboVideoRenderer& r, double lux, bool valid, double nowSeconds);
+	static bool GetCalibrationOutput(const LibplaceboVideoRenderer& r, Calibration::PatternOutputInfo& info);
+	static bool SetCalibrationPattern(LibplaceboVideoRenderer& r, const Calibration::PatternRequest& request, CString& reason);
+	static bool SupportsTimedFileFrames(const LibplaceboVideoRenderer& r);
+	static void OnTimedVideoFrame(LibplaceboVideoRenderer& r, VideoFrame& videoFrame, const FileFrameTiming& timing);
+	static bool WaitForFileFrameSlot(LibplaceboVideoRenderer& r, uint32_t timeoutMs);
+	static void CancelFileFrameWait(LibplaceboVideoRenderer& r);
+	static void SetQueueDelayBudget(LibplaceboVideoRenderer& r, int totalMs);
+	static void SetActivePictureLookaheadAutomatic(LibplaceboVideoRenderer& r, bool automatic);
+	static bool ToggleDvCompareCapture(LibplaceboVideoRenderer& r, CString& status);
+	static bool SetActivityToastOverlay(
+		LibplaceboVideoRenderer& r,
+		const uint32_t* bgraPixels,
+		int width,
+		int height,
+		int strideBytes,
+		int corner);
+	static bool GetActivityToastSnapshot(
+		const LibplaceboVideoRenderer& r,
+		VpvActivityToast::LiveActivitySnapshot& snapshot);
+};

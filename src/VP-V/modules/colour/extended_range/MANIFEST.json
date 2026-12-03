@@ -1,0 +1,34 @@
+{
+  "schema": "vp-module-manifest/1",
+  "slot": "colour.extended_range",
+  "unit": "colour",
+  "order": 175,
+  "status": "built",
+  "code_location": "migrated",
+  "live_files": [
+    "src/VP-V/modules/colour/extended_range/ExtendedRange.cpp",
+    "src/VP-V/modules/colour/extended_range/ExtendedRange.h",
+    "src/VP-V/modules/colour/extended_range/ExtendedRangeStage.h",
+    "src/VP-V/modules/colour/extended_range/ExtendedRangeStage.cpp"
+  ],
+  "forwarding_headers": [],
+  "components": {
+    "files": {
+      "required": [],
+      "optional": []
+    },
+    "hardware": {
+      "required": [],
+      "optional": []
+    },
+    "tools": [],
+    "config_keys": [
+      "extended_range_more_cases"
+    ],
+    "upstream_modules": [
+      "colour.tone_gamut"
+    ]
+  },
+  "fallback_when_missing": "Hook failure (latched), a late restore under libplacebo's frame mix, or smooth motion's mixed refreshes clip BTB (FallbackCatalog::BtbWtw; call site WP-4).",
+  "fallback_entry": "BTB/WTW: clipped: <reason>"
+}

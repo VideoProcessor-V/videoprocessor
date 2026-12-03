@@ -1,0 +1,69 @@
+{
+  "schema": "vp-module-manifest/1",
+  "slot": "input.capture",
+  "unit": "input",
+  "order": 10,
+  "status": "built",
+  "code_location": "partly migrated",
+  "live_files": [
+    "src/VP-V/modules/input/capture/GpuCaptureUnpack.cpp",
+    "src/VP-V/modules/input/capture/GpuCaptureUnpack.h",
+    "src/VP-V/modules/input/capture/SourceUnpackGpu.cpp",
+    "src/VP-V/modules/input/capture/SourceUnpackGpu.h",
+    "src/VP-V/modules/input/capture/CaptureUnpackGlsl.h",
+    "src/VP-V/modules/input/capture/GpuRgbUnpack.cpp",
+    "src/VP-V/modules/input/capture/GpuRgbUnpack.h",
+    "src/VideoProcessor-Lib/vprenderer/AlphaNativeRgbIngress.h",
+    "src/VP-V/modules/input/capture/UploadReuse.h",
+    "src/VP-V/modules/input/capture/EarlyUpload.cpp",
+    "src/VP-V/modules/input/capture/EarlyUpload.h",
+    "src/VP-V/modules/input/capture/EarlyUploadBudget.h",
+    "src/VP-V/modules/input/capture/EarlyUploadHandoff.h",
+    "src/VP-V/modules/input/capture/SourcePlanes.h",
+    "src/VP-V/modules/input/capture/SourceRing.h",
+    "src/VideoProcessor-Lib/CaptureInput.cpp",
+    "src/VP-V/modules/input/capture/CaptureRoutes.h",
+    "src/VP-V/modules/input/capture/CaptureRouteFacts.h",
+    "src/VP-V/modules/input/capture/CaptureHost.h",
+    "src/VP-V/modules/input/capture/CaptureExtension.h",
+    "src/VP-V/modules/input/capture/CaptureExtension.cpp",
+    "src/VP-V/modules/input/capture/CaptureImpl.inl",
+    "src/VP-V/modules/input/capture/CapturePayload.h",
+    "src/VP-V/modules/input/capture/CTwoPlane420VideoFrameFormatter.cpp",
+    "src/VP-V/modules/input/capture/CTwoPlane420VideoFrameFormatter.h",
+    "src/VP-V/modules/input/capture/DeckLinkCapturePolicy.cpp",
+    "src/VP-V/modules/input/capture/DeckLinkCapturePolicy.h",
+    "src/VP-V/modules/input/capture/DeckLinkTranslatePolicy.cpp",
+    "src/VP-V/modules/input/capture/MagewellCapturePolicy.cpp",
+    "src/VP-V/modules/input/capture/tests/CapturePolicyTests.cpp",
+    "src/VideoProcessor-Lib/CaptureInput.h",
+    "src/VideoProcessor-Lib/blackmagic_decklink",
+    "src/VideoProcessor-Lib/magewell",
+    "src/VideoProcessor-Lib/video_frame_formatter",
+    "src/VideoProcessor-Lib/VideoConversionOverride.cpp"
+  ],
+  "forwarding_headers": [],
+  "components": {
+    "files": {
+      "required": [],
+      "optional": []
+    },
+    "hardware": {
+      "required": [
+        "capture card (DeckLink or Magewell) or a file source"
+      ],
+      "optional": [
+        "GPU for capture unpack (falls back to CPU 4:2:0)"
+      ]
+    },
+    "tools": [],
+    "config_keys": [
+      "capture_path",
+      "capture_upload",
+      "native_rgb_ingest"
+    ],
+    "upstream_modules": []
+  },
+  "fallback_when_missing": "A GPU unpack failure switches to the CPU formatters for the session; early upload unavailable takes the render upload (entry and releases: WP-4 / perf, FallbackCatalog::EarlyUpload).",
+  "fallback_entry": "capture GPU unpack: CPU formatters for the session: <error> | native RGB GPU unpack: CPU conversion to 10-bit 4:2:0 for the session: <error> | early upload: the render upload (<error>) | capture extension: capture routes off for this renderer (no extension slot): the CPU formatters and the render upload"
+}

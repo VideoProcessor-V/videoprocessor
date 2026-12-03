@@ -1,0 +1,567 @@
+#pragma once
+
+// Optical flow ahead of display (docs/VP-nvof-ahead.md; owner 2026-10-16: "start
+// working on the frame 4 or so ahead and save the vector sets ... always have to
+// default back to the original gpu path").
+//
+// The render loop hands this producer each queued source frame once, as soon as
+// it is in the look-ahead window (its luma through the analysis source - the
+// queued frame's own pixels, kept alive by the source's owner). A worker thread
+// makes the half-size 8-bit luma (the matcher's half size), uploads it on its own
+// D3D11 device on the render GPU, runs the NVIDIA optical-flow engine for each
+// consecutive pair (both directions, costs), reads the small flow fields back and
+// PUBLISHES them per pair into the P2 slot (VectorProducts.h: P2Slot, owned by the vector engine and
+// injected with SetSlot; this class owns no store of its own) under the continuity generation. The
+// de-judder reads its pair through the engine's P2View (no engine work at render time); a miss means
+// it takes the matcher path (P2m, shown as a fallback): this producer is the ONE NvOpticalFlow session
+// per device (SK-MV, doc 83: the de-judder opens none). Never waits: a
+// full queue drops the oldest submissions; three failures in a row stop the producer
+// and everything falls back - and (bug hunt 35 #1) it restarts itself with a back-off
+// (ProducerRecovery.h) on a fresh device while it is still wanted (not Stop()ped).
+// GetHealth() and FallbackCatalog::VectorProducer show the state.
+
+#include <VP-V/modules/input/source_analysis/VpvAnalysisLuma.h>
+#include <VP-V/core/P1SourceInterface.h>
+#include <VP-V/core/RobustStats.h>
+#include <VP-V/modules/input/source_analysis/lane/P1EngineHalf.h>
+#include <VP-V/modules/motion/estimation/MotionAhead.h>
+#include <VP-V/modules/motion/estimation/ProducerJobs.h>
+#include <VP-V/modules/motion/estimation/ProducerStages.h>
+#include <VP-V/modules/motion/estimation/EngineLumaRing.h>
+#include <VP-V/modules/motion/estimation/OpticalFlowTrust.h>
+#include <VP-V/modules/motion/estimation/VectorProducts.h>
+#include <VP-V/modules/motion/estimation/NvOpticalFlow.h>
+#include <VP-V/modules/motion/estimation/ProducerRecovery.h>
+#include <VP-V/modules/motion/estimation/OnDemandEstimate.h>
+#include <VP-V/modules/motion/estimation/R6LumaPass.h>
+#include <VP-V/modules/motion/estimation/R6PipelineOverlap.h>
+
+#include <d3d11.h>
+#include <atlbase.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace MotionAhead
+{
+	namespace OnDemand = ::VpMotion::OnDemand;   // W2-C5b: the on-demand request types (OnDemandEstimate.h)
+
+	// One pair's engine output: S10.5 vectors per 4x4 half-size pixels (the
+	// engine's R16G16_SINT layout, x then y), forward (from -> to) and backward,
+	// and the costs (higher = less sure).
+	struct Flow
+	{
+		int halfW = 0, halfH = 0;   // the half-size luma the flow is for
+		int gridW = 0, gridH = 0;   // (halfW + 3) / 4 x (halfH + 3) / 4
+		std::vector<int16_t> forward, backward;
+		std::vector<uint8_t> forwardCost, backwardCost;
+		// Planner Q1 (2026-10-16): the whole frame's motion from the engine's field, in the
+		// de-judder's D1 format - (x, y) in 1/8-size texels (one engine cell), z the
+		// ambiguity (< 0.9 = usable, as D1's best / second ratio), w = 1 - and the second
+		// motion layer (x, y, -, w = 1 when there is one), forward then backward. The
+		// de-judder takes them instead of its own global search when the pair came ahead.
+		float global[2][4] = {}, second[2][4] = {};
+		// W1-C3: global / second were worked out (FlowGlobals) and with which general_rate_fixes flag; a Flow built without them (a
+		// test, a replica) leaves globalSet false and every reader computes the vote itself, as before.
+		bool globalSet = false;
+		bool globalGeneral = true;
+		// The engine's extras as trust inputs (OpticalFlowTrust.h), worked out on the
+		// worker: the forward cost per de-judder block (blocks of kBlockPx half-size px,
+		// blocksX x blocksY) as a weight in [0, 1], and the engine's own forward/backward
+		// consistency error per cell (half-size px). Empty when the costs are missing:
+		// then the de-judder runs exactly as without them.
+		static constexpr int kBlockPx = 8;
+		int blocksX = 0, blocksY = 0;
+		std::vector<float> costWeight;
+		std::vector<float> fbError;
+		// R3 (direct photometric refinement of the camera fit): the pair's engine-size 8-bit luma (halfW x halfH, tightly packed), frame
+		// N-1 and N, shared with the neighbouring pairs (one copy per frame). Filled only while the camera fit consumes the stream
+		// (Producer::CameraConsumes); null otherwise, and then every reader behaves exactly as before.
+		std::shared_ptr<const std::vector<uint8_t>> lumaFrom, lumaTo; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
+	};
+	// FlowPtr (std::shared_ptr<const Flow>) is declared in VectorProducts.h.
+
+	// The whole frame's motion from one engine field (S10.5 half-size pixels per 4 x 4
+	// cell; costs higher = less sure): the most common vector (a 3 x 3 vote on a
+	// half-cell grid, refined by the mean of the cells within one cell of it), its share
+	// of the confident cells as the ambiguity, and the most common vector away from it as
+	// the second layer (when at least 10 % of the cells hold it).
+	// Fixed-constant batch B4 (2026-10-18, sweep #11, general_rate_fixes): the vote range (+-40
+	// texels: D1 searches +-32) as set up for a working picture of up to 2160 lines, by height
+	// above it (GeneralScale::AboveReference of the field's lines: 8 full-size lines per cell row).
+	constexpr int kFlowVoteRange = 40;
+	inline int FlowVoteRange(int gridH, bool general = true)
+	{
+		return GeneralScale::AboveReferencePixels(kFlowVoteRange, 8.0 * (std::max)(0, gridH), general);
+	}
+
+	// Exact half-away-from-zero S10.5 half-size px -> half-cell (1/8-size texel * 2) bin conversion:
+	// 1 half-cell = 32 (S10.5) * 4 (engine cell) / 2 = 64 = 1<<6 raw units; half-bin = 32. Bit-identical to std::lround(v / 64.0) for all int16_t.
+	inline int FlowGlobalBinOf(int16_t v) {
+		const int iv = static_cast<int>(v);
+		return iv >= 0 ? ((iv + 32) >> 6) : -((-iv + 32) >> 6);
+	}
+
+	// Out-of-line in MotionAheadProducer.cpp (keeps LVR.cpp TU free of the voting scratch body).
+	void FlowGlobal(const std::vector<int16_t>& vectors, const std::vector<uint8_t>& costs, int gridW, int gridH,
+		float global[4], float second[4], bool general = true);
+
+	// W1-C3: the pair's whole-frame motion both ways (Flow::global / second), worked out once on the producer's worker and flagged so
+	// readers (the FlowOf view: the camera ahead fit) take it instead of voting again.
+	void FlowGlobals(Flow& flow, bool general);
+
+	// The trust extras of one pair (Flow::costWeight, Flow::fbError) from its fields: the
+	// de-judder's blocks over the flow's half size, the forward cost normalised per block,
+	// the engine's own forward/backward error per cell. Either stays empty when its inputs
+	// are missing (no costs: an older driver, a field without them).
+	void FlowExtras(Flow& flow);
+
+	// 15b A6: persistent row pool and 8-bit engine half-luma live in the P1 lane owner (lane/P1EngineHalf.h).
+	using HalfLumaPool = VpLaneProducts::HalfLumaPool;
+	bool HalfLuma8(const VpvAnalysisLumaSource& source, std::vector<uint8_t>& out, int& halfW, int& halfH, HalfLumaPool* pool = nullptr); // PRECISION-OK NVOF-8BIT: thin forwarder to P1 lane owner ComputeEngine8Half
+
+	class Producer
+	{
+	public:
+		Producer();
+		~Producer();
+		Producer(const Producer&) = delete;
+		Producer& operator=(const Producer&) = delete;
+
+		// A device of its own on the render device's adapter, and the worker.
+		// False (Error()) when D3D11 or the adapter is not available; the engine
+		// itself is opened on the first frame (size known).
+		bool Start(ID3D11Device* renderDevice, NvOpticalFlow::Preset preset);
+		// SK-MV: the P2 slot this producer publishes its pairs into (the vector engine's; call before Start). The slot is
+		// cleared by Start, so the pairs of an older producer are never read as this one's. A producer without a slot makes a
+		// slot of its own at construction (a standalone producer in a test); the engine always injects its own.
+		void SetSlot(std::shared_ptr<VpMotion::P2Slot> target) { if (target) slot = std::move(target); }
+		std::shared_ptr<VpMotion::P2Slot> Slot() const { return slot; }
+		using ComputeStampFn = std::function<bool(uint64_t toSeq, VpIndicator::Stamp& out)>;
+		void SetComputeStampSource(ComputeStampFn fn);
+		void Stop();
+		bool Running() const { return running.load(std::memory_order_acquire); }
+		// The engine opened and ran at least one pair (the depth decision's "engine").
+		bool EngineReady() const { return engineReady.load(std::memory_order_acquire); }
+		std::string Error() const;
+
+		// From the render loop, each frame once, oldest first. `generation` is the
+		// continuity generation (a new one clears the store and the chain). breakBefore:
+		// this frame follows a break the sequence does not show (a missed-capture gap,
+		// a film update, a pulldown lock change): no pair with the previous submission
+		// (MotionValidity step 1 F), so the store holds only valid pairs.
+		void Submit(uint64_t sequence, uint64_t generation, const VpvAnalysisLumaSource& luma, bool breakBefore = false);
+		// The engine input size the de-judder searches at (its half size, or a
+		// quarter with the half-size inner matcher); 0 = the frame's half size.
+		void SetTargetSize(int w, int h) {
+			targetW.store(w, std::memory_order_release);
+			targetH.store(h, std::memory_order_release);
+		}
+		// L-B4 (a): the frame's P1 (the skeleton's half luma) is the source of the 8-bit engine luma, read through this reader
+		// (Acquire(kP1HalfLuma, seq, Cpu) from this thread); null / a miss = HalfLuma8, which reads the same shared luma plane
+		// (RGB and full range included: MAP-RGB-LUMA-PROXY, no private luma law). Any thread.
+		void SetP1Source(std::shared_ptr<VpSkeleton::IP1Source> source)
+		{
+			std::lock_guard<std::mutex> lock(p1Mutex);
+			p1Source = std::move(source);
+		}
+		uint64_t LastSubmitted() const { return lastSubmitted.load(std::memory_order_acquire); }
+		// Fixed-constant batch B3 (2026-10-18): the pending submissions follow the depth in use
+		// (MotionAhead::PendingJobsFor: 6 at the default depth, as before).
+		// B1 (2026-11-10): the walk hands over the LEAD (MotionAhead::LeadFor: every frame queued ahead, at least the depth) each pass;
+		// the capacity is sized for the larger of the two. Call chain, one thread (the render loop): SetDepth from
+		// VectorEngine::PlanProducer (VectorEngine.cpp, `motionProducer->SetDepth(ahead.configured)`; LibplaceboVideoRenderer.cpp
+		// :23172), SetLead from MotionAhead::CollectQueueAhead (MotionAheadWalk.h; renderer :31169, under m_queueMutex) every pass,
+		// before RunQueueWalk (renderer :31352) submits that pass's frames: the capacity always covers the frames handed over.
+		void SetDepth(int depth) {
+			pendingDepth.store(depth, std::memory_order_release);
+			UpdatePendingCapacity();
+		}
+		void SetLead(int lead) {
+			pendingLead.store(lead, std::memory_order_release);
+			UpdatePendingCapacity();
+		}
+		// Slice 16 D1 (refs/105 s3.4): measured source frame period in ms (0 = unknown -> no deadline, never skip).
+		void SetSourcePeriodMs(double periodMs) { sourcePeriodMs.store(periodMs > 0.0 && std::isfinite(periodMs) ? periodMs : 0.0, std::memory_order_release); }
+		double SourcePeriodMs() const { return sourcePeriodMs.load(std::memory_order_acquire); }
+		// Owner item 1 guard (105 O5): while any reader declares P2 history behind the render, do not skip late core pairs.
+		void SetHistoryBehindRender(bool needed) { historyBehindRender.store(needed, std::memory_order_release); }
+		bool HistoryBehindRender() const { return historyBehindRender.load(std::memory_order_acquire); }
+		size_t PendingCapacity() const { return maxPendingJobs.load(std::memory_order_acquire); }
+		// general_rate_fixes for the engine's global vote range (FlowVoteRange).
+		void SetGeneralRates(bool on) { generalRates.store(on, std::memory_order_release); }
+		// Camfix R1 (doc 103 s2: NVOF temporal-hint drift): the engine's temporal hints between consecutive pairs. Camera
+		// setting default OFF (owner 2026-11-12 04:52, doc 91 A/H, register 115 #40: camera hints off until R3); on = a continuous pair runs
+		// with the temporal hints, off = every pair runs with disableTemporalHints (NvOpticalFlow::Engine::Run continuous = false).
+		// A diagnostic switch for tests and A/B runs; the environment variable VP_NVOF_TEMPORAL_HINTS=1 turns it on at
+		// construction (no configuration key); Ctrl+I shows the opt-in. Both the scheduled and the on-demand path decide through
+		// HintsApply, so the shown state is the real one.
+		// Interim ruling (coordinator, delegated; owner confirms): "camera hints OFF" (register 115 #40). There are two settings:
+		// Camera (the camera-model fit, default OFF) and Other = everyday (default ON: hints off everywhere worsened slow pans, R1
+		// 120 px/s 59.94p bias +0.036 -> +0.464 px). The pair stream is computed ONCE and shared (rule 21), so the hint state is per
+		// STREAM, not per consumer: while the camera fit consumes the stream (SetCameraConsumes, set by VectorEngine each update) the
+		// Camera setting governs ALL pairs, de-judder, interpolation and every reuse consumer included; otherwise the Other setting
+		// does (audit 55ec5b497 MUST 1; Ctrl+I "nvof temporal hints" names the state in force and why). With the camera default OFF
+		// everyday viewing keeps hints ON. VP_NVOF_TEMPORAL_HINTS=1 turns the Camera setting on (the diagnostic opt-in); Other has no env.
+		enum class HintConsumer { Camera, Other };
+		void SetTemporalHints(HintConsumer who, bool on) { (who == HintConsumer::Camera ? hintsCamera : hintsOther).store(on, std::memory_order_release); }
+		bool TemporalHints(HintConsumer who) const { return (who == HintConsumer::Camera ? hintsCamera : hintsOther).load(std::memory_order_acquire); }
+		void SetCameraConsumes(bool on) { cameraConsumes.store(on, std::memory_order_release); }
+		bool CameraConsumes() const { return cameraConsumes.load(std::memory_order_acquire); }
+		// The hints state in force for the pairs now being made (what Ctrl+I shows and HintsApply uses).
+		bool HintsInForce() const
+		{
+			return temporalHintsForTest.load(std::memory_order_acquire) &&
+				TemporalHints(CameraConsumes() ? HintConsumer::Camera : HintConsumer::Other);
+		}
+		// The one snapshot Ctrl+I's "nvof temporal hints" entry is built from (VectorEngine; FallbackCatalog::NvofTemporalHints).
+		struct HintsState { bool cameraActive = false, inForce = true, cameraOn = false, otherOn = true; };
+		HintsState HintsShown() const
+		{
+			HintsState s;
+			s.cameraActive = CameraConsumes();
+			s.inForce = HintsInForce();
+			s.cameraOn = TemporalHints(HintConsumer::Camera);
+			s.otherOn = TemporalHints(HintConsumer::Other);
+			return s;
+		}
+		// The one decision both RunPair call sites use: hints only while in force AND the engine's last pair ended at this pair's first frame.
+		bool HintsApply(bool chainContinuous) const { return chainContinuous && HintsInForce(); }
+
+		// R6 (0a, default OFF): overlap CPU FlowGlobals + FlowExtras + P2Slot publish of pair N with LumaAtTarget(N+1) + NVOF Run(N+1)
+		// on a dedicated bounded FIFO extras thread. Off (default) = zero extra thread, exact synchronous path.
+		// Diagnostic env opt-in: VP_R6_ASYNC_EXTRAS=1. Visible via GetR6ExtrasStats() / R6StatusLine().
+		void SetR6AsyncExtras(bool on);
+		bool R6AsyncExtras() const;
+		R6::ExtrasStats GetR6ExtrasStats() const;
+		std::string R6StatusLine() const;
+
+		// W2-C5b: an ON-DEMAND pair for a render-time consumer (OnDemandEstimate.h). Any thread; never blocks on the worker:
+		// a pair already in the slot answers FromSlot at once (zero work); not running / stopping / restarting answers
+		// Unavailable; budgetMs <= 0 answers NoBudget; else the request is queued (at most OnDemand::Queue::kMaxPending; the
+		// oldest is answered Refused) and the worker answers it AFTER the waiting look-ahead (core) pairs and before any long
+		// pair (ProducerJobs.h: core > on-demand > long pair, register 115 #57). Adjacent pairs are also
+		// published into the P2 slot (compute once); gap pairs are returned only (P2 stays adjacency-only).
+		OnDemand::PairFuture Request(OnDemand::PairRequest request);
+		struct RequestStats
+		{
+			unsigned long long requests = 0, fromSlot = 0, ready = 0, late = 0, refused = 0, failed = 0, unavailable = 0, noBudget = 0;
+			unsigned long long chainRuns = 0, adoptRuns = 0, offChainRuns = 0;   // engine runs by OnDemand::Mode
+			// Audit fixes (W2-C5b stage 1): staleGeneration - answered Late, the stream moved to a newer generation after the
+			// request was issued (in `late` too); forcedOffChain - a request of a NEWER generation than the walk has reached ran
+			// off the chain (the walk owns the generation change); coreAheadOfRequests - look-ahead (core) pairs run while a
+			// request waited (the core-first order, ProducerJobs.h); droppedBehindRequests - look-ahead jobs dropped (Stats::dropped) while
+			// requests were being served; adoptLostPairs - walk pairs lost because an Adopt moved the chain past the walk's next
+			// frame (it re-seeds); hintsLost - walk pairs run without the temporal hints because a request run reset them.
+			unsigned long long staleGeneration = 0, forcedOffChain = 0, coreAheadOfRequests = 0, droppedBehindRequests = 0;
+			// staleJobs: look-ahead jobs of a generation older than one a no-walk request already started - skipped (re-check S1).
+			unsigned long long adoptLostPairs = 0, hintsLost = 0, staleJobs = 0;
+			// ringMisses: an engine-luma ring lookup/acquire failed, the walk pair's first frame included (cannot happen while the
+			// chain is valid; counted, logged, named in Error() and lastRingMiss; the Ctrl+I segment VectorEngine::ProducerStatusSegment).
+			unsigned long long ringMisses = 0;
+			std::string lastRingMiss;   // the last miss's words ("" = none)
+			// L-B4-P1-COUNTERS-NO-CONSUMER: frames whose engine luma came from the skeleton's P1 (p1Reads) and frames where a wired
+			// P1 reader missed (the frame's P1 not available at read, or a refused tap depth) so HalfLuma8 read it (p1OwnReads);
+			// shown by VectorEngine::ProducerStatusSegment and recorded in DiagnosticHistory when p1OwnReads changes.
+			unsigned long long p1Reads = 0, p1OwnReads = 0, p1Released = 0;
+			double lastQueuedMs = 0.0, lastRunMs = 0.0, runMsSum = 0.0;
+		};
+		// The walk counts as present while a job waits or one ran within this long (ms); a request then never moves the
+		// slot's generation (the walk owns it) - a newer-generation request runs off the chain instead.
+		enum : uint64_t { kWalkIdleMs = 1000 };
+		RequestStats GetRequestStats() const;
+
+		// W2-C5b test seam (OnDemandEstimateTests, CPU): a producer with no D3D11 device and no engine. The worker runs as
+		// usual (the same queue, priority and chain rules); a look-ahead job calls `job` and a request's engine run calls
+		// `request` (fill the Flow; false = the run failed). `lostPairStart` (optional) stands in for the engine-luma ring
+		// missing the walk pair's first frame (FindPairStart(...).Lost() in Process): true = lost for this job, which then takes
+		// Process's miss path (NoteRingMiss, no pair, the chain continues from this frame). Start() clears the seam.
+		struct TestEngine
+		{
+			std::function<bool(uint64_t sequence, uint64_t generation)> job;
+			std::function<bool(const OnDemand::PairRequest& request, OnDemand::Mode mode, Flow& flow)> request;
+			std::function<bool(uint64_t sequence, uint64_t generation)> lostPairStart;
+			std::function<void(uint64_t sequence, bool continuous)> onPairContinuous;
+		};
+		bool StartForTest(std::shared_ptr<TestEngine> engine);
+
+		// Reads of the slot this producer publishes into (for a standalone producer; the vector engine's consumers read
+		// through its P2View instead): the pair's flow if it is ready (a hit), else null (a miss).
+		FlowPtr Take(uint64_t from, uint64_t to) { return slot->Find(from, to); }
+		void Prune(uint64_t oldestNeeded) { slot->Prune(oldestNeeded); }
+		VpMotion::P2Slot::Stats StoreStats() const { return slot->GetStats(); }
+
+		// Slice 16 T0 (refs/105 s3.6 / s4 row 0): per-pair stage timings (ms) recorded into a 32-sample ring in Stats.
+		// engineMs is wall time (submit -> completion event: the OFA runs beside the graphics queue, NvOpticalFlow.cpp).
+		struct StageSample
+		{
+			double queueWaitMs = 0.0;
+			double lumaMs = 0.0;
+			double engineMs = 0.0;
+			double mapMs = 0.0;
+			double voteMs = 0.0;
+			double extrasMs = 0.0;
+			double submitToPublishMs = 0.0;
+			double serviceMs = 0.0;
+		};
+		static constexpr size_t kStageRingSize = 32;
+
+		// extrasMs: the trust extras of the last pair (global, cost, consistency) on the worker.
+		struct Stats
+		{
+			unsigned long long frames = 0, pairs = 0, dropped = 0, failures = 0, late = 0;
+			double lastPairMs = 0.0, lumaMs = 0.0, extrasMs = 0.0;
+			double pairMsSum = 0.0; /* SK-MV: the sum of all pair times, for the standing-cost line */
+			unsigned long long hintedPairs = 0; /* camfix R1: pairs run with temporal hints */
+			double serviceEmaMs = 0.0;   // Slice 16 D1: EMA of pair service time (ms)
+			double periodMs = 0.0;       // Slice 16 D1: last measured source period (ms; 0 = unknown)
+			bool behind = false;         // Slice 16 D1: sustained late > 0 with serviceEmaMs > periodMs
+			StageSample lastStage;
+			std::array<StageSample, kStageRingSize> stageRing{};
+			size_t stageCount = 0;
+			size_t stageNext = 0;
+
+			void RecordStage(const StageSample& sample);
+			double StagePercentile(double StageSample::*field, double pct) const;
+		};
+		Stats GetStats() const;
+
+		// Bug hunt 35 #1: the stop/restart state (FallbackCatalog::VectorProducer builds the entry).
+		struct Health
+		{
+			bool recovering = false;          // stopped, a restart is pending
+			unsigned stops = 0, restarts = 0; // this session
+			uint64_t retryInMs = 0;           // while recovering
+			std::string error;                // the failure that stopped it last
+		};
+		Health GetHealth() const;
+		// Test seam: the back-off waits (ms) are scaled by this divisor (1 = real time).
+		void SetRecoveryTimeDivisorForTest(unsigned divisor) { recoveryDivisor.store(divisor < 1 ? 1 : divisor, std::memory_order_release); }
+		// Test seam (slice 16 P3, 105 s3.7): allow disabling temporal hints to prove serial == pipelined identity with hints off.
+		void SetTemporalHintsForTest(bool enabled) { temporalHintsForTest.store(enabled, std::memory_order_release); }
+		// Test seam (CT-B3-SEAM): exercise the real 2-wide parallel VoteWorker + RunFlowGlobalsParallel path directly.
+		void RunFlowGlobalsParallelForTest(Flow& flow, bool general);
+
+	private:
+		struct Job
+		{
+			uint64_t sequence = 0, generation = 0;
+			VpvAnalysisLumaSource luma;
+			bool breakBefore = false;
+			std::chrono::steady_clock::time_point submitTime{};
+			std::chrono::steady_clock::time_point deadline{};
+		};
+		void Worker();
+		bool Process(const Job& job, bool& engineRan);
+		bool ProcessJobForTest(const Job& job);
+		// W2-C5b; false = an engine failure (counted like a job's). engineRan = the engine did work (only that resets the
+		// consecutive-failure count; a Late / FromSlot / nothing-to-run answer does not).
+		bool ProcessRequest(OnDemand::Pending& pending, bool& engineRan);
+		void NoteWalkJob(const Job& job);                 // W2-C5b: the walk's bookkeeping (adoptLostPairs, hintsLost, lastJobMs)
+		void NoteRingMiss(const char* what);              // ph1: counted, logged, named in Error(); called with the mutex NOT held
+		bool WalkActiveLocked() const;                    // W2-C5b, under mutex
+		void ReleaseStaleRequestTextures(int w, int h);   // W2-C5b: the off-chain textures go on an engine size change
+		void Answer(OnDemand::Pending& pending, OnDemand::PairResult result);
+		// The frame's 8-bit luma at the engine size (HalfLuma8, then the quarter step when the target asks for it).
+		// False = nothing to do: not a readable frame, or a size this producer does not make.
+		// GF-P4 MUST-12: privateSite names the U3 private-copy count, recorded only when the private HalfLuma8 ran.
+		bool LumaAtTarget(uint64_t sequence, const VpvAnalysisLumaSource& luma, std::vector<uint8_t>& buffer, int& w, int& h,
+			const char* privateSite);
+		// Slice 16 P2 (refs/105 s3.2): ENGINE submits NVOF + CopyResource + End(event) into one of kStagingSets
+		// sets; Map/Unmap run on ENGINE only once GetData(DONOTFLUSH) == S_OK, then the copied flow buffers ride
+		// BackQueue to BACK (parallel 2-wide FlowGlobal vote + FlowExtras + ordered P2 Publish / Request Answer).
+		enum : int { kStagingSets = 3 };
+		struct StagingSet
+		{
+			CComPtr<ID3D11Texture2D> flowRead[2];
+			CComPtr<ID3D11Texture2D> costRead[2];
+			CComPtr<ID3D11Query> eventQuery;
+			int halfW = 0, halfH = 0;
+			int lumaSlotA = EngineLumaRing::kNoSlot;
+			int lumaSlotB = EngineLumaRing::kNoSlot;
+			bool usesRequestTex = false;
+			uint64_t fromSeq = 0, toSeq = 0, generation = 0, epoch = 0;
+			bool isRequest = false;
+			bool publishToSlot = false;
+			bool forceOffChain = false;
+			bool generalRates = true;
+			bool hinted = false;
+			bool hasComputeStamp = false;
+			VpIndicator::Stamp computeStamp{};
+			std::shared_ptr<const std::vector<uint8_t>> lumaFrom, lumaTo; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
+			std::chrono::steady_clock::time_point submitTime{};
+			std::chrono::steady_clock::time_point workStartTime{};
+			double queueWaitMs = 0.0;
+			double lumaMs = 0.0;
+			OnDemand::Pending pendingRequest;
+			OnDemand::Clock::time_point requestTaken{};
+			double requestQueuedMs = 0.0;
+		};
+		struct BackItem
+		{
+			std::shared_ptr<Flow> flow;
+			uint64_t fromSeq = 0, toSeq = 0, generation = 0, epoch = 0;
+			bool isRequest = false;
+			bool publishToSlot = false;
+			bool forceOffChain = false;
+			bool generalRates = true;
+			bool hinted = false;
+			bool hasComputeStamp = false;
+			VpIndicator::Stamp computeStamp{};
+			std::chrono::steady_clock::time_point submitTime{};
+			std::chrono::steady_clock::time_point workStartTime{};
+			StageSample stage;
+			OnDemand::Pending pendingRequest;
+			OnDemand::Clock::time_point requestTaken{};
+			double requestQueuedMs = 0.0;
+
+			BackItem() = default;
+			BackItem(BackItem&& other) noexcept = default;
+			BackItem& operator=(BackItem&& other) noexcept = default;
+			BackItem(const BackItem&) = delete;
+			BackItem& operator=(const BackItem&) = delete;
+			~BackItem()
+			{
+				if (isRequest && pendingRequest.state && !pendingRequest.state->fulfilled.load(std::memory_order_acquire))
+				{
+					OnDemand::PairResult dropped;
+					dropped.status = OnDemand::Status::Unavailable;
+					dropped.queuedMs = requestQueuedMs;
+					OnDemand::Fulfil(*pendingRequest.state, std::move(dropped));
+				}
+			}
+		};
+
+		void StartPipelineThreads();
+		void StopPipelineThreads();
+		void EnsureR6ExtrasWorkerStarted();
+		void FlushR6ExtrasIfStarted();
+		void BackWorker();
+		void VoteWorker();
+		void RunFlowGlobalsParallel(Flow& flow, bool general);
+		// Non-blocking poll of oldest Submitted staging sets; maps any whose event signalled S_OK and pushes to BACK.
+		// Returns false on a D3D11 map/query failure.
+		bool PollReadyStagingSets(bool& anyCompleted);
+		// Wait until a specific staging slot (or all in-flight slots when targetSlot == -1) completes.
+		// If discard is true, completed sets are discarded rather than mapped/forwarded (Stop/recovery).
+		bool DrainStagingSets(bool discard, int targetSlot = -1);
+		bool WaitForLumaSlotFree(int lumaSlot);
+		bool WaitForRequestTexFree();
+		bool SubmitPairAsync(ID3D11Texture2D* a, ID3D11Texture2D* b, int halfW, int halfH, bool continuous, uint64_t timedSequence,
+			bool& ran, int& outSetIndex);
+		bool MapAndForwardStagingSet(int setIndex, double engineMs);
+		void ReleaseStagingSetMeta(int setIndex);
+		void FailStagingSetRequest(int setIndex, OnDemand::Status status);
+		bool EnsureRequestTextures(int w, int h);   // W2-C5b: the off-chain pair (made on first use; its own VRAM declaration)
+		void ReleaseRequestTextures();
+		bool EnsureSize(int halfW, int halfH);
+		void ReleaseEngine();
+		bool CreateDevice(std::string& why);
+		// Failure accounting + 3-strike device-lost recovery (called on ENGINE with mutex held).
+		// Returns false if stopping became true during recovery so Worker() exits cleanly.
+		bool HandleEngineFailureLocked(std::unique_lock<std::mutex>& lock);
+		static uint64_t NowMs();
+
+		mutable std::mutex mutex;
+		std::condition_variable wake;
+		unsigned consecutiveFailures = 0;   // under mutex
+		std::deque<Job> jobs;
+		OnDemand::Queue requests;           // W2-C5b, under mutex: taken after waiting `jobs` (core first, ProducerJobs.h)
+		RequestStats requestStats;          // under mutex
+		std::atomic<unsigned long long> p1ReadCount{ 0 }, p1OwnReadCount{ 0 }, p1ReleasedCount;   // LumaAtTarget (any caller, mutex may be held); folded into RequestStats by GetRequestStats
+		bool requestRunning = false;        // W2-C5b, under mutex: the worker is serving a request now
+		bool requestOwnsGeneration = false; // W2-C5b, worker only: a no-walk request set the slot's generation (no job since)
+		uint64_t lastJobMs = 0;             // W2-C5b, under mutex: NowMs() of the last look-ahead job (0 = none yet)
+		bool adoptOverWalk = false;         // W2-C5b, worker only: an Adopt moved the chain while the walk was present
+		bool requestResetHints = false;     // W2-C5b, worker only: a request run reset the temporal hints
+		std::shared_ptr<TestEngine> testEngine;   // W2-C5b test seam (set before the worker starts)
+		bool stopping = false;
+		std::thread worker;
+		std::atomic<bool> running{ false }, engineReady{ false }, stoppingAtomic;
+		std::atomic<uint64_t> lastSubmitted{ 0 };
+		std::atomic<size_t> maxPendingJobs{ 6 };
+		std::atomic<int> pendingDepth{ 0 }, pendingLead{ 0 };   // B1: the inputs of maxPendingJobs
+		std::atomic<double> sourcePeriodMs{ 0.0 };              // D1: measured source frame period in ms (0 = unknown)
+		std::atomic<bool> historyBehindRender{ false };         // D1 owner guard: keep computing late pairs for backward P2 readers
+		unsigned onTimeRecoveryRun = 0;                         // under mutex: consecutive on-time pairs to clear `stats.behind`
+		void UpdateBehindLocked(bool wasLate, double serviceMs);
+		void UpdatePendingCapacity()
+		{
+			const int d = pendingDepth.load(std::memory_order_acquire), l = pendingLead.load(std::memory_order_acquire);
+			maxPendingJobs.store(PendingJobsFor(d > l ? d : l), std::memory_order_release);
+		}
+		std::atomic<bool> generalRates{ true };
+		std::atomic<bool> hintsCamera{ false };   // camfix R1 (SetTemporalHints, Camera): owner 04:52, default OFF
+		std::atomic<bool> hintsOther{ true };     // camfix R1 (SetTemporalHints, Other): the everyday setting (default ON); governs the shared stream while the camera fit is inactive
+		std::atomic<bool> cameraConsumes{ false };   // the camera fit consumes the pair stream (VectorEngine, each update)
+		std::atomic<bool> r6AsyncExtras{ false };    // R6 (0a) opt-in: overlap CPU extras with next NVOF pair (default OFF)
+		R6::ExtrasWorker r6ExtrasWorker;             // started lazily only when r6AsyncExtras is true
+		std::atomic<bool> r6WorkerStarted{ false };  // fast atomic gate: avoids locking r6ExtrasWorker when default OFF
+		std::atomic<uint64_t> r6AsyncPublished{ 0 }; // monotonic count incremented on async worker thread before P2 publish
+		std::atomic<int> targetW{ 0 }, targetH{ 0 };
+		std::mutex p1Mutex;                                 // guards p1Source (set from the render thread, read by the worker)
+		std::shared_ptr<VpSkeleton::IP1Source> p1Source;
+		mutable std::mutex computeStampMutex;               // B6 M-2: held across computeStampFn call so SetComputeStampSource(nullptr) barriers in-flight worker calls on teardown
+		ComputeStampFn computeStampFn;
+		bool CaptureComputeStamp(uint64_t toSeq, VpIndicator::Stamp& out) const;
+		std::vector<uint8_t> quarterBuffer;
+		std::string error;
+		Stats stats;
+		ProducerRecovery recovery;          // under mutex
+		std::string stopError;              // under mutex: the error that caused the last stop
+		std::atomic<unsigned> recoveryDivisor{ 1 };
+		std::atomic<bool> temporalHintsForTest{ true };
+		CComPtr<IDXGIAdapter> renderAdapter;   // the render GPU (set in Start, read by the worker)
+
+		// Worker side.
+		CComPtr<ID3D11Device> device;
+		CComPtr<ID3D11DeviceContext> context;
+		NvOpticalFlow::Preset preset = NvOpticalFlow::Preset::Medium;
+		std::unique_ptr<NvOpticalFlow::Engine> engine;
+		int sizeW = 0, sizeH = 0;
+		// 105 s3.5: the engine-luma ring replaces the previous / current ping-pong: kLumaRingSlots textures, frames held by key
+		// (generation, sequence). The ring never sizes from the lead; 3 = N-1, N, N+1 (fits inside the 4-6 ahead cap).
+		enum : int { kLumaRingSlots = 3 };
+		CComPtr<ID3D11Texture2D> lumaTex[kLumaRingSlots];
+		EngineLumaRing lumaRing{ kLumaRingSlots, 0 };
+		CComPtr<ID3D11Texture2D> flowTex[2], costTex[2];
+		StagingSet stagingSets[kStagingSets];
+		Pipeline::StagingRing<kStagingSets> stagingRing;
+		Pipeline::BackQueue<BackItem> backQueue{ 8 };
+		Pipeline::OrderedPublishGate publishGate;
+		std::thread backThread;
+		// Persistent 2nd vote thread: BACK runs forward FlowGlobal while voteThread runs backward FlowGlobal in parallel.
+		std::mutex voteMutex;
+		std::condition_variable voteWorkCv;
+		std::condition_variable voteDoneCv;
+		std::thread voteThread;
+		Flow* voteFlow = nullptr;
+		bool voteGeneral = true;
+		bool votePending = false;
+		bool voteStop = false;
+		HalfLumaPool frontPool;
+		bool havePrevious = false;
+		uint64_t previousSequence = 0, previousGeneration = 0;
+		uint64_t hintSequence = UINT64_MAX, hintGeneration = 0;   // the "to" frame of the engine's last pair
+		std::vector<uint8_t> lumaBuffer;
+		std::shared_ptr<const std::vector<uint8_t>> previousLuma;   // R3: frame previousSequence's engine luma (a copy, only while the camera consumes the stream) // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
+		std::vector<uint8_t> testPrevLuma;          // CPU test-seam previous half-luma for deterministic synthetic Flow // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma test buffer
+		int testPrevHalfW = 0, testPrevHalfH = 0;
+		std::vector<uint8_t> requestLumaBuffer;   // W2-C5b: a request's `from` frame (Adopt / OffChain)
+		CComPtr<ID3D11Texture2D> requestTex[2];   // W2-C5b: the off-chain pair (from, to); empty until an OffChain request
+		int requestTexW = 0, requestTexH = 0;
+		std::shared_ptr<VpMotion::P2Slot> slot{ std::make_shared<VpMotion::P2Slot>(MotionAhead::kP2RingPairs) };   // published into (SetSlot injects the engine's)
+	};
+}

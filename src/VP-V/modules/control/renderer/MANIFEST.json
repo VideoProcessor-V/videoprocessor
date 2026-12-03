@@ -1,0 +1,32 @@
+{
+  "schema": "vp-module-manifest/1",
+  "slot": "control.renderer",
+  "unit": "control",
+  "order": 945,
+  "status": "draft",
+  "successor_of": "control.diagnostics",
+  "draft_note": "Not a pipeline slot: Stage B1 VP-V renderer subclass (Vpv::Renderer : LibplaceboVideoRenderer) and Vpv::HostAccess seam (refs/112 P2/P3).",
+  "code_location": "src/VP-V/modules/control/renderer (this folder) + src/VP-V/host/LvrHostAccess.inl",
+  "live_files": [
+    "src/VP-V/modules/control/renderer/VpvHostAccess.h",
+    "src/VP-V/modules/control/renderer/VpvRenderer.h",
+    "src/VP-V/modules/control/renderer/VpvRendererFactory.h",
+    "src/VP-V/modules/control/renderer/VpvRenderer.cpp",
+    "src/VP-V/modules/control/renderer/README.md"
+  ],
+  "components": {
+    "files": {
+      "required": [],
+      "optional": []
+    },
+    "hardware": {
+      "required": [],
+      "optional": []
+    },
+    "tools": [],
+    "config_keys": [],
+    "upstream_modules": []
+  },
+  "fallback_when_missing": "Factory returns nullptr when the host did not attach with kVpvExtensionAbi.",
+  "fallback_entry": "VP Renderer factory refused: the host did not attach with the VP-V extension ABI"
+}

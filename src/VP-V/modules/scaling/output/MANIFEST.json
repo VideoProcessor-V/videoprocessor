@@ -1,0 +1,81 @@
+{
+  "schema": "vp-module-manifest/1",
+  "slot": "scaling.output",
+  "unit": "scaling",
+  "order": 160,
+  "status": "partial",
+  "code_location": "migrated",
+  "live_files": [
+    "src/VP-V/modules/scaling/output/AdaptiveDownscale.cpp",
+    "src/VP-V/modules/scaling/output/AdaptiveDownscale.h",
+    "src/VP-V/modules/scaling/output/AdaptiveDownscaleCut.h",
+    "src/VP-V/modules/scaling/output/DownscaleLight.h",
+    "shaders/SSimDownscaler.glsl",
+    "shaders/SSimSuperRes.glsl",
+    "src/VP-V/modules/scaling/output/AdaptiveDownscaleStage.h",
+    "src/VP-V/modules/scaling/output/PicturePrecision.h",
+    "src/VP-V/modules/scaling/output/AdaptiveDownscaleStage.cpp",
+    "src/VP-V/modules/scaling/output/NlsMaskMapping.h",
+    "src/VP-V/modules/scaling/output/EdgeMapStageOrdinal.h",
+    "src/VP-V/modules/scaling/output/MeasureEdgeMap.h",
+    "src/VP-V/modules/scaling/output/tests/ResidualHoldHookTests.cpp"
+  ],
+  "forwarding_headers": [],
+  "components": {
+    "files": {
+      "required": [
+        "shaders/SSimDownscaler.glsl",
+        "shaders/SSimSuperRes.glsl"
+      ],
+      "optional": []
+    },
+    "hardware": {
+      "required": [],
+      "optional": []
+    },
+    "tools": [],
+    "config_keys": [
+      "adaptive_chroma_ssim",
+      "adaptive_downscale",
+      "adaptive_edge_hi",
+      "adaptive_edge_lo",
+      "adaptive_faithful",
+      "adaptive_grain_floor",
+      "adaptive_grain_hi",
+      "adaptive_grain_lo",
+      "adaptive_grain_map",
+      "adaptive_grain_map_smooth_ms",
+      "adaptive_grain_shadow_bias",
+      "adaptive_grain_smooth_ms",
+      "adaptive_motion",
+      "adaptive_motion_floor",
+      "adaptive_motion_smooth_ms",
+      "adaptive_motion_speed_hi",
+      "adaptive_motion_speed_lo",
+      "adaptive_upscale",
+      "adaptive_upscale_superres_scale",
+      "adaptive_upscale_w_base",
+      "adaptive_w_base",
+      "cnn_residual_stabilise",
+      "downscale_light",
+      "fbo_float32",
+      "hybrid_refine_d",
+      "residual_stabilise_grain_guard",
+      "sharp_residual_stabilise",
+      "ssim_bitrate_aware",
+      "ssim_bitrate_floor",
+      "ssim_residual_stabilise",
+      "upscale_light",
+      "upscale_safe",
+      "upscale_sharp",
+      "upscale_sharp_antiring"
+    ],
+    "upstream_modules": [
+      "scaling.chroma_upscale",
+      "motion.consumers",
+      "scaling.geometry"
+    ]
+  },
+  "fallback_when_missing": "SSimDownscaler missing while adaptive_downscale is on, or a GPU failure of the blend (FallbackCatalog::OutputScaling).",
+  "fallback_entry": "output scaling: libplacebo downscaler (SSimDownscaler not in the shader list) | plain SSIM (adaptive downscale failed on the GPU)"
+}

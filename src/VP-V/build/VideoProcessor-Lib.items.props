@@ -1,0 +1,384 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Copyright(C) 2026 VP-V contributors
+  SPDX-License-Identifier: GPL-3.0-only
+  VP-V items for VideoProcessor-Lib; maintained by tools/m2/move_project_items.py;
+  Include paths are relative to the importing project's directory (MSBuild resolves item paths
+  against the project).
+-->
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <ClInclude Include="..\VP-V\modules\drive\led_compensation\LedDriveConfig.h" />
+    <ClInclude Include="..\VP-V\modules\colour\appearance\AmbientState.h" />
+    <ClInclude Include="..\VP-V\modules\colour\appearance\AmbientConfig.h" />
+    <ClInclude Include="..\VP-V\modules\colour\appearance\AmbientSensor.h" />
+    <ClInclude Include="..\VP-V\modules\drive\projector_control\SerialPort.h" />
+    <ClInclude Include="..\VP-V\modules\drive\projector_control\ProjectorDriver.h" />
+    <ClInclude Include="..\VP-V\modules\drive\projector_control\LedShutdownRestore.h" />
+    <ClInclude Include="..\VP-V\modules\drive\projector_control\BarcoAsciiDriver.h" />
+    <ClInclude Include="..\VP-V\modules\drive\projector_control\LedClock.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\pattern_lib\ColorMath.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\pattern_lib\PatternPlan.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\calibration\DisplayModel.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\calibration\LedCharacterize.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\calibration\CalibrationOutputs.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\calibration\SimulatedDisplay.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\calibration\SimulatedMeter.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\calibration\CalibrationConfig.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\calibration\MeterCatalog.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\calibration\Spotread.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\calibration\Terminal.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\calibration\ArgyllInstall.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\pattern_lib\CalibrationPattern.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\pattern_lib\PatternCodes.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\calibration\Meter.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\calibration\CalibrationRun.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\calibration\CalibrationSession.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\calibration\CalibrationSimulation.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\calibration\CalibrationController.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\calibration\CalibrationRunBase.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\calibration\LedRun.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\calibration\AmbientCheck.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\calibration\HdrVerify.h" />
+    <ClInclude Include="..\VP-V\modules\output\calibration_lut\calibration\TranscriptRecorder.h" />
+    <ClInclude Include="..\VP-V\modules\drive\led_compensation\LedController.h" />
+    <ClInclude Include="..\VP-V\modules\drive\led_measure\LedMeasurement.h" />
+    <ClInclude Include="..\VP-V\modules\drive\led_measure\SourceStatsDisplay.h" />
+    <ClInclude Include="..\VP-V\modules\drive\led_measure\FrameStats.h" />
+    <ClInclude Include="..\VP-V\modules\drive\led_compensation\LedDriveModule.h" />
+    <ClInclude Include="..\VP-V\modules\drive\led_measure\LedMeasurementHook.h" />
+    <ClInclude Include="..\VP-V\modules\drive\led_measure\LedLookahead.h" />
+    <ClInclude Include="..\VP-V\modules\input\source_analysis\VpFrameAnalysis.h" />
+    <ClInclude Include="..\VP-V\modules\input\source_analysis\VpFrameAnalysisHost.h" />
+    <ClInclude Include="..\VP-V\modules\input\source_analysis\SceneDetector12.h" />
+    <ClInclude Include="..\VP-V\core\FrameAnalysisStore.h" />
+    <ClInclude Include="..\VP-V\core\ResyncCause.h" />
+    <ClInclude Include="..\VP-V\core\Indicator.h" />
+    <ClInclude Include="..\VP-V\core\Ancestry.h" />
+    <ClInclude Include="..\VP-V\core\OnePole.h" />
+    <ClInclude Include="..\VP-V\core\RobustStats.h" />
+    <ClInclude Include="..\VP-V\core\RobustStatsShaders.h" />
+    <ClInclude Include="..\VP-V\core\Ramp.h" />
+    <ClInclude Include="..\VP-V\core\LumaWeights.h" />
+    <ClInclude Include="..\VP-V\core\ActivityToastModel.h" />
+    <ClInclude Include="..\VP-V\modules\drive\led_compensation\LedRawTransfer.h" />
+    <ClInclude Include="..\VP-V\modules\drive\projector_control\LedDriveArbiter.h" />
+    <ClInclude Include="..\VP-V\modules\drive\led_compensation\LedDriveHoldover.h" />
+    <ClInclude Include="..\VP-V\modules\drive\led_compensation\DynamicDriveHost.h" />
+    <ClInclude Include="..\VP-V\modules\drive\led_compensation\DynamicDriveFrame.h" />
+    <ClInclude Include="..\VP-V\modules\input\capture\filesource\FileHost.h" />
+    <ClInclude Include="..\VP-V\modules\input\capture\filesource\FileHostSettings.h" />
+    <ClInclude Include="..\VP-V\core\lib\SourceRuleVariable.h" />
+    <ClInclude Include="..\VP-V\core\lib\QueuedFrameStatistics.h" />
+    <ClInclude Include="..\VP-V\modules\control\diagnostics\CrashState.h" />
+    <ClInclude Include="..\VP-V\modules\control\diagnostics\DiagnosticHistory.h" />
+    <ClInclude Include="..\VP-V\modules\control\diagnostics\LogRollover.h" />
+    <ClInclude Include="..\VP-V\modules\control\diagnostics\DiagnosticsAdapter.h" />
+    <ClInclude Include="..\VP-V\modules\control\diagnostics\DiagnosticsReportRun.h" />
+    <ClInclude Include="..\VP-V\modules\control\diagnostics\RendererDiagnosticCodes.h" />
+    <ClInclude Include="..\VP-V\modules\control\diagnostics\StateReport.h" />
+    <ClInclude Include="..\VP-V\modules\control\diagnostics\StateReportSettings.h" />
+    <ClInclude Include="..\VP-V\modules\control\diagnostics\StatusExtension.h" />
+    <ClInclude Include="..\VP-V\modules\control\diagnostics\StoreZipWriter.h" />
+    <ClInclude Include="..\VP-V\abi\VpBuildIdentity.h" />
+    <ClInclude Include="..\VP-V\abi\VpvPluginGuard.h" />
+    <ClInclude Include="..\VP-V\core\lib\CaptureDisplayFixes.h" />
+    <ClInclude Include="..\VP-V\core\lib\CaptureStatePolicy.h" />
+    <ClInclude Include="..\VP-V\core\lib\SceneDescriptor.h" />
+    <ClInclude Include="..\VP-V\core\lib\IntentDescriptor.h" />
+    <ClInclude Include="..\VP-V\core\lib\FileFrameTiming.h" />
+    <ClInclude Include="..\VP-V\modules\input\capture\filesource\RationalRate.h" />
+    <ClInclude Include="..\VP-V\modules\input\capture\filesource\FileClockMapper.h" />
+    <ClInclude Include="..\VP-V\modules\input\capture\filesource\FilePlaybackState.h" />
+    <ClInclude Include="..\VP-V\modules\input\capture\filesource\FileMediaTypeAdapter.h" />
+    <ClInclude Include="..\VP-V\modules\input\capture\filesource\FileSideData.h" />
+    <ClInclude Include="..\VP-V\core\lib\ContentClassifier.h" />
+    <ClInclude Include="..\VP-V\core\lib\ContentIntentObserver.h" />
+    <ClInclude Include="..\VP-V\core\lib\MotionIntent.h" />
+    <ClInclude Include="..\VP-V\core\lib\IntentInterpreterObserver.h" />
+    <ClInclude Include="..\VP-V\core\lib\IntentInterpreterSupport.h" />
+    <ClInclude Include="..\VP-V\modules\input\queue_timing\QueueLookahead.h" />
+    <ClInclude Include="..\VP-V\modules\colour\display_mapping\AmbientAdaptation.h" />
+    <ClInclude Include="..\VP-V\core\lib\BlackIntent.h" />
+    <ClInclude Include="..\VP-V\core\lib\DisplayIntent.h" />
+    <ClInclude Include="..\VP-V\core\lib\DisplayProfile.h" />
+    <ClInclude Include="..\VP-V\core\lib\MappingPolicy.h" />
+    <ClInclude Include="..\VP-V\core\lib\GuiLifecyclePolicy.h" />
+    <ClInclude Include="..\VP-V\modules\input\signal\HdrInference.h" />
+    <ClInclude Include="..\VP-V\modules\input\source_analysis\SourceResolutionDetector.h" />
+    <ClInclude Include="..\VP-V\modules\input\source_analysis\regions\CodingEvidence.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\VectorStore.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\MotionValidity.h" />
+    <ClInclude Include="..\VP-V\modules\motion\consumers\InterpolationPolicy.h" />
+    <ClInclude Include="..\VP-V\modules\motion\consumers\FrameInterpolator.h" />
+    <ClInclude Include="..\VP-V\modules\motion\consumers\InterpolationTimeline.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\MotionEngineIdle.h" />
+    <ClInclude Include="..\VP-V\core\vprenderer\CaptureTimestampGap.h" />
+    <ClInclude Include="..\VP-V\core\vprenderer\DisplayRateHold.h" />
+    <ClInclude Include="..\VP-V\modules\input\capture\UploadReuse.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\MotionAhead.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\ProducerStages.h" />
+    <ClInclude Include="..\VP-V\modules\control\config\VpvProfileQueueAdvice.h" />
+    <ClInclude Include="..\VP-V\core\lib\GeneralRate.h" />
+    <ClInclude Include="..\VP-V\core\lib\GeneralRateLog.h" />
+    <ClInclude Include="..\VP-V\core\lib\RefreshKey.h" />
+    <ClInclude Include="..\VP-V\modules\input\queue_timing\DirectShowRatePolicy.h" />
+    <ClInclude Include="..\VP-V\modules\scaling\rebase\KernelInverse.h" />
+    <ClInclude Include="..\VP-V\modules\scaling\rebase\RebaseOwnerFills.h" />
+    <ClInclude Include="..\VP-V\modules\input\signal\DolbyVisionTunnelGate.h" />
+    <ClInclude Include="..\VP-V\core\lib\DolbyVisionTunnelPresentation.h" />
+    <ClInclude Include="..\VP-V\modules\input\signal\HdrInferenceSignalBuilder.h" />
+    <ClInclude Include="..\VP-V\modules\input\signal\DolbyVisionTunnelHandoff.h" />
+    <ClInclude Include="..\VP-V\modules\input\signal\DolbyVisionMetadataExtension.h" />
+    <ClInclude Include="..\VP-V\modules\input\signal\DvFidelityMetadata.h" />
+    <ClInclude Include="..\VP-V\modules\input\signal\DvFidelitySwitches.h" />
+    <ClInclude Include="..\VP-V\modules\input\signal\VpvDolbyVisionTunnelFormatter.h" />
+    <ClInclude Include="..\VP-V\core\lib\ShortcutDefaults.h" />
+    <ClInclude Include="..\VP-V\core\lib\ShortcutChord.h" />
+    <ClInclude Include="..\VP-V\core\lib\SessionEndShutdown.h" />
+    <ClInclude Include="..\VP-V\core\lib\LldvStaticMetadata.h" />
+    <ClInclude Include="..\VP-V\modules\control\diagnostics\RawCaptureRecorder.h" />
+    <ClInclude Include="..\VP-V\modules\control\diagnostics\RawCaptureCorpus.h" />
+    <ClInclude Include="..\VP-V\modules\input\signal\dv_loopback\DvTunnelPacker.h" />
+    <ClInclude Include="..\VP-V\modules\input\signal\dv_loopback\DvCaptureContainer.h" />
+    <ClInclude Include="..\VP-V\modules\input\signal\dv_loopback\DvLoopbackPattern.h" />
+    <ClInclude Include="..\VP-V\modules\input\signal\dv_loopback\DvMetadataModel.h" />
+    <ClInclude Include="..\VP-V\modules\input\signal\dv_loopback\DvLoopbackAnalyzer.h" />
+    <ClInclude Include="..\VP-V\modules\input\signal\dv_loopback\DvSimulatedLoop.h" />
+    <ClInclude Include="..\VP-V\modules\input\signal\dv_loopback\DvLoopbackHarness.h" />
+    <ClInclude Include="..\VP-V\modules\input\capture\CTwoPlane420VideoFrameFormatter.h" />
+    <ClInclude Include="..\VP-V\core\vprenderer\FileFrameClock.h" />
+    <ClInclude Include="..\VP-V\core\vprenderer\FileFrameSlotGate.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="..\VP-V\modules\control\config\VpvProfileQueueAdvice.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\config\VpvRetiredKeys.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\control\config\VpvProfileOverridePolicy.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\config\TargetShaderPolicy.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\queue_timing\DirectShowRatePolicy.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\input\signal\DisplayModeRateLog.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\signal\TwoPlane420Layout.cpp" />
+    <ClCompile Include="..\VP-V\core\AtomicFileFlush.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\output\presentation\DisplayTopologyPolicy.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\config\VpvSchemaValidation.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\control\config\VpvSidecarConfig.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\drive\led_compensation\LedDriveConfig.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\core\RunningPathway.cpp" />
+    <ClCompile Include="..\VP-V\core\SaturatingMulDiv.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\core\RateBounds.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\core\RendererRetryPolicy.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\input\queue_timing\QueueHardCapacity.cpp" />
+    <ClCompile Include="..\VP-V\core\FallbackStatus.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\core\FallbackCatalog.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\core\ActivityToastModel.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\control\diagnostics\DiagnosticOverrides.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\output\presentation\RenderAheadPolicy.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\core\ProductSlots.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\core\SkeletonAcquire.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\input\source_analysis\events\shared\CutFadeJudge.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\input\source_analysis\lane\shared\SourceStats.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\control\skeleton\SceneRecordReader.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\input\capture\CaptureDisplayFixes.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\queue_timing\QueueLookahead.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\queue_timing\PulldownDetector.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\input\queue_timing\VpFixedBudgetPolicy.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\diagnostics\CrashState.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\diagnostics\LogRollover.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\diagnostics\StateReport.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\diagnostics\StatusExtension.cpp" />
+    <ClCompile Include="..\VP-V\abi\VpBuildIdentity.cpp" />
+    <ClCompile Include="..\VP-V\abi\VpvPluginGuard.cpp" />
+    <ClCompile Include="..\VP-V\modules\drive\projector_control\SerialPort.cpp" />
+    <ClCompile Include="..\VP-V\modules\colour\appearance\AmbientSensor.cpp" />
+    <ClCompile Include="..\VP-V\modules\drive\projector_control\ProjectorDriver.cpp" />
+    <ClCompile Include="..\VP-V\modules\drive\projector_control\BarcoAsciiDriver.cpp" />
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\CalibrationLutHostPolicy.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\pattern_lib\ColorMath.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\pattern_lib\PatternPlan.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\calibration\DisplayModel.cpp" />
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\calibration\LedCharacterize.cpp" />
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\calibration\CalibrationOutputs.cpp" />
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\calibration\SimulatedDisplay.cpp" />
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\calibration\SimulatedMeter.cpp" />
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\calibration\MeterCatalog.cpp" />
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\calibration\Spotread.cpp" />
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\calibration\ConPtyTerminal.cpp" />
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\calibration\ArgyllInstall.cpp" />
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\pattern_lib\PatternCodes.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\calibration\Meter.cpp" />
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\calibration\CalibrationRun.cpp" />
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\calibration\CalibrationSession.cpp" />
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\calibration\CalibrationSimulation.cpp" />
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\calibration\CalibrationController.cpp" />
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\calibration\CalibrationRunBase.cpp" />
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\calibration\LedRun.cpp" />
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\calibration\AmbientCheck.cpp" />
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\calibration\HdrVerify.cpp" />
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\calibration\TranscriptRecorder.cpp" />
+    <ClCompile Include="..\VP-V\modules\drive\led_compensation\LedController.cpp" />
+    <ClCompile Include="..\VP-V\modules\drive\led_measure\LedMeasurement.cpp" />
+    <ClCompile Include="..\VP-V\modules\drive\led_compensation\LedDriveModule.cpp" />
+    <ClCompile Include="..\VP-V\modules\drive\projector_control\ConnectionTest.cpp" />
+    <ClCompile Include="..\VP-V\modules\drive\led_measure\LedLookahead.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\source_analysis\VpFrameAnalysis.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\source_analysis\AnalysisLumaRowDecoder.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\source_analysis\SceneDetector12.cpp" />
+    <ClCompile Include="..\VP-V\modules\drive\projector_control\LedDriveArbiter.cpp" />
+    <ClCompile Include="..\VP-V\modules\drive\led_compensation\LedDriveHoldover.cpp" />
+    <ClCompile Include="..\VP-V\modules\drive\led_compensation\DynamicDriveHost.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\capture\filesource\FileHost.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\capture\filesource\FileSideData.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\signal\HdrInference.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\signal\CaptureColorimetry.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\queue_timing\AlphaArrivalRate.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\input\source_analysis\SourceResolutionDetector.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\source_analysis\regions\CodingEvidence.cpp" />
+    <ClCompile Include="..\VP-V\modules\scaling\rebase\KernelInverse.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\signal\dv_loopback\DvLoopbackAnalyzer.cpp" />
+    <ClCompile Include="..\VP-V\modules\control\diagnostics\RawCaptureRecorder.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\capture\CTwoPlane420VideoFrameFormatter.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\capture\DeckLinkCapturePolicy.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\capture\DeckLinkTranslatePolicy.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\capture\MagewellCapturePolicy.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\signal\VpvDolbyVisionTunnelFormatter.cpp" />
+    <ClCompile Include="..\VP-V\modules\colour\display_mapping\DvFidelity.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\input\signal\VpvDolbyVisionTunnelFormatter.AVX2.cpp">
+      <EnableEnhancedInstructionSet>AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
+      <WholeProgramOptimization>false</WholeProgramOptimization>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <!-- Fast Objects M9 -->
+    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectResidualRef.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTrajectory.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectRefineRef.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTracker.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectGpu.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTypes.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectResidualRef.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTrajectory.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectRefineRef.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectOverlay.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTracker.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectGpu.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectSharedCamera.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectFallbacks.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="..\..\shaders\Temporal sigma-delta.glsl">
+      <Link>shaders\Temporal sigma-delta.glsl</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\..\shaders\SSimDownscaler.glsl">
+      <Link>shaders\SSimDownscaler.glsl</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\..\shaders\CfL_Prediction.glsl">
+      <Link>shaders\CfL_Prediction.glsl</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\..\shaders\FSRCNNX_x2_16-0-4-1.glsl">
+      <Link>shaders\FSRCNNX_x2_16-0-4-1.glsl</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\..\shaders\ArtCNN_C4F16.glsl">
+      <Link>shaders\ArtCNN_C4F16.glsl</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\..\shaders\ArtCNN-LICENSE.txt">
+      <Link>shaders\ArtCNN-LICENSE.txt</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\..\shaders\SSimSuperRes.glsl">
+      <Link>shaders\SSimSuperRes.glsl</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\..\shaders\LED compensation.glsl">
+      <Link>shaders\LED compensation.glsl</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\..\shaders\DV trims.glsl">
+      <Link>shaders\DV trims.glsl</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\..\shaders\SDR tone shape.glsl">
+      <Link>shaders\SDR tone shape.glsl</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\..\shaders\CfL_Prediction-LICENSE.txt">
+      <Link>shaders\CfL_Prediction-LICENSE.txt</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\..\shaders\vp_dm_pre_deband.glsl">
+      <Link>shaders\vp_dm_pre_deband.glsl</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\..\shaders\vp_cam16_appearance.glsl">
+      <Link>shaders\vp_cam16_appearance.glsl</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+</Project>

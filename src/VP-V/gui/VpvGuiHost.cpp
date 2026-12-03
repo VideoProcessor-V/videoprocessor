@@ -1,0 +1,1353 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+#include <pch.h>
+
+#include <commctrl.h>
+
+#include <VP-V/gui/VpvGuiHost.h>
+#include <VP-V/gui/VpvDialogState.h>
+#include <VP-V/gui/VpvGuiController.h>
+#include <VP-V/gui/VpExtendedShortcuts.h>
+#include <VP-V/gui/VpvShortcutPolicy.h>
+#include <VP-V/abi/VpvHostCalls.h>
+#include <VP-V/host/CaptureDeliveryHook.h>
+#include <VP-V/host/DialogExtension.h>
+#include <VP-V/modules/control/config/VpvProfileQueueAdvice.h>
+#include <VP-V/modules/control/config/VpvSidecarConfig.h>
+#include <VP-V/modules/control/config/VpvSidecarRpcWire.h>
+#include <VP-V/modules/input/queue_timing/QueueLookahead.h>
+#include <VP-V/modules/input/signal/HdrInferenceChoice.h>
+
+#include "VideoProcessorApp.h"
+#include "VideoProcessorDlg.h"
+
+#include <ConfigFile.h>
+#include <ConfigurationLiveApply.h>
+#include <ConfigurationRpcProtocol.h>
+#include <DebugLog.h>
+#include <QueueConfiguration.h>
+
+#include <atomic>
+#include <cstdlib>
+#include <exception>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+
+#pragma comment(lib, "Comctl32.lib")
+
+namespace DialogShortcuts
+{
+	bool TryGetCompiledDefault(const char* configKey, const char*& chord, bool& rendererSpecific);
+	bool TryParseShortcut(const std::string& value, ACCEL& accelerator);
+	void StartObserverForDialog(
+		HWND target,
+		bool modernInterface,
+		bool hideUi,
+		bool foregroundOnly,
+		bool globalHotkeys,
+		const std::set<std::string>& globalActions,
+		const std::vector<ACCEL>& configuredAccelerators,
+		HWND (*findConfigEditor)());
+	void StopObserverForDialog();
+}
+
+namespace DialogTelemetry
+{
+	void RecordCaptureIngressFrame(const VideoFrame& frame, uint32_t rendererGeneration,
+		std::atomic<uint64_t>& capturedCounter);
+	void RecordRawCardState(const CaptureDeviceCardState& cardState);
+	void RecordRawFrame(const VideoFrame& frame);
+}
+
+namespace
+{
+	constexpr UINT_PTR kVpvSubclassId = 0x56505631u;
+	constexpr UINT_PTR kVpvOneSecondTimerId = 0x5650u;
+
+	thread_local HHOOK t_threadKeyHook = nullptr;
+	thread_local HWND t_hookDialogHwnd = nullptr;
+	thread_local CVideoProcessorDlg* t_hookDialog = nullptr;
+
+	struct LookaheadSyncState
+	{
+		const IVideoRenderer* renderer = nullptr;
+		bool synced = false;
+		bool automatic = false;
+		size_t frames = 0;
+	};
+
+	std::map<const VpvGuiInternal::DialogState*, LookaheadSyncState>& LookaheadSyncStates()
+	{
+		static std::map<const VpvGuiInternal::DialogState*, LookaheadSyncState> states;
+		return states;
+	}
+
+	bool ParseLookaheadValue(const std::string& raw, bool& configuredOut, size_t& valueOut)
+	{
+		const std::string trimmed = ConfigFile::Trim(raw);
+		if (trimmed.empty())
+			return false;
+		const std::string norm = ConfigFile::NormalizeName(trimmed);
+		if (norm == "auto")
+		{
+			configuredOut = false;
+			valueOut = 0;
+			return true;
+		}
+		char* end = nullptr;
+		const long parsed = std::strtol(trimmed.c_str(), &end, 10);
+		if (end == trimmed.c_str() || *end != '\0')
+			return false;
+		if (parsed == -1)
+		{
+			configuredOut = false;
+			valueOut = 0;
+			return true;
+		}
+		if (parsed < 0 || parsed > static_cast<long>(QueueLookahead::kMaxActivePictureLookahead))
+			return false;
+		configuredOut = true;
+		valueOut = static_cast<size_t>(parsed);
+		return true;
+	}
+
+	void ReadLookaheadFromConfig(const ConfigFile& config,
+		const std::string& profileName,
+		bool& configuredOut,
+		size_t& valueOut)
+	{
+		configuredOut = false;
+		valueOut = 0;
+		auto applySection = [&](const std::string& sec)
+		{
+			if (sec.empty() || !config.HasSection(sec))
+				return;
+			std::string raw;
+			if (config.TryGetString(sec, "active_picture_lookahead_frames", raw))
+				ParseLookaheadValue(raw, configuredOut, valueOut);
+		};
+		applySection("vprenderer");
+		std::string defaultQueueSec;
+		if (QueueConfiguration::ResolveDefaultSection(config, defaultQueueSec))
+			applySection(defaultQueueSec);
+		const std::string normProfile = ConfigFile::NormalizeName(profileName);
+		if (!normProfile.empty())
+		{
+			const std::string directSec = "queue." + normProfile;
+			const std::string legacySec = "profiles.queue." + normProfile;
+			if (config.HasSection(directSec))
+				applySection(directSec);
+			else if (config.HasSection(legacySec))
+				applySection(legacySec);
+		}
+	}
+
+	bool StatFileStamp(const std::string& path, uint64_t& writeTimeOut, uint64_t& fileSizeOut)
+	{
+		writeTimeOut = 0;
+		fileSizeOut = 0;
+		if (path.empty())
+			return false;
+		WIN32_FILE_ATTRIBUTE_DATA data{};
+		if (!::GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &data))
+			return false;
+		if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+			return false;
+		writeTimeOut = (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) |
+			static_cast<uint64_t>(data.ftLastWriteTime.dwLowDateTime);
+		fileSizeOut = (static_cast<uint64_t>(data.nFileSizeHigh) << 32) |
+			static_cast<uint64_t>(data.nFileSizeLow);
+		return true;
+	}
+
+	LRESULT CALLBACK ThreadGetMessageHookProc(int code, WPARAM wParam, LPARAM lParam)
+	{
+		if (code == HC_ACTION && wParam == PM_REMOVE && lParam != 0 &&
+			t_hookDialogHwnd != nullptr && t_hookDialog != nullptr)
+		{
+			auto* msg = reinterpret_cast<MSG*>(lParam);
+			const bool keyDown = msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN;
+			const bool repeat = (static_cast<ULONG_PTR>(msg->lParam) & (1ull << 30)) != 0;
+			if (keyDown && !repeat && msg->hwnd != nullptr &&
+				(msg->hwnd == t_hookDialogHwnd ||
+				 ::IsChild(t_hookDialogHwnd, msg->hwnd) ||
+				 ::GetWindow(msg->hwnd, GW_OWNER) == t_hookDialogHwnd))
+			{
+				if (const auto state = VpvGuiInternal::FindState(t_hookDialog))
+				{
+					if (!state->vpvAccelerators.empty())
+					{
+						const WORD virtualKey = static_cast<WORD>(msg->wParam);
+						const bool control = (::GetKeyState(VK_CONTROL) & 0x8000) != 0;
+						const bool leftAlt = (::GetKeyState(VK_LMENU) & 0x8000) != 0;
+						const bool rightAlt = (::GetKeyState(VK_RMENU) & 0x8000) != 0;
+						const bool alt = leftAlt || rightAlt || (::GetKeyState(VK_MENU) & 0x8000) != 0;
+						const bool shift = (::GetKeyState(VK_SHIFT) & 0x8000) != 0;
+						for (const ACCEL& accel : state->vpvAccelerators)
+						{
+							if (accel.key == virtualKey &&
+								ConfigurationLiveApply::KeyboardShortcutMatches(
+									(accel.fVirt & FCONTROL) != 0,
+									(accel.fVirt & FALT) != 0,
+									(accel.fVirt & FSHIFT) != 0,
+									control, leftAlt || (alt && !rightAlt), rightAlt, shift))
+							{
+								::PostMessageW(t_hookDialogHwnd, WM_COMMAND, MAKEWPARAM(accel.cmd, 0), 0);
+								msg->message = WM_NULL;
+								break;
+							}
+						}
+					}
+				}
+			}
+		}
+		return ::CallNextHookEx(t_threadKeyHook, code, wParam, lParam);
+	}
+
+	void UninstallThreadShortcutHook(VpvGuiInternal::DialogState* state)
+	{
+		const HHOOK hook = (state && state->threadKeyHook) ? state->threadKeyHook : t_threadKeyHook;
+		if (hook)
+			::UnhookWindowsHookEx(hook);
+		if (state)
+			state->threadKeyHook = nullptr;
+		if (t_threadKeyHook == hook)
+		{
+			t_threadKeyHook = nullptr;
+			t_hookDialogHwnd = nullptr;
+			t_hookDialog = nullptr;
+		}
+	}
+
+	void InstallThreadShortcutHook(HWND hwnd, CVideoProcessorDlg& dlg,
+		VpvGuiInternal::DialogState& state)
+	{
+		UninstallThreadShortcutHook(&state);
+		if (!hwnd)
+			return;
+		t_hookDialogHwnd = hwnd;
+		t_hookDialog = &dlg;
+		t_threadKeyHook = ::SetWindowsHookExW(
+			WH_GETMESSAGE, &ThreadGetMessageHookProc, nullptr, ::GetCurrentThreadId());
+		state.threadKeyHook = t_threadKeyHook;
+		if (!t_threadKeyHook)
+		{
+			t_hookDialogHwnd = nullptr;
+			t_hookDialog = nullptr;
+			// VPV-FALLBACK vpv-gui-subclass-hook: thread shortcut hook install failure logged; main dialog shortcuts continue
+			DebugLog::Log("VP-V thread shortcut hook unavailable: error=%lu", ::GetLastError());
+		}
+	}
+} // namespace
+
+// Nested struct of friend struct VpvGuiHost so every helper inherits full access to
+// CVideoProcessorDlg's protected members under MSVC /permissive-.
+struct VpvGuiHost::Detail
+{
+	static HWND FindVisibleConfigEditorWindow()
+	{
+		HWND found = nullptr;
+		::EnumWindows(
+			[](HWND hwnd, LPARAM lParam) -> BOOL
+			{
+				if (!::IsWindowVisible(hwnd))
+					return TRUE;
+				wchar_t className[128] = {};
+				wchar_t title[512] = {};
+				if (::GetClassNameW(hwnd, className, ARRAYSIZE(className)) > 0 &&
+					_wcsnicmp(className, L"Qt", 2) == 0 &&
+					::GetWindowTextW(hwnd, title, ARRAYSIZE(title)) > 0 &&
+					ConfigurationLiveApply::IsConfigurationEditorTitle(title))
+				{
+					*reinterpret_cast<HWND*>(lParam) = hwnd;
+					return FALSE;
+				}
+				return TRUE;
+			},
+			reinterpret_cast<LPARAM>(&found));
+		return found;
+	}
+
+	static std::shared_ptr<IVideoRenderer> LoadLiveRenderer(CVideoProcessorDlg& dlg)
+	{
+		return std::atomic_load_explicit(&dlg.m_videoRenderer, std::memory_order_acquire);
+	}
+
+	static void ReloadVpvAccelerators(const ConfigFile& config, std::vector<ACCEL>& out)
+	{
+		out.clear();
+		struct Entry
+		{
+			const char* key;
+			WORD cmd;
+		};
+		static constexpr Entry kEntries[] = {
+			{ "room_lights", ID_COMMAND_ROOM_LIGHTS },
+			{ "state_report", ID_COMMAND_STATE_REPORT },
+			{ "raw_capture", ID_COMMAND_RAW_CAPTURE_TOGGLE },
+			{ "dv_compare_capture", ID_COMMAND_DV_COMPARE_CAPTURE },
+			{ "toggle_activity_toast", ID_COMMAND_ACTIVITY_TOAST_TOGGLE },
+		};
+		for (const Entry& entry : kEntries)
+		{
+			std::string configured;
+			std::string chord;
+			if (config.TryGetString("shortcuts", entry.key, configured))
+			{
+				chord = ConfigFile::Trim(configured);
+				if (chord.empty() || ConfigFile::NormalizeName(chord) == "none")
+					continue;
+			}
+			else
+			{
+				const char* compiled = nullptr;
+				bool rendererSpecific = false;
+				if (!DialogShortcuts::TryGetCompiledDefault(entry.key, compiled, rendererSpecific) ||
+					!compiled || !compiled[0])
+				{
+					continue;
+				}
+				chord = compiled;
+			}
+			ACCEL accel = {};
+			if (!DialogShortcuts::TryParseShortcut(chord, accel))
+			{
+				const char* compiled = nullptr;
+				bool rendererSpecific = false;
+				if (!DialogShortcuts::TryGetCompiledDefault(entry.key, compiled, rendererSpecific) ||
+					!compiled || !DialogShortcuts::TryParseShortcut(compiled, accel))
+				{
+					continue;
+				}
+			}
+			accel.cmd = entry.cmd;
+			out.push_back(accel);
+		}
+	}
+
+	static void SyncVpvGlobalShortcuts(CVideoProcessorDlg& dlg, const VpvGuiInternal::DialogState& state)
+	{
+		if (!dlg.GetSafeHwnd() || (!state.shortcutsGlobalHotkeys && state.shortcutsGlobalActions.empty()))
+		{
+			DialogShortcuts::StopObserverForDialog();
+			return;
+		}
+		DialogShortcuts::StartObserverForDialog(
+			dlg.GetSafeHwnd(),
+			dlg.m_interfaceMode == ApplicationInterface::Mode::Modern,
+			dlg.m_hideUI,
+			dlg.m_shortcutsForegroundOnly,
+			state.shortcutsGlobalHotkeys,
+			state.shortcutsGlobalActions,
+			state.vpvAccelerators,
+			&Detail::FindVisibleConfigEditorWindow);
+	}
+
+	static void SyncQueueDelayBudget(CVideoProcessorDlg& dlg,
+		VpvGuiInternal::DialogState& state,
+		IVideoRenderer* renderer,
+		const ConfigFile* explicitEffectiveConfig = nullptr)
+	{
+		if (!renderer)
+		{
+			state.lastSyncedQueueDelayRenderer = nullptr;
+			state.lastSyncedQueueDelayBudgetMs = -1;
+			LookaheadSyncStates().erase(&state);
+			return;
+		}
+		bool originalPathway = state.dvTunnelOriginalPathway.load(std::memory_order_acquire);
+		const auto snapshot = dlg.m_profileRuntime.GetSnapshot();
+		Vpv::ProfileQueueAdvice::SnapshotAdvice advice;
+		bool hasAdvice = false;
+		if (snapshot)
+		{
+			advice = Vpv::ProfileQueueAdvice::ForSnapshot(*snapshot);
+			hasAdvice = true;
+			if (advice.originalPathway)
+				originalPathway = true;
+		}
+		int desiredBudgetMs = 0;
+		if (!originalPathway && hasAdvice && !advice.queue.lowLatencyPath &&
+			advice.queue.hasTargetLatencyMs && advice.queue.targetLatencyMs > 0)
+		{
+			desiredBudgetMs = advice.queue.targetLatencyMs;
+		}
+		if (state.lastSyncedQueueDelayRenderer != renderer ||
+			state.lastSyncedQueueDelayBudgetMs != desiredBudgetMs)
+		{
+			VpvCalls::SetQueueDelayBudget(renderer, desiredBudgetMs);
+			state.lastSyncedQueueDelayRenderer = renderer;
+			state.lastSyncedQueueDelayBudgetMs = desiredBudgetMs;
+		}
+
+		LookaheadSyncState& lookSync = LookaheadSyncStates()[&state];
+		if (originalPathway)
+		{
+			// Original pathway: keep Bill's active_picture_lookahead_frames 100% inert.
+			// Clear automatic look-ahead only if this renderer previously enabled it on VP-V.
+			if (lookSync.renderer == renderer && lookSync.synced && lookSync.automatic)
+				VpvCalls::SetActivePictureLookaheadAutomatic(renderer, false);
+			state.activePictureLookaheadConfigured = false;
+			state.activePictureLookaheadAutomatic = false;
+			lookSync.renderer = renderer;
+			lookSync.synced = false;
+			lookSync.automatic = false;
+			lookSync.frames = 0;
+			return;
+		}
+
+		// VP-V pathway: enforce strict vpv.cfg single-authority for active_picture_lookahead_frames.
+		bool lookaheadConfigured = false;
+		size_t configuredLookahead = 0;
+		const std::string profileName = snapshot ? snapshot->queue.profile : std::string();
+		const std::string hostConfigPath = (snapshot && snapshot->configuration &&
+			!snapshot->configuration->GetLoadedPath().empty())
+			? snapshot->configuration->GetLoadedPath()
+			: state.watchedConfig.billPath;
+		const bool sidecarExists = Vpv::SidecarConfig::SidecarExistsFor(hostConfigPath);
+
+		if (hasAdvice && snapshot->configuration && !snapshot->configuration->GetLoadedPath().empty())
+		{
+			lookaheadConfigured = advice.hasActivePictureLookaheadFrames;
+			configuredLookahead = advice.activePictureLookaheadFrames;
+			// Only when no vpv.cfg exists on disk (legacy fallback) may base [queue] in
+			// VideoProcessor.cfg supply a default when the named profile omits the key.
+			if (!sidecarExists && !lookaheadConfigured)
+			{
+				ReadLookaheadFromConfig(*snapshot->configuration, profileName,
+					lookaheadConfigured, configuredLookahead);
+			}
+		}
+		else if (explicitEffectiveConfig)
+		{
+			ReadLookaheadFromConfig(*explicitEffectiveConfig, profileName,
+				lookaheadConfigured, configuredLookahead);
+		}
+		else
+		{
+			ConfigFile effectiveCfg;
+			if (VpvGui::LoadEffectiveVpvConfig(effectiveCfg))
+			{
+				ReadLookaheadFromConfig(effectiveCfg, profileName,
+					lookaheadConfigured, configuredLookahead);
+			}
+		}
+
+		const bool lowLatencyPath = hasAdvice ? advice.queue.lowLatencyPath : false;
+		const size_t targetFrames = (snapshot && snapshot->queue.hasTargetFrames)
+			? snapshot->queue.targetFrames
+			: videoProcessorApp.GetQueueSteadyReserveFrames();
+		size_t queueCapacity = dlg.GetSafeHwnd()
+			? dlg.GetRendererVideoFrameQueueSizeMax()
+			: dlg.m_profileBaseQueueCapacity;
+		if (snapshot && snapshot->queue.hasQueueSize)
+			queueCapacity = snapshot->queue.queueSize;
+		if (queueCapacity == 0)
+			queueCapacity = dlg.m_profileBaseQueueCapacity;
+
+		const size_t desiredLookahead = QueueLookahead::ResolveActivePictureLookahead(
+			lookaheadConfigured, configuredLookahead, lowLatencyPath,
+			targetFrames, queueCapacity);
+		const bool automatic = !lookaheadConfigured;
+
+		state.activePictureLookaheadConfigured = lookaheadConfigured;
+		state.activePictureLookaheadAutomatic = automatic;
+
+		if (lookSync.renderer != renderer ||
+			!lookSync.synced ||
+			lookSync.automatic != automatic ||
+			lookSync.frames != desiredLookahead ||
+			videoProcessorApp.GetActivePictureLookaheadFrames() != desiredLookahead)
+		{
+			if (lookSync.renderer != renderer ||
+				!lookSync.synced ||
+				lookSync.frames != desiredLookahead ||
+				lookaheadConfigured != state.activePictureLookaheadLoggedConfigured)
+			{
+				DebugLog::Log(
+					"Queue: active_picture_lookahead_frames=%zu (%s; profile=%s target=%zu queue_size=%zu low_latency=%d)",
+					desiredLookahead,
+					lookaheadConfigured ? "configured" : "auto",
+					profileName.c_str(),
+					targetFrames,
+					queueCapacity,
+					lowLatencyPath ? 1 : 0);
+				state.activePictureLookaheadLoggedConfigured = lookaheadConfigured;
+			}
+			VpvCalls::SetActivePictureLookaheadAutomatic(renderer, automatic);
+			videoProcessorApp.SetActivePictureLookaheadFrames(desiredLookahead);
+			renderer->SetActivePictureLookaheadFrames(desiredLookahead);
+			lookSync.renderer = renderer;
+			lookSync.synced = true;
+			lookSync.automatic = automatic;
+			lookSync.frames = desiredLookahead;
+		}
+	}
+
+	static ConfigurationRpcProtocol::Frame MakeRpcError(uint16_t operation, const std::string& message)
+	{
+		ConfigurationRpcProtocol::Frame response;
+		response.operation = static_cast<uint16_t>(
+			operation | ConfigurationRpcProtocol::ResponseFlag | ConfigurationRpcProtocol::ErrorFlag);
+		ConfigurationRpcProtocol::WriteString(response.payload, message);
+		return response;
+	}
+
+	static VpvGui::FallbackNoticeHost BuildFallbackHost(CVideoProcessorDlg& dlg)
+	{
+		VpvGui::FallbackNoticeHost host;
+		host.profileChangeDisplaySeconds = dlg.m_profileChangeDisplaySeconds;
+		host.rendererGeneration = dlg.m_rendererGeneration.load(std::memory_order_acquire);
+		host.showDetail = [&dlg](const CString& text, uint32_t gen)
+		{
+			dlg.OnRendererDetailString(text, gen);
+		};
+		host.showOverlay = [&dlg](const std::vector<ProfileChangeOverlay::Item>& items,
+			bool replaceExisting, const char* reason)
+		{
+			dlg.ShowProfileOverlayItems(items, replaceExisting, reason);
+		};
+		host.publishProfileStatus = [&dlg]()
+		{
+			dlg.PublishActiveProfileStatus();
+		};
+		return host;
+	}
+
+	static VpvGui::StateReportContext BuildStateReportContext(CVideoProcessorDlg& dlg)
+	{
+		VpvGui::StateReportContext ctx;
+		ctx.notifyHwnd = dlg.GetSafeHwnd();
+		ctx.liveRenderer = LoadLiveRenderer(dlg);
+		ctx.renderer = ctx.liveRenderer.get();
+		ctx.activeRendererIsDirectShow = dlg.m_activeRendererIsDirectShow;
+		ctx.rendererGeneration = dlg.m_rendererGeneration.load(std::memory_order_acquire);
+		ctx.rendererState = dlg.m_rendererState;
+		ctx.fullscreenWindowActive = dlg.m_fullScreenVideoWindow != nullptr &&
+			::IsWindow(dlg.m_fullScreenVideoWindow->GetHWND());
+		ctx.hideUi = dlg.m_hideUI;
+		ctx.statsOverlayVisible = dlg.m_statsOverlay != nullptr &&
+			dlg.m_statsOverlayRequestedVisible;
+		ctx.profileChangeDisplaySeconds = dlg.m_profileChangeDisplaySeconds;
+		ctx.shortcutsForegroundOnly = dlg.m_shortcutsForegroundOnly;
+		ctx.captureVideoState = dlg.m_captureDeviceVideoState.p;
+		ctx.profileSnapshot = dlg.m_profileRuntime.GetSnapshot();
+		ctx.toastHost = BuildFallbackHost(dlg);
+		return ctx;
+	}
+
+	static VpvGui::HdrInferenceContext BuildHdrContext(CVideoProcessorDlg& dlg,
+		const VpvGuiInternal::DialogState& state)
+	{
+		VpvGui::HdrInferenceContext ctx;
+		ctx.captureState = dlg.m_captureDeviceVideoState.p;
+		ctx.useNewLldvHeuristic = dlg.m_useNewLldvHeuristic;
+		ctx.captureInputBitDepth = state.captureInputBitDepth;
+		ctx.enableDolbyVisionTunnel = dlg.m_enableDolbyVisionTunnel;
+		ctx.profileDolbyVisionTunnelOverride = dlg.m_profileDolbyVisionTunnelOverride;
+		ctx.isLibplaceboRenderer = dlg.IsAlphaRendererSelected();
+		ctx.hdrColorspaceRec709 =
+			dlg.m_vpRendererHDRColorSpaceOption == HdrColorspaceOptions::HDR_COLORSPACE_REC709;
+		ctx.containerOverride = dlg.m_vpRendererContainerColorSpace;
+		ctx.lldvModesSelected = dlg.IsNewLldvModeSelected();
+		ctx.originalPathway = state.dvTunnelOriginalPathway.load(std::memory_order_acquire);
+		return ctx;
+	}
+
+	static VpvGui::HdrVetoUiCallbacks BuildHdrCallbacks(CVideoProcessorDlg& dlg,
+		const std::shared_ptr<IVideoRenderer>& liveRenderer)
+	{
+		VpvGui::HdrVetoUiCallbacks cb;
+		cb.renderer = liveRenderer.get();
+		cb.rendererState = dlg.m_rendererState;
+		cb.buildPushVideoState = [&dlg]()
+		{
+			return dlg.BuildPushVideoState();
+		};
+		cb.buildHdrVetoSdrState = [&dlg]() -> VideoStateComPtr
+		{
+			if (!dlg.m_builtVideoState)
+				return nullptr;
+			// Bill's VideoState::VideoState(const VideoState&) leaves m_refCount uninitialized
+			// until CComPtr assignment calls AddRef() — never use CComPtr::Attach here.
+			VideoStateComPtr sdr = new VideoState(*dlg.m_builtVideoState);
+			sdr->eotf = EOTF::SDR;
+			return sdr;
+		};
+		cb.cancelLldvRestartTimer = [&dlg]()
+		{
+			if (dlg.GetSafeHwnd())
+				dlg.KillTimer(LLDV_CHANGE_RESTART_TIMER_ID);
+		};
+		cb.requestRendererRestart = [&dlg]()
+		{
+			dlg.OnCommandRendererRestart();
+		};
+		cb.showOverlay = [&dlg](const std::vector<ProfileChangeOverlay::Item>& items,
+			bool replaceExisting, const char* reason)
+		{
+			dlg.ShowProfileOverlayItems(items, replaceExisting, reason);
+		};
+		return cb;
+	}
+
+	static VpvGui::ShutdownRendererSources BuildShutdownRendererSources(CVideoProcessorDlg& dlg)
+	{
+		VpvGui::ShutdownRendererSources sources;
+		sources.currentRenderer = [&dlg]()
+		{
+			return LoadLiveRenderer(dlg);
+		};
+		sources.failedRetirementRenderer = [&dlg]()
+		{
+			return dlg.m_failedRendererRetirement;
+		};
+		return sources;
+	}
+
+	static bool DispatchVpCommandOnDialog(CVideoProcessorDlg& dlg, UINT commandId)
+	{
+		if (!VpvShortcuts::IsVpCommand(commandId))
+			return false;
+		const auto state = VpvGuiInternal::GetOrCreateState(&dlg);
+		if (commandId == ID_COMMAND_DV_COMPARE_CAPTURE)
+		{
+			const auto liveRenderer = LoadLiveRenderer(dlg);
+			const uint32_t gen = dlg.m_rendererGeneration.load(std::memory_order_acquire);
+			VpvGui::OnCommandDvCompareCapture(liveRenderer.get(), gen,
+				[&dlg](const CString& text, uint32_t g)
+				{
+					dlg.OnRendererDetailString(text, g);
+				});
+			return true;
+		}
+		const auto reportCtx = BuildStateReportContext(dlg);
+		VpvGui::DispatchVpCommand(*state, commandId, reportCtx,
+			[&dlg](const char* reason)
+			{
+				dlg.RefreshUnifiedProfilesForRuleContext(reason);
+			});
+		return true;
+	}
+
+	static void HandleSidecarRpcRequest(CVideoProcessorDlg& dlg, uint64_t requestId)
+	{
+		const auto state = VpvGuiInternal::FindState(&dlg);
+		if (!state)
+			return;
+		const auto pending = state->sidecarRpcServer.TakePending(requestId);
+		if (!pending)
+			return;
+		const uint16_t op = pending->request.operation;
+		if (op != VpvGui::kRpcOpProjectorTest && op != VpvGui::kRpcOpCalibration)
+		{
+			pending->response = MakeRpcError(op, "Unsupported VP-V sidecar RPC operation.");
+			state->sidecarRpcServer.Complete(pending);
+			return;
+		}
+		if (dlg.m_wantToTerminate)
+		{
+			pending->response = MakeRpcError(op, "VideoProcessor is stopping.");
+			state->sidecarRpcServer.Complete(pending);
+			return;
+		}
+		if (pending->request.payload.size() < 2 ||
+			ConfigurationRpcProtocol::Read16(pending->request.payload.data()) !=
+				ConfigurationRpcProtocol::ConfigurationCompatibilityVersion)
+		{
+			pending->response = MakeRpcError(op,
+				"This Config UI uses an incompatible configuration model. Update VP and Config UI together.");
+			state->sidecarRpcServer.Complete(pending);
+			return;
+		}
+		if (op == VpvGui::kRpcOpProjectorTest)
+		{
+			const auto liveRenderer = LoadLiveRenderer(dlg);
+			VpvGui::StartProjectorTest(*state, dlg.GetSafeHwnd(), liveRenderer.get(),
+				state->sidecarRpcServer, pending);
+			return;
+		}
+		pending->response = VpvGui::HandleCalibrationRpc(*state, dlg.GetSafeHwnd(),
+			[&dlg]() { return LoadLiveRenderer(dlg); },
+			pending->request);
+		state->sidecarRpcServer.Complete(pending);
+	}
+
+	static void OnCardState(CVideoProcessorDlg& dlg, const CaptureDeviceCardState& cardState)
+	{
+		if (const auto state = VpvGuiInternal::FindState(&dlg))
+			state->captureInputBitDepth = cardState.inputBitDepth;
+		DialogTelemetry::RecordRawCardState(cardState);
+	}
+
+	static void OnDestroyVideoRenderer(VpvGuiInternal::DialogState& state)
+	{
+		state.lastSyncedQueueDelayRenderer = nullptr;
+		state.lastSyncedQueueDelayBudgetMs = -1;
+		LookaheadSyncStates().erase(&state);
+		VpvGui::NotifyCalibrationRendererGoing(state);
+		state.activityToast.DetachRenderer();
+	}
+
+	static void PublishLiveVpvConfig(CVideoProcessorDlg& dlg,
+		VpvGuiInternal::DialogState& state,
+		const ConfigFile& config,
+		const char* reason)
+	{
+		bool restartRequested = false;
+		VpvGui::Delta6PublishHost host;
+		host.stagedConfiguration = &config;
+		host.liveRenderer = LoadLiveRenderer(dlg);
+		host.statsOverlayActive = dlg.m_statsOverlay != nullptr;
+		host.statsOverlayRequestedVisible = dlg.m_statsOverlayRequestedVisible;
+		host.toggleStatsOverlay = [&dlg]()
+		{
+			dlg.OnCommandToggleStatsOverlay();
+		};
+		host.syncUseFrameQueueCheck = [&dlg](bool checked) -> bool
+		{
+			if (!::IsWindow(dlg.m_rendererVideoFrameUseQeueueCheck.GetSafeHwnd()))
+				return false;
+			const bool was = dlg.m_rendererVideoFrameUseQeueueCheck.GetCheck() == BST_CHECKED;
+			if (was == checked)
+				return false;
+			dlg.m_rendererVideoFrameUseQeueueCheck.SetCheck(checked ? BST_CHECKED : BST_UNCHECKED);
+			return true;
+		};
+		host.syncQueueAutoResetCheck = [&dlg](bool checked)
+		{
+			if (::IsWindow(dlg.m_rendererResetAutoCheck.GetSafeHwnd()))
+				dlg.m_rendererResetAutoCheck.SetCheck(checked ? BST_CHECKED : BST_UNCHECKED);
+		};
+		host.requestRendererRestart = [&dlg, &restartRequested]()
+		{
+			restartRequested = true;
+			dlg.OnCommandRendererRestart();
+		};
+		host.refreshProfiles = [&dlg](const char* refreshReason)
+		{
+			dlg.RefreshUnifiedProfilesForRuleContext(refreshReason);
+		};
+		VpvGui::PublishDelta6RuntimeSettings(state, host);
+		ReloadVpvAccelerators(config, state.vpvAccelerators);
+		SyncVpvGlobalShortcuts(dlg, state);
+		SyncQueueDelayBudget(dlg, state, host.liveRenderer.get(), &config);
+		VpvGuiInternal::ClearStagedExtensionSettings(state);
+
+		const auto liveRenderer = LoadLiveRenderer(dlg);
+		if (!liveRenderer || dlg.m_wantToTerminate)
+			return;
+		const char* tag = (reason && reason[0]) ? reason : "vpv.cfg";
+		const auto snapshot = dlg.m_profileRuntime.GetSnapshot();
+		if (!snapshot)
+		{
+			DebugLog::Log("VP-V live config apply (%s): profile runtime snapshot not ready; renderer update deferred",
+				tag);
+			return;
+		}
+		CString activeState;
+		bool rendererRestartRequired = false;
+		bool liveResetRequired = false;
+		const bool applied = liveRenderer->ApplyApplicationState(
+			*snapshot, activeState, rendererRestartRequired, liveResetRequired);
+		const CStringA activeText(activeState);
+		if (!applied)
+		{
+			DebugLog::Log("VP-V live config apply (%s): renderer did not apply update (%s)",
+				tag, activeText.GetString());
+			return;
+		}
+		if (rendererRestartRequired)
+		{
+			DebugLog::Log("VP-V live config apply (%s): renderer restart required (%s)",
+				tag, activeText.GetString());
+			if (!restartRequested && !dlg.m_wantToRestartRenderer)
+			{
+				if (::IsWindow(dlg.m_rendererFullscreenCheck.GetSafeHwnd()) &&
+					dlg.m_rendererFullscreenCheck.GetCheck() == BST_CHECKED &&
+					dlg.m_fullScreenVideoWindow &&
+					::IsWindow(dlg.m_fullScreenVideoWindow->GetHWND()))
+				{
+					dlg.m_preserveFullscreenHostForProfileRestart = true;
+				}
+				dlg.OnCommandRendererRestart();
+			}
+		}
+		else if (liveResetRequired)
+		{
+			DebugLog::Log("VP-V live config apply (%s): live queue reset requested (%s)",
+				tag, activeText.GetString());
+			liveRenderer->ResetLiveQueue();
+		}
+		else
+		{
+			DebugLog::Log("VP-V live config apply (%s): applied live to renderer (%s)",
+				tag, activeText.GetString());
+		}
+	}
+
+	static bool ReloadAndApplyVpvConfig(CVideoProcessorDlg& dlg,
+		VpvGuiInternal::DialogState& state,
+		const std::string& targetPath,
+		bool usingSidecar,
+		const char* reason)
+	{
+		ConfigFile fresh;
+		if (!fresh.Load(targetPath, ConfigFile::ReadPolicy::Fresh))
+		{
+			DebugLog::Log("VP-V live configuration reload failed to read %s", targetPath.c_str());
+			return false;
+		}
+		if (!fresh.GetWarnings().empty())
+		{
+			DebugLog::Log("VP-V live configuration reload rejected (%s): parse warning: %s",
+				targetPath.c_str(), fresh.GetWarnings().front().c_str());
+			return false;
+		}
+		if (usingSidecar)
+		{
+			std::string validationErr;
+			if (!Vpv::SidecarConfig::ValidateVpvConfig(fresh, validationErr))
+			{
+				DebugLog::Log("VP-V live configuration reload rejected (%s): %s",
+					targetPath.c_str(), validationErr.c_str());
+				return false;
+			}
+		}
+		std::string error;
+		if (!VpvGui::StageDelta6RuntimeSettings(state, fresh, error))
+		{
+			DebugLog::Log("VP-V live configuration reload rejected (%s): %s",
+				targetPath.c_str(), error.c_str());
+			VpvGuiInternal::ClearStagedExtensionSettings(state);
+			return false;
+		}
+		PublishLiveVpvConfig(dlg, state, fresh, reason);
+		return true;
+	}
+
+	static bool ApplyLiveVpvConfigNow(CVideoProcessorDlg& dlg, const char* reason)
+	{
+		const auto state = VpvGuiInternal::FindState(&dlg);
+		if (!state)
+			return false;
+		const std::string sidecarPath =
+			Vpv::SidecarConfig::ResolveVpvConfigPath(state->watchedConfig.billPath);
+		uint64_t writeTime = 0;
+		uint64_t fileSize = 0;
+		bool usingSidecar = false;
+		std::string targetPath;
+		if (StatFileStamp(sidecarPath, writeTime, fileSize))
+		{
+			usingSidecar = true;
+			targetPath = sidecarPath;
+		}
+		else if (StatFileStamp(state->watchedConfig.billPath, writeTime, fileSize))
+		{
+			usingSidecar = false;
+			targetPath = state->watchedConfig.billPath;
+		}
+		else
+		{
+			return false;
+		}
+		state->watchedConfig.initialized = true;
+		state->watchedConfig.usingSidecar = usingSidecar;
+		state->watchedConfig.watchedPath = targetPath;
+		state->watchedConfig.writeTime = writeTime;
+		state->watchedConfig.fileSize = fileSize;
+		return ReloadAndApplyVpvConfig(dlg, *state, targetPath, usingSidecar, reason);
+	}
+
+	static void PollWatchedVpvConfig(CVideoProcessorDlg& dlg, VpvGuiInternal::DialogState& state)
+	{
+		if (!state.watchedConfig.initialized)
+			return;
+		const std::string sidecarPath =
+			Vpv::SidecarConfig::ResolveVpvConfigPath(state.watchedConfig.billPath);
+		uint64_t writeTime = 0;
+		uint64_t fileSize = 0;
+		bool usingSidecar = false;
+		std::string targetPath;
+		if (StatFileStamp(sidecarPath, writeTime, fileSize))
+		{
+			usingSidecar = true;
+			targetPath = sidecarPath;
+		}
+		else if (StatFileStamp(state.watchedConfig.billPath, writeTime, fileSize))
+		{
+			usingSidecar = false;
+			targetPath = state.watchedConfig.billPath;
+		}
+		else
+		{
+			return;
+		}
+
+		if (usingSidecar == state.watchedConfig.usingSidecar &&
+			targetPath == state.watchedConfig.watchedPath &&
+			writeTime == state.watchedConfig.writeTime &&
+			fileSize == state.watchedConfig.fileSize)
+		{
+			return;
+		}
+
+		state.watchedConfig.usingSidecar = usingSidecar;
+		state.watchedConfig.watchedPath = targetPath;
+		state.watchedConfig.writeTime = writeTime;
+		state.watchedConfig.fileSize = fileSize;
+
+		ReloadAndApplyVpvConfig(dlg, state, targetPath, usingSidecar, "watched-config");
+	}
+
+	static void OnClose(CVideoProcessorDlg& dlg)
+	{
+		const auto state = VpvGuiInternal::FindState(&dlg);
+		if (!state)
+			return;
+		const auto sources = BuildShutdownRendererSources(dlg);
+		VpvGui::ArmShutdownDeadline(*state, "on-close", sources);
+		VpvGui::RestoreLedForExit(*state, "on-close", true, sources);
+		VpvGui::CancelProjectorTestForExit(*state, 3000, "on-close");
+		state->sidecarRpcServer.Stop();
+		VpvGui::ShutdownCalibrationController(*state);
+		state->activityToast.DetachRenderer();
+	}
+
+	static void OnOneSecondTimer(CVideoProcessorDlg& dlg)
+	{
+		DialogExtension::OnTimer();
+		const auto state = VpvGuiInternal::FindState(&dlg);
+		if (!state)
+			return;
+
+		const auto liveRenderer = LoadLiveRenderer(dlg);
+		const uint32_t currentGen = dlg.m_rendererGeneration.load(std::memory_order_acquire);
+		if (state->observedLiveRenderer != nullptr &&
+			(state->observedLiveRenderer != liveRenderer.get() ||
+			 state->observedRendererGeneration != currentGen))
+		{
+			OnDestroyVideoRenderer(*state);
+		}
+		state->observedLiveRenderer = liveRenderer.get();
+		state->observedRendererGeneration = currentGen;
+
+		PollWatchedVpvConfig(dlg, *state);
+		SyncQueueDelayBudget(dlg, *state, liveRenderer.get());
+
+		const ULONGLONG now = GetTickCount64();
+		const auto refreshProfiles = [&dlg](const char* reason)
+		{
+			dlg.RefreshUnifiedProfilesForRuleContext(reason);
+		};
+		VpvGui::PollAmbientSensorOnTimer(*state, refreshProfiles);
+		VpvGui::UpdateContentIntent(*state, liveRenderer.get(), dlg.m_rendererState,
+			"timer", refreshProfiles);
+		VpvGui::UpdateIntentInterpreter(*state, liveRenderer.get(), dlg.m_rendererState);
+
+		const auto hdrCtx = BuildHdrContext(dlg, *state);
+		const auto hdrCb = BuildHdrCallbacks(dlg, liveRenderer);
+		VpvGui::PollHdrInferenceCandidateOnTimer(*state, hdrCtx, hdrCb);
+
+		VpvGui::StatusPollContext statusCtx;
+		statusCtx.renderer = liveRenderer.get();
+		statusCtx.liveRenderer = liveRenderer;
+		statusCtx.captureState = dlg.m_captureDeviceVideoState.p;
+		statusCtx.activeRendererIsDirectShow = dlg.m_activeRendererIsDirectShow;
+		statusCtx.refreshRateHz = dlg.m_lastKnownRefreshRate;
+		statusCtx.processCpuPercent = dlg.m_processCpuUsage.Valid()
+			? dlg.m_processCpuUsage.CurrentPercent() : 0.0;
+		statusCtx.rendererGeneration = currentGen;
+		statusCtx.profileSnapshot = dlg.m_profileRuntime.GetSnapshot();
+		statusCtx.fallbackHost = BuildFallbackHost(dlg);
+		VpvGui::PollDialogStatusAndRecordCrashState(*state, statusCtx);
+
+		VpvGui::RetryPollContext retryCtx;
+		retryCtx.renderer = liveRenderer.get();
+		retryCtx.rendererState = dlg.m_rendererState;
+		retryCtx.wantToTerminate = dlg.m_wantToTerminate;
+		retryCtx.queueLaunchContractTerminalFailure = dlg.m_queueLaunchContractTerminalFailure;
+		retryCtx.rendererConstructionActive = dlg.m_rendererConstructionActive;
+		retryCtx.rendererRetirementPending = dlg.m_rendererRetirementPending;
+		retryCtx.hasFailedRendererRetirement = dlg.m_failedRendererRetirement != nullptr;
+		retryCtx.hasCaptureDevice = dlg.m_captureDevice != nullptr;
+		retryCtx.captureDeviceState = dlg.m_captureDeviceState;
+		retryCtx.captureVideoState = dlg.m_captureDeviceVideoState.p;
+		retryCtx.fullscreenIntent = ::IsWindow(dlg.m_rendererFullscreenCheck.GetSafeHwnd()) &&
+			dlg.m_rendererFullscreenCheck.GetCheck() == BST_CHECKED;
+		retryCtx.restartRenderer = [&dlg]() { dlg.OnCommandRendererRestart(); };
+		VpvGui::PollRendererFailureRetry(*state, now, retryCtx);
+
+		if (dlg.m_wantToTerminate)
+		{
+			VpvGui::ShutdownBlockersContext shutdownCtx;
+			shutdownCtx.wantToTerminate = dlg.m_wantToTerminate;
+			shutdownCtx.rendererRetirementPending = dlg.m_rendererRetirementPending;
+			shutdownCtx.hasFailedRendererRetirement = dlg.m_failedRendererRetirement != nullptr;
+			shutdownCtx.shutdownRendererRetirementBlocked = dlg.m_shutdownRendererRetirementBlocked;
+			shutdownCtx.rendererConstructionActive = dlg.m_rendererConstructionActive;
+			shutdownCtx.captureStopInProgress =
+				dlg.m_captureDeviceState == CaptureDeviceState::CAPTUREDEVICESTATE_STOPPING;
+			shutdownCtx.captureDeviceState = dlg.m_captureDeviceState;
+			shutdownCtx.hasRenderer = liveRenderer != nullptr;
+			shutdownCtx.hasCaptureDevice = dlg.m_captureDevice != nullptr;
+			shutdownCtx.rendererState = dlg.m_rendererState;
+			shutdownCtx.retiringRendererName = dlg.m_retiringRendererName;
+			shutdownCtx.rendererSources = BuildShutdownRendererSources(dlg);
+			VpvGui::PollShutdownDeadline(*state, now, shutdownCtx);
+		}
+	}
+
+	static void OnWindowDestroy(HWND hwnd, CVideoProcessorDlg& dlg)
+	{
+		DialogShortcuts::StopObserverForDialog();
+		if (const auto state = VpvGuiInternal::FindState(&dlg))
+		{
+			if (state->vpvTimerActive && hwnd)
+				::KillTimer(hwnd, kVpvOneSecondTimerId);
+			state->vpvTimerActive = false;
+			UninstallThreadShortcutHook(state.get());
+			state->sidecarRpcServer.Stop();
+			VpvGui::CancelShutdownWatchdog(*state);
+			VpvGui::ShutdownCalibrationController(*state);
+			state->activityToast.Shutdown();
+		}
+		else
+		{
+			UninstallThreadShortcutHook(nullptr);
+		}
+	}
+
+	static void OnWindowNcDestroy(HWND hwnd, CVideoProcessorDlg& dlg)
+	{
+		OnWindowDestroy(hwnd, dlg);
+		if (const auto state = VpvGuiInternal::FindState(&dlg))
+		{
+			LookaheadSyncStates().erase(state.get());
+			state->subclassedHwnd = nullptr;
+		}
+		VpvGuiInternal::EraseState(&dlg);
+	}
+
+	static LRESULT CALLBACK SubclassProc(
+		HWND hwnd,
+		UINT message,
+		WPARAM wParam,
+		LPARAM lParam,
+		UINT_PTR uIdSubclass,
+		DWORD_PTR dwRefData)
+	{
+		auto* dlg = reinterpret_cast<CVideoProcessorDlg*>(dwRefData);
+		if (!dlg)
+		{
+			if (message == WM_NCDESTROY)
+				::RemoveWindowSubclass(hwnd, &Detail::SubclassProc, uIdSubclass);
+			return ::DefSubclassProc(hwnd, message, wParam, lParam);
+		}
+
+		switch (message)
+		{
+		case WM_COMMAND:
+		{
+			const UINT cmd = LOWORD(wParam);
+			if (VpvShortcuts::IsVpCommand(cmd))
+			{
+				DispatchVpCommandOnDialog(*dlg, cmd);
+				return 0;
+			}
+			break;
+		}
+		case VpvGui::kWmSidecarRpcRequest:
+			HandleSidecarRpcRequest(*dlg, static_cast<uint64_t>(wParam));
+			return 0;
+		case VpvGui::kWmProjectorTestDone:
+			if (const auto state = VpvGuiInternal::FindState(dlg))
+			{
+				const auto liveRenderer = LoadLiveRenderer(*dlg);
+				return VpvGui::HandleProjectorTestDoneMessage(*state, liveRenderer.get(),
+					dlg->m_wantToTerminate, state->sidecarRpcServer);
+			}
+			return 0;
+		case VpvGui::kWmCalibrationApplied:
+			return VpvGui::HandleCalibrationAppliedMessage(
+				[dlg]() {
+					const bool billApplied = dlg->ApplySavedConfiguration();
+					const bool vpvApplied = Detail::ApplyLiveVpvConfigNow(*dlg, "calibration-applied");
+					return billApplied || vpvApplied;
+				});
+		case VpvGui::kWmStateReportDone:
+			if (const auto state = VpvGuiInternal::FindState(dlg))
+			{
+				return VpvGui::HandleStateReportDoneMessage(*state, lParam,
+					BuildFallbackHost(*dlg));
+			}
+			return 0;
+		case VpvGui::kWmHdrInferencePicture:
+			if (const auto state = VpvGuiInternal::FindState(dlg))
+			{
+				const auto liveRenderer = LoadLiveRenderer(*dlg);
+				return VpvGui::HandleHdrInferencePictureMessage(*state, wParam,
+					BuildHdrContext(*dlg, *state),
+					BuildHdrCallbacks(*dlg, liveRenderer));
+			}
+			return 0;
+		case VpvGui::kWmDvTunnelHandoff:
+			if (const auto state = VpvGuiInternal::FindState(dlg))
+			{
+				const auto liveRenderer = LoadLiveRenderer(*dlg);
+				return VpvGui::HandleDvTunnelHandoffMessage(*state, wParam,
+					BuildHdrContext(*dlg, *state),
+					BuildHdrCallbacks(*dlg, liveRenderer));
+			}
+			return 0;
+		case WM_QUERYENDSESSION:
+			if (const auto state = VpvGuiInternal::FindState(dlg))
+				return VpvGui::HandleQueryEndSession(*state);
+			break;
+		case WM_ENDSESSION:
+			if (const auto state = VpvGuiInternal::FindState(dlg))
+			{
+				VpvGui::HandleEndSession(*state, wParam != 0 ? TRUE : FALSE,
+					BuildShutdownRendererSources(*dlg));
+				return 0;
+			}
+			break;
+		case WM_CLOSE:
+			OnClose(*dlg);
+			break;
+		case WM_TIMER:
+			if (wParam == kVpvOneSecondTimerId)
+			{
+				OnOneSecondTimer(*dlg);
+				return 0;
+			}
+			break;
+		case WM_MESSAGE_CAPTURE_DEVICE_CARD_STATE_CHANGE:
+		{
+			// AddRef BEFORE DefSubclassProc because Bill's handler takes ownership via
+			// CComPtr::Attach and releases the posted reference before returning.
+			CaptureDeviceCardStateComPtr retained(
+				reinterpret_cast<CaptureDeviceCardState*>(wParam));
+			const LRESULT result = ::DefSubclassProc(hwnd, message, wParam, lParam);
+			if (retained)
+				OnCardState(*dlg, *retained);
+			return result;
+		}
+		case WM_DESTROY:
+			OnWindowDestroy(hwnd, *dlg);
+			break;
+		case WM_NCDESTROY:
+			// COR-05 mandatory safety cleanup: always remove subclass before teardown completes.
+			::RemoveWindowSubclass(hwnd, &Detail::SubclassProc, uIdSubclass);
+			OnWindowNcDestroy(hwnd, *dlg);
+			return ::DefSubclassProc(hwnd, message, wParam, lParam);
+		default:
+			break;
+		}
+		return ::DefSubclassProc(hwnd, message, wParam, lParam);
+	}
+};
+
+void VpvGuiHost::OnInitDialog(CVideoProcessorDlg& dlg)
+{
+	const auto state = VpvGuiInternal::GetOrCreateState(&dlg);
+	state->activityToast.SetRendererProvider([&dlg]()
+	{
+		return Detail::LoadLiveRenderer(dlg);
+	});
+
+	ConfigFile startupConfig;
+	std::string billPath;
+	std::string effectivePath;
+	bool usingSidecar = false;
+	const bool startupConfigLoaded = VpvGui::LoadEffectiveVpvConfig(
+		startupConfig, &billPath, &effectivePath, &usingSidecar);
+	state->watchedConfig.initialized = true;
+	state->watchedConfig.billPath = billPath;
+	state->watchedConfig.watchedPath = effectivePath;
+	state->watchedConfig.usingSidecar = usingSidecar;
+	StatFileStamp(effectivePath, state->watchedConfig.writeTime, state->watchedConfig.fileSize);
+
+	const auto liveRenderer = Detail::LoadLiveRenderer(dlg);
+	state->observedLiveRenderer = liveRenderer.get();
+	state->observedRendererGeneration = dlg.m_rendererGeneration.load(std::memory_order_acquire);
+
+	VpvGui::LoadStartupDialogSettings(*state, startupConfig,
+		dlg.m_statsOverlayRequestedVisible, liveRenderer);
+	if (dlg.m_statsOverlayRequestedVisible)
+	{
+		dlg.SetTimer(ASPECT_OSD_TIMER_ID, 150, nullptr);
+		dlg.ApplyStatsOverlayForActiveRenderer();
+	}
+	const auto hc = HdrInferenceChoice::FromConfig(startupConfig);
+	VpvGui::ApplyNewLldvHeuristicChoice(*state,
+		hc.effective == HdrInferenceChoice::Mode::Original,
+		hc.originalPathway, hc.problem,
+		HdrInferenceChoice::StartupLine(true, hc),
+		HdrInferenceChoice::StartupLine(false, hc), false, liveRenderer);
+	Detail::ReloadVpvAccelerators(startupConfig, state->vpvAccelerators);
+	Detail::SyncVpvGlobalShortcuts(dlg, *state);
+	Detail::SyncQueueDelayBudget(dlg, *state, liveRenderer.get(),
+		startupConfigLoaded ? &startupConfig : nullptr);
+
+	const HWND hwnd = dlg.GetSafeHwnd();
+	if (hwnd)
+	{
+		if (::SetWindowSubclass(hwnd, &Detail::SubclassProc, kVpvSubclassId,
+			reinterpret_cast<DWORD_PTR>(&dlg)))
+		{
+			state->subclassedHwnd = hwnd;
+		}
+		else
+		{
+			DebugLog::Log("VP-V dialog subclass install failed: hwnd=%p", hwnd);
+		}
+		if (::SetTimer(hwnd, kVpvOneSecondTimerId, 1000, nullptr) != 0)
+		{
+			state->vpvTimerActive = true;
+		}
+		else
+		{
+			DebugLog::Log("VP-V 1-second timer install failed: error=%lu", ::GetLastError());
+		}
+		InstallThreadShortcutHook(hwnd, dlg, *state);
+
+		const uint16_t billPort = dlg.m_configurationRpcServer.BoundTcpPort()
+			? dlg.m_configurationRpcServer.BoundTcpPort()
+			: ConfigurationRpcServer::Port;
+		const uint16_t sidecarPort = VpvSidecarRpc::SidecarPortFor(billPort);
+		std::string rpcError;
+		if (state->sidecarRpcServer.Start(hwnd, VpvGui::kWmSidecarRpcRequest, sidecarPort, rpcError))
+		{
+			DebugLog::Log("VP-V sidecar RPC listening on private IPv4 peers, TCP port %u",
+				static_cast<unsigned>(state->sidecarRpcServer.BoundTcpPort()));
+		}
+		else
+		{
+			// VPV-FALLBACK vpv-sidecar-rpc: sidecar RPC port bind failure logged; main GUI continues without remote calibration RPC
+			DebugLog::Log("VP-V sidecar RPC unavailable on port %u: %s",
+				static_cast<unsigned>(sidecarPort), rpcError.c_str());
+		}
+	}
+}
+
+VpvGuiHost::CaptureFrameScope::CaptureFrameScope(CaptureFrameScope&& other) noexcept
+	: dlg(other.dlg)
+	, videoFrame(other.videoFrame)
+	, captureState(other.captureState)
+	, tunnelGen(other.tunnelGen)
+	, vetoGenOut(other.vetoGenOut)
+	, allowRender(other.allowRender)
+	, active(other.active)
+	, probeTunnel(other.probeTunnel)
+	, probedOut(other.probedOut)
+	, measureVeto(other.measureVeto)
+	, vetoBeforeOut(other.vetoBeforeOut)
+{
+	other.dlg = nullptr;
+	other.videoFrame = nullptr;
+	other.captureState = nullptr;
+	other.active = false;
+}
+
+VpvGuiHost::CaptureFrameScope::~CaptureFrameScope() noexcept
+{
+	VideoStateComPtr ownedState;
+	if (captureState)
+	{
+		ownedState.Attach(captureState);
+		captureState = nullptr;
+	}
+#if defined(__cpp_lib_uncaught_exceptions) && __cpp_lib_uncaught_exceptions >= 201411L
+	const bool unwinding = std::uncaught_exceptions() != 0;
+#else
+	const bool unwinding = std::uncaught_exception();
+#endif
+	if (!active || !dlg || !videoFrame || unwinding)
+		return;
+	try
+	{
+		if (const auto state = VpvGuiInternal::FindState(dlg))
+		{
+			VpvGui::HandleCapturePostRenderHooks(
+				*state,
+				dlg->GetSafeHwnd(),
+				probeTunnel,
+				probedOut,
+				ownedState,
+				tunnelGen,
+				measureVeto,
+				vetoBeforeOut,
+				ownedState,
+				vetoGenOut,
+				*videoFrame);
+		}
+	}
+	catch (...)
+	{
+	}
+}
+
+VpvGuiHost::CaptureFrameScope VpvGuiHost::EnterCaptureFrame(CVideoProcessorDlg& dlg,
+	IVideoRenderer* renderer,
+	VideoFrame& videoFrame)
+{
+	CaptureFrameScope scope;
+
+	VideoStateComPtr captureState;
+	{
+		std::lock_guard<std::mutex> lock(dlg.m_captureVideoStateNotificationMutex);
+		captureState = dlg.m_lastPublishedValidCaptureVideoState;
+	}
+	DialogTelemetry::RecordRawFrame(videoFrame);
+	CaptureDeliveryHook::FrameData(videoFrame, captureState.p);
+
+	const auto state = VpvGuiInternal::FindState(&dlg);
+	if (!state)
+		return scope;
+
+	const uint32_t gen = dlg.m_rendererGeneration.load(std::memory_order_acquire);
+	DialogTelemetry::RecordCaptureIngressFrame(videoFrame, gen, state->diagnosticCapturedFrames);
+
+	const bool probeTunnel = state->dvTunnelHandoffProbe.load(std::memory_order_acquire);
+	const uint64_t tunnelGen = probeTunnel
+		? state->dvTunnelHandoffGeneration.load(std::memory_order_acquire)
+		: 0;
+	const bool measureVeto = state->hdrVetoMeasure.load(std::memory_order_acquire);
+	bool probedOut = false;
+	uint64_t vetoGenOut = 0;
+	bool vetoBeforeOut = false;
+	if (!VpvGui::HandleCapturePreRenderGuards(
+		*state,
+		dlg.GetSafeHwnd(),
+		renderer,
+		probeTunnel,
+		captureState,
+		tunnelGen,
+		probedOut,
+		measureVeto,
+		captureState,
+		vetoGenOut,
+		vetoBeforeOut,
+		videoFrame))
+	{
+		scope.allowRender = false;
+		return scope;
+	}
+	scope.dlg = &dlg;
+	scope.videoFrame = &videoFrame;
+	scope.captureState = captureState.Detach();
+	scope.tunnelGen = tunnelGen;
+	scope.vetoGenOut = vetoGenOut;
+	scope.active = true;
+	scope.probeTunnel = probeTunnel;
+	scope.probedOut = probedOut;
+	scope.measureVeto = measureVeto;
+	scope.vetoBeforeOut = vetoBeforeOut;
+	return scope;
+}

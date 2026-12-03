@@ -1,0 +1,45 @@
+{
+  "schema": "vp-module-manifest/1",
+  "slot": "colour.sdr_tone_shape",
+  "unit": "colour",
+  "order": 200,
+  "status": "built",
+  "code_location": "partly migrated",
+  "live_files": [
+    "src/VP-V/modules/colour/sdr_tone_shape/SdrToneShape.h",
+    "shaders/SDR tone shape.glsl",
+    "shaders/DV trims.glsl"
+  ],
+  "forwarding_headers": [
+    "src/VP-V/modules/colour/sdr_tone_shape/DolbyVisionTrims.h",
+    "src/VP-V/modules/colour/sdr_tone_shape/DvTrimSelection.h",
+    "src/VP-V/modules/colour/sdr_tone_shape/DvDolbyStyle.h",
+    "src/VP-V/modules/colour/sdr_tone_shape/DvHostStage.h"
+  ],
+  "components": {
+    "files": {
+      "required": [
+        "shaders/SDR tone shape.glsl",
+        "shaders/DV trims.glsl"
+      ],
+      "optional": []
+    },
+    "hardware": {
+      "required": [],
+      "optional": []
+    },
+    "tools": [],
+    "config_keys": [
+      "sdr_contrast_recovery",
+      "sdr_knee_start",
+      "sdr_knee_strength",
+      "sdr_tone_shape",
+      "sdr_white_headroom"
+    ],
+    "upstream_modules": [
+      "colour.tone_gamut"
+    ]
+  },
+  "fallback_when_missing": "A shader failure skips the stage; the Dolby-style curve falls back to bt2390 (+ the luminance trims). SDR tone shape entry: call site in WP-4's silent-fallbacks patch.",
+  "fallback_entry": "DV tone mapping: <why>: bt2390[ + trims] | Dolby Vision trims: <state> | SDR tone shape: not applied (<why>)"
+}

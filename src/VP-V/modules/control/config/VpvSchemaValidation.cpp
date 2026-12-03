@@ -1,0 +1,1341 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+#include <ConfigurationApplyPolicy.h>
+#include <DisplayRuleExpression.h>
+#include <RendererProfileConfig.h>
+#include <VP-V/modules/control/config/VpvProfilePolicy.h>
+#include <MainConfigSchema.h>
+#include <VP-V/host/MainSchemaHooks.h>
+#include <VP-V/host/ProfileSchemaHooks.h>
+#include <VP-V/modules/control/config/config_pages/VpvDitherChoices.h>
+#include <VP-V/modules/colour/appearance/AmbientConfig.h>
+#include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
+#include <VP-V/modules/output/calibration_lut/calibration/CalibrationConfig.h>
+#include <VP-V/core/lib/ShortcutDefaults.h>
+#include <VP-V/core/ActivityToastModel.h>
+#include <VP-V/gui/VpExtendedShortcuts.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace Vpv
+{
+	namespace Schema
+	{
+		bool ShortcutGlobalActionsValid(const std::string& list, std::string& unknown)
+		{
+			size_t start = 0;
+			while (start <= list.size())
+			{
+				const size_t end = list.find(',', start);
+				const std::string item = ConfigFile::NormalizeName(ConfigFile::Trim(
+					list.substr(start, end == std::string::npos ? std::string::npos : end - start)));
+				if (!item.empty() && !FindShortcutDefault(item.c_str()) && !VpvShortcuts::FindVpDefault(item.c_str()))
+				{
+					unknown = item;
+					return false;
+				}
+				if (end == std::string::npos)
+					break;
+				start = end + 1;
+			}
+			return true;
+		}
+
+		bool IsKnownVpvUiKey(const std::string& key)
+		{
+			return key == "activity_toast" ||
+				key == "activity_toast_corner" ||
+				key == "activity_toast_seconds";
+		}
+
+		bool ValidateVpvUiKey(const std::string& key, const std::string& value)
+		{
+			if (key == "activity_toast")
+			{
+				VpvActivityToast::Mode mode = VpvActivityToast::Mode::Off;
+				return VpvActivityToast::ParseMode(value, mode);
+			}
+			if (key == "activity_toast_corner")
+			{
+				VpvActivityToast::Corner corner = VpvActivityToast::Corner::BottomLeft;
+				return VpvActivityToast::ParseCorner(value, corner);
+			}
+			if (key == "activity_toast_seconds")
+			{
+				int seconds = 0;
+				return VpvActivityToast::ParseSeconds(value, seconds);
+			}
+			return false;
+		}
+
+		bool ValidateExtraSections(const ConfigFile& config, std::string& error)
+		{
+			if (const auto* vpvValues = config.GetSectionValues("vpv"))
+			{
+				for (const auto& value : *vpvValues)
+				{
+					if (IsKnownVpvUiKey(value.first) && !ValidateVpvUiKey(value.first, value.second))
+					{
+						error = "[vpv] invalid " + value.first + " '" + value.second + "'";
+						return false;
+					}
+				}
+			}
+			if (const auto* camValues = config.GetSectionValues("vpv.camera"))
+			{
+				static const char* const kCamBools[] = {
+					"camera_model", "camera_labels_gpu",
+					"camera_meas_model_global", "camera_meas_guided_candidate", "camera_meas_narrow_window",
+					"camera_meas_e1_skip", "camera_meas_static_gate", "camera_meas_cut_skip",
+					"camera_meas_fade_normalised", "camera_meas_flash_bridge", "camera_meas_temporal_seed",
+					"camera_meas_tiny_mover_roi",
+					"camera_use_grain", "camera_use_detail", "camera_use_dither",
+					"camera_use_deband", "camera_use_filler", "camera_use_dejudder", "camera_use_drive",
+					"camera_ahead_fit"
+				};
+				for (const auto& value : *camValues)
+				{
+					const std::string norm = ConfigFile::NormalizeName(value.second);
+					if (value.first == "camera_model_overlay")
+					{
+						if (norm != "off" && norm != "labels" && norm != "residual" && norm != "vectors")
+						{
+							error = "[vpv.camera] invalid camera_model_overlay '" + value.second + "'";
+							return false;
+						}
+						continue;
+					}
+					bool isBoolKey = false;
+					for (const char* k : kCamBools)
+						isBoolKey = isBoolKey || value.first == k;
+					if (!isBoolKey)
+					{
+						error = "[vpv.camera] unknown key '" + value.first + "'";
+						return false;
+					}
+					if (norm != "on" && norm != "off")
+					{
+						error = "[vpv.camera] invalid " + value.first + " '" + value.second + "'";
+						return false;
+					}
+				}
+			}
+			if (const auto* skelValues = config.GetSectionValues("vpv.skeleton"))
+			{
+				auto parseIntRange = [](const std::string& raw, int lo, int hi) -> bool {
+					const std::string t = ConfigFile::NormalizeName(raw);
+					if (t.empty())
+						return false;
+					char* end = nullptr;
+					const long v = std::strtol(t.c_str(), &end, 10);
+					return end != t.c_str() && *end == '\0' && v >= lo && v <= hi;
+				};
+				for (const auto& value : *skelValues)
+				{
+					const std::string& k = value.first;
+					const std::string norm = ConfigFile::NormalizeName(value.second);
+					if (k == "analysis_lane")
+					{
+						if (norm != "off" && norm != "shadow" && norm != "on")
+						{
+							error = "[vpv.skeleton] invalid analysis_lane '" + value.second + "'";
+							return false;
+						}
+					}
+					else if (k == "analysis_lane_chunk_us" || k == "analysis_lane_test_wait_ms")
+					{
+						if (!parseIntRange(value.second, 0, 4000000))
+						{
+							error = "[vpv.skeleton] invalid " + k + " '" + value.second + "'";
+							return false;
+						}
+					}
+					else if (k == "analysis_lane_deterministic")
+					{
+						if (norm != "auto" && norm != "on" && norm != "off")
+						{
+							error = "[vpv.skeleton] invalid analysis_lane_deterministic '" + value.second + "'";
+							return false;
+						}
+					}
+					else if (k == "skeleton_gpu_gap")
+					{
+						if (norm != "off" && norm != "after_render")
+						{
+							error = "[vpv.skeleton] invalid skeleton_gpu_gap '" + value.second + "'";
+							return false;
+						}
+					}
+					else if (k == "grain_split_storage")
+					{
+						if (norm != "full" && norm != "compact")
+						{
+							error = "[vpv.skeleton] invalid grain_split_storage '" + value.second + "'";
+							return false;
+						}
+					}
+					else if (k == "lane_tap_source")
+					{
+						if (norm != "auto" && norm != "cpu")
+						{
+							error = "[vpv.skeleton] invalid lane_tap_source '" + value.second + "'";
+							return false;
+						}
+					}
+					else if (k == "camera_link")
+					{
+						if (norm != "off" && norm != "report")
+						{
+							error = "[vpv.skeleton] invalid camera_link '" + value.second + "'";
+							return false;
+						}
+					}
+					else if (k == "source_stats_walk")
+					{
+						if (norm != "original" && norm != "lane")
+						{
+							error = "[vpv.skeleton] invalid source_stats_walk '" + value.second + "'";
+							return false;
+						}
+					}
+					else
+					{
+						error = "[vpv.skeleton] unknown key '" + k + "'";
+						return false;
+					}
+				}
+			}
+			return true;
+		}
+
+		bool ValidateStartupSections(const ConfigFile& config, std::string& error, bool validateVpv)
+		{
+			if (!ConfigSchema::ValidateSection(config, "ambient", Ambient::SchemaRules(), error) ||
+				Ambient::PortClashesWithProjector(config, error))
+				return false;
+			std::string globalHotkeys;
+			if (config.TryGetString("shortcuts", "global_hotkeys", globalHotkeys) &&
+				!RendererProfileConfig::IsBoolean(globalHotkeys))
+			{
+				error = "[shortcuts] key 'global_hotkeys' must be a Boolean";
+				return false;
+			}
+			std::string globalActions;
+			if (config.TryGetString("shortcuts", "global_actions", globalActions))
+			{
+				std::string unknown;
+				if (!ShortcutGlobalActionsValid(globalActions, unknown))
+				{
+					error = "[shortcuts] global_actions: '" + unknown +
+						"' is not a shortcut action (use keys such as config_editor, toggle_noui)";
+					return false;
+				}
+			}
+			if (!LedDrive::Validate(config, error))
+				return false;
+			if (!Calibration::ValidateConfig(config, error))
+				return false;
+			if (validateVpv && !RendererProfileConfig::ProfileSchemaHooks::ValidateSections(config, error))
+				return false;
+			return true;
+		}
+
+		namespace
+		{
+			bool IsVpvShortcutChordKey(const std::string& key)
+			{
+				return key == "room_lights" ||
+					key == "state_report" ||
+					key == "raw_capture" ||
+					key == "dv_compare_capture" ||
+					key == "toggle_activity_toast";
+			}
+
+			bool IsVpvChromaValue(const std::string& raw)
+			{
+				const std::string n = ConfigFile::NormalizeName(raw);
+				return n == "auto" || n == "upscaler" || n == "catmull_rom" ||
+					n == "bilinear" || n == "bicubic" || n == "lanczos" ||
+					n == "ewa_lanczos" || n == "ewa_lanczossharp";
+			}
+
+			bool IsVpvDitherValue(const std::string& raw)
+			{
+				const std::string n = ConfigFile::NormalizeName(raw);
+				for (const Vpv::DitherChoice& choice : Vpv::VpvDitherChoices())
+				{
+					if (ConfigFile::NormalizeName(choice.data) == n)
+						return true;
+				}
+				return false;
+			}
+
+			bool IsVpvRendererProfileSection(const std::string& sec, std::string& groupOut)
+			{
+				groupOut.clear();
+				if (sec == "vprenderer" || sec == "vpvr.display" || sec == "display")
+					return true;
+				if (sec.rfind("profiles.display.", 0) == 0)
+					return true;
+				if (sec.rfind("vprenderer.scaling.", 0) == 0 || sec == "vprenderer.scaling" ||
+					sec.rfind("profiles.scaling.", 0) == 0)
+				{
+					groupOut = "scaling";
+					return true;
+				}
+				if (sec.rfind("vprenderer.motion.", 0) == 0 || sec == "vprenderer.motion" ||
+					sec.rfind("profiles.motion.", 0) == 0)
+				{
+					groupOut = "motion";
+					return true;
+				}
+				if (sec.rfind("vprenderer.viewport.", 0) == 0 || sec == "vprenderer.viewport" ||
+					sec.rfind("profiles.viewport.", 0) == 0)
+				{
+					groupOut = "viewport";
+					return true;
+				}
+				if (sec.rfind("vprenderer.input.", 0) == 0 || sec == "vprenderer.input" ||
+					sec.rfind("profiles.input.", 0) == 0)
+				{
+					groupOut = "input";
+					return true;
+				}
+				if (sec.rfind("vprenderer.", 0) == 0)
+				{
+					const std::string rest = sec.substr(11);
+					if (rest.empty())
+						return false;
+					const size_t dot = rest.find('.');
+					if (dot == std::string::npos)
+						return true;
+					const std::string sub = rest.substr(0, dot);
+					if (sub == "input_processing" || sub == "color" || sub == "output" ||
+						sub == "zoom" || sub == "subtitles")
+						return false;
+					return true;
+				}
+				return false;
+			}
+
+			bool ValidateVpvRendererSection(const ConfigFile& config, const std::string& sec,
+				const std::string& specificGroup, std::string& error)
+			{
+				const auto* values = config.GetSectionValues(sec);
+				if (!values)
+					return true;
+				using Verdict = RendererProfileConfig::ProfileSchemaHooks::Verdict;
+				const bool allowChromaDither = specificGroup.empty() || specificGroup == "scaling";
+				for (const auto& kv : *values)
+				{
+					const std::string& k = kv.first;
+					const std::string& v = kv.second;
+					if (k == "when")
+					{
+						std::string exprError;
+						if (!Vpv::RuleExpression::Validate(v, exprError, true))
+						{
+							error = "[" + sec + "] invalid when: " + exprError;
+							return false;
+						}
+						continue;
+					}
+					if (allowChromaDither && k == "chroma_upscaler")
+					{
+						if (!IsVpvChromaValue(v))
+						{
+							error = "[" + sec + "] invalid chroma_upscaler '" + v + "'";
+							return false;
+						}
+						continue;
+					}
+					if (allowChromaDither && k == "dithering")
+					{
+						if (!IsVpvDitherValue(v))
+						{
+							error = "[" + sec + "] invalid dithering '" + v + "'";
+							return false;
+						}
+						continue;
+					}
+					Verdict verdict = Verdict::NotMine;
+					if (!specificGroup.empty())
+					{
+						verdict = RendererProfileConfig::ProfileSchemaHooks::Validate(specificGroup, k, v);
+					}
+					else
+					{
+						static const char* const kGroups[] = { "input", "motion", "scaling", "viewport", "base" };
+						for (const char* group : kGroups)
+						{
+							const Verdict candidate = RendererProfileConfig::ProfileSchemaHooks::Validate(group, k, v);
+							if (candidate != Verdict::NotMine)
+							{
+								verdict = candidate;
+								break;
+							}
+						}
+					}
+					if (verdict == Verdict::Valid)
+						continue;
+					if (verdict == Verdict::Invalid)
+					{
+						error = "[" + sec + "] invalid " + k + " '" + v + "'";
+						return false;
+					}
+					error = "[" + sec + "] unknown VP-V key '" + k + "'";
+					return false;
+				}
+				return true;
+			}
+		}
+
+		bool ValidateVpvConfig(const ConfigFile& config, std::string& error)
+		{
+			error.clear();
+			const std::vector<std::string> sections = config.GetSectionNames();
+			for (const std::string& rawSection : sections)
+			{
+				const std::string sec = ConfigFile::NormalizeName(rawSection);
+				if (sec == "vpv" || sec == "vpv.camera" || sec == "vpv.skeleton")
+					continue;
+				if (sec.rfind("vpv.", 0) == 0)
+				{
+					error = "unknown VP-V section [" + sec + "]";
+					return false;
+				}
+				if (sec == "ambient")
+					continue;
+				if (LedDrive::OwnsSection(sec) || Calibration::OwnsSection(sec))
+					continue;
+				if (sec == "shortcuts")
+				{
+					const auto* values = config.GetSectionValues(sec);
+					if (!values)
+						continue;
+					for (const auto& kv : *values)
+					{
+						if (kv.first == "global_hotkeys")
+						{
+							if (!RendererProfileConfig::IsBoolean(kv.second))
+							{
+								error = "[shortcuts] key 'global_hotkeys' must be true or false; got '" + kv.second + "'";
+								return false;
+							}
+						}
+						else if (kv.first == "global_actions")
+						{
+							std::string unknown;
+							if (!ShortcutGlobalActionsValid(kv.second, unknown))
+							{
+								error = "[shortcuts] global_actions: '" + unknown +
+									"' is not a shortcut action (use keys such as config_editor, toggle_noui)";
+								return false;
+							}
+						}
+						else if (IsVpvShortcutChordKey(kv.first))
+						{
+							const std::string trimmed = ConfigFile::Trim(kv.second);
+							std::string canonical;
+							if (!trimmed.empty() && !RendererProfileConfig::CanonicalizeKeyChord(trimmed, canonical))
+							{
+								error = "[shortcuts] key '" + kv.first + "' has invalid shortcut '" + kv.second + "'";
+								return false;
+							}
+						}
+						else
+						{
+							error = "[shortcuts] unknown VP-V key '" + kv.first + "'";
+							return false;
+						}
+					}
+					continue;
+				}
+				if (sec == "general" || sec == "command_line")
+				{
+					std::vector<ConfigSchema::KeyRule> rules = MainConfigSchema::SchemaHooks::VpRules("general");
+					ConfigSchema::KeyRule recoveryRule;
+					recoveryRule.key = "bounded_invalid_capture_recovery";
+					recoveryRule.validator = [](const std::string& value) {
+						return RendererProfileConfig::IsBoolean(value);
+					};
+					recoveryRule.expected = "true or false";
+					rules.push_back(std::move(recoveryRule));
+					if (!ConfigSchema::ValidateSection(config, sec, rules, error))
+						return false;
+					continue;
+				}
+				if (sec == "decklink")
+				{
+					if (!ConfigSchema::ValidateSection(config, sec, MainConfigSchema::SchemaHooks::VpRules("decklink"), error))
+						return false;
+					continue;
+				}
+				if (sec == "logging")
+				{
+					if (!ConfigSchema::ValidateSection(config, sec, MainConfigSchema::SchemaHooks::VpRules("logging"), error))
+						return false;
+					continue;
+				}
+				if (sec == "queue" || sec.rfind("queue.", 0) == 0 || sec.rfind("profiles.queue.", 0) == 0)
+				{
+					const bool allowWhen = sec.rfind("queue.", 0) == 0 || sec.rfind("profiles.queue.", 0) == 0;
+					std::vector<ConfigSchema::KeyRule> rules = MainConfigSchema::SchemaHooks::VpRules("queue");
+					ConfigSchema::KeyRule lookaheadRule;
+					lookaheadRule.key = "active_picture_lookahead_frames";
+					lookaheadRule.validator = [](const std::string& value) {
+						if (ConfigFile::NormalizeName(value) == "auto")
+							return true;
+						int parsed = 0;
+						return RendererProfileConfig::ParseInteger(value, -1, 8, parsed);
+					};
+					lookaheadRule.expected = "auto, -1, or an integer from 0 to 8";
+					rules.push_back(std::move(lookaheadRule));
+					if (const auto* values = config.GetSectionValues(sec))
+					{
+						for (const auto& kv : *values)
+						{
+							if (allowWhen && kv.first == "when")
+							{
+								std::string exprError;
+								if (!Vpv::RuleExpression::Validate(kv.second, exprError, true))
+								{
+									error = "[" + sec + "] invalid when: " + exprError;
+									return false;
+								}
+								continue;
+							}
+							const auto rule = std::find_if(rules.begin(), rules.end(),
+								[&kv](const ConfigSchema::KeyRule& candidate) { return candidate.key == kv.first; });
+							if (rule == rules.end())
+							{
+								error = "[" + sec + "] unknown key '" + kv.first + "'";
+								return false;
+							}
+							if (rule->validator && !rule->validator(kv.second))
+							{
+								error = "[" + sec + "] key '" + kv.first +
+									"' must be " + rule->expected + "; got '" + kv.second + "'";
+								return false;
+							}
+						}
+					}
+					continue;
+				}
+				std::string group;
+				if (IsVpvRendererProfileSection(sec, group))
+				{
+					if (!ValidateVpvRendererSection(config, sec, group, error))
+						return false;
+					continue;
+				}
+				error = "unknown VP-V section [" + sec + "]";
+				return false;
+			}
+			if (!ConfigSchema::ValidateSection(config, "ambient", Ambient::SchemaRules(), error) ||
+				Ambient::PortClashesWithProjector(config, error))
+				return false;
+			if (!LedDrive::Validate(config, error))
+				return false;
+			if (!Calibration::ValidateConfig(config, error))
+				return false;
+			if (!RendererProfileConfig::ProfileSchemaHooks::ValidateSections(config, error))
+				return false;
+			return true;
+		}
+	}
+
+	namespace ApplyPolicy
+	{
+		namespace
+		{
+			bool IsVpvLiveSection(const std::string& normalized)
+			{
+				return normalized == "vpv" || normalized == "vpv.camera" || normalized == "vpv.skeleton" ||
+					normalized == "ambient" ||
+					normalized == "led_drive" || ConfigurationApplyPolicy::HasPrefix(normalized, "led_drive") ||
+					normalized == "dynamic_drive" || ConfigurationApplyPolicy::HasPrefix(normalized, "dynamic_drive") ||
+					normalized == "projector" || ConfigurationApplyPolicy::HasPrefix(normalized, "projector") ||
+					normalized == "calibration" || ConfigurationApplyPolicy::HasPrefix(normalized, "calibration");
+			}
+
+			bool IsVpvRestartKey(const std::string& section, const std::string& key)
+			{
+				if (section != "vpv")
+					return false;
+				return key == "pipeline_original_pathway" || key == "pipeline_order" ||
+					key == "pipeline_entrance_once" || key == "output_segments_merged" ||
+					key == "frame_analysis_store" || key == "resync_event" ||
+					key == "entrance_gpu_drain";
+			}
+
+			ConfigurationApplyPolicy::Action ClassifyOne(const ConfigurationApplyPolicy::Change& change,
+				bool directShowActive)
+			{
+				const std::string section = ConfigurationApplyPolicy::NormalizeSection(change.section);
+				const std::string key = ConfigurationApplyPolicy::NormalizeSection(change.key);
+				if (IsVpvRestartKey(section, key))
+					return ConfigurationApplyPolicy::Action::RestartRenderer;
+				if (section == "vpv" && Vpv::Schema::IsKnownVpvUiKey(key))
+					return ConfigurationApplyPolicy::Action::ApplyInterface;
+				if (IsVpvLiveSection(section))
+					return ConfigurationApplyPolicy::Action::ApplyProfiles;
+				return ConfigurationApplyPolicy::ClassifyChange(change, directShowActive);
+			}
+		}
+
+		ConfigurationApplyPolicy::Action ClassifyChanges(
+			const std::vector<ConfigurationApplyPolicy::Change>& changes, bool directShowActive)
+		{
+			ConfigurationApplyPolicy::Action action = ConfigurationApplyPolicy::Action::SaveOnly;
+			for (const ConfigurationApplyPolicy::Change& change : changes)
+				action = (std::max)(action, ClassifyOne(change, directShowActive));
+			return action;
+		}
+
+		const char* EffectCategory(const std::string& normalized)
+		{
+			if (normalized == "vpv" || ConfigurationApplyPolicy::HasPrefix(normalized, "vpv"))
+				return "VP-V";
+			if (normalized == "led_drive" || ConfigurationApplyPolicy::HasPrefix(normalized, "led_drive") ||
+				normalized == "dynamic_drive" || ConfigurationApplyPolicy::HasPrefix(normalized, "dynamic_drive") ||
+				normalized == "projector" || ConfigurationApplyPolicy::HasPrefix(normalized, "projector"))
+				return "Dynamic Drive";
+			if (normalized == "ambient")
+				return "Ambient";
+			return nullptr;
+		}
+	}
+}
+
+namespace DisplayRuleExpression
+{
+	// audit 2026-10-16: the one spelling of ${source_rate}, shared by every
+	// lookup (StateVariables, the madVR target-shader lookup and the VP
+	// renderer's legacy lookup).  It is the nominal whole-number rate rounded
+	// to the nearest integer: 59.94 -> 60, 29.97 -> 30, 23.976 -> 24, 50 -> 50.
+	// A missing, non-finite or non-positive rate reads as "0".
+	std::string NominalSourceRateText(double rateHz)
+	{
+		if (!std::isfinite(rateHz) || rateHz <= 0.0) return "0";
+		return std::to_string(static_cast<long long>(std::floor(rateHz + 0.5)));
+	}
+}
+
+namespace RendererProfileConfig
+{
+	// Hunt 2 (02-dv L6): the content classifier's own inputs. A profile whose when:
+	// rule reads `content` and sets one of them would change the class that selected it
+	// and loop with the hold time; the renderer ignores them there (cadence_class_fixes)
+	// and the configuration check warns.
+	bool IsContentClassifierInput(const std::string& key)
+	{
+		return key == "intent_content" || key == "source_class" || key == "dejudder_pulldown" ||
+			key == "cadence_class_fixes";
+	}
+
+	bool IsContentGated(const Profile& profile)
+	{
+		return !profile.when.empty() && profile.whenExpression.Variables().count("content") != 0;
+	}
+
+	// r6 fix 6 (queue item 24, owner approved): a [vprenderer.Default] section that the renderer did
+	// not apply is a silent surprise (minimal files without [general] or [vprenderer] are not read
+	// as a unified configuration, so every profile section is ignored).
+	std::string DefaultSectionNotAppliedWarning(const ConfigFile& config,
+		const std::set<std::string>& appliedSections, const std::string& activeProfiles)
+	{
+		const std::string section = ConfigFile::NormalizeName("vprenderer.Default");
+		if (!config.HasSection(section) || appliedSections.count(section) != 0)
+			return {};
+		(void)activeProfiles;
+		if (IsUnified(config))
+			return {};
+		const std::string why = "this file is not read as a unified configuration (no [vprenderer] or [general] section), "
+			"so profile sections are ignored; add [general] (or the [vprenderer] baseline) to use it";
+		return "WARNING: [vprenderer.Default] exists but is not applied: " + why;
+	}
+
+	// Hunt 2 (02-dv L6): warns for every content-gated profile that sets one of the
+	// classifier's own inputs (the renderer ignores them there).
+	void AppendContentGateWarnings(Model& model)
+	{
+		for (const auto& entry : model.profiles)
+			if (IsContentGated(entry.second))
+				for (const auto& setting : entry.second.settings)
+					if (IsContentClassifierInput(setting.first))
+						model.warnings.push_back("[profile " + entry.first + "] " + setting.first +
+							" is ignored: the profile's when= reads content, which this key changes");
+	}
+}
+
+namespace Vpv
+{
+	namespace RuleExpression
+	{
+		namespace
+		{
+			enum class Op { Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual, Contains };
+			enum class TokKind
+			{
+				End, Word, LParen, RParen, And, Or, Not,
+				Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual, Contains, Alternative, Invalid
+			};
+			struct Tok
+			{
+				TokKind kind = TokKind::End;
+				std::string text;
+				bool quoted = false;
+			};
+
+			bool IsProfileSelVar(const std::string& name)
+			{
+				return DisplayRuleExpression::IsProfileVariable(name, "profile.") ||
+					DisplayRuleExpression::IsProfileVariable(name, "previous_profile.") ||
+					(name.size() > 9 && name.compare(0, 9, "previous.") == 0 &&
+						DisplayRuleExpression::IsProfileVariable(name.substr(9), "profile."));
+			}
+
+			class VpvLexer
+			{
+			public:
+				explicit VpvLexer(const std::string& src) : m_src(src) {}
+
+				Tok Next()
+				{
+					while (m_pos < m_src.size() &&
+						std::isspace(static_cast<unsigned char>(m_src[m_pos])))
+						++m_pos;
+					if (m_pos >= m_src.size())
+						return Tok{};
+					const char c = m_src[m_pos];
+					auto matchTwo = [&](char a, char b, TokKind kind, Tok& out) -> bool {
+						if (c == a && m_pos + 1 < m_src.size() && m_src[m_pos + 1] == b)
+						{
+							out.kind = kind;
+							out.text = std::string() + a + b;
+							out.quoted = false;
+							m_pos += 2;
+							return true;
+						}
+						return false;
+					};
+					Tok t;
+					if (matchTwo('&', '&', TokKind::And, t)) return t;
+					if (matchTwo('|', '|', TokKind::Or, t)) return t;
+					if (matchTwo('=', '=', TokKind::Equal, t)) return t;
+					if (matchTwo('!', '=', TokKind::NotEqual, t)) return t;
+					if (matchTwo('<', '=', TokKind::LessEqual, t)) return t;
+					if (matchTwo('>', '=', TokKind::GreaterEqual, t)) return t;
+					if (matchTwo('~', '=', TokKind::Contains, t)) return t;
+					if (c == '(') { ++m_pos; return Tok{ TokKind::LParen, "(", false }; }
+					if (c == ')') { ++m_pos; return Tok{ TokKind::RParen, ")", false }; }
+					if (c == '!') { ++m_pos; return Tok{ TokKind::Not, "!", false }; }
+					if (c == '=') { ++m_pos; return Tok{ TokKind::Equal, "=", false }; }
+					if (c == '<') { ++m_pos; return Tok{ TokKind::Less, "<", false }; }
+					if (c == '>') { ++m_pos; return Tok{ TokKind::Greater, ">", false }; }
+					if (c == '|') { ++m_pos; return Tok{ TokKind::Alternative, "|", false }; }
+					if (c == '"' || c == '\'')
+					{
+						const char quote = c;
+						++m_pos;
+						std::string text;
+						while (m_pos < m_src.size() && m_src[m_pos] != quote)
+						{
+							if (m_src[m_pos] == '\\' && m_pos + 1 < m_src.size())
+								++m_pos;
+							text.push_back(m_src[m_pos++]);
+						}
+						if (m_pos >= m_src.size() || m_src[m_pos] != quote)
+							return Tok{ TokKind::Invalid, "unterminated string literal", false };
+						++m_pos;
+						return Tok{ TokKind::Word, text, true };
+					}
+					if (c == '&' || c == '~')
+						return Tok{ TokKind::Invalid, std::string("unexpected operator '") + c + "'", false };
+					std::string word;
+					while (m_pos < m_src.size())
+					{
+						const char ch = m_src[m_pos];
+						if (std::isspace(static_cast<unsigned char>(ch)) ||
+							ch == '(' || ch == ')' || ch == '&' || ch == '|' ||
+							ch == '!' || ch == '=' || ch == '<' || ch == '>' ||
+							ch == '~' || ch == '"' || ch == '\'')
+							break;
+						word.push_back(ch);
+						++m_pos;
+					}
+					return Tok{ TokKind::Word, word, false };
+				}
+
+			private:
+				const std::string& m_src;
+				size_t m_pos = 0;
+			};
+		}
+
+		struct Expression::Node
+		{
+			enum class Kind { Comparison, Not, And, Or };
+			Kind kind = Kind::Comparison;
+			std::string variable;
+			DisplayRuleExpression::ValueType type = DisplayRuleExpression::ValueType::Text;
+			Op operation = Op::Equal;
+			std::vector<std::string> expected;
+			std::shared_ptr<const Node> left;
+			std::shared_ptr<const Node> right;
+
+			bool Evaluate(const DisplayRuleExpression::ValueLookup& lookup, bool& value, int& specificity) const
+			{
+				if (kind == Kind::Not)
+				{
+					if (!left->Evaluate(lookup, value, specificity))
+						return false;
+					value = !value;
+					return true;
+				}
+				if (kind == Kind::And || kind == Kind::Or)
+				{
+					bool leftVal = false;
+					bool rightVal = false;
+					int leftSpec = 0;
+					int rightSpec = 0;
+					if (!left->Evaluate(lookup, leftVal, leftSpec) ||
+						!right->Evaluate(lookup, rightVal, rightSpec))
+						return false;
+					if (kind == Kind::And)
+					{
+						value = leftVal && rightVal;
+						specificity = leftSpec + rightSpec;
+					}
+					else
+					{
+						value = leftVal || rightVal;
+						specificity = (leftVal && rightVal)
+							? (std::max)(leftSpec, rightSpec)
+							: (leftVal ? leftSpec : rightSpec);
+					}
+					return true;
+				}
+
+				specificity = variable == "key" ? 0 : 1;
+				std::string actual;
+				if (!lookup || !lookup(variable, actual) || actual.empty())
+				{
+					value = false;
+					return true;
+				}
+				if (variable != "key")
+				{
+					actual = IsProfileSelVar(variable)
+						? DisplayRuleExpression::NormalizeProfileComparisonName(actual)
+						: ConfigFile::NormalizeName(actual);
+				}
+				if (type == DisplayRuleExpression::ValueType::Number)
+				{
+					double actualNum = 0.0;
+					if (!DisplayRuleExpression::ParseNumber(actual, actualNum))
+					{
+						value = false;
+						return true;
+					}
+					if (operation == Op::Equal || operation == Op::NotEqual)
+					{
+						bool eq = false;
+						const double tol =
+							(variable == "cadence" || variable == "actual_refresh" ||
+							 variable == "requested_refresh" || variable == "previous_refresh") ? 0.0005 : 0.0;
+						for (size_t i = 0; i < expected.size(); ++i)
+						{
+							double lo = 0.0;
+							double hi = 0.0;
+							DisplayRuleExpression::ParseNumberOrRange(expected[i], lo, hi);
+							if (actualNum >= lo - tol && actualNum <= hi + tol)
+								eq = true;
+						}
+						value = (operation == Op::Equal) ? eq : !eq;
+						return true;
+					}
+					double expNum = 0.0;
+					DisplayRuleExpression::ParseNumber(expected.front(), expNum);
+					switch (operation)
+					{
+					case Op::Less: value = actualNum < expNum; break;
+					case Op::LessEqual: value = actualNum <= expNum; break;
+					case Op::Greater: value = actualNum > expNum; break;
+					case Op::GreaterEqual: value = actualNum >= expNum; break;
+					default: value = false; break;
+					}
+					return true;
+				}
+				if (operation == Op::Contains)
+				{
+					value = actual.find(expected.front()) != std::string::npos;
+					return true;
+				}
+				const bool eq = std::find(expected.begin(), expected.end(), actual) != expected.end();
+				value = (operation == Op::Equal) ? eq : !eq;
+				return true;
+			}
+		};
+
+		namespace
+		{
+			class VpvParser
+			{
+			public:
+				VpvParser(const std::string& src, bool strict)
+					: m_lexer(src), m_strict(strict) {}
+
+				bool Parse(std::shared_ptr<const Expression::Node>& root,
+					std::set<std::string>& variables, std::string& error)
+				{
+					m_vars = &variables;
+					Advance();
+					if (m_cur.kind == TokKind::End)
+					{
+						error = "expression is empty";
+						return false;
+					}
+					if (!ParseOr(root, error))
+						return false;
+					if (m_cur.kind != TokKind::End)
+					{
+						error = "unexpected token '" + m_cur.text + "'";
+						return false;
+					}
+					return true;
+				}
+
+			private:
+				void Advance() { m_cur = m_lexer.Next(); }
+
+				bool ParseOr(std::shared_ptr<const Expression::Node>& node, std::string& error)
+				{
+					if (!ParseAnd(node, error))
+						return false;
+					while (m_cur.kind == TokKind::Or)
+					{
+						Advance();
+						std::shared_ptr<const Expression::Node> rhs;
+						if (!ParseAnd(rhs, error))
+							return false;
+						std::shared_ptr<Expression::Node> combined(new Expression::Node());
+						combined->kind = Expression::Node::Kind::Or;
+						combined->left = node;
+						combined->right = rhs;
+						node = combined;
+					}
+					return true;
+				}
+
+				bool ParseAnd(std::shared_ptr<const Expression::Node>& node, std::string& error)
+				{
+					if (!ParseNot(node, error))
+						return false;
+					while (m_cur.kind == TokKind::And)
+					{
+						Advance();
+						std::shared_ptr<const Expression::Node> rhs;
+						if (!ParseNot(rhs, error))
+							return false;
+						std::shared_ptr<Expression::Node> combined(new Expression::Node());
+						combined->kind = Expression::Node::Kind::And;
+						combined->left = node;
+						combined->right = rhs;
+						node = combined;
+					}
+					return true;
+				}
+
+				bool ParseNot(std::shared_ptr<const Expression::Node>& node, std::string& error)
+				{
+					if (m_cur.kind == TokKind::Not)
+					{
+						Advance();
+						std::shared_ptr<const Expression::Node> inner;
+						if (!ParseNot(inner, error))
+							return false;
+						std::shared_ptr<Expression::Node> negated(new Expression::Node());
+						negated->kind = Expression::Node::Kind::Not;
+						negated->left = inner;
+						node = negated;
+						return true;
+					}
+					return ParsePrimary(node, error);
+				}
+
+				bool ParsePrimary(std::shared_ptr<const Expression::Node>& node, std::string& error)
+				{
+					if (m_cur.kind == TokKind::Invalid)
+					{
+						error = m_cur.text;
+						return false;
+					}
+					if (m_cur.kind == TokKind::LParen)
+					{
+						Advance();
+						if (!ParseOr(node, error))
+							return false;
+						if (m_cur.kind != TokKind::RParen)
+						{
+							error = "missing closing ')'";
+							return false;
+						}
+						Advance();
+						return true;
+					}
+					return ParseComparison(node, error);
+				}
+
+				bool ParseComparison(std::shared_ptr<const Expression::Node>& node, std::string& error)
+				{
+					if (m_cur.kind != TokKind::Word)
+					{
+						error = "expected a variable";
+						return false;
+					}
+					const std::string ref = m_cur.text;
+					std::string varText = ref;
+					if (varText.size() >= 2 && varText[0] == '$' && varText[1] == '{')
+					{
+						if (varText.size() < 4 || varText.back() != '}')
+						{
+							error = "unterminated variable reference '" + ref + "'";
+							return false;
+						}
+						varText = varText.substr(2, varText.size() - 3);
+					}
+					else if (!varText.empty() && varText.front() == '$')
+					{
+						varText.erase(0, 1);
+					}
+					const std::string variable = ConfigFile::NormalizeName(varText);
+					DisplayRuleExpression::ValueType type = DisplayRuleExpression::ValueType::Text;
+					if (!Vpv::RuleExpression::GetVariableType(variable, type))
+					{
+						error = "unknown variable '${" + variable + "}'";
+						return false;
+					}
+					m_vars->insert(variable);
+					Advance();
+
+					Op op = Op::Equal;
+					const std::string opText = m_cur.text;
+					switch (m_cur.kind)
+					{
+					case TokKind::Contains: op = Op::Contains; Advance(); break;
+					case TokKind::Equal: op = Op::Equal; Advance(); break;
+					case TokKind::NotEqual: op = Op::NotEqual; Advance(); break;
+					case TokKind::Less: op = Op::Less; Advance(); break;
+					case TokKind::LessEqual: op = Op::LessEqual; Advance(); break;
+					case TokKind::Greater: op = Op::Greater; Advance(); break;
+					case TokKind::GreaterEqual: op = Op::GreaterEqual; Advance(); break;
+					default:
+						if (type != DisplayRuleExpression::ValueType::Boolean)
+						{
+							error = "expected comparison operator after '${" + variable + "}'";
+							return false;
+						}
+						break;
+					}
+					if (m_strict && opText == "=")
+					{
+						error = "unified expressions require '==' rather than '='";
+						return false;
+					}
+
+					std::vector<std::string> expected;
+					std::vector<bool> quoted;
+					if (m_cur.kind == TokKind::Word)
+					{
+						expected.push_back(variable == "key" ? m_cur.text :
+							(IsProfileSelVar(variable)
+								? DisplayRuleExpression::NormalizeProfileComparisonName(m_cur.text)
+								: ConfigFile::NormalizeName(m_cur.text)));
+						quoted.push_back(m_cur.quoted);
+						Advance();
+						while (m_cur.kind == TokKind::Alternative)
+						{
+							if (m_strict)
+							{
+								error = "unified expressions require full comparisons joined by '||'";
+								return false;
+							}
+							Advance();
+							if (m_cur.kind != TokKind::Word)
+							{
+								error = "expected value after '|'";
+								return false;
+							}
+							expected.push_back(variable == "key" ? m_cur.text :
+								(IsProfileSelVar(variable)
+									? DisplayRuleExpression::NormalizeProfileComparisonName(m_cur.text)
+									: ConfigFile::NormalizeName(m_cur.text)));
+							quoted.push_back(m_cur.quoted);
+							Advance();
+						}
+					}
+					else if (type == DisplayRuleExpression::ValueType::Boolean && op == Op::Equal)
+					{
+						expected.push_back("true");
+						quoted.push_back(false);
+					}
+					else
+					{
+						error = "expected comparison value for '${" + variable + "}'";
+						return false;
+					}
+
+					if (op == Op::Contains)
+					{
+						if (type != DisplayRuleExpression::ValueType::Text || variable == "key")
+						{
+							error = "'${" + variable + "}' does not support ~=";
+							return false;
+						}
+						if (expected.size() != 1 || !quoted.front() || expected.front().empty())
+						{
+							error = "~= requires exactly one non-empty quoted substring";
+							return false;
+						}
+					}
+					if (type == DisplayRuleExpression::ValueType::Boolean)
+					{
+						for (size_t i = 0; i < expected.size(); ++i)
+						{
+							if (expected[i] != "true" && expected[i] != "false")
+							{
+								error = "'${" + variable + "}' accepts only true or false";
+								return false;
+							}
+						}
+					}
+					if (type == DisplayRuleExpression::ValueType::Number)
+					{
+						if (op != Op::Equal && op != Op::NotEqual && expected.size() != 1)
+						{
+							error = "numeric comparisons accept exactly one value";
+							return false;
+						}
+						for (size_t i = 0; i < expected.size(); ++i)
+						{
+							double lo = 0.0;
+							double hi = 0.0;
+							if (!DisplayRuleExpression::ParseNumberOrRange(expected[i], lo, hi))
+							{
+								error = "'${" + variable + "}' requires a numeric value";
+								return false;
+							}
+							if (op != Op::Equal && op != Op::NotEqual && lo != hi)
+							{
+								error = "'${" + variable + "}' ranges are supported only with = or !=";
+								return false;
+							}
+						}
+					}
+					else if (op != Op::Equal && op != Op::NotEqual && op != Op::Contains)
+					{
+						error = "'${" + variable + "}' supports only == and !=";
+						return false;
+					}
+
+					std::shared_ptr<Expression::Node> cmp(new Expression::Node());
+					cmp->kind = Expression::Node::Kind::Comparison;
+					cmp->variable = variable;
+					cmp->type = type;
+					cmp->operation = op;
+					cmp->expected = std::move(expected);
+					node = cmp;
+					return true;
+				}
+
+				VpvLexer m_lexer;
+				bool m_strict = false;
+				Tok m_cur;
+				std::set<std::string>* m_vars = nullptr;
+			};
+		}
+
+		bool IsVpvVariable(const std::string& name)
+		{
+			std::string norm = ConfigFile::NormalizeName(name);
+			if (norm.size() > 9 && norm.compare(0, 9, "previous.") == 0)
+				norm.erase(0, 9);
+			return norm == "source" || norm == "content" || norm == "ambient" || norm == "hdr_inferred";
+		}
+
+		bool GetVariableType(const std::string& name, DisplayRuleExpression::ValueType& type)
+		{
+			std::string norm = ConfigFile::NormalizeName(name);
+			if (norm.size() > 9 && norm.compare(0, 9, "previous.") == 0)
+				norm.erase(0, 9);
+			if (norm == "source" || norm == "content" || norm == "ambient")
+			{
+				type = DisplayRuleExpression::ValueType::Text;
+				return true;
+			}
+			if (norm == "hdr_inferred")
+			{
+				type = DisplayRuleExpression::ValueType::Boolean;
+				return true;
+			}
+			return DisplayRuleExpression::GetVariableType(name, type);
+		}
+
+		Expression::Expression() = default;
+		Expression::~Expression() = default;
+		Expression::Expression(const Expression&) = default;
+		Expression& Expression::operator=(const Expression&) = default;
+		Expression::Expression(Expression&&) noexcept = default;
+		Expression& Expression::operator=(Expression&&) noexcept = default;
+
+		bool Expression::Compile(const std::string& source, std::string& error, bool strict)
+		{
+			m_source = source;
+			m_root.reset();
+			m_variables.clear();
+			error.clear();
+			VpvParser parser(source, strict);
+			return parser.Parse(m_root, m_variables, error);
+		}
+
+		bool Expression::Matches(const DisplayRuleExpression::ValueLookup& lookup, int& specificity, std::string& error) const
+		{
+			error.clear();
+			specificity = 0;
+			if (!m_root)
+			{
+				error = "expression was not compiled";
+				return false;
+			}
+			bool matched = false;
+			return m_root->Evaluate(lookup, matched, specificity) && matched;
+		}
+
+		bool Validate(const std::string& expression, std::string& error, bool strict)
+		{
+			Expression compiled;
+			return compiled.Compile(expression, error, strict);
+		}
+
+		bool Matches(const std::string& expression, const DisplayRuleExpression::ValueLookup& lookup,
+			int& specificity, std::string& error, bool strict)
+		{
+			Expression compiled;
+			return compiled.Compile(expression, error, strict) &&
+				compiled.Matches(lookup, specificity, error);
+		}
+	}
+
+	namespace ProfileRules
+	{
+		namespace
+		{
+			bool IsChildRendererGroupName(const std::string& name)
+			{
+				return name == "input" || name == "scaling" || name == "motion" ||
+					name == "viewport" || name == "zoom" || name == "color" ||
+					name == "output" || name == "subtitles" || name == "input_processing";
+			}
+		}
+
+		bool ReadDisplayProfiles(const ConfigFile& config, Model& model, std::string& error)
+		{
+			model = Model{};
+			error.clear();
+			if (!Vpv::Schema::ValidateVpvConfig(config, error))
+				return false;
+			const std::vector<std::string> sections = config.GetSectionNames();
+			for (size_t i = 0; i < sections.size(); ++i)
+			{
+				const std::string sec = ConfigFile::NormalizeName(sections[i]);
+				if (sec.rfind("vprenderer.", 0) != 0)
+					continue;
+				const std::string name = sec.substr(11);
+				if (name.empty() || name.find('.') != std::string::npos || IsChildRendererGroupName(name))
+					continue;
+				Profile profile;
+				profile.name = name;
+				profile.section = sec;
+				if (const auto* values = config.GetSectionValues(sec))
+				{
+					for (auto it = values->begin(); it != values->end(); ++it)
+					{
+						if (it->first == "when")
+							profile.when = it->second;
+						else
+							profile.settings[it->first] = it->second;
+					}
+				}
+				if (!profile.when.empty())
+				{
+					std::string exprError;
+					if (!profile.whenExpression.Compile(profile.when, exprError, true))
+					{
+						error = "[" + sec + "] invalid when: " + exprError;
+						return false;
+					}
+					if (profile.whenExpression.Variables().count("content") != 0)
+					{
+						for (auto it = profile.settings.begin(); it != profile.settings.end(); ++it)
+						{
+							if (RendererProfileConfig::IsContentClassifierInput(it->first))
+							{
+								model.warnings.push_back("[profile display." + profile.name + "] " + it->first +
+									" is ignored: the profile's when= reads content, which this key changes");
+							}
+						}
+					}
+				}
+				else if (model.defaultProfile.empty())
+				{
+					model.defaultProfile = profile.name;
+				}
+				model.profiles.push_back(std::move(profile));
+			}
+			if (model.defaultProfile.empty() && !model.profiles.empty())
+				model.defaultProfile = model.profiles.front().name;
+			return true;
+		}
+
+		bool SelectDisplayProfile(const Model& model, const DisplayRuleExpression::ValueLookup& lookup,
+			std::string& selectedProfile, std::string& error)
+		{
+			error.clear();
+			selectedProfile = model.defaultProfile;
+			int bestSpecificity = -1;
+			for (size_t i = 0; i < model.profiles.size(); ++i)
+			{
+				const Profile& profile = model.profiles[i];
+				if (profile.when.empty())
+					continue;
+				int specificity = 0;
+				std::string exprError;
+				if (profile.whenExpression.Matches(lookup, specificity, exprError))
+				{
+					if (specificity > bestSpecificity)
+					{
+						bestSpecificity = specificity;
+						selectedProfile = profile.name;
+					}
+				}
+				else if (!exprError.empty())
+				{
+					error = exprError;
+					return false;
+				}
+			}
+			return true;
+		}
+	}
+}

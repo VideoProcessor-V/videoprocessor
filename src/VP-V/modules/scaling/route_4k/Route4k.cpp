@@ -1,0 +1,1066 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+#include <VP-V/modules/scaling/route_4k/Route4k.h>
+
+#include <VP-V/core/ChromaSiting.h>
+#include <VP-V/core/LumaWeights.h>
+#include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
+#include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
+#include <VP-V/modules/scaling/shared/MotionMapDispatch.h>
+
+#include <libplacebo/shaders/custom.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+namespace Route4k
+{
+	namespace
+	{
+		std::string NormaliseToken(const std::string& s)
+		{
+			size_t a = 0;
+			while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a])))
+				++a;
+			size_t b = s.size();
+			while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1])))
+				--b;
+			std::string out;
+			out.reserve(b - a);
+			for (size_t i = a; i < b; ++i)
+				out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(s[i]))));
+			return out;
+		}
+
+		void AppendNote(std::string& dst, const std::string& entry)
+		{
+			if (entry.empty() || dst.find(entry) != std::string::npos)
+				return;
+			if (!dst.empty())
+				dst += "; ";
+			dst += entry;
+		}
+
+		const char* const CROP_CLAMP_BODY = R"GLSL(
+ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+ivec2 sz = imageSize(dst_img);
+if (p.x < sz.x && p.y < sz.y) {
+    ivec2 q = clamp(p, clamp_lo, clamp_hi);
+    imageStore(dst_img, p, texelFetch(src_tex, q, 0));
+}
+)GLSL";
+
+		// Compute body for the hybrid luma blend. Uses hb_weight from HybridBlend::WeightGlsl()
+		// directly (single source of truth) and writes unclamped float output so BTB (< 0.0)
+		// and WTW (> 1.0) pass through untouched. On single-plane RGB/RGBA inputs (`rgb_luma_only != 0`),
+		// applies the exact HybridBlend::BlendRgb luma-only law with LumaCoeff::ForSystem weights.
+		const char* const HYBRID_BLEND_BODY = R"GLSL(
+ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+ivec2 sz = imageSize(dst_img);
+if (p.x < sz.x && p.y < sz.y) {
+    vec4 s = texelFetch(sharp_tex, p, 0);
+    vec4 f = texelFetch(safe_tex, p, 0);
+    vec2 u = (vec2(p) + vec2(0.5)) / max(vec2(sz), vec2(1.0));
+    float e = edge_term;
+#ifdef R4K_EDGE_TEX
+    {
+        ivec2 esz = textureSize(edge_tex, 0);
+        ivec2 e_lo = clamp(ivec2(floor(crop_uv.xy * vec2(esz) + vec2(1e-6))), ivec2(0), esz - ivec2(1));
+        ivec2 e_hi = clamp(ivec2(ceil(crop_uv.zw * vec2(esz) - vec2(1e-6))) - ivec2(1), e_lo, esz - ivec2(1));
+        vec2 epos = clamp(u * vec2(esz) - vec2(0.5), vec2(e_lo), vec2(e_hi));
+        ivec2 e0 = clamp(ivec2(floor(epos)), e_lo, e_hi);
+        ivec2 e1 = min(e0 + ivec2(1), e_hi);
+        vec2 et = clamp(epos - vec2(e0), vec2(0.0), vec2(1.0));
+        float g00 = texelFetch(edge_tex, e0, 0).x;
+        float g10 = texelFetch(edge_tex, ivec2(e1.x, e0.y), 0).x;
+        float g01 = texelFetch(edge_tex, ivec2(e0.x, e1.y), 0).x;
+        float g11 = texelFetch(edge_tex, e1, 0).x;
+        float grad = mix(mix(g00, g10, et.x), mix(g01, g11, et.x), et.y) * edge_code_scale;
+        e = hb_edge_ramp(grad, edge_lo, edge_hi);
+    }
+#endif
+    float g = grain_term;
+#ifdef R4K_P10G_TEX
+    {
+        float y_ref = (rgb_luma_only != 0) ? dot(f.rgb, kw) : f.r;
+        y_ref = clamp((y_ref - y_range_offset) * y_range_inv_span, 0.0, 1.0);
+        float gslope = hb_grain_slope(y_ref);
+        ivec2 lsz = textureSize(p10g_tex, 0);
+        float pblk = max(p10g_block_px, 1.0);
+        ivec2 l_lo = clamp(ivec2(floor((crop_uv.xy * p10g_src_size) / pblk + vec2(1e-6))), ivec2(0), lsz - ivec2(1));
+        ivec2 l_hi = clamp(ivec2(ceil((crop_uv.zw * p10g_src_size) / pblk - vec2(1e-6))) - ivec2(1), l_lo, lsz - ivec2(1));
+        vec2 lpos = clamp((u * p10g_src_size) / pblk - vec2(0.5), vec2(l_lo), vec2(l_hi));
+        ivec2 l0 = clamp(ivec2(floor(lpos)), l_lo, l_hi);
+        vec2 lt = clamp(lpos - vec2(l0), vec2(0.0), vec2(1.0));
+        float nb00 = texelFetch(p10g_tex, clamp(l0 + ivec2(0, 0), l_lo, l_hi), 0).x;
+        float nb10 = texelFetch(p10g_tex, clamp(l0 + ivec2(1, 0), l_lo, l_hi), 0).x;
+        float nb01 = texelFetch(p10g_tex, clamp(l0 + ivec2(0, 1), l_lo, l_hi), 0).x;
+        float nb11 = texelFetch(p10g_tex, clamp(l0 + ivec2(1, 1), l_lo, l_hi), 0).x;
+        float g00 = hb_grain_block(nb00, grain_lo, grain_hi, grain_floor, p10g_scale * gslope);
+        float g10 = hb_grain_block(nb10, grain_lo, grain_hi, grain_floor, p10g_scale * gslope);
+        float g01 = hb_grain_block(nb01, grain_lo, grain_hi, grain_floor, p10g_scale * gslope);
+        float g11 = hb_grain_block(nb11, grain_lo, grain_hi, grain_floor, p10g_scale * gslope);
+        float gx0 = g00 + lt.x * (g10 - g00);
+        float gx1 = g01 + lt.x * (g11 - g01);
+        g = gx0 + lt.y * (gx1 - gx0);
+    }
+#endif
+    float m = motion_term;
+#ifdef R4K_MOTION_TEX
+    {
+        ivec2 msz = textureSize(motion_tex, 0);
+        float mblk = max(motion_block_px, 1.0);
+        ivec2 m_lo = clamp(ivec2(floor((crop_uv.xy * motion_src_size) / mblk + vec2(1e-6))), ivec2(0), msz - ivec2(1));
+        ivec2 m_hi = clamp(ivec2(ceil((crop_uv.zw * motion_src_size) / mblk - vec2(1e-6))) - ivec2(1), m_lo, msz - ivec2(1));
+        vec2 mpos = clamp((u * motion_src_size) / mblk - vec2(0.5), vec2(m_lo), vec2(m_hi));
+        ivec2 m0 = clamp(ivec2(floor(mpos)), m_lo, m_hi);
+        vec2 mt = clamp(mpos - vec2(m0), vec2(0.0), vec2(1.0));
+        float m00 = clamp(texelFetch(motion_tex, clamp(m0 + ivec2(0, 0), m_lo, m_hi), 0).r, 0.0, 1.0);
+        float m10 = clamp(texelFetch(motion_tex, clamp(m0 + ivec2(1, 0), m_lo, m_hi), 0).r, 0.0, 1.0);
+        float m01 = clamp(texelFetch(motion_tex, clamp(m0 + ivec2(0, 1), m_lo, m_hi), 0).r, 0.0, 1.0);
+        float m11 = clamp(texelFetch(motion_tex, clamp(m0 + ivec2(1, 1), m_lo, m_hi), 0).r, 0.0, 1.0);
+        float macc = mix(mix(m00, m10, mt.x), mix(m01, m11, mt.x), mt.y);
+        m = 1.0 - motion_strength * (1.0 - macc);
+    }
+#endif
+    float w = hb_weight(w_base, e, g, m);
+    vec4 o;
+    if (rgb_luma_only != 0) {
+        float ys = dot(s.rgb, kw);
+        float yf = dot(f.rgb, kw);
+        float d = (1.0 - w) * (yf - ys);
+        o = vec4(s.rgb + vec3(d), s.a);
+    } else {
+        o = vec4(s.rgb + (1.0 - w) * (f.rgb - s.rgb), s.a);
+    }
+    imageStore(dst_img, p, o);
+}
+)GLSL";
+
+		bool EnsureMotionTex(pl_gpu gpu, pl_tex& tex, int w, int h, pl_fmt fmt)
+		{
+			if (tex && tex->params.w == w && tex->params.h == h && tex->params.format == fmt)
+				return true;
+			pl_tex_params tp{};
+			tp.w = w;
+			tp.h = h;
+			tp.format = fmt;
+			tp.sampleable = true;
+			tp.storable = true;
+			tp.host_readable = (fmt->caps & PL_FMT_CAP_HOST_READABLE) != 0;
+			return pl_tex_recreate(gpu, &tex, &tp);
+		}
+
+		pl_fmt SelectBlendFormat(pl_gpu gpu, int components, bool preferFloat32, std::string& note)
+		{
+			const auto caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE);
+			auto findFloat = [&](int bits) -> pl_fmt {
+				pl_fmt f = pl_find_fmt(gpu, PL_FMT_FLOAT, components, bits, bits, caps);
+				if (!f && components == 3)
+					f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, bits, bits, caps);
+				return f;
+			};
+			if (preferFloat32)
+			{
+				if (pl_fmt f32 = findFloat(32))
+					return f32;
+				if (pl_fmt f16 = findFloat(16))
+				{
+					AppendNote(note, "route_4k blend: half float (32-bit float not storable)");
+					return f16;
+				}
+				return nullptr;
+			}
+			if (pl_fmt f16 = findFloat(16))
+			{
+				AppendNote(note, "route_4k blend: half float (f16 requested)");
+				return f16;
+			}
+			return nullptr;
+		}
+	}
+
+	Mode ParseMode(const std::string& value, bool* ok)
+	{
+		const std::string v = NormaliseToken(value);
+		if (v == "off")
+		{
+			if (ok) *ok = true;
+			return Mode::Off;
+		}
+		if (v == "rebased_only")
+		{
+			if (ok) *ok = true;
+			return Mode::RebasedOnly;
+		}
+		if (v == "always_4k")
+		{
+			if (ok) *ok = true;
+			return Mode::Always4k;
+		}
+		if (ok) *ok = false;
+		return Mode::Off;
+	}
+
+	const char* ModeName(Mode mode)
+	{
+		switch (mode)
+		{
+		case Mode::RebasedOnly: return "rebased_only";
+		case Mode::Always4k: return "always_4k";
+		case Mode::Off: break;
+		}
+		return "off";
+	}
+
+	bool ParseKernel(const std::string& token, ScalerKernels::Spec& out)
+	{
+		return ScalerKernels::ParseToken(token, out);
+	}
+
+	bool SameKernel(const ScalerKernels::Spec& a, const ScalerKernels::Spec& b)
+	{
+		if (a.kind != b.kind)
+			return false;
+		if (a.kind == ScalerKernels::Kind::Lanczos)
+			return a.radius == b.radius;
+		if (a.kind == ScalerKernels::Kind::Bicubic)
+			return std::fabs(a.B - b.B) < 1e-9 && std::fabs(a.C - b.C) < 1e-9;
+		return true;
+	}
+
+	DerivedGeometry DerivedGeometryRatios(int inputW, int inputH, int targetW, int targetH)
+	{
+		DerivedGeometry d;
+		if (inputW <= 0 || inputH <= 0 || targetW <= 0 || targetH <= 0)
+			return d;
+		const int dstW = (std::max)(inputW, targetW);
+		const int dstH = (std::max)(inputH, targetH);
+		d.ratioX = static_cast<double>(dstW) / static_cast<double>(inputW);
+		d.ratioY = static_cast<double>(dstH) / static_cast<double>(inputH);
+		d.sourceRatioX = static_cast<double>(inputW) / static_cast<double>(dstW);
+		d.sourceRatioY = static_cast<double>(inputH) / static_cast<double>(dstH);
+
+		bool parked = false;
+		const char* match = Scaling::GeometrySet::ConventionalPair(inputW, dstW, inputH, dstH, dstW, dstH, &parked);
+		if (match != nullptr)
+		{
+			d.conventional = true;
+			d.parked = parked;
+			d.name = match;
+			// Confirm the canonical RatioForms entry for the matched geometry on this target raster.
+			std::size_t count = 0;
+			const Scaling::GeometrySet::Geometry* g = Scaling::GeometrySet::Geometries(count);
+			for (std::size_t i = 0; i < count; ++i)
+			{
+				if (g[i].name == match)
+				{
+					double rx[2] = {}, ry[2] = {};
+					const int forms = Scaling::GeometrySet::RatioForms(g[i], dstW, dstH, rx, ry);
+					for (int f = 0; f < forms; ++f)
+					{
+						if (Scaling::GeometrySet::Near(d.sourceRatioX, rx[f]) &&
+							Scaling::GeometrySet::Near(d.sourceRatioY, ry[f]))
+						{
+							d.sourceRatioX = rx[f];
+							d.sourceRatioY = ry[f];
+							break;
+						}
+					}
+					break;
+				}
+			}
+		}
+		return d;
+	}
+
+	PlanResult Plan(int inputW, int inputH, int deliveredW, int deliveredH, int outputW, int outputH,
+		bool wasRebased, bool slotRuns, bool originalPathway, const Config& cfg)
+	{
+		PlanResult p;
+		if (originalPathway)
+		{
+			p.reason = "original pathway";
+			return p;
+		}
+		if (!slotRuns)
+		{
+			p.reason = "slot off";
+			return p;
+		}
+		if (cfg.mode == Mode::Off)
+		{
+			p.reason = "upscale_route off";
+			return p;
+		}
+		const int targetW = (std::max)(deliveredW > 0 ? deliveredW : 0, outputW > 0 ? outputW : 0);
+		const int targetH = (std::max)(deliveredH > 0 ? deliveredH : 0, outputH > 0 ? outputH : 0);
+		if (inputW <= 0 || inputH <= 0 || targetW <= 0 || targetH <= 0)
+		{
+			p.reason = "invalid geometry";
+			return p;
+		}
+		const int dstW = (std::max)(inputW, targetW);
+		const int dstH = (std::max)(inputH, targetH);
+		p.geometry.targetW = targetW;
+		p.geometry.targetH = targetH;
+		p.geometry.dstW = dstW;
+		p.geometry.dstH = dstH;
+		p.geometry.factorX = static_cast<double>(dstW) / static_cast<double>(inputW);
+		p.geometry.factorY = static_cast<double>(dstH) / static_cast<double>(inputH);
+		p.geometry.derived = DerivedGeometryRatios(inputW, inputH, targetW, targetH);
+
+		if (cfg.mode == Mode::RebasedOnly && !wasRebased)
+		{
+			p.reason = "not rebased (rebased_only)";
+			return p;
+		}
+		const bool upX = targetW > inputW;
+		const bool upY = targetH > inputH;
+		if (!upX && !upY)
+		{
+			p.reason = "input already at or above target geometry";
+			return p;
+		}
+		p.shouldRun = true;
+		p.oneAxis = (upX != upY);
+		p.reason = ModeName(cfg.mode);
+		if (p.oneAxis)
+			p.reason += " (one-axis)";
+		if (p.geometry.derived.conventional && p.geometry.derived.name)
+		{
+			p.reason += " [";
+			p.reason += p.geometry.derived.name;
+			p.reason += "]";
+		}
+		return p;
+	}
+
+	bool WillDownstreamUpscale(const PlanResult& plan, int inputW, int inputH, int outputW, int outputH)
+	{
+		const float postW = static_cast<float>(plan.shouldRun ? plan.geometry.dstW : inputW);
+		const float postH = static_cast<float>(plan.shouldRun ? plan.geometry.dstH : inputH);
+		return AdaptiveDownscale::UpscaleAxesOf(postW, postH,
+			static_cast<float>(outputW), static_cast<float>(outputH)).any;
+	}
+
+	Module::~Module()
+	{
+		// GPU textures belong to a device that may already be destroyed; owner calls Release(gpu).
+	}
+
+	void Module::Release(pl_gpu gpu)
+	{
+		sharpPass.Release(gpu);
+		safePass.Release(gpu);
+		for (int plane = 0; plane < PL_MAX_PLANES; ++plane)
+			chromaPasses[plane].Release(gpu);
+		for (int s = 0; s < kSlots; ++s)
+		{
+			if (blendTex[s] && gpu)
+				pl_tex_destroy(gpu, &blendTex[s]);
+			blendTex[s] = nullptr;
+			for (int p = 0; p < PL_MAX_PLANES; ++p)
+			{
+				if (cropClampTex[s][p] && gpu)
+					pl_tex_destroy(gpu, &cropClampTex[s][p]);
+				cropClampTex[s][p] = nullptr;
+			}
+		}
+		for (int m = 0; m < kMotionSlots; ++m)
+		{
+			if (motionMap[m] && gpu)
+				pl_tex_destroy(gpu, &motionMap[m]);
+			motionMap[m] = nullptr;
+			motionSeq[m] = 0;
+			motionValid[m] = false;
+		}
+		if (motionState && gpu)
+			pl_tex_destroy(gpu, &motionState);
+		motionState = nullptr;
+		activeMotionSlot = -1;
+		lastMotionReset = false;
+		liveMapDegradedReason.clear();
+		staticWeightsActive = false;
+	}
+
+	bool Module::UpdateMotion(pl_gpu gpu, pl_dispatch dispatch, const Terms& t, const pl_rect2df* activeCrop)
+	{
+		if (!gpu || !dispatch || !t.field || !t.frameTrust)
+			return false;
+		const int bw = t.field->params.w, bh = t.field->params.h;
+		const pl_fmt f32 = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+			static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
+		if (!f32)
+			return false;
+		// Check for geometry resize against any existing cached map.
+		bool resized = false;
+		for (int m = 0; m < kMotionSlots; ++m)
+		{
+			if (motionMap[m] && (motionMap[m]->params.w != bw || motionMap[m]->params.h != bh))
+				resized = true;
+		}
+		if (resized)
+		{
+			for (int m = 0; m < kMotionSlots; ++m)
+			{
+				motionValid[m] = false;
+				motionSeq[m] = 0;
+			}
+			activeMotionSlot = -1;
+		}
+		for (int m = 0; m < kMotionSlots; ++m)
+		{
+			if (!EnsureMotionTex(gpu, motionMap[m], bw, bh, f32))
+				return false;
+		}
+		if (!motionState)
+		{
+			const float init[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+			pl_tex_params tp{};
+			tp.w = 1;
+			tp.h = 1;
+			tp.format = f32;
+			tp.sampleable = true;
+			tp.storable = true;
+			tp.initial_data = init;
+			motionState = pl_tex_create(gpu, &tp);
+			if (!motionState)
+				return false;
+		}
+		// C2-H2 fix: sequence-keyed 3-slot history cache prevents W6 entrance-ahead (B = N + 1)
+		// from clobbering A = N's active motion map or forcing pass.first = true on cadence repeats.
+		// HIGH #4: guard sequence > 0 (sequence == 0 never caches/poisons slot 0), and on cut == true
+		// invalidate any existing slot with motionSeq == t.sequence so stale pre-cut slots cannot survive.
+		if (!t.cut && t.sequence > 0)
+		{
+			for (int m = 0; m < kMotionSlots; ++m)
+			{
+				if (motionValid[m] && motionSeq[m] == t.sequence)
+				{
+					activeMotionSlot = m;
+					lastMotionReset = false;
+					return true;
+				}
+			}
+		}
+		if (t.cut && t.sequence > 0)
+		{
+			for (int m = 0; m < kMotionSlots; ++m)
+			{
+				if (motionValid[m] && motionSeq[m] == t.sequence)
+					motionValid[m] = false;
+			}
+		}
+		int prevIdx = -1;
+		if (!t.cut && t.sequence > 0)
+		{
+			for (int m = 0; m < kMotionSlots; ++m)
+			{
+				if (motionValid[m] && motionSeq[m] + 1 == t.sequence)
+				{
+					prevIdx = m;
+					break;
+				}
+			}
+		}
+		// Pick a write slot distinct from prevIdx: prefer an invalid slot, otherwise evict the oldest sequence.
+		int writeIdx = -1;
+		for (int m = 0; m < kMotionSlots; ++m)
+		{
+			if (m != prevIdx && !motionValid[m])
+			{
+				writeIdx = m;
+				break;
+			}
+		}
+		if (writeIdx < 0)
+		{
+			for (int m = 0; m < kMotionSlots; ++m)
+			{
+				if (m == prevIdx)
+					continue;
+				if (writeIdx < 0 || motionSeq[m] < motionSeq[writeIdx])
+					writeIdx = m;
+			}
+		}
+		const int readIdx = (prevIdx >= 0) ? prevIdx : ((writeIdx + 1) % kMotionSlots);
+		const int blockPx = t.fieldBlockPx > 0 ? t.fieldBlockPx : 16;
+		const int delivW = t.deliveredW > 0 ? t.deliveredW : bw * blockPx;
+		const int delivH = t.deliveredH > 0 ? t.deliveredH : bh * blockPx;
+		AdaptiveDownscale::MotionMapPass pass;
+		pass.field = t.field;
+		pass.frameTrust = t.frameTrust;
+		pass.state = motionState;
+		pass.mapIn = motionMap[readIdx];
+		pass.mapOut = motionMap[writeIdx];
+		pass.refined = t.refined;
+		pass.minTrustedShare = t.minTrustedShare;
+		pass.first = (prevIdx < 0) || t.cut;
+		pass.cropH = static_cast<float>(delivH);
+		pass.frameSeconds = t.frameSeconds;
+		pass.speedLo = t.motionSpeedLo;
+		pass.speedHi = t.motionSpeedHi;
+		pass.motionFloor = t.motionFloor;
+		pass.smoothMs = t.motionSmoothMs;
+		pass.fieldBlockPx = static_cast<float>(blockPx);
+		pass.fieldVecScale = t.fieldScaleToSourcePx > 0.0f ? t.fieldScaleToSourcePx : 1.0f;
+		pass.refinedBlockPx = static_cast<float>(t.refinedBlockPx > 0 ? t.refinedBlockPx : 8);
+		pass.sourceCrop = (activeCrop && activeCrop->x1 > activeCrop->x0 && activeCrop->y1 > activeCrop->y0)
+			? *activeCrop
+			: pl_rect2df{ 0.0f, 0.0f, static_cast<float>(delivW), static_cast<float>(delivH) };
+		if (!AdaptiveDownscale::DispatchMotionMap(dispatch, pass))
+		{
+			motionValid[writeIdx] = false;
+			activeMotionSlot = -1;
+			return false;
+		}
+		motionValid[writeIdx] = (t.sequence > 0);
+		motionSeq[writeIdx] = t.sequence;
+		activeMotionSlot = writeIdx;
+		lastMotionReset = pass.first;
+		++motionDispatches;
+		return true;
+	}
+
+	FallbackCatalog::Decision Module::Fallback() const
+	{
+		if (!error.empty())
+			return FallbackCatalog::Engaged("4K route", "4K route: off (" + error + ")");
+		if (staticWeightsActive)
+			return FallbackCatalog::Engaged("4K route", "4K route: static hybrid weights (live e/g/m maps not wired)");
+		if (!liveMapDegradedReason.empty())
+			return FallbackCatalog::Engaged("4K route", "4K route: degraded live maps (" + liveMapDegradedReason + ")");
+		return FallbackCatalog::Released("4K route");
+	}
+
+	bool Module::Apply(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const PlanResult& plan,
+		const Config& cfg, pl_frame& out, int slot, const Terms& terms)
+	{
+		error.clear();
+		liveMapDegradedReason.clear();
+		staticWeightsActive = false;
+		if (!plan.shouldRun)
+		{
+			formatNote.clear();
+			status = "4K route: off (" + plan.reason + ")";
+			out = source;
+			return true;
+		}
+		auto fail = [this](const std::string& why) {
+			error = why;
+			liveMapDegradedReason.clear();
+			staticWeightsActive = false;
+			status = "4K route: off (" + why + ")";
+			++failures;
+			return false;
+		};
+		if (!gpu || !dispatch)
+			return fail("no GPU or dispatch");
+		if (source.num_planes <= 0 || source.num_planes > PL_MAX_PLANES)
+			return fail("invalid plane count");
+		if (slot < 0 || slot >= kSlots)
+			return fail("slot out of range (0..2)");
+
+		const pl_tex lumaIn = source.planes[0].texture;
+		if (!lumaIn || !lumaIn->params.sampleable || !lumaIn->params.format ||
+			lumaIn->params.w <= 0 || lumaIn->params.h <= 0)
+			return fail("plane 0 is not sampleable");
+
+		const int srcW = lumaIn->params.w;
+		const int srcH = lumaIn->params.h;
+		const int dstW = (std::max)(srcW, plan.geometry.dstW);
+		const int dstH = (std::max)(srcH, plan.geometry.dstH);
+		if (dstW <= 0 || dstH <= 0)
+			return fail("invalid target size");
+
+		const double fx = static_cast<double>(dstW) / static_cast<double>(srcW);
+		const double fy = static_cast<double>(dstH) / static_cast<double>(srcH);
+		const ScalerPass::Precision prec = cfg.preferFloat32 ? ScalerPass::Precision::F32 : ScalerPass::Precision::F16;
+
+		auto axisFor = [](const ScalerKernels::Spec& spec, int inW, int inH, int outW, int outH) -> ScalerPass::Axis {
+			if (ScalerKernels::IsPolar(spec.kind))
+				return ScalerPass::Axis::Both;
+			const bool sx = outW != inW;
+			const bool sy = outH != inH;
+			if (sx && !sy) return ScalerPass::Axis::X;
+			if (!sx && sy) return ScalerPass::Axis::Y;
+			return ScalerPass::Axis::Both;
+		};
+
+		std::string note;
+		pl_frame result = source;
+
+		// POD2-H3: clamp input planes to active source.crop before Lanczos/Hermite resampling
+		// so letterbox/pillarbox bar borders never ring into the active picture (or vice versa).
+		const float rawCx0 = (std::min)(source.crop.x0, source.crop.x1);
+		const float rawCx1 = (std::max)(source.crop.x0, source.crop.x1);
+		const float rawCy0 = (std::min)(source.crop.y0, source.crop.y1);
+		const float rawCy1 = (std::max)(source.crop.y0, source.crop.y1);
+		const bool hasActiveCrop = (rawCx1 > rawCx0) && (rawCy1 > rawCy0) &&
+			(rawCx0 > 0.5f || rawCy0 > 0.5f || rawCx1 < static_cast<float>(srcW) - 0.5f || rawCy1 < static_cast<float>(srcH) - 0.5f);
+		auto clampPlaneToActiveCrop = [&](pl_tex inTex, int planeIdx, pl_tex& clampedOut) -> bool {
+			clampedOut = inTex;
+			if (!hasActiveCrop || !inTex || planeIdx < 0 || planeIdx >= PL_MAX_PLANES)
+				return true;
+			const int pw = inTex->params.w;
+			const int ph = inTex->params.h;
+			const double sx = static_cast<double>(pw) / static_cast<double>(srcW);
+			const double sy = static_cast<double>(ph) / static_cast<double>(srcH);
+			const int ax0 = (std::max)(0, (std::min)(pw - 1, static_cast<int>(std::floor(static_cast<double>(rawCx0) * sx + 1e-6))));
+			const int ay0 = (std::max)(0, (std::min)(ph - 1, static_cast<int>(std::floor(static_cast<double>(rawCy0) * sy + 1e-6))));
+			const int ax1 = (std::max)(ax0 + 1, (std::min)(pw, static_cast<int>(std::ceil(static_cast<double>(rawCx1) * sx - 1e-6))));
+			const int ay1 = (std::max)(ay0 + 1, (std::min)(ph, static_cast<int>(std::ceil(static_cast<double>(rawCy1) * sy - 1e-6))));
+			if (ax0 == 0 && ay0 == 0 && ax1 == pw && ay1 == ph)
+				return true;
+			pl_fmt cFmt = ((inTex->params.format->caps & PL_FMT_CAP_STORABLE) != 0 &&
+				(inTex->params.format->caps & PL_FMT_CAP_SAMPLEABLE) != 0)
+				? inTex->params.format
+				: SelectBlendFormat(gpu, inTex->params.format->num_components, cfg.preferFloat32, note);
+			if (!cFmt)
+				return false;
+			pl_tex_params tp{};
+			tp.w = pw;
+			tp.h = ph;
+			tp.format = cFmt;
+			tp.sampleable = true;
+			tp.storable = true;
+			tp.renderable = (cFmt->caps & PL_FMT_CAP_RENDERABLE) != 0;
+			tp.blit_src = (cFmt->caps & PL_FMT_CAP_BLITTABLE) != 0;
+			tp.blit_dst = (cFmt->caps & PL_FMT_CAP_BLITTABLE) != 0;
+			if (!pl_tex_recreate(gpu, &cropClampTex[slot][planeIdx], &tp))
+				return false;
+			pl_shader_desc cDesc[2] = {};
+			cDesc[0].desc.name = "src_tex";
+			cDesc[0].desc.type = PL_DESC_SAMPLED_TEX;
+			cDesc[0].binding.object = inTex;
+			cDesc[0].binding.address_mode = PL_TEX_ADDRESS_CLAMP;
+			cDesc[0].binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
+			cDesc[1].desc.name = "dst_img";
+			cDesc[1].desc.type = PL_DESC_STORAGE_IMG;
+			cDesc[1].desc.access = PL_DESC_ACCESS_WRITEONLY;
+			cDesc[1].binding.object = cropClampTex[slot][planeIdx];
+			const int clampLo[2] = { ax0, ay0 };
+			const int clampHi[2] = { ax1 - 1, ay1 - 1 };
+			const pl_shader_var cVars[2] = {
+				{ pl_var_ivec2("clamp_lo"), clampLo, true },
+				{ pl_var_ivec2("clamp_hi"), clampHi, true }
+			};
+			pl_custom_shader cCustom{};
+			cCustom.description = "VideoProcessor 4K route: active crop edge clamp";
+			cCustom.body = CROP_CLAMP_BODY;
+			cCustom.input = PL_SHADER_SIG_NONE;
+			cCustom.output = PL_SHADER_SIG_NONE;
+			cCustom.descriptors = cDesc;
+			cCustom.num_descriptors = 2;
+			cCustom.variables = cVars;
+			cCustom.num_variables = 2;
+			cCustom.compute = true;
+			cCustom.compute_group_size[0] = 16;
+			cCustom.compute_group_size[1] = 16;
+			pl_shader sh = pl_dispatch_begin(dispatch);
+			if (!pl_shader_custom(sh, &cCustom))
+			{
+				if (sh) pl_dispatch_abort(dispatch, &sh);
+				return false;
+			}
+			pl_dispatch_compute_params cp{};
+			cp.shader = &sh;
+			cp.dispatch_size[0] = (pw + 15) / 16;
+			cp.dispatch_size[1] = (ph + 15) / 16;
+			cp.dispatch_size[2] = 1;
+			if (!pl_dispatch_compute(dispatch, &cp))
+			{
+				if (sh) pl_dispatch_abort(dispatch, &sh);
+				return false;
+			}
+			clampedOut = cropClampTex[slot][planeIdx];
+			return true;
+		};
+
+		// Plane 0 (luma / RGB): sharp branch, alias-safe branch, or HybridBlend of both.
+		const bool hasLiveEdge = terms.edgeTex != nullptr;
+		const bool hasLiveP10g = terms.p10gTex != nullptr;
+		const float motionStrength = AdaptiveDownscale::MotionSanitizeUnit(terms.motionStrength);
+		const bool wantLiveMotion = !plan.oneAxis && motionStrength > 0.0f;
+		bool hasLiveMotion = false;
+		bool motionDispatchFailed = false;
+		if (wantLiveMotion && terms.field && terms.frameTrust)
+		{
+			pl_rect2df motionCrop{};
+			const pl_rect2df* motionCropPtr = nullptr;
+			if (hasActiveCrop)
+			{
+				const float mW = static_cast<float>(terms.deliveredW > 0 ? terms.deliveredW : srcW);
+				const float mH = static_cast<float>(terms.deliveredH > 0 ? terms.deliveredH : srcH);
+				motionCrop = {
+					(rawCx0 / static_cast<float>(srcW)) * mW,
+					(rawCy0 / static_cast<float>(srcH)) * mH,
+					(rawCx1 / static_cast<float>(srcW)) * mW,
+					(rawCy1 / static_cast<float>(srcH)) * mH
+				};
+				motionCropPtr = &motionCrop;
+			}
+			hasLiveMotion = UpdateMotion(gpu, dispatch, terms, motionCropPtr);
+			motionDispatchFailed = !hasLiveMotion;
+		}
+		const bool anyLiveMaps = hasLiveEdge || hasLiveP10g || hasLiveMotion;
+		const float wBase = HybridBlend::SanitizeUnit(cfg.wBase);
+		// NEW-02 / Audit #671 LOW-02 (HybridBlend.h:15, 17, 48-55; SCALING #4 / #16): in live-map mode,
+		// absent kEdgeMap forces e = 0 (matching "kEdgeMap unavailable (e=0)" telemetry), absent kP10gGrainLevel
+		// resolves conservatively to grainFloor (never full sharp 1.0), and absent/gated motion when
+		// !plan.oneAxis && motionStrength > 0 resolves to HybridBlend::MotionTerm(false, 1, motionFloor, motionStrength).
+		const float edgeTerm = (terms.liveTermsRequested && !hasLiveEdge)
+			? 0.0f
+			: HybridBlend::SanitizeUnit(cfg.edgeTerm);
+		const float grainTerm = (terms.liveTermsRequested && !hasLiveP10g)
+			? HybridBlend::SanitizeUnit(terms.grainFloor)
+			: HybridBlend::SanitizeUnit(cfg.grainTerm);
+		const float motionTerm = (wantLiveMotion && !hasLiveMotion)
+			? HybridBlend::MotionTerm(false, 1.0f, terms.motionFloor, motionStrength)
+			: HybridBlend::SanitizeUnit(cfg.motionTerm);
+		HybridBlend::Terms blendTerms;
+		blendTerms.wBase = wBase;
+		blendTerms.edge = edgeTerm;
+		blendTerms.grain = grainTerm;
+		blendTerms.motion = motionTerm;
+		const float effW = HybridBlend::Weight(blendTerms);
+		const bool safeOnly = plan.oneAxis || wBase <= 0.0f || (!hasLiveMotion && motionTerm <= 0.0f) || (!anyLiveMaps && effW <= 0.0f);
+		const bool sameBranch = SameKernel(cfg.sharpFilter, cfg.safeFilter) &&
+			std::fabs(cfg.sharpAntiring - cfg.safeAntiring) < 1e-6f;
+		const bool sharpOnly = !safeOnly && (sameBranch || (!anyLiveMaps && effW >= 1.0f));
+
+		// NEW-02 / Rule 4: surface every unavailable or gated live map visibly even when another map (e.g. kEdgeMap)
+		// succeeded or when conservative motion_floor/grain_floor forces safeOnly.
+		std::string degradedReason;
+		if (!plan.oneAxis && !sameBranch && wBase > 0.0f)
+		{
+			if (terms.liveTermsRequested)
+			{
+				if (!hasLiveEdge)
+					AppendNote(degradedReason, !terms.edgeMissingWhy.empty()
+						? ("kEdgeMap: " + terms.edgeMissingWhy) : "kEdgeMap unavailable (e=0)");
+				if (!hasLiveP10g)
+					AppendNote(degradedReason, !terms.p10gMissingWhy.empty()
+						? ("kP10gGrainLevel: " + terms.p10gMissingWhy + " (grain_floor)")
+						: "kP10gGrainLevel unavailable (grain_floor)");
+			}
+			if (wantLiveMotion && !hasLiveMotion)
+			{
+				if (motionDispatchFailed)
+					AppendNote(degradedReason, "kP3AnalysisField: UpdateMotion dispatch failed (motion_floor)");
+				else if (!terms.motionMissingWhy.empty())
+					AppendNote(degradedReason, "kP3AnalysisField: " + terms.motionMissingWhy + " (motion_floor)");
+				else
+					AppendNote(degradedReason, "kP3AnalysisField unavailable (motion_floor)");
+			}
+		}
+		pl_tex lumaSampleTex = lumaIn;
+		if (!clampPlaneToActiveCrop(lumaIn, 0, lumaSampleTex))
+			return fail("active crop edge clamp failed for plane 0");
+		const ScalerPass::Source lumaSrc = {
+			lumaSampleTex, 0.0f, 0.0f, static_cast<float>(srcW), static_cast<float>(srcH)
+		};
+
+		pl_tex lumaOut = nullptr;
+		const char* branchLabel = "blend";
+		if (safeOnly)
+		{
+			ScalerPass::Settings st;
+			st.filter = cfg.safeFilter;
+			st.axis = axisFor(st.filter, srcW, srcH, dstW, dstH);
+			st.plane = ScalerPass::Plane::Luma;
+			st.precision = prec;
+			st.order = ScalerPass::Order::AcrossFirst;
+			st.antiring = cfg.safeAntiring;
+			if (!safePass.Apply(gpu, dispatch, lumaSrc, dstW, dstH, st, lumaOut, slot))
+				return fail("safe luma pass failed: " + safePass.LastError());
+			AppendNote(note, safePass.Note());
+			branchLabel = "safe";
+		}
+		else if (sharpOnly)
+		{
+			ScalerPass::Settings st;
+			st.filter = cfg.sharpFilter;
+			st.axis = axisFor(st.filter, srcW, srcH, dstW, dstH);
+			st.plane = ScalerPass::Plane::Luma;
+			st.precision = prec;
+			st.order = ScalerPass::Order::AcrossFirst;
+			st.antiring = cfg.sharpAntiring;
+			if (!sharpPass.Apply(gpu, dispatch, lumaSrc, dstW, dstH, st, lumaOut, slot))
+				return fail("sharp luma pass failed: " + sharpPass.LastError());
+			AppendNote(note, sharpPass.Note());
+			branchLabel = "sharp";
+		}
+		else
+		{
+			ScalerPass::Settings sharpSt;
+			sharpSt.filter = cfg.sharpFilter;
+			sharpSt.axis = axisFor(sharpSt.filter, srcW, srcH, dstW, dstH);
+			sharpSt.plane = ScalerPass::Plane::Luma;
+			sharpSt.precision = prec;
+			sharpSt.order = ScalerPass::Order::AcrossFirst;
+			sharpSt.antiring = cfg.sharpAntiring;
+			pl_tex sharpTex = nullptr;
+			if (!sharpPass.Apply(gpu, dispatch, lumaSrc, dstW, dstH, sharpSt, sharpTex, slot))
+				return fail("sharp luma pass failed: " + sharpPass.LastError());
+			AppendNote(note, sharpPass.Note());
+
+			ScalerPass::Settings safeSt;
+			safeSt.filter = cfg.safeFilter;
+			safeSt.axis = axisFor(safeSt.filter, srcW, srcH, dstW, dstH);
+			safeSt.plane = ScalerPass::Plane::Luma;
+			safeSt.precision = prec;
+			safeSt.order = ScalerPass::Order::AcrossFirst;
+			safeSt.antiring = cfg.safeAntiring;
+			pl_tex safeTex = nullptr;
+			if (!safePass.Apply(gpu, dispatch, lumaSrc, dstW, dstH, safeSt, safeTex, slot))
+				return fail("safe luma pass failed: " + safePass.LastError());
+			AppendNote(note, safePass.Note());
+
+			pl_fmt blendFmt = SelectBlendFormat(gpu, lumaIn->params.format->num_components, cfg.preferFloat32, note);
+			if (!blendFmt)
+				return fail("no storable float format for hybrid blend");
+
+			pl_tex_params tp{};
+			tp.w = dstW;
+			tp.h = dstH;
+			tp.format = blendFmt;
+			tp.sampleable = true;
+			tp.storable = true;
+			tp.renderable = (blendFmt->caps & PL_FMT_CAP_RENDERABLE) != 0;
+			tp.blit_src = (blendFmt->caps & PL_FMT_CAP_BLITTABLE) != 0;
+			tp.blit_dst = (blendFmt->caps & PL_FMT_CAP_BLITTABLE) != 0;
+			if (!pl_tex_recreate(gpu, &blendTex[slot], &tp))
+				return fail("hybrid blend texture allocation failed");
+
+			std::vector<pl_shader_desc> desc;
+			auto addSampled = [&](const char* name, pl_tex tex) {
+				pl_shader_desc d{};
+				d.desc.name = name;
+				d.desc.type = PL_DESC_SAMPLED_TEX;
+				d.binding.object = tex;
+				d.binding.address_mode = PL_TEX_ADDRESS_CLAMP;
+				d.binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
+				desc.push_back(d);
+			};
+			addSampled("sharp_tex", sharpTex);
+			addSampled("safe_tex", safeTex);
+			{
+				pl_shader_desc d{};
+				d.desc.name = "dst_img";
+				d.desc.type = PL_DESC_STORAGE_IMG;
+				d.desc.access = PL_DESC_ACCESS_WRITEONLY;
+				d.binding.object = blendTex[slot];
+				desc.push_back(d);
+			}
+			if (hasLiveEdge) addSampled("edge_tex", terms.edgeTex);
+			if (hasLiveP10g) addSampled("p10g_tex", terms.p10gTex);
+			if (hasLiveMotion) addSampled("motion_tex", ActiveMotionMap());
+
+			// W23-NEON-M4: never classify single-plane packed YCbCr (e.g. AYUV/Y410) as RGB.
+			const int rgbLumaOnly = (lumaIn->params.format->num_components >= 3 &&
+				(source.repr.sys == PL_COLOR_SYSTEM_RGB ||
+					(source.num_planes == 1 && source.repr.sys == PL_COLOR_SYSTEM_UNKNOWN))) ? 1 : 0;
+			double kwD[3] = {};
+			LumaCoeff::ForSystem(source.repr.sys, source.color.primaries, kwD);
+			const float kw[3] = {
+				static_cast<float>(kwD[0]),
+				static_cast<float>(kwD[1]),
+				static_cast<float>(kwD[2])
+			};
+
+			// C2-M4 + HIGH #4 + LOW #12 + NEW-01: FillEdgeMapDefault outputs un-normalized 4-sum Sobel |G|
+			// in 10-bit source codes (EdgeMapFill.h:83,151: full-range [0..1023], limited-range [64..940]
+			// span 876 = 219*4 across 8/10/12-bit sources). Divide by 4 and convert 10-bit codes -> full-range
+			// 8-bit codes [0..255] before hb_edge_ramp(grad, edge_lo=8, edge_hi=40); derive limited-Y un-ranging
+			// via VpvGpu::CodeUnit before hb_grain_slope(y_ref), and pass normalized active source.crop UV bounds.
+			const bool limitedY = (source.repr.levels == PL_COLOR_LEVELS_LIMITED);
+			const float edgeCodeScale = limitedY
+				? (0.25f * (255.0f / 876.0f))
+				: (0.25f * (255.0f / 1023.0f));
+			const int srcBits = (source.repr.bits.color_depth >= 8 && source.repr.bits.color_depth <= 16)
+				? source.repr.bits.color_depth
+				: ((lumaIn->params.format->type == PL_FMT_UNORM &&
+					lumaIn->params.format->component_depth[0] >= 8 && lumaIn->params.format->component_depth[0] <= 16)
+					? lumaIn->params.format->component_depth[0] : 10);
+			const double bitScale = std::ldexp(1.0, srcBits - 8);
+			const double fallbackCu = 1.0 / static_cast<double>((1 << srcBits) - 1);
+			const double codeUnit = VpvGpu::CodeUnit(lumaIn, source.repr.bits, srcBits);
+			const double cu = (std::isfinite(codeUnit) && codeUnit > 0.0) ? codeUnit : fallbackCu;
+			const float yRangeOffset = limitedY ? static_cast<float>(16.0 * bitScale * cu) : 0.0f;
+			const float yRangeInvSpan = limitedY ? static_cast<float>(1.0 / (219.0 * bitScale * cu)) : 1.0f;
+			const float cropUv[4] = {
+				hasActiveCrop ? (std::max)(0.0f, (std::min)(1.0f, rawCx0 / static_cast<float>(srcW))) : 0.0f,
+				hasActiveCrop ? (std::max)(0.0f, (std::min)(1.0f, rawCy0 / static_cast<float>(srcH))) : 0.0f,
+				hasActiveCrop ? (std::max)(0.0f, (std::min)(1.0f, rawCx1 / static_cast<float>(srcW))) : 1.0f,
+				hasActiveCrop ? (std::max)(0.0f, (std::min)(1.0f, rawCy1 / static_cast<float>(srcH))) : 1.0f
+			};
+			// CRITICAL #2: kP10gGrainLevel is computed on the delivered raster (terms.deliveredW x terms.deliveredH),
+			// matching motionSrcSize below; using rebased {srcW, srcH} sampled only the top-left quadrant of p10g_tex.
+			const float p10gSrcSize[2] = {
+				static_cast<float>(terms.deliveredW > 0 ? terms.deliveredW : srcW),
+				static_cast<float>(terms.deliveredH > 0 ? terms.deliveredH : srcH)
+			};
+			const float p10gBlockPx = static_cast<float>(terms.p10gBlockPx > 0 ? terms.p10gBlockPx : 16);
+			const float p10gScale = AdaptiveDownscale::kEdgeEnergyPerSigma *
+				(terms.p10gCodeToEightBit > 0.0f ? terms.p10gCodeToEightBit : (255.0f / 1023.0f));
+			const VpMeasure::GuardTransferParams gdTransfer = VpMeasure::GuardTransfer(source.color);
+			const float gdMode = (source.color.transfer == PL_COLOR_TRC_LINEAR) ? 1.0f :
+				((source.color.transfer == PL_COLOR_TRC_PQ || source.color.transfer == PL_COLOR_TRC_HLG ||
+				  source.color.transfer == PL_COLOR_TRC_BT_1886 || source.color.transfer == PL_COLOR_TRC_GAMMA24 ||
+				  source.color.transfer == PL_COLOR_TRC_GAMMA26 || source.color.transfer == PL_COLOR_TRC_GAMMA28 ||
+				  source.color.transfer == PL_COLOR_TRC_GAMMA18 || source.color.transfer == PL_COLOR_TRC_GAMMA20) ? 2.0f : 0.0f);
+			const int mBlkPx = terms.fieldBlockPx > 0 ? terms.fieldBlockPx : 16;
+			const float motionSrcSize[2] = {
+				static_cast<float>(terms.deliveredW > 0 ? terms.deliveredW : srcW),
+				static_cast<float>(terms.deliveredH > 0 ? terms.deliveredH : srcH)
+			};
+			const float motionBlockPx = static_cast<float>(mBlkPx);
+
+			std::vector<pl_shader_var> vars = {
+				{ pl_var_float("w_base"), &wBase, true },
+				{ pl_var_float("edge_term"), &edgeTerm, true },
+				{ pl_var_float("grain_term"), &grainTerm, true },
+				{ pl_var_float("motion_term"), &motionTerm, true },
+				{ pl_var_vec3("kw"), kw, true },
+				{ pl_var_int("rgb_luma_only"), &rgbLumaOnly, true }
+			};
+			if (anyLiveMaps)
+				vars.push_back({ pl_var_vec4("crop_uv"), cropUv, true });
+			std::string header = HybridBlend::WeightGlsl();
+			if (hasLiveEdge || hasLiveP10g)
+				header += HybridBlend::EdgeRampGlsl();
+			if (hasLiveEdge)
+			{
+				header = "#define R4K_EDGE_TEX 1\n" + header;
+				vars.push_back({ pl_var_float("edge_code_scale"), &edgeCodeScale, true });
+				vars.push_back({ pl_var_float("edge_lo"), &terms.edgeLo, true });
+				vars.push_back({ pl_var_float("edge_hi"), &terms.edgeHi, true });
+			}
+			if (hasLiveP10g)
+			{
+				header = "#define R4K_P10G_TEX 1\n" + header + HybridBlend::GrainDomainGlsl() + HybridBlend::GrainBlockGlsl();
+				vars.push_back({ pl_var_vec2("p10g_src_size"), p10gSrcSize, true });
+				vars.push_back({ pl_var_float("p10g_block_px"), &p10gBlockPx, true });
+				vars.push_back({ pl_var_float("p10g_scale"), &p10gScale, true });
+				vars.push_back({ pl_var_float("y_range_offset"), &yRangeOffset, true });
+				vars.push_back({ pl_var_float("y_range_inv_span"), &yRangeInvSpan, true });
+				vars.push_back({ pl_var_float("grain_lo"), &terms.grainLo, true });
+				vars.push_back({ pl_var_float("grain_hi"), &terms.grainHi, true });
+				vars.push_back({ pl_var_float("grain_floor"), &terms.grainFloor, true });
+				vars.push_back({ pl_var_float("gd_mode"), &gdMode, true });
+				vars.push_back({ pl_var_float("gd_trc"), &gdTransfer.mode, true });
+				vars.push_back({ pl_var_float("gd_a"), &gdTransfer.a, true });
+				vars.push_back({ pl_var_float("gd_b"), &gdTransfer.b, true });
+				vars.push_back({ pl_var_float("gd_g"), &gdTransfer.g, true });
+			}
+			if (hasLiveMotion)
+			{
+				header = "#define R4K_MOTION_TEX 1\n" + header;
+				vars.push_back({ pl_var_vec2("motion_src_size"), motionSrcSize, true });
+				vars.push_back({ pl_var_float("motion_block_px"), &motionBlockPx, true });
+				vars.push_back({ pl_var_float("motion_strength"), &motionStrength, true });
+			}
+
+			pl_custom_shader custom{};
+			custom.description = "VideoProcessor 4K route: hybrid luma blend";
+			custom.header = header.c_str();
+			custom.body = HYBRID_BLEND_BODY;
+			custom.input = PL_SHADER_SIG_NONE;
+			custom.output = PL_SHADER_SIG_NONE;
+			custom.descriptors = desc.data();
+			custom.num_descriptors = static_cast<int>(desc.size());
+			custom.variables = vars.data();
+			custom.num_variables = static_cast<int>(vars.size());
+			custom.compute = true;
+			custom.compute_group_size[0] = 16;
+			custom.compute_group_size[1] = 16;
+
+			pl_shader sh = pl_dispatch_begin(dispatch);
+			if (!pl_shader_custom(sh, &custom))
+			{
+				if (sh) pl_dispatch_abort(dispatch, &sh);
+				return fail("hybrid blend shader compilation failed");
+			}
+			pl_dispatch_compute_params cp{};
+			cp.shader = &sh;
+			cp.dispatch_size[0] = (dstW + 15) / 16;
+			cp.dispatch_size[1] = (dstH + 15) / 16;
+			cp.dispatch_size[2] = 1;
+			if (!pl_dispatch_compute(dispatch, &cp))
+			{
+				if (sh) pl_dispatch_abort(dispatch, &sh);
+				return fail("hybrid blend compute dispatch failed");
+			}
+			lumaOut = blendTex[slot];
+		}
+		result.planes[0].texture = lumaOut;
+
+		// Chroma planes (plane > 0): preserve subsampling ratios and scale via ScalerPass.
+		for (int plane = 1; plane < source.num_planes; ++plane)
+		{
+			const pl_tex cIn = source.planes[plane].texture;
+			if (!cIn || !cIn->params.sampleable || !cIn->params.format ||
+				cIn->params.w <= 0 || cIn->params.h <= 0)
+				return fail("plane " + std::to_string(plane) + " is not sampleable");
+
+			const int cw = (std::max)(1, static_cast<int>(std::lround(static_cast<double>(cIn->params.w) * fx)));
+			const int ch = (std::max)(1, static_cast<int>(std::lround(static_cast<double>(cIn->params.h) * fy)));
+			pl_tex cSampleTex = cIn;
+			if (!clampPlaneToActiveCrop(cIn, plane, cSampleTex))
+				return fail("active crop edge clamp failed for plane " + std::to_string(plane));
+			// W23-NEON-H4: sample the full input chroma span [0, cInW] x [0, cInH] -> [0, cw] x [0, ch] so
+			// output chroma matches libplacebo's plane-dimension mapping (dstW/cw, dstH/ch) + ShiftAfterResample
+			// with zero progressive drift when cInW * fx is non-integer.
+			const ScalerPass::Source cSrc = {
+				cSampleTex, 0.0f, 0.0f,
+				static_cast<float>(cIn->params.w),
+				static_cast<float>(cIn->params.h)
+			};
+			ScalerPass::Settings cs;
+			cs.filter = plan.oneAxis ? cfg.safeFilter : cfg.sharpFilter;
+			cs.axis = axisFor(cs.filter, cIn->params.w, cIn->params.h, cw, ch);
+			cs.plane = ScalerPass::Plane::Chroma;
+			cs.precision = prec;
+			cs.order = ScalerPass::Order::AcrossFirst;
+			cs.antiring = plan.oneAxis ? cfg.safeAntiring : cfg.sharpAntiring;
+
+			pl_tex cOut = nullptr;
+			if (!chromaPasses[plane].Apply(gpu, dispatch, cSrc, cw, ch, cs, cOut, slot))
+				return fail("chroma plane " + std::to_string(plane) + " failed: " + chromaPasses[plane].LastError());
+			AppendNote(note, chromaPasses[plane].Note());
+			result.planes[plane].texture = cOut;
+		}
+
+		// Update chroma siting shifts and crop for the resampled raster.
+		for (int plane = 0; plane < result.num_planes; ++plane)
+		{
+			result.planes[plane].shift_x = ChromaSiting::ShiftAfterResample(source.planes[plane].shift_x, fx);
+			result.planes[plane].shift_y = ChromaSiting::ShiftAfterResample(source.planes[plane].shift_y, fy);
+		}
+		result.crop.x0 = static_cast<float>(source.crop.x0 * fx);
+		result.crop.y0 = static_cast<float>(source.crop.y0 * fy);
+		result.crop.x1 = static_cast<float>(source.crop.x1 * fx);
+		result.crop.y1 = static_cast<float>(source.crop.y1 * fy);
+
+		out = result;
+		formatNote = note;
+		liveMapDegradedReason = degradedReason;
+		staticWeightsActive = !safeOnly && !sharpOnly && !anyLiveMaps && !terms.liveTermsRequested;
+		const char* mapLabel = !liveMapDegradedReason.empty()
+			? "degraded live maps"
+			: (anyLiveMaps ? "live e/g/m" : "static e/g/m");
+		char buf[256];
+		std::snprintf(buf, sizeof buf, "4K route: %s (%s, w=%.2f, %s), %dx%d -> %dx%d",
+			ModeName(cfg.mode), branchLabel, static_cast<double>(effW),
+			mapLabel, srcW, srcH, dstW, dstH);
+		status = buf;
+		if (!liveMapDegradedReason.empty())
+			status += " [" + liveMapDegradedReason + "]";
+		return true;
+	}
+}

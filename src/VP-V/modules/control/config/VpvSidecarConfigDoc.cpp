@@ -1,0 +1,356 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+
+#include "VpvSidecarConfig.h"
+
+#include <ConfigEditorCore.h>
+#include <ConfigFile.h>
+
+#include <atomic>
+#include <cstdio>
+#include <set>
+#include <string>
+#include <vector>
+
+// Defined in src/VP-V/core/AtomicFileFlush.cpp.
+void FlushAtomicTempFile(const std::string& path);
+
+namespace
+{
+	std::string WideToNarrowForConfigLoad(const std::wstring& wide)
+	{
+		if (wide.empty())
+			return std::string();
+
+		auto convertAcp = [](const std::wstring& src, BOOL& usedDefault) -> std::string {
+			usedDefault = FALSE;
+			const int required = WideCharToMultiByte(
+				CP_ACP, WC_NO_BEST_FIT_CHARS,
+				src.c_str(), static_cast<int>(src.size()),
+				nullptr, 0, nullptr, &usedDefault);
+			if (required <= 0)
+				return std::string();
+			std::string out(static_cast<size_t>(required), '\0');
+			WideCharToMultiByte(
+				CP_ACP, WC_NO_BEST_FIT_CHARS,
+				src.c_str(), static_cast<int>(src.size()),
+				&out[0], required, nullptr, &usedDefault);
+			return out;
+		};
+
+		BOOL usedDefault = FALSE;
+		std::string narrow = convertAcp(wide, usedDefault);
+		if (!usedDefault && !narrow.empty())
+			return narrow;
+
+		// Fallback for paths containing characters outside the active code page:
+		// ask Windows for the 8.3 short path of the existing temp file.
+		wchar_t shortBuf[MAX_PATH * 4] = {};
+		const DWORD shortLen = GetShortPathNameW(wide.c_str(), shortBuf, ARRAYSIZE(shortBuf));
+		if (shortLen > 0 && shortLen < ARRAYSIZE(shortBuf))
+		{
+			BOOL shortDefault = FALSE;
+			std::string shortNarrow = convertAcp(std::wstring(shortBuf, shortLen), shortDefault);
+			if (!shortDefault && !shortNarrow.empty())
+				return shortNarrow;
+		}
+		return narrow;
+	}
+
+	std::wstring NarrowToWidePath(const std::string& narrow)
+	{
+		if (narrow.empty())
+			return std::wstring();
+		const int required = MultiByteToWideChar(
+			CP_ACP, 0, narrow.c_str(), static_cast<int>(narrow.size()), nullptr, 0);
+		if (required <= 0)
+			return std::wstring(narrow.begin(), narrow.end());
+		std::wstring wide(static_cast<size_t>(required), L'\0');
+		MultiByteToWideChar(
+			CP_ACP, 0, narrow.c_str(), static_cast<int>(narrow.size()), &wide[0], required);
+		return wide;
+	}
+
+	struct TempFileGuard
+	{
+		std::wstring path;
+		bool armed = true;
+		~TempFileGuard()
+		{
+			if (armed && !path.empty())
+				DeleteFileW(path.c_str());
+		}
+	};
+
+	bool WriteAllAndFlush(const std::wstring& path, const std::string& bytes, std::string& error)
+	{
+		const HANDLE file = CreateFileW(
+			path.c_str(),
+			GENERIC_WRITE,
+			0,
+			nullptr,
+			CREATE_ALWAYS,
+			FILE_ATTRIBUTE_NORMAL,
+			nullptr);
+		if (file == INVALID_HANDLE_VALUE)
+		{
+			error = "Cannot create temporary vpv.cfg beside the target configuration.";
+			return false;
+		}
+
+		bool ok = true;
+		size_t offset = 0;
+		while (offset < bytes.size())
+		{
+			const size_t remaining = bytes.size() - offset;
+			const DWORD chunk = remaining > 0x40000000u ? 0x40000000u : static_cast<DWORD>(remaining);
+			DWORD written = 0;
+			if (!WriteFile(file, bytes.data() + offset, chunk, &written, nullptr) || written != chunk)
+			{
+				ok = false;
+				error = "Failed while writing temporary vpv.cfg.";
+				break;
+			}
+			offset += written;
+		}
+
+		if (ok && !FlushFileBuffers(file))
+		{
+			ok = false;
+			error = "Failed to flush temporary vpv.cfg to storage.";
+		}
+		CloseHandle(file);
+		return ok;
+	}
+}
+
+namespace Vpv
+{
+	namespace SidecarConfig
+	{
+		bool MigrateFromHostConfig(
+			const ConfigFile& hostConfig,
+			ConfigEditorCore::ConfigDocument& outDoc)
+		{
+			if (outDoc.path.empty() && !hostConfig.GetLoadedPath().empty())
+				outDoc.path = NarrowToWidePath(ResolveVpvConfigPath(hostConfig.GetLoadedPath()));
+
+			bool migrated = false;
+			const std::vector<std::string> sections = hostConfig.GetSectionNames();
+			for (size_t s = 0; s < sections.size(); ++s)
+			{
+				const std::string& section = sections[s];
+				const std::string normSection = ConfigFile::NormalizeName(section);
+				const std::map<std::string, std::string>* values = hostConfig.GetSectionValues(section);
+				if (!values)
+					continue;
+				for (std::map<std::string, std::string>::const_iterator it = values->begin();
+					it != values->end(); ++it)
+				{
+					const std::string normKey = ConfigFile::NormalizeName(it->first);
+					if (!IsVpvOwnedKey(normSection, normKey, it->second))
+						continue;
+					size_t existingLine = 0, existingStart = 0, existingEnd = 0;
+					if (outDoc.Find(section, it->first, existingLine, existingStart, existingEnd))
+						continue;
+					if (!outDoc.SetKnown(section, it->first.c_str(), it->second))
+					{
+						outDoc.AddSection(section);
+						outDoc.SetKnown(section, it->first.c_str(), it->second);
+					}
+					migrated = true;
+				}
+			}
+			return migrated;
+		}
+
+		bool MigrateFromHostDocument(
+			const ConfigEditorCore::ConfigDocument& hostDoc,
+			ConfigEditorCore::ConfigDocument& outDoc)
+		{
+			if (outDoc.path.empty() && !hostDoc.path.empty())
+				outDoc.path = ResolveVpvConfigPathW(hostDoc.path);
+
+			// Preserve any keys already present in outDoc before migration, while allowing
+			// duplicate keys inside hostDoc to follow last-wins semantics (matching ConfigFile::Load).
+			std::set<std::pair<std::string, std::string>> preExisting;
+			const std::vector<std::string> outSections = outDoc.SectionNames();
+			for (size_t i = 0; i < outSections.size(); ++i)
+			{
+				const std::string normOutSec = ConfigFile::NormalizeName(outSections[i]);
+				const std::vector<std::pair<std::string, std::string>> existing = outDoc.SectionSettings(outSections[i]);
+				for (size_t j = 0; j < existing.size(); ++j)
+					preExisting.insert(std::make_pair(normOutSec, ConfigFile::NormalizeName(existing[j].first)));
+			}
+
+			bool migrated = false;
+			const std::vector<std::string> sections = hostDoc.SectionNames();
+			for (size_t s = 0; s < sections.size(); ++s)
+			{
+				const std::string& section = sections[s];
+				const std::string normSection = ConfigFile::NormalizeName(section);
+				const std::vector<std::pair<std::string, std::string>> settings = hostDoc.SectionSettings(section);
+				for (size_t k = 0; k < settings.size(); ++k)
+				{
+					const std::string& key = settings[k].first;
+					const std::string& value = settings[k].second;
+					const std::string normKey = ConfigFile::NormalizeName(key);
+					if (!IsVpvOwnedKey(normSection, normKey, value))
+						continue;
+					if (preExisting.count(std::make_pair(normSection, normKey)) != 0)
+						continue;
+					if (!outDoc.SetKnown(section, key.c_str(), value))
+					{
+						outDoc.AddSection(section);
+						outDoc.SetKnown(section, key.c_str(), value);
+					}
+					migrated = true;
+				}
+			}
+			return migrated;
+		}
+
+		bool ValidateDocument(
+			const ConfigEditorCore::ConfigDocument& doc,
+			std::string& error)
+		{
+			error.clear();
+			std::wstring basePath = doc.path;
+			if (basePath.empty())
+			{
+				wchar_t tempDir[MAX_PATH] = {};
+				const DWORD dirLen = GetTempPathW(MAX_PATH, tempDir);
+				if (dirLen == 0 || dirLen >= MAX_PATH)
+				{
+					error = "Cannot resolve temporary directory to validate vpv.cfg.";
+					return false;
+				}
+				basePath = std::wstring(tempDir) + L"vpv-validate.cfg";
+			}
+
+			static std::atomic<unsigned int> sValCounter(0u);
+			const unsigned int seq = sValCounter.fetch_add(1u) + 1u;
+			const std::wstring tempPath = basePath + L".vpv-val-" +
+				std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(seq);
+			TempFileGuard tempGuard;
+			tempGuard.path = tempPath;
+
+			const std::string candidateBytes = doc.Serialize();
+			if (!WriteAllAndFlush(tempPath, candidateBytes, error))
+				return false;
+
+			const std::string narrowTemp = WideToNarrowForConfigLoad(tempPath);
+			ConfigFile parsed;
+			if (narrowTemp.empty() || !parsed.Load(narrowTemp, ConfigFile::ReadPolicy::Fresh))
+			{
+				error = "The candidate vpv.cfg could not be parsed by ConfigFile::Load.";
+				return false;
+			}
+			if (!parsed.GetWarnings().empty())
+			{
+				error = parsed.GetWarnings().front();
+				return false;
+			}
+			return ValidateVpvConfig(parsed, error);
+		}
+
+		bool SaveDocument(
+			ConfigEditorCore::ConfigDocument& doc,
+			std::string& error)
+		{
+			error.clear();
+			if (doc.remoteSource)
+			{
+				error = "Cannot save a remote configuration locally to vpv.cfg.";
+				return false;
+			}
+			if (doc.path.empty())
+			{
+				error = "A vpv.cfg destination path is required.";
+				return false;
+			}
+
+			static std::atomic<unsigned int> sTempCounter(0u);
+			const unsigned int seq = sTempCounter.fetch_add(1u) + 1u;
+			const std::wstring tempPath = doc.path + L".vpv-tmp-" +
+				std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(seq);
+			TempFileGuard tempGuard;
+			tempGuard.path = tempPath;
+
+			const std::string candidateBytes = doc.Serialize();
+			if (!WriteAllAndFlush(tempPath, candidateBytes, error))
+				return false;
+
+			const std::string narrowTemp = WideToNarrowForConfigLoad(tempPath);
+			if (!narrowTemp.empty())
+				FlushAtomicTempFile(narrowTemp);
+
+			ConfigFile parsed;
+			if (narrowTemp.empty() || !parsed.Load(narrowTemp, ConfigFile::ReadPolicy::Fresh))
+			{
+				error = "The candidate vpv.cfg could not be parsed by ConfigFile::Load.";
+				return false;
+			}
+			if (!parsed.GetWarnings().empty())
+			{
+				error = parsed.GetWarnings().front();
+				return false;
+			}
+			if (!ValidateVpvConfig(parsed, error))
+				return false;
+
+			const DWORD destAttrs = GetFileAttributesW(doc.path.c_str());
+			const bool destExists = destAttrs != INVALID_FILE_ATTRIBUTES &&
+				(destAttrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+			std::wstring backupPath;
+			if (destExists && doc.requiresMigrationBackup)
+			{
+				SYSTEMTIME st{};
+				GetLocalTime(&st);
+				wchar_t stamp[64] = {};
+				swprintf_s(stamp, L"%04u%02u%02u-%02u%02u%02u-%u",
+					st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, seq);
+				backupPath = doc.path + L".before-config-migration." + stamp + L".bak";
+			}
+			bool swapped = false;
+			if (destExists)
+			{
+				swapped = ReplaceFileW(
+					doc.path.c_str(),
+					tempPath.c_str(),
+					backupPath.empty() ? nullptr : backupPath.c_str(),
+					REPLACEFILE_IGNORE_MERGE_ERRORS,
+					nullptr,
+					nullptr) != FALSE;
+			}
+			if (!swapped)
+			{
+				if (!backupPath.empty() && destExists)
+					CopyFileW(doc.path.c_str(), backupPath.c_str(), FALSE);
+				swapped = MoveFileExW(
+					tempPath.c_str(),
+					doc.path.c_str(),
+					MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+			}
+			if (!swapped)
+			{
+				error = "Could not atomically replace vpv.cfg; the existing file was left untouched.";
+				return false;
+			}
+
+			tempGuard.armed = false;
+			doc.loadedBytes = candidateBytes;
+			doc.existedAtLoad = true;
+			doc.requiresMigrationBackup = false;
+			return true;
+		}
+	}
+}

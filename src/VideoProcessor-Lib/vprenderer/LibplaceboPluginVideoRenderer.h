@@ -69,6 +69,7 @@ public:
 		const std::vector<std::string>& profileSections,
 		CString& activeState, bool& rendererRestartRequired) override;
 	bool GetRenderStallStatus(CString& status) const override;
+	void SetPostStallResetTelemetrySuppressedUntil(uint64_t untilMs) override; // VPV-HOOK
 	bool RefreshShaderRule(CString& activeRule,
 		bool& rendererRestartRequired) override;
 	std::vector<CString> ActiveShaders() const override;

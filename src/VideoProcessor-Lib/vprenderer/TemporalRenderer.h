@@ -4,6 +4,7 @@
 #include <libplacebo/renderer.h>
 #include <libplacebo/gpu.h>
 #include <libplacebo/shaders/custom.h>
+#include <VP-V/host/VpvTemporalHistoryColor.h> // VPV-HOOK
 #include <algorithm>
 #include <deque>
 #include <memory>
@@ -81,6 +82,7 @@ private:
             RendererHdrStatus hdrStatus{};
             pl_tex texture=nullptr;
             uint64_t inputSignature=0,signature=0,prevSignature=0,nextSignature=0;
+            Vpv::TemporalHistoryColor::CacheEntry vpColor{}; // VPV-HOOK
         };
         // Records an actual successful output of this complete packet. It is
         // not a processed texture or a claim about libplacebo's internal cache.
@@ -870,6 +872,7 @@ public:
         if(nativeMode&&!PrepareNativeField(index,fieldIndex))return false;
         pl_frame input=nativeMode?packet.prepared[fieldIndex].frame:packet.frame;
         input.crop=source.crop;input.rotation=source.rotation;
+        Vpv::TemporalHistoryColor::Apply(historyColorOverride, input.color); // VPV-HOOK
         uint64_t prevSignature=0,nextSignature=0;
         pl_deinterlace_params algorithm=deinterlace;
         if(interlaced&&!nativeMode) {
@@ -896,7 +899,8 @@ public:
             SameCrop(cached.peakCrop,peakCrop)&&cached.hooks==hookSignatures&&
             pl_color_space_equal(&cached.targetColor,&target.color)&&
             pl_color_repr_equal(&cached.targetRepr,&target.repr)&&cached.targetLut==target.lut&&
-            cached.targetIcc==target.icc&&cached.profileSignature==target.profile.signature) {
+            cached.targetIcc==target.icc&&cached.profileSignature==target.profile.signature&& // VPV-HOOK
+            cached.vpColor.Matches(historyColorOverride)) { // VPV-HOOK
             ++processingStatistics.sourceReuses;result=&cached;return true;
         }
         cached.valid=false;
@@ -974,6 +978,7 @@ public:
         cached.epoch=epoch;cached.inputSignature=inputSignature;
         cached.prevSignature=prevSignature;cached.nextSignature=nextSignature;
         cached.hooks=std::move(hookSignatures);cached.signature=this->nextSignature++;
+        cached.vpColor.Record(historyColorOverride); // VPV-HOOK
         cached.valid=true;++processingStatistics.sourceRenders;result=&cached;return true;
     }
     static void RecordOutputContract(Stored::OutputContract& receipt,
@@ -1088,7 +1093,8 @@ public:
                 processed=&history[entry.index]->processed[0];
                 const pl_tex output=target.num_planes==1?target.planes[0].texture:nullptr;
                 if(output&&MatchesProcessedOutput(*processed,source,target,params,epoch,
-                    output->params.w,output->params.h,false,true)) {
+                    output->params.w,output->params.h,false,true)&& // VPV-HOOK
+                    processed->vpColor.Matches(historyColorOverride)) { // VPV-HOOK
                     ++processingStatistics.sourceReuses;
                 } else {
                     if(!ProcessSource(renderer,entry.index,entry.field,source,target,params,epoch,processed))return false;
@@ -1190,8 +1196,10 @@ public:
         const pl_frame& target,pl_render_params& params,uint64_t epoch=0) {
         return RenderProcessed(renderer,source,target,params,epoch);
     }
+    const pl_color_space* historyColorOverride = nullptr; // VPV-HOOK
     bool Render(pl_renderer renderer,const pl_frame& source,const pl_frame& target,
-        pl_render_params& params,uint64_t epoch=0) {
+        pl_render_params& params,uint64_t epoch=0,const pl_color_space* historyColor=nullptr) { // VPV-HOOK
+        const auto historyColorScope = Vpv::TemporalHistoryColor::MakeScope(historyColorOverride, historyColor); // VPV-HOOK
         lastSubmittedField=PL_FIELD_NONE;
         lastHdrStatusAvailable=false;lastHdrStatus={};
         if(CompleteCompositionSelected())return RenderCompleteComposition(source,target,params,epoch);

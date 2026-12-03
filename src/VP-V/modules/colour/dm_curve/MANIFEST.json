@@ -1,0 +1,41 @@
+{
+  "schema": "vp-module-manifest/1",
+  "slot": "colour.dm_curve",
+  "unit": "colour",
+  "order": 172,
+  "status": "built",
+  "code_location": "built in CF-1 P3; the code lives in colour/display_mapping (module headers) and the call sites in segments/CoreSegments.inl + OutputSegments.cpp",
+  "live_files": [
+    "src/VP-V/modules/colour/display_mapping/DmCurve.h",
+    "src/VP-V/modules/colour/display_mapping/DvDolbyStyle.h",
+    "src/VP-V/modules/colour/display_mapping/DvMath.h"
+  ],
+  "components": {
+    "files": {
+      "required": [],
+      "optional": []
+    },
+    "hardware": {
+      "required": [],
+      "optional": []
+    },
+    "tools": [],
+    "config_keys": [
+      "dv_display_mapping",
+      "dv_tone_mapping",
+      "dv_l1_authority",
+      "dv_l1_cie_y",
+      "dv_l3_scene_min",
+      "dv_l9_primaries",
+      "dv_scene_refresh_reset",
+      "dv_l5_bounds",
+      "dv_ms_weight",
+      "dv_resync_relatch"
+    ],
+    "upstream_modules": [
+      "colour.tone_gamut"
+    ]
+  },
+  "fallback_when_missing": "Slot off = the configured libplacebo curve / no trims, nothing listed; a stage that cannot run engages its Fallbacks-engaged entry.",
+  "fallback_entry": null
+}

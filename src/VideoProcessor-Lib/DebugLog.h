@@ -10,6 +10,7 @@
 
 #include "DebugLogRetention.h"
 #include "DebugLogAsync.h"
+#include <VP-V/modules/control/diagnostics/CrashLogObserver.h> // VPV-HOOK
 
 #include <fstream>
 #include <sstream>
@@ -51,7 +52,8 @@ public:
 	static void Log(const char* format, Args... args)
 	{
 		ExternalSink sink = GetExternalSink().load(std::memory_order_acquire);
-		if (!sink && !GetLoggingEnabled().load(std::memory_order_acquire))
+		const auto vpvObserver = Vpv::CrashLogObserver::Load(); // VPV-HOOK
+		if (!sink && !vpvObserver && !GetLoggingEnabled().load(std::memory_order_acquire)) // VPV-HOOK
 			return;
 		// Preserve printf and plugin callback lifetimes: pointer arguments cannot
 		// be deferred safely. Formatted output is capped at 4096 bytes; timestamp
@@ -60,6 +62,7 @@ public:
 		const int length = std::snprintf(buffer, sizeof(buffer), format, args...);
 		buffer[sizeof(buffer) - 1] = '\0';
 		if (length < 0) buffer[0] = '\0';
+		Vpv::CrashLogObserver::Notify(vpvObserver, buffer); // VPV-HOOK
 		if (sink)
 		{
 			sink(buffer);

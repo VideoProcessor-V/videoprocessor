@@ -1,0 +1,231 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// M2 P10-6a (doc 59 section 5.1 item m): the VP-V delay budget's queue hold (ADR-0020),
+// defined on VpvHostAccess::RendererState (included once by LvrHostAccess.inl).
+// Threads: SetQueueDelayBudget from GUI (vpv.presentation_ctl.v1), UpdateQueueDelayHold from
+// render loop, CurrentQueueHold under m_queueHoldMutex from any thread,
+// HoldTicksUntilDueLocked / WaitForDequeueLocked from render loop holding m_queueMutex.
+#pragma once
+
+void VpvHostAccess::RendererState::SetQueueDelayBudget(int totalMs)
+{
+	const int clamped = totalMs > 0 ? totalMs : 0;
+	const int previous = m_queueDelayBudgetMs.exchange(clamped, std::memory_order_acq_rel);
+	if (previous != totalMs)
+		// VPV-FALLBACK info-only: user delay-budget setting change log (0 = frame-count mode), not a runtime fallback
+		DebugLog::Log("Delay budget: %d ms total (0 = frame-count queue)", clamped);
+	m_queueChanged.notify_all();
+}
+
+VpvHostAccess::RendererState::QueueHold
+VpvHostAccess::RendererState::CurrentQueueHold() const
+{
+	std::lock_guard<std::mutex> guard(m_queueHoldMutex);
+	return m_queueHold;
+}
+
+const QueueTimingPolicy::IQueueTimingPolicy&
+VpvHostAccess::RendererState::QueuePolicy() const
+{
+	// Either/or (owner 2026-10-25): the Original pathway and input.queue_timing switched off
+	// run Bill's queue policy; otherwise VP's fixed total delay.
+	ImplState* const impl = FindImpl();
+	const bool original = impl && impl->pipelineSlots.OriginalPathway();
+	const bool slotOff = impl && !impl->pipelineSlots.Runs(PipelineSlots::Id::InputQueueTiming);
+	if (VpQueueTiming::Select(slotOff, original, true) == VpQueueTiming::Selection::Upstream)
+		return m_upstreamQueuePolicy;
+	const bool lowLatency = impl && impl->lowLatencyQueueActive.load(std::memory_order_acquire);
+	const double cadenceLeadMs = (!original && m_pulldownFixes.load(std::memory_order_relaxed))
+		? m_pulldownCadenceLatenessMaxMs.load(std::memory_order_relaxed)
+		: 0.0;
+	const_cast<VpQueueTiming::VpFixedBudgetPolicy&>(m_vpQueuePolicy).SetOptions({
+		original,
+		m_queueTimingFixes.load(std::memory_order_relaxed),
+		lowLatency,
+		cadenceLeadMs });
+	return m_vpQueuePolicy;
+}
+
+void VpvHostAccess::RendererState::UpdateQueueDelayHold(
+	double sourceRateHz,
+	double signalRateHz)
+{
+	ImplState* const impl = FindImpl();
+	const bool original = impl && impl->pipelineSlots.OriginalPathway();
+	const int budgetMs = m_queueDelayBudgetMs.load(std::memory_order_acquire);
+	const bool lowLatency = impl && impl->lowLatencyQueueActive.load(std::memory_order_acquire);
+	QueueTimingPolicy::HoldContext context;
+	context.budgetMs = (impl && !original) ? budgetMs : 0;
+	context.sourceRateHz = sourceRateHz;
+	context.signalRateHz = signalRateHz;
+	context.lowLatency = lowLatency;
+	if (impl)
+	{
+		context.displayHz = impl->TimelineDisplayHz();
+		context.renderAheadActive = impl->RenderAheadActive();
+		if (context.renderAheadActive && context.displayHz > 0.0 && sourceRateHz > 0.0)
+		{
+			context.renderAheadLeadSeconds =
+				RenderAhead::PlannedLead(1.0 / sourceRateHz, 1.0 / context.displayHz);
+		}
+		context.renderAheadCreditFrames =
+			impl->renderAheadPresenter.creditFrames.load(std::memory_order_acquire);
+		// Owner decision 2: swapchain frames of whichever owner presents, never a fixed 2.
+		context.presentationFrames =
+			impl->delaySwapchainFrames.load(std::memory_order_acquire);
+	}
+	{
+		std::lock_guard<std::mutex> guard(m_queueMutex);
+		context.queueCapacity = m_useFrameQueue ? m_frameQueueMaxSize : 1;
+	}
+	const QueueTimingPolicy::HoldPlan plan = QueuePolicy().PlanHold(context);
+	const std::string& budgetNote = plan.note;
+	QueueHold next = plan;
+	bool wasActive = false;
+	{
+		std::lock_guard<std::mutex> guard(m_queueHoldMutex);
+		wasActive = m_queueHold.active;
+		m_queueHold = next;
+	}
+	if (impl)
+	{
+		const size_t clampedConfigured = AlphaQueuePolicy::ClampDesiredDepthToCapacity(
+			m_frameQueueDesiredDepth, context.queueCapacity);
+		const size_t activeTarget = next.active
+			? AlphaQueuePolicy::ClampDesiredDepthToCapacity(
+				next.targetFrames, context.queueCapacity)
+			: LockedFilmQueueTarget(clampedConfigured);
+		impl->renderAheadPresenter.activeQueueTarget.store(
+			activeTarget, std::memory_order_release);
+		if (budgetNote.empty())
+			impl->ReleaseFallback("delay budget");
+		else
+			impl->EngageFallback("delay budget", budgetNote);
+		// WP-23 + W23-DV-L2: size store ring from actual reachable queue/lookahead depth.
+		const size_t lookaheadFloor = m_queueTargetFloor.load(std::memory_order_relaxed);
+		const size_t fallbackDepth = (std::min)(
+			context.queueCapacity,
+			(std::max)(
+				m_frameQueueDesiredDepth,
+				(std::max)(lookaheadFloor, AlphaQueuePolicy::DEFAULT_DESIRED_DEPTH)));
+		const int analysisQueue = next.active
+			? (std::max)(plan.queueFrames, static_cast<int>(plan.targetFrames))
+			: static_cast<int>(fallbackDepth);
+		const int analysisLookahead =
+			(std::max)(analysisQueue, static_cast<int>(lookaheadFloor));
+		if (!original)
+			impl->frameAnalysis.SetRingDepth(analysisQueue, analysisLookahead);
+		// Frame fallback ladder: below design depth, look-ahead degrades visibly, not silently.
+		if (next.active && plan.degraded)
+		{
+			impl->EngageFallback(
+				"look-ahead",
+				std::to_string(plan.queueFrames) + " of " +
+				std::to_string(DelayBudget::kDesignDepth) +
+				" queued frames (delay budget " + std::to_string(budgetMs) + " ms)");
+		}
+		else
+		{
+			impl->ReleaseFallback("look-ahead");
+		}
+	}
+	std::string state;
+	if (next.active)
+	{
+		char text[192] = {};
+		sprintf_s(
+			text,
+			"%d ms at %.3f Hz (signal %.3f Hz): %d look-ahead frames, hold %.1f ms = "
+			"target %zu + %.2f frames, padding %.1f ms",
+			budgetMs,
+			sourceRateHz,
+			signalRateHz > 0.0 ? signalRateHz : sourceRateHz,
+			plan.queueFrames,
+			plan.holdMs,
+			plan.targetFrames,
+			plan.fraction,
+			plan.paddingMs);
+		state = text;
+	}
+	if (state != m_queueHoldLogged)
+	{
+		m_queueHoldLogged = state;
+		if (next.active)
+		{
+			DebugLog::Log("Delay budget: %s", state.c_str());
+		}
+		else if (wasActive)
+		{
+			const char* const reason = (budgetMs <= 0 || original)
+				? "no budget"
+				: (lowLatency ? "low latency" : "not feasible");
+			DebugLog::Log("Delay budget: hold off (%s)", reason);
+		}
+	}
+	if (next.active != wasActive)
+		m_queueChanged.notify_all();
+}
+
+int64_t VpvHostAccess::RendererState::HoldTicksUntilDueLocked() const
+{
+	// Plain per-refresh path only (VP timeline steers by target + holdFraction).
+	ImplState* const impl = FindImpl();
+	if (m_frameQueue.empty() || !impl || impl->pipelineSlots.OriginalPathway())
+		return 0;
+	QueueTimingPolicy::DueContext context;
+	context.hold = CurrentQueueHold();
+	if (!context.hold.active)
+		return 0;
+	const QueuedFrame& head = m_frameQueue.front();
+	const auto metaIt = m_frameMeta.find(head.sourceSequence);
+	const VpvQueuedFrameMeta* const meta =
+		metaIt != m_frameMeta.end() ? &metaIt->second : nullptr;
+	context.timelineActive = impl->vpTimelineActive;
+	context.fileFrame = meta && meta->fileFrame;
+	context.arrivalQpc = meta ? meta->arrivalQpc : 0;
+	context.enqueueQpc = head.enqueueQpc;
+	context.arrivalIsFrameStart = meta && meta->arrivalIsFrameStart;
+	LARGE_INTEGER frequency{};
+	context.qpcFrequency = QueryPerformanceFrequency(&frequency) ? frequency.QuadPart : 0;
+	context.nowQpc = PerformanceCounterNow();
+	return QueuePolicy().TicksUntilDue(context);
+}
+
+// A timed dequeue wait (file head due time or delay budget hold) re-checks at least this
+// often, so a changed presentation lead or budget is followed promptly.
+static constexpr int64_t kDueWaitRecheckMicros = 100000;
+
+void VpvHostAccess::RendererState::WaitForDequeueLocked(
+	std::unique_lock<std::mutex>& lock,
+	bool wakeOnCalibrationPattern)
+{
+	const auto calibrationActive = [this, wakeOnCalibrationPattern]()
+	{
+		return wakeOnCalibrationPattern &&
+			CalibrationLutHost::IsTakingOver(m_calibrationPatternActive);
+	};
+	for (;;)
+	{
+		m_queueChanged.wait(lock, [this, &calibrationActive]()
+		{
+			return m_stopRequested || bill.CanDequeueLocked() || calibrationActive();
+		});
+		if (m_stopRequested || calibrationActive())
+			return;
+		const int64_t fileTicks = FileHeadTicksUntilDueLocked();
+		const int64_t ticks = fileTicks > 0 ? fileTicks : HoldTicksUntilDueLocked();
+		if (ticks <= 0)
+			return;
+		LARGE_INTEGER frequency{};
+		QueryPerformanceFrequency(&frequency);
+		const int64_t micros = frequency.QuadPart > 0
+			? static_cast<int64_t>(
+				static_cast<double>(ticks) * 1000000.0 /
+				static_cast<double>(frequency.QuadPart))
+			: 1000;
+		const int64_t waitMicros =
+			(std::max)(int64_t{ 1 }, (std::min)(micros, kDueWaitRecheckMicros));
+		m_queueChanged.wait_for(lock, std::chrono::microseconds(waitMicros));
+	}
+}

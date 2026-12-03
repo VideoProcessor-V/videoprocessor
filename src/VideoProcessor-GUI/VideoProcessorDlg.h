@@ -1170,6 +1170,7 @@ protected:
 	std::atomic<bool> m_needsRenderRestart = false;
 	std::atomic<bool> m_isRestartingRender = false;
 	BOOL PreTranslateMessage(MSG* pMsg) override;
+	friend struct VpvGuiHost; // VPV-HOOK
 	void ApplyShaderRuleCommand(UINT commandId);
 	void OnOK() override;
 	afx_msg void OnPaint();
