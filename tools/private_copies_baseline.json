@@ -1,0 +1,14 @@
+{
+ "entries": [
+  {
+   "key": "a|X4|src/VP-V/modules/repair/deband/VpDebander.cpp",
+   "rule": "a",
+   "site": "X4",
+   "refs": "126 s4 X4 / W23-Fix2 BLOCKER-1",
+   "reason": "O(N) coarse block-tensor contour fallback (SPLIT_TENSOR_BODY) run only when P11 is absent (native RGB / P11 unavailable), consuming shared P10 when present",
+   "seed": true,
+   "max_hits": 2
+  }
+ ],
+ "note": "N1 baseline (W4-4 zeroed). Core N1=0, 0 b| entries (forbidden unconditionally by --strict); only waived X4 native-RGB P11-absent fallback remains."
+}

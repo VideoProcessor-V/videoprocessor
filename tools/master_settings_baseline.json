@@ -1,0 +1,14 @@
+{
+ "counts": {
+  "default_mismatch": 0,
+  "stale": 0,
+  "undocumented": 0
+ },
+ "gaps": {
+  "default_mismatch": [],
+  "stale": [],
+  "undocumented": []
+ },
+ "note": "Ratchet for tools/check_master_settings.py: gaps may only be removed, never added.",
+ "schema": 1
+}
