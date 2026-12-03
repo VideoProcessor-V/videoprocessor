@@ -109,8 +109,7 @@ namespace Vpv
 	{
 		using namespace QueueRowsDetail;
 		QFormLayout* const bills = form;
-		QWidget* billsRoot = bills ? bills->parentWidget() : nullptr;
-		while (billsRoot && billsRoot->parentWidget()) billsRoot = billsRoot->parentWidget();
+		QWidget* billsRoot = (bills && bills->parentWidget()) ? bills->parentWidget()->window() : nullptr;
 		const auto help = [&helpLabel](const QString& text) -> QLabel*
 		{
 			QLabel* label = helpLabel ? helpLabel(text) : nullptr;

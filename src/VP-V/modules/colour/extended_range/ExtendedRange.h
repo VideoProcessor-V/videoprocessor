@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Stage 10 (10a, 10b): BTB/WTW preserved through libplacebo for SDR
@@ -192,6 +193,33 @@ namespace ExtendedRange
 		std::vector<float> rgba;
 		pl_tex_params texParams{};
 		size_t clampedBoundarySlopes = 0;
+
+		CarryableLut3dUpload() = default;
+		CarryableLut3dUpload(const CarryableLut3dUpload&) = delete;
+		CarryableLut3dUpload& operator=(const CarryableLut3dUpload&) = delete;
+		CarryableLut3dUpload(CarryableLut3dUpload&& other) noexcept
+			: rgba(std::move(other.rgba))
+			, texParams(other.texParams)
+			, clampedBoundarySlopes(other.clampedBoundarySlopes)
+		{
+			texParams.initial_data = (other.texParams.initial_data != nullptr && !rgba.empty()) ? rgba.data() : nullptr;
+			other.texParams.initial_data = nullptr;
+			other.clampedBoundarySlopes = 0;
+		}
+		CarryableLut3dUpload& operator=(CarryableLut3dUpload&& other) noexcept
+		{
+			if (this != &other)
+			{
+				const bool hadInitialData = other.texParams.initial_data != nullptr;
+				rgba = std::move(other.rgba);
+				texParams = other.texParams;
+				clampedBoundarySlopes = other.clampedBoundarySlopes;
+				texParams.initial_data = (hadInitialData && !rgba.empty()) ? rgba.data() : nullptr;
+				other.texParams.initial_data = nullptr;
+				other.clampedBoundarySlopes = 0;
+			}
+			return *this;
+		}
 	};
 	bool PrepareCarryableLut3dUpload(pl_gpu gpu, const pl_custom_lut* lut, CarryableLut3dUpload& out);
 	// Trilinear, input clamped to 0..1 (as libplacebo clamps).

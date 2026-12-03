@@ -7,6 +7,8 @@
 #endif
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h>
 
+#include <limits>
+
 namespace TdV2
 {
 	WarpDiagnostics WarpCleanReference(

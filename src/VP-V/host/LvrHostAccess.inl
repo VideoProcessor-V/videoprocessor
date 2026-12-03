@@ -100,7 +100,7 @@ VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
 		if (Vpv::Capture::DvTunnelRawOf(*converted))
 		{
 			input.dolbyTunnelPackedAlignment =
-				Vpv::Capture::DvTunnelHighAlignedOf(*converted) ? 2u : 1u;
+				Vpv::Capture::DvTunnelHighAlignedOf(*converted) ? 1u : 2u;
 		}
 	}
 	return VpvPrepareAnalysisFrame(input, failureReason);

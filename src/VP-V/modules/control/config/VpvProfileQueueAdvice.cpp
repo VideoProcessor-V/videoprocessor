@@ -13,6 +13,7 @@
 #include <UnifiedProfileRuntime.h>
 #include <VP-V/core/lib/ShortcutDefaults.h>   // OriginalPathwayForConfig: the pathway read as the renderer reads it
 
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <vector>
@@ -117,8 +118,10 @@ namespace Vpv
 				const std::string& raw,
 				bool& hasValue, size_t& value)
 			{
-				const std::string norm = ConfigFile::NormalizeName(raw);
-				if (norm == "auto" || norm == "-1")
+				std::string lower = ConfigFile::Trim(raw);
+				for (char& ch : lower)
+					ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+				if (lower == "auto" || lower == "-1")
 				{
 					hasValue = false;
 					value = 0;

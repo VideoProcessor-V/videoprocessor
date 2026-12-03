@@ -130,6 +130,40 @@ namespace
 		CloseHandle(file);
 		return ok;
 	}
+
+	bool IsBillOnlyRendererKey(const std::string& normKey)
+	{
+		return normKey == "upscaler" ||
+			normKey == "downscaler" ||
+			normKey == "sigmoid" ||
+			normKey == "deband_strength" ||
+			normKey == "display_bit_depth" ||
+			normKey == "peak_detection" ||
+			normKey == "contrast_recovery";
+	}
+
+	bool RejectBillOnlyRendererKeys(const ConfigEditorCore::ConfigDocument& doc, std::string& error)
+	{
+		const std::vector<std::string> sections = doc.SectionNames();
+		for (size_t s = 0; s < sections.size(); ++s)
+		{
+			const std::string& rawSection = sections[s];
+			const std::string normSection = ConfigFile::NormalizeName(rawSection);
+			if (normSection != "vprenderer" && normSection.rfind("vprenderer.", 0) != 0)
+				continue;
+			const std::vector<std::pair<std::string, std::string>> settings = doc.SectionSettings(rawSection);
+			for (size_t i = 0; i < settings.size(); ++i)
+			{
+				const std::string normKey = ConfigFile::NormalizeName(settings[i].first);
+				if (IsBillOnlyRendererKey(normKey))
+				{
+					error = "[" + normSection + "] unknown VP-V key '" + normKey + "'";
+					return false;
+				}
+			}
+		}
+		return true;
+	}
 }
 
 namespace Vpv
@@ -243,6 +277,9 @@ namespace Vpv
 			TempFileGuard tempGuard;
 			tempGuard.path = tempPath;
 
+			if (!RejectBillOnlyRendererKeys(doc, error))
+				return false;
+
 			const std::string candidateBytes = doc.Serialize();
 			if (!WriteAllAndFlush(tempPath, candidateBytes, error))
 				return false;
@@ -277,6 +314,8 @@ namespace Vpv
 				error = "A vpv.cfg destination path is required.";
 				return false;
 			}
+			if (!RejectBillOnlyRendererKeys(doc, error))
+				return false;
 
 			static std::atomic<unsigned int> sTempCounter(0u);
 			const unsigned int seq = sTempCounter.fetch_add(1u) + 1u;

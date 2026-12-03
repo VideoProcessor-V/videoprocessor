@@ -143,9 +143,11 @@ bool VpvHostAccess::ImplState::CaptureConvert(RendererExtension::ConvertContext&
 	try
 	{
 		const bool rgbRaw = route == Vpv::Capture::ConvertRoute::RawRgb;
-		auto makeRaw = [&](std::shared_ptr<Vpv::Capture::PayloadExtension>& capture)
+		auto makeRaw = [&](std::shared_ptr<Vpv::Capture::PayloadExtension>& capture,
+			bool usePool = false)
 		{
-			auto raw = std::make_shared<ConvertedPayload>();
+			auto raw = usePool ? host->AcquireConversionPayload()
+				: std::make_shared<ConvertedPayload>();
 			capture = std::make_shared<Vpv::Capture::PayloadExtension>();
 			frame.SourceBufferAddRef();
 			const int held = ++*rawBuffersHeld;
@@ -258,7 +260,8 @@ bool VpvHostAccess::ImplState::CaptureConvert(RendererExtension::ConvertContext&
 				if (out.result == VpvDolbyVisionTunnelFormatter::FrameResult::PICTURE)
 				{
 					std::shared_ptr<Vpv::Capture::PayloadExtension> capture;
-					auto raw = makeRaw(capture);
+					auto raw = makeRaw(capture, true);
+					raw->pixels.clear();
 					capture->dvTunnelRaw = true;
 					capture->dvTunnelHighAligned = out.highAligned;
 					capture->hasDvMetadata = true;
@@ -269,6 +272,34 @@ bool VpvHostAccess::ImplState::CaptureConvert(RendererExtension::ConvertContext&
 					capture->rawFullRange =
 						out.contract.sampleRange == VideoFrameSampleRange::FULL;
 					capture->rawBt2020 = true;
+					// Populate decoded 4:2:2 bytes for Bill's unmodified PrepareFrameAnalysis
+					// (LibplaceboVideoRenderer.cpp:13682 drops DV frames without valid
+					// DecodedDolbyVision422 analysis pixels), while keeping capture->dvTunnelRaw
+					// true so GPU unpack still runs on the render path (0 Bill edits).
+					if (state->displayMode &&
+						state->displayMode->FrameWidth() > 0 &&
+						state->displayMode->FrameHeight() > 0 &&
+						capture->rawFrame)
+					{
+						const int w = static_cast<int>(state->displayMode->FrameWidth());
+						const int h = static_cast<int>(state->displayMode->FrameHeight());
+						if (capture->rawRowBytes >= static_cast<size_t>(w) * 4 &&
+							capture->rawBytes >= capture->rawRowBytes * static_cast<size_t>(h))
+						{
+							if (!dvUnpack.Tunnel().UnpackPicture(
+								formatterMutex,
+								capture->rawFrame->GetData(),
+								capture->rawEncoding,
+								capture->rawRowBytes,
+								w,
+								h,
+								capture->dvTunnelHighAligned,
+								raw->pixels))
+							{
+								raw->pixels.clear();
+							}
+						}
+					}
 					raw->extension = std::move(capture);
 					converted = raw;
 				}

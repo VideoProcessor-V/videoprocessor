@@ -12,8 +12,11 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
+#include <vector>
 
 namespace VpvGpu
 {
@@ -281,6 +284,100 @@ namespace VpvGpu
 	{
 		return PassDetailed(dispatch, description, header, body, desc, numDesc, vars, numVars,
 			groupsX, groupsY, shmem, groupW, groupH, timer) == PassStatus::Ok;
+	}
+
+	// D3D11 hardware API contract (D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT = 14 CBV slots, 0..13).
+	// libplacebo >= 7.388 maps SPIR-V bindings directly to HLSL registers and appends its auto-UBO at
+	// binding == nDescs, rejecting any compute shader with nDescs >= 14 and nVars > 0.
+	constexpr int kD3D11CommonShaderCbvSlotCount = 14;
+	// GLSL std430 / D3D11 raw-buffer alignment granularity (16-byte vec4 block boundary).
+	constexpr size_t kStd430BlockAlignBytes = 16;
+	// Initial reusable param-SSBO floor: 16 std430 vec4 slots (256 bytes) to avoid recreation churn
+	// across passes with small varying parameter counts.
+	constexpr size_t kMinParamSsboBytes = 16 * kStd430BlockAlignBytes;
+
+	// Strided layout copy matching libplacebo's memcpy_layout semantics without linking the
+	// unexported non-pl_* memcpy_layout symbol in libplacebo-388.lib.
+	inline void CopyVarLayout(void* dstPtr, pl_var_layout dstLayout, const void* srcPtr, pl_var_layout srcLayout)
+	{
+		if (!dstPtr || !srcPtr || srcLayout.size == 0 || dstLayout.size == 0)
+			return;
+		auto* dst = static_cast<uint8_t*>(dstPtr) + dstLayout.offset;
+		const auto* src = static_cast<const uint8_t*>(srcPtr) + srcLayout.offset;
+		if (srcLayout.stride == dstLayout.stride)
+		{
+			std::memcpy(dst, src, (std::min)(srcLayout.size, dstLayout.size));
+			return;
+		}
+		const size_t elemBytes = (std::min)(srcLayout.stride, dstLayout.stride);
+		if (elemBytes == 0)
+			return;
+		size_t srcOff = 0;
+		size_t dstOff = 0;
+		while (srcOff < srcLayout.size && dstOff < dstLayout.size)
+		{
+			const size_t copyBytes = (std::min)(elemBytes, (std::min)(srcLayout.size - srcOff, dstLayout.size - dstOff));
+			std::memcpy(dst + dstOff, src + srcOff, copyBytes);
+			srcOff += srcLayout.stride;
+			dstOff += dstLayout.stride;
+		}
+	}
+
+	// Compute dispatch that spills shader variables into a readonly std430 SSBO (D3D11 raw SRV slot,
+	// max 128) whenever nDescs >= kD3D11CommonShaderCbvSlotCount so libplacebo's auto-UBO never
+	// exceeds D3D11's 14 CBV register slots. Preserves GLSL shader text and pass-cache hits 1:1.
+	inline bool PassWithParamSsboOverflow(pl_gpu gpu, pl_dispatch dispatch, pl_buf& paramSsbo,
+		const char* description, const std::string& header, const char* body,
+		const pl_shader_desc* descs, int nDescs, const pl_shader_var* vars, int nVars,
+		int gx, int gy, size_t shmem = 0, int gw = 16, int gh = 16, pl_timer timer = nullptr)
+	{
+		if (nDescs < kD3D11CommonShaderCbvSlotCount || nVars <= 0 || gpu == nullptr)
+			return Pass(dispatch, description, header, body, descs, nDescs, vars, nVars, gx, gy, shmem, gw, gh, timer);
+		if (descs == nullptr || vars == nullptr)
+			return false;
+
+		std::vector<pl_buffer_var> bvars(static_cast<size_t>(nVars));
+		size_t offset = 0;
+		for (int i = 0; i < nVars; ++i)
+		{
+			if (vars[i].data == nullptr)
+				return false;
+			bvars[static_cast<size_t>(i)].var = vars[i].var;
+			bvars[static_cast<size_t>(i)].layout = pl_std430_layout(offset, &vars[i].var);
+			offset = bvars[static_cast<size_t>(i)].layout.offset + bvars[static_cast<size_t>(i)].layout.size;
+		}
+		const size_t alignMask = kStd430BlockAlignBytes - 1u;
+		const size_t totalBytes = (std::max)(kStd430BlockAlignBytes, (offset + alignMask) & ~alignMask);
+		if (!paramSsbo || paramSsbo->params.size < totalBytes)
+		{
+			pl_buf_destroy(gpu, &paramSsbo);
+			pl_buf_params bp{};
+			bp.size = (std::max)(kMinParamSsboBytes, totalBytes);
+			bp.storable = true;
+			bp.host_writable = true;
+			paramSsbo = pl_buf_create(gpu, &bp);
+			if (!paramSsbo)
+				return false;
+		}
+
+		std::vector<uint8_t> bytes(totalBytes, 0);
+		for (int i = 0; i < nVars; ++i)
+			CopyVarLayout(bytes.data(), bvars[static_cast<size_t>(i)].layout,
+				vars[i].data, pl_var_host_layout(0, &vars[i].var));
+		pl_buf_write(gpu, paramSsbo, 0, bytes.data(), bytes.size());
+
+		std::vector<pl_shader_desc> extDescs(descs, descs + nDescs);
+		pl_shader_desc pb{};
+		pb.desc.name = "td_params";
+		pb.desc.type = PL_DESC_BUF_STORAGE;
+		pb.desc.access = PL_DESC_ACCESS_READONLY;
+		pb.binding.object = paramSsbo;
+		pb.buffer_vars = bvars.data();
+		pb.num_buffer_vars = nVars;
+		extDescs.push_back(pb);
+
+		return Pass(dispatch, description, header, body, extDescs.data(), static_cast<int>(extDescs.size()),
+			nullptr, 0, gx, gy, shmem, gw, gh, timer);
 	}
 
 	// One code of the signal in the plane texture's normalised units (as texture_restore / VpDebander).

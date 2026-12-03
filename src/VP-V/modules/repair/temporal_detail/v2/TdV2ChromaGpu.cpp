@@ -4622,6 +4622,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				if (*t != nullptr)
 					pl_tex_destroy(gpu, t);
 			}
+			if (paramSsbo_ != nullptr)
+				pl_buf_destroy(gpu, &paramSsbo_);
 		}
 		else
 		{
@@ -4640,6 +4642,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			{
 				*t = nullptr;
 			}
+			paramSsbo_ = nullptr;
 		}
 	}
 
@@ -5746,7 +5749,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		                   const pl_shader_var* vars, int nVars,
 		                   int gx, int gy, int gw = 16, int gh = 16, size_t shmem = 0) -> bool
 		{
-			if (!VpvGpu::Pass(dispatch, desc, hdr, body, descs, nDescs, vars, nVars, gx, gy, shmem, gw, gh))
+			if (!VpvGpu::PassWithParamSsboOverflow(gpu, dispatch, paramSsbo_, desc, hdr, body, descs, nDescs, vars, nVars, gx, gy, shmem, gw, gh))
 				return false;
 			++dispatches;
 			return true;

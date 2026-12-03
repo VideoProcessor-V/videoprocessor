@@ -539,6 +539,8 @@ namespace Gpu
 		pl_tex chProjIrTex_ = nullptr;
 		pl_tex chRefEnergyTex_ = nullptr;
 		pl_tex inLumaCellWeightsTex_ = nullptr;
+		// Reusable readonly parameter SSBO for compute passes that exceed D3D11's 14-slot CBV binding limit.
+		pl_buf paramSsbo_ = nullptr;
 
 		A2ePriorHistory a2eHistoryCb_;
 		A2ePriorHistory a2eHistoryCr_;

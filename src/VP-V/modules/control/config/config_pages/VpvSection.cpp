@@ -837,10 +837,23 @@ namespace Vpv
 				to->addRow(label);
 				to->setRowVisible(label, visible);
 				field->setProperty("vpvRowLabel", QVariant::fromValue(static_cast<QObject*>(label)));
+				QObject::connect(label, &QObject::destroyed, field, [field](QObject* dead)
+				{
+					if (field->property("vpvRowLabel").value<QObject*>() == dead)
+						field->setProperty("vpvRowLabel", QVariant());
+				});
 				to->addRow(field);
 			}
-			else if (label) to->addRow(label, field);
-			else to->addRow(field);
+			else if (label)
+			{
+				field->setProperty("vpvRowLabel", QVariant());
+				to->addRow(label, field);
+			}
+			else
+			{
+				field->setProperty("vpvRowLabel", QVariant());
+				to->addRow(field);
+			}
 			to->setRowVisible(field, visible);
 			return true;
 		}
@@ -3224,6 +3237,11 @@ namespace Vpv
 						if (state->root && rootIdx) controls = rootIdx->VpvControls(state->root, Q(r.key));
 						if (controls.isEmpty() && state->root) controls = UpstreamControls(state->root, Q(r.section), Q(r.key), rootIdx);
 						if (controls.isEmpty()) controls = UpstreamControls(state->host.upstreamRoot, Q(r.section), Q(r.key), upIdx);
+						if (controls.isEmpty())
+						{
+							QWidget* hostParent = state->host.upstreamRoot ? state->host.upstreamRoot->parentWidget() : nullptr;
+							if (hostParent) controls = UpstreamControls(hostParent, Q(r.section), Q(r.key));
+						}
 						QWidget* primary = controls.isEmpty() ? nullptr : controls.front();
 						QString where = primary ? PageOf(primary) : QStringLiteral("no control found");
 						if (primary && !where.startsWith(QStringLiteral("VP-V"))) where += QStringLiteral(" page");
@@ -3380,6 +3398,12 @@ namespace Vpv
 		{
 			QWidget* tone = UpstreamSection(host.upstreamRoot, QStringLiteral("toneMapping"), index);
 			QWidget* fields = tone ? tone->parentWidget() : nullptr;
+			if (!fields && host.upstreamRoot)
+			{
+				fields = (index && !index->Empty())
+					? index->FindFirst<QWidget>(host.upstreamRoot, QStringLiteral("vpv.stagedRendererFields"))
+					: host.upstreamRoot->findChild<QWidget*>(QStringLiteral("vpv.stagedRendererFields"));
+			}
 			auto* fieldsLayout = fields ? qobject_cast<QBoxLayout*>(fields->layout()) : nullptr;
 			if (!fieldsLayout || fields->findChild<QToolButton*>(QStringLiteral("rendererSection.allRaw"))) return;
 			std::set<QString> bill;

@@ -20,10 +20,12 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Vpv
@@ -251,6 +253,89 @@ namespace Vpv
 
 		namespace
 		{
+			std::string TrimAndAsciiLower(const std::string& raw)
+			{
+				std::string lower = ConfigFile::Trim(raw);
+				for (size_t i = 0; i < lower.size(); ++i)
+					lower[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(lower[i])));
+				return lower;
+			}
+
+			std::string StripConfigComment(const std::string& value)
+			{
+				for (size_t i = 0; i < value.size(); ++i)
+				{
+					const char c = value[i];
+					if ((c == '#' || c == ';') && (i == 0 || std::isspace(static_cast<unsigned char>(value[i - 1]))))
+						return value.substr(0, i);
+				}
+				return value;
+			}
+
+			struct RawDiskInventory
+			{
+				bool available = false;
+				std::set<std::string> sections;
+				std::set<std::pair<std::string, std::string>> keys;
+				std::map<std::string, std::map<std::string, std::string>> values;
+			};
+
+			RawDiskInventory ParseRawDiskInventory(const ConfigFile& config)
+			{
+				RawDiskInventory inv;
+				const std::string& path = config.GetLoadedPath();
+				if (path.empty())
+					return inv;
+				std::ifstream file(path);
+				if (!file.is_open())
+					return inv;
+				std::string currentSection;
+				std::string line;
+				int lineNumber = 0;
+				while (std::getline(file, line))
+				{
+					++lineNumber;
+					if (lineNumber == 1 && line.size() >= 3 &&
+						static_cast<unsigned char>(line[0]) == 0xEF &&
+						static_cast<unsigned char>(line[1]) == 0xBB &&
+						static_cast<unsigned char>(line[2]) == 0xBF)
+					{
+						line.erase(0, 3);
+					}
+					line = ConfigFile::Trim(StripConfigComment(line));
+					if (line.empty())
+						continue;
+					if (line.front() == '[' || line.back() == ']')
+					{
+						if (line.front() == '[' && line.back() == ']' && line.size() >= 2)
+						{
+							currentSection = ConfigFile::NormalizeName(line.substr(1, line.size() - 2));
+							if (!currentSection.empty())
+								inv.sections.insert(currentSection);
+						}
+						continue;
+					}
+					const size_t colonPos = line.find(':');
+					const size_t equalPos = line.find('=');
+					const size_t separatorPos =
+						colonPos == std::string::npos ? equalPos :
+						(equalPos == std::string::npos ? colonPos : (std::min)(colonPos, equalPos));
+					if (separatorPos == std::string::npos || currentSection.empty())
+						continue;
+					const std::string key = ConfigFile::NormalizeName(line.substr(0, separatorPos));
+					const std::string val = ConfigFile::Trim(line.substr(separatorPos + 1));
+					if (!key.empty())
+					{
+						inv.keys.insert(std::make_pair(currentSection, key));
+						inv.values[currentSection][key] = val;
+					}
+				}
+				if (file.bad())
+					return RawDiskInventory{};
+				inv.available = true;
+				return inv;
+			}
+
 			bool IsVpvShortcutChordKey(const std::string& key)
 			{
 				return key == "room_lights" ||
@@ -327,73 +412,96 @@ namespace Vpv
 				return false;
 			}
 
+			bool ValidateVpvRendererKey(const std::string& sec, const std::string& specificGroup,
+				bool allowChromaDither, const std::string& k, const std::string& v, std::string& error)
+			{
+				using Verdict = RendererProfileConfig::ProfileSchemaHooks::Verdict;
+				if (k == "when")
+				{
+					std::string exprError;
+					if (!Vpv::RuleExpression::Validate(v, exprError, true))
+					{
+						error = "[" + sec + "] invalid when: " + exprError;
+						return false;
+					}
+					return true;
+				}
+				if (allowChromaDither && k == "chroma_upscaler")
+				{
+					if (!IsVpvChromaValue(v))
+					{
+						error = "[" + sec + "] invalid chroma_upscaler '" + v + "'";
+						return false;
+					}
+					return true;
+				}
+				if (allowChromaDither && k == "dithering")
+				{
+					if (!IsVpvDitherValue(v))
+					{
+						error = "[" + sec + "] invalid dithering '" + v + "'";
+						return false;
+					}
+					return true;
+				}
+				Verdict verdict = Verdict::NotMine;
+				if (!specificGroup.empty())
+				{
+					verdict = RendererProfileConfig::ProfileSchemaHooks::Validate(specificGroup, k, v);
+				}
+				else
+				{
+					static const char* const kGroups[] = { "input", "motion", "scaling", "viewport", "base" };
+					for (const char* group : kGroups)
+					{
+						const Verdict candidate = RendererProfileConfig::ProfileSchemaHooks::Validate(group, k, v);
+						if (candidate != Verdict::NotMine)
+						{
+							verdict = candidate;
+							break;
+						}
+					}
+				}
+				if (verdict == Verdict::Valid)
+					return true;
+				if (verdict == Verdict::Invalid)
+				{
+					error = "[" + sec + "] invalid " + k + " '" + v + "'";
+					return false;
+				}
+				error = "[" + sec + "] unknown VP-V key '" + k + "'";
+				return false;
+			}
+
 			bool ValidateVpvRendererSection(const ConfigFile& config, const std::string& sec,
-				const std::string& specificGroup, std::string& error)
+				const std::string& specificGroup, const RawDiskInventory* rawDisk, std::string& error)
 			{
 				const auto* values = config.GetSectionValues(sec);
 				if (!values)
 					return true;
-				using Verdict = RendererProfileConfig::ProfileSchemaHooks::Verdict;
 				const bool allowChromaDither = specificGroup.empty() || specificGroup == "scaling";
+				const bool filterSynthetic = rawDisk && rawDisk->available &&
+					(sec == "vprenderer" || sec.rfind("vprenderer.", 0) == 0);
 				for (const auto& kv : *values)
 				{
-					const std::string& k = kv.first;
-					const std::string& v = kv.second;
-					if (k == "when")
-					{
-						std::string exprError;
-						if (!Vpv::RuleExpression::Validate(v, exprError, true))
-						{
-							error = "[" + sec + "] invalid when: " + exprError;
-							return false;
-						}
+					if (filterSynthetic && rawDisk->keys.count(std::make_pair(sec, kv.first)) == 0)
 						continue;
-					}
-					if (allowChromaDither && k == "chroma_upscaler")
-					{
-						if (!IsVpvChromaValue(v))
-						{
-							error = "[" + sec + "] invalid chroma_upscaler '" + v + "'";
-							return false;
-						}
-						continue;
-					}
-					if (allowChromaDither && k == "dithering")
-					{
-						if (!IsVpvDitherValue(v))
-						{
-							error = "[" + sec + "] invalid dithering '" + v + "'";
-							return false;
-						}
-						continue;
-					}
-					Verdict verdict = Verdict::NotMine;
-					if (!specificGroup.empty())
-					{
-						verdict = RendererProfileConfig::ProfileSchemaHooks::Validate(specificGroup, k, v);
-					}
-					else
-					{
-						static const char* const kGroups[] = { "input", "motion", "scaling", "viewport", "base" };
-						for (const char* group : kGroups)
-						{
-							const Verdict candidate = RendererProfileConfig::ProfileSchemaHooks::Validate(group, k, v);
-							if (candidate != Verdict::NotMine)
-							{
-								verdict = candidate;
-								break;
-							}
-						}
-					}
-					if (verdict == Verdict::Valid)
-						continue;
-					if (verdict == Verdict::Invalid)
-					{
-						error = "[" + sec + "] invalid " + k + " '" + v + "'";
+					if (!ValidateVpvRendererKey(sec, specificGroup, allowChromaDither, kv.first, kv.second, error))
 						return false;
+				}
+				if (filterSynthetic)
+				{
+					const auto rawSecIt = rawDisk->values.find(sec);
+					if (rawSecIt != rawDisk->values.end())
+					{
+						for (const auto& rawKv : rawSecIt->second)
+						{
+							if (values->find(rawKv.first) != values->end())
+								continue;
+							if (!ValidateVpvRendererKey(sec, specificGroup, allowChromaDither, rawKv.first, rawKv.second, error))
+								return false;
+						}
 					}
-					error = "[" + sec + "] unknown VP-V key '" + k + "'";
-					return false;
 				}
 				return true;
 			}
@@ -402,6 +510,7 @@ namespace Vpv
 		bool ValidateVpvConfig(const ConfigFile& config, std::string& error)
 		{
 			error.clear();
+			const RawDiskInventory rawDisk = ParseRawDiskInventory(config);
 			const std::vector<std::string> sections = config.GetSectionNames();
 			for (const std::string& rawSection : sections)
 			{
@@ -493,7 +602,7 @@ namespace Vpv
 					ConfigSchema::KeyRule lookaheadRule;
 					lookaheadRule.key = "active_picture_lookahead_frames";
 					lookaheadRule.validator = [](const std::string& value) {
-						if (ConfigFile::NormalizeName(value) == "auto")
+						if (TrimAndAsciiLower(value) == "auto")
 							return true;
 						int parsed = 0;
 						return RendererProfileConfig::ParseInteger(value, -1, 8, parsed);
@@ -534,7 +643,13 @@ namespace Vpv
 				std::string group;
 				if (IsVpvRendererProfileSection(sec, group))
 				{
-					if (!ValidateVpvRendererSection(config, sec, group, error))
+					if (rawDisk.available &&
+						(sec == "vprenderer" || sec.rfind("vprenderer.", 0) == 0) &&
+						rawDisk.sections.count(sec) == 0)
+					{
+						continue;
+					}
+					if (!ValidateVpvRendererSection(config, sec, group, &rawDisk, error))
 						return false;
 					continue;
 				}

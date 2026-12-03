@@ -31,12 +31,14 @@
 
 #include <QAbstractButton>
 #include <QAbstractItemModel>
+#include <QAbstractItemView>
 #include <QAbstractSpinBox>
 #include <QAction>
 #include <QButtonGroup>
 #include <QByteArray>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QDialog>
 #include <QFile>
 #include <QFileInfo>
@@ -454,6 +456,7 @@ private:
 
     bool isRemoteTarget() const { return hostBridge_.isRemote && hostBridge_.isRemote(); }
     QString readHostBillFallback(const QString& section, const QString& key) const;
+    QString readEffectiveRuleValue(const QString& section) const;
     void bindDialogFormApi();
     void loadSidecarDocument();
     void updateDirtyUi();
@@ -762,6 +765,23 @@ QString VpvConfigDialog::readHostBillFallback(const QString& section, const QStr
         !isPureBillSharedValue(normSec, normKey, rawVal))
         return QString();
     return hostVal;
+}
+
+QString VpvConfigDialog::readEffectiveRuleValue(const QString& section) const
+{
+    const QString sidecarVal = readSidecarValue(section, QStringLiteral("when"));
+    if (!sidecarVal.isEmpty())
+        return sidecarVal;
+    if (!hostBridge_.value)
+        return QString();
+    const QString hostVal = hostBridge_.value(section, QStringLiteral("when"));
+    if (hostVal.isEmpty())
+        return QString();
+    const std::string normSec = ConfigFile::NormalizeName(section.toStdString());
+    const std::string rawVal = hostVal.toStdString();
+    if (!(vpvDoc_ && vpvDoc_->existedAtLoad) || isPureBillSharedValue(normSec, "when", rawVal))
+        return hostVal;
+    return QString();
 }
 
 QStringList VpvConfigDialog::mergedProfileSections(const QString& root) const
@@ -1085,8 +1105,10 @@ QListWidget* VpvConfigDialog::createMirroredProfileList(QWidget* parent, const Q
         ? hostWin_->findChild<QListWidget*>(vpvControlName(sectionPrefix, QStringLiteral("profiles")))
         : nullptr;
 
-    auto syncList = [this, list, billList, sectionPrefix, defaultSection]()
+    QPointer<VpvConfigDialog> self(this);
+    auto syncList = [self, list, billList, sectionPrefix, defaultSection]()
     {
+        if (!self || !list || list->window() != self.data()) return;
         const QString prevSection = list->currentItem()
             ? list->currentItem()->data(Qt::UserRole).toString()
             : QString();
@@ -1105,7 +1127,7 @@ QListWidget* VpvConfigDialog::createMirroredProfileList(QWidget* parent, const Q
                     item->setData(Qt::UserRole, sec);
                     list->addItem(item);
                 }
-                for (const QString& sec : mergedProfileSections(sectionPrefix))
+                for (const QString& sec : self->mergedProfileSections(sectionPrefix))
                 {
                     const std::string norm = ConfigFile::NormalizeName(sec.toStdString());
                     if (seen.insert(norm).second)
@@ -1118,7 +1140,7 @@ QListWidget* VpvConfigDialog::createMirroredProfileList(QWidget* parent, const Q
             }
             else
             {
-                QStringList sections = mergedProfileSections(sectionPrefix);
+                QStringList sections = self->mergedProfileSections(sectionPrefix);
                 if (sections.isEmpty() && !defaultSection.isEmpty())
                     sections << defaultSection;
                 for (const QString& sec : sections)
@@ -1159,8 +1181,9 @@ QListWidget* VpvConfigDialog::createMirroredProfileList(QWidget* parent, const Q
         connect(model, &QAbstractItemModel::rowsMoved, list, syncList);
         connect(model, &QAbstractItemModel::dataChanged, list, syncList);
         connect(model, &QAbstractItemModel::modelReset, list, syncList);
-        connect(billList, &QListWidget::currentRowChanged, list, [list](int row)
+        connect(billList, &QListWidget::currentRowChanged, list, [self, list](int row)
         {
+            if (!self || !list || list->window() != self.data()) return;
             if (row >= 0 && row < list->count() && list->currentRow() != row)
                 list->setCurrentRow(row);
         });
@@ -1176,6 +1199,7 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
     stagedRendererList_ = list;
 
     auto* profileFields = new QWidget(stagingParent);
+    profileFields->setObjectName(QStringLiteral("vpv.stagedRendererFields"));
     auto* profileFieldsLayout = new QVBoxLayout(profileFields);
     profileFieldsLayout->setContentsMargins(0, 0, 0, 0);
     profileFieldsLayout->setSpacing(6);
@@ -1375,7 +1399,7 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
     };
 
     Vpv::RenderingSectionKit renderKit;
-    renderKit.receiver = this;
+    renderKit.receiver = stagingParent;
     renderKit.sectionPrefix = sectionPrefix;
     renderKit.form = &form;
     renderKit.profileFields = profileFields;
@@ -1499,16 +1523,14 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
         }
 
         // Read the profile's `when` rule from sidecar first, falling back to Bill's VideoProcessor.cfg for $content-gate refresh.
-        QString whenValue = self->readSidecarValue(section, QStringLiteral("when"));
-        if (whenValue.isEmpty() && self->hostBridge_.document && self->hostBridge_.document())
-            whenValue = self->readHostBillFallback(section, QStringLiteral("when"));
+        const QString whenValue = self->readEffectiveRuleValue(section);
         Vpv::RefreshVpvRenderingProfileState(self.data(), profileFields, sectionPrefix, whenValue);
     };
 
-    connect(list, &QListWidget::currentRowChanged, list, [list, loadRendererProfile](int row)
+    connect(list, &QListWidget::currentItemChanged, list, [loadRendererProfile](QListWidgetItem* current, QListWidgetItem*)
     {
-        if (row < 0 || row >= list->count()) return;
-        loadRendererProfile(list->item(row)->data(Qt::UserRole).toString());
+        if (current)
+            loadRendererProfile(current->data(Qt::UserRole).toString());
     });
     if (list->count() > 0)
         loadRendererProfile(list->item(list->currentRow() >= 0 ? list->currentRow() : 0)->data(Qt::UserRole).toString());
@@ -1673,10 +1695,11 @@ void VpvConfigDialog::buildStagedQueueCard(QWidget* stagingParent)
     {
         if (auto* policyPreset = hostWin_->findChild<QComboBox*>(QStringLiteral("config.queue.policy_preset")))
         {
-            connect(policyPreset, qOverload<int>(&QComboBox::currentIndexChanged), this,
-                [self, policyPreset, state, fields](int idx)
+            connect(policyPreset, qOverload<int>(&QComboBox::currentIndexChanged), queueList,
+                [self, queueList, policyPreset, state, fields](int idx)
             {
-                if (!self || state->loading || state->section.isEmpty() || !self->vpvDoc_ || idx < 0) return;
+                if (!self || !queueList || queueList->window() != self.data() ||
+                    state->loading || state->section.isEmpty() || !self->vpvDoc_ || idx < 0) return;
                 const QString presetId = policyPreset->itemData(idx).toString();
                 if (presetId.isEmpty()) return;
                 const bool original = Vpv::ConfigOriginalPathwayOn([self](const QString& s, const QString& k)
@@ -1699,10 +1722,10 @@ void VpvConfigDialog::buildStagedQueueCard(QWidget* stagingParent)
         }
     }
 
-    connect(queueList, &QListWidget::currentRowChanged, this, [queueList, loadQueueProfile](int row)
+    connect(queueList, &QListWidget::currentItemChanged, queueList, [loadQueueProfile](QListWidgetItem* current, QListWidgetItem*)
     {
-        if (row >= 0 && row < queueList->count())
-            loadQueueProfile(queueList->item(row)->data(Qt::UserRole).toString());
+        if (current)
+            loadQueueProfile(current->data(Qt::UserRole).toString());
     });
     if (queueList->count() > 0)
         loadQueueProfile(queueList->item(queueList->currentRow() >= 0 ? queueList->currentRow() : 0)->data(Qt::UserRole).toString());
@@ -1856,10 +1879,10 @@ void VpvConfigDialog::buildStagedScalingCards(QWidget* stagingParent)
         }
     };
 
-    connect(scalingList, &QListWidget::currentRowChanged, this, [scalingList, loadScalingProfile](int row)
+    connect(scalingList, &QListWidget::currentItemChanged, scalingList, [loadScalingProfile](QListWidgetItem* current, QListWidgetItem*)
     {
-        if (row >= 0 && row < scalingList->count())
-            loadScalingProfile(scalingList->item(row)->data(Qt::UserRole).toString());
+        if (current)
+            loadScalingProfile(current->data(Qt::UserRole).toString());
     });
     if (scalingList->count() > 0)
         loadScalingProfile(scalingList->item(scalingList->currentRow() >= 0 ? scalingList->currentRow() : 0)->data(Qt::UserRole).toString());
@@ -1906,7 +1929,11 @@ QPushButton* VpvConfigDialog::addDialogNavButton(const QString& title, int pageI
     button->setCheckable(true);
     button->setFlat(true);
     button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
-    connect(button, &QPushButton::clicked, this, [this, pageIdx]() { selectPageIndex(pageIdx); });
+    QPointer<VpvConfigDialog> self(this);
+    connect(button, &QPushButton::clicked, button, [self, pageIdx]()
+    {
+        if (self) self->selectPageIndex(pageIdx);
+    });
     navGroup_->addButton(button, pageIdx);
     navLayout_->addWidget(button);
     return button;
@@ -1914,32 +1941,50 @@ QPushButton* VpvConfigDialog::addDialogNavButton(const QString& title, int pageI
 
 void VpvConfigDialog::rebuildPages()
 {
-    // Tear down old navigation buttons.
-    for (QAbstractButton* btn : navGroup_->buttons())
+    auto retireSubtree = [](QWidget* subtree)
     {
-        navGroup_->removeButton(btn);
-        navLayout_->removeWidget(btn);
-        btn->deleteLater();
-    }
-    while (QLayoutItem* item = navLayout_->takeAt(0))
+        if (!subtree) return;
+        subtree->hide();
+        subtree->setParent(nullptr);
+        if (QAbstractItemView* selfView = qobject_cast<QAbstractItemView*>(subtree))
+            QCoreApplication::removePostedEvents(selfView, QEvent::MetaCall);
+        for (QAbstractItemView* view : subtree->findChildren<QAbstractItemView*>())
+            QCoreApplication::removePostedEvents(view, QEvent::MetaCall);
+        subtree->deleteLater();
+    };
+
+    // Retire stagingRoot_ FIRST so its staged widgets/lists detach before old pages die.
+    stagedRendererList_ = nullptr;
+    if (stagingRoot_)
     {
-        if (QWidget* w = item->widget()) w->deleteLater();
-        delete item;
+        QWidget* oldStaging = stagingRoot_;
+        stagingRoot_ = nullptr;
+        retireSubtree(oldStaging);
     }
 
-    // Tear down old stacked pages via deleteLater so deferred-delete tests observe clean release.
+    // Tear down old stacked pages via unparent + deleteLater so dying subtrees are invisible
+    // to WidgetNameIndex::Rebuild(this) and deferred-delete tests observe clean release.
     while (pages_->count() > 0)
     {
         QWidget* old = pages_->widget(0);
         pages_->removeWidget(old);
-        old->deleteLater();
+        retireSubtree(old);
     }
-    if (stagingRoot_)
+
+    // Tear down old navigation buttons and layout items.
+    for (QAbstractButton* btn : navGroup_->buttons())
     {
-        stagingRoot_->deleteLater();
-        stagingRoot_ = nullptr;
+        navGroup_->removeButton(btn);
+        navLayout_->removeWidget(btn);
+        retireSubtree(btn);
     }
-    stagedRendererList_ = nullptr;
+    while (QLayoutItem* item = navLayout_->takeAt(0))
+    {
+        if (QWidget* w = item->widget())
+            retireSubtree(w);
+        delete item;
+    }
+
     pageDir_.reset();
 
     stagingRoot_ = new QWidget(this);
@@ -1960,6 +2005,8 @@ void VpvConfigDialog::rebuildPages()
         vpvHost.value = [self](const QString& section, const QString& key) -> QString
         {
             if (!self) return QString();
+            if (key.compare(QStringLiteral("when"), Qt::CaseInsensitive) == 0)
+                return self->readEffectiveRuleValue(section);
             const bool isDefaultRenderer =
                 section.compare(self->defaultRendererSectionName(), Qt::CaseInsensitive) == 0;
             if (isDefaultRenderer)

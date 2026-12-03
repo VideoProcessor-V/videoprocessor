@@ -1025,6 +1025,9 @@ namespace Gpu
 		pl_tex chromaOutRgbTex_ = nullptr;
 		pl_tex chromaOutDeltaTex_ = nullptr;
 
+		// Reusable readonly parameter SSBO for compute passes that exceed D3D11's 14-slot CBV binding limit.
+		pl_buf paramSsbo_ = nullptr;
+
 		std::string lastError_;
 		uint64_t failures_ = 0;
 		int lastDispatchCount_ = 0;

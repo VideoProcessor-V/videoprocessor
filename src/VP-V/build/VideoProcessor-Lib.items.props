@@ -155,10 +155,6 @@
     </ClCompile>
     <ClCompile Include="..\VP-V\modules\control\config\VpvProfileOverridePolicy.cpp" />
     <ClCompile Include="..\VP-V\modules\control\config\TargetShaderPolicy.cpp" />
-    <ClCompile Include="..\VP-V\modules\input\queue_timing\DirectShowRatePolicy.cpp">
-      <PrecompiledHeader>NotUsing</PrecompiledHeader>
-    </ClCompile>
-    <ClCompile Include="..\VP-V\modules\input\signal\DisplayModeRateLog.cpp" />
     <ClCompile Include="..\VP-V\modules\input\signal\TwoPlane420Layout.cpp" />
     <ClCompile Include="..\VP-V\core\AtomicFileFlush.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
@@ -275,18 +271,12 @@
     <ClCompile Include="..\VP-V\modules\input\capture\filesource\FileHost.cpp" />
     <ClCompile Include="..\VP-V\modules\input\capture\filesource\FileSideData.cpp" />
     <ClCompile Include="..\VP-V\modules\input\signal\HdrInference.cpp" />
-    <ClCompile Include="..\VP-V\modules\input\signal\CaptureColorimetry.cpp" />
-    <ClCompile Include="..\VP-V\modules\input\queue_timing\AlphaArrivalRate.cpp">
-      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
-    </ClCompile>
     <ClCompile Include="..\VP-V\modules\input\source_analysis\SourceResolutionDetector.cpp" />
     <ClCompile Include="..\VP-V\modules\input\source_analysis\regions\CodingEvidence.cpp" />
     <ClCompile Include="..\VP-V\modules\scaling\rebase\KernelInverse.cpp" />
     <ClCompile Include="..\VP-V\modules\input\signal\dv_loopback\DvLoopbackAnalyzer.cpp" />
     <ClCompile Include="..\VP-V\modules\control\diagnostics\RawCaptureRecorder.cpp" />
     <ClCompile Include="..\VP-V\modules\input\capture\CTwoPlane420VideoFrameFormatter.cpp" />
-    <ClCompile Include="..\VP-V\modules\input\capture\DeckLinkCapturePolicy.cpp" />
-    <ClCompile Include="..\VP-V\modules\input\capture\DeckLinkTranslatePolicy.cpp" />
     <ClCompile Include="..\VP-V\modules\input\capture\MagewellCapturePolicy.cpp" />
     <ClCompile Include="..\VP-V\modules\input\signal\VpvDolbyVisionTunnelFormatter.cpp" />
     <ClCompile Include="..\VP-V\modules\colour\display_mapping\DvFidelity.cpp">

@@ -1891,4 +1891,17 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
   </ItemGroup>
+  <!-- Wave P1b (UpstreamPrPending): post-regraft test-only policy units relocated from VideoProcessor-Lib -->
+  <ItemGroup>
+    <ClCompile Include="..\VP-V\modules\input\capture\DeckLinkCapturePolicy.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\capture\DeckLinkTranslatePolicy.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\signal\CaptureColorimetry.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\signal\DisplayModeRateLog.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\queue_timing\DirectShowRatePolicy.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\input\queue_timing\AlphaArrivalRate.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+  </ItemGroup>
 </Project>
