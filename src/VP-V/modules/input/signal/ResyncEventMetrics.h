@@ -40,7 +40,7 @@
 // that finds the ring full is NOT tracked and counts in Overflowed() (shown in StatusText).
 //
 // Threading: every method takes one mutex (OnEvent may come from the enqueue thread, the rest from the
-// render thread); the sink is called AFTER the mutex is released. Header-only, pure C++14, deterministic
+// render thread); the sink is called AFTER the mutex is released. Pure C++14, deterministic
 // (the only time is the caller's sourceMs; the line's t= comes from SetClock, default: the last sourceMs).
 namespace VpResync {
 
@@ -65,175 +65,38 @@ public:
         Cause cause = Cause::None;
     };
 
-    void SetSink(Sink sink)
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_sink = std::move(sink);
-    }
+    void SetSink(Sink sink);
     // Source of the t= field of the emitted lines (host: VpEvent::NowMs). Default: the last sourceMs.
-    void SetClock(std::function<double()> clock)
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_clock = std::move(clock);
-    }
+    void SetClock(std::function<double()> clock);
     // Measured source frames per second (0 or negative = not measured: no abandon bound).
-    void SetFrameRate(double framesPerSecond)
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_fps = framesPerSecond > 0.0 ? framesPerSecond : 0.0;
-    }
-    void SetAbandonSeconds(double seconds)
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_abandonSeconds = seconds > 0.0 ? seconds : kDefaultAbandonSeconds;
-    }
+    void SetFrameRate(double framesPerSecond);
+    void SetAbandonSeconds(double seconds);
     // Explicit abandon bound in frames; 0 = derive it (abandon seconds * frame rate).
-    void SetMaxSettleFrames(uint32_t frames)
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_maxFramesOverride = frames;
-    }
+    void SetMaxSettleFrames(uint32_t frames);
     // false: no vector consumer reports validity, so events do not wait for it (line says vectors=valid).
-    void SetVectorsRequired(bool required)
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_vectorsRequired = required;
-    }
+    void SetVectorsRequired(bool required);
 
     // A reader that is due for every tracked FULL (setup). Returns its index, or -1 when the name is
     // empty/duplicate or kReadersMax is reached.
-    int AddReader(const char* name)
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        if (name == nullptr || *name == '\0' || m_readerCount >= kReadersMax)
-            return -1;
-        for (size_t i = 0; i < m_readerCount; ++i)
-            if (m_readers[i] == name)
-                return -1;
-        m_readers[m_readerCount] = name;
-        return static_cast<int>(m_readerCount++);
-    }
+    int AddReader(const char* name);
 
     // The due readers, comma-joined: the `readers` field of the resync line.
-    std::string DueReadersText() const
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        std::string s;
-        for (size_t i = 0; i < m_readerCount; ++i) {
-            if (i)
-                s += ',';
-            s += m_readers[i];
-        }
-        return s;
-    }
+    std::string DueReadersText() const;
 
     // The additive fields of the `resync` line: injected=0|1 and readers (omitted when empty).
     // readers contains ',' so the encoder quotes it: readers="render-ahead,timeline".
-    static void AppendResyncExtras(std::vector<VpEvent::Field>& fields, bool injected, const std::string& readers)
-    {
-        fields.emplace_back("injected", injected ? 1 : 0);
-        if (!readers.empty())
-            fields.emplace_back("readers", readers);
-    }
+    static void AppendResyncExtras(std::vector<VpEvent::Field>& fields, bool injected, const std::string& readers);
 
     // The recorded event (Shadow's record path; any thread).
-    void OnEvent(uint64_t seq, Level level, Cause cause, uint32_t gapFrames, bool injected, bool touchesPulldown = false)
-    {
-        (void)gapFrames;
-        std::lock_guard<std::mutex> lock(m_mutex);
-        if (level == Level::Minor) {
-            ++m_minor;
-            return;
-        }
-        if (level == Level::Timing) {
-            ++m_timing;
-            return;
-        }
-        if (level != Level::Full)
-            return;
-        ++m_fullSeen;
-        if (m_pendingCount >= kPendingMax) {
-            ++m_overflowed;
-            return;
-        }
-        Pending& p = m_pending[m_pendingCount++];
-        p = Pending();
-        p.seq = seq;
-        p.cause = cause;
-        p.injected = injected;
-        p.due = DueMaskLocked();
-        // Vectors made before the discontinuity never count: only OnVectorsValid(true) at or after this
-        // event's carrying seal clears it (when vectors are not required it is never waited for).
-        p.vectorsOk = !m_vectorsRequired;
-        p.relockNeeded = touchesPulldown || m_relockPending;
-        p.relockDone = !p.relockNeeded;
-        ++m_tracked;
-    }
+    void OnEvent(uint64_t seq, Level level, Cause cause, uint32_t gapFrames, bool injected, bool touchesPulldown = false);
 
     // Once per sealed frame, in sequence order (FrameSeal subscriber, render thread). Settles and
     // abandons are emitted after this returns from the critical section.
     void OnSealed(const std::shared_ptr<VpIndicator::Indicator>& ind, uint64_t seq, VpIndicator::CounterMask changed,
-                  double sourceMs)
-    {
-        (void)changed;
-        std::vector<std::string> lines;
-        Sink sink;
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            if (!ind) {
-                ++m_noIndicator;
-                return;
-            }
-            m_lastSourceMs = sourceMs;
-            ++m_sealedFrames;
-            if (!m_haveSealed || seq > m_lastSealedSeq)
-                m_lastSealedSeq = seq;
-            m_haveSealed = true;
-            const uint32_t maxFrames = MaxSettleFramesLocked();
-            size_t out = 0;
-            for (size_t i = 0; i < m_pendingCount; ++i) {
-                Pending& p = m_pending[i];
-                bool done = false;
-                if (seq >= p.seq) {
-                    if (!p.started) {
-                        p.started = true;
-                        p.startMs = sourceMs;
-                        p.frames = 0;
-                    } else {
-                        ++p.frames;
-                    }
-                    if (IsSettledLocked(p)) {
-                        done = true;
-                        Finish(p, sourceMs, false, lines);
-                    } else if (maxFrames != 0 && p.frames >= maxFrames) {
-                        done = true;
-                        Finish(p, sourceMs, true, lines);
-                    }
-                }
-                if (!done)
-                    m_pending[out++] = p;
-            }
-            m_pendingCount = out;
-            sink = m_sink;
-        }
-        if (sink)
-            for (const std::string& l : lines)
-                sink(l);
-    }
+                  double sourceMs);
 
     // A reader acted at the seal of `seq`: it handled every pending event with fromSeq <= seq.
-    void OnReaderAct(const char* name, uint64_t seq)
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        const int idx = ReaderIndexLocked(name);
-        if (idx < 0) {
-            ++m_unknownReaderActs;
-            return;
-        }
-        for (size_t i = 0; i < m_pendingCount; ++i)
-            if (m_pending[i].seq <= seq)
-                m_pending[i].acted |= 1u << static_cast<unsigned>(idx);
-    }
+    void OnReaderAct(const char* name, uint64_t seq);
 
     void OnDrop(uint64_t seq) { Attribute(seq, true); }
     void OnRepeat(uint64_t seq) { Attribute(seq, false); }
@@ -241,36 +104,11 @@ public:
     // The motion vectors became valid (true) / were invalidated (false). Render thread, after the seal
     // of the frame it reports on. true clears only the events whose carrying frame is already sealed
     // (OnSealed ran for it); an event still queued keeps waiting for a report after its own seal.
-    void OnVectorsValid(bool valid)
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_vectorsValid = valid;
-        for (size_t i = 0; i < m_pendingCount; ++i) {
-            Pending& p = m_pending[i];
-            if (!valid)
-                p.vectorsOk = false;
-            else if (m_haveSealed && p.seq <= m_lastSealedSeq)
-                p.vectorsOk = true;
-        }
-    }
+    void OnVectorsValid(bool valid);
 
     // Pulldown relock: false = a relock started and is pending (every pending event now waits for it),
     // true = it finished.
-    void OnRelock(bool done)
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_relockPending = !done;
-        for (size_t i = 0; i < m_pendingCount; ++i) {
-            Pending& p = m_pending[i];
-            if (!done) {
-                p.relockNeeded = true;
-                p.relockDone = false;
-            } else if (p.relockNeeded && !p.relockDone) {
-                p.relockDone = true;
-                p.relockFrames = p.started ? p.frames : 0;
-            }
-        }
-    }
+    void OnRelock(bool done);
 
     // Counters (any thread).
     uint64_t Tracked() const { return Read(m_tracked); }
@@ -282,48 +120,13 @@ public:
     uint64_t UnattributedDrops() const { return Read(m_unattributedDrops); }
     uint64_t UnattributedRepeats() const { return Read(m_unattributedRepeats); }
     uint64_t UnknownReaderActs() const { return Read(m_unknownReaderActs); }
-    size_t PendingCount() const
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        return m_pendingCount;
-    }
+    size_t PendingCount() const;
     // The abandon bound in frames in force now (0 = none: no frame rate measured and no override).
-    uint32_t MaxSettleFrames() const
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        return MaxSettleFramesLocked();
-    }
-    Settle LastSettle() const
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        return m_last;
-    }
+    uint32_t MaxSettleFrames() const;
+    Settle LastSettle() const;
 
     // Ctrl+Alt+D / Config status.
-    std::string StatusText() const
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        std::string s = "resync settle: " + std::to_string(m_tracked) + " FULL tracked, " + std::to_string(m_settled) +
-            " settled, " + std::to_string(m_unsettled) + " unsettled, " + std::to_string(m_pendingCount) + " pending";
-        s += "; " + std::to_string(m_minor) + " minor and " + std::to_string(m_timing) + " timing counted";
-        if (m_overflowed != 0)
-            s += "; " + std::to_string(m_overflowed) + " FULL not tracked (pending ring of " +
-                std::to_string(kPendingMax) + " full)";
-        if (m_unattributedDrops != 0 || m_unattributedRepeats != 0)
-            s += "; " + std::to_string(m_unattributedDrops) + " drops and " + std::to_string(m_unattributedRepeats) +
-                " repeats outside any tracked event";
-        if (m_unknownReaderActs != 0)
-            s += "; " + std::to_string(m_unknownReaderActs) + " acts from unregistered readers";
-        const uint32_t maxFrames = MaxSettleFramesLocked();
-        if (maxFrames == 0)
-            s += "; no abandon bound (source frame rate not measured)";
-        else
-            s += "; abandon after " + std::to_string(maxFrames) + " frames";
-        if (m_haveLast)
-            s += "; last seq " + std::to_string(m_last.seq) + (m_last.abandoned ? " UNSETTLED after " : " settled in ") +
-                std::to_string(m_last.settleFrames) + " frames";
-        return s;
-    }
+    std::string StatusText() const;
 
 private:
     struct Pending {
@@ -343,99 +146,14 @@ private:
         uint32_t repeats = 0;
     };
 
-    uint64_t Read(const uint64_t& v) const
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        return v;
-    }
-
-    uint32_t DueMaskLocked() const
-    {
-        return m_readerCount >= 32 ? 0xFFFFFFFFu : ((1u << static_cast<unsigned>(m_readerCount)) - 1u);
-    }
-
-    int ReaderIndexLocked(const char* name) const
-    {
-        if (name == nullptr)
-            return -1;
-        for (size_t i = 0; i < m_readerCount; ++i)
-            if (m_readers[i] == name)
-                return static_cast<int>(i);
-        return -1;
-    }
-
-    uint32_t MaxSettleFramesLocked() const
-    {
-        if (m_maxFramesOverride != 0)
-            return m_maxFramesOverride;
-        if (m_fps <= 0.0)
-            return 0;
-        const double f = m_abandonSeconds * m_fps;
-        if (f >= 4294967295.0)
-            return 4294967295u;
-        uint32_t whole = static_cast<uint32_t>(f);
-        if (static_cast<double>(whole) < f)
-            ++whole;   // round up
-        return whole == 0 ? 1u : whole;
-    }
-
-    bool IsSettledLocked(const Pending& p) const
-    {
-        return (p.acted & p.due) == p.due && (p.vectorsOk || !m_vectorsRequired) && p.relockDone;
-    }
-
-    void Attribute(uint64_t seq, bool drop)
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        for (size_t i = m_pendingCount; i-- > 0;) {
-            if (m_pending[i].seq <= seq) {
-                if (drop) ++m_pending[i].drops;
-                else ++m_pending[i].repeats;
-                return;
-            }
-        }
-        if (drop) ++m_unattributedDrops;
-        else ++m_unattributedRepeats;
-    }
-
+    uint64_t Read(const uint64_t& v) const;
+    uint32_t DueMaskLocked() const;
+    int ReaderIndexLocked(const char* name) const;
+    uint32_t MaxSettleFramesLocked() const;
+    bool IsSettledLocked(const Pending& p) const;
+    void Attribute(uint64_t seq, bool drop);
     double NowLocked() const { return m_clock ? m_clock() : m_lastSourceMs; }
-
-    void Finish(const Pending& p, double sourceMs, bool abandoned, std::vector<std::string>& lines)
-    {
-        Settle s;
-        s.seq = p.seq;
-        s.settleMs = sourceMs > p.startMs ? sourceMs - p.startMs : 0.0;
-        s.settleFrames = p.frames;
-        s.drops = p.drops;
-        s.repeats = p.repeats;
-        s.cause = p.cause;
-        s.abandoned = abandoned;
-        if (!p.relockNeeded)
-            s.relock = "na";
-        else
-            s.relock = p.relockDone ? "yes" : "no";
-        s.relockFrames = (p.relockNeeded && p.relockDone) ? p.relockFrames : 0;
-        s.vectorsValid = !abandoned && (p.vectorsOk || !m_vectorsRequired);
-        if (abandoned)
-            ++m_unsettled;
-        else
-            ++m_settled;
-        m_last = s;
-        m_haveLast = true;
-        const VpEvent::Field fields[] = {
-            { "seq", s.seq },
-            { "settle_ms", s.settleMs },
-            { "settle_frames", static_cast<uint64_t>(s.settleFrames) },
-            { "drops", static_cast<uint64_t>(s.drops) },
-            { "repeats", static_cast<uint64_t>(s.repeats) },
-            { "relock", s.relock },
-            { "relock_frames", static_cast<uint64_t>(s.relockFrames) },
-            { "vectors", s.vectorsValid ? "valid" : "invalid" },
-            { "cause", Token(s.cause) },
-        };
-        lines.push_back(VpEvent::FormatRange(VpEvent::Kind::resync_settle, NowLocked(), fields,
-                                             sizeof(fields) / sizeof(fields[0]), sizeof(fields) / sizeof(fields[0]) - 1));
-    }
+    void Finish(const Pending& p, double sourceMs, bool abandoned, std::vector<std::string>& lines);
 
     mutable std::mutex m_mutex;
     Sink m_sink;                                    // m_mutex

@@ -59,7 +59,7 @@ namespace LedDrive
 
 	bool IsBuiltInCurve(const std::vector<CurvePoint>& curve)
 	{
-		const std::vector<CurvePoint> builtIn = LedDriveConfig().curve;
+		static const std::vector<CurvePoint> builtIn = LedDriveConfig().curve;
 		return curve.size() == builtIn.size() && std::equal(curve.begin(), curve.end(), builtIn.begin(),
 			[](const CurvePoint& a, const CurvePoint& b) { return a.apl == b.apl && a.level == b.level; });
 	}

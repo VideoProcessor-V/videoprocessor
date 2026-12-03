@@ -11,8 +11,8 @@ Counts: R 23, X 7, N 9, NP 29.
 | **P0** p0_rebase_decision | - | RebaseOwnerFills.cpp | (no inputs) | - | |
 | **P1** p1_half_luma | L-B4 | LaneCpuProducts.h<br>P1CpuFill.cpp<br>P1GpuFill.cpp | (no inputs) | - | |
 | **P2** p2_vector_pair (variants, no-OFA P2m) | L-B4 | MotionAheadProducer.cpp<br>P2CpuForm.h | P1 lag0,1 | X | recompute: MotionAheadProducer.cpp:228; MotionAheadProducer.cpp:1117; MotionAheadProducer.cpp:1240 |
-| **P2m** p2m_matcher_pair | L-B4 | DejudderWarp.cpp | P1 lag0,1 | X | recompute: DejudderWarp.cpp:2703; DejudderWarp.cpp:2734; DejudderWarp.cpp:2737 / flag NotYetConsumed: C9 |
-| **P3** p3_analysis_field | L-B4 | DejudderWarp.cpp<br>P3FieldFill.h | P1 lag0,1 | X | recompute: DejudderWarp.cpp:2703; DejudderWarp.cpp:2734; DejudderWarp.cpp:2737 / flag NotYetConsumed: C9 |
+| **P2m** p2m_matcher_pair | L-B4 | DejudderWarp.cpp | P1 lag0,1 | X | recompute: DejudderWarp.cpp:2691; DejudderWarp.cpp:2722; DejudderWarp.cpp:2725 / flag NotYetConsumed: C9 |
+| **P3** p3_analysis_field | L-B4 | DejudderWarp.cpp<br>P3FieldFill.h | P1 lag0,1 | X | recompute: DejudderWarp.cpp:2691; DejudderWarp.cpp:2722; DejudderWarp.cpp:2725 / flag NotYetConsumed: C9 |
 |  |  |  | P2 | N |  |
 | **P4** p4_source_stats | L-B4 | LaneCpuProducts.h | P1 | R | LaneCpuProducts.h:296; LaneCpuProducts.h:309 |
 | **P5** p5_monitor_tiles | - | SourceResolutionMonitor.h | (no inputs) | - | |
@@ -48,7 +48,7 @@ Counts: R 23, X 7, N 9, NP 29.
 | **P14** p14_source_identity | - | SourceIdPipeline.h | P5 | R | SourceIdPipeline.h:126; SourceIdPipeline.h:212 / type-token match only: FrameInput.classical is a monitor snapshot copied by the call site, not an Acquire |
 | **P14g** source_geometry | - | SourceGeometryProduct.h | P5 | N | flag ViewIsActual: C9b |
 | **P7f** p7f_camera_fit_field | L-B6 | CameraFitWorker.cpp | (no inputs) | - | |
-| **band_memo** band_memo | L-B3 | BandMemoFill.h | P1 | R | BandMemoFill.h:275 |
+| **band_memo** band_memo | L-B3 | BandMemoFill.h | P1 | R | BandMemoFill.h:248 |
 | **room_light** room_light | - | RoomLight.h | (no inputs) | - | |
 | **P17** focus_map | L-FOCUS | FocusMapFill.h | edge_map lag1,2 | R | FocusMapFill.h:135; FocusMapFill.h:136 |
 |  |  |  | P11 lag1,2 | R | FocusMapFill.h:192; FocusMapFill.h:211 |

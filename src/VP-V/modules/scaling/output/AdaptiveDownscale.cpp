@@ -10,6 +10,7 @@
 #include <VP-V/core/LumaWeights.h>
 #include <VP-V/core/OnePole.h>
 #include <VP-V/core/Ramp.h>
+#include <VP-V/core/VpvGpuPassPl.h>
 #include <VP-V/modules/input/source_analysis/events/shared/CutFadeJudge.h>
 #include <VP-V/core/PipelineSlots.h>
 #include <VP-V/core/VariantKey.h>
@@ -536,26 +537,8 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 )GLSL";
 		const char* const PLAIN_DEFINE = "#define STABILISE_AND_STORE imageStore(dst, q, o);\n";
 
-		pl_shader_desc Sampled(const char* name, pl_tex tex, bool linear)
-		{
-			pl_shader_desc desc{};
-			desc.desc.name = name;
-			desc.desc.type = PL_DESC_SAMPLED_TEX;
-			desc.binding.object = tex;
-			desc.binding.address_mode = PL_TEX_ADDRESS_CLAMP;
-			desc.binding.sample_mode = linear ? PL_TEX_SAMPLE_LINEAR : PL_TEX_SAMPLE_NEAREST;
-			return desc;
-		}
-
-		pl_shader_desc Storage(const char* name, pl_tex tex, enum pl_desc_access access = PL_DESC_ACCESS_WRITEONLY)
-		{
-			pl_shader_desc desc{};
-			desc.desc.name = name;
-			desc.desc.type = PL_DESC_STORAGE_IMG;
-			desc.desc.access = access;
-			desc.binding.object = tex;
-			return desc;
-		}
+		using VpvGpu::Sampled;
+		using VpvGpu::Storage;
 
 		bool Ensure(pl_gpu gpu, pl_tex& tex, int w, int h, int components, int depth, bool renderable,
 			bool linear, bool hostReadable = false)
@@ -599,32 +582,8 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			const pl_shader_desc* descriptors, int numDescriptors, const pl_shader_var* variables,
 			int numVariables, int groupsX, int groupsY, size_t computeShmem = 0)
 		{
-			pl_custom_shader custom{};
-			custom.description = description;
-			custom.header = header;
-			custom.body = body;
-			custom.input = PL_SHADER_SIG_NONE;
-			custom.output = PL_SHADER_SIG_NONE;
-			custom.descriptors = descriptors;
-			custom.num_descriptors = numDescriptors;
-			custom.variables = variables;
-			custom.num_variables = numVariables;
-			custom.compute = true;
-			custom.compute_shmem = computeShmem;
-			custom.compute_group_size[0] = 16;
-			custom.compute_group_size[1] = 16;
-			pl_shader sh = pl_dispatch_begin(dispatch);
-			if (!pl_shader_custom(sh, &custom))
-			{
-				pl_dispatch_abort(dispatch, &sh);
-				return false;
-			}
-			pl_dispatch_compute_params compute{};
-			compute.shader = &sh;
-			compute.dispatch_size[0] = groupsX;
-			compute.dispatch_size[1] = groupsY;
-			compute.dispatch_size[2] = 1;
-			return pl_dispatch_compute(dispatch, &compute);
+			return VpvGpu::Pass(dispatch, description, header, body, descriptors, numDescriptors,
+				variables, numVariables, groupsX, groupsY, computeShmem);
 		}
 
 		// No change: SIG_NONE. Handing libplacebo's own texture back counts as

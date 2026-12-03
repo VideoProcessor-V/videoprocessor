@@ -1,0 +1,1699 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+// Out-of-line implementations for DolbyVisionTrims, DvTrimSelection, DvDolbyStyle,
+// DmCurve, and DvHostStage.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <VP-V/modules/colour/display_mapping/DvHostStage.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace DolbyVisionTrims
+{
+	Params Decode(const VpvDolbyVisionMetadata::Trim& trim)
+	{
+		auto code = [](uint16_t c) { return static_cast<double>(c > 4095 ? 4095 : c); };
+		Params p;
+		p.slope = Clamp(code(trim.slope) / 4096.0 + 0.5, 0.5, 1.5);
+		p.offset = Clamp(code(trim.offset) / 4096.0 - 0.5, -0.5, 0.5);
+		p.power = Clamp(code(trim.power) / 4096.0 + 0.5, 0.5, 1.5);
+		p.chromaWeight = Clamp(code(trim.chromaWeight) / 4096.0 - 0.5, -0.5, 0.5);
+		p.saturationGain = Clamp(code(trim.saturationGain) / 4096.0 + 0.5, 0.5, 1.5);
+		return p;
+	}
+
+	Params Lerp(const Params& a, const Params& b, double w)
+	{
+		Params p;
+		p.slope = a.slope + (b.slope - a.slope) * w;
+		p.offset = a.offset + (b.offset - a.offset) * w;
+		p.power = a.power + (b.power - a.power) * w;
+		p.chromaWeight = a.chromaWeight + (b.chromaWeight - a.chromaWeight) * w;
+		p.saturationGain = a.saturationGain + (b.saturationGain - a.saturationGain) * w;
+		return p;
+	}
+
+	Selection Select(const VpvDolbyVisionMetadata& dm, double displayPeakNits)
+	{
+		Selection s;
+		if (!dm.valid) {
+			s.reason = "no DM";
+			return s;
+		}
+		if (!(displayPeakNits > 0.0)) {
+			s.reason = "no display peak";
+			return s;
+		}
+		s.displayPq = PqFromNits(displayPeakNits) * 4095.0;
+		for (int i = 0; i < dm.trimCount && i < VpvDolbyVisionMetadata::kMaxTrims; ++i)
+		{
+			const auto& t = dm.trims[i];
+			if (!Valid(t))
+				continue;
+			if (t.targetMaxPq <= s.displayPq &&
+				(s.lowerIndex < 0 || t.targetMaxPq > dm.trims[s.lowerIndex].targetMaxPq))
+				s.lowerIndex = i;
+			if (t.targetMaxPq >= s.displayPq &&
+				(s.upperIndex < 0 || t.targetMaxPq < dm.trims[s.upperIndex].targetMaxPq))
+				s.upperIndex = i;
+		}
+		if (s.lowerIndex < 0 && s.upperIndex < 0) {
+			s.reason = "no L2 trim";
+			return s;
+		}
+		const bool sourcePeak = dm.sourceMaxPq > dm.sourceMinPq && dm.sourceMaxPq <= 4095;
+		if (sourcePeak && s.displayPq >= static_cast<double>(dm.sourceMaxPq) - 0.5)   // 12-bit RPU integer rounding <= 0.5 code
+		{
+			s.lowerIndex = s.upperIndex = -1;
+			s.reason = "display at or above the mastering peak (identity)";
+			return s;
+		}
+		// W23-C2-S3-M2: trims at/above mastering peak anchor to neutral at sourceMaxPq so displayPq -> sourceMaxPq- is C0.
+		auto trimParams = [&](int i) { return (sourcePeak && dm.trims[i].targetMaxPq >= dm.sourceMaxPq) ? Params() : Decode(dm.trims[i]); };
+		auto trimTarget = [&](int i) { return static_cast<double>((sourcePeak && dm.trims[i].targetMaxPq >= dm.sourceMaxPq) ? dm.sourceMaxPq : dm.trims[i].targetMaxPq); };
+		if (s.lowerIndex >= 0 && s.upperIndex >= 0)
+		{
+			const double lo = trimTarget(s.lowerIndex), hi = trimTarget(s.upperIndex);
+			s.weight = hi > lo ? (s.displayPq - lo) / (hi - lo) : 0.0;
+			s.params = Lerp(trimParams(s.lowerIndex), trimParams(s.upperIndex), s.weight);
+			s.reason = s.lowerIndex == s.upperIndex || hi <= lo ? "trim at the display peak" : "interpolated between two trims";
+		}
+		else if (s.upperIndex >= 0)
+		{
+			s.params = trimParams(s.upperIndex);
+			s.reason = "display below every trim target: the lowest-target trim";
+		}
+		else
+		{
+			const double lo = trimTarget(s.lowerIndex);
+			if (sourcePeak && dm.sourceMaxPq > lo)
+			{
+				s.weight = (s.displayPq - lo) / (dm.sourceMaxPq - lo);
+				s.params = Lerp(trimParams(s.lowerIndex), Params(), s.weight);
+				s.reason = "above every trim target: fading to neutral at the mastering peak";
+			}
+			else
+			{
+				s.params = trimParams(s.lowerIndex);
+				s.reason = "above every trim target: the highest-target trim";
+			}
+		}
+		s.apply = !Neutral(s.params);
+		return s;
+	}
+
+	void LuminanceWeights(const double red[2], const double green[2], const double blue[2],
+		const double white[2], double& kr, double& kg, double& kb)
+	{
+		auto xyz = [](const double c[2], double v[3]) {
+			v[0] = c[0] / c[1];
+			v[1] = 1.0;
+			v[2] = (1.0 - c[0] - c[1]) / c[1];
+		};
+		double R[3], G[3], B[3], W[3];
+		xyz(red, R);
+		xyz(green, G);
+		xyz(blue, B);
+		xyz(white, W);
+		// Solve [R G B] * S = W for the channel scales S (Cramer's rule).
+		auto det = [](const double a[3], const double b[3], const double c[3]) {
+			return a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1]) + c[0] * (a[1] * b[2] - a[2] * b[1]);
+		};
+		const double d = det(R, G, B);
+		kr = det(W, G, B) / d * R[1];
+		kg = det(R, W, B) / d * G[1];
+		kb = det(R, G, W) / d * B[1];
+	}
+
+	double ToNits(double v, const Signal& s)
+	{
+		if (s.pq)
+			return v < 0.0 ? -NitsFromPq(-v) : NitsFromPq(v);   // below-black kept
+		if (s.transfer.kind == ExtendedRange::TransferKind::Bt1886 || s.transfer.kind == ExtendedRange::TransferKind::Srgb)
+			return ExtendedRange::ToLinear(s.transfer, v) * s.peakNits;   // GEM-008: sign-preserving (below-black kept)
+		const double a = std::pow(std::fabs(v), s.gamma) * s.peakNits;
+		return v < 0.0 ? -a : a;
+	}
+
+	double FromNits(double nits, const Signal& s)
+	{
+		if (s.pq)
+			return nits < 0.0 ? -PqFromNits(-nits) : PqFromNits(nits);
+		if (s.transfer.kind == ExtendedRange::TransferKind::Bt1886 || s.transfer.kind == ExtendedRange::TransferKind::Srgb)
+			return ExtendedRange::FromLinear(s.transfer, nits / s.peakNits);   // GEM-008
+		const double a = std::pow(std::fabs(nits) / s.peakNits, 1.0 / s.gamma);
+		return nits < 0.0 ? -a : a;
+	}
+
+	double Shoulder(double x, double xMax)
+	{
+		if (xMax <= 1.0)
+			return x;
+		const double k = 2.0 - xMax;   // xMax <= 2 (slope <= 1.5, offset <= 0.5)
+		if (x <= k)
+			return x;
+		const double u = Clamp((x - k) / (2.0 * (1.0 - k)), 0.0, 1.0);
+		return k + (1.0 - k) * (2.0 * u - u * u);
+	}
+
+	double Curve(double t, const Params& p, double fadeT)
+	{
+		const double inside = t < 1.0 ? t : 1.0;
+		const double fade = fadeT > 0.0 ? Clamp(inside / fadeT, 0.0, 1.0) : 1.0;
+		double v = inside * p.slope + p.offset * fade;
+		v = Shoulder(v < 0.0 ? 0.0 : v, p.slope + p.offset);
+		v = std::pow(Clamp(v, 0.0, 1.0), p.power);
+		return t > 1.0 ? v + (t - 1.0) : v;
+	}
+
+	void ApplyPixel(double rgb[3], const Params& p, const Signal& s)
+	{
+		double L[3];
+		for (int c = 0; c < 3; ++c)
+			L[c] = ToNits(rgb[c], s);
+		const double Y = s.kr * L[0] + s.kg * L[1] + s.kb * L[2];
+		if (!(Y > 0.0))
+			return;
+		const double peakPq = PqFromNits(s.peakNits);
+		const double t = PqFromNits(Y) / peakPq;
+		const double t2 = Curve(t, p, kOffsetFadePq / peakPq);
+		const double Y2 = NitsFromPq(t2 * peakPq);
+		const double r = Y2 / Y;
+		double chromaScale = 1.0;
+		if (p.chromaWeight != 0.0)
+			chromaScale = std::pow(r > 1e-6 ? r : 1e-6, p.chromaWeight);
+		const double sat = Clamp(p.saturationGain * chromaScale, 0.0, 2.0);
+		// Chroma gain: multiplicative (sat x r, r capped) from twice the
+		// near-black luminance, additive (sat, fading to 1 at Y = 0) below it.
+		const double yNear = NitsFromPq(kNearBlackPq);
+		const double w = Clamp((Y - yNear) / yNear, 0.0, 1.0);
+		const double additive = 1.0 + (sat - 1.0) * Clamp(Y / yNear, 0.0, 1.0);
+		const double multiplicative = sat * (r < kMaxChromaRatio ? r : kMaxChromaRatio);
+		double gain = additive + (multiplicative - additive) * w;
+		// Gamut: a gain above 1 never pushes a channel that was at or above
+		// black below it (it would be clipped, shifting hue): capped at
+		// Y' / (Y - L) over the channels with 0 <= L < Y.
+		for (int c = 0; c < 3; ++c)
+			if (gain > 1.0 && L[c] >= 0.0 && L[c] < Y)
+			{
+				const double limit = Y2 / (Y - L[c]);
+				gain = gain < limit ? gain : (limit > 1.0 ? limit : 1.0);
+			}
+		for (int c = 0; c < 3; ++c)
+			rgb[c] = FromNits(Y2 + gain * (L[c] - Y), s);
+	}
+
+	std::string Describe(const Selection& s)
+	{
+		char text[256];
+		std::snprintf(text, sizeof(text), "%s (display %.0f PQ code, slope %.3f offset %.3f power %.3f chroma_weight %.3f saturation %.3f)",
+			s.reason, s.displayPq, s.params.slope, s.params.offset, s.params.power, s.params.chromaWeight,
+			s.params.saturationGain);
+		return text;
+	}
+}
+
+namespace DvTrimSelection
+{
+	double PeakSaturationGain(const ExtParams& p)
+	{
+		double hue = p.saturation[0];
+		for (int k = 1; k < kHues; ++k)
+			hue = p.saturation[k] > hue ? p.saturation[k] : hue;
+		const double g = p.base.saturationGain * hue;
+		return g < 0.0 ? 0.0 : (g > 2.0 ? 2.0 : g);
+	}
+
+	bool HueVectorNeutral(const ExtParams& p)
+	{
+		for (int k = 0; k < kHues; ++k)
+			if (p.hueDegrees[k] != 0.0)
+				return false;
+		return true;
+	}
+
+	bool SatVectorNeutral(const ExtParams& p)
+	{
+		for (int k = 0; k < kHues; ++k)
+			if (p.saturation[k] != 1.0)
+				return false;
+		return true;
+	}
+
+	bool ExtrasNeutral(const ExtParams& p)
+	{
+		return p.midContrast == 0.0 && p.clipTrim == 0.0 && HueVectorNeutral(p) && SatVectorNeutral(p);
+	}
+
+	bool Neutral(const ExtParams& p)
+	{
+		return DolbyVisionTrims::Neutral(p.base) && ExtrasNeutral(p);
+	}
+
+	bool ValidL8(const Trim& t)
+	{
+		return t.level == 8 && t.slope <= 4095 && t.offset <= 4095 && t.power <= 4095 && t.chromaWeight <= 4095 &&
+			t.saturationGain <= 4095 && (!t.hasMidContrastAndClip || (t.midContrast <= 4095 && t.clipTrim <= 4095));
+	}
+
+	ExtParams FromL2(const Trim& t)
+	{
+		ExtParams p;
+		p.base = DolbyVisionTrims::Decode(t);
+		return p;
+	}
+
+	ExtParams DecodeL8(const Trim& t)
+	{
+		ExtParams p;
+		p.base = DolbyVisionTrims::Decode(t);   // the same five fields and scale as L2
+		if (t.hasMidContrastAndClip)
+		{
+			p.midContrast = DolbyVisionTrims::Clamp((t.midContrast > 4095 ? 4095 : t.midContrast) / 4096.0 - 0.5, -0.5, 0.5);
+			p.clipTrim = DolbyVisionTrims::Clamp((t.clipTrim > 4095 ? 4095 : t.clipTrim) / 4096.0 - 0.5, -0.5, 0.5);
+		}
+		for (int k = 0; k < kHues; ++k)
+		{
+			if (t.hasSaturationVector)
+				p.saturation[k] = 1.0 + (static_cast<double>(t.saturationVector[k]) - 128.0) / 128.0 * kSatVectorRange;
+			if (t.hasHueVector)
+				p.hueDegrees[k] = (static_cast<double>(t.hueVector[k]) - 128.0) / 128.0 * kHueVectorDegrees;
+		}
+		return p;
+	}
+
+	ExtParams Lerp(const ExtParams& a, const ExtParams& b, double w)
+	{
+		ExtParams p;
+		p.base = DolbyVisionTrims::Lerp(a.base, b.base, w);
+		p.midContrast = a.midContrast + (b.midContrast - a.midContrast) * w;
+		p.clipTrim = a.clipTrim + (b.clipTrim - a.clipTrim) * w;
+		for (int k = 0; k < kHues; ++k)
+		{
+			p.saturation[k] = a.saturation[k] + (b.saturation[k] - a.saturation[k]) * w;
+			p.hueDegrees[k] = a.hueDegrees[k] + (b.hueDegrees[k] - a.hueDegrees[k]) * w;
+		}
+		return p;
+	}
+
+	int PredefinedTargetMaxPq(uint8_t index, bool cmv40)
+	{
+		if (cmv40)
+			return DvFidelity::PredefinedTargetMaxPq(index);
+		return index == 1 ? 2081 : -1;
+	}
+
+	DvFidelity::GamutClass PredefinedTargetPrimaries(uint8_t index)
+	{
+		return DvFidelity::PredefinedTargetPrimaries(index);
+	}
+
+	int ResolveL8TargetPq(const VpvDolbyVisionMetadata& dm, uint8_t index, const char** from, bool cmv40)
+	{
+		if (const auto* t = DvSignalLevels::FindTarget(dm, index))
+		{
+			if (from)
+				*from = "L10";
+			return t->maxPq;
+		}
+		const int predefined = PredefinedTargetMaxPq(index, cmv40);
+		if (from)
+			*from = predefined >= 0 ? "predefined" : "unknown";
+		return predefined;
+	}
+
+	DvFidelity::GamutClass ResolveL8TargetPrimaries(const VpvDolbyVisionMetadata& dm, uint8_t index)
+	{
+		if (const auto* t = DvSignalLevels::FindTarget(dm, index))
+			return DvFidelity::GamutFromL10PrimaryIndex(t->primaryIndex);
+		return PredefinedTargetPrimaries(index);
+	}
+
+	CandidateList Candidates(const VpvDolbyVisionMetadata& dm, Level level,
+		int* l8Present, int* l8Unresolved, int* firstUnresolved,
+		const DvFidelity::FrameExtension* ext, const DvFidelity::Switches* sw)
+	{
+		CandidateList out;
+		const bool cmv40 = sw != nullptr && sw->l8Targets;   // R2-FIX-DVFID: off = the base
+		const bool gamut = sw != nullptr && sw->l8GamutMatch;
+		const bool useExtL8 = level == Level::L8 && cmv40 && ext != nullptr && ext->l8TrimCount > 0;
+		const Trim* srcTrims = useExtL8 ? ext->l8Trims : dm.trims;
+		const int srcCount = useExtL8
+			? static_cast<int>(ext->l8TrimCount < DvFidelity::FrameExtension::kMaxL8Trims ? ext->l8TrimCount : DvFidelity::FrameExtension::kMaxL8Trims)
+			: static_cast<int>(dm.trimCount < VpvDolbyVisionMetadata::kMaxTrims ? dm.trimCount : VpvDolbyVisionMetadata::kMaxTrims);
+		for (int i = 0; i < srcCount; ++i)
+		{
+			const Trim& t = srcTrims[i];
+			Candidate c;
+			c.trimIndex = i;
+			c.msWeight = (t.msWeight >= 0 && t.msWeight <= 4095) ? static_cast<int>(t.msWeight) : -1;
+			if (level == Level::L2)
+			{
+				if (!DolbyVisionTrims::Valid(t))
+					continue;
+				c.targetPq = t.targetMaxPq;
+				c.params = FromL2(t);
+			}
+			else
+			{
+				if (!ValidL8(t))
+					continue;
+				if (l8Present)
+					++*l8Present;
+				c.targetPq = ResolveL8TargetPq(dm, t.targetDisplayIndex, nullptr, cmv40);
+				if (c.targetPq < 0)
+				{
+					if (l8Unresolved)
+						++*l8Unresolved;
+					if (firstUnresolved && *firstUnresolved < 0)
+						*firstUnresolved = t.targetDisplayIndex;
+					continue;
+				}
+				c.targetGamut = gamut ? ResolveL8TargetPrimaries(dm, t.targetDisplayIndex) : DvFidelity::GamutClass::Unknown;
+				c.params = DecodeL8(t);
+			}
+			out.push_back(c);
+		}
+		return out;
+	}
+
+	double Coverage(const CandidateList& cands, double displayPq)
+	{
+		bool below = false, above = false;
+		double nearest = 1e9;
+		for (const Candidate& c : cands)
+		{
+			below = below || c.targetPq <= displayPq;
+			above = above || c.targetPq >= displayPq;
+			const double d = std::fabs(c.targetPq - displayPq);
+			nearest = d < nearest ? d : nearest;
+		}
+		return below && above ? 0.0 : nearest;
+	}
+
+	void SelectAmong(const VpvDolbyVisionMetadata& dm, const CandidateList& cands, Selection& s,
+		DvFidelity::GamutClass displayGamut)
+	{
+		int lower = -1, upper = -1;   // indices into cands
+		for (int k = 0; k < static_cast<int>(cands.size()); ++k)
+		{
+			const double target = cands[k].targetPq;
+			if (target <= s.displayPq &&
+				(lower < 0 || target > cands[lower].targetPq ||
+				 (target == cands[lower].targetPq &&
+				  DvFidelity::GamutMatchRank(cands[k].targetGamut, displayGamut) >
+				  DvFidelity::GamutMatchRank(cands[lower].targetGamut, displayGamut))))
+				lower = k;
+			if (target >= s.displayPq &&
+				(upper < 0 || target < cands[upper].targetPq ||
+				 (target == cands[upper].targetPq &&
+				  DvFidelity::GamutMatchRank(cands[k].targetGamut, displayGamut) >
+				  DvFidelity::GamutMatchRank(cands[upper].targetGamut, displayGamut))))
+				upper = k;
+		}
+		s.lowerIndex = lower >= 0 ? cands[lower].trimIndex : -1;
+		s.upperIndex = upper >= 0 ? cands[upper].trimIndex : -1;
+		s.msWeight = -1;
+		const bool sourcePeak = dm.sourceMaxPq > dm.sourceMinPq && dm.sourceMaxPq <= 4095;
+		if (sourcePeak && s.displayPq >= static_cast<double>(dm.sourceMaxPq) - 0.5)   // 12-bit RPU integer rounding <= 0.5 code
+		{
+			s.lowerIndex = s.upperIndex = -1;
+			s.reason = "display at or above the mastering peak (identity)";
+			return;
+		}
+		// W23-C2-S3-M2: trims at/above mastering peak anchor to neutral at sourceMaxPq so displayPq -> sourceMaxPq- is C0.
+		auto candParams = [&](int i) { return (sourcePeak && cands[i].targetPq >= dm.sourceMaxPq) ? ExtParams() : cands[i].params; };
+		auto candTarget = [&](int i) { return static_cast<double>((sourcePeak && cands[i].targetPq >= dm.sourceMaxPq) ? dm.sourceMaxPq : cands[i].targetPq); };
+		auto candMs = [&](int i) { return (sourcePeak && cands[i].targetPq >= dm.sourceMaxPq) ? 0 : cands[i].msWeight; };
+		if (lower >= 0 && upper >= 0)
+		{
+			const double lo = candTarget(lower), hi = candTarget(upper);
+			s.weight = hi > lo ? (s.displayPq - lo) / (hi - lo) : 0.0;
+			s.params = Lerp(candParams(lower), candParams(upper), s.weight);
+			s.targetMaxNits = DolbyVisionTrims::NitsFromPq((lo + (hi - lo) * s.weight) / 4095.0);
+			s.msWeight = DvFidelity::InterpolateMsWeight(candMs(lower), candMs(upper), s.weight, lower == upper || hi <= lo);
+			s.reason = lower == upper || hi <= lo ? "trim at the display peak" : "interpolated between two trims";
+		}
+		else if (upper >= 0)
+		{
+			s.params = candParams(upper);
+			s.targetMaxNits = DolbyVisionTrims::NitsFromPq(candTarget(upper) / 4095.0);
+			s.msWeight = candMs(upper);
+			s.reason = "display below every trim target: the lowest-target trim";
+		}
+		else
+		{
+			const double lo = candTarget(lower);
+			if (sourcePeak && dm.sourceMaxPq > lo)
+			{
+				s.weight = (s.displayPq - lo) / (dm.sourceMaxPq - lo);
+				s.params = Lerp(candParams(lower), ExtParams(), s.weight);
+				// W23-REG-L2: interpolate targetMaxNits smoothly toward sourceMaxPq during fade-to-neutral.
+				s.targetMaxNits = DolbyVisionTrims::NitsFromPq((lo + (dm.sourceMaxPq - lo) * s.weight) / 4095.0);
+				s.msWeight = DvFidelity::FadeMsWeight(candMs(lower), s.weight);
+				s.reason = "above every trim target: fading to neutral at the mastering peak";
+			}
+			else
+			{
+				s.params = candParams(lower);
+				s.targetMaxNits = DolbyVisionTrims::NitsFromPq(lo / 4095.0);
+				s.msWeight = candMs(lower);
+				s.reason = "above every trim target: the highest-target trim";
+			}
+		}
+		s.apply = !Neutral(s.params);
+	}
+
+	Selection Select(const VpvDolbyVisionMetadata& dm, double displayPeakNits,
+		DvFidelity::GamutClass displayGamut,
+		const DvFidelity::FrameExtension* ext, const DvFidelity::Switches* sw)
+	{
+		if (sw == nullptr || !sw->l8GamutMatch) displayGamut = DvFidelity::GamutClass::Unknown;   // R2-FIX-DVFID: sw null = base
+		const bool preferL2 = sw != nullptr && sw->l254Level && DvFidelity::PreferL2FromL254(ext);
+		Selection s;
+		if (!dm.valid) {
+			s.reason = "no DM";
+			return s;
+		}
+		if (!(displayPeakNits > 0.0)) {
+			s.reason = "no display peak";
+			return s;
+		}
+		s.displayPq = DolbyVisionTrims::PqFromNits(displayPeakNits) * 4095.0;
+		s.l8Cmv40 = sw != nullptr && sw->l8Targets;
+		const bool l8Ext = sw != nullptr && sw->l8Targets && ext != nullptr && ext->l8TrimCount > 0;
+		const CandidateList l8 = Candidates(dm, Level::L8, &s.l8Present, &s.l8Unresolved, &s.firstUnresolvedIndex, ext, sw);
+		const CandidateList l2 = Candidates(dm, Level::L2);
+		// Audit 2026-10-24: L8 only when its known targets cover the display target at least as
+		// well as L2's (bracketed beats one-sided; else the nearer target in PQ).
+		if (!l8.empty() && (l2.empty() || (!preferL2 && Coverage(l8, s.displayPq) <= Coverage(l2, s.displayPq))))
+		{
+			s.level = Level::L8;
+			s.l8FromExtension = l8Ext;
+			SelectAmong(dm, l8, s, displayGamut);
+			return s;
+		}
+		if (!l2.empty())
+		{
+			s.level = Level::L2;
+			s.l8CoveredWorse = !l8.empty() && !preferL2;
+			SelectAmong(dm, l2, s, displayGamut);
+			// W23-C2-S3-M2: fade L8-vs-L2 delta smoothly to 0 across (switchPq, hiL2] when unresolved L8 leaves L8 unbracketed.
+			if (s.l8Unresolved > 0 && !l8.empty() && !preferL2) {
+				double l8MaxPq = -1.0, l2Hi = -1.0;
+				bool l2HasLow = false;
+				for (const Candidate& c : l8) if (c.targetPq > l8MaxPq) l8MaxPq = c.targetPq;
+				for (const Candidate& c : l2) {
+					if (c.targetPq <= l8MaxPq) l2HasLow = true;
+					else if (l2Hi < 0.0 || c.targetPq < l2Hi) l2Hi = c.targetPq;
+				}
+				const double switchPq = (l2HasLow || l2Hi < 0.0) ? l8MaxPq : 0.5 * (l8MaxPq + l2Hi);
+				double hiL2 = l2Hi;
+				if (dm.sourceMaxPq > dm.sourceMinPq && dm.sourceMaxPq <= 4095 && dm.sourceMaxPq > switchPq && (hiL2 < 0.0 || dm.sourceMaxPq < hiL2)) hiL2 = static_cast<double>(dm.sourceMaxPq);
+				if (l8MaxPq >= 0.0 && hiL2 > switchPq && s.displayPq > switchPq && s.displayPq < hiL2) {
+					Selection e8, e2;
+					e8.displayPq = e2.displayPq = switchPq;
+					SelectAmong(dm, l8, e8, displayGamut);
+					SelectAmong(dm, l2, e2, displayGamut);
+					const double f = (hiL2 - s.displayPq) / (hiL2 - switchPq);
+					auto mix = [&](double& d, double a, double b) {
+						d += f * (a - b);
+					};
+					mix(s.params.base.slope, e8.params.base.slope, e2.params.base.slope);
+					mix(s.params.base.offset, e8.params.base.offset, e2.params.base.offset);
+					mix(s.params.base.power, e8.params.base.power, e2.params.base.power);
+					mix(s.params.base.chromaWeight, e8.params.base.chromaWeight, e2.params.base.chromaWeight);
+					mix(s.params.base.saturationGain, e8.params.base.saturationGain, e2.params.base.saturationGain);
+					mix(s.params.midContrast, e8.params.midContrast, e2.params.midContrast);
+					mix(s.params.clipTrim, e8.params.clipTrim, e2.params.clipTrim);
+					for (int k = 0; k < kHues; ++k) {
+						mix(s.params.saturation[k], e8.params.saturation[k], e2.params.saturation[k]);
+						mix(s.params.hueDegrees[k], e8.params.hueDegrees[k], e2.params.hueDegrees[k]);
+					}
+					s.apply = !Neutral(s.params); } }
+			return s;
+		}
+		s.reason = s.l8Unresolved ? "no L2 trim; L8 targets unknown" : "no L2/L8 trim";
+		return s;
+	}
+
+	double MidContrast(double v, double mc)
+	{
+		if (mc == 0.0 || !(v > 0.0) || !(v < 1.0))
+			return v;
+		return v + mc * (v - 0.5) * 4.0 * v * (1.0 - v);
+	}
+
+	double ClipTrim(double v, double ct)
+	{
+		if (ct == 0.0)
+			return v;
+		const double u = DolbyVisionTrims::Clamp((v - 0.5) / 0.5, 0.0, 1.0);
+		return v + ct * u * u * (1.0 - u);
+	}
+
+	double Curve(double t, const ExtParams& p, double fadeT)
+	{
+		const double inside = t < 1.0 ? t : 1.0;
+		const double fade = fadeT > 0.0 ? DolbyVisionTrims::Clamp(inside / fadeT, 0.0, 1.0) : 1.0;
+		double v = inside * p.base.slope + p.base.offset * fade;
+		v = DolbyVisionTrims::Shoulder(v < 0.0 ? 0.0 : v, p.base.slope + p.base.offset);
+		v = std::pow(DolbyVisionTrims::Clamp(v, 0.0, 1.0), p.base.power);
+		v = ClipTrim(MidContrast(v, p.midContrast), p.clipTrim);
+		return t > 1.0 ? v + (t - 1.0) : v;
+	}
+
+	bool HueOf(const double C[3], double& x, double& y, double& degrees)
+	{
+		x = C[0] - 0.5 * (C[1] + C[2]);
+		y = 0.86602540378443864676 * (C[1] - C[2]);
+		if (x == 0.0 && y == 0.0)
+			return false;
+		degrees = std::atan2(y, x) * 180.0 / kPi;
+		if (degrees < 0.0)
+			degrees += 360.0;
+		return true;
+	}
+
+	double HueInterp(const double v[kHues], double degrees)
+	{
+		const double pos = degrees / 60.0;
+		const double fl = std::floor(pos);
+		const int i0 = static_cast<int>(fl) % kHues;
+		const int i1 = (i0 + 1) % kHues;
+		const double f = pos - fl;
+		return v[i0] * (1.0 - f) + v[i1] * f;
+	}
+
+	void ApplyPixel(double rgb[3], const ExtParams& p, const Signal& s)
+	{
+		if (ExtrasNeutral(p))
+		{
+			DolbyVisionTrims::ApplyPixel(rgb, p.base, s);
+			return;
+		}
+		double L[3];
+		for (int c = 0; c < 3; ++c)
+			L[c] = DolbyVisionTrims::ToNits(rgb[c], s);
+		const double Y = s.kr * L[0] + s.kg * L[1] + s.kb * L[2];
+		if (!(Y > 0.0))
+			return;
+		const double peakPq = DolbyVisionTrims::PqFromNits(s.peakNits);
+		const double t = DolbyVisionTrims::PqFromNits(Y) / peakPq;
+		const double t2 = Curve(t, p, DolbyVisionTrims::kOffsetFadePq / peakPq);
+		const double Y2 = DolbyVisionTrims::NitsFromPq(t2 * peakPq);
+		const double r = Y2 / Y;
+		// Chroma, its hue, the per-hue saturation and rotation (luminance kept).
+		double C[3] = { L[0] - Y, L[1] - Y, L[2] - Y };
+		double hueSat = 1.0;
+		const bool rotate = !HueVectorNeutral(p);
+		bool rotated = false;
+		double x = 0.0, y = 0.0, degrees = 0.0;
+		if ((rotate || !SatVectorNeutral(p)) && HueOf(C, x, y, degrees))
+		{
+			if (!SatVectorNeutral(p))
+				hueSat = HueInterp(p.saturation, degrees);
+			const double turn = rotate ? HueInterp(p.hueDegrees, degrees) : 0.0;
+			if (turn != 0.0)
+			{
+				const double a = turn * kPi / 180.0, ca = std::cos(a), sa = std::sin(a);
+				const double x2 = x * ca - y * sa, y2 = x * sa + y * ca;
+				const double m = (C[0] + C[1] + C[2]) / 3.0;
+				C[0] = m + 2.0 / 3.0 * x2;
+				C[1] = m - x2 / 3.0 + y2 / 1.73205080756887729353;
+				C[2] = m - x2 / 3.0 - y2 / 1.73205080756887729353;
+				const double d = s.kr * C[0] + s.kg * C[1] + s.kb * C[2];
+				for (int c = 0; c < 3; ++c)
+					C[c] -= d;
+				rotated = true;
+			}
+		}
+		double chromaScale = 1.0;
+		if (p.base.chromaWeight != 0.0)
+			chromaScale = std::pow(r > 1e-6 ? r : 1e-6, p.base.chromaWeight);
+		const double sat = DolbyVisionTrims::Clamp(
+			p.base.saturationGain * hueSat * chromaScale, 0.0, 2.0);
+		const double yNear = DolbyVisionTrims::NitsFromPq(DolbyVisionTrims::kNearBlackPq);
+		const double w = DolbyVisionTrims::Clamp((Y - yNear) / yNear, 0.0, 1.0);
+		const double additive = 1.0 + (sat - 1.0) * DolbyVisionTrims::Clamp(Y / yNear, 0.0, 1.0);
+		const double multiplicative = sat * (r < DolbyVisionTrims::kMaxChromaRatio ? r : DolbyVisionTrims::kMaxChromaRatio);
+		double gain = additive + (multiplicative - additive) * w;
+		// Gamut: no channel at or above black is pushed below it. Unrotated: as L2 (a gain
+		// above 1 is capped, never below 1). Rotated: the rotation itself may need a gain
+		// below 1, so the cap applies at any gain.
+		for (int c = 0; c < 3; ++c)
+			if (L[c] >= 0.0 && C[c] < 0.0)
+			{
+				const double limit = Y2 / -C[c];
+				if (rotated)
+					gain = gain < limit ? gain : limit;
+				else if (gain > 1.0)
+					gain = gain < limit ? gain : (limit > 1.0 ? limit : 1.0);
+			}
+		for (int c = 0; c < 3; ++c)
+			rgb[c] = DolbyVisionTrims::FromNits(Y2 + gain * C[c], s);
+	}
+
+	std::string StatusText(bool enabled, const Selection& s)
+	{
+		if (!enabled)
+			return "DV trims: off";
+		std::string text = std::string("DV trims: ") + (s.apply ? LevelName(s.level) : "none");
+		if (s.l8CoveredWorse)
+			text += " (L2 targets cover the display better than the known L8 targets)";
+		if (s.l8Unresolved)
+		{
+			char extra[96];
+			std::snprintf(extra, sizeof(extra), " (%d L8 target%s unknown, e.g. index %d)", s.l8Unresolved,
+				s.l8Unresolved == 1 ? "" : "s", s.firstUnresolvedIndex);
+			text += extra;
+		}
+		return text;
+	}
+
+	std::string Describe(const Selection& s)
+	{
+		char text[512];
+		std::snprintf(text, sizeof(text), "%s, %s (display %.0f PQ code, slope %.3f offset %.3f power %.3f chroma_weight %.3f saturation %.3f"
+			" mid_contrast %.3f clip_trim %.3f sat_vector %.2f/%.2f/%.2f/%.2f/%.2f/%.2f hue_vector %.1f/%.1f/%.1f/%.1f/%.1f/%.1f)",
+			LevelName(s.level), s.reason, s.displayPq, s.params.base.slope, s.params.base.offset, s.params.base.power,
+			s.params.base.chromaWeight, s.params.base.saturationGain, s.params.midContrast, s.params.clipTrim,
+			s.params.saturation[0], s.params.saturation[1], s.params.saturation[2], s.params.saturation[3],
+			s.params.saturation[4], s.params.saturation[5], s.params.hueDegrees[0], s.params.hueDegrees[1],
+			s.params.hueDegrees[2], s.params.hueDegrees[3], s.params.hueDegrees[4], s.params.hueDegrees[5]);
+		return text;
+	}
+
+	void AppendShaderParameters(const ExtParams& p, std::vector<std::pair<const char*, double>>& out)
+	{
+		static const char* const sat[kHues] = { "dv_sat_r", "dv_sat_y", "dv_sat_g", "dv_sat_c", "dv_sat_b", "dv_sat_m" };
+		static const char* const hue[kHues] = { "dv_hue_r", "dv_hue_y", "dv_hue_g", "dv_hue_c", "dv_hue_b", "dv_hue_m" };
+		out.emplace_back("dv_slope", p.base.slope);
+		out.emplace_back("dv_offset", p.base.offset);
+		out.emplace_back("dv_power", p.base.power);
+		out.emplace_back("dv_chroma_weight", p.base.chromaWeight);
+		out.emplace_back("dv_sat_gain", p.base.saturationGain);
+		out.emplace_back("dv_ext", ExtrasNeutral(p) ? 0.0 : 1.0);
+		out.emplace_back("dv_rotate", HueVectorNeutral(p) ? 0.0 : 1.0);
+		out.emplace_back("dv_mid_contrast", p.midContrast);
+		out.emplace_back("dv_clip_trim", p.clipTrim);
+		for (int k = 0; k < kHues; ++k)
+			out.emplace_back(sat[k], p.saturation[k]);
+		for (int k = 0; k < kHues; ++k)
+			out.emplace_back(hue[k], p.hueDegrees[k]);
+	}
+
+	std::vector<std::pair<const char*, double>> ShaderParameters(const ExtParams& p)
+	{
+		std::vector<std::pair<const char*, double>> out;
+		AppendShaderParameters(p, out);
+		return out;
+	}
+}
+
+namespace DvDolbyStyle
+{
+	DvFidelity::ToneCurveParams Curve::ToToneCurveParams() const
+	{
+		return { !identity, sMin, sMax, tMin, tMax, c1, c2, c3, Slope(sMin), Slope(sMax) };
+	}
+
+	double Curve::InverseMap(double y) const
+	{
+		return DvFidelity::InverseToneMapIntensity(ToToneCurveParams(), y);
+	}
+
+	double Curve::Map(double x) const
+	{
+		if (identity)
+			return x;
+		if (x < sMin)
+			return sMin > 0.0 ? tMin * (x / sMin) : tMin + (x - sMin) * Slope(sMin);   // to black through 0
+		if (x > sMax)
+			return tMax + (x - sMax) * Slope(sMax);   // above the scene peak: the end slope (WTW ordered)
+		return Core(x);
+	}
+
+	bool Solve(double x1, double y1, double x2, double y2, double x3, double y3, double& c1, double& c2, double& c3)
+	{
+		// (c1 + c2 x) = y (1 + c3 x)  ->  c1 + c2 x - c3 x y = y, three equations (Cramer).
+		const double a[3][3] = { { 1.0, x1, -x1 * y1 }, { 1.0, x2, -x2 * y2 }, { 1.0, x3, -x3 * y3 } };
+		const double b[3] = { y1, y2, y3 };
+		auto det3 = [](const double m[3][3]) {
+			return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+				m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+		};
+		const double d = det3(a);
+		if (!(std::fabs(d) > 1e-15))
+			return false;
+		double out[3];
+		for (int k = 0; k < 3; ++k)
+		{
+			double m[3][3];
+			for (int r = 0; r < 3; ++r)
+				for (int c = 0; c < 3; ++c)
+					m[r][c] = c == k ? b[r] : a[r][c];
+			out[k] = det3(m) / d;
+		}
+		c1 = out[0];
+		c2 = out[1];
+		c3 = out[2];
+		return true;
+	}
+
+	Curve Build(double sMin, double sAvg, double sMax, double tMin, double tMax)
+	{
+		Curve c;
+		// GEM-006 (Gemini colour-dv-hdr SHOULD-1, as written): a dark scene (sMax < tMax) is never expanded up to the
+		// target peak when tMin > sMin fails the fit test: the upper anchor is the lower of the two peaks. libplacebo
+		// 7.360.1's pl_tone_map_params_infer already limits output_max to input_max for a function without map_inverse
+		// (this one), so MapLut is bit-identical; direct callers (ForDm, DmCurve) get the clamp.
+		// Gate G1 MUST-4: clamped BEFORE the usability (degeneracy) test, as Gemini wrote: a scene whose peak is at or
+		// below the display black (effTMax <= tMin) is "nothing usable" (identity), never a decreasing chord.
+		const double effTMax = (std::min)(tMax, sMax);
+		if (!(sMax > sMin) || !(effTMax > tMin))
+			return c;   // nothing usable: identity
+		c.sMin = sMin;
+		c.sMax = sMax;
+		c.tMin = tMin;
+		c.tMax = effTMax;
+		if (sMax <= effTMax + 1e-6 && sMin >= tMin - 1e-5)   // PQ(0 nits) is 7e-7, not 0: a tolerance
+		{
+			c.sMid = c.tMid = sAvg > 0.0 ? sAvg : DolbyVisionTrims::Clamp(sMin + (sMax - sMin) * kDefaultMidShare, sMin, sMax);
+			return c;   // the scene fits the target: no compression, no expansion
+		}
+		const double mid = sAvg > 0.0 ? sAvg : sMin + (sMax - sMin) * kDefaultMidShare;
+		c.sMid = DolbyVisionTrims::Clamp(mid, sMin + (sMax - sMin) * kMidMinShare, sMin + (sMax - sMin) * kMidMaxShare);
+		const double proportional = tMin + (c.sMid - sMin) * (effTMax - tMin) / (sMax - sMin);
+		const double ceiling = tMin + (effTMax - tMin) * kMidCeiling;
+		const double goal = c.sMid < ceiling ? c.sMid : ceiling;
+		// The target mid moves from the chord toward the source mid (never below the chord:
+		// the curve stays concave or straight, so it has no pole in range and is monotonic).
+		c.tMid = goal > proportional ? proportional + kMidAdaptation * (goal - proportional) : proportional;
+		if (!Solve(sMin, tMin, c.sMid, c.tMid, sMax, effTMax, c.c1, c.c2, c.c3) || !(c.c2 - c.c1 * c.c3 > 0.0) ||
+			!(1.0 + c.c3 * sMin > 0.0) || !(1.0 + c.c3 * sMax > 0.0))
+		{
+			// Degenerate: the straight chord (still hits min / max).
+			c.tMid = proportional;
+			c.c3 = 0.0;
+			c.c2 = (effTMax - tMin) / (sMax - sMin);
+			c.c1 = tMin - c.c2 * sMin;
+		}
+		c.identity = false;
+		return c;
+	}
+
+	double BoundedSceneMinPq(const VpvDolbyVisionMetadata& dm, const DvFidelity::FrameExtension* ext)
+	{
+		return DvFidelity::ComputeBoundedSceneMinPq(dm, ext);
+	}
+
+	Curve ForDm(const VpvDolbyVisionMetadata& dm, double targetMinNits, double targetMaxNits, const DvFidelity::FrameExtension* ext, bool sceneMin)
+	{
+		const double sMin = sceneMin ? BoundedSceneMinPq(dm, ext) : dm.sourceMinPq / 4095.0;
+		double sMax = dm.sourceMaxPq / 4095.0, sAvg = 0.0;
+		const DvFidelity::EffectiveL1 eff = DvSignalLevels::ComputeEffectiveL1(dm, sceneMin ? ext : nullptr);
+		if (sceneMin ? (eff.valid && eff.maxPq > eff.minPq) : (dm.hasSceneMetadata && dm.sceneMaxPq > dm.sceneMinPq))
+		{
+			sMax = (sceneMin ? eff.maxPq : dm.sceneMaxPq) / 4095.0;
+			sAvg = (sceneMin ? eff.avgPq : dm.sceneAvgPq) / 4095.0;
+		}
+		return Build(sMin, sAvg, sMax, DolbyVisionTrims::PqFromNits(targetMinNits), DolbyVisionTrims::PqFromNits(targetMaxNits));
+	}
+
+	void OutputToLms(const double red[2], const double green[2], const double blue[2], const double white[2], double m[3][3])
+	{
+		static const double r2020[2] = { 0.708, 0.292 }, g2020[2] = { 0.170, 0.797 }, b2020[2] = { 0.131, 0.046 }, d65[2] = { 0.3127, 0.3290 };
+		double outXyz[3][3], bt2020Xyz[3][3], xyzTo2020[3][3];
+		RgbToXyz(red, green, blue, white, outXyz);
+		RgbToXyz(r2020, g2020, b2020, d65, bt2020Xyz);
+		Invert(bt2020Xyz, xyzTo2020);
+		double outTo2020[3][3];
+		for (int r = 0; r < 3; ++r)
+			for (int c = 0; c < 3; ++c)
+				outTo2020[r][c] = xyzTo2020[r][0] * outXyz[0][c] + xyzTo2020[r][1] * outXyz[1][c] + xyzTo2020[r][2] * outXyz[2][c];
+		for (int r = 0; r < 3; ++r)
+			for (int c = 0; c < 3; ++c)
+				m[r][c] = kRgb2020ToLms[r][0] * outTo2020[0][c] + kRgb2020ToLms[r][1] * outTo2020[1][c] + kRgb2020ToLms[r][2] * outTo2020[2][c];
+	}
+
+	void ToIctcp(const double nits[3], const double toLms[3][3], double ictcp[3])
+	{
+		double lin[3] = { nits[0] / 10000.0, nits[1] / 10000.0, nits[2] / 10000.0 }, lms[3], pq[3];
+		Mul(toLms, lin, lms);
+		for (int k = 0; k < 3; ++k)
+			pq[k] = DolbyVisionTrims::PqFromNits(lms[k] * 10000.0);   // negative cones clamp to 0 (in-range input only)
+		Mul(kLmsToIctcp, pq, ictcp);
+	}
+
+	void FromIctcp(const double ictcp[3], const double fromLms[3][3], double nits[3])
+	{
+		static double inv[3][3];
+		static bool ready = Invert(kLmsToIctcp, inv);
+		(void)ready;
+		double pq[3], lms[3], lin[3];
+		Mul(inv, ictcp, pq);
+		for (int k = 0; k < 3; ++k)
+			lms[k] = DolbyVisionTrims::NitsFromPq(pq[k]) / 10000.0;
+		Mul(fromLms, lms, lin);
+		for (int k = 0; k < 3; ++k)
+			nits[k] = lin[k] * 10000.0;
+	}
+
+	IctcpSignal MakeSignal(const DolbyVisionTrims::Signal& s, const double red[2], const double green[2],
+		const double blue[2], const double white[2])
+	{
+		IctcpSignal out;
+		out.signal = s;
+		OutputToLms(red, green, blue, white, out.toLms);
+		Invert(out.toLms, out.fromLms);
+		return out;
+	}
+
+	void ApplyPixelIctcp(double rgb[3], const DvTrimSelection::ExtParams& p, const IctcpSignal& is, const Curve* toneCurve, bool ictcpHue)
+	{
+		const DolbyVisionTrims::Signal& s = is.signal;
+		double L[3], pos[3], carry[3];
+		for (int c = 0; c < 3; ++c)
+		{
+			L[c] = DolbyVisionTrims::ToNits(rgb[c], s);
+			pos[c] = L[c] > 0.0 ? L[c] : 0.0;
+			carry[c] = L[c] - pos[c];
+		}
+		if (!(pos[0] + pos[1] + pos[2] > 0.0))
+			return;
+		double ictcp[3];
+		ToIctcp(pos, is.toLms, ictcp);
+		if (!(ictcp[0] > 0.0))
+			return;
+		const double peakPq = DolbyVisionTrims::PqFromNits(s.peakNits);
+		const double t = ictcp[0] / peakPq;
+		const double t2 = DvTrimSelection::Curve(t, p, DolbyVisionTrims::kOffsetFadePq / peakPq);
+		const double I2 = t2 * peakPq;
+		double hueSat = 1.0, deltaRad = 0.0;
+		const bool sat = !DvTrimSelection::SatVectorNeutral(p), rotate = !DvTrimSelection::HueVectorNeutral(p);
+		if (ictcpHue)
+			DvFidelity::IctcpHueEval(ictcp[1], ictcp[2], p.saturation, p.hueDegrees, sat, rotate, hueSat, deltaRad);
+		else
+			DvHostFidelity::RgbHexagonHueEval(pos, s.kr, s.kg, s.kb, p.saturation, p.hueDegrees, sat, rotate, hueSat, deltaRad);
+		double ratio = I2 / ictcp[0];
+		if (toneCurve)
+		{
+			const DvFidelity::ToneCurveParams tc = toneCurve->ToToneCurveParams();
+			ratio = DvFidelity::ChromaWeightRatio(ictcp[0], I2, &tc);
+		}
+		double chromaScale = 1.0;
+		if (p.base.chromaWeight != 0.0)
+			chromaScale = std::pow(ratio > 1e-6 ? ratio : 1e-6, p.base.chromaWeight);
+		const double gain = DolbyVisionTrims::Clamp(
+			p.base.saturationGain * hueSat * chromaScale, 0.0, 2.0);
+		const double ca = std::cos(deltaRad), sa = std::sin(deltaRad);
+		const double ct = ictcp[1] * ca - ictcp[2] * sa, cp = ictcp[1] * sa + ictcp[2] * ca;
+		double k = gain, out[3];
+		{
+			const double v[3] = { I2, ct * k, cp * k };
+			FromIctcp(v, is.fromLms, out);
+		}
+		// GEM-W1B V1 colour-dv-hdr MUST-1 / MUST-2: bisection on the chroma scale k in [0, gain] (10 steps), keeping the
+		// last in-gamut result; the grey of the same intensity is the in-gamut floor. Halving dropped chroma 50% at the
+		// first step. A non-finite round trip counts as out of gamut (negated comparison). Mirrored in DV trims.glsl.
+		// Rounding of the round trip is not a gamut excursion: a relative tolerance.
+		const double tolerance = -kBelowTolerance * (pos[0] + pos[1] + pos[2]);
+		auto outOfGamut = [tolerance](const double* o)
+		{
+			bool below = false;
+			for (int c = 0; c < 3; ++c)
+				below = below || !(o[c] >= tolerance);
+			return below;
+		};
+		if (outOfGamut(out))
+		{
+			double lo = 0.0, hi = k, best[3], cand[3];
+			{
+				const double g[3] = { I2, 0.0, 0.0 };
+				FromIctcp(g, is.fromLms, best);
+			}
+			for (int iter = 0; iter < 10; ++iter)
+			{
+				const double mid = 0.5 * (lo + hi);
+				const double v[3] = { I2, ct * mid, cp * mid };
+				FromIctcp(v, is.fromLms, cand);
+				if (!outOfGamut(cand))
+				{
+					lo = mid;
+					for (int c = 0; c < 3; ++c) best[c] = cand[c];
+				}
+				else
+					hi = mid;
+			}
+			for (int c = 0; c < 3; ++c) out[c] = best[c];
+		}
+		for (int c = 0; c < 3; ++c)
+			rgb[c] = DolbyVisionTrims::FromNits((out[c] > 0.0 ? out[c] : 0.0) + carry[c], s);   // in-range part >= black
+	}
+
+	Mode ParseMode(const std::string& value)
+	{
+		return value == "dolby_style" ? Mode::DolbyStyle : Mode::Libplacebo;
+	}
+
+	std::string FallbackName(bool trimsOn)
+	{
+		return trimsOn ? "bt2390 + trims" : "bt2390";
+	}
+
+	std::string StatusText(Mode requested, bool running, const std::string& libplaceboCurve, const std::string& fallbackReason,
+		bool trimsOn, bool l1Missing)
+	{
+		if (requested == Mode::DolbyStyle && running)
+			return std::string("DV tone mapping: Dolby-style (approx.)") + (l1Missing ? "; L1 missing -> mid-range fallback" : "");
+		if (requested == Mode::DolbyStyle)
+			return "DV tone mapping: " + FallbackName(trimsOn) + " (Dolby-style could not run: " + fallbackReason + ")";
+		return "DV tone mapping: libplacebo (" + libplaceboCurve + ")";
+	}
+
+	ReferenceConditions Conditions(const VpvDolbyVisionMetadata& dm, const DvTrimSelection::Selection& trims,
+		bool dolbyStyle, const std::string& curveName, const DvFidelity::FrameExtension* ext)
+	{
+		ReferenceConditions r;
+		r.valid = dm.valid;
+		if (!dm.valid)
+			return r;
+		r.trimLevel = trims.level;
+		r.trimApplied = trims.apply;
+		auto targetOf = [&](int index, double& minNits, double& maxNits)
+		{
+			const bool fromExt = trims.l8FromExtension && ext != nullptr;
+			const int limit = fromExt ? static_cast<int>(ext->l8TrimCount) : static_cast<int>(dm.trimCount);
+			if (index < 0 || index >= limit)
+				return false;
+			const auto& t = fromExt ? ext->l8Trims[index] : dm.trims[index];
+			if (t.level == 2)
+			{
+				maxNits = DolbyVisionTrims::NitsFromPq(t.targetMaxPq / 4095.0);
+				minNits = 0.0;
+				return true;
+			}
+			if (const auto* td = DvSignalLevels::FindTarget(dm, t.targetDisplayIndex))
+			{
+				maxNits = DolbyVisionTrims::NitsFromPq(td->maxPq / 4095.0);
+				minNits = DolbyVisionTrims::NitsFromPq(td->minPq / 4095.0);
+				return true;
+			}
+			const int pq = DvTrimSelection::PredefinedTargetMaxPq(t.targetDisplayIndex, trims.l8Cmv40);
+			if (pq < 0)
+				return false;
+			maxNits = DolbyVisionTrims::NitsFromPq(pq / 4095.0);
+			minNits = 0.0;
+			return true;
+		};
+		double loMin = 0, loMax = 0, hiMin = 0, hiMax = 0;
+		const bool lo = targetOf(trims.lowerIndex, loMin, loMax), hi = targetOf(trims.upperIndex, hiMin, hiMax);
+		if (lo && hi)
+		{
+			r.trimTargetMaxNits = DolbyVisionTrims::NitsFromPq(DolbyVisionTrims::PqFromNits(loMax) +
+				(DolbyVisionTrims::PqFromNits(hiMax) - DolbyVisionTrims::PqFromNits(loMax)) * trims.weight);
+			r.trimTargetMinNits = loMin + (hiMin - loMin) * trims.weight;
+		}
+		else if (lo || hi)
+		{
+			r.trimTargetMaxNits = lo ? loMax : hiMax;
+			r.trimTargetMinNits = lo ? loMin : hiMin;
+		}
+		if (dm.hasL6 && dm.l6MaxDisplayMasteringLuminance > 0)
+		{
+			r.masteringFromL6 = true;
+			r.masteringPeakNits = dm.l6MaxDisplayMasteringLuminance;
+			r.masteringMinNits = dm.l6MinDisplayMasteringLuminance / 10000.0;
+		}
+		else
+		{
+			r.masteringPeakNits = DolbyVisionTrims::NitsFromPq(dm.sourceMaxPq / 4095.0);
+			r.masteringMinNits = DolbyVisionTrims::NitsFromPq(dm.sourceMinPq / 4095.0);
+		}
+		r.sourcePrimaryIndex = dm.hasL9 ? dm.l9SourcePrimaryIndex : -1;
+		r.contentType = dm.hasL11 ? dm.l11ContentType : 0;
+		r.referenceMode = dm.hasL11 && dm.l11ReferenceMode;
+		r.dolbyStyleCurve = dolbyStyle;
+		r.curve = dolbyStyle ? "dolby_style" : curveName;
+		return r;
+	}
+
+	void MapLut(float* lut, const struct pl_tone_map_params* params)
+	{
+		// PL_HDR_PQ scaling: params->input_* / output_* and the LUT values are PQ (0..1).
+		const Curve c = Build(params->input_min, params->input_avg, params->input_max, params->output_min, params->output_max);
+		for (size_t i = 0; i < params->lut_size; ++i)
+			lut[i] = static_cast<float>(c.Map(lut[i]));
+	}
+
+	bool OutputSupported(enum pl_color_transfer trc)
+	{
+		return trc == PL_COLOR_TRC_PQ || trc == PL_COLOR_TRC_GAMMA18 || trc == PL_COLOR_TRC_GAMMA20 ||
+			trc == PL_COLOR_TRC_GAMMA22 || trc == PL_COLOR_TRC_GAMMA24 || trc == PL_COLOR_TRC_GAMMA26 ||
+			trc == PL_COLOR_TRC_GAMMA28 || trc == PL_COLOR_TRC_BT_1886 || trc == PL_COLOR_TRC_SRGB;
+	}
+
+	std::string CannotRun(bool wanted, bool calibrationLut, enum pl_color_transfer trc, bool colourStageRuns,
+		bool trimsShaderMissing)
+	{
+		if (!wanted)
+			return std::string();
+		if (calibrationLut)
+			return "a calibration LUT is active";
+		if (!OutputSupported(trc))
+			return "unsupported output transfer";
+		// DvHostStage pre-gates the slot (F-12: off is off, not a fallback); kept for other callers.
+		if (!colourStageRuns)
+			return "the colour tone-shape slot is off";
+		if (trimsShaderMissing)
+			return "shaders/DV trims.glsl did not load";
+		return std::string();
+	}
+
+	std::vector<std::pair<const char*, double>> ShaderParameters(bool ictcp, const pl_raw_primaries* prim)
+	{
+		static const char* const names[9] = { "dv_lms00", "dv_lms01", "dv_lms02", "dv_lms10", "dv_lms11", "dv_lms12",
+			"dv_lms20", "dv_lms21", "dv_lms22" };
+		static const char* const inverse[9] = { "dv_ilms00", "dv_ilms01", "dv_ilms02", "dv_ilms10", "dv_ilms11", "dv_ilms12",
+			"dv_ilms20", "dv_ilms21", "dv_ilms22" };
+		std::vector<std::pair<const char*, double>> out = { { "dv_space", ictcp ? 1.0 : 0.0 } };
+		if (!ictcp)
+			return out;
+		double m[3][3];
+		const double r[2] = { prim ? prim->red.x : 0.708, prim ? prim->red.y : 0.292 };
+		const double g[2] = { prim ? prim->green.x : 0.170, prim ? prim->green.y : 0.797 };
+		const double b[2] = { prim ? prim->blue.x : 0.131, prim ? prim->blue.y : 0.046 };
+		const double w[2] = { prim ? prim->white.x : 0.3127, prim ? prim->white.y : 0.3290 };
+		OutputToLms(r, g, b, w, m);
+		double mi[3][3];
+		Invert(m, mi);   // passed in, not inverted per pixel (audit 2026-10-24)
+		for (int k = 0; k < 9; ++k)
+			out.emplace_back(names[k], m[k / 3][k % 3]);
+		for (int k = 0; k < 9; ++k)
+			out.emplace_back(inverse[k], mi[k / 3][k % 3]);
+		return out;
+	}
+
+	void ToneSwitch::Apply(pl_color_map_params& params, const pl_tone_map_function* want)
+	{
+		if (!m_overridden || params.tone_mapping_function != m_applied)
+			m_configured = params.tone_mapping_function;
+		if (want)
+		{
+			params.tone_mapping_function = want;
+			m_applied = want;
+			m_overridden = true;
+		}
+		else if (m_overridden)
+		{
+			params.tone_mapping_function = m_configured;
+			m_overridden = false;
+		}
+	}
+
+	const pl_tone_map_function& Function()
+	{
+		static pl_tone_map_function f = []() {
+			pl_tone_map_function g = {};
+			g.name = "vp-dolby-style";
+			g.description = "VP Dolby-style DV curve (ST 2094-10 Annex B form in PQ, L1-driven; approximation)";
+			g.scaling = PL_HDR_PQ;
+			g.map = MapLut;
+			return g;
+		}();
+		return f;
+	}
+}
+
+namespace DmCurve
+{
+	const std::vector<size_t>& Candidates()
+	{
+		static const std::vector<size_t> c = { 256, 512, 1024, 2048, 4096 };
+		return c;
+	}
+
+	double LutInterpolationError(const DvDolbyStyle::Curve& c, size_t size)
+	{
+		if (c.identity || size < 2 || !(c.sMax > c.sMin))
+			return 0.0;
+		std::vector<double> lut(size);
+		const double span = c.sMax - c.sMin;
+		for (size_t i = 0; i < size; ++i)
+			lut[i] = c.Map(c.sMin + span * static_cast<double>(i) / static_cast<double>(size - 1));
+		const long first = static_cast<long>(std::ceil(c.sMin * kCodeScale));
+		const long last = static_cast<long>(std::floor(c.sMax * kCodeScale));
+		double worst = 0.0;
+		for (long code = first; code <= last; ++code)
+		{
+			const double x = static_cast<double>(code) / kCodeScale;
+			double pos = (x - c.sMin) / span * static_cast<double>(size - 1);
+			if (pos < 0.0) pos = 0.0;
+			size_t i = static_cast<size_t>(pos);
+			if (i >= size - 1) i = size - 2;
+			const double f = pos - static_cast<double>(i);
+			const double interpolated = lut[i] + (lut[i + 1] - lut[i]) * f;
+			worst = (std::max)(worst, std::fabs(interpolated - c.Map(x)) * kCodeScale);
+		}
+		return worst;
+	}
+
+	LutChoice ChooseLutSize(const DvDolbyStyle::Curve& c, double maxErrorCodes)
+	{
+		LutChoice r;
+		if (c.identity || !(c.sMax > c.sMin))
+			return r;
+		for (size_t size : Candidates())
+		{
+			r.size = size;
+			r.errorCodes = LutInterpolationError(c, size);
+			if (r.errorCodes <= maxErrorCodes)
+				return r;
+		}
+		r.withinBudget = false;
+		return r;
+	}
+
+	Recovery RecoveryFromNeed(const SourceIdentity::QualityView& view, double configured, int msWeight)
+	{
+		Recovery r;
+		r.status = SourceIdentity::ConsumerStatus(view, SourceIdentity::QualityConsumer::ContrastRecovery);
+		r.needed = SourceIdentity::ContrastRecoveryActive(view);
+		r.value = r.needed ? configured : 0.0;
+		bool scaledNeeded = true;
+		double scaled = r.value;
+		if (r.needed && ValidMsWeight(msWeight) && DvFidelity::ScaleContrastRecovery(msWeight, r.value, scaledNeeded, scaled))
+			r.value = scaled;
+		return r;
+	}
+
+	void MapSwitch::Apply(pl_color_map_params& params, bool active, size_t lutSize, bool setRecovery, double recovery)
+	{
+		if (!m_overridden || params.lut_size != m_appliedLut)
+			m_configuredLut = params.lut_size;
+		if (!m_overridden || params.contrast_recovery != m_appliedRecovery)
+			m_configuredRecovery = params.contrast_recovery;
+		if (active)
+		{
+			// W23-NEON-M2: restore configured baseline whenever lutSize == 0 or !setRecovery so a
+			// previous non-identity scene's override never leaks into an identity / unmeasured scene.
+			params.lut_size = lutSize > 0 ? static_cast<decltype(params.lut_size)>(lutSize) : m_configuredLut;
+			params.contrast_recovery = setRecovery ? static_cast<decltype(params.contrast_recovery)>(recovery) : m_configuredRecovery;
+			m_appliedLut = params.lut_size;
+			m_appliedRecovery = params.contrast_recovery;
+			m_overridden = true;
+		}
+		else if (m_overridden)
+		{
+			params.lut_size = m_configuredLut;
+			params.contrast_recovery = m_configuredRecovery;
+			m_overridden = false;
+		}
+	}
+
+	float MapSwitch::ConfiguredRecovery(const pl_color_map_params& params) const
+	{
+		return m_overridden && params.contrast_recovery == m_appliedRecovery ? m_configuredRecovery : params.contrast_recovery;
+	}
+}
+
+DvHostStage::DvHostStage(CustomHookChain::Loader loader, Engage engage, Release release)
+	: m_trimsHook(loader), m_dmPreHook(loader), m_appearanceHook(std::move(loader)), m_engage(std::move(engage)), m_release(std::move(release))
+{}
+
+void DvHostStage::PrepareDvFidelityFrame(pl_frame& renderImage, const DvHostFidelity::FrameInputs& in)
+{
+	m_fidelitySwitches = in.switches;
+	DvHostFidelity::PrepareDvFidelityFrame(m_fidelityFrame, renderImage, in);   // VPV-FALLBACK DV metadata switches (M3)
+	if (m_fidelityFrame.heldByTemporal)
+		m_engage("DV metadata switches", "held off while the temporal renderer (smooth motion / deinterlace) runs: "
+			+ DvHostFidelity::HeldSwitches(m_fidelitySwitches));
+	else
+		m_release("DV metadata switches");
+}
+
+bool DvHostStage::ApplyL5PeakDetectCrop(bool trustedAvail, int tL, int tT, int tR, int tB,
+	const VpvDolbyVisionMetadata* dm, int w, int h, pl_render_params& fp, const pl_rect2df* imageCrop)
+{
+	return DvHostFidelity::ApplyL5PeakDetectCrop(trustedAvail, tL, tT, tR, tB, dm, w, h,
+		m_fidelityFrame.peakDetectScratch, fp, imageCrop);
+}
+
+void DvHostStage::OnDvResyncRelatch(pl_renderer processingRenderer)
+{
+	m_lutKeyValid = false;
+	m_lastToneCurve = DvDolbyStyle::Curve();
+	m_toneSwitch.Reset();
+	m_mapSwitch.Reset();
+	DvHostFidelity::OnDvResyncRelatch(m_fidelityFrame, m_fidelitySwitch, processingRenderer);
+}
+
+void DvHostStage::OnTunnelState(bool tunnelActive, const VpvDolbyVisionMetadata* dm)
+{
+	std::string dvMetadataReason;
+	if (tunnelActive && dm && DvMetadataHold::FallbackReason(*dm, dvMetadataReason))
+		m_engage("DV metadata", dvMetadataReason);
+	else
+		m_release("DV metadata");
+	if (!tunnelActive)
+	{
+		m_release("Dolby Vision metadata");
+		m_release("Dolby Vision source range");
+		m_release("Dolby Vision scene metadata");
+		m_release("Dolby Vision trims");
+	}
+}
+
+bool DvHostStage::SyncContainer(bool dolbyVisionTunnel, const std::string& containerName, const std::string& dvDisplayMapping)
+{
+	const FallbackCatalog::Decision row = DmContainer::ContainerRow(dolbyVisionTunnel, containerName, dvDisplayMapping);
+	// VPV-FALLBACK DV display mapping: container
+	if (row.engaged) m_engage(row.id.c_str(), row.reason);
+	else m_release(row.id.c_str());
+	return DmContainer::VpMapping(dolbyVisionTunnel, containerName, dvDisplayMapping);
+}
+
+void DvHostStage::SyncCalibrationLut(const std::string& configuredStage, const std::string& resolvedStage, bool lutThisFrame)
+{
+	const FallbackCatalog::Decision row = DmContainer::LutRow(configuredStage, resolvedStage, lutThisFrame);
+	// VPV-FALLBACK calibration LUT: display mapping
+	if (row.engaged) m_engage(row.id.c_str(), row.reason);
+	else m_release(row.id.c_str());
+}
+
+std::string DvHostStage::IngressSuffix(const VpvDolbyVisionMetadata& dm) const
+{
+	const std::string fidelity = DvHostFidelity::StatusText(m_fidelitySwitches, m_fidelityFrame, m_fidelitySwitch);
+	return "; " + m_trimsStatus + "; " + m_toneStatus + DvMetadataHold::StatusSuffix(dm) +
+		DvTunnelPolicy::DebandStatus(m_debandSkipped, m_vpDebandSkipped) + (fidelity.empty() ? std::string() : "; " + fidelity);
+}
+
+bool DvHostStage::SkipVpDeband(bool dolbyVisionPicture, bool vpDebandOn, std::string& debandState)
+{
+	m_vpDebandSkipped = DvTunnelPolicy::SkipVpDeband(dolbyVisionPicture, vpDebandOn);
+	if (m_vpDebandSkipped)
+	{
+		debandState = "VP deband: off on Dolby Vision tunnel pictures (12-bit opponent planes before the decode)";
+		m_engage("VP deband", "off on the DV tunnel planes (no deband after decode yet)");
+	}
+	else
+		m_release("VP deband");
+	return m_vpDebandSkipped;
+}
+
+bool DvHostStage::SkipPlaneDeband(bool tunnelFixes, bool dolbyVisionPicture, bool debandRequested)
+{
+	m_debandSkipped = tunnelFixes && DvTunnelPolicy::SkipPlaneDeband(dolbyVisionPicture) && debandRequested;
+	if (m_debandSkipped)
+	{
+		if (!m_debandSkipLogged)
+			DebugLog::Log("libplacebo deband: off on Dolby Vision tunnel pictures (12-bit opponent planes before the decode; DvTunnelPolicy.h)");
+		m_debandSkipLogged = true;
+	}
+	return m_debandSkipped;
+}
+
+void DvHostStage::ReleaseHooks()
+{
+	m_trimsHook.Clear();
+	m_trimsConfigured = false;
+	m_dmPreHook.Clear();
+	m_dmPreConfigured = false;
+	m_appearanceHook.Clear();
+	m_appearanceConfigured = false;
+	m_appearanceLut.Release();
+	m_trimsShaderMissing = false;
+}
+
+void DvHostStage::ResetParameterSwitches()
+{
+	m_toneSwitch.Reset();
+	m_mapSwitch.Reset();
+	DvHostFidelity::ResetColorMapSwitch(m_fidelitySwitch);
+}
+
+void DvHostStage::SyncProjectionEpoch(uint64_t epoch)
+{
+	if (epoch != m_lastProjectionEpoch) {
+		m_lastProjectionEpoch = epoch;
+		ResetParameterSwitches();
+	}
+}
+
+const DmPreDeband::Decision& DvHostStage::PrepareDmPreDeband(const DmPreDeband::Inputs& in, const CustomHookChain::TemplateValues& hookTemplates)
+{
+	m_dmPreDecision = DmPreDeband::Decide(in);
+	if (m_dmPreDecision.active) {
+		if (!m_dmPreConfigured) {
+			ConfiguredShaderRule r;
+			r.name = "vp_dm_pre_deband";
+			r.filename = "vp_dm_pre_deband.glsl";
+			m_dmPreHook.Configure({ r });
+			m_dmPreConfigured = true;
+		}
+		m_dmPreHook.Ensure(hookTemplates);
+	}
+	return m_dmPreDecision;
+}
+
+void DvHostStage::FinishDmPreDeband(size_t collected)
+{
+	const bool missing = m_dmPreDecision.active && collected == 0;
+	const FallbackCatalog::Decision fb = FallbackCatalog::DvPostDecodeDeband(m_dmPreDecision.fallbackEngaged || missing,
+		missing ? "shaders\\vp_dm_pre_deband.glsl did not load" : m_dmPreDecision.reason);
+	if (fb.engaged) m_engage(fb.id.c_str(), fb.reason); // VPV-FALLBACK DV deband
+	else m_release(fb.id.c_str());
+	m_dmPreStatus = missing ? "DV deband: off (shaders\\vp_dm_pre_deband.glsl did not load)" : m_dmPreDecision.status;
+	if (m_dmPreStatus != m_dmPreLogged) {
+		m_dmPreLogged = m_dmPreStatus;
+		DebugLog::Log("%s", m_dmPreStatus.c_str());
+	}
+}
+
+const DvTrimSelection::Selection* DvHostStage::TakeTrimsSelection()
+{
+	return std::exchange(m_trimsEvaluated, false) ? &m_trimsSelection : nullptr;
+}
+
+std::string DvHostStage::AppearanceStatusShown() const
+{
+	std::lock_guard<std::mutex> guard(m_appearanceShownMutex);
+	return m_appearanceShown;
+}
+
+const AppearanceStage::Decision& DvHostStage::PrepareAppearance(AppearanceStage::Inputs in, const CustomHookChain::TemplateValues& hookTemplates,
+	uint64_t displayedCuts, pl_gpu gpu, bool dvSceneRefresh)
+{
+	in.atCut = (displayedCuts != m_cutsSeen) || dvSceneRefresh;
+	m_cutsSeen = displayedCuts;
+	m_appearanceDecision = AppearanceStage::Decide(in, m_roomSmoother);
+	if (m_appearanceDecision.active)
+	{
+		if (!m_appearanceConfigured) {
+			ConfiguredShaderRule rule;
+			rule.name = "vp_cam16_appearance";
+			rule.filename = "vp_cam16_appearance.glsl";
+			m_appearanceHook.Configure({ rule });
+			m_appearanceConfigured = true;
+		}
+		m_appearanceHook.Ensure(hookTemplates);
+		if (gpu) m_appearanceLut.Ensure(gpu, m_appearanceDecision.parameters);
+	}
+	m_appearanceWanted = in.on;
+	return m_appearanceDecision;
+}
+
+void DvHostStage::FinishAppearance(size_t collected)
+{
+	const bool shaderMissing = m_appearanceDecision.active && collected == 0;
+	auto sync = [this](const FallbackCatalog::Decision& d) {
+		if (d.engaged) m_engage(d.id.c_str(), d.reason);
+		else m_release(d.id.c_str());
+	};
+	const bool live = m_appearanceDecision.active && !shaderMissing;
+	const RoomLight::Resolved& room = m_appearanceDecision.room;
+	// VPV-FALLBACK Colour appearance
+	sync(FallbackCatalog::AppearanceShader(shaderMissing));
+	// VPV-FALLBACK room light sensor
+	sync(FallbackCatalog::RoomLightSensor(live && room.sensorHeld, live && room.sensorDecaying, live && room.sensorMissing));
+	// VPV-FALLBACK appearance: L11 reference mode / calibration LUT / output transfer / 3D LUT
+	sync(FallbackCatalog::AppearanceL11Reference(m_appearanceWanted && m_appearanceDecision.l11Ignored));
+	sync(FallbackCatalog::AppearanceCalibrationLut(m_appearanceWanted && m_appearanceDecision.lutConflict));
+	sync(FallbackCatalog::AppearanceOutputTransfer(m_appearanceWanted && m_appearanceDecision.transferUnsupported));   // VPV-FALLBACK appearance: output transfer
+	const std::string& lutFb = m_appearanceLut.LastFallbackReason(); // VPV-FALLBACK appearance: 3D LUT
+	const bool lutFallback = live && !lutFb.empty();
+	sync(FallbackCatalog::AppearanceLut(lutFallback, lutFb));
+	if (shaderMissing)
+		m_appearanceStatus = "appearance: shader missing (shaders\\vp_cam16_appearance.glsl did not load)";
+	else if (m_appearanceWanted)
+	{
+		m_appearanceStatus = lutFallback
+			? m_appearanceDecision.status + " [analytic fallback: " + lutFb + "]"
+			: m_appearanceDecision.status;
+	}
+	else
+		m_appearanceStatus = "appearance: off";
+	if (m_appearanceStatus != m_appearanceLogged)   // on change only
+	{
+		{
+			std::lock_guard<std::mutex> guard(m_appearanceShownMutex);
+			m_appearanceShown = m_appearanceStatus;
+		}
+		m_appearanceLogged = m_appearanceStatus;
+		DebugLog::Log("%s%s", m_appearanceStatus.c_str(), m_appearanceWanted ? " (replaces the gamma boost and saturation steps)" : "");
+	}
+}
+
+void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& colorMapParams,
+	const CustomHookChain::TemplateValues& hookTemplates, bool& trimsWanted, ParameterList& trimsParams)
+{
+	m_pending = Pending();
+	m_trimsWillRun = false;
+	m_trimsSaturationGain = 1.0;
+	m_trimAuthoredTargetNits = 0.0;
+	trimsWanted = false; // GEM-016: the caller may hand in last frame's buffer (TrimsParameterBuffer)
+	trimsParams.clear();
+	m_pending.trims = f.trims;
+	m_pending.trimsStageRuns = f.trimsStageRuns;   // GEM-004 part 2 (AMEND: the dm_trims slot, CF-1 P3)
+	if (!f.trims)
+		m_trimsShaderMissing = false;   // GEM-009 (Gemini SHOULD-4, as written): dv_trims off clears the missing-shader flag
+	m_pending.lut = f.target.lut != nullptr;
+	m_pending.dm = f.dm;
+	m_pending.dvFidelity = f.dvFidelity;
+	m_pending.libplaceboCurve = f.libplaceboCurve;
+	const pl_frame& renderImage = f.image;
+	const pl_frame& target = f.target;
+	const bool dvToneDolby = f.colourStageRuns &&
+		DvDolbyStyle::ParseMode(f.toneMappingMode) == DvDolbyStyle::Mode::DolbyStyle;
+	const bool dvTonePicture = renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION && f.dm && f.dm->valid;
+	m_pending.dvTonePicture = dvTonePicture;
+	const std::string dvToneFallback = DvDolbyStyle::CannotRun(dvToneDolby && dvTonePicture, target.lut != nullptr,
+		target.color.transfer, f.colourStageRuns, f.trims && m_trimsShaderMissing);
+	m_toneDolbyRunning = dvToneDolby && dvTonePicture && dvToneFallback.empty();
+	m_fidelityFrame.ictcpHueNeedsDolbyStyle = m_fidelitySwitches.ictcpHue && dvTonePicture && !m_toneDolbyRunning;
+	// CF1-FIN SHOULD A: a DV picture whose VP display mapping (the trims or the Dolby-style curve) wants to run: both stop
+	// with libplacebo's LUT before them, so calibration_lut_stage auto takes the VP stage for them (from the next frame).
+	m_dmWantsLutAfter = dvTonePicture && ((f.trims && f.trimsStageRuns) || dvToneDolby);
+	const pl_tone_map_function* toneFn = nullptr;
+	if (m_toneDolbyRunning)
+		toneFn = &DvDolbyStyle::Function();
+	else if (!dvToneFallback.empty())
+		toneFn = &pl_tone_map_bt2390;
+	m_toneSwitch.Apply(colorMapParams, toneFn);
+	pl_color_space display = target.color;
+	pl_color_space_infer(&display);
+	const DvFidelity::GamutClass displayGamut = DvHostFidelity::GamutFromPlPrimaries(display.primaries);
+	DvTrimSelection::Selection preSelection;
+	const bool hasPreSelection = dvTonePicture && (m_toneDolbyRunning || f.trims);
+	if (hasPreSelection)
+		preSelection = DvTrimSelection::Select(*f.dm, display.hdr.max_luma, displayGamut, f.dvFidelity, &m_fidelitySwitches);
+	// CF-1 P4 (DmCurve.h): the tone LUT size from the interpolation measurement and the contrast recovery from the P14 need
+	// (+ T1.5 ms_weight), Dolby-style DV pictures only; everything else gets the configured values back (Original = Bill).
+	{
+		DmCurve::LutChoice lutChoice;
+		if (m_toneDolbyRunning)
+		{
+			// W23-DV-M2: infer src & screen together via pl_color_space_infer_map so ChooseLutSize hashes
+			// the exact inferred src.min_luma / max_luma that libplacebo hands to DvDolbyStyle::MapLut.
+			pl_color_space srcSpace = renderImage.color;
+			pl_color_space screen = target.color;
+			pl_color_space_infer_map(&srcSpace, &screen);
+			const pl_hdr_metadata& src = srcSpace.hdr;
+			// W23-DV-M2: the inferred src.min_luma MapLut sees (its PL_COLOR_HDR_BLACK floor = 0 only with dv_l3_scene_min).
+			const double sMin = (m_fidelitySwitches.l3SceneMin && src.min_luma <= PL_COLOR_HDR_BLACK) ? 0.0 : DvMath::PqFromNits(src.min_luma);
+			const double sMax = src.max_pq_y > 0.0f ? src.max_pq_y : DvMath::PqFromNits(src.max_luma);
+			const double key[5] = { sMin, src.avg_pq_y, sMax,
+				DvMath::PqFromNits(screen.hdr.min_luma), DvMath::PqFromNits(screen.hdr.max_luma) };
+			if (!m_lutKeyValid || !std::equal(key, key + 5, m_lutKey))
+			{
+				std::copy(key, key + 5, m_lutKey);
+				m_lutKeyValid = true;
+				m_lastToneCurve = DvDolbyStyle::Build(key[0], key[1], key[2], key[3], key[4]);
+				m_lutChoice = DmCurve::ChooseLutSize(m_lastToneCurve);
+			}
+			lutChoice = m_lutChoice;
+		}
+		DmCurve::Recovery recovery;
+		// R2-FIX-DVFID H5: the P14 need decides (CF-1 P4); dv_ms_weight may only lower it; no view = configured (base).
+		const int dvMsWeight = (m_fidelitySwitches.msWeight && hasPreSelection && preSelection.level != DvTrimSelection::Level::None)
+			? preSelection.msWeight : DmCurve::kMsWeightUnspecified;
+		const bool useRecovery = m_toneDolbyRunning && f.quality != nullptr;
+		if (useRecovery)
+			recovery = DmCurve::RecoveryFromNeed(*f.quality, m_mapSwitch.ConfiguredRecovery(colorMapParams), dvMsWeight);
+		m_mapSwitch.Apply(colorMapParams, m_toneDolbyRunning, lutChoice.size, useRecovery, recovery.value);
+		m_recoveryStatus = recovery.status;
+		m_lutStatus = m_toneDolbyRunning && lutChoice.size > 0 && !lutChoice.withinBudget ?
+			"DV tone LUT: largest size misses the interpolation budget" : std::string();
+		if (!m_recoveryStatus.empty())
+			m_engage("DV contrast recovery", m_recoveryStatus);
+		else
+			m_release("DV contrast recovery");
+		if (!m_lutStatus.empty())
+			m_engage("DV tone LUT", m_lutStatus);
+		else
+			m_release("DV tone LUT");
+	}
+	// T1.1: CIE_Y on valid L1 (dv_l1_cie_y); beta dolby_style + dv_l1_authority: dynamic_target / film_strength. Off / held = configured.
+	const bool dvL1Valid = dvTonePicture && f.colourStageRuns && !m_fidelityFrame.heldByTemporal &&
+		DvSignalLevels::ComputeEffectiveL1(*f.dm, m_fidelitySwitches.l3SceneMin ? f.dvFidelity : nullptr).valid;
+	DvHostFidelity::ApplyColorMapSwitch(m_fidelitySwitch, colorMapParams,
+		m_fidelitySwitches.l1CieY && dvL1Valid,
+		m_fidelitySwitches.l1Authority && m_toneDolbyRunning && !m_fidelityFrame.heldByTemporal);
+	if (!dvToneFallback.empty())
+		m_engage("DV tone mapping", dvToneFallback + ": " + DvDolbyStyle::FallbackName(f.trims));
+	else
+		m_release("DV tone mapping");
+	// Audit 7: libplacebo's input_avg / input_max for the curve come from L1 via hdr.avg_pq_y / max_pq_y.
+	const bool dvToneL1Missing = m_toneDolbyRunning && !(renderImage.color.hdr.max_pq_y > 0.0f && renderImage.color.hdr.avg_pq_y > 0.0f);
+	// No silent fallbacks (ADR-0001; N3 fallback coverage, C4 chkfix): the curve running on mid-range scene values is
+	// listed under "Fallbacks engaged" while it lasts, not only logged. It is its own entry: it also covers L1 values of
+	// zero, which the host's "Dolby Vision scene metadata" entry (no L1 at all) does not. Never on the Original pathway
+	// or with the slot off (m_toneDolbyRunning needs colourStageRuns).
+	if (dvToneL1Missing)
+		m_engage("DV tone mapping scene values", "L1 missing: the Dolby-style curve uses mid-range scene values");
+	else
+		m_release("DV tone mapping scene values");
+	if (m_toneDolbyRunning && static_cast<int>(dvToneL1Missing) != m_toneL1Logged)
+	{
+		m_toneL1Logged = dvToneL1Missing ? 1 : 0;
+		// VPV-FALLBACK DV tone mapping scene values (engaged above)
+		DebugLog::Log("DV tone mapping (Dolby-style): libplacebo %s the scene values (hdr.max_pq_y=%.4f avg_pq_y=%.4f)%s", dvToneL1Missing ? "does NOT receive" : "receives",
+			renderImage.color.hdr.max_pq_y, renderImage.color.hdr.avg_pq_y, dvToneL1Missing ? "; L1 missing -> mid-range fallback" : "");
+	}
+	m_toneStatus = DvDolbyStyle::StatusText(dvToneDolby ? DvDolbyStyle::Mode::DolbyStyle : DvDolbyStyle::Mode::Libplacebo,
+		m_toneDolbyRunning, f.libplaceboCurve, dvToneFallback, f.trims, dvToneL1Missing);
+	if (f.trims || !m_trimsLogged.empty())
+	{
+		m_pending.ran = true;
+		std::string state;
+		const bool dvPicture = state.empty() && renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION &&
+			f.dm && f.dm->valid;
+		const ExtendedRange::OutputTransfer trimsTrc = ExtendedRange::DescribeOutputTransfer(target.color);
+		const bool pq = trimsTrc.pq, gammaSignal = trimsTrc.supported && !trimsTrc.pq;
+		std::string params;
+		DvTrimSelection::Selection selection;   // feat/dv-l8: L8, else L2, else none
+		if (!f.trims || !f.trimsStageRuns)
+			state = "off";
+		else if (!dvPicture)
+			state = "idle (no Dolby Vision picture with DM)";
+		else if (target.lut)
+			state = "off with a calibration LUT (it would act after the LUT)";
+		else if (!pq && !gammaSignal)
+			state = "off for this output transfer (PQ, gamma, BT.1886 or sRGB outputs only)";
+		else
+		{
+			selection = hasPreSelection ? preSelection : DvTrimSelection::Select(*f.dm, display.hdr.max_luma, displayGamut, f.dvFidelity, &m_fidelitySwitches);
+			m_trimsSelection = selection;
+			m_trimsEvaluated = true;
+			m_trimsTargetNits = display.hdr.max_luma;
+			if (!selection.apply)
+				state = std::string("neutral: ") + selection.reason;
+			else
+			{
+				if (!m_trimsConfigured) {
+					ConfiguredShaderRule rule;
+					rule.name = "dv_trims";
+					rule.filename = "DV trims.glsl";
+					m_trimsHook.Configure({ rule });
+					m_trimsConfigured = true;
+				}
+				m_trimsHook.Ensure(hookTemplates);
+				const bool trimsLoaded = m_trimsHook.SubmittedCount(false) > 0;
+				m_trimsWillRun = trimsLoaded; // S2-M1 / FIX1 SHOULD 2
+				m_trimsSaturationGain = trimsLoaded ? DvTrimSelection::PeakSaturationGain(selection.params) : 1.0;
+				m_trimAuthoredTargetNits = trimsLoaded ? selection.targetMaxNits : 0.0;   // W23-DV-H1
+				// Review C4 / GEM-016: cached output primaries luminance weights + ICtCp matrices and shader parameters.
+				DvHostFidelity::RefreshPrimariesCache(m_primariesCache, display.primaries, m_toneDolbyRunning);
+				trimsWanted = true;
+				DvHostFidelity::TrimsFrameParams tfp;
+				tfp.extParams = &selection.params;
+				tfp.primaries = &m_primariesCache;
+				tfp.pq = pq;
+				tfp.outputGamma = f.outputGamma;
+				tfp.trcKind = trimsTrc.kind;
+				tfp.trcParam = trimsTrc.param;
+				tfp.peakNits = display.hdr.max_luma;
+				tfp.toneChroma = m_fidelitySwitches.toneChroma;
+				tfp.toneDolbyRunning = m_toneDolbyRunning;
+				tfp.toneCurve = (m_fidelitySwitches.toneChroma && m_toneDolbyRunning)
+					? m_lastToneCurve.ToToneCurveParams() : DvFidelity::ToneCurveParams();
+				tfp.ictcpHue = m_fidelitySwitches.ictcpHue;
+				DvHostFidelity::AppendTrimsFrameParams(tfp, trimsParams);
+				m_pending.collect = true;   // state and params once the segment has collected
+			}
+		}
+		m_pending.state = state;
+		m_pending.params = params;
+		m_pending.selection = selection;
+		m_pending.dvPicture = dvPicture;
+		m_pending.pq = pq;
+		m_pending.gammaSignal = gammaSignal;
+		m_pending.peak = display.hdr.max_luma;
+	}
+	// The comparison capture runs in the host through the WP-17 adapter (TakeTrimsSelection).
+}
+
+void DvHostStage::FinishTrims(size_t collected)
+{
+	const Pending& p = m_pending;
+	// Audit M-3 (2026-10-25): the reference conditions (curve, L6 / L0 mastering, L9, L11, the
+	// trims when they ran) for EVERY DV picture with DM - the CAM16 stage needs them with or
+	// without dv_trims.
+	if (p.dvTonePicture) {
+		m_referenceConditions = DvDolbyStyle::Conditions(*p.dm, p.selection, m_toneDolbyRunning, p.libplaceboCurve, p.selection.l8FromExtension ? p.dvFidelity : nullptr);
+		if (!m_trimsWillRun || (p.collect && collected == 0)) m_referenceConditions.trimApplied = false;
+	} else m_referenceConditions = DvDolbyStyle::ReferenceConditions(); // no DV reference after DV -> HDR10 (bug hunt 37 S10)
+	if (!p.ran)
+		return;
+	std::string state = p.state;
+	std::string params = p.params;
+	const DvTrimSelection::Selection& selection = p.selection;
+	const bool dvPicture = p.dvPicture, pq = p.pq, gammaSignal = p.gammaSignal, lut = p.lut, trims = p.trims;
+	if (p.collect)
+	{
+		state = collected == 0 ? "NOT applied (shaders\\DV trims.glsl did not load)" :
+			std::string("active: ") + selection.reason;
+		if (collected > 0)
+			params = DvTrimSelection::Describe(selection);
+	}
+	{
+		// test/dv-synthetic 2026-10-24 (no silent fallbacks): dv_trims on, a DV picture with DM,
+		// but the trim cannot act (a calibration LUT, an unsupported output transfer, the shader
+		// missing): listed. Neutral (no L2 for this picture) is the trims' own answer, not a fallback.
+		// GEM-004 (Gemini MUST-4 part 2, AMEND): the dm_trims slot switched off is OFF, not a fallback (F-12).
+		const bool trimsEffective = p.trims && p.trimsStageRuns;
+		m_trimsStatus = DvTrimSelection::StatusText(trimsEffective, selection);
+		m_trimsShaderMissing = state.compare(0, 11, "NOT applied") == 0;
+		// Audit 5: L8 present but every L8 target unknown and no L2: nothing applies - listed too.
+		const bool dvTrimsUnknownTargets = dvPicture && selection.level == DvTrimSelection::Level::None && selection.l8Unresolved > 0;
+		if (trimsEffective && dvPicture &&
+			(lut || (!pq && !gammaSignal) || m_trimsShaderMissing || dvTrimsUnknownTargets))
+			m_engage("Dolby Vision trims", dvTrimsUnknownTargets && !lut && (pq || gammaSignal) && !m_trimsShaderMissing ?
+				"L8 trims present but every L8 target is unknown (no L10, not a known preset) and no L2: none applied" : state);
+		else
+			m_release("Dolby Vision trims");
+		// Review S5: the reason on change; the parameters (they follow the
+		// scene) at most every 10 s, and only when they changed.
+		if (state != m_trimsLogged)
+		{
+			m_trimsLogged = trims ? state : std::string();
+			DebugLog::Log("Dolby Vision trims (non-certified): %s (display peak %.1f nits)", state.c_str(),
+				static_cast<double>(p.peak));
+		}
+		const ULONGLONG trimsNow = GetTickCount64();
+		if (!params.empty() && params != m_trimsParamsLogged &&
+			(m_trimsParamsTick == 0 || trimsNow - m_trimsParamsTick >= 10000))
+		{
+			m_trimsParamsLogged = params;
+			m_trimsParamsTick = trimsNow;
+			DebugLog::Log("Dolby Vision trims (non-certified): %s", params.c_str());
+		}
+	}
+}

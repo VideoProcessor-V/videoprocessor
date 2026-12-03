@@ -16,6 +16,7 @@
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/Products.h>
+#include <VP-V/core/VpvGpuPassPl.h>
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/core/hub/HostSlots.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
@@ -127,40 +128,12 @@ namespace Vpv
 			// One compute pass: `body` over `in` (sampled, clamp, nearest) into `dst` (storage r32f).
 			inline bool BandPass(const VpSkeleton::OwnerFillRequest& req, pl_tex in, pl_tex dst, const std::string& header, const char* body, const char* name)
 			{
-				const pl_dispatch dispatch = static_cast<pl_dispatch>(req.gpu->Dispatch());
-				pl_shader_desc desc[2]{};
-				desc[0].desc.name = "bm_src";
-				desc[0].desc.type = PL_DESC_SAMPLED_TEX;
-				desc[0].binding.object = in;
-				desc[0].binding.address_mode = PL_TEX_ADDRESS_CLAMP;
-				desc[0].binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
-				desc[1].desc.name = "bm_out";
-				desc[1].desc.type = PL_DESC_STORAGE_IMG;
-				desc[1].desc.access = PL_DESC_ACCESS_WRITEONLY;
-				desc[1].binding.object = dst;
-				pl_custom_shader custom{};
-				custom.description = name;
-				custom.header = header.c_str();
-				custom.body = body;
-				custom.input = PL_SHADER_SIG_NONE;
-				custom.output = PL_SHADER_SIG_NONE;
-				custom.descriptors = desc;
-				custom.num_descriptors = 2;
-				custom.compute = true;
-				custom.compute_group_size[0] = 16;
-				custom.compute_group_size[1] = 16;
-				pl_shader sh = pl_dispatch_begin(dispatch);
-				if (!pl_shader_custom(sh, &custom))
-				{
-					pl_dispatch_abort(dispatch, &sh);
-					return false;
-				}
-				pl_dispatch_compute_params compute{};
-				compute.shader = &sh;
-				compute.dispatch_size[0] = (dst->params.w + 15) / 16;
-				compute.dispatch_size[1] = (dst->params.h + 15) / 16;
-				compute.dispatch_size[2] = 1;
-				return pl_dispatch_compute(dispatch, &compute);
+				const pl_shader_desc desc[2] = {
+					VpvGpu::Sampled("bm_src", in),
+					VpvGpu::Storage("bm_out", dst)
+				};
+				return VpvGpu::Pass(static_cast<pl_dispatch>(req.gpu->Dispatch()), name, header, body,
+					desc, 2, nullptr, 0, (dst->params.w + 15) / 16, (dst->params.h + 15) / 16, 0);
 			}
 		}
 

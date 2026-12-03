@@ -82,4 +82,19 @@
   <ItemGroup>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\tests\hooks\HookLayerConfigTests.cpp" />
   </ItemGroup>
+  <!-- Wave P2 (COL-02): extracted standalone config implementation units -->
+  <ItemGroup>
+    <ClCompile Include="..\VP-V\modules\output\calibration_lut\calibration\CalibrationConfig.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ObjectFileName>$(IntDir)CalibrationConfigStandalone.obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\colour\appearance\AmbientConfig.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ObjectFileName>$(IntDir)AmbientConfigStandalone.obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\colour\appearance\AmbientState.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ObjectFileName>$(IntDir)AmbientStateStandalone.obj</ObjectFileName>
+    </ClCompile>
+  </ItemGroup>
 </Project>

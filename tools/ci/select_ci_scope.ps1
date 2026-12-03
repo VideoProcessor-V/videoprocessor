@@ -107,14 +107,41 @@ foreach ($n in $projects.Keys) { $byPath[$projects[$n].path.ToLowerInvariant()] 
 foreach ($n in $projects.Keys) {
     $p = $projects[$n]
     [xml]$x = Get-Content $p.path -Raw
-    # M2 (H7): VP-V items of a Bill project live in src/VP-V/build/<project>.items.props (paths relative to the project).
+    # M2 (H7) + Wave P2 (COR-14): VP-V items live in src/VP-V/build/<project>.items.props (which may <Import> shared props).
     $itemsProps = Join-Path $root ('src\VP-V\build\' + ([IO.Path]::GetFileName($p.path) -replace '(\.vcxproj)+$', '') + '.items.props')
-    $docs = @($x)
-    if (Test-Path $itemsProps) { [xml]$propsXml = Get-Content $itemsProps -Raw; $docs += $propsXml }
-    foreach ($x in $docs) {
+    $docs = New-Object System.Collections.Generic.List[object]
+    $docs.Add(@{ xml = $x; dir = $p.dir })
+    $propsQueue = New-Object System.Collections.Generic.Queue[string]
+    $seenProps = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    if (Test-Path $itemsProps) { $propsQueue.Enqueue([IO.Path]::GetFullPath($itemsProps)) }
+    while ($propsQueue.Count -gt 0) {
+        $pp = $propsQueue.Dequeue()
+        if (-not $seenProps.Add($pp) -or -not (Test-Path $pp)) { continue }
+        $ppDir = Split-Path $pp
+        [xml]$propsXml = Get-Content $pp -Raw
+        $docs.Add(@{ xml = $propsXml; dir = $ppDir })
+        foreach ($imp in $propsXml.SelectNodes("//*[local-name()='Import']")) {
+            $impProj = $imp.GetAttribute('Project')
+            if (-not $impProj) { continue }
+            $resolvedImp = $impProj.Replace('$(MSBuildThisFileDirectory)', ($ppDir + '\'))
+            if ($resolvedImp.Contains('$(')) { continue }
+            $impFull = if ([IO.Path]::IsPathRooted($resolvedImp)) { [IO.Path]::GetFullPath($resolvedImp) } else { [IO.Path]::GetFullPath((Join-Path $ppDir $resolvedImp)) }
+            if (Test-Path $impFull) { $propsQueue.Enqueue($impFull) }
+        }
+    }
+    foreach ($doc in $docs) {
+    $x = $doc.xml
+    $thisDir = $doc.dir
     foreach ($item in $x.SelectNodes("//*[local-name()='ClCompile' or local-name()='ClInclude' or local-name()='ResourceCompile' or local-name()='None' or local-name()='CustomBuild' or local-name()='Image' or local-name()='Text']")) {
         $inc = $item.GetAttribute('Include')
-        if (-not $inc -or $inc.Contains('$(') -or $inc.Contains('*')) { continue }
+        if (-not $inc -or $inc.Contains('*')) { continue }
+        if ($inc.Contains('$(MSBuildThisFileDirectory)')) {
+            $resolved = $inc.Replace('$(MSBuildThisFileDirectory)', ($thisDir + '\'))
+            if ($resolved.Contains('$(')) { continue }
+            [void]$p.files.Add([IO.Path]::GetFullPath($resolved))
+            continue
+        }
+        if ($inc.Contains('$(')) { continue }
         [void]$p.files.Add([IO.Path]::GetFullPath((Join-Path $p.dir $inc)))
     }
     foreach ($r in $x.SelectNodes("//*[local-name()='ProjectReference']")) {

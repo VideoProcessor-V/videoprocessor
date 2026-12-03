@@ -4,7 +4,7 @@
 
 #include <VP-V/core/ChromaSiting.h>
 #include <VP-V/core/LumaWeights.h>
-#include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
+#include <VP-V/core/VpvGpuPassPl.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
 #include <VP-V/modules/scaling/shared/MotionMapDispatch.h>
 
@@ -144,37 +144,25 @@ if (p.x < sz.x && p.y < sz.y) {
 		{
 			if (tex && tex->params.w == w && tex->params.h == h && tex->params.format == fmt)
 				return true;
-			pl_tex_params tp{};
-			tp.w = w;
-			tp.h = h;
-			tp.format = fmt;
-			tp.sampleable = true;
-			tp.storable = true;
-			tp.host_readable = (fmt->caps & PL_FMT_CAP_HOST_READABLE) != 0;
+			const pl_tex_params tp = VpvGpu::MakeStorablePlaneParams(w, h, fmt, true);
 			return pl_tex_recreate(gpu, &tex, &tp);
 		}
 
 		pl_fmt SelectBlendFormat(pl_gpu gpu, int components, bool preferFloat32, std::string& note)
 		{
 			const auto caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE);
-			auto findFloat = [&](int bits) -> pl_fmt {
-				pl_fmt f = pl_find_fmt(gpu, PL_FMT_FLOAT, components, bits, bits, caps);
-				if (!f && components == 3)
-					f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, bits, bits, caps);
-				return f;
-			};
 			if (preferFloat32)
 			{
-				if (pl_fmt f32 = findFloat(32))
+				if (pl_fmt f32 = VpvGpu::FindFormatWideningRgb(gpu, PL_FMT_FLOAT, components, 32, caps))
 					return f32;
-				if (pl_fmt f16 = findFloat(16))
+				if (pl_fmt f16 = VpvGpu::FindFormatWideningRgb(gpu, PL_FMT_FLOAT, components, 16, caps))
 				{
 					AppendNote(note, "route_4k blend: half float (32-bit float not storable)");
 					return f16;
 				}
 				return nullptr;
 			}
-			if (pl_fmt f16 = findFloat(16))
+			if (pl_fmt f16 = VpvGpu::FindFormatWideningRgb(gpu, PL_FMT_FLOAT, components, 16, caps))
 			{
 				AppendNote(note, "route_4k blend: half float (f16 requested)");
 				return f16;
@@ -392,8 +380,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		if (!gpu || !dispatch || !t.field || !t.frameTrust)
 			return false;
 		const int bw = t.field->params.w, bh = t.field->params.h;
-		const pl_fmt f32 = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
-			static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
+		const pl_fmt f32 = VpvGpu::FloatFormat(gpu, 4);
 		if (!f32)
 			return false;
 		// Check for geometry resize against any existing cached map.
@@ -420,12 +407,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		if (!motionState)
 		{
 			const float init[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-			pl_tex_params tp{};
-			tp.w = 1;
-			tp.h = 1;
-			tp.format = f32;
-			tp.sampleable = true;
-			tp.storable = true;
+			pl_tex_params tp = VpvGpu::MakeStorablePlaneParams(1, 1, f32);
 			tp.initial_data = init;
 			motionState = pl_tex_create(gpu, &tp);
 			if (!motionState)
@@ -633,50 +615,19 @@ if (p.x < sz.x && p.y < sz.y) {
 			tp.blit_dst = (cFmt->caps & PL_FMT_CAP_BLITTABLE) != 0;
 			if (!pl_tex_recreate(gpu, &cropClampTex[slot][planeIdx], &tp))
 				return false;
-			pl_shader_desc cDesc[2] = {};
-			cDesc[0].desc.name = "src_tex";
-			cDesc[0].desc.type = PL_DESC_SAMPLED_TEX;
-			cDesc[0].binding.object = inTex;
-			cDesc[0].binding.address_mode = PL_TEX_ADDRESS_CLAMP;
-			cDesc[0].binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
-			cDesc[1].desc.name = "dst_img";
-			cDesc[1].desc.type = PL_DESC_STORAGE_IMG;
-			cDesc[1].desc.access = PL_DESC_ACCESS_WRITEONLY;
-			cDesc[1].binding.object = cropClampTex[slot][planeIdx];
+			const pl_shader_desc cDesc[2] = {
+				VpvGpu::Sampled("src_tex", inTex),
+				VpvGpu::Storage("dst_img", cropClampTex[slot][planeIdx])
+			};
 			const int clampLo[2] = { ax0, ay0 };
 			const int clampHi[2] = { ax1 - 1, ay1 - 1 };
 			const pl_shader_var cVars[2] = {
 				{ pl_var_ivec2("clamp_lo"), clampLo, true },
 				{ pl_var_ivec2("clamp_hi"), clampHi, true }
 			};
-			pl_custom_shader cCustom{};
-			cCustom.description = "VideoProcessor 4K route: active crop edge clamp";
-			cCustom.body = CROP_CLAMP_BODY;
-			cCustom.input = PL_SHADER_SIG_NONE;
-			cCustom.output = PL_SHADER_SIG_NONE;
-			cCustom.descriptors = cDesc;
-			cCustom.num_descriptors = 2;
-			cCustom.variables = cVars;
-			cCustom.num_variables = 2;
-			cCustom.compute = true;
-			cCustom.compute_group_size[0] = 16;
-			cCustom.compute_group_size[1] = 16;
-			pl_shader sh = pl_dispatch_begin(dispatch);
-			if (!pl_shader_custom(sh, &cCustom))
-			{
-				if (sh) pl_dispatch_abort(dispatch, &sh);
+			if (!VpvGpu::Pass(dispatch, "VideoProcessor 4K route: active crop edge clamp", static_cast<const char*>(nullptr),
+				CROP_CLAMP_BODY, cDesc, 2, cVars, 2, (pw + 15) / 16, (ph + 15) / 16))
 				return false;
-			}
-			pl_dispatch_compute_params cp{};
-			cp.shader = &sh;
-			cp.dispatch_size[0] = (pw + 15) / 16;
-			cp.dispatch_size[1] = (ph + 15) / 16;
-			cp.dispatch_size[2] = 1;
-			if (!pl_dispatch_compute(dispatch, &cp))
-			{
-				if (sh) pl_dispatch_abort(dispatch, &sh);
-				return false;
-			}
 			clampedOut = cropClampTex[slot][planeIdx];
 			return true;
 		};
@@ -838,28 +789,12 @@ if (p.x < sz.x && p.y < sz.y) {
 				return fail("hybrid blend texture allocation failed");
 
 			std::vector<pl_shader_desc> desc;
-			auto addSampled = [&](const char* name, pl_tex tex) {
-				pl_shader_desc d{};
-				d.desc.name = name;
-				d.desc.type = PL_DESC_SAMPLED_TEX;
-				d.binding.object = tex;
-				d.binding.address_mode = PL_TEX_ADDRESS_CLAMP;
-				d.binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
-				desc.push_back(d);
-			};
-			addSampled("sharp_tex", sharpTex);
-			addSampled("safe_tex", safeTex);
-			{
-				pl_shader_desc d{};
-				d.desc.name = "dst_img";
-				d.desc.type = PL_DESC_STORAGE_IMG;
-				d.desc.access = PL_DESC_ACCESS_WRITEONLY;
-				d.binding.object = blendTex[slot];
-				desc.push_back(d);
-			}
-			if (hasLiveEdge) addSampled("edge_tex", terms.edgeTex);
-			if (hasLiveP10g) addSampled("p10g_tex", terms.p10gTex);
-			if (hasLiveMotion) addSampled("motion_tex", ActiveMotionMap());
+			desc.push_back(VpvGpu::Sampled("sharp_tex", sharpTex));
+			desc.push_back(VpvGpu::Sampled("safe_tex", safeTex));
+			desc.push_back(VpvGpu::Storage("dst_img", blendTex[slot]));
+			if (hasLiveEdge) desc.push_back(VpvGpu::Sampled("edge_tex", terms.edgeTex));
+			if (hasLiveP10g) desc.push_back(VpvGpu::Sampled("p10g_tex", terms.p10gTex));
+			if (hasLiveMotion) desc.push_back(VpvGpu::Sampled("motion_tex", ActiveMotionMap()));
 
 			// W23-NEON-M4: never classify single-plane packed YCbCr (e.g. AYUV/Y410) as RGB.
 			const int rgbLumaOnly = (lumaIn->params.format->num_components >= 3 &&
@@ -966,36 +901,13 @@ if (p.x < sz.x && p.y < sz.y) {
 				vars.push_back({ pl_var_float("motion_strength"), &motionStrength, true });
 			}
 
-			pl_custom_shader custom{};
-			custom.description = "VideoProcessor 4K route: hybrid luma blend";
-			custom.header = header.c_str();
-			custom.body = HYBRID_BLEND_BODY;
-			custom.input = PL_SHADER_SIG_NONE;
-			custom.output = PL_SHADER_SIG_NONE;
-			custom.descriptors = desc.data();
-			custom.num_descriptors = static_cast<int>(desc.size());
-			custom.variables = vars.data();
-			custom.num_variables = static_cast<int>(vars.size());
-			custom.compute = true;
-			custom.compute_group_size[0] = 16;
-			custom.compute_group_size[1] = 16;
-
-			pl_shader sh = pl_dispatch_begin(dispatch);
-			if (!pl_shader_custom(sh, &custom))
-			{
-				if (sh) pl_dispatch_abort(dispatch, &sh);
-				return fail("hybrid blend shader compilation failed");
-			}
-			pl_dispatch_compute_params cp{};
-			cp.shader = &sh;
-			cp.dispatch_size[0] = (dstW + 15) / 16;
-			cp.dispatch_size[1] = (dstH + 15) / 16;
-			cp.dispatch_size[2] = 1;
-			if (!pl_dispatch_compute(dispatch, &cp))
-			{
-				if (sh) pl_dispatch_abort(dispatch, &sh);
-				return fail("hybrid blend compute dispatch failed");
-			}
+			const VpvGpu::PassStatus blendStatus = VpvGpu::PassDetailed(dispatch,
+				"VideoProcessor 4K route: hybrid luma blend", header.c_str(), HYBRID_BLEND_BODY,
+				desc.data(), static_cast<int>(desc.size()), vars.data(), static_cast<int>(vars.size()),
+				(dstW + 15) / 16, (dstH + 15) / 16);
+			if (blendStatus != VpvGpu::PassStatus::Ok)
+				return fail(blendStatus == VpvGpu::PassStatus::DispatchFailed
+					? "hybrid blend compute dispatch failed" : "hybrid blend shader compilation failed");
 			lumaOut = blendTex[slot];
 		}
 		result.planes[0].texture = lumaOut;

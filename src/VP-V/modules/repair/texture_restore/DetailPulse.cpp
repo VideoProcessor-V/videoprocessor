@@ -2,7 +2,7 @@
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
 
 #include <VP-V/core/vprenderer/GrainPreserve.h>
-#include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
+#include <VP-V/core/VpvGpuPassPl.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h>
@@ -1019,49 +1019,17 @@ for (int q = 0; q < 4; q++) {
 			return s + ");\n    return w[i + " + radiusName + "];\n}\n";
 		}
 
-		pl_shader_desc Sampled(const char* name, pl_tex tex)
-		{
-			pl_shader_desc d{};
-			d.desc.name = name;
-			d.desc.type = PL_DESC_SAMPLED_TEX;
-			d.binding.object = tex;
-			d.binding.address_mode = PL_TEX_ADDRESS_CLAMP;
-			d.binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
-			return d;
-		}
-
-		pl_shader_desc Storage(const char* name, pl_tex tex, enum pl_desc_access access = PL_DESC_ACCESS_WRITEONLY)
-		{
-			pl_shader_desc d{};
-			d.desc.name = name;
-			d.desc.type = PL_DESC_STORAGE_IMG;
-			d.desc.access = access;
-			d.binding.object = tex;
-			return d;
-		}
-
-		pl_fmt StorableLike(pl_gpu gpu, pl_fmt like) { return VpvGpu::StorableLike(gpu, like); }
+		using VpvGpu::Sampled;
+		using VpvGpu::Storage;
+		using VpvGpu::StorableLike;
 
 		// 32-bit float, `components` or the next wider: the low band in codes needs fp32 (fp16
 		// would round it by a quarter of a 10-bit code), and the ring is read-write.
-		pl_fmt Float32(pl_gpu gpu, int components)
-		{
-			const auto caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE);
-			for (int n = components; n <= 4; ++n)
-				if (pl_fmt f = pl_find_fmt(gpu, PL_FMT_FLOAT, n, 32, 32, caps))
-					return f;
-			return nullptr;
-		}
+		pl_fmt Float32(pl_gpu gpu, int components) { return VpvGpu::FloatFormat(gpu, components, 32); }
 
 		bool Ensure(pl_gpu gpu, pl_tex& tex, int w, int h, pl_fmt fmt, bool blitSrc = false)
 		{
-			pl_tex_params tp{};
-			tp.w = w;
-			tp.h = h;
-			tp.format = fmt;
-			tp.sampleable = true;
-			tp.storable = true;
-			tp.blit_src = blitSrc;
+			const pl_tex_params tp = VpvGpu::MakeStorablePlaneParams(w, h, fmt, false, blitSrc);
 			return fmt && pl_tex_recreate(gpu, &tex, &tp);
 		}
 
@@ -1085,37 +1053,14 @@ for (int q = 0; q < 4; q++) {
 			const pl_shader_desc* desc, int numDesc, const pl_shader_var* vars, int numVars, size_t shmem, int groupsX, int groupsY,
 			int pass = -1)
 		{
-			pl_custom_shader custom{};
-			custom.description = description;
-			custom.header = header.c_str();
-			custom.body = body;
-			custom.input = PL_SHADER_SIG_NONE;
-			custom.output = PL_SHADER_SIG_NONE;
-			custom.descriptors = desc;
-			custom.num_descriptors = numDesc;
-			custom.variables = vars;
-			custom.num_variables = numVars;
-			custom.compute = true;
-			custom.compute_shmem = shmem;
-			custom.compute_group_size[0] = 16;
-			custom.compute_group_size[1] = 16;
-			pl_shader sh = pl_dispatch_begin(dispatch);
-			if (!pl_shader_custom(sh, &custom))
-			{
-				pl_dispatch_abort(dispatch, &sh);
-				return false;
-			}
-			pl_dispatch_compute_params compute{};
-			compute.shader = &sh;
-			compute.dispatch_size[0] = groupsX;
-			compute.dispatch_size[1] = groupsY;
-			compute.dispatch_size[2] = 1;
+			pl_timer timer = nullptr;
 			if (pass >= 0 && g_timers.gpu)
 			{
 				g_timers.Drain();
-				compute.timer = g_timers.timer[pass];
+				timer = g_timers.timer[pass];
 			}
-			return pl_dispatch_compute(dispatch, &compute);
+			return VpvGpu::Pass(dispatch, description, header, body, desc, numDesc, vars, numVars,
+				groupsX, groupsY, shmem, 16, 16, timer);
 		}
 
 		// The plane's geometry and band layout (the history belongs to one).
@@ -1224,13 +1169,9 @@ for (int q = 0; q < 4; q++) {
 			c.lowShmem = sizeof(float) * (lr * (lr + 1) + lr * (kLowTile + 1));
 			c.lowTilesX = (c.halfW + kLowTile - 1) / kLowTile;
 			c.lowTilesY = (c.halfH + kLowTile - 1) / kLowTile;
-			// One code of the signal in the plane texture's normalised units (VpDebander's).
-			const int sampleDepth = frame && frame->repr.bits.sample_depth > 0 ? frame->repr.bits.sample_depth : luma->params.format->component_depth[0];
-			const int shift = frame ? frame->repr.bits.bit_shift : 0;
+			// One code of the signal in the plane texture's normalised units (shared VpvGpu::CodeUnit).
 			const bool isFloat = luma->params.format->type == PL_FMT_FLOAT;
-			const double codeUnit = isFloat ?
-				1.0 / (std::pow(2.0, params.colorDepth) - 1.0) :
-				std::pow(2.0, shift) / (std::pow(2.0, sampleDepth) - 1.0);
+			const double codeUnit = VpvGpu::CodeUnit(luma, frame ? frame->repr.bits : pl_bit_encoding{}, params.colorDepth);
 			c.codeScale = static_cast<float>(1.0 / codeUnit);
 			int bounds[4];
 			c.pict = PictureBounds(params.picture, c.geometry.w, c.geometry.h, bounds);
@@ -1315,16 +1256,11 @@ for (int q = 0; q < 4; q++) {
 		bool EnsureRing(pl_gpu gpu, pl_tex& ring)
 		{
 			if (ring) return true;
-			pl_fmt f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
+			pl_fmt f = VpvGpu::FloatFormat(gpu, 4);
 			if (!f) return false;
 			// Row 0: the ring, the decision, the look-ahead. Row 1 (U7 v3 partial reset): each ring slot's fade keep^2.
 			std::string zero(sizeof(float) * 4 * (kRingSlots + 2) * 2, '\0');
-			pl_tex_params tp{};
-			tp.w = kRingSlots + 2;
-			tp.h = 2;
-			tp.format = f;
-			tp.sampleable = true;
-			tp.storable = true;
+			pl_tex_params tp = VpvGpu::MakeStorablePlaneParams(kRingSlots + 2, 2, f);
 			tp.initial_data = zero.data();
 			ring = pl_tex_create(gpu, &tp);
 			return ring != nullptr;

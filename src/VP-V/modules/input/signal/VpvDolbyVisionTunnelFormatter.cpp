@@ -7,6 +7,7 @@
 #include <CpuFeatures.h>
 #include <DolbyVisionTunnelInput.h>
 #include "VpvDolbyVisionTunnelFormatter.h"
+#include <VP-V/modules/input/signal/DvMpeg2Crc32.h>
 #include <VP-V/modules/input/signal/DvTunnelMetadataExtension.h>
 
 #include <array>
@@ -87,15 +88,7 @@ namespace
 	uint32_t PacketCrc(const uint8_t* bytes)
 	{
 		// ISO/IEC 13818-1 CRC-32, specified by ETSI for the 128-byte packet.
-		uint32_t crc = 0xFFFFFFFFU;
-		for (size_t i = 0; i < kPacketBytes; ++i)
-		{
-			crc ^= static_cast<uint32_t>(bytes[i]) << 24;
-			for (int bit = 0; bit < 8; ++bit)
-				crc = (crc & 0x80000000U) ?
-					(crc << 1) ^ 0x04C11DB7U : crc << 1;
-		}
-		return crc;
+		return DvMpeg2Crc32::Compute(bytes, kPacketBytes);
 	}
 
 	struct Rgb8 { uint8_t r, g, b; };

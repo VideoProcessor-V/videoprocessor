@@ -3,6 +3,7 @@
 
 #include <VP-V/core/vprenderer/GrainPreserve.h>
 #include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/VpvGpuPassPl.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuProducts.h>
 #include <VP-V/modules/input/source_analysis/regions/BusyEdgeGlsl.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
@@ -389,46 +390,14 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 }
 )GLSL";
 
+		using VpvGpu::Pass;
+		using VpvGpu::Sampled;
+		using VpvGpu::Storage;
+		using VpvGpu::StorableLike;
+
 		pl_fmt FloatFormat(pl_gpu gpu, int components, bool linear)
 		{
-			const auto caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | (linear ? PL_FMT_CAP_LINEAR : 0));
-			for (int n = (std::max)(1, components); n <= 4; ++n)
-				if (pl_fmt f = pl_find_fmt(gpu, PL_FMT_FLOAT, n, 32, 32, caps))
-					return f;
-			for (int n = (std::max)(1, components); n <= 4; ++n)
-				if (pl_fmt f = pl_find_fmt(gpu, PL_FMT_FLOAT, n, 16, 16, caps))
-					return f;
-			return nullptr;
-		}
-
-		bool Pass(pl_dispatch dispatch, const char* description, const std::string& header, const char* body,
-			const pl_shader_desc* desc, int numDesc, const pl_shader_var* vars, int numVars, int groupsX, int groupsY)
-		{
-			pl_custom_shader custom{};
-			custom.description = description;
-			custom.header = header.c_str();
-			custom.body = body;
-			custom.input = PL_SHADER_SIG_NONE;
-			custom.output = PL_SHADER_SIG_NONE;
-			custom.descriptors = desc;
-			custom.num_descriptors = numDesc;
-			custom.variables = vars;
-			custom.num_variables = numVars;
-			custom.compute = true;
-			custom.compute_group_size[0] = 16;
-			custom.compute_group_size[1] = 16;
-			pl_shader sh = pl_dispatch_begin(dispatch);
-			if (!pl_shader_custom(sh, &custom))
-			{
-				pl_dispatch_abort(dispatch, &sh);
-				return false;
-			}
-			pl_dispatch_compute_params compute{};
-			compute.shader = &sh;
-			compute.dispatch_size[0] = groupsX;
-			compute.dispatch_size[1] = groupsY;
-			compute.dispatch_size[2] = 1;
-			return pl_dispatch_compute(dispatch, &compute);
+			return VpvGpu::FloatFormatLinear(gpu, components, linear, true);
 		}
 
 		// along_w(k), k in -ALONG_N..ALONG_N: GrainPreserve::SplitAlongWeight (cached once; constant across frames).
@@ -467,49 +436,6 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 		{
 			static const char* const kDefs[3] = { "#define NCOMP 1\n", "#define NCOMP 2\n", "#define NCOMP 3\n" };
 			return kDefs[(std::max)(1, (std::min)(3, ncomp)) - 1];
-		}
-
-		pl_shader_desc Sampled(const char* name, pl_tex tex, bool linear)
-		{
-			pl_shader_desc d{};
-			d.desc.name = name;
-			d.desc.type = PL_DESC_SAMPLED_TEX;
-			d.binding.object = tex;
-			d.binding.address_mode = PL_TEX_ADDRESS_CLAMP;
-			d.binding.sample_mode = linear ? PL_TEX_SAMPLE_LINEAR : PL_TEX_SAMPLE_NEAREST;
-			return d;
-		}
-
-		pl_shader_desc Storage(const char* name, pl_tex tex)
-		{
-			pl_shader_desc d{};
-			d.desc.name = name;
-			d.desc.type = PL_DESC_STORAGE_IMG;
-			d.desc.access = PL_DESC_ACCESS_WRITEONLY;
-			d.binding.object = tex;
-			return d;
-		}
-
-		pl_fmt StorableLike(pl_gpu gpu, pl_fmt like)
-		{
-			const auto caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_LINEAR);
-			// At least 16 bits: an 8-bit output would round the debanded gradient back onto its
-			// band steps (audit 2026-10-16). Never demote float planes to UNORM (preserves BTB/WTW).
-			if (like && (like->caps & caps) == caps && like->component_depth[0] >= 16) return like;
-			const int n = like ? like->num_components : 1;
-			if (like && like->type == PL_FMT_FLOAT)
-			{
-				const int minDepth = like->component_depth[0] >= 32 ? 32 : 16;
-				for (int c = n; c <= 4; ++c)
-					if (pl_fmt f = pl_find_fmt(gpu, PL_FMT_FLOAT, c, minDepth, 32, caps))
-						return f;
-				for (int c = n; c <= 4; ++c)
-					if (pl_fmt f = pl_find_fmt(gpu, PL_FMT_FLOAT, c, 16, 32, caps)) // PRECISION-OK: fallback only when 32-bit float storable format unavailable
-						return f;
-				return nullptr;
-			}
-			pl_fmt f = pl_find_fmt(gpu, PL_FMT_UNORM, n, 16, 16, caps);
-			return f ? f : pl_find_fmt(gpu, PL_FMT_FLOAT, n, 16, 32, caps); // PRECISION-OK: float fallback when UNORM16 unavailable
 		}
 	}
 
@@ -602,12 +528,7 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 		const int hw = (in->params.w + 1) / 2, hh = (in->params.h + 1) / 2;
 		const int n = in->params.format->num_components;
 		auto ensure = [&](pl_tex& tex, int w, int h, pl_fmt fmt) {
-			pl_tex_params tp{};
-			tp.w = w;
-			tp.h = h;
-			tp.format = fmt;
-			tp.sampleable = true;
-			tp.storable = true;
+			const pl_tex_params tp = VpvGpu::MakeStorablePlaneParams(w, h, fmt);
 			return fmt && pl_tex_recreate(gpu, &tex, &tp);
 		};
 		if (!ensure(splitHalf[slot][plane], hw, hh, FloatFormat(gpu, n, false)) ||
@@ -712,10 +633,7 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 			const int w = in->params.w, h = in->params.h;
 			// POD2-H4 + W23-NEON-L3: derive one code of the signal in THIS plane's normalised texture units (guard colorDepth <= 0).
 			const int safeDepth = (params.colorDepth > 0 && params.colorDepth < 256) ? params.colorDepth : GrainSplit::DefaultParams().sourceBits;
-			const int sampleDepth = source.repr.bits.sample_depth > 0 ? source.repr.bits.sample_depth : in->params.format->component_depth[0];
-			const double codeUnit = in->params.format->type == PL_FMT_FLOAT ?
-				1.0 / (std::pow(2.0, safeDepth) - 1.0) :
-				std::pow(2.0, source.repr.bits.bit_shift) / (std::pow(2.0, sampleDepth) - 1.0);
+			const double codeUnit = VpvGpu::CodeUnit(in, source.repr.bits, safeDepth);
 			const float thr = static_cast<float>(params.thresholdCodes * codeUnit);
 			// Active picture rect in this plane's pixel coordinates (empty source.crop -> full plane).
 			float activeRect[4] = { 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h) };
@@ -1206,37 +1124,13 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 					{ pl_var_float("bz_scale"), &busyScale, true }, { pl_var_float("bz_lap"), &lapMin, true }, { pl_var_float("bz_ext"), &extMin, true } };
 				static const std::string guardHeader = RegionEvidence::BusyShareHeaderGlsl();
 				static const std::string guardBody = RegionEvidence::BusyShareBodyGlsl();
-				pl_custom_shader gc{};
-				gc.description = "VideoProcessor deband: grain guard (regions busy share)";
-				gc.header = guardHeader.c_str();
-				gc.body = guardBody.c_str();
-				gc.input = PL_SHADER_SIG_NONE;
-				gc.output = PL_SHADER_SIG_NONE;
-				gc.descriptors = gd;
-				gc.num_descriptors = 2;
-				gc.variables = gv;
-				gc.num_variables = 5;
-				gc.compute = true;
-				gc.compute_shmem = sizeof(float) * 256 * 2;   // bz_sum
-				gc.compute_group_size[0] = 16;
-				gc.compute_group_size[1] = 16;
-				pl_shader gsh = pl_dispatch_begin(dispatch);
-				if (!pl_shader_custom(gsh, &gc))
+				const VpvGpu::PassStatus guardStatus = VpvGpu::PassDetailed(dispatch,
+					"VideoProcessor deband: grain guard (regions busy share)",
+					guardHeader.c_str(), guardBody.c_str(), gd, 2, gv, 5, gp.w, gp.h, sizeof(float) * 256 * 2);
+				if (guardStatus != VpvGpu::PassStatus::Ok)
 				{
-					pl_dispatch_abort(dispatch, &gsh);
-					error = "the grain guard shader was refused";
-					lastFailureError = error;
-					++failures;
-					return false;
-				}
-				pl_dispatch_compute_params gcompute{};
-				gcompute.shader = &gsh;
-				gcompute.dispatch_size[0] = gp.w;
-				gcompute.dispatch_size[1] = gp.h;
-				gcompute.dispatch_size[2] = 1;
-				if (!pl_dispatch_compute(dispatch, &gcompute))
-				{
-					error = "the grain guard pass failed";
+					error = guardStatus == VpvGpu::PassStatus::DispatchFailed
+						? "the grain guard pass failed" : "the grain guard shader was refused";
 					lastFailureError = error;
 					++failures;
 					return false;
@@ -1436,37 +1330,14 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 						headerScratch += P10_BASE_HELPER_GLSL;
 				}
 			}
-			pl_custom_shader custom{};
-			custom.description = useHold ? (useSplit ? "VideoProcessor deband, grain split (held along the vectors)" : "VideoProcessor deband (held along the vectors)") :
+			const char* debandDesc = useHold ? (useSplit ? "VideoProcessor deband, grain split (held along the vectors)" : "VideoProcessor deband (held along the vectors)") :
 				(useSplit ? "VideoProcessor deband, grain split" : "VideoProcessor deband");
-			custom.header = headerScratch.c_str();
-			custom.body = BODY;
-			custom.input = PL_SHADER_SIG_NONE;
-			custom.output = PL_SHADER_SIG_NONE;
-			custom.descriptors = descScratch.data();
-			custom.num_descriptors = static_cast<int>(descScratch.size());
-			custom.variables = v;
-			custom.num_variables = nv;
-			custom.compute = true;
-			custom.compute_group_size[0] = 16;
-			custom.compute_group_size[1] = 16;
-			pl_shader sh = pl_dispatch_begin(dispatch);
-			if (!pl_shader_custom(sh, &custom))
+			const VpvGpu::PassStatus debandStatus = VpvGpu::PassDetailed(dispatch, debandDesc, headerScratch.c_str(), BODY,
+				descScratch.data(), static_cast<int>(descScratch.size()), v, nv, (w + 15) / 16, (h + 15) / 16);
+			if (debandStatus != VpvGpu::PassStatus::Ok)
 			{
-				pl_dispatch_abort(dispatch, &sh);
-				error = "the deband shader was refused";
-				lastFailureError = error;
-				++failures;
-				return false;
-			}
-			pl_dispatch_compute_params compute{};
-			compute.shader = &sh;
-			compute.dispatch_size[0] = (w + 15) / 16;
-			compute.dispatch_size[1] = (h + 15) / 16;
-			compute.dispatch_size[2] = 1;
-			if (!pl_dispatch_compute(dispatch, &compute))
-			{
-				error = "the deband pass failed";
+				error = debandStatus == VpvGpu::PassStatus::DispatchFailed
+					? "the deband pass failed" : "the deband shader was refused";
 				lastFailureError = error;
 				++failures;
 				return false;

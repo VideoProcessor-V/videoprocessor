@@ -12,7 +12,6 @@
 #include <VP-V/modules/motion/estimation/VectorDemand.h>
 #include <VP-V/modules/motion/estimation/VectorProducts.h>
 #include <VP-V/modules/motion/estimation/P2PairRecord.h>
-#include <VP-V/modules/motion/estimation/global_model/CameraGuidanceGpu.h>
 
 #include <libplacebo/gpu.h>
 
@@ -22,6 +21,8 @@
 #include <memory>
 #include <string>
 #include <vector>
+
+namespace CameraModel { struct GuidanceFrame; }
 
 namespace VpMotion
 {

@@ -34,6 +34,8 @@
 // tunnel containers here (big-endian 16-bit fields, like L1/L2/L5) follow VP's
 // decoder assumptions (L6/L8/L11) and are unverified until a real capture is
 // checked (docs/VP-dv-tunnel-autotest.md, Tier 3).
+#include <VP-V/modules/input/signal/DvMpeg2Crc32.h>
+
 #include <array>
 #include <cstdint>
 #include <vector>
@@ -229,24 +231,10 @@ namespace DvLoopback
 	}
 
 	// ISO/IEC 13818-1 Annex A CRC-32 (MSB first, init all ones, no final XOR),
-	// table driven.
+	// table driven (shared via input/signal/DvMpeg2Crc32.h).
 	inline uint32_t Crc32Mpeg2(const uint8_t* bytes, size_t count)
 	{
-		static const std::array<uint32_t, 256> table = [] {
-			std::array<uint32_t, 256> t{};
-			for (uint32_t n = 0; n < 256; ++n)
-			{
-				uint32_t c = n << 24;
-				for (int k = 0; k < 8; ++k)
-					c = (c & 0x80000000U) ? (c << 1) ^ 0x04C11DB7U : (c << 1);
-				t[n] = c;
-			}
-			return t;
-		}();
-		uint32_t crc = 0xFFFFFFFFU;
-		for (size_t k = 0; k < count; ++k)
-			crc = (crc << 8) ^ table[((crc >> 24) ^ bytes[k]) & 0xFF];
-		return crc;
+		return DvMpeg2Crc32::Compute(bytes, count);
 	}
 
 	struct PacketHeader

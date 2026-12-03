@@ -27,7 +27,7 @@
 //   aheadCompute = min(max over ACTIVE consumers of their declared ahead need, kAheadCeiling, queue ahead); 0 with no active consumer.
 // The queue terms (QueueFrames) and the keep window (the full queue back) do not change; a frame further down the queue is computed
 // once when it comes within aheadCompute (get-or-compute-and-publish at that point).
-// Header-only, C++14, no Windows, no GPU API.
+// Pure C++14, no Windows, no GPU API.
 
 #include "AheadCeiling.h"
 #include "DelayBudget.h"
@@ -53,17 +53,7 @@ namespace VpSkeleton {
 // What binds aheadCompute (shown: "ahead compute N (by <consumer>; ceiling 6 | budget | queue)").
 enum class AheadBinding : uint8_t { NoConsumer, Consumer, Ceiling, Queue, Budget };
 
-inline const char* Token(AheadBinding b)
-{
-    switch (b) {
-    case AheadBinding::NoConsumer: return "no active ahead consumer";
-    case AheadBinding::Consumer: return "consumer";
-    case AheadBinding::Ceiling: return "ceiling";
-    case AheadBinding::Queue: return "queue";
-    case AheadBinding::Budget: return "budget";
-    }
-    return "?";
-}
+const char* Token(AheadBinding b);
 
 struct QueueWindowTerms {
     enum : uint8_t { kRenderAhead = 1, kPresentLag = 2, kHistory = 4, kLaneLead = 8, kLookAhead = 16, kAheadNeed = 32,
@@ -99,113 +89,26 @@ inline uint16_t Max16(uint16_t a, uint16_t b) { return a > b ? a : b; }
 inline uint16_t Sat16(uint32_t v) { return v > 0xFFFFu ? uint16_t(0xFFFFu) : uint16_t(v); }
 
 // Undelivered terms read 0 (their floor) and are named by NotFed.
-inline QueueWindow DeriveWindow(const QueueWindowTerms& t, uint64_t current, uint64_t epoch)
-{
-    const uint16_t R = (t.wired & QueueWindowTerms::kRenderAhead) ? t.renderAhead : uint16_t(0);
-    const uint16_t P = (t.wired & QueueWindowTerms::kPresentLag) ? t.presentLag : uint16_t(0);
-    const uint16_t H = (t.wired & QueueWindowTerms::kHistory) ? t.history : uint16_t(0);
-    const uint16_t L = (t.wired & QueueWindowTerms::kLaneLead) ? t.laneLead : uint16_t(0);
-    const uint16_t W = (t.wired & QueueWindowTerms::kLookAhead) ? t.lookAheadWalk : uint16_t(0);
-    QueueWindow w;
-    w.current = current;
-    w.history = H;
-    w.renderAhead = R;
-    w.back = Sat16(uint32_t(H) + uint32_t(Max16(R, P)));
-    w.ahead = Sat16(QueueFrames(0, L, W));
-    // amendment 3: the computed depth, its binding term named.
-    if (!(t.wired & QueueWindowTerms::kAheadNeed) || t.aheadNeed == 0) {
-        w.aheadCompute = 0;
-        w.aheadBinding = AheadBinding::NoConsumer;
-    } else {
-        uint16_t c = t.aheadNeed;
-        AheadBinding b = AheadBinding::Consumer;
-        if (kAheadCeiling < c) {
-            c = kAheadCeiling;
-            b = AheadBinding::Ceiling;
-        }
-        if (w.ahead < c) {
-            c = w.ahead;
-            b = AheadBinding::Queue;
-        }
-        w.aheadCompute = c;
-        w.aheadBinding = b;
-        w.aheadBy = t.aheadNeedBy != nullptr ? t.aheadNeedBy : "";
-    }
-    w.presentKnown = (t.wired & QueueWindowTerms::kPresentLag) != 0;
-    w.presented = w.presentKnown && current >= P ? current - P : 0;
-    w.epoch = epoch;
-    w.wired = t.wired;
-    return w;
-}
+QueueWindow DeriveWindow(const QueueWindowTerms& t, uint64_t current, uint64_t epoch);
 
 // H from a graph (amendment A2): the largest input LAG edge of any node, plus the graph's maxSealLag, plus the owner fills' declared
 // history. A product's OWN record history (Node::history / historyFull, up to 223 frames) is not a reader lag and never counts.
 // Null graph = no lag edges (the fills' history and nothing else).
-inline uint16_t HistoryTermOf(const Graph* g, uint16_t fillHistory)
-{
-    uint32_t lag = 0;
-    uint32_t sealLag = 0;
-    if (g != nullptr) {
-        for (const Node& n : g->nodes)
-            for (uint8_t i = 0; i < n.inputCount && i < n.inputs.size(); ++i)
-                if (n.inputs[i].lag > lag)
-                    lag = n.inputs[i].lag;
-        sealLag = g->maxSealLag;
-    }
-    const uint32_t edge = lag > fillHistory ? lag : fillHistory;
-    return Sat16(edge + sealLag);
-}
+uint16_t HistoryTermOf(const Graph* g, uint16_t fillHistory);
 
 // The terms not delivered, for the status lines ("" = all fed).
-inline std::string NotFed(uint8_t wired)
-{
-    std::string out;
-    auto add = [&out](const char* n) { out += (out.empty() ? "" : ", ") + std::string(n); };
-    if (!(wired & QueueWindowTerms::kRenderAhead)) add("render-ahead depth");
-    if (!(wired & QueueWindowTerms::kPresentLag)) add("present facts");
-    if (!(wired & QueueWindowTerms::kHistory)) add("history");
-    if (!(wired & QueueWindowTerms::kLaneLead)) add("lane lead");
-    if (!(wired & QueueWindowTerms::kLookAhead)) add("look-ahead walk");
-    if (!(wired & QueueWindowTerms::kAheadNeed)) add("ahead consumers");
-    return out;
-}
+std::string NotFed(uint8_t wired);
 
 // "ahead compute N (by <consumer>; ceiling 6 | budget | queue)" (amendment 3; Ctrl+Alt+D always, Ctrl+I / Config when a cap binds).
-inline std::string AheadComputeText(const QueueWindow& w)
-{
-    std::string by;
-    if (w.aheadBinding == AheadBinding::NoConsumer)
-        by = Token(AheadBinding::NoConsumer);
-    else
-        by = std::string("by ") + (w.aheadBy != nullptr && w.aheadBy[0] ? w.aheadBy : "consumer");
-    std::string bind;
-    if (w.aheadBinding == AheadBinding::Ceiling)
-        bind = "; ceiling " + std::to_string(kAheadCeiling);
-    else if (w.aheadBinding == AheadBinding::Queue)
-        bind = "; queue";
-    else if (w.aheadBinding == AheadBinding::Budget)
-        bind = "; budget";
-    return "ahead compute " + std::to_string(w.aheadCompute) + " (" + by + bind + ")";
-}
+std::string AheadComputeText(const QueueWindow& w);
+
 // The largest declared ahead need of the ACTIVE consumers (amendment 3) and who declared it, for QueueWindowTerms::aheadNeed /
 // aheadNeedBy. Empty = no active ahead consumer (need 0).
 struct AheadDemand { uint16_t need = 0; const char* consumer = ""; };
-inline AheadDemand MaxAheadNeed(const std::vector<AheadDemand>& active)
-{
-    AheadDemand best;
-    for (const AheadDemand& d : active)
-        if (d.need > best.need)
-            best = d;
-    return best;
-}
+AheadDemand MaxAheadNeed(const std::vector<AheadDemand>& active);
+
 // Feeds the ACTIVE consumers' declared needs into the terms (the largest one and who declared it; none = no active ahead consumer).
-inline void SetAheadConsumers(QueueWindowTerms& t, const std::vector<AheadDemand>& active)
-{
-    const AheadDemand d = MaxAheadNeed(active);
-    t.aheadNeed = d.need;
-    t.aheadNeedBy = d.consumer != nullptr ? d.consumer : "";
-    t.wired = uint8_t(t.wired | QueueWindowTerms::kAheadNeed);
-}
+void SetAheadConsumers(QueueWindowTerms& t, const std::vector<AheadDemand>& active);
 
 // Slice C wiring (lead 11; OD 11-14, design s10): what the window hands S-3a's PlanAhead (core/AdmissionTable.h AdmissionFacts::
 // aheadFeed, this struct itself: no parallel consumer list there), so the scheduler computes the SAME ahead-compute limit as the window:
@@ -222,24 +125,10 @@ struct PlanAheadFeed {
     uint16_t aheadCeiling = kAheadCeiling;      // the one ceiling (never a second copy at the call site)
     uint16_t aheadComputeLimit = 0;             // the window's aheadCompute (before any plan): min(request, ceiling, queue)
 };
-inline PlanAheadFeed PlanAheadFeedOf(const QueueWindow& w, const std::vector<AheadDemand>& active)
-{
-    PlanAheadFeed f;
-    for (const AheadDemand& d : active)
-        if (d.need > 0)
-            f.activeConsumers.push_back(d);
-    f.queueAheadFrames = w.ahead;
-    f.aheadComputeLimit = w.aheadCompute;
-    return f;
-}
+PlanAheadFeed PlanAheadFeedOf(const QueueWindow& w, const std::vector<AheadDemand>& active);
+
 // The ahead-compute limit applied to a feed (the law S-3a's AheadCompute implements; the wiring's drift check compares the two).
-inline uint16_t AheadComputeLimitOf(const PlanAheadFeed& f)
-{
-    uint16_t need = MaxAheadNeed(f.activeConsumers).need;
-    if (need > f.aheadCeiling)
-        need = f.aheadCeiling;
-    return need < f.queueAheadFrames ? need : f.queueAheadFrames;
-}
+uint16_t AheadComputeLimitOf(const PlanAheadFeed& f);
 
 // True when a cap (ceiling, queue or budget) binds: the Ctrl+I / Config status line is shown (no silent cap).
 inline bool AheadComputeCapped(const QueueWindow& w)
@@ -248,15 +137,7 @@ inline bool AheadComputeCapped(const QueueWindow& w)
 }
 
 // "memo window: back B (render-ahead R, presented lag P, history H), ahead A (lane lead L, look-ahead W), frames F" (not fed named).
-inline std::string WindowText(const QueueWindowTerms& t, const QueueWindow& w)
-{
-    auto term = [&t](uint8_t bit, uint16_t v) { return (t.wired & bit) ? std::to_string(v) : std::string("not fed"); };
-    return "memo window: back " + std::to_string(w.back) + " (render-ahead " + term(QueueWindowTerms::kRenderAhead, t.renderAhead)
-           + ", presented lag " + term(QueueWindowTerms::kPresentLag, t.presentLag) + ", history "
-           + term(QueueWindowTerms::kHistory, t.history) + "), ahead " + std::to_string(w.ahead) + " (lane lead "
-           + term(QueueWindowTerms::kLaneLead, t.laneLead) + ", look-ahead " + term(QueueWindowTerms::kLookAhead, t.lookAheadWalk)
-           + "), frames " + std::to_string(w.Frames()) + "; " + AheadComputeText(w);
-}
+std::string WindowText(const QueueWindowTerms& t, const QueueWindow& w);
 
 // The highest sample over the last `windowUs` (the P term: the same window the lane lead's min-window uses, its length passed by the
 // caller). A sustained fall is taken once the window has passed; a rise at once. One writer (the render thread).
@@ -265,28 +146,14 @@ inline std::string WindowText(const QueueWindowTerms& t, const QueueWindow& w)
 class WindowPeak {
 public:
     explicit WindowPeak(uint64_t windowUs) : windowUs_(windowUs) {}
-    void Sample(uint64_t nowUs, uint16_t v)
-    {
-        while (!samples_.empty() && samples_.back().v <= v)
-            samples_.pop_back();
-        samples_.push_back(S{ nowUs, v });
-        Expire(nowUs);
-    }
-    uint16_t Value(uint64_t nowUs)
-    {
-        Expire(nowUs);
-        return samples_.empty() ? uint16_t(0) : samples_.front().v;
-    }
+    void Sample(uint64_t nowUs, uint16_t v);
+    uint16_t Value(uint64_t nowUs);
     bool Any() const { return !samples_.empty(); }
     void Reset() { samples_.clear(); }
 
 private:
     struct S { uint64_t us; uint16_t v; };
-    void Expire(uint64_t nowUs)
-    {
-        while (samples_.size() > 1 && nowUs > samples_.front().us && nowUs - samples_.front().us > windowUs_)
-            samples_.pop_front();
-    }
+    void Expire(uint64_t nowUs);
     uint64_t windowUs_;
     std::deque<S> samples_;   // decreasing values, increasing times
 };
@@ -295,54 +162,9 @@ private:
 // A seqlock over plain fields: a reader never sees a torn window. ONE writer (the render thread's Begin); any number of readers.
 class QueueWindowBoard {
 public:
-    void Publish(const QueueWindow& w)
-    {
-        const uint64_t v = version_.load(std::memory_order_relaxed);
-        version_.store(v + 1u, std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_release);
-        current_.store(w.current, std::memory_order_relaxed);
-        back_.store(w.back, std::memory_order_relaxed);
-        ahead_.store(w.ahead, std::memory_order_relaxed);
-        history_.store(w.history, std::memory_order_relaxed);
-        renderAhead_.store(w.renderAhead, std::memory_order_relaxed);
-        aheadCompute_.store(w.aheadCompute, std::memory_order_relaxed);
-        aheadBinding_.store(uint8_t(w.aheadBinding), std::memory_order_relaxed);
-        presented_.store(w.presentKnown ? w.presented + 1u : 0u, std::memory_order_relaxed);
-        epoch_.store(w.epoch, std::memory_order_relaxed);
-        wired_.store(w.wired, std::memory_order_relaxed);
-        version_.store(v + 2u, std::memory_order_release);
-        published_.store(true, std::memory_order_release);
-    }
+    void Publish(const QueueWindow& w);
     // False before the first Publish (or a writer kept it busy): no window rather than a torn one.
-    bool Read(QueueWindow* out) const
-    {
-        if (!published_.load(std::memory_order_acquire) || out == nullptr)
-            return false;
-        for (int attempt = 0; attempt < 64; ++attempt) {
-            const uint64_t v0 = version_.load(std::memory_order_acquire);
-            if (v0 & 1u)
-                continue;
-            QueueWindow w;
-            w.current = current_.load(std::memory_order_relaxed);
-            w.back = back_.load(std::memory_order_relaxed);
-            w.ahead = ahead_.load(std::memory_order_relaxed);
-            w.history = history_.load(std::memory_order_relaxed);
-            w.renderAhead = renderAhead_.load(std::memory_order_relaxed);
-            w.aheadCompute = aheadCompute_.load(std::memory_order_relaxed);
-            w.aheadBinding = AheadBinding(aheadBinding_.load(std::memory_order_relaxed));
-            const uint64_t p = presented_.load(std::memory_order_relaxed);
-            w.presentKnown = p != 0;
-            w.presented = p != 0 ? p - 1u : 0u;
-            w.epoch = epoch_.load(std::memory_order_relaxed);
-            w.wired = wired_.load(std::memory_order_relaxed);
-            std::atomic_thread_fence(std::memory_order_acquire);
-            if (version_.load(std::memory_order_relaxed) == v0) {
-                *out = w;
-                return true;
-            }
-        }
-        return false;
-    }
+    bool Read(QueueWindow* out) const;
 
 private:
     std::atomic<uint64_t> version_{ 0 };
@@ -364,17 +186,7 @@ private:
 // Slice, Fill); there is one enum. The ladder's shed order is written out below, never taken from the enum values: S-A sheds Fill
 // first, then Derived, then the ahead part of the TD Slice; Core and Unpack are never shed (R4), they keep at least the depth their
 // consumers declared (S-B).
-inline const char* Token(JobClass c)
-{
-    switch (c) {
-    case JobClass::Unpack: return "unpack";
-    case JobClass::Fill: return "fill";
-    case JobClass::Derived: return "derived";
-    case JobClass::Slice: return "slice";
-    case JobClass::Core: return "core";
-    }
-    return "?";
-}
+const char* Token(JobClass c);
 
 // Core and Unpack are never shed for memory (SchedulerContract R4): S-B shrinks them only down to their declared depth.
 inline bool KeepsDeclaredDepth(JobClass c) { return c == JobClass::Core || c == JobClass::Unpack; }
@@ -411,26 +223,11 @@ struct AheadNeed {
 
 // The frames ahead left when the queue gives up `framesGivenUp` look-ahead frames (S-C): the window's queued-ahead term loses them,
 // so the computed depth is capped by what is still queued. Window arithmetic only; the queue length itself is DelayBudget's.
-inline uint16_t AheadComputeAfterShorterQueue(const QueueWindow& w, int framesGivenUp)
-{
-    const int left = int(w.ahead) - (framesGivenUp > 0 ? framesGivenUp : 0);
-    const uint16_t queued = left > 0 ? uint16_t(left) : uint16_t(0);
-    return w.aheadCompute < queued ? w.aheadCompute : queued;
-}
+uint16_t AheadComputeAfterShorterQueue(const QueueWindow& w, int framesGivenUp);
 
 enum class AheadStep : uint8_t { None, ReduceEarlyProducts, FewerFramesAhead, ShorterQueue, AtLatencyFloor };
 
-inline const char* Token(AheadStep s)
-{
-    switch (s) {
-    case AheadStep::None: return "full ahead depth";
-    case AheadStep::ReduceEarlyProducts: return "fewer products computed early";
-    case AheadStep::FewerFramesAhead: return "fewer frames ahead";
-    case AheadStep::ShorterQueue: return "shorter queue (total delay unchanged)";
-    case AheadStep::AtLatencyFloor: return "ahead work limited by VRAM at the queue floor";
-    }
-    return "?";
-}
+const char* Token(AheadStep s);
 
 struct AheadPlan {
     struct Entry { uint16_t id; uint64_t variantHash; uint16_t depth; };   // variantHash 0 = every variant of the product
@@ -443,34 +240,12 @@ struct AheadPlan {
     uint64_t bytes = 0;               // what the plan needs (one ledger level)
     std::string line;                 // the visible line (Ctrl+I, Config status, Ctrl+Alt+D)
     // The planned depth of (id, variant): an exact variant entry, else the product's any-variant entry. False = not planned.
-    bool Has(uint16_t id, uint64_t variantHash, uint16_t* d) const
-    {
-        const Entry* any = nullptr;
-        for (const Entry& e : depth)
-            if (e.id == id) {
-                if (e.variantHash == variantHash) {
-                    if (d != nullptr)
-                        *d = e.depth;
-                    return true;
-                }
-                if (e.variantHash == 0)
-                    any = &e;
-            }
-        if (any != nullptr && d != nullptr)
-            *d = any->depth;
-        return any != nullptr;
-    }
+    bool Has(uint16_t id, uint64_t variantHash, uint16_t* d) const;
     bool Has(uint16_t id, uint16_t* d) const { return Has(id, 0, d); }
 };
 
 // The bytes a set of depths needs: every frame behind (back), the render frame, and the planned frames ahead.
-inline uint64_t AheadBytes(const AheadNeed& n, const std::vector<uint16_t>& depth)
-{
-    uint64_t b = 0;
-    for (size_t i = 0; i < n.costs.size(); ++i)
-        b += n.costs[i].bytesPerFrame * (1u + uint64_t(n.window.back) + uint64_t(depth[i]));
-    return b;
-}
+uint64_t AheadBytes(const AheadNeed& n, const std::vector<uint16_t>& depth);
 
 // Every state of THE step-down ladder, in order (the first is the full window; each later one takes one more step):
 //   ReduceEarlyProducts  S-A: Fill products lose their ahead depth one at a time (catalog order), then Derived, then Slice; Core and
@@ -479,104 +254,16 @@ inline uint64_t AheadBytes(const AheadNeed& n, const std::vector<uint16_t>& dept
 //   ShorterQueue         S-C, last, Normal mode only, budget fed: DelayBudget's next lower ladder step (total delay unchanged), the
 //                        ahead cap following the shorter queue; never below DelayBudget::kMinimumDepth, never a raise;
 //   AtLatencyFloor       the final state when even the floor does not fit (shown; the refusal safety net then applies).
-inline std::vector<AheadPlan> AheadLadderStates(const AheadNeed& n)
-{
-    std::vector<AheadPlan> states;
-    const uint16_t A = n.window.aheadCompute;   // amendment 3: the plan starts at the computed depth, never the whole queue
-    std::vector<uint16_t> depth(n.costs.size(), A);
-    uint16_t cap = A;
-    DelayBudget::Plan queue = n.budgetFed ? DelayBudget::Compute(n.budget) : DelayBudget::Plan();
-    const int startFrames = queue.queueFrames;
-    std::string why;   // on the floor line: why S-C was not (or no longer) available
-    auto push = [&](AheadStep s) {
-        AheadPlan p;
-        p.step = s;
-        p.queue = queue;
-        p.aheadCap = cap;
-        for (size_t i = 0; i < n.costs.size(); ++i)
-            p.depth.push_back(AheadPlan::Entry{ n.costs[i].id, n.costs[i].variant.Hash(), depth[i] });
-        p.bytes = AheadBytes(n, depth);
-        p.line = std::string("memo ahead plan: ") + Token(s) + " (queue "
-                 + (queue.feasible ? std::to_string(queue.queueFrames) + " frame(s), padding " + std::to_string(int(queue.paddingMs + 0.5)) + " ms"
-                                   : std::string("delay budget not fed"))
-                 + ", ahead compute " + std::to_string(cap) + " of " + std::to_string(A) + ", need " + std::to_string(p.bytes >> 20)
-                 + " MiB of " + std::to_string(n.grantBytes >> 20) + " MiB" + (s == AheadStep::AtLatencyFloor && !why.empty() ? "; " + why : "")
-                 + ")";
-        states.push_back(p);
-    };
-    push(AheadStep::None);
-    for (JobClass cls : { JobClass::Fill, JobClass::Derived, JobClass::Slice })   // the shed order, written out (never enum values)
-        for (size_t i = 0; i < n.costs.size(); ++i)
-            if (n.costs[i].cls == cls && depth[i] != 0) {
-                depth[i] = 0;
-                push(AheadStep::ReduceEarlyProducts);
-            }
-    for (uint16_t d = A; d > 0; --d) {
-        bool changed = false;
-        for (size_t i = 0; i < n.costs.size(); ++i)
-            if (KeepsDeclaredDepth(n.costs[i].cls) && depth[i] >= d && uint32_t(d) - 1u >= n.costs[i].declaredDepth) {
-                depth[i] = uint16_t(d - 1u);
-                changed = true;
-            }
-        if (changed)
-            push(AheadStep::FewerFramesAhead);
-    }
-    if (n.mode != QueueMode::Normal)
-        why = "games / competitive queue: no shorter queue";
-    else if (!n.budgetFed || !queue.feasible)
-        why = "no shorter queue: delay budget not fed";
-    else {
-        const LowerQueueStep lower = n.lowerQueueStep ? n.lowerQueueStep : LowerQueueStep(DelayBudget::NextLowerQueueFrames);
-        DelayBudget::Plan next;
-        while (lower(n.budget, queue.queueFrames, &next) && next.feasible && next.queueFrames < queue.queueFrames) {
-            queue = next;
-            cap = AheadComputeAfterShorterQueue(n.window, startFrames - queue.queueFrames);
-            for (uint16_t& d : depth)
-                if (d > cap)
-                    d = cap;
-            push(AheadStep::ShorterQueue);
-        }
-        why = "queue at the delay budget's minimum";
-    }
-    push(AheadStep::AtLatencyFloor);
-    return states;
-}
+std::vector<AheadPlan> AheadLadderStates(const AheadNeed& n);
 
 // The plan: the first ladder state that fits the grant; else the last (AtLatencyFloor).
-inline AheadPlan PlanAheadLadder(const AheadNeed& n)
-{
-    const std::vector<AheadPlan> states = AheadLadderStates(n);
-    for (const AheadPlan& p : states)
-        if (p.step != AheadStep::AtLatencyFloor && p.bytes <= n.grantBytes)
-            return p;
-    return states.back();
-}
+AheadPlan PlanAheadLadder(const AheadNeed& n);
 
 // The window as the PLAN leaves it (audit SHOULD 7, no silent cap): when the plan computes fewer frames ahead than the window's
 // aheadCompute, aheadCompute is the plan's deepest depth and the binding is Budget ("ahead compute N (...; budget)", shown).
-inline QueueWindow WithAheadPlan(QueueWindow w, const AheadPlan& p)
-{
-    uint16_t deepest = 0;
-    for (const AheadPlan::Entry& e : p.depth)
-        if (e.depth > deepest)
-            deepest = e.depth;
-    if (p.aheadCap < deepest)
-        deepest = p.aheadCap;
-    if (!p.depth.empty() && deepest < w.aheadCompute) {
-        w.aheadCompute = deepest;
-        w.aheadBinding = AheadBinding::Budget;
-    }
-    return w;
-}
+QueueWindow WithAheadPlan(QueueWindow w, const AheadPlan& p);
 
 // One VRAM ledger level per ladder step (distinct byte needs, non-increasing; the governor grants the largest that fits).
-inline std::vector<uint64_t> AheadLevels(const AheadNeed& n)
-{
-    std::vector<uint64_t> levels;
-    for (const AheadPlan& p : AheadLadderStates(n))
-        if (levels.empty() || p.bytes < levels.back())
-            levels.push_back(p.bytes);
-    return levels;
-}
+std::vector<uint64_t> AheadLevels(const AheadNeed& n);
 
 }  // namespace VpSkeleton
