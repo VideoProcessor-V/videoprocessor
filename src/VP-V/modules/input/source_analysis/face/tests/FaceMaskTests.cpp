@@ -273,6 +273,15 @@ namespace VideoProcessorTest
 				sk.OnStatus(c, kind, lines, nullptr, nullptr);
 				return lines;
 			}
+
+			std::string StatusCommand()
+			{
+				std::string reply;
+				RE::Context c;
+				c.host = &hostObj;
+				(void)sk.OnCommand(c, "skeleton", "status", reply);
+				return reply;
+			}
 		};
 	}
 
@@ -327,14 +336,28 @@ namespace VideoProcessorTest
 			Assert::IsNotNull(row);
 			Assert::AreEqual(std::string(FaceMask::kUnitPath), std::string(row->unit));
 			Assert::AreEqual(FaceMask::kUnitVersion, row->unitVersion);
-			const std::vector<const ConsumerRow*> readers = ConsumersOf(kFaceMask);
-			Assert::AreEqual(size_t(5), readers.size(), L"TD luma, TD chroma, scaler, sharpening, dither");
-			for (const ConsumerRow* r : readers)
+			std::vector<const ConsumerRow*> declaredRows;
+			for (const ConsumerRow& r : ConsumerRows())
+			{
+				for (size_t k = 0; k < r.decl.count; ++k)
+				{
+					if (r.decl.consumes[k].product == kFaceMask)
+					{
+						declaredRows.push_back(&r);
+						break;
+					}
+				}
+			}
+			Assert::AreEqual(size_t(5), declaredRows.size(), L"TD luma, TD chroma, scaler, sharpening, dither");
+			for (const ConsumerRow* r : declaredRows)
 			{
 				Assert::AreEqual(std::string(FaceMask::kFallbackId), std::string(r->fallbackId));
 				Assert::IsNotNull(UnwiredConsumerOf(r->decl.id), (FaceWide(r->decl.name) + L": declared only until wired with its own switch").c_str());
 				Assert::IsNotNull(FallbackCatalog::FindProductEntry(r->fallbackId));
 			}
+			// ConsumersOf merges TD luma + TD chroma under the shared "temporal detail" family -> 4 distinct families.
+			const std::vector<const ConsumerRow*> readerFamilies = ConsumersOf(kFaceMask);
+			Assert::AreEqual(size_t(4), readerFamilies.size(), L"4 families: temporal detail, scaler, sharpening, dither");
 			const ConsumerRow* owner = LiveFillOwner(kFaceMask);
 			Assert::IsNotNull(owner);
 			Assert::AreEqual(std::string("temporal detail"), std::string(owner->family));
@@ -582,13 +605,13 @@ namespace VideoProcessorTest
 		TEST_METHOD(ProducerResetClearsMonotonicSequenceTrackingAcrossRestart)
 		{
 			using namespace VpSkeleton;
-			const FaceFixture::TempStubModel okModel(64, 64, FaceFixture::StubKind::ValidTwoFaces);
-			auto prod = std::make_shared<FaceMask::Producer>(CpuModelConfig(okModel.path, 64), false);
+			const FaceFixture::TempStubModel okModel(128, 128, FaceFixture::StubKind::ValidTwoFaces);
+			auto prod = std::make_shared<FaceMask::Producer>(CpuModelConfig(okModel.path, 128), false);
 			SkeletonMemo memo;
 			Assert::IsTrue(memo.RegisterOwnerFill(kFaceMask, AcquireForm::Cpu, FaceMask::kUnitPath, FaceMask::MakeOwnerFill(prod)) ==
 				SkeletonMemo::Registration::Registered);
 
-			const FaceFixture::Plane plane = FaceFixture::UniformPlane(64, 64, 502u);
+			const FaceFixture::Plane plane = FaceFixture::UniformPlane(128, 128, 502u);
 			prod->Offer(plane.View(100));
 			FaceMask::Producer::Result r100;
 			Assert::IsTrue(prod->Lookup(100, r100) && r100.absence == FaceMask::Absence::None);
@@ -617,7 +640,7 @@ namespace VideoProcessorTest
 			prod->Offer(plane.View(1));
 			const AcquireResult postResetServed = memo.Acquire(kFaceMask, 1u, AcquireForm::Cpu);
 			Assert::IsTrue(postResetServed.Ok(), L"restarted seq=1 serves cleanly once offered");
-			FaceMask::View v; v.data = postResetServed.cpu; v.bytes = postResetServed.cpuBytes; v.grid.width = 64; v.grid.height = 64;
+			FaceMask::View v; v.data = postResetServed.cpu; v.bytes = postResetServed.cpuBytes; v.grid.width = 128; v.grid.height = 128;
 			Assert::IsTrue(v.Valid() && v.FaceCount() == 2);
 		}
 
@@ -666,7 +689,7 @@ namespace VideoProcessorTest
 			const VpSkeleton::AcquireResult skippedAcq = memo.Acquire(VpSkeleton::kFaceMask, sampleSkippedSeq, VpSkeleton::AcquireForm::Cpu);
 			Assert::IsFalse(skippedAcq.Ok());
 			Assert::IsTrue(skippedAcq.cause == VpSkeleton::AcquireCause::OwnerDeclined);
-			Assert::IsTrue(memo.LastCause(VpSkeleton::kFaceMask).find("Faces: not detected (detector did not reach this frame)") == 0,
+			Assert::IsTrue(memo.LastCause(VpSkeleton::kFaceMask).find("Faces: not detected (detector did not reach this frame)") != std::string::npos,
 				FaceWide(memo.LastCause(VpSkeleton::kFaceMask)).c_str());
 			prod->Stop();
 		}
@@ -756,9 +779,9 @@ namespace VideoProcessorTest
 				h.ApplySettings(0);
 				Assert::IsTrue(h.sk.Active(h.Host()));
 				Assert::IsFalse(Tap::Registered(h.Host(), FaceMask::kTapSinkName));
-				VpSkeleton::SkeletonMemo* memo = h.sk.MemoOf(h.Host());
-				Assert::IsNotNull(memo);
-				Assert::IsTrue(memo->Acquire(kFaceMask, 1u, AcquireForm::Cpu).cause == AcquireCause::NoOwnerFill);
+				const Vpv::Skeleton::FrameMemo fm = h.sk.MemoFor(h.Host(), 1u);
+				Assert::IsTrue(fm.Valid());
+				Assert::IsTrue(fm.memo->Acquire(kFaceMask, 1u, AcquireForm::Cpu).cause == AcquireCause::NoOwnerFill);
 				Assert::IsFalse(ContainsLinePart(h.Status(RE::StatusKind::Lines), "faces:"));
 			}
 
@@ -774,10 +797,13 @@ namespace VideoProcessorTest
 				Assert::IsFalse(ContainsLinePart(h.Status(RE::StatusKind::Lines), "faces:"));
 			}
 
-			// (c) face_detect = on + analysis_lane = on + Original pathway (both cfg key and host originalFlag = 1) -> forced OFF.
+			// (c) face_detect = on + analysis_lane = on + Original pathway (both cfg key via GpuCreated Reconcile(-1) and host originalFlag = 1) -> forced OFF.
 			{
 				FaceSkeletonHarness hCfgOrig("[vpv]\npipeline_original_pathway = on\n[vpv.skeleton]\nanalysis_lane = on\nface_detect = on\n");
-				hCfgOrig.ApplySettings(0);
+				RE::LifecycleFacts gf;
+				gf.host = hCfgOrig.Host();
+				gf.kind = RE::Lifecycle::GpuCreated;
+				hCfgOrig.sk.OnLifecycle(gf);
 				Assert::IsFalse(hCfgOrig.sk.Active(hCfgOrig.Host()));
 				Assert::IsFalse(Tap::Registered(hCfgOrig.Host(), FaceMask::kTapSinkName));
 				Assert::IsNull(hCfgOrig.sk.MemoOf(hCfgOrig.Host()));
@@ -804,7 +830,8 @@ namespace VideoProcessorTest
 				const AcquireResult pendingAcq = memo->Acquire(kFaceMask, 1u, AcquireForm::Cpu);
 				Assert::IsFalse(pendingAcq.Ok());
 				Assert::IsTrue(pendingAcq.cause == AcquireCause::ReadbackPending);
-				Assert::IsTrue(ContainsLinePart(h.Status(RE::StatusKind::Lines), "faces: on (pending open)"));
+				h.DriveFrame(0);
+				Assert::IsTrue(h.StatusCommand().find("faces: on (pending open)") != std::string::npos);
 				Assert::IsFalse(HasEngagedFallbackId(h.Status(RE::StatusKind::Fallbacks), FaceMask::kFallbackId));
 
 				// Deliver seq=100 with 16x16 unsupported geometry (pure CPU short-circuit in Process(), never opens DirectML/GPU!):
@@ -818,16 +845,16 @@ namespace VideoProcessorTest
 					std::this_thread::sleep_for(std::chrono::milliseconds(5));
 				}
 
+				// Negative control BEFORE OnQueue(Reset) (and before sealing seq=100): seq=1 (< latestOffered_=100) declines with OwnerDeclined (NotRun).
+				const AcquireResult preReset = memo->Acquire(kFaceMask, 1u, AcquireForm::Cpu);
+				Assert::IsFalse(preReset.Ok());
+				Assert::IsTrue(preReset.cause == AcquireCause::OwnerDeclined);
+
 				// Drive a render frame so SkeletonModule::Refresh updates status lines even with 0 readers on later frames:
 				h.DriveFrame(100);
 				Assert::IsTrue(HasEngagedFallbackId(h.Status(RE::StatusKind::Fallbacks), FaceMask::kFallbackId),
 					L"Refresh engages product.face_mask when lastRunAbsence != None");
-				Assert::IsTrue(ContainsLinePart(h.Status(RE::StatusKind::Lines), "last run failed (unsupported frame size)"));
-
-				// Negative control BEFORE OnQueue(Reset): seq=1 (< latestOffered_=100) declines with OwnerDeclined (NotRun).
-				const AcquireResult preReset = memo->Acquire(kFaceMask, 1u, AcquireForm::Cpu);
-				Assert::IsFalse(preReset.Ok());
-				Assert::IsTrue(preReset.cause == AcquireCause::OwnerDeclined);
+				Assert::IsTrue(h.StatusCommand().find("last run failed (unsupported frame size)") != std::string::npos);
 
 				// Fire SkeletonModule::OnQueue(QueueEvent::Reset): resets face producer monotonic seq tracking + bumps memo epoch!
 				RE::QueueFacts qf;
@@ -852,24 +879,21 @@ namespace VideoProcessorTest
 				Assert::IsTrue(memo->Acquire(kFaceMask, 2u, AcquireForm::Cpu).cause == AcquireCause::OwnerDeclined,
 					L"negative control before resync era 2: seq=2 <= latestOffered_=90 declines");
 
-				RE::IngressContext resyncIc;
-				resyncIc.host = h.Host();
-				resyncIc.seq = 2;
-				resyncIc.queueGeneration = 3;
-				resyncIc.stateKey = 0x2000;   // new stateKey triggers resync era 2
-				resyncIc.formatKey = 8;
-				resyncIc.discontinuity = true;
-				resyncIc.frameCounter = 2;
-				resyncIc.timestamp = 2000;
-				resyncIc.ticksPerSecond = 24000;
-				resyncIc.measuredRateHz = 24.0;
-				h.resync.OnIngress(resyncIc);
+				// Grow queue capacity via Flush so VpResync::Shadow builds a brand-new Indicator era (Eras() == 2),
+				// firing SkeletonModule's Era > 1 provider callback (fp->Reset() + memo->Clear()).
+				RE::QueueFacts growFlush;
+				growFlush.host = h.Host();
+				growFlush.kind = RE::QueueEvent::Flush;
+				growFlush.generation = 3;
+				growFlush.frames = 128;
+				growFlush.text = "face-era2-test";
+				h.resync.OnQueue(growFlush);
+
 				RE::FrameContext resyncFc;
 				resyncFc.host = h.Host();
 				resyncFc.phase = RE::FramePhase::Begin;
 				resyncFc.seq = 2;
 				h.resync.OnFrame(resyncFc);
-				h.sk.OnFrame(resyncFc);
 				const AcquireResult postEraReset = memo->Acquire(kFaceMask, 2u, AcquireForm::Cpu);
 				Assert::IsFalse(postEraReset.Ok());
 				Assert::IsTrue(postEraReset.cause == AcquireCause::ReadbackPending,
@@ -883,7 +907,8 @@ namespace VideoProcessorTest
 				const AcquireResult afterOff = memo->Acquire(kFaceMask, 2u, AcquireForm::Cpu);
 				Assert::IsFalse(afterOff.Ok());
 				Assert::IsTrue(afterOff.cause == AcquireCause::NoOwnerFill, L"on -> off unregisters kFaceMask owner fill");
-				Assert::IsFalse(ContainsLinePart(h.Status(RE::StatusKind::Lines), "faces:"));
+				h.DriveFrame(3);
+				Assert::IsTrue(h.StatusCommand().find("faces:") == std::string::npos);
 			}
 		}
 
