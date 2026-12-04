@@ -4,6 +4,59 @@
 // Single include in src/VP-V/host/VpvHostImpl.cpp (outside Bill's LibplaceboVideoRenderer.cpp TU).
 // Implements VpvHostAccess, VpvHostAccess::ImplState, and VpvHostAccess::RendererState
 // with ZERO out-of-line LibplaceboVideoRenderer::* or Impl::* method definitions.
+//
+// =========================================================================
+// Table of Contents
+// =========================================================================
+//  1. Includes, Original-Pathway Dispatch Helpers & ImplState .inl Imports
+//  2. ImplState Destructor & Subsystem Forwarding Methods
+//       2a. Destructor & frame-analysis preparation
+//       2b. LED / ambient intent forwarding
+//       2c. Presentation, render-ahead & repeat-reuse forwarding
+//       2d. Motion estimation, de-judder & sigma-delta vector forwarding
+//       2e. Renderer hooks, calibration LUT, NLS, shader status & entrance bindings
+//       2f. Intent motion, SDR lift & motion-producer planning
+//  3. Internal Host Helpers (VpvLvrHelpers)
+//       Adapter release, rule gating, frame-meta pruning, ApplyVpvSettingsToImpl,
+//       ConsumePendingVpvSettingsLocked, PresentDejudderExtrasImpl
+//  4. S6: Settings Load & Display-Rule Tracking
+//       OnProfileRuleApplied, OnSettingsLoaded
+//  5. S7: GPU & Queue Lifecycle
+//       PrepareGpuDevice, OnGpuCreated, OnGpuReleased (teardown & DestroyImpl),
+//       OnQueueFlush, ConsumeSceneDetectorSentinel, OnBacklogDrop, OnStateAccepted
+//  6. S1: Ingress & Frame Conversion
+//       DecideIngress, OnFrameEnqueued, ConvertFrame, OnConvertedPublished
+//  7. S2: RenderLoop Lookahead, Dequeue, Output Planning & Queue Target
+//       CollectPreviewAhead, RunPreviewAheadWalks, OnFrameDequeued,
+//       ResolveMotionEngine, ResolvedMotionSettings, PlanOutputs,
+//       VpSchedulesRefreshes, TryPresentCalibrationPattern, WaitForDequeueLocked,
+//       ResolveQueueTarget
+//  8. S3 / S4 / S5: RenderLocked Upload, Scene Analysis, Entrance, Draw & Present
+//       PrepareRawPayload, AnalyzeScene, RestoreLockedBillChroma,
+//       ApplyRenderParameters, TryCreateAlphaFormatter, FillNativeAnalysisBytes,
+//       AppendProfileDeltaText, IsExtraTunnelRgbFallback, IsRawRgbUpload,
+//       TryUploadRawOrDv, FinishUploadedImageRepr, StageVpPhaseFrame,
+//       AdjustPresentSample, OnEntrance, IsOriginalPathway, AfterRender,
+//       PlanPresentInterval, AfterPresent
+//  9. Cross-TU Hooks Called from Vpv::Renderer (VpvRenderer.cpp)
+//       IngressGate, unattached-lock & staged-settings guards, BeforeBuild, AfterBuild,
+//       BeforeStop, AfterRetire, BeforeRendererDestroying (~Vpv::Renderer() teardown:
+//       thread join & OnGpuReleased before base RetireOutput()), BeforeReset,
+//       BeforeResetLiveQueue, BeforeDisplayChange, IsRebaseWarmupPending,
+//       SetActivityToastOverlay, GetActivityToastSnapshot, IsRendererOriginalPathway,
+//       OnVideoStateCheckRebuild, AppendActiveCustomShaders,
+//       AppendPresentationTimingStatus, OnQueueFramePolicyUpdated,
+//       OnFrameQueueMaxSizeUpdated, OnApplyApplicationState
+// 10. Static LVR Hook Registration & Test Settings-Dump Helpers
+//       RegisterLvrStaticHooks, BeginTestSettingsLoad, EndTestSettingsLoad,
+//       GetStagedVpvFingerprint, AppendStagedVpvSettingsDump, DescribeStagedVpvSettings
+// 11. Refactored RendererState .inl Imports
+//       IngressPolicy, TimedFileFrames, QueueDelayHold, QueueTarget, StatusMethods
+// =========================================================================
+
+// =========================================================================
+// 1. Includes, Original-Pathway Dispatch Helpers & ImplState .inl Imports
+// =========================================================================
 
 #include <VP-V/abi/RendererAbiBridge.h>
 #include <VP-V/core/OriginalPathway.h>
@@ -37,7 +90,11 @@ namespace
 #include <VP-V/segments/EntranceHostMembers.inl>
 #include <VP-V/segments/EntrancePlanner.inl>
 
-// ---- ImplState destructor & forwarding member bodies ----
+// =========================================================================
+// 2. ImplState Destructor & Subsystem Forwarding Methods
+// =========================================================================
+
+// ---- 2a. Destructor & frame-analysis preparation ------------------------
 
 VpvHostAccess::ImplState::~ImplState()
 {
@@ -106,6 +163,8 @@ VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
 	return VpvPrepareAnalysisFrame(input, failureReason);
 }
 
+// ---- 2b. LED / ambient intent forwarding --------------------------------
+
 void VpvHostAccess::ImplState::ConfigureIntentInterpreter()
 {
 	if (pipelineSlots.OriginalPathway())
@@ -144,6 +203,8 @@ void VpvHostAccess::ImplState::EvaluateIntentBlackDisplay(
 		scene,
 		display);
 }
+
+// ---- 2c. Presentation, render-ahead & repeat-reuse forwarding -----------
 
 double VpvHostAccess::ImplState::RenderAheadNow()
 {
@@ -327,6 +388,8 @@ VpRepeatReuse::VpContext VpvHostAccess::ImplState::RepeatReuseContext(
 	return Vpv::PresentationHost::BuildRepeatReuseContext(h, image, target);
 }
 
+// ---- 2d. Motion estimation, de-judder & sigma-delta vector forwarding ---
+
 bool VpvHostAccess::ImplState::MotionVectorsRun() const
 {
 	return Vpv::MotionHost::MotionVectorsRun(pipelineSlots);
@@ -484,6 +547,8 @@ void VpvHostAccess::ImplState::BuildSigmaDeltaVectorsWithoutExtras(
 	Vpv::MotionHost::BuildSigmaDeltaVectorsWithoutExtras(h, sourceSequence, nextSourceSequence);
 }
 
+// ---- 2e. Renderer hooks, calibration LUT, NLS, shader status & entrance bindings ----
+
 void VpvHostAccess::ImplState::EnsureRebaseDispatch()
 {
 	Vpv::RendererHost::EnsureRebaseDispatch(rebaseDispatch, log, d3d11);
@@ -620,6 +685,8 @@ EntranceSegment::Bindings VpvHostAccess::ImplState::EntranceBindings()
 	};
 }
 
+// ---- 2f. Intent motion, SDR lift & motion-producer planning -------------
+
 void VpvHostAccess::ImplState::ConfigureIntentMotion()
 {
 	Vpv::IntentMotion::Configure(
@@ -687,7 +754,9 @@ void VpvHostAccess::ImplState::PlanMotionProducer()
 	vectorEngine.PlanProducer(pin);
 }
 
-// ---- Internal helpers for LvrHostAccess.inl ----
+// =========================================================================
+// 3. Internal Host Helpers (VpvLvrHelpers)
+// =========================================================================
 
 namespace VpvLvrHelpers
 {
@@ -960,7 +1029,7 @@ namespace VpvLvrHelpers
 }
 
 // =========================================================================
-// S6: Settings load & display-rule tracking
+// 4. S6: Settings Load & Display-Rule Tracking
 // =========================================================================
 
 void VpvHostAccess::OnProfileRuleApplied(
@@ -1192,7 +1261,7 @@ void VpvHostAccess::OnSettingsLoaded(
 }
 
 // =========================================================================
-// S7: GPU & queue lifecycle
+// 5. S7: GPU & Queue Lifecycle
 // =========================================================================
 
 VpvDeviceParamsGuard VpvHostAccess::PrepareGpuDevice(void* h, pl_d3d11_params& deviceParams)
@@ -1402,7 +1471,7 @@ void VpvHostAccess::OnStateAccepted(
 }
 
 // =========================================================================
-// S1: Ingress & conversion
+// 6. S1: Ingress & Frame Conversion
 // =========================================================================
 
 // VPV-GATED
@@ -1617,7 +1686,7 @@ void VpvHostAccess::OnConvertedPublished(
 }
 
 // =========================================================================
-// S2: RenderLoop lookahead, dequeue, output planning & queue target
+// 7. S2: RenderLoop Lookahead, Dequeue, Output Planning & Queue Target
 // =========================================================================
 
 // VPV-GATED
@@ -2310,7 +2379,7 @@ size_t VpvHostAccess::ResolveQueueTarget(
 }
 
 // =========================================================================
-// S3 / S4 / S5: RenderLocked upload, analysis, entrance, draw, present
+// 8. S3 / S4 / S5: RenderLocked Upload, Scene Analysis, Entrance, Draw & Present
 // =========================================================================
 
 // VPV-GATED
@@ -3359,7 +3428,7 @@ void VpvHostAccess::AfterPresent(
 }
 
 // =========================================================================
-// Cross-TU hooks called from Vpv::Renderer (VpvRenderer.cpp)
+// 9. Cross-TU Hooks Called from Vpv::Renderer (VpvRenderer.cpp)
 // =========================================================================
 
 Vpv::Ingress::CallbackGate& VpvHostAccess::IngressGate(LibplaceboVideoRenderer& r)
@@ -3874,7 +3943,7 @@ void VpvHostAccess::OnApplyApplicationState(
 }
 
 // =========================================================================
-// Static LVR hook registration & test settings-dump helpers (compiled in VpvHostImpl.cpp)
+// 10. Static LVR Hook Registration & Test Settings-Dump Helpers
 // =========================================================================
 
 void VpvHostAccess::RegisterLvrStaticHooks(const Vpv::LvrStaticHooks& hooks) noexcept
@@ -3918,6 +3987,10 @@ std::string VpvHostAccess::DescribeStagedVpvSettings(
 		MatcherSettingsFromProfile::MatcherSettings(ext, Dejudder::Settings());
 	return VpvRendererSettings::Describe(ext, motionFingerprint, m, rule);
 }
+
+// =========================================================================
+// 11. Refactored RendererState .inl Imports
+// =========================================================================
 
 // RendererState member bodies (refactored off Bill's LibplaceboVideoRenderer)
 #include <VP-V/modules/input/queue_timing/IngressPolicy.inl>

@@ -1,5 +1,59 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
+//
+// =========================================================================
+// Table of Contents
+// =========================================================================
+//  1. Includes, Type Aliases & Internal Utility Helpers
+//       Constants, SteadyUs, Faults, SameDims, DefaultEngine, product-class
+//       predicates, DispatchersCreated, RequestedStorage, QueryCard
+//  2. Core Lane & Host State Types (GpuWiring, Bundle, SceneVetoCode, HostState)
+//       GpuWiring, Bundle (P1/P4 producers, P10/P11/P12 GPU jobs, BindConsumers,
+//       MakeRegistry, AddGpuJob, ~Bundle), SceneVetoCode, HostState
+//  3. Internal P4, Scene-Verdict, Tap & GPU-Dispatcher Helpers
+//       ReadP4, RecordPrint, PairRecordPrint, PushScene, JudgeSceneApart,
+//       SceneVerdictLocked, DrainPending, OnSource, Dimensions, StopBundle,
+//       ReleaseDispatcher, UpdateDispatcher
+//  4. Scene Cut-Veto Seam & SkeletonModule Construction
+//       NoteConfirmedCut, ConfirmedCutAt, ConfirmedCutAtHost, SceneVetoOffCode,
+//       SceneVetoOffText, SkeletonModule::SkeletonModule (P16 & cut-veto setup)
+//  5. L-CORE MemoHost, HostRecord, Memo GPU Attach/Detach & ~SkeletonModule
+//       LowestLeadSample, MemoHost, HostRecord, AttachMemoGpu, DetachMemoGpu,
+//       SkeletonModule::~SkeletonModule
+//  6. HostRecord Accessors, Queue-Shape Feeds, MemoHostOf/MemoFor, Owner Fills & Diagnostics
+//       RecordOf, LaneStateOf, MemoEntryOf, D3d11DeviceOf, RecordRenderTid,
+//       RenderTidOf, queue-shape merges/publishes, PlanNoLaneGpu, MemoHostOf,
+//       MemoFor, RegisterOwnerFill, ReplaceOwnerFill, UnregisterOwnerFill,
+//       SpareOf, OverloadStateOf, OverloadArbiterOf, LeaseFor, DimsOf,
+//       WorkersRunning, TimingFeedOf, NoteRenderOnlyMs, QueueInUseOf,
+//       GpuDispatcherFor
+//  7. Render-Thread Lifecycle, Reconcile & Teardown
+//       OnLifecycle (GpuCreated, SettingsApplied, QueueDepth, GpuReleased /
+//       Shutdown 4-step teardown), Reconcile, Teardown
+//  8. External Demand, Dither-Need GPU Inputs & Engine Feed Queries
+//       SetExternalDemand, SetRaisingExternalDemand, ReconcileIfRaiseMoved,
+//       EraseExternal, ExternalErasures, ReadDitherNeedGpuInputs,
+//       SyncDitherNeedDisplayFacts, SetSealObserver, SetExternalLiveFill,
+//       ClearExternalDemand, CollectExternal, FeedCountersOf, P2FeedCountersOf,
+//       EngineFieldFactsOf
+//  9. U7 Scene Classification, Fade-Run Tracking & Scene Product
+//       SceneRunBefore, SceneFactsFor, SceneFactsOf, FillScene, SceneOf,
+//       SceneCountersOf
+// 10. Engine Feed Execution (FeedEngine & PublishEngineSlots)
+//       FeedEngine, PublishEngineSlots
+// 11. Capture/Queue Ingress, Memo Epoch/Discard & Queue-Window Derivation
+//       OnIngress, OnQueue, DeriveMemoWindow, TapRingStats, WindowBoardOf
+// 12. Frame Phases (OnFrame, OnAfterPresent, OnCollectAhead, Begin, AfterRender)
+//       OnFrame (CollectAhead, Entrance, Begin, AfterRender, MemoSeal),
+//       OnAfterPresent (FrameQuiet::Deferred, SpareHost, OverloadArbiter),
+//       OnCollectAhead, Begin, AfterRender
+// 13. Status Reporting, Commands, Query & Module Registration
+//       Refresh, OnStatus, OnCommand, Query, ClaimFailedNote, RegisterSkeletonModule
+// =========================================================================
+
+// =========================================================================
+// 1. Includes, Type Aliases & Internal Utility Helpers
+// =========================================================================
 
 #include <pch.h>
 #include "SkeletonModule.h"
@@ -210,6 +264,10 @@ namespace Vpv
 				return true;
 			}
 		}
+
+		// =========================================================================
+		// 2. Core Lane & Host State Types (GpuWiring, Bundle, SceneVetoCode, HostState)
+		// =========================================================================
 
 		// What the GPU products of a lane are wired to (70b G5). `dispatcher` null = none (Off / Shadow / no pl_gpu).
 		struct GpuWiring
@@ -798,6 +856,10 @@ namespace Vpv
 			std::string fullText;
 		};
 
+		// =========================================================================
+		// 3. Internal P4, Scene-Verdict, Tap & GPU-Dispatcher Helpers
+		// =========================================================================
+
 		namespace
 		{
 			// U7 v2 (U7-accuracy): the scene sequence judge over the lane's P4 records, under st.sceneMutex. Render thread: ReadOf (a peek,
@@ -1128,7 +1190,9 @@ namespace Vpv
 			}
 		}
 
-		// ---- construction -------------------------------------------------------------------------
+		// =========================================================================
+		// 4. Scene Cut-Veto Seam & SkeletonModule Construction
+		// =========================================================================
 		namespace
 		{
 			// U7-accuracy (owner ruling Q5): vector validity is invalidated at CONFIRMED cuts. The P5a facade asks this through its scene
@@ -1255,7 +1319,10 @@ namespace Vpv
 			}
 		}
 
-		// ---- L-CORE: the renderer's memo, with or without the lane (lead8/iface-L-CORE.md s2-s3) ----------------------------
+		// =========================================================================
+		// 5. L-CORE MemoHost, HostRecord, Memo GPU Attach/Detach & ~SkeletonModule
+		// =========================================================================
+		// (lead8/iface-L-CORE.md s2-s3)
 		struct MemoHost
 		{
 			explicit MemoHost(const void* h) : host(h), memo(std::make_shared<VpSkeleton::SkeletonMemo>()) {}
@@ -1396,7 +1463,9 @@ namespace Vpv
 			}
 		}
 
-		// ---- diagnostics & unified HostRecord accessors -------------------------------------------
+		// =========================================================================
+		// 6. HostRecord Accessors, Queue-Shape Feeds, MemoHostOf/MemoFor, Owner Fills & Diagnostics
+		// =========================================================================
 		std::shared_ptr<HostRecord> SkeletonModule::RecordOf(const void* host, bool create) const
 		{
 			if (!host)
@@ -1945,7 +2014,9 @@ namespace Vpv
 		}
 		unsigned long long SkeletonModule::GpuDispatchersCreated() { return DispatchersCreated().load(std::memory_order_relaxed); }
 
-		// ---- lifecycle (render thread) --------------------------------------------------------------
+		// =========================================================================
+		// 7. Render-Thread Lifecycle, Reconcile & Teardown
+		// =========================================================================
 		void SkeletonModule::OnLifecycle(RE::LifecycleFacts& f)
 		{
 			if (!f.host)
@@ -2330,7 +2401,10 @@ namespace Vpv
 					std::atomic_store(&rec->lane, std::shared_ptr<HostState>());   // the seal hooks hold weak references: they become no-ops
 		}
 
-		// ---- external demand and the engine feed (SK-W stage D) ---------------------------------------
+		// =========================================================================
+		// 8. External Demand, Dither-Need GPU Inputs & Engine Feed Queries
+		// =========================================================================
+		// (SK-W stage D)
 		void SkeletonModule::SetExternalDemand(const void* host, const void* owner, const std::vector<VpSkeleton::ConsumerDecl>& consumers,
 			const std::vector<VpSkeleton::ProductId>& publishedOutside)
 		{
@@ -2793,6 +2867,10 @@ namespace Vpv
 			if (const std::shared_ptr<HostState> st = LaneStateOf(host))
 				FeedEngine(*st, true);
 		}
+
+		// =========================================================================
+		// 9. U7 Scene Classification, Fade-Run Tracking & Scene Product
+		// =========================================================================
 
 		// The scene of `seq`: the sequence law's verdict (U7 v2, the renderer's CutTracker over the P4 records) and the fade over `seq - 1` ->
 		// `seq` (U7 v3: the pair law's OR the multi-frame law's, SceneRunBefore / FoldFadeRun). This is the classification only; the SCENE
@@ -3376,6 +3454,10 @@ namespace Vpv
 			return c;
 		}
 
+		// =========================================================================
+		// 10. Engine Feed Execution (FeedEngine & PublishEngineSlots)
+		// =========================================================================
+
 		// Render thread. AfterRender (retryOnly = false): takes the engine's newest verified field and publishes its slots; Begin and AfterRender
 		// both retry a field whose input slots were not there yet. Validity is the engine's own facade: the field's stamp (MotionValidity::StampAt),
 		// FieldEra (a restart of the numbering forgets what was pending) and PairSpansSlip (a pair that spans a slip is not published).
@@ -3657,7 +3739,10 @@ namespace Vpv
 		}
 
 
-		// ---- queue (capture / queue threads) ----------------------------------------------------------
+		// =========================================================================
+		// 11. Capture/Queue Ingress, Memo Epoch/Discard & Queue-Window Derivation
+		// =========================================================================
+		// (capture / queue threads)
 		void SkeletonModule::OnIngress(RE::IngressContext& c)
 		{
 			if (!c.host || c.fromFile || c.seq <= 0 || c.frameCounter <= 0)
@@ -3862,7 +3947,10 @@ namespace Vpv
 			return mh ? &mh->board : nullptr;   // valid while the host's memo table entry lives (render-thread / test use)
 		}
 
-		// ---- frame phases (render thread) -------------------------------------------------------------
+		// =========================================================================
+		// 12. Frame Phases (OnFrame, OnAfterPresent, OnCollectAhead, Begin, AfterRender)
+		// =========================================================================
+		// (render thread)
 		bool SkeletonModule::OnFrame(RE::FrameContext& c)
 		{
 			if (c.phase == RE::FramePhase::CollectAhead)
@@ -4682,7 +4770,9 @@ namespace Vpv
 			}
 		}
 
-		// ---- status -----------------------------------------------------------------------------------
+		// =========================================================================
+		// 13. Status Reporting, Commands, Query & Module Registration
+		// =========================================================================
 		// Render thread: rebuilds the cached text the other threads read (every frame at first and while
 		// something changes, then every kRefreshEvery frames).
 		void SkeletonModule::Refresh(HostState& st)
