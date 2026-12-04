@@ -4,6 +4,8 @@
 #include <VP-V/modules/motion/estimation/global_model/GlobalModelFit.h>
 #include <VP-V/modules/motion/estimation/global_model/GlobalModelGeometry.h>
 #include <VP-V/modules/motion/estimation/global_model/StaticHypothesis.h>
+#include <VP-V/modules/motion/estimation/global_model/PhotometricVerdict.h>
+#include "PhotometricRefineScenes.h"
 #include "SyntheticCameraFields.h"
 #include <VP-V/tests/support/D0Time.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
@@ -2118,6 +2120,654 @@ namespace VideoProcessorTest
 				dynUs[kIters / 2], dynUs[(kIters * 95) / 100],
 				objUs[kIters / 2], objUs[(kIters * 95) / 100]);
 			Logger::WriteMessage(report);
+		}
+
+		// ---- Round 4/5 Red-Team adversarial tests (N1, M1, and Option (c) two-layer resolution + negative controls) ----
+
+		TEST_METHOD(CamfixR5N1VectorConsistencyAndHistoryRatesPreservedAcrossGrainyR3)
+		{
+			// Synthetic low-light, heavy-grain 1080p pair (s = 2.0, 960 x 540 luma, mean luma ~83 codes, +-8 codes film grain)
+			// where the true pixel motion is static (0.0, 0.0) while the forward/backward vector fields carry a self-consistent
+			// estimator bias (+0.45, +0.45) px (hypot = 0.636 px <= 3 * precisionPx = 0.66 px at precisionPx = 0.22 px, while
+			// 0.636 / (4 * 0.22) = 0.723 -> devTerm = 0.277 < 0.30 would falsely trigger InverseMismatch if Finish judged
+			// backward consistency against the R3-refined model instead of the vector fit's model).
+			const int frameW = 1920, frameH = 1080;
+			const double s = 2.0;
+			const int lw = static_cast<int>(frameW / s), lh = static_cast<int>(frameH / s);
+			GridSpec g1080;
+			g1080.w = (frameW + 15) / 16;
+			g1080.h = (frameH + 15) / 16;
+			g1080.blockSize = 16.0;
+			const Rect pic1080 = R3Scenes::Pic(frameW, frameH);
+
+			const double trueTx = 0.0, trueTy = 0.0;
+			const double biasX = 0.45, biasY = 0.45;
+			const double precPx = 0.22;   // 3 * 0.22 = 0.66 px > 0.636 px R3 gate; 4 * 0.22 = 0.88 px backward gate
+
+			const std::vector<R3Scenes::Wave> waves = R3Scenes::MakeWaves(21, s, 60.0);
+			const std::vector<uint8_t> lumA1 = R3Scenes::To8(
+				R3Scenes::RenderD(lw, lh, s, std::vector<R3Scenes::Layer>(1, R3Scenes::Shifted(waves, 0.0, 0.0)), 1.0, -45.0, 101, 8.0));
+			const std::vector<uint8_t> lumB1 = R3Scenes::To8(
+				R3Scenes::RenderD(lw, lh, s, std::vector<R3Scenes::Layer>(1, R3Scenes::Shifted(waves, trueTx, trueTy)), 1.0, -45.0, 102, 8.0));
+			const std::vector<uint8_t> lumB2 = R3Scenes::To8(
+				R3Scenes::RenderD(lw, lh, s, std::vector<R3Scenes::Layer>(1, R3Scenes::Shifted(waves, trueTx, trueTy)), 1.0, -45.0, 103, 8.0));
+
+			auto makeBiasedCrowdField = [&](uint64_t noiseSeed)
+			{
+				Field f(g1080, pic1080);
+				f.FromModel(PanModel(trueTx + biasX, trueTy + biasY), true);
+				f.AddNoise(0.12, noiseSeed);
+				// 40% scattered crowd movers so background vector rawShare is ~0.60 (>= inlierShareHi = 0.55 -> inlierShare == 1.0),
+				// whereas shifting the candidate by -0.636 px without N1 drops background blocks near the positive noise edge.
+				SplitMix64 crng(noiseSeed ^ 0x55AA1234ull);
+				for (int y = 0; y + 1 < f.gridH; y += 2)
+					for (int x = 0; x + 1 < f.gridW; x += 2)
+						if (crng.Unit() < 0.40)
+							f.AddObject(x, y, 2, 2, (crng.Unit() - 0.5) * 60.0, (crng.Unit() - 0.5) * 60.0);
+				return f;
+			};
+
+			const Field f1 = makeBiasedCrowdField(5101);
+			const Field f2 = makeBiasedCrowdField(5102);
+
+			// Same-input vector-only negative control: without R3 luma refinement, the fitter stays stuck at (+0.45, +0.45) px.
+			CameraMotion vecOnly;
+			{
+				Fitter fVec;
+				PairInput inVec = f1.Input(kPairSeconds, 5);
+				inVec.precisionPx = precPx;
+				vecOnly = fVec.Fit(inVec);
+				Require(vecOnly.valid && vecOnly.reason == Reason::Ok && vecOnly.confidence >= 0.5, Fmt("vector-only baseline", vecOnly));
+				const double vecBiasErr = std::hypot(vecOnly.params.h[2] - trueTx, vecOnly.params.h[5] - trueTy);
+				Assert::IsTrue(vecBiasErr > 0.50, L"same-input negative control: vector-only fit retains the > 0.5 px vector bias");
+			}
+
+			// Pair 1 + Pair 2 + post-cut seeded Pair 3->4 under grainy R3 refinement:
+			Fitter fitter;
+			PhotometricInput photo1;
+			photo1.luma = R3Scenes::View8(lumA1, lumB1, lw, lh, s);
+			PairInput in1 = f1.Input(kPairSeconds, 5);
+			in1.precisionPx = precPx;
+			in1.photometric = &photo1;
+			const CameraMotion r1 = fitter.Fit(in1);
+
+			Assert::IsTrue(photo1.outcome == PhotometricOutcome::Refined, L"grainy low-light R3 must refine the biased vector model");
+			Assert::IsTrue(photo1.result.status == RefineStatus::Refined, L"grainy low-light R3 status must be Refined");
+			// Verify the heavy film grain genuinely exceeds the legacy 8.0 codes^2 floor while staying inside M1's Huber knee cost.
+			const double sigma1Sq = photo1.result.robustSigma * photo1.result.robustSigma;
+			Assert::IsTrue(photo1.result.residualAfter > kPhotometricBrightnessFloorCodes2,
+				L"premise: grainy low-light residual exceeds the legacy 8.0 codes^2 floor");
+			Assert::IsTrue(photo1.result.residualAfter <= kPhotometricKneeCostPerSigma2 * sigma1Sq,
+				L"M1: grainy low-light residual lies within kPhotometricKneeCostPerSigma2 * sigma^2");
+			Require(r1.valid && r1.reason == Reason::Ok && r1.confidence >= 0.5, Fmt("N1 grainy R3 pair 1", r1));
+			Assert::AreEqual<uint8_t>(0, static_cast<uint8_t>(r1.verdictFlags & kVerdictPhotometricDisagreement),
+				L"agreeing grainy R3 refine must not flag photometric disagreement");
+			Assert::IsTrue(std::hypot(r1.params.h[2] - trueTx, r1.params.h[5] - trueTy) < 0.12,
+				L"R3 recovers the true pixel luma motion within 0.12 px despite heavy film grain");
+			// N1: vector self-consistency signals (inlierShare, inverse) are evaluated on the vector fit, not the R3-shifted model.
+			Assert::IsTrue(SameBits(r1.signals.inlierShare, vecOnly.signals.inlierShare),
+				L"N1: vector inlierShare is preserved bit-for-bit across R3 refinement");
+			Assert::IsTrue(r1.signals.inverse > 0.90,
+				L"N1: backward-field consistency is judged on the vector model (not penalized into InverseMismatch)");
+
+			// Pair 2: steady continuation of the same biased vector stream. HistoryRates() fed Pair 1's vector rates into m_temporal,
+			// so Pair 2's vector rates match the temporal prediction like-with-like (temporal > 0.95).
+			PhotometricInput photo2;
+			photo2.luma = R3Scenes::View8(lumB1, lumB2, lw, lh, s);
+			PairInput in2 = f2.Input(kPairSeconds, 6);
+			in2.precisionPx = precPx;
+			in2.photometric = &photo2;
+			const CameraMotion r2 = fitter.Fit(in2);
+			Require(r2.valid && r2.reason == Reason::Ok && r2.confidence >= 0.5, Fmt("N1 grainy R3 pair 2", r2));
+			Assert::IsTrue(r2.signals.temporal > 0.95,
+				L"N1 HistoryRates(): consecutive R3-refined pair preserves like-with-like vector temporal consistency (> 0.95)");
+
+			// Negative control for HistoryRates(): if m_temporal held the un-biased luma rate (0, 0) (pre-N1 bug) and then saw f2's
+			// (+0.45, +0.45) vector rate, temporal consistency drops sharply (~0.59 vs > 0.95).
+			{
+				Field fZero(g1080, pic1080);
+				fZero.FromModel(PanModel(trueTx, trueTy), true);
+				fZero.AddNoise(0.03, 5199);
+				Fitter fNoHist;
+				PairInput inZero = fZero.Input(kPairSeconds, 5);
+				inZero.precisionPx = precPx;
+				(void)fNoHist.Fit(inZero);
+				PairInput inJump = f2.Input(kPairSeconds, 6);
+				inJump.precisionPx = precPx;
+				const CameraMotion rJump = fNoHist.Fit(inJump);
+				Assert::IsTrue(rJump.signals.temporal < 0.70 && r2.signals.temporal > rJump.signals.temporal + 0.25,
+					L"HistoryRates() negative control: feeding refined (0,0) instead of vector rates degrades next-pair temporal signal");
+			}
+
+			// Post-cut seed path (GlobalModelFit.cpp:2737): HistoryRates(seed) must also feed vector rates across a seeded cut.
+			PhotometricInput photoSeed, photoPost;
+			photoSeed.luma = R3Scenes::View8(lumA1, lumB1, lw, lh, s);
+			photoPost.luma = R3Scenes::View8(lumA1, lumB1, lw, lh, s);
+			PairInput inNext = f1.Input(kPairSeconds, 8);
+			inNext.precisionPx = precPx;
+			inNext.photometric = &photoSeed;
+			PairInput inCut = f1.Input(kPairSeconds, 7);
+			inCut.precisionPx = precPx;
+			inCut.cut = true;
+			inCut.next = &inNext;
+			const CameraMotion rCut = fitter.Fit(inCut);
+			Require(rCut.valid && rCut.reason == Reason::PostCutSeeded && rCut.confidence >= 0.5, Fmt("N1 post-cut seed", rCut));
+
+			PairInput inAfterCut = f2.Input(kPairSeconds, 8);
+			inAfterCut.precisionPx = precPx;
+			inAfterCut.photometric = &photoPost;
+			const CameraMotion rAfterCut = fitter.Fit(inAfterCut);
+			Require(rAfterCut.valid && rAfterCut.reason == Reason::Ok && rAfterCut.confidence >= 0.5, Fmt("N1 after seeded cut", rAfterCut));
+			Assert::IsTrue(rAfterCut.signals.temporal > 0.95,
+				L"N1 HistoryRates(seed): post-cut seed preserves vector temporal consistency on the following pair");
+
+			// Fitter::Reset() clears m_haveConsistencyRates so the first pair after Reset() has neutral temporal == 0.5.
+			fitter.Reset();
+			PhotometricInput photoReset;
+			photoReset.luma = R3Scenes::View8(lumA1, lumB1, lw, lh, s);
+			PairInput inReset = f1.Input(kPairSeconds, 9);
+			inReset.precisionPx = precPx;
+			inReset.photometric = &photoReset;
+			const CameraMotion rReset = fitter.Fit(inReset);
+			Assert::AreEqual(0.5, rReset.signals.temporal, 0.0, L"Fitter::Reset clears consistency rate history to neutral 0.5");
+
+			// Mandatory same-input negative controls: genuine structural photometric disagreement (mismatched warped images!)
+			// on the exact same biased vector field f1 MUST be rejected by PhotometricVerdict and demoted to Ambiguous (< 0.5).
+			{
+				// (i) Discordant warped image shifted by (+1.85, +0.45) px (1.40 px away from vector fit > 3 * 0.22 = 0.66 px):
+				const std::vector<uint8_t> lumDiscordant = R3Scenes::To8(
+					R3Scenes::RenderD(lw, lh, s, std::vector<R3Scenes::Layer>(1, R3Scenes::Shifted(waves, 1.85, 0.45)), 1.0, -45.0, 104, 8.0));
+				PhotometricInput photoBadWarp;
+				photoBadWarp.luma = R3Scenes::View8(lumA1, lumDiscordant, lw, lh, s);
+				Fitter fBadWarp;
+				PairInput inBadWarp = f1.Input(kPairSeconds, 5);
+				inBadWarp.precisionPx = precPx;
+				inBadWarp.photometric = &photoBadWarp;
+				const CameraMotion rBadWarp = fBadWarp.Fit(inBadWarp);
+				Assert::IsTrue(photoBadWarp.outcome == PhotometricOutcome::FellBack,
+					L"negative control (discordant warp): PhotometricVerdict refuses > 3-sigma warp as FellBack");
+				Assert::IsTrue(photoBadWarp.result.status == RefineStatus::FellBackTooFar,
+					L"negative control (discordant warp): status set to FellBackTooFar");
+				Assert::IsTrue(rBadWarp.valid && rBadWarp.reason == Reason::Ambiguous && rBadWarp.confidence < 0.5,
+					L"negative control (discordant warp): record demoted to Ambiguous with confidence < 0.5");
+				Assert::IsTrue((rBadWarp.verdictFlags & kVerdictPhotometricDisagreement) != 0,
+					L"negative control (discordant warp): kVerdictPhotometricDisagreement bit set");
+			}
+			{
+				// (ii) Contrast-inverted / structurally mismatched warped image violating brightness constancy:
+				std::vector<uint8_t> lumInverted(lumB1.size());
+				for (size_t idx = 0; idx < lumB1.size(); ++idx)
+					lumInverted[idx] = static_cast<uint8_t>(255u - lumB1[idx]);
+				PhotometricInput photoInverted;
+				photoInverted.luma = R3Scenes::View8(lumA1, lumInverted, lw, lh, s);
+				Fitter fInverted;
+				PairInput inInverted = f1.Input(kPairSeconds, 5);
+				inInverted.precisionPx = precPx;
+				inInverted.photometric = &photoInverted;
+				const CameraMotion rInverted = fInverted.Fit(inInverted);
+				Assert::IsTrue(photoInverted.outcome == PhotometricOutcome::FellBack,
+					L"negative control (mismatched inverted image): R3 falls back");
+				Assert::IsTrue(rInverted.valid && rInverted.reason == Reason::Ambiguous && rInverted.confidence < 0.5,
+					L"negative control (mismatched inverted image): record demoted to Ambiguous with confidence < 0.5");
+				Assert::IsTrue((rInverted.verdictFlags & kVerdictPhotometricDisagreement) != 0,
+					L"negative control (mismatched inverted image): kVerdictPhotometricDisagreement bit set");
+			}
+		}
+
+		TEST_METHOD(CamfixR5M1NoiseRelativeHuberKneeAcceptsGrainAndRejectsStructuralMismatch)
+		{
+			// 1. Verify exact contract derivation: kPhotometricKneeCostPerSigma2 == 0.5 * huberK^2.
+			Assert::AreEqual(0.5 * RefineOptions().huberK * RefineOptions().huberK, kPhotometricKneeCostPerSigma2, 1e-15,
+				L"kPhotometricKneeCostPerSigma2 must equal 0.5 * huberK^2");
+
+			// 2. Direct PhotometricVerdict boundary invariants on FellBackNoImprovement (worsened == false, elevated active):
+			const Params vecModel = PanModel(0.0, 0.0);
+			{
+				RefineResult grainyExact;
+				grainyExact.status = RefineStatus::FellBackNoImprovement;
+				grainyExact.model = vecModel;
+				grainyExact.robustSigma = 6.0;    // knee cost = 0.9045125 * 36 = 32.56 codes^2
+				grainyExact.residualBefore = 16.5;
+				grainyExact.residualAfter = 16.5; // > 8.0 (legacy brightness floor), <= 32.56 (M1 Huber knee cost)
+				bool disagreed = true;
+				(void)PhotometricVerdict(vecModel, grainyExact, 0.25, &disagreed);
+				Assert::IsFalse(disagreed, L"M1: noise-level grainy residual (<= knee * sigma^2) must be accepted");
+
+				RefineResult structMismatch = grainyExact;
+				structMismatch.robustSigma = 3.0; // knee cost = 0.9045125 * 9 = 8.14 codes^2 < 16.5
+				bool structDisagreed = false;
+				(void)PhotometricVerdict(vecModel, structMismatch, 0.25, &structDisagreed);
+				Assert::IsTrue(structDisagreed, L"M1 negative control: residual above both 8.0 and knee * sigma^2 must be rejected");
+
+				RefineResult worsenedGrain = grainyExact;
+				worsenedGrain.residualBefore = 16.0;
+				worsenedGrain.residualAfter = 16.5; // strictly worsened > kPhotometricQuantFloorCodes2 (1.125)
+				bool worsenedDisagreed = false;
+				(void)PhotometricVerdict(vecModel, worsenedGrain, 0.25, &worsenedDisagreed);
+				Assert::IsTrue(worsenedDisagreed, L"worsened branch still rejects strictly worsening residuals regardless of sigma");
+			}
+
+			// 3. End-to-end Fitter::Fit test on real 1080p 8-bit luma planes (44,352 candidate gradient pixels < targetPixels = 50,000)
+			// where symmetric paired tiles give zero Gauss-Newton gradient at the exact vector fit (FellBackNoImprovement with
+			// residualAfter == residualBefore):
+			//  * (A, B_grain): heavy film grain |r| in {5, 6} codes -> sigma = 7.413, cost = 10.68 > 8.0, <= 49.71 -> ACCEPTED (Ok).
+			//  * (A, B_struct): same template A & same vector field, 55% clean (|r|=1) + 45% structural mismatch (|r|=32) ->
+			//    sigma = 1.4826, cost = 20.74 > max(8.0, 1.99) -> REJECTED (Ambiguous + kVerdictPhotometricDisagreement).
+			const int frameW = 1920, frameH = 1080;
+			const double s = 2.0;
+			const int lw = static_cast<int>(frameW / s), lh = static_cast<int>(frameH / s);
+			GridSpec g1080;
+			g1080.w = (frameW + 15) / 16;
+			g1080.h = (frameH + 15) / 16;
+			g1080.blockSize = 16.0;
+			Field fStatic(g1080, R3Scenes::Pic(frameW, frameH));
+			fStatic.FromModel(PanModel(0.0, 0.0), true);
+
+			static const int kTx8[8] = { 0, 8, 16, 24, 24, 16, 8, 0 };
+			static const int kTy8[8] = { 0, 8, 16, 24, 24, 16, 8, 0 };
+			std::vector<uint8_t> planeA(static_cast<size_t>(lw) * lh, 96u);
+			std::vector<uint8_t> planeGrain(static_cast<size_t>(lw) * lh, 96u);
+			std::vector<uint8_t> planeStruct(static_cast<size_t>(lw) * lh, 96u);
+			for (int q = 0; q < 14; ++q)
+			{
+				const int j0 = 150 + q * 12;
+				for (int pair = 0; pair < 18; ++pair)
+				{
+					const int ampGrain = ((pair + q) % 5 < 3) ? 5 : 6;
+					const int ampStruct = ((pair + q) % 20 < 11) ? 1 : 32;
+					for (int side = 0; side < 2; ++side)
+					{
+						const int i0 = 200 + (pair * 2 + side) * 14;
+						const int sgn = (side == 0) ? 1 : -1;
+						for (int dj = 0; dj < 8; ++dj)
+							for (int di = 0; di < 8; ++di)
+							{
+								const int v = 96 + kTx8[di] + kTy8[dj];
+								const size_t idx = static_cast<size_t>(j0 + dj) * lw + static_cast<size_t>(i0 + di);
+								planeA[idx] = static_cast<uint8_t>(v);
+								planeGrain[idx] = static_cast<uint8_t>(v - sgn * ampGrain);
+								planeStruct[idx] = static_cast<uint8_t>(v - sgn * ampStruct);
+							}
+					}
+				}
+			}
+
+			PhotometricInput photoGrain;
+			photoGrain.luma = R3Scenes::View8(planeA, planeGrain, lw, lh, s);
+			Fitter fGrain;
+			PairInput inGrain = fStatic.Input(kPairSeconds, 5);
+			inGrain.photometric = &photoGrain;
+			const CameraMotion rGrain = fGrain.Fit(inGrain);
+
+			Assert::IsTrue(photoGrain.outcome == PhotometricOutcome::FellBack
+				&& photoGrain.result.status == RefineStatus::FellBackNoImprovement,
+				L"exact grainy vector fit hits FellBackNoImprovement");
+			const double grainSigma2 = photoGrain.result.robustSigma * photoGrain.result.robustSigma;
+			Assert::IsTrue(photoGrain.result.residualAfter > kPhotometricBrightnessFloorCodes2,
+				L"grainy cost (~10.68) sits above legacy 8.0 brightness floor");
+			Assert::IsTrue(photoGrain.result.residualAfter <= kPhotometricKneeCostPerSigma2 * grainSigma2,
+				L"grainy cost (~10.68) sits below M1 Huber knee cost (~49.71)");
+			Require(rGrain.valid && rGrain.reason == Reason::Ok && rGrain.confidence >= 0.5, Fmt("M1 grainy exact fit", rGrain));
+			Assert::AreEqual<uint8_t>(0, static_cast<uint8_t>(rGrain.verdictFlags & kVerdictPhotometricDisagreement),
+				L"M1: noise-level grainy FellBackNoImprovement must not demote an exact camera fit");
+
+			PhotometricInput photoStruct;
+			photoStruct.luma = R3Scenes::View8(planeA, planeStruct, lw, lh, s);
+			Fitter fStruct;
+			PairInput inStruct = fStatic.Input(kPairSeconds, 5);
+			inStruct.photometric = &photoStruct;
+			const CameraMotion rStruct = fStruct.Fit(inStruct);
+
+			Assert::IsTrue(photoStruct.outcome == PhotometricOutcome::FellBack
+				&& photoStruct.result.status == RefineStatus::FellBackNoImprovement,
+				L"same-template structural mismatch hits FellBackNoImprovement");
+			const double structSigma2 = photoStruct.result.robustSigma * photoStruct.result.robustSigma;
+			Assert::IsTrue(photoStruct.result.residualAfter > kPhotometricBrightnessFloorCodes2
+				&& photoStruct.result.residualAfter > kPhotometricKneeCostPerSigma2 * structSigma2,
+				L"structural mismatch cost (~20.74) exceeds both 8.0 and Huber knee cost (~1.99)");
+			Assert::IsTrue(rStruct.valid && rStruct.reason == Reason::Ambiguous && rStruct.confidence < 0.5,
+				L"M1 negative control: structural mismatch on same template/vectors demotes to Ambiguous (< 0.5)");
+			Assert::IsTrue((rStruct.verdictFlags & kVerdictPhotometricDisagreement) != 0,
+				L"M1 negative control: kVerdictPhotometricDisagreement set on structural mismatch");
+		}
+
+		TEST_METHOD(CamfixR5OptionCSeparatedAndSimilarityTwoLayerResolution)
+		{
+			// (a) Cleanly separated 2.5 px two-layer (58/42) in both orientations (58% pan / 42% static and 58% static / 42% pan):
+			for (int orient = 0; orient < 2; ++orient)
+			{
+				const Params largerTruth = (orient == 0) ? PanModel(2.5, 0.0) : PanModel(0.0, 0.0);
+				const Params smallerTruth = (orient == 0) ? PanModel(0.0, 0.0) : PanModel(2.5, 0.0);
+				Field f(Grid4K());
+				f.FromModel(largerTruth);
+				const int xSplit = static_cast<int>(0.58 * f.gridW);   // left 58% largerTruth, right 42% smallerTruth
+				f.AddObject(xSplit, 0, f.gridW - xSplit, f.gridH, smallerTruth.h[2], smallerTruth.h[5]);
+				f.AddNoise(0.03, 6100u + orient);
+
+				// Same-input pre-Option-(c) negative control (layerChoiceBySize = false): the 42% second layer crushes
+				// ambiguity to 0.0 (ratio = 42/58 = 0.724 > 0.5) and forces Reason::Ambiguous with confidence < 0.5.
+				Config cfgOff;
+				cfgOff.layerChoiceBySize = false;
+				Fitter fOff(cfgOff);
+				const CameraMotion rOff = fOff.Fit(f.Input(kPairSeconds, 5));
+				Assert::AreEqual(0.0, rOff.signals.ambiguity, 1e-9,
+					L"same-input negative control: without Option (c), 42% second layer crushes ambiguity to 0");
+				Require(rOff.reason == Reason::Ambiguous && rOff.confidence < 0.5 && !rOff.haveObjectLayer
+					&& (rOff.verdictFlags & kVerdictLargerLayer) == 0, Fmt("58/42 off control", rOff));
+
+				// Default Config (Option (c) ON): resolves larger coherent layer, recomputes ambA against any 3rd motion (none -> 1.0),
+				// stamps kVerdictLargerLayer, and publishes the smaller 42% layer in objectLayer.
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+				Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5, Fmt("58/42 separated 2.5px", r));
+				Assert::IsTrue(r.signals.ambiguity > 0.35 && r.signals.ambiguity > 0.99,
+					L"Option (c): ambiguity is recomputed against 3rd competitors and NOT crushed to 0 by the resolved 2nd layer");
+				Assert::IsTrue((r.verdictFlags & kVerdictLargerLayer) != 0, L"Option (c): kVerdictLargerLayer flag set");
+				Assert::AreEqual<uint8_t>(0, static_cast<uint8_t>(r.verdictFlags & kVerdictAnyDemotion),
+					L"kVerdictLargerLayer is informative, never a demotion");
+				const double camErrPx = ModelError(r, largerTruth, f.picture) * f.Diagonal();
+				Assert::IsTrue(camErrPx < 0.10, L"Option (c): recovers larger rigid layer within < 0.1 px");
+				Assert::IsTrue(r.haveObjectLayer, L"Option (c): smaller coherent layer published in objectLayer");
+				const Params objP = MakeParams(r.objectLayer.type, r.objectLayer.h);
+				const double objErrPx = MaxCornerDifference(objP, smallerTruth, f.picture) * f.Diagonal();
+				Assert::IsTrue(objErrPx < 0.10, L"Option (c): objectLayer recovers smaller rigid layer within < 0.1 px");
+				Assert::IsTrue(r.objectLayer.cx > 0.0 && r.objectLayer.blocks > 450u,
+					L"Option (c): objectLayer centroid and sample support match the right-42% strip");
+			}
+
+			// (b) Zooming/rotating 2D Similarity two-layer (58/42) in BOTH directions:
+			//  * Direction 1: 58% zooming+rotating Similarity camera + 42% static Translation foreground
+			//    (catches pre-fix `ty = xP.type == Translation` crippling the 58% Similarity layer to 2 DOF during the 3-pass split!).
+			{
+				const Params simCam = SimilarityModel(1.004, 0.0025, 8.0, -4.0);
+				const Params staticFg = PanModel(0.0, 0.0);
+				Field f(Grid4K());
+				f.FromModel(simCam);
+				const int wFg = static_cast<int>(0.42 * f.gridW);   // left 42% static, right 58% zooming+rotating Similarity
+				f.AddObject(0, 0, wFg, f.gridH, 0.0, 0.0);
+				f.AddNoise(0.02, 6201);
+
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+				Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5, Fmt("58% Similarity camera / 42% static fg", r));
+				Assert::IsTrue(r.signals.ambiguity > 0.99, L"58/42 Similarity camera: ambiguity not crushed to 0");
+				Assert::IsTrue((r.verdictFlags & kVerdictLargerLayer) != 0, L"58/42 Similarity camera: kVerdictLargerLayer set");
+				Assert::IsTrue(r.params.type == ModelType::Similarity, L"58/42 Similarity camera keeps 4-DOF Similarity model");
+				const double camErrPx = ModelError(r, simCam, f.picture) * f.Diagonal();
+				Assert::IsTrue(camErrPx < 0.10, L"58/42 Similarity camera recovered within < 0.1 px at all 4 corners");
+				Assert::IsTrue(r.haveObjectLayer, L"58/42 Similarity camera publishes 42% static foreground as objectLayer");
+				const Params objP = MakeParams(r.objectLayer.type, r.objectLayer.h);
+				const double objErrPx = MaxCornerDifference(objP, staticFg, f.picture) * f.Diagonal();
+				Assert::IsTrue(objErrPx < 0.10, L"42% static objectLayer recovered within < 0.1 px");
+				Assert::IsTrue(r.objectLayer.cx < 0.0, L"42% static objectLayer centroid lies in the left half");
+			}
+
+			//  * Direction 2: 58% panning Translation camera + 42% zooming+rotating Similarity object
+			//    (catches `haveBest` inclusion in `exclusive()` + 4-DOF `FitWeighted(splitTy, sb)` on the object layer!).
+			{
+				const Params panCam = PanModel(-5.0, 2.0);
+				const Params simObj = SimilarityModel(1.004, -0.0025, 8.0, -4.0);
+				Field f(Grid4K());
+				f.FromModel(panCam);
+				const int xObj = static_cast<int>(0.58 * f.gridW);   // left 58% panCam, right 42% zooming+rotating simObj
+				for (int y = 0; y < f.gridH; ++y)
+					for (int x = xObj; x < f.gridW; ++x)
+					{
+						double cx = 0.0, cy = 0.0, dx = 0.0, dy = 0.0;
+						f.Centre(x, y, &cx, &cy);
+						Displacement(simObj, cx, cy, &dx, &dy);
+						f.fx[f.Index(x, y)] = static_cast<float>(dx);
+						f.fy[f.Index(x, y)] = static_cast<float>(dy);
+					}
+				f.AddNoise(0.02, 6202);
+
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+				Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5, Fmt("58% pan camera / 42% Similarity object", r));
+				Assert::IsTrue(r.signals.ambiguity > 0.99, L"58/42 Similarity object: ambiguity not crushed to 0");
+				Assert::IsTrue((r.verdictFlags & kVerdictLargerLayer) != 0, L"58/42 Similarity object: kVerdictLargerLayer set");
+				const double camErrPx = ModelError(r, panCam, f.picture) * f.Diagonal();
+				Assert::IsTrue(camErrPx < 0.10, L"58% pan camera recovered within < 0.1 px");
+				Assert::IsTrue(r.haveObjectLayer && r.objectLayer.type == ModelType::Similarity,
+					L"42% zooming/rotating objectLayer fitted as 4-DOF Similarity");
+				const Params objP = MakeParams(r.objectLayer.type, r.objectLayer.h);
+				const double objErrPx = MaxCornerDifference(objP, simObj, f.picture) * f.Diagonal();
+				Assert::IsTrue(objErrPx < 0.10, L"42% zooming/rotating Similarity objectLayer recovered within < 0.1 px");
+			}
+		}
+
+		TEST_METHOD(CamfixR5OptionCTriangleInequalityStepBendSplitsBentCompromise)
+		{
+			// Band-sharing bent compromise (55/45 beside 1.5 px pan): inside ChooseModel's 3*band (2.25 px) support radius,
+			// an Affine/Homography linear ramp bridges both layers with mean departure (13/48)*H in (0.5*band, 1.0*band) on
+			// the 55% side (defeating `dep > band`, caught cleanly by the triangle-inequality `stepBend` check!).
+			const Params pans[2] = { PanModel(1.5, 1.5), PanModel(1.8, 0.0) };
+			for (int pIdx = 0; pIdx < 2; ++pIdx)
+			{
+				const Params panLayer = pans[pIdx];
+				for (int staticLarger = 0; staticLarger < 2; ++staticLarger)
+				{
+					const Params largerTruth = (staticLarger != 0) ? PanModel(0.0, 0.0) : panLayer;
+					const Params smallerTruth = (staticLarger != 0) ? panLayer : PanModel(0.0, 0.0);
+					Field f(Grid4K());
+					f.FromModel(smallerTruth);
+					const int wLarger = static_cast<int>(0.55 * f.gridW);   // right 55% largerTruth, left 45% smallerTruth
+					f.AddObject(f.gridW - wLarger, 0, wLarger, f.gridH, largerTruth.h[2], largerTruth.h[5]);
+					f.AddNoise(0.02, 6300u + static_cast<uint64_t>(pIdx * 2 + staticLarger));
+
+					// Same-input unsplit negative control (exclusiveLayerSplit = false, layerChoiceBySize = false):
+					// proves ChooseModel genuinely climbs to a bent Affine/Homography compromise blended ~45% toward smallerTruth.
+					Config cfgUnsplit;
+					cfgUnsplit.exclusiveLayerSplit = false;
+					cfgUnsplit.layerChoiceBySize = false;
+					Fitter fUnsplit(cfgUnsplit);
+					const CameraMotion rBent = fUnsplit.Fit(f.Input(1.0 / 30, 5));
+					Assert::IsTrue(rBent.valid && static_cast<int>(rBent.params.type) >= static_cast<int>(ModelType::Affine),
+						L"same-input negative control: without step-bend split, ChooseModel adopts a bent Affine/Homography ramp");
+					const double bentCentreShiftFromLarger =
+						std::hypot(rBent.params.h[2] - largerTruth.h[2], rBent.params.h[5] - largerTruth.h[5]);
+					Assert::IsTrue(bentCentreShiftFromLarger > 0.45,
+						L"same-input negative control: bent compromise centre blends > 0.45 px away from the larger layer");
+
+					// Default Config (Round-5 stepBend + Option (c)): catches the bent compromise and splits with ZERO blend.
+					Fitter fitter;
+					const CameraMotion r = fitter.Fit(f.Input(1.0 / 30, 5));
+					Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5, Fmt("55/45 stepBend split", r));
+					Assert::IsTrue((r.verdictFlags & kVerdictLargerLayer) != 0,
+						L"55/45 stepBend split must set kVerdictLargerLayer");
+					Assert::IsTrue(static_cast<int>(r.params.type) <= static_cast<int>(ModelType::Similarity),
+						L"55/45 stepBend split publishes an unbent rigid camera layer");
+					const double camErrPx = ModelError(r, largerTruth, f.picture) * f.Diagonal();
+					Assert::IsTrue(camErrPx < 0.08,
+						L"55/45 stepBend split recovers exact larger layer within < 0.08 px (zero compromise blend)");
+					Assert::IsTrue(r.haveObjectLayer, L"55/45 stepBend split publishes smaller 45% layer as objectLayer");
+					const Params objP = MakeParams(r.objectLayer.type, r.objectLayer.h);
+					const double objErrPx = MaxCornerDifference(objP, smallerTruth, f.picture) * f.Diagonal();
+					Assert::IsTrue(objErrPx < 0.08, L"55/45 stepBend objectLayer recovers exact smaller layer within < 0.08 px");
+				}
+			}
+		}
+
+		TEST_METHOD(CamfixR5OptionCMandatoryNegativeControls)
+		{
+			// (a) 50/50 exact tie (z == 0) AND borderline 52/48 split (25 vs 23 sample columns -> |z| = 1.50 < layerSplitSigmas = 2.0):
+			// MUST stay Reason::Ambiguous with !(verdictFlags & kVerdictLargerLayer), !haveObjectLayer, and confidence < 0.5.
+			for (const int leftBlocks : { 120, 125 })   // 120/240 = exact 50/50 (z = 0.0); 125/240 = 25/23 sample cols (|z| = 1.50 < 2.0)
+			{
+				for (int bandCase = 0; bandCase < 2; ++bandCase)
+				{
+					const Params pLeft = (bandCase == 0) ? PanModel(2.5, 0.0) : PanModel(1.5, 1.5);
+					Field f(Grid4K());
+					f.FromModel(pLeft);
+					f.AddObject(leftBlocks, 0, f.gridW - leftBlocks, f.gridH, 0.0, 0.0);
+					f.AddNoise(0.03, 6400u + static_cast<uint64_t>(leftBlocks + bandCase));
+					Fitter fitter;
+					const CameraMotion r = fitter.Fit(f.Input(kPairSeconds, 5));
+					Require(r.valid && r.reason == Reason::Ambiguous && r.confidence < 0.5,
+						Fmt("negative control (a): |z| < layerSplitSigmas must stay Ambiguous", r));
+					Assert::AreEqual<uint8_t>(0, static_cast<uint8_t>(r.verdictFlags & kVerdictLargerLayer),
+						L"negative control (a): |z| < layerSplitSigmas must NOT set kVerdictLargerLayer");
+					Assert::IsFalse(r.haveObjectLayer,
+						L"negative control (a): |z| < layerSplitSigmas must NOT publish objectLayer");
+				}
+			}
+
+			// (b) 3-way motion split (40 / 30 / 30): even though 40% vs 30% has z > 2.0 and both are spatially coherent,
+			// the resolvable 3rd 30% competitor keeps thirdAmb < 0.35, so the record MUST stay Ambiguous with haveObjectLayer == false.
+			{
+				Field f3Way(Grid4K());
+				f3Way.FromModel(PanModel(0.0, 0.0));   // left 40% (0..95)
+				const int x1 = static_cast<int>(0.40 * f3Way.gridW);   // 96
+				const int x2 = static_cast<int>(0.70 * f3Way.gridW);   // 168
+				f3Way.AddObject(x1, 0, x2 - x1, f3Way.gridH, 8.0, 0.0);          // middle 30%
+				f3Way.AddObject(x2, 0, f3Way.gridW - x2, f3Way.gridH, -8.0, 5.0);// right 30%
+				f3Way.AddNoise(0.03, 6410);
+
+				Fitter f3;
+				const CameraMotion r3 = f3.Fit(f3Way.Input(kPairSeconds, 5));
+				Require(r3.valid && r3.reason == Reason::Ambiguous && r3.confidence < 0.5,
+					Fmt("negative control (b): 40/30/30 3-way split must stay Ambiguous", r3));
+				Assert::AreEqual<uint8_t>(0, static_cast<uint8_t>(r3.verdictFlags & kVerdictLargerLayer),
+					L"negative control (b): 3-way split must NOT set kVerdictLargerLayer");
+				Assert::IsFalse(r3.haveObjectLayer,
+					L"negative control (b): 3-way split must keep haveObjectLayer == false");
+
+				// Same-grid 2-way positive control (merging right 30% into left 40% -> 70/30): proves the 3rd layer caused the veto.
+				Field f2Way = f3Way;
+				f2Way.AddObject(x2, 0, f2Way.gridW - x2, f2Way.gridH, 0.0, 0.0);
+				f2Way.AddNoise(0.01, 6411);
+				Fitter f2;
+				const CameraMotion r2 = f2.Fit(f2Way.Input(kPairSeconds, 5));
+				Require(r2.valid && r2.reason == Reason::Ok && r2.confidence >= 0.5
+					&& (r2.verdictFlags & kVerdictLargerLayer) != 0 && r2.haveObjectLayer,
+					Fmt("positive control for (b): 70/30 without 3rd competitor resolves cleanly", r2));
+			}
+
+			// (c) Scattered non-coherent 55/45 (on cleanly separated 2.5 px pan AND 1.5+1.5 px pan):
+			// Build a deterministic 5x5-block sample-cell checkerboard (with 5% extra cells set to layer 0 for exact 55/45)
+			// so LayerCoherenceZFromGrid < 0 << layerSplitSigmas (2.0), plus a coherent 55/45 positive control on the same motions.
+			{
+				const int cxN = 48, cyN = 27;
+				std::vector<int8_t> cellGrid(static_cast<size_t>(cxN) * cyN, 0);
+				int ones = 0;
+				const int targetOnes = static_cast<int>(std::lround(0.45 * cxN * cyN));   // 583 (exact 45%)
+				for (int cy = 0; cy < cyN; ++cy)
+					for (int cx = 0; cx < cxN; ++cx)
+						if (((cx + cy) & 1) != 0 && ones < targetOnes)
+						{
+							cellGrid[static_cast<size_t>(cy) * cxN + cx] = 1;
+							++ones;
+						}
+				Assert::IsTrue(LayerCoherenceZFromGrid(cellGrid.data(), cxN, cyN, 0) < Config().layerSplitSigmas
+					&& LayerCoherenceZFromGrid(cellGrid.data(), cxN, cyN, 1) < Config().layerSplitSigmas,
+					L"premise (c): scattered 55/45 cell grid has LayerCoherenceZ < layerSplitSigmas on both layers");
+
+				Field fScat(Grid4K());
+				fScat.FromModel(PanModel(0.0, 0.0));
+				for (int cy = 0; cy < cyN; ++cy)
+					for (int cx = 0; cx < cxN; ++cx)
+						if (cellGrid[static_cast<size_t>(cy) * cxN + cx] == 1)
+							fScat.AddObject(cx * 5, cy * 5, 5, 5, 2.5, 0.0);
+				fScat.AddNoise(0.03, 6420);
+				Fitter fitterScat;
+				const CameraMotion rScat = fitterScat.Fit(fScat.Input(kPairSeconds, 5));
+				Require(rScat.valid && rScat.reason == Reason::Ambiguous && rScat.confidence < 0.5,
+					Fmt("negative control (c): scattered non-coherent 55/45 must stay Ambiguous", rScat));
+				Assert::AreEqual<uint8_t>(0, static_cast<uint8_t>(rScat.verdictFlags & kVerdictLargerLayer),
+					L"negative control (c): scattered 55/45 must NOT set kVerdictLargerLayer");
+				Assert::IsFalse(rScat.haveObjectLayer,
+					L"negative control (c): scattered 55/45 must NOT publish objectLayer");
+
+				Field fCoh(Grid4K());
+				fCoh.FromModel(PanModel(0.0, 0.0));
+				const int xObj = static_cast<int>(0.55 * fCoh.gridW);
+				fCoh.AddObject(xObj, 0, fCoh.gridW - xObj, fCoh.gridH, 2.5, 0.0);
+				fCoh.AddNoise(0.03, 6420);
+				Fitter fitterCoh;
+				const CameraMotion rCoh = fitterCoh.Fit(fCoh.Input(kPairSeconds, 5));
+				Require(rCoh.valid && rCoh.reason == Reason::Ok && rCoh.confidence >= 0.5
+					&& (rCoh.verdictFlags & kVerdictLargerLayer) != 0 && rCoh.haveObjectLayer,
+					Fmt("positive control for (c): coherent 55/45 on same 2.5 px motions resolves cleanly", rCoh));
+			}
+
+			// (d) One-motion parallax (+0.45 / -0.45, 55/45) & noisy true planar Homography (with outer-band residuals >= 2
+			// so bandCands + bendOnly actively runs!): BOTH must stay Reason::Ok with !(verdictFlags & kVerdictLargerLayer) and untouched!
+			{
+				Field fPar(Grid4K());
+				const int splitX = static_cast<int>(0.55 * fPar.gridW);
+				for (int y = 0; y < fPar.gridH; ++y)
+					for (int x = 0; x < fPar.gridW; ++x)
+					{
+						const size_t idx = static_cast<size_t>(y) * fPar.gridW + x;
+						fPar.fx[idx] = (x < splitX) ? 0.45f : -0.45f;
+						fPar.fy[idx] = 0.0f;
+					}
+				Config cfgBase;
+				cfgBase.layerChoiceBySize = false;
+				cfgBase.exclusiveLayerSplit = false;
+				Fitter fR5, fBase(cfgBase);
+				const CameraMotion rPar = fR5.Fit(fPar.Input(kPairSeconds, 5));
+				const CameraMotion rParBase = fBase.Fit(fPar.Input(kPairSeconds, 5));
+				Require(rPar.valid && rPar.reason == Reason::Ok && rPar.confidence >= 0.5,
+					Fmt("negative control (d1): +0.45/-0.45 55/45 parallax stays Ok", rPar));
+				Assert::AreEqual<uint8_t>(0, static_cast<uint8_t>(rPar.verdictFlags & kVerdictLargerLayer),
+					L"negative control (d1): one-motion parallax must NOT set kVerdictLargerLayer");
+				Assert::IsFalse(rPar.haveObjectLayer, L"negative control (d1): one-motion parallax must NOT emit objectLayer");
+				Assert::IsTrue(SameParams(rPar.params, rParBase.params) && SameSignals(rPar.signals, rParBase.signals),
+					L"negative control (d1): one-motion parallax record is bit-identical (untouched)");
+
+				const Params homTruth = PerspectiveModel(3840.0, 3.0, -2.0);
+				Field fHom(Grid4K());
+				fHom.FromModel(homTruth);
+				fHom.AddNoise(0.18, 6430);   // puts ~10% of inliers into the outer half-band (r > 0.375 px) so bandCands runs!
+				Fitter fHomR5, fHomBase(cfgBase);
+				const CameraMotion rHom = fHomR5.Fit(fHom.Input(kPairSeconds, 5));
+				const CameraMotion rHomBase = fHomBase.Fit(fHom.Input(kPairSeconds, 5));
+				Require(rHom.valid && rHom.reason == Reason::Ok && rHom.confidence >= 0.5
+					&& rHom.params.type == ModelType::Homography,
+					Fmt("negative control (d2): true planar Homography stays Ok Homography", rHom));
+				Assert::AreEqual<uint8_t>(0, static_cast<uint8_t>(rHom.verdictFlags & kVerdictLargerLayer),
+					L"negative control (d2): true planar Homography must NOT set kVerdictLargerLayer");
+				Assert::IsFalse(rHom.haveObjectLayer, L"negative control (d2): true planar Homography must NOT emit objectLayer");
+				Assert::IsTrue(ModelError(rHom, homTruth, fHom.picture) * fHom.Diagonal() < 0.15,
+					L"negative control (d2): true planar Homography recovered within < 0.15 px");
+				Assert::IsTrue(SameParams(rHom.params, rHomBase.params) && SameSignals(rHom.signals, rHomBase.signals),
+					L"negative control (d2): true planar Homography record is bit-identical (untouched)");
+			}
+
+			// (e) Config::twoLayer = true MUST NOT trigger sizeChoice (!(verdictFlags & kVerdictLargerLayer)) on either
+			// cleanly separated 58/42 or band-sharing 55/45 scenes where default twoLayer = false sets kVerdictLargerLayer.
+			for (int mode = 0; mode < 2; ++mode)
+			{
+				Field f(Grid4K());
+				if (mode == 0)
+				{
+					f.FromModel(PanModel(2.5, 0.0));
+					const int xObj = static_cast<int>(0.58 * f.gridW);
+					f.AddObject(xObj, 0, f.gridW - xObj, f.gridH, 0.0, 0.0);
+				}
+				else
+				{
+					f.FromModel(PanModel(1.5, 1.5));
+					const int wStatic = static_cast<int>(0.55 * f.gridW);
+					f.AddObject(f.gridW - wStatic, 0, wStatic, f.gridH, 0.0, 0.0);
+				}
+				f.AddNoise(0.03, 6440u + static_cast<uint64_t>(mode));
+
+				Fitter fSingle;
+				const CameraMotion rSingle = fSingle.Fit(f.Input(kPairSeconds, 5));
+				Assert::IsTrue((rSingle.verdictFlags & kVerdictLargerLayer) != 0,
+					L"premise (e): twoLayer == false sets kVerdictLargerLayer on the same input");
+
+				Config cfgTl;
+				cfgTl.twoLayer = true;
+				Fitter fTl(cfgTl);
+				const CameraMotion rTl = fTl.Fit(f.Input(kPairSeconds, 5));
+				Assert::AreEqual<uint8_t>(0, static_cast<uint8_t>(rTl.verdictFlags & kVerdictLargerLayer),
+					L"negative control (e): twoLayer == true must NEVER set kVerdictLargerLayer");
+				Assert::IsTrue((rTl.layerFlags & 1u) != 0,
+					L"negative control (e): twoLayer == true runs K10a TwoLayer path instead of sizeChoice");
+			}
 		}
 	};
 
