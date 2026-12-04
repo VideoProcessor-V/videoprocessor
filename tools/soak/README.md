@@ -94,3 +94,50 @@ relock_frames vectors [cause]` line per FULL resync once it settled (or was aban
 and injected vs real FULL counts; thresholds `settle_p95_ms_max` (5000), `settle_unsettled_max` (0),
 `settle_relock_fail_max` (0). A run without settle lines passes with a "not evaluated" note.
 - `VP_RESYNC_SCHEDULE=<path>` (read only when `VP_RESYNC_INJECT=1`): the loop test tier hands the stress schedule (`tools/soak/resync_schedule.py` output) to `ResyncInject`, which loads it at construction (`LoadScheduleFile`); a missing or invalid file is shown in `StatusText` ("NOT loaded"), never silent. Unarmed: the variable is not read.
+
+## Live Capture AI Shadow Observer (`shadow_watch.py` & `shadow_digest.py`)
+
+Runs alongside a live VideoProcessor capture session (e.g. HDMI splitter feeding projector + capture card) to watch `logs\vp.log` and `soak.csv` in real time, capture compact AI-inspectable incident bundles with best-effort PID-scoped window screenshots (pure Python stdlib — zero Pillow/third-party deps), and produce a concise post-session digest. Strictly read-only against `-WorkingDir` and `C:\Videoprocessor`.
+
+### Usage
+
+With `run_soak.ps1` (opt-in; omitting `-ShadowObserve` keeps runner behavior 100% unchanged):
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\soak\run_soak.ps1 `
+    -Exe C:\Videoprocessor\vp\VideoProcessor.exe -Hours 3 -Out C:\soak\movie1 `
+    -ShadowObserve [-HeartbeatMinutes 15] [-MaxIncidents 100] [-MaxBundleMb 250] [-NoScreenshots]
+```
+
+Standalone CLI:
+
+```
+python -I -B tools/soak/shadow_watch.py --working-dir C:\Videoprocessor\vp --out C:\soak\movie1 [--pid PID] [--heartbeat-minutes 15] [--max-incidents 100] [--max-bundle-mb 250] [--no-screenshots]
+python -I -B tools/soak/shadow_digest.py --out C:\soak\movie1 [--thresholds FILE] [--warmup-min 30]
+python -I -B tools/soak/test_shadow_observer.py
+```
+
+### Real-time anomaly detectors
+
+All thresholds are read from `thresholds.json` (overridable via `--thresholds`) or derived from signal physics and contract ratios:
+
+| Reason | Severity | Trigger condition |
+|---|---|---|
+| `gpu_error` | `critical` | Any VPEV1 `gpu_error`, legacy `libplacebo [error\|fatal]`, or device-removed/hung/reset line |
+| `drops_repeats_burst` | `error` | Steady-state drop/repeat frames outside `+/-steady_window_s` (±10 s) of `source_change` / FULL `resync` exceeding `floor(drops_per_h) + 1` within a 60 s window |
+| `resync_anomaly` | `error` | Uncaused FULL resync (`none`/`unknown`/`empty`/`queue_generation_other`), or `resync_settle` with `relock=no`, `vectors=invalid`, or `settle_ms > settle_p95_ms_max` |
+| `frame_time_spike` | `error` | `frame_stats` `p99_ms` exceeding `(1 + p99_creep_pct/100)` of baseline or authoritative frame period (active `cadence` lock film rate for IVTC/pulldown, else `source_change` rate, else initial `1000*window_s/n`) for 2 consecutive windows, or a single severe spike `>= 2x` frame period (baseline resets only on signal frame-rate or cadence lock/loss changes, so GPU throughput drops never mask stalls) |
+| `fallback_engaged` | `warning` | Any VPEV1 `kind=fallback state=engaged` or legacy `Fallbacks engaged:` entry |
+| `vram_or_ram_climb` | `warning` | Live post-warm-up O(1) linear slope above `private_bytes_mb_per_h` / `vram_mb_per_h` (with net climb `>= 0.25 h` of hourly limit over `>= 60 s`), or a single-step jump `>= 8 h` of hourly limit (`16 MB` RAM / `32 MB` VRAM) outside `+/-steady_window_s` of a transition |
+| `signal_transition` | `info` | SDR / HDR10 / HLG / DV / resolution / frame-rate switch (`--no-signal-transitions` disables bundle capture while still updating transition exclusion windows) |
+| `periodic_heartbeat` | `info` | Optional periodic telemetry + screenshot snapshot every `--heartbeat-minutes` (`0` = off) |
+
+### Outputs in `<Out>`
+
+- `shadow-events.jsonl`: live newline-delimited JSON event stream (`session_start`, `incident`, `health` with `in_session`/`ignored_pre_session`/`tail_io_errors`, `cap_prune`, `cap_notice`, `session_end`) flushed immediately for real-time AI tailing.
+- `incidents\<seq>_<utc>_<reason>\` (written atomically via temp folder rename; capped by `--max-incidents` and `--max-bundle-mb`, pruning oldest lowest-severity bundles first `info -> warning -> error -> critical` without allowing lower-severity events to evict higher-severity evidence, and recording every prune/cap notice in `shadow-events.jsonl`):
+  - `incident.json`: structured metadata (`schema`, `seq`, `reason`, `subreason`, `severity`, `utc`, `elapsed_s`, `trigger_line`, `latest_soak_csv_row`, `signal_state`, `active_modules_seen`, `engaged_fallbacks`, `cfg_snapshot_status`, `screenshot_status`, `screenshot_file`).
+  - `log_context.txt`: bounded window of surrounding `vp.log` lines (`--context-lines`, default 40).
+  - `vpv_cfg_snapshot.cfg`: read-only snapshot of `vpv.cfg` and `VideoProcessor.cfg` (or explicit status header when absent/unreadable).
+  - `frame.png`: best-effort PID-scoped Win32 window capture (`PrintWindow` / `BitBlt` + stdlib PNG encoder); if unavailable/occluded/disabled, no broken PNG is written and `incident.json` records `screenshot_status: "unavailable:<reason>"` (never silent).
+- `shadow-digest.md` & `shadow-digest.json`: executive verdict (`CLEAN` exit 0, `WARNINGS` exit 3, `INCIDENTS_FOUND` exit 1, usage error exit 2), duration, signal timeline, canonical VP-V module engagement summary (`active` / `fallback` / `dormant`), memory/VRAM/frame-time stats, and an ordered Incident Index with direct relative paths to every bundle artifact.

@@ -14,7 +14,12 @@ param(
     [string]$Arguments,
     [double]$Hours = 1.0,
     [int]$IntervalSeconds = 10,
-    [Parameter(Mandatory = $true)][string]$Out
+    [Parameter(Mandatory = $true)][string]$Out,
+    [switch]$ShadowObserve,
+    [double]$HeartbeatMinutes = 0.0,
+    [int]$MaxIncidents = 100,
+    [double]$MaxBundleMb = 250.0,
+    [switch]$NoScreenshots
 )
 
 $ErrorActionPreference = 'Stop'
@@ -37,7 +42,7 @@ function IsUnder([string]$child, [string]$parent) {
 
 # ---- validation: nothing is written to the file system before every check has passed ----
 if ($IntervalSeconds -lt 1) { Refuse "-IntervalSeconds must be at least 1" }
-if ($Hours -le 0) { Refuse "-Hours must be greater than 0" }
+if ([double]::IsNaN($Hours) -or [double]::IsInfinity($Hours) -or $Hours -le 0) { Refuse "-Hours must be a finite number greater than 0" }
 if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { Refuse "-Exe does not exist: $Exe" }
 $exeFull = Norm $Exe
 if ([string]::IsNullOrEmpty($WorkingDir)) { $WorkingDir = Split-Path -Parent $exeFull }
@@ -61,6 +66,37 @@ if ($running.Count -gt 0) {
 
 $reportPy = Join-Path $PSScriptRoot 'report.py'
 if (-not (Test-Path -LiteralPath $reportPy)) { Refuse "report.py not found next to the runner: $reportPy" }
+
+function Find-Python() {
+    foreach ($cmd in @(Get-Command 'python' -All -ErrorAction SilentlyContinue)) {
+        if (-not $cmd.Source) { continue }
+        try {
+            $outLines = @(& $cmd.Source -I -B -c 'import sys; print(sys.executable)' 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $outLines.Count -gt 0 -and $outLines[0]) {
+                $trimmed = ([string]$outLines[0]).Trim()
+                if (Test-Path -LiteralPath $trimmed -PathType Leaf) { return $trimmed }
+                return $cmd.Source
+            }
+        } catch { }
+    }
+    return $null
+}
+
+$shadowWatchPy = Join-Path $PSScriptRoot 'shadow_watch.py'
+$shadowDigestPy = Join-Path $PSScriptRoot 'shadow_digest.py'
+$pyShadowExe = $null
+if ($ShadowObserve) {
+    if ([double]::IsNaN($HeartbeatMinutes) -or [double]::IsInfinity($HeartbeatMinutes) -or $HeartbeatMinutes -lt 0) { Refuse "-HeartbeatMinutes must be a finite number >= 0" }
+    if ($MaxIncidents -lt 1) { Refuse "-MaxIncidents must be >= 1" }
+    if ([double]::IsNaN($MaxBundleMb) -or [double]::IsInfinity($MaxBundleMb) -or $MaxBundleMb -le 0) { Refuse "-MaxBundleMb must be a finite number > 0" }
+    if (-not (Test-Path -LiteralPath $shadowWatchPy)) { Refuse "shadow_watch.py not found next to the runner: $shadowWatchPy" }
+    if (-not (Test-Path -LiteralPath $shadowDigestPy)) { Refuse "shadow_digest.py not found next to the runner: $shadowDigestPy" }
+    $pyShadowExe = Find-Python
+    if (-not $pyShadowExe) {
+        [Console]::Error.WriteLine('run_soak: python not found; cannot start -ShadowObserve')
+        exit 4
+    }
+}
 
 # ---- win32 helpers ----
 if (-not ('VpSoakNative' -as [type])) {
@@ -130,6 +166,10 @@ $p = Start-Process @startArgs
 $procId = $p.Id
 Write-Host ("run_soak: launched PID {0}, {1} h, every {2} s, out {3}" -f $procId, $Hours, $IntervalSeconds, $outFull)
 
+$shadowProc = $null
+$shadowStopFile = $null
+$shadowEarlyNoted = $false
+
 $logPath = Join-Path $workFull 'logs\vp.log'
 $staleWarned = $false
 $logFresh = $false
@@ -145,6 +185,25 @@ function Note([string]$msg) {
 }
 
 try {
+    if ($ShadowObserve) {
+        $shadowStopFile = Join-Path $outFull '.shadow-stop'
+        if (Test-Path -LiteralPath $shadowStopFile) { Remove-Item -LiteralPath $shadowStopFile -Force -ErrorAction SilentlyContinue }
+        $shadowErrLog = Join-Path $outFull 'shadow-watch-stderr.log'
+        $shadowArgs = @(
+            '-I', '-B', ('"{0}"' -f $shadowWatchPy),
+            '--working-dir', ('"{0}"' -f $workFull),
+            '--out', ('"{0}"' -f $outFull),
+            '--pid', $procId.ToString($inv),
+            '--launch-utc', ('"{0}"' -f $launchUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')),
+            '--max-incidents', $MaxIncidents.ToString($inv),
+            '--max-bundle-mb', $MaxBundleMb.ToString($inv),
+            '--heartbeat-minutes', $HeartbeatMinutes.ToString($inv),
+            '--stop-file', ('"{0}"' -f $shadowStopFile)
+        )
+        if ($NoScreenshots) { $shadowArgs += '--no-screenshots' }
+        $shadowProc = Start-Process -FilePath $pyShadowExe -ArgumentList $shadowArgs -WindowStyle Hidden -RedirectStandardError $shadowErrLog -PassThru
+        Write-Host ("run_soak: started shadow_watch PID {0} (max_incidents={1}, max_bundle_mb={2}, heartbeat_min={3})" -f $shadowProc.Id, $MaxIncidents, $MaxBundleMb, $HeartbeatMinutes)
+    }
     while ($true) {
         $p.Refresh()
         if ($p.HasExited) { $reason = 'process_exited'; $crash = $true; break }
@@ -161,6 +220,13 @@ try {
         if (-not $logFresh -and -not $staleWarned -and $i -ge 2) {
             Note "stale log: $logPath is missing or not modified since launch"
             $staleWarned = $true
+        }
+        if ($shadowProc -and -not $shadowEarlyNoted) {
+            $shadowProc.Refresh()
+            if ($shadowProc.HasExited) {
+                Note ("shadow_watch PID {0} exited early (exit_code={1})" -f $shadowProc.Id, $shadowProc.ExitCode)
+                $shadowEarlyNoted = $true
+            }
         }
         $row = @([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'), $el.ToString('0.0', $inv),
             $p.PrivateMemorySize64.ToString($inv), $p.WorkingSet64.ToString($inv),
@@ -200,6 +266,27 @@ try {
         Note "stale log: $logPath is missing or not modified since launch"
     }
 
+    # stop shadow_watch cleanly via sentinel file, then PID-only fallback (never by name)
+    if ($shadowProc) {
+        try {
+            $shadowProc.Refresh()
+            if (-not $shadowProc.HasExited) {
+                Set-Content -LiteralPath $shadowStopFile -Value ([DateTime]::UtcNow.ToString('o')) -Encoding ASCII
+                if (-not $shadowProc.WaitForExit(10000)) {
+                    Note ("shadow_watch PID {0} did not exit within 10 s after stop signal; stopping PID" -f $shadowProc.Id)
+                    Stop-Process -Id $shadowProc.Id -Force -ErrorAction SilentlyContinue
+                    [void]$shadowProc.WaitForExit(5000)
+                }
+            } elseif (-not $shadowEarlyNoted) {
+                Note ("shadow_watch PID {0} exited before stop signal (exit_code={1})" -f $shadowProc.Id, $shadowProc.ExitCode)
+            }
+        } finally {
+            if ($shadowStopFile -and (Test-Path -LiteralPath $shadowStopFile)) {
+                Remove-Item -LiteralPath $shadowStopFile -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+
     # copy (never move) logs and diagnostics produced since launch
     $col = Join-Path $outFull 'collected'
     New-Item -ItemType Directory -Force -Path $col | Out-Null
@@ -225,10 +312,22 @@ try {
 }
 
 # ---- report ----
-$py = Get-Command 'python' -ErrorAction SilentlyContinue
-if (-not $py) {
+$pyExe = if ($pyShadowExe) { $pyShadowExe } else { Find-Python }
+if (-not $pyExe) {
     [Console]::Error.WriteLine('run_soak: python not found; run report.py manually')
     exit 4
 }
-& $py.Source -I $reportPy --out $outFull
-exit $LASTEXITCODE
+& $pyExe -I -B $reportPy --out $outFull
+$reportCode = $LASTEXITCODE
+if ($ShadowObserve) {
+    $digestJsonPath = Join-Path $outFull 'shadow-digest.json'
+    if (Test-Path -LiteralPath $digestJsonPath) { Remove-Item -LiteralPath $digestJsonPath -Force -ErrorAction SilentlyContinue }
+    & $pyExe -I -B $shadowDigestPy --out $outFull
+    $digestCode = $LASTEXITCODE
+    if (($digestCode -notin @(0, 1, 3)) -or (-not (Test-Path -LiteralPath $digestJsonPath))) {
+        $dmsg = "shadow_digest.py failed (exit=$digestCode, digest_written=$(Test-Path -LiteralPath $digestJsonPath))"
+        [Console]::Error.WriteLine("run_soak: $dmsg")
+        Note $dmsg
+    }
+}
+exit $reportCode
