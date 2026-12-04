@@ -216,7 +216,11 @@ namespace VpNets
 			s << "void nf_st(int i, vec4 v) { nf_t[i] = v; }\nvec4 nf_ld(int i) { return nf_t[i]; }\n";
 		}
 		if (gated)
+		{
 			s << "shared uint nf_wg_open;\n";
+			// IEEE-754 NaN-open gate predicate immune to FXC fast-math turning !(v <= 0.0) into (v > 0.0).
+			s << "bool nf_gate_open(float v) { return ((floatBitsToUint(v) & 0x7fffffffu) > 0x7f800000u) || (v > 0.0); }\n";
+		}
 		s << "void hook() {\n";
 		if (gated)
 		{
@@ -232,7 +236,7 @@ namespace VpNets
 			s << "            ivec2 g1 = min(wg_end / " << L.gateTile << ", textureSize(NFG_raw, 0) - ivec2(1));\n";
 			s << "            for (int gy = g0.y; gy <= g1.y; ++gy) {\n";
 			s << "                for (int gx = g0.x; gx <= g1.x; ++gx) {\n";
-			s << "                    if (!(texelFetch(NFG_raw, ivec2(gx, gy), 0).x <= 0.0)) nf_wg_open = 1u;\n";
+			s << "                    if (nf_gate_open(texelFetch(NFG_raw, ivec2(gx, gy), 0).x)) nf_wg_open = 1u;\n";
 			s << "                }\n";
 			s << "            }\n";
 			s << "        }\n";
@@ -291,8 +295,8 @@ namespace VpNets
 			s << "    if (P.x >= nf_size.x || P.y >= nf_size.y) return;\n";
 			if (gated)
 			{
-				// Post-barrier per-thread skip for straddling workgroups (NaN-open semantics: !(x <= 0.0)).
-				s << "    bool nf_open = !(texelFetch(NFG_raw, P / " << L.gateTile << ", 0).x <= 0.0);\n";
+				// Post-barrier per-thread skip for straddling workgroups (IEEE-754 NaN-open).
+				s << "    bool nf_open = nf_gate_open(texelFetch(NFG_raw, P / " << L.gateTile << ", 0).x);\n";
 				s << "    if (!nf_open) {\n";
 				for (size_t o = 0; o < O; ++o)
 					s << "        imageStore(NFO" << o << ", P, vec4(0.0));\n";
@@ -344,12 +348,12 @@ namespace VpNets
 		s << "    ivec2 l = ivec2(gl_LocalInvocationID.xy) * 2;\n    ivec2 P0 = base + ivec2(1) + l;\n";
 		if (gated)
 		{
-			// Post-barrier per-thread 2x2 gate probe (4 fetches total instead of 4 * O, NaN-open).
+			// Post-barrier per-thread 2x2 gate probe (4 fetches total instead of 4 * O, IEEE-754 NaN-open).
 			for (int a = 0; a < 2; ++a)
 				for (int b = 0; b < 2; ++b)
 					s << "    bool nf_open_" << a << b << " = ((P0.x + " << b << ") < nf_size.x && (P0.y + " << a
-						<< ") < nf_size.y) && !(texelFetch(NFG_raw, (P0 + ivec2(" << b << ", " << a << ")) / "
-						<< L.gateTile << ", 0).x <= 0.0);\n";
+						<< ") < nf_size.y) && nf_gate_open(texelFetch(NFG_raw, (P0 + ivec2(" << b << ", " << a << ")) / "
+						<< L.gateTile << ", 0).x);\n";
 			s << "    if (!(nf_open_00 || nf_open_01 || nf_open_10 || nf_open_11)) {\n";
 			for (int a = 0; a < 2; ++a)
 				for (int b = 0; b < 2; ++b)

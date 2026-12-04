@@ -33,29 +33,30 @@ namespace GrainSplit
 
 			// 1. HALF + ACROSS: the half plane by the shared U3 accessor vpu_half_luma_comp (VpUnit::HalfLuma::GlslComponent,
 			// channel GS_COMP) in codes (GS_INV_CU) into shared memory (GrainSplit::V3Half), then the base and low Gaussians
-			// across (half-resolution edges clamped). Tile TW x TH half px per workgroup (64 x 4).
+			// across (half-resolution edges clamped). Tile TW x TH half px per workgroup (128 x 2 = 256 threads; cuts 4K halo
+			// over-fetch from 1.66x to 1.33x and strictly reduces shared memory vs 64 x 4).
 			const char* const HALF_HEADER = R"GLSL(
-#define TW 64
-#define TH 4
+#define TW 128
+#define TH 2
 #define SW (TW + 2 * RL)
 shared float s_r[TH * SW];
 )GLSL";
 			const char* const HALF_BODY = R"GLSL(
-uint li = gl_LocalInvocationIndex;
 ivec2 lid = ivec2(gl_LocalInvocationID.xy);
 ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(TW, TH);
-for (uint i = li; i < uint(TH * SW); i += uint(TW * TH)) {
-    int r = int(i / uint(SW)), c = int(i % uint(SW));
-    ivec2 q = ivec2(clamp(org.x - RL + c, GS_AHX0, GS_AHX1 - 1), clamp(org.y + r, GS_AHY0, GS_AHY1 - 1));
-    s_r[i] = vpu_half_luma_comp(src, q, GS_COMP) * GS_INV_CU;
+int qy = clamp(org.y + lid.y, GS_AHY0, GS_AHY1 - 1);
+int rowBase = lid.y * SW;
+for (int c = lid.x; c < SW; c += TW) {
+    int qx = clamp(org.x - RL + c, GS_AHX0, GS_AHX1 - 1);
+    s_r[rowBase + c] = vpu_half_luma_comp(src, ivec2(qx, qy), GS_COMP) * GS_INV_CU;
 }
 barrier();
 ivec2 q = org + lid;
 if (q.x < GS_HW && q.y < GS_HH) {
-    int c0 = lid.y * SW + lid.x + RL;
+    int c0 = rowBase + lid.x + RL;
     float ab = 0.0, a6 = 0.0;
-    for (int k = -RB; k <= RB; k++) ab += wb(k) * s_r[c0 + k];
-    for (int k = -R6; k <= R6; k++) a6 += w6(k) * s_r[c0 + k];
+    for (int k = -RB; k <= RB; k++) ab += wb_w[k + RB] * s_r[c0 + k];
+    for (int k = -R6; k <= R6; k++) a6 += w6_w[k + R6] * s_r[c0 + k];
     imageStore(tmp_out, q, vec4(ab, a6, 0.0, 0.0));
 }
 )GLSL";
@@ -68,13 +69,12 @@ if (q.x < GS_HW && q.y < GS_HH) {
 shared vec2 s_c[SH * TC];
 )GLSL";
 			const char* const DOWN_BODY = R"GLSL(
-uint li = gl_LocalInvocationIndex;
 ivec2 lid = ivec2(gl_LocalInvocationID.xy);
 ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(TC, TR);
-for (uint i = li; i < uint(SH * TC); i += 256u) {
-    int r = int(i / uint(TC)), c = int(i % uint(TC));
-    ivec2 q = ivec2(clamp(org.x + c, GS_AHX0, GS_AHX1 - 1), clamp(org.y - RL + r, GS_AHY0, GS_AHY1 - 1));
-    s_c[i] = texelFetch(tmp, q, 0).xy;
+int qx = clamp(org.x + lid.x, GS_AHX0, GS_AHX1 - 1);
+for (int r = lid.y; r < SH; r += 16) {
+    int qy = clamp(org.y - RL + r, GS_AHY0, GS_AHY1 - 1);
+    s_c[r * TC + lid.x] = texelFetch(tmp, ivec2(qx, qy), 0).xy;
 }
 barrier();
 for (int s = 0; s < TR / 16; s++) {
@@ -82,8 +82,9 @@ for (int s = 0; s < TR / 16; s++) {
     ivec2 q = org + ivec2(lid.x, ry);
     if (q.x < GS_HW && q.y < GS_HH) {
         float ab = 0.0, a6 = 0.0;
-        for (int k = -RB; k <= RB; k++) ab += wb(k) * s_c[(ry + RL + k) * TC + lid.x].x;
-        for (int k = -R6; k <= R6; k++) a6 += w6(k) * s_c[(ry + RL + k) * TC + lid.x].y;
+        int base = (ry + RL) * TC + lid.x;
+        for (int k = -RB; k <= RB; k++) ab += wb_w[k + RB] * s_c[base + k * TC].x;
+        for (int k = -R6; k <= R6; k++) a6 += w6_w[k + R6] * s_c[base + k * TC].y;
         imageStore(low_out, q, vec4(ab, a6, 0.0, 0.0));
     }
 }
@@ -130,26 +131,38 @@ ivec2 kc = ivec2(gl_WorkGroupID.xy) - blk * GS_NC;
 int cx = kc.x * CH, cy = kc.y * CH;
 ivec2 org = blk * GS_B + ivec2(cx, cy);
 ivec2 lo = org / 2 - ivec2(1);
-for (uint i = li; i < uint(AP * AP); i += 256u) {
-    int r = int(i / uint(AP)), c = int(i % uint(AP));
-    s_y[i] = gs_y(clamp(org.x - R1 + c, GS_AX0, GS_AX1 - 1), clamp(org.y - R1 + r, GS_AY0, GS_AY1 - 1));
+for (int r = lid.y; r < AP; r += 16) {
+    int sy = clamp(org.y - R1 + r, GS_AY0, GS_AY1 - 1);
+    int rowBase = r * AP;
+    for (int c = lid.x; c < AP; c += 16) {
+        int sx = clamp(org.x - R1 + c, GS_AX0, GS_AX1 - 1);
+        s_y[rowBase + c] = gs_y(sx, sy);
+    }
 }
-for (uint i = li; i < uint(LA * LA); i += 256u) {
-    int r = int(i / uint(LA)), c = int(i % uint(LA));
-    s_l[i] = texelFetch(low, clamp(lo + ivec2(c, r), ivec2(GS_AHX0, GS_AHY0), ivec2(GS_AHX1 - 1, GS_AHY1 - 1)), 0).xy;
+for (int r = lid.y; r < LA; r += 16) {
+    int ly = clamp(lo.y + r, GS_AHY0, GS_AHY1 - 1);
+    int rowBase = r * LA;
+    for (int c = lid.x; c < LA; c += 16) {
+        int lx = clamp(lo.x + c, GS_AHX0, GS_AHX1 - 1);
+        s_l[rowBase + c] = texelFetch(low, ivec2(lx, ly), 0).xy;
+    }
 }
 barrier();
-for (uint i = li; i < uint(AP * CH); i += 256u) {
-    int r = int(i / uint(CH)), c = int(i % uint(CH));
-    float acc = 0.0;
-    for (int k = -R1; k <= R1; k++) acc += w1(k) * s_y[r * AP + c + R1 + k];
-    s_hh[i] = acc;
+for (int r = lid.y; r < AP; r += 16) {
+    int yRow = r * AP;
+    int hRow = r * CH;
+    for (int c = lid.x; c < CH; c += 16) {
+        float acc = 0.0;
+        int yc = yRow + c + R1;
+        for (int k = -R1; k <= R1; k++) acc += w1_w[k + R1] * s_y[yc + k];
+        s_hh[hRow + c] = acc;
+    }
 }
 barrier();
 if (lid.x < CH && lid.y < CH) {
     ivec2 p = org + lid;
     float g1 = 0.0;
-    for (int k = -R1; k <= R1; k++) g1 += w1(k) * s_hh[(lid.y + R1 + k) * CH + lid.x];
+    for (int k = -R1; k <= R1; k++) g1 += w1_w[k + R1] * s_hh[(lid.y + R1 + k) * CH + lid.x];
     float y = s_y[(lid.y + R1) * AP + lid.x + R1];
     vec2 l = low_s(p, lo);
     float d1 = y - g1, d2 = g1 - l.x, d3 = l.x - l.y, dd = d1 + d2;
@@ -340,37 +353,52 @@ shared vec2 s_l[LA * LA];
 shared float s_d[AW * AW];
 )GLSL";
 			const char* const APPLY_BODY = R"GLSL(
-uint li = gl_LocalInvocationIndex;
 ivec2 lid = ivec2(gl_LocalInvocationID.xy);
 ivec2 org = ivec2(gl_WorkGroupID.xy) * AC;
 ivec2 so = org - ivec2(1 + R1);
 ivec2 lo = org / 2 - ivec2(1);
-for (uint i = li; i < uint(AA * AA); i += 256u) {
-    int r = int(i / uint(AA)), c = int(i % uint(AA));
-    s_y[i] = gs_y(clamp(so.x + c, GS_AX0, GS_AX1 - 1), clamp(so.y + r, GS_AY0, GS_AY1 - 1));
+for (int r = lid.y; r < AA; r += 16) {
+    int sy = clamp(so.y + r, GS_AY0, GS_AY1 - 1);
+    int rowBase = r * AA;
+    for (int c = lid.x; c < AA; c += 16) {
+        int sx = clamp(so.x + c, GS_AX0, GS_AX1 - 1);
+        s_y[rowBase + c] = gs_y(sx, sy);
+    }
 }
-for (uint i = li; i < uint(LA * LA); i += 256u) {
-    int r = int(i / uint(LA)), c = int(i % uint(LA));
-    s_l[i] = texelFetch(low, clamp(lo + ivec2(c, r), ivec2(GS_AHX0, GS_AHY0), ivec2(GS_AHX1 - 1, GS_AHY1 - 1)), 0).xy;
+for (int r = lid.y; r < LA; r += 16) {
+    int ly = clamp(lo.y + r, GS_AHY0, GS_AHY1 - 1);
+    int rowBase = r * LA;
+    for (int c = lid.x; c < LA; c += 16) {
+        int lx = clamp(lo.x + c, GS_AHX0, GS_AHX1 - 1);
+        s_l[rowBase + c] = texelFetch(low, ivec2(lx, ly), 0).xy;
+    }
 }
 barrier();
-for (uint i = li; i < uint(AA * AC); i += 256u) {
-    int r = int(i / uint(AC)), c = int(i % uint(AC));
-    float acc = 0.0;
-    for (int k = -R1; k <= R1; k++) acc += w1(k) * s_y[r * AA + c + 1 + R1 + k];
-    s_hh[i] = acc;
+for (int r = lid.y; r < AA; r += 16) {
+    int yRow = r * AA;
+    int hRow = r * AC;
+    for (int c = lid.x; c < AC; c += 16) {
+        float acc = 0.0;
+        int yc = yRow + c + 1 + R1;
+        for (int k = -R1; k <= R1; k++) acc += w1_w[k + R1] * s_y[yc + k];
+        s_hh[hRow + c] = acc;
+    }
 }
-for (uint i = li; i < uint(AW * AW); i += 256u) {
-    int r = int(i / uint(AW)), c = int(i % uint(AW));
-    ivec2 q = clamp(org - ivec2(1) + ivec2(c, r), ivec2(GS_AX0, GS_AY0), ivec2(GS_AX1 - 1, GS_AY1 - 1));
-    ivec2 sq = clamp(q - so, ivec2(0), ivec2(AA - 1));
-    s_d[i] = s_y[sq.y * AA + sq.x] - low_s(q, lo).x;
+for (int r = lid.y; r < AW; r += 16) {
+    int qy = clamp(org.y - 1 + r, GS_AY0, GS_AY1 - 1);
+    int sqy = clamp(qy - so.y, 0, AA - 1);
+    int dRow = r * AW;
+    for (int c = lid.x; c < AW; c += 16) {
+        int qx = clamp(org.x - 1 + c, GS_AX0, GS_AX1 - 1);
+        int sqx = clamp(qx - so.x, 0, AA - 1);
+        s_d[dRow + c] = s_y[sqy * AA + sqx] - low_s(ivec2(qx, qy), lo).x;
+    }
 }
 barrier();
 ivec2 p = org + lid;
 if (p.x < GS_W && p.y < GS_H) {
     float g1 = 0.0;
-    for (int k = -R1; k <= R1; k++) g1 += w1(k) * s_hh[(lid.y + 1 + R1 + k) * AC + lid.x];
+    for (int k = -R1; k <= R1; k++) g1 += w1_w[k + R1] * s_hh[(lid.y + 1 + R1 + k) * AC + lid.x];
     int ci = (lid.y + 1) * AW + lid.x + 1;
     float e = 0.0;
     for (int j = -1; j <= 1; j++)
@@ -394,27 +422,230 @@ if (p.x < GS_W && p.y < GS_H) {
 }
 )GLSL";
 
+			// P3-4K-SPEEDUP: 32x32 tile fast paths for STATS (B == 32, SUB == 4, AP >= 46) and APPLY (R1 >= 2).
+			// Cuts 4K global halo over-fetch by ~2x (5.06x->2.64x in STATS, 5.64x->2.85x in APPLY), cuts workgroups 4x,
+			// reuses dead shared arrays to keep occupancy high (20.7 KB in APPLY, 24.5 KB in STATS), and preserves
+			// exact unit-4 float summation order (bit-identical to unit 4 on every pixel).
+			const char* const STATS32_HEADER = R"GLSL(
+#define CH32 32
+#define AP (CH32 + 2 * R1)
+#define LA (CH32 / 2 + 3)
+shared float s_y[AP * AP];
+shared float s_hh[AP * CH32];
+shared vec2 s_l[LA * LA];
+shared float s_w[CH32 * CH32];
+)GLSL";
+			const char* const STATS32_BODY = R"GLSL(
+uint li = gl_LocalInvocationIndex;
+ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+ivec2 blk = ivec2(gl_WorkGroupID.xy);
+ivec2 org = blk * CH32;
+ivec2 lo = org / 2 - ivec2(1);
+for (int r = lid.y; r < AP; r += 16) {
+    int sy = clamp(org.y - R1 + r, GS_AY0, GS_AY1 - 1);
+    int rowBase = r * AP;
+    for (int c = lid.x; c < AP; c += 16) {
+        int sx = clamp(org.x - R1 + c, GS_AX0, GS_AX1 - 1);
+        s_y[rowBase + c] = gs_y(sx, sy);
+    }
+}
+for (int r = lid.y; r < LA; r += 16) {
+    int ly = clamp(lo.y + r, GS_AHY0, GS_AHY1 - 1);
+    int rowBase = r * LA;
+    for (int c = lid.x; c < LA; c += 16) {
+        int lx = clamp(lo.x + c, GS_AHX0, GS_AHX1 - 1);
+        s_l[rowBase + c] = texelFetch(low, ivec2(lx, ly), 0).xy;
+    }
+}
+barrier();
+for (int r = lid.y; r < AP; r += 16) {
+    int yRow = r * AP;
+    int hRow = r * CH32;
+    for (int c = lid.x; c < CH32; c += 16) {
+        float acc = 0.0;
+        int yc = yRow + c + R1;
+        for (int k = -R1; k <= R1; k++) acc += w1_w[k + R1] * s_y[yc + k];
+        s_hh[hRow + c] = acc;
+    }
+}
+barrier();
+vec4 px00, px10, px01, px11;
+for (int dy = 0; dy < 2; dy++) {
+    int py = lid.y + 16 * dy;
+    for (int dx = 0; dx < 2; dx++) {
+        int px = lid.x + 16 * dx;
+        ivec2 p = org + ivec2(px, py);
+        float g1 = 0.0;
+        for (int k = -R1; k <= R1; k++) g1 += w1_w[k + R1] * s_hh[(py + R1 + k) * CH32 + px];
+        float y = s_y[(py + R1) * AP + px + R1];
+        vec2 l = low_s(p, lo);
+        float d1 = y - g1, d2 = g1 - l.x, d3 = l.x - l.y, dd = d1 + d2;
+        bool inside = p.x >= GS_AX0 && p.x < GS_AX1 && p.y >= GS_AY0 && p.y < GS_AY1;
+        vec4 v = inside ? vec4(dd * dd, d1 * d1, d2 * d2, d3 * d3) : vec4(0.0);
+        if (dy == 0) { if (dx == 0) px00 = v; else px10 = v; }
+        else         { if (dx == 0) px01 = v; else px11 = v; }
+    }
+}
+barrier();
+{
+    int i00 = lid.y * CH32 + lid.x;
+    int i10 = i00 + 16;
+    int i01 = (lid.y + 16) * CH32 + lid.x;
+    int i11 = i01 + 16;
+    s_y[i00] = px00.x; s_y[1024 + i00] = px00.y; s_hh[i00] = px00.z; s_w[i00] = px00.w;
+    s_y[i10] = px10.x; s_y[1024 + i10] = px10.y; s_hh[i10] = px10.z; s_w[i10] = px10.w;
+    s_y[i01] = px01.x; s_y[1024 + i01] = px01.y; s_hh[i01] = px01.z; s_w[i01] = px01.w;
+    s_y[i11] = px11.x; s_y[1024 + i11] = px11.y; s_hh[i11] = px11.z; s_w[i11] = px11.w;
+}
+barrier();
+if (li < 16u) {
+    int si = int(li) & 3, sj = int(li) >> 2;
+    int x0 = si * 8, y0 = sj * 8;
+    vec4 acc = vec4(0.0);
+    for (int yy = y0; yy < y0 + 8; yy++) {
+        int py = org.y + yy;
+        if (py < GS_AY0 || py >= GS_AY1) continue;
+        int row = yy * CH32;
+        for (int xx = x0; xx < x0 + 8; xx++) {
+            int px = org.x + xx;
+            if (px >= GS_AX0 && px < GS_AX1) {
+                int idx = row + xx;
+                acc += vec4(s_y[idx], s_y[1024 + idx], s_hh[idx], s_w[idx]);
+            }
+        }
+    }
+    imageStore(part_out, ivec2(blk.x * 4 + si, blk.y * 4 + sj), acc);
+}
+)GLSL";
+
+			const char* const APPLY32_HEADER = R"GLSL(
+#define AC 32
+#define AW (AC + 2)
+#define AA (AW + 2 * R1)
+#define LA (AC / 2 + 2)
+shared float s_y[AA * AA];
+shared float s_hh[AA * AC];
+shared vec2 s_l[LA * LA];
+)GLSL";
+			const char* const APPLY32_BODY = R"GLSL(
+ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+ivec2 org = ivec2(gl_WorkGroupID.xy) * AC;
+ivec2 so = org - ivec2(1 + R1);
+ivec2 lo = org / 2 - ivec2(1);
+for (int r = lid.y; r < AA; r += 16) {
+    int sy = clamp(so.y + r, GS_AY0, GS_AY1 - 1);
+    int rowBase = r * AA;
+    for (int c = lid.x; c < AA; c += 16) {
+        int sx = clamp(so.x + c, GS_AX0, GS_AX1 - 1);
+        s_y[rowBase + c] = gs_y(sx, sy);
+    }
+}
+for (int r = lid.y; r < LA; r += 16) {
+    int ly = clamp(lo.y + r, GS_AHY0, GS_AHY1 - 1);
+    int rowBase = r * LA;
+    for (int c = lid.x; c < LA; c += 16) {
+        int lx = clamp(lo.x + c, GS_AHX0, GS_AHX1 - 1);
+        s_l[rowBase + c] = texelFetch(low, ivec2(lx, ly), 0).xy;
+    }
+}
+barrier();
+for (int r = lid.y; r < AA; r += 16) {
+    int yRow = r * AA;
+    int hRow = r * AC;
+    for (int c = lid.x; c < AC; c += 16) {
+        float acc = 0.0;
+        int yc = yRow + c + 1 + R1;
+        for (int k = -R1; k <= R1; k++) acc += w1_w[k + R1] * s_y[yc + k];
+        s_hh[hRow + c] = acc;
+    }
+}
+barrier();
+float g1_00, g1_10, g1_01, g1_11;
+float y_00, y_10, y_01, y_11;
+float gb_00, gb_10, gb_01, gb_11;
+for (int dy = 0; dy < 2; dy++) {
+    int py = lid.y + 16 * dy;
+    for (int dx = 0; dx < 2; dx++) {
+        int px = lid.x + 16 * dx;
+        float g1 = 0.0;
+        for (int k = -R1; k <= R1; k++) g1 += w1_w[k + R1] * s_hh[(py + 1 + R1 + k) * AC + px];
+        float yv = s_y[(py + 1 + R1) * AA + px + 1 + R1];
+        float gbv = low_s(org + ivec2(px, py), lo).x;
+        if (dy == 0) {
+            if (dx == 0) { g1_00 = g1; y_00 = yv; gb_00 = gbv; }
+            else         { g1_10 = g1; y_10 = yv; gb_10 = gbv; }
+        } else {
+            if (dx == 0) { g1_01 = g1; y_01 = yv; gb_01 = gbv; }
+            else         { g1_11 = g1; y_11 = yv; gb_11 = gbv; }
+        }
+    }
+}
+barrier();
+// s_hh is now dead and has size AA * 32 >= 38 * 32 = 1216 >= 34 * 34 = AW * AW (guaranteed by host gate R1 >= 2).
+for (int r = lid.y; r < AW; r += 16) {
+    int qy = clamp(org.y - 1 + r, GS_AY0, GS_AY1 - 1);
+    int sqy = clamp(qy - so.y, 0, AA - 1);
+    int dRow = r * AW;
+    for (int c = lid.x; c < AW; c += 16) {
+        int qx = clamp(org.x - 1 + c, GS_AX0, GS_AX1 - 1);
+        int sqx = clamp(qx - so.x, 0, AA - 1);
+        s_hh[dRow + c] = s_y[sqy * AA + sqx] - low_s(ivec2(qx, qy), lo).x;
+    }
+}
+barrier();
+for (int dy = 0; dy < 2; dy++) {
+    int py = lid.y + 16 * dy;
+    for (int dx = 0; dx < 2; dx++) {
+        int px = lid.x + 16 * dx;
+        ivec2 p = org + ivec2(px, py);
+        if (p.x < GS_W && p.y < GS_H) {
+            int ci = (py + 1) * AW + px + 1;
+            float e = 0.0;
+            for (int j = -1; j <= 1; j++)
+                for (int i = -1; i <= 1; i++) {
+                    float v = s_hh[ci + j * AW + i];
+                    e += v * v;
+                }
+            e /= 9.0;
+            float y = (dy == 0) ? ((dx == 0) ? y_00 : y_10) : ((dx == 0) ? y_01 : y_11);
+            float g1 = (dy == 0) ? ((dx == 0) ? g1_00 : g1_10) : ((dx == 0) ? g1_01 : g1_11);
+            float gb = (dy == 0) ? ((dx == 0) ? gb_00 : gb_10) : ((dx == 0) ? gb_01 : gb_11);
+            float d1 = y - g1, d2 = g1 - gb;
+            ivec2 ab = clamp(p / GS_B, ivec2(GS_ABX0, GS_ABY0), ivec2(GS_ABX1 - 1, GS_ABY1 - 1));
+            float nn = texelFetch(blocks, ab, 0).x;
+            float f = clamp(1.0 - GS_KAPPA * nn / max(e, GS_FLOOR), 0.0, 1.0);
+#ifdef GS_COMPACT
+            imageStore(split_a, p, vec4(f * d1, f * d2, 0.0, 0.0));
+            imageStore(split_b, p, vec4(f, gb * GS_CU, 0.0, 0.0));
+#else
+            imageStore(split_out, p, vec4(f * d1, f * d2, f, gb));
+#endif
+        }
+    }
+}
+)GLSL";
+
 			constexpr const char* kArenaOwner = "grain_split";
-			constexpr int kHalfTw = 64, kHalfTh = 4, kDownTc = 16, kDownTr = 64, kDownPairTr = 32, kApplyTile = 16;
+			constexpr int kHalfTw = 128, kHalfTh = 2, kDownTc = 16, kDownTr = 64, kDownPairTr = 32, kApplyTile = 16;
 
 			// P3-OPPORTUNITY-2: Step 0 variant reading precomputed P1 half-res texture directly (uncropped comp 0).
 			// Kept strictly separate from the 14 constants hashed by FullShaderFingerprint().
 			const char* const HALF_FROM_P1_BODY = R"GLSL(
-uint li = gl_LocalInvocationIndex;
 ivec2 lid = ivec2(gl_LocalInvocationID.xy);
 ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(TW, TH);
-for (uint i = li; i < uint(TH * SW); i += uint(TW * TH)) {
-    int r = int(i / uint(SW)), c = int(i % uint(SW));
-    ivec2 q = ivec2(clamp(org.x - RL + c, GS_AHX0, GS_AHX1 - 1), clamp(org.y + r, GS_AHY0, GS_AHY1 - 1));
-    s_r[i] = texelFetch(p1_half, q, 0).r * GS_INV_CU;
+int qy = clamp(org.y + lid.y, GS_AHY0, GS_AHY1 - 1);
+int rowBase = lid.y * SW;
+for (int c = lid.x; c < SW; c += TW) {
+    int qx = clamp(org.x - RL + c, GS_AHX0, GS_AHX1 - 1);
+    s_r[rowBase + c] = texelFetch(p1_half, ivec2(qx, qy), 0).r * GS_INV_CU;
 }
 barrier();
 ivec2 q = org + lid;
 if (q.x < GS_HW && q.y < GS_HH) {
-    int c0 = lid.y * SW + lid.x + RL;
+    int c0 = rowBase + lid.x + RL;
     float ab = 0.0, a6 = 0.0;
-    for (int k = -RB; k <= RB; k++) ab += wb(k) * s_r[c0 + k];
-    for (int k = -R6; k <= R6; k++) a6 += w6(k) * s_r[c0 + k];
+    for (int k = -RB; k <= RB; k++) ab += wb_w[k + RB] * s_r[c0 + k];
+    for (int k = -R6; k <= R6; k++) a6 += w6_w[k + R6] * s_r[c0 + k];
     imageStore(tmp_out, q, vec4(ab, a6, 0.0, 0.0));
 }
 )GLSL";
@@ -422,19 +653,20 @@ if (q.x < GS_HW && q.y < GS_HH) {
 			// P3-OPPORTUNITY-1c: packed semi-planar vec2 CbCr compute passes (7 dispatches instead of 14; reads uvPlane .xy once).
 			// Kept strictly separate from the 14 constants hashed by FullShaderFingerprint().
 			const char* const HALF_PAIR_HEADER = R"GLSL(
-#define TW 64
-#define TH 4
+#define TW 128
+#define TH 2
 #define SW (TW + 2 * RL)
 shared vec2 s_r[TH * SW];
 )GLSL";
 			const char* const HALF_PAIR_BODY = R"GLSL(
-uint li = gl_LocalInvocationIndex;
 ivec2 lid = ivec2(gl_LocalInvocationID.xy);
 ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(TW, TH);
 ivec2 hi = textureSize(src, 0) - ivec2(1);
-for (uint i = li; i < uint(TH * SW); i += uint(TW * TH)) {
-    int r = int(i / uint(SW)), c = int(i % uint(SW));
-    ivec2 q = ivec2(clamp(org.x - RL + c, GS_AHX0, GS_AHX1 - 1), clamp(org.y + r, GS_AHY0, GS_AHY1 - 1));
+int qy = clamp(org.y + lid.y, GS_AHY0, GS_AHY1 - 1);
+int rowBase = lid.y * SW;
+for (int c = lid.x; c < SW; c += TW) {
+    int qx = clamp(org.x - RL + c, GS_AHX0, GS_AHX1 - 1);
+    ivec2 q = ivec2(qx, qy);
 #ifdef GS_CROPPED
     ivec2 alo = ivec2(GS_AX0, GS_AY0), ahi = ivec2(GS_AX1 - 1, GS_AY1 - 1);
     ivec2 p0 = clamp(q * 2, alo, ahi);
@@ -447,15 +679,15 @@ for (uint i = li; i < uint(TH * SW); i += uint(TW * TH)) {
     vec2 b = texelFetch(src, ivec2(p1.x, p0.y), 0).xy;
     vec2 c0 = texelFetch(src, ivec2(p0.x, p1.y), 0).xy;
     vec2 d = texelFetch(src, ivec2(p1.x, p1.y), 0).xy;
-    s_r[i] = vec2(vpu_half_luma_mean4(a.x, b.x, c0.x, d.x), vpu_half_luma_mean4(a.y, b.y, c0.y, d.y)) * GS_INV_CU;
+    s_r[rowBase + c] = vec2(vpu_half_luma_mean4(a.x, b.x, c0.x, d.x), vpu_half_luma_mean4(a.y, b.y, c0.y, d.y)) * GS_INV_CU;
 }
 barrier();
 ivec2 q = org + lid;
 if (q.x < GS_HW && q.y < GS_HH) {
-    int c0 = lid.y * SW + lid.x + RL;
+    int c0 = rowBase + lid.x + RL;
     vec2 ab = vec2(0.0), a6 = vec2(0.0);
-    for (int k = -RB; k <= RB; k++) ab += wb(k) * s_r[c0 + k];
-    for (int k = -R6; k <= R6; k++) a6 += w6(k) * s_r[c0 + k];
+    for (int k = -RB; k <= RB; k++) ab += wb_w[k + RB] * s_r[c0 + k];
+    for (int k = -R6; k <= R6; k++) a6 += w6_w[k + R6] * s_r[c0 + k];
     imageStore(tmp_out, q, vec4(ab.x, a6.x, ab.y, a6.y));
 }
 )GLSL";
@@ -848,12 +1080,15 @@ if (p.x < GS_W && p.y < GS_H) {
 				ScopeGuard& operator=(const ScopeGuard&) = delete;
 			};
 
-			// float NAME(int k), k in -R..R, with the weights `weight(k)` and radius r.
+			// float NAME(int k), k in -R..R, with the weights `weight(k)` and radius r, backed by a global const array
+			// NAME_w[2*R+1] so FXC/SPIRV-Cross folds weights into immediate constants instead of per-call local arrays.
 			template <typename F>
 			std::string WeightsGlsl(const char* name, const char* radiusName, int r, F weight)
 			{
-				return VpvGpu::DefineInt(radiusName, r) + "float " + name + "(int k)\n{\n    " +
-					VpvGpu::ConstArray("w", 2 * r + 1, [&](int i) { return weight(i - r); }) + "    return w[k + " + radiusName + "];\n}\n";
+				const std::string arr = std::string(name) + "_w";
+				return VpvGpu::DefineInt(radiusName, r) +
+					VpvGpu::ConstArray(arr.c_str(), 2 * r + 1, [&](int i) { return weight(i - r); }) +
+					"float " + name + "(int k) { return " + arr + "[k + " + radiusName + "]; }\n";
 			}
 
 			int HalfOf(int v) { return (v + 1) / 2; }
@@ -1147,7 +1382,7 @@ if (p.x < GS_W && p.y < GS_H) {
 		uint64_t FullShaderFingerprint()
 		{
 			uint64_t h = 14695981039346656037ull;
-			for (const char* body : { HALF_HEADER, HALF_BODY, DOWN_HEADER, DOWN_BODY, LOW_S_GLSL, STATS_HEADER, STATS_BODY, REDUCE_BODY, LEVEL_SHMEM_HEADER, LEVEL_LUMA_HEADER, LEVEL_BODY, NMIN_BODY, APPLY_HEADER, APPLY_BODY })
+			for (const char* body : { HALF_HEADER, HALF_BODY, DOWN_HEADER, DOWN_BODY, LOW_S_GLSL, STATS_HEADER, STATS_BODY, STATS32_HEADER, STATS32_BODY, REDUCE_BODY, LEVEL_SHMEM_HEADER, LEVEL_LUMA_HEADER, LEVEL_BODY, NMIN_BODY, APPLY_HEADER, APPLY_BODY, APPLY32_HEADER, APPLY32_BODY })
 				for (const char* c = body; *c; ++c)
 					if (*c != '\r')
 					{
@@ -1571,13 +1806,25 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 			case 2:
 			{
-				const int ch = ChunkOf(B), nc = ChunksPerBlock(B), ap = ch + 2 * txt.r1, la = ch / 2 + 3;
-				const std::string hdr = txt.geo + txt.w1 + txt.yread + DefineInt("CH", ch) + DefineInt("GS_NC", nc) + DefineInt("GS_SUB", params.subBlocks) +
-					DefineInt("GS_S", SpanOf(B, params.subBlocks)) + STATS_HEADER + LOW_S_GLSL;
-				const size_t shmem = sizeof(float) * (size_t(ap) * ap + size_t(ap) * ch + 2u * size_t(la) * la + 4u * size_t(ch) * ch);
 				const pl_shader_desc d[3] = { Sampled("src", plane), Sampled("low", r.low), VpvGpu::Storage("part_out", r.part) };
-				if (!Pass(dispatch, "VideoProcessor grain split: grain level", hdr, STATS_BODY, d, 3, nullptr, 0, bw * nc, bh * nc, shmem, 16, 16, options.timer))
-					return fail("grain split: grain level pass failed");
+				const int ap32 = 32 + 2 * txt.r1, la32 = 32 / 2 + 3;
+				const size_t shmem32 = sizeof(float) * (size_t(ap32) * ap32 + size_t(ap32) * 32u + 2u * size_t(la32) * la32 + 1024u);
+				// P3-4K-SPEEDUP: 32x32 whole-block STATS fast path when B==32, SUB==4, ap32>=46 (s_y>=2048 floats), and shmem fits.
+				if (B == 32 && params.subBlocks == 4 && ap32 >= 46 && uint64_t(shmem32) <= dev.maxShmem)
+				{
+					const std::string hdr = txt.geo + txt.w1 + txt.yread + STATS32_HEADER + LOW_S_GLSL;
+					if (!Pass(dispatch, "VideoProcessor grain split: grain level (32x32)", hdr, STATS32_BODY, d, 3, nullptr, 0, bw, bh, shmem32, 16, 16, options.timer))
+						return fail("grain split: grain level pass failed");
+				}
+				else
+				{
+					const int ch = ChunkOf(B), nc = ChunksPerBlock(B), ap = ch + 2 * txt.r1, la = ch / 2 + 3;
+					const std::string hdr = txt.geo + txt.w1 + txt.yread + DefineInt("CH", ch) + DefineInt("GS_NC", nc) + DefineInt("GS_SUB", params.subBlocks) +
+						DefineInt("GS_S", SpanOf(B, params.subBlocks)) + STATS_HEADER + LOW_S_GLSL;
+					const size_t shmem = sizeof(float) * (size_t(ap) * ap + size_t(ap) * ch + 2u * size_t(la) * la + 4u * size_t(ch) * ch);
+					if (!Pass(dispatch, "VideoProcessor grain split: grain level", hdr, STATS_BODY, d, 3, nullptr, 0, bw * nc, bh * nc, shmem, 16, 16, options.timer))
+						return fail("grain split: grain level pass failed");
+				}
 				break;
 			}
 			case 3:
@@ -1609,17 +1856,24 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 			default:
 			{
+				const int aw32 = 34, aa32 = aw32 + 2 * txt.r1, la32 = 32 / 2 + 2;
+				const size_t shmem32 = sizeof(float) * (size_t(aa32) * aa32 + size_t(aa32) * 32u + 2u * size_t(la32) * la32);
+				const bool useApply32 = (txt.r1 >= 2 && uint64_t(shmem32) <= dev.maxShmem);
+				const int tile = useApply32 ? 32 : kApplyTile;
 				const int aw = kApplyTile + 2, aa = aw + 2 * txt.r1, la = kApplyTile / 2 + 2;
-				const size_t shmem = sizeof(float) * (size_t(aa) * aa + size_t(aa) * kApplyTile + 2u * size_t(la) * la + size_t(aw) * aw);
+				const size_t shmem = useApply32 ? shmem32
+					: sizeof(float) * (size_t(aa) * aa + size_t(aa) * kApplyTile + 2u * size_t(la) * la + size_t(aw) * aw);
 				std::string hdr = txt.geo + txt.w1 + txt.yread + Define("GS_KAPPA", params.kappa) + Define("GS_FLOOR", params.energyFloor * GrainSplit::DepthScale(params.sourceBits) * GrainSplit::DepthScale(params.sourceBits)) +
-					APPLY_HEADER + LOW_S_GLSL;
-				const int gx = (w + kApplyTile - 1) / kApplyTile, gy = (h + kApplyTile - 1) / kApplyTile;
+					(useApply32 ? APPLY32_HEADER : APPLY_HEADER) + LOW_S_GLSL;
+				const char* const applyBody = useApply32 ? APPLY32_BODY : APPLY_BODY;
+				const int gx = (w + tile - 1) / tile, gy = (h + tile - 1) / tile;
 				if (compact)
 				{
 					hdr = DefineInt("GS_COMPACT", 1) + Define("GS_CU", codeUnit) + hdr;
 					const pl_shader_desc d[5] = { Sampled("src", plane), Sampled("low", r.low), Sampled("blocks", r.blocks),
 						VpvGpu::Storage("split_a", r.outA), VpvGpu::Storage("split_b", r.outB) };
-					if (!Pass(dispatch, "VideoProcessor grain split: Wiener share (compact)", hdr, APPLY_BODY, d, 5, nullptr, 0, gx, gy, shmem, 16, 16, options.timer))
+					if (!Pass(dispatch, useApply32 ? "VideoProcessor grain split: Wiener share (compact 32x32)" : "VideoProcessor grain split: Wiener share (compact)",
+						hdr, applyBody, d, 5, nullptr, 0, gx, gy, shmem, 16, 16, options.timer))
 						return fail("grain split: Wiener pass failed");
 					m_out.split = r.outA;
 					m_out.splitB = r.outB;
@@ -1628,7 +1882,8 @@ if (p.x < GS_W && p.y < GS_H) {
 				{
 					const pl_shader_desc d[4] = { Sampled("src", plane), Sampled("low", r.low), Sampled("blocks", r.blocks),
 						VpvGpu::Storage("split_out", r.outFull) };
-					if (!Pass(dispatch, "VideoProcessor grain split: Wiener share", hdr, APPLY_BODY, d, 4, nullptr, 0, gx, gy, shmem, 16, 16, options.timer))
+					if (!Pass(dispatch, useApply32 ? "VideoProcessor grain split: Wiener share (32x32)" : "VideoProcessor grain split: Wiener share",
+						hdr, applyBody, d, 4, nullptr, 0, gx, gy, shmem, 16, 16, options.timer))
 						return fail("grain split: Wiener pass failed");
 					m_out.split = r.outFull;
 					m_out.splitB = nullptr;
