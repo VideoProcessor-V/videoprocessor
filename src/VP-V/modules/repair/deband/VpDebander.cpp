@@ -1120,13 +1120,15 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 					// P3-OPPORTUNITY-1b: allow depth-scaled reuse of uncropped Q6 LaneSlot P10 on 8/12-bit limited-range UNORM luma.
 					const bool unorm1 = (plane == 0 && in->params.format != nullptr
 						&& in->params.format->type == PL_FMT_UNORM && in->params.format->num_components == 1);
+					const int compDepth = unorm1 ? in->params.format->component_depth[0] : 0;
 					const int sampleDepth = (source.repr.bits.sample_depth > 0)
 						? source.repr.bits.sample_depth
-						: (unorm1 ? in->params.format->component_depth[0] : 0);
+						: compDepth;
 					const int bitShift = source.repr.bits.bit_shift;
 					const bool q6DepthLayoutOk = unorm1 && source.repr.levels != PL_COLOR_LEVELS_FULL && (
-						(safeDepth == 12 && sampleDepth == 16 && bitShift == 4) ||
-						(safeDepth == 8 && ((sampleDepth == 16 && bitShift == 8) || (sampleDepth == 8 && bitShift == 0))));
+						(safeDepth == 12 && compDepth == 16 && sampleDepth == 16 && bitShift == 4) ||
+						(safeDepth == 8 && ((compDepth == 16 && sampleDepth == 16 && bitShift == 8) ||
+							(compDepth == 8 && sampleDepth == 8 && bitShift == 0))));
 					constexpr double kLaneQ6CodeUnit = 64.0 / 65535.0;
 
 					auto tryAcquireP10 = [&](VpSkeleton::ProductId grainProd, const VpSkeleton::VariantKey& gKey, double candScale, int candB, int comp,
@@ -1151,7 +1153,7 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 								&& GrainSplit::Gpu::CheckFit(candidate, w, h, candB, candScale, kLaneQ6CodeUnit, comp, params.sequence) == GrainSplit::Gpu::FitResult::Fits)
 							{
 								outFrame = candidate;
-								outCu = static_cast<float>(candidate->codeUnit);
+								outCu = static_cast<float>(planeCu * GrainSplit::DepthScale(safeDepth));
 								return true;
 							}
 							if (floatPlaneCompact)

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 
 namespace SourceRebase
@@ -277,6 +278,12 @@ if (p.x < size.x && p.y < size.y) {
 		for (int t = 0; t < taps; ++t) weights[t] = c.weights[static_cast<size_t>(t)];
 		const int first = c.first;
 		const size_t maxShmem = gpu ? static_cast<size_t>(gpu->glsl.max_shmem_size) : 0u;
+		auto groupFits = [&](int gw, int gh) {
+			return gpu != nullptr
+				&& gpu->glsl.max_group_size[0] >= static_cast<uint32_t>(gw)
+				&& gpu->glsl.max_group_size[1] >= static_cast<uint32_t>(gh)
+				&& gpu->glsl.max_group_threads >= static_cast<uint32_t>(gw * gh);
+		};
 		auto pass = [&](pl_tex src, pl_tex dst, int horizontal, int ow, int oh) {
 			const pl_shader_desc d[2] = { VpvGpu::Sampled("src", src), VpvGpu::Storage("dst", dst) };
 			pl_var weightVar = pl_var_float("weights");
@@ -287,21 +294,21 @@ if (p.x < size.x && p.y < size.y) {
 				{ pl_var_int("first"), &first, false },
 				{ pl_var_int("horizontal"), &horizontal, false } };
 			const char* desc = horizontal ? "VideoProcessor re-base: kernel inverse across" : "VideoProcessor re-base: kernel inverse down";
-			if (horizontal && maxShmem >= kHorizShmemBytes)
+			if (horizontal && maxShmem >= kHorizShmemBytes && groupFits(kHorizTileW, kHorizTileH))
 			{
 				return VpvGpu::Pass(dispatch, desc, INVERSE_H_HEADER, INVERSE_H_BODY,
 					d, 2, v, 3,
 					(ow + kHorizTileW - 1) / kHorizTileW, (oh + kHorizTileH - 1) / kHorizTileH,
 					kHorizShmemBytes, kHorizTileW, kHorizTileH);
 			}
-			if (!horizontal && maxShmem >= kVertShmem64Bytes)
+			if (!horizontal && maxShmem >= kVertShmem64Bytes && groupFits(kVertCols, kVertGroupH))
 			{
 				return VpvGpu::Pass(dispatch, desc, INVERSE_V64_HEADER, INVERSE_V64_BODY,
 					d, 2, v, 3,
 					(ow + kVertCols - 1) / kVertCols, (oh + kVertRows64 - 1) / kVertRows64,
 					kVertShmem64Bytes, kVertCols, kVertGroupH);
 			}
-			if (!horizontal && maxShmem >= kVertShmem32Bytes)
+			if (!horizontal && maxShmem >= kVertShmem32Bytes && groupFits(kVertCols, kVertRows32))
 			{
 				return VpvGpu::Pass(dispatch, desc, INVERSE_V32_HEADER, INVERSE_V32_BODY,
 					d, 2, v, 3,

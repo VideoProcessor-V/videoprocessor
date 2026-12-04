@@ -731,12 +731,13 @@ if (p.x < sz.x && p.y < sz.y) {
 		// acquire shared P10 (kP10GrainSplit) whose blocks texture carries (N, e3, e1, e2) with zero duplicate band pass.
 		// Refuses any cropped active-picture plane (kP10GrainSplit VariantKey has no crop axis and LaneSlot P10 is always
 		// uncropped, mirroring TemporalDetailGpu), any upstreamProcessed (deband/pulse) plane, and any non-rebased upstreamModified plane.
-		// On uncropped 8-bit/12-bit limited-range UNORM planes, reuses Q6-normalised LaneSlot P10 directly: p10Frame->blocks
-		// is in (norm / p10Frame->codeUnit)^2 units, so multiplying by p10Frame->codeUnit^2 recovers exact normalised energy.
+		// On uncropped 8-bit/12-bit limited-range UNORM planes, reuses Q6-normalised LaneSlot P10 and sets `fromLaneQ6Out = true`
+		// so the caller scales block energies by (cu * GrainSplit::DepthScale(colorDepth))^2 (exact 0% error for R8 and R16).
 		bool TryAcquireP10Blocks(const Params& params, const pl_frame& source, pl_tex luma, int w, int h, double scale, double cu,
-			bool upstreamModified, bool rescaled, VpSkeleton::AcquireResult& pin, const GrainSplit::Gpu::Frame*& p10Out)
+			bool upstreamModified, bool rescaled, VpSkeleton::AcquireResult& pin, const GrainSplit::Gpu::Frame*& p10Out, bool& fromLaneQ6Out)
 		{
 			p10Out = nullptr;
+			fromLaneQ6Out = false;
 			int picBounds[4] = {};
 			if (PictureBounds(params.picture, w, h, picBounds))
 				return false;
@@ -744,13 +745,15 @@ if (p.x < sz.x && p.y < sz.y) {
 				return false;
 			const bool unorm1 = luma != nullptr && luma->params.format != nullptr
 				&& luma->params.format->type == PL_FMT_UNORM && luma->params.format->num_components == 1;
+			const int compDepth = unorm1 ? luma->params.format->component_depth[0] : 0;
 			const int sampleDepth = (source.repr.bits.sample_depth > 0)
 				? source.repr.bits.sample_depth
-				: (unorm1 ? luma->params.format->component_depth[0] : 0);
+				: compDepth;
 			const int bitShift = source.repr.bits.bit_shift;
 			const bool q6DepthLayoutOk = unorm1 && source.repr.levels != PL_COLOR_LEVELS_FULL && (
-				(params.colorDepth == 12 && sampleDepth == 16 && bitShift == 4) ||
-				(params.colorDepth == 8 && ((sampleDepth == 16 && bitShift == 8) || (sampleDepth == 8 && bitShift == 0))));
+				(params.colorDepth == 12 && compDepth == 16 && sampleDepth == 16 && bitShift == 4) ||
+				(params.colorDepth == 8 && ((compDepth == 16 && sampleDepth == 16 && bitShift == 8) ||
+					(compDepth == 8 && sampleDepth == 8 && bitShift == 0))));
 			constexpr double kLaneQ6CodeUnit = 64.0 / 65535.0;
 
 			auto tryScale = [&](double candScale) -> bool {
@@ -761,16 +764,19 @@ if (p.x < sz.x && p.y < sz.y) {
 				if (!res.Ok() || res.gpu.resource == nullptr)
 					return false;
 				const GrainSplit::Gpu::Frame* f = GrainSplit::Gpu::FrameOf(res);
+				bool laneQ6 = false;
 				if (GrainSplit::Gpu::CheckFit(f, w, h, candB, candScale, cu, 0, params.sequence) != GrainSplit::Gpu::FitResult::Fits)
 				{
 					if (!(res.source == VpSkeleton::AcquireSource::LaneSlot && q6DepthLayoutOk
 						&& GrainSplit::Gpu::CheckFit(f, w, h, candB, candScale, kLaneQ6CodeUnit, 0, params.sequence) == GrainSplit::Gpu::FitResult::Fits))
 						return false;
+					laneQ6 = true;
 				}
 				if (f->blocks == nullptr || f->blocks->params.w != f->bw || f->blocks->params.h != f->bh)
 					return false;
 				pin = std::move(res);
 				p10Out = f;
+				fromLaneQ6Out = laneQ6;
 				return true;
 			};
 			const double laneScale = static_cast<double>(RegionEvidence::BlockSizeFor(h)) / 16.0;
@@ -1279,6 +1285,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		VpSkeleton::AcquireResult memoP11;
 		VpLaneProducts::P11BandTextures p11Tex;
 		const GrainSplit::Gpu::Frame* p10Frame = nullptr;
+		bool p10FromLaneQ6 = false;
 		int p11Block = 0;
 		std::string p11Why;
 		std::string localSplitFallbackReason;
@@ -1297,7 +1304,7 @@ if (p.x < sz.x && p.y < sz.y) {
 				// P10 is always uncropped (and SourcePlanes lacks P5 letterbox/pillarbox bounds), so skip shared
 				// P10 whenever PictureBounds excludes bars.
 				if (!hasCrop)
-					useP10 = TryAcquireP10Blocks(params, source, luma, w, h, scale, cu, upstreamModified, rescaled, memoP11, p10Frame);
+					useP10 = TryAcquireP10Blocks(params, source, luma, w, h, scale, cu, upstreamModified, rescaled, memoP11, p10Frame, p10FromLaneQ6);
 			}
 			const bool memoHasP10Source = params.memo != nullptr && params.sequence != 0u
 				&& (params.memo->LaneBound() || params.memo->HasOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Gpu));
@@ -1525,7 +1532,9 @@ if (p.x < sz.x && p.y < sz.y) {
 				const int planeSz[2] = { w, h };
 				const int p11Grid[2] = { fromP10 ? p10Frame->bw : p11Tex.s2->params.w, fromP10 ? p10Frame->bh : p11Tex.s2->params.h };
 				const int blkSize = fromP10 ? p10Frame->B : p11Block;
-				const double codeStep = fromP10 ? p10Frame->codeUnit : (cu * std::pow(2.0, params.colorDepth - 10));
+				const double codeStep = fromP10
+					? (p10FromLaneQ6 ? (cu * GrainSplit::DepthScale(params.colorDepth)) : p10Frame->codeUnit)
+					: (cu * std::pow(2.0, params.colorDepth - 10));
 				const float p11EScale = static_cast<float>(codeStep * codeStep);
 				const std::string& header = m.applyCache.IngestHeader(useField, !restartAll, fromP10, hasCrop);
 				pl_shader_desc d[7];
