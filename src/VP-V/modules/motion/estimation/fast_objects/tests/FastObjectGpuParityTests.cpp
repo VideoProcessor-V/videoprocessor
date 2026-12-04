@@ -5503,5 +5503,1926 @@ namespace VideoProcessorTest
 					L"WARP 1-block border recovery centroid must match CPU within 0.05 px");
 			}
 		}
+
+		// =========================================================================
+		// Sports Ball GPU Optimization Independent Red-Team Suite (Rule 8):
+		//  1. Packed Semi-Planar RG Chroma Parity (NV12 R8+R8G8, P010 R16+R16G16,
+		//     R32F+R32G32F) vs Planar R32F & CPU Reference across 1:1 Tile16,
+		//     4:2:0 Tile16, 8-DOF Zoom CSResidualAndReduce, Active-Tile-Only
+		//     (1:1 & 4:2:0), GPU MAD (asymmetric Cb/Cr channel-swap trap),
+		//     Iso-Luma Negative Control, and TGSM Compaction Sign Bit-Exactness.
+		//  2. Rule-4 Explicit GpuFailure::InvalidInput Validation, Active-Tile
+		//     All-Luma Fast-Path & Per-Tile Flags Negative Controls, and Steady-MAD
+		//     Planar<->Packed Format Switch Invalidation + Active-Tile Compatibility.
+		//  3. Dedicated 4K60 Low-Bandwidth Hardware GPU Benchmark (GpuHardware+Bench).
+		// =========================================================================
+		BEGIN_TEST_METHOD_ATTRIBUTE(PackedSemiPlanarRgChromaParityIsoLumaControlAndTgsmSignExactness)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PackedSemiPlanarRgChromaParityIsoLumaControlAndTgsmSignExactness)
+		{
+			using namespace FastObjects;
+			using namespace FastObjectSynth;
+
+			const GpuTestRig& rig = EnsureGpuTestRig();
+			Assert::IsTrue(rig.warp.available, L"WARP CS 5.0 backend must be available");
+			const auto backends = ActiveBackends(rig);
+
+			enum class PackedMode : int
+			{
+				Nv12Rg8 = 0,  // DXGI_FORMAT_R8_UNORM luma + DXGI_FORMAT_R8G8_UNORM CbCr (8-bit)
+				P010Rg16 = 1, // DXGI_FORMAT_R16_UNORM luma + DXGI_FORMAT_R16G16_UNORM CbCr (10-bit MSB << 6)
+				FloatRg32 = 2 // DXGI_FORMAT_R32_FLOAT luma + DXGI_FORMAT_R32G32_FLOAT CbCr (raw signed float)
+			};
+
+			struct PackedTripletResources
+			{
+				std::vector<float> mYP, mYC, mYN;
+				std::vector<float> mCbP, mCbC, mCbN;
+				std::vector<float> mCrP, mCrC, mCrN;
+				ComPtr<ID3D11Texture2D> tYP, tYC, tYN;
+				ComPtr<ID3D11Texture2D> tCbCrP, tCbCrC, tCbCrN;
+				ComPtr<ID3D11ShaderResourceView> sYP, sYC, sYN;
+				ComPtr<ID3D11ShaderResourceView> sCbCrP, sCbCrC, sCbCrN;
+				int bitDepth = 10;
+			};
+
+			auto buildPackedTriplet = [](
+				ID3D11Device* dev,
+				PackedMode mode,
+				int w, int h, int cw, int ch,
+				const std::vector<float>& yP, const std::vector<float>& yC, const std::vector<float>& yN,
+				const std::vector<float>& cbP, const std::vector<float>& cbC, const std::vector<float>& cbN,
+				const std::vector<float>& crP, const std::vector<float>& crC, const std::vector<float>& crN,
+				PackedTripletResources& out)
+			{
+				const size_t nY = static_cast<size_t>(w) * static_cast<size_t>(h);
+				const size_t nC = static_cast<size_t>(cw) * static_cast<size_t>(ch);
+				out.mYP.resize(nY); out.mYC.resize(nY); out.mYN.resize(nY);
+				out.mCbP.resize(nC); out.mCbC.resize(nC); out.mCbN.resize(nC);
+				out.mCrP.resize(nC); out.mCrC.resize(nC); out.mCrN.resize(nC);
+				out.bitDepth = (mode == PackedMode::Nv12Rg8) ? 8 : 10;
+
+				auto createLumaPlane = [&](
+					const std::vector<float>& src,
+					std::vector<float>& mirror,
+					ComPtr<ID3D11Texture2D>& tex,
+					ComPtr<ID3D11ShaderResourceView>& srv)
+				{
+					D3D11_TEXTURE2D_DESC td = {};
+					td.Width = static_cast<UINT>(w);
+					td.Height = static_cast<UINT>(h);
+					td.MipLevels = 1;
+					td.ArraySize = 1;
+					td.SampleDesc.Count = 1;
+					td.Usage = D3D11_USAGE_IMMUTABLE;
+					td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+					D3D11_SUBRESOURCE_DATA sd = {};
+					std::vector<uint8_t> raw;
+					if (mode == PackedMode::Nv12Rg8)
+					{
+						td.Format = DXGI_FORMAT_R8_UNORM;
+						raw.resize(nY);
+						for (size_t i = 0; i < nY; ++i)
+						{
+							const double u = std::fmin(1.0, std::fmax(0.0, static_cast<double>(src[i])));
+							const uint8_t q = static_cast<uint8_t>(std::lround(u * 255.0));
+							raw[i] = q;
+							mirror[i] = static_cast<float>(static_cast<double>(q) / 255.0);
+						}
+						sd.pSysMem = raw.data();
+						sd.SysMemPitch = static_cast<UINT>(w);
+					}
+					else if (mode == PackedMode::P010Rg16)
+					{
+						td.Format = DXGI_FORMAT_R16_UNORM;
+						raw.resize(nY * sizeof(uint16_t));
+						uint16_t* p16 = reinterpret_cast<uint16_t*>(raw.data());
+						for (size_t i = 0; i < nY; ++i)
+						{
+							const double u = std::fmin(1.0, std::fmax(0.0, static_cast<double>(src[i])));
+							const uint16_t code10 = static_cast<uint16_t>(std::lround(u * 1023.0));
+							const uint16_t q16 = static_cast<uint16_t>(code10 << 6); // True P010 MSB-aligned 10-bit layout
+							p16[i] = q16;
+							mirror[i] = static_cast<float>(static_cast<double>(q16) / 65535.0);
+						}
+						sd.pSysMem = raw.data();
+						sd.SysMemPitch = static_cast<UINT>(static_cast<size_t>(w) * sizeof(uint16_t));
+					}
+					else
+					{
+						td.Format = DXGI_FORMAT_R32_FLOAT;
+						mirror = src;
+						sd.pSysMem = mirror.data();
+						sd.SysMemPitch = static_cast<UINT>(static_cast<size_t>(w) * sizeof(float));
+					}
+					Assert::IsTrue(SUCCEEDED(dev->CreateTexture2D(&td, &sd, &tex)), L"CreateTexture2D luma plane");
+					Assert::IsTrue(SUCCEEDED(dev->CreateShaderResourceView(tex.Get(), nullptr, &srv)), L"CreateSRV luma plane");
+				};
+
+				auto createPackedChromaPlane = [&](
+					const std::vector<float>& srcCb,
+					const std::vector<float>& srcCr,
+					std::vector<float>& mirrorCb,
+					std::vector<float>& mirrorCr,
+					ComPtr<ID3D11Texture2D>& tex,
+					ComPtr<ID3D11ShaderResourceView>& srv)
+				{
+					D3D11_TEXTURE2D_DESC td = {};
+					td.Width = static_cast<UINT>(cw);
+					td.Height = static_cast<UINT>(ch);
+					td.MipLevels = 1;
+					td.ArraySize = 1;
+					td.SampleDesc.Count = 1;
+					td.Usage = D3D11_USAGE_IMMUTABLE;
+					td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+					D3D11_SUBRESOURCE_DATA sd = {};
+					std::vector<uint8_t> raw;
+					if (mode == PackedMode::Nv12Rg8)
+					{
+						td.Format = DXGI_FORMAT_R8G8_UNORM;
+						raw.resize(nC * 2u);
+						for (size_t i = 0; i < nC; ++i)
+						{
+							const double uCb = std::fmin(1.0, std::fmax(0.0, static_cast<double>(srcCb[i]) + 0.5));
+							const double uCr = std::fmin(1.0, std::fmax(0.0, static_cast<double>(srcCr[i]) + 0.5));
+							const uint8_t qCb = static_cast<uint8_t>(std::lround(uCb * 255.0));
+							const uint8_t qCr = static_cast<uint8_t>(std::lround(uCr * 255.0));
+							raw[2u * i + 0u] = qCb; // Channel R = Cb
+							raw[2u * i + 1u] = qCr; // Channel G = Cr
+							mirrorCb[i] = static_cast<float>(static_cast<double>(qCb) / 255.0);
+							mirrorCr[i] = static_cast<float>(static_cast<double>(qCr) / 255.0);
+						}
+						sd.pSysMem = raw.data();
+						sd.SysMemPitch = static_cast<UINT>(static_cast<size_t>(cw) * 2u);
+					}
+					else if (mode == PackedMode::P010Rg16)
+					{
+						td.Format = DXGI_FORMAT_R16G16_UNORM;
+						raw.resize(nC * 2u * sizeof(uint16_t));
+						uint16_t* p16 = reinterpret_cast<uint16_t*>(raw.data());
+						for (size_t i = 0; i < nC; ++i)
+						{
+							const double uCb = std::fmin(1.0, std::fmax(0.0, static_cast<double>(srcCb[i]) + 0.5));
+							const double uCr = std::fmin(1.0, std::fmax(0.0, static_cast<double>(srcCr[i]) + 0.5));
+							const uint16_t qCb = static_cast<uint16_t>(static_cast<uint16_t>(std::lround(uCb * 1023.0)) << 6);
+							const uint16_t qCr = static_cast<uint16_t>(static_cast<uint16_t>(std::lround(uCr * 1023.0)) << 6);
+							p16[2u * i + 0u] = qCb; // Channel R = Cb
+							p16[2u * i + 1u] = qCr; // Channel G = Cr
+							mirrorCb[i] = static_cast<float>(static_cast<double>(qCb) / 65535.0);
+							mirrorCr[i] = static_cast<float>(static_cast<double>(qCr) / 65535.0);
+						}
+						sd.pSysMem = raw.data();
+						sd.SysMemPitch = static_cast<UINT>(static_cast<size_t>(cw) * 2u * sizeof(uint16_t));
+					}
+					else
+					{
+						td.Format = DXGI_FORMAT_R32G32_FLOAT;
+						raw.resize(nC * 2u * sizeof(float));
+						float* pf = reinterpret_cast<float*>(raw.data());
+						for (size_t i = 0; i < nC; ++i)
+						{
+							// Keep raw signed negative/positive floats without +0.5 offset to verify signed float2 RG32F!
+							pf[2u * i + 0u] = srcCb[i];
+							pf[2u * i + 1u] = srcCr[i];
+							mirrorCb[i] = srcCb[i];
+							mirrorCr[i] = srcCr[i];
+						}
+						sd.pSysMem = raw.data();
+						sd.SysMemPitch = static_cast<UINT>(static_cast<size_t>(cw) * 2u * sizeof(float));
+					}
+					Assert::IsTrue(SUCCEEDED(dev->CreateTexture2D(&td, &sd, &tex)), L"CreateTexture2D packed RG chroma plane");
+					Assert::IsTrue(SUCCEEDED(dev->CreateShaderResourceView(tex.Get(), nullptr, &srv)), L"CreateSRV packed RG chroma plane");
+				};
+
+				createLumaPlane(yP, out.mYP, out.tYP, out.sYP);
+				createLumaPlane(yC, out.mYC, out.tYC, out.sYC);
+				createLumaPlane(yN, out.mYN, out.tYN, out.sYN);
+				createPackedChromaPlane(cbP, crP, out.mCbP, out.mCrP, out.tCbCrP, out.sCbCrP);
+				createPackedChromaPlane(cbC, crC, out.mCbC, out.mCrC, out.tCbCrC, out.sCbCrC);
+				createPackedChromaPlane(cbN, crN, out.mCbN, out.mCrN, out.tCbCrN, out.sCbCrN);
+			};
+
+			// -----------------------------------------------------------------
+			// Scene Builder for (a) 1:1 Tile16, (b) 4:2:0 Tile16, (c) 8-DOF Zoom
+			// CSResidualAndReduce, and (d) Active-Tile-Only Dispatch(4, 4, 4):
+			// 640x384 working luma (10x6 64x64 tiles), 4 balls across all 4 quadrants
+			// testing iso-luma (-Cb,+Cr), bright (+Y,+Cb,-Cr), dark (-Y,-Cb,-Cr),
+			// and iso-luma (+Cb,+Cr) simultaneously on an asymmetric Cb/Cr court!
+			// -----------------------------------------------------------------
+			const int hw = 640;
+			const int hh = 384;
+			const double scale = 2.0;
+			CameraModel::Rect pic{ 0, 0, hw * 2, hh * 2 };
+			const double picCx = pic.CentreX();
+			const double picCy = pic.CentreY();
+
+			CameraModel::Params hTile8Dof;
+			hTile8Dof.type = CameraModel::ModelType::Homography;
+			hTile8Dof.h[0] = 1.0025; hTile8Dof.h[1] = -0.0018; hTile8Dof.h[2] = -4.50;
+			hTile8Dof.h[3] = 0.0014; hTile8Dof.h[4] = 0.9988;  hTile8Dof.h[5] = 1.75;
+			hTile8Dof.h[6] = 1.0e-5; hTile8Dof.h[7] = -0.8e-5; hTile8Dof.h[8] = 1.0;
+
+			// Large 8.5% zoom 8-DOF homography: 16 * 0.085 = 1.36 > 0.95 -> fitsSharedTile == false -> CSResidualAndReduce!
+			CameraModel::Params hZoom8Dof = hTile8Dof;
+			hZoom8Dof.h[0] = 1.085;
+			hZoom8Dof.h[4] = 1.085;
+
+			struct FloatScenePlanes
+			{
+				std::vector<float> yP, yC, yN;
+				std::vector<float> cbP, cbC, cbN;
+				std::vector<float> crP, crC, crN;
+			};
+
+			auto renderFourBallScene = [&](int cw, int ch, const CameraModel::Params& hStep, FloatScenePlanes& sc)
+			{
+				const size_t nY = static_cast<size_t>(hw) * static_cast<size_t>(hh);
+				const size_t nC = static_cast<size_t>(cw) * static_cast<size_t>(ch);
+				sc.yP.resize(nY); sc.yC.resize(nY); sc.yN.resize(nY);
+				sc.cbP.resize(nC); sc.cbC.resize(nC); sc.cbN.resize(nC);
+				sc.crP.resize(nC); sc.crC.resize(nC); sc.crN.resize(nC);
+
+				const double cScaleX = scale * static_cast<double>(hw) / static_cast<double>(cw);
+				const double cScaleY = scale * static_cast<double>(hh) / static_cast<double>(ch);
+				const CameraModel::Params mapToPrev = InvertHomography(hStep);
+
+				auto evalBgChroma = [&](double wx, double wy, float& ocb, float& ocr)
+				{
+					// Asymmetric Cb vs Cr spatial texture so R<->G channel swap alters local Sobel/curvature variance!
+					ocb = static_cast<float>(0.04 + 0.012 * std::sin(wx * 0.045) * std::cos(wy * 0.050));
+					ocr = static_cast<float>(-0.05 + 0.032 * std::cos(wy * 0.075) * std::sin(wx * 0.060));
+				};
+
+				std::fill(sc.yP.begin(), sc.yP.end(), 0.50f);
+				std::fill(sc.yC.begin(), sc.yC.end(), 0.50f);
+				std::fill(sc.yN.begin(), sc.yN.end(), 0.50f);
+
+				for (int chy = 0; chy < ch; ++chy)
+				{
+					const double csy = (static_cast<double>(chy) + 0.5) * cScaleY;
+					for (int chx = 0; chx < cw; ++chx)
+					{
+						const double csx = (static_cast<double>(chx) + 0.5) * cScaleX;
+						const size_t ci = static_cast<size_t>(chy) * static_cast<size_t>(cw) + static_cast<size_t>(chx);
+						evalBgChroma(csx, csy, sc.cbP[ci], sc.crP[ci]);
+						double pxC = 0.0, pyC = 0.0;
+						CameraModel::Apply(mapToPrev, csx - picCx, csy - picCy, &pxC, &pyC);
+						evalBgChroma(pxC + picCx, pyC + picCy, sc.cbC[ci], sc.crC[ci]);
+						double cxC = 0.0, cyC = 0.0, p2x = 0.0, p2y = 0.0;
+						CameraModel::Apply(mapToPrev, csx - picCx, csy - picCy, &cxC, &cyC);
+						CameraModel::Apply(mapToPrev, cxC, cyC, &p2x, &p2y);
+						evalBgChroma(p2x + picCx, p2y + picCy, sc.cbN[ci], sc.crN[ci]);
+					}
+				}
+
+				auto stampBall = [&](
+					std::vector<float>& py, std::vector<float>& pcb, std::vector<float>& pcr,
+					double bxSrc, double bySrc, double radSrc, float by, float dCb, float dCr)
+				{
+					for (int y = 0; y < hh; ++y)
+					{
+						const double sy = (static_cast<double>(y) + 0.5) * scale;
+						if (std::fabs(sy - bySrc) > radSrc + 3.0) continue;
+						for (int x = 0; x < hw; ++x)
+						{
+							const double sx = (static_cast<double>(x) + 0.5) * scale;
+							const double d = std::hypot(sx - bxSrc, sy - bySrc);
+							const float a = static_cast<float>(std::fmin(1.0, std::fmax(0.0, (radSrc + 1.0 - d) / scale)));
+							if (a > 0.0f)
+							{
+								const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(hw) + static_cast<size_t>(x);
+								py[idx] = py[idx] * (1.0f - a) + by * a;
+							}
+						}
+					}
+					const double cPad = std::fmax(cScaleX, cScaleY);
+					for (int chy = 0; chy < ch; ++chy)
+					{
+						const double csy = (static_cast<double>(chy) + 0.5) * cScaleY;
+						if (std::fabs(csy - bySrc) > radSrc + cPad + 2.0) continue;
+						for (int chx = 0; chx < cw; ++chx)
+						{
+							const double csx = (static_cast<double>(chx) + 0.5) * cScaleX;
+							const double d = std::hypot(csx - bxSrc, csy - bySrc);
+							const float a = static_cast<float>(std::fmin(1.0, std::fmax(0.0, (radSrc + 0.5 * cPad - d) / cPad)));
+							if (a > 0.0f)
+							{
+								const size_t ci = static_cast<size_t>(chy) * static_cast<size_t>(cw) + static_cast<size_t>(chx);
+								pcb[ci] += dCb * a;
+								pcr[ci] += dCr * a;
+							}
+						}
+					}
+				};
+
+				// Ball 1 (Tile (128, 64), cur src (320, 192)): EXACT ISO-LUMA (Y == 0.50), (-Cb, +Cr)
+				stampBall(sc.yP, sc.cbP, sc.crP, 264.0, 172.0, 7.5, 0.50f, -0.26f, +0.24f);
+				stampBall(sc.yC, sc.cbC, sc.crC, 320.0, 192.0, 7.5, 0.50f, -0.26f, +0.24f);
+				stampBall(sc.yN, sc.cbN, sc.crN, 376.0, 212.0, 7.5, 0.50f, -0.26f, +0.24f);
+
+				// Ball 2 (Tile (384, 64), cur src (832, 192)): Bright positive luma (Y == 0.92), (+Cb, -Cr)
+				stampBall(sc.yP, sc.cbP, sc.crP, 776.0, 172.0, 7.5, 0.92f, +0.20f, -0.18f);
+				stampBall(sc.yC, sc.cbC, sc.crC, 832.0, 192.0, 7.5, 0.92f, +0.20f, -0.18f);
+				stampBall(sc.yN, sc.cbN, sc.crN, 888.0, 212.0, 7.5, 0.92f, +0.20f, -0.18f);
+
+				// Ball 3 (Tile (128, 256), cur src (320, 576)): Dark negative luma (Y == 0.08), (-Cb, -Cr)
+				stampBall(sc.yP, sc.cbP, sc.crP, 264.0, 596.0, 7.5, 0.08f, -0.22f, -0.20f);
+				stampBall(sc.yC, sc.cbC, sc.crC, 320.0, 576.0, 7.5, 0.08f, -0.22f, -0.20f);
+				stampBall(sc.yN, sc.cbN, sc.crN, 376.0, 556.0, 7.5, 0.08f, -0.22f, -0.20f);
+
+				// Ball 4 (Tile (384, 256), cur src (832, 576)): EXACT ISO-LUMA (Y == 0.50), (+Cb, +Cr)
+				stampBall(sc.yP, sc.cbP, sc.crP, 888.0, 596.0, 7.5, 0.50f, +0.25f, +0.22f);
+				stampBall(sc.yC, sc.cbC, sc.crC, 832.0, 576.0, 7.5, 0.50f, +0.25f, +0.22f);
+				stampBall(sc.yN, sc.cbN, sc.crN, 776.0, 556.0, 7.5, 0.50f, +0.25f, +0.22f);
+			};
+
+			FloatScenePlanes sc11Tile, sc420Tile, sc11Zoom, sc420Zoom;
+			renderFourBallScene(hw, hh, hTile8Dof, sc11Tile);
+			renderFourBallScene(hw / 2, hh / 2, hTile8Dof, sc420Tile);
+			renderFourBallScene(hw, hh, hZoom8Dof, sc11Zoom);
+			renderFourBallScene(hw / 2, hh / 2, hZoom8Dof, sc420Zoom);
+
+			// 4 compact 64x64 active tiles centered on the 4 balls at Cur:
+			const GpuActiveTile fourBallTiles[4] = {
+				{ 128u,  64u, 1u, 0u },
+				{ 384u,  64u, 1u, 0u },
+				{ 128u, 256u, 1u, 0u },
+				{ 384u, 256u, 1u, 0u }
+			};
+
+			const PackedMode kModes[3] = { PackedMode::Nv12Rg8, PackedMode::P010Rg16, PackedMode::FloatRg32 };
+
+			for (const D3D11Backend* be : backends)
+			{
+				FastObjectGpu gpu;
+				FastObjectGpuUploader uploader;
+				std::string why;
+				Assert::IsTrue(gpu.Init(be->device.Get(), &why));
+				Assert::IsTrue(uploader.Init(be->device.Get(), &why));
+
+				ResidualWorkspace cpuWs, gpuPackedWs, gpuPlanarWs;
+				std::unique_ptr<GpuReadbackResult> rbPacked(new GpuReadbackResult());
+				std::unique_ptr<GpuReadbackResult> rbPlanar(new GpuReadbackResult());
+				std::unique_ptr<GpuReadbackResult> rbLumaCtrl(new GpuReadbackResult());
+				uint64_t fidx = 1000u;
+
+				auto verifyPackedVsPlanarAndCpu = [&](
+					PackedMode mode,
+					const FloatScenePlanes& srcSc,
+					int cw, int ch,
+					const CameraModel::Params& hStep,
+					bool activeTileMode,
+					bool denseFallback)
+				{
+					PackedTripletResources pk;
+					buildPackedTriplet(
+						be->device.Get(), mode, hw, hh, cw, ch,
+						srcSc.yP, srcSc.yC, srcSc.yN,
+						srcSc.cbP, srcSc.cbC, srcSc.cbN,
+						srcSc.crP, srcSc.crC, srcSc.crN, pk);
+
+					Config cfg;
+					cfg.enabled = true;
+					cfg.enableChromaResidual = true;
+					cfg.lumaBitDepth = pk.bitDepth;
+
+					ResidualInput mirrorIn;
+					mirrorIn.lumaPrev = pk.mYP.data(); mirrorIn.lumaCur = pk.mYC.data(); mirrorIn.lumaNext = pk.mYN.data();
+					mirrorIn.cbPrev = pk.mCbP.data();  mirrorIn.cbCur = pk.mCbC.data();  mirrorIn.cbNext = pk.mCbN.data();
+					mirrorIn.crPrev = pk.mCrP.data();  mirrorIn.crCur = pk.mCrC.data();  mirrorIn.crNext = pk.mCrN.data();
+					mirrorIn.width = hw;
+					mirrorIn.height = hh;
+					mirrorIn.chromaWidth = (cw == hw && ch == hh) ? 0 : cw;
+					mirrorIn.chromaHeight = (cw == hw && ch == hh) ? 0 : ch;
+					mirrorIn.sourceScale = static_cast<float>(scale);
+					mirrorIn.camPrevToCur = hStep;
+					mirrorIn.camCurToNext = hStep;
+					mirrorIn.camPrevUsable = true;
+					mirrorIn.camNextUsable = true;
+					mirrorIn.camSigmaPx = 0.25;
+					mirrorIn.picture = pic;
+					mirrorIn.uniformGrainSigma = 0.005;
+					mirrorIn.uniformChromaGrainSigma = 0.005;
+
+					ResidualOutput cpuOut;
+					Assert::IsTrue(DetectFastObjectBlobs(cfg, mirrorIn, cpuWs, cpuOut));
+					Assert::AreEqual(4u, cpuOut.blobCount, L"CPU reference must detect all 4 balls (2 iso-luma + bright + dark)");
+
+					// Planar R32_FLOAT GPU reference on the exact dequantized mirror planes:
+					GpuResidualInput planarIn;
+					Assert::IsTrue(uploader.Upload(be->context.Get(), cfg, mirrorIn, planarIn, &why));
+					planarIn.writeZMap = denseFallback;
+					planarIn.writeCellGrid = denseFallback;
+					if (activeTileMode)
+					{
+						planarIn.activeTiles = fourBallTiles;
+						planarIn.activeTileCount = 4u;
+						planarIn.activeTileCap = 8u;
+						planarIn.totalRequestedTiles = 4u;
+					}
+
+					// Packed RG semi-planar GPU input (cb*/cr* strictly nullptr, cbCr*Srv bound):
+					GpuResidualInput packedIn = planarIn;
+					packedIn.lumaPrevSrv = pk.sYP.Get();
+					packedIn.lumaCurSrv = pk.sYC.Get();
+					packedIn.lumaNextSrv = pk.sYN.Get();
+					packedIn.cbPrevSrv = nullptr; packedIn.cbCurSrv = nullptr; packedIn.cbNextSrv = nullptr;
+					packedIn.crPrevSrv = nullptr; packedIn.crCurSrv = nullptr; packedIn.crNextSrv = nullptr;
+					packedIn.cbCrPrevSrv = pk.sCbCrP.Get();
+					packedIn.cbCrCurSrv = pk.sCbCrC.Get();
+					packedIn.cbCrNextSrv = pk.sCbCrN.Get();
+
+					// 1. Mandatory In-Test Luma-Only Negative Control on the EXACT same packed SRVs:
+					//    Must report chromaUsed == false, packedChromaUsed == false, and miss BOTH iso-luma balls!
+					{
+						Config lumaOnlyCfg = cfg;
+						lumaOnlyCfg.enableChromaResidual = false;
+						Assert::IsTrue(gpu.RunSync(be->context.Get(), lumaOnlyCfg, packedIn, *rbLumaCtrl, fidx++));
+						Assert::IsFalse(rbLumaCtrl->chromaUsed);
+						Assert::IsFalse(rbLumaCtrl->packedChromaUsed);
+						ResidualWorkspace lumaCtrlWs;
+						ResidualOutput lumaCtrlOut;
+						Assert::IsTrue(ExtractBlobsFromGpuCells(lumaOnlyCfg, mirrorIn, *rbLumaCtrl, lumaCtrlWs, lumaCtrlOut));
+						Assert::AreEqual(2u, lumaCtrlOut.blobCount,
+							L"Luma-only negative control on packed textures must miss both iso-luma colored balls");
+						for (uint32_t bi = 0; bi < lumaCtrlOut.blobCount; ++bi)
+						{
+							Assert::IsTrue(std::hypot(lumaCtrlOut.blobs[bi].cx - 320.0f, lumaCtrlOut.blobs[bi].cy - 192.0f) > 80.0);
+							Assert::IsTrue(std::hypot(lumaCtrlOut.blobs[bi].cx - 832.0f, lumaCtrlOut.blobs[bi].cy - 576.0f) > 80.0);
+						}
+					}
+
+					// 2. Run Planar R32F and Packed RG Chroma and verify exact cell & < 0.03 px centroid parity!
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), cfg, planarIn, *rbPlanar, fidx++));
+					Assert::IsTrue(rbPlanar->chromaUsed);
+					Assert::IsFalse(rbPlanar->packedChromaUsed, L"Planar cb/cr SRVs must report packedChromaUsed == false");
+
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), cfg, packedIn, *rbPacked, fidx++));
+					Assert::AreEqual(static_cast<int>(GpuFailure::None), static_cast<int>(gpu.LastFailure()));
+					Assert::IsTrue(rbPacked->chromaUsed, L"Packed cbCr SRVs must report chromaUsed == true");
+					Assert::IsTrue(rbPacked->packedChromaUsed, L"Packed cbCr SRVs must report packedChromaUsed == true");
+					Assert::AreEqual(activeTileMode, rbPacked->tileOnlyActive);
+					if (activeTileMode)
+						Assert::AreEqual(4u, rbPacked->dispatchedTileCount);
+
+					// Note: in ActiveTileOnly mode, Prev/Next footprints outside Cur's 4 tiles are static court anyway,
+					// so full-frame CPU activeCells == planar activeCells == packed activeCells!
+					Assert::AreEqual(rbPlanar->totalActiveCells, rbPacked->totalActiveCells,
+						L"Packed RG chroma totalActiveCells must match planar R32_FLOAT exactly");
+					Assert::AreEqual(cpuOut.activeCells, rbPacked->totalActiveCells,
+						L"Packed RG chroma totalActiveCells must match CPU reference exactly");
+					Assert::AreEqual(rbPlanar->cellCount, rbPacked->cellCount);
+					Assert::AreEqual(rbPlanar->cellW, rbPacked->cellW);
+					Assert::AreEqual(rbPlanar->cellH, rbPacked->cellH);
+					Assert::AreEqual(rbPlanar->noiseSigmaEst, rbPacked->noiseSigmaEst, 1e-6f);
+					Assert::AreEqual(rbPlanar->noiseSigmaCbEst, rbPacked->noiseSigmaCbEst, 1e-6f);
+					Assert::AreEqual(rbPlanar->noiseSigmaCrEst, rbPacked->noiseSigmaCrEst, 1e-6f);
+
+					for (uint32_t ci = 0; ci < rbPacked->cellCount; ++ci)
+					{
+						Assert::AreEqual(rbPlanar->cells[ci].cellXY, rbPacked->cells[ci].cellXY,
+							L"Packed vs planar active cell coordinates must match in exact raster order");
+						Assert::AreEqual(rbPlanar->cells[ci].flagsGrow, rbPacked->cells[ci].flagsGrow,
+							L"Packed vs planar active cell flags & growCount must match identically");
+						Assert::AreEqual(rbPlanar->cells[ci].maxAbsZ, rbPacked->cells[ci].maxAbsZ, 1e-3f);
+						Assert::AreEqual(rbPlanar->cells[ci].zCell, rbPacked->cells[ci].zCell, 1e-3f);
+					}
+
+					ResidualWorkspace planarWsLocal, packedWsLocal;
+					ResidualOutput planarOut, packedOut;
+					Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, mirrorIn, *rbPlanar, planarWsLocal, planarOut));
+					Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, mirrorIn, *rbPacked, packedWsLocal, packedOut));
+					Assert::AreEqual(4u, packedOut.blobCount);
+					Assert::AreEqual(planarOut.blobCount, packedOut.blobCount);
+
+					// Match 1-to-1 by nearest centroid so equal-SNR quadrant balls swapping sort order in CompareBlobBySnr
+					// (FP32 ExtractBlobsFromGpuCells vs FP64 DetectFastObjectBlobs) never cause cross-quadrant index mismatch,
+					// while strictly enforcing < 0.03 px centroid parity on every ball!
+					bool usedCpu[4] = { false, false, false, false };
+					bool usedPlanar[4] = { false, false, false, false };
+					for (uint32_t bi = 0; bi < 4u; ++bi)
+					{
+						const BlobCandidate& pb = packedOut.blobs[bi];
+						int bestCpu = -1;
+						double bestCpuDist = 1e30;
+						int bestPlanar = -1;
+						double bestPlanarDist = 1e30;
+						for (uint32_t k = 0; k < 4u; ++k)
+						{
+							if (!usedCpu[k])
+							{
+								const double d = std::hypot(pb.cx - cpuOut.blobs[k].cx, pb.cy - cpuOut.blobs[k].cy);
+								if (d < bestCpuDist) { bestCpuDist = d; bestCpu = static_cast<int>(k); }
+							}
+							if (!usedPlanar[k])
+							{
+								const double d = std::hypot(pb.cx - planarOut.blobs[k].cx, pb.cy - planarOut.blobs[k].cy);
+								if (d < bestPlanarDist) { bestPlanarDist = d; bestPlanar = static_cast<int>(k); }
+							}
+						}
+						Assert::IsTrue(bestCpu >= 0 && bestPlanar >= 0);
+						usedCpu[bestCpu] = true;
+						usedPlanar[bestPlanar] = true;
+						Assert::IsTrue(bestCpuDist < 0.03, L"Packed RG centroid must match CPU reference within < 0.03 px");
+						Assert::IsTrue(bestPlanarDist < 0.03, L"Packed RG centroid must match planar R32F within < 0.03 px");
+						Assert::AreEqual(static_cast<int>(cpuOut.blobs[bestCpu].polarity), static_cast<int>(pb.polarity));
+						Assert::AreEqual(static_cast<int>(planarOut.blobs[bestPlanar].polarity), static_cast<int>(pb.polarity));
+					}
+				};
+
+				for (PackedMode mode : kModes)
+				{
+					// (a) 1:1 CSResidualTile16
+					verifyPackedVsPlanarAndCpu(mode, sc11Tile, hw, hh, hTile8Dof, false, false);
+					// (b) Native 4:2:0 subsampled chroma CSResidualTile16
+					verifyPackedVsPlanarAndCpu(mode, sc420Tile, hw / 2, hh / 2, hTile8Dof, false, false);
+					// (c) 8-DOF / large-zoom general path CSResidualAndReduce (1:1 + 4:2:0 + dense writeZMap)
+					verifyPackedVsPlanarAndCpu(mode, sc11Zoom, hw, hh, hZoom8Dof, false, false);
+					verifyPackedVsPlanarAndCpu(mode, sc420Zoom, hw / 2, hh / 2, hZoom8Dof, false, true);
+					// (d) Active-Tile-Only Dispatch(4, 4, N) (1:1 + native 4:2:0 + general writeZMap ActiveTiles)
+					verifyPackedVsPlanarAndCpu(mode, sc11Tile, hw, hh, hTile8Dof, true, false);
+					verifyPackedVsPlanarAndCpu(mode, sc420Tile, hw / 2, hh / 2, hTile8Dof, true, false);
+					verifyPackedVsPlanarAndCpu(mode, sc420Tile, hw / 2, hh / 2, hTile8Dof, true, true);
+				}
+
+				// -----------------------------------------------------------------
+				// (e) GPU MAD (CSComputeMadAndClear) Packed RG vs Planar R32F Parity
+				//     with 4x Asymmetric Cb vs Cr Grain (Adversarial R<->G Swap Trap!)
+				// -----------------------------------------------------------------
+				for (PackedMode mode : kModes)
+				{
+					for (int sub420 = 0; sub420 <= 1; ++sub420)
+					{
+						const int mw = 640;
+						const int mh = 384;
+						const int mcw = sub420 ? (mw / 2) : mw;
+						const int mch = sub420 ? (mh / 2) : mh;
+						const size_t mnY = static_cast<size_t>(mw) * static_cast<size_t>(mh);
+						const size_t mnC = static_cast<size_t>(mcw) * static_cast<size_t>(mch);
+
+						FloatScenePlanes madSc;
+						madSc.yP.resize(mnY); madSc.yC.resize(mnY); madSc.yN.resize(mnY);
+						madSc.cbP.resize(mnC); madSc.cbC.resize(mnC); madSc.cbN.resize(mnC);
+						madSc.crP.resize(mnC); madSc.crC.resize(mnC); madSc.crN.resize(mnC);
+
+						DetRng rng(2026120401ull + static_cast<uint64_t>(sub420) * 17ull);
+						const double kUnitUniform = std::sqrt(12.0);
+						auto uNoise = [&]() { return (rng.Uniform01() - 0.5) * kUnitUniform; };
+
+						// Luma sigma = 0.012, Cb sigma = 0.010 (quiet R channel, 2.55 LSB on 8-bit), Cr sigma = 0.048 (4.8x noisy G channel)!
+						// Both channels stay well above 8-bit quantFloor (1/255) so left-truncation does not compress the Cr/Cb ratio below 3x.
+						for (size_t i = 0; i < mnY; ++i)
+						{
+							madSc.yP[i] = static_cast<float>(0.50 + uNoise() * 0.012);
+							madSc.yC[i] = static_cast<float>(0.50 + uNoise() * 0.012);
+							madSc.yN[i] = static_cast<float>(0.50 + uNoise() * 0.012);
+						}
+						for (size_t i = 0; i < mnC; ++i)
+						{
+							madSc.cbP[i] = static_cast<float>(0.02 + uNoise() * 0.010);
+							madSc.cbC[i] = static_cast<float>(0.02 + uNoise() * 0.010);
+							madSc.cbN[i] = static_cast<float>(0.02 + uNoise() * 0.010);
+							madSc.crP[i] = static_cast<float>(-0.02 + uNoise() * 0.048);
+							madSc.crC[i] = static_cast<float>(-0.02 + uNoise() * 0.048);
+							madSc.crN[i] = static_cast<float>(-0.02 + uNoise() * 0.048);
+						}
+
+						// Stamp an ISO-LUMA ball whose signal is strictly in Cb (Delta Cb = -0.25, Delta Cr = 0.0)!
+						// Under true R=Cb (diffSigmaCb ~ 0.030), |z_Cb| ~ 8.3 (chi2 ~ 69 >> 22.5) -> strongly detected!
+						// If R and G were swapped in MAD or Residual, Delta Cb would be divided by diffSigmaCr (~0.144) -> chi2 ~ 3.0 << 22.5 -> MISSED!
+						const double cScale = sub420 ? 4.0 : 2.0;
+						for (int cy = 0; cy < mch; ++cy)
+						{
+							const double sy = (static_cast<double>(cy) + 0.5) * cScale;
+							for (int cx = 0; cx < mcw; ++cx)
+							{
+								const double sx = (static_cast<double>(cx) + 0.5) * cScale;
+								if (std::hypot(sx - 640.0, sy - 384.0) <= 9.0)
+									madSc.cbC[static_cast<size_t>(cy) * static_cast<size_t>(mcw) + static_cast<size_t>(cx)] -= 0.25f;
+							}
+						}
+
+						PackedTripletResources pkMad;
+						buildPackedTriplet(
+							be->device.Get(), mode, mw, mh, mcw, mch,
+							madSc.yP, madSc.yC, madSc.yN,
+							madSc.cbP, madSc.cbC, madSc.cbN,
+							madSc.crP, madSc.crC, madSc.crN, pkMad);
+
+						Config madCfg;
+						madCfg.enabled = true;
+						madCfg.enableChromaResidual = true;
+						madCfg.lumaBitDepth = pkMad.bitDepth;
+
+						ResidualInput madMirrorIn;
+						madMirrorIn.lumaPrev = pkMad.mYP.data(); madMirrorIn.lumaCur = pkMad.mYC.data(); madMirrorIn.lumaNext = pkMad.mYN.data();
+						madMirrorIn.cbPrev = pkMad.mCbP.data();  madMirrorIn.cbCur = pkMad.mCbC.data();  madMirrorIn.cbNext = pkMad.mCbN.data();
+						madMirrorIn.crPrev = pkMad.mCrP.data();  madMirrorIn.crCur = pkMad.mCrC.data();  madMirrorIn.crNext = pkMad.mCrN.data();
+						madMirrorIn.width = mw;
+						madMirrorIn.height = mh;
+						madMirrorIn.chromaWidth = sub420 ? mcw : 0;
+						madMirrorIn.chromaHeight = sub420 ? mch : 0;
+						madMirrorIn.sourceScale = 2.0f;
+						madMirrorIn.camPrevToCur = IdentityHomography();
+						madMirrorIn.camCurToNext = IdentityHomography();
+						madMirrorIn.camPrevUsable = true;
+						madMirrorIn.camNextUsable = true;
+						madMirrorIn.uniformGrainSigma = -1.0;       // Trigger CSComputeMadAndClear!
+						madMirrorIn.uniformChromaGrainSigma = -1.0; // Trigger independent Cb & Cr GPU MAD!
+
+						GpuResidualInput planarMadIn;
+						Assert::IsTrue(uploader.Upload(be->context.Get(), madCfg, madMirrorIn, planarMadIn, &why));
+
+						GpuResidualInput packedMadIn = planarMadIn;
+						packedMadIn.lumaPrevSrv = pkMad.sYP.Get();
+						packedMadIn.lumaCurSrv = pkMad.sYC.Get();
+						packedMadIn.lumaNextSrv = pkMad.sYN.Get();
+						packedMadIn.cbPrevSrv = nullptr; packedMadIn.cbCurSrv = nullptr; packedMadIn.cbNextSrv = nullptr;
+						packedMadIn.crPrevSrv = nullptr; packedMadIn.crCurSrv = nullptr; packedMadIn.crNextSrv = nullptr;
+						packedMadIn.cbCrPrevSrv = pkMad.sCbCrP.Get();
+						packedMadIn.cbCrCurSrv = pkMad.sCbCrC.Get();
+						packedMadIn.cbCrNextSrv = pkMad.sCbCrN.Get();
+
+						Assert::IsTrue(gpu.RunSync(be->context.Get(), madCfg, planarMadIn, *rbPlanar, fidx++));
+						Assert::IsTrue(gpu.RunSync(be->context.Get(), madCfg, packedMadIn, *rbPacked, fidx++));
+
+						Assert::IsTrue(rbPacked->packedChromaUsed);
+						Assert::IsFalse(rbPlanar->packedChromaUsed);
+						Assert::IsFalse(rbPacked->madFellBackToQuant);
+						Assert::AreEqual(rbPlanar->madNonZeroSamples, rbPacked->madNonZeroSamples);
+						// Note: ComputeChannelMad512 samples 1024 points and caps sMadBuf at 512 via InterlockedAdd.
+						// When totalNz > 512, thread-order race picks a 512-subset of the 1024 samples; on discrete quantized
+						// inputs (e.g. 8-bit), a sample median can step by 1 exact discrete LSB (1.4826 / (2^B - 1)) plus ~5%
+						// finite-population sampling jitter (1e-5f when totalNz <= 512).
+						const float qMadStep = (mode == PackedMode::Nv12Rg8)
+							? (1.4826f / 255.0f)
+							: ((mode == PackedMode::P010Rg16) ? (1.4826f / 1023.0f) : 0.0f);
+						const float madTolY  = (rbPlanar->madNonZeroSamples <= 512u) ? 1e-5f : (qMadStep + std::max(1e-4f, 0.05f * rbPlanar->noiseSigmaEst));
+						const float madTolCb = (rbPlanar->madNonZeroSamples <= 512u) ? 1e-5f : (qMadStep + std::max(1e-4f, 0.05f * rbPlanar->noiseSigmaCbEst));
+						const float madTolCr = (rbPlanar->madNonZeroSamples <= 512u) ? 1e-5f : (qMadStep + std::max(1e-4f, 0.05f * rbPlanar->noiseSigmaCrEst));
+						Assert::AreEqual(rbPlanar->noiseSigmaEst, rbPacked->noiseSigmaEst, madTolY);
+						Assert::AreEqual(rbPlanar->noiseSigmaCbEst, rbPacked->noiseSigmaCbEst, madTolCb,
+							L"CSComputeMadAndClear packed noiseSigmaCbEst must match planar R32F within 1-LSB + 512-of-1024 MAD sampling bound");
+						Assert::AreEqual(rbPlanar->noiseSigmaCrEst, rbPacked->noiseSigmaCrEst, madTolCr,
+							L"CSComputeMadAndClear packed noiseSigmaCrEst must match planar R32F within 1-LSB + 512-of-1024 MAD sampling bound");
+						Assert::IsTrue(rbPacked->noiseSigmaCrEst > 3.0f * rbPacked->noiseSigmaCbEst,
+							L"CSComputeMadAndClear must keep Channel R (Cb) and Channel G (Cr) noise estimates distinct");
+						Assert::AreEqual(rbPlanar->totalActiveCells, rbPacked->totalActiveCells);
+						Assert::IsTrue(rbPacked->totalActiveCells >= 1u,
+							L"Cb-only iso-luma ball on quiet-Cb / noisy-Cr background must be detected (proves R=Cb, G=Cr)");
+
+						ResidualOutput madPlanarOut, madPackedOut;
+						Assert::IsTrue(ExtractBlobsFromGpuCells(madCfg, madMirrorIn, *rbPlanar, gpuPlanarWs, madPlanarOut));
+						Assert::IsTrue(ExtractBlobsFromGpuCells(madCfg, madMirrorIn, *rbPacked, gpuPackedWs, madPackedOut));
+						Assert::AreEqual(1u, madPackedOut.blobCount);
+						Assert::AreEqual(madPlanarOut.blobCount, madPackedOut.blobCount);
+						Assert::IsTrue(std::hypot(madPackedOut.blobs[0].cx - madPlanarOut.blobs[0].cx,
+							madPackedOut.blobs[0].cy - madPlanarOut.blobs[0].cy) < 0.03);
+					}
+				}
+
+				// -----------------------------------------------------------------
+				// TGSM Compaction Sign & Polarity Bit-Exactness Trap:
+				// Exercises diluted matched-filter streak cells (+Y, -Y, (+Cb,-Cr),
+				// (-Cb,-Cr)), strong bright/dark/opposite-chroma seed balls, intra-cell
+				// bipolar zero-sum dipole cancellation, and opposite-temporal-polarity
+				// rejection across 1:1 & 4:2:0, Full-Frame & Active-Tile-Only!
+				// -----------------------------------------------------------------
+				for (PackedMode mode : { PackedMode::P010Rg16, PackedMode::FloatRg32 })
+				{
+					for (int sub420 = 0; sub420 <= 1; ++sub420)
+					{
+						const int tw = 320;
+						const int th = 320; // H_pic = 640 src px -> d_max = 0.03 * 640 = 19.2 src px (keeps 2-cell 4:2:0 streak blobs <= d_max)
+						const int tcw = sub420 ? (tw / 2) : tw;
+						const int tch = sub420 ? (th / 2) : th;
+						const size_t tnY = static_cast<size_t>(tw) * static_cast<size_t>(th);
+						const size_t tnC = static_cast<size_t>(tcw) * static_cast<size_t>(tch);
+
+						FloatScenePlanes tgSc;
+						tgSc.yP.assign(tnY, 0.50f); tgSc.yC.assign(tnY, 0.50f); tgSc.yN.assign(tnY, 0.50f);
+						tgSc.cbP.assign(tnC, 0.0f); tgSc.cbC.assign(tnC, 0.0f); tgSc.cbN.assign(tnC, 0.0f);
+						tgSc.crP.assign(tnC, 0.0f); tgSc.crC.assign(tnC, 0.0f); tgSc.crN.assign(tnC, 0.0f);
+
+						auto stampCellLuma = [&](int cellX, int cellY, float dY)
+						{
+							for (int dy = 0; dy < 4; ++dy)
+								for (int dx = 0; dx < 4; ++dx)
+									tgSc.yC[static_cast<size_t>(cellY * 4 + dy) * static_cast<size_t>(tw) + static_cast<size_t>(cellX * 4 + dx)] += dY;
+						};
+						auto stampCellChromaBlock = [&](int cellX, int cellY, int cellsSpan, float dCb, float dCr)
+						{
+							const int px0 = cellX * 4;
+							const int py0 = cellY * 4;
+							const int px1 = (cellX + cellsSpan) * 4;
+							const int py1 = (cellY + cellsSpan) * 4;
+							const int cx0 = sub420 ? (px0 / 2) : px0;
+							const int cy0 = sub420 ? (py0 / 2) : py0;
+							const int cx1 = sub420 ? (px1 / 2) : px1;
+							const int cy1 = sub420 ? (py1 / 2) : py1;
+							for (int cy = cy0; cy < cy1; ++cy)
+								for (int cx = cx0; cx < cx1; ++cx)
+								{
+									const size_t idx = static_cast<size_t>(cy) * static_cast<size_t>(tcw) + static_cast<size_t>(cx);
+									tgSc.cbC[idx] += dCb;
+									tgSc.crC[idx] += dCr;
+								}
+						};
+
+						// 1. Tile (0, 0): Diluted bright-positive (+Y) streak at cell (4, 4) & diluted dark-negative (-Y) streak at cell (10, 4)
+						//    With uniformGrainSigma = 0.010 -> sigmaDiff ~ 0.01415 -> |dY| = 0.026 gives |z| = 1.84 (< 3.0 grow, < 4.0 seed),
+						//    while 4x4 cell sum gives zCell = +7.35 and -7.35 (IsStreakTrigger == true, GrowCount == 0)!
+						stampCellLuma(4, 4, +0.026f);
+						stampCellLuma(10, 4, -0.026f);
+
+						// 2. Tile (1, 0) [x=64..127]: Diluted iso-luma (+Cb, -Cr) streak at cell (18, 4) and (-Cb, -Cr) streak at cell (26, 4)
+						//    |dCb|=|dCr|=0.026 -> per-pixel chi2 ~ 6.76 (< 14.3 grow, < 22.46 seed), cellChi2 >= 65.0 >= 22.46!
+						stampCellChromaBlock(18, 4, 2, +0.026f, -0.026f);
+						stampCellChromaBlock(26, 4, 2, -0.026f, -0.026f);
+
+						// 3. Tile (2, 0) [x=128..191]: Strong positive (+Y,+Cb,-Cr) seed at (34, 4), strong negative (-Y,-Cb,+Cr) seed at (42, 4)
+						stampCellLuma(34, 4, +0.36f);
+						stampCellChromaBlock(34, 4, 1, +0.22f, -0.20f);
+						stampCellLuma(42, 4, -0.36f);
+						stampCellChromaBlock(42, 4, 1, -0.22f, +0.20f);
+
+						// 4. Tile (3, 1) [x=192..255, y=64..127]:
+						//    Trap A at cell (52, 20): Intra-cell bipolar zero-sum dipole (+0.026 top half, -0.026 bottom half on Y/Cb/Cr).
+						//    Signed TGSM matched-filter sum cancels to 0.0 -> MUST NOT activate!
+						for (int dy = 0; dy < 4; ++dy)
+						{
+							const float sgn = (dy < 2) ? +1.0f : -1.0f;
+							for (int dx = 0; dx < 4; ++dx)
+								tgSc.yC[static_cast<size_t>(20 * 4 + dy) * static_cast<size_t>(tw) + static_cast<size_t>(52 * 4 + dx)] += sgn * 0.026f;
+						}
+						if (!sub420)
+						{
+							for (int dy = 0; dy < 4; ++dy)
+							{
+								const float sgn = (dy < 2) ? +1.0f : -1.0f;
+								for (int dx = 0; dx < 4; ++dx)
+								{
+									const size_t ci = static_cast<size_t>(20 * 4 + dy) * static_cast<size_t>(tcw) + static_cast<size_t>(52 * 4 + dx);
+									tgSc.cbC[ci] += sgn * 0.026f;
+									tgSc.crC[ci] -= sgn * 0.026f;
+								}
+							}
+						}
+
+						//    Trap B at cell (60, 20): Temporal opposite-polarity distractor (Prev < Cur < Next -> cur-prev > 0, cur-next < 0).
+						//    3-frame same-polarity gate (posY/negY/posCb/negCb/posCr/negCr) MUST reject to 0!
+						for (int dy = 0; dy < 4; ++dy)
+						{
+							for (int dx = 0; dx < 4; ++dx)
+							{
+								const size_t yi = static_cast<size_t>(20 * 4 + dy) * static_cast<size_t>(tw) + static_cast<size_t>(60 * 4 + dx);
+								tgSc.yP[yi] = 0.20f;
+								tgSc.yC[yi] = 0.50f;
+								tgSc.yN[yi] = 0.80f;
+							}
+						}
+						for (int cy = (sub420 ? 40 : 80); cy < (sub420 ? 42 : 84); ++cy)
+						{
+							for (int cx = (sub420 ? 120 : 240); cx < (sub420 ? 122 : 244); ++cx)
+							{
+								const size_t ci = static_cast<size_t>(cy) * static_cast<size_t>(tcw) + static_cast<size_t>(cx);
+								tgSc.cbP[ci] = -0.22f; tgSc.cbC[ci] = 0.0f; tgSc.cbN[ci] = +0.22f;
+								tgSc.crP[ci] = +0.22f; tgSc.crC[ci] = 0.0f; tgSc.crN[ci] = -0.22f;
+							}
+						}
+
+						PackedTripletResources pkTg;
+						buildPackedTriplet(
+							be->device.Get(), mode, tw, th, tcw, tch,
+							tgSc.yP, tgSc.yC, tgSc.yN,
+							tgSc.cbP, tgSc.cbC, tgSc.cbN,
+							tgSc.crP, tgSc.crC, tgSc.crN, pkTg);
+
+						Config tgCfg;
+						tgCfg.enabled = true;
+						tgCfg.enableChromaResidual = true;
+						tgCfg.lumaBitDepth = pkTg.bitDepth;
+
+						ResidualInput tgIn;
+						tgIn.lumaPrev = pkTg.mYP.data(); tgIn.lumaCur = pkTg.mYC.data(); tgIn.lumaNext = pkTg.mYN.data();
+						tgIn.cbPrev = pkTg.mCbP.data();  tgIn.cbCur = pkTg.mCbC.data();  tgIn.cbNext = pkTg.mCbN.data();
+						tgIn.crPrev = pkTg.mCrP.data();  tgIn.crCur = pkTg.mCrC.data();  tgIn.crNext = pkTg.mCrN.data();
+						tgIn.width = tw;
+						tgIn.height = th;
+						tgIn.chromaWidth = sub420 ? tcw : 0;
+						tgIn.chromaHeight = sub420 ? tch : 0;
+						tgIn.sourceScale = 2.0f;
+						tgIn.camPrevToCur = IdentityHomography();
+						tgIn.camCurToNext = IdentityHomography();
+						tgIn.camPrevUsable = true;
+						tgIn.camNextUsable = true;
+						tgIn.uniformGrainSigma = 0.010;
+						tgIn.uniformChromaGrainSigma = 0.010;
+
+						ResidualOutput tgCpuOut;
+						Assert::IsTrue(DetectFastObjectBlobs(tgCfg, tgIn, cpuWs, tgCpuOut));
+
+						GpuResidualInput tgPlanarIn;
+						Assert::IsTrue(uploader.Upload(be->context.Get(), tgCfg, tgIn, tgPlanarIn, &why));
+
+						GpuResidualInput tgPackedIn = tgPlanarIn;
+						tgPackedIn.lumaPrevSrv = pkTg.sYP.Get();
+						tgPackedIn.lumaCurSrv = pkTg.sYC.Get();
+						tgPackedIn.lumaNextSrv = pkTg.sYN.Get();
+						tgPackedIn.cbPrevSrv = nullptr; tgPackedIn.cbCurSrv = nullptr; tgPackedIn.cbNextSrv = nullptr;
+						tgPackedIn.crPrevSrv = nullptr; tgPackedIn.crCurSrv = nullptr; tgPackedIn.crNextSrv = nullptr;
+						tgPackedIn.cbCrPrevSrv = pkTg.sCbCrP.Get();
+						tgPackedIn.cbCrCurSrv = pkTg.sCbCrC.Get();
+						tgPackedIn.cbCrNextSrv = pkTg.sCbCrN.Get();
+
+						const GpuActiveTile tgTiles[4] = {
+							{   0u,  0u, 1u, 0u },
+							{  64u,  0u, 1u, 0u },
+							{ 128u,  0u, 1u, 0u },
+							{ 192u, 64u, 1u, 0u }
+						};
+
+						for (int tilePass = 0; tilePass <= 1; ++tilePass)
+						{
+							GpuResidualInput runPlanar = tgPlanarIn;
+							GpuResidualInput runPacked = tgPackedIn;
+							if (tilePass == 1)
+							{
+								runPlanar.activeTiles = tgTiles;
+								runPlanar.activeTileCount = 4u;
+								runPlanar.activeTileCap = 8u;
+								runPlanar.totalRequestedTiles = 4u;
+								runPacked.activeTiles = tgTiles;
+								runPacked.activeTileCount = 4u;
+								runPacked.activeTileCap = 8u;
+								runPacked.totalRequestedTiles = 4u;
+							}
+
+							Assert::IsTrue(gpu.RunSync(be->context.Get(), tgCfg, runPlanar, *rbPlanar, fidx++));
+							Assert::IsTrue(gpu.RunSync(be->context.Get(), tgCfg, runPacked, *rbPacked, fidx++));
+							Assert::IsTrue(rbPacked->packedChromaUsed);
+							Assert::AreEqual(tgCpuOut.activeCells, rbPacked->totalActiveCells,
+								L"TGSM compaction active cell count must match CPU reference across all polarity/streak/trap cells");
+							Assert::AreEqual(rbPlanar->totalActiveCells, rbPacked->totalActiveCells);
+
+							const uint32_t cellGridW = static_cast<uint32_t>(tw / kCellSizeHalfPx);
+							bool sawPosYStreak = false;
+							bool sawNegYStreak = false;
+							bool sawPosNegChromaStreak = false;
+							bool sawNegNegChromaStreak = false;
+							for (uint32_t ci = 0; ci < rbPacked->cellCount; ++ci)
+							{
+								const GpuActiveCell& gc = rbPacked->cells[ci];
+								const GpuActiveCell& pc = rbPlanar->cells[ci];
+								Assert::AreEqual(pc.cellXY, gc.cellXY);
+								Assert::AreEqual(pc.flagsGrow, gc.flagsGrow);
+								Assert::AreEqual(pc.maxAbsZ, gc.maxAbsZ, 1e-4f);
+								Assert::AreEqual(pc.zCell, gc.zCell, 1e-4f);
+
+								// Verify Traps A (52, 20) and B (60, 20) NEVER activate!
+								Assert::IsFalse(gc.CellX() == 52u && gc.CellY() == 20u,
+									L"TGSM bipolar zero-sum cell (52, 20) must cancel to 0 and never activate");
+								Assert::IsFalse(gc.CellX() == 60u && gc.CellY() == 20u,
+									L"Temporal opposite-polarity cell (60, 20) must be rejected by same-polarity mask");
+
+								const uint32_t linIdx = gc.CellY() * cellGridW + gc.CellX();
+								const CellDescriptor& cc = cpuWs.cells[linIdx];
+								Assert::AreEqual(static_cast<uint32_t>(cc.growCount), gc.GrowCount());
+								Assert::AreEqual(static_cast<uint32_t>(cc.flags), gc.Flags());
+								const float cpuPeak = std::max(cc.maxAbsZ, std::sqrt(std::max(0.0f, cc.maxChi2)));
+								Assert::AreEqual(cpuPeak, gc.maxAbsZ, 0.02f);
+								Assert::AreEqual(cc.zCell, gc.zCell, 0.02f,
+									L"TGSM compacted signed zCell must match CPU reference (catches negative sign loss)");
+
+								if (gc.CellX() == 4u && gc.CellY() == 4u)
+								{
+									Assert::IsTrue(gc.IsStreakTrigger() && gc.GrowCount() == 0u && gc.zCell > +6.0f);
+									sawPosYStreak = true;
+								}
+								if (gc.CellX() == 10u && gc.CellY() == 4u)
+								{
+									Assert::IsTrue(gc.IsStreakTrigger() && gc.GrowCount() == 0u && gc.zCell < -6.0f);
+									sawNegYStreak = true;
+								}
+								if (gc.CellX() == 18u && gc.CellY() == 4u)
+								{
+									Assert::IsTrue(gc.IsStreakTrigger() && std::fabs(gc.zCell) < 1e-3f);
+									sawPosNegChromaStreak = true;
+								}
+								if (gc.CellX() == 26u && gc.CellY() == 4u)
+								{
+									Assert::IsTrue(gc.IsStreakTrigger() && std::fabs(gc.zCell) < 1e-3f);
+									sawNegNegChromaStreak = true;
+								}
+							}
+							Assert::IsTrue(sawPosYStreak && sawNegYStreak && sawPosNegChromaStreak && sawNegNegChromaStreak,
+								L"All 4 diluted TGSM matched-filter streak cells (+Y, -Y, (+Cb,-Cr), (-Cb,-Cr)) must trigger cleanly");
+
+							ResidualWorkspace tgGpuWs;
+							ResidualOutput tgGpuOut;
+							Assert::IsTrue(ExtractBlobsFromGpuCells(tgCfg, tgIn, *rbPacked, tgGpuWs, tgGpuOut));
+							Assert::AreEqual(tgCpuOut.blobCount, tgGpuOut.blobCount);
+							std::vector<bool> matchedTg(tgCpuOut.blobCount, false);
+							for (uint32_t bi = 0; bi < tgGpuOut.blobCount; ++bi)
+							{
+								const BlobCandidate& gb = tgGpuOut.blobs[bi];
+								int bestIdx = -1;
+								double bestDist = 1e30;
+								for (uint32_t k = 0; k < tgCpuOut.blobCount; ++k)
+								{
+									if (!matchedTg[k])
+									{
+										const double d = std::hypot(gb.cx - tgCpuOut.blobs[k].cx, gb.cy - tgCpuOut.blobs[k].cy);
+										if (d < bestDist) { bestDist = d; bestIdx = static_cast<int>(k); }
+									}
+								}
+								Assert::IsTrue(bestIdx >= 0 && bestDist < 0.03,
+									L"TGSM compacted blob centroid must match CPU reference 1-to-1 within < 0.03 px");
+								matchedTg[static_cast<size_t>(bestIdx)] = true;
+								Assert::AreEqual(static_cast<int>(tgCpuOut.blobs[bestIdx].polarity), static_cast<int>(gb.polarity));
+								Assert::AreEqual(tgCpuOut.blobs[bestIdx].cbContrast, gb.cbContrast, 1e-3f);
+								Assert::AreEqual(tgCpuOut.blobs[bestIdx].crContrast, gb.crContrast, 1e-3f);
+							}
+						}
+					}
+				}
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(PackedChromaAndActiveTileRule4ValidationLumaFastPathAndMadInvalidation)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PackedChromaAndActiveTileRule4ValidationLumaFastPathAndMadInvalidation)
+		{
+			using namespace FastObjects;
+			using namespace FastObjectSynth;
+
+			const GpuTestRig& rig = EnsureGpuTestRig();
+			Assert::IsTrue(rig.warp.available, L"WARP CS 5.0 backend must be available");
+			const auto backends = ActiveBackends(rig);
+
+			auto makeSolidSrv = [](
+				ID3D11Device* dev,
+				int w, int h,
+				DXGI_FORMAT fmt,
+				uint32_t bytesPerPx,
+				ComPtr<ID3D11Texture2D>& outTex,
+				ComPtr<ID3D11ShaderResourceView>& outSrv)
+			{
+				std::vector<uint8_t> raw(static_cast<size_t>(w) * static_cast<size_t>(h) * static_cast<size_t>(bytesPerPx), 128u);
+				D3D11_TEXTURE2D_DESC td = {};
+				td.Width = static_cast<UINT>(w);
+				td.Height = static_cast<UINT>(h);
+				td.MipLevels = 1;
+				td.ArraySize = 1;
+				td.Format = fmt;
+				td.SampleDesc.Count = 1;
+				td.Usage = D3D11_USAGE_IMMUTABLE;
+				td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+				D3D11_SUBRESOURCE_DATA sd = {};
+				sd.pSysMem = raw.data();
+				sd.SysMemPitch = static_cast<UINT>(w) * bytesPerPx;
+				Assert::IsTrue(SUCCEEDED(dev->CreateTexture2D(&td, &sd, &outTex)));
+				Assert::IsTrue(SUCCEEDED(dev->CreateShaderResourceView(outTex.Get(), nullptr, &outSrv)));
+			};
+
+			for (const D3D11Backend* be : backends)
+			{
+				FastObjectGpu gpu;
+				FastObjectGpuUploader uploader;
+				std::string why;
+				Assert::IsTrue(gpu.Init(be->device.Get(), &why));
+				Assert::IsTrue(uploader.Init(be->device.Get(), &why));
+
+				const int w = 320;
+				const int h = 192;
+				const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+				std::vector<float> flatY(n, 0.50f);
+				std::vector<float> flatC(n, 0.0f);
+
+				Config cfg;
+				cfg.enabled = true;
+				cfg.enableChromaResidual = true;
+
+				ResidualInput baseCpu;
+				baseCpu.lumaPrev = flatY.data(); baseCpu.lumaCur = flatY.data(); baseCpu.lumaNext = flatY.data();
+				baseCpu.cbPrev = flatC.data();   baseCpu.cbCur = flatC.data();   baseCpu.cbNext = flatC.data();
+				baseCpu.crPrev = flatC.data();   baseCpu.crCur = flatC.data();   baseCpu.crNext = flatC.data();
+				baseCpu.width = w;
+				baseCpu.height = h;
+				baseCpu.sourceScale = 2.0f;
+				baseCpu.camPrevToCur = IdentityHomography();
+				baseCpu.camCurToNext = IdentityHomography();
+				baseCpu.camPrevUsable = true;
+				baseCpu.camNextUsable = true;
+				baseCpu.uniformGrainSigma = 0.005;
+				baseCpu.uniformChromaGrainSigma = 0.005;
+
+				GpuResidualInput validPlanarIn;
+				Assert::IsTrue(uploader.Upload(be->context.Get(), cfg, baseCpu, validPlanarIn, &why));
+
+				ComPtr<ID3D11Texture2D> tRg8P, tRg8C, tRg8N, tR8, tR32F, tRgba8;
+				ComPtr<ID3D11ShaderResourceView> sRg8P, sRg8C, sRg8N, sR8, sR32F, sRgba8;
+				makeSolidSrv(be->device.Get(), w, h, DXGI_FORMAT_R8G8_UNORM, 2u, tRg8P, sRg8P);
+				makeSolidSrv(be->device.Get(), w, h, DXGI_FORMAT_R8G8_UNORM, 2u, tRg8C, sRg8C);
+				makeSolidSrv(be->device.Get(), w, h, DXGI_FORMAT_R8G8_UNORM, 2u, tRg8N, sRg8N);
+				makeSolidSrv(be->device.Get(), w, h, DXGI_FORMAT_R8_UNORM, 1u, tR8, sR8);
+				makeSolidSrv(be->device.Get(), w, h, DXGI_FORMAT_R32_FLOAT, 4u, tR32F, sR32F);
+				makeSolidSrv(be->device.Get(), w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 4u, tRgba8, sRgba8);
+
+				GpuResidualInput validPackedIn = validPlanarIn;
+				validPackedIn.cbPrevSrv = nullptr; validPackedIn.cbCurSrv = nullptr; validPackedIn.cbNextSrv = nullptr;
+				validPackedIn.crPrevSrv = nullptr; validPackedIn.crCurSrv = nullptr; validPackedIn.crNextSrv = nullptr;
+				validPackedIn.cbCrPrevSrv = sRg8P.Get();
+				validPackedIn.cbCrCurSrv = sRg8C.Get();
+				validPackedIn.cbCrNextSrv = sRg8N.Get();
+
+				std::unique_ptr<GpuReadbackResult> rb(new GpuReadbackResult());
+				uint64_t fidx = 2000u;
+
+				auto assertInvalidInputRejected = [&](const GpuResidualInput& badIn, const wchar_t* desc)
+				{
+					// Reset LastFailure to None via a known-good RunSync first so rejection cannot pass on stale failure state!
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), cfg, validPackedIn, *rb, fidx++));
+					Assert::AreEqual(static_cast<int>(GpuFailure::None), static_cast<int>(gpu.LastFailure()));
+
+					Assert::IsFalse(gpu.Submit(be->context.Get(), cfg, badIn, fidx++), desc);
+					Assert::AreEqual(static_cast<int>(GpuFailure::InvalidInput), static_cast<int>(gpu.LastFailure()), desc);
+					Assert::IsFalse(gpu.LastError().empty(), desc);
+					Assert::AreEqual(0, gpu.PendingCount(), L"Rejected invalid Submit must enqueue 0 ring slots");
+
+					Assert::IsFalse(gpu.RunSync(be->context.Get(), cfg, badIn, *rb, fidx++), desc);
+					Assert::AreEqual(static_cast<int>(GpuFailure::InvalidInput), static_cast<int>(gpu.LastFailure()), desc);
+					Assert::IsFalse(gpu.LastError().empty(), desc);
+				};
+
+				// -----------------------------------------------------------------
+				// Part A: Rule-4 Explicit GpuFailure::InvalidInput Validation (Zero Silent Fallbacks!)
+				// -----------------------------------------------------------------
+				// (a1) 1-channel R8_UNORM bound to cbCr*Srv:
+				{
+					GpuResidualInput bad = validPackedIn;
+					bad.cbCrPrevSrv = sR8.Get(); bad.cbCrCurSrv = sR8.Get(); bad.cbCrNextSrv = sR8.Get();
+					assertInvalidInputRejected(bad, L"1-channel R8_UNORM on cbCr*Srv must fail with InvalidInput");
+				}
+				// (a2) 1-channel R32_FLOAT bound to cbCr*Srv:
+				{
+					GpuResidualInput bad = validPackedIn;
+					bad.cbCrPrevSrv = sR32F.Get(); bad.cbCrCurSrv = sR32F.Get(); bad.cbCrNextSrv = sR32F.Get();
+					assertInvalidInputRejected(bad, L"1-channel R32_FLOAT on cbCr*Srv must fail with InvalidInput");
+				}
+				// (a3) 4-channel R8G8B8A8_UNORM bound to cbCr*Srv (must be strictly 2-channel RG):
+				{
+					GpuResidualInput bad = validPackedIn;
+					bad.cbCrPrevSrv = sRgba8.Get(); bad.cbCrCurSrv = sRgba8.Get(); bad.cbCrNextSrv = sRgba8.Get();
+					assertInvalidInputRejected(bad, L"4-channel RGBA8 on cbCr*Srv must fail with InvalidInput");
+				}
+				// (a4) Valid R8G8_UNORM on Prev/Cur, 1-channel R8_UNORM on Next only (catches Cur-only SRV check!):
+				{
+					GpuResidualInput bad = validPackedIn;
+					bad.cbCrNextSrv = sR8.Get();
+					assertInvalidInputRejected(bad, L"1-channel R8_UNORM on cbCrNextSrv alone must fail with InvalidInput");
+				}
+				// (b1..b3) Incomplete cbCr*Srv triplets:
+				{
+					GpuResidualInput badMissingNext = validPackedIn;
+					badMissingNext.cbCrNextSrv = nullptr;
+					assertInvalidInputRejected(badMissingNext, L"Incomplete cbCr*Srv (cbCrNextSrv == nullptr) must fail with InvalidInput");
+
+					GpuResidualInput badMissingPrev = validPackedIn;
+					badMissingPrev.cbCrPrevSrv = nullptr;
+					assertInvalidInputRejected(badMissingPrev, L"Incomplete cbCr*Srv (cbCrPrevSrv == nullptr) must fail with InvalidInput");
+
+					GpuResidualInput badOnlyNext = validPackedIn;
+					badOnlyNext.cbCrPrevSrv = nullptr;
+					badOnlyNext.cbCrCurSrv = nullptr;
+					assertInvalidInputRejected(badOnlyNext, L"Incomplete cbCr*Srv (only cbCrNextSrv set) must fail with InvalidInput");
+				}
+				// (c1..c2) Both packed cbCr*Srv AND planar cb*/cr* SRVs supplied simultaneously:
+				{
+					GpuResidualInput badBothAll = validPlanarIn;
+					badBothAll.cbCrPrevSrv = sRg8P.Get();
+					badBothAll.cbCrCurSrv = sRg8C.Get();
+					badBothAll.cbCrNextSrv = sRg8N.Get();
+					assertInvalidInputRejected(badBothAll, L"Simultaneous packed cbCr*Srv and planar cb*/cr* SRVs must fail with InvalidInput");
+
+					GpuResidualInput badSinglePlanar = validPackedIn;
+					badSinglePlanar.crNextSrv = validPlanarIn.crNextSrv; // Single stray planar pointer!
+					assertInvalidInputRejected(badSinglePlanar, L"Packed cbCr*Srv + stray crNextSrv must fail with InvalidInput");
+				}
+				// (d) activeTileCount > 0 with activeTiles == nullptr:
+				{
+					GpuResidualInput badNullTiles = validPackedIn;
+					badNullTiles.activeTiles = nullptr;
+					badNullTiles.activeTileCount = 2u;
+					badNullTiles.activeTileCap = 4u;
+					assertInvalidInputRejected(badNullTiles, L"activeTileCount > 0 with activeTiles == nullptr must fail with InvalidInput");
+				}
+
+				// Verify clean recovery after InvalidInput rejections:
+				Assert::IsTrue(gpu.RunSync(be->context.Get(), cfg, validPackedIn, *rb, fidx++));
+				Assert::AreEqual(static_cast<int>(GpuFailure::None), static_cast<int>(gpu.LastFailure()));
+
+				// -----------------------------------------------------------------
+				// Part B: Active-Tile-Only All-Luma Fast-Path (flags = 0 on every tile)
+				//         & Per-Tile Flags Bit-0 Negative/Positive Controls (1:1 & 4:2:0)
+				// -----------------------------------------------------------------
+				for (int sub420 = 0; sub420 <= 1; ++sub420)
+				{
+					// Use 640x384 working plane (H_pic = 768 src px -> d_max = 0.03 * 768 = 23.04 src px)
+					// with compact r_src ~ 4.5 px balls (diameter ~ 9 px << 23.04 px, area >= 12 half-px >= 4)!
+					const int bw = 640;
+					const int bh = 384;
+					const size_t bnY = static_cast<size_t>(bw) * static_cast<size_t>(bh);
+					const int cw = sub420 ? (bw / 2) : bw;
+					const int ch = sub420 ? (bh / 2) : bh;
+					const size_t nC = static_cast<size_t>(cw) * static_cast<size_t>(ch);
+
+					std::vector<float> yZero(bnY, 0.50f);
+					std::vector<float> yCur = yZero;
+					std::vector<uint8_t> rgZero(nC * 2u, 128u);
+					std::vector<uint8_t> rgCur = rgZero;
+					std::vector<float> mCbZero(nC, 128.0f / 255.0f), mCrZero(nC, 128.0f / 255.0f);
+					std::vector<float> mCbCur = mCbZero, mCrCur = mCrZero;
+
+					// Tile A (0, 0) [working 0..63 x 0..63]: ISO-LUMA colored ball at working (32, 32) -> src (64, 64)
+					const double cScale = sub420 ? 4.0 : 2.0;
+					for (int cy = 0; cy < ch; ++cy)
+					{
+						const double sy = (static_cast<double>(cy) + 0.5) * cScale;
+						for (int cx = 0; cx < cw; ++cx)
+						{
+							const double sx = (static_cast<double>(cx) + 0.5) * cScale;
+							if (std::hypot(sx - 64.0, sy - 64.0) <= 5.0)
+							{
+								const size_t ci = static_cast<size_t>(cy) * static_cast<size_t>(cw) + static_cast<size_t>(cx);
+								rgCur[2u * ci + 0u] = 60u;  // Strong negative Cb
+								rgCur[2u * ci + 1u] = 196u; // Strong positive Cr
+								mCbCur[ci] = 60.0f / 255.0f;
+								mCrCur[ci] = 196.0f / 255.0f;
+							}
+						}
+					}
+
+					// Tile B (192, 64) [working 192..255 x 64..127]: Bright LUMA-ONLY ball at working (224, 96) -> src (448, 192)
+					// r_working = 2.0 (13 half-res px >= 4 Nyquist floor; 2*r_est ~ 7.3 src px << d_max = 23.04 src px)!
+					for (int y = 94; y <= 98; ++y)
+						for (int x = 222; x <= 226; ++x)
+							if ((x - 224) * (x - 224) + (y - 96) * (y - 96) <= 4)
+								yCur[static_cast<size_t>(y) * static_cast<size_t>(bw) + static_cast<size_t>(x)] = 0.92f;
+
+					ResidualInput tileCpuIn = baseCpu;
+					tileCpuIn.width = bw;
+					tileCpuIn.height = bh;
+					tileCpuIn.lumaPrev = yZero.data();
+					tileCpuIn.lumaCur = yCur.data();
+					tileCpuIn.lumaNext = yZero.data();
+					tileCpuIn.cbPrev = mCbZero.data(); tileCpuIn.cbCur = mCbCur.data(); tileCpuIn.cbNext = mCbZero.data();
+					tileCpuIn.crPrev = mCrZero.data(); tileCpuIn.crCur = mCrCur.data(); tileCpuIn.crNext = mCrZero.data();
+					tileCpuIn.chromaWidth = sub420 ? cw : 0;
+					tileCpuIn.chromaHeight = sub420 ? ch : 0;
+
+					Config tileCfg;
+					tileCfg.enabled = true;
+					tileCfg.enableChromaResidual = true;
+					tileCfg.lumaBitDepth = 8;
+
+					// Verify CPU reference fixture itself detects 1 luma ball (luma-only) and 2 balls (chroma-enabled):
+					ResidualWorkspace refWs;
+					ResidualOutput cpuLumaRef, cpuChromaRef;
+					Config tileLumaRefCfg = tileCfg;
+					tileLumaRefCfg.enableChromaResidual = false;
+					Assert::IsTrue(DetectFastObjectBlobs(tileLumaRefCfg, tileCpuIn, refWs, cpuLumaRef));
+					Assert::AreEqual(1u, cpuLumaRef.blobCount, L"Fixture sanity: CPU luma-only must accept Tile B's compact ball");
+					Assert::IsTrue(DetectFastObjectBlobs(tileCfg, tileCpuIn, refWs, cpuChromaRef));
+					Assert::AreEqual(2u, cpuChromaRef.blobCount, L"Fixture sanity: CPU chroma must accept both Tile A and Tile B balls");
+
+					GpuResidualInput gPlanar;
+					Assert::IsTrue(uploader.Upload(be->context.Get(), tileCfg, tileCpuIn, gPlanar, &why));
+
+					// Create packed R8G8_UNORM SRVs for the same scene:
+					auto makeRg8Tex = [&](const std::vector<uint8_t>& bytes, ComPtr<ID3D11Texture2D>& tex, ComPtr<ID3D11ShaderResourceView>& srv)
+					{
+						D3D11_TEXTURE2D_DESC td = {};
+						td.Width = static_cast<UINT>(cw);
+						td.Height = static_cast<UINT>(ch);
+						td.MipLevels = 1; td.ArraySize = 1;
+						td.Format = DXGI_FORMAT_R8G8_UNORM;
+						td.SampleDesc.Count = 1;
+						td.Usage = D3D11_USAGE_IMMUTABLE;
+						td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+						D3D11_SUBRESOURCE_DATA sd = { bytes.data(), static_cast<UINT>(cw * 2), 0u };
+						Assert::IsTrue(SUCCEEDED(be->device->CreateTexture2D(&td, &sd, &tex)));
+						Assert::IsTrue(SUCCEEDED(be->device->CreateShaderResourceView(tex.Get(), nullptr, &srv)));
+					};
+					ComPtr<ID3D11Texture2D> tC0, tC1;
+					ComPtr<ID3D11ShaderResourceView> sC0, sC1;
+					makeRg8Tex(rgZero, tC0, sC0);
+					makeRg8Tex(rgCur, tC1, sC1);
+
+					GpuResidualInput gPacked = gPlanar;
+					gPacked.cbPrevSrv = nullptr; gPacked.cbCurSrv = nullptr; gPacked.cbNextSrv = nullptr;
+					gPacked.crPrevSrv = nullptr; gPacked.crCurSrv = nullptr; gPacked.crNextSrv = nullptr;
+					gPacked.cbCrPrevSrv = sC0.Get();
+					gPacked.cbCrCurSrv = sC1.Get();
+					gPacked.cbCrNextSrv = sC0.Get();
+
+					ResidualWorkspace ws;
+
+					// 1) ALL tiles flags = 0 (luma fast-path): skips chroma even though chroma SRVs are bound!
+					//    Must report chromaUsed == false, packedChromaUsed == false, miss iso-luma ball in Tile A,
+					//    and still detect luma ball in Tile B!
+					const GpuActiveTile allLumaTiles[2] = {
+						{   0u,  0u, 0u, 0u }, // Tile A: iso-luma ball, flags = 0
+						{ 192u, 64u, 0u, 0u }  // Tile B: bright luma ball, flags = 0
+					};
+					for (int usePacked = 0; usePacked <= 1; ++usePacked)
+					{
+						GpuResidualInput gin = usePacked ? gPacked : gPlanar;
+						gin.activeTiles = allLumaTiles;
+						gin.activeTileCount = 2u;
+						gin.activeTileCap = 4u;
+						gin.totalRequestedTiles = 2u;
+
+						Assert::IsTrue(gpu.RunSync(be->context.Get(), tileCfg, gin, *rb, fidx++));
+						Assert::IsTrue(rb->tileOnlyActive);
+						Assert::AreEqual(2u, rb->dispatchedTileCount);
+						Assert::IsFalse(rb->chromaUsed,
+							L"Active-Tile-Only with flags=0 on every tile must skip chroma (chromaUsed == false)");
+						Assert::IsFalse(rb->packedChromaUsed,
+							L"Active-Tile-Only all-luma fast-path must report packedChromaUsed == false");
+						Assert::AreEqual(cpuLumaRef.activeCells, rb->totalActiveCells,
+							L"Active-Tile-Only all-luma activeCells must match CPU luma-only reference");
+
+						ResidualOutput outLumaFast;
+						Assert::IsTrue(ExtractBlobsFromGpuCells(tileCfg, tileCpuIn, *rb, ws, outLumaFast));
+						Assert::AreEqual(1u, outLumaFast.blobCount,
+							L"All-luma active tiles must miss iso-luma ball in Tile A while detecting luma ball in Tile B");
+						Assert::IsTrue(std::hypot(outLumaFast.blobs[0].cx - 448.0f, outLumaFast.blobs[0].cy - 192.0f) < 1.5);
+					}
+
+					// 2) Mixed per-tile flags: Tile A (iso-luma ball) has flags = 0, Tile B (luma ball) has flags = 1!
+					//    Batch chromaUsed == true, YET per-tile flags bit 0 keeps Tile A luma-only -> iso-luma ball still missed!
+					const GpuActiveTile mixedTiles[2] = {
+						{   0u,  0u, 0u, 0u }, // Tile A: iso-luma ball, flags = 0 (must NOT evaluate chroma!)
+						{ 192u, 64u, 1u, 0u }  // Tile B: luma ball, flags = 1
+					};
+					{
+						GpuResidualInput ginMixed = gPacked;
+						ginMixed.activeTiles = mixedTiles;
+						ginMixed.activeTileCount = 2u;
+						ginMixed.activeTileCap = 4u;
+						ginMixed.totalRequestedTiles = 2u;
+
+						Assert::IsTrue(gpu.RunSync(be->context.Get(), tileCfg, ginMixed, *rb, fidx++));
+						Assert::IsTrue(rb->tileOnlyActive && rb->chromaUsed && rb->packedChromaUsed);
+						for (uint32_t ci = 0; ci < rb->cellCount; ++ci)
+						{
+							Assert::IsFalse(rb->cells[ci].CellX() < 16u && rb->cells[ci].CellY() < 16u,
+								L"Tile A with flags=0 must not trigger chroma active cells even when Tile B has flags=1");
+						}
+					}
+
+					// 3) Flipping Tile A's flags to 1 enables chroma on Tile A and detects BOTH balls!
+					const GpuActiveTile chromaEnabledTiles[2] = {
+						{   0u,  0u, 1u, 0u }, // Tile A: iso-luma ball, flags = 1 -> DETECTED!
+						{ 192u, 64u, 0u, 0u }  // Tile B: luma ball, flags = 0 -> DETECTED via luma!
+					};
+					for (int usePacked = 0; usePacked <= 1; ++usePacked)
+					{
+						GpuResidualInput gin = usePacked ? gPacked : gPlanar;
+						gin.activeTiles = chromaEnabledTiles;
+						gin.activeTileCount = 2u;
+						gin.activeTileCap = 4u;
+						gin.totalRequestedTiles = 2u;
+
+						Assert::IsTrue(gpu.RunSync(be->context.Get(), tileCfg, gin, *rb, fidx++));
+						Assert::IsTrue(rb->tileOnlyActive && rb->chromaUsed);
+						Assert::AreEqual(usePacked == 1, rb->packedChromaUsed);
+
+						ResidualOutput outBoth;
+						Assert::IsTrue(ExtractBlobsFromGpuCells(tileCfg, tileCpuIn, *rb, ws, outBoth));
+						Assert::AreEqual(2u, outBoth.blobCount,
+							L"Setting flags=1 on Tile A must enable chroma and detect the iso-luma ball alongside Tile B's luma ball");
+					}
+				}
+
+				// -----------------------------------------------------------------
+				// Part C: Steady-MAD Reuse Invalidation on Planar <-> Packed Format
+				//         Switches & Active-Tile-Only Mode (incl. flags=0 -> flags=1!)
+				// -----------------------------------------------------------------
+				{
+					const int mw = 640;
+					const int mh = 384;
+					const size_t mn = static_cast<size_t>(mw) * static_cast<size_t>(mh);
+
+					DetRng rngLow(2026120455ull), rngHigh(2026120466ull);
+					const double kUnit = std::sqrt(12.0);
+
+					// Stream 1 (Planar R32F): low chroma grain (0.003) + 1 ball at (320, 192) working -> (640, 384) src
+					std::vector<float> yLoP(mn), yLoC(mn), yLoN(mn);
+					std::vector<float> cbLoP(mn), cbLoC(mn), cbLoN(mn);
+					std::vector<float> crLoP(mn), crLoC(mn), crLoN(mn);
+					for (size_t i = 0; i < mn; ++i)
+					{
+						yLoP[i] = static_cast<float>(0.50 + (rngLow.Uniform01() - 0.5) * kUnit * 0.006);
+						yLoC[i] = static_cast<float>(0.50 + (rngLow.Uniform01() - 0.5) * kUnit * 0.006);
+						yLoN[i] = static_cast<float>(0.50 + (rngLow.Uniform01() - 0.5) * kUnit * 0.006);
+						cbLoP[i] = static_cast<float>((rngLow.Uniform01() - 0.5) * kUnit * 0.003);
+						cbLoC[i] = static_cast<float>((rngLow.Uniform01() - 0.5) * kUnit * 0.003);
+						cbLoN[i] = static_cast<float>((rngLow.Uniform01() - 0.5) * kUnit * 0.003);
+						crLoP[i] = static_cast<float>((rngLow.Uniform01() - 0.5) * kUnit * 0.003);
+						crLoC[i] = static_cast<float>((rngLow.Uniform01() - 0.5) * kUnit * 0.003);
+						crLoN[i] = static_cast<float>((rngLow.Uniform01() - 0.5) * kUnit * 0.003);
+					}
+
+					// Stream 2 (Packed R8G8_UNORM & P010 R16G16_UNORM): 9x higher chroma grain (0.028) + colored ball at working (320, 192)
+					std::vector<uint8_t> y8HiP(mn), y8HiC(mn), y8HiN(mn);
+					std::vector<uint8_t> rg8HiP(mn * 2u), rg8HiC(mn * 2u), rg8HiN(mn * 2u);
+					std::vector<uint16_t> y16HiP(mn), y16HiC(mn), y16HiN(mn);
+					std::vector<uint16_t> rg16HiP(mn * 2u), rg16HiC(mn * 2u), rg16HiN(mn * 2u);
+					std::vector<float> mYHiP(mn), mYHiC(mn), mYHiN(mn);
+					std::vector<float> mCbHiP(mn), mCbHiC(mn), mCbHiN(mn);
+					std::vector<float> mCrHiP(mn), mCrHiC(mn), mCrHiN(mn);
+
+					for (size_t i = 0; i < mn; ++i)
+					{
+						auto quantSample = [&](double base, double sig, uint8_t& o8, uint16_t& o16, float& om)
+						{
+							const double u = std::fmin(1.0, std::fmax(0.0, base + (rngHigh.Uniform01() - 0.5) * kUnit * sig));
+							o8 = static_cast<uint8_t>(std::lround(u * 255.0));
+							o16 = static_cast<uint16_t>(static_cast<uint16_t>(std::lround(u * 1023.0)) << 6);
+							om = static_cast<float>(static_cast<double>(o8) / 255.0);
+						};
+						quantSample(0.50, 0.006, y8HiP[i], y16HiP[i], mYHiP[i]);
+						quantSample(0.50, 0.006, y8HiC[i], y16HiC[i], mYHiC[i]);
+						quantSample(0.50, 0.006, y8HiN[i], y16HiN[i], mYHiN[i]);
+						quantSample(0.50, 0.028, rg8HiP[2u * i + 0u], rg16HiP[2u * i + 0u], mCbHiP[i]);
+						quantSample(0.50, 0.028, rg8HiC[2u * i + 0u], rg16HiC[2u * i + 0u], mCbHiC[i]);
+						quantSample(0.50, 0.028, rg8HiN[2u * i + 0u], rg16HiN[2u * i + 0u], mCbHiN[i]);
+						quantSample(0.50, 0.028, rg8HiP[2u * i + 1u], rg16HiP[2u * i + 1u], mCrHiP[i]);
+						quantSample(0.50, 0.028, rg8HiC[2u * i + 1u], rg16HiC[2u * i + 1u], mCrHiC[i]);
+						quantSample(0.50, 0.028, rg8HiN[2u * i + 1u], rg16HiN[2u * i + 1u], mCrHiN[i]);
+					}
+
+					// Stamp ball at working (320, 192) -> inside 64x64 tile (320, 192):
+					for (int y = 189; y <= 195; ++y)
+					{
+						for (int x = 317; x <= 323; ++x)
+						{
+							if ((x - 320) * (x - 320) + (y - 192) * (y - 192) <= 9)
+							{
+								const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(mw) + static_cast<size_t>(x);
+								yLoC[idx] = 0.92f;
+								y8HiC[idx] = 235u;
+								y16HiC[idx] = static_cast<uint16_t>(940u << 6);
+								mYHiC[idx] = 235.0f / 255.0f;
+								rg8HiC[2u * idx + 0u] = 40u;
+								rg8HiC[2u * idx + 1u] = 215u;
+								rg16HiC[2u * idx + 0u] = static_cast<uint16_t>(160u << 6);
+								rg16HiC[2u * idx + 1u] = static_cast<uint16_t>(860u << 6);
+								mCbHiC[idx] = 40.0f / 255.0f;
+								mCrHiC[idx] = 215.0f / 255.0f;
+							}
+						}
+					}
+
+					auto makeTex2D = [&](DXGI_FORMAT fmt, const void* ptr, UINT pitchBytes,
+						ComPtr<ID3D11Texture2D>& tex, ComPtr<ID3D11ShaderResourceView>& srv)
+					{
+						D3D11_TEXTURE2D_DESC td = {};
+						td.Width = static_cast<UINT>(mw);
+						td.Height = static_cast<UINT>(mh);
+						td.MipLevels = 1; td.ArraySize = 1;
+						td.Format = fmt;
+						td.SampleDesc.Count = 1;
+						td.Usage = D3D11_USAGE_IMMUTABLE;
+						td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+						D3D11_SUBRESOURCE_DATA sd = { ptr, pitchBytes, 0u };
+						Assert::IsTrue(SUCCEEDED(be->device->CreateTexture2D(&td, &sd, &tex)));
+						Assert::IsTrue(SUCCEEDED(be->device->CreateShaderResourceView(tex.Get(), nullptr, &srv)));
+					};
+
+					ComPtr<ID3D11Texture2D> tY8P, tY8C, tY8N, tRg8HiP, tRg8HiC, tRg8HiN;
+					ComPtr<ID3D11ShaderResourceView> sY8P, sY8C, sY8N, sRg8HiP, sRg8HiC, sRg8HiN;
+					makeTex2D(DXGI_FORMAT_R8_UNORM, y8HiP.data(), static_cast<UINT>(mw), tY8P, sY8P);
+					makeTex2D(DXGI_FORMAT_R8_UNORM, y8HiC.data(), static_cast<UINT>(mw), tY8C, sY8C);
+					makeTex2D(DXGI_FORMAT_R8_UNORM, y8HiN.data(), static_cast<UINT>(mw), tY8N, sY8N);
+					makeTex2D(DXGI_FORMAT_R8G8_UNORM, rg8HiP.data(), static_cast<UINT>(mw * 2), tRg8HiP, sRg8HiP);
+					makeTex2D(DXGI_FORMAT_R8G8_UNORM, rg8HiC.data(), static_cast<UINT>(mw * 2), tRg8HiC, sRg8HiC);
+					makeTex2D(DXGI_FORMAT_R8G8_UNORM, rg8HiN.data(), static_cast<UINT>(mw * 2), tRg8HiN, sRg8HiN);
+
+					ComPtr<ID3D11Texture2D> tY16P, tY16C, tY16N, tRg16HiP, tRg16HiC, tRg16HiN;
+					ComPtr<ID3D11ShaderResourceView> sY16P, sY16C, sY16N, sRg16HiP, sRg16HiC, sRg16HiN;
+					makeTex2D(DXGI_FORMAT_R16_UNORM, y16HiP.data(), static_cast<UINT>(mw * 2), tY16P, sY16P);
+					makeTex2D(DXGI_FORMAT_R16_UNORM, y16HiC.data(), static_cast<UINT>(mw * 2), tY16C, sY16C);
+					makeTex2D(DXGI_FORMAT_R16_UNORM, y16HiN.data(), static_cast<UINT>(mw * 2), tY16N, sY16N);
+					makeTex2D(DXGI_FORMAT_R16G16_UNORM, rg16HiP.data(), static_cast<UINT>(mw * 4), tRg16HiP, sRg16HiP);
+					makeTex2D(DXGI_FORMAT_R16G16_UNORM, rg16HiC.data(), static_cast<UINT>(mw * 4), tRg16HiC, sRg16HiC);
+					makeTex2D(DXGI_FORMAT_R16G16_UNORM, rg16HiN.data(), static_cast<UINT>(mw * 4), tRg16HiN, sRg16HiN);
+
+					Config madReuseCfg;
+					madReuseCfg.enabled = true;
+					madReuseCfg.enableChromaResidual = true;
+					madReuseCfg.enableSteadyMadReuse = true;
+					madReuseCfg.lumaBitDepth = 10; // Keep identical lumaBitDepth across Planar <-> Packed switch!
+
+					ResidualInput loPlanarCpu;
+					loPlanarCpu.dtFromPrevSec = 1.0 / 60.0;
+					loPlanarCpu.lumaPrev = yLoP.data(); loPlanarCpu.lumaCur = yLoC.data(); loPlanarCpu.lumaNext = yLoN.data();
+					loPlanarCpu.cbPrev = cbLoP.data();  loPlanarCpu.cbCur = cbLoC.data();  loPlanarCpu.cbNext = cbLoN.data();
+					loPlanarCpu.crPrev = crLoP.data();  loPlanarCpu.crCur = crLoC.data();  loPlanarCpu.crNext = crLoN.data();
+					loPlanarCpu.width = mw; loPlanarCpu.height = mh;
+					loPlanarCpu.sourceScale = 2.0f;
+					loPlanarCpu.camPrevToCur = IdentityHomography();
+					loPlanarCpu.camCurToNext = IdentityHomography();
+					loPlanarCpu.camPrevUsable = true; loPlanarCpu.camNextUsable = true;
+					loPlanarCpu.uniformGrainSigma = -1.0;
+					loPlanarCpu.uniformChromaGrainSigma = -1.0;
+
+					GpuResidualInput gPlanarLo;
+					Assert::IsTrue(uploader.Upload(be->context.Get(), madReuseCfg, loPlanarCpu, gPlanarLo, &why));
+
+					GpuResidualInput gPackedRg8Hi = gPlanarLo;
+					gPackedRg8Hi.lumaPrevSrv = sY8P.Get(); gPackedRg8Hi.lumaCurSrv = sY8C.Get(); gPackedRg8Hi.lumaNextSrv = sY8N.Get();
+					gPackedRg8Hi.cbPrevSrv = nullptr; gPackedRg8Hi.cbCurSrv = nullptr; gPackedRg8Hi.cbNextSrv = nullptr;
+					gPackedRg8Hi.crPrevSrv = nullptr; gPackedRg8Hi.crCurSrv = nullptr; gPackedRg8Hi.crNextSrv = nullptr;
+					gPackedRg8Hi.cbCrPrevSrv = sRg8HiP.Get(); gPackedRg8Hi.cbCrCurSrv = sRg8HiC.Get(); gPackedRg8Hi.cbCrNextSrv = sRg8HiN.Get();
+					gPackedRg8Hi.allowSteadyMadReuse = true;
+					gPackedRg8Hi.dtFromPrevSec = 1.0 / 60.0;
+
+					GpuResidualInput gPackedRg16Hi = gPackedRg8Hi;
+					gPackedRg16Hi.lumaPrevSrv = sY16P.Get(); gPackedRg16Hi.lumaCurSrv = sY16C.Get(); gPackedRg16Hi.lumaNextSrv = sY16N.Get();
+					gPackedRg16Hi.cbCrPrevSrv = sRg16HiP.Get(); gPackedRg16Hi.cbCrCurSrv = sRg16HiC.Get(); gPackedRg16Hi.cbCrNextSrv = sRg16HiN.Get();
+
+					// 1) Warm Steady MAD on Planar R32F (low 0.003 chroma grain):
+					gpu.ResetMadState();
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), madReuseCfg, gPlanarLo, *rb, 3000u));
+					Assert::IsFalse(rb->madReusedFromPrev);
+					Assert::IsFalse(rb->packedChromaUsed);
+					const float lowPlanarCbSigma = rb->noiseSigmaCbEst;
+
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), madReuseCfg, gPlanarLo, *rb, 3001u));
+					Assert::IsTrue(rb->madReusedFromPrev, L"Steady planar R32F frame must reuse MAD");
+
+					// Mandatory Same-Input Negative Control: reusing low planar chroma sigma (0.003) on high-grain (0.028)
+					// packed R8G8_UNORM stream explodes into ClutterOverflow!
+					{
+						Config noReuseCfg = madReuseCfg;
+						noReuseCfg.enableSteadyMadReuse = false;
+						GpuResidualInput staleCtrlIn = gPackedRg8Hi;
+						staleCtrlIn.allowSteadyMadReuse = false;
+						staleCtrlIn.uniformGrainSigma = 0.006;
+						staleCtrlIn.uniformChromaGrainSigma = 0.003;
+						std::unique_ptr<GpuReadbackResult> rbStaleCtrl(new GpuReadbackResult());
+						Assert::IsTrue(gpu.RunSync(be->context.Get(), noReuseCfg, staleCtrlIn, *rbStaleCtrl, 9999u));
+						Assert::IsTrue(rbStaleCtrl->clutterOverflow,
+							L"Negative control: un-invalidated low planar chroma MAD on high-grain packed stream overflows");
+					}
+
+					// Re-warm planar steady MAD at 3010..3011, then switch Planar R32F -> Packed R8G8_UNORM on 3012!
+					gpu.ResetMadState();
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), madReuseCfg, gPlanarLo, *rb, 3010u));
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), madReuseCfg, gPlanarLo, *rb, 3011u));
+					Assert::IsTrue(rb->madReusedFromPrev);
+
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), madReuseCfg, gPackedRg8Hi, *rb, 3012u));
+					Assert::IsTrue(rb->packedChromaUsed);
+					Assert::IsFalse(rb->madReusedFromPrev,
+						L"Planar -> Packed chroma switch MUST immediately invalidate steady MAD (never reuse across layout change)");
+					Assert::IsFalse(rb->clutterOverflow,
+						L"Freshly recomputed packed chroma MAD must prevent clutter overflow on high-grain stream");
+					Assert::IsTrue(rb->noiseSigmaCbEst > 4.0f * lowPlanarCbSigma);
+
+					ResidualInput hiMirrorCpu = loPlanarCpu;
+					hiMirrorCpu.lumaPrev = mYHiP.data(); hiMirrorCpu.lumaCur = mYHiC.data(); hiMirrorCpu.lumaNext = mYHiN.data();
+					hiMirrorCpu.cbPrev = mCbHiP.data();  hiMirrorCpu.cbCur = mCbHiC.data();  hiMirrorCpu.cbNext = mCbHiN.data();
+					hiMirrorCpu.crPrev = mCrHiP.data();  hiMirrorCpu.crCur = mCrHiC.data();  hiMirrorCpu.crNext = mCrHiN.data();
+					ResidualWorkspace madWs;
+					ResidualOutput hiOut;
+					Assert::IsTrue(ExtractBlobsFromGpuCells(madReuseCfg, hiMirrorCpu, *rb, madWs, hiOut));
+					Assert::AreEqual(1u, hiOut.blobCount, L"Post-switch packed frame must cleanly detect the single ball");
+
+					// Next steady packed frame (3013) reuses the fresh packed MAD:
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), madReuseCfg, gPackedRg8Hi, *rb, 3013u));
+					Assert::IsTrue(rb->madReusedFromPrev && rb->packedChromaUsed);
+
+					// Packed NV12 (8-bit) -> Packed P010 (10-bit) switch (3014) and Packed P010 -> Planar R32F (both 10-bit!) switch (3016):
+					Config nv12MadCfg = madReuseCfg;
+					nv12MadCfg.lumaBitDepth = 8;
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), nv12MadCfg, gPackedRg8Hi, *rb, 3014u));
+					Assert::IsFalse(rb->madReusedFromPrev,
+						L"10-bit -> 8-bit NV12 bit-depth switch must invalidate steady MAD");
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), madReuseCfg, gPackedRg16Hi, *rb, 3015u));
+					Assert::IsFalse(rb->madReusedFromPrev,
+						L"8-bit NV12 -> 10-bit P010 switch must invalidate steady MAD");
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), madReuseCfg, gPackedRg16Hi, *rb, 3016u));
+					Assert::IsTrue(rb->madReusedFromPrev && rb->packedChromaUsed);
+
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), madReuseCfg, gPlanarLo, *rb, 3017u));
+					Assert::IsFalse(rb->madReusedFromPrev,
+						L"Packed P010 -> Planar R32F switch (at identical lumaBitDepth=10) must invalidate steady MAD");
+
+					// 2) Active-Tile-Only + Steady-MAD Reuse (including flags=0 luma -> flags=1 chroma transition!):
+					gpu.ResetMadState();
+					const GpuActiveTile tilesLuma[4] = {
+						{ 256u, 128u, 0u, 0u },
+						{ 320u, 128u, 0u, 0u },
+						{ 256u, 192u, 0u, 0u },
+						{ 320u, 192u, 0u, 0u } // Covers ball at (320, 192)
+					};
+					const GpuActiveTile tilesChroma[4] = {
+						{ 256u, 128u, 1u, 0u },
+						{ 320u, 128u, 1u, 0u },
+						{ 256u, 192u, 1u, 0u },
+						{ 320u, 192u, 1u, 0u }
+					};
+
+					GpuResidualInput gTileChroma = gPackedRg16Hi;
+					gTileChroma.activeTiles = tilesChroma;
+					gTileChroma.activeTileCount = 4u;
+					gTileChroma.activeTileCap = 8u;
+					gTileChroma.totalRequestedTiles = 4u;
+
+					// Cold Active-Tile-Only frame (3020) computes fresh MAD; steady frames (3021, 3022) reuse MAD cleanly:
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), madReuseCfg, gTileChroma, *rb, 3020u));
+					Assert::IsTrue(rb->tileOnlyActive && rb->packedChromaUsed && !rb->madReusedFromPrev);
+					Assert::IsTrue(rb->totalActiveCells >= 1u && !rb->clutterOverflow);
+
+					const uint32_t reuseBeforeTile = gpu.MadReuseCount();
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), madReuseCfg, gTileChroma, *rb, 3021u));
+					Assert::IsTrue(rb->tileOnlyActive && rb->packedChromaUsed && rb->madReusedFromPrev);
+					Assert::AreEqual(reuseBeforeTile + 1u, gpu.MadReuseCount());
+					Assert::IsTrue(rb->totalActiveCells >= 1u && !rb->clutterOverflow);
+
+					// Adversarial transition: start cold in Active-Tile all-luma (flags=0 -> chromaUsed=false) on 3030,
+					// then enable tile chroma (flags=1 -> chromaUsed=true) on 3031! Must NOT reuse uncomputed chroma MAD!
+					gpu.ResetMadState();
+					GpuResidualInput gTileLuma = gTileChroma;
+					gTileLuma.activeTiles = tilesLuma;
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), madReuseCfg, gTileLuma, *rb, 3030u));
+					Assert::IsTrue(rb->tileOnlyActive && !rb->chromaUsed && !rb->madReusedFromPrev);
+
+					Assert::IsTrue(gpu.RunSync(be->context.Get(), madReuseCfg, gTileChroma, *rb, 3031u));
+					Assert::IsTrue(rb->tileOnlyActive && rb->chromaUsed && rb->packedChromaUsed);
+					Assert::IsFalse(rb->madReusedFromPrev,
+						L"Active-Tile flags=0 (chromaUsed=false) -> flags=1 (chromaUsed=true) must compute fresh chroma MAD");
+					Assert::IsFalse(rb->clutterOverflow);
+					Assert::IsTrue(rb->totalActiveCells >= 1u);
+				}
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(HardwareGpuLowBandwidthBenchmark4K60)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(HardwareGpuLowBandwidthBenchmark4K60)
+		{
+			using namespace FastObjects;
+			using namespace FastObjectSynth;
+
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Bench,
+				"HardwareGpuLowBandwidthBenchmark4K60",
+				HardwarePrerequisites::BenchOptedIn(),
+				"set VP_TEST_BENCH=1"))
+			{
+				return;
+			}
+
+			const GpuTestRig& rig = EnsureGpuTestRig();
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Gpu,
+				"HardwareGpuLowBandwidthBenchmark4K60",
+				rig.hardware.available,
+				rig.hardware.reason))
+			{
+				return;
+			}
+
+			const D3D11Backend& hw = rig.hardware;
+			ID3D11Device* dev = hw.device.Get();
+			ID3D11DeviceContext* ctx = hw.context.Get();
+
+			FastObjectGpu gpu;
+			FastObjectGpuUploader uploader;
+			std::string why;
+			Assert::IsTrue(gpu.Init(dev, &why));
+			Assert::IsTrue(uploader.Init(dev, &why));
+			gpu.EnableTiming(true);
+
+			// Build 4K60 (1920x1080 half-res, 3840x2160 source) benchmark scene with 1 moving ball + realistic sensor grain
+			// so GPU MAD (when not elided by enableSteadyMadReuse) exercises full stratified probes on real camera noise.
+			const int halfW = 1920;
+			const int halfH = 1080;
+			const size_t n11 = static_cast<size_t>(halfW) * static_cast<size_t>(halfH);
+			const int cw420 = halfW / 2;
+			const int ch420 = halfH / 2;
+			const size_t n420 = static_cast<size_t>(cw420) * static_cast<size_t>(ch420);
+
+			DirectHalfResBenchmarkTriplet base4k;
+			base4k.Build(halfW, halfH, 1);
+			DetRng benchRng(2026120499ull);
+			const double kUnit = std::sqrt(12.0);
+			for (size_t i = 0; i < n11; ++i)
+			{
+				base4k.yPrev[i] = static_cast<float>(std::fmin(1.0, std::fmax(0.0, base4k.yPrev[i] + (benchRng.Uniform01() - 0.5) * kUnit * 0.004)));
+				base4k.yCur[i]  = static_cast<float>(std::fmin(1.0, std::fmax(0.0, base4k.yCur[i]  + (benchRng.Uniform01() - 0.5) * kUnit * 0.004)));
+				base4k.yNext[i] = static_cast<float>(std::fmin(1.0, std::fmax(0.0, base4k.yNext[i] + (benchRng.Uniform01() - 0.5) * kUnit * 0.004)));
+				base4k.cbPrev[i] += static_cast<float>((benchRng.Uniform01() - 0.5) * kUnit * 0.004);
+				base4k.cbCur[i]  += static_cast<float>((benchRng.Uniform01() - 0.5) * kUnit * 0.004);
+				base4k.cbNext[i] += static_cast<float>((benchRng.Uniform01() - 0.5) * kUnit * 0.004);
+				base4k.crPrev[i] += static_cast<float>((benchRng.Uniform01() - 0.5) * kUnit * 0.004);
+				base4k.crCur[i]  += static_cast<float>((benchRng.Uniform01() - 0.5) * kUnit * 0.004);
+				base4k.crNext[i] += static_cast<float>((benchRng.Uniform01() - 0.5) * kUnit * 0.004);
+			}
+
+			ResidualInput cpuIn11 = base4k.ToResidualInput();
+			cpuIn11.grainVarMap = nullptr;
+			cpuIn11.uniformGrainSigma = -1.0;
+			cpuIn11.uniformChromaGrainSigma = -1.0;
+			cpuIn11.dtFromPrevSec = 1.0 / 60.0;
+
+			Config baseCfg;
+			baseCfg.enabled = true;
+			baseCfg.enableChromaResidual = true;
+
+			GpuResidualInput gPlanarR32F;
+			Assert::IsTrue(uploader.Upload(ctx, baseCfg, cpuIn11, gPlanarR32F, &why));
+
+			auto makeTex2D = [&](int w, int h, DXGI_FORMAT fmt, const void* data, UINT pitch,
+				ComPtr<ID3D11Texture2D>& tex, ComPtr<ID3D11ShaderResourceView>& srv)
+			{
+				D3D11_TEXTURE2D_DESC td = {};
+				td.Width = static_cast<UINT>(w);
+				td.Height = static_cast<UINT>(h);
+				td.MipLevels = 1; td.ArraySize = 1;
+				td.Format = fmt;
+				td.SampleDesc.Count = 1;
+				td.Usage = D3D11_USAGE_IMMUTABLE;
+				td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+				D3D11_SUBRESOURCE_DATA sd = { data, pitch, 0u };
+				Assert::IsTrue(SUCCEEDED(dev->CreateTexture2D(&td, &sd, &tex)));
+				Assert::IsTrue(SUCCEEDED(dev->CreateShaderResourceView(tex.Get(), nullptr, &srv)));
+			};
+
+			// Build P010 (R16_UNORM + R16G16_UNORM 1:1) and NV12 (R8_UNORM + R8G8_UNORM 1:1 & 4:2:0) textures:
+			std::vector<uint16_t> p010YP(n11), p010YC(n11), p010YN(n11);
+			std::vector<uint16_t> p010RgP(n11 * 2u), p010RgC(n11 * 2u), p010RgN(n11 * 2u);
+			std::vector<uint8_t> nv12YP(n11), nv12YC(n11), nv12YN(n11);
+			std::vector<uint8_t> nv12Rg11P(n11 * 2u), nv12Rg11C(n11 * 2u), nv12Rg11N(n11 * 2u);
+			std::vector<uint8_t> nv12Rg420P(n420 * 2u), nv12Rg420C(n420 * 2u), nv12Rg420N(n420 * 2u);
+
+			auto toU8 = [](double v) -> uint8_t { return static_cast<uint8_t>(std::lround(std::fmin(1.0, std::fmax(0.0, v)) * 255.0)); };
+			auto toP010 = [](double v) -> uint16_t { return static_cast<uint16_t>(static_cast<uint16_t>(std::lround(std::fmin(1.0, std::fmax(0.0, v)) * 1023.0)) << 6); };
+
+			for (size_t i = 0; i < n11; ++i)
+			{
+				p010YP[i] = toP010(base4k.yPrev[i]); p010YC[i] = toP010(base4k.yCur[i]); p010YN[i] = toP010(base4k.yNext[i]);
+				nv12YP[i] = toU8(base4k.yPrev[i]);   nv12YC[i] = toU8(base4k.yCur[i]);   nv12YN[i] = toU8(base4k.yNext[i]);
+
+				p010RgP[2u * i + 0u] = toP010(base4k.cbPrev[i] + 0.5); p010RgP[2u * i + 1u] = toP010(base4k.crPrev[i] + 0.5);
+				p010RgC[2u * i + 0u] = toP010(base4k.cbCur[i]  + 0.5); p010RgC[2u * i + 1u] = toP010(base4k.crCur[i]  + 0.5);
+				p010RgN[2u * i + 0u] = toP010(base4k.cbNext[i] + 0.5); p010RgN[2u * i + 1u] = toP010(base4k.crNext[i] + 0.5);
+
+				nv12Rg11P[2u * i + 0u] = toU8(base4k.cbPrev[i] + 0.5); nv12Rg11P[2u * i + 1u] = toU8(base4k.crPrev[i] + 0.5);
+				nv12Rg11C[2u * i + 0u] = toU8(base4k.cbCur[i]  + 0.5); nv12Rg11C[2u * i + 1u] = toU8(base4k.crCur[i]  + 0.5);
+				nv12Rg11N[2u * i + 0u] = toU8(base4k.cbNext[i] + 0.5); nv12Rg11N[2u * i + 1u] = toU8(base4k.crNext[i] + 0.5);
+			}
+			for (int cy = 0; cy < ch420; ++cy)
+			{
+				for (int cx = 0; cx < cw420; ++cx)
+				{
+					const size_t i00 = static_cast<size_t>(2 * cy + 0) * static_cast<size_t>(halfW) + static_cast<size_t>(2 * cx + 0);
+					const size_t i10 = i00 + 1u;
+					const size_t i01 = i00 + static_cast<size_t>(halfW);
+					const size_t i11 = i01 + 1u;
+					const size_t dst = static_cast<size_t>(cy) * static_cast<size_t>(cw420) + static_cast<size_t>(cx);
+					nv12Rg420P[2u * dst + 0u] = toU8(0.25 * (base4k.cbPrev[i00] + base4k.cbPrev[i10] + base4k.cbPrev[i01] + base4k.cbPrev[i11]) + 0.5);
+					nv12Rg420P[2u * dst + 1u] = toU8(0.25 * (base4k.crPrev[i00] + base4k.crPrev[i10] + base4k.crPrev[i01] + base4k.crPrev[i11]) + 0.5);
+					nv12Rg420C[2u * dst + 0u] = toU8(0.25 * (base4k.cbCur[i00]  + base4k.cbCur[i10]  + base4k.cbCur[i01]  + base4k.cbCur[i11])  + 0.5);
+					nv12Rg420C[2u * dst + 1u] = toU8(0.25 * (base4k.crCur[i00]  + base4k.crCur[i10]  + base4k.crCur[i01]  + base4k.crCur[i11])  + 0.5);
+					nv12Rg420N[2u * dst + 0u] = toU8(0.25 * (base4k.cbNext[i00] + base4k.cbNext[i10] + base4k.cbNext[i01] + base4k.cbNext[i11]) + 0.5);
+					nv12Rg420N[2u * dst + 1u] = toU8(0.25 * (base4k.crNext[i00] + base4k.crNext[i10] + base4k.crNext[i01] + base4k.crNext[i11]) + 0.5);
+				}
+			}
+
+			ComPtr<ID3D11Texture2D> tP010YP, tP010YC, tP010YN, tP010RgP, tP010RgC, tP010RgN;
+			ComPtr<ID3D11ShaderResourceView> sP010YP, sP010YC, sP010YN, sP010RgP, sP010RgC, sP010RgN;
+			makeTex2D(halfW, halfH, DXGI_FORMAT_R16_UNORM, p010YP.data(), static_cast<UINT>(halfW * 2), tP010YP, sP010YP);
+			makeTex2D(halfW, halfH, DXGI_FORMAT_R16_UNORM, p010YC.data(), static_cast<UINT>(halfW * 2), tP010YC, sP010YC);
+			makeTex2D(halfW, halfH, DXGI_FORMAT_R16_UNORM, p010YN.data(), static_cast<UINT>(halfW * 2), tP010YN, sP010YN);
+			makeTex2D(halfW, halfH, DXGI_FORMAT_R16G16_UNORM, p010RgP.data(), static_cast<UINT>(halfW * 4), tP010RgP, sP010RgP);
+			makeTex2D(halfW, halfH, DXGI_FORMAT_R16G16_UNORM, p010RgC.data(), static_cast<UINT>(halfW * 4), tP010RgC, sP010RgC);
+			makeTex2D(halfW, halfH, DXGI_FORMAT_R16G16_UNORM, p010RgN.data(), static_cast<UINT>(halfW * 4), tP010RgN, sP010RgN);
+
+			ComPtr<ID3D11Texture2D> tNv12YP, tNv12YC, tNv12YN, tNv12Rg11P, tNv12Rg11C, tNv12Rg11N, tNv12Rg420P, tNv12Rg420C, tNv12Rg420N;
+			ComPtr<ID3D11ShaderResourceView> sNv12YP, sNv12YC, sNv12YN, sNv12Rg11P, sNv12Rg11C, sNv12Rg11N, sNv12Rg420P, sNv12Rg420C, sNv12Rg420N;
+			makeTex2D(halfW, halfH, DXGI_FORMAT_R8_UNORM, nv12YP.data(), static_cast<UINT>(halfW), tNv12YP, sNv12YP);
+			makeTex2D(halfW, halfH, DXGI_FORMAT_R8_UNORM, nv12YC.data(), static_cast<UINT>(halfW), tNv12YC, sNv12YC);
+			makeTex2D(halfW, halfH, DXGI_FORMAT_R8_UNORM, nv12YN.data(), static_cast<UINT>(halfW), tNv12YN, sNv12YN);
+			makeTex2D(halfW, halfH, DXGI_FORMAT_R8G8_UNORM, nv12Rg11P.data(), static_cast<UINT>(halfW * 2), tNv12Rg11P, sNv12Rg11P);
+			makeTex2D(halfW, halfH, DXGI_FORMAT_R8G8_UNORM, nv12Rg11C.data(), static_cast<UINT>(halfW * 2), tNv12Rg11C, sNv12Rg11C);
+			makeTex2D(halfW, halfH, DXGI_FORMAT_R8G8_UNORM, nv12Rg11N.data(), static_cast<UINT>(halfW * 2), tNv12Rg11N, sNv12Rg11N);
+			makeTex2D(cw420, ch420, DXGI_FORMAT_R8G8_UNORM, nv12Rg420P.data(), static_cast<UINT>(cw420 * 2), tNv12Rg420P, sNv12Rg420P);
+			makeTex2D(cw420, ch420, DXGI_FORMAT_R8G8_UNORM, nv12Rg420C.data(), static_cast<UINT>(cw420 * 2), tNv12Rg420C, sNv12Rg420C);
+			makeTex2D(cw420, ch420, DXGI_FORMAT_R8G8_UNORM, nv12Rg420N.data(), static_cast<UINT>(cw420 * 2), tNv12Rg420N, sNv12Rg420N);
+
+			// Ball 1 at tStep=0 is at src (0.35*3840, 0.34*2160) = (1344, 734.4) -> working (672, 367.2) -> inside tile (640, 320)!
+			auto buildActiveTileGrid = [](uint32_t count, uint32_t flagsVal, std::vector<GpuActiveTile>& outTiles)
+			{
+				outTiles.clear();
+				const uint32_t cols = (count <= 4u) ? 2u : 4u;
+				const uint32_t rows = count / cols;
+				const uint32_t baseX = (count <= 4u) ? 576u : 512u; // Covers (640, 320) cleanly in both 2x2 (4t) and 4x4 (16t)
+				const uint32_t baseY = (count <= 4u) ? 320u : 256u;
+				for (uint32_t ry = 0u; ry < rows; ++ry)
+				{
+					for (uint32_t rx = 0u; rx < cols; ++rx)
+					{
+						GpuActiveTile t;
+						t.originX = baseX + rx * static_cast<uint32_t>(kActiveTileSamples);
+						t.originY = baseY + ry * static_cast<uint32_t>(kActiveTileSamples);
+						t.flags = flagsVal;
+						t.priority = 0u;
+						outTiles.push_back(t);
+					}
+				}
+			};
+
+			std::vector<GpuActiveTile> tiles4Luma, tiles4Chroma, tiles16Luma, tiles16Chroma;
+			buildActiveTileGrid(4u, 0u, tiles4Luma);
+			buildActiveTileGrid(4u, 1u, tiles4Chroma);
+			buildActiveTileGrid(16u, 0u, tiles16Luma);
+			buildActiveTileGrid(16u, 1u, tiles16Chroma);
+
+			enum class BenchFmt : int { PlanarR32F = 0, PackedP010 = 1, PackedNv12_11 = 2, PackedNv12_420 = 3 };
+			struct LowBwBenchCase
+			{
+				const char* label;
+				BenchFmt fmt;
+				uint32_t tileCount; // 0 = full-frame
+				uint32_t tileFlags;
+				bool steadyMad;
+			};
+
+			const LowBwBenchCase cases[] = {
+				{ "Full R32F Planar 1:1 (MAD)",       BenchFmt::PlanarR32F,     0u, 1u, false },
+				{ "Full R32F Planar 1:1 (Steady)",    BenchFmt::PlanarR32F,     0u, 1u, true  },
+				{ "Full P010 RG16 1:1 (MAD)",         BenchFmt::PackedP010,     0u, 1u, false },
+				{ "Full P010 RG16 1:1 (Steady)",      BenchFmt::PackedP010,     0u, 1u, true  },
+				{ "Full NV12 RG8 1:1 (MAD)",          BenchFmt::PackedNv12_11,  0u, 1u, false },
+				{ "Full NV12 RG8 1:1 (Steady)",       BenchFmt::PackedNv12_11,  0u, 1u, true  },
+				{ "Full NV12 RG8 4:2:0 (MAD)",        BenchFmt::PackedNv12_420, 0u, 1u, false },
+				{ "Full NV12 RG8 4:2:0 (Steady)",     BenchFmt::PackedNv12_420, 0u, 1u, true  },
+				{ "TileOnly 4t P010 (flags=1 Chr)",   BenchFmt::PackedP010,     4u, 1u, true  },
+				{ "TileOnly 4t P010 (flags=0 Lum)",   BenchFmt::PackedP010,     4u, 0u, true  },
+				{ "TileOnly 16t P010 (flags=1 Chr)",  BenchFmt::PackedP010,    16u, 1u, true  },
+				{ "TileOnly 16t P010 (flags=0 Lum)",  BenchFmt::PackedP010,    16u, 0u, true  },
+				{ "TileOnly 4t NV12 1:1 (flags=1)",   BenchFmt::PackedNv12_11,  4u, 1u, true  },
+				{ "TileOnly 4t NV12 1:1 (flags=0)",   BenchFmt::PackedNv12_11,  4u, 0u, true  },
+				{ "TileOnly 16t NV12 1:1 (flags=1)",  BenchFmt::PackedNv12_11, 16u, 1u, true  },
+				{ "TileOnly 16t NV12 1:1 (flags=0)",  BenchFmt::PackedNv12_11, 16u, 0u, true  },
+				{ "TileOnly 4t NV12 4:2:0 (flags=1)", BenchFmt::PackedNv12_420, 4u, 1u, true  }
+			};
+
+			std::unique_ptr<GpuReadbackResult> rb(new GpuReadbackResult());
+			ResidualWorkspace blobWs;
+
+			// Pre-warm GPU boost clocks with 24 full-frame 4K60 dispatches before timed rows:
+			for (uint64_t w = 0; w < 24u; ++w)
+				Assert::IsTrue(gpu.RunSync(ctx, baseCfg, gPlanarR32F, *rb, w));
+
+			constexpr int kRowWarmup = 12;
+			constexpr int kRowTimed = 49;
+
+			std::string report = "\n=== FastObjectGpu 4K60 Low-Bandwidth Packed-Chroma & Active-Tile Benchmark (" + hw.name + ") ===\n";
+			char hdr[240];
+			std::snprintf(hdr, sizeof(hdr),
+				"%-33s | %8s | %8s | %8s | %8s | %8s | %8s | %5s | %8s\n",
+				"4K60 Scenario (1920x1080 P1)", "MedTotal", "P95Total", "MinTotal", "MedMad", "MedResid", "MedCopy", "Cells", "VRAM(B)");
+			report += hdr;
+			report += "--------------------------------------------------------------------------------------------------------------------------\n";
+
+			uint64_t monoFrame = 100u;
+			const size_t numCases = sizeof(cases) / sizeof(cases[0]);
+			for (size_t ci = 0; ci < numCases; ++ci)
+			{
+				const LowBwBenchCase& bc = cases[ci];
+				Config rowCfg = baseCfg;
+				rowCfg.enableSteadyMadReuse = bc.steadyMad;
+				rowCfg.lumaBitDepth = (bc.fmt == BenchFmt::PackedNv12_11 || bc.fmt == BenchFmt::PackedNv12_420) ? 8 : 10;
+
+				GpuResidualInput gin = gPlanarR32F;
+				gin.allowSteadyMadReuse = bc.steadyMad;
+				gin.dtFromPrevSec = 1.0 / 60.0;
+
+				if (bc.fmt != BenchFmt::PlanarR32F)
+				{
+					gin.cbPrevSrv = nullptr; gin.cbCurSrv = nullptr; gin.cbNextSrv = nullptr;
+					gin.crPrevSrv = nullptr; gin.crCurSrv = nullptr; gin.crNextSrv = nullptr;
+					if (bc.fmt == BenchFmt::PackedP010)
+					{
+						gin.lumaPrevSrv = sP010YP.Get(); gin.lumaCurSrv = sP010YC.Get(); gin.lumaNextSrv = sP010YN.Get();
+						gin.cbCrPrevSrv = sP010RgP.Get(); gin.cbCrCurSrv = sP010RgC.Get(); gin.cbCrNextSrv = sP010RgN.Get();
+					}
+					else if (bc.fmt == BenchFmt::PackedNv12_11)
+					{
+						gin.lumaPrevSrv = sNv12YP.Get(); gin.lumaCurSrv = sNv12YC.Get(); gin.lumaNextSrv = sNv12YN.Get();
+						gin.cbCrPrevSrv = sNv12Rg11P.Get(); gin.cbCrCurSrv = sNv12Rg11C.Get(); gin.cbCrNextSrv = sNv12Rg11N.Get();
+					}
+					else
+					{
+						gin.lumaPrevSrv = sNv12YP.Get(); gin.lumaCurSrv = sNv12YC.Get(); gin.lumaNextSrv = sNv12YN.Get();
+						gin.cbCrPrevSrv = sNv12Rg420P.Get(); gin.cbCrCurSrv = sNv12Rg420C.Get(); gin.cbCrNextSrv = sNv12Rg420N.Get();
+						gin.chromaWidth = cw420;
+						gin.chromaHeight = ch420;
+					}
+				}
+
+				if (bc.tileCount > 0u)
+				{
+					const std::vector<GpuActiveTile>& tvec = (bc.tileCount == 4u)
+						? ((bc.tileFlags != 0u) ? tiles4Chroma : tiles4Luma)
+						: ((bc.tileFlags != 0u) ? tiles16Chroma : tiles16Luma);
+					gin.activeTiles = tvec.data();
+					gin.activeTileCount = bc.tileCount;
+					gin.activeTileCap = kDefaultActiveTileCap;
+					gin.totalRequestedTiles = bc.tileCount;
+				}
+
+				gpu.ResetMadState();
+				for (int w = 0; w < kRowWarmup; ++w)
+					Assert::IsTrue(gpu.RunSync(ctx, rowCfg, gin, *rb, monoFrame++));
+
+				std::vector<double> totMs, madMs, warpMs, copyMs;
+				totMs.reserve(kRowTimed);
+				madMs.reserve(kRowTimed);
+				warpMs.reserve(kRowTimed);
+				copyMs.reserve(kRowTimed);
+
+				for (int it = 0; it < kRowTimed; ++it)
+				{
+					ctx->Flush();
+					Assert::IsTrue(gpu.RunSync(ctx, rowCfg, gin, *rb, monoFrame++));
+					if (rb->timing.valid &&
+						std::isfinite(rb->timing.gpuMs) && rb->timing.gpuMs > 0.0 &&
+						std::isfinite(rb->timing.clearMadMs) && rb->timing.clearMadMs >= 0.0 &&
+						std::isfinite(rb->timing.warpResidualMs) && rb->timing.warpResidualMs > 0.0 &&
+						std::isfinite(rb->timing.readbackMs) && rb->timing.readbackMs >= 0.0)
+					{
+						totMs.push_back(rb->timing.gpuMs);
+						madMs.push_back(rb->timing.clearMadMs);
+						warpMs.push_back(rb->timing.warpResidualMs);
+						copyMs.push_back(rb->timing.readbackMs);
+					}
+				}
+
+				// Functional & finite-timing validity checks ONLY (zero wall-clock time-gate Asserts per Rule 3!).
+				Assert::IsTrue(totMs.size() >= 35u, L"Hardware D3D11 timestamp queries must yield finite positive GPU timings");
+				std::sort(totMs.begin(), totMs.end());
+				std::sort(madMs.begin(), madMs.end());
+				std::sort(warpMs.begin(), warpMs.end());
+				std::sort(copyMs.begin(), copyMs.end());
+
+				const double minTot = totMs.front();
+				const double medTot = totMs[totMs.size() / 2u];
+				const double p95Tot = totMs[std::min(totMs.size() - 1u, (totMs.size() * 95u) / 100u)];
+				const double medMad = madMs[madMs.size() / 2u];
+				const double medWarp = warpMs[warpMs.size() / 2u];
+				const double medCopy = copyMs[copyMs.size() / 2u];
+
+				const bool expectChroma = (bc.tileCount == 0u) || (bc.tileFlags != 0u);
+				const bool expectPacked = (bc.fmt != BenchFmt::PlanarR32F) && expectChroma;
+				Assert::AreEqual(bc.tileCount > 0u, rb->tileOnlyActive);
+				Assert::AreEqual(expectChroma, rb->chromaUsed);
+				Assert::AreEqual(expectPacked, rb->packedChromaUsed);
+				Assert::IsFalse(rb->clutterOverflow);
+				Assert::IsTrue(rb->totalActiveCells >= 1u, L"Every 4K60 benchmark scenario must detect the moving ball");
+
+				ResidualOutput benchOut;
+				Assert::IsTrue(ExtractBlobsFromGpuCells(rowCfg, cpuIn11, *rb, blobWs, benchOut));
+				Assert::IsTrue(benchOut.blobCount >= 1u, L"4K60 benchmark cells must extract >= 1 valid ball blob");
+
+				const uint32_t expectedTileCapVram = (bc.tileCount > 0u) ? kMaxActiveTilesHardCap : 0u;
+				Assert::AreEqual(
+					FastObjectGpu::EstimatedVramBytes(halfW, halfH, false, true, false, kMaxActiveCells, expectedTileCapVram),
+					gpu.AllocatedVramBytes());
+
+				char line[256];
+				std::snprintf(line, sizeof(line),
+					"%-33s | %6.4fms | %6.4fms | %6.4fms | %6.4fms | %6.4fms | %6.4fms | %5u | %8zu\n",
+					bc.label, medTot, p95Tot, minTot, medMad, medWarp, medCopy,
+					rb->totalActiveCells, gpu.AllocatedVramBytes());
+				report += line;
+			}
+
+			report += "==========================================================================================================================\n";
+			Logger::WriteMessage(report.c_str());
+		}
 	};
 }
