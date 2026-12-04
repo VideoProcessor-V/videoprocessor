@@ -103,10 +103,12 @@ enum : ProductId {
                           // (grain_split/GrainLevelGpu.h); first reader the CF hybrid upscaler (replaces its interim ReadGrain seam)
     // Id 36 (CP-A1-D4-CAMLABEL-FIELDCOPY, renumbered 35 -> 36 per lead20/compose-CE-p7f-renumber.md): the P7 fit field, published WITH P7 by the camera worker and read by P8.
     kCameraFitField = 36, // 36 p7f_camera_fit_field (CPU, declared lane product; the field the P7 record was fitted from)
-    kSkeletonProductEnd = 37
+    // Id 37 (brief C, owner 2026-11-28 19:45 / ~20:50; L-CORE approval coordinator 11-29 10:25, append-only): the shared face product.
+    kFaceMask = 37,       // 37 face.mask: per-16-px-cell face confidence u8 + quarter-res soft mask, lag 0, owner input/source_analysis/face
+    kSkeletonProductEnd = 38
 };
-static_assert(kSourceGeometry == 29 && kBandMemo == kSourceGeometry + 1 && kP10gGrainLevel == kComposedVectors + 1 && kCameraFitField == kP10gGrainLevel + 1 && kSkeletonProductEnd == kCameraFitField + 1,
-              "the fixed product-id table: 29 source_geometry, 30..34 as listed, 35 grain.level, 36 camera fit field, End 37");
+static_assert(kSourceGeometry == 29 && kBandMemo == kSourceGeometry + 1 && kP10gGrainLevel == kComposedVectors + 1 && kCameraFitField == kP10gGrainLevel + 1 && kFaceMask == kCameraFitField + 1 && kSkeletonProductEnd == kFaceMask + 1,
+              "the fixed product-id table: 29 source_geometry, 30..34 as listed, 35 grain.level, 36 camera fit field, 37 face.mask, End 38");
 
 // Ids of the fixed table whose product has not landed: the registry has an ABSENT slot there (a default ProductDecl with id kNoProduct: no
 // token, no inputs, no reader row, no catalog row), so ids stay indexes and Size() == kSkeletonProductEnd. Registry::Validate accepts an
@@ -1171,6 +1173,27 @@ inline void AppendEdgeMapProduct(std::vector<ProductDecl>& decls) {
     PadReservedUntil(decls, kP10gGrainLevel);
 }
 
+// face.mask (fixed id 37; brief C): per source frame, lag 0, computed once on the decoded source (SourceFrameTap luma; before
+// repairs) by the unit's YuNet detector (ONNX Runtime DirectML), published as a CPU record: 16 B header + 32 boxes * 20 B (656 B
+// fixed, matching FaceMask::kFixedBytes), u8 confidence per 16-px cell (shift 4), u8 soft feathering mask per 4-px texel (shift 2).
+// Owner fill (no lane job; class Derived, reader-driven like P10g); face_detect = off (default) registers nothing (no cost).
+constexpr uint32_t kFaceMaskFixedBytes = 16u + 32u * 20u;
+inline void AppendFaceMaskProduct(std::vector<ProductDecl>& decls)
+{
+    using detail::AddTerm;
+    using detail::Make;
+    using namespace VpIndicator;
+    ProductDecl p = Make(kFaceMask, "face.mask", "face mask", Backend::Cpu, 0, Tier::T1, Bit(kFull) | Bit(kContinuity), Bit(kSettingsAnalysis));
+    p.sourceFrame = true;
+    p.residency = Residency::SystemRam;
+    p.size.fixedBytes = kFaceMaskFixedBytes;
+    AddTerm(p, 4, 1);   // confidence per 16-px cell (FaceMask::kCellShift = 4)
+    AddTerm(p, 2, 1);   // soft mask per 4-px texel (FaceMask::kSoftShift = 2)
+    p.refRenderMs = 0.0f;
+    PadReservedUntil(decls, kFaceMask);
+    decls.push_back(p);
+}
+
 // grain.level (P10g, fixed id 35; refs/120 T3, coreplan-C10-15b-PC-grain.md:19): the per-block grain level of the source luma, one
 // RGBA32F texel per 16-px block (shift 4) = {N_b noise variance in codes^2, temporal gate g, retained share f'^2 * N_b, lag-1 correlation}.
 // A per-frame GPU memo filled by the owner fill (grain_split/GrainLevelGpu.h) from the P10 grain split it acquires (variant form); the
@@ -1196,6 +1219,7 @@ inline void AppendGrainLevelProduct(std::vector<ProductDecl>& decls)
     decls.push_back(p);
     PadReservedUntil(decls, kCameraFitField);
     AppendCameraFitFieldProduct(decls);
+    AppendFaceMaskProduct(decls);
     PadReservedUntil(decls, kSkeletonProductEnd);
 }
 

@@ -53,6 +53,7 @@ namespace Vpv
 			GpuGapMode gpuGap = GpuGapMode::Off;           // skeleton_gpu_gap
 			GrainStorage grainStorage = GrainStorage::Compact;   // grain_split_storage (default compact: refs/116 D2)
 			TapSourceMode tapSource = TapSourceMode::Auto;   // lane_tap_source (default auto)
+			bool faceDetect = false;                       // face_detect (default off, brief C: default OFF until measured)
 			bool originalPathway = false;                  // [vpv] pipeline_original_pathway = on
 			std::vector<std::string> laneProblems;         // invalid analysis_lane* values (kept at the default)
 			std::vector<std::string> cameraProblems;       // invalid camera_link value (kept off)
@@ -63,6 +64,8 @@ namespace Vpv
 			// The source ring is fed only when the lane runs and the GPU source is asked for.
 			bool TapRingWanted() const { return LaneWanted() && EffectiveTapSource() == TapSourceMode::Auto; }
 			bool CameraWanted() const { return !originalPathway && camera == CameraLinkMode::Report; }
+			// face.mask is produced only with the lane (its owner fill lives in the renderer's memo) and never on the Original pathway.
+			bool FaceWanted() const { return faceDetect && LaneWanted(); }
 		};
 
 		// A loader of the configuration file (the working directory's VideoProcessor.cfg by default).
@@ -129,7 +132,7 @@ namespace Vpv
 				static const char* const kKnownKeys[] = {
 					"analysis_lane", "analysis_lane_chunk_us", "analysis_lane_deterministic",
 					"analysis_lane_test_wait_ms", "source_stats_walk", "skeleton_gpu_gap",
-					"grain_split_storage", "lane_tap_source", "camera_link"
+					"grain_split_storage", "lane_tap_source", "camera_link", "face_detect"
 				};
 				for (const auto& kv : *sectionValues)
 				{
@@ -181,6 +184,16 @@ namespace Vpv
 					s.tapSource = TapSourceMode::Cpu;
 				else
 					s.laneProblems.push_back("lane_tap_source '" + raw + "' is not valid (auto|cpu); kept auto");
+			}
+			if (config.TryGetString(kSection, "face_detect", raw))
+			{
+				const std::string value = ConfigFile::NormalizeName(raw);
+				if (value == "off")
+					s.faceDetect = false;
+				else if (value == "on")
+					s.faceDetect = true;
+				else
+					s.laneProblems.push_back("face_detect '" + raw + "' is not valid (off|on); kept off");
 			}
 			std::string camera;
 			if (config.TryGetString(kSection, "camera_link", camera))

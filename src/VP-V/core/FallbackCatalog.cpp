@@ -911,6 +911,7 @@ namespace FallbackCatalog
 			{ "product.band_memo_unavailable", "grain band memo (low band) could not be computed: the readers that asked (interpolator, debander, detail pulse, texture restore, temporal detail) run their feature-off forms for the frame" },
 			{ "product.room_light", "room light record unavailable or sensor lost: the appearance stage holds the last value, then assumes a dark room, shown on its status line" },
 			{ "product.focus_map", "focus map unavailable for this frame (an input product was not served): readers act as without a focus map" },
+			{ "product.face_mask", "Faces: not detected (<reason>): readers that asked for the face mask run without face protection" },
 		};
 		if (count) *count = sizeof(kEntries) / sizeof(kEntries[0]);
 		return kEntries;

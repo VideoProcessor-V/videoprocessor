@@ -95,6 +95,7 @@ constexpr uint32_t kExpectedQualityPatternUnit = 1;
 constexpr uint32_t kExpectedFieldRefineUnit = 1;
 constexpr uint32_t kExpectedTdMapsViewUnit = 1;
 constexpr uint32_t kExpectedRoomLightUnit = 1;   // CF-1 CAM-2: room_light held state (LED intent publishes, appearance reads)
+constexpr uint32_t kExpectedFaceMaskUnit = 1;    // FACE-C: face.mask unit version (input/source_analysis/face/FaceMask.h kUnitVersion)
 
 // Doc 83 MV4: SERVICE products. The long-pair field is not a per-frame ring product (its pair distance is the measured GOP length and the
 // service is asynchronous), so it has no id in the per-frame registry (adding one would move kSkeletonProductEnd and the live-fill owner
@@ -179,6 +180,8 @@ inline const std::vector<ProductRow>& ProductRows()
         // and unit version: colour/appearance/RoomLight.h); the single WRITER is the LED intent's ambient filter (drive/led_compensation/LedIntentState.h),
         // published from control/diagnostics/StatusMethods.inl; the reader is the appearance stage at lag 1 (CF-1 FIX1 MUST 7: checked, kept; SHOULD 6: its catalog reader row is MakeRow 28).
         { kRoomLight, "colour/appearance", kExpectedRoomLightUnit, "" },
+        // FACE-C: face.mask (id 37), owner fill backed by the unit's own YuNet worker (input/source_analysis/face/FaceMaskFill.h); default OFF.
+        { kFaceMask, "input/source_analysis/face", kExpectedFaceMaskUnit, "" },
     };
     return rows;
 }
@@ -426,6 +429,19 @@ inline const std::vector<ConsumerRow>& ConsumerRows()
         r.push_back(MakeRow(31, "temporal detail (focus map)", "VP-V/modules/repair/temporal_detail", PathwayUnit::Repair, 24,
                             { kFocusMap }, own, "product.focus_map"));
         r.back().family = "temporal detail";
+        // FACE-C: the five declared face.mask readers (rows 32-36; each wired later behind its own switch, listed in UnwiredConsumers until then).
+        r.push_back(MakeRow(32, "temporal detail luma (face mask)", "VP-V/modules/repair/temporal_detail", PathwayUnit::Repair, 25,
+                            { kFaceMask }, own, "product.face_mask"));
+        r.back().family = "temporal detail";
+        r.push_back(MakeRow(33, "temporal detail chroma (face mask)", "VP-V/modules/repair/temporal_detail", PathwayUnit::Repair, 26,
+                            { kFaceMask }, own, "product.face_mask"));
+        r.back().family = "temporal detail";
+        r.push_back(MakeRow(34, "scaler (face mask: no stretch / NLS warping, sharpening limits)", "VP-V/modules/scaling/output",
+                            PathwayUnit::Scaling, 22, { kFaceMask }, own, "product.face_mask"));
+        r.push_back(MakeRow(35, "sharpening (face mask: the sharp upscaler residual)", "VP-V/modules/scaling/output", PathwayUnit::Scaling, 23,
+                            { kFaceMask }, own, "product.face_mask"));
+        r.push_back(MakeRow(36, "dither (face mask: no patterning on skin)", "VP-V/modules/output/dither", PathwayUnit::Output, 17,
+                            { kFaceMask }, own, "product.face_mask"));
         // VectorDemand consumers: ids and reads from VectorDemandProducts.h
         for (int i = 0; i < VectorDemand::kConsumerCount; ++i) {
             const VectorDemand::Consumer c = VectorDemand::ConsumerAt(i);
@@ -720,6 +736,12 @@ inline const std::vector<UnwiredConsumer>& UnwiredConsumers()
         { uint16_t(kCatalogConsumerIdBase + 26), "TD", "no renderer call site" },
         // L-FOCUS: the temporal-detail focus read path (row 31) is DECLARED ONLY. Wiring waits for the owner's focus rule review.
         { uint16_t(kCatalogConsumerIdBase + 31), "TD focus rule", "no renderer call site (declared read path only)" },
+        // FACE-C: declared face.mask readers (rows 32-36), each wired later behind its own switch.
+        { uint16_t(kCatalogConsumerIdBase + 32), "TD face (luma)", "no renderer call site (declared read path only; waits for the TD v2 face-mask wiring)" },
+        { uint16_t(kCatalogConsumerIdBase + 33), "TD face (chroma)", "no renderer call site (declared read path only; waits for the TD v2 face-mask wiring)" },
+        { uint16_t(kCatalogConsumerIdBase + 34), "scaler face", "no renderer call site (declared read path only)" },
+        { uint16_t(kCatalogConsumerIdBase + 35), "sharpening face", "no renderer call site (declared read path only)" },
+        { uint16_t(kCatalogConsumerIdBase + 36), "dither face", "no renderer call site (declared read path only)" },
     };
     return rows;
 }
