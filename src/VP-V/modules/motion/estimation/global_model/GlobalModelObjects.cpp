@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 #include "GlobalModelGeometry.h"
 
@@ -13,7 +14,7 @@ namespace CameraModel
 {
 	namespace
 	{
-		const int kHypotheses = 100;
+		constexpr int kHypotheses = 100;
 
 		struct Candidate
 		{
@@ -88,6 +89,10 @@ namespace CameraModel
 
 		std::vector<Found> found;
 		std::vector<Candidate> remaining = std::move(cands);
+		std::vector<int> inl;
+		std::vector<Sample> samples;
+		std::vector<int> supportScratch;
+		std::vector<char> drop;
 		const int maxAttempts = 2 * cfg.maxObjects + 2;
 		for (int attempt = 0; attempt < maxAttempts && static_cast<int>(found.size()) < cfg.maxObjects
 			&& static_cast<int>(remaining.size()) >= minSupport; ++attempt)
@@ -101,13 +106,14 @@ namespace CameraModel
 			// the best few are then counted on all candidates (squared distances, no sqrt).
 			const int kSubset = 256, kFull = 4;
 			const bool staged = n > 2 * kSubset;
-			std::vector<double> hxs(static_cast<size_t>(hyps)), hys(static_cast<size_t>(hyps));
-			std::vector<int> stage1(static_cast<size_t>(hyps), 0);
+			double hxs[kHypotheses];
+			double hys[kHypotheses];
+			int stage1[kHypotheses] = {};
 			for (int h = 0; h < hyps; ++h)
 			{
 				const int s = (n <= kHypotheses) ? h : static_cast<int>(rng.Below(static_cast<uint32_t>(n)));
-				hxs[static_cast<size_t>(h)] = remaining[s].dx;
-				hys[static_cast<size_t>(h)] = remaining[s].dy;
+				hxs[h] = remaining[s].dx;
+				hys[h] = remaining[s].dy;
 			}
 			auto countOn = [&](double hx, double hy, bool subset)
 			{
@@ -137,29 +143,28 @@ namespace CameraModel
 			{
 				for (int h = 0; h < hyps; ++h)
 				{
-					const int count = countOn(hxs[static_cast<size_t>(h)], hys[static_cast<size_t>(h)], false);
-					if (count > bestCount) { bestCount = count; bestDx = hxs[static_cast<size_t>(h)]; bestDy = hys[static_cast<size_t>(h)]; }
+					const int count = countOn(hxs[h], hys[h], false);
+					if (count > bestCount) { bestCount = count; bestDx = hxs[h]; bestDy = hys[h]; }
 				}
 			}
 			else
 			{
 				for (int h = 0; h < hyps; ++h)
-					stage1[static_cast<size_t>(h)] = countOn(hxs[static_cast<size_t>(h)], hys[static_cast<size_t>(h)], true);
-				std::vector<char> taken(static_cast<size_t>(hyps), 0);
+					stage1[h] = countOn(hxs[h], hys[h], true);
+				char taken[kHypotheses] = {};
 				for (int pick = 0; pick < kFull && pick < hyps; ++pick)
 				{
 					int bi = -1;
 					for (int h = 0; h < hyps; ++h)
-						if (!taken[static_cast<size_t>(h)] && (bi < 0 || stage1[static_cast<size_t>(h)] > stage1[static_cast<size_t>(bi)])) bi = h;
-					taken[static_cast<size_t>(bi)] = 1;
-					const int count = countOn(hxs[static_cast<size_t>(bi)], hys[static_cast<size_t>(bi)], false);
-					if (count > bestCount) { bestCount = count; bestDx = hxs[static_cast<size_t>(bi)]; bestDy = hys[static_cast<size_t>(bi)]; }
+						if (!taken[h] && (bi < 0 || stage1[h] > stage1[bi])) bi = h;
+					taken[bi] = 1;
+					const int count = countOn(hxs[bi], hys[bi], false);
+					if (count > bestCount) { bestCount = count; bestDx = hxs[bi]; bestDy = hys[bi]; }
 				}
 			}
 			if (bestCount < minSupport) break;
 
 			// Refine the translation on its inliers (two passes).
-			std::vector<int> inl;
 			double tx = bestDx, ty = bestDy;
 			for (int pass = 0; pass < 2; ++pass)
 			{
@@ -191,7 +196,7 @@ namespace CameraModel
 			// Try Affine when the support is large enough and the cost drop beats the penalty.
 			if (inl.size() >= 6)
 			{
-				std::vector<Sample> samples(inl.size());
+				samples.resize(inl.size());
 				double wsum = 0, costT = 0;
 				for (size_t k = 0; k < inl.size(); ++k)
 				{
@@ -225,23 +230,28 @@ namespace CameraModel
 			}
 
 			// Support under the chosen model.
-			std::vector<int> support;
-			if (type == ModelType::Translation)
+			const std::vector<int>* supportPtr = &inl;
+			if (type != ModelType::Translation)
 			{
-				support = inl;
-			}
-			else
-			{
+				supportScratch.clear();
 				for (int j = 0; j < n; ++j)
 				{
 					double ox = 0, oy = 0;
 					Apply(fit, remaining[j].x, remaining[j].y, &ox, &oy);
 					const double px = ox - remaining[j].x, py = oy - remaining[j].y;
 					const double rx = remaining[j].dx - px, ry = remaining[j].dy - py;
-					if (std::sqrt(rx * rx + ry * ry) <= Threshold(cfg, precision, px, py)) support.push_back(j);
+					if (std::sqrt(rx * rx + ry * ry) <= Threshold(cfg, precision, px, py)) supportScratch.push_back(j);
 				}
-				if (static_cast<int>(support.size()) < minSupport) { support = inl; type = ModelType::Translation; fit = Params(); fit.type = type; fit.h[2] = tx; fit.h[5] = ty; }
+				if (static_cast<int>(supportScratch.size()) < minSupport)
+				{
+					type = ModelType::Translation; fit = Params(); fit.type = type; fit.h[2] = tx; fit.h[5] = ty;
+				}
+				else
+				{
+					supportPtr = &supportScratch;
+				}
 			}
+			const std::vector<int>& support = *supportPtr;
 
 			// Compactness.
 			int minBx = in.gridW, maxBx = -1, minBy = in.gridH, maxBy = -1;
@@ -256,7 +266,7 @@ namespace CameraModel
 			const double area = static_cast<double>(maxBx - minBx + 1) * static_cast<double>(maxBy - minBy + 1);
 			const bool compact = area <= 4.0 * static_cast<double>(support.size());
 
-			std::vector<char> drop(static_cast<size_t>(n), 0);
+			drop.assign(static_cast<size_t>(n), 0);
 			for (size_t k = 0; k < support.size(); ++k) drop[support[k]] = 1;
 
 			if (compact)
@@ -267,8 +277,9 @@ namespace CameraModel
 				f.model.blocks = static_cast<uint32_t>(support.size());
 				f.model.cx = cxs / static_cast<double>(support.size());
 				f.model.cy = cys / static_cast<double>(support.size());
+				f.members.reserve(support.size());
 				for (size_t k = 0; k < support.size(); ++k) f.members.push_back(remaining[support[k]].index);
-				found.push_back(f);
+				found.push_back(std::move(f));
 			}
 			// Accepted or rejected, a set formed from >= minSupport inliers leaves the pool (in-place compaction).
 			int write = 0;

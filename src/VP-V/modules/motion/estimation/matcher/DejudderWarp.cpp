@@ -4031,8 +4031,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		externalFlowUsed = true;
 		// The engine's extras as trust weights per block (cost; its own consistency).
 		UploadEngineWeights(*ahead);   // none applied when it cannot (as without them)
-		const std::string header = std::string(RESCORE_HEADER);
-		const std::string weightedHeader = std::string("#define OF_WEIGHT 1\n") + RESCORE_HEADER;
+		static const std::string header = std::string(RESCORE_HEADER);
+		static const std::string weightedHeader = std::string("#define OF_WEIGHT 1\n") + RESCORE_HEADER;
 		const pl_shader_desc fw[5] = { Sampled("flow", ofFlowTex[0], false), Sampled("from_half", halfA, false),
 			Sampled("to_half", halfB, true), Storage("dst", outForward), Sampled("of_weight", ofWeight, false) };
 		const pl_shader_desc bw[4] = { Sampled("flow", ofFlowTex[1], false), Sampled("from_half", halfB, false),

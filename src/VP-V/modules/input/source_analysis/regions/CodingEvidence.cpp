@@ -21,36 +21,91 @@ namespace VpUnit
 {
 namespace CodingEvidence
 {
+	namespace
+	{
+		struct MeasureScratch
+		{
+			std::vector<int> c;
+			std::vector<double> stepsH;
+			std::vector<double> stepsV;
+			std::vector<double> stairScratch;
+		};
+
+		struct GridScratch
+		{
+			std::vector<int> binIdx;
+			std::vector<int> binCount;
+			std::vector<int> binOffset;
+			std::vector<int> binCursor;
+			std::vector<double> binData;
+			std::vector<double> m;
+			std::vector<double> ex;
+			std::vector<char> ok;
+			std::vector<double> valid;
+		};
+	}
+
 	TileMeasure MeasureTile(const float* luma, int stride, int n, int codeMaximum)
 	{
 		TileMeasure out;
 		// Spec 1b / 2d on the tile's own codes (the tile sits on the frame's
 		// 16-pixel grid, so block boundaries fall at 7 mod 8 / 15 mod 16).
 		const int codes = (std::max)(1, codeMaximum);
+		out.histogram.assign(static_cast<size_t>(codes) + 1, 0u);
+		out.flatHistogram.assign(static_cast<size_t>(codes) + 1, 0u);
+		if (n <= 0)
+			return out;
 		// W21-2 (R1/R2): the step-derived constants below are written in axis (10-bit) codes; a deeper signal has `axisScale` native codes per
 		// axis code (4 at 12 bits), so a quarter-code floor, a 2-code minimum band step and an 8-code maximum band step keep their axis meaning.
 		// Exactly 1 at 10 bits and below: 10-bit and 8-bit results are unchanged by construction.
 		const int axisScale = codes >= static_cast<int>(Vpv::AnalysisDomain::kAxisMax)
 			? (std::max)(1, static_cast<int>(Vpv::AnalysisDomain::NativeCodesPerAxisCode(static_cast<uint32_t>(codes)))) : 1;
-		std::vector<int> c(static_cast<size_t>(n) * n);
+		static thread_local MeasureScratch scratch;
+		scratch.c.resize(static_cast<size_t>(n) * static_cast<size_t>(n));
+		int* const c = scratch.c.data();
+		unsigned* const hist = out.histogram.data();
 		for (int y = 0; y < n; ++y)
+		{
+			const float* const lumaRow = luma + static_cast<size_t>(y) * static_cast<size_t>(stride);
+			int* const cRow = c + static_cast<size_t>(y) * static_cast<size_t>(n);
 			for (int x = 0; x < n; ++x)
-				c[static_cast<size_t>(y) * n + x] = (std::min)(codes, (std::max)(0, static_cast<int>(std::lround(luma[static_cast<size_t>(y) * stride + x] * codes))));
-		out.histogram.assign(static_cast<size_t>(codes) + 1, 0u);
-		for (int v : c) ++out.histogram[static_cast<size_t>(v)];
+			{
+				const int v = (std::min)(codes, (std::max)(0, static_cast<int>(std::lround(lumaRow[x] * codes))));
+				cRow[x] = v;
+				++hist[static_cast<size_t>(v)];
+			}
+		}
 
 		// Blocking: mean absolute step at each position within the 8 and 16
 		// pixel periods, both axes; the boundary step against the others.
+		// Fused with the per-position step sums for GridBlockiness / staircase (identical traversal order).
+		const size_t n1 = static_cast<size_t>(n - 1);
+		scratch.stepsH.assign(n1, 0.0);
+		scratch.stepsV.assign(n1, 0.0);
+		double* const stepsH = scratch.stepsH.data();
+		double* const stepsV = scratch.stepsV.data();
+		double signedH = 0.0, signedV = 0.0;
 		double g8[8] = {}, g16[16] = {};
 		double count8[8] = {}, count16[16] = {};
 		for (int y = 0; y < n; ++y)
+		{
+			const size_t rowOff = static_cast<size_t>(y) * static_cast<size_t>(n);
 			for (int x = 0; x + 1 < n; ++x)
 			{
-				const double h = std::abs(c[static_cast<size_t>(y) * n + x + 1] - c[static_cast<size_t>(y) * n + x]);
-				const double v = std::abs(c[static_cast<size_t>(x + 1) * n + y] - c[static_cast<size_t>(x) * n + y]);
-				g8[x % 8] += h + v; count8[x % 8] += 2;
-				g16[x % 16] += h + v; count16[x % 16] += 2;
+				const int dh = c[rowOff + static_cast<size_t>(x) + 1] - c[rowOff + static_cast<size_t>(x)];
+				const int dv = c[static_cast<size_t>(x + 1) * static_cast<size_t>(n) + static_cast<size_t>(y)]
+					- c[static_cast<size_t>(x) * static_cast<size_t>(n) + static_cast<size_t>(y)];
+				const double h = static_cast<double>(std::abs(dh));
+				const double v = static_cast<double>(std::abs(dv));
+				const double hv = h + v;
+				g8[x % 8] += hv; count8[x % 8] += 2;
+				g16[x % 16] += hv; count16[x % 16] += 2;
+				stepsH[static_cast<size_t>(x)] += h;
+				stepsV[static_cast<size_t>(x)] += v;
+				signedH += dh;
+				signedV += dv;
 			}
+		}
 		double inner8 = 0.0, inner16 = 0.0;
 		for (int p = 0; p < 7; ++p) inner8 += g8[p] / (std::max)(1.0, count8[p]);
 		inner8 /= 7.0;
@@ -61,85 +116,68 @@ namespace CodingEvidence
 		out.blockiness = (std::max)((edge8 + floor) / (inner8 + floor), (edge16 + floor) / (inner16 + floor));
 		out.gradient = inner8;
 
-		// Banding: 8x8 blocks holding exactly two adjacent levels (a band edge
-		// across a flat area) among all blocks.
-		int blocks = 0, bandEdges = 0, flat = 0;
-		for (int by = 0; by + 8 <= n; by += 8)
-			for (int bx = 0; bx + 8 <= n; bx += 8)
-			{
-				int lo = codes, hi = 0;
-				for (int y = 0; y < 8; ++y)
-					for (int x = 0; x < 8; ++x)
-					{
-						const int v = c[static_cast<size_t>(by + y) * n + bx + x];
-						lo = (std::min)(lo, v);
-						hi = (std::max)(hi, v);
-					}
-				++blocks;
-				if (hi == lo) { ++flat; continue; }
-				bool twoLevels = true;
-				for (int y = 0; y < 8 && twoLevels; ++y)
-					for (int x = 0; x < 8; ++x)
-					{
-						const int v = c[static_cast<size_t>(by + y) * n + bx + x];
-						if (v != lo && v != hi) { twoLevels = false; break; }
-					}
-				// One step (up to 8 codes: 7-bit in 10). Planner G17 (2026-10-16): in a 10-bit (or
-				// deeper) signal a one-code step is a gentle gradient, invisible - not a band; a
-				// band is at least two codes (8-bit content shows four, coarse coding more).
-				const int minimumStep = codes >= static_cast<int>(Vpv::AnalysisDomain::kAxisMax) ? 2 * axisScale : 1;
-				const int maximumStep = 8 * axisScale;
-				if (twoLevels && hi - lo <= maximumStep && hi - lo >= minimumStep) { ++flat; ++bandEdges; }
-				else if (twoLevels && hi - lo <= maximumStep) ++flat;
-			}
-		out.blocks = blocks;
-		out.bandEdges = bandEdges;
-		out.flatBlocks = flat;
-
-		// Hunt 2 M2/M3: the robust readings, beside the earlier ones (source_coding_fixes).
+		// Banding + Hunt 2 M2/M3 robust readings fused into one 8x8 block pass.
+		// One step (up to 8 codes: 7-bit in 10). Planner G17 (2026-10-16): in a 10-bit (or
+		// deeper) signal a one-code step is a gentle gradient, invisible - not a band; a
+		// band is at least two codes (8-bit content shows four, coarse coding more).
+		const int minimumStep = codes >= static_cast<int>(Vpv::AnalysisDomain::kAxisMax) ? 2 * axisScale : 1;
+		const int maximumStep = 8 * axisScale;
 		const int signalBits = (std::max)(1, static_cast<int>(std::lround(std::log2(codes + 1.0))));
 		const int flatRange = 1 << (std::max)(0, signalBits - 5);              // 32 codes at 10 bits, 8 at 8
 		// One depth law with MeasureTile's axisScale: at >= 10 bits a band is 2..8 AXIS codes (axisScale native codes each); below, the 7-bit step.
 		const bool axisDepth = signalBits >= Vpv::AnalysisDomain::kAxisBits;
 		const int bandMaximum = axisDepth ? 8 * axisScale : (std::max)(2, 1 << (std::max)(0, signalBits - 7));   // one 7-bit step
 		const int bandMinimum = axisDepth ? 2 * axisScale : 1;                       // G17: a 1-code step at 10 bits is no band
-		out.flatHistogram.assign(static_cast<size_t>(codes) + 1, 0u);
-		int robustEdges = 0;
+		unsigned* const flatHist = out.flatHistogram.data();
+		int blocks = 0, bandEdges = 0, flat = 0, robustEdges = 0;
 		int block[64];
 		for (int by = 0; by + 8 <= n; by += 8)
 			for (int bx = 0; bx + 8 <= n; bx += 8)
 			{
 				int lo = codes, hi = 0;
 				for (int y = 0; y < 8; ++y)
+				{
+					const int* const row = c + static_cast<size_t>(by + y) * static_cast<size_t>(n) + bx;
+					int* const blkRow = block + y * 8;
 					for (int x = 0; x < 8; ++x)
 					{
-						const int v = c[static_cast<size_t>(by + y) * n + bx + x];
-						block[y * 8 + x] = v;
+						const int v = row[x];
+						blkRow[x] = v;
 						lo = (std::min)(lo, v);
 						hi = (std::max)(hi, v);
 					}
+				}
+				++blocks;
+				if (hi == lo)
+				{
+					++flat;
+				}
+				else if (hi - lo <= maximumStep)
+				{
+					bool twoLevels = true;
+					for (int i = 0; i < 64; ++i)
+					{
+						const int v = block[i];
+						if (v != lo && v != hi) { twoLevels = false; break; }
+					}
+					if (twoLevels)
+					{
+						++flat;
+						if (hi - lo >= minimumStep) ++bandEdges;
+					}
+				}
 				if (hi - lo <= flatRange)
-					for (int v : block) ++out.flatHistogram[static_cast<size_t>(v)];
-				if (BandEdgeBlock(block, bandMinimum, bandMaximum)) ++robustEdges;
+					for (int v : block) ++flatHist[static_cast<size_t>(v)];
+				if (hi != lo && BandEdgeBlock(block, bandMinimum, bandMaximum)) ++robustEdges;
 			}
+		out.blocks = blocks;
+		out.bandEdges = bandEdges;
+		out.flatBlocks = flat;
 		out.bandEdgesRobust = robustEdges;
-		std::vector<double> stepsH(static_cast<size_t>(n - 1), 0.0), stepsV(static_cast<size_t>(n - 1), 0.0);
-		double signedH = 0.0, signedV = 0.0;
-		for (int y = 0; y < n; ++y)
-			for (int x = 0; x + 1 < n; ++x)
-			{
-			{
-				const int dh = c[static_cast<size_t>(y) * n + x + 1] - c[static_cast<size_t>(y) * n + x];
-				const int dv = c[static_cast<size_t>(x + 1) * n + y] - c[static_cast<size_t>(x) * n + y];
-				stepsH[static_cast<size_t>(x)] += std::abs(dh);
-				stepsV[static_cast<size_t>(x)] += std::abs(dv);
-				signedH += dh;
-				signedV += dv;
-			}
-			}
+
 		for (int x = 0; x + 1 < n; ++x) { stepsH[static_cast<size_t>(x)] /= n; stepsV[static_cast<size_t>(x)] /= n; }
 		double periodH = 0.0, periodV = 0.0;
-		const double gridH = GridBlockiness(stepsH, periodH, axisScale), gridV = GridBlockiness(stepsV, periodV, axisScale);
+		const double gridH = GridBlockiness(scratch.stepsH, periodH, axisScale), gridV = GridBlockiness(scratch.stepsV, periodV, axisScale);
 		// The stronger axis: a coded gradient shows its block edges only across the gradient
 		// (hunt 2 lead sweep; the minimum of both axes missed 2x-upscaled grids). The
 		// quantisation staircase of a slow gradient repeats at a fixed period too (a step every
@@ -150,13 +188,14 @@ namespace CodingEvidence
 			double total = 0.0;
 			for (double v : steps) total += v;
 			if (total <= 0.0) return false;
-			const double median = RobustStats::Median(steps, RobustStats::MedianRule::Upper);
+			scratch.stairScratch.assign(steps.begin(), steps.end());
+			const double median = RobustStats::MedianInPlace(scratch.stairScratch, RobustStats::MedianRule::Upper);
 			const double meanStep = total / steps.size();
 			const double coherence = std::fabs(signedSum) / (total * n);
 			return median <= 0.1 * meanStep && coherence > 0.9;
 		};
-		const double usedH = staircase(stepsH, signedH) ? 1.0 : gridH;
-		const double usedV = staircase(stepsV, signedV) ? 1.0 : gridV;
+		const double usedH = staircase(scratch.stepsH, signedH) ? 1.0 : gridH;
+		const double usedV = staircase(scratch.stepsV, signedV) ? 1.0 : gridV;
 		out.blockinessRobust = (std::max)(usedH, usedV);
 		out.blockPeriod = usedH >= usedV ? periodH : periodV;
 		return out;
@@ -175,43 +214,79 @@ namespace CodingEvidence
 		// ~1.0-1.15, a coded picture far above (CPU model and tests).
 		period = 0.0;
 		const int n1 = static_cast<int>(steps.size());
+		if (n1 <= 0)
+			return 1.0;
 		// S4-M4 / Rule 1: a quarter 10-bit axis code in native code units (0.25 at <= 10-bit, 1.0 at 12-bit), matching MeasureTile's floor.
 		const double floorCodes = (std::max)(1, axisScale) / 4.0;   // as the earlier measure: a near-flat tile is not 'blocked'
 		double best = 1.0;
-		std::vector<std::vector<double>> bins;
-		std::vector<double> m, ex;
-		std::vector<char> ok;
+		static thread_local GridScratch scratch;
+		scratch.binIdx.resize(static_cast<size_t>(n1));
+		scratch.binData.resize(static_cast<size_t>(n1));
+		int* const binIdx = scratch.binIdx.data();
+		double* const binData = scratch.binData.data();
+		const double* const stepPtr = steps.data();
 		for (double P = 8.0; P <= n1 / 8.0 + 1e-9; P += 0.25)
 		{
 			const int B = static_cast<int>(std::ceil(P - 1e-9));
-			bins.assign(static_cast<size_t>(B), {});
+			const size_t bu = static_cast<size_t>(B);
+			scratch.binCount.assign(bu, 0);
+			int* const binCount = scratch.binCount.data();
 			for (int x = 0; x < n1; ++x)
 			{
 				const int b = (std::min)(B - 1, static_cast<int>(std::fmod(x + 0.5, P)));
-				bins[static_cast<size_t>(b)].push_back(steps[static_cast<size_t>(x)]);
+				binIdx[x] = b;
+				++binCount[b];
 			}
-			m.assign(static_cast<size_t>(B), 0.0);
-			ok.assign(static_cast<size_t>(B), 0);
-			std::vector<double> valid;
+			scratch.binOffset.resize(bu);
+			scratch.binCursor.resize(bu);
+			int* const binOffset = scratch.binOffset.data();
+			int* const binCursor = scratch.binCursor.data();
+			int runningOffset = 0;
 			for (int b = 0; b < B; ++b)
-				if (bins[static_cast<size_t>(b)].size() >= 6)
+			{
+				binOffset[b] = runningOffset;
+				binCursor[b] = runningOffset;
+				runningOffset += binCount[b];
+			}
+			for (int x = 0; x < n1; ++x)
+			{
+				const int b = binIdx[x];
+				binData[binCursor[b]++] = stepPtr[x];
+			}
+			scratch.m.assign(bu, 0.0);
+			scratch.ok.assign(bu, 0);
+			scratch.valid.clear();
+			scratch.valid.reserve(bu);
+			double* const m = scratch.m.data();
+			char* const ok = scratch.ok.data();
+			for (int b = 0; b < B; ++b)
+			{
+				const int cnt = binCount[b];
+				if (cnt >= 6)
 				{
-					ok[static_cast<size_t>(b)] = 1;
-					m[static_cast<size_t>(b)] = RobustStats::Median(bins[static_cast<size_t>(b)]);
-					valid.push_back(m[static_cast<size_t>(b)]);
+					ok[b] = 1;
+					double* const seg = binData + binOffset[b];
+					std::sort(seg, seg + cnt);
+					const size_t cn = static_cast<size_t>(cnt);
+					m[b] = (cn % 2 == 1)
+						? seg[cn / 2]
+						: 0.5 * (seg[cn / 2 - 1] + seg[cn / 2]);
+					scratch.valid.push_back(m[b]);
 				}
-			if (valid.size() < 6) continue;
-			const double inner = RobustStats::Median(valid);
-			ex.assign(static_cast<size_t>(B), 0.0);
+			}
+			if (scratch.valid.size() < 6) continue;
+			const double inner = RobustStats::MedianInPlace(scratch.valid);
+			scratch.ex.assign(bu, 0.0);
+			double* const ex = scratch.ex.data();
 			for (int b = 0; b < B; ++b)
-				if (ok[static_cast<size_t>(b)]) ex[static_cast<size_t>(b)] = (std::max)(0.0, m[static_cast<size_t>(b)] - inner);
+				if (ok[b]) ex[b] = (std::max)(0.0, m[b] - inner);
 			auto window = [&](int b, int W, double& sum) {
 				sum = 0.0;
 				for (int j = 0; j < W; ++j)
 				{
 					const int k = (b + j) % B;
-					if (!ok[static_cast<size_t>(k)]) return false;
-					sum += ex[static_cast<size_t>(k)];
+					if (!ok[k]) return false;
+					sum += ex[k];
 				}
 				return true;
 			};
@@ -222,7 +297,7 @@ namespace CodingEvidence
 					if (!window(b, W, win) || win <= 0.0) continue;
 					// A narrow boundary: the bins either side hold at most half of it (an upscaler's
 					// overshoot lobes sit beside a spread step; hunt 2 lead sweep, was a quarter).
-					const double side = (std::max)(ex[static_cast<size_t>((b - 1 + B) % B)], ex[static_cast<size_t>((b + W) % B)]);
+					const double side = (std::max)(ex[(b - 1 + B) % B], ex[(b + W) % B]);
 					if (side > 0.5 * win) continue;
 					// Against the best other phase (no overlap).
 					double other = 0.0;
@@ -239,7 +314,7 @@ namespace CodingEvidence
 					double sum = 0.0;
 					for (int x = 0; x < n1; ++x)
 					{
-						const int bx = (std::min)(B - 1, static_cast<int>(std::fmod(x + 0.5, P)));
+						const int bx = binIdx[x];
 						const int d = (bx - b + B) % B;
 						if (d >= W) continue;
 						const int k = static_cast<int>(std::floor((x + 0.5 - b) / P));
@@ -249,7 +324,7 @@ namespace CodingEvidence
 							last = k;
 							sum = 0.0;
 						}
-						sum += steps[static_cast<size_t>(x)] - inner;
+						sum += stepPtr[x] - inner;
 					}
 					if (last != INT_MIN) { ++repeats; strong += sum >= 0.5 * win; }
 					if (repeats < 6 || strong < 0.75 * repeats) continue;
@@ -465,7 +540,12 @@ namespace CodingEvidence
 
 	std::vector<uint8_t> Serialise(const std::vector<TileMeasure>& tiles, int tileSize, int codeMaximum)
 	{
+		size_t totalBytes = sizeof(Header);
+		constexpr size_t kTileFixedBytes = 4 * sizeof(double) + 4 * sizeof(int32_t) + 2 * sizeof(uint32_t);
+		for (const TileMeasure& t : tiles)
+			totalBytes += kTileFixedBytes + (t.histogram.size() + t.flatHistogram.size()) * sizeof(unsigned);
 		std::vector<uint8_t> out;
+		out.reserve(totalBytes);
 		const Header h{ kMagic, kUnitVersion, uint32_t(tiles.size()), uint32_t(tileSize), uint32_t(codeMaximum) };
 		Put(out, h);
 		for (const TileMeasure& t : tiles)

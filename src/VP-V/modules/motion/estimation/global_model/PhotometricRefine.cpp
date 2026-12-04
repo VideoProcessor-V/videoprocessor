@@ -171,7 +171,8 @@ namespace CameraModel
 
 			// 1. Candidates: inlier-block pixels inside the picture with a gradient; counts per gradient-magnitude bin.
 			static const int kBins = 4096;   // quarter-code bins of |dx| + |dy| (8-bit-equivalent codes)
-			std::vector<uint32_t> hist(kBins, 0u);
+			std::vector<uint32_t>& hist = self.m_hist;
+			hist.assign(kBins, 0u);
 			std::vector<uint16_t>& bin = self.m_bin;
 			bin.assign(static_cast<size_t>(w) * h, 0xFFFFu);
 			uint32_t candidates = 0;

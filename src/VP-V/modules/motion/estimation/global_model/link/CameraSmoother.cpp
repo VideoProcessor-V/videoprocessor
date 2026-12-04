@@ -52,12 +52,12 @@ namespace CameraLink
 		};
 
 		// Interpolates a set of weighted same-segment usable neighbours to `centre.pairSeconds` (zero weight on centre).
-		bool InterpolateMembers(const std::vector<WeightedMember>& members, const CameraModel::CameraMotion& centre, CameraModel::Params& out)
+		bool InterpolateMembers(const WeightedMember* members, size_t count, const CameraModel::CameraMotion& centre, CameraModel::Params& out)
 		{
-			if (members.empty() || !(centre.pairSeconds > 0.0) || centre.picture.Empty())
+			if (members == nullptr || count == 0 || !(centre.pairSeconds > 0.0) || centre.picture.Empty())
 				return false;
 			CameraModel::ModelType highest = CameraModel::ModelType::None;
-			for (size_t i = 0; i < members.size(); ++i)
+			for (size_t i = 0; i < count; ++i)
 				if (static_cast<int>(members[i].rec->params.type) > static_cast<int>(highest))
 					highest = members[i].rec->params.type;
 			if (highest == CameraModel::ModelType::None)
@@ -69,7 +69,7 @@ namespace CameraLink
 				double sum[4] = { 0.0, 0.0, 0.0, 0.0 };
 				double wsum = 0.0;
 				bool allTranslation = true;
-				for (size_t i = 0; i < members.size(); ++i)
+				for (size_t i = 0; i < count; ++i)
 				{
 					const CameraModel::CameraMotion& r = *members[i].rec;
 					CameraModel::SimilarityRates rates;
@@ -110,7 +110,7 @@ namespace CameraLink
 
 			double cdx[4] = { 0.0, 0.0, 0.0, 0.0 }, cdy[4] = { 0.0, 0.0, 0.0, 0.0 };
 			double wsum = 0.0;
-			for (size_t i = 0; i < members.size(); ++i)
+			for (size_t i = 0; i < count; ++i)
 			{
 				const CameraModel::CameraMotion& r = *members[i].rec;
 				if (!(r.pairSeconds > 0.0))
@@ -169,10 +169,8 @@ namespace CameraLink
 			const CameraModel::CameraMotion* next1 = findPtr(seq + 1);
 			if (prev1 && next1 && SameSegmentUsable(*prev1, causal) && SameSegmentUsable(*next1, causal))
 			{
-				std::vector<WeightedMember> pair1;
-				pair1.push_back({ prev1, 1.0 });
-				pair1.push_back({ next1, 1.0 });
-				if (InterpolateMembers(pair1, causal, eval.looHat))
+				const WeightedMember pair1[2] = { { prev1, 1.0 }, { next1, 1.0 } };
+				if (InterpolateMembers(pair1, 2u, causal, eval.looHat))
 				{
 					eval.haveLoo = true;
 					const double diag = std::hypot(static_cast<double>(causal.picture.Width()),
@@ -197,7 +195,14 @@ namespace CameraLink
 		CameraModel::Params SubstituteLooSpike(uint64_t seq, const CameraModel::CameraMotion& causal, int effectiveLead,
 			const CameraModel::Params& looHat, FindPtrFn&& findPtr)
 		{
-			std::vector<WeightedMember> symMembers;
+			static constexpr size_t kStackMaxLead = 16u;
+			static constexpr size_t kStackCap = kStackMaxLead * 2u;   // 2 symmetric neighbours per lead step
+			WeightedMember stackBuf[kStackCap];
+			size_t stackCount = 0;
+			std::vector<WeightedMember> heapBuf;
+			const bool useStack = effectiveLead <= static_cast<int>(kStackMaxLead);
+			if (!useStack)
+				heapBuf.reserve(static_cast<size_t>(effectiveLead) * 2u);
 			bool pastBroken = false, futureBroken = false;
 			for (int d = 1; d <= effectiveLead; ++d)
 			{
@@ -212,12 +217,22 @@ namespace CameraLink
 				if (rp && rn && SameSegmentUsable(*rp, causal) && SameSegmentUsable(*rn, causal))
 				{
 					const double w = static_cast<double>(effectiveLead + 1 - d);
-					symMembers.push_back({ rp, w });
-					symMembers.push_back({ rn, w });
+					if (useStack)
+					{
+						stackBuf[stackCount++] = { rp, w };
+						stackBuf[stackCount++] = { rn, w };
+					}
+					else
+					{
+						heapBuf.push_back({ rp, w });
+						heapBuf.push_back({ rn, w });
+					}
 				}
 			}
+			const WeightedMember* members = useStack ? stackBuf : heapBuf.data();
+			const size_t count = useStack ? stackCount : heapBuf.size();
 			CameraModel::Params looSub;
-			if (!symMembers.empty() && InterpolateMembers(symMembers, causal, looSub))
+			if (count > 0 && InterpolateMembers(members, count, causal, looSub))
 				return looSub;
 			return looHat;
 		}
