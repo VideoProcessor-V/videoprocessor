@@ -1391,7 +1391,7 @@ namespace CameraModel
 			double waterExcludedShare = 0.0;
 			if (c.waterBlockExclude)
 			{
-				const WaterExcludeStats ws = ComputeWaterExclusionMask(c.waterExcludeCfg, in, F.m_waterPrev, PairPrecision(in), F.m_scratchWaterMask);
+				const WaterExcludeStats ws = ComputeWaterExclusionMask(c.waterExcludeCfg, in, F.m_waterPrev, PairPrecision(in), F.m_scratchWaterMask, h0);
 				waterExcludedShare = ws.evaluated > 0 ? static_cast<double>(ws.excluded) / static_cast<double>(ws.evaluated) : 0.0;
 				waterMask = &F.m_scratchWaterMask;
 			}

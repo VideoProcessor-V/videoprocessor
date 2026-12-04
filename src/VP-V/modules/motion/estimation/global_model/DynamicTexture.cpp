@@ -73,6 +73,54 @@ namespace CameraModel
 			*sigmaOut = sigma;
 			return true;
 		}
+
+		// Order-statistic 8-neighbour (3x3 excluding self) componentwise median of valid vectors around (bx, by).
+		// Excluding self eliminates chaotic self-advection bias while preserving exact motion on any linear camera
+		// field (symmetric pairs cancel), on checkerboard ripples (4+4 split cancels), and on both the interior
+		// (8/8) and straight boundaries (5/8 majority) of rigid moving objects.
+		inline bool EvalNeighborMedian8(int bx, int by, int gw, int gh, const uint8_t* valid,
+			const float* vxArr, const float* vyArr, double* medXOut, double* medYOut)
+		{
+			float nbrX[8];
+			float nbrY[8];
+			int count = 0;
+			const int y0 = (by > 0) ? (by - 1) : 0;
+			const int y1 = (by + 1 < gh) ? (by + 1) : (gh - 1);
+			const int x0 = (bx > 0) ? (bx - 1) : 0;
+			const int x1 = (bx + 1 < gw) ? (bx + 1) : (gw - 1);
+			for (int ny = y0; ny <= y1; ++ny)
+			{
+				const size_t row = static_cast<size_t>(ny) * static_cast<size_t>(gw);
+				for (int nx = x0; nx <= x1; ++nx)
+				{
+					if (nx == bx && ny == by)
+						continue;
+					const size_t nbIdx = row + static_cast<size_t>(nx);
+					if (valid[nbIdx] != 0)
+					{
+						nbrX[count] = vxArr[nbIdx];
+						nbrY[count] = vyArr[nbIdx];
+						++count;
+					}
+				}
+			}
+			if (count == 0)
+				return false;
+			std::sort(nbrX, nbrX + count);
+			std::sort(nbrY, nbrY + count);
+			const int mid = count / 2;
+			if ((count & 1) != 0)
+			{
+				*medXOut = static_cast<double>(nbrX[mid]);
+				*medYOut = static_cast<double>(nbrY[mid]);
+			}
+			else
+			{
+				*medXOut = 0.5 * (static_cast<double>(nbrX[mid - 1]) + static_cast<double>(nbrX[mid]));
+				*medYOut = 0.5 * (static_cast<double>(nbrY[mid - 1]) + static_cast<double>(nbrY[mid]));
+			}
+			return true;
+		}
 	}
 
 	DynTextureResult DetectDynamicTexture(const DynTextureConfig& cfg, const PairInput& in, const Params& model, DynTextureState& state,
@@ -274,6 +322,8 @@ namespace CameraModel
 			out.temporal = out.haveTemporal ? static_cast<double>(tIncoh) / tCompared : 0.0;
 			out.field = fCompared >= cfg.minCompared ? static_cast<double>(fIncoh) / fCompared : 0.0;
 			out.spatial = sCompared >= cfg.minCompared ? static_cast<double>(sIncoh) / sCompared : 0.0;
+			// Diagnostic whole-field signals forwarded to CameraMotion::Signals (dynCurvature, dynRhoTemp); intentionally
+			// not wired into out.detected so the camera_eval-calibrated whole-frame verdict stays invariant on non-water scenes.
 			out.spatialCurvature = curvEvaluated >= cfg.minCompared ? static_cast<double>(curvIncoh) / curvEvaluated : 0.0;
 			out.haveRhoTemp = rhoCompared >= cfg.minCompared && rhoDenCur > 1e-12 && rhoDenPrev > 1e-12;
 			out.rhoTemp = out.haveRhoTemp ? std::max(-1.0, std::min(1.0, rhoNum / std::sqrt(rhoDenCur * rhoDenPrev))) : 0.0;
@@ -293,7 +343,8 @@ namespace CameraModel
 	}
 
 	WaterExcludeStats ComputeWaterExclusionMask(const DynTextureExcludeConfig& cfg, const PairInput& in,
-		DynTextureState& state, double precPx, std::vector<uint8_t>& maskOut)
+		DynTextureState& state, double precPx, std::vector<uint8_t>& maskOut,
+		const Params* prevCameraModel)
 	{
 		WaterExcludeStats stats;
 		const int gw = in.gridW, gh = in.gridH;
@@ -316,6 +367,8 @@ namespace CameraModel
 		// Derived temporal difference threshold: for i.i.d. noise sigma = prec on each pair,
 		// std(v_t - k * v_{t-1}) = sqrt(1 + k^2) * prec (zero arbitrary rel * |v| scaling).
 		const double temporalThr = cfg.curvatureSigmas * std::sqrt(1.0 + k * k) * prec;
+		const bool haveCamModel = prevCameraModel != nullptr && prevCameraModel->type != ModelType::None;
+		const double rigidAgreeThr = cfg.curvatureSigmas * prec;
 		// Short motion-advected persistence decay via OnePole::AlphaFor (source-time seconds, frame-rate invariant).
 		const bool havePrevProb = prevOk && cfg.persistenceSeconds > 0.0 && state.waterProb.size() == nb;
 		const double decay = havePrevProb ? (1.0 - OnePole::AlphaFor(in.pairSeconds, cfg.persistenceSeconds)) : 0.0;
@@ -357,15 +410,48 @@ namespace CameraModel
 				const bool spatialIncoh = haveCurv && (curvMag > cfg.curvatureSigmas * curvSigma);
 
 				// Motion-advected lookup into the previous pair (serves both temporal incoherence and short persistence).
+				// Avoids chaotic raw self-advection: uses the previous camera model when available for chaotic/camera-like
+				// blocks, and the local 8-neighbour median when no camera model is available or when the block is locally
+				// coherent with a rigid moving object (|v - med8| <= curvatureSigmas * prec).
 				bool haveTemporal = false;
 				bool temporalIncoh = false;
 				double carriedProb = 0.0;
 				if (prevOk && (spatialIncoh || havePrevProb))
 				{
 					const double vx = static_cast<double>(in.fwdX[b]), vy = static_cast<double>(in.fwdY[b]);
+					double advX = vx, advY = vy;
+					bool haveCamVec = false;
+					double camX = 0.0, camY = 0.0;
+					if (haveCamModel)
+					{
+						double x = 0.0, y = 0.0;
+						BlockCentre(bx, by, in.blockSize, in.picture, &x, &y);
+						Displacement(*prevCameraModel, x, y, &camX, &camY);
+						haveCamVec = IsFiniteBits(camX) && IsFiniteBits(camY);
+					}
+					if (haveCamVec && !spatialIncoh && Len(vx - camX, vy - camY) <= rigidAgreeThr)
+					{
+						advX = camX;
+						advY = camY;
+					}
+					else
+					{
+						double medX = 0.0, medY = 0.0;
+						const bool haveMed8 = EvalNeighborMedian8(bx, by, gw, gh, valid.data(), in.fwdX, in.fwdY, &medX, &medY);
+						if (haveCamVec && (!haveMed8 || Len(vx - medX, vy - medY) > rigidAgreeThr))
+						{
+							advX = camX;
+							advY = camY;
+						}
+						else if (haveMed8)
+						{
+							advX = medX;
+							advY = medY;
+						}
+					}
 					const double cx = (bx + 0.5) * in.blockSize, cy = (by + 0.5) * in.blockSize;
-					const double sx = (cx - vx / k) / in.blockSize - 0.5;
-					const double sy = (cy - vy / k) / in.blockSize - 0.5;
+					const double sx = (cx - advX / k) / in.blockSize - 0.5;
+					const double sy = (cy - advY / k) / in.blockSize - 0.5;
 					if (IsFiniteBits(sx) && IsFiniteBits(sy) && sx > -0.5 && sy > -0.5 && sx < gw - 0.5 && sy < gh - 0.5)
 					{
 						const int px0 = static_cast<int>(std::floor(sx + 0.5));
@@ -416,6 +502,7 @@ namespace CameraModel
 					if (!valid[b] || rawMask[b] != 0)
 						continue;
 					int flaggedNbrs = 0;
+					double flaggedProbSum = 0.0;
 					for (int dy = -1; dy <= 1; ++dy)
 					{
 						const size_t row = static_cast<size_t>(by + dy) * static_cast<size_t>(gw);
@@ -425,12 +512,21 @@ namespace CameraModel
 								continue;
 							const size_t nbIdx = row + static_cast<size_t>(bx + dx);
 							if (valid[nbIdx] && rawMask[nbIdx] != 0)
+							{
 								++flaggedNbrs;
+								flaggedProbSum += static_cast<double>(state.scratchProb[nbIdx]);
+							}
 						}
 					}
 					if (flaggedNbrs >= cfg.neighborFillMin)
 					{
 						maskOut[b] = 1;
+						// Fold filled interior hole into the surrounding water sheet's persistence probability
+						// (mean of its Pass-1 flagged 8-neighbours, guaranteed >= 0.5; order-independent since
+						// rawMask[nbIdx] != 0 only reads untouched Pass-1 cells).
+						const double filledProb = flaggedProbSum / static_cast<double>(flaggedNbrs);
+						if (filledProb > static_cast<double>(state.scratchProb[b]))
+							state.scratchProb[b] = static_cast<float>(filledProb);
 						++stats.excluded;
 					}
 				}

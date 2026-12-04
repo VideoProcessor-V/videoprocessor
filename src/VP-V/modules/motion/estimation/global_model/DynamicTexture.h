@@ -121,8 +121,12 @@ namespace CameraModel
 
 	// Writes per-block mask (size gridW * gridH; 1 = incoherent dynamic-texture / water block, 0 = keep).
 	// Pure, deterministic, O(blocks). Reuses scratch buffers on `state` (zero steady-state heap allocations).
+	// Optional `prevCameraModel` (in `in.pairSeconds` units, e.g. time-scaled previous camera model `h0`; nullptr or
+	// ModelType::None falls back to local 8-neighbour median) provides model-safe camera advection on chaotic water
+	// blocks while locally coherent rigid movers continue to advect via their 8-neighbour median.
 	WaterExcludeStats ComputeWaterExclusionMask(const DynTextureExcludeConfig& cfg, const PairInput& in,
-		DynTextureState& state, double precPx, std::vector<uint8_t>& maskOut);
+		DynTextureState& state, double precPx, std::vector<uint8_t>& maskOut,
+		const Params* prevCameraModel = nullptr);
 
 	// Stores this pair's raw forward vector field into `state.prev` for the next pair's temporal water-exclusion check.
 	void RecordRawFieldForWaterExclusion(const PairInput& in, DynTextureState& state);
