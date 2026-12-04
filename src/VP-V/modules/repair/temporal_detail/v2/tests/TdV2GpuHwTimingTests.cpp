@@ -705,6 +705,7 @@ public:
 				cfgOff.chromaReuseLumaWeights = false;
 				Config cfgOn = cfgOff;
 				cfgOn.chromaReuseLumaWeights = true;
+				cfgOn.enableLeanChromaLumaReuse = true;
 
 				TdV2ChromaGpuEngine engOff(cfgOff);
 				TdV2ChromaGpuEngine engOn(cfgOn);
