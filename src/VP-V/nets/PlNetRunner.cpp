@@ -10,9 +10,12 @@
 
 #include <algorithm>
 #include <cmath>
-#include <regex>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <regex>
+#include <sstream>
+#include <utility>
 
 // The libplacebo NetRunner (see PlNetRunner.h for the why and the shim). Compiled where libplacebo
 // is linked: the renderer project (when wired) and VideoProcessor-Test.
@@ -20,6 +23,11 @@ namespace VpNets
 {
 	namespace
 	{
+		// Bounded per-pass mul-keyed shader header cache: 8 entries covers standard and
+		// per-frame input scaling factors (e.g. SDR/HDR/POST_KERNEL mul variants) without
+		// unbounded growth if a caller varies mul dynamically (#822).
+		constexpr size_t kMaxHeaderCacheEntries = 8;
+
 		const char* FamilyName(TexFormat intermediate, int comps)
 		{
 			const bool half = intermediate == TexFormat::Rgba16f;
@@ -27,10 +35,169 @@ namespace VpNets
 			if (comps == 2) return half ? "rg16f" : "rg32f";
 			return half ? "rgba16f" : "rgba32f";
 		}
+
+		struct ParsedSizeOp
+		{
+			enum class Kind { Literal, Lookup, Binary, UnaryNot };
+			Kind kind = Kind::Literal;
+			float literal = 0.0f;
+			char op = 0;
+			char wh = 0;
+			std::string name;
+			std::string stageKey;
+			bool isHooked = false;
+		};
+
+		struct ParsedSizeExpr
+		{
+			bool valid = false;
+			std::vector<ParsedSizeOp> ops;
+		};
+
+		ParsedSizeExpr PreparseSizeExpr(const std::string& expr, const std::string& hook)
+		{
+			ParsedSizeExpr out;
+			if (expr.empty()) return out;
+			std::istringstream in(expr);
+			std::string tok;
+			int depth = 0;
+			while (in >> tok)
+			{
+				if (tok.size() == 1 && std::strchr("+-*/%><=", tok[0]) != nullptr)
+				{
+					if (depth < 2) return ParsedSizeExpr();
+					--depth;
+					ParsedSizeOp op;
+					op.kind = ParsedSizeOp::Kind::Binary;
+					op.op = tok[0];
+					out.ops.push_back(std::move(op));
+					continue;
+				}
+				if (tok == "!")
+				{
+					if (depth < 1) return ParsedSizeExpr();
+					ParsedSizeOp op;
+					op.kind = ParsedSizeOp::Kind::UnaryNot;
+					out.ops.push_back(std::move(op));
+					continue;
+				}
+				char* end = nullptr;
+				const float num = std::strtof(tok.c_str(), &end);
+				if (end && *end == '\0')
+				{
+					++depth;
+					ParsedSizeOp op;
+					op.kind = ParsedSizeOp::Kind::Literal;
+					op.literal = num;
+					out.ops.push_back(std::move(op));
+					continue;
+				}
+				const size_t dot = tok.rfind('.');
+				if (dot == std::string::npos || dot == 0)
+					return ParsedSizeExpr();
+				const std::string name = tok.substr(0, dot), comp = tok.substr(dot + 1);
+				char wh = 0;
+				if (comp == "w" || comp == "width") wh = 'w';
+				else if (comp == "h" || comp == "height") wh = 'h';
+				else return ParsedSizeExpr();
+				++depth;
+				ParsedSizeOp op;
+				op.kind = ParsedSizeOp::Kind::Lookup;
+				op.wh = wh;
+				op.name = name;
+				op.isHooked = (name == "HOOKED");
+				op.stageKey = op.isHooked ? ("@stage:" + hook) : ("@stage:" + name);
+				out.ops.push_back(std::move(op));
+			}
+			if (depth != 1) return ParsedSizeExpr();
+			out.valid = true;
+			return out;
+		}
+
+		bool SameMuls(const std::vector<float>& a, const std::vector<float>& b)
+		{
+			if (a.size() != b.size()) return false;
+			return a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+		}
 	}
 
 	struct PlNetRunner::Impl
 	{
+		struct StageBind
+		{
+			std::string hook;
+			std::string stageKey;
+			std::string srcName;
+		};
+
+		struct HeaderCacheEntry
+		{
+			std::vector<float> muls;
+			std::string fullHeader;
+		};
+
+		struct PreparedPass
+		{
+			std::string stageKey;                      // "@stage:" + pass.hook
+			std::string poolKey;                       // outputKey + ("#storage" | "#render")
+			std::vector<std::string> bindRawNames;     // b + "_raw"
+			std::vector<std::string> bindStageKeys;    // "@stage:" + (b == "HOOKED" ? pass.hook : b)
+			std::vector<bool> bindIsHooked;
+			std::vector<bool> bindUsesTex;             // pass.body.find(b + "_tex(") != npos
+			std::vector<size_t> usedParamIndices;      // indices into pkg.params referenced by pass.body
+			std::vector<std::string> headerParts;      // static macro template pieces split around each *_mul literal
+			std::vector<HeaderCacheEntry> headerCache; // bounded mul-keyed fullHeader cache (#822)
+			size_t nextEvict = 0;
+			ParsedSizeExpr widthExpr;
+			ParsedSizeExpr heightExpr;
+			pl_fmt format = nullptr;
+
+			const std::string& FullHeader(const std::vector<float>& muls)
+			{
+				for (const HeaderCacheEntry& e : headerCache)
+					if (SameMuls(e.muls, muls))
+						return e.fullHeader;
+				std::string assembled;
+				size_t reserveLen = muls.size() * 16;
+				for (const std::string& part : headerParts) reserveLen += part.size();
+				assembled.reserve(reserveLen);
+				assembled += headerParts[0];
+				for (size_t j = 0; j < muls.size(); ++j)
+				{
+					assembled += VpvGpu::Num(muls[j]);
+					assembled += headerParts[j + 1];
+				}
+				if (headerCache.size() < kMaxHeaderCacheEntries)
+				{
+					HeaderCacheEntry entry;
+					entry.muls = muls;
+					entry.fullHeader = std::move(assembled);
+					headerCache.push_back(std::move(entry));
+					return headerCache.back().fullHeader;
+				}
+				HeaderCacheEntry& slot = headerCache[nextEvict];
+				nextEvict = (nextEvict + 1) % kMaxHeaderCacheEntries;
+				slot.muls = muls;
+				slot.fullHeader = std::move(assembled);
+				return slot.fullHeader;
+			}
+		};
+
+		struct PreparedFusedLayer
+		{
+			std::string stageKey;                      // "@stage:" + L.hook
+			std::vector<std::string> inputStageKeys;
+			std::vector<bool> inputIsHooked;
+			std::vector<std::string> inputDescNames;   // "NFI0_raw", ...
+			std::vector<std::string> outputDescNames;  // "NFO0", ...
+			std::vector<std::string> outputPoolKeys;   // L.outputs[o] + "#storage"
+			std::string gateStageKey;
+			bool gateIsHooked = false;
+			ParsedSizeExpr widthExpr;
+			ParsedSizeExpr heightExpr;
+			pl_fmt format = nullptr;
+		};
+
 		pl_gpu gpu = nullptr;
 		NetPackage pkg;
 		NetPrepareParams params;
@@ -46,17 +213,42 @@ namespace VpNets
 		std::vector<FusedShader> fused;
 		std::map<size_t, size_t> layerAt;
 		bool fp16Storage = false;
+		// Prepare-time precomputed metadata & reusable per-run scratch (REP-09).
+		std::string hookedName;
+		std::string scaledOutputBody;
+		std::vector<StageBind> stageBinds;
+		std::vector<PreparedPass> preparedPasses;
+		std::vector<PreparedFusedLayer> preparedFused;
+		std::vector<pl_tex> scratchFusedIns;
+		std::vector<pl_tex> scratchFusedOuts;
+		std::vector<pl_shader_desc> scratchDescs;
+		std::vector<pl_shader_var> scratchVars;
+		std::vector<float> scratchFvals;
+		std::vector<int> scratchIvals;
+		std::vector<float> scratchMuls;
+		std::vector<float> scratchEvalStack;
 
 		void Destroy()
 		{
-			if (!gpu) return;
-			for (auto& kv : pool) pl_tex_destroy(gpu, &kv.second);
-			pool.clear();
-			pl_tex_destroy(gpu, &zeroMask);
-			for (pl_timer& t : timers) pl_timer_destroy(gpu, &t);
-			timers.clear();
+			if (gpu)
+			{
+				for (auto& kv : pool) pl_tex_destroy(gpu, &kv.second);
+				pool.clear();
+				pl_tex_destroy(gpu, &zeroMask);
+				for (pl_timer& t : timers) pl_timer_destroy(gpu, &t);
+				timers.clear();
+			}
 			current.clear();
 			currentMul.clear();
+			outputKey.clear();
+			layers.clear();
+			fused.clear();
+			layerAt.clear();
+			hookedName.clear();
+			scaledOutputBody.clear();
+			stageBinds.clear();
+			preparedPasses.clear();
+			preparedFused.clear();
 		}
 
 		// mpv binding order: HOOKED = the hooked stage; a stage name = its current texture (a pass
@@ -68,24 +260,98 @@ namespace VpNets
 			const auto st = m.find("@stage:" + name);
 			return st != m.end() ? st : m.find(name);
 		}
+		template <typename Map>
+		static typename Map::const_iterator FindPrecomputed(const Map& m, const std::string& name, const std::string& stageKey, bool isHooked)
+		{
+			const auto st = m.find(stageKey);
+			if (isHooked) return st;
+			return st != m.end() ? st : m.find(name);
+		}
 		pl_tex Lookup(const std::string& name, const std::string& hook) const
 		{
 			const auto it = Find(current, name, hook);
 			return it == current.end() ? nullptr : it->second;
 		}
-		float MulOf(const std::string& name, const std::string& hook) const
+		pl_tex LookupPrecomputed(const std::string& name, const std::string& stageKey, bool isHooked) const
 		{
-			const auto it = Find(currentMul, name, hook);
+			const auto it = FindPrecomputed(current, name, stageKey, isHooked);
+			return it == current.end() ? nullptr : it->second;
+		}
+		float MulOfPrecomputed(const std::string& name, const std::string& stageKey, bool isHooked) const
+		{
+			const auto it = FindPrecomputed(currentMul, name, stageKey, isHooked);
 			return it == currentMul.end() ? 1.0f : it->second;
 		}
 
+		bool EvalSize(const ParsedSizeExpr& parsed, const std::string& rawExpr, const std::string& hook, int& result, std::string* error)
+		{
+			if (!parsed.valid)
+			{
+				auto lookup = [&](const std::string& n, char wh, int& v)
+				{
+					const pl_tex t = Lookup(n, hook);
+					if (!t) return false;
+					v = wh == 'w' ? t->params.w : t->params.h;
+					return true;
+				};
+				return EvalSizeExpr(rawExpr, lookup, result, error);
+			}
+			scratchEvalStack.clear();
+			for (const ParsedSizeOp& op : parsed.ops)
+			{
+				if (op.kind == ParsedSizeOp::Kind::Literal)
+				{
+					scratchEvalStack.push_back(op.literal);
+				}
+				else if (op.kind == ParsedSizeOp::Kind::Lookup)
+				{
+					const pl_tex t = LookupPrecomputed(op.name, op.stageKey, op.isHooked);
+					if (!t)
+					{
+						if (error) *error = "size expression '" + rawExpr + "': unknown texture '" + op.name + "'";
+						return false;
+					}
+					scratchEvalStack.push_back(static_cast<float>(op.wh == 'w' ? t->params.w : t->params.h));
+				}
+				else if (op.kind == ParsedSizeOp::Kind::UnaryNot)
+				{
+					scratchEvalStack.back() = scratchEvalStack.back() == 0.0f ? 1.0f : 0.0f;
+				}
+				else
+				{
+					const float b = scratchEvalStack.back(); scratchEvalStack.pop_back();
+					const float a = scratchEvalStack.back(); scratchEvalStack.pop_back();
+					float r = 0.0f;
+					switch (op.op)
+					{
+					case '+': r = a + b; break;
+					case '-': r = a - b; break;
+					case '*': r = a * b; break;
+					case '/': r = a / b; break;
+					case '%': r = std::fmod(a, b); break;
+					case '>': r = a > b ? 1.0f : 0.0f; break;
+					case '<': r = a < b ? 1.0f : 0.0f; break;
+					default: r = std::fabs(a - b) <= 1e-6f * std::fmax(a, b) ? 1.0f : 0.0f; break;
+					}
+					if (!std::isfinite(r))
+					{
+						if (error) *error = "size expression '" + rawExpr + "': illegal operation";
+						return false;
+					}
+					scratchEvalStack.push_back(r);
+				}
+			}
+			result = static_cast<int>(std::round(scratchEvalStack[0]));
+			return true;
+		}
+
 		// A pooled pass texture of the right size and format.
-		pl_tex Texture(const std::string& key, int w, int h, pl_fmt fmt, bool compute)
+		pl_tex TextureByPoolKey(const std::string& poolKey, int w, int h, pl_fmt fmt, bool compute)
 		{
 			// The usage is part of the key: a fragment pass needs a renderable texture, a compute pass
 			// a storable one, and a fused layer falling back to its exported passes must not get the
 			// other kind (audit 2026-10-24).
-			pl_tex& t = pool[key + (compute ? "#storage" : "#render")];
+			pl_tex& t = pool[poolKey];
 			if (t && t->params.w == w && t->params.h == h && t->params.format == fmt)
 				return t;
 			pl_tex_destroy(gpu, &t);
@@ -129,63 +395,67 @@ namespace VpNets
 	int PlNetRunner::RunFusedLayer(const ConvLayer& L, const FusedShader& fs, void* dispatchPtr, void* timerPtr, std::string* error)
 	{
 		Impl& m = *impl;
+		const Impl::PreparedFusedLayer* pf = nullptr;
+		for (size_t idx = 0; idx < m.layers.size(); ++idx)
+		{
+			if (&m.layers[idx] == &L)
+			{
+				pf = &m.preparedFused[idx];
+				break;
+			}
+		}
+		if (!pf) return 0;
 		const pl_dispatch dispatch = static_cast<pl_dispatch>(dispatchPtr);
-		const pl_tex hooked = m.Lookup("HOOKED", L.hook);
+		const auto hookedIt = m.current.find(pf->stageKey);
+		const pl_tex hooked = hookedIt == m.current.end() ? nullptr : hookedIt->second;
 		if (!hooked) return 0;
 		int w = hooked->params.w, h = hooked->params.h;
 		if (!L.width.empty())
 		{
-			auto lookup = [&](const std::string& n, char wh, int& v)
-			{
-				const pl_tex t = m.Lookup(n, L.hook);
-				if (!t) return false;
-				v = wh == 'w' ? t->params.w : t->params.h;
-				return true;
-			};
-			if (!EvalSizeExpr(L.width, lookup, w, nullptr) || !EvalSizeExpr(L.height, lookup, h, nullptr)) return 0;
+			if (!m.EvalSize(pf->widthExpr, L.width, L.hook, w, nullptr) ||
+				!m.EvalSize(pf->heightExpr, L.height, L.hook, h, nullptr))
+				return 0;
 		}
-		std::vector<pl_tex> ins;
-		for (const std::string& n : L.inputs)
+		m.scratchFusedIns.clear();
+		for (size_t g = 0; g < L.inputs.size(); ++g)
 		{
-			const pl_tex t = m.Lookup(n, L.hook);
-			if (!t || t->params.w != w || t->params.h != h || m.MulOf(n, L.hook) != 1.0f) return 0;
-			ins.push_back(t);
+			const pl_tex t = m.LookupPrecomputed(L.inputs[g], pf->inputStageKeys[g], pf->inputIsHooked[g]);
+			if (!t || t->params.w != w || t->params.h != h ||
+				m.MulOfPrecomputed(L.inputs[g], pf->inputStageKeys[g], pf->inputIsHooked[g]) != 1.0f)
+				return 0;
+			m.scratchFusedIns.push_back(t);
 		}
 		pl_tex gate = nullptr;
-		if (!L.gate.empty() && !(gate = m.Lookup(L.gate, L.hook))) return 0;
-		const pl_fmt fmt = pl_find_named_fmt(m.gpu, m.fp16Storage || m.params.intermediate == TexFormat::Rgba16f ? "rgba16f" : "rgba32f");
-		std::vector<pl_tex> outs;
-		for (const std::string& o : L.outputs)
+		if (!L.gate.empty() && !(gate = m.LookupPrecomputed(L.gate, pf->gateStageKey, pf->gateIsHooked))) return 0;
+		if (!pf->format)
 		{
-			const pl_tex t = m.Texture(o, w, h, fmt, true);
+			if (error) *error = m.pkg.name + ": fused layer: texture creation failed";
+			return -1;
+		}
+		m.scratchFusedOuts.clear();
+		for (size_t o = 0; o < L.outputs.size(); ++o)
+		{
+			const pl_tex t = m.TextureByPoolKey(pf->outputPoolKeys[o], w, h, pf->format, true);
 			if (!t)
 			{
 				if (error) *error = m.pkg.name + ": fused layer: texture creation failed";
 				return -1;
 			}
-			outs.push_back(t);
+			m.scratchFusedOuts.push_back(t);
 		}
-		std::vector<std::string> names;
-		names.reserve(ins.size() + outs.size() + 1);
-		std::vector<pl_shader_desc> descs;
-		for (size_t g = 0; g < ins.size(); ++g)
-		{
-			names.push_back("NFI" + std::to_string(g) + "_raw");
-			descs.push_back(VpvGpu::Sampled(names.back().c_str(), ins[g]));
-		}
+		m.scratchDescs.clear();
+		for (size_t g = 0; g < m.scratchFusedIns.size(); ++g)
+			m.scratchDescs.push_back(VpvGpu::Sampled(pf->inputDescNames[g].c_str(), m.scratchFusedIns[g]));
 		if (gate)
-			descs.push_back(VpvGpu::Sampled("NFG_raw", gate));
-		for (size_t o = 0; o < outs.size(); ++o)
-		{
-			names.push_back("NFO" + std::to_string(o));
-			descs.push_back(VpvGpu::Storage(names.back().c_str(), outs[o]));
-		}
+			m.scratchDescs.push_back(VpvGpu::Sampled("NFG_raw", gate));
+		for (size_t o = 0; o < m.scratchFusedOuts.size(); ++o)
+			m.scratchDescs.push_back(VpvGpu::Storage(pf->outputDescNames[o].c_str(), m.scratchFusedOuts[o]));
 		const int size[2] = { w, h };
 		pl_shader_var sv{};
 		sv.var = pl_var_ivec2("nf_size");
 		sv.data = size;
 		const VpvGpu::PassStatus st = VpvGpu::PassDetailed(dispatch, "VP fused conv layer", fs.glsl.c_str(), "hook();",
-			descs.data(), static_cast<int>(descs.size()), &sv, 1,
+			m.scratchDescs.data(), static_cast<int>(m.scratchDescs.size()), &sv, 1,
 			(w + fs.tileX - 1) / fs.tileX, (h + fs.tileY - 1) / fs.tileY,
 			fs.sharedBytes, fs.groupX, fs.groupY, static_cast<pl_timer>(timerPtr));
 		if (st != VpvGpu::PassStatus::Ok)
@@ -195,9 +465,9 @@ namespace VpNets
 					? ": fused layer dispatch failed" : ": fused layer refused by pl_shader_custom");
 			return -1;
 		}
-		for (size_t o = 0; o < outs.size(); ++o)
+		for (size_t o = 0; o < m.scratchFusedOuts.size(); ++o)
 		{
-			m.current[L.outputs[o]] = outs[o];
+			m.current[L.outputs[o]] = m.scratchFusedOuts[o];
 			m.currentMul[L.outputs[o]] = 1.0f;
 		}
 		return 1;
@@ -279,6 +549,7 @@ namespace VpNets
 		m.layers.clear();
 		m.fused.clear();
 		m.layerAt.clear();
+		m.preparedFused.clear();
 		m.fp16Storage = fusedFp16;
 		if (fusion && m.gpu->glsl.compute)
 		{
@@ -291,10 +562,130 @@ namespace VpNets
 				// than D3D11's 8 compute UAV slots.
 				if (!storable || fs.sharedBytes > m.gpu->glsl.max_shmem_size || L.outputs.size() > 8) continue;
 				m.layerAt[L.passes.front()] = m.layers.size();
+				Impl::PreparedFusedLayer pf;
+				pf.stageKey = "@stage:" + L.hook;
+				pf.inputStageKeys.reserve(L.inputs.size());
+				pf.inputIsHooked.reserve(L.inputs.size());
+				pf.inputDescNames.reserve(L.inputs.size());
+				for (size_t g = 0; g < L.inputs.size(); ++g)
+				{
+					const bool isHooked = (L.inputs[g] == "HOOKED");
+					pf.inputIsHooked.push_back(isHooked);
+					pf.inputStageKeys.push_back(isHooked ? pf.stageKey : ("@stage:" + L.inputs[g]));
+					pf.inputDescNames.push_back("NFI" + std::to_string(g) + "_raw");
+				}
+				pf.outputDescNames.reserve(L.outputs.size());
+				pf.outputPoolKeys.reserve(L.outputs.size());
+				for (size_t o = 0; o < L.outputs.size(); ++o)
+				{
+					pf.outputDescNames.push_back("NFO" + std::to_string(o));
+					pf.outputPoolKeys.push_back(L.outputs[o] + "#storage");
+				}
+				if (!L.gate.empty())
+				{
+					pf.gateIsHooked = (L.gate == "HOOKED");
+					pf.gateStageKey = pf.gateIsHooked ? pf.stageKey : ("@stage:" + L.gate);
+				}
+				if (!L.width.empty())
+				{
+					pf.widthExpr = PreparseSizeExpr(L.width, L.hook);
+					pf.heightExpr = PreparseSizeExpr(L.height, L.hook);
+				}
+				pf.format = store;
 				m.layers.push_back(L);
-				m.fused.push_back(fs);
+				m.fused.push_back(std::move(fs));
+				m.preparedFused.push_back(std::move(pf));
 			}
 		}
+		// Precompute per-pass binding descriptors, param masks, RPN size ASTs, and static macro
+		// template pieces ONCE in Prepare() (after the tanh body rewrite above) so steady-state
+		// Run() does zero body scans, zero header template rebuilds, and minimal heap allocs.
+		const bool postKernel = m.pkg.contract.site == RunSite::PostKernelHook;
+		m.hookedName = postKernel ? "SCALER_OUT" : "HOOKED";
+		m.scaledOutputBody = "color = hook() * " + VpvGpu::Num(m.params.outputScale) + ";";
+		m.stageBinds.clear();
+		m.preparedPasses.clear();
+		m.preparedPasses.reserve(m.pkg.passes.size());
+		size_t maxDescs = 2;
+		size_t maxBinds = 0;
+		for (size_t i = 0; i < m.pkg.passes.size(); ++i)
+		{
+			const NetPass& pass = m.pkg.passes[i];
+			const bool isLast = i + 1 == m.pkg.passes.size();
+			const std::string stageKey = "@stage:" + pass.hook;
+			bool seenStage = false;
+			for (const Impl::StageBind& sb : m.stageBinds)
+				if (sb.stageKey == stageKey) { seenStage = true; break; }
+			if (!seenStage)
+			{
+				Impl::StageBind sb;
+				sb.hook = pass.hook;
+				sb.stageKey = stageKey;
+				sb.srcName = pass.hook == "SCALER_SRC" ? "SCALER_SRC" : m.hookedName;
+				m.stageBinds.push_back(std::move(sb));
+			}
+			Impl::PreparedPass pp;
+			pp.stageKey = stageKey;
+			const std::string baseKey = pass.save.empty()
+				? ("@out:" + pass.hook + (isLast ? std::string() : "#" + std::to_string(i)))
+				: pass.save;
+			pp.poolKey = baseKey + (pass.IsCompute() ? "#storage" : "#render");
+			pp.bindRawNames.reserve(pass.binds.size());
+			pp.bindStageKeys.reserve(pass.binds.size());
+			pp.bindIsHooked.reserve(pass.binds.size());
+			pp.bindUsesTex.reserve(pass.binds.size());
+			pp.headerParts.reserve(pass.binds.size() + 1);
+			std::string cur = pass.IsCompute()
+				? "#define VPNN_POS ((vec2(gl_GlobalInvocationID.xy) + vec2(0.5)) / vpnn_out_size)\n"
+				: "#define VPNN_POS (gl_FragCoord.xy / vpnn_out_size)\n";
+			for (const std::string& b : pass.binds)
+			{
+				pp.bindRawNames.push_back(b + "_raw");
+				const bool isHooked = (b == "HOOKED");
+				pp.bindIsHooked.push_back(isHooked);
+				pp.bindStageKeys.push_back(isHooked ? stageKey : ("@stage:" + b));
+				pp.bindUsesTex.push_back(pass.body.find(b + "_tex(") != std::string::npos);
+				cur += "#define " + b + "_pos VPNN_POS\n";
+				cur += "#define " + b + "_size vec2(textureSize(" + b + "_raw, 0))\n";
+				cur += "#define " + b + "_pt (vec2(1.0) / " + b + "_size)\n";
+				cur += "#define " + b + "_mul ";
+				pp.headerParts.push_back(std::move(cur));
+				cur = "\n";
+				cur += "#define " + b + "_tex(pos) (" + b + "_mul * textureLod(" + b + "_raw, pos, 0.0))\n";
+				cur += "#define " + b + "_texOff(off) " + b + "_tex(" + b + "_pos + " + b + "_pt * vec2(off))\n";
+			}
+			cur += pass.body;
+			pp.headerParts.push_back(std::move(cur));
+			for (size_t k = 0; k < m.pkg.params.size(); ++k)
+			{
+				if (pass.body.find(m.pkg.params[k].name) != std::string::npos)
+					pp.usedParamIndices.push_back(k);
+			}
+			if (!pass.width.empty())
+			{
+				pp.widthExpr = PreparseSizeExpr(pass.width, pass.hook);
+				pp.heightExpr = PreparseSizeExpr(pass.height, pass.hook);
+			}
+			pp.format = m.PassFormat(pass, isLast);
+			maxBinds = (std::max)(maxBinds, pass.binds.size());
+			maxDescs = (std::max)(maxDescs, pass.binds.size() + 1);
+			m.preparedPasses.push_back(std::move(pp));
+		}
+		size_t maxFusedIns = 0, maxFusedOuts = 0;
+		for (const ConvLayer& L : m.layers)
+		{
+			maxFusedIns = (std::max)(maxFusedIns, L.inputs.size());
+			maxFusedOuts = (std::max)(maxFusedOuts, L.outputs.size());
+			maxDescs = (std::max)(maxDescs, L.inputs.size() + L.outputs.size() + 1);
+		}
+		m.scratchFusedIns.reserve(maxFusedIns);
+		m.scratchFusedOuts.reserve(maxFusedOuts);
+		m.scratchDescs.reserve(maxDescs);
+		m.scratchVars.reserve(m.pkg.params.size() + 1);
+		m.scratchFvals.resize(m.pkg.params.size());
+		m.scratchIvals.resize(m.pkg.params.size());
+		m.scratchMuls.reserve(maxBinds);
+		m.scratchEvalStack.reserve(16);
 		for (size_t i = 0; i < pkg.passes.size(); ++i)
 			m.timers.push_back(pl_timer_create(m.gpu));   // may be null (no timer support): safe
 		m.prepared = true;
@@ -460,7 +851,6 @@ namespace VpNets
 
 		m.current.clear();
 		m.currentMul.clear();
-		const bool postKernel = m.pkg.contract.site == RunSite::PostKernelHook;
 		for (const auto& kv : in.textures)
 			if (kv.second.Valid())
 			{
@@ -515,22 +905,21 @@ namespace VpNets
 				m.current[kv.first] = t;
 				m.currentMul[kv.first] = kv.second.mul;
 			}
-		const std::string hookedName = postKernel ? "SCALER_OUT" : "HOOKED";
-		for (const NetPass& p : m.pkg.passes)
+		for (const Impl::StageBind& sb : m.stageBinds)
 		{
-			const std::string src = p.hook == "SCALER_SRC" ? "SCALER_SRC" : hookedName;
-			const auto it = in.textures.find(src);
-			if (it == in.textures.end() || !m.current.count(src))
+			const auto it = in.textures.find(sb.srcName);
+			const auto curIt = m.current.find(sb.srcName);
+			if (it == in.textures.end() || curIt == m.current.end())
 			{
-				if (error) *error = "no " + src + " texture for the hooked stage " + p.hook;
+				if (error) *error = "no " + sb.srcName + " texture for the hooked stage " + sb.hook;
 				return false;
 			}
-			m.current["@stage:" + p.hook] = m.current[src];
-			m.currentMul["@stage:" + p.hook] = it->second.mul;
+			m.current[sb.stageKey] = curIt->second;
+			m.currentMul[sb.stageKey] = it->second.mul;
 		}
 		if (res.neighbourFallback)
 		{
-			const pl_tex hooked = m.current[hookedName];
+			const pl_tex hooked = m.current[m.hookedName];
 			pl_fmt f = pl_find_named_fmt(m.gpu, FamilyName(m.params.intermediate, 2));
 			if (!f) f = pl_find_named_fmt(m.gpu, FamilyName(m.params.intermediate, 4));
 			if (!f)
@@ -558,7 +947,7 @@ namespace VpNets
 			m.current["VPNN_PREV"] = hooked;
 			m.current["VPNN_NEXT"] = hooked;
 			m.current["VPNN_MASK"] = m.zeroMask;
-			m.currentMul["VPNN_PREV"] = m.currentMul["VPNN_NEXT"] = m.currentMul[hookedName];
+			m.currentMul["VPNN_PREV"] = m.currentMul["VPNN_NEXT"] = m.currentMul[m.hookedName];
 			m.currentMul["VPNN_MASK"] = 1.0f;
 		}
 
@@ -577,112 +966,93 @@ namespace VpNets
 				// result 0: the layer's sizes do not allow fusion this frame; run the exported passes.
 			}
 			const NetPass& pass = m.pkg.passes[i];
+			Impl::PreparedPass& pp = m.preparedPasses[i];
 			const bool isLast = i + 1 == m.pkg.passes.size();
 			auto fail = [&](const std::string& why)
 			{
 				if (error) *error = m.pkg.name + ": pass " + std::to_string(i) + " '" + pass.desc + "': " + why;
 				return false;
 			};
-			const pl_tex hooked = m.Lookup("HOOKED", pass.hook);
+			const auto hookedIt = m.current.find(pp.stageKey);
+			const pl_tex hooked = hookedIt == m.current.end() ? nullptr : hookedIt->second;
 			if (!hooked) return fail("hooked stage " + pass.hook + " not bound");
 			int w = hooked->params.w, h = hooked->params.h;
 			if (!pass.width.empty())
 			{
-				auto lookup = [&](const std::string& n, char wh, int& v)
-				{
-					const pl_tex t = m.Lookup(n, pass.hook);
-					if (!t) return false;
-					v = wh == 'w' ? t->params.w : t->params.h;
-					return true;
-				};
 				std::string err;
-				if (!EvalSizeExpr(pass.width, lookup, w, &err) || !EvalSizeExpr(pass.height, lookup, h, &err)) return fail(err);
+				if (!m.EvalSize(pp.widthExpr, pass.width, pass.hook, w, &err) ||
+					!m.EvalSize(pp.heightExpr, pass.height, pass.hook, h, &err))
+					return fail(err);
 			}
 			if (w <= 0 || h <= 0 || static_cast<uint32_t>(w) > m.gpu->limits.max_tex_2d_dim || static_cast<uint32_t>(h) > m.gpu->limits.max_tex_2d_dim) return fail("unsupported pass size");
-			const pl_fmt fmt = m.PassFormat(pass, isLast);
-			if (!fmt) return fail("no usable texture format for this pass");
-			const std::string key = pass.save.empty() ? "@out:" + pass.hook + (isLast ? "" : "#" + std::to_string(i)) : pass.save;
-			const pl_tex target = m.Texture(key, w, h, fmt, pass.IsCompute());
+			if (!pp.format) return fail("no usable texture format for this pass");
+			const pl_tex target = m.TextureByPoolKey(pp.poolKey, w, h, pp.format, pass.IsCompute());
 			if (!target) return fail("texture creation failed");
 
-			// Descriptors (inputs), variables (out size, labels) and the mpv macros.
-			std::vector<pl_shader_desc> descs;
-			std::vector<std::string> names;          // keep the strings alive for the descriptors
-			names.reserve(pass.binds.size() + 2);
-			std::string header;
-			header += pass.IsCompute() ? "#define VPNN_POS ((vec2(gl_GlobalInvocationID.xy) + vec2(0.5)) / vpnn_out_size)\n"
-				: "#define VPNN_POS (gl_FragCoord.xy / vpnn_out_size)\n";
-			for (const std::string& b : pass.binds)
+			// Descriptors (inputs), variables (out size, labels) and mul-keyed cached mpv macros.
+			m.scratchDescs.clear();
+			m.scratchMuls.clear();
+			for (size_t j = 0; j < pass.binds.size(); ++j)
 			{
-				const pl_tex t = m.Lookup(b, pass.hook);
+				const std::string& b = pass.binds[j];
+				const pl_tex t = m.LookupPrecomputed(b, pp.bindStageKeys[j], pp.bindIsHooked[j]);
 				if (!t) return fail("texture " + b + " not bound");
 				const bool filterable = (t->params.format->caps & PL_FMT_CAP_LINEAR) != 0;
-				if (!filterable && pass.body.find(b + "_tex(") != std::string::npos)
+				if (!filterable && pp.bindUsesTex[j])
 					return fail(b + " is sampled bilinearly (" + b + "_tex) but its format is not linear-filterable");
-				names.push_back(b + "_raw");
-				descs.push_back(VpvGpu::Sampled(names.back().c_str(), t, filterable));
-				const float mul = m.MulOf(b, pass.hook);
-				header += "#define " + b + "_pos VPNN_POS\n";
-				header += "#define " + b + "_size vec2(textureSize(" + b + "_raw, 0))\n";
-				header += "#define " + b + "_pt (vec2(1.0) / " + b + "_size)\n";
-				header += "#define " + b + "_mul " + VpvGpu::Num(mul) + "\n";
-				header += "#define " + b + "_tex(pos) (" + b + "_mul * textureLod(" + b + "_raw, pos, 0.0))\n";
-				header += "#define " + b + "_texOff(off) " + b + "_tex(" + b + "_pos + " + b + "_pt * vec2(off))\n";
+				m.scratchDescs.push_back(VpvGpu::Sampled(pp.bindRawNames[j].c_str(), t, filterable));
+				m.scratchMuls.push_back(m.MulOfPrecomputed(b, pp.bindStageKeys[j], pp.bindIsHooked[j]));
 			}
 			if (pass.IsCompute())
-				descs.push_back(VpvGpu::Storage("out_image", target));
-			std::vector<pl_shader_var> vars;
+				m.scratchDescs.push_back(VpvGpu::Storage("out_image", target));
+			m.scratchVars.clear();
 			const float outSize[2] = { static_cast<float>(w), static_cast<float>(h) };
 			pl_shader_var sv{};
 			sv.var = pl_var_vec2("vpnn_out_size");
 			sv.data = outSize;
-			vars.push_back(sv);
-			std::vector<float> fvals(m.pkg.params.size());
-			std::vector<int> ivals(m.pkg.params.size());
-			for (size_t k = 0; k < m.pkg.params.size(); ++k)
+			m.scratchVars.push_back(sv);
+			for (size_t k : pp.usedParamIndices)
 			{
 				const NetParam& prm = m.pkg.params[k];
-				if (pass.body.find(prm.name) == std::string::npos) continue;
 				const auto pv = in.params.find(prm.name);
 				const double val = pv != in.params.end() ? pv->second : prm.defaultValue;
 				pl_shader_var v{};
 				if (prm.isInt)
 				{
-					ivals[k] = static_cast<int>(std::lround(val));
+					m.scratchIvals[k] = static_cast<int>(std::lround(val));
 					v.var = pl_var_int(prm.name.c_str());
-					v.data = &ivals[k];
+					v.data = &m.scratchIvals[k];
 				}
 				else
 				{
-					fvals[k] = static_cast<float>(val);
+					m.scratchFvals[k] = static_cast<float>(val);
 					v.var = pl_var_float(prm.name.c_str());
-					v.data = &fvals[k];
+					v.data = &m.scratchFvals[k];
 				}
-				vars.push_back(v);
+				m.scratchVars.push_back(v);
 			}
-			const std::string fullHeader = header + pass.body;
 			if (isLast && m.params.outputScale != 1.0f && pass.IsCompute())
 				return fail("an output scale needs a fragment output pass");
-			const std::string scaledBody = "color = hook() * " + VpvGpu::Num(m.params.outputScale) + ";";
+			const std::string& fullHeader = pp.FullHeader(m.scratchMuls);
 			const VpvGpu::PassStatus st = pass.IsCompute()
 				? VpvGpu::PassDetailed(dispatch, pass.desc.c_str(), fullHeader.c_str(), "hook();",
-					descs.data(), static_cast<int>(descs.size()), vars.data(), static_cast<int>(vars.size()),
+					m.scratchDescs.data(), static_cast<int>(m.scratchDescs.size()), m.scratchVars.data(), static_cast<int>(m.scratchVars.size()),
 					(w + pass.computeX - 1) / pass.computeX, (h + pass.computeY - 1) / pass.computeY,
 					0, pass.computeX, pass.computeY, m.timers[i], w, h)
 				: VpvGpu::PassFragmentDetailed(dispatch, target, pass.desc.c_str(), fullHeader.c_str(),
-					(isLast && m.params.outputScale != 1.0f) ? scaledBody.c_str() : "color = hook();",
-					descs.data(), static_cast<int>(descs.size()), vars.data(), static_cast<int>(vars.size()),
+					(isLast && m.params.outputScale != 1.0f) ? m.scaledOutputBody.c_str() : "color = hook();",
+					m.scratchDescs.data(), static_cast<int>(m.scratchDescs.size()), m.scratchVars.data(), static_cast<int>(m.scratchVars.size()),
 					m.timers[i]);
 			if (st == VpvGpu::PassStatus::BeginFailed) return fail("pl_dispatch_begin failed");
 			if (st == VpvGpu::PassStatus::ShaderRejected) return fail("pl_shader_custom refused the pass (compute or shared memory unsupported?)");
 			if (st != VpvGpu::PassStatus::Ok) return fail("dispatch failed (shader compile or execution)");
 			if (pass.save.empty())
 			{
-				m.current["@stage:" + pass.hook] = target;
-				m.currentMul["@stage:" + pass.hook] = 1.0f;
+				m.current[pp.stageKey] = target;
+				m.currentMul[pp.stageKey] = 1.0f;
 				if (isLast)
 				{
-					m.outputKey = "@stage:" + pass.hook;
+					m.outputKey = pp.stageKey;
 					m.current["@output"] = target;
 				}
 			}

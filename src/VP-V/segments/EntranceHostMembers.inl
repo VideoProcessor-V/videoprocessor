@@ -222,6 +222,12 @@ bool VpvHostAccess::ImplFn::RenderCrossfadeMix(
 	const pl_color_space* historyColor,
 	double weight)
 {
+	if (self.d3d11 && self.d3d11->gpu)
+	{
+		const double nowSeconds = std::chrono::duration<double>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
+		self.crossfadeMixer.TickIdle(self.d3d11->gpu, true, nowSeconds);
+	}
 	const pl_hook* late = self.extendedRangeHooks.LateRestore();
 	bool ok = self.crossfadeMixer.RenderFrom(self.renderer, self.d3d11->gpu, from, destination, parameters, late);
 	if (ok)
@@ -245,6 +251,8 @@ bool VpvHostAccess::ImplFn::RenderCrossfadeMix(
 		ok = self.temporalRenderer.Render(
 				self.renderer, to, destination, withMix, self.pictureProcessingEpoch, historyColor) &&
 			self.crossfadeMixer.Mixed() > before;
+		if (!ok)
+			self.crossfadeMixer.DiscardCaptured();
 	}
 	const int state = ok ? 1 : 0;
 	if (state != self.crossfadeMixLogged)
@@ -275,6 +283,13 @@ bool VpvHostAccess::DrawFrame(
 	if (s.pipelineSlots.OriginalPathway())
 		return s.temporalRenderer.Render(
 			s.renderer, source, destination, parameters, s.pictureProcessingEpoch);
+	const bool fadeActive = s.rebaseFade < 1.0;
+	if (s.vpvSettings.efficiencyFixes && s.d3d11 && s.d3d11->gpu && (fadeActive || s.crossfadeMixer.HasTextures()))
+	{
+		const double nowSeconds = std::chrono::duration<double>(
+			std::chrono::steady_clock::now().time_since_epoch()).count();
+		s.crossfadeMixer.TickIdle(s.d3d11->gpu, fadeActive, nowSeconds);
+	}
 	const uint64_t nextSourceSequence = s.dejudderNextSourceSequence;
 	s.outputFinish.OnDraw(parameters, s.dejudderMaskParamSet);
 	pl_frame destWithToast = destination;
