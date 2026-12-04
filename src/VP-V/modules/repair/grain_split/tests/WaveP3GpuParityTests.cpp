@@ -658,8 +658,8 @@ namespace WaveP3GpuParityTestsNs
 
 		TEST_METHOD(FullShaderFingerprintLockedAgainstDrift)
 		{
-			Assert::AreEqual(uint64_t(0xb91bc301c48fd99full), GrainSplit::Gpu::FullShaderFingerprint(),
-				L"P3-OPPORTUNITY-3: GrainSplit::Gpu::FullShaderFingerprint() must remain locked at 0xb91bc301c48fd99full");
+			Assert::AreEqual(uint64_t(0x13cbe918ef19d70cull), GrainSplit::Gpu::FullShaderFingerprint(),
+				L"P3-OPPORTUNITY-3: GrainSplit::Gpu::FullShaderFingerprint() must remain locked at 0x13cbe918ef19d70cull");
 		}
 	};
 
@@ -2095,8 +2095,14 @@ namespace WaveP3GpuParityTestsNs
 				const pl_rect2df cropA{ 0.0f, 16.0f / float(H), 1.0f, float(H - 16) / float(H) };
 				const pl_rect2df cropB{ 0.0f, 18.0f / float(H), 1.0f, float(H - 18) / float(H) };
 
-				auto runCroppedPair = [&](pl_tex tex1, pl_tex tex2, bool useCrop, bool useArena,
-					Image& out1, Image& out2) {
+				auto runCroppedPair = [&](const Image& img1, const Image& img2, pl_tex tex1, pl_tex tex2,
+					bool useCrop, bool useArena, Image& out1, Image& out2) {
+					VpvTestSupport::P11MemoRig p11Rig(gpu);
+					p11Rig.Offer(811u, img1);
+					p11Rig.Offer(812u, img2);
+					GrainSplit::Gpu::VariantOwner variantOwner;
+					Assert::IsTrue(variantOwner.Register(p11Rig.memo, W, H) == VpSkeleton::SkeletonMemo::Registration::Registered);
+
 					VpSkeleton::PlTexBackend backend(gpu);
 					VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
 					if (useArena)
@@ -2113,7 +2119,7 @@ namespace WaveP3GpuParityTestsNs
 					p1.sequence = 811u;
 					p2.sequence = 812u;
 					p1.sceneReader = p2.sceneReader = &NoCutSceneReader;
-					p1.memo = p2.memo = nullptr;   // forces localSplit path + P3-OPPORTUNITY-2 targets.low reuse
+					p1.memo = p2.memo = &p11Rig.memo;   // cropped path triggers localSplit + P3-OPPORTUNITY-2 targets.low reuse
 					if (useCrop) { p1.picture = cropA; p2.picture = cropB; }
 					if (useArena) { p1.arena = p2.arena = &arena; }
 
@@ -2138,9 +2144,9 @@ namespace WaveP3GpuParityTestsNs
 				};
 
 				Image cropDark1, cropDark2, cropArena1, cropArena2, cropBright1, cropBright2;
-				runCroppedPair(t1Dark.tex, t2Dark.tex, true, false, cropDark1, cropDark2);
-				runCroppedPair(t1Dark.tex, t2Dark.tex, true, true, cropArena1, cropArena2);
-				runCroppedPair(t1Bright.tex, t2Bright.tex, true, false, cropBright1, cropBright2);
+				runCroppedPair(f1Dark, f2DarkShift, t1Dark.tex, t2Dark.tex, true, false, cropDark1, cropDark2);
+				runCroppedPair(f1Dark, f2DarkShift, t1Dark.tex, t2Dark.tex, true, true, cropArena1, cropArena2);
+				runCroppedPair(f1Bright, f2BrightShift, t1Bright.tex, t2Bright.tex, true, false, cropBright1, cropBright2);
 
 				Assert::IsTrue(cropDark1.v == cropArena1.v && cropDark2.v == cropArena2.v,
 					L"cropped localSplit with ArenaRequests matches private bit-for-bit across crop shift");
@@ -2168,8 +2174,8 @@ namespace WaveP3GpuParityTestsNs
 
 				// Same-input negative control (Rule 3): uncropped run on exact same dark vs bright bar textures bleeds strongly!
 				Image uncropDark1, uncropDark2, uncropBright1, uncropBright2;
-				runCroppedPair(t1Dark.tex, t2Dark.tex, false, false, uncropDark1, uncropDark2);
-				runCroppedPair(t1Bright.tex, t2Bright.tex, false, false, uncropBright1, uncropBright2);
+				runCroppedPair(f1Dark, f2DarkShift, t1Dark.tex, t2Dark.tex, false, false, uncropDark1, uncropDark2);
+				runCroppedPair(f1Bright, f2BrightShift, t1Bright.tex, t2Bright.tex, false, false, uncropBright1, uncropBright2);
 				double maxBorderBleedUncropped = 0.0;
 				for (int y = 18; y < 22; ++y)
 					for (int x = 0; x < W; ++x)

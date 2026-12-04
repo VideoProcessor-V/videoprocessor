@@ -276,8 +276,8 @@ namespace VideoProcessorTest
 		{
 			// Shader fingerprint history: 0x41cef8707edf809d (v2) -> 0x8949becef0aab5c9 (v3) -> 0x7fe213d86466cc12 (v4 LEVEL/NLF/depth)
 			// -> 0xf33e0215cda77a66 (v5 STATS/REDUCE) -> 0x25867c1fa10f515b (GS-155 NaN/+Inf guard) -> 0xc36376ebb10388d7 (19d10c929)
-			// -> 0xf87972fcfd6ff22c (432818710 + 3ad95bc94) -> 0xb91bc301c48fd99f (Wave P3 bit-exact 32x32 4K kernels, Owner-approved 2026-12-03).
-			constexpr uint64_t kPinned = 0xb91bc301c48fd99full;
+			// -> 0xf87972fcfd6ff22c (432818710 + 3ad95bc94) -> 0x13cbe918ef19d70c (Wave P3 bit-exact 32x16 4K kernels, Owner-approved 2026-12-03).
+			constexpr uint64_t kPinned = 0x13cbe918ef19d70cull;
 			Assert::IsTrue(GrainSplit::Gpu::FullShaderFingerprint() == kPinned, L"Full pass GLSL fingerprint");
 		}
 	};

@@ -1206,11 +1206,11 @@ namespace WaveP3GpuVramKernelTestsNs
 				{
 					for (int x = 0; x < W1; ++x)
 					{
-						// Frequency sweep reaching ~0.35 cycles/pixel (well inside Nyquist 0.5, heavily attenuated by 2x2 box).
+						// Frequency sweep reaching ~0.46 cycles/pixel (inside Nyquist 0.5, heavily attenuated by 2x2 box).
 						const double u = static_cast<double>(x) / static_cast<double>(W1);
 						const double v = static_cast<double>(y) / static_cast<double>(H1);
-						const double phX = 2.0 * kPi * (4.0 * u + 9.0 * u * u);
-						const double phY = 2.0 * kPi * (4.0 * v + 9.0 * v * v);
+						const double phX = 2.0 * kPi * (10.0 * u + 10.0 * u * u);
+						const double phY = 2.0 * kPi * (10.0 * v + 10.0 * v * v);
 						orig[static_cast<size_t>(y) * static_cast<size_t>(W1) + static_cast<size_t>(x)] =
 							static_cast<float>(0.50 + 0.25 * std::cos(phX) * std::cos(phY));
 					}
