@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // Out-of-line implementations for TdV2ReferenceEngine.h.
+//
+// TABLE OF CONTENTS (canonical CPU ground-truth oracle for GPU <= 1e-3 code parity):
+//   - WarpCleanReference() & band decomposition helpers (Reference full-res + SC-05 RealTime half-res L/D3)
+//   - Motion gate, cell-moment Chan-Pebay accumulation, EB prior & active-set KxK solver
+//   - Spatial/edge-aware blend, 3-sigma Huber taper, Parseval & 8x8 DCT POCS bounds
+//   - Layer-4 TdGuardPort grain-retention guard, smooth guard, DPB/anchor carry & ProcessFrame() entry point
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
