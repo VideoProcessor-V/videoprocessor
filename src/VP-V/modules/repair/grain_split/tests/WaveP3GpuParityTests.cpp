@@ -2250,7 +2250,9 @@ namespace WaveP3GpuParityTestsNs
 
 		// Opus M-3 same-input GPU-vs-GPU control: prove P3-OPPORTUNITY-2 localSplit low-band reuse
 		// (R16_UNORM, canReuseLocalLow=true) matches TextureRestore's own fused MakeLow2 path
-		// (R32F, canReuseLocalLow=false) on the exact same cropA and cropB frames to <= 1e-3 codes (< 1e-6 norm).
+		// (R32F, canReuseLocalLow=false) on the exact same cropA and cropB frames within the derived
+		// R16_UNORM half-LSB quantization + float32 ULP bound ((0.5 / 64.0) + 1e-3 codes), while
+		// applying a non-trivial active-crop restoration delta.
 		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreLocalLowReuseMatchesFusedPathOnShiftedCrops)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -2346,6 +2348,9 @@ namespace WaveP3GpuParityTestsNs
 			};
 			const double diff1 = maxActiveDiff(reuse1, fused1, 16);
 			const double diff2 = maxActiveDiff(reuse2, fused2, 18);
+			const double activeDelta2 = maxActiveDiff(reuse2, f2DarkShift, 18);
+			Assert::IsTrue(activeDelta2 > 2.0,
+				Wide("cropB must apply non-trivial restoration delta (got " + std::to_string(activeDelta2) + " codes)").c_str());
 			// Both cropA and cropB must agree to R16_UNORM half-LSB output quantization (0.5 / 64 = 0.0078125 codes)
 			// plus 1e-3 float32 ULP margin (since UNORM writes R16_UNORM while R32F writes unquantized float32),
 			// proving P3-OPPORTUNITY-2 localSplit low-band reuse is mathematically neutral vs non-reuse fused path.
