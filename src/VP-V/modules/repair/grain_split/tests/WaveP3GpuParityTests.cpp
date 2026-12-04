@@ -2152,17 +2152,45 @@ namespace WaveP3GpuParityTestsNs
 					L"cropped localSplit with ArenaRequests matches private bit-for-bit across crop shift");
 
 				// Compare both consecutive shifted crops against independent CPU TextureRestoreModel::Model
-				// (matches localSplit blockPx = TilePx(scale) = 16; P11CpuModel uses RegionEvidence::BlockSizeFor(H) = 8).
+				// over the active crop (using exact border-replicated input to mirror GPU PIC_LO/PIC_HI clamp,
+				// since Model::MakeLow2/ApplyGains are uncropped while GPU clamps low/apply to pic_bounds).
+				auto replicateCropBars = [&](const Image& src, int barPx) {
+					Image out = src;
+					for (int y = 0; y < barPx; ++y)
+						for (int x = 0; x < W; ++x)
+							out.at(x, y) = src.at(x, barPx);
+					for (int y = H - barPx; y < H; ++y)
+						for (int x = 0; x < W; ++x)
+							out.at(x, y) = src.at(x, H - barPx - 1);
+					return out;
+				};
+				auto assertActiveParityVsCpu = [&](const Image& gpuImg, const Image& cpuImg, int barPx, const char* label) {
+					double worst = 0.0;
+					int overHalf = 0;
+					size_t activeCount = 0;
+					for (int y = barPx; y < H - barPx; ++y)
+						for (int x = 0; x < W; ++x)
+						{
+							const double d = std::fabs(gpuImg.at(x, y) - cpuImg.at(x, y));
+							worst = (std::max)(worst, d);
+							if (d > 0.5) ++overHalf;
+							++activeCount;
+						}
+					Assert::IsTrue(worst <= 2.0,
+						Wide(std::string(label) + ": worst GPU vs Model diff=" + std::to_string(worst) + " codes").c_str());
+					Assert::IsTrue(overHalf <= static_cast<int>(activeCount / 1000u),
+						Wide(std::string(label) + ": >0.5-code pixels=" + std::to_string(overHalf)).c_str());
+				};
 				TextureRestoreModel::Model cpuCrop;
 				TextureRestore::Params cp1, cp2;
 				cp1.cap = cp2.cap = 1.8; cp1.colorDepth = cp2.colorDepth = 10; cp1.sourceHz = cp2.sourceHz = 24.0;
 				cp1.sequence = 811u; cp2.sequence = 812u;
 				cp1.sceneReader = cp2.sceneReader = &NoCutSceneReader;
 				cp1.picture = cropA; cp2.picture = cropB;
-				const Image cpu1 = cpuCrop.Frame(f1Dark, cp1);
-				const Image cpu2 = cpuCrop.Frame(f2DarkShift, cp2);
-				assertParityVsCpu(cropDark1, cpu1, "cropped localSplit frame 1 (cropA)");
-				assertParityVsCpu(cropDark2, cpu2, "cropped localSplit frame 2 (cropB shifted 2px)");
+				const Image cpu1 = cpuCrop.Frame(replicateCropBars(f1Dark, 16), cp1);
+				const Image cpu2 = cpuCrop.Frame(replicateCropBars(f2DarkShift, 18), cp2);
+				assertActiveParityVsCpu(cropDark1, cpu1, 16, "cropped localSplit frame 1 (cropA)");
+				assertActiveParityVsCpu(cropDark2, cpu2, 18, "cropped localSplit frame 2 (cropB shifted 2px)");
 
 				// Verify ZERO bar bleed across active crop boundary (dark bar 64 vs bright bar 880).
 				double maxBorderBleedCropped = 0.0;
