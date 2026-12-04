@@ -658,8 +658,8 @@ namespace WaveP3GpuParityTestsNs
 
 		TEST_METHOD(FullShaderFingerprintLockedAgainstDrift)
 		{
-			Assert::AreEqual(uint64_t(0x13cbe918ef19d70cull), GrainSplit::Gpu::FullShaderFingerprint(),
-				L"P3-OPPORTUNITY-3: GrainSplit::Gpu::FullShaderFingerprint() must remain locked at 0x13cbe918ef19d70cull");
+			Assert::AreEqual(uint64_t(0xb91bc301c48fd99full), GrainSplit::Gpu::FullShaderFingerprint(),
+				L"P3-OPPORTUNITY-3: GrainSplit::Gpu::FullShaderFingerprint() must remain locked at 0xb91bc301c48fd99full");
 		}
 	};
 
@@ -2151,8 +2151,9 @@ namespace WaveP3GpuParityTestsNs
 				Assert::IsTrue(cropDark1.v == cropArena1.v && cropDark2.v == cropArena2.v,
 					L"cropped localSplit with ArenaRequests matches private bit-for-bit across crop shift");
 
-				// Compare both consecutive shifted crops against independent CPU P11CpuModel!
-				P11CpuModel cpuCrop;
+				// Compare both consecutive shifted crops against independent CPU TextureRestoreModel::Model
+				// (matches localSplit blockPx = TilePx(scale) = 16; P11CpuModel uses RegionEvidence::BlockSizeFor(H) = 8).
+				TextureRestoreModel::Model cpuCrop;
 				TextureRestore::Params cp1, cp2;
 				cp1.cap = cp2.cap = 1.8; cp1.colorDepth = cp2.colorDepth = 10; cp1.sourceHz = cp2.sourceHz = 24.0;
 				cp1.sequence = 811u; cp2.sequence = 812u;

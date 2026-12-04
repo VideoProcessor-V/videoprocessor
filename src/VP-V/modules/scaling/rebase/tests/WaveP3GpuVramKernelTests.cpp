@@ -1212,7 +1212,7 @@ namespace WaveP3GpuVramKernelTestsNs
 						const double phX = 2.0 * kPi * (10.0 * u + 10.0 * u * u);
 						const double phY = 2.0 * kPi * (10.0 * v + 10.0 * v * v);
 						orig[static_cast<size_t>(y) * static_cast<size_t>(W1) + static_cast<size_t>(x)] =
-							static_cast<float>(0.50 + 0.25 * std::cos(phX) * std::cos(phY));
+							static_cast<float>(0.50 + 0.35 * std::cos(phX) * std::cos(phY));
 					}
 				}
 				const std::vector<float> up = CpuSeparableUpscale2x(lanczos4, orig, W1, H1);
