@@ -242,6 +242,7 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 			queuedFrame.enqueueQpc = PerformanceCounterNow();
 
 			VpvQueuedFrameMeta meta;
+			meta.callbackQpc = callbackQpc;
 			meta.arrivalQpc = arrivalQpc;
 			meta.arrivalIsFrameStart = false;
 			meta.gapBefore = timing.discontinuity || droppedBeforeNew || repeatDropGap;

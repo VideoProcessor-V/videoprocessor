@@ -1462,6 +1462,7 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 		meta = rs.m_pendingIngressMeta;
 		rs.m_hasPendingIngressMeta = false;
 	}
+	meta.callbackQpc = queued.callbackQpc;
 	rs.m_frameMeta[queued.sourceSequence] = meta;
 	ImplState* s = rs.FindImpl();
 	if (!s)
@@ -1788,20 +1789,23 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 void VpvHostAccess::OnFrameDequeued(
 	LibplaceboVideoRenderer& r,
 	const void* statePtr,
+	const VideoFrame& frame,
 	uint64_t sourceSequence,
-	uint64_t frameGeneration,
-	bool discontinuity)
+	uint64_t frameGeneration)
 {
 	const bool originalPathway = OriginalPathwayOf(r);
 	if (originalPathway)
 		return;
 	const auto& state = *static_cast<const VideoStateComPtr*>(statePtr);
+	const bool discontinuity = frame.IsSourceDiscontinuity();
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	rs.m_fileSlotGate.Notify();
 	ImplState* s = rs.FindImpl();
 	if (!s)
 		return;
 	s->ownerRenderer = &r;
+	s->currentSourceSequence = sourceSequence;
+	s->currentFrameGeneration = frameGeneration;
 
 	VpvQueuedFrameMeta dequeuedMeta;
 	{
@@ -1819,46 +1823,217 @@ void VpvHostAccess::OnFrameDequeued(
 			r.m_frameQueue.front().sourceSequence == sourceSequence;
 		s->dejudderNextConvertedPayload.reset();
 		s->dejudderNextSourceSequence = 0;
+		s->dejudderNextPts = 0.0;
 		s->dejudderAheadPayload.reset();
 		s->dejudderAheadPayloadSequence = 0;
 		s->vpFillNextSequence = 0;
 		s->vpFillGapFrames = 0;
 		s->vpGapFillStandalone = false;
-		if (!dequeuedMeta.fileMotionOff)
+
+		auto metaOf = [&rs](uint64_t seq) -> const VpvQueuedFrameMeta* {
+			const auto found = rs.m_frameMeta.find(seq);
+			return found != rs.m_frameMeta.end() ? &found->second : nullptr;
+		};
+		if (!r.m_frameQueue.empty() && !dequeuedMeta.fileMotionOff)
 		{
-			for (const auto& entry : r.m_frameQueue)
+			const VpvQueuedFrameMeta* const frontMeta = metaOf(r.m_frameQueue.front().sourceSequence);
+			const bool frontMotionOff = frontMeta && frontMeta->fileMotionOff;
+			if (!frontMotionOff)
 			{
-				if (entry.generation != frameGeneration || entry.cadenceRepeat)
-					continue;
-				if (entry.sourceSequence <= sourceSequence)
-					continue;
-				if (!s->dejudderNextConvertedPayload)
-				{
-					if (entry.converted && VpvLvrUtil::SameDejudderVideoState(state, entry.state))
+				LARGE_INTEGER qpcFrequencyPair{};
+				const bool qpcKnown =
+					QueryPerformanceFrequency(&qpcFrequencyPair) && qpcFrequencyPair.QuadPart > 0;
+				const double measuredHz = r.m_measuredFrameRate.load(std::memory_order_relaxed);
+				const double pairRateHz = dequeuedMeta.filmHz > 0.0 ? dequeuedMeta.filmHz :
+					measuredHz > 0.0 ? measuredHz :
+					(state && state->displayMode ? state->displayMode->RefreshRateHz() : 0.0);
+				auto frameTime = [&](uint64_t seq, double filmHz, bool isFileFrame,
+					int64_t arrival, const VideoFrame& f) -> double {
+					if ((filmHz > 0.0 || isFileFrame) && arrival > 0 && qpcKnown)
+						return static_cast<double>(arrival) / static_cast<double>(qpcFrequencyPair.QuadPart);
+					if (r.m_timingClock && r.m_timingClock->TimingClockTicksPerSecond() > 0)
 					{
-						s->dejudderNextConvertedPayload = entry.converted;
-						s->dejudderNextSourceSequence = entry.sourceSequence;
+						return static_cast<double>(f.GetTimingTimestamp()) /
+							static_cast<double>(r.m_timingClock->TimingClockTicksPerSecond());
 					}
-					else
+					return pairRateHz > 0.0 ? static_cast<double>(seq) / pairRateHz : 0.0;
+				};
+				const bool interpolatingNow = s->interpolating;
+				const bool frontFilmUpdate = frontMeta && frontMeta->filmUpdate;
+				const bool frontGapBefore = frontMeta && frontMeta->gapBefore;
+				const VpvQueuedFrameMeta* const secondMeta =
+					r.m_frameQueue.size() >= 2 ? metaOf(r.m_frameQueue[1].sourceSequence) : nullptr;
+				const bool secondFilmUpdate = secondMeta && secondMeta->filmUpdate;
+				const bool skipUpdate = interpolatingNow && frontFilmUpdate &&
+					r.m_frameQueue.size() >= 2 && !frontGapBefore && !secondFilmUpdate;
+				const auto& next = skipUpdate ? r.m_frameQueue[1] : r.m_frameQueue.front();
+				const VpvQueuedFrameMeta* const nextMeta = skipUpdate ? secondMeta : frontMeta;
+				const double nextFilmHz = nextMeta ? nextMeta->filmHz : 0.0;
+				const int64_t nextArrivalQpc = nextMeta ? nextMeta->arrivalQpc : 0;
+				const bool nextFileFrame = nextMeta && nextMeta->fileFrame;
+				const bool nextGapBefore = nextMeta && nextMeta->gapBefore;
+				const uint32_t nextGapFrames = nextMeta ? nextMeta->gapFrames : 0;
+				const bool nextFilmUpdate = nextMeta && nextMeta->filmUpdate;
+				const bool nextFileMotionOff = nextMeta && nextMeta->fileMotionOff;
+
+				const double timeA = frameTime(
+					sourceSequence, dequeuedMeta.filmHz, dequeuedMeta.fileFrame,
+					dequeuedMeta.arrivalQpc, frame);
+				const double timeB = frameTime(
+					next.sourceSequence, nextFilmHz, nextFileFrame, nextArrivalQpc, next.frame);
+				const int maxSpan = InterpolationTimeline::MaxPairSpanFrames(
+					pairRateHz, s->TimelineDisplayHz(), s->vpvSettings.generalRateFixes);
+				const bool spanOk = pairRateHz > 0.0 && timeA > 0.0 && timeB > timeA &&
+					timeB - timeA <= (maxSpan + 0.25) / pairRateHz;
+				const bool fillGap = InterpolationTimeline::GapFillPair(
+					nextGapBefore, s->vpvSettings.interpolationFillGaps, nextGapFrames, spanOk,
+					s->lowLatencyQueueActive.load(std::memory_order_acquire), maxSpan);
+				const bool gapFillStandalone =
+					InterpolationTimeline::GapFillStandalone(fillGap, interpolatingNow);
+				const bool timeAFromQpc = (dequeuedMeta.filmHz > 0.0 || dequeuedMeta.fileFrame) &&
+					dequeuedMeta.arrivalQpc > 0 && qpcKnown;
+				const bool timeBFromQpc = (nextFilmHz > 0.0 || nextFileFrame) &&
+					nextArrivalQpc > 0 && qpcKnown;
+				const bool adjacentOk = fillGap || !s->vpvSettings.timingContinuityFixes ||
+					CaptureTimestampGap::AdjacentPairTimes(
+						timeA, timeAFromQpc, timeB, timeBFromQpc, pairRateHz);
+
+				if (!nextFileMotionOff &&
+					next.generation == frameGeneration && !next.cadenceRepeat &&
+					(!nextGapBefore || fillGap) && !nextFilmUpdate &&
+					(!skipUpdate || spanOk) && adjacentOk &&
+					next.sourceSequence != sourceSequence && next.converted &&
+					VpvLvrUtil::SameDejudderVideoState(state, next.state))
+				{
+					s->dejudderNextConvertedPayload = next.converted;
+					s->dejudderNextSourceSequence = next.sourceSequence;
+					s->dejudderNextPts = timeB;
+					s->vpFillNextSequence = (fillGap || skipUpdate) ? next.sourceSequence : 0;
+					s->vpFillMaxSpan = maxSpan;
+					s->vpFillGapFrames = fillGap ? nextGapFrames : 0;
+					s->vpGapFillStandalone = gapFillStandalone;
+					if (fillGap && ++s->vpGapPairs <= 20)
 					{
-						break;
+						DebugLog::Log(
+							"Interpolation: gap pair across %u missed frame(s) (interpolation_fill_gaps)",
+							static_cast<unsigned>(nextGapFrames));
 					}
 				}
-				else if (!s->dejudderAheadPayload)
+				else if (nextGapBefore && s->vpvSettings.interpolationFillGaps &&
+					++s->vpGapPairsRefused <= 20)
 				{
-					if (entry.converted && VpvLvrUtil::SameDejudderVideoState(state, entry.state))
-					{
-						s->dejudderAheadPayload = entry.converted;
-						s->dejudderAheadPayloadSequence = entry.sourceSequence;
-					}
-					break;
+					DebugLog::Log(
+						"Interpolation: gap not paired (%u missed, span ok %d (%.1f ms at %.3f Hz), fill %d, "
+						"generation %d, repeat %d, update %d, adjacent %d, converted %d, same state %d, low latency %d)",
+						static_cast<unsigned>(nextGapFrames), spanOk ? 1 : 0, (timeB - timeA) * 1000.0, pairRateHz,
+						fillGap ? 1 : 0, next.generation == frameGeneration ? 1 : 0, next.cadenceRepeat ? 1 : 0,
+						nextFilmUpdate ? 1 : 0, adjacentOk ? 1 : 0, next.converted ? 1 : 0,
+						VpvLvrUtil::SameDejudderVideoState(state, next.state) ? 1 : 0,
+						s->lowLatencyQueueActive.load(std::memory_order_acquire) ? 1 : 0);
 				}
+			}
+		}
+
+		if (s->dejudderNextConvertedPayload && r.m_frameQueue.size() >= 2)
+		{
+			const auto& after = r.m_frameQueue[1];
+			const VpvQueuedFrameMeta* const afterMeta = metaOf(after.sourceSequence);
+			const bool afterGapBefore = afterMeta && afterMeta->gapBefore;
+			const bool afterFilmUpdate = afterMeta && afterMeta->filmUpdate;
+			const bool afterFileMotionOff = afterMeta && afterMeta->fileMotionOff;
+			const bool historyFixes = s->vpvSettings.motionHistoryFixes;
+			bool afterAdjacent = true;
+			if (historyFixes && after.converted && s->dejudderNextConvertedPayload)
+			{
+				LARGE_INTEGER qpcFrequencyAfter{};
+				const bool qpcKnownAfter =
+					QueryPerformanceFrequency(&qpcFrequencyAfter) && qpcFrequencyAfter.QuadPart > 0;
+				auto queuedTime = [&](
+					const LibplaceboVideoRenderer::QueuedFrame& q,
+					const VpvQueuedFrameMeta* m,
+					double fallbackRateHz) -> double {
+					if (m && (m->filmHz > 0.0 || m->fileFrame) && m->arrivalQpc > 0 && qpcKnownAfter)
+						return static_cast<double>(m->arrivalQpc) / static_cast<double>(qpcFrequencyAfter.QuadPart);
+					if (r.m_timingClock && r.m_timingClock->TimingClockTicksPerSecond() > 0)
+					{
+						return static_cast<double>(q.frame.GetTimingTimestamp()) /
+							static_cast<double>(r.m_timingClock->TimingClockTicksPerSecond());
+					}
+					return fallbackRateHz > 0.0 ? static_cast<double>(q.sourceSequence) / fallbackRateHz : 0.0;
+				};
+				const LibplaceboVideoRenderer::QueuedFrame* nextQueued = nullptr;
+				const VpvQueuedFrameMeta* nextQueuedMeta = nullptr;
+				for (size_t i = 0; i < r.m_frameQueue.size() && i < 2; ++i)
+				{
+					if (r.m_frameQueue[i].sourceSequence == s->dejudderNextSourceSequence)
+					{
+						nextQueued = &r.m_frameQueue[i];
+						nextQueuedMeta = metaOf(r.m_frameQueue[i].sourceSequence);
+					}
+				}
+				if (nextQueued && s->vpvSettings.timingContinuityFixes)
+				{
+					const double afterFilmHz = afterMeta ? afterMeta->filmHz : 0.0;
+					const double measuredHz = r.m_measuredFrameRate.load(std::memory_order_relaxed);
+					const double afterRateHz = afterFilmHz > 0.0 ? afterFilmHz :
+						measuredHz > 0.0 ? measuredHz :
+						(state && state->displayMode ? state->displayMode->RefreshRateHz() : 0.0);
+					const bool nextFromQpc = nextQueuedMeta &&
+						(nextQueuedMeta->filmHz > 0.0 || nextQueuedMeta->fileFrame) &&
+						nextQueuedMeta->arrivalQpc > 0 && qpcKnownAfter;
+					const bool afterFromQpc = afterMeta &&
+						(afterFilmHz > 0.0 || afterMeta->fileFrame) &&
+						afterMeta->arrivalQpc > 0 && qpcKnownAfter;
+					afterAdjacent = CaptureTimestampGap::AdjacentPairTimes(
+						queuedTime(*nextQueued, nextQueuedMeta, afterRateHz),
+						nextFromQpc,
+						queuedTime(after, afterMeta, afterRateHz),
+						afterFromQpc,
+						afterRateHz);
+				}
+				auto classifyDv = [&](const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload& p) {
+					const VideoFrameEncoding capEnc = Vpv::Capture::CaptureEncodingOf(p);
+					const VideoFrameEncoding enc = capEnc != VideoFrameEncoding::UNKNOWN
+						? capEnc
+						: (state ? state->videoFrameEncoding : VideoFrameEncoding::UNKNOWN);
+					const bool sdrFallbackRenders =
+						enc == VideoFrameEncoding::R210 ||
+						(s->vpvSettings.dvTunnelFixes &&
+							(enc == VideoFrameEncoding::R10b || enc == VideoFrameEncoding::R10l));
+					return DejudderPolicy::ClassifyDolbyVisionFrame(
+						p.dolby.valid,
+						p.dolby.requiresBlackFrame,
+						p.dolby.allowSdrFallback,
+						p.dolby.rgbBitAlignment == 1 || p.dolby.rgbBitAlignment == 2,
+						sdrFallbackRenders);
+				};
+				afterAdjacent = afterAdjacent && DejudderPolicy::DolbyVisionPairTrusted(
+					state && state->dolbyVisionTunnel,
+					classifyDv(*s->dejudderNextConvertedPayload),
+					classifyDv(*after.converted),
+					DejudderPolicy::DolbyVisionMatricesOf(s->dejudderNextConvertedPayload->dolby),
+					DejudderPolicy::DolbyVisionMatricesOf(after.converted->dolby),
+					true);
+			}
+			if (!afterFileMotionOff &&
+				after.generation == frameGeneration && !after.cadenceRepeat &&
+				!afterGapBefore && !afterFilmUpdate &&
+				after.sourceSequence != s->dejudderNextSourceSequence &&
+				after.sourceSequence != sourceSequence &&
+				after.converted && VpvLvrUtil::SameDejudderVideoState(state, after.state) &&
+				afterAdjacent)
+			{
+				s->dejudderAheadPayload = after.converted;
+				s->dejudderAheadPayloadSequence = after.sourceSequence;
 			}
 		}
 	}
 	rs.m_currentFrameMeta = dequeuedMeta;
+	s->currentCallbackQpc = dequeuedMeta.callbackQpc;
 	s->dejudderArrivalQpc = dequeuedMeta.arrivalQpc;
 	s->dejudderArrivalIsFrameStart = dequeuedMeta.arrivalIsFrameStart;
+	s->pulldownFilmHz = dequeuedMeta.filmHz;
+	s->fileFrameSource = dequeuedMeta.fileFrame;
 
 	RendererExtension::NotifyFrame(
 		RendererExtension::FramePhase::Begin,
@@ -1896,6 +2071,42 @@ void VpvHostAccess::OnFrameDequeued(
 }
 
 // VPV-GATED
+MotionConfig::Settings VpvHostAccess::ResolveMotionEngine(
+	LibplaceboVideoRenderer& r,
+	const MotionConfig::Settings& billMotion)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return billMotion;
+	RendererState& rs = VpvHostStore::RendererOf(r);
+	ImplState* s = rs.FindImpl();
+	if (!s)
+		return billMotion;
+	s->ownerRenderer = &r;
+	s->hasResolvedMotionSettings = false;
+	VpvLvrHelpers::ConsumePendingVpvSettingsLocked(*s);
+	if (s->pipelineSlots.OriginalPathway())
+		return billMotion;
+	s->resolvedMotionSettings = s->ResolveMotionEngine(rs.m_currentFrameMeta.fileMotionOff);
+	s->hasResolvedMotionSettings = true;
+	return s->resolvedMotionSettings;
+}
+
+// VPV-GATED
+MotionConfig::Settings VpvHostAccess::ResolvedMotionSettings(
+	const LibplaceboVideoRenderer& r,
+	const MotionConfig::Settings& billMotion)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return billMotion;
+	const ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
+	if (!s || !s->hasResolvedMotionSettings)
+		return billMotion;
+	return s->resolvedMotionSettings;
+}
+
+// VPV-GATED
 void VpvHostAccess::PlanOutputs(
 	LibplaceboVideoRenderer& r,
 	uint64_t sourceSequence,
@@ -1903,6 +2114,7 @@ void VpvHostAccess::PlanOutputs(
 	double captureRateHz,
 	const void* statePtr,
 	const VideoFrame& frame,
+	const void* convertedPayloadPtr,
 	size_t queueDepthAfterDequeue,
 	size_t desiredQueueDepth)
 {
@@ -1910,15 +2122,21 @@ void VpvHostAccess::PlanOutputs(
 	if (originalPathway)
 		return;
 	const auto& state = *static_cast<const VideoStateComPtr*>(statePtr);
+	const auto& convertedPayload =
+		*static_cast<const std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>*>(
+			convertedPayloadPtr);
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	ImplState* s = rs.FindImpl();
 	if (!s)
 		return;
 	s->ownerRenderer = &r;
+	s->currentSourceSequence = sourceSequence;
+	s->currentFrameGeneration = frameGeneration;
 	VpvLvrHelpers::ConsumePendingVpvSettingsLocked(*s);
 	if (s->pipelineSlots.OriginalPathway())
 		return;
 
+	s->ReleaseFallback("display repeat");
 	s->CheckRenderAheadChainDepthLocked();
 	const double signalHz = state && state->displayMode ? state->displayMode->RefreshRateHz() : 0.0;
 	const double contentHz = rs.m_currentFrameMeta.filmHz > 0.0 ?
@@ -1926,9 +2144,31 @@ void VpvHostAccess::PlanOutputs(
 	rs.UpdateQueueDelayHold(contentHz, signalHz > 0.0 ? signalHz : contentHz);
 	s->ApplyResyncLibplaceboFlush(sourceSequence);
 	s->currentFrameCounter = frame.GetCounter();
+	s->dejudderExtras.vpPlanInterlaced =
+		state && state->displayMode && state->displayMode->IsInterlaced();
+	const bool rawRgb = state && !state->dolbyVisionTunnel &&
+		s->vpvSettings.nativeRgbIngest &&
+		convertedPayload &&
+		Vpv::Capture::IsRaw(*convertedPayload) &&
+		GpuRgbUnpack::Supports(Vpv::Capture::RawEncodingOf(*convertedPayload));
+	const bool billNativeRgb = state && !state->dolbyVisionTunnel &&
+		r.m_videoConversionOverride == VideoConversionOverride::VIDEOCONVERSION_NONE &&
+		AlphaCanUseNativeRgbUpload(state->videoFrameEncoding);
+	const bool dvSdrFallback = state && state->dolbyVisionTunnel && convertedPayload &&
+		(DolbyVisionTunnelSdrPassthrough(state->videoFrameEncoding, convertedPayload->dolby) ||
+		 (s->vpvSettings.dvTunnelFixes &&
+		  DolbyVisionTunnelR10SdrPassthrough(state->videoFrameEncoding, convertedPayload->dolby)));
+	s->dejudderExtras.vpPlanNativeRgb = rawRgb || billNativeRgb || dvSdrFallback;
 
 	double rawPts = 0.0;
-	if (r.m_timingClock && r.m_timingClock->TimingClockTicksPerSecond() > 0)
+	LARGE_INTEGER qpcFreqFile{};
+	if (rs.m_currentFrameMeta.fileFrame && rs.m_currentFrameMeta.arrivalQpc > 0 &&
+		QueryPerformanceFrequency(&qpcFreqFile) && qpcFreqFile.QuadPart > 0)
+	{
+		rawPts = static_cast<double>(rs.m_currentFrameMeta.arrivalQpc) /
+			static_cast<double>(qpcFreqFile.QuadPart);
+	}
+	else if (r.m_timingClock && r.m_timingClock->TimingClockTicksPerSecond() > 0)
 	{
 		rawPts = static_cast<double>(frame.GetTimingTimestamp()) /
 			static_cast<double>(r.m_timingClock->TimingClockTicksPerSecond());
@@ -1938,14 +2178,14 @@ void VpvHostAccess::PlanOutputs(
 		rawPts = static_cast<double>(sourceSequence) / captureRateHz;
 	}
 
-	std::vector<double> plannedOutputs;
+	std::vector<double> plannedOutputs = s->temporalRenderer.outputs;
 	std::vector<double> plannedPhases;
 	RendererExtension::OutputPlan plan;
 	plan.seq = static_cast<int64_t>(sourceSequence);
 	plan.nextSeq = static_cast<int64_t>(s->dejudderNextSourceSequence);
 	plan.generation = static_cast<int64_t>(frameGeneration);
 	plan.ptsA = rawPts;
-	plan.ptsB = 0.0;
+	plan.ptsB = s->dejudderNextPts;
 	plan.filmHz = rs.m_currentFrameMeta.filmHz;
 	plan.captureHz = captureRateHz;
 	plan.arrivalQpc = rs.m_currentFrameMeta.arrivalQpc;
@@ -1959,10 +2199,100 @@ void VpvHostAccess::PlanOutputs(
 	plan.phases = &plannedPhases;
 	const bool planned = RendererExtension::PlanOutputs(s, plan);
 	s->NoteTimelinePlanned(planned);
+	if (s->vpTimelineActive)
+		s->temporalRenderer.outputs = std::move(plannedOutputs);
 	s->vpPlannedPhases = std::move(plannedPhases);
 	s->vpPlannedDrawIndex = 0;
-	if (s->vpTimelineActive && !s->vpPlannedPhases.empty())
-		s->vpOutputPhase = s->vpPlannedPhases.front();
+	s->vpOutputPhase = (s->vpTimelineActive && !s->vpPlannedPhases.empty())
+		? s->vpPlannedPhases.front()
+		: 0.0;
+}
+
+// VPV-GATED
+bool VpvHostAccess::VpSchedulesRefreshes(LibplaceboVideoRenderer& r)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return false;
+	ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
+	if (!s)
+		return false;
+	const bool schedules = s->vpTimelineActive ||
+		(s->dejudderReason == DejudderPolicy::Reason::Active && s->dejudderExtrasAllowed);
+	if (schedules)
+	{
+		s->EngageFallback(
+			"display repeat",
+			"present_every_vsync paused: VP's per-refresh timeline / de-judder extras schedule the refreshes");
+	}
+	else
+	{
+		s->ReleaseFallback("display repeat");
+	}
+	return schedules;
+}
+
+// VPV-GATED
+bool VpvHostAccess::TryPresentCalibrationPattern(LibplaceboVideoRenderer& r)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return false;
+	RendererState* rs = VpvHostStore::FindRenderer(&r);
+	ImplState* s = rs ? rs->FindImpl() : nullptr;
+	if (!s || !CalibrationLutHost::IsTakingOver(rs->m_calibrationPatternActive))
+		return false;
+	const auto takeOver = CalibrationLutHost::TakeOverPresentation(
+		rs->m_calibrationPatternActive,
+		{ r.m_queueMutex, r.m_stopRequested, r.m_queueChanged, s->renderMutex,
+		  [s]() { return s->PresentCalibrationPattern(); } });
+	return takeOver != CalibrationLutHost::TakeOver::NotTaking;
+}
+
+// VPV-GATED
+bool VpvHostAccess::WaitForDequeueLocked(
+	LibplaceboVideoRenderer& r,
+	std::unique_lock<std::mutex>& lock,
+	bool alreadyReady,
+	bool wakeOnCalibrationPattern)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return RendererState::WaitForDequeueBillFallback(r, lock, alreadyReady);
+	RendererState& rs = VpvHostStore::RendererOf(r);
+	const bool isPreviewSite = alreadyReady || r.m_previewWaiting;
+	if (isPreviewSite)
+	{
+		if (wakeOnCalibrationPattern &&
+			CalibrationLutHost::IsTakingOver(rs.m_calibrationPatternActive))
+		{
+			r.m_previewWaiting = false;
+			return true;
+		}
+		if (!alreadyReady)
+		{
+			r.m_queueChanged.wait(lock, [&r, &rs, wakeOnCalibrationPattern]()
+			{
+				return r.m_stopRequested || r.CanDequeueLocked() ||
+					(wakeOnCalibrationPattern &&
+						CalibrationLutHost::IsTakingOver(rs.m_calibrationPatternActive));
+			});
+		}
+	}
+	else
+	{
+		rs.WaitForDequeueLocked(lock, wakeOnCalibrationPattern);
+	}
+	if (r.m_stopRequested)
+		return false;
+	if ((wakeOnCalibrationPattern &&
+			CalibrationLutHost::IsTakingOver(rs.m_calibrationPatternActive)) ||
+		!r.CanDequeueLocked())
+	{
+		r.m_previewWaiting = false;
+		return true;
+	}
+	return false;
 }
 
 // VPV-GATED
@@ -2034,6 +2364,15 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 	ImplState* s = VpvHostStore::FindImpl(h);
 	if (!s)
 		return SceneDetectorResult{};
+	s->drawWidth = width;
+	s->drawHeight = height;
+	s->drawRowBytes = p010RowBytes;
+	s->drawSourceSequence = sourceSequence;
+	s->drawCadenceRepeat = cadenceRepeat;
+	s->drawUploadAttempted = false;
+	s->drawUploadReused = false;
+	s->drawUploadedRgbRaw = false;
+	s->drawNativeRgbUpload = false;
 	const auto& analysisSource = *static_cast<const AnalysisLumaSource*>(analysisSourcePtr);
 
 	auto& sa = s->vpv.sourceAnalysis;
@@ -2249,7 +2588,6 @@ int VpvHostAccess::TryUploadRawOrDv(
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
 		return 0;
-	(void)nativeRgbUpload;
 	const auto& convertedPayload =
 		*static_cast<const std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>*>(
 			convertedPayloadPtr);
@@ -2258,6 +2596,10 @@ int VpvHostAccess::TryUploadRawOrDv(
 			setIngressStatusFn(statusCtx, text);
 	};
 	ImplState& s = VpvHostStore::ImplOf(h);
+	s.drawUploadAttempted = true;
+	s.drawUploadReused = false;
+	s.drawUploadedRgbRaw = false;
+	s.drawNativeRgbUpload = nativeRgbUpload;
 	s.lastLossless422Upload = lossless422Upload;
 	s.dejudderDolbyVisionTunnel = state.dolbyVisionTunnel;
 
@@ -2265,6 +2607,12 @@ int VpvHostAccess::TryUploadRawOrDv(
 	const VpvDolbyVisionMetadata dvMeta = convertedPayload ?
 		Vpv::Capture::DvMetadataOf(*convertedPayload) : VpvDolbyVisionMetadata{};
 	s.dvStage.OnTunnelState(tunnelActive, convertedPayload ? &dvMeta : nullptr);
+
+	auto clearUploadedPlanes = [&s]() {
+		s.vpUploadedSequence = 0;
+		s.vpUploadedPlanes[0] = pl_plane{};
+		s.vpUploadedPlanes[1] = pl_plane{};
+	};
 
 	// Tunnel SDR passthrough repack (r210/R10b/R10l -> BGRA8) so libplacebo never endian-swaps 10-bit words.
 	const bool tunnelSdrRepack = tunnelRgbFallback &&
@@ -2316,23 +2664,135 @@ int VpvHostAccess::TryUploadRawOrDv(
 			if (pl_upload_plane(s.d3d11->gpu, &image.planes[0], &s.textures[0], &plane))
 			{
 				image.num_planes = 1;
+				image.planes[0].shift_x = 0.0f;
+				image.planes[0].shift_y = 0.0f;
+				image.planes[0].flipped = state.invertedVertical;
+				s.dejudderRgbLuma = nullptr;
 				setIngressStatus("Dolby Vision RGB tunnel (SDR passthrough, repacked BGRA8)");
 				return 1;
 			}
 			DebugLog::Log("VP-V tunnel SDR BGRA8 repack upload failed; aborting frame upload");
+			clearUploadedPlanes();
 			image.num_planes = 0;
 			return -1;
 		}
 		DebugLog::Log("VP-V tunnel SDR BGRA8 repack missing source frame; aborting frame upload");
+		clearUploadedPlanes();
 		image.num_planes = 0;
 		return -1;
 	}
+	if (tunnelRgbFallback)
+	{
+		clearUploadedPlanes();
+		return 0;
+	}
 
 	const bool payloadRaw = convertedPayload && Vpv::Capture::IsRaw(*convertedPayload);
-	if (!payloadRaw)
-		return 0;
+	const bool payloadDvRaw = convertedPayload && Vpv::Capture::DvTunnelRawOf(*convertedPayload);
 
-	// Native RGB raw GPU unpack (R12B / R12L / r210)
+	auto reportYcbcrIngress = [&]() {
+		if (lossless422Upload)
+		{
+			switch (state.videoFrameEncoding)
+			{
+			case VideoFrameEncoding::ARGB_8BIT:
+			case VideoFrameEncoding::BGRA_8BIT:
+			case VideoFrameEncoding::R210:
+			case VideoFrameEncoding::R10b:
+			case VideoFrameEncoding::R10l:
+				setIngressStatus(
+					std::string(payloadDvRaw
+						? "Dolby Vision RGB tunnel (12-bit 4:2:2, GPU unpack)"
+						: "Dolby Vision RGB tunnel (12-bit 4:2:2)") +
+					s.dvStage.IngressSuffix(dvMeta));
+				break;
+			case VideoFrameEncoding::P210:
+				setIngressStatus("P210 (native capture; no CPU repack)");
+				break;
+			case VideoFrameEncoding::V210:
+				setIngressStatus(payloadRaw ? "P210 (lossless v210 4:2:2, GPU unpack)" : "P210 (lossless v210 4:2:2)");
+				break;
+			case VideoFrameEncoding::HDYC:
+				setIngressStatus(payloadRaw ? "P210 (lossless HDYC 4:2:2, GPU unpack)" : "P210 (lossless HDYC 4:2:2)");
+				break;
+			default:
+				setIngressStatus(payloadRaw ? "P210 (lossless UYVY 4:2:2, GPU unpack)" : "P210 (lossless UYVY 4:2:2)");
+				break;
+			}
+		}
+		else if (state.videoFrameEncoding == VideoFrameEncoding::P010 && !s.fileFrameSource)
+		{
+			setIngressStatus("P010 (card capture; 10-bit 4:2:0; no CPU repack)");
+		}
+		else if (state.videoFrameEncoding == Vpv::FileEncoding::kNv12)
+		{
+			setIngressStatus("File NV12 (4:2:0 8-bit)");
+		}
+		else if (state.videoFrameEncoding == VideoFrameEncoding::P010)
+		{
+			setIngressStatus("File P010 (4:2:0 10-bit)");
+		}
+		else if (state.videoFrameEncoding == Vpv::FileEncoding::kP016)
+		{
+			setIngressStatus("File P016 (4:2:0 16-bit)");
+		}
+		else
+		{
+			setIngressStatus("P010 (source fallback)");
+		}
+	};
+
+	// Two-plane YCbCr / DV reuse (runs BEFORE Bill's P010/P210/converted and raw GPU unpack paths):
+	// 1. Stage B repeat / skipped-output reuse (vpUploadedPlanes);
+	// 2. efficiency_fixes next-frame plane handoff (TakeNextPlanes).
+	if (!nativeRgbUpload)
+	{
+		const bool reuseUpload = s.vpTimelineActive &&
+			s.drawSourceSequence != 0 &&
+			s.textures[0] && s.textures[1] &&
+			s.vpUploadedPlanes[0].texture == s.textures[0] &&
+			s.vpUploadedPlanes[1].texture == s.textures[1] &&
+			((s.drawCadenceRepeat &&
+			  s.vpUploadedSequence == s.drawSourceSequence &&
+			  s.vpUploadedGeneration == s.currentFrameGeneration) ||
+			 s.vpSkipOutput);
+		if (reuseUpload)
+		{
+			image.planes[0] = s.vpUploadedPlanes[0];
+			image.planes[1] = s.vpUploadedPlanes[1];
+			image.num_planes = 2;
+			++s.vpUploadsSaved;
+			s.drawUploadReused = true;
+			s.dejudderRgbLuma = nullptr;
+			reportYcbcrIngress();
+			return 1;
+		}
+		const int chromaHeight = lossless422Upload ? height : (height + 1) / 2;
+		const size_t p010RowBytes = static_cast<size_t>(width) * sizeof(uint16_t);
+		if (s.TakeNextPlanes(
+			convertedPayload,
+			s.drawSourceSequence,
+			width,
+			height,
+			chromaHeight,
+			p010RowBytes,
+			state.invertedVertical,
+			image.planes))
+		{
+			image.num_planes = 2;
+			s.dejudderRgbLuma = nullptr;
+			reportYcbcrIngress();
+			return 1;
+		}
+	}
+
+	if (!payloadRaw)
+	{
+		clearUploadedPlanes();
+		return 0;
+	}
+
+	// Native RGB raw GPU unpack (R12B / R12L / r210 / R10b / R10l / ARGB / BGRA)
 	const bool rgbRawFrame = !state.dolbyVisionTunnel &&
 		GpuRgbUnpack::Supports(Vpv::Capture::RawEncodingOf(*convertedPayload));
 	if (rgbRawFrame)
@@ -2346,6 +2806,7 @@ int VpvHostAccess::TryUploadRawOrDv(
 			s.rgbIngestLuma))
 		{
 			DebugLog::Log("VP-V native RGB raw GPU unpack failed; aborting frame upload");
+			clearUploadedPlanes();
 			image.num_planes = 0;
 			return -1;
 		}
@@ -2355,6 +2816,7 @@ int VpvHostAccess::TryUploadRawOrDv(
 		image.planes[0].component_mapping[0] = PL_CHANNEL_R;
 		image.planes[0].component_mapping[1] = PL_CHANNEL_G;
 		image.planes[0].component_mapping[2] = PL_CHANNEL_B;
+		image.planes[0].flipped = state.invertedVertical;
 		image.num_planes = 1;
 		const VideoFrameEncoding enc = Vpv::Capture::RawEncodingOf(*convertedPayload);
 		image.repr.sys = PL_COLOR_SYSTEM_RGB;
@@ -2364,15 +2826,20 @@ int VpvHostAccess::TryUploadRawOrDv(
 		image.repr.bits.sample_depth = 16;
 		image.repr.bits.color_depth = GpuRgbUnpack::ColorDepth(enc);
 		image.repr.bits.bit_shift = GpuRgbUnpack::BitShift(enc);
+		s.drawUploadedRgbRaw = true;
 		s.dejudderRgbLuma = s.rgbIngestLuma;
 		s.dejudderRgbBt2020 = state.colorspace == ColorSpace::BT_2020;
 		setIngressStatus("native RGB 4:4:4 (GPU unpack)");
 		return 1;
 	}
+	if (nativeRgbUpload)
+	{
+		clearUploadedPlanes();
+		return 0;
+	}
 
 	// Raw YCbCr (v210/UYVY/HDYC) or Dolby Vision tunnel GPU unpack
 	pl_tex planes[2] = { s.textures[0], s.textures[1] };
-	const bool payloadDvRaw = Vpv::Capture::DvTunnelRawOf(*convertedPayload);
 	const bool unpacked = payloadDvRaw ?
 		VpvImpl::UnpackDolbyVisionPayload(s, *convertedPayload, width, height, planes, true) :
 		s.UnpackRawPayload(*convertedPayload, width, height, planes, true);
@@ -2384,12 +2851,15 @@ int VpvHostAccess::TryUploadRawOrDv(
 		image.planes[0].texture = planes[0];
 		image.planes[0].components = 1;
 		image.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+		image.planes[0].flipped = state.invertedVertical;
 		image.planes[1] = pl_plane{};
 		image.planes[1].texture = planes[1];
 		image.planes[1].components = 2;
 		image.planes[1].component_mapping[0] = PL_CHANNEL_CB;
 		image.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+		image.planes[1].flipped = state.invertedVertical;
 		image.num_planes = 2;
+		s.dejudderRgbLuma = nullptr;
 		if (payloadDvRaw)
 		{
 			setIngressStatus(
@@ -2435,6 +2905,13 @@ int VpvHostAccess::TryUploadRawOrDv(
 			pl_upload_plane(s.d3d11->gpu, &image.planes[1], &s.textures[1], &uvData))
 		{
 			image.num_planes = 2;
+			image.planes[0].shift_x = 0.0f;
+			image.planes[0].shift_y = 0.0f;
+			image.planes[0].flipped = state.invertedVertical;
+			image.planes[1].shift_x = 0.0f;
+			image.planes[1].shift_y = 0.0f;
+			image.planes[1].flipped = state.invertedVertical;
+			s.dejudderRgbLuma = nullptr;
 			setIngressStatus(
 				std::string("Dolby Vision RGB tunnel (12-bit 4:2:2, CPU unpack fallback)") +
 				s.dvStage.IngressSuffix(dvMeta));
@@ -2442,6 +2919,7 @@ int VpvHostAccess::TryUploadRawOrDv(
 		}
 	}
 	DebugLog::Log("VP-V raw/DV GPU unpack failed; aborting frame upload");
+	clearUploadedPlanes();
 	image.num_planes = 0;
 	return -1;
 }
@@ -2460,6 +2938,11 @@ void VpvHostAccess::FinishUploadedImageRepr(
 	const auto& convertedPayload =
 		*static_cast<const std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>*>(
 			convertedPayloadPtr);
+	ImplState* s = VpvHostStore::FindImpl(h);
+	const VideoFrameSampleRange preOverrideSampleRange =
+		image.repr.levels == PL_COLOR_LEVELS_FULL
+			? VideoFrameSampleRange::FULL
+			: VideoFrameSampleRange::LIMITED;
 	if (tunnelRgbFallback &&
 		(state.videoFrameEncoding == VideoFrameEncoding::R210 ||
 		 state.videoFrameEncoding == VideoFrameEncoding::R10b ||
@@ -2468,33 +2951,32 @@ void VpvHostAccess::FinishUploadedImageRepr(
 		image.repr.bits.sample_depth = 8;
 		image.repr.bits.color_depth = 8;
 		image.repr.bits.bit_shift = 0;
-		return;
 	}
-	const bool nativeRgbUploaded = !state.dolbyVisionTunnel &&
-		image.repr.sys == PL_COLOR_SYSTEM_RGB;
-	const bool rgbRawUpload = !state.dolbyVisionTunnel &&
-		convertedPayload &&
-		Vpv::Capture::IsRaw(*convertedPayload) &&
-		GpuRgbUnpack::Supports(Vpv::Capture::RawEncodingOf(*convertedPayload));
-	if (rgbRawUpload)
+	else
 	{
-		const VideoFrameEncoding enc = Vpv::Capture::RawEncodingOf(*convertedPayload);
-		image.repr.sys = PL_COLOR_SYSTEM_RGB;
-		image.repr.levels = GpuRgbUnpack::FullRange(enc)
-			? PL_COLOR_LEVELS_FULL
-			: PL_COLOR_LEVELS_LIMITED;
-		image.repr.bits.sample_depth = 16;
-		image.repr.bits.color_depth = GpuRgbUnpack::ColorDepth(enc);
-		image.repr.bits.bit_shift = GpuRgbUnpack::BitShift(enc);
-	}
-	// source_range full / limited: honor the captured codes' range across all non-DV-tunnel
-	// formats whose uploaded picture still carries them (P010, P210, V210, UYVY, HDYC,
-	// native-RGB, and GPU-RGB-unpack). RGB converted on the CPU to 4:2:0 was converted with
-	// the format's range: leave untouched and log once.
-	if (!state.dolbyVisionTunnel)
-	{
-		ImplState* s = VpvHostStore::FindImpl(h);
-		if (s && !s->pipelineSlots.OriginalPathway() && s->vpvSettings.sourceRange != "auto")
+		const bool nativeRgbUploaded = !state.dolbyVisionTunnel &&
+			image.repr.sys == PL_COLOR_SYSTEM_RGB;
+		const bool rgbRawUpload = !state.dolbyVisionTunnel &&
+			convertedPayload &&
+			Vpv::Capture::IsRaw(*convertedPayload) &&
+			GpuRgbUnpack::Supports(Vpv::Capture::RawEncodingOf(*convertedPayload));
+		if (rgbRawUpload)
+		{
+			const VideoFrameEncoding enc = Vpv::Capture::RawEncodingOf(*convertedPayload);
+			image.repr.sys = PL_COLOR_SYSTEM_RGB;
+			image.repr.levels = GpuRgbUnpack::FullRange(enc)
+				? PL_COLOR_LEVELS_FULL
+				: PL_COLOR_LEVELS_LIMITED;
+			image.repr.bits.sample_depth = 16;
+			image.repr.bits.color_depth = GpuRgbUnpack::ColorDepth(enc);
+			image.repr.bits.bit_shift = GpuRgbUnpack::BitShift(enc);
+		}
+		// source_range full / limited: honor the captured codes' range across all non-DV-tunnel
+		// formats whose uploaded picture still carries them (P010, P210, V210, UYVY, HDYC,
+		// native-RGB, and GPU-RGB-unpack). RGB converted on the CPU to 4:2:0 was converted with
+		// the format's range: leave untouched and log once.
+		if (!state.dolbyVisionTunnel && s && !s->pipelineSlots.OriginalPathway() &&
+			s->vpvSettings.sourceRange != "auto")
 		{
 			const bool cpuRgb = !nativeRgbUploaded && !rgbRawUpload &&
 				GpuRgbUnpack::Supports(state.videoFrameEncoding);
@@ -2514,6 +2996,105 @@ void VpvHostAccess::FinishUploadedImageRepr(
 			}
 		}
 	}
+
+	if (!s || s->pipelineSlots.OriginalPathway() || !s->drawUploadAttempted)
+		return;
+	if (!s->drawUploadReused && !s->drawNativeRgbUpload && !s->drawUploadedRgbRaw &&
+		image.num_planes == 2)
+	{
+		s->vpUploadedPlanes[0] = image.planes[0];
+		s->vpUploadedPlanes[1] = image.planes[1];
+		s->vpUploadedSequence = s->drawSourceSequence;
+		s->vpUploadedGeneration = s->currentFrameGeneration;
+	}
+	const bool interlaced = state.displayMode && state.displayMode->IsInterlaced();
+	const double sourceHz = s->SourceRateHz(state);
+	if (s->drawUploadedRgbRaw && convertedPayload)
+	{
+		s->dejudderRgbLuma = s->rgbIngestLuma;
+		s->dejudderRgbBt2020 = state.colorspace == ColorSpace::BT_2020;
+		s->UpdateDejudderEstimate(
+			s->dejudderNextConvertedPayload, convertedPayload, convertedPayload->contract,
+			s->drawWidth, s->drawHeight, 0, 0, false, state.invertedVertical,
+			s->drawSourceSequence, s->drawCadenceRepeat, !s->vpvSettings.dejudderWarpRendered,
+			interlaced, sourceHz, s->dejudderNextSourceSequence);
+	}
+	else if (s->drawNativeRgbUpload)
+	{
+		s->dejudderRgbLuma = nullptr;
+		s->UpdateDejudderEstimate(
+			nullptr, nullptr, VideoFrameFormatterOutputContract{},
+			s->drawWidth, s->drawHeight, 0, 0, false, state.invertedVertical,
+			s->drawSourceSequence, s->drawCadenceRepeat, true,
+			interlaced, sourceHz, s->dejudderNextSourceSequence);
+	}
+	else
+	{
+		s->dejudderRgbLuma = nullptr;
+		VideoFrameFormatterOutputContract contract{};
+		if (convertedPayload)
+		{
+			contract = convertedPayload->contract;
+		}
+		else
+		{
+			contract.sampleRange = preOverrideSampleRange;
+			contract.colorDepth = static_cast<uint8_t>(image.repr.bits.color_depth);
+			contract.bitShift = static_cast<uint8_t>(image.repr.bits.bit_shift);
+		}
+		const int chromaHeight = s->lastLossless422Upload
+			? s->drawHeight
+			: (s->drawHeight + 1) / 2;
+		s->UpdateDejudderEstimate(
+			s->dejudderNextConvertedPayload, convertedPayload, contract,
+			s->drawWidth, s->drawHeight, s->drawRowBytes, chromaHeight,
+			s->lastLossless422Upload, state.invertedVertical,
+			s->drawSourceSequence, s->drawCadenceRepeat, false,
+			interlaced, sourceHz, s->dejudderNextSourceSequence);
+	}
+}
+
+// VPV-GATED
+bool VpvHostAccess::StageVpPhaseFrame(
+	void* h,
+	uint64_t sourceSequence,
+	const pl_frame& image,
+	bool nativeRgbUpload,
+	bool lossless422Upload)
+{
+	const bool originalPathway = OriginalPathwayOf(h);
+	if (originalPathway)
+		return false;
+	ImplState& s = VpvHostStore::ImplOf(h);
+	if (s.vpTimelineActive)
+	{
+		s.vpOutputPhase = s.vpPlannedDrawIndex < s.vpPlannedPhases.size()
+			? s.vpPlannedPhases[s.vpPlannedDrawIndex]
+			: 0.0;
+		++s.vpPlannedDrawIndex;
+	}
+	return s.VpStageBFrame(
+		sourceSequence,
+		s.dejudderNextSourceSequence,
+		!nativeRgbUpload && !s.drawUploadedRgbRaw,
+		lossless422Upload,
+		image.repr.levels == PL_COLOR_LEVELS_FULL);
+}
+
+// VPV-GATED
+void VpvHostAccess::AdjustPresentSample(
+	void* h,
+	AlphaDxgiPresentationSample& sample,
+	IDXGISwapChain* nativeSwapchain)
+{
+	const bool originalPathway = OriginalPathwayOf(h);
+	if (originalPathway)
+		return;
+	if (!sample.available)
+		return;
+	const ImplState* s = VpvHostStore::FindImpl(h);
+	if (s)
+		s->AdjustSampleForDejudderExtras(sample, nativeSwapchain);
 }
 
 // VPV-GATED
@@ -2622,6 +3203,12 @@ void VpvHostAccess::AfterRender(
 	if (originalPathway)
 		return;
 	ImplState& s = VpvHostStore::ImplOf(h);
+	LARGE_INTEGER renderQpcFreq{};
+	if (s.entranceStartQpc > 0 && QueryPerformanceFrequency(&renderQpcFreq) && renderQpcFreq.QuadPart > 0)
+	{
+		s.lastRenderMs = static_cast<double>(PerformanceCounterNow() - s.entranceStartQpc) * 1000.0 /
+			static_cast<double>(renderQpcFreq.QuadPart);
+	}
 	s.lastRenderLockedGeneration = frameGeneration;
 	if (retried)
 	{

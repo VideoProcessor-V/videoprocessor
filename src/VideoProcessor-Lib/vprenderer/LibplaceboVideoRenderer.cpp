@@ -15914,6 +15914,8 @@ struct LibplaceboVideoRenderer::Impl
             subtitlePerf={};subtitlePerfTick=subtitlePerfNow;
         }
 
+		if (VpvHostAccess::StageVpPhaseFrame(this, sourceSequence, image, nativeRgbUpload, lossless422Upload)) // VPV-HOOK
+			return true; // VPV-HOOK
 		struct pl_swapchain_frame swapchainFrame{};
 		pl_tex vpOwnedFrameTarget = nullptr;
 		CComPtr<ID3D11Texture2D> vpOwnedBackbuffer;
@@ -21833,6 +21835,7 @@ releaseDriftBaseRetention =
                 statistics.PresentRefreshCount;
                 sample.syncRefreshCount = statistics.SyncRefreshCount;
                 sample.syncQpc = statistics.SyncQPCTime.QuadPart;
+                VpvHostAccess::AdjustPresentSample(this, sample, nativeSwapchain.p); // VPV-HOOK
             }
             else
             {
@@ -26452,6 +26455,8 @@ void LibplaceboVideoRenderer::RenderLoop()
         bool previewBacklog=false;
         PresentationAnalysisBudget::Ticket lookaheadTicket;
 		double renderLockWaitMs = 0.0;
+		if (VpvHostAccess::TryPresentCalibrationPattern(*this)) // VPV-HOOK
+			continue; // VPV-HOOK
 		// Inspect current + future buffered frames before consuming current. Never
 		// wait for extra proof frames: a short window keeps the normal live fallback.
 		{
@@ -26481,8 +26486,8 @@ void LibplaceboVideoRenderer::RenderLoop()
 			m_previewEligibleNs = 0;
 			m_previewEligibleEvent = nullptr;
 			m_previewWaiting = !alreadyReady;
-			if (!alreadyReady)
-				m_queueChanged.wait(previewLock, [this]() { return m_stopRequested || CanDequeueLocked(); });
+			if (VpvHostAccess::WaitForDequeueLocked(*this, previewLock, alreadyReady, true)) // VPV-HOOK
+				continue; // VPV-HOOK
 			const auto resumed = SteadyClockNowNs();
 			m_previewWaiting = false;
 			if (m_stopRequested) break;
@@ -26712,10 +26717,8 @@ void LibplaceboVideoRenderer::RenderLoop()
 		{
 			const auto waitStarted = SteadyClock::now();
 			std::unique_lock<std::mutex> lock(m_queueMutex);
-			m_queueChanged.wait(lock, [this]()
-			{
-				return m_stopRequested || CanDequeueLocked();
-			});
+			if (VpvHostAccess::WaitForDequeueLocked(*this, lock, false, true)) // VPV-HOOK
+				continue; // VPV-HOOK
 			if (m_stopRequested)
 				break;
 			dequeueWaitMs = std::chrono::duration<double, std::milli>(
@@ -26906,7 +26909,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 		// bounded preparation window even when no new capture has arrived.
 		m_queueChanged.notify_all();
 		VpvHostAccess::OnFrameDequeued( // VPV-HOOK
-			*this, state, sourceSequence, frameGeneration, frame.IsSourceDiscontinuity()); // VPV-HOOK
+			*this, state, frame, sourceSequence, frameGeneration); // VPV-HOOK
 
 		if (prefillReleased)
 		{
@@ -27151,7 +27154,7 @@ void LibplaceboVideoRenderer::RenderLoop()
 			{
                 const double rawSourcePts=m_timingClock&&m_timingClock->TimingClockTicksPerSecond()>0?
                     static_cast<double>(frame.GetTimingTimestamp())/m_timingClock->TimingClockTicksPerSecond():NAN;
-                const bool currentWillMix=TemporalRenderer::WillMix(m_impl->activeSettings.motion,
+                const bool currentWillMix=TemporalRenderer::WillMix(VpvHostAccess::ResolveMotionEngine(*this, m_impl->activeSettings.motion), // VPV-HOOK
                     captureRateHz,m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
                     state&&state->displayMode&&state->displayMode->IsInterlaced(),
                     state&&state->displayMode?static_cast<int>(state->displayMode->FirstFieldOrder()):0);
@@ -27169,17 +27172,17 @@ void LibplaceboVideoRenderer::RenderLoop()
                     sourceSubtitleMode==SubtitlePreviewMode::GeneratedGrayBackground;
                 const uint64_t temporalCaptureEpoch=frameGeneration*1315423911ULL+
                     static_cast<uint64_t>(sourceSubtitleMode)+1ULL;
-                m_impl->temporalRenderer.Begin(m_impl->activeSettings.motion,captureRateHz,
+                m_impl->temporalRenderer.Begin(VpvHostAccess::ResolvedMotionSettings(*this, m_impl->activeSettings.motion),captureRateHz, // VPV-HOOK
                     m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
                     state&&state->displayMode&&state->displayMode->IsInterlaced(),
                     state&&state->displayMode?static_cast<int>(state->displayMode->FirstFieldOrder()):0,
                     temporalCaptureEpoch,sourceSequence,sourcePts,frame.IsSourceDiscontinuity(),
                     sourceSubtitleComposition,cadenceRepeat);
                 VpvHostAccess::PlanOutputs(*this, sourceSequence, frameGeneration, // VPV-HOOK
-                    captureRateHz, state, frame, queueDepthAfterDequeue, desiredQueueDepth); // VPV-HOOK
+                    captureRateHz, state, frame, convertedPayload, queueDepthAfterDequeue, desiredQueueDepth); // VPV-HOOK
                 const bool effectiveRepeatCadence=!m_impl->displayCadenceRecovery.Fallback() &&
                     PresentationConfig::UseRepeatCadence(
-                        m_impl->activeSettings.presentEveryVsync,m_impl->temporalRenderer.Mixing());
+                        m_impl->activeSettings.presentEveryVsync,m_impl->temporalRenderer.Mixing()) && !VpvHostAccess::VpSchedulesRefreshes(*this); // VPV-HOOK
                 const int cadenceOwner=m_impl->temporalRenderer.Mixing()?2:effectiveRepeatCadence?1:0;
                 if (cadenceOwner!=m_impl->displayCadenceOwner) {
                     m_impl->displayCadenceOwner=cadenceOwner;
