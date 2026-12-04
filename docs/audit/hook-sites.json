@@ -472,8 +472,8 @@
   {
    "id": "LVR.cpp-0196",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 19917,
-   "end": 19918,
+   "start": 19919,
+   "end": 19920,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -496,8 +496,8 @@
   {
    "id": "LVR.cpp-0013",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 20429,
-   "end": 20432,
+   "start": 20431,
+   "end": 20434,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -522,8 +522,8 @@
   {
    "id": "LVR.cpp-0014",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 20448,
-   "end": 20450,
+   "start": 20450,
+   "end": 20452,
    "anchor": {
     "symbol": ", [&](const pl_frame& source, const pl_frame& destination, p",
     "before": [
@@ -547,8 +547,8 @@
   {
    "id": "LVR.cpp-0015",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 20474,
-   "end": 20475,
+   "start": 20476,
+   "end": 20477,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -571,8 +571,8 @@
   {
    "id": "LVR.cpp-0197",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 20587,
-   "end": 20588,
+   "start": 20589,
+   "end": 20590,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -595,8 +595,8 @@
   {
    "id": "LVR.cpp-0198",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 20671,
-   "end": 20673,
+   "start": 20673,
+   "end": 20675,
    "anchor": {
     "symbol": "RenderLocked",
     "before": [
@@ -620,8 +620,8 @@
   {
    "id": "LVR.cpp-0018",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 21928,
-   "end": 21929,
+   "start": 21931,
+   "end": 21932,
    "anchor": {
     "symbol": "PresentNativeChecked",
     "before": [
@@ -644,8 +644,8 @@
   {
    "id": "LVR.cpp-0019",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 22362,
-   "end": 22362,
+   "start": 22365,
+   "end": 22365,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::OnVideoState",
     "before": [
@@ -667,8 +667,8 @@
   {
    "id": "LVR.cpp-0020",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 22430,
-   "end": 22431,
+   "start": 22433,
+   "end": 22434,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::OnVideoFrame",
     "before": [
@@ -691,8 +691,8 @@
   {
    "id": "LVR.cpp-0021",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 22525,
-   "end": 22525,
+   "start": 22528,
+   "end": 22528,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::OnVideoFrame",
     "before": [
@@ -714,8 +714,8 @@
   {
    "id": "LVR.cpp-0022",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26010,
-   "end": 26010,
+   "start": 26013,
+   "end": 26013,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::ConversionLoop",
     "before": [
@@ -737,8 +737,8 @@
   {
    "id": "LVR.cpp-0199",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26103,
-   "end": 26104,
+   "start": 26106,
+   "end": 26107,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::ConversionLoop",
     "before": [
@@ -761,8 +761,8 @@
   {
    "id": "LVR.cpp-0200",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26542,
-   "end": 26542,
+   "start": 26547,
+   "end": 26547,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::RenderLoop",
     "before": [
@@ -784,8 +784,8 @@
   {
    "id": "LVR.cpp-0025",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26609,
-   "end": 26609,
+   "start": 26614,
+   "end": 26614,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::RenderLoop",
     "before": [
@@ -805,58 +805,10 @@
    "expiry": null
   },
   {
-   "id": "LVR.cpp-0201",
-   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 26908,
-   "end": 26909,
-   "anchor": {
-    "symbol": "LibplaceboVideoRenderer::RenderLoop",
-    "before": [
-     "// bounded preparation window even when no new capture has arrived.",
-     "m_queueChanged.notify_all();"
-    ],
-    "after": [
-     "if (prefillReleased)"
-    ]
-   },
-   "lines": [
-    "\t\tVpvHostAccess::OnFrameDequeued( // VPV-HOOK",
-    "\t\t\t*this, state, sourceSequence, frameGeneration, frame.IsSourceDiscontinuity()); // VPV-HOOK"
-   ],
-   "text": "VpvHostAccess::OnFrameDequeued( *this, state, sourceSequence, frameGeneration, frame.IsSourceDiscontinuity());",
-   "gate": "gated",
-   "seam": null,
-   "expiry": null
-  },
-  {
-   "id": "LVR.cpp-0202",
-   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 27178,
-   "end": 27179,
-   "anchor": {
-    "symbol": "LibplaceboVideoRenderer::RenderLoop",
-    "before": [
-     "temporalCaptureEpoch,sourceSequence,sourcePts,frame.IsSourceDiscontinuity(),",
-     "sourceSubtitleComposition,cadenceRepeat);"
-    ],
-    "after": [
-     "const bool effectiveRepeatCadence=!m_impl->displayCadenceRecovery.Fallback() &&"
-    ]
-   },
-   "lines": [
-    "                VpvHostAccess::PlanOutputs(*this, sourceSequence, frameGeneration, // VPV-HOOK",
-    "                    captureRateHz, state, frame, queueDepthAfterDequeue, desiredQueueDepth); // VPV-HOOK"
-   ],
-   "text": "VpvHostAccess::PlanOutputs(*this, sourceSequence, frameGeneration, captureRateHz, state, frame, queueDepthAfterDequeue, desiredQueueDepth);",
-   "gate": "gated",
-   "seam": null,
-   "expiry": null
-  },
-  {
    "id": "LVR.cpp-0028",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 27397,
-   "end": 27397,
+   "start": 27400,
+   "end": 27400,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::RenderLoop",
     "before": [
@@ -878,8 +830,8 @@
   {
    "id": "LVR.cpp-0203",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 27910,
-   "end": 27910,
+   "start": 27913,
+   "end": 27913,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::BeginQueueGeneration",
     "before": [
@@ -901,8 +853,8 @@
   {
    "id": "LVR.cpp-0030",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 27965,
-   "end": 27967,
+   "start": 27968,
+   "end": 27970,
    "anchor": {
     "symbol": "LibplaceboVideoRenderer::PrefillTargetLocked",
     "before": [
@@ -1650,8 +1602,8 @@
   {
    "id": "LVR.cpp-0040",
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
-   "start": 28019,
-   "end": 28019,
+   "start": 28022,
+   "end": 28022,
    "anchor": {
     "symbol": "",
     "before": [
@@ -1715,6 +1667,242 @@
    ],
    "text": "void SetPostStallResetTelemetrySuppressedUntil(uint64_t untilMs) override;",
    "gate": "declaration",
+   "seam": null,
+   "expiry": null
+  },
+  {
+   "id": "LVR.cpp-0214",
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "start": 15917,
+   "end": 15918,
+   "anchor": {
+    "symbol": "RenderLocked",
+    "before": [
+     "subtitlePerf={};subtitlePerfTick=subtitlePerfNow;",
+     "}"
+    ],
+    "after": [
+     "struct pl_swapchain_frame swapchainFrame{};"
+    ]
+   },
+   "lines": [
+    "\t\tif (VpvHostAccess::StageVpPhaseFrame(this, sourceSequence, image, nativeRgbUpload, lossless422Upload)) // VPV-HOOK",
+    "\t\t\treturn true; // VPV-HOOK"
+   ],
+   "text": "if (VpvHostAccess::StageVpPhaseFrame(this, sourceSequence, image, nativeRgbUpload, lossless422Upload)) return true;",
+   "gate": "gated",
+   "seam": null,
+   "expiry": null
+  },
+  {
+   "id": "LVR.cpp-0215",
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "start": 21838,
+   "end": 21838,
+   "anchor": {
+    "symbol": "ObservePresent",
+    "before": [
+     "sample.syncRefreshCount = statistics.SyncRefreshCount;",
+     "sample.syncQpc = statistics.SyncQPCTime.QuadPart;"
+    ],
+    "after": [
+     "}"
+    ]
+   },
+   "lines": [
+    "                VpvHostAccess::AdjustPresentSample(this, sample, nativeSwapchain.p); // VPV-HOOK"
+   ],
+   "text": "VpvHostAccess::AdjustPresentSample(this, sample, nativeSwapchain.p);",
+   "gate": "gated",
+   "seam": null,
+   "expiry": null
+  },
+  {
+   "id": "LVR.cpp-0035",
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "start": 26458,
+   "end": 26459,
+   "anchor": {
+    "symbol": "LibplaceboVideoRenderer::RenderLoop",
+    "before": [
+     "PresentationAnalysisBudget::Ticket lookaheadTicket;",
+     "double renderLockWaitMs = 0.0;"
+    ],
+    "after": [
+     "// Inspect current + future buffered frames before consuming current. Never"
+    ]
+   },
+   "lines": [
+    "\t\tif (VpvHostAccess::TryPresentCalibrationPattern(*this)) // VPV-HOOK",
+    "\t\t\tcontinue; // VPV-HOOK"
+   ],
+   "text": "if (VpvHostAccess::TryPresentCalibrationPattern(*this)) continue;",
+   "gate": "gated",
+   "seam": null,
+   "expiry": null
+  },
+  {
+   "id": "LVR.cpp-0036",
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "start": 26489,
+   "end": 26490,
+   "anchor": {
+    "symbol": "LibplaceboVideoRenderer::RenderLoop",
+    "before": [
+     "m_previewEligibleEvent = nullptr;",
+     "m_previewWaiting = !alreadyReady;"
+    ],
+    "after": [
+     "const auto resumed = SteadyClockNowNs();"
+    ]
+   },
+   "lines": [
+    "\t\t\tif (VpvHostAccess::WaitForDequeueLocked(*this, previewLock, alreadyReady, true)) // VPV-HOOK",
+    "\t\t\t\tcontinue; // VPV-HOOK"
+   ],
+   "text": "if (VpvHostAccess::WaitForDequeueLocked(*this, previewLock, alreadyReady, true)) continue;",
+   "gate": "gated",
+   "seam": null,
+   "expiry": null
+  },
+  {
+   "id": "LVR.cpp-0039",
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "start": 26720,
+   "end": 26721,
+   "anchor": {
+    "symbol": "LibplaceboVideoRenderer::RenderLoop",
+    "before": [
+     "const auto waitStarted = SteadyClock::now();",
+     "std::unique_lock<std::mutex> lock(m_queueMutex);"
+    ],
+    "after": [
+     "if (m_stopRequested)"
+    ]
+   },
+   "lines": [
+    "\t\t\tif (VpvHostAccess::WaitForDequeueLocked(*this, lock, false, true)) // VPV-HOOK",
+    "\t\t\t\tcontinue; // VPV-HOOK"
+   ],
+   "text": "if (VpvHostAccess::WaitForDequeueLocked(*this, lock, false, true)) continue;",
+   "gate": "gated",
+   "seam": null,
+   "expiry": null
+  },
+  {
+   "id": "LVR.cpp-0216",
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "start": 26911,
+   "end": 26912,
+   "anchor": {
+    "symbol": "LibplaceboVideoRenderer::RenderLoop",
+    "before": [
+     "// bounded preparation window even when no new capture has arrived.",
+     "m_queueChanged.notify_all();"
+    ],
+    "after": [
+     "if (prefillReleased)"
+    ]
+   },
+   "lines": [
+    "\t\tVpvHostAccess::OnFrameDequeued( // VPV-HOOK",
+    "\t\t\t*this, state, frame, sourceSequence, frameGeneration); // VPV-HOOK"
+   ],
+   "text": "VpvHostAccess::OnFrameDequeued( *this, state, frame, sourceSequence, frameGeneration);",
+   "gate": "gated",
+   "seam": null,
+   "expiry": null
+  },
+  {
+   "id": "LVR.cpp-0041",
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "start": 27157,
+   "end": 27157,
+   "anchor": {
+    "symbol": "LibplaceboVideoRenderer::RenderLoop",
+    "before": [
+     "const double rawSourcePts=m_timingClock&&m_timingClock->TimingClockTicksPerSecond()>0?",
+     "static_cast<double>(frame.GetTimingTimestamp())/m_timingClock->TimingClockTicksPerSecond():NAN;"
+    ],
+    "after": [
+     "captureRateHz,m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire),"
+    ]
+   },
+   "lines": [
+    "                const bool currentWillMix=TemporalRenderer::WillMix(VpvHostAccess::ResolveMotionEngine(*this, m_impl->activeSettings.motion), // VPV-HOOK"
+   ],
+   "text": "const bool currentWillMix=TemporalRenderer::WillMix(VpvHostAccess::ResolveMotionEngine(*this, m_impl->activeSettings.motion),",
+   "gate": "gated",
+   "seam": null,
+   "expiry": null
+  },
+  {
+   "id": "LVR.cpp-0042",
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "start": 27175,
+   "end": 27175,
+   "anchor": {
+    "symbol": "LibplaceboVideoRenderer::RenderLoop",
+    "before": [
+     "const uint64_t temporalCaptureEpoch=frameGeneration*1315423911ULL+",
+     "static_cast<uint64_t>(sourceSubtitleMode)+1ULL;"
+    ],
+    "after": [
+     "m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire),"
+    ]
+   },
+   "lines": [
+    "                m_impl->temporalRenderer.Begin(VpvHostAccess::ResolvedMotionSettings(*this, m_impl->activeSettings.motion),captureRateHz, // VPV-HOOK"
+   ],
+   "text": "m_impl->temporalRenderer.Begin(VpvHostAccess::ResolvedMotionSettings(*this, m_impl->activeSettings.motion),captureRateHz,",
+   "gate": "gated",
+   "seam": null,
+   "expiry": null
+  },
+  {
+   "id": "LVR.cpp-0044",
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "start": 27185,
+   "end": 27185,
+   "anchor": {
+    "symbol": "LibplaceboVideoRenderer::RenderLoop",
+    "before": [
+     "const bool effectiveRepeatCadence=!m_impl->displayCadenceRecovery.Fallback() &&",
+     "PresentationConfig::UseRepeatCadence("
+    ],
+    "after": [
+     "const int cadenceOwner=m_impl->temporalRenderer.Mixing()?2:effectiveRepeatCadence?1:0;"
+    ]
+   },
+   "lines": [
+    "                        m_impl->activeSettings.presentEveryVsync,m_impl->temporalRenderer.Mixing()) && !VpvHostAccess::VpSchedulesRefreshes(*this); // VPV-HOOK"
+   ],
+   "text": "m_impl->activeSettings.presentEveryVsync,m_impl->temporalRenderer.Mixing()) && !VpvHostAccess::VpSchedulesRefreshes(*this);",
+   "gate": "declaration",
+   "seam": null,
+   "expiry": null
+  },
+  {
+   "id": "LVR.cpp-0043",
+   "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
+   "start": 27181,
+   "end": 27182,
+   "anchor": {
+    "symbol": "LibplaceboVideoRenderer::RenderLoop",
+    "before": [
+     "temporalCaptureEpoch,sourceSequence,sourcePts,frame.IsSourceDiscontinuity(),",
+     "sourceSubtitleComposition,cadenceRepeat);"
+    ],
+    "after": [
+     "const bool effectiveRepeatCadence=!m_impl->displayCadenceRecovery.Fallback() &&"
+    ]
+   },
+   "lines": [
+    "                VpvHostAccess::PlanOutputs(*this, sourceSequence, frameGeneration, // VPV-HOOK",
+    "                    captureRateHz, state, frame, convertedPayload, queueDepthAfterDequeue, desiredQueueDepth); // VPV-HOOK"
+   ],
+   "text": "VpvHostAccess::PlanOutputs(*this, sourceSequence, frameGeneration, captureRateHz, state, frame, convertedPayload, queueDepthAfterDequeue, desiredQueueDepth);",
+   "gate": "gated",
    "seam": null,
    "expiry": null
   }

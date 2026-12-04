@@ -1,6 +1,7 @@
 {
  "_note": "Per-file ceiling on the honest H2 of Bill's files (vp_footprint.py --budget; metric H2 = non-blank added or changed lines vs bill 246353416, tagged or not, plus the non-blank lines of VP files included at class or function scope; CC-audit-1). Ratchet: lower a value when a package moves lines out (--write-budget refuses growth); never raise one without the lead. Files not listed (and any new file) have a ceiling of 0.",
  "_updates": [
+  "2026-12-03 Owner-approved Interconnect BLOCKER-1 + BLOCKER-3 minimal one-line VpvHostAccess thunks in LibplaceboVideoRenderer.cpp (H2 67 -> 79, 0 new Bill files, 0 stray increase).",
   "2026-12-02 REGRAFT-BASELINES (pending Owner/Claude waiver): clean-slate re-graft onto Bill origin/v2.0.11-beta (246353416); ratcheted to 14 files, H2 113, upstream_candidates cleared."
  ],
  "metric": "H2",
@@ -17,7 +18,7 @@
   "src/VideoProcessor-Lib/VideoState.h": 1,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp": 10,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.h": 1,
-  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 67,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 79,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.h": 3,
   "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h": 11,
   "src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp": 3

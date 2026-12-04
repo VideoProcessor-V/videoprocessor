@@ -2,15 +2,15 @@
  "schema": 1,
  "base_ref": "246353416",
  "totals": {
-  "exec_stmts": 58,
-  "call_sites": 54,
+  "exec_stmts": 70,
+  "call_sites": 61,
   "decls_and_directives": 19,
   "build_units": 1,
-  "total_units": 78,
-  "renderer_exec_stmts": 45,
-  "renderer_total_units": 54,
-  "production_exec_stmts": 58,
-  "production_total_units": 77,
+  "total_units": 90,
+  "renderer_exec_stmts": 57,
+  "renderer_total_units": 66,
+  "production_exec_stmts": 70,
+  "production_total_units": 89,
   "tests_exec_stmts": 0,
   "project_build_units": 1
  },
@@ -76,8 +76,8 @@
    "build_units": 0
   },
   "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": {
-   "call_sites": 38,
-   "exec_stmts": 38,
+   "call_sites": 45,
+   "exec_stmts": 50,
    "decls_and_directives": 3,
    "build_units": 0
   },
