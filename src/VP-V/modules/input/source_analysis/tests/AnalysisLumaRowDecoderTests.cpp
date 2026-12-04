@@ -6,6 +6,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "pch.h"
 #include "CppUnitTest.h"
 
 #include <DolbyVisionTunnelInput.h>
