@@ -1,6 +1,6 @@
-# Scaling shared: ScalerPass and the kernel table (`scaling.shared`, draft)
+# Scaling shared: ScalerPass and the kernel table (`scaling.shared`)
 
-Unit: **scaling** | status: **draft** (new files only; nothing calls it yet, so it costs nothing and changes no output; the existing
+Unit: **scaling** | status: **placeholder** (new files only; nothing calls it yet, so it costs nothing and changes no output; the existing
 users move onto it in B5 of the upscaler plan, refs/123 N4) | hook point: none (a function-only unit: no ProductId, no config key,
 no host line).
 

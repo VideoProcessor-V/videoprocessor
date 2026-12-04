@@ -1,6 +1,6 @@
 # Stage 13 appearance (CAM16) (`colour.appearance`)
 
-Unit: **colour** | side: output | order: 210 | status: **placeholder** | hook point: PRE_OUTPUT
+Unit: **colour** | side: output | order: 210 | status: **built** | hook point: PRE_OUTPUT
 
 ## Purpose / why
 

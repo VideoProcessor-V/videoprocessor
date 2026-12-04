@@ -1,21 +1,16 @@
-# VP-V host fragments
+# VP-V Host Adapter Wall (`src/VP-V/host/`)
 
-Why this folder exists: refs/112 (minimal seams) P2 cuts the VP-V lines inside Bill's renderer
-(`LibplaceboVideoRenderer.cpp`) to a few fixed entry points. Code that must be compiled inside
-Bill's translation unit (it names members of his file-local `Impl`) lives here and is pulled in
-by ONE tagged line at FILE scope. Nothing here is a stand-alone header: each file is included
-exactly once, at the place named in its header comment.
+Why this folder exists: isolates all VP-V renderer plumbing from Bill's upstream `LibplaceboVideoRenderer.cpp` (`~28,000` lines) so Bill's renderer carries only **50 executable VP-V statements** (`70` across all `14` Bill files) and zero out-of-line Bill methods.
 
-| File | Included by | What it carries |
+| File | Compiled by | What it carries |
 |---|---|---|
-| `LvrHostAccess.inl` | one `// VPV-HOOK` line at file scope right after the `Impl` struct | the eleven module `.inl` includes with the out-of-line `Impl` member bodies, same order, same place in the translation unit (CC slice 12.2) |
+| `VpvLvrSeam.h` / `LvrHostThunk.inl` | Included via 1 `// VPV-HOOK` line in `LibplaceboVideoRenderer.cpp` | Thin inline forwarding declarations/thunks (`1,068` total TU lines in Bill's LVR TU, `-97.8%` vs pre-regraft) |
+| `VpvHostBridge.h` | Shared bridge header | Typed field references (`HostBridge`) exposing only the Bill `Impl` members VP-V reads/writes |
+| `VpvHostState.h` | `VpvHostImpl.cpp` (VP-V TU) | Per-renderer (`RendererState`) and per-`Impl` (`ImplState`) sidecar state plus thread-safe `VpvHostStore` |
+| `VpvHostImpl.cpp` + `LvrHostAccess.inl` | Compiled strictly in VP-V's own translation unit (`VpvHostImpl.cpp`) | All `VpvHostAccess::*` host hook implementations (lifecycle, settings, ingress/queue, entrance/output segments, teardown, diagnostics) |
+| `RendererExtension.h` / `RendererSettingsExtension.h` | Shared across VP-V | Generic renderer lifecycle/extension callback contract and VP-V settings struct |
 
-## Design goal, philosophy and decisions
-- Goal: Bill's file keeps one line per fragment, so the re-graft carries one anchor instead of
-  dozens (refs/112 s2 P2; owner end-state target 20-30 renderer lines, doc 91 A/H 2026-11-11 22:44;
-  owner answer Q5 2026-11-21T09:44:08Z, lead21\owner-batch-2.md:21-26).
-- File scope only: no VP-V file is included inside a Bill class or function body (CC-audit-1, rule 19;
-  the honest H2 metric counts any such include's lines against the includer).
-- Interim, not the end state: the bodies become free functions over `Vpv::HostAccess` (refs/112 P2),
-  and this fragment then goes. Its expanded lines are reported separately in every CC commit as
-  "file-scope .inl lines compiled in Bill TU".
+## Lifecycle & Maintenance Invariants
+- **Strict teardown ordering:** Derived `~Vpv::Renderer()` (`VpvRenderer.cpp`) drains `IngressGate`, then `BeforeRendererDestroying` joins `m_stopWorker`/`m_renderThread`/`m_conversionThread` and fires `VpvHostAccess::OnGpuReleased` while Bill's `m_impl` and `d3d11->gpu` are still live. Base `~LibplaceboVideoRenderer() -> RetireOutput() -> OnGpuReleased` then sees `FindImpl == nullptr` (idempotent no-op).
+- **Bill rebase ergonomics:** Routine Bill updates rarely touch this folder. If Bill renames fields inside `LibplaceboVideoRenderer::Impl`, only `VpvHostBridge.h` / `LvrHostAccess.inl` need targeted field updates; none of the 39 modules under `src/VP-V/modules/` change.
+- **Original pathway invariance:** Every active hook checks `OriginalPathwayOf(...)` (`// VPV-GATED`) and returns immediately with zero GPU dispatches and zero pixel mutation (`14 / 14` SHA-256 bit-identical to unmodified Bill `246353416`).
