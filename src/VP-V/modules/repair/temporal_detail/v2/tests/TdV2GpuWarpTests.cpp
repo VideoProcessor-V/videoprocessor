@@ -34,11 +34,13 @@
 #include <VP-V/core/GpuAllocator.h>
 #include <VP-V/core/ScratchArena.h>
 #include <VP-V/core/VramUsers.h>
+#include <VP-V/core/vprenderer/FeatureTextureIdle.h>
 #include <VP-V/modules/control/skeleton/PlTexBackend.h>
 #include <VP-V/modules/output/dither/CustomHookParameters.h>
 #include <VP-V/modules/output/dither/VpShaderInclude.h>
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Chroma.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2ChromaGpu.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Gpu.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2GpuLateCarry.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Metrics.h>
@@ -6308,6 +6310,1827 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 					L"PROD-9.5: Broken anchorHomography_ chain must visibly report AnchorHomographyChainAbsent on CPU & GPU");
 				Assert::IsTrue(MaxAbsDiffFull(c6.outputY, g6.outputY) <= kGpuCpuParityTol,
 					L"PROD-9.5: Post-flash CPU vs GPU parity > 1e-3");
+			}
+		}
+
+		// =========================================================================
+		// 19. Idle VRAM Reclaim Contract (`FeatureTextureIdle::Releaser`) Across
+		//     TdV2GpuEngine, TdV2ChromaGpuEngine, and TdV2GpuLateCarryController
+		// =========================================================================
+		BEGIN_TEST_METHOD_ATTRIBUTE(TdV2IdleReclaimContractAcrossLumaChromaAndLateCarry)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TdV2IdleReclaimContractAcrossLumaChromaAndLateCarry)
+		{
+			WarpGpuContext ctx;
+
+			struct OwnedTex
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				explicit OwnedTex(pl_gpu g) : gpu(g) {}
+				~OwnedTex()
+				{
+					if (gpu != nullptr && tex != nullptr)
+						pl_tex_destroy(gpu, &tex);
+				}
+				OwnedTex(const OwnedTex&) = delete;
+				OwnedTex& operator=(const OwnedTex&) = delete;
+			};
+
+			struct ChromaEngineGuard
+			{
+				pl_gpu gpu = nullptr;
+				TdV2ChromaGpuEngine engine;
+				explicit ChromaEngineGuard(pl_gpu g, const Config& cfg = Config{})
+					: gpu(g), engine(cfg) {}
+				~ChromaEngineGuard() { engine.Release(gpu); }
+				ChromaEngineGuard(const ChromaEngineGuard&) = delete;
+				ChromaEngineGuard& operator=(const ChromaEngineGuard&) = delete;
+			};
+
+			struct LateCarryGuard
+			{
+				pl_gpu gpu = nullptr;
+				TdV2GpuLateCarryController ctrl;
+				explicit LateCarryGuard(pl_gpu g) : gpu(g) {}
+				~LateCarryGuard() { ctrl.Reset(gpu); }
+				LateCarryGuard(const LateCarryGuard&) = delete;
+				LateCarryGuard& operator=(const LateCarryGuard&) = delete;
+			};
+
+			const int w = 64;
+			const int h = 64;
+			const int cellPx = 16;
+			const int cw = w / cellPx;
+			const int ch = h / cellPx;
+			const int cW = w / 2;
+			const int cH = h / 2;
+			const ActiveRect full = ActiveRect::Full(w, h);
+			const CellMotionField stillMf = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+
+			Config lumaCfg = MakePreset(Preset::Reference, Mode::On);
+			lumaCfg.enableLongAnchor = false;
+			lumaCfg.enableCarryForward = true;
+			lumaCfg.enableA2eEmpiricalPrior = false;
+
+			Config chromaCfg = MakePreset(Preset::Reference, Mode::On);
+			chromaCfg.enableLongAnchor = false;
+			chromaCfg.enableAnchoredCarry = true;
+			chromaCfg.enableDpbDetailBankV2 = true;
+			chromaCfg.enableA2eEmpiricalPrior = false;
+
+			GpuEngineGuard lumaGuard(ctx.gpu, lumaCfg);
+			ChromaEngineGuard chromaGuard(ctx.gpu, chromaCfg);
+			LateCarryGuard lcGuard(ctx.gpu);
+
+			// Verify default idle settings before customization.
+			const FeatureTextureIdle::Settings defIdle{};
+			Assert::AreEqual(defIdle.idleSeconds, lumaGuard.engine.IdleTimeoutSeconds(), 1e-9, L"Default luma IdleTimeoutSeconds mismatch");
+			Assert::AreEqual(defIdle.idleSeconds, chromaGuard.engine.IdleTimeoutSeconds(), 1e-9, L"Default chroma IdleTimeoutSeconds mismatch");
+			Assert::AreEqual(defIdle.idleSeconds, lcGuard.ctrl.IdleTimeoutSeconds(), 1e-9, L"Default late-carry IdleTimeoutSeconds mismatch");
+			Assert::AreEqual(static_cast<uint64_t>(0u), lumaGuard.engine.IdleReleaseCount());
+			Assert::AreEqual(static_cast<uint64_t>(0u), chromaGuard.engine.IdleReleaseCount());
+			Assert::AreEqual(static_cast<uint64_t>(0u), lcGuard.ctrl.IdleReleaseCount());
+			Assert::AreEqual(static_cast<uint64_t>(0u), lumaGuard.engine.IdleThrashBackoffs());
+			Assert::AreEqual(static_cast<uint64_t>(0u), chromaGuard.engine.IdleThrashBackoffs());
+			Assert::AreEqual(static_cast<uint64_t>(0u), lcGuard.ctrl.IdleThrashBackoffs());
+
+			// Custom hysteresis settings: idle = 4 s, maxIdle = 16 s, thrashWindow = 10 s.
+			FeatureTextureIdle::Settings idleSettings{};
+			idleSettings.idleSeconds = 4.0;
+			idleSettings.maxIdleSeconds = 16.0;
+			idleSettings.thrashWindowSeconds = 10.0;
+			lumaGuard.engine.SetIdleSettings(idleSettings);
+			chromaGuard.engine.SetIdleSettings(idleSettings);
+			lcGuard.ctrl.SetIdleSettings(idleSettings);
+			Assert::AreEqual(4.0, lumaGuard.engine.IdleTimeoutSeconds(), 1e-9);
+			Assert::AreEqual(4.0, chromaGuard.engine.IdleTimeoutSeconds(), 1e-9);
+			Assert::AreEqual(4.0, lcGuard.ctrl.IdleTimeoutSeconds(), 1e-9);
+
+			// Prepare deterministic inputs for all 3 engines.
+			ComplexSceneBundle f0 = BuildComplexFrame(0, 1.5, 0.5, /*stampSpecialRegions=*/true);
+			ComplexSceneBundle f1 = BuildComplexFrame(1, 1.5, 0.5, /*stampSpecialRegions=*/true);
+
+			ChromaGpuApplyInput lumaChApplyIn{};
+			lumaChApplyIn.lumaW = w;
+			lumaChApplyIn.lumaH = h;
+			lumaChApplyIn.deliveredFormat = DeliveredChromaFormat::Yuv420;
+			lumaChApplyIn.codedSubsampling = ChromaSubsampling::Yuv420;
+			lumaChApplyIn.siting = SitingSpec::Left();
+			lumaChApplyIn.activeRect = f1.active;
+			lumaChApplyIn.deliveredCb = TdV2Plane(cW, cH, 500.0);
+			lumaChApplyIn.deliveredCr = TdV2Plane(cW, cH, 520.0);
+			lumaChApplyIn.codedDeltaCb = TdV2Plane(cW, cH, 2.5);
+			lumaChApplyIn.codedDeltaCr = TdV2Plane(cW, cH, -1.75);
+
+			auto runLumaSequence = [&](uint64_t baseSeq, ChromaGpuApplyResult& outChApply) -> GpuProcessResult
+			{
+				FrameProcessInput in0 = MakeFrameInput(f0, baseSeq, /*withPeaks=*/false, /*transformIdentified8x8=*/false, /*isCut=*/true);
+				const GpuProcessResult r0 = lumaGuard.engine.ProcessFrame(ctx.gpu, ctx.dispatch, in0, nullptr, nullptr);
+				Assert::IsTrue(r0.succeeded && lumaGuard.engine.HasCarry(), L"Luma seed frame failed");
+
+				FrameProcessInput in1 = MakeFrameInput(f1, baseSeq + 1u, /*withPeaks=*/true, /*transformIdentified8x8=*/false, /*isCut=*/false);
+				const GpuProcessResult r1 = lumaGuard.engine.ProcessFrame(ctx.gpu, ctx.dispatch, in1, nullptr, nullptr);
+				Assert::IsTrue(r1.succeeded && r1.carryUsed, L"Luma active frame failed");
+
+				outChApply = lumaGuard.engine.ApplyChromaDeltaGpu(ctx.gpu, ctx.dispatch, lumaChApplyIn, nullptr);
+				Assert::IsTrue(outChApply.succeeded && outChApply.dispatchCount > 0, L"ApplyChromaDeltaGpu failed");
+				return r1;
+			};
+
+			TdV2Plane chMasterCb(cW, cH, 0.0), chMasterCr(cW, cH, 0.0);
+			TdV2Plane chCurCb(cW, cH, 0.0), chCurCr(cW, cH, 0.0);
+			for (int cy = 0; cy < cH; ++cy)
+			{
+				for (int cx = 0; cx < cW; ++cx)
+				{
+					const double baseCb = 512.0 + 40.0 * std::sin(2.0 * kPi * cx / 13.0) * std::cos(2.0 * kPi * cy / 11.0);
+					const double baseCr = 512.0 - 36.0 * std::cos(2.0 * kPi * cx / 15.0) * std::sin(2.0 * kPi * cy / 9.0);
+					chMasterCb.at(cx, cy) = baseCb;
+					chMasterCr.at(cx, cy) = baseCr;
+					chCurCb.at(cx, cy) = baseCb + 6.0 * std::cos(2.0 * kPi * (cx + cy) / 7.0);
+					chCurCr.at(cx, cy) = baseCr - 5.5 * std::sin(2.0 * kPi * (cx - cy) / 7.0);
+				}
+			}
+
+			auto runChromaSequence = [&](uint64_t baseSeq) -> ChromaGpuProcessResult
+			{
+				chromaGuard.engine.Reset();
+				ChromaProcessInput cIn0{};
+				cIn0.seq = baseSeq;
+				cIn0.deliveredFormat = DeliveredChromaFormat::Yuv420;
+				cIn0.codedSubsampling = ChromaSubsampling::Yuv420;
+				cIn0.siting = SitingSpec::Left();
+				cIn0.lumaW = w;
+				cIn0.lumaH = h;
+				cIn0.activeRect = full;
+				cIn0.receivedCb = chMasterCb;
+				cIn0.receivedCr = chMasterCr;
+				cIn0.cleanCb = chMasterCb;
+				cIn0.cleanCr = chMasterCr;
+				cIn0.hasCleanSplit = true;
+				cIn0.isCutOrSpanInvalid = false;
+				cIn0.isAnchorFrame = true;
+				cIn0.hasStepPrior = true;
+				cIn0.estimatedStepDelta = 24.0;
+				const ChromaGpuProcessResult c0 = chromaGuard.engine.ProcessChromaPlanes(ctx.gpu, ctx.dispatch, cIn0, nullptr, nullptr);
+				Assert::IsTrue(c0.succeeded && chromaGuard.engine.HasChromaAnchor(), L"Chroma anchor seed frame failed");
+
+				ChromaProcessInput cIn1{};
+				cIn1.seq = baseSeq + 1u;
+				cIn1.deliveredFormat = DeliveredChromaFormat::Yuv420;
+				cIn1.codedSubsampling = ChromaSubsampling::Yuv420;
+				cIn1.siting = SitingSpec::Left();
+				cIn1.lumaW = w;
+				cIn1.lumaH = h;
+				cIn1.activeRect = full;
+				cIn1.receivedCb = chCurCb;
+				cIn1.receivedCr = chCurCr;
+				cIn1.cleanCb = chCurCb;
+				cIn1.cleanCr = chCurCr;
+				cIn1.hasCleanSplit = true;
+				cIn1.prevPeak = { &chMasterCb, &chMasterCr, &stillMf, false };
+				cIn1.nextPeak = { &chMasterCb, &chMasterCr, &stillMf, false };
+				cIn1.hasStepPrior = true;
+				cIn1.estimatedStepDelta = 24.0;
+				const ChromaGpuProcessResult c1 = chromaGuard.engine.ProcessChromaPlanes(ctx.gpu, ctx.dispatch, cIn1, nullptr, nullptr);
+				Assert::IsTrue(c1.succeeded && c1.dispatchCount > 0, L"Chroma active K=2 frame failed");
+				return c1;
+			};
+
+			const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R32F);
+			Assert::IsNotNull(fmtR32, L"R32F format unsupported on WARP");
+			OwnedTex lcOnTimeDeltaTex(ctx.gpu), lcOnTimeCleanTex(ctx.gpu), lcLateCleanTex(ctx.gpu), lcOutDeltaTex(ctx.gpu);
+			Assert::IsTrue(Detail::EnsureTex(ctx.gpu, lcOnTimeDeltaTex.tex, w, h, fmtR32, true, false, true, false));
+			Assert::IsTrue(Detail::EnsureTex(ctx.gpu, lcOnTimeCleanTex.tex, w, h, fmtR32, true, false, true, false));
+			Assert::IsTrue(Detail::EnsureTex(ctx.gpu, lcLateCleanTex.tex, w, h, fmtR32, true, false, true, false));
+			Assert::IsTrue(Detail::EnsureTex(ctx.gpu, lcOutDeltaTex.tex, w, h, fmtR32, true, true, false, true));
+
+			const TdV2Plane lcMaster = RenderScene(w, h, 0.0, 0.0);
+			TdV2Plane lcInitDelta(w, h, 4.5);
+			TdV2Plane lcLateCur(w, h, 0.0);
+			for (size_t i = 0; i < lcLateCur.v.size(); ++i)
+				lcLateCur.v[i] = lcMaster.v[i] - 9.0; // wClean - curC = +9.0 > 0, matching +4.5 delta direction
+			Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, lcOnTimeDeltaTex.tex, lcInitDelta));
+			Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, lcOnTimeCleanTex.tex, lcMaster));
+			Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, lcLateCleanTex.tex, lcLateCur));
+
+			auto runLateCarrySequence = [&](TdV2GpuLateCarryController& ctrl, uint64_t baseSeq) -> TdV2Plane
+			{
+				Assert::IsTrue(ctrl.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, baseSeq, lcOnTimeDeltaTex.tex, lcOnTimeCleanTex.tex),
+					L"LateCarry OnOnTimeFrameGpu failed");
+				GpuLateCarryInput lcIn{};
+				lcIn.seq = baseSeq + 1u;
+				lcIn.curCleanTex = lcLateCleanTex.tex;
+				lcIn.active = full;
+				lcIn.cpuMotion = &stillMf;
+				lcIn.stepTotalVar = 64.0;
+				lcIn.pixelBoundKappa = 2.0;
+				lcIn.cellPx = cellPx;
+				const GpuLateCarryDecision dec = ctrl.OnLateFrameGpu(ctx.gpu, ctx.dispatch, lcIn, lcOutDeltaTex.tex);
+				Assert::IsTrue(dec.carried && !dec.expired, L"LateCarry OnLateFrameGpu failed to carry");
+				TdV2Plane outDelta;
+				Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, lcOutDeltaTex.tex, w, h, outDelta));
+				return outDelta;
+			};
+
+			// ---- Step 1: Real frame runs allocate persistent GPU textures (> 0 bytes) on ALL 3 engines ----
+			ChromaGpuApplyResult lumaChApply0{};
+			const GpuProcessResult lumaOut0 = runLumaSequence(10u, lumaChApply0);
+			const ChromaGpuProcessResult chromaOut0 = runChromaSequence(10u);
+			const TdV2Plane lcOut0 = runLateCarrySequence(lcGuard.ctrl, 10u);
+
+			const uint64_t lumaVram0 = lumaGuard.engine.AllocatedPersistentVramBytes();
+			const uint64_t chromaVram0 = chromaGuard.engine.AllocatedPersistentVramBytes();
+			const uint64_t lcVram0 = lcGuard.ctrl.AllocatedPersistentVramBytes();
+			Assert::IsTrue(lumaGuard.engine.AllocatedPersistentLumaVramBytes() > 0u &&
+			               lumaGuard.engine.AllocatedPersistentChromaVramBytes() > 0u &&
+			               lumaVram0 > 0u,
+				L"TdV2GpuEngine must hold > 0 persistent luma & chroma-apply VRAM bytes after real frame run");
+			Assert::IsTrue(chromaVram0 > 0u && chromaGuard.engine.HasChromaAnchor(),
+				L"TdV2ChromaGpuEngine must hold > 0 persistent VRAM bytes after real frame run");
+			Assert::AreEqual(TdV2GpuLateCarryController::EstimatedPersistentVramBytes(w, h, cellPx), lcVram0,
+				L"TdV2GpuLateCarryController live persistent VRAM must match EstimatedPersistentVramBytes 1:1");
+			Assert::IsTrue(lcVram0 > 0u && lcGuard.ctrl.HasStoredDelta(),
+				L"TdV2GpuLateCarryController must hold > 0 persistent VRAM bytes after real frame run");
+
+			// Non-vacuity: all 3 outputs carry genuine non-zero finite temporal repair!
+			Assert::IsTrue(MaxAbsDiffRect(lumaOut0.outputY, f1.receivedY, f1.active) > 2.0, L"Luma baseline repair vacuous");
+			Assert::IsTrue(MaxAbsDiffFull(chromaOut0.outputCb, chCurCb) > 1.0 &&
+			               MaxAbsDiffFull(chromaOut0.outputCr, chCurCr) > 1.0, L"Chroma baseline repair vacuous");
+			AssertAllFinitePlane(lcOut0, L"LateCarry baseline output non-finite");
+			Assert::IsTrue(MaxAbsPlane(lcOut0, full) > 2.0, L"LateCarry baseline delta vacuous");
+
+			// ---- Step 2: Active negative control (repeated active TickIdle keeps VRAM allocated & releases == 0) ----
+			for (double tActive : { 0.0, 3.0, 6.0, 12.0, 25.0 })
+			{
+				Assert::IsFalse(lumaGuard.engine.TickIdle(ctx.gpu, true, tActive), L"Active Luma TickIdle must return false");
+				Assert::IsFalse(chromaGuard.engine.TickIdle(ctx.gpu, true, tActive), L"Active Chroma TickIdle must return false");
+				Assert::IsFalse(lcGuard.ctrl.TickIdle(ctx.gpu, true, tActive), L"Active LateCarry TickIdle must return false");
+			}
+			Assert::AreEqual(lumaVram0, lumaGuard.engine.AllocatedPersistentVramBytes(), L"Active Luma TickIdle must preserve VRAM");
+			Assert::AreEqual(chromaVram0, chromaGuard.engine.AllocatedPersistentVramBytes(), L"Active Chroma TickIdle must preserve VRAM");
+			Assert::AreEqual(lcVram0, lcGuard.ctrl.AllocatedPersistentVramBytes(), L"Active LateCarry TickIdle must preserve VRAM");
+			Assert::AreEqual(static_cast<uint64_t>(0u), lumaGuard.engine.IdleReleaseCount());
+			Assert::AreEqual(static_cast<uint64_t>(0u), chromaGuard.engine.IdleReleaseCount());
+			Assert::AreEqual(static_cast<uint64_t>(0u), lcGuard.ctrl.IdleReleaseCount());
+
+			// Pre-expiry inactive tick (elapsed = 3.9 s < idleSeconds = 4.0 s) must NOT release!
+			Assert::IsFalse(lumaGuard.engine.TickIdle(ctx.gpu, false, 28.9), L"Pre-expiry Luma TickIdle must not release");
+			Assert::IsFalse(chromaGuard.engine.TickIdle(ctx.gpu, false, 28.9), L"Pre-expiry Chroma TickIdle must not release");
+			Assert::IsFalse(lcGuard.ctrl.TickIdle(ctx.gpu, false, 28.9), L"Pre-expiry LateCarry TickIdle must not release");
+			Assert::AreEqual(static_cast<uint64_t>(0u), lumaGuard.engine.IdleReleaseCount());
+			Assert::AreEqual(static_cast<uint64_t>(0u), chromaGuard.engine.IdleReleaseCount());
+			Assert::AreEqual(static_cast<uint64_t>(0u), lcGuard.ctrl.IdleReleaseCount());
+
+			// ---- Step 3: gpu == nullptr guard past idleSeconds (zero crash, zero false IdleReleaseCount increment!) ----
+			Assert::IsFalse(lumaGuard.engine.TickIdle(nullptr, false, 30.0),
+				L"Luma TickIdle(nullptr, false) past idleSeconds must return false");
+			Assert::AreEqual(static_cast<uint64_t>(0u), lumaGuard.engine.IdleReleaseCount(),
+				L"Luma TickIdle(nullptr, false) must NOT falsely increment IdleReleaseCount()");
+			Assert::AreEqual(lumaVram0, lumaGuard.engine.AllocatedPersistentVramBytes(),
+				L"Luma TickIdle(nullptr, false) must not null-leak persistent textures");
+
+			Assert::IsFalse(chromaGuard.engine.TickIdle(nullptr, false, 30.0),
+				L"Chroma TickIdle(nullptr, false) past idleSeconds must return false");
+			Assert::AreEqual(static_cast<uint64_t>(0u), chromaGuard.engine.IdleReleaseCount(),
+				L"Chroma TickIdle(nullptr, false) must NOT falsely increment IdleReleaseCount()");
+			Assert::AreEqual(chromaVram0, chromaGuard.engine.AllocatedPersistentVramBytes(),
+				L"Chroma TickIdle(nullptr, false) must not null-leak persistent textures");
+
+			{
+				// Unallocated LateCarry (ownerGpu_ == nullptr) + allocated LateCarry nullptr guards:
+				LateCarryGuard lcNoGpu(ctx.gpu);
+				lcNoGpu.ctrl.SetIdleSettings(idleSettings);
+				Assert::IsFalse(lcNoGpu.ctrl.TickIdle(nullptr, true, 0.0));
+				Assert::IsFalse(lcNoGpu.ctrl.TickIdle(nullptr, false, 30.0),
+					L"LateCarry TickIdle(nullptr, false) without ownerGpu_ must return false");
+				Assert::AreEqual(static_cast<uint64_t>(0u), lcNoGpu.ctrl.IdleReleaseCount(),
+					L"LateCarry TickIdle(nullptr, false) without ownerGpu_ must NOT increment IdleReleaseCount()");
+
+				LateCarryGuard lcAllocNull(ctx.gpu);
+				lcAllocNull.ctrl.SetIdleSettings(idleSettings);
+				(void)runLateCarrySequence(lcAllocNull.ctrl, 50u);
+				Assert::IsTrue(lcAllocNull.ctrl.AllocatedPersistentVramBytes() > 0u);
+				Assert::IsFalse(lcAllocNull.ctrl.TickIdle(ctx.gpu, true, 0.0));
+				const bool lcNullRel = lcAllocNull.ctrl.TickIdle(nullptr, false, 30.0);
+				Assert::IsTrue(lcNullRel, L"LateCarry TickIdle(nullptr, false) with valid ownerGpu_ must release via ownerGpu_");
+				Assert::AreEqual(static_cast<uint64_t>(1u), lcAllocNull.ctrl.IdleReleaseCount());
+				Assert::AreEqual(static_cast<uint64_t>(0u), lcAllocNull.ctrl.AllocatedPersistentVramBytes());
+				Assert::IsFalse(lcAllocNull.ctrl.HasStoredDelta());
+			}
+
+			// ---- Step 4: Idle expiry release (elapsed = 5.0 s >= 4.0 s) & clean identical reactivation ----
+			Assert::IsTrue(lumaGuard.engine.HasReleasableGpuResources());
+			Assert::IsTrue(chromaGuard.engine.HasReleasableGpuResources());
+			Assert::IsTrue(lumaGuard.engine.TickIdle(ctx.gpu, false, 30.0), L"Luma idle expiry must release textures");
+			Assert::IsTrue(chromaGuard.engine.TickIdle(ctx.gpu, false, 30.0), L"Chroma idle expiry must release textures");
+			Assert::IsTrue(lcGuard.ctrl.TickIdle(ctx.gpu, false, 30.0), L"LateCarry idle expiry must release textures");
+
+			Assert::AreEqual(static_cast<uint64_t>(0u), lumaGuard.engine.AllocatedPersistentLumaVramBytes());
+			Assert::AreEqual(static_cast<uint64_t>(0u), lumaGuard.engine.AllocatedPersistentChromaVramBytes());
+			Assert::AreEqual(static_cast<uint64_t>(0u), lumaGuard.engine.AllocatedPersistentVramBytes());
+			Assert::IsFalse(lumaGuard.engine.HasReleasableGpuResources(), L"Luma private scratch + SSBO must also release on TickIdle");
+			Assert::IsFalse(lumaGuard.engine.HasCarry(), L"Luma carry state must be cleared on idle release");
+
+			Assert::AreEqual(static_cast<uint64_t>(0u), chromaGuard.engine.AllocatedPersistentVramBytes());
+			Assert::IsFalse(chromaGuard.engine.HasReleasableGpuResources(), L"Chroma private scratch + SSBO must also release on TickIdle");
+			Assert::IsFalse(chromaGuard.engine.HasChromaAnchor(), L"Chroma anchor must be cleared on idle release");
+
+			Assert::AreEqual(static_cast<uint64_t>(0u), lcGuard.ctrl.AllocatedPersistentVramBytes());
+			Assert::IsFalse(lcGuard.ctrl.HasStoredDelta(), L"LateCarry stored delta must be cleared on idle release");
+
+			Assert::AreEqual(static_cast<uint64_t>(1u), lumaGuard.engine.IdleReleaseCount());
+			Assert::AreEqual(static_cast<uint64_t>(1u), chromaGuard.engine.IdleReleaseCount());
+			Assert::AreEqual(static_cast<uint64_t>(1u), lcGuard.ctrl.IdleReleaseCount());
+
+			// Repeated inactive tick while already released must NOT double-increment IdleReleaseCount().
+			Assert::IsFalse(lumaGuard.engine.TickIdle(ctx.gpu, false, 33.0));
+			Assert::IsFalse(chromaGuard.engine.TickIdle(ctx.gpu, false, 33.0));
+			Assert::IsFalse(lcGuard.ctrl.TickIdle(ctx.gpu, false, 33.0));
+			Assert::AreEqual(static_cast<uint64_t>(1u), lumaGuard.engine.IdleReleaseCount());
+			Assert::AreEqual(static_cast<uint64_t>(1u), chromaGuard.engine.IdleReleaseCount());
+			Assert::AreEqual(static_cast<uint64_t>(1u), lcGuard.ctrl.IdleReleaseCount());
+
+			// Re-run all 3 engines after idle release: zero stale-handle crash & bit-identical outputs!
+			ChromaGpuApplyResult lumaChApply1{};
+			const GpuProcessResult lumaOut1 = runLumaSequence(200u, lumaChApply1);
+			const ChromaGpuProcessResult chromaOut1 = runChromaSequence(200u);
+			const TdV2Plane lcOut1 = runLateCarrySequence(lcGuard.ctrl, 200u);
+
+			Assert::AreEqual(lumaVram0, lumaGuard.engine.AllocatedPersistentVramBytes(), L"Luma VRAM must reallocate cleanly");
+			Assert::AreEqual(chromaVram0, chromaGuard.engine.AllocatedPersistentVramBytes(), L"Chroma VRAM must reallocate cleanly");
+			Assert::AreEqual(lcVram0, lcGuard.ctrl.AllocatedPersistentVramBytes(), L"LateCarry VRAM must reallocate cleanly");
+
+			Assert::AreEqual(0.0, MaxAbsDiffFull(lumaOut1.outputY, lumaOut0.outputY),
+				L"Luma outputY after idle release must match pre-release run bit-for-bit");
+			Assert::AreEqual(0.0, MaxAbsDiffFull(lumaOut1.outputClean, lumaOut0.outputClean),
+				L"Luma outputClean after idle release must match pre-release run bit-for-bit");
+			Assert::AreEqual(0.0, MaxAbsDiffFull(lumaChApply1.outCb, lumaChApply0.outCb),
+				L"ApplyChromaDeltaGpu outCb after idle release must match pre-release run bit-for-bit");
+			Assert::AreEqual(0.0, MaxAbsDiffFull(chromaOut1.outputCb, chromaOut0.outputCb),
+				L"Chroma outputCb after idle release must match pre-release run bit-for-bit");
+			Assert::AreEqual(0.0, MaxAbsDiffFull(chromaOut1.outputCr, chromaOut0.outputCr),
+				L"Chroma outputCr after idle release must match pre-release run bit-for-bit");
+			Assert::AreEqual(0.0, MaxAbsDiffFull(lcOut1, lcOut0),
+				L"LateCarry delta after idle release must match pre-release run bit-for-bit");
+
+			// ---- Step 5: Thrash backoff (reactivation at t = 36.0 within thrashWindowSeconds = 10.0) ----
+			Assert::IsFalse(lumaGuard.engine.TickIdle(ctx.gpu, true, 36.0));
+			Assert::IsFalse(chromaGuard.engine.TickIdle(ctx.gpu, true, 36.0));
+			Assert::IsFalse(lcGuard.ctrl.TickIdle(ctx.gpu, true, 36.0));
+
+			Assert::AreEqual(static_cast<uint64_t>(1u), lumaGuard.engine.IdleThrashBackoffs());
+			Assert::AreEqual(static_cast<uint64_t>(1u), chromaGuard.engine.IdleThrashBackoffs());
+			Assert::AreEqual(static_cast<uint64_t>(1u), lcGuard.ctrl.IdleThrashBackoffs());
+			Assert::AreEqual(8.0, lumaGuard.engine.IdleTimeoutSeconds(), 1e-9, L"Luma thrash backoff must double timeout 4 -> 8 s");
+			Assert::AreEqual(8.0, chromaGuard.engine.IdleTimeoutSeconds(), 1e-9, L"Chroma thrash backoff must double timeout 4 -> 8 s");
+			Assert::AreEqual(8.0, lcGuard.ctrl.IdleTimeoutSeconds(), 1e-9, L"LateCarry thrash backoff must double timeout 4 -> 8 s");
+
+			// At t = 41.0 (elapsed = 5.0 s: >= min idle 4.0 s, but < backed-off 8.0 s), normal memoryPressure=false MUST NOT release!
+			Assert::IsFalse(lumaGuard.engine.TickIdle(ctx.gpu, false, 41.0, /*memoryPressure=*/false));
+			Assert::IsFalse(chromaGuard.engine.TickIdle(ctx.gpu, false, 41.0, /*memoryPressure=*/false));
+			Assert::IsFalse(lcGuard.ctrl.TickIdle(ctx.gpu, false, 41.0, /*memoryPressure=*/false));
+			Assert::IsTrue(lumaGuard.engine.AllocatedPersistentVramBytes() > 0u);
+			Assert::IsTrue(chromaGuard.engine.AllocatedPersistentVramBytes() > 0u);
+			Assert::IsTrue(lcGuard.ctrl.AllocatedPersistentVramBytes() > 0u);
+			Assert::AreEqual(static_cast<uint64_t>(1u), lumaGuard.engine.IdleReleaseCount());
+			Assert::AreEqual(static_cast<uint64_t>(1u), chromaGuard.engine.IdleReleaseCount());
+			Assert::AreEqual(static_cast<uint64_t>(1u), lcGuard.ctrl.IdleReleaseCount());
+
+			// ---- Step 6: memoryPressure = true uses minimum idleSeconds (4.0 s) floor immediately at t = 41.0! ----
+			Assert::IsTrue(lumaGuard.engine.TickIdle(ctx.gpu, false, 41.0, /*memoryPressure=*/true),
+				L"Luma memoryPressure=true must release using minimum idleSeconds floor (5.0 >= 4.0)");
+			Assert::IsTrue(chromaGuard.engine.TickIdle(ctx.gpu, false, 41.0, /*memoryPressure=*/true),
+				L"Chroma memoryPressure=true must release using minimum idleSeconds floor (5.0 >= 4.0)");
+			Assert::IsTrue(lcGuard.ctrl.TickIdle(ctx.gpu, false, 41.0, /*memoryPressure=*/true),
+				L"LateCarry memoryPressure=true must release using minimum idleSeconds floor (5.0 >= 4.0)");
+
+			Assert::AreEqual(static_cast<uint64_t>(0u), lumaGuard.engine.AllocatedPersistentVramBytes());
+			Assert::AreEqual(static_cast<uint64_t>(0u), chromaGuard.engine.AllocatedPersistentVramBytes());
+			Assert::AreEqual(static_cast<uint64_t>(0u), lcGuard.ctrl.AllocatedPersistentVramBytes());
+			Assert::AreEqual(static_cast<uint64_t>(2u), lumaGuard.engine.IdleReleaseCount());
+			Assert::AreEqual(static_cast<uint64_t>(2u), chromaGuard.engine.IdleReleaseCount());
+			Assert::AreEqual(static_cast<uint64_t>(2u), lcGuard.ctrl.IdleReleaseCount());
+
+			// Reactivation outside thrashWindowSeconds (t = 55.0, 55.0 - 41.0 = 14.0 >= 10.0) must NOT increment thrash backoff,
+			// while two more thrash cycles cap cleanly at maxIdleSeconds (16.0 s).
+			(void)runLumaSequence(300u, lumaChApply1);
+			(void)runChromaSequence(300u);
+			(void)runLateCarrySequence(lcGuard.ctrl, 300u);
+			Assert::IsFalse(lumaGuard.engine.TickIdle(ctx.gpu, true, 55.0));
+			Assert::IsFalse(chromaGuard.engine.TickIdle(ctx.gpu, true, 55.0));
+			Assert::IsFalse(lcGuard.ctrl.TickIdle(ctx.gpu, true, 55.0));
+			Assert::AreEqual(static_cast<uint64_t>(1u), lumaGuard.engine.IdleThrashBackoffs());
+			Assert::AreEqual(static_cast<uint64_t>(1u), chromaGuard.engine.IdleThrashBackoffs());
+			Assert::AreEqual(static_cast<uint64_t>(1u), lcGuard.ctrl.IdleThrashBackoffs());
+			Assert::AreEqual(8.0, lumaGuard.engine.IdleTimeoutSeconds(), 1e-9);
+
+			// Release at t = 64.0 (>= 8 s), thrash at t = 66.0 (-> 16 s), pressure-release at t = 71.0, thrash at t = 73.0 (capped at 16 s).
+			Assert::IsTrue(lumaGuard.engine.TickIdle(ctx.gpu, false, 64.0));
+			Assert::IsTrue(chromaGuard.engine.TickIdle(ctx.gpu, false, 64.0));
+			Assert::IsTrue(lcGuard.ctrl.TickIdle(ctx.gpu, false, 64.0));
+			(void)runLumaSequence(400u, lumaChApply1);
+			(void)runChromaSequence(400u);
+			(void)runLateCarrySequence(lcGuard.ctrl, 400u);
+			Assert::IsFalse(lumaGuard.engine.TickIdle(ctx.gpu, true, 66.0));
+			Assert::IsFalse(chromaGuard.engine.TickIdle(ctx.gpu, true, 66.0));
+			Assert::IsFalse(lcGuard.ctrl.TickIdle(ctx.gpu, true, 66.0));
+			Assert::AreEqual(16.0, lumaGuard.engine.IdleTimeoutSeconds(), 1e-9);
+			Assert::AreEqual(16.0, chromaGuard.engine.IdleTimeoutSeconds(), 1e-9);
+			Assert::AreEqual(16.0, lcGuard.ctrl.IdleTimeoutSeconds(), 1e-9);
+
+			Assert::IsTrue(lumaGuard.engine.TickIdle(ctx.gpu, false, 71.0, /*memoryPressure=*/true));
+			Assert::IsTrue(chromaGuard.engine.TickIdle(ctx.gpu, false, 71.0, /*memoryPressure=*/true));
+			Assert::IsTrue(lcGuard.ctrl.TickIdle(ctx.gpu, false, 71.0, /*memoryPressure=*/true));
+			(void)runLumaSequence(500u, lumaChApply1);
+			(void)runChromaSequence(500u);
+			(void)runLateCarrySequence(lcGuard.ctrl, 500u);
+			Assert::IsFalse(lumaGuard.engine.TickIdle(ctx.gpu, true, 73.0));
+			Assert::IsFalse(chromaGuard.engine.TickIdle(ctx.gpu, true, 73.0));
+			Assert::IsFalse(lcGuard.ctrl.TickIdle(ctx.gpu, true, 73.0));
+			Assert::AreEqual(16.0, lumaGuard.engine.IdleTimeoutSeconds(), 1e-9, L"IdleTimeoutSeconds must cap at maxIdleSeconds (16.0)");
+			Assert::AreEqual(16.0, chromaGuard.engine.IdleTimeoutSeconds(), 1e-9, L"IdleTimeoutSeconds must cap at maxIdleSeconds (16.0)");
+			Assert::AreEqual(16.0, lcGuard.ctrl.IdleTimeoutSeconds(), 1e-9, L"IdleTimeoutSeconds must cap at maxIdleSeconds (16.0)");
+			Assert::AreEqual(static_cast<uint64_t>(3u), lumaGuard.engine.IdleThrashBackoffs());
+			Assert::AreEqual(static_cast<uint64_t>(3u), chromaGuard.engine.IdleThrashBackoffs());
+			Assert::AreEqual(static_cast<uint64_t>(3u), lcGuard.ctrl.IdleThrashBackoffs());
+
+			// ---- Step 7 (MEDIUM-2): Null-arena private-scratch-only run with AllocatedPersistentVramBytes() == 0u ----
+			// Verifies TickIdle still detects & reclaims private `priv*` scratch textures and `paramSsbo_` via
+			// HasReleasableGpuResources() even when zero persistent staging/anchor/EB/summary textures are allocated!
+			{
+				const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RG32F);
+				const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RGBA32F);
+				Assert::IsNotNull(fmtRG32);
+				Assert::IsNotNull(fmtRGBA32);
+
+				OwnedTex zpRecUv(ctx.gpu), zpPrevUv(ctx.gpu), zpOutCD(ctx.gpu), zpOutDUv(ctx.gpu), zpOutDD(ctx.gpu);
+				OwnedTex zpMotVec(ctx.gpu), zpMotMeta(ctx.gpu), zpPrior(ctx.gpu);
+				OwnedTex zpLumaW(ctx.gpu), zpLumaDiag(ctx.gpu), zpLumaMg(ctx.gpu);
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, zpRecUv.tex, cW, cH, fmtRG32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, zpPrevUv.tex, cW, cH, fmtRG32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, zpOutCD.tex, cW, cH, fmtRG32, true, true, false, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, zpOutDUv.tex, cW, cH, fmtRGBA32, true, true, false, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, zpOutDD.tex, cW, cH, fmtRG32, true, true, false, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, zpMotVec.tex, 3 * cw, ch, fmtRGBA32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, zpMotMeta.tex, 3 * cw, ch, fmtRG32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, zpPrior.tex, cw, ch, fmtRGBA32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, zpLumaW.tex, 3 * cw, ch, fmtRGBA32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, zpLumaDiag.tex, 3 * cw, ch, fmtRGBA32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, zpLumaMg.tex, 3 * cw, ch, fmtRGBA32, true, false, true, false));
+
+				std::vector<float> uvRecBuf(static_cast<size_t>(cW * cH * 2), 512.0f);
+				std::vector<float> uvPrevBuf(static_cast<size_t>(cW * cH * 2), 516.0f);
+				std::vector<float> mvZeroBuf(static_cast<size_t>(3 * cw * ch * 4), 0.0f);
+				std::vector<float> mmValidBuf(static_cast<size_t>(3 * cw * ch * 2), 0.0f);
+				for (size_t i = 0; i < static_cast<size_t>(3 * cw * ch); ++i)
+					mmValidBuf[i * 2u + 1u] = 1.0f;
+				std::vector<float> priorBuf(static_cast<size_t>(cw * ch * 4), 0.0f);
+				for (size_t i = 0; i < static_cast<size_t>(cw * ch); ++i)
+					priorBuf[i * 4u + 2u] = 1.0f;
+				std::vector<float> lumaWBuf(static_cast<size_t>(3 * cw * ch * 4), 0.0f);
+				std::vector<float> lumaDiagBuf(static_cast<size_t>(3 * cw * ch * 4), 36.0f);
+				std::vector<float> lumaMgBuf(static_cast<size_t>(3 * cw * ch * 4), 1.0f);
+				for (size_t i = 0; i < static_cast<size_t>(3 * cw * ch); ++i)
+					lumaWBuf[i * 4u + 0u] = 0.5f;
+
+				Assert::IsTrue(Detail::UploadFloats(ctx.gpu, zpRecUv.tex, uvRecBuf.data()));
+				Assert::IsTrue(Detail::UploadFloats(ctx.gpu, zpPrevUv.tex, uvPrevBuf.data()));
+				Assert::IsTrue(Detail::UploadFloats(ctx.gpu, zpMotVec.tex, mvZeroBuf.data()));
+				Assert::IsTrue(Detail::UploadFloats(ctx.gpu, zpMotMeta.tex, mmValidBuf.data()));
+				Assert::IsTrue(Detail::UploadFloats(ctx.gpu, zpPrior.tex, priorBuf.data()));
+				Assert::IsTrue(Detail::UploadFloats(ctx.gpu, zpLumaW.tex, lumaWBuf.data()));
+				Assert::IsTrue(Detail::UploadFloats(ctx.gpu, zpLumaDiag.tex, lumaDiagBuf.data()));
+				Assert::IsTrue(Detail::UploadFloats(ctx.gpu, zpLumaMg.tex, lumaMgBuf.data()));
+
+				Config zpCfg = MakePreset(Preset::Reference, Mode::On);
+				zpCfg.chromaReuseLumaWeights = true;
+				zpCfg.enableLeanChromaLumaReuse = true;
+				zpCfg.enableGpuCounterSummary = false;
+				zpCfg.enableAnchoredCarry = false;
+				zpCfg.enableDpbDetailBankV2 = false;
+
+				ChromaEngineGuard zpGuard(ctx.gpu, zpCfg);
+				zpGuard.engine.SetIdleSettings(idleSettings);
+
+				RefRole zpRoles[kMaxBlendRefs] = { RefRole::PrevPeak, RefRole::NextPeak, RefRole::PrevPeak2, RefRole::Carry };
+
+				ChromaGpuInput zpIn{};
+				zpIn.seq = 600u;
+				zpIn.lumaW = w;
+				zpIn.lumaH = h;
+				zpIn.deliveredFormat = DeliveredChromaFormat::Yuv420;
+				zpIn.codedSubsampling = ChromaSubsampling::Yuv420;
+				zpIn.siting = SitingSpec::Left();
+				zpIn.activeRect = full;
+				zpIn.receivedTex = zpRecUv.tex;
+				zpIn.cleanUvTex = zpRecUv.tex;
+				zpIn.hasCleanSplit = true;
+				zpIn.prevPeak = { zpPrevUv.tex, &stillMf, false };
+				zpIn.motionVecTex = zpMotVec.tex;
+				zpIn.motionMetaTex = zpMotMeta.tex;
+				zpIn.cellPriorTex = zpPrior.tex;
+				zpIn.hasStepPrior = true;
+				zpIn.estimatedStepDelta = 24.0;
+				zpIn.lumaCellWeightsTex = zpLumaW.tex;
+				zpIn.lumaCellDiagCTex = zpLumaDiag.tex;
+				zpIn.lumaMotionGateTex = zpLumaMg.tex;
+				zpIn.lumaRefRoles = zpRoles;
+				zpIn.lumaActiveRefCount = 1;
+
+				ChromaGpuOutput zpOut{};
+				zpOut.outCodedDeltaTex = zpOutCD.tex;
+				zpOut.outDeliveredUvTex = zpOutDUv.tex;
+				zpOut.outDeliveredDeltaTex = zpOutDD.tex;
+				zpOut.readbackCellDiagnostics = false;
+
+				Assert::IsTrue(zpGuard.engine.ProcessChromaGpu(ctx.gpu, ctx.dispatch, zpIn, zpOut, /*arena=*/nullptr, nullptr),
+					L"MEDIUM-2 zero-persistent private-scratch Chroma run failed");
+				Assert::IsTrue(zpOut.usedLeanLumaReuse, L"MEDIUM-2 setup: lean luma reuse must be active to skip C2 persistent allocs");
+				Assert::AreEqual(static_cast<uint64_t>(0u), zpGuard.engine.AllocatedPersistentVramBytes(),
+					L"MEDIUM-2 setup: prepacked zero-copy lean run must allocate 0 persistent VRAM bytes");
+				Assert::IsTrue(zpGuard.engine.HasReleasableGpuResources(),
+					L"MEDIUM-2: null-arena private scratch textures + paramSsbo_ must mark HasReleasableGpuResources() == true");
+				Assert::IsFalse(zpGuard.engine.TickIdle(ctx.gpu, true, 0.0));
+				Assert::IsTrue(zpGuard.engine.TickIdle(ctx.gpu, false, 10.0),
+					L"MEDIUM-2: TickIdle must reclaim private scratch textures even when AllocatedPersistentVramBytes() == 0");
+				Assert::AreEqual(static_cast<uint64_t>(1u), zpGuard.engine.IdleReleaseCount());
+				Assert::IsFalse(zpGuard.engine.HasReleasableGpuResources(),
+					L"MEDIUM-2: HasReleasableGpuResources() must be false after TickIdle release");
+			}
+		}
+
+		// =========================================================================
+		// 20. Compile-Time Specialized Shader Permutations (TD_REF_K = 1..3, Macro
+		//     Guards, Stale Cache Keys, TD_CELL_PX = 16/32, Chroma Asymmetric Cb/Cr
+		//     Luma-Reuse OFF/ON/Lean) & Adversarial Dirty-Tile NaN Guard (+ !flagsClear)
+		// =========================================================================
+		BEGIN_TEST_METHOD_ATTRIBUTE(TdV2SpecializedShaderPermutationsAndDirtyTileNanParity)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TdV2SpecializedShaderPermutationsAndDirtyTileNanParity)
+		{
+			WarpGpuContext ctx;
+
+			struct OwnedTex
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				explicit OwnedTex(pl_gpu g) : gpu(g) {}
+				~OwnedTex()
+				{
+					if (gpu != nullptr && tex != nullptr)
+						pl_tex_destroy(gpu, &tex);
+				}
+				OwnedTex(const OwnedTex&) = delete;
+				OwnedTex& operator=(const OwnedTex&) = delete;
+			};
+
+			struct ChromaEngineGuard
+			{
+				pl_gpu gpu = nullptr;
+				TdV2ChromaGpuEngine engine;
+				explicit ChromaEngineGuard(pl_gpu g, const Config& cfg = Config{})
+					: gpu(g), engine(cfg) {}
+				~ChromaEngineGuard() { engine.Release(gpu); }
+				ChromaEngineGuard(const ChromaEngineGuard&) = delete;
+				ChromaEngineGuard& operator=(const ChromaEngineGuard&) = delete;
+			};
+
+			const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R32F);
+			const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RG32F);
+			const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RGBA32F);
+			Assert::IsNotNull(fmtR32);
+			Assert::IsNotNull(fmtRG32);
+			Assert::IsNotNull(fmtRGBA32);
+
+			auto uploadPackedUvRG32F = [&](pl_tex tex, const TdV2Plane& cb, const TdV2Plane& cr) -> bool
+			{
+				if (!tex || cb.w != cr.w || cb.h != cr.h || cb.Empty())
+					return false;
+				std::vector<float> buf(static_cast<size_t>(cb.w) * static_cast<size_t>(cb.h) * 2u, 0.0f);
+				for (size_t i = 0; i < cb.v.size(); ++i)
+				{
+					buf[i * 2u + 0u] = static_cast<float>(cb.v[i]);
+					buf[i * 2u + 1u] = static_cast<float>(cr.v[i]);
+				}
+				return Detail::UploadFloats(ctx.gpu, tex, buf.data());
+			};
+
+			auto downloadPackedUvRG32F = [&](pl_tex tex, int pw, int ph, TdV2Plane& outCb, TdV2Plane& outCr) -> bool
+			{
+				std::vector<float> buf(static_cast<size_t>(pw) * static_cast<size_t>(ph) * 2u, 0.0f);
+				if (!Detail::DownloadFloats(ctx.gpu, tex, buf.data()))
+					return false;
+				outCb = TdV2Plane(pw, ph, 0.0);
+				outCr = TdV2Plane(pw, ph, 0.0);
+				for (size_t i = 0; i < outCb.v.size(); ++i)
+				{
+					outCb.v[i] = static_cast<double>(buf[i * 2u + 0u]);
+					outCr.v[i] = static_cast<double>(buf[i * 2u + 1u]);
+				}
+				return true;
+			};
+
+			auto downloadDeliveredUvRGBA32F = [&](pl_tex tex, int pw, int ph, TdV2Plane& outCb, TdV2Plane& outCr) -> bool
+			{
+				std::vector<float> buf(static_cast<size_t>(pw) * static_cast<size_t>(ph) * 4u, 0.0f);
+				if (!Detail::DownloadFloats(ctx.gpu, tex, buf.data()))
+					return false;
+				outCb = TdV2Plane(pw, ph, 0.0);
+				outCr = TdV2Plane(pw, ph, 0.0);
+				for (size_t i = 0; i < outCb.v.size(); ++i)
+				{
+					outCb.v[i] = static_cast<double>(buf[i * 4u + 0u]);
+					outCr.v[i] = static_cast<double>(buf[i * 4u + 1u]);
+				}
+				return true;
+			};
+
+			// =====================================================================
+			// Part A: Luma Specialized Shader Permutations on ONE Shared Engine
+			//   - TD_REF_K = 1, 2, 3
+			//   - enableRegionTailoring, enableEdgeAwareWeightUpsample,
+			//     enableNeighborhoodSoftClamp, enableSmoothLayer4Guard
+			//   - Preset::Reference <-> Preset::RealTime (p1_cur_fine_down / p1_half_2d)
+			//   - TD_CELL_PX = 16 -> 32 -> 16 (#if TD_CELL_PX > 16 subTiles > 1 loop!)
+			// =====================================================================
+			{
+				const double camDx = 1.5;
+				const double camDy = 0.5;
+				ComplexSceneBundle f0 = BuildComplexFrame(0, camDx, camDy, /*stampSpecialRegions=*/true);
+				ComplexSceneBundle f1 = BuildComplexFrame(1, camDx, camDy, /*stampSpecialRegions=*/true);
+
+				// Plant localized fine impulses inside Camera cell (3, 2) on refs so 3x3 neighborhood 3-sigma
+				// soft clamp (`#if TD_NEED_NBR_CLAMP`) genuinely engages when toggled ON!
+				f1.prevClean.at(55, 39) += 22.0;
+				f1.nextClean.at(57, 41) -= 22.0;
+
+				// Explicit per-pixel edge silhouette map across x = 32 so edge-aware & region-tailoring branches engage.
+				TdV2Plane edgeMap(f1.w, f1.h, 0.05);
+				for (int y = 0; y < f1.h; ++y)
+					for (int x = 30; x <= 34; ++x)
+						edgeMap.at(x, y) = 0.95;
+
+				// Reuse ONE TdV2GpuEngine across ALL permutations to expose any stale shader-cache key collision!
+				GpuEngineGuard sharedLumaGuard(ctx.gpu, MakePreset(Preset::Reference, Mode::On));
+
+				struct LumaPerm
+				{
+					const char* tag;
+					int refK;
+					Preset preset;
+					bool regionTailoring;
+					bool edgeUpsample;
+					bool nbrSoftClamp;
+					bool smoothL4Guard;
+				};
+
+				const LumaPerm perms[] = {
+					{ "Luma-K1-Base",        1, Preset::Reference, false, false, false, true  },
+					{ "Luma-K2-Base",        2, Preset::Reference, false, false, false, true  },
+					{ "Luma-K3-Base",        3, Preset::Reference, false, false, false, true  },
+					{ "Luma-K2-RegTailor",   2, Preset::Reference, true,  false, false, true  },
+					{ "Luma-K2-EdgeUp",      2, Preset::Reference, false, true,  false, true  },
+					{ "Luma-K2-NbrClamp",    2, Preset::Reference, false, false, true,  true  },
+					{ "Luma-K2-NoSmoothL4",  2, Preset::Reference, false, false, false, false },
+					{ "Luma-K3-AllMacros",   3, Preset::Reference, true,  true,  true,  false },
+					{ "Luma-K1-AllMacros",   1, Preset::Reference, true,  true,  true,  true  },
+					{ "Luma-K2-RealTime",    2, Preset::RealTime,  false, false, true,  true  },
+					{ "Luma-K2-BackToRef",   2, Preset::Reference, false, false, false, true  },
+				};
+
+				TdV2Plane k2BaseOutY, k2RegOutY, k2EdgeOutY, k2ClampOutY, k2NoSmoothOutY, k2BackRefOutY;
+
+				uint64_t seqCounter = 1000u;
+				for (const LumaPerm& pm : perms)
+				{
+					Config cfg = MakePreset(pm.preset, Mode::On);
+					cfg.enableLongAnchor = false;
+					cfg.enableCarryForward = (pm.refK == 3);
+					cfg.enableA2eEmpiricalPrior = false;
+					cfg.enableRegionTailoring = pm.regionTailoring;
+					cfg.enableEdgeAwareWeightUpsample = pm.edgeUpsample;
+					cfg.enableNeighborhoodSoftClamp = pm.nbrSoftClamp;
+					cfg.enableSmoothLayer4Guard = pm.smoothL4Guard;
+
+					TdV2ReferenceEngine cpuEng(cfg);
+					sharedLumaGuard.engine.SetConfig(cfg);
+					sharedLumaGuard.engine.ResetCarry(ctx.gpu);
+
+					if (pm.refK == 3)
+					{
+						FrameProcessInput seedIn = MakeFrameInput(f0, seqCounter++, /*withPeaks=*/false, /*transformIdentified8x8=*/false, /*isCut=*/true);
+						const FrameProcessResult cSeed = cpuEng.ProcessFrame(seedIn, nullptr);
+						const GpuProcessResult gSeed = sharedLumaGuard.engine.ProcessFrame(ctx.gpu, ctx.dispatch, seedIn, nullptr, nullptr);
+						Assert::IsTrue(gSeed.succeeded && cpuEng.HasCarry() && sharedLumaGuard.engine.HasCarry());
+						Assert::AreEqual(0.0, MaxAbsDiffFull(cSeed.outputY, gSeed.outputY));
+					}
+
+					FrameProcessInput in = MakeFrameInput(f1, seqCounter++, /*withPeaks=*/true, /*transformIdentified8x8=*/false, /*isCut=*/false);
+					in.edgeMapPlane = &edgeMap;
+					if (pm.refK == 1)
+					{
+						in.nextPeak = ReferenceInput{};
+						in.hasCarryMotion = false;
+					}
+					else if (pm.refK == 2)
+					{
+						in.hasCarryMotion = false;
+					}
+
+					const FrameProcessResult cpuRes = cpuEng.ProcessFrame(in, nullptr);
+					const GpuProcessResult gpuRes = sharedLumaGuard.engine.ProcessFrame(ctx.gpu, ctx.dispatch, in, nullptr, nullptr);
+					Assert::AreEqual(static_cast<size_t>(pm.refK), gpuRes.activeRefCount,
+						FormatTagMsg(pm.tag, "activeRefCount mismatch").c_str());
+					AssertCpuGpuFrameParity(cpuRes, gpuRes, f1.curClean, f1.receivedY, f1.active, pm.tag);
+					Assert::AreEqual(cpuRes.guardViolationCells, gpuRes.guardViolationCells,
+						FormatTagMsg(pm.tag, "guardViolationCells parity mismatch").c_str());
+					if (!pm.regionTailoring)
+					{
+						Assert::IsTrue(gpuRes.guardViolationCells >= 1u,
+							FormatTagMsg(pm.tag, "Layer-4 TdGuardPort must actively engage on non-tailored permutation").c_str());
+					}
+
+					if (std::strcmp(pm.tag, "Luma-K2-Base") == 0) k2BaseOutY = gpuRes.outputY;
+					if (std::strcmp(pm.tag, "Luma-K2-RegTailor") == 0) k2RegOutY = gpuRes.outputY;
+					if (std::strcmp(pm.tag, "Luma-K2-EdgeUp") == 0) k2EdgeOutY = gpuRes.outputY;
+					if (std::strcmp(pm.tag, "Luma-K2-NbrClamp") == 0) k2ClampOutY = gpuRes.outputY;
+					if (std::strcmp(pm.tag, "Luma-K2-NoSmoothL4") == 0) k2NoSmoothOutY = gpuRes.outputY;
+					if (std::strcmp(pm.tag, "Luma-K2-BackToRef") == 0) k2BackRefOutY = gpuRes.outputY;
+				}
+
+				// Non-vacuity & cache-return proof: every macro toggle genuinely alters K=2 output (> 1e-4 codes),
+				// and returning to Luma-K2-Base reproduces exact 0.0 diff!
+				Assert::IsTrue(MaxAbsDiffFull(k2RegOutY, k2BaseOutY) > 1e-4, L"enableRegionTailoring macro branch vacuous");
+				Assert::IsTrue(MaxAbsDiffFull(k2EdgeOutY, k2BaseOutY) > 1e-4, L"enableEdgeAwareWeightUpsample macro branch vacuous");
+				Assert::IsTrue(MaxAbsDiffFull(k2ClampOutY, k2BaseOutY) > 1e-4, L"enableNeighborhoodSoftClamp macro branch vacuous");
+				Assert::IsTrue(MaxAbsDiffFull(k2NoSmoothOutY, k2BaseOutY) > 1e-4, L"enableSmoothLayer4Guard toggle vacuous");
+				Assert::AreEqual(0.0, MaxAbsDiffFull(k2BackRefOutY, k2BaseOutY),
+					L"Switching presets/macros on shared TdV2GpuEngine must return bit-identically to K=2 Reference baseline");
+
+				// TD_CELL_PX = 16 -> 32 -> 16 transition on the SAME shared TdV2GpuEngine (verifying `#if TD_CELL_PX > 16`
+				// `subTiles > 1` loop in `p4_fused_apply_guard` with active Layer-4 grain guard violation!).
+				{
+					const int w32 = 64, h32 = 64, cpx32 = 32, cw32 = 2, ch32 = 2;
+					const ActiveRect act32{ 0, 4, w32, h32 - 4 };
+					TdV2Plane cur32 = f1.curClean;
+					TdV2Plane rec32 = f1.receivedY;
+					TdV2Plane prev32 = f1.prevClean;
+					TdV2Plane next32 = f1.nextClean;
+					// Stamp the entire top two 32x32 cells (y in [act32.y0, 32)) as smooth sky + leaked grain + own grain
+					// (without mixing Overlay / DynamicTexture stripes from y in [16, 32)) so Layer-4 genuinely fires!
+					std::mt19937 g32Rng(7832u);
+					std::normal_distribution<double> g32Own(0.0, 1.5);
+					std::normal_distribution<double> g32Leak(0.0, 6.0);
+					std::normal_distribution<double> g32Code(0.0, 5.0);
+					for (int y = act32.y0; y < 32; ++y)
+					{
+						for (int x = 0; x < w32; ++x)
+						{
+							const double sky = 420.0 + 0.35 * static_cast<double>(x) + 0.25 * static_cast<double>(y);
+							prev32.at(x, y) = sky;
+							next32.at(x, y) = sky;
+							cur32.at(x, y) = sky + g32Leak(g32Rng) + g32Code(g32Rng);
+							rec32.at(x, y) = cur32.at(x, y) + g32Own(g32Rng);
+						}
+					}
+					FillLetterboxBars(cur32, act32, 64.0, 72.0);
+					FillLetterboxBars(rec32, act32, 64.0, 72.0);
+					FillLetterboxBars(prev32, act32, 130.0, 145.0);
+					FillLetterboxBars(next32, act32, 135.0, 150.0);
+
+					const CellMotionField prevMf32 = CellMotionField::Uniform(cw32, ch32, -camDx, -camDy, -camDx, -camDy, RegionMotionClass::Camera);
+					const CellMotionField nextMf32 = CellMotionField::Uniform(cw32, ch32, +camDx, +camDy, +camDx, +camDy, RegionMotionClass::Camera);
+					const std::vector<double> grainVar32 = { 36.0, 36.0, 0.0, 0.0 };
+
+					for (bool smoothL4 : { true, false })
+					{
+						Config cfg32 = MakePreset(Preset::Reference, Mode::On);
+						cfg32.cellPx = cpx32;
+						cfg32.grainCellPx = cpx32;
+						cfg32.enableLongAnchor = false;
+						cfg32.enableCarryForward = false;
+						cfg32.enableA2eEmpiricalPrior = false;
+						cfg32.enableSmoothLayer4Guard = smoothL4;
+
+						FrameProcessInput in32{};
+						in32.seq = seqCounter++;
+						in32.receivedY = rec32;
+						in32.cleanY = cur32;
+						in32.hasCleanSplit = true;
+						in32.retainedGrainVar = grainVar32;
+						in32.activeRect = act32;
+						in32.prevPeak = { &prev32, &prevMf32, false };
+						in32.nextPeak = { &next32, &nextMf32, false };
+						in32.hasStepPrior = true;
+						in32.estimatedStepDelta = 24.0;
+						in32.deadZonePhi = kDeadZonePhiInter;
+						in32.zeroCoeffFraction = 0.35;
+
+						TdV2ReferenceEngine cpu32(cfg32);
+						sharedLumaGuard.engine.SetConfig(cfg32);
+						sharedLumaGuard.engine.ResetCarry(ctx.gpu);
+						const FrameProcessResult cRes32 = cpu32.ProcessFrame(in32, nullptr);
+						const GpuProcessResult gRes32 = sharedLumaGuard.engine.ProcessFrame(ctx.gpu, ctx.dispatch, in32, nullptr, nullptr);
+						Assert::AreEqual(cw32, gRes32.cellsW);
+						Assert::AreEqual(ch32, gRes32.cellsH);
+						Assert::IsTrue(cRes32.guardViolationCells >= 1u && gRes32.guardViolationCells >= 1u,
+							L"TD_CELL_PX=32 must actively trigger Layer-4 guard on both CPU and GPU");
+						AssertCpuGpuFrameParity(cRes32, gRes32, cur32, rec32, act32,
+							smoothL4 ? "Luma-CellPx32-SmoothL4" : "Luma-CellPx32-DirectL4");
+					}
+
+					// Transition back 32 -> 16 on the SAME sharedLumaGuard and verify exact match to k2BaseOutY!
+					Config cfgBack16 = MakePreset(Preset::Reference, Mode::On);
+					cfgBack16.enableLongAnchor = false;
+					cfgBack16.enableCarryForward = false;
+					cfgBack16.enableA2eEmpiricalPrior = false;
+					sharedLumaGuard.engine.SetConfig(cfgBack16);
+					sharedLumaGuard.engine.ResetCarry(ctx.gpu);
+					FrameProcessInput inBack16 = MakeFrameInput(f1, seqCounter++, /*withPeaks=*/true, /*transformIdentified8x8=*/false, /*isCut=*/false);
+					inBack16.edgeMapPlane = &edgeMap;
+					inBack16.hasCarryMotion = false;
+					const GpuProcessResult gBack16 = sharedLumaGuard.engine.ProcessFrame(ctx.gpu, ctx.dispatch, inBack16, nullptr, nullptr);
+					Assert::IsTrue(gBack16.succeeded);
+					Assert::AreEqual(0.0, MaxAbsDiffFull(gBack16.outputY, k2BaseOutY),
+						L"TD_CELL_PX 32 -> 16 cache transition must match 16-px baseline bit-for-bit");
+				}
+			}
+
+			// =====================================================================
+			// Part B: Chroma reuseLumaWeights OFF vs ON (Non-Lean & Lean) Across
+			//         K = 1, 2, 3 (`c3Hdr[0..11]`), `!canCacheSingle` Multi-Subtile
+			//         `TD_CH_STORE_FINE_DIFF == 0` Guard, & Cb/Cr Swap Negative Control
+			// =====================================================================
+			{
+				const int lumaW = 96;
+				const int lumaH = 96;
+				const int cellPx = 16;
+				const int cw = lumaW / cellPx; // 6
+				const int ch = lumaH / cellPx; // 6
+				const int cW = lumaW / 2;      // 48
+				const int cH = lumaH / 2;      // 48
+				const ActiveRect fullLuma = ActiveRect::Full(lumaW, lumaH);
+				// TopLeftType2 maps 4:2:0 coded (cx, cy) -> exact integer luma (2*cx, 2*cy), so 0-motion DPB
+				// anchor canvas sampling on CPU matches GPU coded-grid chromaAnchorUvTex_ 1:1 at K = 3!
+				const SitingSpec siting = SitingSpec::TopLeftType2();
+				const double panX = 1.0;
+				const double panY = -0.5;
+				const CellMotionField prevMf = CellMotionField::Uniform(cw, ch, -panX, -panY, -panX, -panY, RegionMotionClass::Camera);
+				const CellMotionField nextMf = CellMotionField::Uniform(cw, ch, +panX, +panY, +panX, +panY, RegionMotionClass::Camera);
+				const CellMotionField zeroMf = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Camera);
+
+				auto sampleAsymCbAtLuma = [](double lx, double ly) -> double
+				{
+					return 512.0 + 48.0 * std::sin(2.0 * kPi * lx / 38.0 + 0.2)
+					             + 16.0 * std::cos(2.0 * kPi * lx / 11.0)
+					             + 8.0 * std::sin(2.0 * kPi * (lx / 5.4 + ly / 18.0));
+				};
+				auto sampleAsymCrAtLuma = [](double lx, double ly) -> double
+				{
+					return 512.0 - 44.0 * std::cos(2.0 * kPi * ly / 34.0 - 0.3)
+					             + 15.0 * std::sin(2.0 * kPi * ly / 10.2)
+					             - 9.0 * std::cos(2.0 * kPi * (ly / 5.2 - lx / 17.0));
+				};
+
+				auto addSmallRefDither = [](const TdV2Plane& base, uint32_t seed) -> TdV2Plane
+				{
+					TdV2Plane out = base;
+					std::mt19937 rng(seed);
+					std::uniform_real_distribution<double> ud(-0.6, 0.6);
+					for (double& v : out.v)
+						v += ud(rng);
+					return out;
+				};
+
+				const TdV2Plane masterY  = RenderScene(lumaW, lumaH, 1.0 * panX, 1.0 * panY);
+				const TdV2Plane prevRefY = addSmallRefDither(RenderScene(lumaW, lumaH, 0.0, 0.0), 20111u);
+				const TdV2Plane nextRefY = addSmallRefDither(RenderScene(lumaW, lumaH, 2.0 * panX, 2.0 * panY), 20112u);
+				const TdV2Plane ancRefY  = addSmallRefDither(masterY, 20113u);
+				const TdV2Plane curY = AddCodingDamage(masterY, 9.0, 20101u, 0.30, fullLuma);
+
+				TdV2Plane masterCb(cW, cH, 0.0), masterCr(cW, cH, 0.0);
+				TdV2Plane prevCbBase(cW, cH, 0.0), prevCrBase(cW, cH, 0.0);
+				TdV2Plane nextCbBase(cW, cH, 0.0), nextCrBase(cW, cH, 0.0);
+				TdV2Plane curCb(cW, cH, 0.0), curCr(cW, cH, 0.0);
+				for (int cy = 0; cy < cH; ++cy)
+				{
+					const double ly = siting.CodedToLumaY(static_cast<double>(cy), 2);
+					for (int cx = 0; cx < cW; ++cx)
+					{
+						const double lx = siting.CodedToLumaX(static_cast<double>(cx), 2);
+						masterCb.at(cx, cy) = sampleAsymCbAtLuma(lx - panX, ly - panY);
+						masterCr.at(cx, cy) = sampleAsymCrAtLuma(lx - panX, ly - panY);
+						prevCbBase.at(cx, cy) = sampleAsymCbAtLuma(lx, ly);
+						prevCrBase.at(cx, cy) = sampleAsymCrAtLuma(lx, ly);
+						nextCbBase.at(cx, cy) = sampleAsymCbAtLuma(lx - 2.0 * panX, ly - 2.0 * panY);
+						nextCrBase.at(cx, cy) = sampleAsymCrAtLuma(lx - 2.0 * panX, ly - 2.0 * panY);
+
+						// Orthogonal / opposite-sign compression bias on Cb (varies with cy) vs Cr (varies with cx):
+						const double errCb = -4.5 * std::cos(2.0 * kPi * cy / 24.0) - 2.0 * std::cos(2.0 * kPi * cx / 3.5);
+						const double errCr = +4.5 * std::sin(2.0 * kPi * cx / 24.0) + 2.0 * std::sin(2.0 * kPi * cy / 3.5);
+						curCb.at(cx, cy) = masterCb.at(cx, cy) + errCb;
+						curCr.at(cx, cy) = masterCr.at(cx, cy) + errCr;
+					}
+				}
+				const TdV2Plane prevCb = addSmallRefDither(prevCbBase, 20114u);
+				const TdV2Plane prevCr = addSmallRefDither(prevCrBase, 20115u);
+				const TdV2Plane nextCb = addSmallRefDither(nextCbBase, 20116u);
+				const TdV2Plane nextCr = addSmallRefDither(nextCrBase, 20117u);
+				const TdV2Plane ancCb  = addSmallRefDither(masterCb, 20118u);
+				const TdV2Plane ancCr  = addSmallRefDither(masterCr, 20119u);
+
+				ChromaEngineGuard sharedChromaGuard(ctx.gpu, MakePreset(Preset::Reference, Mode::On));
+				GpuEngineGuard sharedLumaForChroma(ctx.gpu, MakePreset(Preset::Reference, Mode::On));
+				constexpr double kChromaParityTol = 2e-3;
+				constexpr double kLeanReuseParityTol = 5e-3;
+
+				OwnedTex tRecUv(ctx.gpu), tCleanUv(ctx.gpu), tPrevUv(ctx.gpu), tNextUv(ctx.gpu), tAncUv(ctx.gpu);
+				OwnedTex tOutCodedDelta(ctx.gpu), tOutDelivUv(ctx.gpu);
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tRecUv.tex, cW, cH, fmtRG32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tCleanUv.tex, cW, cH, fmtRG32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tPrevUv.tex, cW, cH, fmtRG32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tNextUv.tex, cW, cH, fmtRG32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tAncUv.tex, cW, cH, fmtRG32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tOutCodedDelta.tex, cW, cH, fmtRG32, true, true, false, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tOutDelivUv.tex, cW, cH, fmtRGBA32, true, true, false, true));
+				Assert::IsTrue(uploadPackedUvRG32F(tCleanUv.tex, curCb, curCr));
+				Assert::IsTrue(uploadPackedUvRG32F(tPrevUv.tex, prevCb, prevCr));
+				Assert::IsTrue(uploadPackedUvRG32F(tNextUv.tex, nextCb, nextCr));
+				Assert::IsTrue(uploadPackedUvRG32F(tAncUv.tex, ancCb, ancCr));
+
+				auto seedChromaAnchorCpuAndGpu = [&](TdV2ChromaEngine& cpuCh, uint64_t seedSeq)
+				{
+					ChromaProcessInput cSeed{};
+					cSeed.seq = seedSeq;
+					cSeed.deliveredFormat = DeliveredChromaFormat::Yuv420;
+					cSeed.codedSubsampling = ChromaSubsampling::Yuv420;
+					cSeed.siting = siting;
+					cSeed.lumaW = lumaW;
+					cSeed.lumaH = lumaH;
+					cSeed.activeRect = fullLuma;
+					cSeed.receivedCb = ancCb;
+					cSeed.receivedCr = ancCr;
+					cSeed.cleanCb = ancCb;
+					cSeed.cleanCr = ancCr;
+					cSeed.hasCleanSplit = true;
+					cSeed.isAnchorFrame = true;
+					cSeed.enableCarriedCfl = false;
+					(void)cpuCh.ProcessFrame(cSeed, nullptr);
+
+					ChromaGpuInput gSeed{};
+					gSeed.seq = seedSeq;
+					gSeed.lumaW = lumaW;
+					gSeed.lumaH = lumaH;
+					gSeed.deliveredFormat = DeliveredChromaFormat::Yuv420;
+					gSeed.codedSubsampling = ChromaSubsampling::Yuv420;
+					gSeed.siting = siting;
+					gSeed.activeRect = fullLuma;
+					gSeed.receivedTex = tAncUv.tex;
+					gSeed.cleanUvTex = tAncUv.tex;
+					gSeed.hasCleanSplit = true;
+					gSeed.isAnchorFrame = true;
+					ChromaGpuOutput gSeedOut{};
+					gSeedOut.outCodedDeltaTex = tOutCodedDelta.tex;
+					gSeedOut.outDeliveredUvTex = tOutDelivUv.tex;
+					Assert::IsTrue(sharedChromaGuard.engine.ProcessChromaGpu(ctx.gpu, ctx.dispatch, gSeed, gSeedOut, nullptr, nullptr));
+					Assert::IsTrue(sharedChromaGuard.engine.HasChromaAnchor(), L"K=3 chroma anchor seed failed");
+				};
+
+				// 1. reuseLumaWeights = OFF across K = 1, 2, 3 (`c3Hdr[0, 4, 8]`) and enableSmoothLayer4Guard ON vs OFF
+				TdV2Plane k2OffSmoothCb, k2OffSmoothCr, k2OffNoSmoothCb, k2OffNoSmoothCr;
+				for (int refK : { 1, 2, 3 })
+				{
+					for (bool smoothL4 : { true, false })
+					{
+						Config cCfg = MakePreset(Preset::Reference, Mode::On);
+						cCfg.enableLongAnchor = false;
+						cCfg.enableA2eEmpiricalPrior = false;
+						cCfg.chromaReuseLumaWeights = false;
+						cCfg.enableLeanChromaLumaReuse = false;
+						cCfg.enableSmoothLayer4Guard = smoothL4;
+						cCfg.enableAnchoredCarry = (refK == 3);
+						cCfg.enableDpbDetailBankV2 = (refK == 3);
+						cCfg.enableDpbKalmanAccum = false;
+						cCfg.enableDpbAgreementVoter = false;
+						cCfg.enableDpbNeighborhoodEnvelopeClamp = false;
+
+						TdV2Plane noisyRecCb = curCb;
+						std::mt19937 gRng(2199u);
+						std::normal_distribution<double> gOwn(0.0, 1.2);
+						for (size_t i = 0; i < noisyRecCb.v.size(); ++i)
+							noisyRecCb.v[i] += gOwn(gRng);
+						Assert::IsTrue(uploadPackedUvRG32F(tRecUv.tex, noisyRecCb, curCr));
+
+						TdV2ChromaEngine cpuCh(cCfg);
+						sharedChromaGuard.engine.SetConfig(cCfg);
+						sharedChromaGuard.engine.Reset();
+						if (refK == 3)
+							seedChromaAnchorCpuAndGpu(cpuCh, static_cast<uint64_t>(2100 + (smoothL4 ? 1 : 0)));
+
+						ChromaProcessInput cIn{};
+						cIn.seq = static_cast<uint64_t>(2110 + refK * 10 + (smoothL4 ? 1 : 0));
+						cIn.deliveredFormat = DeliveredChromaFormat::Yuv420;
+						cIn.codedSubsampling = ChromaSubsampling::Yuv420;
+						cIn.siting = siting;
+						cIn.lumaW = lumaW;
+						cIn.lumaH = lumaH;
+						cIn.activeRect = fullLuma;
+						cIn.receivedCb = noisyRecCb;
+						cIn.receivedCr = curCr;
+						cIn.cleanCb = curCb;
+						cIn.cleanCr = curCr;
+						cIn.hasCleanSplit = true;
+						cIn.prevPeak = { &prevCb, &prevCr, &prevMf, false };
+						if (refK >= 2)
+							cIn.nextPeak = { &nextCb, &nextCr, &nextMf, false };
+						if (refK == 3)
+						{
+							cIn.enableAnchorCanvasRef = true;
+							cIn.enableCarriedCfl = false;
+							cIn.hasAnchorReadMotion = true;
+							cIn.anchorReadMotion = zeroMf;
+						}
+						cIn.hasStepPrior = true;
+						cIn.estimatedStepDelta = 40.0;
+						cIn.retainedGrainVarCb.assign(static_cast<size_t>(cw * ch), 18.0);
+						cIn.retainedGrainVarCr.assign(static_cast<size_t>(cw * ch), 0.0);
+
+						const ChromaProcessResult cpuRes = cpuCh.ProcessFrame(cIn, nullptr);
+
+						ChromaGpuInput gIn{};
+						gIn.seq = cIn.seq;
+						gIn.lumaW = lumaW;
+						gIn.lumaH = lumaH;
+						gIn.deliveredFormat = DeliveredChromaFormat::Yuv420;
+						gIn.codedSubsampling = ChromaSubsampling::Yuv420;
+						gIn.siting = siting;
+						gIn.activeRect = fullLuma;
+						gIn.receivedTex = tRecUv.tex;
+						gIn.cleanUvTex = tCleanUv.tex;
+						gIn.hasCleanSplit = true;
+						gIn.prevPeak = { tPrevUv.tex, &prevMf, false };
+						if (refK >= 2)
+							gIn.nextPeak = { tNextUv.tex, &nextMf, false };
+						if (refK == 3)
+						{
+							gIn.hasAnchorMotion = true;
+							gIn.anchorLumaMotion = &zeroMf;
+						}
+						gIn.hasStepPrior = true;
+						gIn.estimatedStepDelta = 40.0;
+						gIn.retainedGrainVarCb = cIn.retainedGrainVarCb;
+						gIn.retainedGrainVarCr = cIn.retainedGrainVarCr;
+
+						ChromaGpuOutput gOut{};
+						gOut.outCodedDeltaTex = tOutCodedDelta.tex;
+						gOut.outDeliveredUvTex = tOutDelivUv.tex;
+						gOut.readbackCellDiagnostics = true;
+						Assert::IsTrue(sharedChromaGuard.engine.ProcessChromaGpu(ctx.gpu, ctx.dispatch, gIn, gOut, nullptr, nullptr));
+						Assert::IsTrue(gOut.succeeded && !gOut.usedLeanLumaReuse);
+						Assert::AreEqual(static_cast<size_t>(refK), cpuRes.activeRefCount);
+						Assert::AreEqual(static_cast<size_t>(refK), gOut.activeRefCount);
+
+						TdV2Plane gOutCb, gOutCr;
+						Assert::IsTrue(downloadDeliveredUvRGBA32F(tOutDelivUv.tex, cW, cH, gOutCb, gOutCr));
+						if (refK <= 2)
+						{
+							Assert::IsTrue(MaxAbsDiffFull(gOutCb, cpuRes.outputCb) <= kChromaParityTol,
+								FormatMsg("Chroma reuseOFF K=%.0f outputCb |GPU-CPU|=%.6f > 2e-3",
+									static_cast<double>(refK), MaxAbsDiffFull(gOutCb, cpuRes.outputCb)).c_str());
+							Assert::IsTrue(MaxAbsDiffFull(gOutCr, cpuRes.outputCr) <= kChromaParityTol,
+								FormatMsg("Chroma reuseOFF K=%.0f outputCr |GPU-CPU|=%.6f > 2e-3",
+									static_cast<double>(refK), MaxAbsDiffFull(gOutCr, cpuRes.outputCr)).c_str());
+							if (refK == 2)
+							{
+								if (smoothL4) { k2OffSmoothCb = gOutCb; k2OffSmoothCr = gOutCr; }
+								else          { k2OffNoSmoothCb = gOutCb; k2OffNoSmoothCr = gOutCr; }
+							}
+						}
+						else
+						{
+							// K=3 GPU uses coded-grid DPB anchor while CPU uses 4:4:4 splatted anchor canvas;
+							// verify K=3 specialized shader compiles/runs cleanly, stays finite, and genuinely
+							// shifts output vs K=2 (non-vacuous TD_REF_K > 2 slot-2 contribution).
+							AssertAllFinitePlane(gOutCb, L"Chroma reuseOFF K=3 outputCb non-finite");
+							AssertAllFinitePlane(gOutCr, L"Chroma reuseOFF K=3 outputCr non-finite");
+							const TdV2Plane& k2Cb = smoothL4 ? k2OffSmoothCb : k2OffNoSmoothCb;
+							const TdV2Plane& k2Cr = smoothL4 ? k2OffSmoothCr : k2OffNoSmoothCr;
+							Assert::IsTrue(MaxAbsDiffFull(gOutCb, k2Cb) > 1e-3 || MaxAbsDiffFull(gOutCr, k2Cr) > 1e-3,
+								L"Chroma reuseOFF K=3 slot-2 anchor branch must genuinely shift output vs K=2");
+						}
+					}
+				}
+
+				// 2. reuseLumaWeights = ON (Non-Lean vs Lean) across K = 1, 2, 3 (`c3Hdr[1, 3, 5, 7, 9, 11]`) + Cb/Cr Swap Negative Control
+				Assert::IsTrue(uploadPackedUvRG32F(tRecUv.tex, curCb, curCr));
+				for (int refK : { 1, 2, 3 })
+				{
+					Config baseCfg = MakePreset(Preset::Reference, Mode::On);
+					baseCfg.enableLongAnchor = false;
+					baseCfg.enableCarryForward = false;
+					baseCfg.enableA2eEmpiricalPrior = false;
+					baseCfg.chromaReuseLumaWeights = true;
+					baseCfg.enableLeanChromaLumaReuse = false;
+					baseCfg.enableAnchoredCarry = (refK == 3);
+					baseCfg.enableDpbDetailBankV2 = (refK == 3);
+					baseCfg.enableDpbKalmanAccum = false;
+					baseCfg.enableDpbAgreementVoter = false;
+					baseCfg.enableDpbNeighborhoodEnvelopeClamp = false;
+
+					TdV2ReferenceEngine cpuLuma(baseCfg);
+					sharedLumaForChroma.engine.SetConfig(baseCfg);
+					sharedLumaForChroma.engine.ResetCarry(ctx.gpu);
+
+					if (refK == 3)
+					{
+						FrameProcessInput lSeed{};
+						lSeed.seq = 2200u;
+						lSeed.receivedY = ancRefY;
+						lSeed.cleanY = ancRefY;
+						lSeed.hasCleanSplit = true;
+						lSeed.activeRect = fullLuma;
+						lSeed.isConfirmedPeak = true;
+						(void)cpuLuma.ProcessFrame(lSeed, nullptr);
+						Assert::IsTrue(sharedLumaForChroma.engine.ProcessFrame(ctx.gpu, ctx.dispatch, lSeed, nullptr, nullptr).succeeded);
+
+						// Advance anchorAgeFrames_ to 2 so DPB bank enters refSpecs alongside prevPeak & nextPeak!
+						FrameProcessInput lStep{};
+						lStep.seq = 2201u;
+						lStep.receivedY = curY;
+						lStep.cleanY = curY;
+						lStep.hasCleanSplit = true;
+						lStep.activeRect = fullLuma;
+						(void)cpuLuma.ProcessFrame(lStep, nullptr);
+						Assert::IsTrue(sharedLumaForChroma.engine.ProcessFrame(ctx.gpu, ctx.dispatch, lStep, nullptr, nullptr).succeeded);
+					}
+
+					FrameProcessInput lIn{};
+					lIn.seq = static_cast<uint64_t>(2205 + refK);
+					lIn.receivedY = curY;
+					lIn.cleanY = curY;
+					lIn.hasCleanSplit = true;
+					lIn.activeRect = fullLuma;
+					lIn.prevPeak = { &prevRefY, &prevMf, false };
+					if (refK >= 2)
+						lIn.nextPeak = { &nextRefY, &nextMf, false };
+					if (refK == 3)
+					{
+						lIn.hasAnchorComposedMotion = true;
+						lIn.anchorComposedMotion = zeroMf;
+					}
+					lIn.hasStepPrior = true;
+					lIn.estimatedStepDelta = 40.0;
+
+					const FrameProcessResult cpuLumaRes = cpuLuma.ProcessFrame(lIn, nullptr);
+					const GpuProcessResult gpuLumaRes = sharedLumaForChroma.engine.ProcessFrame(ctx.gpu, ctx.dispatch, lIn, nullptr, nullptr);
+					Assert::IsTrue(gpuLumaRes.succeeded);
+					Assert::AreEqual(static_cast<size_t>(refK), cpuLumaRes.activeRefCount);
+					Assert::AreEqual(static_cast<size_t>(refK), gpuLumaRes.activeRefCount);
+					Assert::IsNotNull(sharedLumaForChroma.engine.LastLumaCellWeightsTex());
+					Assert::IsNotNull(sharedLumaForChroma.engine.LastLumaCellDiagCTex());
+					Assert::IsNotNull(sharedLumaForChroma.engine.LastLumaMotionGateTex());
+
+					RefRole gpuRoles[kMaxBlendRefs] = {
+						static_cast<RefRole>(sharedLumaForChroma.engine.LastLumaRefRole(0)),
+						static_cast<RefRole>(sharedLumaForChroma.engine.LastLumaRefRole(1)),
+						static_cast<RefRole>(sharedLumaForChroma.engine.LastLumaRefRole(2)),
+						RefRole::Carry
+					};
+
+					// (a) Non-lean reuseLumaWeights = ON (TD_CH_REUSE_LUMA == 1, TD_CH_LEAN_REUSE == 0)
+					TdV2ChromaEngine cpuChReuse(baseCfg);
+					sharedChromaGuard.engine.SetConfig(baseCfg);
+					sharedChromaGuard.engine.Reset();
+					if (refK == 3)
+						seedChromaAnchorCpuAndGpu(cpuChReuse, 2210u);
+
+					ChromaProcessInput cInNonLean{};
+					cInNonLean.seq = static_cast<uint64_t>(2215 + refK);
+					cInNonLean.deliveredFormat = DeliveredChromaFormat::Yuv420;
+					cInNonLean.codedSubsampling = ChromaSubsampling::Yuv420;
+					cInNonLean.siting = siting;
+					cInNonLean.lumaW = lumaW;
+					cInNonLean.lumaH = lumaH;
+					cInNonLean.activeRect = fullLuma;
+					cInNonLean.receivedCb = curCb;
+					cInNonLean.receivedCr = curCr;
+					cInNonLean.cleanCb = curCb;
+					cInNonLean.cleanCr = curCr;
+					cInNonLean.hasCleanSplit = true;
+					cInNonLean.prevPeak = { &prevCb, &prevCr, &prevMf, false };
+					if (refK >= 2)
+						cInNonLean.nextPeak = { &nextCb, &nextCr, &nextMf, false };
+					if (refK == 3)
+					{
+						cInNonLean.enableAnchorCanvasRef = true;
+						cInNonLean.enableCarriedCfl = false;
+						cInNonLean.hasAnchorReadMotion = true;
+						cInNonLean.anchorReadMotion = zeroMf;
+					}
+					cInNonLean.hasStepPrior = true;
+					cInNonLean.estimatedStepDelta = 40.0;
+					cInNonLean.lumaCellWeights = &cpuLumaRes.lumaCellWeights;
+					cInNonLean.lumaRefRoles = cpuLumaRes.lumaRefRoles;
+					cInNonLean.lumaActiveRefCount = cpuLumaRes.lumaActiveRefCount;
+
+					const ChromaProcessResult cpuReuseRes = cpuChReuse.ProcessFrame(cInNonLean, nullptr);
+					Assert::AreEqual(static_cast<size_t>(refK), cpuReuseRes.activeRefCount);
+
+					ChromaGpuInput nonLeanGpuIn{};
+					nonLeanGpuIn.seq = cInNonLean.seq;
+					nonLeanGpuIn.lumaW = lumaW;
+					nonLeanGpuIn.lumaH = lumaH;
+					nonLeanGpuIn.deliveredFormat = DeliveredChromaFormat::Yuv420;
+					nonLeanGpuIn.codedSubsampling = ChromaSubsampling::Yuv420;
+					nonLeanGpuIn.siting = siting;
+					nonLeanGpuIn.activeRect = fullLuma;
+					nonLeanGpuIn.receivedTex = tRecUv.tex;
+					nonLeanGpuIn.cleanUvTex = tCleanUv.tex;
+					nonLeanGpuIn.hasCleanSplit = true;
+					nonLeanGpuIn.prevPeak = { tPrevUv.tex, &prevMf, false };
+					if (refK >= 2)
+						nonLeanGpuIn.nextPeak = { tNextUv.tex, &nextMf, false };
+					if (refK == 3)
+					{
+						nonLeanGpuIn.hasAnchorMotion = true;
+						nonLeanGpuIn.anchorLumaMotion = &zeroMf;
+					}
+					nonLeanGpuIn.hasStepPrior = true;
+					nonLeanGpuIn.estimatedStepDelta = 40.0;
+					nonLeanGpuIn.lumaCellWeightsTex = sharedLumaForChroma.engine.LastLumaCellWeightsTex();
+					nonLeanGpuIn.lumaRefRoles = gpuRoles;
+					nonLeanGpuIn.lumaActiveRefCount = sharedLumaForChroma.engine.LastLumaActiveRefCount();
+
+					ChromaGpuOutput nonLeanGpuOut{};
+					nonLeanGpuOut.outCodedDeltaTex = tOutCodedDelta.tex;
+					nonLeanGpuOut.outDeliveredUvTex = tOutDelivUv.tex;
+					nonLeanGpuOut.readbackCellDiagnostics = true;
+					Assert::IsTrue(sharedChromaGuard.engine.ProcessChromaGpu(ctx.gpu, ctx.dispatch, nonLeanGpuIn, nonLeanGpuOut, nullptr, nullptr));
+					Assert::IsTrue(nonLeanGpuOut.succeeded && !nonLeanGpuOut.usedLeanLumaReuse);
+					Assert::AreEqual(static_cast<size_t>(refK), nonLeanGpuOut.activeRefCount);
+
+					TdV2Plane nonLeanOutCb, nonLeanOutCr;
+					Assert::IsTrue(downloadDeliveredUvRGBA32F(tOutDelivUv.tex, cW, cH, nonLeanOutCb, nonLeanOutCr));
+					if (refK <= 2)
+					{
+						Assert::IsTrue(MaxAbsDiffFull(nonLeanOutCb, cpuReuseRes.outputCb) <= kChromaParityTol,
+							L"Chroma non-lean reuseLumaWeights outputCb GPU vs CPU parity failed");
+						Assert::IsTrue(MaxAbsDiffFull(nonLeanOutCr, cpuReuseRes.outputCr) <= kChromaParityTol,
+							L"Chroma non-lean reuseLumaWeights outputCr GPU vs CPU parity failed");
+					}
+					else
+					{
+						AssertAllFinitePlane(nonLeanOutCb, L"Chroma non-lean reuseLumaWeights K=3 outputCb non-finite");
+						AssertAllFinitePlane(nonLeanOutCr, L"Chroma non-lean reuseLumaWeights K=3 outputCr non-finite");
+					}
+
+					// (b) Lean reuseLumaWeights = ON (TD_CH_REUSE_LUMA == 1, TD_CH_LEAN_REUSE == 1) on SAME sharedChromaGuard!
+					Config leanCfg = baseCfg;
+					leanCfg.enableLeanChromaLumaReuse = true;
+					sharedChromaGuard.engine.SetConfig(leanCfg);
+					sharedChromaGuard.engine.Reset();
+					if (refK == 3)
+					{
+						TdV2ChromaEngine dummyCpuCh(leanCfg);
+						seedChromaAnchorCpuAndGpu(dummyCpuCh, 2220u);
+					}
+
+					ChromaGpuInput leanIn = nonLeanGpuIn;
+					leanIn.seq = static_cast<uint64_t>(2225 + refK);
+					leanIn.lumaCellDiagCTex = sharedLumaForChroma.engine.LastLumaCellDiagCTex();
+					leanIn.lumaMotionGateTex = sharedLumaForChroma.engine.LastLumaMotionGateTex();
+
+					ChromaGpuOutput leanOut{};
+					leanOut.outCodedDeltaTex = tOutCodedDelta.tex;
+					leanOut.outDeliveredUvTex = tOutDelivUv.tex;
+					leanOut.readbackCellDiagnostics = true;
+
+					Assert::IsTrue(sharedChromaGuard.engine.ProcessChromaGpu(ctx.gpu, ctx.dispatch, leanIn, leanOut, nullptr, nullptr),
+						L"Chroma lean reuseLumaWeights ProcessChromaGpu failed");
+					Assert::IsTrue(leanOut.succeeded && leanOut.usedLeanLumaReuse && leanOut.reusedLumaMotionGate,
+						L"Lean chroma reuse must activate usedLeanLumaReuse and reusedLumaMotionGate");
+					Assert::AreEqual(static_cast<size_t>(refK), leanOut.activeRefCount);
+
+					TdV2Plane leanDeltaCb, leanDeltaCr, leanOutCb, leanOutCr;
+					Assert::IsTrue(downloadPackedUvRG32F(tOutCodedDelta.tex, cW, cH, leanDeltaCb, leanDeltaCr));
+					Assert::IsTrue(downloadDeliveredUvRGBA32F(tOutDelivUv.tex, cW, cH, leanOutCb, leanOutCr));
+					AssertAllFinitePlane(leanOutCb, L"Lean reuse outCb non-finite");
+					AssertAllFinitePlane(leanOutCr, L"Lean reuse outCr non-finite");
+
+					Assert::IsTrue(MaxAbsDiffFull(leanOutCb, cpuReuseRes.outputCb) <= kLeanReuseParityTol,
+						FormatMsg("Lean reuse K=%.0f outCb |GPU-CPU|=%.6f > 5e-3",
+							static_cast<double>(refK), MaxAbsDiffFull(leanOutCb, cpuReuseRes.outputCb)).c_str());
+					Assert::IsTrue(MaxAbsDiffFull(leanOutCr, cpuReuseRes.outputCr) <= kLeanReuseParityTol,
+						FormatMsg("Lean reuse K=%.0f outCr |GPU-CPU|=%.6f > 5e-3",
+							static_cast<double>(refK), MaxAbsDiffFull(leanOutCr, cpuReuseRes.outputCr)).c_str());
+
+					// ---- MANDATORY IN-TEST NEGATIVE CONTROL (Rule 3): Prove Cb & Cr are NEVER swapped or aliased! ----
+					const ActiveRect interiorCoded{ 4, 4, cW - 4, cH - 4 };
+					Assert::IsTrue(MaxAbsDiffRect(leanDeltaCb, leanDeltaCr, interiorCoded) > 4.0,
+						L"Negative control setup: Cb and Cr deltas must be strongly asymmetric (> 4.0 codes)");
+
+					const double noopMseCb = PlaneMse(curCb, masterCb, interiorCoded);
+					const double noopMseCr = PlaneMse(curCr, masterCr, interiorCoded);
+					const double actualMseCb = PlaneMse(leanOutCb, masterCb, interiorCoded);
+					const double actualMseCr = PlaneMse(leanOutCr, masterCr, interiorCoded);
+					Assert::IsTrue(actualMseCb < 0.55 * noopMseCb && actualMseCr < 0.55 * noopMseCr,
+						L"Lean reuse must genuinely reduce MSE on BOTH asymmetric Cb and Cr");
+
+					TdV2Plane swappedCb(cW, cH, 0.0), swappedCr(cW, cH, 0.0), aliasedCr(cW, cH, 0.0);
+					for (size_t i = 0; i < swappedCb.v.size(); ++i)
+					{
+						swappedCb.v[i] = curCb.v[i] + leanDeltaCr.v[i];
+						swappedCr.v[i] = curCr.v[i] + leanDeltaCb.v[i];
+						aliasedCr.v[i] = curCr.v[i] + leanDeltaCb.v[i];
+					}
+					const double swapMseCb = PlaneMse(swappedCb, masterCb, interiorCoded);
+					const double swapMseCr = PlaneMse(swappedCr, masterCr, interiorCoded);
+					const double aliasMseCr = PlaneMse(aliasedCr, masterCr, interiorCoded);
+					Assert::IsTrue(swapMseCb > 3.0 * actualMseCb && swapMseCr > 3.0 * actualMseCr && aliasMseCr > 3.0 * actualMseCr,
+						L"Negative control: swapping or aliasing Cb/Cr deltas must severely degrade MSE (> 3x worse)");
+				}
+
+				// 3. HIGH-T1: `!canCacheSingle` multi-subtile Chroma `kPassChromaGuardPart2` (`Yuv444` 2x2 subtiles
+				//    and `Yuv422` 1x2 subtiles) with `enableSmoothLayer4Guard = false` (`TD_CH_STORE_FINE_DIFF == 0`)
+				//    AND active Layer-4 grain-guard add-back (`guardViolationCells >= 1u`)!
+				for (DeliveredChromaFormat fmt : { DeliveredChromaFormat::Yuv444, DeliveredChromaFormat::Yuv422 })
+				{
+					const ChromaSubsampling sub = DeliveredSubsampling(fmt);
+					const int subW = lumaW / SubsampleX(sub);
+					const int subH = lumaH / SubsampleY(sub);
+					TdV2Plane smoothPrevCb(subW, subH, 0.0), smoothPrevCr(subW, subH, 0.0);
+					TdV2Plane smoothNextCb(subW, subH, 0.0), smoothNextCr(subW, subH, 0.0);
+					TdV2Plane grainyCleanCb(subW, subH, 0.0), grainyCleanCr(subW, subH, 0.0);
+					TdV2Plane grainyRecCb(subW, subH, 0.0), grainyRecCr(subW, subH, 0.0);
+
+					std::mt19937 l4Rng(2280u + static_cast<uint32_t>(fmt));
+					std::normal_distribution<double> leakDist(0.0, 5.5);
+					std::normal_distribution<double> codeDist(0.0, 5.0);
+					std::normal_distribution<double> ownDist(0.0, 1.5);
+					for (int y = 0; y < subH; ++y)
+					{
+						for (int x = 0; x < subW; ++x)
+						{
+							const double sCb = 500.0 + 0.35 * static_cast<double>(x) + 0.25 * static_cast<double>(y);
+							const double sCr = 520.0 - 0.30 * static_cast<double>(x) + 0.20 * static_cast<double>(y);
+							smoothPrevCb.at(x, y) = sCb;
+							smoothPrevCr.at(x, y) = sCr;
+							smoothNextCb.at(x, y) = sCb;
+							smoothNextCr.at(x, y) = sCr;
+							grainyCleanCb.at(x, y) = sCb + leakDist(l4Rng) + codeDist(l4Rng);
+							grainyCleanCr.at(x, y) = sCr + leakDist(l4Rng) + codeDist(l4Rng);
+							grainyRecCb.at(x, y) = grainyCleanCb.at(x, y) + ownDist(l4Rng);
+							grainyRecCr.at(x, y) = grainyCleanCr.at(x, y) + ownDist(l4Rng);
+						}
+					}
+
+					for (bool smoothL4 : { false, true })
+					{
+						Config l4Cfg = MakePreset(Preset::Reference, Mode::On);
+						l4Cfg.enableLongAnchor = false;
+						l4Cfg.enableA2eEmpiricalPrior = false;
+						l4Cfg.enableSmoothLayer4Guard = smoothL4;
+
+						ChromaProcessInput l4In{};
+						l4In.seq = static_cast<uint64_t>(2290 + static_cast<int>(fmt) * 2 + (smoothL4 ? 1 : 0));
+						l4In.deliveredFormat = fmt;
+						l4In.codedSubsampling = sub;
+						l4In.siting = SitingSpec::Left();
+						l4In.lumaW = lumaW;
+						l4In.lumaH = lumaH;
+						l4In.activeRect = fullLuma;
+						l4In.receivedCb = grainyRecCb;
+						l4In.receivedCr = grainyRecCr;
+						l4In.cleanCb = grainyCleanCb;
+						l4In.cleanCr = grainyCleanCr;
+						l4In.hasCleanSplit = true;
+						l4In.prevPeak = { &smoothPrevCb, &smoothPrevCr, &zeroMf, false };
+						l4In.nextPeak = { &smoothNextCb, &smoothNextCr, &zeroMf, false };
+						l4In.hasStepPrior = true;
+						l4In.estimatedStepDelta = 24.0;
+						l4In.retainedGrainVarCb.assign(static_cast<size_t>(cw * ch), 32.0);
+						l4In.retainedGrainVarCr.assign(static_cast<size_t>(cw * ch), 32.0);
+
+						TdV2ChromaEngine cpuL4(l4Cfg);
+						sharedChromaGuard.engine.SetConfig(l4Cfg);
+						sharedChromaGuard.engine.Reset();
+						const ChromaProcessResult cL4Res = cpuL4.ProcessFrame(l4In, nullptr);
+						const ChromaGpuProcessResult gL4Res =
+							sharedChromaGuard.engine.ProcessChromaPlanes(ctx.gpu, ctx.dispatch, l4In, nullptr, nullptr);
+						Assert::IsTrue(gL4Res.succeeded);
+						Assert::IsTrue(cL4Res.guardViolationCells >= 1u && gL4Res.guardViolationCells >= 1u,
+							L"HIGH-T1: Multi-subtile Chroma (!canCacheSingle) must actively trigger Layer-4 guard add-back");
+						Assert::AreEqual(cL4Res.guardViolationCells, gL4Res.guardViolationCells,
+							L"HIGH-T1: Multi-subtile Chroma guardViolationCells CPU vs GPU parity mismatch");
+						Assert::IsTrue(MaxAbsDiffFull(gL4Res.outputCb, cL4Res.outputCb) <= kChromaParityTol &&
+						               MaxAbsDiffFull(gL4Res.outputCr, cL4Res.outputCr) <= kChromaParityTol,
+							L"HIGH-T1: Multi-subtile Chroma !TD_CH_STORE_FINE_DIFF CPU vs GPU parity > 2e-3");
+					}
+				}
+			}
+
+			// =====================================================================
+			// Part C: Adversarial Single-Texel NaN Dirty-Tile Guard on Multi-Ref K = 2
+			//   - Luma `td_sh_any_bad`: single NaN in ref_clean (k=0 and k=1)
+			//   - Chroma `td_ch_any_bad`: single NaN in ref_clean (.x Cb and .y Cr)
+			//   - Chroma `cur_uv` + `!flagsClear`: single NaN in cur_uv on K=2,
+			//     proving bit-512 bad-flag survives `k = 0 -> 1` and closes cell (0,0)
+			//     while all clean tiles match CPU reference with zero NaN/Inf!
+			// =====================================================================
+			const double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+			// ---- C1: Luma K = 2 single-texel NaN in ref_clean (prevPeak k=0, and separately nextPeak k=1) ----
+			{
+				const int lw = 224, lh = 224, lcw = 14, lch = 14;
+				const ActiveRect lFull = ActiveRect::Full(lw, lh);
+				const ActiveRect dirtyTileLuma{ 0, 0, 16, 16 };
+				const ActiveRect cleanTilesLuma{ 128, 128, lw, lh };
+				const double dx = 0.5, dy = -0.25; // Sub-pixel bicubic warp exercises 4x4 footprint in td_sh_w[24][25]
+				const CellMotionField prevMf = CellMotionField::Uniform(lcw, lch, -dx, -dy, -dx, -dy, RegionMotionClass::Camera);
+				const CellMotionField nextMf = CellMotionField::Uniform(lcw, lch, +dx, +dy, +dx, +dy, RegionMotionClass::Camera);
+
+				const TdV2Plane mCur  = RenderScene(lw, lh, 1.0 * dx, 1.0 * dy);
+				const TdV2Plane mPrev = RenderScene(lw, lh, 0.0, 0.0);
+				const TdV2Plane mNext = RenderScene(lw, lh, 2.0 * dx, 2.0 * dy);
+				TdV2Plane curL = AddCodingDamage(mCur, 8.0, 23001u, 0.25, lFull);
+
+				OwnedTex tRec(ctx.gpu), tPrev(ctx.gpu), tNext(ctx.gpu), tOutY(ctx.gpu), tOutClean(ctx.gpu), tOutDelta(ctx.gpu);
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tRec.tex, lw, lh, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tPrev.tex, lw, lh, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tNext.tex, lw, lh, fmtR32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tOutY.tex, lw, lh, fmtR32, true, true, false, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tOutClean.tex, lw, lh, fmtR32, true, true, false, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tOutDelta.tex, lw, lh, fmtRG32, true, true, false, true));
+				Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tRec.tex, curL));
+
+				Config cfg = MakePreset(Preset::Reference, Mode::On);
+				cfg.enableLongAnchor = false;
+				cfg.enableCarryForward = false;
+				cfg.enableA2eEmpiricalPrior = false;
+
+				// Test both interior (4, 4) (`ldsBicubicOk`) and active-border (0, 0) (`ldsClean` border bilinear, LOW-T2)!
+				for (int nanCoord : { 4, 0 })
+				{
+					for (int nanRefSlot : { 0, 1 })
+					{
+						TdV2Plane prevRef = mPrev;
+						TdV2Plane nextRef = mNext;
+						if (nanRefSlot == 0)
+							prevRef.at(nanCoord, nanCoord) = kNaN;
+						else
+							nextRef.at(nanCoord, nanCoord) = kNaN;
+
+						Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tPrev.tex, prevRef));
+						Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, tNext.tex, nextRef));
+
+						FrameProcessInput cpuIn{};
+						cpuIn.seq = static_cast<uint64_t>(2310 + nanCoord * 4 + nanRefSlot);
+						cpuIn.receivedY = curL;
+						cpuIn.cleanY = curL;
+						cpuIn.hasCleanSplit = true;
+						cpuIn.activeRect = lFull;
+						cpuIn.prevPeak = { &prevRef, &prevMf, false };
+						cpuIn.nextPeak = { &nextRef, &nextMf, false };
+						cpuIn.hasStepPrior = true;
+						cpuIn.estimatedStepDelta = 28.0;
+
+						TdV2ReferenceEngine cpuEng(cfg);
+						const FrameProcessResult cpuRes = cpuEng.ProcessFrame(cpuIn, nullptr);
+
+						GpuEngineGuard gpuGuard(ctx.gpu, cfg);
+						GpuFrameInput gIn{};
+						gIn.seq = cpuIn.seq;
+						gIn.w = lw;
+						gIn.h = lh;
+						gIn.receivedYTex = tRec.tex;
+						gIn.cleanYTex = tRec.tex;
+						gIn.hasCleanSplit = true;
+						gIn.activeRect = lFull;
+						gIn.prevPeak = { tPrev.tex, &prevMf, false };
+						gIn.nextPeak = { tNext.tex, &nextMf, false };
+						gIn.hasStepPrior = true;
+						gIn.estimatedStepDelta = 28.0;
+
+						GpuFrameOutput gOut{};
+						gOut.outputYTex = tOutY.tex;
+						gOut.outputCleanTex = tOutClean.tex;
+						gOut.tdDeltaTex = tOutDelta.tex;
+						gOut.readbackCellDiagnostics = true;
+						StandInRegistry gSi;
+
+						Assert::IsTrue(gpuGuard.engine.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gIn, gOut, nullptr, &gSi),
+							L"Luma K=2 ref_clean single-NaN ProcessFrameGpu failed");
+						Assert::IsTrue(gOut.succeeded && gOut.dispatchCount > 0 && gOut.activeRefCount == 2u);
+						Assert::IsTrue(gOut.borderBilinearPixels > 0u,
+							L"LOW-T2: sub-pixel pan must exercise active-border bilinear branch");
+						Assert::IsTrue(gOut.nonFiniteCells >= 1u && gSi.IsActive(StandInKind::NonFiniteClosure),
+							L"Luma ref_clean single-NaN must report nonFiniteCells >= 1 and NonFiniteClosure");
+						Assert::AreEqual(cpuRes.nonFiniteCells, gOut.nonFiniteCells,
+							L"Luma ref_clean single-NaN nonFiniteCells CPU vs GPU parity mismatch");
+
+						TdV2Plane gOutY, gOutClean, gDelta;
+						bool anyBnd = false;
+						Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, tOutY.tex, lw, lh, gOutY));
+						Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, tOutClean.tex, lw, lh, gOutClean));
+						Assert::IsTrue(Detail::DownloadDeltaRG32F(ctx.gpu, tOutDelta.tex, lw, lh, gDelta, anyBnd));
+						AssertAllFinitePlane(gOutY, L"Luma ref_clean single-NaN outputY contains NaN/Inf");
+						AssertAllFinitePlane(gOutClean, L"Luma ref_clean single-NaN outputClean contains NaN/Inf");
+						AssertAllFinitePlane(gDelta, L"Luma ref_clean single-NaN tdDelta contains NaN/Inf");
+						AssertAllFiniteTdMaps(gOut.tdMaps, L"Luma ref_clean single-NaN tdMaps contains NaN/Inf");
+
+						// Dirty cell (0, 0) falls back safely to exact 0.0 delta, while clean tiles match CPU <= 1e-3!
+						Assert::AreEqual(0.0, MaxAbsPlane(gDelta, dirtyTileLuma),
+							L"Dirty Luma tile (0,0) must close to exact 0.0 tdDelta");
+						Assert::AreEqual(0.0, MaxAbsDiffRect(gOutY, curL, dirtyTileLuma),
+							L"Dirty Luma tile (0,0) outputY must match receivedY bit-for-bit");
+						Assert::IsTrue(MaxAbsDiffFull(gOutY, cpuRes.outputY) <= kGpuCpuParityTol,
+							L"Luma K=2 ref_clean single-NaN full-frame parity vs CPU reference > 1e-3");
+						Assert::IsTrue(MaxAbsDiffRect(gOutY, curL, cleanTilesLuma) > 1.5,
+							L"Clean Luma tiles must still receive genuine non-zero temporal repair");
+					}
+				}
+			}
+
+			// ---- C2 & C3: Chroma K = 2 single-texel NaN in ref_clean (.x Cb / .y Cr) AND in cur_uv (+ !flagsClear bit-512) ----
+			{
+				const int lw = 320, lh = 320, cellPx = 16, lcw = lw / cellPx, lch = lh / cellPx; // 20x20 cells
+				const int cW = lw / 2, cH = lh / 2;                                              // 160x160 coded (10x10 warp tiles)
+				const ActiveRect lFull = ActiveRect::Full(lw, lh);
+				const ActiveRect dirtyCodedCell{ 0, 0, 8, 8 };         // Coded cell (0, 0) containing injected NaN at (2, 2)
+				const ActiveRect cleanCodedTiles{ 96, 96, cW, cH };    // Far outside blur + 5x5 cell-pooling support of (2, 2)
+				const SitingSpec siting = SitingSpec::Left();
+				const double panX = 1.0, panY = -0.5;
+				const CellMotionField prevMf = CellMotionField::Uniform(lcw, lch, -panX, -panY, -panX, -panY, RegionMotionClass::Camera);
+				const CellMotionField nextMf = CellMotionField::Uniform(lcw, lch, +panX, +panY, +panX, +panY, RegionMotionClass::Camera);
+
+				auto sampleCb = [](double lx, double ly) -> double
+				{
+					return 512.0 + 42.0 * std::sin(2.0 * kPi * lx / 40.0) + 14.0 * std::cos(2.0 * kPi * ly / 12.0);
+				};
+				auto sampleCr = [](double lx, double ly) -> double
+				{
+					return 512.0 - 38.0 * std::cos(2.0 * kPi * ly / 36.0) + 13.0 * std::sin(2.0 * kPi * lx / 11.0);
+				};
+
+				TdV2Plane finCurCb(cW, cH, 0.0), finCurCr(cW, cH, 0.0);
+				TdV2Plane finPrevCb(cW, cH, 0.0), finPrevCr(cW, cH, 0.0);
+				TdV2Plane finNextCb(cW, cH, 0.0), finNextCr(cW, cH, 0.0);
+				for (int cy = 0; cy < cH; ++cy)
+				{
+					const double ly = siting.CodedToLumaY(static_cast<double>(cy), 2);
+					for (int cx = 0; cx < cW; ++cx)
+					{
+						const double lx = siting.CodedToLumaX(static_cast<double>(cx), 2);
+						const double mCb = sampleCb(lx - panX, ly - panY);
+						const double mCr = sampleCr(lx - panX, ly - panY);
+						finPrevCb.at(cx, cy) = sampleCb(lx, ly);
+						finPrevCr.at(cx, cy) = sampleCr(lx, ly);
+						finNextCb.at(cx, cy) = sampleCb(lx - 2.0 * panX, ly - 2.0 * panY);
+						finNextCr.at(cx, cy) = sampleCr(lx - 2.0 * panX, ly - 2.0 * panY);
+						// Strong non-zero error across EVERY cell including finite neighbor (5, 5) inside cell (0, 0)!
+						finCurCb.at(cx, cy) = mCb + 6.0 * std::cos(2.0 * kPi * (cx + cy) / 9.0);
+						finCurCr.at(cx, cy) = mCr - 5.5 * std::sin(2.0 * kPi * (cx - cy + 2) / 9.0);
+					}
+				}
+
+				Config chCfg = MakePreset(Preset::Reference, Mode::On);
+				chCfg.enableLongAnchor = false;
+				chCfg.enableCarryForward = false;
+				chCfg.enableA2eEmpiricalPrior = false;
+
+				// Finite CPU reference baseline on the clean 320x320 scene (and verify cell (0, 0) is actively repaired when finite!).
+				ChromaProcessInput cpuFinIn{};
+				cpuFinIn.seq = 2400u;
+				cpuFinIn.deliveredFormat = DeliveredChromaFormat::Yuv420;
+				cpuFinIn.codedSubsampling = ChromaSubsampling::Yuv420;
+				cpuFinIn.siting = siting;
+				cpuFinIn.lumaW = lw;
+				cpuFinIn.lumaH = lh;
+				cpuFinIn.activeRect = lFull;
+				cpuFinIn.receivedCb = finCurCb;
+				cpuFinIn.receivedCr = finCurCr;
+				cpuFinIn.cleanCb = finCurCb;
+				cpuFinIn.cleanCr = finCurCr;
+				cpuFinIn.hasCleanSplit = true;
+				cpuFinIn.prevPeak = { &finPrevCb, &finPrevCr, &prevMf, false };
+				cpuFinIn.nextPeak = { &finNextCb, &finNextCr, &nextMf, false };
+				cpuFinIn.hasStepPrior = true;
+				cpuFinIn.estimatedStepDelta = 28.0;
+
+				TdV2ChromaEngine cpuFinEng(chCfg);
+				const ChromaProcessResult cpuFinRes = cpuFinEng.ProcessFrame(cpuFinIn, nullptr);
+				Assert::IsTrue(MaxAbsPlane(cpuFinRes.codedDeltaCb, dirtyCodedCell) > 1.5 &&
+				               MaxAbsPlane(cpuFinRes.codedDeltaCr, dirtyCodedCell) > 1.5,
+					L"Non-vacuity: finite cell (0, 0) must produce > 1.5 code chroma delta when unpoisoned");
+				Assert::IsTrue(MaxAbsPlane(cpuFinRes.codedDeltaCb, cleanCodedTiles) > 1.5 &&
+				               MaxAbsPlane(cpuFinRes.codedDeltaCr, cleanCodedTiles) > 1.5,
+					L"Non-vacuity: distant clean chroma tiles must produce > 1.5 code delta");
+
+				OwnedTex tRecUv(ctx.gpu), tCleanUv(ctx.gpu), tPrevUv(ctx.gpu), tNextUv(ctx.gpu);
+				OwnedTex tOutCodedDelta(ctx.gpu), tOutDelivUv(ctx.gpu);
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tRecUv.tex, cW, cH, fmtRG32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tCleanUv.tex, cW, cH, fmtRG32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tPrevUv.tex, cW, cH, fmtRG32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tNextUv.tex, cW, cH, fmtRG32, true, false, true, false));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tOutCodedDelta.tex, cW, cH, fmtRG32, true, true, false, true));
+				Assert::IsTrue(Detail::EnsureTex(ctx.gpu, tOutDelivUv.tex, cW, cH, fmtRGBA32, true, true, false, true));
+
+				// (C2) Single NaN texel in ref_clean on K = 2 (slot 0 prevPeak .x Cb, and slot 1 nextPeak .y Cr)
+				for (int nanRefCase : { 0, 1 })
+				{
+					TdV2Plane pCb = finPrevCb, pCr = finPrevCr;
+					TdV2Plane nCb = finNextCb, nCr = finNextCr;
+					if (nanRefCase == 0)
+						pCb.at(2, 2) = kNaN; // .x lane of RG32F prevPeak
+					else
+						nCr.at(2, 2) = kNaN; // .y lane of RG32F nextPeak
+
+					Assert::IsTrue(uploadPackedUvRG32F(tRecUv.tex, finCurCb, finCurCr));
+					Assert::IsTrue(uploadPackedUvRG32F(tCleanUv.tex, finCurCb, finCurCr));
+					Assert::IsTrue(uploadPackedUvRG32F(tPrevUv.tex, pCb, pCr));
+					Assert::IsTrue(uploadPackedUvRG32F(tNextUv.tex, nCb, nCr));
+
+					ChromaProcessInput cpuNanRefIn = cpuFinIn;
+					cpuNanRefIn.seq = static_cast<uint64_t>(2410 + nanRefCase);
+					cpuNanRefIn.prevPeak = { &pCb, &pCr, &prevMf, false };
+					cpuNanRefIn.nextPeak = { &nCb, &nCr, &nextMf, false };
+					TdV2ChromaEngine cpuNanRefEng(chCfg);
+					const ChromaProcessResult cpuNanRefRes = cpuNanRefEng.ProcessFrame(cpuNanRefIn, nullptr);
+
+					ChromaEngineGuard chGuard(ctx.gpu, chCfg);
+					ChromaGpuInput gIn{};
+					gIn.seq = cpuNanRefIn.seq;
+					gIn.lumaW = lw;
+					gIn.lumaH = lh;
+					gIn.deliveredFormat = DeliveredChromaFormat::Yuv420;
+					gIn.codedSubsampling = ChromaSubsampling::Yuv420;
+					gIn.siting = siting;
+					gIn.activeRect = lFull;
+					gIn.receivedTex = tRecUv.tex;
+					gIn.cleanUvTex = tCleanUv.tex;
+					gIn.hasCleanSplit = true;
+					gIn.prevPeak = { tPrevUv.tex, &prevMf, false };
+					gIn.nextPeak = { tNextUv.tex, &nextMf, false };
+					gIn.hasStepPrior = true;
+					gIn.estimatedStepDelta = 28.0;
+
+					ChromaGpuOutput gOut{};
+					gOut.outCodedDeltaTex = tOutCodedDelta.tex;
+					gOut.outDeliveredUvTex = tOutDelivUv.tex;
+					gOut.readbackCellDiagnostics = true;
+					StandInRegistry gSi;
+
+					Assert::IsTrue(chGuard.engine.ProcessChromaGpu(ctx.gpu, ctx.dispatch, gIn, gOut, nullptr, &gSi),
+						L"Chroma K=2 ref_clean single-NaN ProcessChromaGpu failed");
+					Assert::IsTrue(gOut.succeeded && gOut.dispatchCount > 0 && gOut.activeRefCount == 2u);
+					Assert::IsTrue(gOut.nonFiniteCells >= 1u && gSi.IsActive(StandInKind::NonFiniteClosure));
+
+					TdV2Plane gDeltaCb, gDeltaCr, gOutCb, gOutCr;
+					Assert::IsTrue(downloadPackedUvRG32F(tOutCodedDelta.tex, cW, cH, gDeltaCb, gDeltaCr));
+					Assert::IsTrue(downloadDeliveredUvRGBA32F(tOutDelivUv.tex, cW, cH, gOutCb, gOutCr));
+					AssertAllFinitePlane(gDeltaCb, L"Chroma ref_clean NaN codedDeltaCb non-finite");
+					AssertAllFinitePlane(gDeltaCr, L"Chroma ref_clean NaN codedDeltaCr non-finite");
+					AssertAllFinitePlane(gOutCb, L"Chroma ref_clean NaN outCb non-finite");
+					AssertAllFinitePlane(gOutCr, L"Chroma ref_clean NaN outCr non-finite");
+
+					Assert::AreEqual(0.0, MaxAbsPlane(gDeltaCb, dirtyCodedCell), L"Chroma ref_clean NaN dirty cell codedDeltaCb != 0");
+					Assert::AreEqual(0.0, MaxAbsPlane(gDeltaCr, dirtyCodedCell), L"Chroma ref_clean NaN dirty cell codedDeltaCr != 0");
+					Assert::IsTrue(MaxAbsDiffRect(gOutCb, cpuNanRefRes.outputCb, cleanCodedTiles) <= 2e-3 &&
+					               MaxAbsDiffRect(gOutCr, cpuNanRefRes.outputCr, cleanCodedTiles) <= 2e-3,
+						L"Chroma ref_clean NaN clean tiles must match CPU reference <= 2e-3");
+					Assert::IsTrue(MaxAbsDiffRect(gOutCb, finCurCb, cleanCodedTiles) > 1.5 &&
+					               MaxAbsDiffRect(gOutCr, finCurCr, cleanCodedTiles) > 1.5,
+						L"Chroma ref_clean NaN clean tiles must retain genuine temporal repair");
+				}
+
+				// (C3) Single NaN texel in cur_uv on multi-ref K = 2 (both standard C2A/C2B path AND lean luma-reuse C2_lean_diag path!):
+				//      On ref pass 1 (`flagsClear == true`), `c1_warp` fetches `cur_uv(2, 2)` and sets bit-512 in `refFlags[0]`.
+				//      On ref pass 2 (`!flagsClear`), `c1_warp` skips `cur_uv` fetch and MUST preserve `(prevFlags & 512u)`!
+				//      If `!flagsClear` dropped bit-512, finite pixels like (5, 5) in dirty cell (0, 0) would NOT close to 0.0!
+				Assert::IsTrue(uploadPackedUvRG32F(tPrevUv.tex, finPrevCb, finPrevCr));
+				Assert::IsTrue(uploadPackedUvRG32F(tNextUv.tex, finNextCb, finNextCr));
+
+				// Prepare valid Luma K = 2 weights/diags/motionGate on 320x320 so we can also test lean reuse on cur_uv NaN!
+				const TdV2Plane mLumaCur = AddCodingDamage(RenderScene(lw, lh, panX, panY), 9.0, 2450u, 0.25, lFull);
+				const TdV2Plane mLumaPrev = RenderScene(lw, lh, 0.0, 0.0);
+				const TdV2Plane mLumaNext = RenderScene(lw, lh, 2.0 * panX, 2.0 * panY);
+				GpuEngineGuard luma320Guard(ctx.gpu, chCfg);
+				{
+					FrameProcessInput l320In{};
+					l320In.seq = 2450u;
+					l320In.receivedY = mLumaCur;
+					l320In.cleanY = mLumaCur;
+					l320In.hasCleanSplit = true;
+					l320In.activeRect = lFull;
+					l320In.prevPeak = { &mLumaPrev, &prevMf, false };
+					l320In.nextPeak = { &mLumaNext, &nextMf, false };
+					l320In.hasStepPrior = true;
+					l320In.estimatedStepDelta = 28.0;
+					const GpuProcessResult l320Res = luma320Guard.engine.ProcessFrame(ctx.gpu, ctx.dispatch, l320In, nullptr, nullptr);
+					Assert::IsTrue(l320Res.succeeded && l320Res.activeRefCount == 2u);
+				}
+
+				for (int curNanMode : { 0, 1, 2 })
+				{
+					// Mode 0: hasCleanSplit=true, cleanUvTex.Cb(2,2)=NaN, standard C2A/C2B path
+					// Mode 1: hasCleanSplit=true, cleanUvTex.Cr(2,2)=NaN, lean luma-reuse path (tests c2_lean_diag bit-512!)
+					// Mode 2: hasCleanSplit=false, receivedTex.Cb(2,2)=NaN, standard C2A/C2B + c0_apply NaN closure
+					TdV2Plane recCb = finCurCb, recCr = finCurCr;
+					TdV2Plane clnCb = finCurCb, clnCr = finCurCr;
+					if (curNanMode == 0)
+						clnCb.at(2, 2) = kNaN;
+					else if (curNanMode == 1)
+						clnCr.at(2, 2) = kNaN;
+					else
+						recCb.at(2, 2) = kNaN;
+
+					Assert::IsTrue(uploadPackedUvRG32F(tRecUv.tex, recCb, recCr));
+					Assert::IsTrue(uploadPackedUvRG32F(tCleanUv.tex, clnCb, clnCr));
+
+					Config modeCfg = chCfg;
+					if (curNanMode == 1)
+					{
+						modeCfg.chromaReuseLumaWeights = true;
+						modeCfg.enableLeanChromaLumaReuse = true;
+					}
+					ChromaEngineGuard chCurNanGuard(ctx.gpu, modeCfg);
+
+					RefRole roles320[3] = {
+						static_cast<RefRole>(luma320Guard.engine.LastLumaRefRole(0)),
+						static_cast<RefRole>(luma320Guard.engine.LastLumaRefRole(1)),
+						static_cast<RefRole>(luma320Guard.engine.LastLumaRefRole(2))
+					};
+
+					ChromaGpuInput gIn{};
+					gIn.seq = static_cast<uint64_t>(2460 + curNanMode);
+					gIn.lumaW = lw;
+					gIn.lumaH = lh;
+					gIn.deliveredFormat = DeliveredChromaFormat::Yuv420;
+					gIn.codedSubsampling = ChromaSubsampling::Yuv420;
+					gIn.siting = siting;
+					gIn.activeRect = lFull;
+					gIn.receivedTex = tRecUv.tex;
+					gIn.cleanUvTex = (curNanMode == 2) ? nullptr : tCleanUv.tex;
+					gIn.hasCleanSplit = (curNanMode != 2);
+					gIn.prevPeak = { tPrevUv.tex, &prevMf, false };
+					gIn.nextPeak = { tNextUv.tex, &nextMf, false };
+					gIn.hasStepPrior = true;
+					gIn.estimatedStepDelta = 28.0;
+					if (curNanMode == 1)
+					{
+						gIn.lumaCellWeightsTex = luma320Guard.engine.LastLumaCellWeightsTex();
+						gIn.lumaCellDiagCTex = luma320Guard.engine.LastLumaCellDiagCTex();
+						gIn.lumaMotionGateTex = luma320Guard.engine.LastLumaMotionGateTex();
+						gIn.lumaRefRoles = roles320;
+						gIn.lumaActiveRefCount = luma320Guard.engine.LastLumaActiveRefCount();
+					}
+
+					ChromaGpuOutput gOut{};
+					gOut.outCodedDeltaTex = tOutCodedDelta.tex;
+					gOut.outDeliveredUvTex = tOutDelivUv.tex;
+					gOut.readbackCellDiagnostics = true;
+					StandInRegistry gSi;
+
+					Assert::IsTrue(chCurNanGuard.engine.ProcessChromaGpu(ctx.gpu, ctx.dispatch, gIn, gOut, nullptr, &gSi),
+						L"Chroma K=2 cur_uv single-NaN ProcessChromaGpu failed");
+					Assert::IsTrue(gOut.succeeded && gOut.dispatchCount > 0 && gOut.activeRefCount == 2u,
+						L"Chroma K=2 cur_uv single-NaN must execute multi-ref GPU dispatches (activeRefCount == 2)");
+					if (curNanMode == 1)
+						Assert::IsTrue(gOut.usedLeanLumaReuse, L"Mode 1 must exercise lean luma reuse");
+
+					// Bit-512 preservation across k = 0 -> 1 (`!flagsClear`):
+					Assert::IsTrue(gOut.nonFiniteCells >= 1u && gSi.IsActive(StandInKind::NonFiniteClosure),
+						L"Chroma K=2 cur_uv NaN must preserve bit-512 across !flagsClear and report nonFiniteCells >= 1");
+
+					TdV2Plane gDeltaCb, gDeltaCr, gOutCb, gOutCr;
+					Assert::IsTrue(downloadPackedUvRG32F(tOutCodedDelta.tex, cW, cH, gDeltaCb, gDeltaCr));
+					Assert::IsTrue(downloadDeliveredUvRGBA32F(tOutDelivUv.tex, cW, cH, gOutCb, gOutCr));
+					AssertAllFinitePlane(gDeltaCb, L"Chroma cur_uv NaN codedDeltaCb contains NaN/Inf");
+					AssertAllFinitePlane(gDeltaCr, L"Chroma cur_uv NaN codedDeltaCr contains NaN/Inf");
+					AssertAllFinitePlane(gOutCb, L"Chroma cur_uv NaN outCb contains NaN/Inf");
+					AssertAllFinitePlane(gOutCr, L"Chroma cur_uv NaN outCr contains NaN/Inf");
+
+					// Entire dirty cell (0, 0) (including finite pixel (5, 5)!) MUST hard-close to exact 0.0 delta!
+					Assert::AreEqual(0.0, MaxAbsPlane(gDeltaCb, dirtyCodedCell),
+						L"Bit-512 !flagsClear guard: dirty cell (0, 0) codedDeltaCb must close to exact 0.0 across K=2");
+					Assert::AreEqual(0.0, MaxAbsPlane(gDeltaCr, dirtyCodedCell),
+						L"Bit-512 !flagsClear guard: dirty cell (0, 0) codedDeltaCr must close to exact 0.0 across K=2");
+
+					// Clean tiles match CPU reference on modes 0 & 2 (<= 2e-3) and retain genuine repair on all 3 modes!
+					if (curNanMode != 1)
+					{
+						Assert::IsTrue(MaxAbsDiffRect(gOutCb, cpuFinRes.outputCb, cleanCodedTiles) <= 2e-3 &&
+						               MaxAbsDiffRect(gOutCr, cpuFinRes.outputCr, cleanCodedTiles) <= 2e-3,
+							L"Chroma K=2 cur_uv NaN clean tiles must match finite CPU reference <= 2e-3");
+					}
+					Assert::IsTrue(MaxAbsDiffRect(gOutCb, finCurCb, cleanCodedTiles) > 1.5 &&
+					               MaxAbsDiffRect(gOutCr, finCurCr, cleanCodedTiles) > 1.5,
+						L"Chroma K=2 cur_uv NaN clean tiles must retain genuine temporal repair > 1.5 codes");
+				}
 			}
 		}
 	};
