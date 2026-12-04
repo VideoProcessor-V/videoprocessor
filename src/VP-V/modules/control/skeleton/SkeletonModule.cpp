@@ -89,6 +89,7 @@
 #include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
 #include <VP-V/modules/input/source_analysis/FrameQuiet.h>
 #include <VP-V/modules/input/source_analysis/focus_map/FocusMapFill.h>
+#include <VP-V/modules/input/source_analysis/face/FaceMaskFill.h>
 #include <VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuGrainKernel.h>
@@ -693,6 +694,13 @@ namespace Vpv
 			// is unconditionally destroyed before this atomic flag.
 			std::atomic<bool> entranceLiveDriven{ false };
 			std::shared_ptr<Bundle> bundle;   // std::atomic_load / atomic_store
+			// face.mask (brief C; [vpv.skeleton] face_detect, default off): the unit's producer (own worker thread; atomic_load/store
+			// so OnQueue / resync era callbacks can call Reset() safely from any thread), its tap sink "face", and its owner fill in
+			// the renderer's memo. All null / false while off: nothing decoded, no thread, no product (no cost).
+			std::shared_ptr<FaceMask::Producer> face;
+			bool faceTapOn = false;
+			bool faceRegistered = false;
+			std::string faceRegistrationWhy;
 
 			std::mutex pendingMutex;
 			std::deque<SourceFrameView> pending;
@@ -2291,6 +2299,8 @@ namespace Vpv
 							if (!curHr || curHr->seal.Eras() > 1u)
 							{
 								s2->resetSparePending.store(true, std::memory_order_release);
+								if (const std::shared_ptr<FaceMask::Producer> fp = std::atomic_load(&s2->face))
+									fp->Reset();
 								if (const std::shared_ptr<MemoHost> mhq = MemoEntryOf(host))
 								{
 									mhq->lastPresentedSeq.store(0, std::memory_order_release);
@@ -2322,10 +2332,66 @@ namespace Vpv
 				});
 				st->tapOn = true;
 			}
+			ApplyFace(*st, s.FaceWanted());   // brief C: face.mask on / off (default off registers nothing)
 			if (!st->sealHooked)
 				st->waiting = "waiting: no resync seal for this renderer (resync_event=on required)";
 			st->shownBundle = !st->shownBundle;   // force a refresh
 			Refresh(*st);
+		}
+
+		// brief C (face.mask): on = one producer per renderer (its own worker; the detector opens on that worker at the first frame),
+		// the tap sink "face" and the owner fill of kFaceMask in the renderer's memo (replaced, so a re-apply keeps one fill); off =
+		// all three removed (the worker joins). The registration result is shown (FaceMask::StatusDecision), never silent.
+		void SkeletonModule::ApplyFace(HostState& st, bool wanted)
+		{
+			const void* host = st.host;
+			const std::shared_ptr<VpSkeleton::SkeletonMemo> memo = MemoHostOf(host, wanted);
+			if (!wanted)
+			{
+				if (st.faceTapOn)
+				{
+					VpFrameAnalysis::SourceFrameTap::Unregister(host, FaceMask::kTapSinkName);
+					st.faceTapOn = false;
+				}
+				if (st.faceRegistered && memo)
+					memo->UnregisterOwnerFill(VpSkeleton::kFaceMask, VpSkeleton::AcquireForm::Cpu, FaceMask::kUnitPath);
+				st.faceRegistered = false;
+				st.faceRegistrationWhy.clear();
+				const std::shared_ptr<FaceMask::Producer> prev = std::atomic_exchange(&st.face, std::shared_ptr<FaceMask::Producer>());
+				if (prev)
+					prev->Stop();   // joins the worker before returning
+				return;
+			}
+			std::shared_ptr<FaceMask::Producer> prod = std::atomic_load(&st.face);
+			if (!prod)
+			{
+				FaceMask::DetectorConfig cfg;
+				cfg.backend = FaceMask::Backend::DirectMl;
+				prod = std::make_shared<FaceMask::Producer>(cfg, true);
+				std::atomic_store(&st.face, prod);
+			}
+			if (!st.faceTapOn)
+			{
+				const std::weak_ptr<FaceMask::Producer> weak = prod;
+				VpFrameAnalysis::SourceFrameTap::Register(host, FaceMask::kTapSinkName, [weak](const SourceFrameView& v) {
+					if (const std::shared_ptr<FaceMask::Producer> p = weak.lock())
+						p->Offer(v);
+				});
+				st.faceTapOn = true;
+			}
+			if (!memo)
+			{
+				st.faceRegistered = false;
+				st.faceRegistrationWhy = "no memo for this renderer";
+				return;
+			}
+			const VpSkeleton::SkeletonMemo::Registration r =
+				memo->ReplaceOwnerFill(VpSkeleton::kFaceMask, VpSkeleton::AcquireForm::Cpu, FaceMask::kUnitPath, FaceMask::MakeOwnerFill(prod));
+			st.faceRegistered = r == VpSkeleton::SkeletonMemo::Registration::Registered || r == VpSkeleton::SkeletonMemo::Registration::Replaced;
+			st.faceRegistrationWhy = r == VpSkeleton::SkeletonMemo::Registration::NotOwner ? "not the catalog's owner unit"
+				: r == VpSkeleton::SkeletonMemo::Registration::NotInCatalog ? "kFaceMask is not in the product catalog"
+				: r == VpSkeleton::SkeletonMemo::Registration::BadDefaults ? "bad default variant"
+				: r == VpSkeleton::SkeletonMemo::Registration::AlreadyRegistered ? "already registered" : "";
 		}
 
 		void SkeletonModule::Teardown(const std::shared_ptr<HostState>& st, bool releaseSlot, bool gpuAlive)
@@ -2349,6 +2415,7 @@ namespace Vpv
 				VpFrameAnalysis::SourceFrameTap::Unregister(host);
 				st->tapOn = false;
 			}
+			ApplyFace(*st, false);   // brief C: the face producer stops with the lane (its thread joins here)
 			if (st->engine != nullptr && gpuAlive && st->fitWantedPushed)
 				st->engine->SetCameraFitWanted(false);   // the engine is still valid at GpuReleased / Shutdown; not for a dead renderer's address
 			const std::shared_ptr<P2LaneFeed> prevFeed = std::atomic_load(&st->p2Feed);
@@ -3795,7 +3862,11 @@ namespace Vpv
 					mhq->lastPresentedSeq.store(0, std::memory_order_release);
 					mhq->resetPresentLag.store(true, std::memory_order_release);
 					if (const std::shared_ptr<HostState> hst = std::atomic_load(&rec->lane))
+					{
 						hst->resetSparePending.store(true, std::memory_order_release);
+						if (const std::shared_ptr<FaceMask::Producer> fp = std::atomic_load(&hst->face))
+							fp->Reset();
+					}
 					if (const std::shared_ptr<Vpv::Capture::HostEntry> capture = Vpv::Capture::Find(f.host))
 						capture->sourceRing.OnQueueFact(mhq->memo->Epoch());
 				}
@@ -4824,6 +4895,11 @@ namespace Vpv
 			for (const std::string& p : st.settings.laneProblems)
 				problems += (problems.empty() ? "" : "; ") + p;
 			addDecision(FallbackCatalog::SkeletonKeys(problems));
+			if (st.settings.FaceWanted())   // brief C: face.mask registration / detector state ("Faces: not detected (<reason>)")
+			{
+				const std::shared_ptr<FaceMask::Producer> fp = std::atomic_load(&st.face);
+				addDecision(FaceMask::StatusDecision(true, fp.get(), st.faceRegistered, false, st.faceRegistrationWhy));
+			}
 			addDecision(QueueDecision(queueWired));   // visible: the record histories sit at their floors until the queue is delivered
 			{
 				// The live queue feed (owner decision 2026-11-07): a feed above the ring-slot budget is capped, and a lane lead that fell below its
@@ -4988,6 +5064,11 @@ addDecision(FallbackCatalog::SkeletonVramKnown(hasBundle ? std::string(VpSkeleto
 				// 15c-c8: the store runs only for the demand (frame_analysis_store off in the configuration, unchanged).
 				line += "; frame-analysis store on (demand: " + storeDemand + ")";
 				full.push_back("Frame-analysis store: on (demand: " + storeDemand + "; frame_analysis_store = off in the configuration, unchanged)");
+			}
+			if (st.settings.FaceWanted())
+			{
+				const std::shared_ptr<FaceMask::Producer> fp = std::atomic_load(&st.face);
+				full.push_back(FaceMask::StatusLine(true, fp.get()));   // brief C: Ctrl+I / Config status, only while face_detect = on
 			}
 			full.push_back(st.budgetFeed.StatusLine());   // S0: the spare slot budget, never silent (rule 5)
 			full.push_back(overloadLine);   // W4-1 / G3: the ONE OverloadArbiter state (Ctrl+Alt+D / skeleton status)

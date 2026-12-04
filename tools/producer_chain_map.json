@@ -40,7 +40,8 @@
     "kSourceGeometry": {"files": ["input/source_analysis/identity/SourceGeometryProduct.h"]},
     "kRoomLight": {"files": ["colour/appearance/RoomLight.h"]},
     "kCodingEvidence": {"files": ["input/source_analysis/regions/CodingEvidence.cpp"], "note": "P16 is a real producer since L-P16 (r2/job1-p16): CPU per-tile owner fill registered in SkeletonModule.cpp, measure in regions/CodingEvidence.cpp; no self read since 15d J5 (the fill reads no history; the GPU fused pass re-declares lag 1)"},
-    "kFocusMap": {"files": ["input/source_analysis/focus_map/FocusMapFill.h"], "note": "P17 focus_map owner fill (S18 F0..F5): acquires kEdgeMap, kP11RegionBlockStats, kP2VectorPair, kP7CameraFit through the memo"}
+    "kFocusMap": {"files": ["input/source_analysis/focus_map/FocusMapFill.h"], "note": "P17 focus_map owner fill (S18 F0..F5): acquires kEdgeMap, kP11RegionBlockStats, kP2VectorPair, kP7CameraFit through the memo"},
+    "kFaceMask": {"files": ["input/source_analysis/face/FaceMaskFill.h"], "note": "FACE-C face.mask owner fill (default OFF, face_detect = off): YuNet DirectML worker fed by SourceFrameTap, published as CPU record"}
   },
   "edges": {
     "kP4SourceStats<-kP1HalfLuma": {"read": ["\\binputData\\[0\\]"]},

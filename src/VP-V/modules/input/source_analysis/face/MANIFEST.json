@@ -1,0 +1,30 @@
+{
+  "schema": "vp-module-manifest/1",
+  "slot": "input.source_analysis.face",
+  "unit": "input",
+  "order": 47,
+  "status": "partial",
+  "code_location": "migrated",
+  "live_files": [
+    "src/VP-V/modules/input/source_analysis/face/FaceMask.h",
+    "src/VP-V/modules/input/source_analysis/face/FaceDetector.h",
+    "src/VP-V/modules/input/source_analysis/face/FaceDetector.cpp",
+    "src/VP-V/modules/input/source_analysis/face/FaceMaskFill.h",
+    "src/VP-V/modules/input/source_analysis/face/FaceMaskCatalog.cpp",
+    "src/VP-V/modules/input/source_analysis/face/README.md",
+    "src/VP-V/modules/input/source_analysis/face/tests/FaceFixture.h",
+    "src/VP-V/modules/input/source_analysis/face/tests/FaceMaskTests.cpp",
+    "src/VP-V/modules/input/source_analysis/face/tests/FaceMaskWarpTests.cpp"
+  ],
+  "forwarding_headers": [],
+  "components": {
+    "files": { "required": [], "optional": [ "models/face_detection_yunet_2026may.onnx", "models/LICENSE-YuNet.txt" ] },
+    "hardware": { "required": [], "optional": [ "DirectML-capable adapter" ] },
+    "tools": [],
+    "config_keys": [ "face_detect" ],
+    "upstream_modules": [ "input.source_analysis" ]
+  },
+  "products": [ "face.mask (id 37)" ],
+  "fallback_when_missing": "Default off (face_detect = off): nothing is registered, no product, no cost. On: a missing runtime, model or DirectML device, a failed run or a frame the detector did not reach is declined with its reason; readers run without face protection and say so.",
+  "fallback_entry": "Faces: not detected (<reason>)"
+}
