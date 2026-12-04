@@ -18,6 +18,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <thread>
 
 namespace Vpv
 {
@@ -167,6 +169,167 @@ namespace Vpv
 				return nullptr;
 			}
 
+			std::array<Slot, kSlots> slots_;
+		};
+
+		// COR-10: fixed host-keyed atomic 64-bit word table with zero shared_ptr / zero global spinlock on reads.
+		// Writers (Upsert, UpsertTransform, Remove, Clear) serialize via writeMutex_ (rare lifecycle/settings paths).
+		// Readers (Read) are 100% lock-free: odd/even seqlock protects key claim/release transitions and retries on
+		// transient contention so an active host never falsely reads absent; in-place word updates on an already-claimed
+		// slot are a single 64-bit atomic release store (zero tearing, zero reader retry).
+		template<size_t kSlots = 16>
+		class HostAtomicWordSlots
+		{
+			static_assert(kSlots > 0, "HostAtomicWordSlots requires at least one slot");
+
+		public:
+			HostAtomicWordSlots() = default;
+			HostAtomicWordSlots(const HostAtomicWordSlots&) = delete;
+			HostAtomicWordSlots& operator=(const HostAtomicWordSlots&) = delete;
+
+			static constexpr size_t Capacity() { return kSlots; }
+
+			// 100% lock-free read of `host`'s packed 64-bit word. Returns true and writes `outWord` when present;
+			// returns false (leaving `outWord` untouched) when absent. Retries on transient key transitions and
+			// never returns false due to contention alone.
+			bool Read(const void* host, uint64_t& outWord) const
+			{
+				if (!host)
+					return false;
+				for (;;)
+				{
+					bool sawTransient = false;
+					for (const Slot& s : slots_)
+					{
+						const uint64_t s0 = s.seq.load(std::memory_order_acquire);
+						if ((s0 & 1u) != 0u)
+						{
+							sawTransient = true;
+							continue;
+						}
+						const void* const k = s.key.load(std::memory_order_relaxed);
+						if (k != host)
+						{
+							std::atomic_thread_fence(std::memory_order_acquire);
+							if (s.seq.load(std::memory_order_relaxed) != s0)
+								sawTransient = true;
+							continue;
+						}
+						const uint64_t w = s.word.load(std::memory_order_acquire);
+						std::atomic_thread_fence(std::memory_order_acquire);
+						if (s.seq.load(std::memory_order_relaxed) == s0)
+						{
+							outWord = w;
+							return true;
+						}
+						sawTransient = true;
+					}
+					if (!sawTransient)
+						return false;
+					std::this_thread::yield();
+				}
+			}
+
+			// Inserts `host` with `newWord` or updates its existing word in place.
+			// Returns false when `host` is null or all `kSlots` are occupied by other hosts.
+			bool Upsert(const void* host, uint64_t newWord)
+			{
+				return UpsertTransform(host, [newWord](uint64_t, bool) { return newWord; });
+			}
+
+			// Atomically inserts or transforms `host`'s word under writeMutex_.
+			// `fn(oldWord, existed)` computes the new 64-bit word (oldWord = 0, existed = false for a fresh claim).
+			// Returns false when `host` is null or all `kSlots` are occupied by other hosts.
+			template<class Fn>
+			bool UpsertTransform(const void* host, Fn&& fn)
+			{
+				if (!host)
+					return false;
+				std::lock_guard<std::mutex> lock(writeMutex_);
+				for (Slot& s : slots_)
+				{
+					if (s.key.load(std::memory_order_relaxed) == host)
+					{
+						const uint64_t cur = s.word.load(std::memory_order_relaxed);
+						const uint64_t next = fn(cur, true);
+						s.word.store(next, std::memory_order_release);
+						return true;
+					}
+				}
+				for (Slot& s : slots_)
+				{
+					if (s.key.load(std::memory_order_relaxed) == nullptr)
+					{
+						const uint64_t next = fn(0u, false);
+						s.seq.fetch_add(1u, std::memory_order_acq_rel);
+						std::atomic_thread_fence(std::memory_order_release);
+						s.word.store(next, std::memory_order_relaxed);
+						s.key.store(host, std::memory_order_relaxed);
+						s.seq.fetch_add(1u, std::memory_order_release);
+						return true;
+					}
+				}
+				return false;
+			}
+
+			// Releases `host`'s slot if present. Returns true if a slot was released.
+			bool Remove(const void* host)
+			{
+				if (!host)
+					return false;
+				std::lock_guard<std::mutex> lock(writeMutex_);
+				for (Slot& s : slots_)
+				{
+					if (s.key.load(std::memory_order_relaxed) == host)
+					{
+						s.seq.fetch_add(1u, std::memory_order_acq_rel);
+						std::atomic_thread_fence(std::memory_order_release);
+						s.key.store(nullptr, std::memory_order_relaxed);
+						s.word.store(0u, std::memory_order_relaxed);
+						s.seq.fetch_add(1u, std::memory_order_release);
+						return true;
+					}
+				}
+				return false;
+			}
+
+			// Releases every occupied slot cleanly.
+			void Clear()
+			{
+				std::lock_guard<std::mutex> lock(writeMutex_);
+				for (Slot& s : slots_)
+				{
+					if (s.key.load(std::memory_order_relaxed) != nullptr)
+					{
+						s.seq.fetch_add(1u, std::memory_order_acq_rel);
+						std::atomic_thread_fence(std::memory_order_release);
+						s.key.store(nullptr, std::memory_order_relaxed);
+						s.word.store(0u, std::memory_order_relaxed);
+						s.seq.fetch_add(1u, std::memory_order_release);
+					}
+				}
+			}
+
+			// Occupied slot count (diagnostics / tests).
+			size_t Used() const
+			{
+				std::lock_guard<std::mutex> lock(writeMutex_);
+				size_t n = 0;
+				for (const Slot& s : slots_)
+					if (s.key.load(std::memory_order_relaxed) != nullptr)
+						++n;
+				return n;
+			}
+
+		private:
+			struct Slot
+			{
+				std::atomic<uint64_t> seq{ 0 };            // even = quiescent, odd = key transition
+				std::atomic<const void*> key{ nullptr };
+				std::atomic<uint64_t> word{ 0 };
+			};
+
+			mutable std::mutex writeMutex_;
 			std::array<Slot, kSlots> slots_;
 		};
 	}

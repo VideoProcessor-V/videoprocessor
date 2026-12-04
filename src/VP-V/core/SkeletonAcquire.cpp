@@ -3,11 +3,45 @@
 // Out-of-line non-template bodies of VpSkeleton::OwnerGpuContext and VpSkeleton::SkeletonMemo (see SkeletonAcquire.h).
 #include <VP-V/core/SkeletonAcquire.h>
 
+#include <new>
+
 #ifdef _MSC_VER
 #include <intrin.h>
 #endif
 
 namespace VpSkeleton {
+
+namespace {
+
+// COR-11: stack-allocated aligned-storage RAII holder for OwnerGpuContext (strict C++14, zero heap allocation).
+struct StackOwnerGpuContext {
+    alignas(OwnerGpuContext) unsigned char storage[sizeof(OwnerGpuContext)];
+    OwnerGpuContext* ptr = nullptr;
+
+    StackOwnerGpuContext() = default;
+    StackOwnerGpuContext(const StackOwnerGpuContext&) = delete;
+    StackOwnerGpuContext& operator=(const StackOwnerGpuContext&) = delete;
+    ~StackOwnerGpuContext()
+    {
+        if (ptr != nullptr)
+            ptr->~OwnerGpuContext();
+    }
+
+    OwnerGpuContext* Emplace(IOwnerGpuDevice* device, uint64_t grantBytes)
+    {
+        if (ptr != nullptr) {
+            ptr->~OwnerGpuContext();
+            ptr = nullptr;
+        }
+        ptr = ::new (static_cast<void*>(storage)) OwnerGpuContext(device, grantBytes);
+        return ptr;
+    }
+
+    explicit operator bool() const { return ptr != nullptr; }
+    OwnerGpuContext* operator->() const { return ptr; }
+};
+
+}  // namespace
 
 bool OwnerGpuContext::Allocate(const TexShape& shape, GpuMemoHandle& out, std::string& why)
 {
@@ -269,26 +303,24 @@ AheadNeed SkeletonMemo::AheadNeedLocked(const QueueWindow& w, QueueMode mode, co
         n.budgetFed = true;
     }
     uint16_t back = n.window.back > keepFrames_ ? n.window.back : uint16_t(keepFrames_);
-    const std::map<uint32_t, const OwnerFill*> all = MergedOwnersLocked();
-    for (const auto& kv : all) {
-        const OwnerFill& f = *kv.second;
-        const bool gpu = (kv.first & 1u) != 0u;
+    ForEachMergedOwnerLocked([&](uint32_t ownerKey, const OwnerFill& f) {
+        const bool gpu = (ownerKey & 1u) != 0u;
         if (gpu && f.view && !f.hybridViewOrOwned)
-            continue;   // 0 bytes
+            return;   // 0 bytes
         AheadCost c;
-        c.id = uint16_t(kv.first >> 1);
+        c.id = uint16_t(ownerKey >> 1);
         c.form = gpu ? uint8_t(1) : uint8_t(0);
-        const auto m = measuredBytes_.find(kv.first);
+        const auto m = measuredBytes_.find(ownerKey);
         const uint64_t measured = m != measuredBytes_.end() ? m->second : 0u;
         if (gpu && f.hybridViewOrOwned && measured == 0 && f.reserveBytes == 0)
-            continue;   // view-only until an owned ahead plane is measured or reserved
+            return;   // view-only until an owned ahead plane is measured or reserved
         if (gpu) {
             // One frame's spot holds EVERY GPU result of this product held at once: a product keyed per picture (the edge
             // map's stage ordinals, CB-18 SHOULD-2) holds several in one render frame, each against its own reserve. The count
             // is MEASURED (the most fills one render frame has held at once in this epoch, 1 before any), never a fixed
             // constant; a cadence repeat re-renders after a seal released the earlier results, so it does not add (r2 MUST-1).
             const uint64_t perFill = measured > f.reserveBytes ? measured : f.reserveBytes;
-            const auto fp = fillsPerFrame_.find(kv.first);
+            const auto fp = fillsPerFrame_.find(ownerKey);
             const uint64_t fills = fp != fillsPerFrame_.end() && fp->second > 1u ? uint64_t(fp->second) : 1u;
             c.bytesPerFrame = perFill * fills;
             c.measured = measured != 0;
@@ -296,14 +328,14 @@ AheadNeed SkeletonMemo::AheadNeedLocked(const QueueWindow& w, QueueMode mode, co
                 back = f.DeclaredHistory();
         } else {
             if (gpuOnly || measured == 0)
-                continue;   // a CPU fill costs no VRAM; one that never ran costs nothing known yet
+                return;   // a CPU fill costs no VRAM; one that never ran costs nothing known yet
             c.measured = true;
         }
         c.cls = f.jobClass;
         const bool activeAhead = !f.aheadActive || f.aheadActive(host_);
         c.declaredDepth = activeAhead ? f.aheadDepth : 0;
         n.costs.push_back(c);
-    }
+    });
     if (gpuOnly)
         n.window.back = back;
     return n;
@@ -313,9 +345,10 @@ uint16_t SkeletonMemo::DeclaredFillHistory() const
 {
     std::lock_guard<std::mutex> g(mutex_);
     uint16_t h = 0;
-    for (const auto& kv : MergedOwnersLocked())
-        if (kv.second->DeclaredHistory() > h)
-            h = kv.second->DeclaredHistory();
+    ForEachMergedOwnerLocked([&h](uint32_t, const OwnerFill& f) {
+        if (f.DeclaredHistory() > h)
+            h = f.DeclaredHistory();
+    });
     return h;
 }
 
@@ -323,19 +356,19 @@ std::vector<SkeletonMemo::AheadDemand> SkeletonMemo::ActiveAheadDemands() const
 {
     std::lock_guard<std::mutex> g(mutex_);
     std::vector<AheadDemand> out;
-    for (const auto& kv : MergedOwnersLocked()) {
-        if (kv.second->aheadDepth == 0)
-            continue;
-        if (kv.second->aheadActive && !kv.second->aheadActive(host_))
-            continue;
+    ForEachMergedOwnerLocked([this, &out](uint32_t ownerKey, const OwnerFill& f) {
+        if (f.aheadDepth == 0)
+            return;
+        if (f.aheadActive && !f.aheadActive(host_))
+            return;
         AheadDemand d;
-        d.id = uint16_t(kv.first >> 1);
-        d.form = (kv.first & 1u) != 0u ? uint8_t(1) : uint8_t(0);
-        d.depth = kv.second->aheadAsked > kv.second->aheadDepth ? kv.second->aheadAsked : kv.second->aheadDepth;
-        d.cls = kv.second->jobClass;
-        d.by = kv.second->aheadBy;
+        d.id = uint16_t(ownerKey >> 1);
+        d.form = (ownerKey & 1u) != 0u ? uint8_t(1) : uint8_t(0);
+        d.depth = f.aheadAsked > f.aheadDepth ? f.aheadAsked : f.aheadDepth;
+        d.cls = f.jobClass;
+        d.by = f.aheadBy;
         out.push_back(d);
-    }
+    });
     return out;
 }
 
@@ -570,14 +603,13 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     req.seq = seq;
     req.form = form;
     req.variant = v;
-    // R2: the one sanctioned GPU context, for a non-view GPU fill (or a hybrid fill when GPU + grant are active).
-    std::unique_ptr<OwnerGpuContext> gpuContext;
+    // R2 / COR-11: the one sanctioned GPU context (stack-allocated, zero heap alloc), for a non-view GPU fill
+    // (or a hybrid fill when GPU + grant are active).
+    StackOwnerGpuContext gpuContext;
     if (form == AcquireForm::Gpu && !fill.view && !fill.hybridViewOrOwned) {
-        gpuContext.reset(new OwnerGpuContext(gpuDevice, reserve));
-        req.gpu = gpuContext.get();
+        req.gpu = gpuContext.Emplace(gpuDevice, reserve);
     } else if (hybridCanAlloc) {
-        gpuContext.reset(new OwnerGpuContext(gpuDevice, hybridAvail));
-        req.gpu = gpuContext.get();
+        req.gpu = gpuContext.Emplace(gpuDevice, hybridAvail);
     }
     OwnerFillOutput out;
     bool ok = false;
@@ -666,10 +698,15 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
             // for `seq` in this epoch at this moment, this fill included (still Filling here). Results a seal released
             // (frame-scoped spots: a cadence repeat's earlier render of the seq) are no longer in the memo, so a repeat
             // render never adds to the count (r2 MUST-1).
+            // COR-11: Key::operator< sorts lexicographically by (id, seq, form, variant) and VariantKey{} is the
+            // unsigned all-zero minimum, so all GPU variants of (id, seq) form a contiguous range from lower_bound(lo).
             uint32_t held = 0;
-            for (const auto& kv : memo_) {
-                const Entry& x = *kv.second;
-                if (x.id == id && x.seq == seq && x.gpuForm && !x.orphaned && x.epoch == epoch_ && x.state != Entry::Declined)
+            const Key lo{ id, seq, uint8_t(AcquireForm::Gpu), VariantKey() };
+            for (auto it = memo_.lower_bound(lo);
+                 it != memo_.end() && it->first.id == id && it->first.seq == seq && it->first.form == uint8_t(AcquireForm::Gpu);
+                 ++it) {
+                const Entry& x = *it->second;
+                if (!x.orphaned && x.epoch == epoch_ && x.state != Entry::Declined)
                     ++held;
             }
             uint32_t& most = fillsPerFrame_[OwnerKey(id, form)];
@@ -759,14 +796,16 @@ void SkeletonMemo::OnSeal(uint64_t seq)
         }, drop);
         bumpedThisInterval_ = false;
         // POD1-M2: stale GPU entries with incomplete read fences must defer through retired_, never drop immediately.
-        const uint64_t done = fenceCompleted_ ? fenceCompleted_() : 0u;
-        for (auto& s : stale_) {
-            if (s && s->gpuForm && s->state == Entry::Ready && s->readFence > done)
-                retired_.push_back(std::move(s));
-            else
-                drop.push_back(std::move(s));
+        if (!stale_.empty()) {
+            const uint64_t done = fenceCompleted_ ? fenceCompleted_() : 0u;
+            for (auto& s : stale_) {
+                if (s && s->gpuForm && s->state == Entry::Ready && s->readFence > done)
+                    retired_.push_back(std::move(s));
+                else
+                    drop.push_back(std::move(s));
+            }
+            stale_.clear();
         }
-        stale_.clear();
         if (edge > 0) {
             if (!haveReleased_ || edge - 1u > releasedThrough_)
                 releasedThrough_ = edge - 1u;
@@ -790,14 +829,16 @@ void SkeletonMemo::Clear()
     {
         std::lock_guard<std::mutex> g(mutex_);
         ReleaseIfLocked([](const Entry&) { return true; }, drop);
-        const uint64_t done = fenceCompleted_ ? fenceCompleted_() : 0u;
-        for (auto& s : stale_) {
-            if (s && s->gpuForm && s->state == Entry::Ready && s->readFence > done)
-                retired_.push_back(std::move(s));
-            else
-                drop.push_back(std::move(s));
+        if (!stale_.empty()) {
+            const uint64_t done = fenceCompleted_ ? fenceCompleted_() : 0u;
+            for (auto& s : stale_) {
+                if (s && s->gpuForm && s->state == Entry::Ready && s->readFence > done)
+                    retired_.push_back(std::move(s));
+                else
+                    drop.push_back(std::move(s));
+            }
+            stale_.clear();
         }
-        stale_.clear();
         discardedInFlightKeys_.clear();
         RetireCompletedLocked(drop);
         fillsPerFrame_.clear();   // a new graph measures its own occupancy (r2 MUST-1)
@@ -949,33 +990,18 @@ const OwnerFill* SkeletonMemo::OwnerLocked(uint32_t k) const
     return m != owners_.end() ? &m->second : nullptr;
 }
 
-std::map<uint32_t, const OwnerFill*> SkeletonMemo::MergedOwnersLocked() const
-{
-    std::map<uint32_t, const OwnerFill*> all;
-    for (const auto& kv : owners_)
-        all[kv.first] = &kv.second;
-    for (const auto& kv : laneOwners_)
-        all[kv.first] = &kv.second;   // the bound lane's fill shadows a module registration
-    return all;
-}
-
 void SkeletonMemo::RefreshHasAheadDemandsLocked()
 {
     bool uncond = false;
     bool cond = false;
-    auto visit = [&](const OwnerFill& f) {
+    ForEachMergedOwnerLocked([&uncond, &cond](uint32_t, const OwnerFill& f) {
         if (f.aheadDepth == 0)
             return;
         if (f.aheadActive)
             cond = true;
         else
             uncond = true;
-    };
-    for (const auto& kv : laneOwners_)
-        visit(kv.second);
-    for (const auto& kv : owners_)
-        if (laneOwners_.find(kv.first) == laneOwners_.end())
-            visit(kv.second);
+    });
     hasAheadDemands_.store(uncond, std::memory_order_release);
     hasConditionalAhead_.store(cond, std::memory_order_release);
 }
@@ -1092,6 +1118,8 @@ void SkeletonMemo::EvictStaleLocked(std::map<Key, std::shared_ptr<Entry>>::itera
 
 void SkeletonMemo::RetireCompletedLocked(std::vector<std::shared_ptr<Entry>>& drop)
 {
+    if (retired_.empty())
+        return;
     const uint64_t done = fenceCompleted_ ? fenceCompleted_() : 0u;   // no completion source: a noted read is never assumed done
     for (auto it = retired_.begin(); it != retired_.end();) {
         if ((*it)->readFence <= done) {
