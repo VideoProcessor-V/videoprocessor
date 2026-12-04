@@ -163,6 +163,8 @@ $launchUtc = [DateTime]::UtcNow
 $startArgs = @{ FilePath = $exeFull; WorkingDirectory = $workFull; PassThru = $true }
 if (-not [string]::IsNullOrEmpty($Arguments)) { $startArgs['ArgumentList'] = $Arguments }
 $p = Start-Process @startArgs
+# Cache Win32 process handle on PowerShell 5.1 so $p.ExitCode is populated after exit.
+$null = $p.Handle
 $procId = $p.Id
 Write-Host ("run_soak: launched PID {0}, {1} h, every {2} s, out {3}" -f $procId, $Hours, $IntervalSeconds, $outFull)
 
