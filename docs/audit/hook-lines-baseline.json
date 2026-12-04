@@ -4,13 +4,13 @@
  "metric": "H2",
  "tu_measure": 4,
  "base_ref": "246353416",
- "measured_at": "acdb150ce",
- "total": 111,
+ "measured_at": "78941ef5f",
+ "total": 123,
  "totals": {
-  "production": 111,
+  "production": 123,
   "tests": 0,
   "project": 0,
-  "renderer_information": 84
+  "renderer_information": 96
  },
  "files": {
   "src/VideoProcessor-Config/ConfigEditorWindow.cpp": 3,
@@ -22,7 +22,7 @@
   "src/VideoProcessor-Lib/VideoState.h": 1,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp": 10,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.h": 1,
-  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 67,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 79,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.h": 3,
   "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h": 11,
   "src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp": 3
@@ -33,7 +33,7 @@
   "src/VideoProcessor-GUI/VideoProcessorDlg.cpp": 3,
   "src/VideoProcessor-Lib/DebugLog.h": 18,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp": 60,
-  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 1130,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 1068,
   "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h": 61,
   "src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp": 8
  },
@@ -43,11 +43,12 @@
   "src/VideoProcessor-GUI/VideoProcessorDlg.cpp": 7,
   "src/VideoProcessor-Lib/DebugLog.h": 22,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp": 70,
-  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 1197,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 1147,
   "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h": 72,
   "src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp": 11
  },
  "_updates": [
+  "2026-12-03 Owner-approved Interconnect BLOCKER-1 + BLOCKER-3 minimal one-line VpvHostAccess thunks in LibplaceboVideoRenderer.cpp: H2 67 -> 79 (total 111 -> 123), LVR TU 1130 -> 1080 (-50), LVR combined 1197 -> 1159 (-38).",
   "2026-12-02 REGRAFT-BASELINES (pending Owner/Claude waiver): clean-slate re-graft onto Bill origin/v2.0.11-beta (246353416); H2 reduced 11532 -> 111 (-99.0%), 0 Bill test edits, 0 Bill .vcxproj edits, 0 A3 exceptions."
  ]
 }

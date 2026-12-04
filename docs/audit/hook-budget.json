@@ -12,7 +12,7 @@
   "src/VideoProcessor-Lib/VideoState.h": 1,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp": 5,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.h": 1,
-  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 40,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 48,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.h": 3,
   "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h": 8,
   "src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp": 2
@@ -27,7 +27,7 @@
   "src/VideoProcessor-Lib/VideoState.h": 1,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.cpp": 10,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboPluginVideoRenderer.h": 1,
-  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 67,
+  "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp": 79,
   "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.h": 3,
   "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h": 11,
   "src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp": 3
