@@ -139,6 +139,12 @@ namespace SourceIdentity
 			: s_(s), consensus_(s.consensus), detector_(s.detector), notice_(s.notice), signal_(s.quality) {}
 
 		void SetConsensusOn(bool on) { consensusOn_ = on; }
+		// Stage S2 (OD-1 = owner decision A): FORCES ON the block on ClassicalResolution entering upscaled alone; it is applied anyway whenever the chain voter is wired (SID fix M3), so false only matters without a chain.
+		void SetBlockClassicalAloneEntry(bool on)
+		{
+			s_.consensus.blockClassicalAloneEntry = on;
+			consensus_.SetBlockClassicalAloneEntry(on);
+		}
 		// The P14g holder the chain estimator publishes into (nullptr = no chain voter). Any thread; the worker reads it.
 		void SetGeometrySource(const Geometry::HeldState* source) { geometry_.store(source, std::memory_order_release); }
 		const Geometry::HeldState* GeometrySource() const { return geometry_.load(std::memory_order_acquire); }
@@ -239,6 +245,10 @@ namespace SourceIdentity
 				consensus_.Submit(ChainVote(cr));
 			}
 
+			// SID fix M3 (owner decision A, OD 11-11 08:59 / 09:05, doc 115 row 8: classical alone never switches): whenever the chain
+			// voter is wired (two detectors exist), classical alone may not step an axis lower; the explicit setter can still force it
+			// on without a chain. With no chain voter the consensus keeps its W1 classical-only behaviour.
+			consensus_.SetBlockClassicalAloneEntry(s_.consensus.blockClassicalAloneEntry || geometry != nullptr);
 			DeferredIndicatorPort port;
 			const Result result = consensus_.Evaluate(in.seq, in.timeUs, &port);
 			latchedMask_ = static_cast<uint8_t>(latchedMask_ | result.changedMask);

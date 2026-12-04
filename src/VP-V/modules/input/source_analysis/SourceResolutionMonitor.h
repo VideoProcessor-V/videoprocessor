@@ -22,12 +22,13 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
-namespace SourceIdentity { namespace Chain { class ChainEstimator; } }
+namespace SourceIdentity { namespace Chain { class ChainEstimator; struct ClassicalFreshInput; struct JointLatchSettings; struct StepMarkSettings; struct EdgeStatsSettings; } }
 namespace VpSkeleton
 {
 	class AnalysisLane;
@@ -150,6 +151,41 @@ namespace SourceResolutionMonitor
 		bool nativeReadbackFailed = false;   // W23-NEON-M5: D3D11 staging creation failed -> blocking libplacebo readback
 	};
 
+	// NEW-H1: value-captured snapshot of classical tracker ReferenceDetail readings used by BuildClassicalFreshForChain.
+	struct ClassicalRefDetailSnapshot
+	{
+		struct Entry
+		{
+			double ratio = 1.0;
+			double refH = std::numeric_limits<double>::infinity();
+			double refV = std::numeric_limits<double>::infinity();
+			double refComb = std::numeric_limits<double>::infinity();
+		};
+		std::vector<Entry> entries;
+		double tolerance = 0.03;
+		double detailMarginDecades = 0.07;
+		double nativeFloorDecades = 0.5;
+	};
+
+	// Captured BEFORE tracker.Update() runs; merges into `retained` while chainLatched is true so Shadow mode's
+	// window.clear() and 120 s window expiration never wipe the observed upscale reference while latched.
+	ClassicalRefDetailSnapshot CaptureTrackerReferenceDetails(
+		const SourceResolution::Tracker& tracker,
+		const SourceResolution::Tracker& trackerH,
+		const SourceResolution::Tracker& trackerV,
+		int rasterW, int rasterH,
+		bool chainLatched,
+		ClassicalRefDetailSnapshot* retained = nullptr);
+
+	// Exact production builder called verbatim by Monitor's worker loop to feed ChainEstimator::SetClassicalFresh.
+	SourceIdentity::Chain::ClassicalFreshInput BuildClassicalFreshForChain(
+		const SourceResolution::FrameReading& frame,
+		const ClassicalRefDetailSnapshot& refs,
+		bool mixedNow,
+		uint64_t frameSeq,
+		int64_t timeUs,
+		double analysisIntervalSec);
+
 	class Monitor
 	{
 	public:
@@ -266,6 +302,7 @@ namespace SourceResolutionMonitor
 		// Tests (TQ-IN-S14): deterministically hold the real worker thread in its wait loop (stopping still wakes it)
 		// so bounded-queue overflow drops (> kJobQueueCap) can be verified without timing races.
 		void SetWorkerPausedForTest(bool paused);
+		void SetWorkerHoldForTest(bool hold) { SetWorkerPausedForTest(hold); }
 		size_t HeldCount() const {
 			std::lock_guard<std::mutex> lock(mutex);
 			return heldCount;
@@ -379,6 +416,13 @@ namespace SourceResolutionMonitor
 		// with SID-5 (README Settings rows, plumbing pending).
 		void SetSourceIdSafetyRules(bool on);
 		void SetSourceIdLatchAbrTrigger(bool on);
+		// Stage S2 opt-in forwarders (all default OFF; zero behavior change until explicitly enabled):
+		void SetChainJointLatch(const SourceIdentity::Chain::JointLatchSettings& s);
+		void SetChainStepMark(const SourceIdentity::Chain::StepMarkSettings& s);
+		void SetChainConventionProposals(bool on);
+		void SetChainEdgeStats(const SourceIdentity::Chain::EdgeStatsSettings& s, bool empiricalFloor = false);
+		// Review L2: FORCE-ON only. While the chain voter is wired the pipeline applies decision A (block) regardless; false matters only without a chain.
+		void SetSourceIdBlockClassicalAlone(bool on);
 		// SID r2: the single-axis re-base (exactly one axis wanted below native by the consensus) is OFF by default: the re-base needs
 		// BOTH axes (a single-axis reading is a codec-grid fluke far more often than a real anamorphic source). The detection is still
 		// logged ("single-axis re-base held"). On restores the earlier behaviour. Both per-axis paths are gated: the consensus's and,
@@ -423,7 +467,10 @@ namespace SourceResolutionMonitor
 		// SID r2 N2: the no-cut ceiling's crossfade cue is still pending (as of the last AutoFactor(s) call; AutoFactors thread).
 		bool LatchCeilingCuePendingForTest() const { return latchCeilingPending; }
 		// Tests: replaces the (inert) estimator with one built with an injected clock / settings. Before SetChainEnabled(true) only.
+#if defined(VP_SID_EVALUATION_BUILD)
+		// Review M3: compiled into evaluation builds only (the test / replay project), never into the product.
 		void SetChainEstimatorForTest(std::unique_ptr<SourceIdentity::Chain::ChainEstimator> estimator);
+#endif
 		// Dump v4 (identity/SidDiagDump.h; written only while VP_SID_DUMP_V4_DIR is set, decision neutral): the file-name tag of the
 		// classical rows (<tag>.a_frames.csv: one row per analysed frame; <tag>.a_abr.csv: every ABR step event and every cut-confounded
 		// step) and of the monitor's own estimator (<tag>.monchain.b_*.csv); a new tag re-reads the variable at the next analysed frame.
@@ -841,6 +888,7 @@ namespace SourceResolutionMonitor
 		std::atomic<bool> chainTapExplicit{ false };   // SetChainTap(owner) was called (any thread): no auto-discovery (render thread reads it)
 		bool chainWasBlank = false;         // worker: the previous analysed frame was non-informative (the Blank event fires on the rising edge only)
 		SourceIdentity::Chain::WindowClearPolicy chainWindowPolicy;   // worker: the end of a mixed episode / the first cut after one asks the estimator to clear its window
+		ClassicalRefDetailSnapshot lastUpscaleRefTable;               // worker (NEW-H1): retained upscale ReferenceDetail snapshot while chain is latched
 		std::atomic<bool> mixedForTest{ false };
 		std::atomic<bool> cutForTest{ false };
 		unsigned chainProbe = 0;             // render thread: frames since the last owner probe

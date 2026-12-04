@@ -42,6 +42,8 @@
 #include <map>
 #include <memory>
 
+#include "EwaJincProbe.h"
+#include "HdrNoiseFloor.h"
 #include "KernelBank.h"
 
 // No contraction (fused multiply-add) in the descale arithmetic: the batched and the single-line solve must round identically under any /arch.
@@ -99,6 +101,8 @@ namespace SourceIdentity
 			                                                              // 0 = no byte limit); 30 KB (coarse) to 400 KB (full line) per operator at 3840x2160,
 			                                                              // tap memo <= 1/16 of it, kept solves about 2 MB. The probe verifier gets 1/8 of it.
 			bool batchedSolve = true;           // false: solve the lines one at a time with the reference routine (same bits; for tests and bisecting)
+			HdrNoiseSettings hdrNoise;          // SOTA #1 (default OFF): heteroscedastic PQ/HLG linearized WLS verification
+			bool gaussNewtonPhaseRefine = false;// SOTA #5 (default OFF): 1-step analytical Golub-Pereyra Gauss-Newton sub-pixel phase refinement
 		};
 
 		struct VerifyOptions
@@ -109,6 +113,13 @@ namespace SourceIdentity
 			int forceExactN = 0;        // > 0: the candidate asked for with exactly this size always goes to the exact stage
 			                            // (the caller's latched size), on top of the best maxExactCandidates
 			int exactLines = 0;         // > 0: the exact stage uses only this many (evenly spread) lines, e.g. 16 when latched
+			// SID-OPT (default OFF): two-pass P3 exact screening (Pass 1 screens all candidates at halfWidth = 0 with rep kernels;
+			// Pass 2 expands full halfWidth + full kernel families on top p3ScreenKeepTop, p3ProtectedN, forceExactN, and any dip < p3ScreenDipThreshold).
+			bool p3TwoPass = false;
+			int p3ProtectedN[2] = { 0, 0 };
+			int p3ScreenKeepTop = Narrowing::kMaxExactCandidates;
+			// Derived: (2.0 / 3.0) * EvidenceSettings::majorityDip (-0.03) = -0.02, strictly milder than majorityDip so any dipping candidate is expanded in Pass 2.
+			double p3ScreenDipThreshold = -0.02;
 		};
 
 		struct CandidateResult
@@ -143,6 +154,15 @@ namespace SourceIdentity
 			std::vector<int> segRows;       // lines x segCount: inner rows of each segment
 			std::vector<double> segStat;    // lines x segCount: 0.5 ln(segment level / its baseline); 0 where segRows == 0
 			std::vector<double> segBase;    // lines x segCount: baseline rms of the segment (codes)
+			// SOTA #1 (default OFF): heteroscedastic HDR linearized WLS diagnostics (all zero/false while hdrNoise.enabled == false).
+			bool hdrLinearizedUsed = false;
+			double hdrWhitenedStat = 0.0;
+			double hdrWhitenedRms = 0.0;
+			int hdrDarkToeClampedSamples = 0;
+			// SOTA #5 (default OFF): 1-step analytical Gauss-Newton sub-pixel phase refinement diagnostics.
+			bool phaseRefined = false;
+			bool phaseRefineFallback = false;
+			double phaseRefineStep = 0.0;
 		};
 
 		struct VerifyResult
@@ -153,6 +173,7 @@ namespace SourceIdentity
 			int operatorBuilds = 0;   // deterministic work counters of this call
 			int solves = 0;           // line solves executed
 			int solvesReused = 0;     // line solves read back from an earlier identical solve of the same call (not executed)
+			int phaseRefineFallbacks = 0; // SOTA #5 (Rule 4): ill-conditioned or non-improving Gauss-Newton phase refinement fallbacks
 			std::vector<CandidateResult> candidates;
 		};
 
@@ -162,7 +183,7 @@ namespace SourceIdentity
 			explicit DescaleVerifier(const VerifierSettings& s = VerifierSettings()) : s_(s), taps_(TapEntriesFor(s.cacheBytes)) {}
 
 			const VerifierSettings& Settings() const { return s_; }
-			void ClearCache() { cache_.clear(); lru_.clear(); cacheBytes_ = 0; memo_.clear(); memoBytes_ = 0; }
+			void ClearCache() { cache_.clear(); lru_.clear(); cacheBytes_ = 0; memo_.clear(); memoBytes_ = 0; hdrWs_.Reset(); gnZ_.clear(); gnV_.clear(); gnDz_.clear(); gnPred_.clear(); gnProj_.clear(); gnDw_.clear(); }
 			size_t CachedOperators() const { return cache_.size(); }
 			// Heap bytes of everything this verifier keeps for speed: operators + tap memo + (during a call) the kept solves. After every
 			// Evaluate this is <= cacheBytes (unless ONE operator alone is larger than the budget); the tap memo survives ClearCache.
@@ -176,13 +197,18 @@ namespace SourceIdentity
 				out.operatorBuilds = 0;
 				out.solves = 0;
 				out.solvesReused = 0;
+				out.phaseRefineFallbacks = 0;
 				out.candidates.clear();
 				const double clock0 = s_.nowMs != nullptr ? s_.nowMs(s_.clockCtx) : 0.0;
 				const int builds0 = builds_;
 				const int solves0 = solves_;
 				const int reused0 = reused_;
+				const int phaseFallbacks0 = phaseRefineFallbacks_;
 				memo_.clear();   // the solves are those of THIS call's lines
 				memoBytes_ = 0;
+				hdrLinearizedReady_ = false;
+				hdrLinearizedOk_ = false;
+				hdrPreClamped_ = 0;
 				if (ls.count < 1 || ls.axisLen < 64 || ls.length < 96 || cand == nullptr || count <= 0)
 				{
 					out.reason = (count <= 0) ? kReasonNoCandidates : kReasonBadInput;
@@ -192,6 +218,26 @@ namespace SourceIdentity
 				const int maxN = static_cast<int>(std::floor(s_.maxLatentRatio * static_cast<double>(N)));
 				out.candidates.resize(static_cast<size_t>(count));
 				std::vector<double> coarseT(static_cast<size_t>(count), 0.0);
+				// SOTA1-COARSE: when HDR linear-light descale is active, screen each candidate with a single fast
+				// 4-tap linearized WLS call on coarseLines so PQ/HLG OETF distortion never evicts the true rung
+				// before ExactStage (reuses hdrWs_ linearized once per Evaluate; zero extra EOTF work).
+				const bool hdrCoarseScreen = !opt.exactOnly && s_.hdrNoise.enabled && s_.hdrNoise.linearizeForDescale &&
+					s_.hdrNoise.transfer != HdrTransfer::Sdr;
+				int hdrCoarseIdx[kMaxLines];
+				int hdrCoarseNl = 0;
+				if (hdrCoarseScreen)
+				{
+					hdrLinearizedReady_ = true;
+					HdrNoiseReason linReason = HdrNoiseReason::Ok;
+					hdrLinearizedOk_ = LinearizeLineSet(ls, s_.hdrNoise, hdrWs_, linReason, hdrPreClamped_);
+					if (hdrLinearizedOk_)
+					{
+						// VPV-FALLBACK none: bounded stack capacity of LineSet buffer
+						hdrCoarseNl = (std::min)(ls.count, (std::min)(kMaxLines, (std::max)(1, s_.coarseLines)));
+						for (int i = 0; i < hdrCoarseNl; ++i)
+							hdrCoarseIdx[i] = (i * ls.count) / hdrCoarseNl;
+					}
+				}
 				for (int c = 0; c < count; ++c)
 				{
 					CandidateResult& cr = out.candidates[static_cast<size_t>(c)];
@@ -214,6 +260,18 @@ namespace SourceIdentity
 					{
 						cr.reason |= why;
 						continue;
+					}
+					if (hdrCoarseScreen && hdrLinearizedOk_ && hdrCoarseNl >= 2)
+					{
+						const int screenK = (opt.onlyKernel >= 0 && opt.onlyKernel < kKernelCount) ? opt.onlyKernel : 1;
+						VerifyLinearizedHeteroscedasticInPlace(
+							ls, cand[c], s_.hdrNoise, hdrWs_, hdrTmpRes_, hdrCoarseIdx, hdrCoarseNl,
+							false, screenK, true, hdrPreClamped_, false);
+						if (hdrTmpRes_.valid && hdrTmpRes_.stat < tBest)
+						{
+							tBest = hdrTmpRes_.stat;
+							nBest = cand[c];
+						}
 					}
 					cr.valid = true;
 					cr.n = nBest;
@@ -255,32 +313,103 @@ namespace SourceIdentity
 						return na < nb;
 					return a < b;
 				});
-				int maxExact = s_.maxExactCandidates;
-				if (opt.forceExactN > 0 && s_.confidentMaxExactCandidates > 0 && s_.confidentMaxExactCandidates < maxExact)
-					maxExact = s_.confidentMaxExactCandidates;   // lever (Narrowing): a confident axis needs its own n plus fewer challengers
-				const int promote = opt.exactOnly ? static_cast<int>(order.size())
-					: (std::min<int>)(static_cast<int>(order.size()), maxExact);
-				for (int i = 0; i < static_cast<int>(order.size()); ++i)
+				if (opt.exactOnly && opt.p3TwoPass)
 				{
-					CandidateResult& cr = out.candidates[static_cast<size_t>(order[static_cast<size_t>(i)])];
-					const bool forced = opt.forceExactN > 0 && cr.nProposed == opt.forceExactN;
-					if (i < promote || forced)
+					VerifyOptions screenOpt = opt;
+					screenOpt.exactHalfWidth = 0;
+					for (size_t i = 0; i < order.size(); ++i)
 					{
-						const uint32_t why = ExactStage(ls, cr.n, opt, cr);
+						CandidateResult& cr = out.candidates[static_cast<size_t>(order[i])];
+						const uint32_t why = ExactStage(ls, cr.n, screenOpt, cr, true);
 						if (why != 0u)
 						{
 							cr.valid = false;
 							cr.reason |= why;
 						}
 					}
-					else
-						cr.reason |= kReasonCoarseOnly;
+					std::vector<int> screenOrder;
+					screenOrder.reserve(order.size());
+					for (size_t i = 0; i < order.size(); ++i)
+						if (out.candidates[static_cast<size_t>(order[i])].valid)
+							screenOrder.push_back(order[i]);
+					std::sort(screenOrder.begin(), screenOrder.end(), [&](int a, int b) {
+						const CandidateResult& ca = out.candidates[static_cast<size_t>(a)];
+						const CandidateResult& cb = out.candidates[static_cast<size_t>(b)];
+						if (ca.stat != cb.stat)
+							return ca.stat < cb.stat;
+						if (ca.n != cb.n)
+							return ca.n < cb.n;
+						return a < b;
+					});
+					const int keepTop = opt.p3ScreenKeepTop > 0 ? opt.p3ScreenKeepTop : 0;
+					auto nearProtected = [&](int nProp) -> bool {
+						if (opt.forceExactN > 0 && std::abs(nProp - opt.forceExactN) <= 1)
+							return true;
+						for (int p = 0; p < 2; ++p)
+							if (opt.p3ProtectedN[p] > 0 && std::abs(nProp - opt.p3ProtectedN[p]) <= 1)
+								return true;
+						return false;
+					};
+					for (size_t i = 0; i < screenOrder.size(); ++i)
+					{
+						CandidateResult& cr = out.candidates[static_cast<size_t>(screenOrder[i])];
+						const bool oddCandidate = (cr.nProposed & 1) != 0;   // cropped scope rasters (e.g. 1600 * 2/3 = 1067) may sit 1 px off an even coded size
+						const bool promoteFull = static_cast<int>(i) < keepTop
+							|| nearProtected(cr.nProposed)
+							|| oddCandidate
+							|| cr.stat < opt.p3ScreenDipThreshold;
+						if (!promoteFull)
+						{
+							// M3 (Rule 4): Pass-1 screen-only candidate (hw=0, representative kernels, phase 0) was not
+							// fully verified; clear exactDone and tag kReasonScreenOnly so ChainEvidence and Dump v4
+							// exclude it from LLR and never confuse it with a full exact evaluation.
+							cr.exactDone = false;
+							cr.reason |= kReasonScreenOnly;
+							continue;
+						}
+						const int nProp = cr.nProposed;
+						cr = CandidateResult();
+						cr.nProposed = nProp;
+						cr.n = nProp;
+						cr.valid = true;
+						const uint32_t why = ExactStage(ls, nProp, opt, cr, false);
+						if (why != 0u)
+						{
+							cr.valid = false;
+							cr.reason |= why;
+						}
+					}
+				}
+				else
+				{
+					int maxExact = s_.maxExactCandidates;
+					if (opt.forceExactN > 0 && s_.confidentMaxExactCandidates > 0 && s_.confidentMaxExactCandidates < maxExact)
+						maxExact = s_.confidentMaxExactCandidates;   // lever (Narrowing): a confident axis needs its own n plus fewer challengers
+					const int promote = opt.exactOnly ? static_cast<int>(order.size())
+						: (std::min<int>)(static_cast<int>(order.size()), maxExact);
+					for (int i = 0; i < static_cast<int>(order.size()); ++i)
+					{
+						CandidateResult& cr = out.candidates[static_cast<size_t>(order[static_cast<size_t>(i)])];
+						const bool forced = opt.forceExactN > 0 && cr.nProposed == opt.forceExactN;
+						if (i < promote || forced)
+						{
+							const uint32_t why = ExactStage(ls, cr.n, opt, cr, false);
+							if (why != 0u)
+							{
+								cr.valid = false;
+								cr.reason |= why;
+							}
+						}
+						else
+							cr.reason |= kReasonCoarseOnly;
+					}
 				}
 				for (int c = 0; c < count; ++c)
 					out.reason |= out.candidates[static_cast<size_t>(c)].reason;
 				out.operatorBuilds = builds_ - builds0;
 				out.solves = solves_ - solves0;
 				out.solvesReused = reused_ - reused0;
+				out.phaseRefineFallbacks = phaseRefineFallbacks_ - phaseFallbacks0;
 				Evict();   // with the kept solves still counted: the call's peak, not only its end state, is inside the budget
 				memo_.clear();
 				memoBytes_ = 0;
@@ -478,6 +607,49 @@ namespace SourceIdentity
 				return k;
 			}
 
+			// SID-OPT: stack-allocated small-array median / trimmed mean (100% bit-identical to RobustStats::MedianOf / TrimmedMeanOf, 0 heap allocs).
+			static double FastMedianSmall(const double* v, int n)
+			{
+				if (n <= 0)
+					return 0.0;
+				if (n == 1)
+					return v[0];
+				if (n == 2)
+					return 0.5 * (v[0] + v[1]);
+				if (n <= kMaxLines * 2)
+				{
+					double buf[kMaxLines * 2];
+					for (int i = 0; i < n; ++i)
+						buf[i] = v[i];
+					std::sort(buf, buf + n);
+					return (n & 1) != 0 ? buf[n / 2] : 0.5 * (buf[n / 2 - 1] + buf[n / 2]);
+				}
+				return RobustStats::MedianOf(v, n);
+			}
+
+			static double FastTrimmedMeanSmall(const double* v, int n, double trim)
+			{
+				if (n <= 0)
+					return 0.0;
+				if (n <= kMaxLines * 2)
+				{
+					double buf[kMaxLines * 2];
+					for (int i = 0; i < n; ++i)
+						buf[i] = v[i];
+					std::sort(buf, buf + n);
+					int k = static_cast<int>(std::floor(trim * static_cast<double>(n)));
+					if (k < 0)
+						k = 0;
+					if (n - 2 * k <= 0)
+						k = 0;
+					double s = 0.0;
+					for (int i = k; i < n - k; ++i)
+						s += buf[i];
+					return s / static_cast<double>(n - 2 * k);
+				}
+				return RobustStats::TrimmedMeanOf(v, n, trim);
+			}
+
 			// Per-line baseline of one window geometry: the median over the reference sizes of the smallest s over `reps`.
 			// refSeg (optional, nref x nl x kMaxSegs) receives the segment level of the
 			// winning kernel at every reference ((mean square per row + eps^2) / dof, as the line level), -1 where the segment has no rows
@@ -489,7 +661,7 @@ namespace SourceIdentity
 				nref = RefSizes(n0, ls.axisLen, refs);
 				if (nref < 2)
 					return false;
-				std::vector<double> perRef(static_cast<size_t>(nref) * static_cast<size_t>(nl), 0.0);
+				perRefScratch_.assign(static_cast<size_t>(nref) * static_cast<size_t>(nl), 0.0);
 				if (refSeg != nullptr)
 					refSeg->assign(static_cast<size_t>(nref) * static_cast<size_t>(nl) * static_cast<size_t>(kMaxSegs), -1.0);
 				const SolveBatch* bq[kFamilyCount];
@@ -516,7 +688,7 @@ namespace SourceIdentity
 								have = true;
 							}
 						}
-						perRef[static_cast<size_t>(r) * static_cast<size_t>(nl) + static_cast<size_t>(i)] = best;
+						perRefScratch_[static_cast<size_t>(r) * static_cast<size_t>(nl) + static_cast<size_t>(i)] = best;
 						if (refSeg != nullptr)
 						{
 							const SolveBatch& wb = *bq[bestQ];
@@ -528,12 +700,12 @@ namespace SourceIdentity
 						}
 					}
 				}
-				std::vector<double> col(static_cast<size_t>(nref));
+				double col[4];
 				for (int i = 0; i < nl; ++i)
 				{
 					for (int r = 0; r < nref; ++r)
-						col[static_cast<size_t>(r)] = perRef[static_cast<size_t>(r) * static_cast<size_t>(nl) + static_cast<size_t>(i)];
-					base[i] = RobustStats::MedianOf(col.data(), nref);
+						col[r] = perRefScratch_[static_cast<size_t>(r) * static_cast<size_t>(nl) + static_cast<size_t>(i)];
+					base[i] = FastMedianSmall(col, nref);
 				}
 				return true;
 			}
@@ -548,58 +720,126 @@ namespace SourceIdentity
 				const int nWin = (Lc >= L || s_.coarseWindows <= 1) ? 1 : 2;
 				const int winOff[2] = { 0, L - Lc };
 				const int nl = (std::min)(ls.count, (std::max)(1, s_.coarseLines));
-				std::vector<int> idx(static_cast<size_t>(nl));
+				idxScratch_.resize(static_cast<size_t>(nl));
 				for (int i = 0; i < nl; ++i)
-					idx[static_cast<size_t>(i)] = (i * ls.count) / nl;
+					idxScratch_[static_cast<size_t>(i)] = (i * ls.count) / nl;
 				int nrep = 0;
 				const int* reps = RepresentativeKernels(nrep);
-				std::vector<double> base(static_cast<size_t>(nWin) * static_cast<size_t>(nl), 0.0);
+				baseScratch_.assign(static_cast<size_t>(nWin) * static_cast<size_t>(nl), 0.0);
 				for (int w = 0; w < nWin; ++w)
 				{
 					int nref = 0;
-					if (!Baseline(ls, 0, idx.data(), nl, winOff[w], Lc, nC, reps, nrep, &base[static_cast<size_t>(w) * static_cast<size_t>(nl)], nullptr, nref))
+					if (!Baseline(ls, 0, idxScratch_.data(), nl, winOff[w], Lc, nC, reps, nrep, &baseScratch_[static_cast<size_t>(w) * static_cast<size_t>(nl)], nullptr, nref))
 						return nref < 2 ? kReasonNoReference : kReasonShortLines;
 				}
 				const int maxN = static_cast<int>(std::floor(s_.maxLatentRatio * static_cast<double>(N)));
 				const int step = s_.coarseStep < 1 ? 1 : s_.coarseStep;
-				std::vector<double> vals(static_cast<size_t>(nWin) * static_cast<size_t>(nl), 0.0);
+				// EFF-MED-1: fixed stack buffer for phaseCount <= 17 (0 heap allocations on default-OFF path).
+				double cPhasesStack[17];
+				const double* cPhases = cPhasesStack;
+				size_t cPhaseCount = 0;
+				const int halfPhases = (s_.phaseCount - 1) / 2;
+				const size_t totalPhases = static_cast<size_t>(1 + (halfPhases > 0 ? 2 * halfPhases : 0));
+				if (totalPhases <= 17u)
+				{
+					cPhasesStack[cPhaseCount++] = 0.0;
+					for (int q = 1; q <= halfPhases; ++q)
+					{
+						cPhasesStack[cPhaseCount++] = static_cast<double>(q) * s_.phaseStep;
+						cPhasesStack[cPhaseCount++] = -static_cast<double>(q) * s_.phaseStep;
+					}
+				}
+				else
+				{
+					cPhasesScratch_.clear();
+					cPhasesScratch_.reserve(totalPhases);
+					cPhasesScratch_.push_back(0.0);
+					for (int q = 1; q <= halfPhases; ++q)
+					{
+						cPhasesScratch_.push_back(static_cast<double>(q) * s_.phaseStep);
+						cPhasesScratch_.push_back(-static_cast<double>(q) * s_.phaseStep);
+					}
+					cPhases = cPhasesScratch_.data();
+					cPhaseCount = cPhasesScratch_.size();
+				}
+				valsScratch_.resize(static_cast<size_t>(nWin) * static_cast<size_t>(nl));
 				bool have = false;
 				const SolveBatch* bw[2][kFamilyCount];
 				auto visit = [&](int d) {
 					const int n = nC + d;
 					if (n < s_.minLatent || n > maxN)
 						return;
-					bool ok = true;
-					for (int w = 0; w < nWin && ok; ++w)
-						for (int q = 0; q < nrep; ++q)
-						{
-							bw[w][q] = SolveWindow(ls, 0, idx.data(), nl, winOff[w], Lc, n, reps[q], 0.0);
-							if (bw[w][q] == nullptr)
-							{
-								ok = false;
-								break;
-							}
-						}
-					if (!ok)
-						return;
-					for (int w = 0; w < nWin; ++w)
-						for (int i = 0; i < nl; ++i)
-						{
-							double best = 0.0;
-							bool h2 = false;
+					if (cPhaseCount == 1u)
+					{
+						bool ok = true;
+						for (int w = 0; w < nWin && ok; ++w)
 							for (int q = 0; q < nrep; ++q)
 							{
-								const double s = bw[w][q]->s[static_cast<size_t>(i)];
-								if (!h2 || s < best)
+								bw[w][q] = SolveWindow(ls, 0, idxScratch_.data(), nl, winOff[w], Lc, n, reps[q], 0.0);
+								if (bw[w][q] == nullptr)
 								{
-									best = s;
-									h2 = true;
+									ok = false;
+									break;
 								}
 							}
-							vals[static_cast<size_t>(w) * static_cast<size_t>(nl) + static_cast<size_t>(i)]
-								= std::log(best / base[static_cast<size_t>(w) * static_cast<size_t>(nl) + static_cast<size_t>(i)]);
+						if (!ok)
+							return;
+						for (int w = 0; w < nWin; ++w)
+							for (int i = 0; i < nl; ++i)
+							{
+								double best = 0.0;
+								bool h2 = false;
+								for (int q = 0; q < nrep; ++q)
+								{
+									const double s = bw[w][q]->s[static_cast<size_t>(i)];
+									if (!h2 || s < best)
+									{
+										best = s;
+										h2 = true;
+									}
+								}
+								valsScratch_[static_cast<size_t>(w) * static_cast<size_t>(nl) + static_cast<size_t>(i)]
+									= std::log(best / baseScratch_[static_cast<size_t>(w) * static_cast<size_t>(nl) + static_cast<size_t>(i)]);
+							}
+					}
+					else
+					{
+						// When phaseCount > 1 (default 1 untouched for W1 bit-identity), evaluate configured phases
+						// so off-phase upscales (e.g. +-0.25 bob fields or sub-pixel shifts) never drift off true n.
+						double bestLine[2 * kMaxLines];
+						bool haveLine[2 * kMaxLines];
+						const int total = nWin * nl;
+						for (int idx = 0; idx < total; ++idx)
+						{
+							bestLine[idx] = 0.0;
+							haveLine[idx] = false;
 						}
-					const double T = RobustStats::TrimmedMeanOf(vals.data(), nWin * nl, s_.trimFraction);
+						for (size_t pi = 0; pi < cPhaseCount; ++pi)
+						{
+							for (int w = 0; w < nWin; ++w)
+							{
+								for (int q = 0; q < nrep; ++q)
+								{
+									const SolveBatch* sb = SolveWindow(ls, 0, idxScratch_.data(), nl, winOff[w], Lc, n, reps[q], cPhases[pi]);
+									if (sb == nullptr)
+										return;
+									for (int i = 0; i < nl; ++i)
+									{
+										const int idx = w * nl + i;
+										const double s = sb->s[static_cast<size_t>(i)];
+										if (!haveLine[idx] || s < bestLine[idx])
+										{
+											bestLine[idx] = s;
+											haveLine[idx] = true;
+										}
+									}
+								}
+							}
+						}
+						for (int idx = 0; idx < total; ++idx)
+							valsScratch_[static_cast<size_t>(idx)] = std::log(bestLine[idx] / baseScratch_[static_cast<size_t>(idx)]);
+					}
+					const double T = FastTrimmedMeanSmall(valsScratch_.data(), nWin * nl, s_.trimFraction);
 					const bool better = !have || T < tBest || (T == tBest && std::abs(d) < std::abs(nBest - nC));
 					if (better)
 					{
@@ -621,62 +861,109 @@ namespace SourceIdentity
 				return have ? 0u : kReasonShortLines;
 			}
 
-			uint32_t ExactStage(const LineSet& ls, int n0, const VerifyOptions& opt, CandidateResult& cr)
+			uint32_t ExactStage(const LineSet& ls, int n0, const VerifyOptions& opt, CandidateResult& cr, bool screenOnly = false)
 			{
 				const int N = ls.axisLen;
 				const int L = ls.length;
 				const int avail = (std::min)(ls.count, kMaxLines);
 				const int nl = (opt.exactLines > 0 && opt.exactLines < avail) ? opt.exactLines : avail;
-				std::vector<int> idx(static_cast<size_t>(nl));
+				idxScratch_.resize(static_cast<size_t>(nl));
 				for (int i = 0; i < nl; ++i)
-					idx[static_cast<size_t>(i)] = (i * avail) / nl;
+					idxScratch_[static_cast<size_t>(i)] = (i * avail) / nl;
 				int repAll = 0;
 				const int* repsAll = RepresentativeKernels(repAll);
 				int repOne[1] = { opt.onlyKernel };
 				const int* reps = opt.onlyKernel >= 0 ? repOne : repsAll;
 				const int nrep = opt.onlyKernel >= 0 ? 1 : repAll;
-				std::vector<double> base(static_cast<size_t>(nl), 0.0);
-				std::vector<double> refSeg;
+				baseScratch_.assign(static_cast<size_t>(nl), 0.0);
 				int nref = 0;
-				if (!Baseline(ls, 1, idx.data(), nl, 0, L, n0, reps, nrep, base.data(), &refSeg, nref))
+				if (!Baseline(ls, 1, idxScratch_.data(), nl, 0, L, n0, reps, nrep, baseScratch_.data(), &refSegScratch_, nref))
 					return nref < 2 ? kReasonNoReference : kReasonShortLines;
 
 				// Integer scan with the representative kernels.
+				std::vector<double> phases;
+				phases.push_back(0.0);
+				if (!screenOnly)
+				{
+					for (int q = 1; q <= (s_.phaseCount - 1) / 2; ++q)
+					{
+						phases.push_back(static_cast<double>(q) * s_.phaseStep);
+						phases.push_back(-static_cast<double>(q) * s_.phaseStep);
+					}
+				}
+				const bool multiPhase = phases.size() > 1u;
+
 				const int maxN = static_cast<int>(std::floor(s_.maxLatentRatio * static_cast<double>(N)));
-				const int hw = opt.exactHalfWidth >= 0 ? opt.exactHalfWidth : s_.exactHalfWidth;
+				const int hw = screenOnly ? 0 : (opt.exactHalfWidth >= 0 ? opt.exactHalfWidth : s_.exactHalfWidth);
 				std::vector<int> ns;
+				ns.reserve(static_cast<size_t>(2 * hw + 2));
 				for (int n = n0 - hw; n <= n0 + hw; ++n)
 					if (n >= s_.minLatent && n <= maxN)
 						ns.push_back(n);
+				if ((multiPhase || s_.gaussNewtonPhaseRefine) && !screenOnly &&
+					cr.nProposed >= s_.minLatent && cr.nProposed <= maxN &&
+					std::find(ns.begin(), ns.end(), cr.nProposed) == ns.end())
+				{
+					ns.push_back(cr.nProposed);
+				}
 				if (ns.empty())
 					return kReasonBadInput;
 				const size_t stride = static_cast<size_t>(nrep) * static_cast<size_t>(nl);
-				std::vector<double> scanS(ns.size() * stride, 0.0);
-				std::vector<double> vals(static_cast<size_t>(nl), 0.0);
+				scanSScratch_.resize(ns.size() * stride);
+				valsScratch_.resize(static_cast<size_t>(nl));
 				int bestNi = -1;
 				double bestT = 0.0;
 				for (size_t ni = 0; ni < ns.size(); ++ni)
 				{
-					for (int q = 0; q < nrep; ++q)
+					if (!multiPhase)
 					{
-						const SolveBatch* sb = SolveWindow(ls, 1, idx.data(), nl, 0, L, ns[ni], reps[q], 0.0);
-						if (sb == nullptr)
-							return kReasonShortLines;
-						for (int i = 0; i < nl; ++i)
-							scanS[ni * stride + static_cast<size_t>(q) * static_cast<size_t>(nl) + static_cast<size_t>(i)] = sb->s[static_cast<size_t>(i)];
+						for (int q = 0; q < nrep; ++q)
+						{
+							const SolveBatch* sb = SolveWindow(ls, 1, idxScratch_.data(), nl, 0, L, ns[ni], reps[q], 0.0);
+							if (sb == nullptr)
+								return kReasonShortLines;
+							for (int i = 0; i < nl; ++i)
+								scanSScratch_[ni * stride + static_cast<size_t>(q) * static_cast<size_t>(nl) + static_cast<size_t>(i)] = sb->s[static_cast<size_t>(i)];
+						}
+					}
+					else
+					{
+						// When phaseCount > 1, evaluate each (ns[ni], reps[q]) over all configured phases so nStar
+						// and exactFamilies selection never lock onto the wrong integer or family on off-phase inputs.
+						for (int q = 0; q < nrep; ++q)
+						{
+							double bestPhaseT = 0.0;
+							const SolveBatch* bestSb = nullptr;
+							for (size_t pi = 0; pi < phases.size(); ++pi)
+							{
+								const SolveBatch* sb = SolveWindow(ls, 1, idxScratch_.data(), nl, 0, L, ns[ni], reps[q], phases[pi]);
+								if (sb == nullptr)
+									return kReasonShortLines;
+								for (int i = 0; i < nl; ++i)
+									valsScratch_[static_cast<size_t>(i)] = std::log(sb->s[static_cast<size_t>(i)] / baseScratch_[static_cast<size_t>(i)]);
+								const double Tp = FastTrimmedMeanSmall(valsScratch_.data(), nl, s_.trimFraction);
+								if (bestSb == nullptr || Tp < bestPhaseT)
+								{
+									bestPhaseT = Tp;
+									bestSb = sb;
+								}
+							}
+							for (int i = 0; i < nl; ++i)
+								scanSScratch_[ni * stride + static_cast<size_t>(q) * static_cast<size_t>(nl) + static_cast<size_t>(i)] = bestSb->s[static_cast<size_t>(i)];
+						}
 					}
 					for (int i = 0; i < nl; ++i)
 					{
 						double best = 0.0;
 						for (int q = 0; q < nrep; ++q)
 						{
-							const double s = scanS[ni * stride + static_cast<size_t>(q) * static_cast<size_t>(nl) + static_cast<size_t>(i)];
+							const double s = scanSScratch_[ni * stride + static_cast<size_t>(q) * static_cast<size_t>(nl) + static_cast<size_t>(i)];
 							if (q == 0 || s < best)
 								best = s;
 						}
-						vals[static_cast<size_t>(i)] = std::log(best / base[static_cast<size_t>(i)]);
+						valsScratch_[static_cast<size_t>(i)] = std::log(best / baseScratch_[static_cast<size_t>(i)]);
 					}
-					const double T = RobustStats::TrimmedMeanOf(vals.data(), nl, s_.trimFraction);
+					const double T = FastTrimmedMeanSmall(valsScratch_.data(), nl, s_.trimFraction);
 					bool better = bestNi < 0 || T < bestT;
 					if (!better && T == bestT)
 						better = std::abs(ns[ni] - n0) < std::abs(ns[static_cast<size_t>(bestNi)] - n0);
@@ -688,10 +975,18 @@ namespace SourceIdentity
 				}
 				const int nStar = ns[static_cast<size_t>(bestNi)];
 
-				// Kernels to evaluate in full at nStar: every kernel of the best families (or the one asked for).
-				std::vector<int> kernels;
+				// Kernels to evaluate in full at nStar: every kernel of the best families (or only rep kernels during Pass-1 screen).
+				int kernels[kKernelCount];
+				int kernelCount = 0;
 				if (opt.onlyKernel >= 0)
-					kernels.push_back(opt.onlyKernel);
+				{
+					kernels[kernelCount++] = opt.onlyKernel;
+				}
+				else if (screenOnly)
+				{
+					for (int q = 0; q < nrep && kernelCount < kKernelCount; ++q)
+						kernels[kernelCount++] = reps[q];
+				}
 				else
 				{
 					double famT[kFamilyCount];
@@ -699,8 +994,8 @@ namespace SourceIdentity
 					for (int q = 0; q < nrep; ++q)
 					{
 						for (int i = 0; i < nl; ++i)
-							vals[static_cast<size_t>(i)] = std::log(scanS[static_cast<size_t>(bestNi) * stride + static_cast<size_t>(q) * static_cast<size_t>(nl) + static_cast<size_t>(i)] / base[static_cast<size_t>(i)]);
-						famT[static_cast<int>(Kernel(reps[q]).family)] = RobustStats::TrimmedMeanOf(vals.data(), nl, s_.trimFraction);
+							valsScratch_[static_cast<size_t>(i)] = std::log(scanSScratch_[static_cast<size_t>(bestNi) * stride + static_cast<size_t>(q) * static_cast<size_t>(nl) + static_cast<size_t>(i)] / baseScratch_[static_cast<size_t>(i)]);
+						famT[static_cast<int>(Kernel(reps[q]).family)] = FastTrimmedMeanSmall(valsScratch_.data(), nl, s_.trimFraction);
 					}
 					for (int f = 0; f < kFamilyCount; ++f)
 						famOrder[f] = f;
@@ -714,21 +1009,15 @@ namespace SourceIdentity
 						for (int f = 0; f < nf; ++f)
 							if (static_cast<int>(Kernel(k).family) == famOrder[f])
 							{
-								kernels.push_back(k);
+								kernels[kernelCount++] = k;
 								break;
 							}
 				}
-				std::vector<double> phases;
-				phases.push_back(0.0);
-				for (int q = 1; q <= (s_.phaseCount - 1) / 2; ++q)
-				{
-					phases.push_back(static_cast<double>(q) * s_.phaseStep);
-					phases.push_back(-static_cast<double>(q) * s_.phaseStep);
-				}
 
 				struct KernelScore { int kernel; double phase; double T; };
-				std::vector<KernelScore> scores;
-				for (size_t ki = 0; ki < kernels.size(); ++ki)
+				KernelScore scores[kKernelCount];
+				int scoreCount = 0;
+				for (int ki = 0; ki < kernelCount; ++ki)
 				{
 					KernelScore best;
 					best.kernel = kernels[ki];
@@ -737,9 +1026,10 @@ namespace SourceIdentity
 					bool have = false;
 					for (size_t pi = 0; pi < phases.size(); ++pi)
 					{
-						// Reuse the scan value when it is the same operator (phase 0, a representative kernel).
+						// Reuse the scan value when single-phase (phase 0, representative kernel; W1 bit-exact).
+						// When multiPhase is active, SolveWindow reads directly from memo_ with zero extra work.
 						int reusedQ = -1;
-						if (pi == 0)
+						if (!multiPhase && pi == 0)
 							for (int q = 0; q < nrep; ++q)
 								if (reps[q] == kernels[ki])
 								{
@@ -749,18 +1039,18 @@ namespace SourceIdentity
 						const SolveBatch* sb = nullptr;
 						if (reusedQ < 0)
 						{
-							sb = SolveWindow(ls, 1, idx.data(), nl, 0, L, nStar, kernels[ki], phases[pi]);
+							sb = SolveWindow(ls, 1, idxScratch_.data(), nl, 0, L, nStar, kernels[ki], phases[pi]);
 							if (sb == nullptr)
 								return kReasonShortLines;
 						}
 						for (int i = 0; i < nl; ++i)
 						{
 							const double s = reusedQ >= 0
-								? scanS[static_cast<size_t>(bestNi) * stride + static_cast<size_t>(reusedQ) * static_cast<size_t>(nl) + static_cast<size_t>(i)]
+								? scanSScratch_[static_cast<size_t>(bestNi) * stride + static_cast<size_t>(reusedQ) * static_cast<size_t>(nl) + static_cast<size_t>(i)]
 								: sb->s[static_cast<size_t>(i)];
-							vals[static_cast<size_t>(i)] = std::log(s / base[static_cast<size_t>(i)]);
+							valsScratch_[static_cast<size_t>(i)] = std::log(s / baseScratch_[static_cast<size_t>(i)]);
 						}
-						const double T = RobustStats::TrimmedMeanOf(vals.data(), nl, s_.trimFraction);
+						const double T = FastTrimmedMeanSmall(valsScratch_.data(), nl, s_.trimFraction);
 						if (!have || T < best.T)
 						{
 							have = true;
@@ -768,14 +1058,14 @@ namespace SourceIdentity
 							best.phase = phases[pi];
 						}
 					}
-					scores.push_back(best);
+					scores[scoreCount++] = best;
 				}
-				size_t bi = 0;
-				for (size_t k = 1; k < scores.size(); ++k)
+				int bi = 0;
+				for (int k = 1; k < scoreCount; ++k)
 					if (scores[k].T < scores[bi].T)
 						bi = k;
 				cr.kernelMask = 0;
-				for (size_t k = 0; k < scores.size(); ++k)
+				for (int k = 0; k < scoreCount; ++k)
 				{
 					cr.kernelMask |= 1u << scores[k].kernel;
 					cr.kernelT[scores[k].kernel] = scores[k].T;
@@ -784,7 +1074,7 @@ namespace SourceIdentity
 				bool haveSecond = false;
 				double otherFam = 0.0;
 				bool haveOther = false;
-				for (size_t k = 0; k < scores.size(); ++k)
+				for (int k = 0; k < scoreCount; ++k)
 				{
 					if (k == bi)
 						continue;
@@ -808,6 +1098,131 @@ namespace SourceIdentity
 				cr.stat = scores[bi].T;
 				cr.kernelMargin = haveSecond ? second - scores[bi].T : 0.0;
 				cr.familyMargin = haveOther ? otherFam - scores[bi].T : 0.0;
+				// SOTA #5 (opt-in, default OFF): analytical Golub-Pereyra variable-projection Gauss-Newton phase refinement
+				// (up to 2 safeguarded iterations, total step clamped strictly to [-0.25, +0.25] from discrete grid winner).
+				// L-2: skip GN phase refinement when HDR linearized WLS will replace the candidate and reset phase.
+				const bool hdrWillReplace = s_.hdrNoise.enabled && s_.hdrNoise.transfer != HdrTransfer::Sdr && s_.hdrNoise.linearizeForDescale;
+				if (s_.gaussNewtonPhaseRefine && !screenOnly && !hdrWillReplace)
+				{
+					const double phiInit = static_cast<double>(PhaseQ(cr.phase)) / 1024.0;
+					for (int gnIter = 0; gnIter < 2; ++gnIter)
+					{
+						OpKey gnKey;
+						gnKey.N = N;
+						gnKey.n = nStar;
+						gnKey.kernel = cr.kernel;
+						gnKey.phaseQ = PhaseQ(cr.phase);
+						gnKey.origin = ls.origin;
+						gnKey.length = L;
+						const double phi0 = static_cast<double>(gnKey.phaseQ) / 1024.0;
+						const DescaleOperator* op0 = Op(gnKey, phi0);
+						if (op0 == nullptr || !op0->Ok())
+						{
+							if (gnIter == 0)
+							{
+								cr.phaseRefineFallback = true;
+								++phaseRefineFallbacks_;
+							}
+							break;
+						}
+						const int taps = op0->Taps();
+						const int margin = op0->Margin();
+						const double ratio = static_cast<double>(nStar) / static_cast<double>(N);
+						const int* cl = op0->FirstNodes();
+						gnV_.assign(static_cast<size_t>(L), 0.0);
+						gnPred_.assign(static_cast<size_t>(L), 0.0);
+						gnProj_.assign(static_cast<size_t>(L), 0.0);
+						gnDw_.assign(static_cast<size_t>(L) * static_cast<size_t>(taps), 0.0);
+						double wTmp[8], dwTmp[8];
+						for (int j = 0; j < L; ++j)
+						{
+							const double p = (static_cast<double>(ls.origin + j) + 0.5) * ratio - 0.5 + phi0;
+							const double fl = std::floor(p);
+							const double t = p - fl;
+							TapWeightDerivatives(cr.kernel, t, wTmp, dwTmp);
+							double* drow = &gnDw_[static_cast<size_t>(j) * static_cast<size_t>(taps)];
+							for (int s = 0; s < taps; ++s)
+								drow[s] = dwTmp[s];
+						}
+						double gradAcc = 0.0;
+						double hessAcc = 0.0;
+						double rssAcc = 0.0;
+						for (int i = 0; i < nl; ++i)
+						{
+							const double* yi = ls.Line(idxScratch_[static_cast<size_t>(i)]);
+							op0->SolveLatent(yi, gnZ_);
+							op0->ApplyForward(gnZ_.data(), gnPred_.data());
+							for (int j = 0; j < L; ++j)
+							{
+								const double* drow = &gnDw_[static_cast<size_t>(j) * static_cast<size_t>(taps)];
+								const int c = cl[j];
+								double vj = 0.0;
+								for (int s = 0; s < taps; ++s)
+									vj += drow[s] * gnZ_[static_cast<size_t>(c + s)];
+								gnV_[static_cast<size_t>(j)] = vj;
+							}
+							op0->SolveLatent(gnV_.data(), gnDz_);
+							op0->ApplyForward(gnDz_.data(), gnProj_.data());
+							for (int j = margin; j < L - margin; ++j)
+							{
+								const double rj = yi[j] - gnPred_[static_cast<size_t>(j)];
+								const double drj = -(gnV_[static_cast<size_t>(j)] - gnProj_[static_cast<size_t>(j)]);
+								gradAcc += rj * drj;
+								hessAcc += drj * drj;
+								rssAcc += rj * rj;
+							}
+						}
+						// Strictly numerical ill-conditioning guard (Rule 1 & Rule 4).
+						const double curvMin = 1e-9 * (std::max)(rssAcc, 1.0);
+						if (!(hessAcc > curvMin) || !std::isfinite(gradAcc) || !std::isfinite(hessAcc))
+						{
+							if (gnIter == 0)
+							{
+								cr.phaseRefineFallback = true;
+								++phaseRefineFallbacks_;
+							}
+							break;
+						}
+						const double dphi = ClampD(-gradAcc / (hessAcc + 1e-12), -0.25, 0.25);
+						const double phi1 = ClampD(phi0 + dphi, phiInit - 0.25, phiInit + 0.25);
+						if (gnIter > 0 && std::fabs(phi1 - phi0) < 1e-4)
+							break;
+						const SolveBatch* sb1 = SolveWindow(ls, 1, idxScratch_.data(), nl, 0, L, nStar, cr.kernel, phi1);
+						if (sb1 == nullptr)
+						{
+							if (gnIter == 0)
+							{
+								cr.phaseRefineFallback = true;
+								++phaseRefineFallbacks_;
+							}
+							break;
+						}
+						for (int i = 0; i < nl; ++i)
+							valsScratch_[static_cast<size_t>(i)] = std::log(sb1->s[static_cast<size_t>(i)] / baseScratch_[static_cast<size_t>(i)]);
+						const double t1 = FastTrimmedMeanSmall(valsScratch_.data(), nl, s_.trimFraction);
+						if (std::isfinite(t1) && t1 < cr.stat)
+						{
+							cr.phase = static_cast<double>(PhaseQ(phi1)) / 1024.0;
+							cr.stat = t1;
+							cr.kernelT[cr.kernel] = t1;
+							cr.kernelMargin = haveSecond ? second - t1 : 0.0;
+							cr.familyMargin = haveOther ? otherFam - t1 : 0.0;
+							cr.phaseRefined = true;
+							cr.phaseRefineStep = cr.phase - phiInit;
+							if (std::fabs(cr.phaseRefineStep) >= 0.25 - 1e-6)
+								break;
+						}
+						else
+						{
+							if (gnIter == 0)
+							{
+								cr.phaseRefineFallback = true;
+								++phaseRefineFallbacks_;
+							}
+							break;
+						}
+					}
+				}
 				cr.lineCount = nl;
 				const int segCount = (std::min)(kMaxSegs, (L + kSegPx - 1) / kSegPx);
 				cr.segCount = segCount;
@@ -820,8 +1235,8 @@ namespace SourceIdentity
 				cr.segStat.assign(cells, 0.0);
 				cr.segBase.assign(cells, 0.0);
 				const double e2 = s_.epsCodes * s_.epsCodes;
-				std::vector<double> refCol(static_cast<size_t>(nref));
-				const SolveBatch* fin = SolveWindow(ls, 1, idx.data(), nl, 0, L, nStar, cr.kernel, cr.phase);
+				double refCol[4];
+				const SolveBatch* fin = SolveWindow(ls, 1, idxScratch_.data(), nl, 0, L, nStar, cr.kernel, cr.phase);
 				if (fin == nullptr)
 					return kReasonShortLines;
 				const double dofv = fin->dof;
@@ -831,8 +1246,8 @@ namespace SourceIdentity
 					const double ms = fin->ms[static_cast<size_t>(i)];
 					const double* segSum = &fin->segSum[static_cast<size_t>(i) * kMaxSegs];
 					const int* segRows = fin->segRows.data();
-					cr.lineStat[static_cast<size_t>(i)] = std::log(s / base[static_cast<size_t>(i)]);
-					cr.lineBase[static_cast<size_t>(i)] = base[static_cast<size_t>(i)];
+					cr.lineStat[static_cast<size_t>(i)] = std::log(s / baseScratch_[static_cast<size_t>(i)]);
+					cr.lineBase[static_cast<size_t>(i)] = baseScratch_[static_cast<size_t>(i)];
 					cr.lineRms[static_cast<size_t>(i)] = std::sqrt(ms);
 					for (int g = 0; g < segCount; ++g)
 					{
@@ -844,20 +1259,190 @@ namespace SourceIdentity
 						int nv = 0;
 						for (int r = 0; r < nref; ++r)
 						{
-							const double v = refSeg[(static_cast<size_t>(r) * static_cast<size_t>(nl) + static_cast<size_t>(i)) * kMaxSegs + static_cast<size_t>(g)];
+							const double v = refSegScratch_[(static_cast<size_t>(r) * static_cast<size_t>(nl) + static_cast<size_t>(i)) * kMaxSegs + static_cast<size_t>(g)];
 							if (v >= 0.0)
-								refCol[static_cast<size_t>(nv++)] = v;
+								refCol[nv++] = v;
 						}
 						if (nv < 1)
 							continue;
-						const double baseMs = RobustStats::MedianOf(refCol.data(), nv);
+						const double baseMs = FastMedianSmall(refCol, nv);
 						const double levelMs = (segSum[g] / static_cast<double>(segRows[g]) + e2) / dofv;
 						cr.segStat[cell] = 0.5 * std::log(levelMs / baseMs);
 						cr.segBase[cell] = std::sqrt(baseMs);
 					}
 				}
-				cr.floorCodes = RobustStats::TrimmedMeanOf(cr.lineRms.data(), nl, s_.trimFraction);
-				cr.baselineMedian = RobustStats::MedianOf(cr.lineBase.data(), nl);
+				cr.floorCodes = FastTrimmedMeanSmall(cr.lineRms.data(), nl, s_.trimFraction);
+				cr.baselineMedian = FastMedianSmall(cr.lineBase.data(), nl);
+				if (s_.hdrNoise.enabled && s_.hdrNoise.transfer != HdrTransfer::Sdr && s_.hdrNoise.linearizeForDescale && !screenOnly)
+				{
+					// SOTA1-HIGH-2: linearize `ls` ONCE per DescaleVerifier::Evaluate call into hdrWs_.
+					if (!hdrLinearizedReady_)
+					{
+						hdrLinearizedReady_ = true;
+						HdrNoiseReason linReason = HdrNoiseReason::Ok;
+						hdrLinearizedOk_ = LinearizeLineSet(ls, s_.hdrNoise, hdrWs_, linReason, hdrPreClamped_);
+					}
+					bool haveHdr = false;
+					int bestHdrN = cr.n;
+					if (hdrLinearizedOk_)
+					{
+						// HIGH-4 + SOTA1-HIGH-1/HIGH-2: honor opt.onlyKernel, skip discarded uniform diagnostic solves,
+						// reuse hdrTmpRes_/hdrBestRes_ in place, and screen multi-integer neighborhoods with 1 fast
+						// 4-tap representative kernel (bicubic_0_0.5) before running the full 4-family WLS on the winner.
+						int hdrNsBuf[16];
+						int hdrNsCount = 0;
+						auto pushHdrN = [&](int candVal) {
+							if (candVal < s_.minLatent || candVal > maxN || hdrNsCount >= 16)
+								return;
+							for (int k = 0; k < hdrNsCount; ++k)
+								if (hdrNsBuf[k] == candVal)
+									return;
+							hdrNsBuf[hdrNsCount++] = candVal;
+						};
+						for (size_t hi = 0; hi < ns.size(); ++hi)
+							pushHdrN(ns[hi]);
+						pushHdrN(cr.nProposed);
+
+						const int onlyK = (opt.onlyKernel >= 0 && opt.onlyKernel < kKernelCount) ? opt.onlyKernel : -1;
+						if (onlyK < 0 && hdrNsCount > 1)
+						{
+							bool haveScreen = false;
+							int bestScreenN = hdrNsBuf[0];
+							double bestScreenStat = 0.0;
+							// Representative 4-tap cubic (bicubic_0_0.5, k=1, half-bandwidth u=3) screens exact integer n ~4x faster.
+							const int screenK = 1;
+							for (int hi = 0; hi < hdrNsCount; ++hi)
+							{
+								const int candN = hdrNsBuf[hi];
+								VerifyLinearizedHeteroscedasticInPlace(
+									ls, candN, s_.hdrNoise, hdrWs_, hdrTmpRes_, idxScratch_.data(), nl,
+									false, screenK, true, hdrPreClamped_);
+								if (!hdrTmpRes_.valid)
+									continue;
+								const bool better = !haveScreen || hdrTmpRes_.stat < bestScreenStat ||
+									(hdrTmpRes_.stat == bestScreenStat && std::abs(candN - cr.nProposed) < std::abs(bestScreenN - cr.nProposed));
+								if (better)
+								{
+									haveScreen = true;
+									bestScreenN = candN;
+									bestScreenStat = hdrTmpRes_.stat;
+								}
+							}
+							if (haveScreen)
+							{
+								VerifyLinearizedHeteroscedasticInPlace(
+									ls, bestScreenN, s_.hdrNoise, hdrWs_, hdrBestRes_, idxScratch_.data(), nl,
+									false, -1, true, hdrPreClamped_, true);
+								if (hdrBestRes_.valid)
+								{
+									haveHdr = true;
+									bestHdrN = bestScreenN;
+								}
+							}
+						}
+						else
+						{
+							for (int hi = 0; hi < hdrNsCount; ++hi)
+							{
+								const int candN = hdrNsBuf[hi];
+								VerifyLinearizedHeteroscedasticInPlace(
+									ls, candN, s_.hdrNoise, hdrWs_, hdrTmpRes_, idxScratch_.data(), nl,
+									false, onlyK, true, hdrPreClamped_, onlyK < 0);
+								if (!hdrTmpRes_.valid)
+									continue;
+								const bool better = !haveHdr || hdrTmpRes_.stat < hdrBestRes_.stat ||
+									(hdrTmpRes_.stat == hdrBestRes_.stat && std::abs(candN - cr.nProposed) < std::abs(bestHdrN - cr.nProposed));
+								if (better)
+								{
+									haveHdr = true;
+									bestHdrN = candN;
+									std::swap(hdrBestRes_, hdrTmpRes_);
+								}
+							}
+						}
+					}
+					const HdrVerifyResult& bestHr = hdrBestRes_;
+					cr.hdrDarkToeClampedSamples = haveHdr ? bestHr.darkToeClampedSamples : 0;
+					if (haveHdr)
+					{
+						cr.n = bestHdrN;
+						cr.hdrLinearizedUsed = true;
+						cr.hdrWhitenedStat = bestHr.stat;
+						cr.hdrWhitenedRms = bestHr.whitenedRms;
+						cr.stat = bestHr.stat;
+						// SOTA1-HIGH-1: sync kernelMask, kernelT, margins, and phase to linearized WLS so
+						// ChainReading::MakeFieldEvidence never compares stale code-space kernelT against cr.stat.
+						cr.kernelMask = bestHr.kernelMask;
+						for (int k = 0; k < kKernelCount; ++k)
+							cr.kernelT[k] = bestHr.kernelT[k];
+						cr.kernelMargin = bestHr.kernelMargin;
+						cr.familyMargin = bestHr.familyMargin;
+						cr.phase = 0.0;
+						cr.phaseRefined = false;
+						cr.phaseRefineStep = 0.0;
+						if (bestHr.bestKernel >= 0 && bestHr.bestKernel < kKernelCount)
+						{
+							cr.kernel = bestHr.bestKernel;
+							cr.family = static_cast<int>(Kernel(cr.kernel).family);
+						}
+						// Map dimensionless whitened SNR units (1.0 = quantization floor) back to 10-bit code floor
+						// scale (1 / sqrt(12)) so ChainEvidence::Judge's lineGateFactor * floorC gate stays calibrated.
+						const double unitFloor10 = 1.0 / std::sqrt(12.0);
+						if (static_cast<int>(bestHr.lineStat.size()) == nl &&
+							static_cast<int>(bestHr.lineBaseWhitened.size()) == nl &&
+							static_cast<int>(bestHr.lineRmsWhitened.size()) == nl)
+						{
+							for (int i = 0; i < nl; ++i)
+							{
+								cr.lineStat[static_cast<size_t>(i)] = bestHr.lineStat[static_cast<size_t>(i)];
+								cr.lineBase[static_cast<size_t>(i)] = bestHr.lineBaseWhitened[static_cast<size_t>(i)] * unitFloor10;
+								cr.lineRms[static_cast<size_t>(i)] = bestHr.lineRmsWhitened[static_cast<size_t>(i)] * unitFloor10;
+							}
+							cr.floorCodes = FastTrimmedMeanSmall(cr.lineRms.data(), nl, s_.trimFraction);
+							cr.baselineMedian = FastMedianSmall(cr.lineBase.data(), nl);
+						}
+						if (bestHr.segCount == segCount &&
+							bestHr.segStat.size() == cells &&
+							bestHr.segBaseWhitened.size() == cells &&
+							bestHr.segRows.size() == cells)
+						{
+							for (size_t cell = 0; cell < cells; ++cell)
+							{
+								cr.segStat[cell] = bestHr.segStat[cell];
+								cr.segBase[cell] = bestHr.segBaseWhitened[cell] * unitFloor10;
+								cr.segRows[cell] = bestHr.segRows[cell];
+							}
+						}
+					}
+				}
+				else if (screenOnly && s_.hdrNoise.enabled && s_.hdrNoise.transfer != HdrTransfer::Sdr && s_.hdrNoise.linearizeForDescale)
+				{
+					// SOTA1-COARSE (p3TwoPass Pass-1): fast single-kernel linearized screen on coarseLines so Pass-1 ranking
+					// never drops the true HDR rung under nonlinear PQ/HLG distortion.
+					if (!hdrLinearizedReady_)
+					{
+						hdrLinearizedReady_ = true;
+						HdrNoiseReason linReason = HdrNoiseReason::Ok;
+						hdrLinearizedOk_ = LinearizeLineSet(ls, s_.hdrNoise, hdrWs_, linReason, hdrPreClamped_);
+					}
+					if (hdrLinearizedOk_ && nl >= 2)
+					{
+						int screenIdx[kMaxLines];
+						// VPV-FALLBACK none: bounded stack capacity of LineSet buffer
+						const int screenNl = (std::min)(nl, (std::min)(kMaxLines, (std::max)(2, s_.coarseLines)));
+						for (int i = 0; i < screenNl; ++i)
+							screenIdx[i] = idxScratch_[static_cast<size_t>((i * nl) / screenNl)];
+						const int screenK = (opt.onlyKernel >= 0 && opt.onlyKernel < kKernelCount) ? opt.onlyKernel : 1;
+						VerifyLinearizedHeteroscedasticInPlace(
+							ls, cr.nProposed, s_.hdrNoise, hdrWs_, hdrTmpRes_, screenIdx, screenNl,
+							false, screenK, true, hdrPreClamped_, false);
+						if (hdrTmpRes_.valid && hdrTmpRes_.stat < cr.stat)
+						{
+							cr.stat = hdrTmpRes_.stat;
+							cr.n = cr.nProposed;
+						}
+					}
+				}
 				cr.exactDone = true;
 				return 0u;
 			}
@@ -870,9 +1455,30 @@ namespace SourceIdentity
 			size_t memoBytes_ = 0;               // estimated heap bytes of memo_
 			std::map<SolveKey, SolveBatch> memo_;   // the solves of the current Evaluate call
 			std::vector<double> scratch_;
+			// SID-OPT: reusable working scratch buffers (never affect CachedBytes / Evict budget).
+			std::vector<double> perRefScratch_;
+			std::vector<double> baseScratch_;
+			std::vector<double> refSegScratch_;
+			std::vector<double> scanSScratch_;
+			std::vector<double> valsScratch_;
+			std::vector<int> idxScratch_;
+			std::vector<double> cPhasesScratch_;
+			HdrNoiseWorkspace hdrWs_;
+			HdrVerifyResult hdrTmpRes_;
+			HdrVerifyResult hdrBestRes_;
+			bool hdrLinearizedReady_ = false;
+			bool hdrLinearizedOk_ = false;
+			int hdrPreClamped_ = 0;
+			std::vector<double> gnZ_;
+			std::vector<double> gnV_;
+			std::vector<double> gnDz_;
+			std::vector<double> gnPred_;
+			std::vector<double> gnProj_;
+			std::vector<double> gnDw_;
 			int builds_ = 0;
 			int solves_ = 0;
 			int reused_ = 0;
+			int phaseRefineFallbacks_ = 0;
 		};
 	}
 }

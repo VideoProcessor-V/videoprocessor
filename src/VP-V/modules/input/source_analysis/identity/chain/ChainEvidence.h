@@ -57,6 +57,7 @@
 // disagreeing ones subtract it; when one axis abstains nothing is added or subtracted (relaxed).
 // Threshold: c1 = -ln(alpha) + ln(candidates x kernels), alpha = target rate per hour x interval / 3600. It is the DETECTION-confidence
 // level (reading vs UNSURE); it adds no timing.
+#include "ChainEdgeStats.h"
 #include "ChainNullTables.h"
 #include "DescaleVerifier.h"
 
@@ -103,6 +104,8 @@ namespace SourceIdentity
 			double windowMaxSec = 600.0;
 			double rateSmoothing = 0.25;         // weight of the newest gap in the running mean of the evaluation interval
 			double minShotDwellSec = kMinShotDwellSec;   // E2: a shot's evidence counts once the shot lasted this many source seconds (0 = off)
+			// Stage S2 (EXP-8BIT / L4, default OFF): segment-gated excess-variance T_ev + isolated-1/2 k/8 comb check.
+			EdgeStatsSettings edgeStats;
 		};
 
 		struct Thresholds
@@ -169,6 +172,12 @@ namespace SourceIdentity
 			double kernelMargin = 0.0;
 			double familyMargin = 0.0;
 			uint32_t reason = 0;
+			// Stage S2 (EXP-8BIT, default OFF): explicit diagnostic visibility for edge-stats and k/8 comb classification (Rule 4).
+			bool edgeStatsUsed = false;
+			bool edgeStatsFallback = false;
+			bool edgeStatsNullMismatch = false;  // M4: edgeStats abstained because active null table is Placeholder or not SegmentExcessVariance
+			EdgeStatsReason edgeStatsReason = EdgeStatsReason::Disabled;
+			EdgeStatsReason combReason = EdgeStatsReason::Disabled;
 		};
 
 		struct EvidenceUpdate
@@ -210,6 +219,7 @@ namespace SourceIdentity
 
 			const Thresholds& GetThresholds() const { return thr_; }
 			const NullTables& Nulls() const { return nulls_; }
+			void SetNullTables(const NullTables& t) { nulls_ = t; }
 
 			void Reset()
 			{
@@ -233,6 +243,66 @@ namespace SourceIdentity
 			{
 				AxisState& a = ax_[axis == 0 ? 0 : 1];
 				a = AxisState();
+			}
+
+			// Stage S2 (ChainStepMark backward action to t0): voids 100% of evidence / credits / pending dwell items
+			// earned strictly before `cutoffTimeUs` on both axes (including any open shot that began before cutoffTimeUs),
+			// while retaining axis geometry and post-cutoff evidence.
+			void VoidBefore(int64_t cutoffTimeUs)
+			{
+				for (int a = 0; a < 2; ++a)
+				{
+					AxisState& st = ax_[a];
+					const bool openShotPreCutoff = st.haveShot && st.shotStartUs < cutoffTimeUs;
+					auto voidHyp = [&](Hypothesis& h) {
+						h.closed.erase(
+							std::remove_if(h.closed.begin(), h.closed.end(),
+								[cutoffTimeUs](const ClosedShot& cs) { return cs.timeUs < cutoffTimeUs; }),
+							h.closed.end());
+						if (openShotPreCutoff || h.shotTimeUs < cutoffTimeUs)
+						{
+							h.shotSum = 0.0;
+							h.shotTimeUs = -1;
+							h.shots = static_cast<int>(h.closed.size());
+							if (h.shots == 0)
+								h.evals = 0;
+						}
+					};
+					for (size_t i = 0; i < st.slots.size(); ++i)
+						voidHyp(st.slots[i]);
+					st.slots.erase(
+						std::remove_if(st.slots.begin(), st.slots.end(),
+							[](const Hypothesis& h) { return h.closed.empty() && h.shots == 0 && h.shotTimeUs < 0; }),
+						st.slots.end());
+					voidHyp(st.native);
+					st.pending.erase(
+						std::remove_if(st.pending.begin(), st.pending.end(),
+							[cutoffTimeUs](const PendingEvidence& pe) { return pe.timeUs < cutoffTimeUs; }),
+						st.pending.end());
+					st.credits.erase(
+						std::remove_if(st.credits.begin(), st.credits.end(),
+							[cutoffTimeUs](const EvidenceCredit& ec) { return ec.timeUs < cutoffTimeUs; }),
+						st.credits.end());
+					if (openShotPreCutoff)
+					{
+						st.shotStartUs = cutoffTimeUs;
+						st.shotMet = false;
+					}
+					if (st.slots.empty() && st.native.closed.empty() && st.native.shots == 0)
+					{
+						st.shots = 0;
+						st.informativeEvals = 0;
+					}
+				}
+			}
+
+			// Stage S2 (ChainJointLatch): elapsed source seconds of the currently tracked shot on `axis` (0 when unknown).
+			double CurrentShotDwellSec(int axis, int64_t nowUs) const
+			{
+				const AxisState& st = ax_[axis == 0 ? 0 : 1];
+				if (!st.haveShot || nowUs < st.shotStartUs)
+					return 0.0;
+				return static_cast<double>(nowUs - st.shotStartUs) / 1e6;
 			}
 
 			// R5 support (M1): forgets the credits of the newest evaluation on both axes. The estimator calls it at the start of every evaluation,
@@ -320,14 +390,63 @@ namespace SourceIdentity
 					TrackShot(st, obs.shotId, obs.timeUs, cap);
 				else
 					FlushPending(st, cap);   // no time on this evaluation: whatever was held counts now
+				// Stage S2 (EXP-8BIT Pitfall #1, opt-in): locate optional odd k/8 comb probes (3/8, 5/8, 7/8) from this
+				// evaluation's exact candidates using the SAME segment-gated estimator as Judge uses for 1/2 (falling back
+				// to cr.stat only when ComputeSegmentGatedStat is not valid), so 80%-flat 8-bit 8x8 codec grids are not
+				// misclassified as isolated 1/2 notches.
+				bool haveComb3 = false, haveComb5 = false, haveComb7 = false;
+				double comb3 = 0.0, comb5 = 0.0, comb7 = 0.0;
+				if (s_.edgeStats.enabled)
+				{
+					const double tol = s_.edgeStats.halfPixelTol;
+					const double dN = static_cast<double>(obs.axisLen);
+					auto combProbeStat = [&](const CandidateResult& cr, double& outStat) -> bool {
+						const double dofRatio = obs.axisLen > 0
+							? ClampD(static_cast<double>(cr.n) / static_cast<double>(obs.axisLen), 0.0, 0.999)
+							: 0.0;
+						const SegmentGatedResult seg = ComputeSegmentGatedStat(cr, dofRatio, floorC, s_.edgeStats);
+						if (seg.valid)
+						{
+							outStat = seg.stat;
+							return true;
+						}
+						if (std::isfinite(cr.stat))
+						{
+							outStat = cr.stat;
+							return true;
+						}
+						return false;
+					};
+					for (size_t i = 0; i < vr.candidates.size(); ++i)
+					{
+						const CandidateResult& cr = vr.candidates[i];
+						if (!cr.valid || !cr.exactDone || (cr.reason & kReasonScreenOnly) != 0u || cr.lineCount < 1)
+							continue;
+						double probeStat = 0.0;
+						if (std::fabs(static_cast<double>(cr.n) - dN * 3.0 / 8.0) <= tol)
+						{
+							if (combProbeStat(cr, probeStat)) { haveComb3 = true; comb3 = probeStat; }
+						}
+						else if (std::fabs(static_cast<double>(cr.n) - dN * 5.0 / 8.0) <= tol)
+						{
+							if (combProbeStat(cr, probeStat)) { haveComb5 = true; comb5 = probeStat; }
+						}
+						else if (std::fabs(static_cast<double>(cr.n) - dN * 7.0 / 8.0) <= tol)
+						{
+							if (combProbeStat(cr, probeStat)) { haveComb7 = true; comb7 = probeStat; }
+						}
+					}
+				}
+				const bool haveAllCombProbes = haveComb3 && haveComb5 && haveComb7;
+
 				bool anyUsable = false;
 				for (size_t i = 0; i < vr.candidates.size() && out.candidateCount < kMaxCandidates; ++i)
 				{
 					const CandidateResult& cr = vr.candidates[i];
-					if (!cr.valid || !cr.exactDone || cr.lineCount < 1)
+					if (!cr.valid || !cr.exactDone || (cr.reason & kReasonScreenOnly) != 0u || cr.lineCount < 1)
 						continue;
 					anyUsable = true;
-					Judge(cr, obs.axisLen, floorC, out.cand[out.candidateCount]);
+					Judge(cr, obs.axisLen, floorC, out.cand[out.candidateCount], haveAllCombProbes, comb3, comb5, comb7);
 					CandidateEvidence& ce = out.cand[out.candidateCount++];
 					// R2 (E0): a size that is not a conventional ratio of the measured axis is UNSURE material, never evidence.
 					if (s_.conventionOnly && ce.informative
@@ -469,6 +588,17 @@ namespace SourceIdentity
 						best = v;
 				}
 				return best;
+			}
+
+			// Read-only accessor returning all currently active hypothesis sizes `n` tracked on `axis`
+			// (used by ApplyJointLatch R1 harmonic selection so live evidence slots remain visible even
+			// on frames where a candidate was P3 screen-only and omitted from EvidenceUpdate::cand).
+			void ActiveCandidateNs(int axis, std::vector<int>& out) const
+			{
+				const AxisState& st = ax_[axis == 0 ? 0 : 1];
+				for (size_t i = 0; i < st.slots.size(); ++i)
+					if (st.slots[i].n > 0)
+						out.push_back(st.slots[i].n);
 			}
 
 			// Dump v4 (SidDiagDump.h; read only, decision neutral): the shot accounting of size n (+-1 px; the slot FindSlot would pick) on one
@@ -844,7 +974,8 @@ namespace SourceIdentity
 			}
 
 			// Judges one verified candidate: gate, spatial agreement, statistic and increment.
-			void Judge(const CandidateResult& cr, int axisLen, double floorC, CandidateEvidence& ce) const
+			void Judge(const CandidateResult& cr, int axisLen, double floorC, CandidateEvidence& ce,
+				bool haveCombProbes = false, double comb3 = 0.0, double comb5 = 0.0, double comb7 = 0.0) const
 			{
 				ce.n = cr.n;
 				ce.kernel = cr.kernel;
@@ -865,6 +996,86 @@ namespace SourceIdentity
 				const int minGate = (std::max)(s_.minGateLinesFloor, static_cast<int>(std::ceil(s_.minGateFraction * static_cast<double>(nl))));
 				if (gated < minGate)
 				{
+					// Stage S2 (EXP-8BIT MUST-1, opt-in): if whole-line baseline was diluted by 70-85% flat pixels,
+					// check whether segment-gated edge statistics still find >= minInformativeSegments detailed segments.
+					if (s_.edgeStats.enabled)
+					{
+						const double dofRatio = axisLen > 0 ? ClampD(static_cast<double>(cr.n) / static_cast<double>(axisLen), 0.0, 0.999) : 0.0;
+						std::vector<double> segDips;
+						const SegmentGatedResult segRes = ComputeSegmentGatedStat(cr, dofRatio, floorC, s_.edgeStats, &segDips);
+						ce.edgeStatsReason = segRes.reason;
+						if (segRes.valid)
+						{
+							ce.gatedOk = true;
+							ce.edgeStatsUsed = true;
+							double statUse = segRes.stat;
+							double medSeg = segRes.stat;
+							// Spatial-agreement contradiction check across informative segments (same MAD/tau contract
+							// as the whole-line/segment-column check below): prevents PiP / UI overlays on sparse 8-bit
+							// frames from bypassing kReasonMixed / HOLD.
+							if (segDips.size() >= 2)
+							{
+								medSeg = RobustStats::MedianOf(segDips.data(), static_cast<int>(segDips.size()));
+								const double madSeg = RobustStats::MadAboutOf(segDips.data(), static_cast<int>(segDips.size()), medSeg);
+								const double tauSeg = (std::max)(s_.contradictionMin, 3.0 * RobustStats::kMadToSigma * madSeg);
+								const bool dipMaj = medSeg < s_.majorityDip;
+								std::vector<double> keptSeg;
+								keptSeg.reserve(segDips.size());
+								int badSeg = 0;
+								for (size_t i = 0; i < segDips.size(); ++i)
+								{
+									const bool contra = dipMaj ? (segDips[i] - medSeg >= tauSeg) : (medSeg - segDips[i] >= tauSeg);
+									if (contra)
+										++badSeg;
+									else
+										keptSeg.push_back(segDips[i]);
+								}
+								ce.median = medSeg;
+								if (static_cast<double>(badSeg) / static_cast<double>(segDips.size()) > s_.maskLimit)
+								{
+									ce.mixed = true;
+									ce.reason |= kReasonMixed;
+									return;
+								}
+								if (badSeg > 0)
+								{
+									ce.reason |= kReasonMasked;
+									const int minSegs = s_.edgeStats.minInformativeSegments > 1 ? s_.edgeStats.minInformativeSegments : 1;
+									if (static_cast<int>(keptSeg.size()) < minSegs)
+									{
+										ce.reason |= kReasonLowDetail;
+										return;
+									}
+									const double trimSafe = std::isfinite(s_.edgeStats.trimFraction)
+										? ClampD(s_.edgeStats.trimFraction, 0.0, 0.5) : 0.2;
+									statUse = RobustStats::TrimmedMeanOf(keptSeg.data(), static_cast<int>(keptSeg.size()), trimSafe);
+								}
+							}
+							else
+							{
+								ce.median = medSeg;
+							}
+							ce.stat = statUse;
+							const HalfCombCheckResult comb = ClassifyHalfNotchWithCombCheck(
+								cr.n, axisLen, ce.stat, haveCombProbes, comb3, comb5, comb7, s_.edgeStats);
+							ce.cls = comb.resolvedNullClass;
+							ce.combReason = comb.reason;
+							ce.statValid = true;
+							// M4 (Rule 4): segment-gated excess-variance stat requires a calibrated, stat-matched
+							// NullStatKind::SegmentExcessVariance table; abstain visibly on Placeholder or mismatch.
+							if (nulls_.placeholder || nulls_.statKind != NullStatKind::SegmentExcessVariance)
+							{
+								ce.edgeStatsNullMismatch = true;
+								ce.informative = false;
+								ce.increment = 0.0;
+								ce.reason |= kReasonNullTableMismatch;
+								return;
+							}
+							ce.increment = ClampD(nulls_.LogLikelihoodRatio(ce.cls, ce.stat), s_.incrementMin, s_.incrementMax);
+							ce.informative = true;
+							return;
+						}
+					}
 					ce.reason |= kReasonLowDetail;
 					return;
 				}
@@ -940,7 +1151,47 @@ namespace SourceIdentity
 					return;
 				}
 				ce.stat = RobustStats::TrimmedMeanOf(kept.data(), static_cast<int>(kept.size()), s_.trimFraction);
+				// Stage S2 (EXP-8BIT, opt-in, default OFF): segment-gated excess-variance T_ev + isolated-1/2 comb check.
+				if (s_.edgeStats.enabled)
+				{
+					const double dofRatio = axisLen > 0 ? ClampD(static_cast<double>(cr.n) / static_cast<double>(axisLen), 0.0, 0.999) : 0.0;
+					const SegmentGatedResult segRes = ComputeSegmentGatedStat(cr, dofRatio, floorC, s_.edgeStats);
+					ce.edgeStatsReason = segRes.reason;
+					if (segRes.valid)
+					{
+						ce.stat = segRes.stat;
+						ce.edgeStatsUsed = true;
+					}
+					else
+					{
+						// Visible fallback to standard whole-line trimmed mean (Rule 4: never silent).
+						ce.edgeStatsFallback = true;
+					}
+					const HalfCombCheckResult comb = ClassifyHalfNotchWithCombCheck(
+						cr.n, axisLen, ce.stat, haveCombProbes, comb3, comb5, comb7, s_.edgeStats);
+					ce.cls = comb.resolvedNullClass;
+					ce.combReason = comb.reason;
+				}
 				ce.statValid = true;
+				// M4 / NEW-L2 (Rule 4): enforce stat-kind match in both directions:
+				//   - segment-gated excess-variance stat requires a calibrated SegmentExcessVariance table;
+				//   - fallback to whole-line ln(s/base) requires a WholeLineLogRatio (or Placeholder) table.
+				if (ce.edgeStatsUsed && (nulls_.placeholder || nulls_.statKind != NullStatKind::SegmentExcessVariance))
+				{
+					ce.edgeStatsNullMismatch = true;
+					ce.informative = false;
+					ce.increment = 0.0;
+					ce.reason |= kReasonNullTableMismatch;
+					return;
+				}
+				if (!ce.edgeStatsUsed && !nulls_.placeholder && nulls_.statKind != NullStatKind::WholeLineLogRatio)
+				{
+					ce.edgeStatsNullMismatch = true;
+					ce.informative = false;
+					ce.increment = 0.0;
+					ce.reason |= kReasonNullTableMismatch;
+					return;
+				}
 				ce.increment = ClampD(nulls_.LogLikelihoodRatio(ce.cls, ce.stat), s_.incrementMin, s_.incrementMax);
 				ce.informative = true;
 			}

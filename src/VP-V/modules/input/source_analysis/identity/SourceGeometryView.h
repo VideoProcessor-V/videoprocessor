@@ -258,6 +258,16 @@ namespace SourceGeometry
 		add(SourceIdentity::Chain::kReasonLatchRelease, "latch released");
 		add(SourceIdentity::Chain::kReasonMenuHold, "menu");
 		add(SourceIdentity::Chain::kReasonAbrStep, "rendition step");
+		// SID S2/S3 (LOW-A): zero while S2/S3 switches are off (W1 status stays byte-identical).
+		add(SourceIdentity::Chain::kReasonScreenOnly, "screen only");
+		add(SourceIdentity::Chain::kReasonJointEntry, "joint entry");
+		add(SourceIdentity::Chain::kReasonChainAloneEntry, "chain-alone entry");
+		add(SourceIdentity::Chain::kReasonNullTableMismatch, "null-table mismatch");
+		// SOTA #2-#5 (default OFF): zero while switches are off.
+		add(SourceIdentity::Chain::kReasonNeuralSrDetected, "AI-upscaled (skip LTI inverse)");
+		add(SourceIdentity::Chain::kReasonInterlacedBob, "interlaced broadcast");
+		add(SourceIdentity::Chain::kReasonStaticRankCliff, "static rank cliff");
+		add(SourceIdentity::Chain::kReasonEwaJincVerified, "ewa-jinc");
 		return w;
 	}
 

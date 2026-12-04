@@ -37,16 +37,25 @@
 // stands; the record carries kFlagShadow), On (published; the consensus may use it). `Original pathway` = Off.
 //
 // Header + .cpp, C++14. One persistent worker thread, created the first time the estimator runs, joined by Stop() / the destructor.
+#include "ChainEdgeStats.h"
 #include "ChainEvidence.h"
+#include "ChainJointLatch.h"
 #include "ChainLatch.h"
+#include "ChainStepMark.h"
 #include "ChainEvidenceLog.h"
 #include "ChainGovernor.h"
 #include "ChainLines.h"
 #include "ChainReading.h"
 #include "ChainStatus.h"
 #include "DescaleVerifier.h"
+#include "EwaJincProbe.h"
+#include "HdrNoiseFloor.h"
+#include "InterlacedForensics.h"
+#include "NeuralSrWitness.h"
+#include "NullTables.h"
 #include "PolyphaseProposer.h"
 #include "PowerProbe.h"
+#include "StaticPatchRankProbe.h"
 
 #include <VP-V/core/LaneInterfaces.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceGeometryProduct.h>
@@ -65,6 +74,8 @@ namespace SourceIdentity
 		enum class EstimatorMode : int { Off = 0, Shadow = 1, On = 2 };
 		// MenuHold / AbrStep (SID r2): ignored unless the safety rules are on, so off stays byte identical.
 		enum class EstimatorEvent : int { Cut = 0, Blank = 1, Fade = 2, ClearWindow = 3, MenuHold = 4, AbrStep = 5 };
+		// Stage S3 (PKG-SRCID-FLOOR): empirical floor evaluation policy (Off = theoretical only, Shadow = measure & log only, Live = replace floorCodes).
+		enum class EmpiricalFloorMode : int { Off = 0, Shadow = 1, Live = 2 };
 
 		// Every tunable is hidden tuning (doc 78 section 7; the README "Tuning (not in Config)" table), none is read from a config file yet.
 		struct EstimatorSettings
@@ -77,6 +88,22 @@ namespace SourceIdentity
 			EvidenceSettings evidence;
 			LatchSettings latch;                 // SID r2 R5 / R7: the asymmetric upscale latch (inert unless safetyRules)
 			bool safetyRules = false;            // SID r2 rules R2 + R3 + R5 + R7 as one switch, default OFF (SetSafetyRules)
+			// Stage S2 opt-in modules (2026-11-23 SourceID plan, ALL strictly OFF by default):
+			JointLatchSettings jointLatch;       // OD-1 (ChainOrJoint) & OD-2 (G1 default <= 180 s, G2 enum) + R1 fundamental-harmonic selection
+			StepMarkSettings stepMark;           // Fast ABR mid-stream size-step sentinel (mark -> 2-eval confirm -> backward void to t0)
+			bool conventionDrivenProposals = false; // P3: prioritize classical A -> latched -> SourceGeometrySet conventional sizes
+			bool useEmpiricalFloor = false;      // SHOULD-1 / EXP-8BIT: measure floorCodes via ChainEdgeStats::EstimateEmpiricalFloor
+			// Stage S3 opt-in controls (ALL strictly OFF by default so existing behavior is byte-identical when OFF):
+			EmpiricalFloorMode empiricalFloorMode = EmpiricalFloorMode::Off; // Shadow logs without altering decisions; Live replaces floorCodes (useEmpiricalFloor == true still activates Live)
+			bool eightBitPromotion = false;      // When true, enables edgeStats.enabled, EmpiricalFloorMode::Live, and depth null-table selection
+			bool useDepthNullTables = false;     // Selects bit-depth-stratified null tables via depthNullTables.Select(...)
+			DepthNullTableSet depthNullTables = DepthNullTableSet::PlaceholderOnly();
+			// SOTA #1-#5 opt-in (strictly OFF by default; Original pathway forces OFF):
+			HdrNoiseSettings hdrNoise;
+			NeuralSrSettings neuralSr;
+			InterlacedSettings interlaced;
+			StaticPatchRankSettings staticPatchRank;
+			EwaJincSettings ewaJinc;
 			ReadingSettings reading;
 			GovernorSettings governor;
 			EvidenceLogSettings log;
@@ -90,6 +117,10 @@ namespace SourceIdentity
 			int repeatCap = 16;                  // pending repeat marks kept
 		};
 
+		// Review M3: applies the measurement gates to CONSTRUCTION settings. evaluationBuild = Gates::kEvaluationBuild in the estimator;
+		// false strips every closed-gate feature (bits returned in `held`), true keeps them (bits returned in `evaluation`).
+		void ApplyConstructionGates(EstimatorSettings& s, bool evaluationBuild, uint32_t& held, uint32_t& evaluation);
+
 		// Exact-stage lines of one axis for this evaluation (0 = all sampled lines): latchedExactLines while both axes are confident and the
 		// monitor holds nothing out (latchedMode); confidentAxisExactLines for a confident axis whose OTHER axis is not (the lever, off by
 		// default); otherwise all lines. Both confident without latchedMode (N2: natives held out) re-tests on all lines.
@@ -100,6 +131,69 @@ namespace SourceIdentity
 			if (s.confidentAxisExactLines > 0 && thisAxisConfident && !otherAxisConfident)
 				return s.confidentAxisExactLines;
 			return 0;
+		}
+
+		// Stage S2 (P3, doc 100 s2.2): convention-driven candidate list for one axis (derived from SourceGeometrySet, zero magic constants).
+		// Priority order: (1) classical witness A's conventional size (if valid), (2) currently latched size (if valid),
+		// (3) remaining non-parked conventional geometries for (rasterW, rasterH) via RatioForms, deduplicated within +-1 px.
+		// When `conventionOnly == false`, remaining slots up to `maxCands` are filled from `extraProposed`.
+		inline int BuildConventionCandidates(
+			int axis,
+			int axisLen,
+			int rasterW,
+			int rasterH,
+			int classicalN,
+			int latchedN,
+			const int* extraProposed,
+			int extraCount,
+			bool conventionOnly,
+			int* outCands,
+			int maxCands)
+		{
+			if (axisLen < 16 || outCands == nullptr || maxCands <= 0)
+				return 0;
+			const int ax = axis == 0 ? 0 : 1;
+			int count = 0;
+			auto tryAdd = [&](int n, bool requireConventional) {
+				if (count >= maxCands || n < 16 || n >= axisLen)
+					return;
+				if (requireConventional && !Scaling::GeometrySet::ConventionalAxis(n, axisLen, ax, rasterW, rasterH))
+					return;
+				for (int i = 0; i < count; ++i)
+				{
+					const int d = outCands[i] > n ? outCands[i] - n : n - outCands[i];
+					if (d <= 1)
+						return;
+				}
+				outCands[count++] = n;
+			};
+
+			// 1. Classical witness A's conventional size (when valid).
+			tryAdd(classicalN, true);
+			// 2. Currently latched conventional size (when valid).
+			tryAdd(latchedN, true);
+			// 3. All remaining non-parked conventional geometries on the delivered raster.
+			std::size_t gCount = 0;
+			const Scaling::GeometrySet::Geometry* geoms = Scaling::GeometrySet::Geometries(gCount);
+			for (std::size_t i = 0; i < gCount && count < maxCands; ++i)
+			{
+				if (!geoms[i].apply)
+					continue;
+				double rx[2], ry[2];
+				const int forms = Scaling::GeometrySet::RatioForms(geoms[i], rasterW, rasterH, rx, ry);
+				for (int f = 0; f < forms && count < maxCands; ++f)
+				{
+					const double r = ax == 0 ? rx[f] : ry[f];
+					tryAdd(RoundToInt(static_cast<double>(axisLen) * r), true);
+				}
+			}
+			// 4. Extra proposer candidates (filtered by conventionOnly when safety rules are on).
+			if (extraProposed != nullptr)
+			{
+				for (int i = 0; i < extraCount && count < maxCands; ++i)
+					tryAdd(extraProposed[i], conventionOnly);
+			}
+			return count;
 		}
 
 		struct EstimatorCounters
@@ -116,6 +210,41 @@ namespace SourceIdentity
 			uint64_t fadeShots = 0;          // SID r2 N2 (F1): evidence shots started by a black / fade without a cut (safety rules on only)
 			uint64_t floorMeasured = 0;      // GEM-083 (shadow): evaluations where MeasuredFloorCodes was computed (observer or dump v4 active)
 			LatchCounters latch;             // SID r2: latch entries / moves / releases by cause, held back, non-conventional (zero while the rules are off)
+			// Stage S2 counters (all zero while Stage S2 switches remain OFF):
+			JointLatchCounters jointLatch;
+			StepMarkCounters stepMark;
+			uint64_t r1HarmonicSelections = 0;
+			uint64_t p3ConventionProposals = 0;
+			uint64_t empiricalFloorEvals = 0;
+			uint64_t empiricalFloorFallbacks = 0;
+			// Stage S3 counters (Rule 4 explicit fallback / placeholder visibility):
+			uint64_t empiricalFloorAllAxisFallbacks = 0;
+			uint64_t empiricalFloorPartialAxisFallbacks = 0;
+			uint64_t placeholderNullTableEvals = 0;
+			uint64_t depthNullTableFallbacks = 0;
+			// Pass-2 audit closure counters (M1, M3, M4, L2):
+			uint64_t classicalFreshStaleDrops = 0;   // M1: classicalFresh rejected as stale (> 2x analysis interval)
+			uint64_t p3ScreenOnlyCandidates = 0;     // M3: P3 two-pass screen-only candidates excluded from LLR
+			uint64_t edgeStatsNullTableAbstains = 0; // M4: edgeStats abstained on Placeholder / mismatched NullStatKind
+			uint64_t abrStepEventsEvicted = 0;       // L2: oldest abrStepEvents evicted at eventCap
+			// SID fix 2026-11-28 (SidGates.h): runtime requests refused by a closed measurement gate (H2 / H3), and evaluations whose
+			// S3 Live empirical floor was held to shadow because no calibrated depth null exists for it (M7).
+			uint64_t gatedRuntimeRequests = 0;
+			uint64_t liveFloorHeldNoCalibratedNull = 0;
+			uint64_t abrMarksForJoint = 0;          // ABR marks taken as the joint latch's newest pre-step mark (review M4)
+			// SOTA #1-#3 counters (zero while switches are OFF):
+			uint64_t hdrLinearizedEvals = 0;
+			uint64_t hdrDarkToeClamps = 0;
+			uint64_t neuralSrDetections = 0;
+			uint64_t neuralSrAbstains = 0;
+			uint64_t interlacedBobDetections = 0;
+			uint64_t interlacedWeaveDetections = 0;
+			uint64_t interlacedAbstains = 0;
+			uint64_t staticRankEvals = 0;
+			uint64_t staticRankCliffsDetected = 0;
+			uint64_t staticRankMotionAbstains = 0;
+			uint64_t ewaJincVerifications = 0;
+			uint64_t phaseRefineFallbacks = 0;
 		};
 
 		// What one evaluation tested, per axis and candidate (the calibration dump of the harness reads it; any other observer may).
@@ -124,6 +253,7 @@ namespace SourceIdentity
 			int nProposed = 0;           // the size asked for
 			int n = 0;                   // the refined size (exact stage) or the coarse-refined size
 			bool exact = false;          // verified on full lines (stat is the exact statistic), else coarse only
+			bool screenOnly = false;     // M3: P3 two-pass Pass-1 screen only (hw=0, rep kernels, phase 0; excluded from LLR)
 			double stat = 0.0;           // T of the stage named by `exact`
 			double coarseStat = 0.0;
 			int kernel = -1;             // best kernel (KernelBank index; exact stage only)
@@ -155,12 +285,58 @@ namespace SourceIdentity
 			uint32_t shotId = 0;         // the estimator's own detected shot id (the cuts it consumed since the start / reset)
 			int stepCodes = 1;           // 4 = an 8-bit picture, 1 = 10-bit
 			double cachedMB = 0.0;       // operator caches (main + power probe) plus tap memos after this evaluation, MiB
+			// Stage S3 diagnostic visibility (empirical floor & depth null table status):
+			EmpiricalFloorMode empiricalFloorMode = EmpiricalFloorMode::Off;
+			double theoreticalFloorCodes = 0.0;
+			double empiricalFloorCodes[2] = { 0.0, 0.0 };
+			bool empiricalFloorValid[2] = { false, false };
+			bool empiricalFloorFallback = false;
+			bool nullTablesCalibrated = false;
+			BitDepthClass nullTableDepthClass = BitDepthClass::Unknown;
+			// SOTA #4 diagnostic visibility (false / 1.0 while staticPatchRank.enabled == false):
+			bool staticRankCliffDetected[2] = { false, false };
+			// SOTA #2-#5 raw statistics of this evaluation (owner 11-28: per-detector raw scores for the replay; diagnostic only,
+			// filled only while the detector is enabled, never read by a decision). Per axis [0] = H, [1] = V where it applies.
+			struct SotaRaw
+			{
+				bool nsrRan[2] = { false, false };
+				int nsrN[2] = { 0, 0 };              // candidate of the reported result (the hit, or the last evaluated)
+				int nsrVerdict[2] = { 0, 0 };        // NeuralSrVerdict
+				double nsrBicoherence[2] = { 0, 0 }, nsrEdgeToInteriorHf[2] = { 0, 0 }, nsrKurtosis[2] = { 0, 0 }, nsrDropExcess[2] = { 0, 0 };
+				bool intlBobRan = false, intlWeaveRan = false;
+				int intlKind = 0;                    // InterlacedKind of the reported result
+				double bobAxisVOverH = 0, bobHorizSnr = 0, weaveCombRatio = 0, weaveFlatToEdge = 0;
+				int weaveStride = 0;
+				bool rankValid[2] = { false, false };
+				int rankEffective[2] = { 0, 0 }, rankStaticFrames[2] = { 0, 0 };
+				double rankCliffRatio[2] = { 0, 0 }, rankTrailingShare[2] = { 0, 0 };
+				bool ewaRan = false;
+				int ewaVerdict = 0;
+				double ewaStat = 0, ewaSepLanczos3 = 0, ewaSepBicubic = 0, ewaMargin = 0;
+			};
+			SotaRaw sota;
+			double staticRankEstimatedRatio[2] = { 1.0, 1.0 };
 			AxisDetail axis[2];
 			double floorCodes = 0.0;     // active rounding floor passed to PowerProbe and ChainEvidence (unchanged)
 			double floorMeasured = std::numeric_limits<double>::quiet_NaN();   // GEM-083 (shadow): MeasuredFloorCodes; NaN when not computed or < 64 diffs
 		};
 		// Called on the thread that processes the evaluation (the worker; the caller in synchronous mode), after the evidence stage.
 		typedef std::function<void(const EvaluationDetail&)> EvaluationObserver;
+
+		struct ClassicalFreshInput
+		{
+			bool valid = false;
+			double ratioH = 1.0;
+			double ratioV = 1.0;
+			bool detailAbove = false;           // POSITIVE per-frame above-band measurement ONLY (never sticky tracker native!)
+			bool mixed = false;
+			bool subtitle = false;              // NOTE (Rule 4): not yet fed from SourceResolutionMonitor.cpp
+			bool inFade = false;                // NOTE (Rule 4): not yet fed from SourceResolutionMonitor.cpp
+			uint64_t frameSeq = 0;              // classical frame's own sequence (0 = unspecified)
+			int64_t timeUs = -1;                // classical frame's own source timestamp (< 0 = unspecified)
+			double analysisIntervalSec = 0.0;   // > 0: staleness cutoff is 2 * analysisIntervalSec
+			std::function<bool(double, double)> detailAboveAtRatio; // per-candidate Nyquist check (rx, ry)
+		};
 
 		class ChainEstimator
 		{
@@ -208,6 +384,12 @@ namespace SourceIdentity
 			void SetStreamKey(uint64_t key);
 			// The classical decision's ratios (1 = native) for the evidence log's disagreement flags.
 			void SetClassical(bool valid, double ratioH, double ratioV);
+			// Stage S2: fresh per-frame informative classical witness A reading (never sticky tracker state) for ChainJointLatch & ChainStepMark.
+			void SetClassicalFresh(const ClassicalFreshInput& in);
+			void SetClassicalFresh(bool valid, double ratioH, double ratioV, bool detailAbove = false,
+				bool mixed = false, bool subtitle = false, bool inFade = false);
+			// Stage S2: ABR rendition step event carrying boundary timestamp t0Us and signed ratioStep for ChainStepMark (inert unless stepMark.enabled).
+			void NoteAbrStepEvent(int64_t t0Us, double ratioStep, uint64_t seq);
 			// Free text for the evidence segments (input size, rate, bit depth, colour format, transfer).
 			void SetFormatInfo(const std::string& text);
 
@@ -217,6 +399,30 @@ namespace SourceIdentity
 			bool SafetyRules() const;
 			// R5 switch, default OFF: an ABR rendition step (NoteEvent AbrStep) drops an upscaled latch (E0: helps only after a rendition change).
 			void SetLatchAbrStepTrigger(bool on);
+			// ---- Stage S2 opt-in controls (all default OFF; applied cleanly at next start / epoch bump) -------------------------
+			void SetJointLatchSettings(const JointLatchSettings& s);
+#if defined(VP_SID_EVALUATION_BUILD)
+			// Evaluation builds only (tests, replay): a runtime joint-latch request that bypasses the measurement gate. Not compiled
+			// into the product.
+			void SetJointLatchSettingsForEvaluation(const JointLatchSettings& s);
+#endif
+			JointLatchSettings GetJointLatchSettings() const;
+			void SetStepMarkSettings(const StepMarkSettings& s);
+			StepMarkSettings GetStepMarkSettings() const;
+			void SetConventionDrivenProposals(bool on);
+			bool ConventionDrivenProposals() const;
+			void SetEdgeStatsSettings(const EdgeStatsSettings& s, bool empiricalFloor = false);
+			EdgeStatsSettings GetEdgeStatsSettings() const;
+			// ---- Stage S3 opt-in controls (all default OFF; applied cleanly at next start / epoch bump) -------------------------
+			void SetEmpiricalFloorMode(EmpiricalFloorMode m);
+			void SetEightBitPromotion(bool on);
+			void SetDepthNullTables(const DepthNullTableSet& tables, bool enable = true);
+			// ---- SOTA opt-in controls (default OFF; Original pathway forces OFF) -----------------------------------------------
+			void SetHdrNoiseSettings(const HdrNoiseSettings& s);
+			void SetNeuralSrSettings(const NeuralSrSettings& s);
+			void SetInterlacedSettings(const InterlacedSettings& s);
+			void SetStaticPatchRankSettings(const StaticPatchRankSettings& s);
+			void SetEwaJincSettings(const EwaJincSettings& s);
 			// N1: the count of latch releases by the no-cut CEILING (LatchEvent::ReleasedCeiling; zero while the rules are off). The monitor shows
 			// the native switch that follows one through its engage crossfade instead of the release fade. Any thread.
 			uint64_t LatchCeilingReleases() const;
@@ -227,7 +433,8 @@ namespace SourceIdentity
 			// Dump v4 (identity/SidDiagDump.h; written only while VP_SID_DUMP_V4_DIR is set, decision neutral): the file-name tag of this
 			// estimator's b_evals / b_sizes files (a new tag re-reads the variable and reopens the files at the next evaluation), and the
 			// caller's depth hint recorded on each row (coded = the decoded stream's bit depth, output = the delivered plane's; 0 = unknown).
-			// Any thread.
+			// Note: when useDepthNullTables or eightBitPromotion is enabled, `outputBits` also informs bit-depth-stratified null-table
+			// classification (N12 vs N10 via ClassifyBitDepthFromStep). Any thread.
 			void SetDiagnosticTag(const std::string& tag);
 			void SetDiagnosticDepths(int codedBits, int outputBits);
 

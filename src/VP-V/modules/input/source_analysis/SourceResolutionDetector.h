@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -202,6 +203,12 @@ namespace SourceResolution
 		// ... and its mean within this share of the range above black (a bar, a black frame).
 		double nearBlackShare = 0.05;
 		double barMinimumShare = 1.0 / 32.0;   // of the tile (8 px of a 256 px tile)
+		// SOTA #1 (default OFF): heteroscedastic HDR PQ/HLG perceptual quantization floor modeling.
+		// hdrTransfer: 0 = SDR (off), 1 = SMPTE ST 2084 PQ, 2 = ARIB STD-B67 HLG.
+		bool hdrPerceptualNoiseFloor = false;
+		int hdrTransfer = 0;
+		int hdrBitDepth = 10;
+		bool hdrLimitedRange = true;
 	};
 
 	// The monitor's tile placement (owner 2026-10-15; dense grid 2026-10-16): tiles of `tile` px
@@ -299,6 +306,9 @@ namespace SourceResolution
 		// log10 of the rounding noise's power per bin (step^2 / 12) at the picture's effective bit
 		// depth (the signal's when unknown): the floor a native reading's detail must stand above.
 		double quantisationFloor = -7.1;
+		// SOTA #1 diagnostic (SID fix M7): the HDR perceptual floor log10 power when TileInput::hdrPerceptualNoiseFloor computed one
+		// (NaN = not computed). It replaces quantisationFloor only once Gates::kHdrPerceptualFloorNullCalibrated (closed).
+		double hdrPerceptualFloor = std::numeric_limits<double>::quiet_NaN();
 		// The informative tiles' mean pixel spread relative to the range above black (0 = unknown):
 		// the level-aware native test applies to dark / low-contrast frames only.
 		double contrast = 0.0;
@@ -327,6 +337,50 @@ namespace SourceResolution
 	double DetailAbove(const FrameReading& frame, double ratio);
 	// ... and the above band's mean log10 power on the axis that gave the result (`level`).
 	double DetailAbove(const FrameReading& frame, double ratio, double* level);
+
+	// Stage S3 (EXP-8BIT SHOULD-2): dither-floor-aware DetailAbove diagnostics and helper.
+	// Distinguishes genuine high-frequency picture detail above `ratio`'s Nyquist from white
+	// quantization / TPDF dither noise (step^2 / 12 uniform, 2 * step^2 / 12 TPDF).
+	struct DitherDetailAboveInfo
+	{
+		bool valid = false;
+		bool atDitherFloor = false;
+		bool hasRealDetailAbove = false;
+		double floorPowerPerBin = 0.0;
+		double maxAbovePower = 0.0;
+		double rawDecades = 0.0;
+		double floorSubtractedDecades = 0.0;
+	};
+
+	double DitherAwareDetailAbove(
+		const FrameReading& frame,
+		double ratio,
+		bool tpdfDither = false,
+		DitherDetailAboveInfo* info = nullptr,
+		double measuredFloorPowerPerBin = 0.0);
+	// Physics-derived positive above-band detail check when Tracker::ReferenceDetail(ratio) is +infinity
+	// (e.g., chain-alone blind classical, Shadow after window clear, expired window, or R1 sub-harmonic).
+	// Requires above-band power to clear max(uniform, measured TPDF tail) floor, exceed quantisationFloor +
+	// nativeFloorDecades, and meet the conservative lower-bound spectral drop -2*log10(fAbove/fBelow) - detailMarginDecades
+	// (1-D line-averaged spectra yield ~1/f on an isotropic 1/f^2 natural image, so -2*log10(fAbove/fBelow) is
+	// ~0.27 decades looser at ratio 0.5, erring safely toward native).
+	bool PositiveDetailAboveNoRef(
+		const FrameReading& frame,
+		double ratio,
+		double detailMarginDecades = 0.07,
+		double nativeFloorDecades = 0.5);
+	// Physics-derived positive above-band detail check when Tracker::ReferenceDetail(ratio) is finite:
+	// requires DetailAbove >= refDetail + detailMarginDecades, the conservative lower-bound spectral drop
+	// (rawD >= -2*log10(fAbove/fBelow) - detailMarginDecades; 1-D line-averaged spectra yield ~1/f on an
+	// isotropic 1/f^2 natural image, so -2*log10(fAbove/fBelow) is ~0.27 decades looser at ratio 0.5,
+	// erring safely toward native), level >= quantisationFloor + nativeFloorDecades, and above-band power
+	// cleanly clearing max(uniform, measured TPDF tail) floor.
+	bool PositiveDetailAboveWithRef(
+		const FrameReading& frame,
+		double ratio,
+		double refDetail,
+		double detailMarginDecades = 0.07,
+		double nativeFloorDecades = 0.5);
 	// The frame's averaged mirror coherence at `ratio`, the weaker axis (0 when unknown).
 	double CoherenceAtRate(const FrameReading& frame, double ratio);
 	// The same measure on one tile's spectra (the mixed-screen guard). `axes`: 1 vertical,
@@ -498,6 +552,10 @@ namespace SourceResolution
 			double frameAlone = 0.8;
 			double frameAloneMargin = 0.5;
 			double frameFlashSeconds = 0.25;
+			// Stage S3 (EXP-8BIT SHOULD-2, default OFF): treat native-reading frames whose above-band
+			// FFT power sits within lineGateFactor^2 (2.25x) of max(uniform floor, measured white TPDF tail floor)
+			// as starved (no native detail), without assuming TPDF dither unconditionally on undithered frames.
+			bool ditherFloorDetailAbove = false;
 		};
 
 		// The rule both judges share: decorrelation against the shot's motion level.
@@ -583,6 +641,8 @@ namespace SourceResolution
 		unsigned long long DistributionUnavailableSteps() const { return distributionUnavailableSteps; }
 		// Native readings left out as within the rounding floor (latchFixes).
 		unsigned long long FloorStarved() const { return floorStarved; }
+		// Stage S3 (SHOULD-2): native readings left out because above-band power sat at the dither floor.
+		unsigned long long DitherFloorStarved() const { return ditherFloorStarved; }
 		double Candidate() const;                                // the window's evidence so far
 		// The window's median DetailAbove for frames reading `ratio`; +infinity when none.
 		double ReferenceDetail(double ratio) const;
@@ -610,7 +670,7 @@ namespace SourceResolution
 		double declared = 1.0;
 		double lastMean = -1.0, lastSignature = 0.0, lastSeconds = -1.0, evidence = 0.0;
 		bool haveLast = false;
-		unsigned long long shot = 0, cuts = 0, discontinuities = 0, starved = 0, floorStarved = 0;
+		unsigned long long shot = 0, cuts = 0, discontinuities = 0, starved = 0, floorStarved = 0, ditherFloorStarved = 0;
 		bool chainContradictsNative = false;     // N2: see SetChainContradictsNative
 		unsigned long long chainHeld = 0;
 		// latchFixes: the last frame whose shape could be judged (the cut test compares across black).
