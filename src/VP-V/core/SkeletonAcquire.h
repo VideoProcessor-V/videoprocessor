@@ -563,13 +563,14 @@ public:
         if (!hasConditionalAhead_.load(std::memory_order_acquire))
             return false;
         std::lock_guard<std::mutex> g(mutex_);
-        for (const auto& kv : MergedOwnersLocked()) {
-            if (kv.second->aheadDepth == 0)
-                continue;
-            if (!kv.second->aheadActive || kv.second->aheadActive(host_))
-                return true;
-        }
-        return false;
+        bool found = false;
+        ForEachMergedOwnerLocked([this, &found](uint32_t, const OwnerFill& f) {
+            if (found || f.aheadDepth == 0)
+                return;
+            if (!f.aheadActive || f.aheadActive(host_))
+                found = true;
+        });
+        return found;
     }
     // The kAheadNeed term's input: every registered fill (lane fill shadowing a module's) declaring an ahead depth > 0, ordered
     // by owner key. Empty = no consumer (aheadCompute stays 0 / NoConsumer upstream).
@@ -778,10 +779,33 @@ private:
     // unchanged; the owner's edge is never above it, so this only ever serves frames the owner's own spots would still hold.
     bool ReleasedForOwnerLocked(uint64_t seq, const OwnerFill* ow) const;
     const OwnerFill* OwnerLocked(uint32_t k) const;
-    // Every registered owner fill, ordered by owner key; the bound lane's fill shadows a module registration with the same key
-    // (the same precedence as OwnerLocked). The one merge used by AheadNeedLocked, DeclaredFillHistory and ActiveAheadDemands.
-    // Caller holds mutex_.
-    std::map<uint32_t, const OwnerFill*> MergedOwnersLocked() const;
+    // COR-11: zero-alloc two-pointer merge over sorted owners_ and laneOwners_ in ascending key order; the bound lane's
+    // fill shadows a module registration with the same key (same precedence as OwnerLocked). Caller holds mutex_.
+    template <class Fn>
+    void ForEachMergedOwnerLocked(Fn&& fn) const
+    {
+        auto o = owners_.begin();
+        auto l = laneOwners_.begin();
+        const auto oEnd = owners_.end();
+        const auto lEnd = laneOwners_.end();
+        while (o != oEnd && l != lEnd) {
+            if (o->first < l->first) {
+                fn(o->first, o->second);
+                ++o;
+            } else if (l->first < o->first) {
+                fn(l->first, l->second);
+                ++l;
+            } else {
+                fn(l->first, l->second);   // equal key: bound lane shadows module registration
+                ++o;
+                ++l;
+            }
+        }
+        for (; o != oEnd; ++o)
+            fn(o->first, o->second);
+        for (; l != lEnd; ++l)
+            fn(l->first, l->second);
+    }
     bool OnRenderThreadLocked() const
     {
         return renderThread_ == std::thread::id() || renderThread_ == std::this_thread::get_id();
@@ -808,6 +832,8 @@ private:
     template <class Pred>
     void ReleaseIfLocked(Pred pred, std::vector<std::shared_ptr<Entry>>& drop)
     {
+        bool haveDone = false;
+        uint64_t done = 0u;
         for (auto it = memo_.begin(); it != memo_.end();) {
             Entry& e = *it->second;
             if (!pred(e)) {
@@ -822,10 +848,18 @@ private:
                 cpuBytes_ -= e.bytes.size();
             e.reserved = 0;
             e.orphaned = true;
-            if (e.gpuForm && e.state == Entry::Ready && e.readFence > (fenceCompleted_ ? fenceCompleted_() : 0u))
-                retired_.push_back(it->second);
-            else
+            if (e.gpuForm && e.state == Entry::Ready) {
+                if (!haveDone) {
+                    done = fenceCompleted_ ? fenceCompleted_() : 0u;
+                    haveDone = true;
+                }
+                if (e.readFence > done)
+                    retired_.push_back(it->second);
+                else
+                    drop.push_back(it->second);
+            } else {
                 drop.push_back(it->second);
+            }
             it = memo_.erase(it);
         }
     }

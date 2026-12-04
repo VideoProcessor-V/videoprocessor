@@ -136,7 +136,7 @@ namespace Vpv
 			mutable std::mutex hostsMutex_;
 			std::map<const void*, HostState> hosts_;
 			std::atomic<uint32_t> pathwayRefusals_{ 0 };
-			HostSlots<PathwayFact> pathway_;   // PHASE 1: the per-host Original fact (lock-free readers on the frame paths)
+			HostAtomicWordSlots<16> pathway_;   // PHASE 1 / COR-10: packed {fixBits:0..31, fixPublished:32, original:33} (lock-free readers, zero shared_ptr spinlock)
 		};
 
 		// Registers the hub with the hook layer exactly once (idempotent). Called by the

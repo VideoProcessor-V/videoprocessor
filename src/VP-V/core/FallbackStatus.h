@@ -1,6 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstring>
 #include <mutex>
 #include <set>
 #include <string>
@@ -68,12 +71,15 @@ namespace FallbackStatus
 					}
 				if (!found)
 					entries.push_back({ id, reason });
+				entryCount_.store(entries.size(), std::memory_order_release);
 			}
 			VpEvent::Emit(VpEvent::Kind::fallback, { { "state", "engaged" }, { "id", id }, { "reason", reason } });
 			return true;
 		}
 		bool Release(const std::string& id)
 		{
+			if (entryCount_.load(std::memory_order_acquire) == 0)
+				return false;
 			std::string reason;
 			{
 				std::lock_guard<std::mutex> guard(mutex);
@@ -82,33 +88,88 @@ namespace FallbackStatus
 					return false;
 				reason = it->reason;
 				entries.erase(it);
+				entryCount_.store(entries.size(), std::memory_order_release);
 			}
 			VpEvent::Emit(VpEvent::Kind::fallback, { { "state", "released" }, { "id", id }, { "reason", reason } });
 			return true;
 		}
+		bool Release(const char* id)
+		{
+			if (!id || entryCount_.load(std::memory_order_acquire) == 0)
+				return false;
+			std::string releasedId;
+			std::string reason;
+			{
+				std::lock_guard<std::mutex> guard(mutex);
+				const auto it = std::find_if(entries.begin(), entries.end(), [&](const Entry& e) { return e.id == id; });
+				if (it == entries.end())
+					return false;
+				releasedId = it->id;
+				reason = it->reason;
+				entries.erase(it);
+				entryCount_.store(entries.size(), std::memory_order_release);
+			}
+			VpEvent::Emit(VpEvent::Kind::fallback, { { "state", "released" }, { "id", releasedId }, { "reason", reason } });
+			return true;
+		}
 		bool Engaged(const std::string& id) const
 		{
+			if (entryCount_.load(std::memory_order_acquire) == 0)
+				return false;
 			std::lock_guard<std::mutex> guard(mutex);
 			return std::any_of(entries.begin(), entries.end(), [&](const Entry& e) { return e.id == id; });
 		}
-		std::vector<Entry> Entries() const {
+		bool Engaged(const char* id) const
+		{
+			if (!id || entryCount_.load(std::memory_order_acquire) == 0)
+				return false;
+			std::lock_guard<std::mutex> guard(mutex);
+			return std::any_of(entries.begin(), entries.end(), [&](const Entry& e) { return e.id == id; });
+		}
+		std::vector<Entry> Entries() const
+		{
+			if (entryCount_.load(std::memory_order_acquire) == 0)
+				return std::vector<Entry>();
 			std::lock_guard<std::mutex> guard(mutex);
 			return entries;
 		}
-		void EntriesInto(std::vector<Entry>& out) const {
+		void EntriesInto(std::vector<Entry>& out) const
+		{
+			if (entryCount_.load(std::memory_order_acquire) == 0)
+			{
+				out.clear();
+				return;
+			}
 			std::lock_guard<std::mutex> guard(mutex);
 			out.assign(entries.begin(), entries.end());
 		}
-		std::string Heading() const { return Format(Entries()); }
+		std::string Heading() const
+		{
+			if (entryCount_.load(std::memory_order_acquire) == 0)
+			{
+				std::string text;
+				text.reserve(std::strlen(kHeading) + std::strlen(kNone));
+				text.append(kHeading);
+				text.append(kNone);
+				return text;
+			}
+			return Format(Entries());
+		}
+		bool Empty() const
+		{
+			return entryCount_.load(std::memory_order_acquire) == 0;
+		}
 		void Clear()
 		{
 			std::lock_guard<std::mutex> guard(mutex);
 			entries.clear();
+			entryCount_.store(entries.size(), std::memory_order_release);
 		}
 
 	private:
 		mutable std::mutex mutex;
 		std::vector<Entry> entries;
+		std::atomic<size_t> entryCount_{ 0 };
 	};
 
 	// The GUI side: each fallback id is announced once per session (a brief transient notice),

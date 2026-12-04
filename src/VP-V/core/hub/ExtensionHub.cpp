@@ -8,7 +8,9 @@
 #include <VP-V/modules/motion/consumers/DejudderAhead.h>
 #include <VP-V/segments/CoreSegmentCaches.h>
 
+#include <array>
 #include <atomic>
+#include <mutex>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -44,6 +46,12 @@ namespace Vpv
 			// static initialisation of this object file, which is compiled into every binary that has the hub.
 			void* QueryThisHub(const char* iid) { return ExtensionHub::Instance().Query(iid); }
 			const bool kQuerySlotInstalled = (QuerySlot().store(&QueryThisHub, std::memory_order_release), true);
+
+			// COR-10: packed 64-bit pathway word layout: bits 0..31 = fixBits, bit 32 = fixPublished, bit 33 = original.
+			constexpr uint64_t kPathwayFixBitsMask = 0xFFFFFFFFull;
+			constexpr uint64_t kPathwayFixPublishedBit = uint64_t(1) << 32;
+			constexpr uint64_t kPathwayOriginalBit = uint64_t(1) << 33;
+			constexpr uint64_t kPathwayFixMask = kPathwayFixBitsMask | kPathwayFixPublishedBit;
 		}
 
 		// A throwing module never stops the modules after it; the fault is reported with its name.
@@ -78,35 +86,26 @@ namespace Vpv
 				std::lock_guard<std::mutex> lock(hostsMutex_);
 				hosts_.clear();
 			}
-			std::vector<const void*> keys;
-			pathway_.ForEach([&](const void* key, const std::shared_ptr<PathwayFact>&) { keys.push_back(key); });
-			for (const void* key : keys)
-				pathway_.Remove(key, true);
+			pathway_.Clear();
 			pathwayRefusals_.store(0, std::memory_order_relaxed);
 		}
 
 		bool ExtensionHub::OriginalPathway(const void* host) const
 		{
-			const std::shared_ptr<PathwayFact> fact = pathway_.Find(host);
-			return fact && fact->original.load(std::memory_order_acquire);
+			uint64_t word = 0;
+			return pathway_.Read(host, word) && (word & kPathwayOriginalBit) != 0u;
 		}
 
 		bool ExtensionHub::NoteOriginalPathway(const void* host, bool original)
 		{
 			if (!host)
 				return false;
-			if (const std::shared_ptr<PathwayFact> fact = pathway_.Find(host))
-			{
-				fact->original.store(original, std::memory_order_release);
-				return true;
-			}
-			std::shared_ptr<PathwayFact> fact = std::make_shared<PathwayFact>();
-			fact->host = host;
-			fact->original.store(original, std::memory_order_release);
 			// False only when the 16-host slot table is full (hosts leave it at GpuReleased / Shutdown, so one
 			// renderer never fills it). The hub has no log sink of its own (DebugLog.h brings Windows.h min/max
 			// into this translation unit); the caller reads the result and the gate tests pin it to true.
-			return pathway_.Put(host, fact);
+			return pathway_.UpsertTransform(host, [original](uint64_t cur, bool) {
+				return original ? (cur | kPathwayOriginalBit) : (cur & ~kPathwayOriginalBit);
+			});
 		}
 
 		size_t ExtensionHub::LiveHostCount() const
@@ -125,31 +124,26 @@ namespace Vpv
 		{
 			if (!host)
 				return false;
-			std::shared_ptr<PathwayFact> fact = pathway_.Find(host);
-			if (!fact)
+			// False = the 16-host slot table is full. Writers serialize inside HostAtomicWordSlots::UpsertTransform.
+			// Counted (PathwayRefusals) and surfaced by the caller (CoreSegments.inl EngageFallback); the capture /
+			// file threads then keep their switches as built.
+			const bool ok = pathway_.UpsertTransform(host, [bits](uint64_t cur, bool) {
+				return (cur & ~kPathwayFixMask) | kPathwayFixPublishedBit | static_cast<uint64_t>(bits);
+			});
+			if (!ok)
 			{
-				fact = std::make_shared<PathwayFact>();
-				fact->host = host;
-				// False = the 16-host slot table is full. Writers are the render thread only (UpdatePipelineSlots and the
-				// SettingsApplied fan-out, serialised), so there is no racing Put. Counted (PathwayRefusals) and surfaced by the
-				// caller (CoreSegments.inl EngageFallback); the capture / file threads then keep their switches as built.
-				if (!pathway_.Put(host, fact))
-				{
-					pathwayRefusals_.fetch_add(1, std::memory_order_relaxed);
-					return false;
-				}
+				pathwayRefusals_.fetch_add(1, std::memory_order_relaxed);
+				return false;
 			}
-			fact->fixBits.store(bits, std::memory_order_relaxed);
-			fact->fixPublished.store(true, std::memory_order_release);
 			return true;
 		}
 
 		bool ExtensionHub::FixSwitchBits(const void* host, uint32_t& bits) const
 		{
-			const std::shared_ptr<PathwayFact> fact = pathway_.Find(host);
-			if (!fact || !fact->fixPublished.load(std::memory_order_acquire))
+			uint64_t word = 0;
+			if (!pathway_.Read(host, word) || (word & kPathwayFixPublishedBit) == 0u)
 				return false;
-			bits = fact->fixBits.load(std::memory_order_relaxed);
+			bits = static_cast<uint32_t>(word & kPathwayFixBitsMask);
 			return true;
 		}
 
@@ -191,7 +185,7 @@ namespace Vpv
 					std::lock_guard<std::mutex> lock(hostsMutex_);
 					hosts_.erase(f.host);
 				}
-				pathway_.Remove(f.host, true);
+				pathway_.Remove(f.host);
 				ForgetCurrentFrame(f.host);   // L-CORE: a renderer recreated at this address starts with no frame
 			}
 		}
@@ -241,19 +235,198 @@ namespace Vpv
 		// ---- L-CORE: the current render frame (CurrentFrame.h) ----------------------------------------------------------
 		namespace
 		{
-			// One host's record. Written by its render thread only; read by any thread through a sequence word (odd = writing).
-			struct FrameFact
+			// COR-10: fixed 16-slot inline seqlock table (zero shared_ptr, zero global _Shared_ptr_spin_lock, zero heap alloc).
+			// Each slot's `version` is both a seqlock (even = quiescent, odd = writing) and an exclusive per-slot writer lock
+			// (CAS even -> odd). Key claim/release serialize under `claimMutex_` (rare lifecycle events only); steady-state
+			// Record() hits the existing slot lock-free wrt claimMutex_, and Read() is 100% lock-free across all threads.
+			class CurrentFrameTable
 			{
-				explicit FrameFact(const void* h) : host(h) {}
-				const void* host;
-				std::atomic<uint64_t> version{ 0 };
-				std::atomic<int64_t> seq{ -1 }, nextSeq{ -1 }, generation{ 0 };
-				std::atomic<int> phase{ 0 };
-				std::atomic<uint64_t> serial{ 0 };
+			public:
+				static constexpr size_t kSlots = 16;
+				static constexpr int kMaxReadAttempts = 64;   // existing retry bound (never return a torn frame)
+
+				CurrentFrame Read(const void* host) const
+				{
+					if (!host)
+						return CurrentFrame();
+					for (int attempt = 0; attempt < kMaxReadAttempts; ++attempt)
+					{
+						bool sawTransient = false;
+						for (const FrameSlot& s : slots_)
+						{
+							const uint64_t v0 = s.version.load(std::memory_order_acquire);
+							if ((v0 & 1u) != 0u)
+							{
+								sawTransient = true;
+								continue;
+							}
+							const void* const h = s.host.load(std::memory_order_relaxed);
+							if (h != host)
+							{
+								std::atomic_thread_fence(std::memory_order_acquire);
+								if (s.version.load(std::memory_order_relaxed) != v0)
+									sawTransient = true;
+								continue;
+							}
+							CurrentFrame out;
+							out.host = host;
+							out.seq = s.seq.load(std::memory_order_relaxed);
+							out.nextSeq = s.nextSeq.load(std::memory_order_relaxed);
+							out.generation = s.generation.load(std::memory_order_relaxed);
+							out.phase = static_cast<RE::FramePhase>(s.phase.load(std::memory_order_relaxed));
+							out.serial = s.serial.load(std::memory_order_relaxed);
+							std::atomic_thread_fence(std::memory_order_acquire);
+							if (s.version.load(std::memory_order_relaxed) == v0)
+								return out;
+							sawTransient = true;
+						}
+						if (!sawTransient)
+							return CurrentFrame();
+						std::this_thread::yield();
+					}
+					return CurrentFrame();   // a writer kept the record busy: no frame rather than a torn one
+				}
+
+				void Record(const RE::FrameContext& c, CurrentFrame& t)
+				{
+					const bool begin = c.phase == RE::FramePhase::Begin;
+					const bool sameHost = t.host == c.host;
+					auto updateSticky = [&](uint64_t slotSerial) {
+						uint64_t serial = sameHost ? t.serial : slotSerial;
+						if (begin)
+							++serial;
+						t.host = c.host;
+						t.seq = c.seq;
+						t.phase = c.phase;
+						t.serial = serial;
+						if (begin)
+							t.nextSeq = -1;
+						else if (c.nextSeq >= 0)
+							t.nextSeq = c.nextSeq;
+						if (!begin)
+							t.generation = c.generation;
+						else if (!sameHost)
+							t.generation = 0;
+					};
+					auto writeFields = [](FrameSlot& s, const CurrentFrame& f) {
+						s.seq.store(f.seq, std::memory_order_relaxed);
+						s.nextSeq.store(f.nextSeq, std::memory_order_relaxed);
+						s.generation.store(f.generation, std::memory_order_relaxed);
+						s.phase.store(static_cast<int>(f.phase), std::memory_order_relaxed);
+						s.serial.store(f.serial, std::memory_order_relaxed);
+					};
+
+					// Fast path: host already has a slot (zero claimMutex_, zero allocation).
+					for (FrameSlot& s : slots_)
+					{
+						if (s.host.load(std::memory_order_acquire) != c.host)
+							continue;
+						const uint64_t oddV = LockSlot(s);
+						if (s.host.load(std::memory_order_relaxed) == c.host)
+						{
+							updateSticky(s.serial.load(std::memory_order_relaxed));
+							writeFields(s, t);
+							UnlockSlot(s, oddV);
+							return;
+						}
+						// Concurrent Forget() released this slot before LockSlot completed; release cleanly and fall through.
+						UnlockSlot(s, oddV);
+						break;
+					}
+
+					// Slow path: first frame of a host (or concurrent re-claim); serialize slot claim with Forget().
+					std::lock_guard<std::mutex> lock(claimMutex_);
+					for (FrameSlot& s : slots_)
+					{
+						if (s.host.load(std::memory_order_relaxed) == c.host)
+						{
+							const uint64_t oddV = LockSlot(s);
+							updateSticky(s.serial.load(std::memory_order_relaxed));
+							writeFields(s, t);
+							UnlockSlot(s, oddV);
+							return;
+						}
+					}
+					for (FrameSlot& s : slots_)
+					{
+						if (s.host.load(std::memory_order_relaxed) == nullptr)
+						{
+							const uint64_t oddV = LockSlot(s);
+							updateSticky(0u);
+							writeFields(s, t);
+							s.host.store(c.host, std::memory_order_relaxed);
+							UnlockSlot(s, oddV);
+							return;
+						}
+					}
+					// Table is full (16 hosts): thread-local record only (matches previous HostSlots behavior).
+					updateSticky(0u);
+				}
+
+				void Forget(const void* host)
+				{
+					if (!host)
+						return;
+					std::lock_guard<std::mutex> lock(claimMutex_);
+					for (FrameSlot& s : slots_)
+					{
+						if (s.host.load(std::memory_order_relaxed) == host)
+						{
+							const uint64_t oddV = LockSlot(s);
+							s.host.store(nullptr, std::memory_order_relaxed);
+							s.seq.store(-1, std::memory_order_relaxed);
+							s.nextSeq.store(-1, std::memory_order_relaxed);
+							s.generation.store(0, std::memory_order_relaxed);
+							s.phase.store(0, std::memory_order_relaxed);
+							s.serial.store(0u, std::memory_order_relaxed);
+							UnlockSlot(s, oddV);
+							return;
+						}
+					}
+				}
+
+			private:
+				struct FrameSlot
+				{
+					std::atomic<uint64_t> version{ 0 };   // even = quiescent, odd = exclusively locked by 1 writer
+					std::atomic<const void*> host{ nullptr };
+					std::atomic<int64_t> seq{ -1 };
+					std::atomic<int64_t> nextSeq{ -1 };
+					std::atomic<int64_t> generation{ 0 };
+					std::atomic<int> phase{ 0 };
+					std::atomic<uint64_t> serial{ 0 };
+				};
+
+				static uint64_t LockSlot(FrameSlot& s)
+				{
+					for (;;)
+					{
+						uint64_t v = s.version.load(std::memory_order_acquire);
+						if ((v & 1u) != 0u)
+						{
+							std::this_thread::yield();
+							continue;
+						}
+						if (s.version.compare_exchange_weak(v, v + 1u, std::memory_order_acq_rel, std::memory_order_relaxed))
+						{
+							std::atomic_thread_fence(std::memory_order_release);
+							return v + 1u;
+						}
+					}
+				}
+
+				static void UnlockSlot(FrameSlot& s, uint64_t oddVersion)
+				{
+					s.version.store(oddVersion + 1u, std::memory_order_release);
+				}
+
+				std::mutex claimMutex_;
+				std::array<FrameSlot, kSlots> slots_;
 			};
-			HostSlots<FrameFact>& Frames()
+
+			CurrentFrameTable& Frames()
 			{
-				static HostSlots<FrameFact>* frames = new HostSlots<FrameFact>();
+				static CurrentFrameTable* frames = new CurrentFrameTable();
 				return *frames;
 			}
 			CurrentFrame& Sticky()
@@ -267,78 +440,21 @@ namespace Vpv
 
 		CurrentFrame CurrentFrameOf(const void* host)
 		{
-			CurrentFrame out;
-			const std::shared_ptr<FrameFact> f = Frames().Find(host);
-			if (!f)
-				return out;
-			for (int attempt = 0; attempt < 64; ++attempt)
-			{
-				const uint64_t v0 = f->version.load(std::memory_order_acquire);
-				if (v0 & 1u)
-				{
-					std::this_thread::yield();
-					continue;
-				}
-				out.host = host;
-				out.seq = f->seq.load(std::memory_order_relaxed);
-				out.nextSeq = f->nextSeq.load(std::memory_order_relaxed);
-				out.generation = f->generation.load(std::memory_order_relaxed);
-				out.phase = static_cast<RE::FramePhase>(f->phase.load(std::memory_order_relaxed));
-				out.serial = f->serial.load(std::memory_order_relaxed);
-				std::atomic_thread_fence(std::memory_order_acquire);
-				if (f->version.load(std::memory_order_relaxed) == v0)
-					return out;
-			}
-			return CurrentFrame();   // a writer kept the record busy: no frame rather than a torn one
+			return Frames().Read(host);
 		}
 
 		void RecordCurrentFrame(const RE::FrameContext& c)
 		{
 			if (!c.host || c.seq < 0 || !PhaseRecordsCurrentFrame(c.phase))
 				return;
-			CurrentFrame& t = Sticky();
-			const bool begin = c.phase == RE::FramePhase::Begin;
-			const bool sameHost = t.host == c.host;
-			std::shared_ptr<FrameFact> f = Frames().Find(c.host);
-			if (!f)
-			{
-				f = std::make_shared<FrameFact>(c.host);
-				if (!Frames().Put(c.host, f))
-					f = Frames().Find(c.host);   // another thread put it first, or the table is full (null: thread record only)
-			}
-			uint64_t serial = sameHost ? t.serial : (f ? f->serial.load(std::memory_order_relaxed) : 0u);
-			if (begin)
-				++serial;
-			t.host = c.host;
-			t.seq = c.seq;
-			t.phase = c.phase;
-			t.serial = serial;
-			if (begin)
-				t.nextSeq = -1;
-			else if (c.nextSeq >= 0)
-				t.nextSeq = c.nextSeq;
-			if (!begin)
-				t.generation = c.generation;
-			else if (!sameHost)
-				t.generation = 0;
-			if (!f)
-				return;
-			const uint64_t v = f->version.load(std::memory_order_relaxed);
-			f->version.store(v + 1u, std::memory_order_relaxed);
-			std::atomic_thread_fence(std::memory_order_release);
-			f->seq.store(t.seq, std::memory_order_relaxed);
-			f->nextSeq.store(t.nextSeq, std::memory_order_relaxed);
-			f->generation.store(t.generation, std::memory_order_relaxed);
-			f->phase.store(static_cast<int>(t.phase), std::memory_order_relaxed);
-			f->serial.store(t.serial, std::memory_order_relaxed);
-			f->version.store(v + 2u, std::memory_order_release);
+			Frames().Record(c, Sticky());
 		}
 
 		void ForgetCurrentFrame(const void* host)
 		{
 			if (!host)
 				return;
-			Frames().Remove(host, true);
+			Frames().Forget(host);
 			if (Sticky().host == host)
 				Sticky() = CurrentFrame();
 		}
