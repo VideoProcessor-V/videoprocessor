@@ -379,9 +379,11 @@ namespace TdV2
 		bool driftReducedSearchUsed = false;        // TD-U5: true when seeded local block search measured kDrift ("drift: reduced")
 		EmpiricalOwnErrorPrior empiricalOwnError;   // TD-U1 A2e per-band x activity-class own-error prior U_j(class)
 		AlignedSharpnessSummary alignedSharpness;   // TD-U1 motion-aligned relative sharpness r_t (abstaining focus cells)
-		// Plan 6.6 / CHR-HIGH-3 / RED-BUG-5: Exported post-gate luma cell weights [band][ref][cell] + explicit per-slot RefRole
-		// aligned directly with ChromaProcessInput::lumaCellWeights so callers pass `&lumaRes.lumaCellWeights` cleanly.
+		// Plan 6.6 / CHR-HIGH-3 / RED-BUG-5 / SC-12: Exported post-gate luma cell weights & diagonal covariances
+		// [band][ref][cell] + explicit per-slot RefRole aligned directly with ChromaProcessInput::lumaCellWeights /
+		// ChromaProcessInput::lumaCellDiagC so callers pass `&lumaRes.lumaCellWeights` / `&lumaRes.lumaCellDiagC` cleanly.
 		std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> lumaCellWeights;
+		std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> lumaCellDiagC;
 		RefRole lumaRefRoles[kMaxBlendRefs] = {};
 		int lumaActiveRefCount = 0;
 

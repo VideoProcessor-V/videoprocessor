@@ -3066,6 +3066,7 @@ namespace TdV2
 			return (b == 0) ? bp.L : ((b == 1) ? bp.M : bp.H);
 		};
 
+		std::vector<uint8_t> guardViolatedCell(numCells, 0u);
 		auto fuseCodedPlane = [&](
 			bool isCb,
 			const TdV2Plane& codedRec,
@@ -3161,9 +3162,9 @@ namespace TdV2
 			// Plan 6.6 / CHR-HIGH-3 (`chromaReuseLumaWeights`):
 			// Strictly map each chroma ref k to the matching luma RefRole (never blind index k!).
 			const bool reuseLumaW = cfg_.chromaReuseLumaWeights && in.lumaCellWeights != nullptr;
+			int lumaSlotForChroma[kMaxBlendRefs] = { -1, -1, -1, -1 };
 			if (reuseLumaW)
 			{
-				int lumaSlotForChroma[kMaxBlendRefs] = { -1, -1, -1, -1 };
 				const int lumaK = (in.lumaRefRoles != nullptr && in.lumaActiveRefCount > 0)
 					? (std::min)(in.lumaActiveRefCount, kMaxBlendRefs)
 					: kMaxBlendRefs;
@@ -4004,6 +4005,32 @@ namespace TdV2
 				}
 			}
 
+			// Audit A-1 / SC-12 lean luma-reuse CPU/GPU parity: when enableLeanChromaLumaReuse && in.lumaCellDiagC != nullptr,
+			// map Luma's role-matched cellDiagC[b][lk] and step-prior band variance 1:1 with GPU TD_CH_LEAN_REUSE!
+			if (reuseLumaW && cfg_.enableLeanChromaLumaReuse && in.lumaCellDiagC != nullptr)
+			{
+				for (int b = 0; b < 3; ++b)
+				{
+					for (size_t ci = 0; ci < numCells; ++ci)
+					{
+						const double sc = cellStepScales[ci];
+						cellOwnErrU[b][ci] = a2Stats.valid ? (a2Stats.totalVar * sc * sc * bandTransfer[b]) : 0.0;
+					}
+					for (int k = 0; k < K; ++k)
+					{
+						const int lk = lumaSlotForChroma[k];
+						if (lk < 0 || lk >= kMaxBlendRefs)
+							continue;
+						const auto& srcD = (*in.lumaCellDiagC)[b][lk];
+						if (srcD.size() == numCells)
+						{
+							for (size_t ci = 0; ci < numCells; ++ci)
+								cellDiagC[b][k][ci] = srcD[ci];
+						}
+					}
+				}
+			}
+
 			// Q5(b) integration: exclude crushed-black zero-energy flat blocks strictly by measured fine-band
 			// energy (never code value, preserving BTB/WTW) when aggregating blind unsplit NLF diagnostics.
 			if (!splitActive && !blindCellEnergies.empty())
@@ -4354,7 +4381,12 @@ namespace TdV2
 					const auto gDec = TdGuardPort::Evaluate(targetFineE, effOutFineE, standIns);
 					if (gDec.violated && gDec.addBackFraction > 0.0)
 					{
-						++res.guardViolationCells;
+						// Audit A-3: count unique violated luma-grid cells (Cb || Cr) 1:1 with GPU TdV2ChromaGpuEngine.
+						if (guardViolatedCell[cIdx] == 0u)
+						{
+							guardViolatedCell[cIdx] = 1u;
+							++res.guardViolationCells;
+						}
 						cellAddBackFrac[cIdx] = gDec.addBackFraction;
 						anyGuardViolated = true;
 					}

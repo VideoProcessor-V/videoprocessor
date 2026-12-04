@@ -174,10 +174,14 @@ namespace FaceMask
 			state = Absence::NoRuntime;
 			try
 			{
-				if (!runtime)
+				if (cfg.backend != Backend::Cpu && !directMl)
 				{
 					// DirectML.dll first, from the same directory, so ORT binds the redistributable rather than a system copy.
+					// Decoupled from !runtime so Cpu -> DirectMl re-open on the same Detector loads DirectML cleanly (Audit A-5).
 					directMl = LoadLibraryExW((dir + L"\\DirectML.dll").c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+				}
+				if (!runtime)
+				{
 					runtime = LoadLibraryExW((dir + L"\\onnxruntime.dll").c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 				}
 				if (!runtime) throw std::runtime_error("onnxruntime.dll not found in " + Narrow(dir));

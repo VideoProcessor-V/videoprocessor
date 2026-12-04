@@ -1957,18 +1957,19 @@ namespace CameraModel
 									const std::vector<Sample>& own = winnerLarger ? sa : sb;
 									const std::vector<Sample>& other = winnerLarger ? sb : sa;
 									// Check for a genuine resolvable third competing motion outside {la, lb} before accepting.
+									// Audit A-2: scan cands, bandCands (when !searchCompetitor && bendOnly cleared cands),
+									// and IRLS-refined bestP (when haveBest) so a 3rd motion band is never missed.
 									int thirdSup = 0;
 									const int ownCount = static_cast<int>(own.size());
 									const bool affA2 = AffineRow(la), affB2 = AffineRow(lb);
-									for (size_t k = 0; k < cands.size(); ++k)
+									auto evalThird = [&](const Params& cp)
 									{
-										const Params& cp = cands[k];
 										const double dA = MaxCornerDifference(cp, la, f.pic) * f.diag;
 										const double dB = MaxCornerDifference(cp, lb, f.pic) * f.diag;
 										if (dA <= f.absThr || dB <= f.absThr)
-											continue;
+											return;
 										if (competitorSeparationPx > 0 && (dA <= competitorSeparationPx || dB <= competitorSeparationPx))
-											continue;
+											return;
 										int sup = 0, ov = 0;
 										double dep3 = 0.0, band3 = 0.0;
 										const bool cAff = AffineRow(cp);
@@ -1996,7 +1997,13 @@ namespace CameraModel
 										const int ex3 = sup - ov;
 										if (sup > 0 && ov * 2 < sup && ex3 > 0 && dep3 > band3 && ex3 > thirdSup)
 											thirdSup = ex3;
-									}
+									};
+									for (size_t k = 0; k < cands.size(); ++k)
+										evalThird(cands[k]);
+									for (size_t k = 0; k < bandCands.size(); ++k)
+										evalThird(bandCands[k]);
+									if (haveBest)
+										evalThird(bestP);
 									const double thirdRatio = ownCount > 0 ? static_cast<double>(thirdSup) / ownCount : 1.0;
 									const double thirdAmb = 1.0 - RampMath::Clamp01<double>(thirdRatio / 0.5);
 									Params cam = winnerLarger ? cdA.model : lb;

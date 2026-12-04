@@ -3715,13 +3715,19 @@ namespace TdV2
 			{
 				res.lumaRefRoles[k] = refs[static_cast<size_t>(k)].role;
 				for (int b = 0; b < 3; ++b)
+				{
 					res.lumaCellWeights[b][k] = cellW[b][k];
+					res.lumaCellDiagC[b][k] = cellDiagC[b][k];
+				}
 			}
 			else
 			{
 				res.lumaRefRoles[k] = RefRole::PrevPeak;
 				for (int b = 0; b < 3; ++b)
+				{
 					res.lumaCellWeights[b][k].assign(numCells, 0.0);
+					res.lumaCellDiagC[b][k].assign(numCells, 0.0);
+				}
 			}
 		}
 
