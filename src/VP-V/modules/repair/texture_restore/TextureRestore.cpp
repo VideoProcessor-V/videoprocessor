@@ -779,7 +779,7 @@ if (p.x < sz.x && p.y < sz.y) {
 				fromLaneQ6Out = laneQ6;
 				return true;
 			};
-			const double laneScale = (std::max)(1.0, static_cast<double>(RegionEvidence::BlockSizeFor(h)) / 16.0);
+			const double laneScale = static_cast<double>(RegionEvidence::BlockSizeFor(h)) / 16.0;
 			if (params.memo->LaneBound() && tryScale(laneScale))
 				return true;
 			if (tryScale(scale))
