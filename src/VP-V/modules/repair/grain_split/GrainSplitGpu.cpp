@@ -3,7 +3,9 @@
 //
 // repair.grain_split GPU passes (GrainSplitGpu.h). Mirrors GrainSplit::Compute (GrainSplit.h), the v3 law (refs/116 s6):
 // the two low bands at half resolution and the full-resolution work in shared-memory tiles, the pass structure of
-// texture_restore (TextureRestore.cpp: HALF / LOWH / LOWV / STATS / GRAIN / APPLY). No full-resolution intermediates.
+// texture_restore (TextureRestore.cpp: HALF / LOWH / LOWV / STATS / GRAIN / APPLY). Default Unit-5 has no full-resolution
+// intermediates; Unit-6 opt-in (Options::unit6SingleG1 = true, private-texture path only) allocates two full-res R32F
+// intermediates (m_g1H, m_g1) accounted by WorkingBytes(..., unit6SingleG1 = true).
 #include <pch.h>
 
 #include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
@@ -627,6 +629,312 @@ for (int dy = 0; dy < 2; dy++) {
 
 			constexpr const char* kArenaOwner = "grain_split";
 			constexpr int kHalfTw = 128, kHalfTh = 2, kDownTc = 16, kDownTr = 64, kDownPairTr = 32, kApplyTile = 16;
+			constexpr int kG1HTw = 128, kG1HTh = 2;
+
+			// Unit-6 Single-G1 (Option A): compute the separable fine Gaussian G1 once in FP32 (R32F) via 1D horizontal G1H
+			// followed by 1D vertical G1V fused into STATS (writing both part_out and g1_out), then read g1_tex in a blur-free
+			// APPLY pass. Bit-exact to Unit-4/Unit-5 (same FP32 tap loop order, boundary clamping, and sub-block reduction).
+			// Kept strictly separate from the constants hashed by FullShaderFingerprint().
+			const char* const G1H_HEADER = R"GLSL(
+#define G1H_TW 128
+#define G1H_TH 2
+#define G1H_SW (G1H_TW + 2 * R1)
+shared float s_g1h[G1H_TH * G1H_SW];
+)GLSL";
+			const char* const G1H_BODY = R"GLSL(
+ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(G1H_TW, G1H_TH);
+int sy = clamp(org.y + lid.y, GS_AY0, GS_AY1 - 1);
+int rowBase = lid.y * G1H_SW;
+for (int c = lid.x; c < G1H_SW; c += G1H_TW) {
+    int sx = clamp(org.x - R1 + c, GS_AX0, GS_AX1 - 1);
+    s_g1h[rowBase + c] = gs_y(sx, sy);
+}
+barrier();
+ivec2 q = org + lid;
+if (q.x < GS_W && q.y < GS_H) {
+    int c0 = rowBase + lid.x + R1;
+    float acc = 0.0;
+    for (int k = -R1; k <= R1; k++) acc += w1_w[k + R1] * s_g1h[c0 + k];
+    imageStore(g1h_out, q, vec4(acc, 0.0, 0.0, 0.0));
+}
+)GLSL";
+
+			const char* const STATS32_G1V_HEADER = R"GLSL(
+#define CH32 32
+#define AP (CH32 + 2 * R1)
+#define LA (CH32 / 2 + 3)
+shared float s_buf[SBUF_N];
+shared vec2 s_l[LA * LA];
+)GLSL";
+			const char* const STATS32_G1V_BODY = R"GLSL(
+uint li = gl_LocalInvocationIndex;
+ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+ivec2 blk = ivec2(gl_WorkGroupID.xy);
+ivec2 org = blk * CH32;
+ivec2 lo = org / 2 - ivec2(1);
+for (int r = lid.y; r < AP; r += 16) {
+    int sy = clamp(org.y - R1 + r, GS_AY0, GS_AY1 - 1);
+    int rowBase = r * CH32;
+    for (int c = lid.x; c < CH32; c += 16) {
+        int sx = clamp(org.x + c, 0, GS_W - 1);
+        s_buf[rowBase + c] = texelFetch(g1h, ivec2(sx, sy), 0).x;
+    }
+}
+for (int r = lid.y; r < LA; r += 16) {
+    int ly = clamp(lo.y + r, GS_AHY0, GS_AHY1 - 1);
+    int rowBase = r * LA;
+    for (int c = lid.x; c < LA; c += 16) {
+        int lx = clamp(lo.x + c, GS_AHX0, GS_AHX1 - 1);
+        s_l[rowBase + c] = texelFetch(low, ivec2(lx, ly), 0).xy;
+    }
+}
+barrier();
+vec4 px00, px10, px01, px11;
+for (int dy = 0; dy < 2; dy++) {
+    int py = lid.y + 16 * dy;
+    for (int dx = 0; dx < 2; dx++) {
+        int px = lid.x + 16 * dx;
+        ivec2 p = org + ivec2(px, py);
+        vec4 v = vec4(0.0);
+        if (p.x < GS_W && p.y < GS_H) {
+            float g1 = 0.0;
+            for (int k = -R1; k <= R1; k++) g1 += w1_w[k + R1] * s_buf[(py + R1 + k) * CH32 + px];
+            imageStore(g1_out, p, vec4(g1, 0.0, 0.0, 0.0));
+            if (p.x >= GS_AX0 && p.x < GS_AX1 && p.y >= GS_AY0 && p.y < GS_AY1) {
+                float y = gs_y(p.x, p.y);
+                vec2 l = low_s(p, lo);
+                float d1 = y - g1, d2 = g1 - l.x, d3 = l.x - l.y, dd = d1 + d2;
+                v = vec4(dd * dd, d1 * d1, d2 * d2, d3 * d3);
+            }
+        }
+        if (dy == 0) { if (dx == 0) px00 = v; else px10 = v; }
+        else         { if (dx == 0) px01 = v; else px11 = v; }
+    }
+}
+barrier();
+{
+    int i00 = lid.y * CH32 + lid.x;
+    int i10 = i00 + 16;
+    int i01 = (lid.y + 16) * CH32 + lid.x;
+    int i11 = i01 + 16;
+    s_buf[i00] = px00.x; s_buf[1024 + i00] = px00.y; s_buf[2048 + i00] = px00.z; s_buf[3072 + i00] = px00.w;
+    s_buf[i10] = px10.x; s_buf[1024 + i10] = px10.y; s_buf[2048 + i10] = px10.z; s_buf[3072 + i10] = px10.w;
+    s_buf[i01] = px01.x; s_buf[1024 + i01] = px01.y; s_buf[2048 + i01] = px01.z; s_buf[3072 + i01] = px01.w;
+    s_buf[i11] = px11.x; s_buf[1024 + i11] = px11.y; s_buf[2048 + i11] = px11.z; s_buf[3072 + i11] = px11.w;
+}
+barrier();
+if (li < 16u) {
+    int si = int(li) & 3, sj = int(li) >> 2;
+    int x0 = si * 8, y0 = sj * 8;
+    vec4 acc = vec4(0.0);
+    for (int yy = y0; yy < y0 + 8; yy++) {
+        int py = org.y + yy;
+        if (py < GS_AY0 || py >= GS_AY1) continue;
+        int row = yy * CH32;
+        for (int xx = x0; xx < x0 + 8; xx++) {
+            int px = org.x + xx;
+            if (px >= GS_AX0 && px < GS_AX1) {
+                int idx = row + xx;
+                acc += vec4(s_buf[idx], s_buf[1024 + idx], s_buf[2048 + idx], s_buf[3072 + idx]);
+            }
+        }
+    }
+    imageStore(part_out, ivec2(blk.x * 4 + si, blk.y * 4 + sj), acc);
+}
+)GLSL";
+
+			const char* const STATS_G1V_HEADER = R"GLSL(
+#define AP (CH + 2 * R1)
+#define LA (CH / 2 + 3)
+#define NSUB (GS_SUB * GS_SUB)
+shared float s_hh[AP * CH];
+shared vec2 s_l[LA * LA];
+shared vec4 s_px[CH * CH];
+)GLSL";
+			const char* const STATS_G1V_BODY = R"GLSL(
+uint li = gl_LocalInvocationIndex;
+ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+ivec2 blk = ivec2(gl_WorkGroupID.xy) / GS_NC;
+ivec2 kc = ivec2(gl_WorkGroupID.xy) - blk * GS_NC;
+int cx = kc.x * CH, cy = kc.y * CH;
+ivec2 org = blk * GS_B + ivec2(cx, cy);
+ivec2 lo = org / 2 - ivec2(1);
+for (int r = lid.y; r < AP; r += 16) {
+    int sy = clamp(org.y - R1 + r, GS_AY0, GS_AY1 - 1);
+    int rowBase = r * CH;
+    for (int c = lid.x; c < CH; c += 16) {
+        int sx = clamp(org.x + c, 0, GS_W - 1);
+        s_hh[rowBase + c] = texelFetch(g1h, ivec2(sx, sy), 0).x;
+    }
+}
+for (int r = lid.y; r < LA; r += 16) {
+    int ly = clamp(lo.y + r, GS_AHY0, GS_AHY1 - 1);
+    int rowBase = r * LA;
+    for (int c = lid.x; c < LA; c += 16) {
+        int lx = clamp(lo.x + c, GS_AHX0, GS_AHX1 - 1);
+        s_l[rowBase + c] = texelFetch(low, ivec2(lx, ly), 0).xy;
+    }
+}
+barrier();
+if (lid.x < CH && lid.y < CH) {
+    ivec2 p = org + lid;
+    bool inBlock = (cx + lid.x < GS_B) && (cy + lid.y < GS_B);
+    vec4 v = vec4(-1.0);
+    if (inBlock && p.x < GS_W && p.y < GS_H) {
+        float g1 = 0.0;
+        for (int k = -R1; k <= R1; k++) g1 += w1_w[k + R1] * s_hh[(lid.y + R1 + k) * CH + lid.x];
+        imageStore(g1_out, p, vec4(g1, 0.0, 0.0, 0.0));
+        if (p.x >= GS_AX0 && p.x < GS_AX1 && p.y >= GS_AY0 && p.y < GS_AY1) {
+            float y = gs_y(p.x, p.y);
+            vec2 l = low_s(p, lo);
+            float d1 = y - g1, d2 = g1 - l.x, d3 = l.x - l.y, dd = d1 + d2;
+            v = vec4(dd * dd, d1 * d1, d2 * d2, d3 * d3);
+        }
+    }
+    s_px[lid.y * CH + lid.x] = v;
+}
+barrier();
+if (li < uint(NSUB)) {
+    int si = int(li) % GS_SUB, sj = int(li) / GS_SUB;
+    int sx0 = (si * GS_B) / GS_SUB, sy0 = (sj * GS_B) / GS_SUB;
+    int x0 = max(sx0, cx), x1 = min(((si + 1) * GS_B) / GS_SUB, cx + CH);
+    int y0 = max(sy0, cy), y1 = min(((sj + 1) * GS_B) / GS_SUB, cy + CH);
+    if (x0 < x1 && y0 < y1) {
+        vec4 acc = vec4(0.0);
+        for (int yy = y0; yy < y1; yy++)
+            for (int xx = x0; xx < x1; xx++) {
+                int px = blk.x * GS_B + xx, py = blk.y * GS_B + yy;
+                if (px >= GS_AX0 && px < GS_AX1 && py >= GS_AY0 && py < GS_AY1)
+                    acc += s_px[(yy - cy) * CH + (xx - cx)];
+            }
+        ivec2 o = kc - ivec2(sx0 / CH, sy0 / CH);
+        imageStore(part_out, ivec2((blk.x * GS_SUB + si) * GS_S + o.x, (blk.y * GS_SUB + sj) * GS_S + o.y), acc);
+    }
+}
+)GLSL";
+
+			const char* const APPLY32_NOG1_HEADER = R"GLSL(
+#define AC 32
+#define AW (AC + 2)
+#define LA (AC / 2 + 2)
+shared float s_y[AW * AW];
+shared vec2 s_l[LA * LA];
+shared float s_d[AW * AW];
+)GLSL";
+			const char* const APPLY32_NOG1_BODY = R"GLSL(
+ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+ivec2 org = ivec2(gl_WorkGroupID.xy) * AC;
+ivec2 lo = org / 2 - ivec2(1);
+for (int r = lid.y; r < LA; r += 16) {
+    int ly = clamp(lo.y + r, GS_AHY0, GS_AHY1 - 1);
+    int rowBase = r * LA;
+    for (int c = lid.x; c < LA; c += 16) {
+        int lx = clamp(lo.x + c, GS_AHX0, GS_AHX1 - 1);
+        s_l[rowBase + c] = texelFetch(low, ivec2(lx, ly), 0).xy;
+    }
+}
+barrier();
+for (int r = lid.y; r < AW; r += 16) {
+    int qy = clamp(org.y - 1 + r, GS_AY0, GS_AY1 - 1);
+    int rowBase = r * AW;
+    for (int c = lid.x; c < AW; c += 16) {
+        int qx = clamp(org.x - 1 + c, GS_AX0, GS_AX1 - 1);
+        float yv = gs_y(qx, qy);
+        s_y[rowBase + c] = yv;
+        s_d[rowBase + c] = yv - low_s(ivec2(qx, qy), lo).x;
+    }
+}
+barrier();
+for (int dy = 0; dy < 2; dy++) {
+    int py = lid.y + 16 * dy;
+    for (int dx = 0; dx < 2; dx++) {
+        int px = lid.x + 16 * dx;
+        ivec2 p = org + ivec2(px, py);
+        if (p.x < GS_W && p.y < GS_H) {
+            int ci = (py + 1) * AW + px + 1;
+            float e = 0.0;
+            for (int j = -1; j <= 1; j++)
+                for (int i = -1; i <= 1; i++) {
+                    float v = s_d[ci + j * AW + i];
+                    e += v * v;
+                }
+            e /= 9.0;
+            float y = s_y[ci];
+            float g1 = texelFetch(g1_tex, p, 0).x;
+            float gb = low_s(p, lo).x;
+            float d1 = y - g1, d2 = g1 - gb;
+            ivec2 ab = clamp(p / GS_B, ivec2(GS_ABX0, GS_ABY0), ivec2(GS_ABX1 - 1, GS_ABY1 - 1));
+            float nn = texelFetch(blocks, ab, 0).x;
+            float f = clamp(1.0 - GS_KAPPA * nn / max(e, GS_FLOOR), 0.0, 1.0);
+#ifdef GS_COMPACT
+            imageStore(split_a, p, vec4(f * d1, f * d2, 0.0, 0.0));
+            imageStore(split_b, p, vec4(f, gb * GS_CU, 0.0, 0.0));
+#else
+            imageStore(split_out, p, vec4(f * d1, f * d2, f, gb));
+#endif
+        }
+    }
+}
+)GLSL";
+
+			const char* const APPLY16_NOG1_HEADER = R"GLSL(
+#define AC 16
+#define AW (AC + 2)
+#define LA (AC / 2 + 2)
+shared float s_y[AW * AW];
+shared vec2 s_l[LA * LA];
+shared float s_d[AW * AW];
+)GLSL";
+			const char* const APPLY16_NOG1_BODY = R"GLSL(
+ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+ivec2 org = ivec2(gl_WorkGroupID.xy) * AC;
+ivec2 lo = org / 2 - ivec2(1);
+for (int r = lid.y; r < LA; r += 16) {
+    int ly = clamp(lo.y + r, GS_AHY0, GS_AHY1 - 1);
+    int rowBase = r * LA;
+    for (int c = lid.x; c < LA; c += 16) {
+        int lx = clamp(lo.x + c, GS_AHX0, GS_AHX1 - 1);
+        s_l[rowBase + c] = texelFetch(low, ivec2(lx, ly), 0).xy;
+    }
+}
+barrier();
+for (int r = lid.y; r < AW; r += 16) {
+    int qy = clamp(org.y - 1 + r, GS_AY0, GS_AY1 - 1);
+    int rowBase = r * AW;
+    for (int c = lid.x; c < AW; c += 16) {
+        int qx = clamp(org.x - 1 + c, GS_AX0, GS_AX1 - 1);
+        float yv = gs_y(qx, qy);
+        s_y[rowBase + c] = yv;
+        s_d[rowBase + c] = yv - low_s(ivec2(qx, qy), lo).x;
+    }
+}
+barrier();
+ivec2 p = org + lid;
+if (p.x < GS_W && p.y < GS_H) {
+    int ci = (lid.y + 1) * AW + lid.x + 1;
+    float e = 0.0;
+    for (int j = -1; j <= 1; j++)
+        for (int i = -1; i <= 1; i++) {
+            float v = s_d[ci + j * AW + i];
+            e += v * v;
+        }
+    e /= 9.0;
+    float y = s_y[ci];
+    float g1 = texelFetch(g1_tex, p, 0).x;
+    float gb = low_s(p, lo).x;
+    float d1 = y - g1, d2 = g1 - gb;
+    ivec2 ab = clamp(p / GS_B, ivec2(GS_ABX0, GS_ABY0), ivec2(GS_ABX1 - 1, GS_ABY1 - 1));
+    float nn = texelFetch(blocks, ab, 0).x;
+    float f = clamp(1.0 - GS_KAPPA * nn / max(e, GS_FLOOR), 0.0, 1.0);
+#ifdef GS_COMPACT
+    imageStore(split_a, p, vec4(f * d1, f * d2, 0.0, 0.0));
+    imageStore(split_b, p, vec4(f, gb * GS_CU, 0.0, 0.0));
+#else
+    imageStore(split_out, p, vec4(f * d1, f * d2, f, gb));
+#endif
+}
+)GLSL";
 
 			// P3-OPPORTUNITY-2: Step 0 variant reading precomputed P1 half-res texture directly (uncropped comp 0).
 			// Kept strictly separate from the 14 constants hashed by FullShaderFingerprint().
@@ -1268,14 +1576,15 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 		}
 
-		uint64_t WorkingBytes(int w, int h, int B, int sub)
+		uint64_t WorkingBytes(int w, int h, int B, int sub, bool unit6SingleG1)
 		{
 			if (w < 1 || h < 1 || B < 1 || sub < 1)
 				return 0;
 			const WorkingShapes s = WorkingOf(w, h, B, sub);
-			return 2u * uint64_t(s.hw) * uint64_t(s.hh) * 8u   // tmp + low, rg32f
-				+ uint64_t(s.pw) * uint64_t(s.ph) * 16u        // part, rgba32f
-				+ uint64_t(s.bw) * uint64_t(s.bh) * 16u;       // quiet, rgba32f
+			const uint64_t base = 2u * uint64_t(s.hw) * uint64_t(s.hh) * 8u   // tmp + low, rg32f
+				+ uint64_t(s.pw) * uint64_t(s.ph) * 16u                        // part, rgba32f
+				+ uint64_t(s.bw) * uint64_t(s.bh) * 16u;                       // quiet, rgba32f
+			return base + (unit6SingleG1 ? 2u * uint64_t(w) * uint64_t(h) * 4u : 0u);   // Unit-6 opt-in: g1H + g1, r32f
 		}
 
 		ContextShapes ContextShapesOf(int w, int h, int B, const Params& params, VpSkeleton::TexFormat t2, VpSkeleton::TexFormat t4)
@@ -1338,12 +1647,14 @@ if (p.x < GS_W && p.y < GS_H) {
 		void Splitter::Release(pl_gpu gpu)
 		{
 			for (pl_tex* t : { &m_tmp, &m_low, &m_part, &m_quiet, &m_level, &m_blocks, &m_outFull, &m_outA, &m_outB,
+				&m_g1H, &m_g1,
 				&m_tmpPair, &m_lowPair, &m_partCr, &m_quietCr, &m_levelCr, &m_blocksCr, &m_outFullCr, &m_outACr, &m_outBCr })
 			{
 				if (gpu && *t)
 					pl_tex_destroy(gpu, t);
 				*t = nullptr;
 			}
+			m_unit6ScratchBytes = 0;
 			m_run = Run();
 			m_out = Frame();
 		}
@@ -1806,24 +2117,61 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 			case 2:
 			{
-				const pl_shader_desc d[3] = { Sampled("src", plane), Sampled("low", r.low), VpvGpu::Storage("part_out", r.part) };
-				const int ap32 = 32 + 2 * txt.r1, la32 = 32 / 2 + 3;
-				const size_t shmem32 = sizeof(float) * (size_t(ap32) * ap32 + size_t(ap32) * 32u + 2u * size_t(la32) * la32 + 1024u);
-				// P3-4K-SPEEDUP: 32x32 whole-block STATS fast path when B==32, SUB==4, ap32>=46 (s_y>=2048 floats), and shmem fits.
-				if (B == 32 && params.subBlocks == 4 && ap32 >= 46 && uint64_t(shmem32) <= dev.maxShmem)
+				if (r.unit6)
 				{
-					const std::string hdr = txt.geo + txt.w1 + txt.yread + STATS32_HEADER + LOW_S_GLSL;
-					if (!Pass(dispatch, "VideoProcessor grain split: grain level (32x32)", hdr, STATS32_BODY, d, 3, nullptr, 0, bw, bh, shmem32, 16, 16, options.timer))
-						return fail("grain split: grain level pass failed");
+					// Unit-6 Single-G1: 1D horizontal G1H -> g1H (R32F), then 1D vertical G1V fused into STATS -> part_out + g1 (R32F).
+					const size_t shmemG1H = sizeof(float) * size_t(kG1HTh) * size_t(kG1HTw + 2 * txt.r1);
+					const pl_shader_desc dh[2] = { Sampled("src", plane), VpvGpu::Storage("g1h_out", r.g1H) };
+					const std::string hdrH = txt.geo + txt.w1 + txt.yread + G1H_HEADER;
+					if (!Pass(dispatch, "VideoProcessor grain split: G1 horizontal", hdrH, G1H_BODY, dh, 2, nullptr, 0,
+						(w + kG1HTw - 1) / kG1HTw, (h + kG1HTh - 1) / kG1HTh, shmemG1H, kG1HTw, kG1HTh, options.timer))
+						return fail("grain split: G1 horizontal pass failed");
+
+					const pl_shader_desc dv[5] = { Sampled("src", plane), Sampled("g1h", r.g1H), Sampled("low", r.low),
+						VpvGpu::Storage("part_out", r.part), VpvGpu::Storage("g1_out", r.g1) };
+					const int ap32 = 32 + 2 * txt.r1, la32 = 32 / 2 + 3;
+					const size_t sbuf32 = (std::max)(size_t(ap32) * 32u, size_t(4096u));
+					const size_t shmem32 = sizeof(float) * sbuf32 + 2u * sizeof(float) * size_t(la32) * la32;
+					if (B == 32 && params.subBlocks == 4 && uint64_t(shmem32) <= dev.maxShmem)
+					{
+						const std::string hdrV = txt.geo + txt.w1 + txt.yread + DefineInt("SBUF_N", static_cast<long long>(sbuf32)) +
+							STATS32_G1V_HEADER + LOW_S_GLSL;
+						if (!Pass(dispatch, "VideoProcessor grain split: grain level + G1V (32x32)", hdrV, STATS32_G1V_BODY, dv, 5, nullptr, 0,
+							bw, bh, shmem32, 16, 16, options.timer))
+							return fail("grain split: grain level pass failed");
+					}
+					else
+					{
+						const int ch = ChunkOf(B), nc = ChunksPerBlock(B), ap = ch + 2 * txt.r1, la = ch / 2 + 3;
+						const std::string hdrV = txt.geo + txt.w1 + txt.yread + DefineInt("CH", ch) + DefineInt("GS_NC", nc) +
+							DefineInt("GS_SUB", params.subBlocks) + DefineInt("GS_S", SpanOf(B, params.subBlocks)) + STATS_G1V_HEADER + LOW_S_GLSL;
+						const size_t shmem = sizeof(float) * (size_t(ap) * ch + 2u * size_t(la) * la + 4u * size_t(ch) * ch);
+						if (!Pass(dispatch, "VideoProcessor grain split: grain level + G1V", hdrV, STATS_G1V_BODY, dv, 5, nullptr, 0,
+							bw * nc, bh * nc, shmem, 16, 16, options.timer))
+							return fail("grain split: grain level pass failed");
+					}
 				}
 				else
 				{
-					const int ch = ChunkOf(B), nc = ChunksPerBlock(B), ap = ch + 2 * txt.r1, la = ch / 2 + 3;
-					const std::string hdr = txt.geo + txt.w1 + txt.yread + DefineInt("CH", ch) + DefineInt("GS_NC", nc) + DefineInt("GS_SUB", params.subBlocks) +
-						DefineInt("GS_S", SpanOf(B, params.subBlocks)) + STATS_HEADER + LOW_S_GLSL;
-					const size_t shmem = sizeof(float) * (size_t(ap) * ap + size_t(ap) * ch + 2u * size_t(la) * la + 4u * size_t(ch) * ch);
-					if (!Pass(dispatch, "VideoProcessor grain split: grain level", hdr, STATS_BODY, d, 3, nullptr, 0, bw * nc, bh * nc, shmem, 16, 16, options.timer))
-						return fail("grain split: grain level pass failed");
+					const pl_shader_desc d[3] = { Sampled("src", plane), Sampled("low", r.low), VpvGpu::Storage("part_out", r.part) };
+					const int ap32 = 32 + 2 * txt.r1, la32 = 32 / 2 + 3;
+					const size_t shmem32 = sizeof(float) * (size_t(ap32) * ap32 + size_t(ap32) * 32u + 2u * size_t(la32) * la32 + 1024u);
+					// P3-4K-SPEEDUP: 32x32 whole-block STATS fast path when B==32, SUB==4, ap32>=46 (s_y>=2048 floats), and shmem fits.
+					if (B == 32 && params.subBlocks == 4 && ap32 >= 46 && uint64_t(shmem32) <= dev.maxShmem)
+					{
+						const std::string hdr = txt.geo + txt.w1 + txt.yread + STATS32_HEADER + LOW_S_GLSL;
+						if (!Pass(dispatch, "VideoProcessor grain split: grain level (32x32)", hdr, STATS32_BODY, d, 3, nullptr, 0, bw, bh, shmem32, 16, 16, options.timer))
+							return fail("grain split: grain level pass failed");
+					}
+					else
+					{
+						const int ch = ChunkOf(B), nc = ChunksPerBlock(B), ap = ch + 2 * txt.r1, la = ch / 2 + 3;
+						const std::string hdr = txt.geo + txt.w1 + txt.yread + DefineInt("CH", ch) + DefineInt("GS_NC", nc) + DefineInt("GS_SUB", params.subBlocks) +
+							DefineInt("GS_S", SpanOf(B, params.subBlocks)) + STATS_HEADER + LOW_S_GLSL;
+						const size_t shmem = sizeof(float) * (size_t(ap) * ap + size_t(ap) * ch + 2u * size_t(la) * la + 4u * size_t(ch) * ch);
+						if (!Pass(dispatch, "VideoProcessor grain split: grain level", hdr, STATS_BODY, d, 3, nullptr, 0, bw * nc, bh * nc, shmem, 16, 16, options.timer))
+							return fail("grain split: grain level pass failed");
+					}
 				}
 				break;
 			}
@@ -1856,38 +2204,76 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 			default:
 			{
-				const int aw32 = 34, aa32 = aw32 + 2 * txt.r1, la32 = 32 / 2 + 2;
-				const size_t shmem32 = sizeof(float) * (size_t(aa32) * aa32 + size_t(aa32) * 32u + 2u * size_t(la32) * la32);
-				// P3-4K-SPEEDUP: 32x32 APPLY fast path (4.18 ms 4K Compact; uncropped for 100% crop-bar parity with APPLY_PAIR).
-				const bool useApply32 = (!txt.cropped && txt.r1 >= 2 && uint64_t(shmem32) <= dev.maxShmem);
-				const int tile = useApply32 ? 32 : kApplyTile;
-				const int aw = kApplyTile + 2, aa = aw + 2 * txt.r1, la = kApplyTile / 2 + 2;
-				const size_t shmem = useApply32 ? shmem32
-					: sizeof(float) * (size_t(aa) * aa + size_t(aa) * kApplyTile + 2u * size_t(la) * la + size_t(aw) * aw);
-				std::string hdr = txt.geo + txt.w1 + txt.yread + Define("GS_KAPPA", params.kappa) + Define("GS_FLOOR", params.energyFloor * GrainSplit::DepthScale(params.sourceBits) * GrainSplit::DepthScale(params.sourceBits)) +
-					(useApply32 ? APPLY32_HEADER : APPLY_HEADER) + LOW_S_GLSL;
-				const char* const applyBody = useApply32 ? APPLY32_BODY : APPLY_BODY;
-				const int gx = (w + tile - 1) / tile, gy = (h + tile - 1) / tile;
-				if (compact)
+				const double ds = GrainSplit::DepthScale(params.sourceBits);
+				if (r.unit6)
 				{
-					hdr = DefineInt("GS_COMPACT", 1) + Define("GS_CU", codeUnit) + hdr;
-					const pl_shader_desc d[5] = { Sampled("src", plane), Sampled("low", r.low), Sampled("blocks", r.blocks),
-						VpvGpu::Storage("split_a", r.outA), VpvGpu::Storage("split_b", r.outB) };
-					if (!Pass(dispatch, useApply32 ? "VideoProcessor grain split: Wiener share (compact 32x32)" : "VideoProcessor grain split: Wiener share (compact)",
-						hdr, applyBody, d, 5, nullptr, 0, gx, gy, shmem, 16, 16, options.timer))
-						return fail("grain split: Wiener pass failed");
-					m_out.split = r.outA;
-					m_out.splitB = r.outB;
+					// Unit-6 Single-G1: blur-free APPLY reading precomputed R32F g1_tex (32x32 when uncropped, 16x16 when cropped).
+					const size_t shmem32 = sizeof(float) * (2u * size_t(34u * 34u) + 2u * size_t(18u * 18u));
+					const size_t shmem16 = sizeof(float) * (2u * size_t(18u * 18u) + 2u * size_t(10u * 10u));
+					const bool useApply32 = (!txt.cropped && uint64_t(shmem32) <= dev.maxShmem);
+					const int tile = useApply32 ? 32 : kApplyTile;
+					const size_t shmem = useApply32 ? shmem32 : shmem16;
+					std::string hdr = txt.geo + txt.yread + Define("GS_KAPPA", params.kappa) + Define("GS_FLOOR", params.energyFloor * ds * ds) +
+						(useApply32 ? APPLY32_NOG1_HEADER : APPLY16_NOG1_HEADER) + LOW_S_GLSL;
+					const char* const applyBody = useApply32 ? APPLY32_NOG1_BODY : APPLY16_NOG1_BODY;
+					const int gx = (w + tile - 1) / tile, gy = (h + tile - 1) / tile;
+					if (compact)
+					{
+						hdr = DefineInt("GS_COMPACT", 1) + Define("GS_CU", codeUnit) + hdr;
+						const pl_shader_desc d[6] = { Sampled("src", plane), Sampled("g1_tex", r.g1), Sampled("low", r.low), Sampled("blocks", r.blocks),
+							VpvGpu::Storage("split_a", r.outA), VpvGpu::Storage("split_b", r.outB) };
+						if (!Pass(dispatch, useApply32 ? "VideoProcessor grain split: Wiener share (compact 32x32 no-G1)" : "VideoProcessor grain split: Wiener share (compact no-G1)",
+							hdr, applyBody, d, 6, nullptr, 0, gx, gy, shmem, 16, 16, options.timer))
+							return fail("grain split: Wiener pass failed");
+						m_out.split = r.outA;
+						m_out.splitB = r.outB;
+					}
+					else
+					{
+						const pl_shader_desc d[5] = { Sampled("src", plane), Sampled("g1_tex", r.g1), Sampled("low", r.low), Sampled("blocks", r.blocks),
+							VpvGpu::Storage("split_out", r.outFull) };
+						if (!Pass(dispatch, useApply32 ? "VideoProcessor grain split: Wiener share (32x32 no-G1)" : "VideoProcessor grain split: Wiener share (no-G1)",
+							hdr, applyBody, d, 5, nullptr, 0, gx, gy, shmem, 16, 16, options.timer))
+							return fail("grain split: Wiener pass failed");
+						m_out.split = r.outFull;
+						m_out.splitB = nullptr;
+					}
 				}
 				else
 				{
-					const pl_shader_desc d[4] = { Sampled("src", plane), Sampled("low", r.low), Sampled("blocks", r.blocks),
-						VpvGpu::Storage("split_out", r.outFull) };
-					if (!Pass(dispatch, useApply32 ? "VideoProcessor grain split: Wiener share (32x32)" : "VideoProcessor grain split: Wiener share",
-						hdr, applyBody, d, 4, nullptr, 0, gx, gy, shmem, 16, 16, options.timer))
-						return fail("grain split: Wiener pass failed");
-					m_out.split = r.outFull;
-					m_out.splitB = nullptr;
+					const int aw32 = 34, aa32 = aw32 + 2 * txt.r1, la32 = 32 / 2 + 2;
+					const size_t shmem32 = sizeof(float) * (size_t(aa32) * aa32 + size_t(aa32) * 32u + 2u * size_t(la32) * la32);
+					// P3-4K-SPEEDUP: 32x32 APPLY fast path (4.18 ms 4K Compact; uncropped for 100% crop-bar parity with APPLY_PAIR).
+					const bool useApply32 = (!txt.cropped && txt.r1 >= 2 && uint64_t(shmem32) <= dev.maxShmem);
+					const int tile = useApply32 ? 32 : kApplyTile;
+					const int aw = kApplyTile + 2, aa = aw + 2 * txt.r1, la = kApplyTile / 2 + 2;
+					const size_t shmem = useApply32 ? shmem32
+						: sizeof(float) * (size_t(aa) * aa + size_t(aa) * kApplyTile + 2u * size_t(la) * la + size_t(aw) * aw);
+					std::string hdr = txt.geo + txt.w1 + txt.yread + Define("GS_KAPPA", params.kappa) + Define("GS_FLOOR", params.energyFloor * ds * ds) +
+						(useApply32 ? APPLY32_HEADER : APPLY_HEADER) + LOW_S_GLSL;
+					const char* const applyBody = useApply32 ? APPLY32_BODY : APPLY_BODY;
+					const int gx = (w + tile - 1) / tile, gy = (h + tile - 1) / tile;
+					if (compact)
+					{
+						hdr = DefineInt("GS_COMPACT", 1) + Define("GS_CU", codeUnit) + hdr;
+						const pl_shader_desc d[5] = { Sampled("src", plane), Sampled("low", r.low), Sampled("blocks", r.blocks),
+							VpvGpu::Storage("split_a", r.outA), VpvGpu::Storage("split_b", r.outB) };
+						if (!Pass(dispatch, useApply32 ? "VideoProcessor grain split: Wiener share (compact 32x32)" : "VideoProcessor grain split: Wiener share (compact)",
+							hdr, applyBody, d, 5, nullptr, 0, gx, gy, shmem, 16, 16, options.timer))
+							return fail("grain split: Wiener pass failed");
+						m_out.split = r.outA;
+						m_out.splitB = r.outB;
+					}
+					else
+					{
+						const pl_shader_desc d[4] = { Sampled("src", plane), Sampled("low", r.low), Sampled("blocks", r.blocks),
+							VpvGpu::Storage("split_out", r.outFull) };
+						if (!Pass(dispatch, useApply32 ? "VideoProcessor grain split: Wiener share (32x32)" : "VideoProcessor grain split: Wiener share",
+							hdr, applyBody, d, 4, nullptr, 0, gx, gy, shmem, 16, 16, options.timer))
+							return fail("grain split: Wiener pass failed");
+						m_out.split = r.outFull;
+						m_out.splitB = nullptr;
+					}
 				}
 				m_out.blocks = r.blocks;
 				m_out.w = w; m_out.h = h; m_out.bw = bw; m_out.bh = bh; m_out.B = B; m_out.scale = scale;
@@ -1983,6 +2369,18 @@ if (p.x < GS_W && p.y < GS_H) {
 
 			// Intermediates (half-resolution tmp + low, block-grid quiet): from the arena (scope closed on every exit), else private.
 			pl_tex tmp = nullptr, low = nullptr, part = nullptr, quiet = nullptr, levelTex = nullptr;
+			pl_tex g1H = nullptr, g1 = nullptr;
+			bool unit6 = false;
+			auto freeUnit6 = [&]() {
+				if (gpu)
+				{
+					if (m_g1H) pl_tex_destroy(gpu, &m_g1H);
+					if (m_g1) pl_tex_destroy(gpu, &m_g1);
+				}
+				m_g1H = nullptr;
+				m_g1 = nullptr;
+				m_unit6ScratchBytes = 0;
+			};
 			int pw = 0, ph = 0;
 			PartialSize(bw, bh, B, params.subBlocks, &pw, &ph);
 			const Scratch& sc = options.scratch;
@@ -1993,6 +2391,7 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 			if (sc.All())
 			{
+				freeUnit6();
 				// The caller's intermediates (the context entry's: made through a fill's GPU context). Nothing private is made.
 				if (!usable(sc.tmp, hw, hh, f2, t2x) || !usable(sc.low, hw, hh, f2, t2x) || !usable(sc.part, pw, ph, f4, t4x) ||
 					!usable(sc.quiet, bw, bh, f4, t4x) || !usable(sc.level, params.levelBins, 1, f4, t4x))
@@ -2010,6 +2409,7 @@ if (p.x < GS_W && p.y < GS_H) {
 				// The private temporaries of the non-arena path are not used any more: free them.
 				for (pl_tex* t : { &m_tmp, &m_low, &m_part, &m_quiet })
 					if (*t) pl_tex_destroy(gpu, t);
+				freeUnit6();
 				VpSkeleton::TexFormat t2 = VpSkeleton::TexFormat::RG32F, t4 = VpSkeleton::TexFormat::RGBA32F;
 				if (!VpSkeleton::PlTexBackend::FormatOf(f2, &t2) || !VpSkeleton::PlTexBackend::FormatOf(f4, &t4))
 				{
@@ -2043,6 +2443,38 @@ if (p.x < GS_W && p.y < GS_H) {
 				low = tg.low ? tg.low : m_low;
 				part = m_part;
 				quiet = m_quiet;
+				// Unit-6 Single-G1 (Option A, opt-in): allocate private R32F g1H + g1 when enabled and format + shared memory fit;
+				// immediately release any stale Unit-6 scratch textures when disabled or on partial allocation failure.
+				const int r1 = GaussRadius(params.sigmaFine * scale);
+				const int ch = ChunkOf(B), ap = ch + 2 * r1, la = ch / 2 + 3;
+				const int ap32 = 32 + 2 * r1, la32 = 32 / 2 + 3;
+				const size_t shmemG1H = sizeof(float) * size_t(kG1HTh) * size_t(kG1HTw + 2 * r1);
+				const size_t sbuf32 = (std::max)(size_t(ap32) * 32u, size_t(4096u));
+				const size_t shmemStats32V = sizeof(float) * sbuf32 + 2u * sizeof(float) * size_t(la32) * la32;
+				const size_t shmemStatsV = sizeof(float) * (size_t(ap) * ch + 2u * size_t(la) * la + 4u * size_t(ch) * ch);
+				const size_t shmemApply16NoG1 = sizeof(float) * (2u * size_t(18u * 18u) + 2u * size_t(10u * 10u));
+				const bool statsVOk = (B == 32 && params.subBlocks == 4 && uint64_t(shmemStats32V) <= dev.maxShmem)
+					|| (uint64_t(shmemStatsV) <= dev.maxShmem);
+				const pl_fmt f1 = FloatFormat(gpu, 1);
+				if (options.unit6SingleG1 && f1 != nullptr
+					&& uint64_t(shmemG1H) <= dev.maxShmem && statsVOk && uint64_t(shmemApply16NoG1) <= dev.maxShmem)
+				{
+					if (!Ensure(gpu, m_g1H, w, h, f1) || !Ensure(gpu, m_g1, w, h, f1))
+					{
+						freeUnit6();
+						m_error = "grain split: no r32f single-G1 scratch texture";
+						return false;
+					}
+					g1H = m_g1H;
+					g1 = m_g1;
+					m_unit6ScratchBytes = 2u * static_cast<size_t>(w) * static_cast<size_t>(h) *
+						(f1->texel_size ? static_cast<size_t>(f1->texel_size) : size_t(4u));
+					unit6 = true;
+				}
+				else
+				{
+					freeUnit6();
+				}
 			}
 			if (sc.All())
 				levelTex = sc.level;
@@ -2091,10 +2523,12 @@ if (p.x < GS_W && p.y < GS_H) {
 			m_run.active = true;
 			m_run.next = 0;
 			m_run.compact = compact;
+			m_run.unit6 = unit6;
 			m_run.storage = choice.storage;
 			m_run.w = w; m_run.h = h; m_run.bw = bw; m_run.bh = bh;
 			m_run.tmp = tmp; m_run.low = low; m_run.part = part; m_run.quiet = quiet; m_run.level = levelTex; m_run.blocks = blocksTex;
 			m_run.outFull = outFull; m_run.outA = outA; m_run.outB = outB;
+			m_run.g1H = g1H; m_run.g1 = g1;
 			return true;
 		}
 

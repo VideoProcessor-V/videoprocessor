@@ -17,8 +17,10 @@
 // Values are codes of the signal (the plane's value / CodeUnit). clean = base + s1 + s2 and G = Y - clean are formed by
 // the reader (Y = clean + G exactly by construction).
 //
-// Cost (refs/116 s3 estimate; the committed bench measures): no full-size intermediates; reads the plane twice; writes
-// the product (Compact 8 B/px) and two half-size rg32f planes. Target <= 2 ms at 3840x2160 on the RTX 3050 Ti laptop.
+// Cost (refs/116 s3 estimate; the committed bench measures): default Unit-5 path has no full-size intermediates (reads
+// the plane twice, writes the product (Compact 8 B/px) and two half-size rg32f planes); Unit-6 opt-in
+// (`Options::unit6SingleG1 = true`, private-texture path only) allocates two full-res R32F intermediates (`m_g1H`, `m_g1`)
+// accounted by `WorkingBytes(..., unit6SingleG1 = true)`. Target <= 2 ms at 3840x2160 on the RTX 3050 Ti laptop.
 // Deterministic: fixed loop orders, no atomics.
 #pragma once
 
@@ -170,6 +172,10 @@ namespace GrainSplit
 			pl_tex p1Half = nullptr;
 			// When true (or when targets.low != nullptr), stamps Frame::low with the computed half-res (Gb, G6) texture.
 			bool keepLow = false;
+			// Unit 6 (opt-in): compute the fine Gaussian G1 once (1D H in G1H + 1D V fused in STATS -> R32F g1 scratch) and reuse
+			// it in a blur-free APPLY pass on the private-texture path (accounted by WorkingBytes(..., unit6SingleG1 = true);
+			// arena and OwnerGpuContext paths keep their fixed scratch contracts).
+			bool unit6SingleG1 = false;
 		};
 
 		// THE size law of a Compute made through a fill's GPU context (Full layout): every texture it makes. The four working
@@ -301,6 +307,8 @@ namespace GrainSplit
 				return StorageFallback(c);
 			}
 			const Frame& Out() const { return m_out; }
+			// Private VRAM currently held by Unit-6 full-res R32F scratch textures (m_g1H + m_g1); 0 when inactive or released.
+			size_t Unit6ScratchBytes() const { return m_unit6ScratchBytes; }
 			void Release(pl_gpu gpu);
 			const std::string& LastError() const { return m_error; }
 
@@ -311,9 +319,11 @@ namespace GrainSplit
 				bool active = false;
 				uint32_t next = 0;
 				bool compact = false;
+				bool unit6 = false;
 				GrainSplit::Storage storage = GrainSplit::Storage::Full;
 				int w = 0, h = 0, bw = 0, bh = 0;
 				pl_tex tmp = nullptr, low = nullptr, part = nullptr, quiet = nullptr, level = nullptr, blocks = nullptr, outFull = nullptr, outA = nullptr, outB = nullptr;
+				pl_tex g1H = nullptr, g1 = nullptr;
 			};
 			// What a run knows of its device: the handle for the private-texture and format paths (null on the context entry,
 			// which supplies every texture), and the compute shared-memory limit (bytes).
@@ -332,6 +342,8 @@ namespace GrainSplit
 				pl_tex blocks0, pl_tex blocks1, pl_tex out0A, pl_tex out0B, pl_tex out1A, pl_tex out1B, Frame& outCb, Frame& outCr);
 			Run m_run;
 			pl_tex m_tmp = nullptr, m_low = nullptr, m_part = nullptr, m_quiet = nullptr, m_level = nullptr, m_blocks = nullptr, m_outFull = nullptr, m_outA = nullptr, m_outB = nullptr;
+			pl_tex m_g1H = nullptr, m_g1 = nullptr;
+			size_t m_unit6ScratchBytes = 0;
 			pl_tex m_tmpPair = nullptr, m_lowPair = nullptr, m_partCr = nullptr, m_quietCr = nullptr, m_levelCr = nullptr, m_blocksCr = nullptr, m_outFullCr = nullptr, m_outACr = nullptr, m_outBCr = nullptr;
 			Frame m_out;
 			std::string m_error;
@@ -342,9 +354,10 @@ namespace GrainSplit
 		// Bytes of one Splitter's working set at w x h, block edge B, `sub` sub-blocks per block axis: the four intermediates
 		// of Splitter::ArenaRequests (built from the same shapes, so the two cannot drift): tmp + low (half-size rg32f, 8 B per
 		// texel), part (the grain level pass's rgba32f partial sums, PartialSize = bw*sub*span x bh*sub*span, 16 B) and quiet
-		// (the rgba32f block grid, 16 B). The product textures are the caller's slots and the levelBins x 1 level table is
+		// (the rgba32f block grid, 16 B). When `unit6SingleG1` is true, adds the two full-res R32F Unit-6 scratch planes
+		// (`m_g1H` + `m_g1`, 2 * w * h * 4 B). The product textures are the caller's slots and the levelBins x 1 level table is
 		// not counted. 0 for a degenerate size.
-		uint64_t WorkingBytes(int w, int h, int B, int sub);
+		uint64_t WorkingBytes(int w, int h, int B, int sub, bool unit6SingleG1 = false);
 
 		// The Gaussian weights of GrainSplit::Gauss (radius max(1, ceil(3 sigma)), normalised over the taps).
 		int GaussRadius(double sigma);
