@@ -410,7 +410,7 @@ namespace GrainNodeTestsNs
 		// Pure-CPU shader body fingerprint and ViewGlsl version pin (moved from GrainUnitGpuTests per RP-12).
 		TEST_METHOD(GrainUnitPinsTheFullShaderBodies)
 		{
-			Assert::AreEqual(uint64_t(0xf87972fcfd6ff22cull), GrainSplit::Gpu::FullShaderFingerprint(), L"pass shader texts match post-seal POD2-H1 + W23-NEON-B1/M2 text");
+			Assert::AreEqual(uint64_t(0xb91bc301c48fd99full), GrainSplit::Gpu::FullShaderFingerprint(), L"pass shader texts match Wave P3 bit-exact 32x32 4K kernel text");
 			const double cu10in16 = 64.0 / 65535.0;
 			const std::string full = GrainSplit::Gpu::ViewGlsl(GrainSplit::Storage::Full, cu10in16);
 			const std::string compact = GrainSplit::Gpu::ViewGlsl(GrainSplit::Storage::Compact, cu10in16);

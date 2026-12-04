@@ -694,6 +694,7 @@ public:
 				pl_tex nextUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, false, 204u);
 				pl_tex outCodedDelta = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, true, 205u);
 				pl_tex outDelivUv = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RGBA32F, cW, cH, true, 206u);
+				pl_tex outDelivDelta = CreateGpuTexFilled(ctx.gpu, VpSkeleton::TexFormat::RG32F, cW, cH, true, 207u);
 
 				VpSkeleton::PlTexBackend cBackend(ctx.gpu);
 				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> cArena(cBackend);
@@ -751,6 +752,7 @@ public:
 						ChromaGpuOutput cOut{};
 						cOut.outCodedDeltaTex = outCodedDelta;
 						cOut.outDeliveredUvTex = outDelivUv;
+						cOut.outDeliveredDeltaTex = outDelivDelta;
 						cOut.readbackCellDiagnostics = false;
 
 						pl_dispatch_reset_frame(ctx.dispatch);
@@ -808,7 +810,7 @@ public:
 				engOff.Release(ctx.gpu);
 				engOn.Release(ctx.gpu);
 				cArena.Release();
-				for (pl_tex* t : { &recUv, &cleanUv, &prevUv, &nextUv, &outCodedDelta, &outDelivUv })
+				for (pl_tex* t : { &recUv, &cleanUv, &prevUv, &nextUv, &outCodedDelta, &outDelivUv, &outDelivDelta })
 					pl_tex_destroy(ctx.gpu, t);
 			}
 

@@ -229,8 +229,8 @@ namespace WaveP3GpuVramKernelTestsNs
 				pl_tex_blit_params bp{};
 				bp.src = src;
 				bp.dst = staging.tex;
-				bp.src_rc = { 0, 0, w, h };
-				bp.dst_rc = { 0, 0, w, h };
+				bp.src_rc = { 0, 0, 0, w, h, 1 };
+				bp.dst_rc = { 0, 0, 0, w, h, 1 };
 				bp.sample_mode = PL_TEX_SAMPLE_NEAREST;
 				pl_tex_blit(gpu, &bp);
 				return decodeRaw(staging.tex);
@@ -689,16 +689,16 @@ namespace WaveP3GpuVramKernelTestsNs
 					Assert::IsTrue(posEarlyIf != std::string::npos,
 						Wide(tag + ": missing workgroup-uniform 'if (nf_wg_open == 0u)' early-out").c_str());
 
-					// Verify NaN-open predicate '!(texelFetch(NFG_raw' ... '<= 0.0)' appears in the gate probe BEFORE early-out.
-					const size_t posNegFetch = fs.glsl.find("!(texelFetch(NFG_raw", posHook);
+					// Verify IEEE-754 NaN-open gate helper nf_gate_open(...) is defined and used BEFORE early-out.
+					const size_t posHelper = fs.glsl.find("bool nf_gate_open(float v)");
+					Assert::IsTrue(posHelper != std::string::npos && posHelper < posHook,
+						Wide(tag + ": missing IEEE-754 NaN-open helper nf_gate_open before hook()").c_str());
+					const size_t posNegFetch = fs.glsl.find("nf_gate_open(texelFetch(NFG_raw", posHook);
 					Assert::IsTrue(posNegFetch != std::string::npos && posNegFetch < posEarlyIf,
-						Wide(tag + ": gate probe must use NaN-open '!(texelFetch(NFG_raw, ...).x <= 0.0)' before early-out").c_str());
-					const size_t posLeZero = fs.glsl.find("<= 0.0)", posNegFetch);
-					Assert::IsTrue(posLeZero != std::string::npos && posLeZero < posEarlyIf,
-						Wide(tag + ": NaN-open predicate must compare '<= 0.0)' before early-out").c_str());
+						Wide(tag + ": gate probe must call nf_gate_open(texelFetch(NFG_raw, ...).x) before early-out").c_str());
 
 					// Verify workgroup-uniform barrier() appears AFTER gate probe and STRICTLY BEFORE 'if (nf_wg_open == 0u)'.
-					const size_t posGateBarrier = fs.glsl.find("barrier();", posLeZero);
+					const size_t posGateBarrier = fs.glsl.find("barrier();", posNegFetch);
 					Assert::IsTrue(posGateBarrier != std::string::npos && posGateBarrier < posEarlyIf,
 						Wide(tag + ": workgroup-uniform barrier() must precede 'if (nf_wg_open == 0u)'").c_str());
 
@@ -712,10 +712,10 @@ namespace WaveP3GpuVramKernelTestsNs
 						&& earlyBlock.find("vec4(0.0)") != std::string::npos,
 						Wide(tag + ": early-out block must write vec4(0.0) to both NFO0 and NFO1").c_str());
 
-					// Verify early-out precedes the shared tile load nf_t[...] so closed WGs skip global tile loads & conv ALU.
-					const size_t posTileLoad = fs.glsl.find("nf_t[", posHook);
+					// Verify early-out precedes the shared tile load nf_st(...) so closed WGs skip global tile loads & conv ALU.
+					const size_t posTileLoad = fs.glsl.find("nf_st(", posHook);
 					Assert::IsTrue(posTileLoad != std::string::npos && posEarlyRet < posTileLoad,
-						Wide(tag + ": early-out must execute BEFORE shared tile load nf_t[...]").c_str());
+						Wide(tag + ": early-out must execute BEFORE shared tile load nf_st(...)").c_str());
 
 					// Same-input negative control (Rule 3): ungated layer emits NO nf_wg_open / NFG_raw code.
 					const VpNets::FusedShader fsUngated = VpNets::FusedLayerGlsl(ungated, kind, fp16);
@@ -851,7 +851,7 @@ namespace WaveP3GpuVramKernelTestsNs
 			pl_tex_params outTp{};
 			outTp.w = toPlanes.width;
 			outTp.h = toPlanes.height;
-			outTp.format = pl_find_named_fmt(gpu, "rgb10_a2");
+			outTp.format = pl_find_named_fmt(gpu, "rgb10a2");
 			outTp.renderable = true;
 			outTp.host_readable = true;
 			outTp.blit_dst = (outTp.format && (outTp.format->caps & PL_FMT_CAP_BLITTABLE));

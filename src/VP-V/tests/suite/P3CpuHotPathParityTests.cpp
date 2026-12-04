@@ -1251,13 +1251,14 @@ namespace P3CpuHotPathParityTestsNs
 				Assert::IsFalse(CameraModel::FitWeighted(CameraModel::ModelType::Homography, collapsedPt, 4, scale, out));
 				Assert::IsFalse(CameraModel::SolveMinimal(CameraModel::ModelType::Homography, collapsedPt, 4, out));
 
+				// (b) Collinear source points on a 1D line (ms > spreadTol, md > spreadTol, 8x8 normal matrix rank-deficient).
 				CameraModel::Sample collapsedLine[6] = {
-					{ -500.0, -300.0, 0.0,  300.0, 1.0 },
-					{  500.0, -300.0, 0.0,  300.0, 1.0 },
-					{  500.0,  300.0, 0.0, -300.0, 1.0 },
-					{ -500.0,  300.0, 0.0, -300.0, 1.0 },
-					{ -200.0,  150.0, 0.0, -150.0, 1.0 },
-					{  250.0, -120.0, 0.0,  120.0, 1.0 }
+					{ -500.0, -250.0,  10.0,  20.0, 1.0 },
+					{ -300.0, -150.0,  12.0, -15.0, 1.0 },
+					{ -100.0,  -50.0,  -8.0,  35.0, 1.0 },
+					{  100.0,   50.0,  14.0, -25.0, 1.0 },
+					{  300.0,  150.0, -16.0,  40.0, 1.0 },
+					{  500.0,  250.0,  18.0, -10.0, 1.0 }
 				};
 				Assert::IsFalse(Mot01Ref::RefSolveHomography(collapsedLine, 6, false, scale, out));
 				Assert::IsFalse(CameraModel::FitWeighted(CameraModel::ModelType::Homography, collapsedLine, 6, scale, out));

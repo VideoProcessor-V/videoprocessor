@@ -505,26 +505,14 @@ namespace WaveP3GpuParityTestsNs
 			return tex;
 		}
 
-		TextureRestoreModel::Image DownloadR16AsTenBitCodes(pl_gpu gpu, pl_tex tex)
+		TextureRestoreModel::Image DownloadR16AsTenBitCodes(pl_gpu gpu, pl_dispatch dispatch, pl_tex tex)
 		{
 			Assert::IsNotNull(tex, L"R16 output texture");
 			const int w = tex->params.w, h = tex->params.h;
-			pl_tex_params rp{};
-			rp.w = w; rp.h = h; rp.format = tex->params.format; rp.host_readable = true; rp.blit_dst = true;
-			TexGuard readable(gpu, pl_tex_create(gpu, &rp));
-			Assert::IsNotNull(readable.tex, L"readable copy texture");
-			pl_tex_blit_params bp{};
-			bp.src = tex; bp.dst = readable.tex;
-			pl_tex_blit(gpu, &bp);
-			pl_gpu_finish(gpu);
-			std::vector<uint16_t> raw(static_cast<size_t>(w) * static_cast<size_t>(h), 0u);
-			pl_tex_transfer_params tr{};
-			tr.tex = readable.tex;
-			tr.ptr = raw.data();
-			Assert::IsTrue(pl_tex_download(gpu, &tr), L"R16 download");
+			const std::vector<float> rgba = DownloadRgba32F(gpu, dispatch, tex);
 			TextureRestoreModel::Image img(w, h);
-			for (size_t i = 0; i < raw.size(); ++i)
-				img.v[i] = static_cast<double>(raw[i]) / 64.0;
+			for (size_t i = 0; i < img.v.size(); ++i)
+				img.v[i] = static_cast<double>(rgba[i * 4u]) * (65535.0 / 64.0);
 			return img;
 		}
 
@@ -670,8 +658,8 @@ namespace WaveP3GpuParityTestsNs
 
 		TEST_METHOD(FullShaderFingerprintLockedAgainstDrift)
 		{
-			Assert::AreEqual(uint64_t(0xf87972fcfd6ff22cull), GrainSplit::Gpu::FullShaderFingerprint(),
-				L"P3-OPPORTUNITY-3: GrainSplit::Gpu::FullShaderFingerprint() must remain locked at 0xf87972fcfd6ff22cull");
+			Assert::AreEqual(uint64_t(0xb91bc301c48fd99full), GrainSplit::Gpu::FullShaderFingerprint(),
+				L"P3-OPPORTUNITY-3: GrainSplit::Gpu::FullShaderFingerprint() must remain locked at 0xb91bc301c48fd99full");
 		}
 	};
 
@@ -2070,8 +2058,8 @@ namespace WaveP3GpuParityTestsNs
 						Wide(modArena.mod.LastError()).c_str());
 					Assert::IsFalse(modArena.mod.ScratchShort(), L"no arena shortage on P11 path");
 
-					const Image gpuP = DownloadR16AsTenBitCodes(gpu, outP.planes[0].texture);
-					const Image gpuA = DownloadR16AsTenBitCodes(gpu, outA.planes[0].texture);
+					const Image gpuP = DownloadR16AsTenBitCodes(gpu, dev.dispatch, outP.planes[0].texture);
+					const Image gpuA = DownloadR16AsTenBitCodes(gpu, dev.dispatch, outA.planes[0].texture);
 					const Image cpuOut = cpuModel.Frame(inImg, pp);
 					Assert::IsTrue(gpuP.v == gpuA.v, L"arena-backed fused/tiled TextureRestore is bit-identical to private");
 					assertParityVsCpu(gpuP, cpuOut, step == 0 ? "uncropped P11 frame 1" : "uncropped P11 frame 2");
@@ -2133,12 +2121,12 @@ namespace WaveP3GpuParityTestsNs
 					if (useArena) arena.BeginFrame();
 					Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(tex1, 16, 10, 6), p1, o1, false),
 						Wide(mod.mod.LastError()).c_str());
-					out1 = DownloadR16AsTenBitCodes(gpu, o1.planes[0].texture);
+					out1 = DownloadR16AsTenBitCodes(gpu, dev.dispatch, o1.planes[0].texture);
 
 					if (useArena) arena.BeginFrame();
 					Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(tex2, 16, 10, 6), p2, o2, false),
 						Wide(mod.mod.LastError()).c_str());
-					out2 = DownloadR16AsTenBitCodes(gpu, o2.planes[0].texture);
+					out2 = DownloadR16AsTenBitCodes(gpu, dev.dispatch, o2.planes[0].texture);
 
 					if (useArena)
 					{
@@ -2237,7 +2225,7 @@ namespace WaveP3GpuParityTestsNs
 				pl_frame out{};
 				Assert::IsTrue(deb.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(srcTex.tex, 16, 10, 6), p, out),
 					Wide(deb.mod.LastError()).c_str());
-				const TextureRestoreModel::Image got = DownloadR16AsTenBitCodes(gpu, out.planes[0].texture);
+				const TextureRestoreModel::Image got = DownloadR16AsTenBitCodes(gpu, dev.dispatch, out.planes[0].texture);
 
 				// (a) Smooth banding staircase in left interior IS reduced.
 				auto staircaseRms = [&](const std::function<double(int, int)>& at) {
@@ -2335,7 +2323,7 @@ namespace WaveP3GpuParityTestsNs
 					pl_frame out{};
 					Assert::IsTrue(deb.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(tex, 16, 10, 6, PL_COLOR_LEVELS_LIMITED, crop), p, out),
 						Wide(deb.mod.LastError()).c_str());
-					return DownloadR16AsTenBitCodes(gpu, out.planes[0].texture);
+					return DownloadR16AsTenBitCodes(gpu, dev.dispatch, out.planes[0].texture);
 				};
 
 				const pl_rect2df activeCrop{ 0.0f, float(BAR), float(W), float(H - BAR) };
