@@ -4058,7 +4058,10 @@ namespace VideoProcessorTest
 						optCleanOrig.totalFrames = 14; optCleanOrig.warmupFrames = 4;
 						optCleanOrig.captureAtFrames = { 10 };
 						const SoakLegResult legCleanOrig = RunSoakLeg(optCleanOrig, { baseFrame }, env.nvMon, env.cfgPath);
-						AssertLegHealthy(optCleanOrig.name, legCleanOrig, 1u);
+						AssertLegHealthy(optCleanOrig.name, legCleanOrig, 1u, /*checkAttribution=*/false);
+						if (legCleanOrig.gpuPasses >= 0)
+							Assert::AreEqual(0LL, legCleanOrig.gpuPasses,
+								WideOf(optCleanOrig.name + ": Original pathway must record 0 VP-V GPU attribution passes").c_str());
 						const CaptureVerification cvCleanOrig = VerifyCaptureJson(legCleanOrig.captureJsons[0], plan.windowWidth, plan.windowHeight);
 						Assert::IsTrue(cvCleanOrig.valid);
 						cleanOrigSha = cvCleanOrig.sha256;
@@ -4354,7 +4357,10 @@ namespace VideoProcessorTest
 						optOrig.totalFrames = 14; optOrig.warmupFrames = 4;
 						optOrig.captureAtFrames = { 10 };
 						const SoakLegResult legOrig = RunSoakLeg(optOrig, { baseFrame }, env.nvMon, env.cfgPath);
-						AssertLegHealthy(optOrig.name, legOrig, 1u);
+						AssertLegHealthy(optOrig.name, legOrig, 1u, /*checkAttribution=*/false);
+						if (legOrig.gpuPasses >= 0)
+							Assert::AreEqual(0LL, legOrig.gpuPasses,
+								WideOf(optOrig.name + ": Original pathway must record 0 VP-V GPU attribution passes").c_str());
 						const CaptureVerification cvFlippedOrig = VerifyCaptureJson(legOrig.captureJsons[0], plan.windowWidth, plan.windowHeight);
 						Assert::IsTrue(cvFlippedOrig.valid);
 						DeleteCaptureFiles(legOrig.captureJsons[0]);
