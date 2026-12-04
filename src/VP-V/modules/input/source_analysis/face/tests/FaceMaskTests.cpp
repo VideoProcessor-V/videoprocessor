@@ -432,7 +432,7 @@ namespace VideoProcessorTest
 			FaceMask::Grid g; g.width = 512; g.height = 512;
 
 			// Negative control: exactly kMaxFaces (32) boxes with flags == 0 must NOT set kTruncated.
-			std::vector<FaceMask::Box> exact(size_t(FaceMask::kMaxFaces));
+			std::vector<FaceMask::Box> exact(static_cast<size_t>(FaceMask::kMaxFaces));
 			for (size_t i = 0; i < exact.size(); ++i)
 			{
 				const float x = float((i % 8u) * 64u + 4u);
@@ -747,7 +747,7 @@ namespace VideoProcessorTest
 				Assert::IsFalse(r.Ok());
 				Assert::IsTrue(r.cause == AcquireCause::NoOwnerFill, L"default off registers no kFaceMask owner fill");
 				Assert::IsFalse(HasEngagedFallbackId(h.Status(RE::StatusKind::Fallbacks), FaceMask::kFallbackId));
-				Assert::IsFalse(ContainsLinePart(h.Status(RE::StatusKind::Full), "faces:"));
+				Assert::IsFalse(ContainsLinePart(h.Status(RE::StatusKind::Lines), "faces:"));
 			}
 
 			// Also verify analysis_lane = on with default face_detect (unset/off): still no face tap sink, NoOwnerFill, no "faces:".
@@ -759,7 +759,7 @@ namespace VideoProcessorTest
 				VpSkeleton::SkeletonMemo* memo = h.sk.MemoOf(h.Host());
 				Assert::IsNotNull(memo);
 				Assert::IsTrue(memo->Acquire(kFaceMask, 1u, AcquireForm::Cpu).cause == AcquireCause::NoOwnerFill);
-				Assert::IsFalse(ContainsLinePart(h.Status(RE::StatusKind::Full), "faces:"));
+				Assert::IsFalse(ContainsLinePart(h.Status(RE::StatusKind::Lines), "faces:"));
 			}
 
 			// (b) face_detect = on with analysis_lane = off -> stays completely OFF.
@@ -771,7 +771,7 @@ namespace VideoProcessorTest
 				const Vpv::Skeleton::FrameMemo fm = h.sk.MemoFor(h.Host(), 1u);
 				Assert::IsTrue(fm.Valid());
 				Assert::IsTrue(fm.memo->Acquire(kFaceMask, 1u, AcquireForm::Cpu).cause == AcquireCause::NoOwnerFill);
-				Assert::IsFalse(ContainsLinePart(h.Status(RE::StatusKind::Full), "faces:"));
+				Assert::IsFalse(ContainsLinePart(h.Status(RE::StatusKind::Lines), "faces:"));
 			}
 
 			// (c) face_detect = on + analysis_lane = on + Original pathway (both cfg key and host originalFlag = 1) -> forced OFF.
@@ -781,14 +781,14 @@ namespace VideoProcessorTest
 				Assert::IsFalse(hCfgOrig.sk.Active(hCfgOrig.Host()));
 				Assert::IsFalse(Tap::Registered(hCfgOrig.Host(), FaceMask::kTapSinkName));
 				Assert::IsNull(hCfgOrig.sk.MemoOf(hCfgOrig.Host()));
-				Assert::IsFalse(ContainsLinePart(hCfgOrig.Status(RE::StatusKind::Full), "faces:"));
+				Assert::IsFalse(ContainsLinePart(hCfgOrig.Status(RE::StatusKind::Lines), "faces:"));
 
 				FaceSkeletonHarness hHostOrig("[vpv.skeleton]\nanalysis_lane = on\nface_detect = on\n");
 				hHostOrig.ApplySettings(1);
 				Assert::IsFalse(hHostOrig.sk.Active(hHostOrig.Host()));
 				Assert::IsFalse(Tap::Registered(hHostOrig.Host(), FaceMask::kTapSinkName));
 				Assert::IsNull(hHostOrig.sk.MemoOf(hHostOrig.Host()));
-				Assert::IsFalse(ContainsLinePart(hHostOrig.Status(RE::StatusKind::Full), "faces:"));
+				Assert::IsFalse(ContainsLinePart(hHostOrig.Status(RE::StatusKind::Lines), "faces:"));
 			}
 
 			// (d) Live on -> queue restart reset -> live off teardown.
@@ -804,7 +804,7 @@ namespace VideoProcessorTest
 				const AcquireResult pendingAcq = memo->Acquire(kFaceMask, 1u, AcquireForm::Cpu);
 				Assert::IsFalse(pendingAcq.Ok());
 				Assert::IsTrue(pendingAcq.cause == AcquireCause::ReadbackPending);
-				Assert::IsTrue(ContainsLinePart(h.Status(RE::StatusKind::Full), "faces: on (pending open)"));
+				Assert::IsTrue(ContainsLinePart(h.Status(RE::StatusKind::Lines), "faces: on (pending open)"));
 				Assert::IsFalse(HasEngagedFallbackId(h.Status(RE::StatusKind::Fallbacks), FaceMask::kFallbackId));
 
 				// Deliver seq=100 with 16x16 unsupported geometry (pure CPU short-circuit in Process(), never opens DirectML/GPU!):
@@ -822,7 +822,7 @@ namespace VideoProcessorTest
 				h.DriveFrame(100);
 				Assert::IsTrue(HasEngagedFallbackId(h.Status(RE::StatusKind::Fallbacks), FaceMask::kFallbackId),
 					L"Refresh engages product.face_mask when lastRunAbsence != None");
-				Assert::IsTrue(ContainsLinePart(h.Status(RE::StatusKind::Full), "last run failed (unsupported frame size)"));
+				Assert::IsTrue(ContainsLinePart(h.Status(RE::StatusKind::Lines), "last run failed (unsupported frame size)"));
 
 				// Negative control BEFORE OnQueue(Reset): seq=1 (< latestOffered_=100) declines with OwnerDeclined (NotRun).
 				const AcquireResult preReset = memo->Acquire(kFaceMask, 1u, AcquireForm::Cpu);
@@ -883,7 +883,7 @@ namespace VideoProcessorTest
 				const AcquireResult afterOff = memo->Acquire(kFaceMask, 2u, AcquireForm::Cpu);
 				Assert::IsFalse(afterOff.Ok());
 				Assert::IsTrue(afterOff.cause == AcquireCause::NoOwnerFill, L"on -> off unregisters kFaceMask owner fill");
-				Assert::IsFalse(ContainsLinePart(h.Status(RE::StatusKind::Full), "faces:"));
+				Assert::IsFalse(ContainsLinePart(h.Status(RE::StatusKind::Lines), "faces:"));
 			}
 		}
 

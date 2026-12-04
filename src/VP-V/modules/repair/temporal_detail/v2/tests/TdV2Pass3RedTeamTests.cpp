@@ -1588,10 +1588,9 @@ public:
 			Assert::IsTrue(gChVram.eng.ProcessChromaGpu(ctx.gpu, ctx.dispatch, cgi, cgo, &agCh.arena));
 			if (s == 1)
 			{
-				// HIGH-4 honest telemetry: ScratchArena uses RG16 for L (usedNorm16ChromaL == true) and RGBA32F for MH
-				// (usedNorm16ChromaMH == false, never falsely reporting RGBA16 when ScratchArena supplied RGBA32F!).
+				// SC-06 honest telemetry: ScratchArena now supports TexFormat::RGBA16 UNORM for Chroma MH bands as well as RG16 for L!
 				Assert::IsTrue(cgo.usedNorm16ChromaL, L"RealTime Chroma with norm16 must report usedNorm16ChromaL == true");
-				Assert::IsFalse(cgo.usedNorm16ChromaMH, L"Arena-backed Chroma must honestly report usedNorm16ChromaMH == false");
+				Assert::IsTrue(cgo.usedNorm16ChromaMH, L"Arena-backed Chroma with RGBA16 support must report usedNorm16ChromaMH == true");
 			}
 		}
 

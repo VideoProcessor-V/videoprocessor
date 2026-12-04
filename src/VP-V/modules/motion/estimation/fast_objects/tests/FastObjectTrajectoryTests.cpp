@@ -3223,7 +3223,8 @@ namespace VideoProcessorTest
 				FastObjectTracker& uncorrTrk = *uncorrTrkPtr;
 
 				// 10 disjoint clusters: 4 perpendicular (cos=0), 3 reversed (cos=-1), 3 oblique (+7, +16 -> cos = 0.401 < 0.5)
-				const int ubx[10] = { 2, 8, 14, 20, 26, 32, 38, 44, 50, 56 };
+				// Spaced 5 blocks (80 src px > vMax) apart in X with room for 8 monotonic +1-block (+16 src px in +X) steps inside p7W=60.
+				const int ubx[10] = { 2, 7, 12, 17, 22, 27, 32, 37, 42, 47 };
 				const int uby[10] = { 6, 14, 22, 6, 14, 22, 6, 14, 22, 10 };
 				const float urx[10] = {  0.0f,  0.0f,  0.0f,  0.0f, -18.0f, -16.0f, -20.0f,  7.0f,  7.0f,  7.0f };
 				const float ury[10] = { 18.0f, -18.0f, 16.0f, -16.0f,  0.0f,   0.0f,   0.0f, 16.0f, -16.0f, 16.0f };
@@ -3238,7 +3239,7 @@ namespace VideoProcessorTest
 					std::vector<float> rx(p7N, 0.0f), ry(p7N, 0.0f);
 					if (fi >= 3)
 					{
-						const int shift = (fi - 3) & 1; // fi=3 -> +0, fi=4 -> +1 block (+16 src px in +X!)
+						const int shift = (fi - 3); // monotonic +1 block (+16 src px in +X) every frame; never reverses onto -X clusters
 						for (int k = 0; k < 10; ++k)
 						{
 							const size_t idx = static_cast<size_t>(uby[k]) * static_cast<size_t>(p7W) + static_cast<size_t>(ubx[k] + shift);

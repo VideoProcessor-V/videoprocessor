@@ -796,10 +796,10 @@ namespace Tests
 				std::vector<float> u(n), g1, g2;
 				for (size_t i = 0; i < n; ++i)
 					u[i] = luma[i] * 255.0f;
-				const std::vector<float> t1 = SourceIdentity::FrameQuality::detail::GaussTaps(1.0);
-				const std::vector<float> t2 = SourceIdentity::FrameQuality::detail::GaussTaps(2.0);
-				SourceIdentity::FrameQuality::detail::Blur(u, g1, T, T, t1);
-				SourceIdentity::FrameQuality::detail::Blur(u, g2, T, T, t2);
+				const std::vector<float> t1 = VpUnit::BandFromBase::Taps<float>(1.0, 3.0, false, 0.0);
+				const std::vector<float> t2 = VpUnit::BandFromBase::Taps<float>(2.0, 3.0, false, 0.0);
+				VpUnit::BandFromBase::BlurTaps<float>(u, g1, T, T, t1, VpUnit::BandFromBase::EdgeMode::Reflect);
+				VpUnit::BandFromBase::BlurTaps<float>(u, g2, T, T, t2, VpUnit::BandFromBase::EdgeMode::Reflect);
 				std::vector<float> hp(n), e(n);
 				for (size_t i = 0; i < n; ++i)
 					hp[i] = u[i] - g1[i];
@@ -810,8 +810,8 @@ namespace Tests
 						for (int dy = -3; dy <= 3; ++dy)
 							for (int dx = -3; dx <= 3; ++dx)
 							{
-								const float v = hp[static_cast<size_t>(SourceIdentity::FrameQuality::detail::Reflect(y + dy, T)) * T
-									+ SourceIdentity::FrameQuality::detail::Reflect(x + dx, T)];
+								const float v = hp[static_cast<size_t>(VpUnit::BandFromBase::ReflectIndex(y + dy, T)) * T
+									+ VpUnit::BandFromBase::ReflectIndex(x + dx, T)];
 								s += static_cast<double>(v) * v;
 							}
 						e[static_cast<size_t>(y) * T + x] = static_cast<float>(s / 49.0);
@@ -821,10 +821,10 @@ namespace Tests
 				for (int y = 0; y < T; ++y)
 					for (int x = 0; x < T; ++x)
 					{
-						const int xm = SourceIdentity::FrameQuality::detail::Reflect(x - 1, T);
-						const int xp = SourceIdentity::FrameQuality::detail::Reflect(x + 1, T);
-						const int ym = SourceIdentity::FrameQuality::detail::Reflect(y - 1, T);
-						const int yp = SourceIdentity::FrameQuality::detail::Reflect(y + 1, T);
+						const int xm = VpUnit::BandFromBase::ReflectIndex(x - 1, T);
+						const int xp = VpUnit::BandFromBase::ReflectIndex(x + 1, T);
+						const int ym = VpUnit::BandFromBase::ReflectIndex(y - 1, T);
+						const int yp = VpUnit::BandFromBase::ReflectIndex(y + 1, T);
 						const double gx = 0.5 * (g2[static_cast<size_t>(y) * T + xp] - g2[static_cast<size_t>(y) * T + xm]);
 						const double gy = 0.5 * (g2[static_cast<size_t>(yp) * T + x] - g2[static_cast<size_t>(ym) * T + x]);
 						if (std::sqrt(gx * gx + gy * gy) < 3.0)
@@ -3191,10 +3191,10 @@ namespace Tests
 				std::vector<float> u(n), g1, g2;
 				for (size_t i = 0; i < n; ++i)
 					u[i] = luma[i] * 255.0f;
-				const std::vector<float> t1 = SourceIdentity::FrameQuality::detail::GaussTaps(1.0);
-				const std::vector<float> t2 = SourceIdentity::FrameQuality::detail::GaussTaps(2.0);
-				SourceIdentity::FrameQuality::detail::Blur(u, g1, T, T, t1);
-				SourceIdentity::FrameQuality::detail::Blur(u, g2, T, T, t2);
+				const std::vector<float> t1 = VpUnit::BandFromBase::Taps<float>(1.0, 3.0, false, 0.0);
+				const std::vector<float> t2 = VpUnit::BandFromBase::Taps<float>(2.0, 3.0, false, 0.0);
+				VpUnit::BandFromBase::BlurTaps<float>(u, g1, T, T, t1, VpUnit::BandFromBase::EdgeMode::Reflect);
+				VpUnit::BandFromBase::BlurTaps<float>(u, g2, T, T, t2, VpUnit::BandFromBase::EdgeMode::Reflect);
 				std::vector<float> hp(n), e(n);
 				for (size_t i = 0; i < n; ++i)
 					hp[i] = u[i] - g1[i];
@@ -3205,8 +3205,8 @@ namespace Tests
 						for (int dy = -3; dy <= 3; ++dy)
 							for (int dx = -3; dx <= 3; ++dx)
 							{
-								const int ry = SourceIdentity::FrameQuality::detail::Reflect(y + dy, T);
-								const int rx = SourceIdentity::FrameQuality::detail::Reflect(x + dx, T);
+								const int ry = VpUnit::BandFromBase::ReflectIndex(y + dy, T);
+								const int rx = VpUnit::BandFromBase::ReflectIndex(x + dx, T);
 								const float v = hp[static_cast<size_t>(ry) * T + rx];
 								s += static_cast<double>(v) * static_cast<double>(v);
 							}
@@ -3217,10 +3217,10 @@ namespace Tests
 				for (int y = 0; y < T; ++y)
 					for (int x = 0; x < T; ++x)
 					{
-						const int xm = SourceIdentity::FrameQuality::detail::Reflect(x - 1, T);
-						const int xp = SourceIdentity::FrameQuality::detail::Reflect(x + 1, T);
-						const int ym = SourceIdentity::FrameQuality::detail::Reflect(y - 1, T);
-						const int yp = SourceIdentity::FrameQuality::detail::Reflect(y + 1, T);
+						const int xm = VpUnit::BandFromBase::ReflectIndex(x - 1, T);
+						const int xp = VpUnit::BandFromBase::ReflectIndex(x + 1, T);
+						const int ym = VpUnit::BandFromBase::ReflectIndex(y - 1, T);
+						const int yp = VpUnit::BandFromBase::ReflectIndex(y + 1, T);
 						const double gx = 0.5 * (g2[static_cast<size_t>(y) * T + xp] - g2[static_cast<size_t>(y) * T + xm]);
 						const double gy = 0.5 * (g2[static_cast<size_t>(yp) * T + x] - g2[static_cast<size_t>(ym) * T + x]);
 						if (std::sqrt(gx * gx + gy * gy) < 3.0)
@@ -4045,7 +4045,7 @@ namespace Tests
 				const size_t nPix = static_cast<size_t>(kTile) * kTile;
 				std::vector<float> u(nPix), g1;
 				for (size_t i = 0; i < nPix; ++i) u[i] = natTile[i] * 255.0f;
-				SourceIdentity::FrameQuality::detail::Blur(u, g1, kTile, kTile, SourceIdentity::FrameQuality::detail::GaussTaps(1.0));
+				VpUnit::BandFromBase::BlurTaps<float>(u, g1, kTile, kTile, VpUnit::BandFromBase::Taps<float>(1.0, 3.0, false, 0.0), VpUnit::BandFromBase::EdgeMode::Reflect);
 				std::vector<float> hp(nPix);
 				for (size_t i = 0; i < nPix; ++i) hp[i] = u[i] - g1[i];
 				int boxOrderDiffs = 0;
@@ -4056,11 +4056,11 @@ namespace Tests
 						double sSep = 0.0;
 						for (int dy = -3; dy <= 3; ++dy)
 						{
-							const int ry = SourceIdentity::FrameQuality::detail::Reflect(y + dy, kTile);
+							const int ry = VpUnit::BandFromBase::ReflectIndex(y + dy, kTile);
 							double rowS = 0.0;
 							for (int dx = -3; dx <= 3; ++dx)
 							{
-								const float v = hp[static_cast<size_t>(ry) * kTile + SourceIdentity::FrameQuality::detail::Reflect(x + dx, kTile)];
+								const float v = hp[static_cast<size_t>(ry) * kTile + VpUnit::BandFromBase::ReflectIndex(x + dx, kTile)];
 								const double sq = static_cast<double>(v) * v;
 								sDirect += sq;
 								rowS += sq;

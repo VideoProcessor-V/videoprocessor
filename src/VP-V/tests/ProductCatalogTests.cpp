@@ -933,8 +933,12 @@ namespace ProductCatalogTestsNs
 				for (const ConsumerRow& r : ConsumerRows())
 					if (r.decl.id == u.consumerId) {
 						++unwiredFound;
-						Assert::IsTrue(r.family != nullptr && std::string(r.family).find("temporal detail") != std::string::npos,
-							L"the unwired rows are the temporal-detail family");
+						const bool isTdFamily = (r.family != nullptr && std::string(r.family).find("temporal detail") != std::string::npos);
+						const bool isFaceC = (u.consumerId >= uint16_t(kCatalogConsumerIdBase + 32)
+							&& u.consumerId <= uint16_t(kCatalogConsumerIdBase + 36)
+							&& u.item != nullptr && std::string(u.item).find("face") != std::string::npos);
+						Assert::IsTrue(isTdFamily || isFaceC,
+							L"the unwired rows are the temporal-detail family or declared FACE-C consumers");
 					}
 			Assert::AreEqual(UnwiredConsumers().size(), unwiredFound, L"every unwired id names a catalog row");
 			Assert::IsNull(ConsumerFlagOf(idCamFit, kP3AnalysisField), L"S10J B-3: camera fit no longer flags kP3AnalysisField");
