@@ -15,6 +15,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
 
 // detail_pulse_stabilise (DetailPulse.h has the maths). Three compute passes per new source
@@ -1072,16 +1074,185 @@ for (int q = 0; q < 4; q++) {
 		};
 
 
+		// Bug hunt 33 F1: the active picture. With one (PICT), every code read is clamped to it
+		// (its edge acts as the plane's border), only its pixels are measured and changed; the
+		// bars are the source exactly. Without one the macros expand to the old expressions.
+		const char* const PICT_MACROS = R"GLSL(
+#define PIC_LO(hi) ivec2(pic_rect.xy)
+#define PIC_HI(hi) ivec2(pic_rect.zw)
+#define PIC_IN(p) (all(greaterThanEqual(p, ivec2(pic_rect.xy))) && all(lessThanEqual(p, ivec2(pic_rect.zw))))
+#define PIC_HALF_IN(q) (all(greaterThanEqual(2 * (q), ivec2(pic_rect.xy))) && all(lessThanEqual(2 * (q) + ivec2(1), ivec2(pic_rect.zw))))
+)GLSL";
+		const char* const NO_PICT_MACROS = R"GLSL(
+#define PIC_LO(hi) ivec2(0)
+#define PIC_HI(hi) (hi)
+#define PIC_IN(p) true
+#define PIC_HALF_IN(q) true
+)GLSL";
+
+		const std::string& DefinesFor(bool rgb, bool pict)
+		{
+			static const std::string kDefs[4] = {
+				std::string(NO_PICT_MACROS),
+				std::string("#define DP_RGB 1\n") + NO_PICT_MACROS,
+				std::string("#define PICT 1\n") + PICT_MACROS,
+				std::string("#define DP_RGB 1\n#define PICT 1\n") + PICT_MACROS
+			};
+			return kDefs[(rgb ? 1 : 0) | (pict ? 2 : 0)];
+		}
+
+		const std::string& ReduceHeaderFor(bool ahead, bool useField)
+		{
+			static const std::string kBase = "#define RING " + std::to_string(kRingSlots) + "\n" + REDUCE_HEADER;
+			static const std::string kReduce[4] = {
+				kBase,
+				std::string("#define AHEAD 1\n") + kBase,
+				std::string("#define FIELD 1\n") + kBase,
+				std::string("#define FIELD 1\n#define AHEAD 1\n") + kBase
+			};
+			return kReduce[(ahead ? 1 : 0) | (useField ? 2 : 0)];
+		}
+
+		// REP-07: scale + gatherable keyed cache of BlockedConvGlsl / WeightsGlsl / BandMemo headers and composed pass headers
+		// so Prepare(), LowPass(), MeasureAndReduce(), and ApplyPass() perform zero steady-state string/vector allocations.
+		struct CachedPulseHeaders
+		{
+			int r1 = 0, gpR = 0;
+			std::string bandHeader;
+			std::string fastHeader;
+			std::string lowHeader;
+			std::string lowPassHeader[4];
+
+			struct SubEntry
+			{
+				uint32_t mask = 0;
+				std::shared_ptr<const std::string> text;
+			};
+			mutable std::mutex subMutex;
+			mutable SubEntry measureCache[32];
+			mutable size_t measureCount = 0;
+			mutable size_t measureNext = 0;
+			mutable SubEntry applyCache[32];
+			mutable size_t applyCount = 0;
+			mutable size_t applyNext = 0;
+
+			std::shared_ptr<const std::string> MeasureHeader(bool rgb, bool pict, bool fast, bool lowNormalised,
+				bool ahead, bool usePrev, bool useField, bool useP11, bool haveP11S4) const
+			{
+				const bool p11FastLow = useP11 && fast;
+				const uint32_t mask = (rgb ? 1u : 0u) | (pict ? 2u : 0u) | (fast ? 4u : 0u) | (lowNormalised ? 8u : 0u)
+					| (ahead ? 16u : 0u) | (usePrev ? 32u : 0u) | (useField ? 64u : 0u) | (p11FastLow ? 128u : 0u)
+					| (haveP11S4 ? 256u : 0u);
+				std::lock_guard<std::mutex> lock(subMutex);
+				for (size_t i = 0; i < measureCount; ++i)
+					if (measureCache[i].mask == mask)
+						return measureCache[i].text;
+				std::string h;
+				if (haveP11S4) h += "#define HAVE_P11_S4 1\n";
+				if (p11FastLow) h += "#define P11_FAST_LOW 1\n";
+				if (useField) h += "#define FIELD 1\n";
+				if (usePrev) h += "#define PREV 1\n";
+				if (ahead) h += "#define AHEAD 1\n";
+				if (lowNormalised) h += "#define LOW_NORMALISED 1\n";
+				h += DefinesFor(rgb, pict);
+				h += fast ? fastHeader : bandHeader;
+				std::shared_ptr<const std::string> built = std::make_shared<const std::string>(std::move(h));
+				const size_t slot = (measureCount < 32u) ? measureCount++ : (measureNext++ % 32u);
+				measureCache[slot] = SubEntry{ mask, built };
+				return built;
+			}
+
+			std::shared_ptr<const std::string> ApplyHeader(bool rgb, bool pict, bool fast, bool lowNormalised, bool xgeo) const
+			{
+				const uint32_t mask = (rgb ? 1u : 0u) | (pict ? 2u : 0u) | (fast ? 4u : 0u) | (lowNormalised ? 8u : 0u)
+					| (xgeo ? 16u : 0u);
+				std::lock_guard<std::mutex> lock(subMutex);
+				for (size_t i = 0; i < applyCount; ++i)
+					if (applyCache[i].mask == mask)
+						return applyCache[i].text;
+				std::string h;
+				if (xgeo) h += "#define XGEO 1\n";
+				if (lowNormalised) h += "#define LOW_NORMALISED 1\n";
+				h += DefinesFor(rgb, pict);
+				if (fast)
+				{
+					h += APPLY_HEADER;
+					h += fastHeader;
+				}
+				else
+				{
+					h += bandHeader;
+					h += APPLY_HEADER;
+				}
+				std::shared_ptr<const std::string> built = std::make_shared<const std::string>(std::move(h));
+				const size_t slot = (applyCount < 32u) ? applyCount++ : (applyNext++ % 32u);
+				applyCache[slot] = SubEntry{ mask, built };
+				return built;
+			}
+		};
+
+		std::shared_ptr<const CachedPulseHeaders> CachedHeadersFor(double scale, bool gatherable)
+		{
+			uint64_t scaleBits = 0;
+			std::memcpy(&scaleBits, &scale, sizeof(scaleBits));
+			struct Entry
+			{
+				uint64_t scaleBits = 0;
+				bool gatherable = false;
+				std::shared_ptr<const CachedPulseHeaders> val;
+			};
+			static std::mutex s_mutex;
+			static Entry s_entries[16];
+			static size_t s_count = 0;
+			static size_t s_next = 0;
+			{
+				std::lock_guard<std::mutex> lock(s_mutex);
+				for (size_t i = 0; i < s_count; ++i)
+					if (s_entries[i].scaleBits == scaleBits && s_entries[i].gatherable == gatherable)
+						return s_entries[i].val;
+			}
+			std::shared_ptr<CachedPulseHeaders> h = std::make_shared<CachedPulseHeaders>();
+			h->r1 = FineRadius(scale);
+			h->gpR = GrainPreserve::LowRadius(WideSigma(scale));
+			VpUnit::BandMemo::BandKey lowKey;
+			lowKey.resolution = VpUnit::BandMemo::Stage::Half;
+			lowKey.sigmaPx = WideSigma(scale);
+			lowKey.law = VpUnit::BandMemo::Law::Low;
+			lowKey.edge = VpUnit::BandFromBase::EdgeMode::Replicate;
+			h->bandHeader = "#define R1 " + std::to_string(h->r1) + "\n" + "#define RING " + std::to_string(kRingSlots) + "\n" +
+				WeightsGlsl("fw", "FW_R", h->r1, FineWeight, scale) +
+				VpUnit::BandMemo::GlslOf(lowKey) + BAND_HEADER + VpUnit::HalfLuma::GlslMean4() + LOW_HEADER;
+			const std::string gather = gatherable ? "#define GATHER 1\n" : "";
+			h->fastHeader = "#define R1 " + std::to_string(h->r1) + "\n#define RING " + std::to_string(kRingSlots) + "\n" + gather +
+				BAND_DECL_FAST + BlockedConvGlsl("across8", h->r1, FineWeight, scale, 8, "1", true) +
+				BlockedConvGlsl("fine4", h->r1, FineWeight, scale, 4, "BLKP", false) +
+				QUAD_FUNCS + BAND_FUNCS_FAST;
+			h->lowHeader = "#define GP_R " + std::to_string(h->gpR) + "\n" + gather + LOW_HEADER_FAST +
+				BlockedConvGlsl("gp_across8", h->gpR, LowWeightAt, WideSigma(scale), 8, "1", true) +
+				BlockedConvGlsl("gp_down4", h->gpR, LowWeightAt, WideSigma(scale), 4, "LTP", false) + QUAD_FUNCS +
+				VpUnit::HalfLuma::GlslMean4();
+			for (int i = 0; i < 4; ++i)
+				h->lowPassHeader[i] = DefinesFor((i & 1) != 0, (i & 2) != 0) + h->lowHeader;
+
+			std::shared_ptr<const CachedPulseHeaders> res = h;
+			{
+				std::lock_guard<std::mutex> lock(s_mutex);
+				for (size_t i = 0; i < s_count; ++i)
+					if (s_entries[i].scaleBits == scaleBits && s_entries[i].gatherable == gatherable)
+						return s_entries[i].val;
+				const size_t slot = (s_count < 16u) ? s_count++ : (s_next++ % 16u);
+				s_entries[slot] = Entry{ scaleBits, gatherable, res };
+			}
+			return res;
+		}
+
 		struct Constants
 		{
 			Geometry geometry;
 			int r1 = 0, gpR = 0;
 			int tilesX = 0, tilesY = 0;
-			std::string bandHeader;
+			std::shared_ptr<const CachedPulseHeaders> headers;
 			size_t bandShmem = 0;
-			// detail_pulse_fast: its header (textureGather when the plane's format allows it) and
-			// shared memory with the low band computed / read back.
-			std::string fastHeader, lowHeader;
 			size_t fastShmem = 0, lowShmem = 0;
 			int halfW = 0, halfH = 0, lowTilesX = 0, lowTilesY = 0;
 			float codeScale = 1.0f;
@@ -1137,33 +1308,15 @@ for (int q = 0; q < 4; q++) {
 			c.geometry.w = luma->params.w;
 			c.geometry.h = luma->params.h;
 			c.geometry.scale = Scale(params.planeLines > 0.0 ? params.planeLines : luma->params.h);
-			c.r1 = FineRadius(c.geometry.scale);
-			c.gpR = GrainPreserve::LowRadius(WideSigma(c.geometry.scale));
+			c.headers = CachedHeadersFor(c.geometry.scale, luma->params.format->gatherable);
+			c.r1 = c.headers->r1;
+			c.gpR = c.headers->gpR;
 			c.tilesX = (c.geometry.w + kTilePx - 1) / kTilePx;
 			c.tilesY = (c.geometry.h + kTilePx - 1) / kTilePx;
-			VpUnit::BandMemo::BandKey lowKey;
-			lowKey.resolution = VpUnit::BandMemo::Stage::Half;
-			lowKey.sigmaPx = WideSigma(c.geometry.scale);
-			lowKey.law = VpUnit::BandMemo::Law::Low;
-			lowKey.edge = VpUnit::BandFromBase::EdgeMode::Replicate;
-			c.bandHeader = "#define R1 " + std::to_string(c.r1) + "\n" + "#define RING " + std::to_string(kRingSlots) + "\n" +
-				WeightsGlsl("fw", "FW_R", c.r1, FineWeight, c.geometry.scale) +
-				VpUnit::BandMemo::GlslOf(lowKey) + BAND_HEADER + VpUnit::HalfLuma::GlslMean4() + LOW_HEADER;
 			const int sw = kTilePx + 2 * c.r1, hl = kTilePx / 2 + 2, rb = hl + 2 * c.gpR;
 			c.bandShmem = sizeof(float) * (sw * sw + sw * kTilePx + hl * hl + 1024 + rb * rb + rb * hl);
 			c.halfW = (c.geometry.w + 1) / 2;
 			c.halfH = (c.geometry.h + 1) / 2;
-			// detail_pulse_fast: the band passes' and the low pass's headers (textureGather when
-			// the plane's format allows it, else four clamped fetches).
-			const std::string gather = luma->params.format->gatherable ? "#define GATHER 1\n" : "";
-			c.fastHeader = "#define R1 " + std::to_string(c.r1) + "\n#define RING " + std::to_string(kRingSlots) + "\n" + gather +
-				BAND_DECL_FAST + BlockedConvGlsl("across8", c.r1, FineWeight, c.geometry.scale, 8, "1", true) +
-				BlockedConvGlsl("fine4", c.r1, FineWeight, c.geometry.scale, 4, "BLKP", false) +
-				QUAD_FUNCS + BAND_FUNCS_FAST;
-			c.lowHeader = "#define GP_R " + std::to_string(c.gpR) + "\n" + gather + LOW_HEADER_FAST +
-				BlockedConvGlsl("gp_across8", c.gpR, LowWeightAt, WideSigma(c.geometry.scale), 8, "1", true) +
-				BlockedConvGlsl("gp_down4", c.gpR, LowWeightAt, WideSigma(c.geometry.scale), 4, "LTP", false) + QUAD_FUNCS +
-				VpUnit::HalfLuma::GlslMean4();
 			c.fastShmem = sizeof(float) * (sw * (sw + 1) + sw * (kTilePx + 1) + hl * hl + 9);
 			const int lr = kLowTile + 2 * c.gpR;
 			c.lowShmem = sizeof(float) * (lr * (lr + 1) + lr * (kLowTile + 1));
@@ -1209,28 +1362,6 @@ for (int q = 0; q < 4; q++) {
 			}
 		}
 
-		// Bug hunt 33 F1: the active picture. With one (PICT), every code read is clamped to it
-		// (its edge acts as the plane's border), only its pixels are measured and changed; the
-		// bars are the source exactly. Without one the macros expand to the old expressions.
-		const char* const PICT_MACROS = R"GLSL(
-#define PIC_LO(hi) ivec2(pic_rect.xy)
-#define PIC_HI(hi) ivec2(pic_rect.zw)
-#define PIC_IN(p) (all(greaterThanEqual(p, ivec2(pic_rect.xy))) && all(lessThanEqual(p, ivec2(pic_rect.zw))))
-#define PIC_HALF_IN(q) (all(greaterThanEqual(2 * (q), ivec2(pic_rect.xy))) && all(lessThanEqual(2 * (q) + ivec2(1), ivec2(pic_rect.zw))))
-)GLSL";
-		const char* const NO_PICT_MACROS = R"GLSL(
-#define PIC_LO(hi) ivec2(0)
-#define PIC_HI(hi) (hi)
-#define PIC_IN(p) true
-#define PIC_HALF_IN(q) true
-)GLSL";
-
-		std::string Defines(const Constants& c)
-		{
-			return std::string(c.rgb ? "#define DP_RGB 1\n" : "") + (c.pict ? "#define PICT 1\n" : "") +
-				(c.pict ? PICT_MACROS : NO_PICT_MACROS);
-		}
-
 		// The plane-reading variables (code_scale, or the RGB luma's).
 		int CodeVars(const Constants& c, pl_shader_var* v)
 		{
@@ -1272,7 +1403,8 @@ for (int q = 0; q < 4; q++) {
 			const pl_shader_desc d[2] = { Sampled("src", luma), Storage("low_out", lowOut) };
 			pl_shader_var v[4];
 			const int nv = CodeVars(c, v);
-			if (!Compute(dispatch, "VideoProcessor detail pulse: low band", Defines(c) + c.lowHeader, LOW_BODY_FAST, d, 2, v, nv,
+			const int defIdx = (c.rgb ? 1 : 0) | (c.pict ? 2 : 0);
+			if (!Compute(dispatch, "VideoProcessor detail pulse: low band", c.headers->lowPassHeader[defIdx], LOW_BODY_FAST, d, 2, v, nv,
 				c.lowShmem, c.lowTilesX, c.lowTilesY, timed ? 3 : -1))
 			{
 				error = "the low band pass failed";
@@ -1464,16 +1596,11 @@ for (int q = 0; q < 4; q++) {
 					v[nv++] = { pl_var_int("p11_block"), &p11Block, true };
 					v[nv++] = { pl_var_float("p11_code_scale2"), &p11CodeScale2, true };
 				}
-				std::string header = Defines(c) + (fast ? c.fastHeader : c.bandHeader);
-				if (lowNormalised) header = "#define LOW_NORMALISED 1\n" + header;
-				if (ahead) header = "#define AHEAD 1\n" + header;
-				if (usePrev) header = "#define PREV 1\n" + header;
-				if (useField) header = "#define FIELD 1\n" + header;
-				if (useP11 && fast) header = "#define P11_FAST_LOW 1\n" + header;
-				if (haveP11S4) header = "#define HAVE_P11_S4 1\n" + header;
+				const std::shared_ptr<const std::string> header = c.headers->MeasureHeader(
+					c.rgb, c.pict, fast, lowNormalised, ahead, usePrev, useField, useP11, haveP11S4);
 				const char* body = useP11 ? P11_MEASURE_BODY : (fast ? FAST_MEASURE_BODY : MEASURE_BODY);
 				if (!Compute(dispatch, ahead ? "VideoProcessor detail pulse: measure (look-ahead)" : "VideoProcessor detail pulse: measure",
-					header, body, d, nd, v, nv, fast ? c.fastShmem : MeasureShmem(c), c.tilesX, c.tilesY, ahead ? -1 : 0))
+					*header, body, d, nd, v, nv, fast ? c.fastShmem : MeasureShmem(c), c.tilesX, c.tilesY, ahead ? -1 : 0))
 				{
 					error = "the measure pass failed";
 					return false;
@@ -1504,11 +1631,8 @@ for (int q = 0; q < 4; q++) {
 					{ pl_var_int("n_use"), &nUse, true },
 					{ pl_var_int("ahead_valid"), &aheadOn, true },
 					{ pl_var_float("fade_keep2"), &fadeKeep2, true } };
-				std::string header = "#define RING " + std::to_string(kRingSlots) + "\n" + REDUCE_HEADER;
-				if (ahead) header = "#define AHEAD 1\n" + header;
-				if (useField) header = "#define FIELD 1\n" + header;
 				if (!Compute(dispatch, ahead ? "VideoProcessor detail pulse: reduce (look-ahead)" : "VideoProcessor detail pulse: reduce",
-					header, REDUCE_BODY, d, 3, v, 13, sizeof(float) * 1024, 1, 1, ahead ? -1 : 1))
+					ReduceHeaderFor(ahead, useField), REDUCE_BODY, d, 3, v, 13, sizeof(float) * 1024, 1, 1, ahead ? -1 : 1))
 				{
 					error = "the reduce pass failed";
 					return false;
@@ -1534,12 +1658,11 @@ for (int q = 0; q < 4; q++) {
 			pl_shader_var v[5];
 			int nv = CodeVars(c, v);
 			if (tileRatio) v[nv++] = { pl_var_vec2("tile_ratio"), tileRatio, true };
-			std::string header = fast ? Defines(c) + APPLY_HEADER + c.fastHeader : Defines(c) + c.bandHeader + APPLY_HEADER;
-			if (lowNormalised) header = "#define LOW_NORMALISED 1\n" + header;
-			if (tileRatio) header = "#define XGEO 1\n" + header;
+			const std::shared_ptr<const std::string> header = c.headers->ApplyHeader(
+				c.rgb, c.pict, fast, lowNormalised, tileRatio != nullptr);
 			const size_t shmem = fast ? c.fastShmem : c.bandShmem + sizeof(float) * 9;
 			if (!Compute(dispatch, tileRatio ? "VideoProcessor detail pulse: apply (other geometry)" : "VideoProcessor detail pulse: apply",
-				header, fast ? FAST_APPLY_BODY : APPLY_BODY, d, nd, v, nv, shmem, c.tilesX, c.tilesY, tileRatio ? -1 : 2))
+				*header, fast ? FAST_APPLY_BODY : APPLY_BODY, d, nd, v, nv, shmem, c.tilesX, c.tilesY, tileRatio ? -1 : 2))
 			{
 				error = "the apply pass failed";
 				return false;

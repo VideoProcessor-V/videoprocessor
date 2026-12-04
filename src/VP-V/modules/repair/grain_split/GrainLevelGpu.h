@@ -50,6 +50,7 @@
 #include <VP-V/core/hub/HostSlots.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
@@ -58,8 +59,10 @@
 #include <libplacebo/colorspace.h>
 #include <libplacebo/dispatch.h>
 
+#include <algorithm>
 #include <atomic>
 #include <climits>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -79,6 +82,13 @@ namespace GrainSplit
 		constexpr const char* kOwnerUnit = Gpu::kOwnerUnit;                // the catalog's kP10gGrainLevel owner (ProductCatalog.h)
 		constexpr const char* kFallbackId = "grain_level_temporal";        // the Fallbacks id (refs/120 fallback visibility)
 		constexpr int kGroupEdge = 16;                                       // workgroup edge: one workgroup per block
+
+		// P3-OPPORTUNITY-1a: match the lane P10 scale at >= 4K (2.0 at 2160p -> B=32, 4.0 at 4320p -> B=64) while
+		// holding scale 1.0 (B=16) at <= 1440p so existing <= 1080p tests stay exact and 4K hits LaneSlot directly.
+		inline double ScaleForHeight(int h)
+		{
+			return (std::max)(1.0, static_cast<double>(RegionEvidence::BlockSizeFor(h)) / 16.0);
+		}
 
 		// Reserve per fill, DERIVED from the source (rule 6): kP10gGrainLevel's DECLARED size rule at the source luma size. 0 = no size.
 		inline uint64_t ReserveBytes(VpSkeleton::Dims luma)
@@ -190,6 +200,55 @@ if (gv_li == 0u)
 }
 )GLSL";
 
+		// REP-06a + P3-OPPORTUNITY-1b: crop-uniform variant of HeaderGlsl / kBodyGlsl so active-picture boundary
+		// shifts trigger 0 shader recompilations (uniform ivec4 gv_active_rect) and Q6 depth-scaled lane P10 reuse
+		// scales N_b cleanly via uniform float gv_n_scale ((q6Cu / cu)^2; 1.0 for native-depth splits).
+		inline std::string HeaderGlslUniforms(const Gpu::Frame& f)
+		{
+			return Gpu::ViewGlsl(f.storage, f.codeUnit) + "#define GV_B " + std::to_string(f.B) + "\n#define GV_W " + std::to_string(f.w) +
+				"\n#define GV_H " + std::to_string(f.h) + "\nshared vec2 gv_sum[256];\n";
+		}
+		constexpr const char* kBodyGlslUniforms = R"GLSL(
+ivec2 gv_blk = ivec2(gl_WorkGroupID.xy);
+ivec2 gv_org = gv_blk * GV_B;
+uint gv_li = gl_LocalInvocationIndex;
+vec2 gv_acc = vec2(0.0);
+for (int y = int(gl_LocalInvocationID.y); y < GV_B; y += 16)
+    for (int x = int(gl_LocalInvocationID.x); x < GV_B; x += 16)
+    {
+        ivec2 p = gv_org + ivec2(x, y);
+        if (p.x >= gv_active_rect.x && p.x < gv_active_rect.z && p.y >= gv_active_rect.y && p.y < gv_active_rect.w)
+        {
+            float f = gs_fetch(p).z;
+            gv_acc += vec2(f * f, 1.0);
+        }
+    }
+gv_sum[gv_li] = gv_acc;
+barrier();
+for (uint s = 128u; s > 0u; s >>= 1u)
+{
+    if (gv_li < s)
+        gv_sum[gv_li] += gv_sum[gv_li + s];
+    barrier();
+}
+if (gv_li == 0u)
+{
+    vec2 t = gv_sum[0];
+    if (t.y > 0.0)
+    {
+        float n = gs_blocks(gv_blk).x * gv_n_scale;
+        float mf2 = t.x / t.y;
+        imageStore(gv_out, gv_blk, vec4(n, 0.0, mf2 * n, -1.0));
+    }
+    else
+    {
+        // W23-NEON-M2: extend border active block grain level N_b (not 0.0) into bar blocks so
+        // bilinear sampling across letterbox edges in AdaptiveDownscale never creates sharpening halos.
+        imageStore(gv_out, gv_blk, vec4(gs_blocks(gv_blk).x * gv_n_scale, 0.0, 0.0, -1.0));
+    }
+}
+)GLSL";
+
 		inline bool Decline(VpSkeleton::OwnerFillOutput& out, Counters* c, const std::string& why)
 		{
 			out.declineReason = "grain level: " + why;
@@ -235,30 +294,16 @@ if (gv_li == 0u)
 				const pl_tex plane = static_cast<pl_tex>(src.gpu.resource);
 				const int w = plane->params.w, h = plane->params.h;
 				const int depth = ColorDepthOf(facts->repr.bits);
-				const int B = Gpu::BlockFor(1.0);
-				// The P10 split of this frame's full luma at scale 1.0 (variant Acquire: the owner computes it once per frame and key).
+				const double p10Scale = ScaleForHeight(h);
+				const int B = Gpu::BlockFor(p10Scale);
+				// The P10 split of this frame's full luma at ScaleForHeight(h) (hits LaneSlot directly at 1080p/4K/8K).
 				const VpSkeleton::AcquireResult split = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireForm::Gpu,
-					Gpu::VariantFor(w, h, 1.0, depth));
+					Gpu::VariantFor(w, h, p10Scale, depth));
 				if (!split.Ok())
 					return Decline(out, c, std::string("grain split unavailable: ") + VpSkeleton::Token(split.cause));
 				// The code unit reads the plane's texture format: only the fit test needs it, and a plane without one declines.
 				if (plane->params.format == nullptr)
 					return Decline(out, c, "the source plane has no texture format");
-				const double cu = VpvGpu::CodeUnit(plane, facts->repr.bits, depth);
-				const Gpu::Frame* gs = Gpu::FrameOf(split);
-				if (Gpu::CheckFit(gs, w, h, B, 1.0, cu, 0, req.seq) != Gpu::FitResult::Fits)
-					return Decline(out, c, "the grain split variant does not fit the frame's luma");
-				VpSkeleton::TexShape shape;
-				shape.w = uint32_t(gs->bw);
-				shape.h = uint32_t(gs->bh);
-				shape.fmt = VpSkeleton::TexFormat::RGBA32F;
-				std::string why;
-				if (!req.gpu->Allocate(shape, out.gpu, why))
-					return Decline(out, c, why);
-				const pl_tex dst = static_cast<pl_tex>(out.gpu.resource);
-				std::vector<pl_shader_desc> desc;
-				Gpu::BindView(*gs, desc);   // THE ONE READ ACCESSOR's descriptors
-				desc.push_back(VpvGpu::Storage("gv_out", dst));
 				int ax0 = 0, ay0 = 0, ax1 = w, ay1 = h;
 				{
 					const float cx0 = facts->crop.x0 < facts->crop.x1 ? facts->crop.x0 : facts->crop.x1;
@@ -272,11 +317,65 @@ if (gv_li == 0u)
 						ax1 = static_cast<int>(std::ceil(static_cast<double>(cx1) - 1e-6));
 						ay1 = static_cast<int>(std::ceil(static_cast<double>(cy1) - 1e-6));
 					}
+					if (ax1 <= ax0 || ay1 <= ay0)
+					{
+						ax0 = 0; ay0 = 0; ax1 = w; ay1 = h;
+					}
+					else
+					{
+						ax0 = (std::max)(0, (std::min)(w - 1, ax0));
+						ay0 = (std::max)(0, (std::min)(h - 1, ay0));
+						ax1 = (std::max)(ax0 + 1, (std::min)(w, ax1));
+						ay1 = (std::max)(ay0 + 1, (std::min)(h, ay1));
+					}
 				}
-				const std::string header = HeaderGlsl(*gs, ax0, ay0, ax1, ay1);
+				const bool hasActiveCrop = (ax0 > 0 || ay0 > 0 || ax1 < w || ay1 < h);
+				const double cu = VpvGpu::CodeUnit(plane, facts->repr.bits, depth);
+				const Gpu::Frame* gs = Gpu::FrameOf(split);
+				float gvNScale = 1.0f;
+				bool fits = (Gpu::CheckFit(gs, w, h, B, p10Scale, cu, 0, req.seq) == Gpu::FitResult::Fits);
+				// P3-OPPORTUNITY-1b: Q6 depth-scaled LaneSlot P10 reuse on uncropped 8-bit/12-bit limited-range UNORM planes.
+				if (!fits && split.source == VpSkeleton::AcquireSource::LaneSlot &&
+					(depth == 8 || depth == 12) && !facts->fullRange && !hasActiveCrop &&
+					plane->params.format->type == PL_FMT_UNORM && plane->params.format->num_components == 1)
+				{
+					const int compDepth = plane->params.format->component_depth[0];
+					const int sampleDepth = facts->repr.bits.sample_depth > 0 ? facts->repr.bits.sample_depth : compDepth;
+					const int bitShift = facts->repr.bits.bit_shift;
+					const double q6Cu = 64.0 / 65535.0;
+					const bool matchesTapLaw =
+						(depth == 12 && compDepth == 16 && sampleDepth == 16 && bitShift == 4 && cu * DepthScale(12) == q6Cu) ||
+						(depth == 8 && compDepth == 16 && sampleDepth == 16 && bitShift == 8 && cu * DepthScale(8) == q6Cu) ||
+						(depth == 8 && compDepth == 8 && sampleDepth == 8 && bitShift == 0);
+					if (matchesTapLaw && cu > 0.0 && Gpu::CheckFit(gs, w, h, B, p10Scale, q6Cu, 0, req.seq) == Gpu::FitResult::Fits)
+					{
+						const double scaleRatio = q6Cu / cu;
+						gvNScale = static_cast<float>(scaleRatio * scaleRatio);
+						fits = true;
+					}
+				}
+				if (!fits)
+					return Decline(out, c, "the grain split variant does not fit the frame's luma");
+				VpSkeleton::TexShape shape;
+				shape.w = uint32_t(gs->bw);
+				shape.h = uint32_t(gs->bh);
+				shape.fmt = VpSkeleton::TexFormat::RGBA32F;
+				std::string why;
+				if (!req.gpu->Allocate(shape, out.gpu, why))
+					return Decline(out, c, why);
+				const pl_tex dst = static_cast<pl_tex>(out.gpu.resource);
+				std::vector<pl_shader_desc> desc;
+				Gpu::BindView(*gs, desc);   // THE ONE READ ACCESSOR's descriptors
+				desc.push_back(VpvGpu::Storage("gv_out", dst));
+				const int activeRect[4] = { ax0, ay0, ax1, ay1 };
+				const pl_shader_var vars[2] = {
+					{ pl_var_ivec4("gv_active_rect"), activeRect, true },
+					{ pl_var_float("gv_n_scale"), &gvNScale, true }
+				};
+				const std::string header = HeaderGlslUniforms(*gs);
 				const size_t shmem = size_t(kGroupEdge) * size_t(kGroupEdge) * 2u * sizeof(float);
-				if (!VpvGpu::Pass(static_cast<pl_dispatch>(req.gpu->Dispatch()), "VP-V grain level (single-frame)", header, kBodyGlsl,
-						desc.data(), int(desc.size()), nullptr, 0, gs->bw, gs->bh, shmem, kGroupEdge, kGroupEdge))
+				if (!VpvGpu::Pass(static_cast<pl_dispatch>(req.gpu->Dispatch()), "VP-V grain level (single-frame)", header, kBodyGlslUniforms,
+						desc.data(), int(desc.size()), vars, 2, gs->bw, gs->bh, shmem, kGroupEdge, kGroupEdge))
 					return Decline(out, c, "shader rejected or dispatch failed");
 				std::shared_ptr<GrainLevelFacts> lvlFacts = std::make_shared<GrainLevelFacts>();
 				lvlFacts->sourceBits = depth;

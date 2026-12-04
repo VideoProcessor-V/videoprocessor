@@ -93,6 +93,24 @@ namespace GrainSplit
 			return k;
 		}
 
+		// P3-OPPORTUNITY-1c: packed semi-planar vec2 CbCr chroma split variant (plane = 1, param0 = kChromaPairParam).
+		// Computes both Cb and Cr in 7 packed vec2 compute dispatches instead of 14 scalar passes (or cleanly falls back to
+		// 2 scalar splits within the same reserve if packed shared-memory exceeds device maxShmem).
+		constexpr uint16_t kChromaPairParam = 1u;
+
+		struct ChromaPairFrame
+		{
+			Frame cb;
+			Frame cr;
+		};
+
+		inline VpSkeleton::VariantKey ChromaPairVariantFor(int w, int h, double scale, int colorDepth)
+		{
+			VpSkeleton::VariantKey k = ChromaVariantFor(1, w, h, scale, colorDepth);
+			k.param0 = kChromaPairParam;
+			return k;
+		}
+
 		// The owner of the kP10GrainSplit and kP10cGrainSplitChroma GPU variants. Its fill runs on the render thread (the memo's
 		// GPU fill contract) with the request's GPU context; the memo must outlive Register .. Unregister.
 		class VariantOwner
@@ -110,7 +128,8 @@ namespace GrainSplit
 			static uint32_t ChromaServedAxes()
 			{
 				return VpSkeleton::VariantKey::kAxisPlane | VpSkeleton::VariantKey::kAxisSize
-					| VpSkeleton::VariantKey::kAxisScale | VpSkeleton::VariantKey::kAxisCodeUnit;
+					| VpSkeleton::VariantKey::kAxisScale | VpSkeleton::VariantKey::kAxisCodeUnit
+					| VpSkeleton::VariantKey::kAxisParam0;
 			}
 
 			// The reserve of a variant (OwnerFill::reserveFor): every texture its fill makes, by the unit's one size law
@@ -123,13 +142,26 @@ namespace GrainSplit
 				return ContextShapesOf(static_cast<int>(v.width), static_cast<int>(v.height), BlockFor(ScaleOfAxis(v.scale)), DefaultParams()).Bytes();
 			}
 
-			// Reserve of a kP10cGrainSplitChroma variant: serves chroma planes 1 (Cb) and 2 (Cr) only; plane 0 or >= 3 returns 0
-			// and is visibly declined by FillChroma.
+			// Reserve of a kP10cGrainSplitChroma variant: serves single chroma planes 1 (Cb) and 2 (Cr) (param0 == 0),
+			// and packed semi-planar CbCr pairs (plane == 1, param0 == kChromaPairParam); any other plane or param0
+			// returns 0 and is visibly declined by FillChroma.
 			static uint64_t ChromaReserveFor(const VpSkeleton::VariantKey& v)
 			{
-				if (v.width == 0 || v.height == 0 || (v.plane != 1 && v.plane != 2) || !ScaleAxisServed(v.scale))
+				if (v.width == 0 || v.height == 0 || !ScaleAxisServed(v.scale))
 					return 0;
-				return ContextShapesOf(static_cast<int>(v.width), static_cast<int>(v.height), BlockFor(ScaleOfAxis(v.scale)), DefaultParams()).Bytes();
+				if (v.param0 == 0)
+				{
+					if (v.plane != 1 && v.plane != 2)
+						return 0;
+					return ContextShapesOf(static_cast<int>(v.width), static_cast<int>(v.height), BlockFor(ScaleOfAxis(v.scale)), DefaultParams()).Bytes();
+				}
+				if (v.param0 == kChromaPairParam)
+				{
+					if (v.plane != 1)
+						return 0;
+					return ContextShapesOfPair(static_cast<int>(v.width), static_cast<int>(v.height), BlockFor(ScaleOfAxis(v.scale)), DefaultParams()).Bytes();
+				}
+				return 0;
 			}
 
 			// The owner fill as registered: Register() on a memo directly, or RegisterThrough() a module's skeleton external demand
@@ -186,6 +218,7 @@ namespace GrainSplit
 			// Fills run so far (one per (frame, variant): the compute-once counters of this owner).
 			uint64_t Computes() const { std::lock_guard<std::mutex> g(m_mutex); return m_computes; }
 			uint64_t ChromaComputes() const { std::lock_guard<std::mutex> g(m_mutex); return m_chromaComputes; }
+			uint64_t ChromaPairComputes() const { std::lock_guard<std::mutex> g(m_mutex); return m_chromaPairComputes; }
 			// The last decline's reason (also the decline reason the memo shows with OwnerDeclined).
 			std::string LastError() const { std::lock_guard<std::mutex> g(m_mutex); return m_error; }
 			std::string LastChromaError() const { std::lock_guard<std::mutex> g(m_mutex); return m_chromaError; }
@@ -196,6 +229,12 @@ namespace GrainSplit
 			struct Held
 			{
 				Frame frame;
+				ContextHold textures;
+			};
+
+			struct HeldPair
+			{
+				ChromaPairFrame pair;
 				ContextHold textures;
 			};
 
@@ -287,8 +326,13 @@ namespace GrainSplit
 				const VpSkeleton::VariantKey& v = req.variant;
 				if (req.gpu == nullptr || req.gpu->Gpu() == nullptr || req.gpu->Dispatch() == nullptr)
 					return DeclineChroma(out, "grain split chroma variant: no GPU context");
-				if (v.width == 0 || v.height == 0 || (v.plane != 1 && v.plane != 2))
-					return DeclineChroma(out, "grain split chroma variant: chroma plane 1 (Cb) or 2 (Cr) and non-zero size are required");
+				if (v.param0 != 0 && v.param0 != kChromaPairParam)
+					return DeclineChroma(out, "grain split chroma variant: unsupported param0 (only 0 = single plane or 1 = packed CbCr pair served)");
+				const bool isPair = (v.param0 == kChromaPairParam);
+				if (v.width == 0 || v.height == 0 || (isPair ? (v.plane != 1) : (v.plane != 1 && v.plane != 2)))
+					return DeclineChroma(out, isPair
+						? "grain split chroma pair variant: plane 1 (packed CbCr) and non-zero size are required"
+						: "grain split chroma variant: chroma plane 1 (Cb) or 2 (Cr) and non-zero size are required");
 				if (!ScaleAxisServed(v.scale))
 					return DeclineChroma(out, "grain split chroma variant: Scale not a whole number of eighths (not served)");
 				// Producer chain: source planes and encoding facts from P13 (never a private source).
@@ -298,6 +342,41 @@ namespace GrainSplit
 					return DeclineChroma(out, "grain split chroma variant: no source plane for the frame (P13: " + memo.LastCause(VpSkeleton::kP13SourceRing) + ")");
 				if (facts->rgb)
 					return DeclineChroma(out, "grain split chroma variant: RGB source has no chroma plane");
+
+				if (isPair)
+				{
+					if (facts->planes != 2 || facts->tex[1] == nullptr || facts->components[1] < 2)
+						return DeclineChroma(out, "grain split chroma pair variant: P13 source is not semi-planar 2-component chroma");
+					const pl_tex chromaTex = facts->tex[1];
+					if (chromaTex->params.format == nullptr || chromaTex->params.format->num_components < 2)
+						return DeclineChroma(out, "grain split chroma pair variant: chroma texture format has fewer than 2 components");
+					if (static_cast<uint32_t>(chromaTex->params.w) != v.width || static_cast<uint32_t>(chromaTex->params.h) != v.height)
+						return DeclineChroma(out, "grain split chroma pair variant: the source chroma plane is not the requested size (crop axis not served)");
+					const double scale = ScaleOfAxis(v.scale);
+					const int B = BlockFor(scale);
+					const int bits = v.codeUnit ? int(v.codeUnit) : DefaultParams().sourceBits;
+					const double cu = VpvGpu::CodeUnit(chromaTex, facts->repr.bits, bits);
+					Params law = DefaultParams();
+					law.sourceBits = bits;
+					int ax0 = 0, ay0 = 0, ax1 = 0, ay1 = 0;
+					ActiveRectForPlane(*facts, chromaTex, ax0, ay0, ax1, ay1);
+					const std::shared_ptr<HeldPair> held = std::make_shared<HeldPair>();
+					Splitter splitter;
+					if (!splitter.ComputePair(*req.gpu, chromaTex, cu, scale, B, law, req.seq, held->textures,
+						held->pair.cb, held->pair.cr, ax0, ay0, ax1, ay1))
+						return DeclineChroma(out, "grain split chroma pair variant: " + splitter.LastError());
+					out.gpu.resource = &held->pair;
+					out.gpu.width = static_cast<uint32_t>(held->pair.cb.w);
+					out.gpu.height = static_cast<uint32_t>(held->pair.cb.h);
+					out.gpu.bytes = held->textures.bytes;
+					out.gpu.keepAlive = held;
+					{
+						std::lock_guard<std::mutex> g(m_mutex);
+						++m_chromaPairComputes;
+					}
+					return true;
+				}
+
 				// Resolve both planar (planes >= 3: tex[1]=Cb, tex[2]=Cr, comp 0) and semi-planar (planes == 2: tex[1]=UV, comp 0/1).
 				pl_tex chromaTex = nullptr;
 				int component = 0;
@@ -358,6 +437,7 @@ namespace GrainSplit
 			mutable std::mutex m_mutex;
 			uint64_t m_computes = 0;
 			uint64_t m_chromaComputes = 0;
+			uint64_t m_chromaPairComputes = 0;
 			std::string m_error;
 			std::string m_chromaError;
 		};
@@ -366,6 +446,12 @@ namespace GrainSplit
 		inline const Frame* FrameOf(const VpSkeleton::AcquireResult& r)
 		{
 			return r.Ok() && r.gpu.resource ? static_cast<const Frame*>(r.gpu.resource) : nullptr;
+		}
+
+		// A reader's view of an Acquired ChromaPairVariantFor variant (null when the result holds none).
+		inline const ChromaPairFrame* ChromaPairFrameOf(const VpSkeleton::AcquireResult& r)
+		{
+			return r.Ok() && r.gpu.resource ? static_cast<const ChromaPairFrame*>(r.gpu.resource) : nullptr;
 		}
 
 		// Ahead-planner reserve helpers for GrainSplitOwnerModule (derived from VariantOwner::ReserveFor / ChromaReserveFor at scale 1.0).

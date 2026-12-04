@@ -70,6 +70,7 @@ namespace GrainSplit
 			pl_tex splitB = nullptr;   // Compact only (texture B)
 			uint64_t seq = 0;          // the source frame it was computed for (Options::seq)
 			uint32_t version = 0;      // GrainSplit::kUnitVersion of the unit that made it (0 = not made by a Splitter)
+			pl_tex low = nullptr;      // optional half-res (Gb, G6) in codes (stamped only when Options::keepLow || Options::targets.low)
 		};
 
 		inline bool Compact(const Frame* f) { return f && f->storage == GrainSplit::Storage::Compact; }
@@ -138,8 +139,8 @@ namespace GrainSplit
 
 		// Output textures supplied by the caller (a skeleton node's slot); null = the Splitter owns them as before.
 		// Full: split = w x h rgba32f, blocks = bw x bh rgba32f. Compact: split = w x h rg16f (A), splitB = w x h rg16 unorm
-		// (B), blocks = bw x bh rgba32f (both layouts). Never destroyed by the Splitter.
-		struct Targets { pl_tex split = nullptr, splitB = nullptr, blocks = nullptr; };
+		// (B), blocks = bw x bh rgba32f (both layouts). Optional `low` = half-size rg32f (Gb, G6 in codes). Never destroyed by the Splitter.
+		struct Targets { pl_tex split = nullptr, splitB = nullptr, blocks = nullptr, low = nullptr; };
 
 		// Intermediates supplied by the caller: all five or none, and never with an arena. tmp + low = half size (HalfOf w x
 		// HalfOf h), two-channel float; part = the grain level pass's partial sums and quiet = the block grid, four-channel float;
@@ -164,6 +165,11 @@ namespace GrainSplit
 			int activeX0 = 0, activeY0 = 0, activeX1 = 0, activeY1 = 0;
 			// True for chroma planes (Cb/Cr): guards neutral-chroma bins (bin == levelBins/2, levelBins/2 - 1) against zero-energy bar collapse.
 			bool isChroma = false;
+			// Optional precomputed P1 half-res texture (kP1HalfLuma, same code scale as plane, uncropped component 0):
+			// when valid, Step 0 reads it directly via HALF_FROM_P1_BODY instead of re-averaging 2x2 boxes from full-res plane.
+			pl_tex p1Half = nullptr;
+			// When true (or when targets.low != nullptr), stamps Frame::low with the computed half-res (Gb, G6) texture.
+			bool keepLow = false;
 		};
 
 		// THE size law of a Compute made through a fill's GPU context (Full layout): every texture it makes. The four working
@@ -192,6 +198,34 @@ namespace GrainSplit
 			}
 		};
 		ContextShapes ContextShapesOf(int w, int h, int B, const Params& params, VpSkeleton::TexFormat t2 = VpSkeleton::TexFormat::RG32F,
+			VpSkeleton::TexFormat t4 = VpSkeleton::TexFormat::RGBA32F);
+
+		// P3-OPPORTUNITY-1c: size law of a packed semi-planar vec2 CbCr ComputePair through a fill's GPU context (Full layout).
+		// Shares one half-res RGBA32F tmp and one half-res RGBA32F low across Cb & Cr (exact same peak bytes as 2x ContextShapesOf,
+		// so a 2-scalar fallback fits inside the identical reserve while normal devices run 7 dispatches instead of 14).
+		struct ContextShapesPair
+		{
+			VpSkeleton::TexShape tmp, low;
+			VpSkeleton::TexShape partCb, partCr, quietCb, quietCr, levelCb, levelCr;
+			VpSkeleton::TexShape splitCb, splitCr, blocksCb, blocksCr;
+			bool Valid() const
+			{
+				for (const VpSkeleton::TexShape* s : { &tmp, &low, &partCb, &partCr, &quietCb, &quietCr, &levelCb, &levelCr, &splitCb, &splitCr, &blocksCb, &blocksCr })
+					if (s->w == 0 || s->h == 0)
+						return false;
+				return true;
+			}
+			uint64_t Bytes() const
+			{
+				if (!Valid())
+					return 0;
+				uint64_t b = 0;
+				for (const VpSkeleton::TexShape* s : { &tmp, &low, &partCb, &partCr, &quietCb, &quietCr, &levelCb, &levelCr, &splitCb, &splitCr, &blocksCb, &blocksCr })
+					b += VpSkeleton::ShapeBytes(*s);
+				return b;
+			}
+		};
+		ContextShapesPair ContextShapesOfPair(int w, int h, int B, const Params& params, VpSkeleton::TexFormat t2 = VpSkeleton::TexFormat::RG32F,
 			VpSkeleton::TexFormat t4 = VpSkeleton::TexFormat::RGBA32F);
 
 		// What a context Compute keeps: the keep-alive of each texture still read (after a successful Compute: split and blocks
@@ -234,6 +268,15 @@ namespace GrainSplit
 			bool Compute(VpSkeleton::OwnerGpuContext& ctx, pl_tex plane, int component, double codeUnit, double scale, int B,
 				const Params& params, uint64_t seq, ContextHold& hold,
 				int activeX0 = 0, int activeY0 = 0, int activeX1 = 0, int activeY1 = 0, bool isChroma = false);
+			// P3-OPPORTUNITY-1c: packed semi-planar vec2 CbCr split (reads uvPlane .xy once per pixel across 7 dispatches
+			// instead of 14; falls back cleanly to 2 scalar splits if packed shared-memory exceeds device maxShmem).
+			bool ComputePair(pl_gpu gpu, pl_dispatch dispatch, pl_tex uvPlane, double codeUnit, double scale, int B,
+				const Params& params, const Options& options, Frame& outCb, Frame& outCr);
+			// Context-backed packed semi-planar vec2 CbCr split (Full layout; `isChroma` is always true). `hold` pins only
+			// the 4 output textures (splitCb, blocksCb, splitCr, blocksCr) after releasing the 8 scratch keep-alives.
+			bool ComputePair(VpSkeleton::OwnerGpuContext& ctx, pl_tex uvPlane, double codeUnit, double scale, int B,
+				const Params& params, uint64_t seq, ContextHold& hold, Frame& outCb, Frame& outCr,
+				int activeX0 = 0, int activeY0 = 0, int activeX1 = 0, int activeY1 = 0);
 			// The seven passes of Compute as separate calls (70b lane form: one chunk per pass): Step(0..6) with the SAME arguments
 			// and options on every call records exactly Compute's dispatches in order (half, low, grain level per chunk, per-block reduce, noise level, minimum, Wiener
 			// share), so Compute == the step loop byte for byte. sigmaBase and sigmaLow x scale must be >= GrainSplit::kV3MinLowSigma
@@ -283,8 +326,13 @@ namespace GrainSplit
 				const Params& params, const Options& options, uint32_t step);
 			bool Begin(const Device& dev, pl_dispatch dispatch, pl_tex plane, int component, double codeUnit, int B, const Params& params,
 				const Options& options, double scale);
+			bool RunPairOn(const Device& dev, pl_dispatch dispatch, pl_tex uvPlane, double codeUnit, double scale, int B,
+				const Params& params, const Options& options, bool compact, GrainSplit::Storage storage,
+				pl_tex tmp, pl_tex low, pl_tex part0, pl_tex part1, pl_tex quiet0, pl_tex quiet1, pl_tex level0, pl_tex level1,
+				pl_tex blocks0, pl_tex blocks1, pl_tex out0A, pl_tex out0B, pl_tex out1A, pl_tex out1B, Frame& outCb, Frame& outCr);
 			Run m_run;
 			pl_tex m_tmp = nullptr, m_low = nullptr, m_part = nullptr, m_quiet = nullptr, m_level = nullptr, m_blocks = nullptr, m_outFull = nullptr, m_outA = nullptr, m_outB = nullptr;
+			pl_tex m_tmpPair = nullptr, m_lowPair = nullptr, m_partCr = nullptr, m_quietCr = nullptr, m_levelCr = nullptr, m_blocksCr = nullptr, m_outFullCr = nullptr, m_outACr = nullptr, m_outBCr = nullptr;
 			Frame m_out;
 			std::string m_error;
 			bool m_scratchShort = false;

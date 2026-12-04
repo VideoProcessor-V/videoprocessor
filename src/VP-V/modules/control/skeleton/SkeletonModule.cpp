@@ -344,9 +344,10 @@ namespace Vpv
 							if (const VpLaneProducts::GrainSplitKernel* gk =
 								dynamic_cast<const VpLaneProducts::GrainSplitKernel*>(disp->KernelOf(id)))
 							{
-								// H1 (G1): when P13 facts are offered for this frame, require exact CodeUnit parity with
-								// the lane tap law (64/65535) so LSB-aligned 10-bit or float P13 falls through cleanly to
-								// GrainSplitVariantOwner::Fill instead of failing CheckFit downstream.
+								// H1 (G1) + P3-OPPORTUNITY-1b: when P13 facts are offered for this frame, accept either exact
+								// Q6 CodeUnit parity (64/65535) or exact depth-scaled Q6 parity for uncropped 8-bit/12-bit
+								// limited-range UNORM planes (still rejecting float, full-range, LSB-aligned R16, and cropped
+								// letterbox frames so they fall through cleanly to GrainSplitVariantOwner::Fill).
 								if (laneHost != nullptr && out->seq != 0)
 								{
 									const std::shared_ptr<const Vpv::Capture::SourcePlaneSet> facts =
@@ -356,8 +357,47 @@ namespace Vpv
 										if (facts->rgb || facts->planes <= 0 || facts->tex[0] == nullptr ||
 											facts->tex[0]->params.format == nullptr)
 											return false;
-										const int depth = facts->repr.bits.color_depth > 0 ? facts->repr.bits.color_depth : gk->SourceBits();
-										if (VpvGpu::CodeUnit(facts->tex[0], facts->repr.bits, depth) != gk->CodeUnit())
+										const pl_tex lumaTex = facts->tex[0];
+										const pl_fmt fmt = lumaTex->params.format;
+										const int compDepth = fmt->component_depth[0];
+										const int depth = facts->repr.bits.color_depth > 0 ? facts->repr.bits.color_depth
+											: ((facts->repr.bits.sample_depth == 8 || (facts->repr.bits.sample_depth == 0 && fmt->type == PL_FMT_UNORM && compDepth == 8))
+												? 8 : gk->SourceBits());
+										const double planeCu = VpvGpu::CodeUnit(lumaTex, facts->repr.bits, depth);
+										const double q6Cu = gk->CodeUnit();
+										const bool exactQ6 = (planeCu == q6Cu);
+										bool depthScaledQ6 = false;
+										if (!exactQ6 && !facts->fullRange && fmt->type == PL_FMT_UNORM && fmt->num_components == 1)
+										{
+											const int sampleDepth = facts->repr.bits.sample_depth > 0 ? facts->repr.bits.sample_depth : compDepth;
+											const int bitShift = facts->repr.bits.bit_shift;
+											if (depth == 12 && compDepth == 16 && sampleDepth == 16 && bitShift == 4 &&
+												planeCu * GrainSplit::DepthScale(12) == q6Cu)
+												depthScaledQ6 = true;
+											else if (depth == 8 && compDepth == 16 && sampleDepth == 16 && bitShift == 8 &&
+												planeCu * GrainSplit::DepthScale(8) == q6Cu)
+												depthScaledQ6 = true;
+											else if (depth == 8 && compDepth == 8 && sampleDepth == 8 && bitShift == 0)
+												depthScaledQ6 = true;
+											if (depthScaledQ6)
+											{
+												const float cx0 = (std::min)(facts->crop.x0, facts->crop.x1);
+												const float cx1 = (std::max)(facts->crop.x0, facts->crop.x1);
+												const float cy0 = (std::min)(facts->crop.y0, facts->crop.y1);
+												const float cy1 = (std::max)(facts->crop.y0, facts->crop.y1);
+												if (cx1 > cx0 && cy1 > cy0)
+												{
+													const int pw = lumaTex->params.w, ph = lumaTex->params.h;
+													const int ax0 = (std::max)(0, (std::min)(pw - 1, static_cast<int>(std::floor(static_cast<double>(cx0) + 1e-6))));
+													const int ay0 = (std::max)(0, (std::min)(ph - 1, static_cast<int>(std::floor(static_cast<double>(cy0) + 1e-6))));
+													const int ax1 = (std::max)(ax0 + 1, (std::min)(pw, static_cast<int>(std::ceil(static_cast<double>(cx1) - 1e-6))));
+													const int ay1 = (std::max)(ay0 + 1, (std::min)(ph, static_cast<int>(std::ceil(static_cast<double>(cy1) - 1e-6))));
+													if (ax0 > 0 || ay0 > 0 || ax1 < pw || ay1 < ph)
+														depthScaledQ6 = false;
+												}
+											}
+										}
+										if (!exactQ6 && !depthScaledQ6)
 											return false;
 									}
 								}
@@ -401,10 +441,12 @@ namespace Vpv
 							dynamic_cast<const VpLaneProducts::GrainSplitKernel*>(disp->KernelOf(id));
 						if (!gk)
 							return false;
+						if (v.codeUnit != 8u && v.codeUnit != 10u && v.codeUnit != 12u)
+							return false;
 						const int B = RegionEvidence::BlockSizeFor(int(laneDims.height));
 						const double scale = double(B) / 16.0;
 						const VpSkeleton::VariantKey laneKey = GrainSplit::Gpu::VariantFor(
-							int(laneDims.width), int(laneDims.height), scale, gk->SourceBits());
+							int(laneDims.width), int(laneDims.height), scale, int(v.codeUnit));
 						return v == laneKey;
 					};
 				}

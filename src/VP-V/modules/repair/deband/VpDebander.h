@@ -133,6 +133,7 @@ namespace VpDebander
 		std::string cachedBandWeights[PL_MAX_PLANES];
 		std::vector<pl_shader_desc> descScratch;
 		double cachedBandScale[PL_MAX_PLANES] = { -1.0, -1.0, -1.0, -1.0 };
+		int cachedBandRadius[PL_MAX_PLANES] = {};
 		TdProducts::ReadResult tdRead;
 		unsigned long long failures = 0, held = 0, bandMemoHits = 0, bandMemoFallbacks = 0, grainGuardHits = 0, grainGuardFallbacks = 0, jndHits = 0, jndFallbacks = 0, edgeMapHits = 0, edgeMapFallbacks = 0;
 	};

@@ -14,8 +14,11 @@
 #include <VP-V/core/SkeletonAcquire.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <mutex>
 #include <string>
 
 namespace GrainSplit
@@ -392,7 +395,447 @@ if (p.x < GS_W && p.y < GS_H) {
 )GLSL";
 
 			constexpr const char* kArenaOwner = "grain_split";
-			constexpr int kHalfTw = 64, kHalfTh = 4, kDownTc = 16, kDownTr = 64, kApplyTile = 16;
+			constexpr int kHalfTw = 64, kHalfTh = 4, kDownTc = 16, kDownTr = 64, kDownPairTr = 32, kApplyTile = 16;
+
+			// P3-OPPORTUNITY-2: Step 0 variant reading precomputed P1 half-res texture directly (uncropped comp 0).
+			// Kept strictly separate from the 14 constants hashed by FullShaderFingerprint().
+			const char* const HALF_FROM_P1_BODY = R"GLSL(
+uint li = gl_LocalInvocationIndex;
+ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(TW, TH);
+for (uint i = li; i < uint(TH * SW); i += uint(TW * TH)) {
+    int r = int(i / uint(SW)), c = int(i % uint(SW));
+    ivec2 q = ivec2(clamp(org.x - RL + c, GS_AHX0, GS_AHX1 - 1), clamp(org.y + r, GS_AHY0, GS_AHY1 - 1));
+    s_r[i] = texelFetch(p1_half, q, 0).r * GS_INV_CU;
+}
+barrier();
+ivec2 q = org + lid;
+if (q.x < GS_HW && q.y < GS_HH) {
+    int c0 = lid.y * SW + lid.x + RL;
+    float ab = 0.0, a6 = 0.0;
+    for (int k = -RB; k <= RB; k++) ab += wb(k) * s_r[c0 + k];
+    for (int k = -R6; k <= R6; k++) a6 += w6(k) * s_r[c0 + k];
+    imageStore(tmp_out, q, vec4(ab, a6, 0.0, 0.0));
+}
+)GLSL";
+
+			// P3-OPPORTUNITY-1c: packed semi-planar vec2 CbCr compute passes (7 dispatches instead of 14; reads uvPlane .xy once).
+			// Kept strictly separate from the 14 constants hashed by FullShaderFingerprint().
+			const char* const HALF_PAIR_HEADER = R"GLSL(
+#define TW 64
+#define TH 4
+#define SW (TW + 2 * RL)
+shared vec2 s_r[TH * SW];
+)GLSL";
+			const char* const HALF_PAIR_BODY = R"GLSL(
+uint li = gl_LocalInvocationIndex;
+ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(TW, TH);
+ivec2 hi = textureSize(src, 0) - ivec2(1);
+for (uint i = li; i < uint(TH * SW); i += uint(TW * TH)) {
+    int r = int(i / uint(SW)), c = int(i % uint(SW));
+    ivec2 q = ivec2(clamp(org.x - RL + c, GS_AHX0, GS_AHX1 - 1), clamp(org.y + r, GS_AHY0, GS_AHY1 - 1));
+#ifdef GS_CROPPED
+    ivec2 alo = ivec2(GS_AX0, GS_AY0), ahi = ivec2(GS_AX1 - 1, GS_AY1 - 1);
+    ivec2 p0 = clamp(q * 2, alo, ahi);
+    ivec2 p1 = clamp(q * 2 + ivec2(1), alo, ahi);
+#else
+    ivec2 p0 = min(q * 2, hi);
+    ivec2 p1 = min(q * 2 + ivec2(1), hi);
+#endif
+    vec2 a = texelFetch(src, ivec2(p0.x, p0.y), 0).xy;
+    vec2 b = texelFetch(src, ivec2(p1.x, p0.y), 0).xy;
+    vec2 c0 = texelFetch(src, ivec2(p0.x, p1.y), 0).xy;
+    vec2 d = texelFetch(src, ivec2(p1.x, p1.y), 0).xy;
+    s_r[i] = vec2(vpu_half_luma_mean4(a.x, b.x, c0.x, d.x), vpu_half_luma_mean4(a.y, b.y, c0.y, d.y)) * GS_INV_CU;
+}
+barrier();
+ivec2 q = org + lid;
+if (q.x < GS_HW && q.y < GS_HH) {
+    int c0 = lid.y * SW + lid.x + RL;
+    vec2 ab = vec2(0.0), a6 = vec2(0.0);
+    for (int k = -RB; k <= RB; k++) ab += wb(k) * s_r[c0 + k];
+    for (int k = -R6; k <= R6; k++) a6 += w6(k) * s_r[c0 + k];
+    imageStore(tmp_out, q, vec4(ab.x, a6.x, ab.y, a6.y));
+}
+)GLSL";
+
+			const char* const DOWN_PAIR_HEADER = R"GLSL(
+#define TC 16
+#define TR 32
+#define SH (TR + 2 * RL)
+shared vec4 s_c[SH * TC];
+)GLSL";
+			const char* const DOWN_PAIR_BODY = R"GLSL(
+uint li = gl_LocalInvocationIndex;
+ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(TC, TR);
+for (uint i = li; i < uint(SH * TC); i += 256u) {
+    int r = int(i / uint(TC)), c = int(i % uint(TC));
+    ivec2 q = ivec2(clamp(org.x + c, GS_AHX0, GS_AHX1 - 1), clamp(org.y - RL + r, GS_AHY0, GS_AHY1 - 1));
+    s_c[i] = texelFetch(tmp, q, 0);
+}
+barrier();
+for (int s = 0; s < TR / 16; s++) {
+    int ry = lid.y + 16 * s;
+    ivec2 q = org + ivec2(lid.x, ry);
+    if (q.x < GS_HW && q.y < GS_HH) {
+        vec2 ab = vec2(0.0), a6 = vec2(0.0);
+        for (int k = -RB; k <= RB; k++) ab += wb(k) * s_c[(ry + RL + k) * TC + lid.x].xz;
+        for (int k = -R6; k <= R6; k++) a6 += w6(k) * s_c[(ry + RL + k) * TC + lid.x].yw;
+        imageStore(low_out, q, vec4(ab.x, a6.x, ab.y, a6.y));
+    }
+}
+)GLSL";
+
+			const char* const LOW_S_PAIR_GLSL = R"GLSL(
+vec4 low_s_pair(ivec2 p, ivec2 lo)
+{
+    vec2 h = (vec2(p) + vec2(0.5)) * 0.5 - vec2(0.5);
+    ivec2 i0 = ivec2(floor(h));
+    vec2 f = h - vec2(i0);
+    ivec2 a = clamp(i0 - lo, ivec2(0), ivec2(LA - 2));
+    vec4 v00 = s_l[a.y * LA + a.x], v10 = s_l[a.y * LA + a.x + 1];
+    vec4 v01 = s_l[(a.y + 1) * LA + a.x], v11 = s_l[(a.y + 1) * LA + a.x + 1];
+    vec4 top = v00 + (v10 - v00) * f.x, bot = v01 + (v11 - v01) * f.x;
+    return top + (bot - top) * f.y;
+}
+)GLSL";
+
+			const char* const STATS_PAIR_HEADER = R"GLSL(
+#define AP (CH + 2 * R1)
+#define LA (CH / 2 + 3)
+#define NSUB (GS_SUB * GS_SUB)
+shared vec2 s_y[AP * AP];
+shared vec2 s_hh[AP * CH];
+shared vec4 s_l[LA * LA];
+shared vec4 s_px0[CH * CH];
+shared vec4 s_px1[CH * CH];
+)GLSL";
+			const char* const STATS_PAIR_BODY = R"GLSL(
+uint li = gl_LocalInvocationIndex;
+ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+ivec2 blk = ivec2(gl_WorkGroupID.xy) / GS_NC;
+ivec2 kc = ivec2(gl_WorkGroupID.xy) - blk * GS_NC;
+int cx = kc.x * CH, cy = kc.y * CH;
+ivec2 org = blk * GS_B + ivec2(cx, cy);
+ivec2 lo = org / 2 - ivec2(1);
+for (uint i = li; i < uint(AP * AP); i += 256u) {
+    int r = int(i / uint(AP)), c = int(i % uint(AP));
+    s_y[i] = gs_y2(clamp(org.x - R1 + c, GS_AX0, GS_AX1 - 1), clamp(org.y - R1 + r, GS_AY0, GS_AY1 - 1));
+}
+for (uint i = li; i < uint(LA * LA); i += 256u) {
+    int r = int(i / uint(LA)), c = int(i % uint(LA));
+    s_l[i] = texelFetch(low, clamp(lo + ivec2(c, r), ivec2(GS_AHX0, GS_AHY0), ivec2(GS_AHX1 - 1, GS_AHY1 - 1)), 0);
+}
+barrier();
+for (uint i = li; i < uint(AP * CH); i += 256u) {
+    int r = int(i / uint(CH)), c = int(i % uint(CH));
+    vec2 acc = vec2(0.0);
+    for (int k = -R1; k <= R1; k++) acc += w1(k) * s_y[r * AP + c + R1 + k];
+    s_hh[i] = acc;
+}
+barrier();
+if (lid.x < CH && lid.y < CH) {
+    ivec2 p = org + lid;
+    vec2 g1 = vec2(0.0);
+    for (int k = -R1; k <= R1; k++) g1 += w1(k) * s_hh[(lid.y + R1 + k) * CH + lid.x];
+    vec2 y = s_y[(lid.y + R1) * AP + lid.x + R1];
+    vec4 l = low_s_pair(p, lo);
+    vec2 d1 = y - g1, d2 = g1 - l.xz, d3 = l.xz - l.yw, dd = d1 + d2;
+    bool inside = p.x >= GS_AX0 && p.x < GS_AX1 && p.y >= GS_AY0 && p.y < GS_AY1;
+    s_px0[lid.y * CH + lid.x] = inside ? vec4(dd.x * dd.x, d1.x * d1.x, d2.x * d2.x, d3.x * d3.x) : vec4(-1.0);
+    s_px1[lid.y * CH + lid.x] = inside ? vec4(dd.y * dd.y, d1.y * d1.y, d2.y * d2.y, d3.y * d3.y) : vec4(-1.0);
+}
+barrier();
+if (li < uint(NSUB)) {
+    int si = int(li) % GS_SUB, sj = int(li) / GS_SUB;
+    int sx0 = (si * GS_B) / GS_SUB, sy0 = (sj * GS_B) / GS_SUB;
+    int x0 = max(sx0, cx), x1 = min(((si + 1) * GS_B) / GS_SUB, cx + CH);
+    int y0 = max(sy0, cy), y1 = min(((sj + 1) * GS_B) / GS_SUB, cy + CH);
+    if (x0 < x1 && y0 < y1) {
+        vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
+        for (int yy = y0; yy < y1; yy++)
+            for (int xx = x0; xx < x1; xx++) {
+                int px = blk.x * GS_B + xx, py = blk.y * GS_B + yy;
+                if (px >= GS_AX0 && px < GS_AX1 && py >= GS_AY0 && py < GS_AY1) {
+                    int idx = (yy - cy) * CH + (xx - cx);
+                    acc0 += s_px0[idx];
+                    acc1 += s_px1[idx];
+                }
+            }
+        ivec2 o = kc - ivec2(sx0 / CH, sy0 / CH);
+        ivec2 dst = ivec2((blk.x * GS_SUB + si) * GS_S + o.x, (blk.y * GS_SUB + sj) * GS_S + o.y);
+        imageStore(part_out0, dst, acc0);
+        imageStore(part_out1, dst, acc1);
+    }
+}
+)GLSL";
+
+			const char* const REDUCE_PAIR_HEADER = R"GLSL(
+vec4 gs_reduce_part(sampler2D p_tex, ivec2 blk)
+{
+    float e[NSUB];
+    int n = 0;
+    vec4 tot = vec4(0.0);
+    float cnt = 0.0;
+    bool badBlock = false;
+    ivec2 borg = blk * GS_B;
+    for (int i = 0; i < NSUB; i++) {
+        int si = i % GS_SUB, sj = i / GS_SUB;
+        int x0 = (si * GS_B) / GS_SUB, x1 = ((si + 1) * GS_B) / GS_SUB;
+        int y0 = (sj * GS_B) / GS_SUB, y1 = ((sj + 1) * GS_B) / GS_SUB;
+        vec4 s = vec4(0.0);
+        float c = 0.0;
+        if (x0 < x1 && y0 < y1) {
+            for (int ky = y0 / CH; ky <= (y1 - 1) / CH; ky++)
+                for (int kx = x0 / CH; kx <= (x1 - 1) / CH; kx++)
+                    s += texelFetch(p_tex, ivec2((blk.x * GS_SUB + si) * GS_S + kx - x0 / CH, (blk.y * GS_SUB + sj) * GS_S + ky - y0 / CH), 0);
+            c = float(max(0, min(borg.x + x1, GS_AX1) - max(borg.x + x0, GS_AX0)) * max(0, min(borg.y + y1, GS_AY1) - max(borg.y + y0, GS_AY0)));
+        }
+        if ((floatBitsToUint(s.x) & 0x7f800000u) == 0x7f800000u) badBlock = true;
+        if (c > 0.0) { e[n] = s.x / c; n++; }
+        tot += s;
+        cnt += c;
+    }
+    for (int i = 1; i < n; i++) {
+        float v = e[i];
+        int j = i - 1;
+        while (j >= 0 && e[j] > v) { e[j + 1] = e[j]; j--; }
+        e[j + 1] = v;
+    }
+    int nq = min(n, max(1, GS_QUIET));
+    float m = 0.0;
+    for (int i = 0; i < nq; i++) m += e[i];
+    float quiet = badBlock ? uintBitsToFloat(0x7fc00000u) : (n > 0 ? GS_CAL * m / float(nq) : 0.0);
+    float c = max(cnt, 1.0);
+    return vec4(quiet, tot.w / c, tot.y / c, tot.z / c);
+}
+)GLSL";
+			const char* const REDUCE_PAIR_BODY = R"GLSL(
+ivec2 blk = ivec2(gl_GlobalInvocationID.xy);
+if (blk.x < GS_BW && blk.y < GS_BH) {
+    imageStore(quiet_out0, blk, gs_reduce_part(part0, blk));
+    imageStore(quiet_out1, blk, gs_reduce_part(part1, blk));
+}
+)GLSL";
+
+			const char* const LEVEL_PAIR_SHMEM_HEADER = R"GLSL(
+#define GS_KEYS 160
+shared uint s_hist0[GS_LEVEL_BINS * GS_KEYS];
+shared uint s_n0[GS_LEVEL_BINS];
+shared uint s_hist1[GS_LEVEL_BINS * GS_KEYS];
+shared uint s_n1[GS_LEVEL_BINS];
+)GLSL";
+			const char* const LEVEL_PAIR_LUMA_HEADER = R"GLSL(vec2 gs_block_luma2(ivec2 b)
+{
+    ivec2 p = ivec2(clamp(b.x * GS_B + GS_B / 2, GS_AX0, GS_AX1 - 1), clamp(b.y * GS_B + GS_B / 2, GS_AY0, GS_AY1 - 1));
+    vec2 h = (vec2(p) + vec2(0.5)) * 0.5 - vec2(0.5);
+    ivec2 i0 = ivec2(floor(h));
+    vec2 f = h - vec2(i0);
+    ivec2 hlo = ivec2(GS_AHX0, GS_AHY0), hhi = ivec2(GS_AHX1 - 1, GS_AHY1 - 1);
+    vec2 a = texelFetch(low, clamp(i0, hlo, hhi), 0).xz;
+    vec2 bb = texelFetch(low, clamp(i0 + ivec2(1, 0), hlo, hhi), 0).xz;
+    vec2 c = texelFetch(low, clamp(i0 + ivec2(0, 1), hlo, hhi), 0).xz;
+    vec2 d = texelFetch(low, clamp(i0 + ivec2(1, 1), hlo, hhi), 0).xz;
+    vec2 top = a + (bb - a) * f.x, bot = c + (d - c) * f.x;
+    return top + (bot - top) * f.y;
+}
+int gs_level_bin2(float lumaTen)
+{
+    return clamp(int(floor(lumaTen * float(GS_LEVEL_BINS) / 1024.0)), 0, GS_LEVEL_BINS - 1);
+}
+)GLSL";
+			const char* const LEVEL_PAIR_BODY = R"GLSL(
+uint li = gl_LocalInvocationIndex;
+for (uint i = li; i < uint(GS_LEVEL_BINS * GS_KEYS); i += 256u) {
+    s_hist0[i] = 0u;
+    s_hist1[i] = 0u;
+}
+if (li < uint(GS_LEVEL_BINS)) {
+    s_n0[li] = 0u;
+    s_n1[li] = 0u;
+}
+barrier();
+for (uint i = li; i < uint(GS_BW * GS_BH); i += 256u) {
+    ivec2 b = ivec2(int(i % uint(GS_BW)), int(i / uint(GS_BW)));
+    if (b.x < GS_ABX0 || b.x >= GS_ABX1 || b.y < GS_ABY0 || b.y >= GS_ABY1) continue;
+    vec2 lumaTen = gs_block_luma2(b) / GS_CODE_SCALE;
+    float q0 = texelFetch(quiet0, b, 0).x / (GS_CODE_SCALE * GS_CODE_SCALE);
+    bool q0Bad = (floatBitsToUint(q0) & 0x7f800000u) == 0x7f800000u || q0 < 0.0 || q0 >= 1e30;
+    bool l0Bad = (floatBitsToUint(lumaTen.x) & 0x7f800000u) == 0x7f800000u || lumaTen.x < -1e30 || lumaTen.x >= 1e30;
+    if (!q0Bad && !l0Bad) {
+        int bin = gs_level_bin2(lumaTen.x);
+        bool isGuardBin = (bin == 0 || bin == GS_LEVEL_BINS - 1) ||
+            (GS_IS_CHROMA != 0 && (bin == GS_LEVEL_BINS / 2 || bin == (GS_LEVEL_BINS / 2) - 1));
+        if (!isGuardBin || (q0 > GS_LEVEL_ZERO_FLOOR)) {
+            int key = clamp(int(floatBitsToUint(max(q0, 0.015625)) >> 20) - 968, 0, GS_KEYS - 1);
+            atomicAdd(s_hist0[bin * GS_KEYS + key], 1u);
+            atomicAdd(s_n0[bin], 1u);
+        }
+    }
+    float q1 = texelFetch(quiet1, b, 0).x / (GS_CODE_SCALE * GS_CODE_SCALE);
+    bool q1Bad = (floatBitsToUint(q1) & 0x7f800000u) == 0x7f800000u || q1 < 0.0 || q1 >= 1e30;
+    bool l1Bad = (floatBitsToUint(lumaTen.y) & 0x7f800000u) == 0x7f800000u || lumaTen.y < -1e30 || lumaTen.y >= 1e30;
+    if (!q1Bad && !l1Bad) {
+        int bin = gs_level_bin2(lumaTen.y);
+        bool isGuardBin = (bin == 0 || bin == GS_LEVEL_BINS - 1) ||
+            (GS_IS_CHROMA != 0 && (bin == GS_LEVEL_BINS / 2 || bin == (GS_LEVEL_BINS / 2) - 1));
+        if (!isGuardBin || (q1 > GS_LEVEL_ZERO_FLOOR)) {
+            int key = clamp(int(floatBitsToUint(max(q1, 0.015625)) >> 20) - 968, 0, GS_KEYS - 1);
+            atomicAdd(s_hist1[bin * GS_KEYS + key], 1u);
+            atomicAdd(s_n1[bin], 1u);
+        }
+    }
+}
+barrier();
+if (li < uint(GS_LEVEL_BINS)) {
+    int j = int(li);
+    int n0 = int(s_n0[j]);
+    vec4 o0 = vec4(0.0);
+    if (n0 >= GS_LEVEL_MINB && n0 > 0) {
+        int r = max(1, (GS_LEVEL_PCT * n0 + 99) / 100);
+        int acc = 0, k = 0;
+        for (; k < GS_KEYS; k++) {
+            acc += int(s_hist0[j * GS_KEYS + k]);
+            if (acc >= r) break;
+        }
+        k = min(k, GS_KEYS - 1);
+        o0 = vec4(uintBitsToFloat((uint(k + 968) << 20) | (1u << 19)), 1.0, 0.0, 0.0);
+    }
+    imageStore(level_out0, ivec2(j, 0), o0);
+    int n1 = int(s_n1[j]);
+    vec4 o1 = vec4(0.0);
+    if (n1 >= GS_LEVEL_MINB && n1 > 0) {
+        int r = max(1, (GS_LEVEL_PCT * n1 + 99) / 100);
+        int acc = 0, k = 0;
+        for (; k < GS_KEYS; k++) {
+            acc += int(s_hist1[j * GS_KEYS + k]);
+            if (acc >= r) break;
+        }
+        k = min(k, GS_KEYS - 1);
+        o1 = vec4(uintBitsToFloat((uint(k + 968) << 20) | (1u << 19)), 1.0, 0.0, 0.0);
+    }
+    imageStore(level_out1, ivec2(j, 0), o1);
+}
+)GLSL";
+
+			const char* const NMIN_PAIR_HEADER = R"GLSL(
+#if GS_LEVEL_ON
+float gs_apply_level_cap(sampler2D lvl, float lumaTen, float m)
+{
+    float pos = lumaTen * float(GS_LEVEL_BINS) / 1024.0 - 0.5;
+    int lo = -1, hi = -1;
+    for (int j = 0; j < GS_LEVEL_BINS; j++) {
+        if (texelFetch(lvl, ivec2(j, 0), 0).y < 0.5) continue;
+        if (float(j) <= pos) lo = j;
+        if (float(j) >= pos && hi < 0) hi = j;
+    }
+    if (lo >= 0 || hi >= 0) {
+        float cap;
+        if (lo < 0) cap = texelFetch(lvl, ivec2(hi, 0), 0).x;
+        else if (hi < 0 || hi == lo) cap = texelFetch(lvl, ivec2(lo, 0), 0).x;
+        else {
+            float a = texelFetch(lvl, ivec2(lo, 0), 0).x, c = texelFetch(lvl, ivec2(hi, 0), 0).x;
+            cap = a + (c - a) * ((pos - float(lo)) / float(hi - lo));
+        }
+        m = min(m, cap * GS_CODE_SCALE * GS_CODE_SCALE);
+    }
+    return m;
+}
+#endif
+)GLSL";
+			const char* const NMIN_PAIR_BODY = R"GLSL(
+ivec2 b = ivec2(gl_GlobalInvocationID.xy);
+if (b.x < GS_BW && b.y < GS_BH) {
+    float m0 = 1e30, m1 = 1e30;
+    for (int j = -GS_NG; j <= GS_NG; j++)
+        for (int i = -GS_NG; i <= GS_NG; i++) {
+            ivec2 q = ivec2(clamp(b.x + i, GS_ABX0, GS_ABX1 - 1), clamp(b.y + j, GS_ABY0, GS_ABY1 - 1));
+            m0 = min(m0, texelFetch(quiet0, q, 0).x);
+            m1 = min(m1, texelFetch(quiet1, q, 0).x);
+        }
+#if GS_LEVEL_ON
+    vec2 lumaTen = gs_block_luma2(b) / GS_CODE_SCALE;
+    m0 = gs_apply_level_cap(level0, lumaTen.x, m0);
+    m1 = gs_apply_level_cap(level1, lumaTen.y, m1);
+#endif
+    vec4 q0 = texelFetch(quiet0, b, 0);
+    vec4 q1 = texelFetch(quiet1, b, 0);
+    imageStore(blocks_out0, b, vec4(m0, q0.y, q0.z, q0.w));
+    imageStore(blocks_out1, b, vec4(m1, q1.y, q1.z, q1.w));
+}
+)GLSL";
+
+			const char* const APPLY_PAIR_HEADER = R"GLSL(
+#define AC 16
+#define AW (AC + 2)
+#define AA (AW + 2 * R1)
+#define LA (AC / 2 + 2)
+shared vec2 s_y[AA * AA];
+shared vec2 s_hh[AA * AC];
+shared vec4 s_l[LA * LA];
+shared vec2 s_d[AW * AW];
+)GLSL";
+			const char* const APPLY_PAIR_BODY = R"GLSL(
+uint li = gl_LocalInvocationIndex;
+ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+ivec2 org = ivec2(gl_WorkGroupID.xy) * AC;
+ivec2 so = org - ivec2(1 + R1);
+ivec2 lo = org / 2 - ivec2(1);
+for (uint i = li; i < uint(AA * AA); i += 256u) {
+    int r = int(i / uint(AA)), c = int(i % uint(AA));
+    s_y[i] = gs_y2(clamp(so.x + c, GS_AX0, GS_AX1 - 1), clamp(so.y + r, GS_AY0, GS_AY1 - 1));
+}
+for (uint i = li; i < uint(LA * LA); i += 256u) {
+    int r = int(i / uint(LA)), c = int(i % uint(LA));
+    s_l[i] = texelFetch(low, clamp(lo + ivec2(c, r), ivec2(GS_AHX0, GS_AHY0), ivec2(GS_AHX1 - 1, GS_AHY1 - 1)), 0);
+}
+barrier();
+for (uint i = li; i < uint(AA * AC); i += 256u) {
+    int r = int(i / uint(AC)), c = int(i % uint(AC));
+    vec2 acc = vec2(0.0);
+    for (int k = -R1; k <= R1; k++) acc += w1(k) * s_y[r * AA + c + 1 + R1 + k];
+    s_hh[i] = acc;
+}
+for (uint i = li; i < uint(AW * AW); i += 256u) {
+    int r = int(i / uint(AW)), c = int(i % uint(AW));
+    ivec2 q = clamp(org - ivec2(1) + ivec2(c, r), ivec2(GS_AX0, GS_AY0), ivec2(GS_AX1 - 1, GS_AY1 - 1));
+    ivec2 sq = clamp(q - so, ivec2(0), ivec2(AA - 1));
+    s_d[i] = s_y[sq.y * AA + sq.x] - low_s_pair(q, lo).xz;
+}
+barrier();
+ivec2 p = org + lid;
+if (p.x < GS_W && p.y < GS_H) {
+    vec2 g1 = vec2(0.0);
+    for (int k = -R1; k <= R1; k++) g1 += w1(k) * s_hh[(lid.y + 1 + R1 + k) * AC + lid.x];
+    int ci = (lid.y + 1) * AW + lid.x + 1;
+    vec2 e = vec2(0.0);
+    for (int j = -1; j <= 1; j++)
+        for (int i = -1; i <= 1; i++) {
+            vec2 v = s_d[ci + j * AW + i];
+            e += v * v;
+        }
+    e /= 9.0;
+    vec2 y = s_y[(lid.y + 1 + R1) * AA + lid.x + 1 + R1];
+    vec2 gb = low_s_pair(p, lo).xz;
+    vec2 d1 = y - g1, d2 = g1 - gb;
+    ivec2 ab = clamp(p / GS_B, ivec2(GS_ABX0, GS_ABY0), ivec2(GS_ABX1 - 1, GS_ABY1 - 1));
+    float nn0 = texelFetch(blocks0, ab, 0).x;
+    float nn1 = texelFetch(blocks1, ab, 0).x;
+    float f0 = clamp(1.0 - GS_KAPPA * nn0 / max(e.x, GS_FLOOR), 0.0, 1.0);
+    float f1 = clamp(1.0 - GS_KAPPA * nn1 / max(e.y, GS_FLOOR), 0.0, 1.0);
+#ifdef GS_COMPACT
+    imageStore(split_a0, p, vec4(f0 * d1.x, f0 * d2.x, 0.0, 0.0));
+    imageStore(split_b0, p, vec4(f0, gb.x * GS_CU, 0.0, 0.0));
+    imageStore(split_a1, p, vec4(f1 * d1.y, f1 * d2.y, 0.0, 0.0));
+    imageStore(split_b1, p, vec4(f1, gb.y * GS_CU, 0.0, 0.0));
+#else
+    imageStore(split_out0, p, vec4(f0 * d1.x, f0 * d2.x, f0, gb.x));
+    imageStore(split_out1, p, vec4(f1 * d1.y, f1 * d2.y, f1, gb.y));
+#endif
+}
+)GLSL";
 
 			// Opens the arena scope of one Compute and closes it on every exit.
 			struct ScopeGuard
@@ -554,6 +997,40 @@ if (p.x < GS_W && p.y < GS_H) {
 				}
 				return true;
 			}
+
+			// True when all 7 packed vec2 CbCr passes fit within maxShmem (otherwise ComputePair falls back to 2 scalar splits).
+			bool CheckPassPairSharedMemory(uint64_t maxShmem, int B, double scale, const Params& params)
+			{
+				if (maxShmem == 0)
+					return false;
+				const double s1 = params.sigmaFine * scale;
+				const double sb = params.sigmaBase * scale;
+				const double s6 = params.sigmaLow * scale;
+				const double hb = GrainSplit::V3HalfSigma(sb);
+				const double h6 = GrainSplit::V3HalfSigma(s6);
+				const int maxTileSpan = (std::max)(kApplyTile + 2, (std::max)(kHalfTw, kDownPairTr));
+				const size_t maxAa = static_cast<size_t>(std::sqrt(static_cast<double>((std::numeric_limits<size_t>::max)() / (4u * sizeof(float)))));
+				const size_t maxSpan = (std::min)(static_cast<size_t>((std::numeric_limits<int>::max)()), maxAa);
+				const double maxSafeRadius = static_cast<double>(maxSpan - static_cast<size_t>(maxTileSpan)) / 2.0;
+				const double r1Raw = std::ceil(3.0 * s1);
+				const double rbRaw = std::ceil(3.5 * hb - 1e-9);
+				const double r6Raw = std::ceil(3.5 * h6 - 1e-9);
+				if (!std::isfinite(hb) || !std::isfinite(h6) || !std::isfinite(r1Raw) || !std::isfinite(rbRaw) || !std::isfinite(r6Raw) ||
+					r1Raw > maxSafeRadius || rbRaw > maxSafeRadius || r6Raw > maxSafeRadius)
+					return false;
+				const int r1 = GaussRadius(s1), rl = (std::max)(GrainSplit::V3HalfRadius(sb), GrainSplit::V3HalfRadius(s6));
+				const int ch = ChunkOf(B), ap = ch + 2 * r1, la = ch / 2 + 3;
+				const int aw = kApplyTile + 2, aa = aw + 2 * r1, lapp = kApplyTile / 2 + 2;
+				const size_t need[5] = {
+					2u * sizeof(float) * size_t(kHalfTh) * size_t(kHalfTw + 2 * rl),
+					4u * sizeof(float) * size_t(kDownTc) * size_t(kDownPairTr + 2 * rl),
+					sizeof(float) * (2u * size_t(ap) * ap + 2u * size_t(ap) * ch + 4u * size_t(la) * la + 8u * size_t(ch) * ch),
+					sizeof(float) * (2u * size_t(aa) * aa + 2u * size_t(aa) * kApplyTile + 4u * size_t(lapp) * lapp + 2u * size_t(aw) * aw),
+					2u * sizeof(uint32_t) * (size_t(params.levelBins) * 160u + size_t(params.levelBins))
+				};
+				const size_t most = (std::max)((std::max)(need[0], need[1]), (std::max)((std::max)(need[2], need[3]), need[4]));
+				return uint64_t(most) <= maxShmem;
+			}
 		}
 
 		uint64_t WorkingBytes(int w, int h, int B, int sub)
@@ -589,6 +1066,35 @@ if (p.x < GS_W && p.y < GS_H) {
 			return c;
 		}
 
+		ContextShapesPair ContextShapesOfPair(int w, int h, int B, const Params& params, VpSkeleton::TexFormat t2, VpSkeleton::TexFormat t4)
+		{
+			(void)t2;
+			ContextShapesPair c;
+			if (w < 1 || h < 1 || B < 1 || params.subBlocks < 1 || params.levelBins < 1)
+				return c;
+			const WorkingShapes s = WorkingOf(w, h, B, params.subBlocks);
+			const auto shape = [](int sw, int sh, VpSkeleton::TexFormat f) {
+				VpSkeleton::TexShape t;
+				t.w = static_cast<uint32_t>(sw);
+				t.h = static_cast<uint32_t>(sh);
+				t.fmt = f;
+				return t;
+			};
+			c.tmp = shape(s.hw, s.hh, t4);     // packed (tmp_cb_b, tmp_cb_6, tmp_cr_b, tmp_cr_6)
+			c.low = shape(s.hw, s.hh, t4);     // packed (Gb_cb, G6_cb, Gb_cr, G6_cr)
+			c.partCb = shape(s.pw, s.ph, t4);
+			c.partCr = shape(s.pw, s.ph, t4);
+			c.quietCb = shape(s.bw, s.bh, t4);
+			c.quietCr = shape(s.bw, s.bh, t4);
+			c.levelCb = shape(params.levelBins, 1, t4);
+			c.levelCr = shape(params.levelBins, 1, t4);
+			c.splitCb = shape(w, h, t4);
+			c.splitCr = shape(w, h, t4);
+			c.blocksCb = shape(s.bw, s.bh, t4);
+			c.blocksCr = shape(s.bw, s.bh, t4);
+			return c;
+		}
+
 		// ND03: the law's one band Gaussian (the U2 unit's VpUnit::BandFromBase::BandRadius / BandWeight).
 		int GaussRadius(double sigma) { return VpUnit::BandFromBase::BandRadius(sigma); }
 
@@ -596,7 +1102,8 @@ if (p.x < GS_W && p.y < GS_H) {
 
 		void Splitter::Release(pl_gpu gpu)
 		{
-			for (pl_tex* t : { &m_tmp, &m_low, &m_part, &m_quiet, &m_level, &m_blocks, &m_outFull, &m_outA, &m_outB })
+			for (pl_tex* t : { &m_tmp, &m_low, &m_part, &m_quiet, &m_level, &m_blocks, &m_outFull, &m_outA, &m_outB,
+				&m_tmpPair, &m_lowPair, &m_partCr, &m_quietCr, &m_levelCr, &m_blocksCr, &m_outFullCr, &m_outACr, &m_outBCr })
 			{
 				if (gpu && *t)
 					pl_tex_destroy(gpu, t);
@@ -809,18 +1316,42 @@ if (p.x < GS_W && p.y < GS_H) {
 
 		namespace
 		{
+			uint64_t DoubleBits(double v)
+			{
+				uint64_t bits = 0;
+				std::memcpy(&bits, &v, sizeof(bits));
+				return bits;
+			}
+
 			struct PassText
 			{
-				std::string geo, w1, wlow, yread;
+				std::string geo, w1, wlow, yread, yreadPair, invCuDef;
 				int r1 = 1, rb = 1, r6 = 1;
 				bool cropped = false;
 			};
-			PassText MakePassText(int w, int h, int B, int bw, int bh, int component, double codeUnit, double scale, const Params& params, const Options& options)
+
+			struct PassTextKey
 			{
-				using namespace VpvGpu;
-				static const char* const kComp[4] = { "x", "y", "z", "w" };
-				const int hw = HalfOf(w), hh = HalfOf(h);
-				int ax0 = 0, ay0 = 0, ax1 = w, ay1 = h;
+				int w = 0, h = 0, B = 0, bw = 0, bh = 0, component = 0;
+				int ax0 = 0, ay0 = 0, ax1 = 0, ay1 = 0;
+				int levelBins = 0, levelPercentile = 0, levelMinBlocks = 0, sourceBits = 0;
+				uint64_t codeUnitBits = 0, scaleBits = 0, sFineBits = 0, sBaseBits = 0, sLowBits = 0;
+				bool isChroma = false, levelCap = false;
+				bool operator==(const PassTextKey& o) const
+				{
+					return w == o.w && h == o.h && B == o.B && bw == o.bw && bh == o.bh && component == o.component &&
+						ax0 == o.ax0 && ay0 == o.ay0 && ax1 == o.ax1 && ay1 == o.ay1 &&
+						levelBins == o.levelBins && levelPercentile == o.levelPercentile &&
+						levelMinBlocks == o.levelMinBlocks && sourceBits == o.sourceBits &&
+						codeUnitBits == o.codeUnitBits && scaleBits == o.scaleBits &&
+						sFineBits == o.sFineBits && sBaseBits == o.sBaseBits && sLowBits == o.sLowBits &&
+						isChroma == o.isChroma && levelCap == o.levelCap;
+				}
+			};
+
+			void NormalizeActiveRect(int w, int h, const Options& options, int& ax0, int& ay0, int& ax1, int& ay1)
+			{
+				ax0 = 0; ay0 = 0; ax1 = w; ay1 = h;
 				if (options.activeX1 > options.activeX0 && options.activeY1 > options.activeY0)
 				{
 					ax0 = (std::max)(0, (std::min)(w - 1, options.activeX0));
@@ -828,6 +1359,15 @@ if (p.x < GS_W && p.y < GS_H) {
 					ax1 = (std::max)(ax0 + 1, (std::min)(w, options.activeX1));
 					ay1 = (std::max)(ay0 + 1, (std::min)(h, options.activeY1));
 				}
+			}
+
+			PassText MakePassText(int w, int h, int B, int bw, int bh, int component, double codeUnit, double scale, const Params& params, const Options& options)
+			{
+				using namespace VpvGpu;
+				static const char* const kComp[4] = { "x", "y", "z", "w" };
+				const int hw = HalfOf(w), hh = HalfOf(h);
+				int ax0 = 0, ay0 = 0, ax1 = w, ay1 = h;
+				NormalizeActiveRect(w, h, options, ax0, ay0, ax1, ay1);
 				int ahx0 = 0, ahy0 = 0, ahx1 = hw, ahy1 = hh;
 				if (ax0 > 0 || ax1 < w)
 				{
@@ -867,9 +1407,69 @@ if (p.x < GS_W && p.y < GS_H) {
 				t.wlow = WeightsGlsl("wb", "RB", t.rb, [&](int k) { return GrainSplit::V3HalfWeight(k, sb); }) +
 					WeightsGlsl("w6", "R6", t.r6, [&](int k) { return GrainSplit::V3HalfWeight(k, s6); }) +
 					DefineInt("RL", (std::max)(t.rb, t.r6));
+				const std::string invCuNum = Num(1.0 / codeUnit);
+				t.invCuDef = Define("GS_INV_CU", 1.0 / codeUnit);
 				t.yread = "float gs_y(int x, int y) { return texelFetch(src, ivec2(x, y), 0)." + std::string(kComp[component]) + " * " +
-					Num(1.0 / codeUnit) + "; }\n";
+					invCuNum + "; }\n";
+				t.yreadPair = "vec2 gs_y2(int x, int y) { return texelFetch(src, ivec2(x, y), 0).xy * " + invCuNum + "; }\n";
 				return t;
+			}
+
+			// REP-07: bounded thread-safe PassText cache so Step(0..6) and steady-state frames compute PassText once (~0 allocs/frame).
+			std::shared_ptr<const PassText> CachedPassText(int w, int h, int B, int bw, int bh, int component,
+				double codeUnit, double scale, const Params& params, const Options& options)
+			{
+				PassTextKey key;
+				key.w = w; key.h = h; key.B = B; key.bw = bw; key.bh = bh; key.component = component;
+				NormalizeActiveRect(w, h, options, key.ax0, key.ay0, key.ax1, key.ay1);
+				key.levelBins = params.levelBins;
+				key.levelPercentile = params.levelPercentile;
+				key.levelMinBlocks = params.levelMinBlocks;
+				key.sourceBits = params.sourceBits;
+				key.codeUnitBits = DoubleBits(codeUnit);
+				key.scaleBits = DoubleBits(scale);
+				key.sFineBits = DoubleBits(params.sigmaFine);
+				key.sBaseBits = DoubleBits(params.sigmaBase);
+				key.sLowBits = DoubleBits(params.sigmaLow);
+				key.isChroma = options.isChroma;
+				key.levelCap = params.levelCap;
+
+				struct CacheEntry
+				{
+					PassTextKey key;
+					std::shared_ptr<const PassText> value;
+				};
+				struct PassTextCache
+				{
+					static constexpr size_t kCap = 16;
+					std::mutex mutex;
+					std::array<CacheEntry, kCap> entries;
+					size_t count = 0;
+					size_t nextEvict = 0;
+				};
+				static PassTextCache cache;
+				{
+					std::lock_guard<std::mutex> lock(cache.mutex);
+					for (size_t i = 0; i < cache.count; ++i)
+					{
+						if (cache.entries[i].key == key)
+							return cache.entries[i].value;
+					}
+				}
+				std::shared_ptr<const PassText> built = std::make_shared<PassText>(
+					MakePassText(w, h, B, bw, bh, component, codeUnit, scale, params, options));
+				{
+					std::lock_guard<std::mutex> lock(cache.mutex);
+					for (size_t i = 0; i < cache.count; ++i)
+					{
+						if (cache.entries[i].key == key)
+							return cache.entries[i].value;
+					}
+					const size_t slot = cache.count < PassTextCache::kCap ? cache.count++ : (cache.nextEvict++ % PassTextCache::kCap);
+					cache.entries[slot].key = key;
+					cache.entries[slot].value = built;
+				}
+				return built;
 			}
 		}
 
@@ -922,7 +1522,8 @@ if (p.x < GS_W && p.y < GS_H) {
 			const Run r = m_run;
 			const int w = r.w, h = r.h, bw = r.bw, bh = r.bh, hw = HalfOf(w), hh = HalfOf(h);
 			const bool compact = r.compact;
-			const PassText txt = MakePassText(w, h, B, bw, bh, component, codeUnit, scale, params, options);
+			const std::shared_ptr<const PassText> txtPtr = CachedPassText(w, h, B, bw, bh, component, codeUnit, scale, params, options);
+			const PassText& txt = *txtPtr;
 			const int rl = (std::max)(txt.rb, txt.r6);
 			auto fail = [&](const char* why) {
 				m_error = why;
@@ -934,16 +1535,29 @@ if (p.x < GS_W && p.y < GS_H) {
 			{
 			case 0:
 			{
-				const pl_shader_desc d[2] = { Sampled("src", plane), VpvGpu::Storage("tmp_out", r.tmp) };
 				const size_t shmem = sizeof(float) * size_t(kHalfTh) * size_t(kHalfTw + 2 * rl);
-				const std::string halfBox = txt.cropped
-					? VpUnit::HalfLuma::GlslComponentClamped("ivec2(GS_AX0, GS_AY0)", "ivec2(GS_AX1 - 1, GS_AY1 - 1)")
-					: VpUnit::HalfLuma::GlslComponent();
-				const std::string hdr = txt.geo + txt.wlow + Define("GS_INV_CU", 1.0 / codeUnit) + DefineInt("GS_COMP", component) +
-					halfBox + HALF_HEADER;
-				if (!Pass(dispatch, "VideoProcessor grain split: half + across", hdr, HALF_BODY, d, 2, nullptr, 0,
-					(hw + kHalfTw - 1) / kHalfTw, (hh + kHalfTh - 1) / kHalfTh, shmem, kHalfTw, kHalfTh, options.timer))
-					return fail("grain split: half pass failed");
+				const bool useP1Half = (options.p1Half != nullptr && !txt.cropped && component == 0 &&
+					options.p1Half->params.sampleable && options.p1Half->params.w == hw && options.p1Half->params.h == hh);
+				if (useP1Half)
+				{
+					const pl_shader_desc d[2] = { Sampled("p1_half", options.p1Half), VpvGpu::Storage("tmp_out", r.tmp) };
+					const std::string hdr = txt.geo + txt.wlow + txt.invCuDef + HALF_HEADER;
+					if (!Pass(dispatch, "VideoProcessor grain split: half (P1) + across", hdr, HALF_FROM_P1_BODY, d, 2, nullptr, 0,
+						(hw + kHalfTw - 1) / kHalfTw, (hh + kHalfTh - 1) / kHalfTh, shmem, kHalfTw, kHalfTh, options.timer))
+						return fail("grain split: half pass failed");
+				}
+				else
+				{
+					const pl_shader_desc d[2] = { Sampled("src", plane), VpvGpu::Storage("tmp_out", r.tmp) };
+					const std::string halfBox = txt.cropped
+						? VpUnit::HalfLuma::GlslComponentClamped("ivec2(GS_AX0, GS_AY0)", "ivec2(GS_AX1 - 1, GS_AY1 - 1)")
+						: VpUnit::HalfLuma::GlslComponent();
+					const std::string hdr = txt.geo + txt.wlow + txt.invCuDef + DefineInt("GS_COMP", component) +
+						halfBox + HALF_HEADER;
+					if (!Pass(dispatch, "VideoProcessor grain split: half + across", hdr, HALF_BODY, d, 2, nullptr, 0,
+						(hw + kHalfTw - 1) / kHalfTw, (hh + kHalfTh - 1) / kHalfTh, shmem, kHalfTw, kHalfTh, options.timer))
+						return fail("grain split: half pass failed");
+				}
 				break;
 			}
 			case 1:
@@ -1025,6 +1639,7 @@ if (p.x < GS_W && p.y < GS_H) {
 				m_out.storage = r.storage;
 				m_out.seq = options.seq;
 				m_out.version = GrainSplit::kUnitVersion;
+				m_out.low = (options.keepLow || options.targets.low != nullptr) ? r.low : nullptr;
 				break;
 			}
 			}
@@ -1104,7 +1719,7 @@ if (p.x < GS_W && p.y < GS_H) {
 				return t && t->params.w == tw && t->params.h == th && formatIs(t, fmt, expected) && t->params.sampleable && t->params.storable;
 			};
 			if ((tg.split && !usable(tg.split, w, h, compact ? fA : f4, t4x)) || (tg.blocks && !usable(tg.blocks, bw, bh, fBlocks, t4x)) ||
-				(compact && tg.splitB && !usable(tg.splitB, w, h, fB, t4x)))
+				(compact && tg.splitB && !usable(tg.splitB, w, h, fB, t4x)) || (tg.low && !usable(tg.low, hw, hh, f2, t2x)))
 			{
 				m_error = "grain split: unusable target texture";
 				return false;
@@ -1115,9 +1730,9 @@ if (p.x < GS_W && p.y < GS_H) {
 			int pw = 0, ph = 0;
 			PartialSize(bw, bh, B, params.subBlocks, &pw, &ph);
 			const Scratch& sc = options.scratch;
-			if (sc.Any() && (!sc.All() || options.arena))
+			if (sc.Any() && (!sc.All() || options.arena || tg.low != nullptr))
 			{
-				m_error = "grain split: caller intermediates are all five or none, and never with an arena";
+				m_error = "grain split: caller intermediates are all five or none, and never with an arena or targets.low";
 				return false;
 			}
 			if (sc.All())
@@ -1150,7 +1765,7 @@ if (p.x < GS_W && p.y < GS_H) {
 				half.w = static_cast<uint32_t>(hw); half.h = static_cast<uint32_t>(hh); half.fmt = t2;
 				qshape.w = static_cast<uint32_t>(bw); qshape.h = static_cast<uint32_t>(bh); qshape.fmt = t4;
 				tmp = options.arena->Acquire(kArenaOwner, half);
-				low = options.arena->Acquire(kArenaOwner, half);
+				low = tg.low ? tg.low : options.arena->Acquire(kArenaOwner, half);
 				part = options.arena->Acquire(kArenaOwner, pshape);
 				quiet = options.arena->Acquire(kArenaOwner, qshape);
 				if (!tmp || !low || !part || !quiet)
@@ -1163,13 +1778,13 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 			else
 			{
-				if (!Ensure(gpu, m_tmp, hw, hh, f2) || !Ensure(gpu, m_low, hw, hh, f2) || !Ensure(gpu, m_part, pw, ph, f4) || !Ensure(gpu, m_quiet, bw, bh, f4))
+				if (!Ensure(gpu, m_tmp, hw, hh, f2) || (!tg.low && !Ensure(gpu, m_low, hw, hh, f2)) || !Ensure(gpu, m_part, pw, ph, f4) || !Ensure(gpu, m_quiet, bw, bh, f4))
 				{
 					m_error = "grain split: no rg32f / rgba32f storage texture";
 					return false;
 				}
 				tmp = m_tmp;
-				low = m_low;
+				low = tg.low ? tg.low : m_low;
 				part = m_part;
 				quiet = m_quiet;
 			}
@@ -1224,6 +1839,332 @@ if (p.x < GS_W && p.y < GS_H) {
 			m_run.w = w; m_run.h = h; m_run.bw = bw; m_run.bh = bh;
 			m_run.tmp = tmp; m_run.low = low; m_run.part = part; m_run.quiet = quiet; m_run.level = levelTex; m_run.blocks = blocksTex;
 			m_run.outFull = outFull; m_run.outA = outA; m_run.outB = outB;
+			return true;
+		}
+
+		bool Splitter::RunPairOn(const Device& dev, pl_dispatch dispatch, pl_tex uvPlane, double codeUnit, double scale, int B,
+			const Params& params, const Options& options, bool compact, GrainSplit::Storage storage,
+			pl_tex tmp, pl_tex low, pl_tex part0, pl_tex part1, pl_tex quiet0, pl_tex quiet1, pl_tex level0, pl_tex level1,
+			pl_tex blocks0, pl_tex blocks1, pl_tex out0A, pl_tex out0B, pl_tex out1A, pl_tex out1B, Frame& outCb, Frame& outCr)
+		{
+			using namespace VpvGpu;
+			(void)dev;
+			const int w = uvPlane->params.w, h = uvPlane->params.h;
+			const int bw = (w + B - 1) / B, bh = (h + B - 1) / B, hw = HalfOf(w), hh = HalfOf(h);
+			const std::shared_ptr<const PassText> txtPtr = CachedPassText(w, h, B, bw, bh, 0, codeUnit, scale, params, options);
+			const PassText& txt = *txtPtr;
+			const int rl = (std::max)(txt.rb, txt.r6);
+			auto fail = [&](const char* why) {
+				m_error = why;
+				outCb = Frame();
+				outCr = Frame();
+				return false;
+			};
+			// 0. HALF_PAIR: 2x2 box + base/low across on packed vec2 CbCr.
+			{
+				const pl_shader_desc d[2] = { Sampled("src", uvPlane), VpvGpu::Storage("tmp_out", tmp) };
+				const size_t shmem = 2u * sizeof(float) * size_t(kHalfTh) * size_t(kHalfTw + 2 * rl);
+				const std::string hdr = txt.geo + txt.wlow + txt.invCuDef + (txt.cropped ? "#define GS_CROPPED 1\n" : "") +
+					VpUnit::HalfLuma::GlslMean4() + HALF_PAIR_HEADER;
+				if (!Pass(dispatch, "VideoProcessor grain split pair: half + across", hdr, HALF_PAIR_BODY, d, 2, nullptr, 0,
+					(hw + kHalfTw - 1) / kHalfTw, (hh + kHalfTh - 1) / kHalfTh, shmem, kHalfTw, kHalfTh, options.timer))
+					return fail("grain split pair: half pass failed");
+			}
+			// 1. DOWN_PAIR: base/low down on packed vec4 (TC=16, TR=32 -> <= 19 KB at 4K, <= 29.7 KB at 8K).
+			{
+				const pl_shader_desc d[2] = { Sampled("tmp", tmp), VpvGpu::Storage("low_out", low) };
+				const size_t shmem = 4u * sizeof(float) * size_t(kDownTc) * size_t(kDownPairTr + 2 * rl);
+				if (!Pass(dispatch, "VideoProcessor grain split pair: low bands down", txt.geo + txt.wlow + DOWN_PAIR_HEADER, DOWN_PAIR_BODY,
+					d, 2, nullptr, 0, (hw + kDownTc - 1) / kDownTc, (hh + kDownPairTr - 1) / kDownPairTr, shmem, 16, 16, options.timer))
+					return fail("grain split pair: low pass failed");
+			}
+			// 2. STATS_PAIR: chunk sub-block energies for both Cb and Cr.
+			{
+				const int ch = ChunkOf(B), nc = ChunksPerBlock(B), ap = ch + 2 * txt.r1, la = ch / 2 + 3;
+				const std::string hdr = txt.geo + txt.w1 + txt.yreadPair + DefineInt("CH", ch) + DefineInt("GS_NC", nc) +
+					DefineInt("GS_SUB", params.subBlocks) + DefineInt("GS_S", SpanOf(B, params.subBlocks)) + STATS_PAIR_HEADER + LOW_S_PAIR_GLSL;
+				const size_t shmem = sizeof(float) * (2u * size_t(ap) * ap + 2u * size_t(ap) * ch + 4u * size_t(la) * la + 8u * size_t(ch) * ch);
+				const pl_shader_desc d[4] = { Sampled("src", uvPlane), Sampled("low", low),
+					VpvGpu::Storage("part_out0", part0), VpvGpu::Storage("part_out1", part1) };
+				if (!Pass(dispatch, "VideoProcessor grain split pair: grain level", hdr, STATS_PAIR_BODY, d, 4, nullptr, 0,
+					bw * nc, bh * nc, shmem, 16, 16, options.timer))
+					return fail("grain split pair: grain level pass failed");
+			}
+			// 3. REDUCE_PAIR: quiet sub-blocks + block means for both Cb and Cr.
+			{
+				const std::string hdr = txt.geo + DefineInt("CH", ChunkOf(B)) + DefineInt("GS_SUB", params.subBlocks) +
+					DefineInt("GS_S", SpanOf(B, params.subBlocks)) + DefineInt("NSUB", params.subBlocks * params.subBlocks) +
+					DefineInt("GS_QUIET", params.quietSubBlocks) + Define("GS_CAL", params.grainCal) + REDUCE_PAIR_HEADER;
+				const pl_shader_desc d[4] = { Sampled("part0", part0), Sampled("part1", part1),
+					VpvGpu::Storage("quiet_out0", quiet0), VpvGpu::Storage("quiet_out1", quiet1) };
+				if (!Pass(dispatch, "VideoProcessor grain split pair: grain level reduce", hdr, REDUCE_PAIR_BODY, d, 4, nullptr, 0,
+					(bw + 15) / 16, (bh + 15) / 16, 0, 16, 16, options.timer))
+					return fail("grain split pair: grain level reduce pass failed");
+			}
+			// 4. LEVEL_PAIR: 10th-percentile NLF histograms for both Cb and Cr (with neutral-chroma bin guard).
+			{
+				const pl_shader_desc d[5] = { Sampled("quiet0", quiet0), Sampled("quiet1", quiet1), Sampled("low", low),
+					VpvGpu::Storage("level_out0", level0), VpvGpu::Storage("level_out1", level1) };
+				const size_t shmem = 2u * sizeof(uint32_t) * (size_t(params.levelBins) * 160u + size_t(params.levelBins));
+				if (!Pass(dispatch, "VideoProcessor grain split pair: noise level function",
+					txt.geo + LEVEL_PAIR_SHMEM_HEADER + LEVEL_PAIR_LUMA_HEADER, LEVEL_PAIR_BODY, d, 5, nullptr, 0, 1, 1, shmem, 16, 16, options.timer))
+					return fail("grain split pair: noise level pass failed");
+			}
+			// 5. NMIN_PAIR: neighbourhood minimum + NLF cap for both Cb and Cr.
+			{
+				const pl_shader_desc d[7] = { Sampled("quiet0", quiet0), Sampled("quiet1", quiet1), Sampled("low", low),
+					Sampled("level0", level0), Sampled("level1", level1),
+					VpvGpu::Storage("blocks_out0", blocks0), VpvGpu::Storage("blocks_out1", blocks1) };
+				if (!Pass(dispatch, "VideoProcessor grain split pair: neighbourhood minimum",
+					txt.geo + DefineInt("GS_NG", params.neighbourhood) + LEVEL_PAIR_LUMA_HEADER + NMIN_PAIR_HEADER, NMIN_PAIR_BODY,
+					d, 7, nullptr, 0, (bw + 15) / 16, (bh + 15) / 16, 0, 16, 16, options.timer))
+					return fail("grain split pair: minimum pass failed");
+			}
+			// 6. APPLY_PAIR: Wiener share + split outputs for both Cb and Cr.
+			{
+				const int aw = kApplyTile + 2, aa = aw + 2 * txt.r1, la = kApplyTile / 2 + 2;
+				const size_t shmem = sizeof(float) * (2u * size_t(aa) * aa + 2u * size_t(aa) * kApplyTile + 4u * size_t(la) * la + 2u * size_t(aw) * aw);
+				const double ds = GrainSplit::DepthScale(params.sourceBits);
+				std::string hdr = txt.geo + txt.w1 + txt.yreadPair + Define("GS_KAPPA", params.kappa) +
+					Define("GS_FLOOR", params.energyFloor * ds * ds) + APPLY_PAIR_HEADER + LOW_S_PAIR_GLSL;
+				const int gx = (w + kApplyTile - 1) / kApplyTile, gy = (h + kApplyTile - 1) / kApplyTile;
+				if (compact)
+				{
+					hdr = DefineInt("GS_COMPACT", 1) + Define("GS_CU", codeUnit) + hdr;
+					const pl_shader_desc d[8] = { Sampled("src", uvPlane), Sampled("low", low),
+						Sampled("blocks0", blocks0), Sampled("blocks1", blocks1),
+						VpvGpu::Storage("split_a0", out0A), VpvGpu::Storage("split_b0", out0B),
+						VpvGpu::Storage("split_a1", out1A), VpvGpu::Storage("split_b1", out1B) };
+					if (!Pass(dispatch, "VideoProcessor grain split pair: Wiener share (compact)", hdr, APPLY_PAIR_BODY, d, 8, nullptr, 0,
+						gx, gy, shmem, 16, 16, options.timer))
+						return fail("grain split pair: Wiener pass failed");
+				}
+				else
+				{
+					const pl_shader_desc d[6] = { Sampled("src", uvPlane), Sampled("low", low),
+						Sampled("blocks0", blocks0), Sampled("blocks1", blocks1),
+						VpvGpu::Storage("split_out0", out0A), VpvGpu::Storage("split_out1", out1A) };
+					if (!Pass(dispatch, "VideoProcessor grain split pair: Wiener share", hdr, APPLY_PAIR_BODY, d, 6, nullptr, 0,
+						gx, gy, shmem, 16, 16, options.timer))
+						return fail("grain split pair: Wiener pass failed");
+				}
+			}
+			auto stamp = [&](Frame& f, pl_tex sp, pl_tex spB, pl_tex blk, int comp) {
+				f = Frame();
+				f.split = sp;
+				f.splitB = compact ? spB : nullptr;
+				f.blocks = blk;
+				f.w = w; f.h = h; f.bw = bw; f.bh = bh; f.B = B; f.scale = scale;
+				f.codeUnit = codeUnit; f.component = comp;
+				f.storage = storage;
+				f.seq = options.seq;
+				f.version = GrainSplit::kUnitVersion;
+				f.low = options.keepLow ? low : nullptr;
+			};
+			stamp(outCb, out0A, out0B, blocks0, 0);
+			stamp(outCr, out1A, out1B, blocks1, 1);
+			return true;
+		}
+
+		bool Splitter::ComputePair(pl_gpu gpu, pl_dispatch dispatch, pl_tex uvPlane, double codeUnit, double scale, int B,
+			const Params& params, const Options& options, Frame& outCb, Frame& outCr)
+		{
+			using namespace VpvGpu;
+			outCb = Frame();
+			outCr = Frame();
+			m_run = Run();
+			m_out = Frame();
+			m_error.clear();
+			m_scratchShort = false;
+			if (!gpu || !dispatch || !uvPlane || !uvPlane->params.format || uvPlane->params.format->num_components < 2)
+			{
+				m_error = "grain split pair: invalid input (requires 2-component CbCr plane)";
+				return false;
+			}
+			if (!ValidateInput(uvPlane, 0, codeUnit, scale, B, m_error) || !ValidateLaw(scale, params, m_error))
+				return false;
+			if (options.scratch.Any())
+			{
+				m_error = "grain split pair: caller scratch not supported on ComputePair";
+				return false;
+			}
+			const uint64_t maxShmem = uint64_t(gpu->glsl.max_shmem_size);
+			const StorageChoice choice = ChooseStorage(options.storage, uvPlane->params.format, codeUnit);
+			m_storageNote = choice.why;
+			const bool compact = choice.storage == GrainSplit::Storage::Compact;
+			const int w = uvPlane->params.w, h = uvPlane->params.h;
+			const int bw = (w + B - 1) / B, bh = (h + B - 1) / B, hw = HalfOf(w), hh = HalfOf(h);
+			const pl_fmt f4 = FloatFormat(gpu, 4);
+			if (!f4)
+			{
+				m_error = "grain split pair: no rgba32f storage texture";
+				return false;
+			}
+			// Fall back cleanly to 2 scalar splits for Compact storage, arena-backed runs, or when packed shmem exceeds maxShmem.
+			if (compact || options.arena != nullptr || !CheckPassPairSharedMemory(maxShmem, B, scale, params))
+			{
+				if (!CheckPassSharedMemory(maxShmem, B, scale, params, m_error))
+					return false;
+				Options oCb = options;
+				oCb.targets = Targets();
+				if (!Compute(gpu, dispatch, uvPlane, 0, codeUnit, scale, B, params, oCb))
+					return false;
+				outCb = m_out;
+				const bool cbCompact = (outCb.storage == GrainSplit::Storage::Compact && outCb.splitB != nullptr);
+				if (!Ensure(gpu, m_blocksCr, bw, bh, f4) ||
+					(cbCompact ? (!Ensure(gpu, m_outACr, w, h, outCb.split->params.format) || !Ensure(gpu, m_outBCr, w, h, outCb.splitB->params.format))
+						: !Ensure(gpu, m_outFullCr, w, h, f4)))
+				{
+					outCb = Frame();
+					m_error = "grain split pair: no output textures for scalar fallback";
+					return false;
+				}
+				Options oCr = options;
+				oCr.targets = Targets();
+				oCr.targets.blocks = m_blocksCr;
+				if (cbCompact)
+				{
+					oCr.targets.split = m_outACr;
+					oCr.targets.splitB = m_outBCr;
+				}
+				else
+					oCr.targets.split = m_outFullCr;
+				if (!Compute(gpu, dispatch, uvPlane, 1, codeUnit, scale, B, params, oCr))
+				{
+					outCb = Frame();
+					return false;
+				}
+				outCr = m_out;
+				return true;
+			}
+			VPV_COMPUTE_ONCE_AT("U1", options.seq ? static_cast<int64_t>(options.seq) : ::ComputeOnce::CurrentSeq(), ::ComputeOnce::Variant(w, h, 10, B));
+			int pw = 0, ph = 0;
+			PartialSize(bw, bh, B, params.subBlocks, &pw, &ph);
+			if (!Ensure(gpu, m_tmpPair, hw, hh, f4) || !Ensure(gpu, m_lowPair, hw, hh, f4) ||
+				!Ensure(gpu, m_part, pw, ph, f4) || !Ensure(gpu, m_partCr, pw, ph, f4) ||
+				!Ensure(gpu, m_quiet, bw, bh, f4) || !Ensure(gpu, m_quietCr, bw, bh, f4) ||
+				!Ensure(gpu, m_level, params.levelBins, 1, f4) || !Ensure(gpu, m_levelCr, params.levelBins, 1, f4) ||
+				!Ensure(gpu, m_blocks, bw, bh, f4) || !Ensure(gpu, m_blocksCr, bw, bh, f4) ||
+				!Ensure(gpu, m_outFull, w, h, f4) || !Ensure(gpu, m_outFullCr, w, h, f4))
+			{
+				m_error = "grain split pair: no rgba32f storage textures";
+				return false;
+			}
+			Device dev;
+			dev.gpu = gpu;
+			dev.maxShmem = maxShmem;
+			return RunPairOn(dev, dispatch, uvPlane, codeUnit, scale, B, params, options, false, choice.storage,
+				m_tmpPair, m_lowPair, m_part, m_partCr, m_quiet, m_quietCr, m_level, m_levelCr,
+				m_blocks, m_blocksCr, m_outFull, nullptr, m_outFullCr, nullptr, outCb, outCr);
+		}
+
+		bool Splitter::ComputePair(VpSkeleton::OwnerGpuContext& ctx, pl_tex uvPlane, double codeUnit, double scale, int B,
+			const Params& params, uint64_t seq, ContextHold& hold, Frame& outCb, Frame& outCr,
+			int activeX0, int activeY0, int activeX1, int activeY1)
+		{
+			hold = ContextHold();
+			outCb = Frame();
+			outCr = Frame();
+			m_run = Run();
+			m_out = Frame();
+			m_error.clear();
+			m_scratchShort = false;
+			if (ctx.Dispatch() == nullptr)
+			{
+				m_error = "grain split pair: no GPU context (used after its fill returned, or no skeleton GPU device)";
+				return false;
+			}
+			if (ctx.MaxSharedMemory() == 0)
+			{
+				m_error = "grain split pair: the GPU context does not report the device's compute shared memory";
+				return false;
+			}
+			if (!uvPlane || !uvPlane->params.format || uvPlane->params.format->num_components < 2)
+			{
+				m_error = "grain split pair: invalid input (requires 2-component CbCr plane)";
+				return false;
+			}
+			if (!ValidateInput(uvPlane, 0, codeUnit, scale, B, m_error) || !ValidateLaw(scale, params, m_error))
+				return false;
+			// Fallback to 2 scalar context splits (identical peak reserve == 2 * ContextShapesOf) when maxShmem is below packed pair need.
+			if (!CheckPassPairSharedMemory(ctx.MaxSharedMemory(), B, scale, params))
+			{
+				if (!CheckPassSharedMemory(ctx.MaxSharedMemory(), B, scale, params, m_error))
+					return false;
+				ContextHold holdCb, holdCr;
+				if (!Compute(ctx, uvPlane, 0, codeUnit, scale, B, params, seq, holdCb, activeX0, activeY0, activeX1, activeY1, true))
+					return false;
+				outCb = m_out;
+				if (!Compute(ctx, uvPlane, 1, codeUnit, scale, B, params, seq, holdCr, activeX0, activeY0, activeX1, activeY1, true))
+				{
+					outCb = Frame();
+					return false;
+				}
+				outCr = m_out;
+				hold.keep = std::move(holdCb.keep);
+				hold.keep.insert(hold.keep.end(), holdCr.keep.begin(), holdCr.keep.end());
+				hold.bytes = holdCb.bytes + holdCr.bytes;
+				return true;
+			}
+			const ContextShapesPair shapes = ContextShapesOfPair(uvPlane->params.w, uvPlane->params.h, B, params);
+			if (!shapes.Valid())
+			{
+				m_error = "grain split pair: invalid input";
+				return false;
+			}
+			VPV_COMPUTE_ONCE_AT("U1", seq ? static_cast<int64_t>(seq) : ::ComputeOnce::CurrentSeq(), ::ComputeOnce::Variant(uvPlane->params.w, uvPlane->params.h, 10, B));
+			pl_tex tmp = nullptr, low = nullptr, part0 = nullptr, part1 = nullptr, quiet0 = nullptr, quiet1 = nullptr;
+			pl_tex level0 = nullptr, level1 = nullptr, split0 = nullptr, blocks0 = nullptr, split1 = nullptr, blocks1 = nullptr;
+			struct Want
+			{
+				const VpSkeleton::TexShape* shape;
+				pl_tex* tex;
+				const char* name;
+			};
+			const Want want[12] = {
+				{ &shapes.tmp, &tmp, "tmp" }, { &shapes.low, &low, "low" },
+				{ &shapes.partCb, &part0, "part(Cb)" }, { &shapes.partCr, &part1, "part(Cr)" },
+				{ &shapes.quietCb, &quiet0, "quiet(Cb)" }, { &shapes.quietCr, &quiet1, "quiet(Cr)" },
+				{ &shapes.levelCb, &level0, "level(Cb)" }, { &shapes.levelCr, &level1, "level(Cr)" },
+				{ &shapes.splitCb, &split0, "split(Cb)" }, { &shapes.blocksCb, &blocks0, "blocks(Cb)" },
+				{ &shapes.splitCr, &split1, "split(Cr)" }, { &shapes.blocksCr, &blocks1, "blocks(Cr)" },
+			};
+			for (const Want& item : want)
+			{
+				VpSkeleton::GpuMemoHandle made;
+				std::string why;
+				if (!ctx.Allocate(*item.shape, made, why) || made.resource == nullptr)
+				{
+					m_error = std::string("grain split pair: the ") + item.name + " texture was refused: " + why;
+					hold = ContextHold();
+					return false;
+				}
+				*item.tex = static_cast<pl_tex>(made.resource);
+				hold.keep.push_back(made.keepAlive);
+				hold.bytes += made.bytes;
+			}
+			Options o;
+			o.storage = GrainSplit::Storage::Full;
+			o.seq = seq;
+			o.activeX0 = activeX0;
+			o.activeY0 = activeY0;
+			o.activeX1 = activeX1;
+			o.activeY1 = activeY1;
+			o.isChroma = true;
+			Device dev;
+			dev.maxShmem = ctx.MaxSharedMemory();
+			if (!RunPairOn(dev, static_cast<pl_dispatch>(ctx.Dispatch()), uvPlane, codeUnit, scale, B, params, o,
+				false, GrainSplit::Storage::Full, tmp, low, part0, part1, quiet0, quiet1, level0, level1,
+				blocks0, blocks1, split0, nullptr, split1, nullptr, outCb, outCr))
+			{
+				hold = ContextHold();
+				return false;
+			}
+			// Release the 8 scratch textures (want[0..7]), keeping strictly the 4 outputs (splitCb, blocksCb, splitCr, blocksCr).
+			static_assert(sizeof(want) / sizeof(want[0]) == 12, "eight scratch textures, then four outputs");
+			hold.keep.erase(hold.keep.begin(), hold.keep.begin() + 8);
+			hold.bytes = VpSkeleton::ShapeBytes(shapes.splitCb) + VpSkeleton::ShapeBytes(shapes.blocksCb)
+				+ VpSkeleton::ShapeBytes(shapes.splitCr) + VpSkeleton::ShapeBytes(shapes.blocksCr);
 			return true;
 		}
 	}

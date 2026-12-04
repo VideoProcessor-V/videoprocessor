@@ -68,31 +68,110 @@ float tr_finite(float x)
 }
 )GLSL";
 
-		const char* const HALF_BODY = R"GLSL(
-ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+		// REP-05: Fused half-res decimation + horizontal s2/s3 Gaussian in shared memory (64x4 tile, 0 intermediate half texture).
+		const char* const FUSED_HALF_LOWH_HEADER = R"GLSL(
+#define TR_TW 64
+#define TR_TH 4
+#define TR_SW (TR_TW + 2 * TR_RL)
+shared float tr_sr[TR_TH * TR_SW];
+)GLSL";
+
+		const char* const FUSED_HALF_LOWH_BODY = R"GLSL(
+uint li = gl_LocalInvocationIndex;
+ivec2 lid = ivec2(gl_LocalInvocationID.xy);
 ivec2 size = imageSize(dst);
+ivec2 hhi = size - ivec2(1);
+ivec2 hlo = PIC_HLO(hhi);
+ivec2 hhiC = PIC_HHI(hhi);
+ivec2 hi = textureSize(src, 0) - ivec2(1);
+ivec2 plo = PIC_LO(hi);
+ivec2 phi = PIC_HI(hi);
+ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(TR_TW, TR_TH);
+for (uint i = li; i < uint(TR_TH * TR_SW); i += uint(TR_TW * TR_TH)) {
+    int r = int(i / uint(TR_SW)), c = int(i % uint(TR_SW));
+    int qx = clamp(org.x - TR_RL + c, hlo.x, hhiC.x);
+    int qy = clamp(org.y + r, hlo.y, hhiC.y);
+    ivec2 p = ivec2(qx, qy) * 2;
+    float acc = tr_finite(texelFetch(src, clamp(p, plo, phi), 0).r) +
+                tr_finite(texelFetch(src, clamp(p + ivec2(1, 0), plo, phi), 0).r) +
+                tr_finite(texelFetch(src, clamp(p + ivec2(0, 1), plo, phi), 0).r) +
+                tr_finite(texelFetch(src, clamp(p + ivec2(1, 1), plo, phi), 0).r);
+    tr_sr[i] = 0.25 * acc;
+}
+barrier();
+ivec2 q = org + lid;
 if (q.x < size.x && q.y < size.y) {
-    ivec2 hi = textureSize(src, 0) - ivec2(1);
-    ivec2 p = q * 2;
-    float acc = tr_finite(texelFetch(src, clamp(p, PIC_LO(hi), PIC_HI(hi)), 0).r) +
-                tr_finite(texelFetch(src, clamp(p + ivec2(1, 0), PIC_LO(hi), PIC_HI(hi)), 0).r) +
-                tr_finite(texelFetch(src, clamp(p + ivec2(0, 1), PIC_LO(hi), PIC_HI(hi)), 0).r) +
-                tr_finite(texelFetch(src, clamp(p + ivec2(1, 1), PIC_LO(hi), PIC_HI(hi)), 0).r);
-    imageStore(dst, q, vec4(0.25 * acc, 0.0, 0.0, 1.0));
+    int c0 = lid.y * TR_SW + lid.x + TR_RL;
+    vec2 acc = vec2(0.0);
+    for (int k = -R2; k <= R2; k++)
+        acc.x += w2(k) * tr_sr[c0 + k];
+    for (int k = -R3; k <= R3; k++)
+        acc.y += w3(k) * tr_sr[c0 + k];
+    imageStore(dst, q, vec4(acc, 0.0, 1.0));
 }
 )GLSL";
 
-		const char* const LOWH_BODY = R"GLSL(
+		// Unshared fallback when device max_shmem_size cannot hold FUSED_HALF_LOWH_HEADER (still needs no half texture).
+		const char* const FUSED_HALF_LOWH_UNSHARED_BODY = R"GLSL(
 ivec2 q = ivec2(gl_GlobalInvocationID.xy);
 ivec2 size = imageSize(dst);
 if (q.x < size.x && q.y < size.y) {
+    ivec2 hhi = size - ivec2(1);
+    ivec2 hlo = PIC_HLO(hhi);
+    ivec2 hhiC = PIC_HHI(hhi);
     ivec2 hi = textureSize(src, 0) - ivec2(1);
+    ivec2 plo = PIC_LO(hi);
+    ivec2 phi = PIC_HI(hi);
+    int qy = clamp(q.y, hlo.y, hhiC.y);
     vec2 acc = vec2(0.0);
-    for (int i = -R2; i <= R2; i++)
-        acc.x += w2(i) * texelFetch(src, clamp(q + ivec2(i, 0), PIC_HLO(hi), PIC_HHI(hi)), 0).r;
-    for (int i = -R3; i <= R3; i++)
-        acc.y += w3(i) * texelFetch(src, clamp(q + ivec2(i, 0), PIC_HLO(hi), PIC_HHI(hi)), 0).r;
+    for (int i = -TR_RL; i <= TR_RL; i++) {
+        int qx = clamp(q.x + i, hlo.x, hhiC.x);
+        ivec2 p = ivec2(qx, qy) * 2;
+        float b = tr_finite(texelFetch(src, clamp(p, plo, phi), 0).r) +
+                  tr_finite(texelFetch(src, clamp(p + ivec2(1, 0), plo, phi), 0).r) +
+                  tr_finite(texelFetch(src, clamp(p + ivec2(0, 1), plo, phi), 0).r) +
+                  tr_finite(texelFetch(src, clamp(p + ivec2(1, 1), plo, phi), 0).r);
+        float hv = 0.25 * b;
+        if (i >= -R2 && i <= R2) acc.x += w2(i) * hv;
+        if (i >= -R3 && i <= R3) acc.y += w3(i) * hv;
+    }
     imageStore(dst, q, vec4(acc, 0.0, 1.0));
+}
+)GLSL";
+
+		// REP-05: Shared-memory tiled vertical s2/s3 Gaussian (16x64 tile, 16x16 workgroup).
+		const char* const TILED_LOWV_HEADER = R"GLSL(
+#define TR_TC 16
+#define TR_TR 64
+#define TR_SH (TR_TR + 2 * TR_RL)
+shared vec2 tr_sc[TR_SH * TR_TC];
+)GLSL";
+
+		const char* const TILED_LOWV_BODY = R"GLSL(
+uint li = gl_LocalInvocationIndex;
+ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+ivec2 size = imageSize(dst);
+ivec2 hi = textureSize(src, 0) - ivec2(1);
+ivec2 hlo = PIC_HLO(hi);
+ivec2 hhi = PIC_HHI(hi);
+ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(TR_TC, TR_TR);
+for (uint i = li; i < uint(TR_SH * TR_TC); i += 256u) {
+    int r = int(i / uint(TR_TC)), c = int(i % uint(TR_TC));
+    ivec2 sq = clamp(ivec2(org.x + c, org.y - TR_RL + r), hlo, hhi);
+    tr_sc[i] = texelFetch(src, sq, 0).xy;
+}
+barrier();
+for (int s = 0; s < TR_TR / 16; s++) {
+    int ry = lid.y + 16 * s;
+    ivec2 q = org + ivec2(lid.x, ry);
+    if (q.x < size.x && q.y < size.y) {
+        vec2 acc = vec2(0.0);
+        for (int k = -R2; k <= R2; k++)
+            acc.x += w2(k) * tr_sc[(ry + TR_RL + k) * TR_TC + lid.x].x;
+        for (int k = -R3; k <= R3; k++)
+            acc.y += w3(k) * tr_sc[(ry + TR_RL + k) * TR_TC + lid.x].y;
+        imageStore(dst, q, vec4(acc, 0.0, 1.0));
+    }
 }
 )GLSL";
 
@@ -107,6 +186,25 @@ if (q.x < size.x && q.y < size.y) {
     for (int i = -R3; i <= R3; i++)
         acc.y += w3(i) * texelFetch(src, clamp(q + ivec2(0, i), PIC_HLO(hi), PIC_HHI(hi)), 0).y;
     imageStore(dst, q, vec4(acc, 0.0, 1.0));
+}
+)GLSL";
+
+		// P3-OPPORTUNITY-2: reuse localSplit's half-res (Gb, G6) codes texture by scaling to normalised units.
+		const char* const SCALE_LOW_BODY = R"GLSL(
+ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+ivec2 size = imageSize(dst);
+if (q.x < size.x && q.y < size.y) {
+    vec2 v = texelFetch(src, q, 0).xy * low_scale;
+    imageStore(dst, q, vec4(v, 0.0, 1.0));
+}
+)GLSL";
+
+		const char* const COPY_LOW_BODY = R"GLSL(
+ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+ivec2 size = imageSize(dst);
+if (q.x < size.x && q.y < size.y) {
+    vec2 v = texelFetch(src, q, 0).xy;
+    imageStore(dst, q, vec4(v, 0.0, 1.0));
 }
 )GLSL";
 
@@ -507,19 +605,26 @@ if (p.x < sz.x && p.y < sz.y) {
 }
 )GLSL";
 
-		std::string PictureDefGlsl(const pl_rect2df& r, int w, int h)
+		// REP-06a: Active-picture crop coordinates passed as ivec4 uniforms (pic_bounds / pic_hbounds) so crop switches
+		// never recompile shaders; #define PICT 1 remains strictly a boolean flag for P11_INGEST_BODY.
+		const char* const PIC_NONE_GLSL =
+			"#define PIC_LO(hi) ivec2(0)\n"
+			"#define PIC_HI(hi) (hi)\n"
+			"#define PIC_HLO(hi) ivec2(0)\n"
+			"#define PIC_HHI(hi) (hi)\n"
+			"#define PIC_IN(p) true\n";
+
+		const char* const PIC_UNIFORM_GLSL =
+			"#define PICT 1\n"
+			"#define PIC_LO(hi) pic_bounds.xy\n"
+			"#define PIC_HI(hi) pic_bounds.zw\n"
+			"#define PIC_HLO(hi) pic_hbounds.xy\n"
+			"#define PIC_HHI(hi) pic_hbounds.zw\n"
+			"#define PIC_IN(p) ((p).x >= pic_bounds.x && (p).x <= pic_bounds.z && (p).y >= pic_bounds.y && (p).y <= pic_bounds.w)\n";
+
+		const char* PictureDefGlsl(bool hasCrop)
 		{
-			int b[4]{};
-			if (!PictureBounds(r, w, h, b))
-				return "#define PIC_LO(hi) ivec2(0)\n#define PIC_HI(hi) (hi)\n"
-					"#define PIC_HLO(hi) ivec2(0)\n#define PIC_HHI(hi) (hi)\n#define PIC_IN(p) true\n";
-			const int hx0 = b[0] / 2, hy0 = b[1] / 2, hx1 = b[2] / 2, hy1 = b[3] / 2;
-			return "#define PICT 1\n#define PIC_LO(hi) ivec2(" + std::to_string(b[0]) + "," + std::to_string(b[1]) + ")\n"
-				"#define PIC_HI(hi) ivec2(" + std::to_string(b[2]) + "," + std::to_string(b[3]) + ")\n"
-				"#define PIC_HLO(hi) ivec2(" + std::to_string(hx0) + "," + std::to_string(hy0) + ")\n"
-				"#define PIC_HHI(hi) ivec2(" + std::to_string(hx1) + "," + std::to_string(hy1) + ")\n"
-				"#define PIC_IN(p) ((p).x >= " + std::to_string(b[0]) + " && (p).x <= " + std::to_string(b[2]) +
-				" && (p).y >= " + std::to_string(b[1]) + " && (p).y <= " + std::to_string(b[3]) + ")\n";
+			return hasCrop ? PIC_UNIFORM_GLSL : PIC_NONE_GLSL;
 		}
 
 		using VpvGpu::Num;
@@ -622,12 +727,14 @@ if (p.x < sz.x && p.y < sz.y) {
 			return true;
 		}
 
-		// B7 M-2 / RP-04 / HIGH-NEW-01 (REPAIR #33): when P11 cannot serve an uncropped rebased/non-P11 plane,
+		// B7 M-2 / RP-04 / HIGH-NEW-01 (REPAIR #33) / P3-OPPORTUNITY-1b: when P11 cannot serve an uncropped rebased/non-P11 plane,
 		// acquire shared P10 (kP10GrainSplit) whose blocks texture carries (N, e3, e1, e2) with zero duplicate band pass.
 		// Refuses any cropped active-picture plane (kP10GrainSplit VariantKey has no crop axis and LaneSlot P10 is always
 		// uncropped, mirroring TemporalDetailGpu), any upstreamProcessed (deband/pulse) plane, and any non-rebased upstreamModified plane.
-		bool TryAcquireP10Blocks(const Params& params, int w, int h, double scale, double cu, bool upstreamModified, bool rescaled,
-			VpSkeleton::AcquireResult& pin, const GrainSplit::Gpu::Frame*& p10Out)
+		// On uncropped 8-bit/12-bit limited-range UNORM planes, reuses Q6-normalised LaneSlot P10 directly: p10Frame->blocks
+		// is in (norm / p10Frame->codeUnit)^2 units, so multiplying by p10Frame->codeUnit^2 recovers exact normalised energy.
+		bool TryAcquireP10Blocks(const Params& params, const pl_frame& source, pl_tex luma, int w, int h, double scale, double cu,
+			bool upstreamModified, bool rescaled, VpSkeleton::AcquireResult& pin, const GrainSplit::Gpu::Frame*& p10Out)
 		{
 			p10Out = nullptr;
 			int picBounds[4] = {};
@@ -635,6 +742,17 @@ if (p.x < sz.x && p.y < sz.y) {
 				return false;
 			if (params.upstreamProcessed || (upstreamModified && !rescaled) || params.memo == nullptr || params.sequence == 0u)
 				return false;
+			const bool unorm1 = luma != nullptr && luma->params.format != nullptr
+				&& luma->params.format->type == PL_FMT_UNORM && luma->params.format->num_components == 1;
+			const int sampleDepth = (source.repr.bits.sample_depth > 0)
+				? source.repr.bits.sample_depth
+				: (unorm1 ? luma->params.format->component_depth[0] : 0);
+			const int bitShift = source.repr.bits.bit_shift;
+			const bool q6DepthLayoutOk = unorm1 && source.repr.levels != PL_COLOR_LEVELS_FULL && (
+				(params.colorDepth == 12 && sampleDepth == 16 && bitShift == 4) ||
+				(params.colorDepth == 8 && ((sampleDepth == 16 && bitShift == 8) || (sampleDepth == 8 && bitShift == 0))));
+			constexpr double kLaneQ6CodeUnit = 64.0 / 65535.0;
+
 			auto tryScale = [&](double candScale) -> bool {
 				const int candB = GrainSplit::Gpu::BlockFor(candScale);
 				const VpSkeleton::VariantKey key = GrainSplit::Gpu::VariantFor(w, h, candScale, params.colorDepth);
@@ -644,7 +762,11 @@ if (p.x < sz.x && p.y < sz.y) {
 					return false;
 				const GrainSplit::Gpu::Frame* f = GrainSplit::Gpu::FrameOf(res);
 				if (GrainSplit::Gpu::CheckFit(f, w, h, candB, candScale, cu, 0, params.sequence) != GrainSplit::Gpu::FitResult::Fits)
-					return false;
+				{
+					if (!(res.source == VpSkeleton::AcquireSource::LaneSlot && q6DepthLayoutOk
+						&& GrainSplit::Gpu::CheckFit(f, w, h, candB, candScale, kLaneQ6CodeUnit, 0, params.sequence) == GrainSplit::Gpu::FitResult::Fits))
+						return false;
+				}
 				if (f->blocks == nullptr || f->blocks->params.w != f->bw || f->blocks->params.h != f->bh)
 					return false;
 				pin = std::move(res);
@@ -752,9 +874,9 @@ if (p.x < sz.x && p.y < sz.y) {
 	std::vector<VpSkeleton::ArenaRequest> ArenaRequests(pl_gpu gpu, int planeW, int planeH, int foreignW, int foreignH, bool localSplitFallback)
 	{
 		std::vector<VpSkeleton::ArenaRequest> r;
-		VpSkeleton::TexFormat t1{}, t2{};
+		VpSkeleton::TexFormat t2{};
 		if (!gpu || planeW <= 0 || planeH <= 0 ||
-			!VpSkeleton::PlTexBackend::FormatOf(FloatFormat(gpu, 1), &t1) || !VpSkeleton::PlTexBackend::FormatOf(FloatFormat(gpu, 2), &t2))
+			!VpSkeleton::PlTexBackend::FormatOf(FloatFormat(gpu, 2), &t2))
 			return r;
 		auto add = [&](uint16_t scope, const char* owner, int w, int h, VpSkeleton::TexFormat f, uint8_t count) {
 			VpSkeleton::ArenaRequest q;
@@ -765,7 +887,6 @@ if (p.x < sz.x && p.y < sz.y) {
 			q.count = count;
 			r.push_back(q);
 		};
-		add(kArenaScopeApply, "texture_restore", planeW, planeH, t1, 1);
 		add(kArenaScopeApply, "texture_restore", planeW, planeH, t2, 1);
 		if (localSplitFallback)
 		{
@@ -779,19 +900,169 @@ if (p.x < sz.x && p.y < sz.y) {
 		}
 		if (foreignW > 0 && foreignH > 0)
 		{
-			add(kArenaScopeForeign, "texture_restore_foreign", foreignW, foreignH, t1, 1);
 			add(kArenaScopeForeign, "texture_restore_foreign", foreignW, foreignH, t2, 2);
 		}
 		return r;
 	}
 
+	namespace
+	{
+		uint64_t DoubleBits(double v)
+		{
+			uint64_t bits = 0;
+			std::memcpy(&bits, &v, sizeof(bits));
+			return bits;
+		}
+
+		// REP-07: per-scale/tile cached Parseval shares, Gaussian tap tables, and pass headers (zero steady-state allocs).
+		struct ScaleCache
+		{
+			bool valid = false;
+			uint64_t scaleBits = 0;
+			int tile = 0;
+			bool foreign = false;
+			int r1 = 0, rl = 0;
+			float n1Share = 0.0f, n2Share = 0.0f, rhoW = 0.0f;
+			std::string fusedHHeader[2];
+			std::string fusedHUnsharedHeader[2];
+			std::string tiledVHeader[2];
+			std::string lowVUnsharedHeader[2];
+			std::string applyHeader[2];
+			std::string refHeader[2];
+			std::string ingestHeader[16];
+
+			void Ensure(double scale, int tilePx, bool isForeign)
+			{
+				const uint64_t sb = DoubleBits(scale);
+				if (valid && scaleBits == sb && tile == tilePx && foreign == isForeign)
+					return;
+				valid = true;
+				scaleBits = sb;
+				tile = tilePx;
+				foreign = isForeign;
+
+				const double fineSigma = VpUnit::BandFromBase::kSigmaFine * scale;
+				r1 = VpUnit::BandFromBase::BandRadius(fineSigma);
+				const std::string w1 = WeightsGlsl("w1", "R1", r1, [&](int k) { return VpUnit::BandFromBase::BandWeight(k, fineSigma); });
+				const double s2 = VpUnit::BandFromBase::kSigmaBase * scale;
+				const double s3 = VpUnit::BandFromBase::kSigmaLow * scale;
+				const int r2 = HalfRadius(s2);
+				const int r3 = HalfRadius(s3);
+				rl = (std::max)(r2, r3);
+				const std::string w23 = WeightsGlsl("w2", "R2", r2, [&](int k) { return HalfWeight(k, s2); }) +
+					WeightsGlsl("w3", "R3", r3, [&](int k) { return HalfWeight(k, s3); });
+				const std::string rlDef = "#define TR_RL " + std::to_string(rl) + "\n";
+				const std::string tileDef = "#define TPX " + std::to_string(tilePx) + "\n";
+				const std::string kappaDef = "#define KAPPA " + Num(kWienerKappa) + "\n";
+				for (int c = 0; c < 2; ++c)
+				{
+					const char* pic = PictureDefGlsl(c != 0);
+					fusedHHeader[c] = std::string(pic) + rlDef + FINITE_GLSL + w23 + FUSED_HALF_LOWH_HEADER;
+					fusedHUnsharedHeader[c] = std::string(pic) + rlDef + FINITE_GLSL + w23;
+					tiledVHeader[c] = std::string(pic) + rlDef + w23 + TILED_LOWV_HEADER;
+					lowVUnsharedHeader[c] = std::string(pic) + w23;
+					applyHeader[c] = (isForeign ? std::string("#define XGEO 1\n") : std::string()) +
+						tileDef + kappaDef + pic + FINITE_GLSL + w1 + LOW_AT_GLSL + APPLY_HEADER;
+				}
+				for (int m = 0; m < 16; ++m)
+					ingestHeader[m].clear();
+
+				if (!isForeign)
+				{
+					BandWhiteShares(scale, n1Share, n2Share, rhoW);
+					const float whiteSum = n1Share + n2Share;
+					const float whiteW2 = n2Share / (std::max)(whiteSum, 1e-6f);
+					const float whiteR21 = n2Share / (std::max)(n1Share, 1e-6f);
+					const float cal2Ratio = static_cast<float>(kGrainCal2 / kGrainCal1);
+					const std::string lowDef = "#define LOWN " + Num(kLowChangeNoise) + "\n";
+					const std::string refTail =
+						"#define GRAIN_NB " + std::to_string(kGrainNeighbourhood) +
+						"\n#define WHITE_SUM " + Num(whiteSum) + "\n#define WHITE_W2 " + Num(whiteW2) +
+						"\n#define WHITE_R21 " + Num(whiteR21) + "\n#define RHO_W " + Num(rhoW) + "\n#define CAL2_RATIO " + Num(cal2Ratio) +
+						"\n#define EXCESS " + Num(kGrainExcess) + "\n#define GRAIN_MARGIN " + Num(kGrainMargin) + "\n#define TEX_MARGIN " + Num(kTextureMargin) +
+						"\n#define FOCUS_LO " + Num(kFocusLo) + "\n#define FOCUS_HI " + Num(kFocusHi) + "\n#define PULL_LO " + Num(kPullLo) +
+						"\n#define PULL_HI " + Num(kPullHi) + "\n#define MID_LO " + Num(kMidLossLo) + "\n#define MID_HI " + Num(kMidLossHi) +
+						"\n#define SIG_LO " + Num(kTextureSigLo) + "\n#define SIG_HI " + Num(kTextureSigHi) + "\n" + CARRY_GLSL + REF_HEADER;
+					refHeader[0] = tileDef + lowDef + refTail;
+					refHeader[1] = tileDef + "#define FIELD 1\n" + lowDef + refTail;
+				}
+				else
+				{
+					refHeader[0].clear();
+					refHeader[1].clear();
+				}
+			}
+
+			const std::string& IngestHeader(bool useField, bool hasPrev, bool fromP10, bool hasCrop)
+			{
+				const int mask = (useField ? 1 : 0) | (hasPrev ? 2 : 0) | (fromP10 ? 4 : 0) | (hasCrop ? 8 : 0);
+				std::string& h = ingestHeader[mask];
+				if (h.empty())
+				{
+					h = "#define TPX " + std::to_string(tile) + "\n"
+						+ (useField ? "#define FIELD 1\n" : "")
+						+ (hasPrev ? "#define PREV 1\n" : "")
+						+ "#define HAVE_P11_S4 1\n"
+						+ (fromP10 ? "#define FROM_P10_BLOCKS 1\n" : "")
+						+ PictureDefGlsl(hasCrop)
+						+ LOW_PREV_FIELD_GLSL;
+				}
+				return h;
+			}
+		};
+
+		bool DispatchLowBands(pl_gpu gpu, pl_dispatch dispatch, const ScaleCache& cache, pl_tex luma, pl_tex tmpTex, pl_tex lowTex,
+			int hw, int hh, bool hasCrop, const int picBounds[4], const int picHBounds[4], bool foreignLabel)
+		{
+			const int cropIdx = hasCrop ? 1 : 0;
+			const size_t maxShmem = gpu->glsl.max_shmem_size;
+			const bool group64x4Ok = gpu->glsl.max_group_size[0] >= 64u && gpu->glsl.max_group_size[1] >= 4u
+				&& gpu->glsl.max_group_threads >= 256u;
+			const size_t hRowCap = maxShmem / (sizeof(float) * 4u);
+			const bool useShmemH = group64x4Ok && cache.rl > 0 && hRowCap > 64u && static_cast<size_t>(cache.rl) <= (hRowCap - 64u) / 2u;
+			const size_t shmemH = useShmemH ? sizeof(float) * 4u * static_cast<size_t>(64 + 2 * cache.rl) : 0u;
+
+			const size_t vColCap = maxShmem / (sizeof(float) * 2u * 16u);
+			const bool useShmemV = cache.rl > 0 && vColCap > 64u && static_cast<size_t>(cache.rl) <= (vColCap - 64u) / 2u;
+			const size_t shmemV = useShmemV ? sizeof(float) * 2u * 16u * static_cast<size_t>(64 + 2 * cache.rl) : 0u;
+
+			const pl_shader_desc dx[2] = { Sampled("src", luma), Storage("dst", tmpTex) };
+			const pl_shader_desc dy[2] = { Sampled("src", tmpTex), Storage("dst", lowTex) };
+			const pl_shader_var vh[2] = {
+				{ pl_var_ivec4("pic_bounds"), picBounds, true },
+				{ pl_var_ivec4("pic_hbounds"), picHBounds, true }
+			};
+			const pl_shader_var vv[1] = {
+				{ pl_var_ivec4("pic_hbounds"), picHBounds, true }
+			};
+			const bool okH = useShmemH
+				? Pass(dispatch, foreignLabel ? "VideoProcessor texture restore: half + low bands across (other geometry)" : "VideoProcessor texture restore: half + low bands (across)",
+					cache.fusedHHeader[cropIdx], FUSED_HALF_LOWH_BODY, dx, 2, hasCrop ? vh : nullptr, hasCrop ? 2 : 0,
+					(hw + 63) / 64, (hh + 3) / 4, shmemH, 64, 4)
+				: Pass(dispatch, foreignLabel ? "VideoProcessor texture restore: half + low bands across (other geometry)" : "VideoProcessor texture restore: half + low bands (across)",
+					cache.fusedHUnsharedHeader[cropIdx], FUSED_HALF_LOWH_UNSHARED_BODY, dx, 2, hasCrop ? vh : nullptr, hasCrop ? 2 : 0,
+					(hw + 15) / 16, (hh + 15) / 16, 0, 16, 16);
+			if (!okH)
+				return false;
+			return useShmemV
+				? Pass(dispatch, foreignLabel ? "VideoProcessor texture restore: low bands down (other geometry)" : "VideoProcessor texture restore: low bands (down)",
+					cache.tiledVHeader[cropIdx], TILED_LOWV_BODY, dy, 2, hasCrop ? vv : nullptr, hasCrop ? 1 : 0,
+					(hw + 15) / 16, (hh + 63) / 64, shmemV, 16, 16)
+				: Pass(dispatch, foreignLabel ? "VideoProcessor texture restore: low bands down (other geometry)" : "VideoProcessor texture restore: low bands (down)",
+					cache.lowVUnsharedHeader[cropIdx], LOWV_BODY, dy, 2, hasCrop ? vv : nullptr, hasCrop ? 1 : 0,
+					(hw + 15) / 16, (hh + 15) / 16, 0, 16, 16);
+		}
+	}
+
 	struct Module::Impl
 	{
-		pl_tex out = nullptr, half = nullptr, tmp = nullptr, low[2] = {};
+		pl_tex out = nullptr, tmp = nullptr, low[2] = {};
 		pl_tex lowRepeat = nullptr;                                    // a repeat's own low bands (F7)
-		pl_tex fOut = nullptr, fHalf = nullptr, fTmp = nullptr, fLow = nullptr;   // ApplyForeign's
+		pl_tex fOut = nullptr, fTmp = nullptr, fLow = nullptr;         // ApplyForeign's
 		pl_tex statsA = nullptr, grain = nullptr, ref[2] = {}, gains = nullptr;
 		GrainSplit::Gpu::Splitter localSplit;   // B7 M-2 / RP-04: visible fallback on purely rebased planes without shared P10
+		ScaleCache applyCache;                  // REP-07: main-geometry cached weights / Parseval shares / pass headers
+		ScaleCache foreignCache;                // REP-07: separate foreign-geometry cache (no crossfade thrash)
 		int cur = 0;                // low / ref of the last frame that advanced
 		bool have = false, forget = false;
 		uint64_t sequence = 0;
@@ -825,9 +1096,9 @@ if (p.x < sz.x && p.y < sz.y) {
 		if (impl && gpu)
 		{
 			impl->localSplit.Release(gpu);
-			for (pl_tex* t : { &impl->out, &impl->half, &impl->tmp, &impl->low[0], &impl->low[1], &impl->statsA,
+			for (pl_tex* t : { &impl->out, &impl->tmp, &impl->low[0], &impl->low[1], &impl->statsA,
 				&impl->grain, &impl->ref[0], &impl->ref[1], &impl->gains,
-				&impl->lowRepeat, &impl->fOut, &impl->fHalf, &impl->fTmp, &impl->fLow })
+				&impl->lowRepeat, &impl->fOut, &impl->fTmp, &impl->fLow })
 				if (*t) pl_tex_destroy(gpu, t);
 		}
 		delete impl;
@@ -865,13 +1136,13 @@ if (p.x < sz.x && p.y < sz.y) {
 		const int w = luma->params.w, h = luma->params.h;
 		const double scale = Scale(params.planeLines > 0.0 ? params.planeLines : h);
 		const int hw = (w + 1) / 2, hh = (h + 1) / 2;
-		const pl_fmt f2 = FloatFormat(gpu, 2), f1 = FloatFormat(gpu, 1);
+		const pl_fmt f2 = FloatFormat(gpu, 2);
 		ArenaScopeGuard guard(params.arena, kArenaScopeForeign);
-		pl_tex fHalfTex = nullptr, fTmpTex = nullptr, fLowTex = nullptr;
+		pl_tex fTmpTex = nullptr, fLowTex = nullptr;
 		if (params.arena)
 		{
 			// The private temporaries of the non-arena path are not used any more: free them.
-			for (pl_tex* t : { &m.fHalf, &m.fTmp, &m.fLow })
+			for (pl_tex* t : { &m.fTmp, &m.fLow })
 				if (*t) pl_tex_destroy(gpu, t);
 			if (!Ensure(gpu, m.fOut, w, h, StorableLike(gpu, luma->params.format), true))
 			{
@@ -879,15 +1150,14 @@ if (p.x < sz.x && p.y < sz.y) {
 				++failures;
 				return false;
 			}
-			VpSkeleton::TexFormat t1{}, t2{};
-			if (VpSkeleton::PlTexBackend::FormatOf(f1, &t1) && VpSkeleton::PlTexBackend::FormatOf(f2, &t2))
+			VpSkeleton::TexFormat t2{};
+			if (VpSkeleton::PlTexBackend::FormatOf(f2, &t2))
 			{
-				const VpSkeleton::TexShape s1{ uint32_t(hw), uint32_t(hh), t1 }, s2{ uint32_t(hw), uint32_t(hh), t2 };
-				fHalfTex = params.arena->Acquire("texture_restore_foreign", s1);
+				const VpSkeleton::TexShape s2{ uint32_t(hw), uint32_t(hh), t2 };
 				fTmpTex = params.arena->Acquire("texture_restore_foreign", s2);
 				fLowTex = params.arena->Acquire("texture_restore_foreign", s2);
 			}
-			if (!fHalfTex || !fTmpTex || !fLowTex)
+			if (!fTmpTex || !fLowTex)
 			{
 				error = "scratch memory short (texture restore, other geometry)";
 				scratchShort = true;
@@ -897,50 +1167,41 @@ if (p.x < sz.x && p.y < sz.y) {
 		}
 		else
 		{
-			if (!Ensure(gpu, m.fOut, w, h, StorableLike(gpu, luma->params.format), true) || !Ensure(gpu, m.fHalf, hw, hh, f1) ||
+			if (!Ensure(gpu, m.fOut, w, h, StorableLike(gpu, luma->params.format), true) ||
 				!Ensure(gpu, m.fTmp, hw, hh, f2) || !Ensure(gpu, m.fLow, hw, hh, f2))
 			{
 				error = "no float texture for the other geometry";
 				++failures;
 				return false;
 			}
-			fHalfTex = m.fHalf;
 			fTmpTex = m.fTmp;
 			fLowTex = m.fLow;
 		}
 		const double cu = VpvGpu::CodeUnit(luma, source.repr.bits, params.colorDepth);
-		const double fineSigma = VpUnit::BandFromBase::kSigmaFine * scale;
-		const int r1 = VpUnit::BandFromBase::BandRadius(fineSigma);
-		const std::string w1 = WeightsGlsl("w1", "R1", r1, [&](int k) { return VpUnit::BandFromBase::BandWeight(k, fineSigma); });
-		const double s2 = VpUnit::BandFromBase::kSigmaBase * scale, s3 = VpUnit::BandFromBase::kSigmaLow * scale;
-		const std::string w23 = WeightsGlsl("w2", "R2", HalfRadius(s2), [&](int k) { return HalfWeight(k, s2); }) +
-			WeightsGlsl("w3", "R3", HalfRadius(s3), [&](int k) { return HalfWeight(k, s3); });
-		const std::string picDef = PictureDefGlsl(params.picture, w, h);
+		m.foreignCache.Ensure(scale, m.tile, true);
+		int picBounds[4] = {};
+		const bool hasCrop = PictureBounds(params.picture, w, h, picBounds);
+		const int picHBounds[4] = { picBounds[0] / 2, picBounds[1] / 2, picBounds[2] / 2, picBounds[3] / 2 };
+		if (!DispatchLowBands(gpu, dispatch, m.foreignCache, luma, fTmpTex, fLowTex, hw, hh, hasCrop, picBounds, picHBounds, true))
 		{
-			const int gx = (hw + 15) / 16, gy = (hh + 15) / 16;
-			const pl_shader_desc dh[2] = { Sampled("src", luma), Storage("dst", fHalfTex) };
-			const pl_shader_desc dx[2] = { Sampled("src", fHalfTex), Storage("dst", fTmpTex) };
-			const pl_shader_desc dy[2] = { Sampled("src", fTmpTex), Storage("dst", fLowTex) };
-			if (!Pass(dispatch, "VideoProcessor texture restore: half (other geometry)", picDef + FINITE_GLSL, HALF_BODY, dh, 2, nullptr, 0, gx, gy, 0) ||
-				!Pass(dispatch, "VideoProcessor texture restore: low bands across (other geometry)", picDef + w23, LOWH_BODY, dx, 2, nullptr, 0, gx, gy, 0) ||
-				!Pass(dispatch, "VideoProcessor texture restore: low bands down (other geometry)", picDef + w23, LOWV_BODY, dy, 2, nullptr, 0, gx, gy, 0))
-			{
-				error = "the low band passes failed";
-				++failures;
-				return false;
-			}
+			error = "the low band passes failed";
+			++failures;
+			return false;
 		}
 		{
 			// The decided tile size (the gains' grid), this picture's own bands.
 			const float eps = static_cast<float>(kEnergyEps * cu * cu);
 			const float ratio[2] = { static_cast<float>(m.w) / w, static_cast<float>(m.h) / h };
-			const std::string header = "#define XGEO 1\n#define TPX " + std::to_string(m.tile) + "\n#define KAPPA " + Num(kWienerKappa) + "\n" +
-				picDef + FINITE_GLSL + w1 + LOW_AT_GLSL + APPLY_HEADER;
-			const int aw = 18, aa = aw + 2 * r1;
+			const int aw = 18, aa = aw + 2 * m.foreignCache.r1;
 			const size_t shmem = sizeof(float) * (aa * aa + aa * aw + aw * aw);
 			const pl_shader_desc d[4] = { Sampled("src", luma), Sampled("low", fLowTex), Sampled("gains", m.gains), Storage("dst", m.fOut) };
-			const pl_shader_var v[2] = { { pl_var_float("eps"), &eps, true }, { pl_var_vec2("tile_ratio"), ratio, true } };
-			if (!Pass(dispatch, "VideoProcessor texture restore (other geometry)", header, APPLY_BODY, d, 4, v, 2, (w + 15) / 16, (h + 15) / 16, shmem))
+			pl_shader_var v[3];
+			int nv = 0;
+			v[nv++] = { pl_var_float("eps"), &eps, true };
+			v[nv++] = { pl_var_vec2("tile_ratio"), ratio, true };
+			if (hasCrop)
+				v[nv++] = { pl_var_ivec4("pic_bounds"), picBounds, true };
+			if (!Pass(dispatch, "VideoProcessor texture restore (other geometry)", m.foreignCache.applyHeader[hasCrop ? 1 : 0], APPLY_BODY, d, 4, v, nv, (w + 15) / 16, (h + 15) / 16, shmem))
 			{
 				error = "the apply pass failed";
 				++failures;
@@ -1008,6 +1269,13 @@ if (p.x < sz.x && p.y < sz.y) {
 			result = source;
 			return true;
 		}
+		const int hw = (w + 1) / 2, hh = (h + 1) / 2;
+		const pl_fmt f4 = FloatFormat(gpu, 4), f2 = FloatFormat(gpu, 2);
+		const int next = repeat ? m.cur : 1 - m.cur;
+		int picBounds[4] = {};
+		const bool hasCrop = PictureBounds(params.picture, w, h, picBounds);
+		const int picHBounds[4] = { picBounds[0] / 2, picBounds[1] / 2, picBounds[2] / 2, picBounds[3] / 2 };
+
 		VpSkeleton::AcquireResult memoP11;
 		VpLaneProducts::P11BandTextures p11Tex;
 		const GrainSplit::Gpu::Frame* p10Frame = nullptr;
@@ -1015,10 +1283,10 @@ if (p.x < sz.x && p.y < sz.y) {
 		std::string p11Why;
 		std::string localSplitFallbackReason;
 		bool usedLocalSplit = false;
+		bool reusedLocalLow = false;
+		pl_tex localLowTarget = nullptr;
 		if (!repeat)
 		{
-			int picBounds[4] = {};
-			const bool hasCrop = PictureBounds(params.picture, w, h, picBounds);
 			const bool rescaled = (params.fieldScale != 1.0 || (params.fieldScaleX > 0.0 && params.fieldScaleX != 1.0));
 			const bool useP11 = TryAcquireP11Bands(params, w, h, upstreamModified, memoP11, p11Tex, p11Block, p11Why);
 			bool useP10 = false;
@@ -1029,7 +1297,7 @@ if (p.x < sz.x && p.y < sz.y) {
 				// P10 is always uncropped (and SourcePlanes lacks P5 letterbox/pillarbox bounds), so skip shared
 				// P10 whenever PictureBounds excludes bars.
 				if (!hasCrop)
-					useP10 = TryAcquireP10Blocks(params, w, h, scale, cu, upstreamModified, rescaled, memoP11, p10Frame);
+					useP10 = TryAcquireP10Blocks(params, source, luma, w, h, scale, cu, upstreamModified, rescaled, memoP11, p10Frame);
 			}
 			const bool memoHasP10Source = params.memo != nullptr && params.sequence != 0u
 				&& (params.memo->LaneBound() || params.memo->HasOwnerFill(VpSkeleton::kP10GrainSplit, VpSkeleton::AcquireForm::Gpu));
@@ -1055,6 +1323,24 @@ if (p.x < sz.x && p.y < sz.y) {
 					gsOpts.activeX1 = picBounds[2] + 1;
 					gsOpts.activeY1 = picBounds[3] + 1;
 				}
+				// P3-OPPORTUNITY-2: on UNORM planes (guaranteed finite), capture localSplit's half-res (Gb, G6)
+				// directly so TextureRestore skips its own FUSED_HALF_LOWH + TILED_LOWV blur passes.
+				// Float planes keep TextureRestore's tr_finite-guarded low-band pass.
+				const bool canReuseLocalLow = (luma->params.format != nullptr && luma->params.format->type != PL_FMT_FLOAT && f2 != nullptr);
+				if (canReuseLocalLow)
+				{
+					if (params.arena)
+					{
+						if (Ensure(gpu, m.low[next], hw, hh, f2))
+							localLowTarget = m.low[next];
+					}
+					else
+					{
+						if (Ensure(gpu, m.tmp, hw, hh, f2))
+							localLowTarget = m.tmp;
+					}
+					gsOpts.targets.low = localLowTarget;
+				}
 				const int gsB = GrainSplit::Gpu::BlockFor(scale);
 				if (!m.localSplit.Compute(gpu, dispatch, luma, 0, cu, scale, gsB, gsLaw, gsOpts))
 				{
@@ -1072,6 +1358,7 @@ if (p.x < sz.x && p.y < sz.y) {
 				p10Frame = &m.localSplit.Out();
 				useP10 = (p10Frame != nullptr && p10Frame->blocks != nullptr);
 				usedLocalSplit = useP10;
+				reusedLocalLow = (usedLocalSplit && localLowTarget != nullptr && p10Frame->low == localLowTarget);
 				if (usedLocalSplit)
 				{
 					localSplitFallbackReason = hasCrop
@@ -1089,8 +1376,6 @@ if (p.x < sz.x && p.y < sz.y) {
 				return true;
 			}
 		}
-		const int hw = (w + 1) / 2, hh = (h + 1) / 2;
-		const pl_fmt f4 = FloatFormat(gpu, 4), f2 = FloatFormat(gpu, 2), f1 = FloatFormat(gpu, 1);
 		auto fail = [&](const char* what) {
 			error = what;
 			++failures;
@@ -1100,20 +1385,16 @@ if (p.x < sz.x && p.y < sz.y) {
 		if (!Ensure(gpu, m.out, w, h, StorableLike(gpu, luma->params.format), true))
 			return fail("no storable texture for the luma plane");
 		ArenaScopeGuard guard(params.arena, kArenaScopeApply);
-		pl_tex halfTex = nullptr, tmpTex = nullptr;
+		pl_tex tmpTex = nullptr;
 		if (params.arena)
 		{
-			for (pl_tex* t : { &m.half, &m.tmp })   // the private temporaries of the non-arena path: free them
-				if (*t) pl_tex_destroy(gpu, t);
+			if (m.tmp) pl_tex_destroy(gpu, &m.tmp);   // the private temporary of the non-arena path: free it
 			if (!Ensure(gpu, m.low[0], hw, hh, f2) || !Ensure(gpu, m.low[1], hw, hh, f2))
 				return fail("no float texture for the low bands");
-			VpSkeleton::TexFormat t1{}, t2{};
-			if (VpSkeleton::PlTexBackend::FormatOf(f1, &t1) && VpSkeleton::PlTexBackend::FormatOf(f2, &t2))
-			{
-				halfTex = params.arena->Acquire("texture_restore", VpSkeleton::TexShape{ uint32_t(hw), uint32_t(hh), t1 });
+			VpSkeleton::TexFormat t2{};
+			if (VpSkeleton::PlTexBackend::FormatOf(f2, &t2))
 				tmpTex = params.arena->Acquire("texture_restore", VpSkeleton::TexShape{ uint32_t(hw), uint32_t(hh), t2 });
-			}
-			if (!halfTex || !tmpTex)
+			if (!tmpTex)
 			{
 				scratchShort = true;
 				return fail("scratch memory short (texture restore)");
@@ -1121,9 +1402,8 @@ if (p.x < sz.x && p.y < sz.y) {
 		}
 		else
 		{
-			if (!Ensure(gpu, m.half, hw, hh, f1) || !Ensure(gpu, m.tmp, hw, hh, f2) || !Ensure(gpu, m.low[0], hw, hh, f2) || !Ensure(gpu, m.low[1], hw, hh, f2))
+			if (!Ensure(gpu, m.tmp, hw, hh, f2) || !Ensure(gpu, m.low[0], hw, hh, f2) || !Ensure(gpu, m.low[1], hw, hh, f2))
 				return fail("no float texture for the low bands");
-			halfTex = m.half;
 			tmpTex = m.tmp;
 		}
 		if (!Ensure(gpu, m.statsA, tw, th, f4) ||
@@ -1132,33 +1412,39 @@ if (p.x < sz.x && p.y < sz.y) {
 			return fail("no float texture for the tile statistics");
 		// (A repeat implies m.have: `repeat` needs sameSize, which needs m.have, and `fail` returns.)
 
-		const double fineSigma = VpUnit::BandFromBase::kSigmaFine * scale;
-		const int r1 = VpUnit::BandFromBase::BandRadius(fineSigma);
-		const std::string w1 = WeightsGlsl("w1", "R1", r1, [&](int k) { return VpUnit::BandFromBase::BandWeight(k, fineSigma); });
-		const double s2 = VpUnit::BandFromBase::kSigmaBase * scale, s3 = VpUnit::BandFromBase::kSigmaLow * scale;
-		const std::string w23 = WeightsGlsl("w2", "R2", HalfRadius(s2), [&](int k) { return HalfWeight(k, s2); }) +
-			WeightsGlsl("w3", "R3", HalfRadius(s3), [&](int k) { return HalfWeight(k, s3); });
-		const std::string tileDef = "#define TPX " + std::to_string(T) + "\n";
-		const std::string picDef = PictureDefGlsl(params.picture, w, h);
+		m.applyCache.Ensure(scale, T, false);
 
 		// The frame's own textures: a new frame writes the other set and reads the previous one;
 		// a repeat reuses its frame's gains with its own low bands (hunt 3 F7: its picture may be
 		// another one, and m.low[m.cur] stays the one the next new frame compares against).
-		const int next = repeat ? m.cur : 1 - m.cur;
 		if (repeat && !Ensure(gpu, m.lowRepeat, hw, hh, f2))
 			return fail("no float texture for the low bands");
 		const pl_tex low = repeat ? m.lowRepeat : m.low[next];
 
-		// 1-3: the half-resolution low bands.
+		// 1-2: the half-resolution low bands (either rescaled from localSplit's low or fused HALF+LOWH + tiled LOWV).
+		if (reusedLocalLow)
 		{
 			const int gx = (hw + 15) / 16, gy = (hh + 15) / 16;
-			const pl_shader_desc dh[2] = { Sampled("src", luma), Storage("dst", halfTex) };
-			const pl_shader_desc dx[2] = { Sampled("src", halfTex), Storage("dst", tmpTex) };
-			const pl_shader_desc dy[2] = { Sampled("src", tmpTex), Storage("dst", low) };
-			if (!Pass(dispatch, "VideoProcessor texture restore: half", picDef + FINITE_GLSL, HALF_BODY, dh, 2, nullptr, 0, gx, gy, 0) ||
-				!Pass(dispatch, "VideoProcessor texture restore: low bands (across)", picDef + w23, LOWH_BODY, dx, 2, nullptr, 0, gx, gy, 0) ||
-				!Pass(dispatch, "VideoProcessor texture restore: low bands (down)", picDef + w23, LOWV_BODY, dy, 2, nullptr, 0, gx, gy, 0))
-				return fail("the low band passes failed");
+			const float lowScale = static_cast<float>(cu);
+			const pl_shader_var lv[1] = { { pl_var_float("low_scale"), &lowScale, true } };
+			if (localLowTarget == low)
+			{
+				const pl_shader_desc ds[2] = { Sampled("src", low), Storage("dst", tmpTex) };
+				const pl_shader_desc dc[2] = { Sampled("src", tmpTex), Storage("dst", low) };
+				if (!Pass(dispatch, "VideoProcessor texture restore: scale reused low bands", "", SCALE_LOW_BODY, ds, 2, lv, 1, gx, gy, 0) ||
+					!Pass(dispatch, "VideoProcessor texture restore: copy reused low bands", "", COPY_LOW_BODY, dc, 2, nullptr, 0, gx, gy, 0))
+					return fail("the low band passes failed");
+			}
+			else
+			{
+				const pl_shader_desc ds[2] = { Sampled("src", localLowTarget), Storage("dst", low) };
+				if (!Pass(dispatch, "VideoProcessor texture restore: scale reused low bands", "", SCALE_LOW_BODY, ds, 2, lv, 1, gx, gy, 0))
+					return fail("the low band passes failed");
+			}
+		}
+		else if (!DispatchLowBands(gpu, dispatch, m.applyCache, luma, tmpTex, low, hw, hh, hasCrop, picBounds, picHBounds, false))
+		{
+			return fail("the low band passes failed");
 		}
 
 		if (!repeat)
@@ -1216,15 +1502,9 @@ if (p.x < sz.x && p.y < sz.y) {
 			const float toField[2] = { static_cast<float>(params.fieldScaleX > 0.0 ? params.fieldScaleX : params.fieldScale),
 				static_cast<float>(params.fieldScale) };
 			const bool useField = params.field != nullptr && !restartAll;
-			const std::string fieldDef = useField ? "#define FIELD 1\n" : "";
-			const std::string lowDef = "#define LOWN " + Num(kLowChangeNoise) + "\n";
 
-			float n1Share = 0.0f, n2Share = 0.0f, rhoW = 0.0f;
-			BandWhiteShares(scale, n1Share, n2Share, rhoW);
-			const float whiteSum = n1Share + n2Share;
-			const float whiteW2 = n2Share / (std::max)(whiteSum, 1e-6f);
-			const float whiteR21 = n2Share / (std::max)(n1Share, 1e-6f);
-			const float cal2Ratio = static_cast<float>(kGrainCal2 / kGrainCal1);
+			const float n1Share = m.applyCache.n1Share;
+			const float n2Share = m.applyCache.n2Share;
 
 			// 4-5: Band energies and grain level N from shared P11 (kP11RegionBlockStats: re_s2 + re_s4),
 			// shared active-picture/post-rebase P10 (kP10GrainSplit blocks), or visible on-plane GrainSplit
@@ -1247,9 +1527,7 @@ if (p.x < sz.x && p.y < sz.y) {
 				const int blkSize = fromP10 ? p10Frame->B : p11Block;
 				const double codeStep = fromP10 ? p10Frame->codeUnit : (cu * std::pow(2.0, params.colorDepth - 10));
 				const float p11EScale = static_cast<float>(codeStep * codeStep);
-				const std::string header = tileDef + fieldDef + (restartAll ? "" : "#define PREV 1\n")
-					+ "#define HAVE_P11_S4 1\n" + (fromP10 ? "#define FROM_P10_BLOCKS 1\n" : "")
-					+ picDef + LOW_PREV_FIELD_GLSL;
+				const std::string& header = m.applyCache.IngestHeader(useField, !restartAll, fromP10, hasCrop);
 				pl_shader_desc d[7];
 				int nd = 0;
 				if (fromP10)
@@ -1266,7 +1544,7 @@ if (p.x < sz.x && p.y < sz.y) {
 				d[nd++] = Storage("grain_out", m.grain);
 				if (!restartAll) d[nd++] = Sampled("low_prev", m.low[m.cur]);
 				if (useField) d[nd++] = Sampled("field", params.field);
-				pl_shader_var v[7];
+				pl_shader_var v[8];
 				int nv = 0;
 				v[nv++] = { pl_var_ivec2("plane_sz"), planeSz, true };
 				v[nv++] = { pl_var_ivec2("p11_grid"), p11Grid, true };
@@ -1275,6 +1553,7 @@ if (p.x < sz.x && p.y < sz.y) {
 				v[nv++] = { pl_var_float("n1_share"), &n1Share, true };
 				v[nv++] = { pl_var_float("n2_share"), &n2Share, true };
 				if (useField) v[nv++] = { pl_var_vec2("to_field"), toField, true };
+				if (hasCrop) v[nv++] = { pl_var_ivec4("pic_bounds"), picBounds, true };
 				if (!Pass(dispatch, fromP10 ? "VideoProcessor texture restore: P10 band energies" : "VideoProcessor texture restore: P11 band energies",
 					header, P11_INGEST_BODY, d, nd, v, nv,
 					(tw + 15) / 16, (th + 15) / 16, 0))
@@ -1282,14 +1561,6 @@ if (p.x < sz.x && p.y < sz.y) {
 			}
 			// 6: REF (restart_all passed directly as a uniform; legacy 1x1 FRAME pass retired).
 			{
-				const std::string header = tileDef + fieldDef + lowDef +
-					"#define GRAIN_NB " + std::to_string(kGrainNeighbourhood) +
-					"\n#define WHITE_SUM " + Num(whiteSum) + "\n#define WHITE_W2 " + Num(whiteW2) +
-					"\n#define WHITE_R21 " + Num(whiteR21) + "\n#define RHO_W " + Num(rhoW) + "\n#define CAL2_RATIO " + Num(cal2Ratio) +
-					"\n#define EXCESS " + Num(kGrainExcess) + "\n#define GRAIN_MARGIN " + Num(kGrainMargin) + "\n#define TEX_MARGIN " + Num(kTextureMargin) +
-					"\n#define FOCUS_LO " + Num(kFocusLo) + "\n#define FOCUS_HI " + Num(kFocusHi) + "\n#define PULL_LO " + Num(kPullLo) +
-					"\n#define PULL_HI " + Num(kPullHi) + "\n#define MID_LO " + Num(kMidLossLo) + "\n#define MID_HI " + Num(kMidLossHi) +
-					"\n#define SIG_LO " + Num(kTextureSigLo) + "\n#define SIG_HI " + Num(kTextureSigHi) + "\n" + CARRY_GLSL + REF_HEADER;
 				pl_shader_desc d[6];
 				int nd = 0;
 				d[nd++] = Sampled("stats_cur", m.statsA);
@@ -1313,7 +1584,7 @@ if (p.x < sz.x && p.y < sz.y) {
 					v[nv++] = { pl_var_vec2("to_field"), toField, true };
 					v[nv++] = { pl_var_vec2("plane_size"), planeSize, true };
 				}
-				if (!Pass(dispatch, "VideoProcessor texture restore: references and gains", header, REF_BODY, d, nd, v, nv, (tw + 15) / 16, (th + 15) / 16, 0))
+				if (!Pass(dispatch, "VideoProcessor texture restore: references and gains", m.applyCache.refHeader[useField ? 1 : 0], REF_BODY, d, nd, v, nv, (tw + 15) / 16, (th + 15) / 16, 0))
 					return fail("the reference pass failed");
 			}
 		}
@@ -1321,12 +1592,15 @@ if (p.x < sz.x && p.y < sz.y) {
 		// 7: APPLY.
 		{
 			const float eps = static_cast<float>(kEnergyEps * cu * cu);
-			const std::string header = tileDef + "#define KAPPA " + Num(kWienerKappa) + "\n" + picDef + FINITE_GLSL + w1 + LOW_AT_GLSL + APPLY_HEADER;
-			const int aw = 18, aa = aw + 2 * r1;
+			const int aw = 18, aa = aw + 2 * m.applyCache.r1;
 			const size_t shmem = sizeof(float) * (aa * aa + aa * aw + aw * aw);
 			const pl_shader_desc d[4] = { Sampled("src", luma), Sampled("low", low), Sampled("gains", m.gains), Storage("dst", m.out) };
-			const pl_shader_var v[1] = { { pl_var_float("eps"), &eps, true } };
-			if (!Pass(dispatch, "VideoProcessor texture restore", header, APPLY_BODY, d, 4, v, 1, (w + 15) / 16, (h + 15) / 16, shmem))
+			pl_shader_var v[2];
+			int nv = 0;
+			v[nv++] = { pl_var_float("eps"), &eps, true };
+			if (hasCrop)
+				v[nv++] = { pl_var_ivec4("pic_bounds"), picBounds, true };
+			if (!Pass(dispatch, "VideoProcessor texture restore", m.applyCache.applyHeader[hasCrop ? 1 : 0], APPLY_BODY, d, 4, v, nv, (w + 15) / 16, (h + 15) / 16, shmem))
 				return fail("the apply pass failed");
 		}
 
