@@ -36,6 +36,7 @@
 #include <VP-V/core/ScratchArena.h>
 #include <VP-V/core/VramGovernor.h>
 #include <VP-V/core/VramUsers.h>
+#include <VP-V/core/vprenderer/FeatureTextureIdle.h>
 #include <VP-V/modules/control/skeleton/PlTexBackend.h>
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Chroma.h>
@@ -560,6 +561,26 @@ namespace Gpu
 		void ResetCarry(pl_gpu gpu = nullptr);
 
 		void Release(pl_gpu gpu);
+
+		// Idle VRAM reclaim via shared FeatureTextureIdle::Releaser (releases persistent carry/ring/staging,
+		// private scratch textures, and paramSsbo_ after idle hysteresis when TD is paused/disabled; Rule 4 visible counters).
+		bool HasReleasableGpuResources() const;
+		void SetIdleSettings(const FeatureTextureIdle::Settings& s) { idleReleaser_ = FeatureTextureIdle::Releaser(s); }
+		bool TickIdle(pl_gpu gpu, bool active, double nowSeconds, bool memoryPressure = false)
+		{
+			const bool holdsTex = HasReleasableGpuResources();
+			if (!active && gpu == nullptr)
+				return false;
+			if (idleReleaser_.Note(active, holdsTex, nowSeconds, memoryPressure))
+			{
+				Release(gpu);
+				return true;
+			}
+			return false;
+		}
+		uint64_t IdleReleaseCount() const { return idleReleaser_.Releases(); }
+		uint64_t IdleThrashBackoffs() const { return idleReleaser_.ThrashBackoffs(); }
+		double IdleTimeoutSeconds() const { return idleReleaser_.IdleSeconds(); }
 
 		bool HasCarry() const { return hasCarry_; }
 		const std::string& LastError() const { return lastError_; }
@@ -1154,12 +1175,12 @@ namespace Gpu
 			std::string warpBandHdr;
 			std::array<std::string, 2> ancHdr;
 			std::string drHdr;
-			std::string p2aHdr;
+			std::array<std::string, 3> p2aHdr;
 			std::string p2bSharedHdr;
 			std::string ebRedHdr;
 			std::string ebHistHdr;
 			std::string p2bHdr;
-			std::array<std::string, 4> bHdr;
+			std::array<std::string, 48> bHdr;
 			std::string p3bDctHdr;
 			std::array<std::string, 8> lmHdr;
 			std::array<std::string, 8> p4Hdr;
@@ -1193,6 +1214,7 @@ namespace Gpu
 		uint64_t failures_ = 0;
 		int lastDispatchCount_ = 0;
 		bool scratchShort_ = false;
+		FeatureTextureIdle::Releaser idleReleaser_;
 	};
 
 } // namespace Gpu

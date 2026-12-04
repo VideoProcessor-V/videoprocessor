@@ -431,6 +431,7 @@ namespace Gpu
 		csumSlot_ = 0;
 		csumPrevReady_ = false;
 		lastActiveCellFraction_ = -1.0;
+		lastLumaActiveRefCount_ = 0;
 		coverageAdaptiveState_.Reset();
 		FlushBandRingCache(gpu);
 		for (int r = 0; r < 3; ++r)
@@ -842,6 +843,24 @@ namespace Gpu
 	uint64_t TdV2GpuEngine::AllocatedPersistentVramBytes() const
 	{
 		return AllocatedPersistentLumaVramBytes() + AllocatedPersistentChromaVramBytes();
+	}
+
+	bool TdV2GpuEngine::HasReleasableGpuResources() const
+	{
+		if (AllocatedPersistentVramBytes() > 0u || paramSsbo_ != nullptr)
+			return true;
+		for (pl_tex t : {
+			privCurBands_, privRefBands_[0], privRefBands_[1], privRefBands_[2], privBandTmpH_,
+			privCurBandsMH_, privRefBandsMH_[0], privRefBandsMH_[1], privRefBandsMH_[2],
+			privCurBandsLD3_, privRefBandsLD3_[0], privRefBandsLD3_[1], privRefBandsLD3_[2], privBandHalfTmp_,
+			privWarpedVal_, privRefFlags_[0], privRefFlags_[1],
+			privDeltaScratch_, privDeltaOutScratch_,
+			privMotionGate_, privCellWeights_, privCellDiagC_, privCellStats_, privCellFocus_ })
+		{
+			if (t != nullptr)
+				return true;
+		}
+		return false;
 	}
 
 	bool TdV2GpuEngine::ProcessFrameGpu(
@@ -4067,7 +4086,7 @@ namespace Gpu
 			}
 			return coreHeaderCache_.warpBandHdr;
 		};
-		const size_t shmemWarp = (24u * 24u * 2u + 30u) * sizeof(float);
+		const size_t shmemWarp = (24u * 25u + 31u) * sizeof(float);
 		int curFlagsSlot = 0;
 
 		// C22: Pre-warp bandRing_ reuse (warp(decompose(ref))) is mathematically identical to decompose(warp(ref))
@@ -4457,11 +4476,13 @@ namespace Gpu
 		pl_tex cellDriftBind = hasCellDriftTex ? cellDriftTex_ : dummySampledTex_[1];
 		const bool sameCleanRec = (p.curCleanTex == p.recYTex);
 		const float uSameCleanRec = sameCleanRec ? 1.0f : 0.0f;
+		const size_t kIdx = static_cast<size_t>((std::max)(1, (std::min)(kMaxGpuRefs, K)) - 1);
 		{
-			if (coreHeaderCache_.p2aHdr.empty())
+			std::string& p2aHdr = coreHeaderCache_.p2aHdr[kIdx];
+			if (p2aHdr.empty())
 			{
-				std::string& p2aHdr = coreHeaderCache_.p2aHdr;
 				p2aHdr = staticGeom + norm16Defines + phaseADefine;
+				p2aHdr += VpvGpu::DefineInt("TD_REF_K", (std::max)(1, (std::min)(kMaxGpuRefs, K)));
 				if (checkerboardStats)
 					p2aHdr += VpvGpu::DefineInt("TD_CHECKERBOARD_STATS", 1);
 				p2aHdr += VpvGpu::DefineInt("TD_COMPACT_BANDS", compactBands ? 1 : 0);
@@ -4557,7 +4578,7 @@ namespace Gpu
 			d2a[nD2a++] = VpvGpu::Storage("cell_ref_energy", cellRefBandEnergyTex_);
 			d2a[nD2a++] = VpvGpu::Storage("warp_diag", dstWarpDiag);
 			d2a[nD2a++] = VpvGpu::Storage("cell_stats", sc.cellStats);
-			ok2a = runPass("td_v2_p2a_cell_stats", coreHeaderCache_.p2aHdr, Shaders::CachedPass2CellStatsBody().c_str(), d2a, nD2a, v2a, nV2a, cw, ch, 16, 4, shmemP2a);
+			ok2a = runPass("td_v2_p2a_cell_stats", coreHeaderCache_.p2aHdr[kIdx], Shaders::CachedPass2CellStatsBody().c_str(), d2a, nD2a, v2a, nV2a, cw, ch, 16, 4, shmemP2a);
 			if (!ok2a)
 			{
 				resetCarryIfActive();
@@ -5068,14 +5089,23 @@ namespace Gpu
 			const float uEnableDpbEnvClamp = enableDpbEnvClamp ? 1.0f : 0.0f;
 			const bool needNbrClamp = cfg_.enableNeighborhoodSoftClamp || (enableDpbEnvClamp && p.anchoredCarryRefIdx >= 0);
 			const bool needDerivedPxEdge = cfg_.enableRegionTailoring && !hasEdgeMapPlane;
-			const size_t bHdrIdx = (needNbrClamp ? 1u : 0u) | (needDerivedPxEdge ? 2u : 0u);
+			const int effRefK = (std::max)(1, (std::min)(kMaxGpuRefs, K));
+			const size_t bHdrIdx =
+				static_cast<size_t>(effRefK - 1) * 16u +
+				((needNbrClamp ? 1u : 0u) |
+				 (needDerivedPxEdge ? 2u : 0u) |
+				 (cfg_.enableRegionTailoring ? 4u : 0u) |
+				 (cfg_.enableEdgeAwareWeightUpsample ? 8u : 0u));
 			std::string& bHdr = coreHeaderCache_.bHdr[bHdrIdx];
 			if (bHdr.empty())
 			{
 				bHdr = staticGeom + norm16Defines + phaseADefine;
+				bHdr += VpvGpu::DefineInt("TD_REF_K", effRefK);
 				bHdr += VpvGpu::DefineInt("TD_COMPACT_BANDS", compactBands ? 1 : 0);
 				bHdr += VpvGpu::DefineInt("TD_NEED_NBR_CLAMP", needNbrClamp ? 1 : 0);
 				bHdr += VpvGpu::DefineInt("TD_NEED_DERIVED_PX_EDGE", needDerivedPxEdge ? 1 : 0);
+				bHdr += VpvGpu::DefineInt("TD_P3_REGION_TAILORING", cfg_.enableRegionTailoring ? 1 : 0);
+				bHdr += VpvGpu::DefineInt("TD_P3_EDGE_AWARE", cfg_.enableEdgeAwareWeightUpsample ? 1 : 0);
 				bHdr += VpvGpu::DefineInt("TD_ACTIVE_CORNER_HUBER_RENORM", cfg_.enableActiveCornerHuberRenorm ? 1 : 0);
 				bHdr += VpvGpu::Define("TD_GAIN_LOW", gains.low);
 				bHdr += VpvGpu::Define("TD_GAIN_MID", gains.mid);
@@ -5123,9 +5153,9 @@ namespace Gpu
 				VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly)
 			};
 
-			// M1/OPT: td_sh_mh & td_p3_clean_y are compiled out when OFF -> 2,468 B LDS = 100% SM occupancy!
+			// M1/OPT: td_sh_mh & td_p3_clean_y are compiled out when OFF; td_p3_l sized to (1 + effRefK) * 100!
 			const size_t shmemP3a = (18u * 18u * ((needNbrClamp ? 2u : 0u) + (needDerivedPxEdge ? 1u : 0u)) +
-			                         (compactBands ? 400u : 0u) + 27u * 8u + 1u) * sizeof(float);
+			                         (compactBands ? static_cast<size_t>(1 + effRefK) * 100u : 0u) + 27u * 8u + 1u) * sizeof(float);
 			pl_tex deltaTarget = runDctPocs ? sc.deltaScratch : dstOutDelta;
 			pl_tex edgeMapBind = hasEdgeMapPlane ? edgeMapTex : dummySampledTex_[0];
 			pl_tex regionPriorsBind3 = hasEdgeMapCells ? regionPriorsTex : dummySampledTex_[1];
@@ -5326,9 +5356,10 @@ namespace Gpu
 				VpvGpu::Var("u_smooth_guard", &uSmoothGuard),
 				VpvGpu::Var("u_skip_fine_in_bokeh", &uSkipFineInBokeh)
 			};
-			const size_t shmemP4 = ((sameCleanRec ? 2u : 3u) * fineTileDim * fineTileDim +
-			                        (sameCleanRec ? 2u : 3u) * fineTileDim * 16u +
-			                        (sameCleanRec ? 1u : 2u) * 256u + 512u + 3u) * sizeof(float);
+			const size_t p4TileSlots = (std::max)(static_cast<size_t>(512u), fineTileDim * fineTileDim);
+			const size_t shmemP4 = ((sameCleanRec ? 2u : 3u) * p4TileSlots +
+			                        (sameCleanRec ? 2u : 3u) * fineTileDim * 17u +
+			                        256u + 3u) * sizeof(float);
 			if (!runPass("td_v2_p4_fused_apply_guard", p4Hdr, Shaders::CachedPass4FusedApplyGuardBody().c_str(),
 			             d4, nD4, v4, 10, cw, ch, 16, 16, shmemP4))
 			{

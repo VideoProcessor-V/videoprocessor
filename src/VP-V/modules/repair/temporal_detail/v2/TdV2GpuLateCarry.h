@@ -285,6 +285,26 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			}
 		}
 
+		// Idle VRAM reclaim via shared FeatureTextureIdle::Releaser (releases ping-pong carry buffers after idle
+		// hysteresis when TD is paused/disabled; Rule 4 visible release & thrash counters).
+		void SetIdleSettings(const FeatureTextureIdle::Settings& s) { idleReleaser_ = FeatureTextureIdle::Releaser(s); }
+		bool TickIdle(pl_gpu gpu, bool active, double nowSeconds, bool memoryPressure = false)
+		{
+			const bool holdsTex = (AllocatedPersistentVramBytes() > 0u);
+			pl_gpu effGpu = (gpu != nullptr) ? gpu : ownerGpu_;
+			if (!active && effGpu == nullptr)
+				return false;
+			if (idleReleaser_.Note(active, holdsTex, nowSeconds, memoryPressure))
+			{
+				Reset(effGpu);
+				return true;
+			}
+			return false;
+		}
+		uint64_t IdleReleaseCount() const { return idleReleaser_.Releases(); }
+		uint64_t IdleThrashBackoffs() const { return idleReleaser_.ThrashBackoffs(); }
+		double IdleTimeoutSeconds() const { return idleReleaser_.IdleSeconds(); }
+
 		// Explicit late-arrival guard (Owner D5):
 		// Discards any stale GPU result arriving for a frame at or behind `lastPresentedSeq` so it can NEVER
 		// overwrite a newer presented frame. Returns true if result is fresh and accepted, false if discarded.
@@ -590,6 +610,7 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 		pl_tex validTex_[2] = {};
 		pl_tex motVecTex_ = nullptr;
 		pl_tex motMetaTex_ = nullptr;
+		FeatureTextureIdle::Releaser idleReleaser_;
 	};
 
 } // namespace Gpu

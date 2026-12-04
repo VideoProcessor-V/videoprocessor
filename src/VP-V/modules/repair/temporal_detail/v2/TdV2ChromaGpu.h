@@ -374,6 +374,26 @@ namespace Gpu
 
 		void Release(pl_gpu gpu);
 
+		// Idle VRAM reclaim via shared FeatureTextureIdle::Releaser (releases persistent chroma anchor/EB/staging,
+		// private scratch textures, and paramSsbo_ after idle hysteresis when TD is paused/disabled; Rule 4 visible counters).
+		bool HasReleasableGpuResources() const;
+		void SetIdleSettings(const FeatureTextureIdle::Settings& s) { idleReleaser_ = FeatureTextureIdle::Releaser(s); }
+		bool TickIdle(pl_gpu gpu, bool active, double nowSeconds, bool memoryPressure = false)
+		{
+			const bool holdsTex = HasReleasableGpuResources();
+			if (!active && gpu == nullptr)
+				return false;
+			if (idleReleaser_.Note(active, holdsTex, nowSeconds, memoryPressure))
+			{
+				Release(gpu);
+				return true;
+			}
+			return false;
+		}
+		uint64_t IdleReleaseCount() const { return idleReleaser_.Releases(); }
+		uint64_t IdleThrashBackoffs() const { return idleReleaser_.ThrashBackoffs(); }
+		double IdleTimeoutSeconds() const { return idleReleaser_.IdleSeconds(); }
+
 		uint64_t AllocatedPersistentVramBytes() const;
 
 		// HIGH-4: Exact persistent VRAM budget for TdV2ChromaGpuEngine matching AllocatedPersistentVramBytes() 1:1
@@ -651,9 +671,9 @@ namespace Gpu
 			std::string c2ebRedHdr;
 			std::string c2bHdr;
 			std::string c2LdHdr;
-			std::string c3Hdr;
+			std::array<std::string, 12> c3Hdr;
 			std::string c4GeomSitedHdr;
-			std::array<std::string, 2> c4Hdr;
+			std::array<std::string, 4> c4Hdr;
 			std::string csumHdr;
 
 			void Clear() { *this = ChromaCoreHeaderCache{}; }
@@ -677,6 +697,7 @@ namespace Gpu
 		uint64_t failures_ = 0;
 		int lastDispatchCount_ = 0;
 		bool scratchShort_ = false;
+		FeatureTextureIdle::Releaser idleReleaser_;
 	};
 } // namespace Gpu
 } // namespace TdV2

@@ -257,8 +257,8 @@ imageStore(dst_coded, cp, vec4(outUv, 0.0, 0.0));
 		// Dispatch: ceil(TD_CH_W / 16) x ceil(TD_CH_H / 16), group 16x16.
 		// Uses 24x24 vec2 LDS tile + 4x4 luma cell MV LDS cache so enableSmoothWarpVectors also hits LDS!
 		extern const char* const kPassChromaWarpHeader = R"GLSL(
-shared vec2 td_ch_sh_uv[24][24];
-shared uint td_ch_sh_bad[24][24];
+shared vec2 td_ch_sh_uv[24][25];
+shared uint td_ch_any_bad;
 shared float td_ch_mvx[16];
 shared float td_ch_mvy[16];
 shared uint td_ch_mvok[16];
@@ -498,6 +498,7 @@ if (tid == 0)
     td_ch_tbase[0] = tbX;
     td_ch_tbase[1] = tbY;
     td_ch_lds_flags = ldsFl;
+    td_ch_any_bad = 0u;
 }
 memoryBarrierShared();
 barrier();
@@ -515,11 +516,14 @@ if (useLds)
         int tx = idx - ty * 24;
         bool bad = false;
         td_ch_sh_uv[ty][tx] = td_ch_fetch_active(ivec2(tileBaseX + tx, tileBaseY + ty), cActive, bad);
-        td_ch_sh_bad[ty][tx] = bad ? 1u : 0u;
+        if (bad)
+            atomicOr(td_ch_any_bad, 1u);
     }
 }
 memoryBarrierShared();
 barrier();
+
+bool ldsClean = useLds && (td_ch_any_bad == 0u);
 
 if (p.x >= TD_CH_W || p.y >= TD_CH_H)
     return;
@@ -570,17 +574,18 @@ else
 int extraBad = 0;
 int selfRx = (p.x - cax0) - tileBaseX;
 int selfRy = (p.y - cay0) - tileBaseY;
-if (useLds && selfRx >= 0 && selfRx < 24 && selfRy >= 0 && selfRy < 24)
-{
-    extraBad = (td_ch_sh_bad[selfRy][selfRx] != 0u) ? 4 : 0;
-}
-else
+if (!(ldsClean && selfRx >= 0 && selfRx < 24 && selfRy >= 0 && selfRy < 24))
 {
     vec2 selfRef = texelFetch(ref_uv, p, 0).xy;
     extraBad = (td_is_bad(selfRef.x) || td_is_bad(selfRef.y)) ? 4 : 0;
 }
-vec2 selfCurCheck = (u_same_ref_cur > 0.5) ? texelFetch(ref_uv, p, 0).xy : texelFetch(cur_uv, p, 0).xy;
-bool curPixelBad = td_is_bad(selfCurCheck.x) || td_is_bad(selfCurCheck.y);
+// Only check cur_uv on the first ref pass (flagsClear == true); bit 512 is preserved in prevPacked for subsequent refs!
+bool curPixelBad = false;
+if (flagsClear)
+{
+    vec2 selfCurCheck = (u_same_ref_cur > 0.5) ? texelFetch(ref_uv, p, 0).xy : texelFetch(cur_uv, p, 0).xy;
+    curPixelBad = td_is_bad(selfCurCheck.x) || td_is_bad(selfCurCheck.y);
+}
 
 if (!mvValid)
 {
@@ -694,7 +699,7 @@ ivec2 ldsI0 = ivec2(0);
 int ldsRx = 0;
 int ldsRy = 0;
 #if !(defined(TD_BILINEAR_WARP) && TD_BILINEAR_WARP)
-if (useLds &&
+if (ldsClean &&
     sLocal.x >= 1.0 && sLocal.y >= 1.0 &&
     sLocal.x < float(sz.x) - 2.0 && sLocal.y < float(sz.y) - 2.0)
 {
@@ -708,18 +713,11 @@ if (ldsInBounds)
 {
     vec4 wx = td_cubic_weights(sLocal.x - float(ldsI0.x));
     vec4 wy = td_cubic_weights(sLocal.y - float(ldsI0.y));
-    uint badOr = 0u;
-    vec2 acc = vec2(0.0);
-    for (int j = 0; j < 4; ++j)
-    {
-        vec2 row = vec2(0.0);
-        for (int i = 0; i < 4; ++i)
-        {
-            badOr |= td_ch_sh_bad[ldsRy + j][ldsRx + i];
-            row += wx[i] * td_ch_sh_uv[ldsRy + j][ldsRx + i];
-        }
-        acc += wy[j] * row;
-    }
+    vec2 r0 = wx.x * td_ch_sh_uv[ldsRy    ][ldsRx] + wx.y * td_ch_sh_uv[ldsRy    ][ldsRx + 1] + wx.z * td_ch_sh_uv[ldsRy    ][ldsRx + 2] + wx.w * td_ch_sh_uv[ldsRy    ][ldsRx + 3];
+    vec2 r1 = wx.x * td_ch_sh_uv[ldsRy + 1][ldsRx] + wx.y * td_ch_sh_uv[ldsRy + 1][ldsRx + 1] + wx.z * td_ch_sh_uv[ldsRy + 1][ldsRx + 2] + wx.w * td_ch_sh_uv[ldsRy + 1][ldsRx + 3];
+    vec2 r2 = wx.x * td_ch_sh_uv[ldsRy + 2][ldsRx] + wx.y * td_ch_sh_uv[ldsRy + 2][ldsRx + 1] + wx.z * td_ch_sh_uv[ldsRy + 2][ldsRx + 2] + wx.w * td_ch_sh_uv[ldsRy + 2][ldsRx + 3];
+    vec2 r3 = wx.x * td_ch_sh_uv[ldsRy + 3][ldsRx] + wx.y * td_ch_sh_uv[ldsRy + 3][ldsRx + 1] + wx.z * td_ch_sh_uv[ldsRy + 3][ldsRx + 2] + wx.w * td_ch_sh_uv[ldsRy + 3][ldsRx + 3];
+    vec2 acc = wy.x * r0 + wy.y * r1 + wy.z * r2 + wy.w * r3;
     if (td_is_bad(acc.x) || td_is_bad(acc.y))
     {
         outUv = td_ch_cur_fallback(p);
@@ -728,7 +726,7 @@ if (ldsInBounds)
     else
     {
         outUv = acc;
-        outFlags = (badOr != 0u) ? 4 : 1;
+        outFlags = 1;
     }
 }
 else
@@ -746,7 +744,7 @@ imageStore(ref_flags_out, p, vec4(float(newPacked) / 65535.0, 0.0, 0.0, 0.0));
 
 		// ---- PASS C1B & C1C: Packed RG32F Separable U2 BandFromBase L/M/H Split (Cb & Cr in ONE pass pair!) ----
 		extern const char* const kPassChromaBandHHeader = R"GLSL(
-shared vec2 td_ch_h[16][16 + 2 * TD_RAD_BASE];
+shared vec2 td_ch_h[16][16 + 2 * TD_RAD_BASE + 1];
 )GLSL";
 
 		extern const char* const kPassChromaBandH = R"GLSL(
@@ -795,21 +793,26 @@ if (!validRect || p.x < cax0 || p.x >= cax1 || p.y < cay0 || p.y >= cay1)
 }
 
 int center = lx + TD_RAD_BASE;
-vec2 accFine = vec2(0.0);
-vec2 accBase = vec2(0.0);
-for (int k = -TD_RAD_BASE; k <= TD_RAD_BASE; ++k)
+vec2 cVal = td_ch_h[ly][center];
+vec2 accFine = TD_TAP_FINE[TD_RAD_FINE] * cVal;
+vec2 accBase = TD_TAP_BASE[TD_RAD_BASE] * cVal;
+for (int k = 1; k <= TD_RAD_FINE; ++k)
 {
-    vec2 v = td_ch_h[ly][center + k];
-    accBase += TD_TAP_BASE[k + TD_RAD_BASE] * v;
-    if (abs(k) <= TD_RAD_FINE)
-        accFine += TD_TAP_FINE[k + TD_RAD_FINE] * v;
+    vec2 s = td_ch_h[ly][center - k] + td_ch_h[ly][center + k];
+    accFine += TD_TAP_FINE[TD_RAD_FINE + k] * s;
+    accBase += TD_TAP_BASE[TD_RAD_BASE + k] * s;
+}
+for (int k = TD_RAD_FINE + 1; k <= TD_RAD_BASE; ++k)
+{
+    accBase += TD_TAP_BASE[TD_RAD_BASE + k] * (td_ch_h[ly][center - k] + td_ch_h[ly][center + k]);
 }
 
 imageStore(tmp_cb, p, td_ch_pack_tmp(vec4(accFine.x, accFine.y, accBase.x, accBase.y)));
 )GLSL";
 
 		extern const char* const kPassChromaBandVHeader = R"GLSL(
-shared vec4 td_ch_v[16 + 2 * TD_RAD_BASE][16];
+shared vec2 td_ch_vb[16 + 2 * TD_RAD_BASE][17];
+shared vec2 td_ch_vf[16 + 2 * TD_RAD_FINE][17];
 )GLSL";
 
 		extern const char* const kPassChromaBandV = R"GLSL(
@@ -841,11 +844,16 @@ if (!validRect || (baseX + 15 < cax0) || (baseX >= cax1) || (baseY + 15 < cay0) 
 #endif
 
 int tileH = 16 + 2 * TD_RAD_BASE;
+int fLo = TD_RAD_BASE - TD_RAD_FINE;
+int fHi = TD_RAD_BASE + 16 + TD_RAD_FINE;
 for (int row = ly; row < tileH; row += 16)
 {
     int gy = baseY - TD_RAD_BASE + row;
     int sy = validRect ? clamp(gy, yMin, yMax) : clamp(gy, 0, TD_CH_H - 1);
-    td_ch_v[row][lx] = td_ch_unpack_tmp(texelFetch(tmp_cb, ivec2(safeX, sy), 0));
+    vec4 tv = td_ch_unpack_tmp(texelFetch(tmp_cb, ivec2(safeX, sy), 0));
+    td_ch_vb[row][lx] = tv.zw;
+    if (row >= fLo && row < fHi)
+        td_ch_vf[row - fLo][lx] = tv.xy;
 }
 memoryBarrierShared();
 barrier();
@@ -860,18 +868,17 @@ if (!validRect || p.x < cax0 || p.x >= cax1 || p.y < cay0 || p.y >= cay1)
     return;
 }
 
-int center = ly + TD_RAD_BASE;
+int centerB = ly + TD_RAD_BASE;
+int centerF = ly + TD_RAD_FINE;
 vec2 sv = texelFetch(src_uv, p, 0).xy;
 vec2 srcVal = vec2(td_is_bad(sv.x) ? 0.0 : sv.x, td_is_bad(sv.y) ? 0.0 : sv.y);
-vec2 gFine = vec2(0.0);
-vec2 gBase = vec2(0.0);
-for (int k = -TD_RAD_BASE; k <= TD_RAD_BASE; ++k)
-{
-    vec4 tv = td_ch_v[center + k][lx];
-    gBase += TD_TAP_BASE[k + TD_RAD_BASE] * tv.zw;
-    if (abs(k) <= TD_RAD_FINE)
-        gFine += TD_TAP_FINE[k + TD_RAD_FINE] * tv.xy;
-}
+vec2 gFine = TD_TAP_FINE[TD_RAD_FINE] * td_ch_vf[centerF][lx];
+for (int k = 1; k <= TD_RAD_FINE; ++k)
+    gFine += TD_TAP_FINE[TD_RAD_FINE + k] * (td_ch_vf[centerF - k][lx] + td_ch_vf[centerF + k][lx]);
+
+vec2 gBase = TD_TAP_BASE[TD_RAD_BASE] * td_ch_vb[centerB][lx];
+for (int k = 1; k <= TD_RAD_BASE; ++k)
+    gBase += TD_TAP_BASE[TD_RAD_BASE + k] * (td_ch_vb[centerB - k][lx] + td_ch_vb[centerB + k][lx]);
 
 vec2 bL = gBase;
 vec2 bM = gFine - bL;
@@ -3024,17 +3031,34 @@ if (chIdx == 0)
 
 		// ---- PASS C3: Coded-Grid Chroma Blend + 3-Sigma Per-Corner Huber + Parseval Pixel Bound ----
 		extern const char* const kPassChromaBlendHeader = R"GLSL(
+#ifndef TD_REF_K
+#define TD_REF_K 3
+#endif
+#ifndef TD_CH_REUSE_LUMA
+#define TD_CH_REUSE_LUMA 0
+#endif
+#ifndef TD_CH_LEAN_REUSE
+#define TD_CH_LEAN_REUSE 0
+#endif
 shared vec4 td_c3_cw_cb[48];
+#if !TD_CH_REUSE_LUMA
 shared vec4 td_c3_cw_cr[48];
+#endif
 shared vec4 td_c3_cd_cb[48];
+#if TD_CH_LEAN_REUSE
+shared vec4 td_c3_cd_cr[16];
+#else
 shared vec4 td_c3_cd_cr[48];
-shared vec4 td_c3_mg[48];
+#endif
+#if TD_CH_REUSE_LUMA
+shared vec4 td_c3_mg[TD_REF_K * 16];
+#endif
 shared vec4 td_c3_prior[16];
 shared float td_c3_face[16];
 
 float td_c3_accum_ref(bool refOk, int k, int wSlot, bool reuseLumaW, int ownActiveMask, float mGateOwn,
                       float curV, float refV, vec4 w00, vec4 w10, vec4 w01, vec4 w11,
-                      vec4 d00, vec4 d10, vec4 d01, vec4 d11, float tx, float ty, bool enableHuber,
+                      vec4 d00, vec4 d10, vec4 d01, vec4 d11, float a00, float a10, float a01, float a11, bool enableHuber,
                       float act00, float act10, float act01, float act11)
 {
     if (!refOk || wSlot < 0)
@@ -3058,17 +3082,27 @@ float td_c3_accum_ref(bool refOk, int k, int wSlot, bool reuseLumaW, int ownActi
         return 0.0;
     if (enableHuber)
     {
-        int dSlot = (u_lean_luma_reuse > 0.5) ? wSlot : k;
+        int dSlot = (TD_CH_LEAN_REUSE != 0) ? wSlot : k;
+        float q00v = td_vec_comp(d00, dSlot);
+        float q10v = td_vec_comp(d10, dSlot);
+        float q01v = td_vec_comp(d01, dSlot);
+        float q11v = td_vec_comp(d11, dSlot);
+        if (td_is_bad(q00v) || td_is_bad(q10v) || td_is_bad(q01v) || td_is_bad(q11v))
+            return 0.0;
         float diffSq = diff * diff;
-        t00 *= td_huber_taper(diffSq, td_vec_comp(d00, dSlot));
-        t10 *= td_huber_taper(diffSq, td_vec_comp(d10, dSlot));
-        t01 *= td_huber_taper(diffSq, td_vec_comp(d01, dSlot));
-        t11 *= td_huber_taper(diffSq, td_vec_comp(d11, dSlot));
+        float k00 = TD_HUBER_KNEE_SQ * max(q00v, TD_NUM_FLOOR);
+        float k10 = TD_HUBER_KNEE_SQ * max(q10v, TD_NUM_FLOOR);
+        float k01 = TD_HUBER_KNEE_SQ * max(q01v, TD_NUM_FLOOR);
+        float k11 = TD_HUBER_KNEE_SQ * max(q11v, TD_NUM_FLOOR);
+        if (diffSq > min(min(k00, k10), min(k01, k11)))
+        {
+            float invDiffSq = 1.0 / diffSq;
+            if (diffSq > k00) t00 *= k00 * invDiffSq;
+            if (diffSq > k10) t10 *= k10 * invDiffSq;
+            if (diffSq > k01) t01 *= k01 * invDiffSq;
+            if (diffSq > k11) t11 *= k11 * invDiffSq;
+        }
     }
-    float a00 = (1.0 - tx) * (1.0 - ty);
-    float a10 = tx * (1.0 - ty);
-    float a01 = (1.0 - tx) * ty;
-    float a11 = tx * ty;
     float wEff = a00 * t00 + a10 * t10 + a01 * t01 + a11 * t11;
     if (enableHuber && (TD_ACTIVE_CORNER_HUBER_RENORM != 0))
     {
@@ -3172,15 +3206,19 @@ if (cellCacheOk)
         int ncy = minCy + dy;
         int slot = bIdx * 16 + ci;
         td_c3_cw_cb[slot] = texelFetch(cell_weights_cb, ivec2(bIdx * TD_CW + ncx, ncy), 0);
-        if (!reuseLumaW)
-            td_c3_cw_cr[slot] = texelFetch(cell_weights_cr, ivec2(bIdx * TD_CW + ncx, ncy), 0);
+#if !TD_CH_REUSE_LUMA
+        td_c3_cw_cr[slot] = texelFetch(cell_weights_cr, ivec2(bIdx * TD_CW + ncx, ncy), 0);
+#endif
         td_c3_cd_cb[slot] = texelFetch(cell_diag_cb, ivec2(bIdx * TD_CW + ncx, ncy), 0);
-        if (!leanLumaReuse)
-            td_c3_cd_cr[slot] = texelFetch(cell_diag_cr, ivec2(bIdx * TD_CW + ncx, ncy), 0);
-        if (reuseLumaW && bIdx < K)
+#if !TD_CH_LEAN_REUSE
+        td_c3_cd_cr[slot] = texelFetch(cell_diag_cr, ivec2(bIdx * TD_CW + ncx, ncy), 0);
+#endif
+#if TD_CH_REUSE_LUMA
+        if (bIdx < TD_REF_K && bIdx < K)
         {
             td_c3_mg[slot] = texelFetch(motion_gate, ivec2(bIdx * TD_CW + ncx, ncy), 0);
         }
+#endif
     }
     if (tid < cellCount)
     {
@@ -3190,15 +3228,16 @@ if (cellCacheOk)
         int ncy = minCy + dy;
         td_c3_prior[tid] = texelFetch(cell_prior, ivec2(ncx, ncy), 0);
         td_c3_face[tid] = (u_has_face_mask > 0.5) ? texelFetch(face_mask, ivec2(ncx, ncy), 0).x : 0.0;
-        if (leanLumaReuse)
-            td_c3_cd_cr[tid] = texelFetch(cell_diag_cr, ivec2(ncx, ncy), 0);
+#if TD_CH_LEAN_REUSE
+        td_c3_cd_cr[tid] = texelFetch(cell_diag_cr, ivec2(ncx, ncy), 0);
+#endif
     }
 }
 memoryBarrierShared();
 barrier();
 // Mask & sanitize reused luma weights per-cell per-band (mirrors CPU TdV2Chroma.h:3701-3710) so bilinear
 // corners adjacent to bokeh/rack-focus/face/non-finite cells NEVER bleed unmasked weights across boundaries!
-if (reuseLumaW)
+#if TD_CH_REUSE_LUMA
 {
     if (cellCacheOk && tid < cellCount * 3)
     {
@@ -3206,8 +3245,16 @@ if (reuseLumaW)
         int ci = tid - bIdx * cellCount;
         int slot = bIdx * 16 + ci;
         vec4 mg0 = (K > 0) ? td_c3_mg[ci] : vec4(0.0);
+#if TD_REF_K > 1
         vec4 mg1 = (K > 1) ? td_c3_mg[16 + ci] : vec4(0.0);
+#else
+        vec4 mg1 = vec4(0.0);
+#endif
+#if TD_REF_K > 2
         vec4 mg2 = (K > 2) ? td_c3_mg[32 + ci] : vec4(0.0);
+#else
+        vec4 mg2 = vec4(0.0);
+#endif
         float cLeanWMask = leanLumaReuse ? td_c3_cd_cr[ci].y : 0.0;
         if (td_c3_corner_band_vetoed(bIdx, leanLumaReuse, K, td_c3_prior[ci], td_c3_face[ci], td_c3_cd_cb[ci].w, cLeanWMask, mg0, mg1, mg2))
             td_c3_cw_cb[slot] = vec4(0.0);
@@ -3217,6 +3264,7 @@ if (reuseLumaW)
     memoryBarrierShared();
     barrier();
 }
+#endif
 
 if (p.x >= TD_CH_W || p.y >= TD_CH_H)
     return;
@@ -3284,11 +3332,25 @@ int fl0 = (K > 0) ? td_unpack_ref_flags(packedFl, 0) : 0;
 int fl1 = (K > 1) ? td_unpack_ref_flags(packedFl, 1) : 0;
 int fl2 = (K > 2) ? td_unpack_ref_flags(packedFl, 2) : 0;
 bool pxNonFin = ((packedFl & 512u) != 0u) || ((fl0 & 4) != 0) || ((fl1 & 4) != 0) || ((fl2 & 4) != 0);
-vec4 mgOwn0 = reuseLumaW ? (useCache ? td_c3_mg[0 * 16 + ciOwn] : texelFetch(motion_gate, ivec2(0 * TD_CW + cx, cy), 0)) : vec4(1.0, 1.0, 0.0, 1.0);
-vec4 mgOwn1 = (reuseLumaW && K > 1) ? (useCache ? td_c3_mg[1 * 16 + ciOwn] : texelFetch(motion_gate, ivec2(1 * TD_CW + cx, cy), 0)) : vec4(1.0, 1.0, 0.0, 1.0);
-vec4 mgOwn2 = (reuseLumaW && K > 2) ? (useCache ? td_c3_mg[2 * 16 + ciOwn] : texelFetch(motion_gate, ivec2(2 * TD_CW + cx, cy), 0)) : vec4(1.0, 1.0, 0.0, 1.0);
-if (reuseLumaW && ((K > 0 && mgOwn0.z > 0.5) || (K > 1 && mgOwn1.z > 0.5) || (K > 2 && mgOwn2.z > 0.5)))
+#if TD_CH_REUSE_LUMA
+vec4 mgOwn0 = useCache ? td_c3_mg[0 * 16 + ciOwn] : texelFetch(motion_gate, ivec2(0 * TD_CW + cx, cy), 0);
+#if TD_REF_K > 1
+vec4 mgOwn1 = (K > 1) ? (useCache ? td_c3_mg[1 * 16 + ciOwn] : texelFetch(motion_gate, ivec2(1 * TD_CW + cx, cy), 0)) : vec4(1.0, 1.0, 0.0, 1.0);
+#else
+vec4 mgOwn1 = vec4(1.0, 1.0, 0.0, 1.0);
+#endif
+#if TD_REF_K > 2
+vec4 mgOwn2 = (K > 2) ? (useCache ? td_c3_mg[2 * 16 + ciOwn] : texelFetch(motion_gate, ivec2(2 * TD_CW + cx, cy), 0)) : vec4(1.0, 1.0, 0.0, 1.0);
+#else
+vec4 mgOwn2 = vec4(1.0, 1.0, 0.0, 1.0);
+#endif
+if ((K > 0 && mgOwn0.z > 0.5) || (K > 1 && mgOwn1.z > 0.5) || (K > 2 && mgOwn2.z > 0.5))
     cellNonFin = true;
+#else
+vec4 mgOwn0 = vec4(1.0, 1.0, 0.0, 1.0);
+vec4 mgOwn1 = vec4(1.0, 1.0, 0.0, 1.0);
+vec4 mgOwn2 = vec4(1.0, 1.0, 0.0, 1.0);
+#endif
 if (cellNonFin || pxNonFin)
 {
     imageStore(coded_delta_raw, p, vec4(0.0));
@@ -3302,17 +3364,36 @@ ivec4 cHalfActive = ivec4(int(round(u_chax0)), int(round(u_chay0)), int(round(u_
 vec2 curL  = td_ch_fetch_l(cur_l, p, cHalfActive);
 vec4 curMH = td_ch_unpack_mh(texelFetch(cur_mh, p, 0));
 vec2 refL0 = refOk0 ? td_ch_fetch_l(ref_l_0, p, cHalfActive) : vec2(0.0);
-vec2 refL1 = refOk1 ? td_ch_fetch_l(ref_l_1, p, cHalfActive) : vec2(0.0);
-vec2 refL2 = refOk2 ? td_ch_fetch_l(ref_l_2, p, cHalfActive) : vec2(0.0);
 vec4 refMH0 = refOk0 ? td_ch_unpack_mh(texelFetch(ref_mh_0, p, 0)) : vec4(0.0);
+#if TD_REF_K > 1
+vec2 refL1 = refOk1 ? td_ch_fetch_l(ref_l_1, p, cHalfActive) : vec2(0.0);
 vec4 refMH1 = refOk1 ? td_ch_unpack_mh(texelFetch(ref_mh_1, p, 0)) : vec4(0.0);
+#else
+vec2 refL1 = vec2(0.0);
+vec4 refMH1 = vec4(0.0);
+#endif
+#if TD_REF_K > 2
+vec2 refL2 = refOk2 ? td_ch_fetch_l(ref_l_2, p, cHalfActive) : vec2(0.0);
 vec4 refMH2 = refOk2 ? td_ch_unpack_mh(texelFetch(ref_mh_2, p, 0)) : vec4(0.0);
+#else
+vec2 refL2 = vec2(0.0);
+vec4 refMH2 = vec4(0.0);
+#endif
 #if defined(TD_CH_HALF_L) && TD_CH_HALF_L
 curMH.xy = curMH.xy - curL;
 if (refOk0) refMH0.xy = refMH0.xy - refL0;
+#if TD_REF_K > 1
 if (refOk1) refMH1.xy = refMH1.xy - refL1;
+#endif
+#if TD_REF_K > 2
 if (refOk2) refMH2.xy = refMH2.xy - refL2;
 #endif
+#endif
+
+float a00 = (1.0 - tx) * (1.0 - ty);
+float a10 = tx * (1.0 - ty);
+float a01 = (1.0 - tx) * ty;
+float a11 = tx * ty;
 
 int wSlot0 = reuseLumaW ? td_luma_slot(0) : 0;
 int wSlot1 = reuseLumaW ? td_luma_slot(1) : 1;
@@ -3338,6 +3419,79 @@ for (int b = 0; b < 3; ++b)
     float fallbackBandVar = (u_a2_valid > 0.5) ? (u_a2_total_var * cellStepScaleSq * td_band_gain(b)) : 0.0;
     int bOff = b * 16;
 
+#if TD_CH_REUSE_LUMA && TD_CH_LEAN_REUSE
+    // Lean luma-weight reuse: Cb & Cr share IDENTICAL cell weights, diags, bounds, and active masks -> load ONCE!
+    vec4 ownW, w00, w10, w01, w11, d00, d10, d01, d11;
+    if (useCache)
+    {
+        ownW = td_c3_cw_cb[bOff + ciOwn];
+        w00  = td_c3_cw_cb[bOff + ci00];
+        w10  = td_c3_cw_cb[bOff + ci10];
+        w01  = td_c3_cw_cb[bOff + ci01];
+        w11  = td_c3_cw_cb[bOff + ci11];
+        d00  = td_c3_cd_cb[bOff + ci00];
+        d10  = td_c3_cd_cb[bOff + ci10];
+        d01  = td_c3_cd_cb[bOff + ci01];
+        d11  = td_c3_cd_cb[bOff + ci11];
+    }
+    else
+    {
+        ownW = td_c3_fetch_masked_luma_w(b, cx, cy, true, K);
+        w00  = td_c3_fetch_masked_luma_w(b, x0, y0, true, K);
+        w10  = td_c3_fetch_masked_luma_w(b, x1, y0, true, K);
+        w01  = td_c3_fetch_masked_luma_w(b, x0, y1, true, K);
+        w11  = td_c3_fetch_masked_luma_w(b, x1, y1, true, K);
+        d00  = texelFetch(cell_diag_cb, ivec2(b * TD_CW + x0, y0), 0);
+        d10  = texelFetch(cell_diag_cb, ivec2(b * TD_CW + x1, y0), 0);
+        d01  = texelFetch(cell_diag_cb, ivec2(b * TD_CW + x0, y1), 0);
+        d11  = texelFetch(cell_diag_cb, ivec2(b * TD_CW + x1, y1), 0);
+    }
+    float bandVar = fallbackBandVar;
+    sumBandVar += vec2(bandVar);
+    float bound = u_pixel_bound_kappa * sqrt(max(0.0, bandVar));
+    bool allowBlend = !bandFocusVeto;
+    if (allowBlend)
+    {
+        float ownBandSum = 0.0;
+        if (K > 0 && wSlot0 >= 0) { float w = td_vec_comp(ownW, wSlot0); if (!td_is_bad(w) && w > 0.0) ownBandSum += w; }
+#if TD_REF_K > 1
+        if (K > 1 && wSlot1 >= 0) { float w = td_vec_comp(ownW, wSlot1); if (!td_is_bad(w) && w > 0.0) ownBandSum += w; }
+#endif
+#if TD_REF_K > 2
+        if (K > 2 && wSlot2 >= 0) { float w = td_vec_comp(ownW, wSlot2); if (!td_is_bad(w) && w > 0.0) ownBandSum += w; }
+#endif
+        allowBlend = (ownBandSum > 0.0);
+    }
+    if (allowBlend)
+    {
+        float sum00 = 0.0, sum10 = 0.0, sum01 = 0.0, sum11 = 0.0;
+        if (K > 0 && wSlot0 >= 0) { sum00 += max(0.0, td_vec_comp(w00, wSlot0)); sum10 += max(0.0, td_vec_comp(w10, wSlot0)); sum01 += max(0.0, td_vec_comp(w01, wSlot0)); sum11 += max(0.0, td_vec_comp(w11, wSlot0)); }
+#if TD_REF_K > 1
+        if (K > 1 && wSlot1 >= 0) { sum00 += max(0.0, td_vec_comp(w00, wSlot1)); sum10 += max(0.0, td_vec_comp(w10, wSlot1)); sum01 += max(0.0, td_vec_comp(w01, wSlot1)); sum11 += max(0.0, td_vec_comp(w11, wSlot1)); }
+#endif
+#if TD_REF_K > 2
+        if (K > 2 && wSlot2 >= 0) { sum00 += max(0.0, td_vec_comp(w00, wSlot2)); sum10 += max(0.0, td_vec_comp(w10, wSlot2)); sum01 += max(0.0, td_vec_comp(w01, wSlot2)); sum11 += max(0.0, td_vec_comp(w11, wSlot2)); }
+#endif
+        float act00 = (sum00 > 0.0) ? 1.0 : 0.0;
+        float act10 = (sum10 > 0.0) ? 1.0 : 0.0;
+        float act01 = (sum01 > 0.0) ? 1.0 : 0.0;
+        float act11 = (sum11 > 0.0) ? 1.0 : 0.0;
+        vec2 bandDelta = vec2(0.0);
+        bandDelta.x += td_c3_accum_ref(refOk0, 0, wSlot0, true, 0, mg0, curB.x, r0B.x, w00, w10, w01, w11, d00, d10, d01, d11, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
+        bandDelta.y += td_c3_accum_ref(refOk0, 0, wSlot0, true, 0, mg0, curB.y, r0B.y, w00, w10, w01, w11, d00, d10, d01, d11, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
+#if TD_REF_K > 1
+        bandDelta.x += td_c3_accum_ref(refOk1, 1, wSlot1, true, 0, mg1, curB.x, r1B.x, w00, w10, w01, w11, d00, d10, d01, d11, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
+        bandDelta.y += td_c3_accum_ref(refOk1, 1, wSlot1, true, 0, mg1, curB.y, r1B.y, w00, w10, w01, w11, d00, d10, d01, d11, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
+#endif
+#if TD_REF_K > 2
+        bandDelta.x += td_c3_accum_ref(refOk2, 2, wSlot2, true, 0, mg2, curB.x, r2B.x, w00, w10, w01, w11, d00, d10, d01, d11, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
+        bandDelta.y += td_c3_accum_ref(refOk2, 2, wSlot2, true, 0, mg2, curB.y, r2B.y, w00, w10, w01, w11, d00, d10, d01, d11, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
+#endif
+        if (abs(bandDelta.x) > 0.0) bandDelta.x = clamp(bandDelta.x, -bound, bound);
+        if (abs(bandDelta.y) > 0.0) bandDelta.y = clamp(bandDelta.y, -bound, bound);
+        totalDelta += bandDelta;
+    }
+#else
     for (int chIdx = 0; chIdx < 2; ++chIdx)
     {
         bool useCbWeights = (chIdx == 0) || reuseLumaW;
@@ -3345,12 +3499,20 @@ for (int b = 0; b < 3; ++b)
         vec4 ownW, ownD, w00, w10, w01, w11, d00, d10, d01, d11;
         if (useCache)
         {
+#if TD_CH_REUSE_LUMA
+            ownW = td_c3_cw_cb[bOff + ciOwn];
+            w00  = td_c3_cw_cb[bOff + ci00];
+            w10  = td_c3_cw_cb[bOff + ci10];
+            w01  = td_c3_cw_cb[bOff + ci01];
+            w11  = td_c3_cw_cb[bOff + ci11];
+#else
             ownW = useCbWeights ? td_c3_cw_cb[bOff + ciOwn] : td_c3_cw_cr[bOff + ciOwn];
-            ownD = useCbDiag ? td_c3_cd_cb[bOff + ciOwn] : td_c3_cd_cr[bOff + ciOwn];
             w00  = useCbWeights ? td_c3_cw_cb[bOff + ci00]  : td_c3_cw_cr[bOff + ci00];
             w10  = useCbWeights ? td_c3_cw_cb[bOff + ci10]  : td_c3_cw_cr[bOff + ci10];
             w01  = useCbWeights ? td_c3_cw_cb[bOff + ci01]  : td_c3_cw_cr[bOff + ci01];
             w11  = useCbWeights ? td_c3_cw_cb[bOff + ci11]  : td_c3_cw_cr[bOff + ci11];
+#endif
+            ownD = useCbDiag ? td_c3_cd_cb[bOff + ciOwn] : td_c3_cd_cr[bOff + ciOwn];
             d00  = useCbDiag ? td_c3_cd_cb[bOff + ci00]  : td_c3_cd_cr[bOff + ci00];
             d10  = useCbDiag ? td_c3_cd_cb[bOff + ci10]  : td_c3_cd_cr[bOff + ci10];
             d01  = useCbDiag ? td_c3_cd_cb[bOff + ci01]  : td_c3_cd_cr[bOff + ci01];
@@ -3388,8 +3550,12 @@ for (int b = 0; b < 3; ++b)
         {
             float ownBandSum = 0.0;
             if (K > 0 && wSlot0 >= 0) { float w = td_vec_comp(ownW, wSlot0); if (!td_is_bad(w) && w > 0.0) ownBandSum += w; }
+#if TD_REF_K > 1
             if (K > 1 && wSlot1 >= 0) { float w = td_vec_comp(ownW, wSlot1); if (!td_is_bad(w) && w > 0.0) ownBandSum += w; }
+#endif
+#if TD_REF_K > 2
             if (K > 2 && wSlot2 >= 0) { float w = td_vec_comp(ownW, wSlot2); if (!td_is_bad(w) && w > 0.0) ownBandSum += w; }
+#endif
             allowBlend = (ownBandSum > 0.0);
         }
         float bandDelta = 0.0;
@@ -3397,24 +3563,33 @@ for (int b = 0; b < 3; ++b)
         {
             float sum00 = 0.0, sum10 = 0.0, sum01 = 0.0, sum11 = 0.0;
             if (K > 0 && wSlot0 >= 0) { sum00 += max(0.0, td_vec_comp(w00, wSlot0)); sum10 += max(0.0, td_vec_comp(w10, wSlot0)); sum01 += max(0.0, td_vec_comp(w01, wSlot0)); sum11 += max(0.0, td_vec_comp(w11, wSlot0)); }
+#if TD_REF_K > 1
             if (K > 1 && wSlot1 >= 0) { sum00 += max(0.0, td_vec_comp(w00, wSlot1)); sum10 += max(0.0, td_vec_comp(w10, wSlot1)); sum01 += max(0.0, td_vec_comp(w01, wSlot1)); sum11 += max(0.0, td_vec_comp(w11, wSlot1)); }
+#endif
+#if TD_REF_K > 2
             if (K > 2 && wSlot2 >= 0) { sum00 += max(0.0, td_vec_comp(w00, wSlot2)); sum10 += max(0.0, td_vec_comp(w10, wSlot2)); sum01 += max(0.0, td_vec_comp(w01, wSlot2)); sum11 += max(0.0, td_vec_comp(w11, wSlot2)); }
+#endif
             float act00 = (sum00 > 0.0) ? 1.0 : 0.0;
             float act10 = (sum10 > 0.0) ? 1.0 : 0.0;
             float act01 = (sum01 > 0.0) ? 1.0 : 0.0;
             float act11 = (sum11 > 0.0) ? 1.0 : 0.0;
             bandDelta += td_c3_accum_ref(refOk0, 0, wSlot0, reuseLumaW, ownActiveMask, mg0, curV, (chIdx == 0) ? r0B.x : r0B.y,
-                                         w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber, act00, act10, act01, act11);
+                                         w00, w10, w01, w11, d00, d10, d01, d11, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
+#if TD_REF_K > 1
             bandDelta += td_c3_accum_ref(refOk1, 1, wSlot1, reuseLumaW, ownActiveMask, mg1, curV, (chIdx == 0) ? r1B.x : r1B.y,
-                                         w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber, act00, act10, act01, act11);
+                                         w00, w10, w01, w11, d00, d10, d01, d11, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
+#endif
+#if TD_REF_K > 2
             bandDelta += td_c3_accum_ref(refOk2, 2, wSlot2, reuseLumaW, ownActiveMask, mg2, curV, (chIdx == 0) ? r2B.x : r2B.y,
-                                         w00, w10, w01, w11, d00, d10, d01, d11, tx, ty, enableHuber, act00, act10, act01, act11);
+                                         w00, w10, w01, w11, d00, d10, d01, d11, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
+#endif
         }
         if (abs(bandDelta) > 0.0)
             bandDelta = clamp(bandDelta, -bound, bound);
         if (chIdx == 0) totalDelta.x += bandDelta;
         else            totalDelta.y += bandDelta;
     }
+#endif
 }
 
 if (u_enable_joint_bound > 0.5)
@@ -3444,15 +3619,20 @@ imageStore(coded_delta_raw, p, vec4(safeD, 0.0, 0.0));
 		// ---- PASS C4: Fused Layer-4 TdGuardPort Grain-Preserving Signed-Delta Output (Cb & Cr in ONE pass!) ----
 		// Dispatch: TD_CW x TD_CH workgroups of 8x8 (64 threads/cell, 14x14 halo, 8.2 KB LDS -> 3x higher occupancy!).
 		extern const char* const kPassChromaGuardHeader = R"GLSL(
+#ifndef TD_CH_STORE_FINE_DIFF
+#define TD_CH_STORE_FINE_DIFF 0
+#endif
 shared vec2 td_cg_r[(8 + 2 * TD_RAD_FINE) * (8 + 2 * TD_RAD_FINE)];
 shared vec2 td_cg_d[(8 + 2 * TD_RAD_FINE) * (8 + 2 * TD_RAD_FINE)];
-shared vec2 td_cg_rh[(8 + 2 * TD_RAD_FINE) * 8];
-shared vec2 td_cg_dh[(8 + 2 * TD_RAD_FINE) * 8];
+shared vec2 td_cg_rh[(8 + 2 * TD_RAD_FINE) * 9];
+shared vec2 td_cg_dh[(8 + 2 * TD_RAD_FINE) * 9];
+#if !TD_CH_STORE_FINE_DIFF
 shared vec2 td_cg_raw_d[64];
+#endif
 shared vec4 td_cg_out;
 #if !TD_SAME_CLEAN_REC
 shared vec2 td_cg_g[(8 + 2 * TD_RAD_FINE) * (8 + 2 * TD_RAD_FINE)];
-shared vec2 td_cg_gh[(8 + 2 * TD_RAD_FINE) * 8];
+shared vec2 td_cg_gh[(8 + 2 * TD_RAD_FINE) * 9];
 shared vec2 td_cg_cov2[64];
 #endif
 )GLSL";
@@ -3559,8 +3739,10 @@ for (int sy = 0; sy < subY; ++sy)
 #if !TD_SAME_CLEAN_REC
             td_cg_g[idx] = og;
 #endif
+#if !TD_CH_STORE_FINE_DIFF
             if (tx >= TD_RAD_FINE && tx < TD_RAD_FINE + 8 && ty >= TD_RAD_FINE && ty < TD_RAD_FINE + 8)
                 td_cg_raw_d[(ty - TD_RAD_FINE) * 8 + (tx - TD_RAD_FINE)] = dv;
+#endif
         }
         memoryBarrierShared();
         barrier();
@@ -3570,24 +3752,26 @@ for (int sy = 0; sy < subY; ++sy)
             int ty = idx / 8;
             int tx = idx - ty * 8;
             int rowBase = ty * tileDim + (tx + TD_RAD_FINE);
-            vec2 ar = vec2(0.0);
-            vec2 ad = vec2(0.0);
+            float w0 = TD_TAP_FINE[TD_RAD_FINE];
+            vec2 ar = w0 * td_cg_r[rowBase];
+            vec2 ad = w0 * td_cg_d[rowBase];
 #if !TD_SAME_CLEAN_REC
-            vec2 ag = vec2(0.0);
+            vec2 ag = w0 * td_cg_g[rowBase];
 #endif
-            for (int k = -TD_RAD_FINE; k <= TD_RAD_FINE; ++k)
+            for (int k = 1; k <= TD_RAD_FINE; ++k)
             {
-                float w = TD_TAP_FINE[k + TD_RAD_FINE];
-                ar += w * td_cg_r[rowBase + k];
-                ad += w * td_cg_d[rowBase + k];
+                float w = TD_TAP_FINE[TD_RAD_FINE + k];
+                ar += w * (td_cg_r[rowBase - k] + td_cg_r[rowBase + k]);
+                ad += w * (td_cg_d[rowBase - k] + td_cg_d[rowBase + k]);
 #if !TD_SAME_CLEAN_REC
-                ag += w * td_cg_g[rowBase + k];
+                ag += w * (td_cg_g[rowBase - k] + td_cg_g[rowBase + k]);
 #endif
             }
-            td_cg_rh[idx] = ar;
-            td_cg_dh[idx] = ad;
+            int hOut = ty * 9 + tx;
+            td_cg_rh[hOut] = ar;
+            td_cg_dh[hOut] = ad;
 #if !TD_SAME_CLEAN_REC
-            td_cg_gh[idx] = ag;
+            td_cg_gh[hOut] = ag;
 #endif
         }
         memoryBarrierShared();
@@ -3618,20 +3802,30 @@ for (int sy = 0; sy < subY; ++sy)
 #else
                 vec2 og = td_cg_g[centerIdx];
 #endif
+#if TD_CH_STORE_FINE_DIFF
+                vec2 dRaw = vec2(0.0);
+#else
                 vec2 dRaw = td_cg_raw_d[tid];
+#endif
 
-                vec2 gr = vec2(0.0);
-                vec2 gd = vec2(0.0);
-                vec2 gg = vec2(0.0);
                 int cyBase = ly + TD_RAD_FINE;
-                for (int k = -TD_RAD_FINE; k <= TD_RAD_FINE; ++k)
-                {
-                    float w = TD_TAP_FINE[k + TD_RAD_FINE];
-                    int hIdx = (cyBase + k) * 8 + lx;
-                    gr += w * td_cg_rh[hIdx];
-                    gd += w * td_cg_dh[hIdx];
+                int hCenter = cyBase * 9 + lx;
+                float w0 = TD_TAP_FINE[TD_RAD_FINE];
+                vec2 gr = w0 * td_cg_rh[hCenter];
+                vec2 gd = w0 * td_cg_dh[hCenter];
+                vec2 gg = vec2(0.0);
 #if !TD_SAME_CLEAN_REC
-                    gg += w * td_cg_gh[hIdx];
+                gg = w0 * td_cg_gh[hCenter];
+#endif
+                for (int k = 1; k <= TD_RAD_FINE; ++k)
+                {
+                    float w = TD_TAP_FINE[TD_RAD_FINE + k];
+                    int hM = (cyBase - k) * 9 + lx;
+                    int hP = (cyBase + k) * 9 + lx;
+                    gr += w * (td_cg_rh[hM] + td_cg_rh[hP]);
+                    gd += w * (td_cg_dh[hM] + td_cg_dh[hP]);
+#if !TD_SAME_CLEAN_REC
+                    gg += w * (td_cg_gh[hM] + td_cg_gh[hP]);
 #endif
                 }
                 vec2 inFullH = rv - gr;
@@ -3809,6 +4003,9 @@ memoryBarrierShared();
 barrier();
 
 // When storeFineDiff is enabled (default!), fineDiff was already written directly in Part 1!
+#if TD_CH_STORE_FINE_DIFF
+return;
+#else
 if (storeFineDiff)
     return;
 
@@ -3878,12 +4075,12 @@ else
 
             for (int idx = tid; idx < hN; idx += 64)
             {
+                int ty = idx / 8;
+                int tx = idx - ty * 8;
                 vec2 ar = vec2(0.0);
                 vec2 ad = vec2(0.0);
                 if (needAddBack)
                 {
-                    int ty = idx / 8;
-                    int tx = idx - ty * 8;
                     int rowBase = ty * tileDim + (tx + TD_RAD_FINE);
                     for (int k = -TD_RAD_FINE; k <= TD_RAD_FINE; ++k)
                     {
@@ -3892,8 +4089,9 @@ else
                         ad += w * td_cg_d[rowBase + k];
                     }
                 }
-                td_cg_rh[idx] = ar;
-                td_cg_dh[idx] = ad;
+                int hOut2 = ty * 9 + tx;
+                td_cg_rh[hOut2] = ar;
+                td_cg_dh[hOut2] = ad;
             }
             memoryBarrierShared();
             barrier();
@@ -3919,7 +4117,7 @@ else
                     for (int k = -TD_RAD_FINE; k <= TD_RAD_FINE; ++k)
                     {
                         float w = TD_TAP_FINE[k + TD_RAD_FINE];
-                        int hIdx = (cyBase + k) * 8 + lx;
+                        int hIdx = (cyBase + k) * 9 + lx;
                         gr += w * td_cg_rh[hIdx];
                         gd += w * td_cg_dh[hIdx];
                     }
@@ -3939,6 +4137,7 @@ else
         }
     }
 }
+#endif
 )GLSL";
 
 		const std::string& CachedPassChromaGuardBody()
@@ -4770,6 +4969,24 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			total += VpSkeleton::TexBytesOf(t);
 		}
 		return total;
+	}
+
+	bool TdV2ChromaGpuEngine::HasReleasableGpuResources() const
+	{
+		if (AllocatedPersistentVramBytes() > 0u || paramSsbo_ != nullptr)
+			return true;
+		for (pl_tex t : {
+			privCurL_, privRefL_[0], privRefL_[1], privRefL_[2], privHalfAreaTmp_,
+			privWarpedUv_, privCodedDeltaRaw_, privReducedRec_, privReducedClean_, privReducedRef_,
+			privCurMH_, privRefMH_[0], privRefMH_[1], privRefMH_[2], privBandTmpCb_,
+			privRefFlags_[0], privRefFlags_[1],
+			privMotionGate_, privWeightsCb_, privWeightsCr_, privDiagCb_, privDiagCr_,
+			privStatsCb_, privStatsCr_, privOwnGrain_, privWarpDiag_, privDiagFlags_, privGuardCell_ })
+		{
+			if (t != nullptr)
+				return true;
+		}
+		return false;
 	}
 
 	uint64_t TdV2ChromaGpuEngine::EstimatedPersistentVramBytes(
@@ -6129,8 +6346,8 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				}
 			}
 		}
-		const size_t shBandH = static_cast<size_t>(16 * (16 + 2 * rBase)) * 2u * sizeof(float);
-		const size_t shBandV = static_cast<size_t>((16 + 2 * rBase) * 16) * 4u * sizeof(float);
+		const size_t shBandH = static_cast<size_t>(16 * (16 + 2 * rBase + 1)) * 2u * sizeof(float);
+		const size_t shBandV = (static_cast<size_t>((16 + 2 * rBase) * 17) + static_cast<size_t>((16 + 2 * rFine) * 17)) * 2u * sizeof(float);
 		const size_t chFineTile = static_cast<size_t>(16 + 2 * rFine);
 		const size_t shChFineDown = (chFineTile * (chFineTile + 1u) + chFineTile * 17u) * 2u * sizeof(float);
 		const size_t chHalfTile = static_cast<size_t>(16 + 2 * rChHBase);
@@ -6223,7 +6440,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::DefineInt("TD_CLS_CAMERA", static_cast<int>(RegionMotionClass::Camera)) +
 				Shaders::kCoreHelpers + ChromaShaders::kSitedCoordHelpers + ChromaShaders::kPassChromaWarpHeader;
 		}
-		const size_t shChWarp = (24u * 24u * 3u + 64u + 4u) * sizeof(float);
+		const size_t shChWarp = (24u * 25u * 2u + 64u + 5u) * sizeof(float);
 		int curFlagsSlot = 0;
 		for (int k = K - 1; k >= 0; --k)
 		{
@@ -6726,9 +6943,17 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			const float uPixelBoundKappa = static_cast<float>(ClampPixelBoundKappa(cfg_.pixelBoundKappa));
 			const float uEnableJointBound = cfg_.enableJointCrossBandBound ? 1.0f : 0.0f;
 
-			if (chromaCoreHeaderCache_.c3Hdr.empty())
+			const int effChK = (std::max)(1, (std::min)(kMaxChromaGpuRefs, K));
+			const size_t c3HdrIdx =
+				static_cast<size_t>(effChK - 1) * 4u +
+				((reuseLumaWeightsGpu ? 1u : 0u) | (leanLumaReuseGpu ? 2u : 0u));
+			std::string& c3Hdr = chromaCoreHeaderCache_.c3Hdr[c3HdrIdx];
+			if (c3Hdr.empty())
 			{
-				std::string c3Hdr = chromaGeom + chOpt3Defines;
+				c3Hdr = chromaGeom + chOpt3Defines;
+				c3Hdr += VpvGpu::DefineInt("TD_REF_K", effChK);
+				c3Hdr += VpvGpu::DefineInt("TD_CH_REUSE_LUMA", reuseLumaWeightsGpu ? 1 : 0);
+				c3Hdr += VpvGpu::DefineInt("TD_CH_LEAN_REUSE", leanLumaReuseGpu ? 1 : 0);
 				c3Hdr += VpvGpu::Define("TD_GAIN_LOW", effLowGain);
 				c3Hdr += VpvGpu::Define("TD_GAIN_MID", gains.mid);
 				c3Hdr += VpvGpu::Define("TD_GAIN_FINE", gains.fine);
@@ -6743,15 +6968,8 @@ imageStore(out_coded_delta, p, vec4(0.0));
 float td_band_gain(int b) { if (b == 0) return TD_GAIN_LOW; if (b == 1) return TD_GAIN_MID; return TD_GAIN_FINE; }
 float td_vec_comp(vec4 v, int k) { if (k == 0) return v.x; if (k == 1) return v.y; return v.z; }
 int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k == 1) return int(round(u_luma_slot_1)); return int(round(u_luma_slot_2)); }
-float td_huber_taper(float diffSq, float diagC)
-{
-    float denom = max(diagC, TD_NUM_FLOOR);
-    float r = diffSq / denom;
-    return (r <= TD_HUBER_KNEE_SQ) ? 1.0 : (TD_HUBER_KNEE_SQ / r);
-}
 )GLSL";
 				c3Hdr += ChromaShaders::kPassChromaBlendHeader;
-				chromaCoreHeaderCache_.c3Hdr = std::move(c3Hdr);
 			}
 
 			// RED-BUG-6 + Pass 3A lean reuse + HIGH-NEW-01: bind in.lumaCellWeightsTex on cell_weights_cb,
@@ -6794,8 +7012,12 @@ float td_huber_taper(float diffSq, float diagC)
 				VpvGpu::Var("u_luma_slot_2", &uLumaSlot2),
 				VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly)
 			};
-			const size_t shC3 = (48u * 16u + 48u * 4u + 16u * 5u) * sizeof(float);
-			if (!runPass("td_v2_c3_blend_bound", chromaCoreHeaderCache_.c3Hdr, ChromaShaders::CachedPassChromaBlendBoundBody().c_str(), d3, 17, v3, 26, cGx, cGy, 16, 16, shC3))
+			const size_t c3Vec4Slots =
+				48u + (reuseLumaWeightsGpu ? 0u : 48u) +
+				48u + (leanLumaReuseGpu ? 16u : 48u) +
+				(reuseLumaWeightsGpu ? static_cast<size_t>(effChK) * 16u : 0u) + 16u;
+			const size_t shC3 = (c3Vec4Slots * 4u + 16u) * sizeof(float);
+			if (!runPass("td_v2_c3_blend_bound", c3Hdr, ChromaShaders::CachedPassChromaBlendBoundBody().c_str(), d3, 17, v3, 26, cGx, cGy, 16, 16, shC3))
 				return failVisible("td_v2_c3_blend_bound dispatch failed", StandInKind::GpuDispatchFailed);
 			if (standIns != nullptr)
 				standIns->Engage(StandInKind::TransformUnknownBound);
@@ -6833,13 +7055,15 @@ float td_huber_taper(float diffSq, float diagC)
 			const float uStoreFineDiff = smoothGuard ? 1.0f : 0.0f;
 			const size_t fineTile = static_cast<size_t>(8 + 2 * rFine);
 			const size_t shC4 = ((sameCleanRec ? 2u : 3u) * fineTile * fineTile +
-			                     (sameCleanRec ? 2u : 3u) * fineTile * 8u +
-			                     (sameCleanRec ? 64u : 128u) + 2u) * 2u * sizeof(float);
-			std::string& c4Hdr = chromaCoreHeaderCache_.c4Hdr[sameCleanRec ? 1u : 0u];
+			                     (sameCleanRec ? 2u : 3u) * fineTile * 9u +
+			                     (smoothGuard ? 0u : 64u) + (sameCleanRec ? 0u : 64u) + 2u) * 2u * sizeof(float);
+			const size_t c4HdrIdx = (sameCleanRec ? 1u : 0u) | (smoothGuard ? 2u : 0u);
+			std::string& c4Hdr = chromaCoreHeaderCache_.c4Hdr[c4HdrIdx];
 			if (c4Hdr.empty())
 			{
 				c4Hdr = chromaGeom;
 				c4Hdr += VpvGpu::DefineInt("TD_SAME_CLEAN_REC", sameCleanRec ? 1 : 0);
+				c4Hdr += VpvGpu::DefineInt("TD_CH_STORE_FINE_DIFF", smoothGuard ? 1 : 0);
 				c4Hdr += Shaders::CachedFineTapHeader();
 				c4Hdr += VpvGpu::Define("TD_GAIN_FINE", gains.fine);
 				c4Hdr += VpvGpu::Define("TD_MIN_VAR_RETENTION", TdGuardPort::kMinVarianceRetention);
