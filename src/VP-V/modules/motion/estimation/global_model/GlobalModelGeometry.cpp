@@ -139,40 +139,42 @@ namespace CameraModel
 		// Homography through samples (exact for count == 4 minimal; weighted DLT otherwise).
 		bool SolveHomography(const Sample* s, int n, bool minimal, double scale, Params& out)
 		{
-			std::vector<double> sx(n), sy(n), dx(n), dy(n), w(n);
+			if (n <= 0 || (minimal && n != 4))
+				return false;
 			double sumW = 0, maxCoord = 0;
+			Norm ns, nd;
 			for (int i = 0; i < n; ++i)
 			{
-				sx[i] = s[i].x;
-				sy[i] = s[i].y;
-				dx[i] = s[i].x + s[i].dx;
-				dy[i] = s[i].y + s[i].dy;
-				w[i] = minimal ? 1.0 : (s[i].w > 0 ? s[i].w : 0.0);
-				if (!IsFiniteBits(sx[i]) || !IsFiniteBits(sy[i]) || !IsFiniteBits(dx[i]) || !IsFiniteBits(dy[i]) || !IsFiniteBits(w[i]))
+				const double sxi = s[i].x;
+				const double syi = s[i].y;
+				const double dxi = s[i].x + s[i].dx;
+				const double dyi = s[i].y + s[i].dy;
+				const double wi = minimal ? 1.0 : (s[i].w > 0 ? s[i].w : 0.0);
+				if (!IsFiniteBits(sxi) || !IsFiniteBits(syi) || !IsFiniteBits(dxi) || !IsFiniteBits(dyi) || !IsFiniteBits(wi))
 					return false;
-				if (w[i] > 0)
+				if (wi > 0)
 				{
-					sumW += w[i];
-					maxCoord = std::max(maxCoord, std::max(std::max(std::fabs(sx[i]), std::fabs(sy[i])), std::max(std::fabs(dx[i]), std::fabs(dy[i]))));
+					sumW += wi;
+					maxCoord = std::max(maxCoord, std::max(std::max(std::fabs(sxi), std::fabs(syi)), std::max(std::fabs(dxi), std::fabs(dyi))));
+					ns.cx += wi * sxi; ns.cy += wi * syi;
+					nd.cx += wi * dxi; nd.cy += wi * dyi;
 				}
 			}
 			if (!(sumW > 1e-300) || !std::isfinite(sumW))
 				return false;
-
-			Norm ns, nd;
-			for (int i = 0; i < n; ++i)
-			{
-				if (!(w[i] > 0)) continue;
-				ns.cx += w[i] * sx[i]; ns.cy += w[i] * sy[i];
-				nd.cx += w[i] * dx[i]; nd.cy += w[i] * dy[i];
-			}
 			ns.cx /= sumW; ns.cy /= sumW; nd.cx /= sumW; nd.cy /= sumW;
+
 			double ms = 0, md = 0;
 			for (int i = 0; i < n; ++i)
 			{
-				if (!(w[i] > 0)) continue;
-				ms += w[i] * std::sqrt((sx[i] - ns.cx) * (sx[i] - ns.cx) + (sy[i] - ns.cy) * (sy[i] - ns.cy));
-				md += w[i] * std::sqrt((dx[i] - nd.cx) * (dx[i] - nd.cx) + (dy[i] - nd.cy) * (dy[i] - nd.cy));
+				const double wi = minimal ? 1.0 : (s[i].w > 0 ? s[i].w : 0.0);
+				if (!(wi > 0)) continue;
+				const double sxi = s[i].x;
+				const double syi = s[i].y;
+				const double dxi = s[i].x + s[i].dx;
+				const double dyi = s[i].y + s[i].dy;
+				ms += wi * std::sqrt((sxi - ns.cx) * (sxi - ns.cx) + (syi - ns.cy) * (syi - ns.cy));
+				md += wi * std::sqrt((dxi - nd.cx) * (dxi - nd.cx) + (dyi - nd.cy) * (dyi - nd.cy));
 			}
 			ms /= sumW; md /= sumW;
 			const double spreadTol = std::max(kSpreadTiny * scale, 1e-12 * maxCoord);
@@ -182,20 +184,17 @@ namespace CameraModel
 			ns.s = root2 / ms;
 			nd.s = root2 / md;
 
-			std::vector<double> X(n), Y(n), U(n), V(n);
-			for (int i = 0; i < n; ++i)
-			{
-				X[i] = (sx[i] - ns.cx) * ns.s;
-				Y[i] = (sy[i] - ns.cy) * ns.s;
-				U[i] = (dx[i] - nd.cx) * nd.s;
-				V[i] = (dy[i] - nd.cy) * nd.s;
-			}
-
 			double sol[8];
 			if (minimal)
 			{
-				if (n != 4)
-					return false;
+				double X[4], Y[4], U[4], V[4];
+				for (int i = 0; i < 4; ++i)
+				{
+					X[i] = (s[i].x - ns.cx) * ns.s;
+					Y[i] = (s[i].y - ns.cy) * ns.s;
+					U[i] = ((s[i].x + s[i].dx) - nd.cx) * nd.s;
+					V[i] = ((s[i].y + s[i].dy) - nd.cy) * nd.s;
+				}
 				for (int i = 0; i < 4; ++i)
 					for (int j = i + 1; j < 4; ++j)
 						for (int k = j + 1; k < 4; ++k)
@@ -218,22 +217,76 @@ namespace CameraModel
 			}
 			else
 			{
-				double nrm[64] = {};
-				double rhs[8] = {};
+				// Symmetric upper-triangle accumulators for the 21 non-zero normal-equation entries and 8 RHS entries.
+				// Preserves exact w[i] * (r1[p] * r1[q] + r2[p] * r2[q]) grouping and sample order i = 0..n-1.
+				double a00 = 0, a01 = 0, a02 = 0, a11 = 0, a12 = 0, a22 = 0;
+				double a06 = 0, a07 = 0, a16 = 0, a17 = 0, a26 = 0, a27 = 0;
+				double a36 = 0, a37 = 0, a46 = 0, a47 = 0, a56 = 0, a57 = 0;
+				double a66 = 0, a67 = 0, a77 = 0;
+				double b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, b7 = 0;
 				for (int i = 0; i < n; ++i)
 				{
-					if (!(w[i] > 0)) continue;
-					double r1[8] = { X[i], Y[i], 1, 0, 0, 0, -U[i] * X[i], -U[i] * Y[i] };
-					double r2[8] = { 0, 0, 0, X[i], Y[i], 1, -V[i] * X[i], -V[i] * Y[i] };
-					for (int p = 0; p < 8; ++p)
-					{
-						for (int q = 0; q < 8; ++q)
-							nrm[p * 8 + q] += w[i] * (r1[p] * r1[q] + r2[p] * r2[q]);
-						rhs[p] += w[i] * (r1[p] * U[i] + r2[p] * V[i]);
-					}
+					const double wi = s[i].w > 0 ? s[i].w : 0.0;
+					if (!(wi > 0)) continue;
+					const double Xi = (s[i].x - ns.cx) * ns.s;
+					const double Yi = (s[i].y - ns.cy) * ns.s;
+					const double Ui = ((s[i].x + s[i].dx) - nd.cx) * nd.s;
+					const double Vi = ((s[i].y + s[i].dy) - nd.cy) * nd.s;
+					const double u6 = -Ui * Xi;
+					const double u7 = -Ui * Yi;
+					const double v6 = -Vi * Xi;
+					const double v7 = -Vi * Yi;
+
+					a00 += wi * (Xi * Xi);
+					a01 += wi * (Xi * Yi);
+					a02 += wi * Xi;
+					a11 += wi * (Yi * Yi);
+					a12 += wi * Yi;
+					a22 += wi;
+
+					a06 += wi * (Xi * u6);
+					a07 += wi * (Xi * u7);
+					a16 += wi * (Yi * u6);
+					a17 += wi * (Yi * u7);
+					a26 += wi * u6;
+					a27 += wi * u7;
+
+					a36 += wi * (Xi * v6);
+					a37 += wi * (Xi * v7);
+					a46 += wi * (Yi * v6);
+					a47 += wi * (Yi * v7);
+					a56 += wi * v6;
+					a57 += wi * v7;
+
+					a66 += wi * (u6 * u6 + v6 * v6);
+					a67 += wi * (u6 * u7 + v6 * v7);
+					a77 += wi * (u7 * u7 + v7 * v7);
+
+					b0 += wi * (Xi * Ui);
+					b1 += wi * (Yi * Ui);
+					b2 += wi * Ui;
+					b3 += wi * (Xi * Vi);
+					b4 += wi * (Yi * Vi);
+					b5 += wi * Vi;
+					b6 += wi * (u6 * Ui + v6 * Vi);
+					b7 += wi * (u7 * Ui + v7 * Vi);
 				}
-				for (int p = 0; p < 8; ++p)
-					sol[p] = rhs[p];
+				double nrm[64] = {};
+				nrm[0 * 8 + 0] = a00; nrm[0 * 8 + 1] = a01; nrm[0 * 8 + 2] = a02; nrm[0 * 8 + 6] = a06; nrm[0 * 8 + 7] = a07;
+				nrm[1 * 8 + 0] = a01; nrm[1 * 8 + 1] = a11; nrm[1 * 8 + 2] = a12; nrm[1 * 8 + 6] = a16; nrm[1 * 8 + 7] = a17;
+				nrm[2 * 8 + 0] = a02; nrm[2 * 8 + 1] = a12; nrm[2 * 8 + 2] = a22; nrm[2 * 8 + 6] = a26; nrm[2 * 8 + 7] = a27;
+				nrm[3 * 8 + 3] = a00; nrm[3 * 8 + 4] = a01; nrm[3 * 8 + 5] = a02; nrm[3 * 8 + 6] = a36; nrm[3 * 8 + 7] = a37;
+				nrm[4 * 8 + 3] = a01; nrm[4 * 8 + 4] = a11; nrm[4 * 8 + 5] = a12; nrm[4 * 8 + 6] = a46; nrm[4 * 8 + 7] = a47;
+				nrm[5 * 8 + 3] = a02; nrm[5 * 8 + 4] = a12; nrm[5 * 8 + 5] = a22; nrm[5 * 8 + 6] = a56; nrm[5 * 8 + 7] = a57;
+				nrm[6 * 8 + 0] = a06; nrm[6 * 8 + 1] = a16; nrm[6 * 8 + 2] = a26;
+				nrm[6 * 8 + 3] = a36; nrm[6 * 8 + 4] = a46; nrm[6 * 8 + 5] = a56;
+				nrm[6 * 8 + 6] = a66; nrm[6 * 8 + 7] = a67;
+				nrm[7 * 8 + 0] = a07; nrm[7 * 8 + 1] = a17; nrm[7 * 8 + 2] = a27;
+				nrm[7 * 8 + 3] = a37; nrm[7 * 8 + 4] = a47; nrm[7 * 8 + 5] = a57;
+				nrm[7 * 8 + 6] = a67; nrm[7 * 8 + 7] = a77;
+
+				sol[0] = b0; sol[1] = b1; sol[2] = b2; sol[3] = b3;
+				sol[4] = b4; sol[5] = b5; sol[6] = b6; sol[7] = b7;
 				if (!SolveLinear(nrm, sol, 8, kPivotTiny))
 					return false;
 			}

@@ -157,16 +157,33 @@ namespace CameraModel
 		{
 			Score sc;
 			const bool aff = AffineRow(p);
-			const int count = idx ? n : static_cast<int>(f.s.size());
-			for (int k = 0; k < count; ++k)
+			const Sample* const samples = f.s.data();
+			if (idx != nullptr)
 			{
-				const Sample& s = f.s[idx ? idx[k] : k];
-				double r2, pm2;
-				ResidualSq(p, aff, s, &r2, &pm2);
-				const double t2 = Threshold2(f, pm2);
-				if (r2 <= t2)
-					++sc.inliers;
-				sc.cost += s.w * ((r2 < t2) ? r2 : t2);
+				for (int k = 0; k < n; ++k)
+				{
+					const Sample& s = samples[idx[k]];
+					double r2, pm2;
+					ResidualSq(p, aff, s, &r2, &pm2);
+					const double t2 = Threshold2(f, pm2);
+					if (r2 <= t2)
+						++sc.inliers;
+					sc.cost += s.w * ((r2 < t2) ? r2 : t2);
+				}
+			}
+			else
+			{
+				const int count = static_cast<int>(f.s.size());
+				for (int k = 0; k < count; ++k)
+				{
+					const Sample& s = samples[k];
+					double r2, pm2;
+					ResidualSq(p, aff, s, &r2, &pm2);
+					const double t2 = Threshold2(f, pm2);
+					if (r2 <= t2)
+						++sc.inliers;
+					sc.cost += s.w * ((r2 < t2) ? r2 : t2);
+				}
 			}
 			return sc;
 		}
@@ -619,18 +636,22 @@ namespace CameraModel
 
 		// Local optimisation + model choice from a start model (the RANSAC winner, or a competing layer's model): refine,
 		// build the support set, then the complexity-penalised ladder. Every layer goes through this one function.
-		ChosenModel ChooseModel(const Field& f, const Config& c, const Params& start, bool earlyExit, ModelType maxModel, int irls)
+		ChosenModel ChooseModel(const Field& f, const Config& c, const Params& start, bool earlyExit, ModelType maxModel, int irls,
+			std::vector<Sample>* refineScratch = nullptr, std::vector<Sample>* wbufScratch = nullptr, std::vector<uint8_t>* supportScratch = nullptr)
 		{
 			Params w = start;
 			if (!earlyExit)
-				Refine(f, f.s, w, irls);          // the early-exit winner (refined H0) is already refined
-			std::vector<Sample> wbuf;
+				Refine(f, f.s, w, irls, refineScratch);          // the early-exit winner (refined H0) is already refined
+			std::vector<Sample> localWbuf;
+			std::vector<Sample>& wbuf = wbufScratch ? *wbufScratch : localWbuf;
 			BuildWeighted(f, f.s, w, wbuf);
 			if (static_cast<int>(wbuf.size()) < 1)
 				wbuf = f.s;
 
 			// Support set of the winner (for the cost comparison) and its quadrant mass.
-			std::vector<uint8_t> support(f.s.size(), 0);
+			std::vector<uint8_t> localSupport;
+			std::vector<uint8_t>& support = supportScratch ? *supportScratch : localSupport;
+			support.assign(f.s.size(), 0);
 			double tiny = 0;
 			const bool wAff = AffineRow(w);
 			for (size_t i = 0; i < f.s.size(); ++i)
@@ -725,7 +746,7 @@ namespace CameraModel
 				p.type = ty;
 				if (IsDegenerate(p, f.pic))
 					continue;
-				Refine(f, f.s, p, irls);
+				Refine(f, f.s, p, irls, refineScratch);
 				if (IsDegenerate(p, f.pic))
 					continue;
 				const double cost = supportCost(p);
@@ -768,7 +789,7 @@ namespace CameraModel
 					lp.type = lowerTy;
 					if (!IsDegenerate(lp, f.pic))
 					{
-						Refine(f, f.s, lp, irls);
+						Refine(f, f.s, lp, irls, refineScratch);
 						if (!IsDegenerate(lp, f.pic))
 						{
 							const double costLower = supportCost(lp);
@@ -819,7 +840,7 @@ namespace CameraModel
 								fp.type = fty;
 								if (!IsDegenerate(fp, f.pic))
 								{
-									Refine(f, f.s, fp, irls);
+									Refine(f, f.s, fp, irls, refineScratch);
 									if (!IsDegenerate(fp, f.pic))
 									{
 										bestSim = fp;
@@ -850,9 +871,11 @@ namespace CameraModel
 		// Camfix R2: 1.4826 x the median absolute deviation of the residual components (x and y pooled, source px) of the samples around
 		// the winner: within 3 x its current threshold (9 x Threshold2, as the floor-cost gate), so a floor that is too tight cannot truncate
 		// the scale it measures, while a second motion far from the winner stays out. 0 when fewer than 8 samples. Deterministic.
-		inline double RobustResidualScale(const Field& f, const Params& model)
+		inline double RobustResidualScale(const Field& f, const Params& model, std::vector<double>* rScratch = nullptr)
 		{
-			std::vector<double> r;
+			std::vector<double> localR;
+			std::vector<double>& r = rScratch ? *rScratch : localR;
+			r.clear();
 			r.reserve(f.s.size() * 2);
 			const bool aff = AffineRow(model);
 			for (size_t i = 0; i < f.s.size(); ++i)
@@ -868,8 +891,10 @@ namespace CameraModel
 			}
 			if (r.size() < 16)
 				return 0.0;
-			const double med = RobustStats::Median(r, RobustStats::MedianRule::Upper);
-			return RobustStats::MadSigma(RobustStats::MadAbout(r, med, RobustStats::MedianRule::Upper));
+			const double med = RobustStats::MedianInPlace(r, RobustStats::MedianRule::Upper);
+			for (size_t i = 0; i < r.size(); ++i)
+				r[i] = std::fabs(r[i] - med);
+			return RobustStats::MadSigma(RobustStats::MedianInPlace(r, RobustStats::MedianRule::Upper));
 		}
 
 		struct Cand
@@ -883,7 +908,7 @@ namespace CameraModel
 
 		void BuildCand(const Field& f, const Config& c, const PairInput& in, int cellsTotal, const Params& model, Cand& cd)
 		{
-			std::vector<uint8_t> inl(f.s.size(), 0);
+			cd.inl.assign(f.s.size(), 0);
 			double inlierMass = 0, resSq = 0;
 			int inlierCount = 0;
 			const bool mAff = AffineRow(model);
@@ -893,7 +918,7 @@ namespace CameraModel
 				ResidualSq(model, mAff, f.s[i], &r2, &pm2);
 				if (r2 <= Threshold2(f, pm2))
 				{
-					inl[i] = 1;
+					cd.inl[i] = 1;
 					++inlierCount;
 					inlierMass += f.s[i].w;
 					resSq += f.s[i].w * r2;
@@ -917,7 +942,7 @@ namespace CameraModel
 				sg.precision = 1.0 / (1.0 + q * q);
 			}
 			sg.coverage = std::min(1.0, 1.5 * static_cast<double>(f.cellsWithSample) / cellsTotal);
-			sg.conditioning = InliersSpreadConditioning(f, inl);
+			sg.conditioning = InliersSpreadConditioning(f, cd.inl);
 
 			// Engine agreement.
 			if (in.haveEngineGlobal && std::isfinite(in.engineGx) && std::isfinite(in.engineGy))
@@ -932,7 +957,6 @@ namespace CameraModel
 				sg.haveEngine = true;
 			}
 			cd.model = model;
-			cd.inl.swap(inl);
 			cd.inlierMass = inlierMass;
 			cd.inlierCount = inlierCount;
 			cd.rawShare = rawShare;
@@ -1199,7 +1223,9 @@ namespace CameraModel
 			// Backward check.
 			if (in.bwdX != nullptr && in.bwdY != nullptr && in.bwdTrust != nullptr)
 			{
-				std::vector<Sample> bs;
+				std::vector<Sample>& bs = F.m_scratchSplitA;
+				bs.clear();
+				bs.reserve(f.s.size());
 				double bTrust = 0;
 				for (size_t i = 0; i < f.s.size(); ++i)
 				{
@@ -1235,7 +1261,7 @@ namespace CameraModel
 						const double bShare = bTrust > 0 ? inMass / bTrust : 0.0;
 						double devTerm = 0.0;
 						Params B = inv;
-						if (Refine(f, bs, B, 1))
+						if (Refine(f, bs, B, 1, &F.m_scratchRefineBuf))
 						{
 							// GEM-136 AMEND-2: a composition that cannot be normalised fails the inverse check (devTerm stays 0, so
 							// sg.inverse is 0 and the record's reason is InverseMismatch: counted and shown like any refusal).
@@ -1415,7 +1441,7 @@ namespace CameraModel
 			{
 				++count;
 				Params h0r = *h0;
-				Refine(f, f.s, h0r, 3);
+				Refine(f, f.s, h0r, 3, &F.m_scratchRefineBuf);
 				const Score s0 = ScoreOn(f, h0r, nullptr, 0);
 				consider(h0r, s0);
 				// H1 below is scored first for the early-exit comparison.
@@ -1501,7 +1527,8 @@ namespace CameraModel
 
 				// Stage 2: the best stage2Best by stage-1 score are scored on all samples.
 				const int nb2 = std::min(std::max(1, c.stage2Best), static_cast<int>(hyps.size()));
-				std::vector<uint8_t> taken(hyps.size(), 0);
+				std::vector<uint8_t>& taken = F.m_scratchZero;
+				taken.assign(hyps.size(), 0);
 				for (int k = 0; k < nb2; ++k)
 				{
 					int bi = -1;
@@ -1525,7 +1552,8 @@ namespace CameraModel
 			}
 
 			// ---- Local optimisation + model choice (layer A: the RANSAC winner) ----
-			const ChosenModel chA = ChooseModel(f, c, winner, earlyExit, maxModel, irls);
+			const ChosenModel chA = ChooseModel(f, c, winner, earlyExit, maxModel, irls,
+				&F.m_scratchRefineBuf, &F.m_scratchSplitA, &F.m_scratchZero);
 			if (!chA.ok)
 			{
 				rec.reason = Reason::Degenerate;
@@ -1544,7 +1572,7 @@ namespace CameraModel
 				bool raised = false;
 				for (int pass = 0; pass < 3; ++pass)   // the gate widens with the scale; 3 passes settle it
 				{
-					const double robust = RobustResidualScale(f, chA.model);
+					const double robust = RobustResidualScale(f, chA.model, &F.m_scratchDomR2);
 					if (!(robust > f.prec * 1.05))
 						break;
 					f.prec = robust;
@@ -1561,7 +1589,7 @@ namespace CameraModel
 					// settling; 11 pairs confident 2.9-11.6 px off): the floor stays and the winner is counted under it again.
 					Params refined = chA.model;
 					// A refine that fails proves nothing about the winner under the raised gate: treated as moved (the floor stays).
-					const bool refinedOk = Refine(f, f.s, refined, std::max(1, irls));
+					const bool refinedOk = Refine(f, f.s, refined, std::max(1, irls), &F.m_scratchRefineBuf);
 					const double movedPx = MaxCornerDifference(refined, chA.model, f.pic) * f.diag;
 					const double fitPrecPx = c.absThresholdSigmas * f.prec *
 						std::sqrt(static_cast<double>(ParamCount(chA.model.type)) / std::max(1, cdA.inlierCount));
@@ -1720,7 +1748,7 @@ namespace CameraModel
 				if (haveBest)
 				{
 					Params q = bestP;
-					if (Refine(f, f.s, q, 2))
+					if (Refine(f, f.s, q, 2, &F.m_scratchRefineBuf))
 					{
 						int sup, ov;
 						evalCand(q, &sup, &ov);
@@ -1845,7 +1873,7 @@ namespace CameraModel
 					if (xB > 0)
 					{
 						Params q = xP;
-						if (!bendOnly && Refine(f, f.s, q, 2))
+						if (!bendOnly && Refine(f, f.s, q, 2, &F.m_scratchRefineBuf))
 						{
 							int a = 0;
 							const int b = exclusive(q, &a);
@@ -2122,7 +2150,8 @@ namespace CameraModel
 				}
 				if (ci == 1)
 				{
-					const ChosenModel chB = ChooseModel(f, c, bestP, false, maxModel, irls);
+					const ChosenModel chB = ChooseModel(f, c, bestP, false, maxModel, irls,
+						&F.m_scratchRefineBuf, &F.m_scratchSplitA, &F.m_scratchZero);
 					if (chB.ok)
 					{
 						BuildCand(f, c, in, cellsTotal, chB.model, cdB);
@@ -2550,10 +2579,9 @@ namespace CameraModel
 				oi.label = bd->label.data();
 				oi.precisionPx = f.prec;
 				oi.seed = seed;
-				std::vector<uint8_t> ids;
-				rec.objects = F.m_objects.Update(oi, oc, ids);
-				if (ids.size() == nb)
-					bd->objectId = ids;
+				rec.objects = F.m_objects.Update(oi, oc, bd->objectId);
+				if (bd->objectId.size() != nb)
+					bd->objectId.assign(nb, 0);
 			}
 			rec.blocks = bd;
 		}
