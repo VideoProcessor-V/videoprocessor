@@ -610,6 +610,7 @@ public:
 						gOut.tdDeltaTex = outDelta;
 						gOut.tdMapsTex = outMaps;
 						gOut.lumaCellWeightsTex = outLw;
+						gOut.lumaCellDiagCTex = outDiagC;
 						gOut.readbackCellDiagnostics = false;
 
 						pl_dispatch_reset_frame(ctx.dispatch);
@@ -741,6 +742,7 @@ public:
 						if (reuseOn)
 						{
 							cIn.lumaCellWeightsTex = outLw;
+							cIn.lumaCellDiagCTex = outDiagC;
 							cIn.lumaRefRoles = kRoles;
 							cIn.lumaActiveRefCount = 2;
 						}
