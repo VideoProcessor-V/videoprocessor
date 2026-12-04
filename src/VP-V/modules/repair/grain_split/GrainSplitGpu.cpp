@@ -1441,7 +1441,7 @@ if (p.x < GS_W && p.y < GS_H) {
 				};
 				struct PassTextCache
 				{
-					static constexpr size_t kCap = 16;
+					enum : size_t { kCap = 16 };
 					std::mutex mutex;
 					std::array<CacheEntry, kCap> entries;
 					size_t count = 0;
