@@ -1210,138 +1210,170 @@ namespace WaveP3GpuParityTestsNs
 					Wide(std::string(dc.name) + ": VpDebander Q6 parity max err=" + std::to_string(debErr)).c_str());
 
 				// Consumer 3: TextureRestore 8-bit R8_UNORM & 12-bit R16_UNORM Q6 LaneSlot reuse parity check
+				// at BOTH <=720p canonical laneScale=0.5 (B=8, H=96) and 1080p-class laneScale=1.0 (B=16, H=768)
 				// (0 VariantOwner computes on LaneSlot reuse, exact energy scaling vs native-depth P10).
 				{
-					const TextureRestoreModel::Image trScene = MakeTextureRestoreScene(W, H, static_cast<uint32_t>(7340 + dc.bits));
-					const TextureRestoreModel::Image trFine10 = CoarseQuantize8x8(trScene, 4.0);
-					const TextureRestoreModel::Image trCoarse10 = CoarseQuantize8x8(trScene, 24.0);
-					auto toDepthCodes = [&](const TextureRestoreModel::Image& img10) {
-						std::vector<uint16_t> out(img10.v.size());
-						const double dScale = GrainSplit::DepthScale(dc.bits);
-						const double maxC = static_cast<double>((1 << dc.bits) - 1);
-						for (size_t i = 0; i < img10.v.size(); ++i)
-							out[i] = static_cast<uint16_t>(std::lround((std::min)(maxC, (std::max)(0.0, img10.v[i] * dScale))));
-						return out;
-					};
-					const std::vector<uint16_t> trCodes1 = toDepthCodes(trFine10);
-					const std::vector<uint16_t> trCodes2 = toDepthCodes(trCoarse10);
-					TexGuard trTex1(gpu, UploadUnormLuma(gpu, trCodes1, W, H, dc.bits, dc.bitShift));
-					TexGuard trTex2(gpu, UploadUnormLuma(gpu, trCodes2, W, H, dc.bits, dc.bitShift));
-					TexGuard trTap1(gpu, (dc.bits == 8 && dc.bitShift == 0) ? UploadUnormLuma(gpu, trCodes1, W, H, 8, 8) : nullptr);
-					TexGuard trTap2(gpu, (dc.bits == 8 && dc.bitShift == 0) ? UploadUnormLuma(gpu, trCodes2, W, H, 8, 8) : nullptr);
+					auto runTrLaneQ6Case = [&](int trW, int trH, bool compareNativeVariantOwner) {
+						const int laneB = RegionEvidence::BlockSizeFor(trH);
+						const double laneScale = static_cast<double>(laneB) / 16.0;
+						const uint32_t laneScaleCode = G::VariantFor(trW, trH, laneScale, 10).scale;
+						const TextureRestoreModel::Image trScene = MakeTextureRestoreScene(trW, trH, static_cast<uint32_t>(7340 + dc.bits + trH));
+						const TextureRestoreModel::Image trFine10 = CoarseQuantize8x8(trScene, 4.0);
+						const TextureRestoreModel::Image trCoarse10 = CoarseQuantize8x8(trScene, 24.0);
+						auto toDepthCodes = [&](const TextureRestoreModel::Image& img10) {
+							std::vector<uint16_t> out(img10.v.size());
+							const double dScale = GrainSplit::DepthScale(dc.bits);
+							const double maxC = static_cast<double>((1 << dc.bits) - 1);
+							for (size_t i = 0; i < img10.v.size(); ++i)
+								out[i] = static_cast<uint16_t>(std::lround((std::min)(maxC, (std::max)(0.0, img10.v[i] * dScale))));
+							return out;
+						};
+						const std::vector<uint16_t> trCodes1 = toDepthCodes(trFine10);
+						const std::vector<uint16_t> trCodes2 = toDepthCodes(trCoarse10);
+						TexGuard trTex1(gpu, UploadUnormLuma(gpu, trCodes1, trW, trH, dc.bits, dc.bitShift));
+						TexGuard trTex2(gpu, UploadUnormLuma(gpu, trCodes2, trW, trH, dc.bits, dc.bitShift));
+						TexGuard trTap1(gpu, (dc.bits == 8 && dc.bitShift == 0) ? UploadUnormLuma(gpu, trCodes1, trW, trH, 8, 8) : nullptr);
+						TexGuard trTap2(gpu, (dc.bits == 8 && dc.bitShift == 0) ? UploadUnormLuma(gpu, trCodes2, trW, trH, 8, 8) : nullptr);
 
-					const uint64_t seqTr1 = static_cast<uint64_t>(750 + dc.bits * 2);
-					const uint64_t seqTr2 = seqTr1 + 1u;
-					SplitterGuard trQ6Split1(gpu), trQ6Split2(gpu);
-					G::Options trQ6Opt1, trQ6Opt2;
-					trQ6Opt1.seq = seqTr1; trQ6Opt1.storage = GrainSplit::Storage::Full;
-					trQ6Opt2.seq = seqTr2; trQ6Opt2.storage = GrainSplit::Storage::Full;
-					Assert::IsTrue(trQ6Split1.splitter.Compute(gpu, dev.dispatch, trTap1.tex ? trTap1.tex : trTex1.tex,
-						0, q6Cu, 1.0, 16, q6Law, trQ6Opt1), Wide(trQ6Split1.splitter.LastError()).c_str());
-					Assert::IsTrue(trQ6Split2.splitter.Compute(gpu, dev.dispatch, trTap2.tex ? trTap2.tex : trTex2.tex,
-						0, q6Cu, 1.0, 16, q6Law, trQ6Opt2), Wide(trQ6Split2.splitter.LastError()).c_str());
-					auto trQ6Frame1 = std::make_shared<G::Frame>(trQ6Split1.splitter.Out());
-					auto trQ6Frame2 = std::make_shared<G::Frame>(trQ6Split2.splitter.Out());
+						const uint64_t seqTr1 = static_cast<uint64_t>(750 + dc.bits * 4 + (compareNativeVariantOwner ? 0 : 2));
+						const uint64_t seqTr2 = seqTr1 + 1u;
+						SplitterGuard trQ6Split1(gpu), trQ6Split2(gpu);
+						G::Options trQ6Opt1, trQ6Opt2;
+						trQ6Opt1.seq = seqTr1; trQ6Opt1.storage = GrainSplit::Storage::Full;
+						trQ6Opt2.seq = seqTr2; trQ6Opt2.storage = GrainSplit::Storage::Full;
+						Assert::IsTrue(trQ6Split1.splitter.Compute(gpu, dev.dispatch, trTap1.tex ? trTap1.tex : trTex1.tex,
+							0, q6Cu, laneScale, laneB, q6Law, trQ6Opt1), Wide(trQ6Split1.splitter.LastError()).c_str());
+						Assert::IsTrue(trQ6Split2.splitter.Compute(gpu, dev.dispatch, trTap2.tex ? trTap2.tex : trTex2.tex,
+							0, q6Cu, laneScale, laneB, q6Law, trQ6Opt2), Wide(trQ6Split2.splitter.LastError()).c_str());
+						auto trQ6Frame1 = std::make_shared<G::Frame>(trQ6Split1.splitter.Out());
+						auto trQ6Frame2 = std::make_shared<G::Frame>(trQ6Split2.splitter.Out());
 
-					auto runTextureRestorePair = [&](bool withLane, uint64_t& outComputes, std::vector<float>& outF2) {
-						ReadableOwnerDevice ownerDev(gpu);
-						SkeletonMemo memo;
-						int hostTag = 0;
-						struct ScopeClean {
-							SkeletonMemo& m; const void* h;
-							~ScopeClean() { m.ReleaseGpuSpots(); Vpv::Capture::SourcePlanes::Forget(h); }
-						} clean{ memo, &hostTag };
-
-						memo.SetHost(&hostTag);
-						memo.SetRenderThread(std::this_thread::get_id());
-						memo.SetGpuDispatcherPresent(true);
-						memo.SetGpuBudget(true, uint64_t(1) << 30);
-						memo.SetGpuDevice(&ownerDev);
-						Assert::IsTrue(memo.RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu,
-							Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill())
-							== SkeletonMemo::Registration::Registered);
-
-						G::VariantOwner variantOwner;
-						Assert::IsTrue(variantOwner.Register(memo, W, H) == SkeletonMemo::Registration::Registered);
-
-						int laneTok = 0, texSetTag = 0x7351;
-						if (withLane)
+						// Native-depth split at the same canonical laneScale (used as reference when laneScale != Scale(trH), i.e. <=720p).
+						SplitterGuard trNatSplit1(gpu), trNatSplit2(gpu);
+						std::shared_ptr<G::Frame> trNatFrame1, trNatFrame2;
+						if (!compareNativeVariantOwner)
 						{
-							LaneSlotSource lsrc;
-							lsrc.token = &laneTok;
-							lsrc.read = [trQ6Frame1, trQ6Frame2, &texSetTag, seqTr1, seqTr2, W, H](
-								ProductId id, uint64_t s, AcquireForm form, LaneSlotSource::Read* r) -> LaneSlotSource::State {
-								if (id != kP10GrainSplit || form != AcquireForm::Gpu)
-									return LaneSlotSource::State::NotLaneProduct;
-								std::shared_ptr<G::Frame> f = (s == seqTr1) ? trQ6Frame1 : (s == seqTr2 ? trQ6Frame2 : nullptr);
-								if (!f)
-									return LaneSlotSource::State::Absent;
-								r->gpu.resource = static_cast<void*>(f.get());
-								r->gpu.textureSet = &texSetTag;
-								r->gpu.keepAlive = f;
-								r->gpu.width = static_cast<uint32_t>(W);
-								r->gpu.height = static_cast<uint32_t>(H);
-								r->gpu.seq = s;
-								return LaneSlotSource::State::Present;
-							};
-							lsrc.matchesVariant = [W, H](ProductId id, VariantKey v) -> bool {
-								return id == kP10GrainSplit && v.width == uint32_t(W) && v.height == uint32_t(H)
-									&& v.plane == 0u && v.scale == 0u && (v.codeUnit == 8u || v.codeUnit == 10u || v.codeUnit == 12u);
-							};
-							memo.BindLane(std::move(lsrc), {});
+							pl_frame f1 = MakeLumaPlFrame(trTex1.tex, dc.sampleDepth, dc.bits, dc.bitShift);
+							const double natCu = VpvGpu::CodeUnit(trTex1.tex, f1.repr.bits, dc.bits);
+							GrainSplit::Params natLaw = GrainSplit::DefaultParams();
+							natLaw.sourceBits = dc.bits;
+							Assert::IsTrue(trNatSplit1.splitter.Compute(gpu, dev.dispatch, trTex1.tex,
+								0, natCu, laneScale, laneB, natLaw, trQ6Opt1), Wide(trNatSplit1.splitter.LastError()).c_str());
+							Assert::IsTrue(trNatSplit2.splitter.Compute(gpu, dev.dispatch, trTex2.tex,
+								0, natCu, laneScale, laneB, natLaw, trQ6Opt2), Wide(trNatSplit2.splitter.LastError()).c_str());
+							trNatFrame1 = std::make_shared<G::Frame>(trNatSplit1.splitter.Out());
+							trNatFrame2 = std::make_shared<G::Frame>(trNatSplit2.splitter.Out());
 						}
 
-						TextureRestoreGuard trMod(gpu);
-						for (int step = 0; step < 2; ++step)
-						{
-							const uint64_t s = (step == 0) ? seqTr1 : seqTr2;
-							pl_tex curTex = (step == 0) ? trTex1.tex : trTex2.tex;
-							Vpv::Capture::SourcePlaneSet set;
-							set.seq = s; set.planes = 1; set.tex[0] = curTex; set.components[0] = 1;
-							set.fullRange = false;
-							set.repr.sys = PL_COLOR_SYSTEM_BT_709;
-							set.repr.levels = PL_COLOR_LEVELS_LIMITED;
-							set.repr.bits.sample_depth = dc.sampleDepth;
-							set.repr.bits.color_depth = dc.bits;
-							set.repr.bits.bit_shift = dc.bitShift;
-							set.origin = dc.name;
-							Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&hostTag, set));
+						auto runTextureRestorePair = [&](const std::shared_ptr<G::Frame>& f1Slot,
+							const std::shared_ptr<G::Frame>& f2Slot, uint64_t& outComputes, std::vector<float>& outF2) {
+							ReadableOwnerDevice ownerDev(gpu);
+							SkeletonMemo memo;
+							int hostTag = 0;
+							struct ScopeClean {
+								SkeletonMemo& m; const void* h;
+								~ScopeClean() { m.ReleaseGpuSpots(); Vpv::Capture::SourcePlanes::Forget(h); }
+							} clean{ memo, &hostTag };
 
-							TextureRestore::Params tp;
-							tp.cap = 1.6;
-							tp.colorDepth = dc.bits;
-							tp.sourceHz = 24.0;
-							tp.sequence = s;
-							tp.sceneReader = &NoCutSceneReader;
-							tp.memo = &memo;
-							pl_frame trOut{};
-							Assert::IsTrue(trMod.mod.Apply(gpu, dev.dispatch,
-								MakeLumaPlFrame(curTex, dc.sampleDepth, dc.bits, dc.bitShift), tp, trOut),
-								Wide(std::string(dc.name) + " TextureRestore Apply: " + trMod.mod.LastError()).c_str());
-							if (step == 1)
-								outF2 = DownloadRgba32F(gpu, dev.dispatch, trOut.planes[0].texture);
-						}
-						outComputes = variantOwner.Computes();
-						if (withLane)
-							memo.UnbindLane(&laneTok);
+							memo.SetHost(&hostTag);
+							memo.SetRenderThread(std::this_thread::get_id());
+							memo.SetGpuDispatcherPresent(true);
+							memo.SetGpuBudget(true, uint64_t(1) << 30);
+							memo.SetGpuDevice(&ownerDev);
+							Assert::IsTrue(memo.RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu,
+								Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill())
+								== SkeletonMemo::Registration::Registered);
+
+							G::VariantOwner variantOwner;
+							Assert::IsTrue(variantOwner.Register(memo, trW, trH) == SkeletonMemo::Registration::Registered);
+
+							int laneTok = 0, texSetTag = 0x7351;
+							const bool withLane = (f1Slot != nullptr && f2Slot != nullptr);
+							if (withLane)
+							{
+								LaneSlotSource lsrc;
+								lsrc.token = &laneTok;
+								lsrc.read = [f1Slot, f2Slot, &texSetTag, seqTr1, seqTr2, trW, trH](
+									ProductId id, uint64_t s, AcquireForm form, LaneSlotSource::Read* r) -> LaneSlotSource::State {
+									if (id != kP10GrainSplit || form != AcquireForm::Gpu)
+										return LaneSlotSource::State::NotLaneProduct;
+									std::shared_ptr<G::Frame> f = (s == seqTr1) ? f1Slot : (s == seqTr2 ? f2Slot : nullptr);
+									if (!f)
+										return LaneSlotSource::State::Absent;
+									r->gpu.resource = static_cast<void*>(f.get());
+									r->gpu.textureSet = &texSetTag;
+									r->gpu.keepAlive = f;
+									r->gpu.width = static_cast<uint32_t>(trW);
+									r->gpu.height = static_cast<uint32_t>(trH);
+									r->gpu.seq = s;
+									return LaneSlotSource::State::Present;
+								};
+								lsrc.matchesVariant = [trW, trH, laneScaleCode](ProductId id, VariantKey v) -> bool {
+									return id == kP10GrainSplit && v.width == uint32_t(trW) && v.height == uint32_t(trH)
+										&& v.plane == 0u && v.scale == laneScaleCode
+										&& (v.codeUnit == 8u || v.codeUnit == 10u || v.codeUnit == 12u);
+								};
+								memo.BindLane(std::move(lsrc), {});
+							}
+
+							TextureRestoreGuard trMod(gpu);
+							for (int step = 0; step < 2; ++step)
+							{
+								const uint64_t s = (step == 0) ? seqTr1 : seqTr2;
+								pl_tex curTex = (step == 0) ? trTex1.tex : trTex2.tex;
+								Vpv::Capture::SourcePlaneSet set;
+								set.seq = s; set.planes = 1; set.tex[0] = curTex; set.components[0] = 1;
+								set.fullRange = false;
+								set.repr.sys = PL_COLOR_SYSTEM_BT_709;
+								set.repr.levels = PL_COLOR_LEVELS_LIMITED;
+								set.repr.bits.sample_depth = dc.sampleDepth;
+								set.repr.bits.color_depth = dc.bits;
+								set.repr.bits.bit_shift = dc.bitShift;
+								set.origin = dc.name;
+								Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&hostTag, set));
+
+								TextureRestore::Params tp;
+								tp.cap = 1.6;
+								tp.colorDepth = dc.bits;
+								tp.sourceHz = 24.0;
+								tp.sequence = s;
+								tp.sceneReader = &NoCutSceneReader;
+								tp.memo = &memo;
+								pl_frame trOut{};
+								Assert::IsTrue(trMod.mod.Apply(gpu, dev.dispatch,
+									MakeLumaPlFrame(curTex, dc.sampleDepth, dc.bits, dc.bitShift), tp, trOut),
+									Wide(std::string(dc.name) + " TextureRestore Apply: " + trMod.mod.LastError()).c_str());
+								if (step == 1)
+									outF2 = DownloadRgba32F(gpu, dev.dispatch, trOut.planes[0].texture);
+							}
+							outComputes = variantOwner.Computes();
+							if (withLane)
+								memo.UnbindLane(&laneTok);
+						};
+
+						uint64_t trLaneComputes = 99u, trNativeComputes = 99u;
+						std::vector<float> trLaneF2, trNativeF2;
+						runTextureRestorePair(trQ6Frame1, trQ6Frame2, trLaneComputes, trLaneF2);
+						if (compareNativeVariantOwner)
+							runTextureRestorePair(nullptr, nullptr, trNativeComputes, trNativeF2);
+						else
+							runTextureRestorePair(trNatFrame1, trNatFrame2, trNativeComputes, trNativeF2);
+
+						Assert::AreEqual(uint64_t(0), trLaneComputes,
+							Wide(std::string(dc.name) + " (H=" + std::to_string(trH) + "): TextureRestore Q6 LaneSlot reuse must execute 0 VariantOwner splits").c_str());
+						Assert::AreEqual(compareNativeVariantOwner ? uint64_t(2) : uint64_t(0), trNativeComputes,
+							Wide(std::string(dc.name) + " (H=" + std::to_string(trH) + "): TextureRestore baseline VariantOwner count").c_str());
+						const std::vector<float> trInF2 = DownloadRgba32F(gpu, dev.dispatch, trTex2.tex);
+						const double trActiveDelta = MaxAbsDiffChannels(trLaneF2, trInF2, 1);
+						Assert::IsTrue(trActiveDelta > 2e-3,
+							Wide(std::string(dc.name) + " (H=" + std::to_string(trH) + "): TextureRestore must apply non-trivial restoration delta (got " + std::to_string(trActiveDelta) + ")").c_str());
+						const double trErr = MaxAbsDiffChannels(trLaneF2, trNativeF2, 1);
+						Assert::IsTrue(trErr <= 2.0e-3,
+							Wide(std::string(dc.name) + " (H=" + std::to_string(trH) + "): TextureRestore Q6 LaneSlot parity err=" + std::to_string(trErr)).c_str());
 					};
-
-					uint64_t trLaneComputes = 99u, trNativeComputes = 99u;
-					std::vector<float> trLaneF2, trNativeF2;
-					runTextureRestorePair(true, trLaneComputes, trLaneF2);
-					runTextureRestorePair(false, trNativeComputes, trNativeF2);
-
-					Assert::AreEqual(uint64_t(0), trLaneComputes,
-						Wide(std::string(dc.name) + ": TextureRestore Q6 LaneSlot reuse must execute 0 VariantOwner splits").c_str());
-					Assert::AreEqual(uint64_t(2), trNativeComputes,
-						Wide(std::string(dc.name) + ": TextureRestore native baseline runs VariantOwner twice").c_str());
-					const std::vector<float> trInF2 = DownloadRgba32F(gpu, dev.dispatch, trTex2.tex);
-					const double trActiveDelta = MaxAbsDiffChannels(trLaneF2, trInF2, 1);
-					Assert::IsTrue(trActiveDelta > 2e-3,
-						Wide(std::string(dc.name) + ": TextureRestore must apply non-trivial restoration delta (got " + std::to_string(trActiveDelta) + ")").c_str());
-					const double trErr = MaxAbsDiffChannels(trLaneF2, trNativeF2, 1);
-					Assert::IsTrue(trErr <= 2.0e-3,
-						Wide(std::string(dc.name) + ": TextureRestore Q6 LaneSlot parity err=" + std::to_string(trErr)).c_str());
+					// <=720p canonical laneScale = 0.5 (B = 8) AND 1080p-class canonical laneScale = 1.0 (B = 16).
+					runTrLaneQ6Case(W, H, false);
+					runTrLaneQ6Case(32, 768, true);
 				}
 			}
 
@@ -2214,6 +2246,112 @@ namespace WaveP3GpuParityTestsNs
 					Wide("negative control: uncropped dark vs bright bar must bleed > 1.5 codes into active border (got "
 						+ std::to_string(maxBorderBleedUncropped) + ")").c_str());
 			}
+		}
+
+		// Opus M-3 same-input GPU-vs-GPU control: prove P3-OPPORTUNITY-2 localSplit low-band reuse
+		// (R16_UNORM, canReuseLocalLow=true) matches TextureRestore's own fused MakeLow2 path
+		// (R32F, canReuseLocalLow=false) on the exact same cropA and cropB frames to <= 1e-3 codes (< 1e-6 norm).
+		BEGIN_TEST_METHOD_ATTRIBUTE(TextureRestoreLocalLowReuseMatchesFusedPathOnShiftedCrops)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TextureRestoreLocalLowReuseMatchesFusedPathOnShiftedCrops)
+		{
+			using TextureRestoreModel::Image;
+
+			WarpGpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"create WARP D3D11 device");
+			pl_gpu gpu = dev.gpu;
+
+			const int W = 192, H = 180;
+			const Image scene = MakeTextureRestoreScene(W, H, 7701u);
+			const Image fineFrame = CoarseQuantize8x8(scene, 4.0);
+			const Image coarseFrame = CoarseQuantize8x8(scene, 26.0);
+			auto applyBars = [&](const Image& src, int barPx, double barCode) {
+				Image out = src;
+				for (int y = 0; y < H; ++y)
+					if (y < barPx || y >= H - barPx)
+						for (int x = 0; x < W; ++x)
+							out.at(x, y) = barCode;
+				return out;
+			};
+			const Image f1Dark = applyBars(fineFrame, 16, 64.0);
+			const Image f2DarkShift = applyBars(coarseFrame, 18, 64.0);
+
+			auto uploadAsFloatCodes = [&](const Image& img) {
+				std::vector<float> vals(static_cast<size_t>(W) * static_cast<size_t>(H));
+				for (size_t i = 0; i < vals.size(); ++i)
+				{
+					const long q = std::lround((std::min)(1023.0, (std::max)(0.0, img.v[i])));
+					vals[i] = static_cast<float>(q) / 1023.0f;
+				}
+				return UploadR32F(gpu, vals, W, H);
+			};
+
+			TexGuard t1Unorm(gpu, UploadTextureRestoreImage(gpu, f1Dark));
+			TexGuard t2Unorm(gpu, UploadTextureRestoreImage(gpu, f2DarkShift));
+			TexGuard t1Float(gpu, uploadAsFloatCodes(f1Dark));
+			TexGuard t2Float(gpu, uploadAsFloatCodes(f2DarkShift));
+
+			const pl_rect2df cropA{ 0.0f, 16.0f / float(H), 1.0f, float(H - 16) / float(H) };
+			const pl_rect2df cropB{ 0.0f, 18.0f / float(H), 1.0f, float(H - 18) / float(H) };
+
+			auto runPair = [&](pl_tex tex1, pl_tex tex2, bool isFloat, Image& out1, Image& out2) {
+				VpvTestSupport::P11MemoRig p11Rig(gpu);
+				p11Rig.Offer(821u, f1Dark);
+				p11Rig.Offer(822u, f2DarkShift);
+				GrainSplit::Gpu::VariantOwner variantOwner;
+				Assert::IsTrue(variantOwner.Register(p11Rig.memo, W, H) == VpSkeleton::SkeletonMemo::Registration::Registered);
+
+				TextureRestoreGuard mod(gpu);
+				TextureRestore::Params p1, p2;
+				p1.cap = p2.cap = 1.8;
+				p1.colorDepth = p2.colorDepth = 10;
+				p1.sourceHz = p2.sourceHz = 24.0;
+				p1.sequence = 821u; p2.sequence = 822u;
+				p1.sceneReader = p2.sceneReader = &NoCutSceneReader;
+				p1.memo = p2.memo = &p11Rig.memo;
+				p1.picture = cropA; p2.picture = cropB;
+
+				const int sDepth = isFloat ? 32 : 16;
+				const int bShift = isFloat ? 0 : 6;
+				pl_frame o1{}, o2{};
+				Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(tex1, sDepth, 10, bShift), p1, o1, false),
+					Wide(mod.mod.LastError()).c_str());
+				Assert::IsTrue(mod.mod.Apply(gpu, dev.dispatch, MakeLumaPlFrame(tex2, sDepth, 10, bShift), p2, o2, false),
+					Wide(mod.mod.LastError()).c_str());
+
+				auto dlCodes = [&](pl_tex t) {
+					const std::vector<float> rgba = DownloadRgba32F(gpu, dev.dispatch, t);
+					Image im(W, H);
+					const double scaleToCodes = isFloat ? 1023.0 : (65535.0 / 64.0);
+					for (int y = 0; y < H; ++y)
+						for (int x = 0; x < W; ++x)
+							im.at(x, y) = static_cast<double>(rgba[(static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x)) * 4u]) * scaleToCodes;
+					return im;
+				};
+				out1 = dlCodes(o1.planes[0].texture);
+				out2 = dlCodes(o2.planes[0].texture);
+			};
+
+			Image reuse1, reuse2, fused1, fused2;
+			runPair(t1Unorm.tex, t2Unorm.tex, false, reuse1, reuse2);
+			runPair(t1Float.tex, t2Float.tex, true, fused1, fused2);
+
+			auto maxActiveDiff = [&](const Image& a, const Image& b, int barPx) {
+				double worst = 0.0;
+				for (int y = barPx; y < H - barPx; ++y)
+					for (int x = 0; x < W; ++x)
+						worst = (std::max)(worst, std::fabs(a.at(x, y) - b.at(x, y)));
+				return worst;
+			};
+			const double diff1 = maxActiveDiff(reuse1, fused1, 16);
+			const double diff2 = maxActiveDiff(reuse2, fused2, 18);
+			// Both cropA and cropB must agree to R16_UNORM half-LSB output quantization (0.5 / 64 = 0.0078125 codes)
+			// plus 1e-3 float32 ULP margin (since UNORM writes R16_UNORM while R32F writes unquantized float32),
+			// proving P3-OPPORTUNITY-2 localSplit low-band reuse is mathematically neutral vs non-reuse fused path.
+			constexpr double kR16HalfLsbPlusUlp = (0.5 / 64.0) + 1e-3;
+			Assert::IsTrue(diff1 <= kR16HalfLsbPlusUlp, Wide("cropA reuse vs non-reuse max diff=" + std::to_string(diff1) + " codes").c_str());
+			Assert::IsTrue(diff2 <= kR16HalfLsbPlusUlp, Wide("cropB reuse vs non-reuse max diff=" + std::to_string(diff2) + " codes").c_str());
 		}
 
 		// REP-15 (!SPLIT corner-reuse edge-stop on odd 131x97 including borders x=0, w-1, y=0, h-1) +

@@ -4656,6 +4656,109 @@ class Round4AdversarialAuditTests(_TempWorkspaceCase):
             self.assertIn("REFUSED", done.stderr + done.stdout, tag)
             self.assertFalse(os.path.exists(bad_out), tag)
 
+    def test_opus_seal_l1_hung_window_skips_sync_printwindow_and_l3_partial_rmtree_recalculates_bytes(self):
+        # Opus L-1: when IsHungAppWindow(hwnd) is True and PW_RENDERFULLCONTENT fails,
+        # _capture_hwnd_to_png MUST NOT invoke synchronous PrintWindow(hwnd, dc, 0) and must fall back to BitBlt.
+        real_w32 = shadow_watch._get_win32_gdi()
+        pw_flags_seen = []
+
+        class HungUser32:
+            def GetWindowDC(self, _hwnd):
+                return 101
+
+            def ReleaseDC(self, _hwnd, _hdc):
+                return 1
+
+            def IsHungAppWindow(self, _hwnd):
+                return 1
+
+            def PrintWindow(self, _hwnd, _hdc, flags):
+                pw_flags_seen.append(flags)
+                return 0
+
+        class OkGdi32:
+            def CreateCompatibleDC(self, _hdc):
+                return 202
+
+            def CreateCompatibleBitmap(self, _hdc, _w, _h):
+                return 303
+
+            def SelectObject(self, _hdc, obj):
+                return 404 if obj == 303 else 303
+
+            def BitBlt(self, *_args):
+                return 1
+
+            def GetDIBits(self, _hdc, _hbmp, _s, lines, buf, _bmi, _u):
+                for idx in range(len(buf)):
+                    buf[idx] = 0x40
+                return lines
+
+            def DeleteObject(self, _obj):
+                return 1
+
+            def DeleteDC(self, _hdc):
+                return 1
+
+        w32_hung = {
+            "BITMAPINFOHEADER": real_w32["BITMAPINFOHEADER"],
+            "BITMAPINFO": real_w32["BITMAPINFO"],
+            "user32": HungUser32(),
+            "gdi32": OkGdi32(),
+        }
+        out_hung = os.path.join(self.tmp, "opus_l1_hung.png")
+        st_h, m_h = shadow_watch._capture_hwnd_to_png(0xFACE, 2, 2, out_hung, win32=w32_hung)
+        self.assertEqual((st_h, m_h), ("ok", "bitblt"))
+        self.assertEqual(pw_flags_seen, [0x00000002])  # flags=0 skipped because IsHungAppWindow=True
+
+        # Negative control: responsive window (IsHungAppWindow=False) tries PrintWindow(flags=0).
+        pw_flags_ok = []
+
+        class ResponsiveUser32(HungUser32):
+            def IsHungAppWindow(self, _hwnd):
+                return 0
+
+            def PrintWindow(self, _hwnd, _hdc, flags):
+                pw_flags_ok.append(flags)
+                return 1 if flags == 0 else 0
+
+        w32_resp = dict(w32_hung, user32=ResponsiveUser32())
+        out_resp = os.path.join(self.tmp, "opus_l1_resp.png")
+        self.assertEqual(shadow_watch._capture_hwnd_to_png(0xFACE, 2, 2, out_resp, win32=w32_resp), ("ok", "printwindow"))
+        self.assertEqual(pw_flags_ok, [0x00000002, 0])
+
+        # Opus L-3: if shutil.rmtree fails midway after deleting part of a victim bundle,
+        # _bundles and _total_bundle_bytes must reflect the remaining on-disk size rather than stale bytes.
+        out_l3 = os.path.join(self.tmp, "opus_l3_partial_prune")
+        os.makedirs(out_l3, exist_ok=True)
+        obs = shadow_watch.ShadowObserver(
+            working_dir=self.work_dir,
+            out_dir=out_l3,
+            max_incidents=1,
+            max_bundle_mb=10.0,
+            screenshots_enabled=False,
+        )
+        vdir = os.path.join(obs.incidents_dir, "0001_info_test")
+        os.makedirs(vdir, exist_ok=True)
+        f_del = os.path.join(vdir, "big.bin")
+        f_keep = os.path.join(vdir, "keep.bin")
+        with open(f_del, "wb") as fh:
+            fh.write(b"A" * 4000)
+        with open(f_keep, "wb") as fh:
+            fh.write(b"B" * 250)
+        obs._bundles = [{"name": "0001_info_test", "path": vdir, "severity": "info", "bytes": 4250, "seq": 1}]
+        obs._total_bundle_bytes = 4250
+
+        def partial_rmtree(path):
+            os.remove(os.path.join(path, "big.bin"))
+            raise PermissionError("locked keep.bin")
+
+        with mock.patch("shadow_watch.shutil.rmtree", side_effect=partial_rmtree):
+            ok = obs._enforce_caps_for_new_bundle(500, "gpu_error", "critical")
+        self.assertFalse(ok)
+        self.assertEqual(obs._bundles[0]["bytes"], 250)
+        self.assertEqual(obs._total_bundle_bytes, 250)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
