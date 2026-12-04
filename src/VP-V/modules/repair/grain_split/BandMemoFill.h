@@ -125,15 +125,86 @@ namespace Vpv
 				c->lastDeclined.store(false, std::memory_order_release);
 			}
 
+			// REP-05: Shared-memory tiled across (64x4 tile, 16x16 workgroup) and down (16x64 tile, 16x16 workgroup)
+			// passes reusing BandFromBase::GlslFromTaps (`VPU_BAND_FROM_BASE_R`, `vpu_band_from_base_w(k)`) in exact -R..R order.
+			inline const char* TiledAcrossHeaderGlsl()
+			{
+				return "#define BM_TW 64\n"
+					"#define BM_TH 4\n"
+					"#define BM_SW (BM_TW + 2 * VPU_BAND_FROM_BASE_R)\n"
+					"shared float bm_sr[BM_TH * BM_SW];\n";
+			}
+
+			inline const char* TiledAcrossBodyGlsl()
+			{
+				return R"GLSL(
+uint li = gl_LocalInvocationIndex;
+ivec2 size = imageSize(bm_out);
+ivec2 hi = textureSize(bm_src, 0) - ivec2(1);
+ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(BM_TW, BM_TH);
+for (uint i = li; i < uint(BM_TH * BM_SW); i += 256u) {
+    int r = int(i / uint(BM_SW)), c = int(i % uint(BM_SW));
+    ivec2 sq = clamp(ivec2(org.x - VPU_BAND_FROM_BASE_R + c, org.y + r), ivec2(0), hi);
+    bm_sr[i] = texelFetch(bm_src, sq, 0).r;
+}
+barrier();
+int lx = int(li & 63u), ly = int(li >> 6u);
+ivec2 q = org + ivec2(lx, ly);
+if (q.x < size.x && q.y < size.y) {
+    int c0 = ly * BM_SW + lx + VPU_BAND_FROM_BASE_R;
+    float acc = 0.0;
+    for (int k = -VPU_BAND_FROM_BASE_R; k <= VPU_BAND_FROM_BASE_R; k++)
+        acc += vpu_band_from_base_w(k) * bm_sr[c0 + k];
+    imageStore(bm_out, q, vec4(acc, 0.0, 0.0, 1.0));
+}
+)GLSL";
+			}
+
+			inline const char* TiledDownHeaderGlsl()
+			{
+				return "#define BM_TC 16\n"
+					"#define BM_TR 64\n"
+					"#define BM_SH (BM_TR + 2 * VPU_BAND_FROM_BASE_R)\n"
+					"shared float bm_sc[BM_SH * BM_TC];\n";
+			}
+
+			inline const char* TiledDownBodyGlsl()
+			{
+				return R"GLSL(
+uint li = gl_LocalInvocationIndex;
+ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+ivec2 size = imageSize(bm_out);
+ivec2 hi = textureSize(bm_src, 0) - ivec2(1);
+ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(BM_TC, BM_TR);
+for (uint i = li; i < uint(BM_SH * BM_TC); i += 256u) {
+    int r = int(i / uint(BM_TC)), c = int(i % uint(BM_TC));
+    ivec2 sq = clamp(ivec2(org.x + c, org.y - VPU_BAND_FROM_BASE_R + r), ivec2(0), hi);
+    bm_sc[i] = texelFetch(bm_src, sq, 0).r;
+}
+barrier();
+for (int s = 0; s < BM_TR / 16; s++) {
+    int ry = lid.y + 16 * s;
+    ivec2 q = org + ivec2(lid.x, ry);
+    if (q.x < size.x && q.y < size.y) {
+        float acc = 0.0;
+        for (int k = -VPU_BAND_FROM_BASE_R; k <= VPU_BAND_FROM_BASE_R; k++)
+            acc += vpu_band_from_base_w(k) * bm_sc[(ry + VPU_BAND_FROM_BASE_R + k) * BM_TC + lid.x];
+        imageStore(bm_out, q, vec4(acc, 0.0, 0.0, 1.0));
+    }
+}
+)GLSL";
+			}
+
 			// One compute pass: `body` over `in` (sampled, clamp, nearest) into `dst` (storage r32f).
-			inline bool BandPass(const VpSkeleton::OwnerFillRequest& req, pl_tex in, pl_tex dst, const std::string& header, const char* body, const char* name)
+			inline bool BandPass(const VpSkeleton::OwnerFillRequest& req, pl_tex in, pl_tex dst, const std::string& header, const char* body, const char* name,
+				int groupsX, int groupsY, size_t shmem = 0)
 			{
 				const pl_shader_desc desc[2] = {
 					VpvGpu::Sampled("bm_src", in),
 					VpvGpu::Storage("bm_out", dst)
 				};
 				return VpvGpu::Pass(static_cast<pl_dispatch>(req.gpu->Dispatch()), name, header, body,
-					desc, 2, nullptr, 0, (dst->params.w + 15) / 16, (dst->params.h + 15) / 16, 0);
+					desc, 2, nullptr, 0, groupsX, groupsY, shmem);
 			}
 		}
 
@@ -199,9 +270,27 @@ namespace Vpv
 					return Detail::Decline(out, c, why);
 				const pl_tex mid = static_cast<pl_tex>(scratch.resource);
 				const pl_tex dst = static_cast<pl_tex>(out.gpu.resource);
-				const std::string header = VpUnit::BandMemo::GlslOf(key);
-				if (!Detail::BandPass(req, in, mid, header, VpUnit::BandMemo::AcrossBodyGlsl(), "VP-V band memo across")
-					|| !Detail::BandPass(req, mid, dst, header, VpUnit::BandMemo::DownBodyGlsl(), "VP-V band memo down"))
+				const std::vector<double> taps = VpUnit::BandMemo::TapsOf(key);
+				const int radius = static_cast<int>(taps.size() / 2);
+				const std::string baseHeader = VpUnit::BandFromBase::GlslFromTaps(taps);
+				const uint64_t maxShmem = req.gpu->MaxSharedMemory();
+				const uint64_t acrossCap = maxShmem / (sizeof(float) * 4u);
+				const bool useTiledAcross = (radius >= 1 && acrossCap > 64u && uint64_t(radius) <= (acrossCap - 64u) / 2u);
+				const uint64_t downCap = maxShmem / (sizeof(float) * 16u);
+				const bool useTiledDown = (radius >= 1 && downCap > 64u && uint64_t(radius) <= (downCap - 64u) / 2u);
+				const bool okAcross = useTiledAcross
+					? Detail::BandPass(req, in, mid, baseHeader + Detail::TiledAcrossHeaderGlsl(), Detail::TiledAcrossBodyGlsl(),
+						"VP-V band memo across", (mid->params.w + 63) / 64, (mid->params.h + 3) / 4,
+						sizeof(float) * 4u * static_cast<size_t>(64 + 2 * radius))
+					: Detail::BandPass(req, in, mid, baseHeader, VpUnit::BandMemo::AcrossBodyGlsl(),
+						"VP-V band memo across", (mid->params.w + 15) / 16, (mid->params.h + 15) / 16, 0);
+				const bool okDown = okAcross && (useTiledDown
+					? Detail::BandPass(req, mid, dst, baseHeader + Detail::TiledDownHeaderGlsl(), Detail::TiledDownBodyGlsl(),
+						"VP-V band memo down", (dst->params.w + 15) / 16, (dst->params.h + 63) / 64,
+						sizeof(float) * 16u * static_cast<size_t>(64 + 2 * radius))
+					: Detail::BandPass(req, mid, dst, baseHeader, VpUnit::BandMemo::DownBodyGlsl(),
+						"VP-V band memo down", (dst->params.w + 15) / 16, (dst->params.h + 15) / 16, 0));
+				if (!okDown)
 				{
 					out.gpu = VpSkeleton::GpuMemoHandle();
 					return Detail::Decline(out, c, "shader or dispatch failed");

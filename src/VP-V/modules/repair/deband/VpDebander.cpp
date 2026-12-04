@@ -143,29 +143,41 @@ if (p.x < sz.x && p.y < sz.y) {
     float m = v_max_comp(abs(base - avg));
     float w = 1.0 - smoothstep(0.6 * thr_local, thr_local, m);
 #else
-    vec4 s1 = texture(src, po1 * inv);
-    vec4 s2 = texture(src, po2 * inv);
-    vec4 s3 = texture(src, pq1 * inv);
-    vec4 s4 = texture(src, pq2 * inv);
     vec4 center = c;
-    // W4-6.1 (T1#1): symmetric opposite-pair edge-stopped cross check (BBAND) with exact bilinear-footprint
-    // texelFetch guard so sub-texel linear fetches across a sharp step cannot blend under thr_local.
+    // W4-6.1 (T1#1) + REP-15: symmetric opposite-pair edge-stopped cross check (BBAND) with exact bilinear-footprint
+    // texelFetch guard, reusing the already-fetched corners for fp32 bilinear s1..s4 (eliminates 4 redundant texture() fetches).
     ivec2 src_hi = textureSize(src, 0) - ivec2(1);
     float foot_o = 0.0, foot_q = 0.0;
+    vec4 s[4];
     {
         vec2 pts[4] = vec2[4](po1, po2, pq1, pq2);
         for (int ti = 0; ti < 4; ++ti) {
-            vec2 fp = pts[ti] - vec2(0.5);
-            ivec2 i0 = clamp(ivec2(floor(fp)), ivec2(0), src_hi);
-            vec2 fr = clamp(fp - floor(fp), vec2(0.0), vec2(1.0));
-            ivec2 i1 = clamp(i0 + ivec2(greaterThan(fr, vec2(1e-4))), ivec2(0), src_hi);
-            float fd = v_max_comp(abs(texelFetch(src, i0, 0) - center));
-            if (i1.x != i0.x) fd = max(fd, v_max_comp(abs(texelFetch(src, ivec2(i1.x, i0.y), 0) - center)));
-            if (i1.y != i0.y) fd = max(fd, v_max_comp(abs(texelFetch(src, ivec2(i0.x, i1.y), 0) - center)));
-            if (i1.x != i0.x && i1.y != i0.y) fd = max(fd, v_max_comp(abs(texelFetch(src, i1, 0) - center)));
+            vec2 fp = clamp(pts[ti] - vec2(0.5), vec2(0.0), vec2(src_hi));
+            ivec2 i0 = ivec2(floor(fp));
+            vec2 fr = fp - vec2(i0);
+            ivec2 i1 = min(i0 + ivec2(greaterThan(fr, vec2(1e-4))), src_hi);
+            vec4 c00 = texelFetch(src, i0, 0);
+            float fd = v_max_comp(abs(c00 - center));
+            vec4 c10 = c00;
+            if (i1.x != i0.x) {
+                c10 = texelFetch(src, ivec2(i1.x, i0.y), 0);
+                fd = max(fd, v_max_comp(abs(c10 - center)));
+            }
+            vec4 c01 = c00;
+            if (i1.y != i0.y) {
+                c01 = texelFetch(src, ivec2(i0.x, i1.y), 0);
+                fd = max(fd, v_max_comp(abs(c01 - center)));
+            }
+            vec4 c11 = (i1.x != i0.x) ? c10 : c01;
+            if (i1.x != i0.x && i1.y != i0.y) {
+                c11 = texelFetch(src, i1, 0);
+                fd = max(fd, v_max_comp(abs(c11 - center)));
+            }
+            s[ti] = mix(mix(c00, c10, fr.x), mix(c01, c11, fr.x), fr.y);
             if (ti < 2) foot_o = max(foot_o, fd); else foot_q = max(foot_q, fd);
         }
     }
+    vec4 s1 = s[0], s2 = s[1], s3 = s[2], s4 = s[3];
     float span_o = v_max_comp(abs(s1 - s2));
     float span_q = v_max_comp(abs(s3 - s4));
     float tap_o = max(v_max_comp(abs(s1 - center)), v_max_comp(abs(s2 - center)));
@@ -292,6 +304,130 @@ ivec2 q = ivec2(gl_GlobalInvocationID.xy);
 ivec2 size = imageSize(dst);
 if (q.x < size.x && q.y < size.y)
     imageStore(dst, q, vpu_band_from_base_down(src, q));
+)GLSL";
+		// REP-05: Shared-memory fused decimation + horizontal Gaussian (64x4 tile, 16x16 workgroup) and tiled vertical
+		// Gaussian (16x64 scalar / 8x32 vec4), preserving exact active_lo/active_hi clamp on full-res p and [0, hhi] on half-res q.
+		const char* const SPLIT_FUSED_H_HEADER_SCALAR = R"GLSL(
+#define DB_TW 64
+#define DB_TH 4
+#define DB_SW (DB_TW + 2 * VPU_BAND_FROM_BASE_R)
+shared float db_sr[DB_TH * DB_SW];
+)GLSL";
+		const char* const SPLIT_FUSED_H_BODY_SCALAR = R"GLSL(
+uint li = gl_LocalInvocationIndex;
+ivec2 size = imageSize(dst);
+ivec2 hhi = size - ivec2(1);
+ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(DB_TW, DB_TH);
+for (uint i = li; i < uint(DB_TH * DB_SW); i += 256u) {
+    int r = int(i / uint(DB_SW)), c = int(i % uint(DB_SW));
+    ivec2 sq = clamp(ivec2(org.x - VPU_BAND_FROM_BASE_R + c, org.y + r), ivec2(0), hhi);
+    ivec2 p = sq * 2;
+    float acc = texelFetch(src, clamp(p, active_lo, active_hi), 0).x +
+                texelFetch(src, clamp(p + ivec2(1, 0), active_lo, active_hi), 0).x +
+                texelFetch(src, clamp(p + ivec2(0, 1), active_lo, active_hi), 0).x +
+                texelFetch(src, clamp(p + ivec2(1, 1), active_lo, active_hi), 0).x;
+    db_sr[i] = 0.25 * acc;
+}
+barrier();
+int lx = int(li & 63u), ly = int(li >> 6u);
+ivec2 q = org + ivec2(lx, ly);
+if (q.x < size.x && q.y < size.y) {
+    int c0 = ly * DB_SW + lx + VPU_BAND_FROM_BASE_R;
+    float acc = 0.0;
+    for (int k = -VPU_BAND_FROM_BASE_R; k <= VPU_BAND_FROM_BASE_R; k++)
+        acc += vpu_band_from_base_w(k) * db_sr[c0 + k];
+    imageStore(dst, q, vec4(acc, 0.0, 0.0, 1.0));
+}
+)GLSL";
+		const char* const SPLIT_FUSED_H_HEADER_VEC4 = R"GLSL(
+#define DB_TW 64
+#define DB_TH 4
+#define DB_SW (DB_TW + 2 * VPU_BAND_FROM_BASE_R)
+shared vec4 db_sr[DB_TH * DB_SW];
+)GLSL";
+		const char* const SPLIT_FUSED_H_BODY_VEC4 = R"GLSL(
+uint li = gl_LocalInvocationIndex;
+ivec2 size = imageSize(dst);
+ivec2 hhi = size - ivec2(1);
+ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(DB_TW, DB_TH);
+for (uint i = li; i < uint(DB_TH * DB_SW); i += 256u) {
+    int r = int(i / uint(DB_SW)), c = int(i % uint(DB_SW));
+    ivec2 sq = clamp(ivec2(org.x - VPU_BAND_FROM_BASE_R + c, org.y + r), ivec2(0), hhi);
+    ivec2 p = sq * 2;
+    vec4 acc = texelFetch(src, clamp(p, active_lo, active_hi), 0) +
+               texelFetch(src, clamp(p + ivec2(1, 0), active_lo, active_hi), 0) +
+               texelFetch(src, clamp(p + ivec2(0, 1), active_lo, active_hi), 0) +
+               texelFetch(src, clamp(p + ivec2(1, 1), active_lo, active_hi), 0);
+    db_sr[i] = 0.25 * acc;
+}
+barrier();
+int lx = int(li & 63u), ly = int(li >> 6u);
+ivec2 q = org + ivec2(lx, ly);
+if (q.x < size.x && q.y < size.y) {
+    int c0 = ly * DB_SW + lx + VPU_BAND_FROM_BASE_R;
+    vec4 acc = vec4(0.0);
+    for (int k = -VPU_BAND_FROM_BASE_R; k <= VPU_BAND_FROM_BASE_R; k++)
+        acc += vpu_band_from_base_w(k) * db_sr[c0 + k];
+    imageStore(dst, q, acc);
+}
+)GLSL";
+		const char* const SPLIT_TILED_V_HEADER_SCALAR = R"GLSL(
+#define DB_TC 16
+#define DB_TR 64
+#define DB_SH (DB_TR + 2 * VPU_BAND_FROM_BASE_R)
+shared float db_sc[DB_SH * DB_TC];
+)GLSL";
+		const char* const SPLIT_TILED_V_BODY_SCALAR = R"GLSL(
+uint li = gl_LocalInvocationIndex;
+ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+ivec2 size = imageSize(dst);
+ivec2 hhi = textureSize(src, 0) - ivec2(1);
+ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(DB_TC, DB_TR);
+for (uint i = li; i < uint(DB_SH * DB_TC); i += 256u) {
+    int r = int(i / uint(DB_TC)), c = int(i % uint(DB_TC));
+    ivec2 sq = clamp(ivec2(org.x + c, org.y - VPU_BAND_FROM_BASE_R + r), ivec2(0), hhi);
+    db_sc[i] = texelFetch(src, sq, 0).x;
+}
+barrier();
+for (int s = 0; s < DB_TR / 16; s++) {
+    int ry = lid.y + 16 * s;
+    ivec2 q = org + ivec2(lid.x, ry);
+    if (q.x < size.x && q.y < size.y) {
+        float acc = 0.0;
+        for (int k = -VPU_BAND_FROM_BASE_R; k <= VPU_BAND_FROM_BASE_R; k++)
+            acc += vpu_band_from_base_w(k) * db_sc[(ry + VPU_BAND_FROM_BASE_R + k) * DB_TC + lid.x];
+        imageStore(dst, q, vec4(acc, 0.0, 0.0, 1.0));
+    }
+}
+)GLSL";
+		const char* const SPLIT_TILED_V_HEADER_VEC4 = R"GLSL(
+#define DB_TC 8
+#define DB_TR 32
+#define DB_SH (DB_TR + 2 * VPU_BAND_FROM_BASE_R)
+shared vec4 db_sc[DB_SH * DB_TC];
+)GLSL";
+		const char* const SPLIT_TILED_V_BODY_VEC4 = R"GLSL(
+uint li = gl_LocalInvocationIndex;
+ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+ivec2 size = imageSize(dst);
+ivec2 hhi = textureSize(src, 0) - ivec2(1);
+ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(DB_TC, DB_TR);
+for (uint i = li; i < uint(DB_SH * DB_TC); i += 128u) {
+    int r = int(i / uint(DB_TC)), c = int(i % uint(DB_TC));
+    ivec2 sq = clamp(ivec2(org.x + c, org.y - VPU_BAND_FROM_BASE_R + r), ivec2(0), hhi);
+    db_sc[i] = texelFetch(src, sq, 0);
+}
+barrier();
+for (int s = 0; s < DB_TR / 16; s++) {
+    int ry = lid.y + 16 * s;
+    ivec2 q = org + ivec2(lid.x, ry);
+    if (q.x < size.x && q.y < size.y) {
+        vec4 acc = vec4(0.0);
+        for (int k = -VPU_BAND_FROM_BASE_R; k <= VPU_BAND_FROM_BASE_R; k++)
+            acc += vpu_band_from_base_w(k) * db_sc[(ry + VPU_BAND_FROM_BASE_R + k) * DB_TC + lid.x];
+        imageStore(dst, q, acc);
+    }
+}
 )GLSL";
 		// Coarse per-block fallback contour tensor (O(N) prepass run only when P11 is absent: e.g., native RGB or P11 unavailable).
 		// Stores (jxx, jyy, jxy, 1.0) in codes^2 per tb x tb half-res block, matching P11 channel order and GrainModel::DebandSplit.
@@ -512,6 +648,7 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 		for (int p = 0; p < PL_MAX_PLANES; ++p)
 		{
 			cachedBandScale[p] = -1.0;
+			cachedBandRadius[p] = 0;
 			cachedBandWeights[p].clear();
 		}
 	}
@@ -531,16 +668,6 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 			const pl_tex_params tp = VpvGpu::MakeStorablePlaneParams(w, h, fmt);
 			return fmt && pl_tex_recreate(gpu, &tex, &tp);
 		};
-		if (!ensure(splitHalf[slot][plane], hw, hh, FloatFormat(gpu, n, false)) ||
-			!ensure(splitTmp[slot][plane], hw, hh, FloatFormat(gpu, n, false)) ||
-			!ensure(splitLow[slot][plane], hw, hh, FloatFormat(gpu, n, true)))
-		{
-			error = "no float texture for the grain split";
-			lastFailureError = error;
-			++failures;
-			return false;
-		}
-		const int gx = (hw + 15) / 16, gy = (hh + 15) / 16;
 		const int pIdx = (std::max)(0, (std::min)(plane, PL_MAX_PLANES - 1));
 		if (cachedBandScale[pIdx] != scale || cachedBandWeights[pIdx].empty())
 		{
@@ -552,10 +679,48 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 			key.sigmaPx = VpUnit::BandFromBase::kSigmaLow * scale;
 			key.law = VpUnit::BandMemo::Law::Low;
 			key.edge = VpUnit::BandFromBase::EdgeMode::Replicate;
-			cachedBandWeights[pIdx] = VpUnit::BandMemo::GlslOf(key);
+			const std::vector<double> taps = VpUnit::BandMemo::TapsOf(key);
+			cachedBandRadius[pIdx] = static_cast<int>(taps.size() / 2);
+			cachedBandWeights[pIdx] = VpUnit::BandFromBase::GlslFromTaps(taps);
 			cachedBandScale[pIdx] = scale;
 		}
-		static const std::string kEmptyHeader;
+		const int radius = cachedBandRadius[pIdx];
+		const bool scalar = (n == 1);
+		const size_t elemBytes = scalar ? sizeof(float) : (sizeof(float) * 4u);
+		const size_t vTc = scalar ? 16u : 8u;
+		const size_t vTr = scalar ? 64u : 32u;
+		const size_t maxShmem = gpu->glsl.max_shmem_size;
+		const size_t hRowCap = maxShmem / (elemBytes * 4u);
+		const size_t vColCap = maxShmem / (elemBytes * vTc);
+		const bool useShmem = radius >= 1
+			&& hRowCap > 64u && static_cast<size_t>(radius) <= (hRowCap - 64u) / 2u
+			&& vColCap > vTr && static_cast<size_t>(radius) <= (vColCap - vTr) / 2u;
+
+		if (useShmem)
+		{
+			if (splitHalf[slot][plane])
+				pl_tex_destroy(gpu, &splitHalf[slot][plane]);
+			if (!ensure(splitTmp[slot][plane], hw, hh, FloatFormat(gpu, n, false)) ||
+				!ensure(splitLow[slot][plane], hw, hh, FloatFormat(gpu, n, true)))
+			{
+				error = "no float texture for the grain split";
+				lastFailureError = error;
+				++failures;
+				return false;
+			}
+		}
+		else
+		{
+			if (!ensure(splitHalf[slot][plane], hw, hh, FloatFormat(gpu, n, false)) ||
+				!ensure(splitTmp[slot][plane], hw, hh, FloatFormat(gpu, n, false)) ||
+				!ensure(splitLow[slot][plane], hw, hh, FloatFormat(gpu, n, true)))
+			{
+				error = "no float texture for the grain split";
+				lastFailureError = error;
+				++failures;
+				return false;
+			}
+		}
 		const int ax0 = (std::max)(0, (std::min)(in->params.w - 1, static_cast<int>(std::floor(activeRect[0]))));
 		const int ay0 = (std::max)(0, (std::min)(in->params.h - 1, static_cast<int>(std::floor(activeRect[1]))));
 		const int ax1 = (std::max)(ax0, (std::min)(in->params.w - 1, static_cast<int>(std::ceil(activeRect[2])) - 1));
@@ -565,17 +730,52 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 		const pl_shader_var halfVars[2] = {
 			{ pl_var_ivec2("active_lo"), activeLo, true },
 			{ pl_var_ivec2("active_hi"), activeHi, true } };
-		const pl_shader_desc dh[2] = { Sampled("src", in, false), Storage("dst", splitHalf[slot][plane]) };
-		const pl_shader_desc dx[2] = { Sampled("src", splitHalf[slot][plane], false), Storage("dst", splitTmp[slot][plane]) };
-		const pl_shader_desc dy[2] = { Sampled("src", splitTmp[slot][plane], false), Storage("dst", splitLow[slot][plane]) };
-		if (!Pass(dispatch, "VideoProcessor deband: grain split (half)", kEmptyHeader, SPLIT_HALF_BODY, dh, 2, halfVars, 2, gx, gy) ||
-			!Pass(dispatch, "VideoProcessor deband: grain split (across)", cachedBandWeights[pIdx], SPLIT_H_BODY, dx, 2, nullptr, 0, gx, gy) ||
-			!Pass(dispatch, "VideoProcessor deband: grain split (down)", cachedBandWeights[pIdx], SPLIT_V_BODY, dy, 2, nullptr, 0, gx, gy))
+		if (useShmem)
 		{
-			error = "the grain split passes failed";
-			lastFailureError = error;
-			++failures;
-			return false;
+			const size_t shmemH = elemBytes * 4u * static_cast<size_t>(64 + 2 * radius);
+			const size_t shmemV = elemBytes * vTc * (vTr + 2u * static_cast<size_t>(radius));
+			const pl_shader_desc dx[2] = { Sampled("src", in, false), Storage("dst", splitTmp[slot][plane]) };
+			const pl_shader_desc dy[2] = { Sampled("src", splitTmp[slot][plane], false), Storage("dst", splitLow[slot][plane]) };
+			headerScratch = cachedBandWeights[pIdx];
+			headerScratch += scalar ? SPLIT_FUSED_H_HEADER_SCALAR : SPLIT_FUSED_H_HEADER_VEC4;
+			const bool okH = Pass(dispatch, "VideoProcessor deband: grain split (half + across)", headerScratch,
+				scalar ? SPLIT_FUSED_H_BODY_SCALAR : SPLIT_FUSED_H_BODY_VEC4, dx, 2, halfVars, 2,
+				(hw + 63) / 64, (hh + 3) / 4, shmemH, 16, 16);
+			bool okV = false;
+			if (okH)
+			{
+				headerScratch = cachedBandWeights[pIdx];
+				headerScratch += scalar ? SPLIT_TILED_V_HEADER_SCALAR : SPLIT_TILED_V_HEADER_VEC4;
+				okV = Pass(dispatch, "VideoProcessor deband: grain split (down)", headerScratch,
+					scalar ? SPLIT_TILED_V_BODY_SCALAR : SPLIT_TILED_V_BODY_VEC4, dy, 2, nullptr, 0,
+					(hw + static_cast<int>(vTc) - 1) / static_cast<int>(vTc),
+					(hh + static_cast<int>(vTr) - 1) / static_cast<int>(vTr),
+					shmemV, static_cast<int>(vTc), 16);
+			}
+			if (!okV)
+			{
+				error = "the grain split passes failed";
+				lastFailureError = error;
+				++failures;
+				return false;
+			}
+		}
+		else
+		{
+			const int gx = (hw + 15) / 16, gy = (hh + 15) / 16;
+			static const std::string kEmptyHeader;
+			const pl_shader_desc dh[2] = { Sampled("src", in, false), Storage("dst", splitHalf[slot][plane]) };
+			const pl_shader_desc dx[2] = { Sampled("src", splitHalf[slot][plane], false), Storage("dst", splitTmp[slot][plane]) };
+			const pl_shader_desc dy[2] = { Sampled("src", splitTmp[slot][plane], false), Storage("dst", splitLow[slot][plane]) };
+			if (!Pass(dispatch, "VideoProcessor deband: grain split (half)", kEmptyHeader, SPLIT_HALF_BODY, dh, 2, halfVars, 2, gx, gy) ||
+				!Pass(dispatch, "VideoProcessor deband: grain split (across)", cachedBandWeights[pIdx], SPLIT_H_BODY, dx, 2, nullptr, 0, gx, gy) ||
+				!Pass(dispatch, "VideoProcessor deband: grain split (down)", cachedBandWeights[pIdx], SPLIT_V_BODY, dy, 2, nullptr, 0, gx, gy))
+			{
+				error = "the grain split passes failed";
+				lastFailureError = error;
+				++failures;
+				return false;
+			}
 		}
 		splitLowOut = splitLow[slot][plane];
 		return true;
@@ -917,6 +1117,18 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 				{
 					const double planeCu = VpvGpu::CodeUnit(in, source.repr.bits, safeDepth);
 					const int expectedB = GrainSplit::Gpu::BlockFor(splitScale);
+					// P3-OPPORTUNITY-1b: allow depth-scaled reuse of uncropped Q6 LaneSlot P10 on 8/12-bit limited-range UNORM luma.
+					const bool unorm1 = (plane == 0 && in->params.format != nullptr
+						&& in->params.format->type == PL_FMT_UNORM && in->params.format->num_components == 1);
+					const int sampleDepth = (source.repr.bits.sample_depth > 0)
+						? source.repr.bits.sample_depth
+						: (unorm1 ? in->params.format->component_depth[0] : 0);
+					const int bitShift = source.repr.bits.bit_shift;
+					const bool q6DepthLayoutOk = unorm1 && source.repr.levels != PL_COLOR_LEVELS_FULL && (
+						(safeDepth == 12 && sampleDepth == 16 && bitShift == 4) ||
+						(safeDepth == 8 && ((sampleDepth == 16 && bitShift == 8) || (sampleDepth == 8 && bitShift == 0))));
+					constexpr double kLaneQ6CodeUnit = 64.0 / 65535.0;
+
 					auto tryAcquireP10 = [&](VpSkeleton::ProductId grainProd, const VpSkeleton::VariantKey& gKey, double candScale, int candB, int comp,
 						const char* prodName, VpSkeleton::AcquireResult& slotRes, const GrainSplit::Gpu::Frame*& outFrame, float& outCu) -> bool {
 						slotRes = params.memo->Acquire(grainProd, params.sequence, VpSkeleton::AcquireForm::Gpu, gKey);
@@ -929,6 +1141,14 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 								&& candidate->storage == GrainSplit::Storage::Compact
 								&& in->params.format != nullptr && in->params.format->type == PL_FMT_FLOAT);
 							if (fit == GrainSplit::Gpu::FitResult::Fits && !floatPlaneCompact)
+							{
+								outFrame = candidate;
+								outCu = static_cast<float>(candidate->codeUnit);
+								return true;
+							}
+							if (grainProd == VpSkeleton::kP10GrainSplit && slotRes.source == VpSkeleton::AcquireSource::LaneSlot
+								&& q6DepthLayoutOk && !floatPlaneCompact
+								&& GrainSplit::Gpu::CheckFit(candidate, w, h, candB, candScale, kLaneQ6CodeUnit, comp, params.sequence) == GrainSplit::Gpu::FitResult::Fits)
 							{
 								outFrame = candidate;
 								outCu = static_cast<float>(candidate->codeUnit);
@@ -963,17 +1183,48 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 					}
 					else if (semiPlanarCbCr)
 					{
-						// P010/P210 2-component CbCr plane: acquire both Cb (plane 1, comp 0) and Cr (plane 2, comp 1) from kP10cGrainSplitChroma.
-						const VpSkeleton::VariantKey cbKey = GrainSplit::Gpu::ChromaVariantFor(1, w, h, splitScale, params.colorDepth);
-						const VpSkeleton::VariantKey crKey = GrainSplit::Gpu::ChromaVariantFor(2, w, h, splitScale, params.colorDepth);
-						const bool cbOk = tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, cbKey, splitScale, expectedB, 0, "kP10cGrainSplitChroma(Cb)", memoGrain, p10Frame, p10Cu);
-						const bool crOk = cbOk && tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, crKey, splitScale, expectedB, 1, "kP10cGrainSplitChroma(Cr)", memoGrainCr, p10FrameCr, p10CuCr);
-						if (!crOk)
+						// P3-OPPORTUNITY-1c: try the packed semi-planar vec2 CbCr variant first (7 passes instead of 14);
+						// fall back cleanly to separate Cb (plane 1) + Cr (plane 2) acquires when pair variant is declined.
+						bool pairOk = false;
 						{
-							p10Frame = nullptr;
-							p10FrameCr = nullptr;
-							memoGrain = VpSkeleton::AcquireResult();
-							memoGrainCr = VpSkeleton::AcquireResult();
+							const VpSkeleton::VariantKey pairKey = GrainSplit::Gpu::ChromaPairVariantFor(w, h, splitScale, params.colorDepth);
+							VpSkeleton::AcquireResult pairRes = params.memo->Acquire(
+								VpSkeleton::kP10cGrainSplitChroma, params.sequence, VpSkeleton::AcquireForm::Gpu, pairKey);
+							if (pairRes.Ok() && pairRes.gpu.resource != nullptr)
+							{
+								const GrainSplit::Gpu::ChromaPairFrame* pair = GrainSplit::Gpu::ChromaPairFrameOf(pairRes);
+								const bool fitCb = pair != nullptr
+									&& GrainSplit::Gpu::CheckFit(&pair->cb, w, h, expectedB, splitScale, planeCu, 0, params.sequence) == GrainSplit::Gpu::FitResult::Fits;
+								const bool fitCr = pair != nullptr
+									&& GrainSplit::Gpu::CheckFit(&pair->cr, w, h, expectedB, splitScale, planeCu, 1, params.sequence) == GrainSplit::Gpu::FitResult::Fits;
+								const bool floatPlaneCompact = (pair != nullptr
+									&& (pair->cb.storage == GrainSplit::Storage::Compact || pair->cr.storage == GrainSplit::Storage::Compact)
+									&& in->params.format != nullptr && in->params.format->type == PL_FMT_FLOAT);
+								if (fitCb && fitCr && !floatPlaneCompact)
+								{
+									memoGrain = std::move(pairRes);
+									p10Frame = &pair->cb;
+									p10FrameCr = &pair->cr;
+									p10Cu = static_cast<float>(pair->cb.codeUnit);
+									p10CuCr = static_cast<float>(pair->cr.codeUnit);
+									pairOk = true;
+								}
+							}
+						}
+						if (!pairOk)
+						{
+							// Fallback: acquire separate Cb (plane 1, comp 0) and Cr (plane 2, comp 1) from kP10cGrainSplitChroma.
+							const VpSkeleton::VariantKey cbKey = GrainSplit::Gpu::ChromaVariantFor(1, w, h, splitScale, params.colorDepth);
+							const VpSkeleton::VariantKey crKey = GrainSplit::Gpu::ChromaVariantFor(2, w, h, splitScale, params.colorDepth);
+							const bool cbOk = tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, cbKey, splitScale, expectedB, 0, "kP10cGrainSplitChroma(Cb)", memoGrain, p10Frame, p10Cu);
+							const bool crOk = cbOk && tryAcquireP10(VpSkeleton::kP10cGrainSplitChroma, crKey, splitScale, expectedB, 1, "kP10cGrainSplitChroma(Cr)", memoGrainCr, p10FrameCr, p10CuCr);
+							if (!crOk)
+							{
+								p10Frame = nullptr;
+								p10FrameCr = nullptr;
+								memoGrain = VpSkeleton::AcquireResult();
+								memoGrainCr = VpSkeleton::AcquireResult();
+							}
 						}
 					}
 					else
