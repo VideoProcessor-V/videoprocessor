@@ -202,7 +202,7 @@ if (gv_li == 0u)
 
 		// REP-06a + P3-OPPORTUNITY-1b: crop-uniform variant of HeaderGlsl / kBodyGlsl so active-picture boundary
 		// shifts trigger 0 shader recompilations (uniform ivec4 gv_active_rect) and Q6 depth-scaled lane P10 reuse
-		// scales N_b cleanly via uniform float gv_n_scale ((q6Cu / cu)^2; 1.0 for native-depth splits).
+		// scales N_b cleanly via uniform float gv_n_scale (DepthScale(depth)^2; 1.0 for native-depth splits).
 		inline std::string HeaderGlslUniforms(const Gpu::Frame& f)
 		{
 			return Gpu::ViewGlsl(f.storage, f.codeUnit) + "#define GV_B " + std::to_string(f.B) + "\n#define GV_W " + std::to_string(f.w) +
@@ -347,10 +347,10 @@ if (gv_li == 0u)
 						(depth == 12 && compDepth == 16 && sampleDepth == 16 && bitShift == 4 && cu * DepthScale(12) == q6Cu) ||
 						(depth == 8 && compDepth == 16 && sampleDepth == 16 && bitShift == 8 && cu * DepthScale(8) == q6Cu) ||
 						(depth == 8 && compDepth == 8 && sampleDepth == 8 && bitShift == 0);
-					if (matchesTapLaw && cu > 0.0 && Gpu::CheckFit(gs, w, h, B, p10Scale, q6Cu, 0, req.seq) == Gpu::FitResult::Fits)
+					if (matchesTapLaw && Gpu::CheckFit(gs, w, h, B, p10Scale, q6Cu, 0, req.seq) == Gpu::FitResult::Fits)
 					{
-						const double scaleRatio = q6Cu / cu;
-						gvNScale = static_cast<float>(scaleRatio * scaleRatio);
+						const double ds = DepthScale(depth);
+						gvNScale = static_cast<float>(ds * ds);
 						fits = true;
 					}
 				}

@@ -1959,7 +1959,7 @@ if (p.x < GS_W && p.y < GS_H) {
 				f.storage = storage;
 				f.seq = options.seq;
 				f.version = GrainSplit::kUnitVersion;
-				f.low = options.keepLow ? low : nullptr;
+				f.low = nullptr;
 			};
 			stamp(outCb, out0A, out0B, blocks0, 0);
 			stamp(outCr, out1A, out1B, blocks1, 1);
@@ -1986,6 +1986,11 @@ if (p.x < GS_W && p.y < GS_H) {
 			if (options.scratch.Any())
 			{
 				m_error = "grain split pair: caller scratch not supported on ComputePair";
+				return false;
+			}
+			if (options.keepLow || options.targets.low != nullptr)
+			{
+				m_error = "grain split pair: keepLow / targets.low not supported on ComputePair";
 				return false;
 			}
 			const uint64_t maxShmem = uint64_t(gpu->glsl.max_shmem_size);
