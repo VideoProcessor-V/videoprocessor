@@ -6,13 +6,49 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <sstream>
+#include <utility>
 
 // WP-13: moved from LibplaceboVideoRenderer.cpp (RenderLocked's Stage 10 block, the hook-failure
 // scan after the render). Statement order and log text unchanged.
 namespace ExtendedRangeStage
 {
+	namespace
+	{
+		bool SameFloatBits(float a, float b)
+		{
+			return std::memcmp(&a, &b, sizeof(float)) == 0;
+		}
+
+		// Matches every field read by ExtendedRange::Describe() (ExtendedRange.cpp).
+		bool SameDescribeInputs(const ExtendedRange::Decision& a, const ExtendedRange::Decision& b)
+		{
+			if (a.reason != b.reason)
+				return false;
+			if (!a.Active())
+				return true;
+			return a.source.kind == b.source.kind &&
+				SameFloatBits(a.source.param, b.source.param) &&
+				a.output.kind == b.output.kind &&
+				SameFloatBits(a.output.param, b.output.param) &&
+				a.convertGamma == b.convertGamma &&
+				a.sourcePrimaries == b.sourcePrimaries &&
+				a.convertPrimaries == b.convertPrimaries &&
+				a.libplaceboMapsPrimaries == b.libplaceboMapsPrimaries &&
+				a.gamutClip == b.gamutClip &&
+				a.hdrPassthrough == b.hdrPassthrough &&
+				(a.lut != nullptr) == (b.lut != nullptr);
+		}
+
+		FallbackCatalog::BtbWtwClip BtbWtwClipKind(const ExtendedRange::Decision& d, bool mixClipsBtb)
+		{
+			return d.reason == ExtendedRange::Reason::HookFailed ? FallbackCatalog::BtbWtwClip::HookFailed :
+				d.reason == ExtendedRange::Reason::TemporalMix ? FallbackCatalog::BtbWtwClip::FrameMixing :
+				mixClipsBtb ? FallbackCatalog::BtbWtwClip::MixClipsBtb : FallbackCatalog::BtbWtwClip::None;
+		}
+	}
 	ExtendedRange::Settings SettingsFor(const Frame& frame)
 	{
 		ExtendedRange::Settings settings;
@@ -43,12 +79,17 @@ namespace ExtendedRangeStage
 		// carry's texture form (ExtendedRange.cpp).
 		ExtendedRange::Prepare(extended, hooks, sourceColor, targetColor, list, frame.singlePlaneRgb);
 		// Logged on any change of the description (a LUT attached, a mode change while active).
-		const std::string description = ExtendedRange::Describe(extended);
-		if (description != described && (frame.preserve || logged >= 0))
+		if (!hasDescribedDecision || !SameDescribeInputs(extended, lastDescribeDecision))
 		{
-			described = description;
+			cachedDescription = ExtendedRange::Describe(extended);
+			lastDescribeDecision = extended;
+			hasDescribedDecision = true;
+		}
+		if ((frame.preserve || logged >= 0) && cachedDescription != described)
+		{
+			described = cachedDescription;
 			logged = static_cast<int>(extended.reason);
-			DebugLog::Log("Extended range (BTB/WTW): %s", description.c_str());
+			DebugLog::Log("Extended range (BTB/WTW): %s", cachedDescription.c_str());
 		}
 		// Hunt 2 (08 #2): libplacebo's frame mixer linearises each frame with a clamp at 0 (no
 		// fork): mixed refreshes lose BTB, WTW is kept.
@@ -115,61 +156,85 @@ namespace ExtendedRangeStage
 
 	void Stage::PublishStatus(bool preserve)
 	{
-		const PassTimerHook::Hook* timers = nullptr;
+		const PassTimerHook::Hook* const timers = statusTimers.load(std::memory_order_acquire);
+		const FallbackCatalog::BtbWtwClip clipKind = BtbWtwClipKind(decision, mixClipsBtb);
+		const bool activeKept = preserve && slotRuns && clipKind == FallbackCatalog::BtbWtwClip::None && decision.Active();
+		bool costChanged = false;
+		if (activeKept && timers != nullptr)
 		{
-			std::lock_guard<std::mutex> guard(shownMutex);
-			timers = statusTimers;
+			const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+			if (now >= costNextSeconds)   // the readout is formatted at most once a second
+			{
+				costNextSeconds = now + 1.0;
+				const std::string fresh = MeasuredCost(*timers);
+				if (!fresh.empty() && fresh != costText)
+				{
+					costText = fresh;
+					costChanged = true;
+				}
+			}
+		}
+		if (statusPublishedValid && !costChanged &&
+			preserve == publishedPreserve &&
+			slotRuns == publishedSlotRuns &&
+			clipKind == publishedClip &&
+			decision.reason == publishedReason)
+		{
+			return;
 		}
 		std::string line;
 		if (preserve)   // off only on the Original pathway (ApplyOriginal): silent there
 		{
-			const FallbackCatalog::Decision clip = Fallback(true);
 			if (!slotRuns)
 				line = "off (colour.extended_range switched off in pipeline_slots_off)";
-			else if (clip.engaged)
-				line = clip.reason;
-			else if (!decision.Active())
-				line = std::string("not needed: ") + ExtendedRange::Describe(decision);
 			else
 			{
-				if (timers != nullptr)
-				{
-					const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-					if (now >= costNextSeconds)   // the readout is formatted at most once a second
-					{
-						costNextSeconds = now + 1.0;
-						const std::string fresh = MeasuredCost(*timers);
-						if (!fresh.empty())
-							costText = fresh;
-					}
-				}
-				line = "kept (" + (costText.empty() ? std::string("cost not measured yet") : costText) + ")";
+				const FallbackCatalog::Decision clip = Fallback(true);
+				if (clip.engaged)
+					line = clip.reason;
+				else if (!decision.Active())
+					line = std::string("not needed: ") + (hasDescribedDecision ? cachedDescription : ExtendedRange::Describe(decision));
+				else
+					line = "kept (" + (costText.empty() ? std::string("cost not measured yet") : costText) + ")";
 			}
 		}
+		statusPublishedValid = true;
+		publishedPreserve = preserve;
+		publishedSlotRuns = slotRuns;
+		publishedClip = clipKind;
+		publishedReason = decision.reason;
 		if (line != published)
 		{
-			published = line;
+			published = std::move(line);
 			std::lock_guard<std::mutex> guard(shownMutex);
-			shown = line;
+			shown = published;
 		}
 	}
 
 	std::string Stage::StatusShown(const PassTimerHook::Hook* timers) const
 	{
 		std::lock_guard<std::mutex> guard(shownMutex);
-		statusTimers = timers;
+		statusTimers.store(timers, std::memory_order_release);
 		return shown;
 	}
 
 	void Stage::Release()
 	{
 		hooks.Release();
+		hasDescribedDecision = false;
+		lastDescribeDecision = ExtendedRange::Decision{};
+		cachedDescription.clear();
+		statusPublishedValid = false;
+		publishedPreserve = false;
+		publishedSlotRuns = false;
+		publishedClip = FallbackCatalog::BtbWtwClip::None;
+		publishedReason = ExtendedRange::Reason::Off;
 		published.clear();
 		costText.clear();
 		costNextSeconds = 0.0;
 		std::lock_guard<std::mutex> guard(shownMutex);
 		shown.clear();
-		statusTimers = nullptr;
+		statusTimers.store(nullptr, std::memory_order_release);
 	}
 
 	void Stage::NoteDisabledHooks(const uint64_t* disabled, int count)
@@ -184,9 +249,6 @@ namespace ExtendedRangeStage
 
 	FallbackCatalog::Decision Stage::Fallback(bool preserveRequested) const
 	{
-		return FallbackCatalog::BtbWtw(preserveRequested && slotRuns,
-			decision.reason == ExtendedRange::Reason::HookFailed ? FallbackCatalog::BtbWtwClip::HookFailed :
-			decision.reason == ExtendedRange::Reason::TemporalMix ? FallbackCatalog::BtbWtwClip::FrameMixing :
-			mixClipsBtb ? FallbackCatalog::BtbWtwClip::MixClipsBtb : FallbackCatalog::BtbWtwClip::None);
+		return FallbackCatalog::BtbWtw(preserveRequested && slotRuns, BtbWtwClipKind(decision, mixClipsBtb));
 	}
 }

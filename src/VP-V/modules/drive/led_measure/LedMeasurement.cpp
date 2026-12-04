@@ -69,6 +69,7 @@ namespace LedDrive
 
 	AreaPeakAccumulator::AreaPeakAccumulator(int widthIn, int heightIn, double screenW, double screenH)
 		: width(std::max(0, widthIn)), height(std::max(0, heightIn)),
+		cachedScreenW(screenW), cachedScreenH(screenH),
 		grid(AreaPeakGrid(width, height, screenW, screenH))
 	{
 		if (width <= 0 || height <= 0) return;
@@ -404,9 +405,12 @@ namespace LedDrive
 			Slot& slot = *targets[j];
 			if (!slot.masked)
 			{
-				// From here this box row tracks its area per column.
-				slot.area.assign(static_cast<size_t>(width) + pad, 0.0);
+				// From here this box row tracks its area per column (COL-04: reuse capacity across rows/frames).
+				const size_t areaSize = static_cast<size_t>(width) + pad;
+				if (slot.area.size() != areaSize)
+					slot.area.resize(areaSize);
 				std::fill(slot.area.begin(), slot.area.begin() + width, slot.weight);
+				std::fill(slot.area.begin() + width, slot.area.end(), 0.0);
 				slot.masked = true;
 			}
 			const float w = static_cast<float>(weights[j]);
@@ -429,6 +433,33 @@ namespace LedDrive
 		Flush();
 		while (pendingBoxRow < grid.boxesY) Finish(pendingBoxRow++);
 		return best < 0.0 ? -1.0 : 16.0 + 219.0 * std::max(0.0, std::min(best, 1.0));
+	}
+
+	bool AreaPeakAccumulator::MatchesGeometry(int widthIn, int heightIn, double screenW, double screenH) const
+	{
+		return width > 0 && height > 0 &&
+			widthIn == width && heightIn == height &&
+			screenW == cachedScreenW && screenH == cachedScreenH;
+	}
+
+	void AreaPeakAccumulator::Reset()
+	{
+		for (Slot& slot : slots)
+		{
+			if (width > 0 && slot.values.size() >= static_cast<size_t>(width))
+				std::fill(slot.values.begin(), slot.values.begin() + width, 0.0f);
+			slot.weight = 0.0;
+			slot.masked = false;
+		}
+		for (int i = 0; i < MAX_PENDING; ++i)
+			pending[i] = nullptr;
+		pendingCount = 0;
+		pendingBoxRow2 = 0;
+		pendingShift = 0;
+		pendingTable = nullptr;
+		nextRow = 0;
+		pendingBoxRow = 0;
+		best = -1.0;
 	}
 
 	double HistogramPercentile(const uint32_t* histogram, uint32_t total, double percentile)

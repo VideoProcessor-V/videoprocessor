@@ -14,6 +14,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <limits>
 #include <string>
 
 namespace Cam16
@@ -438,6 +440,7 @@ namespace AppearanceStage
 		static const char* const mat[9] = { "apm_00", "apm_01", "apm_02", "apm_10", "apm_11", "apm_12", "apm_20", "apm_21", "apm_22" };
 		static const char* const inv[9] = { "apn_00", "apn_01", "apn_02", "apn_10", "apn_11", "apn_12", "apn_20", "apn_21", "apn_22" };
 		ParameterList p;
+		p.reserve(LutCacheKey::kParamCount);
 		AddSide(p, ref, u.reference);
 		AddSide(p, scr, u.screen);
 		p.push_back({ "apx_strength", u.strength });
@@ -515,9 +518,24 @@ namespace AppearanceStage
 		d.huntScale = HuntScale(in.trimApplied, in.trimSaturationGain, d.huntGain);
 		d.parameters = ShaderParameters(d.uniforms, in, d.huntScale);
 		d.active = d.uniforms.strength > 0.0f;
-		d.status = std::string("appearance on: ") + d.room.status
-			+ (ui.hasReferenceWhiteXyz ? (" (L11 whitepoint " + std::to_string(wpCct) + "K)") : "")
-			+ (in.screenWhiteMeasured ? "" : " (screen white not measured)");
+		static const char kStatusPrefix[] = "appearance on: ";
+		static const char kStatusUnmeasured[] = " (screen white not measured)";
+		char wpBuf[sizeof(" (L11 whitepoint K)") + std::numeric_limits<int>::digits10 + 2];
+		size_t wpChars = 0;
+		if (ui.hasReferenceWhiteXyz)
+		{
+			const int wpLen = std::snprintf(wpBuf, sizeof(wpBuf), " (L11 whitepoint %dK)", wpCct);
+			if (wpLen > 0)
+				wpChars = static_cast<size_t>(wpLen) < sizeof(wpBuf) ? static_cast<size_t>(wpLen) : sizeof(wpBuf) - 1u;
+		}
+		const size_t unmeasuredChars = in.screenWhiteMeasured ? 0u : (sizeof(kStatusUnmeasured) - 1u);
+		d.status.reserve((sizeof(kStatusPrefix) - 1u) + d.room.status.size() + wpChars + unmeasuredChars);
+		d.status.assign(kStatusPrefix, sizeof(kStatusPrefix) - 1u);
+		d.status.append(d.room.status);
+		if (wpChars > 0)
+			d.status.append(wpBuf, wpChars);
+		if (unmeasuredChars > 0)
+			d.status.append(kStatusUnmeasured, unmeasuredChars);
 		return d;
 	}
 }

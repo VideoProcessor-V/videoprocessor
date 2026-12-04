@@ -180,6 +180,25 @@ vec3 er_remainder_at(vec2 q)
 			return RESTORE_HEADER_4X4;
 		}
 
+		const char* LateGamutHeaderForRects(const pl_rect2df& carryRect, const pl_rect2df& outRect)
+		{
+			static const std::string kHeader1To1 = std::string(TRANSFER_GLSL) + RESTORE_HEADER_1TO1;
+			static const std::string kHeader2x2 = std::string(TRANSFER_GLSL) + RESTORE_HEADER_2X2;
+			static const std::string kHeader4x4 = std::string(TRANSFER_GLSL) + RESTORE_HEADER_4X4;
+			const char* const restoreHeader = RestoreHeaderForRects(carryRect, outRect);
+			if (restoreHeader == RESTORE_HEADER_1TO1)
+				return kHeader1To1.c_str();
+			if (restoreHeader == RESTORE_HEADER_2X2)
+				return kHeader2x2.c_str();
+			return kHeader4x4.c_str();
+		}
+
+		const std::string& CachedCarryOnePassBody()
+		{
+			static const std::string kBody = CarryOnePassBody();
+			return kBody;
+		}
+
 		const char* const RESTORE_BODY = R"GLSL(
 color.rgb += er_remainder_at(gl_FragCoord.xy);
 color.a = 1.0;
@@ -896,7 +915,7 @@ color.a = 1.0;
 			self->carryOnePassReason = CarryPassReason::OnePassFailed;
 		}
 		++self->carryTwoPassFrames;
-		const std::string remainderHeader = std::string("#define ER_REMAINDER 1\n") + TRANSFER_GLSL;
+		static const std::string kRemainderHeader = std::string("#define ER_REMAINDER 1\n") + TRANSFER_GLSL;
 		float srcBt[3], outBt[3];
 		Bt1886Constants(self->decision.source, srcBt);
 		Bt1886Constants(self->decision.output, outBt);
@@ -919,7 +938,7 @@ color.a = 1.0;
 				{ pl_var_vec3("er_out_bt"), outBt, true } };
 			pl_custom_shader custom{};
 			custom.description = pass == 0 ? "VP extended range: remainder" : "VP extended range: clipped picture";
-			custom.header = pass == 0 ? remainderHeader.c_str() : TRANSFER_GLSL;
+			custom.header = pass == 0 ? kRemainderHeader.c_str() : TRANSFER_GLSL;
 			custom.input = PL_SHADER_SIG_COLOR;
 			custom.output = PL_SHADER_SIG_COLOR;
 			custom.variables = variables;
@@ -974,7 +993,6 @@ color.a = 1.0;
 		out.desc.type = PL_DESC_STORAGE_IMG;
 		out.desc.access = PL_DESC_ACCESS_WRITEONLY;
 		out.binding.object = remainder;
-		const std::string body = CarryOnePassBody();
 		pl_custom_shader custom{};
 		custom.description = "VP extended range: clipped picture + remainder";
 		custom.header = TRANSFER_GLSL;
@@ -984,7 +1002,7 @@ color.a = 1.0;
 		custom.num_variables = 10;
 		custom.descriptors = &out;
 		custom.num_descriptors = 1;
-		custom.body = body.c_str();
+		custom.body = CachedCarryOnePassBody().c_str();
 		if (!pl_shader_sample_direct(sh, &src) || !pl_shader_custom(sh, &custom))
 		{
 			pl_dispatch_abort(params->dispatch, &sh);
@@ -1232,14 +1250,15 @@ color.a = 1.0;
 		const float outputKind = TransferKindValue(decision.output);
 		float outBt[3];
 		Bt1886Constants(decision.output, outBt);
-		std::string header;
+		const char* header = nullptr;
 		pl_shader_var variables[6];
 		pl_shader_desc descriptors[2]{};
 		int numVariables = 0, numDescriptors = 0;
 		variables[numVariables++] = { pl_var_vec4("er_out_rect"), outRect, true };
 		if (lutMode)
 		{
-			header = std::string(LUT_SLOPE_GLSL) + SCALED_AT_GLSL;
+			static const std::string kLutLateHeader = std::string(LUT_SLOPE_GLSL) + SCALED_AT_GLSL;
+			header = kLutLateHeader.c_str();
 			variables[numVariables++] = { pl_var_vec4("er_scaled_rect"), scaled, true };
 			variables[numVariables++] = { pl_var_vec3("er_lut_max"), lutMax, true };
 			pl_shader_desc& s = descriptors[numDescriptors++];
@@ -1257,7 +1276,7 @@ color.a = 1.0;
 		}
 		else
 		{
-			header = std::string(TRANSFER_GLSL) + RestoreHeaderForRects(carryRect, rect);
+			header = LateGamutHeaderForRects(carryRect, rect);
 			variables[numVariables++] = { pl_var_vec4("er_carry_rect"), carry, true };
 			variables[numVariables++] = { pl_var_float("er_out_kind"), &outputKind, true };
 			variables[numVariables++] = { pl_var_float("er_out_param"), &decision.output.param, true };
@@ -1272,7 +1291,7 @@ color.a = 1.0;
 		}
 		pl_custom_shader custom{};
 		custom.description = lutMode ? "VP extended range: late restore (LUT)" : "VP extended range: late restore (gamut)";
-		custom.header = header.c_str();
+		custom.header = header;
 		custom.input = PL_SHADER_SIG_COLOR;
 		custom.output = PL_SHADER_SIG_COLOR;
 		custom.descriptors = descriptors;

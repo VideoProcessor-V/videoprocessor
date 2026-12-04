@@ -99,6 +99,7 @@ namespace LedDrive
 			uint64_t epoch = 0;
 		};
 		std::vector<Entry> entries;
+		std::vector<Entry> scratch;   // COL-08: reusable Flush() buffer (avoids per-frame heap alloc/free)
 		bool armed = false, pollFlushHeld = false, flushing = false;
 		uint64_t epoch = 0;
 		unsigned long long lateIssued = 0;
