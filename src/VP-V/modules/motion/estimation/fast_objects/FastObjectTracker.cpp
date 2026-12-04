@@ -154,6 +154,7 @@ namespace FastObjects
 	{
 		trajectory_.ResetScene();
 		quietFrames_ = 0;
+		tentativeHoldFrames_ = 0;
 		dormantTick_ = 0;
 		prevFrameWasOverflow_ = false;
 		ClearDormantScoutPrev();
@@ -274,8 +275,11 @@ namespace FastObjects
 		const Config& cfg,
 		const ResidualInput& in,
 		DormantScoutCandidate* outClusters,
-		uint32_t cap) const
+		uint32_t cap,
+		uint32_t* outTotalFound) const
 	{
+		if (outTotalFound)
+			*outTotalFound = 0u;
 		if (!cfg.enableDormantP7Scout || !outClusters || cap == 0u ||
 			!in.p7BlockResX || !in.p7BlockResY ||
 			in.p7GridW <= 0 || in.p7GridH <= 0 || !(in.p7BlockSrcPx > 0.0))
@@ -383,18 +387,21 @@ namespace FastObjects
 				if (compArea > maxScoutArea)
 					continue;
 
-				double sumW = 0.0, sumX = 0.0, sumY = 0.0;
+				double sumW = 0.0, sumX = 0.0, sumY = 0.0, sumRx = 0.0, sumRy = 0.0;
 				float peakSpd = 0.0f;
 				for (int idx : p7ScoutComp_)
 				{
-					const double w = std::fmax(static_cast<double>(p7ScoutSpeeds_[static_cast<size_t>(idx)]), 1e-3);
+					const size_t uidx = static_cast<size_t>(idx);
+					const double w = std::fmax(static_cast<double>(p7ScoutSpeeds_[uidx]), 1e-3);
 					const double sx = (static_cast<double>(idx % gw) + 0.5) * in.p7BlockSrcPx;
 					const double sy = (static_cast<double>(idx / gw) + 0.5) * in.p7BlockSrcPx;
 					sumW += w;
 					sumX += w * sx;
 					sumY += w * sy;
-					if (p7ScoutSpeeds_[static_cast<size_t>(idx)] > peakSpd)
-						peakSpd = p7ScoutSpeeds_[static_cast<size_t>(idx)];
+					sumRx += w * static_cast<double>(in.p7BlockResX[uidx]);
+					sumRy += w * static_cast<double>(in.p7BlockResY[uidx]);
+					if (p7ScoutSpeeds_[uidx] > peakSpd)
+						peakSpd = p7ScoutSpeeds_[uidx];
 				}
 				if (!(sumW > 0.0))
 					continue;
@@ -411,7 +418,10 @@ namespace FastObjects
 				cand.cy = centY;
 				cand.radiusPx = static_cast<float>(std::sqrt(compArea / kPi));
 				cand.speedPx = peakSpd;
+				cand.resVx = static_cast<float>(sumRx / sumW);
+				cand.resVy = static_cast<float>(sumRy / sumW);
 				cand.peakSnr = 0.0f;
+				cand.polarity = 0;
 				cand.fromP7 = true;
 				p7ScoutFound_.push_back(cand);
 			}
@@ -425,6 +435,8 @@ namespace FastObjects
 			return a.cx < b.cx;
 		});
 
+		if (outTotalFound)
+			*outTotalFound = static_cast<uint32_t>(p7ScoutFound_.size());
 		const uint32_t keep = std::min<uint32_t>(static_cast<uint32_t>(p7ScoutFound_.size()), cap);
 		for (uint32_t i = 0u; i < keep; ++i)
 			outClusters[i] = p7ScoutFound_[i];
@@ -438,7 +450,8 @@ namespace FastObjects
 		const ResidualInput& in,
 		double dtSec,
 		const DormantScoutCandidate* curClusters,
-		uint32_t curCount) const
+		uint32_t curCount,
+		bool requireStrongOrVelocityAligned) const
 	{
 		if (!hasDormantScoutPrev_ || dormantScoutPrevCount_ == 0u || curCount == 0u || !(dtSec > 0.0))
 			return false;
@@ -487,16 +500,189 @@ namespace FastObjects
 					if (std::fabs(prev.radiusPx - cur.radiusPx) > 0.5f * maxR + 1.0f)
 						continue;
 				}
-				const double dist = std::hypot(static_cast<double>(cur.cx) - mappedX, static_cast<double>(cur.cy) - mappedY);
+				const double dx = static_cast<double>(cur.cx) - mappedX;
+				const double dy = static_cast<double>(cur.cy) - mappedY;
+				const double dist = std::hypot(dx, dy);
 				const double rMin = std::fmax(1.0, static_cast<double>(std::fmin(prev.radiusPx, cur.radiusPx)));
 				const double vMin = (prev.fromP7 && cur.fromP7 && in.p7BlockSrcPx > 0.0)
 					? std::fmax(0.5 * in.p7BlockSrcPx, camFloor)
 					: std::fmax(2.0 * rMin, camFloor);
-				if (dist >= vMin && dist <= vMax)
-					return true;
+				if (!(dist >= vMin && dist <= vMax))
+					continue;
+				if (requireStrongOrVelocityAligned)
+				{
+					if (cur.fromP7)
+					{
+						// Busy-scene P7 wake: require observed displacement to agree within 60 deg (cos >= kP8AngleSplitCos = 0.5)
+						// with the cluster's own P7 optical-flow residual velocity (rejects uncorrelated crowd/clutter outliers).
+						const double curVx = static_cast<double>(cur.resVx);
+						const double curVy = static_cast<double>(cur.resVy);
+						const double curSpd = std::hypot(curVx, curVy);
+						if (!(curSpd > 0.0) || (dx * curVx + dy * curVy) < kP8AngleSplitCos * dist * curSpd)
+							continue;
+						if (prev.fromP7)
+						{
+							const double prevVx = static_cast<double>(prev.resVx);
+							const double prevVy = static_cast<double>(prev.resVy);
+							const double prevSpd = std::hypot(prevVx, prevVy);
+							if (!(prevSpd > 0.0) || (dx * prevVx + dy * prevVy) < kP8AngleSplitCos * dist * prevSpd)
+								continue;
+						}
+					}
+					else
+					{
+						// Busy-scene pixel/Q4 wake: require >= kIsolatedWakeSigma (6 sigma) on both frames and conserved polarity
+						// (prevents random weak 4.6-sigma clutter pairs from waking Dormant while letting strong balls wake cleanly).
+						if (prev.peakSnr < static_cast<float>(kIsolatedWakeSigma) ||
+							cur.peakSnr < static_cast<float>(kIsolatedWakeSigma))
+							continue;
+						if (prev.polarity != 0 && cur.polarity != 0 && prev.polarity != cur.polarity)
+							continue;
+					}
+				}
+				return true;
 			}
 		}
 		return false;
+	}
+
+	void FastObjectTracker::SelectDormantBlobCandidates(
+		const Config& cfg,
+		const ResidualOutput& stageA,
+		const CameraModel::Rect& pic,
+		DormantScoutCandidate* outCands,
+		uint32_t cap,
+		uint32_t& outCandCount,
+		uint32_t& outBallCandCount,
+		uint32_t& outStrongBallCount,
+		uint32_t& outSuppressedHotspot,
+		float& outMaxPeakSnr) const
+	{
+		outCandCount = 0u;
+		outBallCandCount = 0u;
+		outStrongBallCount = 0u;
+		outSuppressedHotspot = 0u;
+		outMaxPeakSnr = 0.0f;
+		if (!outCands || cap == 0u || stageA.blobCount == 0u)
+			return;
+
+		struct RankedCand
+		{
+			DormantScoutCandidate cand;
+			float intSnr = 0.0f;
+		};
+		RankedCand ranked[kMaxBlobs];
+		uint32_t rankedCount = 0u;
+
+		for (uint32_t i = 0u; i < stageA.blobCount; ++i)
+		{
+			const BlobCandidate& b = stageA.blobs[i];
+			if (cfg.enableHotspotAutoMask && trajectory_.IsPointHotspotSuppressed(b.cx, b.cy, pic))
+			{
+				++outSuppressedHotspot;
+				continue;
+			}
+			if (b.overlapsOverlay || b.overlapsWater)
+				continue;
+			// Ball-like compactness gate (existing derived constants: kLargeBallMinCircularity = 0.5, kIsolatedWakeSigma = 6.0):
+			// exclude irregular player limb/body arcs while keeping compact balls and high-SNR motion-blur streaks.
+			const bool compactOrStrongStreak =
+				(b.circularity >= static_cast<float>(kLargeBallMinCircularity)) ||
+				(b.streakLenPx > b.radiusPx && b.peakSnr >= static_cast<float>(kIsolatedWakeSigma));
+			if (!compactOrStrongStreak)
+				continue;
+			// Separate open-air / P8-split balls from moving-player residual fragments attached to large P8 Object regions.
+			if (b.nearLargeObject && !b.recoveredFromP8Split)
+				continue;
+
+			++outBallCandCount;
+			if (b.peakSnr >= static_cast<float>(kIsolatedWakeSigma))
+				++outStrongBallCount;
+			if (b.peakSnr > outMaxPeakSnr)
+				outMaxPeakSnr = b.peakSnr;
+
+			if (rankedCount < kMaxBlobs)
+			{
+				RankedCand& rc = ranked[rankedCount++];
+				rc.cand.cx = b.cx;
+				rc.cand.cy = b.cy;
+				rc.cand.radiusPx = b.radiusPx;
+				rc.cand.peakSnr = b.peakSnr;
+				rc.cand.speedPx = 0.0f;
+				rc.cand.resVx = 0.0f;
+				rc.cand.resVy = 0.0f;
+				rc.cand.polarity = b.polarity;
+				rc.cand.fromP7 = false;
+				rc.intSnr = b.intSnr;
+			}
+		}
+
+		// Rank ball-like candidates by descending peakSnr (small high-contrast balls first, never starved by larger blobs).
+		std::sort(ranked, ranked + rankedCount, [](const RankedCand& a, const RankedCand& b) {
+			if (a.cand.peakSnr != b.cand.peakSnr)
+				return a.cand.peakSnr > b.cand.peakSnr;
+			if (a.intSnr != b.intSnr)
+				return a.intSnr > b.intSnr;
+			if (a.cand.cy != b.cand.cy)
+				return a.cand.cy < b.cand.cy;
+			return a.cand.cx < b.cand.cx;
+		});
+
+		const uint32_t keep = std::min<uint32_t>(rankedCount, cap);
+		for (uint32_t i = 0u; i < keep; ++i)
+			outCands[i] = ranked[i].cand;
+		outCandCount = keep;
+	}
+
+	bool FastObjectTracker::ShouldWakeFromP7Scout(
+		const Config& cfg,
+		uint64_t frameIndex,
+		double timestampSec,
+		const ResidualInput& in,
+		double dtSec,
+		const DormantScoutCandidate* p7Clusters,
+		uint32_t p7Count,
+		uint32_t p7TotalFound) const
+	{
+		if (p7Count == 0u || p7TotalFound == 0u)
+			return false;
+		// Clutter-storm ceiling (kMaxBlobs = 32): dense chaotic pan/rain outlier storms stay asleep.
+		if (p7TotalFound > kMaxBlobs)
+			return false;
+		const bool busyScene = (p7TotalFound > 4u);
+		return HasConsistentDormantDisplacement(cfg, frameIndex, timestampSec, in, dtSec, p7Clusters, p7Count, busyScene);
+	}
+
+	bool FastObjectTracker::ShouldWakeFromBlobCandidates(
+		const Config& cfg,
+		uint64_t frameIndex,
+		double timestampSec,
+		const ResidualInput& in,
+		double dtSec,
+		const DormantScoutCandidate* cands,
+		uint32_t candCount,
+		uint32_t ballCandCount,
+		uint32_t strongBallCount,
+		float maxPeakSnr) const
+	{
+		if (candCount == 0u || ballCandCount == 0u)
+			return false;
+		// Dense bright clutter-storm guard (kMaxDormantScoutClusters = 8 strong compact blobs simultaneously):
+		// chaotic crowd-pan / confetti / sparks stay asleep rather than waking on random coincidences.
+		if (strongBallCount > kMaxDormantScoutClusters)
+			return false;
+		// (a) Isolated strong ball candidate (1-2 strong >= 6-sigma compact ball candidates within scout capacity).
+		const bool isolatedStrong = (strongBallCount >= 1u && strongBallCount <= 2u &&
+			ballCandCount <= kMaxDormantScoutClusters &&
+			maxPeakSnr >= static_cast<float>(kIsolatedWakeSigma));
+		if (isolatedStrong)
+			return true;
+		// (b) 2-frame consistent moving ball: sparse scenes (<= 4 ball-like candidates) allow weak >= 4-sigma movers;
+		//     busy scenes (5..kMaxBlobs ball-like candidates) require strong >= 6-sigma + conserved polarity.
+		if (ballCandCount > kMaxBlobs)
+			return false;
+		const bool busyScene = (ballCandCount > 4u);
+		return HasConsistentDormantDisplacement(cfg, frameIndex, timestampSec, in, dtSec, cands, candCount, busyScene);
 	}
 
 	bool FastObjectTracker::RunDormantQ4LumaHeartbeat(
@@ -505,10 +691,16 @@ namespace FastObjects
 		ResidualOutput& outStageA,
 		DormantScoutCandidate* outClusters,
 		uint32_t& outClusterCount,
-		uint32_t clusterCap)
+		uint32_t clusterCap,
+		uint32_t* outBallCandCount,
+		uint32_t* outStrongBallCount,
+		float* outMaxPeakSnr)
 	{
 		outStageA.Clear();
 		outClusterCount = 0u;
+		if (outBallCandCount) *outBallCandCount = 0u;
+		if (outStrongBallCount) *outStrongBallCount = 0u;
+		if (outMaxPeakSnr) *outMaxPeakSnr = 0.0f;
 		if (!in.lumaPrev || !in.lumaCur || !in.lumaNext || in.width <= 0 || in.height <= 0 || !(in.sourceScale > 0.0f))
 			return false;
 
@@ -583,19 +775,12 @@ namespace FastObjects
 			pic.bottom = static_cast<int>(std::lround(static_cast<double>(q4In.height) * static_cast<double>(q4In.sourceScale)));
 		}
 
-		for (uint32_t i = 0u; i < outStageA.blobCount && outClusterCount < clusterCap; ++i)
-		{
-			const BlobCandidate& b = outStageA.blobs[i];
-			if (cfg.enableHotspotAutoMask && trajectory_.IsPointHotspotSuppressed(b.cx, b.cy, pic))
-				continue;
-			DormantScoutCandidate& c = outClusters[outClusterCount++];
-			c.cx = b.cx;
-			c.cy = b.cy;
-			c.radiusPx = b.radiusPx;
-			c.peakSnr = b.peakSnr;
-			c.speedPx = 0.0f;
-			c.fromP7 = false;
-		}
+		uint32_t ballCandCount = 0u;
+		uint32_t strongBallCount = 0u;
+		uint32_t suppressedHotspot = 0u;
+		float maxPeakSnr = 0.0f;
+		SelectDormantBlobCandidates(cfg, outStageA, pic, outClusters, clusterCap,
+			outClusterCount, ballCandCount, strongBallCount, suppressedHotspot, maxPeakSnr);
 
 		// Tiny P2-invisible 2-4 px puck / distant golf ball wake check: a 3 px puck fits inside 1 single Q4 sample
 		// (4x4 src px) and may have area == 1 < EffectiveMinBlobAreaSamples(2). Inspect active Q4 cells for an
@@ -608,6 +793,7 @@ namespace FastObjects
 			uint32_t peakCount = 0u;
 			float bestSnr = 0.0f;
 			float bestCx = 0.0f, bestCy = 0.0f;
+			int8_t bestPolarity = 0;
 			for (uint32_t cidx : q4Ws_.activeCellIndices)
 			{
 				const int cy = static_cast<int>(cidx) / cellW;
@@ -621,7 +807,8 @@ namespace FastObjects
 					for (int hx = x0; hx < x1; ++hx)
 					{
 						const size_t idx = static_cast<size_t>(hy) * static_cast<size_t>(q4In.width) + static_cast<size_t>(hx);
-						const float absZ = std::fabs(q4Ws_.zMapY[idx]);
+						const float zVal = q4Ws_.zMapY[idx];
+						const float absZ = std::fabs(zVal);
 						if (absZ < static_cast<float>(kIsolatedWakeSigma))
 							continue;
 						const float sx = (static_cast<float>(hx) + 0.5f) * q4Scale;
@@ -634,6 +821,7 @@ namespace FastObjects
 							bestSnr = absZ;
 							bestCx = sx;
 							bestCy = sy;
+							bestPolarity = (zVal >= 0.0f) ? static_cast<int8_t>(1) : static_cast<int8_t>(-1);
 						}
 					}
 				}
@@ -646,9 +834,18 @@ namespace FastObjects
 				c.radiusPx = 0.5f * q4Scale;
 				c.peakSnr = bestSnr;
 				c.speedPx = 0.0f;
+				c.resVx = 0.0f;
+				c.resVy = 0.0f;
+				c.polarity = bestPolarity;
 				c.fromP7 = false;
+				ballCandCount = 1u;
+				strongBallCount = 1u;
+				maxPeakSnr = bestSnr;
 			}
 		}
+		if (outBallCandCount) *outBallCandCount = ballCandCount;
+		if (outStrongBallCount) *outStrongBallCount = strongBallCount;
+		if (outMaxPeakSnr) *outMaxPeakSnr = maxPeakSnr;
 		return true;
 	}
 
@@ -672,9 +869,13 @@ namespace FastObjects
 		const uint32_t idleFrames = DormantIdleFramesFor(cfg, in.dtFromPrevSec);
 		const bool budgetDormant = (budgetTier_ == SchedulerMode::Dormant);
 		const bool hasLockedTracks = trajectory_.HasConfirmedOrCoastingTracks();
+		const bool holdTentative = !hasLockedTracks &&
+			tentativeHoldFrames_ < kDormantIdleFrames &&
+			trajectory_.HasPromisingTentativeTrack();
+		const bool keepActive = hasLockedTracks || holdTentative;
 		const bool wantDormant = budgetDormant ||
-			(cfg.enableDormantScheduler && currentMode_ == SchedulerMode::Dormant && !hasLockedTracks) ||
-			(cfg.enableDormantScheduler && idleFrames > 0u && quietFrames_ >= idleFrames && !hasLockedTracks);
+			(cfg.enableDormantScheduler && currentMode_ == SchedulerMode::Dormant && !keepActive) ||
+			(cfg.enableDormantScheduler && idleFrames > 0u && quietFrames_ >= idleFrames && !keepActive);
 
 		if (wantDormant)
 		{
@@ -696,9 +897,10 @@ namespace FastObjects
 			if (hasP7)
 			{
 				DormantScoutCandidate p7Scouts[kMaxDormantScoutClusters];
-				const uint32_t p7Count = ScoutP7OutlierClusters(cfg, in.residual, p7Scouts, kMaxDormantScoutClusters);
-				p7WakeNow = (p7Count > 0u && p7Count <= 4u &&
-					HasConsistentDormantDisplacement(cfg, in.frameIndex, in.timestampSec, in.residual, in.dtFromPrevSec, p7Scouts, p7Count));
+				uint32_t p7TotalFound = 0u;
+				const uint32_t p7Count = ScoutP7OutlierClusters(cfg, in.residual, p7Scouts, kMaxDormantScoutClusters, &p7TotalFound);
+				p7WakeNow = ShouldWakeFromP7Scout(cfg, in.frameIndex, in.timestampSec, in.residual, in.dtFromPrevSec,
+					p7Scouts, p7Count, p7TotalFound);
 				outPlan.dormantP7ScoutUsed = true;
 			}
 			if (!p7WakeNow)
@@ -1042,9 +1244,13 @@ namespace FastObjects
 		const uint32_t idleFrames = DormantIdleFramesFor(cfg, in.dtFromPrevSec);
 		const bool budgetDormant = (budgetTier_ == SchedulerMode::Dormant);
 		const bool hasLockedTracks = trajectory_.HasConfirmedOrCoastingTracks();
+		const bool holdTentative = !hasLockedTracks &&
+			tentativeHoldFrames_ < kDormantIdleFrames &&
+			trajectory_.HasPromisingTentativeTrack();
+		const bool keepActive = hasLockedTracks || holdTentative;
 		const bool wantDormant = budgetDormant ||
-			(cfg.enableDormantScheduler && currentMode_ == SchedulerMode::Dormant && !hasLockedTracks) ||
-			(cfg.enableDormantScheduler && idleFrames > 0u && quietFrames_ >= idleFrames && !hasLockedTracks);
+			(cfg.enableDormantScheduler && currentMode_ == SchedulerMode::Dormant && !keepActive) ||
+			(cfg.enableDormantScheduler && idleFrames > 0u && quietFrames_ >= idleFrames && !keepActive);
 		outWasDormant = wantDormant;
 		if (!wantDormant && currentMode_ == SchedulerMode::Dormant)
 			currentMode_ = activeTier;
@@ -1133,10 +1339,11 @@ namespace FastObjects
 			{
 				dormantP7ScoutUsed = true;
 				DormantScoutCandidate p7Clusters[kMaxDormantScoutClusters];
-				const uint32_t p7Count = ScoutP7OutlierClusters(cfg, effResidual, p7Clusters, kMaxDormantScoutClusters);
+				uint32_t p7TotalFound = 0u;
+				const uint32_t p7Count = ScoutP7OutlierClusters(cfg, effResidual, p7Clusters, kMaxDormantScoutClusters, &p7TotalFound);
 				// Evaluate BOTH P7 and Q4 against the PREVIOUS frame's dormantScoutPrev_ before updating history (H1).
-				const bool p7Wake = (p7Count > 0u && p7Count <= 4u &&
-					HasConsistentDormantDisplacement(cfg, in.frameIndex, in.timestampSec, effResidual, in.dtFromPrevSec, p7Clusters, p7Count));
+				const bool p7Wake = ShouldWakeFromP7Scout(cfg, in.frameIndex, in.timestampSec, effResidual, in.dtFromPrevSec,
+					p7Clusters, p7Count, p7TotalFound);
 
 				if (p7Wake)
 				{
@@ -1157,8 +1364,12 @@ namespace FastObjects
 						dormantQ4Heartbeat = true;
 						DormantScoutCandidate q4Clusters[kMaxDormantScoutClusters];
 						uint32_t q4Count = 0u;
+						uint32_t q4BallCount = 0u;
+						uint32_t q4StrongCount = 0u;
+						float q4MaxSnr = 0.0f;
 						ResidualOutput q4StageA;
-						const bool q4Ok = RunDormantQ4LumaHeartbeat(cfg, effResidual, q4StageA, q4Clusters, q4Count, kMaxDormantScoutClusters);
+						const bool q4Ok = RunDormantQ4LumaHeartbeat(cfg, effResidual, q4StageA, q4Clusters, q4Count, kMaxDormantScoutClusters,
+							&q4BallCount, &q4StrongCount, &q4MaxSnr);
 						if (q4StageA.clutterOverflow)
 						{
 							if (p7Count > 0u)
@@ -1170,13 +1381,9 @@ namespace FastObjects
 						}
 						else if (q4Ok)
 						{
-							float maxQ4Snr = 0.0f;
-							for (uint32_t i = 0u; i < q4Count; ++i)
-								if (q4Clusters[i].peakSnr > maxQ4Snr)
-									maxQ4Snr = q4Clusters[i].peakSnr;
-							const bool q4IsolatedStrong = (q4Count >= 1u && q4Count <= 2u && maxQ4Snr >= static_cast<float>(kIsolatedWakeSigma));
-							const bool q4Consistent = (q4Count > 0u && q4Count <= 4u &&
-								HasConsistentDormantDisplacement(cfg, in.frameIndex, in.timestampSec, effResidual, in.dtFromPrevSec, q4Clusters, q4Count));
+							const bool q4Wake = ShouldWakeFromBlobCandidates(
+								cfg, in.frameIndex, in.timestampSec, effResidual, in.dtFromPrevSec,
+								q4Clusters, q4Count, q4BallCount, q4StrongCount, q4MaxSnr);
 
 							// Update Dormant scout history ONCE after both P7 and Q4 consistency checks have completed.
 							if (q4Count > 0u)
@@ -1186,7 +1393,7 @@ namespace FastObjects
 							else if (hasDormantScoutPrev_ && in.frameIndex > dormantScoutPrevFrame_ + kDormantHeartbeatMaxFrames)
 								ClearDormantScoutPrev();
 
-							if (q4IsolatedStrong || q4Consistent)
+							if (q4Wake)
 							{
 								wokeFromDormantByScout = true;
 								// Wake immediately and run full Active Stage A so tiny P2-invisible pucks enter Stage B cleanly.
@@ -1341,9 +1548,10 @@ namespace FastObjects
 			{
 				dormantP7ScoutUsed = true;
 				DormantScoutCandidate p7Clusters[kMaxDormantScoutClusters];
-				const uint32_t p7Count = ScoutP7OutlierClusters(cfg, effResidual, p7Clusters, kMaxDormantScoutClusters);
-				p7Wake = (p7Count > 0u && p7Count <= 4u &&
-					HasConsistentDormantDisplacement(cfg, in.frameIndex, in.timestampSec, effResidual, in.dtFromPrevSec, p7Clusters, p7Count));
+				uint32_t p7TotalFound = 0u;
+				const uint32_t p7Count = ScoutP7OutlierClusters(cfg, effResidual, p7Clusters, kMaxDormantScoutClusters, &p7TotalFound);
+				p7Wake = ShouldWakeFromP7Scout(cfg, in.frameIndex, in.timestampSec, effResidual, in.dtFromPrevSec,
+					p7Clusters, p7Count, p7TotalFound);
 				if (p7Wake)
 					StoreDormantScoutPrev(in.frameIndex, in.timestampSec, p7Clusters, p7Count);
 			}
@@ -1534,43 +1742,24 @@ namespace FastObjects
 				return true;
 			}
 
-			// M9 clutter-resistant Dormant wake rule:
-			// Wake ONLY on a compact, non-hotspot candidate with either:
-			//   (a) isolated (1-2 blobs) >= kIsolatedWakeSigma (6 sigma) peak, OR
-			//   (b) compact (<= 4 blobs) 2-frame consistent displacement in [v_min, v_max] with conserved radius.
+			// Clutter-resistant ball-like Dormant wake rule:
+			// Filter out moving-player fragments (nearLargeObject && !recoveredFromP8Split), low-circularity arcs,
+			// overlays, water, and hotspots first, then wake on either:
+			//   (a) 1-2 strong (>= kIsolatedWakeSigma = 6 sigma) compact ball-like candidates within scout capacity, OR
+			//   (b) 2-frame consistent displacement in [v_min, v_max] with conserved radius (and >= 6 sigma + polarity when busy).
 			DormantScoutCandidate curCands[kMaxDormantScoutClusters];
 			uint32_t curCount = 0u;
-			uint32_t nonHotspotCount = 0u;
+			uint32_t ballCandCount = 0u;
+			uint32_t strongBallCount = 0u;
 			uint32_t suppressedInDormant = 0u;
 			float maxPeakSnr = 0.0f;
-			for (uint32_t i = 0u; i < stageA.blobCount; ++i)
-			{
-				const BlobCandidate& b = stageA.blobs[i];
-				if (cfg.enableHotspotAutoMask && trajectory_.IsPointHotspotSuppressed(b.cx, b.cy, obs.picture))
-				{
-					++suppressedInDormant;
-					continue;
-				}
-				++nonHotspotCount;
-				if (b.peakSnr > maxPeakSnr)
-					maxPeakSnr = b.peakSnr;
-				if (curCount < kMaxDormantScoutClusters)
-				{
-					DormantScoutCandidate& c = curCands[curCount++];
-					c.cx = b.cx;
-					c.cy = b.cy;
-					c.radiusPx = b.radiusPx;
-					c.peakSnr = b.peakSnr;
-					c.speedPx = 0.0f;
-					c.fromP7 = false;
-				}
-			}
+			SelectDormantBlobCandidates(cfg, stageA, obs.picture, curCands, kMaxDormantScoutClusters,
+				curCount, ballCandCount, strongBallCount, suppressedInDormant, maxPeakSnr);
 			rec.dormantHotspotSuppressed = suppressedInDormant;
 
-			const bool isolatedStrongSeed = (nonHotspotCount >= 1u && nonHotspotCount <= 2u && maxPeakSnr >= static_cast<float>(kIsolatedWakeSigma));
-			const bool consistentMover = (nonHotspotCount >= 1u && nonHotspotCount <= 4u && curCount > 0u &&
-				HasConsistentDormantDisplacement(cfg, in.frameIndex, in.timestampSec, effResidual, in.dtFromPrevSec, curCands, curCount));
-			const bool wakeNow = isolatedStrongSeed || consistentMover;
+			const bool wakeNow = ShouldWakeFromBlobCandidates(
+				cfg, in.frameIndex, in.timestampSec, effResidual, in.dtFromPrevSec,
+				curCands, curCount, ballCandCount, strongBallCount, maxPeakSnr);
 
 			if (curCount > 0u)
 				StoreDormantScoutPrev(in.frameIndex, in.timestampSec, curCands, curCount);
@@ -1580,6 +1769,7 @@ namespace FastObjects
 			if (wakeNow)
 			{
 				quietFrames_ = 0;
+				tentativeHoldFrames_ = 0;
 				dormantTick_ = 0;
 				currentMode_ = activeTier;
 				rec.mode = currentMode_;
@@ -1614,6 +1804,15 @@ namespace FastObjects
 		if (justWokeFromScout || trajectory_.HasConfirmedOrCoastingTracks())
 		{
 			quietFrames_ = 0;
+			tentativeHoldFrames_ = 0;
+			dormantTick_ = 0;
+			currentMode_ = activeTier;
+		}
+		else if (tentativeHoldFrames_ < kDormantIdleFrames && trajectory_.HasPromisingTentativeTrack())
+		{
+			// Keep Active awake cleanly while a strong multi-frame tentative track is completing Stage B confirmation
+			// (bounded by kDormantIdleFrames so non-confirming clutter can never hold Active indefinitely).
+			++tentativeHoldFrames_;
 			dormantTick_ = 0;
 			currentMode_ = activeTier;
 		}
@@ -1625,6 +1824,7 @@ namespace FastObjects
 			if (cfg.enableDormantScheduler && idleFrames > 0u && quietFrames_ >= idleFrames)
 			{
 				currentMode_ = SchedulerMode::Dormant;
+				tentativeHoldFrames_ = 0;
 				dormantTick_ = 0;
 			}
 			else

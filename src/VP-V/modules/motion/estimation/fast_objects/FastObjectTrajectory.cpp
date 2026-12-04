@@ -1500,6 +1500,34 @@ namespace FastObjects
 		return false;
 	}
 
+	bool TrajectoryTracker::HasPromisingTentativeTrack() const
+	{
+		for (uint32_t i = 0; i < kMaxTracksHardCap; ++i)
+		{
+			const TrackRecord& t = tracks_[i];
+			if (!t.active || t.confirmed || t.historyCount < 2 || t.historyCount > 3 || t.coastFrames != 0u)
+				continue;
+			const TrackPoint& cur = t.history[t.historyCount - 1];
+			const TrackPoint& prev = t.history[t.historyCount - 2];
+			const BlobCandidate& cb = cur.blob;
+			const BlobCandidate& pb = prev.blob;
+			if (cb.overlapsOverlay || cb.overlapsWater || pb.overlapsOverlay || pb.overlapsWater)
+				continue;
+			const bool curCompact = (cb.circularity >= static_cast<float>(kLargeBallMinCircularity)) ||
+				(cb.streakLenPx > cb.radiusPx && cb.peakSnr >= static_cast<float>(kIsolatedWakeSigma));
+			const bool prevCompact = (pb.circularity >= static_cast<float>(kLargeBallMinCircularity)) ||
+				(pb.streakLenPx > pb.radiusPx && pb.peakSnr >= static_cast<float>(kIsolatedWakeSigma));
+			if (!curCompact || !prevCompact)
+				continue;
+			const bool strongSnr = (cb.peakSnr >= static_cast<float>(kIsolatedWakeSigma) &&
+				pb.peakSnr >= static_cast<float>(kIsolatedWakeSigma));
+			const bool corroborated = cur.nvofSupported || cur.templateVerified || t.templateVerified;
+			if (strongSnr || corroborated)
+				return true;
+		}
+		return false;
+	}
+
 	bool TrajectoryTracker::IsPointHotspotSuppressed(float x, float y, const CameraModel::Rect& picture) const
 	{
 		return IsHotspotSuppressed(x, y, picture);
@@ -2651,61 +2679,82 @@ namespace FastObjects
 		}
 
 		// Spawn tentative tracks for unassociated blobs (filtered by Clutter-Hotspot Auto-Mask).
+		// Pass 0 prioritizes compact open-air / P8-split ball-like candidates before nearLargeObject / low-circularity /
+		// masked clutter blobs (Pass 1) so moving players cannot starve the ball out of the live-track birth cap.
+		auto isBallLikeBirth = [](const BlobCandidate& b) -> bool
+		{
+			if (b.overlapsOverlay || b.overlapsWater)
+				return false;
+			if (b.nearLargeObject && !b.recoveredFromP8Split)
+				return false;
+			return (b.circularity >= static_cast<float>(kLargeBallMinCircularity)) ||
+				(b.streakLenPx > b.radiusPx && b.peakSnr >= static_cast<float>(kIsolatedWakeSigma));
+		};
+
 		uint32_t suppressed = 0;
 		const uint32_t capTracks = std::min(std::max(cfg.maxTracks, 1u), kMaxTracksHardCap);   // VPV-FALLBACK none: config clamp; refused births are counted (birthsRefusedCap)
+		const uint32_t liveBirthCap = std::min(kMaxTracksHardCap, capTracks * 2u);
+		bool birthCapHit = false;
 		// Reserve internal slots up to kMaxTracksHardCap so tentative seeds do not starve valid tracks.
-		for (uint32_t k = 0; k < blobCount; ++k)
+		for (int pass = 0; pass < 2 && !birthCapHit; ++pass)
 		{
-			if (blobUsed[k])
-				continue;
-			const BlobCandidate& b = curObs.blobs[k];
-			if (cfg.enableHotspotAutoMask && IsHotspotSuppressed(b.cx, b.cy, curObs.picture))
+			const bool wantBallLike = (pass == 0);
+			for (uint32_t k = 0; k < blobCount; ++k)
 			{
-				++suppressed;
-				continue;
-			}
+				if (blobUsed[k])
+					continue;
+				const BlobCandidate& b = curObs.blobs[k];
+				if (isBallLikeBirth(b) != wantBallLike)
+					continue;
+				if (cfg.enableHotspotAutoMask && IsHotspotSuppressed(b.cx, b.cy, curObs.picture))
+				{
+					++suppressed;
+					continue;
+				}
 
-			int freeSlot = -1;
-			uint32_t liveCount = 0;
-			for (uint32_t i = 0; i < kMaxTracksHardCap; ++i)
-			{
-				if (tracks_[i].active)
-					++liveCount;
-				else if (freeSlot < 0)
-					freeSlot = static_cast<int>(i);
-			}
-			// VPV-FALLBACK none: births refused at the live-track cap are counted (Diagnostics::birthsRefusedCap, FormatStatus)
-			if (freeSlot < 0 || liveCount >= std::min(kMaxTracksHardCap, capTracks * 2u))
-			{
-				++lastBirthsRefused_;
-				break;
-			}
+				int freeSlot = -1;
+				uint32_t liveCount = 0;
+				for (uint32_t i = 0; i < kMaxTracksHardCap; ++i)
+				{
+					if (tracks_[i].active)
+						++liveCount;
+					else if (freeSlot < 0)
+						freeSlot = static_cast<int>(i);
+				}
+				// VPV-FALLBACK none: births refused at the live-track cap are counted (Diagnostics::birthsRefusedCap, FormatStatus)
+				if (freeSlot < 0 || liveCount >= liveBirthCap)
+				{
+					++lastBirthsRefused_;
+					birthCapHit = true;
+					break;
+				}
 
-			TrackRecord& nt = tracks_[freeSlot];
-			nt = TrackRecord{};
-			nt.id = nextTrackId_++;
-			nt.active = true;
-			nt.confirmed = false;
-			nt.priorMatched = (SessionPriorBonus(cfg, b) > 0.0);
-			nt.polarity = b.polarity;
-			nt.emaFlux = static_cast<double>(b.flux);
-			nt.emaRadiusPx = static_cast<double>(b.radiusPx);
-			nt.lastBgLuma = static_cast<double>(b.meanBgLuma);
-			if (b.hasChroma)
-			{
-				nt.emaCb = static_cast<double>(b.cbContrast);
-				nt.emaCr = static_cast<double>(b.crContrast);
-				nt.emaChromaFlux = static_cast<double>(b.chromaFlux);
-				nt.hasChroma = true;
+				TrackRecord& nt = tracks_[freeSlot];
+				nt = TrackRecord{};
+				nt.id = nextTrackId_++;
+				nt.active = true;
+				nt.confirmed = false;
+				nt.priorMatched = (SessionPriorBonus(cfg, b) > 0.0);
+				nt.polarity = b.polarity;
+				nt.emaFlux = static_cast<double>(b.flux);
+				nt.emaRadiusPx = static_cast<double>(b.radiusPx);
+				nt.lastBgLuma = static_cast<double>(b.meanBgLuma);
+				if (b.hasChroma)
+				{
+					nt.emaCb = static_cast<double>(b.cbContrast);
+					nt.emaCr = static_cast<double>(b.crContrast);
+					nt.emaChromaFlux = static_cast<double>(b.chromaFlux);
+					nt.hasChroma = true;
+				}
+				nt.historyCount = 1;
+				nt.history[0].frameIndex = curObs.frameIndex;
+				nt.history[0].timestampSec = curObs.timestampSec;
+				nt.history[0].dtFromPrevSec = curObs.dtFromPrevSec;
+				nt.history[0].blob = b;
+				nt.history[0].nis = 0.0;
+				nt.history[0].crossingAmbiguous = false;
+				nt.history[0].valid = true;
 			}
-			nt.historyCount = 1;
-			nt.history[0].frameIndex = curObs.frameIndex;
-			nt.history[0].timestampSec = curObs.timestampSec;
-			nt.history[0].dtFromPrevSec = curObs.dtFromPrevSec;
-			nt.history[0].blob = b;
-			nt.history[0].nis = 0.0;
-			nt.history[0].crossingAmbiguous = false;
-			nt.history[0].valid = true;
 		}
 		lastHotspotSuppressed_ = suppressed;
 	}

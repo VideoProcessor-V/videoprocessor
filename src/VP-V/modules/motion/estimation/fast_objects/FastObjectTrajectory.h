@@ -172,6 +172,10 @@ namespace FastObjects
 		// Used by the clutter-proof Dormant idle timer so stray unconfirmed 1-frame clutter blobs never keep Dormant awake.
 		bool HasConfirmedOrCoastingTracks() const;
 
+		// Queries whether any unconfirmed multi-frame (2..3 pt) actively observed compact ball-like tentative track
+		// is currently building toward Stage B confirmation (strong SNR or NVOF/template corroborated, non-Clutter).
+		bool HasPromisingTentativeTrack() const;
+
 		// M9: Read-only predicted active-tile hints for the next frame (priority 0 = confirmed/coasting, 1 = tentative 2-pt).
 		struct PredictedTileHint
 		{

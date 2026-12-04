@@ -94,6 +94,9 @@ namespace FastObjects
 		float radiusPx = 0.0f;
 		float peakSnr = 0.0f;
 		float speedPx = 0.0f;
+		float resVx = 0.0f;    // Weighted mean P7 residual velocity X (source px/frame; when fromP7)
+		float resVy = 0.0f;    // Weighted mean P7 residual velocity Y (source px/frame; when fromP7)
+		int8_t polarity = 0;   // Signed luma contrast polarity (+1 / -1 / 0; when !fromP7)
 		bool fromP7 = false;
 	};
 
@@ -228,7 +231,8 @@ namespace FastObjects
 		void CopyDiag(const StageADiagRecord& d, FastObjectTrackSet& out) const;
 		void NotePushed(uint64_t frameIndex);
 		uint32_t ScoutP7OutlierClusters(const Config& cfg, const ResidualInput& in,
-			DormantScoutCandidate* outClusters, uint32_t cap) const;
+			DormantScoutCandidate* outClusters, uint32_t cap,
+			uint32_t* outTotalFound = nullptr) const;
 		void ClearDormantScoutPrev();
 		void StoreDormantScoutPrev(uint64_t frameIndex, double timestampSec,
 			const DormantScoutCandidate* cands, uint32_t count);
@@ -237,9 +241,22 @@ namespace FastObjects
 			CameraModel::Params& outCam, double& outSigmaPx) const;
 		bool HasConsistentDormantDisplacement(const Config& cfg, uint64_t frameIndex, double timestampSec,
 			const ResidualInput& in, double dtSec,
-			const DormantScoutCandidate* curClusters, uint32_t curCount) const;
+			const DormantScoutCandidate* curClusters, uint32_t curCount,
+			bool requireStrongOrVelocityAligned = false) const;
+		void SelectDormantBlobCandidates(const Config& cfg, const ResidualOutput& stageA, const CameraModel::Rect& pic,
+			DormantScoutCandidate* outCands, uint32_t cap,
+			uint32_t& outCandCount, uint32_t& outBallCandCount, uint32_t& outStrongBallCount,
+			uint32_t& outSuppressedHotspot, float& outMaxPeakSnr) const;
+		bool ShouldWakeFromP7Scout(const Config& cfg, uint64_t frameIndex, double timestampSec,
+			const ResidualInput& in, double dtSec,
+			const DormantScoutCandidate* p7Clusters, uint32_t p7Count, uint32_t p7TotalFound) const;
+		bool ShouldWakeFromBlobCandidates(const Config& cfg, uint64_t frameIndex, double timestampSec,
+			const ResidualInput& in, double dtSec,
+			const DormantScoutCandidate* cands, uint32_t candCount,
+			uint32_t ballCandCount, uint32_t strongBallCount, float maxPeakSnr) const;
 		bool RunDormantQ4LumaHeartbeat(const Config& cfg, const ResidualInput& in, ResidualOutput& outStageA,
-			DormantScoutCandidate* outClusters, uint32_t& outClusterCount, uint32_t clusterCap);
+			DormantScoutCandidate* outClusters, uint32_t& outClusterCount, uint32_t clusterCap,
+			uint32_t* outBallCandCount = nullptr, uint32_t* outStrongBallCount = nullptr, float* outMaxPeakSnr = nullptr);
 		// Shared front half of PushFrame / PushFrameFromGpu: gates, resets, M1 validity, M4 duration, Dormant scheduler.
 		// Returns 1 = continue to Stage A, 0 = handled (PushFrame returns false), 2 = handled (PushFrame returns true).
 		int PrePush(const Config& cfg, const TrackerFrameInput& in, SchedulerMode& activeTier, bool& outWasDormant, ResidualOutput* outStageA);
@@ -260,6 +277,7 @@ namespace FastObjects
 		uint64_t lastResyncGeneration_ = 0;
 		bool hasResyncGeneration_ = false;
 		uint32_t quietFrames_ = 0;
+		uint32_t tentativeHoldFrames_ = 0;
 		uint32_t dormantTick_ = 0;
 		uint32_t totalClutterOverflows_ = 0;
 		bool prevFrameWasOverflow_ = false; // M7-AUD-M3: cap cameraBridgeOnly strictly to 1 consecutive overflow frame
