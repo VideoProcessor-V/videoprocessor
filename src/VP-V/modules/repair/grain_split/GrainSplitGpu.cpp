@@ -422,46 +422,59 @@ if (p.x < GS_W && p.y < GS_H) {
 }
 )GLSL";
 
-			// P3-4K-SPEEDUP: 32x32 tile fast paths for STATS (B == 32, SUB == 4, AP >= 46) and APPLY (R1 >= 2).
-			// Cuts 4K global halo over-fetch by ~2x (5.06x->2.64x in STATS, 5.64x->2.85x in APPLY), cuts workgroups 4x,
-			// reuses dead shared arrays to keep occupancy high (20.7 KB in APPLY, 24.5 KB in STATS), and preserves
+			// P3-4K-SPEEDUP: 32x16 tile fast paths (13.4 KB STATS, 14.2 KB APPLY at 4K -> 3 WGs/SM = 768 threads/SM
+			// on 48 KB Ampere SMs vs 1-2 WGs/SM for 32x32!), reusing dead shared arrays with zero extra textures and
 			// exact unit-4 float summation order (bit-identical to unit 4 on every pixel).
 			const char* const STATS32_HEADER = R"GLSL(
-#define CH32 32
-#define AP (CH32 + 2 * R1)
-#define LA (CH32 / 2 + 3)
-shared float s_y[AP * AP];
-shared float s_hh[AP * CH32];
-shared vec2 s_l[LA * LA];
-shared float s_w[CH32 * CH32];
+#define CHX 32
+#define CHY 16
+#define APX (CHX + 2 * R1)
+#define APY (CHY + 2 * R1)
+#define LAX (CHX / 2 + 3)
+#define LAY (CHY / 2 + 3)
+shared float s_y[APY * APX];
+shared float s_hh[APY * CHX];
+shared vec2 s_l[LAY * LAX];
+vec2 low_s_rect(ivec2 p, ivec2 lo)
+{
+    vec2 h = (vec2(p) + vec2(0.5)) * 0.5 - vec2(0.5);
+    ivec2 i0 = ivec2(floor(h));
+    vec2 f = h - vec2(i0);
+    ivec2 a = clamp(i0 - lo, ivec2(0), ivec2(LAX - 2, LAY - 2));
+    vec2 v00 = s_l[a.y * LAX + a.x], v10 = s_l[a.y * LAX + a.x + 1];
+    vec2 v01 = s_l[(a.y + 1) * LAX + a.x], v11 = s_l[(a.y + 1) * LAX + a.x + 1];
+    vec2 top = v00 + (v10 - v00) * f.x, bot = v01 + (v11 - v01) * f.x;
+    return top + (bot - top) * f.y;
+}
 )GLSL";
 			const char* const STATS32_BODY = R"GLSL(
 uint li = gl_LocalInvocationIndex;
 ivec2 lid = ivec2(gl_LocalInvocationID.xy);
-ivec2 blk = ivec2(gl_WorkGroupID.xy);
-ivec2 org = blk * CH32;
+ivec2 blk = ivec2(gl_WorkGroupID.x, gl_WorkGroupID.y >> 1);
+int halfY = int(gl_WorkGroupID.y & 1u);
+ivec2 org = ivec2(blk.x * 32, blk.y * 32 + halfY * 16);
 ivec2 lo = org / 2 - ivec2(1);
-for (int r = lid.y; r < AP; r += 16) {
+for (int r = lid.y; r < APY; r += 16) {
     int sy = clamp(org.y - R1 + r, GS_AY0, GS_AY1 - 1);
-    int rowBase = r * AP;
-    for (int c = lid.x; c < AP; c += 16) {
+    int rowBase = r * APX;
+    for (int c = lid.x; c < APX; c += 16) {
         int sx = clamp(org.x - R1 + c, GS_AX0, GS_AX1 - 1);
         s_y[rowBase + c] = gs_y(sx, sy);
     }
 }
-for (int r = lid.y; r < LA; r += 16) {
+for (int r = lid.y; r < LAY; r += 16) {
     int ly = clamp(lo.y + r, GS_AHY0, GS_AHY1 - 1);
-    int rowBase = r * LA;
-    for (int c = lid.x; c < LA; c += 16) {
+    int rowBase = r * LAX;
+    for (int c = lid.x; c < LAX; c += 16) {
         int lx = clamp(lo.x + c, GS_AHX0, GS_AHX1 - 1);
         s_l[rowBase + c] = texelFetch(low, ivec2(lx, ly), 0).xy;
     }
 }
 barrier();
-for (int r = lid.y; r < AP; r += 16) {
-    int yRow = r * AP;
-    int hRow = r * CH32;
-    for (int c = lid.x; c < CH32; c += 16) {
+for (int r = lid.y; r < APY; r += 16) {
+    int yRow = r * APX;
+    int hRow = r * CHX;
+    for (int c = lid.x; c < CHX; c += 16) {
         float acc = 0.0;
         int yc = yRow + c + R1;
         for (int k = -R1; k <= R1; k++) acc += w1_w[k + R1] * s_y[yc + k];
@@ -469,90 +482,99 @@ for (int r = lid.y; r < AP; r += 16) {
     }
 }
 barrier();
-vec4 px00, px10, px01, px11;
-for (int dy = 0; dy < 2; dy++) {
-    int py = lid.y + 16 * dy;
-    for (int dx = 0; dx < 2; dx++) {
-        int px = lid.x + 16 * dx;
-        ivec2 p = org + ivec2(px, py);
-        float g1 = 0.0;
-        for (int k = -R1; k <= R1; k++) g1 += w1_w[k + R1] * s_hh[(py + R1 + k) * CH32 + px];
-        float y = s_y[(py + R1) * AP + px + R1];
-        vec2 l = low_s(p, lo);
-        float d1 = y - g1, d2 = g1 - l.x, d3 = l.x - l.y, dd = d1 + d2;
-        bool inside = p.x >= GS_AX0 && p.x < GS_AX1 && p.y >= GS_AY0 && p.y < GS_AY1;
-        vec4 v = inside ? vec4(dd * dd, d1 * d1, d2 * d2, d3 * d3) : vec4(0.0);
-        if (dy == 0) { if (dx == 0) px00 = v; else px10 = v; }
-        else         { if (dx == 0) px01 = v; else px11 = v; }
-    }
+vec4 px0, px1;
+for (int dx = 0; dx < 2; dx++) {
+    int px = lid.x + 16 * dx;
+    int py = lid.y;
+    ivec2 p = org + ivec2(px, py);
+    float g1 = 0.0;
+    for (int k = -R1; k <= R1; k++) g1 += w1_w[k + R1] * s_hh[(py + R1 + k) * CHX + px];
+    float y = s_y[(py + R1) * APX + px + R1];
+    vec2 l = low_s_rect(p, lo);
+    float d1 = y - g1, d2 = g1 - l.x, d3 = l.x - l.y, dd = d1 + d2;
+    bool inside = p.x >= GS_AX0 && p.x < GS_AX1 && p.y >= GS_AY0 && p.y < GS_AY1;
+    vec4 v = inside ? vec4(dd * dd, d1 * d1, d2 * d2, d3 * d3) : vec4(0.0);
+    if (dx == 0) px0 = v; else px1 = v;
 }
 barrier();
+// s_y (APY*APX >= 1536 floats) holds dd^2, d1^2, d2^2 (3*512); s_hh (APY*32 >= 512) holds d3^2 (512).
 {
-    int i00 = lid.y * CH32 + lid.x;
-    int i10 = i00 + 16;
-    int i01 = (lid.y + 16) * CH32 + lid.x;
-    int i11 = i01 + 16;
-    s_y[i00] = px00.x; s_y[1024 + i00] = px00.y; s_hh[i00] = px00.z; s_w[i00] = px00.w;
-    s_y[i10] = px10.x; s_y[1024 + i10] = px10.y; s_hh[i10] = px10.z; s_w[i10] = px10.w;
-    s_y[i01] = px01.x; s_y[1024 + i01] = px01.y; s_hh[i01] = px01.z; s_w[i01] = px01.w;
-    s_y[i11] = px11.x; s_y[1024 + i11] = px11.y; s_hh[i11] = px11.z; s_w[i11] = px11.w;
+    int i0 = lid.y * CHX + lid.x;
+    int i1 = i0 + 16;
+    s_y[i0] = px0.x; s_y[512 + i0] = px0.y; s_y[1024 + i0] = px0.z; s_hh[i0] = px0.w;
+    s_y[i1] = px1.x; s_y[512 + i1] = px1.y; s_y[1024 + i1] = px1.z; s_hh[i1] = px1.w;
 }
 barrier();
-if (li < 16u) {
-    int si = int(li) & 3, sj = int(li) >> 2;
-    int x0 = si * 8, y0 = sj * 8;
+if (li < 8u) {
+    int si = int(li) & 3, sjL = int(li) >> 2;
+    int x0 = si * 8, y0 = sjL * 8;
     vec4 acc = vec4(0.0);
     for (int yy = y0; yy < y0 + 8; yy++) {
         int py = org.y + yy;
         if (py < GS_AY0 || py >= GS_AY1) continue;
-        int row = yy * CH32;
+        int row = yy * CHX;
         for (int xx = x0; xx < x0 + 8; xx++) {
             int px = org.x + xx;
             if (px >= GS_AX0 && px < GS_AX1) {
                 int idx = row + xx;
-                acc += vec4(s_y[idx], s_y[1024 + idx], s_hh[idx], s_w[idx]);
+                acc += vec4(s_y[idx], s_y[512 + idx], s_y[1024 + idx], s_hh[idx]);
             }
         }
     }
-    imageStore(part_out, ivec2(blk.x * 4 + si, blk.y * 4 + sj), acc);
+    imageStore(part_out, ivec2(blk.x * 4 + si, blk.y * 4 + halfY * 2 + sjL), acc);
 }
 )GLSL";
 
 			const char* const APPLY32_HEADER = R"GLSL(
-#define AC 32
-#define AW (AC + 2)
-#define AA (AW + 2 * R1)
-#define LA (AC / 2 + 2)
-shared float s_y[AA * AA];
-shared float s_hh[AA * AC];
-shared vec2 s_l[LA * LA];
+#define ACX 32
+#define ACY 16
+#define AWX (ACX + 2)
+#define AWY (ACY + 2)
+#define AAX (AWX + 2 * R1)
+#define AAY (AWY + 2 * R1)
+#define LAX (ACX / 2 + 2)
+#define LAY (ACY / 2 + 2)
+shared float s_y[AAY * AAX];
+shared float s_hh[AAY * ACX];
+shared vec2 s_l[LAY * LAX];
+vec2 low_s_rect(ivec2 p, ivec2 lo)
+{
+    vec2 h = (vec2(p) + vec2(0.5)) * 0.5 - vec2(0.5);
+    ivec2 i0 = ivec2(floor(h));
+    vec2 f = h - vec2(i0);
+    ivec2 a = clamp(i0 - lo, ivec2(0), ivec2(LAX - 2, LAY - 2));
+    vec2 v00 = s_l[a.y * LAX + a.x], v10 = s_l[a.y * LAX + a.x + 1];
+    vec2 v01 = s_l[(a.y + 1) * LAX + a.x], v11 = s_l[(a.y + 1) * LAX + a.x + 1];
+    vec2 top = v00 + (v10 - v00) * f.x, bot = v01 + (v11 - v01) * f.x;
+    return top + (bot - top) * f.y;
+}
 )GLSL";
 			const char* const APPLY32_BODY = R"GLSL(
 ivec2 lid = ivec2(gl_LocalInvocationID.xy);
-ivec2 org = ivec2(gl_WorkGroupID.xy) * AC;
+ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(ACX, ACY);
 ivec2 so = org - ivec2(1 + R1);
 ivec2 lo = org / 2 - ivec2(1);
-for (int r = lid.y; r < AA; r += 16) {
+for (int r = lid.y; r < AAY; r += 16) {
     int sy = clamp(so.y + r, GS_AY0, GS_AY1 - 1);
-    int rowBase = r * AA;
-    for (int c = lid.x; c < AA; c += 16) {
+    int rowBase = r * AAX;
+    for (int c = lid.x; c < AAX; c += 16) {
         int sx = clamp(so.x + c, GS_AX0, GS_AX1 - 1);
         s_y[rowBase + c] = gs_y(sx, sy);
     }
 }
-for (int r = lid.y; r < LA; r += 16) {
+for (int r = lid.y; r < LAY; r += 16) {
     int ly = clamp(lo.y + r, GS_AHY0, GS_AHY1 - 1);
-    int rowBase = r * LA;
-    for (int c = lid.x; c < LA; c += 16) {
+    int rowBase = r * LAX;
+    for (int c = lid.x; c < LAX; c += 16) {
         int lx = clamp(lo.x + c, GS_AHX0, GS_AHX1 - 1);
         s_l[rowBase + c] = texelFetch(low, ivec2(lx, ly), 0).xy;
     }
 }
 barrier();
-for (int r = lid.y; r < AA; r += 16) {
-    int yRow = r * AA;
-    int hRow = r * AC;
-    for (int c = lid.x; c < AC; c += 16) {
+for (int r = lid.y; r < AAY; r += 16) {
+    int yRow = r * AAX;
+    int hRow = r * ACX;
+    for (int c = lid.x; c < ACX; c += 16) {
         float acc = 0.0;
         int yc = yRow + c + 1 + R1;
         for (int k = -R1; k <= R1; k++) acc += w1_w[k + R1] * s_y[yc + k];
@@ -560,67 +582,56 @@ for (int r = lid.y; r < AA; r += 16) {
     }
 }
 barrier();
-float g1_00, g1_10, g1_01, g1_11;
-float y_00, y_10, y_01, y_11;
-float gb_00, gb_10, gb_01, gb_11;
-for (int dy = 0; dy < 2; dy++) {
-    int py = lid.y + 16 * dy;
-    for (int dx = 0; dx < 2; dx++) {
-        int px = lid.x + 16 * dx;
-        float g1 = 0.0;
-        for (int k = -R1; k <= R1; k++) g1 += w1_w[k + R1] * s_hh[(py + 1 + R1 + k) * AC + px];
-        float yv = s_y[(py + 1 + R1) * AA + px + 1 + R1];
-        float gbv = low_s(org + ivec2(px, py), lo).x;
-        if (dy == 0) {
-            if (dx == 0) { g1_00 = g1; y_00 = yv; gb_00 = gbv; }
-            else         { g1_10 = g1; y_10 = yv; gb_10 = gbv; }
-        } else {
-            if (dx == 0) { g1_01 = g1; y_01 = yv; gb_01 = gbv; }
-            else         { g1_11 = g1; y_11 = yv; gb_11 = gbv; }
-        }
-    }
+float g1_0, g1_1, y_0, y_1, gb_0, gb_1;
+for (int dx = 0; dx < 2; dx++) {
+    int px = lid.x + 16 * dx;
+    int py = lid.y;
+    float g1 = 0.0;
+    for (int k = -R1; k <= R1; k++) g1 += w1_w[k + R1] * s_hh[(py + 1 + R1 + k) * ACX + px];
+    float yv = s_y[(py + 1 + R1) * AAX + px + 1 + R1];
+    float gbv = low_s_rect(org + ivec2(px, py), lo).x;
+    if (dx == 0) { g1_0 = g1; y_0 = yv; gb_0 = gbv; }
+    else         { g1_1 = g1; y_1 = yv; gb_1 = gbv; }
 }
 barrier();
-// s_hh is now dead and has size AA * 32 >= 38 * 32 = 1216 >= 34 * 34 = AW * AW (guaranteed by host gate R1 >= 2).
-for (int r = lid.y; r < AW; r += 16) {
+// s_hh is now dead and has size AAY * 32 >= 20 * 32 = 640 >= 34 * 18 = AWX * AWY for all R1 >= 1.
+for (int r = lid.y; r < AWY; r += 16) {
     int qy = clamp(org.y - 1 + r, GS_AY0, GS_AY1 - 1);
-    int sqy = clamp(qy - so.y, 0, AA - 1);
-    int dRow = r * AW;
-    for (int c = lid.x; c < AW; c += 16) {
+    int sqy = clamp(qy - so.y, 0, AAY - 1);
+    int dRow = r * AWX;
+    for (int c = lid.x; c < AWX; c += 16) {
         int qx = clamp(org.x - 1 + c, GS_AX0, GS_AX1 - 1);
-        int sqx = clamp(qx - so.x, 0, AA - 1);
-        s_hh[dRow + c] = s_y[sqy * AA + sqx] - low_s(ivec2(qx, qy), lo).x;
+        int sqx = clamp(qx - so.x, 0, AAX - 1);
+        s_hh[dRow + c] = s_y[sqy * AAX + sqx] - low_s_rect(ivec2(qx, qy), lo).x;
     }
 }
 barrier();
-for (int dy = 0; dy < 2; dy++) {
-    int py = lid.y + 16 * dy;
-    for (int dx = 0; dx < 2; dx++) {
-        int px = lid.x + 16 * dx;
-        ivec2 p = org + ivec2(px, py);
-        if (p.x < GS_W && p.y < GS_H) {
-            int ci = (py + 1) * AW + px + 1;
-            float e = 0.0;
-            for (int j = -1; j <= 1; j++)
-                for (int i = -1; i <= 1; i++) {
-                    float v = s_hh[ci + j * AW + i];
-                    e += v * v;
-                }
-            e /= 9.0;
-            float y = (dy == 0) ? ((dx == 0) ? y_00 : y_10) : ((dx == 0) ? y_01 : y_11);
-            float g1 = (dy == 0) ? ((dx == 0) ? g1_00 : g1_10) : ((dx == 0) ? g1_01 : g1_11);
-            float gb = (dy == 0) ? ((dx == 0) ? gb_00 : gb_10) : ((dx == 0) ? gb_01 : gb_11);
-            float d1 = y - g1, d2 = g1 - gb;
-            ivec2 ab = clamp(p / GS_B, ivec2(GS_ABX0, GS_ABY0), ivec2(GS_ABX1 - 1, GS_ABY1 - 1));
-            float nn = texelFetch(blocks, ab, 0).x;
-            float f = clamp(1.0 - GS_KAPPA * nn / max(e, GS_FLOOR), 0.0, 1.0);
+for (int dx = 0; dx < 2; dx++) {
+    int px = lid.x + 16 * dx;
+    int py = lid.y;
+    ivec2 p = org + ivec2(px, py);
+    if (p.x < GS_W && p.y < GS_H) {
+        int ci = (py + 1) * AWX + px + 1;
+        float e = 0.0;
+        for (int j = -1; j <= 1; j++)
+            for (int i = -1; i <= 1; i++) {
+                float v = s_hh[ci + j * AWX + i];
+                e += v * v;
+            }
+        e /= 9.0;
+        float y = (dx == 0) ? y_0 : y_1;
+        float g1 = (dx == 0) ? g1_0 : g1_1;
+        float gb = (dx == 0) ? gb_0 : gb_1;
+        float d1 = y - g1, d2 = g1 - gb;
+        ivec2 ab = clamp(p / GS_B, ivec2(GS_ABX0, GS_ABY0), ivec2(GS_ABX1 - 1, GS_ABY1 - 1));
+        float nn = texelFetch(blocks, ab, 0).x;
+        float f = clamp(1.0 - GS_KAPPA * nn / max(e, GS_FLOOR), 0.0, 1.0);
 #ifdef GS_COMPACT
-            imageStore(split_a, p, vec4(f * d1, f * d2, 0.0, 0.0));
-            imageStore(split_b, p, vec4(f, gb * GS_CU, 0.0, 0.0));
+        imageStore(split_a, p, vec4(f * d1, f * d2, 0.0, 0.0));
+        imageStore(split_b, p, vec4(f, gb * GS_CU, 0.0, 0.0));
 #else
-            imageStore(split_out, p, vec4(f * d1, f * d2, f, gb));
+        imageStore(split_out, p, vec4(f * d1, f * d2, f, gb));
 #endif
-        }
     }
 }
 )GLSL";
@@ -1807,13 +1818,13 @@ if (p.x < GS_W && p.y < GS_H) {
 			case 2:
 			{
 				const pl_shader_desc d[3] = { Sampled("src", plane), Sampled("low", r.low), VpvGpu::Storage("part_out", r.part) };
-				const int ap32 = 32 + 2 * txt.r1, la32 = 32 / 2 + 3;
-				const size_t shmem32 = sizeof(float) * (size_t(ap32) * ap32 + size_t(ap32) * 32u + 2u * size_t(la32) * la32 + 1024u);
-				// P3-4K-SPEEDUP: 32x32 whole-block STATS fast path when B==32, SUB==4, ap32>=46 (s_y>=2048 floats), and shmem fits.
-				if (B == 32 && params.subBlocks == 4 && ap32 >= 46 && uint64_t(shmem32) <= dev.maxShmem)
+				const int apx32 = 32 + 2 * txt.r1, apy32 = 16 + 2 * txt.r1, lax32 = 32 / 2 + 3, lay32 = 16 / 2 + 3;
+				const size_t shmem32 = sizeof(float) * (size_t(apy32) * apx32 + size_t(apy32) * 32u + 2u * size_t(lay32) * lax32);
+				// P3-4K-SPEEDUP: 32x16 half-block STATS fast path (13.4 KB at 4K -> 3 WGs/SM on Ampere; requires apx*apy >= 1536).
+				if (B == 32 && params.subBlocks == 4 && (size_t(apx32) * apy32) >= 1536u && uint64_t(shmem32) <= dev.maxShmem)
 				{
-					const std::string hdr = txt.geo + txt.w1 + txt.yread + STATS32_HEADER + LOW_S_GLSL;
-					if (!Pass(dispatch, "VideoProcessor grain split: grain level (32x32)", hdr, STATS32_BODY, d, 3, nullptr, 0, bw, bh, shmem32, 16, 16, options.timer))
+					const std::string hdr = txt.geo + txt.w1 + txt.yread + STATS32_HEADER;
+					if (!Pass(dispatch, "VideoProcessor grain split: grain level (32x16)", hdr, STATS32_BODY, d, 3, nullptr, 0, bw, bh * 2, shmem32, 16, 16, options.timer))
 						return fail("grain split: grain level pass failed");
 				}
 				else
@@ -1856,23 +1867,25 @@ if (p.x < GS_W && p.y < GS_H) {
 			}
 			default:
 			{
-				const int aw32 = 34, aa32 = aw32 + 2 * txt.r1, la32 = 32 / 2 + 2;
-				const size_t shmem32 = sizeof(float) * (size_t(aa32) * aa32 + size_t(aa32) * 32u + 2u * size_t(la32) * la32);
-				const bool useApply32 = (txt.r1 >= 2 && uint64_t(shmem32) <= dev.maxShmem);
-				const int tile = useApply32 ? 32 : kApplyTile;
+				const int aax32 = 34 + 2 * txt.r1, aay32 = 18 + 2 * txt.r1, lax32 = 32 / 2 + 2, lay32 = 16 / 2 + 2;
+				const size_t shmem32 = sizeof(float) * (size_t(aay32) * aax32 + size_t(aay32) * 32u + 2u * size_t(lay32) * lax32);
+				// P3-4K-SPEEDUP: 32x16 APPLY fast path (14.2 KB at 4K -> 3 WGs/SM on Ampere; uncropped for 100% crop-bar parity).
+				const bool useApply32 = (!txt.cropped && txt.r1 >= 1 && uint64_t(shmem32) <= dev.maxShmem);
+				const int tileX = useApply32 ? 32 : kApplyTile;
+				const int tileY = kApplyTile;
 				const int aw = kApplyTile + 2, aa = aw + 2 * txt.r1, la = kApplyTile / 2 + 2;
 				const size_t shmem = useApply32 ? shmem32
 					: sizeof(float) * (size_t(aa) * aa + size_t(aa) * kApplyTile + 2u * size_t(la) * la + size_t(aw) * aw);
 				std::string hdr = txt.geo + txt.w1 + txt.yread + Define("GS_KAPPA", params.kappa) + Define("GS_FLOOR", params.energyFloor * GrainSplit::DepthScale(params.sourceBits) * GrainSplit::DepthScale(params.sourceBits)) +
-					(useApply32 ? APPLY32_HEADER : APPLY_HEADER) + LOW_S_GLSL;
+					(useApply32 ? APPLY32_HEADER : (std::string(APPLY_HEADER) + LOW_S_GLSL));
 				const char* const applyBody = useApply32 ? APPLY32_BODY : APPLY_BODY;
-				const int gx = (w + tile - 1) / tile, gy = (h + tile - 1) / tile;
+				const int gx = (w + tileX - 1) / tileX, gy = (h + tileY - 1) / tileY;
 				if (compact)
 				{
 					hdr = DefineInt("GS_COMPACT", 1) + Define("GS_CU", codeUnit) + hdr;
 					const pl_shader_desc d[5] = { Sampled("src", plane), Sampled("low", r.low), Sampled("blocks", r.blocks),
 						VpvGpu::Storage("split_a", r.outA), VpvGpu::Storage("split_b", r.outB) };
-					if (!Pass(dispatch, useApply32 ? "VideoProcessor grain split: Wiener share (compact 32x32)" : "VideoProcessor grain split: Wiener share (compact)",
+					if (!Pass(dispatch, useApply32 ? "VideoProcessor grain split: Wiener share (compact 32x16)" : "VideoProcessor grain split: Wiener share (compact)",
 						hdr, applyBody, d, 5, nullptr, 0, gx, gy, shmem, 16, 16, options.timer))
 						return fail("grain split: Wiener pass failed");
 					m_out.split = r.outA;
@@ -1882,7 +1895,7 @@ if (p.x < GS_W && p.y < GS_H) {
 				{
 					const pl_shader_desc d[4] = { Sampled("src", plane), Sampled("low", r.low), Sampled("blocks", r.blocks),
 						VpvGpu::Storage("split_out", r.outFull) };
-					if (!Pass(dispatch, useApply32 ? "VideoProcessor grain split: Wiener share (32x32)" : "VideoProcessor grain split: Wiener share",
+					if (!Pass(dispatch, useApply32 ? "VideoProcessor grain split: Wiener share (32x16)" : "VideoProcessor grain split: Wiener share",
 						hdr, applyBody, d, 4, nullptr, 0, gx, gy, shmem, 16, 16, options.timer))
 						return fail("grain split: Wiener pass failed");
 					m_out.split = r.outFull;
