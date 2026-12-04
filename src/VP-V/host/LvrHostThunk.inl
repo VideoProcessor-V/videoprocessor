@@ -399,11 +399,7 @@ namespace
 template<class SettingsT>
 void VpvHostAccess::OnSettingsLoaded(const ConfigFile& config, SettingsT& settings)
 {
-	OnSettingsLoaded(
-		config,
-		settings.presentEveryVsync,
-		settings.chromaUpscaler,
-		settings.dithering);
+	OnSettingsLoaded(config, settings.presentEveryVsync, settings.chromaUpscaler, settings.dithering);
 }
 
 template<class HostImpl, class DeviceParamsT>
@@ -417,8 +413,7 @@ template<class HostImpl, class GpuT>
 void VpvHostAccess::OnGpuCreated(HostImpl& h, GpuT gpu, ID3D11Device* device)
 {
 	const bool originalPathway = OriginalPathwayOf(h);
-	if (originalPathway)
-		return;
+	if (originalPathway) return;
 	OnGpuCreated(static_cast<void*>(&h), static_cast<const void*>(gpu), device);
 }
 
@@ -430,14 +425,10 @@ void VpvHostAccess::OnGpuReleased(HostImpl& h)
 
 // VPV-GATED
 template<class VideoStatePtrT>
-bool VpvHostAccess::DecideIngress(
-	LibplaceboVideoRenderer& r,
-	VideoFrame& videoFrame,
-	const VideoStatePtrT& frameState)
+bool VpvHostAccess::DecideIngress(LibplaceboVideoRenderer& r, VideoFrame& videoFrame, const VideoStatePtrT& frameState)
 {
 	const bool originalPathway = OriginalPathwayOf(r);
-	if (originalPathway)
-		return true;
+	if (originalPathway) return true;
 	return DecideIngress(r, videoFrame, static_cast<const void*>(&frameState));
 }
 
@@ -446,91 +437,60 @@ template<class QueuedFrameT>
 void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, QueuedFrameT& queued)
 {
 	const bool originalPathway = OriginalPathwayOf(r);
-	if (originalPathway)
-		return;
+	if (originalPathway) return;
 	OnFrameEnqueued(r, static_cast<void*>(&queued));
 }
 
 // VPV-GATED
 template<class VideoStatePtrT, class ConvertedPtrT>
 bool VpvHostAccess::ConvertFrame(
-	LibplaceboVideoRenderer& r,
-	const VideoFrame& frame,
-	const VideoStatePtrT& state,
-	ConvertedPtrT& converted,
-	std::string& error)
+	LibplaceboVideoRenderer& r, const VideoFrame& frame, const VideoStatePtrT& state, ConvertedPtrT& converted, std::string& error)
 {
 	const bool originalPathway = OriginalPathwayOf(r);
-	if (originalPathway)
-		return false;
-	return ConvertFrame(
-		r, frame, static_cast<const void*>(&state), static_cast<void*>(&converted), error);
+	if (originalPathway) return false;
+	return ConvertFrame(r, frame, static_cast<const void*>(&state), static_cast<void*>(&converted), error);
 }
 
 // VPV-GATED
 template<class VideoStatePtrT>
 void VpvHostAccess::OnConvertedPublished(
-	LibplaceboVideoRenderer& r,
-	bool ok,
-	const VideoFrame& frame,
-	const VideoStatePtrT& state,
-	uint64_t sequence)
+	LibplaceboVideoRenderer& r, bool ok, const VideoFrame& frame, const VideoStatePtrT& state, uint64_t sequence)
 {
 	const bool originalPathway = OriginalPathwayOf(r);
-	if (originalPathway)
-		return;
+	if (originalPathway) return;
 	OnConvertedPublished(r, ok, frame, static_cast<const void*>(&state), sequence);
 }
 
 // VPV-GATED
 template<class VideoStatePtrT>
 void VpvHostAccess::OnFrameDequeued(
-	LibplaceboVideoRenderer& r,
-	const VideoStatePtrT& state,
-	uint64_t sourceSequence,
-	uint64_t frameGeneration,
-	bool discontinuity)
+	LibplaceboVideoRenderer& r, const VideoStatePtrT& state, const VideoFrame& frame, uint64_t sourceSequence, uint64_t frameGeneration)
 {
 	const bool originalPathway = OriginalPathwayOf(r);
-	if (originalPathway)
-		return;
-	OnFrameDequeued(
-		r, static_cast<const void*>(&state), sourceSequence, frameGeneration, discontinuity);
+	if (originalPathway) return;
+	OnFrameDequeued(r, static_cast<const void*>(&state), frame, sourceSequence, frameGeneration);
 }
 
 // VPV-GATED
-template<class VideoStatePtrT>
-void VpvHostAccess::PlanOutputs(
-	LibplaceboVideoRenderer& r,
-	uint64_t sourceSequence,
-	uint64_t frameGeneration,
-	double captureRateHz,
-	const VideoStatePtrT& state,
-	const VideoFrame& frame,
-	size_t queueDepthAfterDequeue,
-	size_t desiredQueueDepth)
+template<class VideoStatePtrT, class ConvertedPayloadPtrT>
+void VpvHostAccess::PlanOutputs(LibplaceboVideoRenderer& r, uint64_t sourceSequence, uint64_t frameGeneration,
+	double captureRateHz, const VideoStatePtrT& state, const VideoFrame& frame,
+	const ConvertedPayloadPtrT& convertedPayload, size_t queueDepthAfterDequeue, size_t desiredQueueDepth)
 {
 	const bool originalPathway = OriginalPathwayOf(r);
-	if (originalPathway)
-		return;
-	PlanOutputs(
-		r, sourceSequence, frameGeneration, captureRateHz,
-		static_cast<const void*>(&state), frame, queueDepthAfterDequeue, desiredQueueDepth);
+	if (originalPathway) return;
+	PlanOutputs(r, sourceSequence, frameGeneration, captureRateHz, static_cast<const void*>(&state), frame,
+		static_cast<const void*>(&convertedPayload), queueDepthAfterDequeue, desiredQueueDepth);
 }
 
 // VPV-GATED
 template<class HostImpl, class ConvertedPayloadPtr>
 bool VpvHostAccess::PrepareRawPayload(
-	HostImpl& h,
-	const VideoState& state,
-	const ConvertedPayloadPtr& convertedPayload,
-	VideoFrameFormatterOutputContract& formattedContract)
+	HostImpl& h, const VideoState& state, const ConvertedPayloadPtr& convertedPayload, VideoFrameFormatterOutputContract& formattedContract)
 {
 	const bool originalPathway = OriginalPathwayOf(h);
-	if (originalPathway)
-		return false;
-	return PrepareRawPayload(
-		static_cast<void*>(&h), state, static_cast<const void*>(&convertedPayload), formattedContract);
+	if (originalPathway) return false;
+	return PrepareRawPayload(static_cast<void*>(&h), state, static_cast<const void*>(&convertedPayload), formattedContract);
 }
 
 // VPV-GATED

@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <iosfwd>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -21,7 +22,9 @@ class IVideoFrameFormatter;
 class LibplaceboVideoRenderer;
 class VideoFrame;
 class VideoState;
+struct AlphaDxgiPresentationSample;
 struct ID3D11Device;
+struct IDXGISwapChain;
 struct SceneDetectorResult;
 struct VideoFrameFormatterOutputContract;
 struct pl_d3d11_params;
@@ -35,6 +38,10 @@ struct ContentIntentStatus;
 struct FileFrameTiming;
 extern "C" typedef void(__cdecl* VpDiagnosticHistorySink)(
 	void* context, const char* data, size_t length);
+namespace MotionConfig
+{
+	struct Settings;
+}
 namespace Calibration
 {
 	struct PatternOutputInfo;
@@ -237,41 +244,24 @@ struct VpvHostAccess
 	static void CollectPreviewAhead(LibplaceboVideoRenderer& r);
 	static void RunPreviewAheadWalks(LibplaceboVideoRenderer& r);
 
-	static void OnFrameDequeued(
-		LibplaceboVideoRenderer& r,
-		const void* statePtr,
-		uint64_t sourceSequence,
-		uint64_t frameGeneration,
-		bool discontinuity);
-
+	static void OnFrameDequeued(LibplaceboVideoRenderer& r, const void* statePtr, const VideoFrame& frame, uint64_t sourceSequence, uint64_t frameGeneration);
 	template<class VideoStatePtrT>
-	static void OnFrameDequeued(
-		LibplaceboVideoRenderer& r,
-		const VideoStatePtrT& state,
-		uint64_t sourceSequence,
-		uint64_t frameGeneration,
-		bool discontinuity);
+	static void OnFrameDequeued(LibplaceboVideoRenderer& r, const VideoStatePtrT& state, const VideoFrame& frame, uint64_t sourceSequence, uint64_t frameGeneration);
+	static MotionConfig::Settings ResolveMotionEngine(LibplaceboVideoRenderer& r, const MotionConfig::Settings& billMotion);
+	static MotionConfig::Settings ResolvedMotionSettings(const LibplaceboVideoRenderer& r, const MotionConfig::Settings& billMotion);
+	static bool VpSchedulesRefreshes(LibplaceboVideoRenderer& r);
+	static bool StageVpPhaseFrame(void* h, uint64_t sourceSequence, const pl_frame& image, bool nativeRgbUpload, bool lossless422Upload);
+	static void AdjustPresentSample(void* h, AlphaDxgiPresentationSample& sample, IDXGISwapChain* nativeSwapchain);
+	static bool TryPresentCalibrationPattern(LibplaceboVideoRenderer& r);
+	static bool WaitForDequeueLocked(LibplaceboVideoRenderer& r, std::unique_lock<std::mutex>& lock, bool alreadyReady, bool wakeOnCalibrationPattern);
 
-	static void PlanOutputs(
-		LibplaceboVideoRenderer& r,
-		uint64_t sourceSequence,
-		uint64_t frameGeneration,
-		double captureRateHz,
-		const void* statePtr,
-		const VideoFrame& frame,
-		size_t queueDepthAfterDequeue,
-		size_t desiredQueueDepth);
-
-	template<class VideoStatePtrT>
-	static void PlanOutputs(
-		LibplaceboVideoRenderer& r,
-		uint64_t sourceSequence,
-		uint64_t frameGeneration,
-		double captureRateHz,
-		const VideoStatePtrT& state,
-		const VideoFrame& frame,
-		size_t queueDepthAfterDequeue,
-		size_t desiredQueueDepth);
+	static void PlanOutputs(LibplaceboVideoRenderer& r, uint64_t sourceSequence, uint64_t frameGeneration,
+		double captureRateHz, const void* statePtr, const VideoFrame& frame, const void* convertedPayloadPtr,
+		size_t queueDepthAfterDequeue, size_t desiredQueueDepth);
+	template<class VideoStatePtrT, class ConvertedPayloadPtrT>
+	static void PlanOutputs(LibplaceboVideoRenderer& r, uint64_t sourceSequence, uint64_t frameGeneration,
+		double captureRateHz, const VideoStatePtrT& state, const VideoFrame& frame,
+		const ConvertedPayloadPtrT& convertedPayload, size_t queueDepthAfterDequeue, size_t desiredQueueDepth);
 
 	static size_t ResolveQueueTarget(
 		const LibplaceboVideoRenderer& r,

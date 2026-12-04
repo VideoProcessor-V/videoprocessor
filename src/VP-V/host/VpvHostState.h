@@ -238,6 +238,7 @@ namespace VpvLvrUtil
 // Per-sequence metadata stored off Bill's QueuedFrame so Bill's QueuedFrame stays untouched.
 struct VpvQueuedFrameMeta
 {
+	int64_t callbackQpc = 0;
 	int64_t arrivalQpc = 0;
 	bool arrivalIsFrameStart = false;
 	bool gapBefore = false;
@@ -640,6 +641,7 @@ struct VpvHostAccess::ImplState
 	uint64_t diagExtrasSequence = 0;
 	bool dejudderDolbyVisionTunnel = false;
 	uint64_t dejudderNextSourceSequence = 0;
+	double dejudderNextPts = 0.0;
 	std::shared_ptr<const ConvertedPayload> dejudderNextConvertedPayload;
 	int64_t dejudderArrivalQpc = 0;
 	bool dejudderArrivalIsFrameStart = false;
@@ -827,6 +829,19 @@ struct VpvHostAccess::ImplState
 	std::vector<double> vpPlannedPhases;
 	size_t vpPlannedDrawIndex = 0;
 	uint64_t lastRenderLockedGeneration = 0;
+	uint64_t currentSourceSequence = 0;
+	uint64_t currentFrameGeneration = 0;
+	MotionConfig::Settings resolvedMotionSettings;
+	bool hasResolvedMotionSettings = false;
+	int drawWidth = 0;
+	int drawHeight = 0;
+	size_t drawRowBytes = 0;
+	uint64_t drawSourceSequence = 0;
+	bool drawCadenceRepeat = false;
+	bool drawUploadAttempted = false;
+	bool drawUploadReused = false;
+	bool drawUploadedRgbRaw = false;
+	bool drawNativeRgbUpload = false;
 	bool lastLossless422Upload = false;
 	bool lastRawFullRange = false;
 	LibplaceboVideoRenderer* ownerRenderer = nullptr;
@@ -1204,6 +1219,19 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	void WaitForDequeueLocked(
 		std::unique_lock<std::mutex>& lock,
 		bool wakeOnCalibrationPattern = false);
+	static bool WaitForDequeueBillFallback(
+		LibplaceboVideoRenderer& r,
+		std::unique_lock<std::mutex>& lock,
+		bool alreadyReady)
+	{
+		if (!alreadyReady)
+		{
+			r.m_queueChanged.wait(lock, [&r]() {
+				return r.m_stopRequested || r.CanDequeueLocked();
+			});
+		}
+		return false;
+	}
 	void OnTimedVideoFrame(VideoFrame& videoFrame, const FileFrameTiming& timing);
 	bool FileFrameSlotFreeLocked() const;
 	bool WaitForFileFrameSlot(uint32_t timeoutMs);
