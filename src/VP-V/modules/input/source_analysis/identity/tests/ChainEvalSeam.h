@@ -83,6 +83,10 @@ namespace Tests
 			std::function<bool(double sourceSeconds, ChainRow& row)> chainRow;
 			// drained right after chainRow: events that happened since the previous call (written to events.csv, lane "chain")
 			std::function<void(double sourceSeconds, std::vector<ChainEvent>& events)> chainEvents;
+			// SID fix (E1c harness, opt-in): after each analysis call, the classical W1 lane's declared reading (declaredRatio < 1 =
+			// an upscaled declaration, confidence 0..1) and every ABR step event of the consensus lane (boundary time, ratio step).
+			std::function<void(double sourceSeconds, uint64_t seq, double declaredRatio, double confidence)> classical;
+			std::function<void(double boundarySeconds, double ratioStep, uint64_t seq)> abrStep;
 		};
 
 		inline EvalSeam& Seam()

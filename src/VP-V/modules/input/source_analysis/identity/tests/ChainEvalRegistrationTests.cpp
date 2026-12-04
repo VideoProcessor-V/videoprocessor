@@ -180,9 +180,79 @@ namespace Tests
 			return true;
 		}
 
+		// H1 replay variants (SID fix 2026-11-28, test seam only): VP_SOURCE_ID_VARIANTS=<comma list of names> runs one extra chain
+		// estimator per name on the SAME planes, active area and cut / blank stand-ins as the primary chain lane (one decode serves all of
+		// them); VP_SOURCE_ID_VARIANT_OUT=<dir> receives <dir>\<reel>.<name>.csv, one row per 0.5 s analysis call (kVariantHeader). The
+		// primary lane, evaluations.csv and every dump are unchanged. Names: base (defaults), rules (r2 safety rules), joint (rules + S2
+		// joint latch), step (rules + ABR step mark), s2 (rules + joint + step + P3), p3 (convention-driven proposals), floorlive (S3
+		// empirical floor Live), eightbit (S3 8-bit promotion), and the SOTA detectors on top of rules: hdr (#1, PQ transfer on *pq12* reels,
+		// else SDR), nsr (#2), intl (#3), rank (#4), ewa (#5). SOTA #6 (chroma) needs chroma planes, which this luma harness does not have.
+		// Owner 11-28 (SOTA review): VP_SOURCE_ID_SOTA_RAW=1 also writes <reel>.<variant>.raw.csv, one row per evaluation of the
+		// variant estimator with the SOTA #2-#5 raw statistics (EvaluationDetail::sota) and the segment truth (coded / delivered
+		// depth, truth n). VP_SOURCE_ID_FEED_A=1 feeds the classical W1 lane's declared reading as witness A (SetClassicalFresh)
+		// and the consensus lane's ABR step events (NoteAbrStepEvent) to every variant: the E1c re-run input. Both off by default.
+		struct Variant
+		{
+			std::string name;
+			std::unique_ptr<C::ChainEstimator> est;
+			std::ofstream out;
+			std::ofstream raw;
+		};
+		static const char* kRawHeader =
+			"reel,variant,seq,t,seg,coded_bits,bits,truth_n_x,truth_n_y,raster_x,raster_y,"
+			"nsr_ran_x,nsr_n_x,nsr_verdict_x,nsr_bicoh_x,nsr_e2i_x,nsr_kurt_x,nsr_drop_x,nsr_ran_y,nsr_n_y,nsr_verdict_y,nsr_bicoh_y,nsr_e2i_y,nsr_kurt_y,nsr_drop_y,"
+			"intl_bob,intl_weave,intl_kind,bob_vh,bob_hsnr,weave_comb,weave_flat_edge,weave_stride,"
+			"rank_valid_x,rank_eff_x,rank_frames_x,rank_cliff_x,rank_trail_x,rank_valid_y,rank_eff_y,rank_frames_y,rank_cliff_y,rank_trail_y,"
+			"ewa_ran,ewa_verdict,ewa_stat,ewa_sep_l3,ewa_sep_bc,ewa_margin\n";
+		static const char* kVariantHeader =
+			"reel,variant,out_frame,t,seg,bits,state,meas_state_x,meas_state_y,app_state_x,app_state_y,meas_n_x,meas_n_y,app_n_x,app_n_y,"
+			"meas_bits_x,meas_bits_y,app_bits_x,app_bits_y,evaluations\n";
+
+		inline bool VariantSettings(const std::string& name, const std::string& reelId, C::EstimatorSettings& s)
+		{
+			// Owner 11-28 (evaluate at the intended operating point): "a+b" applies both variants' settings, e.g. "s2+nsr" runs SOTA #2 at
+			// its intended point (the S2 set with witness A, where its classical block acts). The name keeps its "s2" prefix for the A feed.
+			const size_t plus = name.find('+');
+			if (plus != std::string::npos)
+				return VariantSettings(name.substr(0, plus), reelId, s) && VariantSettings(name.substr(plus + 1), reelId, s);
+			if (name == "base") return true;
+			if (name == "p3") { s.conventionDrivenProposals = true; return true; }
+			if (name == "floorlive") { s.empiricalFloorMode = C::EmpiricalFloorMode::Live; return true; }
+			if (name == "eightbit") { s.eightBitPromotion = true; return true; }
+			s.safetyRules = true;
+			if (name == "rules") return true;
+			if (name == "joint") { s.jointLatch.enabled = true; return true; }
+			if (name == "step") { s.stepMark.enabled = true; return true; }
+			if (name == "s2") { s.jointLatch.enabled = true; s.stepMark.enabled = true; s.conventionDrivenProposals = true; return true; }
+			if (name == "s2g2")   // decision G comparison (owner 11-28): the same S2 set with the G2 once-per-bound joint renewal
+			{
+				s.jointLatch.enabled = true;
+				s.jointLatch.holdPolicy = C::JointHoldPolicy::G2_JointOncePerBound;
+				s.stepMark.enabled = true;
+				s.conventionDrivenProposals = true;
+				return true;
+			}
+			if (name == "hdr")
+			{
+				s.hdrNoise.enabled = true;
+				s.hdrNoise.transfer = reelId.find("pq12") != std::string::npos ? C::HdrTransfer::Pq : C::HdrTransfer::Sdr;
+				return true;
+			}
+			if (name == "nsr") { s.neuralSr.enabled = true; return true; }
+			if (name == "intl") { s.interlaced.enabled = true; return true; }
+			if (name == "rank") { s.staticPatchRank.enabled = true; return true; }
+			if (name == "ewa") { s.ewaJinc.enabled = true; return true; }
+			return false;
+		}
+
+		struct Rig;
+		inline Rig& R();
+		inline void WriteRawRow(Rig& r, Variant& v, const C::EvaluationDetail& d);
+
 		// One reel's run state (the harness calls the seam on its own thread, one reel at a time).
 		struct Rig
 		{
+			std::vector<std::unique_ptr<Variant>> variants;   // H1 replay variants (empty unless VP_SOURCE_ID_VARIANTS is set)
 			ChainFx::ManualClock clock;   // source time in ms: the estimator's clock
 			std::unique_ptr<C::ChainEstimator> est;
 			std::map<std::string, ReelTruth> truth;
@@ -339,6 +409,48 @@ namespace Tests
 			r.est->SetDiagnosticTag(reelId + ".chain");   // dump v4 (VP_SID_DUMP_V4_DIR): <dir>\<reel>.chain.b_*.csv
 			r.est->SetEvaluationObserver([](const C::EvaluationDetail& d) { WriteCalibrationRows(R(), d); WriteCostRow(R(), d); });
 			r.est->SetMode(C::EstimatorMode::Shadow);
+			for (auto& v : r.variants)
+				if (v->est)
+					v->est->Stop();
+			r.variants.clear();
+			const std::string variantOut = RealClip::Env("VP_SOURCE_ID_VARIANT_OUT");
+			std::string list = RealClip::Env("VP_SOURCE_ID_VARIANTS");
+			if (!variantOut.empty() && !list.empty())
+			{
+				CreateDirectoryA(variantOut.c_str(), nullptr);
+				list += ',';
+				std::string name;
+				for (char ch : list)
+				{
+					if (ch != ',') { name += ch; continue; }
+					C::EstimatorSettings vs;
+					ApplyLever(vs);
+					if (!name.empty() && VariantSettings(name, reelId, vs))
+					{
+						std::unique_ptr<Variant> v(new Variant());
+						v->name = name;
+						v->est.reset(new C::ChainEstimator(vs, r.clock.Fn()));
+						v->est->SetSynchronous(true);
+						v->est->SetMode(C::EstimatorMode::Shadow);
+						std::string file = reelId + "." + name + ".csv";
+						for (char& c : file)
+							if (c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
+								c = '_';
+						v->out.open(variantOut + "\\" + file, std::ios::out | std::ios::trunc);
+						v->out << kVariantHeader;
+						if (RealClip::Env("VP_SOURCE_ID_SOTA_RAW") == "1")
+						{
+							std::string rawFile = file.substr(0, file.size() - 4) + ".raw.csv";
+							v->raw.open(variantOut + "\\" + rawFile, std::ios::out | std::ios::trunc);
+							v->raw << kRawHeader;
+							Variant* vp = v.get();
+							v->est->SetEvaluationObserver([vp](const C::EvaluationDetail& d) { WriteRawRow(R(), *vp, d); });
+						}
+						r.variants.push_back(std::move(v));
+					}
+					name.clear();
+				}
+			}
 			if (r.cal.is_open())
 				r.cal.close();
 			r.calOpen = false;
@@ -382,6 +494,10 @@ namespace Tests
 			if (r.est)
 				r.est->Stop();
 			r.est.reset();
+			for (auto& v : r.variants)
+				if (v->est)
+					v->est->Stop();
+			r.variants.clear();
 		}
 
 		// Stand-in for the monitor's cuts and blanks: a 16 x 9 grid of block means from every 4th pixel; a cut is a large jump of the grid
@@ -412,7 +528,11 @@ namespace Tests
 			mean /= static_cast<float>(blocks.size());
 			const bool blank = mean < 72.0f && top < 90.0f;
 			if (blank && !r.wasBlank)
+			{
 				r.est->NoteEvent(C::EstimatorEvent::Blank, seq);
+				for (auto& v : r.variants)
+					v->est->NoteEvent(C::EstimatorEvent::Blank, seq);
+			}
 			r.wasBlank = blank;
 			if (!r.prevBlocks.empty() && !blank)
 			{
@@ -423,6 +543,8 @@ namespace Tests
 				if (diff > 30.0 && diff > 4.0 * r.diffAverage)
 				{
 					r.est->NoteEvent(C::EstimatorEvent::Cut, seq);
+					for (auto& v : r.variants)
+						v->est->NoteEvent(C::EstimatorEvent::Cut, seq);
 					++r.cutsDetected;
 				}
 				else
@@ -506,6 +628,8 @@ namespace Tests
 					r.est->SetDiagnosticDepths(sg->codedBits, sg->bits);   // dump v4 hint only
 			}
 			r.est->NoteFrame(seq, t, r.active.x, r.active.y, r.active.w, r.active.h);
+			for (auto& v : r.variants)
+				v->est->NoteFrame(seq, t, r.active.x, r.active.y, r.active.w, r.active.h);
 			VpSkeleton::SourceFrameView v;
 			v.seq = seq;
 			v.luma = luma;
@@ -521,6 +645,8 @@ namespace Tests
 				r.lastEvalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 				r.lastEvaluations = r.est->GetCounters().evaluations;
 			}
+			for (auto& vr : r.variants)
+				vr->est->Deliver(v);
 		}
 
 		inline const char* FamilyName(int kernelIndex)
@@ -595,6 +721,91 @@ namespace Tests
 			r.haveLast = true;
 		}
 
+		// One row per variant at the harness's 0.5 s cadence: overall state as the scorer defines it (CONFIDENT = both applied axes
+		// confident), per-axis measured / applied states, raster-referenced n (applied 0 = not confident) and the reason bits.
+		inline void WriteVariantRows(Rig& r)
+		{
+			const int dims[2] = { r.rasterW, r.rasterH };
+			const int g = static_cast<int>(r.lastFrameSeq) - 1;
+			const SegTruth* seg = r.haveTruth ? r.cur.SegAt(g) : nullptr;
+			for (auto& v : r.variants)
+			{
+				G::Record rec;
+				if (!v->est->Held().ReadLatest(0, rec))
+					continue;
+				double mn[2] = { 0, 0 }, an[2] = { 0, 0 };
+				for (int a = 0; a < 2; ++a)
+				{
+					const G::AxisGeom& m = rec.measured[a];
+					const G::AxisGeom& p = rec.applied[a];
+					if (m.n > 0 && m.N > 0)
+						mn[a] = static_cast<double>(m.n) / m.N * dims[a];
+					if (IsConfident(p.state) && p.n > 0 && p.N > 0)
+						an[a] = static_cast<double>(p.n) / p.N * dims[a];
+				}
+				const bool both = IsConfident(rec.applied[0].state) && IsConfident(rec.applied[1].state);
+				v->out << CsvText(r.cur.id) << ',' << v->name << ',' << g << ',' << Num(r.lastFrameT) << ',' << (seg ? seg->idx : -1) << ','
+					<< (seg ? seg->bits : 0) << ',' << (both ? "CONFIDENT" : "UNSURE") << ','
+					<< Upper(G::StateText(rec.measured[0].state)) << ',' << Upper(G::StateText(rec.measured[1].state)) << ','
+					<< Upper(G::StateText(rec.applied[0].state)) << ',' << Upper(G::StateText(rec.applied[1].state)) << ','
+					<< Num(mn[0]) << ',' << Num(mn[1]) << ',' << Num(an[0]) << ',' << Num(an[1]) << ','
+					<< rec.measured[0].reasonBits << ',' << rec.measured[1].reasonBits << ',' << rec.applied[0].reasonBits << ','
+					<< rec.applied[1].reasonBits << ',' << v->est->GetCounters().evaluations << "\n";
+			}
+		}
+
+		inline void WriteRawRow(Rig& r, Variant& v, const C::EvaluationDetail& d)
+		{
+			if (!v.raw.is_open())
+				return;
+			const int g = static_cast<int>(d.seq) - 1;
+			const SegTruth* seg = r.haveTruth ? r.cur.SegAt(g) : nullptr;
+			const C::EvaluationDetail::SotaRaw& x = d.sota;
+			std::ostringstream o;
+			o << CsvText(r.cur.id) << ',' << v.name << ',' << d.seq << ',' << Num(static_cast<double>(d.timeUs) / 1e6) << ','
+				<< (seg ? seg->idx : -1) << ',' << (seg ? seg->codedBits : 0) << ',' << (seg ? seg->bits : 0) << ','
+				<< (seg ? seg->truthN[0] : 0) << ',' << (seg ? seg->truthN[1] : 0) << ',' << r.rasterW << ',' << r.rasterH;
+			for (int a = 0; a < 2; ++a)
+				o << ',' << x.nsrRan[a] << ',' << x.nsrN[a] << ',' << x.nsrVerdict[a] << ',' << Num(x.nsrBicoherence[a]) << ','
+					<< Num(x.nsrEdgeToInteriorHf[a]) << ',' << Num(x.nsrKurtosis[a]) << ',' << Num(x.nsrDropExcess[a]);
+			o << ',' << x.intlBobRan << ',' << x.intlWeaveRan << ',' << x.intlKind << ',' << Num(x.bobAxisVOverH) << ',' << Num(x.bobHorizSnr)
+				<< ',' << Num(x.weaveCombRatio) << ',' << Num(x.weaveFlatToEdge) << ',' << x.weaveStride;
+			for (int a = 0; a < 2; ++a)
+				o << ',' << x.rankValid[a] << ',' << x.rankEffective[a] << ',' << x.rankStaticFrames[a] << ',' << Num(x.rankCliffRatio[a]) << ','
+					<< Num(x.rankTrailingShare[a]);
+			o << ',' << x.ewaRan << ',' << x.ewaVerdict << ',' << Num(x.ewaStat) << ',' << Num(x.ewaSepLanczos3) << ',' << Num(x.ewaSepBicubic)
+				<< ',' << Num(x.ewaMargin) << '\n';
+			v.raw << o.str();
+		}
+
+		// E1c harness (VP_SOURCE_ID_FEED_A=1): witness A and the ABR marks, forwarded to every variant.
+		inline void OnClassical(double t, uint64_t seq, double declaredRatio, double confidence)
+		{
+			Rig& r = R();
+			if (r.variants.empty() || RealClip::Env("VP_SOURCE_ID_FEED_A") != "1")
+				return;
+			C::ClassicalFreshInput in;
+			in.valid = confidence > 0.0;
+			in.ratioH = declaredRatio;
+			in.ratioV = declaredRatio;
+			in.frameSeq = seq;
+			in.timeUs = static_cast<int64_t>(t * 1e6);
+			in.analysisIntervalSec = 0.5;
+			for (auto& v : r.variants)
+				if (v->name == "joint" || v->name.compare(0, 2, "s2") == 0)   // only the joint-latch variants take witness A
+					v->est->SetClassicalFresh(in);
+		}
+
+		inline void OnAbrStep(double boundarySeconds, double ratioStep, uint64_t seq)
+		{
+			Rig& r = R();
+			if (r.variants.empty() || RealClip::Env("VP_SOURCE_ID_FEED_A") != "1")
+				return;
+			for (auto& v : r.variants)
+				if (v->name == "joint" || v->name == "step" || v->name.compare(0, 2, "s2") == 0)
+					v->est->NoteAbrStepEvent(static_cast<int64_t>(boundarySeconds * 1e6), ratioStep, seq);
+		}
+
 		inline bool OnChainRow(double, SidChain::ChainRow& row)
 		{
 			Rig& r = R();
@@ -651,6 +862,7 @@ namespace Tests
 			}
 			row.ms = r.lastEvalMs;
 			TrackEvents(r, rec, measuredN, appliedN);
+			WriteVariantRows(r);
 			return true;
 		}
 
@@ -669,6 +881,8 @@ namespace Tests
 			s.frame = &OnFrame;
 			s.chainRow = &OnChainRow;
 			s.chainEvents = &OnChainEvents;
+			s.classical = &OnClassical;
+			s.abrStep = &OnAbrStep;
 		});
 	}
 
