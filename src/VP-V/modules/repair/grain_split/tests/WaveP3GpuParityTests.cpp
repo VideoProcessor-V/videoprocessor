@@ -390,16 +390,15 @@ namespace WaveP3GpuParityTestsNs
 		}
 
 		// No-cut deterministic scene reader for TextureRestore GPU vs CPU parity.
-		VpDetailRestore::SceneAnswer NoCutSceneReader(uint64_t seq)
+		bool NoCutSceneReader(uint64_t, FrameAnalysis::Scene& s)
 		{
-			VpDetailRestore::SceneAnswer a;
-			a.available = true;
-			a.group.seq = seq;
-			a.group.cut = false;
-			a.group.fade = false;
-			a.group.fadeKeep = 1.0f;
-			a.group.confirmed = true;
-			return a;
+			s = FrameAnalysis::Scene();
+			s.origin = FrameAnalysis::SceneOrigin::Vp;
+			s.cut = false;
+			s.fade = false;
+			s.fadeKeep = 1.0f;
+			s.confirmed = true;
+			return true;
 		}
 
 		TextureRestoreModel::Image MakeTextureRestoreScene(int w, int h, uint32_t seed)
