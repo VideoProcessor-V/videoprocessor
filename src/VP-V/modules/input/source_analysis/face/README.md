@@ -30,7 +30,7 @@ Layout and the reader's `View` (magic, version, grid check): `FaceMask.h`. Unit 
 |---|---|---|---|---|---|---|---|---|
 | `face_detect` | [vpv.skeleton] | enum | off, on | off | VP-V > Developer > Pipeline & Diagnostics | off (forced; nothing registered) | `product.face_mask` ("Faces: not detected (<reason>)": runtime / model / DirectML device missing, run failed, frame not reached); Ctrl+I `faces:` line while on; invalid value: `skeleton_settings` | same on all (default off until measured) |
 
-`face_detect = on` needs the analysis lane (`analysis_lane`, on by default). An invalid value keeps off and is listed with the lane's key problems.
+`face_detect = on` needs the analysis lane (`analysis_lane = on`). An invalid value keeps off and is listed with the lane's key problems.
 
 ## Fallbacks (visible, never log-only)
 

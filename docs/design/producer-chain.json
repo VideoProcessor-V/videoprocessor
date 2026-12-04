@@ -1327,6 +1327,25 @@
    ]
   },
   {
+   "id": "kFaceMask",
+   "label": "face.mask",
+   "token": "face.mask",
+   "name": "face mask",
+   "backend": "Cpu",
+   "variants": "Identical",
+   "noOfaSubstitute": null,
+   "shortQueueSubstitute": null,
+   "lane": "-",
+   "producer_files": [
+    "input/source_analysis/face/FaceMaskFill.h"
+   ],
+   "producer_text": "",
+   "reserved": false,
+   "no_producer": false,
+   "no_producer_owner": "",
+   "edges": []
+  },
+  {
    "id": "kP10gGrainLevel",
    "label": "P10g",
    "token": "grain.level",
@@ -1460,7 +1479,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       2641,
+       2708,
        "const AnalysisLane::ProductRead r10 = b->lane.ReadOf(VpSkeleton::kP10GrainSplit, seq);"
       ]
      ],
@@ -1484,7 +1503,7 @@
       ],
       [
        "control/skeleton/SkeletonModule.cpp",
-       2663,
+       2730,
        "const AnalysisLane::ProductRead r11 = b->lane.ReadOf(VpSkeleton::kP11RegionBlockStats, seq);"
       ]
      ],
@@ -1503,7 +1522,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       353,
+       354,
        "const VpSkeleton::AcquireResult src = m->Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu"
       ]
      ],
@@ -2272,6 +2291,7 @@
   ],
   "topological_order": [
    "kCameraFitField",
+   "kFaceMask",
    "kFocusMap",
    "kP0RebaseDecision",
    "kP13SourceRing",
@@ -2310,6 +2330,7 @@
   ],
   "levels": {
    "kCameraFitField": 0,
+   "kFaceMask": 0,
    "kFocusMap": 0,
    "kP0RebaseDecision": 0,
    "kP13SourceRing": 0,
