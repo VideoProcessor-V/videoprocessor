@@ -45,6 +45,8 @@ namespace Gpu
 
 	namespace ChromaShaders
 	{
+		const std::string& CachedChromaBandTapsHeader();
+		const std::string& CachedChromaHalfBaseTapHeader();
 		std::string BuildChromaBandTapsHeader();
 		std::string BuildChromaHalfBaseTapHeader();
 		extern const char* const kChromaLFetchHelper;
@@ -80,6 +82,7 @@ namespace Gpu
 		extern const char* const kPassChromaCellStatsPart1b;
 		extern const char* const kPassChromaCellStatsPart2a;
 		extern const char* const kPassChromaCellStatsPart2b;
+		const std::string& CachedPassChromaCellStatsBody();
 		std::string BuildPassChromaCellStatsBody();
 
 		// ---- PROD-GPU-BUG-18: Exact Unsplit Chroma Projection-IR Helper (1:1 with CPU TdV2Chroma.h:3697-3722) ----
@@ -88,6 +91,7 @@ namespace Gpu
 		// ---- PASS C2EB-PREP (PROD-GPU-BUG-1 / PROD-GPU-BUG-4 / PROD-GPU-BUG-5 / PROD-GPU-BUG-18): Per-Cell Band-Pooled Chroma c_IV Prep ----
 		extern const char* const kPassChromaEbPriorPrepPart1;
 		extern const char* const kPassChromaEbPriorPrepPart2;
+		const std::string& CachedPassChromaEbPriorPrepBody();
 		std::string BuildPassChromaEbPriorPrepBody();
 
 		// ---- PASS C2EB-REDUCE (OPT-4): Parallel (6 x 2) 1-Slice-Per-WG 4-Pass 8-Bit IEEE-754 Radix Exact Median + tau^2 ----
@@ -99,18 +103,21 @@ namespace Gpu
 		extern const char* const kPassChromaMergeSolvePart2a;
 		extern const char* const kPassChromaMergeSolvePart2b;
 		extern const char* const kPassChromaMergeSolvePart3;
+		const std::string& CachedPassChromaMergeSolveBody();
 		std::string BuildPassChromaMergeSolveBody();
 
 		// ---- PASS C3: Coded-Grid Chroma Blend + 3-Sigma Per-Corner Huber + Parseval Pixel Bound ----
 		extern const char* const kPassChromaBlendHeader;
 		extern const char* const kPassChromaBlendBoundPart1;
 		extern const char* const kPassChromaBlendBoundPart2;
+		const std::string& CachedPassChromaBlendBoundBody();
 		std::string BuildPassChromaBlendBoundBody();
 
 		// ---- PASS C4: Fused Layer-4 TdGuardPort Grain-Preserving Signed-Delta Output (Cb & Cr in ONE pass!) ----
 		extern const char* const kPassChromaGuardHeader;
 		extern const char* const kPassChromaGuardPart1;
 		extern const char* const kPassChromaGuardPart2;
+		const std::string& CachedPassChromaGuardBody();
 		std::string BuildPassChromaGuardBody();
 
 		// ---- PASS C4B (L-3 / CHR-MEDIUM-1): Bilinear Smooth Layer-4 Add-Back Apply on Coded Chroma Grid ----
@@ -541,6 +548,127 @@ namespace Gpu
 		pl_tex inLumaCellWeightsTex_ = nullptr;
 		// Reusable readonly parameter SSBO for compute passes that exceed D3D11's 14-slot CBV binding limit.
 		pl_buf paramSsbo_ = nullptr;
+
+		// Composed GLSL pass-header caches (keyed by every compile-time #define input; cleared in Release()).
+		struct ChromaEarlyHeaderKey
+		{
+			int lumaW = 0;
+			int lumaH = 0;
+			int cw = 0;
+			int ch = 0;
+			int cellPx = 0;
+			int cW = 0;
+			int cH = 0;
+			int dW = 0;
+			int dH = 0;
+			int cSubX = 0;
+			int cSubY = 0;
+			int dSubX = 0;
+			int dSubY = 0;
+
+			bool operator==(const ChromaEarlyHeaderKey& o) const
+			{
+				return lumaW == o.lumaW && lumaH == o.lumaH && cw == o.cw && ch == o.ch &&
+				       cellPx == o.cellPx && cW == o.cW && cH == o.cH && dW == o.dW && dH == o.dH &&
+				       cSubX == o.cSubX && cSubY == o.cSubY && dSubX == o.dSubX && dSubY == o.dSubY;
+			}
+		};
+		struct ChromaEarlyHeaderCache
+		{
+			bool valid = false;
+			ChromaEarlyHeaderKey key{};
+			std::string codedDimHdr;
+			std::string delivDimHdr;
+			std::string anchorReduceHdr;
+			std::array<std::string, 2> applyHdr;
+
+			void Clear() { *this = ChromaEarlyHeaderCache{}; }
+		};
+
+		struct ChromaCoreHeaderKey
+		{
+			int lumaW = 0;
+			int lumaH = 0;
+			int cw = 0;
+			int ch = 0;
+			int cellPx = 0;
+			int cW = 0;
+			int cH = 0;
+			int cHalfW = 0;
+			int cHalfH = 0;
+			int cSubX = 0;
+			int cSubY = 0;
+			int dSubX = 0;
+			int dSubY = 0;
+			int sourceBits = 0;
+			bool coarseOnly = false;
+			bool halfChromaL = false;
+			bool norm16ChromaL = false;
+			bool norm16ChromaMH = false;
+			bool phaseAEarlyOut = false;
+			bool checkerboardStats = false;
+			bool bilinearWarp = false;
+			bool enableAqStepScaling = false;
+			bool enableActiveCornerHuberRenorm = false;
+
+			bool operator==(const ChromaCoreHeaderKey& o) const
+			{
+				return lumaW == o.lumaW && lumaH == o.lumaH && cw == o.cw && ch == o.ch &&
+				       cellPx == o.cellPx && cW == o.cW && cH == o.cH &&
+				       cHalfW == o.cHalfW && cHalfH == o.cHalfH &&
+				       cSubX == o.cSubX && cSubY == o.cSubY && dSubX == o.dSubX && dSubY == o.dSubY &&
+				       sourceBits == o.sourceBits && coarseOnly == o.coarseOnly &&
+				       halfChromaL == o.halfChromaL && norm16ChromaL == o.norm16ChromaL &&
+				       norm16ChromaMH == o.norm16ChromaMH && phaseAEarlyOut == o.phaseAEarlyOut &&
+				       checkerboardStats == o.checkerboardStats && bilinearWarp == o.bilinearWarp &&
+				       enableAqStepScaling == o.enableAqStepScaling &&
+				       enableActiveCornerHuberRenorm == o.enableActiveCornerHuberRenorm;
+			}
+		};
+		struct ChromaCoreHeaderCache
+		{
+			bool valid = false;
+			ChromaCoreHeaderKey key{};
+			double coarseSigmaX = 0.0;
+			double coarseSigmaY = 0.0;
+			int coarseRadX = 0;
+			int coarseRadY = 0;
+			double effLowGain = 0.0;
+			double effLowOrigin = 0.0;
+			std::string staticGeom;
+			std::string chromaGeom;
+			std::string chOpt3Defines;
+			std::string chromaGeomCoreHdr;
+			std::array<std::string, 2> reduceHdr;
+			std::string mgHdr;
+			std::string cBandHdrH;
+			std::string cBandHdrV;
+			std::string cFineDownHdr;
+			std::string cHalfL2DHdr;
+			std::string cWarpHdr;
+			std::string c2aHdr;
+			std::string c2ebPrepHdr;
+			std::string c2ebRedHdr;
+			std::string c2bHdr;
+			std::string c2LdHdr;
+			std::string c3Hdr;
+			std::string c4GeomSitedHdr;
+			std::array<std::string, 2> c4Hdr;
+			std::string csumHdr;
+
+			void Clear() { *this = ChromaCoreHeaderCache{}; }
+		};
+
+		ChromaEarlyHeaderCache chromaEarlyHeaderCache_;
+		ChromaCoreHeaderCache chromaCoreHeaderCache_;
+
+		// Reusable cell-grid host staging/readback scratch buffers (freed in Release()).
+		std::vector<float> scratchMotVecBuf_;
+		std::vector<float> scratchMotMetaBuf_;
+		std::vector<float> scratchFloatBuf_;
+		std::vector<float> scratchDiagBuf_;
+		std::vector<float> scratchGuardBuf_;
+		std::vector<float> scratchWarpBuf_;
 
 		A2ePriorHistory a2eHistoryCb_;
 		A2ePriorHistory a2eHistoryCr_;
