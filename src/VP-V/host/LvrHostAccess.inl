@@ -3415,11 +3415,20 @@ void VpvHostAccess::BeforeBuild(LibplaceboVideoRenderer& r)
 	}
 	if (rs.m_boundImpl)
 	{
-		VpvHostStore::DestroyImpl(rs.m_boundImpl);
+		if (rs.m_boundImpl == r.m_impl.get())
+		{
+			VpvHostAccess::OnGpuReleased(static_cast<void*>(rs.m_boundImpl));
+		}
+		else
+		{
+			if (ImplState* stale = VpvHostStore::FindImpl(rs.m_boundImpl))
+				RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::Shutdown, stale);
+			VpvHostStore::DestroyImpl(rs.m_boundImpl);
+		}
 		rs.m_boundImpl = nullptr;
 	}
 	if (r.m_impl)
-		VpvHostStore::DestroyImpl(r.m_impl.get());
+		VpvHostAccess::OnGpuReleased(static_cast<void*>(r.m_impl.get()));
 }
 
 void VpvHostAccess::AfterBuild(LibplaceboVideoRenderer& r)
@@ -3480,6 +3489,8 @@ void VpvHostAccess::AfterRetire(LibplaceboVideoRenderer& r) noexcept
 		RendererState* rs = VpvHostStore::FindRenderer(&r);
 		if (rs && !r.m_impl && rs->m_boundImpl)
 		{
+			if (ImplState* stale = VpvHostStore::FindImpl(rs->m_boundImpl))
+				RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::Shutdown, stale);
 			VpvHostStore::DestroyImpl(rs->m_boundImpl);
 			rs->m_boundImpl = nullptr;
 		}
@@ -3514,12 +3525,26 @@ void VpvHostAccess::BeforeRendererDestroying(LibplaceboVideoRenderer& r) noexcep
 			rs->m_dynamicDrive.ParkForHoldover(rs->DynamicDriveContext());
 			if (rs->m_boundImpl)
 			{
-				VpvHostStore::DestroyImpl(rs->m_boundImpl);
+				if (rs->m_boundImpl == r.m_impl.get())
+				{
+					// Derived ~Vpv::Renderer runs BEFORE base ~LibplaceboVideoRenderer::RetireOutput():
+					// release all VP-V GPU resources and fire GpuReleased while m_impl and d3d11->gpu are
+					// still live (render/conversion threads already joined above), so SkeletonModule never
+					// retains a stale pl_gpu pointer across ImplState address reuse and ComputeOnce logs
+					// its shutdown summary cleanly. Base RetireOutput()'s OnGpuReleased is then an idempotent no-op.
+					VpvHostAccess::OnGpuReleased(static_cast<void*>(rs->m_boundImpl));
+				}
+				else
+				{
+					if (ImplState* stale = VpvHostStore::FindImpl(rs->m_boundImpl))
+						RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::Shutdown, stale);
+					VpvHostStore::DestroyImpl(rs->m_boundImpl);
+				}
 				rs->m_boundImpl = nullptr;
 			}
 		}
 		if (r.m_impl)
-			VpvHostStore::DestroyImpl(r.m_impl.get());
+			VpvHostAccess::OnGpuReleased(static_cast<void*>(r.m_impl.get()));
 		VpvHostStore::DestroyRenderer(&r);
 	}
 	catch (...)
