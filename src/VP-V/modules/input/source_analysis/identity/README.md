@@ -158,6 +158,45 @@ Earlier text kept for the unchanged parts: the latch / crossfade still decide WH
 | `source_id_consensus` | input group (plumbing pending, SID-5: Monitor setter only) | enum | off, shadow, on | off (shadow after phase A, doc 78 D16) | not in Config yet (SID-5, P3 settings mixin) | forced off | "Source identity: off" / "Source identity: shadow (classical decides)" / "Source identity: classical only (<reason>)" / "Source identity: consensus (tier N, level L)"; FallbackCatalog `product.source_quality` | same on all |
 | `source_id_abr_notice` | input group (plumbing pending, SID-5) | bool | on, off | on | not in Config yet (SID-5) | forced off | one-time notice `abr_quality_drop` (only while `source_id_consensus` is on; never in shadow) | same on all |
 
+### Stage S2 / S3 module settings (all default OFF / Off)
+
+All Stage S2/S3 extensions default to OFF/Off so baseline W1 behaviour is preserved when unenabled:
+
+| Setting | Struct / Owner | Type | Default | Purpose / Visibility |
+|---|---|---|---|---|
+| `jointLatch` | `Chain::EstimatorSettings::jointLatch.enabled` | bool | `false` | Two-witness (OD-1/OD-2) joint + chain-alone latch (`ChainJointLatch.h`), including M1 staleness check on the fresh classical witness (timestamp/sequence bounded by 2x analysis interval). Note (M1 / Rule 4): `SourceResolutionMonitor` does not yet feed subtitle or fade voiding flags (`subtitle=false`, `inFade=false`) into the joint latch; subtitle/fade M2 voiding is currently inactive in live monitor wiring. |
+| `stepMark` | `Chain::EstimatorSettings::stepMark.enabled` | bool | `false` | Fast ABR step sentinel & tentative post-mark evidence bucket (`ChainStepMark.h`); raises pending marks, confirms on fresh contradicting classical/chain evidence, or silently merges back on unconfirmed timeout. |
+| `conventionDrivenProposals` | `Chain::EstimatorSettings::conventionDrivenProposals` | bool | `false` | Proposes conventional geometries from `SourceGeometrySet.h` directly alongside/ahead of polyphase proposals. |
+| `edgeStats` | `Chain::EvidenceSettings::edgeStats.enabled` | bool | `false` | Segment-gated excess-variance statistic `T_ev` and isolated-1/2 `k/8` comb check (`ChainEdgeStats.h`); abstains visibly when active null table is not stat-matched. |
+| `empiricalFloorMode` | `Chain::EstimatorSettings::empiricalFloorMode` | enum (`Off`, `Shadow`, `Live`) | `Off` | Per-axis empirical noise-floor estimator (`ChainEdgeStats.h`); `Shadow` measures and dumps without altering decisions, `Live` feeds `max(theoretical, empirical)` with visible per-axis fallback counters. |
+| `eightBitPromotion` | `Chain::EstimatorSettings::eightBitPromotion` | bool | `false` | 8-bit promotion path (enables `edgeStats` and 8-bit stratified depth handling when calibrated tables are available). |
+| `useDepthNullTables` | `Chain::EstimatorSettings::useDepthNullTables` | bool | `false` | Strict bit-depth-stratified null table selection (`NullTables.h`: `N8` / `N10` / `N12`) with visible fallback to `PlaceholderFor(...)` when uncalibrated. |
+| `blockClassicalAloneEntry` | `SourceIdentity::Consensus::Settings::blockClassicalAloneEntry` | bool | `false` (forced on whenever the chain voter is wired, SID fix M3) | OD-1 / owner decision A consensus gate preventing classical-only native->upscaled entry (or downward re-base) without a corroborating chain witness. |
+| `ditherFloorDetailAbove` | `SourceResolution::Tracker::Settings::ditherFloorDetailAbove` | bool | `false` | Dither-floor-aware `DetailAbove` starvation guard (`SourceResolutionDetector.cpp`); uses `max(uniform floor, measured white TPDF tail floor)` rather than assuming TPDF unconditionally. |
+| `p3TwoPass` | `Chain::VerifyOptions::p3TwoPass` | bool | `false` | Two-pass exact verification (`DescaleVerifier.h`): coarse screen at `hw=0` followed by full expansion on dipping/protected candidates; unpromoted screen-only candidates are visibly tagged (`kReasonScreenOnly`). |
+
+### Measurement gates (SID fix 2026-11-28, `chain/SidGates.h`)
+
+Owner OD 11-12 18:09: the SID rules stay DEFAULT OFF until E1c passes or the loop proves them; OD 11-28: the Gemini SID work is
+owner-authorised and still gated. A gate is a compile-time constant that opens only by a reviewed code change citing the evidence.
+
+| Feature | Gate (closed) | While closed |
+|---|---|---|
+| `jointLatch` | `kJointLatchE1cPassed` (E1c failed criteria 1 and 4, `sourceid/eval/e1c/results.md`) | runtime setters (`ChainEstimator::SetJointLatchSettings`, `Monitor::SetChainJointLatch`) refuse, count `gatedRuntimeRequests` and show "held off by measurement gate"; construction settings = offline evaluation, shown "EVALUATION ONLY" |
+| `stepMark.classicalPairConfirm` | `kStepMarkClassicalPairE1cPassed` (E1c criterion 4: the quality-proxy confirmation class) | never confirms, everywhere; counted `classicalFramesIgnoredByGate` |
+| SOTA #1-#5 (`hdrNoise`, `neuralSr`, `interlaced`, `staticPatchRank`, `ewaJinc`) | `kSotaOwnerKept` (frozen, measured, keep / prune = owner decision) | as `jointLatch` |
+| `ditherFloorDetailAbove` | `kDitherFloorNullCalibrated` (no native null for the statistic) | counted (`DitherFloorStarved`), frames stay in the window |
+| `hdrPerceptualNoiseFloor` | `kHdrPerceptualFloorNullCalibrated` | computed into `FrameReading::hdrPerceptualFloor`, the W1 floor decides |
+| `empiricalFloorMode = Live` / `eightBitPromotion` | a depth null table with `Calibrated` provenance for the active depth class | held to shadow (measured, logged; theoretical floor decides), counted `liveFloorHeldNoCalibratedNull`, status "live empirical floor held to shadow" |
+
+Other fix notes: `blockClassicalAloneEntry` is applied automatically whenever the chain voter is wired (owner decision A); the joint
+latch refuses pre-step / other-shot evidence (E1c criterion 1) and keeps the established-stream bar across menus and starvation releases
+(M6); notices are posted on their edge and the queue is bounded (32) and coalescing (M8); the four private FFTs are one shared unit
+(`core/Radix2Fft.h`, U28). Allocation note (L1): the "0 steady-state allocations" claim does not hold on the shadow path (a
+`DetailAboveSnapshot` per analysed frame plus both power spectra, the vectors of `CaptureTrackerReferenceDetails`, the per-call `re` /
+`im` of `ChainResidualSpectrum`); the cost is small and it is documented here rather than claimed away. The SOTA constants described as
+"Rule 1 derived" are post-hoc tunables pending the corpus (L4).
+
 ## Status and fallbacks
 
 - Ctrl+I / Config line `Source identity: ...` (off, off (Original pathway), shadow, classical only (<reason>), consensus), followed by ` | chain: H 1920->3840 lanczos3; V ...` or ` | classical (chain: <state>: <reasons>)` while a chain estimator is wired; the estimator's own line (`Snapshot::chainNote`) rides on the existing stats line.
@@ -176,9 +215,27 @@ The SRM history CSV (`SourceHistoryLog.h/.cpp` in the parent folder, see source_
 Files (`<dir>\<tag>.<kind>.csv`, truncated when opened; the owner's tag from `SetDiagnosticTag`, else `live<k>`, one k per owner shared by its files; the identity harness uses `<reel>.off`, `<reel>.on` (the two monitor lanes), `<reel>.on.monchain` (the lane's own estimator, only while it runs) and `<reel>.chain` (the registered estimator)). Every row carries the caller's depth hint `coded_bits` (the decoded stream's depth) and `output_bits` (the delivered plane's), 0 = unknown, apart from the MEASURED output step (`step_codes`: 4 = an 8-bit picture, 1 = 10-bit). The harness reads them from reels.json segments (`coded_bits`, `bits`).
 - `a_frames` (monitor, ONE ROW PER ANALYSED FRAME; witness A): `seq,t_s,mode,coded_bits,output_bits,informative,informative_tiles,tiles,mixed,blank,black,cut,cuts,shots,ratio,ratio_h,ratio_v,coherence_h,coherence_v,trk_ratio,trk_cand,trk_ratio_h,trk_cand_h,trk_ratio_v,trk_cand_v,declared,conf,axis_ratio_x,axis_ratio_y,axis_conf,axis_conf_h,axis_conf_v,detail_above_raw,detail_above,chain_hold_mask,frame_quality,noise,apl,abr_events,abr_confounded,evidence_s`. `ratio*` / `coherence_*` = the frame's own per-frame reading (both axes, H, V); `trk_*` = the trackers' declared ratio and the candidate being gathered (both, H, V); `declared` / `conf` = the snapped both-axes declaration and its confidence; `axis_*` = the single-axis declaration as published; `axis_conf_h` / `_v` = the raw per-axis confidence (computed whatever the both-axes reading); `detail_above_raw` = the classical veto before the N2 exemption, `detail_above` after it; `frame_quality` / `noise` empty when the pipeline is off; `abr_events` / `abr_confounded` = the detector's running counts.
 - `a_abr` (monitor; pipeline on): `type,report_seq,report_t_s,boundary_seq,boundary_t_s,direction,quality_step,ratio_step,confidence,on_grid,cut_confound,period_s`. `type` = `event` (an emitted step: boundary = the detector's boundary sample, report = the analysed frame that emitted it) or `confounded` (a step on a cut withheld by the detector: report time only, boundary unknown).
-- `b_evals` (estimator, one row per evaluation): `seq,t_s,shot_id,flags,cut,blank,fade,clear_window,menu_hold,abr_step,area_changed,window_cleared,step_codes,floor_codes,coded_bits,output_bits,classical_ok,classical_h,classical_v,safety,state_x,state_y,meas_n_x,meas_n_y,app_state_x,app_state_y,app_n_x,app_n_y,N_x,N_y,llr_x,llr_y,informative_x,informative_y,hold_x,hold_y,probe_seen_x,probe_seen_y,latched,latch_nx,latch_ny,latch_event,latch_confirmed,latch_deferred_now,latch_defer_cancelled,latch_held_back,clock_s,deferred,dwelling,defer_cause,defer_since_s,last_confirm_s,newest_credit_x_s,newest_credit_y_s,acc_x,acc_y,bar,c1,cost_ms,floor_measured`. `shot_id` = the estimator's detected shot; `flags` = the `kEv*` bits consumed; `classical_*` = what `SetClassical` handed over; states are `Geometry::LatchState` numbers (3 = confident, 4 = hold, 5 = abstain); `latch_event` / `defer_cause` = `LatchEvent` numbers (the release CAUSE; 0 none, 1 entered, 2 moved, 3 released (clock), 4 native, 5 menu, 6 ABR, 7 reset, 8 hard bound, 9 ceiling); the latch columns are the built latch's clocks (all zero / inert while `safety` = 0); `floor_measured` = shadow-only second-difference MAD floor measured from the snapshot lines (`MeasuredFloorCodes`, floored at `step_codes / sqrt(12)`, `NaN` when fewer than 64 interior diffs; decision-neutral, `floor_codes` remains the active floor).
+- `b_evals` (estimator, one row per evaluation, **77 columns total**: 58 legacy prefix + 17 Stage S2/S3 + 2 trailing `cost_ms,floor_measured`):
+  `seq,t_s,shot_id,flags,cut,blank,fade,clear_window,menu_hold,abr_step,area_changed,window_cleared,step_codes,floor_codes,coded_bits,output_bits,classical_ok,classical_h,classical_v,safety,state_x,state_y,meas_n_x,meas_n_y,app_state_x,app_state_y,app_n_x,app_n_y,N_x,N_y,llr_x,llr_y,informative_x,informative_y,hold_x,hold_y,probe_seen_x,probe_seen_y,latched,latch_nx,latch_ny,latch_event,latch_confirmed,latch_deferred_now,latch_defer_cancelled,latch_held_back,clock_s,deferred,dwelling,defer_cause,defer_since_s,last_confirm_s,newest_credit_x_s,newest_credit_y_s,acc_x,acc_y,bar,c1,step_mark_state,step_mark_t0_s,step_mark_blocks,step_mark_confirmed,step_mark_cancelled,tentative_bucket_active,tentative_bucket_evals,tentative_bucket_voided,emp_floor_mode,floor_theoretical,emp_floor_x,emp_floor_y,emp_floor_valid_x,emp_floor_valid_y,emp_floor_fallback,null_calibrated,null_depth_class,cost_ms,floor_measured`.
+  Legacy columns 1..58: `shot_id` = the estimator's detected shot; `flags` = the `kEv*` bits consumed; `classical_*` = what `SetClassical` handed over; states are `Geometry::LatchState` numbers (3 = confident, 4 = hold, 5 = abstain); `latch_event` / `defer_cause` = `LatchEvent` numbers (the release CAUSE; 0 none, 1 entered, 2 moved, 3 released (clock), 4 native, 5 menu, 6 ABR, 7 reset, 8 hard bound, 9 ceiling); the latch columns are the built latch's clocks (all zero / inert while `safety` = 0).
+  Stage S2/S3 columns 59..75 (17 columns):
+  - `step_mark_state` (59): `StepMarkState` integer (0 when `stepMark` is off; 0 Idle, 1 Pending, etc.).
+  - `step_mark_t0_s` (60): pending ABR mark timestamp in source seconds (`-1` when no mark is active or `stepMark` is off).
+  - `step_mark_blocks` (61): `1` while a pending mark blocks latch entry/move, else `0`.
+  - `step_mark_confirmed` (62): `1` if the mark was confirmed on this evaluation, else `0`.
+  - `step_mark_cancelled` (63): `1` if the mark timed out / cancelled unconfirmed on this evaluation, else `0`.
+  - `tentative_bucket_active` (64): `1` while post-mark evidence is held in the tentative bucket (`stepMark.IsPending()`), else `0`.
+  - `tentative_bucket_evals` (65): count of evaluations currently buffered in the tentative bucket (`0` when idle/off).
+  - `tentative_bucket_voided` (66): `1` if the tentative bucket / pre-mark evidence was voided on this evaluation, else `0`.
+  - `emp_floor_mode` (67): `EmpiricalFloorMode` integer (`0` Off, `1` Shadow, `2` Live).
+  - `floor_theoretical` (68): theoretical quantization floor `step / sqrt(12)` in 10-bit code units.
+  - `emp_floor_x` (69), `emp_floor_y` (70): measured empirical noise floor in 10-bit code units for H (x) and V (y) axes.
+  - `emp_floor_valid_x` (71), `emp_floor_valid_y` (72): `1` when the per-axis empirical floor measurement succeeded, else `0`.
+  - `emp_floor_fallback` (73): `1` when empirical floor fell back to the theoretical floor on one or both axes, else `0`.
+  - `null_calibrated` (74): `1` when the active depth-selected null table is calibrated (`NullTableSourceKind::Calibrated`), `0` when Placeholder.
+  - `null_depth_class` (75): `BitDepthClassName` string (`N8`, `N10`, `N12`, or `unknown`).
+  Trailing columns 76..77: `cost_ms` (76) and `floor_measured` (77, shadow-only second-difference MAD floor `MeasuredFloorCodes`, floored at `step_codes / sqrt(12)`, `NaN` when fewer than 64 interior diffs; decision-neutral).
 - `b_sizes` (estimator, one row per evaluation x axis x conventional size of `scaling/geometry/SourceGeometrySet.h` on the delivered raster, parked sizes too): `seq,t_s,shot_id,axis,N,n,geometry,parked,valid,stat,kernel,lines,credit_now,raw_now,newest_credit_s,llr_window,shot_open,shot_open_id,shot_open_newest_s,closed_shots,closed_sum,pending,shot_key,shot_start_s,shot_met`. `stat` = the exact statistic (own verifier, all sampled lines); `credit_now` / `raw_now` = what THIS evaluation credited to n (`CreditAtN`, after / before the shot cap); `llr_window` = the shot-capped windowed total (empty: no slot); `shot_open` = the UNCAPPED current-shot credit of n (empty: no slot), `closed_*` = the capped closed shots in the window, `pending` = increments of n held by the 3 s dwell; `shot_key` / `shot_start_s` / `shot_met` = the axis's dwell state.
-- Not in v4 (P2 builds them): the step MARK / tentative bucket of doc 100 s2.5 (rows (iii)); they get columns when the mark exists.
 
 ## Still to do (call sites outside this module)
 
