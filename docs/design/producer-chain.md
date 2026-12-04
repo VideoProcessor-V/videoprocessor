@@ -24,9 +24,9 @@ Counts: R 23, X 6, N 6, NP 33.
 |  |  |  | P7f | R | CameraLabelFill.cpp:42; CameraLabelFill.cpp:68 |
 | **P9** p9_camera_smoothed (variants, short-queue P7) | L-B4 | CameraLinkCore.cpp<br>CameraSmoother.cpp | P7 lead2 | X | outside-acquire: CameraLinkCore.cpp:364; CameraLinkCore.cpp:496; CameraLinkCore.cpp:806 |
 | **P10** grain.split | L-B2 | SkeletonGpuDispatcher.cpp<br>LaneGpuProducts.cpp<br>GrainSplitVariantOwner.h | P4 | R | SkeletonGpuDispatcher.cpp:819; SkeletonGpuDispatcher.cpp:943 / shared dispatcher read; its picture feeds the ownsTap (P10) tap build |
-|  |  |  | P13 | R | GrainSplitVariantOwner.h:251; GrainSplitVariantOwner.h:295 / INTERIM (interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)); flag ViewIsActual: C9b |
+|  |  |  | P13 | R | GrainSplitVariantOwner.h:290; GrainSplitVariantOwner.h:339 / INTERIM (interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)); flag ViewIsActual: C9b |
 | **P10c** grain.split.chroma | L-B2 | GrainSplitVariantOwner.h | P4 | N |  |
-|  |  |  | P13 | R | GrainSplitVariantOwner.h:251; GrainSplitVariantOwner.h:295 |
+|  |  |  | P13 | R | GrainSplitVariantOwner.h:290; GrainSplitVariantOwner.h:339 |
 | **P11** region_block_stats | L-B5 | SkeletonGpuDispatcher.cpp<br>LaneGpuRegionKernel.cpp<br>LaneGpuJobs.h | P10 | R | LaneGpuRegionKernel.cpp:580 |
 |  |  |  | P4 | R | LaneGpuRegionKernel.cpp:642 / P4 reaches the kernel as c.picture, set by the shared dispatcher (generic read, not per product) |
 |  |  |  | P13 | N | INTERIM (interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)) |
@@ -48,19 +48,19 @@ Counts: R 23, X 6, N 6, NP 33.
 | **P14** p14_source_identity | - | SourceIdPipeline.h | P5 | R | SourceIdPipeline.h:126; SourceIdPipeline.h:212 / type-token match only: FrameInput.classical is a monitor snapshot copied by the call site, not an Acquire |
 | **P14g** source_geometry | - | SourceGeometryProduct.h | P5 | N | flag ViewIsActual: C9b |
 | **P7f** p7f_camera_fit_field | L-B6 | CameraFitWorker.cpp | (no inputs) | - | |
-| **band_memo** band_memo | L-B3 | BandMemoFill.h | P1 | R | BandMemoFill.h:248 |
+| **band_memo** band_memo | L-B3 | BandMemoFill.h | P1 | R | BandMemoFill.h:337 |
 | **room_light** room_light | - | RoomLight.h | (no inputs) | - | |
 | **P17** focus_map | L-FOCUS | FocusMapFill.h | edge_map lag1,2 | R | FocusMapFill.h:135; FocusMapFill.h:136 |
 |  |  |  | P11 lag1,2 | R | FocusMapFill.h:192; FocusMapFill.h:211 |
 |  |  |  | P2 lag1 | R | FocusMapFill.h:181 |
 |  |  |  | P7 lag1 | R | FocusMapFill.h:251 |
 | **edge_map** edge_map | L-B5 | EdgeMapFill.h | P13 | R | EdgeMapFill.h:103; EdgeMapFill.h:174 |
-| **P10g** grain.level | L-B2 | GrainLevelGpu.h | P10 | R | GrainLevelGpu.h:240 |
-|  |  |  | P13 | R | GrainLevelGpu.h:229 |
+| **P10g** grain.level | L-B2 | GrainLevelGpu.h | P10 | R | GrainLevelGpu.h:300 |
+|  |  |  | P13 | R | GrainLevelGpu.h:288 |
 | **P7g** p7g_camera_guide | L-B6 | GuideLaneJob.cpp | P7 | N |  |
 |  |  |  | P4 | N |  |
-| **P16** coding_evidence | L-B5 | CodingEvidence.cpp<br>SkeletonModule.cpp | P10 | R | SkeletonModule.cpp:2525 |
-|  |  |  | P11 | R | CodingEvidence.cpp:1056; SkeletonModule.cpp:2547 |
+| **P16** coding_evidence | L-B5 | CodingEvidence.cpp<br>SkeletonModule.cpp | P10 | R | SkeletonModule.cpp:2567 |
+|  |  |  | P11 | R | CodingEvidence.cpp:1056; SkeletonModule.cpp:2589 |
 |  |  |  | P13 | R | SkeletonModule.cpp:295 |
 | **P15** quality_pattern (variants, short-queue P15c) | L-B5 | - | P16 lead1,lead2 | NP | no production producer |
 |  |  |  | P15 lag1 | NP | no production producer |
