@@ -120,6 +120,13 @@ namespace FastObjects
 		ID3D11ShaderResourceView* crPrevSrv = nullptr;
 		ID3D11ShaderResourceView* crCurSrv = nullptr;
 		ID3D11ShaderResourceView* crNextSrv = nullptr;
+		// Optional packed semi-planar CbCr triplet SRVs (NV12 R8G8_UNORM / P010 R16G16_UNORM / R16G16_FLOAT / R32G32_FLOAT).
+		// Channel R = Cb, Channel G = Cr. Mutually exclusive with planar cb*/cr* SRVs: when any cbCr*Srv is non-null
+		// (and chroma is enabled), all three must be non-null 2-channel Texture2D SRVs and planar cb*/cr* must be null,
+		// otherwise Submit fails explicitly with GpuFailure::InvalidInput (Rule 4: zero silent fallbacks).
+		ID3D11ShaderResourceView* cbCrPrevSrv = nullptr;
+		ID3D11ShaderResourceView* cbCrCurSrv = nullptr;
+		ID3D11ShaderResourceView* cbCrNextSrv = nullptr;
 		int chromaWidth = 0;
 		int chromaHeight = 0;
 
@@ -198,6 +205,7 @@ namespace FastObjects
 		bool capacityUpgraded = false;       // True on transition frame that triggered 256 -> 2048 compact tier upgrade (Rule 4)
 		bool clutterOverflow = false;        // True when totalActiveCells > effectiveMaxActiveCells (Rule 4)
 		bool chromaUsed = false;
+		bool packedChromaUsed = false;       // True when packed RG semi-planar CbCr SRVs (NV12/P010) were bound
 		bool causalMode = false;
 		bool dormantCoarse = false;
 		uint32_t dispatchedTileCount = 0;    // M9: number of 64x64 active tiles dispatched (0 = full-frame or dormant)
@@ -226,6 +234,7 @@ namespace FastObjects
 			capacityUpgraded = false;
 			clutterOverflow = false;
 			chromaUsed = false;
+			packedChromaUsed = false;
 			causalMode = false;
 			dormantCoarse = false;
 			dispatchedTileCount = 0;
