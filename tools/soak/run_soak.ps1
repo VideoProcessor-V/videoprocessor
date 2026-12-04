@@ -202,6 +202,8 @@ try {
         )
         if ($NoScreenshots) { $shadowArgs += '--no-screenshots' }
         $shadowProc = Start-Process -FilePath $pyShadowExe -ArgumentList $shadowArgs -WindowStyle Hidden -RedirectStandardError $shadowErrLog -PassThru
+        # Cache Win32 process handle on PowerShell 5.1 so ExitCode is populated after exit.
+        $null = $shadowProc.Handle
         Write-Host ("run_soak: started shadow_watch PID {0} (max_incidents={1}, max_bundle_mb={2}, heartbeat_min={3})" -f $shadowProc.Id, $MaxIncidents, $MaxBundleMb, $HeartbeatMinutes)
     }
     while ($true) {
@@ -228,9 +230,20 @@ try {
                 $shadowEarlyNoted = $true
             }
         }
+        try {
+            $p.Refresh()
+            if ($p.HasExited) { $reason = 'process_exited'; $crash = $true; break }
+            $privBytes = $p.PrivateMemorySize64.ToString($inv)
+            $wsBytes = $p.WorkingSet64.ToString($inv)
+            $handles = $p.HandleCount.ToString($inv)
+            $threads = $p.Threads.Count.ToString($inv)
+        } catch {
+            try { $p.Refresh() } catch {}
+            if ($p.HasExited) { $reason = 'process_exited'; $crash = $true; break }
+            throw
+        }
         $row = @([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'), $el.ToString('0.0', $inv),
-            $p.PrivateMemorySize64.ToString($inv), $p.WorkingSet64.ToString($inv),
-            $p.HandleCount.ToString($inv), $p.Threads.Count.ToString($inv),
+            $privBytes, $wsBytes, $handles, $threads,
             $gui[0], $gui[1], $gpu[0], $gpu[1], $nv[0], $nv[1], $nv[2], $nv[3], $logOff)
         Add-Content -LiteralPath $csv -Value ($row -join ',') -Encoding ASCII
         $i++

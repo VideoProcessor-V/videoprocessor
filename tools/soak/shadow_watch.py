@@ -627,6 +627,8 @@ def _get_win32_gdi():
     user32.IsWindowVisible.restype = wintypes.BOOL
     user32.IsIconic.argtypes = [wintypes.HWND]
     user32.IsIconic.restype = wintypes.BOOL
+    user32.IsHungAppWindow.argtypes = [wintypes.HWND]
+    user32.IsHungAppWindow.restype = wintypes.BOOL
     user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
     user32.GetWindowRect.restype = wintypes.BOOL
     user32.GetWindowDC.argtypes = [wintypes.HWND]
@@ -706,9 +708,11 @@ def _capture_hwnd_to_png(hwnd, width, height, out_path, win32=None):
             return "unavailable:win32_selectobject_failed_%d" % ctypes.get_last_error(), "none"
 
         method = "none"
+        is_hung_fn = getattr(user32, "IsHungAppWindow", None)
+        is_hung = bool(is_hung_fn(hwnd)) if callable(is_hung_fn) else False
         if user32.PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT):
             method = "printwindow_full"
-        elif user32.PrintWindow(hwnd, mem_dc, 0):
+        elif (not is_hung) and user32.PrintWindow(hwnd, mem_dc, 0):
             method = "printwindow"
         elif gdi32.BitBlt(mem_dc, 0, 0, width, height, wnd_dc, 0, 0, SRCCOPY):
             method = "bitblt"
@@ -1618,6 +1622,13 @@ class ShadowObserver:
             try:
                 shutil.rmtree(victim["path"])
             except OSError as ex:
+                if os.path.isdir(victim["path"]):
+                    rem = self._dir_size(victim["path"])
+                    self._total_bundle_bytes = max(0, self._total_bundle_bytes - victim["bytes"] + rem)
+                    victim["bytes"] = rem
+                else:
+                    self._bundles.pop(victim_idx)
+                    self._total_bundle_bytes = max(0, self._total_bundle_bytes - victim["bytes"])
                 self._append_event({
                     "type": "cap_notice",
                     "utc": _fmt_utc(self._utc_fn()),
@@ -2520,7 +2531,7 @@ def main(argv=None):
     def _safe_step(label, fn):
         try:
             fn()
-        except OSError as ex:
+        except (OSError, ValueError, KeyError) as ex:
             print("shadow_watch: warning: %s failed: %s" % (label, ex), file=sys.stderr)
 
     def _drain(flush_partial=False):
