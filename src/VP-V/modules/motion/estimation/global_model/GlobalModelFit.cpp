@@ -713,8 +713,6 @@ namespace CameraModel
 			Params chosen;
 			bool haveChosen = false;
 			double chosenCost = 0;
-			Params bestSim;
-			bool haveBestSim = false;
 			// Early exit: keep H0's (refined) type and try ONE step up from the same weighted set under the same
 			// complexity-penalty test; otherwise run the whole ladder from translation.
 			int tiFirst = 0, tiLast = 3;
@@ -725,11 +723,6 @@ namespace CameraModel
 				chosen = w;
 				chosenCost = supportCost(w);
 				haveChosen = true;
-				if (w.type == ModelType::Translation || w.type == ModelType::Similarity)
-				{
-					bestSim = w;
-					haveBestSim = true;
-				}
 			}
 			for (int ti = tiFirst + (runEarly ? 1 : 0); ti <= tiLast; ++ti)
 			{
@@ -755,11 +748,6 @@ namespace CameraModel
 					chosen = p;
 					chosenCost = cost;
 					haveChosen = true;
-					if (ty == ModelType::Translation || ty == ModelType::Similarity)
-					{
-						bestSim = p;
-						haveBestSim = true;
-					}
 					continue;
 				}
 				const double extra = ParamCount(ty) - ParamCount(chosen.type);
@@ -768,11 +756,6 @@ namespace CameraModel
 				{
 					chosen = p;
 					chosenCost = cost;
-					if (ty == ModelType::Translation || ty == ModelType::Similarity)
-					{
-						bestSim = p;
-						haveBestSim = true;
-					}
 				}
 			}
 			// Early exit, step down: the loop above only tries one step UP from H0's type, so a model that was a
@@ -798,69 +781,13 @@ namespace CameraModel
 							{
 								chosen = lp;
 								chosenCost = costLower;
-								if (lowerTy == ModelType::Translation || lowerTy == ModelType::Similarity)
-								{
-									bestSim = lp;
-									haveBestSim = true;
-								}
 							}
 						}
 					}
 				}
 			}
-			// C4 shear/dipole overfit guard: when Affine or Homography wins on mediocre rawShare (< inlierShareHi)
-			// with statistically significant non-similarity shear (shearEnergy > absThr = absThresholdSigmas * prec)
-			// AND a > absThr top-bottom or left-right signed residual dipole (water-below-horizon shear overfit),
-			// step back cleanly to the best Similarity/Translation model so non-similarity never absorbs a half-frame dipole.
-			if (haveChosen && (chosen.type == ModelType::Affine || chosen.type == ModelType::Homography))
-			{
-				double inlMass = 0.0;
-				const bool cAff = AffineRow(chosen);
-				for (size_t i = 0; i < f.s.size(); ++i)
-				{
-					double r2, pm2;
-					ResidualSq(chosen, cAff, f.s[i], &r2, &pm2);
-					if (r2 <= Threshold2(f, pm2))
-						inlMass += f.s[i].w;
-				}
-				const double chosenRawShare = f.trustSum > 0.0 ? RampMath::Clamp01<double>(inlMass / f.trustSum) : 0.0;
-				const double shearE = ComputeShearEnergy(chosen, f.pic);
-				if (chosenRawShare < c.inlierShareHi && shearE > f.absThr)
-				{
-					if (!haveBestSim)
-					{
-						const ModelType fallbacks[2] = { ModelType::Similarity, ModelType::Translation };
-						for (int fi = 0; fi < 2 && !haveBestSim; ++fi)
-						{
-							const ModelType fty = fallbacks[fi];
-							Params fp;
-							if (static_cast<int>(wbuf.size()) >= MinimalCount(fty)
-								&& FitWeighted(fty, wbuf.data(), static_cast<int>(wbuf.size()), f.halfDiag, fp))
-							{
-								fp.type = fty;
-								if (!IsDegenerate(fp, f.pic))
-								{
-									Refine(f, f.s, fp, irls, refineScratch);
-									if (!IsDegenerate(fp, f.pic))
-									{
-										bestSim = fp;
-										haveBestSim = true;
-									}
-								}
-							}
-						}
-					}
-					if (haveBestSim)
-					{
-						double dipTBc = 0.0, dipLRc = 0.0, dipTBs = 0.0, dipLRs = 0.0;
-						ComputeDipoles(f, chosen, &dipTBc, &dipLRc);
-						ComputeDipoles(f, bestSim, &dipTBs, &dipLRs);
-						const double maxDipole = std::max(std::max(dipTBc, dipLRc), std::max(dipTBs, dipLRs));
-						if (maxDipole > f.absThr)
-							chosen = bestSim;
-					}
-				}
-			}
+			// The legacy C4 shear/dipole step-back is REMOVED (camera audit H1 / R-L1, 2026-11-28): measured on the
+			// coded-picture yardstick it cost tos usable -0.023 and lowered no miss count.
 			ChosenModel r;
 			r.ok = haveChosen;
 			r.model = chosen;
@@ -1214,11 +1141,17 @@ namespace CameraModel
 			return false;
 		}
 
-		static void Finish(Fitter& F, const PairInput& in, const Config& c, const Field& f, bool temporalRead, Cand& cd, double ambiguity, CameraMotion& rec)
+		// consistency: the model the VECTOR self-consistency signals (backward check, temporal consistency) are judged on; null = cd.model.
+		// N1 (camera fix 2026-11-28): after R3 moved the model on the pixels, these signals still compare against the unrefined VECTOR
+		// fields, so judging the refined model there penalised the very bias R3 removed (crowd usable -0.067). They describe the vector
+		// fit; the refine is verified on the pixels by PhotometricVerdict.
+		static void Finish(Fitter& F, const PairInput& in, const Config& c, const Field& f, bool temporalRead, Cand& cd, double ambiguity, CameraMotion& rec,
+			const Params* consistency = nullptr)
 		{
 			Signals sg = cd.sg;
 			sg.ambiguity = ambiguity;
-			const Params& model = cd.model;
+			const Params& model = consistency ? *consistency : cd.model;
+			const Params& published = cd.model;
 			const double rawShare = cd.rawShare;
 			// Backward check.
 			if (in.bwdX != nullptr && in.bwdY != nullptr && in.bwdTrust != nullptr)
@@ -1288,9 +1221,19 @@ namespace CameraModel
 
 			SimilarityRates rates;
 			const bool haveRates = ToSimilarity(model, in.picture, in.pairSeconds, rates);
+			SimilarityRates publishedRates;
+			const bool havePublished = consistency ? ToSimilarity(published, in.picture, in.pairSeconds, publishedRates) : haveRates;
+			if (consistency == nullptr)
+				publishedRates = rates;
+			if (havePublished)
+				rec.rates = publishedRates;
+			// R-M3 / N1: remember the vector rates of a refined record for the temporal history (HistoryRates).
+			F.m_haveConsistencyRates = consistency != nullptr && haveRates;
+			F.m_consistencySeq = in.seq;
+			if (F.m_haveConsistencyRates)
+				F.m_consistencyRates = rates;
 			if (haveRates)
 			{
-				rec.rates = rates;
 				if (temporalRead && F.m_temporal.Valid())
 				{
 					double fl[4];
@@ -1305,7 +1248,7 @@ namespace CameraModel
 			sg.logit = logit;
 			rec.signals = sg;
 			rec.confidence = 1.0 / (1.0 + std::exp(-logit));
-			rec.params = model;
+			rec.params = published;
 			rec.valid = true;
 			if (sg.ambiguity < kAmbiguousGate)
 				rec.reason = Reason::Ambiguous;
@@ -1857,6 +1800,13 @@ namespace CameraModel
 						if (b > xB) { xB = b; xA = a; xP = cands[k]; }
 						if (raw > xBr) { xBr = raw; xAr = a; xPr = cands[k]; }
 					}
+					if (haveBest)
+					{
+						int a = 0, raw = 0;
+						const int b = exclusive(bestP, &a, &raw);
+						if (b > xB) { xB = b; xA = a; xP = bestP; }
+						if (raw > xBr) { xBr = raw; xAr = a; xPr = bestP; }
+					}
 					for (size_t k = 0; k < bandCands.size(); ++k)
 					{
 						int a = 0, raw = 0;
@@ -1884,7 +1834,9 @@ namespace CameraModel
 						bool demote = xAmb < kAmbiguousGate;
 						if (demote && c.exclusiveLayerSplit)
 						{
-							const ModelType ty = xP.type;
+							// Symmetric rigid 2D layer class (Similarity when permitted by maxModel, else Translation) so
+							// a zooming/rotating layer is never crippled to 2-DOF Translation during support comparison.
+							const ModelType splitTy = std::min(maxModel, ModelType::Similarity);
 							Params la = cdA.model, lb = xP;
 							int na = 0, nb = 0;
 							bool ok = true;
@@ -1919,13 +1871,15 @@ namespace CameraModel
 								nb = static_cast<int>(sb.size());
 								if (pass == 2)
 									break;
-								Params ra;
-								ok = na >= MinimalCount(ty) && nb >= MinimalCount(ty) && FitWeighted(ty, sa.data(), na, f.halfDiag, ra);
+								Params ra, rb;
+								ok = na >= MinimalCount(splitTy) && nb >= MinimalCount(splitTy)
+									&& FitWeighted(splitTy, sa.data(), na, f.halfDiag, ra)
+									&& FitWeighted(splitTy, sb.data(), nb, f.halfDiag, rb);
 								if (!ok)
 									break;
-								ra.type = ty;
+								ra.type = splitTy;
+								rb.type = splitTy;
 								Refine(f, sa, ra, std::max(1, irls), &F.m_scratchRefineBuf);
-								Params rb = lb;
 								Refine(f, sb, rb, std::max(1, irls), &F.m_scratchRefineBuf);
 								ok = !IsDegenerate(ra, f.pic) && !IsDegenerate(rb, f.pic);
 								la = ra;
@@ -1935,49 +1889,126 @@ namespace CameraModel
 							const bool distinct = MaxCornerDifference(la, lb, f.pic) * f.diag > f.absThr;
 							if (bendOnly)
 							{
-								auto departs = [&](const Params& layer, const std::vector<Sample>& ss) {
-									double dep = 0, band = 0;
+								auto layerStats = [&](const Params& layer, const std::vector<Sample>& ss, double* depOut, double* bandOut,
+									double* costWOut, double* costLOut, double* sepOut)
+								{
+									double dep = 0.0, band = 0.0, costW = 0.0, costL = 0.0, sep = 0.0;
 									const bool affL = AffineRow(layer), affW = AffineRow(cdA.model);
+									const bool affA2 = AffineRow(la), affB2 = AffineRow(lb);
 									for (const Sample& s : ss)
 									{
-										double lx, ly, wx, wy, r2, pm2;
+										double lx, ly, wx, wy, ax, ay, bx, by, r2, pm2;
 										Disp(layer, affL, s.x, s.y, &lx, &ly);
 										Disp(cdA.model, affW, s.x, s.y, &wx, &wy);
+										Disp(la, affA2, s.x, s.y, &ax, &ay);
+										Disp(lb, affB2, s.x, s.y, &bx, &by);
 										dep += std::hypot(lx - wx, ly - wy);
+										sep += std::hypot(ax - bx, ay - by);
 										ResidualSq(cdA.model, affW, s, &r2, &pm2);
-										band += std::sqrt(Threshold2(f, pm2));
+										const double t2 = Threshold2(f, pm2);
+										band += std::sqrt(t2);
+										costW += s.w * ((r2 < t2) ? r2 : t2);
+										const double ex = s.dx - lx, ey = s.dy - ly;
+										const double rl2 = ex * ex + ey * ey;
+										costL += s.w * ((rl2 < t2) ? rl2 : t2);
 									}
-									return !ss.empty() && dep > band;
+									*depOut = dep;
+									*bandOut = band;
+									*costWOut = costW;
+									*costLOut = costL;
+									*sepOut = sep;
 								};
-								if (!(ok && distinct && departs(la, sa) && departs(lb, sb)))
+								double depA = 0, bandA = 0, costWA = 0, costLA = 0, sepA = 0;
+								double depB = 0, bandB = 0, costWB = 0, costLB = 0, sepB = 0;
+								layerStats(la, sa, &depA, &bandA, &costWA, &costLA, &sepA);
+								layerStats(lb, sb, &depB, &bandB, &costWB, &costLB, &sepB);
+								const bool strongDep = !sa.empty() && !sb.empty() && depA > bandA && depB > bandB;
+								// Triangle-inequality step-bend check (zero new constants):
+								// When la and lb separate beyond 2 * band over their samples (no unbent rigid model can lie within
+								// 1 band of both), a bent Affine/Homography ramp across the step has mean departure (13/48)*H >= 0.54*band
+								// (> 0.5*band, the outer half-band boundary) on each layer and higher residual cost than the two-layer split
+								// by more than complexityPenaltyPerParam * ParamCount(splitTy). True planar Homographies fail both checks
+								// (costW <= costSplit, dep <= 0.5*band); one-motion parallax (< 2*band) fails the triangle-inequality check.
+								const double costW = costWA + costWB;
+								const double costSplit = costLA + costLB;
+								const double tinyCost = (bandA + bandB) > 0.0 ? 1e-9 : 1.0;
+								const bool stepBend = !sa.empty() && !sb.empty()
+									&& (sepA + sepB) > 2.0 * (bandA + bandB)
+									&& depA > 0.5 * bandA && depB > 0.5 * bandB
+									&& costWA > costLA && costWB > costLB
+									&& (costW - costSplit) / std::max(costW, tinyCost) > c.complexityPenaltyPerParam * ParamCount(splitTy);
+								if (!(ok && distinct && (strongDep || stepBend)))
 									demote = false;   // round 5: not a bend (noise or parallax of one motion): leave record untouched
 							}
-							// C4-B2 fix: guard BOTH the z >= layerSplitSigmas refit AND layerChoiceBySize with `if (demote)`
-							// so a rejected bendOnly (one-motion parallax) NEVER falls through and mutates the camera model.
+							// C4-B2 fix: guard BOTH the coherent larger-layer choice AND the z >= layerSplitSigmas refit with
+							// `if (demote)` so a rejected bendOnly (one-motion parallax) NEVER falls through and mutates the camera.
 							if (demote)
 							{
-								Params pub = cdA.model;
-								if (ok && distinct && z >= c.layerSplitSigmas && Refine(f, sa, pub, std::max(1, irls), &F.m_scratchRefineBuf)
-									&& !IsDegenerate(pub, f.pic))
-								{
-									demote = false;
-									splitCamera = pub;
-									haveSplitCamera = true;
-								}
-								else if (ok && distinct && c.layerChoiceBySize && na != nb
+								// Round 5 (owner option (c)): when two distinct rigid layers are BOTH spatially coherent and one
+								// has statistically significantly more support (|z| >= layerSplitSigmas, preventing coin flips on
+								// near-50/50 ties), publish the larger coherent layer as camera, the smaller as objectLayer, and
+								// re-evaluate ambA against any remaining resolvable third competing motion disjoint from {la, lb}.
+								if (ok && distinct && c.layerChoiceBySize && !c.twoLayer
+									&& std::fabs(z) >= c.layerSplitSigmas
 									&& LayerCoherenceZ(f, lab, 0, F.m_scratchCellLab) >= c.layerSplitSigmas
 									&& LayerCoherenceZ(f, lab, 1, F.m_scratchCellLab) >= c.layerSplitSigmas)
 								{
 									const bool winnerLarger = na > nb;
-									Params cam = winnerLarger ? cdA.model : lb;
 									const std::vector<Sample>& own = winnerLarger ? sa : sb;
 									const std::vector<Sample>& other = winnerLarger ? sb : sa;
-									if (Refine(f, own, cam, std::max(1, irls), &F.m_scratchRefineBuf) && !IsDegenerate(cam, f.pic))
+									// Check for a genuine resolvable third competing motion outside {la, lb} before accepting.
+									int thirdSup = 0;
+									const int ownCount = static_cast<int>(own.size());
+									const bool affA2 = AffineRow(la), affB2 = AffineRow(lb);
+									for (size_t k = 0; k < cands.size(); ++k)
+									{
+										const Params& cp = cands[k];
+										const double dA = MaxCornerDifference(cp, la, f.pic) * f.diag;
+										const double dB = MaxCornerDifference(cp, lb, f.pic) * f.diag;
+										if (dA <= f.absThr || dB <= f.absThr)
+											continue;
+										if (competitorSeparationPx > 0 && (dA <= competitorSeparationPx || dB <= competitorSeparationPx))
+											continue;
+										int sup = 0, ov = 0;
+										double dep3 = 0.0, band3 = 0.0;
+										const bool cAff = AffineRow(cp);
+										for (size_t i = 0; i < f.s.size(); ++i)
+										{
+											double r2, pm2;
+											ResidualSq(cp, cAff, f.s[i], &r2, &pm2);
+											const double t2 = Threshold2(f, pm2);
+											if (r2 <= t2)
+											{
+												++sup;
+												if (lab[i] >= 0)
+													++ov;
+												else
+												{
+													double cx, cy, ax, ay, bx, by;
+													Disp(cp, cAff, f.s[i].x, f.s[i].y, &cx, &cy);
+													Disp(la, affA2, f.s[i].x, f.s[i].y, &ax, &ay);
+													Disp(lb, affB2, f.s[i].x, f.s[i].y, &bx, &by);
+													dep3 += std::min(std::hypot(cx - ax, cy - ay), std::hypot(cx - bx, cy - by));
+													band3 += std::sqrt(t2);
+												}
+											}
+										}
+										const int ex3 = sup - ov;
+										if (sup > 0 && ov * 2 < sup && ex3 > 0 && dep3 > band3 && ex3 > thirdSup)
+											thirdSup = ex3;
+									}
+									const double thirdRatio = ownCount > 0 ? static_cast<double>(thirdSup) / ownCount : 1.0;
+									const double thirdAmb = 1.0 - RampMath::Clamp01<double>(thirdRatio / 0.5);
+									Params cam = winnerLarger ? cdA.model : lb;
+									if (thirdAmb >= kAmbiguousGate
+										&& Refine(f, own, cam, std::max(1, irls), &F.m_scratchRefineBuf)
+										&& !IsDegenerate(cam, f.pic))
 									{
 										demote = false;
 										splitCamera = cam;
 										haveSplitCamera = true;
 										sizeChoice = true;
+										ambA = thirdAmb;
 										sizeObj = winnerLarger ? lb : la;
 										Params refinedObj = sizeObj;
 										if (Refine(f, other, refinedObj, std::max(1, irls), &F.m_scratchRefineBuf) && !IsDegenerate(refinedObj, f.pic))
@@ -1992,6 +2023,17 @@ namespace CameraModel
 										}
 										sizeObjCx = sw > 0 ? sizeObjCx / sw : 0.0;
 										sizeObjCy = sw > 0 ? sizeObjCy / sw : 0.0;
+									}
+								}
+								else
+								{
+									Params pub = cdA.model;
+									if (ok && distinct && z >= c.layerSplitSigmas && Refine(f, sa, pub, std::max(1, irls), &F.m_scratchRefineBuf)
+										&& !IsDegenerate(pub, f.pic))
+									{
+										demote = false;
+										splitCamera = pub;
+										haveSplitCamera = true;
 									}
 								}
 							}
@@ -2224,6 +2266,9 @@ namespace CameraModel
 			if (in.fullFinalRefine)
 				fullCells = FullFinalRefine(in, f, cam->model, irls, F.m_scratchFullAll, F.m_scratchRefineBuf);   // the chosen model over every native cell (owner)
 			bool photoDisagreed = false;
+			const Params vectorModel = cam->model;   // N1: the vector fit's model (after the full-resolution refine), before R3
+			const Signals vectorSignals = cam->sg;
+			const double vectorRawShare = cam->rawShare;
 			const bool photoMoved = ApplyPhotometric(F, in, f, cam->model, &photoDisagreed);   // R3: after the full-resolution refine, before the signals are built
 			if (fullCells > 0 || photoMoved)
 			{
@@ -2239,7 +2284,13 @@ namespace CameraModel
 					cam->sg.continuity = savedContinuity;
 				}
 			}
-			Finish(F, in, c, f, temporalRead, *cam, ambiguity, rec);
+			if (photoMoved)
+			{
+				// N1: the inlier share is a vector statistic too: the vector fit's (the labels and inliers stay on the refined model).
+				cam->sg.inlierShare = vectorSignals.inlierShare;
+				cam->rawShare = vectorRawShare;
+			}
+			Finish(F, in, c, f, temporalRead, *cam, ambiguity, rec, photoMoved ? &vectorModel : nullptr);
 			rec.signals.waterExcludedShare = waterExcludedShare;
 			rec.finalRefineCells = fullCells;
 			if (c.twoLayer)
@@ -2600,6 +2651,8 @@ namespace CameraModel
 		m_haveGenerations = false;
 		m_seedPending = false;
 		m_tl = TwoLayerState();
+		m_haveConsistencyRates = false;
+		m_consistencySeq = 0;
 		m_dyn.Reset();
 		m_waterPrev.Reset();
 	}
@@ -2684,7 +2737,7 @@ namespace CameraModel
 						rec.labelsOnGpu = seed.labelsOnGpu;   // GEM-131: the labels' home follows the blocks that are carried over
 						m_previous = rec;
 						m_havePrevious = true;
-						m_temporal.Update(in.next->pairSeconds, seed.rates, updateFloor(*in.next, seedPrec));
+						m_temporal.Update(in.next->pairSeconds, HistoryRates(seed), updateFloor(*in.next, seedPrec));
 						m_seedPending = true;
 					}
 					else if (seed.verdictFlags != 0)
@@ -2792,7 +2845,7 @@ namespace CameraModel
 				m_havePrevious = true;
 				m_seedPending = false;
 				if (ReasonUsable(fit.reason) && (fit.verdictFlags & kVerdictAnyDemotion) == 0)
-					m_temporal.Update(in.pairSeconds, fit.rates, updateFloor(in, fitPrec));   // an unusable or demoted fit never feeds the camera prediction
+					m_temporal.Update(in.pairSeconds, HistoryRates(fit), updateFloor(in, fitPrec));   // an unusable or demoted fit never feeds the camera prediction
 			}
 			if (m_config.twoLayer)
 				Impl::ApplyTl(*this, in, fit, tlNext);

@@ -207,6 +207,16 @@ namespace CameraModel
 		TwoLayerState m_tl;
 		PhotometricRefiner m_photometric;           // scratch + counters of the R3 refine (PairInput::photometric)
 		std::vector<uint8_t> m_photoLabel;          // per-block camera label handed to the refine as its inlier mask (scratch)
+		// R-M3 / N1 (camera fix 2026-11-28): when R3 moved a record's model, its temporal consistency was judged on the VECTOR fit's rates, so
+		// the temporal history it feeds must be the vector rates too (like with like). Keyed by the record's seq (a seed peek has its own).
+		SimilarityRates m_consistencyRates;
+		uint64_t m_consistencySeq = 0;
+		bool m_haveConsistencyRates = false;
+		// The rates the temporal history takes for record `r`: the vector fit's when R3 moved r's model, else r's published rates.
+		const SimilarityRates& HistoryRates(const CameraMotion& r) const
+		{
+			return (m_haveConsistencyRates && m_consistencySeq == r.seq) ? m_consistencyRates : r.rates;
+		}
 		DynTextureState m_dyn;                      // previous pair's residual field (Config::dynTexture)
 		DynTextureState m_waterPrev;                // CE-WATER-C1: previous pair's raw vectors (Config::waterBlockExclude)
 		std::vector<uint8_t> m_scratchWaterMask;    // CE-WATER-C1: reused per-block water mask scratch
