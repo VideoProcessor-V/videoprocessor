@@ -180,6 +180,13 @@ namespace LedDrive
 		// The code (16 + 219 v) of the brightest box, or -1 when no box was
 		// measured; completes the remaining box rows.
 		double Result();
+		// COL-04: true when this accumulator's cached geometry/tap tables match
+		// (widthIn, heightIn, screenW, screenH) exactly (false when degenerate).
+		bool MatchesGeometry(int widthIn, int heightIn, double screenW, double screenH) const;
+		// COL-04: reset all per-frame accumulator state (slot values, weights,
+		// masks, pending row batch, row cursors, running peak) while retaining
+		// geometry/tap tables and buffer capacities for reuse across frames.
+		void Reset();
 		const PeakGrid& Grid() const { return grid; }
 
 	private:
@@ -188,6 +195,7 @@ namespace LedDrive
 		void Flush();
 		void Finish(int boxRow);
 		int width, height;
+		double cachedScreenW = 0.0, cachedScreenH = 0.0;
 		PeakGrid grid;
 		int taps = 1;                     // pixels spanned by the widest box column
 		int pad = 8;                      // zero floats after the column sums

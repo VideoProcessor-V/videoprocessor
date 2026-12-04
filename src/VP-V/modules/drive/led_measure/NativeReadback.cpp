@@ -56,20 +56,33 @@ namespace LedDrive
 
 	size_t DeferredCopies::Flush()
 	{
-		std::vector<Entry> work;
+		// COL-08: reuse member scratch buffer on the non-reentrant hot path (O(1) swap preserves
+		// both entries and scratch capacities across frames); fall back to a local vector if Flush()
+		// is ever entered recursively from inside a callback so outer iterators stay valid.
+		const bool nested = flushing;
+		std::vector<Entry> nestedWork;
+		std::vector<Entry>& work = nested ? nestedWork : scratch;
+		work.clear();
 		work.swap(entries);
 		armed = false;
 		// GEM-198 (PERF-1): stay marked flushing across deferred callbacks so a trailing Poll() (slot = -1)
 		// does not fire a redundant immediate->Flush() right before FrameQuiet::EndFrame()'s own pl_gpu_flush.
 		flushing = true;
-		struct FlushGuard {
+		struct FlushGuard
+		{
 			bool& f;
-			~FlushGuard() {
-				f = false;
+			bool prev;
+			std::vector<Entry>& buf;
+			FlushGuard(bool& fIn, bool prevIn, std::vector<Entry>& bufIn)
+				: f(fIn), prev(prevIn), buf(bufIn) {}
+			FlushGuard(const FlushGuard&) = delete;
+			FlushGuard& operator=(const FlushGuard&) = delete;
+			~FlushGuard()
+			{
+				buf.clear();
+				f = prev;
 			}
-		} guard{
-			flushing
-		};
+		} guard(flushing, nested, work);
 		size_t issued = 0;
 		for (const Entry& e : work)
 		{

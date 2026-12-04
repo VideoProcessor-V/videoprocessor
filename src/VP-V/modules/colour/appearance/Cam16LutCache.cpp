@@ -373,6 +373,30 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 	{
 		Key k;
 		k.deviceEpoch = deviceEpoch;
+		// Positional O(N) fast path for standard ShaderParameters() order; falls back to O(N^2) on any mismatch.
+		if (params.size() == Key::kParamCount)
+		{
+			bool positional = true;
+			for (size_t i = 0; i < Key::kParamCount; ++i)
+			{
+				const char* const name = params[i].first;
+				if (!name || (name != kParamNames[i] && std::strcmp(name, kParamNames[i]) != 0))
+				{
+					positional = false;
+					break;
+				}
+				const float f = static_cast<float>(params[i].second);
+				uint32_t u = 0;
+				std::memcpy(&u, &f, sizeof(u));
+				k.bits[i] = u;
+			}
+			if (positional)
+			{
+				k.valid = true;
+				return k;
+			}
+			std::memset(k.bits, 0, sizeof(k.bits));
+		}
 		bool found[Key::kParamCount] = {};
 		size_t foundCount = 0;
 		for (const auto& entry : params)

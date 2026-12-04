@@ -1656,15 +1656,12 @@ void DvHostStage::FinishTrims(size_t collected)
 	if (!p.ran)
 		return;
 	std::string state = p.state;
-	std::string params = p.params;
 	const DvTrimSelection::Selection& selection = p.selection;
 	const bool dvPicture = p.dvPicture, pq = p.pq, gammaSignal = p.gammaSignal, lut = p.lut, trims = p.trims;
 	if (p.collect)
 	{
 		state = collected == 0 ? "NOT applied (shaders\\DV trims.glsl did not load)" :
 			std::string("active: ") + selection.reason;
-		if (collected > 0)
-			params = DvTrimSelection::Describe(selection);
 	}
 	{
 		// test/dv-synthetic 2026-10-24 (no silent fallbacks): dv_trims on, a DV picture with DM,
@@ -1691,12 +1688,21 @@ void DvHostStage::FinishTrims(size_t collected)
 				static_cast<double>(p.peak));
 		}
 		const ULONGLONG trimsNow = GetTickCount64();
-		if (!params.empty() && params != m_trimsParamsLogged &&
-			(m_trimsParamsTick == 0 || trimsNow - m_trimsParamsTick >= 10000))
+		if (m_trimsParamsTick == 0 || trimsNow - m_trimsParamsTick >= 10000)
 		{
-			m_trimsParamsLogged = params;
-			m_trimsParamsTick = trimsNow;
-			DebugLog::Log("Dolby Vision trims (non-certified): %s", params.c_str());
+			std::string described;
+			const std::string* params = &p.params;
+			if (p.collect && collected > 0)
+			{
+				described = DvTrimSelection::Describe(selection);
+				params = &described;
+			}
+			if (!params->empty() && *params != m_trimsParamsLogged)
+			{
+				m_trimsParamsLogged = *params;
+				m_trimsParamsTick = trimsNow;
+				DebugLog::Log("Dolby Vision trims (non-certified): %s", params->c_str());
+			}
 		}
 	}
 }

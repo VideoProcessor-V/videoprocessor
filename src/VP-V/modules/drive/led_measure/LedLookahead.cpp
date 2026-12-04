@@ -68,8 +68,9 @@ namespace LedDrive
 		return wide;
 	}
 
-	double FullCoveragePeak(const VpvAnalysisLumaSource& luma, int left, int top, int right, int bottom,
-		const LumaValueTable& table, double screenW, double screenH, const PixelRect* masks, int maskCount)
+	double FullCoveragePeakWithScratch(const VpvAnalysisLumaSource& luma, int left, int top, int right, int bottom,
+		const LumaValueTable& table, double screenW, double screenH, const PixelRect* masks, int maskCount,
+		PeakMeasureScratch& scratch)
 	{
 		left = std::max(0, left);
 		top = std::max(0, top);
@@ -78,7 +79,11 @@ namespace LedDrive
 		const int width = right - left, height = bottom - top;
 		if (width <= 0 || height <= 0 || !luma.IsValid()) return -1.0;
 		maskCount = std::max(0, std::min(maskCount, MAX_MASK_RECTS));
-		AreaPeakAccumulator accumulator(width, height, screenW, screenH);
+		if (scratch.accumulator && scratch.accumulator->MatchesGeometry(width, height, screenW, screenH))
+			scratch.accumulator->Reset();
+		else
+			scratch.accumulator = std::make_unique<AreaPeakAccumulator>(width, height, screenW, screenH);
+		AreaPeakAccumulator& accumulator = *scratch.accumulator;
 		// The accumulator's values are the template's, clamped to 0..1.
 		LumaValueTable clamped;
 		for (int code = 0; code < LUMA_CODES; ++code)
@@ -92,13 +97,14 @@ namespace LedDrive
 		if (plane)
 			for (int code = 0; code < LUMA_CODES; ++code)
 				planeTable[code] = clamped[luma.PlaneLuma(static_cast<uint16_t>(code))];
-		std::vector<uint16_t> codes(plane || shared ? 0 : static_cast<size_t>(width));
+		if (!plane && !shared && scratch.rowCodes.size() < static_cast<size_t>(width))
+			scratch.rowCodes.resize(static_cast<size_t>(width));
 		AreaPeakAccumulator::Span spans[MAX_MASK_RECTS];
 		for (int y = top; y < bottom; ++y)
 		{
 			const uint16_t* planeRow = plane ? luma.LumaPlaneRow(y) : nullptr;
 			const uint16_t* sharedRow = shared ? luma.SharedLumaRow(y) : nullptr;
-			if (plane ? !planeRow : shared ? !sharedRow : !luma.SampleLumaRow(left, y, width, codes.data()))
+			if (plane ? !planeRow : shared ? !sharedRow : !luma.SampleLumaRow(left, y, width, scratch.rowCodes.data()))
 			{
 				// A format the row reader cannot decode: the per-pixel reference.
 				auto value = [&](int x, int yy, double& v)
@@ -138,13 +144,21 @@ namespace LedDrive
 			else if (shared)
 				accumulator.AddRow(sharedRow + left, 0, clamped.data(), spans, merged);
 			else
-				accumulator.AddRow(codes.data(), 0, clamped.data(), spans, merged);
+				accumulator.AddRow(scratch.rowCodes.data(), 0, clamped.data(), spans, merged);
 		}
 		return accumulator.Result();
 	}
 
-	bool MeasureRawFrame(const VpvAnalysisLumaSource& luma, const QueuedFrameStatistics::PictureRect& rect,
-		const std::vector<float>& transfer, RawMeasurement& out, int range, const RawMeasureOptions* optionsIn)
+	double FullCoveragePeak(const VpvAnalysisLumaSource& luma, int left, int top, int right, int bottom,
+		const LumaValueTable& table, double screenW, double screenH, const PixelRect* masks, int maskCount)
+	{
+		PeakMeasureScratch scratch;
+		return FullCoveragePeakWithScratch(luma, left, top, right, bottom, table, screenW, screenH, masks, maskCount, scratch);
+	}
+
+	bool MeasureRawFrameWithScratch(const VpvAnalysisLumaSource& luma, const QueuedFrameStatistics::PictureRect& rect,
+		const std::vector<float>& transfer, RawMeasurement& out, int range, const RawMeasureOptions* optionsIn,
+		PeakMeasureScratch& scratch)
 	{
 		static const RawMeasureOptions defaults{};
 		const RawMeasureOptions& options = optionsIn ? *optionsIn : defaults;
@@ -200,13 +214,20 @@ namespace LedDrive
 		{
 			// Hunt 2 (led_peak_full_coverage): the peak over the whole picture,
 			// every pixel counted.
-			const double peak = FullCoveragePeak(luma, left, top, right, bottom, table,
+			const double peak = FullCoveragePeakWithScratch(luma, left, top, right, bottom, table,
 				options.screenWidth > 0.0 ? options.screenWidth : luma.width,
 				options.screenHeight > 0.0 ? options.screenHeight : luma.height,
-				options.masks, maskCount);
+				options.masks, maskCount, scratch);
 			out.maximum = peak >= 0.0 ? static_cast<uint32_t>(peak * SUM_SCALE + 0.5) : 0u;
 		}
 		return out.blocks > 0;
+	}
+
+	bool MeasureRawFrame(const VpvAnalysisLumaSource& luma, const QueuedFrameStatistics::PictureRect& rect,
+		const std::vector<float>& transfer, RawMeasurement& out, int range, const RawMeasureOptions* optionsIn)
+	{
+		PeakMeasureScratch scratch;
+		return MeasureRawFrameWithScratch(luma, rect, transfer, out, range, optionsIn, scratch);
 	}
 
 	bool MeasureFromP11Blocks(const P11BlockStats& p11, const QueuedFrameStatistics::PictureRect& rect,
@@ -398,18 +419,39 @@ namespace LedDrive
 		if (!cachedConfig.pictureOnly) options.maskCount = 0;
 		RawMeasurement raw;
 		bool measuredFromP11 = false;
-		std::string p11Fallback;
-		P11BlockStats p11;
-		p11.frameW = luma.width;
-		p11.frameH = luma.height;
-		if (module.ReadP11Blocks(sourceSequence, p11, p11MeanScratch, p11MaxScratch, p11CovScratch))
-			measuredFromP11 = MeasureFromP11Blocks(p11, activePicture, boosted, raw, module.SourceRange(), &options, &p11Fallback);
+		const char* p11FallbackText = nullptr;
+		// COL-04: short-circuit ReadP11Blocks when MeasureFromP11Blocks would unconditionally decline,
+		// avoiding three P11 vector copies per queued frame while preserving counters and fallback text.
+		if (options.maskCount > 0)
+		{
+			p11FallbackText = "subtitle/overlay masks active (MeasureRawFrame required)";
+		}
+		else if (options.peakFullCoverage)
+		{
+			p11FallbackText = "full-coverage pixel peak required (MeasureRawFrame required)";
+		}
 		else
-			p11Fallback = "P11 block stats absent for source sequence";
+		{
+			P11BlockStats p11;
+			p11.frameW = luma.width;
+			p11.frameH = luma.height;
+			if (module.ReadP11Blocks(sourceSequence, p11, p11MeanScratch, p11MaxScratch, p11CovScratch))
+			{
+				p11FallbackScratch.clear();
+				measuredFromP11 = MeasureFromP11Blocks(p11, activePicture, boosted, raw, module.SourceRange(), &options, &p11FallbackScratch);
+				p11FallbackText = p11FallbackScratch.c_str();
+			}
+			else
+			{
+				p11FallbackText = "P11 block stats absent for source sequence";
+			}
+		}
 		if (measuredFromP11)
 		{
 			p11LookaheadHits.fetch_add(1, std::memory_order_relaxed);
+			if (!publishedP11LookaheadFallback.empty())
 			{
+				publishedP11LookaheadFallback.clear();
 				std::lock_guard<std::mutex> lock(geometryMutex);
 				lastP11LookaheadFallback.clear();
 			}
@@ -421,17 +463,20 @@ namespace LedDrive
 		}
 		else
 		{
-			p11LookaheadFallbacks.fetch_add(1, std::memory_order_relaxed);
+			const char* reason = p11FallbackText ? p11FallbackText : "";
+			if (publishedP11LookaheadFallback != reason)
 			{
+				publishedP11LookaheadFallback = reason;
 				std::lock_guard<std::mutex> lock(geometryMutex);
-				lastP11LookaheadFallback = p11Fallback;
+				lastP11LookaheadFallback = publishedP11LookaheadFallback;
 			}
-			if (p11Fallback != loggedP11LookaheadFallback)
+			p11LookaheadFallbacks.fetch_add(1, std::memory_order_relaxed);
+			if (loggedP11LookaheadFallback != reason)
 			{
-				loggedP11LookaheadFallback = p11Fallback;
-				DebugLog::Log("Dynamic Drive look-ahead: P11 fast path fallback (%s); using raw CPU walk", p11Fallback.c_str()); // VPV-FALLBACK Dynamic Drive P11 lookahead: surfaced in DynamicDriveHost::StatusText
+				loggedP11LookaheadFallback = reason;
+				DebugLog::Log("Dynamic Drive look-ahead: P11 fast path fallback (%s); using raw CPU walk", reason); // VPV-FALLBACK Dynamic Drive P11 lookahead: surfaced in DynamicDriveHost::StatusText
 			}
-			if (!MeasureRawFrame(luma, activePicture, boosted, raw, module.SourceRange(), &options)) return;
+			if (!MeasureRawFrameWithScratch(luma, activePicture, boosted, raw, module.SourceRange(), &options, peakScratch)) return;
 		}
 		// The builder's windows are in real time: one source frame apart.
 		// Hunt 3 (LED1): a monotonic clock - the frames since the last measured

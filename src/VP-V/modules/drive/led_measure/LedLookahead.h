@@ -131,6 +131,14 @@ namespace LedDrive
 	// code to its boosted signal (normally 0..1) through `transfer` (RAW_TRANSFER_SIZE
 	// entries) under `range` (as MeasureRawFrame).
 	LumaValueTable PeakValueTable(const VpvAnalysisLumaSource& luma, const std::vector<float>& transfer, int range);
+	// COL-04: reusable scratch state for FullCoveragePeakWithScratch / MeasureRawFrameWithScratch.
+	// Caches geometry/tap tables in AreaPeakAccumulator (reset every frame) and the row decode buffer.
+	struct PeakMeasureScratch
+	{
+		std::unique_ptr<AreaPeakAccumulator> accumulator;
+		std::vector<uint16_t> rowCodes;
+	};
+
 	// Hunt 2 (look-ahead cost, owner 2026-10-17): AreaAveragedMaximum of the
 	// table's values over [left,right) x [top,bottom) at every pixel, read a
 	// row at a time (VpvAnalysisLumaSource::SampleLumaRow) into an
@@ -138,10 +146,16 @@ namespace LedDrive
 	// rounding); -1 when no box was measured.
 	double FullCoveragePeak(const VpvAnalysisLumaSource& luma, int left, int top, int right, int bottom,
 		const LumaValueTable& table, double screenW, double screenH, const PixelRect* masks, int maskCount);
+	double FullCoveragePeakWithScratch(const VpvAnalysisLumaSource& luma, int left, int top, int right, int bottom,
+		const LumaValueTable& table, double screenW, double screenH, const PixelRect* masks, int maskCount,
+		PeakMeasureScratch& scratch);
 
 	bool MeasureRawFrame(const VpvAnalysisLumaSource& luma, const QueuedFrameStatistics::PictureRect& rect,
 		const std::vector<float>& transfer, RawMeasurement& out, int range = -1,
 		const RawMeasureOptions* options = nullptr);
+	bool MeasureRawFrameWithScratch(const VpvAnalysisLumaSource& luma, const QueuedFrameStatistics::PictureRect& rect,
+		const std::vector<float>& transfer, RawMeasurement& out, int range,
+		const RawMeasureOptions* options, PeakMeasureScratch& scratch);
 
 	// W4-6.9 (T2#6): fast P11/P12 lookahead measurement directly from P11 block means + boosted transfer LUT.
 	// Returns false (setting optional fallbackReason visibly) when P11 is absent/invalid, masks are active, or full-coverage peak is required.
@@ -195,10 +209,13 @@ namespace LedDrive
 		double boostedExponent = 0.0;   // the boost the table was built with
 		mutable std::mutex geometryMutex;
 		RawMeasureOptions geometry;     // under geometryMutex
-		std::string lastP11LookaheadFallback;   // under geometryMutex
-		std::string loggedP11LookaheadFallback;   // look-ahead thread only
+		std::string lastP11LookaheadFallback;        // under geometryMutex
+		std::string publishedP11LookaheadFallback;   // look-ahead thread only: mirrors lastP11LookaheadFallback
+		std::string loggedP11LookaheadFallback;      // look-ahead thread only
+		std::string p11FallbackScratch;              // look-ahead thread only
 		std::atomic<unsigned long long> p11LookaheadHits;
 		std::atomic<unsigned long long> p11LookaheadFallbacks;
 		std::vector<float> p11MeanScratch, p11MaxScratch, p11CovScratch;
+		PeakMeasureScratch peakScratch;              // look-ahead thread only (COL-04)
 	};
 }

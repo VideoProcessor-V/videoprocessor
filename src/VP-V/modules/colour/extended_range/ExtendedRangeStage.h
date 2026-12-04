@@ -5,6 +5,7 @@
 
 #include <libplacebo/renderer.h>
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -28,7 +29,7 @@ namespace PassTimerHook
 // The decision, the colour relabel, the hook placement and the log lines are exactly today's
 // (moved, not changed): the move commit is byte-identical. The maths stays in ExtendedRange.cpp.
 // Threading: render thread only (as the host code it replaces), except StatusShown (A2): the status thread stores the
-// pass-timer pointer and copies the line under its own lock; every read of the timer stays on the render thread.
+// pass-timer pointer atomically (release/acquire) and copies the line under its own lock; every read of the timer stays on the render thread.
 namespace ExtendedRangeStage
 {
 	// What the host knows about this frame (all plain values; the stage reads no host state).
@@ -77,8 +78,8 @@ namespace ExtendedRangeStage
 		FallbackCatalog::Decision Fallback(bool preserveRequested) const;
 
 		// A2 (OD 11-11 15:09 "BTB/WTW shown as a status line with its cost, no viewer off switch"): the Ctrl+I "BTB/WTW:"
-		// line. Status thread: `timers` (the renderer's pass timer, alive as long as the renderer) is stored under the line's lock, and
-		// the line Prepare last published is returned: "kept (GPU <x> ms avg per timed frame, 1 in <N> sampled)",
+		// line. Status thread: `timers` (the renderer's pass timer, alive as long as the renderer) is published atomically
+		// (release/acquire), and the line Prepare last published is returned: "kept (GPU <x> ms avg per timed frame, 1 in <N> sampled)",
 		// "kept (cost not measured yet)", "not needed: <reason>", "off (...)" or the clipped text; empty on the Original
 		// pathway (preserve off) and before the first Prepare (or after Release).
 		std::string StatusShown(const PassTimerHook::Hook* timers) const;
@@ -90,6 +91,9 @@ namespace ExtendedRangeStage
 	private:
 		ExtendedRange::Hooks hooks;
 		ExtendedRange::Decision decision{};
+		bool hasDescribedDecision = false;
+		ExtendedRange::Decision lastDescribeDecision{};
+		std::string cachedDescription;
 		int logged = -1;            // the last logged decision
 		std::string described;      // the last logged description (audit 2026-10-16)
 		bool hookFailed = false;    // libplacebo disabled a hook: off until restart
@@ -98,10 +102,15 @@ namespace ExtendedRangeStage
 		bool slotRuns = true; const pl_custom_lut* scannedLut = nullptr; uint64_t scannedLutSignature = 0;
 		// A2 status line: render thread builds it (PublishStatus, end of Prepare); the status thread reads `shown`.
 		void PublishStatus(bool preserve);
-		mutable const PassTimerHook::Hook* statusTimers = nullptr;   // under shownMutex (stored by the status thread)
+		mutable std::atomic<const PassTimerHook::Hook*> statusTimers{ nullptr };   // release in StatusShown/Release, acquire in PublishStatus
 		mutable std::mutex shownMutex;
 		std::string shown;          // under shownMutex
 		std::string published;      // render thread: the last line given to `shown`
+		bool statusPublishedValid = false;
+		bool publishedPreserve = false;
+		bool publishedSlotRuns = false;
+		FallbackCatalog::BtbWtwClip publishedClip = FallbackCatalog::BtbWtwClip::None;
+		ExtendedRange::Reason publishedReason = ExtendedRange::Reason::Off;
 		std::string costText;       // render thread: the last cost figure read from the pass timer
 		double costNextSeconds = 0.0;
 	};
