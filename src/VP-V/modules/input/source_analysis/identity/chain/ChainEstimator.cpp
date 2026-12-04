@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // The chain estimator worker (see ChainEstimator.h). C++14. No Win32 here: the disk is behind the evidence log's IEvidenceFs.
 #include "ChainEstimator.h"
+#include "SidGates.h"
 
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/source_analysis/identity/SidDiagDump.h>
@@ -51,6 +52,7 @@ namespace SourceIdentity
 			struct Job
 			{
 				std::shared_ptr<const LineSnapshot> snap;
+				std::shared_ptr<LineSnapshot> staticSnap; // HIGH-3 + EFF-MED-1: pooled co-located un-jittered lines for StaticPatchRankProbe (null when OFF)
 				FrameRef frame;
 				uint64_t gen = 0;
 			};
@@ -73,6 +75,7 @@ namespace SourceIdentity
 			mutable std::mutex m;
 			std::condition_variable cv;
 			std::deque<Job> jobs;
+			std::vector<std::shared_ptr<LineSnapshot>> staticSnapPool; // EFF-MED-1: bounded reusable pool (<= queueDepth + 2) for staticSnap
 			std::deque<ClockEntry> clock;
 			std::vector<EventRec> events;
 			std::vector<uint64_t> repeats;
@@ -88,6 +91,46 @@ namespace SourceIdentity
 			EvidenceLevel reqLevel = EvidenceLevel::Off;
 			bool reqSafety = false;    // SID r2: requested safety rules / ABR trigger (taken at the next clean start)
 			bool reqAbr = false;
+			// Stage S2 opt-in requested settings (ALL default OFF; taken cleanly at FreshStart):
+			JointLatchSettings reqJointLatch;
+			StepMarkSettings reqStepMark;
+			bool reqConvProposals = false;
+			EdgeStatsSettings reqEdgeStats;
+			bool reqEmpiricalFloor = false;
+			// Stage S3 opt-in requested settings (ALL default OFF; taken cleanly at FreshStart):
+			EmpiricalFloorMode reqEmpiricalFloorMode = EmpiricalFloorMode::Off;
+			bool reqEmpiricalFloorModeExplicit = false;
+			bool reqEightBitPromotion = false;
+			bool reqUseDepthNullTables = false;
+			DepthNullTableSet reqDepthNullTables = DepthNullTableSet::PlaceholderOnly();
+			HdrNoiseSettings reqHdrNoise;
+			NeuralSrSettings reqNeuralSr;
+			InterlacedSettings reqInterlaced;
+			StaticPatchRankSettings reqStaticPatchRank;
+			EwaJincSettings reqEwaJinc;
+			struct ClassicalFreshState
+			{
+				bool valid = false;
+				double ratioH = 1.0, ratioV = 1.0;
+				bool detailAbove = false;
+				bool mixed = false;
+				bool subtitle = false;
+				bool inFade = false;
+				uint64_t frameSeq = 0;
+				int64_t timeUs = -1;
+				double analysisIntervalSec = 0.0;
+				std::function<bool(double, double)> detailAboveAtRatio;
+				uint64_t updateGen = 0;
+			};
+			ClassicalFreshState classicalFresh;
+			uint64_t classicalFreshGen = 0;
+			struct AbrStepEventRec
+			{
+				uint64_t seq = 0;
+				int64_t t0Us = 0;
+				double ratioStep = 0.0;
+			};
+			std::vector<AbrStepEventRec> abrStepEvents;
 			uint64_t runEpoch = 0;     // bumped at every not-running -> running transition (a clean start)
 			uint64_t gen = 0;          // bumped at every discontinuity (jobs of an older era are dropped)
 			std::string formatInfo;
@@ -106,6 +149,9 @@ namespace SourceIdentity
 			std::atomic<bool> sync{ false };
 			std::atomic<bool> stopped{ false };
 			std::atomic<bool> wantFrames{ false };
+			std::atomic<bool> wantInterlacedA{ false };   // HIGH-1: Deliver() attaches job.frame when interlaced forensics is ON (false in Original)
+			std::atomic<bool> wantEwaJincA{ false };      // HIGH-1: Deliver() attaches job.frame when EWA-Jinc witness is ON (false in Original)
+			std::atomic<bool> wantStaticRankA{ false };   // HIGH-3: Deliver() captures co-located un-jittered staticSnap when StaticPatchRankProbe is ON (false in Original)
 			std::atomic<bool> latchedPower{ false };
 			std::atomic<bool> paused{ false };
 			std::atomic<bool> safetyA{ false };   // SID r2: events MenuHold / AbrStep are taken only while the rules are requested
@@ -125,6 +171,57 @@ namespace SourceIdentity
 			std::atomic<uint64_t> cLatchEntries{ 0 }, cLatchMoves{ 0 }, cLatchReleases{ 0 }, cLatchRelBound{ 0 }, cLatchRelNative{ 0 }, cLatchRelMenu{ 0 },
 				cLatchRelAbr{ 0 }, cLatchRelReset{ 0 }, cLatchHeldBack{ 0 }, cLatchNonConv{ 0 }, cLatchConfirms{ 0 }, cLatchRelHard{ 0 },
 				cLatchDeferred{ 0 }, cLatchDeferCancelled{ 0 }, cLatchRelAtCut{ 0 }, cLatchRelCeiling{ 0 };
+			// Stage S2 counters (zero while Stage S2 switches remain OFF):
+			mutable std::mutex s2CounterMutex;
+			JointLatchCounters s2JointCounters;
+			StepMarkCounters s2StepCounters;
+			std::atomic<uint64_t> cR1HarmonicSelections{ 0 }, cP3ConvProposals{ 0 }, cEmpiricalFloorEvals{ 0 }, cEmpiricalFloorFallbacks{ 0 };
+			// Stage S3 counters (Rule 4 explicit fallback / placeholder visibility):
+			std::atomic<uint64_t> cEmpiricalFloorAllAxisFallbacks{ 0 }, cEmpiricalFloorPartialAxisFallbacks{ 0 },
+				cPlaceholderNullTableEvals{ 0 }, cDepthNullTableFallbacks{ 0 };
+			// Pass-2 audit closure counters (M1, M3, M4, L2):
+			std::atomic<uint64_t> cClassicalFreshStaleDrops{ 0 }, cP3ScreenOnlyCandidates{ 0 },
+				cEdgeStatsNullTableAbstains{ 0 }, cAbrStepEventsEvicted{ 0 };
+			// SID fix 2026-11-28: measurement gates (SidGates.h). gatedRuntimeMask = features a runtime setter asked for and was refused;
+			// evaluationMask = gated features honoured because they came with the construction settings (offline evaluation only).
+			std::atomic<uint32_t> gatedRuntimeMask{ 0u };
+			std::atomic<uint64_t> cGatedRuntimeRequests{ 0 }, cLiveFloorHeldNoNull{ 0 }, cAbrMarksForJoint{ 0 };
+			std::atomic<uint32_t> evaluationMask{ 0u };
+			int64_t lastAbrMarkUs = -1;              // SID fix H2: t0 of the newest ABR step mark (joint entry pre-step guard)
+			bool lastClassicalOnlyBlocked = false;   // SID fix M8: the classical-only refusal notice is posted on its edge only
+			// SID fix H2 / H3: a runtime setter may not open a closed gate: the feature stays off, the refusal is counted and shown.
+			template <class S>
+			S GateRuntime(S settings, uint32_t bit)
+			{
+				if (settings.enabled && !Gates::Open(bit))
+				{
+					settings.enabled = false;
+					const uint32_t before = gatedRuntimeMask.fetch_or(bit, std::memory_order_acq_rel);
+					cGatedRuntimeRequests.fetch_add(1, std::memory_order_relaxed);
+					if ((before & bit) == 0u)
+						log.PostNotice("Source identity: " + Gates::Names(bit) + " requested but held off by its measurement gate");
+				}
+				return settings;
+			}
+			std::string GateNote() const
+			{
+				std::string t;
+				const uint32_t refused = gatedRuntimeMask.load(std::memory_order_acquire);
+				if (refused != 0u)
+					t += " | held off by measurement gate: " + Gates::Names(refused);
+				const uint32_t evalMask = evaluationMask.load(std::memory_order_acquire);
+				if (evalMask != 0u)
+					t += " | EVALUATION ONLY (construction settings): " + Gates::Names(evalMask);
+				if (cLiveFloorHeldNoNull.load(std::memory_order_relaxed) != 0u)
+					t += " | live empirical floor held to shadow: no calibrated null";
+				return t;
+			}
+			// SOTA #1-#3 counters (zero while switches are OFF):
+			std::atomic<uint64_t> cHdrLinearizedEvals{ 0 }, cHdrDarkToeClamps{ 0 };
+			std::atomic<uint64_t> cNeuralSrDetections{ 0 }, cNeuralSrAbstains{ 0 };
+			std::atomic<uint64_t> cInterlacedBobDetections{ 0 }, cInterlacedWeaveDetections{ 0 }, cInterlacedAbstains{ 0 };
+			std::atomic<uint64_t> cStaticRankEvals{ 0 }, cStaticRankCliffsDetected{ 0 }, cStaticRankMotionAbstains{ 0 };
+			std::atomic<uint64_t> cEwaJincVerifications{ 0 }, cPhaseRefineFallbacks{ 0 };
 			// fx/dv-frame-quiet: each ceiling release is stamped with the newest source frame the estimator had seen, so the frame-bound
 			// monitor counts only the releases up to the frame it is allowed to see (LatchCeilingReleasesThrough), not the live counter.
 			std::atomic<uint64_t> newestSeqA{ 0 };
@@ -145,7 +242,8 @@ namespace SourceIdentity
 				return n;
 			}
 			std::atomic<bool> latchDeferredA{ false };   // SID r2 N1: a starvation release waits for the next cut / black / fade (status)
-			std::atomic<bool> safetyLiveA{ false };      // SID r2: the rules applied at the clean start (status)
+			std::atomic<bool> safetyLiveA{ false };      // SID r2: legacy safety rules applied at the clean start (status)
+			std::atomic<bool> jointLatchLiveA{ false };  // Stage S2 (LOW-A): joint latch applied at the clean start (status)
 			std::atomic<int> latchNxA{ 0 }, latchNyA{ 0 };   // SID r2: the latched size (0 = no latch; status)
 
 			// ---- the worker's own state (procMutex: one processing thread at a time) ---------------------------------------
@@ -155,13 +253,49 @@ namespace SourceIdentity
 			PolyphaseProposer proposer[2];
 			std::unique_ptr<DescaleVerifier> verifier;
 			std::unique_ptr<DescaleVerifier> probeVerifier;
+			// SID-OPT: hoisted per-axis run buffers & PowerProbe workspaces (under procMutex; retain capacity across evals, zero state leak).
+			AxisRun evalRun[2];
+			PowerProbe::Workspace probeWs[2];
+			NeuralSrWorkspace neuralSrWs[2];
+			InterlacedWorkspace interlacedWs;
+			StaticPatchWorkspace staticRankWs[2];
+			EwaJincWorkspace ewaJincWs;
+			std::vector<double> ewaPatchBuf;
 			Governor gov;
 			EvidenceLog log;
 			Geometry::HeldState held;
 			UpscaleLatch latch;                       // SID r2 R5 / R7 (inert unless safetyOn)
 			bool safetyOn = false;                    // applied at the clean start
-			Geometry::AxisGeom heldApplied[2];        // the applied geometry the latch carries (updated by every confident reading of the latched size)
-			Geometry::AxisGeom lastFiltered[2];       // the last published applied geometry (for appliedChanged)
+			// Stage S2 worker instances (ALL inert unless explicitly enabled):
+			ChainJointLatch jointLatch;               // OD-1 / OD-2 two-witness latch
+			ChainStepMark stepMark;                   // Fast ABR step sentinel
+			bool jointLatchOn = false;
+			bool stepMarkOn = false;
+			bool convProposalsOn = false;
+			JointLatchCounters jointLatchBase;
+			StepMarkCounters stepMarkBase;
+			uint64_t stepMarkEvalSeq = 0;
+			bool stepMarkImmediateReleasePending = false;
+			uint64_t lastStepMarkClassicalSeq = 0;
+			uint64_t lastStepMarkClassicalGen = 0;
+			Geometry::AxisGeom heldApplied[2];          // the applied geometry the latch carries (updated by every confident reading of the latched size)
+			Geometry::AxisGeom lastFiltered[2];         // the last latch-filtered applied geometry
+			Geometry::AxisGeom lastPublishedApplied[2]; // SOTA23-HIGH-2: last published Record::applied geometry (for true appliedChanged / appliedGen)
+			// M-1: shot-scoped sticky SOTA #2/#3 protection so a mid-shot abstain frame cannot leak a held progressive latch.
+			bool shotNeuralSrSticky[2] = { false, false };
+			int shotNeuralSrNegStreak[2] = { 0, 0 };
+			InterlacedKind shotInterlacedSticky = InterlacedKind::None;
+			int shotInterlacedNegStreak = 0;
+
+			void ClearShotSotaSticky()
+			{
+				shotNeuralSrSticky[0] = false;
+				shotNeuralSrSticky[1] = false;
+				shotNeuralSrNegStreak[0] = 0;
+				shotNeuralSrNegStreak[1] = 0;
+				shotInterlacedSticky = InterlacedKind::None;
+				shotInterlacedNegStreak = 0;
+			}
 			LatchCounters latchBase;                  // counters of the latch already folded into the atomics
 			std::string dumpPath;                     // R4: VP_SID_R4_DUMP_PATH (empty = off)
 			std::unique_ptr<DescaleVerifier> dumpVerifier;
@@ -212,7 +346,66 @@ namespace SourceIdentity
 				cfg.clockRing = ClampInt(cfg.clockRing, 4, 4096);
 				reqSafety = cfg.safetyRules;
 				reqAbr = cfg.latch.abrStepTrigger;
-				safetyA.store(reqSafety, std::memory_order_release);
+				reqJointLatch = cfg.jointLatch;
+				reqStepMark = cfg.stepMark;
+				reqConvProposals = cfg.conventionDrivenProposals;
+				reqEdgeStats = cfg.evidence.edgeStats;
+				reqEmpiricalFloorMode = cfg.useEmpiricalFloor ? EmpiricalFloorMode::Live : cfg.empiricalFloorMode;
+				reqEmpiricalFloor = (reqEmpiricalFloorMode == EmpiricalFloorMode::Live);
+				reqEmpiricalFloorModeExplicit = !cfg.useEmpiricalFloor && (cfg.empiricalFloorMode != EmpiricalFloorMode::Off);
+				reqEightBitPromotion = cfg.eightBitPromotion;
+				reqUseDepthNullTables = cfg.useDepthNullTables;
+				reqDepthNullTables = cfg.depthNullTables;
+				// CFG-LOW-1: if caller configured hdrNoise directly on cfg.verifier.hdrNoise, reconcile into cfg.hdrNoise before copying.
+				if (!cfg.hdrNoise.enabled && cfg.verifier.hdrNoise.enabled)
+					cfg.hdrNoise = cfg.verifier.hdrNoise;
+				reqHdrNoise = cfg.hdrNoise;
+				reqNeuralSr = cfg.neuralSr;
+				reqInterlaced = cfg.interlaced;
+				reqStaticPatchRank = cfg.staticPatchRank;
+				reqEwaJinc = cfg.ewaJinc;
+				wantInterlacedA.store(reqInterlaced.enabled && !reqOriginal, std::memory_order_release);
+				wantEwaJincA.store(reqEwaJinc.enabled && !reqOriginal, std::memory_order_release);
+				wantStaticRankA.store(reqStaticPatchRank.enabled && !reqOriginal, std::memory_order_release);
+				if (cfg.hdrNoise.enabled)
+					cfg.verifier.hdrNoise = cfg.hdrNoise;
+				// SID fix + review M3: gated features that arrive with the construction settings are honoured only in an evaluation
+				// build (shown "EVALUATION ONLY"); a production build refuses them like a runtime request (counted, shown).
+				{
+					EstimatorSettings gated;
+					gated.jointLatch = reqJointLatch;
+					gated.hdrNoise = reqHdrNoise;
+					gated.neuralSr = reqNeuralSr;
+					gated.interlaced = reqInterlaced;
+					gated.staticPatchRank = reqStaticPatchRank;
+					gated.ewaJinc = reqEwaJinc;
+					uint32_t held = 0u;
+					uint32_t evalMask = 0u;
+					ApplyConstructionGates(gated, Gates::kEvaluationBuild, held, evalMask);
+					evaluationMask.store(evalMask, std::memory_order_release);
+					if (held != 0u)
+					{
+						reqJointLatch = gated.jointLatch;
+						reqHdrNoise = gated.hdrNoise;
+						reqNeuralSr = gated.neuralSr;
+						reqInterlaced = gated.interlaced;
+						reqStaticPatchRank = gated.staticPatchRank;
+						reqEwaJinc = gated.ewaJinc;
+						cfg.jointLatch = gated.jointLatch;
+						cfg.hdrNoise = gated.hdrNoise;
+						cfg.verifier.hdrNoise = gated.hdrNoise;
+						cfg.neuralSr = gated.neuralSr;
+						cfg.interlaced = gated.interlaced;
+						cfg.staticPatchRank = gated.staticPatchRank;
+						cfg.ewaJinc = gated.ewaJinc;
+						wantInterlacedA.store(false, std::memory_order_release);
+						wantEwaJincA.store(false, std::memory_order_release);
+						wantStaticRankA.store(false, std::memory_order_release);
+						gatedRuntimeMask.fetch_or(held, std::memory_order_acq_rel);
+						cGatedRuntimeRequests.fetch_add(1, std::memory_order_relaxed);
+					}
+				}
+				safetyA.store(reqSafety || reqJointLatch.enabled, std::memory_order_release);
 				for (int a = 0; a < 2; ++a)
 				{
 					reader[a] = AxisReader(cfg.reading, levels);
@@ -235,7 +428,10 @@ namespace SourceIdentity
 				vs.clockCtx = this;
 				verifier.reset(new DescaleVerifier(vs));
 				// The probe's operators are 1.64x longer but only a handful (one kernel, five sizes per axis): an eighth of the byte budget holds them.
+				// SOTA1-HIGH-1 & L-2: PowerProbe synthesizes a code-space 0.61x upscale at phase 0 and must NEVER inherit HDR linearization or GN phase refine.
 				VerifierSettings pvs = vs;
+				pvs.hdrNoise = HdrNoiseSettings();
+				pvs.gaussNewtonPhaseRefine = false;
 				pvs.cacheBytes = vs.cacheBytes / 8;
 				probeVerifier.reset(new DescaleVerifier(pvs));
 			}
@@ -324,7 +520,7 @@ namespace SourceIdentity
 					if (reqSafety == on)
 						return;
 					reqSafety = on;
-					safetyA.store(on, std::memory_order_release);
+					safetyA.store(reqSafety || reqJointLatch.enabled, std::memory_order_release);
 					cfgDirty = true;
 					++runEpoch;   // the rules change the reading: a clean start
 				}
@@ -344,6 +540,198 @@ namespace SourceIdentity
 				Wake();
 			}
 
+			void SetJointLatch(const JointLatchSettings& s)
+			{
+				{
+					std::lock_guard<std::mutex> lk(m);
+					reqJointLatch = GateRuntime(s, Gates::kGateJointLatch);
+					safetyA.store(reqSafety || reqJointLatch.enabled, std::memory_order_release);
+					cfgDirty = true;
+					++runEpoch;
+				}
+				Wake();
+			}
+
+#if defined(VP_SID_EVALUATION_BUILD)
+			void SetJointLatchUngated(const JointLatchSettings& s)
+			{
+				{
+					std::lock_guard<std::mutex> lk(m);
+					reqJointLatch = s;
+					if (s.enabled && !Gates::Open(Gates::kGateJointLatch))
+						evaluationMask.fetch_or(Gates::kGateJointLatch, std::memory_order_acq_rel);
+					safetyA.store(reqSafety || reqJointLatch.enabled, std::memory_order_release);
+					cfgDirty = true;
+					++runEpoch;
+				}
+				Wake();
+			}
+#endif
+
+			JointLatchSettings GetJointLatch() const
+			{
+				std::lock_guard<std::mutex> lk(m);
+				return reqJointLatch;
+			}
+
+			void SetStepMark(const StepMarkSettings& s)
+			{
+				{
+					std::lock_guard<std::mutex> lk(m);
+					reqStepMark = s;
+					cfgDirty = true;
+					++runEpoch;
+				}
+				Wake();
+			}
+
+			StepMarkSettings GetStepMark() const
+			{
+				std::lock_guard<std::mutex> lk(m);
+				return reqStepMark;
+			}
+
+			void SetConvProposals(bool on)
+			{
+				{
+					std::lock_guard<std::mutex> lk(m);
+					if (reqConvProposals == on)
+						return;
+					reqConvProposals = on;
+					cfgDirty = true;
+					++runEpoch;
+				}
+				Wake();
+			}
+
+			bool GetConvProposals() const
+			{
+				std::lock_guard<std::mutex> lk(m);
+				return reqConvProposals;
+			}
+
+			void SetEdgeStats(const EdgeStatsSettings& s, bool empiricalFloor)
+			{
+				{
+					std::lock_guard<std::mutex> lk(m);
+					reqEdgeStats = s;
+					if (empiricalFloor)
+					{
+						reqEmpiricalFloorMode = EmpiricalFloorMode::Live;
+						reqEmpiricalFloor = true;
+						reqEmpiricalFloorModeExplicit = false;
+					}
+					else if (!reqEmpiricalFloorModeExplicit)
+					{
+						reqEmpiricalFloorMode = EmpiricalFloorMode::Off;
+						reqEmpiricalFloor = false;
+					}
+					cfgDirty = true;
+					++runEpoch;
+				}
+				Wake();
+			}
+
+			EdgeStatsSettings GetEdgeStats() const
+			{
+				std::lock_guard<std::mutex> lk(m);
+				return reqEdgeStats;
+			}
+
+			void SetEmpiricalFloorMode(EmpiricalFloorMode mode)
+			{
+				{
+					std::lock_guard<std::mutex> lk(m);
+					reqEmpiricalFloorMode = mode;
+					reqEmpiricalFloor = (mode == EmpiricalFloorMode::Live);
+					reqEmpiricalFloorModeExplicit = true;
+					cfgDirty = true;
+					++runEpoch;
+				}
+				Wake();
+			}
+
+			void SetEightBitPromotion(bool on)
+			{
+				{
+					std::lock_guard<std::mutex> lk(m);
+					reqEightBitPromotion = on;
+					cfgDirty = true;
+					++runEpoch;
+				}
+				Wake();
+			}
+
+			void SetDepthNullTables(const DepthNullTableSet& tables, bool enable)
+			{
+				{
+					std::lock_guard<std::mutex> lk(m);
+					reqDepthNullTables = tables;
+					reqUseDepthNullTables = enable;
+					cfgDirty = true;
+					++runEpoch;
+				}
+				Wake();
+			}
+
+			void SetHdrNoise(const HdrNoiseSettings& s)
+			{
+				{
+					std::lock_guard<std::mutex> lk(m);
+					reqHdrNoise = GateRuntime(s, Gates::kGateHdrNoise);
+					cfgDirty = true;
+					++runEpoch;
+				}
+				Wake();
+			}
+
+			void SetNeuralSr(const NeuralSrSettings& s)
+			{
+				{
+					std::lock_guard<std::mutex> lk(m);
+					reqNeuralSr = GateRuntime(s, Gates::kGateNeuralSr);
+					cfgDirty = true;
+					++runEpoch;
+				}
+				Wake();
+			}
+
+			void SetInterlaced(const InterlacedSettings& s)
+			{
+				{
+					std::lock_guard<std::mutex> lk(m);
+					reqInterlaced = GateRuntime(s, Gates::kGateInterlaced);
+					wantInterlacedA.store(reqInterlaced.enabled && !reqOriginal, std::memory_order_release);
+					cfgDirty = true;
+					++runEpoch;
+				}
+				Wake();
+			}
+
+			void SetStaticPatchRank(const StaticPatchRankSettings& s)
+			{
+				{
+					std::lock_guard<std::mutex> lk(m);
+					reqStaticPatchRank = GateRuntime(s, Gates::kGateStaticPatchRank);
+					wantStaticRankA.store(reqStaticPatchRank.enabled && !reqOriginal, std::memory_order_release);
+					cfgDirty = true;
+					++runEpoch;
+				}
+				Wake();
+			}
+
+			void SetEwaJinc(const EwaJincSettings& s)
+			{
+				{
+					std::lock_guard<std::mutex> lk(m);
+					reqEwaJinc = GateRuntime(s, Gates::kGateEwaJinc);
+					wantEwaJincA.store(reqEwaJinc.enabled && !reqOriginal, std::memory_order_release);
+					cfgDirty = true;
+					++runEpoch;
+				}
+				Wake();
+			}
+
 			void SetOriginal(bool original)
 			{
 				{
@@ -351,6 +739,9 @@ namespace SourceIdentity
 					reqOriginal = original;
 					cfgDirty = true;
 					originalA.store(original, std::memory_order_release);
+					wantInterlacedA.store(!original && reqInterlaced.enabled, std::memory_order_release);
+					wantEwaJincA.store(!original && reqEwaJinc.enabled, std::memory_order_release);
+					wantStaticRankA.store(!original && reqStaticPatchRank.enabled, std::memory_order_release);
 					RecomputeRunningLocked();
 				}
 				UpdateTap();
@@ -535,6 +926,7 @@ namespace SourceIdentity
 					}
 					jobs.clear();
 					events.clear();
+					abrStepEvents.clear();
 					repeats.clear();
 					clock.clear();
 					resetPending = true;
@@ -566,6 +958,52 @@ namespace SourceIdentity
 				classicalValid = valid;
 				classicalRatio[0] = ratioH;
 				classicalRatio[1] = ratioV;
+			}
+
+			void SetClassicalFresh(const ClassicalFreshInput& in)
+			{
+				std::lock_guard<std::mutex> lk(m);
+				classicalFresh.valid = in.valid;
+				classicalFresh.ratioH = in.ratioH;
+				classicalFresh.ratioV = in.ratioV;
+				classicalFresh.detailAbove = in.detailAbove;
+				classicalFresh.mixed = in.mixed;
+				classicalFresh.subtitle = in.subtitle;
+				classicalFresh.inFade = in.inFade;
+				classicalFresh.frameSeq = in.frameSeq;
+				classicalFresh.timeUs = in.timeUs;
+				classicalFresh.analysisIntervalSec = in.analysisIntervalSec;
+				classicalFresh.detailAboveAtRatio = in.detailAboveAtRatio;
+				classicalFresh.updateGen = ++classicalFreshGen;
+			}
+
+			void NoteAbrStepEvent(int64_t t0Us, double ratioStep, uint64_t seq)
+			{
+				if (!running.load(std::memory_order_acquire))
+					return;
+				bool pullForward = false;
+				{
+					std::lock_guard<std::mutex> lk(m);
+					if (!reqStepMark.enabled && !reqJointLatch.enabled)
+						return;   // SID fix (review M4): the joint latch's pre-step guard also needs the ABR marks
+					AbrStepEventRec rec;
+					rec.seq = seq;
+					rec.t0Us = t0Us;
+					rec.ratioStep = ratioStep;
+					abrStepEvents.push_back(rec);
+					while (static_cast<int>(abrStepEvents.size()) > cfg.eventCap)
+					{
+						abrStepEvents.erase(abrStepEvents.begin());
+						cAbrStepEventsEvicted.fetch_add(1, std::memory_order_relaxed);
+					}
+					pullForward = std::isfinite(ratioStep) && std::fabs(ratioStep) >= reqStepMark.minRatioStep;
+				}
+				if (pullForward && latchedPower.load(std::memory_order_acquire))
+				{
+					const double now = nowMs();
+					if (nextDueMs.load(std::memory_order_acquire) > now)
+						nextDueMs.store(now, std::memory_order_release);
+				}
 			}
 
 			void SetFormatInfo(const std::string& text)
@@ -700,7 +1138,10 @@ namespace SourceIdentity
 				snap->streamKey = key;
 				Job job;
 				job.gen = g;
-				if (wantFrames.load(std::memory_order_acquire))
+				// HIGH-1: attach source plane when disk frame logging OR live 2-D forensics (interlaced weave / EWA-Jinc) is enabled.
+				if (wantFrames.load(std::memory_order_acquire) ||
+					wantInterlacedA.load(std::memory_order_acquire) ||
+					wantEwaJincA.load(std::memory_order_acquire))
 				{
 					job.frame.keepAlive = v.keepAlive;
 					job.frame.luma = v.luma;
@@ -709,6 +1150,41 @@ namespace SourceIdentity
 					job.frame.strideSamples = v.strideSamples;
 					job.frame.msbShift = v.msbShift;
 					job.frame.seq = v.seq;
+				}
+				// HIGH-3 + EFF-MED-1: when StaticPatchRankProbe is enabled, capture co-located un-jittered lines (fixed seed 0,
+				// keyed strictly by rect, never v.seq) into a pooled LineSnapshot so Deliver() does zero steady-state 372 KB allocs.
+				if (wantStaticRankA.load(std::memory_order_acquire))
+				{
+					const LinePlan staticPlan = LineSampler::Plan(rect, 0ull, cfg.sampler);
+					if (staticPlan.valid)
+					{
+						std::shared_ptr<LineSnapshot> sSnap;
+						{
+							std::lock_guard<std::mutex> lk(m);
+							if (!staticSnapPool.empty())
+							{
+								sSnap = std::move(staticSnapPool.back());
+								staticSnapPool.pop_back();
+							}
+						}
+						if (!sSnap)
+							sSnap = std::make_shared<LineSnapshot>();
+						if (CaptureLines<uint16_t>(staticPlan, v.luma, static_cast<std::ptrdiff_t>(v.strideSamples), scale, *sSnap, kSnapshotFracBits))
+						{
+							sSnap->seq = v.seq;
+							sSnap->rasterW = static_cast<int32_t>(v.width);
+							sSnap->rasterH = static_cast<int32_t>(v.height);
+							sSnap->timeUs = snap->timeUs;
+							sSnap->streamKey = key;
+							job.staticSnap = std::move(sSnap);
+						}
+						else
+						{
+							std::lock_guard<std::mutex> lk(m);
+							if (static_cast<int>(staticSnapPool.size()) < cfg.queueDepth + 2)
+								staticSnapPool.push_back(std::move(sSnap));
+						}
+					}
 				}
 				{
 					std::lock_guard<std::mutex> lk(m);
@@ -751,6 +1227,8 @@ namespace SourceIdentity
 							snap->flags |= old->flags;
 							snap->cuts += old->cuts;
 						}
+						if (jobs.front().staticSnap && static_cast<int>(staticSnapPool.size()) < cfg.queueDepth + 2)
+							staticSnapPool.push_back(std::move(jobs.front().staticSnap));
 						jobs.pop_front();
 						cDropped.fetch_add(1, std::memory_order_relaxed);
 					}
@@ -890,6 +1368,12 @@ namespace SourceIdentity
 						cStale.fetch_add(1, std::memory_order_relaxed);
 					else
 						Process(job);
+					if (job.staticSnap && job.staticSnap.use_count() == 1)
+					{
+						std::lock_guard<std::mutex> lk(m);
+						if (static_cast<int>(staticSnapPool.size()) < cfg.queueDepth + 2)
+							staticSnapPool.push_back(std::move(job.staticSnap));
+					}
 				}
 				log.Poll();
 				return true;
@@ -914,39 +1398,128 @@ namespace SourceIdentity
 					reader[a] = AxisReader(cfg.reading, levels);
 					proposer[a].Reset();
 					lastAxisLen[a] = 0;
+					evalRun[a] = AxisRun();
+					probeWs[a].Reset();
+					neuralSrWs[a].Reset();
+					staticRankWs[a].Reset();
 				}
+				interlacedWs.Reset();
+				ewaJincWs.Reset();
 				{
-					bool safe = false, abr = false;
+					bool safe = false, abr = false, convP = false;
+					bool eightBitP = false, useDepthN = false;
+					EmpiricalFloorMode empMode = EmpiricalFloorMode::Off;
+					JointLatchSettings jCfg;
+					StepMarkSettings smCfg;
+					EdgeStatsSettings esCfg;
+					DepthNullTableSet depthN = DepthNullTableSet::PlaceholderOnly();
+					HdrNoiseSettings hdrCfg;
+					NeuralSrSettings nsrCfg;
+					InterlacedSettings intCfg;
+					StaticPatchRankSettings sprCfg;
+					EwaJincSettings ewaCfg;
 					{
 						std::lock_guard<std::mutex> lk(m);
 						safe = reqSafety;
 						abr = reqAbr;
+						jCfg = reqJointLatch;
+						smCfg = reqStepMark;
+						convP = reqConvProposals;
+						esCfg = reqEdgeStats;
+						empMode = reqEmpiricalFloorMode;
+						eightBitP = reqEightBitPromotion;
+						useDepthN = reqUseDepthNullTables;
+						depthN = reqDepthNullTables;
+						hdrCfg = reqHdrNoise;
+						nsrCfg = reqNeuralSr;
+						intCfg = reqInterlaced;
+						sprCfg = reqStaticPatchRank;
+						ewaCfg = reqEwaJinc;
+						abrStepEvents.clear();
 					}
-					if (safetyOn)
+					if (jointLatchOn)
+					{
+						const JointLatchOutput jlo = jointLatch.Reset();
+						FoldJointLatchCounters();
+						NoteJointLatchEvent(jlo, lastTimeUs);
+					}
+					else if (safetyOn)
 					{
 						// M4: a latch held across a clean start is released visibly (counted, noticed) before the layer is rebuilt.
 						const LatchOutput lo = latch.Reset();
 						FoldLatchCounters();
 						NoteLatchEvent(lo, lastTimeUs);
 					}
+					if (stepMarkOn)
+					{
+						stepMark.Reset(StepMarkReason::ResetDiscontinuity);
+						FoldStepMarkCounters();
+					}
 					safetyOn = safe;
+					jointLatchOn = jCfg.enabled;
+					stepMarkOn = smCfg.enabled;
+					convProposalsOn = convP;
+					const bool rulesActive = safe || jointLatchOn;
 					safetyLiveA.store(safe, std::memory_order_release);
+					jointLatchLiveA.store(jointLatchOn, std::memory_order_release);
 					latchNxA.store(0, std::memory_order_release);
 					latchDeferredA.store(false, std::memory_order_release);
 					latchNyA.store(0, std::memory_order_release);
-					cfg.evidence.conventionOnly = safe;   // R2
-					cfg.evidence.pairPrior = safe;        // R3
-					cfg.latch.enabled = safe;             // R5 / R7
+					cfg.evidence.conventionOnly = rulesActive;   // R2
+					cfg.evidence.pairPrior = rulesActive;        // R3
+					if (eightBitP)
+						esCfg.enabled = true;                    // Stage S3 eightBitPromotion enables edgeStats
+					cfg.evidence.edgeStats = esCfg;              // Stage S2/S3 EXP-8BIT (default OFF)
+					cfg.latch.enabled = safe && !jointLatchOn;   // R5 / R7 legacy latch when jointLatch is OFF
 					cfg.latch.abrStepTrigger = abr;
+					cfg.jointLatch = jCfg;
+					cfg.stepMark = smCfg;
+					cfg.conventionDrivenProposals = convP;
+					cfg.empiricalFloorMode = empMode;
+					cfg.useEmpiricalFloor = (empMode == EmpiricalFloorMode::Live);
+					cfg.eightBitPromotion = eightBitP;
+					cfg.useDepthNullTables = useDepthN;
+					cfg.depthNullTables = depthN;
+					cfg.hdrNoise = hdrCfg;
+					cfg.neuralSr = nsrCfg;
+					cfg.interlaced = intCfg;
+					cfg.staticPatchRank = sprCfg;
+					cfg.ewaJinc = ewaCfg;
+					// CFG-MED-2: compare all 9 HdrNoiseSettings fields so any threshold/parameter change rebuilds the verifier.
+					if (cfg.verifier.hdrNoise.enabled != hdrCfg.enabled ||
+						cfg.verifier.hdrNoise.transfer != hdrCfg.transfer ||
+						cfg.verifier.hdrNoise.bitDepth != hdrCfg.bitDepth ||
+						cfg.verifier.hdrNoise.limitedRange != hdrCfg.limitedRange ||
+						cfg.verifier.hdrNoise.linearizeForDescale != hdrCfg.linearizeForDescale ||
+						cfg.verifier.hdrNoise.floorGuardDivisor != hdrCfg.floorGuardDivisor ||
+						cfg.verifier.hdrNoise.trimFraction != hdrCfg.trimFraction ||
+						cfg.verifier.hdrNoise.refFraction1 != hdrCfg.refFraction1 ||
+						cfg.verifier.hdrNoise.refFraction2 != hdrCfg.refFraction2)
+					{
+						cfg.verifier.hdrNoise = hdrCfg;
+						BuildVerifiers();
+					}
 					latch = UpscaleLatch(cfg.latch);
 					latchBase = LatchCounters();
+					jointLatch = ChainJointLatch(jCfg);
+					jointLatchBase = JointLatchCounters();
+					stepMark = ChainStepMark(smCfg);
+					stepMarkBase = StepMarkCounters();
+					stepMarkEvalSeq = 0;
+					stepMarkImmediateReleasePending = false;
+					lastStepMarkClassicalSeq = 0;
+					lastStepMarkClassicalGen = 0;
+					lastAbrMarkUs = -1;
+					lastClassicalOnlyBlocked = false;
 					for (int a = 0; a < 2; ++a)
 					{
 						heldApplied[a] = Geometry::AxisGeom();
 						lastFiltered[a] = Geometry::AxisGeom();
+						lastPublishedApplied[a] = Geometry::AxisGeom();
 					}
 					ConfigureR4Dump();
 				}
+				ClearShotSotaSticky();
 				evidence = ChainEvidence(cfg.evidence);
 				verifier->ClearCache();
 				probeVerifier->ClearCache();
@@ -1045,9 +1618,48 @@ namespace SourceIdentity
 					ctx.discontinuity = true;
 					out[a] = reader[a].Step(fe, ctx);
 					proposer[a].Reset();
+					evalRun[a].have = false;
+					evalRun[a].pr = ProbeResult();
+					evalRun[a].up = EvidenceUpdate();
+					evalRun[a].vr = VerifyResult();
+					probeWs[a].Reset();
+					neuralSrWs[a].Reset();
+					staticRankWs[a].Reset();
 				}
+				interlacedWs.Reset();
+				ewaJincWs.Reset();
 				evidence.Reset();
-				if (safetyOn)
+				if (stepMarkOn)
+				{
+					stepMark.Reset(StepMarkReason::ResetDiscontinuity);
+					FoldStepMarkCounters();
+					stepMarkImmediateReleasePending = false;
+				}
+				lastStepMarkClassicalSeq = 0;
+				lastStepMarkClassicalGen = 0;
+				lastAbrMarkUs = -1;
+				lastClassicalOnlyBlocked = false;
+				{
+					// NEW-L1 + BUG-1: clear stale fresh-classical witness and ABR step queue across discontinuities/resets.
+					std::lock_guard<std::mutex> lk(m);
+					classicalFresh = ClassicalFreshState();
+					abrStepEvents.clear();
+				}
+				if (jointLatchOn)
+				{
+					const JointLatchOutput jlo = jointLatch.Reset();
+					FoldJointLatchCounters();
+					NoteJointLatchEvent(jlo, lastTimeUs);
+					latchNxA.store(0, std::memory_order_release);
+					latchDeferredA.store(false, std::memory_order_release);
+					latchNyA.store(0, std::memory_order_release);
+					for (int a = 0; a < 2; ++a)
+					{
+						heldApplied[a] = Geometry::AxisGeom();
+						lastFiltered[a] = Geometry::AxisGeom();
+					}
+				}
+				else if (safetyOn)
 				{
 					const LatchOutput lo = latch.Reset();   // M4: counted AND noticed
 					FoldLatchCounters();
@@ -1061,6 +1673,16 @@ namespace SourceIdentity
 						lastFiltered[a] = Geometry::AxisGeom();
 					}
 				}
+				for (int a = 0; a < 2; ++a)
+				{
+					const Geometry::AxisGeom& prev = lastPublishedApplied[a];
+					const Geometry::AxisGeom& cur = out[a].applied;
+					out[a].appliedChanged = cur.state != prev.state || cur.n != prev.n ||
+						cur.kernelIndex != prev.kernelIndex ||
+						(cur.state == Geometry::LatchState::Latched && cur.N != prev.N);
+					lastPublishedApplied[a] = Geometry::AxisGeom();
+				}
+				ClearShotSotaSticky();
 				{
 					// W23-DELTA D-L1 (S2 PROD-L7): clear stale high-seq ceiling release log across stream-key/discontinuity resets.
 					std::lock_guard<std::mutex> lc(ceilLogMutex);
@@ -1246,11 +1868,26 @@ namespace SourceIdentity
 				}
 			}
 
+			struct DiagEvalExtra
+			{
+				bool stepMarkConfirmed = false;
+				bool stepMarkCancelled = false;
+				bool tentativeBucketVoided = false;
+				EmpiricalFloorMode empFloorMode = EmpiricalFloorMode::Off;
+				double floorTheoretical = 0.0;
+				double empFloor[2] = { 0.0, 0.0 };
+				bool empValid[2] = { false, false };
+				bool empFallback = false;
+				bool nullCalibrated = false;
+				BitDepthClass nullDepth = BitDepthClass::Unknown;
+			};
+
 			// ---- Dump v4 (doc 100 s4 P0; contract identity/README.md "Dump v4"): one b_evals row per evaluation, one b_sizes row per
 			// evaluation x axis x conventional size of the published set (scaling.geometry SourceGeometrySet.h; parked sizes too). Reads the
 			// decision state through const accessors only; the exact statistic of every size comes from a verifier of its own.
 			void DumpV4(const AxisRun run[2], const ReadingOutput out[2], uint32_t flags, bool windowCleared, uint64_t seq, int64_t timeUs,
-				int rasterW, int rasterH, int step, double floorCodes, double floorMeasured, bool classicalOk, const double classical[2], double costMs)
+				int rasterW, int rasterH, int step, double floorCodes, double floorMeasured, bool classicalOk, const double classical[2], double costMs,
+				const DiagEvalExtra& extra)
 			{
 				std::ofstream& f = diagEvals.Out();
 				const int coded = diagCodedBits.load(std::memory_order_acquire), outBits = diagOutputBits.load(std::memory_order_acquire);
@@ -1278,8 +1915,26 @@ namespace SourceIdentity
 					<< Diag::Num(static_cast<double>(latch.LastConfirmUs()) / 1e6) << ','
 					<< Diag::Num(static_cast<double>(latch.NewestCreditUs(0)) / 1e6) << ','
 					<< Diag::Num(static_cast<double>(latch.NewestCreditUs(1)) / 1e6) << ',' << Diag::Num(latch.AccumulatedCredit(0)) << ','
-					<< Diag::Num(latch.AccumulatedCredit(1)) << ',' << Diag::Num(latch.Bar(timeUs, thr.c1)) << ',' << Diag::Num(thr.c1) << ','
-					<< Diag::Num(costMs) << ',' << Diag::Num(floorMeasured) << '\n';
+					<< Diag::Num(latch.AccumulatedCredit(1)) << ',' << Diag::Num(latch.Bar(timeUs, thr.c1)) << ',' << Diag::Num(thr.c1)
+					<< ',' << (stepMarkOn ? static_cast<int>(stepMark.State()) : 0)
+					<< ',' << Diag::Num((stepMarkOn && stepMark.MarkTimeUs() >= 0) ? (static_cast<double>(stepMark.MarkTimeUs()) / 1e6) : -1.0)
+					<< ',' << ((stepMarkOn && stepMark.BlocksEntryOrMove()) ? 1 : 0)
+					<< ',' << (extra.stepMarkConfirmed ? 1 : 0)
+					<< ',' << (extra.stepMarkCancelled ? 1 : 0)
+					<< ',' << ((stepMarkOn && stepMark.IsPending()) ? 1 : 0)
+					<< ',' << (stepMarkOn ? static_cast<int>(stepMark.PendingBucket().size()) : 0)
+					<< ',' << (extra.tentativeBucketVoided ? 1 : 0)
+					<< ',' << static_cast<int>(extra.empFloorMode)
+					<< ',' << Diag::Num(extra.floorTheoretical)
+					<< ',' << Diag::Num(extra.empFloor[0])
+					<< ',' << Diag::Num(extra.empFloor[1])
+					<< ',' << (extra.empValid[0] ? 1 : 0)
+					<< ',' << (extra.empValid[1] ? 1 : 0)
+					<< ',' << (extra.empFallback ? 1 : 0)
+					<< ',' << (extra.nullCalibrated ? 1 : 0)
+					<< ',' << BitDepthClassName(extra.nullDepth)
+					<< ',' << Diag::Num(costMs)
+					<< ',' << Diag::Num(floorMeasured) << '\n';
 				diagEvals.EndRow();
 				if (!diagSizes.Ready(diagTag, "b_sizes", Diag::SizesHeaderV4()))
 					return;
@@ -1337,7 +1992,7 @@ namespace SourceIdentity
 						const ChainEvidence::ShotDiag sd = evidence.ShotDiagAtN(a, cands[k]);
 						const Scaling::GeometrySet::Geometry& geo = geoms[gi[k]];
 						g << seq << ',' << t << ',' << shotId << ',' << (a == 0 ? 'x' : 'y') << ',' << N << ',' << cands[k] << ",\"" << geo.name << "\","
-							<< (geo.apply ? 0 : 1) << ',' << ((cr && cr->valid) ? 1 : 0) << ',' << (cr ? Diag::Num(cr->stat) : std::string()) << ','
+							<< (geo.apply ? 0 : 1) << ',' << ((cr && cr->valid && cr->exactDone) ? 1 : 0) << ',' << (cr ? Diag::Num(cr->stat) : std::string()) << ','
 							<< (cr ? cr->kernel : -1) << ',' << (cr ? cr->lineCount : 0) << ',' << Diag::Num(credit) << ',' << Diag::Num(raw) << ','
 							<< Diag::Num(static_cast<double>(newest) / 1e6) << ',' << (llr <= -1e8 ? std::string() : Diag::Num(llr)) << ','
 							<< (sd.haveSlot ? Diag::Num(sd.open) : std::string()) << ',' << sd.openShotId << ','
@@ -1396,13 +2051,423 @@ namespace SourceIdentity
 					log.PostNotice("Source identity: upscale latch re-confirmed at " + std::to_string(timeUs / 1000000) + " s; the deferred release is cancelled");
 			}
 
-			// TODO(SID r2 R1): R1 = the fundamental-harmonic rule (integer-ratio family, the lowest member confirmed by spectral roll-off) is NOT
-			// implemented. The harmful case in E0 (doc 91 section E, E0-results.md section 3, dark60_meridian) was its use of WINDOW CARRY-OVER;
-			// the roll-off confirmation must use current-shot / stream evidence only.
-			// Filters the readers applied geometry through the latch: a confident UPSCALED reading is published only while the latch holds it
-			// (the bar met, a published conventional pair). While latched (r2 fix H1) only a reading of the LATCHED size (+-1 px per axis, after
-			// Step, so a Move has updated it) is published; any other reading, a lost confidence, or one axis reading native (L6: no single-axis
-			// geometry while latched) publishes the held latch. Native-both releases in the latch. Not called while the rules are off.
+			void FoldJointLatchCounters()
+			{
+				const JointLatchCounters& c = jointLatch.Counters();
+				const uint64_t ceilingNow = c.releasesCeiling - jointLatchBase.releasesCeiling;
+				cLatchRelCeiling.fetch_add(ceilingNow, std::memory_order_relaxed);
+				if (ceilingNow != 0)
+					LogCeilingRelease(cLatchRelCeiling.load(std::memory_order_relaxed));
+				latchDeferredA.store(jointLatch.Deferred(), std::memory_order_release);
+				{
+					std::lock_guard<std::mutex> lk(s2CounterMutex);
+					s2JointCounters.entriesChainAlone += c.entriesChainAlone - jointLatchBase.entriesChainAlone;
+					s2JointCounters.entriesJoint += c.entriesJoint - jointLatchBase.entriesJoint;
+					s2JointCounters.moves += c.moves - jointLatchBase.moves;
+					s2JointCounters.confirmsChain += c.confirmsChain - jointLatchBase.confirmsChain;
+					s2JointCounters.g2JointRenewals += c.g2JointRenewals - jointLatchBase.g2JointRenewals;
+					s2JointCounters.classicalHoldPauses += c.classicalHoldPauses - jointLatchBase.classicalHoldPauses;
+					s2JointCounters.classicalHoldDeniedByB += c.classicalHoldDeniedByB - jointLatchBase.classicalHoldDeniedByB;
+					s2JointCounters.wouldBeClassicalOnly += c.wouldBeClassicalOnly - jointLatchBase.wouldBeClassicalOnly;
+					s2JointCounters.classicalVoided += c.classicalVoided - jointLatchBase.classicalVoided;
+					s2JointCounters.blockedByStepMark += c.blockedByStepMark - jointLatchBase.blockedByStepMark;
+					s2JointCounters.preStepEvidenceRefused += c.preStepEvidenceRefused - jointLatchBase.preStepEvidenceRefused;   // SID fix H2
+					s2JointCounters.menuResumes += c.menuResumes - jointLatchBase.menuResumes;   // SID fix M6
+					s2JointCounters.heldBack += c.heldBack - jointLatchBase.heldBack;
+					s2JointCounters.nonConventional += c.nonConventional - jointLatchBase.nonConventional;
+					s2JointCounters.detailAboveTransientIgnored += c.detailAboveTransientIgnored - jointLatchBase.detailAboveTransientIgnored;
+					s2JointCounters.releases += c.releases - jointLatchBase.releases;
+					s2JointCounters.releasesStarvation += c.releasesStarvation - jointLatchBase.releasesStarvation;
+					s2JointCounters.releasesHardBound += c.releasesHardBound - jointLatchBase.releasesHardBound;
+					s2JointCounters.releasesCeiling += ceilingNow;
+					s2JointCounters.releasesAtCut += c.releasesAtCut - jointLatchBase.releasesAtCut;
+					s2JointCounters.releasesNative += c.releasesNative - jointLatchBase.releasesNative;
+					s2JointCounters.releasesDetailAbove += c.releasesDetailAbove - jointLatchBase.releasesDetailAbove;
+					s2JointCounters.releasesMenu += c.releasesMenu - jointLatchBase.releasesMenu;
+					s2JointCounters.releasesAbr += c.releasesAbr - jointLatchBase.releasesAbr;
+					s2JointCounters.releasesReset += c.releasesReset - jointLatchBase.releasesReset;
+					s2JointCounters.deferred += c.deferred - jointLatchBase.deferred;
+					s2JointCounters.deferCancelled += c.deferCancelled - jointLatchBase.deferCancelled;
+					s2JointCounters.invalidInputs += c.invalidInputs - jointLatchBase.invalidInputs;
+				}
+				jointLatchBase = c;
+			}
+
+			void FoldStepMarkCounters()
+			{
+				const StepMarkCounters& c = stepMark.Counters();
+				{
+					std::lock_guard<std::mutex> lk(s2CounterMutex);
+					s2StepCounters.marksRaised += c.marksRaised - stepMarkBase.marksRaised;
+					s2StepCounters.ignoredBelowRatioStep += c.ignoredBelowRatioStep - stepMarkBase.ignoredBelowRatioStep;
+					s2StepCounters.coalescedWhilePending += c.coalescedWhilePending - stepMarkBase.coalescedWhilePending;
+					s2StepCounters.rejectedInvalidInput += c.rejectedInvalidInput - stepMarkBase.rejectedInvalidInput;
+					s2StepCounters.confirmedByChain += c.confirmedByChain - stepMarkBase.confirmedByChain;
+					s2StepCounters.confirmedByClassical += c.confirmedByClassical - stepMarkBase.confirmedByClassical;
+					s2StepCounters.classicalFramesIgnoredByGate += c.classicalFramesIgnoredByGate - stepMarkBase.classicalFramesIgnoredByGate;   // SID fix H2
+					s2StepCounters.classicalWouldConfirm += c.classicalWouldConfirm - stepMarkBase.classicalWouldConfirm;   // SID fix H2 (review M1)
+					s2StepCounters.immediateReleases += c.immediateReleases - stepMarkBase.immediateReleases;
+					s2StepCounters.challengesOpened += c.challengesOpened - stepMarkBase.challengesOpened;
+					s2StepCounters.challengesCleared += c.challengesCleared - stepMarkBase.challengesCleared;
+					s2StepCounters.challengesResumedAfterUnconfirmed += c.challengesResumedAfterUnconfirmed - stepMarkBase.challengesResumedAfterUnconfirmed;
+					s2StepCounters.challengeReleases += c.challengeReleases - stepMarkBase.challengeReleases;
+					s2StepCounters.unconfirmedTimeouts += c.unconfirmedTimeouts - stepMarkBase.unconfirmedTimeouts;
+					s2StepCounters.bucketOverflowDrops += c.bucketOverflowDrops - stepMarkBase.bucketOverflowDrops;
+					s2StepCounters.resetsOnCut += c.resetsOnCut - stepMarkBase.resetsOnCut;
+					s2StepCounters.resetsDiscontinuity += c.resetsDiscontinuity - stepMarkBase.resetsDiscontinuity;
+					s2StepCounters.resetsBackwardTime += c.resetsBackwardTime - stepMarkBase.resetsBackwardTime;
+				}
+				stepMarkBase = c;
+			}
+
+			void NoteJointLatchEvent(const JointLatchOutput& jlo, int64_t timeUs)
+			{
+				if (JointLatchEventIsRelease(jlo.event))
+					log.PostNotice(std::string("Source identity: joint latch ") + JointLatchReasonText(jlo.reason) + " at " + std::to_string(timeUs / 1000000) + " s");
+				else if (jlo.deferredNow)
+					log.PostNotice(std::string("Source identity: joint latch ") + JointLatchReasonText(jlo.reason) + " at " + std::to_string(timeUs / 1000000) + " s");
+				else if (jlo.deferCancelled)
+					log.PostNotice(std::string("Source identity: joint latch ") + JointLatchReasonText(jlo.reason) + " at " + std::to_string(timeUs / 1000000) + " s");
+				else if (jlo.classicalOnlyBlocked && !lastClassicalOnlyBlocked)   // SID fix M8: on the edge only (once per episode)
+					log.PostNotice(std::string("Source identity: ") + JointLatchReasonText(jlo.reason) + " at " + std::to_string(timeUs / 1000000) + " s");
+				lastClassicalOnlyBlocked = jlo.classicalOnlyBlocked;
+			}
+
+			// Stage S2: R1 fundamental-harmonic order selection (SelectFundamentalHarmonic, ChainJointLatch.h) +
+			// two-witness ChainJointLatch (Owner-approved OD-1 & OD-2). Replaces legacy TODO(SID r2 R1) when jointLatchOn.
+			void ApplyJointLatch(ReadingOutput out[2], const AxisRun run[2], uint32_t flags, int64_t timeUs,
+				int rasterW, int rasterH, const ClassicalFreshState& cf, bool sotaBlockClassical = false)
+			{
+				bool conf[2], nat[2];
+				for (int a = 0; a < 2; ++a)
+				{
+					conf[a] = out[a].applied.state == Geometry::LatchState::Latched;
+					nat[a] = conf[a] && out[a].applied.n >= out[a].applied.N;
+				}
+				const int Nx = run[0].have ? run[0].ls.axisLen : (out[0].applied.N > 0 ? out[0].applied.N : rasterW);
+				const int Ny = run[1].have ? run[1].ls.axisLen : (out[1].applied.N > 0 ? out[1].applied.N : rasterH);
+
+				JointLatchInput jIn;
+				jIn.timeUs = timeUs;
+				jIn.c1 = thr.c1;
+				jIn.rasterW = rasterW;
+				jIn.rasterH = rasterH;
+				jIn.menuHold = (flags & (kEvMenuHold | kEvClearWindow)) != 0u || (run[0].have && run[0].up.hold) || (run[1].have && run[1].up.hold);
+				jIn.mixedContent = cf.mixed;
+				jIn.subtitleOverlay = cf.subtitle;
+				jIn.inFade = cf.inFade || ((flags & kEvFade) != 0u);
+				// NEW-MED-1 (M2): classical witness A is void during menu/mixed/subtitle/fade; gate R1 on !classicalVoid
+				// while keeping jIn.classicalValid/classicalDetailAbove intact so ChainJointLatch counts c_.classicalVoided visibly.
+				const bool classicalVoid = jIn.menuHold || jIn.mixedContent || jIn.subtitleOverlay || jIn.inFade;
+				jIn.stepMarkPending = stepMarkOn && stepMark.BlocksEntryOrMove();
+				jIn.abrStepImmediateRelease = stepMarkImmediateReleasePending;
+				stepMarkImmediateReleasePending = false;
+				jIn.shotBoundary = shotStartedNow;
+				jIn.chainNativeBoth = nat[0] && nat[1];
+				// SID fix H2 / E1c (1) + L2: the times the joint entry checks (A from the current shot and after the newest ABR mark).
+				if (lastAbrMarkUs > timeUs)
+					lastAbrMarkUs = -1;   // a backward seek: the mark belongs to another timeline
+				jIn.classicalTimeUs = (cf.valid && cf.timeUs >= 0) ? cf.timeUs : -1;
+				jIn.currentShotStartUs = haveShotStart ? shotStartUs : -1;
+				jIn.lastAbrMarkUs = lastAbrMarkUs;
+				jIn.chainInformative = (run[0].have && run[0].up.informative) || (run[1].have && run[1].up.informative);
+
+				// Fresh per-frame classical witness A (never sticky tracker state).
+				// SOTA23-HIGH-2: block classical witness A entry while SOTA #2 (AI/Neural SR) or SOTA #3 (interlaced) is active.
+				const bool cfRatiosFinite = std::isfinite(cf.ratioH) && std::isfinite(cf.ratioV) && cf.ratioH > 0.0 && cf.ratioV > 0.0;
+				const bool classicalHasUpscale = !sotaBlockClassical && cf.valid && cfRatiosFinite &&
+					cf.ratioH < 1.0 && cf.ratioV < 1.0 && Nx > 0 && Ny > 0;
+				if (classicalHasUpscale)
+				{
+					jIn.classicalValid = true;
+					jIn.classicalNx = RoundToInt(static_cast<double>(Nx) * cf.ratioH);
+					jIn.classicalNxDenom = Nx;
+					jIn.classicalNy = RoundToInt(static_cast<double>(Ny) * cf.ratioV);
+					jIn.classicalNyDenom = Ny;
+				}
+				jIn.classicalNativeReading = cf.valid && cfRatiosFinite && !(cf.ratioH < 1.0 && cf.ratioV < 1.0);
+
+				// Witness B chain-alone pair (confident pair on both axes).
+				const AxisSummary sumX = evidence.Summary(0);
+				const AxisSummary sumY = evidence.Summary(1);
+				jIn.haveChainPair = conf[0] && conf[1] && !(nat[0] && nat[1]);
+				if (jIn.haveChainPair)
+				{
+					jIn.chainNx = out[0].applied.n;
+					jIn.chainNxDenom = out[0].applied.N;
+					jIn.chainNy = out[1].applied.n;
+					jIn.chainNyDenom = out[1].applied.N;
+					jIn.chainLlrX = out[0].applied.llr;
+					jIn.chainLlrY = out[1].applied.llr;
+					jIn.chainShots = (std::min)(sumX.shots, sumY.shots);
+				}
+
+				// R1 Fundamental-Harmonic Order Selection (ChainJointLatch.h::SelectFundamentalHarmonic):
+				// Evaluate conventional pairs across the union of this evaluation's judged candidates AND live
+				// evidence hypothesis slots (so P3 screen-only omission on one frame never blinds R1 to a live
+				// slot holding current-shot credit or chain-alone evidence), picking the smallest integer-ratio
+				// fundamental confirmed by A roll-off (!detailAbove) + B current-shot credit.
+				const double jNeed = jointLatch.JointFraction(timeUs) * thr.c1;
+				if (Nx > 0 && Ny > 0)
+				{
+					std::vector<int> candNs[2];
+					for (int a = 0; a < 2; ++a)
+					{
+						auto addUniqueN = [&](int n) {
+							if (n <= 0)
+								return;
+							for (size_t k = 0; k < candNs[a].size(); ++k)
+								if (candNs[a][k] == n)
+									return;
+							candNs[a].push_back(n);
+						};
+						if (run[a].have)
+						{
+							for (int i = 0; i < run[a].up.candidateCount; ++i)
+								addUniqueN(run[a].up.cand[i].n);
+						}
+						std::vector<int> activeNs;
+						evidence.ActiveCandidateNs(a, activeNs);
+						for (size_t i = 0; i < activeNs.size(); ++i)
+							addUniqueN(activeNs[i]);
+						if (jIn.haveChainPair)
+							addUniqueN(a == 0 ? jIn.chainNx : jIn.chainNy);
+					}
+					std::vector<HarmonicCandidate> harmCands;
+					for (size_t ix = 0; ix < candNs[0].size(); ++ix)
+					{
+						const int nx = candNs[0][ix];
+						const ChainEvidence::ShotDiag dx = evidence.ShotDiagAtN(0, nx);
+						for (size_t iy = 0; iy < candNs[1].size(); ++iy)
+						{
+							const int ny = candNs[1][iy];
+							if (!Scaling::GeometrySet::AgreeingPair(nx, Nx, ny, Ny, rasterW, rasterH))
+								continue;
+							const ChainEvidence::ShotDiag dy = evidence.ShotDiagAtN(1, ny);
+							HarmonicCandidate hc;
+							hc.nx = nx; hc.Nx = Nx;
+							hc.ny = ny; hc.Ny = Ny;
+							hc.creditX = dx.open;
+							hc.creditY = dy.open;
+							const double rx = static_cast<double>(nx) / static_cast<double>(Nx);
+							const double ry = static_cast<double>(ny) / static_cast<double>(Ny);
+							const bool aAgrees = !classicalVoid && classicalHasUpscale &&
+								Scaling::GeometrySet::Near(cf.ratioH, rx) && Scaling::GeometrySet::Near(cf.ratioV, ry);
+							const bool aSeesHigher = !classicalVoid && classicalHasUpscale &&
+								(cf.ratioH > rx * (1.0 + Scaling::GeometrySet::kConventionTolerance) ||
+								 cf.ratioV > ry * (1.0 + Scaling::GeometrySet::kConventionTolerance));
+							const bool candDetailAbove = (!classicalVoid && cf.valid)
+								? (cf.detailAboveAtRatio ? cf.detailAboveAtRatio(rx, ry) : cf.detailAbove)
+								: false;
+							hc.classicalRollOffConfirmed = aAgrees && !candDetailAbove;
+							hc.detailAbove = candDetailAbove || aSeesHigher;
+							harmCands.push_back(hc);
+						}
+					}
+					if (!harmCands.empty())
+					{
+						const HarmonicSelectionResult hRes = SelectFundamentalHarmonic(harmCands, rasterW, rasterH, jNeed);
+						if (hRes.found && (hRes.reason == HarmonicSelectionReason::SelectedFundamentalConfirmed ||
+							hRes.reason == HarmonicSelectionReason::RejectedSubHarmonicDetailAbove))
+						{
+							cR1HarmonicSelections.fetch_add(1, std::memory_order_relaxed);
+							// Apply R1-selected fundamental (or clean super-harmonic after rejecting detailAbove sub-harmonic)
+							// to both chain pair (when chain-alone eligible) and joint target.
+							if (jIn.haveChainPair)
+							{
+								const bool overridesChain =
+									(jIn.chainNx > hRes.nx ? jIn.chainNx - hRes.nx : hRes.nx - jIn.chainNx) > 1 ||
+									(jIn.chainNy > hRes.ny ? jIn.chainNy - hRes.ny : hRes.ny - jIn.chainNy) > 1;
+								jIn.chainNx = hRes.nx; jIn.chainNxDenom = hRes.Nx;
+								jIn.chainNy = hRes.ny; jIn.chainNyDenom = hRes.Ny;
+								if (overridesChain)
+								{
+									// Refresh per-axis LLR for the R1-selected candidate so an under-c1 candidate can
+									// never inherit the rejected/alias candidate's >= c1 LLR for EnteredChainAlone.
+									jIn.chainLlrX = evidence.LlrAtN(0, hRes.nx);
+									jIn.chainLlrY = evidence.LlrAtN(1, hRes.ny);
+									if (jIn.chainLlrX <= -1e8 || jIn.chainLlrY <= -1e8)
+										jIn.haveChainPair = false;
+								}
+							}
+							// Stage S3 fix (Stage S2 re-audit MEDIUM): only snap Classical A's target to hRes when Classical A
+							// actually agreed with hRes within convention tolerance; never forge Classical A consent when it disagreed.
+							if (jIn.classicalValid && classicalHasUpscale && hRes.Nx > 0 && hRes.Ny > 0 &&
+								Scaling::GeometrySet::Near(cf.ratioH, static_cast<double>(hRes.nx) / static_cast<double>(hRes.Nx)) &&
+								Scaling::GeometrySet::Near(cf.ratioV, static_cast<double>(hRes.ny) / static_cast<double>(hRes.Ny)))
+							{
+								jIn.classicalNx = hRes.nx; jIn.classicalNxDenom = hRes.Nx;
+								jIn.classicalNy = hRes.ny; jIn.classicalNyDenom = hRes.Ny;
+							}
+						}
+						else if (!hRes.found && hRes.reason == HarmonicSelectionReason::RejectedSubHarmonicDetailAbove)
+						{
+							// All candidate pairs were invalidated by detail_above: clear BOTH chain pair and classical
+							// proposal so a detail_above-contradicted sub-harmonic cannot enter via chain-alone OR joint
+							// (jIn.classicalDetailAbove remains intact for M1 debounced release while latched).
+							jIn.haveChainPair = false;
+							jIn.classicalValid = false;
+						}
+					}
+				}
+
+				// B1 / M1: evaluate per-candidate positive detail_above at the latched pair (when latched) or the
+				// unlatched target pair (chain pair and/or classical upscale pair); never equate classical reading
+				// native (>= 1.0) with positive detail_above.
+				if (cf.valid)
+				{
+					if (jointLatch.Latched() && cf.detailAboveAtRatio)
+					{
+						const double latchedRx = jointLatch.LatchedNxDenom() > 0
+							? static_cast<double>(jointLatch.LatchedNx()) / static_cast<double>(jointLatch.LatchedNxDenom()) : 1.0;
+						const double latchedRy = jointLatch.LatchedNyDenom() > 0
+							? static_cast<double>(jointLatch.LatchedNy()) / static_cast<double>(jointLatch.LatchedNyDenom()) : 1.0;
+						jIn.classicalDetailAbove = cf.detailAboveAtRatio(latchedRx, latchedRy);
+					}
+					else if (!jointLatch.Latched() && cf.detailAboveAtRatio)
+					{
+						if (jIn.classicalValid && jIn.classicalNxDenom > 0 && jIn.classicalNyDenom > 0)
+						{
+							const double classRx = static_cast<double>(jIn.classicalNx) / static_cast<double>(jIn.classicalNxDenom);
+							const double classRy = static_cast<double>(jIn.classicalNy) / static_cast<double>(jIn.classicalNyDenom);
+							if (cf.detailAboveAtRatio(classRx, classRy))
+							{
+								if (!classicalVoid && jIn.haveChainPair)
+									jIn.classicalValid = false;
+								else
+									jIn.classicalDetailAbove = true;
+							}
+						}
+						if (jIn.haveChainPair && jIn.chainNxDenom > 0 && jIn.chainNyDenom > 0)
+						{
+							const double chainRx = static_cast<double>(jIn.chainNx) / static_cast<double>(jIn.chainNxDenom);
+							const double chainRy = static_cast<double>(jIn.chainNy) / static_cast<double>(jIn.chainNyDenom);
+							jIn.classicalDetailAbove = cf.detailAboveAtRatio(chainRx, chainRy);
+						}
+						else if (!jIn.classicalValid)
+						{
+							jIn.classicalDetailAbove = cf.detailAbove;
+						}
+					}
+					else
+					{
+						jIn.classicalDetailAbove = cf.detailAbove;
+					}
+				}
+				else
+				{
+					jIn.classicalDetailAbove = false;
+				}
+
+				// Witness B current-shot dwell & credit for the joint / G2 target pair:
+				// Prefer the proposed classical pair FIRST so canMoveJoint queries Witness B's real credit for the
+				// proposed new size rather than hijacking the previously latched pair's credit (when classical agrees
+				// with Latched for G2 freshJointReproof, classicalNx/Ny == LatchedNx/Ny).
+				const int targetNx = jIn.classicalValid ? jIn.classicalNx : (jointLatch.Latched() ? jointLatch.LatchedNx() : jIn.chainNx);
+				const int targetNy = jIn.classicalValid ? jIn.classicalNy : (jointLatch.Latched() ? jointLatch.LatchedNy() : jIn.chainNy);
+				jIn.currentShotDwellSec = (std::min)(evidence.CurrentShotDwellSec(0, timeUs), evidence.CurrentShotDwellSec(1, timeUs));
+				if (targetNx > 0 && targetNy > 0)
+				{
+					const ChainEvidence::ShotDiag dx = evidence.ShotDiagAtN(0, targetNx);
+					const ChainEvidence::ShotDiag dy = evidence.ShotDiagAtN(1, targetNy);
+					jIn.currentShotCreditX = dx.open;
+					jIn.currentShotCreditY = dy.open;
+					if (dx.openNewestUs >= 0 && dy.openNewestUs >= 0)
+						jIn.currentShotNewestCreditUs = (std::min)(dx.openNewestUs, dy.openNewestUs);
+					else
+						jIn.currentShotNewestCreditUs = (std::max)(dx.openNewestUs, dy.openNewestUs);
+				}
+
+				// Witness B incremental credits for the currently latched size (M1).
+				if (jointLatch.Latched())
+				{
+					jIn.gainX = evidence.CreditAtN(0, jointLatch.LatchedNx(), &jIn.gainTimeX, &jIn.rawX);
+					jIn.gainY = evidence.CreditAtN(1, jointLatch.LatchedNy(), &jIn.gainTimeY, &jIn.rawY);
+				}
+
+				const JointLatchOutput jlo = jointLatch.Step(jIn);
+				FoldJointLatchCounters();
+				NoteJointLatchEvent(jlo, timeUs);
+
+				// Discredit stale evidence window on starvation releases (matching UpscaleLatch M1 rule)
+				// and on sustained detail_above release (NEW-M1: prevents immediate re-entry on a single
+				// soft/flat native frame after 3 s detail_above already disproved the upscale).
+				if (jlo.event == JointLatchEvent::ReleasedStarvation ||
+					jlo.event == JointLatchEvent::ReleasedHardBound ||
+					jlo.event == JointLatchEvent::ReleasedCeiling ||
+					jlo.event == JointLatchEvent::ReleasedDetailAbove)
+				{
+					evidence.Reset();
+				}
+
+				latchNxA.store(jlo.latched ? jlo.nx : 0, std::memory_order_release);
+				latchNyA.store(jlo.latched ? jlo.ny : 0, std::memory_order_release);
+				for (int a = 0; a < 2; ++a)
+				{
+					const bool confUp = conf[a] && !nat[a];
+					Geometry::AxisGeom g = out[a].applied;
+					if (jlo.latched)
+					{
+						const int ln = a == 0 ? jlo.nx : jlo.ny;
+						const int lN = a == 0 ? jlo.Nx : jlo.Ny;
+						const int dn = out[a].applied.n > ln ? out[a].applied.n - ln : ln - out[a].applied.n;
+						if (confUp && dn <= 1)
+						{
+							heldApplied[a] = out[a].applied;
+						}
+						else if (heldApplied[a].state == Geometry::LatchState::Latched &&
+							(heldApplied[a].n > ln ? heldApplied[a].n - ln : ln - heldApplied[a].n) <= 1)
+						{
+							g = heldApplied[a];
+						}
+						else
+						{
+							// Joint entry (1-shot A+B) or R1 fundamental override: synthesize confident applied AxisGeom for the latched pair.
+							Geometry::AxisGeom jg;
+							jg.state = Geometry::LatchState::Latched;
+							jg.n = ln;
+							jg.N = lN;
+							jg.ratio = lN > 0 ? static_cast<float>(static_cast<double>(ln) / static_cast<double>(lN)) : 0.0f;
+							const double creditAxis = a == 0 ? jIn.currentShotCreditX : jIn.currentShotCreditY;
+							// L1 (Rule 1): use honest shot-capped evidence LLR (never uncapped ShotDiag::open) so 1-shot
+							// Joint entry reports capped LLR (<= shotCapFraction * c1) and honest derived conf < 1.0f.
+							const double capLlr = evidence.LlrAtN(a, ln);
+							const double shotCap = cfg.evidence.shotCapFraction * levels.c1;
+							const double honestLlr = capLlr > -1e8
+								? (std::max)(0.0, capLlr)
+								: ClampD(creditAxis, 0.0, shotCap);
+							jg.llr = static_cast<float>(honestLlr);
+							jg.conf = static_cast<float>(ConfidenceOfLlr(static_cast<double>(jg.llr), levels.c1));
+							jg.kernelIndex = out[a].measured.kernelIndex;
+							jg.kernelConf = out[a].measured.kernelConf;
+							heldApplied[a] = jg;
+							g = jg;
+						}
+						// L1 (Rule 4): expose latch origin (Joint A+B vs Chain-Alone) explicitly in published reasonBits.
+						const uint32_t originBit = (jlo.origin == JointLatchOrigin::Joint)
+							? kReasonJointEntry
+							: kReasonChainAloneEntry;
+						const uint32_t originMask = kReasonJointEntry | kReasonChainAloneEntry;
+						heldApplied[a].reasonBits = (heldApplied[a].reasonBits & ~originMask) | originBit;
+						g.reasonBits = (g.reasonBits & ~originMask) | originBit;
+					}
+					else
+					{
+						heldApplied[a] = Geometry::AxisGeom();
+						if (confUp)
+							g = UnsureLike(out[a].applied, jlo.reasonBits | kReasonLatchBar);
+						else if (jlo.reasonBits != 0u && !conf[a])
+							g.reasonBits |= jlo.reasonBits;
+					}
+					const bool changed = g.state != lastFiltered[a].state || g.n != lastFiltered[a].n || g.kernelIndex != lastFiltered[a].kernelIndex;
+					out[a].applied = g;
+					out[a].appliedChanged = changed;
+					lastFiltered[a] = g;
+				}
+			}
+
+			// Filters the readers applied geometry through the legacy r2 latch (used when safetyOn && !jointLatchOn).
+			// R1 fundamental-harmonic selection is implemented in ApplyJointLatch via SelectFundamentalHarmonic (ChainJointLatch.h).
 			void ApplyLatch(ReadingOutput out[2], const AxisRun run[2], uint32_t flags, int64_t timeUs, int rasterW, int rasterH)
 			{
 				bool conf[2], nat[2];
@@ -1417,9 +2482,11 @@ namespace SourceIdentity
 				in.informative = (run[0].have && run[0].up.informative) || (run[1].have && run[1].up.informative);
 				in.menuHold = (flags & (kEvMenuHold | kEvClearWindow)) != 0u || (run[0].have && run[0].up.hold) || (run[1].have && run[1].up.hold);
 				in.abrStep = (flags & kEvAbrStep) != 0u;
+				in.abrStepImmediateRelease = stepMarkImmediateReleasePending;
+				stepMarkImmediateReleasePending = false;
 				in.nativeBoth = nat[0] && nat[1];
 				in.shotBoundary = shotStartedNow;   // N1 / N2: a new evidence shot (a cut, or a rate-limited black / fade, F1) starts the dwell
-				in.havePair = conf[0] && conf[1] && !(nat[0] && nat[1]);
+				in.havePair = !(stepMarkOn && stepMark.BlocksEntryOrMove()) && conf[0] && conf[1] && !(nat[0] && nat[1]);
 				if (in.havePair)
 				{
 					in.nx = out[0].applied.n;
@@ -1490,14 +2557,50 @@ namespace SourceIdentity
 				std::string fmt;
 				bool classicalOk = false;
 				double classical[2] = { 1.0, 1.0 };
+				ClassicalFreshState cf;
+				std::vector<AbrStepEventRec> abrStepsNow;
 				{
 					std::lock_guard<std::mutex> lk(m);
 					fmt = formatInfo;
 					classicalOk = classicalValid;
 					classical[0] = classicalRatio[0];
 					classical[1] = classicalRatio[1];
+					cf = classicalFresh;
+					if ((stepMarkOn || jointLatchOn) && !abrStepEvents.empty())
+					{
+						for (size_t i = 0; i < abrStepEvents.size();)
+						{
+							if (abrStepEvents[i].seq <= s.seq)
+							{
+								abrStepsNow.push_back(abrStepEvents[i]);
+								abrStepEvents.erase(abrStepEvents.begin() + static_cast<std::ptrdiff_t>(i));
+							}
+							else
+								++i;
+						}
+					}
 				}
 				log.SetFormatInfo(fmt);
+
+				// M1 / NEW-L1: bound the age of the "fresh" classical witness symmetrically across forward
+				// stalls AND backward seeks (2x analysis interval cutoff, Rule 1/Rule 4; unsigned diff avoids overflow).
+				if (cf.valid && cf.timeUs >= 0 && s.timeUs >= 0)
+				{
+					const double baseIntervalSec = (std::isfinite(cf.analysisIntervalSec) && cf.analysisIntervalSec > 0.0)
+						? cf.analysisIntervalSec
+						: (std::max)(gov.Plan(false).intervalSec, 0.5);
+					const double maxAgeUs = 2.0 * baseIntervalSec * 1e6;
+					const uint64_t ageUs = (s.timeUs >= cf.timeUs)
+						? (static_cast<uint64_t>(s.timeUs) - static_cast<uint64_t>(cf.timeUs))
+						: (static_cast<uint64_t>(cf.timeUs) - static_cast<uint64_t>(s.timeUs));
+					if (static_cast<double>(ageUs) > maxAgeUs)
+					{
+						cf.valid = false;
+						cf.detailAbove = false;
+						cf.detailAboveAtRatio = nullptr;
+						cClassicalFreshStaleDrops.fetch_add(1, std::memory_order_relaxed);
+					}
+				}
 
 				const bool areaChanged = haveArea && (s.active.x != lastActive.x || s.active.y != lastActive.y || s.active.w != lastActive.w ||
 					s.active.h != lastActive.h);
@@ -1513,7 +2616,8 @@ namespace SourceIdentity
 				const int cutsNow = s.cuts > 0 ? s.cuts : ((flags & kEvCut) != 0u ? 1 : 0);
 				shotId += static_cast<uint32_t>(cutsNow);
 				shotStartedNow = cutsNow > 0;
-				if (!shotStartedNow && safetyOn && (flags & (kEvBlank | kEvFade)) != 0u)
+				const bool rulesActive = safetyOn || jointLatchOn;
+				if (!shotStartedNow && rulesActive && (flags & (kEvBlank | kEvFade)) != 0u)
 				{
 					// N2 (F1): a black / fade with no cut is a visible transition: a new evidence shot, so a true upscale can re-confirm in
 					// the scene after it (and a deferred starvation release waits for that shot's dwell, ChainLatch N1). Rate-limited to
@@ -1531,6 +2635,106 @@ namespace SourceIdentity
 				{
 					haveShotStart = true;
 					shotStartUs = s.timeUs;
+				}
+				// Stage S2: ChainStepMark pre-eval processing (clean reset on cut/area change, raise pending mark on ABR step,
+				// optional fast classical confirmation). Inert unless stepMarkOn.
+				auto currentLatchCtx = [&]() {
+					StepMarkLatchContext ctx;
+					if (jointLatchOn && jointLatch.Latched())
+					{
+						ctx.latched = true;
+						ctx.nx = jointLatch.LatchedNx(); ctx.Nx = jointLatch.LatchedNxDenom();
+						ctx.ny = jointLatch.LatchedNy(); ctx.Ny = jointLatch.LatchedNyDenom();
+					}
+					else if (!jointLatchOn && safetyOn && latch.Latched())
+					{
+						ctx.latched = true;
+						ctx.nx = latch.LatchedNx(); ctx.Nx = latch.LatchedNxDenom() > 0 ? latch.LatchedNxDenom() : (lastAxisLen[0] > 0 ? lastAxisLen[0] : rasterW);
+						ctx.ny = latch.LatchedNy(); ctx.Ny = latch.LatchedNyDenom() > 0 ? latch.LatchedNyDenom() : (lastAxisLen[1] > 0 ? lastAxisLen[1] : rasterH);
+					}
+					return ctx;
+				};
+				DiagEvalExtra diagExtra;
+				// SID fix H2 / review M4 + BUG-1: hoist backward-seek reset above incoming abrStepsNow filtering
+				// so a real ABR step after a backward seek is never dropped against a stale future lastAbrMarkUs.
+				if (lastAbrMarkUs > s.timeUs)
+					lastAbrMarkUs = -1;
+				for (size_t i = 0; i < abrStepsNow.size(); ++i)
+					if (std::fabs(abrStepsNow[i].ratioStep) >= cfg.stepMark.minRatioStep && abrStepsNow[i].t0Us > lastAbrMarkUs)
+					{
+						lastAbrMarkUs = abrStepsNow[i].t0Us;
+						cAbrMarksForJoint.fetch_add(1, std::memory_order_relaxed);
+					}
+				if (stepMarkOn)
+				{
+					if (areaChanged)
+					{
+						stepMark.Reset(StepMarkReason::ResetDiscontinuity);
+						stepMarkImmediateReleasePending = false;
+					}
+					else if (cutsNow > 0)
+					{
+						stepMark.Reset(StepMarkReason::ResetOnCut);
+					}
+					for (size_t i = 0; i < abrStepsNow.size(); ++i)
+						stepMark.OnAbrStep(abrStepsNow[i].t0Us, abrStepsNow[i].ratioStep);
+					// H1: deduplicate classical frames so one stale snapshot can never be counted as two consecutive frames.
+					const bool cfIsNew = cf.valid &&
+						((cf.frameSeq > 0 && cf.frameSeq != lastStepMarkClassicalSeq) ||
+						 (cf.frameSeq == 0 && cf.updateGen > 0 && cf.updateGen != lastStepMarkClassicalGen));
+					if (stepMark.IsPending() && cfIsNew)
+					{
+						if (cf.frameSeq > 0)
+							lastStepMarkClassicalSeq = cf.frameSeq;
+						lastStepMarkClassicalGen = cf.updateGen;
+						const StepMarkLatchContext lctx = currentLatchCtx();
+						StepMarkClassicalFrame cfr;
+						cfr.timeUs = cf.timeUs >= 0 ? cf.timeUs : s.timeUs;
+						const bool cfRatiosFinite = std::isfinite(cf.ratioH) && std::isfinite(cf.ratioV) && cf.ratioH > 0.0 && cf.ratioV > 0.0;
+						cfr.informative = cfRatiosFinite;
+						cfr.voided = cf.mixed || cf.subtitle || cf.inFade || ((flags & kEvMenuHold) != 0u);
+						cfr.nativeReading = cfRatiosFinite && !(cf.ratioH < 1.0 && cf.ratioV < 1.0);
+						if (lctx.latched && lctx.Nx > 0 && lctx.Ny > 0)
+						{
+							const double latchedRx = static_cast<double>(lctx.nx) / static_cast<double>(lctx.Nx);
+							const double latchedRy = static_cast<double>(lctx.ny) / static_cast<double>(lctx.Ny);
+							cfr.positiveDetailAbove = cf.detailAboveAtRatio
+								? cf.detailAboveAtRatio(latchedRx, latchedRy)
+								: cf.detailAbove;
+						}
+						else
+						{
+							cfr.positiveDetailAbove = false;
+						}
+						cfr.rasterW = rasterW;
+						cfr.rasterH = rasterH;
+						const int activeW = s.active.w > 0 ? s.active.w : (lastAxisLen[0] > 0 ? lastAxisLen[0] : rasterW);
+						const int activeH = s.active.h > 0 ? s.active.h : (lastAxisLen[1] > 0 ? lastAxisLen[1] : rasterH);
+						if (cfRatiosFinite && !cfr.nativeReading && activeW > 0 && activeH > 0)
+						{
+							cfr.hasPair = true;
+							cfr.nx = RoundToInt(static_cast<double>(activeW) * cf.ratioH);
+							cfr.Nx = activeW;
+							cfr.ny = RoundToInt(static_cast<double>(activeH) * cf.ratioV);
+							cfr.Ny = activeH;
+						}
+						const StepMarkOutput smo = stepMark.OnClassicalFrame(cfr, lctx);
+						if (smo.action == StepMarkAction::ConfirmVoidOnly ||
+							smo.action == StepMarkAction::ConfirmVoidAndRelease ||
+							smo.action == StepMarkAction::ConfirmVoidAndChallenge)
+						{
+							evidence.VoidBefore(smo.actionFromTimeUs);
+							diagExtra.stepMarkConfirmed = true;
+							diagExtra.tentativeBucketVoided = true;
+							if (smo.action == StepMarkAction::ConfirmVoidAndRelease)
+								stepMarkImmediateReleasePending = true;
+						}
+						else if (smo.action == StepMarkAction::CancelAndMergeBucket)
+						{
+							diagExtra.stepMarkCancelled = true;
+						}
+					}
+					FoldStepMarkCounters();
 				}
 				// Revert window: the evidence window (both axes, as a resync reset does without the reset record) is cleared BEFORE this evaluation
 				// on a ClearWindow event (the monitor: the end of a menu / mixed episode, the first cut after one) and at the first cut after a HOLD
@@ -1553,45 +2757,588 @@ namespace SourceIdentity
 				}
 				const bool latchedMode = latchedPower.load(std::memory_order_acquire);
 				const int step = cfg.outputStepOverride > 0 ? cfg.outputStepOverride : DetectStepCodes(s);
-				const double floorCodes = step >= 4 ? 1.155 : 0.289;   // the dof-normalised rounding / dither sigma (ChainEvidence.h)
+				const double theoreticalFloorCodes = step >= 4 ? 1.155 : 0.289;   // the dof-normalised rounding / dither sigma (ChainEvidence.h)
+				double floorCodes = theoreticalFloorCodes;
+				const EmpiricalFloorMode effFloorMode = (cfg.eightBitPromotion || cfg.useEmpiricalFloor)
+					? EmpiricalFloorMode::Live
+					: cfg.empiricalFloorMode;
 
-				AxisRun run[2];
+				AxisRun (&run)[2] = evalRun;
+				for (int a = 0; a < 2; ++a)
+				{
+					run[a].have = false;
+					run[a].pr = ProbeResult();
+					run[a].up = EvidenceUpdate();
+					run[a].vr.candidates.clear();
+					run[a].vr.reason = 0;
+					run[a].vr.costMs = 0.0;
+					run[a].vr.cold = false;
+					run[a].vr.operatorBuilds = 0;
+					run[a].vr.solves = 0;
+					run[a].vr.solvesReused = 0;
+					if (ToLineSet(s, a, run[a].ls))
+						run[a].have = true;
+				}
+				// Stage S3 (PKG-SRCID-FLOOR / SHOULD-1 / EXP-8BIT, opt-in, default OFF): empirical floor policy (Off / Shadow / Live).
+				double empFloor[2] = { 0.0, 0.0 };
+				bool empValid[2] = { false, false };
+				bool empFallback = false;
+				double liveFloorCandidate = -1.0;   // SID fix M7
+				EvaluationDetail::SotaRaw sotaRaw;   // SOTA raw scores of this evaluation (observer diagnostics only)
+				bool haveDepthEmpFloor = false;
+				double empFloorForDepth = 0.0;
+				auto recordDepthFloor = [&](const EmpiricalFloorResult& ef, const EdgeStatsSettings& efCfg) {
+					if (!ef.valid)
+						return;
+					// M5 physics (Rule 1): EstimateEmpiricalFloor skips exact-zero-MAD flat segments. If clean flat
+					// segments account for >= quietSegmentQuantile (25%) of totalSegments, the true lower-quartile
+					// noise floor is sub-1-code (clean 10-bit ramp/flat), NOT an 8-bit HDMI-loop floor.
+					const double q = std::isfinite(efCfg.quietSegmentQuantile)
+						? ClampD(efCfg.quietSegmentQuantile, 0.0, 0.5)
+						: (1.0 / 4.0);
+					const double axisDepthFloor = (ef.totalSegments > 0 &&
+						static_cast<double>(ef.zeroSegmentsSkipped) >= q * static_cast<double>(ef.totalSegments))
+						? 0.0
+						: ef.floorCodes;
+					if (!haveDepthEmpFloor || axisDepthFloor < empFloorForDepth)
+					{
+						empFloorForDepth = axisDepthFloor;
+						haveDepthEmpFloor = true;
+					}
+				};
+				if (effFloorMode != EmpiricalFloorMode::Off)
+				{
+					EdgeStatsSettings empCfg = cfg.evidence.edgeStats;
+					empCfg.enabled = true;
+					double maxMeasuredFloor = 0.0;
+					int activeAxes = 0;
+					int validAxes = 0;
+					int clampedFallbackAxes = 0;
+					int invalidAxes = 0;
+					for (int a = 0; a < 2; ++a)
+					{
+						if (!run[a].have)
+							continue;
+						++activeAxes;
+						const EmpiricalFloorResult ef = EstimateEmpiricalFloor(run[a].ls, static_cast<double>(step), empCfg);
+						empFloor[a] = ef.floorCodes;
+						empValid[a] = ef.valid;
+						recordDepthFloor(ef, empCfg);
+						if (ef.valid)
+						{
+							++validAxes;
+							if (ef.floorCodes > maxMeasuredFloor)
+								maxMeasuredFloor = ef.floorCodes;
+							if (ef.usedTheoreticalFallback)
+								++clampedFallbackAxes;
+						}
+						else
+						{
+							++invalidAxes;
+						}
+					}
+					const int fallbackAxes = invalidAxes + clampedFallbackAxes;
+					if (validAxes > 0)
+					{
+						cEmpiricalFloorEvals.fetch_add(1, std::memory_order_relaxed);
+						if (effFloorMode == EmpiricalFloorMode::Live)
+							liveFloorCandidate = maxMeasuredFloor;   // SID fix M7: applied below only with a calibrated null
+						if (fallbackAxes > 0)
+						{
+							empFallback = true;
+							cEmpiricalFloorFallbacks.fetch_add(1, std::memory_order_relaxed);
+							if (fallbackAxes >= activeAxes)
+								cEmpiricalFloorAllAxisFallbacks.fetch_add(1, std::memory_order_relaxed);
+							else
+								cEmpiricalFloorPartialAxisFallbacks.fetch_add(1, std::memory_order_relaxed);
+						}
+					}
+					else if (activeAxes > 0)
+					{
+						// Rule 4: record all-axis fallback visibly whenever empirical floor failed on every active axis.
+						empFallback = true;
+						cEmpiricalFloorFallbacks.fetch_add(1, std::memory_order_relaxed);
+						cEmpiricalFloorAllAxisFallbacks.fetch_add(1, std::memory_order_relaxed);
+					}
+				}
+				else if (cfg.useDepthNullTables || cfg.eightBitPromotion)
+				{
+					// M5: even with EmpiricalFloorMode::Off, measure empirical floor into a local diagnostic variable
+					// for depth classification so an 8-bit-in-10-bit HDMI loop (step==1, outputBits==10) classifies as N8, never N10.
+					EdgeStatsSettings empCfg = cfg.evidence.edgeStats;
+					empCfg.enabled = true;
+					for (int a = 0; a < 2; ++a)
+					{
+						if (!run[a].have)
+							continue;
+						const EmpiricalFloorResult ef = EstimateEmpiricalFloor(run[a].ls, static_cast<double>(step), empCfg);
+						recordDepthFloor(ef, empCfg);
+					}
+				}
+				// Stage S3 (M5 / MED-1): bit-depth-stratified null tables & placeholder visibility (strict depth isolation; default OFF).
+				const bool hasEightBitLadder = (step < 4 && (effFloorMode != EmpiricalFloorMode::Off || cfg.useDepthNullTables || cfg.eightBitPromotion))
+					? DetectEightBitCodeLadder(s)
+					: false;
+				const BitDepthClass reqDepth = ClassifyBitDepthFromStep(
+					step, diagOutputBits.load(std::memory_order_acquire), haveDepthEmpFloor ? empFloorForDepth : 0.0, hasEightBitLadder);
+				bool nullCalibrated = !evidence.Nulls().placeholder;
+				const BitDepthClass nullDepth = reqDepth;
+				if (cfg.useDepthNullTables || cfg.eightBitPromotion)
+				{
+					const DepthNullTableLookupResult nulRes = cfg.depthNullTables.Select(reqDepth);
+					evidence.SetNullTables(nulRes.tables);
+					nullCalibrated = nulRes.calibrated;
+					if (nulRes.usedPlaceholderFallback)
+						cDepthNullTableFallbacks.fetch_add(1, std::memory_order_relaxed);
+				}
+				if (evidence.Nulls().placeholder)
+					cPlaceholderNullTableEvals.fetch_add(1, std::memory_order_relaxed);
+				// SID fix M7 (guardrail 1, OD 11-08 23:25): the Live empirical floor changes the gate statistic, so it takes effect only
+				// with a depth null table CALIBRATED for this depth class (useDepthNullTables / eightBitPromotion); otherwise it is held
+				// to shadow (measured and logged, the theoretical floor decides) and the status line says so.
+				if (liveFloorCandidate >= 0.0)
+				{
+					if ((cfg.useDepthNullTables || cfg.eightBitPromotion) && nullCalibrated)
+						floorCodes = liveFloorCandidate;
+					else
+						cLiveFloorHeldNoNull.fetch_add(1, std::memory_order_relaxed);
+				}
+
+				diagExtra.empFloorMode = effFloorMode;
+				diagExtra.floorTheoretical = theoreticalFloorCodes;
+				diagExtra.empFloor[0] = empFloor[0];
+				diagExtra.empFloor[1] = empFloor[1];
+				diagExtra.empValid[0] = empValid[0];
+				diagExtra.empValid[1] = empValid[1];
+				diagExtra.empFallback = empFallback;
+				diagExtra.nullCalibrated = nullCalibrated;
+				diagExtra.nullDepth = nullDepth;
+
 				for (int a = 0; a < 2; ++a)
 				{
 					AxisRun& r = run[a];
-					if (!ToLineSet(s, a, r.ls))
+					if (!r.have)
 						continue;
-					r.have = true;
 					const int N = r.ls.axisLen;
-					proposer[a].AddEvaluation(r.ls);
-					int caller[4];
-					int cc = 0;
-					auto addCaller = [&caller, &cc](int n) {
-						if (n < 16 || cc >= 4)
-							return;
-						for (int i = 0; i < cc; ++i)
-							if (caller[i] == n)
-								return;
-						caller[cc++] = n;
-					};
-					if (reader[a].HasConfident() && !reader[a].ConfidentNative())
-						addCaller(reader[a].ConfidentN());
-					const AxisSummary prev = evidence.Summary(a);
-					if (prev.hasBest)
-						addCaller(prev.n);
-					addCaller(RoundToInt(static_cast<double>(N) * 0.5));
-					addCaller(RoundToInt(static_cast<double>(N) * 2.0 / 3.0));
-					ProposedCandidate prop[kMaxCandidates];
-					const int pc = proposer[a].Propose(N, caller, cc, prop, kMaxCandidates);
+					const bool skipProposer = convProposalsOn && rulesActive;
+					if (!skipProposer)
+						proposer[a].AddEvaluation(r.ls);
 					int cands[kMaxCandidates];
-					for (int i = 0; i < pc; ++i)
-						cands[i] = prop[i].n;
+					int pc = 0;
 					VerifyOptions opt;
+					if (convProposalsOn)
+					{
+						// Stage S2 (P3): convention-driven exact proposals prioritized as classical A -> latched -> SourceGeometrySet.
+						const double cRatio = a == 0 ? cf.ratioH : cf.ratioV;
+						const int classicalN = (cf.valid && std::isfinite(cRatio) && cRatio > 0.0 && cRatio < 1.0)
+							? RoundToInt(static_cast<double>(N) * cRatio) : 0;
+						int latchedN = 0;
+						if (jointLatchOn && jointLatch.Latched())
+							latchedN = a == 0 ? jointLatch.LatchedNx() : jointLatch.LatchedNy();
+						else if (safetyOn && latch.Latched())
+							latchedN = a == 0 ? latch.LatchedNx() : latch.LatchedNy();
+						else if (reader[a].HasConfident() && !reader[a].ConfidentNative())
+							latchedN = reader[a].ConfidentN();
+						if (skipProposer)
+						{
+							// SID-OPT: when rulesActive, BuildConventionCandidates already enumerates all non-parked conventional
+							// geometries + classicalN + latchedN, so proposer extra candidates cannot add any new conventional size.
+							pc = BuildConventionCandidates(a, N, rasterW, rasterH, classicalN, latchedN,
+								nullptr, 0, true, cands, kMaxCandidates);
+						}
+						else
+						{
+							ProposedCandidate prop[kMaxCandidates];
+							const int extraCnt = proposer[a].Propose(N, nullptr, 0, prop, kMaxCandidates);
+							int extraCands[kMaxCandidates];
+							for (int i = 0; i < extraCnt; ++i)
+								extraCands[i] = prop[i].n;
+							pc = BuildConventionCandidates(a, N, rasterW, rasterH, classicalN, latchedN,
+								extraCands, extraCnt, false, cands, kMaxCandidates);
+						}
+						opt.exactOnly = true;       // P3: exact-verify prioritized conventional candidates directly
+						// SID-OPT: two-pass P3 screen only when whole-line stat is the active estimator (not diluted sparse 8-bit edgeStats)
+						opt.p3TwoPass = !cfg.evidence.edgeStats.enabled && !cfg.eightBitPromotion;
+						opt.p3ProtectedN[0] = classicalN;
+						opt.p3ProtectedN[1] = latchedN;
+						cP3ConvProposals.fetch_add(1, std::memory_order_relaxed);
+					}
+					else
+					{
+						int caller[5];
+						int cc = 0;
+						auto addCaller = [&caller, &cc](int n) {
+							if (n < 16 || cc >= 5)
+								return;
+							for (int i = 0; i < cc; ++i)
+								if (caller[i] == n)
+									return;
+							caller[cc++] = n;
+						};
+						if (reader[a].HasConfident() && !reader[a].ConfidentNative())
+							addCaller(reader[a].ConfidentN());
+						const AxisSummary prev = evidence.Summary(a);
+						if (prev.hasBest)
+							addCaller(prev.n);
+						addCaller(RoundToInt(static_cast<double>(N) * 0.5));
+						addCaller(RoundToInt(static_cast<double>(N) * 2.0 / 3.0));
+						// SOTA #3 (opt-in, default OFF): when interlaced motion-bob detection is enabled on V,
+						// seed the exact half-field height nV_bob = round(0.5 * rH * NV) (e.g. 540 on 1080i->2160p)
+						// so post-cut frames immediately verify the bobbed field height without waiting for proposer warmup.
+						if (cfg.interlaced.enabled && a == 1 && run[0].have && run[0].ls.axisLen > 0)
+						{
+							double rH = 1.0;
+							bool haveDipH = false;
+							int bestNH = run[0].ls.axisLen;
+							for (size_t ci = 0; ci < run[0].vr.candidates.size(); ++ci)
+							{
+								const CandidateResult& cr = run[0].vr.candidates[ci];
+								if (cr.valid && cr.exactDone && cr.stat < detail_interlaced::kBobVerticalDipThreshold)
+								{
+									if (!haveDipH || cr.n < bestNH)
+									{
+										haveDipH = true;
+										bestNH = cr.n;
+									}
+								}
+							}
+							if (haveDipH)
+								rH = static_cast<double>(bestNH) / static_cast<double>(run[0].ls.axisLen);
+							addCaller(RoundToInt(0.5 * rH * static_cast<double>(N)));
+						}
+						ProposedCandidate prop[kMaxCandidates];
+						pc = proposer[a].Propose(N, caller, cc, prop, kMaxCandidates);
+						for (int i = 0; i < pc; ++i)
+							cands[i] = prop[i].n;
+					}
 					opt.exactLines = ExactLinesFor(cfg, latchedMode, reader[a].HasConfident(), reader[1 - a].HasConfident());
 					if (reader[a].HasConfident() && !reader[a].ConfidentNative())
 						opt.forceExactN = reader[a].ConfidentN();
 					verifier->Evaluate(r.ls, cands, pc, opt, r.vr);
-					PowerProbe::Run(*probeVerifier, r.ls, floorCodes, static_cast<double>(step), cfg.probe, r.pr);
+					for (size_t ci = 0; ci < r.vr.candidates.size(); ++ci)
+					{
+						if (r.vr.candidates[ci].valid && (r.vr.candidates[ci].reason & kReasonScreenOnly) != 0u)
+							cP3ScreenOnlyCandidates.fetch_add(1, std::memory_order_relaxed);
+						if (r.vr.candidates[ci].hdrLinearizedUsed)
+							cHdrLinearizedEvals.fetch_add(1, std::memory_order_relaxed);
+						if (r.vr.candidates[ci].hdrDarkToeClampedSamples > 0)
+							cHdrDarkToeClamps.fetch_add(static_cast<uint64_t>(r.vr.candidates[ci].hdrDarkToeClampedSamples), std::memory_order_relaxed);
+					}
+					if (r.vr.phaseRefineFallbacks > 0)
+						cPhaseRefineFallbacks.fetch_add(static_cast<uint64_t>(r.vr.phaseRefineFallbacks), std::memory_order_relaxed);
+					PowerProbe::Run(*probeVerifier, r.ls, floorCodes, static_cast<double>(step), cfg.probe, r.pr, &probeWs[a]);
+				}
+				// SOTA #2 (opt-in, default OFF): AI / Neural SR witness (strictly inert unless cfg.neuralSr.enabled).
+				bool neuralSrHit[2] = { false, false };
+				bool neuralSrExplicitNeg[2] = { false, false };
+				if (cfg.neuralSr.enabled)
+				{
+					for (int a = 0; a < 2; ++a)
+					{
+						if (!run[a].have)
+							continue;
+						const int axisN = run[a].ls.axisLen;
+						int bestExactN = 0;
+						double minLtiStat = 0.0;
+						bool haveExact = false;
+						for (size_t ci = 0; ci < run[a].vr.candidates.size(); ++ci)
+						{
+							const CandidateResult& cr = run[a].vr.candidates[ci];
+							if (!cr.valid || !cr.exactDone)
+								continue;
+							if (!haveExact || cr.stat < minLtiStat)
+							{
+								haveExact = true;
+								bestExactN = cr.n;
+								minLtiStat = cr.stat;
+							}
+						}
+						// L-3: without an exact-verified candidate, Pillar-1 LTI veto cannot be evaluated; abstain visibly.
+						if (!haveExact || !std::isfinite(minLtiStat))
+						{
+							cNeuralSrAbstains.fetch_add(1, std::memory_order_relaxed);
+							continue;
+						}
+						// Pillar-1 fast path: skip forward FFT preparation entirely when classical LTI dip vetoes Neural SR.
+						if (minLtiStat <= cfg.neuralSr.ltiDipVeto)
+						{
+							neuralSrExplicitNeg[a] = true;
+							continue;
+						}
+						// M-2: cap Neural SR candidate set to {bestExact, N/2, 2N/3} (deduplicated, max 3 per axis)
+						// and hoist forward FFT/PSD computation ONCE per axis into neuralSrWs[a].
+						int nsrCands[3] = {};
+						int nsrCount = 0;
+						auto addNsrCand = [&](int n) {
+							if (n < 16 || n >= axisN || nsrCount >= 3)
+								return;
+							for (int k = 0; k < nsrCount; ++k)
+							{
+								if (nsrCands[k] == n)
+									return;
+							}
+							nsrCands[nsrCount++] = n;
+						};
+						addNsrCand(bestExactN);
+						addNsrCand(RoundToInt(static_cast<double>(axisN) * 0.5));
+						addNsrCand(RoundToInt(static_cast<double>(axisN) * 2.0 / 3.0));
+						if (nsrCount <= 0)
+						{
+							cNeuralSrAbstains.fetch_add(1, std::memory_order_relaxed);
+							continue;
+						}
+						const bool nsrPrepared = NeuralSrWitness::PrepareLineSet(run[a].ls, cfg.neuralSr, neuralSrWs[a]);
+						bool anyNotNeural = false;
+						bool anyAbstain = false;
+						for (int ni = 0; ni < nsrCount; ++ni)
+						{
+							const NeuralSrResult nsr = NeuralSrWitness::Evaluate(
+								run[a].ls, nsrCands[ni], minLtiStat, floorCodes, cfg.neuralSr, neuralSrWs[a], nsrPrepared);
+							sotaRaw.nsrRan[a] = true;   // raw-score diagnostics (observer only)
+							sotaRaw.nsrN[a] = nsrCands[ni];
+							sotaRaw.nsrVerdict[a] = static_cast<int>(nsr.verdict);
+							sotaRaw.nsrBicoherence[a] = nsr.edgePhaseBicoherence;
+							sotaRaw.nsrEdgeToInteriorHf[a] = nsr.edgeToInteriorHfRatio;
+							sotaRaw.nsrKurtosis[a] = nsr.hfKurtosis;
+							sotaRaw.nsrDropExcess[a] = nsr.interiorSpectralDropExcessDecades;
+							if (nsr.neuralUpscaled)
+							{
+								neuralSrHit[a] = true;
+								cNeuralSrDetections.fetch_add(1, std::memory_order_relaxed);
+								break;
+							}
+							if (nsr.reason == NeuralSrReason::ClassicalLtiConfirmed)
+							{
+								anyNotNeural = true;
+								break;
+							}
+							if (nsr.verdict == NeuralSrVerdict::NotNeural)
+								anyNotNeural = true;
+							else if (nsr.verdict == NeuralSrVerdict::Abstain)
+								anyAbstain = true;
+						}
+						if (!neuralSrHit[a] && anyNotNeural)
+							neuralSrExplicitNeg[a] = true;
+						else if (!neuralSrHit[a] && anyAbstain)
+							cNeuralSrAbstains.fetch_add(1, std::memory_order_relaxed);
+					}
+				}
+				// SOTA #3 (opt-in, default OFF): Broadcast interlaced motion-bob / weave-comb forensics.
+				InterlacedResult interlacedRes;
+				InterlacedResult bobRes;
+				InterlacedResult weaveRes;
+				bool ranBob = false;
+				bool ranWeave = false;
+				if (cfg.interlaced.enabled)
+				{
+					if (run[0].have && run[1].have)
+					{
+						BobAxisInput bi;
+						for (int a = 0; a < 2; ++a)
+						{
+							// Prefer the smallest exact-verified dipping candidate (< kBobVerticalDipThreshold = -0.09)
+							// so a 2x super-grid harmonic overfit (e.g. 1080 over 540 on 1080i->2160p bob) never masks
+							// the true fundamental latent size; fall back to deepest stat when no candidate dips.
+							bool haveDip = false;
+							bool haveBest = false;
+							int bn = 0;
+							double bstat = 0.0;
+							double bphase = 0.0;
+							for (size_t ci = 0; ci < run[a].vr.candidates.size(); ++ci)
+							{
+								const CandidateResult& cr = run[a].vr.candidates[ci];
+								if (!cr.valid || !cr.exactDone)
+									continue;
+								const bool isDip = cr.stat < detail_interlaced::kBobVerticalDipThreshold;
+								if (isDip)
+								{
+									if (!haveDip || cr.n < bn || (cr.n == bn && cr.stat < bstat))
+									{
+										haveDip = true;
+										haveBest = true;
+										bn = cr.n;
+										bstat = cr.stat;
+										bphase = cr.phase;
+									}
+								}
+								else if (!haveDip && (!haveBest || cr.stat < bstat))
+								{
+									haveBest = true;
+									bn = cr.n;
+									bstat = cr.stat;
+									bphase = cr.phase;
+								}
+							}
+							if (a == 0 && !haveDip)
+							{
+								// SOTA3-HIGH-4(a): native-H 1920x1080i has no horizontal upscale dip (rH = 1.0);
+								// fall back to full axisLen so AnalyzeMotionBob still evaluates 1080i->540p field height
+								// (still gated by MeasureHorizBandwidthAboveHalf > 2.25).
+								bi.validH = true;
+								bi.nH = run[0].ls.axisLen;
+								bi.NH = run[0].ls.axisLen;
+								bi.statH = 0.0;
+							}
+							else if (haveBest)
+							{
+								if (a == 0)
+								{
+									bi.validH = true;
+									bi.nH = bn;
+									bi.NH = run[0].ls.axisLen;
+									bi.statH = bstat;
+								}
+								else
+								{
+									bi.validV = true;
+									bi.nV = bn;
+									bi.NV = run[1].ls.axisLen;
+									bi.statV = bstat;
+									bi.phaseV = bphase;
+								}
+							}
+						}
+						bobRes = AnalyzeMotionBob(bi, &run[0].ls, floorCodes, s.seq, cfg.interlaced, interlacedWs);
+						ranBob = true;
+						sotaRaw.intlBobRan = true;
+						sotaRaw.bobAxisVOverH = bobRes.axisRatioVOverH;
+						sotaRaw.bobHorizSnr = bobRes.horizAboveHalfSnr;
+						interlacedRes = bobRes;
+					}
+					if (!interlacedRes.interlacedDetected && job.frame.Valid())
+					{
+						// HIGH-2 + SOTA3-HIGH-4(b): scale raw tap plane samples by 2^(msbShift - 6) into 10-bit code units
+						// and crop to s.active so letterbox/pillarbox bars never dilute flatCombVar.
+						const double weaveScale = std::ldexp(1.0, job.frame.msbShift - 6);
+						const int fw = static_cast<int>(job.frame.width);
+						const int fh = static_cast<int>(job.frame.height);
+						const int fStride = static_cast<int>(job.frame.strideSamples);
+						int ax = 0, ay = 0, aw = fw, ah = fh;
+						if (s.active.w > 0 && s.active.h > 0 && fw > 0 && fh > 0)
+						{
+							ax = (std::max)(0, (std::min)(s.active.x, fw - 1));
+							ay = (std::max)(0, (std::min)(s.active.y, fh - 1));
+							aw = (std::min)(s.active.w, fw - ax);
+							ah = (std::min)(s.active.h, fh - ay);
+						}
+						const uint16_t* weavePlane = job.frame.luma +
+							static_cast<std::ptrdiff_t>(ay) * static_cast<std::ptrdiff_t>(fStride) +
+							static_cast<std::ptrdiff_t>(ax);
+						weaveRes = AnalyzeWeaveComb(
+							weavePlane,
+							aw,
+							ah,
+							fStride,
+							floorCodes,
+							cfg.interlaced,
+							weaveScale);
+						ranWeave = true;
+						if (weaveRes.interlacedDetected)
+							interlacedRes = weaveRes;
+					}
+					if (interlacedRes.interlacedDetected)
+					{
+						if (interlacedRes.kind == InterlacedKind::WeaveComb)
+							cInterlacedWeaveDetections.fetch_add(1, std::memory_order_relaxed);
+						else
+							cInterlacedBobDetections.fetch_add(1, std::memory_order_relaxed);
+					}
+					else if ((ranBob && bobRes.kind == InterlacedKind::Abstain) ||
+						(ranWeave && weaveRes.kind == InterlacedKind::Abstain))
+					{
+						cInterlacedAbstains.fetch_add(1, std::memory_order_relaxed);
+					}
+				}
+				// SOTA #4 (opt-in, default OFF): Multi-frame static-patch covariance / SVD rank-cliff probe.
+				StaticRankResult staticRankRes[2];
+				if (cfg.staticPatchRank.enabled)
+				{
+					if (areaChanged || cutsNow > 0)
+					{
+						staticRankWs[0].Reset();
+						staticRankWs[1].Reset();
+					}
+					for (int a = 0; a < 2; ++a)
+					{
+						LineSet staticLs;
+						const LineSet* lsForRank = nullptr;
+						if (job.staticSnap && ToLineSet(*job.staticSnap, a, staticLs))
+							lsForRank = &staticLs;
+						else if (run[a].have)
+							lsForRank = &run[a].ls;
+						if (lsForRank == nullptr)
+							continue;
+						staticRankRes[a] = SubmitFrame(*lsForRank, floorCodes, cfg.staticPatchRank, staticRankWs[a]);
+						sotaRaw.rankValid[a] = staticRankRes[a].valid;
+						sotaRaw.rankEffective[a] = staticRankRes[a].effectiveRank;
+						sotaRaw.rankStaticFrames[a] = staticRankRes[a].staticFramesUsed;
+						sotaRaw.rankCliffRatio[a] = staticRankRes[a].cliffRatio;
+						sotaRaw.rankTrailingShare[a] = staticRankRes[a].trailingEnergyShare;
+						cStaticRankEvals.fetch_add(1, std::memory_order_relaxed);
+						if (staticRankRes[a].rankCliffDetected)
+							cStaticRankCliffsDetected.fetch_add(1, std::memory_order_relaxed);
+						else if (staticRankRes[a].reason == StaticRankReason::MotionRejected ||
+							staticRankRes[a].reason == StaticRankReason::InsufficientStaticPatches)
+							cStaticRankMotionAbstains.fetch_add(1, std::memory_order_relaxed);
+					}
+				}
+				// SOTA #5 (opt-in, default OFF): 2-D radial EWA-Jinc3 small-patch witness when a full luma plane is attached.
+				bool ewaJincVerified = false;
+				if (cfg.ewaJinc.enabled && job.frame.Valid() && run[0].have && run[1].have)
+				{
+					int bestN[2] = { 0, 0 };
+					double bestPhase[2] = { 0.0, 0.0 };
+					bool haveAxis[2] = { false, false };
+					for (int a = 0; a < 2; ++a)
+					{
+						double bstat = 0.0;
+						for (size_t ci = 0; ci < run[a].vr.candidates.size(); ++ci)
+						{
+							const CandidateResult& cr = run[a].vr.candidates[ci];
+							if (!cr.valid || !cr.exactDone)
+								continue;
+							if (!haveAxis[a] || cr.stat < bstat)
+							{
+								haveAxis[a] = true;
+								bstat = cr.stat;
+								bestN[a] = cr.n;
+								bestPhase[a] = cr.phase;
+							}
+						}
+					}
+					const int ps = cfg.ewaJinc.patchSize > 0 ? cfg.ewaJinc.patchSize : 24;
+					if (haveAxis[0] && haveAxis[1] && s.active.w >= ps && s.active.h >= ps &&
+						static_cast<int>(job.frame.width) >= s.active.x + s.active.w &&
+						static_cast<int>(job.frame.height) >= s.active.y + s.active.h)
+					{
+						const int ox = (s.active.w - ps) / 2;
+						const int oy = (s.active.h - ps) / 2;
+						const double scale = std::pow(2.0, static_cast<double>(job.frame.msbShift) - 6.0);
+						ewaPatchBuf.resize(static_cast<size_t>(ps) * static_cast<size_t>(ps));
+						for (int py = 0; py < ps; ++py)
+						{
+							const uint16_t* row = job.frame.luma +
+								static_cast<std::ptrdiff_t>(s.active.y + oy + py) * static_cast<std::ptrdiff_t>(job.frame.strideSamples) +
+								(s.active.x + ox);
+							for (int px = 0; px < ps; ++px)
+								ewaPatchBuf[static_cast<size_t>(py) * static_cast<size_t>(ps) + static_cast<size_t>(px)] = static_cast<double>(row[px]) * scale;
+						}
+						const EwaProbeResult er = EvaluatePatch(
+							ewaPatchBuf.data(), ps, ps, ps, ox, oy,
+							s.active.w, bestN[0], s.active.h, bestN[1],
+							bestPhase[0], bestPhase[1], floorCodes, cfg.ewaJinc, ewaJincWs);
+						sotaRaw.ewaRan = er.valid;
+						sotaRaw.ewaVerdict = static_cast<int>(er.verdict);
+						sotaRaw.ewaStat = er.statEwa;
+						sotaRaw.ewaSepLanczos3 = er.statSepLanczos3;
+						sotaRaw.ewaSepBicubic = er.statSepBicubic;
+						sotaRaw.ewaMargin = er.ewaMarginOverSeparable;
+						if (er.valid && er.verdict == EwaProbeVerdict::EwaJinc)
+						{
+							ewaJincVerified = true;
+							cEwaJincVerifications.fetch_add(1, std::memory_order_relaxed);
+						}
+					}
 				}
 				for (int a = 0; a < 2; ++a)
 				{
@@ -1609,7 +3356,167 @@ namespace SourceIdentity
 					obs.rasterW = rasterW;   // R2 / R3 ratios from the delivered raster (L3)
 					obs.rasterH = rasterH;
 					evidence.Submit(a, obs, run[a].up);
+					for (int ci = 0; ci < run[a].up.candidateCount; ++ci)
+						if (run[a].up.cand[ci].edgeStatsNullMismatch)
+							cEdgeStatsNullTableAbstains.fetch_add(1, std::memory_order_relaxed);
 				}
+				// Stage S2: feed current-eval chain evidence into ChainStepMark while Pending or Challenging (inert unless stepMarkOn).
+				if (stepMarkOn && (stepMark.IsPending() || stepMark.IsChallenging()))
+				{
+					const StepMarkLatchContext lctx = currentLatchCtx();
+					TentativeEvalRecord rec;
+					rec.timeUs = s.timeUs;
+					rec.evalSeq = ++stepMarkEvalSeq;
+					rec.rasterW = rasterW;
+					rec.rasterH = rasterH;
+
+					// Build TentativeEvalRecord from THIS evaluation's fresh run[a].up (never stale pre-step Summary).
+					bool nativePos[2] = { false, false };
+					bool latchedPos[2] = { false, false };
+					bool latchedNeg[2] = { false, false };
+					double latchedInc[2] = { 0.0, 0.0 };
+					for (int a = 0; a < 2; ++a)
+					{
+						if (!run[a].have || run[a].up.hold)
+							continue;
+						const EvidenceUpdate& up = run[a].up;
+						nativePos[a] = up.nativeCounted && up.nativeIncrement > 0.0;
+						const int lTarget = a == 0 ? lctx.nx : lctx.ny;
+						if (lctx.latched && lTarget > 0)
+						{
+							for (int i = 0; i < up.candidateCount; ++i)
+							{
+								const CandidateEvidence& ce = up.cand[i];
+								if (!ce.informative)
+									continue;
+								const int d = ce.n > lTarget ? ce.n - lTarget : lTarget - ce.n;
+								if (d <= 1)
+								{
+									if (ce.increment > 0.0)
+									{
+										latchedPos[a] = true;
+										if (ce.increment > latchedInc[a])
+											latchedInc[a] = ce.increment;
+									}
+									else if (ce.increment < 0.0)
+									{
+										latchedNeg[a] = true;
+									}
+								}
+							}
+						}
+					}
+
+					// Select best positive informative candidate pair on THIS evaluation.
+					if (run[0].have && run[1].have && !run[0].up.hold && !run[1].up.hold)
+					{
+						const int Nx = run[0].ls.axisLen;
+						const int Ny = run[1].ls.axisLen;
+						bool foundPair = false;
+						int bestNx = 0, bestNy = 0;
+						double bestMinInc = 0.0, bestSumInc = 0.0, bestIncX = 0.0, bestIncY = 0.0;
+						for (int ix = 0; ix < run[0].up.candidateCount; ++ix)
+						{
+							const CandidateEvidence& cx = run[0].up.cand[ix];
+							if (!cx.informative || !(cx.increment > 0.0) || cx.n <= 0)
+								continue;
+							for (int iy = 0; iy < run[1].up.candidateCount; ++iy)
+							{
+								const CandidateEvidence& cy = run[1].up.cand[iy];
+								if (!cy.informative || !(cy.increment > 0.0) || cy.n <= 0)
+									continue;
+								if (rulesActive && !Scaling::GeometrySet::AgreeingPair(cx.n, Nx, cy.n, Ny, rasterW, rasterH))
+									continue;
+								const double minInc = (std::min)(cx.increment, cy.increment);
+								const double sumInc = cx.increment + cy.increment;
+								if (!foundPair ||
+									minInc > bestMinInc + 1e-12 ||
+									(std::fabs(minInc - bestMinInc) <= 1e-12 &&
+										(sumInc > bestSumInc + 1e-12 ||
+											(std::fabs(sumInc - bestSumInc) <= 1e-12 &&
+												static_cast<int64_t>(cx.n) * cy.n < static_cast<int64_t>(bestNx) * bestNy))))
+								{
+									foundPair = true;
+									bestNx = cx.n;
+									bestNy = cy.n;
+									bestMinInc = minInc;
+									bestSumInc = sumInc;
+									bestIncX = cx.increment;
+									bestIncY = cy.increment;
+								}
+							}
+						}
+						if (foundPair)
+						{
+							// R1 harmonic guard: when the latched pair itself earned positive credit on BOTH axes
+							// this eval, a super-harmonic alias (e.g. 2/3 on a static 1/3 stream) must not falsely
+							// contradict the latched fundamental on a spurious ABR mark.
+							bool suppressSuperHarmonicAlias = false;
+							if (lctx.latched && latchedPos[0] && latchedPos[1] && lctx.Nx > 0 && lctx.Ny > 0 && Nx > 0 && Ny > 0)
+							{
+								const double lrx = static_cast<double>(lctx.nx) / static_cast<double>(lctx.Nx);
+								const double lry = static_cast<double>(lctx.ny) / static_cast<double>(lctx.Ny);
+								const double rx = static_cast<double>(bestNx) / static_cast<double>(Nx);
+								const double ry = static_cast<double>(bestNy) / static_cast<double>(Ny);
+								if (IsIntegerHarmonicOf(lrx, rx) && IsIntegerHarmonicOf(lry, ry))
+									suppressSuperHarmonicAlias = true;
+							}
+							rec.hasChainPair = true;
+							if (suppressSuperHarmonicAlias)
+							{
+								rec.nx = lctx.nx; rec.Nx = lctx.Nx;
+								rec.ny = lctx.ny; rec.Ny = lctx.Ny;
+								rec.creditX = latchedInc[0];
+								rec.creditY = latchedInc[1];
+							}
+							else
+							{
+								rec.nx = bestNx; rec.Nx = Nx;
+								rec.ny = bestNy; rec.Ny = Ny;
+								rec.creditX = bestIncX;
+								rec.creditY = bestIncY;
+							}
+						}
+					}
+
+					// Current-eval native support (both axes counted positive native increment on THIS eval).
+					rec.chainSeesNative = nativePos[0] && nativePos[1];
+					// Direct chain contradiction against active latch on THIS eval: neither axis supported the
+					// latched size, and both axes actively contradicted it (negative credit at latched size or
+					// paired with positive native evidence on the other axis).
+					if (lctx.latched && !latchedPos[0] && !latchedPos[1])
+					{
+						if ((latchedNeg[0] && latchedNeg[1]) ||
+							(latchedNeg[0] && nativePos[1]) ||
+							(nativePos[0] && latchedNeg[1]))
+						{
+							rec.chainContradicts = true;
+						}
+					}
+
+					const bool reconfirmedNow = lctx.latched &&
+						evidence.CreditAtN(0, lctx.nx) > 0.0 && evidence.CreditAtN(1, lctx.ny) > 0.0;
+					const StepMarkOutput smo = stepMark.OnChainEvaluation(rec, lctx, reconfirmedNow);
+					if (smo.action == StepMarkAction::ConfirmVoidOnly ||
+						smo.action == StepMarkAction::ConfirmVoidAndRelease ||
+						smo.action == StepMarkAction::ConfirmVoidAndChallenge)
+					{
+						evidence.VoidBefore(smo.actionFromTimeUs);
+						diagExtra.stepMarkConfirmed = true;
+						diagExtra.tentativeBucketVoided = true;
+					}
+					else if (smo.action == StepMarkAction::CancelAndMergeBucket)
+					{
+						diagExtra.stepMarkCancelled = true;
+					}
+					if (smo.action == StepMarkAction::ConfirmVoidAndRelease ||
+						smo.action == StepMarkAction::ChallengeExpiredRelease)
+					{
+						stepMarkImmediateReleasePending = true;
+					}
+					FoldStepMarkCounters();
+				}
+
 				// GEM-083 (shadow only): compute MeasuredFloorCodes only when an observer or Dump v4 b_evals is active;
 				// floorCodes passed to PowerProbe and ChainEvidence above stays 100% unchanged.
 				double floorMeasured = std::numeric_limits<double>::quiet_NaN();
@@ -1628,6 +3535,32 @@ namespace SourceIdentity
 					d.cachedMB = static_cast<double>(verifier->CachedBytes() + probeVerifier->CachedBytes()) / 1048576.0;
 					d.floorCodes = floorCodes;
 					d.floorMeasured = floorMeasured;
+					d.empiricalFloorMode = effFloorMode;
+					d.theoreticalFloorCodes = theoreticalFloorCodes;
+					if (interlacedRes.kind != InterlacedKind::None || weaveRes.kind != InterlacedKind::None)
+					{
+						sotaRaw.intlKind = static_cast<int>(interlacedRes.kind);
+						sotaRaw.weaveCombRatio = weaveRes.weaveCombRatio;
+						sotaRaw.weaveFlatToEdge = weaveRes.flatToEdgeCombRatio;
+						sotaRaw.weaveStride = weaveRes.weaveStride;
+					}
+					sotaRaw.intlWeaveRan = ranWeave;
+					d.sota = sotaRaw;
+					d.empiricalFloorCodes[0] = empFloor[0];
+					d.empiricalFloorCodes[1] = empFloor[1];
+					d.empiricalFloorValid[0] = empValid[0];
+					d.empiricalFloorValid[1] = empValid[1];
+					d.empiricalFloorFallback = empFallback;
+					d.nullTablesCalibrated = nullCalibrated;
+					d.nullTableDepthClass = nullDepth;
+					if (cfg.staticPatchRank.enabled)
+					{
+						for (int a = 0; a < 2; ++a)
+						{
+							d.staticRankCliffDetected[a] = staticRankRes[a].rankCliffDetected;
+							d.staticRankEstimatedRatio[a] = staticRankRes[a].estimatedRatio;
+						}
+					}
 					for (int a = 0; a < 2; ++a)
 					{
 						AxisDetail& ad = d.axis[a];
@@ -1655,9 +3588,10 @@ namespace SourceIdentity
 							cd.nProposed = cr.nProposed;
 							cd.n = cr.n;
 							cd.exact = cr.exactDone;
+							cd.screenOnly = (cr.reason & kReasonScreenOnly) != 0u;
 							cd.stat = cr.stat;
 							cd.coarseStat = cr.coarseStat;
-							if (cr.exactDone)
+							if (cr.exactDone && !cd.screenOnly)
 							{
 								cd.kernel = cr.kernel;
 								cd.kernelMargin = cr.kernelMargin;
@@ -1704,11 +3638,152 @@ namespace SourceIdentity
 					++discontinuities;
 					cDiscontinuities.fetch_add(1, std::memory_order_relaxed);
 				}
-				if (safetyOn)
+				// M-1 / M-1a / L-1a & SOTA23-HIGH-2: maintain shot-scoped sticky SOTA #2/#3 protection (cleared on cut / discontinuity /
+				// area change / blank / fade OR after K = round(deferDwellSec / acquiringIntervalSec) consecutive explicit negative
+				// verdicts matching the active kind, NEVER on Abstain / missing plane / flat uninformative frame), release any held latch
+				// on first detection, demote applied geometry BEFORE ApplyJointLatch/ApplyLatch, block classical witness A entry while active,
+				// re-apply demotions after latch if needed, and compute appliedChanged ONCE against lastPublishedApplied[a].
+				if (anyReset || areaChanged || cutsNow > 0 || shotStartedNow || (flags & (kEvBlank | kEvFade)) != 0u)
+					ClearShotSotaSticky();
+				const bool prevShotSotaActive =
+					shotNeuralSrSticky[0] || shotNeuralSrSticky[1] || (shotInterlacedSticky != InterlacedKind::None);
+				const int sotaClearNegTarget = (std::max)(2, RoundToInt(
+					cfg.latch.deferDwellSec / (std::max)(0.25, cfg.governor.acquiringIntervalSec)));
+				if (cfg.neuralSr.enabled)
 				{
-					if (anyReset || areaChanged)
+					for (int a = 0; a < 2; ++a)
 					{
-						const LatchOutput lo = latch.Reset();   // a discontinuity / active-area change: the latch goes (counted, noticed: M4)
+						if (neuralSrHit[a])
+						{
+							shotNeuralSrSticky[a] = true;
+							shotNeuralSrNegStreak[a] = 0;
+						}
+						else if (shotNeuralSrSticky[a] && neuralSrExplicitNeg[a])
+						{
+							if (++shotNeuralSrNegStreak[a] >= sotaClearNegTarget)
+							{
+								shotNeuralSrSticky[a] = false;
+								shotNeuralSrNegStreak[a] = 0;
+							}
+						}
+					}
+				}
+				else
+				{
+					shotNeuralSrSticky[0] = false;
+					shotNeuralSrSticky[1] = false;
+					shotNeuralSrNegStreak[0] = 0;
+					shotNeuralSrNegStreak[1] = 0;
+				}
+				if (cfg.interlaced.enabled)
+				{
+					if (interlacedRes.interlacedDetected)
+					{
+						shotInterlacedSticky = interlacedRes.kind;
+						shotInterlacedNegStreak = 0;
+					}
+					else if (shotInterlacedSticky != InterlacedKind::None)
+					{
+						bool explicitNegInterlaced = false;
+						if (shotInterlacedSticky == InterlacedKind::WeaveComb)
+						{
+							explicitNegInterlaced = ranWeave &&
+								weaveRes.kind == InterlacedKind::None &&
+								weaveRes.reason != InterlacedReason::Disabled &&
+								weaveRes.reason != InterlacedReason::InvalidInput;
+						}
+						else if (shotInterlacedSticky == InterlacedKind::MotionBob)
+						{
+							explicitNegInterlaced = ranBob &&
+								run[1].up.informative &&
+								bobRes.kind == InterlacedKind::None &&
+								bobRes.reason != InterlacedReason::Disabled &&
+								bobRes.reason != InterlacedReason::InvalidInput;
+						}
+						if (explicitNegInterlaced)
+						{
+							if (++shotInterlacedNegStreak >= sotaClearNegTarget)
+							{
+								shotInterlacedSticky = InterlacedKind::None;
+								shotInterlacedNegStreak = 0;
+							}
+						}
+					}
+				}
+				else
+				{
+					shotInterlacedSticky = InterlacedKind::None;
+					shotInterlacedNegStreak = 0;
+				}
+				const bool effNeuralSr[2] = {
+					cfg.neuralSr.enabled && (neuralSrHit[0] || shotNeuralSrSticky[0]),
+					cfg.neuralSr.enabled && (neuralSrHit[1] || shotNeuralSrSticky[1])
+				};
+				const InterlacedKind effInterlacedKind = cfg.interlaced.enabled
+					? (interlacedRes.interlacedDetected ? interlacedRes.kind : shotInterlacedSticky)
+					: InterlacedKind::None;
+				const bool effInterlaced = (effInterlacedKind != InterlacedKind::None);
+				const bool sotaBlockClassical = effNeuralSr[0] || effNeuralSr[1] || effInterlaced;
+				const bool sotaFirstDetectRelease = !prevShotSotaActive && sotaBlockClassical;
+
+				bool sotaDemotedApplied = false;
+				auto applySotaDemotions = [&]() {
+					if (cfg.neuralSr.enabled)
+					{
+						for (int a = 0; a < 2; ++a)
+						{
+							if (effNeuralSr[a])
+							{
+								out[a].measured.reasonBits |= kReasonNeuralSrDetected;
+								out[a].applied = UnsureLike(out[a].applied, out[a].applied.reasonBits | kReasonNeuralSrDetected);
+								sotaDemotedApplied = true;
+							}
+						}
+					}
+					if (effInterlaced)
+					{
+						for (int a = 0; a < 2; ++a)
+						{
+							out[a].measured.reasonBits |= kReasonInterlacedBob;
+							out[a].applied.reasonBits |= kReasonInterlacedBob;
+						}
+						// Never misreport motion-bobbed 1080i->2160p as confident progressive 540p on the vertical axis,
+						// nor weave-combed interlaced frames as confident progressive output.
+						if (effInterlacedKind == InterlacedKind::MotionBob &&
+							out[1].applied.state == Geometry::LatchState::Latched &&
+							out[1].applied.n < out[1].applied.N)
+						{
+							out[1].applied = UnsureLike(out[1].applied, out[1].applied.reasonBits | kReasonInterlacedBob);
+							sotaDemotedApplied = true;
+						}
+						else if (effInterlacedKind == InterlacedKind::WeaveComb)
+						{
+							for (int a = 0; a < 2; ++a)
+							{
+								out[a].applied = UnsureLike(out[a].applied, out[a].applied.reasonBits | kReasonInterlacedBob);
+								sotaDemotedApplied = true;
+							}
+						}
+					}
+				};
+				applySotaDemotions();
+				if (jointLatchOn)
+				{
+					if (anyReset || areaChanged || sotaFirstDetectRelease)
+					{
+						const JointLatchOutput jlo = jointLatch.Reset();
+						FoldJointLatchCounters();
+						NoteJointLatchEvent(jlo, s.timeUs);
+						heldApplied[0] = Geometry::AxisGeom();
+						heldApplied[1] = Geometry::AxisGeom();
+					}
+					ApplyJointLatch(out, run, flags, s.timeUs, rasterW, rasterH, cf, sotaBlockClassical);
+				}
+				else if (safetyOn)
+				{
+					if (anyReset || areaChanged || sotaFirstDetectRelease)
+					{
+						const LatchOutput lo = latch.Reset();   // a discontinuity / active-area change / SOTA #2/#3 detection: the latch goes
 						diagResetEvent = lo.event;   // dump v4 (read only)
 						FoldLatchCounters();
 						NoteLatchEvent(lo, s.timeUs);
@@ -1717,10 +3792,51 @@ namespace SourceIdentity
 					}
 					ApplyLatch(out, run, flags, s.timeUs, rasterW, rasterH);
 				}
+				else
+				{
+					stepMarkImmediateReleasePending = false;
+				}
+				// Re-apply SOTA #2/#3 demotions after latch in case an earlier latch was already held.
+				if (sotaBlockClassical)
+				{
+					applySotaDemotions();
+					if (jointLatchOn || safetyOn)
+					{
+						lastFiltered[0] = out[0].applied;
+						lastFiltered[1] = out[1].applied;
+					}
+				}
+				for (int a = 0; a < 2; ++a)
+				{
+					const Geometry::AxisGeom& prev = lastPublishedApplied[a];
+					const Geometry::AxisGeom& cur = out[a].applied;
+					out[a].appliedChanged = cur.state != prev.state || cur.n != prev.n ||
+						cur.kernelIndex != prev.kernelIndex ||
+						(cur.state == Geometry::LatchState::Latched && cur.N != prev.N);
+					lastPublishedApplied[a] = cur;
+				}
 				if (out[0].measuredChanged || out[1].measuredChanged)
 					++geometryGen;
 				if (out[0].appliedChanged || out[1].appliedChanged)
 					++appliedGen;
+				if (cfg.staticPatchRank.enabled)
+				{
+					for (int a = 0; a < 2; ++a)
+					{
+						if (staticRankRes[a].rankCliffDetected)
+							out[a].measured.reasonBits |= kReasonStaticRankCliff;
+					}
+				}
+				if (cfg.ewaJinc.enabled && ewaJincVerified)
+				{
+					for (int a = 0; a < 2; ++a)
+					{
+						out[a].measured.reasonBits |= kReasonEwaJincVerified;
+						// SID fix L5: the applied geometry carries the bit only while it holds an upscaled latch it describes.
+						if (out[a].applied.state == Geometry::LatchState::Latched && out[a].applied.n < out[a].applied.N)
+							out[a].applied.reasonBits |= kReasonEwaJincVerified;
+					}
+				}
 
 				bool cold = false;
 				for (int a = 0; a < 2; ++a)
@@ -1736,12 +3852,13 @@ namespace SourceIdentity
 				// N2 (S1 bound): while the monitor keeps leaving native-looking frames out on the strength of this very reading (a note since
 				// the last evaluation), the long cadence does not apply: the reading is re-tested at the acquiring cadence, so a source that
 				// genuinely became native flips it quickly (and the window of ChainEvidence follows the measured, shorter interval).
-				const bool bothConfident = safetyOn ? (out[0].applied.state == Geometry::LatchState::Latched && out[1].applied.state == Geometry::LatchState::Latched)
-					: (AxisConfident(reader[0]) && AxisConfident(reader[1]));
+				const bool bothConfident = sotaDemotedApplied ? false :
+					(rulesActive ? (out[0].applied.state == Geometry::LatchState::Latched && out[1].applied.state == Geometry::LatchState::Latched)
+						: (AxisConfident(reader[0]) && AxisConfident(reader[1])));
 				const bool nativeHeld = nativeHeldMask.exchange(0u, std::memory_order_acq_rel) != 0u;
-				// N1: while the new shot's re-confirm dwell is open the latch is re-tested at the acquiring cadence (the dwell is 3 s, the
-				// confident cadence 5 s). Rules on only.
-				const bool dwell = safetyOn && latch.Dwelling();
+				// N1: while the new shot's re-confirm dwell is open (or ABR step mark wants fast confirmation) re-test at acquiring cadence.
+				const bool dwell = (jointLatchOn && jointLatch.Dwelling()) || (!jointLatchOn && safetyOn && latch.Dwelling()) ||
+					(stepMarkOn && stepMark.PullNextEval());
 				const bool latchedWithPower = bothConfident && !nativeHeld && !dwell;
 				latchedPower.store(latchedWithPower, std::memory_order_release);
 				acquiringIntervalMs.store(gov.Plan(false).intervalSec * 1000.0, std::memory_order_release);
@@ -1777,7 +3894,7 @@ namespace SourceIdentity
 				le.queueDropped = cDropped.load(std::memory_order_relaxed);
 				le.evalCount = cEvaluations.load(std::memory_order_relaxed);
 				le.lines = job.snap;
-				log.OnEvaluation(le, job.frame.Valid() ? &job.frame : nullptr);
+				log.OnEvaluation(le, (wantFrames.load(std::memory_order_acquire) && job.frame.Valid()) ? &job.frame : nullptr);
 				{
 					std::lock_guard<std::mutex> lk(statusMutex);
 					statusEval = le;
@@ -1789,13 +3906,50 @@ namespace SourceIdentity
 				// verifier delay nothing the decision or its timing reads); reads only (its verifier and its files are its own).
 				if (diagEvals.Ready(diagTag, "b_evals", Diag::EvalsHeaderV4()))
 				{
+					DiagEvalExtra v4Extra = diagExtra;
+					// LOW-B: when all S3 switches are OFF and no manifest depth override is supplied (step < 4, outputBits < 12),
+					// lazily compute empirical floor + 8-bit code ladder strictly AFTER gov.NoteCost so default-OFF offline
+					// Dump v4 captures self-tag 8-in-10 HDMI loops as N8 at zero live runtime cost.
+					const int outBitsV4 = diagOutputBits.load(std::memory_order_acquire);
+					if (effFloorMode == EmpiricalFloorMode::Off && !cfg.useDepthNullTables && !cfg.eightBitPromotion &&
+						step < 4 && outBitsV4 < 12)
+					{
+						EdgeStatsSettings lazyCfg = cfg.evidence.edgeStats;
+						lazyCfg.enabled = true;
+						bool haveLazyFloor = false;
+						double lazyFloor = 0.0;
+						const double q = std::isfinite(lazyCfg.quietSegmentQuantile)
+							? ClampD(lazyCfg.quietSegmentQuantile, 0.0, 0.5)
+							: (1.0 / 4.0);
+						for (int a = 0; a < 2; ++a)
+						{
+							if (!run[a].have)
+								continue;
+							const EmpiricalFloorResult ef = EstimateEmpiricalFloor(run[a].ls, static_cast<double>(step), lazyCfg);
+							v4Extra.empFloor[a] = ef.floorCodes;
+							v4Extra.empValid[a] = ef.valid;
+							if (!ef.valid)
+								continue;
+							const double axisDepthFloor = (ef.totalSegments > 0 &&
+								static_cast<double>(ef.zeroSegmentsSkipped) >= q * static_cast<double>(ef.totalSegments))
+								? 0.0
+								: ef.floorCodes;
+							if (!haveLazyFloor || axisDepthFloor < lazyFloor)
+							{
+								lazyFloor = axisDepthFloor;
+								haveLazyFloor = true;
+							}
+						}
+						const bool lazyLadder = DetectEightBitCodeLadder(s);
+						v4Extra.nullDepth = ClassifyBitDepthFromStep(step, outBitsV4, haveLazyFloor ? lazyFloor : 0.0, lazyLadder);
+					}
 					if (!floorMeasuredComputed)
 					{
 						floorMeasured = MeasuredFloorCodes(s, static_cast<double>(step));
 						floorMeasuredComputed = true;
 						cFloorMeasured.fetch_add(1, std::memory_order_relaxed);
 					}
-					DumpV4(run, out, flags, windowCleared, s.seq, s.timeUs, rasterW, rasterH, step, floorCodes, floorMeasured, classicalOk, classical, cost);
+					DumpV4(run, out, flags, windowCleared, s.seq, s.timeUs, rasterW, rasterH, step, floorCodes, floorMeasured, classicalOk, classical, cost, v4Extra);
 				}
 			}
 
@@ -1846,6 +4000,7 @@ namespace SourceIdentity
 				in.stale = c.stale;
 				in.windowClears = c.windowClears;
 				in.safetyRules = safetyLiveA.load(std::memory_order_acquire);
+				in.jointLatch = jointLatchLiveA.load(std::memory_order_acquire);
 				in.latchNx = latchNxA.load(std::memory_order_acquire);
 				in.latchNy = latchNyA.load(std::memory_order_acquire);
 				in.latchDeferred = latchDeferredA.load(std::memory_order_acquire);
@@ -1891,6 +4046,38 @@ namespace SourceIdentity
 				c.latch.releasesCeiling = cLatchRelCeiling.load(std::memory_order_relaxed);
 				c.fadeShots = cFadeShots.load(std::memory_order_relaxed);
 				c.floorMeasured = cFloorMeasured.load(std::memory_order_relaxed);
+				{
+					std::lock_guard<std::mutex> lk(s2CounterMutex);
+					c.jointLatch = s2JointCounters;
+					c.stepMark = s2StepCounters;
+				}
+				c.r1HarmonicSelections = cR1HarmonicSelections.load(std::memory_order_relaxed);
+				c.p3ConventionProposals = cP3ConvProposals.load(std::memory_order_relaxed);
+				c.empiricalFloorEvals = cEmpiricalFloorEvals.load(std::memory_order_relaxed);
+				c.empiricalFloorFallbacks = cEmpiricalFloorFallbacks.load(std::memory_order_relaxed);
+				c.empiricalFloorAllAxisFallbacks = cEmpiricalFloorAllAxisFallbacks.load(std::memory_order_relaxed);
+				c.empiricalFloorPartialAxisFallbacks = cEmpiricalFloorPartialAxisFallbacks.load(std::memory_order_relaxed);
+				c.placeholderNullTableEvals = cPlaceholderNullTableEvals.load(std::memory_order_relaxed);
+				c.depthNullTableFallbacks = cDepthNullTableFallbacks.load(std::memory_order_relaxed);
+				c.classicalFreshStaleDrops = cClassicalFreshStaleDrops.load(std::memory_order_relaxed);
+				c.p3ScreenOnlyCandidates = cP3ScreenOnlyCandidates.load(std::memory_order_relaxed);
+				c.edgeStatsNullTableAbstains = cEdgeStatsNullTableAbstains.load(std::memory_order_relaxed);
+				c.abrStepEventsEvicted = cAbrStepEventsEvicted.load(std::memory_order_relaxed);
+				c.gatedRuntimeRequests = cGatedRuntimeRequests.load(std::memory_order_relaxed);
+				c.liveFloorHeldNoCalibratedNull = cLiveFloorHeldNoNull.load(std::memory_order_relaxed);
+				c.abrMarksForJoint = cAbrMarksForJoint.load(std::memory_order_relaxed);
+				c.hdrLinearizedEvals = cHdrLinearizedEvals.load(std::memory_order_relaxed);
+				c.hdrDarkToeClamps = cHdrDarkToeClamps.load(std::memory_order_relaxed);
+				c.neuralSrDetections = cNeuralSrDetections.load(std::memory_order_relaxed);
+				c.neuralSrAbstains = cNeuralSrAbstains.load(std::memory_order_relaxed);
+				c.interlacedBobDetections = cInterlacedBobDetections.load(std::memory_order_relaxed);
+				c.interlacedWeaveDetections = cInterlacedWeaveDetections.load(std::memory_order_relaxed);
+				c.interlacedAbstains = cInterlacedAbstains.load(std::memory_order_relaxed);
+				c.staticRankEvals = cStaticRankEvals.load(std::memory_order_relaxed);
+				c.staticRankCliffsDetected = cStaticRankCliffsDetected.load(std::memory_order_relaxed);
+				c.staticRankMotionAbstains = cStaticRankMotionAbstains.load(std::memory_order_relaxed);
+				c.ewaJincVerifications = cEwaJincVerifications.load(std::memory_order_relaxed);
+				c.phaseRefineFallbacks = cPhaseRefineFallbacks.load(std::memory_order_relaxed);
 				return c;
 			}
 
@@ -1947,6 +4134,23 @@ namespace SourceIdentity
 		void ChainEstimator::NoteNativeHeld(unsigned axisMask) { st_->NoteNativeHeld(axisMask); }
 		void ChainEstimator::SetStreamKey(uint64_t key) { st_->SetStreamKey(key); }
 		void ChainEstimator::SetClassical(bool valid, double ratioH, double ratioV) { st_->SetClassical(valid, ratioH, ratioV); }
+		void ChainEstimator::SetClassicalFresh(const ClassicalFreshInput& in)
+		{
+			st_->SetClassicalFresh(in);
+		}
+		void ChainEstimator::SetClassicalFresh(bool valid, double ratioH, double ratioV, bool detailAbove, bool mixed, bool subtitle, bool inFade)
+		{
+			ClassicalFreshInput in;
+			in.valid = valid;
+			in.ratioH = ratioH;
+			in.ratioV = ratioV;
+			in.detailAbove = detailAbove;
+			in.mixed = mixed;
+			in.subtitle = subtitle;
+			in.inFade = inFade;
+			st_->SetClassicalFresh(in);
+		}
+		void ChainEstimator::NoteAbrStepEvent(int64_t t0Us, double ratioStep, uint64_t seq) { st_->NoteAbrStepEvent(t0Us, ratioStep, seq); }
 		void ChainEstimator::SetFormatInfo(const std::string& text) { st_->SetFormatInfo(text); }
 
 		void ChainEstimator::SetEvidence(const std::string& folder, EvidenceLevel level) { st_->SetEvidence(folder, level); }
@@ -1959,12 +4163,53 @@ namespace SourceIdentity
 
 		const Geometry::HeldState& ChainEstimator::Held() const { return st_->held; }
 		ChainStatusInput ChainEstimator::StatusInput() const { return st_->StatusInput(); }
-		std::string ChainEstimator::StatusLine() const { return ChainStatusLine(st_->StatusInput()); }
+		std::string ChainEstimator::StatusLine() const { return ChainStatusLine(st_->StatusInput()) + st_->GateNote(); }
 		std::string ChainEstimator::DetailText() const { return ChainDetailText(st_->StatusInput()); }
 		std::string ChainEstimator::EvidenceStatusText() const { return st_->log.StatusText(); }
 		void ChainEstimator::SetSafetyRules(bool on) { st_->SetSafety(on); }
 		bool ChainEstimator::SafetyRules() const { return st_->safetyA.load(std::memory_order_acquire); }
 		void ChainEstimator::SetLatchAbrStepTrigger(bool on) { st_->SetAbr(on); }
+		void ChainEstimator::SetJointLatchSettings(const JointLatchSettings& s) { st_->SetJointLatch(s); }
+#if defined(VP_SID_EVALUATION_BUILD)
+		void ChainEstimator::SetJointLatchSettingsForEvaluation(const JointLatchSettings& s) { st_->SetJointLatchUngated(s); }
+#endif
+
+		void ApplyConstructionGates(EstimatorSettings& s, bool evaluationBuild, uint32_t& held, uint32_t& evaluation)
+		{
+			held = 0u;
+			evaluation = 0u;
+			struct Item { bool* enabled; uint32_t bit; };
+			const Item items[6] = { { &s.jointLatch.enabled, Gates::kGateJointLatch }, { &s.hdrNoise.enabled, Gates::kGateHdrNoise },
+				{ &s.neuralSr.enabled, Gates::kGateNeuralSr }, { &s.interlaced.enabled, Gates::kGateInterlaced },
+				{ &s.staticPatchRank.enabled, Gates::kGateStaticPatchRank }, { &s.ewaJinc.enabled, Gates::kGateEwaJinc } };
+			for (const Item& it : items)
+			{
+				if (!*it.enabled || Gates::Open(it.bit))
+					continue;
+				if (evaluationBuild)
+					evaluation |= it.bit;
+				else
+				{
+					*it.enabled = false;
+					held |= it.bit;
+				}
+			}
+		}
+		JointLatchSettings ChainEstimator::GetJointLatchSettings() const { return st_->GetJointLatch(); }
+		void ChainEstimator::SetStepMarkSettings(const StepMarkSettings& s) { st_->SetStepMark(s); }
+		StepMarkSettings ChainEstimator::GetStepMarkSettings() const { return st_->GetStepMark(); }
+		void ChainEstimator::SetConventionDrivenProposals(bool on) { st_->SetConvProposals(on); }
+		bool ChainEstimator::ConventionDrivenProposals() const { return st_->GetConvProposals(); }
+		void ChainEstimator::SetEdgeStatsSettings(const EdgeStatsSettings& s, bool empiricalFloor) { st_->SetEdgeStats(s, empiricalFloor); }
+		EdgeStatsSettings ChainEstimator::GetEdgeStatsSettings() const { return st_->GetEdgeStats(); }
+		void ChainEstimator::SetEmpiricalFloorMode(EmpiricalFloorMode m) { st_->SetEmpiricalFloorMode(m); }
+		void ChainEstimator::SetEightBitPromotion(bool on) { st_->SetEightBitPromotion(on); }
+		void ChainEstimator::SetDepthNullTables(const DepthNullTableSet& tables, bool enable) { st_->SetDepthNullTables(tables, enable); }
+		void ChainEstimator::SetHdrNoiseSettings(const HdrNoiseSettings& s) { st_->SetHdrNoise(s); }
+		void ChainEstimator::SetNeuralSrSettings(const NeuralSrSettings& s) { st_->SetNeuralSr(s); }
+		void ChainEstimator::SetInterlacedSettings(const InterlacedSettings& s) { st_->SetInterlaced(s); }
+		void ChainEstimator::SetStaticPatchRankSettings(const StaticPatchRankSettings& s) { st_->SetStaticPatchRank(s); }
+		void ChainEstimator::SetEwaJincSettings(const EwaJincSettings& s) { st_->SetEwaJinc(s); }
 		void ChainEstimator::SetDiagnosticTag(const std::string& tag) { st_->diagTag.Set(tag); }
 		void ChainEstimator::SetDiagnosticDepths(int codedBits, int outputBits)
 		{

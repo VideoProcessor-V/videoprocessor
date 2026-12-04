@@ -106,7 +106,8 @@ namespace SourceIdentity
 				axisLen_ = ls.axisLen;
 				origin_ = ls.origin;
 				const int nl = (std::min)(ls.count, (std::max)(1, s_.maxLines));
-				std::vector<double> v(static_cast<size_t>(ls.length), 0.0);
+				vScratch_.resize(static_cast<size_t>(ls.length));
+				double* v = vScratch_.data();
 				double tm[kTerms];
 				for (int li = 0; li < nl; ++li)
 				{
@@ -116,15 +117,14 @@ namespace SourceIdentity
 						mean += y[k];
 					mean /= static_cast<double>(ls.length);
 					for (int k = 0; k < ls.length; ++k)
-						v[static_cast<size_t>(k)] = y[k] - mean;
+						v[k] = y[k] - mean;
 					int ph[33];
 					for (int q = 2; q <= s_.qMax; ++q)
 						ph[q] = (origin_ + 3) % q;   // phase class of sample k = 3; advanced by 1 per sample (no division in the loop)
 					for (int k = 3; k <= ls.length - 3; ++k)
 					{
-						const double f[kTaps] = { v[static_cast<size_t>(k - 3)], v[static_cast<size_t>(k - 2)], v[static_cast<size_t>(k - 1)],
-							v[static_cast<size_t>(k + 1)], v[static_cast<size_t>(k + 2)] };
-						const double t = v[static_cast<size_t>(k)];
+						const double f[kTaps] = { v[k - 3], v[k - 2], v[k - 1], v[k + 1], v[k + 2] };
+						const double t = v[k];
 						int idx = 0;
 						for (int i = 0; i < kTaps; ++i)
 							for (int j = 0; j <= i; ++j)
@@ -210,42 +210,44 @@ namespace SourceIdentity
 				}
 				PeriodScore per[kMaxCandidates];
 				const int np = Periods(per, kMaxCandidates);
-				std::vector<std::vector<int>> sizes(static_cast<size_t>(np));
-				size_t longest = 0;
+				int sizes[kMaxCandidates][32];
+				int sizeCounts[kMaxCandidates] = {};
+				int longest = 0;
 				for (int p = 0; p < np; ++p)
 				{
 					const int q = per[p].q;
-					std::vector<int>& ms = sizes[static_cast<size_t>(p)];
-					for (int m = 1; m < q; ++m)
+					int cnt = 0;
+					for (int m = 1; m < q && cnt < 32; ++m)
 					{
 						const double r = static_cast<double>(m) / static_cast<double>(q);
 						if (GcdInt(m, q) == 1 && r >= s_.minNRatio && r <= s_.maxNRatio)
-							ms.push_back(m);
+							sizes[p][cnt++] = m;
 					}
-					std::sort(ms.begin(), ms.end(), [q](int a, int b) {
+					std::sort(sizes[p], sizes[p] + cnt, [q](int a, int b) {
 						const double da = std::abs(static_cast<double>(a) / q - 0.5);
 						const double db = std::abs(static_cast<double>(b) / q - 0.5);
 						if (da != db)
 							return da < db;
 						return a < b;
 					});
-					if (ms.size() > longest)
-						longest = ms.size();
+					sizeCounts[p] = cnt;
+					if (cnt > longest)
+						longest = cnt;
 				}
-				for (size_t rank = 0; rank < longest && n < cap; ++rank)
+				for (int rank = 0; rank < longest && n < cap; ++rank)
 					for (int p = 0; p < np && n < cap; ++p)
 					{
-						const std::vector<int>& ms = sizes[static_cast<size_t>(p)];
-						if (rank >= ms.size())
+						if (rank >= sizeCounts[p])
 							continue;
 						const int q = per[p].q;
-						const int cn = RoundToInt(static_cast<double>(N) * static_cast<double>(ms[rank]) / static_cast<double>(q));
+						const int m = sizes[p][rank];
+						const int cn = RoundToInt(static_cast<double>(N) * static_cast<double>(m) / static_cast<double>(q));
 						if (cn < s_.minLatent || cn > maxN || Has(out, n, cn, 1))
 							continue;
 						ProposedCandidate c;
 						c.n = cn;
 						c.q = q;
-						c.m = ms[rank];
+						c.m = m;
 						c.source = kSourcePolyphase;
 						c.score = per[p].dBic;
 						out[n++] = c;
@@ -389,6 +391,7 @@ namespace SourceIdentity
 			int off_[33] = {};
 			int slots_ = 0;
 			std::vector<double> stats_;
+			std::vector<double> vScratch_;
 			int evals_ = 0;
 			int axisLen_ = 0;
 			int origin_ = 0;

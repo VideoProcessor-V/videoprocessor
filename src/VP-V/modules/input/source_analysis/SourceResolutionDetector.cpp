@@ -13,6 +13,8 @@
 #include <cassert>
 #include <utility>
 #include <VP-V/core/RobustStats.h>
+#include <VP-V/modules/input/source_analysis/identity/chain/HdrNoiseFloor.h>
+#include <VP-V/modules/input/source_analysis/identity/chain/SidGates.h>
 #include <VP-V/modules/input/source_analysis/picture/shared/PictureRect.h>
 
 namespace SourceResolution
@@ -859,6 +861,28 @@ namespace SourceResolution
 				bits = bits >= signalBits - 0.5 ? signalBits : std::floor(bits + 0.1);
 			if (bits > 0.0 && bits < signalBits) step *= std::pow(2.0, signalBits - bits);
 			frame.quantisationFloor = std::log10(step * step / 12.0);
+			// SOTA #1 (opt-in, default OFF): heteroscedastic HDR PQ/HLG quantization floor scaled by
+			// exact ST 2084 / HLG local-vs-midtone EOTF derivative ratio and bit-depth step while preserving
+			// the effective-bits multiplier (L-1: consistent normalized code-step domain).
+			if (t.hdrPerceptualNoiseFloor && t.hdrTransfer != 0)
+			{
+				const SourceIdentity::Chain::HdrTransfer tr = (t.hdrTransfer == 1)
+					? SourceIdentity::Chain::HdrTransfer::Pq
+					: SourceIdentity::Chain::HdrTransfer::Hlg;
+				const double code10 = frame.mean * 1023.0;
+				const double stepRatio = SourceIdentity::Chain::PerceptualCodeStepRatio(tr, code10, t.hdrLimitedRange);
+				const double effMult = (codeStep > 0.0) ? (step / codeStep) : 1.0;
+				const double hdrStep = SourceIdentity::Chain::QuantStepNorm(t.hdrBitDepth, t.hdrLimitedRange) * effMult;
+				const double floorPower = (hdrStep * hdrStep / 12.0) * (stepRatio * stepRatio);
+				// SID fix M7 (guardrail 1): raising the floor moves readings towards "upscaled"; with no calibrated native null for
+				// this statistic it is recorded (hdrPerceptualFloor) and the W1 floor decides.
+				if (floorPower > 0.0 && std::isfinite(floorPower))
+				{
+					frame.hdrPerceptualFloor = std::log10(floorPower);
+					if (SourceIdentity::Chain::Gates::kHdrPerceptualFloorNullCalibrated)
+						frame.quantisationFloor = frame.hdrPerceptualFloor;
+				}
+			}
 		}
 		if (frame.informativeTiles == 0) { frame.contrast = 0.0; return frame; }
 		frame.contrast = t.latchFixes ? frame.contrast / frame.informativeTiles / (std::max)(1e-6, 1.0 - t.blackLevel) : 0.0;
@@ -943,6 +967,126 @@ namespace SourceResolution
 			}
 			return best;
 		}
+
+		// M8 / LOW-2: Measure whether genuine flat white TPDF dither sits in the Nyquist tail [0.80*half, 0.97*half]
+		// rather than assuming TPDF unconditionally (which would apply a 4.5x starvation gate on undithered frames).
+		double MeasureTpdfTailFloor(const FrameReading& frame, double ratio)
+		{
+			const size_t bins = frame.verticalPower.size();
+			if (!std::isfinite(ratio) || !(ratio > 0.0) || !(ratio < 1.0) ||
+				bins < 33 || frame.horizontalPower.size() != bins ||
+				!std::isfinite(frame.quantisationFloor) || !(frame.quantisationFloor > -20.0) || !(frame.quantisationFloor < 0.0))
+			{
+				return 0.0;
+			}
+			const double baseFloorPower = std::pow(10.0, frame.quantisationFloor);
+			constexpr double kLineGateFactor = 1.5;
+			constexpr double kPowerGateMult = kLineGateFactor * kLineGateFactor;
+			constexpr double kTailSfmMin = 7.0 / 8.0;
+			constexpr double kMaxTailLogSlope = 0.5;
+			const double tpdfMinTail = kLineGateFactor * baseFloorPower;
+			const double tpdfMaxTail = kPowerGateMult * 2.0 * baseFloorPower;
+
+			const int half = static_cast<int>(bins) - 1;
+			const int n = 2 * half;
+			const double cut = ratio * static_cast<double>(half);
+			const int b0 = static_cast<int>(std::ceil(0.55 * cut));
+			const int b1 = static_cast<int>(std::floor(0.9 * cut));
+			const int a0 = static_cast<int>(std::ceil(1.15 * cut));
+			const int a1 = (std::min)(static_cast<int>(std::floor(0.97 * static_cast<double>(half))), a0 + (std::max)(4, b1 - b0));
+			const int tail0 = static_cast<int>(std::ceil(0.80 * static_cast<double>(half)));
+			const int tail1 = static_cast<int>(std::floor(0.97 * static_cast<double>(half)));
+			if (a1 - a0 < 3 || b1 - b0 < 3 || b0 < 1 || a1 > half || !(tail0 > a1) || tail1 - tail0 < 3)
+				return 0.0;
+
+			double tailMean[2] = { 0.0, 0.0 };
+			for (int axis = 0; axis < 2; ++axis)
+			{
+				const std::vector<double>& power = axis == 0 ? frame.verticalPower : frame.horizontalPower;
+				double sumTail = 0.0;
+				double sumLogTail = 0.0;
+				int cntTail = 0;
+				for (int k = tail0; k <= tail1; ++k)
+				{
+					if (BlockHarmonic(k, n))
+						continue;
+					const double p = power[static_cast<size_t>(k)];
+					if (!std::isfinite(p) || !(p > 0.0))
+						return 0.0;
+					sumTail += p;
+					sumLogTail += std::log(p);
+					++cntTail;
+				}
+				if (cntTail < 3)
+					return 0.0;
+				const double meanT = sumTail / static_cast<double>(cntTail);
+				const double sfmT = std::exp(sumLogTail / static_cast<double>(cntTail)) / meanT;
+				if (!(sfmT >= kTailSfmMin) || !(meanT >= tpdfMinTail) || !(meanT <= tpdfMaxTail))
+					return 0.0;
+
+				double sumAbove = 0.0;
+				int cntAbove = 0;
+				for (int k = a0; k <= a1; ++k)
+				{
+					if (BlockHarmonic(k, n))
+						continue;
+					const double p = power[static_cast<size_t>(k)];
+					if (!std::isfinite(p) || p < 0.0)
+						return 0.0;
+					sumAbove += p;
+					++cntAbove;
+				}
+				if (cntAbove < 1)
+					return 0.0;
+				const double meanA = sumAbove / static_cast<double>(cntAbove);
+				// Real 1/f native detail decays toward Nyquist; flat white dither does not.
+				if (meanA > kLineGateFactor * meanT)
+					return 0.0;
+
+				// OLS log-log slope over the full post-cutoff region [a0..tail1] (disjoint tail0 > a1 already verified).
+				double sumLogK = 0.0;
+				double sumLogP = 0.0;
+				int cntPostCut = 0;
+				for (int k = a0; k <= tail1; ++k)
+				{
+					if (BlockHarmonic(k, n))
+						continue;
+					const double p = power[static_cast<size_t>(k)];
+					if (!std::isfinite(p) || !(p > 0.0))
+						return 0.0;
+					sumLogK += std::log(static_cast<double>(k));
+					sumLogP += std::log(p);
+					++cntPostCut;
+				}
+				if (cntPostCut < 3)
+					return 0.0;
+				const double meanX = sumLogK / static_cast<double>(cntPostCut);
+				const double meanY = sumLogP / static_cast<double>(cntPostCut);
+				double sxx = 0.0;
+				double sxy = 0.0;
+				for (int k = a0; k <= tail1; ++k)
+				{
+					if (BlockHarmonic(k, n))
+						continue;
+					const double dx = std::log(static_cast<double>(k)) - meanX;
+					const double dy = std::log(power[static_cast<size_t>(k)]) - meanY;
+					sxx += dx * dx;
+					sxy += dx * dy;
+				}
+				if (!(sxx > 1e-12))
+					return 0.0;
+				const double slopePostCut = sxy / sxx;
+				if (!std::isfinite(slopePostCut) || std::fabs(slopePostCut) > kMaxTailLogSlope)
+					return 0.0;
+
+				tailMean[axis] = meanT;
+			}
+			const double loTail = (std::min)(tailMean[0], tailMean[1]);
+			const double hiTail = (std::max)(tailMean[0], tailMean[1]);
+			if (hiTail > kLineGateFactor * loTail)
+				return 0.0;
+			return (std::min)(loTail, 2.0 * baseFloorPower);
+		}
 	}
 
 	double DetailAbove(const FrameReading& frame, double ratio)
@@ -953,6 +1097,220 @@ namespace SourceResolution
 	double DetailAbove(const FrameReading& frame, double ratio, double* level)
 	{
 		return DetailAboveSpectra(frame.verticalPower, frame.horizontalPower, ratio, 3, level);
+	}
+
+	double DitherAwareDetailAbove(
+		const FrameReading& frame,
+		double ratio,
+		bool tpdfDither,
+		DitherDetailAboveInfo* info,
+		double measuredFloorPowerPerBin)
+	{
+		if (info != nullptr)
+			*info = DitherDetailAboveInfo();
+		const double unknown = std::numeric_limits<double>::infinity();
+		const size_t bins = frame.verticalPower.size();
+		if (!std::isfinite(ratio) || !(ratio > 0.0) || !(ratio < 1.0) ||
+			bins < 33 || frame.horizontalPower.size() != bins ||
+			!std::isfinite(frame.quantisationFloor) || !(frame.quantisationFloor > -20.0) || !(frame.quantisationFloor < 0.0) ||
+			!std::isfinite(measuredFloorPowerPerBin) || measuredFloorPowerPerBin < 0.0)
+		{
+			return unknown;
+		}
+		const double baseFloorPower = std::pow(10.0, frame.quantisationFloor);
+		const double floorPower = (std::max)((tpdfDither ? 2.0 : 1.0) * baseFloorPower, measuredFloorPowerPerBin);
+		constexpr double kLineGateFactor = 1.5;
+		constexpr double kPowerGateMult = kLineGateFactor * kLineGateFactor;
+		constexpr double kFloorGuardDivisor = 4.0;
+		const double epsP = (std::max)(floorPower / (kFloorGuardDivisor * kFloorGuardDivisor), 1e-20);
+
+		const int half = static_cast<int>(bins) - 1;
+		const int n = 2 * half;
+		const double cut = ratio * static_cast<double>(half);
+		const int b0 = static_cast<int>(std::ceil(0.55 * cut));
+		const int b1 = static_cast<int>(std::floor(0.9 * cut));
+		const int a0 = static_cast<int>(std::ceil(1.15 * cut));
+		const int a1 = (std::min)(static_cast<int>(std::floor(0.97 * static_cast<double>(half))), a0 + (std::max)(4, b1 - b0));
+		if (a1 - a0 < 3 || b1 - b0 < 3 || b0 < 1 || a1 > half)
+			return unknown;
+
+		auto meanLinearBand = [&](const std::vector<double>& power, int from, int to, double& outMean) -> bool {
+			double sum = 0.0;
+			int count = 0;
+			for (int k = from; k <= to; ++k)
+			{
+				if (BlockHarmonic(k, n))
+					continue;
+				const double p = power[static_cast<size_t>(k)];
+				if (!std::isfinite(p) || p < 0.0)
+					return false;
+				sum += p;
+				++count;
+			}
+			if (count < 1)
+				return false;
+			outMean = sum / static_cast<double>(count);
+			return true;
+		};
+
+		double belowPower[2] = { 0.0, 0.0 };
+		double abovePower[2] = { 0.0, 0.0 };
+		for (int axis = 0; axis < 2; ++axis)
+		{
+			const std::vector<double>& power = axis == 0 ? frame.verticalPower : frame.horizontalPower;
+			if (!meanLinearBand(power, b0, b1, belowPower[axis]) ||
+				!meanLinearBand(power, a0, a1, abovePower[axis]))
+			{
+				return unknown;
+			}
+		}
+
+		double rawDecades = -unknown;
+		double maxAbovePower = 0.0;
+		bool axisAtFloor[2] = { false, false };
+		for (int axis = 0; axis < 2; ++axis)
+		{
+			const double rDec = std::log10((std::max)(abovePower[axis], 1e-20) / (std::max)(belowPower[axis], 1e-20));
+			if (rDec > rawDecades)
+				rawDecades = rDec;
+			if (abovePower[axis] > maxAbovePower)
+				maxAbovePower = abovePower[axis];
+			axisAtFloor[axis] = (abovePower[axis] <= kPowerGateMult * floorPower);
+		}
+
+		const bool allAtFloor = axisAtFloor[0] && axisAtFloor[1];
+		double floorSubDecades = -unknown;
+		if (allAtFloor)
+		{
+			for (int axis = 0; axis < 2; ++axis)
+			{
+				const double exBelow = (std::max)(belowPower[axis] - floorPower, epsP);
+				const double d = std::log10(epsP / exBelow);
+				if (d > floorSubDecades)
+					floorSubDecades = d;
+			}
+		}
+		else
+		{
+			for (int axis = 0; axis < 2; ++axis)
+			{
+				if (axisAtFloor[axis])
+					continue;
+				const double exAbove = (std::max)(abovePower[axis] - floorPower, epsP);
+				const double exBelow = (std::max)(belowPower[axis] - floorPower, epsP);
+				const double d = std::log10(exAbove / exBelow);
+				if (d > floorSubDecades)
+					floorSubDecades = d;
+			}
+		}
+		if (!std::isfinite(floorSubDecades) || !std::isfinite(rawDecades))
+			return unknown;
+
+		if (info != nullptr)
+		{
+			info->valid = true;
+			info->atDitherFloor = allAtFloor;
+			info->hasRealDetailAbove = !allAtFloor;
+			info->floorPowerPerBin = floorPower;
+			info->maxAbovePower = maxAbovePower;
+			info->rawDecades = rawDecades;
+			info->floorSubtractedDecades = floorSubDecades;
+		}
+		return floorSubDecades;
+	}
+
+	namespace
+	{
+		bool ExpectedNaturalDropDecades(
+			const FrameReading& frame,
+			double ratio,
+			double& outExpectedNaturalDrop)
+		{
+			outExpectedNaturalDrop = 0.0;
+			const size_t bins = frame.verticalPower.size();
+			if (!std::isfinite(ratio) || !(ratio > 0.0) || !(ratio < 1.0) ||
+				bins < 33 || frame.horizontalPower.size() != bins)
+			{
+				return false;
+			}
+			const int half = static_cast<int>(bins) - 1;
+			const double cut = ratio * static_cast<double>(half);
+			const int b0 = static_cast<int>(std::ceil(0.55 * cut));
+			const int b1 = static_cast<int>(std::floor(0.9 * cut));
+			const int a0 = static_cast<int>(std::ceil(1.15 * cut));
+			const int a1 = (std::min)(static_cast<int>(std::floor(0.97 * static_cast<double>(half))), a0 + (std::max)(4, b1 - b0));
+			if (a1 - a0 < 3 || b1 - b0 < 3 || b0 < 1 || a1 > half)
+				return false;
+
+			const double fBelow = std::sqrt(static_cast<double>(b0) * static_cast<double>(b1));
+			const double fAbove = std::sqrt(static_cast<double>(a0) * static_cast<double>(a1));
+			if (!(fBelow > 0.0) || !(fAbove > fBelow))
+				return false;
+			outExpectedNaturalDrop = -2.0 * std::log10(fAbove / fBelow);
+			return std::isfinite(outExpectedNaturalDrop);
+		}
+	}
+
+	bool PositiveDetailAboveNoRef(
+		const FrameReading& frame,
+		double ratio,
+		double detailMarginDecades,
+		double nativeFloorDecades)
+	{
+		double expectedNaturalDrop = 0.0;
+		if (!std::isfinite(detailMarginDecades) || detailMarginDecades < 0.0 ||
+			!std::isfinite(nativeFloorDecades) || nativeFloorDecades < 0.0 ||
+			!ExpectedNaturalDropDecades(frame, ratio, expectedNaturalDrop))
+		{
+			return false;
+		}
+
+		const double measuredFloor = MeasureTpdfTailFloor(frame, ratio);
+		DitherDetailAboveInfo dinfo;
+		(void)DitherAwareDetailAbove(frame, ratio, false, &dinfo, measuredFloor);
+		if (!dinfo.valid || dinfo.atDitherFloor || !dinfo.hasRealDetailAbove)
+			return false;
+
+		double level = 0.0;
+		const double rawD = DetailAbove(frame, ratio, &level);
+		if (std::isinf(rawD) || !std::isfinite(rawD) || !std::isfinite(level))
+			return false;
+		if (std::isfinite(frame.quantisationFloor) && level < frame.quantisationFloor + nativeFloorDecades)
+			return false;
+
+		return rawD >= expectedNaturalDrop - detailMarginDecades;
+	}
+
+	bool PositiveDetailAboveWithRef(
+		const FrameReading& frame,
+		double ratio,
+		double refDetail,
+		double detailMarginDecades,
+		double nativeFloorDecades)
+	{
+		double expectedNaturalDrop = 0.0;
+		if (std::isinf(refDetail) || !std::isfinite(refDetail) ||
+			!std::isfinite(detailMarginDecades) || detailMarginDecades < 0.0 ||
+			!std::isfinite(nativeFloorDecades) || nativeFloorDecades < 0.0 ||
+			!ExpectedNaturalDropDecades(frame, ratio, expectedNaturalDrop))
+		{
+			return false;
+		}
+		double level = 0.0;
+		const double rawD = DetailAbove(frame, ratio, &level);
+		if (std::isinf(rawD) || !std::isfinite(rawD) || !std::isfinite(level))
+			return false;
+		if (rawD < refDetail + detailMarginDecades)
+			return false;
+		if (rawD < expectedNaturalDrop - detailMarginDecades)
+			return false;
+		if (std::isfinite(frame.quantisationFloor) && level < frame.quantisationFloor + nativeFloorDecades)
+			return false;
+
+		const double measuredFloor = MeasureTpdfTailFloor(frame, ratio);
+		DitherDetailAboveInfo dinfo;
+		(void)DitherAwareDetailAbove(frame, ratio, false, &dinfo, measuredFloor);
+		return dinfo.valid && !dinfo.atDitherFloor && dinfo.hasRealDetailAbove;
 	}
 
 	double CoherenceAtRate(const FrameReading& frame, double ratio)
@@ -1105,6 +1463,7 @@ namespace SourceResolution
 		Discontinuity("reset");
 		cuts = 0;
 		moments = flashes = coveredSteps = 0;
+		ditherFloorStarved = 0;
 		lastCutSeconds = -1.0;
 		lastMomentSpan = 0.0;
 		discontinuities = 0;
@@ -1404,6 +1763,25 @@ namespace SourceResolution
 					++starved;
 					++floorStarved;
 					return;
+				}
+			}
+			// Stage S3 (EXP-8BIT SHOULD-2 / M8, default OFF): treat above-Nyquist power within lineGateFactor^2
+			// of max(uniform floor, measured white TPDF tail floor) as starved; never assume TPDF unconditionally.
+			if (settings.ditherFloorDetailAbove && inQuestion < 1.0)
+			{
+				const double measuredFloor = MeasureTpdfTailFloor(frame, inQuestion);
+				DitherDetailAboveInfo dinfo;
+				DitherAwareDetailAbove(frame, inQuestion, false, &dinfo, measuredFloor);
+				if (dinfo.valid && dinfo.atDitherFloor)
+				{
+					// SID fix M7 (guardrail 1): dropping native-reading frames leaves upscaled readings to dominate the window; with no
+					// calibrated native null for this statistic the frame is only counted (DitherFloorStarved) and stays in the window.
+					++ditherFloorStarved;
+					if (SourceIdentity::Chain::Gates::kDitherFloorNullCalibrated)
+					{
+						++starved;
+						return;
+					}
 				}
 			}
 			const double reference = inQuestion < 1.0 ? ReferenceDetail(inQuestion) : std::numeric_limits<double>::infinity();
