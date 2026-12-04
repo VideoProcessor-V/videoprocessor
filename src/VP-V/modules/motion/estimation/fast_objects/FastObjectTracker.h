@@ -191,9 +191,9 @@ namespace FastObjects
 		static uint32_t DormantIdleFramesFor(const Config& cfg, double dtSec);
 		// M9: The rate-independent Q4 luma heartbeat cadence in Dormant (derived from dormantHeartbeatSec & dt, clamped [2, 6]).
 		static uint32_t DormantHeartbeatFramesFor(const Config& cfg, double dtSec);
+		static constexpr uint32_t kMaxDormantScoutClusters = 8u;
 
 	private:
-		static constexpr uint32_t kMaxDormantScoutClusters = 8u;
 
 		struct StageADiagRecord
 		{

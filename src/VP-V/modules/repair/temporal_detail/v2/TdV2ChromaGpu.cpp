@@ -2,6 +2,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // Out-of-line chroma GLSL shaders and GPU chroma fusion implementations for TdV2ChromaGpu.h.
+//
+// TABLE OF CONTENTS (see temporal_detail/v2/README.md for preset matrix & calling guide):
+//   - ChromaShaders namespace:
+//       Tap caches, norm16 RG16/RGBA16 pack/unpack & sited coordinate helpers
+//       PASS C0          : Sited reduction of delivered YUV/RGB -> coded chroma grid (0 dispatches when native)
+//       PASS C1A         : Packed RG32F tight-LDS bicubic / SC-09 LDS bilinear warp
+//       PASS C1B/C1C     : Separable L/M/H split, SC-07 half-res L + full-res M/H, Branch-A coarse-only
+//       PASS C2A/C2EB/C2B: Parallel Cb+Cr Chan-Pebay stats, radix median EB prior, solve (skipped when SC-12 lean)
+//       PASS C3          : Coded-grid chroma blend + per-corner Huber + Parseval bound
+//       PASS C4/C4B/C5   : Fused Layer-4 TdGuardPort + smooth guard + LM-only + counter summary
+//   - ChromaGpuDetail namespace: BuildChromaArenaRequests, BuildChromaArenaRequestsForConfig (RG16 L + RGBA16 MH)
+//   - TdV2ChromaGpuEngine: lifecycle, ArenaRequestsForConfig, VRAM estimators, ProcessChromaGpu() orchestration
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -263,7 +275,7 @@ shared float td_ch_mvx[16];
 shared float td_ch_mvy[16];
 shared uint td_ch_mvok[16];
 shared int td_ch_mvcls[16];
-shared int td_ch_tbase[2];
+shared int td_ch_tbase[4];
 shared uint td_ch_lds_flags; // bit 0 = useLds, bit 1 = allSameMv
 
 vec2 td_ch_cur_fallback(ivec2 gq)
@@ -459,6 +471,7 @@ if (tid == 0)
 {
     uint ldsFl = 0u;
     int tbX = 0, tbY = 0;
+    int tW = 24, tH = 24;
     if (mvCacheOk && validRect && !useH && mvCount > 0)
     {
         bool allOk = true;
@@ -484,12 +497,25 @@ if (tid == 0)
             if (abs(cMinX) <= float(TD_CH_W) && abs(cMaxX) <= float(TD_CH_W) &&
                 abs(cMinY) <= float(TD_CH_H) && abs(cMaxY) <= float(TD_CH_H))
             {
+#if defined(TD_BILINEAR_WARP) && TD_BILINEAR_WARP
+                tbX = int(floor(float(baseX - cax0) + cMinX));
+                tbY = int(floor(float(baseY - cay0) + cMinY));
+                int tMaxX = int(floor(float(baseX + 15 - cax0) + cMaxX)) + 1;
+                int tMaxY = int(floor(float(baseY + 15 - cay0) + cMaxY)) + 1;
+#else
                 tbX = int(floor(float(baseX - cax0) + cMinX)) - 1;
                 tbY = int(floor(float(baseY - cay0) + cMinY)) - 1;
                 int tMaxX = int(floor(float(baseX + 15 - cax0) + cMaxX)) + 2;
                 int tMaxY = int(floor(float(baseY + 15 - cay0) + cMaxY)) + 2;
-                if ((tMaxX - tbX < 24) && (tMaxY - tbY < 24))
+#endif
+                int reqW = tMaxX - tbX + 1;
+                int reqH = tMaxY - tbY + 1;
+                if (reqW > 0 && reqW <= 24 && reqH > 0 && reqH <= 24)
+                {
+                    tW = reqW;
+                    tH = reqH;
                     ldsFl |= 1u;
+                }
             }
             if (allSame)
                 ldsFl |= 2u;
@@ -497,6 +523,8 @@ if (tid == 0)
     }
     td_ch_tbase[0] = tbX;
     td_ch_tbase[1] = tbY;
+    td_ch_tbase[2] = tW;
+    td_ch_tbase[3] = tH;
     td_ch_lds_flags = ldsFl;
     td_ch_any_bad = 0u;
 }
@@ -508,12 +536,15 @@ bool useLds = (ldsFlags & 1u) != 0u;
 bool allSameMv = (ldsFlags & 2u) != 0u;
 int tileBaseX = td_ch_tbase[0];
 int tileBaseY = td_ch_tbase[1];
+int tileW = td_ch_tbase[2];
+int tileH = td_ch_tbase[3];
 if (useLds)
 {
-    for (int idx = tid; idx < 576; idx += 256)
+    int tileN = tileW * tileH;
+    for (int idx = tid; idx < tileN; idx += 256)
     {
-        int ty = idx / 24;
-        int tx = idx - ty * 24;
+        int ty = idx / tileW;
+        int tx = idx - ty * tileW;
         bool bad = false;
         td_ch_sh_uv[ty][tx] = td_ch_fetch_active(ivec2(tileBaseX + tx, tileBaseY + ty), cActive, bad);
         if (bad)
@@ -574,7 +605,7 @@ else
 int extraBad = 0;
 int selfRx = (p.x - cax0) - tileBaseX;
 int selfRy = (p.y - cay0) - tileBaseY;
-if (!(ldsClean && selfRx >= 0 && selfRx < 24 && selfRy >= 0 && selfRy < 24))
+if (!(ldsClean && selfRx >= 0 && selfRx < tileW && selfRy >= 0 && selfRy < tileH))
 {
     vec2 selfRef = texelFetch(ref_uv, p, 0).xy;
     extraBad = (td_is_bad(selfRef.x) || td_is_bad(selfRef.y)) ? 4 : 0;
@@ -706,7 +737,7 @@ if (ldsClean &&
     ldsI0 = ivec2(floor(sLocal));
     ldsRx = (ldsI0.x - 1) - tileBaseX;
     ldsRy = (ldsI0.y - 1) - tileBaseY;
-    ldsInBounds = (ldsRx >= 0 && ldsRx + 3 < 24 && ldsRy >= 0 && ldsRy + 3 < 24);
+    ldsInBounds = (ldsRx >= 0 && ldsRx + 3 < tileW && ldsRy >= 0 && ldsRy + 3 < tileH);
 }
 #endif
 if (ldsInBounds)
@@ -727,6 +758,45 @@ if (ldsInBounds)
     {
         outUv = acc;
         outFlags = 1;
+    }
+}
+else if (ldsClean &&
+         sLocal.x >= 0.0 && sLocal.y >= 0.0 &&
+         sLocal.x <= float(sz.x - 1) && sLocal.y <= float(sz.y - 1))
+{
+    vec2 cl = clamp(sLocal, vec2(0.0), vec2(float(sz.x - 1), float(sz.y - 1)));
+    ivec2 i0 = ivec2(floor(cl));
+    ivec2 i1 = min(sz - ivec2(1), i0 + ivec2(1));
+    int r0x = i0.x - tileBaseX;
+    int r0y = i0.y - tileBaseY;
+    int r1x = i1.x - tileBaseX;
+    int r1y = i1.y - tileBaseY;
+    if (r0x >= 0 && r1x < tileW && r0y >= 0 && r1y < tileH)
+    {
+        vec2 f = cl - vec2(i0);
+        vec2 v00 = td_ch_sh_uv[r0y][r0x];
+        vec2 v10 = td_ch_sh_uv[r0y][r1x];
+        vec2 v01 = td_ch_sh_uv[r1y][r0x];
+        vec2 v11 = td_ch_sh_uv[r1y][r1x];
+        vec2 top = v00 + (v10 - v00) * f.x;
+        vec2 bot = v01 + (v11 - v01) * f.x;
+        vec2 bv = top * (1.0 - f.y) + bot * f.y;
+        bool isBorder = !(sLocal.x >= 1.0 && sLocal.y >= 1.0 && sLocal.x < float(sz.x) - 2.0 && sLocal.y < float(sz.y) - 2.0);
+        int bBit = isBorder ? 2 : 0;
+        if (td_is_bad(bv.x) || td_is_bad(bv.y))
+        {
+            outUv = td_ch_cur_fallback(p);
+            outFlags = bBit | 4;
+        }
+        else
+        {
+            outUv = bv;
+            outFlags = bBit | 1;
+        }
+    }
+    else
+    {
+        td_ch_bicubic_direct(sLocal, cActive, p, outUv, outFlags);
     }
 }
 else
@@ -4774,7 +4844,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 
 		std::vector<VpSkeleton::ArenaRequest> BuildChromaArenaRequestsForConfig(
 			int lumaW, int lumaH, ChromaSubsampling codedSubsampling, const Config& cfg,
-			bool includeReduceScratch, bool coarseOnly)
+			bool includeReduceScratch, bool coarseOnly,
+			bool allowNorm16L, bool allowNorm16Mh)
 		{
 			std::vector<VpSkeleton::ArenaRequest> reqs;
 			if (lumaW <= 0 || lumaH <= 0)
@@ -4792,8 +4863,10 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			const uint32_t ucHalfH = static_cast<uint32_t>(cHalfH);
 
 			const bool halfChromaL = (!coarseOnly && cfg.preset == Preset::RealTime && cfg.enableHalfResChromaL);
-			const bool norm16L = (!coarseOnly && ShouldUseNorm16Bands(cfg));
+			const bool norm16L = (!coarseOnly && ShouldUseNorm16Bands(cfg) && allowNorm16L);
+			const bool norm16Mh = (norm16L && allowNorm16Mh);
 			const VpSkeleton::TexFormat lFmt = norm16L ? VpSkeleton::TexFormat::RG16 : VpSkeleton::TexFormat::RG32F;
+			const VpSkeleton::TexFormat mhFmt = norm16Mh ? VpSkeleton::TexFormat::RGBA16 : VpSkeleton::TexFormat::RGBA32F;
 
 			auto pushOrMergeReq = [&](uint32_t rw, uint32_t rh, VpSkeleton::TexFormat fmt, uint8_t count)
 			{
@@ -4822,8 +4895,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				pushOrMergeReq(ucHalfW, ucHalfH, lFmt, 5u);
 			else
 				pushOrMergeReq(ucW, ucH, lFmt, 4u);
-			// Coded-grid RGBA32F (5 — dead bandTmpCr eliminated, freeing 33-133 MiB!): curMH, refMH[0..2], bandTmpCb
-			pushOrMergeReq(ucW, ucH, VpSkeleton::TexFormat::RGBA32F, 5u);
+			// Coded-grid MH + bandTmpCb (5): RGBA16 UNORM when SC-06 norm16 is active (50% less VRAM & BW!), else RGBA32F.
+			pushOrMergeReq(ucW, ucH, mhFmt, 5u);
 			// Coded-grid R16 (2): refFlags[0..1]
 			pushOrMergeReq(ucW, ucH, VpSkeleton::TexFormat::R16, 2u);
 			// Cell-grid 3*cw x ch RGBA32F (5): motionGate, weightsCb, weightsCr, diagCb, diagCr
@@ -5138,7 +5211,10 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		const bool coarseOnly = (gridStatus == ChromaGridStatus::Unidentified);
 		const ChromaSubsampling effCodedSub = coarseOnly ? delivSub : codedSubsampling;
 		const bool needReduce = (deliveredFormat == DeliveredChromaFormat::Rgb444) || (effCodedSub != delivSub);
-		return ChromaGpuDetail::BuildChromaArenaRequestsForConfig(lumaW, lumaH, effCodedSub, cfg, needReduce, coarseOnly);
+		const bool allowNorm16L = (VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG16) != nullptr);
+		const bool allowNorm16Mh = allowNorm16L && (VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RGBA16) != nullptr);
+		return ChromaGpuDetail::BuildChromaArenaRequestsForConfig(
+			lumaW, lumaH, effCodedSub, cfg, needReduce, coarseOnly, allowNorm16L, allowNorm16Mh);
 	}
 
 	uint64_t TdV2ChromaGpuEngine::EstimatedScratchVramBytesForConfig(
@@ -5796,9 +5872,15 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			const uint32_t ulH = static_cast<uint32_t>(lTexH);
 			const uint32_t ucw = static_cast<uint32_t>(cw);
 			const uint32_t uch = static_cast<uint32_t>(ch);
+			const pl_fmt fmtRGBA16Arena = norm16ChromaL
+				? VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RGBA16)
+				: nullptr;
+			const VpSkeleton::TexFormat texFmtChromaMH = (norm16ChromaL && fmtRGBA16Arena != nullptr)
+				? VpSkeleton::TexFormat::RGBA16
+				: VpSkeleton::TexFormat::RGBA32F;
 			const VpSkeleton::TexShape shRG{ ucW, ucH, VpSkeleton::TexFormat::RG32F };
 			const VpSkeleton::TexShape shChL{ ulW, ulH, texFmtChromaL };
-			const VpSkeleton::TexShape shRGBA{ ucW, ucH, VpSkeleton::TexFormat::RGBA32F };
+			const VpSkeleton::TexShape shRGBA{ ucW, ucH, texFmtChromaMH };
 			const VpSkeleton::TexShape shR16{ ucW, ucH, VpSkeleton::TexFormat::R16 };
 			const VpSkeleton::TexShape shCell3RGBA{ 3u * ucw, uch, VpSkeleton::TexFormat::RGBA32F };
 			const VpSkeleton::TexShape shCellStats{ 3u * ucw, 3u * uch, VpSkeleton::TexFormat::RGBA32F };
@@ -6440,7 +6522,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::DefineInt("TD_CLS_CAMERA", static_cast<int>(RegionMotionClass::Camera)) +
 				Shaders::kCoreHelpers + ChromaShaders::kSitedCoordHelpers + ChromaShaders::kPassChromaWarpHeader;
 		}
-		const size_t shChWarp = (24u * 25u * 2u + 64u + 5u) * sizeof(float);
+		const size_t shChWarp = (24u * 25u * 2u + 64u + 7u) * sizeof(float);
 		int curFlagsSlot = 0;
 		for (int k = K - 1; k >= 0; --k)
 		{

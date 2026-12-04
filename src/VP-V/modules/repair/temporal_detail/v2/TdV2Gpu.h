@@ -1168,6 +1168,7 @@ namespace Gpu
 			std::string refBandHdrHTrack;
 			std::string refBandHdrV;
 			std::string rtCurFineHdr;
+			std::string rtCurFineHdrWarped;
 			std::string rtCurFineHdrTrack;
 			std::string rtHalf2DHdr;
 			std::array<std::string, 2> memoHdr;

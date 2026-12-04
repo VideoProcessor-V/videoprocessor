@@ -24,6 +24,7 @@ uint32_t BytesPerTexel(TexFormat f)
     case TexFormat::R8: return 1;  // PRECISION-OK 119#17a: byte-size table row, exact for the R8 format
     case TexFormat::R16: return 2;
     case TexFormat::RG16: return 4;
+    case TexFormat::RGBA16: return 8;
     case TexFormat::R16F: return 2;  // PRECISION-OK 119#17a: byte-size table row, exact for 1 channel x 2 bytes (16F)
     case TexFormat::RG16F: return 4;  // PRECISION-OK 119#17a: byte-size table row, exact for 2 channels x 2 bytes (16F)
     case TexFormat::RGBA16F: return 8;  // PRECISION-OK 119#17a: byte-size table row, exact for 4 channels x 2 bytes (16F)
@@ -40,6 +41,7 @@ const char* Token(TexFormat f)
     case TexFormat::R8: return "r8";  // PRECISION-OK 119#17a: format token name, no conversion
     case TexFormat::R16: return "r16";
     case TexFormat::RG16: return "rg16";
+    case TexFormat::RGBA16: return "rgba16";
     case TexFormat::R16F: return "r16f";  // PRECISION-OK 119#17a: format token name, no conversion
     case TexFormat::RG16F: return "rg16f";  // PRECISION-OK 119#17a: format token name, no conversion
     case TexFormat::RGBA16F: return "rgba16f";  // PRECISION-OK 119#17a: format token name, no conversion

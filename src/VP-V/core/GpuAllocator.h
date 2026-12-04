@@ -39,7 +39,7 @@ namespace VpSkeleton {
 
 // ---- texture formats and shapes ----
 
-enum class TexFormat : uint8_t { R8, R16, RG16, R16F, RG16F, RGBA16F, R32F, RG32F, RGBA32F };  // PRECISION-OK 119#17a: format enum vocabulary; names every depth up to 32F, narrows nothing
+enum class TexFormat : uint8_t { R8, R16, RG16, R16F, RG16F, RGBA16F, R32F, RG32F, RGBA32F, RGBA16 };  // PRECISION-OK 119#17a: format enum vocabulary; names every depth up to 32F, narrows nothing
 
 uint32_t BytesPerTexel(TexFormat f);
 

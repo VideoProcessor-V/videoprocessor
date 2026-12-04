@@ -28,6 +28,7 @@ struct PlTexBackend {
         case TexFormat::R8: return pl_find_fmt(gpu, PL_FMT_UNORM, 1, 8, 8, caps);  // PRECISION-OK 119#17a: format lookup: the requested R8 maps to an 8-bit unorm pl_fmt, 1:1, no substitution
         case TexFormat::R16: return pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16, caps);
         case TexFormat::RG16: return pl_find_fmt(gpu, PL_FMT_UNORM, 2, 16, 16, caps);
+        case TexFormat::RGBA16: return pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16, caps);
         case TexFormat::R16F: return pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 16, 16, caps);  // PRECISION-OK 119#17a: format lookup: R16F maps to a 16-bit float pl_fmt, 1:1; no narrowing of a wider request
         case TexFormat::RG16F: return pl_find_fmt(gpu, PL_FMT_FLOAT, 2, 16, 16, caps);  // PRECISION-OK 119#17a: format lookup: RG16F maps to a 16-bit float pl_fmt, 1:1; no narrowing of a wider request
         case TexFormat::RGBA16F: return pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 16, caps);  // PRECISION-OK 119#17a: format lookup: RGBA16F maps to a 16-bit float pl_fmt, 1:1; no narrowing of a wider request
@@ -61,6 +62,7 @@ struct PlTexBackend {
             if (d == 8 && n == 1) *out = TexFormat::R8;  // PRECISION-OK 119#17a: reverse lookup of the exact depth, 1:1, no narrowing
             else if (d == 16 && n == 1) *out = TexFormat::R16;
             else if (d == 16 && n == 2) *out = TexFormat::RG16;
+            else if (d == 16 && n == 4) *out = TexFormat::RGBA16;
             else return false;
             return true;
         }

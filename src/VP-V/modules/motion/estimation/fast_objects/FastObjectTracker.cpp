@@ -513,19 +513,22 @@ namespace FastObjects
 				{
 					if (cur.fromP7)
 					{
-						// Busy-scene P7 wake: require observed displacement to agree within 60 deg (cos >= kP8AngleSplitCos = 0.5)
-						// with the cluster's own P7 optical-flow residual velocity (rejects uncorrelated crowd/clutter outliers).
+						// Busy-scene P7 wake: require observed displacement to agree with the cluster's own P7 optical-flow
+						// residual velocity in BOTH direction (within 60 deg, cos >= kP8AngleSplitCos = 0.5) AND speed magnitude
+						// (within [0.5, 2.0]x of |resV|, rejecting cross-cluster hops between unrelated slow outliers).
 						const double curVx = static_cast<double>(cur.resVx);
 						const double curVy = static_cast<double>(cur.resVy);
 						const double curSpd = std::hypot(curVx, curVy);
-						if (!(curSpd > 0.0) || (dx * curVx + dy * curVy) < kP8AngleSplitCos * dist * curSpd)
+						if (!(curSpd > 0.0) || (dx * curVx + dy * curVy) < kP8AngleSplitCos * dist * curSpd ||
+							dist < 0.5 * curSpd || dist > 2.0 * curSpd)
 							continue;
 						if (prev.fromP7)
 						{
 							const double prevVx = static_cast<double>(prev.resVx);
 							const double prevVy = static_cast<double>(prev.resVy);
 							const double prevSpd = std::hypot(prevVx, prevVy);
-							if (!(prevSpd > 0.0) || (dx * prevVx + dy * prevVy) < kP8AngleSplitCos * dist * prevSpd)
+							if (!(prevSpd > 0.0) || (dx * prevVx + dy * prevVy) < kP8AngleSplitCos * dist * prevSpd ||
+								dist < 0.5 * prevSpd || dist > 2.0 * prevSpd)
 								continue;
 						}
 					}
@@ -584,16 +587,19 @@ namespace FastObjects
 			}
 			if (b.overlapsOverlay || b.overlapsWater)
 				continue;
-			// Ball-like compactness gate (existing derived constants: kLargeBallMinCircularity = 0.5, kIsolatedWakeSigma = 6.0):
-			// exclude irregular player limb/body arcs while keeping compact balls and high-SNR motion-blur streaks.
-			const bool compactOrStrongStreak =
-				(b.circularity >= static_cast<float>(kLargeBallMinCircularity)) ||
-				(b.streakLenPx > b.radiusPx && b.peakSnr >= static_cast<float>(kIsolatedWakeSigma));
-			if (!compactOrStrongStreak)
-				continue;
 			// Separate open-air / P8-split balls from moving-player residual fragments attached to large P8 Object regions.
 			if (b.nearLargeObject && !b.recoveredFromP8Split)
 				continue;
+			// Count moderately blurred open-air bright blobs (>= 0.5 * kLargeBallMinCircularity = 0.25, excluding thin
+			// limb sticks < 0.25) toward the bright clutter-storm count so motion-blurred confetti storms cannot disguise
+			// themselves as 1-2 isolated balls while only compact (>= kLargeBallMinCircularity) balls can trigger wake.
+			if (b.circularity < static_cast<float>(kLargeBallMinCircularity))
+			{
+				if (b.circularity >= static_cast<float>(0.5 * kLargeBallMinCircularity) &&
+					b.peakSnr >= static_cast<float>(kIsolatedWakeSigma))
+					++outStrongBallCount;
+				continue;
+			}
 
 			++outBallCandCount;
 			if (b.peakSnr >= static_cast<float>(kIsolatedWakeSigma))
@@ -667,9 +673,10 @@ namespace FastObjects
 	{
 		if (candCount == 0u || ballCandCount == 0u)
 			return false;
-		// Dense bright clutter-storm guard (kMaxDormantScoutClusters = 8 strong compact blobs simultaneously):
-		// chaotic crowd-pan / confetti / sparks stay asleep rather than waking on random coincidences.
-		if (strongBallCount > kMaxDormantScoutClusters)
+		// Dense bright clutter-storm guard (half of kMaxDormantScoutClusters = 4 strong compact open-air blobs simultaneously):
+		// chaotic crowd-pan / confetti / sparks stay asleep rather than waking on random coincidences, while busy sports
+		// scenes (20+ filtered player/limb fragments + 1..4 real compact balls) wake cleanly.
+		if (strongBallCount > (kMaxDormantScoutClusters / 2u))
 			return false;
 		// (a) Isolated strong ball candidate (1-2 strong >= 6-sigma compact ball candidates within scout capacity).
 		const bool isolatedStrong = (strongBallCount >= 1u && strongBallCount <= 2u &&
@@ -869,13 +876,9 @@ namespace FastObjects
 		const uint32_t idleFrames = DormantIdleFramesFor(cfg, in.dtFromPrevSec);
 		const bool budgetDormant = (budgetTier_ == SchedulerMode::Dormant);
 		const bool hasLockedTracks = trajectory_.HasConfirmedOrCoastingTracks();
-		const bool holdTentative = !hasLockedTracks &&
-			tentativeHoldFrames_ < kDormantIdleFrames &&
-			trajectory_.HasPromisingTentativeTrack();
-		const bool keepActive = hasLockedTracks || holdTentative;
 		const bool wantDormant = budgetDormant ||
-			(cfg.enableDormantScheduler && currentMode_ == SchedulerMode::Dormant && !keepActive) ||
-			(cfg.enableDormantScheduler && idleFrames > 0u && quietFrames_ >= idleFrames && !keepActive);
+			(cfg.enableDormantScheduler && currentMode_ == SchedulerMode::Dormant && !hasLockedTracks) ||
+			(cfg.enableDormantScheduler && idleFrames > 0u && quietFrames_ >= idleFrames && !hasLockedTracks);
 
 		if (wantDormant)
 		{
@@ -1244,13 +1247,9 @@ namespace FastObjects
 		const uint32_t idleFrames = DormantIdleFramesFor(cfg, in.dtFromPrevSec);
 		const bool budgetDormant = (budgetTier_ == SchedulerMode::Dormant);
 		const bool hasLockedTracks = trajectory_.HasConfirmedOrCoastingTracks();
-		const bool holdTentative = !hasLockedTracks &&
-			tentativeHoldFrames_ < kDormantIdleFrames &&
-			trajectory_.HasPromisingTentativeTrack();
-		const bool keepActive = hasLockedTracks || holdTentative;
 		const bool wantDormant = budgetDormant ||
-			(cfg.enableDormantScheduler && currentMode_ == SchedulerMode::Dormant && !keepActive) ||
-			(cfg.enableDormantScheduler && idleFrames > 0u && quietFrames_ >= idleFrames && !keepActive);
+			(cfg.enableDormantScheduler && currentMode_ == SchedulerMode::Dormant && !hasLockedTracks) ||
+			(cfg.enableDormantScheduler && idleFrames > 0u && quietFrames_ >= idleFrames && !hasLockedTracks);
 		outWasDormant = wantDormant;
 		if (!wantDormant && currentMode_ == SchedulerMode::Dormant)
 			currentMode_ = activeTier;
@@ -1801,6 +1800,19 @@ namespace FastObjects
 			ClearDormantScoutPrev();
 		}
 
+		uint32_t activeStrongBallBlobs = 0u;
+		for (uint32_t i = 0u; i < stageA.blobCount; ++i)
+		{
+			const BlobCandidate& b = stageA.blobs[i];
+			if (b.overlapsOverlay || b.overlapsWater)
+				continue;
+			if (b.nearLargeObject && !b.recoveredFromP8Split)
+				continue;
+			if (b.circularity < static_cast<float>(0.5 * kLargeBallMinCircularity))
+				continue;
+			if (b.peakSnr >= static_cast<float>(kIsolatedWakeSigma))
+				++activeStrongBallBlobs;
+		}
 		if (justWokeFromScout || trajectory_.HasConfirmedOrCoastingTracks())
 		{
 			quietFrames_ = 0;
@@ -1808,10 +1820,12 @@ namespace FastObjects
 			dormantTick_ = 0;
 			currentMode_ = activeTier;
 		}
-		else if (tentativeHoldFrames_ < kDormantIdleFrames && trajectory_.HasPromisingTentativeTrack())
+		else if (!stageA.clutterOverflow && activeStrongBallBlobs >= 1u &&
+			activeStrongBallBlobs <= (kMaxDormantScoutClusters / 2u) &&
+			tentativeHoldFrames_ < kDormantIdleFrames && trajectory_.HasPromisingTentativeTrack())
 		{
 			// Keep Active awake cleanly while a strong multi-frame tentative track is completing Stage B confirmation
-			// (bounded by kDormantIdleFrames so non-confirming clutter can never hold Active indefinitely).
+			// (bounded by kDormantIdleFrames and gated by the same bright clutter-storm ceiling as Dormant wake).
 			++tentativeHoldFrames_;
 			dormantTick_ = 0;
 			currentMode_ = activeTier;

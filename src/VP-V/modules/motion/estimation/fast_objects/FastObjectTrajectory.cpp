@@ -1513,11 +1513,10 @@ namespace FastObjects
 			const BlobCandidate& pb = prev.blob;
 			if (cb.overlapsOverlay || cb.overlapsWater || pb.overlapsOverlay || pb.overlapsWater)
 				continue;
-			const bool curCompact = (cb.circularity >= static_cast<float>(kLargeBallMinCircularity)) ||
-				(cb.streakLenPx > cb.radiusPx && cb.peakSnr >= static_cast<float>(kIsolatedWakeSigma));
-			const bool prevCompact = (pb.circularity >= static_cast<float>(kLargeBallMinCircularity)) ||
-				(pb.streakLenPx > pb.radiusPx && pb.peakSnr >= static_cast<float>(kIsolatedWakeSigma));
-			if (!curCompact || !prevCompact)
+			if ((cb.nearLargeObject && !cb.recoveredFromP8Split) || (pb.nearLargeObject && !pb.recoveredFromP8Split))
+				continue;
+			if (cb.circularity < static_cast<float>(kLargeBallMinCircularity) ||
+				pb.circularity < static_cast<float>(kLargeBallMinCircularity))
 				continue;
 			const bool strongSnr = (cb.peakSnr >= static_cast<float>(kIsolatedWakeSigma) &&
 				pb.peakSnr >= static_cast<float>(kIsolatedWakeSigma));
@@ -2679,24 +2678,44 @@ namespace FastObjects
 		}
 
 		// Spawn tentative tracks for unassociated blobs (filtered by Clutter-Hotspot Auto-Mask).
-		// Pass 0 prioritizes compact open-air / P8-split ball-like candidates before nearLargeObject / low-circularity /
-		// masked clutter blobs (Pass 1) so moving players cannot starve the ball out of the live-track birth cap.
+		// Pass 0 prioritizes high-SNR (>= kIsolatedWakeSigma) compact open-air / P8-split ball candidates before
+		// weak clutter / nearLargeObject / low-circularity player fragments (Pass 1) so moving players cannot starve
+		// the ball out of the live-track birth cap while weak clutter retains natural intSnr ordering.
 		auto isBallLikeBirth = [](const BlobCandidate& b) -> bool
 		{
 			if (b.overlapsOverlay || b.overlapsWater)
 				return false;
 			if (b.nearLargeObject && !b.recoveredFromP8Split)
 				return false;
-			return (b.circularity >= static_cast<float>(kLargeBallMinCircularity)) ||
-				(b.streakLenPx > b.radiusPx && b.peakSnr >= static_cast<float>(kIsolatedWakeSigma));
+			return (b.circularity >= static_cast<float>(kLargeBallMinCircularity)) &&
+				(b.peakSnr >= static_cast<float>(kIsolatedWakeSigma));
 		};
+
+		// Count unassociated ball-like candidates first: promote compact open-air / P8-split balls ahead of
+		// nearLargeObject / low-circularity player fragments ONLY when <= 4 ball-like candidates are present
+		// (real sports scenes have 1-4 balls amidst many player fragments; dense > 4 compact-speck confetti
+		// storms retain natural descending intSnr ordering without promoting arbitrary clutter specks).
+		uint32_t unassocBallLikeCount = 0u;
+		uint32_t openAirNonThinStormCount = 0u;
+		for (uint32_t k = 0; k < blobCount; ++k)
+		{
+			const BlobCandidate& bk = curObs.blobs[k];
+			if (!bk.overlapsOverlay && !bk.overlapsWater && (!bk.nearLargeObject || bk.recoveredFromP8Split) &&
+				bk.circularity >= static_cast<float>(0.5 * kLargeBallMinCircularity) &&
+				bk.peakSnr >= static_cast<float>(kIsolatedWakeSigma))
+				++openAirNonThinStormCount;
+			if (!blobUsed[k] && isBallLikeBirth(bk))
+				++unassocBallLikeCount;
+		}
+		const bool prioritizeBalls = (unassocBallLikeCount >= 1u && openAirNonThinStormCount <= 4u);
 
 		uint32_t suppressed = 0;
 		const uint32_t capTracks = std::min(std::max(cfg.maxTracks, 1u), kMaxTracksHardCap);   // VPV-FALLBACK none: config clamp; refused births are counted (birthsRefusedCap)
 		const uint32_t liveBirthCap = std::min(kMaxTracksHardCap, capTracks * 2u);
 		bool birthCapHit = false;
 		// Reserve internal slots up to kMaxTracksHardCap so tentative seeds do not starve valid tracks.
-		for (int pass = 0; pass < 2 && !birthCapHit; ++pass)
+		const int numPasses = prioritizeBalls ? 2 : 1;
+		for (int pass = 0; pass < numPasses && !birthCapHit; ++pass)
 		{
 			const bool wantBallLike = (pass == 0);
 			for (uint32_t k = 0; k < blobCount; ++k)
@@ -2704,7 +2723,7 @@ namespace FastObjects
 				if (blobUsed[k])
 					continue;
 				const BlobCandidate& b = curObs.blobs[k];
-				if (isBallLikeBirth(b) != wantBallLike)
+				if (prioritizeBalls && (isBallLikeBirth(b) != wantBallLike))
 					continue;
 				if (cfg.enableHotspotAutoMask && IsHotspotSuppressed(b.cx, b.cy, curObs.picture))
 				{

@@ -350,7 +350,8 @@ namespace Gpu
 		// and SC-06 RG16 norm16 L when enabled in RealTime; M & H stay 100% full coded resolution!).
 		std::vector<VpSkeleton::ArenaRequest> BuildChromaArenaRequestsForConfig(
 			int lumaW, int lumaH, ChromaSubsampling codedSubsampling, const Config& cfg,
-			bool includeReduceScratch = true, bool coarseOnly = false);
+			bool includeReduceScratch = true, bool coarseOnly = false,
+			bool allowNorm16L = true, bool allowNorm16Mh = true);
 	} // namespace ChromaGpuDetail
 
 	// ---- Modular Fused RG32F GPU Coded-Grid Chroma Fusion Engine (SOTA #3) ----
