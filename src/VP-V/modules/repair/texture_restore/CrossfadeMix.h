@@ -1,5 +1,7 @@
 #pragma once
 
+#include <VP-V/core/vprenderer/FeatureTextureIdle.h>
+
 #include <libplacebo/renderer.h>
 
 #include <cstddef>
@@ -54,6 +56,13 @@ namespace CrossfadeMix
 		// `hooks` with the mix hook inserted at MixInsertIndex.
 		std::vector<const pl_hook*> WithMix(const pl_hook* const* hooks, int count, const pl_hook* lateRestore, double weight);
 		bool Captured() const { return captured != nullptr && capturedValid; }
+		bool HasTextures() const { return scratch != nullptr || captured != nullptr || mixedTex != nullptr; }
+		void DiscardCaptured() { capturedValid = false; }
+		void ConfigureIdle(const FeatureTextureIdle::Settings& settings);
+		bool TickIdle(pl_gpu gpu, bool active, double nowSeconds, bool memoryPressure = false);
+		uint64_t IdleReleases() const { return idleReleaser.Releases(); }
+		uint64_t IdleThrashBackoffs() const { return idleReleaser.ThrashBackoffs(); }
+		double IdleSeconds() const { return idleReleaser.IdleSeconds(); }
 		unsigned long long Mixed() const { return mixed; }
 		unsigned long long Failures() const { return failures; }
 		void Release(pl_gpu gpu);
@@ -73,5 +82,6 @@ namespace CrossfadeMix
 		bool capturedValid = false;
 		float weight = 1.0f;
 		unsigned long long mixed = 0, failures = 0;
+		FeatureTextureIdle::Releaser idleReleaser;
 	};
 }

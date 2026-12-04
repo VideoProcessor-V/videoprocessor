@@ -61,6 +61,143 @@ namespace SourceRebase
 
 	namespace
 	{
+		// Kernel inverse supports up to 80 taps (Lanczos-4, KernelInverse.cpp).
+		// Tile geometry is derived directly from kMaxTaps and D3D11 CS 5.0's 32 KB (32,768 B)
+		// shared-memory ceiling for 16-byte vec4 texels (#822).
+		constexpr int kMaxTaps = 80;
+		constexpr size_t kD3D11MaxShmemBytes = 32768;
+		constexpr size_t kVec4Bytes = 4 * sizeof(float);
+
+		constexpr int kHorizTileW = 64;
+		constexpr int kHorizTileH = 4;
+		constexpr int kHorizSpan = 2 * (kHorizTileW - 1) + kMaxTaps;
+		constexpr size_t kHorizShmemBytes = static_cast<size_t>(kHorizTileH) * kHorizSpan * kVec4Bytes;
+
+		constexpr int kVertCols = 8;
+		constexpr int kVertGroupH = 32;
+		constexpr int kVertRows64 = 64;
+		constexpr int kVertSpan64 = 2 * (kVertRows64 - 1) + kMaxTaps;
+		constexpr size_t kVertShmem64Bytes = static_cast<size_t>(kVertSpan64) * kVertCols * kVec4Bytes;
+
+		constexpr int kVertRows32 = 32;
+		constexpr int kVertSpan32 = 2 * (kVertRows32 - 1) + kMaxTaps;
+		constexpr size_t kVertShmem32Bytes = static_cast<size_t>(kVertSpan32) * kVertCols * kVec4Bytes;
+
+		static_assert(kHorizSpan == 206, "SR_HSPAN must equal 2 * (SR_TW - 1) + kMaxTaps");
+		static_assert(kHorizShmemBytes == 13184 && kHorizShmemBytes <= kD3D11MaxShmemBytes,
+			"Horizontal kernel inverse shared memory exceeds D3D11 CS 5.0 32 KB limit");
+		static_assert(kVertSpan64 == 206, "SR_VSPAN64 must equal 2 * (SR_TR64 - 1) + kMaxTaps");
+		static_assert(kVertShmem64Bytes == 26368 && kVertShmem64Bytes <= kD3D11MaxShmemBytes,
+			"Vertical 64-row kernel inverse shared memory exceeds D3D11 CS 5.0 32 KB limit");
+		static_assert(kVertSpan32 == 142, "SR_VSPAN32 must equal 2 * (SR_TR32 - 1) + kMaxTaps");
+		static_assert(kVertShmem32Bytes == 18176 && kVertShmem32Bytes <= kD3D11MaxShmemBytes,
+			"Vertical 32-row kernel inverse shared memory exceeds D3D11 CS 5.0 32 KB limit");
+
+		// Shared-memory horizontal kernel inverse: 64x4 tile (256 threads), 13,184 B shmem.
+		// Cooperative load of 2*(64-1)+taps <= 206 clamped texels per row; exact t=0..taps-1 order, zero inner-loop branches.
+		const char* const INVERSE_H_HEADER = R"GLSL(
+#define SR_TW 64
+#define SR_TH 4
+#define SR_HSPAN 206
+shared vec4 sr_h[SR_TH * SR_HSPAN];
+)GLSL";
+
+		const char* const INVERSE_H_BODY = R"GLSL(
+ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(SR_TW, SR_TH);
+ivec2 size = imageSize(dst);
+ivec2 last = textureSize(src, 0) - ivec2(1);
+int loadSpan = 2 * (SR_TW - 1) + taps;
+int rowBase = lid.y * SR_HSPAN;
+int sy = min(org.y + lid.y, last.y);
+int x0 = 2 * org.x + first;
+for (int k = lid.x; k < loadSpan; k += SR_TW) {
+    sr_h[rowBase + k] = texelFetch(src, ivec2(clamp(x0 + k, 0, last.x), sy), 0);
+}
+barrier();
+ivec2 p = org + lid;
+if (p.x < size.x && p.y < size.y) {
+    vec4 acc = vec4(0.0);
+    int base = rowBase + 2 * lid.x;
+    for (int t = 0; t < taps; t++) {
+        acc += weights[t] * sr_h[base + t];
+    }
+    imageStore(dst, p, acc);
+}
+)GLSL";
+
+		// Shared-memory vertical kernel inverse Tier 1: 8x64 output tile (8x32 = 256 threads, 2 outputs/thread),
+		// 26,368 B shmem (< 32 KB D3D11 CS 5.0 limit); exact t=0..taps-1 order, zero inner-loop branches.
+		const char* const INVERSE_V64_HEADER = R"GLSL(
+#define SR_TC 8
+#define SR_TR64 64
+#define SR_VG 32
+#define SR_VSPAN64 206
+shared vec4 sr_v[SR_VSPAN64 * SR_TC];
+)GLSL";
+
+		const char* const INVERSE_V64_BODY = R"GLSL(
+ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(SR_TC, SR_TR64);
+ivec2 size = imageSize(dst);
+ivec2 last = textureSize(src, 0) - ivec2(1);
+int loadSpan = 2 * (SR_TR64 - 1) + taps;
+int sx = min(org.x + lid.x, last.x);
+int y0 = 2 * org.y + first;
+for (int k = lid.y; k < loadSpan; k += SR_VG) {
+    sr_v[k * SR_TC + lid.x] = texelFetch(src, ivec2(sx, clamp(y0 + k, 0, last.y)), 0);
+}
+barrier();
+int px = org.x + lid.x;
+if (px < size.x) {
+    for (int r = 0; r < 2; r++) {
+        int ly = lid.y + r * SR_VG;
+        int py = org.y + ly;
+        if (py < size.y) {
+            vec4 acc = vec4(0.0);
+            int base = 2 * ly;
+            for (int t = 0; t < taps; t++) {
+                acc += weights[t] * sr_v[(base + t) * SR_TC + lid.x];
+            }
+            imageStore(dst, ivec2(px, py), acc);
+        }
+    }
+}
+)GLSL";
+
+		// Shared-memory vertical kernel inverse Tier 2: 8x32 output tile (8x32 = 256 threads, 1 output/thread),
+		// 18,176 B shmem (used when max_shmem_size is in [18176, 26367]).
+		const char* const INVERSE_V32_HEADER = R"GLSL(
+#define SR_TC 8
+#define SR_TR32 32
+#define SR_VSPAN32 142
+shared vec4 sr_v[SR_VSPAN32 * SR_TC];
+)GLSL";
+
+		const char* const INVERSE_V32_BODY = R"GLSL(
+ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(SR_TC, SR_TR32);
+ivec2 size = imageSize(dst);
+ivec2 last = textureSize(src, 0) - ivec2(1);
+int loadSpan = 2 * (SR_TR32 - 1) + taps;
+int sx = min(org.x + lid.x, last.x);
+int y0 = 2 * org.y + first;
+for (int k = lid.y; k < loadSpan; k += SR_TR32) {
+    sr_v[k * SR_TC + lid.x] = texelFetch(src, ivec2(sx, clamp(y0 + k, 0, last.y)), 0);
+}
+barrier();
+ivec2 p = org + lid;
+if (p.x < size.x && p.y < size.y) {
+    vec4 acc = vec4(0.0);
+    int base = 2 * lid.y;
+    for (int t = 0; t < taps; t++) {
+        acc += weights[t] * sr_v[(base + t) * SR_TC + lid.x];
+    }
+    imageStore(dst, p, acc);
+}
+)GLSL";
+
+		// Fallback separable pass (0 B shmem) when device max_shmem_size is below the tiled minimum.
 		// One separable pass of the kernel's inverse: each output sample from up to 80
 		// input samples along the axis (2i + first + t), clamped at the edges.
 		const char* const INVERSE_BODY = R"GLSL(
@@ -130,20 +267,47 @@ if (p.x < size.x && p.y < size.y) {
 			return false;
 		}
 		const KernelInverse::Candidate& c = list[static_cast<size_t>(kernel)];
-		float weights[80] = {};
-		const int taps = static_cast<int>((std::min)(c.weights.size(), size_t{ 80 }));
+		if (c.weights.empty() || c.weights.size() > static_cast<size_t>(kMaxTaps))
+		{
+			error = "kernel tap count out of range";
+			return false;
+		}
+		float weights[kMaxTaps] = {};
+		const int taps = static_cast<int>(c.weights.size());
 		for (int t = 0; t < taps; ++t) weights[t] = c.weights[static_cast<size_t>(t)];
 		const int first = c.first;
+		const size_t maxShmem = gpu ? static_cast<size_t>(gpu->glsl.max_shmem_size) : 0u;
 		auto pass = [&](pl_tex src, pl_tex dst, int horizontal, int ow, int oh) {
 			const pl_shader_desc d[2] = { VpvGpu::Sampled("src", src), VpvGpu::Storage("dst", dst) };
 			pl_var weightVar = pl_var_float("weights");
-			weightVar.dim_a = 80;
+			weightVar.dim_a = kMaxTaps;
 			const pl_shader_var v[4] = {
 				{ weightVar, weights, false },
 				{ pl_var_int("taps"), &taps, false },
 				{ pl_var_int("first"), &first, false },
 				{ pl_var_int("horizontal"), &horizontal, false } };
 			const char* desc = horizontal ? "VideoProcessor re-base: kernel inverse across" : "VideoProcessor re-base: kernel inverse down";
+			if (horizontal && maxShmem >= kHorizShmemBytes)
+			{
+				return VpvGpu::Pass(dispatch, desc, INVERSE_H_HEADER, INVERSE_H_BODY,
+					d, 2, v, 3,
+					(ow + kHorizTileW - 1) / kHorizTileW, (oh + kHorizTileH - 1) / kHorizTileH,
+					kHorizShmemBytes, kHorizTileW, kHorizTileH);
+			}
+			if (!horizontal && maxShmem >= kVertShmem64Bytes)
+			{
+				return VpvGpu::Pass(dispatch, desc, INVERSE_V64_HEADER, INVERSE_V64_BODY,
+					d, 2, v, 3,
+					(ow + kVertCols - 1) / kVertCols, (oh + kVertRows64 - 1) / kVertRows64,
+					kVertShmem64Bytes, kVertCols, kVertGroupH);
+			}
+			if (!horizontal && maxShmem >= kVertShmem32Bytes)
+			{
+				return VpvGpu::Pass(dispatch, desc, INVERSE_V32_HEADER, INVERSE_V32_BODY,
+					d, 2, v, 3,
+					(ow + kVertCols - 1) / kVertCols, (oh + kVertRows32 - 1) / kVertRows32,
+					kVertShmem32Bytes, kVertCols, kVertRows32);
+			}
 			return VpvGpu::Pass(dispatch, desc, static_cast<const char*>(nullptr), INVERSE_BODY,
 				d, 2, v, 4, (ow + 15) / 16, (oh + 15) / 16);
 		};

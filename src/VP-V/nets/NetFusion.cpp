@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <regex>
@@ -187,8 +188,10 @@ namespace VpNets
 		FusedShader fs;
 		const size_t G = L.inputs.size(), O = L.outputs.size();
 		const size_t texel = fp16Shared ? 8 : 16;
+		const bool gated = !L.gate.empty() && L.gateTile > 0;
+		const size_t gateShmem = gated ? sizeof(uint32_t) : 0;
 		int tx = 16, ty = 16;
-		while (G * static_cast<size_t>((tx + 2) * (ty + 2)) * texel > 32768 && ty > 4)
+		while (G * static_cast<size_t>((tx + 2) * (ty + 2)) * texel + gateShmem > 32768 && ty > 4)
 		{
 			if (ty >= tx) ty /= 2; else tx /= 2;
 		}
@@ -197,7 +200,7 @@ namespace VpNets
 		fs.groupX = kind == FusedKind::Winograd ? tx / 2 : tx;
 		fs.groupY = kind == FusedKind::Winograd ? ty / 2 : ty;
 		const int W = tx + 2, H = ty + 2;
-		fs.sharedBytes = G * static_cast<size_t>(W * H) * texel;
+		fs.sharedBytes = G * static_cast<size_t>(W * H) * texel + gateShmem;
 		std::ostringstream s;
 		s << "ivec2 mi(ivec2 p, ivec2 s) { p = abs(p); return (s - 1) - abs((s - 1) - p); }\n";
 		s << "#define NF_W " << W << "\n#define NF_TS " << W * H << "\n";
@@ -212,8 +215,58 @@ namespace VpNets
 			s << "shared vec4 nf_t[" << G * W * H << "];\n";
 			s << "void nf_st(int i, vec4 v) { nf_t[i] = v; }\nvec4 nf_ld(int i) { return nf_t[i]; }\n";
 		}
+		if (gated)
+			s << "shared uint nf_wg_open;\n";
 		s << "void hook() {\n";
-		s << "    ivec2 base = ivec2(gl_WorkGroupID.xy) * ivec2(" << tx << ", " << ty << ") - ivec2(1);\n";
+		if (gated)
+		{
+			// #822 critical deadlock guard: workgroup-uniform tile-gate probe BEFORE shared-memory
+			// tile load and barrier(). Closed workgroups still zero all in-bounds NFO* outputs so
+			// pooled storage textures never retain stale pixels, then return uniformly.
+			s << "    ivec2 wg_org = ivec2(gl_WorkGroupID.xy) * ivec2(" << tx << ", " << ty << ");\n";
+			s << "    if (gl_LocalInvocationIndex == 0u) {\n";
+			s << "        nf_wg_open = 0u;\n";
+			s << "        if (wg_org.x < nf_size.x && wg_org.y < nf_size.y) {\n";
+			s << "            ivec2 wg_end = min(wg_org + ivec2(" << (tx - 1) << ", " << (ty - 1) << "), nf_size - ivec2(1));\n";
+			s << "            ivec2 g0 = max(wg_org / " << L.gateTile << ", ivec2(0));\n";
+			s << "            ivec2 g1 = min(wg_end / " << L.gateTile << ", textureSize(NFG_raw, 0) - ivec2(1));\n";
+			s << "            for (int gy = g0.y; gy <= g1.y; ++gy) {\n";
+			s << "                for (int gx = g0.x; gx <= g1.x; ++gx) {\n";
+			s << "                    if (!(texelFetch(NFG_raw, ivec2(gx, gy), 0).x <= 0.0)) nf_wg_open = 1u;\n";
+			s << "                }\n";
+			s << "            }\n";
+			s << "        }\n";
+			s << "    }\n";
+			s << "    barrier();\n";
+			s << "    if (nf_wg_open == 0u) {\n";
+			if (kind == FusedKind::Direct)
+			{
+				s << "        ivec2 P = wg_org + ivec2(gl_LocalInvocationID.xy);\n";
+				s << "        if (P.x < nf_size.x && P.y < nf_size.y) {\n";
+				for (size_t o = 0; o < O; ++o)
+					s << "            imageStore(NFO" << o << ", P, vec4(0.0));\n";
+				s << "        }\n";
+			}
+			else
+			{
+				s << "        ivec2 P0 = wg_org + ivec2(gl_LocalInvocationID.xy) * 2;\n";
+				for (int a = 0; a < 2; ++a)
+					for (int b = 0; b < 2; ++b)
+					{
+						s << "        if ((P0.x + " << b << ") < nf_size.x && (P0.y + " << a << ") < nf_size.y) {\n";
+						for (size_t o = 0; o < O; ++o)
+							s << "            imageStore(NFO" << o << ", P0 + ivec2(" << b << ", " << a << "), vec4(0.0));\n";
+						s << "        }\n";
+					}
+			}
+			s << "        return;\n";
+			s << "    }\n";
+			s << "    ivec2 base = wg_org - ivec2(1);\n";
+		}
+		else
+		{
+			s << "    ivec2 base = ivec2(gl_WorkGroupID.xy) * ivec2(" << tx << ", " << ty << ") - ivec2(1);\n";
+		}
 		s << "    for (int i = int(gl_LocalInvocationIndex); i < NF_TS; i += " << fs.groupX * fs.groupY << ") {\n";
 		s << "        ivec2 p = mi(base + ivec2(i % NF_W, i / NF_W), nf_size);\n";
 		for (size_t g = 0; g < G; ++g)
@@ -226,11 +279,9 @@ namespace VpNets
 			if (L.skip) a = "nf_ld(" + std::to_string(o) + " * NF_TS + " + centre + ") + " + a;
 			return a;
 		};
-		auto store = [&](size_t o, const std::string& P, const std::string& value)
+		auto store = [&](size_t o, const std::string& P, const std::string& value, const std::string& openFlag)
 		{
-			std::string v = value;
-			if (!L.gate.empty())
-				v = "(!(texelFetch(NFG_raw, (" + P + ") / " + std::to_string(L.gateTile) + ", 0).x <= 0.0) ? " + value + " : vec4(0.0))";   // NaN: open, as the exported passes
+			const std::string v = openFlag.empty() ? value : ("(" + openFlag + " ? " + value + " : vec4(0.0))");
 			return "imageStore(NFO" + std::to_string(o) + ", " + P + ", " + v + ");";
 		};
 
@@ -238,6 +289,16 @@ namespace VpNets
 		{
 			s << "    ivec2 l = ivec2(gl_LocalInvocationID.xy);\n    ivec2 P = base + ivec2(1) + l;\n";
 			s << "    if (P.x >= nf_size.x || P.y >= nf_size.y) return;\n";
+			if (gated)
+			{
+				// Post-barrier per-thread skip for straddling workgroups (NaN-open semantics: !(x <= 0.0)).
+				s << "    bool nf_open = !(texelFetch(NFG_raw, P / " << L.gateTile << ", 0).x <= 0.0);\n";
+				s << "    if (!nf_open) {\n";
+				for (size_t o = 0; o < O; ++o)
+					s << "        imageStore(NFO" << o << ", P, vec4(0.0));\n";
+				s << "        return;\n";
+				s << "    }\n";
+			}
 			s << "    int c = (l.y + 1) * NF_W + (l.x + 1);\n";
 			for (size_t o = 0; o < O; ++o) s << "    vec4 r" << o << " = " << L.biasText[o] << ";\n";
 			for (size_t g = 0; g < G; ++g)
@@ -255,7 +316,7 @@ namespace VpNets
 				s << "    }\n";
 			}
 			for (size_t o = 0; o < O; ++o)
-				s << "    " << store(o, "P", act(o, "r" + std::to_string(o), "c")) << "\n";
+				s << "    " << store(o, "P", act(o, "r" + std::to_string(o), "c"), std::string()) << "\n";
 			s << "}\n";
 			fs.glsl = s.str();
 			return fs;
@@ -281,6 +342,26 @@ namespace VpNets
 			return lit + ")";
 		};
 		s << "    ivec2 l = ivec2(gl_LocalInvocationID.xy) * 2;\n    ivec2 P0 = base + ivec2(1) + l;\n";
+		if (gated)
+		{
+			// Post-barrier per-thread 2x2 gate probe (4 fetches total instead of 4 * O, NaN-open).
+			for (int a = 0; a < 2; ++a)
+				for (int b = 0; b < 2; ++b)
+					s << "    bool nf_open_" << a << b << " = ((P0.x + " << b << ") < nf_size.x && (P0.y + " << a
+						<< ") < nf_size.y) && !(texelFetch(NFG_raw, (P0 + ivec2(" << b << ", " << a << ")) / "
+						<< L.gateTile << ", 0).x <= 0.0);\n";
+			s << "    if (!(nf_open_00 || nf_open_01 || nf_open_10 || nf_open_11)) {\n";
+			for (int a = 0; a < 2; ++a)
+				for (int b = 0; b < 2; ++b)
+				{
+					s << "        if ((P0.x + " << b << ") < nf_size.x && (P0.y + " << a << ") < nf_size.y) {\n";
+					for (size_t o = 0; o < O; ++o)
+						s << "            imageStore(NFO" << o << ", P0 + ivec2(" << b << ", " << a << "), vec4(0.0));\n";
+					s << "        }\n";
+				}
+			s << "        return;\n";
+			s << "    }\n";
+		}
 		const size_t chunk = 1;   // output groups per pass over the inputs: 1 keeps 16 accumulators live (2 spilled on the 3050 Ti: 99 ms vs 43 direct)
 		for (size_t o0 = 0; o0 < O; o0 += chunk)
 		{
@@ -337,8 +418,9 @@ namespace VpNets
 					{
 						const std::string P = "P0 + ivec2(" + std::to_string(b) + ", " + std::to_string(a) + ")";
 						const std::string centre = "(l.y + " + std::to_string(a + 1) + ") * NF_W + l.x + " + std::to_string(b + 1);
+						const std::string openFlag = gated ? ("nf_open_" + std::to_string(a) + std::to_string(b)) : std::string();
 						s << "        if ((P0.x + " << b << ") < nf_size.x && (P0.y + " << a << ") < nf_size.y) "
-							<< store(o, P, act(o, "y" + std::to_string(o) + "_" + std::to_string(a) + std::to_string(b), centre)) << "\n";
+							<< store(o, P, act(o, "y" + std::to_string(o) + "_" + std::to_string(a) + std::to_string(b), centre), openFlag) << "\n";
 					}
 			}
 			s << "    }\n";

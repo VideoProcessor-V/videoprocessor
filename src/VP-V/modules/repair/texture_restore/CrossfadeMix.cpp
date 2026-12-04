@@ -95,6 +95,20 @@ color.rgb = cf_from_at(gl_FragCoord.xy) * (1.0 - cf_weight) + color.rgb * cf_wei
 		capturedValid = false;
 	}
 
+	void Mixer::ConfigureIdle(const FeatureTextureIdle::Settings& settings)
+	{
+		idleReleaser = FeatureTextureIdle::Releaser(settings);
+	}
+
+	bool Mixer::TickIdle(pl_gpu gpu, bool active, double nowSeconds, bool memoryPressure)
+	{
+		// Safety invariant (#822): never release while a captured picture is live between RenderFrom and RunMix.
+		if (!idleReleaser.Note(active || capturedValid, HasTextures(), nowSeconds, memoryPressure))
+			return false;
+		Release(gpu ? gpu : owner);
+		return true;
+	}
+
 	bool Mixer::EnsureFloat(pl_gpu gpu, pl_tex& tex, int w, int h)
 	{
 		if (tex && tex->params.w == w && tex->params.h == h)
