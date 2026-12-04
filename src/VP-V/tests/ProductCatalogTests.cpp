@@ -206,6 +206,7 @@ namespace ProductCatalogTestsNs
 				// WAIVER-S18-F0-TESTS: kFocusMap (P17) landed (unreserved from fixed table); row 30 ("focus map (screen pass)") reads kEdgeMap and row 31 ("temporal detail") reads kFocusMap.
 				{ kEdgeMap, "focus map (screen pass)" },
 				{ kFocusMap, "temporal detail" },
+				{ kFaceMask, "temporal detail" },
 			};
 			const Registry reg = SkeletonProducts();
 			Assert::AreEqual(size_t(kSkeletonProductEnd) - kReservedProductCount - 7u, sizeof(expected) / sizeof(expected[0]),

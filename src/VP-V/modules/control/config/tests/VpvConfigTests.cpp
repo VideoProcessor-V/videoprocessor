@@ -8041,6 +8041,80 @@ namespace
 				"Carbon HIGH-1 positive: SaveDocument did not write valid destination vpv.cfg");
 		}
 	}
+
+	void testFaceDetectDeveloperControl()
+	{
+		Vpv::RegisterConfigProviders();
+
+		// 1. Default OFF, untouched save writes nothing, checked writes [vpv.skeleton] face_detect: on, unchecked removes key.
+		{
+			QTemporaryDir dir;
+			const QString path = WriteFixture(dir, "[general]\nfullscreen: false\n[vprenderer]\nvector_demand: on\n");
+			const QString vpv = VpvPath(path);
+			{
+				ConfigEditorWindow window(path, 0, true);
+				QDialog& dlg = openVpv(window);
+				QCoreApplication::processEvents();
+
+				auto* faceDetect = control<QCheckBox>(dlg, Vpv::ObjectName("expert.face_detect"));
+				require(!faceDetect->isChecked() && faceDetect->isEnabled(),
+					"FACE-C: expert.face_detect must default to unchecked and enabled on VP-V pathway");
+
+				saveVpv(dlg);
+				if (QFile::exists(vpv))
+				{
+					ConfigFile untouched;
+					std::string v;
+					require(untouched.Load(vpv.toStdString()), "FACE-C: reload untouched vpv.cfg");
+					require(!untouched.TryGetString("vpv.skeleton", "face_detect", v),
+						"FACE-C: untouched expert.face_detect writes nothing");
+				}
+
+				faceDetect->setChecked(true);
+				QCoreApplication::processEvents();
+				saveVpv(dlg);
+			}
+
+			ConfigFile saved;
+			std::string v;
+			require(saved.Load(vpv.toStdString()), "FACE-C: reload saved vpv.cfg");
+			require(saved.TryGetString("vpv.skeleton", "face_detect", v) && v == "on",
+				"FACE-C: expert.face_detect saves [vpv.skeleton] face_detect = on");
+			requireVpReads(path);
+
+			{
+				ConfigEditorWindow reopened(path, 0, true);
+				QDialog& reopenedDlg = openVpv(reopened);
+				QCoreApplication::processEvents();
+				auto* faceDetect = control<QCheckBox>(reopenedDlg, Vpv::ObjectName("expert.face_detect"));
+				require(faceDetect->isChecked(), "FACE-C: expert.face_detect reads back on reopen");
+
+				faceDetect->setChecked(false);
+				QCoreApplication::processEvents();
+				saveVpv(reopenedDlg);
+			}
+
+			ConfigFile cleared;
+			require(cleared.Load(vpv.toStdString()), "FACE-C: reload cleared vpv.cfg");
+			require(!cleared.TryGetString("vpv.skeleton", "face_detect", v),
+				"FACE-C: unchecking expert.face_detect removes [vpv.skeleton] face_detect");
+		}
+
+		// 2. Original pathway greys expert.face_detect with explicit grey reason.
+		{
+			QTemporaryDir dir;
+			const QString path = WriteFixture(dir,
+				"[general]\nfullscreen: false\n"
+				"[vprenderer]\npipeline_original_pathway: on\nvector_demand: on\n");
+			ConfigEditorWindow window(path, 0, true);
+			QDialog& dlg = openVpv(window);
+			QCoreApplication::processEvents();
+
+			auto* faceDetect = control<QCheckBox>(dlg, Vpv::ObjectName("expert.face_detect"));
+			require(!faceDetect->isEnabled() && faceDetect->toolTip().startsWith(QStringLiteral("Greyed: the Original pathway is on")),
+				"FACE-C: Original pathway must grey expert.face_detect");
+		}
+	}
 }
 
 // A2 (owner 11-29 ~11:00): testDejudderBoxPresetsAndMask moved here from Bill's ConfigEditorWindowTests.cpp; the three
@@ -8273,5 +8347,6 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: Stage C detached dialog leaves Bill's window and VideoProcessor.cfg untouched", testStageCDetachedDialogLeavesBillsWindowAndCfgUntouched);
 	failures += run("VP-V: Stage C H3 detached dialog never mutates host window or Bill document", testStageCDetachedDialogNeverMutatesHostWindowOrBillDocument);
 	failures += run("VP-V: Carbon HIGH-1 QualityProfileMigration cannot mask invalid scaling keys", testCarbonHigh1QualityMigrationCannotMaskInvalidScalingKey);
+	failures += run("VP-V: FACE-C expert.face_detect developer control round-trip and Original greying", testFaceDetectDeveloperControl);
 	return failures;
 }
