@@ -25,9 +25,13 @@ Remove banding at source resolution, after repair (cheaper and correct for sourc
 
 Per plane the passes are, in this order:
 
-1. Grain split (`grainGuard` and `grainSplit`, the default): a half-resolution low band (2x2 box, then a separable Gaussian, `GrainPreserve::kSplitSigma`) and a structure tensor per block of it. Only the low band is debanded. The residual (grain, noise) passes unchanged, and the band's sharp step part is put back where it is coherent along the contour.
-2. Spatial veto (`grainGuard` on, `grainSplit` off, `deband_vp_grain_guard: veto`): per 16x16 block, the share of busy pixels (Laplacian or local extremum, `GrainPreserve::Guard*Codes`) vetoes the blur. The share is computed by the owner's kernel text (`RegionEvidence::BusyShareHeaderGlsl` / `BusyShareBodyGlsl`, input.source_analysis/regions, CPU oracle `BusyEdge::BusyShare`); the module keeps no private copy. It runs on the debander's own input planes (not necessarily the source planes), so it reuses the owner text rather than acquiring the S5 product; taps stay in the plane's normalised units (`bz_scale` 1) and the thresholds are passed in those units, which keeps the decisions bit-identical to the former private guard.
-3. Deband: four samples on a ring whose angle and distance come from a hash of the pixel position, so a still picture never shimmers. The ring mean replaces the pixel with weight 1 below 0.6 x threshold and 0 at the threshold. No grain is added.
+1. Shared skeleton acquisitions (uncropped YCbCr when memo/sequence are active): P11 (`re_s1` structure tensor + `lap_e`), P12 (JND light-level visibility), and `kEdgeMap` (3x3 Sobel `|G|`).
+2. Grain split (`grainGuard` and `grainSplit`, the default):
+   - Acquires shared `kP10GrainSplit` (luma — including Wave P3 Q6 depth-scaled `LaneSlot` P10 reuse on uncropped 8/12-bit limited-range UNORM sources) or `kP10cGrainSplitChroma` (chroma).
+   - **Packed semi-planar `vec2` CbCr pair pass (Wave P3):** on P010/P210 2-component CbCr planes, acquires `GrainSplit::Gpu::ChromaPairVariantFor` (7-pass `Splitter::ComputePair` instead of 2x7=14 separate Cb+Cr passes), falling back cleanly to separate Cb (plane 1) + Cr (plane 2) acquires when the pair variant is declined.
+   - When P10/P10c is unavailable, acquires `kBandMemo` for the half-resolution low band (`GrainPreserve::kSplitSigma`) or runs local `splitLow` + coarse `splitTensor` prepass (`!useP11`). Only the low band is debanded; the residual (grain, noise) passes unchanged, and coherent sharp steps are preserved along the contour.
+3. Spatial veto (`grainGuard` on, `grainSplit` off, `deband_vp_grain_guard: veto`): per 16x16 block, the share of busy pixels (Laplacian or local extremum, `GrainPreserve::Guard*Codes`) vetoes the blur. The share is computed by the owner's kernel text (`RegionEvidence::BusyShareHeaderGlsl` / `BusyShareBodyGlsl`, input.source_analysis/regions, CPU oracle `BusyEdge::BusyShare`); the module keeps no private copy. It runs on the debander's own input planes (not necessarily the source planes), so it reuses the owner text rather than acquiring the S5 product; taps stay in the plane's normalised units (`bz_scale` 1) and the thresholds are passed in those units, which keeps the decisions bit-identical to the former private guard.
+4. Deband: four samples on a ring whose angle and distance come from a hash of the pixel position, so a still picture never shimmers. The ring mean replaces the pixel with weight 1 below 0.6 x threshold and 0 at the threshold. When `grainSplit` is off (`!SPLIT`), Wave P3 (`REP-15`) reuses the 4 `texelFetch` bilinear corners from the opposite-pair edge-stopped cross check (`BBAND`) to form fp32 bilinear `s1..s4` instead of issuing 4 redundant `texture()` fetches. No grain is added.
    - Hold (slot 0 only): with a field, on trusted blocks, inside this frame's blur band, the weight is mixed with the previous frame's weight read back along the vector.
    - Vector grain veto (only without the split): blocks with `grainError` above `grainCodes` are never blurred.
 
@@ -43,7 +47,7 @@ Call sites (`src/VP-V/segments/EntranceSegment.cpp`, `Segment::Deband`, run in t
 - Crossfade path being left: `kSlotCrossfade`, no field, radius scaled by the factor ratio.
 - Detail-pulse look-ahead (`DetailPulse::Module::MeasureAhead`): `kSlotLookAhead`, no field, the next frame's sequence.
 
-The host (`LibplaceboVideoRenderer.cpp`) owns the `Module` and sets `debandThreshold` and `vpDebandParams` once per frame. The threshold is `Strength(...)` from the source-resolution monitor's reading; `deband_vp: on` raises it to at least one 8-bit step x 1.5, and smooth motion or deinterlacing sets it to 0. `holdAlpha` comes from `GeneralRate::PerFrameWeight`. The field and grain error come from the de-judder only when its live field is for this source frame. `ForgetHold` is called on motion invalidations and on a re-base factor change; `CarryHold` on a skipped source frame.
+The host (`VpvHostAccess::ImplState` in `src/VP-V/host/LvrHostAccess.inl`, planned by `src/VP-V/segments/EntrancePlanner.inl`) owns the `Module` and sets `debandThreshold` and `vpDebandParams` once per frame. The threshold is `Strength(...)` from the source-resolution monitor's reading; `deband_vp: on` raises it to at least one 8-bit step x 1.5, and smooth motion or deinterlacing sets it to 0. `holdAlpha` comes from `GeneralRate::PerFrameWeight`. The field and grain error come from the de-judder only when its live field is for this source frame. `ForgetHold` is called on motion invalidations and on a re-base factor change; `CarryHold` on a skipped source frame.
 
 ### Threading
 
@@ -74,12 +78,12 @@ The Original pathway sets `deband_vp`, `deband_vp_exclusive` and `low_bitrate_ha
 
 ### Dependencies to lift it
 
-libplacebo (`renderer.h`, `dispatch.h`, compute shaders), `src/VideoProcessor-Lib/vprenderer/GrainPreserve.h` (the split and guard constants) and `pch.h`. The module is compiled into VideoProcessor-VPRenderer(.Beta) and VideoProcessor-Test. The forwarding header src/VideoProcessor-Lib/vprenderer/VpDebander.h keeps old includes building until M2. `DetailPulse.h` (repair.texture_restore) includes this header.
+libplacebo (`renderer.h`, `dispatch.h`, compute shaders), `VP-V/core/vprenderer/GrainPreserve.h` (the split and guard constants) and `pch.h`. The module is compiled into `VideoProcessor-VPRenderer(.Beta)` via `src/VP-V/build/VpvRendererCommon.items.props` and `VideoProcessor-Test` (with no legacy forwarding header remaining). `DetailPulse.h` (repair.texture_restore) includes this header.
 
 ### Test it standalone
 
-- CPU: `GrainPreservationTests` methods `VpDebander*` (the reference model of the guard and the split, GrainReferenceModel.h), and `LibplaceboLutParserTests::VpDebanderStrengthSnapsOccupancyReadingToContentLevels` (`Strength` only).
-- GPU (D3D11, WARP unless `VP_TEST_GPU=hardware`; run only when GPU tests are allowed): `LibplaceboLutParserTests` methods `VpDebanderSmoothsBandsKeepsTextureAndHoldsAlongTheVectors`, `VpDebanderKeepsGrainWithoutVectors`, `VpDebanderGrainSplitDebandsNoisyBands` and `VpDebanderHookTests::VpDebanderGuardMatchesTheBusyShareOracle` (GpuWarp: the guard texture against the regions CPU oracle `BusyEdge::BusyShare`, decision for decision, threshold-edge steps included; the parity of C7-6 U5 G1). Through the renderer (`GpuHardware`, skipped without hardware): `RendererCaptureHarnessTests::VpDebanderRunsThroughTheRenderer`.
+- CPU: `GrainPreservationTests` methods `VpDebander*` (`src/VP-V/tests/suite/GrainPreservationTests.cpp`, `GrainReferenceModel.h`), and `VpDebanderHookTests::VpDebanderStrengthSnapsOccupancyReadingToContentLevels` (`Strength` only, in `src/VP-V/modules/repair/deband/tests/VpDebanderHookTests.cpp`).
+- GPU (D3D11, WARP unless `VP_TEST_GPU=hardware`; run only when GPU tests are allowed): `VpDebanderHookTests` (`src/VP-V/modules/repair/deband/tests/VpDebanderHookTests.cpp`) methods `VpDebanderSmoothsBandsKeepsTextureAndHoldsAlongTheVectors`, `VpDebanderKeepsGrainWithoutVectors`, `VpDebanderGrainSplitDebandsNoisyBands`, and `VpDebanderGuardMatchesTheBusyShareOracle` (GpuWarp: the guard texture against the regions CPU oracle `BusyEdge::BusyShare`, decision for decision, threshold-edge steps included; the parity of C7-6 U5 G1). Wave P3 packed CbCr pair pass and `!SPLIT` corner-reuse parity live in `src/VP-V/modules/repair/grain_split/tests/WaveP3GpuParityTests.cpp`. Through the renderer (`GpuHardware`, skipped without hardware): `RendererCaptureHarnessTests::VpDebanderRunsThroughTheRenderer`.
 - `FallbackCatalogTests::DebandSubstitutesOnlyForAFailedVpDebander` (CPU) tests the unwired plan.
 
 Run single-threaded:
@@ -143,13 +147,10 @@ Code location: **migrated**. The authoritative list is `live_files` in [MANIFEST
 
 - `src/VP-V/modules/repair/deband/VpDebander.cpp`
 - `src/VP-V/modules/repair/deband/VpDebander.h`
-- `src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp`
+- `src/VP-V/segments/EntranceSegment.cpp` / `.h`
+- `src/VP-V/host/LvrHostAccess.inl` / `src/VP-V/segments/EntrancePlanner.inl`
 
-Forwarding headers at the legacy path (removed in M2; they only keep files on active branches building, new code includes the `<VP-V/...>` path):
-
-- `src/VideoProcessor-Lib/vprenderer/VpDebander.h`
-
-The call-site glue (`Segment::Deband`) is in the entrance segment, `src/VP-V/segments/EntranceSegment.cpp`. The host keeps the module and its per-frame parameters.
+The call-site glue (`Segment::Deband`) is in the entrance segment, `src/VP-V/segments/EntranceSegment.cpp`. The host (`VpvHostAccess::ImplState`) owns the module and `EntrancePlanner.inl` fills its per-frame parameters.
 
 ## Migration directive
 

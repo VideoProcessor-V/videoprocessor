@@ -2,15 +2,15 @@
 
 VP-V unit tests. Each runs on the CPU unless its name says GPU.
 
-- **Build.** `VideoProcessor-Test` compiles the files in this folder, under the filter "VP-V".
+- **Build.** `VideoProcessor-Test` compiles the files in this folder via `src/VP-V/build/VideoProcessor-Test.vcxproj.items.props` (under the filter "VP-V").
 - **Run.** Run them single-threaded, with
   `vstest.console.exe x64\Release\VideoProcessor-Test.dll /TestCaseFilter:FullyQualifiedName~PipelineSkeletonTests /Logger:trx`.
-- **Current file:**
-  - `PipelineSkeletonTests.cpp` covers the slot table, the zero-cost rule, the entrance order
-    and cache, the reorder validator (valid and invalid orders), fingerprint keys, the Original
-    pathway, the output-hook order, per-axis vectors, the delay budget and slot timing.
-- **Module tests.** A module's own standalone tests go in `src/VP-V/modules/<unit>/<slot>/tests/`
-  as the module migrates.
+- **Layout:**
+  - Top-level `src/VP-V/tests/*.cpp`: core skeleton, settings/fingerprint goldens, scheduler/VRAM governor, hub/ABI, and compliance suites (including `PipelineSkeletonTests.cpp`, `SettingsDefaultsGoldenTests.cpp`, `SettingsFingerprintStructureTests.cpp`, `PrivateTextureScanTests.cpp`, `SkeletonAcquireTests.cpp`, `QueueWindowTests.cpp`).
+  - `suite/`: integrated CPU/feature test suites (including `P3CpuConcurrencyTests.cpp`, `P3CpuHotPathParityTests.cpp`, `P3CpuCol04ParityTests.cpp`, `NearDupUnitsTests.cpp`, `TextureRestoreTests.cpp`, `GrainPreservationTests.cpp`).
+  - `harness/`: renderer DLL capture-harness and soak tests (`RendererCaptureHarnessTests.cpp`, `OriginalPathwayMatrixTests.cpp`, `VirtualHdmiSoakTests.cpp`, `VirtualHdmiExhaustiveSoakTests.cpp`).
+  - `hooks/`, `gpu/`, `beta_gpu/`, `golden/`, `support/`: hook-layer tests, GPU timing/parity helpers, `VideoProcessor-BetaTestsHost` suites, checked-in goldens, and shared CPU test models (`DetailPulseModel.h`, `TextureRestoreModel.h`).
+- **Module tests.** A module's own standalone tests live in `src/VP-V/modules/<unit>/<slot>/tests/` (and `v2/tests/` for TD v2).
 - **VP hook tests moved out of Bill's LibplaceboLutParserTests.cpp** (feat/lut-tests-out):
   the VP-0173 validation filter in Bill's `docs/VP-0173-validation.md` no longer reaches them.
   To run them with that check, add `|FullyQualifiedName~HookTests` to its `/TestCaseFilter`
@@ -18,11 +18,14 @@ VP-V unit tests. Each runs on the CPU unless its name says GPU.
 
 ## Cheap checks (seconds, CPU, stdlib Python; every package before its queue line, every train)
 
-All run from the repository root with `python -I`; each exits 1 on a hit and prints one machine-readable
+All run from the repository root with `python -I` (or `python -B`); each exits 1 on a hit and prints one machine-readable
 summary line. Their own tests are `tools/test_check_*.py` (`python -I tools/test_check_hook_gating.py`).
 
 | Check | Rule | What fails |
 |---|---|---|
+| `tools/check_readme_vs_code.py --strict` | N8 README sync | module `README.md` metadata or `live_files` drift vs `MANIFEST.json` / disk |
+| `tools/check_test_categories.py` | category traits | `RequireOrSkip(Footage\|Bench\|Corpus)` test missing matching `[TestCategory(...)]` or `Cpu` naming drift |
+| `tools/check_test_tamper.py --strict` | test integrity | unwaivered edits to guarded tests, goldens, baselines, or checkers |
 | `tools/check_shared_units.py --strict` | shared units | a shared-unit law without its registration / tests |
 | `tools/check_master_settings.py --strict --base-ref <merge-base>` | settings docs | a new key without its README Settings row |
 | `tools/check_motion_bypass.py` | rule 21 | a new private motion estimation outside `modules/motion` |
@@ -30,8 +33,9 @@ summary line. Their own tests are `tools/test_check_*.py` (`python -I tools/test
 | `tools/vp_footprint.py --budget docs/audit/footprint-budget.json --head <tip>` | footprint ratchet | stray (untagged) VP lines in a Bill file above its ceiling |
 | `tools/check_hook_gating.py [--rev <tip>]` | hook gating (owner 2026-11-11) | a `VPV-HOOK` statement in a Bill-owned production file that is not inert in the Original pathway: not inside the canonical guard (`!pipelineSlots.OriginalPathway()`, `Runs(<Vp slot>)`, an early return), not a call to a `// VPV-GATED` function with a verified `if (originalPathway) return;`, and not on its allow-list (callee / site, reason + proof, printed). Untagged VP-namespace lines in Bill files are listed (`--fail-untagged` fails them). `--rev` checks a git tip without a checkout. With `--since <merge-base>` it also fails (`N new untagged VP-V references in Bill files`, file:line) on an added, untagged line in a Bill-owned production file naming a symbol declared in `src/VP-V/**/*.h` that Bill's baseline does not use (limits: see the checker's docstring). |
 
+Additional compliance checks in `tools/`: `check_bill_statements.py`, `check_config_placement.py`, `check_fallback_coverage.py`, `check_precision.py`, `check_private_copies.py`, `check_public_hygiene.py`, `check_pure_move.py`, `check_trx_coverage.py`, `check_ar_transition.py`, `check_bespoke_skips.py`, `check_general_not_fixed.py`, `check_launcher_workarounds.py`, `check_ldet_replay.py`.
 `tools/run_chain_gate.ps1` runs the data checks (tiers, slot matrix, dimensions, pairwise, module READMEs,
-manifests, hook gating) before the GPU chain gate.
+manifests, hook gating) before the GPU chain gate. `tools/run_soak.ps1` runs the live capture soak (with `-ShadowObserve` for AI shadow monitoring).
 
 ## CPU defaults golden
 

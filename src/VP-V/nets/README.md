@@ -36,7 +36,8 @@ So VP parses the package and runs each pass itself on VP-owned textures, through
 | `../../../tools/net_stamp.py` (+ `test_net_stamp.py`) | The stamp tool: derives the fields round-1/2 exports lack (upstream key, typed pass order/formats, label schema, `delivered_bound`) ONLY from the kit's records, into `<export stem>.vpstamp.json`; refuses with a reason otherwise |
 | `GlslMini.h/.cpp` | A small interpreter for the exporter's GLSL subset (CPU reference only) |
 | `CpuNetExecutor.h/.cpp` | `INetRunner` on the CPU in 32-bit float: the reference the GPU runner is checked against. Emulates rgba16f intermediates |
-| `PlNetRunner.h/.cpp` | The libplacebo runner: each pass through `pl_shader_custom` + `pl_dispatch_finish` / `pl_dispatch_compute`, with the mpv macros, PARAM variables, pooled VP-owned intermediates (fp16/fp32 per fingerprint), the net output kept at r32f (or r16 on request), and one `pl_timer` per pass into SlotTiming. Has a front-end entry and a POST_KERNEL entry (`RunInPostKernelHook`) |
+| `NetFusion.h/.cpp` | Fused compute pass builder (`ExtractConvLayers`, `FusedLayerGlsl`): regroups conv-group passes into Direct or Winograd compute layers with shared tiles and workgroup-uniform early-out gates |
+| `PlNetRunner.h/.cpp` | The libplacebo runner: each pass through `pl_shader_custom` + `pl_dispatch_finish` / `pl_dispatch_compute`, with the mpv macros, PARAM variables, `Prepare`-time binding/param/RPN-size precomputation and bounded 8-entry `mul`-keyed header cache, pooled VP-owned intermediates (fp16/fp32 per fingerprint), the net output kept at r32f (or r16 on request), and one `pl_timer` per pass into SlotTiming. Has a front-end entry and a POST_KERNEL entry (`RunInPostKernelHook`) |
 | `tests/PlNetRunnerGpuTests.cpp`, `tests/NetTestSupport.h` | GPU tests: headless D3D11, WARP by default, `VP_TEST_GPU=hardware` + `VP_TEST_ADAPTER=NVIDIA` for the GPU. Shared test helpers |
 | `RgbLumaDelta.h` | RGB capture: add (repaired luma - luma) to R, G and B. A CPU helper and the GPU pass text, tested to agree |
 | `tests/NetRunnerTests.cpp` | The unit tests (compiled by `VideoProcessor-Test`, filter "VP-V") |
@@ -168,11 +169,15 @@ fingerprint's intermediate format like every other pass. No fp32 exception is ne
 
 The exporter writes one fragment pass per group of 4 output channels, and each pass re-reads every
 input group at 9 taps. One D layer (24 -> 24 channels) is therefore 6 passes x 6 inputs x 9 taps =
-324 texture fetches per pixel. `NetFusion.h` regroups those passes into layers, keeping the
+324 texture fetches per pixel. `NetFusion.h/.cpp` regroups those passes into layers, keeping the
 package's own weights, and runs each layer as ONE compute pass:
 
 - **Shared tile.** The workgroup loads its input tile plus a 1-pixel halo into shared memory
   once, mirrored at the picture edges exactly like the exporter's `mi()`.
+- **Workgroup-uniform early-out gate (Wave P3).** For gated layers, a pre-barrier workgroup probe
+  (`shared uint nf_wg_open`, IEEE-754 `nf_gate_open` so NaN/Inf stays open) zeroes all in-bounds
+  outputs and returns uniformly when the workgroup's tile gate is closed, plus a post-barrier
+  per-thread check for straddling workgroups across Direct and Winograd x fp32/fp16.
 - **Direct.** Each thread computes all output groups of its pixel. Each tap is read once per
   input group (54 shared reads per pixel for D, instead of 324 texture fetches).
 - **Winograd F(2x2,3x3).** Each thread computes a 2x2 block from a 4x4 patch,
@@ -242,8 +247,8 @@ What follows from the numbers:
 pl_timer -> SlotTiming, capability checks with visible bypass, and both entry modes. It is
 tested on a headless D3D11 device against the CPU reference.
 
-1. **Build.** Add `NetPackage.cpp` and `PlNetRunner.cpp` (they need only `<libplacebo/...>`) to
-   the renderer project. The interpreter and the CPU executor stay test-only.
+1. **Build.** Add `NetPackage.cpp`, `NetFusion.cpp`, and `PlNetRunner.cpp` (they need only `<libplacebo/...>`) to
+   `src/VP-V/build/VpvRendererCommon.items.props` (currently only compiled into `VideoProcessor-Test`). The interpreter and the CPU executor stay test-only.
 2. **Load (settings change, not per frame).**
    - `LoadExport(json, "", pkgs, &err, {stampDir})`;
    - per package: `PlNetRunner runner; NetSlot slot(runner, bypassSet);`

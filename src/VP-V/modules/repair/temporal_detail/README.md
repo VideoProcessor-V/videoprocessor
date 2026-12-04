@@ -236,8 +236,8 @@ identically in the model and the GPU passes (`TemporalDetailGpuBlockGatesFollowT
 
 For the four legacy v1 keys (`temporal_detail_boost`, `temporal_detail_strength`, `temporal_detail_max_age`,
 `temporal_detail_boost_max`), `TemporalDetail::ParseSettings` validates them (an invalid value keeps the previous one)
-and they are not in `VpvSchemaKeys.h`, `slots.json`, the tier table, or the Config editor. The fifteen v2 profile keys
-(four on `VP-V > Repair > Main > Temporal detail` and eleven modular tuning toggles on
+and they are not in `VpvSchemaKeys.h`, `slots.json`, the tier table, or the Config editor. The eighteen v2 profile keys
+(four on `VP-V > Repair > Main > Temporal detail` and fourteen modular tuning toggles on
 `VP-V > Repair > Advanced > Temporal detail: tuning`) are declared in `VpvSchemaKeys.h`, `VpvRendererSettings.cpp`, and the
 VP-V Config cards, but Temporal detail v2 is library-ready only and NOT wired to the
 live renderer yet (connects at Wave 4–6 integration; `repair.temporal_detail` remains a draft module outside `slots.json`).
@@ -339,60 +339,24 @@ notice; Original pathway sets `temporal_detail = off`; reuse the host plumbing (
 DetailLookAhead, status strings). Old keys are read for one release. `detail_pulse_stabilise = on` maps to `temporal_detail = steady` with `temporal_detail_boost = off` until the boost is re-validated. A repeat (same
 sequence) returns the last output (repeat/foreign/phase pictures come at integration); `CameraModelMotionSource` stays uncompiled until feat/camera-model merges.
 
-## GPU implementation (TemporalDetailGpu.h/.cpp, TemporalDetailShaders.h)
+## GPU implementation (TD v2: `v2/TdV2Gpu.h/.cpp`, `v2/TdV2ChromaGpu.h/.cpp`, `v2/TdV2Shaders.h/.cpp`)
 
-**Grain map: one producer, many readers (owner rule 2026-10-31).** `Gpu::Params::grain` (RegionEvidence::GrainView, the one
-read API of the single `grain.split` node owned by input.source_analysis/regions; its luma GPU form), computed once, early, on the decoded source's active picture by the host; the module
-then computes no split (bit-identical output, `TemporalDetailGpuReadsTheSharedGrainSplit`). Without it, or when it does not
-fit (size / block / scale), the module Acquires the owner's memo variant and the status says "grain split: memo variant". The module's output is
-`Y + delta` = the shared clean picture's repair plus the ORIGINAL grain; a later repair must read the same published
-product, never a split of this output. Open point for the coordinator: the product is computed on the plane the readers
-work on (today the re-based plane); if the re-base changes geometry, the published split must follow it (re-based once).
+The active GPU implementation on disk is Temporal Detail v2 in `v2/` (the earlier v1 `TemporalDetailGpu.*` / `TemporalDetailShaders.h` / `SharedSceneSource.h` files are retired). Both engines use libplacebo compute shaders with shared `ScratchArena` scopes (`kArenaScope = 0x0402` `"temporal_detail_v2"` for luma and `kChromaArenaScope = 0x0403` `"temporal_detail_v2_chroma"` for packed `RG32F` coded-grid chroma, both Tier T1 with visible `GpuScratchShortage` failure on shortage and zero silent private fallback):
 
-Every model step runs as libplacebo compute passes, nothing read back within a frame (the per-block controller lives in
-GPU textures): grain split (repair.grain_split, GrainSplitGpu) -> MEAS -> COMPOSE -> EVAL (per slot x block) -> TRACK
--> ADMIT (one workgroup) -> CLEAN (4 parity classes of DCT patches; work only on admission frames) -> store slot ->
-WEIGHT -> PROJ -> TRANSFER -> GUARD sums / EMA / pool -> counters -> APPLY. Deterministic (fixed reduction trees, no
-atomics, no barrier in varying flow). Matches the model to 1/64 code (the output's quantisation) on WARP over I/B pans,
-both template variants, resets / repeats / motion loss, the 2-slot tier and letterbox / pillarbox pictures. The consumers' scene
-answer (`Params::sceneRestart`) follows the model's decision line for line; a fade or a soft reset reaches the slots through the one
-`fade_keep` of the admission pass (tab row 1). Not on the GPU
-yet: the queued-mode future slot / referee and the camera homography chain (the model without them is what runs).
-
-Memory (TextureBytes, exact for the allocation): 3840x2160 **945 MiB** at 5 slots (grain split 253 MiB, slot atlas 396,
-cleaner accumulators 127, delta / previous grain / output 142, block grids ~24), **701 MiB** at 2 slots; 1920x1080 about a
-quarter. The store is tier-able: `Params::slots` (1..5, model `Tuning::slots`), `SlotsForBudget(bytes, w, h)` picks the
-largest that fits; below 5 the status says "store N of 5 slots (memory tier)". Further savings (not done): aliasing the
-cleaner accumulators onto the split's band texture (-127 MiB), half-resolution base (README plan).
-
-Time (estimates; TemporalDetailGpuTiming measures on hardware): ~1.3 G texel reads per 4K frame at 5 slots worst case
-(EVAL, PROJ and TRANSFER each sample every live slot with 4x4 Catmull-Rom), plus the grain split (~0.7 G) and, on
-admission frames, the cleaner (~4 GMAC). RTX 3090: ~5-8 ms at 4K (~1.5-2 ms at 1080p); RTX 3050 Ti laptop: ~20-35 ms at
-4K (~5-9 ms at 1080p) - not real-time at 4K on the laptop with 5 slots. Next optimisation: shared-memory slot tiles per
-block (the warp is near a translation per block, ~10x fewer reads).
-
-Renderer call sites needed (after the Bill merge; none made): (1) add GrainSplitGpu.cpp and TemporalDetailGpu.cpp to
-VideoProcessor-VPRenderer(.Beta).vcxproj; (2) in the prepass after the re-base (texture_restore's position), when
-`temporal_detail = steady`: `Module::Apply(gpu, dispatch, rebasedFrame, params, out)` with seq / content rate / plane lines
-/ Indicator stamps / the scene answer `params.sceneRestart = SharedSceneSource::Read(seq)` (the production reader and
-`cut_soft_reset`, in place of the cut / fade flags) / the active picture rect / backward (and forward) vector textures scaled to the
-re-based plane; on false render the frame as it was and show "Temporal detail: inactive (<reason>)"; (3) `Forget()` (and
-`SharedSceneSource::Forget()`) on the
-existing Forget triggers; (4) `FieldMotionSource::Prune(presented)` (or the host's own vector ring) per presented frame;
-(5) the memory tier from the card profile (`SlotsForBudget`); (6) settings keys into RendererProfileConfig / Config /
-slots.json with the migration in "Migration" below (`cut_soft_reset` is the existing detail pulse / texture restore key, not a
-new one); (7) the scene read declared in the module's ConsumerRow (ProductCatalog.h row 10: `kP4SourceStats`, as detail pulse /
-texture restore).
+- **Luma pipeline (`TdV2Gpu`):** 4-stage LDS-tiled FP32 compute pipeline (`Pass 1` motion gate + 20x20 LDS bicubic warp + separable/fused U2 bands -> `Pass 2A/2B` coalesced cell-moment reduction, Chan-Pebay merge, and active-set solve + `td.maps` `RGBA16F` diagnostic output -> `Pass 3` DCT POCS carry -> `Pass 4` single-dispatch fused apply + Layer-4 grain guard). `Mode::Off` executes zero dispatches; `Mode::Shadow` skips `out_y` store.
+- **Chroma pipeline (`TdV2ChromaGpu`):** operates on packed `RG32F` `(Cb, Cr)` at the exact coded chroma grid (1/4 for 4:2:0, 1/2 for 4:2:2, 1:1 for 4:4:4/RGB) with zero-copy signed-delta output (`enableLeanChromaLumaReuse` supported).
+- **Wave P3 zero-image-change GPU/dispatch optimizations:**
+  - `TdV2Shaders` and `TdV2ChromaGpu` expose static `Cached*()` accessors for all 20 shader builders (13 luma + 7 chroma, keeping verbatim `Build*()` compatibility) plus geometry/config-keyed composed pass-header caches cleared on `Release()`.
+  - Direct GPU writes to non-aliasing export targets for `motion_gate`, `cell_weights`, and `cell_diag_c` (eliminating up to 3 copy dispatches + 3 barriers/frame with automatic copy fallback).
+  - Zero-copy `CellMotionField*` and stack `RefSpec` arrays, static physics caching (`GetLumaStaticPhysics`), unified `anchorBarredTex_[0]` `blit_dst` (removing frame-2 `pl_tex_recreate`), GPU `pl_tex_clear`, and `ebPriorIsZeroed_` tracking.
+- **Wiring status:** library-ready and tested standalone (WARP + hardware timing); not yet wired into `EntranceSegment` / `VpvHostAccess` (connects at Wave 4–6 integration; `TdProducts::kEngineRequestedToday` remains `false`).
 
 ## Tests and shaders
 
-`TemporalDetailShaders.h` holds the GLSL; `tests/TemporalDetailGpuTests.cpp` (GpuWarp; timing GpuHardware) checks the
-split and the module against the models. `tests/TemporalDetailModelTests.cpp` (CPU, model only): off identity, I/B pulse, sub-pixel pans, focus pulls,
-rack focus, motion blur, occlusion, cuts and stamps, determinism, grain (owner bounds on a two-seed grain isolate; the
-current grain untouched), the grain guard against forced damage, the gain decomposition (structure vs grain), the grain
-split's exact add-back, flicker, future referee, irregular patterns, scale and rate, camera-adapter fallback, boost
-fallback, settings parsing, the active picture (letterbox / pillarbox with a pan: bars bit-exact, output independent of the
-bar level and identical to the picture processed alone), the bounded motion source (10,000 frames).
+- **v1 CPU model tests:** `tests/TemporalDetailModelTests.cpp` (CPU model only: off identity, I/B pulse, sub-pixel pans, focus pulls, rack focus, motion blur, occlusion, cuts and stamps, determinism, grain bounds, guard, active picture, bounded motion source).
+- **Products & shared `td.maps`:** `products/tests/TdProductsTests.cpp`, `shared/TdMapsView.h`.
+- **TD v2 CPU & GPU suites (`v2/tests/`):** 23 test files covering blend math, frame role, reference engine, scheduler/settings, SOTA 1–10 upgrades, Pass 3/4 Red-Team suites, packed chroma GPU (`TdV2Sota3ChromaGpuTests.cpp`), WARP parity (`TdV2GpuWarpTests.cpp`, `TdV2UpgradeGpuWarpTests.cpp`), and hardware timing (`TdV2GpuHwTimingTests.cpp`).
+- **Wave P3 GPU/VRAM/cache parity:** `src/VP-V/modules/scaling/rebase/tests/WaveP3GpuVramKernelTests.cpp` and `src/VP-V/modules/repair/grain_split/tests/WaveP3GpuParityTests.cpp`.
 
 ## Grain split read path (SA2)
 

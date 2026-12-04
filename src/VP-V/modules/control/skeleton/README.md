@@ -9,6 +9,13 @@ byte as before.
 
 Unit: control/skeleton
 
+## Current Architecture / Teardown & Compute-Once Summary
+
+- **Compute-once (`SkeletonAcquire` / `SkeletonModule`):** `Acquire(id, seq, AcquireForm::Cpu | Gpu, VariantKey)` (`src/VP-V/core/SkeletonAcquire.h/.cpp`) checks lane slot -> frame memo spot -> one owner fill (`RegisterOwnerFill`), keeping `Computed() <= 1` per `(frame, product, variant)`. Wave P3 (`SkeletonAcquire.cpp`) removed hot-path `Acquire` heap allocations, and `SkeletonModule.cpp` adds Q6 depth-scaled `LaneSlot` P10 reuse for uncropped 8/12-bit limited-range UNORM sources.
+- **Strict `OnGpuReleased` teardown contract (`VpvRenderer.cpp` -> `LvrHostAccess.inl` -> `SkeletonModule.cpp`):**
+  1. Derived `~Vpv::Renderer()` drains `IngressGate`, then `BeforeRendererDestroying` / `BeforeBuild` (`src/VP-V/host/LvrHostAccess.inl`) joins worker/render/conversion threads and calls `VpvHostAccess::OnGpuReleased(m_impl.get())` **while `m_impl` and `d3d11->gpu` are still live** (before `ImplState` destruction), so `Lifecycle::GpuReleased` tears down `SkeletonGpuDispatcher` cleanly and `ComputeOnce` prints its shutdown summary without a `pl_gpu` UAF or stale pointer across `ImplState` address reuse; base `~LibplaceboVideoRenderer() -> RetireOutput() -> OnGpuReleased` is then an idempotent no-op (`FindImpl == nullptr`).
+  2. Inside `SkeletonModule::OnLifecycle` (`GpuReleased` / `Shutdown`, 4-step order): (1) clear `rec->plGpu`, `sealObserver`, `externalLiveFill`; (2) under `ownerFillsMutex_`, `DetachMemoGpu(*mh, true)` frees memo GPU spots and `OwnerGpuDevice` textures while `pl_gpu` is live; (3) `Teardown(st, false, true)` joins worker threads and releases `SkeletonGpuDispatcher`; (4) `records_.Remove`, `EraseExternal`, clear store/seal demand, `CodingEvidence::GpuRegistry::ClearHost`, `SceneRecordReader::ClearCaptureSequences`, and `EraseRaiseSeen` (`externalErasures_` stays bounded at 64). On dead-renderer address reuse without `GpuReleased`, `BeforeBuild`/`AfterRetire` destroy stale `ImplState` and `GpuCreated` / `Reconcile` abandon (`dispatcher->Abandon()`, `DetachMemoGpu(*mh, false)`) without touching the dead `pl_gpu`.
+
 ## Settings
 
 Keys of `[vpv.skeleton]` in `VideoProcessor.cfg`. The file is read at `GpuCreated` and at every `SettingsApplied` (`code != 0` = the Original
@@ -512,10 +519,10 @@ Acquire beyond capacity, for a tier the plan shed, outside a scope or off-thread
 
 ### Call sites for the hook layer (not wired here; zero Bill-file lines)
 
-1. Renderer ownership: one `ScratchArena<PlTexBackend>` created with the libplacebo gpu next to the module objects in `LibplaceboVideoRenderer` (reserve after each governor update: `ArenaGrantFor(requests, grant of kUserScratchArena)` then `PlanArena(requests, tier)` then `Reserve`). Requests come from `TextureRestore::ArenaRequests` (and later modules).
-2. Per frame: `arena.BeginFrame()` at render start; after the frame `Sync(registry, arena.FrameDecision())` (FallbackCatalog) in the place where `GetFallbacksStatus` (`LibplaceboVideoRenderer.cpp`, near line 33017) collects the entries.
-3. Ctrl+Alt+D ledger: `VramLedgerLines(tierPlan, arena.Plan(), registry)` appended to the diagnostic history written by `LibplaceboVideoRenderer::WriteDiagnosticHistory` (near line 37965). No generic provider registry exists yet; adding one is the M2 hook.
-4. `TextureRestore::Params::arena` receives the arena pointer where the renderer builds the texture restore Params.
+1. Renderer ownership: one `ScratchArena<PlTexBackend>` created with the libplacebo gpu next to the module objects in `VpvHostAccess::ImplState` (`src/VP-V/host/LvrHostAccess.inl`; reserve after each governor update: `ArenaGrantFor(requests, grant of kUserScratchArena)` then `PlanArena(requests, tier)` then `Reserve`). Requests come from `TextureRestore::ArenaRequests` (and later modules).
+2. Per frame: `arena.BeginFrame()` at render start; after the frame `Sync(registry, arena.FrameDecision())` (FallbackCatalog) where `LvrHostAccess.inl` collects fallback entries.
+3. Ctrl+Alt+D ledger: `VramLedgerLines(tierPlan, arena.Plan(), registry)` appended to the diagnostic history written in `LvrHostAccess.inl`.
+4. `TextureRestore::Params::arena` receives the arena pointer where `EntrancePlanner.inl` builds the texture restore Params.
 
 ### How to build / test
 

@@ -24,7 +24,7 @@ Long-memory add-on on A's output: texture restore (~2 s peak-hold fine-band refe
 
 ## How the code works
 
-Two independent modules run in one slot, in this order: detail pulse stabilise (`DetailPulse.*`, the breathing reduction), then texture restore (`TextureRestore.*`). The maths are documented at the top of each header and in docs/VP-detail-restore.md. The CPU reference models (src/VideoProcessor-Test/DetailPulseModel.h and TextureRestoreModel.h) share the constants.
+Two independent modules run in one slot, in this order: detail pulse stabilise (`DetailPulse.*`, the breathing reduction), then texture restore (`TextureRestore.*`). The maths are documented at the top of each header and in `docs/VP-detail-restore.md`. The CPU reference models (`src/VP-V/tests/support/DetailPulseModel.h` and `TextureRestoreModel.h`) share the constants.
 
 ### Public API
 
@@ -41,7 +41,9 @@ Two independent modules run in one slot, in this order: detail pulse stabilise (
 
 - Constants shared with the model (bands 1 / 2.5 / 6 px, 16 px tiles x `Scale`, 2 s hold half-life, focus and pull gates), `kDefaultCap` 1.5, `kCapMin`/`kCapMax` 1.0..2.0.
 - `Params`: `cap`, `colorDepth`, `planeLines`, `sourceHz`, `bitrateQuality`, `field`/`fieldScale`/`fieldScaleX`, `sequence`.
-- `Module::Apply`: seven passes. Half-resolution low bands; tile statistics; neutral grain fallback (when P11 `re_s4` is absent); references and gains (with the shared judge's `restart_all` verdict passed as a uniform); apply. A repeat reuses its frame's gains with its own low bands (`lowRepeat`) and never advances the references. A `cap` of 1.0 returns the input itself and restarts the references when the cap rises.
+- `Module::Apply`: acquires shared grain energy before running local work — first P11 (`re_s4`), else on uncropped planes shared P10 (`kP10GrainSplit` blocks, including Wave P3 Q6 depth-scaled `LaneSlot` P10 reuse on uncropped 8/12-bit limited-range UNORM sources with `laneScale = BlockSizeFor(h)/16` and exact `(cu * DepthScale)^2` scaling, rejecting float, full-range, LSB-aligned R16, and cropped letterbox), else on cropped/rebased planes a local `Compact` `GrainSplit` (whose half-res `low` target is reused directly on UNORM planes to skip `TextureRestore`'s own low-band blur passes). When `upstreamProcessed` is true (deband/pulse modified the plane), it declines visibly and returns `source` unchanged. Otherwise the compute pipeline fuses half-res 2x2 box decimation + horizontal `s2`/`s3` blur into shared memory (`FUSED_HALF_LOWH`, with an unshared fallback, eliminating the intermediate `half` texture) followed by tiled vertical blur (`TILED_LOWV`), `STATS`, neutral `GRAIN` fallback when P11/P10/localSplit is absent, `REF` (taking `restart_all` as a uniform), and `APPLY`. A repeat reuses its frame's gains with its own low bands (`lowRepeat`) and never advances the references. A `cap` of 1.0 returns the input itself and restarts the references when the cap rises.
+- `DetailPulse` (Wave P3): `DetailPulse.cpp` caches scale- and gatherable-keyed `BlockedConvGlsl` / `WeightsGlsl` / `BandMemo` / pass headers (`CachedPulseHeaders`, `ReduceHeaderFor`, `DefinesFor`) to eliminate steady-state per-frame string/vector allocations and binds active-picture bounds via `pic_rect` uniforms.
+- `CrossfadeMix` (`CrossfadeMix.h/.cpp`, Wave P3): crossfading re-base paths reclaim idle 4K `rgba32f` textures via `FeatureTextureIdle::Releaser` (`TickIdle` called from `EntranceHostMembers.inl` with thrash backoff, `memoryPressure` override, and a mid-mix `capturedValid` guard).
 - `ApplyForeign`, `Forget()`, `Release(gpu)`, `LastError()`, `Failures()`, `Frames()`, `HistorySequence()`.
 
 ### Data flow
@@ -56,7 +58,7 @@ Call sites (`src/VP-V/segments/EntranceSegment.cpp`, `Segment::Detail` and `Segm
 - Crossfade path being left: `ApplyForeign` with `planeLines` scaled by the factor ratio, only when a decision for this frame is held.
 - Look-ahead: once per new source frame, only when the de-judder uploaded the next frame (two planes, not RGB) and no re-base is engaged. It is also checked when a cached or ring entrance result is reused.
 
-The host (`LibplaceboVideoRenderer.cpp`) owns both modules and fills `detailPulseParams` / `textureRestoreParams` and the `detailPulseRuns` / `textureRestoreRuns` flags once per frame. Both are off while smooth motion or deinterlacing runs. The field is the de-judder's only when its estimate is for this source frame and motion validity is current; texture restore also needs a one-period field. The content rate is the pulldown film rate, else the measured capture rate, else the nominal rate. Both histories restart (`Forget`) on motion invalidations, a re-base factor change, and when a stage stops running.
+The host (`VpvHostAccess::ImplState` in `src/VP-V/host/LvrHostAccess.inl`, planned by `src/VP-V/segments/EntrancePlanner.inl`) owns both modules and fills `detailPulseParams` / `textureRestoreParams` and the `detailPulseRuns` / `textureRestoreRuns` flags once per frame. Both are off while smooth motion or deinterlacing runs. The field is the de-judder's only when its estimate is for this source frame and motion validity is current; texture restore also needs a one-period field. The content rate is the pulldown film rate, else the measured capture rate, else the nominal rate. Both histories restart (`Forget`) on motion invalidations, a re-base factor change, and when a stage stops running.
 
 ### Threading
 
@@ -86,7 +88,7 @@ Neither module produces a "Fallbacks engaged" entry. The listed `Texture restore
 
 ### Dependencies to lift it
 
-libplacebo (compute shaders through `pl_dispatch`) and `pch.h`. `DetailPulse` also needs `src/VideoProcessor-Lib/vprenderer/GrainPreserve.h` and `VpDebander.h` (repair.deband, for the look-ahead), plus the shared unit U3 `src/VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h`: the low band's 2x2 mean (`load_low` sbox and `LOW_BODY_FAST`) is `vpu_half_luma_mean4` (`VpUnit::HalfLuma::GlslMean4()`, injected into the band and low-pass headers); the four taps stay DetailPulse's picture-clamped reads (U3 one copy, bit-identical: x * 0.25 and 0.25 * x are the same product). `TextureRestore` needs neither: it has its own coding-noise curve (its private `Smoothstep` copy is gone: the one copy is `RampMath::Smoothstep` in core/Ramp.h, rule `Unguarded`). Both are compiled into VideoProcessor-VPRenderer(.Beta) and VideoProcessor-Test. The forwarding headers src/VideoProcessor-Lib/vprenderer/DetailPulse.h and TextureRestore.h keep old includes building until M2.
+libplacebo (compute shaders through `pl_dispatch`) and `pch.h`. `DetailPulse` also needs `VP-V/core/vprenderer/GrainPreserve.h` and `VpDebander.h` (repair.deband, for the look-ahead), plus the shared unit U3 `src/VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h`: the low band's 2x2 mean (`load_low` sbox and `LOW_BODY_FAST`) is `vpu_half_luma_mean4` (`VpUnit::HalfLuma::GlslMean4()`, injected into the band and low-pass headers); the four taps stay DetailPulse's picture-clamped reads (U3 one copy, bit-identical: x * 0.25 and 0.25 * x are the same product). `TextureRestore` needs neither: it has its own coding-noise curve (its private `Smoothstep` copy is gone: the one copy is `RampMath::Smoothstep` in `core/Ramp.h`, rule `Unguarded`). Both are compiled into `VideoProcessor-VPRenderer(.Beta)` via `src/VP-V/build/VpvRendererCommon.items.props` and `VideoProcessor-Test` (with no legacy forwarding headers remaining).
 
 ### Test it standalone
 
@@ -148,7 +150,6 @@ Chain tests:
 
 ## Known issues / open items
 
-- efficiency rebuild (fused passes, shared-memory tile stats)
 - redesign to measure in the A-cleaned domain
 
 ## Where the code lives (live file list)
@@ -159,14 +160,11 @@ Code location: **migrated**. The authoritative list is `live_files` in [MANIFEST
 - `src/VP-V/modules/repair/texture_restore/DetailPulse.h`
 - `src/VP-V/modules/repair/texture_restore/TextureRestore.cpp`
 - `src/VP-V/modules/repair/texture_restore/TextureRestore.h`
+- `src/VP-V/modules/repair/texture_restore/SceneRestart.h`
+- `src/VP-V/modules/repair/texture_restore/CrossfadeMix.cpp` / `.h`
 - `docs/VP-detail-restore.md`
 
-Forwarding headers at the legacy path (removed in M2; they only keep files on active branches building, new code includes the `<VP-V/...>` path):
-
-- `src/VideoProcessor-Lib/vprenderer/TextureRestore.h`
-- `src/VideoProcessor-Lib/vprenderer/DetailPulse.h`
-
-The call-site glue (`Segment::Detail`, `Segment::DetailLookAhead`) is in the entrance segment, `src/VP-V/segments/EntranceSegment.cpp`. The per-frame parameters are set in `src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp`, which owns the modules.
+The call-site glue (`Segment::Detail`, `Segment::DetailLookAhead`) is in the entrance segment, `src/VP-V/segments/EntranceSegment.cpp`. The per-frame parameters are planned in `src/VP-V/segments/EntrancePlanner.inl` and the modules are owned by `VpvHostAccess::ImplState` (`src/VP-V/host/LvrHostAccess.inl`).
 
 ## Migration directive
 
@@ -201,16 +199,16 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 
 ## Scratch arena (SA1)
 
-- Temporaries from the arena (when Params::arena is set): Apply's `half` (one float-1 texture, half-resolution) and `tmp` (one float-2); ApplyForeign's trio `fHalf`, `fTmp`, `fLow` (one float-1, two float-2, half of the foreign dims). Formats are the ones the module already uses (FloatFormat), mapped with PlTexBackend::FormatOf; `TextureRestore::ArenaRequests(gpu, planeW, planeH, foreignW, foreignH)` lists them.
-- Scope ids: `kArenaScopeApply` 0x0101 (owner `texture_restore`), `kArenaScopeForeign` 0x0102 (owner `texture_restore_foreign`). Tier T1: shed by the governor before T0.
-- Fallback: no scratch texture (arena short, plan empty, tier shed) = "scratch memory short": that frame is rendered without texture restore (Apply returns false, ScratchShort() true, the failure counts). It is visible through the FallbackCatalog entry `scratch_arena` and the existing texture restore entry (TextureRestoreFailed). The failure restarts the references, so the module recovers by itself on the first frame after the arena returns.
-- Off = byte-identical: with Params::arena null the code path and the private textures are exactly as before; with an arena the output is byte-identical (test TextureRestoreGpuArenaIsByteIdentical).
+- Temporaries from the arena (when `Params::arena` is set): `Apply`'s `tmp` (one float-2 texture, half-resolution; `half` is eliminated by the Wave P3 shared-memory `FUSED_HALF_LOWH` pass) plus optional `localSplitFallback` working textures (`GrainSplit::Gpu::kArenaScope`, Tier T1); `ApplyForeign`'s pair `fTmp`, `fLow` (two float-2 textures at half the foreign dims; `fHalf` is likewise eliminated). Formats are the ones the module already uses (`FloatFormat`), mapped with `PlTexBackend::FormatOf`; `TextureRestore::ArenaRequests(gpu, planeW, planeH, foreignW, foreignH, localSplitFallback)` lists them.
+- Scope ids: `kArenaScopeApply` 0x0101 (owner `texture_restore`), `kArenaScopeForeign` 0x0102 (owner `texture_restore_foreign`), and `GrainSplit::Gpu::kArenaScope` when `localSplitFallback` is true. Tier T1: shed by the governor before T0.
+- Fallback: no scratch texture (arena short, plan empty, tier shed) = "scratch memory short": that frame is rendered without texture restore (`Apply` returns false, `ScratchShort()` true, the failure counts). It is visible through the FallbackCatalog entry `scratch_arena` and the existing texture restore entry (`TextureRestoreFailed`). The failure restarts the references, so the module recovers by itself on the first frame after the arena returns.
+- Off = byte-identical: with `Params::arena` null the code path and the private textures are exactly as before; with an arena the output is byte-identical (test `TextureRestoreGpuArenaIsByteIdentical`).
 - Persistent state (output, low bands, repeat bands, tile statistics, grain, references, gains, state, foreign output) stays private: it is history or the returned output and migrates in SA6/SA7/SA8/SA12.
-- Host call site to wire (hook layer, NOT done here): the renderer owns one `ScratchArena<PlTexBackend>`, reserves `PlanArena(requests, tier)` with the tier from the governor grant of `kUserScratchArena` (via ArenaGrantFor), calls `BeginFrame()` per frame, and passes the arena in `Params::arena`.
+- Host call site to wire (hook layer, NOT done here): the renderer host (`VpvHostAccess::ImplState` in `src/VP-V/host/LvrHostAccess.inl`) owns `ScratchArena<PlTexBackend>`, reserves `PlanArena(requests, tier)` with the tier from the governor grant of `kUserScratchArena` (via `ArenaGrantFor`), calls `BeginFrame()` per frame, and passes the arena in `Params::arena`.
 
 ## Private GPU textures (skeleton rule)
 
-This module still creates its own GPU textures (see the static test src/VP-V/tests/PrivateTextureScanTests.cpp). Its per-frame half-resolution temporaries (half, tmp, and the foreign-geometry trio) come from the shared scratch arena when Params::arena is set (SA1); its persistent state (low bands, tile statistics, references, gains, output) stays private and migrates in SA6/SA7/SA8/SA12.
+This module still creates its own GPU textures (see the static test `src/VP-V/tests/PrivateTextureScanTests.cpp`). Its per-frame half-resolution temporaries (`tmp`, optional `localSplitFallback`, and the foreign-geometry pair `fTmp`/`fLow`) come from the shared scratch arena when `Params::arena` is set (SA1 + Wave P3); its persistent state (low bands, tile statistics, references, gains, output) stays private and migrates in SA6/SA7/SA8/SA12.
 
 ## Design goal, philosophy and decisions
 
