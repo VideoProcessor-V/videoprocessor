@@ -146,105 +146,153 @@ vec2 td_sample_half_ld3(sampler2D halfTex, ivec2 p, ivec4 halfActive)
 )GLSL";
 
 	// Build exact CPU-supplied U2 VpUnit::BandFromBase tap arrays for full-res Reference L/M/H/D3 decomposition.
+	const std::string& CachedBandTapsHeader()
+	{
+		static const std::string cached = []() -> std::string {
+			const auto tFine = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaFine, 3.0, true, 0.0);
+			const auto tBase = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaBase, 3.0, true, 0.0);
+			const auto tLow  = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaLow,  3.0, true, 0.0);
+			const int rFine = static_cast<int>(tFine.size() / 2);
+			const int rBase = static_cast<int>(tBase.size() / 2);
+			const int rLow  = static_cast<int>(tLow.size() / 2);
+
+			std::string s;
+			s += VpvGpu::DefineInt("TD_RAD_FINE", rFine);
+			s += VpvGpu::DefineInt("TD_RAD_BASE", rBase);
+			s += VpvGpu::DefineInt("TD_RAD_LOW",  rLow);
+			s += VpvGpu::ConstArray("TD_TAP_FINE", static_cast<int>(tFine.size()),
+				[&](int i) { return tFine[static_cast<size_t>(i)]; });
+			s += VpvGpu::ConstArray("TD_TAP_BASE", static_cast<int>(tBase.size()),
+				[&](int i) { return tBase[static_cast<size_t>(i)]; });
+			s += VpvGpu::ConstArray("TD_TAP_LOW", static_cast<int>(tLow.size()),
+				[&](int i) { return tLow[static_cast<size_t>(i)]; });
+			return s;
+		}();
+		return cached;
+	}
+
 	std::string BuildBandTapsHeader()
 	{
-		const auto tFine = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaFine, 3.0, true, 0.0);
-		const auto tBase = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaBase, 3.0, true, 0.0);
-		const auto tLow  = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaLow,  3.0, true, 0.0);
-		const int rFine = static_cast<int>(tFine.size() / 2);
-		const int rBase = static_cast<int>(tBase.size() / 2);
-		const int rLow  = static_cast<int>(tLow.size() / 2);
-
-		std::string s;
-		s += VpvGpu::DefineInt("TD_RAD_FINE", rFine);
-		s += VpvGpu::DefineInt("TD_RAD_BASE", rBase);
-		s += VpvGpu::DefineInt("TD_RAD_LOW",  rLow);
-		s += VpvGpu::ConstArray("TD_TAP_FINE", static_cast<int>(tFine.size()),
-			[&](int i) { return tFine[static_cast<size_t>(i)]; });
-		s += VpvGpu::ConstArray("TD_TAP_BASE", static_cast<int>(tBase.size()),
-			[&](int i) { return tBase[static_cast<size_t>(i)]; });
-		s += VpvGpu::ConstArray("TD_TAP_LOW", static_cast<int>(tLow.size()),
-			[&](int i) { return tLow[static_cast<size_t>(i)]; });
-		return s;
+		return CachedBandTapsHeader();
 	}
 
 	// Build exact CPU-supplied U2 VpUnit::BandFromBase half-resolution tap arrays for compact RealTime (L, D3).
+	const std::string& CachedHalfBandTapsHeader()
+	{
+		static const std::string cached = []() -> std::string {
+			const double hsBase = VpUnit::BandFromBase::HalfSigma(VpUnit::BandFromBase::kSigmaBase);
+			const double hsLow  = VpUnit::BandFromBase::HalfSigma(VpUnit::BandFromBase::kSigmaLow);
+			const auto tHBase = VpUnit::BandFromBase::Taps<double>(hsBase, 3.0, true, 0.0);
+			const auto tHLow  = VpUnit::BandFromBase::Taps<double>(hsLow,  3.0, true, 0.0);
+			const int rHBase = static_cast<int>(tHBase.size() / 2);
+			const int rHLow  = static_cast<int>(tHLow.size() / 2);
+
+			std::string s;
+			s += VpvGpu::DefineInt("TD_RAD_HBASE", rHBase);
+			s += VpvGpu::DefineInt("TD_RAD_HLOW",  rHLow);
+			s += VpvGpu::ConstArray("TD_TAP_HBASE", static_cast<int>(tHBase.size()),
+				[&](int i) { return tHBase[static_cast<size_t>(i)]; });
+			s += VpvGpu::ConstArray("TD_TAP_HLOW", static_cast<int>(tHLow.size()),
+				[&](int i) { return tHLow[static_cast<size_t>(i)]; });
+			return s;
+		}();
+		return cached;
+	}
+
 	std::string BuildHalfBandTapsHeader()
 	{
-		const double hsBase = VpUnit::BandFromBase::HalfSigma(VpUnit::BandFromBase::kSigmaBase);
-		const double hsLow  = VpUnit::BandFromBase::HalfSigma(VpUnit::BandFromBase::kSigmaLow);
-		const auto tHBase = VpUnit::BandFromBase::Taps<double>(hsBase, 3.0, true, 0.0);
-		const auto tHLow  = VpUnit::BandFromBase::Taps<double>(hsLow,  3.0, true, 0.0);
-		const int rHBase = static_cast<int>(tHBase.size() / 2);
-		const int rHLow  = static_cast<int>(tHLow.size() / 2);
-
-		std::string s;
-		s += VpvGpu::DefineInt("TD_RAD_HBASE", rHBase);
-		s += VpvGpu::DefineInt("TD_RAD_HLOW",  rHLow);
-		s += VpvGpu::ConstArray("TD_TAP_HBASE", static_cast<int>(tHBase.size()),
-			[&](int i) { return tHBase[static_cast<size_t>(i)]; });
-		s += VpvGpu::ConstArray("TD_TAP_HLOW", static_cast<int>(tHLow.size()),
-			[&](int i) { return tHLow[static_cast<size_t>(i)]; });
-		return s;
+		return CachedHalfBandTapsHeader();
 	}
 
 	// Build exact fine-band tap array only (for compact RealTime full-res (M, H) and Layer-4 TdGuardPort).
+	const std::string& CachedFineTapHeader()
+	{
+		static const std::string cached = []() -> std::string {
+			const auto tFine = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaFine, 3.0, true, 0.0);
+			const int rFine = static_cast<int>(tFine.size() / 2);
+			std::string s;
+			s += VpvGpu::DefineInt("TD_RAD_FINE", rFine);
+			s += VpvGpu::ConstArray("TD_TAP_FINE", static_cast<int>(tFine.size()),
+				[&](int i) { return tFine[static_cast<size_t>(i)]; });
+			return s;
+		}();
+		return cached;
+	}
+
 	std::string BuildFineTapHeader()
 	{
-		const auto tFine = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaFine, 3.0, true, 0.0);
-		const int rFine = static_cast<int>(tFine.size() / 2);
-		std::string s;
-		s += VpvGpu::DefineInt("TD_RAD_FINE", rFine);
-		s += VpvGpu::ConstArray("TD_TAP_FINE", static_cast<int>(tFine.size()),
-			[&](int i) { return tFine[static_cast<size_t>(i)]; });
-		return s;
+		return CachedFineTapHeader();
 	}
 
 	// Build exact half-res Gaussian semigroup complement taps for kBandMemo D3 = L - G(kSigmaLow):
 	//   G(kSigmaLow) = G(kSigmaBase) * G(sigmaDiff), sigmaDiff = sqrt(kSigmaLow^2 - kSigmaBase^2).
 	// Evaluated at half resolution on the already-bandlimited L = G(kSigmaBase) (aliasing < -60 dB).
+	const std::string& CachedHalfDiffTapHeader()
+	{
+		static const std::string cached = []() -> std::string {
+			const double sigmaDiff = std::sqrt(
+				VpUnit::BandFromBase::kSigmaLow * VpUnit::BandFromBase::kSigmaLow -
+				VpUnit::BandFromBase::kSigmaBase * VpUnit::BandFromBase::kSigmaBase);
+			const double sigmaHalfDiff = 0.5 * sigmaDiff;
+			const auto tHDiff = VpUnit::BandFromBase::Taps<double>(sigmaHalfDiff, 3.0, true, 0.0);
+			const int rHDiff = static_cast<int>(tHDiff.size() / 2);
+			std::string s;
+			s += VpvGpu::DefineInt("TD_RAD_HDIFF", rHDiff);
+			s += VpvGpu::ConstArray("TD_TAP_HDIFF", static_cast<int>(tHDiff.size()),
+				[&](int i) { return tHDiff[static_cast<size_t>(i)]; });
+			return s;
+		}();
+		return cached;
+	}
+
 	std::string BuildHalfDiffTapHeader()
 	{
-		const double sigmaDiff = std::sqrt(
-			VpUnit::BandFromBase::kSigmaLow * VpUnit::BandFromBase::kSigmaLow -
-			VpUnit::BandFromBase::kSigmaBase * VpUnit::BandFromBase::kSigmaBase);
-		const double sigmaHalfDiff = 0.5 * sigmaDiff;
-		const auto tHDiff = VpUnit::BandFromBase::Taps<double>(sigmaHalfDiff, 3.0, true, 0.0);
-		const int rHDiff = static_cast<int>(tHDiff.size() / 2);
-		std::string s;
-		s += VpvGpu::DefineInt("TD_RAD_HDIFF", rHDiff);
-		s += VpvGpu::ConstArray("TD_TAP_HDIFF", static_cast<int>(tHDiff.size()),
-			[&](int i) { return tHDiff[static_cast<size_t>(i)]; });
-		return s;
+		return CachedHalfDiffTapHeader();
 	}
 
 	// Build exact full-res Gaussian semigroup complement taps for Reference kBandMemo D3 = L - G(kSigmaLow):
 	//   G(kSigmaLow) = G(kSigmaBase) * G(sigmaDiff), sigmaDiff = sqrt(kSigmaLow^2 - kSigmaBase^2) (OPUS-L1).
+	const std::string& CachedFullDiffTapHeader()
+	{
+		static const std::string cached = []() -> std::string {
+			const double sigmaDiff = std::sqrt(
+				VpUnit::BandFromBase::kSigmaLow * VpUnit::BandFromBase::kSigmaLow -
+				VpUnit::BandFromBase::kSigmaBase * VpUnit::BandFromBase::kSigmaBase);
+			const auto tFDiff = VpUnit::BandFromBase::Taps<double>(sigmaDiff, 3.0, true, 0.0);
+			const int rFDiff = static_cast<int>(tFDiff.size() / 2);
+			std::string s;
+			s += VpvGpu::DefineInt("TD_RAD_FDIFF", rFDiff);
+			s += VpvGpu::ConstArray("TD_TAP_FDIFF", static_cast<int>(tFDiff.size()),
+				[&](int i) { return tFDiff[static_cast<size_t>(i)]; });
+			return s;
+		}();
+		return cached;
+	}
+
 	std::string BuildFullDiffTapHeader()
 	{
-		const double sigmaDiff = std::sqrt(
-			VpUnit::BandFromBase::kSigmaLow * VpUnit::BandFromBase::kSigmaLow -
-			VpUnit::BandFromBase::kSigmaBase * VpUnit::BandFromBase::kSigmaBase);
-		const auto tFDiff = VpUnit::BandFromBase::Taps<double>(sigmaDiff, 3.0, true, 0.0);
-		const int rFDiff = static_cast<int>(tFDiff.size() / 2);
-		std::string s;
-		s += VpvGpu::DefineInt("TD_RAD_FDIFF", rFDiff);
-		s += VpvGpu::ConstArray("TD_TAP_FDIFF", static_cast<int>(tFDiff.size()),
-			[&](int i) { return tFDiff[static_cast<size_t>(i)]; });
-		return s;
+		return CachedFullDiffTapHeader();
 	}
 
 	// Build orthonormal 8x8 DCT-II basis matrix C[u * 8 + x] = c(u) * cos(pi * (2x + 1) * u / 16).
+	const std::string& CachedDctBasisHeader()
+	{
+		static const std::string cached = []() -> std::string {
+			const double invSqrt8 = 1.0 / std::sqrt(8.0);
+			const double scaleAc = 0.5;
+			return VpvGpu::ConstArray("TD_DCT8_BASIS", 64, [&](int idx) {
+				const int u = idx / 8;
+				const int x = idx % 8;
+				const double cu = (u == 0) ? invSqrt8 : scaleAc;
+				return cu * std::cos(kDctPi * (2.0 * static_cast<double>(x) + 1.0) * static_cast<double>(u) / 16.0);
+			});
+		}();
+		return cached;
+	}
+
 	std::string BuildDctBasisHeader()
 	{
-		const double invSqrt8 = 1.0 / std::sqrt(8.0);
-		const double scaleAc = 0.5;
-		return VpvGpu::ConstArray("TD_DCT8_BASIS", 64, [&](int idx) {
-			const int u = idx / 8;
-			const int x = idx % 8;
-			const double cu = (u == 0) ? invSqrt8 : scaleAc;
-			return cu * std::cos(kDctPi * (2.0 * static_cast<double>(x) + 1.0) * static_cast<double>(u) / 16.0);
-		});
+		return CachedDctBasisHeader();
 	}
 
 	// ---- PASS 0: Zero-Copy GPU Seed Copy & Cell-Target Zero (for ProcessFrameGpu on cut / first frame with no refs) ----
@@ -2651,9 +2699,16 @@ if (tid < 3)
 }
 )GLSL";
 
+	const std::string& CachedPass2CellStatsBody()
+	{
+		static const std::string cached =
+			std::string(kPass2CellStatsPart1) + kPass2CellStatsPart2a + kPass2CellStatsPart2b + kPass2CellStatsPart3;
+		return cached;
+	}
+
 	std::string BuildPass2CellStatsBody()
 	{
-		return std::string(kPass2CellStatsPart1) + kPass2CellStatsPart2a + kPass2CellStatsPart2b + kPass2CellStatsPart3;
+		return CachedPass2CellStatsBody();
 	}
 
 	// ---- PASS 2B (Speedup 2): Exact Chan-Pebay 3x3 Moment Merge + Blind A1/A2/A3 + KxK Solve + TdMaps ----
@@ -3266,9 +3321,15 @@ int td_solve_convex(int K, float C[3][3], float cVec[3], int solverMode, out flo
 }
 )GLSL";
 
+	const std::string& CachedPass2SolverHeader()
+	{
+		static const std::string cached = std::string(kPass2SolverHeaderPart1) + kPass2SolverHeaderPart2;
+		return cached;
+	}
+
 	std::string BuildPass2SolverHeader()
 	{
-		return std::string(kPass2SolverHeaderPart1) + kPass2SolverHeaderPart2;
+		return CachedPass2SolverHeader();
 	}
 
 	// ---- PASS 2-EB-PREP (TD-U4 / PROD-GPU-BUG-4 / PROD-GPU-BUG-5): Per-Cell Band-Pooled c_IV & Activity Class ----
@@ -3687,9 +3748,15 @@ for (int b = 0; b < 3; ++b)
 }
 )GLSL";
 
+	const std::string& CachedPass2EbPriorPrepBody()
+	{
+		static const std::string cached = std::string(kPass2EbPriorPrepPart1) + kPass2EbPriorPrepPart2;
+		return cached;
+	}
+
 	std::string BuildPass2EbPriorPrepBody()
 	{
-		return std::string(kPass2EbPriorPrepPart1) + kPass2EbPriorPrepPart2;
+		return CachedPass2EbPriorPrepBody();
 	}
 
 	// ---- PASS 2-EB (TD-U4 / OPT): Parallel (3 x 2) 1-Slice-Per-WG 4-Pass 8-Bit IEEE-754 Radix Exact Median + Centered tau^2 ----
@@ -5075,9 +5142,16 @@ imageStore(cell_diag_flags, cell, vec4(
     (cellSingleRefA2 ? 1.0 : 0.0) + (cellDpbVoterVetoed ? 2.0 : 0.0)));
 )GLSL";
 
+	const std::string& CachedPass2MergeAndSolveBody()
+	{
+		static const std::string cached =
+			std::string(kPass2MergeAndSolvePart1a) + kPass2MergeAndSolvePart1b + kPass2MergeAndSolvePart2a + kPass2MergeAndSolvePart2b + kPass2MergeAndSolvePart3;
+		return cached;
+	}
+
 	std::string BuildPass2MergeAndSolveBody()
 	{
-		return std::string(kPass2MergeAndSolvePart1a) + kPass2MergeAndSolvePart1b + kPass2MergeAndSolvePart2a + kPass2MergeAndSolvePart2b + kPass2MergeAndSolvePart3;
+		return CachedPass2MergeAndSolveBody();
 	}
 
 	// ---- PASS 1-ANC (UPG-BLKR-3 / H-4): GPU Per-Cell Held-Out Structure Check on Anchored Carry ----
@@ -6146,9 +6220,15 @@ float outY = inFull8x8 ? (td_is_bad(boundedDelta) ? 0.0 : boundedDelta) : boundE
 imageStore(delta_out, p, vec4(outX, outY, 0.0, 0.0));
 )GLSL";
 
+	const std::string& CachedPass3BlendAndBoundBody()
+	{
+		static const std::string cached = std::string(kPass3BlendAndBoundPart1) + kPass3BlendAndBoundPart2;
+		return cached;
+	}
+
 	std::string BuildPass3BlendAndBoundBody()
 	{
-		return std::string(kPass3BlendAndBoundPart1) + kPass3BlendAndBoundPart2;
+		return CachedPass3BlendAndBoundBody();
 	}
 
 	// ---- PASS 3B: Optional Codec-Grid-Aligned 8x8 DCT-II STRICT/CELL POCS (Speedup 7: Empty-Block Fetch Skip) ----
@@ -7162,9 +7242,15 @@ else
 }
 )GLSL";
 
+	const std::string& CachedPass4FusedApplyGuardBody()
+	{
+		static const std::string cached = std::string(kPass4FusedApplyGuardPart1) + kPass4FusedApplyGuardPart2;
+		return cached;
+	}
+
 	std::string BuildPass4FusedApplyGuardBody()
 	{
-		return std::string(kPass4FusedApplyGuardPart1) + kPass4FusedApplyGuardPart2;
+		return CachedPass4FusedApplyGuardBody();
 	}
 
 	// ---- PASS 4B (Fable L-3 / OPT-2): Zero-Blur Spatially Bilinear Layer-4 Grain-Guard Apply ----
@@ -8621,9 +8707,15 @@ if (tid == 0)
 }
 )GLSL";
 
+	const std::string& CachedPassAnchorAuditFusedBody()
+	{
+		static const std::string cached = std::string(kPassAnchorHeldOutPrefix) + kPassAnchorAuditFusedTail;
+		return cached;
+	}
+
 	std::string BuildPassAnchorAuditFusedBody()
 	{
-		return std::string(kPassAnchorHeldOutPrefix) + kPassAnchorAuditFusedTail;
+		return CachedPassAnchorAuditFusedBody();
 	}
 
 } // namespace Shaders

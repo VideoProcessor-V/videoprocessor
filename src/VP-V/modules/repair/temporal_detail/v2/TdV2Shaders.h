@@ -39,6 +39,12 @@ namespace Shaders
 {
 	extern const char* const kCoreHelpers;
 	extern const char* const kHalfBandSamplerHelper;
+	const std::string& CachedBandTapsHeader();
+	const std::string& CachedHalfBandTapsHeader();
+	const std::string& CachedFineTapHeader();
+	const std::string& CachedHalfDiffTapHeader();
+	const std::string& CachedFullDiffTapHeader();
+	const std::string& CachedDctBasisHeader();
 	std::string BuildBandTapsHeader();
 	std::string BuildHalfBandTapsHeader();
 	std::string BuildFineTapHeader();
@@ -88,17 +94,20 @@ namespace Shaders
 	extern const char* const kPass2CellStatsPart2a;
 	extern const char* const kPass2CellStatsPart2b;
 	extern const char* const kPass2CellStatsPart3;
+	const std::string& CachedPass2CellStatsBody();
 	std::string BuildPass2CellStatsBody();
 
 	// ---- PASS 2B (Speedup 2): Exact Chan-Pebay 3x3 Moment Merge + Blind A1/A2/A3 + KxK Solve + TdMaps ----
 	extern const char* const kPass2MergeSolveHeader;
 	extern const char* const kPass2SolverHeaderPart1;
 	extern const char* const kPass2SolverHeaderPart2;
+	const std::string& CachedPass2SolverHeader();
 	std::string BuildPass2SolverHeader();
 
 	// ---- PASS 2-EB-PREP (TD-U4 / PROD-GPU-BUG-4 / PROD-GPU-BUG-5): Per-Cell Band-Pooled c_IV & Activity Class ----
 	extern const char* const kPass2EbPriorPrepPart1;
 	extern const char* const kPass2EbPriorPrepPart2;
+	const std::string& CachedPass2EbPriorPrepBody();
 	std::string BuildPass2EbPriorPrepBody();
 
 	// ---- PASS 2-EB (TD-U4 / OPT): Parallel (3 x 2) 1-Slice-Per-WG 4-Pass 8-Bit IEEE-754 Radix Exact Median + Centered tau^2 ----
@@ -114,6 +123,7 @@ namespace Shaders
 	extern const char* const kPass2MergeAndSolvePart2a;
 	extern const char* const kPass2MergeAndSolvePart2b;
 	extern const char* const kPass2MergeAndSolvePart3;
+	const std::string& CachedPass2MergeAndSolveBody();
 	std::string BuildPass2MergeAndSolveBody();
 
 	// ---- PASS 1-ANC (UPG-BLKR-3 / H-4): GPU Per-Cell Held-Out Structure Check on Anchored Carry ----
@@ -128,6 +138,7 @@ namespace Shaders
 	extern const char* const kPass3BlendHeader;
 	extern const char* const kPass3BlendAndBoundPart1;
 	extern const char* const kPass3BlendAndBoundPart2;
+	const std::string& CachedPass3BlendAndBoundBody();
 	std::string BuildPass3BlendAndBoundBody();
 
 	// ---- PASS 3B: Optional Codec-Grid-Aligned 8x8 DCT-II STRICT/CELL POCS (Speedup 7: Empty-Block Fetch Skip) ----
@@ -138,6 +149,7 @@ namespace Shaders
 	extern const char* const kPass4FusedApplyGuardHeader;
 	extern const char* const kPass4FusedApplyGuardPart1;
 	extern const char* const kPass4FusedApplyGuardPart2;
+	const std::string& CachedPass4FusedApplyGuardBody();
 	std::string BuildPass4FusedApplyGuardBody();
 
 	// ---- PASS 4B (Fable L-3 / OPT-2): Zero-Blur Spatially Bilinear Layer-4 Grain-Guard Apply ----
@@ -170,6 +182,7 @@ namespace Shaders
 
 	// ---- PASS 1-ANC-FUSED (Pillar-2 Speedup #5): Fused Held-Out Structure Check + Real kDrift Audit in ONE Dispatch ----
 	extern const char* const kPassAnchorAuditFusedTail;
+	const std::string& CachedPassAnchorAuditFusedBody();
 	std::string BuildPassAnchorAuditFusedBody();
 
 } // namespace Shaders

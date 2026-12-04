@@ -408,6 +408,7 @@ namespace Gpu
 		}
 
 		bool ClearTexZeroR32(pl_gpu gpu, pl_tex tex, int w, int h);
+		bool ClearTexZeroR32WithScratch(pl_gpu gpu, pl_tex tex, int w, int h, std::vector<float>& scratch);
 
 		bool UploadFloats(pl_gpu gpu, pl_tex tex, const float* data);
 
@@ -717,7 +718,7 @@ namespace Gpu
 			int motionSlot = 0;                  // Motion texture slot in [0..2]
 			int refRole = 0;                     // Independent A1 role: 0=PrevPeak, 1=NextPeak, 2=PrevPeak2, 3=Carry
 			int frameSpan = 1;                   // Pass 4: positive frame span |t_cur - t_ref| for per-frame speed normalization (>= 1)
-			CellMotionField motion;
+			const CellMotionField* motion = nullptr;
 			bool isExactCopy = false;
 			Homography3x3 cameraHomography;
 			const std::vector<double>* focusConfidence = nullptr;
@@ -864,7 +865,8 @@ namespace Gpu
 			pl_gpu gpu,
 			pl_dispatch dispatch,
 			const CoreDispatchParams& p,
-			const std::vector<ActiveRefSpec>& refSpecs,
+			const ActiveRefSpec* refSpecs,
+			int refCount,
 			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>* arena,
 			CoreDispatchOutcome& oc,
 			StandInRegistry* standIns);
@@ -1027,6 +1029,165 @@ namespace Gpu
 
 		// Reusable readonly parameter SSBO for compute passes that exceed D3D11's 14-slot CBV binding limit.
 		pl_buf paramSsbo_ = nullptr;
+
+		// Composed GLSL pass-header caches (keyed by every compile-time #define input; cleared in Release()).
+		struct SeedHeaderKey
+		{
+			int w = 0;
+			int h = 0;
+			int cw = 0;
+			int ch = 0;
+			int cellPx = 0;
+
+			bool operator==(const SeedHeaderKey& o) const
+			{
+				return w == o.w && h == o.h && cw == o.cw && ch == o.ch && cellPx == o.cellPx;
+			}
+		};
+		struct SeedHeaderCache
+		{
+			bool valid = false;
+			SeedHeaderKey key{};
+			std::string staticGeom;
+			std::array<std::string, 32> seedCopyHdr;
+
+			void Clear() { *this = SeedHeaderCache{}; }
+		};
+
+		struct ChromaApplyHeaderKey
+		{
+			int dW = 0;
+			int dH = 0;
+			int dSubX = 0;
+			int dSubY = 0;
+			int cSubX = 0;
+			int cSubY = 0;
+
+			bool operator==(const ChromaApplyHeaderKey& o) const
+			{
+				return dW == o.dW && dH == o.dH && dSubX == o.dSubX && dSubY == o.dSubY &&
+				       cSubX == o.cSubX && cSubY == o.cSubY;
+			}
+		};
+		struct ChromaApplyHeaderCache
+		{
+			bool valid = false;
+			ChromaApplyHeaderKey key{};
+			std::string hdr;
+
+			void Clear() { *this = ChromaApplyHeaderCache{}; }
+		};
+
+		struct QualityEvHeaderKey
+		{
+			int w = 0;
+			int h = 0;
+			int cw = 0;
+			int ch = 0;
+			int cellPx = 0;
+			int sourceBits = 0;
+
+			bool operator==(const QualityEvHeaderKey& o) const
+			{
+				return w == o.w && h == o.h && cw == o.cw && ch == o.ch &&
+				       cellPx == o.cellPx && sourceBits == o.sourceBits;
+			}
+		};
+		struct QualityEvHeaderCache
+		{
+			bool valid = false;
+			QualityEvHeaderKey key{};
+			std::string hdr;
+
+			void Clear() { *this = QualityEvHeaderCache{}; }
+		};
+
+		struct CoreHeaderKey
+		{
+			int w = 0;
+			int h = 0;
+			int cw = 0;
+			int ch = 0;
+			int cellPx = 0;
+			int sourceBits = 0;
+			bool compactBands = false;
+			bool useNorm16Bands = false;
+			bool phaseAEarlyOut = false;
+			bool bilinearWarp = false;
+			bool checkerboardStats = false;
+			bool enableAqStepScaling = false;
+			bool needLumaStats = false;
+			bool anyRegionFeature = false;
+			bool hasExtFocus = false;
+			bool enableActiveCornerHuberRenorm = false;
+
+			bool operator==(const CoreHeaderKey& o) const
+			{
+				return w == o.w && h == o.h && cw == o.cw && ch == o.ch &&
+				       cellPx == o.cellPx && sourceBits == o.sourceBits &&
+				       compactBands == o.compactBands && useNorm16Bands == o.useNorm16Bands &&
+				       phaseAEarlyOut == o.phaseAEarlyOut && bilinearWarp == o.bilinearWarp &&
+				       checkerboardStats == o.checkerboardStats &&
+				       enableAqStepScaling == o.enableAqStepScaling &&
+				       needLumaStats == o.needLumaStats &&
+				       anyRegionFeature == o.anyRegionFeature &&
+				       hasExtFocus == o.hasExtFocus &&
+				       enableActiveCornerHuberRenorm == o.enableActiveCornerHuberRenorm;
+			}
+		};
+		struct CoreHeaderCache
+		{
+			bool valid = false;
+			CoreHeaderKey key{};
+			std::string staticGeom;
+			std::string norm16Defines;
+			std::string phaseADefine;
+			std::string motionGateHdr;
+			std::string refBandHdrH;
+			std::string refBandHdrHTrack;
+			std::string refBandHdrV;
+			std::string rtCurFineHdr;
+			std::string rtCurFineHdrTrack;
+			std::string rtHalf2DHdr;
+			std::array<std::string, 2> memoHdr;
+			std::string warpHdr;
+			std::string warpBandHdr;
+			std::array<std::string, 2> ancHdr;
+			std::string drHdr;
+			std::string p2aHdr;
+			std::string p2bSharedHdr;
+			std::string ebRedHdr;
+			std::string ebHistHdr;
+			std::string p2bHdr;
+			std::array<std::string, 4> bHdr;
+			std::string p3bDctHdr;
+			std::array<std::string, 8> lmHdr;
+			std::array<std::string, 8> p4Hdr;
+			std::string sgHdr;
+			std::string dpbKalmanHdr;
+			std::string dpbInitPrecHdr;
+			std::string csumHdr;
+
+			void Clear() { *this = CoreHeaderCache{}; }
+		};
+
+		SeedHeaderCache seedHeaderCache_;
+		ChromaApplyHeaderCache chromaApplyHeaderCache_;
+		QualityEvHeaderCache qualityEvHeaderCache_;
+		CoreHeaderCache coreHeaderCache_;
+
+		// Tracks whether ebPriorTex_ already holds all zeros when EB/A2e priors are disabled.
+		bool ebPriorIsZeroed_ = false;
+
+		// Reusable cell-grid host staging/readback scratch buffers (freed in Release()).
+		std::vector<float> scratchZeroBuf_;
+		std::vector<float> scratchMotVecBuf_;
+		std::vector<float> scratchMotMetaBuf_;
+		std::vector<float> scratchFloatBuf_;
+		std::vector<float> scratchMapsBuf_;
+		std::vector<float> scratchDiagBuf_;
+		std::vector<float> scratchGuardBuf_;
+		std::vector<float> scratchWarpDiagBuf_;
 
 		std::string lastError_;
 		uint64_t failures_ = 0;

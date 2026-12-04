@@ -14,34 +14,50 @@ namespace Gpu
 	namespace ChromaShaders
 	{
 		// Exact U2 BandFromBase L/M/H tap arrays for coded-grid chroma (sigmaFine = 1.0, sigmaBase = 2.5).
+		const std::string& CachedChromaBandTapsHeader()
+		{
+			static const std::string cached = []() -> std::string {
+				const auto tFine = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaFine, 3.0, true, 0.0);
+				const auto tBase = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaBase, 3.0, true, 0.0);
+				const int rFine = static_cast<int>(tFine.size() / 2);
+				const int rBase = static_cast<int>(tBase.size() / 2);
+
+				std::string s;
+				s += VpvGpu::DefineInt("TD_RAD_FINE", rFine);
+				s += VpvGpu::DefineInt("TD_RAD_BASE", rBase);
+				s += VpvGpu::ConstArray("TD_TAP_FINE", static_cast<int>(tFine.size()),
+					[&](int i) { return tFine[static_cast<size_t>(i)]; });
+				s += VpvGpu::ConstArray("TD_TAP_BASE", static_cast<int>(tBase.size()),
+					[&](int i) { return tBase[static_cast<size_t>(i)]; });
+				return s;
+			}();
+			return cached;
+		}
+
 		std::string BuildChromaBandTapsHeader()
 		{
-			const auto tFine = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaFine, 3.0, true, 0.0);
-			const auto tBase = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaBase, 3.0, true, 0.0);
-			const int rFine = static_cast<int>(tFine.size() / 2);
-			const int rBase = static_cast<int>(tBase.size() / 2);
-
-			std::string s;
-			s += VpvGpu::DefineInt("TD_RAD_FINE", rFine);
-			s += VpvGpu::DefineInt("TD_RAD_BASE", rBase);
-			s += VpvGpu::ConstArray("TD_TAP_FINE", static_cast<int>(tFine.size()),
-				[&](int i) { return tFine[static_cast<size_t>(i)]; });
-			s += VpvGpu::ConstArray("TD_TAP_BASE", static_cast<int>(tBase.size()),
-				[&](int i) { return tBase[static_cast<size_t>(i)]; });
-			return s;
+			return CachedChromaBandTapsHeader();
 		}
 
 		// Pass 3A (SC-07): Exact U2 BandFromBase HalfSigma(kSigmaBase) taps for half-res RealTime Chroma L band (M & H stay 100% full coded res!).
+		const std::string& CachedChromaHalfBaseTapHeader()
+		{
+			static const std::string cached = []() -> std::string {
+				const double hsBase = VpUnit::BandFromBase::HalfSigma(VpUnit::BandFromBase::kSigmaBase);
+				const auto tHBase = VpUnit::BandFromBase::Taps<double>(hsBase, 3.0, true, 0.0);
+				const int rHBase = static_cast<int>(tHBase.size() / 2);
+				std::string s;
+				s += VpvGpu::DefineInt("TD_RAD_CH_HBASE", rHBase);
+				s += VpvGpu::ConstArray("TD_TAP_CH_HBASE", static_cast<int>(tHBase.size()),
+					[&](int i) { return tHBase[static_cast<size_t>(i)]; });
+				return s;
+			}();
+			return cached;
+		}
+
 		std::string BuildChromaHalfBaseTapHeader()
 		{
-			const double hsBase = VpUnit::BandFromBase::HalfSigma(VpUnit::BandFromBase::kSigmaBase);
-			const auto tHBase = VpUnit::BandFromBase::Taps<double>(hsBase, 3.0, true, 0.0);
-			const int rHBase = static_cast<int>(tHBase.size() / 2);
-			std::string s;
-			s += VpvGpu::DefineInt("TD_RAD_CH_HBASE", rHBase);
-			s += VpvGpu::ConstArray("TD_TAP_CH_HBASE", static_cast<int>(tHBase.size()),
-				[&](int i) { return tHBase[static_cast<size_t>(i)]; });
-			return s;
+			return CachedChromaHalfBaseTapHeader();
 		}
 
 		// Pass 3A (SC-06 + SC-07): Chroma L band fetch helper supporting full-res or half-res L and optional RG16 norm16 unpack.
@@ -1772,9 +1788,16 @@ else
 }
 )GLSL";
 
+		const std::string& CachedPassChromaCellStatsBody()
+		{
+			static const std::string cached =
+				std::string(kPassChromaCellStatsPart1) + kPassChromaCellStatsPart1b + kPassChromaCellStatsPart2a + kPassChromaCellStatsPart2b;
+			return cached;
+		}
+
 		std::string BuildPassChromaCellStatsBody()
 		{
-			return std::string(kPassChromaCellStatsPart1) + kPassChromaCellStatsPart1b + kPassChromaCellStatsPart2a + kPassChromaCellStatsPart2b;
+			return CachedPassChromaCellStatsBody();
 		}
 
 		// ---- PROD-GPU-BUG-18: Exact Unsplit Chroma Projection-IR Helper (1:1 with CPU TdV2Chroma.h:3697-3722) ----
@@ -2158,9 +2181,15 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
 }
 )GLSL";
 
+		const std::string& CachedPassChromaEbPriorPrepBody()
+		{
+			static const std::string cached = std::string(kPassChromaEbPriorPrepPart1) + kPassChromaEbPriorPrepPart2;
+			return cached;
+		}
+
 		std::string BuildPassChromaEbPriorPrepBody()
 		{
-			return std::string(kPassChromaEbPriorPrepPart1) + kPassChromaEbPriorPrepPart2;
+			return CachedPassChromaEbPriorPrepBody();
 		}
 
 		// ---- PASS C2EB-REDUCE (OPT-4): Parallel (6 x 2) 1-Slice-Per-WG 4-Pass 8-Bit IEEE-754 Radix Exact Median + tau^2 ----
@@ -2981,9 +3010,16 @@ if (chIdx == 0)
 }
 )GLSL";
 
+		const std::string& CachedPassChromaMergeSolveBody()
+		{
+			static const std::string cached =
+				std::string(kPassChromaMergeSolvePart1) + kPassChromaMergeSolvePart2a + kPassChromaMergeSolvePart2b + kPassChromaMergeSolvePart3;
+			return cached;
+		}
+
 		std::string BuildPassChromaMergeSolveBody()
 		{
-			return std::string(kPassChromaMergeSolvePart1) + kPassChromaMergeSolvePart2a + kPassChromaMergeSolvePart2b + kPassChromaMergeSolvePart3;
+			return CachedPassChromaMergeSolveBody();
 		}
 
 		// ---- PASS C3: Coded-Grid Chroma Blend + 3-Sigma Per-Corner Huber + Parseval Pixel Bound ----
@@ -3394,9 +3430,15 @@ vec2 safeD = vec2(td_is_bad(totalDelta.x) ? 0.0 : totalDelta.x,
 imageStore(coded_delta_raw, p, vec4(safeD, 0.0, 0.0));
 )GLSL";
 
+		const std::string& CachedPassChromaBlendBoundBody()
+		{
+			static const std::string cached = std::string(kPassChromaBlendBoundPart1) + kPassChromaBlendBoundPart2;
+			return cached;
+		}
+
 		std::string BuildPassChromaBlendBoundBody()
 		{
-			return std::string(kPassChromaBlendBoundPart1) + kPassChromaBlendBoundPart2;
+			return CachedPassChromaBlendBoundBody();
 		}
 
 		// ---- PASS C4: Fused Layer-4 TdGuardPort Grain-Preserving Signed-Delta Output (Cb & Cr in ONE pass!) ----
@@ -3899,9 +3941,15 @@ else
 }
 )GLSL";
 
+		const std::string& CachedPassChromaGuardBody()
+		{
+			static const std::string cached = std::string(kPassChromaGuardPart1) + kPassChromaGuardPart2;
+			return cached;
+		}
+
 		std::string BuildPassChromaGuardBody()
 		{
-			return std::string(kPassChromaGuardPart1) + kPassChromaGuardPart2;
+			return CachedPassChromaGuardBody();
 		}
 
 		// ---- PASS C4B (L-3 / CHR-MEDIUM-1): Bilinear Smooth Layer-4 Add-Back Apply on Coded Chroma Grid ----
@@ -4592,6 +4640,61 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 
 	} // namespace ChromaGpuDetail
 
+	namespace
+	{
+		struct ChromaStaticPhysics
+		{
+			BandWhiteNoiseGains gains;
+			double midPeak = 0.0;
+			double a2PeakMidSq = 0.0;
+			double gainMD3 = 0.0;
+			double fSharp = 0.0;
+			double fDefocus = 0.0;
+			double fShiftDelta = 0.0;
+			double pixelBoundSigma = 0.0;
+			int rBase = 0;
+			int rFine = 0;
+			int rChHBase = 0;
+		};
+
+		const ChromaStaticPhysics& GetChromaStaticPhysics()
+		{
+			static const ChromaStaticPhysics phys = []() -> ChromaStaticPhysics {
+				ChromaStaticPhysics p{};
+				p.gains = ComputeBandWhiteNoiseGains();
+				const double s1Sq = VpUnit::BandFromBase::kSigmaFine * VpUnit::BandFromBase::kSigmaFine;
+				const double s2Sq = VpUnit::BandFromBase::kSigmaBase * VpUnit::BandFromBase::kSigmaBase;
+				const double wStarSq = (2.0 * std::log(VpUnit::BandFromBase::kSigmaBase / VpUnit::BandFromBase::kSigmaFine)) / (s2Sq - s1Sq);
+				p.midPeak = std::exp(-(s1Sq * wStarSq) / 2.0) - std::exp(-(s2Sq * wStarSq) / 2.0);
+				p.a2PeakMidSq = p.midPeak * p.midPeak;
+				p.gainMD3 = p.gains.mid + p.gains.d3;
+				p.fSharp = AnalyticalEdgeFocusRatio(0.0);
+				p.fDefocus = AnalyticalEdgeFocusRatio(VpUnit::BandFromBase::kSigmaBase);
+				p.fShiftDelta = p.fSharp - p.fDefocus;
+				p.pixelBoundSigma = std::sqrt(kHuberKneeSq);
+				p.rBase = VpUnit::BandFromBase::BandRadius(VpUnit::BandFromBase::kSigmaBase);
+				p.rFine = VpUnit::BandFromBase::BandRadius(VpUnit::BandFromBase::kSigmaFine);
+				const double hsChBase = VpUnit::BandFromBase::HalfSigma(VpUnit::BandFromBase::kSigmaBase);
+				p.rChHBase = VpUnit::BandFromBase::Radius(hsChBase, 3.0, true, 0.0);
+				return p;
+			}();
+			return phys;
+		}
+
+		bool ClearChromaTexZeroRgba32(pl_gpu gpu, pl_tex tex, const float* fallbackZeros)
+		{
+			if (!gpu || !tex)
+				return false;
+			if (tex->params.blit_dst)
+			{
+				const float zero4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+				pl_tex_clear(gpu, tex, zero4);
+				return true;
+			}
+			return Detail::UploadFloats(gpu, tex, fallbackZeros);
+		}
+	} // namespace
+
 	void TdV2ChromaGpuEngine::Reset()
 	{
 		a2eHistoryCb_.Reset();
@@ -4609,6 +4712,14 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 	void TdV2ChromaGpuEngine::Release(pl_gpu gpu)
 	{
 		Reset();
+		chromaEarlyHeaderCache_.Clear();
+		chromaCoreHeaderCache_.Clear();
+		std::vector<float>().swap(scratchMotVecBuf_);
+		std::vector<float>().swap(scratchMotMetaBuf_);
+		std::vector<float>().swap(scratchFloatBuf_);
+		std::vector<float>().swap(scratchDiagBuf_);
+		std::vector<float>().swap(scratchGuardBuf_);
+		std::vector<float>().swap(scratchWarpBuf_);
 		if (gpu != nullptr)
 		{
 			DestroyPrivateScratch(gpu);
@@ -5025,18 +5136,18 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			pl_tex tex = nullptr;
 			int motionSlot = 0;
 			int refRole = 0;
-			CellMotionField motion;
+			const CellMotionField* motion = nullptr;
 			bool isExactCopy = false;
 			Homography3x3 cameraHomography;
 			int frameSpan = 1;
 		};
 		const bool hasPrepackedMotion = (in.motionVecTex != nullptr && in.motionMetaTex != nullptr);
-		std::vector<ChromaRefSpec> refSpecs;
-		refSpecs.reserve(kMaxChromaGpuRefs);
+		std::array<ChromaRefSpec, kMaxChromaGpuRefs> refSpecs{};
+		int refCount = 0;
 
 		auto tryAddRef = [&](const ChromaGpuRefInput& rIn, int slot, int role)
 		{
-			if (rIn.cleanUvTex == nullptr)
+			if (rIn.cleanUvTex == nullptr || refCount >= kMaxChromaGpuRefs)
 				return;
 			if (!(checkDim(rIn.cleanUvTex, cW, cH) || checkDim(rIn.cleanUvTex, dW, dH)))
 			{
@@ -5071,9 +5182,9 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 						standIns->Engage(StandInKind::MotionFieldStandIn, "TdV2ChromaGpuEngine malformed motion field; ref rejected");
 					return;
 				}
-				sp.motion = *rIn.lumaMotion;
+				sp.motion = rIn.lumaMotion;
 			}
-			refSpecs.push_back(std::move(sp));
+			refSpecs[static_cast<size_t>(refCount++)] = sp;
 		};
 
 		bool fadeNonFinite = false;
@@ -5117,7 +5228,7 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				    hasChromaAnchor_ && chromaAnchorUvTex_ != nullptr &&
 				    chromaAnchorW_ == cW && chromaAnchorH_ == cH &&
 				    chromaAnchorAge_ >= 1 && chromaAnchorAge_ <= maxChAnchorAge &&
-				    static_cast<int>(refSpecs.size()) < kMaxChromaGpuRefs &&
+				    refCount < kMaxChromaGpuRefs &&
 				    (hasPrepackedMotion || in.hasAnchorMotion) &&
 				    chromaAnchorUvTex_ != in.prevPeak.cleanUvTex &&
 				    chromaAnchorUvTex_ != in.nextPeak.cleanUvTex)
@@ -5152,6 +5263,69 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 		const float uKb = static_cast<float>(in.matrix.kb);
 		const float uMidCodeAnchor = static_cast<float>(std::ldexp(1.0, cfg_.sourceBits - 1));
 
+		const ChromaEarlyHeaderKey earlyHdrKey{
+			in.lumaW, in.lumaH, cw, ch, cellPx, cW, cH, dW, dH, cSubX, cSubY, dSubX, dSubY
+		};
+		if (!chromaEarlyHeaderCache_.valid || !(chromaEarlyHeaderCache_.key == earlyHdrKey))
+		{
+			chromaEarlyHeaderCache_.Clear();
+			chromaEarlyHeaderCache_.valid = true;
+			chromaEarlyHeaderCache_.key = earlyHdrKey;
+		}
+		auto getCodedDimHdr = [&]() -> const std::string&
+		{
+			if (chromaEarlyHeaderCache_.codedDimHdr.empty())
+				chromaEarlyHeaderCache_.codedDimHdr = VpvGpu::DefineInt("TD_CH_W", cW) + VpvGpu::DefineInt("TD_CH_H", cH);
+			return chromaEarlyHeaderCache_.codedDimHdr;
+		};
+		auto getDelivDimHdr = [&]() -> const std::string&
+		{
+			if (chromaEarlyHeaderCache_.delivDimHdr.empty())
+				chromaEarlyHeaderCache_.delivDimHdr = VpvGpu::DefineInt("TD_CH_W", dW) + VpvGpu::DefineInt("TD_CH_H", dH);
+			return chromaEarlyHeaderCache_.delivDimHdr;
+		};
+		auto getAnchorReduceHdr = [&]() -> const std::string&
+		{
+			if (chromaEarlyHeaderCache_.anchorReduceHdr.empty())
+			{
+				std::string rHdr = Detail::StaticGeomDefines(in.lumaW, in.lumaH, cw, ch, cellPx);
+				rHdr += VpvGpu::DefineInt("TD_CH_W", cW) + VpvGpu::DefineInt("TD_CH_H", cH);
+				rHdr += VpvGpu::DefineInt("TD_CSUB_X", cSubX) + VpvGpu::DefineInt("TD_CSUB_Y", cSubY);
+				rHdr += VpvGpu::DefineInt("TD_DSUB_X", dSubX) + VpvGpu::DefineInt("TD_DSUB_Y", dSubY);
+				rHdr += VpvGpu::DefineInt("TD_REDUCE_FROM_RGB", 0);
+				rHdr += Shaders::kCoreHelpers;
+				rHdr += ChromaShaders::kPassChromaReduceHeader;
+				chromaEarlyHeaderCache_.anchorReduceHdr = std::move(rHdr);
+			}
+			return chromaEarlyHeaderCache_.anchorReduceHdr;
+		};
+		auto getApplyHdr = [&](bool withVeto) -> const std::string&
+		{
+			std::string& slot = chromaEarlyHeaderCache_.applyHdr[withVeto ? 1u : 0u];
+			if (slot.empty())
+			{
+				std::string aHdr;
+				aHdr += VpvGpu::DefineInt("TD_DW", dW);
+				aHdr += VpvGpu::DefineInt("TD_DH", dH);
+				aHdr += VpvGpu::DefineInt("TD_DSUB_X", dSubX);
+				aHdr += VpvGpu::DefineInt("TD_DSUB_Y", dSubY);
+				aHdr += VpvGpu::DefineInt("TD_CSUB_X", cSubX);
+				aHdr += VpvGpu::DefineInt("TD_CSUB_Y", cSubY);
+				aHdr += VpvGpu::Define("TD_NUM_FLOOR", kEngineNumFloor);
+				if (withVeto)
+				{
+					aHdr += VpvGpu::DefineInt("TD_CHROMA_APPLY_HAS_VETO", 1);
+					aHdr += VpvGpu::DefineInt("TD_CW", cw);
+					aHdr += VpvGpu::DefineInt("TD_CH", ch);
+					aHdr += VpvGpu::DefineInt("TD_CELL_PX", cellPx);
+				}
+				aHdr += Shaders::kCoreHelpers;
+				aHdr += Shaders::kPassChromaDeltaHeader;
+				slot = std::move(aHdr);
+			}
+			return slot;
+		};
+
 		// H2 + HIGH-2: Persistent GPU chroma anchor snapshot helper — allows post-cut frame 0 I-frame seeding
 		// (effFadeKeep > 0.0 && !isFadeActive) and supports BOTH cW x cH AND dW x dH cleanUvTex (reducing on-the-fly if needed)!
 		auto updateChromaAnchor = [&](int& dispCount, pl_tex snapshotSrcTex) -> bool
@@ -5176,7 +5350,6 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 						return failVisible("TdV2ChromaGpuEngine chromaAnchorUvTex alloc failed", StandInKind::GpuDispatchFailed);
 					if (srcIsCoded)
 					{
-						const std::string cpyHdr = VpvGpu::DefineInt("TD_CH_W", cW) + VpvGpu::DefineInt("TD_CH_H", cH);
 						constexpr const char* kCopyRgBody = R"GLSL(
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 if (p.x >= TD_CH_W || p.y >= TD_CH_H) return;
@@ -5186,19 +5359,12 @@ imageStore(dst_uv, p, vec4(texelFetch(src_uv, p, 0).xy, 0.0, 0.0));
 							VpvGpu::Sampled("src_uv", snapshotSrcTex),
 							VpvGpu::Storage("dst_uv", chromaAnchorUvTex_)
 						};
-						if (!VpvGpu::Pass(dispatch, "td_v2_chroma_anchor_snapshot", cpyHdr, kCopyRgBody, dc, 2, nullptr, 0,
+						if (!VpvGpu::Pass(dispatch, "td_v2_chroma_anchor_snapshot", getCodedDimHdr(), kCopyRgBody, dc, 2, nullptr, 0,
 						                  Detail::GroupsFor(cW, 16), Detail::GroupsFor(cH, 16), 0, 16, 16))
 							return failVisible("td_v2_chroma_anchor_snapshot dispatch failed", StandInKind::GpuDispatchFailed);
 					}
 					else
 					{
-						std::string rHdr = Detail::StaticGeomDefines(in.lumaW, in.lumaH, cw, ch, cellPx);
-						rHdr += VpvGpu::DefineInt("TD_CH_W", cW) + VpvGpu::DefineInt("TD_CH_H", cH);
-						rHdr += VpvGpu::DefineInt("TD_CSUB_X", cSubX) + VpvGpu::DefineInt("TD_CSUB_Y", cSubY);
-						rHdr += VpvGpu::DefineInt("TD_DSUB_X", dSubX) + VpvGpu::DefineInt("TD_DSUB_Y", dSubY);
-						rHdr += VpvGpu::DefineInt("TD_REDUCE_FROM_RGB", 0);
-						rHdr += Shaders::kCoreHelpers;
-						rHdr += ChromaShaders::kPassChromaReduceHeader;
 						pl_shader_desc dr[2] = {
 							VpvGpu::Sampled("src_deliv", snapshotSrcTex),
 							VpvGpu::Storage("dst_coded", chromaAnchorUvTex_)
@@ -5211,7 +5377,7 @@ imageStore(dst_uv, p, vec4(texelFetch(src_uv, p, 0).xy, 0.0, 0.0));
 							VpvGpu::Var("u_kr", &uKr), VpvGpu::Var("u_kg", &uKg), VpvGpu::Var("u_kb", &uKb),
 							VpvGpu::Var("u_mid_code", &uMidCodeAnchor)
 						};
-						if (!VpvGpu::Pass(dispatch, "td_v2_chroma_anchor_reduce_snapshot", rHdr, ChromaShaders::kPassChromaReduce,
+						if (!VpvGpu::Pass(dispatch, "td_v2_chroma_anchor_reduce_snapshot", getAnchorReduceHdr(), ChromaShaders::kPassChromaReduce,
 						                  dr, 2, vr, 12, Detail::GroupsFor(cW, 16), Detail::GroupsFor(cH, 16), 0, 16, 16))
 							return failVisible("td_v2_chroma_anchor_reduce_snapshot dispatch failed", StandInKind::GpuDispatchFailed);
 					}
@@ -5227,7 +5393,7 @@ imageStore(dst_uv, p, vec4(texelFetch(src_uv, p, 0).xy, 0.0, 0.0));
 				++chromaAnchorAge_;
 			return true;
 		};
-		out.activeRefCount = refSpecs.size();
+		out.activeRefCount = static_cast<size_t>(refCount);
 
 		const bool wantZeroCopyApply = cfg_.ModifiesPixels() &&
 			((!isRgb && out.outDeliveredUvTex != nullptr) || (isRgb && out.outDeliveredRgbTex != nullptr));
@@ -5255,24 +5421,7 @@ imageStore(dst_uv, p, vec4(texelFetch(src_uv, p, 0).xy, 0.0, 0.0));
 				const float uCShX = cSubX > 1 ? in.siting.shiftX : 0.0f;
 				const float uCShY = cSubY > 1 ? in.siting.shiftY : 0.0f;
 				const bool withVeto = (!allZeroDelta && vetoPriorTex != nullptr && vetoFaceTex != nullptr && vetoWarpDiagTex != nullptr);
-
-				std::string aHdr;
-				aHdr += VpvGpu::DefineInt("TD_DW", dW);
-				aHdr += VpvGpu::DefineInt("TD_DH", dH);
-				aHdr += VpvGpu::DefineInt("TD_DSUB_X", dSubX);
-				aHdr += VpvGpu::DefineInt("TD_DSUB_Y", dSubY);
-				aHdr += VpvGpu::DefineInt("TD_CSUB_X", cSubX);
-				aHdr += VpvGpu::DefineInt("TD_CSUB_Y", cSubY);
-				aHdr += VpvGpu::Define("TD_NUM_FLOOR", kEngineNumFloor);
-				if (withVeto)
-				{
-					aHdr += VpvGpu::DefineInt("TD_CHROMA_APPLY_HAS_VETO", 1);
-					aHdr += VpvGpu::DefineInt("TD_CW", cw);
-					aHdr += VpvGpu::DefineInt("TD_CH", ch);
-					aHdr += VpvGpu::DefineInt("TD_CELL_PX", cellPx);
-				}
-				aHdr += Shaders::kCoreHelpers;
-				aHdr += Shaders::kPassChromaDeltaHeader;
+				const std::string& aHdr = getApplyHdr(withVeto);
 
 				const int dGx = Detail::GroupsFor(dW, 16);
 				const int dGy = Detail::GroupsFor(dH, 16);
@@ -5341,14 +5490,13 @@ imageStore(dst_uv, p, vec4(texelFetch(src_uv, p, 0).xy, 0.0, 0.0));
 			}
 			else if (allZeroDelta && out.outDeliveredDeltaTex != nullptr)
 			{
-				const std::string zdHdr = VpvGpu::DefineInt("TD_CH_W", dW) + VpvGpu::DefineInt("TD_CH_H", dH);
 				constexpr const char* kZeroDelivBody = R"GLSL(
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 if (p.x >= TD_CH_W || p.y >= TD_CH_H) return;
 imageStore(out_coded_delta, p, vec4(0.0));
 )GLSL";
 				pl_shader_desc dzd[1] = { VpvGpu::Storage("out_coded_delta", out.outDeliveredDeltaTex) };
-				if (!VpvGpu::Pass(dispatch, "td_v2_chroma_zero_deliv_delta", zdHdr, kZeroDelivBody, dzd, 1, nullptr, 0,
+				if (!VpvGpu::Pass(dispatch, "td_v2_chroma_zero_deliv_delta", getDelivDimHdr(), kZeroDelivBody, dzd, 1, nullptr, 0,
 				                  Detail::GroupsFor(dW, 16), Detail::GroupsFor(dH, 16), 0, 16, 16))
 				{
 					return failVisible("td_v2_chroma_zero_deliv_delta dispatch failed", StandInKind::GpuDispatchFailed);
@@ -5361,14 +5509,13 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		// Helper to zero outCodedDeltaTex AND refresh delivered outputs cleanly on no-ref / cut / invalid-A2 closure.
 		auto zeroCodedDeltaAndApply = [&]() -> bool
 		{
-			const std::string zHdr = VpvGpu::DefineInt("TD_CH_W", cW) + VpvGpu::DefineInt("TD_CH_H", cH);
 			constexpr const char* kZeroBody = R"GLSL(
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 if (p.x >= TD_CH_W || p.y >= TD_CH_H) return;
 imageStore(out_coded_delta, p, vec4(0.0));
 )GLSL";
 			pl_shader_desc dz[1] = { VpvGpu::Storage("out_coded_delta", out.outCodedDeltaTex) };
-			if (!VpvGpu::Pass(dispatch, "td_v2_chroma_zero_delta", zHdr, kZeroBody, dz, 1, nullptr, 0,
+			if (!VpvGpu::Pass(dispatch, "td_v2_chroma_zero_delta", getCodedDimHdr(), kZeroBody, dz, 1, nullptr, 0,
 			                  Detail::GroupsFor(cW, 16), Detail::GroupsFor(cH, 16), 0, 16, 16))
 			{
 				return failVisible("td_v2_chroma_zero_delta dispatch failed", StandInKind::GpuDispatchFailed);
@@ -5384,7 +5531,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			return true;
 		};
 
-		if (refSpecs.empty())
+		if (refCount == 0)
 			return zeroCodedDeltaAndApply();
 
 		// Validate coding step prior upfront (1:1 parity with TdV2ChromaEngine / TdV2GpuEngine).
@@ -5410,8 +5557,9 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		const bool needReduceClean = (in.hasCleanSplit && in.cleanUvTex != nullptr) &&
 		                             (in.cleanUvTex->params.w != cW || in.cleanUvTex->params.h != cH);
 		bool needReduceRef = false;
-		for (const ChromaRefSpec& rs : refSpecs)
+		for (int k = 0; k < refCount; ++k)
 		{
+			const ChromaRefSpec& rs = refSpecs[static_cast<size_t>(k)];
 			if (rs.tex->params.w != cW || rs.tex->params.h != cH)
 			{
 				needReduceRef = true;
@@ -5519,7 +5667,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		}
 
 		// Upload motion, cellPrior, and faceMask ONLY when prepacked GPU textures are absent.
-		const int K = static_cast<int>(refSpecs.size());
+		const int K = refCount;
 		pl_tex motionVecTex = in.motionVecTex;
 		pl_tex motionMetaTex = in.motionMetaTex;
 		if (!motionVecTex || !motionMetaTex)
@@ -5527,11 +5675,12 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			if (!Detail::EnsureTex(gpu, inMotionVecTex_, 3 * cw, ch, fmtRGBA32, true, false, true, false) ||
 			    !Detail::EnsureTex(gpu, inMotionMetaTex_, 3 * cw, ch, fmtRGBA32, true, false, true, false))
 				return failVisible("TdV2ChromaGpuEngine motion staging alloc failed", StandInKind::GpuDispatchFailed);
-			std::vector<float> mvBuf(static_cast<size_t>(3 * cw) * static_cast<size_t>(ch) * 4u, 0.0f);
-			std::vector<float> mmBuf(static_cast<size_t>(3 * cw) * static_cast<size_t>(ch) * 4u, 0.0f);
+			const size_t motElems = static_cast<size_t>(3 * cw) * static_cast<size_t>(ch) * 4u;
+			scratchMotVecBuf_.assign(motElems, 0.0f);
+			scratchMotMetaBuf_.assign(motElems, 0.0f);
 			for (int k = 0; k < K; ++k)
 			{
-				const CellMotionField& mf = refSpecs[static_cast<size_t>(k)].motion;
+				const CellMotionField& mf = *refSpecs[static_cast<size_t>(k)].motion;
 				const int slot = (std::max)(0, (std::min)(2, refSpecs[static_cast<size_t>(k)].motionSlot));
 				const bool hasConf = !mf.confidence.empty();
 				const bool hasFb = mf.fbErrorPx.size() == numCells;
@@ -5541,19 +5690,19 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					{
 						const size_t srcIdx = static_cast<size_t>(cy) * cw + cx;
 						const size_t dst = static_cast<size_t>(cy) * (3 * cw) + static_cast<size_t>(slot * cw + cx);
-						mvBuf[dst * 4u + 0u] = static_cast<float>(mf.vx[srcIdx]);
-						mvBuf[dst * 4u + 1u] = static_cast<float>(mf.vy[srcIdx]);
-						mvBuf[dst * 4u + 2u] = static_cast<float>(mf.camVx[srcIdx]);
-						mvBuf[dst * 4u + 3u] = static_cast<float>(mf.camVy[srcIdx]);
-						mmBuf[dst * 4u + 0u] = static_cast<float>(static_cast<int>(mf.cls[srcIdx]));
-						mmBuf[dst * 4u + 1u] = mf.valid[srcIdx] ? 1.0f : 0.0f;
-						mmBuf[dst * 4u + 2u] = hasConf ? static_cast<float>(mf.confidence[srcIdx]) : 1.0f;
-						mmBuf[dst * 4u + 3u] = hasFb ? static_cast<float>(mf.fbErrorPx[srcIdx]) : 0.0f;
+						scratchMotVecBuf_[dst * 4u + 0u] = static_cast<float>(mf.vx[srcIdx]);
+						scratchMotVecBuf_[dst * 4u + 1u] = static_cast<float>(mf.vy[srcIdx]);
+						scratchMotVecBuf_[dst * 4u + 2u] = static_cast<float>(mf.camVx[srcIdx]);
+						scratchMotVecBuf_[dst * 4u + 3u] = static_cast<float>(mf.camVy[srcIdx]);
+						scratchMotMetaBuf_[dst * 4u + 0u] = static_cast<float>(static_cast<int>(mf.cls[srcIdx]));
+						scratchMotMetaBuf_[dst * 4u + 1u] = mf.valid[srcIdx] ? 1.0f : 0.0f;
+						scratchMotMetaBuf_[dst * 4u + 2u] = hasConf ? static_cast<float>(mf.confidence[srcIdx]) : 1.0f;
+						scratchMotMetaBuf_[dst * 4u + 3u] = hasFb ? static_cast<float>(mf.fbErrorPx[srcIdx]) : 0.0f;
 					}
 				}
 			}
-			if (!Detail::UploadFloats(gpu, inMotionVecTex_, mvBuf.data()) ||
-			    !Detail::UploadFloats(gpu, inMotionMetaTex_, mmBuf.data()))
+			if (!Detail::UploadFloats(gpu, inMotionVecTex_, scratchMotVecBuf_.data()) ||
+			    !Detail::UploadFloats(gpu, inMotionMetaTex_, scratchMotMetaBuf_.data()))
 				return failVisible("TdV2ChromaGpuEngine motion upload failed", StandInKind::GpuDispatchFailed);
 			motionVecTex = inMotionVecTex_;
 			motionMetaTex = inMotionMetaTex_;
@@ -5570,7 +5719,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				return failVisible("TdV2ChromaGpuEngine cellPrior staging alloc failed", StandInKind::GpuDispatchFailed);
 			const int grainCellPx = cfg_.grainCellPx > 0 ? cfg_.grainCellPx : cellPx;
 			const int gW = (in.lumaW + grainCellPx - 1) / grainCellPx;
-			std::vector<float> cpBuf(numCells * 4u, 0.0f);
+			scratchFloatBuf_.resize(numCells * 4u);
 			bool oob = false;
 			for (int cy = 0; cy < ch; ++cy)
 			{
@@ -5600,15 +5749,15 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					float sScale = 1.0f;
 					if (cIdx < in.cellStepScale.size())
 						sScale = static_cast<float>(in.cellStepScale[cIdx]);
-					cpBuf[cIdx * 4u + 0u] = gvCb;
-					cpBuf[cIdx * 4u + 1u] = expFc;
-					cpBuf[cIdx * 4u + 2u] = sScale;
-					cpBuf[cIdx * 4u + 3u] = gvCr;
+					scratchFloatBuf_[cIdx * 4u + 0u] = gvCb;
+					scratchFloatBuf_[cIdx * 4u + 1u] = expFc;
+					scratchFloatBuf_[cIdx * 4u + 2u] = sScale;
+					scratchFloatBuf_[cIdx * 4u + 3u] = gvCr;
 				}
 			}
 			if (oob && standIns != nullptr)
 				standIns->Engage(StandInKind::GrainPriorOutOfRange, "TdV2ChromaGpuEngine retainedGrainVar undersized");
-			if (!Detail::UploadFloats(gpu, inCellPriorTex_, cpBuf.data()))
+			if (!Detail::UploadFloats(gpu, inCellPriorTex_, scratchFloatBuf_.data()))
 				return failVisible("TdV2ChromaGpuEngine cellPrior upload failed", StandInKind::GpuDispatchFailed);
 			cellPriorTex = inCellPriorTex_;
 		}
@@ -5623,15 +5772,15 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		{
 			if (in.faceMask->size() != numCells && standIns != nullptr)
 				standIns->Engage(StandInKind::FaceMaskSizeMismatch, "TdV2ChromaGpuEngine faceMask size mismatch");
-			std::vector<float> fmBuf(numCells, 0.0f);
+			scratchFloatBuf_.assign(numCells, 0.0f);
 			for (size_t i = 0; i < numCells; ++i)
 			{
-				if (i >= in.faceMask->size() || (*in.faceMask)[i] != 0u) { fmBuf[i] = 1.0f; ++cpuFaceMasked; }
+				if (i >= in.faceMask->size() || (*in.faceMask)[i] != 0u) { scratchFloatBuf_[i] = 1.0f; ++cpuFaceMasked; }
 			}
 			if (cpuFaceMasked > 0)
 			{
 				if (!Detail::EnsureTex(gpu, inFaceMaskTex_, cw, ch, fmtR32, true, false, true, false) ||
-				    !Detail::UploadFloats(gpu, inFaceMaskTex_, fmBuf.data()))
+				    !Detail::UploadFloats(gpu, inFaceMaskTex_, scratchFloatBuf_.data()))
 					return failVisible("TdV2ChromaGpuEngine faceMask upload failed", StandInKind::GpuDispatchFailed);
 				faceMaskTex = inFaceMaskTex_;
 				hasFaceMask = true;
@@ -5645,19 +5794,19 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		size_t cpuFastObjMasked = 0;
 		if (!hasFastObjMask && in.fastObjectMask != nullptr && !in.fastObjectMask->empty())
 		{
-			std::vector<float> foBuf(numCells, 0.0f);
+			scratchFloatBuf_.assign(numCells, 0.0f);
 			for (size_t i = 0; i < numCells; ++i)
 			{
 				if (i < in.fastObjectMask->size() && (*in.fastObjectMask)[i] != 0u)
 				{
-					foBuf[i] = 1.0f;
+					scratchFloatBuf_[i] = 1.0f;
 					++cpuFastObjMasked;
 				}
 			}
 			if (cpuFastObjMasked > 0)
 			{
 				if (!Detail::EnsureTex(gpu, inFastObjectMaskTex_, cw, ch, fmtR32, true, false, true, false) ||
-				    !Detail::UploadFloats(gpu, inFastObjectMaskTex_, foBuf.data()))
+				    !Detail::UploadFloats(gpu, inFastObjectMaskTex_, scratchFloatBuf_.data()))
 					return failVisible("TdV2ChromaGpuEngine fastObjectMask upload failed", StandInKind::GpuDispatchFailed);
 				fastObjMaskTex = inFastObjectMaskTex_;
 				hasFastObjMask = true;
@@ -5674,12 +5823,10 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		if (realTimeLmOnly && standIns != nullptr)
 			standIns->Engage(StandInKind::RealTimeLmOnlyActive, "TdV2ChromaGpuEngine realTimeLmOnly L+M tier active (H untouched, Layer-4 skipped)");
 
-		const BandWhiteNoiseGains gains = ComputeBandWhiteNoiseGains();
-		const double s1Sq = VpUnit::BandFromBase::kSigmaFine * VpUnit::BandFromBase::kSigmaFine;
-		const double s2Sq = VpUnit::BandFromBase::kSigmaBase * VpUnit::BandFromBase::kSigmaBase;
-		const double wStarSq = (2.0 * std::log(VpUnit::BandFromBase::kSigmaBase / VpUnit::BandFromBase::kSigmaFine)) / (s2Sq - s1Sq);
-		const double midPeak = std::exp(-(s1Sq * wStarSq) / 2.0) - std::exp(-(s2Sq * wStarSq) / 2.0);
-		const double a2PeakMidSq = midPeak * midPeak;
+		const ChromaStaticPhysics& phys = GetChromaStaticPhysics();
+		const BandWhiteNoiseGains& gains = phys.gains;
+		const double midPeak = phys.midPeak;
+		const double a2PeakMidSq = phys.a2PeakMidSq;
 
 		const float uK = static_cast<float>(K);
 		const float uEstimator = static_cast<float>(static_cast<int>(cfg_.estimator));
@@ -5704,16 +5851,6 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		const float uPsdFine = static_cast<float>(in.psdShape.bandShareFine);
 		const float uFadeKeep = static_cast<float>(effFadeKeep);
 
-		std::string chromaGeom = Detail::StaticGeomDefines(in.lumaW, in.lumaH, cw, ch, cellPx);
-		chromaGeom += VpvGpu::DefineInt("TD_CH_W", cW);
-		chromaGeom += VpvGpu::DefineInt("TD_CH_H", cH);
-		chromaGeom += VpvGpu::DefineInt("TD_CH_HALF_W", cHalfW);
-		chromaGeom += VpvGpu::DefineInt("TD_CH_HALF_H", cHalfH);
-		chromaGeom += VpvGpu::DefineInt("TD_CSUB_X", cSubX);
-		chromaGeom += VpvGpu::DefineInt("TD_CSUB_Y", cSubY);
-		chromaGeom += VpvGpu::DefineInt("TD_DSUB_X", dSubX);
-		chromaGeom += VpvGpu::DefineInt("TD_DSUB_Y", dSubY);
-
 		const int chax0 = (std::max)(0, (std::min)(cHalfW, cActive.x0 / 2));
 		const int chay0 = (std::max)(0, (std::min)(cHalfH, cActive.y0 / 2));
 		const int chax1 = (std::max)(chax0, (std::min)(cHalfW, (cActive.x1 + 1) / 2));
@@ -5730,18 +5867,79 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		                             sc.curMH->params.format->type == PL_FMT_UNORM &&
 		                             sc.curMH->params.format->component_depth[0] == 16);
 		out.usedNorm16ChromaMH = norm16ChromaMH;
-		std::string chOpt3Defines;
-		if (norm16ChromaL)
+
+		const ChromaCoreHeaderKey coreHdrKey{
+			in.lumaW, in.lumaH, cw, ch, cellPx,
+			cW, cH, cHalfW, cHalfH, cSubX, cSubY, dSubX, dSubY,
+			cfg_.sourceBits,
+			coarseOnly, halfChromaL, norm16ChromaL, norm16ChromaMH,
+			phaseAEarlyOut, checkerboardStats, bilinearWarp,
+			cfg_.enableAqStepScaling, cfg_.enableActiveCornerHuberRenorm
+		};
+		if (!chromaCoreHeaderCache_.valid || !(chromaCoreHeaderCache_.key == coreHdrKey))
 		{
-			chOpt3Defines += VpvGpu::DefineInt("TD_BAND_NORM16", 1);
-			chOpt3Defines += VpvGpu::Define("TD_NORM16_PEAK", PeakCodeForBits(cfg_.sourceBits));
+			chromaCoreHeaderCache_.Clear();
+			chromaCoreHeaderCache_.valid = true;
+			chromaCoreHeaderCache_.key = coreHdrKey;
+			chromaCoreHeaderCache_.coarseSigmaX = kUnidentifiedChromaSigmaLumaPx / static_cast<double>(cSubX);
+			chromaCoreHeaderCache_.coarseSigmaY = kUnidentifiedChromaSigmaLumaPx / static_cast<double>(cSubY);
+			chromaCoreHeaderCache_.coarseRadX = VpUnit::BandFromBase::BandRadius(chromaCoreHeaderCache_.coarseSigmaX);
+			chromaCoreHeaderCache_.coarseRadY = VpUnit::BandFromBase::BandRadius(chromaCoreHeaderCache_.coarseSigmaY);
+			chromaCoreHeaderCache_.effLowGain = gains.low;
+			chromaCoreHeaderCache_.effLowOrigin = gains.originLow;
+			if (coarseOnly)
+			{
+				const auto gxCoarse = VpUnit::BandFromBase::Taps<double>(chromaCoreHeaderCache_.coarseSigmaX, 3.0, true, 0.0);
+				const auto gyCoarse = VpUnit::BandFromBase::Taps<double>(chromaCoreHeaderCache_.coarseSigmaY, 3.0, true, 0.0);
+				double sumX2 = 0.0, sumY2 = 0.0;
+				for (double v : gxCoarse) sumX2 += v * v;
+				for (double v : gyCoarse) sumY2 += v * v;
+				chromaCoreHeaderCache_.effLowGain = sumX2 * sumY2;
+				const double g0X = !gxCoarse.empty() ? gxCoarse[gxCoarse.size() >> 1u] : 0.0;
+				const double g0Y = !gyCoarse.empty() ? gyCoarse[gyCoarse.size() >> 1u] : 0.0;
+				chromaCoreHeaderCache_.effLowOrigin = g0X * g0Y;
+			}
+			chromaCoreHeaderCache_.staticGeom = Detail::StaticGeomDefines(in.lumaW, in.lumaH, cw, ch, cellPx);
+			std::string cg = chromaCoreHeaderCache_.staticGeom;
+			cg += VpvGpu::DefineInt("TD_CH_W", cW);
+			cg += VpvGpu::DefineInt("TD_CH_H", cH);
+			cg += VpvGpu::DefineInt("TD_CH_HALF_W", cHalfW);
+			cg += VpvGpu::DefineInt("TD_CH_HALF_H", cHalfH);
+			cg += VpvGpu::DefineInt("TD_CSUB_X", cSubX);
+			cg += VpvGpu::DefineInt("TD_CSUB_Y", cSubY);
+			cg += VpvGpu::DefineInt("TD_DSUB_X", dSubX);
+			cg += VpvGpu::DefineInt("TD_DSUB_Y", dSubY);
+			chromaCoreHeaderCache_.chromaGeom = std::move(cg);
+
+			std::string opt3;
+			if (norm16ChromaL)
+			{
+				opt3 += VpvGpu::DefineInt("TD_BAND_NORM16", 1);
+				opt3 += VpvGpu::Define("TD_NORM16_PEAK", PeakCodeForBits(cfg_.sourceBits));
+			}
+			if (norm16ChromaMH)
+				opt3 += VpvGpu::DefineInt("TD_CH_MH_NORM16", 1);
+			if (halfChromaL)
+				opt3 += VpvGpu::DefineInt("TD_CH_HALF_L", 1);
+			if (phaseAEarlyOut)
+				opt3 += VpvGpu::DefineInt("TD_PHASE_A_EARLY_OUT", 1);
+			chromaCoreHeaderCache_.chOpt3Defines = std::move(opt3);
 		}
-		if (norm16ChromaMH)
-			chOpt3Defines += VpvGpu::DefineInt("TD_CH_MH_NORM16", 1);
-		if (halfChromaL)
-			chOpt3Defines += VpvGpu::DefineInt("TD_CH_HALF_L", 1);
-		if (phaseAEarlyOut)
-			chOpt3Defines += VpvGpu::DefineInt("TD_PHASE_A_EARLY_OUT", 1);
+		const std::string& staticGeom = chromaCoreHeaderCache_.staticGeom;
+		const std::string& chromaGeom = chromaCoreHeaderCache_.chromaGeom;
+		const std::string& chOpt3Defines = chromaCoreHeaderCache_.chOpt3Defines;
+		auto getChromaGeomCoreHdr = [&]() -> const std::string&
+		{
+			if (chromaCoreHeaderCache_.chromaGeomCoreHdr.empty())
+				chromaCoreHeaderCache_.chromaGeomCoreHdr = chromaGeom + Shaders::kCoreHelpers;
+			return chromaCoreHeaderCache_.chromaGeomCoreHdr;
+		};
+		auto getC4GeomSitedHdr = [&]() -> const std::string&
+		{
+			if (chromaCoreHeaderCache_.c4GeomSitedHdr.empty())
+				chromaCoreHeaderCache_.c4GeomSitedHdr = chromaGeom + Shaders::kCoreHelpers + ChromaShaders::kSitedCoordHelpers;
+			return chromaCoreHeaderCache_.c4GeomSitedHdr;
+		};
 
 		int dispatches = 0;
 		auto runPass = [&](const char* desc, const std::string& hdr, const char* body,
@@ -5770,10 +5968,14 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			}
 			if (dstScratch == nullptr)
 				return false;
-			std::string rHdr = chromaGeom;
-			rHdr += VpvGpu::DefineInt("TD_REDUCE_FROM_RGB", srcIsRgb ? 1 : 0);
-			rHdr += Shaders::kCoreHelpers;
-			rHdr += ChromaShaders::kPassChromaReduceHeader;
+			std::string& rHdr = chromaCoreHeaderCache_.reduceHdr[srcIsRgb ? 1u : 0u];
+			if (rHdr.empty())
+			{
+				rHdr = chromaGeom;
+				rHdr += VpvGpu::DefineInt("TD_REDUCE_FROM_RGB", srcIsRgb ? 1 : 0);
+				rHdr += Shaders::kCoreHelpers;
+				rHdr += ChromaShaders::kPassChromaReduceHeader;
+			}
 			pl_shader_desc dr[2] = {
 				VpvGpu::Sampled("src_deliv", srcTex),
 				VpvGpu::Storage("dst_coded", dstScratch)
@@ -5841,17 +6043,21 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			const float uFrameSpan1 = static_cast<float>((K > 1) ? NormalizeFrameSpan(refSpecs[1].frameSpan) : 1);
 			const float uFrameSpan2 = static_cast<float>((K > 2) ? NormalizeFrameSpan(refSpecs[2].frameSpan) : 1);
 			pl_tex fastObjBind = hasFastObjMask ? fastObjMaskTex : sc.ownGrain;
-			std::string mgHdr = Detail::StaticGeomDefines(in.lumaW, in.lumaH, cw, ch, cellPx);
-			mgHdr += VpvGpu::DefineInt("TD_CLS_OBJECT", static_cast<int>(RegionMotionClass::Object));
-			mgHdr += VpvGpu::DefineInt("TD_CLS_OVERLAY", static_cast<int>(RegionMotionClass::Overlay));
-			mgHdr += VpvGpu::DefineInt("TD_CLS_DYN_TEX", static_cast<int>(RegionMotionClass::DynamicTexture));
-			mgHdr += VpvGpu::DefineInt("TD_MAX_TRAJ_CELLS", kMaxTrajectoryDilationCells);
-			mgHdr += VpvGpu::Define("TD_STILL_SPEED", kStillObjectSpeedPx);
-			mgHdr += VpvGpu::Define("TD_FAST_CUTOFF", kFastObjectCutoffPx);
-			mgHdr += VpvGpu::Define("TD_FAST_FINE_CUTOFF", kFastFineCutoffPx);
-			mgHdr += VpvGpu::Define("TD_HARD_FB_OCCLUSION_PX", kHardFbOcclusionPx);
-			mgHdr += Shaders::kCoreHelpers;
-			mgHdr += Shaders::kPass1MotionGateHeader;
+			if (chromaCoreHeaderCache_.mgHdr.empty())
+			{
+				std::string mgHdr = staticGeom;
+				mgHdr += VpvGpu::DefineInt("TD_CLS_OBJECT", static_cast<int>(RegionMotionClass::Object));
+				mgHdr += VpvGpu::DefineInt("TD_CLS_OVERLAY", static_cast<int>(RegionMotionClass::Overlay));
+				mgHdr += VpvGpu::DefineInt("TD_CLS_DYN_TEX", static_cast<int>(RegionMotionClass::DynamicTexture));
+				mgHdr += VpvGpu::DefineInt("TD_MAX_TRAJ_CELLS", kMaxTrajectoryDilationCells);
+				mgHdr += VpvGpu::Define("TD_STILL_SPEED", kStillObjectSpeedPx);
+				mgHdr += VpvGpu::Define("TD_FAST_CUTOFF", kFastObjectCutoffPx);
+				mgHdr += VpvGpu::Define("TD_FAST_FINE_CUTOFF", kFastFineCutoffPx);
+				mgHdr += VpvGpu::Define("TD_HARD_FB_OCCLUSION_PX", kHardFbOcclusionPx);
+				mgHdr += Shaders::kCoreHelpers;
+				mgHdr += Shaders::kPass1MotionGateHeader;
+				chromaCoreHeaderCache_.mgHdr = std::move(mgHdr);
+			}
 			pl_shader_desc dmg[4] = {
 				VpvGpu::Sampled("motion_vec", motionVecTex),
 				VpvGpu::Sampled("motion_meta", motionMetaTex),
@@ -5872,7 +6078,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::Var("u_enable_traj_dilation", &uEnableTrajDilation),
 				VpvGpu::Var("u_has_fast_obj_mask", &uHasFastObjMask)
 			};
-			if (!runPass("td_v2_c1_motion_gate", mgHdr, Shaders::kPass1MotionGate, dmg, 4, vmg, 12,
+			if (!runPass("td_v2_c1_motion_gate", chromaCoreHeaderCache_.mgHdr, Shaders::kPass1MotionGate, dmg, 4, vmg, 12,
 			             Detail::GroupsFor(K * cw, 16), Detail::GroupsFor(ch, 16), 16, 16))
 			{
 				return failVisible("td_v2_c1_motion_gate dispatch failed", StandInKind::GpuDispatchFailed);
@@ -5882,39 +6088,47 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		// ---- PASS C1B/C1C Helper: Packed Separable L/M/H Band Split (or SC-07 Half-Res L + Full-Res M/H, or Branch-A Coarse-Only) ----
 		if (standIns != nullptr)
 			standIns->Engage(StandInKind::BandMemoW2);
-		const int rBase = VpUnit::BandFromBase::BandRadius(VpUnit::BandFromBase::kSigmaBase);
-		const int rFine = VpUnit::BandFromBase::BandRadius(VpUnit::BandFromBase::kSigmaFine);
-		const double hsChBase = VpUnit::BandFromBase::HalfSigma(VpUnit::BandFromBase::kSigmaBase);
-		const int rChHBase = VpUnit::BandFromBase::Radius(hsChBase, 3.0, true, 0.0);
-		const double coarseSigmaX = kUnidentifiedChromaSigmaLumaPx / static_cast<double>(cSubX);
-		const double coarseSigmaY = kUnidentifiedChromaSigmaLumaPx / static_cast<double>(cSubY);
-		const int coarseRadX = VpUnit::BandFromBase::BandRadius(coarseSigmaX);
-		const int coarseRadY = VpUnit::BandFromBase::BandRadius(coarseSigmaY);
-		double effLowGain = gains.low;
-		double effLowOrigin = gains.originLow;
-		if (coarseOnly)
-		{
-			const auto gxCoarse = VpUnit::BandFromBase::Taps<double>(coarseSigmaX, 3.0, true, 0.0);
-			const auto gyCoarse = VpUnit::BandFromBase::Taps<double>(coarseSigmaY, 3.0, true, 0.0);
-			double sumX2 = 0.0, sumY2 = 0.0;
-			for (double v : gxCoarse) sumX2 += v * v;
-			for (double v : gyCoarse) sumY2 += v * v;
-			effLowGain = sumX2 * sumY2;
-			const double g0X = !gxCoarse.empty() ? gxCoarse[gxCoarse.size() >> 1u] : 0.0;
-			const double g0Y = !gyCoarse.empty() ? gyCoarse[gyCoarse.size() >> 1u] : 0.0;
-			effLowOrigin = g0X * g0Y;
-		}
+		const int rBase = phys.rBase;
+		const int rFine = phys.rFine;
+		const int rChHBase = phys.rChHBase;
+		const double coarseSigmaX = chromaCoreHeaderCache_.coarseSigmaX;
+		const double coarseSigmaY = chromaCoreHeaderCache_.coarseSigmaY;
+		const int coarseRadX = chromaCoreHeaderCache_.coarseRadX;
+		const int coarseRadY = chromaCoreHeaderCache_.coarseRadY;
+		const double effLowGain = chromaCoreHeaderCache_.effLowGain;
+		const double effLowOrigin = chromaCoreHeaderCache_.effLowOrigin;
 		const float uCoarseOnly = coarseOnly ? 1.0f : 0.0f;
 		const float uCoarseSigmaX = static_cast<float>(coarseSigmaX);
 		const float uCoarseSigmaY = static_cast<float>(coarseSigmaY);
 		const float uCoarseRadX = static_cast<float>(coarseRadX);
 		const float uCoarseRadY = static_cast<float>(coarseRadY);
-		const std::string cCoarseHdr = coarseOnly ? (chromaGeom + Shaders::kCoreHelpers) : std::string();
-		const std::string cBandTaps = coarseOnly ? std::string() : ChromaShaders::BuildChromaBandTapsHeader();
-		const std::string cBandHdrH = (coarseOnly || halfChromaL) ? std::string() : (chromaGeom + chOpt3Defines + cBandTaps + Shaders::kCoreHelpers + ChromaShaders::kChromaLFetchHelper + ChromaShaders::kPassChromaBandHHeader);
-		const std::string cBandHdrV = (coarseOnly || halfChromaL) ? std::string() : (chromaGeom + chOpt3Defines + cBandTaps + Shaders::kCoreHelpers + ChromaShaders::kChromaLFetchHelper + ChromaShaders::kPassChromaBandVHeader);
-		const std::string cFineDownHdr = halfChromaL ? (chromaGeom + chOpt3Defines + Shaders::BuildFineTapHeader() + Shaders::kCoreHelpers + ChromaShaders::kChromaLFetchHelper + ChromaShaders::kPassChromaFineDownHeader) : std::string();
-		const std::string cHalfL2DHdr = halfChromaL ? (chromaGeom + chOpt3Defines + ChromaShaders::BuildChromaHalfBaseTapHeader() + Shaders::kCoreHelpers + ChromaShaders::kChromaLFetchHelper + ChromaShaders::kPassChromaHalfL2DHeader) : std::string();
+		if (!coarseOnly)
+		{
+			if (halfChromaL)
+			{
+				if (chromaCoreHeaderCache_.cFineDownHdr.empty())
+				{
+					chromaCoreHeaderCache_.cFineDownHdr = chromaGeom + chOpt3Defines + Shaders::CachedFineTapHeader() +
+						Shaders::kCoreHelpers + ChromaShaders::kChromaLFetchHelper + ChromaShaders::kPassChromaFineDownHeader;
+				}
+				if (chromaCoreHeaderCache_.cHalfL2DHdr.empty())
+				{
+					chromaCoreHeaderCache_.cHalfL2DHdr = chromaGeom + chOpt3Defines + ChromaShaders::CachedChromaHalfBaseTapHeader() +
+						Shaders::kCoreHelpers + ChromaShaders::kChromaLFetchHelper + ChromaShaders::kPassChromaHalfL2DHeader;
+				}
+			}
+			else
+			{
+				if (chromaCoreHeaderCache_.cBandHdrH.empty())
+				{
+					const std::string& cBandTaps = ChromaShaders::CachedChromaBandTapsHeader();
+					chromaCoreHeaderCache_.cBandHdrH = chromaGeom + chOpt3Defines + cBandTaps +
+						Shaders::kCoreHelpers + ChromaShaders::kChromaLFetchHelper + ChromaShaders::kPassChromaBandHHeader;
+					chromaCoreHeaderCache_.cBandHdrV = chromaGeom + chOpt3Defines + cBandTaps +
+						Shaders::kCoreHelpers + ChromaShaders::kChromaLFetchHelper + ChromaShaders::kPassChromaBandVHeader;
+				}
+			}
+		}
 		const size_t shBandH = static_cast<size_t>(16 * (16 + 2 * rBase)) * 2u * sizeof(float);
 		const size_t shBandV = static_cast<size_t>((16 + 2 * rBase) * 16) * 4u * sizeof(float);
 		const size_t chFineTile = static_cast<size_t>(16 + 2 * rFine);
@@ -5926,6 +6140,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		{
 			if (coarseOnly)
 			{
+				const std::string& cCoarseHdr = getChromaGeomCoreHdr();
 				pl_shader_var rch[6] = {
 					VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
 					VpvGpu::Var("u_cax1", &uCAx1), VpvGpu::Var("u_cay1", &uCAy1),
@@ -5965,7 +6180,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Storage("bands_mh", dstMH),
 					VpvGpu::Storage("half_area_out", sc.halfAreaTmp)
 				};
-				if (!runPass("td_v2_c1_fine_down", cFineDownHdr, ChromaShaders::kPassChromaFineDown, df, 3, rvF, 8, cGx, cGy, 16, 16, shChFineDown))
+				if (!runPass("td_v2_c1_fine_down", chromaCoreHeaderCache_.cFineDownHdr, ChromaShaders::kPassChromaFineDown, df, 3, rvF, 8, cGx, cGy, 16, 16, shChFineDown))
 					return false;
 				pl_shader_var rvH[4] = {
 					VpvGpu::Var("u_chax0", &uCHAx0), VpvGpu::Var("u_chay0", &uCHAy0),
@@ -5975,7 +6190,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Sampled("half_area_in", sc.halfAreaTmp),
 					VpvGpu::Storage("bands_l", dstL)
 				};
-				return runPass("td_v2_c1_half_l_2d", cHalfL2DHdr, ChromaShaders::kPassChromaHalfL2D, dh2, 2, rvH, 4, cHalfGx, cHalfGy, 16, 16, shChHalfL);
+				return runPass("td_v2_c1_half_l_2d", chromaCoreHeaderCache_.cHalfL2DHdr, ChromaShaders::kPassChromaHalfL2D, dh2, 2, rvH, 4, cHalfGx, cHalfGy, 16, 16, shChHalfL);
 			}
 			pl_shader_var rv[4] = {
 				VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
@@ -5985,7 +6200,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::Sampled("src_uv", srcUv),
 				VpvGpu::Storage("tmp_cb", sc.bandTmpCb)
 			};
-			if (!runPass("td_v2_c1_band_h", cBandHdrH, ChromaShaders::kPassChromaBandH, dh, 2, rv, 4, cGx, cGy, 16, 16, shBandH))
+			if (!runPass("td_v2_c1_band_h", chromaCoreHeaderCache_.cBandHdrH, ChromaShaders::kPassChromaBandH, dh, 2, rv, 4, cGx, cGy, 16, 16, shBandH))
 				return false;
 			pl_shader_desc dv[4] = {
 				VpvGpu::Sampled("src_uv", srcUv),
@@ -5993,18 +6208,21 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::Storage("bands_l", dstL),
 				VpvGpu::Storage("bands_mh", dstMH)
 			};
-			return runPass("td_v2_c1_band_v", cBandHdrV, ChromaShaders::kPassChromaBandV, dv, 4, rv, 4, cGx, cGy, 16, 16, shBandV);
+			return runPass("td_v2_c1_band_v", chromaCoreHeaderCache_.cBandHdrV, ChromaShaders::kPassChromaBandV, dv, 4, rv, 4, cGx, cGy, 16, 16, shBandV);
 		};
 
 		if (!runChromaBands(codedCleanTex, sc.curL, sc.curMH))
 			return failVisible("td_v2_c1_band current chroma failed", StandInKind::GpuDispatchFailed);
 
 		// ---- PASS C1A + C1B/C: Warp each reference + Band Split ----
-		const std::string cWarpHdr = chromaGeom +
-			(phaseAEarlyOut ? VpvGpu::DefineInt("TD_PHASE_A_EARLY_OUT", 1) : std::string()) +
-			(bilinearWarp ? VpvGpu::DefineInt("TD_BILINEAR_WARP", 1) : std::string()) +
-			VpvGpu::DefineInt("TD_CLS_CAMERA", static_cast<int>(RegionMotionClass::Camera)) +
-			Shaders::kCoreHelpers + ChromaShaders::kSitedCoordHelpers + ChromaShaders::kPassChromaWarpHeader;
+		if (chromaCoreHeaderCache_.cWarpHdr.empty())
+		{
+			chromaCoreHeaderCache_.cWarpHdr = chromaGeom +
+				(phaseAEarlyOut ? VpvGpu::DefineInt("TD_PHASE_A_EARLY_OUT", 1) : std::string()) +
+				(bilinearWarp ? VpvGpu::DefineInt("TD_BILINEAR_WARP", 1) : std::string()) +
+				VpvGpu::DefineInt("TD_CLS_CAMERA", static_cast<int>(RegionMotionClass::Camera)) +
+				Shaders::kCoreHelpers + ChromaShaders::kSitedCoordHelpers + ChromaShaders::kPassChromaWarpHeader;
+		}
 		const size_t shChWarp = (24u * 24u * 3u + 64u + 4u) * sizeof(float);
 		int curFlagsSlot = 0;
 		for (int k = K - 1; k >= 0; --k)
@@ -6057,7 +6275,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::Var("u_h3", &uH[3]), VpvGpu::Var("u_h4", &uH[4]), VpvGpu::Var("u_h5", &uH[5]),
 				VpvGpu::Var("u_h6", &uH[6]), VpvGpu::Var("u_h7", &uH[7]), VpvGpu::Var("u_h8", &uH[8])
 			};
-			if (!runPass("td_v2_c1_warp", cWarpHdr, ChromaShaders::kPassChromaWarp, dw, 7, wv, 21, cGx, cGy, 16, 16, shChWarp))
+			if (!runPass("td_v2_c1_warp", chromaCoreHeaderCache_.cWarpHdr, ChromaShaders::kPassChromaWarp, dw, 7, wv, 21, cGx, cGy, 16, 16, shChWarp))
 				return failVisible("td_v2_c1_warp dispatch failed", StandInKind::GpuDispatchFailed);
 			curFlagsSlot = dstSlot;
 
@@ -6121,11 +6339,10 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		const double baseQuantVarCh = (dScaleCh * dScaleCh) / 12.0;
 		const double stepNoiseVarCh = a2.stats.valid ? (std::max)(0.0, a2.stats.totalVar) : 0.0;
 		const double effNoiseVarCh = (std::max)(baseQuantVarCh, stepNoiseVarCh);
-		const double gainMD3Ch = gains.mid + gains.d3;
+		const double gainMD3Ch = phys.gainMD3;
 		const double structureFloorCh = 2.0 * gainMD3Ch * effNoiseVarCh;
-		const double fSharpCh = AnalyticalEdgeFocusRatio(0.0);
-		const double fDefocusCh = AnalyticalEdgeFocusRatio(VpUnit::BandFromBase::kSigmaBase);
-		const double fShiftDeltaCh = fSharpCh - fDefocusCh;
+		const double fSharpCh = phys.fSharp;
+		const double fShiftDeltaCh = phys.fShiftDelta;
 		const float uStepNoiseVarCh = static_cast<float>(stepNoiseVarCh);
 		const float uStructureFloorCh = static_cast<float>(structureFloorCh);
 		const float uHasExplicitFocus = (in.explicitFocusChangeCells != nullptr) ? 1.0f : 0.0f;
@@ -6154,22 +6371,26 @@ imageStore(out_coded_delta, p, vec4(0.0));
 
 		// ---- PASS C2A: LDS Cell-Moment Reduction + Standalone Focus Fallback for Cb & Cr ----
 		{
-			std::string c2aHdr = chromaGeom + chOpt3Defines;
-			if (checkerboardStats)
-				c2aHdr += VpvGpu::DefineInt("TD_CHECKERBOARD_STATS", 1);
-			c2aHdr += VpvGpu::Define("TD_GAIN_MID", gains.mid);
-			c2aHdr += VpvGpu::Define("TD_GAIN_D3", gains.d3);
-			c2aHdr += VpvGpu::Define("TD_F_SHARP", fSharpCh);
-			c2aHdr += VpvGpu::Define("TD_F_SHIFT_DELTA", fShiftDeltaCh);
-			c2aHdr += VpvGpu::Define("TD_HM_PEAK", midPeak);
-			c2aHdr += VpvGpu::Define("TD_PIXEL_BOUND_SIGMA", std::sqrt(kHuberKneeSq));
-			c2aHdr += VpvGpu::Define("TD_BASE_QUANT_VAR", baseQuantVarCh);
-			c2aHdr += VpvGpu::Define("TD_STEP_SCALE_MIN", kCellStepScaleMin);
-			c2aHdr += VpvGpu::Define("TD_STEP_SCALE_MAX", maxAllowedStepScale);
-			c2aHdr += Shaders::kCoreHelpers;
-			c2aHdr += ChromaShaders::kChromaLFetchHelper;
-			c2aHdr += ChromaShaders::kSitedCoordHelpers;
-			c2aHdr += ChromaShaders::kPassChromaCellStatsHeader;
+			if (chromaCoreHeaderCache_.c2aHdr.empty())
+			{
+				std::string c2aHdr = chromaGeom + chOpt3Defines;
+				if (checkerboardStats)
+					c2aHdr += VpvGpu::DefineInt("TD_CHECKERBOARD_STATS", 1);
+				c2aHdr += VpvGpu::Define("TD_GAIN_MID", gains.mid);
+				c2aHdr += VpvGpu::Define("TD_GAIN_D3", gains.d3);
+				c2aHdr += VpvGpu::Define("TD_F_SHARP", fSharpCh);
+				c2aHdr += VpvGpu::Define("TD_F_SHIFT_DELTA", fShiftDeltaCh);
+				c2aHdr += VpvGpu::Define("TD_HM_PEAK", midPeak);
+				c2aHdr += VpvGpu::Define("TD_PIXEL_BOUND_SIGMA", phys.pixelBoundSigma);
+				c2aHdr += VpvGpu::Define("TD_BASE_QUANT_VAR", baseQuantVarCh);
+				c2aHdr += VpvGpu::Define("TD_STEP_SCALE_MIN", kCellStepScaleMin);
+				c2aHdr += VpvGpu::Define("TD_STEP_SCALE_MAX", maxAllowedStepScale);
+				c2aHdr += Shaders::kCoreHelpers;
+				c2aHdr += ChromaShaders::kChromaLFetchHelper;
+				c2aHdr += ChromaShaders::kSitedCoordHelpers;
+				c2aHdr += ChromaShaders::kPassChromaCellStatsHeader;
+				chromaCoreHeaderCache_.c2aHdr = std::move(c2aHdr);
+			}
 			pl_shader_desc d2a[20] = {
 				VpvGpu::Sampled("cur_l", sc.curL), VpvGpu::Sampled("cur_mh", sc.curMH),
 				VpvGpu::Sampled("ref_l_0", sc.refL[0]), VpvGpu::Sampled("ref_l_1", sc.refL[1]), VpvGpu::Sampled("ref_l_2", sc.refL[2]),
@@ -6207,30 +6428,33 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly)
 			};
 			const size_t sh2a = (2340u + 480u + 64u + 60u + 8u) * sizeof(float);
-			const std::string c2aBody = ChromaShaders::BuildPassChromaCellStatsBody();
-			if (!runPass("td_v2_c2a_cell_stats", c2aHdr, c2aBody.c_str(), d2a, 20, v2a, 22, cw, ch, 8, 8, sh2a))
+			if (!runPass("td_v2_c2a_cell_stats", chromaCoreHeaderCache_.c2aHdr, ChromaShaders::CachedPassChromaCellStatsBody().c_str(), d2a, 20, v2a, 22, cw, ch, 8, 8, sh2a))
 				return failVisible("td_v2_c2a_cell_stats dispatch failed", StandInKind::GpuDispatchFailed);
 
 			// ---- PASS C2EB (PROD-GPU-BUG-1 / PROD-GPU-BUG-4 / PROD-GPU-BUG-18): Parallel Prep + Radix Q3 + tau^2 ----
-			std::string c2ebPrepHdr = chromaGeom;
-			c2ebPrepHdr += VpvGpu::Define("TD_GAIN_LOW", effLowGain);
-			c2ebPrepHdr += VpvGpu::Define("TD_GAIN_MID", gains.mid);
-			c2ebPrepHdr += VpvGpu::Define("TD_GAIN_FINE", gains.fine);
-			c2ebPrepHdr += VpvGpu::Define("TD_ORIGIN_LOW", effLowOrigin);
-			c2ebPrepHdr += VpvGpu::Define("TD_ORIGIN_MID", gains.originMid);
-			c2ebPrepHdr += VpvGpu::Define("TD_ORIGIN_FINE", gains.originFine);
-			c2ebPrepHdr += VpvGpu::Define("TD_A2_PEAK_MID_SQ", a2PeakMidSq);
-			c2ebPrepHdr += VpvGpu::Define("TD_MIN_VAR_RETENTION", TdGuardPort::kMinVarianceRetention);
-			c2ebPrepHdr += VpvGpu::Define("TD_TRACE_REG", kDefaultTraceRegScale);
-			c2ebPrepHdr += VpvGpu::Define("TD_SOLVE_FLOOR", kSolveNumericalFloor);
-			c2ebPrepHdr += VpvGpu::Define("TD_PIVOT_FLOOR", kSolvePivotFloor);
-			c2ebPrepHdr += VpvGpu::Define("TD_STEP_SCALE_MIN", kCellStepScaleMin);
-			c2ebPrepHdr += VpvGpu::Define("TD_STEP_SCALE_MAX", maxAllowedStepScale);
-			c2ebPrepHdr += VpvGpu::Define("TD_BASE_QUANT_VAR", baseQuantVarCh);
-			c2ebPrepHdr += Shaders::BuildFineTapHeader();
-			c2ebPrepHdr += Shaders::kCoreHelpers;
-			c2ebPrepHdr += Shaders::kPass2MergeSolveHeader;
-			c2ebPrepHdr += ChromaShaders::kChromaProjIrHelpers;
+			if (chromaCoreHeaderCache_.c2ebPrepHdr.empty())
+			{
+				std::string c2bCommon = chromaGeom;
+				c2bCommon += VpvGpu::Define("TD_GAIN_LOW", effLowGain);
+				c2bCommon += VpvGpu::Define("TD_GAIN_MID", gains.mid);
+				c2bCommon += VpvGpu::Define("TD_GAIN_FINE", gains.fine);
+				c2bCommon += VpvGpu::Define("TD_ORIGIN_LOW", effLowOrigin);
+				c2bCommon += VpvGpu::Define("TD_ORIGIN_MID", gains.originMid);
+				c2bCommon += VpvGpu::Define("TD_ORIGIN_FINE", gains.originFine);
+				c2bCommon += VpvGpu::Define("TD_A2_PEAK_MID_SQ", a2PeakMidSq);
+				c2bCommon += VpvGpu::Define("TD_MIN_VAR_RETENTION", TdGuardPort::kMinVarianceRetention);
+				c2bCommon += VpvGpu::Define("TD_TRACE_REG", kDefaultTraceRegScale);
+				c2bCommon += VpvGpu::Define("TD_SOLVE_FLOOR", kSolveNumericalFloor);
+				c2bCommon += VpvGpu::Define("TD_PIVOT_FLOOR", kSolvePivotFloor);
+				c2bCommon += VpvGpu::Define("TD_STEP_SCALE_MIN", kCellStepScaleMin);
+				c2bCommon += VpvGpu::Define("TD_STEP_SCALE_MAX", maxAllowedStepScale);
+				c2bCommon += VpvGpu::Define("TD_BASE_QUANT_VAR", baseQuantVarCh);
+				c2bCommon += Shaders::CachedFineTapHeader();
+				c2bCommon += Shaders::kCoreHelpers;
+				c2bCommon += Shaders::kPass2MergeSolveHeader;
+				chromaCoreHeaderCache_.c2ebPrepHdr = c2bCommon + ChromaShaders::kChromaProjIrHelpers;
+				chromaCoreHeaderCache_.c2bHdr = c2bCommon + Shaders::CachedPass2SolverHeader() + ChromaShaders::kChromaProjIrHelpers;
+			}
 
 			pl_shader_desc d2ebPrep[11] = {
 				VpvGpu::Sampled("cell_stats_cb", sc.statsCb),
@@ -6262,8 +6486,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::Var("u_a2_valid", &uA2Valid),
 				VpvGpu::Var("u_a2_total_var", &uA2Total)
 			};
-			const std::string c2ebPrepBody = ChromaShaders::BuildPassChromaEbPriorPrepBody();
-			if (!runPass("td_v2_c2eb_prep", c2ebPrepHdr, c2ebPrepBody.c_str(), d2ebPrep, 11, v2ebPrep, 26,
+			if (!runPass("td_v2_c2eb_prep", chromaCoreHeaderCache_.c2ebPrepHdr, ChromaShaders::CachedPassChromaEbPriorPrepBody().c_str(), d2ebPrep, 11, v2ebPrep, 26,
 			             Detail::GroupsFor(cw, 8), Detail::GroupsFor(ch, 8), 8, 8))
 				return failVisible("td_v2_c2eb_prep dispatch failed", StandInKind::GpuDispatchFailed);
 
@@ -6276,33 +6499,32 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			bool gpuChHistReady = false;
 			if (useGpuChEbHist)
 			{
-				const bool needClear0 = (chEbHistTex_[0] == nullptr || chEbHistTex_[0]->params.w != 32 || chEbHistTex_[0]->params.h != 12);
-				const bool needClear1 = (chEbHistTex_[1] == nullptr || chEbHistTex_[1]->params.w != 32 || chEbHistTex_[1]->params.h != 12);
+				const bool rgba32Blittable = (fmtRGBA32->caps & PL_FMT_CAP_BLITTABLE) != 0;
+				const bool needClear0 = (chEbHistTex_[0] == nullptr || chEbHistTex_[0]->params.w != 32 ||
+				                         chEbHistTex_[0]->params.h != 12 || chEbHistTex_[0]->params.blit_dst != rgba32Blittable);
+				const bool needClear1 = (chEbHistTex_[1] == nullptr || chEbHistTex_[1]->params.w != 32 ||
+				                         chEbHistTex_[1]->params.h != 12 || chEbHistTex_[1]->params.blit_dst != rgba32Blittable);
 				if (Detail::EnsureTex(gpu, ebPriorRawTex_, 6, 2, fmtRGBA32, true, true, false, false) &&
-				    Detail::EnsureTex(gpu, chEbHistTex_[0], 32, 12, fmtRGBA32, true, true, true, false) &&
-				    Detail::EnsureTex(gpu, chEbHistTex_[1], 32, 12, fmtRGBA32, true, true, true, false))
+				    Detail::EnsureTex(gpu, chEbHistTex_[0], 32, 12, fmtRGBA32, true, true, true, false, rgba32Blittable) &&
+				    Detail::EnsureTex(gpu, chEbHistTex_[1], 32, 12, fmtRGBA32, true, true, true, false, rgba32Blittable))
 				{
+					static const float kZeroChEbHist[32u * 12u * 4u] = {};
 					if (needClear0)
-					{
-						std::vector<float> z(32u * 12u * 4u, 0.0f);
-						Detail::UploadFloats(gpu, chEbHistTex_[0], z.data());
-					}
+						ClearChromaTexZeroRgba32(gpu, chEbHistTex_[0], kZeroChEbHist);
 					if (needClear1)
-					{
-						std::vector<float> z(32u * 12u * 4u, 0.0f);
-						Detail::UploadFloats(gpu, chEbHistTex_[1], z.data());
-					}
+						ClearChromaTexZeroRgba32(gpu, chEbHistTex_[1], kZeroChEbHist);
 					gpuChHistReady = true;
 				}
 			}
 
-			std::string c2ebRedHdr = chromaGeom + ChromaShaders::kPassChromaEbPriorHeader;
+			if (chromaCoreHeaderCache_.c2ebRedHdr.empty())
+				chromaCoreHeaderCache_.c2ebRedHdr = chromaGeom + ChromaShaders::kPassChromaEbPriorHeader;
 			pl_shader_desc d2eb[2] = {
 				VpvGpu::Sampled("eb_scratch", ebScratchTex_),
 				VpvGpu::Storage("eb_prior", gpuChHistReady ? ebPriorRawTex_ : ebPriorTex_)
 			};
 			const size_t sh2eb = (256u * 8u + 14u) * sizeof(float);
-			if (!runPass("td_v2_c2eb_prior_reduce", c2ebRedHdr, ChromaShaders::kPassChromaEbPriorReduce, d2eb, 2, nullptr, 0, 6, 2, 16, 16, sh2eb))
+			if (!runPass("td_v2_c2eb_prior_reduce", chromaCoreHeaderCache_.c2ebRedHdr, ChromaShaders::kPassChromaEbPriorReduce, d2eb, 2, nullptr, 0, 6, 2, 16, 16, sh2eb))
 				return failVisible("td_v2_c2eb_prior_reduce dispatch failed", StandInKind::GpuDispatchFailed);
 
 			if (gpuChHistReady)
@@ -6332,7 +6554,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Var("u_write_slot", &uWriteSlot),
 					VpvGpu::Var("u_cap_factor", &uCapFactor)
 				};
-				if (!runPass("td_v2_c2eb_hist", chromaGeom + Shaders::kCoreHelpers, ChromaShaders::kPassChromaEbHistoryUpdate,
+				if (!runPass("td_v2_c2eb_hist", getChromaGeomCoreHdr(), ChromaShaders::kPassChromaEbHistoryUpdate,
 				             dchh, 4, vchh, 7, 1, 1, 12, 1))
 					return failVisible("td_v2_c2eb_hist dispatch failed", StandInKind::GpuDispatchFailed);
 				chEbHistSlot_ = dstH;
@@ -6343,8 +6565,8 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			else
 			{
 				// Apply CPU-identical empty-class fallback + temporal rolling-median A2e cap & one-sided K=1 hold on host (192 B!).
-				std::vector<float> ebBuf(6u * 2u * 4u, 0.0f);
-				if (!Detail::DownloadFloats(gpu, ebPriorTex_, ebBuf.data()))
+				float ebBuf[6u * 2u * 4u] = {};
+				if (!Detail::DownloadFloats(gpu, ebPriorTex_, ebBuf))
 					return failVisible("TdV2ChromaGpuEngine ebPriorTex download failed", StandInKind::GpuDispatchFailed);
 				for (int chIdx = 0; chIdx < 2; ++chIdx)
 				{
@@ -6396,34 +6618,13 @@ imageStore(out_coded_delta, p, vec4(0.0));
 						}
 					}
 				}
-				if (!Detail::UploadFloats(gpu, ebPriorTex_, ebBuf.data()))
+				if (!Detail::UploadFloats(gpu, ebPriorTex_, ebBuf))
 					return failVisible("TdV2ChromaGpuEngine ebPriorTex capped upload failed", StandInKind::GpuDispatchFailed);
 			}
 		}
 
 		// ---- PASS C2B: Chan-Pebay Merge + Chroma cellDiagC/blockOwnU + Active-Set Solve (skipped when reuseLumaWeightsGpu) ----
 		{
-			std::string c2bHdr = chromaGeom;
-			c2bHdr += VpvGpu::Define("TD_GAIN_LOW", effLowGain);
-			c2bHdr += VpvGpu::Define("TD_GAIN_MID", gains.mid);
-			c2bHdr += VpvGpu::Define("TD_GAIN_FINE", gains.fine);
-			c2bHdr += VpvGpu::Define("TD_ORIGIN_LOW", effLowOrigin);
-			c2bHdr += VpvGpu::Define("TD_ORIGIN_MID", gains.originMid);
-			c2bHdr += VpvGpu::Define("TD_ORIGIN_FINE", gains.originFine);
-			c2bHdr += VpvGpu::Define("TD_A2_PEAK_MID_SQ", a2PeakMidSq);
-			c2bHdr += VpvGpu::Define("TD_MIN_VAR_RETENTION", TdGuardPort::kMinVarianceRetention);
-			c2bHdr += VpvGpu::Define("TD_TRACE_REG", kDefaultTraceRegScale);
-			c2bHdr += VpvGpu::Define("TD_SOLVE_FLOOR", kSolveNumericalFloor);
-			c2bHdr += VpvGpu::Define("TD_PIVOT_FLOOR", kSolvePivotFloor);
-			c2bHdr += VpvGpu::Define("TD_STEP_SCALE_MIN", kCellStepScaleMin);
-			c2bHdr += VpvGpu::Define("TD_STEP_SCALE_MAX", maxAllowedStepScale);
-			c2bHdr += VpvGpu::Define("TD_BASE_QUANT_VAR", baseQuantVarCh);
-			c2bHdr += Shaders::BuildFineTapHeader();
-			c2bHdr += Shaders::kCoreHelpers;
-			c2bHdr += Shaders::kPass2MergeSolveHeader;
-			c2bHdr += Shaders::BuildPass2SolverHeader();
-			c2bHdr += ChromaShaders::kChromaProjIrHelpers;
-
 			float uSolverMode = (cfg_.solverMode == SolverMode::LegacyClipRescale) ? 1.0f : 0.0f;
 
 			pl_shader_desc d2b[16] = {
@@ -6472,8 +6673,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::Var("u_enable_dpb_bank_v2", &uEnableDpbBankV2),
 				VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly)
 			};
-			const std::string c2bBody = ChromaShaders::BuildPassChromaMergeSolveBody();
-			if (!runPass("td_v2_c2b_merge_solve", c2bHdr, c2bBody.c_str(), d2b, 16, v2b, 36,
+			if (!runPass("td_v2_c2b_merge_solve", chromaCoreHeaderCache_.c2bHdr, ChromaShaders::CachedPassChromaMergeSolveBody().c_str(), d2b, 16, v2b, 36,
 			             Detail::GroupsFor(cw, 8), Detail::GroupsFor(2 * ch, 8), 8, 8))
 			{
 				return failVisible("td_v2_c2b_merge_solve dispatch failed", StandInKind::GpuDispatchFailed);
@@ -6485,8 +6685,11 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			// HIGH-NEW-01 (SC-12): Always run ultra-light lean cell diagnostic / non-finite reduction so chroma NaN/Inf
 			// in cur_uv, rec_uv, ref_uv, cell_prior, motion_gate, or luma exports NEVER skips cell-level closure or
 			// zeroes nonFiniteCells / StandInKind::NonFiniteClosure!
-			const std::string c2LdHdr = chromaGeom + Shaders::kCoreHelpers + ChromaShaders::kSitedCoordHelpers +
-				ChromaShaders::kPassChromaLeanDiagHeader;
+			if (chromaCoreHeaderCache_.c2LdHdr.empty())
+			{
+				chromaCoreHeaderCache_.c2LdHdr = chromaGeom + Shaders::kCoreHelpers + ChromaShaders::kSitedCoordHelpers +
+					ChromaShaders::kPassChromaLeanDiagHeader;
+			}
 			pl_shader_desc d2ld[11] = {
 				VpvGpu::Sampled("ref_flags", finalFlagsTex),
 				VpvGpu::Sampled("motion_gate", activeMotionGateTex),
@@ -6514,7 +6717,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::Var("u_luma_slot_2", &uLumaSlot2)
 			};
 			const size_t sh2ld = 64u * sizeof(uint32_t) + 64u * sizeof(float);
-			if (!runPass("td_v2_c2_lean_diag", c2LdHdr, ChromaShaders::kPassChromaLeanDiag, d2ld, 11, v2ld, 14, cw, ch, 8, 8, sh2ld))
+			if (!runPass("td_v2_c2_lean_diag", chromaCoreHeaderCache_.c2LdHdr, ChromaShaders::kPassChromaLeanDiag, d2ld, 11, v2ld, 14, cw, ch, 8, 8, sh2ld))
 				return failVisible("td_v2_c2_lean_diag dispatch failed", StandInKind::GpuDispatchFailed);
 		}
 
@@ -6523,18 +6726,20 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			const float uPixelBoundKappa = static_cast<float>(ClampPixelBoundKappa(cfg_.pixelBoundKappa));
 			const float uEnableJointBound = cfg_.enableJointCrossBandBound ? 1.0f : 0.0f;
 
-			std::string c3Hdr = chromaGeom + chOpt3Defines;
-			c3Hdr += VpvGpu::Define("TD_GAIN_LOW", effLowGain);
-			c3Hdr += VpvGpu::Define("TD_GAIN_MID", gains.mid);
-			c3Hdr += VpvGpu::Define("TD_GAIN_FINE", gains.fine);
-			c3Hdr += VpvGpu::Define("TD_HUBER_KNEE_SQ", kHuberKneeSq);
-			c3Hdr += VpvGpu::Define("TD_STEP_SCALE_MIN", kCellStepScaleMin);
-			c3Hdr += VpvGpu::Define("TD_STEP_SCALE_MAX", maxAllowedStepScale);
-			c3Hdr += VpvGpu::DefineInt("TD_ACTIVE_CORNER_HUBER_RENORM", cfg_.enableActiveCornerHuberRenorm ? 1 : 0);
-			c3Hdr += Shaders::kCoreHelpers;
-			c3Hdr += ChromaShaders::kChromaLFetchHelper;
-			c3Hdr += ChromaShaders::kSitedCoordHelpers;
-			c3Hdr += R"GLSL(
+			if (chromaCoreHeaderCache_.c3Hdr.empty())
+			{
+				std::string c3Hdr = chromaGeom + chOpt3Defines;
+				c3Hdr += VpvGpu::Define("TD_GAIN_LOW", effLowGain);
+				c3Hdr += VpvGpu::Define("TD_GAIN_MID", gains.mid);
+				c3Hdr += VpvGpu::Define("TD_GAIN_FINE", gains.fine);
+				c3Hdr += VpvGpu::Define("TD_HUBER_KNEE_SQ", kHuberKneeSq);
+				c3Hdr += VpvGpu::Define("TD_STEP_SCALE_MIN", kCellStepScaleMin);
+				c3Hdr += VpvGpu::Define("TD_STEP_SCALE_MAX", maxAllowedStepScale);
+				c3Hdr += VpvGpu::DefineInt("TD_ACTIVE_CORNER_HUBER_RENORM", cfg_.enableActiveCornerHuberRenorm ? 1 : 0);
+				c3Hdr += Shaders::kCoreHelpers;
+				c3Hdr += ChromaShaders::kChromaLFetchHelper;
+				c3Hdr += ChromaShaders::kSitedCoordHelpers;
+				c3Hdr += R"GLSL(
 float td_band_gain(int b) { if (b == 0) return TD_GAIN_LOW; if (b == 1) return TD_GAIN_MID; return TD_GAIN_FINE; }
 float td_vec_comp(vec4 v, int k) { if (k == 0) return v.x; if (k == 1) return v.y; return v.z; }
 int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k == 1) return int(round(u_luma_slot_1)); return int(round(u_luma_slot_2)); }
@@ -6545,7 +6750,9 @@ float td_huber_taper(float diffSq, float diagC)
     return (r <= TD_HUBER_KNEE_SQ) ? 1.0 : (TD_HUBER_KNEE_SQ / r);
 }
 )GLSL";
-			c3Hdr += ChromaShaders::kPassChromaBlendHeader;
+				c3Hdr += ChromaShaders::kPassChromaBlendHeader;
+				chromaCoreHeaderCache_.c3Hdr = std::move(c3Hdr);
+			}
 
 			// RED-BUG-6 + Pass 3A lean reuse + HIGH-NEW-01: bind in.lumaCellWeightsTex on cell_weights_cb,
 			// in.lumaCellDiagCTex on cell_diag_cb, and dstWarpDiag on idle cell_diag_cr (16 SRVs exact, zero aliasing!).
@@ -6588,8 +6795,7 @@ float td_huber_taper(float diffSq, float diagC)
 				VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly)
 			};
 			const size_t shC3 = (48u * 16u + 48u * 4u + 16u * 5u) * sizeof(float);
-			const std::string c3Body = ChromaShaders::BuildPassChromaBlendBoundBody();
-			if (!runPass("td_v2_c3_blend_bound", c3Hdr, c3Body.c_str(), d3, 17, v3, 26, cGx, cGy, 16, 16, shC3))
+			if (!runPass("td_v2_c3_blend_bound", chromaCoreHeaderCache_.c3Hdr, ChromaShaders::CachedPassChromaBlendBoundBody().c_str(), d3, 17, v3, 26, cGx, cGy, 16, 16, shC3))
 				return failVisible("td_v2_c3_blend_bound dispatch failed", StandInKind::GpuDispatchFailed);
 			if (standIns != nullptr)
 				standIns->Engage(StandInKind::TransformUnknownBound);
@@ -6600,7 +6806,6 @@ float td_huber_taper(float diffSq, float diagC)
 		{
 			pl_tex c4FaceBind = hasFaceMask ? faceMaskTex : sc.bandTmpCb;
 			const float uFadeKeepChroma = (reuseLumaWeightsGpu || cfg_.enableDpbDetailBankV2) ? 1.0f : uFadeKeep;
-			const std::string c4LmHdr = chromaGeom + Shaders::kCoreHelpers + ChromaShaders::kSitedCoordHelpers;
 			pl_shader_desc d4lm[7] = {
 				VpvGpu::Sampled("coded_delta_raw", sc.codedDeltaRaw),
 				VpvGpu::Sampled("cell_prior", cellPriorTex),
@@ -6619,7 +6824,7 @@ float td_huber_taper(float diffSq, float diagC)
 				VpvGpu::Var("u_cell_prior_has_step_scale", &uPriorHasStep),
 				VpvGpu::Var("u_fade_keep", &uFadeKeepChroma)
 			};
-			if (!runPass("td_v2_c4_apply_lm_only", c4LmHdr, ChromaShaders::kPassChromaApplyLmOnly, d4lm, 7, v4lm, 11, cw, ch, 8, 8))
+			if (!runPass("td_v2_c4_apply_lm_only", getC4GeomSitedHdr(), ChromaShaders::kPassChromaApplyLmOnly, d4lm, 7, v4lm, 11, cw, ch, 8, 8))
 				return failVisible("td_v2_c4_apply_lm_only dispatch failed", StandInKind::GpuDispatchFailed);
 		}
 		else
@@ -6630,14 +6835,18 @@ float td_huber_taper(float diffSq, float diagC)
 			const size_t shC4 = ((sameCleanRec ? 2u : 3u) * fineTile * fineTile +
 			                     (sameCleanRec ? 2u : 3u) * fineTile * 8u +
 			                     (sameCleanRec ? 64u : 128u) + 2u) * 2u * sizeof(float);
-			std::string c4Hdr = chromaGeom;
-			c4Hdr += VpvGpu::DefineInt("TD_SAME_CLEAN_REC", sameCleanRec ? 1 : 0);
-			c4Hdr += Shaders::BuildFineTapHeader();
-			c4Hdr += VpvGpu::Define("TD_GAIN_FINE", gains.fine);
-			c4Hdr += VpvGpu::Define("TD_MIN_VAR_RETENTION", TdGuardPort::kMinVarianceRetention);
-			c4Hdr += Shaders::kCoreHelpers;
-			c4Hdr += ChromaShaders::kSitedCoordHelpers;
-			c4Hdr += ChromaShaders::kPassChromaGuardHeader;
+			std::string& c4Hdr = chromaCoreHeaderCache_.c4Hdr[sameCleanRec ? 1u : 0u];
+			if (c4Hdr.empty())
+			{
+				c4Hdr = chromaGeom;
+				c4Hdr += VpvGpu::DefineInt("TD_SAME_CLEAN_REC", sameCleanRec ? 1 : 0);
+				c4Hdr += Shaders::CachedFineTapHeader();
+				c4Hdr += VpvGpu::Define("TD_GAIN_FINE", gains.fine);
+				c4Hdr += VpvGpu::Define("TD_MIN_VAR_RETENTION", TdGuardPort::kMinVarianceRetention);
+				c4Hdr += Shaders::kCoreHelpers;
+				c4Hdr += ChromaShaders::kSitedCoordHelpers;
+				c4Hdr += ChromaShaders::kPassChromaGuardHeader;
+			}
 
 			// Use sc.bandTmpCb (dead after C1) as dummy face_mask so Pass C4/C4B NEVER alias sc.warpedUv!
 			pl_tex c4FaceBind = hasFaceMask ? faceMaskTex : sc.bandTmpCb;
@@ -6666,13 +6875,11 @@ float td_huber_taper(float diffSq, float diagC)
 				VpvGpu::Var("u_fade_keep", &uFadeKeepChroma),
 				VpvGpu::Var("u_store_fine_diff", &uStoreFineDiff)
 			};
-			const std::string c4Body = ChromaShaders::BuildPassChromaGuardBody();
-			if (!runPass("td_v2_c4_guard_delta", c4Hdr, c4Body.c_str(), d4, 9, v4, 15, cw, ch, 8, 8, shC4))
+			if (!runPass("td_v2_c4_guard_delta", c4Hdr, ChromaShaders::CachedPassChromaGuardBody().c_str(), d4, 9, v4, 15, cw, ch, 8, 8, shC4))
 				return failVisible("td_v2_c4_guard_delta dispatch failed", StandInKind::GpuDispatchFailed);
 
 			if (smoothGuard)
 			{
-				const std::string c4bHdr = chromaGeom + Shaders::kCoreHelpers + ChromaShaders::kSitedCoordHelpers;
 				pl_shader_desc d4b[8] = {
 					VpvGpu::Sampled("coded_delta_raw", sc.codedDeltaRaw),
 					VpvGpu::Sampled("fine_diff", sc.warpedUv),
@@ -6693,7 +6900,7 @@ float td_huber_taper(float diffSq, float diagC)
 					VpvGpu::Var("u_skip_fine_in_bokeh", &uSkipFineInBokeh),
 					VpvGpu::Var("u_fade_keep", &uFadeKeepChroma)
 				};
-				if (!runPass("td_v2_c4b_smooth_guard", c4bHdr, ChromaShaders::kPassChromaSmoothGuard, d4b, 8, v4b, 12, cGx, cGy))
+				if (!runPass("td_v2_c4b_smooth_guard", getC4GeomSitedHdr(), ChromaShaders::kPassChromaSmoothGuard, d4b, 8, v4b, 12, cGx, cGy))
 					return failVisible("td_v2_c4b_smooth_guard dispatch failed", StandInKind::GpuDispatchFailed);
 			}
 			if (standIns != nullptr)
@@ -6712,28 +6919,28 @@ float td_huber_taper(float diffSq, float diagC)
 
 		if (out.readbackCellDiagnostics)
 		{
-			std::vector<float> diagBuf(numCells * 4u, 0.0f);
-			std::vector<float> guardBuf(numCells * 4u, 0.0f);
-			std::vector<float> warpBuf(numCells * 2u, 0.0f);
-			if (!Detail::DownloadFloats(gpu, dstDiagFlags, diagBuf.data()) ||
-			    !Detail::DownloadFloats(gpu, dstGuardCell, guardBuf.data()) ||
-			    !Detail::DownloadFloats(gpu, dstWarpDiag, warpBuf.data()))
+			scratchDiagBuf_.resize(numCells * 4u);
+			scratchGuardBuf_.resize(numCells * 4u);
+			scratchWarpBuf_.resize(numCells * 2u);
+			if (!Detail::DownloadFloats(gpu, dstDiagFlags, scratchDiagBuf_.data()) ||
+			    !Detail::DownloadFloats(gpu, dstGuardCell, scratchGuardBuf_.data()) ||
+			    !Detail::DownloadFloats(gpu, dstWarpDiag, scratchWarpBuf_.data()))
 			{
 				return failVisible("TdV2ChromaGpuEngine diagnostic download failed", StandInKind::GpuDispatchFailed);
 			}
 			for (size_t i = 0; i < numCells; ++i)
 			{
-				if (diagBuf[i * 4u + 0u] > 0.5f) ++out.focusVetoCells;
-				const bool nfDiag = diagBuf[i * 4u + 1u] > 0.5f;
-				if (diagBuf[i * 4u + 2u] > 0.5f) ++out.singularCells;
-				if (diagBuf[i * 4u + 3u] > 0.5f) ++out.singleRefA2Cells;
-				const unsigned gFlCb = static_cast<unsigned>(Detail::NonNegRoundToSize(guardBuf[i * 4u + 1u]));
-				const unsigned gFlCr = static_cast<unsigned>(Detail::NonNegRoundToSize(guardBuf[i * 4u + 3u]));
-				if (((gFlCb & 1u) != 0u && guardBuf[i * 4u + 0u] > 0.0f) ||
-				    ((gFlCr & 1u) != 0u && guardBuf[i * 4u + 2u] > 0.0f))
+				if (scratchDiagBuf_[i * 4u + 0u] > 0.5f) ++out.focusVetoCells;
+				const bool nfDiag = scratchDiagBuf_[i * 4u + 1u] > 0.5f;
+				if (scratchDiagBuf_[i * 4u + 2u] > 0.5f) ++out.singularCells;
+				if (scratchDiagBuf_[i * 4u + 3u] > 0.5f) ++out.singleRefA2Cells;
+				const unsigned gFlCb = static_cast<unsigned>(Detail::NonNegRoundToSize(scratchGuardBuf_[i * 4u + 1u]));
+				const unsigned gFlCr = static_cast<unsigned>(Detail::NonNegRoundToSize(scratchGuardBuf_[i * 4u + 3u]));
+				if (((gFlCb & 1u) != 0u && scratchGuardBuf_[i * 4u + 0u] > 0.0f) ||
+				    ((gFlCr & 1u) != 0u && scratchGuardBuf_[i * 4u + 2u] > 0.0f))
 					++out.guardViolationCells;
-				out.borderBilinearPixels += Detail::NonNegRoundToSize(warpBuf[i * 2u + 0u]);
-				const unsigned wMask = static_cast<unsigned>(Detail::NonNegRoundToSize(warpBuf[i * 2u + 1u]));
+				out.borderBilinearPixels += Detail::NonNegRoundToSize(scratchWarpBuf_[i * 2u + 0u]);
+				const unsigned wMask = static_cast<unsigned>(Detail::NonNegRoundToSize(scratchWarpBuf_[i * 2u + 1u]));
 				if ((wMask & 8u) != 0u) ++out.faceMaskedCells;
 				if (nfDiag || ((wMask & (7u | 16u | 32u)) != 0u)) ++out.nonFiniteCells;
 			}
@@ -6753,7 +6960,8 @@ float td_huber_taper(float diffSq, float diagC)
 			if (cfg_.enableGpuCounterSummary &&
 			    Detail::EnsureTex(gpu, chCounterSummaryTex_, 2, 1, fmtRGBA32, true, true, false, true))
 			{
-				const std::string csumHdr = chromaGeom + ChromaShaders::kPassChromaCounterSummaryHeader;
+				if (chromaCoreHeaderCache_.csumHdr.empty())
+					chromaCoreHeaderCache_.csumHdr = chromaGeom + ChromaShaders::kPassChromaCounterSummaryHeader;
 				pl_shader_desc dcs[4] = {
 					VpvGpu::Sampled("cell_diag_flags", dstDiagFlags),
 					VpvGpu::Sampled("guard_cell", dstGuardCell),
@@ -6761,7 +6969,7 @@ float td_huber_taper(float diffSq, float diagC)
 					VpvGpu::Storage("counter_summary", chCounterSummaryTex_)
 				};
 				const size_t shmemCs = (256u * 8u) * sizeof(float);
-				if (runPass("td_v2_c5_counter_summary", csumHdr, ChromaShaders::kPassChromaCounterSummary,
+				if (runPass("td_v2_c5_counter_summary", chromaCoreHeaderCache_.csumHdr, ChromaShaders::kPassChromaCounterSummary,
 				            dcs, 4, nullptr, 0, 1, 1, 16, 16, shmemCs))
 				{
 					out.dispatchCount = dispatches;
@@ -6800,13 +7008,17 @@ float td_huber_taper(float diffSq, float diagC)
 				const int maxLx = static_cast<int>(std::ceil(in.siting.CodedToLumaX(static_cast<double>(cActive.x1 - 1), cSubX))) + 1;
 				const int minLy = static_cast<int>(std::floor(in.siting.CodedToLumaY(static_cast<double>(cActive.y0), cSubY)));
 				const int maxLy = static_cast<int>(std::ceil(in.siting.CodedToLumaY(static_cast<double>(cActive.y1 - 1), cSubY))) + 1;
-				for (const ChromaRefSpec& rs : refSpecs)
+				for (int k = 0; k < refCount; ++k)
 				{
+					const ChromaRefSpec& rs = refSpecs[static_cast<size_t>(k)];
 					if (!rs.cameraHomography.HasDegenerateProjection(minLx, minLy, maxLx, maxLy))
 						continue;
-					bool mayHaveCamera = rs.motion.cls.empty();
-					for (RegionMotionClass c : rs.motion.cls)
-						if (c == RegionMotionClass::Camera) { mayHaveCamera = true; break; }
+					bool mayHaveCamera = (rs.motion == nullptr || rs.motion->cls.empty());
+					if (rs.motion != nullptr)
+					{
+						for (RegionMotionClass c : rs.motion->cls)
+							if (c == RegionMotionClass::Camera) { mayHaveCamera = true; break; }
+					}
 					if (mayHaveCamera)
 					{
 						standIns->Engage(StandInKind::NonFiniteClosure, "TdV2ChromaGpuEngine degenerate or non-finite cameraHomography");
@@ -6933,7 +7145,7 @@ float td_huber_taper(float diffSq, float diagC)
 			{
 				if (!Detail::EnsureTex(gpu, inLumaCellWeightsTex_, 3 * uCw, uCh, fmtRGBA32, true, false, true, false))
 					return failRes("TdV2ChromaGpuEngine::ProcessChromaPlanes lumaCellWeights alloc failed", StandInKind::GpuDispatchFailed);
-				std::vector<float> lwBuf(static_cast<size_t>(3 * uCw) * static_cast<size_t>(uCh) * 4u, 0.0f);
+				scratchFloatBuf_.assign(static_cast<size_t>(3 * uCw) * static_cast<size_t>(uCh) * 4u, 0.0f);
 				for (int b = 0; b < 3; ++b)
 				{
 					for (int k = 0; k < 3 && k < kMaxBlendRefs; ++k)
@@ -6947,12 +7159,12 @@ float td_huber_taper(float diffSq, float diagC)
 							{
 								const size_t srcIdx = static_cast<size_t>(cy) * uCw + cx;
 								const size_t dst = static_cast<size_t>(cy) * (3 * uCw) + static_cast<size_t>(b * uCw + cx);
-								lwBuf[dst * 4u + static_cast<size_t>(k)] = static_cast<float>(srcW[srcIdx]);
+								scratchFloatBuf_[dst * 4u + static_cast<size_t>(k)] = static_cast<float>(srcW[srcIdx]);
 							}
 						}
 					}
 				}
-				if (!Detail::UploadFloats(gpu, inLumaCellWeightsTex_, lwBuf.data()))
+				if (!Detail::UploadFloats(gpu, inLumaCellWeightsTex_, scratchFloatBuf_.data()))
 					return failRes("TdV2ChromaGpuEngine::ProcessChromaPlanes lumaCellWeights upload failed", StandInKind::GpuDispatchFailed);
 				gIn.lumaCellWeightsTex = inLumaCellWeightsTex_;
 			}
