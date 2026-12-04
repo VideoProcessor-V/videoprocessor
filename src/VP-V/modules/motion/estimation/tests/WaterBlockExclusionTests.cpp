@@ -15,7 +15,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <utility>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -87,6 +89,47 @@ namespace VideoProcessorTest
 			m->rates.tx = tx / pairSeconds;
 			m->rates.ty = ty / pairSeconds;
 			return m;
+		}
+
+		// Deterministic large chaotic choppy-water jump strictly in [0.75 * blockSize, 1.5 * blockSize] = [12, 24] px
+		// at 16 px blocks. Spatial checkerboard flips 180 deg across 4-neighbours; odd/even seq rotates 90 deg between
+		// quadrants I/III and II/IV so temporal differences remain incoherent regardless of advected source block.
+		void ChoppyWaterJump(uint64_t seq, int bx, int by, double blockSize, float& vx, float& vy)
+		{
+			uint64_t h = (seq * 0x9E3779B97F4A7C15ull) ^ (static_cast<uint64_t>(bx) * 0xBF58476D1CE4E5B9ull) ^
+				(static_cast<uint64_t>(by) * 0x94D049BB133111EBull);
+			h ^= (h >> 30); h *= 0xBF58476D1CE4E5B9ull; h ^= (h >> 27); h *= 0x94D049BB133111EBull; h ^= (h >> 31);
+			const double pi = 3.14159265358979323846;
+			const double jitter = (static_cast<double>(h & 0xFFFFu) / 65535.0) * (0.20 * pi);
+			const double quadBase = ((seq & 1u) != 0u) ? (0.15 * pi) : (0.65 * pi);
+			const double angle = quadBase + jitter + ((((bx + by) & 1) != 0) ? pi : 0.0);
+			const double mag = (0.75 + 0.75 * (static_cast<double>((h >> 16) & 0xFFFFu) / 65535.0)) * blockSize;
+			vx = static_cast<float>(mag * std::cos(angle));
+			vy = static_cast<float>(mag * std::sin(angle));
+		}
+
+		template <typename... Extra>
+		auto CallWaterMaskImpl(int, const CameraModel::DynTextureExcludeConfig& cfg,
+			const CameraModel::PairInput& in, CameraModel::DynTextureState& state,
+			double precPx, std::vector<uint8_t>& maskOut, Extra&&... extra)
+			-> decltype(CameraModel::ComputeWaterExclusionMask(cfg, in, state, precPx, maskOut, std::forward<Extra>(extra)...))
+		{
+			return CameraModel::ComputeWaterExclusionMask(cfg, in, state, precPx, maskOut, std::forward<Extra>(extra)...);
+		}
+
+		template <typename... Extra>
+		CameraModel::WaterExcludeStats CallWaterMaskImpl(long, const CameraModel::DynTextureExcludeConfig& cfg,
+			const CameraModel::PairInput& in, CameraModel::DynTextureState& state,
+			double precPx, std::vector<uint8_t>& maskOut, Extra&&...)
+		{
+			return CameraModel::ComputeWaterExclusionMask(cfg, in, state, precPx, maskOut);
+		}
+
+		CameraModel::WaterExcludeStats ComputeWaterMaskWithPrevModel(const CameraModel::DynTextureExcludeConfig& cfg,
+			const CameraModel::PairInput& in, CameraModel::DynTextureState& state,
+			double precPx, std::vector<uint8_t>& maskOut, const CameraModel::Params* prevCameraModel)
+		{
+			return CallWaterMaskImpl(0, cfg, in, state, precPx, maskOut, prevCameraModel);
 		}
 	}
 
@@ -1158,6 +1201,804 @@ namespace VideoProcessorTest
 				const double cornerDiff = CameraModel::MaxCornerDifference(rHom.params, trueHom, g.pic)
 					* std::hypot(g.pic.Width(), g.pic.Height());
 				Assert::IsTrue(cornerDiff < 0.25, L"full 2D-spread Homography recovers exact corner motion");
+			}
+		}
+
+		// Red-Team Spec 1: Choppy water persistence under large chaotic random jumps (+-12..24 px/frame)
+		// verified BOTH with a panning+zooming prevCameraModel AND with prevCameraModel == nullptr (local 8-neighbour median),
+		// plus same-input self-advection failure proof, persistence-off control, sustained-calm decay, and Fitter::Fit check.
+		TEST_METHOD(ChoppyWaterPersistenceHoldsAcrossLargeChaoticJumpsWithAndWithoutModel)
+		{
+			SyntheticGrid g(32, 20);
+			const int waterRowFirst = 8;
+			const int waterRowLast = 13;   // 6-row choppy water channel bounded by rigid land rows [0..7] and [14..19]
+
+			// Smooth zooming (1.02x) + panning (8.0, 1.5) Similarity camera model in pairSeconds units.
+			CameraModel::Params camModel = CameraModel::IdentityParams(CameraModel::ModelType::Similarity);
+			camModel.h[0] = 1.02; camModel.h[1] = 0.0;  camModel.h[2] = 8.0;
+			camModel.h[3] = 0.0;  camModel.h[4] = 1.02; camModel.h[5] = 1.5;
+
+			auto fillCameraField = [&]() {
+				for (int by = 0; by < g.gh; ++by)
+					for (int bx = 0; bx < g.gw; ++bx)
+					{
+						double x = 0.0, y = 0.0, cdx = 0.0, cdy = 0.0;
+						CameraModel::BlockCentre(bx, by, g.blockSize, g.pic, &x, &y);
+						CameraModel::Displacement(camModel, x, y, &cdx, &cdy);
+						const size_t i = size_t(by) * g.gw + bx;
+						g.fx[i] = static_cast<float>(cdx);
+						g.fy[i] = static_cast<float>(cdy);
+						g.ft[i] = 1.0f;
+					}
+			};
+
+			CameraModel::DynTextureExcludeConfig cfgPersist;
+			CameraModel::DynTextureExcludeConfig cfgNoPersist;
+			cfgNoPersist.persistenceSeconds = 0.0;
+
+			CameraModel::DynTextureState stateWithModel, stateNullModel, stateNoPersist;
+			std::vector<uint8_t> maskWithModel, maskNullModel, maskNoPersist;
+
+			// Frame 1: calm camera-motion warmup establishes state.have (haveTemporal == true) so rigid land row 14
+			// immediately bordering water row 13 verifies temporal coherence (temporalIncoh == false) when choppy water begins.
+			fillCameraField();
+			{
+				const CameraModel::PairInput warmup1 = g.Input(1);
+				ComputeWaterMaskWithPrevModel(cfgPersist, warmup1, stateWithModel, 0.25, maskWithModel, nullptr);
+				CameraModel::RecordRawFieldForWaterExclusion(warmup1, stateWithModel);
+				CameraModel::ComputeWaterExclusionMask(cfgPersist, warmup1, stateNullModel, 0.25, maskNullModel);
+				CameraModel::RecordRawFieldForWaterExclusion(warmup1, stateNullModel);
+				ComputeWaterMaskWithPrevModel(cfgNoPersist, warmup1, stateNoPersist, 0.25, maskNoPersist, nullptr);
+				CameraModel::RecordRawFieldForWaterExclusion(warmup1, stateNoPersist);
+			}
+
+			// Frames 2..3: active choppy water with chaotic jumps in [12, 24] px/frame seeds waterProb = 1.0 on rows [8..13].
+			for (uint64_t s = 2; s <= 3; ++s)
+			{
+				fillCameraField();
+				for (int by = waterRowFirst; by <= waterRowLast; ++by)
+					for (int bx = 0; bx < g.gw; ++bx)
+					{
+						float jx = 0.0f, jy = 0.0f;
+						ChoppyWaterJump(s, bx, by, g.blockSize, jx, jy);
+						const double jMag = std::hypot(static_cast<double>(jx), static_cast<double>(jy));
+						Assert::IsTrue(jMag >= 0.75 * g.blockSize - 1e-4 && jMag <= 1.5 * g.blockSize + 1e-4,
+							L"choppy jump magnitude stays strictly in derived [0.75, 1.5] * blockSize = [12, 24] px");
+						const size_t i = size_t(by) * g.gw + bx;
+						g.fx[i] += jx;
+						g.fy[i] += jy;
+					}
+
+				const CameraModel::PairInput in = g.Input(s);
+				ComputeWaterMaskWithPrevModel(cfgPersist, in, stateWithModel, 0.25, maskWithModel, &camModel);
+				CameraModel::RecordRawFieldForWaterExclusion(in, stateWithModel);
+
+				// Explicit 5-argument call exercises default prevCameraModel == nullptr (local 8-neighbour median advection).
+				CameraModel::ComputeWaterExclusionMask(cfgPersist, in, stateNullModel, 0.25, maskNullModel);
+				CameraModel::RecordRawFieldForWaterExclusion(in, stateNullModel);
+
+				ComputeWaterMaskWithPrevModel(cfgNoPersist, in, stateNoPersist, 0.25, maskNoPersist, &camModel);
+				CameraModel::RecordRawFieldForWaterExclusion(in, stateNoPersist);
+			}
+
+			// Verify Frame-3 baseline before Frame 4: interior water channel has waterProb == 1.0; rigid land has waterProb == 0.0.
+			for (int bx = 2; bx < g.gw - 2; ++bx)
+			{
+				for (int by = waterRowFirst; by <= waterRowLast; ++by)
+				{
+					const size_t i = size_t(by) * g.gw + bx;
+					Assert::AreEqual(1.0f, stateWithModel.waterProb[i], 1e-6f, L"choppy water seeds waterProb=1.0 (with model)");
+					Assert::AreEqual(1.0f, stateNullModel.waterProb[i], 1e-6f, L"choppy water seeds waterProb=1.0 (nullptr model)");
+				}
+				Assert::AreEqual(0.0f, stateWithModel.waterProb[size_t(waterRowLast + 1) * g.gw + bx], 1e-6f,
+					L"rigid land row 14 immediately outside water channel has waterProb=0.0");
+				Assert::AreEqual(0.0f, stateNullModel.waterProb[size_t(waterRowLast + 1) * g.gw + bx], 1e-6f,
+					L"rigid land row 14 has waterProb=0.0 (nullptr mode)");
+			}
+
+			const std::vector<float> preSurgeProbSnapshot = stateNullModel.waterProb;
+
+			// Frame 4: momentary calm camera-matching wave crest on interior water rows [8..11], PLUS 5 disjoint
+			// zero-curvature choppy surges at (bx_c, 13) where du_y(C) = -18 px = 0.25 * (-24 - 24 - 24 + 0):
+			//  - 4-point symmetric curvature at C vanishes identically (Pass-1 curvature cannot flag C);
+			//  - 3 neighbours on row 14 are rigid land (at most 5 < 6 water neighbours, so Pass-2 hole-fill cannot mask C);
+			//  - 5 of 8 neighbours around C have du_y == 0 (so EvalNeighborMedian8 recovers camera motion in nullptr mode);
+			//  - raw self-advection (-18 px + 2.62 px = -15.38 px) jumps +1 row onto rigid land row 14 (carriedProb == 0 < 0.5).
+			fillCameraField();
+			const int surgeCols[5] = { 6, 11, 16, 21, 26 };
+			const float neighborJumpY = static_cast<float>(-1.5 * g.blockSize);   // -24.0 px
+			const float centerJumpY = 0.75f * neighborJumpY;                      // -18.0 px = 0.25 * (3 * (-24) + 0)
+			for (int k = 0; k < 5; ++k)
+			{
+				const int bxc = surgeCols[k];
+				g.fy[size_t(waterRowLast) * g.gw + (bxc - 1)] += neighborJumpY;
+				g.fy[size_t(waterRowLast) * g.gw + (bxc + 1)] += neighborJumpY;
+				g.fy[size_t(waterRowLast - 1) * g.gw + bxc] += neighborJumpY;
+				g.fy[size_t(waterRowLast) * g.gw + bxc] += centerJumpY;
+			}
+
+			// Rule 3 In-Test Negative Control 1 (prove pre-fix raw self-advection fails on this exact Frame-4 vector field):
+			for (int k = 0; k < 5; ++k)
+			{
+				const int bxc = surgeCols[k];
+				const size_t cIdx = size_t(waterRowLast) * g.gw + bxc;
+				const double avgCardX = 0.25 * (
+					static_cast<double>(g.fx[cIdx - 1]) + static_cast<double>(g.fx[cIdx + 1]) +
+					static_cast<double>(g.fx[cIdx - g.gw]) + static_cast<double>(g.fx[cIdx + g.gw]));
+				const double avgCardY = 0.25 * (
+					static_cast<double>(g.fy[cIdx - 1]) + static_cast<double>(g.fy[cIdx + 1]) +
+					static_cast<double>(g.fy[cIdx - g.gw]) + static_cast<double>(g.fy[cIdx + g.gw]));
+				const double curvPx = std::hypot(g.fx[cIdx] - avgCardX, g.fy[cIdx] - avgCardY);
+				Assert::AreEqual(0.0, curvPx, 1e-5, L"NC: surge centre has exact zero 4-neighbour curvature on surge frame");
+
+				const int rawAdvPbx = static_cast<int>(std::lround(bxc - static_cast<double>(g.fx[cIdx]) / g.blockSize));
+				const int rawAdvPby = static_cast<int>(std::lround(waterRowLast - static_cast<double>(g.fy[cIdx]) / g.blockSize));
+				Assert::AreEqual(waterRowLast + 1, rawAdvPby,
+					L"NC: raw self-advection of -18 px choppy jump lands on unflagged rigid land row 14");
+				const float rawCarriedProb = preSurgeProbSnapshot[size_t(rawAdvPby) * g.gw + rawAdvPbx];
+				Assert::AreEqual(0.0f, rawCarriedProb, 1e-6f,
+					L"NC: raw self-advection collapses carriedProb to 0.0 (< 0.5) on this exact input");
+			}
+
+			const CameraModel::PairInput in4 = g.Input(4);
+			ComputeWaterMaskWithPrevModel(cfgPersist, in4, stateWithModel, 0.25, maskWithModel, &camModel);
+			CameraModel::RecordRawFieldForWaterExclusion(in4, stateWithModel);
+
+			CameraModel::ComputeWaterExclusionMask(cfgPersist, in4, stateNullModel, 0.25, maskNullModel);
+			CameraModel::RecordRawFieldForWaterExclusion(in4, stateNullModel);
+
+			ComputeWaterMaskWithPrevModel(cfgNoPersist, in4, stateNoPersist, 0.25, maskNoPersist, &camModel);
+
+			// Both modes MUST hold all 5 choppy surge centres AND all calm interior wave-crest rows excluded (FAILS RED pre-fix!).
+			for (int k = 0; k < 5; ++k)
+			{
+				const size_t cIdx = size_t(waterRowLast) * g.gw + surgeCols[k];
+				Assert::AreEqual<uint8_t>(1u, maskWithModel[cIdx],
+					L"prevCameraModel mode holds choppy surge block excluded via model-safe advection");
+				Assert::AreEqual<uint8_t>(1u, maskNullModel[cIdx],
+					L"prevCameraModel==nullptr mode holds choppy surge block excluded via 8-neighbour median advection");
+				Assert::AreEqual<uint8_t>(0u, maskNoPersist[cIdx],
+					L"NC: without persistence, zero-curvature surge centre immediately drops to 0");
+			}
+			for (int by = waterRowFirst; by <= waterRowFirst + 2; ++by)
+				for (int bx = 3; bx < g.gw - 3; ++bx)
+				{
+					const size_t i = size_t(by) * g.gw + bx;
+					Assert::AreEqual<uint8_t>(1u, maskWithModel[i], L"calm wave-crest interior stays excluded (with model)");
+					Assert::AreEqual<uint8_t>(1u, maskNullModel[i], L"calm wave-crest interior stays excluded (nullptr model)");
+					Assert::AreEqual<uint8_t>(0u, maskNoPersist[i], L"NC: calm wave-crest interior drops to 0 without persistence");
+				}
+			for (int bx = 0; bx < g.gw; ++bx)
+			{
+				for (int by = 0; by <= waterRowFirst - 2; ++by)
+				{
+					Assert::AreEqual<uint8_t>(0u, maskWithModel[size_t(by) * g.gw + bx], L"top rigid land stays unflagged");
+					Assert::AreEqual<uint8_t>(0u, maskNullModel[size_t(by) * g.gw + bx], L"top rigid land stays unflagged (nullptr)");
+				}
+				for (int by = waterRowLast + 2; by < g.gh; ++by)
+				{
+					Assert::AreEqual<uint8_t>(0u, maskWithModel[size_t(by) * g.gw + bx], L"bottom rigid land stays unflagged");
+					Assert::AreEqual<uint8_t>(0u, maskNullModel[size_t(by) * g.gw + bx], L"bottom rigid land stays unflagged (nullptr)");
+				}
+			}
+
+			// Sustained calm beyond half-life (5 frames at 24 fps = 0.2083 s > 0.25 * ln(2) = 0.1733 s) decays back to rigid 0.
+			fillCameraField();
+			CameraModel::WaterExcludeStats stCalmModel, stCalmNull;
+			for (uint64_t s = 5; s <= 9; ++s)
+			{
+				const CameraModel::PairInput calmIn = g.Input(s);
+				stCalmModel = ComputeWaterMaskWithPrevModel(cfgPersist, calmIn, stateWithModel, 0.25, maskWithModel, &camModel);
+				CameraModel::RecordRawFieldForWaterExclusion(calmIn, stateWithModel);
+				stCalmNull = CameraModel::ComputeWaterExclusionMask(cfgPersist, calmIn, stateNullModel, 0.25, maskNullModel);
+				CameraModel::RecordRawFieldForWaterExclusion(calmIn, stateNullModel);
+			}
+			Assert::AreEqual(0, stCalmModel.excluded, L"sustained calm > 0.173 s decays all water blocks back to rigid (with model)");
+			Assert::AreEqual(0, stCalmNull.excluded, L"sustained calm > 0.173 s decays all water blocks back to rigid (nullptr)");
+
+			// End-to-end Fitter::Fit verification: 40% shoreline pan (8, -3) + 60% choppy water on frames 1..2 followed by a
+			// momentary zero-curvature coherent wave surge (-12, -3) on frame 3. Protected fitter holds water excluded via h0
+			// persistence and recovers (8, -3), whereas unprotected fitter gets pulled off by the 60% wave surge.
+			{
+				CameraModel::Config cfgFitOff, cfgFitOn;
+				cfgFitOff.waterBlockExclude = false;
+				cfgFitOn.waterBlockExclude = true;
+				CameraModel::Fitter fOff(cfgFitOff), fOn(cfgFitOn);
+
+				SyntheticGrid gFit(32, 20);
+				const int shoreRows = 8;
+				CameraModel::CameraMotion rOff, rOn;
+				for (uint64_t s = 1; s <= 3; ++s)
+				{
+					for (int by = 0; by < gFit.gh; ++by)
+						for (int bx = 0; bx < gFit.gw; ++bx)
+						{
+							const size_t i = size_t(by) * gFit.gw + bx;
+							if (by < shoreRows)
+							{
+								gFit.fx[i] = 8.0f;
+								gFit.fy[i] = -3.0f;
+							}
+							else if (s <= 2)
+							{
+								float jx = 0.0f, jy = 0.0f;
+								ChoppyWaterJump(s, bx, by, gFit.blockSize, jx, jy);
+								gFit.fx[i] = 8.0f + jx;
+								gFit.fy[i] = -3.0f + jy;
+							}
+							else
+							{
+								// Momentary coherent wave crest (-12, -3) across the 60% water sheet (zero interior curvature).
+								gFit.fx[i] = -12.0f;
+								gFit.fy[i] = -3.0f;
+							}
+						}
+					const CameraModel::PairInput fitIn = gFit.Input(s);
+					rOff = fOff.Fit(fitIn);
+					rOn = fOn.Fit(fitIn);
+				}
+
+				Assert::IsFalse(CameraLink::Usable(rOff) && std::fabs(rOff.params.h[2] - 8.0) < 1.0,
+					L"NC: unprotected fitter fails to hold usable (8, -3) shoreline pan during 60% coherent wave surge");
+				Assert::IsTrue(CameraLink::Usable(rOn), L"Fitter::Fit with h0 persistence keeps shoreline pan usable across wave crest");
+				Assert::IsTrue(rOn.signals.waterExcludedShare >= 0.40, L"60% wave crest stays excluded via persistence");
+				Assert::AreEqual(8.0, rOn.params.h[2], 0.25, L"shoreline pan X = 8.0 recovered on wave-crest frame");
+				Assert::AreEqual(-3.0, rOn.params.h[5], 0.25, L"shoreline pan Y = -3.0 recovered on wave-crest frame");
+			}
+		}
+
+		// Red-Team Spec 2: 3x3 neighbour hole-fill seeds temporal persistence on the filled interior cell so it
+		// stays flagged across a momentary coherent wave crest (dt < 0.173 s) even when outer neighbours decay below
+		// neighborFillMin, then decays cleanly to 0 after > 0.173 s of sustained calm and resets immediately on cut.
+		TEST_METHOD(ThreeByThreeHoleFillSeedsPersistenceAcrossWaveCrestAndDecaysOrResetsOnCut)
+		{
+			SyntheticGrid g(20, 16);
+			const int hx = 10, hy = 8;
+			const size_t hIdx = size_t(hy) * g.gw + hx;
+
+			auto clearGrid = [&]() {
+				std::fill(g.fx.begin(), g.fx.end(), 0.0f);
+				std::fill(g.fy.begin(), g.fy.end(), 0.0f);
+			};
+			auto setVec = [&](int bx, int by, float vx, float vy) {
+				const size_t i = size_t(by) * g.gw + bx;
+				g.fx[i] = vx;
+				g.fy[i] = vy;
+			};
+
+			CameraModel::DynTextureExcludeConfig cfgFill;
+			CameraModel::DynTextureExcludeConfig cfgNoFill;
+			cfgNoFill.neighborFillMin = 0;   // NC: verify Pass-1 leaves centre hole unflagged without 3x3 fill
+
+			CameraModel::DynTextureState stFill, stNoFill, stCut;
+			std::vector<uint8_t> maskFill, maskNoFill, maskCut;
+
+			const float stepPx = static_cast<float>(0.5 * g.blockSize);   // 8.0 px
+
+			// Frame 1: seed 2 diagonal neighbours UL=(9,7) and UR=(11,7) to waterProb = 1.0; centre H=(10,8) stays 0.0.
+			clearGrid();
+			setVec(hx - 1, hy - 1, 0.0f, stepPx);
+			setVec(hx + 1, hy - 1, 0.0f, stepPx);
+			{
+				const CameraModel::PairInput in1 = g.Input(1);
+				CameraModel::ComputeWaterExclusionMask(cfgFill, in1, stFill, 0.25, maskFill);
+				CameraModel::RecordRawFieldForWaterExclusion(in1, stFill);
+				CameraModel::ComputeWaterExclusionMask(cfgNoFill, in1, stNoFill, 0.25, maskNoFill);
+				CameraModel::RecordRawFieldForWaterExclusion(in1, stNoFill);
+				CameraModel::ComputeWaterExclusionMask(cfgFill, in1, stCut, 0.25, maskCut);
+				CameraModel::RecordRawFieldForWaterExclusion(in1, stCut);
+				Assert::AreEqual<uint8_t>(0u, maskFill[hIdx], L"Frame 1: only 2/8 neighbours flagged, centre H stays 0");
+			}
+
+			// Frames 2..4: calm (0,0) lets UL and UR coast on persistence (exp(-3/6) ~= 0.6065 after Frame 4).
+			clearGrid();
+			for (uint64_t s = 2; s <= 4; ++s)
+			{
+				const CameraModel::PairInput inCalm = g.Input(s);
+				CameraModel::ComputeWaterExclusionMask(cfgFill, inCalm, stFill, 0.25, maskFill);
+				CameraModel::RecordRawFieldForWaterExclusion(inCalm, stFill);
+				CameraModel::ComputeWaterExclusionMask(cfgNoFill, inCalm, stNoFill, 0.25, maskNoFill);
+				CameraModel::RecordRawFieldForWaterExclusion(inCalm, stNoFill);
+				CameraModel::ComputeWaterExclusionMask(cfgFill, inCalm, stCut, 0.25, maskCut);
+				CameraModel::RecordRawFieldForWaterExclusion(inCalm, stCut);
+			}
+
+			// Frame 5 (frame t): 4 cardinal neighbours L, R, U, D jump with balanced opposing vectors so H=(10,8) AND
+			// all 4 diagonal corners UL, UR, DL, DR have EXACT zero 4-point curvature:
+			//  - Pass 1 flags 6/8 neighbours of H: L, R, U, D (fresh 1.0) + UL, UR (persisting exp(-4/6) ~= 0.5134 >= 0.5),
+			//    while leaving H, DL, DR unflagged in Pass 1;
+			//  - Pass 2 (6/8 >= neighborFillMin) fills maskFill[H] = 1 AND must seed stFill.waterProb[H] >= 0.5.
+			clearGrid();
+			setVec(hx - 1, hy,     stepPx,  0.0f);     // L = (+8, 0)
+			setVec(hx + 1, hy,    -stepPx,  0.0f);     // R = (-8, 0)
+			setVec(hx,     hy - 1, 0.0f,    stepPx);   // U = (0, +8)
+			setVec(hx,     hy + 1, 0.0f,   -stepPx);   // D = (0, -8) -> sum at H == (0, 0)
+			// Balance outer cardinals of UL, UR, DL, DR so all 4 diagonal neighbours also have exact zero 4-point curvature:
+			setVec(hx - 2, hy - 1, 0.0f,   -stepPx);
+			setVec(hx - 1, hy - 2, -stepPx, 0.0f);
+			setVec(hx + 2, hy - 1, 0.0f,   -stepPx);
+			setVec(hx + 1, hy - 2,  stepPx, 0.0f);
+			setVec(hx - 2, hy + 1, 0.0f,    stepPx);
+			setVec(hx - 1, hy + 2, -stepPx, 0.0f);
+			setVec(hx + 2, hy + 1, 0.0f,    stepPx);
+			setVec(hx + 1, hy + 2,  stepPx, 0.0f);
+			{
+				const CameraModel::PairInput in5 = g.Input(5);
+				CameraModel::ComputeWaterExclusionMask(cfgFill, in5, stFill, 0.25, maskFill);
+				CameraModel::RecordRawFieldForWaterExclusion(in5, stFill);
+				CameraModel::ComputeWaterExclusionMask(cfgNoFill, in5, stNoFill, 0.25, maskNoFill);
+				CameraModel::RecordRawFieldForWaterExclusion(in5, stNoFill);
+				CameraModel::ComputeWaterExclusionMask(cfgFill, in5, stCut, 0.25, maskCut);
+				CameraModel::RecordRawFieldForWaterExclusion(in5, stCut);
+
+				Assert::AreEqual<uint8_t>(0u, maskNoFill[hIdx],
+					L"NC: Pass 1 genuinely leaves zero-curvature centre hole H unflagged when 3x3 fill is disabled");
+				Assert::AreEqual<uint8_t>(1u, maskFill[hIdx],
+					L"Frame 5 (t): Pass 2 3x3 hole-fill flags centre H surrounded by 6/8 flagged water neighbours");
+				Assert::AreEqual<uint8_t>(1u, maskCut[hIdx], L"cut-control state matches Frame-5 hole fill");
+			}
+
+			// Frame 6 (frame t+1): momentary coherent zero-curvature wave crest (0, 0) across the entire grid (dt = 1/24 s < 0.173 s).
+			// UL and UR now cross 5 frames of calm (exp(-5/6) ~= 0.4346 < 0.5 -> unflagged), leaving only 4 < 6 flagged neighbours
+			// around H so Pass 2 CANNOT re-fill H on Frame 6: H stays flagged ONLY if Pass 2 seeded waterProb[H] on Frame 5!
+			// (FAILS RED on pre-fix DynamicTexture.cpp where Pass 2 did not update scratchProb[b]!)
+			clearGrid();
+			{
+				const CameraModel::PairInput crest6 = g.Input(6);
+				CameraModel::ComputeWaterExclusionMask(cfgFill, crest6, stFill, 0.25, maskFill);
+				CameraModel::RecordRawFieldForWaterExclusion(crest6, stFill);
+
+				Assert::AreEqual<uint8_t>(0u, maskFill[size_t(hy - 1) * g.gw + (hx - 1)],
+					L"older diagonal neighbour UL has decayed below 0.5 on Frame 6 (only 4/8 neighbours remain flagged)");
+				Assert::AreEqual<uint8_t>(0u, maskFill[size_t(hy - 1) * g.gw + (hx + 1)],
+					L"older diagonal neighbour UR has decayed below 0.5 on Frame 6");
+				Assert::AreEqual<uint8_t>(1u, maskFill[hIdx],
+					L"Frame 6 (t+1): hole-filled interior block H MUST stay flagged across momentary wave crest without flickering to 0");
+				Assert::IsTrue(stFill.waterProb[hIdx] >= 0.5f,
+					L"hole-filled interior block H retains waterProb >= 0.5 across momentary wave crest");
+
+				// Negative Control A (same Frame-5 state + same Frame-6 geometry with cut = true): resets immediately to 0.
+				CameraModel::PairInput cut6 = crest6;
+				cut6.cut = true;
+				const auto stCutStats = CameraModel::ComputeWaterExclusionMask(cfgFill, cut6, stCut, 0.25, maskCut);
+				CameraModel::RecordRawFieldForWaterExclusion(cut6, stCut);
+				Assert::AreEqual<uint8_t>(0u, maskCut[hIdx], L"NC: cut = true immediately resets hole-filled cell persistence to 0");
+				Assert::AreEqual(0, stCutStats.excluded, L"NC: cut = true clears all persistent water exclusions immediately");
+				Assert::AreEqual(0.0f, stCut.waterProb[hIdx], 1e-6f, L"NC: cut = true zeroes waterProb on hole-filled cell");
+			}
+
+			// Negative Control B (same geometry, sustained calm > 0.173 s -> 5 total calm frames s = 6..10 = 0.2083 s > 0.1733 s):
+			// decays hole-filled cell cleanly back to rigid mask == 0.
+			CameraModel::WaterExcludeStats stCalmEnd;
+			for (uint64_t s = 7; s <= 10; ++s)
+			{
+				const CameraModel::PairInput calmIn = g.Input(s);
+				stCalmEnd = CameraModel::ComputeWaterExclusionMask(cfgFill, calmIn, stFill, 0.25, maskFill);
+				CameraModel::RecordRawFieldForWaterExclusion(calmIn, stFill);
+			}
+			Assert::AreEqual<uint8_t>(0u, maskFill[hIdx],
+				L"NC: sustained calm > 0.173 s decays hole-filled interior cell cleanly back to 0");
+			Assert::AreEqual(0, stCalmEnd.excluded,
+				L"NC: sustained calm > 0.173 s decays entire patch back to rigid 0");
+		}
+
+		// Red-Team Spec 3a: Adversarial anti-false-positive test for a coherent rigid object translating at 16 px/frame
+		// (+1 block/frame) over (a) a smooth panning camera background and (b) chaotic choppy water + panning shoreline.
+		// Verifies zero persistence wake / comet-tail inside the object, zero steady-state straight-edge false flags,
+		// and accurate camera motion recovery via Fitter::Fit(waterBlockExclude = true).
+		TEST_METHOD(RigidMovingObjectOverPanningBackgroundAndWaterNeverTriggersWakeOrEdgeFalsePositive)
+		{
+			const int objW = 6, objH = 5;
+			const float objVx = 16.0f, objVy = 0.0f;   // exact +1 block/frame translation
+			const float bgVx = -4.0f, bgVy = 2.0f;
+
+			CameraModel::Params bgPanModel = CameraModel::IdentityParams(CameraModel::ModelType::Translation);
+			bgPanModel.h[2] = bgVx;
+			bgPanModel.h[5] = bgVy;
+
+			auto countFlaggedObjectRegions = [](const std::vector<uint8_t>& mask, const std::vector<float>* prob,
+				int gw, int bx0, int by0, int w, int h, int& interiorFlagged, int& straightEdgeFlagged, float& maxInteriorProb) {
+				interiorFlagged = 0;
+				straightEdgeFlagged = 0;
+				maxInteriorProb = 0.0f;
+				for (int dy = 0; dy < h; ++dy)
+					for (int dx = 0; dx < w; ++dx)
+					{
+						const size_t i = size_t(by0 + dy) * gw + (bx0 + dx);
+						const bool interior = (dx >= 1 && dx <= w - 2 && dy >= 1 && dy <= h - 2);
+						const bool corner = ((dx == 0 || dx == w - 1) && (dy == 0 || dy == h - 1));
+						if (interior)
+						{
+							if (mask[i] != 0)
+								++interiorFlagged;
+							if (prob != nullptr)
+								maxInteriorProb = std::max(maxInteriorProb, (*prob)[i]);
+						}
+						else if (!corner)
+						{
+							if (mask[i] != 0)
+								++straightEdgeFlagged;
+						}
+					}
+			};
+
+			// (a) Rigid 6x5 object translating at (16, 0) over clean panning background (-4, 2) across frames 1..8.
+			{
+				SyntheticGrid g(32, 20);
+				const int by0 = 7;
+
+				CameraModel::Config cfgOn, cfgOff;
+				cfgOn.waterBlockExclude = true;
+				cfgOff.waterBlockExclude = false;
+				CameraModel::Fitter fOn(cfgOn), fOff(cfgOff);
+
+				CameraModel::DynTextureExcludeConfig maskCfg;
+				CameraModel::DynTextureState maskState;
+				std::vector<uint8_t> mask;
+				std::vector<float> frame1Prob;
+
+				for (uint64_t s = 1; s <= 8; ++s)
+				{
+					const int bx0 = 4 + static_cast<int>(s);   // translates +1 block/frame matching +16 px/frame
+					for (int by = 0; by < g.gh; ++by)
+						for (int bx = 0; bx < g.gw; ++bx)
+						{
+							const size_t i = size_t(by) * g.gw + bx;
+							const bool inObj = (bx >= bx0 && bx < bx0 + objW && by >= by0 && by < by0 + objH);
+							g.fx[i] = inObj ? objVx : bgVx;
+							g.fy[i] = inObj ? objVy : bgVy;
+						}
+
+					const CameraModel::PairInput in = g.Input(s);
+					const CameraModel::Params* prevModel = (s >= 2) ? &bgPanModel : nullptr;
+					ComputeWaterMaskWithPrevModel(maskCfg, in, maskState, 0.25, mask, prevModel);
+					CameraModel::RecordRawFieldForWaterExclusion(in, maskState);
+
+					if (s == 1)
+						frame1Prob = maskState.waterProb;
+					if (s == 2)
+					{
+						// Rule 3 Same-Input Hazard Verification: on Frame 1 (state.have == false), leading straight edge
+						// col (bx0_1 + 5 = 10) had step discontinuity curvature and seeded waterProb = 1.0; on Frame 2
+						// (bx0_2 = 6..11), col 10 is now INSIDE the object interior — naive camera-model advection (-4, 2)
+						// at col 10 (pbx = lround(10 - (-4)/16) = 10) would have dragged waterProb = 1.0 into the interior!
+						const size_t col10Mid = size_t(by0 + 2) * g.gw + 10;
+						Assert::AreEqual(1.0f, frame1Prob[col10Mid], 1e-6f,
+							L"NC hazard proof: Frame-1 cold-start step edge at col 10 seeded waterProb=1.0");
+					}
+
+					int interiorFlagged = 0, straightEdgeFlagged = 0;
+					float maxInteriorProb = 0.0f;
+					countFlaggedObjectRegions(mask, &maskState.waterProb, g.gw, bx0, by0, objW, objH,
+						interiorFlagged, straightEdgeFlagged, maxInteriorProb);
+					Assert::AreEqual(0, interiorFlagged,
+						L"translating rigid object interior must NEVER get flagged as water (zero wake / comet-tail)");
+					Assert::AreEqual(0.0f, maxInteriorProb, 1e-6f,
+						L"translating rigid object interior must retain exact 0.0 waterProb on every frame");
+					if (s >= 2)
+					{
+						// Even on s == 2..5, leading edge advances into fresh unflagged background with coherent med8,
+						// and by s >= 6 (> 0.173 s after Frame-1 cold start) all 14 straight-edge blocks must be 0.
+						if (s >= 6)
+							Assert::AreEqual(0, straightEdgeFlagged,
+								L"steady-state translating rigid object straight edges (5/8 coherent majority) must NEVER be flagged");
+					}
+
+					const CameraModel::CameraMotion rOn = fOn.Fit(in);
+					const CameraModel::CameraMotion rOff = fOff.Fit(in);
+					Assert::IsTrue(CameraLink::Usable(rOn), L"camera pan stays usable with translating rigid object");
+					Assert::AreEqual(static_cast<double>(bgVx), rOn.params.h[2], 0.2, L"pan X unaffected by moving object");
+					Assert::AreEqual(static_cast<double>(bgVy), rOn.params.h[5], 0.2, L"pan Y unaffected by moving object");
+
+					// Derived kinematic disocclusion wake + 1-block boundary collar envelope:
+					// Each frame the object advances +1 block right, vacating objH background blocks behind its trailing edge
+					// that jump from (16, 0) to (-4, 2) and decay below 0.5 after ceil(tau * ln(2) / dt) = 5 frames.
+					// Every excluded block must lie strictly inside this trailing disocclusion wake / boundary collar (never in
+					// clean background and never inside the object interior or straight edges).
+					const int decayFrames = static_cast<int>(std::ceil(
+						maskCfg.persistenceSeconds * std::log(2.0) / in.pairSeconds));
+					const int bgDriftX = static_cast<int>(std::ceil(
+						decayFrames * std::fabs(static_cast<double>(bgVx)) / g.blockSize));
+					const int bgDriftY = static_cast<int>(std::ceil(
+						decayFrames * std::fabs(static_cast<double>(bgVy)) / g.blockSize));
+					const int wakeMinBx = std::max(0, bx0 - 1 - decayFrames - bgDriftX);
+					const int wakeMaxBx = std::min(g.gw - 1, bx0 + objW + bgDriftX);
+					const int wakeMinBy = std::max(0, by0 - 1 - bgDriftY);
+					const int wakeMaxBy = std::min(g.gh - 1, by0 + objH + bgDriftY);
+					int outsideWakeOrCollarFlagged = 0;
+					for (int by = 0; by < g.gh; ++by)
+						for (int bx = 0; bx < g.gw; ++bx)
+						{
+							if (bx < wakeMinBx || bx > wakeMaxBx || by < wakeMinBy || by > wakeMaxBy)
+							{
+								if (mask[size_t(by) * g.gw + bx] != 0)
+									++outsideWakeOrCollarFlagged;
+							}
+						}
+					Assert::AreEqual(0, outsideWakeOrCollarFlagged,
+						L"zero blocks flagged outside the derived trailing disocclusion wake and boundary collar");
+
+					if (s >= 6)
+					{
+						const int maxWakeCollarBlocks = (decayFrames + 2) * (objH + 2);
+						const double maxDerivedShare = static_cast<double>(maxWakeCollarBlocks) / (g.gw * g.gh);
+						Assert::IsTrue(rOn.signals.waterExcludedShare <= maxDerivedShare + 1e-6,
+							L"steady-state waterExcludedShare stays bounded by derived disocclusion wake + boundary collar area");
+						Assert::AreEqual(rOff.params.h[2], rOn.params.h[2], 0.1,
+							L"waterBlockExclude=true matches single-layer camera fit on rigid object + clean pan");
+					}
+				}
+			}
+
+			// (b) Rigid 6x5 boat translating at (16, 0) completely surrounded by chaotic choppy water (rows 10..19)
+			// below a panning shoreline (rows 0..9 at (-4, 2)) across frames 1..8.
+			{
+				SyntheticGrid g(32, 20);
+				const int waterStartRow = 10;
+				const int by0 = 12;   // rows [12..16] strictly inside choppy water rows [10..19]
+
+				CameraModel::Config cfgOn;
+				cfgOn.waterBlockExclude = true;
+				CameraModel::Fitter fOn(cfgOn);
+
+				CameraModel::DynTextureExcludeConfig maskCfg;
+				CameraModel::DynTextureState maskState;
+				std::vector<uint8_t> mask;
+				CameraModel::CameraMotion lastOn;
+
+				for (uint64_t s = 1; s <= 8; ++s)
+				{
+					const int bx0 = 4 + static_cast<int>(s);
+					for (int by = 0; by < g.gh; ++by)
+						for (int bx = 0; bx < g.gw; ++bx)
+						{
+							const size_t i = size_t(by) * g.gw + bx;
+							const bool inBoat = (bx >= bx0 && bx < bx0 + objW && by >= by0 && by < by0 + objH);
+							if (inBoat)
+							{
+								g.fx[i] = objVx;
+								g.fy[i] = objVy;
+							}
+							else if (by >= waterStartRow)
+							{
+								float jx = 0.0f, jy = 0.0f;
+								ChoppyWaterJump(s, bx, by, g.blockSize, jx, jy);
+								g.fx[i] = bgVx + jx;
+								g.fy[i] = bgVy + jy;
+							}
+							else
+							{
+								g.fx[i] = bgVx;
+								g.fy[i] = bgVy;
+							}
+						}
+
+					const CameraModel::PairInput in = g.Input(s);
+					const CameraModel::Params* prevModel = (s >= 2) ? &bgPanModel : nullptr;
+					const auto st = ComputeWaterMaskWithPrevModel(maskCfg, in, maskState, 0.25, mask, prevModel);
+					CameraModel::RecordRawFieldForWaterExclusion(in, maskState);
+
+					int interiorFlagged = 0, straightEdgeFlagged = 0;
+					float maxInteriorProb = 0.0f;
+					countFlaggedObjectRegions(mask, &maskState.waterProb, g.gw, bx0, by0, objW, objH,
+						interiorFlagged, straightEdgeFlagged, maxInteriorProb);
+					Assert::AreEqual(0, interiorFlagged,
+						L"moving boat interior surrounded by choppy water must NEVER be flagged as water");
+					Assert::AreEqual(0.0f, maxInteriorProb, 1e-6f,
+						L"moving boat interior surrounded by choppy water must retain 0.0 waterProb (no comet-tail)");
+					if (s >= 6)
+						Assert::AreEqual(0, straightEdgeFlagged,
+							L"steady-state moving boat straight edges over choppy water must NEVER be flagged as water");
+					Assert::IsTrue(st.excluded >= 240, L"surrounding choppy water outside the boat is genuinely excluded");
+
+					lastOn = fOn.Fit(in);
+				}
+
+				Assert::IsTrue(CameraLink::Usable(lastOn), L"shoreline pan stays usable with moving boat in choppy water");
+				Assert::IsTrue(lastOn.signals.waterExcludedShare >= 0.35, L"choppy water excluded around moving boat");
+				Assert::AreEqual(static_cast<double>(bgVx), lastOn.params.h[2], 0.25, L"shoreline pan X recovered");
+				Assert::AreEqual(static_cast<double>(bgVy), lastOn.params.h[5], 0.25, L"shoreline pan Y recovered");
+			}
+		}
+
+		// Red-Team Spec 3b & 3c: Smooth linear camera motions (Pan, Zoom, Rotation+Zoom Similarity, and Anisotropic
+		// Shear Affine) exclude zero blocks (waterExcludedShare == 0.0) and stay strictly identical to waterBlockExclude = false;
+		// non-finite (NaN / Inf / zero-denominator) prevCameraModel safely falls back without NaN contamination or false exclusions.
+		TEST_METHOD(SmoothLinearCameraModelsAndNonFinitePrevModelProduceZeroFalseExclusions)
+		{
+			// (a) Pan, Zoom, Rotation+Zoom, and general Shear Affine camera motions across 4 frames each.
+			CameraModel::Params models[4];
+			models[0] = CameraModel::IdentityParams(CameraModel::ModelType::Translation);
+			models[0].h[2] = -9.5;
+			models[0].h[5] = 5.25;
+
+			models[1] = CameraModel::IdentityParams(CameraModel::ModelType::Similarity);
+			models[1].h[0] = 1.035; models[1].h[1] = 0.0;   models[1].h[2] = 3.0;
+			models[1].h[3] = 0.0;   models[1].h[4] = 1.035; models[1].h[5] = -2.0;
+
+			const double rotScale = 1.015, rotRad = 0.025;
+			models[2] = CameraModel::IdentityParams(CameraModel::ModelType::Similarity);
+			models[2].h[0] = rotScale * std::cos(rotRad); models[2].h[1] = -rotScale * std::sin(rotRad); models[2].h[2] = 4.5;
+			models[2].h[3] = rotScale * std::sin(rotRad); models[2].h[4] =  rotScale * std::cos(rotRad); models[2].h[5] = -1.5;
+
+			models[3] = CameraModel::IdentityParams(CameraModel::ModelType::Affine);
+			models[3].h[0] = 1.025; models[3].h[1] = 0.018; models[3].h[2] = -5.0;
+			models[3].h[3] = -0.012; models[3].h[4] = 0.982; models[3].h[5] = 3.5;
+
+			CameraModel::Config cfgOff, cfgOn;
+			cfgOff.waterBlockExclude = false;
+			cfgOn.waterBlockExclude = true;
+
+			for (int m = 0; m < 4; ++m)
+			{
+				CameraModel::Fitter fOff(cfgOff), fOn(cfgOn);
+				SyntheticGrid g(32, 20);
+				for (int by = 0; by < g.gh; ++by)
+					for (int bx = 0; bx < g.gw; ++bx)
+					{
+						double x = 0.0, y = 0.0, dx = 0.0, dy = 0.0;
+						CameraModel::BlockCentre(bx, by, g.blockSize, g.pic, &x, &y);
+						CameraModel::Displacement(models[m], x, y, &dx, &dy);
+						const size_t i = size_t(by) * g.gw + bx;
+						g.fx[i] = static_cast<float>(dx);
+						g.fy[i] = static_cast<float>(dy);
+					}
+
+				for (uint64_t s = 1; s <= 4; ++s)
+				{
+					const CameraModel::PairInput in = g.Input(s);
+					const CameraModel::CameraMotion rOff = fOff.Fit(in);
+					const CameraModel::CameraMotion rOn = fOn.Fit(in);
+
+					Assert::AreEqual(0.0, rOn.signals.waterExcludedShare, 1e-12,
+						L"smooth linear camera motion must exclude zero blocks");
+					Assert::IsTrue(CameraLink::Usable(rOn), L"smooth linear camera motion remains usable");
+					Assert::AreEqual(rOff.valid, rOn.valid, L"valid flag identical to waterBlockExclude=false");
+					Assert::IsTrue(rOff.reason == rOn.reason, L"reason identical to waterBlockExclude=false");
+					Assert::AreEqual(rOff.verdictFlags, rOn.verdictFlags, L"verdictFlags identical to waterBlockExclude=false");
+					Assert::IsTrue(rOff.params.type == rOn.params.type, L"model type identical to waterBlockExclude=false");
+					Assert::AreEqual(rOff.confidence, rOn.confidence, 1e-12, L"confidence identical to waterBlockExclude=false");
+					for (int k = 0; k < 9; ++k)
+						Assert::AreEqual(rOff.params.h[k], rOn.params.h[k], 1e-12,
+							L"fitted camera parameters strictly identical to waterBlockExclude=false");
+				}
+			}
+
+			// Rule 3 Same-Input Contrast Control on models[3] (Affine): adding choppy water on bottom half genuinely triggers exclusion.
+			{
+				CameraModel::Fitter fOn(cfgOn);
+				SyntheticGrid gMixed(32, 20);
+				CameraModel::CameraMotion rMixed;
+				for (uint64_t s = 1; s <= 3; ++s)
+				{
+					for (int by = 0; by < gMixed.gh; ++by)
+						for (int bx = 0; bx < gMixed.gw; ++bx)
+						{
+							double x = 0.0, y = 0.0, dx = 0.0, dy = 0.0;
+							CameraModel::BlockCentre(bx, by, gMixed.blockSize, gMixed.pic, &x, &y);
+							CameraModel::Displacement(models[3], x, y, &dx, &dy);
+							const size_t i = size_t(by) * gMixed.gw + bx;
+							if (by >= 10)
+							{
+								float jx = 0.0f, jy = 0.0f;
+								ChoppyWaterJump(s, bx, by, gMixed.blockSize, jx, jy);
+								dx += jx;
+								dy += jy;
+							}
+							gMixed.fx[i] = static_cast<float>(dx);
+							gMixed.fy[i] = static_cast<float>(dy);
+						}
+					rMixed = fOn.Fit(gMixed.Input(s));
+				}
+				Assert::IsTrue(rMixed.signals.waterExcludedShare > 0.35,
+					L"contrast control: choppy water added onto Affine camera field is actively excluded");
+			}
+
+			// (b) Non-finite prevCameraModel guard (NaN, +-Inf, and degenerate h[8] == 0 Homography):
+			//  1. Smooth rotation+zoom rigid scene -> zero false exclusions and strictly finite 0.0 waterProb;
+			//  2. Choppy water surge persistence scene -> falls back cleanly to local 8-neighbour median (retains surge flags).
+			const double qNan = std::numeric_limits<double>::quiet_NaN();
+			const double posInf = std::numeric_limits<double>::infinity();
+
+			CameraModel::Params badModels[3];
+			badModels[0] = models[2];
+			badModels[0].h[2] = qNan;
+			badModels[0].h[0] = qNan;
+
+			badModels[1] = models[2];
+			badModels[1].h[5] = posInf;
+			badModels[1].h[1] = -posInf;
+
+			badModels[2] = CameraModel::IdentityParams(CameraModel::ModelType::Homography);
+			badModels[2].h[6] = qNan;
+			badModels[2].h[8] = 0.0;
+
+			CameraModel::DynTextureExcludeConfig maskCfg;
+			for (int b = 0; b < 3; ++b)
+			{
+				// 1. Clean smooth rotation+zoom field with non-finite prevCameraModel:
+				SyntheticGrid gSmooth(32, 20);
+				for (int by = 0; by < gSmooth.gh; ++by)
+					for (int bx = 0; bx < gSmooth.gw; ++bx)
+					{
+						double x = 0.0, y = 0.0, dx = 0.0, dy = 0.0;
+						CameraModel::BlockCentre(bx, by, gSmooth.blockSize, gSmooth.pic, &x, &y);
+						CameraModel::Displacement(models[2], x, y, &dx, &dy);
+						const size_t i = size_t(by) * gSmooth.gw + bx;
+						gSmooth.fx[i] = static_cast<float>(dx);
+						gSmooth.fy[i] = static_cast<float>(dy);
+					}
+
+				CameraModel::DynTextureState stSmooth;
+				std::vector<uint8_t> maskSmooth;
+				for (uint64_t s = 1; s <= 3; ++s)
+				{
+					const CameraModel::PairInput in = gSmooth.Input(s);
+					const auto stats = ComputeWaterMaskWithPrevModel(maskCfg, in, stSmooth, 0.25, maskSmooth, &badModels[b]);
+					CameraModel::RecordRawFieldForWaterExclusion(in, stSmooth);
+					Assert::IsTrue(stats.evaluated > 0, L"non-finite prevCameraModel still evaluates valid picture blocks");
+					Assert::AreEqual(0, stats.excluded, L"non-finite prevCameraModel produces zero false exclusions on smooth camera");
+					for (size_t i = 0; i < stSmooth.waterProb.size(); ++i)
+					{
+						Assert::IsTrue(std::isfinite(stSmooth.waterProb[i]),
+							L"non-finite prevCameraModel must never contaminate state.waterProb with NaN/Inf");
+						Assert::AreEqual(0.0f, stSmooth.waterProb[i], 1e-6f, L"smooth camera waterProb remains 0.0f");
+						Assert::AreEqual<uint8_t>(0u, maskSmooth[i], L"smooth camera mask remains 0");
+					}
+				}
+
+				// 2. Choppy water persistence fallback with non-finite prevCameraModel: safely falls back to 8-neighbour median.
+				SyntheticGrid gChoppy(32, 20);
+				const int waterRowFirst = 8, waterRowLast = 13;
+				CameraModel::DynTextureState stChoppy;
+				std::vector<uint8_t> maskChoppy;
+				std::fill(gChoppy.fx.begin(), gChoppy.fx.end(), 8.0f);
+				std::fill(gChoppy.fy.begin(), gChoppy.fy.end(), 2.0f);
+				{
+					const CameraModel::PairInput warm1 = gChoppy.Input(1);
+					ComputeWaterMaskWithPrevModel(maskCfg, warm1, stChoppy, 0.25, maskChoppy, &badModels[b]);
+					CameraModel::RecordRawFieldForWaterExclusion(warm1, stChoppy);
+				}
+				for (uint64_t s = 2; s <= 3; ++s)
+				{
+					for (int by = 0; by < gChoppy.gh; ++by)
+						for (int bx = 0; bx < gChoppy.gw; ++bx)
+						{
+							const size_t i = size_t(by) * gChoppy.gw + bx;
+							gChoppy.fx[i] = 8.0f;
+							gChoppy.fy[i] = 2.0f;
+							if (by >= waterRowFirst && by <= waterRowLast)
+							{
+								float jx = 0.0f, jy = 0.0f;
+								ChoppyWaterJump(s, bx, by, gChoppy.blockSize, jx, jy);
+								gChoppy.fx[i] += jx;
+								gChoppy.fy[i] += jy;
+							}
+						}
+					const CameraModel::PairInput in = gChoppy.Input(s);
+					ComputeWaterMaskWithPrevModel(maskCfg, in, stChoppy, 0.25, maskChoppy, &badModels[b]);
+					CameraModel::RecordRawFieldForWaterExclusion(in, stChoppy);
+				}
+
+				// Frame 4 zero-curvature surge at (16, 13): raw self-advection (-18 + 2 = -16 px) lands on row 14 (land, prob == 0),
+				// whereas safe fallback to 8-neighbour median (8, 2) keeps (16, 13) flagged!
+				std::fill(gChoppy.fx.begin(), gChoppy.fx.end(), 8.0f);
+				std::fill(gChoppy.fy.begin(), gChoppy.fy.end(), 2.0f);
+				const float nJump = static_cast<float>(-1.5 * gChoppy.blockSize);
+				gChoppy.fy[size_t(waterRowLast) * gChoppy.gw + 15] += nJump;
+				gChoppy.fy[size_t(waterRowLast) * gChoppy.gw + 17] += nJump;
+				gChoppy.fy[size_t(waterRowLast - 1) * gChoppy.gw + 16] += nJump;
+				gChoppy.fy[size_t(waterRowLast) * gChoppy.gw + 16] += 0.75f * nJump;
+
+				const CameraModel::PairInput in4 = gChoppy.Input(4);
+				ComputeWaterMaskWithPrevModel(maskCfg, in4, stChoppy, 0.25, maskChoppy, &badModels[b]);
+				for (float p : stChoppy.waterProb)
+					Assert::IsTrue(std::isfinite(p) && p >= 0.0f && p <= 1.0f,
+						L"non-finite prevCameraModel keeps choppy waterProb finite in [0, 1]");
+				Assert::AreEqual<uint8_t>(1u, maskChoppy[size_t(waterRowLast) * gChoppy.gw + 16],
+					L"non-finite prevCameraModel safely falls back to 8-neighbour median and retains choppy surge persistence");
+				Assert::AreEqual<uint8_t>(0u, maskChoppy[size_t(2) * gChoppy.gw + 16],
+					L"non-finite prevCameraModel keeps rigid land unflagged");
 			}
 		}
 	};
