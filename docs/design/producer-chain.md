@@ -55,13 +55,14 @@ Counts: R 23, X 6, N 6, NP 33.
 |  |  |  | P2 lag1 | R | FocusMapFill.h:181 |
 |  |  |  | P7 lag1 | R | FocusMapFill.h:251 |
 | **edge_map** edge_map | L-B5 | EdgeMapFill.h | P13 | R | EdgeMapFill.h:103; EdgeMapFill.h:174 |
+| **face.mask** face.mask | - | FaceMaskFill.h | (no inputs) | - | |
 | **P10g** grain.level | L-B2 | GrainLevelGpu.h | P10 | R | GrainLevelGpu.h:300 |
 |  |  |  | P13 | R | GrainLevelGpu.h:288 |
 | **P7g** p7g_camera_guide | L-B6 | GuideLaneJob.cpp | P7 | N |  |
 |  |  |  | P4 | N |  |
-| **P16** coding_evidence | L-B5 | CodingEvidence.cpp<br>SkeletonModule.cpp | P10 | R | SkeletonModule.cpp:2641 |
-|  |  |  | P11 | R | CodingEvidence.cpp:1056; SkeletonModule.cpp:2663 |
-|  |  |  | P13 | R | SkeletonModule.cpp:353 |
+| **P16** coding_evidence | L-B5 | CodingEvidence.cpp<br>SkeletonModule.cpp | P10 | R | SkeletonModule.cpp:2708 |
+|  |  |  | P11 | R | CodingEvidence.cpp:1056; SkeletonModule.cpp:2730 |
+|  |  |  | P13 | R | SkeletonModule.cpp:354 |
 | **P15** quality_pattern (variants, short-queue P15c) | L-B5 | - | P16 lead1,lead2 | NP | no production producer |
 |  |  |  | P15 lag1 | NP | no production producer |
 |  |  |  | P5 | NP | no production producer; flag ViewIsActual: C9b |
@@ -116,5 +117,5 @@ Declared in Products.h but the producer does not read them yet. They still order
 
 Ordering edges are lag 0, lead 0, non-self (Registry::Validate's Kahn); lag > 0, lead and own-previous-frame edges are temporal. Acyclic: **yes**.
 
-Order: P7f(L0) , P17(L0) , P0(L0) , P13(L0) , edge_map(L1) , P1(L0) , band_memo(L1) , P2(L1) , P2m(L1) , P3(L2) , P4(L1) , P10(L2) , P10c(L2) , P10g(L3) , P11(L3) , P16(L4) , P12(L4) , P5(L0) , P6(L3) , P7(L2) , P7g(L3) , P8(L3) , P9(L3) , P15(L5) , P15c(L5) , P3r(L4) , room_light(L0) , P14g(L1) , P14(L1) , td.anchor_pass(L4) , td.anchor_refs(L6) , td.blocks(L4) , td.delta(L5) , td.maps(L5) , td.memory(L5) , td.trail_summary(L5)
+Order: P7f(L0) , face.mask(L0) , P17(L0) , P0(L0) , P13(L0) , edge_map(L1) , P1(L0) , band_memo(L1) , P2(L1) , P2m(L1) , P3(L2) , P4(L1) , P10(L2) , P10c(L2) , P10g(L3) , P11(L3) , P16(L4) , P12(L4) , P5(L0) , P6(L3) , P7(L2) , P7g(L3) , P8(L3) , P9(L3) , P15(L5) , P15c(L5) , P3r(L4) , room_light(L0) , P14g(L1) , P14(L1) , td.anchor_pass(L4) , td.anchor_refs(L6) , td.blocks(L4) , td.delta(L5) , td.maps(L5) , td.memory(L5) , td.trail_summary(L5)
 

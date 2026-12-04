@@ -11,10 +11,10 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 
 | Count | Value |
 |---|---|
-| Modules | 49 |
-| Documented rows | 444 |
-| VP-V keys in code (outside Bill's schema lists) | 440 |
-| of which documented | 440 |
+| Modules | 50 |
+| Documented rows | 445 |
+| VP-V keys in code (outside Bill's schema lists) | 441 |
+| of which documented | 441 |
 | of which undocumented (appendix A) | 0 |
 | Documented keys with no code entry (appendix B) | 0 |
 
@@ -25,9 +25,10 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Input | `input.capture` | built | [README](../../src/VP-V/modules/input/capture/README.md) | 7 | 3 | 3/3 |
 | Input | `input.signal` | built | [README](../../src/VP-V/modules/input/signal/README.md) | 8 | 8 | 7/8 |
 | Input | `input.queue_timing` | built | [README](../../src/VP-V/modules/input/queue_timing/README.md) | 10 | 15 | 9/15 |
-| Input | `input.source_analysis` | partial | [README](../../src/VP-V/modules/input/source_analysis/README.md) | 18 | 21 | 15/21 |
+| Input | `input.source_analysis` | partial | [README](../../src/VP-V/modules/input/source_analysis/README.md) | 18 | 22 | 15/22 |
 | Input | `input.light_level` | draft | [README](../../src/VP-V/modules/input/source_analysis/light_level/README.md) | 4 | 33 | 4/33 |
 | Input | `input.source_analysis.identity.chain` | draft | [README](../../src/VP-V/modules/input/source_analysis/identity/chain/README.md) | 1 | 0 | 0/0 |
+| Input | `input.source_analysis.face` | partial | [README](../../src/VP-V/modules/input/source_analysis/face/README.md) | 1 | 1 | 0/1 |
 | Input | `input.source_analysis.lane.shared.half_luma` | draft | [README](../../src/VP-V/modules/input/source_analysis/lane/shared/README.md) | 1 | 0 | 0/0 |
 | Input | `input.source_analysis.picture.shared.picture_rect` | draft | [README](../../src/VP-V/modules/input/source_analysis/picture/shared/README.md) | 0 | 0 | 0/0 |
 | Input | `input.source_analysis.events.shared.cut_fade_judge` | draft | [README](../../src/VP-V/modules/input/source_analysis/events/shared/README.md) | 0 | 0 | 0/0 |
@@ -74,7 +75,7 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 
 ## Input
 
-Modules: `input.capture`, `input.signal`, `input.queue_timing`, `input.source_analysis`, `input.light_level`, `input.source_analysis.identity.chain`, `input.source_analysis.lane.shared.half_luma`, `input.source_analysis.picture.shared.picture_rect`, `input.source_analysis.events.shared.cut_fade_judge`, `input.source_analysis.identity.shared.source_quality`.
+Modules: `input.capture`, `input.signal`, `input.queue_timing`, `input.source_analysis`, `input.light_level`, `input.source_analysis.identity.chain`, `input.source_analysis.face`, `input.source_analysis.lane.shared.half_luma`, `input.source_analysis.picture.shared.picture_rect`, `input.source_analysis.events.shared.cut_fade_judge`, `input.source_analysis.identity.shared.source_quality`.
 
 | Key | Module | Section | Type | Range / values | Default | Golden default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -127,6 +128,7 @@ Modules: `input.capture`, `input.signal`, `input.queue_timing`, `input.source_an
 | `target_latency_ms` | `input.queue_timing` | queue profile (queue.<name>) | int | 0 - 1000 (0 = off) | 0 (off) |  | VP-V page > Input > Queue target and low latency (DIV-D-10; off on the Original pathway) | n/a (VP-only): unchanged by the Original pathway | The queue target as a time (ms): VP turns it into target frames for each source rate so the delay (and the audio offset) stays about the same at 24p, 30p and 60p; one total delay, the recommended value being about 250 ms (4 frames at 24p) | same on all (not tiered) |
 | `timing_continuity_fixes` | `input.queue_timing` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | on | on | VP-V > Proposed retirement > Proven fixes (all on by default) | Original pathway sets `off` (ADR-0019) | A capture timestamp break is a gap, the dequeue checks a pair's times, the film clock re-bases on a signal-rate change and the timeline holds the last measured display rate; off = the earlier behaviour. proposed for retirement (group A) | same on all (not tiered) |
 | `use_frame_queue` | `input.queue_timing` | general (startup) | bool | true, false | true |  | Config > General page > General behavior > Use the frame queue | Bill has the main-window use-queue check only; the key saves its start state | The renderer's frame queue at start (the main window's use-queue check); on is the normal setting. | not tiered |
+| `vpv.skeleton.face_detect` | `input.source_analysis.face` | [vpv.skeleton] | enum | off, on | off |  | VP-V > Developer > Pipeline & Diagnostics | off (forced; nothing registered) | `product.face_mask` ("Faces: not detected (<reason>)": runtime / model / DirectML device missing, run failed, frame not reached); Ctrl+I `faces:` line while on; invalid value: `skeleton_settings` | same on all (default off until measured) |
 
 ## Motion
 
