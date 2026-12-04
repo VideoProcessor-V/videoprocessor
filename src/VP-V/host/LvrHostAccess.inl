@@ -3416,15 +3416,9 @@ void VpvHostAccess::BeforeBuild(LibplaceboVideoRenderer& r)
 	if (rs.m_boundImpl)
 	{
 		if (rs.m_boundImpl == r.m_impl.get())
-		{
 			VpvHostAccess::OnGpuReleased(static_cast<void*>(rs.m_boundImpl));
-		}
 		else
-		{
-			if (ImplState* stale = VpvHostStore::FindImpl(rs.m_boundImpl))
-				RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::Shutdown, stale);
 			VpvHostStore::DestroyImpl(rs.m_boundImpl);
-		}
 		rs.m_boundImpl = nullptr;
 	}
 	if (r.m_impl)
@@ -3489,8 +3483,6 @@ void VpvHostAccess::AfterRetire(LibplaceboVideoRenderer& r) noexcept
 		RendererState* rs = VpvHostStore::FindRenderer(&r);
 		if (rs && !r.m_impl && rs->m_boundImpl)
 		{
-			if (ImplState* stale = VpvHostStore::FindImpl(rs->m_boundImpl))
-				RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::Shutdown, stale);
 			VpvHostStore::DestroyImpl(rs->m_boundImpl);
 			rs->m_boundImpl = nullptr;
 		}
@@ -3536,8 +3528,6 @@ void VpvHostAccess::BeforeRendererDestroying(LibplaceboVideoRenderer& r) noexcep
 				}
 				else
 				{
-					if (ImplState* stale = VpvHostStore::FindImpl(rs->m_boundImpl))
-						RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::Shutdown, stale);
 					VpvHostStore::DestroyImpl(rs->m_boundImpl);
 				}
 				rs->m_boundImpl = nullptr;
