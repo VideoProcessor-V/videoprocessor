@@ -24,6 +24,7 @@
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
 #include <VP-V/modules/motion/estimation/MotionResyncReaders.h>
 #include <VP-V/modules/input/signal/ResyncDrive.h>
+#include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/input/signal/ResyncShadow.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuJobs.h>
 
@@ -3280,6 +3281,13 @@ namespace AnalysisLaneTestsNs
 			VpDvResync::Reader dv;
 			VpResync::EventMetrics metrics;
 			VpResync::Drive::Cursor pullCursor;
+			// P6-PULLDOWN: the production pulldown step reads this Shadow through a host binding (its own Drive: the
+			// harness's `drive` stays bound to the FrameSeal).
+			const int pulldownHost = 0;
+			VpResync::Drive pulldownHostDrive;
+			Vpv::Resync::HostBinding pulldownBinding(&pulldownHost, shadow, pulldownHostDrive);
+			if (!pulldownBinding.Registered())
+				Fail(res, "the pulldown host binding was not registered");
 			FakeLed led;
 			SourceResolutionMonitor::Monitor srm;
 			srm.SetFrameBound(true, 3);
@@ -3438,22 +3446,39 @@ namespace AnalysisLaneTestsNs
 				}
 				(void)prevEraFirst;
 
-				// Pulldown policy over (last cursor seq, f].
+				// Pulldown over (last cursor seq, f]: the PRODUCTION step (P6-PULLDOWN), checked against the Indicator's
+				// own events. Its first read and a new era only latch; a FULL is absorbed only when every FULL in the
+				// interval was a LiveQueueReset and the interval is still in the ring; a timing event re-derives only.
 				{
+					const bool latchOnly = !pullCursor.Has() || lastCursorEra != cur->Era();
 					const bool newEra = pullCursor.Has() && lastCursorEra != cur->Era();
 					const VpIndicator::CounterMask changed = pullCursor.Advance(*cur, f);
 					if (newEra && changed != VpIndicator::kAllCounters)
 						Fail(res, "cursor did not report a new era as everything at frame " + std::to_string(f));
-					const VpResync::PulldownResyncAction act = VpResync::PulldownResyncPolicy::DecideFromIndicator(
-						*cur, newEra ? 0 : lastCursorSeq, f, changed, false, 0.0, 0.0, [](double) { return 0; });
-					if ((changed & VpIndicator::Bit(VpIndicator::kFull)) != 0) {
+					const Vpv::Resync::PulldownStep step = Vpv::Resync::PulldownResyncStep(&pulldownHost, false);
+					if (!step.driving)
+						Fail(res, "the production pulldown step is not driving at frame " + std::to_string(f));
+					const bool full = (changed & VpIndicator::Bit(VpIndicator::kFull)) != 0;
+					const bool timing = (changed & VpIndicator::Bit(VpIndicator::kTiming)) != 0;
+					if (full)
 						++res.expectedLedRestarts;
-						const bool wantReset = newEra || AnyFullOtherThanSeek(*cur, lastCursorSeq, f) || !AnyEvent(*cur, VpIndicator::Bit(VpIndicator::kFull), lastCursorSeq, f);
-						if (act.reset != wantReset || act.absorb == wantReset)
-							Fail(res, "pulldown policy at frame " + std::to_string(f));
-						if (act.reset) ++res.pulldownResets; else ++res.pulldownAbsorbs;
+					if (latchOnly) {
+						if (step.reset || step.absorb || step.relatchTiming)
+							Fail(res, "pulldown acted on a latch-only read at frame " + std::to_string(f));
+					} else if (full) {
+						const bool fullRetained = AnyEvent(*cur, VpIndicator::Bit(VpIndicator::kFull), lastCursorSeq, f);
+						const bool outOfRing = cur->AncientBelow() > lastCursorSeq;
+						const bool wantReset = outOfRing || AnyFullOtherThanSeek(*cur, lastCursorSeq, f) || !fullRetained;
+						if (step.reset != wantReset || step.absorb == wantReset)
+							Fail(res, "pulldown step at frame " + std::to_string(f));
+						if (step.reset)
+							++res.pulldownResets;
+						else
+							++res.pulldownAbsorbs;
+					} else if (step.reset || step.absorb || step.relatchTiming != timing) {
+						Fail(res, "pulldown step without a FULL at frame " + std::to_string(f));
 					}
-					Mix(h, (act.reset ? 4u : 0u) | (act.absorb ? 2u : 0u) | (act.rederiveHz ? 1u : 0u));
+					Mix(h, (step.reset ? 4u : 0u) | (step.absorb ? 2u : 0u) | (step.relatchTiming ? 1u : 0u));
 					if (VpResync::ApplyFullToLed(led, changed, f, 0.0))
 						Mix(h, 77);
 					lastCursorSeq = f;

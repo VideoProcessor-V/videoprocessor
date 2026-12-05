@@ -13,10 +13,12 @@
 #include <VP-V/core/FallbackStatus.h>
 #include <VP-V/core/FramesInFlight.h>
 #include <VP-V/core/StatusText.h>
+#include <VP-V/modules/input/queue_timing/PulldownDetector.h>
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <vprenderer/AlphaQueuePolicy.h>
 
 #include <atomic>
+#include <cmath>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -81,6 +83,21 @@ namespace Tests
 			RE::Context c; c.host = host;
 			ext.OnStatus(c, kind, lines, nullptr, nullptr);
 			return lines;
+		}
+
+		// P6-PULLDOWN: the fixture's frame rate, read from Frame()'s own timestamps (ticks per second over the
+		// tick step between two frames), so no rate is restated here.
+		double FixtureHz()
+		{
+			const RE::IngressContext a = Frame(nullptr, 1);
+			const RE::IngressContext b = Frame(nullptr, 2);
+			return static_cast<double>(a.ticksPerSecond) / static_cast<double>(b.timestamp - a.timestamp);
+		}
+
+		// P6-PULLDOWN: the production pulldown step.
+		Vpv::Resync::PulldownStep Step(const void* host, bool resetRequest)
+		{
+			return Vpv::Resync::PulldownResyncStep(host, resetRequest);
 		}
 
 		TEST_CLASS(ResyncExtensionTests)
@@ -646,6 +663,215 @@ namespace Tests
 					}
 				}
 				Assert::AreEqual(faultsBefore, ResyncExtension::ContainedFaults(nullptr));
+			}
+		};
+
+		// ---- P6-PULLDOWN (S01 M6 / CP-4): the written pulldown resync policy wired into production ----------------
+		// Every test drives the REAL Vpv::Resync::PulldownResyncStep through the extension (real ingress, real queue
+		// arming, the real Indicator). The pure policy keeps its unit tests (PulldownResyncTests, ResyncAuditTests).
+
+		void ArmQueue(ResyncExtension& ext, const void* host, int64_t generation, const char* reason)
+		{
+			RE::QueueFacts q;
+			q.host = host; q.kind = RE::QueueEvent::Flush;
+			q.generation = generation; q.text = reason;
+			q.frames = 0;   // 0: the ring keeps its size (no new era)
+			ext.OnQueue(q);
+		}
+
+		void Ingress(ResyncExtension& ext, const void* host, int64_t seq, int64_t generation)
+		{
+			RE::IngressContext c = Frame(host, seq);
+			c.queueGeneration = generation;
+			ext.OnIngress(c);
+		}
+
+		// Fixture check: the FULL the test means to inject is the one the Indicator holds over (from, to].
+		void AssertLatestFullCause(FakeRenderer& r, uint64_t from, uint64_t to, VpResync::Cause want, const wchar_t* what)
+		{
+			VpResync::Cause got = VpResync::Cause::None;
+			Assert::IsTrue(r.resync.GetIndicator()->LastCauseIn(VpIndicator::kFull, from, to, got), what);
+			Assert::IsTrue(got == want, what);
+		}
+
+		void AssertNoAction(const Vpv::Resync::PulldownStep& step, const wchar_t* what)
+		{
+			Assert::IsFalse(step.reset, what);
+			Assert::IsFalse(step.absorb, what);
+		}
+
+		void AssertReset(const Vpv::Resync::PulldownStep& step, const wchar_t* what)
+		{
+			Assert::IsTrue(step.driving, what);
+			Assert::IsTrue(step.reset, what);
+			Assert::IsFalse(step.absorb, what);
+		}
+
+		// A detector locked on `cycle` frames of which `unique` are new pictures, spread as evenly as the cycle allows
+		// (the carrier's pulldown), at `signalHz`, fed until it locks (bounded by the detector's own lock length).
+		void LockOn(Pulldown::Detector& d, int unique, int cycle, double signalHz)
+		{
+			const int limit = 4 * Pulldown::Detector::FramesToLock(cycle, signalHz);
+			for (int i = 0; i < limit && !d.Locked(); ++i)
+			{
+				const bool isNew = (i * unique) / cycle != ((i + 1) * unique) / cycle;
+				(void)d.Next(!isNew, false, signalHz);
+			}
+		}
+
+		TEST_CLASS(PulldownResyncWiringTests)
+		{
+		public:
+			// Spec rows 1, 2, 5. Red at c9a7: the seek's FULL resets the detector (any FULL reset); P6 absorbs it.
+			TEST_METHOD(SeekIsAbsorbedOnlyWhenEveryFullBetweenTheStampsIsALiveQueueReset)
+			{
+				ResyncExtension ext;
+				FakeRenderer r;
+				Apply(ext, &r, "on");
+				Ingress(ext, &r, 1, 1);
+				Vpv::Resync::PulldownStep step = Step(&r, false);
+				Assert::IsTrue(step.driving, L"resync_event = on drives the pulldown step");
+				AssertNoAction(step, L"entering on only latches");
+				Ingress(ext, &r, 2, 1);
+				AssertNoAction(Step(&r, false), L"no event, no action");
+
+				// 1. A seek: one FULL, cause LiveQueueReset (the renderer's live queue reset after a skip).
+				ArmQueue(ext, &r, 2, "live queue reset");
+				Ingress(ext, &r, 3, 2);
+				AssertLatestFullCause(r, 2, 3, VpResync::Cause::LiveQueueReset, L"fixture: frame 3 carries a LiveQueueReset FULL");
+				step = Step(&r, false);
+				Assert::IsTrue(step.driving);
+				Assert::IsFalse(step.reset, L"P6: a seek keeps the pulldown lock (c9a7 reset on every FULL)");
+				Assert::IsTrue(step.absorb, L"P6: a seek is absorbed (MarkDiscontinuity, re-phase in place)");
+				Ingress(ext, &r, 4, 2);
+				AssertNoAction(Step(&r, false), L"the seek is absorbed once, not again on the next frame");
+
+				// 2a. NEGATIVE CONTROL: a mixed interval (RendererReset, then LiveQueueReset) resets.
+				ArmQueue(ext, &r, 3, "renderer reset");
+				Ingress(ext, &r, 5, 3);
+				ArmQueue(ext, &r, 4, "live queue reset");
+				Ingress(ext, &r, 6, 4);
+				AssertLatestFullCause(r, 4, 6, VpResync::Cause::LiveQueueReset, L"fixture: the LATEST FULL of the interval is the seek");
+				Assert::IsTrue(r.resync.GetIndicator()->AnyCauseOtherThanIn(VpIndicator::kFull, VpResync::Cause::LiveQueueReset, 4, 6),
+					L"fixture: the interval also holds a FULL of another cause");
+				AssertReset(Step(&r, false), L"a mixed interval (RendererReset + LiveQueueReset) resets");
+
+				// 2b. NEGATIVE CONTROL: a FULL of any other cause resets (an un-armed generation change).
+				Ingress(ext, &r, 7, 5);
+				AssertLatestFullCause(r, 6, 7, VpResync::Cause::QueueGenerationOther, L"fixture: frame 7 carries a non-seek FULL");
+				AssertReset(Step(&r, false), L"a FULL other than a seek resets");
+
+				// 2c. NEGATIVE CONTROL: a seek whose interval left the ring (cause unknown) resets.
+				ArmQueue(ext, &r, 6, "live queue reset");
+				Ingress(ext, &r, 8, 6);
+				const std::shared_ptr<VpIndicator::Indicator> ind = r.resync.GetIndicator();
+				const size_t flood = ind->Capacity() + 1;
+				for (size_t i = 0; i < flood; ++i)
+					ind->Advance(VpIndicator::kContinuity, VpResync::Cause::DriftDrop, 8);
+				Assert::IsTrue(ind->AncientBelow() > 7, L"fixture: the interval (7, 8] is older than the ring");
+				AssertReset(Step(&r, false), L"an interval out of the ring (cause unknown) resets");
+
+				// 5. NEGATIVE CONTROL: the renderer's reset request always resets (unchanged), even with nothing new.
+				Ingress(ext, &r, 9, 6);
+				AssertReset(Step(&r, true), L"the renderer's reset request resets");
+				Ingress(ext, &r, 10, 6);
+				AssertNoAction(Step(&r, false), L"after a request the next read only latches");
+			}
+
+			// Spec row 3 (addendum 1). The step: a timing event re-derives the rate, never resets or absorbs. The
+			// class reset is the detector's own lock-resolution law (RelatchSignalHz), green at c9a7 by design.
+			TEST_METHOD(TimingEventRederivesAtTheStepAndTheDetectorDropsTheLockOnACarrierChange)
+			{
+				ResyncExtension ext;
+				FakeRenderer r;
+				Apply(ext, &r, "on");
+				for (int64_t s = 1; s <= 3; ++s)
+				{
+					Ingress(ext, &r, s, 1);
+					AssertNoAction(Step(&r, false), L"steady: latch, then nothing");
+				}
+				Ingress(ext, &r, 4, 1);
+				r.resync.GetIndicator()->Advance(VpIndicator::kTiming, VpResync::Cause::RateStep, 4);
+				const Vpv::Resync::PulldownStep step = Step(&r, false);
+				Assert::IsTrue(step.driving);
+				Assert::IsTrue(step.relatchTiming, L"a timing event re-derives the signal rate");
+				AssertNoAction(step, L"a timing event alone neither resets nor absorbs at the step");
+				Ingress(ext, &r, 5, 1);
+				const Vpv::Resync::PulldownStep after = Step(&r, false);
+				AssertNoAction(after, L"nothing new: nothing");
+				Assert::IsFalse(after.relatchTiming, L"the timing event is taken once");
+
+				// NEGATIVE CONTROL (detector level): rates from the film law (signal = film x cycle / new) on the
+				// fixture's film rate; the lock resolution is 1 / FramesToLock(cycle, signal).
+				const double filmHz = FixtureHz();
+				const int cycle = 5;
+				const int unique = 2;
+				const double carrier = filmHz * cycle / unique;
+				const double sameCarrier = carrier * 1000.0 / 1001.0;
+				const double otherCarrier = filmHz * 2.0 / 1.0;   // the same film, 1 new of 2
+				const double resolution = 1.0 / Pulldown::Detector::FramesToLock(cycle, carrier);
+				Assert::IsTrue(std::fabs(sameCarrier - carrier) <= carrier * resolution, L"fixture: a 1000/1001 step is within the lock");
+				Assert::IsTrue(std::fabs(otherCarrier - carrier) > carrier * resolution, L"fixture: the other carrier is beyond it");
+				{
+					Pulldown::Detector d;
+					LockOn(d, unique, cycle, carrier);
+					Assert::IsTrue(d.Locked(), L"fixture: the detector locks on the carrier");
+					Assert::IsFalse(d.RelatchSignalHz(sameCarrier), L"a 1000/1001 step keeps the lock");
+					Assert::IsTrue(d.Locked());
+				}
+				{
+					Pulldown::Detector d;
+					LockOn(d, unique, cycle, carrier);
+					Assert::IsTrue(d.Locked(), L"fixture: the detector locks on the carrier");
+					Assert::IsTrue(d.RelatchSignalHz(otherCarrier), L"a carrier change drops the lock (the class reset)");
+					Assert::IsFalse(d.Locked());
+				}
+			}
+
+			// Spec row 4. Red at c9a7: leaving on only clears the cursor; P6 resets the pulldown once on the edge.
+			TEST_METHOD(LeavingOnResetsThePulldownExactlyOnceAndOffOrShadowNeverDrive)
+			{
+				const char* const leaveTo[] = { "off", "shadow" };
+				for (const char* mode : leaveTo)
+				{
+					ResyncExtension ext;
+					FakeRenderer r;
+					Apply(ext, &r, "on");
+					Ingress(ext, &r, 1, 1);
+					AssertNoAction(Step(&r, false), L"entering on only latches");
+					Ingress(ext, &r, 2, 1);
+					AssertNoAction(Step(&r, false), L"no event, no action");
+					Apply(ext, &r, mode);
+					Vpv::Resync::PulldownStep step = Step(&r, false);
+					Assert::IsFalse(step.driving, L"left on: no longer driving");
+					Assert::IsTrue(step.reset, L"P6: leaving on resets the pulldown (c9a7: no action)");
+					Assert::IsFalse(step.absorb);
+					Ingress(ext, &r, 3, 1);
+					AssertNoAction(Step(&r, false), L"the on -> not-on edge resets exactly once");
+					AssertNoAction(Step(&r, false), L"and never again while not on");
+				}
+
+				// NEGATIVE CONTROL: off and shadow (never on) never drive and never reset; shadow -> off is no edge.
+				ResyncExtension ext;
+				FakeRenderer r;
+				Apply(ext, &r, "off");
+				for (int64_t s = 1; s <= 3; ++s)
+				{
+					Ingress(ext, &r, s, 1);
+					const Vpv::Resync::PulldownStep step = Step(&r, false);
+					Assert::IsFalse(step.driving, L"off never drives");
+					AssertNoAction(step, L"off never acts");
+				}
+				Apply(ext, &r, "shadow");
+				for (int64_t s = 4; s <= 6; ++s)
+				{
+					Ingress(ext, &r, s, s == 5 ? 2 : 1);   // a FULL at 5 (generation change) and back at 6
+					const Vpv::Resync::PulldownStep step = Step(&r, false);
+					Assert::IsFalse(step.driving, L"shadow never drives");
+					AssertNoAction(step, L"shadow never acts, even on a FULL");
+				}
+				Apply(ext, &r, "off");
+				AssertNoAction(Step(&r, false), L"shadow -> off is not leaving on");
 			}
 		};
 	}
