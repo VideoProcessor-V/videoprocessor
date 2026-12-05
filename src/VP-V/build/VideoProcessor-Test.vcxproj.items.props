@@ -682,6 +682,7 @@
     <ClCompile Include="..\VP-V\tests\suite\RepairTextureIdleTests.cpp" />
     <ClCompile Include="..\VP-V\tests\suite\TextureRestorePRepairTests.cpp" />
     <ClCompile Include="..\VP-V\modules\colour\display_mapping\tests\DvTrimSelectionTests.cpp" />
+    <ClCompile Include="..\VP-V\modules\colour\display_mapping\tests\DvTrimsAboveWhiteTests.cpp" />
     <ClCompile Include="..\VP-V\modules\colour\display_mapping\tests\DvDolbyStyleTests.cpp" />
     <ClCompile Include="..\VP-V\modules\colour\display_mapping\tests\DvHostStageTests.cpp" />
     <ClCompile Include="..\VP-V\modules\colour\display_mapping\tests\DvSyntheticIdentityTests.cpp" />
@@ -1195,6 +1196,7 @@
     <ClInclude Include="..\VP-V\modules\scaling\output\tests\HybridWeightOracle.h" />
     <ClInclude Include="..\VP-V\modules\motion\consumers\tests\TimelinePlanScenarios.h" />
     <ClInclude Include="..\VP-V\tests\support\RealClipLibrary.h" />
+    <ClInclude Include="..\VP-V\tests\support\DvTrimsContractReference.h" />
     <ClInclude Include="..\VP-V\modules\input\source_analysis\light_level\tests\LightLevelGolden.generated.h" />
     <ClInclude Include="..\VP-V\modules\input\source_analysis\light_level\tests\LightLevelCrossCheck.generated.h" />
   </ItemGroup>
