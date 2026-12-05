@@ -1295,8 +1295,15 @@ namespace SoakCommon
 		}
 	}
 
+	inline std::string& ActiveSoakSplitDir()
+	{
+		static std::string s_dir;
+		return s_dir;
+	}
+
 	inline void PrepareSplitSoakConfigFile(const std::string& rawCfgPath,
-		std::string& outHostPath, std::string& outVpvPath)
+		std::string& outHostPath, std::string& outVpvPath,
+		const std::string& targetSplitDir = std::string())
 	{
 		std::ifstream in(rawCfgPath, std::ios::binary);
 		Assert::IsTrue(in.good(),
@@ -1304,7 +1311,7 @@ namespace SoakCommon
 		const std::string mixed((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 		std::string hostText, vpvText;
 		SplitSoakConfigText(mixed, hostText, vpvText);
-		const std::string splitDir = rawCfgPath + ".split";
+		const std::string splitDir = targetSplitDir.empty() ? (rawCfgPath + ".split") : targetSplitDir;
 		CreateDirectoryA(splitDir.c_str(), nullptr);
 		outHostPath = splitDir + "\\VideoProcessor.cfg";
 		outVpvPath = splitDir + "\\vpv.cfg";
@@ -1362,7 +1369,7 @@ namespace SoakCommon
 	{
 		ValidateSoakConfigOrAssert(cfgFilePath, context);
 		std::string hostPath, vpvPath;
-		PrepareSplitSoakConfigFile(cfgFilePath, hostPath, vpvPath);
+		PrepareSplitSoakConfigFile(cfgFilePath, hostPath, vpvPath, ActiveSoakSplitDir());
 		ConfigFile nextCfg;
 		Assert::IsTrue(nextCfg.Load(hostPath, ConfigFile::ReadPolicy::Fresh),
 			WideOf(context + ": ConfigFile::Load failed on " + hostPath).c_str());
@@ -1773,8 +1780,10 @@ namespace SoakCommon
 		}
 
 		bool Open(const std::string& configPath, int windowWidth, int windowHeight, size_t queueCapacity,
-			const std::string& customDllPath = std::string(), HWND externalHwnd = nullptr, bool keepExternalHwnd = false)
+			const std::string& customDllPath = std::string(), HWND externalHwnd = nullptr, bool keepExternalHwnd = false,
+			bool preserveLogs = false)
 		{
+			if (!preserveLogs)
 			{
 				std::lock_guard<std::mutex> guard(LogMutex());
 				LogLines().clear();
@@ -1799,7 +1808,8 @@ namespace SoakCommon
 			{
 				hwnd = externalHwnd;
 				ownsHwnd = !keepExternalHwnd;
-				ResizePhysicalOffscreenWindow(hwnd, windowWidth, windowHeight);
+				if (windowWidth > 0 && windowHeight > 0)
+					ResizePhysicalOffscreenWindow(hwnd, windowWidth, windowHeight);
 			}
 			else
 			{
@@ -1813,6 +1823,10 @@ namespace SoakCommon
 				VideoConversionOverride::VIDEOCONVERSION_NONE, configPath.c_str(), &CaptureLogSink);
 			if (!renderer)
 				return false;
+			{
+				const size_t slash = configPath.find_last_of("\\/");
+				ActiveSoakSplitDir() = (slash != std::string::npos) ? configPath.substr(0, slash) : std::string();
+			}
 			extension = attached ? renderer : nullptr;
 			// MUST-8: Hard-assert extension attached cleanly when VP-V DLL is loaded.
 			Assert::IsNotNull(extension,
@@ -2075,6 +2089,7 @@ namespace SoakCommon
 	{
 		bool send = true;
 		bool resetBefore = false;
+		bool rebuildRendererForState = false;
 		uint64_t overrideSeq = 0;
 		int stallAfterMs = 0;
 		int newFramePeriodMs = 0;  // M3: > 0 switches cadence and re-anchors timestamps/sleep loop
@@ -2303,6 +2318,45 @@ namespace SoakCommon
 				const timingclocktime_t nowTicks = handle.clock.TimingClockNow();
 				startTicks = (nowTicks > minNext) ? nowTicks : minNext;
 				logicalTick = 0;
+				loopStart = std::chrono::steady_clock::now();
+				loopFrameOrigin = f;
+			}
+
+			if (action.rebuildRendererForState)
+			{
+				// Mirror CVideoProcessorDlg's real HDMI resolution/encoding switch lifecycle:
+				// when OnVideoState returns false, tear down and rebuild the renderer on the
+				// existing HWND while preserving accumulated LogLines() across both instances.
+				const HWND keptHwnd = handle.hwnd;
+				const bool prevOwnsHwnd = handle.ownsHwnd;
+				handle.ownsHwnd = false;
+				const auto rebuildCloseStart = std::chrono::steady_clock::now();
+				handle.Close();
+				const double rebuildCloseMs = std::chrono::duration<double, std::milli>(
+					std::chrono::steady_clock::now() - rebuildCloseStart).count();
+				Assert::IsTrue(rebuildCloseMs < 3000.0,
+					WideOf(opt.name + ": mid-leg rebuild Stop()+Destroy() exceeded 3000 ms (" +
+						std::to_string(rebuildCloseMs) + " ms)").c_str());
+				Assert::IsTrue(
+					handle.Open(splitHostPath, 0, 0, opt.queueCapacity, opt.customDllPath,
+						keptHwnd, !prevOwnsHwnd, /*preserveLogs=*/true),
+					WideOf(opt.name + ": mid-leg renderer reopen failed").c_str());
+				Assert::IsTrue(handle.renderer->OnVideoState(state),
+					WideOf(opt.name + ": post-rebuild OnVideoState rejected").c_str());
+				if (opt.applySnapshotBeforeBuild)
+				{
+					bool r = false, l = false;
+					ApplyConfigLiveOrAssert(*handle.renderer, configPath, r, l, opt.name + " post-rebuild snapshot");
+				}
+				handle.renderer->Build();
+				handle.renderer->SetRenderLoadDisplayRefreshRate(ExactMonitorHz());
+				handle.renderer->SetQueueFramePolicy(opt.queueStartupPolicy, opt.queueSteadyPolicy, true);
+				if (opt.queueDelayBudgetMs >= 0)
+					VpvCalls::SetQueueDelayBudget(handle.extension, opt.queueDelayBudgetMs);
+				if (opt.subtitleRelocation)
+					handle.renderer->SetSubtitleRepositioningMode(SubtitleRepositionMode::ADVANCED);
+				handle.renderer->Start();
+				handle.started = true;
 				loopStart = std::chrono::steady_clock::now();
 				loopFrameOrigin = f;
 			}

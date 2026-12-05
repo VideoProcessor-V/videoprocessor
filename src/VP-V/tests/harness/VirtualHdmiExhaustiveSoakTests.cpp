@@ -4172,8 +4172,8 @@ namespace VideoProcessorTest
 									}
 									st = MakeVideoState(curSrcW, curSrcH, curEnc, plan.rateNum, plan.rateDen,
 										eotf, cs, 1000.0, 250.0, false);
-									Assert::IsTrue(h.renderer->OnVideoState(st),
-										WideOf(opt.name + ": live ResolutionFormatSwitch OnVideoState failed").c_str());
+									if (!h.renderer->OnVideoState(st))
+										act.rebuildRendererForState = true;
 									hadLiveSettingsOrFormatChange = true;
 								}
 								break;
