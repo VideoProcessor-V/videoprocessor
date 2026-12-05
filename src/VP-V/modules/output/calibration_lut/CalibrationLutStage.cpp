@@ -4,6 +4,7 @@
 #include "CalibrationLutStage.h"
 
 #include <VP-V/modules/colour/extended_range/ExtendedRange.h>
+#include <VP-V/core/GpuAttribution.h>
 
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/sampling.h>
@@ -116,6 +117,7 @@ namespace CalibrationLutStage
 
 	pl_hook_res Hook::Apply(const pl_hook_params* params)
 	{
+		const GpuAttribution::OwnerScope ownerScope("calibration_lut");
 		pl_hook_res none{};
 		none.output = PL_HOOK_SIG_NONE;
 		if (!params->tex || !lut)
@@ -150,6 +152,7 @@ namespace CalibrationLutStage
 		keep.body = "vp_calibration_clamped = clamp(color.rgb, 0.0, 1.0);\n"
 			"vp_calibration_excess = color.rgb - vp_calibration_clamped;\n"
 			"color.rgb = vp_calibration_clamped;";
+		keep.description = "VideoProcessor calibration LUT: keep the out-of-range part";
 		keep.input = PL_SHADER_SIG_COLOR;
 		keep.output = PL_SHADER_SIG_COLOR;
 		if (!pl_shader_custom(sh, &keep))
@@ -180,6 +183,7 @@ namespace CalibrationLutStage
 		}
 		else
 			restore.body = "color.rgb += vp_calibration_excess;";
+		restore.description = "VideoProcessor calibration LUT: restore the out-of-range part";
 		restore.input = PL_SHADER_SIG_COLOR;
 		restore.output = PL_SHADER_SIG_COLOR;
 		if (!pl_shader_custom(sh, &restore))
