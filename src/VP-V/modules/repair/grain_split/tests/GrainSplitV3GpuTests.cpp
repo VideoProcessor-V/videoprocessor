@@ -918,7 +918,21 @@ public:
 		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
 		pl_gpu gpu = dev.Gpu();
 
-		auto runOpts = [&](pl_tex tex, int component, double scale, int B, const GrainSplit::Params& params,
+		// P6-GRAIN-TESTS item 1 (S03 N2 = audit-td-grain #7): Unit-6 engagement. Splitter::Begin silently falls back to Unit-5
+		// when Options::arena or caller scratch is set, or when the R32F format / shared-memory gate refuses (GrainSplitGpu.cpp
+		// Begin, "Unit-6 Single-G1 (Option A, opt-in)"); a Unit-5 run compared with Unit-5 is 0-ULP equal, so the parity below
+		// was vacuous on such a device. The engaged run holds exactly the two full-res R32F scratch planes m_g1H + m_g1:
+		// 2 planes x w x h x 4 B (one R32F texel), the same law as WorkingBytes(..., unit6SingleG1 = true). The bar is exact
+		// (a byte count, no tolerance). lastUnit6Bytes is read BEFORE Release (Release zeroes it).
+		size_t lastUnit6Bytes = 0;
+		auto expectedUnit6Bytes = [](pl_tex tex) -> size_t {
+			return static_cast<size_t>(2) * static_cast<size_t>(tex->params.w) * static_cast<size_t>(tex->params.h) * sizeof(float);
+		};
+		auto unit6Engaged = [&](pl_tex tex, size_t heldBytes) -> bool {
+			return heldBytes != 0u && heldBytes == expectedUnit6Bytes(tex);
+		};
+
+		auto runOptsRaw = [&](pl_tex tex, int component, double scale, int B, const GrainSplit::Params& params,
 			const GrainSplit::Gpu::Options& opts, bool stepLoop) -> Product {
 			Product r;
 			GrainSplit::Gpu::Splitter sp;
@@ -943,7 +957,26 @@ public:
 				if (r.compact) r.b = DownloadRGBA(gpu, dev.dispatch, f.splitB);
 				r.blocks = DownloadRGBA(gpu, dev.dispatch, f.blocks);
 			}
+			lastUnit6Bytes = sp.Unit6ScratchBytes();
 			sp.Release(gpu);
+			return r;
+		};
+
+		// Every run of this test: a requested Unit-6 run must have engaged Unit-6 (else the comparison below is Unit-5 vs
+		// Unit-5), and a Unit-5 run must hold no Unit-6 scratch (else it is not the Unit-5 reference).
+		auto runOpts = [&](pl_tex tex, int component, double scale, int B, const GrainSplit::Params& params,
+			const GrainSplit::Gpu::Options& opts, bool stepLoop) -> Product {
+			Product r = runOptsRaw(tex, component, scale, B, params, opts, stepLoop);
+			if (!r.ok)
+				return r;
+			char tag[192];
+			std::snprintf(tag, sizeof tag, "%s %dx%d B=%d scale=%.4f comp %d%s: Unit6ScratchBytes %llu, expected %llu",
+				GrainSplit::Token(opts.storage), tex->params.w, tex->params.h, B, scale, component, stepLoop ? " (steps)" : "",
+				static_cast<unsigned long long>(lastUnit6Bytes), static_cast<unsigned long long>(expectedUnit6Bytes(tex)));
+			if (opts.unit6SingleG1)
+				Assert::IsTrue(unit6Engaged(tex, lastUnit6Bytes), Wide(std::string("Unit-6 requested but not engaged: ") + tag).c_str());
+			else
+				Assert::AreEqual(static_cast<size_t>(0), lastUnit6Bytes, Wide(std::string("Unit-5 run holds Unit-6 scratch: ") + tag).c_str());
 			return r;
 		};
 
@@ -1044,6 +1077,40 @@ public:
 							L"negative control: perturbing 1 pixel of input must alter Compact splitB");
 					}
 				}
+			}
+		}
+
+		// (1b) Negative control of the engagement check (P6-GRAIN-TESTS item 1), through production: unit6SingleG1 = true WITH a
+		//      scratch arena is the documented private-path-only case, so Splitter::Begin runs Unit-5 instead (freeUnit6). That
+		//      forced Unit-5 run must report no Unit-6 scratch, so unit6Engaged() is false: the assert in runOpts would catch
+		//      it. Its output is bit-identical to Unit-5, which is why the old 0-ULP comparison alone could not.
+		{
+			const int nw = 137, nh = 91, B = 32;
+			const double scale = B / 16.0;
+			TexGuard texFb{ gpu, UploadLuma(gpu, MakePlane(nw, nh, 905u)) };
+			Assert::IsNotNull(texFb.tex, L"forced Unit-5 negative control upload");
+			for (int st = 0; st < 2; ++st)
+			{
+				const Storage storage = st == 0 ? Storage::Full : Storage::Compact;
+				VpSkeleton::PlTexBackend backend(gpu);
+				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+				Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(
+					GrainSplit::Gpu::Splitter::ArenaRequests(gpu, nw, nh, B, storage), VpSkeleton::Tier::T2)),
+					L"forced Unit-5 negative control: arena Reserve");
+				arena.BeginFrame();
+				GrainSplit::Gpu::Options o5, o6Arena;
+				o5.storage = storage; o5.unit6SingleG1 = false;
+				o6Arena.storage = storage; o6Arena.unit6SingleG1 = true; o6Arena.arena = &arena;
+				const Product forced = runOptsRaw(texFb.tex, 0, scale, B, nominalParams, o6Arena, false);
+				const size_t forcedBytes = lastUnit6Bytes;
+				Assert::IsTrue(forced.ok, Wide("forced Unit-5 (arena) run failed: " + forced.error).c_str());
+				Assert::AreEqual(static_cast<size_t>(0), forcedBytes,
+					L"negative control: the arena-forced Unit-5 run must report Unit6ScratchBytes() == 0");
+				Assert::IsFalse(unit6Engaged(texFb.tex, forcedBytes),
+					L"negative control: the engagement check must reject the arena-forced Unit-5 run");
+				const Product u5 = runOpts(texFb.tex, 0, scale, B, nominalParams, o5, false);
+				Assert::IsTrue(sameProductBits(forced, u5),
+					Wide("negative control: the forced Unit-5 run equals Unit-5 0-ULP (the old check passes it): " + diffReport(forced, u5)).c_str());
 			}
 		}
 
@@ -1243,6 +1310,7 @@ public:
 				o5.unit6SingleG1 = false;
 				Assert::IsTrue(refSplitter.Compute(gpu, dev.dispatch, cropTex.tex, 0, kCodeUnit, scale, cc.B, params, o5),
 					Wide("Unit5 cropped Compute failed: " + refSplitter.LastError()).c_str());
+				Assert::AreEqual(static_cast<size_t>(0), refSplitter.Unit6ScratchBytes(), L"the cropped Unit-5 reference holds no Unit-6 scratch");
 				const std::vector<float> refA = DownloadRGBA(gpu, dev.dispatch, refSplitter.Out().split);
 				const std::vector<float> refB = storage == Storage::Compact ? DownloadRGBA(gpu, dev.dispatch, refSplitter.Out().splitB) : std::vector<float>{};
 				const std::vector<float> refBlocks = DownloadRGBA(gpu, dev.dispatch, refSplitter.Out().blocks);
@@ -1279,6 +1347,10 @@ public:
 				o6.unit6SingleG1 = true;
 				Assert::IsTrue(u6Splitter.Compute(gpu, dev.dispatch, cropTex.tex, 0, kCodeUnit, scale, cc.B, params, o6),
 					Wide("Unit6 cropped Compute failed: " + u6Splitter.LastError()).c_str());
+				// P6-GRAIN-TESTS item 1 (S03 N2, cropped variant): Unit-6 really ran (2 R32F planes x w x h x 4 B held; Unit-5
+				// holds 0), so the 0-ULP comparison below is Unit-6 vs Unit-5 and not Unit-5 vs Unit-5.
+				Assert::AreEqual(static_cast<size_t>(2) * static_cast<size_t>(cc.w) * static_cast<size_t>(cc.h) * sizeof(float),
+					u6Splitter.Unit6ScratchBytes(), L"cropped Unit-6 run must hold exactly 2 * w * h * 4 B of Unit-6 scratch (engaged)");
 				const std::vector<float> gotA = DownloadRGBA(gpu, dev.dispatch, u6Splitter.Out().split);
 				const std::vector<float> gotB = storage == Storage::Compact ? DownloadRGBA(gpu, dev.dispatch, u6Splitter.Out().splitB) : std::vector<float>{};
 				const std::vector<float> gotBlocks = DownloadRGBA(gpu, dev.dispatch, u6Splitter.Out().blocks);
