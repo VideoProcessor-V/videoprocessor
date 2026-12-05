@@ -236,6 +236,9 @@ namespace FallbackCatalog
 	Decision NativeReadback(unsigned liveWithoutFence, unsigned long long copiesIssuedLate, unsigned long long signalsRefused = 0,
 		unsigned long long framesNotEnded = 0);
 	Decision EarlyUpload(bool requested, bool open, const std::string& error);
+	// IN-A-09: engaged while the early-upload pool has counted reader-detach timeouts (the reader's GPU work had not
+	// completed within the bounded wait, so its slots stay held until its fence completes).
+	Decision EarlyUploadReaderDetach(unsigned long long timeouts);
 
 	struct EarlyUploadRenderUploads
 	{

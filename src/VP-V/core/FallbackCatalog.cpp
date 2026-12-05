@@ -626,6 +626,12 @@ namespace FallbackCatalog
 			(error.empty() ? std::string() : " (" + error + ")")) : Released("early upload");
 	}
 
+	Decision EarlyUploadReaderDetach(unsigned long long timeouts)
+	{
+		return timeouts > 0 ? Engaged("early upload reader detach",
+			"early upload: reader detach timed out (" + std::to_string(timeouts) + ")") : Released("early upload reader detach");
+	}
+
 	Decision EarlyUploadRenderUploads::Note(unsigned long long nowMs, bool isLate, bool isNoSlot, bool isWaited, unsigned long long windowMs)
 	{
 		if (!started)
@@ -1138,6 +1144,7 @@ namespace FallbackCatalog
 			"DV display mapping: container",
 			"early upload",
 			"early upload frames",
+			"early upload reader detach",
 			"gamma boost: replaced by appearance",
 			"geometry",
 			"grain_sep.repeat_gate_off",

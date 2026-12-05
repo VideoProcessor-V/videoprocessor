@@ -71,6 +71,8 @@ namespace FallbackPlainText
 			{ "appearance: 3D LUT", "The colour appearance 3D table could not run; using the slower analytic shader instead" },
 			{ "native readback", "Some graphics-card readbacks use a simpler ready check, so analysis results may arrive later" },
 			{ "early upload", "Early upload of frames to the graphics card is off" },
+			{ "early upload reader detach", "The second reader of the early-upload frames did not finish in time when it stopped, "
+				"so those frames stay held until the graphics card is done with them" },
 			{ "early upload frames", "Early upload is holding fewer frames than requested" },
 			{ "picture precision", "The picture is processed in 16-bit float steps (below 12-bit precision)" },
 			{ "libplacebo errors", "The graphics library hit an internal error and is drawing a simpler picture" },

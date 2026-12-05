@@ -401,12 +401,16 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 		self.earlyGuardChecked = false;
 		self.earlyGuardBlocked.store(false, std::memory_order_release);
 		self.SyncFallback(FallbackCatalog::EarlyUpload(false, false, std::string()));
+		self.SyncFallback(FallbackCatalog::EarlyUploadReaderDetach(0));
 		self.earlyRenderUploads = FallbackCatalog::EarlyUploadRenderUploads();
 		self.SyncFallback(self.earlyRenderUploads.last);
 		return;
 	}
 
 	self.SyncFallback(self.earlyRenderUploads.Current(GetTickCount64()));
+	// IN-A-09: reader-detach timeouts of the open pool (the counter restarts with the pool, so a closed pool releases).
+	self.SyncFallback(FallbackCatalog::EarlyUploadReaderDetach(
+		self.earlyUpload->IsOpen() ? self.earlyUpload->GetStats().readerDetachTimeouts : 0));
 	if (self.earlyUpload->IsOpen())
 		return;
 	const SteadyClock::time_point now = SteadyClock::now();
