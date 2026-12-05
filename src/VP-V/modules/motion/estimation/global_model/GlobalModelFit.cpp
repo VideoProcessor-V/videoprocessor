@@ -100,6 +100,13 @@ namespace CameraModel
 			return std::max(f.absThr * f.absThr, f.rel * f.rel * pm2);
 		}
 
+		// The same squared agreement threshold for an explicit absolute threshold and relative factor (no Field): used where a gate must
+		// measure a layer's noise under the floor threshold rather than the possibly raised one of f.
+		inline double Threshold2At(double absThr, double rel, double pm2)
+		{
+			return std::max(absThr * absThr, rel * rel * pm2);
+		}
+
 		// True when p has no perspective row (h6 = h7 = 0, h8 = 1): the division by w is skipped.
 		inline bool AffineRow(const Params& p) { return p.h[6] == 0.0 && p.h[7] == 0.0 && p.h[8] == 1.0; }
 
@@ -1510,9 +1517,11 @@ namespace CameraModel
 			BuildCand(f, c, in, cellsTotal, chA.model, cdA);
 			// Camfix R2: an NVOF field's sigma is max(the quantum floor, 1.4826 x MAD of the winner's inlier residuals); when the real
 			// noise is above the floor, the threshold follows it and the winner's inliers are counted again under it.
+			// The floor (the precision and threshold before any raise) is kept in this scope: the layer-split gates below measure the
+			// layers' own noise under it (equal to f.prec / f.absThr when no raise happened or the raise was rejected).
+			const double floorPrec = f.prec, floorAbsThr = f.absThr;
 			if (in.quantumPx > 0)
 			{
-				const double floorPrec = f.prec, floorAbsThr = f.absThr;
 				bool raised = false;
 				for (int pass = 0; pass < 3; ++pass)   // the gate widens with the scale; 3 passes settle it
 				{
@@ -1887,7 +1896,10 @@ namespace CameraModel
 								lb = rb;
 							}
 							const double z = (na + nb) > 0 ? (na - nb) / std::sqrt(static_cast<double>(na + nb)) : 0.0;
-							const bool distinct = MaxCornerDifference(la, lb, f.pic) * f.diag > f.absThr;
+							// The split gates compare the separation of the two layers with each layer's OWN noise band. A scale raised on the
+							// winner's residuals (Camfix R2) includes the step between the layers when the winner is bent across it, so a gate
+							// measured under that scale would defeat itself for a smaller step: they use the floor threshold instead.
+							const bool distinct = MaxCornerDifference(la, lb, f.pic) * f.diag > floorAbsThr;
 							if (bendOnly)
 							{
 								auto layerStats = [&](const Params& layer, const std::vector<Sample>& ss, double* depOut, double* bandOut,
@@ -1906,7 +1918,7 @@ namespace CameraModel
 										dep += std::hypot(lx - wx, ly - wy);
 										sep += std::hypot(ax - bx, ay - by);
 										ResidualSq(cdA.model, affW, s, &r2, &pm2);
-										const double t2 = Threshold2(f, pm2);
+										const double t2 = Threshold2At(floorAbsThr, f.rel, pm2);   // the layers' noise, not the bend's
 										band += std::sqrt(t2);
 										costW += s.w * ((r2 < t2) ? r2 : t2);
 										const double ex = s.dx - lx, ey = s.dy - ly;
