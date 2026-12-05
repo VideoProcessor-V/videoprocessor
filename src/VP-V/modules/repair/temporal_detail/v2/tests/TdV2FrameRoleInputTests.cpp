@@ -137,6 +137,38 @@ namespace Tests
 				Assert::IsTrue(reg.Detail(StandInKind::P15FramePattern).find("frame pattern: provisional") != std::string::npos);
 			}
 
+			// Integrator ruling (FP3 finding 5): a record that is present but carries no inferred role (late / missing coding evidence:
+			// FrameRoleDetector::PushMissingEvidence, an Unknown record without kValidRole, NOT provisional at lead 2) must not be read
+			// silently: TD engages the P15 stand-in. Negative control: a present record WITH a valid role engages nothing.
+			TEST_METHOD(APresentRecordWithoutAnInferredRoleEngagesTheP15StandIn)
+			{
+				QualityPattern::FrameRoleDetector det(2);
+				det.PushAndClassify(Ev(1, 0.95));
+				det.PushAndClassify(Ev(2, 0.52));
+				det.PushAndClassify(Ev(3, 0.91));
+				const QualityPattern::FrameRoleDecision late = det.PushMissingEvidence(4, 10);
+				Assert::IsTrue(late.produced, L"fixture: the late frame has its own record");
+				const QualityPattern::Record& r = late.record;
+				Assert::AreEqual(uint64_t(4), r.seq);
+				Assert::AreEqual(QualityPattern::kUnitVersion, r.unit);
+				Assert::IsTrue((r.validityBits & QualityPattern::kValidRole) == 0, L"fixture: no inferred role");
+				Assert::IsTrue((r.validityBits & QualityPattern::kProvisional) == 0 && r.causal == 0,
+					L"fixture: the record alone does not say provisional (the case the view reads as available)");
+				StandInRegistry reg;
+				const TdV2::FrameRoleInput in = TdV2::FrameRoleInputFromView(QualityPattern::Read(&r, false), &reg);
+				Assert::IsTrue(in.role == FrameRole::Unknown && !in.isConfirmedPeak);
+				Assert::IsTrue(reg.IsActive(StandInKind::P15FramePattern), L"a role-less record is a visible stand-in, never silent");
+				Assert::AreEqual(uint64_t(1), reg.HitCount(StandInKind::P15FramePattern));
+				// Negative control: the record of a frame with a valid role (a lead-2 Reference of the GOP fixture) engages nothing.
+				const std::vector<QualityPattern::Record> recs = RecordsOf(2);
+				const QualityPattern::Record* valid = Find(recs, 103);
+				Assert::IsNotNull(valid);
+				Assert::IsTrue((valid->validityBits & QualityPattern::kValidRole) != 0);
+				StandInRegistry reg2;
+				TdV2::FrameRoleInputFromView(QualityPattern::Read(valid, false), &reg2);
+				Assert::IsFalse(reg2.IsActive(StandInKind::P15FramePattern));
+			}
+
 			TEST_METHOD(DetectorCountersMapOntoTheTdLedgerOncePerChange)
 			{
 				QualityPattern::FrameRoleDetector det(2);
