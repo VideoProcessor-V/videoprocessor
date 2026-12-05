@@ -444,10 +444,7 @@ namespace ComposedVectorsTest
 		}
 		TEST_METHOD(FallbackDecisionRoundTrips)
 		{
-			Assert::IsFalse(FallbackCatalog::ComposedVectors(false, "").engaged);
-			const FallbackCatalog::Decision d = FallbackCatalog::ComposedVectors(true, "composed vectors reach 3 of 8");
-			Assert::IsTrue(d.engaged);
-			Assert::IsTrue(d.reason.find("3 of 8") != std::string::npos);
+			// CF-D B: the "composed vectors" catalog row was removed (no production caller); the product entry stays.
 			Assert::IsNotNull(FallbackCatalog::FindProductEntry("product.composed_vectors"));
 		}
 		TEST_METHOD(BudgetRefusalIsVisible)

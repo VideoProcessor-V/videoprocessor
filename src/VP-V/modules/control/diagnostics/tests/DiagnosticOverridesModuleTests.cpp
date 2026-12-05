@@ -8,7 +8,11 @@
 #endif
 #include "CppUnitTest.h"
 
+#include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/FallbackPlainText.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticOverridesModule.h>
+
+#include <algorithm>
 
 #include <string>
 #include <vector>
@@ -47,6 +51,33 @@ namespace DiagnosticOverridesModuleTest
 			Vpv::Diagnostics::DiagnosticOverridesModule real;
 			real.OnStatus(ctx, RE::StatusKind::Fallbacks, hostLines, nullptr, nullptr);
 			Assert::IsTrue(hostLines.empty(), L"default provider stays silent inside test harness");
+		}
+
+		// CF-D B (ADDENDUM 1): the module's Fallbacks row IS the catalog's "diagnostic override" decision (id + reason),
+		// so the id is a live catalog id with its own one-time-notice sentence. The text is unchanged from 953515e85, so
+		// this is a guard of the wiring; the red for the dead row is tools/test_fallback_catalog_callers.py.
+		TEST_METHOD(FallbacksRowIsTheCatalogDecisionAndReleasesWithoutOverrides)
+		{
+			namespace RE = RendererExtension;
+			const std::vector<std::string> names{ "VP_DISABLE_AVX2" };
+			Vpv::Diagnostics::DiagnosticOverridesModule shown([names] { return names; });
+			RE::Context ctx;
+			std::vector<std::string> lines;
+			shown.OnStatus(ctx, RE::StatusKind::Fallbacks, lines, nullptr, nullptr);
+			const FallbackCatalog::Decision d = FallbackCatalog::DiagnosticOverrides(names);
+			Assert::IsTrue(d.engaged, L"an override set: engaged");
+			Assert::AreEqual<size_t>(1, lines.size());
+			Assert::AreEqual(d.id + " " + d.reason, lines[0], L"the row is the catalog decision");
+			const std::vector<std::string> ids = FallbackCatalog::AllIds();
+			Assert::IsTrue(std::find(ids.begin(), ids.end(), d.id) != ids.end(), L"a live catalog id");
+			Assert::IsFalse(std::string(FallbackPlainText::Sentence(d.id)).empty(), L"the one-time notice has its sentence");
+
+			// Negative control: no override set -> the decision is released and the module adds no row.
+			Vpv::Diagnostics::DiagnosticOverridesModule none([] { return std::vector<std::string>(); });
+			std::vector<std::string> empty;
+			none.OnStatus(ctx, RE::StatusKind::Fallbacks, empty, nullptr, nullptr);
+			Assert::IsFalse(FallbackCatalog::DiagnosticOverrides({}).engaged);
+			Assert::IsTrue(empty.empty(), L"released: no row");
 		}
 	};
 }
