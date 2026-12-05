@@ -12,10 +12,10 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Count | Value |
 |---|---|
 | Modules | 50 |
-| Documented rows | 449 |
-| VP-V keys in code (outside Bill's schema lists) | 443 |
-| of which documented | 443 |
-| of which undocumented (appendix A) | 0 |
+| Documented rows | 450 |
+| VP-V keys in code (outside Bill's schema lists) | 446 |
+| of which documented | 444 |
+| of which undocumented (appendix A) | 2 |
 | Documented keys with no code entry (appendix B) | 0 |
 
 ## Modules index
@@ -33,14 +33,14 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Input | `input.source_analysis.picture.shared.picture_rect` | draft | [README](../../src/VP-V/modules/input/source_analysis/picture/shared/README.md) | 0 | 0 | 0/0 |
 | Input | `input.source_analysis.events.shared.cut_fade_judge` | draft | [README](../../src/VP-V/modules/input/source_analysis/events/shared/README.md) | 0 | 0 | 0/0 |
 | Input | `input.source_analysis.identity.shared.source_quality` | draft | [README](../../src/VP-V/modules/input/source_analysis/identity/shared/README.md) | 0 | 0 | 0/0 |
-| Motion | `motion.estimation` | built | [README](../../src/VP-V/modules/motion/estimation/README.md) | 56 | 33 | 31/33 |
+| Motion | `motion.estimation` | built | [README](../../src/VP-V/modules/motion/estimation/README.md) | 57 | 34 | 32/34 |
 | Motion | `motion.vector_delivery` | partial | [README](../../src/VP-V/modules/motion/vector_delivery/README.md) | 0 | 9 | 0/9 |
 | Motion | `motion.consumers` | built | [README](../../src/VP-V/modules/motion/consumers/README.md) | 33 | 35 | 28/35 |
 | Repair | `repair.encoding` | placeholder | [README](../../src/VP-V/modules/repair/encoding/README.md) | 0 | 1 | 0/1 |
+| Repair | `repair.temporal_detail` | placeholder | [README](../../src/VP-V/modules/repair/temporal_detail/README.md) | 22 | 22 | 22/22 |
 | Repair | `repair.deband` | built | [README](../../src/VP-V/modules/repair/deband/README.md) | 5 | 7 | 5/7 |
 | Repair | `repair.grain_split` | draft | [README](../../src/VP-V/modules/repair/grain_split/README.md) | 0 | 0 | 0/0 |
 | Repair | `repair.grain_split.shared.band_from_base` | draft | [README](../../src/VP-V/modules/repair/grain_split/shared/README.md) | 0 | 0 | 0/0 |
-| Repair | `repair.temporal_detail` | draft | [README](../../src/VP-V/modules/repair/temporal_detail/README.md) | 22 | 22 | 22/22 |
 | Repair | `repair.texture_restore` | built | [README](../../src/VP-V/modules/repair/texture_restore/README.md) | 6 | 6 | 6/6 |
 | Repair | `repair.temporal_detail.products` | draft | [README](../../src/VP-V/modules/repair/temporal_detail/products/README.md) | 1 | 0 | 0/0 |
 | Repair | `repair.temporal_detail.shared` | draft | [README](../../src/VP-V/modules/repair/temporal_detail/shared/README.md) | 0 | 0 | 0/0 |
@@ -130,7 +130,7 @@ Modules: `input.capture`, `input.signal`, `input.queue_timing`, `input.source_an
 | `target_latency_ms` | `input.queue_timing` | queue profile (queue.<name>) | int | 0 - 1000 (0 = off) | 250 ms standard on VP-V when unset (Off on Original) |  | VP-V page > Input > Queue target and low latency (DIV-D-10; off on the Original pathway) | n/a (VP-only): unchanged by the Original pathway | The queue target as a time (ms): VP turns it into target frames for each source rate so the delay (and the audio offset) stays about the same at 24p, 30p and 60p; one total delay; standard 250 ms (VP-V default), AVR-safe 200 ms (4/5 of the standard) for AVRs that cap audio delay at 200 ms; an explicit 0 is Off; a non-default queue with its own target_frames, and the low-latency path, keep it off | same on all (not tiered) |
 | `timing_continuity_fixes` | `input.queue_timing` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | on | on | VP-V > Proposed retirement > Proven fixes (all on by default) | Original pathway sets `off` (ADR-0019) | A capture timestamp break is a gap, the dequeue checks a pair's times, the film clock re-bases on a signal-rate change and the timeline holds the last measured display rate; off = the earlier behaviour. proposed for retirement (group A) | same on all (not tiered) |
 | `use_frame_queue` | `input.queue_timing` | general (startup) | bool | true, false | true |  | Config > General page > General behavior > Use the frame queue | Bill has the main-window use-queue check only; the key saves its start state | The renderer's frame queue at start (the main window's use-queue check); on is the normal setting. | not tiered |
-| `vpv.skeleton.face_detect` | `input.source_analysis.face` | [vpv.skeleton] | enum | off, on | off |  | VP-V > Developer > Pipeline & Diagnostics | off (forced; nothing registered) | `product.face_mask` ("Faces: not detected (<reason>)": runtime / model / DirectML device missing, run failed, frame not reached or evicted; stopping); Ctrl+I `faces:` line while on; invalid value: `skeleton_settings` | same on all (default off until measured) |
+| `vpv.skeleton.face_detect` | `input.source_analysis.face` | [vpv.skeleton] | enum | off, on | off |  | VP-V > Developer > Pipeline & Diagnostics | off (forced; nothing registered) | `product.face_mask` ("Faces: not detected (<reason>)": runtime / model / DirectML device missing, run failed, frame not reached or evicted; stopping); `skeleton status` / Ctrl+Alt+D `faces:` line while on; invalid value: `skeleton_settings` | same on all (default off until measured) |
 
 ## Motion
 
@@ -183,6 +183,7 @@ Modules: `motion.estimation`, `motion.vector_delivery`, `motion.consumers`.
 | `dejudder_verify` | `motion.estimation` | profile (`vprenderer.<profile>`, input group) | bool | on, off | off |  | VP-V > Developer > Motion estimator (measured, leave alone) | not forced; unused while the Original pathway runs no VP motion estimate | none of its own (retirement candidate D) | same on all |
 | `dejudder_verify_share` | `motion.estimation` | profile (`vprenderer.<profile>`, input group) | float | 0.02 .. 1.0 | 0.2 |  | VP-V > Developer > Motion estimator (measured, leave alone) | not forced; unused while the Original pathway runs no VP motion estimate | none of its own (retirement candidate D) | same on all |
 | `dejudder_warp_stage` | `motion.consumers` | profile ([vprenderer.Default] and matching profiles) | enum | rendered, source | rendered |  | VP-V > Proposed retirement > Experiments that lost, and superseded switches | n/a (VP-only): unchanged by the Original pathway | What the de-judder's extra pictures warp: A's rendered picture, or a warped source. proposed for retirement (group B) | same on all (not tiered) |
+| `fast_object_storm_ceiling` | `motion.estimation` | profile (`vprenderer.<profile>`, input group) | int | 1 - 32 | 4 | 4 | VP-V > Motion > Advanced > Fast objects | n/a (VP-only): unchanged by the Original pathway | Strong compact bright blobs above which a scene counts as a clutter storm and does not wake or hold the fast-object tracker; each veto is counted as `storm` in the fast-object diagnostics. The tracker is parked (not wired to the picture), so the value reaches `FastObjects::Config::stormCeiling` only when it is wired | same on all |
 | `intent_ease_s` | `motion.consumers` | profile ([vprenderer.Default] and matching profiles) | float | 0.0 - 5.0 | 1.5 | 1.5 | VP-V > Motion > Advanced > Per-shot easing: tuning | n/a (VP-only): unchanged by the Original pathway | The fade model shared by motion intent and black protection: seconds over which an intent change eases in (0 = instant at the cut) | same on all (not tiered) |
 | `intent_motion` | `motion.consumers` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | off | off | VP-V > Motion > Main > Per-shot easing | Original pathway sets `off` (ADR-0019) | Motion intent (experimental): scales the de-judder strength DOWN per shot (a multiplier in [intent_motion_min, 1], never up), decided per shot and applied at cuts. status line: motion consumers: <warp failed | same on all (not tiered) |
 | `intent_motion_min` | `motion.consumers` | profile ([vprenderer.Default] and matching profiles) | float | 0.0 - 1.0 | 0.5 | 0.5 | VP-V > Motion > Advanced > Per-shot easing: tuning | n/a (VP-only): unchanged by the Original pathway | The lowest multiplier motion intent may apply to the de-judder strength | same on all (not tiered) |
@@ -230,7 +231,7 @@ Modules: `motion.estimation`, `motion.vector_delivery`, `motion.consumers`.
 
 ## Repair
 
-Modules: `repair.encoding`, `repair.deband`, `repair.grain_split`, `repair.grain_split.shared.band_from_base`, `repair.temporal_detail`, `repair.texture_restore`, `repair.temporal_detail.products`, `repair.temporal_detail.shared`.
+Modules: `repair.encoding`, `repair.temporal_detail`, `repair.deband`, `repair.grain_split`, `repair.grain_split.shared.band_from_base`, `repair.texture_restore`, `repair.temporal_detail.products`, `repair.temporal_detail.shared`.
 
 | Key | Module | Section | Type | Range / values | Default | Golden default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -521,7 +522,7 @@ Modules: `output.calibration_lut`, `output.dither`, `output.presentation`.
 | `calibration.transcript_folder` | `output.calibration_lut` | [calibration] | string | folder path, or empty | empty (<vp>\luts\calibration\transcripts) |  | Config > Calibration page > Dynamic Drive, room light and HDR runs > Transcript folder | n/a (VP-only); a plain application section, not a renderer setting, so the Original pathway does not change it | Where transcripts are saved when record_transcripts is on. | not tiered |
 | `calibration.verify_after` | `output.calibration_lut` | [calibration] | bool | true, false | true |  | Config > Calibration page > Target and LUT > Verify through the new LUT | n/a (VP-only); a plain application section, not a renderer setting, so the Original pathway does not change it | Measures about 60 patches through the new LUT after building it. | not tiered |
 | `calibration.warmup_minutes` | `output.calibration_lut` | [calibration] | int | 0 to 180 | 30 |  | Config > Calibration page > Display and patches > Warm-up | n/a (VP-only); a plain application section, not a renderer setting, so the Original pathway does not change it | Display warm-up before measuring; the wizard can skip it; 0 = none. | not tiered |
-| `calibration_lut_stage` | `output.calibration_lut` | [vpv] (global; also read from the profile) | enum | libplacebo, vp, auto | auto |  | VP-V > Output > Advanced > Calibration 3D LUT placement (stored in [vpv]) | Original pathway sets `libplacebo` (ADR-0019) | Where the calibration LUT runs: libplacebo = its target LUT, before VP's output hooks; vp = VP's last colour hook, after Dynamic Drive (R1); auto = vp while the Dolby Vision trims or appearance run (they must act before the LUT), else libplacebo | same on all (not tiered) |
+| `calibration_lut_stage` | `output.calibration_lut` | [vpv] (global; also read from the profile) | enum | libplacebo, vp, auto | auto |  | VP-V > Output > Advanced > Calibration 3D LUT placement (stored in [vpv]) | Original pathway sets `libplacebo` (ADR-0019) | Where the calibration LUT runs: libplacebo = its target LUT, before VP's output hooks; vp = VP's last colour hook, after Dynamic Drive (R1); auto = vp while the Dolby Vision trims or appearance run (they must act before the LUT), or while Dynamic Drive measures (the LED sees target light, not LUT codes), else libplacebo | same on all (not tiered) |
 | `dejudder_gate` | `output.presentation` | profile ([vprenderer.Default] and matching profiles) | enum | auto, period, refresh | auto | auto | VP-V > Motion > Advanced > Render ahead: tuning | n/a (VP-only): unchanged by the Original pathway | Which time the de-judder's GPU budget gate counts per frame: auto = per source period with render_ahead, else per display refresh | same on all (not tiered) |
 | `dither_grain_tolerance_scale` | `output.dither` | profile ([vprenderer.Default] and matching profiles) | float | 1.0 - 8.0 | 3 | 3 | VP-V > Output > Advanced > Temporal dither: tuning | n/a (VP-only): unchanged by the Original pathway | The sigma-delta's motion-match tolerance is multiplied by this on grain (1 = off), keeping the averaging alive on grain | same on all (not tiered) |
 | `dither_need` | `output.dither` | [vpv] (global; also read from the profile) | enum | off, auto (case-insensitive; other values give an error and off) | off | off | VP-V > Output > Main > Adaptive dither where banding shows (Q9) | Original pathway sets `off` (ApplyOriginal), and the seam (`DitherNeedSeam.h` Evaluate) returns at once on the Original pathway, so it never runs there | host seam `DitherNeedSeam::Stage` (below): auto adds extra sigma-delta amplitude only in banding-prone blocks where a link step is visible; a missing or stale product is a visible counted fallback; off = byte-identical. | not tiered |
@@ -620,7 +621,8 @@ the defaults golden and `vpv-tiers.json`; they are not documentation.
 
 | Key | Module hint (manifest) | Golden default | VpvSection hint | Found in |
 |---|---|---|---|---|
-| (none) | | | | |
+| `motion_estimate_ahead_spare` | unassigned | auto |  | VpvSchemaKeys.h |
+| `rpc_sidecar_allow_lan` | unassigned |  |  | VpvGuiHost.cpp, VpvSchemaKeys.h |
 
 ## Appendix B: documented keys with no entry in code
 

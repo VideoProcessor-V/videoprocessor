@@ -10,7 +10,7 @@ Counts: R 30, X 3, N 1, NP 35.
 |---|---|---|---|---|---|
 | **P0** p0_rebase_decision | - | RebaseOwnerFills.cpp | (no inputs) | - | |
 | **P1** p1_half_luma | L-B4 | LaneCpuProducts.h<br>P1CpuFill.cpp<br>P1GpuFill.cpp | (no inputs) | - | |
-| **P2** p2_vector_pair (variants, no-OFA P2m) | L-B4 | MotionAheadProducer.cpp<br>P2CpuForm.h | P1 lag0,1 | X | recompute: MotionAheadProducer.cpp:241; MotionAheadProducer.cpp:1483; MotionAheadProducer.cpp:1617 |
+| **P2** p2_vector_pair (variants, no-OFA P2m) | L-B4 | MotionAheadProducer.cpp<br>P2CpuForm.h | P1 lag0,1 | X | recompute: MotionAheadProducer.cpp:241; MotionAheadProducer.cpp:1505; MotionAheadProducer.cpp:1639 |
 | **P2m** p2m_matcher_pair | L-B4 | DejudderWarp.cpp | P1 lag0,1 | X | recompute: DejudderWarp.cpp:2697; DejudderWarp.cpp:2728; DejudderWarp.cpp:2731 / flag NotYetConsumed: C9 |
 | **P3** p3_analysis_field | L-B4 | DejudderWarp.cpp<br>P3FieldFill.h | P1 lag0,1 | X | recompute: DejudderWarp.cpp:2697; DejudderWarp.cpp:2728; DejudderWarp.cpp:2731 / flag NotYetConsumed: C9 |
 |  |  |  | P2 | R | DejudderWarp.cpp:3838; DejudderWarp.cpp:3839 / hand-off, not an Acquire: the engine P2 pair arrives as externalFlow (MotionWarp::SetExternalFlow) and is uploaded in OpticalFlowSearch; type-token match, recorded as a ProductFlags ViewIsActual (C3); flag ViewIsActual: C3 |
@@ -19,16 +19,16 @@ Counts: R 30, X 3, N 1, NP 35.
 | **P6** p6_entrance_ahead | - | RebaseOwnerFills.cpp | P0 | R | RebaseOwnerFills.cpp:447 |
 |  |  |  | P3 | R | RebaseOwnerFills.cpp:465 |
 | **P7** p7_camera_fit | L-B6 | CameraExtension.cpp<br>CameraFitWorker.cpp<br>CameraLinkCore.cpp<br>PairGlobalFill.h | P4 | R | CameraExtension.cpp:201; CameraExtension.cpp:208 / scene product = U7 on two P4 records acquired through the memo (SkeletonModule::SceneOf) |
-|  |  |  | P2 (undeclared) | R | PairGlobalFill.h:241; PairGlobalFill.h:426 / undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView) |
+|  |  |  | P2 (undeclared) | X | outside-acquire: CameraExtension.cpp:270; CameraExtension.cpp:550; CameraExtension.cpp:724 / undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView) |
 | **P8** p8_camera_labels | L-B6 | CameraLabelFill.cpp | P7 | R | CameraLabelFill.cpp:42; CameraLabelFill.cpp:95 / the record (with its blocks) is decoded from the P7 slot (CameraLabelFill::ReadP7Record -> CameraLink::ReadP7Slot); no ICameraLink record call, no pool |
 |  |  |  | P7f | R | CameraLabelFill.cpp:43; CameraLabelFill.cpp:69 |
 | **P9** p9_camera_smoothed (variants, short-queue P7) | L-B4 | CameraSmoother.cpp | P7 lead2 | R | CameraSmoother.cpp:398 |
 | **P10** grain.split | L-B2 | SkeletonGpuDispatcher.cpp<br>LaneGpuProducts.cpp<br>GrainSplitVariantOwner.h | P4 | R | SkeletonGpuDispatcher.cpp:970; SkeletonGpuDispatcher.cpp:1094 / shared dispatcher read; its picture feeds the ownsTap (P10) tap build |
 |  |  |  | P13 | R | GrainSplitVariantOwner.h:284; GrainSplitVariantOwner.h:336 / INTERIM (interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)); flag ViewIsActual: C9b |
 | **P10c** grain.split.chroma | L-B2 | GrainSplitVariantOwner.h | P13 | R | GrainSplitVariantOwner.h:284; GrainSplitVariantOwner.h:336 |
-| **P11** region_block_stats | L-B5 | SkeletonGpuDispatcher.cpp<br>LaneGpuRegionKernel.cpp<br>LaneGpuJobs.h<br>P11CropFill.h | P10 | R | LaneGpuRegionKernel.cpp:586; P11CropFill.h:183 |
+| **P11** region_block_stats | L-B5 | SkeletonGpuDispatcher.cpp<br>LaneGpuRegionKernel.cpp<br>LaneGpuJobs.h<br>P11CropFill.h | P10 | R | LaneGpuRegionKernel.cpp:586; P11CropFill.h:184 |
 |  |  |  | P4 | R | LaneGpuRegionKernel.cpp:652 / P4 reaches the kernel as c.picture, set by the shared dispatcher (generic read, not per product) |
-|  |  |  | P13 | R | P11CropFill.h:151 / INTERIM (interim: the P11 crop owner (regions/P11CropFill.h) Acquires the P13 source-ring view, but the plane-lane P10/P11 GPU passes still read the tap plane, not that view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)) |
+|  |  |  | P13 | R | P11CropFill.h:152 / INTERIM (interim: the P11 crop owner (regions/P11CropFill.h) Acquires the P13 source-ring view, but the plane-lane P10/P11 GPU passes still read the tap plane, not that view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)) |
 | **P12** p12_light_level | L-B5 | LaneGpuLightKernel.cpp<br>P12CropFill.h | P11 | R | LaneGpuLightKernel.cpp:212; P12CropFill.h:122 |
 |  |  |  | P4 | R | LaneGpuLightKernel.cpp:230 |
 | **P13** p13_source_ring | - | SourcePlanes.h | (no inputs) | - | |
@@ -55,8 +55,8 @@ Counts: R 30, X 3, N 1, NP 35.
 |  |  |  | P7 lag1 | R | FocusMapFill.h:251 |
 | **edge_map** edge_map | L-B5 | EdgeMapFill.h | P13 | R | EdgeMapFill.h:114; EdgeMapFill.h:187 |
 | **face.mask** face.mask | - | FaceMaskFill.h | (no inputs) | - | |
-| **P10g** grain.level | L-B2 | GrainLevelGpu.h | P10 | R | GrainLevelGpu.h:322 |
-|  |  |  | P13 | R | GrainLevelGpu.h:283 |
+| **P10g** grain.level | L-B2 | GrainLevelGpu.h | P10 | R | GrainLevelGpu.h:339 |
+|  |  |  | P13 | R | GrainLevelGpu.h:300 |
 | **P7g** p7g_camera_guide | L-B6 | GuideLaneJob.cpp<br>GuidanceScheduler.cpp<br>GuidanceContext.h<br>CameraExtension.cpp | P7 | R | GuideLaneJob.cpp:16; GuideLaneJob.cpp:17 / camera(N) and its on-time verdict come from the P7 slot (CameraLink::ReadP7Slot / OnTimeVerdictOfSlot): GuidanceScheduler JudgeSlot / ReadP7Reason, GuideLaneJob::OnFitDone, the GuidanceContext.h provider |
 |  |  |  | P4 | R | CameraExtension.cpp:201; CameraExtension.cpp:208 / P4 scene facts through the scene product (SceneGroupOf on the render thread, AcquireScene on the camera worker; MUST-9) |
 | **P16** coding_evidence | L-B5 | CodingEvidence.cpp<br>SkeletonModule.cpp | P10 | R | SkeletonModule.cpp:2902 |

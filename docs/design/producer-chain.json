@@ -83,12 +83,12 @@
       ],
       [
        "motion/estimation/MotionAheadProducer.cpp",
-       1483,
+       1505,
        "if (!LumaAtTarget(job.sequence, job.luma, lumaBuffer, halfW, halfH, \"motion_ahead\"))"
       ],
       [
        "motion/estimation/MotionAheadProducer.cpp",
-       1617,
+       1639,
        "bool Producer::LumaAtTarget(uint64_t sequence, const VpvAnalysisLumaSource& luma, std::vector<uint8_t>& buffer"
       ]
      ],
@@ -396,20 +396,25 @@
      ],
      "leads": [],
      "declared": false,
-     "status": "R",
+     "status": "X",
      "evidence": [
       [
-       "motion/estimation/global_model/PairGlobalFill.h",
-       241,
-       "const VpSkeleton::AcquireResult p2 = memo->Acquire(VpSkeleton::kP2VectorPair, seq, VpSkeleton::AcquireForm::Cp"
+       "motion/estimation/global_model/link/CameraExtension.cpp",
+       270,
+       "if (!engine.CameraFlowOf(seq, v))"
       ],
       [
-       "motion/estimation/global_model/PairGlobalFill.h",
-       426,
-       "const VpSkeleton::AcquireResult p2 = memo.Acquire(VpSkeleton::kP2VectorPair, req.seq, VpSkeleton::AcquireForm:"
+       "motion/estimation/global_model/link/CameraExtension.cpp",
+       550,
+       "if (!engine->CameraSeedFieldOf(latest, sf) || sf.sourceGridW <= 0 || sf.sourceGridH <= 0)"
+      ],
+      [
+       "motion/estimation/global_model/link/CameraExtension.cpp",
+       724,
+       "if (engine->CameraSeedFieldOf(s, sf))"
       ]
      ],
-     "kind": "",
+     "kind": "outside-acquire",
      "note": "undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView)",
      "interim": ""
     }
@@ -675,7 +680,7 @@
       ],
       [
        "input/source_analysis/regions/P11CropFill.h",
-       183,
+       184,
        "const VpSkeleton::AcquireResult split = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireF"
       ]
      ],
@@ -713,7 +718,7 @@
      "evidence": [
       [
        "input/source_analysis/regions/P11CropFill.h",
-       151,
+       152,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ]
      ],
@@ -1370,7 +1375,7 @@
      "evidence": [
       [
        "repair/grain_split/GrainLevelGpu.h",
-       322,
+       339,
        "const VpSkeleton::AcquireResult split = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireF"
       ]
      ],
@@ -1389,7 +1394,7 @@
      "evidence": [
       [
        "repair/grain_split/GrainLevelGpu.h",
-       283,
+       300,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ]
      ],
