@@ -29,6 +29,7 @@ namespace FallbackPlainText
 			{ "source resolution held", "An unusual source size was found; the picture keeps its native size instead of re-scaling" },
 			{ "retired setting value", "A saved setting used a choice that was removed, so its default is used; open Config and save to update the file" },
 			{ "source geometry detect", "Some source sizes named in the detection setting are unknown and were ignored" },
+			{ "abr_quality_drop", "The streaming player switched to a lower-quality stream; restarting playback may bring full quality back" },
 			{ "re-base warm-up", "A resolution change is waiting for its shaders; the picture stays as it was" },
 			{ "detail pulse", "The detail stabiliser was skipped for this frame" },
 			{ "detail pulse scene judge", "Detail pulse scene detection fell back to basic frame comparison" },

@@ -1087,6 +1087,7 @@ namespace FallbackCatalog
 	std::vector<std::string> AllIds()
 	{
 		static const char* const kIds[] = {
+			"abr_quality_drop",   // FP2: identity/AbrNoticeRelay.h (AbrNoticeId)
 			"ambient_adapt: replaced by appearance",
 			"analysis_lane",
 			"analysis_lane_determinism",

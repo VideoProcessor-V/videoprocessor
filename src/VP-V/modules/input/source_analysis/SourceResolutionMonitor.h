@@ -341,6 +341,8 @@ namespace SourceResolutionMonitor
 		// resync, still in flight) is dropped instead of being analysed into the new source's evidence.
 		void SetStreamKey(uint64_t key);
 		uint64_t StreamKey() const { return streamKey.load(std::memory_order_acquire); }
+		// FP2: moves at every Discontinuity() (a resync FULL, a source change, the Original pathway): the ABR notice relay releases on it.
+		uint64_t DiscontinuityEpoch() const { return discontinuityEpoch.load(std::memory_order_acquire); }
 		// Copies and jobs dropped that way (diagnostics, tests).
 		unsigned long long StaleJobsDropped() const { return staleJobsDropped.load(std::memory_order_relaxed); }
 		Snapshot Read() const;
@@ -428,6 +430,11 @@ namespace SourceResolutionMonitor
 		// with SID-5 (README Settings rows, plumbing pending).
 		void SetSourceIdSafetyRules(bool on);
 		void SetSourceIdLatchAbrTrigger(bool on);
+		// FP2: what was last set through the two setters above and SetSourceIdNotice (the key applier's idempotence check; defaults = the
+		// estimator's own defaults: safety rules off, ABR re-latch off, notice on).
+		bool SourceIdSafetyRulesSet() const { return sourceIdSafetyRulesSet.load(std::memory_order_acquire); }
+		bool SourceIdLatchAbrTriggerSet() const { return sourceIdAbrTriggerSet.load(std::memory_order_acquire); }
+		bool SourceIdNoticeEnabled() const { return sourceIdNotice.load(std::memory_order_acquire); }
 		// Stage S2 opt-in forwarders (all default OFF; zero behavior change until explicitly enabled):
 		void SetChainJointLatch(const SourceIdentity::Chain::JointLatchSettings& s);
 		void SetChainStepMark(const SourceIdentity::Chain::StepMarkSettings& s);
@@ -844,6 +851,8 @@ namespace SourceResolutionMonitor
 		std::atomic<bool> originalPathway{ false };
 		void ApplySourceIdMode();
 		std::atomic<bool> sourceIdNotice{ true };
+		std::atomic<bool> sourceIdSafetyRulesSet{ false };   // FP2: last value passed to SetSourceIdSafetyRules
+		std::atomic<bool> sourceIdAbrTriggerSet{ false };    // FP2: last value passed to SetSourceIdLatchAbrTrigger
 		std::atomic<bool> sourceIdNoticeDirty{ false };
 		std::atomic<bool> sourceIdResetPending{ false };
 		std::atomic<unsigned long long> sourceIdEvents{ 0 };

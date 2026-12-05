@@ -71,6 +71,7 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	frameAnalysis.Owner(this).Configure(settings.frameAnalysisStore && !settings.pipelineOriginalPathway,
 		VpFrameAnalysis::Host::FullLumaReaders(pipelineSlots, settings.opticalFlow, settings.motionAheadFrames, settings.sourceResolution == "auto"));
 	if (vpv.sourceAnalysis.sourceMonitor.SetGeometryDetect(settings.sourceGeometryDetect)) SyncFallback(vpv.sourceAnalysis.sourceMonitor.GeometryDetectFallback());
+	SourceIdentity::ApplySourceIdKeys(vpv.sourceAnalysis.sourceMonitor, SourceIdentity::SourceIdKeysFrom(settings));   // FP2: the Source-ID keys
 	if (settings.sourceResolution != "auto") {
 		SyncFallback(FallbackCatalog::SourceResolutionHeld(std::string()));
 		vpv.sourceAnalysis.sourceMonitor.ForgetConventionHold();

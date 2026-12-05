@@ -91,6 +91,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 			vpv.sourceAnalysis.sourceMonitorDvLogged = true;
 		}
 	}
+	vpv.sourceAnalysis.abrNotice.PollSync(vpv.sourceAnalysis.sourceMonitor, [this](const FallbackCatalog::Decision& d) { SyncFallback(d); });   // FP2
 	double wanted = 1.0, wantedX = 1.0;
 	vpv.sourceAnalysis.sourceMonitor.SetSelection(vpvSettings.sourceResolution);
 	vpv.sourceAnalysis.sourceMonitor.SetTextGuard(vpvSettings.sourceResolutionTextGuard);
@@ -493,6 +494,7 @@ void VpvHostAccess::ImplState::ResetEntrancePlan()
 		vpv.sourceAnalysis.sourceMonitor.Discontinuity("original pathway");
 		vpv.sourceAnalysis.sourceMonitorSequence = 0;
 	}
+	vpv.sourceAnalysis.abrNotice.ReleaseSync([this](const FallbackCatalog::Decision& d) { SyncFallback(d); });   // FP2: the ABR notice
 	rebaseFactor = rebaseFactorX = 1.0;
 	rebaseFade = 1.0;
 	debandThreshold = 0.0;

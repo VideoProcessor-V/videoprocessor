@@ -13,6 +13,7 @@
 #include <VP-V/modules/input/source_analysis/SceneDetector12.h>
 #include <VP-V/modules/input/source_analysis/events/shared/BillSceneFromU7.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
+#include <VP-V/modules/input/source_analysis/identity/SourceIdKeys.h>
 
 #include <atomic>
 #include <cstdint>
@@ -22,6 +23,7 @@ namespace Vpv
 	struct SourceAnalysisState
 	{
 		SourceResolutionMonitor::Monitor sourceMonitor;
+		SourceIdentity::AbrNoticeSite abrNotice;   // FP2: the ABR notice relay + serial (identity/SourceIdKeys.h)
 		uint64_t sourceMonitorSequence = 0;
 		bool sourceMonitorHistorySet = false;
 		bool sourceMonitorDvLogged = false;

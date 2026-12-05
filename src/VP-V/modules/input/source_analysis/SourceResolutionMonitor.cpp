@@ -1212,8 +1212,16 @@ if (tile < int(tiles) && g.y < ts) {
 		if (chainEnabled.load(std::memory_order_acquire)) chainEst->SetStreamKey(key);
 	}
 
-	void Monitor::SetSourceIdSafetyRules(bool on) { chainEst->SetSafetyRules(on); }
-	void Monitor::SetSourceIdLatchAbrTrigger(bool on) { chainEst->SetLatchAbrStepTrigger(on); }
+	void Monitor::SetSourceIdSafetyRules(bool on)
+	{
+		sourceIdSafetyRulesSet.store(on, std::memory_order_release);
+		chainEst->SetSafetyRules(on);
+	}
+	void Monitor::SetSourceIdLatchAbrTrigger(bool on)
+	{
+		sourceIdAbrTriggerSet.store(on, std::memory_order_release);
+		chainEst->SetLatchAbrStepTrigger(on);
+	}
 	void Monitor::SetChainJointLatch(const SourceIdentity::Chain::JointLatchSettings& s) { chainEst->SetJointLatchSettings(s); }
 	void Monitor::SetChainStepMark(const SourceIdentity::Chain::StepMarkSettings& s) { chainEst->SetStepMarkSettings(s); }
 	void Monitor::SetChainConventionProposals(bool on) { chainEst->SetConventionDrivenProposals(on); }

@@ -5,6 +5,7 @@
 
 #include <DebugLog.h>
 #include <VP-V/core/GpuAttributionPl.h>
+#include <VP-V/modules/input/source_analysis/identity/SourceIdKeys.h>
 #include <VP-V/modules/output/presentation/RepeatReuseGlue.h>
 
 #include <algorithm>
@@ -153,6 +154,8 @@ namespace Vpv
 			// Stage 12: the source's effective resolution, bitrate quality and bit depth.
 			descriptions.push_back(SourceResolutionMonitor::Describe(h.sourceMonitor.Read(), h.sourceMonitor.AutoRatio(),
 				h.activeSettings.sourceResolution == "auto"));
+			// FP2: with source identity shadow / on, its own line (and the debug override, when it holds the mode).
+			SourceIdentity::AppendSourceIdStatus(h.sourceMonitor, descriptions);
 			if (h.activeSettings.debandVp != "off" && !h.debandLogged.empty())
 			{
 				std::string line = h.debandLogged;
