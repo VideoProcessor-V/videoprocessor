@@ -181,6 +181,8 @@ namespace VpMotion
 	{
 		// The producer runs while the de-judder does, with optical flow on, outside low latency and with a
 		// depth set; it stops otherwise (the matcher covers all).
+		laneDejudderPresent_ = in.dejudderPresent;   // CFA-3B: the slot's matcher facts (MatcherRunsForSlot)
+		laneDejudderAcquiring_ = in.dejudderEstimating || in.dejudderCanEngage;
 		ProducerPlan::LifecycleInput life;
 		life.lowLatency = in.lowLatency->load(std::memory_order_acquire);
 		life.opticalFlow = in.opticalFlow;
@@ -2534,13 +2536,14 @@ namespace VpMotion
 		return out->Valid();
 	}
 
-	LaneAhead::Input VectorEngine::LaneAheadFactsNow(const std::string& key)
+	LaneAhead::Input VectorEngine::LaneAheadFactsNow(const std::string& key, bool originalPathway)
 	{
 		LaneAhead::Input in;
 		in.key = LaneAhead::SpareKey::Auto;
 		LaneAhead::ParseKey(key.c_str(), in.key);
 		in.lowLatency = motionLowLatency;
-		in.matcherActive = vectorDemand.estimate;
+		in.matcherActive = LaneAhead::MatcherRunsForSlot(laneDejudderPresent_, laneDejudderAcquiring_, vectorDemand.estimate, motionLowLatency,
+			queueAheadCapacity.load(std::memory_order_acquire), originalPathway);
 		const std::shared_ptr<MotionAhead::Producer> producer = LoopProducer();
 		in.producerRunning = producer && producer->Running();
 		const VpSkeleton::QueueWindowBoard* board = queueBoard_.load(std::memory_order_acquire);
@@ -2562,7 +2565,7 @@ namespace VpMotion
 		VpSkeleton::QueueWindow w;
 		const VpSkeleton::QueueWindowBoard* board = queueBoard_.load(std::memory_order_acquire);
 		const uint64_t frame = board != nullptr && board->Read(&w) ? w.current : 0u;
-		UpdateLaneAhead(LaneAheadFactsNow(key), frame, originalPathway);
+		UpdateLaneAhead(LaneAheadFactsNow(key, originalPathway), frame, originalPathway);
 	}
 
 	void VectorEngine::SyncLaneAheadRaise(LaneAhead::LaneAheadState& s, bool want)

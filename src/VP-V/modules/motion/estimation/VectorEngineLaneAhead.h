@@ -31,6 +31,17 @@ using EstimateFn = std::function<double(const EntryKey&, int, const VpSkeleton::
 // The queued pair that starts at frame `from` (0 = the render frame's next), stamped with the current epoch; false = none queued.
 using PairFn = std::function<bool(uint64_t from, EntryKey* out)>;
 
+// Whether the matcher runs for the slot (R8-M5): the de-judder's matcher exists and its policy is engaged or acquiring (the facts
+// RunDejudderEstimate runs under), outside the low-latency path without a queue ahead and outside the Original pathway. `pairsExpected`
+// (the vector demand's estimate want, true when optical-flow pairs are expected) must NOT change the answer: the matcher estimates the slot's
+// pair itself whether or not the producer's pairs are expected; it is a parameter so a test can prove that.
+inline bool MatcherRunsForSlot(bool dejudderMatcherPresent, bool dejudderEngagedOrAcquiring, bool pairsExpected, bool lowLatency,
+    int queueAheadCapacity, bool originalPathway)
+{
+    (void)pairsExpected;
+    return dejudderMatcherPresent && dejudderEngagedOrAcquiring && !(lowLatency && queueAheadCapacity == 0) && !originalPathway;
+}
+
 // What the status and the tests read (unsigned long long, as every counter of the engine).
 struct P3AheadTally {
     unsigned long long slotMade = 0;          // pairs the slot estimated (one matcher call each)
