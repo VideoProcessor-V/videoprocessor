@@ -239,6 +239,7 @@ Vpv::HostBridge VpvHostAccess::BuildHostBridge(void* rawImpl)
 	b.displayLut = &h.displayLut;
 	b.displayLutCache = &h.displayLutCache;
 	b.displayLutParsed = &h.displayLutParsed;
+	b.calibrationLutAttached = &h.calibrationLutAttached;
 	b.displayLutPath = &h.displayLutPath;
 	b.displayLutStatus = &h.displayLutStatus;
 	b.formatter = &h.formatter;
@@ -383,6 +384,15 @@ template<class HostImpl>
 void VpvHostAccess::OnGpuReleased(HostImpl& h)
 {
 	OnGpuReleased(static_cast<void*>(&h));
+}
+
+// VPV-GATED
+template<class HostImpl>
+bool VpvHostAccess::TakeDisplayLut(HostImpl& h, pl_frame& target)
+{
+	const bool originalPathway = OriginalPathwayOf(h);
+	if (originalPathway) return false;
+	return TakeDisplayLut(static_cast<void*>(&h), target);
 }
 
 // VPV-GATED

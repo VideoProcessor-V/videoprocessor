@@ -1469,6 +1469,20 @@ void VpvHostAccess::OnGpuCreated(void* h, const void* gpu, ID3D11Device* device)
 		device);
 }
 
+// CF-C LUT: W6 called this at the top of ConfigureDisplayLutForTarget; REGRAFT-1 dropped it, so calibration_lut_stage
+// vp/auto never took effect. The decision stays in CalibrationLutHost (FrameStageFacts, AutoKeepsVpStage, UseVpStage).
+bool VpvHostAccess::TakeDisplayLut(void* h, pl_frame&)
+{
+	if (OriginalPathwayOf(h))
+		return false;
+	ImplState& s = VpvHostStore::ImplOf(h);
+	const CalibrationLutHost::StageFacts facts = CalibrationLutHost::FrameStageFacts(
+		s.vpvSettings.calibrationLutStageConfigured, s.vpvSettings.calibrationLutStage,
+		s.pipelineSlots.OriginalPathway(), s.pipelineSlots.Runs(PipelineSlots::Id::OutputCalibrationLut));
+	return static_cast<bool>(s.calibrationHost.TakeLut(
+		s.displayLutParsed ? s.displayLut : nullptr, facts, s.displayLutPath, s.displayLutStatus));
+}
+
 void VpvHostAccess::OnGpuReleased(void* h)
 {
 	ImplState* s = VpvHostStore::FindImpl(h);
@@ -3682,6 +3696,10 @@ void VpvHostAccess::AfterPresent(
 	if (originalPathway)
 		return;
 	ImplState& s = VpvHostStore::ImplOf(h);
+	// CF-C LUT: Bill's flag (set just before this seam from target.lut) is false while the VP stage applies the LUT
+	// (target.lut stays empty), so Ctrl+I, ActiveProfileStatus and Config read the LUT as not attached. Add the VP stage.
+	if (bool* attached = s.bill.bridge.calibrationLutAttached)
+		*attached = *attached || s.calibrationHost.LutAttached(rendered, false);
 	s.dejudderExtrasSpentTime = false;
 
 	LARGE_INTEGER qpcFreq{};

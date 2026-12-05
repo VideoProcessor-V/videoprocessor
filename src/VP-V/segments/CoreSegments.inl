@@ -706,12 +706,17 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         h.vpvSettings.calibrationLutStageConfigured,
         h.vpvSettings.calibrationLutStage,
         colourFrame.calibrationLut);
+    const bool dynamicDriveMeasures = CalibrationLutHost::DynamicDriveMeasures(
+        colourFrame.ledBlock, colourFrame.ledMeasure, h.pipelineSlots.OriginalPathway());
     h.calibrationHost.SetAutoNeed(
         h.vpvSettings.calibrationLutStageConfigured == "auto",
-        (h.vpvSettings.appearance && h.vpvSettings.appearanceStrength > 0.0 &&
-            h.pipelineSlots.Runs(PipelineSlots::Id::ColourAppearance) &&
-            !h.pipelineSlots.OriginalPathway()) ||
-            h.dvStage.DisplayMappingWantsLutAfter());
+        CalibrationLutHost::AutoStepWants(
+            h.vpvSettings.appearance && h.vpvSettings.appearanceStrength > 0.0 &&
+                h.pipelineSlots.Runs(PipelineSlots::Id::ColourAppearance) &&
+                !h.pipelineSlots.OriginalPathway(),
+            h.dvStage.DisplayMappingWantsLutAfter(),
+            dynamicDriveMeasures),
+        dynamicDriveMeasures);
     const OutputSegments::ColourCounts colourCounts = h.outputColour.Collect(colourFrame, h.pipelineSlots, h.frameHooks,
         [&h](size_t start, PipelineSlots::Id slot) { h.TagSlotHooks(start, slot); });
     logSdrToneShape(sdrToneShapeState == 1 && colourCounts.toneShape == 0 ? 3 : sdrToneShapeState, colourCounts.toneGrainFallback);

@@ -8561,6 +8561,8 @@ struct LibplaceboVideoRenderer::Impl
 	{
 		target.lut = nullptr;
 		target.lut_type = PL_LUT_UNKNOWN;
+		if (VpvHostAccess::TakeDisplayLut(*this, target)) // VPV-HOOK
+			return; // VPV-HOOK
 		if (!displayLutParsed || !displayLut)
 			return;
 
