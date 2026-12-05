@@ -156,6 +156,8 @@ namespace CalibrationLutHost
 		bool LutAttached(bool rendered, bool targetLutApplied) const;
 
 		bool StageFailed() const { return stageFailed; }
+		// SCO-O-5: true while the pattern patch texture is held.
+		bool HasPatchTexture() const { return patchTexture != nullptr; }
 		// GEM-197: frames whose BTB/WTW fell back to slope 1 (edge-slope extrapolation unavailable).
 		unsigned long long SlopeFallbacks() const;
 		FallbackCatalog::Decision SlopeFallbackDecision();
@@ -230,6 +232,10 @@ namespace CalibrationLutHost
 		std::atomic<uint32_t> surfaceHeight{ 0 };
 		std::atomic<int> targetTransfer{ -1 };   // pl_color_transfer of the last video frame's target
 		pl_tex patchTexture = nullptr;
+		pl_gpu patchOwner = nullptr;   // SCO-O-5: the gpu that created patchTexture
+		// Destroys patchTexture through its owner gpu only when `gpu` is that owner and live; otherwise the
+		// pointer is forgotten (a texture of another or a gone device is never destroyed through `gpu`).
+		void DropPatchTexture(pl_gpu gpu);
 		std::atomic<bool> windowFallbackLogged{ false };
 		std::atomic<bool> failureLogged{ false };
 		mutable std::mutex outputCacheMutex;

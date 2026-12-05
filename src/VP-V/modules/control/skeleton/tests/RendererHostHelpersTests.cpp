@@ -85,6 +85,57 @@ namespace RendererHostHelpersTestsNs
 			Assert::AreEqual(size_t(2), keptOnce.size(), L"must not duplicate existing sigma-delta rule");
 		}
 
+		// CF-C DITHER (owner 2026-12-05 10:18): temporal_dither "auto" (the VP-V default) loads VP's sigma-delta rule
+		// itself, the SAME rule object "sigma_delta" adds; it never duplicates a user's rule; off/libplacebo still strip it.
+		TEST_METHOD(TemporalDitherSelectionAutoAddsVpSigmaDeltaRule)
+		{
+			const auto countSd = [](const std::vector<ConfiguredShaderRule>& rules)
+			{
+				size_t n = 0;
+				for (const ConfiguredShaderRule& r : rules)
+					if (Vpv::RendererHost::IsSigmaDeltaRule(r)) ++n;
+				return n;
+			};
+
+			// A fresh profile with no shader selection: auto must get exactly one sigma-delta rule.
+			const auto autoEmpty = Vpv::RendererHost::TemporalDitherSelection({}, "auto");
+			Assert::AreEqual(size_t(1), autoEmpty.size(), L"auto on an empty list adds exactly VP's rule");
+			Assert::AreEqual(size_t(1), countSd(autoEmpty), L"auto on an empty list holds exactly one sigma-delta rule");
+
+			// Same rule object as sigma_delta (derived from the production sigma_delta path, not retyped).
+			const auto chosenEmpty = Vpv::RendererHost::TemporalDitherSelection({}, "sigma_delta");
+			Assert::AreEqual(size_t(1), chosenEmpty.size(), L"fixture: sigma_delta adds its rule to an empty list");
+			Assert::AreEqual(chosenEmpty[0].name, autoEmpty[0].name, L"auto adds the same rule name as sigma_delta");
+			Assert::AreEqual(chosenEmpty[0].label, autoEmpty[0].label, L"auto adds the same rule label as sigma_delta");
+			Assert::AreEqual(chosenEmpty[0].filename, autoEmpty[0].filename, L"auto adds the same shader file as sigma_delta");
+			Assert::AreEqual(chosenEmpty[0].stageOrder, autoEmpty[0].stageOrder, L"auto adds the rule at the same stage order");
+
+			// Other shaders are kept, VP's rule appended.
+			ConfiguredShaderRule other;
+			other.name = "custom.sharpen";
+			other.filename = "Sharpen.glsl";
+			const auto autoOther = Vpv::RendererHost::TemporalDitherSelection({ other }, "auto");
+			Assert::AreEqual(size_t(2), autoOther.size(), L"auto keeps the other shader and adds VP's rule");
+			Assert::AreEqual(std::string("custom.sharpen"), autoOther[0].name);
+			Assert::AreEqual(size_t(1), countSd(autoOther), L"auto with another shader holds exactly one sigma-delta rule");
+
+			// A user's own sigma-delta rule is kept and not duplicated.
+			ConfiguredShaderRule userSd;
+			userSd.name = "user.sd";
+			userSd.filename = "Temporal Sigma-Delta.glsl";
+			const auto autoUser = Vpv::RendererHost::TemporalDitherSelection({ other, userSd }, "auto");
+			Assert::AreEqual(size_t(2), autoUser.size(), L"auto with a user sigma-delta rule adds nothing");
+			Assert::AreEqual(size_t(1), countSd(autoUser), L"auto keeps exactly one sigma-delta rule");
+			Assert::AreEqual(std::string("user.sd"), autoUser[1].name, L"the user's own rule is the one kept");
+
+			// Negative control (production): off and libplacebo never get the rule, even on an empty list.
+			Assert::AreEqual(size_t(0), countSd(Vpv::RendererHost::TemporalDitherSelection({}, "off")), L"off adds no rule");
+			Assert::AreEqual(size_t(0), countSd(Vpv::RendererHost::TemporalDitherSelection({}, "libplacebo")),
+				L"libplacebo adds no rule");
+			Assert::AreEqual(size_t(0), countSd(Vpv::RendererHost::TemporalDitherSelection({ other, userSd }, "libplacebo")),
+				L"libplacebo strips the user's rule");
+		}
+
 		TEST_METHOD(KnownNlsMappingAndSetNlsSamplingHandleValidAndInvalidInputs)
 		{
 			ConfiguredShaderRule nls;

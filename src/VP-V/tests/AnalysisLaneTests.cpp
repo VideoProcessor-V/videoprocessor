@@ -27,6 +27,7 @@
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/input/signal/ResyncShadow.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuJobs.h>
+#include <DebugLog.h>
 
 #include <algorithm>
 #include <atomic>
@@ -34,6 +35,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
@@ -314,6 +316,99 @@ namespace AnalysisLaneTestsNs
 			d += r.published.load() + r.abandoned.load() + r.cancelled.load() + r.laneUs.load() + r.staleSkips.load();
 		}
 		return d;
+	}
+
+	// CF-C REGULATOR (p3-audit\cf-c-spec.md, "Job REGULATOR"): Regulator::SummaryLine() and RegLedgerLine(const RegTrace&)
+	// through SFINAE probes, so this file compiles on the base, where the two tests below fail on the missing name.
+	struct RegStr
+	{
+		bool present = false;
+		std::string s;
+	};
+	template <class R>
+	auto ProbeRegSummary(const R& r, int) -> decltype(void(std::string(r.SummaryLine())), RegStr())
+	{
+		RegStr s;
+		s.present = true;
+		s.s = r.SummaryLine();
+		return s;
+	}
+	template <class R>
+	RegStr ProbeRegSummary(const R&, long) { return RegStr(); }
+	template <class T>
+	auto ProbeRegLedger(const T& t, int) -> decltype(void(std::string(RegLedgerLine(t))), RegStr())
+	{
+		RegStr s;
+		s.present = true;
+		s.s = RegLedgerLine(t);
+		return s;
+	}
+	template <class T>
+	RegStr ProbeRegLedger(const T&, long) { return RegStr(); }
+
+	std::vector<RegTrace> AllRegTraces(const AnalysisLane& lane)
+	{
+		std::vector<RegTrace> t(Regulator::kTraceCapacity);
+		t.resize(lane.RegulatorTraces(t.data(), t.size()));
+		return t;
+	}
+
+	// Captures DebugLog messages through the external sink while alive (as ResyncExtensionTests.cpp).
+	struct RegLogCapture
+	{
+		static std::mutex& Mutex()
+		{
+			static std::mutex m;
+			return m;
+		}
+		static std::vector<std::string>& Lines()
+		{
+			static std::vector<std::string> v;
+			return v;
+		}
+		static void __cdecl Sink(const char* msg)
+		{
+			if (!msg)
+				return;
+			std::lock_guard<std::mutex> lock(Mutex());
+			Lines().emplace_back(msg);
+		}
+		RegLogCapture()
+		{
+			{
+				std::lock_guard<std::mutex> lock(Mutex());
+				Lines().clear();
+			}
+			DebugLog::SetExternalSink(&Sink);
+		}
+		~RegLogCapture() { DebugLog::SetExternalSink(nullptr); }
+		// Captured messages containing `part`, trailing line breaks and spaces removed.
+		std::vector<std::string> With(const char* part) const
+		{
+			std::lock_guard<std::mutex> lock(Mutex());
+			std::vector<std::string> out;
+			for (std::string l : Lines()) {
+				if (l.find(part) == std::string::npos)
+					continue;
+				while (!l.empty() && (l.back() == '\n' || l.back() == '\r' || l.back() == ' '))
+					l.pop_back();
+				out.push_back(l);
+			}
+			return out;
+		}
+	};
+
+	// Rig for the two CF-C REGULATOR tests: the fill P5 (reduced mode, not deterministic) and three calm frames; the tests
+	// then feed two windows of missed deadlines (as RegulatorDropDeclinesAndEngagesFallback): back-offs and the fill dropped.
+	void ConfigureWithTheFill(Rig& r)
+	{
+		r.AddFill(true);
+		r.Configure(LaneSettings::Mode::On, false);
+		r.lane.OnSourceFrame(r.View(0));
+		for (uint64_t s = 0; s < 3; ++s) {
+			r.Begin(s);
+			r.End(s);
+		}
 	}
 
 	TEST_CLASS(AnalysisLaneTests)
@@ -4409,6 +4504,53 @@ namespace AnalysisLaneTestsNs
 			Assert::IsTrue(Rig::Res(resEra, kP10GrainSplit).seal.reason != SealReason::Accepted,
 				L"negative control: era discontinuity does not accept pre-era GPU slot");
 			Assert::IsTrue(disp.liveFills >= 1, L"post-discontinuity frame 7 filled live cleanly");
+		}
+
+		// CF-C REGULATOR: while the lane runs its status lines (Ctrl+I) carry the regulator's SummaryLine(), the current one.
+		TEST_METHOD(StatusLinesCarryTheRegulatorSummary)
+		{
+			Rig r;
+			ConfigureWithTheFill(r);
+			const RegStr before = ProbeRegSummary(r.lane.GetRegulator(), 0);
+			Assert::IsTrue(before.present, L"Regulator::SummaryLine() is missing");
+			Assert::IsTrue(!before.s.empty() && AnyLine(r.lane.StatusLines(), before.s.c_str()), L"the summary is on the status lines");
+			const size_t actionsBefore = AllRegTraces(r.lane).size();
+			for (uint64_t i = 0; i < 100; ++i)
+				r.lane.OnFrameTiming(1000 + i, -5.0, 1.0, true);
+			Assert::IsTrue(r.lane.GetRegulator().StateOf(kP5MonitorTiles) == ProductState::Dropped, L"rig: the fill dropped");
+			Assert::IsTrue(AllRegTraces(r.lane).size() > actionsBefore, L"rig: the regulator acted");
+			const std::string after = ProbeRegSummary(r.lane.GetRegulator(), 0).s;
+			Assert::IsTrue(after != before.s, L"rig: the summary changed with the actions");
+			const std::vector<std::string> lines = r.lane.StatusLines();
+			Assert::IsTrue(AnyLine(lines, after.c_str()), L"the status lines show the current summary");
+			Assert::IsTrue(!AnyLine(lines, before.s.c_str()), L"negative control: not a stale summary");
+		}
+
+		// CF-C REGULATOR: every regulator action since Configure is logged once, in order, as its RegLedgerLine, by the end of
+		// the rendered frame that follows it; no overflow line while the ring holds every action.
+		TEST_METHOD(EveryRegulatorActionIsLoggedOnceAsItsLedgerLine)
+		{
+			const RegLogCapture cap;
+			Rig r;
+			ConfigureWithTheFill(r);
+			for (uint64_t i = 0; i < 100; ++i)
+				r.lane.OnFrameTiming(1000 + i, -5.0, 1.0, true);
+			Assert::IsTrue(r.lane.GetRegulator().StateOf(kP5MonitorTiles) == ProductState::Dropped, L"rig: the fill dropped");
+			const size_t acted = AllRegTraces(r.lane).size();
+			r.Begin(3);   // one more rendered frame, calm: it takes no action of its own
+			r.End(3);
+			const std::vector<RegTrace> tr = AllRegTraces(r.lane);
+			Assert::AreEqual(acted, tr.size(), L"rig: the extra frame took no action");
+			Assert::IsTrue(!tr.empty() && tr.size() < Regulator::kTraceCapacity, L"rig: actions taken, the ring holds them all");
+
+			const std::vector<std::string> logged = cap.With("Regulator ledger: frame ");
+			Assert::AreEqual(tr.size(), logged.size(), L"one ledger line per action, each logged once");
+			for (size_t k = 0; k < tr.size(); ++k) {
+				const RegStr want = ProbeRegLedger(tr[k], 0);
+				Assert::IsTrue(want.present, L"RegLedgerLine(const RegTrace&) is missing");
+				Assert::AreEqual(want.s, logged[k], L"the ledger line of the action, oldest first");
+			}
+			Assert::AreEqual(size_t(0), cap.With("actions not logged").size(), L"negative control: no overflow line");
 		}
 	};
 }

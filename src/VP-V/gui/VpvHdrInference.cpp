@@ -217,6 +217,10 @@ void UpdateHdrVetoMeasurement(VpvGuiInternal::DialogState& s,
 		s.hdrInference.WantsPictureStatistics() &&
 		!ProfileTunnelClaimsSignal(s, ctx.profileDolbyVisionTunnelOverride, ctx.captureState) &&
 		HdrModesPermitInference(s, ctx);
+	// U7 demand-driven (owner 2026-12-05 10:18): while the veto measures on the VP-V pathway it raises the renderer's store so its
+	// shot boundaries read U7. Keyed by the ONE registered renderer (several are ambiguous: no raise, the visible GridHistCut fallback).
+	const std::vector<const void*> storeOwners = VpFrameAnalysis::SourceFrameTap::StoreOwners();
+	HdrInference::SyncSceneDemand(storeOwners.size() == 1 ? storeOwners[0] : nullptr, measure);
 	const bool previous = s.hdrVetoMeasure.load(std::memory_order_acquire);
 	if (!measure || !s.hdrInference.VetoArmed())
 		s.hdrVetoGate.Disarm();

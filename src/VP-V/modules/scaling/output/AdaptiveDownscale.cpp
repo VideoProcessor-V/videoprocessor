@@ -614,7 +614,12 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 
 	Module::~Module()
 	{
-		Release();
+		// SCO-S-4: the pl_gpu may already be destroyed, so nothing is released or dereferenced here (Route4k does the same);
+		// the host calls Release() while the device lives (CaptureHost.h).
+		faithful = lowres = edge = state = map[0] = map[1] = motionMap[0] = motionMap[1] = nullptr;
+		residual[0] = residual[1] = nullptr;
+		edgeLocal = nullptr;
+		gpu = nullptr;
 	}
 
 	void Module::ForgetMap()

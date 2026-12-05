@@ -11,7 +11,8 @@ name: ci-windows
 # Tiers (tools/ci/select_ci_scope.ps1, docs/CI.md): feature branches (fix/, feat/, test/,
 # research/) build the changed projects and run the test classes that depend on them;
 # ci/* branches, workflow_dispatch with full: true, the nightly schedule, other branches
-# and any change that cannot be mapped run everything. No test is excluded by name.
+# and any change that cannot be mapped run everything. Tests in an excluded category (hardware, dedicated jobs,
+# UpstreamStale, UpstreamPrExpectedRed: tools/categories_lib.py) are not selected; the summary counts the expected-red lane.
 #
 # Differences from the local build (see the "Toolchain" step output):
 #  - Built with /p:VpCiNoMagewell=true: the proprietary MWCapture SDK headers are

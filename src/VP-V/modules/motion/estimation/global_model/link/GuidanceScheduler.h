@@ -4,8 +4,8 @@
 // Camera link (K4-2..4): camera-guided matching. ONE unit, BuildGuide(), makes the GuidanceFrame of pair N from camera(N) = P7(N)
 // (the fit of the SAME pair, d = 0) and the scene flags of N; the camera worker (lane) and the render thread (live) both call it, so
 // the two results are byte-equal. The scheduler:
-//   * d = 0 ON TIME (refs 93-prep-cam-d0 section 1): pair N is guided only by camera(N) READY IN TIME (ICameraLink::OnTimeRecord:
-//     published on time from an ahead field, committed, not stale) for exactly the camera's pair. There is no late path: a pair
+//   * d = 0 ON TIME (refs 93-prep-cam-d0 section 1): pair N is guided only by camera(N) READY IN TIME (CameraLink::OnTimeVerdictOfSlot over
+//     the P7 slot: published on time from an ahead field, not stale) for exactly the camera's pair. There is no late path: a pair
 //     whose camera is not ready runs unguided, counted per cause (a no ahead pair, b fit not published before the matcher,
 //     c bridged / no on-time target, d stale at use, e not the camera's pair) in one visible status line.
 //   * a pair guided before its on-time seal that the seal then REJECTS is counted (R, expected 0) and shown as a Fallbacks entry.
@@ -157,9 +157,16 @@ namespace CameraLink
 		// Re-checked when a STORED lane result is consumed (the slip can appear after the lane built it): (recordSeq, pairSeq) ->
 		// true = the pair spans a slip now. Render thread. Null = no re-check. At d = 0 recordSeq is the camera's pair start.
 		void SetSlipCheck(std::function<bool(uint64_t recordSeq, uint64_t pairSeq)> f) { m_slipCheck = std::move(f); }
-		// The P7 product's bytes (Lease(kP7CameraFit)): the guide reads P7's record from the P7 slot (ReadP7Reason), not from the link's
-		// record pool. Render thread (set at Attach). Null = no slot to read: the skip confirmation cannot judge (as with no record).
-		void SetP7Source(VpSkeleton::LaneLeaseSource source) { m_p7Source = std::move(source); }
+		// The P7 product's bytes (Lease(kP7CameraFit)): the guide reads camera(N) ONLY from the P7 slot (CameraLink::ReadP7Slot, the verdict
+		// OnTimeVerdictOfSlot, the skip confirmation ReadP7Reason), never from the link's record pool. `source` is the lane the on-time record is
+		// published into; `bridge` (optional) the lag bridge's lane, read only when the on-time slot holds nothing, so a bridged record is still
+		// named Bridged (not "not published"). Render thread (set at Attach); the camera worker reads them after. Null = no slot to read: camera(N)
+		// is never on time and the skip confirmation cannot judge.
+		void SetP7Source(VpSkeleton::LaneLeaseSource source, VpSkeleton::LaneLeaseSource bridge = VpSkeleton::LaneLeaseSource())
+		{
+			m_p7Source = std::move(source);
+			m_p7Bridge = std::move(bridge);
+		}
 
 		// Camera worker: right after the on-time Fit(N) once P4(N) is published. Stores the result unless the render already asked.
 		// Published: stored for the render. NotReady: camera(N) is not on time or P4(N) is not there yet (nothing stored).
@@ -208,8 +215,17 @@ namespace CameraLink
 		void OnEstimateOutcome(uint64_t pairSeq, const EstimateOutcome& o);
 
 	private:
-		// rec: the camera(N) record the result was built from (a lane result is used only for the very record the render reads now).
-		struct Stored { uint64_t seq = ~uint64_t(0); uint32_t key = 0; uint32_t cfgKey = 0; std::shared_ptr<const CameraModel::CameraMotion> rec; GuideResult result; double gpuMs = -1; };
+		// recId: the camera(N) record the result was built from, by identity (a lane result is used only for the very record the render reads now).
+		struct Stored
+		{
+			uint64_t seq = ~uint64_t(0);
+			uint32_t key = 0;
+			uint32_t cfgKey = 0;
+			P7RecordId recId;
+			bool haveRec = false;
+			GuideResult result;
+			double gpuMs = -1;
+		};
 		GuideResult Compute(uint64_t pairSeq, const std::shared_ptr<const CameraModel::CameraMotion>& rec, OnTimeMiss miss);
 		void RefreshSnapshot();   // render thread: publishes the governed switches / config / provider for PublishLane
 		uint32_t KeyOf(const CameraModel::MeasurementSwitches& sw) const { return SwitchMask(sw); }
@@ -223,7 +239,11 @@ namespace CameraLink
 		std::atomic<uint64_t> m_lanePublished{ 0 }, m_laneDiscarded{ 0 };   // the camera worker's counters
 		uint64_t m_epoch = 0;                       // under m_mutex: bumped by a discontinuity / new settings; a lane result of an old epoch is never stored
 		std::function<bool(uint64_t, uint64_t)> m_slipCheck;
-		VpSkeleton::LaneLeaseSource m_p7Source;
+		VpSkeleton::LaneLeaseSource m_p7Source, m_p7Bridge;
+		// P7(seq) from the slot(s): the on-time source, then the bridge. False = nothing published there that decodes.
+		bool ReadSlot(uint64_t seq, P7SlotRead& out, bool withBlocks, bool withHash) const;
+		// camera(N) ready in time, decided from the slot: ReadSlot + the link's seal verdict and P2 epoch + OnTimeVerdictOfSlot. `out` is the slot read.
+		OnTimeMiss JudgeSlot(uint64_t seq, OnTimeCheck check, bool withBlocks, bool withHash, P7SlotRead& out) const;
 		// P7(seq)'s verdict reason from the P7 slot (the slot's POD decoded with DecodeRecordPod, the slot re-read after the copy).
 		// False: no P7 source, an unpublished slot or an undecodable record. Render thread.
 		bool ReadP7Reason(uint64_t seq, CameraModel::Reason& reason) const;

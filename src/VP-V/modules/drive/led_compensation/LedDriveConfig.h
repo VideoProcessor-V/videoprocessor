@@ -284,7 +284,7 @@ namespace LedDrive
 		// bright-cut dump existed; 7c-2 lifts it (planner's 7c-1 answer 3):
 		// 100 = no cap beyond cntr_max_usable. The lower of the two applies.
 		int cntrAssistMax = 100;
-		// Bright cut (control policy 3.3, 7c-2): CNTR dumps to 50 on the cut
+		// Bright cut (control policy 3.3, 7c-2): CNTR dumps to cutCntrLevel on the cut (default dmd_clip_cntr, 59; see below)
 		// (partially only when a full dump would start the fade-up below
 		// max_cut_dip); off = CNTR held through the cut, descending paired.
 		bool cutCntrDump = true;

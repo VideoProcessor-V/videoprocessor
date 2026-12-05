@@ -7,11 +7,13 @@
 #include <VP-V/modules/control/config/VpvProfileQueueAdvice.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>   // the expected depths (the advice header declares only)
 #include <VP-V/modules/input/queue_timing/QueueLatency.h>
+#include <VP-V/core/DelayBudgetLadder.h>   // CFB-LAT: the standard delay and its plan (DelayBudget::Inputs().budgetMs)
 #include <ConfigFile.h>
 #include <RendererProfileConfig.h>
 #include <UnifiedProfileRuntime.h>
 #include <VP-V/tests/SettingsTestSupport.h>
 
+#include <cmath>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -317,6 +319,213 @@ namespace VideoProcessorTest
 				L"precedence negative control: [vpv] off must override legacy [vpvr.display]/[display] on");
 			Assert::IsFalse(Vpv::RunningPathway::Original());
 			Assert::IsTrue(exPrecedence.hasTargetLatencyMs && exPrecedence.targetLatencyMs == 267 && exPrecedence.lowLatencyPath);
+		}
+	};
+}
+
+// CFB-LAT (cf-b-spec.md Job 1; doc 91 C line 16; OD 11-11 ~15:40, OD 11-14 09:05, OD 12-05 10:18): on the VP-V pathway a
+// queue with no target_latency_ms anywhere runs the STANDARD total delay (full strength, 250 ms tier), derived from
+// DelayBudget::Inputs().budgetMs exactly as TdV2Scheduler.h derives kDefaultQueueBudgetMs; AVR-safe = 4/5 of it (a ceiling).
+// An explicit value wins (0 = Off), a variant with its own target_frames switches the inherited delay off, the low-latency
+// path sends no budget, and the Original pathway stays Bill's queue bit for bit.
+// Old-code (953515e85) failure for every VP-V test here: an unset target_latency_ms resolves to Off
+// (hasTargetLatencyMs false, targetLatencyMs 0), so the budget the sync sends is 0, not the standard.
+namespace
+{
+	int StandardDelayMs() { return static_cast<int>(std::lround(DelayBudget::Inputs().budgetMs)); }
+	int AvrSafeDelayMs() { return static_cast<int>(std::lround((4.0 / 5.0) * DelayBudget::Inputs().budgetMs)); }
+
+	// The budget the GUI host's sync sends the renderer (VpvGuiHost.cpp, the SetQueueDelayBudget sync after ForSnapshot):
+	// none on the Original pathway or the low-latency path, else the resolved delay when it is above 0. The sync itself
+	// is GUI code outside this DLL; this states its rule so each test proves the inputs it reads.
+	int BudgetTheSyncSends(const Vpv::ProfileQueueAdvice::QueueExtras& q, bool originalPathway)
+	{
+		if (originalPathway || q.lowLatencyPath || !q.hasTargetLatencyMs || q.targetLatencyMs <= 0)
+			return 0;
+		return q.targetLatencyMs;
+	}
+
+	bool ResolvesOff(const Vpv::ProfileQueueAdvice::QueueExtras& q)
+	{
+		return !q.hasTargetLatencyMs || q.targetLatencyMs == 0;
+	}
+
+	Vpv::ProfileQueueAdvice::QueueExtras ExtrasOf(const std::string& text, const char* profile)
+	{
+		TempConfig file(text.c_str());
+		ConfigFile config;
+		Assert::IsTrue(config.Load(file.path, ConfigFile::ReadPolicy::Fresh), L"the CFB-LAT fixture loads");
+		return Vpv::ProfileQueueAdvice::ResolveQueueExtras(config, profile);
+	}
+
+	std::wstring Ms(const wchar_t* what, int got, int want)
+	{
+		return std::wstring(what) + L": got " + std::to_wstring(got) + L" ms, want " + std::to_wstring(want) + L" ms";
+	}
+
+	// Bill's default queue with his own target_frames (the shipped shape) and one without any target.
+	const char* const kUnsetWithFrames = "[general]\nrenderer: VP Renderer\n[queue]\ntarget_frames: 3\n";
+	const char* const kUnsetNoFrames = "[general]\nrenderer: VP Renderer\n[queue]\nqueue_size: 32\n";
+	const char* const kOriginalOn = "[vpv]\npipeline_original_pathway: on\n";
+}
+
+namespace VideoProcessorTest
+{
+	TEST_CLASS(VpvQueueStandardDelayTests)
+	{
+	public:
+		// (a) VP-V, nothing set: the snapshot advice (the production route) resolves the standard delay and the sync sends it.
+		// Old code: hasTargetLatencyMs false / 0 ms, budget sent 0.
+		TEST_METHOD(UnsetDelayOnVpvResolvesToTheStandard)
+		{
+			const int standard = StandardDelayMs();
+			Assert::IsTrue(standard > 0, L"the standard delay derived from DelayBudget::Inputs() is not positive");
+			for (const char* text : { kUnsetWithFrames, kUnsetNoFrames })
+			{
+				LatchReset unlatched;
+				const auto vp = SnapshotOf(text);
+				const auto adv = Vpv::ProfileQueueAdvice::ForSnapshot(*vp);
+				Assert::IsFalse(adv.originalPathway, L"the fixture is not on the VP-V pathway");
+				Assert::IsTrue(adv.queue.hasTargetLatencyMs, L"unset target_latency_ms on VP-V resolved to no delay (Off)");
+				Assert::AreEqual(standard, adv.queue.targetLatencyMs, Ms(L"unset delay on VP-V", adv.queue.targetLatencyMs, standard).c_str());
+				Assert::IsFalse(adv.queue.lowLatencyPath, L"the default queue took the low-latency path");
+				Assert::AreEqual(standard, BudgetTheSyncSends(adv.queue, adv.originalPathway), L"the budget sent is not the standard");
+				// One rule for every reader: the profile resolver agrees with the snapshot.
+				const auto direct = ExtrasOf(text, vp->queue.profile.c_str());
+				Assert::IsTrue(direct.hasTargetLatencyMs && direct.targetLatencyMs == standard,
+					Ms(L"ResolveQueueExtras disagrees with ForSnapshot", direct.targetLatencyMs, standard).c_str());
+			}
+			// Negative control (passes on old and new code): the same fixture with a value reaches the resolver.
+			LatchReset unlatched;
+			const auto set = SnapshotOf(std::string(kUnsetWithFrames) + "target_latency_ms: 120\n");
+			const auto setAdv = Vpv::ProfileQueueAdvice::ForSnapshot(*set);
+			Assert::IsTrue(setAdv.queue.hasTargetLatencyMs && setAdv.queue.targetLatencyMs == 120, L"control: an explicit value was not read");
+		}
+
+		// (a) The budget sent plans the DelayBudget queue of the standard at 23.976 / 25 / 29.97 / 50 / 59.94 on a 60 Hz
+		// display (the budget path, which floors: IN-L2 closed by default). Old code: budget 0 -> no feasible plan.
+		TEST_METHOD(StandardBudgetPlansTheDelayBudgetQueueAtEveryRate)
+		{
+			LatchReset unlatched;
+			const auto vp = SnapshotOf(kUnsetWithFrames);
+			const auto adv = Vpv::ProfileQueueAdvice::ForSnapshot(*vp);
+			const int sent = BudgetTheSyncSends(adv.queue, adv.originalPathway);
+			DelayBudget::Model display;
+			display.refreshHz = 60.0;
+			for (const double fps : { 24000.0 / 1001.0, 25.0, 30000.0 / 1001.0, 50.0, 60000.0 / 1001.0 })
+			{
+				const DelayBudget::Plan want = DelayBudget::Compute(DelayBudget::InputsFor(DelayBudget::Inputs().budgetMs, fps, display));
+				// Control: the expectation is a real queue (not 0 == 0), at least the ladder floor.
+				Assert::IsTrue(want.feasible && want.queueFrames >= DelayBudget::kMinimumDepth, L"control: the standard is infeasible here");
+				const DelayBudget::Plan got = DelayBudget::Compute(DelayBudget::InputsFor(static_cast<double>(sent), fps, display));
+				const std::wstring at = L" at " + std::to_wstring(fps) + L" fps: got " + std::to_wstring(got.queueFrames) +
+					L" frames, want " + std::to_wstring(want.queueFrames);
+				Assert::IsTrue(got.feasible, (L"no feasible plan from the budget sent" + at).c_str());
+				Assert::AreEqual(want.queueFrames, got.queueFrames, (L"queue frames" + at).c_str());
+				Assert::AreEqual(want.queueTargetFrames, got.queueTargetFrames, (L"queue target frames" + at).c_str());
+				Assert::AreEqual(want.holdMs, got.holdMs, 1e-9, (L"hold" + at).c_str());
+			}
+		}
+
+		// (b) An explicit value wins: 0 = Off, the AVR-safe value is kept as written. Old code fails the unset control only.
+		TEST_METHOD(ExplicitDelayWinsOverTheStandard)
+		{
+			const int standard = StandardDelayMs();
+			const int avrSafe = AvrSafeDelayMs();
+			Assert::IsTrue(avrSafe > 0 && avrSafe < standard, L"AVR-safe is not below the standard");
+			LatchReset unlatched;
+			{
+				const auto unset = Vpv::ProfileQueueAdvice::ForSnapshot(*SnapshotOf(kUnsetWithFrames));
+				Assert::AreEqual(standard, BudgetTheSyncSends(unset.queue, unset.originalPathway), L"control: unset is not the standard");
+			}
+			{
+				const auto off = Vpv::ProfileQueueAdvice::ForSnapshot(*SnapshotOf(std::string(kUnsetWithFrames) + "target_latency_ms: 0\n"));
+				Assert::IsTrue(off.queue.hasTargetLatencyMs && off.queue.targetLatencyMs == 0, L"explicit 0 is not Off");
+				Assert::AreEqual(0, BudgetTheSyncSends(off.queue, off.originalPathway), L"explicit 0 still sends a budget");
+			}
+			{
+				const auto safe = Vpv::ProfileQueueAdvice::ForSnapshot(
+					*SnapshotOf(std::string(kUnsetWithFrames) + "target_latency_ms: " + std::to_string(avrSafe) + "\n"));
+				Assert::IsTrue(safe.queue.hasTargetLatencyMs, L"the explicit AVR-safe value was dropped");
+				Assert::AreEqual(avrSafe, safe.queue.targetLatencyMs, Ms(L"explicit AVR-safe", safe.queue.targetLatencyMs, avrSafe).c_str());
+				Assert::AreEqual(avrSafe, BudgetTheSyncSends(safe.queue, safe.originalPathway), L"the explicit value is not the budget sent");
+			}
+		}
+
+		// (b) A non-default queue with its own target_frames switches the inherited (standard) delay off; one without
+		// its own target inherits the standard. Old code: the default and the inheriting variant resolve Off.
+		TEST_METHOD(VariantWithOwnTargetFramesSwitchesTheStandardOff)
+		{
+			const int standard = StandardDelayMs();
+			const std::string text = std::string(kUnsetWithFrames) +
+				"[queue.Game]\nqueue_size: 2\ntarget_frames: 1\n[queue.Legacy]\nqueue_size: 4\nsteady_reserve_frames: 2\n[queue.Hdr]\nqueue_size: 8\n";
+			const auto game = ExtrasOf(text, "game");
+			Assert::IsTrue(ResolvesOff(game), L"a variant with its own target_frames kept the standard delay");
+			Assert::AreEqual(0, BudgetTheSyncSends(game, false), L"a variant with its own target_frames sends a budget");
+			Assert::IsTrue(ResolvesOff(ExtrasOf(text, "legacy")), L"a variant with steady_reserve_frames kept the standard delay");
+			const auto hdr = ExtrasOf(text, "hdr");
+			Assert::IsTrue(hdr.hasTargetLatencyMs && hdr.targetLatencyMs == standard,
+				Ms(L"a variant without its own target did not inherit the standard", hdr.targetLatencyMs, standard).c_str());
+			Assert::AreEqual(standard, BudgetTheSyncSends(hdr, false), L"the inheriting variant does not send the standard");
+		}
+
+		// (b) The low-latency path keeps budget 0 (explicit on, and the Low_Latency name default); the same shape without
+		// it sends the standard. Old code fails the control (0 sent).
+		TEST_METHOD(LowLatencyPathSendsNoBudget)
+		{
+			const int standard = StandardDelayMs();
+			const std::string text = std::string(kUnsetWithFrames) +
+				"[queue.Fast]\nqueue_size: 2\nlow_latency_path: on\n[queue.Low_Latency]\nqueue_size: 2\n[queue.Slow]\nqueue_size: 2\n";
+			for (const char* name : { "fast", "low_latency" })
+			{
+				const auto low = ExtrasOf(text, name);
+				Assert::IsTrue(low.hasLowLatencyPath && low.lowLatencyPath, L"the low-latency path is not on");
+				Assert::AreEqual(0, BudgetTheSyncSends(low, false), L"the low-latency path sends a budget");
+			}
+			const auto slow = ExtrasOf(text, "slow");
+			Assert::IsFalse(slow.lowLatencyPath, L"control: the regular variant took the low-latency path");
+			Assert::AreEqual(standard, BudgetTheSyncSends(slow, false), L"control: the same queue off the low-latency path does not send the standard");
+		}
+
+		// (c) GUARD (passes on old and new code): the Original pathway with nothing set is Bill's queue - target 0,
+		// no low-latency path, look-ahead 0, no motion depth, no rate fixes, no budget, Bill's 3 frames at every rate.
+		TEST_METHOD(OriginalPathwayUnsetDelayStaysBillsQueue)
+		{
+			LatchReset unlatched;
+			const auto original = SnapshotOf(std::string(kUnsetWithFrames) + kOriginalOn);
+			const auto adv = Vpv::ProfileQueueAdvice::ForSnapshot(*original);
+			const auto& q = original->queue;
+			Assert::IsTrue(adv.originalPathway, L"the fixture is not on the Original pathway");
+			Assert::IsTrue(q.hasTargetFrames && q.targetFrames == 3, L"Bill's target_frames changed");
+			Assert::IsTrue(adv.queue.hasTargetLatencyMs && adv.queue.targetLatencyMs == 0, L"a delay reaches the Original pathway");
+			Assert::IsTrue(adv.queue.hasLowLatencyPath && !adv.queue.lowLatencyPath, L"the low-latency path reaches the Original pathway");
+			Assert::IsTrue(adv.hasActivePictureLookaheadFrames && adv.activePictureLookaheadFrames == 0, L"the look-ahead is not Bill's 0");
+			Assert::AreEqual(size_t(0), adv.lookAheadQueueFrames, L"motion look-ahead depth on the Original pathway");
+			Assert::IsFalse(adv.generalRateFixes, L"general-rate fixes on the Original pathway");
+			Assert::AreEqual(0, BudgetTheSyncSends(adv.queue, adv.originalPathway), L"a budget is sent on the Original pathway");
+			for (const double hz : { 24000.0 / 1001.0, 25.0, 30000.0 / 1001.0, 50.0, 60000.0 / 1001.0 })
+			{
+				// Even a standard base latency (the startup state on VP-V) cannot leak through the neutralised extras.
+				const QueueLatency::TargetDecision d = QueueLatency::ResolveTargetFrames(adv.queue.hasTargetLatencyMs, adv.queue.targetLatencyMs,
+					q.hasTargetFrames, q.targetFrames, StandardDelayMs(), q.targetFrames, hz, adv.generalRateFixes);
+				Assert::AreEqual(size_t(3), d.frames, L"the Original pathway's target is not Bill's 3 frames");
+				Assert::IsFalse(d.fromLatency, L"the Original pathway's target came from a time");
+			}
+			// Direct BillQueueOnOriginal on the same unset file: neutralised the same way.
+			TempConfig file((std::string(kUnsetWithFrames) + kOriginalOn).c_str());
+			ConfigFile cfg;
+			Assert::IsTrue(cfg.Load(file.path, ConfigFile::ReadPolicy::Fresh), L"the Original fixture loads");
+			RendererProfileConfig::ResolvedQueue bq{};
+			bq.hasTargetFrames = true;
+			bq.targetFrames = 3;
+			Vpv::ProfileQueueAdvice::QueueExtras ex{};
+			Assert::IsTrue(Vpv::ProfileQueueAdvice::BillQueueOnOriginal(&cfg, bq, &ex), L"BillQueueOnOriginal did not see the Original pathway");
+			Assert::IsTrue(ex.hasTargetLatencyMs && ex.targetLatencyMs == 0 && !ex.lowLatencyPath, L"BillQueueOnOriginal left a VP-V queue key");
+			Assert::IsTrue(bq.hasTargetFrames && bq.targetFrames == 3, L"BillQueueOnOriginal changed Bill's target_frames");
+			Assert::IsTrue(bq.hasActivePictureLookaheadFrames && bq.activePictureLookaheadFrames == 0, L"BillQueueOnOriginal look-ahead is not 0");
+			// Negative control: the neutralising is what zeroes it - an explicit VP-V value is read on the VP-V pathway.
+			const auto vp = Vpv::ProfileQueueAdvice::ForSnapshot(*SnapshotOf(std::string(kUnsetWithFrames) + "target_latency_ms: 120\n"));
+			Assert::IsTrue(!vp.originalPathway && vp.queue.targetLatencyMs == 120, L"control: the VP-V pathway lost its explicit value");
 		}
 	};
 }

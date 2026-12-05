@@ -4,6 +4,7 @@
 // VP-V GPU hook tests (moved out of Bill's LibplaceboLutParserTests.cpp; test names unchanged).
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <VP-V/tests/support/DvTrimsContractReference.h>
 #include <VP-V/modules/drive/led_measure/LedMeasurementHook.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutStage.h>
 #include <VP-V/segments/OutputSegments.h>
@@ -502,6 +503,177 @@ namespace VideoProcessorTest
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);
 			Logger::WriteMessage(("DV trims shader (L8 / ICtCp): " + std::to_string(checked) + " pixels matched the references\n").c_str());
+		}
+
+		// SW-COLOUR SCO-C-8 (owner OQ-1 YES, 2026-12-05): shaders/DV trims.glsl keeps the above-white chroma excess on the
+		// GPU (WARP unless VP_TEST_GPU=hardware): the L2 path (dv_space 0, dv_ext 0) and the ICtCp path (dv_space 1), PQ
+		// output, peak 600 nits, saturation 0.25, luminance trims neutral. The coordinate field's pixels whose luminance
+		// (or ICtCp intensity) is above PQ(600 nits) are above the trims' peak (t > 1).
+		// The reference is the CONTRACT (tests/support/DvTrimsContractReference.h: Y2 + gain * C_in + C_ex; ICtCp
+		// (Ct, Cp) / t trimmed, the remainder unchanged), not the production CPU mirror, so a shader left at the base
+		// formula fails whatever the mirrors do. Tolerance: the neighbours' rule and its derivation
+		// (DolbyVisionTrimShaderMatchesItsReference): within 1.5 codes, or within 2e-3 of the pixel's light + 1e-3 nits
+		// in linear light (float PQ cannot resolve the cancellation more exactly); at most 5% of samples beyond 1.5 codes.
+		// Fails at e25669215: the shader scales the whole chroma by the gain above white.
+		// Negative control (on the references, per channel): a channel discriminates when no 8-bit code is acceptable
+		// under that rule for both the frozen base reference and the contract. At least 1% of the field's pixels must have
+		// a discriminating channel on each path, so a shader that still matches the base formula (as the parity tests
+		// above require of the base shader) cannot pass. ICtCp pixels whose reference ran the out-of-gamut bisection
+		// (base or contract) are excluded: the contract does not pin how the bisection treats the remainder.
+		BEGIN_TEST_METHOD_ATTRIBUTE(DolbyVisionTrimShaderKeepsTheAboveWhiteChromaExcess)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DolbyVisionTrimShaderKeepsTheAboveWhiteChromaExcess)
+		{
+			using namespace DvTrimsContractRef;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			std::string cleanLog;
+			fixture.CaptureLog(&cleanLog);
+			const std::vector<RgbaPixel> baseline = fixture.RenderCoordinateField(nullptr);
+			CustomHookChain::Chain chain({
+				[](const std::string& file, std::string& source, std::string& reason)
+				{
+					source = LoadBundledShader(file.c_str());
+					reason = "bundled shader not found";
+					return !source.empty();
+				},
+				[&fixture](const std::string& source) -> const pl_hook*
+				{
+					return pl_mpv_user_shader_parse(fixture.Gpu(), source.data(), source.size());
+				},
+				[](const pl_hook*& hook) { pl_mpv_user_shader_destroy(&hook); } });
+			ConfiguredShaderRule rule;
+			rule.name = "dv_trims";
+			rule.filename = "DV trims.glsl";
+			chain.Configure({ rule });
+			CustomHookChain::TemplateValues values;
+			values.outputWidth = values.outputHeight = 64;
+			chain.Ensure(values);
+			std::vector<const pl_hook*> hooks;
+			chain.Collect(false, hooks);
+			Assert::AreEqual(size_t{ 1 }, hooks.size(), L"libplacebo rejected DV trims.glsl");
+			const pl_hook* hook = hooks[0];
+
+			const pl_raw_primaries* prim = pl_raw_primaries_get(PL_COLOR_PRIM_BT_2020);
+			const double r[2] = { prim->red.x, prim->red.y }, g[2] = { prim->green.x, prim->green.y };
+			const double b[2] = { prim->blue.x, prim->blue.y }, w[2] = { prim->white.x, prim->white.y };
+			DolbyVisionTrims::Signal signal = DvTrimsContractRef::PqSignal(600.0);
+			DolbyVisionTrims::LuminanceWeights(r, g, b, w, signal.kr, signal.kg, signal.kb);
+			const DvDolbyStyle::IctcpSignal is = DvDolbyStyle::MakeSignal(signal, r, g, b, w);
+			DvTrimSelection::ExtParams trim;
+			trim.base.saturationGain = 0.25;
+			Assert::IsTrue(DvTrimSelection::ExtrasNeutral(trim), L"precondition: the L2 arithmetic (dv_ext 0)");
+
+			auto half = [](double x)
+			{
+				if (x == 0.0) return 0.0;
+				int e = 0;
+				const double m = std::frexp(x, &e);
+				return std::ldexp(std::round(m * 2048.0) / 2048.0, e);
+			};
+			auto codeOf = [](double v) { return 255.0 * (std::min)(1.0, (std::max)(0.0, v)); };
+			auto acceptable = [&signal](double expectedCode, double got, double scale)
+			{
+				if (std::fabs(expectedCode - got) <= 1.5)
+					return true;
+				const double nitsDiff = std::fabs(DolbyVisionTrims::ToNits(expectedCode / 255.0, signal) -
+					DolbyVisionTrims::ToNits(got / 255.0, signal));
+				return nitsDiff <= 2e-3 * scale + 1e-3;
+			};
+			for (const bool ictcp : { false, true })
+			{
+				for (const auto& kv : DvTrimSelection::ShaderParameters(trim))
+					Assert::IsTrue(CustomHookChain::SetHookParameter(hook, kv.first, kv.second));
+				for (const auto& kv : DvDolbyStyle::ShaderParameters(ictcp, prim))
+					Assert::IsTrue(CustomHookChain::SetHookParameter(hook, kv.first, kv.second));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "dv_signal_pq", 1.0));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "dv_gamma", signal.gamma));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "dv_peak_nits", signal.peakNits));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "dv_peak_pq", DolbyVisionTrims::PqFromNits(signal.peakNits)));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "dv_near_black_nits",
+					DolbyVisionTrims::NitsFromPq(DolbyVisionTrims::kNearBlackPq)));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "dv_kr", signal.kr));
+				Assert::IsTrue(CustomHookChain::SetHookParameter(hook, "dv_kb", signal.kb));
+				const auto trimmed = fixture.RenderCoordinateField(hook);
+				int compared = 0, excluded = 0, loose = 0, aboveWhite = 0, discriminating = 0;
+				for (size_t i = 0; i < trimmed.size(); ++i)
+				{
+					const double v[3] = { half(baseline[i].r / 255.0), half(baseline[i].g / 255.0), half(baseline[i].b / 255.0) };
+					double scale = 0.0;
+					for (int c = 0; c < 3; ++c)
+						scale = (std::max)(scale, std::fabs(DolbyVisionTrims::ToNits(v[c], signal)));
+					double base[3] = { v[0], v[1], v[2] }, contract[3] = { v[0], v[1], v[2] };
+					bool above = false;
+					if (ictcp)
+					{
+						bool baseBisected = false, contractBisected = false;
+						IctcpPixel(base, trim, is, nullptr, false, false, &baseBisected);
+						IctcpPixel(contract, trim, is, nullptr, false, true, &contractBisected);
+						if (baseBisected || contractBisected)
+						{
+							++excluded;
+							continue;
+						}
+						double pos[3], ictcpIn[3];
+						for (int c = 0; c < 3; ++c)
+							pos[c] = (std::max)(0.0, DolbyVisionTrims::ToNits(v[c], signal));
+						if (pos[0] + pos[1] + pos[2] > 0.0)
+						{
+							DvDolbyStyle::ToIctcp(pos, is.toLms, ictcpIn);
+							above = ictcpIn[0] > DolbyVisionTrims::PqFromNits(signal.peakNits);
+						}
+					}
+					else
+					{
+						BaseL2::ApplyPixel(base, trim.base, signal);
+						const RgbSplit a = Analyse(v, signal, trim.base.saturationGain, trim.base.chromaWeight, &L2CurveThunk, &trim.base);
+						above = a.Y > 0.0 && a.t > 1.0;
+						if (above)
+						{
+							Assert::IsTrue(a.loopIdle, L"precondition: a desaturating gain never reaches the limit loop");
+							double nits[3];
+							ContractRgbNits(a, nits);
+							for (int c = 0; c < 3; ++c)
+								contract[c] = DolbyVisionTrims::FromNits(nits[c], signal);
+						}
+						else
+						{
+							for (int c = 0; c < 3; ++c)
+								contract[c] = base[c];
+						}
+					}
+					aboveWhite += above ? 1 : 0;
+					const double got[3] = { static_cast<double>(trimmed[i].r), static_cast<double>(trimmed[i].g),
+						static_cast<double>(trimmed[i].b) };
+					bool pixelDiscriminates = false;
+					for (int c = 0; c < 3; ++c)
+					{
+						const double expected = codeOf(contract[c]);
+						Assert::IsTrue(acceptable(expected, got[c], scale), (std::wstring(ictcp ? L"ICtCp" : L"L2") +
+							L" SCO-C-8: GPU vs the above-white contract at pixel " + std::to_wstring(i) + L" channel " +
+							std::to_wstring(c) + L": contract " + std::to_wstring(expected) + L", base " +
+							std::to_wstring(codeOf(base[c])) + L", GPU " + std::to_wstring(got[c])).c_str());
+						loose += std::fabs(expected - got[c]) > 1.5 ? 1 : 0;
+						const double baseCode = codeOf(base[c]);
+						bool overlap = std::fabs(baseCode - expected) <= 3.0;   // a code within 1.5 of both exists
+						for (int k = 0; k <= 255 && !overlap; ++k)
+							overlap = acceptable(baseCode, k, scale) && acceptable(expected, k, scale);
+						pixelDiscriminates = pixelDiscriminates || !overlap;
+					}
+					discriminating += pixelDiscriminates ? 1 : 0;
+					++compared;
+				}
+				const int field = static_cast<int>(trimmed.size());
+				Logger::WriteMessage((std::string(ictcp ? "ICtCp" : "L2") + " above-white: " + std::to_string(aboveWhite) +
+					" pixels above the peak, " + std::to_string(discriminating) + " discriminating, " + std::to_string(excluded) +
+					" excluded (bisection), " + std::to_string(loose) + " samples beyond 1.5 codes\n").c_str());
+				Assert::IsTrue(compared * 2 >= field, L"most of the field is compared");
+				Assert::IsTrue(discriminating * 100 >= field, L"negative control: >= 1% of the pixels tell the base from the contract");
+				Assert::IsTrue(loose * 100 <= compared * 3 * 5, L"at most 5% of samples beyond 1.5 codes");
+			}
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);
 		}
 
 		// Delta 13: the shader matches its reference on the GPU.

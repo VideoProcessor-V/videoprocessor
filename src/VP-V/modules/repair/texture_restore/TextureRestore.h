@@ -1,6 +1,7 @@
 #pragma once
 
 #include <VP-V/core/ScratchArena.h>
+#include <VP-V/core/lib/GeneralRate.h>
 #include <VP-V/modules/control/skeleton/PlTexBackend.h>
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 #include <VP-V/modules/repair/grain_split/shared/BandFromBase.h>
@@ -32,7 +33,9 @@ namespace TextureRestore
 	// constants are repair.grain_split's ONE law (GrainSplit::DefaultParams: 16 px tile, 4 sub-blocks, 4 quiet, 2,
 	// 2.2 / 3.8, kappa 2). Read here by name, never copied; the values are unchanged.
 	constexpr GrainSplit::Params kGrainLaw = GrainSplit::DefaultParams();
-	constexpr double kSigma1 = VpUnit::BandFromBase::kSigmaFine, kSigma2 = VpUnit::BandFromBase::kSigmaBase, kSigma3 = VpUnit::BandFromBase::kSigmaLow;   // band splits (px at <= 2160 lines)
+	// band splits (px at <= 2160 lines)
+	constexpr double kSigma1 = VpUnit::BandFromBase::kSigmaFine, kSigma2 = VpUnit::BandFromBase::kSigmaBase;
+	constexpr double kSigma3 = VpUnit::BandFromBase::kSigmaLow;
 	constexpr double kTilePx = kGrainLaw.blockPx;                     // tile size at <= 2160 lines (x GrainScale)
 	constexpr int kSubBlocks = kGrainLaw.subBlocks;                   // per tile axis (16 sub-blocks)
 	constexpr int kQuietSubBlocks = kGrainLaw.quietSubBlocks;         // the quietest sub-blocks averaged for the grain level
@@ -40,6 +43,8 @@ namespace TextureRestore
 	constexpr double kGrainCal1 = kGrainLaw.grainCal, kGrainCal2 = kGrainLaw.grainCal2;   // pure grain reads about its own energy
 	constexpr double kGrainExcess = 1.25;      // texture = the energy above this many grain levels
 	constexpr double kWienerKappa = kGrainLaw.kappa;                  // pixel split: texture where the local energy exceeds kappa x grain
+	// P-TD E4 (owner 12-05): the grain gain deviates from the source by at most this fraction (bounded measured deviation, +10%).
+	constexpr double kGrainGainBound = 0.10;
 	constexpr double kGrainMargin = 0.35;      // grain gain dead zone (relative: the peak-hold of a noisy estimate)
 	constexpr double kTextureMargin = 0.5;     // texture gain dead zone (grain levels of the band)
 	constexpr double kFocusLo = 0.15, kFocusHi = 0.21;    // F: none (step blur 2.5 px) .. full (1.7 px)
@@ -90,7 +95,10 @@ namespace TextureRestore
 		return 0.5 + 2.5 * (1.0 - q);
 	}
 	// The low-band change allowance (RMS of the change), in the signal's codes.
-	inline double MeanAllowanceCodes(double bitrateQuality, int colorDepth) { return kMeanAllowance * CodingNoiseCodes8(bitrateQuality) * EightBitStep(colorDepth); }
+	inline double MeanAllowanceCodes(double bitrateQuality, int colorDepth)
+	{
+		return kMeanAllowance * CodingNoiseCodes8(bitrateQuality) * EightBitStep(colorDepth);
+	}
 	// The per-frame decay of the reference energies.
 	inline double Decay(double sourceHz)
 	{
@@ -199,6 +207,7 @@ namespace TextureRestore
 		unsigned long long failures = 0, frames = 0, sceneMissing = 0, scenePartials = 0, sceneFadeRestarts = 0;
 		unsigned long long sceneSoftResets = 0, sceneVectorVetoes = 0, p11EnergyHits = 0, p11EnergyFallbacks = 0;
 		unsigned long long localSplitRuns = 0, pulseYields = 0;
+		GeneralRate::FallbackNotice rateNotice;   // TR-12: sourceHz == 0 (kReferenceHz assumed) shows as "rate assumed"
 		bool lastYieldedToPulse = false;
 		double sceneSoftStrengthSum = 0.0;
 		VpDetailRestore::SoftResetWatch softWatch;

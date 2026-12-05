@@ -31,7 +31,7 @@ namespace VideoProcessorTest
 
 		static Run Execute(int frames, unsigned lateMask)
 		{
-			CameraLinkTest::Rig rig;
+			CameraLinkTest::Rig rig(2, CameraLinkTest::SynthDims());   // Addendum 2: sized for the Grid4K fit's blocks in P7
 			CameraLink::CameraRecordPool pool(rig.Ring());
 			CameraLink::FitCounters counters;
 			CameraLink::CameraFitProducer producer(CameraModel::Config(), &counters);
@@ -62,7 +62,7 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(PublishesThroughTheSlotProtocolAndTheSealAccepts)
 		{
-			CameraLinkTest::Rig rig;
+			CameraLinkTest::Rig rig(2, CameraLinkTest::SynthDims());   // Addendum 2: sized for the Grid4K fit's blocks in P7
 			CameraLink::CameraRecordPool pool(rig.Ring());
 			CameraLink::FitCounters counters;
 			CameraLink::CameraFitProducer producer(CameraModel::Config(), &counters);
