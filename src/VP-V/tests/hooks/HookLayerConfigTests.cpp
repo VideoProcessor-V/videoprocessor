@@ -100,6 +100,95 @@ namespace
 		void AfterApply(CPH::ConfigFormApi&) override { throw 1; }
 	};
 
+	// SW-HOSTCORE item 4 (CORE-8): a provider failure is never swallowed. CONTRACT (swc-hostcore-spec.md item 4):
+	//   virtual const char* IConfigPageProvider::ProviderName() const   (default "unnamed VP-V config provider")
+	//   std::vector<std::string> ConfigPageHost::TakeProviderFailures()  (returns and clears)
+	// Each fan-out catches per provider, records "<Step>: <ProviderName>: <what() or 'unknown exception'>" and, when
+	// api.editorKit() is non-null, calls editorKit()->setWarningStatus(text). On e25669215 these tests do not compile
+	// (no ProviderName, no TakeProviderFailures) and the fan-outs swallow the failure (catch (...) {}): that is the RED.
+
+	// An editor kit that records the warnings shown on the Config status.
+	class WarningKit : public CPH::EditorKit
+	{
+	public:
+		std::vector<std::string> warnings;
+		void setWarningStatus(const QString& text) override { warnings.push_back(text.toStdString()); }
+	};
+
+	class KitApi : public NullApi
+	{
+	public:
+		explicit KitApi(CPH::EditorKit* kit) : kit_(kit) {}
+		CPH::EditorKit* editorKit() override { return kit_; }
+	private:
+		CPH::EditorKit* kit_;
+	};
+
+	// The six fan-out steps, by the step name the failure text carries.
+	enum class Step { AppendPages, OnBillField, MigrateOnLoad, BeforeSave, AfterApply, OnEditorClosing };
+	const Step kSteps[] = { Step::AppendPages, Step::OnBillField, Step::MigrateOnLoad, Step::BeforeSave, Step::AfterApply,
+		Step::OnEditorClosing };
+
+	const char* StepName(Step step)
+	{
+		switch (step)
+		{
+		case Step::AppendPages: return "AppendPages";
+		case Step::OnBillField: return "OnBillField";
+		case Step::MigrateOnLoad: return "MigrateOnLoad";
+		case Step::BeforeSave: return "BeforeSave";
+		case Step::AfterApply: return "AfterApply";
+		case Step::OnEditorClosing: return "OnEditorClosing";
+		}
+		return "?";
+	}
+
+	// Throws in exactly one step: std::runtime_error("boom"), or an int (no what()) when `plainThrow`.
+	class NamedThrower : public CPH::IConfigPageProvider
+	{
+	public:
+		NamedThrower(Step step, bool plainThrow) : step_(step), plainThrow_(plainThrow) {}
+		const char* ProviderName() const override { return "hooktest.named_thrower"; }
+		void AppendPages(CPH::ConfigFormApi&, std::vector<CPH::ConfigPage>&) override { Fail(Step::AppendPages); }
+		void OnBillField(const QString&, const QString&, QWidget*, CPH::ConfigFormApi&) override { Fail(Step::OnBillField); }
+		bool MigrateOnLoad(CPH::ConfigFormApi&) override
+		{
+			Fail(Step::MigrateOnLoad);
+			return false;
+		}
+		void BeforeSave(CPH::ConfigFormApi&) override { Fail(Step::BeforeSave); }
+		void AfterApply(CPH::ConfigFormApi&) override { Fail(Step::AfterApply); }
+		void OnEditorClosing(CPH::ConfigFormApi&) override { Fail(Step::OnEditorClosing); }
+	private:
+		void Fail(Step step) const
+		{
+			if (step != step_)
+				return;
+			if (plainThrow_)
+				throw 7;
+			throw std::runtime_error("boom");
+		}
+		Step step_;
+		bool plainThrow_;
+	};
+
+	// Runs one fan-out step of the registry.
+	void RunStep(Step step, CPH::ConfigFormApi& api)
+	{
+		std::vector<CPH::ConfigPage> pages;
+		switch (step)
+		{
+		case Step::AppendPages: CPH::AppendPages(api, pages); break;
+		case Step::OnBillField: CPH::OnBillField(QStringLiteral("p"), QStringLiteral("k"), nullptr, api); break;
+		case Step::MigrateOnLoad: CPH::MigrateOnLoad(api); break;
+		case Step::BeforeSave: CPH::BeforeSave(api); break;
+		case Step::AfterApply: CPH::AfterApply(api); break;
+		case Step::OnEditorClosing: CPH::OnEditorClosing(api); break;
+		}
+	}
+
+	bool Contains(const std::string& text, const char* part) { return text.find(part) != std::string::npos; }
+
 	int Count(const std::vector<std::string>& log, const std::string& entry)
 	{
 		int n = 0;
@@ -162,6 +251,109 @@ namespace
 		require(Count(log, "after:pages") == 1 && Count(log, "after:field:p:k") == 1 &&
 			Count(log, "after:before") == 1 && Count(log, "after:after") == 1,
 			"a provider after a throwing one missed a call");
+	}
+
+	// RED on e25669215: BeforeSave's catch (...) {} shows nothing and keeps nothing.
+	void testThrowingBeforeSaveProviderIsShownByName()
+	{
+		Scope scope;
+		CPH::TakeProviderFailures();   // whatever an earlier test left
+		WarningKit kit;
+		KitApi api(&kit);
+		std::vector<std::string> log;
+		NamedThrower thrower(Step::BeforeSave, false);
+		Recorder after(&log, "after");
+		CPH::Register(&thrower);
+		CPH::Register(&after);
+		CPH::BeforeSave(api);
+		require(Count(log, "after:before") == 1, "the provider after the throwing one did not run");
+		require(kit.warnings.size() == 1, "the failing BeforeSave provider was not shown on the Config status");
+		const std::string& shown = kit.warnings[0];
+		require(Contains(shown, "BeforeSave") && Contains(shown, "hooktest.named_thrower") && Contains(shown, "boom"),
+			"the warning does not name the step, the provider and its exception text");
+		const std::vector<std::string> failures = CPH::TakeProviderFailures();
+		require(failures.size() == 1 && failures[0] == shown, "TakeProviderFailures does not hold the one shown failure");
+		require(CPH::TakeProviderFailures().empty(), "TakeProviderFailures did not clear the list");
+	}
+
+	// RED on e25669215: every fan-out step swallows; each must name its step and the provider, also for a non-std throw.
+	void testEveryFanOutStepNamesTheFailingProvider()
+	{
+		Scope scope;
+		CPH::TakeProviderFailures();
+		for (const bool plainThrow : { false, true })
+			for (const Step step : kSteps)
+			{
+				CPH::ResetForTesting();
+				WarningKit kit;
+				KitApi api(&kit);
+				NamedThrower thrower(step, plainThrow);
+				CPH::Register(&thrower);
+				RunStep(step, api);
+				const std::vector<std::string> failures = CPH::TakeProviderFailures();
+				require(failures.size() == 1 && kit.warnings.size() == 1, "one failure, recorded and shown, per failing step");
+				const char* what = plainThrow ? "unknown exception" : "boom";
+				require(Contains(kit.warnings[0], StepName(step)) && Contains(kit.warnings[0], "hooktest.named_thrower")
+					&& Contains(kit.warnings[0], what), "the warning misses the step, the provider or the exception text");
+				for (const Step other : kSteps)
+					if (other != step)
+						RunStep(other, api);
+				require(CPH::TakeProviderFailures().empty() && kit.warnings.size() == 1, "a step that did not throw reported a failure");
+			}
+	}
+
+	// RED on e25669215 (no TakeProviderFailures): with no editor kit (a fake api) the failure is still recorded.
+	void testFailureWithoutEditorKitIsStillRecorded()
+	{
+		Scope scope;
+		CPH::TakeProviderFailures();
+		NullApi api;
+		NamedThrower thrower(Step::MigrateOnLoad, false);
+		CPH::Register(&thrower);
+		require(!CPH::MigrateOnLoad(api), "a throwing migration reported a change");
+		const std::vector<std::string> failures = CPH::TakeProviderFailures();
+		require(failures.size() == 1 && Contains(failures[0], "MigrateOnLoad") && Contains(failures[0], "hooktest.named_thrower"),
+			"a failure without an editor kit was not recorded");
+	}
+
+	// Negative control: providers that do not throw leave no warning and no failure on any step.
+	void testNonThrowingProvidersLeaveNoWarning()
+	{
+		Scope scope;
+		CPH::TakeProviderFailures();
+		WarningKit kit;
+		KitApi api(&kit);
+		std::vector<std::string> log;
+		Recorder a(&log, "a", true);
+		Recorder b(&log, "b");
+		CPH::Register(&a);
+		CPH::Register(&b);
+		for (const Step step : kSteps)
+			RunStep(step, api);
+		require(kit.warnings.empty(), "a non-throwing provider produced a warning");
+		require(CPH::TakeProviderFailures().empty(), "a non-throwing provider produced a failure entry");
+		require(Count(log, "a:before") == 1 && Count(log, "b:after") == 1, "the providers were not called");
+	}
+
+	// RED on e25669215 (no ProviderName): every VP-V provider names itself, distinctly, so a failure says which one failed.
+	void testEveryVpvProviderHasItsOwnName()
+	{
+		Scope scope;
+		Vpv::RegisterConfigProviders();
+		CPH::IConfigPageProvider unnamed;   // the interface's own default (every member has a default body)
+		const std::string fallback = unnamed.ProviderName() ? unnamed.ProviderName() : "";
+		require(!fallback.empty(), "the default provider name is empty");
+		std::vector<std::string> names;
+		for (const CPH::IConfigPageProvider* p : CPH::Detail::Registry())
+		{
+			const char* name = p->ProviderName();
+			require(name != nullptr && name[0] != 0, "a VP-V provider has no name");
+			require(fallback != name, "a VP-V provider keeps the default name");
+			for (const std::string& seen : names)
+				require(seen != name, "two VP-V providers share a name");
+			names.push_back(name);
+		}
+		require(!names.empty(), "no VP-V provider is registered");
 	}
 
 	void writeCinemaFixture(const QString& path)
@@ -253,6 +445,11 @@ int RunHookLayerConfigTests(const std::function<int(const char*, const std::func
 	failures += run("HookLayerConfigTests: empty registry is inert", testEmptyRegistryIsInert);
 	failures += run("HookLayerConfigTests: registration order is call order", testRegistrationOrderIsCallOrder);
 	failures += run("HookLayerConfigTests: a throwing provider is skipped", testThrowingProviderIsSkipped);
+	failures += run("HookLayerConfigTests: a throwing BeforeSave provider is shown by name", testThrowingBeforeSaveProviderIsShownByName);
+	failures += run("HookLayerConfigTests: every fan-out step names the failing provider", testEveryFanOutStepNamesTheFailingProvider);
+	failures += run("HookLayerConfigTests: a failure without an editor kit is still recorded", testFailureWithoutEditorKitIsStillRecorded);
+	failures += run("HookLayerConfigTests: non-throwing providers leave no warning", testNonThrowingProvidersLeaveNoWarning);
+	failures += run("HookLayerConfigTests: every VP-V provider has its own name", testEveryVpvProviderHasItsOwnName);
 	failures += run("HookLayerConfigTests: editor without providers has no extra pages", testEditorWithoutProvidersHasNoExtraPages);
 	failures += run("HookLayerConfigTests: editor calls providers", testEditorCallsProviders);
 	return failures;
