@@ -4,6 +4,9 @@
 #include <cmath>
 #include <cstdio>
 
+#include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/FallbackPlainText.h>
+#include <VP-V/core/FallbackStatus.h>
 #include <VP-V/modules/output/dither/CustomHookChain.h>
 
 #include <map>
@@ -519,6 +522,45 @@ namespace VideoProcessorTest
 			Assert::AreEqual(std::string("missing"), failures[0]);
 			Assert::AreEqual(std::string("broken"), failures[1]);
 			Assert::AreEqual(std::string("not loaded"), chain.QuantizerProblem());
+		}
+
+		// CF-D B (ADDENDUM 1): the "custom hooks" row is engaged by the host where the custom shader status is published
+		// (LvrHostAccess.inl PublishCustomShaderStatus: SyncFallback(CustomHooksNotLoaded(customHooks.LoadFailures()))).
+		// The site itself is pinned by tools/test_fallback_catalog_callers.py WiredCatalogSites; this is the same
+		// composition on the chain: a hook that fails to load engages the row by name, a chain that loads releases it.
+		TEST_METHOD(LoadFailuresEngageTheCustomHooksRowAndAFullLoadReleasesIt)
+		{
+			FakeShaders shaders;
+			shaders.files["broken.glsl"] = "OUTPUT FAIL";
+			shaders.files["good.glsl"] = "CHROMA";
+			CustomHookChain::Chain chain(shaders.Loader());
+			FallbackStatus::Registry reg;
+			chain.Configure({ CustomRule("broken", "broken.glsl", 1), CustomRule("good", "good.glsl", 2) });
+			chain.Ensure(Output2560x1600());
+			const FallbackCatalog::Decision failed = FallbackCatalog::CustomHooksNotLoaded(chain.LoadFailures());
+			Assert::IsTrue(failed.engaged, L"a hook that did not load is shown");
+			Assert::AreEqual(std::string("custom hooks"), failed.id);
+			Assert::IsTrue(failed.reason.find("broken") != std::string::npos, L"the failed hook is named");
+			Assert::IsTrue(failed.reason.find("good") == std::string::npos, L"the loaded hook is not named");
+			FallbackCatalog::Sync(reg, failed);
+			Assert::IsTrue(reg.Engaged("custom hooks"), L"the Fallbacks registry carries the row");
+			Assert::IsFalse(std::string(FallbackPlainText::Sentence(failed.id)).empty(), L"the one-time notice has its sentence");
+
+			// Negative control: the same chain with only loadable hooks releases the row.
+			chain.Configure({ CustomRule("good", "good.glsl", 2) });
+			chain.Ensure(Output2560x1600());
+			const FallbackCatalog::Decision loaded = FallbackCatalog::CustomHooksNotLoaded(chain.LoadFailures());
+			Assert::IsFalse(loaded.engaged, L"every hook loaded: nothing to show");
+			FallbackCatalog::Sync(reg, loaded);
+			Assert::IsFalse(reg.Engaged("custom hooks"), L"released on the next publish");
+
+			// Negative control: a failed output quantizer is reported by QuantizerProblem, not as a custom hook.
+			FakeShaders quant;
+			quant.files["quant.glsl"] = "OUTPUT FAIL VP_OUTPUT_QUANTIZER";
+			CustomHookChain::Chain quantChain(quant.Loader());
+			quantChain.Configure({ CustomRule("quant", "quant.glsl", 1) });
+			quantChain.Ensure(Output2560x1600());
+			Assert::IsFalse(FallbackCatalog::CustomHooksNotLoaded(quantChain.LoadFailures()).engaged);
 		}
 
 		TEST_METHOD(LoadFailuresNamesTheFileWhenTheRuleHasNoName)

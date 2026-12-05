@@ -8,11 +8,10 @@ engaged" entry (no silent fallbacks works both ways: a row the user can never se
 Production = src/**/*.{cpp,h,inl,hpp} outside tests folders, *Tests.cpp / *Test.cpp, 3rdparty and x64, with comments
 stripped, and excluding the catalog files themselves (FallbackCatalog.cpp/.h, FallbackPlainText.h).
 
-PRE_EXISTING lists the ids that were already caller-less at 953515e85 for causes outside CF-D (reported to the CF-D
-integrator for the LOW sweep). It is a ratchet, not an allow-list for new rows: an id listed there that gains a caller
-or leaves the catalog fails the census until it is removed from the list, and no id may be added to it.
-grain_sep.repeat_gate_off is deliberately NOT listed: at 953515e85 it has no production caller, so this census fails
-there; the CF-D blue removal of the row turns it green.
+No exceptions (CF-D spec ADDENDUM 1, Lead 2): every caller-less id is either wired at its real downgrade site or
+removed from the catalog. At 953515e85 the census fails with 10 ids: grain_sep.repeat_gate_off (item 4) and composed
+vectors, custom hooks, diagnostic override, output range, output request, refresh rate, skeleton_admission, subtitle
+detection, td motion (the job B round 2 LOW sweep).
 
 Run: python -I tools/test_fallback_catalog_callers.py
 """
@@ -42,19 +41,6 @@ PLAIN = "src/VP-V/core/FallbackPlainText.h"
 CATALOG_FILES = (CATALOG_CPP, CATALOG_H, PLAIN)
 EXTS = (".cpp", ".h", ".inl", ".hpp")
 SKIP_PARTS = ("3rdparty", "x64", "tests")
-
-# Caller-less at 953515e85 (base of claude/cfd-slot-red), causes outside CF-D. Shrink only.
-PRE_EXISTING = frozenset({
-    "composed vectors",
-    "custom hooks",
-    "diagnostic override",
-    "output range",
-    "output request",
-    "refresh rate",
-    "skeleton_admission",
-    "subtitle detection",
-    "td motion",
-})
 
 HEADER_NAME = re.compile(r"\b(?:class|struct)\s+(\w+)|(\w+)\s*\([^()]*(?:\([^()]*\)[^()]*)*\)\s*(?:const\s*)?(?:noexcept\s*)?$")
 STRING_LITERAL = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
@@ -154,20 +140,179 @@ class CatalogCallerCensus(unittest.TestCase):
         cls.dead = callerless(ROOT)   # one scan of the repository for the class
 
     def test_every_catalog_id_has_a_production_caller(self):
-        missing = [i for i in self.dead if i not in PRE_EXISTING]
-        self.assertEqual(missing, [], "catalog ids nothing in production can engage (dead Fallbacks engaged rows): %s" % missing)
+        self.assertEqual(self.dead, [], "catalog ids nothing in production can engage (dead Fallbacks engaged rows): %s" % self.dead)
 
-    def test_dead_repeat_gate_row_is_not_excused(self):
-        # The R13 row may only go green by leaving the catalog (or by gaining a real caller), never by being listed.
-        self.assertNotIn("grain_sep.repeat_gate_off", PRE_EXISTING)
+    def test_the_census_has_no_exception_list(self):
+        # ADDENDUM 1: no pre-existing / allow list may come back (a listed id would make the alarm quiet, rule 13).
+        names = [n for n in globals() if re.search(r"PRE_?EXISTING|ALLOW|BASELINE|EXEMPT|KNOWN", n)]
+        self.assertEqual(names, [])
 
-    def test_pre_existing_list_only_shrinks(self):
-        ids = set(all_ids(L.read(os.path.join(ROOT, CATALOG_CPP))))
-        dead = set(self.dead)
-        gone = sorted(PRE_EXISTING - ids)
-        wired = sorted((PRE_EXISTING & ids) - dead)
-        self.assertEqual(gone, [], "listed ids no longer in the catalog: remove them from PRE_EXISTING")
-        self.assertEqual(wired, [], "listed ids now have a production caller: remove them from PRE_EXISTING")
+
+def function_body(text, head):
+    """The comment-stripped {...} body of the first function whose header matches the regex head, or None."""
+    stripped = L.strip_comments(text)
+    m = re.search(head + r"[^;{]*\{", stripped)
+    if not m:
+        return None
+    depth, i = 0, m.end() - 1
+    for j in range(i, len(stripped)):
+        if stripped[j] == "{":
+            depth += 1
+        elif stripped[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return stripped[i + 1:j]
+    return None
+
+
+# ADDENDUM 1 wired rows: (id, file, function header regex, call regex the body must hold). The call names the decision
+# AND its real input, so a row engaged from a constant (or from another function) does not pass.
+WIRED_SITES = (
+    ("custom hooks", "src/VP-V/host/LvrHostAccess.inl", r"void\s+VpvHostAccess::ImplState::PublishCustomShaderStatus\s*\(\s*\)",
+     r"SyncFallback\s*\(\s*FallbackCatalog::CustomHooksNotLoaded\s*\(\s*customHooks\s*\.\s*LoadFailures\s*\(\s*\)\s*\)\s*\)"),
+    ("diagnostic override", "src/VP-V/modules/control/diagnostics/DiagnosticOverridesModule.h", r"void\s+OnStatus\s*\(",
+     r"FallbackCatalog::DiagnosticOverrides\s*\(\s*provider_\s*\(\s*\)\s*\)"),
+)
+
+
+def site_holds(text, head, call):
+    body = function_body(text, head)
+    return body is not None and re.search(call, body) is not None
+
+
+class WiredCatalogSites(unittest.TestCase):
+    """The two rows ADDENDUM 1 wires are engaged at their real downgrade site from the real input (RED on 953515e85: neither
+    function calls the catalog there). Engage/release behaviour: CustomHookChainTests
+    LoadFailuresEngageTheCustomHooksRowAndAFullLoadReleasesIt, DiagnosticOverridesModuleTests
+    FallbacksRowIsTheCatalogDecisionAndReleasesWithoutOverrides."""
+
+    def test_each_wired_row_is_decided_at_its_site_from_the_real_input(self):
+        for rid, rel, head, call in WIRED_SITES:
+            text = L.read(os.path.join(ROOT, rel))
+            self.assertIsNotNone(function_body(text, head), "%s: site function not found in %s" % (rid, rel))
+            self.assertTrue(site_holds(text, head, call), "%s: %s does not decide the row from its real input" % (rid, rel))
+
+    def test_negative_controls_on_synthetic_sites(self):
+        head, call = WIRED_SITES[0][2], WIRED_SITES[0][3]
+        good = ("void VpvHostAccess::ImplState::PublishCustomShaderStatus()\n{\n\tPublish(h);\n"
+                "\tSyncFallback(FallbackCatalog::CustomHooksNotLoaded(customHooks.LoadFailures()));\n}\n")
+        self.assertTrue(site_holds(good, head, call))
+        commented = good.replace("\tSyncFallback", "\t// SyncFallback")
+        self.assertFalse(site_holds(commented, head, call), "a commented-out call does not count")
+        constant = good.replace("customHooks.LoadFailures()", "std::vector<std::string>{}")
+        self.assertFalse(site_holds(constant, head, call), "a row decided from a constant does not count")
+        elsewhere = ("void VpvHostAccess::ImplState::PublishCustomShaderStatus()\n{\n\tPublish(h);\n}\n"
+                     "void Other()\n{\n\tSyncFallback(FallbackCatalog::CustomHooksNotLoaded(customHooks.LoadFailures()));\n}\n")
+        self.assertFalse(site_holds(elsewhere, head, call), "a call in another function does not count")
+
+
+OUTPUT_SITE = ("src/VP-V/segments/CoreSegments.inl", r"VpvS3FrameGuard\s+VpvHostAccess::CollectFrameHooks\s*\(")
+INPUTS = ("h.swapchainBlit", "h.suppressLimitedNegotiation", "h.actualOutput.safeToRender",
+          "h.actualOutput.requestedEncodingActive", "h.actualOutput.reason.empty()")
+
+
+def decision_law(body, function):
+    """A Python predicate for the first argument of SyncFallback(FallbackCatalog::<function>(arg, ...)) in body, built from
+    the production expression itself: the argument (or the const bool locals it names) is translated && / || / ! -> and
+    / or / not over the host inputs in INPUTS. None when the call or a definition is missing or uses anything else."""
+    m = re.search(r"SyncFallback\s*\(\s*FallbackCatalog::%s\s*\(\s*([^,]+?)\s*," % function, body)
+    if not m:
+        return None
+    defs = dict(re.findall(r"const\s+bool\s+(\w+)\s*=\s*([^;]+);", body))
+
+    def expand(expr, depth=0):
+        if depth > 4 or "!=" in expr or "==" in expr:
+            return None
+        out = expr
+        for name in sorted(INPUTS, key=len, reverse=True):
+            out = out.replace(name, " V[%r] " % name)
+        for local, sub in defs.items():
+            if re.search(r"\b%s\b" % local, out):
+                inner = expand(sub, depth + 1)
+                if inner is None:
+                    return None
+                out = re.sub(r"\b%s\b" % local, lambda _m: "(" + inner + ")", out)
+        out = out.replace("&&", " and ").replace("||", " or ").replace("!", " not ")
+        rest = re.sub(r"V\[[^\]]*\]|\band\b|\bor\b|\bnot\b|[()\s]", "", out)
+        return out if rest == "" else None
+
+    expr = expand(m.group(1))
+    if expr is None:
+        return None
+    return lambda V: bool(eval(expr, {"__builtins__": {}}, {"V": V}))
+
+
+def truth_table():
+    for bits in range(1 << len(INPUTS)):
+        yield {name: bool(bits >> i & 1) for i, name in enumerate(INPUTS)}
+
+
+def composed(V):
+    return V["h.swapchainBlit"] and V["h.suppressLimitedNegotiation"]
+
+
+def rejected(V):
+    return (not composed(V) and V["h.actualOutput.safeToRender"] and not V["h.actualOutput.requestedEncodingActive"]
+            and not V["h.actualOutput.reason.empty()"])
+
+
+class OutputRowsEngageOnTheRealCondition(unittest.TestCase):
+    """ADDENDUM 1 (blue 27c4da4c0): "output range" and "output request" are decided in CollectFrameHooks from VP-V's view of
+    Bill's negotiated output. The production expressions are evaluated over every combination of the 5 host inputs.
+    RED on 953515e85: CollectFrameHooks syncs neither row."""
+
+    @classmethod
+    def setUpClass(cls):
+        text = L.read(os.path.join(ROOT, OUTPUT_SITE[0]))
+        cls.body = function_body(text, OUTPUT_SITE[1]) or ""
+
+    def law(self, function):
+        f = decision_law(self.body, function)
+        self.assertIsNotNone(f, "%s: no SyncFallback(FallbackCatalog::%s(<bool law over the host inputs>, ...)) in "
+                             "CollectFrameHooks" % (function, function))
+        return f
+
+    def test_output_range_engages_exactly_on_the_composed_limited_fallback(self):
+        f = self.law("OutputRangeComposed")
+        for V in truth_table():
+            self.assertEqual(f(V), composed(V), V)
+        # Negative controls: a flip swapchain, or a blit swapchain with Limited negotiated, releases the row.
+        base = {n: False for n in INPUTS}
+        self.assertFalse(f(dict(base, **{"h.suppressLimitedNegotiation": True})))
+        self.assertFalse(f(dict(base, **{"h.swapchainBlit": True})))
+        self.assertTrue(f(dict(base, **{"h.swapchainBlit": True, "h.suppressLimitedNegotiation": True})))
+
+    def test_output_request_engages_only_on_an_unhonoured_safe_request_with_a_reason(self):
+        f = self.law("OutputRequestRejected")
+        for V in truth_table():
+            self.assertEqual(f(V), rejected(V), V)
+        hit = {"h.swapchainBlit": False, "h.suppressLimitedNegotiation": False, "h.actualOutput.safeToRender": True,
+               "h.actualOutput.requestedEncodingActive": False, "h.actualOutput.reason.empty()": False}
+        self.assertTrue(f(hit))
+        # Negative controls: honoured request, no reason, unsafe render, or the composed fallback (shown by output range).
+        self.assertFalse(f(dict(hit, **{"h.actualOutput.requestedEncodingActive": True})))
+        self.assertFalse(f(dict(hit, **{"h.actualOutput.reason.empty()": True})))
+        self.assertFalse(f(dict(hit, **{"h.actualOutput.safeToRender": False})))
+        self.assertFalse(f(dict(hit, **{"h.swapchainBlit": True, "h.suppressLimitedNegotiation": True})))
+
+    def test_the_two_rows_never_engage_together(self):
+        r, q = self.law("OutputRangeComposed"), self.law("OutputRequestRejected")
+        self.assertFalse(any(r(V) and q(V) for V in truth_table()))
+
+    def test_law_reader_negative_controls(self):
+        good = ("const bool composedLimited = h.swapchainBlit && h.suppressLimitedNegotiation;\n"
+                "SyncFallback(FallbackCatalog::OutputRangeComposed(composedLimited, h.actualOutput.reason));\n")
+        f = decision_law(good, "OutputRangeComposed")
+        self.assertTrue(all(f(V) == composed(V) for V in truth_table()))
+        wrong = good.replace("&&", "||")
+        g = decision_law(wrong, "OutputRangeComposed")
+        self.assertFalse(all(g(V) == composed(V) for V in truth_table()), "a wrong law is caught")
+        self.assertIsNone(decision_law(good.replace("h.swapchainBlit", "h.otherFlag"), "OutputRangeComposed"),
+                          "an input outside INPUTS is refused")
+        self.assertIsNone(decision_law(good.replace("composedLimited,", "true,"), "OutputRangeComposed"),
+                          "a constant is refused")
+        commented = L.strip_comments("// " + good.replace("\n", "\n// "))
+        self.assertIsNone(decision_law(commented, "OutputRangeComposed"), "a commented-out site is refused")
 
 
 class CensusNegativeControls(unittest.TestCase):
