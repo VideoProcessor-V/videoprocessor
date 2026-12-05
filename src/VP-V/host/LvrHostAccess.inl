@@ -4115,17 +4115,31 @@ bool VpvHostAccess::GetActivityToastSnapshot(
 	return s && Vpv::Diagnostics::ActivityToastGpu::GetSnapshot(s, snapshot);
 }
 
+namespace
+{
+	// The renderer pathway predicate over an explicit Impl key (the renderer's own m_impl in production).
+	bool RendererOriginalPathwayOver(const LibplaceboVideoRenderer& r, const void* implKey) noexcept
+	{
+		const VpvHostAccess::RendererState* rs = VpvHostStore::FindRenderer(&r);
+		// CORE-9: only Vpv::Renderer owns a RendererState (created eagerly in its constructor). A plain LibplaceboVideoRenderer has
+		// none and runs Bill's Original pathway, so every gated hook returns before it could create one by address.
+		if (!rs)
+			return true;
+		if (rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
+			return true;
+		const VpvHostAccess::ImplState* s = VpvHostStore::FindImpl(implKey);
+		return !s || s->unattachedOriginalLock.load(std::memory_order_acquire) || s->pipelineSlots.OriginalPathway();
+	}
+}
+
 bool VpvHostAccess::IsRendererOriginalPathway(const LibplaceboVideoRenderer& r) noexcept
 {
-	const RendererState* rs = VpvHostStore::FindRenderer(&r);
-	// CORE-9: only Vpv::Renderer owns a RendererState (created eagerly in its constructor). A plain LibplaceboVideoRenderer has
-	// none and runs Bill's Original pathway, so every gated hook returns before it could create one by address.
-	if (!rs)
-		return true;
-	if (rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
-		return true;
-	const ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
-	return !s || s->unattachedOriginalLock.load(std::memory_order_acquire) || s->pipelineSlots.OriginalPathway();
+	return RendererOriginalPathwayOver(r, r.m_impl.get());
+}
+
+bool VpvHostAccess::IsRendererOriginalPathwayForTest(const LibplaceboVideoRenderer& r, const void* implKey) noexcept
+{
+	return RendererOriginalPathwayOver(r, implKey);
 }
 
 bool VpvHostAccess::OnVideoStateCheckRebuild(LibplaceboVideoRenderer& r)

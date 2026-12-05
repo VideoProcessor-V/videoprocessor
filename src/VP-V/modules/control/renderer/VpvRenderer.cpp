@@ -704,17 +704,27 @@ namespace
 //   plainSecondFresh     a second plain renderer constructed at the SAME address, after the same hooks (expected 0)
 //   vpvAfterCtor         a Vpv::Renderer (unattached) after construction (expected 1: the negative control)
 //   vpvAfterDestroy      the same address after the Vpv::Renderer was destroyed (expected 0)
+//   plainOriginalOverVpvImpl  a plain renderer's pathway predicate (IsRendererOriginalPathway's logic) while a registered VP-V
+//                        ImplState (a scene test host, not Original) stands in for its Impl: 1 = Original (expected 1; this is
+//                        the `!rs` line: without it the VP-V Impl would make the plain renderer non-Original and create state)
+//   vpvOriginalOverVpvImpl    the same predicate for a Vpv::Renderer whose unattached lock was cleared, over the same Impl
+//                        (expected 0: the negative control, a renderer WITH state follows its Impl)
 // Returns 1 when the cycle ran, -1 on a null out-param or an exception.
 extern "C" __declspec(dllexport) int __cdecl
 VideoProcessorLibplaceboRendererStateCycleForTest(
 	int32_t* plainAfterHooks, int32_t* plainAfterTeardown, int32_t* plainSecondFresh,
-	int32_t* vpvAfterCtor, int32_t* vpvAfterDestroy)
+	int32_t* vpvAfterCtor, int32_t* vpvAfterDestroy, int32_t* plainOriginalOverVpvImpl, int32_t* vpvOriginalOverVpvImpl)
 {
 	try
 	{
-		if (!plainAfterHooks || !plainAfterTeardown || !plainSecondFresh || !vpvAfterCtor || !vpvAfterDestroy)
+		if (!plainAfterHooks || !plainAfterTeardown || !plainSecondFresh || !vpvAfterCtor || !vpvAfterDestroy ||
+			!plainOriginalOverVpvImpl || !vpvOriginalOverVpvImpl)
 			return -1;
 		NoopRendererStateCallback callback;
+		struct ImplHost
+		{
+			int tag = 0;
+		} implHost;
 		alignas(LibplaceboVideoRenderer) static unsigned char storage[sizeof(LibplaceboVideoRenderer)];
 		LibplaceboVideoRenderer* plain = reinterpret_cast<LibplaceboVideoRenderer*>(storage);
 		auto driveHooks = [](LibplaceboVideoRenderer& r) {
@@ -736,6 +746,22 @@ VideoProcessorLibplaceboRendererStateCycleForTest(
 		Vpv::Renderer* vpv = new Vpv::Renderer(callback, 3, nullptr, nullptr, false, 0, VideoConversionOverride(), false);
 		const LibplaceboVideoRenderer* key = vpv;
 		*vpvAfterCtor = VpvHostAccess::HasRendererStateForTest(*vpv) ? 1 : 0;
+		struct ScopedSceneHost
+		{
+			const void* h;
+			~ScopedSceneHost() { VpvHostAccess::UnregisterSceneTestHost(h); }
+		};
+		if (!VpvHostAccess::RegisterSceneTestHost(&implHost, 24.0))
+		{
+			delete vpv;
+			return -1;
+		}
+		ScopedSceneHost sceneHost{ &implHost };
+		plain = new (storage) LibplaceboVideoRenderer(callback, 4, nullptr, nullptr, false, 0, VideoConversionOverride());
+		*plainOriginalOverVpvImpl = VpvHostAccess::IsRendererOriginalPathwayForTest(*plain, &implHost) ? 1 : 0;
+		plain->~LibplaceboVideoRenderer();
+		VpvHostAccess::SetUnattachedOriginalLock(*vpv, false);
+		*vpvOriginalOverVpvImpl = VpvHostAccess::IsRendererOriginalPathwayForTest(*vpv, &implHost) ? 1 : 0;
 		delete vpv;
 		*vpvAfterDestroy = VpvHostAccess::HasRendererStateForTest(*const_cast<LibplaceboVideoRenderer*>(key)) ? 1 : 0;
 		return 1;

@@ -604,6 +604,9 @@ struct VpvHostAccess
 	static void UnregisterSceneTestHost(const void* h) noexcept;
 	// CORE-9 test seam: true while a VP-V RendererState exists for `r` (a plain renderer must never have one).
 	static bool HasRendererStateForTest(const LibplaceboVideoRenderer& r) noexcept;
+	// CORE-9 test seam: the renderer pathway predicate with the Impl looked up by `implKey` instead of r.m_impl (a registered scene test
+	// host stands in for a built Impl). A renderer with no RendererState (a plain one) is Original whatever the Impl says.
+	static bool IsRendererOriginalPathwayForTest(const LibplaceboVideoRenderer& r, const void* implKey) noexcept;
 	// Test seam: the extension host key (the ImplState) of a registered scene test host, with its frame-analysis store owner registered
 	// the way settings-apply does (configured off). nullptr when `h` is not registered.
 	static const void* PrepareSceneLiveHost(const void* h) noexcept;
