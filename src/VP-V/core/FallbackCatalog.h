@@ -321,6 +321,8 @@ namespace FallbackCatalog
 	Decision SkeletonQueueNotWired(const std::string& unwired);
 	Decision SkeletonQueueStarve(unsigned lead, unsigned peak, const std::string& reduced, uint64_t events);
 	Decision SkeletonLaneLeadCapped(const std::string& note);
+	// FP3-FBCOV: the P15 frame-role producer reduced its look-ahead (short queue, stream end, graph lead above the detector maximum).
+	Decision FramePatternLeadReduced(uint64_t reducedRecords, int leadUsed, int leadWanted);
 	Decision SkeletonRegulatorInput(bool derived, uint64_t noted = 0, double lastNotedMs = 0.0);
 	Decision SkeletonVramUsers(const std::string& names);
 	Decision SkeletonEngineFeed(bool noEngine);

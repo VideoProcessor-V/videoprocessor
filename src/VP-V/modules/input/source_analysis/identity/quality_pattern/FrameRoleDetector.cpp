@@ -449,6 +449,8 @@ namespace QualityPattern
 					? static_cast<uint8_t>(remAhead)
 					: kMaxLeadFrames;
 				FrameRoleDecision fd = ClassifyTargetWithLead(i, window_[i].ev, availLead, /*forceProvisional=*/true);
+				if (fd.produced && availLead < leadFrames_)
+					++counters_.leadReduced;
 				if (fd.produced)
 					window_[i].emitted = true;
 				flushedOut->push_back(std::move(fd));
@@ -506,6 +508,8 @@ namespace QualityPattern
 					? static_cast<uint8_t>(remAhead)
 					: kMaxLeadFrames;
 				FrameRoleDecision fd = ClassifyTargetWithLead(i, window_[i].ev, availLead, /*forceProvisional=*/true);
+				if (fd.produced && availLead < leadFrames_)
+					++counters_.leadReduced;
 				window_[i].emitted = true;
 				pendingFlushed.push_back(std::move(fd));
 			}
@@ -528,6 +532,8 @@ namespace QualityPattern
 					? static_cast<uint8_t>(remAhead)
 					: kMaxLeadFrames;
 				FrameRoleDecision fd = ClassifyTargetWithLead(i, window_[i].ev, availLead, /*forceProvisional=*/true);
+				if (fd.produced && availLead < leadFrames_)
+					++counters_.leadReduced;
 				window_[i].emitted = true;
 				flushed.push_back(std::move(fd));
 			}
@@ -583,6 +589,8 @@ namespace QualityPattern
 					? static_cast<uint8_t>(remAhead)
 					: kMaxLeadFrames;
 				FrameRoleDecision fd = ClassifyTargetWithLead(i, window_[i].ev, availLead, /*forceProvisional=*/true);
+				if (fd.produced && availLead < leadFrames_)
+					++counters_.leadReduced;
 				window_[i].emitted = true;
 				flushed.push_back(std::move(fd));
 			}
@@ -689,8 +697,12 @@ namespace QualityPattern
 			if (window_[i].emitted)
 				continue;
 			const size_t remAhead = window_.size() - 1 - i;
+			// The producer engages the visible frame_pattern_lead_reduced entry from DetectorCounters::leadReduced (this stays pure).
+			// VPV-FALLBACK frame_pattern_lead_reduced
 			const uint8_t availLead = static_cast<uint8_t>((std::min)(static_cast<size_t>(kMaxLeadFrames), remAhead));
 			FrameRoleDecision fd = ClassifyTargetWithLead(i, window_[i].ev, availLead, /*forceProvisional=*/true);
+			if (fd.produced && availLead < leadFrames_)
+				++counters_.leadReduced;
 			if (fd.produced)
 				window_[i].emitted = true;
 			pendingFlushed.push_back(std::move(fd));
@@ -729,8 +741,12 @@ namespace QualityPattern
 			if (window_[i].emitted)
 				continue;
 			const size_t remAhead = window_.size() - 1 - i;
+			// The producer engages the visible frame_pattern_lead_reduced entry from DetectorCounters::leadReduced (this stays pure).
+			// VPV-FALLBACK frame_pattern_lead_reduced
 			const uint8_t availLead = static_cast<uint8_t>((std::min)(static_cast<size_t>(kMaxLeadFrames), remAhead));
 			FrameRoleDecision fd = ClassifyTargetWithLead(i, window_[i].ev, availLead, /*forceProvisional=*/true);
+			if (fd.produced && availLead < leadFrames_)
+				++counters_.leadReduced;
 			window_[i].emitted = true;
 			out.push_back(std::move(fd));
 		}
@@ -751,8 +767,12 @@ namespace QualityPattern
 			if (window_[i].emitted)
 				continue;
 			const size_t remAhead = window_.size() - 1 - i;
+			// The producer engages the visible frame_pattern_lead_reduced entry from DetectorCounters::leadReduced (this stays pure).
+			// VPV-FALLBACK frame_pattern_lead_reduced
 			const uint8_t availLead = static_cast<uint8_t>((std::min)(static_cast<size_t>(kMaxLeadFrames), remAhead));
 			FrameRoleDecision fd = ClassifyTargetWithLead(i, window_[i].ev, availLead, /*forceProvisional=*/true);
+			if (fd.produced && availLead < leadFrames_)
+				++counters_.leadReduced;
 			window_[i].emitted = true;
 			pendingFlushed.push_back(std::move(fd));
 		}
@@ -763,6 +783,8 @@ namespace QualityPattern
 			return dec;
 		}
 		FrameRoleDecision fd = ClassifyTargetWithLead(idx, window_[idx].ev, 0, /*forceProvisional=*/true);
+		if (fd.produced && 0 < leadFrames_)
+			++counters_.leadReduced;
 		if (fd.produced)
 			window_[idx].emitted = true;
 		fd.flushedBeforeCut = std::move(pendingFlushed);

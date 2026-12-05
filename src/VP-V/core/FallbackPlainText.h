@@ -110,6 +110,7 @@ namespace FallbackPlainText
 			{ "camera_link", "Camera-motion sharing is off; steps are running independently" },
 			{ "skeleton_overload", "GPU load is over budget; optional extras or temporal detail were stepped down to keep frames on time" },
 			{ "skeleton_lane", "The background analysis lane is inactive; steps run on demand" },
+			{ "frame_pattern_lead_reduced", "Frame-role detection used fewer frames ahead than it needs; roles are provisional" },
 			{ "skeleton_lane_lead", "Look-ahead analysis could not run ahead of playback on this frame" },
 			{ "skeleton_lead_chain", "Multi-frame look-ahead analysis chain is paused" },
 			{ "skeleton_engine_feed", "Background analysis feed is unavailable; running without look-ahead data" },
