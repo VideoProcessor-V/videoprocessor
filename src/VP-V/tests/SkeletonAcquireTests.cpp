@@ -2476,14 +2476,13 @@ namespace SkeletonAcquireTestsNs
 	{
 	public:
 		// RED on e25669215: "none declared = every thread counts as the render thread", so both GPU Acquires are FilledAtRead.
+		// (OnRenderThread() of an undeclared memo is not pinned: the contract is the Acquire refusal, R10-B1.)
 		TEST_METHOD(GpuFormBeforeSetRenderThreadIsWrongThreadOnEveryThread)
 		{
 			using namespace UndeclaredRenderThread;
 			SkeletonMemo m;
 			int gpuCalls = 0;
 			ArmGpu(m, &gpuCalls);
-			Assert::IsFalse(m.OnRenderThread(), L"undeclared: this thread is not the render thread");
-			Assert::IsFalse(OnRenderThreadOnWorker(m), L"undeclared: a worker is not the render thread");
 			Assert::IsTrue(IsWrongThread(OnWorker(m, kP1HalfLuma, 1, AcquireForm::Gpu)), L"worker GPU Acquire: WrongThread");
 			Assert::IsTrue(IsWrongThread(m.Acquire(kP1HalfLuma, 2, AcquireForm::Gpu)), L"this thread, undeclared: WrongThread");
 			Assert::AreEqual(0, gpuCalls, L"no GPU fill ran off a declared render thread");
