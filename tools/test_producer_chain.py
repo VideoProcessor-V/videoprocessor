@@ -473,7 +473,7 @@ OTHER_BASE_BYPASS = (
     {"input": "kP2VectorPair", "products": ["kP3AnalysisField"], "regex": "\\b(FlowOf|SeedFieldOf)\\(", "kind": "outside-acquire"},
 )
 # One ProductFlags entry: { product, input, FlagKind::<kind>, "item", "note" ["note continued" ...] } (comments stripped).
-FLAG_ENTRY_RE = r'\{\s*%s\s*,\s*%s\s*,\s*FlagKind::ExternalView\s*,\s*"[^"]+"\s*,\s*(?:"[^"]*"\s*)+\}'
+FLAG_ENTRY_RE = r'\{\s*%s\s*,\s*%s\s*,\s*FlagKind::%s\s*,\s*"[^"]+"\s*,\s*(?:"[^"]*"\s*)+\}'
 
 
 def read_repo(rel):
@@ -568,17 +568,20 @@ class CameraAcquireRepoTests(unittest.TestCase):
         extra = list(data.get("exceptions", [])) + [{"consumer": "kP9CameraSmoothed", "product": "kP7CameraFit", "kind": "X"}]
         self.assertEqual(new_exception_keys(extra), {("kP9CameraSmoothed", "kP7CameraFit", "X")})
 
-    def test_p3_p2_is_recorded_as_an_external_view_like_p7_p2(self):
-        # Integrator ruling: P3<-P2 (the matcher's externalFlow seed) stays declared and is recorded exactly like P7<-P2: a
-        # ProductCatalog ProductFlags ExternalView entry of the same shape, plus a map note. Fails at base (no such flag).
+    def test_p3_p2_is_recorded_as_a_declared_view(self):
+        # Reviewer ruling (2026-12-05): P3<-P2 (the matcher's externalFlow seed) stays declared and is recorded as a ProductCatalog
+        # ProductFlags ViewIsActual entry ("declared, read through another view"), plus a map note. ExternalView stays "not
+        # declared" (P7<-P2 is one). Fails at base (no such flag).
         seg = product_flags_segment()
-        self.assertIsNotNone(re.search(FLAG_ENTRY_RE % ("kP7CameraFit", "kP2VectorPair"), seg),
+        self.assertIsNotNone(re.search(FLAG_ENTRY_RE % ("kP7CameraFit", "kP2VectorPair", "ExternalView"), seg),
                              "control: the P7<-P2 ProductFlags entry has the pinned shape")
-        self.assertIsNotNone(re.search(FLAG_ENTRY_RE % ("kP3AnalysisField", "kP2VectorPair"), seg),
-                             "P3<-P2 needs a ProductFlags ExternalView entry shaped like P7<-P2 (product, input, kind, item, note)")
+        self.assertIsNotNone(re.search(FLAG_ENTRY_RE % ("kP3AnalysisField", "kP2VectorPair", "ViewIsActual"), seg),
+                             "P3<-P2 needs a ProductFlags ViewIsActual entry (product, input, kind, item, note)")
+        self.assertIsNone(re.search(FLAG_ENTRY_RE % ("kP3AnalysisField", "kP2VectorPair", "ExternalView"), seg),
+                          "P3<-P2 is declared: it is not an ExternalView")
         _, flags = PC.parse_catalog(REPO)
         kinds = [f["kind"] for f in flags if f["product"] == "kP3AnalysisField" and f["input"] == "kP2VectorPair"]
-        self.assertEqual(kinds, ["ExternalView"], "exactly one P3<-P2 product flag, ExternalView")
+        self.assertEqual(kinds, ["ViewIsActual"], "exactly one P3<-P2 product flag, ViewIsActual")
         cmap = load_map()
         override_note = cmap.get("edges", {}).get("kP3AnalysisField<-kP2VectorPair", {}).get("note", "")
         external_notes = [u.get("note", "") for u in cmap.get("undeclared_external", [])
@@ -588,7 +591,7 @@ class CameraAcquireRepoTests(unittest.TestCase):
         doc = PC.build(REPO)
         e = edge(doc, "kP3AnalysisField", "kP2VectorPair")
         self.assertTrue(e["declared"], "P3<-P2 stays declared (it is a real scheduling edge)")
-        self.assertIn("flag ExternalView", e["note"])
+        self.assertIn("flag ViewIsActual", e["note"])
 
 
 class CameraAcquireDetectorControls(unittest.TestCase):
@@ -637,12 +640,13 @@ class CameraAcquireDetectorControls(unittest.TestCase):
         self.assertEqual(e["status"], "X", e)
         self.assertEqual(e["kind"], "outside-acquire")
 
-    def test_external_view_flag_does_not_quiet_an_unread_or_private_edge(self):
-        # Ruling negative control: the ExternalView flag is a record, not an allow-list. A declared edge flagged ExternalView whose
-        # producer code does not read it stays N and fails --check; a private read stays X.
+    def test_declared_view_flag_does_not_quiet_an_unread_or_private_edge(self):
+        # Ruling negative control: the ViewIsActual flag P3<-P2 now carries (reviewer ruling 2026-12-05: declared, read through another
+        # view) is a record, not an allow-list. A declared edge flagged ViewIsActual whose producer code does not read it stays N and
+        # fails --check; a private read stays X.
         catalog = CATALOG_H.replace('{ kPc, kPb, FlagKind::ViewIsActual, "C9", "a view" },',
                                     '{ kPc, kPb, FlagKind::ViewIsActual, "C9", "a view" },\n'
-                                    '        { kPb, kPa, FlagKind::ExternalView, "C3", "external view: fixture" },')
+                                    '        { kPb, kPa, FlagKind::ViewIsActual, "C3", "declared view: fixture" },')
         self.assertNotEqual(catalog, CATALOG_H)
         mp = json.loads(json.dumps(MAP))
         mp["bypass"].append({"input": "kPa", "products": ["kPb"], "regex": "\\bFlowOf\\(", "kind": "outside-acquire"})
@@ -657,7 +661,7 @@ class CameraAcquireDetectorControls(unittest.TestCase):
                 PC.main(["--root", root, "--write"])
                 rc = PC.main(["--root", root, "--check"])
             e = edge(PC.build(root), "kPb", "kPa")
-            self.assertIn("flag ExternalView", e["note"], "premise: the fixture flag is joined to the edge")
+            self.assertIn("flag ViewIsActual", e["note"], "premise: the fixture flag is joined to the edge")
             self.assertEqual(e["status"], want)
             self.assertEqual(rc, 1, out.getvalue())
             self.assertIn("kPb<-kPa is " + want, out.getvalue())
