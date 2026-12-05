@@ -2064,6 +2064,7 @@ namespace VideoProcessorTest
 				// Clean Original reference hash
 				SoakLegOptions optRefOrig;
 				optRefOrig.name = "Phase10a-CleanOrigRef";
+				optRefOrig.expectShaderCounter = false;   // soak-shader: Original pathway, counter expected inactive
 				optRefOrig.plainConfig = true;
 				optRefOrig.configText = ReadFileText(cfgCleanOrig);
 				optRefOrig.width = 1920; optRefOrig.height = 1080;
@@ -2185,6 +2186,7 @@ namespace VideoProcessorTest
 				// Step 4: Live return Original -> VP-V in same process and confirm VP-V genuinely re-engages!
 				SoakLegOptions optReturnVpv = optRefOrig;
 				optReturnVpv.name = "Phase10a-ReturnToVpv";
+				optReturnVpv.expectShaderCounter = true;   // soak-shader: back on VP-V (copied from an Original leg)
 				optReturnVpv.configText = ReadFileText(cfgDnOn);
 				optReturnVpv.resetLatchAroundRun = false;
 				optReturnVpv.overrideResetLatchAfter = true;
@@ -4048,6 +4050,7 @@ namespace VideoProcessorTest
 					{
 						SoakLegOptions optCleanOrig;
 						optCleanOrig.name = "Phase13-Run-" + std::to_string(runIdx) + "-CleanOrigBaseline";
+						optCleanOrig.expectShaderCounter = false;   // soak-shader: Original pathway, counter expected inactive
 						optCleanOrig.plainConfig = true;
 						optCleanOrig.configText = ReadFileText(origCfgPath);
 						optCleanOrig.width = plan.width; optCleanOrig.height = plan.height;
@@ -4347,6 +4350,7 @@ namespace VideoProcessorTest
 
 						SoakLegOptions optOrig;
 						optOrig.name = opt.name + "-PostFlipOriginal";
+						optOrig.expectShaderCounter = false;   // soak-shader: Original pathway, counter expected inactive
 						optOrig.plainConfig = true;
 						optOrig.configText = ReadFileText(origCfgPath);
 						optOrig.width = plan.width; optOrig.height = plan.height;
@@ -4373,6 +4377,7 @@ namespace VideoProcessorTest
 						// Real same-process return Original -> VP-V (reset latch only AFTER return completes!)
 						SoakLegOptions optReturnVpv = optOrig;
 						optReturnVpv.name = opt.name + "-ReturnToVpv";
+						optReturnVpv.expectShaderCounter = true;   // soak-shader: back on VP-V (copied from an Original leg)
 						optReturnVpv.configText = plan.BuildConfigText(capPath);
 						optReturnVpv.resetLatchAroundRun = false;
 						optReturnVpv.overrideResetLatchAfter = true;
@@ -4650,6 +4655,65 @@ namespace VideoProcessorTest
 			const SoakLegResult res = Scan({ kRepairLine, "P 4700 | libplacebo [warn]: something harmless" });
 			Assert::AreEqual(0, res.logErrorsOrNans, L"warnings are not errors for this scanner");
 			Assert::AreEqual(0, res.allowedKnownPreOutputErrors);
+		}
+	};
+}
+
+// soak-shader: SoakLegOptions::expectShaderCounter (integrator ruling). VP-V legs fail closed on an unmeasurable
+// counter; Original-pathway legs expect it inactive and check that as a positive control.
+namespace VideoProcessorTest
+{
+	TEST_CLASS(SoakShaderCounterExpectationTests)
+	{
+	public:
+		TEST_METHOD(VpvLegChargesGrowthAndFailsClosedWhenUnmeasurable)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			std::string why;
+			ShaderCompileWindow quiet;
+			quiet.Open(Sample(4, 0), "mark");
+			quiet.Close(Sample(4, 0), "end");
+			Assert::AreEqual(0LL, ChargeShaderCompileWindow(quiet, true, false, why));
+			Assert::IsTrue(why.empty());
+
+			ShaderCompileWindow grew;
+			grew.Open(Sample(4, 1), "mark");
+			grew.Close(Sample(6, 3), "end");
+			Assert::AreEqual(4LL, ChargeShaderCompileWindow(grew, true, false, why), L"render + ambiguous are charged");
+			Assert::AreEqual(2LL, ChargeShaderCompileWindow(grew, true, true, why), L"a worker-warm-up leg is charged render only");
+
+			ShaderCompileWindow unreadable;
+			unreadable.Open(ShaderCompileSample{}, "mark");
+			Assert::AreEqual(1LL, ChargeShaderCompileWindow(unreadable, true, false, why), L"VP-V leg: unreadable fails closed");
+			Assert::IsFalse(why.empty());
+		}
+
+		TEST_METHOD(OriginalLegAcceptsAnInactiveCounterAndRejectsGrowth)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			std::string why;
+			ShaderCompileWindow unreadable;
+			unreadable.Open(ShaderCompileSample{}, "mark");
+			Assert::AreEqual(0LL, ChargeShaderCompileWindow(unreadable, false, false, why), L"Original: an unreadable counter is inactive");
+			Assert::IsTrue(why.empty());
+
+			ShaderCompileWindow zero;
+			zero.Open(Sample(0, 0), "mark");
+			zero.Close(Sample(0, 0), "end");
+			Assert::AreEqual(0LL, ChargeShaderCompileWindow(zero, false, false, why), L"Original: a readable counter without growth passes");
+
+			// Positive control: a counter that DOES count on an Original leg is not "inactive".
+			ShaderCompileWindow active;
+			active.Open(Sample(2, 0), "mark");
+			active.Close(Sample(3, 1), "end");
+			Assert::AreEqual(2LL, ChargeShaderCompileWindow(active, false, false, why), L"Original: growth is charged");
+			Assert::IsFalse(why.empty());
+
+			ShaderCompileWindow backwards;
+			backwards.Open(Sample(5, 0), "mark");
+			backwards.Close(Sample(1, 0), "end");
+			Assert::IsTrue(backwards.wentBackwards);
+			Assert::AreEqual(1LL, ChargeShaderCompileWindow(backwards, false, false, why), L"a backward counter always fails");
 		}
 	};
 }
