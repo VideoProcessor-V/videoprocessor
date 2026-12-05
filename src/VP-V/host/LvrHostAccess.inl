@@ -1480,9 +1480,13 @@ bool VpvHostAccess::TakeDisplayLut(void* h, pl_frame&)
 		s.displayLutParsed ? s.displayLut : nullptr, facts, s.displayLutPath, s.displayLutStatus));
 }
 
+// VPV-GATED
 void VpvHostAccess::OnShaderSelection(void* h, const std::string& selector,
 	const std::vector<ConfiguredShaderRule>& selection)
 {
+	const bool originalPathway = OriginalPathwayOf(h);
+	if (originalPathway)
+		return;
 	ImplState* s = VpvHostStore::FindImpl(h);
 	if (!s)
 		return;
@@ -2730,6 +2734,13 @@ namespace
 		sa.billSceneDemandHost = nullptr;
 		sa.billSceneDemandErasures = 0;
 	}
+
+	SceneDetectorResult ReleaseSceneSeamDemandOnOriginal(const void* h)
+	{
+		if (VpvHostAccess::ImplState* os = VpvHostStore::FindImpl(h))
+			ClearSceneSeamDemand(os->vpv.sourceAnalysis, os);
+		return SceneDetectorResult();
+	}
 }
 
 // VPV-GATED
@@ -2750,11 +2761,7 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 {
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
-	{
-		if (ImplState* os = VpvHostStore::FindImpl(h))
-			ClearSceneSeamDemand(os->vpv.sourceAnalysis, os);
-		return SceneDetectorResult();
-	}
+		return ReleaseSceneSeamDemandOnOriginal(h);
 	ImplState* s = VpvHostStore::FindImpl(h);
 	if (!s)
 		return SceneDetectorResult{};
@@ -2861,6 +2868,9 @@ void VpvHostAccess::ImplState::RefreshDebandYield(bool originalPathway)
 {
 	if (!billDebandCaptured)
 		return;
+	// Original restores Bill's deband only to undo a VP-V yield; the snapshot is fresh then (last VP-V frame).
+	if (originalPathway && !debandYieldedToVp)
+		return;
 	const bool yield = Vpv::DebandYield::Decide(
 		billDeband, vpvSettings.debandVpExclusive, vpvSettings.debandVp,
 		vpvSettings.debandVpGrainGuard, originalPathway);
@@ -2885,6 +2895,9 @@ void VpvHostAccess::ImplState::ApplyYieldedDebandGrainPolicy()
 // VPV-GATED
 void VpvHostAccess::CaptureBillDeband(void* h, const std::string& debandStrength, bool debandIsAuto)
 {
+	const bool originalPathway = OriginalPathwayOf(h);
+	if (originalPathway)
+		return;
 	ImplState& s = VpvHostStore::ImplOf(h);
 	s.billDeband = Vpv::DebandYield::Capture(debandStrength, debandIsAuto, s.renderParams);
 	s.billDebandCaptured = true;
@@ -3372,6 +3385,15 @@ int VpvHostAccess::TryUploadRawOrDv(
 	return -1;
 }
 
+namespace
+{
+	void ForgetUploadedReprOnOriginal(const void* h)
+	{
+		if (VpvHostAccess::ImplState* s = VpvHostStore::FindImpl(h))
+			s->vpUploadedRepr = VpvUploadedRepr{};
+	}
+}
+
 // VPV-GATED
 void VpvHostAccess::FinishUploadedImageRepr(
 	void* h,
@@ -3381,13 +3403,9 @@ void VpvHostAccess::FinishUploadedImageRepr(
 	pl_frame& image)
 {
 	const bool originalPathway = OriginalPathwayOf(h);
-	ImplState* s = VpvHostStore::FindImpl(h);
 	if (originalPathway)
-	{
-		if (s)
-			s->vpUploadedRepr = VpvUploadedRepr{};
-		return;
-	}
+		return ForgetUploadedReprOnOriginal(h);
+	ImplState* s = VpvHostStore::FindImpl(h);
 	const auto& convertedPayload =
 		*static_cast<const std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>*>(
 			convertedPayloadPtr);
