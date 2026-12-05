@@ -242,6 +242,7 @@ bool VpvHostAccess::ImplFn::RenderCrossfadeMix(
 		{
 			self.outputEncodingRepair.SetTarget(destination.repr);
 			mixed.insert(mixed.begin(), self.outputEncodingRepair.Get());
+			self.NoteEncodingRepairActive(destination.repr);
 		}
 		pl_render_params withMix = parameters;
 		withMix.hooks = mixed.data();

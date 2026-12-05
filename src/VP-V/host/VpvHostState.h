@@ -773,6 +773,8 @@ struct VpvHostAccess::ImplState
 		std::make_shared<ContentIntent::Observer>();
 	OutputEncodingRepair::Hook outputEncodingRepair;
 	bool outputEncodingRepairLogged = false;
+	// The one-time "repair active" line, from ANY path that inserts the repair (the frame's chain, the crossfade mix).
+	void NoteEncodingRepairActive(const pl_color_repr& targetRepr);
 	CustomHookChain::Chain sdrToneShape{ GlslHookLoader() };
 	FallbackStatus::Registry fallbacks;
 	DvHostStage dvStage{

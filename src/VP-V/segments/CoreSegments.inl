@@ -85,6 +85,16 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	}
 }
 
+void VpvHostAccess::ImplState::NoteEncodingRepairActive(const pl_color_repr& targetRepr)
+{
+	if (outputEncodingRepairLogged)
+		return;
+	outputEncodingRepairLogged = true;
+	DebugLog::Log("libplacebo output encoding repair active (PRE_OUTPUT hook in the chain; target levels=%d); libplacebo's own "
+		"\"Attempted to modify an immutable shader!\" error each frame is the 7.360.1 bug this repair compensates, not a failure",
+		static_cast<int>(targetRepr.levels));
+}
+
 void VpvHostAccess::ImplState::OrderFrameSlotHooks()
 {
 	FallbackCatalog::Decision held;
@@ -979,11 +989,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             h.frameHooks, &h.s3Frame.renderErrors,
             target.lut ? target.lut_type : PL_LUT_UNKNOWN, target.repr))
     {
-        if (!h.outputEncodingRepairLogged)
-            DebugLog::Log("libplacebo output encoding repair active (PRE_OUTPUT hook in the chain; target levels=%d); libplacebo's own "
-                "\"Attempted to modify an immutable shader!\" error each frame is the 7.360.1 bug this repair compensates, not a failure",
-                static_cast<int>(target.repr.levels));
-        h.outputEncodingRepairLogged = true;
+        h.NoteEncodingRepairActive(target.repr);
     }
     h.NoteLiveHooks(h.frameHooks, submittedNls);   // fix soak-shader: the chain's real order, for the motion warm-up's key
     if (&frameParams != &h.renderParams)
