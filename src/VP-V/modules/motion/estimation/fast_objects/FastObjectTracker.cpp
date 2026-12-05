@@ -687,10 +687,11 @@ namespace FastObjects
 	{
 		if (candCount == 0u || ballCandCount == 0u)
 			return false;
-		// Dense bright clutter-storm guard (Config::stormCeiling, default 4 = half of kMaxDormantScoutClusters, strong compact open-air blobs simultaneously):
+		// Dense bright clutter-storm guard (Config::stormCeiling, default 4 = half of kMaxDormantScoutClusters,
+		// strong compact open-air blobs simultaneously):
 		// chaotic crowd-pan / confetti / sparks stay asleep rather than waking on random coincidences, while busy sports
 		// scenes (20+ filtered player/limb fragments + 1..4 real compact balls) wake cleanly.
-		if (strongBallCount > std::min(std::max(cfg.stormCeiling, 1u), kMaxBlobs))
+		if (strongBallCount > StormCeilingFor(cfg))
 		{
 			++stormWakeSuppressed_;
 			return false;
@@ -1838,7 +1839,7 @@ namespace FastObjects
 			currentMode_ = activeTier;
 		}
 		else if (!stageA.clutterOverflow && activeStrongBallBlobs >= 1u &&
-			activeStrongBallBlobs <= std::min(std::max(cfg.stormCeiling, 1u), kMaxBlobs) &&
+			activeStrongBallBlobs <= StormCeilingFor(cfg) &&
 			tentativeHoldFrames_ < TentativeHoldFramesFor(cfg, in.dtFromPrevSec) && trajectory_.HasPromisingTentativeTrack())
 		{
 			// Keep Active awake cleanly while a strong multi-frame tentative track is completing Stage B confirmation

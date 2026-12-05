@@ -2732,7 +2732,7 @@ namespace FastObjects
 			if (!blobUsed[k] && isBallLikeBirth(bk))
 				++unassocBallLikeCount;
 		}
-		const uint32_t stormCeiling = std::min(std::max(cfg.stormCeiling, 1u), kMaxBlobs);
+		const uint32_t stormCeiling = StormCeilingFor(cfg);
 		const bool prioritizeBalls = (unassocBallLikeCount >= 1u && openAirNonThinStormCount <= stormCeiling);
 		if (unassocBallLikeCount >= 1u && openAirNonThinStormCount > stormCeiling)
 			++stormSuppressed_;
