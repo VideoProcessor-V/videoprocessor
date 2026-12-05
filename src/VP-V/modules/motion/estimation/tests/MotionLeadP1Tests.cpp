@@ -18,6 +18,8 @@
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <VP-V/modules/motion/estimation/VectorEngine.h>
 #include <VP-V/modules/input/source_analysis/P1AcquireSource.h>
+#include <VP-V/modules/input/source_analysis/VpFrameAnalysis.h>
+#include <VP-V/modules/input/source_analysis/lane/P1EngineHalf.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/core/hub/ExtensionHub.h>
@@ -150,6 +152,38 @@ namespace MotionLeadP1Test
 				if (row.unit == "U3" && row.variant == "private:motion_ahead")
 					total += row.calls;
 			return total;
+		}
+
+		// Every U3 (half-luma) compute recorded, owner or private (P1Reader's live fill records the owner variant).
+		uint64_t CountU3All()
+		{
+			uint64_t total = 0;
+			for (const auto& row : ::ComputeOnce::Global().Rows())
+				if (row.unit == "U3")
+					total += row.calls;
+			return total;
+		}
+
+		// The frame's engine half by the shared law (no compute-once record): what a live fill would return.
+		std::vector<uint8_t> EngineHalfOf(const VpvAnalysisLumaSource& frame)
+		{
+			std::vector<uint8_t> half;
+			int hw = 0;
+			int hh = 0;
+			Assert::IsTrue(VpLaneProducts::ComputeEngine8Half(frame, half, hw, hh), L"premise: the frame has an engine half");
+			return half;
+		}
+
+		// A bound published reader (section E) answering every copy with `answer`; Copied writes `bytes` into the caller's out.
+		VpSkeleton::PublishedEngine8Fn PublishedAnswering(VpSkeleton::PublishedRead answer, std::vector<uint8_t> bytes,
+			std::shared_ptr<std::atomic<int>> calls)
+		{
+			return [answer, bytes, calls](uint64_t, uint32_t, uint32_t, uint8_t* out) {
+				calls->fetch_add(1, std::memory_order_relaxed);
+				if (answer == VpSkeleton::PublishedRead::Copied)
+					std::memcpy(out, bytes.data(), bytes.size());
+				return answer;
+			};
 		}
 
 		struct RunOutcome
@@ -450,6 +484,82 @@ namespace MotionLeadP1Test
 			const std::string expected = missWords + std::to_string(rs.p1MissSkipped) + " pair(s) skipped";
 			Assert::IsTrue(segment.find(expected) != std::string::npos,
 				(L"MOA-1: the status names the skip count; got: " + std::wstring(segment.begin(), segment.end())).c_str());
+		}
+
+		// ---- Section E: P1Reader (the second half-size-luma reader) -----------------------------------------------------
+
+		// E law: published reader bound and the frame not published -> Unread, counted, false, NO live fill (no U3 record,
+		// no live-filled engine half handed out, hw / hh not written).
+		TEST_METHOD(P1ReaderBoundMissIsUnreadWithoutLiveFill)
+		{
+			ComputeOnceScope coScope;
+			const VpvAnalysisLumaSource frame = MakeP010Frame(kFrameW, kFrameH, 400);
+			const std::vector<uint8_t> live = EngineHalfOf(frame);
+			auto calls = std::make_shared<std::atomic<int>>(0);
+			VpFrameAnalysis::P1Reader reader(PublishedAnswering(VpSkeleton::PublishedRead::Absent, live, calls));
+			std::vector<uint8_t> out;
+			const int untouched = -1;
+			int hw = untouched;
+			int hh = untouched;
+			P1ReadKind how = P1ReadKind::LanePublished;
+			Assert::IsFalse(reader.ReadEngine8(7, frame, out, hw, hh, how), L"E: a bound miss returns false (no live fill)");
+			Assert::IsTrue(how == P1ReadKind::Unread, L"E: a bound miss is P1ReadKind::Unread");
+			Assert::AreEqual(1, calls->load(), L"premise: the published reader was asked once");
+			Assert::AreEqual<uint64_t>(1u, reader.Unread(), L"E: counted Unread");
+			Assert::AreEqual<uint64_t>(0u, reader.FilledByMotion(), L"E: no live fill counted");
+			Assert::AreEqual<uint64_t>(0u, reader.LanePublished());
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(CountU3All()), L"E: no U3 record for a bound miss");
+			Assert::IsTrue(out != live, L"E: no live-filled engine half handed out");
+			Assert::IsTrue(hw == untouched && hh == untouched, L"E: dims not written on a miss");
+		}
+
+		// E law: bound and the copy Recycled under the seqlock -> Unread, the retry counted, no live fill.
+		TEST_METHOD(P1ReaderBoundRecycledIsUnreadWithRetryCounted)
+		{
+			ComputeOnceScope coScope;
+			const VpvAnalysisLumaSource frame = MakeP010Frame(kFrameW, kFrameH, 400);
+			auto calls = std::make_shared<std::atomic<int>>(0);
+			VpFrameAnalysis::P1Reader reader(PublishedAnswering(VpSkeleton::PublishedRead::Recycled, EngineHalfOf(frame), calls));
+			std::vector<uint8_t> out;
+			int hw = 0;
+			int hh = 0;
+			P1ReadKind how = P1ReadKind::LanePublished;
+			Assert::IsFalse(reader.ReadEngine8(7, frame, out, hw, hh, how), L"E: a recycled copy with the lane bound returns false");
+			Assert::IsTrue(how == P1ReadKind::Unread, L"E: recycled is P1ReadKind::Unread");
+			Assert::AreEqual<uint64_t>(1u, reader.SeqlockRetries(), L"E: the seqlock retry is still counted");
+			Assert::AreEqual<uint64_t>(1u, reader.Unread());
+			Assert::AreEqual<uint64_t>(0u, reader.FilledByMotion(), L"E: no live fill");
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(CountU3All()), L"E: no U3 record");
+		}
+
+		// Negative controls: bound + Copied -> LanePublished (no U3 here); unbound -> the live fill with the U3 owner record.
+		TEST_METHOD(P1ReaderCopiedAndUnboundControls)
+		{
+			ComputeOnceScope coScope;
+			const VpvAnalysisLumaSource frame = MakeP010Frame(kFrameW, kFrameH, 400);
+			const std::vector<uint8_t> live = EngineHalfOf(frame);
+			const int halfW = FrameHalfW();
+			const int halfH = static_cast<int>(VpLaneProducts::HalfDim(static_cast<uint32_t>(kFrameH)));
+			auto calls = std::make_shared<std::atomic<int>>(0);
+			VpFrameAnalysis::P1Reader bound(PublishedAnswering(VpSkeleton::PublishedRead::Copied, live, calls));
+			std::vector<uint8_t> out;
+			int hw = 0;
+			int hh = 0;
+			P1ReadKind how = P1ReadKind::None;
+			Assert::IsTrue(bound.ReadEngine8(7, frame, out, hw, hh, how), L"negative control: a copied read succeeds");
+			Assert::IsTrue(how == P1ReadKind::LanePublished, L"negative control: Copied -> LanePublished");
+			Assert::IsTrue(out == live && hw == halfW && hh == halfH, L"negative control: the published bytes and dims");
+			Assert::AreEqual<uint64_t>(1u, bound.LanePublished());
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(CountU3All()), L"negative control: a copy is not a U3 compute");
+
+			VpFrameAnalysis::P1Reader unbound;
+			std::vector<uint8_t> filled;
+			Assert::IsTrue(unbound.ReadEngine8(8, frame, filled, hw, hh, how), L"negative control: unbound reads by live fill");
+			Assert::IsTrue(how == P1ReadKind::LiveFill, L"negative control: unbound -> LiveFill");
+			Assert::IsTrue(filled == live, L"negative control: the live fill is the shared law");
+			Assert::AreEqual<uint64_t>(1u, unbound.FilledByMotion());
+			Assert::AreEqual(1ull, static_cast<unsigned long long>(CountU3All()), L"negative control: the live fill records its U3");
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(CountU3Private()), L"negative control: the owner variant, not private");
 		}
 
 		// ---- MOA-2 ---------------------------------------------------------------------------------------------------
