@@ -4,7 +4,8 @@
 // Exhaustive Silent-Degradation & Endurance Virtual HDMI Soak Suite (Phases 7-13).
 // Implements the Carbon-reviewed Blueprint (v2 + Phase 13 Addendum):
 //   - Phases 7-11 + Phase 12a: Category=Footage (gates strictly on Kind::Gpu & Kind::Footage,
-//     ZERO VP_SOAK_EXHAUSTIVE opt-in skip, ZERO SKIP-* strings emitted on pass).
+//     ZERO VP_SOAK_EXHAUSTIVE opt-in skip, ZERO SKIP-* strings emitted on pass), except Phase 9:
+//     synthetic inputs only, Category=GpuHardware, Kind::Gpu only (P6 S6).
 //   - Phase 12b + Phase 13: Category=Bench (non-colliding Kind::Bench + SKIP-SOAK-OPT-IN until
 //     VP_SOAK_ENDURANCE=1 / VP_SOAK_CHAOS=1 + explicit duration/run bound is provided).
 //   - Leaves VirtualHdmiSoakTests.cpp (Phases 1-6) and all Bill-owned files 100% untouched.
@@ -74,16 +75,34 @@ namespace
 
 		bool Initialize(const char* testName, const char* shotsPrefix)
 		{
-			const bool gpuHw = (SoakEnv("VP_TEST_GPU") == "hardware");
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, testName, gpuHw,
-				"set VP_TEST_GPU=hardware and VP_TEST_ADAPTER=NVIDIA"))
+			if (!RequireHardwareGpu(testName))
 				return false;
 
 			manifest = RealClip::Manifest::Load();
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, testName, manifest.Loaded(),
 				manifest.error.empty() ? "real clip library manifest unavailable" : manifest.error))
 				return false;
+			return OpenSession(testName, shotsPrefix);
+		}
 
+		// S6 (P6-HARNESS-TESTS): phases whose inputs are all synthetic (built in the test) need the hardware GPU only.
+		// They are Category=GpuHardware and never gate on the clip manifest, so a missing library cannot skip them.
+		bool InitializeSynthetic(const char* testName, const char* shotsPrefix)
+		{
+			if (!RequireHardwareGpu(testName))
+				return false;
+			return OpenSession(testName, shotsPrefix);
+		}
+
+		bool RequireHardwareGpu(const char* testName)
+		{
+			const bool gpuHw = (SoakEnv("VP_TEST_GPU") == "hardware");
+			return HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, testName, gpuHw,
+				"set VP_TEST_GPU=hardware and VP_TEST_ADAPTER=NVIDIA");
+		}
+
+		bool OpenSession(const char* testName, const char* shotsPrefix)
+		{
 			std::string nvErr;
 			Assert::IsTrue(nvMon.Initialize(nvName, nvErr),
 				WideOf(std::string(testName) + ": NVIDIA adapter lock failed: " + nvErr).c_str());
@@ -126,19 +145,28 @@ namespace
 	const RealClip::Clip* FindManifestClipOrSkip(const RealClip::Manifest& manifest, const char* testName,
 		const std::vector<const char*>& preferredIds, int minFrames = 60)
 	{
+		// S7 (P6-HARNESS-TESTS): only the NAMED clips, in order, are eligible; the chosen id is logged (and any named
+		// alternate is logged as a substitution). No other manifest clip is ever substituted: when none of the named
+		// clips is present with minFrames, the test skips as Kind::Footage (fails under VP_TEST_REQUIRE_FOOTAGE=1).
+		std::string named;
 		for (const char* id : preferredIds)
 		{
+			named += (named.empty() ? "" : ", ") + std::string(id);
 			const RealClip::Clip* c = manifest.Find(id);
 			if (c && c->frames >= minFrames)
+			{
+				std::string line = std::string(testName) + " clip: " + c->id + " (" + std::to_string(c->frames) + " frames)";
+				if (c->id != preferredIds.front())
+				{
+					line += " substituted for " + std::string(preferredIds.front());
+					line += " (absent or under " + std::to_string(minFrames) + " frames)";
+				}
+				Logger::WriteMessage((line + "\n").c_str());
 				return c;
-		}
-		for (size_t i = 0; i < manifest.clips.size(); ++i)
-		{
-			if (manifest.clips[i].frames >= minFrames && manifest.clips[i].width >= 1280)
-				return &manifest.clips[i];
+			}
 		}
 		HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Footage, testName, false,
-			"no suitable real clip found in manifest");
+			"none of the named clips [" + named + "] is in the manifest with >= " + std::to_string(minFrames) + " frames");
 		return nullptr;
 	}
 
@@ -1828,13 +1856,14 @@ namespace VideoProcessorTest
 		// PHASE 9 — Chroma Alignment, Siting (LEFT vs TOP_LEFT), Matrix Parity & Odd-Target Geometry
 		// =========================================================================
 		BEGIN_TEST_METHOD_ATTRIBUTE(Phase09_ChromaAlignmentSitingMatrixParityAndOddTargetGeometry)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Phase09_ChromaAlignmentSitingMatrixParityAndOddTargetGeometry)
 		{
 			const char* const kTestName = "Phase09_ChromaAlignmentSitingMatrixParityAndOddTargetGeometry";
+			// S6: every input below is synthetic (BuildChromaEdgeProbeP010, built stairs), so Kind::Gpu only.
 			FootageSessionEnv env;
-			if (!env.Initialize(kTestName, "vp-soak-p9"))
+			if (!env.InitializeSynthetic(kTestName, "vp-soak-p9"))
 				return;
 
 			// Analytical negative control (Rule 3): naive rounded chroma pitch on 1920 -> 2561 shifts >= 0.80 px!
@@ -1995,9 +2024,16 @@ namespace VideoProcessorTest
 				return;
 
 			const RealClip::Clip* clip24 = FindManifestClipOrSkip(env.manifest, kTestName, { "tos_24p_3min" }, 60);
-			const RealClip::Clip* clip32 = FindManifestClipOrSkip(env.manifest, kTestName, { "tos_32_5994p_3min", "tos_24p_3min" }, 60);
+			// S7: no 24p stand-in for the 59.94 clip; a cadence comparison needs two different clips at two different rates.
+			const RealClip::Clip* clip32 = FindManifestClipOrSkip(env.manifest, kTestName, { "tos_32_5994p_3min" }, 60);
 			if (!clip24 || !clip32)
 				return;
+			Assert::IsTrue(clip24->id != clip32->id,
+				WideOf("Phase 10: the 24p and the 59.94 cadence legs resolved to the same clip " + clip24->id).c_str());
+			const long long rate24 = static_cast<long long>(clip24->rateNum) * clip32->rateDen;
+			const long long rate32 = static_cast<long long>(clip32->rateNum) * clip24->rateDen;
+			Assert::IsTrue(rate24 != rate32,
+				WideOf("Phase 10: " + clip24->id + " and " + clip32->id + " have the same frame rate (no cadence difference)").c_str());
 			std::string decErr;
 			std::vector<std::vector<BYTE>> pool24, pool32;
 			Assert::IsTrue(DecodeClipFramesEx(env.manifest, *clip24, 1920, 1080, VideoFrameEncoding::P010, 32, false, pool24, decErr),
