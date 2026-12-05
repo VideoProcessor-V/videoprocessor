@@ -286,6 +286,78 @@ namespace TdV2GpuWarpNs
 		return n > 0 ? (sumSq / static_cast<double>(n)) : 0.0;
 	}
 
+	// ---------------------------------------------------------------------------------------------------------------
+	// P-TD2 D2 (OD-26): derived CPU (FP64) vs GPU (FP32) chroma output parity bound. RESTATED (not copied) from the P6
+	// tests writer's DerivedChromaFp32ParityBound (TdV2P6OracleTests.cpp, branch claude/p6-td-tests 449571e30), which is
+	// not on this base; same inputs, same formula. Owner OD-26 quotes it as ~4.0e-3 (4:2:0) / 5.4e-3 (4:2:2) codes.
+	// Probabilistic FP32 rounding model (Higham): independent roundings, |e| <= u|x|, variance (u|x|)^2 / 3, u = 2^-24.
+	//   (a) band evaluation, BandFromBase taps (sigmaFine 1.0, sigmaBase 2.5, radius ceil(3 sigma)): L = G_base (2 tB
+	//       adds), M = G_fine - G_base (2 tF + 2 tB), H = x - G_fine (2 tF + 1); positive normalised taps keep every partial
+	//       sum <= maxAbs. C3 forms diff = cur - ref (variance x2); the convex solve and corner mix keep sum_k w <= 1.
+	//   (b) |band diff| ceiling D = 2 (1 + 1.5625) range / 2 (Catmull-Rom 2D L1 1.25^2 = 1.5625; band filter L1 <= 2).
+	//   (c) C3 accumulation: 3 bands x 4 corners x K refs + 3 band sums, each |term| <= D.
+	//   (d) weights: FP32 pooled moments of n samples (n = coded px per cell x pool window), first-order dw * D.
+	//   (e) final FP32 store and FP32 upload of every input sample (2 roundings at maxAbs).
+	// bound = z * sqrt(var_a + var_c + var_d + var_e), z = 6 (P(|e| > 6 sd) ~ 2e-9 per compared value).
+	// Huber is C0 at its knee (taper k / diffSq = 1 there), so a knee-side rounding flip is inside the same bound.
+	// ---------------------------------------------------------------------------------------------------------------
+	constexpr double kFp32UnitRoundoff = 5.9604644775390625e-8;   // 2^-24 (IEEE binary32, round to nearest)
+	constexpr double kFp32TailZ = 6.0;
+	constexpr double kCatmullRom2dL1 = 1.5625;                    // (|-1/16| + 9/16 + 9/16 + |-1/16|)^2
+
+	struct ChromaPlaneStats
+	{
+		double maxAbs = 0.0;
+		double range = 0.0;
+	};
+
+	static ChromaPlaneStats ChromaStatsOf(const std::vector<const TdV2Plane*>& planes)
+	{
+		double lo = std::numeric_limits<double>::infinity();
+		double hi = -std::numeric_limits<double>::infinity();
+		for (const TdV2Plane* p : planes)
+		{
+			for (double v : p->v)
+			{
+				lo = (std::min)(lo, v);
+				hi = (std::max)(hi, v);
+			}
+		}
+		ChromaPlaneStats s;
+		s.maxAbs = (std::max)(std::fabs(lo), std::fabs(hi));
+		s.range = hi - lo;
+		return s;
+	}
+
+	// Coded samples feeding one cell's pooled moments: coded px per luma cell x the largest band pooling window.
+	static int ChromaPooledCellSamples(const Config& cfg, int cSubX, int cSubY)
+	{
+		const int cellPx = cfg.cellPx > 0 ? cfg.cellPx : kCanonicalBlockPx;
+		int maxR = 0;
+		for (int b = 0; b < 3; ++b)
+			maxR = (std::max)(maxR, cfg.PoolRadiusForBand(b));
+		const int win = 2 * maxR + 1;
+		return (cellPx / cSubX) * (cellPx / cSubY) * win * win;
+	}
+
+	static double DerivedChromaFp32ParityBound(int refK, const ChromaPlaneStats& st, int pooledSamples)
+	{
+		const double u = kFp32UnitRoundoff;
+		const auto tapsF = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaFine, 3.0, true, 0.0);
+		const auto tapsB = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaBase, 3.0, true, 0.0);
+		const double tF = static_cast<double>(tapsF.size());
+		const double tB = static_cast<double>(tapsB.size());
+		const double nBandOps = (2.0 * tB) + (2.0 * tF + 2.0 * tB) + (2.0 * tF + 1.0);
+		const double unitVar = (u * st.maxAbs) * (u * st.maxAbs) / 3.0;
+		const double bandDiffMax = 2.0 * (1.0 + kCatmullRom2dL1) * st.range / 2.0;
+		const double varBands = 2.0 * nBandOps * unitVar;
+		const double nC3 = static_cast<double>(3 * 4 * refK + 3);
+		const double varC3 = nC3 * (u * bandDiffMax) * (u * bandDiffMax) / 3.0;
+		const double varWeights = static_cast<double>(pooledSamples) * (u * bandDiffMax) * (u * bandDiffMax) / 3.0;
+		const double varStoreAndUpload = 2.0 * unitVar;
+		return kFp32TailZ * std::sqrt(varBands + varC3 + varWeights + varStoreAndUpload);
+	}
+
 	static double MaxAbsPlane(const TdV2Plane& a, const ActiveRect& r)
 	{
 		double m = 0.0;
@@ -7246,7 +7318,15 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				ChromaEngineGuard sharedChromaGuard(ctx.gpu, MakePreset(Preset::Reference, Mode::On));
 				GpuEngineGuard sharedLumaForChroma(ctx.gpu, MakePreset(Preset::Reference, Mode::On));
 				constexpr double kChromaParityTol = 2e-3;
-				constexpr double kLeanReuseParityTol = 5e-3;
+				// P-TD C3 item 3 / P-TD2 D2-tol: the underived 5e-3 lean parity literal is replaced by the OD-26 derived FP32
+				// bound (DerivedChromaFp32ParityBound above) on this fixture's value range, 4:2:0 coded (cSub 2 x 2), at the
+				// run's K and pooling config. OD-26 quotes ~4.0e-3 codes for 4:2:0, i.e. a tightening of the old 5e-3.
+				// Negative control (Rule 14): a CPU lean run with the prev reference shifted by 100 x bound must leave the bar.
+				const ChromaPlaneStats leanFixtureStats = ChromaStatsOf({ &curCb, &curCr, &prevCb, &prevCr, &nextCb, &nextCr, &ancCb, &ancCr });
+				auto leanReuseParityTol = [&](int k, const Config& cfgK) -> double
+				{
+					return DerivedChromaFp32ParityBound(k, leanFixtureStats, ChromaPooledCellSamples(cfgK, 2, 2));
+				};
 
 				OwnedTex tRecUv(ctx.gpu), tCleanUv(ctx.gpu), tPrevUv(ctx.gpu), tNextUv(ctx.gpu), tAncUv(ctx.gpu);
 				OwnedTex tOutCodedDelta(ctx.gpu), tOutDelivUv(ctx.gpu);
@@ -7604,7 +7684,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 					}
 
 					// (b) Lean reuseLumaWeights = ON (TD_CH_REUSE_LUMA == 1, TD_CH_LEAN_REUSE == 1) on SAME sharedChromaGuard!
-					// Audit A-1 / B-1: verify exact <= 5e-3 GPU-vs-CPU parity WITH enablePerCornerHuber = true against
+					// Audit A-1 / B-1: verify GPU-vs-CPU parity (derived OD-26 bound) WITH enablePerCornerHuber = true against
 					// CPU SC-12 lumaCellDiagC oracle (including explicit wSlot != k slot remapping at K=2 and K=3 Carry shift).
 					Config leanCfg = baseCfg;
 					leanCfg.enableLeanChromaLumaReuse = true;
@@ -7642,14 +7722,31 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 					AssertAllFinitePlane(leanOutCb, L"Lean reuse outCb non-finite");
 					AssertAllFinitePlane(leanOutCr, L"Lean reuse outCr non-finite");
 
+					const double leanTol = leanReuseParityTol(refK, leanCfg);
 					if (refK <= 2)
 					{
-						Assert::IsTrue(MaxAbsDiffFull(leanOutCb, cpuLeanRes.outputCb) <= kLeanReuseParityTol,
-							FormatMsg("Lean reuse (Huber=ON) K=%.0f outCb |GPU-CPU|=%.6f > 5e-3",
-								static_cast<double>(refK), MaxAbsDiffFull(leanOutCb, cpuLeanRes.outputCb)).c_str());
-						Assert::IsTrue(MaxAbsDiffFull(leanOutCr, cpuLeanRes.outputCr) <= kLeanReuseParityTol,
-							FormatMsg("Lean reuse (Huber=ON) K=%.0f outCr |GPU-CPU|=%.6f > 5e-3",
-								static_cast<double>(refK), MaxAbsDiffFull(leanOutCr, cpuLeanRes.outputCr)).c_str());
+						Assert::IsTrue(MaxAbsDiffFull(leanOutCb, cpuLeanRes.outputCb) <= leanTol,
+							FormatMsg("Lean reuse (Huber=ON) K=%.0f outCb |GPU-CPU|=%.6f > derived %.6f",
+								static_cast<double>(refK), MaxAbsDiffFull(leanOutCb, cpuLeanRes.outputCb), leanTol).c_str());
+						Assert::IsTrue(MaxAbsDiffFull(leanOutCr, cpuLeanRes.outputCr) <= leanTol,
+							FormatMsg("Lean reuse (Huber=ON) K=%.0f outCr |GPU-CPU|=%.6f > derived %.6f",
+								static_cast<double>(refK), MaxAbsDiffFull(leanOutCr, cpuLeanRes.outputCr), leanTol).c_str());
+						// D2-tol negative control: the same CPU lean engine fed a prev reference shifted by s = 100 x bound.
+						// A constant shift moves only the L band (M = G_fine - G_base and H = x - G_fine cancel constants), so
+						// the CPU output moves by w_L,prev * s per cell; with s^2 far below the lean Huber knee (9 diagC) the
+						// taper stays 1, and any cell with w_L,prev > 1 % leaves the bar. Proves the bar sees a real change.
+						const double tolShift = 100.0 * leanTol;
+						TdV2Plane prevCbShift = prevCb;
+						for (double& v : prevCbShift.v)
+							v += tolShift;
+						ChromaProcessInput cInShift = cInLean;
+						cInShift.seq = static_cast<uint64_t>(2235 + refK);
+						cInShift.prevPeak = { &prevCbShift, &prevCr, &prevMf, false };
+						TdV2ChromaEngine cpuChShift(leanCfg);
+						const ChromaProcessResult cpuShiftRes = cpuChShift.ProcessFrame(cInShift, nullptr);
+						Assert::IsTrue(MaxAbsDiffFull(leanOutCb, cpuShiftRes.outputCb) > leanTol,
+							FormatMsg("D2-tol negative control K=%.0f: shifted-prev CPU |GPU-CPU| Cb=%.6f must exceed %.6f",
+								static_cast<double>(refK), MaxAbsDiffFull(leanOutCb, cpuShiftRes.outputCb), leanTol).c_str());
 						if (refK == 2)
 						{
 							k2LeanCb = leanOutCb;
@@ -7676,12 +7773,12 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 							Assert::IsTrue(gpuOutRemap.succeeded && gpuOutRemap.usedLeanLumaReuse);
 							TdV2Plane remapOutCb, remapOutCr;
 							Assert::IsTrue(downloadDeliveredUvRGBA32F(tOutDelivUv.tex, cW, cH, remapOutCb, remapOutCr));
-							Assert::IsTrue(MaxAbsDiffFull(remapOutCb, cpuRemapRes.outputCb) <= kLeanReuseParityTol,
-								FormatMsg("Lean reuse remapped wSlot!=k (Huber=ON) outCb |GPU-CPU|=%.6f > 5e-3",
-									MaxAbsDiffFull(remapOutCb, cpuRemapRes.outputCb)).c_str());
-							Assert::IsTrue(MaxAbsDiffFull(remapOutCr, cpuRemapRes.outputCr) <= kLeanReuseParityTol,
-								FormatMsg("Lean reuse remapped wSlot!=k (Huber=ON) outCr |GPU-CPU|=%.6f > 5e-3",
-									MaxAbsDiffFull(remapOutCr, cpuRemapRes.outputCr)).c_str());
+							Assert::IsTrue(MaxAbsDiffFull(remapOutCb, cpuRemapRes.outputCb) <= leanTol,
+								FormatMsg("Lean reuse remapped wSlot!=k (Huber=ON) outCb |GPU-CPU|=%.6f > derived %.6f",
+									MaxAbsDiffFull(remapOutCb, cpuRemapRes.outputCb), leanTol).c_str());
+							Assert::IsTrue(MaxAbsDiffFull(remapOutCr, cpuRemapRes.outputCr) <= leanTol,
+								FormatMsg("Lean reuse remapped wSlot!=k (Huber=ON) outCr |GPU-CPU|=%.6f > derived %.6f",
+									MaxAbsDiffFull(remapOutCr, cpuRemapRes.outputCr), leanTol).c_str());
 						}
 					}
 					else
