@@ -4,6 +4,9 @@
 // VP-V GPU hook tests (moved out of Bill's LibplaceboLutParserTests.cpp; test names unchanged).
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <VP-V/tests/support/DispatchPassCensus.h>
+#include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/tests/support/DebandSharedProductsRig.h>
 #include <VP-V/modules/colour/VpvRenderParameters.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/source_analysis/regions/BusyEdge.h>
@@ -369,6 +372,9 @@ namespace VideoProcessorTest
 			// lose 70 % or more of their fundamental (the spatial-share veto: under 30 %) and
 			// pass the noise at 0.95x or more. radiusScale 2 = a 2160-line source (grain scale 1,
 			// radius 32 px).
+			// CF-D A: the split runs on the SHARED products only. Each run supplies them (DebandSharedProductsRig.h): the low band from
+			// the GPU kBandMemo owner (the same BandMemo taps the deleted SplitLowBand used, over the exact 2 x 2 half plane) and the
+			// tensor from the P11 owner (full-plane sized key). The bars and the CPU model are unchanged (the split law is the subject).
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
@@ -407,15 +413,29 @@ namespace VideoProcessorTest
 			};
 			auto run = [&](const GrainModel::Image& img, double threshold, bool split) {
 				pl_tex tex = upload(img);
+				std::vector<int> codes(img.v.size());
+				for (size_t i = 0; i < codes.size(); ++i)
+					codes[i] = static_cast<int>((std::min)(1023L, (std::max)(0L, std::lround(img.v[i]))));
+				VpvTestSupport::DebandSharedProducts products(gpu, VpvTestSupport::DebandSharedProducts::kBandMemo
+					| VpvTestSupport::DebandSharedProducts::kP11, W, H);
+				products.Offer(1u, frameOf(tex), &codes);
 				VpDebander::Params params;
 				params.thresholdCodes = threshold;
 				params.colorDepth = 10;
 				params.radiusScale = 2.0;
 				params.grainGuard = true;
 				params.grainSplit = split;
+				params.memo = products.Memo();
+				params.sequence = 1u;
 				VpDebander::Module module;
 				pl_frame out{};
 				Assert::IsTrue(module.Apply(gpu, dispatch, frameOf(tex), params, out), ExtendedRangeGpuProbe::ToWide(module.LastError()).c_str());
+				if (split)
+				{
+					Assert::IsTrue(VpvTestSupport::PauseReason(module).empty(),
+						ExtendedRangeGpuProbe::ToWide("the split ran on the shared products: " + VpvTestSupport::PauseReason(module)).c_str());
+					Assert::AreEqual(1ull, module.BandMemoHits(), L"the low band is the shared kBandMemo");
+				}
 				const GrainModel::Image result = readCodes(out.planes[0].texture);
 				module.Release(gpu);
 				pl_tex_destroy(gpu, &tex);
@@ -818,6 +838,7 @@ namespace VideoProcessorTest
 
 			pl_tex_params sp{};
 			sp.w = W; sp.h = H; sp.format = pl_find_named_fmt(gpu, "r16"); sp.sampleable = true; sp.initial_data = srcData.data();
+			sp.blit_src = true;   // CF-D A: a paused plane IS the source (read back by the decline checks)
 			TexGuard srcGuard(gpu, pl_tex_create(gpu, &sp));
 			Assert::IsNotNull(srcGuard.tex, L"source r16 texture created");
 
@@ -866,6 +887,11 @@ namespace VideoProcessorTest
 			// Wire real SkeletonMemo + OwnerGpuDevice + kP1HalfLuma view + kBandMemo GPU owner fill with Counters.
 			MemoGpuGuard gpuMemo(gpu);
 			int hostTag = 0;
+			struct ForgetP13
+			{
+				const void* host;
+				~ForgetP13() { Vpv::Capture::SourcePlanes::Forget(host); }
+			} forgetP13{ &hostTag };
 			gpuMemo.memo.SetHost(&hostTag);
 			gpuMemo.memo.SetRenderThread(std::this_thread::get_id());
 			gpuMemo.memo.SetGpuDispatcherPresent(true);
@@ -873,6 +899,9 @@ namespace VideoProcessorTest
 			gpuMemo.memo.SetGpuDevice(&gpuMemo.ownerDev);
 
 			const uint64_t kSeq = 101;
+			// CF-D A: the split needs the shared P11 too (no private tensor): P13 + the P11 owner (full-plane sized key).
+			VpvTestSupport::ServeP13AndP11(gpuMemo.memo);
+			VpvTestSupport::OfferPlanes(&hostTag, kSeq, frameOf(srcGuard.tex));
 			pl_tex halfTexPtr = halfGuard.tex;
 			VpSkeleton::OwnerFill p1Fill;
 			p1Fill.view = true;
@@ -931,7 +960,8 @@ namespace VideoProcessorTest
 				if (rawMemoA[i] != srcData[i]) ++rawDiffCount;
 			Assert::IsTrue(rawDiffCount > 100, L"debander actively smoothed the banded staircase");
 
-			// 2. Capture-hash identity vs memo=nullptr fallback + Rule 4 visible fallback accounting.
+			// 2. memo=nullptr: no shared products, so the plane is returned unchanged (CF-D A: the private split the old capture-hash
+			//    identity compared against is deleted) + Rule 4 visible fallback accounting.
 			VpDebander::Params fallbackParams = params;
 			fallbackParams.memo = nullptr;
 			DebandGuard debandFallback(gpu);
@@ -941,9 +971,8 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0ull, debandFallback.mod.BandMemoHits(), L"memo=nullptr has zero BandMemo hits");
 			Assert::AreEqual(1ull, debandFallback.mod.BandMemoFallbacks(), L"memo=nullptr increments BandMemoFallbacks");
 			Assert::IsFalse(debandFallback.mod.LastBandMemoFallback().empty(), L"memo=nullptr records visible fallback reason");
-			const std::vector<uint16_t> rawFallback = downloadR16(outFallback.planes[0].texture);
-			Assert::AreEqual(hashU16(rawFallback), hashMemoA, L"GPU capture-hash identity: kBandMemo hit == memo=nullptr fallback");
-			Assert::IsTrue(rawMemoA == rawFallback, L"kBandMemo hit pixels match memo=nullptr fallback bit-for-bit");
+			Assert::IsFalse(VpvTestSupport::PauseReason(debandFallback.mod).empty(), L"memo=nullptr: the pause is shown");
+			Assert::IsTrue(downloadR16(outFallback.planes[0].texture) == srcData, L"memo=nullptr: the plane is returned unchanged, bit for bit");
 
 			// 3. Negative control (a): acquiring a DIFFERENT BandKey (sigmaPx=3.0 via FrameInterpolator vs 6.0 via VpDebander)
 			//    on the exact same seq MUST trigger a second fill (fills == 2), and a second interpolator reader reuses it (fills stays 2).
@@ -968,8 +997,9 @@ namespace VideoProcessorTest
 				L"second interpolator reader of same (seq, sigmaPx=3.0) reuses memo without a third fill");
 			Assert::AreEqual(1ull, interpB.BandMemoHits(), L"interpB hit kBandMemo");
 
-			// 4. Negative control (b): unregistered kBandMemo visibly falls back and preserves output parity.
+			// 4. Negative control (b): an empty memo (no kBandMemo, no P11) visibly pauses the plane (unchanged, bit for bit).
 			VpSkeleton::SkeletonMemo unregMemo;
+			unregMemo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			VpDebander::Params unregParams = params;
 			unregParams.memo = &unregMemo;
 			DebandGuard debandUnreg(gpu);
@@ -979,8 +1009,8 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0ull, debandUnreg.mod.BandMemoHits(), L"unregistered memo has zero hits");
 			Assert::AreEqual(1ull, debandUnreg.mod.BandMemoFallbacks(), L"unregistered memo increments fallbacks");
 			Assert::IsFalse(debandUnreg.mod.LastBandMemoFallback().empty(), L"unregistered memo records visible fallback reason");
-			Assert::AreEqual(hashMemoA, hashU16(downloadR16(outUnreg.planes[0].texture)),
-				L"unregistered fallback preserves exact capture hash");
+			Assert::IsTrue(downloadR16(outUnreg.planes[0].texture) == srcData, L"unregistered memo: the plane is returned unchanged");
+			Assert::IsFalse(VpvTestSupport::PauseReason(debandUnreg.mod).empty(), L"unregistered memo: the pause is shown");
 
 			// 5. Negative control (c): a tampered all-zero kBandMemo low band causes output to diverge substantially
 			//    from the real kBandMemo output (proving VpDebander genuinely consumes the low band, not bypassing it).
@@ -990,6 +1020,7 @@ namespace VideoProcessorTest
 			zeroMemo.memo.SetGpuDispatcherPresent(true);
 			zeroMemo.memo.SetGpuBudget(true, uint64_t(1) << 28);
 			zeroMemo.memo.SetGpuDevice(&zeroMemo.ownerDev);
+			VpvTestSupport::ServeP13AndP11(zeroMemo.memo);   // the same host: P13 already offered for kSeq
 			pl_tex zeroTexPtr = zeroGuard.tex;
 			VpSkeleton::OwnerFill zeroFill;
 			using VK = VpSkeleton::VariantKey;
@@ -1461,6 +1492,7 @@ namespace VideoProcessorTest
 				Assert::IsFalse(debandNull.mod.LastGrainGuardFallback().empty(), L"memo=nullptr records visible fallback reason");
 
 				VpSkeleton::SkeletonMemo emptyMemo;
+				emptyMemo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				VpDebander::Params emptyParams = params;
 				emptyParams.memo = &emptyMemo;
 				DebandGuard debandEmpty(gpu);
@@ -1791,17 +1823,20 @@ namespace VideoProcessorTest
 			rigB.memo.OnSeal(paramsB.sequence);
 		}
 
-		// W23-Fix2 BLOCKER-1 & MED-2 regression:
-		// (1) Native RGB plane (!ycbcr -> !useP11) executes the coarse O(N) tw x th block-tensor prepass
-		//     (SplitTensorTextureForTest != nullptr with coarse dimensions) and matches GrainModel::DebandSplit.
+		// W23-Fix2 BLOCKER-1 & MED-2 regression, CF-D item 1 contract (cf-d-spec.md; the private split is deleted; OQ1 = option 1):
+		// (1) Native RGB plane. Under CF-D D the shared P10 (per R, G, B component) and P11 (from Y') DO serve RGB; this pause case is
+		//     valid only because it runs with NO memo (so no RGB owner is reachable): the plane is returned unchanged, bit for bit,
+		//     and engages deband.grain_products_missing (was: the private coarse tensor prepass, checked through the deleted
+		//     SplitTensorTextureForTest). Served control in the same part: the same RGB frame with the RGB owners registered (P13,
+		//     P10 variant owner, P11 owner) changes pixels in its banded region and engages no row, so the pause is a real pause.
 		// (2) P010/P210 2-component CbCr plane acquires BOTH Cb (plane 1, comp 0) and Cr (plane 2, comp 1)
-		//     from kP10cGrainSplitChroma + P11 with ZERO private SplitLowBand / splitTensor passes, while
-		//     preserving grain and smoothing bands on both chroma components; same-input negative control
-		//     without P10c trips visible fallbacks and allocates the private low-band/tensor textures.
-		BEGIN_TEST_METHOD_ATTRIBUTE(VpDebanderRgbCoarseTensorPrepassAndP010CbCrDualP10c)
+		//     from kP10cGrainSplitChroma + P11 with ZERO private passes (pass census), while preserving grain and smoothing
+		//     bands on both chroma components; same-input negative control without the memo: both planes unchanged, with the
+		//     visible fallbacks, and still no private pass.
+		BEGIN_TEST_METHOD_ATTRIBUTE(VpDebanderRgbPausesUnchangedAndP010CbCrDualP10cRunsNoPrivatePass)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(VpDebanderRgbCoarseTensorPrepassAndP010CbCrDualP10c)
+		TEST_METHOD(VpDebanderRgbPausesUnchangedAndP010CbCrDualP10cRunsNoPrivatePass)
 		{
 			using Reg = VpSkeleton::SkeletonMemo::Registration;
 			namespace G = GrainSplit::Gpu;
@@ -1863,7 +1898,7 @@ namespace VideoProcessorTest
 			pl_dispatch dispatch = dispGuard.dispatch;
 			Assert::IsNotNull(dispatch, L"pl_dispatch_create succeeded");
 
-			// --- Part 1: Native RGB plane (rgba16) uses coarse O(N) block-tensor prepass and matches CPU model ---
+			// --- Part 1: Native RGB plane (rgba16): no memo -> a visible pause, bit for bit; with the RGB owners -> debanded ---
 			{
 				const int W = 256, H = 128;
 				const int hw = (W + 1) / 2, hh = (H + 1) / 2;
@@ -1893,6 +1928,7 @@ namespace VideoProcessorTest
 				pl_tex_params tp{};
 				tp.w = W; tp.h = H;
 				tp.format = pl_find_named_fmt(gpu, "rgba16");
+				tp.blit_src = true;   // CF-D A: the paused RGB plane IS this texture (read back below)
 				tp.sampleable = true;
 				tp.initial_data = rgba.data();
 				Assert::IsNotNull(tp.format, L"rgba16 format available");
@@ -1922,15 +1958,16 @@ namespace VideoProcessorTest
 
 				DebandGuard debandRgb(gpu);
 				pl_frame outRgb{};
-				Assert::IsTrue(debandRgb.mod.Apply(gpu, dispatch, rgbFrame, p, outRgb),
-					ExtendedRangeGpuProbe::ToWide(debandRgb.mod.LastError()).c_str());
-
-				pl_tex tensorTex = debandRgb.mod.SplitTensorTextureForTest(0, 0);
-				Assert::IsNotNull(tensorTex, L"RGB fallback allocates coarse splitTensor prepass texture");
-				Assert::AreEqual(expectedTw, tensorTex->params.w, L"coarse tensor width equals ceil(hw / tb)");
-				Assert::AreEqual(expectedTh, tensorTex->params.h, L"coarse tensor height equals ceil(hh / tb)");
-				Assert::IsTrue(tensorTex->params.w < W / 4 && tensorTex->params.h < H / 4,
-					L"coarse tensor is far smaller than full resolution");
+				{
+					VpvTestSupport::PassCensus census(dispatch);
+					Assert::IsTrue(debandRgb.mod.Apply(gpu, dispatch, rgbFrame, p, outRgb),
+						ExtendedRangeGpuProbe::ToWide(debandRgb.mod.LastError()).c_str());
+					Assert::AreEqual(0, census.PrivateSplitPasses(), L"RGB: no private low band / contour tensor pass");
+				}
+				Assert::IsFalse(debandRgb.mod.LastGrainGuardFallback().empty() && debandRgb.mod.LastBandMemoFallback().empty(),
+					L"RGB: the pause is visible (a reason)");
+				(void)expectedTw;
+				(void)expectedTh;
 
 				pl_tex_params rp{};
 				rp.w = W; rp.h = H; rp.format = outRgb.planes[0].texture->params.format; rp.host_readable = true; rp.blit_dst = true;
@@ -1943,16 +1980,56 @@ namespace VideoProcessorTest
 				pl_tex_transfer_params dl{}; dl.tex = readable.tex; dl.ptr = outRaw.data();
 				Assert::IsTrue(pl_tex_download(gpu, &dl), L"RGB output download succeeded");
 
-				// Verify RGB output parity against CPU GrainModel::DebandSplit (identical inputs across R=G=B).
-				const GrainModel::Image cpu = GrainModel::DebandSplit(gImg, p.thresholdCodes, 32.0);
-				int off = 0;
-				for (int y = 0; y < H; ++y)
-					for (int x = 0; x < W; ++x)
-					{
-						const double got = static_cast<double>(outRaw[(static_cast<size_t>(y) * W + x) * 4u + 1u]) / 64.0;
-						if (std::fabs(got - cpu.at(x, y)) > 1.0) ++off;
-					}
-				Assert::IsTrue(off * 100 <= W * H, L"RGB coarse tensor prepass matches CPU DebandSplit within 1 code on >=99% of pixels");
+				// CF-D: the RGB plane is the input, bit for bit (rgba holds the uploaded texels), and the row the entrance segment syncs
+				// from this reason (EntranceSegment::Deband: FallbackCatalog::DebandGrainProductsMissing) is engaged.
+				Assert::IsTrue(outRaw == rgba, L"RGB: the plane is returned unchanged (never debanded without the shared grain split)");
+				const FallbackCatalog::Decision pausedRow = FallbackCatalog::DebandGrainProductsMissing(debandRgb.mod.GrainProductsMissingReason());
+				Assert::IsTrue(pausedRow.engaged && pausedRow.id == std::string("deband.grain_products_missing"),
+					L"RGB pause: the deband.grain_products_missing row is engaged");
+
+				// Served control: the same RGB frame on a memo with the RGB owners (CF-D D3): the plane is debanded in its banded region
+				// (the whole picture is 4-code stairs), no reason, and the row is released.
+				Rig rgbRig(gpu);
+				Assert::IsTrue(rgbRig.memo.RegisterOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu,
+					Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill()) == Reg::Registered, L"served RGB: P13");
+				Assert::IsTrue(rgbRig.grainOwner.Register(rgbRig.memo, W, H) == Reg::Registered, L"served RGB: P10 variant owner");
+				Assert::IsTrue(rgbRig.memo.RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Gpu,
+					Vpv::Regions::kP11CropUnit, Vpv::Regions::MakeP11CropOwnerFill()) == Reg::Registered, L"served RGB: P11 owner");
+				const uint64_t kRgbSeq = 7301u;
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::OfferFrame(&rgbRig, kRgbSeq, 0, rgbFrame), L"served RGB: P13 offer");
+				VpDebander::Params pServed = p;
+				pServed.memo = &rgbRig.memo;
+				pServed.sequence = kRgbSeq;
+				DebandGuard debandServed(gpu);
+				pl_frame outServed{};
+				{
+					VpvTestSupport::PassCensus census(dispatch);
+					Assert::IsTrue(debandServed.mod.Apply(gpu, dispatch, rgbFrame, pServed, outServed),
+						ExtendedRangeGpuProbe::ToWide(debandServed.mod.LastError()).c_str());
+					Assert::AreEqual(0, census.PrivateSplitPasses(), L"served RGB: no private pass");
+				}
+				Assert::IsTrue(debandServed.mod.LastGrainGuardFallback().empty() && debandServed.mod.LastBandMemoFallback().empty(),
+					ExtendedRangeGpuProbe::ToWide("served RGB: the shared products were read: " + debandServed.mod.LastGrainGuardFallback()
+						+ " / " + debandServed.mod.LastBandMemoFallback()).c_str());
+				Assert::IsFalse(FallbackCatalog::DebandGrainProductsMissing(debandServed.mod.GrainProductsMissingReason()).engaged,
+					L"served RGB: the row is released");
+				pl_tex_params srp{};
+				srp.w = W; srp.h = H; srp.format = outServed.planes[0].texture->params.format; srp.host_readable = true; srp.blit_dst = true;
+				TexGuard servedReadable(gpu, pl_tex_create(gpu, &srp));
+				Assert::IsNotNull(servedReadable.tex, L"served RGB readable target created");
+				Assert::IsTrue(outServed.planes[0].texture->params.blit_src, L"served RGB: the debanded plane is blittable");
+				pl_tex_blit_params sbp{}; sbp.src = outServed.planes[0].texture; sbp.dst = servedReadable.tex;
+				pl_tex_blit(gpu, &sbp);
+				pl_gpu_finish(gpu);
+				Assert::AreEqual(static_cast<int>(sizeof(uint16_t) * 4u), static_cast<int>(srp.format->texel_size), L"served RGB: rgba16 output");
+				std::vector<uint16_t> servedRaw(static_cast<size_t>(W) * H * 4u, 0u);
+				pl_tex_transfer_params sdl{}; sdl.tex = servedReadable.tex; sdl.ptr = servedRaw.data();
+				Assert::IsTrue(pl_tex_download(gpu, &sdl), L"served RGB output download succeeded");
+				int changedRgb = 0;
+				for (size_t i = 0; i < servedRaw.size(); ++i)
+					changedRgb += (i % 4u != 3u && servedRaw[i] != rgba[i]) ? 1 : 0;
+				Assert::IsTrue(changedRgb > 0, L"served RGB control: the banded RGB picture is debanded (the pause above is a real pause)");
+				rgbRig.memo.OnSeal(kRgbSeq);
 			}
 
 			// --- Part 2: P010/P210 2-component CbCr hits dual kP10cGrainSplitChroma + P11 with ZERO private SplitLowBand passes ---
@@ -2063,6 +2140,7 @@ namespace VideoProcessorTest
 
 				DebandGuard debandP010(gpu);
 				pl_frame outP010{};
+				VpvTestSupport::PassCensus censusP010(dispatch);
 				Assert::IsTrue(debandP010.mod.Apply(gpu, dispatch, p010, p, outP010),
 					ExtendedRangeGpuProbe::ToWide(debandP010.mod.LastError()).c_str());
 
@@ -2070,10 +2148,9 @@ namespace VideoProcessorTest
 				Assert::AreEqual(2ull, debandP010.mod.GrainGuardHits(), L"both Y and 2-component CbCr hit shared P10/P10c + P11");
 				Assert::AreEqual(0ull, debandP010.mod.GrainGuardFallbacks(), L"zero grain-guard fallbacks on P010");
 				Assert::AreEqual(0ull, debandP010.mod.BandMemoFallbacks(), L"zero BandMemo/SplitLowBand fallbacks on P010");
-				Assert::IsNull(debandP010.mod.SplitLowTextureForTest(0, 0), L"no private splitLow allocated for Y");
-				Assert::IsNull(debandP010.mod.SplitLowTextureForTest(0, 1), L"no private splitLow allocated for 2-component CbCr");
-				Assert::IsNull(debandP010.mod.SplitTensorTextureForTest(0, 0), L"no private splitTensor allocated for Y when P11 present");
-				Assert::IsNull(debandP010.mod.SplitTensorTextureForTest(0, 1), L"no private splitTensor allocated for CbCr when P11 present");
+				Assert::AreEqual(0, censusP010.PrivateSplitPasses(), L"no private low band / contour tensor pass for Y or CbCr");
+				Assert::AreEqual(2, censusP010.MainSplitPasses(), L"control: the census sees the Y and CbCr main passes");
+				censusP010.Clear();
 				Assert::AreEqual(uint64_t(1), rig.grainOwner.Computes(), L"P10 luma computed once");
 				Assert::AreEqual(uint64_t(2), rig.grainOwner.ChromaComputes(), L"P10c computed once for Cb (comp 0) and once for Cr (comp 1)");
 
@@ -2104,7 +2181,8 @@ namespace VideoProcessorTest
 				Assert::IsTrue(compRms(uvOut, 0) > 0.88 * compRms(uvRaw, 0), L"dual P10c preserves >88% Cb grain RMS");
 				Assert::IsTrue(compRms(uvOut, 1) > 0.88 * compRms(uvRaw, 1), L"dual P10c preserves >88% Cr grain RMS");
 
-				// Negative control: same P010 frame with memo=nullptr visibly falls back and allocates private splitLow & splitTensor.
+				// Negative control: same P010 frame with memo=nullptr: no shared products, so both planes are returned unchanged (CF-D),
+				// the fallbacks are visible, and still no private pass runs.
 				VpDebander::Params pFallback = p;
 				pFallback.memo = nullptr;
 				DebandGuard debandFb(gpu);
@@ -2114,8 +2192,34 @@ namespace VideoProcessorTest
 				Assert::AreEqual(0ull, debandFb.mod.GrainGuardHits(), L"negative control: memo=nullptr has 0 hits");
 				Assert::AreEqual(2ull, debandFb.mod.GrainGuardFallbacks(), L"negative control: memo=nullptr trips 2 grain-guard fallbacks");
 				Assert::AreEqual(2ull, debandFb.mod.BandMemoFallbacks(), L"negative control: memo=nullptr trips 2 low-band fallbacks");
-				Assert::IsNotNull(debandFb.mod.SplitLowTextureForTest(0, 1), L"negative control: fallback allocates private splitLow for CbCr");
-				Assert::IsNotNull(debandFb.mod.SplitTensorTextureForTest(0, 1), L"negative control: fallback allocates coarse splitTensor for CbCr");
+				Assert::IsFalse(debandFb.mod.LastGrainGuardFallback().empty(), L"negative control: memo=nullptr shows its reason");
+				Assert::AreEqual(0, censusP010.PrivateSplitPasses(), L"negative control: no private pass without the memo either");
+				for (int pl = 0; pl < 2; ++pl)
+				{
+					const pl_tex inTex = p010.planes[pl].texture, outTex = outFb.planes[pl].texture;
+					bool same = inTex == outTex;
+					if (!same && outTex->params.format->texel_size == inTex->params.format->texel_size)
+					{
+						pl_tex_params cp{};
+						cp.w = outTex->params.w;
+						cp.h = outTex->params.h;
+						cp.format = outTex->params.format;
+						cp.host_readable = true;
+						cp.blit_dst = true;
+						TexGuard copy(gpu, pl_tex_create(gpu, &cp));
+						pl_tex_blit_params cb{};
+						cb.src = outTex;
+						cb.dst = copy.tex;
+						pl_tex_blit(gpu, &cb);
+						std::vector<uint16_t> got(static_cast<size_t>(cp.w) * cp.h * outTex->params.format->num_components, 0u);
+						pl_tex_transfer_params cd{};
+						cd.tex = copy.tex;
+						cd.ptr = got.data();
+						Assert::IsTrue(pl_tex_download(gpu, &cd), L"fallback plane download");
+						same = got == (pl == 0 ? yRaw : uvRaw);
+					}
+					Assert::IsTrue(same, L"negative control: memo=nullptr returns the plane unchanged, bit for bit");
+				}
 
 				rig.memo.OnSeal(kSeq);
 			}
@@ -2831,6 +2935,9 @@ namespace VideoProcessorTest
 				Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu,
 					Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill()) == Reg::Registered);
 				Assert::IsTrue(grainOwner.Register(memo, W, H) == Reg::Registered);
+				// CF-D A: the split needs the shared P11 too: the P11 owner serves the crop variant of the active rect.
+				Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Gpu,
+					Vpv::Regions::kP11CropUnit, Vpv::Regions::MakeP11CropOwnerFill()) == Reg::Registered);
 
 				Vpv::Capture::SourcePlaneSet set;
 				set.seq = 610u;
@@ -2855,6 +2962,8 @@ namespace VideoProcessorTest
 				croppedFrame.crop = { 0.0f, static_cast<float>(barH), static_cast<float>(W), static_cast<float>(H - barH) };
 				pl_frame outP10{};
 				Assert::IsTrue(mod.Apply(gpu, dispatch, croppedFrame, p, outP10));
+				Assert::IsTrue(VpvTestSupport::PauseReason(mod).empty(),
+					ExtendedRangeGpuProbe::ToWide("P10 crop path served (P10 + P11 crop variants): " + VpvTestSupport::PauseReason(mod)).c_str());
 				const std::vector<double> p10Codes = downloadCodes(outP10.planes[0].texture);
 				// S03 N18: every bar pixel and the full border rows (was: column W / 2 of rows 23 and 24).
 				Assert::AreEqual(0.0, barDeviation(p10Codes), 1e-3, L"P10 path preserves every bar pixel == 64 (S03 N18)");
@@ -2927,6 +3036,20 @@ namespace VideoProcessorTest
 				};
 				memo.BindLane(std::move(laneSrc), {});
 				Assert::IsTrue(memo.LaneBound(), L"HIGH-NEW-02 precondition: memo must have AnalysisLane bound");
+				// CF-D A: the uncropped negative control needs the shared P11 too (no private tensor): the default-key P11 as the lane
+				// hands it. It serves no crop key, so the cropped frames below have no P11 either and are paused (unchanged): the bar
+				// and border pins hold for them a fortiori; the control (c) is the debanded, bleeding uncropped frame.
+				struct P11Guard
+				{
+					pl_gpu g;
+					pl_tex t;
+					~P11Guard()
+					{
+						if (t)
+							pl_tex_destroy(g, &t);
+					}
+				} p11Zero{ gpu, VpvTestSupport::UploadZeroP11(gpu, W, H) };
+				VpvTestSupport::ServePlainP11(memo, p11Zero.t);
 
 				// P6-TR-TESTS (S03 N9, ruling OD-24 = prepair-spec.md E3a): the cropped frame now asks for the P10 CROP variant
 				// (key rect = the active rect) instead of skipping P10 outright. The lane slot only matches the uncropped key, so a
@@ -3750,6 +3873,10 @@ if (p.x < sz.x && p.y < sz.y) {
 				f.repr.levels = PL_COLOR_LEVELS_LIMITED;
 				f.repr.bits.sample_depth = 16; f.repr.bits.color_depth = 10; f.repr.bits.bit_shift = 6;
 				f.color = pl_color_space_bt709;
+				// CF-D A: the split needs the shared P11 too (no private tensor). Both memos get the SAME default-key P11 (the zero
+				// tensor, as the lane slot hands it), so the on / off comparison below still isolates the P10 key and scale.
+				TexGuard p11Zero(gpu, VpvTestSupport::UploadZeroP11(gpu, W, H));
+				Assert::IsNotNull(p11Zero.tex, L"zero P11 grid");
 
 				GrainSplit::Gpu::Splitter splitter;
 				struct SplitCleanup { pl_gpu g; GrainSplit::Gpu::Splitter& s; ~SplitCleanup() { s.Release(g); } } splitCleanup{ gpu, splitter };
@@ -3777,6 +3904,7 @@ if (p.x < sz.x && p.y < sz.y) {
 					memo.SetGpuDispatcherPresent(true);
 					memo.SetGpuBudget(true, uint64_t(1) << 28);
 					memo.SetGpuDevice(&ownerDev);
+					VpvTestSupport::ServePlainP11(memo, p11Zero.tex);
 
 					int laneHits = 0, duplicateOwnerFills = 0, laneToken = 0, fakeTextureSetTag = 0x5108;
 					VpSkeleton::LaneSlotSource laneSrc;
@@ -3825,6 +3953,8 @@ if (p.x < sz.x && p.y < sz.y) {
 					Assert::IsTrue(mod.Apply(gpu, dispatch, f, params, out), ExtendedRangeGpuProbe::ToWide(mod.LastError()).c_str());
 					Assert::AreEqual(1, laneHits, ExtendedRangeGpuProbe::ToWide(std::string(rc.name) + ": lane-bound VpDebander hits lane P10 slot").c_str());
 					Assert::AreEqual(0, duplicateOwnerFills, ExtendedRangeGpuProbe::ToWide(std::string(rc.name) + ": zero duplicate P10 owner fills").c_str());
+					Assert::IsTrue(VpvTestSupport::PauseReason(mod).empty(),
+						ExtendedRangeGpuProbe::ToWide(std::string(rc.name) + ": served (" + VpvTestSupport::PauseReason(mod) + ")").c_str());
 					outLaneOn = readbackU16(out.planes[0].texture, W, H);
 
 					// Negative control: 12-bit codeUnit mismatches 10-bit laneKey -> falls through to owner fill cleanly.
@@ -3855,6 +3985,7 @@ if (p.x < sz.x && p.y < sz.y) {
 					memoOff.SetGpuDispatcherPresent(true);
 					memoOff.SetGpuBudget(true, uint64_t(1) << 28);
 					memoOff.SetGpuDevice(&ownerDev);
+					VpvTestSupport::ServePlainP11(memoOff, p11Zero.tex);
 					Assert::IsFalse(memoOff.LaneBound(), L"precondition: analysis_lane=off memo has no lane bound");
 
 					VpSkeleton::VariantKey requestedKey{};
@@ -3889,6 +4020,8 @@ if (p.x < sz.x && p.y < sz.y) {
 					Assert::AreEqual(1, ownerFills, ExtendedRangeGpuProbe::ToWide(std::string(rc.name) + ": analysis_lane=off acquires via owner fill").c_str());
 					Assert::IsTrue(requestedKey == laneKey,
 						ExtendedRangeGpuProbe::ToWide(std::string(rc.name) + ": analysis_lane=off requests exact same P10 VariantKey/scale as analysis_lane=on").c_str());
+					Assert::IsTrue(VpvTestSupport::PauseReason(modOff).empty(),
+						ExtendedRangeGpuProbe::ToWide(std::string(rc.name) + ": served off (" + VpvTestSupport::PauseReason(modOff) + ")").c_str());
 					outLaneOff = readbackU16(out.planes[0].texture, W, H);
 				}
 

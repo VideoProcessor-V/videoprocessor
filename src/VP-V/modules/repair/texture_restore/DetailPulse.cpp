@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
 
@@ -1274,6 +1276,8 @@ for (int q = 0; q < 4; q++) {
 			bool crop = false;
 			int org[2] = { 0, 0 };
 			int size[2] = { 0, 0 };
+			std::string note;   // M3: the status-line text for a crop product read ("" = no crop product was read)
+			bool bandsMissing = false;   // M3: the crop product carries no grain-split bands (the only crop state that is a fallback)
 		};
 
 		// The P11 measure body for a crop grid: the same text with the tile clipped to the rect and re-based on its origin (the
@@ -1552,6 +1556,23 @@ for (int q = 0; q < 4; q++) {
 			pin = cropped ? params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, seq, VpSkeleton::AcquireForm::Gpu,
 					Vpv::Regions::P11VariantFor(c.geometry.w, c.geometry.h, rect))
 				: params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, seq, VpSkeleton::AcquireForm::Gpu);
+			// CF-D A: no lane slot answered the default key (analysis_lane off): ask the owner's SIZED full-plane key, the same compute the
+			// debander reads (one per (frame, key)). A decline keeps the visible reason of the default key below.
+			GrainSplit::Gpu::ActiveRect fullRect;
+			fullRect.x1 = c.geometry.w;
+			fullRect.y1 = c.geometry.h;
+			bool fullOwner = false;
+			if (!cropped && (!pin.Ok() || !pin.gpu.Valid()))
+			{
+				VpSkeleton::AcquireResult sized = params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, seq, VpSkeleton::AcquireForm::Gpu,
+					Vpv::Regions::P11VariantFor(c.geometry.w, c.geometry.h));
+				const Vpv::Regions::P11CropProduct* sp = Vpv::Regions::P11CropOf(sized);
+				if (sp != nullptr && Vpv::Regions::P11CropMatches(*sp, fullRect))
+				{
+					pin = std::move(sized);
+					fullOwner = true;
+				}
+			}
 			if (!pin.Ok() || !pin.gpu.Valid())
 			{
 				const std::string detail = cropped ? params.memo->LastCause(VpSkeleton::kP11RegionBlockStats) : std::string();
@@ -1586,6 +1607,20 @@ for (int q = 0; q < 4; q++) {
 				cropOut.org[1] = rect.y0;
 				cropOut.size[0] = rect.x1 - rect.x0;
 				cropOut.size[1] = rect.y1 - rect.y0;
+				cropOut.note = "P11 crop rect (" + std::to_string(rect.x0) + "," + std::to_string(rect.y0) + ")-("
+					+ std::to_string(rect.x1) + "," + std::to_string(rect.y1) + ") block " + std::to_string(p11B) + ": " + cp->note;
+				cropOut.bandsMissing = !cp->bands;
+			}
+			else if (fullOwner)
+			{
+				const Vpv::Regions::P11CropProduct* fp = Vpv::Regions::P11CropOf(pin);
+				if (fp->block != p11B || !fp->bands)
+				{
+					why = "P11 full-plane product has another block size or no grain-split bands (" + fp->note + ")";
+					pin = VpSkeleton::AcquireResult();
+					return false;
+				}
+				bt = Vpv::Regions::BandTexturesOf(*fp);
 			}
 			else
 				bt = VpLaneProducts::ExtractP11BandTextures(pin);
@@ -1786,6 +1821,8 @@ for (int q = 0; q < 4; q++) {
 	unsigned long long Module::P11EnergyHits() const { return p11EnergyHits; }
 	unsigned long long Module::P11EnergyFallbacks() const { return p11EnergyFallbacks; }
 	const std::string& Module::LastP11EnergyFallback() const { return lastP11EnergyFallback; }
+	const std::string& Module::LastP11CropNote() const { return lastP11CropNote; }
+	bool Module::LastP11CropBandsMissing() const { return lastP11CropBandsMissing; }
 	unsigned long long Module::SceneVectorVetoes() const { return sceneVectorVetoes; }
 	unsigned long long Module::AheadSceneHits() const { return aheadSceneHits; }
 	unsigned long long Module::AheadSceneRestarts() const { return aheadSceneRestarts; }
@@ -1984,11 +2021,15 @@ for (int q = 0; q < 4; q++) {
 				{
 					++p11EnergyHits;
 					lastP11EnergyFallback.clear();
+					lastP11CropNote = p11Crop.note;
+					lastP11CropBandsMissing = p11Crop.bandsMissing;
 				}
 				else
 				{
 					++p11EnergyFallbacks;
 					lastP11EnergyFallback = p11Why;
+					lastP11CropNote.clear();
+					lastP11CropBandsMissing = false;
 				}
 			}
 			if (!MeasureAndReduce(dispatch, luma, params, c, m.stats[next], m.weight,
@@ -2126,11 +2167,15 @@ for (int q = 0; q < 4; q++) {
 			{
 				++p11EnergyHits;
 				lastP11EnergyFallback.clear();
+				lastP11CropNote = p11Crop.note;
+					lastP11CropBandsMissing = p11Crop.bandsMissing;
 			}
 			else
 			{
 				++p11EnergyFallbacks;
 				lastP11EnergyFallback = p11Why;
+				lastP11CropNote.clear();
+					lastP11CropBandsMissing = false;
 			}
 		}
 		m.aheadSequence = 0;
@@ -2200,11 +2245,15 @@ for (int q = 0; q < 4; q++) {
 			{
 				++p11EnergyHits;
 				lastP11EnergyFallback.clear();
+				lastP11CropNote = p11Crop.note;
+					lastP11CropBandsMissing = p11Crop.bandsMissing;
 			}
 			else
 			{
 				++p11EnergyFallbacks;
 				lastP11EnergyFallback = p11Why;
+				lastP11CropNote.clear();
+					lastP11CropBandsMissing = false;
 			}
 		}
 		m.aheadSequence = 0;

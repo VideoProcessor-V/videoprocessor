@@ -51,8 +51,6 @@ namespace SoakCommon
 
 	inline ShaderCompileSample SampleShaderCompiles(IVideoRenderer* extension)
 	{
-		// VpvCalls::GetShaderCompileStats is a function template: its address names no single function, so the counter
-		// types are given here (a template's address is a non-deduced context, C2672 without them).
 		return ReadShaderCompileStats(&VpvCalls::GetShaderCompileStats<long long, long long, long long>, extension);
 	}
 

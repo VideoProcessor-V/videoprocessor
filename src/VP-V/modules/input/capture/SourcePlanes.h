@@ -15,8 +15,9 @@
 // Contract: Case (i) is a VIEW (no copy, no texture made, 0 bytes, no ledger grant), render thread. An offer is valid for the render
 // frame it was made in AND, since CFA-3A (P13-AHEAD-VIEWS, owner 2026-12-05 OD:1176), for the post-present SLOT of that frame: AfterRender
 // keeps the offered plane sets (the same textures, no copy) as SLOT-SCOPED sets (KeepForSlot / SlotScopedCount); they are dropped by
-// EndSlot(host) (the slot driver may call it when the slot is done) or at the next Begin of a DIFFERENT source seq (a re-render / extra of
-// the same seq keeps them), whichever comes first, and with the host. The memo entry of such a view is Scope::Frame (released at the next
+// EndSlot(host) (SkeletonModule::OnAfterPresent calls it once the spare slot has fired) or at the next Begin (any seq: a re-render gets its
+// planes again through Entrance), whichever comes first, and with the host. FindSlotKept matches seq AND the generation of the render. The memo
+// entry of such a view is Scope::Frame (released at the next
 // seal, which is the next Begin, after the slot). A fill that needs the plane later DERIVES its own product in the frame it runs.
 // Variant axes of a source frame: plane only (0 or 1 = the first plane: luma of a YUV source; 2 = the second plane; 3 = the third) with
 // stage 0 (stage pictures: below). Declines say why (Acquire's LastCause / Fallbacks entry): "p13: seq not offered this frame",
@@ -230,19 +231,23 @@ namespace Vpv
 				s.rgb = image.repr.sys == PL_COLOR_SYSTEM_RGB;
 				s.fullRange = image.repr.levels == PL_COLOR_LEVELS_FULL;
 				s.origin = "render frame";
+				if (const std::shared_ptr<HostOffers> h = HostOf(host))
+				{
+					std::lock_guard<std::mutex> lock(h->m);
+					h->lastGeneration = generation;
+				}
 				return Offer(host, s);
 			}
 			// The host's next render frame begins: every offer of the previous one (frames and stage pictures) is dropped (render thread).
-			// `seq` = the source seq of the frame that begins (<= 0 unknown): slot-scoped sets of any OTHER seq are dropped with them (the
-			// previous frame's slot is over); a re-render or extra of the same seq keeps its sets.
-			static void BeginFrame(const void* host, int64_t seq = 0)
+			// The slot-scoped sets are dropped with them (the previous frame's slot is over, whatever the seq of the frame that begins).
+			static void BeginFrame(const void* host)
 			{
 				if (const std::shared_ptr<HostOffers> h = Table().Find(host))
 				{
 					std::lock_guard<std::mutex> lock(h->m);
 					h->offers.clear();
 					h->stages.clear();
-					DropSlotLocked(*h, seq > 0 ? uint64_t(seq) : 0u);
+					DropSlotLocked(*h);
 				}
 			}
 			// AfterRender (render thread): the plane sets offered in this render are kept for the post-present slot of the frame (the same
@@ -281,7 +286,7 @@ namespace Vpv
 				if (!h)
 					return;
 				std::lock_guard<std::mutex> lock(h->m);
-				DropSlotLocked(*h, 0u);
+				DropSlotLocked(*h);
 			}
 			// The number of plane sets kept for the post-present slot of this host (0 = none).
 			static size_t SlotScopedCount(const void* host)
@@ -292,8 +297,17 @@ namespace Vpv
 				std::lock_guard<std::mutex> lock(h->m);
 				return h->slotSets.size();
 			}
-			// The slot-scoped set of (host, seq) (the newest generation), or null. Only the owner fill reads it (after the offers).
-			static std::shared_ptr<const SourcePlaneSet> FindSlotKept(const void* host, uint64_t seq)
+			// The generation of the latest frame offered by Entrance (the render whose slot may follow); 0 = none.
+			static int64_t CurrentGeneration(const void* host)
+			{
+				const std::shared_ptr<HostOffers> h = Table().Find(host);
+				if (!h)
+					return 0;
+				std::lock_guard<std::mutex> lock(h->m);
+				return h->lastGeneration;
+			}
+			// The slot-scoped set of (host, seq, generation), or null on any mismatch. Only the owner fill reads it (after the offers).
+			static std::shared_ptr<const SourcePlaneSet> FindSlotKept(const void* host, uint64_t seq, int64_t generation)
 			{
 				const std::shared_ptr<HostOffers> h = Table().Find(host);
 				if (!h)
@@ -301,7 +315,7 @@ namespace Vpv
 				std::lock_guard<std::mutex> lock(h->m);
 				std::shared_ptr<const SourcePlaneSet> best;
 				for (const std::shared_ptr<const SourcePlaneSet>& e : h->slotSets)
-					if (e && e->seq == seq && (!best || e->generation >= best->generation))
+					if (e && e->seq == seq && e->generation == generation && (!best || e->generation >= best->generation))
 						best = e;
 				return best;
 			}
@@ -383,6 +397,7 @@ namespace Vpv
 				uint64_t offered = 0, refused = 0;
 				uint64_t stageOffered = 0, stageRefused = 0;
 				uint64_t slotKept = 0;
+				int64_t lastGeneration = 0;   // generation of the latest Entrance offer (CFA-3A slot match)
 			};
 			static Hub::HostSlots<HostOffers>& Table()
 			{
@@ -401,13 +416,8 @@ namespace Vpv
 				}
 				return h;
 			}
-			// Drops the slot-scoped sets whose seq is not `keepSeq` (0 = all). Caller holds h.m.
-			static void DropSlotLocked(HostOffers& h, uint64_t keepSeq)
-			{
-				for (size_t i = h.slotSets.size(); i-- > 0;)
-					if (!h.slotSets[i] || keepSeq == 0 || h.slotSets[i]->seq != keepSeq)
-						h.slotSets.erase(h.slotSets.begin() + std::ptrdiff_t(i));
-			}
+			// Drops every slot-scoped set. Caller holds h.m.
+			static void DropSlotLocked(HostOffers& h) { h.slotSets.clear(); }
 			static bool SameStageKey(const StagePicture& e, uint64_t seq, uint8_t stage, uint32_t width, uint32_t height, uint16_t ordinal)
 			{
 				return e.seq == seq && e.stage == stage && e.ordinal == ordinal && e.tex != nullptr
@@ -449,7 +459,7 @@ namespace Vpv
 					return false;
 				EnsureRegistered();
 				if (c.phase == RE::FramePhase::Begin)
-					SourcePlanes::BeginFrame(c.host, c.seq);
+					SourcePlanes::BeginFrame(c.host);
 				else if (c.image != nullptr && c.seq >= 0 && !Hub::ExtensionHub::Instance().OriginalPathway(c.host))
 					SourcePlanes::OfferFrame(c.host, uint64_t(c.seq), c.generation, *c.image);
 				return false;

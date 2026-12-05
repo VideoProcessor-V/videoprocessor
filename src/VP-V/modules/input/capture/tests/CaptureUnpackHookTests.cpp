@@ -871,6 +871,9 @@ namespace VideoProcessorTest
 		// Expected texels come from the format definitions (r210 64-960 on 16-bit limited 4096-60160; a 10-bit code in a
 		// 16-bit container is the code << 6), never from the kernel's own integer form.
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ina2R210FullRangeStoresTheTenBitCodeExactly)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Ina2R210FullRangeStoresTheTenBitCodeExactly)
 		{
 			// A1 (IN-A-02): r210 under source_range full. Every 10-bit code on every channel is stored as code << 6 (the
@@ -928,6 +931,9 @@ namespace VideoProcessorTest
 			AssertCleanLibplaceboLog(log);
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ina2R210AutoLimitedAndTheOtherFormatsAreUnchanged)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Ina2R210AutoLimitedAndTheOtherFormatsAreUnchanged)
 		{
 			// A2 (IN-A-02 negative controls, the same GpuRgbUnpack object throughout):
@@ -1054,6 +1060,9 @@ namespace VideoProcessorTest
 			AssertCleanLibplaceboLog(log);
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ina2RgbUnpackFailHookIsReadOncePerObject)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Ina2RgbUnpackFailHookIsReadOncePerObject)
 		{
 			// C0 hook (IN-A-04 test hook): VP_TEST_RGB_UNPACK_FAIL=1 makes Unpack return false ("forced by

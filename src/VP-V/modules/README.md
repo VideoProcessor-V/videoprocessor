@@ -33,13 +33,14 @@ The tree mirrors `docs/design/slots.json`. The master component list is
 | 50 | Motion estimation + vector store (`motion.estimation`) | input | front_end | built | [motion/estimation](motion/estimation/README.md) |
 | 60 | Re-base (entrance stage 2a) (`scaling.rebase`) | input | front_end | built | [scaling/rebase](scaling/rebase/README.md) |
 | 70 | Encoding repair (entrance stage 1) (`repair.encoding`) | input | front_end | placeholder | [repair/encoding](repair/encoding/README.md) |
+| 75 | Temporal detail read path (`repair.temporal_detail`) | input | front_end | placeholder | [repair/temporal_detail](repair/temporal_detail/README.md) |
 | 80 | Deband (`repair.deband`) | input | front_end | built | [repair/deband](repair/deband/README.md) |
 | 85 | DV pre-deband (`colour.dm_pre`) | input | host | built | [colour/dm_pre](colour/dm_pre/README.md) |
 | 90 | Texture restore + breathing add-on (`repair.texture_restore`) | input | front_end | built | [repair/texture_restore](repair/texture_restore/README.md) |
-| 100 | 4K route (entrance stage 2b) (`scaling.route_4k`) | input | front_end | built | [scaling/route_4k](scaling/route_4k/README.md) |
-| 110 | Refine net (`scaling.refine`) | input | front_end | placeholder | [scaling/refine](scaling/refine/README.md) |
+| 125 | 4K route (entrance stage 2b) (`scaling.route_4k`) | input | front_end | built | [scaling/route_4k](scaling/route_4k/README.md) |
+| 127 | Refine net (`scaling.refine`) | input | front_end | placeholder | [scaling/refine](scaling/refine/README.md) |
 | 120 | Chroma upscale (`scaling.chroma_upscale`) | input | front_end | placeholder | [scaling/chroma_upscale](scaling/chroma_upscale/README.md) |
-| 125 | Scaling shared helpers (`scaling.shared`) | input | host | placeholder | [scaling/shared](scaling/shared/README.md) |
+| 129 | Scaling shared helpers (`scaling.shared`) | input | host | placeholder | [scaling/shared](scaling/shared/README.md) |
 | 130 | Vector delivery (`motion.vector_delivery`) | processing | host | partial | [motion/vector_delivery](motion/vector_delivery/README.md) |
 | 140 | Motion consumers (`motion.consumers`) | processing | front_end | built | [motion/consumers](motion/consumers/README.md) |
 | 150 | Geometry (`scaling.geometry`) | processing | libplacebo | built | [scaling/geometry](scaling/geometry/README.md) |
@@ -66,7 +67,6 @@ The tree mirrors `docs/design/slots.json`. The master component list is
 | Order | Module | Unit | Status | Folder |
 |---|---|---|---|---|
 | 85 | Shared grain split (`repair.grain_split`) | repair | draft | [repair/grain_split](repair/grain_split/README.md) |
-| 90* | Temporal detail (`repair.temporal_detail`) (*MANIFEST label only: no slot in `PipelineSlots.h` yet, and 90 is the order of `repair.texture_restore`; TD's real order is assigned when it connects) | repair | draft | [repair/temporal_detail](repair/temporal_detail/README.md) |
 | 200 | Display mapping owner (`colour.display_mapping`) | colour | draft | [colour/display_mapping](colour/display_mapping/README.md) |
 | 940 | Skeleton activation + GPU memory (`control.skeleton`) | control | draft | [control/skeleton](control/skeleton/README.md) |
 | 945 | Renderer host seam (`control.renderer`) | control | draft | [control/renderer](control/renderer/README.md) |

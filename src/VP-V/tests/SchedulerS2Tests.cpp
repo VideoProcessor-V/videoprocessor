@@ -255,6 +255,7 @@ namespace SchedulerS2Test
 				case kP0RebaseDecision: case kP5MonitorTiles: case kP6EntranceAhead: case kP7gCameraGuide: case kP9CameraSmoothed:
 				case kP10GrainSplit: case kP10cGrainSplitChroma: case kP13SourceRing: case kSourceIdentity: case kSourceGeometry:
 				case kQualityPatternCausal: case kBandMemo: case kEdgeMap: case kFocusMap: case kRoomLight: case kComposedVectors:
+				case kRebasedPlanes:   // CF-D D1: views published by the re-base stage (optional fill, OD:391 (1))
 					want = JobClass::Fill;
 					break;
 				default:

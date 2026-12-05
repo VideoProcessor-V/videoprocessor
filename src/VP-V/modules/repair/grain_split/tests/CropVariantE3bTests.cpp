@@ -184,10 +184,11 @@ namespace VideoProcessorTest
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DebanderOnALetterboxedFrameTakesTheEdgeMapAndBandMemoCropVariants)
 		{
-			// E3b-R (debander). No P10 owner: the debander's band path (kBandMemo Half) runs.
+			// E3b-R (debander). No P10 owner: the debander's band path (kBandMemo Half) runs (CF-D A: with the shared P11).
 			World w;
 			Assert::IsTrue(w.Create(), L"WARP device");
 			Side& s = w.AddSide();
+			s.ServeP11();
 			s.ServeHalfLuma();
 			s.ServeEdgeMap();
 			s.ServeBandMemo();
@@ -309,6 +310,7 @@ namespace VideoProcessorTest
 			World w;
 			Assert::IsTrue(w.Create(), L"WARP device");
 			Side& s = w.AddSide();
+			s.ServeP11();   // CF-D A: the debander asks kBandMemo only with a shared P11
 			s.ServeHalfLuma();
 			s.ServeEdgeMap();
 			s.ServeBandMemo();
@@ -362,8 +364,11 @@ namespace VideoProcessorTest
 		TEST_METHOD(LetterboxedPicturePathIsMeasuredAgainstThePrivateCropPath)
 		{
 			// E3b-M (Lead 2). Served: S (P10 + kEdgeMap + kBandMemo owners), S2 (no P10: the band path). Reference V: the same real
-			// owners (on H) behind forwards that serve PLAIN keys only and decline crop keys = the c9a7edae8 owner set; on a cropped
-			// frame V's readers take the pre-E3b private crop path, on an uncropped frame V is the c9a7edae8 behaviour.
+			// owners (on H) behind forwards that serve PLAIN keys only and decline crop keys = the c9a7edae8 owner set; on an
+			// uncropped frame V is the c9a7edae8 behaviour. CF-D A: every side has the P11 owner (the split needs it); the debander's
+			// private crop path is deleted, so V's cropped debander now PAUSES (plane unchanged) and the served picture is measured
+			// against the test-side oracle of that private path (GrainModel::DebandSplit over bars replicating the nearest picture
+			// row = what clamp-replicate at the rect edge read), same bound. The pulse keeps its private path (not CF-D's subject).
 			World w;
 			Assert::IsTrue(w.Create(), L"WARP device");
 			Side& s = w.AddSide();
@@ -372,6 +377,8 @@ namespace VideoProcessorTest
 			Side& v = w.AddSide();
 			for (Side* x : { &s, &h })
 				x->ServeP10();
+			for (Side* x : { &s, &s2, &h, &v })
+				x->ServeP11();
 			for (Side* x : { &s, &s2, &h })
 			{
 				x->ServeHalfLuma();
@@ -403,6 +410,20 @@ namespace VideoProcessorTest
 				x->Offer(u);
 			}
 			const double thr = DebandRun::Threshold();
+			// CF-D A: the test-side oracle of the deleted private crop path (radius 16 = 16 x radiusScale 1 x h / h; split scale =
+			// the luma law of VpDebander.cpp: 1080 picture lines -> max(GrainScale(1080), BlockSizeFor(kH) / 16)).
+			auto privateOracle = [&](const std::vector<int>& codes) {
+				GrainModel::Image img(kW, kH);
+				for (int y = 0; y < kH; ++y)
+					for (int x = 0; x < kW; ++x)
+					{
+						const int row = IsBar(y, kBar, kH) ? (y < kBar ? kBar : kH - kBar - 1) : y;
+						img.at(x, y) = codes[static_cast<size_t>(row) * kW + x];
+					}
+				const double scale = (std::max)(GrainPreserve::GrainScale(1080.0), RegionEvidence::BlockSizeFor(kH) / 16.0);
+				const GrainModel::Image o = GrainModel::DebandSplit(img, thr, 16.0, scale);
+				return std::vector<double>(o.v.begin(), o.v.end());
+			};
 			auto measure = [&](const std::vector<double>& served, const std::vector<double>& priv, const char* what) {
 				double maxDiff = 0.0, sum = 0.0;
 				for (int y = kBar; y < kH - kBar; ++y)
@@ -430,7 +451,8 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0, BarChanges(outS, a.codes), L"served: bars byte-exact");
 			Assert::AreEqual(0, BarChanges(outV, a.codes), L"private: bars byte-exact");
 			Assert::IsTrue(PictureChanges(outS, a.codes) > 0, L"control: the served picture was debanded");
-			measure(outS, outV, "debander P10 + kEdgeMap");
+			Assert::AreEqual(0, PictureChanges(outV, a.codes), L"V (crop variants declined): the debander pauses, picture unchanged");
+			measure(outS, privateOracle(a.codes), "debander P10 + kEdgeMap (vs the private-path oracle)");
 
 			// Compute-once per (frame, rect): a second reader of the same frame reuses every crop product.
 			const uint64_t edgeFills = s.Fills(VpSkeleton::kEdgeMap);
@@ -459,7 +481,8 @@ namespace VideoProcessorTest
 			const std::vector<double> outV2 = dV2.Apply(w, v, Letterboxed(a.luma), kSeqA);
 			Assert::AreEqual(1ull, dS2.mod.BandMemoHits(), ExtendedRangeGpuProbe::ToWide("S2 kBandMemo: " + dS2.mod.LastBandMemoFallback()).c_str());
 			Assert::AreEqual(0, BarChanges(outS2, a.codes), L"served (band): bars byte-exact");
-			measure(outS2, outV2, "debander kBandMemo + kEdgeMap");
+			Assert::AreEqual(0, PictureChanges(outV2, a.codes), L"V (crop variants declined): the debander pauses, picture unchanged");
+			measure(outS2, privateOracle(a.codes), "debander kBandMemo + kEdgeMap (vs the private-path oracle)");
 
 			// 3. Detail pulse: kBandMemo crop served (S) vs private (V); bars as the source.
 			PulseRun pS(w.gpu), pV(w.gpu);

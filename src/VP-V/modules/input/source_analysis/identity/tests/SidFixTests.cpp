@@ -651,6 +651,87 @@ namespace Tests
 			}
 		}
 
+		// ---- SW-COREMISC item 5 (FS-7): U28 refuses a length that is not a power of two ---------------------------------------
+		// Forward's butterflies assume n = 2^k: at n = 12 the last stage (len 8, start 8) writes re / im[12..15], past the caller's n
+		// samples. Each buffer carries kGuard sentinels after its n samples (16 >= the 4 past-the-end writes, so even an out-of-bounds
+		// write stays inside the test's own allocation and is SEEN instead of corrupting the heap). Refused = no sample written, no
+		// sentinel touched, the plan never Ready for 12. The power-of-two n = 16 in the same kind of buffers is the positive control
+		// (transformed, against the naive DFT, sentinels intact).
+		TEST_METHOD(FS7_Radix2FftRefusesANonPowerOfTwoLengthWithoutWriting)
+		{
+			namespace F = VpCore::Radix2Fft;
+			const double kPi = 3.14159265358979323846;
+			const size_t kGuard = 16;
+			const double kSentinel = -7777.25;
+			auto filled = [&](size_t n) {
+				std::vector<double> v(n + kGuard, kSentinel);
+				for (size_t i = 0; i < n; ++i)
+					v[i] = std::sin(0.7 * static_cast<double>(i) + 0.3);
+				return v;
+			};
+			auto guardsIntact = [&](const std::vector<double>& v, size_t n) {
+				for (size_t i = n; i < v.size(); ++i)
+					if (v[i] != kSentinel)
+						return false;
+				return true;
+			};
+
+			const size_t bad = 12;
+			Assert::IsFalse(F::IsPowerOfTwo(bad));
+			std::vector<size_t> bitRev(bad, 0u);
+			std::vector<double> twRe(bad - 1, 0.0);
+			std::vector<double> twIm(bad - 1, 0.0);
+			F::BuildBitReverse(bad, bitRev.data());
+			F::BuildStageTwiddles(bad, twRe.data(), twIm.data());
+
+			std::vector<double> re = filled(bad);
+			std::vector<double> im = filled(bad);
+			const std::vector<double> re0 = re;
+			const std::vector<double> im0 = im;
+			F::Forward(re.data(), im.data(), bitRev.data(), twRe.data(), twIm.data(), bad);
+			Assert::IsTrue(guardsIntact(re, bad) && guardsIntact(im, bad), L"Forward(n = 12) wrote past the n samples");
+			Assert::IsTrue(re == re0 && im == im0, L"Forward(n = 12) is refused: no sample changed");
+
+			re = filled(bad);
+			im = filled(bad);
+			F::InverseScaled(re.data(), im.data(), bitRev.data(), twRe.data(), twIm.data(), bad);
+			Assert::IsTrue(guardsIntact(re, bad) && guardsIntact(im, bad), L"InverseScaled(n = 12) wrote past the n samples");
+
+			F::Plan plan;
+			plan.Ensure(bad);
+			Assert::IsFalse(plan.Ready(bad), L"Plan::Ensure(12) is refused: never Ready for a non-power-of-two length");
+			re = filled(bad);
+			im = filled(bad);
+			plan.Forward(re.data(), im.data());
+			Assert::IsTrue(guardsIntact(re, bad) && guardsIntact(im, bad), L"a refused plan writes nothing past n");
+			Assert::IsTrue(re == re0 && im == im0, L"a refused plan transforms nothing");
+
+			// Positive control: n = 16 in the same kind of guarded buffers.
+			const size_t good = 16;
+			plan.Ensure(good);
+			Assert::IsTrue(plan.Ready(good), L"Plan::Ensure(16) builds");
+			re = filled(good);
+			im = std::vector<double>(good + kGuard, kSentinel);
+			for (size_t i = 0; i < good; ++i)
+				im[i] = 0.0;
+			const std::vector<double> x = re;
+			plan.Forward(re.data(), im.data());
+			Assert::IsTrue(guardsIntact(re, good) && guardsIntact(im, good), L"n = 16 stays inside its samples");
+			Assert::IsTrue(re != x, L"n = 16 is transformed");
+			for (size_t k = 0; k < good; ++k)
+			{
+				double dr = 0.0;
+				double di = 0.0;
+				for (size_t i = 0; i < good; ++i)
+				{
+					dr += x[i] * std::cos(-2.0 * kPi * static_cast<double>(k * i) / static_cast<double>(good));
+					di += x[i] * std::sin(-2.0 * kPi * static_cast<double>(k * i) / static_cast<double>(good));
+				}
+				Assert::AreEqual(dr, re[k], 1e-9);
+				Assert::AreEqual(di, im[k], 1e-9);
+			}
+		}
+
 		// ---- Review M5: the shared Welch-PSD building blocks are bit-identical to the private loops they replaced -----------
 		TEST_METHOD(M5_SharedWindowedPsdIsBitIdenticalToTheReplacedLoops)
 		{

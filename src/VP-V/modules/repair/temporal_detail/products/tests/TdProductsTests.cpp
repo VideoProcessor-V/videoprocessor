@@ -64,9 +64,12 @@ namespace Tests
 		// i.e. the first six of its seven intended reads; source_geometry stays the recorded seventh). Every other product keeps the prefix of 4.
 		// coding_evidence declares the first THREE (P10, P11, P13): its fourth, the self lag-1 hash history, is withdrawn
 		// (15d J5: the CPU fill reads no history; the GPU fused pass re-declares it). The contract table keeps the full list.
+		// FP3: quality_pattern adds the U7 cut / fade P4 pair of every frame its lead-2 job feeds (frames N .. N + 2: P4 lag 1, lag 0,
+		// lead 1, lead 2) = 6 + 4 = 10; quality_pattern.causal adds the pair of frame N (lag 1, lag 0) = 4 + 2 = 6 (Products.h FP3).
 		inline size_t DeclaredInputsOf(VpSkeleton::ProductId id)
 		{
-			return id == VpSkeleton::kQualityPattern ? 6u : id == VpSkeleton::kCodingEvidence ? 3u : kDeclaredInputsToday;
+			return id == VpSkeleton::kQualityPattern ? 10u : id == VpSkeleton::kQualityPatternCausal ? 6u
+				: id == VpSkeleton::kCodingEvidence ? 3u : kDeclaredInputsToday;
 		}
 
 		const Consumer kAllConsumers[] = { Consumer::AdaptiveScaler, Consumer::DitherNeed, Consumer::SigmaDelta, Consumer::ChromaStage, Consumer::Deband };
@@ -97,7 +100,7 @@ namespace Tests
 				Assert::AreEqual(29, int(kSourceGeometry), L"wave S2: P14g source_geometry is appended after the doc 72 list");
 				Assert::AreEqual(35, int(kP10gGrainLevel), L"P10g T3 claimed id 35 (grain.level)");
 				Assert::AreEqual(36, int(kCameraFitField), L"CP-A1-D4-CAMLABEL-FIELDCOPY: the camera fit field is id 36");
-				Assert::AreEqual(38, int(kSkeletonProductEnd));
+				Assert::AreEqual(39, int(kSkeletonProductEnd), L"End 39: id 38 rebased_planes (CF-D D1) is the last appended id");
 				Assert::AreEqual(size_t(kSkeletonProductEnd), reg.Size());
 				// The v1 names are aliases of the v2 ids.
 				Assert::AreEqual(int(kTdBlocks), int(kTdAnalysis));
@@ -134,8 +137,9 @@ namespace Tests
 					Assert::AreEqual(1, p14);
 					Assert::AreEqual(1, p5);
 				}
-				Assert::AreEqual(6, int(qp.inputCount));
-				Assert::AreEqual(4, int(reg.Get(kQualityPatternCausal).inputCount));
+				Assert::AreEqual(int(DeclaredInputsOf(kQualityPattern)), int(qp.inputCount), L"FP3: 6 + the P4 pair of frames N .. N + 2 (4)");
+				Assert::AreEqual(int(DeclaredInputsOf(kQualityPatternCausal)), int(reg.Get(kQualityPatternCausal).inputCount),
+					L"FP3: 4 + the P4 pair of frame N (2)");
 				Assert::AreEqual(int(kRecordHistoryMax), int(qp.history), L"unmeasured rate: the field maximum, never a hard-coded rate");
 				for (size_t k = 0; k < reg.Get(kQualityPatternCausal).inputCount; ++k)
 					Assert::IsTrue(reg.Get(kQualityPatternCausal).inputs[k].lead == 0 && reg.Get(kQualityPatternCausal).inputs[k].product != kQualityPattern);

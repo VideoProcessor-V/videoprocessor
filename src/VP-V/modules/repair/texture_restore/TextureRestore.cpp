@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include <VP-V/modules/repair/texture_restore/TextureRestore.h>
 
@@ -5,6 +7,7 @@
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/lib/GeneralRateLog.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
+#include <VP-V/modules/input/source_analysis/regions/P11CropFill.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/repair/grain_split/BandMemo.h>
 #include <VP-V/modules/repair/grain_split/GrainNode.h>
@@ -289,15 +292,18 @@ if (t.x < ts.x && t.y < ts.y) {
 #endif
         return;
     }
-    ivec2 b0 = t0 / p11_block;
-    ivec2 b1 = max(b0 + ivec2(1), (t1 + ivec2(p11_block - 1)) / p11_block);
+#ifndef BLK_ORG
+#define BLK_ORG ivec2(0)
+#endif
+    ivec2 b0 = max(t0 - BLK_ORG, ivec2(0)) / p11_block;
+    ivec2 b1 = max(b0 + ivec2(1), (max(t1 - BLK_ORG, ivec2(0)) + ivec2(p11_block - 1)) / p11_block);
     vec3 e_acc = vec3(0.0);
     float n_acc = 0.0;
     float a_acc = 0.0;
     for (int by = b0.y; by < b1.y; ++by) {
-        int oy = min(t1.y, (by + 1) * p11_block) - max(t0.y, by * p11_block);
+        int oy = min(t1.y, BLK_ORG.y + (by + 1) * p11_block) - max(t0.y, BLK_ORG.y + by * p11_block);
         for (int bx = b0.x; bx < b1.x; ++bx) {
-            int ox = min(t1.x, (bx + 1) * p11_block) - max(t0.x, bx * p11_block);
+            int ox = min(t1.x, BLK_ORG.x + (bx + 1) * p11_block) - max(t0.x, BLK_ORG.x + bx * p11_block);
             float area = float(max(0, ox) * max(0, oy));
             if (!(area > 0.0)) continue;
             ivec2 q = clamp(ivec2(bx, by), ivec2(0), p11_grid - ivec2(1));
@@ -709,6 +715,23 @@ if (p.x < sz.x && p.y < sz.y) {
 				return false;
 			}
 			pin = params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, params.sequence, VpSkeleton::AcquireForm::Gpu);
+			// CF-D A: no lane slot answered the default key (analysis_lane off): the owner's SIZED full-plane key, the compute the debander
+			// and the detail pulse share (one per (frame, key)). A decline keeps the visible reason of the default key below.
+			GrainSplit::Gpu::ActiveRect fullRect;
+			fullRect.x1 = w;
+			fullRect.y1 = h;
+			bool fullOwner = false;
+			if (!pin.Ok() || !pin.gpu.Valid())
+			{
+				VpSkeleton::AcquireResult sized = params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, params.sequence,
+					VpSkeleton::AcquireForm::Gpu, Vpv::Regions::P11VariantFor(w, h));
+				const Vpv::Regions::P11CropProduct* sp = Vpv::Regions::P11CropOf(sized);
+				if (sp != nullptr && Vpv::Regions::P11CropMatches(*sp, fullRect))
+				{
+					pin = std::move(sized);
+					fullOwner = true;
+				}
+			}
 			if (!pin.Ok() || !pin.gpu.Valid())
 			{
 				why = std::string("P11 unavailable (") + VpSkeleton::Token(pin.cause) + ")";
@@ -717,7 +740,20 @@ if (p.x < sz.x && p.y < sz.y) {
 			}
 			const int p11B = RegionEvidence::BlockSizeFor(h);
 			const RegionEvidence::Grid g = RegionEvidence::MakeGrid(w, h, p11B);
-			VpLaneProducts::P11BandTextures bt = VpLaneProducts::ExtractP11BandTextures(pin);
+			VpLaneProducts::P11BandTextures bt;
+			if (fullOwner)
+			{
+				const Vpv::Regions::P11CropProduct* fp = Vpv::Regions::P11CropOf(pin);
+				if (fp->block != p11B || !fp->bands)
+				{
+					why = "P11 full-plane product has another block size or no grain-split bands (" + fp->note + ")";
+					pin = VpSkeleton::AcquireResult();
+					return false;
+				}
+				bt = Vpv::Regions::BandTexturesOf(*fp);
+			}
+			else
+				bt = VpLaneProducts::ExtractP11BandTextures(pin);
 			if (bt.s2 == nullptr || bt.s2->params.w != g.gw || bt.s2->params.h != g.gh)
 			{
 				why = "P11 re_s2 missing or grid mismatch";
@@ -960,7 +996,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			std::string lowVUnsharedHeader[2];
 			std::string applyHeader[2];
 			std::string refHeader[2];
-			std::string ingestHeader[16];
+			std::string ingestHeader[32];
 
 			void Ensure(double scale, int tilePx, bool isForeign)
 			{
@@ -995,7 +1031,7 @@ if (p.x < sz.x && p.y < sz.y) {
 					applyHeader[c] = (isForeign ? std::string("#define XGEO 1\n") : std::string()) +
 						tileDef + kappaDef + pic + FINITE_GLSL + w1 + LOW_AT_GLSL + APPLY_HEADER;
 				}
-				for (int m = 0; m < 16; ++m)
+				for (int m = 0; m < 32; ++m)
 					ingestHeader[m].clear();
 
 				if (!isForeign)
@@ -1025,9 +1061,9 @@ if (p.x < sz.x && p.y < sz.y) {
 				}
 			}
 
-			const std::string& IngestHeader(bool useField, bool hasPrev, bool fromP10, bool hasCrop)
+			const std::string& IngestHeader(bool useField, bool hasPrev, bool fromP10, bool hasCrop, bool hasOrigin)
 			{
-				const int mask = (useField ? 1 : 0) | (hasPrev ? 2 : 0) | (fromP10 ? 4 : 0) | (hasCrop ? 8 : 0);
+				const int mask = (useField ? 1 : 0) | (hasPrev ? 2 : 0) | (fromP10 ? 4 : 0) | (hasCrop ? 8 : 0) | (hasOrigin ? 16 : 0);
 				std::string& h = ingestHeader[mask];
 				if (h.empty())
 				{
@@ -1036,6 +1072,7 @@ if (p.x < sz.x && p.y < sz.y) {
 						+ (hasPrev ? "#define PREV 1\n" : "")
 						+ "#define HAVE_P11_S4 1\n"
 						+ (fromP10 ? "#define FROM_P10_BLOCKS 1\n" : "")
+						+ (hasOrigin ? "#define BLK_ORG p10_org\n" : "")
 						+ PictureDefGlsl(hasCrop)
 						+ LOW_PREV_FIELD_GLSL;
 				}
@@ -1579,7 +1616,11 @@ if (p.x < sz.x && p.y < sz.y) {
 					? (p10FromLaneQ6 ? (cu * GrainSplit::DepthScale(params.colorDepth)) : p10Frame->codeUnit)
 					: (cu * std::pow(2.0, params.colorDepth - 10));
 				const float p11EScale = static_cast<float>(codeStep * codeStep);
-				const std::string& header = m.applyCache.IngestHeader(useField, !restartAll, fromP10, hasCrop);
+				// B2: a crop P10 split's blocks start at its rect origin; plane splits and the P11 grid keep the plane-anchored lattice.
+				const GrainSplit::Gpu::ActiveRect p10Org = fromP10 ? GrainSplit::Gpu::BlockOrigin(*p10Frame) : GrainSplit::Gpu::ActiveRect{};
+				const bool hasOrigin = hasCrop && (p10Org.x0 != 0 || p10Org.y0 != 0);
+				const int p10OrgPx[2] = { p10Org.x0, p10Org.y0 };
+				const std::string& header = m.applyCache.IngestHeader(useField, !restartAll, fromP10, hasCrop, hasOrigin);
 				pl_shader_desc d[7];
 				int nd = 0;
 				if (fromP10)
@@ -1596,7 +1637,7 @@ if (p.x < sz.x && p.y < sz.y) {
 				d[nd++] = Storage("grain_out", m.grain);
 				if (!restartAll) d[nd++] = Sampled("low_prev", m.low[m.cur]);
 				if (useField) d[nd++] = Sampled("field", params.field);
-				pl_shader_var v[8];
+				pl_shader_var v[9];
 				int nv = 0;
 				v[nv++] = { pl_var_ivec2("plane_sz"), planeSz, true };
 				v[nv++] = { pl_var_ivec2("p11_grid"), p11Grid, true };
@@ -1606,6 +1647,7 @@ if (p.x < sz.x && p.y < sz.y) {
 				v[nv++] = { pl_var_float("n2_share"), &n2Share, true };
 				if (useField) v[nv++] = { pl_var_vec2("to_field"), toField, true };
 				if (hasCrop) v[nv++] = { pl_var_ivec4("pic_bounds"), picBounds, true };
+				if (hasOrigin) v[nv++] = { pl_var_ivec2("p10_org"), p10OrgPx, true };
 				if (!Pass(dispatch, fromP10 ? "VideoProcessor texture restore: P10 band energies" : "VideoProcessor texture restore: P11 band energies",
 					header, P11_INGEST_BODY, d, nd, v, nv,
 					(tw + 15) / 16, (th + 15) / 16, 0))

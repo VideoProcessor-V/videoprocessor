@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // VP-V GUI adapter (WP-11): the ONE place the dialog and the stats overlay get VP's status
@@ -107,7 +109,6 @@ namespace VpvGui
 	{
 		StatusExtension::DialogTexts texts;
 		texts.motionIntent = Wide(CString(IntentInterpreter::MotionIntentLine(dialog.intent.motion).c_str()));
-		texts.ambientIntent = Wide(CString(IntentInterpreter::AmbientIntentLine(dialog.intent.ambient).c_str()));
 		texts.blackIntent = Wide(CString(IntentInterpreter::BlackIntentLine(dialog.intent.black).c_str()));
 		texts.displayIntent = Wide(CString(IntentInterpreter::DisplayIntentLine(dialog.intent.display).c_str()));
 		texts.keyOverrides = Wide(dialog.keyOverrides);

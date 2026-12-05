@@ -8,6 +8,9 @@
 // Original identity. Pure C++14.
 
 #include <libplacebo/colorspace.h>
+#include <libplacebo/renderer.h>
+
+#include <cstdint>
 
 namespace Vpv
 {
@@ -35,15 +38,16 @@ namespace Vpv
 		struct Scope
 		{
 			const pl_color_space** slot = nullptr;
+			const pl_color_space* previous = nullptr;
 
 			Scope(const pl_color_space*& target, const pl_color_space* value) noexcept
-				: slot(&target)
+				: slot(&target), previous(target)
 			{
 				target = value;
 			}
 
 			Scope(Scope&& other) noexcept
-				: slot(other.slot)
+				: slot(other.slot), previous(other.previous)
 			{
 				other.slot = nullptr;
 			}
@@ -55,7 +59,7 @@ namespace Vpv
 			~Scope() noexcept
 			{
 				if (slot)
-					*slot = nullptr;
+					*slot = previous;
 			}
 		};
 
@@ -68,6 +72,21 @@ namespace Vpv
 		{
 			if (overrideColor)
 				inputColor = *overrideColor;
+		}
+
+		// Renders through Bill's TemporalRenderer::Render with the history colour override set for this call only.
+		template<class TemporalRendererT>
+		inline bool RenderWithHistoryColor(
+			TemporalRendererT& temporal,
+			pl_renderer renderer,
+			const pl_frame& source,
+			const pl_frame& target,
+			pl_render_params& params,
+			uint64_t epoch,
+			const pl_color_space* historyColor)
+		{
+			const auto scope = MakeScope(temporal.historyColorOverride, historyColor);
+			return temporal.Render(renderer, source, target, params, epoch);
 		}
 	}
 }

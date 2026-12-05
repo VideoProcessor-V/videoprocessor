@@ -7,6 +7,7 @@
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/support/GrainGainProjection.h>
 #include <VP-V/tests/support/GrainVisibilityMeasure.h>
+#include <VP-V/tests/support/DebandSharedProductsRig.h>
 
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
 #include <VP-V/core/lib/GeneralRateAssumed.h>
@@ -1321,6 +1322,16 @@ namespace DetailPulseTestsNs
 			dp.thresholdCodes = 6.0;
 			dp.colorDepth = 10;
 			dp.radiusScale = h / 1080.0;
+			// CF-D A: the debander splits on the shared products only: kBandMemo + P11 for every frame of the run (the same picture;
+			// the look-ahead asks seq + 1, so frames 1..11).
+			std::vector<int> bandedCodes(banded.v.size());
+			for (size_t i = 0; i < bandedCodes.size(); ++i)
+				bandedCodes[i] = static_cast<int>(banded.v[i]);
+			VpvTestSupport::DebandSharedProducts products(g.gpu, VpvTestSupport::DebandSharedProducts::kBandMemo
+				| VpvTestSupport::DebandSharedProducts::kP11, w, h);
+			for (uint64_t s = 1; s <= 11; ++s)
+				products.Offer(s, PulseGpu::LumaFrame(tex), &bandedCodes);
+			dp.memo = products.Memo();
 			for (int mode = 0; mode < 2; ++mode)
 			{
 				const bool debandAhead = mode == 1;
@@ -1334,6 +1345,7 @@ namespace DetailPulseTestsNs
 					dp.sequence = seq;
 					pl_frame cur{};
 					Assert::IsTrue(debander.Apply(g.gpu, g.dispatch, PulseGpu::LumaFrame(tex), dp, cur, 0), W(debander.LastError().c_str()).c_str());
+					Assert::IsTrue(VpvTestSupport::PauseReason(debander).empty(), W(("served: " + VpvTestSupport::PauseReason(debander)).c_str()).c_str());
 					const Image debandedIn = g.Readback(cur.planes[0].texture);
 					if (k > 0)
 					{
@@ -1913,6 +1925,7 @@ namespace DetailPulseTestsNs
 			pl_tex fullTexs[2] = { tex0.tex, tex1.tex };
 			pl_frame outA{}, outB{}, outFallback{}, outUnreg{}, outZero{};
 			VpSkeleton::SkeletonMemo unregMemo;
+			unregMemo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 
 			MemoGpuGuard zeroMemo(gpu);
 			zeroMemo.memo.SetHost(&hostTag);
@@ -2259,6 +2272,7 @@ namespace DetailPulseTestsNs
 			Assert::IsTrue(tex0.t != nullptr && tex1.t != nullptr);
 
 			VpSkeleton::SkeletonMemo memoP7;
+			memoP7.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			CameraModel::CameraMotion cam;
 			cam.seq = 2u; cam.pairFrom = 1u; cam.pairTo = 2u;
 			cam.pairSeconds = 1.0 / 23.976;
@@ -2747,6 +2761,7 @@ namespace DetailPulseBandFromBaseNs
 				}
 
 			VpSkeleton::SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const uint64_t kSeq = 50u;
 			VpSkeleton::OwnerFill p13Cpu;
 			p13Cpu.frameScoped = true;
@@ -2807,6 +2822,7 @@ namespace DetailPulseBandFromBaseNs
 
 			// Negative controls: memo=nullptr, seq=0, unregistered memo visibly report fallback while staying bit-exact.
 			VpSkeleton::SkeletonMemo emptyMemo;
+			emptyMemo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const DetailPulse::CpuBandResult fineNull = DetailPulse::AcquireFineCpuBand(fullPlane, W, H, 1.0, nullptr, kSeq);
 			const DetailPulse::CpuBandResult wideNull = DetailPulse::AcquireWideCpuBand(halfFloat, HW, HH, 1.0, nullptr, kSeq);
 			const DetailPulse::CpuBandResult fineUnreg = DetailPulse::AcquireFineCpuBand(fullPlane, W, H, 1.0, &emptyMemo, kSeq);
@@ -2869,7 +2885,7 @@ namespace DetailPulsePtdE4Ns
 				double worstDev = 0.0;
 				int changedFrames = 0;
 				std::string worstText;
-				double minLoud = 1e9;
+				VpvTestSupport::GrainVisibility::SdrPqVisibilityGate visGate;
 				double maxBound = 0.0;
 				double maxOut = 0.0;
 				std::string boundText;
@@ -2946,31 +2962,37 @@ namespace DetailPulsePtdE4Ns
 					const std::vector<double> s0 = VpvTestSupport::GrainGainProjection::Crop(src, inner);
 					const std::vector<double> l0 = VpvTestSupport::GrainGainProjection::Crop(loud, inner);
 					const std::vector<double> b0 = VpvTestSupport::GrainGainProjection::Crop(bound, inner);
-					for (Transfer tr : { Transfer::SdrBt1886_100, Transfer::PqHdr1000 })
+					const double dists[2][2] = { { kUhdLines, kUhdHeights }, { kHdLines, kHdHeights } };
+					for (int di = 0; di < 2; ++di)
 					{
-						const double dists[2][2] = { { kUhdLines, kUhdHeights }, { kHdLines, kHdHeights } };
-						for (const auto& dd : dists)
+						const double* dd = dists[di];
+						const DualTransferResult vOut = PooledDeltaEBoth(a, s0, cw, chh, dd[0], dd[1]);
+						const DualTransferResult vLoud = PooledDeltaEBoth(l0, s0, cw, chh, dd[0], dd[1]);
+						const DualTransferResult vBound = PooledDeltaEBoth(b0, s0, cw, chh, dd[0], dd[1]);
+						for (Transfer tr : { Transfer::SdrBt1886_100, Transfer::PqHdr1000 })
 						{
-							const VisibilityResult vOut = PooledDeltaE(a, s0, cw, chh, tr, dd[0], dd[1]);
-							const VisibilityResult vLoud = PooledDeltaE(l0, s0, cw, chh, tr, dd[0], dd[1]);
-							const VisibilityResult vBound = PooledDeltaE(b0, s0, cw, chh, tr, dd[0], dd[1]);
+							const bool sdr = tr == Transfer::SdrBt1886_100;
+							const VisibilityResult& o = sdr ? vOut.sdr : vOut.pq;
+							const VisibilityResult& lo = sdr ? vLoud.sdr : vLoud.pq;
+							const VisibilityResult& bo = sdr ? vBound.sdr : vBound.pq;
 							char vt[256];
 							snprintf(vt, sizeof(vt), "E4 DP %s %.0f lines @%.1fH frame %d: p99 dE ITP out %.4f, +10%% grain %.4f, +50%% grain %.4f",
-								TransferName(tr), dd[0], dd[1], t, vOut.p99, vBound.p99, vLoud.p99);
+								TransferName(tr), dd[0], dd[1], t, o.p99, bo.p99, lo.p99);
 							Logger::WriteMessage(vt);
-							if (vLoud.p99 < minLoud)
-								minLoud = vLoud.p99;
-							if (vBound.p99 > maxBound)
+							if (bo.p99 > maxBound)
 							{
-								maxBound = vBound.p99;
+								maxBound = bo.p99;
 								boundText = vt;
 							}
-							if (vOut.p99 > maxOut)
+							if (o.p99 > maxOut)
 							{
-								maxOut = vOut.p99;
+								maxOut = o.p99;
 								outText = vt;
 							}
 						}
+						char where[64];
+						snprintf(where, sizeof(where), "%.0f lines @%.1fH frame %d", dd[0], dd[1], t);
+						visGate.Add(di, where, vOut, vLoud, &vBound);
 					}
 				}
 				// Engagement (fail closed): the stage really ran and changed at least one grainy frame.
@@ -2982,13 +3004,21 @@ namespace DetailPulsePtdE4Ns
 				snprintf(ct, sizeof(ct), "E4 DP ref x%.0f: lag-1 grain correlation in %.4f out %.4f", refEnergy, corrIn, corrOut);
 				Logger::WriteMessage(ct);
 				Assert::IsTrue(corrOut <= corrIn + 3.0 / std::sqrt(nIn), W(ct).c_str());
-				if (!(minLoud >= VpvTestSupport::GrainVisibility::kOneJndDeltaEItp))
-					Assert::Fail(L"E4 DP visibility measurement is NON-DISCRIMINATING (1.5x grain below 1 JND): no pass claimed");
+				// Train review R3 s9: PQ must discriminate at both distances; the SDR 1.5x control is informational only.
+				Logger::WriteMessage(visGate.SdrControlInfo("E4 DP").c_str());
+				const std::string discFail = visGate.DiscriminationFailure("E4 DP");
+				if (!discFail.empty())
+					Assert::Fail(W(discFail.c_str()).c_str());
 				Assert::IsTrue(worstDev <= kOwnerGrainGainBound, W(("E4 DP grain gain outside +/-10 %: " + worstText).c_str()).c_str());
 				Assert::IsTrue(maxBound < VpvTestSupport::GrainVisibility::kOneJndDeltaEItp,
 					W(("E4 DP: the owner +10% grain bound is visible: " + boundText).c_str()).c_str());
 				Assert::IsTrue(maxOut < VpvTestSupport::GrainVisibility::kOneJndDeltaEItp,
 					W(("E4 DP: output grain change visible: " + outText).c_str()).c_str());
+				// R3 s9 asserts 2 and 3: the PQ leg stands for SDR only if SDR dE <= PQ dE everywhere and SDR's own p99 < 1 JND.
+				const std::string domFail = visGate.DominanceFailure("E4 DP");
+				Assert::IsTrue(domFail.empty(), W(domFail.c_str()).c_str());
+				const std::string sdrFail = visGate.SdrBoundFailure("E4 DP");
+				Assert::IsTrue(sdrFail.empty(), W(sdrFail.c_str()).c_str());
 				module.Release(g.gpu);
 			}
 		}

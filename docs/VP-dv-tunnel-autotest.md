@@ -51,7 +51,7 @@ Files (all new unless noted):
 | `src/VideoProcessor-Test/DvTunnelLoopbackTests.cpp`, `DvIncomingHdrModeTests.cpp`, `DvRawCorpusTests.cpp`, `DvRpuAnchorTests.cpp` | CPU tests |
 | `RendererCaptureHarnessTests.cpp` (3 tests added) | GPU tests (Claude runs them) |
 | `tools/dv_compare/dv_lldv_vs_tunnel.py`, `tools/dv_lldv_vs_tunnel.ps1` | the LLDV-vs-tunnel comparison |
-| `test-fixtures/dv-rpu/` | real RPU metadata (MIT, dovi_tool test assets) converted to DM fields |
+| `src/VP-V/tests/fixtures/dv-rpu/` | real RPU metadata (MIT, dovi_tool test assets) converted to DM fields |
 
 ## 2. The tiers
 
@@ -196,7 +196,7 @@ low-latency-only DV block vs TV-led DV block) and which is better for the projec
   use (Dolby's developer content needs an account/click-through licence; community
   sample sets have unclear licences).
 - **Use**: `tools/dv_rpu_to_dm.py` converts dovi_tool's JSON to per-frame DM fields;
-  `test-fixtures/dv-rpu/` holds a small converted subset plus four RPU binaries
+  `src/VP-V/tests/fixtures/dv-rpu/` holds a small converted subset plus four RPU binaries
   (metadata only, MIT). `DvRpuAnchorTests` sends those real DMs through the loop
   (multi-packet, real trim sets, real L5/L6/L11) and checks VP's decode against
   dovi_tool's values directly (not through VP's own metadata model), and verifies each

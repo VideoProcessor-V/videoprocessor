@@ -49,6 +49,22 @@ namespace VideoProcessorTest
 		std::string NoticeText() { return InvalidChoice::SessionText(); }
 		FallbackCatalog::Decision NoticeEntry() { return FallbackCatalog::InvalidSettingValues(NoticeText()); }
 
+		// LS-MO-CONS R7: one profile section holding `body`, parsed as the host parses an applied rule; the resulting Fields.
+		VpvRenderer::Fields ParseProfile(const std::string& body)
+		{
+			VpvTestSupport::ScopedTempFile file(VpvTestSupport::UniqueTempPath("vpv_r7_profile_values", ".cfg"));
+			{
+				std::ofstream out(file.path, std::ios::binary | std::ios::trunc);
+				Assert::IsTrue(out.is_open(), L"R7: failed to write the fixture");
+				out << "[vprenderer.Cinema]\n" << body;
+			}
+			ConfigFile config;
+			Assert::IsTrue(config.Load(file.path, ConfigFile::ReadPolicy::Fresh), L"R7: the fixture loads");
+			VpvRenderer::Fields fields;
+			VpvRendererSettings::ReadProfile(config, "vprenderer.cinema", "Cinema", false, fields);
+			return fields;
+		}
+
 		bool Has(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
 		std::wstring W(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 	}
@@ -93,6 +109,92 @@ namespace VideoProcessorTest
 			ParseSourceResolution("source_resolution: " + bad + "\n");
 			Assert::AreEqual(once, NoticeText(), L"one notice per session for the same bad value");
 			Assert::IsTrue(InvalidChoice::SessionCount() == 1, L"re-parsing adds no second report");
+			InvalidChoice::ResetSessionForTests();
+			RetiredChoice::ResetSessionForTests();
+		}
+	};
+
+	// LS-MO-CONS R7 (integrator, blue 923dfba87): invalid VP-V profile values are never only a log line.
+	//  (a) fast_object_storm_ceiling outside 1..32 or not a whole number goes through ReadProfile's refuse(): the text
+	//      "fast_object_storm_ceiling: '<bad>' is not a whole number in 1..32; base setting kept; " is added to
+	//      pipelineSettingsProblems (shown under "Fallbacks engaged") and the setting keeps the Fields default 4.
+	//  (b) the other log-only VP-V profile values report through InvalidChoice::Report(section, key, bad, used) (SR-13
+	//      route, "invalid setting value" entry): a choice key (interpolation_fallback) and a numeric key (saturation).
+	//  (c) precedence: a retired value (dither_vectors=own) still goes to RetiredChoice, never to InvalidChoice.
+	// Old behaviour that fails it: these reads only call DebugLog::Log (nothing in pipelineSettingsProblems, no session
+	// entry). Negative controls: valid values (6, blend, 12) apply and add nothing.
+	TEST_CLASS(VpvProfileInvalidValueNoticeTests)
+	{
+	public:
+		// Tier: CPU.
+		TEST_METHOD(StormCeilingOutOfRangeIsRefusedVisiblyAndKeepsTheDefault)
+		{
+			InvalidChoice::ResetSessionForTests();
+			RetiredChoice::ResetSessionForTests();
+			const int defaultCeiling = VpvRenderer::Fields().fastObjectStormCeiling;
+			Assert::AreEqual(4, defaultCeiling, L"premise: the default ceiling is today's 4");
+			// Negative control: a valid value applies and adds no problem.
+			const VpvRenderer::Fields valid = ParseProfile("fast_object_storm_ceiling: 6\n");
+			Assert::AreEqual(6, valid.fastObjectStormCeiling, L"control: 6 applies");
+			Assert::IsFalse(Has(valid.pipelineSettingsProblems, "fast_object_storm_ceiling"),
+				W("control: a valid value refuses nothing: " + valid.pipelineSettingsProblems).c_str());
+			for (const char* bad : { "0", "33", "abc" })
+			{
+				const VpvRenderer::Fields f = ParseProfile(std::string("fast_object_storm_ceiling: ") + bad + "\n");
+				const std::string want = std::string("fast_object_storm_ceiling: '") + bad +
+					"' is not a whole number in 1..32; base setting kept; ";
+				Assert::IsTrue(Has(f.pipelineSettingsProblems, want),
+					W(std::string("the refused value is listed under Fallbacks engaged (") + bad + "): '" + f.pipelineSettingsProblems + "'").c_str());
+				Assert::AreEqual(defaultCeiling, f.fastObjectStormCeiling, W(std::string("the default is kept for ") + bad).c_str());
+			}
+			Assert::IsTrue(RetiredChoice::SessionCount() == 0, L"control: a refused value is not a retired value");
+			InvalidChoice::ResetSessionForTests();
+			RetiredChoice::ResetSessionForTests();
+		}
+
+		// Tier: CPU.
+		TEST_METHOD(LogOnlyProfileValuesReportThroughInvalidChoice)
+		{
+			InvalidChoice::ResetSessionForTests();
+			RetiredChoice::ResetSessionForTests();
+			const VpvRenderer::Fields defaults;
+			// Negative controls: valid values apply and report nothing.
+			Assert::IsTrue(ParseProfile("interpolation_fallback: blend\n").interpolationFallback == InterpolationPolicy::Fallback::Blend,
+				L"control: blend applies");
+			Assert::AreEqual(12, ParseProfile("saturation: 12\n").saturation, L"control: 12 applies");
+			Assert::IsTrue(InvalidChoice::SessionCount() == 0, W("control: valid values report nothing: " + NoticeText()).c_str());
+			struct Bad { const char* key; const char* value; std::string used; };
+			const Bad cases[] = {
+				{ "interpolation_fallback", "bogus", InterpolationPolicy::Name(defaults.interpolationFallback) },   // choice
+				{ "saturation", "xyz", std::to_string(defaults.saturation) } };                                       // numeric
+			size_t expected = 0;
+			for (const Bad& c : cases)
+			{
+				const VpvRenderer::Fields f = ParseProfile(std::string(c.key) + ": " + c.value + "\n");
+				Assert::IsTrue(f.interpolationFallback == defaults.interpolationFallback && f.saturation == defaults.saturation,
+					W(std::string("the base setting is kept for ") + c.key).c_str());
+				++expected;
+				const std::string sentence = std::string("] ") + c.key + ": '" + c.value + "' is not recognised; using '" + c.used + "'";
+				Assert::IsTrue(Has(NoticeText(), "[vprenderer.") && Has(NoticeText(), sentence),
+					W("the entry names the section, key, bad value and value used: " + NoticeText()).c_str());
+				Assert::IsTrue(InvalidChoice::SessionCount() == expected, W("one report per bad value: " + NoticeText()).c_str());
+			}
+			const FallbackCatalog::Decision shown = NoticeEntry();
+			Assert::IsTrue(shown.engaged, L"the reports are a visible entry");
+			Assert::AreEqual(std::string("invalid setting value"), shown.id, L"the entry id");
+			Assert::IsTrue(RetiredChoice::SessionCount() == 0, L"control: invalid values are not retired values");
+			InvalidChoice::ResetSessionForTests();
+			RetiredChoice::ResetSessionForTests();
+		}
+
+		// Tier: CPU.
+		TEST_METHOD(RetiredDitherVectorsOwnStillGoesToRetiredChoice)
+		{
+			InvalidChoice::ResetSessionForTests();
+			RetiredChoice::ResetSessionForTests();
+			ParseProfile("dither_vectors: own\n");
+			Assert::IsTrue(RetiredChoice::SessionCount() == 1, W("dither_vectors=own is a retired value: " + RetiredChoice::SessionText()).c_str());
+			Assert::IsTrue(InvalidChoice::SessionCount() == 0, W("a retired value is not an invalid value: " + NoticeText()).c_str());
 			InvalidChoice::ResetSessionForTests();
 			RetiredChoice::ResetSessionForTests();
 		}

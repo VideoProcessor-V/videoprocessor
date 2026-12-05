@@ -13,7 +13,8 @@
 // The VariantKey codec (the skeleton's key has sigma x 1000 only, so the sigma's remaining micro-pixels, the law and the edge mode travel in
 // the owner-defined param fields; every field of BandKey survives ToVariant -> FromVariant exactly):
 //   scale     1 = HALF resolution (the 2x2 box plane, P1), 0 = FULL resolution (the plane as it is)
-//   stage     VariantKey::stage unchanged (0 = the source planes; StageAfter(slot) once the slot planes are served: REBASE-ON-CA)
+//   stage     VariantKey::stage unchanged (0 = the source planes; StageAfter(scaling.rebase) = the re-based slot planes, served by the GPU form
+//             through kRebasedPlanes, CF-D D2; the plane field is then the luma plane, or the RGB channel 0..2 of a one-plane RGB frame, D3)
 //   plane     VariantKey::plane unchanged (0 = luma)
 //   width/height  VariantKey size axis: the plane's dims in samples (needed by the CPU form; both or none)
 //   sigmaMilli + param0   sigma px = (sigmaMilli * 1000 + param0) / 1e6 (param0 = 0..999 micro-pixels; 1e-6 px resolution)

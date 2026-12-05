@@ -6,14 +6,17 @@
 #include <VP-V/core/FallbackStatus.h>
 #include <VP-V/core/hub/CurrentFrame.h>
 #include <VP-V/core/hub/ExtensionHub.h>
-#include <VP-V/core/hub/GenerationalSlotTable.h>
+#include <VP-V/core/hub/HostSlots.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -75,246 +78,142 @@ namespace P3CpuConcurrencyTestsNs
 		}
 	};
 
-	// ---- Rule 3 Negative Control Baselines (pure std::atomic, zero C++ data-race UB) ----------------
+	// ---- SW-COREMISC item 2 (test-sweep-2 S07 C5): scripted interleavings against the PRODUCTION types ------------------------------
+	// The negative controls removed here raced test-local naive replicas (NaiveNonTenancySlotTable, NaiveNonSeqlockFrameRecord,
+	// NaiveDesyncedFallbackRegistry) and asserted that a hazard showed up within 64 to 300k iterations: that proved the replica racy, not
+	// that production's protection matters, and it could miss on a loaded 2-vCPU runner. The tests below script the step order instead:
+	// a writer is parked at a point the production code itself offers (HostAtomicWordSlots::UpsertTransform runs its transform under
+	// writeMutex_ before anything is published; FallbackStatus::Registry emits its VpEvent after the state change and the unlock, before
+	// Engage / Release return) and a second thread reads at exactly that step. Every script checks both answers (present and absent,
+	// engaged and released), so a probe stuck on one answer fails. The seqlock re-checks (HostAtomicWordSlots::Read's seq re-read,
+	// CurrentFrameTable::Read's version re-read) have no production step point between their loads: no mutation of them is reachable
+	// without a test-only seam (reported to the package integrator; none added here).
 
-	// Naive slot table that omits tenancy / seqlock re-validation after reading the payload and omits
-	// transient-contention retry on key transitions — the exact concurrency hazard COR-10 prevents.
-	template <size_t kSlots = 8>
-	class NaiveNonTenancySlotTable
+	// The bound on a read that must not wait for a parked writer. It is a liveness bound, not a pass bar: the lock-free read finishes in
+	// microseconds, a read that waits on the writer's mutex never finishes while the writer is parked (the script then releases the
+	// writer and fails), so any finite bound separates the two; 10 s is far above any scheduler stall of a loaded runner.
+	constexpr std::chrono::seconds kLivenessBound{ 10 };
+
+	// One-shot rendezvous between the scripted threads (no timeout: the script's order, not iteration luck).
+	class StepFlag
 	{
 	public:
-		bool Upsert(const void* host, bool orig, uint32_t bits)
+		void Signal()
 		{
-			if (!host)
-				return false;
-			std::lock_guard<std::mutex> lock(writeMutex_);
-			for (size_t i = 0; i < kSlots; ++i)
-			{
-				if (slots_[i].key.load(std::memory_order_relaxed) == host)
-				{
-					slots_[i].original.store(orig, std::memory_order_relaxed);
-					slots_[i].fixBits.store(bits, std::memory_order_relaxed);
-					slots_[i].published.store(true, std::memory_order_relaxed);
-					return true;
-				}
-			}
-			for (size_t i = 0; i < kSlots; ++i)
-			{
-				if (slots_[i].key.load(std::memory_order_relaxed) == nullptr)
-				{
-					// Buggy order + no seqlock: key becomes visible before payload, and Remove+Reclaim has no tenancy check.
-					slots_[i].key.store(host, std::memory_order_relaxed);
-					slots_[i].original.store(orig, std::memory_order_relaxed);
-					slots_[i].fixBits.store(bits, std::memory_order_relaxed);
-					slots_[i].published.store(true, std::memory_order_relaxed);
-					return true;
-				}
-			}
-			return false;
-		}
-
-		void Remove(const void* host)
-		{
-			std::lock_guard<std::mutex> lock(writeMutex_);
-			for (size_t i = 0; i < kSlots; ++i)
-			{
-				if (slots_[i].key.load(std::memory_order_relaxed) == host)
-				{
-					slots_[i].key.store(nullptr, std::memory_order_relaxed);
-					slots_[i].published.store(false, std::memory_order_relaxed);
-					slots_[i].original.store(false, std::memory_order_relaxed);
-					slots_[i].fixBits.store(0u, std::memory_order_relaxed);
-					break;
-				}
-			}
-		}
-
-		bool FixSwitchBits(const void* host, uint32_t& outBits) const
-		{
-			for (size_t i = 0; i < kSlots; ++i)
-			{
-				if (slots_[i].key.load(std::memory_order_relaxed) == host &&
-					slots_[i].published.load(std::memory_order_relaxed))
-				{
-					std::this_thread::yield();
-					outBits = slots_[i].fixBits.load(std::memory_order_relaxed);
-					return true;
-				}
-			}
-			return false;
-		}
-
-	private:
-		struct Slot
-		{
-			std::atomic<const void*> key{ nullptr };
-			std::atomic<bool> original{ false };
-			std::atomic<bool> published{ false };
-			std::atomic<uint32_t> fixBits{ 0u };
-		};
-		mutable std::mutex writeMutex_;
-		std::array<Slot, kSlots> slots_;
-	};
-
-	// Naive multi-field frame record without seqlock version protection.
-	struct NaiveNonSeqlockFrameRecord
-	{
-		std::atomic<int64_t> seq{ -1 };
-		std::atomic<int64_t> nextSeq{ -1 };
-		std::atomic<int64_t> generation{ 0 };
-		std::atomic<uint64_t> serial{ 0 };
-
-		void Write(int64_t s, uint64_t ser)
-		{
-			seq.store(s, std::memory_order_relaxed);
-			if ((s & 31) == 0)
-				std::this_thread::yield();
-			nextSeq.store(s + 1, std::memory_order_relaxed);
-			generation.store(s * 3, std::memory_order_relaxed);
-			serial.store(ser, std::memory_order_relaxed);
-		}
-	};
-
-	// Naive empty-count registry that updates count_ outside mutex_ after publishing,
-	// demonstrating the lost-fallback race when entryCount_ is not release-stored under mutex before unlock.
-	class NaiveDesyncedFallbackRegistry
-	{
-	public:
-		void EngageWithoutInLockCountSync(const std::string& id, const std::string& reason)
-		{
-			std::lock_guard<std::mutex> lock(mutex_);
-			entries_.push_back({ id, reason });
-			// Bug: omits count_.store(entries_.size(), std::memory_order_release) before unlocking mutex_!
-		}
-
-		void SyncCountAndReset()
-		{
-			count_.store(1u, std::memory_order_relaxed);
 			{
 				std::lock_guard<std::mutex> lock(mutex_);
-				entries_.clear();
+				set_ = true;
 			}
-			count_.store(0u, std::memory_order_relaxed);
+			cv_.notify_all();
 		}
-
-		bool EngagedFast(const char* id) const
+		void Wait()
 		{
-			if (count_.load(std::memory_order_relaxed) == 0u)
-				return false;
-			std::lock_guard<std::mutex> lock(mutex_);
-			for (const auto& e : entries_)
-				if (e.id == id)
-					return true;
-			return false;
+			std::unique_lock<std::mutex> lock(mutex_);
+			cv_.wait(lock, [this] { return set_; });
 		}
 
 	private:
-		mutable std::mutex mutex_;
-		std::vector<FallbackStatus::Entry> entries_;
-		std::atomic<size_t> count_{ 0u };
+		std::mutex mutex_;
+		std::condition_variable cv_;
+		bool set_ = false;
 	};
 
-	// Alive/poisoned probe object for COR-03 GenerationalSlotTable UAF & ABA tests.
-	struct PinProbeObj
+	// What a reader saw of HostAtomicWordSlots at a scripted step.
+	struct SlotReadAtStep
 	{
-		static constexpr uint32_t kAliveMagic = 0xA5A55A5Au;
-		static constexpr uint32_t kDeadMagic = 0xDEADDEADu;
-
-		std::atomic<uint32_t> magic{ kAliveMagic };
-		const void* hostKey = nullptr;
-		uint64_t generationTag = 0;
-		std::atomic<uint64_t>* dtorCount = nullptr;
-		std::function<void()> onDestroy;
-
-		PinProbeObj(const void* key, uint64_t gen, std::atomic<uint64_t>* dtors, std::function<void()> cb = std::function<void()>())
-			: hostKey(key), generationTag(gen), dtorCount(dtors), onDestroy(std::move(cb))
-		{
-		}
-
-		~PinProbeObj()
-		{
-			magic.store(kDeadMagic, std::memory_order_release);
-			if (dtorCount)
-				dtorCount->fetch_add(1u, std::memory_order_acq_rel);
-			if (onDestroy)
-				onDestroy();
-		}
+		bool inTime = false;   // the read finished while the writer was parked
+		bool aPresent = false;
+		uint64_t aWord = 0u;
+		bool bPresent = false;
 	};
 
-	constexpr uint32_t PinProbeObj::kAliveMagic;
-	constexpr uint32_t PinProbeObj::kDeadMagic;
-
-	// Safe pool-backed unpinned baseline (models the #822-rejected raw/unpinned pointer cache without heap UB):
-	// retiring an entry poisons its magic to 0xDEADDEADu immediately without draining active readers.
-	class NaiveUnpinnedPoolTable
+	// Parks a writer inside UpsertTransform(host, -> next) (under writeMutex_, before the word or a claimed key is published), reads
+	// hostA and hostB on a second thread at that step, then releases the writer.
+	template<size_t kSlots>
+	SlotReadAtStep ReadWhileWriterParked(Vpv::Hub::HostAtomicWordSlots<kSlots>& slots, const void* host, uint64_t next,
+		const void* hostA, const void* hostB)
 	{
-	public:
-		struct Node
-		{
-			std::atomic<uint32_t> magic{ PinProbeObj::kDeadMagic };
-			std::atomic<const void*> hostKey{ nullptr };
-		};
+		StepFlag parked;
+		StepFlag release;
+		std::thread writer([&]() {
+			slots.UpsertTransform(host, [&](uint64_t, bool) {
+				parked.Signal();
+				release.Wait();
+				return next;
+			});
+		});
+		parked.Wait();
+		std::future<SlotReadAtStep> reader = std::async(std::launch::async, [&]() {
+			SlotReadAtStep seen;
+			uint64_t word = 0u;
+			seen.aPresent = slots.Read(hostA, word);
+			seen.aWord = word;
+			uint64_t other = 0u;
+			seen.bPresent = slots.Read(hostB, other);
+			return seen;
+		});
+		const bool inTime = reader.wait_for(kLivenessBound) == std::future_status::ready;
+		release.Signal();
+		writer.join();
+		SlotReadAtStep seen = reader.get();
+		seen.inTime = inTime;
+		return seen;
+	}
 
-		Node* GetOrCreate(const void* key)
+	// What a reader saw of a FallbackStatus::Registry at the step its VpEvent was emitted (writer between unlock and return).
+	struct RegistryReadAtStep
+	{
+		bool empty = false;
+		bool engaged = false;
+		std::string heading;
+	};
+
+	// The registry the VpEvent sink probes (the sink is a plain function pointer: the script's state lives here for its duration).
+	struct RegistryStepProbe
+	{
+		const FallbackStatus::Registry* registry = nullptr;
+		std::string id;
+		int events = 0;
+		bool inTime[2] = { false, false };
+		std::future<RegistryReadAtStep> seen[2];
+	};
+
+	RegistryStepProbe* g_registryProbe = nullptr;
+
+	// The VpEvent sink: on the writer's thread, after the registry changed and unlocked, before Engage / Release returns. Another
+	// thread reads the registry at this step; the writer waits for it (bounded: a read that needs the registry's mutex while the writer
+	// still holds it would never finish). Never asserts (Emit swallows exceptions): the script asserts after the call returns.
+	void RegistryStepSink(const char*)
+	{
+		RegistryStepProbe* probe = g_registryProbe;
+		if (probe == nullptr || probe->events >= 2)
+			return;
+		const int k = probe->events++;
+		probe->seen[k] = std::async(std::launch::async, [probe]() {
+			RegistryReadAtStep r;
+			r.empty = probe->registry->Empty();
+			r.engaged = probe->registry->Engaged(probe->id);
+			r.heading = probe->registry->Heading();
+			return r;
+		});
+		probe->inTime[k] = probe->seen[k].wait_for(kLivenessBound) == std::future_status::ready;
+	}
+
+	// Installs RegistryStepSink for one script and restores the previous sink.
+	struct RegistrySinkScope
+	{
+		VpEvent::SinkFn previous;
+
+		explicit RegistrySinkScope(RegistryStepProbe& probe) : previous(VpEvent::SinkSlot().load(std::memory_order_acquire))
 		{
-			std::lock_guard<std::mutex> lock(mutex_);
-			for (size_t i = 0; i < slots_.size(); ++i)
-			{
-				if (slotKeys_[i].load(std::memory_order_relaxed) == key)
-					return &pool_[slotIdx_[i].load(std::memory_order_relaxed)];
-			}
-			for (size_t i = 0; i < slots_.size(); ++i)
-			{
-				if (slotKeys_[i].load(std::memory_order_relaxed) == nullptr)
-				{
-					const size_t idx = cursor_++ % pool_.size();
-					pool_[idx].hostKey.store(key, std::memory_order_relaxed);
-					pool_[idx].magic.store(PinProbeObj::kAliveMagic, std::memory_order_release);
-					slotIdx_[i].store(idx, std::memory_order_relaxed);
-					slotKeys_[i].store(key, std::memory_order_release);
-					return &pool_[idx];
-				}
-			}
-			return nullptr;
+			g_registryProbe = &probe;
+			VpEvent::SetSink(&RegistryStepSink);
 		}
-
-		void Remove(const void* key)
+		~RegistrySinkScope()
 		{
-			std::lock_guard<std::mutex> lock(mutex_);
-			for (size_t i = 0; i < slots_.size(); ++i)
-			{
-				if (slotKeys_[i].load(std::memory_order_relaxed) == key)
-				{
-					const size_t idx = slotIdx_[i].load(std::memory_order_relaxed);
-					slotKeys_[i].store(nullptr, std::memory_order_relaxed);
-					// Retires backing object immediately while unpinned reader still holds Node*!
-					pool_[idx].magic.store(PinProbeObj::kDeadMagic, std::memory_order_relaxed);
-					break;
-				}
-			}
+			VpEvent::SetSink(previous);
+			g_registryProbe = nullptr;
 		}
-
-		const Node* FindUnpinned(const void* key) const
-		{
-			for (size_t i = 0; i < slots_.size(); ++i)
-			{
-				if (slotKeys_[i].load(std::memory_order_acquire) == key)
-				{
-					const Node* n = &pool_[slotIdx_[i].load(std::memory_order_relaxed)];
-					std::this_thread::yield();
-					return n;
-				}
-			}
-			return nullptr;
-		}
-
-	private:
-		mutable std::mutex mutex_;
-		std::array<Node, 64> pool_;
-		std::array<std::atomic<const void*>, 16> slotKeys_{};
-		std::array<std::atomic<size_t>, 16> slotIdx_{};
-		size_t cursor_ = 0;
-		std::array<int, 16> slots_{};
 	};
 
 	// =================================================================================================
@@ -405,7 +304,7 @@ namespace P3CpuConcurrencyTestsNs
 			}
 		}
 
-		TEST_METHOD(PathwayAndFixSwitchesTenQuietAndTenContentionWithNegativeControl)
+		TEST_METHOD(PathwayAndFixSwitchesTenQuietAndTenContention)
 		{
 			namespace RE = RendererExtension;
 			// 2 continuously-pinned Original=true hosts + 12 ABA-churning hosts = 14 <= 16 inline slots.
@@ -419,54 +318,6 @@ namespace P3CpuConcurrencyTestsNs
 				hosts[i] = &hostStorage[i];
 			HubResetScope resetGuard(hosts, kTotalHosts);
 			Vpv::Hub::ExtensionHub& hub = Vpv::Hub::ExtensionHub::Instance();
-
-			// ---- Mandatory In-Test Negative Control (Rule 3): prove the ABA / torn-slot hazard is real ----
-			{
-				NaiveNonTenancySlotTable<4> naive;
-				std::atomic<bool> stopNaive{ false };
-				std::atomic<bool> naiveHazardCaught{ false };
-
-				std::thread naiveWriterA([&]() {
-					uint32_t seq = 1u;
-					while (!stopNaive.load(std::memory_order_relaxed) && !naiveHazardCaught.load(std::memory_order_relaxed))
-					{
-						naive.Upsert(hosts[2], true, PackHostSwitchWord(2, seq));
-						naive.Remove(hosts[2]);
-						naive.Upsert(hosts[3], false, PackHostSwitchWord(3, seq));
-						naive.Remove(hosts[3]);
-						++seq;
-					}
-				});
-				std::thread naiveWriterB([&]() {
-					uint32_t seq = 100u;
-					while (!stopNaive.load(std::memory_order_relaxed) && !naiveHazardCaught.load(std::memory_order_relaxed))
-					{
-						naive.Upsert(hosts[4], true, PackHostSwitchWord(4, seq));
-						naive.Remove(hosts[4]);
-						naive.Upsert(hosts[2], false, PackHostSwitchWord(2, seq));
-						naive.Remove(hosts[2]);
-						++seq;
-					}
-				});
-				std::thread naiveReader([&]() {
-					for (int iter = 0; iter < 200000 && !naiveHazardCaught.load(std::memory_order_relaxed); ++iter)
-					{
-						uint32_t bits = 0u;
-						if (naive.FixSwitchBits(hosts[2], bits) && !VerifyHostSwitchWord(bits, 2))
-							naiveHazardCaught.store(true, std::memory_order_release);
-						if (naive.FixSwitchBits(hosts[3], bits) && !VerifyHostSwitchWord(bits, 3))
-							naiveHazardCaught.store(true, std::memory_order_release);
-					}
-					stopNaive.store(true, std::memory_order_release);
-				});
-
-				naiveReader.join();
-				stopNaive.store(true, std::memory_order_release);
-				naiveWriterA.join();
-				naiveWriterB.join();
-				Assert::IsTrue(naiveHazardCaught.load(std::memory_order_acquire),
-					L"Negative control failed: naive non-tenancy slot table must exhibit cross-host ABA / zero-payload reads");
-			}
 
 			// ---- 10x Quiet Runs (single-writer/single-reader + deterministic same-address recreate) ----
 			for (int quietPass = 0; quietPass < 10; ++quietPass)
@@ -637,7 +488,7 @@ namespace P3CpuConcurrencyTestsNs
 			}
 		}
 
-		TEST_METHOD(CurrentFrameSeqlockTenQuietAndTenContentionWithNegativeControl)
+		TEST_METHOD(CurrentFrameSeqlockTenQuietAndTenContention)
 		{
 			namespace RE = RendererExtension;
 			int hostTags[8] = {};
@@ -645,35 +496,6 @@ namespace P3CpuConcurrencyTestsNs
 			for (size_t i = 0; i < 8; ++i)
 				hosts[i] = &hostTags[i];
 			HubResetScope resetGuard(hosts, 8);
-
-			// ---- Mandatory In-Test Negative Control (Rule 3): non-seqlock frame fields tear under contention ----
-			{
-				NaiveNonSeqlockFrameRecord naiveRec;
-				std::atomic<bool> stopNaive{ false };
-				std::atomic<bool> tearObserved{ false };
-
-				std::thread writer([&]() {
-					for (int64_t s = 1; s <= 300000 && !tearObserved.load(std::memory_order_relaxed); ++s)
-						naiveRec.Write(s, static_cast<uint64_t>(s));
-					stopNaive.store(true, std::memory_order_release);
-				});
-				std::thread reader([&]() {
-					while (!stopNaive.load(std::memory_order_acquire) && !tearObserved.load(std::memory_order_relaxed))
-					{
-						const int64_t seq = naiveRec.seq.load(std::memory_order_relaxed);
-						const int64_t nextSeq = naiveRec.nextSeq.load(std::memory_order_relaxed);
-						const int64_t gen = naiveRec.generation.load(std::memory_order_relaxed);
-						const uint64_t ser = naiveRec.serial.load(std::memory_order_relaxed);
-						if (seq > 0 && ser > 0 && (nextSeq != seq + 1 || gen != seq * 3 || ser != static_cast<uint64_t>(seq)))
-							tearObserved.store(true, std::memory_order_release);
-					}
-				});
-
-				writer.join();
-				reader.join();
-				Assert::IsTrue(tearObserved.load(std::memory_order_acquire),
-					L"Negative control failed: non-seqlock multi-field CurrentFrame baseline must observe torn fields");
-			}
 
 			auto verifyEntranceSnapshot = [](const Vpv::Hub::CurrentFrame& cf, const void* expectedHost, size_t expectedHostIdx) -> bool {
 				if (!cf.Valid())
@@ -856,6 +678,101 @@ namespace P3CpuConcurrencyTestsNs
 					W("CurrentFrame contention pass " + std::to_string(loadPass) + " observed torn snapshot").c_str());
 			}
 		}
+
+		// Scripted (replaces the NaiveNonTenancySlotTable control): one slot, so B's claim reuses A's released slot (the ABA case). At
+		// the step where a writer holds writeMutex_ inside UpsertTransform, a reader on another thread
+		//  - finishes without waiting for the writer (a Read that took writeMutex_ would never finish while it is parked),
+		//  - sees A's PUBLISHED word during A's in-place update (never absent, never the unpublished next word),
+		//  - sees neither B (claim not yet published: a claim that published the key before the word would show B) nor A (released)
+		//    during B's claim of A's old slot,
+		// and after each step the new word is the one read. A same-address recreate of A after B's release reads only A's new word.
+		TEST_METHOD(HostWordSlotsScriptedWriterStepShowsOnlyPublishedWordsOfTheRightHost)
+		{
+			Vpv::Hub::HostAtomicWordSlots<1> slots;
+			int tagA = 0;
+			int tagB = 0;
+			const void* hostA = &tagA;
+			const void* hostB = &tagB;
+			const uint64_t wordA1 = 0xA1A1A1A1A1A1A1A1ull;
+			const uint64_t wordA2 = 0xA2A2A2A2A2A2A2A2ull;
+			const uint64_t wordB = 0xB0B0B0B0B0B0B0B0ull;
+			const uint64_t wordA3 = 0xA3A3A3A3A3A3A3A3ull;
+			uint64_t got = 0u;
+
+			Assert::IsTrue(slots.Upsert(hostA, wordA1));
+			Assert::IsTrue(slots.Read(hostA, got) && got == wordA1, L"step 1: A published");
+
+			// Step 2: A's in-place update, writer parked before the new word is stored.
+			const SlotReadAtStep update = ReadWhileWriterParked(slots, hostA, wordA2, hostA, hostB);
+			Assert::IsTrue(update.inTime, L"step 2: Read must not wait for a writer holding writeMutex_");
+			Assert::IsTrue(update.aPresent, L"step 2: a published host never reads absent during its own update");
+			Assert::IsTrue(update.aWord == wordA1, L"step 2: the reader sees the published word, not the unpublished next one");
+			Assert::IsFalse(update.bPresent, L"step 2: an unknown host reads absent");
+			Assert::IsTrue(slots.Read(hostA, got) && got == wordA2, L"step 2: the update is read after the writer returns");
+
+			// Step 3: release.
+			Assert::IsTrue(slots.Remove(hostA));
+			Assert::IsFalse(slots.Read(hostA, got), L"step 3: a released host reads absent");
+
+			// Step 4: B claims A's old (only) slot, writer parked before the claim is published.
+			const SlotReadAtStep claim = ReadWhileWriterParked(slots, hostB, wordB, hostA, hostB);
+			Assert::IsTrue(claim.inTime, L"step 4: Read must not wait for a claiming writer");
+			Assert::IsFalse(claim.bPresent, L"step 4: a claim is invisible until its word and key are published");
+			Assert::IsFalse(claim.aPresent, L"step 4: the slot's previous tenant never reads again");
+			Assert::IsTrue(slots.Read(hostB, got) && got == wordB, L"step 4: B published after the claim returns");
+			Assert::IsFalse(slots.Read(hostA, got), L"step 4: A never reads B's word from the reused slot");
+
+			// Step 5: same-address recreate of A after B's release.
+			Assert::IsTrue(slots.Remove(hostB));
+			Assert::IsTrue(slots.Upsert(hostA, wordA3));
+			Assert::IsTrue(slots.Read(hostA, got) && got == wordA3, L"step 5: the recreated host reads only its new word");
+			Assert::IsFalse(slots.Read(hostB, got), L"step 5: the released B reads absent");
+		}
+
+		// Scripted slot reuse for the CurrentFrame table (replaces the NaiveNonSeqlockFrameRecord control). CurrentFrameTable (an
+		// ExtensionHub.cpp internal) offers no step point inside Read / Record, so this script is single-threaded: it pins the reuse
+		// semantics the contention passes above rely on. A forgotten host reads empty; a new host in a freed slot reads only its own
+		// frame; a same-address recreate starts a new record (serial 1 at Begin, nextSeq unknown, generation 0), never the old one.
+		TEST_METHOD(CurrentFrameScriptedSlotReuseNeverShowsAForeignOrForgottenFrame)
+		{
+			namespace RE = RendererExtension;
+			int tags[2] = {};
+			const void* hosts[2] = { &tags[0], &tags[1] };
+			HubResetScope resetGuard(hosts, 2);
+			const void* hostA = hosts[0];
+			const void* hostB = hosts[1];
+			auto record = [](const void* host, RE::FramePhase phase, int64_t seq, int64_t nextSeq, int64_t generation) {
+				RE::FrameContext c;
+				c.host = host;
+				c.phase = phase;
+				c.seq = seq;
+				c.nextSeq = nextSeq;
+				c.generation = generation;
+				Vpv::Hub::RecordCurrentFrame(c);
+			};
+
+			record(hostA, RE::FramePhase::Begin, 5, -1, 0);
+			record(hostA, RE::FramePhase::Entrance, 5, 6, 15);
+			Vpv::Hub::CurrentFrame a = Vpv::Hub::CurrentFrameOf(hostA);
+			Assert::IsTrue(a.Valid() && a.host == hostA && a.seq == 5 && a.nextSeq == 6 && a.generation == 15 && a.serial == 1u,
+				L"A's frame as recorded");
+
+			Vpv::Hub::ForgetCurrentFrame(hostA);
+			Assert::IsFalse(Vpv::Hub::CurrentFrameOf(hostA).Valid(), L"a forgotten host reads empty");
+			Assert::IsFalse(Vpv::Hub::ThisThreadFrame().Valid(), L"the forgetting thread's sticky frame of A is dropped");
+
+			record(hostB, RE::FramePhase::Begin, 9, -1, 0);
+			const Vpv::Hub::CurrentFrame b = Vpv::Hub::CurrentFrameOf(hostB);
+			Assert::IsTrue(b.Valid() && b.host == hostB && b.seq == 9 && b.nextSeq == -1 && b.serial == 1u, L"B reads only its own frame");
+			Assert::IsFalse(Vpv::Hub::CurrentFrameOf(hostA).Valid(), L"A stays empty after B takes a freed slot");
+
+			record(hostA, RE::FramePhase::Begin, 2, -1, 0);
+			a = Vpv::Hub::CurrentFrameOf(hostA);
+			Assert::IsTrue(a.Valid() && a.host == hostA && a.seq == 2, L"the recreated A reads its new frame");
+			Assert::IsTrue(a.serial == 1u && a.nextSeq == -1 && a.generation == 0, L"the recreated A carries nothing of its old record");
+			const Vpv::Hub::CurrentFrame b2 = Vpv::Hub::CurrentFrameOf(hostB);
+			Assert::IsTrue(b2.host == hostB && b2.seq == 9, L"B is untouched by A's recreate");
+		}
 	};
 
 	// =================================================================================================
@@ -937,48 +854,6 @@ namespace P3CpuConcurrencyTestsNs
 		TEST_METHOD(AcquireReleaseVisibilityAndChaosTenQuietAndTenContention)
 		{
 			const std::string noneHeading = std::string(FallbackStatus::kHeading) + FallbackStatus::kNone;
-
-			// ---- Mandatory In-Test Negative Control (Rule 3): desynchronized count loses active fallbacks ----
-			{
-				NaiveDesyncedFallbackRegistry broken;
-				std::atomic<uint64_t> pubStep{ 0u };
-				std::atomic<uint64_t> ackStep{ 0u };
-				std::atomic<bool> lostFallbackObserved{ false };
-
-				std::thread prod([&]() {
-					for (uint64_t c = 1u; c <= 64u && !lostFallbackObserved.load(std::memory_order_acquire); ++c)
-					{
-						broken.EngageWithoutInLockCountSync("idA", "reasonA");
-						pubStep.store(c, std::memory_order_release);
-						while (ackStep.load(std::memory_order_acquire) != c)
-							std::this_thread::yield();
-						broken.SyncCountAndReset();
-					}
-					pubStep.store(UINT64_MAX, std::memory_order_release);
-				});
-
-				std::thread cons([&]() {
-					uint64_t next = 1u;
-					while (true)
-					{
-						const uint64_t s = pubStep.load(std::memory_order_acquire);
-						if (s == UINT64_MAX)
-							break;
-						if (s == next)
-						{
-							if (!broken.EngagedFast("idA"))
-								lostFallbackObserved.store(true, std::memory_order_release);
-							ackStep.store(next, std::memory_order_release);
-							++next;
-						}
-					}
-				});
-
-				prod.join();
-				cons.join();
-				Assert::IsTrue(lostFallbackObserved.load(std::memory_order_acquire),
-					L"Negative control failed: desynchronized count fast path must lose fallback visibility");
-			}
 
 			auto runHandshakePass = [&](bool withContention, int passIndex) {
 				FallbackStatus::Registry handshakeReg;
@@ -1160,379 +1035,37 @@ namespace P3CpuConcurrencyTestsNs
 			for (int loadPass = 0; loadPass < 10; ++loadPass)
 				runHandshakePass(true, loadPass);
 		}
-	};
 
-	// =================================================================================================
-	// Suite 3: COR-03 — Vpv::Hub::GenerationalSlotTable<T, 32> lock-free reader pin table
-	// =================================================================================================
-	TEST_CLASS(P3GenerationalSlotTableConcurrencyTests)
-	{
-	public:
-		TEST_METHOD(BoundedCapacityAndVisibleOverflowCleanlyTrackedAndCleared)
+		// Scripted (replaces the NaiveDesyncedFallbackRegistry control): the registry's VpEvent is emitted after the state change and the
+		// unlock, before Engage / Release returns; at that step another thread must already see the change through every read (the
+		// lock-free count fast path and the locked paths), and must not wait for the writer. Fails if the count were published after the
+		// event (or not at all): the reader would see an engaged fallback as none; fails if the event were emitted under the lock: the
+		// reader would wait for ever (liveness bound). Engage must read engaged and Release must read none: a probe stuck on one fails.
+		TEST_METHOD(RegistryChangeVisibleToAnotherThreadAtTheEventStep)
 		{
-			Vpv::Hub::GenerationalSlotTable<PinProbeObj, 8> table;
-			Assert::AreEqual(size_t(8), table.InlineCapacity());
-			Assert::AreEqual(size_t(0), table.Size());
-			Assert::AreEqual(uint64_t(0), table.OverflowCount());
-			Assert::IsTrue(table.Find(nullptr) == nullptr);
-			Assert::IsTrue(table.Remove(nullptr) == nullptr);
-
-			int hostTags[40] = {};
-			std::atomic<uint64_t> destroyed{ 0u };
-
-			// Null key or null-returning factory must never insert an entry.
-			Assert::IsTrue(table.GetOrCreate(nullptr, [&]() {
-				return std::make_shared<PinProbeObj>(nullptr, 1u, &destroyed);
-			}) == nullptr);
-			Assert::IsTrue(table.GetOrCreate(&hostTags[0], []() {
-				return std::shared_ptr<PinProbeObj>();
-			}) == nullptr);
-			Assert::AreEqual(size_t(0), table.Size());
-			Assert::AreEqual(uint64_t(0), table.OverflowCount());
-
-			// Insert 40 distinct hosts into an 8-slot inline table -> 8 inline + 32 visible overflow entries (Rule 4).
-			for (size_t i = 0; i < 40; ++i)
+			const std::string noneHeading = std::string(FallbackStatus::kHeading) + FallbackStatus::kNone;
+			FallbackStatus::Registry reg;
+			RegistryStepProbe probe;
+			probe.registry = &reg;
+			probe.id = "idA";
 			{
-				const void* key = &hostTags[i];
-				std::shared_ptr<PinProbeObj> created = table.GetOrCreate(key, [&, key, i]() {
-					return std::make_shared<PinProbeObj>(key, static_cast<uint64_t>(i + 100u), &destroyed);
-				});
-				Assert::IsTrue(created != nullptr);
-				Assert::AreEqual(uint32_t(PinProbeObj::kAliveMagic), created->magic.load(std::memory_order_acquire));
-				Assert::IsTrue(created->hostKey == key);
-				if (i < 8)
-					Assert::AreEqual(uint64_t(0), table.OverflowCount(), L"first 8 hosts must use inline slots");
+				RegistrySinkScope sink(probe);
+				Assert::IsTrue(reg.Engage("idA", "reasonA"));
+				Assert::IsTrue(reg.Release("idA"));
 			}
+			Assert::AreEqual(2, probe.events, L"one event per state change (the script's two steps ran)");
 
-			Assert::AreEqual(size_t(40), table.Size());
-			Assert::IsTrue(table.OverflowCount() >= 32u, L"32 overflow insertions must be visibly counted (Rule 4)");
+			Assert::IsTrue(probe.inTime[0], L"Engage step: the read must not wait for the writer");
+			const RegistryReadAtStep engaged = probe.seen[0].get();
+			Assert::IsFalse(engaged.empty, L"Engage step: the count fast path already shows the entry");
+			Assert::IsTrue(engaged.engaged, L"Engage step: Engaged(id) already true on another thread");
+			Assert::AreEqual(std::string(FallbackStatus::kHeading) + "idA (reasonA)", engaged.heading);
 
-			// All 40 hosts (inline + overflow) must resolve accurately via Find and GetOrCreate idempotence.
-			for (size_t i = 0; i < 40; ++i)
-			{
-				const void* key = &hostTags[i];
-				std::shared_ptr<PinProbeObj> found = table.Find(key);
-				Assert::IsTrue(found != nullptr);
-				Assert::AreEqual(uint32_t(PinProbeObj::kAliveMagic), found->magic.load(std::memory_order_acquire));
-				Assert::IsTrue(found->hostKey == key);
-				Assert::AreEqual(uint64_t(i + 100u), found->generationTag);
-
-				bool factoryRanAgain = false;
-				std::shared_ptr<PinProbeObj> existing = table.GetOrCreate(key, [&]() {
-					factoryRanAgain = true;
-					return std::make_shared<PinProbeObj>(key, 9999u, &destroyed);
-				});
-				Assert::IsFalse(factoryRanAgain, L"GetOrCreate on existing key must not invoke factory");
-				Assert::IsTrue(existing == found);
-			}
-
-			// Remove cleans both an inline entry (index 3) and an overflow entry (index 27) and destroys them on release.
-			{
-				std::shared_ptr<PinProbeObj> remInline = table.Remove(&hostTags[3]);
-				Assert::IsTrue(remInline != nullptr && remInline->hostKey == &hostTags[3]);
-				Assert::IsTrue(table.Find(&hostTags[3]) == nullptr);
-
-				std::shared_ptr<PinProbeObj> remOverflow = table.Remove(&hostTags[27]);
-				Assert::IsTrue(remOverflow != nullptr && remOverflow->hostKey == &hostTags[27]);
-				Assert::IsTrue(table.Find(&hostTags[27]) == nullptr);
-			}
-			Assert::AreEqual(size_t(38), table.Size());
-			Assert::AreEqual(uint64_t(2), destroyed.load(std::memory_order_acquire));
-
-			int unknownHost = 0;
-			Assert::IsTrue(table.Remove(&unknownHost) == nullptr);
-			Assert::AreEqual(size_t(38), table.Size());
-
-			// Remaining 38 entries remain intact, then Clear() brings Size() == 0 and runs all destructors.
-			for (size_t i = 0; i < 40; ++i)
-			{
-				if (i == 3 || i == 27)
-					continue;
-				Assert::IsTrue(table.Find(&hostTags[i]) != nullptr);
-			}
-
-			table.Clear();
-			Assert::AreEqual(size_t(0), table.Size());
-			for (size_t i = 0; i < 40; ++i)
-				Assert::IsTrue(table.Find(&hostTags[i]) == nullptr);
-			Assert::AreEqual(uint64_t(40), destroyed.load(std::memory_order_acquire),
-				L"Clear() must destroy all remaining inline and overflow entries");
-		}
-
-		TEST_METHOD(ReentrantDestructorRunsStrictlyOutsideTableMutexOnRemoveAndClear)
-		{
-			Vpv::Hub::GenerationalSlotTable<PinProbeObj, 8> table;
-			int hostTags[14] = {};
-			std::atomic<uint64_t> destroyed{ 0u };
-			std::atomic<uint64_t> reentrantChecks{ 0u };
-
-			// Populate 12 entries (8 inline + 4 overflow) whose ~T() re-enters table.Find(...) and table.Size().
-			// If Remove() or Clear() destroyed T while holding writeMutex_, std::mutex re-acquisition would deadlock immediately!
-			for (size_t i = 0; i < 12; ++i)
-			{
-				const void* selfKey = &hostTags[i];
-				const void* probeOverflowKey = &hostTags[11];
-				const void* absentKey = &hostTags[13];
-				table.GetOrCreate(selfKey, [&, selfKey, probeOverflowKey, absentKey, i]() {
-					return std::make_shared<PinProbeObj>(selfKey, static_cast<uint64_t>(i + 1u), &destroyed,
-						[&, selfKey, probeOverflowKey, absentKey]() {
-							// Re-enter Find (both inline scan and overflow fallback) and Size() from inside ~PinProbeObj().
-							const std::shared_ptr<PinProbeObj> selfAfter = table.Find(selfKey);
-							Assert::IsTrue(selfAfter == nullptr, L"removed/cleared entry must already be unlinked when ~T() runs");
-							(void)table.Find(probeOverflowKey);
-							(void)table.Find(absentKey);
-							(void)table.Size();
-							reentrantChecks.fetch_add(1u, std::memory_order_acq_rel);
-						});
-				});
-			}
-			Assert::AreEqual(size_t(12), table.Size());
-			Assert::IsTrue(table.OverflowCount() >= 4u);
-
-			// Drop returned temporary immediately at semicolon: ~PinProbeObj() runs on this thread outside writeMutex_.
-			table.Remove(&hostTags[0]);
-			table.Remove(&hostTags[9]);
-			Assert::AreEqual(uint64_t(2), destroyed.load(std::memory_order_acquire));
-			Assert::AreEqual(uint64_t(2), reentrantChecks.load(std::memory_order_acquire));
-			Assert::AreEqual(size_t(10), table.Size());
-
-			// Clear() must likewise drain and release writeMutex_ before destroying the doomed vector.
-			table.Clear();
-			Assert::AreEqual(size_t(0), table.Size());
-			Assert::AreEqual(uint64_t(12), destroyed.load(std::memory_order_acquire));
-			Assert::AreEqual(uint64_t(12), reentrantChecks.load(std::memory_order_acquire));
-		}
-
-		TEST_METHOD(ReaderPinZeroUafAndZeroAbaTenQuietAndTenContentionWithNegativeControl)
-		{
-			int hostPool[40] = {};
-
-			// ---- Mandatory In-Test Negative Control (Rule 3): unpinned table exposes 0xDEADDEADu / cross-host ABA ----
-			{
-				NaiveUnpinnedPoolTable unpinned;
-				std::atomic<bool> stopNaive{ false };
-				std::atomic<bool> uafOrAbaCaught{ false };
-
-				std::thread writer([&]() {
-					for (int iter = 0; iter < 150000 && !uafOrAbaCaught.load(std::memory_order_relaxed); ++iter)
-					{
-						const void* key = &hostPool[iter & 7];
-						unpinned.GetOrCreate(key);
-						unpinned.Remove(key);
-					}
-					stopNaive.store(true, std::memory_order_release);
-				});
-
-				std::thread reader([&]() {
-					uint64_t step = 0u;
-					while (!stopNaive.load(std::memory_order_acquire) && !uafOrAbaCaught.load(std::memory_order_relaxed))
-					{
-						const void* key = &hostPool[step & 7u];
-						if (const NaiveUnpinnedPoolTable::Node* n = unpinned.FindUnpinned(key))
-						{
-							if (n->magic.load(std::memory_order_acquire) != PinProbeObj::kAliveMagic ||
-								n->hostKey.load(std::memory_order_acquire) != key)
-							{
-								uafOrAbaCaught.store(true, std::memory_order_release);
-							}
-						}
-						++step;
-					}
-				});
-
-				writer.join();
-				reader.join();
-				Assert::IsTrue(uafOrAbaCaught.load(std::memory_order_acquire),
-					L"Negative control failed: unpinned slot table must expose dead-magic UAF or cross-host ABA race");
-			}
-
-			// ---- 10x Quiet Runs (held-pin lifetime proof + same-address ABA recreate across 36 hosts) ----
-			for (int quietPass = 0; quietPass < 10; ++quietPass)
-			{
-				Vpv::Hub::GenerationalSlotTable<PinProbeObj, 32> table;
-				std::atomic<uint64_t> created{ 0u };
-				std::atomic<uint64_t> destroyed{ 0u };
-				std::atomic<bool> done{ false };
-				std::atomic<uint64_t> violations{ 0u };
-
-				// Explicit reader-pin survival check: holding shared_ptr across Remove + same-address recreate keeps old alive.
-				{
-					const void* k0 = &hostPool[0];
-					table.GetOrCreate(k0, [&]() {
-						created.fetch_add(1u, std::memory_order_relaxed);
-						return std::make_shared<PinProbeObj>(k0, 1u, &destroyed);
-					});
-					std::shared_ptr<PinProbeObj> heldGen1 = table.Find(k0);
-					Assert::IsTrue(heldGen1 != nullptr && heldGen1->generationTag == 1u);
-
-					table.Remove(k0);
-					Assert::IsTrue(table.Find(k0) == nullptr);
-					Assert::AreEqual(uint32_t(PinProbeObj::kAliveMagic), heldGen1->magic.load(std::memory_order_acquire),
-						L"held shared_ptr must stay alive after table.Remove");
-
-					table.GetOrCreate(k0, [&]() {
-						created.fetch_add(1u, std::memory_order_relaxed);
-						return std::make_shared<PinProbeObj>(k0, 2u, &destroyed);
-					});
-					std::shared_ptr<PinProbeObj> heldGen2 = table.Find(k0);
-					Assert::IsTrue(heldGen2 != nullptr && heldGen2->generationTag == 2u);
-					Assert::AreEqual(uint32_t(PinProbeObj::kAliveMagic), heldGen1->magic.load(std::memory_order_acquire));
-
-					heldGen1.reset();
-					Assert::AreEqual(uint64_t(1), destroyed.load(std::memory_order_acquire));
-					Assert::AreEqual(uint32_t(PinProbeObj::kAliveMagic), heldGen2->magic.load(std::memory_order_acquire));
-					heldGen2.reset();
-					table.Remove(k0);
-				}
-
-				std::thread reader([&]() {
-					uint64_t idx = 0u;
-					while (!done.load(std::memory_order_acquire))
-					{
-						const void* key = &hostPool[idx % 36u];
-						if (std::shared_ptr<PinProbeObj> ptr = table.Find(key))
-						{
-							if (ptr->magic.load(std::memory_order_acquire) != PinProbeObj::kAliveMagic ||
-								ptr->hostKey != key ||
-								ptr->generationTag == 0u)
-							{
-								violations.fetch_add(1u, std::memory_order_relaxed);
-							}
-						}
-						++idx;
-					}
-				});
-
-				for (uint64_t iter = 1u; iter <= 800u; ++iter)
-				{
-					const void* key = &hostPool[iter % 36u];
-					table.GetOrCreate(key, [&, key, iter]() {
-						created.fetch_add(1u, std::memory_order_relaxed);
-						return std::make_shared<PinProbeObj>(key, iter, &destroyed);
-					});
-					if ((iter % 3u) == 0u)
-					{
-						table.Remove(key);
-						table.GetOrCreate(key, [&, key, iter]() {
-							created.fetch_add(1u, std::memory_order_relaxed);
-							return std::make_shared<PinProbeObj>(key, iter + 10000u, &destroyed);
-						});
-					}
-				}
-
-				done.store(true, std::memory_order_release);
-				reader.join();
-				table.Clear();
-
-				Assert::AreEqual(uint64_t(0), violations.load(std::memory_order_relaxed),
-					W("COR-03 quiet pass " + std::to_string(quietPass) + " observed UAF or ABA mismatch").c_str());
-				Assert::AreEqual(size_t(0), table.Size());
-				Assert::AreEqual(created.load(std::memory_order_acquire), destroyed.load(std::memory_order_acquire));
-			}
-
-			// ---- 10x Heavy Multi-Thread Contention Runs (3 writers across 36 hosts + 4 lock-free readers) ----
-			for (int loadPass = 0; loadPass < 10; ++loadPass)
-			{
-				Vpv::Hub::GenerationalSlotTable<PinProbeObj, 32> table;
-				std::atomic<uint64_t> created{ 0u };
-				std::atomic<uint64_t> destroyed{ 0u };
-				std::atomic<bool> startFlag{ false };
-				std::atomic<bool> stopFlag{ false };
-				std::atomic<uint64_t> uafViolations{ 0u };
-				std::atomic<uint64_t> abaViolations{ 0u };
-
-				std::vector<std::thread> writers;
-				for (int w = 0; w < 3; ++w)
-				{
-					writers.emplace_back([&, w]() {
-						while (!startFlag.load(std::memory_order_acquire))
-							std::this_thread::yield();
-						for (uint64_t iter = 1u; iter <= 1600u; ++iter)
-						{
-							// Deliberately overlap host indices across all 3 writers across 36 hosts (32 inline + 4 overflow)
-							// to force same-address recreate ABA AND cross-host inline slot reuse!
-							const size_t h = (iter * 5u + static_cast<size_t>(w) * 11u) % 36u;
-							const void* key = &hostPool[h];
-							const uint64_t gen = (static_cast<uint64_t>(w + 1) << 32) | iter;
-
-							std::shared_ptr<PinProbeObj> p = table.GetOrCreate(key, [&, key, gen]() {
-								created.fetch_add(1u, std::memory_order_relaxed);
-								return std::make_shared<PinProbeObj>(key, gen, &destroyed);
-							});
-							if (p)
-							{
-								if (p->magic.load(std::memory_order_acquire) != PinProbeObj::kAliveMagic)
-									uafViolations.fetch_add(1u, std::memory_order_relaxed);
-								if (p->hostKey != key)
-									abaViolations.fetch_add(1u, std::memory_order_relaxed);
-							}
-
-							if (((iter + static_cast<uint64_t>(w)) & 1u) == 0u)
-							{
-								table.Remove(key);
-								// Immediate same-address recreate!
-								const uint64_t gen2 = gen | 0x80000000ull;
-								std::shared_ptr<PinProbeObj> p2 = table.GetOrCreate(key, [&, key, gen2]() {
-									created.fetch_add(1u, std::memory_order_relaxed);
-									return std::make_shared<PinProbeObj>(key, gen2, &destroyed);
-								});
-								if (p2)
-								{
-									if (p2->magic.load(std::memory_order_acquire) != PinProbeObj::kAliveMagic)
-										uafViolations.fetch_add(1u, std::memory_order_relaxed);
-									if (p2->hostKey != key)
-										abaViolations.fetch_add(1u, std::memory_order_relaxed);
-								}
-							}
-						}
-					});
-				}
-
-				std::vector<std::thread> readers;
-				for (int r = 0; r < 4; ++r)
-				{
-					readers.emplace_back([&, r]() {
-						while (!startFlag.load(std::memory_order_acquire))
-							std::this_thread::yield();
-						uint64_t step = static_cast<uint64_t>(r) * 7u;
-						while (!stopFlag.load(std::memory_order_acquire))
-						{
-							const void* key = &hostPool[step % 36u];
-							if (std::shared_ptr<PinProbeObj> ptr = table.Find(key))
-							{
-								if (ptr->magic.load(std::memory_order_acquire) != PinProbeObj::kAliveMagic)
-									uafViolations.fetch_add(1u, std::memory_order_relaxed);
-								if (ptr->hostKey != key)
-									abaViolations.fetch_add(1u, std::memory_order_relaxed);
-								// Occasionally yield while holding the shared_ptr so Remove+recreate races while reader still holds ptr!
-								if ((step & 127u) == 0u)
-									std::this_thread::yield();
-								if (ptr->magic.load(std::memory_order_acquire) != PinProbeObj::kAliveMagic)
-									uafViolations.fetch_add(1u, std::memory_order_relaxed);
-								if (ptr->hostKey != key)
-									abaViolations.fetch_add(1u, std::memory_order_relaxed);
-							}
-							++step;
-						}
-					});
-				}
-
-				startFlag.store(true, std::memory_order_release);
-				for (auto& w : writers)
-					w.join();
-				stopFlag.store(true, std::memory_order_release);
-				for (auto& r : readers)
-					r.join();
-
-				table.Clear();
-				Assert::AreEqual(uint64_t(0), uafViolations.load(std::memory_order_relaxed),
-					W("COR-03 contention pass " + std::to_string(loadPass) + ": UAF poisoned magic observed!").c_str());
-				Assert::AreEqual(uint64_t(0), abaViolations.load(std::memory_order_relaxed),
-					W("COR-03 contention pass " + std::to_string(loadPass) + ": ABA cross-host key observed!").c_str());
-				Assert::AreEqual(size_t(0), table.Size());
-				Assert::AreEqual(created.load(std::memory_order_acquire), destroyed.load(std::memory_order_acquire),
-					L"Every constructed object must be destroyed exactly once after Clear()");
-			}
+			Assert::IsTrue(probe.inTime[1], L"Release step: the read must not wait for the writer");
+			const RegistryReadAtStep released = probe.seen[1].get();
+			Assert::IsTrue(released.empty, L"Release step: the count fast path already shows none");
+			Assert::IsFalse(released.engaged, L"Release step: Engaged(id) already false on another thread");
+			Assert::AreEqual(noneHeading, released.heading);
 		}
 	};
 }

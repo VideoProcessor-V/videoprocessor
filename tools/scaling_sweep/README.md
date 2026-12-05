@@ -86,3 +86,57 @@ ghost_coeff_Y, smear_Y, and the best variant (highest mean ssim_Y) that has no F
 flicker, ghost or smear guard.
 
 Tests: `python -I -m unittest discover -s tools/scaling_sweep -p "test_*.py" -v`
+
+## CF-D C phase 1: M2b motion arm, M3 cost, record (refs/123 M2b / M3 / M4, N6, N7)
+
+Bench only: no product default changes here (phase 2 turns the record into defaults). Tiers are the scaling unit's Classic / Low / Mid
+presets read at run time from `docs/design/vpv-tiers.json` (`--tiers` limits them). Sweeps are selected with `--sweeps m2b` and `--sweeps m3`.
+
+**M2b** (`--sweeps m2b`, sequences = pans on the first `--n-seq-masters` masters; choose pans with `--seq-start`). Per tier and form the variants are
+`<tier>__opt` (adaptive_motion off = the baseline), `<tier>__aa` (the same settings rendered again = the A/A spread) and the 3-point sets, one
+parameter varied and the others at the middle (index len//2): strength {0, 0.5, 1.0} (0 = the standard blend), speed_lo {.05,.1,.2},
+speed_hi {.3,.6}, floor {0,.5}; smooth_ms 250. Centre = strength 0.5, lo 0.1, hi 0.6, floor 0.5. Eight distinct points + opt + aa per tier and form.
+Forms: `up` (1080p -> 2560x1440, hybrid upscale), `down` (4K -> 2560x1440, hybrid downscale), `route` (real VP route: `upscale_route rebased_only`
+on a re-based source = the master cut to 1080p then upscaled bicubic into a 3840x2160 container with `source_resolution auto`, then the output
+scaler to 2560x1440). Not swept, and said so in the record: `down` where the tier has the hybrid downscale off (Classic, Low); `route`
+where the tier does not re-base (Classic). Metrics (all from `tools/eval`, nothing new): shimmer = `flicker_excess_Y` (eval_metrics.flicker_excess)
+and `ghost_coeff_Y` (moving pixels); edge on moving areas = `smear_Y` (gradient energy ratio in the dilated motion mask); grain = `grain_keep_vs_input_Y`
+(flat tiles) in the N7 band 0.95-1.05 (two-sided mirror of the >= 0.95 flat bound; the 0.90 texture band is not scored by the harness).
+
+**M3 cost** (`--sweeps m3`, stage `cost`): per tier x rate {24, 30} x output {2560x1600, 3840x2160} (tool lists, never product constants) and
+pair `motion` (off vs on at `--candidate-point`, route off, 1080p source) and `route` (`upscale_route` off vs `rebased_only`, motion at the candidate,
+re-based source; tiers that do not re-base are skipped): A B A B A B + one extra A (the A/A run) = 7 runs of `--cost-hold` seconds. Cost = the last
+PassTimers readout in the run's vp.log (`GPU pass total` + `GPU group total`, ms per timed frame); an `nvidia-smi` clock/pstate/temperature/power
+sample is taken every 5 s once the run is warm and stored with each row. A delta inside the A/A spread (max of the A range and |A/A - median A|)
+is reported `within_noise`, not as a cost.
+
+**Record** (`record`): `D:\codex\scaling-sweep\cfd-m2b-m4\record.json` (+ `record.md` report beside it), schema `cfd-m2b-m4/1`:
+`{schema, generated, vp_commit, work, tiers_source, best_w_base, candidate_point, tiers: {<tier>: {preset, chosen: {form: point id}, forms: {<form>:
+{applicable, skipped_reason | config_hash, baseline: {id, metrics}, aa: {id, spread: {metric: |A/A - base|}}, points: [{id, params, varied, metrics,
+delta_vs_opt, fails, grain_keep_in_band, complete}], decision: {declared, chosen, params, effect, aa_spread, reason}}}, cost: [{rate, output,
+pair, a_ms, b_ms, delta_ms, aa_spread_ms, verdict, config_hash, runs: [{label, ms, rc, clocks}]}]}}}`. The decision declares a point only when
+its shimmer gain (opt - point on `flicker_excess_Y`) exceeds the A/A spread, it loses no more edge than max(A/A spread, 0.03), keeps grain in the band
+and breaks no guard; otherwise `declared: false` with the reason (the report says NO WINNER). M4 (the verdict) stays with the integrator.
+
+### Run commands for the train integrator (GPU lock for render and cost)
+
+```
+cd <train tree>            # built x64 Release: VpScaleRender + the renderer DLL (defaults point at this tree)
+python -I tools/scaling_sweep/sweep.py plan    --sweeps m2b,m3 --dry-run --seq-start boat=60,chimera=96,foodmarket=30
+python -I tools/scaling_sweep/sweep.py plan    --sweeps m2b,m3 --seq-start boat=60,chimera=96,foodmarket=30
+python -I tools/scaling_sweep/sweep.py prepare --sweeps m2b,m3 --seq-start boat=60,chimera=96,foodmarket=30        # CPU, ffmpeg
+python -I tools/scaling_sweep/sweep.py render  --sweeps m2b   --seq-start boat=60,chimera=96,foodmarket=30        # GPU, m2b jobs
+python -I tools/scaling_sweep/sweep.py score   --sweeps m2b   --seq-start boat=60,chimera=96,foodmarket=30 --score-python <python with numpy/scipy>
+python -I tools/scaling_sweep/sweep.py cost    --sweeps m3    --candidate-point strength=0.5,speed_lo=0.1,speed_hi=0.6,floor=0.5   # GPU, laptop on mains
+python -I tools/scaling_sweep/sweep.py record  --sweeps m2b,m3 --candidate-point <the same> --seq-start <the same> --vp-commit <sha>
+```
+Pass identical `--sweeps`/`--tiers`/`--seq-start`/`--n-seq-masters`/`--best-w-base`/`--candidate-point` to every stage (they define the plan the record is read
+from). Work dir `D:\codex\scaling-sweep` (override `--work`), record `D:\codex\scaling-sweep\cfd-m2b-m4\record.json` (override `--record-path`).
+Every stage resumes (`done.txt`, `results.csv`, `cost.json`); `cost` waits for other GPU processes and never kills one. Estimated GPU time from `plan`
+(3 masters, 3 tiers): m2b 162 jobs ~1.5 h, m3 140 runs ~2.1 h (`--cost-hold 35`; fewer masters or `--cost-hold` cut it), scoring CPU ~3.6 h.
+PassTimers readout and route proof (round 2): VpScaleRender (new build needed) asks the renderer for module command `pass_timers readout` before it
+stops and writes `VpScaleRender: pass timers begin` ... rows `VpScaleRender: timers| <Accumulator::Readout line>` ... `pass timers end` (or
+`pass timers UNAVAILABLE`) plus `VpScaleRender: route summary: lines=N applied=M last=<4K route status>` to vp.log. `cost` parses the last bracketed
+readout (cost = GPU pass total + GPU group total) and FAILS the run, the pair and the stage exit code when the readout is missing, rc != 0, or the
+route summary contradicts the job (route pair B must have applied > 0, A must have 0); failed runs are repeated on the next `cost` call, and
+`record` marks the pair `failed` and exits 1. `render` applies the same route check to every m2b route-form job.

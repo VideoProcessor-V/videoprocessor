@@ -7,9 +7,14 @@
 // CPU runs BandMemo::CpuBand<float> into tightly packed float32 bytes; taps and GLSL text come from BandMemo.h (BandFromBase::GlslFromTaps).
 // GPU gets its device, dispatch and both textures ONLY from OwnerFillRequest::gpu (R2); inputs come through the memo (nested Acquire, no private upload).
 // Served keys: plane 0, pipeline stage 0, Law::Taps or Law::Low. GPU serves Replicate edge (Full reads P13 source luma view; Half reads P1 GPU form).
+// CF-D D2 / D3 (GPU): also the planes after scaling.rebase (key.pipelineStage = StageAfter(scaling.rebase): the plane is read from kRebasedPlanes, the
+// key's size is that plane's) and the components of a ONE-PLANE RGB frame (plane 0..2 = R, G, B by the frame's component mapping). Those two have no P1
+// form, so a Half key is made here from the plane component by the 2x2 mean of the U3 half-plane law (HalfLuma.h vpu_half_luma_comp) into one extra
+// R32F of a quarter of the plane (inside the two-plane reserve); Full reads the component directly. The band passes are the same code for every plane.
 // CPU serves both Replicate and Reflect edges with explicit width x height (Half reads P1 CPU form uint16 normalised by 65535; Full reads P13 CPU float32).
-// Not served, each a VISIBLE decline with its cause (product.band_memo_unavailable): a key outside the codec, Reflect on GPU, plane > 0 or
-// pipeline stage > 0 (REBASE-ON-CA: slot planes come with C6/C7), missing dimensions on CPU, or absent/mismatched input plane.
+// Not served, each a VISIBLE decline with its cause (product.band_memo_unavailable): a key outside the codec, Reflect on GPU, a chroma plane,
+// a pipeline stage other than 0 / the stage after scaling.rebase (the CPU form serves stage 0 only), missing dimensions on CPU, or an
+// absent/mismatched input plane.
 // Output units: the sampled value of the input view (normalised), matching what the private blurs of the consumers produced.
 // Reserve (GPU): two R32F textures of the largest luma size the P13 view shows (BandMemoReserveBytes; rule 6, derived, never fixed).
 // Registration: BandMemoModule below (observer of Entrance, wired in core/hub/HubBootstrap.cpp; GPU registered on Entrance size, CPU registered at load).
@@ -21,8 +26,10 @@
 #include <VP-V/core/hub/HostSlots.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h>
 #include <VP-V/modules/repair/grain_split/BandMemo.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
+#include <VP-V/modules/scaling/rebase/RebasedPlanes.h>
 
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/custom.h>
@@ -211,6 +218,26 @@ for (int s = 0; s < BM_TR / 16; s++) {
 )GLSL";
 			}
 
+			inline std::string ReplaceAll(std::string s, const std::string& from, const std::string& to)
+			{
+				size_t at = s.find(from);
+				while (at != std::string::npos)
+				{
+					s.replace(at, from.size(), to);
+					at = s.find(from, at + to.size());
+				}
+				return s;
+			}
+
+			// The 2x2 mean of component BM_COMP of bm_src at half size (the U3 half-plane law), one R32F texel per output sample.
+			inline const char* HalfBoxBodyGlsl()
+			{
+				return "ivec2 bm_q = ivec2(gl_GlobalInvocationID.xy);\n"
+				       "ivec2 bm_sz = imageSize(bm_out);\n"
+				       "if (bm_q.x < bm_sz.x && bm_q.y < bm_sz.y)\n"
+				       "    imageStore(bm_out, bm_q, vec4(vpu_half_luma_comp(bm_src, bm_q, BM_COMP), 0.0, 0.0, 1.0));\n";
+			}
+
 			// One compute pass: `body` over `in` (sampled, clamp, nearest) into `dst` (storage r32f). `rect` non-null = the crop
 			// variant's text (CropText), which reads its ivec4 uniform bm_rect.
 			inline bool BandPass(const VpSkeleton::OwnerFillRequest& req, pl_tex in, pl_tex dst, const std::string& header, const char* body, const char* name,
@@ -273,32 +300,77 @@ for (int s = 0; s < BM_TR / 16; s++) {
 					return Detail::Decline(out, c, "the key is not a band key (outside the codec)");
 				if (key.edge != VpUnit::BandFromBase::EdgeMode::Replicate)
 					return Detail::Decline(out, c, "a Reflect edge has no GPU form");
-				if (key.plane != 0 || key.pipelineStage != 0)
-					return Detail::Decline(out, c, "only the source luma plane is served (slot planes and chroma wait for the C6/C7 planes)");
+				const bool half = key.resolution == VpUnit::BandMemo::Stage::Half;
+				const std::shared_ptr<const Capture::SourcePlaneSet> offered = Capture::SourcePlanes::Find(req.host, req.seq);
+				// CF-D D2 / D3: a key at the stage after scaling.rebase, or any key of a one-plane RGB frame, reads the plane from the stage's product.
+				const bool viaPlanes = key.pipelineStage != 0 || (offered && offered->rgb);
+				if (key.pipelineStage != 0 && key.pipelineStage != VpRebase::OwnerFills::RebasedStage())
+					return Detail::Decline(out, c, "only the source planes (stage 0) and the planes after scaling.rebase are served (no other stage publishes planes)");
+				if (!viaPlanes && key.plane != 0)
+					return Detail::Decline(out, c, "only the source luma plane is served (chroma waits for the C6/C7 planes)");
 				if (req.gpu == nullptr || req.gpu->Gpu() == nullptr || req.gpu->Dispatch() == nullptr)
 					return Detail::Decline(out, c, "no GPU context");
-				const bool half = key.resolution == VpUnit::BandMemo::Stage::Half;
-				if (const std::shared_ptr<const Capture::SourcePlaneSet> offered = Capture::SourcePlanes::Find(req.host, req.seq))
+				pl_tex in = nullptr;
+				int comp = 0;   // the texture component the band is made from (an RGB channel; 0 for a luma plane)
+				VpSkeleton::AcquireResult src;
+				VpRebase::RebasedPlanes::SourceSetRef planeSrc;
+				VpSkeleton::GpuMemoHandle boxed;   // the half-size mean of a stage > 0 / RGB component (released with the scratch)
+				if (!viaPlanes)
 				{
-					if (offered->rgb)
-						return Detail::Decline(out, c, "RGB source has no luma plane");
+					const VpSkeleton::ProductId srcProduct = half ? VpSkeleton::kP1HalfLuma : VpSkeleton::kP13SourceRing;
+					src = memo.Acquire(srcProduct, req.seq, VpSkeleton::AcquireForm::Gpu);
+					if (!src.Ok() || !src.gpu.Valid() || src.gpu.resource == nullptr)
+					{
+						const std::string cause = memo.LastCause(srcProduct);
+						return Detail::Decline(out, c,
+							(half ? std::string("no GPU P1 half-res plane (P1 has no GPU form yet)") : std::string("no source luma view"))
+							+ (cause.empty() ? std::string() : " (" + cause + ")"));
+					}
+					if (!half)
+					{
+						const Capture::SourcePlaneSet* facts = Capture::SourcePlanes::FactsOf(src);
+						if (facts != nullptr && facts->rgb)
+							return Detail::Decline(out, c, "RGB source has no luma plane");
+					}
+					in = static_cast<pl_tex>(src.gpu.resource);
 				}
-				const VpSkeleton::ProductId srcProduct = half ? VpSkeleton::kP1HalfLuma : VpSkeleton::kP13SourceRing;
-				const VpSkeleton::AcquireResult src = memo.Acquire(srcProduct, req.seq, VpSkeleton::AcquireForm::Gpu);
-				if (!src.Ok() || !src.gpu.Valid() || src.gpu.resource == nullptr)
+				else
 				{
-					const std::string cause = memo.LastCause(srcProduct);
-					return Detail::Decline(out, c,
-						(half ? std::string("no GPU P1 half-res plane (P1 has no GPU form yet)") : std::string("no source luma view"))
-						+ (cause.empty() ? std::string() : " (" + cause + ")"));
+					// A Half key's size is the HALF plane's: the plane itself is asked unsized (its own size, the facts say it).
+					planeSrc = VpRebase::RebasedPlanes::AcquireSourceSet(memo, req.host, req.seq, key.pipelineStage, 1,
+						half ? 0u : key.width, half ? 0u : key.height);
+					if (!planeSrc.Ok())
+						return Detail::Decline(out, c, planeSrc.why);
+					if (planeSrc.facts->rgb)
+					{
+						if (key.plane > 2)
+							return Detail::Decline(out, c, "an RGB frame has the components plane 0..2 (R, G, B)");
+						comp = VpRebase::RebasedPlanes::ComponentOfChannel(*planeSrc.facts, 0, int(key.plane));
+						if (comp < 0)
+							return Detail::Decline(out, c, "the RGB channel is not in the plane's component mapping");
+					}
+					else if (key.plane != 0)
+						return Detail::Decline(out, c, "only the luma plane of a YCbCr frame is served (chroma waits for the C6/C7 planes)");
+					in = planeSrc.first;
+					if (in->params.w <= 0 || in->params.h <= 0 || in->params.format == nullptr || comp >= in->params.format->num_components)
+						return Detail::Decline(out, c, "the plane has empty dimensions or lacks the asked component");
+					if (half)
+					{
+						VpSkeleton::TexShape halfShape;
+						halfShape.w = uint32_t((in->params.w + 1) / 2);
+						halfShape.h = uint32_t((in->params.h + 1) / 2);
+						halfShape.fmt = VpSkeleton::TexFormat::R32F;
+						std::string boxWhy;
+						if (!req.gpu->Allocate(halfShape, boxed, boxWhy))
+							return Detail::Decline(out, c, boxWhy);
+						const std::string boxHeader = "#define BM_COMP " + std::to_string(comp) + "\n" + VpUnit::HalfLuma::GlslComponent();
+						if (!Detail::BandPass(req, in, static_cast<pl_tex>(boxed.resource), boxHeader, Detail::HalfBoxBodyGlsl(),
+							"VP-V band memo half plane", int((halfShape.w + 15u) / 16u), int((halfShape.h + 15u) / 16u)))
+							return Detail::Decline(out, c, "the half-plane pass failed");
+						in = static_cast<pl_tex>(boxed.resource);
+						comp = 0;
+					}
 				}
-				if (!half)
-				{
-					const Capture::SourcePlaneSet* facts = Capture::SourcePlanes::FactsOf(src);
-					if (facts != nullptr && facts->rgb)
-						return Detail::Decline(out, c, "RGB source has no luma plane");
-				}
-				const pl_tex in = static_cast<pl_tex>(src.gpu.resource);
 				if (in->params.w <= 0 || in->params.h <= 0)
 					return Detail::Decline(out, c, "input plane has empty dimensions");
 				VpSkeleton::TexShape shape;
@@ -333,11 +405,14 @@ for (int s = 0; s < BM_TR / 16; s++) {
 				const std::string baseHeader = VpUnit::BandFromBase::GlslFromTaps(taps);
 				const uint64_t maxShmem = req.gpu->MaxSharedMemory();
 				const uint64_t acrossCap = maxShmem / (sizeof(float) * 4u);
-				const bool useTiledAcross = (radius >= 1 && acrossCap > 64u && uint64_t(radius) <= (acrossCap - 64u) / 2u);
+				const bool useTiledAcross = (comp == 0 && radius >= 1 && acrossCap > 64u && uint64_t(radius) <= (acrossCap - 64u) / 2u);
 				const uint64_t downCap = maxShmem / (sizeof(float) * 16u);
 				const bool useTiledDown = (radius >= 1 && downCap > 64u && uint64_t(radius) <= (downCap - 64u) / 2u);
 				const auto text = [crop](const std::string& s) { return crop ? Detail::CropText(s) : s; };
-				const std::string acrossBody = text(useTiledAcross ? Detail::TiledAcrossBodyGlsl() : VpUnit::BandMemo::AcrossBodyGlsl());
+				std::string acrossBody = text(useTiledAcross ? Detail::TiledAcrossBodyGlsl() : VpUnit::BandMemo::AcrossBodyGlsl());
+				if (comp > 0)   // the first pass keeps component `comp` of the (RGB) plane; the second pass reads that R32F
+					acrossBody = Detail::ReplaceAll(acrossBody, "vpu_band_from_base_across(bm_src, bm_q).x",
+						std::string("vpu_band_from_base_across(bm_src, bm_q).") + "xyzw"[comp]);
 				const std::string downBody = text(useTiledDown ? Detail::TiledDownBodyGlsl() : VpUnit::BandMemo::DownBodyGlsl());
 				const bool okAcross = useTiledAcross
 					? Detail::BandPass(req, in, mid, text(baseHeader + Detail::TiledAcrossHeaderGlsl()), acrossBody.c_str(),

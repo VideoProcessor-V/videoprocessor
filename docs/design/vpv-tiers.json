@@ -108,6 +108,7 @@
     "appearance_screen_white_measured": "off",
     "occlusion_mask": "off",
     "optical_flow_on_demand": "auto",
+    "motion_estimate_ahead_spare": "auto",
     "source_resolution_frame_bound": "on",
     "temporal_detail": "off",
     "td_limit_kappa": "1.0",
@@ -344,6 +345,16 @@
             "off"
           ],
           "slot": "motion.estimation"
+        },
+        {
+          "key": "motion_estimate_ahead_spare",
+          "label": "Motion estimate ahead in the slot",
+          "values": [
+            "auto",
+            "on",
+            "off"
+          ],
+          "slot": "motion.estimation"
         }
       ],
       "planned": [
@@ -361,6 +372,7 @@
       "summary": "Cleans streaming damage at the picture's real size: encoding repair (planned), deband, breathing and texture restore.",
       "slots": [
         "repair.encoding",
+        "repair.temporal_detail",
         "repair.deband",
         "repair.texture_restore"
       ],
@@ -451,7 +463,7 @@
         },
         {
           "key": "temporal_detail",
-          "label": "Temporal detail (library ready, not wired to live renderer yet)",
+          "label": "Temporal detail (read path wired (shadow); picture pass not connected yet)",
           "values": [
             "off",
             "shadow",
@@ -1099,7 +1111,7 @@
           }
         },
         "Low": {
-          "description": "As shipped: the shader list decides the dither (the cinema list uses VP's own motion-aware dither).",
+          "description": "VP-V default (auto): VP's own motion-aware sigma-delta dither, which keeps gradients smooth on 8-bit display links.",
           "cost": "low",
           "set": {
             "temporal_dither": "auto"

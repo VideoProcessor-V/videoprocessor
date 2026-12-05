@@ -16,6 +16,7 @@
 #include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/source_analysis/regions/EdgeMapFill.h>
+#include <VP-V/modules/input/source_analysis/regions/P11CropFill.h>
 #include <VP-V/modules/repair/deband/VpDebander.h>
 #include <VP-V/modules/repair/grain_split/BandMemo.h>
 #include <VP-V/modules/repair/grain_split/BandMemoFill.h>
@@ -98,16 +99,17 @@ namespace VideoProcessorTest
 			return raw;
 		}
 
-		// The 2 x 2 box half plane (rounded mean of the codes): the P1 input of the Half bands, the same for every reader.
-		std::vector<uint16_t> HalfRaw(const std::vector<int>& codes)
+		// The 2 x 2 box half plane (rounded mean of the codes): the P1 input of the Half bands, the same for every reader. Pairs at
+		// even plane pixels (a w x h plane; P-REPAIR B2 tests pass other sizes).
+		std::vector<uint16_t> HalfRaw(const std::vector<int>& codes, int w = kW, int h = kH)
 		{
-			std::vector<uint16_t> raw(static_cast<size_t>(kW / 2) * (kH / 2));
-			for (int y = 0; y < kH / 2; ++y)
-				for (int x = 0; x < kW / 2; ++x)
+			std::vector<uint16_t> raw(static_cast<size_t>(w / 2) * (h / 2));
+			for (int y = 0; y < h / 2; ++y)
+				for (int x = 0; x < w / 2; ++x)
 				{
-					const size_t i = static_cast<size_t>(2 * y) * kW + 2 * x;
-					const int sum = codes[i] + codes[i + 1] + codes[i + kW] + codes[i + kW + 1];
-					raw[static_cast<size_t>(y) * (kW / 2) + x] = static_cast<uint16_t>(((sum + 2) / 4) << 6);
+					const size_t i = static_cast<size_t>(2 * y) * w + 2 * x;
+					const int sum = codes[i] + codes[i + 1] + codes[i + w] + codes[i + w + 1];
+					raw[static_cast<size_t>(y) * (w / 2) + x] = static_cast<uint16_t>(((sum + 2) / 4) << 6);
 				}
 			return raw;
 		}
@@ -231,6 +233,8 @@ namespace VideoProcessorTest
 			std::vector<int> codes;
 			pl_tex luma = nullptr;
 			pl_tex half = nullptr;
+			int w = kW, h = kH;                 // the plane (P-REPAIR B2: World::FrameOf takes other sizes)
+			G::ActiveRect crop = LetterboxRect();   // the P13 offer's crop (the active picture)
 		};
 
 		// One memo (its own host) on the shared device: P13 offers, optional owners and stand-ins.
@@ -271,7 +275,8 @@ namespace VideoProcessorTest
 				set.tex[0] = f.luma;
 				set.components[0] = 1;
 				set.repr = LumaFrame(f.luma).repr;
-				set.crop = { 0.0f, static_cast<float>(kBar), static_cast<float>(kW), static_cast<float>(kH - kBar) };
+				set.crop = { static_cast<float>(f.crop.x0), static_cast<float>(f.crop.y0), static_cast<float>(f.crop.x1),
+					static_cast<float>(f.crop.y1) };
 				set.sourceBits = 10;
 				set.origin = "p-repair e3b crop test";
 				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&hostTag, set), L"P13 offer");
@@ -296,9 +301,15 @@ namespace VideoProcessorTest
 				d.height = kH;
 				Register(VpSkeleton::kBandMemo, GB::kBandMemoUnit, GB::MakeBandMemoOwnerFill(GB::BandMemoReserveBytes(d), band));
 			}
-			void ServeP10()
+			// CF-D A: the debander's split needs the shared P11 too (no private tensor); the production owner serves the crop variants
+			// and the full-plane sized key from this side's P13.
+			void ServeP11()
 			{
-				Assert::IsTrue(p10.Register(*memo, kW, kH) == Reg::Registered, L"P10 variant owner registered");
+				Register(VpSkeleton::kP11RegionBlockStats, R::kP11CropUnit, R::MakeP11CropOwnerFill());
+			}
+			void ServeP10(int w = kW, int h = kH)
+			{
+				Assert::IsTrue(p10.Register(*memo, w, h) == Reg::Registered, L"P10 variant owner registered");
 			}
 			// kP1HalfLuma GPU: a view of the offered half plane (the GPU Half band's input).
 			void ServeHalfLuma()
@@ -312,8 +323,8 @@ namespace VideoProcessorTest
 						{
 							out.gpu.resource = const_cast<void*>(static_cast<const void*>(h.second));
 							out.gpu.view = out.gpu.resource;
-							out.gpu.width = static_cast<uint32_t>(kW / 2);
-							out.gpu.height = static_cast<uint32_t>(kH / 2);
+							out.gpu.width = static_cast<uint32_t>(h.second->params.w);
+							out.gpu.height = static_cast<uint32_t>(h.second->params.h);
 							return true;
 						}
 					out.declineReason = "test P1: no half plane for this frame";
@@ -420,8 +431,8 @@ namespace VideoProcessorTest
 					++asks[id];
 					if (!answer || sentinel == nullptr)
 						return VpSkeleton::LaneSlotSource::State::Absent;
-					out->gpu.resource = sentinel;
-					out->gpu.view = sentinel;
+					out->gpu.resource = const_cast<void*>(static_cast<const void*>(sentinel));   // pl_tex is const (C2440 without it)
+					out->gpu.view = out->gpu.resource;
 					out->gpu.width = static_cast<uint32_t>(sentinel->params.w);
 					out->gpu.height = static_cast<uint32_t>(sentinel->params.h);
 					return VpSkeleton::LaneSlotSource::State::Present;
@@ -493,6 +504,21 @@ namespace VideoProcessorTest
 				f.codes = LetterboxCodes(bars, lift);
 				f.luma = Upload(ToRaw(f.codes), kW, kH);
 				f.half = Upload(HalfRaw(f.codes), kW / 2, kH / 2);
+				return f;
+			}
+			// P-REPAIR B2: a frame of the given w x h codes (w, h even) whose P13 offer carries `crop` as the active picture.
+			const FrameTex& FrameOf(uint64_t seq, const std::vector<int>& codes, int w, int h, const G::ActiveRect& crop)
+			{
+				Assert::IsTrue(w % 2 == 0 && h % 2 == 0 && codes.size() == static_cast<size_t>(w) * h, L"FrameOf: an even plane of w x h codes");
+				frames.push_back(std::make_unique<FrameTex>());
+				FrameTex& f = *frames.back();
+				f.seq = seq;
+				f.codes = codes;
+				f.w = w;
+				f.h = h;
+				f.crop = crop;
+				f.luma = Upload(ToRaw(f.codes), w, h);
+				f.half = Upload(HalfRaw(f.codes, w, h), w / 2, h / 2);
 				return f;
 			}
 			Side& AddSide()

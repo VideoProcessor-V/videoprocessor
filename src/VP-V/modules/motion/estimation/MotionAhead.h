@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include <algorithm>
@@ -6,6 +8,7 @@
 #include <cstddef>
 
 #include <VP-V/core/lib/GeneralRate.h>
+#include <VP-V/core/lib/GeneralRateLog.h>
 #include <VP-V/core/AheadCeiling.h>
 
 // How far ahead the optical-flow engine works (docs/VP-nvof-ahead.md; owner
@@ -174,14 +177,19 @@ namespace MotionAhead
 	// run, the lead-cap run). A threshold is its seconds at the MEASURED source period, rounded to whole frames, at least 1:
 	//   frames = round(referenceFrames * kSustainReferencePeriodMs / periodMs)
 	// which is exactly referenceFrames at the 60 Hz period, 40 / 20 at 50 Hz, 19 / 10 at 24 Hz (0.8 s / 0.4 s each, within one frame).
-	// An unknown period (<= 0 or not finite) keeps the reference counts.
+	// An unknown period (<= 0 or not finite) keeps the reference counts, shown: GeneralRate::NoteFallback ("motion sustain thresholds",
+	// the 60 Hz reference; the "rate assumed" fallback entry) until a measured period clears it.
 	constexpr double kSustainReferencePeriodMs = 1000.0 / 60.0;
 	constexpr unsigned kProducerSkipReferenceFrames = 48;   // 0.8 s at 60 Hz: submitted with no pair made
 	constexpr unsigned kGlobalPairRunReferenceFrames = 24;  // 0.4 s at 60 Hz: global-pair hits / misses in a row
 	constexpr unsigned kLeadCapReferenceFrames = 24;        // 0.4 s at 60 Hz: the lead cap binds / frees in a row
 	inline unsigned SustainFramesFor(unsigned referenceFrames, double periodMs)
 	{
-		if (!(periodMs > 0.0) || !std::isfinite(periodMs))
+		static GeneralRate::FallbackNotice notice;
+		const bool measured = periodMs > 0.0 && std::isfinite(periodMs);
+		// GENERAL-REF: measured-rate fallback reported via GeneralRate::NoteFallback (the 60 Hz reference)
+		GeneralRate::NoteFallback(notice, measured, "motion sustain thresholds", 1000.0 / kSustainReferencePeriodMs);
+		if (!measured)
 			return referenceFrames;
 		const double frames = std::floor(static_cast<double>(referenceFrames) * kSustainReferencePeriodMs / periodMs + 0.5);
 		return frames < 1.0 ? 1u : static_cast<unsigned>(frames);

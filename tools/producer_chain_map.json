@@ -31,9 +31,10 @@
     "kP8CameraLabels": {"files": ["motion/estimation/global_model/link/CameraLabelFill.cpp"]},
     "kP9CameraSmoothed": {"files": ["motion/estimation/global_model/link/CameraSmoother.cpp"], "note": "P9 owner fill is CameraSmoother.cpp:540-620 (it Acquires kP7CameraFit through the memo, :551 / :614); the m_pool->Get hits in CameraLinkCore.cpp (:364 seal, :496 commit) are P7's, so that file is listed under kP7CameraFit. CameraLinkCore::SmoothedRecord (the dejudder consumer's read, not P9's fill) takes the smoother's own records, and its causal fallback reads the P7 slot (ReadOwnP7Slot -> ReadP7Slot), not the pool"},
     "kP7gCameraGuide": {"files": ["motion/estimation/global_model/link/GuideLaneJob.cpp", "motion/estimation/global_model/link/GuidanceScheduler.cpp", "motion/estimation/global_model/link/GuidanceContext.h", "motion/estimation/global_model/link/CameraExtension.cpp"], "note": "the guide is built by GuidanceScheduler (camera(N) from the P7 slot: ReadP7Slot + OnTimeVerdictOfSlot; GuideLaneJob and the GuidanceContext.h provider read the same slot) with the P4 scene facts read by its PairContext provider (CameraExtension.cpp hooks.p4: SceneGroupOf / AcquireScene)"},
-    "kP10GrainSplit": {"files": ["control/skeleton/gpu/SkeletonGpuDispatcher.cpp", "input/source_analysis/lane/LaneGpuProducts.cpp"]},
-    "kBandMemo": {"files": ["repair/grain_split/BandMemoFill.h"]},
-    "kP11RegionBlockStats": {"files": ["control/skeleton/gpu/SkeletonGpuDispatcher.cpp", "input/source_analysis/lane/LaneGpuRegionKernel.cpp", "input/source_analysis/lane/LaneGpuJobs.h"]},
+    "kP10GrainSplit": {"files": ["control/skeleton/gpu/SkeletonGpuDispatcher.cpp", "input/source_analysis/lane/LaneGpuProducts.cpp", "scaling/rebase/RebasedPlanes.h"], "note": "the owner fill (repair/grain_split/GrainSplitVariantOwner.h) reads its planes through scaling/rebase/RebasedPlanes.h (P13 at stage 0, kRebasedPlanes after the re-base; CF-D D2)"},
+    "kBandMemo": {"files": ["repair/grain_split/BandMemoFill.h", "scaling/rebase/RebasedPlanes.h"]},
+    "kP10cGrainSplitChroma": {"files": ["repair/grain_split/GrainSplitVariantOwner.h", "scaling/rebase/RebasedPlanes.h"]},
+    "kP11RegionBlockStats": {"files": ["control/skeleton/gpu/SkeletonGpuDispatcher.cpp", "input/source_analysis/lane/LaneGpuRegionKernel.cpp", "input/source_analysis/lane/LaneGpuJobs.h", "scaling/rebase/RebasedPlanes.h"], "note": "the owner fill (regions/P11CropFill.h) reads its planes through scaling/rebase/RebasedPlanes.h (P13 at stage 0, kRebasedPlanes after the re-base; CF-D D2)"},
     "kP12LightLevel": {"files": ["input/source_analysis/lane/LaneGpuLightKernel.cpp"]},
     "kP10gGrainLevel": {"files": ["repair/grain_split/GrainLevelGpu.h"], "note": "P10g T3 owner fill (GrainLevelModule): reads P10 through the memo's variant Acquire; single-frame law until the temporal passes are costed"},
     "kSourceIdentity": {"files": ["input/source_analysis/identity/SourceIdPipeline.h"]},
@@ -41,7 +42,8 @@
     "kRoomLight": {"files": ["colour/appearance/RoomLight.h"]},
     "kCodingEvidence": {"files": ["input/source_analysis/regions/CodingEvidence.cpp"], "note": "P16 is a real producer since L-P16 (r2/job1-p16): CPU per-tile owner fill registered in SkeletonModule.cpp, measure in regions/CodingEvidence.cpp; no self read since 15d J5 (the fill reads no history; the GPU fused pass re-declares lag 1)"},
     "kFocusMap": {"files": ["input/source_analysis/focus_map/FocusMapFill.h"], "note": "P17 focus_map owner fill (S18 F0..F5): acquires kEdgeMap, kP11RegionBlockStats, kP2VectorPair, kP7CameraFit through the memo"},
-    "kFaceMask": {"files": ["input/source_analysis/face/FaceMaskFill.h"], "note": "FACE-C face.mask owner fill (default OFF, face_detect = off): YuNet DirectML worker fed by SourceFrameTap, published as CPU record"}
+    "kFaceMask": {"files": ["input/source_analysis/face/FaceMaskFill.h"], "note": "FACE-C face.mask owner fill (default OFF, face_detect = off): YuNet DirectML worker fed by SourceFrameTap, published as CPU record"},
+    "kRebasedPlanes": {"files": ["scaling/rebase/RebaseOwnerFills.cpp"], "note": "CF-D D1 rebased_planes: GPU views of the re-based slot planes published by the re-base stage (Segment::Rebase -> PublishRebasedPlanes), 0 B, 0 compute; read by the P10/P10c, kBandMemo and P11/P12 owners at StageAfter(scaling.rebase) (RebasedPlanes.h)"}
   },
   "edges": {
     "kP4SourceStats<-kP1HalfLuma": {"read": ["\\binputData\\[0\\]"]},
@@ -56,14 +58,14 @@
     "kP10GrainSplit<-kP4SourceStats": {"note": "shared dispatcher read; its picture feeds the ownsTap (P10) tap build"},
     "kP11RegionBlockStats<-kP4SourceStats": {"files": ["input/source_analysis/lane/LaneGpuRegionKernel.cpp"], "read": ["\\bc\\.picture\\b"], "note": "P4 reaches the kernel as c.picture, set by the shared dispatcher (generic read, not per product)"},
     "kP10GrainSplit<-kP13SourceRing": {"interim": "interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)"},
-    "kP11RegionBlockStats<-kP13SourceRing": {"interim": "interim: declared as an input of the P10/P11 GPU passes, but they read the tap plane, not the P13 source-ring view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)"}
+    "kP11RegionBlockStats<-kP13SourceRing": {"interim": "interim: the P11 crop owner (regions/P11CropFill.h) Acquires the P13 source-ring view, but the plane-lane P10/P11 GPU passes still read the tap plane, not that view; owner D5 lane (P13-MOVE / CP-A1-D5-P10-CPU-DECODE, refs/128 item 2); documentation tag only: producer_chain.py schedule() does not read it, and slice d (102b JPROD-HELD-SLICES) makes the scheduler ignore it; Registry::Validate still orders on the declaration (P13 has no inputs, so the order is unchanged)"}
   },
   "bypass": [
     {"input": "kP1HalfLuma", "products": ["kP2VectorPair"], "regex": "\\b(HalfLuma8|LumaAtTarget)\\(", "kind": "recompute"},
     {"input": "kP1HalfLuma", "products": ["kP2mMatcherPair", "kP3AnalysisField"], "regex": "\\b(Downsample|Pyramid)\\(", "kind": "recompute"},
-    {"input": "kP2VectorPair", "products": ["kP3AnalysisField"], "regex": "\\b(FlowOf|SeedFieldOf)\\(", "kind": "outside-acquire"},
+    {"input": "kP2VectorPair", "products": ["kP3AnalysisField"], "regex": "\\b(?:Camera)?(FlowOf|SeedFieldOf)\\(", "kind": "outside-acquire"},
     {"input": "kP4SourceStats", "products": ["kP7CameraFit"], "regex": "\\bReadScene\\(", "kind": "outside-acquire"},
-    {"input": "kP2VectorPair", "products": ["kP7CameraFit"], "regex": "\\b(FlowOf|SeedFieldOf)\\(", "kind": "outside-acquire"},
+    {"input": "kP2VectorPair", "products": ["kP7CameraFit"], "regex": "\\b(?:Camera)?(FlowOf|SeedFieldOf)\\(", "kind": "outside-acquire"},
     {"input": "kP3AnalysisField", "products": ["kP8CameraLabels"], "regex": "\\bFieldOf\\(", "kind": "outside-acquire"},
     {"input": "kP7CameraFit", "products": ["kP9CameraSmoothed"], "regex": "\\bm_pool->Get\\(", "kind": "outside-acquire"},
     {"input": "kP7CameraFit", "products": ["kP9CameraSmoothed"], "regex": "\\b(FitEntryOf|OnTimeRecord|CausalRecord|SealedRecord)\\(", "kind": "outside-acquire"},

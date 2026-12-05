@@ -131,6 +131,41 @@ namespace FallbackPlainTextTest
 			Assert::IsFalse(std::string(FallbackPlainText::Sentence("Dolby Vision metadata")).empty(), L"the live row keeps its sentence");
 		}
 
+		TEST_METHOD(PRepairM3CropBandsMissingIdsAreCatalogued)
+		{
+			// P-REPAIR M3 (C4): the crop success is a status-line suffix, not a fallback. The .crop product ids are fallbacks for
+			// the one degraded case, a crop product read WITHOUT grain-split bands; their catalogue texts say so, they differ
+			// from the parent entries, and they resolve to plain sentences.
+			struct Want { const char* id; const char* parent; const char* text; };
+			const Want wants[] = {
+				{ "product.detail_pulse.crop", "product.detail_pulse", "detail pulse reads a crop product without grain-split bands for the active picture" },
+				{ "product.debander.crop", "product.debander", "debander reads a crop product without grain-split bands for the active picture" },
+			};
+			const std::string unknownPrefix = "A processing step was switched off";
+			for (const Want& w : wants)
+			{
+				const FallbackCatalog::ProductEntry* e = FallbackCatalog::FindProductEntry(w.id);
+				Assert::IsTrue(e != nullptr, L"M3 crop id must be in ProductEntries");
+				Assert::AreEqual(std::string(w.text), std::string(e->text), L"M3 crop catalog text must be exact");
+				Assert::IsTrue(std::string(e->text).find("reads the shared crop products") == std::string::npos,
+					L"the catalogue text is the missing-bands case, not the success wording");
+				const FallbackCatalog::ProductEntry* parent = FallbackCatalog::FindProductEntry(w.parent);
+				Assert::IsTrue(parent != nullptr, L"parent product id stays catalogued");
+				Assert::IsTrue(std::string(parent->text) != std::string(e->text), L"crop line differs from the parent decline line");
+
+				const std::string note = "P11 crop rect (0,16)-(256,112) block 8: no grain-split bands for the crop grid (no P10 crop blocks); "
+					"default display facts for terms 3 zw / 4 z";
+				const FallbackCatalog::Decision d = FallbackCatalog::ProductFallback(w.id, note);
+				Assert::IsTrue(d.engaged, L"ProductFallback engages the crop id");
+				Assert::AreEqual(std::string(w.id), std::string(d.id));
+				Assert::AreEqual(std::string(w.text) + ": " + note, std::string(d.reason), L"reason = catalog text + ': ' + note");
+
+				const std::string notice = FallbackNoticeText(w.id, std::string());
+				Assert::IsTrue(notice.compare(0, unknownPrefix.size(), unknownPrefix) != 0, L"crop id must not fall through to the default sentence");
+				Assert::IsTrue(notice.find(w.id) == std::string::npos, L"crop id must not leak verbatim");
+			}
+		}
+
 		TEST_METHOD(ReasonIsAppendedInBrackets)
 		{
 			const std::string plain = FallbackNoticeText("deband", std::string());
@@ -141,7 +176,7 @@ namespace FallbackPlainTextTest
 		{
 			const std::string heading = FallbackStatus::Format({
 				{ "skeleton_gpu_light_pending", "warming up (pass 1; wait)" },
-				{ "grain_sep.repeat_gate_off", "repeat gate disabled" },
+				{ "output.encoding_repair", "repair hook disabled" },
 				{ "global shortcuts", "hotkey hook refused" },
 				{ "projector framing", "" },
 			});
@@ -149,9 +184,9 @@ namespace FallbackPlainTextTest
 			Assert::IsTrue(light.find("skeleton_gpu_light_pending") == std::string::npos, L"raw snake_case id must not leak");
 			Assert::IsTrue(light.find("(warming up (pass 1; wait))") != std::string::npos, L"nested parens and '; ' preserved");
 
-			const std::string grain = FallbackPlainText::FormatHeadingNotice("grain_sep.repeat_gate_off", heading);
-			Assert::IsTrue(grain.find("grain_sep.repeat_gate_off") == std::string::npos, L"raw dotted id must not leak");
-			Assert::IsTrue(grain.find("(repeat gate disabled)") != std::string::npos, L"matching reason appended");
+			const std::string encoding = FallbackPlainText::FormatHeadingNotice("output.encoding_repair", heading);
+			Assert::IsTrue(encoding.find("output.encoding_repair") == std::string::npos, L"raw dotted id must not leak");
+			Assert::IsTrue(encoding.find("(repair hook disabled)") != std::string::npos, L"matching reason appended");
 
 			const std::string shortcuts = FallbackPlainText::FormatHeadingNotice("global shortcuts", heading);
 			Assert::AreEqual(std::string("Global keyboard shortcuts could not be registered (hotkey hook refused)"), shortcuts);
@@ -162,6 +197,55 @@ namespace FallbackPlainTextTest
 			// Negative control: unknown id in heading falls back to the generic template.
 			const std::string unknown = FallbackPlainText::FormatHeadingNotice("__unknown_heading_id__", heading);
 			Assert::AreEqual(std::string("A processing step was switched off: __unknown_heading_id__"), unknown);
+		}
+
+		// SW-FALLBACK item 2 (CB-A-5): the GUI re-parses ids from the heading text (FallbackStatus::Ids / Notices::Take and
+		// ExtractReasonFromHeading), so an unbalanced "(" in embedded external error text left the parser inside a reason
+		// for the rest of the heading: every later entry lost its one-time notice. The public path is unchanged: Registry ->
+		// Heading() -> Notices::Take / FormatHeadingNotice. RED on e25669215: Take returns only the first id.
+		TEST_METHOD(UnbalancedParenthesisInAReasonDoesNotHideLaterNotices)
+		{
+			FallbackStatus::Registry registry;
+			registry.Engage("capture GPU unpack", "CPU formatters for the session: foo (bar");
+			registry.Engage("vp deband", "shader failed");
+			FallbackStatus::Notices notices;
+			const std::string heading = registry.Heading();
+			const std::vector<std::string> fresh = notices.Take(heading);
+			Assert::AreEqual(size_t(2), fresh.size(), L"both engaged entries are announced");
+			Assert::AreEqual(std::string("capture GPU unpack"), fresh[0]);
+			Assert::AreEqual(std::string("vp deband"), fresh[1]);
+			Assert::AreEqual(FallbackNoticeText("vp deband", "shader failed"),
+				FallbackPlainText::FormatHeadingNotice("vp deband", heading), L"the later notice keeps its own reason");
+			const std::string first = FallbackPlainText::FormatHeadingNotice("capture GPU unpack", heading);
+			Assert::IsTrue(first.find("foo") != std::string::npos && first.find("bar") != std::string::npos,
+				L"the external error text still reaches the first notice");
+			// Entries engaged later are announced as well.
+			registry.Engage("dither", "shader did not load");
+			registry.Engage("geometry", "safe fit");
+			const std::vector<std::string> later = notices.Take(registry.Heading());
+			Assert::AreEqual(size_t(2), later.size(), L"entries after the unbalanced one are announced");
+			Assert::AreEqual(std::string("dither"), later[0]);
+			Assert::AreEqual(std::string("geometry"), later[1]);
+		}
+
+		// SW-FALLBACK item 2 negative control (passes on e25669215 and must stay green): balanced parentheses in a reason
+		// keep both notices and the exact reason text in the notice.
+		TEST_METHOD(BalancedParenthesesInAReasonKeepNoticesAndText)
+		{
+			FallbackStatus::Registry registry;
+			registry.Engage("capture GPU unpack", "CPU formatters for the session: foo (bar)");
+			registry.Engage("vp deband", "shader failed");
+			FallbackStatus::Notices notices;
+			const std::string heading = registry.Heading();
+			const std::vector<std::string> fresh = notices.Take(heading);
+			Assert::AreEqual(size_t(2), fresh.size());
+			Assert::AreEqual(std::string("capture GPU unpack"), fresh[0]);
+			Assert::AreEqual(std::string("vp deband"), fresh[1]);
+			Assert::AreEqual(FallbackNoticeText("capture GPU unpack", "CPU formatters for the session: foo (bar)"),
+				FallbackPlainText::FormatHeadingNotice("capture GPU unpack", heading), L"balanced text unchanged");
+			Assert::AreEqual(FallbackNoticeText("vp deband", "shader failed"),
+				FallbackPlainText::FormatHeadingNotice("vp deband", heading));
+			Assert::AreEqual(size_t(0), notices.Take(heading).size(), L"announced once");
 		}
 
 		// SW-DRIVE R4 MEDIUM: the runtime id LedDriveModule::kRestoreFallbackId

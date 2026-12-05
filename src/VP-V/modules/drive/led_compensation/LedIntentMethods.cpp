@@ -24,8 +24,7 @@ namespace Vpv
 
 		// The one room_light sensor filter: configured from the [ambient] keys, fed whenever appearance or led_protect reads
 		// the room_light product. ambient_adapt is retired (owner 2026-11-12): nothing lifts the render target black.
-		// appearanceActive is no longer read (kept for the callers' signature).
-		void ConfigureAmbient(LedIntentState& ledIntent, const VpvRenderer::Fields& s, bool /*appearanceActive*/)
+		void ConfigureAmbient(LedIntentState& ledIntent, const VpvRenderer::Fields& s)
 		{
 			AmbientAdapt::Settings ambient;
 			ambient.screenReflectNitsPerLux = s.ambientScreenReflect;

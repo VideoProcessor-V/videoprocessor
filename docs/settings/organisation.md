@@ -84,10 +84,10 @@ home on VP-V), so it is not shown.
 | VP's debander on (set by the Repair tier) | grain guard, replaces libplacebo's, reacts to compression | used only while it is on |
 | Picture slider (Scaling > Main) | source_resolution_auto_min_confidence, _evidence_seconds, _evidence_shots | greyed until Custom; the slider itself greyed below Mid |
 | Re-base automatic (set by the tier) | engage wait, crossfade, fade back | used only while re-base is automatic |
-| Output tier (Classic: libplacebo; Low: as shipped, the shader list decides; Mid: always VP's sigma-delta) | temporal_dither | greyed until Custom |
+| Output tier (Classic: libplacebo; Low: auto, VP's sigma-delta by default; Mid: always VP's sigma-delta) | temporal_dither | greyed until Custom |
 | VP's sigma-delta (set by the tier) | no smear where new picture appears; grain tolerance | used only unless the dither is libplacebo's or off |
 | SDR tone shape (Colour > Main) | sdr_white_headroom, sdr_knee_start, _knee_strength, sdr_contrast_recovery | used only while on |
-| Room-light adaptation (Colour > Main) | ambient_adapt_strength, _screen_reflect, _max_black_nits, _tau_up_s, _tau_down_s | used only while on |
+| Room light sensor filter (Colour > Main) | ambient_screen_reflect, _max_black_nits, _tau_up_s, _tau_down_s (ambient_adapt and ambient_adapt_strength retired 2026-12-05) | used only while appearance or led_protect reads room light |
 | Content labels (Input > Main) | intent_content_hold_seconds | used only while on |
 | Proven fixes: all on (Retirement tab) | the 14 renderer fix switches | greyed until Custom; untick = all back to their default (on) |
 | Dynamic Drive command source (Dynamic Drive page) | which cards and rows show (Contrast and cuts, LED speeds, Experimental, LED profile, pacing rows, ...) | unchanged show/hide |

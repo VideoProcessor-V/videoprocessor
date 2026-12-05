@@ -43,7 +43,7 @@ struct StaticClass {
 
 // Every id of the fixed table is classed EXPLICITLY: there is no default class (C4 s3a; owner OD:391, 2026-11-11 07:45: the regulator
 // switches off optional extras only, "never core, never TD"; 115 #47 / #59). A new id fails this assert and the per-id test until classed.
-static_assert(kSkeletonProductEnd == 38, "a new product id: class it explicitly in StaticClassOf (no default class)");
+static_assert(kSkeletonProductEnd == 39, "a new product id: class it explicitly in StaticClassOf (no default class)");
 
 inline StaticClass StaticClassOf(ProductId id)
 {
@@ -62,7 +62,8 @@ inline StaticClass StaticClassOf(ProductId id)
     case kP12LightLevel: case kP10gGrainLevel: case kFaceMask:
         return StaticClass{ JobClass::Derived, false };
     // TD's own products: the jobs of the TD reserved slice (OD:391 (2)/(3); 115 #47 "regulator can never shed TD"). Admitted inside the
-    // slice (AdmissionTable.h Admit), never optional fill, never in the arbiter's FillOff list: TD steps down only its own ladder (OD:612 (3)).
+    // slice (AdmissionTable.h Admit removed, owner Q1 2026-12-05; the rule stands as designed), never optional fill, never in
+    // the arbiter's FillOff list: TD steps down only its own ladder (OD:612 (3)).
     // This is the static class. With TD OFF, Admit re-classes a demanded one per mode (owner 2026-11-15): Derived in standard / AVR-safe
     // (never shed), Fill when its only readers are optional fills (it stops with them) and Fill in games (not made); competitive makes none.
     case kTdBlocks: case kTdMemory: case kTdAnchorPass: case kTdAnchorRefs: case kTdDelta: case kTdMaps: case kTdTrailSummary:
@@ -71,8 +72,9 @@ inline StaticClass StaticClassOf(ProductId id)
     case kP5MonitorTiles: case kP6EntranceAhead: case kP9CameraSmoothed: case kP10GrainSplit: case kP10cGrainSplitChroma:
         return StaticClass{ JobClass::Fill, true };
     // optional fill ("everything else optional fill", OD:391 (1)): P0 re-base decision, P7g camera guide, P13 source ring, P14 / P14g
-    // held-state records, P15c causal quality pattern
+    // held-state records, P15c causal quality pattern, the re-based planes (id 38, CF-D D1: views published by the re-base stage)
     case kP0RebaseDecision: case kP7gCameraGuide: case kP13SourceRing: case kSourceIdentity: case kSourceGeometry: case kQualityPatternCausal:
+    case kRebasedPlanes:
         return StaticClass{ JobClass::Fill, true };
     // the C3 fixed-table ids 30..34 (R14-95): optional fill under OD:391 (1) until each lands with its owner fill; the landing lane
     // re-classes its id here if the owner rules it core

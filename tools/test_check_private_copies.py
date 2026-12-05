@@ -37,8 +37,10 @@ class RepoSeeds(unittest.TestCase):
 
     def test_every_d_and_x_site_detected(self):
         # W4-4 (WAIVER-15B-A5 / WAIVER-JPROD-N1B): all core N1 copies (D1-D6, X1-X3, X5-X8) are now 0 at tip and proven by
-        # planted fixtures in Synthetic below. Only the single documented waived X4 RGB P11-absent fallback remains at tip.
-        self.assertEqual(self.sites, {"X4"}, "unexpected findings at tip: %r" % (self.sites,))
+        # planted fixtures in Synthetic below. CF-D A (owner 11-29 OD:1126, ceiling 0): the waived X4 debander tensor fallback
+        # (SPLIT_TENSOR_BODY) is deleted, so nothing remains at tip. The X4 rule stays live: test_update_baseline_refuses_a_rise
+        # plants SPLIT_TENSOR_BODY in VpDebander.cpp and the checker must see it.
+        self.assertEqual(self.sites, set(), "unexpected findings at tip: %r" % (self.sites,))
 
     def test_x2_removed_at_the_tip(self):
         # D8 (d51e276c3) deleted kCutShare / kFadeStepShare / FadeCodes and the GLSL tile-share cut and two-step fade
@@ -117,6 +119,19 @@ class Synthetic(unittest.TestCase):
         self.assertEqual([h["file"] for h in N1.scan(root) if h["site"] == "D4"], [prod])
         root = make_tree({fill: "const bool ok = m_link.FitEntryOf(seq, rec, field);",
                           M + "motion/estimation/global_model/link/CameraExtension.cpp": "auto fl = engine.FlowOf(a, b);"})
+        self.assertFalse([h for h in N1.scan(root) if h["site"].startswith("D4")])
+
+    def test_d4_camera_stream_read_in_the_label_fill_hits(self):
+        # P-NVOF-SPLIT (reviewer R7 B1): the camera stream's reads (CameraFlowOf / CameraSeedFieldOf) in the label fill / producer
+        # files are a second field read like FlowOf / SeedFieldOf. Fails at base: "\bSeedFieldOf\s*\(" / "\bFlowOf\s*\(" have no word
+        # boundary inside "CameraSeedFieldOf(" / "CameraFlowOf(".
+        fill = M + "motion/estimation/global_model/link/CameraLabelFill.cpp"
+        for text in ("const bool s = engine->CameraSeedFieldOf(seq, sf);", "const bool f = engine.CameraFlowOf(seq, v);"):
+            root = make_tree({fill: text})
+            self.assertEqual([h["file"] for h in N1.scan(root) if h["site"] == "D4"], [fill], text)
+        # Negative control: the same camera reads in CameraExtension.cpp (the bridge / ahead fit's legitimate home) are not D4.
+        root = make_tree({M + "motion/estimation/global_model/link/CameraExtension.cpp":
+                          "auto s = engine->CameraSeedFieldOf(a, sf); auto f = engine.CameraFlowOf(a, v);"})
         self.assertFalse([h for h in N1.scan(root) if h["site"].startswith("D4")])
 
     def test_d6_planted_private_decode_hits(self):

@@ -219,6 +219,9 @@ namespace ComputeOnce
 	public:
 		// `era` (default 0 = none): a cell noted again in a DIFFERENT era starts fresh (the recompute after an invalidation is not
 		// a second consumer); a second note in the SAME era stays a duplicate. The row, its counts and callers are unchanged.
+		// A note more than kKeepFrames behind the row's newest wipes the row's cells only when its era differs from the era of the
+		// row's newest note (a restart); in the same era it is counted in place.
+		// The registry is per binary (exe and renderer DLL each have their own); a report covers the registry of the binary that built it.
 		void Note(const std::string& unit, const std::string& variant, int64_t seq, const Caller& caller, uint64_t era = 0)
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
@@ -238,11 +241,21 @@ namespace ComputeOnce
 			auto rnIt = rowNewest_.find(rk);
 			if (rnIt != rowNewest_.end() && seq + kKeepFrames < rnIt->second)
 			{
-				for (auto it = cells_.lower_bound(CellKey(rk, INT64_MIN)); it != cells_.end() && it->first.first == rk;)
-					it = cells_.erase(it);
-				rnIt->second = seq;
+				// A note far behind the row's newest is a restart only when its era differs from the era of the newest note;
+				// in the same era it is an old frame noted again and is counted in place (its cell, if still kept, keeps its count).
+				if (rowNewestEra_[rk] != era)
+				{
+					for (auto it = cells_.lower_bound(CellKey(rk, INT64_MIN)); it != cells_.end() && it->first.first == rk;)
+						it = cells_.erase(it);
+					rnIt->second = seq;
+					rowNewestEra_[rk] = era;
+				}
 			}
-			else if (rnIt == rowNewest_.end() || seq > rnIt->second) rowNewest_[rk] = seq;
+			else if (rnIt == rowNewest_.end() || seq > rnIt->second)
+			{
+				rowNewest_[rk] = seq;
+				rowNewestEra_[rk] = era;
+			}
 			if (seq > newest_) newest_ = seq;
 			++row.calls;
 			detail::AddCaller(row.callers, caller);
@@ -308,6 +321,7 @@ namespace ComputeOnce
 			rows_.clear();
 			cells_.clear();
 			rowNewest_.clear();
+			rowNewestEra_.clear();
 			gaps_.clear();
 			newest_ = -1;
 		}
@@ -340,6 +354,7 @@ namespace ComputeOnce
 		std::map<RowKey, UnitRow> rows_;
 		std::map<CellKey, Cell> cells_;
 		std::map<RowKey, int64_t> rowNewest_;
+		std::map<RowKey, uint64_t> rowNewestEra_;   // era of the note that set rowNewest_
 		std::map<std::string, GapRow> gaps_;
 		std::map<std::string, ReWalkRow> reWalks_;
 		int64_t newest_ = -1;

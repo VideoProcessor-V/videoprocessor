@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include <libplacebo/renderer.h>
@@ -292,6 +294,7 @@ namespace AdaptiveDownscale
 		pl_rect2df sourceCrop{};               // the source crop in the level's source-luma pixels
 		float codeToEightBit = 255.0f / 1023.0f;   // M2 (grain-consumes-cb-u1): source analysis codes -> 8-bit codes
 		int blockPx = 16;                          // S1: block size of the kP10gGrainLevel grid (GrainSplit::DefaultParams().blockPx)
+		int originPx[2] = { 0, 0 };                // B2: the grid's origin in source-luma pixels (a crop split's rect origin; 0 = plane)
 		NlsMaskMapping::Mapping nls{};             // NLS coordinate mapping when active
 	};
 

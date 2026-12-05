@@ -165,12 +165,18 @@ namespace Vpv
 					line += "; held along the vectors (" + std::to_string(h.debander.HeldFrames()) + " frames)";
 				if (h.debanderIdle.Releases() > 0)
 					line += "; textures released when idle " + std::to_string(h.debanderIdle.Releases()) + "x";
+				if (!h.debander.LastRgbLumaNote().empty())
+					line += "; RGB picture measured on its " + h.debander.LastRgbLumaNote();
+				if (!h.debander.LastCropProductNote().empty())
+					line += "; reads the shared crop products of the active picture: " + h.debander.LastCropProductNote();
 				descriptions.push_back(line);
 			}
 			// detail_pulse_stabilise / texture_restore: one line each while they run.
 			if (h.detailPulseRuns && !h.detailPulseLogged.empty())
 				descriptions.push_back(h.detailPulseLogged + (h.detailPulseIdle.Releases() > 0
-					? "; textures released when idle " + std::to_string(h.detailPulseIdle.Releases()) + "x" : std::string()));
+					? "; textures released when idle " + std::to_string(h.detailPulseIdle.Releases()) + "x" : std::string())
+					+ (h.detailPulseCropNote != nullptr && !h.detailPulseCropNote->empty()
+						? "; reads the shared crop products of the active picture: " + *h.detailPulseCropNote : std::string()));
 			if (h.textureRestoreRuns && !h.textureRestoreLogged.empty())
 				descriptions.push_back((h.textureRestoreFallback.empty()
 					? h.textureRestoreLogged

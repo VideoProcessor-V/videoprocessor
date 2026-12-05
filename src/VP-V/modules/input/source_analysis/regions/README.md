@@ -197,3 +197,14 @@ and `VpLaneProducts::ReadbackRing` (3 staging slots = `kEdgeMapCpuKeepFrames + 1
   `Tier::T1`) without adding a new enum value.
 - **Non-latched pending:** while a frame's async readback is still in flight, the CPU owner fill returns `false` with
   `out.pending = true`, surfacing non-latched `AcquireCause::ReadbackPending` so subsequent `Acquire` calls retry cleanly.
+
+## P11 / P12 owner variants: sized, cropped, re-based and RGB (`P11CropFill.h`, `P12CropFill.h`; CF-D A / D2 / D3)
+
+The owner fills of `kP11RegionBlockStats` / `kP12LightLevel` serve a SIZED key (`P11VariantFor(w, h, rect, stage)` / `P12VariantFor`): the lane's kernels on the
+whole plane (no rect) or a crop rect, computed once per (frame, key) when no lane slot answers the default key. `stage` selects the planes the grids are measured
+on: 0 = the source planes (P13), `StageAfter(scaling.rebase)` = the re-based slot planes the re-base stage published (`kRebasedPlanes`, `scaling/rebase/RebasedPlanes.h`
+`AcquireSourceSet`): same kernels, no copy; the P10 band blocks and the P12 one-pole state are per stage (a stage change restarts the pole visibly). A ONE-PLANE
+RGB frame (no luma plane) is measured on its luma-equivalent Y': a tap pass writes the lane's R16 tap (Q6 axis) from R, G, B with the luma weights of the frame's
+primaries (`LumaCoeff::ForSystem`; untagged primaries say so on the product note), full-range RGB mapped like the analysis domain (`64 + 876 * Y'` in 10-bit codes),
+limited-range RGB in its own codes; nothing is clamped beyond the R16 store, so BTB / WTW headroom is kept. An RGB product carries no grain-split bands (its P10 split is
+per colour component, plane 1..3 of the P10 luma owner) and says so on the note.

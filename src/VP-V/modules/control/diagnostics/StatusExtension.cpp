@@ -25,7 +25,6 @@ namespace StatusExtension
 	{
 		VpStatusText::CtrlILines<wchar_t> lines;
 		lines.motionIntent = dialog.motionIntent;
-		lines.ambientIntent = dialog.ambientIntent;
 		lines.blackIntent = dialog.blackIntent;
 		lines.displayIntent = dialog.displayIntent;
 		lines.keyOverrides = dialog.keyOverrides;
@@ -37,6 +36,7 @@ namespace StatusExtension
 		lines.appearance = snapshot.vp.appearance.text;   // CF-1 FIX1 SHOULD 5
 		lines.sceneCuts = snapshot.vp.sceneCuts.text;     // P6-CUTLAW: scene cuts follow U7
 		lines.btbWtw = snapshot.vp.btbWtw.text;           // A2: BTB/WTW with its cost (OD 11-11 15:09)
+		lines.temporalDetail = snapshot.vp.temporalDetail.text;   // FP4: empty (no row) while temporal detail is off
 		lines.fallbacks = snapshot.vp.fallbacks.text;
 		return VpStatusText::BuildCtrlIRows(lines);
 	}
@@ -54,7 +54,6 @@ namespace StatusExtension
 			in.renderStall = host.renderStall;
 			in.content = dialog.content;
 			in.motionIntent = dialog.motionIntent;
-			in.ambientIntent = dialog.ambientIntent;
 			in.blackIntent = dialog.blackIntent;
 			in.displayIntent = dialog.displayIntent;
 		}

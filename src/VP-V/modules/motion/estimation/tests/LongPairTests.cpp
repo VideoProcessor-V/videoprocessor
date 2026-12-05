@@ -6,19 +6,18 @@
 #include "CppUnitTest.h"
 
 // I-to-I long-pair service, CPU only: S10.5 + hint resampling, the seeded search law, the service paths with the NVOF
-// session OFF (no GPU touched) and the visibility of the fallback. The hinted NVOF session itself is GPU-only
-// (LongPairBenchDump / hardware).
+// session OFF (no GPU touched) and the visibility of the fallback. CFA-4 (owner 2026-12-05, OD:1176): the long pair runs on the
+// producer's ONE NVOF session (LongPairOneSessionTests.cpp, CPU seam + hardware); the service has no session of its own.
 #include <VP-V/core/PassTimerInbox.h>
 #include <VP-V/core/ProductCatalog.h>
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/modules/motion/estimation/MotionValidity.h>
+#include <VP-V/modules/motion/estimation/NvOpticalFlow.h>
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
 #include <VP-V/modules/motion/estimation/longpair/LongPairService.h>
-#include <VP-V/modules/motion/estimation/longpair/NvOpticalFlowHinted.h>
 
 #include <atlbase.h>
 #include <d3d11.h>
-#include <dxgi1_4.h>
 
 #include <atomic>
 #include <chrono>
@@ -28,7 +27,6 @@
 #include <thread>
 
 #pragma comment(lib, "d3d11.lib")
-#pragma comment(lib, "dxgi.lib")
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -79,15 +77,6 @@ namespace VideoProcessorTest
 
 	namespace
 	{
-		CComPtr<IDXGIAdapter> WarpAdapter()
-		{
-			CComPtr<IDXGIFactory4> factory;
-			CComPtr<IDXGIAdapter> adapter;
-			if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
-				factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter));
-			return adapter;
-		}
-
 		bool WaitStored(Service& svc, uint64_t n)
 		{
 			for (int i = 0; i < 400; ++i)
@@ -403,8 +392,12 @@ namespace VideoProcessorTest
 		}
 	};
 
-	// The five pre-P5a fixes (opus gate): backend lifetime, Map-failure latch, device-removed recovery, SetAdapter required,
-	// eviction count. CPU / WARP only: no NVIDIA hardware needed.
+	// The pre-P5a fixes (opus gate): backend lifetime, Map-failure readback (WARP), the session latch logic, eviction count.
+	// CFA-4 (tests): the device-removed, SetAdapter-required and SetAdapter-lifts tests were removed
+	// with the service's own session (NvOpticalFlowHinted, deleted by CFA-4: the long pair runs on the producer's ONE session, whose
+	// device loss and recovery are the producer's, ProducerRecovery.h; SetAdapter / InjectDeviceRemovedForTest no longer exist). The
+	// unbound-service visibility they also pinned is
+	// LongPairOneSessionTests::AnUnboundServiceOpensNoSessionAndTakesTheVisibleSeededSearch.
 	TEST_CLASS(LongPairFixTests)
 	{
 	public:
@@ -483,7 +476,8 @@ namespace VideoProcessorTest
 			Assert::IsTrue(svc.StatusLine().find("long-pair flow failed (backend down)") != std::string::npos);
 		}
 
-		// Fix 2: a failed Map must latch a visible state and never read stale data. A DEFAULT texture without CPU access cannot
+		// Fix 2 (CFA-4: ReadStagingRows moved into NvOpticalFlow with the producer's readback): a failed Map must latch a visible
+		// state and never read stale data. A DEFAULT texture without CPU access cannot
 		// be mapped, which is a real Map failure on WARP.
 		BEGIN_TEST_METHOD_ATTRIBUTE(AFailedMapReturnsFalseWithAnHresultAndLeavesTheDestinationUntouched)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
@@ -554,74 +548,6 @@ namespace VideoProcessorTest
 			Assert::IsTrue(latch.Blocked(t0 + std::chrono::seconds(1), why) && why == "map failed", L"an immediate latch (Map failure) holds at once");
 			latch.Clear();
 			Assert::IsFalse(latch.Latched());
-		}
-
-		// Fix 3: a removed device is released, reported with its HRESULT and latched; the pair still gets the visible fallback.
-		BEGIN_TEST_METHOD_ATTRIBUTE(ARemovedDeviceIsReleasedReportedAndLatched)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(ARemovedDeviceIsReleasedReportedAndLatched)
-		{
-			CComPtr<IDXGIAdapter> warp = WarpAdapter();
-			Assert::IsTrue(warp.p != nullptr, L"WARP adapter");
-			const int w = 64, h = 48;
-			std::vector<uint8_t> a, b;
-			Frames(w, h, 2.0, 1.0, a, b);
-			Config c;
-			c.useNvof = true;
-			Service svc(c);
-			svc.SetAdapter(warp);
-			svc.InjectDeviceRemovedForTest(static_cast<long>(DXGI_ERROR_DEVICE_REMOVED));
-			const Result r = svc.RunNow(a.data(), b.data(), w, h, nullptr);
-			Assert::IsTrue(r.ok && r.path == Path::SeededSearch, L"the pair still gets a field");
-			Assert::IsTrue(r.why.reason.find("GPU device removed or reset (0x887A0005)") != std::string::npos, L"the removal is visible with its HRESULT");
-			Assert::IsTrue(svc.CurrentDecision().engaged);
-			Assert::IsTrue(svc.StatusLine().find("device removed") != std::string::npos);
-			// Latched: the next pair does not try the GPU again and keeps the same visible reason.
-			const Result r2 = svc.RunNow(a.data(), b.data(), w, h, nullptr);
-			Assert::IsTrue(r2.path == Path::SeededSearch);
-			Assert::IsTrue(r2.why.reason == r.why.reason);
-			Assert::IsTrue(DeviceRemovedText(static_cast<long>(DXGI_ERROR_DEVICE_RESET), "x").find("0x887A0007") != std::string::npos);
-		}
-
-		// Fix 4: no SetAdapter, no GPU session, and it says so (the old code created a default hardware device).
-		TEST_METHOD(WithoutSetAdapterTheNvofSessionRefusesVisibly)
-		{
-			const int w = 64, h = 48;
-			std::vector<uint8_t> a, b;
-			Frames(w, h, 2.0, 1.0, a, b);
-			Config c;
-			c.useNvof = true;
-			Service svc(c);
-			const HintField hf = ConstHint(w, h, 2.0f, 1.0f);
-			const Result r = svc.RunNow(a.data(), b.data(), w, h, &hf);
-			Assert::IsTrue(r.ok && r.path == Path::SeededSearch);
-			Assert::IsTrue(r.why.reason.find("SetAdapter was not called") != std::string::npos);
-			Assert::IsTrue(svc.CurrentDecision().engaged);
-			Assert::IsTrue(svc.StatusLine().find("SetAdapter was not called") != std::string::npos);
-			svc.SetAdapter(nullptr);   // null is not an adapter
-			const Result r2 = svc.RunNow(a.data(), b.data(), w, h, &hf);
-			Assert::IsTrue(r2.why.reason.find("SetAdapter was not called") != std::string::npos);
-		}
-
-		BEGIN_TEST_METHOD_ATTRIBUTE(SetAdapterLiftsTheRefusalImmediately)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(SetAdapterLiftsTheRefusalImmediately)
-		{
-			CComPtr<IDXGIAdapter> warp = WarpAdapter();
-			Assert::IsTrue(warp.p != nullptr);
-			const int w = 64, h = 48;
-			std::vector<uint8_t> a, b;
-			Frames(w, h, 2.0, 1.0, a, b);
-			Config c;
-			c.useNvof = true;
-			Service svc(c);
-			Assert::IsTrue(svc.RunNow(a.data(), b.data(), w, h, nullptr).why.reason.find("SetAdapter was not called") != std::string::npos);
-			svc.SetAdapter(warp);
-			const Result r = svc.RunNow(a.data(), b.data(), w, h, nullptr);
-			Assert::IsTrue(r.path == Path::SeededSearch);
-			Assert::IsTrue(r.why.reason.find("SetAdapter was not called") == std::string::npos, L"a different reason now: the session was attempted on the given adapter");
 		}
 
 		// Fix 5: each evicted result is counted once, and only results that are really waiting are evicted.

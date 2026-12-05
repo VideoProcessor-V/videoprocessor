@@ -286,6 +286,11 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 		ImplDecisionHost<ImplState, DejudderEstimateCall> host{ *this, call };
 		const VpMotion::DecisionOutcome outcome =
 			VpMotion::RunDejudderDecision(vpvSettings, dejudderPolicy, facts, host, &analysisEstimate);
+		// U7 demand-driven (owner 2026-12-05 10:18): the cut veto raise follows the de-judder POLICY (engaged or acquiring), the producer
+		// and the estimate, not this frame's outcome (a cadence repeat is NoEstimate and must not flap the store). See MotionCutVetoWanted.
+		vectorEngine.SyncSceneDemand(this, !pipelineSlots.OriginalPathway() && VpMotion::MotionCutVetoWanted(vectorDemand,
+			dejudder != nullptr && DejudderPolicy::CanEngageOrAcquiring(dejudderReason, pulldownAcquiring),
+			lowLatencyQueueActive.load(std::memory_order_acquire), queueAheadCapacity.load(std::memory_order_acquire)));
 		// GF-P4 S4: the settled-off branch (de-judder off, 60p / video rate, smooth motion, low latency, native RGB, Original): no estimate
 		// runs, so the matcher builds no pyramid of its own. Its row (synced only in RunDejudderEstimate) is released here, never left
 		// engaged. A transient NoEstimate (cadence repeat, the same frame) keeps the row as the last estimate set it.
@@ -341,7 +346,11 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	// the last frame's extras, with B the same frame: the field, the trust,
 	// A's mask and the grain are ready, and B's planes are the ahead ones.
 	// E12 (B3-Z Z2): a hit only for an entry made in the current epoch, stamped with the entry's own epoch.
-	if (dejudderAhead.Consume(sourceSequence, nextSourceSequence, motionValidity.Epoch()))
+	// CFA-3B: a pair the post-present slot made (P3 once per queued pair): only the ESTIMATE is skipped below; B is uploaded for the render as for any
+	// pair (synthesis and the occlusion fill read those textures). A miss estimates here as today, counted by the slot's last reason.
+	int laneAheadSlot = -1;
+	const bool laneAheadHit = vectorEngine.ConsumeLaneAheadAtRender(sourceSequence, nextSourceSequence, motionValidity.Epoch(), &laneAheadSlot);
+	if (!laneAheadHit && dejudderAhead.Consume(sourceSequence, nextSourceSequence, motionValidity.Epoch()))
 	{
 		std::swap(dejudderNextTextures[0], dejudderAheadTextures[0]);
 		std::swap(dejudderNextTextures[1], dejudderAheadTextures[1]);
@@ -382,6 +391,15 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	b.luma = dejudderNextTextures[0];
 	b.chroma = dejudderRgbLuma ? nullptr : dejudderNextTextures[1];
 	const uint64_t estimateEpoch = motionValidity.Epoch();
+	if (laneAheadHit)   // the slot made (A, B): the matcher's live outputs hold it; the epoch is the one Consume just checked
+	{
+		dejudderEstimatedSequence = sourceSequence;
+		dejudderEstimatedEpoch = estimateEpoch;
+		dejudderAhead.NoteEpoch(estimateEpoch);
+		vectorEstimate.dejudderEstimatedNextSequence = nextSourceSequence;
+		vectorEstimate.dejudderEstimatedPeriods = 1;   // adjacent pairs only
+		return;
+	}
 	if (RunDejudderEstimate(a, b, sourceSequence, nextSourceSequence))
 	{
 		if (analysisEstimate)

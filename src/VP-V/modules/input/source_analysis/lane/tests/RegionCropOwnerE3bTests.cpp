@@ -14,10 +14,20 @@
 //   GrainSplit::Gpu::RectOfKey / ApplyRectToKey (GrainSplitGpu.h).
 //   E3b-K11  builders: a full rect adds no crop axis; crop fields == rect; RectOfKey / ApplyRectToKey are each other's inverse.
 //   E3b-P11  P11 owner: grid RECT-anchored (ceil(rectW / B) x ceil(rectH / B), off-lattice rect), re_s4 in_pic = 1 on every cell;
-//            bands from the P10 crop blocks of the same rect, exact on a block-aligned rect origin (bands, BandTexturesOf, re_s4.w
-//            != -1, one P10 compute; control: no P10 owner -> no bands, w = -1); an off-multiple origin only changes the note;
-//            perturbed bars -> same bytes (control: a rect reaching into the bars); compute-once. P12 from the same rect's P11
-//            (no second P11), rect-anchored, bar-blind, compute-once.
+//            bands from the P10 crop blocks of the same rect (bands, BandTexturesOf, re_s4.w != -1, one P10 compute; control: no
+//            P10 owner -> no bands, w = -1); P-REPAIR B2: an off-multiple origin carries bands on the SAME rect-anchored lattice
+//            note as an aligned one; perturbed bars -> same bytes (control: a rect reaching into the bars); compute-once. P12 from
+//            the same rect's P11 (no second P11), rect-anchored, bar-blind, compute-once.
+//   R-B2-b   (prepair-b2-spec.md s4) translation identity at odd origins: the same picture at rect origin 13 and 15 (B = 8, P10
+//            B = 16; an even shift) gives the same P10 crop blocks (all four channels), the same P11 crop re_s2 / re_s4.w and
+//            the same note, 0 ULP; the same at 138 vs 128 on a 768-line plane (Bp = B). Red under the plane-anchored lattice.
+//   R-B2-c   P11 nesting read: each P11 crop cell's re_s2.xyz / re_s4.w is the .zwyx swizzle of P10 crop block (blk * Bp) / B
+//            of the same rect (a copy, 0 ULP); control: the neighbouring P10 block row does not match.
+//   R-B2-g   M3: the readers' crop notes (DetailPulse::LastP11CropNote, VpDebander::LastCropProductNote) carry the rect, the
+//            P11 block edge and the products' notes; empty on a decline / uncropped run. C4 engage rule: the entrance segment
+//            engages "product.debander.crop" ONLY for a crop read without bands (LastCropBandsMissing; catalogue text + the
+//            missing-bands note); not on an ordinary letterboxed frame with bands, not uncropped; on a decline the parent
+//            "product.debander" is engaged and the .crop id is not. The pulse's no-bands control: LastP11CropBandsMissing.
 //   E3b-R11  readers: the debander takes P10 + P11 (GrainGuardHits), the P12 crop variant (JndHits) and kEdgeMap; DetailPulse takes
 //            the P11 crop variant WITH bands (P11EnergyHits, not a decline; control: no bands -> visible decline); one P11 compute.
 //   E3b-T12  P12 crop one-pole: the same rect on the next frame continues (smoothed; bytes differ from a fresh owner's: the state
@@ -29,6 +39,7 @@
 //   E3b-S11  stamp = the memo key: a P11 / P12 crop key is never answered by the lane slot (control: the plain key is).
 #include "pch.h"
 #include <VP-V/tests/support/CropVariantE3bRig.h>
+#include <VP-V/tests/support/LightLevelKernelRig.h>
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/host/RendererExtension.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
@@ -37,6 +48,9 @@
 #include <VP-V/modules/input/source_analysis/regions/P11CropFill.h>
 #include <VP-V/modules/input/source_analysis/regions/P12CropFill.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
+#include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/PipelineSlots.h>
+#include <VP-V/segments/EntranceSegment.h>
 
 namespace VideoProcessorTest
 {
@@ -60,145 +74,16 @@ namespace VideoProcessorTest
 			return r;
 		}
 
-		// The light-level kernel's texture store (the dispatcher's role: the kernel creates no textures; as SkeletonGpuDispatcher's
-		// StaticStore: sampleable rgba32f, (owner, slot) keyed).
-		struct TestStaticTextures : VpLaneProducts::IStaticTextures
-		{
-			pl_gpu gpu = nullptr;
-			std::map<std::pair<const void*, int>, pl_tex> tex;
-			std::string error;
-			pl_tex Rgba32f(const void* owner, int slot, int w, int h, const float* rgba, bool replace) override
-			{
-				const auto key = std::make_pair(owner, slot);
-				const auto it = tex.find(key);
-				if (it != tex.end())
-				{
-					if (!replace)
-						return it->second;
-					pl_tex_destroy(gpu, &it->second);
-					tex.erase(it);
-				}
-				pl_tex_params p{};
-				p.w = w;
-				p.h = h;
-				p.format = pl_find_named_fmt(gpu, "rgba32f");
-				p.sampleable = true;
-				p.initial_data = rgba;
-				const pl_tex t = p.format != nullptr ? pl_tex_create(gpu, &p) : nullptr;
-				if (t == nullptr)
-				{
-					error = "test store: rgba32f texture refused";
-					return nullptr;
-				}
-				tex[key] = t;
-				return t;
-			}
-			void Forget(const void* owner) override
-			{
-				for (auto it = tex.begin(); it != tex.end();)
-				{
-					if (it->first.first != owner)
-					{
-						++it;
-						continue;
-					}
-					pl_tex_destroy(gpu, &it->second);
-					it = tex.erase(it);
-				}
-			}
-			std::string LastError() const override { return error; }
-			void Clear()
-			{
-				for (auto& t : tex)
-					pl_tex_destroy(gpu, &t.second);
-				tex.clear();
-			}
-		};
-
-		// The skeleton's external demand as the P12 crop owner sees it: only the host's lane P12 kernel (`kernel` for every host;
-		// `kernel` is switched when a host moves to another device: the lane kernel is the device's).
-		struct LightDemand : Vpv::Skeleton::IExternalDemand
-		{
-			VpLaneProducts::LightLevelKernel* kernel = nullptr;
-			void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&,
-				const std::vector<VpSkeleton::ProductId>&) override {}
-			void ClearExternalDemand(const void*, const void*) override {}
-			VpLaneProducts::LightLevelKernel* LightLevelKernelOf(const void*) override { return kernel; }
-		};
-
-		// A real LightLevelKernel prepared on one World's device (and its texture store); released with the device alive.
-		struct PreparedKernel
-		{
-			pl_gpu gpu = nullptr;
-			TestStaticTextures store;
-			VpLaneProducts::LightLevelKernel kernel;
-			explicit PreparedKernel(World& w)
-			{
-				gpu = w.gpu;
-				store.gpu = w.gpu;
-				kernel.SetStaticTextures(&store);
-				VpSkeleton::Dims d;
-				d.width = kW;
-				d.height = kH;
-				const bool prepared = kernel.Prepare(w.gpu, w.dispatch, d);
-				Assert::IsTrue(prepared, ExtendedRangeGpuProbe::ToWide("P12 kernel: " + kernel.LastError() + " / " + store.error).c_str());
-			}
-			~PreparedKernel()
-			{
-				kernel.Release(gpu);
-				store.Clear();
-			}
-			PreparedKernel(const PreparedKernel&) = delete;
-			PreparedKernel& operator=(const PreparedKernel&) = delete;
-		};
-
-		struct LightSkeleton : Vpv::Hub::ISkeletonModule
-		{
-			LightDemand demand;
-			const char* Name() const override { return "test.p_repair_e3b.light_skeleton"; }
-			void* Query(const char* id) override
-			{
-				return id != nullptr && std::string(id) == Vpv::Skeleton::kExternalDemandQueryId
-					? static_cast<Vpv::Skeleton::IExternalDemand*>(&demand) : nullptr;
-			}
-		};
-
-		// A real LightLevelKernel prepared on the World's device, handed out by a hub stand-in for the skeleton; with `p12Module`
-		// the production P12CropModule is in the hub too (its OnLifecycle receives the hub's lifecycle fan-out). Declare it AFTER
-		// the World (it goes first: the hub is reset, the kernel and its store released while the device lives).
-		struct LightRig
-		{
-			PreparedKernel prepared;
-			LightDemand* demand = nullptr;   // owned by the hub's stand-in module
-			explicit LightRig(World& w, bool p12Module = false) : prepared(w)
-			{
-				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
-				std::unique_ptr<LightSkeleton> skeleton(new LightSkeleton());
-				skeleton->demand.kernel = &prepared.kernel;
-				demand = &skeleton->demand;
-				Vpv::Hub::ExtensionHub::Instance().AddModule(std::move(skeleton));
-				if (p12Module)
-					Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(new R::P12CropModule()));
-			}
-			~LightRig()
-			{
-				demand = nullptr;
-				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
-			}
-			LightRig(const LightRig&) = delete;
-			LightRig& operator=(const LightRig&) = delete;
-		};
-
 		// A side with P13, the half plane, optionally the P10 variant owner (E3a), and the P11 / P12 crop owners.
 		struct RegionSide
 		{
 			Side* side = nullptr;
-			void Init(World& w, bool withP10 = true)
+			void Init(World& w, bool withP10 = true, int pw = kW, int ph = kH)
 			{
 				side = &w.AddSide();
 				side->ServeHalfLuma();
 				if (withP10)
-					side->ServeP10();
+					side->ServeP10(pw, ph);
 				side->Register(VpSkeleton::kP11RegionBlockStats, R::kP11CropUnit, R::MakeP11CropOwnerFill());
 				side->Register(VpSkeleton::kP12LightLevel, R::kP12CropUnit, R::MakeP12CropOwnerFill());
 			}
@@ -238,6 +123,7 @@ namespace VideoProcessorTest
 		struct P11Bytes
 		{
 			int gw = 0, gh = 0;
+			int block = 0;               // the P11 block edge Bp
 			bool bands = false;
 			bool bandTextures = false;   // BandTexturesOf: s2 / s4 handed out with hasBands
 			std::string note;
@@ -253,9 +139,9 @@ namespace VideoProcessorTest
 			}
 		};
 
-		P11Bytes ReadP11(World& w, Side& s, uint64_t seq, const G::ActiveRect& rect)
+		P11Bytes ReadP11(World& w, Side& s, uint64_t seq, const G::ActiveRect& rect, int pw = kW, int ph = kH)
 		{
-			const VpSkeleton::AcquireResult r = s.Get(VpSkeleton::kP11RegionBlockStats, seq, R::P11VariantFor(kW, kH, rect));
+			const VpSkeleton::AcquireResult r = s.Get(VpSkeleton::kP11RegionBlockStats, seq, R::P11VariantFor(pw, ph, rect));
 			const R::P11CropProduct* p = R::P11CropOf(r);
 			Assert::IsNotNull(p, ExtendedRangeGpuProbe::ToWide("P11 crop: " + s.memo->LastCause(VpSkeleton::kP11RegionBlockStats)).c_str());
 			Assert::IsTrue(R::P11CropMatches(*p, rect), L"P11 crop: the product is for the asked rect");
@@ -264,6 +150,7 @@ namespace VideoProcessorTest
 			P11Bytes b;
 			b.gw = p->gw;
 			b.gh = p->gh;
+			b.block = p->block;
 			b.bands = p->bands;
 			const VpLaneProducts::P11BandTextures bt = R::BandTexturesOf(*p);
 			b.bandTextures = bt.hasBands && bt.s2 != nullptr && bt.s4 != nullptr;
@@ -295,6 +182,225 @@ namespace VideoProcessorTest
 			b.note = p->note;
 			b.bytes = RawBytes(w.gpu, p->light);
 			return b;
+		}
+
+		// ---- P-REPAIR B2 (prepair-b2-spec.md s4) -------------------------------------------------------------------------------
+		uint32_t MixB2(uint32_t v)
+		{
+			v ^= v >> 16;
+			v *= 0x7feb352du;
+			v ^= v >> 15;
+			v *= 0x846ca68bu;
+			v ^= v >> 16;
+			return v;
+		}
+
+		// A pw x ph plane whose content is a function of (x, y - y0) only: the picture rows [y0, y0 + picH) and the bars around
+		// them, so two placements at origins y0 and y0' are the same image translated (the bars absorb the shift). Picture law
+		// (s4): hashed grain whose amplitude (2, 6 or 18 codes) changes every 16 rect-relative px, so neighbouring P10 blocks
+		// differ in N by >= 2x and any block misindex shows; a slow ramp and a fine texture. Bars: a strong 4 px checker
+		// (codes 8 / 1000, hashed jitter), so a bar read leaking into the picture shows.
+		std::vector<int> PlacedCodes(int pw, int ph, int y0, int picH, uint32_t seed)
+		{
+			static const double kAmp[3] = { 2.0, 6.0, 18.0 };
+			std::vector<int> c(static_cast<size_t>(pw) * ph);
+			for (int y = 0; y < ph; ++y)
+				for (int x = 0; x < pw; ++x)
+				{
+					const int r = y - y0;
+					const uint32_t h = MixB2(static_cast<uint32_t>(x) * 73856093u ^ static_cast<uint32_t>(r + 4096) * 19349663u ^ seed);
+					double v;
+					if (r >= 0 && r < picH)
+					{
+						const double amp = kAmp[((x / 16) + 2 * (r / 16)) % 3];
+						const double noise = ((h & 0xFFFFu) / 65535.0 * 2.0 - 1.0) * amp * 1.7;
+						const double texture = ((x / 3 + r / 3) % 2) ? 4.0 : -4.0;
+						v = 420.0 + 2.0 * (x / 16) + r / 4.0 + texture + noise;
+					}
+					else
+						v = (((x / 4) + ((r + 4096) / 4)) & 1) ? 1000.0 + static_cast<int>(h % 7u) - 3 : 8.0 + static_cast<int>(h % 7u);
+					c[static_cast<size_t>(y) * pw + x] = (std::max)(4, (std::min)(1019, static_cast<int>(std::lround(v))));
+				}
+			return c;
+		}
+
+		G::ActiveRect RowsRect(int pw, int y0, int picH)
+		{
+			G::ActiveRect r;
+			r.x0 = 0;
+			r.y0 = y0;
+			r.x1 = pw;
+			r.y1 = y0 + picH;
+			return r;
+		}
+
+		// The P10 crop Frame of `rect` as the P11 crop owner asks it (GrainSplit::Gpu::VariantFor at ScaleForHeight, 10 bits): its
+		// block grid and the rgba32f block texels (the blocks texture may be reserved larger than bw x bh: row stride = its width).
+		struct P10Blocks
+		{
+			int bw = 0, bh = 0, B = 0, stride = 0;
+			std::vector<float> v;
+			const float* At(int i, int j) const { return &v[(static_cast<size_t>(j) * stride + i) * 4u]; }
+		};
+
+		P10Blocks ReadP10(World& w, Side& s, uint64_t seq, const G::ActiveRect& rect, int pw, int ph)
+		{
+			const VK key = G::VariantFor(pw, ph, GrainSplit::LevelGpu::ScaleForHeight(ph), 10, rect);
+			const VpSkeleton::AcquireResult r = s.Get(VpSkeleton::kP10GrainSplit, seq, key);
+			const G::Frame* f = G::FrameOf(r);
+			Assert::IsNotNull(f, ExtendedRangeGpuProbe::ToWide("P10 crop: " + s.memo->LastCause(VpSkeleton::kP10GrainSplit)).c_str());
+			Assert::IsTrue(SameRect(f->active, rect), L"P10 crop: the Frame is stamped with the asked rect");
+			Assert::IsTrue(f->blocks != nullptr && f->blocks->params.format != nullptr && f->blocks->params.format->texel_size == 16
+				&& f->blocks->params.format->num_components == 4, L"P10 crop: rgba32f blocks");
+			Assert::IsTrue(f->blocks->params.w >= f->bw && f->blocks->params.h >= f->bh, L"P10 crop: the blocks texture holds the grid");
+			P10Blocks b;
+			b.bw = f->bw;
+			b.bh = f->bh;
+			b.B = f->B;
+			b.stride = f->blocks->params.w;
+			const std::vector<uint8_t> bytes = RawBytes(w.gpu, f->blocks);
+			b.v.resize(bytes.size() / sizeof(float));
+			std::memcpy(b.v.data(), bytes.data(), b.v.size() * sizeof(float));
+			return b;
+		}
+
+		bool SameBits(float a, float b) { return std::memcmp(&a, &b, sizeof(float)) == 0; }
+
+		// One placement of the B2 picture on its own side (fresh owners: P13, half, P10, P11 / P12 crop) and its products.
+		struct B2Placement
+		{
+			RegionSide side;
+			G::ActiveRect rect;
+			P10Blocks p10;
+			P11Bytes p11;
+		};
+
+		void Place(World& w, B2Placement& pl, int pw, int ph, int y0, int picH, uint64_t seq)
+		{
+			pl.rect = RowsRect(pw, y0, picH);
+			pl.side.Init(w, true, pw, ph);
+			pl.side.side->Offer(w.FrameOf(seq, PlacedCodes(pw, ph, y0, picH, 0xB2u), pw, ph, pl.rect));
+			pl.p11 = ReadP11(w, *pl.side.side, seq, pl.rect, pw, ph);
+			pl.p10 = ReadP10(w, *pl.side.side, seq, pl.rect, pw, ph);
+		}
+
+		// Records every fallback call the entrance segment makes (DebandExtraProductsTests' RecordingEntranceHost).
+		class RecordingEntranceHost final : public EntranceSegment::Host
+		{
+		public:
+			pl_gpu gpu = nullptr;
+			pl_dispatch dispatch = nullptr;
+			struct Call
+			{
+				std::string id, text;
+				bool engaged = false;
+			};
+			std::vector<Call> calls;
+			RecordingEntranceHost(pl_gpu g, pl_dispatch d) : gpu(g), dispatch(d) {}
+			pl_gpu Gpu() const override { return gpu; }
+			pl_dispatch Dispatch() override { return dispatch; }
+			void EngageFallback(const std::string& id, const std::string& text) override { calls.push_back({ id, text, true }); }
+			void ReleaseFallback(const std::string& id) override { calls.push_back({ id, std::string(), false }); }
+			bool FieldAhead(uint64_t, uint64_t, std::string& why) override
+			{
+				why = "not estimated (test)";
+				return false;
+			}
+			Field FieldOf(uint64_t) const override { return Field(); }
+			NextUpload Next() const override { return NextUpload(); }
+			const Call* Last(const std::string& id) const
+			{
+				for (size_t i = calls.size(); i > 0; --i)
+					if (calls[i - 1].id == id)
+						return &calls[i - 1];
+				return nullptr;
+			}
+			bool Engaged(const std::string& id) const
+			{
+				const Call* c = Last(id);
+				return c != nullptr && c->engaged;
+			}
+		};
+
+		// The entrance segment with only repair.deband on, its debander reading `memo` for `seq` (DebandExtraProductsTests' binding).
+		struct DebandSegment
+		{
+			PipelineSlots::Registry slots;
+			bool entranceOnce = true;
+			double factor = 1.0, factorX = 1.0, fromFactor = 1.0, fromFactorX = 1.0, debandThreshold = DebandRun::Threshold();
+			VpDebander::Params debandParams;
+			DetailPulse::Params pulseParams;
+			TextureRestore::Params restoreParams;
+			bool pulseRuns = false, restoreRuns = false;
+			std::string pulseInactive, restoreInactive;
+			uint64_t pulseAhead = 0;
+			VpDebander::Module debander;
+			EntranceSegment::Bindings Bind(VpSkeleton::SkeletonMemo* memo, uint64_t seq)
+			{
+				slots.SetComponent(PipelineSlots::Id::RepairDeband, true);
+				slots.SetEnabled(PipelineSlots::Id::RepairDeband, true);
+				debandParams.thresholdCodes = DebandRun::Threshold();
+				debandParams.colorDepth = 10;
+				debandParams.radiusScale = 1.0;
+				debandParams.grainGuard = true;
+				debandParams.grainSplit = true;
+				debandParams.sequence = seq;
+				debandParams.memo = memo;
+				EntranceSegment::Bindings b{};
+				b.debander = &debander;
+				b.slots = &slots;
+				b.entranceOnceSetting = &entranceOnce;
+				b.rebaseFactor = &factor;
+				b.rebaseFactorX = &factorX;
+				b.rebaseFromFactor = &fromFactor;
+				b.rebaseFromFactorX = &fromFactorX;
+				b.debandThreshold = &debandThreshold;
+				b.vpDebandParams = &debandParams;
+				b.detailPulseParams = &pulseParams;
+				b.textureRestoreParams = &restoreParams;
+				b.detailPulseRuns = &pulseRuns;
+				b.textureRestoreRuns = &restoreRuns;
+				b.detailPulseInactive = &pulseInactive;
+				b.textureRestoreInactive = &restoreInactive;
+				b.detailPulseAheadSequence = &pulseAhead;
+				return b;
+			}
+		};
+
+		// One main-path entrance run of `frame` (frame `seq`, next `seq + 1`) on a fresh segment; the host keeps its calls.
+		void RunEntrance(World& w, RecordingEntranceHost& host, DebandSegment& ds, Side& s, const pl_frame& frame, uint64_t seq)
+		{
+			EntranceSegment::Segment segment(host, ds.Bind(s.memo.get(), seq));
+			const EntranceSegment::OwnedEntrance* a = segment.ProcessedA(frame, seq, seq + 1, nullptr);
+			Assert::IsNotNull(a, L"the entrance processed the main frame");
+			segment.ReleaseDevice(w.gpu);
+			ds.debander.Release(w.gpu);
+		}
+
+		std::string CropPrefix(const G::ActiveRect& r, int block)
+		{
+			return "P11 crop rect (" + std::to_string(r.x0) + "," + std::to_string(r.y0) + ")-(" + std::to_string(r.x1) + ","
+				+ std::to_string(r.y1) + ") block " + std::to_string(block) + ": ";
+		}
+
+		// P-REPAIR M3 (C4) note grammar: "<prefix>grain-split bands from the P10 crop blocks of this rect (rect-anchored lattice,
+		// P10 edge <N>); default display facts ..." with bands, "<prefix>no grain-split bands for the crop grid (<why>); default
+		// display facts ..." without.
+		const char* const kBandsLead = "grain-split bands from the P10 crop blocks of this rect (rect-anchored lattice, P10 edge ";
+		const char* const kNoBandsLead = "no grain-split bands for the crop grid (";
+		const char* const kNoteTail = "); default display facts for terms 3 zw / 4 z";
+
+		bool EndsWith(const std::string& s, const std::string& tail)
+		{
+			return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
+		}
+
+		// `note` = prefix + lead + <something nonempty> + ...tail (the parenthesised part is not empty).
+		bool NoteHasForm(const std::string& note, const std::string& prefix, const std::string& lead)
+		{
+			const std::string head = prefix + lead;
+			return note.compare(0, head.size(), head) == 0 && EndsWith(note, kNoteTail)
+				&& note.size() > head.size() + std::strlen(kNoteTail);
 		}
 
 		// E3b-L12 (AMENDMENT 3): one lifecycle `kind` for host H between frame A and the next frame B (consecutive seqs, one rect, B
@@ -408,10 +514,15 @@ namespace VideoProcessorTest
 			Assert::IsFalse(nb.s2 == a.s2, L"control: the bands change re_s2");
 			Assert::IsFalse(nb.note == a.note, L"control: the note tells the two apart");
 
-			// Off the block lattice: the grid is rect-anchored (ceil), and the inexact band mapping is said on the note.
+			// Off the block lattice: the grid is rect-anchored (ceil). P-REPAIR B2: the P10 crop lattice is anchored at the rect
+			// origin too, so an off-multiple origin carries the same exact bands and the same note as an aligned one.
 			const P11Bytes o = ReadP11(w, *x.side, kSeqA, odd);
 			Assert::IsTrue(o.gw == CellsOf(kW) && o.gh == CellsOf(odd.y1 - odd.y0), L"P11 grid = ceil(rectW / B) x ceil(rectH / B)");
-			Assert::IsFalse(o.note == a.note, L"an off-multiple rect origin is said on the note (inexact bands)");
+			Assert::IsTrue(o.bands && o.bandTextures, ExtendedRangeGpuProbe::ToWide("an off-multiple origin carries bands: " + o.note).c_str());
+			Assert::AreEqual(0, o.NoBandCells(), L"an off-multiple origin: re_s4.w carries the band on every cell");
+			Assert::AreEqual(a.note, o.note, L"an off-multiple origin has the same note as an aligned one (exact bands)");
+			Assert::IsTrue(o.note.find("rect-anchored lattice") != std::string::npos,
+				ExtendedRangeGpuProbe::ToWide("the note says the lattice: " + o.note).c_str());
 
 			const uint64_t p11Fills = x.side->Fills(VpSkeleton::kP11RegionBlockStats);
 			const uint64_t p10Computes = x.side->p10.Computes();
@@ -480,6 +591,21 @@ namespace VideoProcessorTest
 			const P11Bytes used = ReadP11(w, *x.side, kSeqA, LetterboxRect());
 			Assert::AreEqual(p11Fills, x.side->Fills(VpSkeleton::kP11RegionBlockStats), L"the readers' P11 WAS the letterbox crop variant");
 			Assert::IsTrue(used.bands && used.bandTextures, L"the P11 the pulse read carries bands");
+			// R-B2-g (M3): the success notes carry the rect, the P11 block edge and the products' own notes.
+			const std::string prefix = CropPrefix(LetterboxRect(), used.block);
+			Assert::AreEqual(BlockEdge(), used.block, L"the P11 crop block edge is BlockSizeFor(h)");
+			Assert::AreEqual(prefix + used.note, p.mod.LastP11CropNote(), L"DetailPulse::LastP11CropNote = rect, block, the P11 note");
+			Assert::AreEqual(prefix + used.note + "; P12 crop: " + jnd.note, d.mod.LastCropProductNote(),
+				L"VpDebander::LastCropProductNote = rect, block, the P11 note; the P12 note");
+			Assert::IsTrue(p.mod.LastP11CropNote().find("rect-anchored lattice") != std::string::npos, L"the pulse note says the lattice");
+			// C4: the success note grammar (the status-line suffix's note), and no missing-bands fallback on a crop with bands.
+			Assert::IsTrue(NoteHasForm(p.mod.LastP11CropNote(), prefix, kBandsLead),
+				ExtendedRangeGpuProbe::ToWide("C4 pulse note form: " + p.mod.LastP11CropNote()).c_str());
+			Assert::IsTrue(d.mod.LastCropProductNote().compare(0, prefix.size() + std::strlen(kBandsLead), prefix + kBandsLead) == 0
+				&& d.mod.LastCropProductNote().find(std::string(kNoteTail) + "; P12 crop: ") != std::string::npos,
+				ExtendedRangeGpuProbe::ToWide("C4 debander note form: " + d.mod.LastCropProductNote()).c_str());
+			Assert::IsFalse(p.mod.LastP11CropBandsMissing(), L"C4: a crop with bands is not the pulse's missing-bands case");
+			Assert::IsFalse(d.mod.LastCropBandsMissing(), L"C4: a crop with bands is not the debander's missing-bands case");
 			ReadP11(w, *x.side, kSeqA, OddRect());
 			Assert::AreEqual(p11Fills + 1, x.side->Fills(VpSkeleton::kP11RegionBlockStats), L"control: another rect is a new P11 fill");
 
@@ -491,6 +617,12 @@ namespace VideoProcessorTest
 			q.Apply(w, *nb.side, a.luma, kSeqA, true);
 			Assert::AreEqual(0ull, q.mod.P11EnergyHits(), L"control: a P11 crop product without bands is not used by the pulse");
 			Assert::IsFalse(q.mod.LastP11EnergyFallback().empty(), L"control: that decline is visible");
+			// C4: the no-bands crop is the pulse's missing-bands case; its note is the missing-bands note of the same rect.
+			Assert::IsTrue(q.mod.LastP11CropBandsMissing(), L"C4 control: a P11 crop without bands sets LastP11CropBandsMissing");
+			Assert::IsTrue(NoteHasForm(q.mod.LastP11CropNote(), CropPrefix(LetterboxRect(), BlockEdge()), kNoBandsLead),
+				ExtendedRangeGpuProbe::ToWide("C4 control: the missing-bands note: " + q.mod.LastP11CropNote()).c_str());
+			Assert::IsTrue(q.mod.LastP11CropNote().find("rect-anchored lattice") == std::string::npos,
+				L"C4 control: the missing-bands note is not the success note");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(P12CropOnePoleContinuesOnTheSameRectAndResetsVisiblyOnARectChangeOrAGap)
@@ -661,6 +793,199 @@ namespace VideoProcessorTest
 			DebandRun du(w.gpu);
 			du.Apply(w, *x.side, LumaFrame(u.luma), kSeqPad);
 			Assert::IsTrue(lane.Total() >= 1, L"control: the uncropped debander asks the lane slot (the count is live)");
+			Assert::IsTrue(du.mod.LastCropProductNote().empty(), L"M3: an uncropped debander run has no crop note");
+			Assert::IsFalse(du.mod.LastCropBandsMissing(), L"C4: an uncropped debander run is not the missing-bands case");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(B2P10AndP11CropProductsAreTranslationInvariantAtOddOrigins)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(B2P10AndP11CropProductsAreTranslationInvariantAtOddOrigins)
+		{
+			// R-B2-b (+ the R-B2-a P11 half at 138 vs 128 with Bp = B). Each placement has its own fresh owners.
+			struct Case { int pw, ph, y0a, y0b, picH; };
+			const Case cases[] = { { kW, kH, kOddBar, kOddBar + 2, kH - 2 * kOddBar }, { kW, 768, 138, 128, 480 } };
+			World w;
+			Assert::IsTrue(w.Create(), L"WARP device");
+			LightRig light(w);
+			for (const Case& c : cases)
+			{
+				const std::wstring tag = L" [" + std::to_wstring(c.ph) + L" lines, origins " + std::to_wstring(c.y0a) + L" / "
+					+ std::to_wstring(c.y0b) + L"]";
+				Assert::IsTrue((c.y0a - c.y0b) % 2 == 0, (L"precondition: an even shift" + tag).c_str());
+				B2Placement a, b;
+				Place(w, a, c.pw, c.ph, c.y0a, c.picH, kSeqA);
+				Place(w, b, c.pw, c.ph, c.y0b, c.picH, kSeqA);
+				const int B = a.p10.B, Bp = RegionEvidence::BlockSizeFor(c.ph);
+				Assert::IsTrue(c.y0a % B != 0, (L"precondition: origin a is off the P10 plane lattice" + tag).c_str());
+				Assert::IsTrue(B % Bp == 0 && b.p10.B == B, (L"precondition: P10 B is a multiple of the P11 block edge" + tag).c_str());
+				// The P10 crop grid is the rect's: ceil(rectW / B) x ceil(rectH / B), for both placements.
+				for (const B2Placement* pl : { &a, &b })
+					Assert::IsTrue(pl->p10.bw == (c.pw + B - 1) / B && pl->p10.bh == (c.picH + B - 1) / B,
+						(L"P10 crop grid = ceil(rect / B)" + tag).c_str());
+				int blockDiffs = 0, strong = 0, pairs = 0;
+				for (int j = 0; j < a.p10.bh; ++j)
+					for (int i = 0; i < a.p10.bw; ++i)
+					{
+						for (int k = 0; k < 4; ++k)
+							blockDiffs += SameBits(a.p10.At(i, j)[k], b.p10.At(i, j)[k]) ? 0 : 1;
+						// Control (the input discriminates a misindex): neighbouring blocks differ in N by >= 2x.
+						const float n0 = a.p10.At(i, j)[0];
+						if (i + 1 < a.p10.bw)
+						{
+							const float n1 = a.p10.At(i + 1, j)[0];
+							++pairs;
+							strong += (std::max)(n0, n1) >= 2.0f * (std::min)(n0, n1) ? 1 : 0;
+						}
+						if (j + 1 < a.p10.bh)
+						{
+							const float n1 = a.p10.At(i, j + 1)[0];
+							++pairs;
+							strong += (std::max)(n0, n1) >= 2.0f * (std::min)(n0, n1) ? 1 : 0;
+						}
+					}
+				Assert::AreEqual(0, blockDiffs, (L"P10 crop blocks equal (all four channels, 0 ULP)" + tag).c_str());
+				Assert::IsTrue(pairs > 0 && 4 * strong >= pairs, (L"control: neighbouring P10 blocks differ in N by >= 2x on >= 1/4 of the pairs" + tag).c_str());
+				// P11 crop: same grid, same re_s2 bytes, same re_s4.w, bands on every cell, the same lattice note.
+				Assert::IsTrue(a.p11.gw == b.p11.gw && a.p11.gh == b.p11.gh && a.p11.gh == (c.picH + Bp - 1) / Bp,
+					(L"P11 crop grid = ceil(rect / Bp)" + tag).c_str());
+				Assert::IsTrue(a.p11.s2 == b.p11.s2, (L"P11 crop re_s2 equal (0 ULP)" + tag).c_str());
+				int s4wDiffs = 0;
+				for (size_t k = 3; k < a.p11.s4.size(); k += 4)
+					s4wDiffs += SameBits(a.p11.s4[k], b.p11.s4[k]) ? 0 : 1;
+				Assert::AreEqual(0, s4wDiffs, (L"P11 crop re_s4.w equal (0 ULP)" + tag).c_str());
+				for (const B2Placement* pl : { &a, &b })
+				{
+					Assert::IsTrue(pl->p11.bands && pl->p11.bandTextures, ExtendedRangeGpuProbe::ToWide("bands: " + pl->p11.note).c_str());
+					Assert::AreEqual(0, pl->p11.NoBandCells(), (L"re_s4.w carries the band on every cell" + tag).c_str());
+					Assert::IsTrue(pl->p11.note.find("rect-anchored lattice, P10 edge " + std::to_string(B) + ")") != std::string::npos,
+						ExtendedRangeGpuProbe::ToWide("the note says the lattice and the P10 edge: " + pl->p11.note).c_str());
+				}
+				Assert::AreEqual(a.p11.note, b.p11.note, (L"the same note at both origins" + tag).c_str());
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(B2P11CropBandsAreTheNestedP10CropBlocksOfTheSameRect)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(B2P11CropBandsAreTheNestedP10CropBlocksOfTheSameRect)
+		{
+			// R-B2-c: re_s2.xyz / re_s4.w of P11 crop cell blk == P10 crop block (blk * Bp) / B, swizzled .zwyx: (e1, e2, e3, N) of
+			// the texel (N, e3, e1, e2). The 768-line case has Bp == B (a direct read), the 128-line odd origin Bp = 8, B = 16.
+			struct Case { int pw, ph, y0, picH; };
+			const Case cases[] = { { kW, kH, kOddBar, kH - 2 * kOddBar }, { kW, 768, 138, 480 } };
+			World w;
+			Assert::IsTrue(w.Create(), L"WARP device");
+			LightRig light(w);
+			for (const Case& c : cases)
+			{
+				const std::wstring tag = L" [" + std::to_wstring(c.ph) + L" lines, origin " + std::to_wstring(c.y0) + L"]";
+				B2Placement a;
+				Place(w, a, c.pw, c.ph, c.y0, c.picH, kSeqA);
+				const int B = a.p10.B, Bp = a.p11.block;
+				Assert::AreEqual(RegionEvidence::BlockSizeFor(c.ph), Bp, (L"the P11 block edge" + tag).c_str());
+				Assert::IsTrue(B % Bp == 0, (L"precondition: nested lattices" + tag).c_str());
+				Assert::IsTrue(a.p11.bands, ExtendedRangeGpuProbe::ToWide("bands: " + a.p11.note).c_str());
+				const std::vector<float> s2 = FloatsOf(a.p11.s2);
+				Assert::AreEqual(a.p11.s4.size(), s2.size(), L"re_s2 is rgba32f on the P11 grid");
+				int wrong = 0, shiftedWrong = 0, shiftedCells = 0;
+				for (int by = 0; by < a.p11.gh; ++by)
+					for (int bx = 0; bx < a.p11.gw; ++bx)
+					{
+						const size_t cell = (static_cast<size_t>(by) * a.p11.gw + bx) * 4u;
+						const int i = (std::min)((bx * Bp) / B, a.p10.bw - 1), j = (std::min)((by * Bp) / B, a.p10.bh - 1);
+						const float* q = a.p10.At(i, j);
+						const bool same = SameBits(s2[cell + 0], q[2]) && SameBits(s2[cell + 1], q[3]) && SameBits(s2[cell + 2], q[1])
+							&& SameBits(a.p11.s4[cell + 3], q[0]);
+						wrong += same ? 0 : 1;
+						// Negative control: the next P10 block row (a one-block misindex) does not match.
+						if (j + 1 < a.p10.bh)
+						{
+							const float* n = a.p10.At(i, j + 1);
+							++shiftedCells;
+							shiftedWrong += SameBits(s2[cell + 0], n[2]) && SameBits(a.p11.s4[cell + 3], n[0]) ? 0 : 1;
+						}
+					}
+				Assert::AreEqual(0, wrong, (L"each P11 crop cell is the .zwyx copy of P10 crop block (blk * Bp) / B (0 ULP)" + tag).c_str());
+				Assert::IsTrue(shiftedCells > 0 && 2 * shiftedWrong > shiftedCells,
+					(L"control: the neighbouring P10 block row does not match most cells (a misindex is visible)" + tag).c_str());
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(B2M3EntranceEngagesTheDebandersCropIdOnlyWhenBandsAreMissing)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(B2M3EntranceEngagesTheDebandersCropIdOnlyWhenBandsAreMissing)
+		{
+			// R-B2-g (M3, host level; C4 engage rule): "product.debander.crop" is a fallback ONLY for a crop product read without
+			// grain-split bands. (a) An ordinary letterboxed frame with bands: success note, the .crop id is NOT engaged.
+			// (b) The same frame with no P10 owner (P11 crop without bands): LastCropBandsMissing, the .crop id is engaged with
+			// FallbackCatalog::ProductFallback's reason (catalogue text + the missing-bands note). (c) Uncropped: not engaged.
+			// (d) A decline (no crop products at all): the parent "product.debander" is engaged and the .crop id is not.
+			World w;
+			Assert::IsTrue(w.Create(), L"WARP device");
+			LightRig light(w);
+			RegionSide x;
+			x.Init(w);
+			x.side->ServeEdgeMap();
+			x.side->ServeBandMemo();
+			const FrameTex& a = w.Frame(kSeqA, Bars::Flat);
+			x.side->Offer(a);
+			const std::string prefix = CropPrefix(LetterboxRect(), BlockEdge());
+			{
+				RecordingEntranceHost host(w.gpu, w.dispatch);
+				DebandSegment ds;
+				RunEntrance(w, host, ds, *x.side, Letterboxed(a.luma), kSeqA);
+				const std::string note = ds.debander.LastCropProductNote();
+				Assert::IsTrue(note.find("rect-anchored lattice") != std::string::npos, ExtendedRangeGpuProbe::ToWide("the crop note: " + note).c_str());
+				Assert::IsTrue(note.compare(0, prefix.size() + std::strlen(kBandsLead), prefix + kBandsLead) == 0,
+					ExtendedRangeGpuProbe::ToWide("C4 success note form: " + note).c_str());
+				Assert::IsFalse(ds.debander.LastCropBandsMissing(), L"bands: not the missing-bands case");
+				Assert::IsFalse(host.Engaged("product.debander.crop"), L"bands: an ordinary letterboxed frame does not engage product.debander.crop");
+			}
+			{
+				RegionSide nb;
+				nb.Init(w, false);   // P11 / P12 crop owners without the P10 owner: the P11 crop product has bands == false
+				nb.side->ServeEdgeMap();
+				nb.side->ServeBandMemo();
+				nb.side->Offer(a);
+				RecordingEntranceHost host(w.gpu, w.dispatch);
+				DebandSegment ds;
+				RunEntrance(w, host, ds, *nb.side, Letterboxed(a.luma), kSeqA);
+				Assert::IsTrue(ds.debander.LastCropBandsMissing(), L"no bands: LastCropBandsMissing");
+				const std::string note = ds.debander.LastCropProductNote();
+				Assert::IsTrue(note.compare(0, prefix.size() + std::strlen(kNoBandsLead), prefix + kNoBandsLead) == 0
+					&& note.find(kNoteTail) != std::string::npos,
+					ExtendedRangeGpuProbe::ToWide("C4 missing-bands note form: " + note).c_str());
+				const RecordingEntranceHost::Call* crop = host.Last("product.debander.crop");
+				Assert::IsTrue(crop != nullptr && crop->engaged, L"no bands: product.debander.crop is engaged");
+				const FallbackCatalog::Decision expect = FallbackCatalog::ProductFallback("product.debander.crop", note);
+				Assert::AreEqual(expect.reason, crop->text, L"the entry is the catalogue text + the debander's crop note");
+				const std::string lead = "debander reads a crop product without grain-split bands for the active picture: " + prefix + kNoBandsLead;
+				Assert::IsTrue(crop->text.compare(0, lead.size(), lead) == 0,
+					ExtendedRangeGpuProbe::ToWide("the catalogue sentence + the missing-bands note lead: " + crop->text).c_str());
+			}
+			{
+				const FrameTex& u = w.Frame(kSeqPad, Bars::Flat);
+				x.side->Offer(u);
+				RecordingEntranceHost host(w.gpu, w.dispatch);
+				DebandSegment ds;
+				RunEntrance(w, host, ds, *x.side, LumaFrame(u.luma), kSeqPad);
+				Assert::IsTrue(ds.debander.LastCropProductNote().empty(), L"uncropped: no crop note");
+				Assert::IsFalse(ds.debander.LastCropBandsMissing(), L"uncropped: not the missing-bands case");
+				Assert::IsFalse(host.Engaged("product.debander.crop"), L"uncropped: product.debander.crop is not engaged");
+			}
+			{
+				Side& bare = w.AddSide();   // P13 only: no P10, no P11 / P12 crop owner
+				bare.Offer(a);
+				RecordingEntranceHost host(w.gpu, w.dispatch);
+				DebandSegment ds;
+				RunEntrance(w, host, ds, bare, Letterboxed(a.luma), kSeqA);
+				Assert::IsTrue(host.Engaged("product.debander"), L"decline: the parent product.debander is engaged (private path)");
+				Assert::IsFalse(host.Engaged("product.debander.crop"), L"decline: product.debander.crop is not engaged");
+				Assert::IsTrue(ds.debander.LastCropProductNote().empty(), L"decline: no crop note");
+				Assert::IsFalse(ds.debander.LastCropBandsMissing(), L"decline: no crop product read, not the missing-bands case");
+			}
 		}
 	};
 }

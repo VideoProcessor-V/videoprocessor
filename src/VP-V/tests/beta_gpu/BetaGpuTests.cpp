@@ -5672,8 +5672,10 @@ void RunBetaCameraAccuracy()
 	}
 	std::vector<std::string> skipped;
 	const std::vector<CamScene> scenes = Scenes(rateScale, skipped);
+	// A scene the configured run cannot hold (VP_TEST_CAMERA_ACCURACY_FRAMES / _SIZE are the operator's opt-in run shape) is
+	// not run: the named marker SKIP-OPT-IN (tools/skip_markers.json) lists it as not run; free "SKIPPED" text fails the gate.
 	for (const std::string& s : skipped)
-		std::cout << "Beta camera accuracy: SKIPPED " << s << "\n";
+		std::cout << "SKIP-OPT-IN BetaCameraAccuracy: scene " << s << "\n";
 	std::vector<size_t> sceneOrder;
 	for (size_t i = 0; i < scenes.size(); ++i)
 		sceneOrder.push_back(scenes.size() - 1 - i);

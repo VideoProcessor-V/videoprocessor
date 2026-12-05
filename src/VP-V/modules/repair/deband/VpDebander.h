@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include <VP-V/modules/repair/RepairStackOrder.h>
@@ -14,7 +16,9 @@ namespace VpSkeleton { class SkeletonMemo; }
 
 // Stage 12 §2b / §2d (owner 2026-10-15): VP's HDR-safe debander in signal domain (fixed
 // sample ring, no added grain, optional vector-informed weight hold, spatial grain guard or
-// low-band grain split via kBandMemo with visible BandMemo::GlslOf fallback).
+// grain split on the SHARED products only: P10 / P10c or kBandMemo for the low band, P11 for the tensor). CF-D A (owner 11-29): the
+// module has no private grain split and no private tensor; a plane without the shared products is returned unchanged and the reason
+// is shown (GrainProductsMissingReason, FallbackCatalog "deband.grain_products_missing").
 namespace VpDebander
 {
 	struct Params
@@ -86,12 +90,9 @@ namespace VpDebander
 		{
 			return (slot >= 0 && slot < kSlots && plane >= 0 && plane < PL_MAX_PLANES) ? guard[slot][plane] : nullptr;
 		}
-		// Fallback coarse tensor texture (allocated only when !useP11) and private low-band texture (allocated only when P10/kBandMemo absent).
-		pl_tex SplitTensorTextureForTest(int slot, int plane) const {
-			return (slot >= 0 && slot < kSlots && plane >= 0 && plane < PL_MAX_PLANES) ? splitTensor[slot][plane] : nullptr;
-		} pl_tex SplitLowTextureForTest(int slot, int plane) const {
-			return (slot >= 0 && slot < kSlots && plane >= 0 && plane < PL_MAX_PLANES) ? splitLow[slot][plane] : nullptr;
-		}
+		// CF-D A: non-empty while the last Apply returned a plane UNCHANGED because the shared grain products ((P10 | P10c | kBandMemo)
+		// AND P11) were missing; the first such plane's reason. Empty after an Apply that served every plane (and after Release).
+		const std::string& GrainProductsMissingReason() const { return lastGrainProductsMissing; }
 		const std::string& LastError() const { return error; }
 		const std::string& LastFailureError() const { return lastFailureError; }
 		// R1-W1-RES (doc 72 item 2): the debander is the FALLBACK LAYER under temporal detail (order TD -> deband -> CR). Its read path
@@ -120,6 +121,10 @@ namespace VpDebander
 		unsigned long long JndHits() const;
 		unsigned long long JndFallbacks() const;
 		const std::string& LastJndFallback() const;
+		// M3: non-empty when the last frame read the shared P11 / P12 CROP products of the active picture (the success line).
+		const std::string& LastCropProductNote() const;
+		const std::string& LastRgbLumaNote() const;   // a one-plane RGB frame: the luma-equivalent Y' the shared P11 / P12 were measured on (CF-D D3)
+		bool LastCropBandsMissing() const;   // the crop product has no grain-split bands (engages product.debander.crop)
 		unsigned long long EdgeMapHits() const;
 		unsigned long long EdgeMapFallbacks() const;
 		const std::string& LastEdgeMapFallback() const;
@@ -132,21 +137,16 @@ namespace VpDebander
 		pl_tex weight[2][PL_MAX_PLANES] = {};   // blur weights (slot 0): this source frame's and the previous one's
 		pl_tex weightDummy = nullptr;           // 1x1 r32f sink bound on non-main slots (reuses the compiled shader, no cold compile)
 		pl_tex guard[kSlots][PL_MAX_PLANES] = {};   // grainGuard: the spatial grain share per 16x16 block
-		pl_tex splitHalf[kSlots][PL_MAX_PLANES] = {}, splitTmp[kSlots][PL_MAX_PLANES] = {};
-		pl_tex splitLow[kSlots][PL_MAX_PLANES] = {}, splitTensor[kSlots][PL_MAX_PLANES] = {};
-		bool SplitLowBand(pl_gpu gpu, pl_dispatch dispatch, pl_tex in, int slot, int plane, double scale,
-			const float activeRect[4], pl_tex acquiredLow, pl_tex& splitLowOut);
 		bool ApplyImpl(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const Params& params, pl_frame& out, int slot);
 		bool lastApplyFailed = false;
 		int curIndex = 0;                        // weight[curIndex] = weightSequence's
 		bool prevValid = false;                  // weight[1 - curIndex] = weightSequence - 1's
 		uint64_t weightSequence = 0;
 		int weightW[PL_MAX_PLANES] = {}, weightH[PL_MAX_PLANES] = {};
-		std::string error, lastFailureError, lastBandMemoFallback, lastGrainGuardFallback, lastJndFallback, lastEdgeMapFallback, headerScratch;
-		std::string cachedBandWeights[PL_MAX_PLANES];
+		std::string error, lastFailureError, lastBandMemoFallback, lastGrainGuardFallback, lastJndFallback, lastCropNote, lastEdgeMapFallback, headerScratch;
+		std::string lastGrainProductsMissing, lastRgbLumaNote;
+		bool lastCropBandsMissing = false;
 		std::vector<pl_shader_desc> descScratch;
-		double cachedBandScale[PL_MAX_PLANES] = { -1.0, -1.0, -1.0, -1.0 };
-		int cachedBandRadius[PL_MAX_PLANES] = {};
 		TdProducts::ReadResult tdRead;
 		unsigned long long failures = 0, held = 0, bandMemoHits = 0, bandMemoFallbacks = 0;
 		unsigned long long grainGuardHits = 0, grainGuardFallbacks = 0, jndHits = 0, jndFallbacks = 0;

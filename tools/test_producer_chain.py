@@ -459,9 +459,11 @@ BASE_EXCEPTION_KEYS = frozenset([
     ("kSourceGeometry", "kP5MonitorTiles", "N"),
 ])
 # The five bypass signatures the spec pins verbatim (P4->P7, P2->P7, P3->P8, P7->P9, P7->P8), exactly as at 6d216ca55.
+# P-NVOF-SPLIT (owner decision 2026-12-05, reviewer R7 B1): the two P2 read signatures (P2->P7, P2->P3) are no longer pinned
+# verbatim: the camera stream adds CameraFlowOf / CameraSeedFieldOf, so blue WIDENS them. They are held by P2_READ_CALLS below
+# instead (every P2 read shape must still match: widening allowed, narrowing or deleting is not).
 PINNED_BYPASS = (
     {"input": "kP4SourceStats", "products": ["kP7CameraFit"], "regex": "\\bReadScene\\(", "kind": "outside-acquire"},
-    {"input": "kP2VectorPair", "products": ["kP7CameraFit"], "regex": "\\b(FlowOf|SeedFieldOf)\\(", "kind": "outside-acquire"},
     {"input": "kP3AnalysisField", "products": ["kP8CameraLabels"], "regex": "\\bFieldOf\\(", "kind": "outside-acquire"},
     {"input": "kP7CameraFit", "products": ["kP9CameraSmoothed"], "regex": "\\bm_pool->Get\\(", "kind": "outside-acquire"},
     {"input": "kP7CameraFit", "products": ["kP8CameraLabels"], "regex": "\\bm_link\\.CausalRecord\\(", "kind": "partial"},
@@ -470,8 +472,23 @@ PINNED_BYPASS = (
 OTHER_BASE_BYPASS = (
     {"input": "kP1HalfLuma", "products": ["kP2VectorPair"], "regex": "\\b(HalfLuma8|LumaAtTarget)\\(", "kind": "recompute"},
     {"input": "kP1HalfLuma", "products": ["kP2mMatcherPair", "kP3AnalysisField"], "regex": "\\b(Downsample|Pyramid)\\(", "kind": "recompute"},
-    {"input": "kP2VectorPair", "products": ["kP3AnalysisField"], "regex": "\\b(FlowOf|SeedFieldOf)\\(", "kind": "outside-acquire"},
 )
+# Every P2 read call shape a consumer can use outside Acquire: the shared stream (FlowOf / SeedFieldOf) and, since P-NVOF-SPLIT,
+# the camera stream (CameraFlowOf / CameraSeedFieldOf). Each consumer's P2 bypass signature must match all of them.
+P2_READ_CALLS = ("engine.FlowOf(seq, v)", "engine->SeedFieldOf(seq, sf)", "engine.CameraFlowOf(seq, v)",
+                 "engine->CameraSeedFieldOf(seq, sf)")
+# ... and must not turn into a match-anything (a name that merely contains the shape is not a P2 read).
+P2_NOT_READS = ("FlowOfLease(seq)", "MySeedFieldOfThing(seq)")
+
+
+def p2_bypass_gaps(cmap, product):
+    """The P2 read call shapes NOT caught by `product`'s P2 outside-acquire bypass (all of them when the entry is missing)."""
+    for b in cmap.get("bypass", []):
+        if b.get("input") == "kP2VectorPair" and product in b.get("products", []) and b.get("kind") == "outside-acquire" \
+                and "files" not in b:
+            return [c for c in P2_READ_CALLS if not re.search(b["regex"], c)] + \
+                   [c for c in P2_NOT_READS if re.search(b["regex"], c)]
+    return list(P2_READ_CALLS)
 # One ProductFlags entry: { product, input, FlagKind::<kind>, "item", "note" ["note continued" ...] } (comments stripped).
 FLAG_ENTRY_RE = r'\{\s*%s\s*,\s*%s\s*,\s*FlagKind::%s\s*,\s*"[^"]+"\s*,\s*(?:"[^"]*"\s*)+\}'
 
@@ -560,6 +577,22 @@ class CameraAcquireRepoTests(unittest.TestCase):
                 b["regex"] = "\\bReadSceneGroup\\("
         self.assertEqual(len(missing_bypass(loose, PINNED_BYPASS)), 2)
 
+    def test_p2_bypass_catches_both_streams(self):
+        # P-NVOF-SPLIT (R7 B1): the P2 signatures of P7 and P3 catch every P2 read shape, the camera stream's included.
+        # Fails at base: "\\b(FlowOf|SeedFieldOf)\\(" has no word boundary inside "CameraFlowOf(" / "CameraSeedFieldOf(".
+        cmap = load_map()
+        for product in ("kP7CameraFit", "kP3AnalysisField"):
+            self.assertEqual(p2_bypass_gaps(cmap, product), [], product + ": a P2 read shape escapes its bypass signature")
+        # Negative controls: the base (narrow) signature misses exactly the camera calls; a deleted entry misses every call.
+        narrow = json.loads(json.dumps(cmap))
+        for b in narrow["bypass"]:
+            if b["input"] == "kP2VectorPair":
+                b["regex"] = "\\b(FlowOf|SeedFieldOf)\\("
+        self.assertEqual(p2_bypass_gaps(narrow, "kP7CameraFit"), ["engine.CameraFlowOf(seq, v)", "engine->CameraSeedFieldOf(seq, sf)"])
+        gone = json.loads(json.dumps(cmap))
+        gone["bypass"] = [b for b in gone["bypass"] if b["input"] != "kP2VectorPair"]
+        self.assertEqual(p2_bypass_gaps(gone, "kP3AnalysisField"), list(P2_READ_CALLS))
+
     def test_no_new_exceptions(self):
         data = json.loads(read_repo(PC.EXC_REL))
         self.assertEqual(new_exception_keys(data.get("exceptions", [])), set(),
@@ -608,6 +641,25 @@ class CameraAcquireDetectorControls(unittest.TestCase):
         root = real_tree_with_modules(files_text)
         self.dirs.append(root)
         return PC.build(root)
+
+    def test_camera_stream_read_outside_acquire_is_X(self):
+        # P-NVOF-SPLIT (reviewer R7 B1): a CameraFlowOf( / CameraSeedFieldOf( read in a P2 consumer's files (P7 the camera fit, P3
+        # the analysis field) is a read outside Acquire, classified X like FlowOf / SeedFieldOf.
+        # Fails at base: the map's "\\b(FlowOf|SeedFieldOf)\\(" does not match inside "CameraFlowOf(" (no word boundary), so the
+        # edge is R / N, never X.
+        cmap = load_map()
+        for product in ("kP7CameraFit", "kP3AnalysisField"):
+            files = list(cmap["products"][product]["files"])
+            files += cmap.get("edges", {}).get(product + "<-kP2VectorPair", {}).get("files", [])
+            self.assertTrue(files, "the map names %s's producer files" % product)
+            for call in ("CameraFlowOf(seq, v)", "CameraSeedFieldOf(seq, sf)"):
+                code = "bool Take(const IVectorEngine& engine, uint64_t seq, FlowView& v, SeedField& sf) {\n    return engine.%s;\n}\n" % call
+                e = edge(self.doc_with({f: code for f in files}), product, "kP2VectorPair")
+                self.assertEqual(e["status"], "X", (product, call, e))
+                self.assertEqual(e["kind"], "outside-acquire")
+            # Negative control: the same files without the camera call are not X (the X above is the call, not the fixture).
+            clean = "bool Take(uint64_t seq) {\n    return seq != 0;\n}\n"
+            self.assertNotEqual(edge(self.doc_with({f: clean for f in files}), product, "kP2VectorPair")["status"], "X", product)
 
     def test_pool_read_in_p9_file_is_X(self):
         files = load_map()["products"]["kP9CameraSmoothed"]["files"]

@@ -3,7 +3,8 @@
 #
 # P-BILL identity matrix red contract (Windows PowerShell 5.1, CPU only, no build, no GPU):
 # tools/run_original_pathway_matrix.ps1 -EvaluateTrx <trx> [-BaselineRendererDll <dll>] judges a finished run offline.
-# Requested tests: OriginalPathwayFullMatrixIdentityVsBill and OriginalPathwayExtendedBillIdentity, plus
+# Requested tests: OriginalPathwayFullMatrixIdentityVsBill, OriginalPathwayExtendedBillIdentity and
+# OriginalPathwayMotionCadenceBillIdentity (P-BILL-3), plus
 # BaselineMatrixIdentityVsPreRegraft only when -BaselineRendererDll is given. Exit 1 unless the executed count equals
 # the requested count and is > 0, every outcome is Passed, no StdOut has a SKIP- line, and each requested test emitted
 # exactly one "MATRIX-RESULT <test> identity_cases=<N> identical=<N>" line with N > 0 (identical == identity_cases).
@@ -39,6 +40,7 @@ function Check([bool]$Condition, [string]$What) {
 
 $full = 'OriginalPathwayFullMatrixIdentityVsBill'
 $ext = 'OriginalPathwayExtendedBillIdentity'
+$mc = 'OriginalPathwayMotionCadenceBillIdentity'
 $baseTest = 'BaselineMatrixIdentityVsPreRegraft'
 function Out-Matrix([string]$Test, [int]$Cases, [int]$Identical, [int]$OnScreen = 1, [int]$Live = 3) {
     return "== [SDR] 01 SDR V210 23.976: ours(original)=ab12 bill=ab12`nMATRIX-RESULT $Test identity_cases=$Cases identical=$Identical`n" +
@@ -64,35 +66,44 @@ try {
     Check (Test-Path -LiteralPath $runner -PathType Leaf) 'tools/run_original_pathway_matrix.ps1 exists'
     $cleanFull = Res $full (Out-Matrix $full 11 11)
     $cleanExt = Res $ext ((Out-Matrix $ext 3 3) + (Out-BillShaders))
+    $cleanMc = Res $mc (Out-Matrix $mc 4 4)
     $cases = @(
-        @{ Name = 'clean'; Want = 0; Results = @($cleanFull, $cleanExt) },
+        @{ Name = 'clean'; Want = 0; Results = @($cleanFull, $cleanExt, $cleanMc) },
         @{ Name = 'a SKIP-NO-HARDWARE line'; Want = 1; Results = @(
-                $cleanFull, (Res $ext ("SKIP-NO-HARDWARE ${ext}: VP_TEST_GPU is not hardware`n" + (Out-Matrix $ext 3 3) + (Out-BillShaders)))) },
+                $cleanFull, (Res $ext ("SKIP-NO-HARDWARE ${ext}: VP_TEST_GPU is not hardware`n" + (Out-Matrix $ext 3 3) + (Out-BillShaders))), $cleanMc) },
         @{ Name = 'a SKIP-NO-BASELINE line'; Want = 1; Results = @(
-                (Res $full ("SKIP-NO-BASELINE ${full}: VP_TEST_BILL_RENDERER_DLL not set`n" + (Out-Matrix $full 11 11))), $cleanExt) },
+                (Res $full ("SKIP-NO-BASELINE ${full}: VP_TEST_BILL_RENDERER_DLL not set`n" + (Out-Matrix $full 11 11))), $cleanExt, $cleanMc) },
         @{ Name = 'a SKIP-NO-GPU line'; Want = 1; Results = @(
-                (Res $full ((Out-Matrix $full 11 11) + "SKIP-NO-GPU ${full}: VP_TEST_GPU is not hardware`n")), $cleanExt) },
+                (Res $full ((Out-Matrix $full 11 11) + "SKIP-NO-GPU ${full}: VP_TEST_GPU is not hardware`n")), $cleanExt, $cleanMc) },
         @{ Name = 'a missing MATRIX-RESULT'; Want = 1; Results = @(
-                $cleanFull, (Res $ext "== M-5a unattached direct-DLL SDR V210: ours(unattached)=ab12, bill=ab12`n")) },
-        @{ Name = 'N=0'; Want = 1; Results = @($cleanFull, (Res $ext ((Out-Matrix $ext 0 0) + (Out-BillShaders)))) },
-        @{ Name = 'identical < N'; Want = 1; Results = @((Res $full (Out-Matrix $full 11 10)), $cleanExt) },
-        @{ Name = 'count mismatch (one of two ran)'; Want = 1; Results = @($cleanFull) },
+                $cleanFull, (Res $ext "== M-5a unattached direct-DLL SDR V210: ours(unattached)=ab12, bill=ab12`n"), $cleanMc) },
+        @{ Name = 'N=0'; Want = 1; Results = @($cleanFull, (Res $ext ((Out-Matrix $ext 0 0) + (Out-BillShaders))), $cleanMc) },
+        @{ Name = 'identical < N'; Want = 1; Results = @((Res $full (Out-Matrix $full 11 10)), $cleanExt, $cleanMc) },
+        @{ Name = 'count mismatch (one of three ran)'; Want = 1; Results = @($cleanFull) },
+        @{ Name = 'the motion-cadence test did not run (two of three)'; Want = 1; Results = @($cleanFull, $cleanExt) },
+        @{ Name = 'a missing motion-cadence MATRIX-RESULT'; Want = 1; Results = @(
+                $cleanFull, $cleanExt, (Res $mc "== motion-cadence smooth SDR V210 23.976 moving: ours(original)=ab12, bill=ab12`n")) },
+        @{ Name = 'motion-cadence identical < N'; Want = 1; Results = @($cleanFull, $cleanExt, (Res $mc (Out-Matrix $mc 4 3))) },
+        @{ Name = 'a SKIP-NO-HARDWARE line in motion-cadence'; Want = 1; Results = @(
+                $cleanFull, $cleanExt, (Res $mc ("SKIP-NO-HARDWARE ${mc}: VP_TEST_GPU is not hardware`n" + (Out-Matrix $mc 4 4)))) },
         @{ Name = 'zero tests'; Want = 1; Results = @() },
-        @{ Name = 'a Failed outcome'; Want = 1; Results = @($cleanFull, (Res $ext ((Out-Matrix $ext 3 3) + (Out-BillShaders)) 'Failed')) },
-        @{ Name = 'a NotExecuted outcome'; Want = 1; Results = @($cleanFull, (Res $ext '' 'NotExecuted')) },
-        @{ Name = 'MATRIX-RESULT names the other test'; Want = 1; Results = @($cleanFull, (Res $ext (Out-Matrix $full 11 11))) },
+        @{ Name = 'a Failed outcome'; Want = 1; Results = @($cleanFull, (Res $ext ((Out-Matrix $ext 3 3) + (Out-BillShaders)) 'Failed'), $cleanMc) },
+        @{ Name = 'a NotExecuted outcome'; Want = 1; Results = @($cleanFull, (Res $ext '' 'NotExecuted'), $cleanMc) },
+        @{ Name = 'MATRIX-RESULT names the other test'; Want = 1; Results = @($cleanFull, (Res $ext (Out-Matrix $full 11 11)), $cleanMc) },
         @{ Name = 'two MATRIX-RESULT lines for one test'; Want = 1; Results = @(
-                $cleanFull, (Res $ext ((Out-Matrix $ext 3 3) + (Out-Matrix $ext 4 4) + (Out-BillShaders)))) },
-        @{ Name = 'a third, unrequested test ran'; Want = 1; Results = @($cleanFull, $cleanExt, (Res $baseTest (Out-Matrix $baseTest 11 11))) },
+                $cleanFull, (Res $ext ((Out-Matrix $ext 3 3) + (Out-Matrix $ext 4 4) + (Out-BillShaders))), $cleanMc) },
+        @{ Name = 'a fourth, unrequested test ran'; Want = 1; Results = @($cleanFull, $cleanExt, $cleanMc, (Res $baseTest (Out-Matrix $baseTest 11 11))) },
         # SW-HARNESS item 8: Bill's shaders\ case.
-        @{ Name = 'no MATRIX-BILL-SHADERS line'; Want = 1; Results = @($cleanFull, (Res $ext (Out-Matrix $ext 3 3))) },
-        @{ Name = 'MATRIX-BILL-SHADERS staged=0'; Want = 1; Results = @($cleanFull, (Res $ext ((Out-Matrix $ext 3 3) + (Out-BillShaders 0 0)))) },
-        @{ Name = 'MATRIX-BILL-SHADERS identical=0'; Want = 1; Results = @($cleanFull, (Res $ext ((Out-Matrix $ext 3 3) + (Out-BillShaders 1 0)))) },
+        @{ Name = 'no MATRIX-BILL-SHADERS line'; Want = 1; Results = @($cleanFull, (Res $ext (Out-Matrix $ext 3 3)), $cleanMc) },
+        @{ Name = 'MATRIX-BILL-SHADERS staged=0'; Want = 1; Results = @($cleanFull, (Res $ext ((Out-Matrix $ext 3 3) + (Out-BillShaders 0 0))), $cleanMc) },
+        @{ Name = 'MATRIX-BILL-SHADERS identical=0'; Want = 1; Results = @($cleanFull, (Res $ext ((Out-Matrix $ext 3 3) + (Out-BillShaders 1 0))), $cleanMc) },
         @{ Name = 'two MATRIX-BILL-SHADERS lines'; Want = 1; Results = @(
-                $cleanFull, (Res $ext ((Out-Matrix $ext 3 3) + (Out-BillShaders) + (Out-BillShaders)))) },
-        # SW-HARNESS item 9: presentation evidence.
+                $cleanFull, (Res $ext ((Out-Matrix $ext 3 3) + (Out-BillShaders) + (Out-BillShaders))), $cleanMc) },
+        # SW-HARNESS item 9: presentation evidence (the motion-cadence test too).
         @{ Name = 'no MATRIX-PRESENTATION line'; Want = 1; Results = @(
-                (Res $full "MATRIX-RESULT $full identity_cases=11 identical=11`n"), $cleanExt) }
+                (Res $full "MATRIX-RESULT $full identity_cases=11 identical=11`n"), $cleanExt, $cleanMc) },
+        @{ Name = 'no motion-cadence MATRIX-PRESENTATION line'; Want = 1; Results = @(
+                $cleanFull, $cleanExt, (Res $mc "MATRIX-RESULT $mc identity_cases=4 identical=4`n")) }
     )
     foreach ($c in $cases) {
         $trx = New-VpFixtureTrx -Path (Join-Path $base ('matrix-' + ($c.Name -replace '[^A-Za-z0-9]', '-') + '.trx')) -Results $c.Results
@@ -105,8 +116,9 @@ try {
     # (off-screen) TRX without any on-screen evidence.
     $offFull = Res $full (Out-Matrix $full 11 11 0 0)
     $offExt = Res $ext ((Out-Matrix $ext 3 3 0 0) + (Out-BillShaders))
-    $offTrx = New-VpFixtureTrx -Path (Join-Path $base 'matrix-offscreen.trx') -Results @($offFull, $offExt)
-    $onTrx = New-VpFixtureTrx -Path (Join-Path $base 'matrix-onscreen.trx') -Results @($cleanFull, $cleanExt)
+    $offMc = Res $mc (Out-Matrix $mc 4 4 0 0)
+    $offTrx = New-VpFixtureTrx -Path (Join-Path $base 'matrix-offscreen.trx') -Results @($offFull, $offExt, $offMc)
+    $onTrx = New-VpFixtureTrx -Path (Join-Path $base 'matrix-onscreen.trx') -Results @($cleanFull, $cleanExt, $cleanMc)
     $rec = Next-RecordArgs
     $r = Invoke-VpRunnerEvaluate -Script $runner -ArgumentText "-EvaluateTrx '$offTrx' $($rec.Text)"
     Check ($r.Code -eq 1 -and $r.Text -match 'no on-screen matrix run record') `
@@ -120,19 +132,19 @@ try {
     Check ($r.Code -eq 1) "another tip's record does not count (got $($r.Code)) $($r.Text.Trim())"
 
     $noLive = New-VpFixtureTrx -Path (Join-Path $base 'matrix-onscreen-nolive.trx') -Results @(
-        (Res $full (Out-Matrix $full 11 11 1 0)), (Res $ext ((Out-Matrix $ext 3 3 1 0) + (Out-BillShaders))))
+        (Res $full (Out-Matrix $full 11 11 1 0)), (Res $ext ((Out-Matrix $ext 3 3 1 0) + (Out-BillShaders))), (Res $mc (Out-Matrix $mc 4 4 1 0)))
     $rec = Next-RecordArgs
     $r = Invoke-VpRunnerEvaluate -Script $runner -ArgumentText "-EvaluateTrx '$noLive' $($rec.Text)"
     Check ($r.Code -eq 1) "on screen without one live present is not a record (got $($r.Code))"
     Check (-not (Test-Path -LiteralPath (Join-Path $rec.Dir "$tip.onscreen"))) 'no record without a live present'
 
-    $mixed = New-VpFixtureTrx -Path (Join-Path $base 'matrix-mixed.trx') -Results @($cleanFull, $offExt)
+    $mixed = New-VpFixtureTrx -Path (Join-Path $base 'matrix-mixed.trx') -Results @($cleanFull, $offExt, $cleanMc)
     $rec = Next-RecordArgs
     $r = Invoke-VpRunnerEvaluate -Script $runner -ArgumentText "-EvaluateTrx '$mixed' $($rec.Text)"
     Check ($r.Code -eq 1) "one test off screen: the run is not an on-screen run (got $($r.Code))"
 
     $failingOn = New-VpFixtureTrx -Path (Join-Path $base 'matrix-onscreen-failing.trx') -Results @(
-        (Res $full (Out-Matrix $full 11 10)), $cleanExt)
+        (Res $full (Out-Matrix $full 11 10)), $cleanExt, $cleanMc)
     $rec = Next-RecordArgs
     $r = Invoke-VpRunnerEvaluate -Script $runner -ArgumentText "-EvaluateTrx '$failingOn' $($rec.Text)"
     Check ($r.Code -eq 1) "a failing on-screen TRX exits 1 (got $($r.Code))"
@@ -183,19 +195,24 @@ try {
     $r = Invoke-Stage (Join-Path $base 'stage5') $plain
     Check ($r.Code -eq 1) "a folder outside any git checkout is refused (got $($r.Code)) $($r.Text.Trim())"
 
-    # -BaselineRendererDll adds the third test to the request: the clean two-test TRX no longer satisfies it.
+    # -BaselineRendererDll adds a fourth test to the request: the clean three-test TRX no longer satisfies it.
     $dummyBaseline = Join-Path $base 'baseline\VideoProcessorVPRenderer.dll'
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dummyBaseline) | Out-Null
     [IO.File]::WriteAllBytes($dummyBaseline, [byte[]](0x4D, 0x5A))
-    $two = New-VpFixtureTrx -Path (Join-Path $base 'matrix-two.trx') -Results @($cleanFull, $cleanExt)
-    $rec = Next-RecordArgs
-    $r = Invoke-VpRunnerEvaluate -Script $runner -ArgumentText "-EvaluateTrx '$two' -BaselineRendererDll '$dummyBaseline' $($rec.Text)"
-    Check ($r.Code -eq 1) "with -BaselineRendererDll a two-test TRX exits 1 (got $($r.Code)) $($r.Text.Trim())"
-    $three = New-VpFixtureTrx -Path (Join-Path $base 'matrix-three.trx') -Results @(
-        $cleanFull, $cleanExt, (Res $baseTest (Out-Matrix $baseTest 11 11)))
+    $three = New-VpFixtureTrx -Path (Join-Path $base 'matrix-three.trx') -Results @($cleanFull, $cleanExt, $cleanMc)
     $rec = Next-RecordArgs
     $r = Invoke-VpRunnerEvaluate -Script $runner -ArgumentText "-EvaluateTrx '$three' -BaselineRendererDll '$dummyBaseline' $($rec.Text)"
-    Check ($r.Code -eq 0) "with -BaselineRendererDll the clean three-test TRX exits 0 (got $($r.Code)) $($r.Text.Trim())"
+    Check ($r.Code -eq 1) "with -BaselineRendererDll a three-test TRX exits 1 (got $($r.Code)) $($r.Text.Trim())"
+    $noMc = New-VpFixtureTrx -Path (Join-Path $base 'matrix-no-mc.trx') -Results @(
+        $cleanFull, $cleanExt, (Res $baseTest (Out-Matrix $baseTest 11 11)))
+    $rec = Next-RecordArgs
+    $r = Invoke-VpRunnerEvaluate -Script $runner -ArgumentText "-EvaluateTrx '$noMc' -BaselineRendererDll '$dummyBaseline' $($rec.Text)"
+    Check ($r.Code -eq 1) "with -BaselineRendererDll a TRX without the motion-cadence test exits 1 (got $($r.Code)) $($r.Text.Trim())"
+    $four = New-VpFixtureTrx -Path (Join-Path $base 'matrix-four.trx') -Results @(
+        $cleanFull, $cleanExt, $cleanMc, (Res $baseTest (Out-Matrix $baseTest 11 11)))
+    $rec = Next-RecordArgs
+    $r = Invoke-VpRunnerEvaluate -Script $runner -ArgumentText "-EvaluateTrx '$four' -BaselineRendererDll '$dummyBaseline' $($rec.Text)"
+    Check ($r.Code -eq 0) "with -BaselineRendererDll the clean four-test TRX exits 0 (got $($r.Code)) $($r.Text.Trim())"
     $r = Invoke-VpRunnerEvaluate -Script $runner -ArgumentText ("-EvaluateTrx '" + (Join-Path $base 'missing.trx') + "'")
     Check ($r.Code -eq 1) "a missing TRX exits 1 (got $($r.Code))"
 

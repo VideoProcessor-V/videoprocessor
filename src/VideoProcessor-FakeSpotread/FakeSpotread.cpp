@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 // A stand-in for ArgyllCMS's spotread, for VideoProcessor's calibration tests
 // (CalibrationMeterTests). It is never shipped or deployed: it builds into
 // x64\<config>\test-tools\fake_spotread.exe and the tests copy it to a scratch

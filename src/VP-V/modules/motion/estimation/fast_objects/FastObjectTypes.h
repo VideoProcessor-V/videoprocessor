@@ -721,7 +721,14 @@ namespace FastObjects
 				char buf[96];
 				std::snprintf(buf, sizeof(buf), "fast_objects: dormant (quiet %uf%s)",
 					diag.quietFrames, diag.causalMode ? ", causal" : "");
-				return std::string(buf);
+				std::string d(buf);
+				if (diag.stormSuppressed > 0u)
+				{
+					char storm[64];
+					std::snprintf(storm, sizeof(storm), ", storm: %u vetoes", diag.stormSuppressed);
+					d += storm;
+				}
+				return d;
 			}
 			const char* tier = (mode == SchedulerMode::ActiveT2) ? "T2" : "T1";
 			char buf[320];
@@ -745,6 +752,12 @@ namespace FastObjects
 				std::snprintf(tcap, sizeof(tcap), ", active tile cap (%u/%u tiles, %u dropped)",
 					diag.activeTileCount, diag.activeTileCap, diag.tilesDroppedCap);
 				s += tcap;
+			}
+			if (diag.stormSuppressed > 0u)
+			{
+				char storm[64];
+				std::snprintf(storm, sizeof(storm), ", storm: %u vetoes", diag.stormSuppressed);
+				s += storm;
 			}
 			return s;
 		}
@@ -789,7 +802,7 @@ namespace FastObjects
 		uint32_t maxTracks = kMaxTracksDefault;                    // Clamped to [1, kMaxTracksHardCap]
 		uint32_t maxActiveCells = kMaxActiveCells;                 // Base clutter overflow floor (256); explicit override disables area scaling
 		uint32_t activeTileCap = kDefaultActiveTileCap;            // M9: max 64x64 active tiles per frame (clamped [1, kMaxActiveTilesHardCap])
-		// FC #10: VP-V key rides the fast-object wiring item (not a key yet); clamped [1, kMaxBlobs]; default = the old literal 4
+		// FC #10: key fast_object_storm_ceiling (VP-V Config); clamped [1, kMaxBlobs]; default = the old literal 4
 		uint32_t stormCeiling = kDefaultStormCeiling;
 		uint32_t dormantIdleFrames = 0;                            // 0 = derive from dormantIdleSec and the measured dt (M4); > 0 = override
 		double dormantIdleSec = kDormantIdleSec;                   // 0.1 s quiet before Dormant

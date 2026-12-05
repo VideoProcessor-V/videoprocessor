@@ -656,7 +656,8 @@ namespace GrainLevel
 		Plane keff;                 // neighbours kept per pixel (0 where the L1+L2 gains were used)
 		int pixels = 0, fallbackPixels = 0, usedNeighbours = 0, droppedCrossEpoch = 0;
 		int droppedRepeat = 0;      // C8: repeated frames that left the set
-		int repeatJudged = 0;       // C8: neighbours the block test could judge (0 with neighbours offered = no signal; visible: FallbackCatalog::GrainSepRepeatGateOff)
+		int repeatJudged = 0;       // C8: neighbours the block test could judge (0 with neighbours offered = no signal;
+		                            // the live 8+4 feature adds the visible row with its caller)
 		int offered = 0;            // neighbours offered to the gate (in window, same epoch)
 		int droppedByFacts = 0;     // C8: repeats named by the neighbour's own fact (RepeatFact::Repeat), no block test run (adds drops only)
 		int droppedByBlockTest = 0; // C8: repeats found by the per-neighbour block test (the primary detector; facts Unknown or Distinct)

@@ -50,6 +50,7 @@ namespace FaceMask
 	constexpr const char* kFallbackId = "product.face_mask";
 	constexpr const char* kTapSinkName = "face";
 	constexpr size_t kRingFrames = 16;   // results kept (the lag-0 readers read the render frame; the queue is <= ~250 ms deep)
+	constexpr size_t kNoOfferFrames = kRingFrames;   // asked frames without any Offer before "no source luma" engages (see Lookup)
 
 	struct ProducerStats {
 		std::atomic<uint64_t> offered{ 0 };    // frames handed by the tap
@@ -153,6 +154,8 @@ namespace FaceMask
 			inFlightSeq_ = 0;
 			anyOffered_ = false;
 			latestOffered_ = 0;
+			noOfferSeqs_ = 0;
+			noOfferLastSeq_ = 0;
 			ring_.clear();
 			evicted_.clear();
 			// A stale failure must not keep product.face_mask engaged after a resync: the next run (or reader) states the truth again.
@@ -191,14 +194,24 @@ namespace FaceMask
 		}
 
 		// What the owner fill reads. True = `out` holds the frame's result (present or a definite absence); false = not reached yet.
+		// With no Offer ever (face_detect on, nothing taps source luma) every frame would stay pending and no line would say so:
+		// after kNoOfferFrames DISTINCT asked frames without an Offer the answer becomes the definite NoSource ("no source luma"),
+		// which engages product.face_mask; the next Offer releases it (the lookup then finds results again).
+		// kNoOfferFrames = kRingFrames: the ring holds one result per offered frame for the lag-0 readers, so a reader that has
+		// asked for a full ring's worth of different frames and seen none offered has outlasted the whole queue depth (~250 ms).
 		bool Lookup(uint64_t seq, Result& out) const
 		{
 			std::lock_guard<std::mutex> lk(mu_);
 			for (const Result& r : ring_)
 				if (r.seq == seq) { out = r; return true; }
+			if (!anyOffered_ && !openFailed() && !(noOfferSeqs_ != 0 && noOfferLastSeq_ == seq))
+			{
+				noOfferLastSeq_ = seq;
+				++noOfferSeqs_;
+			}
 			// Not in the ring: reached-and-evicted (or never offered) vs not reached yet.
 			const bool pending = !openFailed() && ((inFlight_ && inFlightSeq_ == seq) || (hasMail_ && mail_.seq == seq) ||
-			                                      (!anyOffered_ || seq > latestOffered_));
+			                                      ((!anyOffered_ && noOfferSeqs_ < kNoOfferFrames) || (anyOffered_ && seq > latestOffered_)));
 			if (pending) return false;
 			if (!openFailed() && std::find(evicted_.begin(), evicted_.end(), seq) != evicted_.end())
 			{
@@ -391,6 +404,8 @@ namespace FaceMask
 		uint64_t inFlightSeq_ = 0;
 		bool anyOffered_ = false;
 		uint64_t latestOffered_ = 0;
+		mutable size_t noOfferSeqs_ = 0;         // under mu_: distinct frames asked while nothing was ever offered
+		mutable uint64_t noOfferLastSeq_ = 0;    // under mu_: the last frame counted in noOfferSeqs_
 		std::deque<Result> ring_;
 		std::deque<uint64_t> evicted_;       // seqs of results that left the full ring (under mu_)
 		Absence openAbsence_ = Absence::None;
@@ -597,7 +612,7 @@ namespace FaceMask
 		return FallbackCatalog::Released(kFallbackId);
 	}
 
-	// The Ctrl+I / Config status line ("faces: ...").
+	// The `skeleton status` / Ctrl+Alt+D / Config status line ("faces: ..."); it is not part of the Ctrl+I overlay.
 	inline std::string StatusLine(bool enabled, const Producer* p)
 	{
 		const std::string retiring = RetireNote();

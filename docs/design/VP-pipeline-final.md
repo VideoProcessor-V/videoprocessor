@@ -164,7 +164,7 @@ restore (~2 s peak-hold along vectors) + breathing reduction (`detail_pulse_stab
 off by default in every tier since 2026-11-11 (doc 91 :106; explicit choice only), after an **efficiency rebuild** (9.8 ms at 4K on the 3050 Ti vs a 1.2-1.4 ms estimate).
 It is never folded into A (net dependency rule).
 
-**scaling.route_4k (100), placeholder, prepass.** Processing resolution =
+**scaling.route_4k (125), placeholder, prepass.** Processing resolution =
 `min(source, max(4K, effective output active size after display mode + A-lens + NLS))`, reached
 with fixed 1-D x2 shaders per needed axis (H then V, r16). It is recomputed on an output-profile
 change (clean reconfigure, vectors invalidated). The 8K placeholder: an 8K source to a <=4K
@@ -172,7 +172,7 @@ display is downscaled to 4K first; only an 8K display keeps native 8K, with all 
 motion at 1/4 per axis. Off goes straight to output scaling (Classic/Low). There is no
 passthrough option otherwise, including 1080->1080.
 
-**scaling.refine (110), placeholder, prepass.** ONE refine net at the end of the 4K route,
+**scaling.refine (127), placeholder, prepass.** ONE refine net at the end of the 4K route,
 trained to the truth. Inputs: picture + continuous per-axis scale (sx, sy) + A-ran flag (+ path
 re-based/native). Texture restore and deband are unlabelled robustness augmentation. Per-axis C
 is DROPPED (round 1: harmful, ringing 0.22->0.8). Results are reported per combination group,

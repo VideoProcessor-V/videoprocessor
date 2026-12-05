@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // VP-V Config organisation (organisation passes 1 and 2, 2026-10-24; docs/settings/organisation.md).
@@ -129,11 +131,14 @@ namespace Vpv
 			{ "motion", "shaping", "De-judder shaping (yours; the slider does not set these)",
 				"Fade matching, pulldown handling and the motion-vector options: independent of the amount.", true, false, {
 				{ K::Section, "dejudder" }, { K::Toggle, "dejudder_estimate_ahead" }, { K::Toggle, "optical_flow_on_demand" },
+				{ K::Toggle, "motion_estimate_ahead_spare" },
 				{ K::Row, "optical_flow_global" }, { K::Row, "optical_flow_global_fallback" }, { K::Row, "optical_flow_fb_check" },
 				{ K::Row, "source_class" } } },
 			{ "motion", "render_ahead_tuning", "Render ahead: tuning", "How render ahead budgets its early frames. Used only while render ahead is on.", true, false, {
 				{ K::Row, "dejudder_gate" }, { K::Row, "render_ahead_utilisation" }, { K::Row, "render_ahead_queue_credit" } },
 				{ L::Feature, "Render ahead", "render_ahead", nullptr, "off", "off" } },
+			{ "motion", "fast_objects", "Fast objects", "Tuning of the parked fast-object tracker (not wired to the picture yet).", true, false, {
+				{ K::Number, "fast_object_storm_ceiling" } } },
 			{ "motion", "easing_tuning", "Per-shot easing: tuning", "How strongly and how quickly the de-judder eases per shot. Used only while easing is on.", true, false, {
 				{ K::Row, "intent_motion_policy" }, { K::Row, "intent_motion_min" }, { K::Row, "intent_motion_min_shot_s" },
 				{ K::Row, "intent_ease_s" } },
@@ -142,7 +147,7 @@ namespace Vpv
 			// ---- Repair ----
 			{ "repair", "temporal_detail", "Temporal detail",
 				"Peak-frame blending that cleans compression banding and softens keyframe pulsing while leaving film grain untouched. "
-				"Off by default (library ready; not wired to live renderer yet - connects at Wave 4-6 integration).", false, false, {
+				"Off by default (read path wired (shadow); picture pass not connected yet).", false, false, {
 				{ K::Toggle, "temporal_detail" }, { K::Toggle, "td_limit_kappa" }, { K::Toggle, "td_mode" }, { K::Toggle, "td_overlay" } } },
 			{ "repair", "deband", "Deband",
 				"VP's debander: removes banding from compressed sources and leaves film grain alone.", false, false, {

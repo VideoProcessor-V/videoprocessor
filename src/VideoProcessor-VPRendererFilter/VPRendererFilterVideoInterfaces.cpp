@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 
 // IVideoWindow and IBasicVideo2 on the VP Renderer filter. VP owns the actual

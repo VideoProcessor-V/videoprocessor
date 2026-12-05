@@ -105,10 +105,15 @@ enum : ProductId {
     kCameraFitField = 36, // 36 p7f_camera_fit_field (CPU, declared lane product; the field the P7 record was fitted from)
     // Id 37 (brief C, owner 2026-11-28 19:45 / ~20:50; L-CORE approval coordinator 11-29 10:25, append-only): the shared face product.
     kFaceMask = 37,       // 37 face.mask: per-16-px-cell face confidence u8 + quarter-res soft mask, lag 0, owner input/source_analysis/face
-    kSkeletonProductEnd = 38
+    // Id 38 (CF-D D1, owner 11-29 OD:1126 / OQ1 option 1; append-only): the planes of the frame AFTER scaling.rebase, owner scaling/rebase.
+    kRebasedPlanes = 38,  // 38 rebased_planes: GPU views of the re-based slot planes (0 bytes), keyed per plane at StageAfter(scaling.rebase)
+    kSkeletonProductEnd = 39
 };
-static_assert(kSourceGeometry == 29 && kBandMemo == kSourceGeometry + 1 && kP10gGrainLevel == kComposedVectors + 1 && kCameraFitField == kP10gGrainLevel + 1 && kFaceMask == kCameraFitField + 1 && kSkeletonProductEnd == kFaceMask + 1,
-              "the fixed product-id table: 29 source_geometry, 30..34 as listed, 35 grain.level, 36 camera fit field, 37 face.mask, End 38");
+static_assert(kSourceGeometry == 29 && kBandMemo == kSourceGeometry + 1 && kP10gGrainLevel == kComposedVectors + 1
+              && kCameraFitField == kP10gGrainLevel + 1 && kFaceMask == kCameraFitField + 1 && kRebasedPlanes == kFaceMask + 1
+              && kSkeletonProductEnd == kRebasedPlanes + 1,
+              "the fixed product-id table: 29 source_geometry, 30..34 as listed, 35 grain.level, 36 camera fit field, 37 face.mask, "
+              "38 rebased_planes, End 39");
 
 // Ids of the fixed table whose product has not landed: the registry has an ABSENT slot there (a default ProductDecl with id kNoProduct: no
 // token, no inputs, no reader row, no catalog row), so ids stay indexes and Size() == kSkeletonProductEnd. Registry::Validate accepts an
@@ -865,6 +870,7 @@ inline void AppendGrainSplitProducts(std::vector<ProductDecl>& decls, bool compa
     p10.sourceFrame = true;
     AddInput(p10, kP4SourceStats, 0);
     AddInput(p10, kP13SourceRing, 0);   // reads the unpacked source planes through the ring views (re-base P0: SA2)
+    AddInput(p10, kRebasedPlanes, 0);   // CF-D D2: a stage > 0 variant reads the re-based planes instead (owner fill, RebasedPlanes.h)
     // Per plane-component. Full: split rgba32f (16 B/px) + blocks rgba32f (16 B per block). Compact: split rg16f +
     // rg16 (8 B/px) + blocks rgba32f (N, e3, e1, e2: 16 B per block). Blocks are declared at the 16 px block edge (shift
     // 4): an upper bound at 8K, where the edge doubles.
@@ -881,6 +887,7 @@ inline void AppendGrainSplitProducts(std::vector<ProductDecl>& decls, bool compa
                          1, Tier::T1, content, Bit(kSettingsAnalysis));
     c.sourceFrame = true;
     AddInput(c, kP13SourceRing, 0);
+    AddInput(c, kRebasedPlanes, 0);     // CF-D D2: the stage > 0 chroma variant
     AddTerm(c, 1, compactChroma ? 16 : 32);   // Cb + Cr planes at half size: 2 x (8 | 16) B/px
     AddTerm(c, 5, 32);                  // block grids at 16 px of those planes: 2 x 16 B per block (both layouts)
     c.refRenderMs = 0.6f;
@@ -911,6 +918,7 @@ inline void AppendRegionProducts(std::vector<ProductDecl>& decls)
     AddInput(p11, kP10GrainSplit, 0);
     AddInput(p11, kP4SourceStats, 0);
     AddInput(p11, kP13SourceRing, 0);
+    AddInput(p11, kRebasedPlanes, 0);   // CF-D D2: the stage > 0 variant (and the RGB luma-equivalent tap reads the offered frame)
     AddTerm(p11, 4, 96);
     p11.missingInputForm = true;
     p11.refRenderMs = 0.35f;
@@ -1113,6 +1121,7 @@ inline void AppendBandMemoProduct(std::vector<ProductDecl>& decls)
                          Bit(kFull) | Bit(kContinuity), Bit(kSettingsAnalysis));
     p.sourceFrame = true;
     AddInput(p, kP1HalfLuma, 0);
+    AddInput(p, kRebasedPlanes, 0);   // CF-D D2: a stage > 0 key reads the re-based planes (owner fill, RebasedPlanes.h)
     AddTerm(p, 1, 4);   // per plane-component, half resolution, float32 (a full-resolution key reserves its own cells at Acquire)
     p.refRenderMs = 0.3f;
     PadReservedUntil(decls, kBandMemo);
@@ -1162,7 +1171,7 @@ inline void AppendFocusMapProduct(std::vector<ProductDecl>& decls) {
     decls.push_back(p);
 }
 
-// Appends edge_map (31), focus_map (32), room_light (33), and pads 34; AppendGrainLevelProduct closes at 37.
+// Appends edge_map (31), focus_map (32), room_light (33), and pads 34; AppendGrainLevelProduct closes at 38 (face.mask 37, rebased_planes 38).
 inline void AppendEdgeMapProduct(std::vector<ProductDecl>& decls) {
     using detail::AddInput;
     using detail::AddTerm;
@@ -1202,6 +1211,22 @@ inline void AppendFaceMaskProduct(std::vector<ProductDecl>& decls)
     decls.push_back(p);
 }
 
+// rebased_planes (fixed id 38; CF-D D1): the planes of the frame after scaling.rebase, as GPU VIEWS of the textures the re-base stage already made
+// (0 bytes, 0 extra compute, no lane: RenderOnly like P13). Keyed per plane: VariantKey{stage = StageAfter(scaling.rebase), plane (the P13 plane
+// convention: 1 = first plane, 2, 3), width x height of that plane (0 = any size)}. Owner: scaling/rebase (RebaseOwnerFills). The re-base stage
+// publishes them per render frame; a frame the stage did not re-base is absent, and the owner fill declines with that cause (never a silent read).
+inline void AppendRebasedPlanesProduct(std::vector<ProductDecl>& decls)
+{
+    using detail::Make;
+    using namespace VpIndicator;
+    ProductDecl p = Make(kRebasedPlanes, "rebased_planes", "re-based source planes (views)", Backend::RenderOnly, 0, Tier::T0,
+                         Bit(kFull) | Bit(kContinuity) | Bit(kRebaseH) | Bit(kRebaseV), Bit(kSettingsRebase));
+    p.sourceFrame = true;
+    p.size.fixedBytes = 0;
+    PadReservedUntil(decls, kRebasedPlanes);
+    decls.push_back(p);
+}
+
 // grain.level (P10g, fixed id 35; refs/120 T3, coreplan-C10-15b-PC-grain.md:19): the per-block grain level of the source luma, one
 // RGBA32F texel per 16-px block (shift 4) = {N_b noise variance in codes^2, temporal gate g, retained share f'^2 * N_b, lag-1 correlation}.
 // A per-frame GPU memo filled by the owner fill (grain_split/GrainLevelGpu.h) from the P10 grain split it acquires (variant form); the
@@ -1228,6 +1253,7 @@ inline void AppendGrainLevelProduct(std::vector<ProductDecl>& decls)
     PadReservedUntil(decls, kCameraFitField);
     AppendCameraFitFieldProduct(decls);
     AppendFaceMaskProduct(decls);
+    AppendRebasedPlanesProduct(decls);
     PadReservedUntil(decls, kSkeletonProductEnd);
 }
 
@@ -1405,6 +1431,13 @@ inline void AppendTemporalDetailEngineProducts(std::vector<ProductDecl>& decls, 
     // reads are inert declarations and the graph states what the detector will read.
     AddInput(qp, kP5MonitorTiles, 0);
     AddInput(qp, kSourceIdentity, 1);
+    // FP3: the cut / fade / flash of each frame the detector is fed comes from the shared U7 judge over the P4 record pair (f - 1, f)
+    // (CutFadeJudge::ClassifyEvents, the same one every consumer uses; no private cut test). The job of frame N pushes frame N + 2, so the pair
+    // is lag 1, lag 0, lead 1, lead 2 of P4. The summary of P16 itself is read through the CodingEvidence::SummaryRegistry (ProductFlags: ExternalView).
+    AddInput(qp, kP4SourceStats, 0);
+    AddInput(qp, kP4SourceStats, 1);
+    AddLead(qp, kP4SourceStats, 1);
+    AddLead(qp, kP4SourceStats, 2);
     qp.size.fixedBytes = kQualityPatternBytes;
     qp.residency = Residency::SystemRam;
     qp.variants = Variants::NonIdentical;
@@ -1421,6 +1454,8 @@ inline void AppendTemporalDetailEngineProducts(std::vector<ProductDecl>& decls, 
     AddInput(qc, kQualityPatternCausal, 1);
     AddInput(qc, kP5MonitorTiles, 0);    // P15-DECL: the same two picture inputs as P15 (see there); P15c reads no lead and not P15
     AddInput(qc, kSourceIdentity, 1);
+    AddInput(qc, kP4SourceStats, 0);     // FP3: cut / fade of the frame from the U7 judge over the P4 pair (f - 1, f), as P15 (see there)
+    AddInput(qc, kP4SourceStats, 1);
     qc.size.fixedBytes = kQualityPatternBytes;
     qc.residency = Residency::SystemRam;
     qc.spanMask = content;

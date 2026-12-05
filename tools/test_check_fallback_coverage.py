@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import importlib.util
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -69,6 +70,37 @@ class CatalogTests(unittest.TestCase):
 
     def test_selftest(self):
         self.assertEqual(N3.main(["--selftest"]), 0)
+
+
+class Fp3FbcovTreeTests(unittest.TestCase):
+    """FP3-FBCOV F5: the P15 lead-reduction caps of the detector and the producer are covered in the real tree, and the cap class
+    fits its baseline ceiling (the bars are the baseline's own: a file absent from it has ceiling 0). RED on 0db64e0f9: 3 + 1
+    uncovered caps, class cap 24 > 22. Negative control: the same files with their VPV-FALLBACK tags removed are flagged once per cap."""
+
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    FILES = ("src/VP-V/modules/input/source_analysis/identity/quality_pattern/FrameRoleDetector.cpp",
+             "src/VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternProducer.cpp")
+
+    def _baseline(self):
+        with open(os.path.join(self.ROOT, N3.BASELINE), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_p15_lead_caps_are_covered_and_the_cap_class_fits_its_ceiling(self):
+        base = self._baseline()
+        hits = N3.scan(self.ROOT)
+        for rel in self.FILES:
+            mine = [h for h in hits if h["file"] == rel]
+            self.assertLessEqual(len(mine), base["files"].get(rel, 0), "%s: %r" % (rel, mine))
+        self.assertLessEqual(sum(1 for h in hits if h["pattern"] == "cap"), base["classes"]["cap"])
+
+    def test_negative_control_untagged_caps_are_flagged(self):
+        for rel in self.FILES:
+            text = N3.L.read(os.path.join(self.ROOT, rel))
+            caps = sum(1 for line in N3.L.strip_comments(text).split("\n") if N3.CAP.search(line))
+            self.assertGreater(caps, 0, rel)
+            untagged = "\n".join(line for line in text.split("\n") if not N3.TAG.search(line))
+            flagged = [h for h in N3.scan_text(rel, untagged) if h["pattern"] == "cap"]
+            self.assertEqual(len(flagged), caps, rel)
 
 
 if __name__ == "__main__":

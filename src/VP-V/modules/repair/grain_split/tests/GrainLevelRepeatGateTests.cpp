@@ -128,17 +128,6 @@ namespace GrainLevelRepeatGateNs
 			Require(GrainLevel::Params().repeatFrac == 0.005, "Params default is the threshold default");
 		}
 
-		TEST_METHOD(FallbackEntryEngagesWhenOffOrWithoutSignal)
-		{
-			using FallbackCatalog::GrainSepRepeatGateOff;
-			Require(!GrainSepRepeatGateOff(false, 8, 8).engaged, "auto with a signal: released");
-			Require(!GrainSepRepeatGateOff(false, 0, 0).engaged, "no neighbours offered: nothing to gate, released");
-			const FallbackCatalog::Decision off = GrainSepRepeatGateOff(true, 8, 8);
-			Require(off.engaged && off.id == "grain_sep.repeat_gate_off" && off.reason.find("is off") != std::string::npos, "key off: engaged with the stable id");
-			const FallbackCatalog::Decision none = GrainSepRepeatGateOff(false, 4, 0);
-			Require(none.engaged && none.reason.find("no signal") != std::string::npos, "neighbours offered but none judged: engaged, no signal");
-		}
-
 		TEST_METHOD(JudgedAndOfferedAreCounted)
 		{
 			Setup s;

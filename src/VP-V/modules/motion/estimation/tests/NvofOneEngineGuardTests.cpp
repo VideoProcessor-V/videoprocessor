@@ -4,7 +4,8 @@
 // SK-MV (doc 83 section 5, guard 1): the runtime ONE-ENGINE GUARD. NvOpticalFlow::Sessions (NvOpticalFlow.h) counts every open
 // Engine / HintedEngine per GPU. The CPU test pins the counting rules; the hardware test (VP_TEST_GPU=hardware, NVIDIA) runs the
 // look-ahead producer, the de-judder's matcher (with and without a pair) and the long-pair service and asserts that exactly one
-// NvOpticalFlow::Engine is open on the GPU throughout and that no second one was ever opened.
+// NvOpticalFlow::Engine is open on the GPU throughout and that no second one was ever opened. CFA-4 (owner 2026-12-05, OD:1176): the
+// long pair runs on that one session (no Hinted session; LongPairOneSessionTests.cpp).
 // Owner decision P-NVOF-SPLIT 2026-12-05: the camera fit's own unhinted session is counted apart (SessionKind::Camera); the hardware
 // proofs of the split (camera stream unhinted, shared stream hinted, visible session failure, session counts) are in NvofCameraStreamTests.cpp.
 #include "pch.h"
@@ -31,9 +32,13 @@ namespace VideoProcessorTest
 	// (no NVIDIA driver with the optical flow engine) or an optical flow engine that does not open on the test's device (an older
 	// GPU / driver: NvOpticalFlow::Engine::Open fails). Any OTHER producer error, with the library present and the engine opening,
 	// is a producer regression and FAILS the test (the old tests called RequireOrSkip(false) on any producer error: a green SKIP).
+	// R4 (owner rulings): a missing-hardware skip FAILS CLOSED on a machine that must have the hardware: VP_TEST_REQUIRE_HARDWARE=1
+	// (the owner's local gates), VP_TEST_REQUIRE_GPU=1 or VP_TEST_REQUIRE_ALL=1. HardwarePrerequisites::RequireOrSkip(Kind::Gpu) is
+	// armed only by VP_TEST_REQUIRE_GPU / _ALL, so the rule is applied here, not left to it.
 	namespace NvofProducerFailure
 	{
 		enum class Verdict { SkipNoDriverLibrary, SkipNoEngine, Fail };
+		enum class Outcome { Skipped, FailedHardwareRequired, FailedProducerRegression };
 
 		// The rule, from the two hardware facts (the producer's own error text plays no part: it is what is being judged).
 		inline Verdict Classify(bool driverLibraryPresent, bool engineOpens)
@@ -45,8 +50,26 @@ namespace VideoProcessorTest
 			return Verdict::Fail;
 		}
 
+		// The exit for a verdict on a machine that does (or need not) have the hardware: a regression always fails; missing hardware
+		// fails when the hardware is required, and is a skip otherwise.
+		inline Outcome ExitFor(Verdict verdict, bool hardwareRequired)
+		{
+			if (verdict == Verdict::Fail)
+				return Outcome::FailedProducerRegression;
+			return hardwareRequired ? Outcome::FailedHardwareRequired : Outcome::Skipped;
+		}
+
+		// VP_TEST_REQUIRE_HARDWARE=1 / VP_TEST_REQUIRE_ALL=1 (RequireHardware) or VP_TEST_REQUIRE_GPU=1 (Required(Kind::Gpu)).
+		inline bool HardwareRequired()
+		{
+			return HardwarePrerequisites::RequireHardware() || HardwarePrerequisites::Required(HardwarePrerequisites::Kind::Gpu);
+		}
+
 		// The old rule of these tests (a skip for every producer error), kept as the negative control of the CPU pin.
 		inline bool OldRuleSkips(bool, bool) { return true; }
+		// The old missing-hardware exit (RequireOrSkip(Kind::Gpu)): it failed only under VP_TEST_REQUIRE_GPU / _ALL, never under
+		// VP_TEST_REQUIRE_HARDWARE alone (HardwarePrerequisites::Required).
+		inline bool OldExitFailsUnder(bool requireHardwareOnly, bool requireGpu) { return !requireHardwareOnly && requireGpu; }
 
 		// The library, loaded as NvOpticalFlow.cpp loads it (System32 only).
 		inline bool DriverLibraryPresent()
@@ -86,21 +109,51 @@ namespace VideoProcessorTest
 			return Classify(true, EngineOpens(device, why));
 		}
 
-		// The one exit of a hardware test whose producer failed: a skip (searchable SKIP-NO-HARDWARE marker; a failure with
-		// VP_TEST_REQUIRE_HARDWARE=1) only when the hardware is missing, else Assert::Fail with the producer's error.
-		inline void SkipOrFail(const char* test, ID3D11Device* device, const std::string& producerError)
+		// Where the exit's words go: `fail` must not return normally in a real test (Assert::Fail); `skip` writes the searchable
+		// SKIP-NO-HARDWARE marker. A test of the exit itself passes recorders.
+		struct Reporter
+		{
+			void (*fail)(const std::string& text);
+			void (*skip)(const char* test, const std::string& reason);
+		};
+		inline void AssertFail(const std::string& text) { Assert::Fail(std::wstring(text.begin(), text.end()).c_str()); }
+		inline void LogSkip(const char* test, const std::string& reason)
+		{
+			Logger::WriteMessage((std::string(HardwarePrerequisites::KindMarker(HardwarePrerequisites::Kind::Gpu)) + " " + test + ": " +
+				reason + "\n").c_str());
+		}
+		inline Reporter TestReporter() { return Reporter{ &AssertFail, &LogSkip }; }
+
+		// The one exit of a hardware test whose hardware or producer failed. Missing hardware: a skip with the searchable marker, or a
+		// FAILURE when the hardware is required (HardwareRequired). The library present and the engine opening: always a failure with
+		// the producer's error (a producer regression, not missing hardware). Returns what it did.
+		inline Outcome SkipOrFail(const char* test, Verdict verdict, const std::string& why, const std::string& producerError,
+			const Reporter& report)
+		{
+			const Outcome outcome = ExitFor(verdict, HardwareRequired());
+			if (outcome == Outcome::FailedProducerRegression)
+				report.fail(std::string(test) + ": producer error with nvofapi64.dll present and the optical flow engine opening on this "
+					"device (a producer regression, not missing hardware): " + producerError);
+			else if (outcome == Outcome::FailedHardwareRequired)
+				report.fail(std::string(test) + ": the optical flow hardware is missing (" + why + ") on a machine that must have it "
+					"(VP_TEST_REQUIRE_HARDWARE / VP_TEST_REQUIRE_GPU / VP_TEST_REQUIRE_ALL = 1): " + producerError);
+			else
+				report.skip(test, "the optical flow engine is not available (" + why + "): " + producerError);
+			return outcome;
+		}
+		inline Outcome SkipOrFail(const char* test, ID3D11Device* device, const std::string& producerError)
 		{
 			std::string why;
 			const Verdict verdict = Probe(device, why);
-			if (verdict != Verdict::Fail)
-			{
-				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false,
-					"the optical flow engine is not available (" + why + "): " + producerError);
-				return;
-			}
-			const std::string text = std::string(test) + ": producer error with nvofapi64.dll present and the optical flow engine "
-				"opening on this device (a producer regression, not missing hardware): " + producerError;
-			Assert::Fail(std::wstring(text.begin(), text.end()).c_str());
+			return SkipOrFail(test, verdict, why, producerError, TestReporter());
+		}
+		// No NVIDIA adapter at all: the same fail-closed rule (the library and the engine cannot be there without it).
+		inline bool RequireNvidiaOrSkip(const char* test, bool found)
+		{
+			if (found)
+				return true;
+			SkipOrFail(test, Verdict::SkipNoDriverLibrary, "no NVIDIA adapter", "no NVIDIA adapter", TestReporter());
+			return false;
 		}
 	}
 
@@ -141,33 +194,47 @@ namespace VideoProcessorTest
 			Assert::AreEqual<unsigned long long>(0, Sessions::Violations());
 		}
 
-		// LS-MO-VEC 7 (MOA-10): the skip rule of the hardware tests, pinned on the CPU. An injected producer error with the driver library
-		// present and the engine opening FAILS; only a missing library or an engine that does not open skips.
-		// Old behaviour that fails it: the tests skipped on ANY producer error (OldRuleSkips: true for every input), so a producer
-		// regression on an NVIDIA machine was a green SKIP unless VP_TEST_REQUIRE_GPU was set.
-		// Negative control: the two genuine hardware absences still skip (each with its own verdict).
+		// LS-MO-VEC 7 (MOA-10 + R4): the exit rule of the hardware tests, pinned on the CPU. A producer error with the driver library
+		// present and the engine opening FAILS; a missing library or an engine that does not open skips only where the hardware is not
+		// required, and FAILS under VP_TEST_REQUIRE_HARDWARE (or _GPU / _ALL).
+		// Old behaviour that fails it: the tests skipped on ANY producer error (OldRuleSkips), and their missing-hardware exit
+		// (RequireOrSkip(Kind::Gpu)) skipped under VP_TEST_REQUIRE_HARDWARE=1 alone (OldExitFailsUnder(true, false) == false).
+		// Negative control: the genuine hardware absences still skip where nothing requires the hardware.
 		TEST_METHOD(AProducerErrorFailsUnlessTheDriverLibraryOrTheEngineIsMissing)
 		{
 			using NvofProducerFailure::Classify;
+			using NvofProducerFailure::ExitFor;
+			using NvofProducerFailure::Outcome;
 			using NvofProducerFailure::Verdict;
 			Assert::IsTrue(Classify(true, true) == Verdict::Fail, L"MOA-10: library present, engine opens: a producer error fails");
 			Assert::IsTrue(NvofProducerFailure::OldRuleSkips(true, true), L"the old rule skipped that same case (the defect)");
-			Assert::IsTrue(Classify(false, false) == Verdict::SkipNoDriverLibrary, L"control: no nvofapi64.dll skips");
+			Assert::IsTrue(Classify(false, false) == Verdict::SkipNoDriverLibrary, L"control: no nvofapi64.dll is a hardware absence");
 			Assert::IsTrue(Classify(false, true) == Verdict::SkipNoDriverLibrary, L"control: no library is decisive");
-			Assert::IsTrue(Classify(true, false) == Verdict::SkipNoEngine, L"control: an engine that does not open skips");
+			Assert::IsTrue(Classify(true, false) == Verdict::SkipNoEngine, L"control: an engine that does not open is a hardware absence");
+			for (const bool required : { false, true })
+			{
+				Assert::IsTrue(ExitFor(Verdict::Fail, required) == Outcome::FailedProducerRegression, L"a regression fails, required or not");
+				for (const Verdict absent : { Verdict::SkipNoDriverLibrary, Verdict::SkipNoEngine })
+					Assert::IsTrue(ExitFor(absent, required) == (required ? Outcome::FailedHardwareRequired : Outcome::Skipped),
+						required ? L"R4: missing hardware FAILS where the hardware is required" : L"control: missing hardware skips otherwise");
+			}
+			Assert::IsFalse(NvofProducerFailure::OldExitFailsUnder(true, false),
+				L"the old exit skipped under VP_TEST_REQUIRE_HARDWARE=1 alone (the R4 defect)");
 		}
 
-		// LS-MO-VEC 7 (MOA-10), end to end on the hardware: a producer start failure INJECTED through the vector engine's own seam
-		// (FailProducerStartsForTesting: PlanProducer then fails the start with that reason) on an NVIDIA machine whose library is present
-		// and whose engine opens is judged a FAILURE by the guard tests' exit (Probe), not a skip. Without the hardware the probe's own
-		// verdict is the skip (and VP_TEST_REQUIRE_HARDWARE=1 fails it).
-		// Old behaviour that fails it: the guard tests' exit was RequireOrSkip(false, ...) for this exact situation (a producer that
-		// did not start), i.e. a SKIP.
+		// LS-MO-VEC 7 (MOA-10 + R4), end to end on the hardware, through the REAL exit: a producer start failure INJECTED through the
+		// vector engine's own seam (FailProducerStartsForTesting: PlanProducer fails the start with that reason) is handed to
+		// NvofProducerFailure::SkipOrFail exactly as WarmEngineThroughThePlanHasAValidPairOnTheFirstTransientFrame hands its start error,
+		// with recording reporters in place of Assert::Fail / the skip log. On an NVIDIA machine whose library is present and whose
+		// engine opens the exit FAILS with the injected error in its words; it never records a skip. Where the hardware is missing the
+		// exit's own skip / required-failure is forwarded to the real reporters (VP_TEST_REQUIRE_HARDWARE=1 then fails this test).
+		// Old behaviour that fails it: the old exit was RequireOrSkip(Kind::Gpu, false, ...) for this exact situation: a SKIP.
 		BEGIN_TEST_METHOD_ATTRIBUTE(AnInjectedProducerStartFailureIsJudgedAFailureNotASkip)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(AnInjectedProducerStartFailureIsJudgedAFailureNotASkip)
 		{
+			const char* const test = "AnInjectedProducerStartFailureIsJudgedAFailureNotASkip";
 			CComPtr<IDXGIFactory1> factory;
 			CComPtr<IDXGIAdapter1> nvidia;
 			if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
@@ -179,11 +246,11 @@ namespace VideoProcessorTest
 					adapter->GetDesc1(&desc);
 					if (desc.VendorId == 0x10DE) nvidia = adapter;
 				}
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "AnInjectedProducerStartFailureIsJudgedAFailureNotASkip",
-					nvidia != nullptr, "no NVIDIA adapter"))
+			if (!NvofProducerFailure::RequireNvidiaOrSkip(test, nvidia != nullptr))
 				return;
 			CComPtr<ID3D11Device> device;
-			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nvidia, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr)));
+			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nvidia, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,
+				nullptr, nullptr)));
 
 			const std::string injected = "injected producer start failure (LS-MO-VEC MOA-10)";
 			VpMotion::VectorEngine engine;
@@ -203,17 +270,30 @@ namespace VideoProcessorTest
 			Assert::IsTrue(engine.LoopProducer() == nullptr, L"plausibility: the injected failure left no producer");
 			Assert::AreEqual(injected, engine.motionProducerStartError, L"plausibility: the start error is the injected one");
 
+			// The real exit, with recorders (static: the reporter takes plain function pointers).
+			static std::vector<std::string> failures;
+			static std::vector<std::string> skips;
+			failures.clear();
+			skips.clear();
+			const NvofProducerFailure::Reporter recorder{
+				[](const std::string& text) { failures.push_back(text); },
+				[](const char*, const std::string& reason) { skips.push_back(reason); } };
 			std::string why;
 			const NvofProducerFailure::Verdict verdict = NvofProducerFailure::Probe(device, why);
+			const NvofProducerFailure::Outcome outcome =
+				NvofProducerFailure::SkipOrFail(test, verdict, why, "the producer did not start: " + engine.motionProducerStartError, recorder);
 			if (verdict != NvofProducerFailure::Verdict::Fail)
 			{
-				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "AnInjectedProducerStartFailureIsJudgedAFailureNotASkip",
-					false, "the optical flow engine is not available (" + why + ")");
+				// The hardware is missing: forward the exit's own decision (a skip, or a failure where the hardware is required).
+				NvofProducerFailure::SkipOrFail(test, verdict, why, "probing for the injected-failure test", NvofProducerFailure::TestReporter());
 				return;
 			}
-			Assert::IsTrue(verdict == NvofProducerFailure::Verdict::Fail,
-				L"MOA-10: with the library present and the engine opening, the injected producer error is judged a failure");
-			Assert::IsTrue(NvofProducerFailure::OldRuleSkips(true, true), L"the old exit skipped it");
+			Assert::IsTrue(outcome == NvofProducerFailure::Outcome::FailedProducerRegression,
+				L"MOA-10: with the library present and the engine opening, the exit judges the injected producer error a failure");
+			Assert::AreEqual(size_t(1), failures.size(), L"MOA-10: the exit reported exactly one failure");
+			Assert::IsTrue(skips.empty(), L"MOA-10: and no skip");
+			Assert::IsTrue(failures[0].find(injected) != std::string::npos, L"the failure names the injected producer error");
+			Assert::IsTrue(failures[0].find("producer regression") != std::string::npos, L"and says it is a regression, not missing hardware");
 		}
 
 		// SK-MV guard 3 for the long pair: an ACTIVE optical-flow user that declared nothing is flagged by the governor's population guard
@@ -312,8 +392,8 @@ namespace VideoProcessorTest
 					adapter->GetDesc1(&desc);
 					if (desc.VendorId == 0x10DE) nvidia = adapter;
 				}
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "WarmEngineThroughThePlanHasAValidPairOnTheFirstTransientFrame",
-					nvidia != nullptr, "no NVIDIA adapter"))
+			// R4: the adapter check fails closed when the hardware is required.
+			if (!NvofProducerFailure::RequireNvidiaOrSkip("WarmEngineThroughThePlanHasAValidPairOnTheFirstTransientFrame", nvidia != nullptr))
 				return;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
@@ -566,6 +646,9 @@ namespace VideoProcessorTest
 		{
 			Assert::IsFalse(FallbackCatalog::NvofTemporalHints(false, true, false, true).engaged, L"everyday defaults: released");
 			const FallbackCatalog::Decision active = FallbackCatalog::NvofTemporalHints(true, true, false, true);
+			// Kept from the base (reviewer R7 tamper table): camera fit active is never silent. Under the split the camera stream runs
+			// unhinted on its own session while the shared stream stays hinted: a non-everyday state, so the entry is engaged.
+			Assert::IsTrue(active.engaged, L"camera active: never silent");
 			Assert::IsTrue(active.reason.find("whole shared pair stream") == std::string::npos &&
 				active.reason.find("governs every pair") == std::string::npos,
 				L"camera fit active: the text no longer says the camera setting governs every pair (owner decision P-NVOF-SPLIT)");
@@ -575,10 +658,61 @@ namespace VideoProcessorTest
 			Assert::IsTrue(activeSharedOff.reason != active.reason, L"the text is built from the shared state, not a fixed string");
 			const FallbackCatalog::Decision other = FallbackCatalog::NvofTemporalHints(false, false, false, false);
 			Assert::IsTrue(other.engaged && other.reason.find("OFF") != std::string::npos, L"everyday off shown");
+			// Restored base text pins (Lead 3 ruling R5), adapted only where the owner decision changed the wording: the shared stream
+			// is no longer "the whole" stream for "all consumers" (the camera fit has its own), so "hints X for the whole shared pair
+			// stream" becomes "hints X for the shared pair stream"; the state and settings words are unchanged.
+			Assert::IsTrue(other.reason.find("hints OFF for the shared pair stream") != std::string::npos &&
+				other.reason.find("camera fit inactive") != std::string::npos && other.reason.find("everyday off") != std::string::npos,
+				L"everyday off shown (base pin, adapted)");
 			const FallbackCatalog::Decision optInIdle = FallbackCatalog::NvofTemporalHints(false, true, true, true);
 			Assert::IsTrue(optInIdle.engaged, L"a non-default camera setting is shown even while the camera fit is inactive");
 			const FallbackCatalog::Decision optInActive = FallbackCatalog::NvofTemporalHints(true, true, true, true);
+			Assert::IsTrue(optInActive.engaged, L"camera opt-in shown (kept from the base)");
+			Assert::IsTrue(optInActive.reason.find("hints ON for the shared pair stream") != std::string::npos &&
+				optInActive.reason.find("camera fit active") != std::string::npos &&
+				optInActive.reason.find("camera fit ON") != std::string::npos && optInActive.reason.find("everyday ON") != std::string::npos,
+				L"camera opt-in text (base pin, adapted)");
 			Assert::IsTrue(optInActive.reason != active.reason, L"the camera stream's hinted (diagnostic) state differs from unhinted");
+
+			// R7 F1: the base's camera-active positive pins (3120565ac^ HintsStateIsPerSharedStreamAndShownAsInForce), adapted only where
+			// the owner decision changed what they state:
+			//   base "hints OFF for the whole shared pair stream (all consumers)" -> the shared stream is now ON (everyday setting) and
+			//   not "the whole" stream: "hints ON for the shared pair stream (de-judder, interpolation and every other consumer";
+			//   base "camera fit active" -> kept verbatim;
+			//   base "de-judder and interpolation included" (the consumers the camera setting governed) -> the same consumers, now named
+			//   as the shared stream's: "de-judder, interpolation and every other consumer".
+			Assert::IsTrue(active.reason.find("hints ON for the shared pair stream (de-judder, interpolation and every other consumer") !=
+				std::string::npos, L"names the state in force for the shared stream's consumers (base pin, adapted)");
+			Assert::IsTrue(active.reason.find("camera fit active") != std::string::npos, L"names why (base pin)");
+			Assert::IsTrue(active.reason.find("unhinted") != std::string::npos, L"and the camera stream's own state");
+			Assert::IsTrue(optInActive.reason.find("hinted by the diagnostic setting") != std::string::npos, L"the opt-in's camera state");
+
+			// R7 F1: the entry built from HintsShown (as VectorEngine does) == the state HintsApply uses (base assert restored).
+			using HC = MotionAhead::Producer::HintConsumer;
+			using PS = MotionAhead::Producer::PairStream;
+			MotionAhead::Producer producer;
+			producer.SetTemporalHints(HC::Camera, false);   // the default, independent of the environment opt-in
+			const auto entryOf = [](const MotionAhead::Producer::HintsState& s)
+			{ return FallbackCatalog::NvofTemporalHints(s.cameraActive, s.inForce, s.cameraOn, s.otherOn); };
+			producer.SetCameraConsumes(false);
+			MotionAhead::Producer::HintsState s = producer.HintsShown();
+			Assert::IsTrue(s.inForce == producer.HintsApply(PS::Shared, true), L"shown == in force (camera inactive)");
+			Assert::IsFalse(entryOf(s).engaged, L"today's everyday state: no entry");
+			producer.SetCameraConsumes(true);
+			s = producer.HintsShown();
+			Assert::IsTrue(s.inForce && s.inForce == producer.HintsApply(PS::Shared, true), L"shown == in force (camera active): shared ON");
+			const FallbackCatalog::Decision shown = entryOf(s);
+			Assert::IsTrue(shown.engaged, L"camera active: never silent (built from HintsShown)");
+			Assert::IsTrue(shown.reason.find("hints ON for the shared pair stream") != std::string::npos &&
+				shown.reason.find("camera fit active") != std::string::npos, L"the entry states the shown state");
+			producer.SetTemporalHints(HC::Camera, true);   // the diagnostic opt-in while the camera is active
+			s = producer.HintsShown();
+			Assert::IsTrue(s.inForce == producer.HintsInForce() && s.cameraOn, L"shown == in force (opt-in)");
+			Assert::IsTrue(entryOf(s).reason.find("hinted by the diagnostic setting") != std::string::npos);
+			producer.SetTemporalHints(HC::Camera, false);
+			producer.SetCameraConsumes(false);
+			s = producer.HintsShown();
+			Assert::IsTrue(s.inForce && !entryOf(s).engaged, L"camera off again: hints ON, no entry");
 		}
 
 		// Red D (CPU), owner decision P-NVOF-SPLIT 2026-12-05: the camera fit's own session is counted under SessionKind::Camera, apart
@@ -636,8 +770,8 @@ namespace VideoProcessorTest
 					adapter->GetDesc1(&desc);
 					if (desc.VendorId == 0x10DE) nvidia = adapter;
 				}
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "ExactlyOneEngineAcrossProducerDejudderAndLongPair",
-					nvidia != nullptr, "no NVIDIA adapter"))
+			// R4: the adapter check fails closed when the hardware is required.
+			if (!NvofProducerFailure::RequireNvidiaOrSkip("ExactlyOneEngineAcrossProducerDejudderAndLongPair", nvidia != nullptr))
 				return;
 			CComPtr<ID3D11Device> device;
 			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nvidia, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr)));
@@ -729,7 +863,9 @@ namespace VideoProcessorTest
 			}
 
 			{
-				// The long-pair service: its own (hinted) session is counted apart; the Engine count must not move.
+				// CFA-4 (owner 2026-12-05, OD:1176): the long pair runs on the producer's ONE session. Adapted from the old step (a standalone
+				// service with its own hinted session, Peak(Hinted) == 1 accepted): the service is bound to the producer, needs no adapter of
+				// its own, and the pair must run on the producer's Engine session (NVOF path, no seeded search here: the session is open).
 				std::vector<uint8_t> hl(static_cast<size_t>(W / 2) * (H / 2)), hr(hl.size());
 				for (int y = 0; y < H / 2; ++y)
 					for (int x = 0; x < W / 2; ++x)
@@ -737,33 +873,62 @@ namespace VideoProcessorTest
 						hl[static_cast<size_t>(y) * (W / 2) + x] = lumaAt(0, 2 * x, 2 * y);
 						hr[static_cast<size_t>(y) * (W / 2) + x] = lumaAt(1, 2 * x, 2 * y);
 					}
+				// The producer's ledger (kUserNvofProducer) before the long pair: its ring only (no request, no long-pair texture yet).
+				auto producerBytes = [] {
+					uint64_t bytes = 0;
+					for (const auto& h : VpSkeleton::VramUsers::Instance().Take().heldById)
+						if (h.first == VpSkeleton::kUserNvofProducer) bytes = h.second;
+					return bytes;
+				};
+				const uint64_t beforeLongPair = producerBytes();
 				VpLongPair::Service service;
-				service.SetAdapter(nvidia);
-				const VpLongPair::Result r = service.RunNow(hl.data(), hr.data(), W / 2, H / 2, nullptr);
-				Assert::IsTrue(r.ok, L"the long pair produced a field (hinted session or the visible seeded search)");
-				Assert::AreEqual(1, Sessions::Open(SessionKind::Engine, gpu), L"the long-pair service opened no Engine");
-				// The step must PROVE a hinted session or say why not: a pair that ran on the NVOF session was counted (peak 1 on this GPU);
-				// a pair that took the seeded search must carry the reason the session did not open (never an unexplained skip).
-				if (r.path == VpLongPair::Path::NvofHinted || r.path == VpLongPair::Path::NvofUnhinted)
+				service.SetNvofExecutor(std::shared_ptr<MotionAhead::Producer>(&producer, [](MotionAhead::Producer*) {}));   // non-owning
+				const uint64_t ticket = service.SubmitLongPair(hl.data(), hr.data(), W / 2, H / 2, nullptr);
+				Assert::IsTrue(ticket > 0, L"the long pair was accepted");
+				VpLongPair::Result r;
+				bool taken = false;
+				for (int k = 0; k < 2000 && !taken; ++k)
 				{
-					Assert::AreEqual(1, Sessions::Peak(SessionKind::Hinted, gpu), L"the long pair ran on a hinted session and the guard counted it");
-					// Both rings are in the governor's ledger, each under its own user: the producer's (protected, fixed T0) and the long pair's
-					// (T2, sheddable).
-					const VpSkeleton::VramUsers::Snapshot held = VpSkeleton::VramUsers::Instance().Take();
-					uint64_t nvof = 0, longPair = 0;
-					for (const auto& h : held.heldById)
-					{
-						if (h.first == VpSkeleton::kUserNvofProducer) nvof = h.second;
-						if (h.first == VpSkeleton::kUserLongPair) longPair = h.second;
-					}
-					Assert::AreEqual<uint64_t>(NvOpticalFlow::RingBytes(W / 2, H / 2, false, false), nvof, L"the producer's ring");
-					Assert::AreEqual<uint64_t>(NvOpticalFlow::RingBytes(W / 2, H / 2, false, true), longPair, L"the long pair's ring, its own user");
-					Assert::IsTrue(held.unpopulated.empty(), L"no active optical-flow user is undeclared");
+					taken = service.TryTake(ticket, r);
+					if (!taken) std::this_thread::sleep_for(std::chrono::milliseconds(5));
 				}
-				else
-					Assert::IsFalse(r.why.reason.empty(), L"seeded search without a reason for the session not opening");
-				Logger::WriteMessage(("long-pair path " + std::string(VpLongPair::PathName(r.path)) + ", hinted sessions at peak: " +
+				Assert::IsTrue(taken, L"the long pair finished");
+				Assert::IsTrue(r.ok && r.path == VpLongPair::Path::NvofUnhinted,
+					L"no hint: the producer's session ran the pair unhinted (never a second session, never the seeded search here)");
+				Assert::AreEqual(1, Sessions::Open(SessionKind::Engine, gpu), L"the long pair opened no Engine");
+				Assert::AreEqual(0, Sessions::Peak(SessionKind::Hinted, gpu), L"and no Hinted session: the long pair has none of its own");
+				Assert::AreEqual(1ull, producer.GetStats().longPairs, L"the producer served it");
+				// The producer's ledger, EXACT (R8: the >= bar is replaced by a derivation from the production declarations,
+				// MotionAheadProducer.cpp; w x h = the session size W/2 x H/2, gw x gh = ceil(w/4) x ceil(h/4)):
+				//   EnsureSize:              RingBytes(w, h, false, false) + (kLumaRingSlots - 2) * w * h, kLumaRingSlots = 3
+				//                            (MotionAheadProducer.h, a private constant: the luma ring keeps 3 R8 planes, RingBytes counts 2);
+				//   EnsureRequestTextures:   2 * w * h (the pair's two R8 inputs, shared with the off-chain requests; first used here);
+				//   EnsureLongPairTextures:  gw * gh * 4 (the R16G16_SINT hint texture = RingBytes' hint term; the readback copies are
+				//                            staging = system RAM, not declared). Made for every long pair, hinted or not.
+				// So before the long pair: RingBytes(w, h, false, false) + w * h; after: + 2 * w * h + gw * gh * 4, i.e.
+				// RingBytes(w, h, false, true) + 3 * w * h. No camera session (not consuming), no request ran before.
+				// The long pair's hint texture is declared under the producer's user (kUserLongPair is no longer declared).
+				const VpSkeleton::VramUsers::Snapshot held = VpSkeleton::VramUsers::Instance().Take();
+				uint64_t nvof = 0, longPair = 0;
+				for (const auto& h : held.heldById)
+				{
+					if (h.first == VpSkeleton::kUserNvofProducer) nvof = h.second;
+					if (h.first == VpSkeleton::kUserLongPair) longPair = h.second;
+				}
+				const uint64_t plane = static_cast<uint64_t>(W / 2) * static_cast<uint64_t>(H / 2);
+				const uint64_t gridCells = static_cast<uint64_t>((W / 2 + 3) / 4) * static_cast<uint64_t>((H / 2 + 3) / 4);
+				Assert::AreEqual<uint64_t>(NvOpticalFlow::RingBytes(W / 2, H / 2, false, false) + plane, beforeLongPair,
+					L"before the long pair: the producer's ring (RingBytes + the third luma-ring plane), exactly");
+				Assert::AreEqual<uint64_t>(2 * plane + gridCells * 4, nvof - beforeLongPair,
+					L"the long pair adds exactly its two input planes and its hint texture");
+				Assert::AreEqual<uint64_t>(NvOpticalFlow::RingBytes(W / 2, H / 2, false, true) + 3 * plane, nvof,
+					L"after the long pair: RingBytes with the hint term + three planes, exactly");
+				Assert::IsTrue(held.unpopulated.empty(), L"no active optical-flow user is undeclared");
+				Assert::AreEqual<uint64_t>(0, longPair, L"no separate long-pair ring (it runs in the producer's)");
+				Logger::WriteMessage(("long-pair path " + std::string(VpLongPair::PathName(r.path)) + ", producer ring " + std::to_string(nvof) +
+					" B, long-pair user " + std::to_string(longPair) + " B, hinted sessions at peak: " +
 					std::to_string(Sessions::Peak(SessionKind::Hinted, gpu)) + "\n").c_str());
+				service.SetNvofExecutor(nullptr);
 			}
 
 			Assert::AreEqual<unsigned long long>(0, Sessions::Violations(), L"a second Engine was never opened");
@@ -794,8 +959,8 @@ namespace VideoProcessorTest
 					adapter->GetDesc1(&desc);
 					if (desc.VendorId == 0x10DE) nvidia = adapter;
 				}
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, "TheFlowCarriesTheLumaPairOnlyWhileTheCameraConsumes",
-					nvidia != nullptr, "no NVIDIA adapter"))
+			// R4: the adapter check fails closed when the hardware is required.
+			if (!NvofProducerFailure::RequireNvidiaOrSkip("TheFlowCarriesTheLumaPairOnlyWhileTheCameraConsumes", nvidia != nullptr))
 				return;
 			CComPtr<ID3D11Device> device;
 			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nvidia, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr)));
