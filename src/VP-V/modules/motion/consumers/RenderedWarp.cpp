@@ -755,8 +755,10 @@ if (b.x < size.x && b.y < size.y) {
 			used[n++] = { pl_var_vec3("cam_h2"), camH2, true };
 			if (hasLabels)
 			{
-				labelPitch[0] = 16.0f * static_cast<float>(field->params.w) / static_cast<float>(cameraLabels->params.w);
-				labelPitch[1] = 16.0f * static_cast<float>(field->params.h) / static_cast<float>(cameraLabels->params.h);
+				// LS-MO-CONS item 1: the label grid's pitch in the field's source pixels, derived (not 16 * ratio).
+				DeriveGridPitch(static_cast<int>(static_cast<float>(field->params.w) * kFieldPitchPx),
+					static_cast<int>(static_cast<float>(field->params.h) * kFieldPitchPx),
+					cameraLabels->params.w, cameraLabels->params.h, labelPitch);
 				used[n++] = { pl_var_vec2("label_pitch"), labelPitch, true };
 				descriptors[numDesc++] = Sampled("cam_labels", cameraLabels);
 			}
@@ -934,8 +936,10 @@ if (b.x < size.x && b.y < size.y) {
 			used[n++] = { pl_var_vec3("cam_h2"), camH2, true };
 			if (hasLabels)
 			{
-				labelPitch[0] = 16.0f * static_cast<float>(field->params.w) / static_cast<float>(cameraLabels->params.w);
-				labelPitch[1] = 16.0f * static_cast<float>(field->params.h) / static_cast<float>(cameraLabels->params.h);
+				// LS-MO-CONS item 1: the label grid's pitch in the field's source pixels, derived (not 16 * ratio).
+				DeriveGridPitch(static_cast<int>(static_cast<float>(field->params.w) * kFieldPitchPx),
+					static_cast<int>(static_cast<float>(field->params.h) * kFieldPitchPx),
+					cameraLabels->params.w, cameraLabels->params.h, labelPitch);
 				used[n++] = { pl_var_vec2("label_pitch"), labelPitch, true };
 				descriptors[numDesc++] = Sampled("cam_labels", cameraLabels);
 			}
