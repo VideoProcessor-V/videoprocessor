@@ -761,7 +761,6 @@ namespace SourceResolutionMonitor
 		uint64_t awaitEvidenceEpoch = 0;                 // render thread (live mode): no wish until a snapshot with evidenceEpoch >= this
 		bool awaitNoted = false;                         // the wait's status text was given once for this reset
 		bool uniformAwaitingEvidence = false;            // AutoFactor's verdict for the call, read by AutoFactors
-		std::atomic<const char*> lastRenderCause{ nullptr };
 		std::atomic<uint64_t> analysedThrough{ 0 };
 		std::atomic<uint64_t> releasedThrough{ 0 };   // the last release point (s - D) of ReleaseHeldFor; a result at or before it is late
 		std::atomic<unsigned long long> waitsMissed{ 0 }, heldDropped{ 0 }, heldStale{ 0 }, jobsDropped{ 0 }, clockStepsBack{ 0 }, submitSkipped{ 0 }, engagedReactive{ 0 };
@@ -806,6 +805,10 @@ namespace SourceResolutionMonitor
 		double lastSubmit = -1e9;
 		std::string signature;
 		std::string notReadLogged;
+		bool pictureTooSmall = false;   // SR-12: the last tile pass found no room for a tile (render thread)
+		bool haveRateRaw = false;       // SR-11: the source clock of the previous frame (render thread)
+		double lastRateRaw = 0.0;
+		unsigned rateStalled = 0;       // frames in a row whose source time did not move
 
 		// Worker side.
 		std::thread worker;
@@ -818,7 +821,10 @@ namespace SourceResolutionMonitor
 		bool haveJob = false;
 		bool workerPausedForTest;   // guarded by `mutex` (initialized false in Monitor::Monitor)
 		Job job;
-		std::atomic<const char*> discontinuityCause{ nullptr };
+		std::atomic<bool> discontinuityPending{ false };   // SR-10: a Discontinuity() cause waits for the worker (text in pendingCauseText)
+		std::mutex causeMutex;                              // leaf lock: the owned cause texts below
+		std::string pendingCauseText, renderCauseText;
+		bool haveRenderCause = false;
 		std::atomic<uint64_t> streamKey{ 0 };                       // R3 (SetStreamKey)
 		std::atomic<unsigned long long> staleJobsDropped{ 0 };
 		mutable std::atomic<unsigned long long> qualityFallbackReads[8] = {};   // per SourceIdentity::QualityConsumer (U12 SharedQuality)

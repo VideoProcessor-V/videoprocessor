@@ -801,7 +801,8 @@ if (tile < int(tiles) && g.y < ts) {
 
 	void Monitor::Discontinuity(const char* cause)
 	{
-		const char* const text = cause ? cause : "discontinuity";
+		// SR-10: the caller's text is copied (it may be a stack buffer); only owned text crosses to the worker.
+		const std::string text = cause ? cause : "discontinuity";
 		{
 			std::lock_guard<std::mutex> aheadLock(aheadMutex);
 			ClearAheadEventLocked();
@@ -811,13 +812,18 @@ if (tile < int(tiles) && g.y < ts) {
 			frameJudge.Reset();
 			u7AheadHistory.clear();
 		}
-		if (chainEnabled.load(std::memory_order_acquire)) chainEst->NoteDiscontinuity(text);   // any thread: a leaf lock
+		if (chainEnabled.load(std::memory_order_acquire)) chainEst->NoteDiscontinuity(text.c_str());   // any thread: a leaf lock
 		// A new era (results and jobs of the old one are dropped), taking effect at the render thread's next Frame / AutoFactor.
 		// SR-4: the epoch moves BEFORE the cause is published, so a worker that sees the cause also sees the new epoch.
 		const uint64_t newEpoch = epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
 		discontinuityEpoch.store(newEpoch, std::memory_order_release);
-		discontinuityCause.store(text, std::memory_order_release);
-		lastRenderCause.store(text, std::memory_order_release);
+		{
+			std::lock_guard<std::mutex> causeLock(causeMutex);
+			pendingCauseText = text;
+			renderCauseText = text;
+			haveRenderCause = true;
+		}
+		discontinuityPending.store(true, std::memory_order_release);
 		autoReset.store(true, std::memory_order_release);
 		wake.notify_all();
 	}
@@ -1517,12 +1523,23 @@ if (tile < int(tiles) && g.y < ts) {
 		{
 			if (!signature.empty()) Discontinuity("source format change");
 			signature = sig;
+			pictureTooSmall = false;   // judged again by the next tile pass of the new format
 		}
-		if (notRead != notReadLogged)
+		// SR-11: frame-bound with a source clock that does not move (no source or capture rate) stops the
+		// analysis; shown, never silent. Two frames in a row without a step is the sign (one repeat can be a repeat).
+		if (frameBound.load(std::memory_order_acquire) && haveRateRaw && raw == lastRateRaw) ++rateStalled;
+		else rateStalled = 0;
+		haveRateRaw = true;
+		lastRateRaw = raw;
+		// SR-12: a picture too small for the tile grid has nothing to measure (SubmitTiles found no place for a tile).
+		std::string shown = notRead;
+		if (shown.empty() && rateStalled >= 2) shown = "no rate";
+		if (shown.empty() && pictureTooSmall) shown = "picture too small";
+		if (shown != notReadLogged)
 		{
-			notReadLogged = notRead;
+			notReadLogged = shown;
 			std::lock_guard<std::mutex> lock(mutex);
-			snapshot.notRead = notRead;
+			snapshot.notRead = shown;
 		}
 		if (luma && chainEnabled.load(std::memory_order_acquire))
 		{
@@ -1618,6 +1635,7 @@ if (tile < int(tiles) && g.y < ts) {
 		// Frame-bound: the dense grid as of the released analysis, not as the worker is now.
 		const bool dense = bound ? denseGridApplied.load(std::memory_order_acquire) : denseGrid.load(std::memory_order_acquire);
 		const std::vector<SourceResolution::TilePlace> places = SourceResolution::PlaceTiles(x0, y0, w, h, tileSize, dense, &baseTiles);
+		pictureTooSmall = places.empty();   // read by NoteSource at the next frame (render thread both)
 		if (places.empty()) return;
 		float origins[2 * kMaxTiles] = {};
 		const int tiles = (std::min)(kMaxTiles, static_cast<int>(places.size()));
@@ -1774,13 +1792,19 @@ if (tile < int(tiles) && g.y < ts) {
 		for (;;)
 		{
 			Job current;
-			const char* cause = nullptr;
+			std::string cause;
+			bool haveCause = false;
 			bool have = false;
 			{
 				std::unique_lock<std::mutex> lock(mutex);
-				wake.wait(lock, [this] { return stopping || (!workerPausedForTest && (haveJob || !jobQueue.empty() || discontinuityCause.load(std::memory_order_acquire))); });
+				wake.wait(lock, [this] { return stopping || (!workerPausedForTest && (haveJob || !jobQueue.empty() || discontinuityPending.load(std::memory_order_acquire))); });
 				if (stopping) return;
-				cause = discontinuityCause.exchange(nullptr, std::memory_order_acq_rel);
+				haveCause = discontinuityPending.exchange(false, std::memory_order_acq_rel);
+				if (haveCause)
+				{
+					std::lock_guard<std::mutex> causeLock(causeMutex);
+					cause = pendingCauseText;
+				}
 				if (!jobQueue.empty())
 				{
 					// Frame-bound FIFO.
@@ -1801,11 +1825,11 @@ if (tile < int(tiles) && g.y < ts) {
 			}
 			// Efficiency 2026-10-24: evidenceMutex (then mutex) serialises a reset with an analysis
 			// whose kernel fit runs with `mutex` released (tests analyse on their own thread).
-			if (cause)
+			if (haveCause)
 			{
 				std::lock_guard<std::mutex> evidenceGuard(evidenceMutex);
 				std::lock_guard<std::mutex> lock(mutex);
-				ResetEvidence(cause);
+				ResetEvidence(cause.c_str());
 			}
 			if (!have) continue;
 			// R3: a job queued before a FULL resync whose reset ran first (keys 0 when not driven).
@@ -3241,6 +3265,8 @@ if (tile < int(tiles) && g.y < ts) {
 		submitClock.Reset();
 		decideClock.Reset();
 		lastSubmit = -1e9;
+		haveRateRaw = false;
+		rateStalled = 0;
 		haveBoundWaitSeq = false;
 		lastBoundWaitSeq = 0;
 		denseGridApplied.store(false, std::memory_order_release);
@@ -3263,7 +3289,11 @@ if (tile < int(tiles) && g.y < ts) {
 		frameBound.store(on, std::memory_order_release);
 		// A fresh era on the render side (the clocks changed domain): no worker-side reset, so the
 		// analysis already under way is not disturbed; what is visible is reset at the next Frame / AutoFactor.
-		lastRenderCause.store("frame-bound mode changed", std::memory_order_release);
+		{
+			std::lock_guard<std::mutex> causeLock(causeMutex);
+			renderCauseText = "frame-bound mode changed";
+			haveRenderCause = true;
+		}
 		epoch.fetch_add(1, std::memory_order_acq_rel);
 		autoReset.store(true, std::memory_order_release);
 	}
@@ -3576,8 +3606,8 @@ if (tile < int(tiles) && g.y < ts) {
 		visible.kernel = -1;
 		visible.kernelVotes = visible.kernelAgree = 0;
 		++visible.discontinuities;
-		const char* cause = lastRenderCause.load(std::memory_order_acquire);
-		visible.lastDiscontinuity = cause ? cause : "discontinuity";
+		std::lock_guard<std::mutex> causeLock(causeMutex);
+		visible.lastDiscontinuity = haveRenderCause ? renderCauseText : std::string("discontinuity");
 	}
 
 	double Monitor::BeginBoundFrame(uint64_t sourceSequence, double seconds)
