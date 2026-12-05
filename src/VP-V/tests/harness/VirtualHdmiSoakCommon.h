@@ -1885,6 +1885,15 @@ namespace SoakCommon
 		std::string computeOnceDuplicateDetail;
 		std::string gpuUnattributedDetail;
 		int postWarmupShaderCompiles = 0;
+		// soak-shader: postWarmupShaderCompiles is the SUM of two independent signals, so every existing
+		// "== 0" assertion requires both to be 0: the log-text scan (kept below, duration/log-level bound)
+		// and the renderer's own pl_cache compile counter (VpvCalls::GetShaderCompileStats), read at the
+		// renderer-side warm-up mark and at the leg's end. A counter that cannot be read fails closed.
+		int postWarmupLogCompiles = 0;
+		long long postWarmupRenderCompiles = -1;
+		long long postWarmupAmbiguousCompiles = -1;
+		bool shaderCompileCounterBroken = false;
+		std::string shaderCompileDetail;
 		int logErrorsOrNans = 0;
 		uint64_t firstMainLoopSeq = 0;
 		uint64_t finalGpuSourceSeq = 0;
@@ -2097,6 +2106,110 @@ namespace SoakCommon
 		const std::vector<BYTE>* customBuffer = nullptr;
 	};
 
+	// -------------------------------------------------------------------------
+	// soak-shader: render-thread shader-compile counter windows (spec 4b harness side)
+	// -------------------------------------------------------------------------
+	struct ShaderCompileSample
+	{
+		bool valid = false;
+		long long render = 0;
+		long long ambiguous = 0;
+		long long objects = 0;
+	};
+
+	// Deduces the counter types from the VpvCalls signature, so the harness reads whatever integer
+	// widths the export uses. Returns an invalid sample when the renderer cannot answer.
+	template <class R, class A, class O>
+	inline ShaderCompileSample ReadShaderCompileStats(bool (*get)(IVideoRenderer*, R&, A&, O&), IVideoRenderer* extension)
+	{
+		ShaderCompileSample sample;
+		R render{};
+		A ambiguous{};
+		O objects{};
+		if (!extension || !get(extension, render, ambiguous, objects))
+			return sample;
+		sample.valid = true;
+		sample.render = static_cast<long long>(render);
+		sample.ambiguous = static_cast<long long>(ambiguous);
+		sample.objects = static_cast<long long>(objects);
+		return sample;
+	}
+
+	inline ShaderCompileSample SampleShaderCompiles(IVideoRenderer* extension)
+	{
+		return ReadShaderCompileStats(&VpvCalls::GetShaderCompileStats, extension);
+	}
+
+	// The renderer itself (not the harness's send count) has reached `targetSeq`: presented, or GPU-completed
+	// under VP_TEST_ALLOW_OCCLUDED_DESKTOP; both advance latestGpuSourceSequence.
+	inline bool RendererReachedSourceSeq(IVideoRenderer* renderer, uint64_t targetSeq)
+	{
+		RendererRenderLoad load{};
+		return renderer && renderer->GetRenderLoad(load) && load.latestGpuSourceSequence >= targetSeq;
+	}
+
+	// Accumulates counter deltas over the measured windows of one leg: from the renderer-side warm-up mark
+	// to the leg's end, split at mid-leg renderer rebuilds (each renderer instance has its own counter).
+	// Anything that makes a delta unmeasurable marks the window broken: the leg then fails closed.
+	struct ShaderCompileWindow
+	{
+		bool open = false;
+		bool everOpened = false;
+		bool broken = false;
+		ShaderCompileSample base;
+		long long render = 0;
+		long long ambiguous = 0;
+		std::string detail;
+
+		void Fail(const std::string& why)
+		{
+			broken = true;
+			if (!detail.empty())
+				detail += "; ";
+			detail += why;
+		}
+
+		void Open(const ShaderCompileSample& sample, const std::string& where)
+		{
+			everOpened = true;
+			if (!sample.valid)
+			{
+				Fail("compile counter unavailable at " + where);
+				return;
+			}
+			base = sample;
+			open = true;
+		}
+
+		void Close(const ShaderCompileSample& sample, const std::string& where)
+		{
+			if (!open)
+				return;
+			open = false;
+			if (!sample.valid)
+			{
+				Fail("compile counter unavailable at " + where);
+				return;
+			}
+			if (sample.render < base.render || sample.ambiguous < base.ambiguous)
+			{
+				Fail("compile counter went backwards at " + where);
+				return;
+			}
+			const long long renderDelta = sample.render - base.render;
+			const long long ambiguousDelta = sample.ambiguous - base.ambiguous;
+			render += renderDelta;
+			ambiguous += ambiguousDelta;
+			if (renderDelta > 0 || ambiguousDelta > 0)
+			{
+				if (!detail.empty())
+					detail += "; ";
+				detail += "+" + std::to_string(renderDelta) + " render / +" + std::to_string(ambiguousDelta) +
+					" ambiguous compiles up to " + where + " (cache objects " + std::to_string(sample.objects) + ")";
+			}
+		}
+	};
+
 	struct SoakLegOptions
 	{
 		std::string name;
@@ -2127,6 +2240,9 @@ namespace SoakCommon
 		bool overrideResetLatchAfter = false;
 		bool resetLatchAfterRun = true;
 		bool allowOccludedOffscreen = false;
+		// soak-shader: true only for a leg that EXPECTS preparation-worker warm-ups after the warm-up mark;
+		// then compiles in frame windows that overlap a worker job are reported but not charged.
+		bool expectWorkerWarmups = false;
 		std::string customDllPath;
 		HWND reuseHwnd = nullptr;
 		bool keepHwndOnClose = false;
@@ -2282,14 +2398,36 @@ namespace SoakCommon
 		size_t capturesRequested = 0;
 		size_t warmupLogMark = 0;
 		res.firstMainLoopSeq = seq + 1;
+		// soak-shader 4b.5: the warm-up mark is taken on the RENDERER's clock (it has presented or GPU-completed
+		// warmupFrames frames of this leg), not on the harness's sends; the budget stays warmupFrames frames.
+		const bool measuresPostWarmup = opt.totalFrames > opt.warmupFrames;
+		const uint64_t warmupTargetSeq = res.firstMainLoopSeq + static_cast<uint64_t>((std::max)(0, opt.warmupFrames));
+		bool warmupMarked = false;
+		ShaderCompileWindow compileWindow;
+		bool compileRebaselinePending = false;
+		uint64_t compileRebaselineAfterSeq = 0;
+		auto takeWarmupMark = [&]() {
+			if (warmupMarked || !RendererReachedSourceSeq(handle.renderer, warmupTargetSeq))
+				return;
+			warmupMarked = true;
+			warmupLogMark = CurrentLogCount();
+			compileWindow.Open(SampleShaderCompiles(handle.extension), "the warm-up mark");
+		};
 
 		for (int f = 0; f < opt.totalFrames; ++f)
 		{
 			if (f == opt.warmupFrames)
 			{
-				warmupLogMark = CurrentLogCount();
 				if (opt.onWarmupComplete)
 					opt.onWarmupComplete();
+			}
+			if (measuresPostWarmup && f >= opt.warmupFrames)
+				takeWarmupMark();
+			if (compileRebaselinePending && RendererReachedSourceSeq(handle.renderer, compileRebaselineAfterSeq + 1))
+			{
+				// The rebuilt renderer has rendered its first frame of this leg: measure it from here on.
+				compileRebaselinePending = false;
+				compileWindow.Open(SampleShaderCompiles(handle.extension), "the first frame after a mid-leg rebuild");
 			}
 
 			const size_t slot = static_cast<size_t>(slotCursor++) % ringCount;
@@ -2329,6 +2467,14 @@ namespace SoakCommon
 				// existing HWND while preserving accumulated LogLines() across both instances.
 				const HWND keptHwnd = handle.hwnd;
 				const bool prevOwnsHwnd = handle.ownsHwnd;
+				// soak-shader: close the old instance's counter window; the new instance is measured from its
+				// first rendered frame of this leg (its counter starts at zero with its own pl_cache).
+				if (compileWindow.open)
+				{
+					compileWindow.Close(SampleShaderCompiles(handle.extension), "a mid-leg rebuild");
+					compileRebaselinePending = true;
+					compileRebaselineAfterSeq = seq;
+				}
 				handle.ownsHwnd = false;
 				const auto rebuildCloseStart = std::chrono::steady_clock::now();
 				handle.Close();
@@ -2580,6 +2726,29 @@ namespace SoakCommon
 		if (VpvCalls::GetModuleStatus(handle.extension, "vp", status))
 			res.vpModuleStatus = CStringA(status).GetString();
 
+		// soak-shader: a renderer that lags its sends reaches the mark late; give it a bounded chance,
+		// then close the window after the last frame. A window that never opened fails closed.
+		if (measuresPostWarmup)
+		{
+			const auto markDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+			while (!warmupMarked && std::chrono::steady_clock::now() < markDeadline)
+			{
+				takeWarmupMark();
+				PumpWindowMessages();
+				std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			}
+			if (compileRebaselinePending && RendererReachedSourceSeq(handle.renderer, compileRebaselineAfterSeq + 1))
+			{
+				compileRebaselinePending = false;
+				compileWindow.Open(SampleShaderCompiles(handle.extension), "the first frame after a mid-leg rebuild");
+			}
+			compileWindow.Close(SampleShaderCompiles(handle.extension), "the leg's end");
+			if (!warmupMarked)
+				compileWindow.Fail("the renderer never reached the warm-up mark (source seq " + std::to_string(warmupTargetSeq) + ")");
+			if (compileRebaselinePending)
+				compileWindow.Fail("the rebuilt renderer never rendered a frame of this leg");
+		}
+
 		const auto closeStart = std::chrono::steady_clock::now();
 		handle.Close();
 		res.stopAndDestroyMs = std::chrono::duration<double, std::milli>(
@@ -2596,6 +2765,18 @@ namespace SoakCommon
 			logTimes = LogTimes();
 		}
 		ParseLogDiagnostics(res.log, logTimes, warmupLogMark, res);
+		res.postWarmupLogCompiles = res.postWarmupShaderCompiles;
+		if (measuresPostWarmup)
+		{
+			res.shaderCompileCounterBroken = compileWindow.broken;
+			res.postWarmupRenderCompiles = compileWindow.broken ? -1 : compileWindow.render;
+			res.postWarmupAmbiguousCompiles = compileWindow.broken ? -1 : compileWindow.ambiguous;
+			res.shaderCompileDetail = compileWindow.detail;
+			long long charged = compileWindow.broken ? 1 : compileWindow.render;
+			if (!compileWindow.broken && !opt.expectWorkerWarmups)
+				charged += compileWindow.ambiguous;
+			res.postWarmupShaderCompiles += static_cast<int>((std::min)(charged, 1000000LL));
+		}
 		return res;
 	}
 

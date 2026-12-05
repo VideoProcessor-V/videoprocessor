@@ -1689,6 +1689,14 @@
     <ClCompile Include="..\VP-V\modules\scaling\rebase\tests\RebaseWarmupJobTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
+    <!-- soak-shader (red tests): render-thread shader-compile counter + motion warm-up key/gate -->
+    <ClCompile Include="..\VP-V\core\tests\ShaderCompileCounterTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\tests\MotionWarmupTests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\scaling\geometry\tests\SourceGeometrySetTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>

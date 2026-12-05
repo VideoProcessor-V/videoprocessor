@@ -4454,3 +4454,124 @@ namespace VideoProcessorTest
 		}
 	};
 }
+
+// soak-shader (spec D:\codex\vp-handover\p3-audit\soak-shader-spec.md 4b harness side): CPU tests of the
+// detector's counter windows. The soak legs charge postWarmupShaderCompiles with the renderer's own compile
+// counter (any duration, any log level) on top of the log scan; these prove the accumulation is exact across
+// mid-leg rebuilds and that every unmeasurable window fails closed instead of reading as zero.
+namespace SoakShaderCompileWindowTest
+{
+	inline bool FakeStatsAnswer(IVideoRenderer*, unsigned int& render, unsigned long long& ambiguous, int& objects)
+	{
+		render = 7u;
+		ambiguous = 2ull;
+		objects = 41;
+		return true;
+	}
+
+	inline bool FakeStatsRefuse(IVideoRenderer*, unsigned int& render, unsigned long long& ambiguous, int& objects)
+	{
+		render = 99u;
+		ambiguous = 99ull;
+		objects = 99;
+		return false;
+	}
+
+	inline ShaderCompileSample Sample(long long render, long long ambiguous)
+	{
+		ShaderCompileSample sample;
+		sample.valid = true;
+		sample.render = render;
+		sample.ambiguous = ambiguous;
+		sample.objects = 100 + render + ambiguous;
+		return sample;
+	}
+}
+
+namespace VideoProcessorTest
+{
+	TEST_CLASS(SoakShaderCompileWindowTests)
+	{
+	public:
+		TEST_METHOD(DeltaFromTheMarkToTheEndIsCharged)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			ShaderCompileWindow window;
+			window.Open(Sample(12, 3), "mark");
+			window.Close(Sample(15, 4), "end");
+			Assert::IsFalse(window.broken);
+			Assert::AreEqual(3LL, window.render, L"only compiles after the mark are charged");
+			Assert::AreEqual(1LL, window.ambiguous);
+			Assert::IsFalse(window.detail.empty(), L"a charged window explains itself");
+		}
+
+		TEST_METHOD(QuietWindowChargesNothing)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			ShaderCompileWindow window;
+			window.Open(Sample(40, 0), "mark");
+			window.Close(Sample(40, 0), "end");
+			Assert::IsFalse(window.broken);
+			Assert::AreEqual(0LL, window.render);
+			Assert::AreEqual(0LL, window.ambiguous);
+		}
+
+		TEST_METHOD(RebuildSplitsTheWindowAndBothHalvesAreCharged)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			ShaderCompileWindow window;
+			window.Open(Sample(5, 0), "mark");
+			window.Close(Sample(7, 0), "rebuild");
+			window.Open(Sample(0, 0), "first frame after rebuild");   // a new instance counts from zero
+			window.Close(Sample(1, 2), "end");
+			Assert::IsFalse(window.broken, L"a rebuild with a re-opened window is measurable");
+			Assert::AreEqual(3LL, window.render, L"2 before the rebuild + 1 after it");
+			Assert::AreEqual(2LL, window.ambiguous);
+		}
+
+		TEST_METHOD(UnreadableOrBackwardCounterFailsClosed)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			{
+				ShaderCompileWindow window;
+				window.Open(ShaderCompileSample{}, "mark");
+				window.Close(Sample(0, 0), "end");
+				Assert::IsTrue(window.broken, L"no counter at the mark: fail closed");
+				Assert::IsFalse(window.detail.empty());
+			}
+			{
+				ShaderCompileWindow window;
+				window.Open(Sample(3, 0), "mark");
+				window.Close(ShaderCompileSample{}, "end");
+				Assert::IsTrue(window.broken, L"no counter at the end: fail closed");
+			}
+			{
+				ShaderCompileWindow window;
+				window.Open(Sample(9, 1), "mark");
+				window.Close(Sample(2, 1), "end");
+				Assert::IsTrue(window.broken, L"a counter that went backwards (an unnoticed reset) is not a zero");
+			}
+			{
+				ShaderCompileWindow window;
+				window.Open(Sample(9, 4), "mark");
+				window.Close(Sample(9, 0), "end");
+				Assert::IsTrue(window.broken, L"an ambiguous counter that went backwards fails closed too");
+			}
+		}
+
+		TEST_METHOD(ReadShaderCompileStatsMapsAnswerAndRefusal)
+		{
+			using namespace SoakShaderCompileWindowTest;
+			int anchor = 0;
+			IVideoRenderer* fake = reinterpret_cast<IVideoRenderer*>(&anchor);   // never dereferenced by the fakes
+			const ShaderCompileSample answered = ReadShaderCompileStats(&FakeStatsAnswer, fake);
+			Assert::IsTrue(answered.valid);
+			Assert::AreEqual(7LL, answered.render);
+			Assert::AreEqual(2LL, answered.ambiguous);
+			Assert::AreEqual(41LL, answered.objects);
+			Assert::IsFalse(ReadShaderCompileStats(&FakeStatsRefuse, fake).valid, L"a refusing renderer is not a zero");
+			Assert::IsFalse(ReadShaderCompileStats(&FakeStatsAnswer, nullptr).valid, L"no renderer is not a zero");
+			Assert::IsFalse(SampleShaderCompiles(nullptr).valid, L"the real export path: no renderer, no sample");
+		}
+	};
+}
