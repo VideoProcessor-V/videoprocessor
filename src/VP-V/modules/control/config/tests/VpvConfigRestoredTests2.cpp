@@ -319,7 +319,8 @@ namespace
 		require(latency->value() == 0 && !byTime->isChecked(), "By frames did not switch the time off");
 		byTime->click();
 		QCoreApplication::processEvents();
-		require(latency->value() == 200, "By time did not start at 200 ms");
+		// CFB-LAT: By time from Off starts at the standard delay (DelayBudget::Inputs().budgetMs), not 200 ms.
+		require(latency->value() == static_cast<int>(std::lround(DelayBudget::Inputs().budgetMs)), "By time did not start at the standard delay");
 		saveVpv(dlg);
 		require(sectionBlock(readText(vpv), "[queue.Timed]").contains("target_latency_ms: 200"), "the time target not saved");
 	}
@@ -462,6 +463,9 @@ namespace
 		const QString card = requireControl<QLabel>(dlg, Vpv::ObjectName(QStringLiteral("input.delay")))->text();
 		require(card.contains(QStringLiteral("<b>%1 ms</b>").arg(standard)),
 			("VP-V, unset: the Input tab delay card does not show the standard: " + S(card)).c_str());
+		// The card marks the unset delay as the default and states the AVR-safe ceiling.
+		require(card.contains(QStringLiteral("(default)")) && card.contains(QStringLiteral("AVR-safe: %1 ms").arg(avrSafe)),
+			("VP-V, unset: the Input tab delay card lacks the (default) marker or the AVR-safe value: " + S(card)).c_str());
 		const std::map<QString, int> rows = delayCardFrames(card);
 		for (const double fps : { 24000.0 / 1001.0, 25.0, 30000.0 / 1001.0, 50.0, 60000.0 / 1001.0 })
 		{
