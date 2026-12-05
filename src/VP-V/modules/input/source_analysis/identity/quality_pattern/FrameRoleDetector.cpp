@@ -783,6 +783,8 @@ namespace QualityPattern
 			return dec;
 		}
 		FrameRoleDecision fd = ClassifyTargetWithLead(idx, window_[idx].ev, 0, /*forceProvisional=*/true);
+		if (fd.produced && 0 < leadFrames_)
+			++counters_.leadReduced;
 		if (fd.produced)
 			window_[idx].emitted = true;
 		fd.flushedBeforeCut = std::move(pendingFlushed);

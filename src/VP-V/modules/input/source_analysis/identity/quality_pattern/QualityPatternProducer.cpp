@@ -127,7 +127,8 @@ namespace QualityPattern
 		if (job.node == nullptr || job.out == nullptr || job.outBytes < sizeof(Record))
 			return VpSkeleton::ChunkResult::Failed;
 		const uint64_t seq = job.seq;
-		// VPV-FALLBACK frame_pattern_lead_reduced: the clamp and the short lead are counted and engaged through Fallbacks()
+		// VPV-FALLBACK frame_pattern_lead_reduced: a graph lead above kMaxLeadFrames is clamped here; that is NOT a reduction below need (counted in
+		// leadClamped only). A lead below kMaxLeadFrames is the reduction: counted in leadShort and engaged through Fallbacks().
 		const uint8_t lead = product_ == VpSkeleton::kQualityPattern ? (std::min)(job.node->lead, FrameRoleDetector::kMaxLeadFrames) : uint8_t(0);
 
 		// Where the evidence starts: the next frame after the last pushed one when the chain is continuous, else a chain start at `seq`.
@@ -240,8 +241,9 @@ namespace QualityPattern
 			if (lead < FrameRoleDetector::kMaxLeadFrames)
 				++counters_.leadShort;
 			counters_.lastLeadUsed.store(lead, std::memory_order_relaxed);
+			counters_.windowJobs.store(job.node->history, std::memory_order_relaxed);
 			counters_.detectorLeadReduced.store(detector_.Counters().leadReduced, std::memory_order_relaxed);
-			const uint64_t total = counters_.leadClamped.load() + counters_.leadShort.load() + detector_.Counters().leadReduced;
+			const uint64_t total = counters_.leadShort.load() + detector_.Counters().leadReduced;
 			if (total > reductionSeen_)
 			{
 				reductionSeen_ = total;
@@ -276,10 +278,9 @@ namespace QualityPattern
 		std::vector<FallbackCatalog::Decision> out;
 		if (product_ != VpSkeleton::kQualityPattern)
 			return out;
-		const uint64_t reduced = counters_.detectorLeadReduced.load(std::memory_order_relaxed) + counters_.leadClamped.load(std::memory_order_relaxed) +
-			counters_.leadShort.load(std::memory_order_relaxed);
+		const uint64_t reduced = counters_.detectorLeadReduced.load(std::memory_order_relaxed) + counters_.leadShort.load(std::memory_order_relaxed);
 		const uint64_t jobs = counters_.jobs.load(std::memory_order_relaxed);
-		const bool recent = reduced > 0 && jobs - counters_.lastReductionJob.load(std::memory_order_relaxed) < kReductionWindowJobs;
+		const bool recent = reduced > 0 && jobs - counters_.lastReductionJob.load(std::memory_order_relaxed) < counters_.windowJobs.load(std::memory_order_relaxed);
 		const int wanted = static_cast<int>(FrameRoleDetector::kMaxLeadFrames);
 		const int used = static_cast<int>(counters_.lastLeadUsed.load(std::memory_order_relaxed));
 		out.push_back(FallbackCatalog::FramePatternLeadReduced(recent ? reduced : 0u, used, wanted));
