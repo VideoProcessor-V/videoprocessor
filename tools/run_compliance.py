@@ -16,7 +16,8 @@ deleted or never-written checker looked like a clean run). --allow-absent restor
 explicitly and the summary says so. --only that matches no checker also exits 2. A checker that prints a line
 starting "COMPLIANCE-WARN" with exit 0 (producer_chain with allow-listed X/N edges) reports WARN, never PASS; the
 WARN lines are repeated in the summary. NOT_IMPLEMENTED lists checkers that have never existed (check_record_hygiene.py):
-they are not run, and every summary prints "NOT CHECKED: <P-ids> (no checker exists)". --since REF is passed to the checkers that take it (N2, N3, N4, N5, check_hook_gating, ctlscan)
+they are not run, and every summary prints "NOT CHECKED: <P-ids> (no checker exists)". --since REF is passed to the checkers
+that take it (N2, N3, N4, N5, check_hook_gating, ctlscan)
 and forwarded as --base REF to check_test_tamper.py (omitted when --since is not given so --full-scan stays exhaustive).
 --full-scan (doc 124 S-4b) additionally invokes slot_matrix, gen_vpv_tiers, dimensions, pairwise, seed_module_readmes,
 and appends a per-doc-124 P-id (A1..H7) compliance summary table. The summary

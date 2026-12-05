@@ -27,7 +27,8 @@ namespace CameraLink
 {
 	constexpr size_t kRecordPodMaxBytes = 1024;          // the declared P7 FIXED size (core/Products.h p7.size.fixedBytes); the block section adds its own rule
 	constexpr uint32_t kRecordPodMagicV1 = 0x43524431u;  // "CRD1" (legacy v1 payload; still decoded cleanly)
-	constexpr uint32_t kRecordPodMagicV2 = 0x43524432u;  // "CRD2" (GEM-137: carries verdict/layer flags, finalRefineCells, dyn/water/static/two-layer signals; still decoded)
+	constexpr uint32_t kRecordPodMagicV2 = 0x43524432u;
+	// "CRD2" (GEM-137: carries verdict/layer flags, finalRefineCells, dyn/water/static/two-layer signals; still decoded)
 	constexpr uint32_t kRecordPodMagicV3 = 0x43524433u;  // "CRD3" (CRD2 + the block grid gridW, gridH; still decoded, blocks stay null)
 	// "CRD4" (P-CAMERA-ACQUIRE: CRD3 + the on-time block + the block section, so P8 and the guide read the P7 slot alone)
 	constexpr uint32_t kRecordPodMagic = 0x43524434u;

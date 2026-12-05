@@ -1429,13 +1429,19 @@
   "U28": {
    "name": "radix2_fft",
    "blocking": true,
-   "baseline_duplicates": 0,
+   "baseline_duplicates": 1,
    "known_false_positive": [
     {
      "file": "src/VP-V/modules/input/source_analysis/SourceResolutionDetector.cpp",
-     "pattern": "\\bFft\\(",
+     "pattern": "^\\s*void Fft\\(std::vector<std::complex<double>>& a, const FftTilePlan& plan\\)",
+     "kind": "residual",
+     "reason": "RA4-M1: the real second radix-2 FFT (definition at SourceResolutionDetector.cpp Fft, W1 arithmetic bit-exact with its own tile-plan layout; header note FS-7) is a counted duplicate of core/Radix2Fft.h, baseline 1, shrink-only. Call sites are not matched."
+    },
+    {
+     "file": "src/VP-V/modules/input/source_analysis/SourceResolutionDetector.cpp",
+     "pattern": "^\\s*Fft\\(line, plan\\);",
      "kind": "false_positive",
-     "reason": "SourceResolutionDetector's std::complex FFT is W1 arithmetic that must stay bit-exact with its own tile-plan layout; deliberately NOT folded into core/Radix2Fft.h (header note; FS-7)"
+     "reason": "RA4-M1: the single call site of the counted Fft definition above (a call is not a second computation; the duplicate is the definition, baseline 1)"
     }
    ]
   }

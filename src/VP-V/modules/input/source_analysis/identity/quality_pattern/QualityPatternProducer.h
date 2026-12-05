@@ -57,7 +57,8 @@ namespace QualityPattern
 		std::atomic<uint64_t> scenePairMissing{ 0 };      // frames whose P4 pair was not available (cut / fade unknown, taken as none)
 		std::atomic<uint64_t> recordAbsent{ 0 };          // the detector had no record for the job's own frame: an Unknown record was written
 		std::atomic<uint64_t> waitedChunks{ 0 };          // RunChunk calls that waited for a summary (More)
-		std::atomic<uint64_t> leadClamped{ 0 };           // P15 jobs whose graph lead was above FrameRoleDetector::kMaxLeadFrames (clamped; informational, not a reduction below need)
+		// P15 jobs whose graph lead was above FrameRoleDetector::kMaxLeadFrames (clamped; informational, not a reduction below need)
+		std::atomic<uint64_t> leadClamped{ 0 };
 		std::atomic<uint64_t> leadShort{ 0 };             // P15 jobs run with a lead below kMaxLeadFrames (short queue): roles are provisional
 		std::atomic<uint64_t> detectorLeadReduced{ 0 };   // the detector's DetectorCounters::leadReduced, mirrored for the status reader
 		std::atomic<uint32_t> lastLeadUsed{ 0 };          // the lead of the newest P15 job (the lead the records were made with)
