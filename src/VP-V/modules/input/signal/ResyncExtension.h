@@ -105,7 +105,17 @@ namespace Vpv
 			// W6-CARBON BLK-01: Sealing() is true whenever the shared FrameSeal must run for the host
 			// (either Driving() under resync_event=on, OR non-Original analysis_lane seal demand under off/shadow).
 			// Driving() remains strictly shadow.Driving() (configuredMode == Mode::On && !originalPathway).
-			bool Sealing() const { return shadow.Driving() || (!originalPathway && sealDemanded.load(std::memory_order_acquire)); }
+			bool Sealing() const
+			{
+				if (!hostAlive.load(std::memory_order_acquire))
+					return false;   // torn down: the host's Shadow is gone
+				return shadow.Driving() || (!originalPathway && sealDemanded.load(std::memory_order_acquire));
+			}
+			// M1: false from the start of teardown. A stored copy used after that takes the neutral path and never touches the
+			// host's Shadow / Drive. inSection counts the reader sections now running (HostBinding waits for 0).
+			std::atomic<bool> hostAlive{ true };
+			std::atomic<int> inSection{ 0 };
+			bool HostAlive() const { return hostAlive.load(std::memory_order_acquire); }
 
 			// Source seconds of recently enqueued frames, by sequence (single writer: the ingress, under the
 			// renderer's queue mutex; reader: the render thread at the seal). A slot whose sequence does not

@@ -51,10 +51,43 @@ namespace Vpv
 				static std::array<Slot, kHostSlots> slots;
 				return slots;
 			}
-			std::shared_ptr<HostResync> SnapshotFor(const void* host)
+			// IN-A-10 / M1: one reader SECTION. While it lives the HostResync's `inSection` is raised, and the strong
+			// reference exists only inside it; HostBinding::~HostBinding waits for inSection == 0 before the host's
+			// Shadow / Drive can go. The count is raised under SlotMutex, the same lock the unregister takes, so a
+			// section either began before the unregister (and is waited for) or finds no state at all.
+			class Section
+			{
+			public:
+				Section() = default;
+				explicit Section(std::shared_ptr<HostResync> strong) : p_(std::move(strong))
+				{
+					if (p_)
+						p_->inSection.fetch_add(1, std::memory_order_acq_rel);
+				}
+				Section(Section&& o) noexcept : p_(std::move(o.p_)) {}
+				Section(const Section&) = delete;
+				Section& operator=(const Section&) = delete;
+				Section& operator=(Section&&) = delete;
+				~Section()
+				{
+					if (p_)
+						p_->inSection.fetch_sub(1, std::memory_order_acq_rel);
+				}
+				explicit operator bool() const { return p_ != nullptr; }
+				HostResync* operator->() const { return p_.get(); }
+				HostResync& operator*() const { return *p_; }
+				HostResync* get() const { return p_.get(); }
+				// A stored copy (outside any section): LookupFor's contract. Its use after teardown is made safe by
+				// HostResync::hostAlive, not by the section.
+				std::shared_ptr<HostResync> Stored() const { return p_; }
+
+			private:
+				std::shared_ptr<HostResync> p_;
+			};
+			Section SnapshotFor(const void* host)
 			{
 				if (!host)
-					return nullptr;
+					return Section();
 				std::lock_guard<std::mutex> lock(SlotMutex());
 				for (const Slot& s : Slots())
 				{
@@ -62,10 +95,10 @@ namespace Vpv
 						continue;
 					// lock() per use: the strong reference lives only as long as the caller's section.
 					std::shared_ptr<HostResync> strong = s.state.lock();
-					if (strong && strong->host == host)
-						return strong;
+					if (strong && strong->host == host && strong->hostAlive.load(std::memory_order_acquire))
+						return Section(std::move(strong));
 				}
-				return nullptr;
+				return Section();
 			}
 			std::atomic<unsigned long long>& Overflows()
 			{
@@ -211,15 +244,15 @@ namespace Vpv
 			// The one seal (G3): providers in order, then subscribers in order. Render thread only.
 			// W6-CARBON BLK-01: resync-drive / dv-metadata / motion providers & subscribers stay strictly gated on shadow.Driving()
 			// so seal-only mode (analysis_lane demand under resync_event=off|shadow) seals the lane without activating ResyncDrive.
-			seal.AddProvider("resync-drive", [this](const std::shared_ptr<VpIndicator::Indicator>& ind) { if (shadow.Driving()) drive.RegisterOn(ind); });
-			seal.AddProvider(VpDvResync::Reader::kName, [this](const std::shared_ptr<VpIndicator::Indicator>& ind) { if (shadow.Driving()) dv.RegisterOn(ind); });
+			seal.AddProvider("resync-drive", [this](const std::shared_ptr<VpIndicator::Indicator>& ind) { if (HostAlive() && shadow.Driving()) drive.RegisterOn(ind); });
+			seal.AddProvider(VpDvResync::Reader::kName, [this](const std::shared_ptr<VpIndicator::Indicator>& ind) { if (HostAlive() && shadow.Driving()) dv.RegisterOn(ind); });
 			// W1-C2a A1 (doc 88 gap 1): motion joins the coordinator. The engine's MotionValidity::State is bound to this era's
 			// Indicator and its motion readers registered (RegisterOn, shared_ptr form): pairs spanning a FULL are refused by
 			// PairValidAt and the deferred causes move the epoch at the seal. Runs only inside Seal while Driving() (`on`).
 			// SetVectorsRequired stays false: no vector consumer reports OnVectorsValid yet.
 			seal.AddProvider("motion", [this](const std::shared_ptr<VpIndicator::Indicator>& ind)
 				{
-					if (!shadow.Driving())
+					if (!(HostAlive() && shadow.Driving()))
 						return;
 					// If returning on -> shadow -> on over the same Indicator where motion readers are already
 					// registered, rebind without calling Register again on an already-observed Indicator.
@@ -240,14 +273,14 @@ namespace Vpv
 					motionNoEngineNow.store(!motionBound, std::memory_order_relaxed);
 				});
 			seal.Subscribe("resync-drive", [this](const std::shared_ptr<VpIndicator::Indicator>& ind, uint64_t seq, VpIndicator::CounterMask changed)
-				{ if (shadow.Driving()) drive.OnObserved(ind, seq, changed); });
+				{ if (HostAlive() && shadow.Driving()) drive.OnObserved(ind, seq, changed); });
 			// The DV reader acts inside the seal, before the FULL is known to the metrics: its acts are
 			// replayed by the metrics subscriber after the event is recorded.
 			auto acts = std::make_shared<std::vector<std::pair<std::string, uint64_t>>>();
 			dv.SetActObserver([acts](const char* name, uint64_t seq) { acts->emplace_back(name ? name : "", seq); });
 			seal.Subscribe("event-metrics", [this, acts](const std::shared_ptr<VpIndicator::Indicator>& ind, uint64_t seq, VpIndicator::CounterMask changed)
 				{
-					if (!shadow.Driving())
+					if (!(HostAlive() && shadow.Driving()))
 					{
 						acts->clear();
 						return;
@@ -327,56 +360,59 @@ namespace Vpv
 					}
 				}
 			}
-			// Drain any in-flight off-render-thread readers holding a shared_ptr snapshot so neither
-			// HostResync nor its host-owned Shadow/Drive references can be destroyed while in use.
-			//
-			// IN-A-10: the drain is BOUNDED. The longest legitimate off-render-thread reader section is one hook or
-			// status call on a capture or status thread (a handful of map lookups and one status string: well under
-			// a frame, so under 50 ms even when descheduled); kDrainBoundMs = 2000 is about 40x that, long enough
-			// that a healthy reader is never cut short, short enough that a LEAKED snapshot cannot hang shutdown.
-			// On expiry the leak is counted, logged and shown as a Fallbacks line, and the HostResync is moved into
-			// a never-freed graveyard (below), so the destructor goes on without freeing what the reader holds.
-			constexpr std::chrono::milliseconds kDrainBoundMs(2000);
-			const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + kDrainBoundMs;
-			while (state_.use_count() > 1)
+			// M1 / IN-A-10. Teardown order: (1) unregistered above, so no new section can start; (2) hostAlive = false, so a
+			// stored copy used later takes the neutral path and never reaches the host's Shadow / Drive; (3) wait for the
+			// sections already running (inSection == 0) so the host's Shadow / Drive are not destroyed under them.
+			// The wait has NO bound and cannot hang on a leak: a section is one hook or status call that always returns,
+			// and a leaked reader copy is a stored shared_ptr, which is not a section and does not hold inSection. The
+			// 2 s mark is only a diagnostic (one log line); the wait goes on.
+			state_->hostAlive.store(false, std::memory_order_release);
+			constexpr std::chrono::milliseconds kSlowSectionMs(2000);
+			const std::chrono::steady_clock::time_point slowAt = std::chrono::steady_clock::now() + kSlowSectionMs;
+			bool slowLogged = false;
+			while (state_->inSection.load(std::memory_order_acquire) > 0)
 			{
-				if (std::chrono::steady_clock::now() >= deadline)
+				if (!slowLogged && std::chrono::steady_clock::now() >= slowAt)
 				{
-					LeakedSnapshots().fetch_add(1, std::memory_order_relaxed);
-					DebugLog::Log("Resync: a resync snapshot of a renderer was still held %lld ms after teardown began "
-						"(a leaked reader copy); its HostResync is leaked on purpose so the reader never sees it freed",
-						static_cast<long long>(kDrainBoundMs.count()));
-					// M1: the HostResync outlives this binding. (Its Shadow/Drive references belong to the host's own
-					// members, which this destructor cannot keep alive; a reader that outlives the bound can still be
-					// affected by those, which is why the leak is counted and shown.)
-					std::lock_guard<std::mutex> leakLock(LeakedStatesMutex());
-					LeakedStates().push_back(std::move(state_));
-					break;
+					slowLogged = true;
+					DebugLog::Log("Resync: a reader section of a renderer is still running %lld ms after teardown began; "
+						"waiting for it to finish", static_cast<long long>(kSlowSectionMs.count()));
 				}
 				std::this_thread::yield();
+			}
+			// A copy stored outside any section (a leaked reader copy) outlives this binding: count it, show it, and keep the
+			// HostResync alive in a never-freed graveyard so that copy never sees its object freed. Its host references are
+			// not reachable any more: every Shadow / Drive entry point checks hostAlive.
+			if (state_.use_count() > 1)
+			{
+				LeakedSnapshots().fetch_add(1, std::memory_order_relaxed);
+				DebugLog::Log("Resync: a stored resync snapshot of a renderer outlived its teardown (a leaked reader copy); "
+					"its HostResync is leaked on purpose and refuses host access");
+				std::lock_guard<std::mutex> leakLock(LeakedStatesMutex());
+				LeakedStates().push_back(std::move(state_));
 			}
 		}
 
 		// ---- Lookup --------------------------------------------------------------------------------
 		HostResync* ResyncExtension::For(const void* host)
 		{
-			return SnapshotFor(host).get();
+			return SnapshotFor(host).get();   // unguarded raw pointer (the caller keeps no section): hostAlive covers misuse
 		}
 
 		std::shared_ptr<HostResync> ResyncExtension::LookupFor(const void* host)
 		{
-			return SnapshotFor(host);
+			return SnapshotFor(host).Stored();
 		}
 
 		VpSeal::FrameSeal* ResyncExtension::SealFor(const void* host)
 		{
-			const std::shared_ptr<HostResync> h = SnapshotFor(host);
+			const Section h = SnapshotFor(host);
 			return h ? &h->seal : nullptr;
 		}
 
 		void ResyncExtension::SetSealDemand(const void* host, bool wanted, bool applyOnRenderThread)
 		{
-			const std::shared_ptr<HostResync> h = SnapshotFor(host);
+			const Section h = SnapshotFor(host);
 			if (!h)
 				return;
 			// W6-CARBON MED-01: off-thread callers only record the atomic demand + modeDirty flag so
@@ -394,19 +430,19 @@ namespace Vpv
 
 		bool ResyncExtension::SealDemanded(const void* host)
 		{
-			const std::shared_ptr<HostResync> h = SnapshotFor(host);
+			const Section h = SnapshotFor(host);
 			return h && h->sealDemanded.load(std::memory_order_acquire);
 		}
 
 		bool ResyncExtension::StormHeld(const void* host)
 		{
-			const std::shared_ptr<HostResync> h = SnapshotFor(host);
+			const Section h = SnapshotFor(host);
 			return h && h->stormHeld.load(std::memory_order_acquire);
 		}
 
 		void ResyncExtension::SetDvRelatchWired(const void* host, bool wired)
 		{
-			const std::shared_ptr<HostResync> h = SnapshotFor(host);
+			const Section h = SnapshotFor(host);
 			if (!h)
 				return;
 			if (h->dvRelatchWired.exchange(wired, std::memory_order_acq_rel) != wired)
@@ -428,7 +464,7 @@ namespace Vpv
 
 		VpDvResync::Reader::Pending ResyncExtension::TakeDvPending(const void* host)
 		{
-			const std::shared_ptr<HostResync> h = SnapshotFor(host);
+			const Section h = SnapshotFor(host);
 			if (!h)
 				return VpDvResync::Reader::Pending();
 			std::lock_guard<std::mutex> stateLock(h->stateMutex);
@@ -450,14 +486,14 @@ namespace Vpv
 		unsigned long long ResyncExtension::BindOverflows() { return Overflows().load(std::memory_order_relaxed); }
 		unsigned long long ResyncExtension::ContainedFaults(const void* host)
 		{
-			const std::shared_ptr<HostResync> h = SnapshotFor(host);
+			const Section h = SnapshotFor(host);
 			return h ? h->faults.load(std::memory_order_relaxed) : Faults().load(std::memory_order_relaxed);
 		}
 
 		// ---- Settings and state (lifecycle) --------------------------------------------------------
 		void ResyncExtension::OnLifecycle(RE::LifecycleFacts& f)
 		{
-			const std::shared_ptr<HostResync> h = SnapshotFor(f.host);
+			const Section h = SnapshotFor(f.host);
 			if (!h)
 				return;
 			switch (f.kind)
@@ -498,7 +534,7 @@ namespace Vpv
 		// ---- Ingress (capture / file thread, renderer queue mutex held) ----------------------------
 		void ResyncExtension::OnIngress(RE::IngressContext& c)
 		{
-			const std::shared_ptr<HostResync> h = SnapshotFor(c.host);
+			const Section h = SnapshotFor(c.host);
 			if (!h || !h->shadow.Active() || c.seq <= 0)
 				return;   // Off builds no facts
 			VpResync::EnqueueFacts facts;
@@ -529,7 +565,7 @@ namespace Vpv
 		// ---- Queue events --------------------------------------------------------------------------
 		void ResyncExtension::OnQueue(const RE::QueueFacts& f)
 		{
-			const std::shared_ptr<HostResync> h = SnapshotFor(f.host);
+			const Section h = SnapshotFor(f.host);
 			if (!h)
 				return;
 			switch (f.kind)
@@ -560,7 +596,7 @@ namespace Vpv
 		{
 			if (c.phase != RE::FramePhase::Begin)
 				return false;
-			const std::shared_ptr<HostResync> h = SnapshotFor(c.host);
+			const Section h = SnapshotFor(c.host);
 			if (!h)
 				return false;
 			std::lock_guard<std::mutex> stateLock(h->stateMutex);
@@ -661,7 +697,7 @@ namespace Vpv
 		{
 			if (kind != RE::Resolve::SourceSignalRate)
 				return billValue;
-			const std::shared_ptr<HostResync> h = SnapshotFor(ctx.host);
+			const Section h = SnapshotFor(ctx.host);
 			return h ? VpResync::PulldownSignalHz(h->shadow, billValue) : billValue;   // Off / Shadow: billValue
 		}
 
@@ -672,12 +708,12 @@ namespace Vpv
 			{
 				if (worker && std::strcmp(worker, Name()) == 0)
 				{
-					const std::shared_ptr<HostResync> fh = SnapshotFor(ctx.host);
+					const Section fh = SnapshotFor(ctx.host);
 					(fh ? fh->faults : Faults()).fetch_add(1, std::memory_order_relaxed);
 				}
 				return;
 			}
-			const std::shared_ptr<HostResync> h = SnapshotFor(ctx.host);
+			const Section h = SnapshotFor(ctx.host);
 			if (kind == RE::StatusKind::Fallbacks)
 			{
 				// Visible in every mode (no silent fallbacks): contained throws, and a renderer left without state.
@@ -763,7 +799,7 @@ namespace Vpv
 				args = command[6] == ' ' ? std::string(command + 7) : std::string();
 			else
 				return false;
-			const std::shared_ptr<HostResync> h = SnapshotFor(ctx.host);
+			const Section h = SnapshotFor(ctx.host);
 			if (!h)
 			{
 				reply = "error: no renderer";
@@ -800,7 +836,7 @@ namespace Vpv
 		PulldownStep PulldownResyncStep(const void* host, bool resetRequest)
 		{
 			PulldownStep step;
-			const std::shared_ptr<HostResync> h = SnapshotFor(host);
+			const Section h = SnapshotFor(host);
 			VpIndicator::CounterMask changed = 0;
 			VpResync::PulldownResyncAction action;
 			bool edge = false;
@@ -859,7 +895,7 @@ namespace Vpv
 
 		void NotePulldownLockDrop(const void* host)
 		{
-			if (const std::shared_ptr<HostResync> h = SnapshotFor(host))
+			if (const Section h = SnapshotFor(host))
 				h->pulldownLockDrops.fetch_add(1, std::memory_order_relaxed);
 		}
 
