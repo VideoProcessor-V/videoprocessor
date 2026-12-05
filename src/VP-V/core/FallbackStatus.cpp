@@ -9,6 +9,33 @@
 
 namespace FallbackStatus
 {
+	namespace
+	{
+		// CB-A-5: ids are recovered from the heading by parenthesis depth, so a reason carrying an unmatched
+		// "(" or ")" (embedded external error text) would swallow or end later entries. Unmatched parentheses
+		// become brackets; balanced text is returned unchanged.
+		std::string EscapeReason(const std::string& reason)
+		{
+			std::string out = reason;
+			std::vector<size_t> open;
+			for (size_t i = 0; i < out.size(); ++i)
+			{
+				if (out[i] == '(')
+					open.push_back(i);
+				else if (out[i] == ')')
+				{
+					if (open.empty())
+						out[i] = ']';
+					else
+						open.pop_back();
+				}
+			}
+			for (size_t i : open)
+				out[i] = '[';
+			return out;
+		}
+	}
+
 	std::string Format(const std::vector<Entry>& entries)
 	{
 		std::string text = kHeading;
@@ -19,7 +46,7 @@ namespace FallbackStatus
 			if (i) text += kSeparator;
 			text += entries[i].id;
 			if (!entries[i].reason.empty())
-				text += " (" + entries[i].reason + ")";
+				text += " (" + EscapeReason(entries[i].reason) + ")";
 		}
 		return text;
 	}
@@ -76,6 +103,6 @@ namespace FallbackStatus
 	{
 		if (heading.empty() || Ids(heading).empty())
 			return Format({ entry });
-		return heading + kSeparator + entry.id + (entry.reason.empty() ? std::string() : " (" + entry.reason + ")");
+		return heading + kSeparator + entry.id + (entry.reason.empty() ? std::string() : " (" + EscapeReason(entry.reason) + ")");
 	}
 }

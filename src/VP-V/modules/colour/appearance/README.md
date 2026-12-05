@@ -77,10 +77,9 @@ Chain tests:
 
 ## Where the code lives (live file list)
 
-Code location: **module (ambient adaptation config/logic, SdrAmbientLift; slot placeholder)**. The authoritative list is `live_files` in [MANIFEST.json](MANIFEST.json).
+Code location: **module (room light sensor config/logic; slot placeholder)**. The authoritative list is `live_files` in [MANIFEST.json](MANIFEST.json).
 
-- `src/VP-V/modules/colour/appearance/SdrAmbientLift.h` (M2 step 7: the SDR ambient black-lift `SdrAmbientLift` / `ApplySdrAmbientLift`, extracted unchanged from Bill-owned `LibplaceboRenderParameters.*`, which now forwards to it; pure double math, namespace `SdrAmbientLiftModule`)
-- `src/VP-V/modules/colour/appearance/AmbientConfig.h` (M2 item 11: ambient-adaptation configuration keys, moved from `src/VideoProcessor-Lib/`)
+- `src/VP-V/modules/colour/appearance/AmbientConfig.h` (M2 item 11: the [ambient] room light sensor configuration keys, moved from `src/VideoProcessor-Lib/`)
 
 Note: `AmbientAdaptation.h` lives in `src/VP-V/modules/colour/display_mapping/` (its legacy forwarding header here was retired in Wave P1a).
 

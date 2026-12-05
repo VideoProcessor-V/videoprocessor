@@ -25,6 +25,7 @@
 #include <dxgi1_2.h>
 #include <libplacebo/d3d11.h>
 #include <VP-V/modules/motion/estimation/VectorEngine.h>
+#include <VP-V/modules/motion/estimation/EstimateState.h>
 
 #include <algorithm>
 #include <atomic>
@@ -66,12 +67,36 @@ namespace VideoProcessorTest
 			return s == CameraState::Open ? "Open" : s == CameraState::Failed ? "Failed" : s == CameraState::Opening ? "Opening" : "NotWanted";
 		}
 
+		// R7 (owner rulings R4): a missing-hardware exit FAILS CLOSED on a machine that must have the hardware: VP_TEST_REQUIRE_HARDWARE=1
+		// (the owner's local gates), VP_TEST_REQUIRE_GPU=1 or VP_TEST_REQUIRE_ALL=1. HardwarePrerequisites::RequireOrSkip(Kind::Gpu) is
+		// armed only by VP_TEST_REQUIRE_GPU / _ALL, so the rule is applied here (as NvofProducerFailure::SkipOrFail does).
+		inline bool EnvOne(const char* name)
+		{
+			char value[8] = {};
+			const DWORD n = GetEnvironmentVariableA(name, value, static_cast<DWORD>(sizeof(value)));
+			return n == 1 && value[0] == '1';
+		}
+		inline bool HardwareRequired()
+		{
+			return EnvOne("VP_TEST_REQUIRE_HARDWARE") || EnvOne("VP_TEST_REQUIRE_GPU") || EnvOne("VP_TEST_REQUIRE_ALL");
+		}
+		// Every missing-hardware exit of this file: a failure when the hardware is required, else the SKIP-NO-GPU marker. The caller
+		// returns after it (a failure throws).
+		inline void SkipMissing(const char* test, const std::string& reason)
+		{
+			if (HardwareRequired())
+				Assert::Fail(Wide(std::string(test) + ": " + reason + " (VP_TEST_REQUIRE_HARDWARE / _GPU / _ALL: missing hardware fails)").c_str());
+			HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false, reason);
+		}
+
 		// False = skipped (no driver library). With the library present, a missing NVIDIA adapter or a device failure FAILS.
 		inline bool NvidiaDeviceOrSkip(const char* test, CComPtr<IDXGIAdapter1>& nvidia, CComPtr<ID3D11Device>& device)
 		{
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, NvofDriverPresent(),
-					"nvofapi64.dll not found (no NVIDIA driver with the optical flow engine)"))
+			if (!NvofDriverPresent())
+			{
+				SkipMissing(test, "nvofapi64.dll not found (no NVIDIA driver with the optical flow engine)");
 				return false;
+			}
 			CComPtr<IDXGIFactory1> factory;
 			Assert::IsTrue(SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))), L"DXGI factory");
 			for (UINT i = 0;; ++i)
@@ -217,6 +242,86 @@ namespace VideoProcessorTest
 			r.engineAfterStop = Sessions::Open(SessionKind::Engine, gpu);
 			r.cameraAfterStop = Sessions::Open(SessionKind::Camera, gpu);
 			return r;
+		}
+
+		// MO-22: the SHARED stream's published pairs of one run (forward / backward flow and costs per pair, in pair order). Frames are
+		// submitted one at a time and each pair taken before the next frame, so the hint chain is the same in every run.
+		struct SharedPairs
+		{
+			bool engineMissing = false;
+			std::string error;
+			std::vector<std::vector<int16_t>> forward, backward;
+			std::vector<std::vector<uint8_t>> forwardCost, backwardCost;
+		};
+
+		inline SharedPairs RunSharedPairs(ID3D11Device* device, const Pan& pan, bool cameraConsumes, bool everydayHints, int pairs)
+		{
+			SharedPairs r;
+			Producer p;
+			p.SetTemporalHints(Producer::HintConsumer::Camera, false);
+			p.SetTemporalHints(Producer::HintConsumer::Other, everydayHints);
+			p.SetCameraConsumes(cameraConsumes);
+			Assert::IsTrue(p.Start(device, NvOpticalFlow::Preset::Slow), L"producer started");
+			p.Submit(1, 1, pan.Frame(0));
+			for (int i = 1; i <= pairs; ++i)
+			{
+				p.Submit(static_cast<uint64_t>(i) + 1, 1, pan.Frame(i));
+				const MotionAhead::FlowPtr flow = WaitPair(p, static_cast<uint64_t>(i), static_cast<uint64_t>(i) + 1);
+				if (!flow)
+				{
+					r.error = p.Error();
+					r.engineMissing = i == 1 && EngineMissing(r.error);
+					p.Stop();
+					if (!r.engineMissing)
+						Assert::Fail(Wide("pair " + std::to_string(i) + " was not produced: " + r.error).c_str());
+					return r;
+				}
+				r.forward.push_back(flow->forward);
+				r.backward.push_back(flow->backward);
+				r.forwardCost.push_back(flow->forwardCost);
+				r.backwardCost.push_back(flow->backwardCost);
+			}
+			p.Stop();
+			return r;
+		}
+
+		// The distance between two runs' shared pairs: the number of differing elements over every pair's four fields (flow
+		// components and cost bytes), and whether any field differs in size (a layout change is never within tolerance).
+		struct RunDistance
+		{
+			uint64_t differing = 0, compared = 0;
+			bool layout = false;
+		};
+
+		template<class T>
+		inline void CountDiff(const std::vector<std::vector<T>>& a, const std::vector<std::vector<T>>& b, RunDistance& d)
+		{
+			if (a.size() != b.size())
+			{
+				d.layout = true;
+				return;
+			}
+			for (size_t i = 0; i < a.size(); ++i)
+			{
+				if (a[i].size() != b[i].size())
+				{
+					d.layout = true;
+					continue;
+				}
+				for (size_t k = 0; k < a[i].size(); ++k)
+					d.differing += a[i][k] != b[i][k] ? 1u : 0u;
+				d.compared += a[i].size();
+			}
+		}
+
+		inline RunDistance Distance(const SharedPairs& a, const SharedPairs& b)
+		{
+			RunDistance d;
+			CountDiff(a.forward, b.forward, d);
+			CountDiff(a.backward, b.backward, d);
+			CountDiff(a.forwardCost, b.forwardCost, d);
+			CountDiff(a.backwardCost, b.backwardCost, d);
+			return d;
 		}
 
 		struct RecordingHost : VpMotion::IVectorEngineHost
@@ -505,6 +610,33 @@ namespace VideoProcessorTest
 	TEST_CLASS(NvofCameraStreamTests)
 	{
 	public:
+		// MO-22 item 2 (blue b3829c4c0): the "nvof temporal hints" entry states the camera stream's cost as "; camera stream: X.X
+		// ms/pair" right after the camera-fit state words and before " (settings: ...", ONLY while the camera fit is active, its
+		// session is available and it has pairs (cameraMsPerPair > 0; 0.0 = no pairs). The number is formatted from the value passed
+		// with one decimal: 5.44 -> "5.4" and 5.46 -> "5.5" (round to nearest at one decimal; neither value is a tie, so the result
+		// does not depend on the tie rule). Every other character of the text is the same with and without the number.
+		// Fails on the base: the base text had no camera stream cost at all (and no cameraUnavailable / cameraMsPerPair arguments).
+		// Negative controls: 0.0, the camera fit inactive and the camera session unavailable each leave the text without it.
+		TEST_METHOD(TheCameraStreamCostIsShownOnlyWhileTheCameraRunsPairs)
+		{
+			const std::string plain = FallbackCatalog::NvofTemporalHintsText(true, true, false, true, false, 0.0);
+			const std::string costed = FallbackCatalog::NvofTemporalHintsText(true, true, false, true, false, 5.44);
+			const std::string segment = "; camera stream: 5.4 ms/pair";
+			const size_t at = costed.find(segment);
+			Assert::IsTrue(at != std::string::npos, NvofCameraStream::Wide(costed).c_str());
+			Assert::AreEqual(std::string(" (settings: "), costed.substr(at + segment.size(), 12), L"the cost sits right before the settings");
+			Assert::AreEqual(plain, costed.substr(0, at) + costed.substr(at + segment.size()), L"the rest of the text is unchanged");
+			Assert::IsTrue(plain.find("camera stream:") == std::string::npos, L"0.0 = no pairs: no cost");
+			Assert::IsTrue(FallbackCatalog::NvofTemporalHintsText(true, true, false, true, false, 5.46).find("; camera stream: 5.5 ms/pair") !=
+				std::string::npos, L"formatted from the value passed (5.46 -> 5.5)");
+			const FallbackCatalog::Decision entry = FallbackCatalog::NvofTemporalHints(true, true, false, true, false, 5.44);
+			Assert::IsTrue(entry.engaged && entry.reason.find(segment) != std::string::npos, L"the Ctrl+I entry carries it");
+			Assert::IsTrue(FallbackCatalog::NvofTemporalHintsText(false, true, false, true, false, 5.44).find("camera stream:") ==
+				std::string::npos, L"camera fit inactive: no cost");
+			Assert::IsTrue(FallbackCatalog::NvofTemporalHintsText(true, true, false, true, true, 5.44).find("camera stream:") ==
+				std::string::npos, L"camera session unavailable: no cost");
+		}
+
 		// Red C (CPU, catalog): FallbackCatalog::NvofCameraSession(wanted, open, error) is engaged exactly while the camera fit wants its
 		// own session and it is not open, names the error (built from it, never a fixed string), and has a plain-text one-time notice
 		// sentence (FallbackPlainText, the catalog's rule for every id). Absent (released, same id) when not wanted or Open.
@@ -576,7 +708,7 @@ namespace VideoProcessorTest
 			const StreamRun run = RunStream(device, gpu, pan, true, false, N);
 			if (run.engineMissing)
 			{
-				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false, "optical flow engine missing: " + run.error);
+				SkipMissing(test, "optical flow engine missing: " + run.error);
 				return;
 			}
 			Assert::IsTrue(run.session == CameraState::Open,
@@ -594,6 +726,79 @@ namespace VideoProcessorTest
 				std::to_string(run.stats.pairs) + ", camera " + std::to_string(run.stats.cameraPairs) + " (hinted " +
 				std::to_string(run.stats.cameraHintedPairs) + "); opt-in run: camera hinted " + std::to_string(control.stats.cameraHintedPairs) +
 				"/" + std::to_string(control.stats.cameraPairs) + "\n").c_str());
+		}
+
+		// MO-22 (conformance register; owner decision P-NVOF-SPLIT 2026-12-05): the camera session is SEPARATE, so wanting the camera
+		// fit leaves the shared stream bit-identical. The same synthetic 24p pan (16 continuous pairs) runs through the real producer
+		// with the camera fit consuming and without; the shared stream's published pairs (forward / backward flow and costs) must be
+		// byte-identical pair by pair.
+		// NVOF run-to-run determinism is MEASURED first, not assumed: three camera-off runs; the noise floor is the largest distance
+		// between any two of them (0 = deterministic, then the comparison is exact). The camera run must be within that floor of EVERY
+		// camera-off run (the floor is the derived tolerance: a separate session may not move the shared stream more than the engine
+		// moves itself between identical runs).
+		// Fails on the base: with the camera consuming the base ran the shared stream UNHINTED (the camera setting governed every pair),
+		// so its pairs differ from the hinted camera-off runs (the R1 slow-pan bias +0.036 -> +0.464 px).
+		// Negative control: the same frames with the everyday hints off (SetTemporalHints(Other, false)) must be FURTHER from the
+		// camera-off runs than the noise floor: proof that the comparison sees a hints change at all.
+		BEGIN_TEST_METHOD_ATTRIBUTE(TheSharedStreamIsBitIdenticalWithAndWithoutTheCameraOnHardware)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TheSharedStreamIsBitIdenticalWithAndWithoutTheCameraOnHardware)
+		{
+			using namespace NvofCameraStream;
+			const char* test = "TheSharedStreamIsBitIdenticalWithAndWithoutTheCameraOnHardware";
+			CComPtr<IDXGIAdapter1> nvidia;
+			CComPtr<ID3D11Device> device;
+			if (!NvidiaDeviceOrSkip(test, nvidia, device))
+				return;
+			NvOpticalFlow::Sessions::ResetForTest();
+			VpSkeleton::VramUsers::Instance().ResetForTesting();
+			const Pan pan(1280, 720, 6, 2, 1212u);
+			constexpr int N = 16;
+
+			SharedPairs off[3];
+			for (SharedPairs& run : off)
+			{
+				run = RunSharedPairs(device, pan, false, true, N);
+				if (run.engineMissing)
+				{
+					SkipMissing(test, "optical flow engine missing: " + run.error);
+					return;
+				}
+			}
+			uint64_t noise = 0;
+			for (int a = 0; a < 3; ++a)
+				for (int b = a + 1; b < 3; ++b)
+				{
+					const RunDistance d = Distance(off[a], off[b]);
+					Assert::IsFalse(d.layout, L"identical camera-off runs publish the same pair layout");
+					noise = (std::max)(noise, d.differing);
+				}
+			char line[256];
+			std::snprintf(line, sizeof(line), "NVOF run-to-run: %s (largest distance between three camera-off runs: %llu elements)\n",
+				noise == 0 ? "deterministic, exact comparison" : "NOT deterministic, the measured floor is the tolerance",
+				static_cast<unsigned long long>(noise));
+			Logger::WriteMessage(line);
+
+			const SharedPairs camera = RunSharedPairs(device, pan, true, true, N);
+			Assert::IsFalse(camera.engineMissing, L"the engine ran in the camera-off runs, so it must run here");
+			for (int a = 0; a < 3; ++a)
+			{
+				const RunDistance d = Distance(camera, off[a]);
+				Assert::IsFalse(d.layout, L"the camera run publishes the same shared pair layout");
+				Assert::IsTrue(d.differing <= noise, Wide("the camera run moved the shared stream: " + std::to_string(d.differing) +
+					" of " + std::to_string(d.compared) + " elements differ from camera-off run " + std::to_string(a) + " (floor " +
+					std::to_string(noise) + ")").c_str());
+			}
+
+			const SharedPairs unhinted = RunSharedPairs(device, pan, false, false, N);
+			Assert::IsFalse(unhinted.engineMissing);
+			for (int a = 0; a < 3; ++a)
+			{
+				const RunDistance d = Distance(unhinted, off[a]);
+				Assert::IsTrue(d.layout || d.differing > noise, Wide("negative control: hints off must be seen (" + std::to_string(d.differing) +
+					" differing elements, floor " + std::to_string(noise) + ")").c_str());
+			}
 		}
 
 		// Red D (hardware): with the camera consuming, exactly one Engine and at most one Camera session are open on the GPU after every
@@ -626,7 +831,7 @@ namespace VideoProcessorTest
 			const StreamRun on = RunStream(device, gpu, pan, true, false, N);
 			if (on.engineMissing)
 			{
-				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false, "optical flow engine missing: " + on.error);
+				SkipMissing(test, "optical flow engine missing: " + on.error);
 				return;
 			}
 			Assert::IsTrue(on.session == CameraState::Open, Wide("camera session: " + on.sessionError).c_str());
@@ -726,7 +931,7 @@ namespace VideoProcessorTest
 				producer.Stop();
 				if (next == 2 && EngineMissing(err))
 				{
-					HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false, "optical flow engine missing: " + err);
+					SkipMissing(test, "optical flow engine missing: " + err);
 					return;
 				}
 				Assert::Fail(Wide("pairs were not produced: " + err).c_str());
@@ -817,24 +1022,24 @@ namespace VideoProcessorTest
 			RunHardwareSeamAndControl("AVramRefusalOfTheCameraSessionIsVisibleOnHardware", NvofCameraStream::Seam::VramShort, "video memory (VRAM)");
 		}
 
-		// Round 3 (bridge seed from the camera stream): while the camera consumes, VectorEngine::CameraSeedFieldOf(pairTo) answers a REAL
-		// seed made from the camera pair, in the matcher's seed layout (VectorEngineInterface.h SeedField). For a served pair: true, fwd
-		// and bwd non-null, pairFrom / pairTo equal to the camera pair's, and at sampled texels the vectors equal the camera Flow's
-		// readback (Flow::camera) converted by the SHARED seed's law, re-derived here from the matcher's OF_TO_SEARCH_BODY
-		// (DejudderWarp.cpp): texel b covers 8 x 8 half-size px = 2 x 2 engine cells; its (vx, vy) is the per-component median of the four
-		// cells 2b + (k & 1, k >> 1) (clamped to the field) taken as the mean of the middle two, in half-size px (S10.5 / 32); a median
-		// beyond the searches' reach is written (0, 0) with SAD 1e4. At 1280 x 720 the matcher does not halve (it halves at about 1530
-		// lines), so seed px = half-size px (scaleToSourcePx 2, blockSize 16) - asserted, not assumed.
-		// Tolerance: the seed texture's own precision. The inputs are multiples of 1/32 and the median is exact in float; a 16-bit float
-		// texel rounds to 11 significant bits (half an ulp = |v| x 2^-11); a 32-bit float texel is exact.
-		// Bar on the sampled texels: the pan moves (3, 1) half-size px per frame, far inside any search reach, so at least half of the
-		// sampled texels must be the accepted branch (the reach-rejected branch is checked as (0, 0)).
-		// VRAM: the camera's textures (its flow / cost ring and these seed textures) are held by SHEDDABLE users (spec 5): the
-		// sheddable users together hold at least the ring (2 x grid x 5 B) plus both seed textures (w x h x texel size each).
-		// Fails on the base: there was no camera stream and no CameraSeedFieldOf; the bridge read the shared (hinted) seed.
-		// Negative control: a fresh engine with the camera NOT wanted forwards CameraSeedFieldOf to SeedFieldOf (same answer, same
-		// pair and textures); with no matcher bound here SeedFieldOf answers false, so the camera-off engine must NOT make a seed from
-		// the P2 pair that exists for the same frames.
+		// Round 3, rewritten for blue 90f54d2a4 (the camera seed is made by the matcher): the bridge's camera seed is the CAMERA flow
+		// in the matcher's seed layout. The real path, as the renderer's estimate (VectorEngineEstimate.inl) drives it: the producer
+		// runs through VectorEngine::PlanProducer with the camera fit wanted (Flow::camera rides with each P2 pair); a real MotionWarp
+		// behind EstimateState (the engine's IMatcherView) gets SetExternalFlow(pair), SetExternalCameraFlow(pair->camera) and
+		// SetCameraSeedWanted(producer->CameraConsumes()), and VectorEngine::Estimate runs its Estimate. Then, for that pair:
+		//  - CameraSeedFieldOf(pairTo) is true with fwd / bwd non-null and pairFrom / pairTo of the pair; layout preconditions asserted
+		//    (720 lines: no halving, scaleToSourcePx 2, blockSize 16, one texel per 8 half-size px);
+		//  - at sampled texels its vectors equal Flow::camera's readback converted by the SHARED seed's law, re-derived here from the
+		//    matcher's OF_TO_SEARCH_BODY (DejudderWarp.cpp): the per-component median of the 2 x 2 engine cells 2b + (k & 1, k >> 1)
+		//    (clamped), the mean of the middle two, S10.5 / 32 = half-size px; a median beyond the searches' reach is (0, 0) with SAD
+		//    1e4. Tolerance = the texture's precision (|v| x 2^-11 for 16-bit floats, exact for 32-bit). Bar: the pan is (3, 1) half-size
+		//    px per frame, far inside any reach, so at least half the sampled texels are the accepted branch;
+		//  - the camera seed is NOT the shared seed (other textures) and differs from it somewhere (hinted vs unhinted flows);
+		//  - VRAM: kUserNvofCamera is sheddable and holds its ring (2 x grid x 5 B) plus both seed textures.
+		// (b) After the camera stops consuming: the session closes at the producer's next pair, the next Estimate (SetCameraSeedWanted
+		// false) frees the camera seed textures, and kUserNvofCamera holds 0 B; CameraSeedFieldOf answers false while the shared
+		// SeedFieldOf still answers for the same live pair (negative control: the camera never falls back to the shared seed).
+		// Fails on the base: no camera stream, no CameraSeedFieldOf; the bridge read the shared, hinted seed.
 		BEGIN_TEST_METHOD_ATTRIBUTE(CameraSeedIsTheCameraFlowInTheSeedLayoutOnHardware)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -858,43 +1063,51 @@ namespace VideoProcessorTest
 			users.ResetForTesting();
 			const Pan pan(1280, 720, 6, 2, 2024u);
 
-			struct Served
-			{
-				uint64_t to = 0;
-				MotionAhead::FlowPtr pair;
-				VpMotion::SeedField seed;
-				bool skipped = false;
-			};
-			// Runs 2 s of 24p through the plan with the camera wanted or not; then looks for a served pair (newest first).
-			const auto run = [&](bool cameraWanted, VpMotion::VectorEngine& engine, Served& out) {
-				std::atomic<bool> lowLatency{ false };
-				std::atomic<size_t> queued{ 8 };
-				VpMotion::VectorEngine::ProducerInputs pin;
-				pin.lowLatency = &lowLatency;
-				pin.queuedFutureFrames = &queued;
-				pin.opticalFlow = true;
-				pin.motionAheadFrames = 4;
-				pin.generalRateFixes = true;
-				pin.sourceHz = 24.0;
-				pin.gpu = plgpu;
-				pin.dejudderPresent = true;
-				pin.dejudderCanEngage = true;
-				pin.dejudderEstimating = true;
-				VectorDemand::Input in;
-				VpMotion::VectorEngine::UpdateFacts facts;
-				CameraWantedInputs(engine, in, facts);
-				engine.SetCameraFitWanted(cameraWanted);
-				RecordingHost host;
-				std::shared_ptr<Producer> producer;
-				uint64_t submitted = 0;
-				for (uint64_t n = 1; n <= 48; ++n)
+			VpMotion::VectorEngine engine;
+			VpMotion::EstimateState<int> state(engine);   // the engine's IMatcherView over the real matcher (binds itself)
+			Dejudder::Settings settings = DejudderTestSettings();
+			settings.opticalFlow = true;
+			settings.opticalFlowCandidate = true;
+			settings.opticalFlowSeed = true;
+			settings.estCandidates = true;
+			// Both engine-weight inputs off (explicitly, independent of their defaults): the matcher then creates no weight texture
+			// (MotionWarp::UploadEngineWeights returns before creating its R32F blocks texture), so the camera weight texture holds
+			// nothing and the VRAM total below is exact.
+			settings.opticalFlowCostTrust = false;
+			settings.opticalFlowFbCheck = false;
+			state.dejudder.reset(new Dejudder::MotionWarp(fixture.Log(), plgpu, settings));
+			Dejudder::MotionWarp& warp = *state.dejudder;
+
+			std::atomic<bool> lowLatency{ false };
+			std::atomic<size_t> queued{ 8 };
+			VpMotion::VectorEngine::ProducerInputs pin;
+			pin.lowLatency = &lowLatency;
+			pin.queuedFutureFrames = &queued;
+			pin.opticalFlow = true;
+			pin.motionAheadFrames = 4;
+			pin.generalRateFixes = true;
+			pin.sourceHz = 24.0;
+			pin.gpu = plgpu;
+			pin.dejudderPresent = true;
+			pin.dejudderCanEngage = true;
+			pin.dejudderEstimating = true;
+			VectorDemand::Input in;
+			VpMotion::VectorEngine::UpdateFacts facts;
+			CameraWantedInputs(engine, in, facts);
+			RecordingHost host;
+			std::shared_ptr<Producer> producer;
+			uint64_t submitted = 0;
+			bool skipped = false;
+			// Frames 1..frames through the plan (one 24p period each); the producer's pairs land in P2.
+			const auto drive = [&](uint64_t from, uint64_t frames) {
+				for (uint64_t n = from; n < from + frames; ++n)
 				{
 					engine.PlanProducer(pin);
 					producer = engine.LoopProducer();
 					if (!producer)
 					{
-						out.skipped = EngineMissing(engine.motionProducerStartError);
-						if (!out.skipped)
+						skipped = EngineMissing(engine.motionProducerStartError);
+						if (!skipped)
 							Assert::Fail(Wide("the producer did not start: " + engine.motionProducerStartError).c_str());
 						return;
 					}
@@ -908,40 +1121,62 @@ namespace VideoProcessorTest
 					}
 					std::this_thread::sleep_for(std::chrono::milliseconds(42));
 				}
-				if (producer->GetStats().pairs == 0 && EngineMissing(producer->Error()))
+			};
+			// The matcher's planes of source frame `seq` (the producer was handed pan.Frame(seq)), as the de-judder uploads them.
+			const auto planesOf = [&](uint64_t seq, DejudderGpuPlanes& out) {
+				const int index = static_cast<int>(seq);
+				UploadDejudderFrame(plgpu, MakeDejudderFrame(pan.W, pan.H,
+					[&](int x, int y) { return static_cast<uint16_t>(pan.LumaAt(index, x, y) << 8); },
+					[](int, int, int) { return static_cast<uint16_t>(32768); }), out);
+			};
+			// One estimate of the pair (to - 1, to) exactly as VectorEngineEstimate.inl hands it over.
+			const auto estimate = [&](uint64_t to, const MotionAhead::FlowPtr& pair) {
+				DejudderGpuPlanes pa, pb;
+				planesOf(to - 1, pa);
+				planesOf(to, pb);
+				warp.SetExternalFlow(pair);
+				warp.SetExternalCameraFlow(pair->camera);
+				warp.SetCameraSeedWanted(producer && producer->CameraConsumes());
+				const bool done = engine.Estimate(to - 1, to, false, 24.0, engine.motionValidity.Epoch(), false, warp,
+					[&]() { return warp.Estimate(pa.planes, pb.planes); }, [](const FallbackCatalog::Decision&) {});
+				if (done)
+					state.dejudderLiveFieldFrom = to - 1;
+				return done;
+			};
+			const auto newestPair = [&](bool wantCamera, uint64_t& to) {
+				for (uint64_t t = submitted; t >= 2; --t)
 				{
-					out.skipped = true;
-					return;
+					const MotionAhead::FlowPtr pair = engine.P2().Find(t - 1, t);
+					if (pair && (!wantCamera || pair->camera))
+					{
+						to = t;
+						return pair;
+					}
 				}
-				for (uint64_t to = submitted; to >= 2 && !out.pair; --to)
-				{
-					const MotionAhead::FlowPtr pair = engine.P2().Find(to - 1, to);
-					if (!pair || (cameraWanted && !pair->camera))
-						continue;
-					VpMotion::SeedField seed;
-					const bool answered = engine.CameraSeedFieldOf(to, seed);
-					if (cameraWanted && !answered)
-						continue;
-					out.to = to;
-					out.pair = pair;
-					out.seed = seed;
-				}
+				return MotionAhead::FlowPtr();
 			};
 
-			VpMotion::VectorEngine cameraEngine;
-			Served served;
-			run(true, cameraEngine, served);
-			if (served.skipped)
+			drive(1, 48);
+			if (skipped || (producer && producer->GetStats().pairs == 0 && EngineMissing(producer->Error())))
 			{
-				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false, "optical flow engine missing");
+				SkipMissing(test, "optical flow engine missing");
 				return;
 			}
-			Assert::IsTrue(served.pair != nullptr, L"a served pair with a camera flow had a camera seed (CameraSeedFieldOf true)");
-			const VpMotion::SeedField& seed = served.seed;
-			const MotionAhead::Flow& cam = *served.pair->camera;
-			Assert::IsTrue(seed.fwd != nullptr && seed.bwd != nullptr, L"both seed textures");
-			Assert::AreEqual<uint64_t>(served.to - 1, seed.pairFrom, L"the camera pair's first frame");
-			Assert::AreEqual<uint64_t>(served.to, seed.pairTo, L"the camera pair's second frame");
+			Assert::IsTrue(producer->CameraConsumes(), L"the camera fit consumes the stream");
+			uint64_t to = 0;
+			const MotionAhead::FlowPtr pair = newestPair(true, to);
+			Assert::IsTrue(pair != nullptr && pair->camera != nullptr, L"a P2 pair carries its camera flow");
+			Assert::IsTrue(estimate(to, pair), Wide("the matcher's estimate: " + warp.LastError()).c_str());
+			Assert::IsTrue(warp.ExternalFlowUsed(), L"the shared pair fed the matcher (size or device mismatch otherwise)");
+
+			VpMotion::SeedField seed, shared;
+			Assert::IsTrue(engine.CameraSeedFieldOf(to, seed), L"the served pair has a camera seed");
+			Assert::IsTrue(engine.SeedFieldOf(to, shared), L"premise: the shared seed of the same estimate");
+			const MotionAhead::Flow& cam = *pair->camera;
+			Assert::IsTrue(seed.fwd != nullptr && seed.bwd != nullptr, L"both camera seed textures");
+			Assert::IsTrue(seed.fwd != shared.fwd && seed.bwd != shared.bwd, L"the camera seed is its own textures, never the shared seed");
+			Assert::AreEqual<uint64_t>(to - 1, seed.pairFrom, L"the camera pair's first frame");
+			Assert::AreEqual<uint64_t>(to, seed.pairTo, L"the camera pair's second frame");
 			Assert::AreEqual(640, cam.halfW, L"the camera flow is at the half size");
 			Assert::AreEqual(2.0f, seed.scaleToSourcePx, L"no halving at 720 lines: seed px = half-size px");
 			Assert::AreEqual(16, seed.blockSize);
@@ -949,10 +1184,12 @@ namespace VideoProcessorTest
 			Assert::AreEqual((cam.halfH + 7) / 8, seed.gridH);
 
 			int accepted = 0, sampled = 0;
+			bool differsFromShared = false;
 			for (int dir = 0; dir < 2; ++dir)
 			{
 				const pl_tex tex = dir == 0 ? seed.fwd : seed.bwd;
 				const std::vector<float> texels = DownloadRgbaFloat(plgpu, tex);
+				const std::vector<float> sharedTexels = DownloadRgbaFloat(plgpu, dir == 0 ? shared.fwd : shared.bwd);
 				const bool half = tex->params.format->component_depth[0] <= 16;
 				const std::vector<int16_t>& field = dir == 0 ? cam.forward : cam.backward;
 				for (int by = 1; by < seed.gridH; by += 7)
@@ -972,7 +1209,9 @@ namespace VideoProcessorTest
 							const float hi = (std::max)((std::max)(s[0], s[1]), (std::max)(s[2], s[3]));
 							v[c] = (s[0] + s[1] + s[2] + s[3] - lo - hi) * 0.5f;
 						}
-						const float* t = &texels[(static_cast<size_t>(by) * tex->params.w + bx) * 4];
+						const size_t at = (static_cast<size_t>(by) * tex->params.w + bx) * 4;
+						const float* t = &texels[at];
+						differsFromShared = differsFromShared || t[0] != sharedTexels[at] || t[1] != sharedTexels[at + 1];
 						++sampled;
 						if (t[2] >= 1e4f)
 						{
@@ -983,42 +1222,122 @@ namespace VideoProcessorTest
 						for (int c = 0; c < 2; ++c)
 						{
 							const float tol = half ? std::fabs(v[c]) * std::ldexp(1.0f, -11) + 1e-7f : 1e-6f;
-							Assert::IsTrue(std::fabs(t[c] - v[c]) <= tol, Wide("seed texel (" + std::to_string(bx) + ", " + std::to_string(by) +
-								") dir " + std::to_string(dir) + " comp " + std::to_string(c) + ": " + std::to_string(t[c]) + " vs the camera flow's " +
-								std::to_string(v[c])).c_str());
+							Assert::IsTrue(std::fabs(t[c] - v[c]) <= tol, Wide("camera seed texel (" + std::to_string(bx) + ", " +
+								std::to_string(by) + ") dir " + std::to_string(dir) + " comp " + std::to_string(c) + ": " + std::to_string(t[c]) +
+								" vs the camera flow's " + std::to_string(v[c])).c_str());
 						}
 					}
 			}
 			Assert::IsTrue(sampled > 0 && accepted * 2 >= sampled, L"most sampled texels carry the pan (accepted branch)");
+			// Informational only (hinted and unhinted flows of a clean pan may coincide on the sampled texels): logged, not asserted.
+			Logger::WriteMessage(differsFromShared ? "camera seed differs from the shared seed on the sampled texels\n"
+				: "camera seed equals the shared seed on the sampled texels (clean pan)\n");
 
-			// VRAM: the camera's ring + both seed textures are held by sheddable users.
-			const uint64_t ring = static_cast<uint64_t>(cam.gridW) * static_cast<uint64_t>(cam.gridH) * (2u * (4u + 1u));
+			// VRAM: kUserNvofCamera is a sheddable user holding, while the camera seed is made: the producer's camera ring (flow + cost,
+			// both directions: 2 x grid x (4 + 1) B), the two camera seed textures (read above: w x h x texel size each), and the
+			// matcher's two uploaded camera flow fields (the engine's flow layout at the engine grid: NvOpticalFlow::Engine::FlowFormat()
+			// R16G16_SINT, 4 B per 4 x 4 half-size px cell, gridW x gridH each). The camera weight texture is absent here (both weight
+			// inputs off, see the settings above), so the total is exact; it is never below ring + seed textures.
+			const uint64_t grid = static_cast<uint64_t>(cam.gridW) * static_cast<uint64_t>(cam.gridH);
+			const uint64_t ring = grid * (2u * (4u + 1u));
 			const uint64_t seedBytes = 2u * static_cast<uint64_t>(seed.fwd->params.w) * seed.fwd->params.h * seed.fwd->params.format->texel_size;
-			const VpSkeleton::VramUsers::Snapshot snap = users.Take();
-			uint64_t sheddable = 0;
-			for (const VpSkeleton::VramUser& u : snap.users)
-				if (u.tier != VpSkeleton::Tier::T0 && u.levels.size() >= 2 && u.levels.back() == 0)
-					for (const auto& h : snap.heldById)
-						if (h.first == u.id)
-							sheddable += h.second;
-			Assert::IsTrue(sheddable >= ring + seedBytes, Wide("sheddable users hold " + std::to_string(sheddable) + " B, the camera ring + seed need " +
-				std::to_string(ring + seedBytes)).c_str());
-			Assert::IsTrue(snap.unpopulated.empty(), L"no active user is undeclared");
+			Assert::IsTrue(NvOpticalFlow::Engine::FlowFormat() == DXGI_FORMAT_R16G16_SINT, L"premise: the engine flow texel is 4 B");
+			const uint64_t camFlowBytes = 2u * grid * 4u;
+			const auto cameraHeld = [&users](bool& sheddable) {
+				const VpSkeleton::VramUsers::Snapshot s = users.Take();
+				uint64_t held = 0;
+				sheddable = true;
+				for (const VpSkeleton::VramUser& u : s.users)
+					if (u.id == VpSkeleton::kUserNvofCamera)
+						sheddable = u.tier != VpSkeleton::Tier::T0 && u.levels.size() >= 2 && u.levels.back() == 0;
+				for (const auto& h : s.heldById)
+					if (h.first == VpSkeleton::kUserNvofCamera)
+						held += h.second;
+				return held;
+			};
+			bool sheddable = false;
+			const uint64_t openHeld = cameraHeld(sheddable);
+			Assert::IsTrue(sheddable, L"kUserNvofCamera is sheddable, never the producer's fixed T0");
+			Assert::IsTrue(openHeld >= ring + seedBytes, Wide("kUserNvofCamera holds at least the ring + the camera seed textures (" +
+				std::to_string(openHeld) + " < " + std::to_string(ring + seedBytes) + " B)").c_str());
+			Assert::AreEqual<uint64_t>(ring + seedBytes + camFlowBytes, openHeld, Wide("kUserNvofCamera holds the ring + the camera seed "
+				"textures + the uploaded camera flow fields (derived " + std::to_string(ring + seedBytes + camFlowBytes) + " B)").c_str());
+			Assert::IsTrue(users.Take().unpopulated.empty(), L"no active user is undeclared");
 
-			// Negative control: camera not wanted -> CameraSeedFieldOf forwards to SeedFieldOf, never a seed made from the P2 pair.
-			VpMotion::VectorEngine plainEngine;
-			Served plain;
-			run(false, plainEngine, plain);
-			Assert::IsFalse(plain.skipped);
-			Assert::IsTrue(plain.pair != nullptr, L"the camera-off run has P2 pairs");
-			VpMotion::SeedField shared;
-			const bool sharedSeed = plainEngine.SeedFieldOf(plain.to, shared);
-			VpMotion::SeedField forwarded;
-			const bool cameraSeed = plainEngine.CameraSeedFieldOf(plain.to, forwarded);
-			Assert::AreEqual(sharedSeed, cameraSeed, L"camera off: CameraSeedFieldOf answers as SeedFieldOf");
-			Assert::IsTrue(forwarded.fwd == shared.fwd && forwarded.pairTo == shared.pairTo && forwarded.pairFrom == shared.pairFrom,
-				L"camera off: the same seed (no camera textures)");
-			Assert::IsFalse(cameraSeed, L"no matcher is bound here, so the shared seed is absent and no seed is made from the P2 pair");
+			// (b) The camera stops: the session closes at the producer's next pair; the next Estimate frees the camera seed.
+			engine.SetCameraFitWanted(false);
+			drive(49, 12);
+			Assert::IsFalse(skipped);
+			Assert::IsFalse(producer->CameraConsumes(), L"the camera fit no longer consumes");
+			Assert::IsTrue(WaitUntil([] { return NvOpticalFlow::Sessions::Open(NvOpticalFlow::SessionKind::Camera, 0) == 0; }, 3000),
+				L"the camera session closed");
+			uint64_t to2 = 0;
+			const MotionAhead::FlowPtr pair2 = newestPair(false, to2);
+			Assert::IsTrue(pair2 != nullptr, L"shared pairs go on");
+			Assert::IsTrue(estimate(to2, pair2), Wide("the estimate after the camera stopped: " + warp.LastError()).c_str());
+			Assert::AreEqual<uint64_t>(0, cameraHeld(sheddable), L"the camera ring and seed textures are withdrawn (kUserNvofCamera 0 B)");
+			VpMotion::SeedField none, stillShared;
+			Assert::IsTrue(engine.SeedFieldOf(to2, stillShared), L"premise: the shared seed answers for the live pair");
+			Assert::IsFalse(engine.CameraSeedFieldOf(to2, none), L"negative control: no camera seed, never the shared one");
+			Assert::IsTrue(none.fwd == nullptr && none.bwd == nullptr);
+		}
+
+		// (c) A camera-seed error with the session Open (blue 90f54d2a4: IMatcherView::LiveCameraSeedError, folded by
+		// VectorEngine::UpdateVectorEngine) is shown on the NvofCameraSession entry as "the camera seed could not be made: <why>",
+		// WITHOUT gating the camera fit (the session itself works). CPU: a StartForTest producer (simulated session, Open) and a fake
+		// matcher view whose only answer is the seed error.
+		// Fails on the base: no camera session, no camera seed and no entry: a camera seed that cannot be made was silent.
+		// Negative control: the same view with an empty error -> the entry is never engaged, the camera fit is not gated.
+		TEST_METHOD(ACameraSeedErrorIsShownWithoutGatingTheCameraFit)
+		{
+			using namespace NvofCameraStream;
+			struct SeedErrorView : VpMotion::IMatcherView
+			{
+				std::string error;
+				pl_tex LiveField() const override { return nullptr; }
+				uint64_t LiveFieldFrom() const override { return 0; }
+				bool MatcherGlobalFromEngine() const override { return false; }
+				std::string LiveCameraSeedError() const override { return error; }
+			};
+			const std::string why = "the camera flow's size does not fit the search (forced by this test)";
+			const auto run = [&](const std::string& error, EnginePhase& ph) {
+				auto producer = std::make_shared<Producer>();
+				auto seam = std::make_shared<Producer::TestEngine>();
+				seam->job = [](uint64_t, uint64_t) { return true; };
+				Assert::IsTrue(producer->StartForTest(seam), L"test producer started");
+				VpMotion::VectorEngine engine;
+				SeedErrorView view;
+				view.error = error;
+				engine.BindMatcher(&view);
+				engine.PublishProducer(producer);
+				VectorDemand::Input in;
+				VpMotion::VectorEngine::UpdateFacts facts;
+				CameraWantedInputs(engine, in, facts);
+				for (uint64_t seq = 1; seq <= 8; ++seq)
+				{
+					engine.UpdateVectorEngine(in, facts, ph.host);
+					producer->Submit(seq, 1, AnalysisLumaSource());
+					WaitUntil([&] { return producer->CameraSession() == CameraState::Open; }, 500);
+				}
+				engine.UpdateVectorEngine(in, facts, ph.host);
+				EndPhase(engine, *producer, ph);
+				producer->Stop();
+				engine.PublishProducer(nullptr);
+				engine.BindMatcher(nullptr);
+			};
+			EnginePhase failed;
+			run(why, failed);
+			Assert::IsTrue(failed.endState == CameraState::Open, L"premise: the camera session itself is open");
+			const FallbackCatalog::Decision* d = failed.host.Last(CameraEntryId());
+			Assert::IsTrue(d != nullptr && d->engaged, L"the camera seed error is shown (never silent)");
+			Assert::IsTrue(d->reason.find("the camera seed could not be made: " + why) != std::string::npos, Wide("names it: " + d->reason).c_str());
+			Assert::IsFalse(failed.endGated, L"the camera fit is not gated by a seed error");
+
+			EnginePhase clean;
+			run(std::string(), clean);
+			Assert::IsTrue(clean.endState == CameraState::Open);
+			Assert::IsFalse(clean.entryEverEngaged, L"negative control: no error, no entry");
+			Assert::IsFalse(clean.endGated);
 		}
 
 	private:
@@ -1044,7 +1363,7 @@ namespace VideoProcessorTest
 			RunHardwarePhase(plgpu, pan, seam, failed);
 			if (failed.skipped)
 			{
-				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false, "optical flow engine missing");
+				SkipMissing(test, "optical flow engine missing");
 				return;
 			}
 			AssertVisibleFailure(failed, errorWords);

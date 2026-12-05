@@ -191,6 +191,22 @@ struct VpvHostAccess
 	template<class HostImpl>
 	static void OnSubtitleWorkerWindow(HostImpl& h, uint64_t failed, uint64_t dropped, uint64_t expired);
 
+	// CF-C LUT: ConfigureDisplayLutForTarget, right after Bill's target.lut resets. True = VP's calibration LUT stage
+	// takes the LUT this frame (target.lut stays empty; the caller returns). False on the Original pathway before
+	// anything is touched, and whenever libplacebo's target LUT applies.
+	static bool TakeDisplayLut(void* h, pl_frame& target);
+
+	template<class HostImpl>
+	static bool TakeDisplayLut(HostImpl& h, pl_frame& target);
+
+	// CF-C SHADERSEL: Bill's SetConfiguredShaderSelection hands VP-V the resolved selection (notify only).
+	static void OnShaderSelection(void* h, const std::string& selector,
+		const std::vector<ConfiguredShaderRule>& selection);
+
+	template<class HostImpl>
+	static void OnShaderSelection(HostImpl& h, const std::string& selector,
+		const std::vector<ConfiguredShaderRule>& selection);
+
 	static void OnQueueFlush(
 		LibplaceboVideoRenderer& r,
 		uint64_t generation,
@@ -261,7 +277,13 @@ struct VpvHostAccess
 	template<class VideoStatePtrT>
 	static void OnFrameDequeued(LibplaceboVideoRenderer& r, const VideoStatePtrT& state, const VideoFrame& frame, uint64_t sourceSequence, uint64_t frameGeneration);
 	static MotionConfig::Settings ResolveMotionEngine(LibplaceboVideoRenderer& r, const MotionConfig::Settings& billMotion);
-	static MotionConfig::Settings ResolvedMotionSettings(const LibplaceboVideoRenderer& r, const MotionConfig::Settings& billMotion);
+	static bool TryResolvedMotionSettings(const LibplaceboVideoRenderer& r, MotionConfig::Settings& out);
+	// Begins the temporal renderer with VP-V's resolved motion settings; false (nothing done) means Bill's own Begin runs.
+	template<class VideoStatePtrT>
+	static bool BeginResolvedMotion(LibplaceboVideoRenderer& r, double captureRateHz, const VideoStatePtrT& state,
+		uint64_t epoch, uint64_t sequence, double pts, bool discontinuity, bool subtitleComposition, bool cadenceRepeat);
+	// True when VP-V leaves the display-repeat cadence to Bill's rule; false when VP's own timeline schedules the refreshes.
+	static bool KeepsDisplayRepeat(LibplaceboVideoRenderer& r, bool presentEveryVsync, bool mixing);
 	static bool VpSchedulesRefreshes(LibplaceboVideoRenderer& r);
 	static bool StageVpPhaseFrame(void* h, uint64_t sourceSequence, const pl_frame& image, bool nativeRgbUpload, bool lossless422Upload);
 	static void AdjustPresentSample(void* h, AlphaDxgiPresentationSample& sample, IDXGISwapChain* nativeSwapchain);
@@ -276,9 +298,8 @@ struct VpvHostAccess
 		double captureRateHz, const VideoStatePtrT& state, const VideoFrame& frame,
 		const ConvertedPayloadPtrT& convertedPayload, size_t queueDepthAfterDequeue, size_t desiredQueueDepth);
 
-	static size_t ResolveQueueTarget(
-		const LibplaceboVideoRenderer& r,
-		size_t billTarget);
+	// Original: false (Bill's own formula stands). VP-V: out = RendererExtension::ResolveQueueTarget over Bill's formula.
+	static bool TryResolveQueueTarget(const LibplaceboVideoRenderer& r, size_t& out);
 
 	// ---- S3 / S4 / S5: RenderLocked upload, analysis, entrance, hooks, draw, present ----
 	static bool PrepareRawPayload(
@@ -594,6 +615,11 @@ struct VpvHostAccess
 	static bool RegisterSceneTestHost(const void* h, double sourceRateHz) noexcept;
 	static bool ReadSceneTestHost(const void* h, uint64_t& billSceneAnalyses, bool& u7UnknownFallbackEngaged) noexcept;
 	static void UnregisterSceneTestHost(const void* h) noexcept;
+	// CORE-9 test seam: true while a VP-V RendererState exists for `r` (a plain renderer must never have one).
+	static bool HasRendererStateForTest(const LibplaceboVideoRenderer& r) noexcept;
+	// CORE-9 test seam: the renderer pathway predicate with the Impl looked up by `implKey` instead of r.m_impl (a registered scene test
+	// host stands in for a built Impl). A renderer with no RendererState (a plain one) is Original whatever the Impl says.
+	static bool IsRendererOriginalPathwayForTest(const LibplaceboVideoRenderer& r, const void* implKey) noexcept;
 	// Test seam: the extension host key (the ImplState) of a registered scene test host, with its frame-analysis store owner registered
 	// the way settings-apply does (configured off). nullptr when `h` is not registered.
 	static const void* PrepareSceneLiveHost(const void* h) noexcept;

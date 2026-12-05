@@ -119,6 +119,19 @@ class Synthetic(unittest.TestCase):
                           M + "motion/estimation/global_model/link/CameraExtension.cpp": "auto fl = engine.FlowOf(a, b);"})
         self.assertFalse([h for h in N1.scan(root) if h["site"].startswith("D4")])
 
+    def test_d4_camera_stream_read_in_the_label_fill_hits(self):
+        # P-NVOF-SPLIT (reviewer R7 B1): the camera stream's reads (CameraFlowOf / CameraSeedFieldOf) in the label fill / producer
+        # files are a second field read like FlowOf / SeedFieldOf. Fails at base: "\bSeedFieldOf\s*\(" / "\bFlowOf\s*\(" have no word
+        # boundary inside "CameraSeedFieldOf(" / "CameraFlowOf(".
+        fill = M + "motion/estimation/global_model/link/CameraLabelFill.cpp"
+        for text in ("const bool s = engine->CameraSeedFieldOf(seq, sf);", "const bool f = engine.CameraFlowOf(seq, v);"):
+            root = make_tree({fill: text})
+            self.assertEqual([h["file"] for h in N1.scan(root) if h["site"] == "D4"], [fill], text)
+        # Negative control: the same camera reads in CameraExtension.cpp (the bridge / ahead fit's legitimate home) are not D4.
+        root = make_tree({M + "motion/estimation/global_model/link/CameraExtension.cpp":
+                          "auto s = engine->CameraSeedFieldOf(a, sf); auto f = engine.CameraFlowOf(a, v);"})
+        self.assertFalse([h for h in N1.scan(root) if h["site"].startswith("D4")])
+
     def test_d6_planted_private_decode_hits(self):
         # D6 planted fixtures (15c C6): a private RGB / full-range decode returning to the producer hits D6; the old wrapper name
         # anywhere else hits D6~moved; asking the owner's query API (MapsToLimitedDomain) does not.

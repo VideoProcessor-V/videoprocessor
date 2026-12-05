@@ -1,6 +1,6 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
-// Out-of-line ambient-adaptation filter and black-level maths (see AmbientAdaptation.h).
+// Out-of-line room-light sensor filter (see AmbientAdaptation.h).
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -14,41 +14,6 @@
 
 namespace AmbientAdapt
 {
-	namespace
-	{
-		double GridBase(double displayBlackNits)
-		{
-			return (std::max)(displayBlackNits, kMinGridNits);
-		}
-
-		// The continuous step position of `nits` (0 at the grid base).
-		double StepPosition(double displayBlackNits, double nits)
-		{
-			const double base = GridBase(displayBlackNits);
-			return nits > base ? kStepsPerStop * std::log2(nits / base) : 0.0;
-		}
-
-		// Step k on the grid; k == 0 is B itself (exactly).
-		double GridPoint(double displayBlackNits, int k)
-		{
-			if (k <= 0)
-				return displayBlackNits;
-			return GridBase(displayBlackNits) * std::exp2(k / kStepsPerStop);
-		}
-
-		int StepOf(double displayBlackNits, double gridNits)
-		{
-			if (!(gridNits > displayBlackNits) || !std::isfinite(gridNits))
-				return 0;
-			return static_cast<int>(std::lround(StepPosition(displayBlackNits, gridNits)));
-		}
-
-		int FloorStep(double x)
-		{
-			return static_cast<int>(std::floor(x + 1e-9));
-		}
-	}
-
 	double Filter::Alpha(double dt, double tau)
 	{
 		return OnePole::AlphaFor(dt, tau, OnePole::DtRule::AsGiven);   // core/OnePole.h (ND05); callers clamp dt >= 0
@@ -123,98 +88,5 @@ namespace AmbientAdapt
 		m_windowCount = 0;
 		m_windowNext = 0;
 		m_phase = Phase::None;
-	}
-
-	bool Active(const Settings& s)
-	{
-		return s.enabled && std::isfinite(s.strength) && s.strength > 0.0;
-	}
-
-	double EffectiveBlackNits(const Settings& s, double displayBlackNits, double smoothedLux)
-	{
-		if (!Active(s) || !std::isfinite(smoothedLux))
-			return displayBlackNits;
-		const double strength = (std::min)(1.0, s.strength);
-		const double reflect = (std::max)(0.0, s.screenReflectNitsPerLux);
-		const double veil = (std::max)(0.0, smoothedLux) * reflect;
-		const double raised = displayBlackNits + strength * veil;
-		const double cap = (std::max)(displayBlackNits, s.maxBlackNits);
-		return (std::max)(displayBlackNits, (std::min)(cap, raised));
-	}
-
-	double QuantisedBlackNits(const Settings& s, double displayBlackNits, double smoothedLux)
-	{
-		const double wanted = EffectiveBlackNits(s, displayBlackNits, smoothedLux);
-		if (!(wanted > displayBlackNits))
-			return displayBlackNits;
-		return GridPoint(displayBlackNits,
-			FloorStep(StepPosition(displayBlackNits, wanted)));
-	}
-
-	double QuantisedBlackNits(const Settings& s, double displayBlackNits, double smoothedLux,
-		double previousQuantisedNits)
-	{
-		if (!Active(s))
-			return displayBlackNits;
-		const double wanted = EffectiveBlackNits(s, displayBlackNits, smoothedLux);
-		const int previous = StepOf(displayBlackNits, previousQuantisedNits);
-		const double x = wanted > displayBlackNits ? StepPosition(displayBlackNits, wanted) : 0.0;
-		int k = previous;
-		if (x < previous - kHysteresisSteps || x >= previous + 1.0 + kHysteresisSteps)
-			k = FloorStep(x);
-		const double cap = (std::max)(displayBlackNits, s.maxBlackNits);
-		if (GridPoint(displayBlackNits, k) > cap * (1.0 + 1e-12))
-			k = FloorStep(StepPosition(displayBlackNits, cap));
-		return GridPoint(displayBlackNits, k);
-	}
-
-	double NextAppliedBlackNits(double appliedNits, double wantedNits, bool atCut, double secondsSinceLastStep)
-	{
-		if (!std::isfinite(wantedNits) || appliedNits == wantedNits)
-			return appliedNits;
-		if (atCut || !std::isfinite(appliedNits))
-			return wantedNits;
-		const double dt = std::isfinite(secondsSinceLastStep) ? (std::max)(0.0, secondsSinceLastStep) : 0.0;
-		const double reference = (std::max)(kMinGridNits, (std::min)(appliedNits, wantedNits));
-		const double step = kSlewPerSecond * reference * dt;
-		if (wantedNits > appliedNits)
-			return (std::min)(wantedNits, appliedNits + step);
-		return (std::max)(wantedNits, appliedNits - step);
-	}
-
-	void FillStatus(const Settings& s, const Filter& f, double displayBlackNits, double appliedNits,
-		AmbientIntentStatus& out)
-	{
-		out = AmbientIntentStatus();
-		out.enabled = s.enabled;
-		out.sensorValid = f.Valid();
-		const double lux = f.Valid() ? f.SmoothedLux() : 0.0;
-		out.smoothedLux = static_cast<float>(lux);
-		out.veilNits = static_cast<float>(lux * (std::max)(0.0, s.screenReflectNitsPerLux));
-		out.displayBlackNits = static_cast<float>(displayBlackNits);
-		const double wanted = EffectiveBlackNits(s, displayBlackNits, lux);
-		const double target = QuantisedBlackNits(s, displayBlackNits, lux);
-		out.targetBlackNits = static_cast<float>(target);
-		out.appliedBlackNits = static_cast<float>(appliedNits);
-		const char* reason = "tracking";
-		if (!s.enabled)
-			reason = "off";
-		else if (!Active(s))
-			reason = "strength 0: display black";
-		else if (f.Lost())
-			reason = "sensor lost: decayed to off";
-		else if (!f.Valid())
-			reason = "no lux source";
-		else if (f.Holding())
-			reason = "sensor lost: holding";
-		else if (f.Decaying())
-			reason = "sensor lost: decaying toward off";
-		else if (wanted > displayBlackNits && wanted >= (std::max)(displayBlackNits, s.maxBlackNits))
-			reason = "capped at ambient_max_black_nits";
-		else if (target == displayBlackNits)
-			reason = "veil below one step: display black";
-		else if (appliedNits != target)
-			reason = "waiting for a cut / slewing";
-		CopyIntentText(out.reason, reason);
 	}
 }

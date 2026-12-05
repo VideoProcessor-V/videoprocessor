@@ -253,12 +253,14 @@ UI (relayed 2026-11-07). Each row: the test, what his UI does now, and the failu
 | CAMFIX-R1-HINTS | `MotionAhead::Producer` NVOF temporal hints | The NVOF temporal hints have two settings, camera (default OFF, owner 2026-11-12 04:52, interim reading pending owner confirmation) and everyday (default ON, as before camfix). The pair stream is shared (rule 21), so the hint state is per STREAM: while the camera fit is active its setting governs ALL consumers (de-judder, interpolation included), otherwise the everyday one does; camera default off = everyday viewing unchanged. `VP_NVOF_TEMPORAL_HINTS=1` (diagnostic env, never a setting) turns the camera setting on; the "nvof temporal hints" fallback entry names the state in force and why in every state but today's everyday one. | before camfix: hints always on | diagnostic switch |
 | CAMFIX-R2-QUANTUM | `GlobalModelFit.cpp` (pair precision, robust scale, competitor filter); `link/FieldCopy.h` `SeedToSourceGrid`; `link/AheadFlow.h` | NVOF fields declare `quantumPx` (0.25 engine px); precision >= the quantum, robust scale = 1.4826 x MAD, a competitor must be separated by max(3 sigma, 2 quanta). Applies to the LIVE seed-path fit as well as the ahead fit: fewer `Ambiguous` records (4K 480 px/s 115/117 -> 0). Fit cost, 4K 480 ahead median / p95 ms: 24p 12.44 / 26.94 -> 7.49 / 9.88, 59.94p 7.66 / 11.37 -> 7.58 / 9.84 (one run each). | `quantumPx = 0` (no NVOF field) keeps the previous fit exactly | camera-fit behaviour change (VP-V) |
 | CAMFIX-R4-E1 | `matcher/DejudderWarp.cpp` camera-guided E1 | E1 never runs on a seeded field; when planned it is counted and shown ("E1 skip idle"), as the narrow-idle line. | camera guidance off: no E1 pass | visible skip |
+| PREPAIR-B2-NOBUMP | `GrainSplit::kUnitVersion` (P10 grain split, crop variant) | The crop split lattice is rect-anchored (origin = rect, ceil(rw/B) x ceil(rh/B)); `kUnitVersion` is NOT bumped: uncropped text and output are unchanged and the crop variant is new in E3a with no persisted consumers. | no bump; plane variants byte-identical | VP-V only |
 
 ## P-BILL-2: LibplaceboVideoRenderer.cpp Bill lines restored (2026-12-05, branch claude/p-bill-2)
 
 - S3 (`PrepareRawPayload`): pure-addition hook. A tagged `else if (!nativeRgbUpload && VpvHostAccess::PrepareRawPayload(...)) {}` branch precedes Bill's `else if (!nativeRgbUpload)`, which is byte-identical to Bill 246353416. PrepareRawPayload is evaluated only when `!nativeRgbUpload`, returns false on Original, and sets formattedContract only when it returns true; no `else` follows Bill's block, so Original control flow is unchanged.
 - S1 (`tunnelRgbFallback`): reduction. The VP-V term `IsExtraTunnelRgbFallback(...)` now comes first so Bill's continuation lines (through `rgbBitAlignment == 2);`) are verbatim; only the first line stays changed. Both operands are pure reads.
 - S8 (`PrefillTargetLocked`): reduction. The `AlphaQueuePolicy::ClampDesiredDepthToCapacity(` line is Bill's text again; first and last lines stay wrapped.
+- In place under grant HOOK-P3-PBILL3-INPLACE (upstream-PR candidate "present interval / motion settings seam"): `vpOwnedSwapchain->Present(1, 0)`, `chain->Present(1, 0)` and the `TemporalRenderer::WillMix(m_impl->activeSettings.motion,` line.
 - S2, S4, S5, S6, S7 and the S1/S8 changed lines stay in place; justification in D:/codex/vp-handover/p3-audit/p-bill-2-spec.md.
 
 ## ParkedCode units (P-LOST, 2026-12-05)
@@ -274,6 +276,38 @@ Units moved out of Lib at the re-graft that only the Test project compiles. Owne
 | DIV-CAP-PARK-DSR | `src/VP-V/modules/input/queue_timing/DirectShowRatePolicy.cpp` | DirectShow startup buffering frames (P13-MOVE out of Lib). Code compiled only into the Test project; no shipping project lists it and no shipping file calls it. Its tests carry category `ParkedCode` (CPU lane, listed in the summary block; `tools/check_test_categories.py` fails the park once a shipping caller appears). | Parked; Bill PR candidate | ParkedCode |
 | DIV-CAP-PARK-DMR | `src/VP-V/modules/input/signal/DisplayModeRateLog.cpp` | `Vpv::DisplayModePolicy` refresh-rate supported/unusual checks, ns per frame, refresh-rate policy validation (P13-MOVE out of Lib). Code compiled only into the Test project; no shipping project lists it and no shipping file calls it. Its tests carry category `ParkedCode` (CPU lane, listed in the summary block; `tools/check_test_categories.py` fails the park once a shipping caller appears). | Parked; Bill PR candidate | ParkedCode |
 | DIV-CAP-PARK-MWREC | `src/VP-V/modules/input/capture/MagewellCapturePolicy.cpp` (symbols `SetRecoverFaults`, `RecoverFaults`, `SetFaultRecoveryDisabled`, `IsFaultRecoveryDisabled`, `SetOriginalPathway`) | Magewell fault-recovery setters/getters. The unit ships (live symbols such as `MissedFramesBetween` stay), but these symbols have no shipping caller since A14: Bill's recovery is in force and the `magewell_recover_faults` checkbox is shown disabled with the status line "Magewell recovery: Bill's in force; magewell_recover_faults ignored" (OD-18 (a); supersedes the `magewell_recover_faults` part of DR-M-CAPFIX and DIV-CAP-02 while parked). Tests tagged `ParkedCode` with `symbols=`; the checker fails the park once a shipping file calls any listed symbol. | Parked; Bill PR candidate (OD-18) | ParkedCode |
+
+## P-BILL-3: ten more Bill lines restored as guarded pure additions (2026-12-05, branch claude/pbill3)
+
+- C1 (`nativeRgbUpload`, LibplaceboVideoRenderer.cpp): Bill's six lines are verbatim; two tagged `IsRawRgbUpload(...) |` operands precede Bill's two branches. Bitwise `|` keeps Bill's GetAlphaNativeRgbLayout evaluated; IsRawRgbUpload is a pure read that is false on Original.
+- C2 (`TemporalRenderer::Begin`): Bill's Begin statement is verbatim; a tagged `if (!VpvHostAccess::BeginResolvedMotion(...))` guards it. It returns false (Bill's Begin runs) on Original or with no resolved settings. A static_assert pins Begin's signature.
+- C3 (`effectiveRepeatCadence`): Bill's `UseRepeatCadence(...)` lines are verbatim; one tagged `KeepsDisplayRepeat(...) &&` term precedes them. It is true on Original and has no side effect while Bill's rule already rejects the repeat cadence.
+- C4 (`PrefillTargetLocked`): Bill's return statement is verbatim; two tagged lines before it call `TryResolveQueueTarget`, false on Original. Re-entry returns Bill's own expression, so the formula has one copy.
+- C5 (`DebugLog::Log`): Bill's `if (!sink && !GetLoggingEnabled()...)` is verbatim; a tagged `if (!vpvObserver)` before it keeps the crash-log observer fed with logging off.
+- C6, C7 (`TemporalRenderer.h` ProcessSource cache and held branch): Bill's conditions are verbatim; a tagged line before each invalidates an entry recorded with a different history colour (Bill's miss path then reprocesses).
+- C8 (`TemporalRenderer::Render`): Bill's Render is verbatim; only the `historyColorOverride` member is added. VP-V callers use `Vpv::TemporalHistoryColor::RenderWithHistoryColor`, which scopes the override around Bill's Render.
+- C9 (cosmetic): the unmarked blank line after `SetPostStallResetTelemetrySuppressedUntil` removed; `Directory.Build.targets` has one tagged `<Import>` of Vpv.Directory.Build.targets, without a Condition (the file always exists; a missing file must fail visibly).
+- Removed from docs/audit/bill-line-edits.json (10 rows): DebugLog.h sink gate, nativeRgbUpload first and last lines, the Begin first line, the `presentEveryVsync,...Mixing());` line, the two PrefillTargetLocked lines, and three TemporalRenderer.h lines. Six rows remain.
+
+## SW-TOOLS records (2026-12-05, branch claude/sw-tools)
+
+- **S09 N7, Bill's beta GPU tests run against VP-V's patched libplacebo.** The Beta projects (`VideoProcessor-VPRendererBeta`,
+  `VideoProcessor-BetaTests`, `VideoProcessor-BetaTestsHost`, and `VideoProcessor-Test` when `VPTestLibplacebo=beta`) are
+  compiled and linked against the sidecar `src/VP-V/third_party/libplacebo-vpv` (include, lib) and stage its
+  `libplacebo-388.dll` beside the test binaries, through `src/VP-V/build/Vpv.Directory.Build.targets` (section 3,
+  `VpvStagePatchedLibplacebo`); Bill's `3rdparty/libplacebo-beta` is left untouched. So Bill's own beta GPU tests (for example
+  `BetaParametersTests`) exercise the VP-V fork patches (DR-M-LIBPLACEBO: limited-range clamp keeping BTB/WTW, rgba32f FBOs),
+  not an unpatched upstream build. This is the intended single-beta setup, not a divergence in Bill's test code (0 Bill test
+  edits); no separate unpatched-libplacebo lane exists or is planned.
+- **L-4, `LibplaceboPluginVideoRenderer.cpp:504-508` (`SetPostStallResetTelemetrySuppressedUntil`).** A five-line out-of-line
+  method body, every line tagged `// VPV-HOOK`, inside Bill's file. It is a VP-V-ADDED method on Bill's class (declared in
+  `LibplaceboPluginVideoRenderer.h:72` as a VPV-HOOK line, overriding the empty virtual added to
+  `IRenderer.h:181`; it forwards to `m_renderer`), not an edit of any
+  Bill line, so it has no `bill-line-edits.json` entry (that register holds only changed or wrapped Bill lines); it is counted
+  in the honest H2 hook-lines baseline (`docs/audit/hook-lines-baseline.json`). Scope of the "0 out-of-line Bill methods under
+  src/VP-V/" claim (`docs/audit/regraft-landed.json`, gate 5 OUT-OF-LINE-BILL-METHOD of `tools/check_bill_statements.py`): it
+  covers only non-test files UNDER `src/VP-V/` that define a method of a Bill-owned class. It does NOT say that no VP-V method
+  body is defined in a Bill file; such bodies (this one) are hook lines, bounded by the hook-lines ratchet.
 
 ## Open (not yet a row)
 

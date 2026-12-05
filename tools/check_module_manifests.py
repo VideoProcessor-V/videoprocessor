@@ -80,6 +80,14 @@ def forwarder_problem(path, target):
     return None
 
 
+def has_forwarder_shape(text):
+    """True only for the forwarder shape: the marker, '#pragma once' and one #include, nothing else but comments."""
+    if FORWARDER_MARKER not in text:
+        return False
+    code = [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith("//")]
+    return len(code) == 2 and code[0] == "#pragma once" and re.fullmatch(r"#include\s*[<\"][^>\"]+[>\"]", code[1]) is not None
+
+
 def draft_problem(unit, slot, ids):
     """Why a module folder without a slot is not an allowed draft (None when it is).
 
@@ -120,7 +128,9 @@ def check(write):
 
     # The renderer's slot table (PipelineSlots.h) mirrors slots.json: same ids, order, status, origin.
     header = os.path.join(ROOT, "src", "VP-V", "core", "PipelineSlots.h")
-    if os.path.exists(header):
+    if not os.path.exists(header):
+        errors.append("expected file missing (slot table and zone cross-checks not run): src/VP-V/core/PipelineSlots.h")
+    else:
         pattern = re.compile(r'\{\s*Id::\w+,\s*"([\w.]+)",\s*Side::\w+,\s*(\d+),\s*HookPoint::\w+,\s*Status::(\w+),\s*Origin::(\w+)\s*\}')
         with open(header, encoding="utf-8") as f:
             table = {m.group(1): (int(m.group(2)), m.group(3).lower(), m.group(4).lower())
@@ -134,7 +144,7 @@ def check(write):
     # Zones (ADR-0021) must agree with the header's hook points.
     zone_of = {"Capture": "host", "Host": "host", "Prepass": "front_end", "Libplacebo": "libplacebo",
                "PreOutput": "output_hooks", "Output": "quantise", "Present": "present"}
-    if os.path.exists(header):
+    if os.path.exists(header):   # a missing header is already reported above
         hp = re.compile(r'\{\s*Id::\w+,\s*"([\w.]+)",\s*Side::\w+,\s*\d+,\s*HookPoint::(\w+),')
         with open(header, encoding="utf-8") as f:
             header_zone = {m.group(1): zone_of[m.group(2)] for m in hp.finditer(f.read())}
@@ -147,6 +157,10 @@ def check(write):
     op_header = os.path.join(ROOT, "src", "VP-V", "core", "OriginalPathway.h")
     # M2 P3: the Original pathway settings moved from the renderer file to the VP-V settings file (PostLoad, ApplyOriginal).
     renderer = os.path.join(ROOT, "src", "VP-V", "modules", "control", "config", "VpvRendererSettings.cpp")
+    for expected in (op_header, renderer):
+        if not os.path.exists(expected):
+            errors.append("expected file missing (Original pathway cross-check not run): "
+                          + os.path.relpath(expected, ROOT).replace(os.sep, "/"))
     if os.path.exists(op_header) and os.path.exists(renderer):
         with open(op_header, encoding="utf-8") as f:
             entries = re.findall(r'\{\s*"([\w.]+)",\s*"([^"]*)",\s*"([\w.]+)"\s*\}', f.read())
@@ -219,8 +233,9 @@ def check(write):
             if os.path.splitext(name)[1].lower() in SOURCE_EXT:
                 full = os.path.join(dirpath, name)
                 with open(full, encoding="utf-8", errors="replace") as fh:
-                    if FORWARDER_MARKER in fh.read(400):
-                        continue   # a forwarder kept inside src/VP-V/modules (old path of a moved file) is not the moved original
+                    if has_forwarder_shape(fh.read()):
+                        continue   # a pure forwarder kept inside src/VP-V/modules (old path of a moved file) is not the moved original;
+                        # the marker alone is not enough: real code carrying it is still scanned for duplicates
                 moved[name.lower()] = full
     # Forwarding headers (early migrations, docs/design/migration-early-inventory.md): a moved
     # header may leave a one-line forwarder at its legacy path, so files on other active branches

@@ -63,6 +63,7 @@ namespace Vpv
 			want(C::EntranceSegment, h.entranceOnce);
 			want(C::SourceMonitorPan, h.activeSettings.sourceResolution == "auto");
 			want(C::MotionIntent, h.motionIntentActive);
+			want(C::TemporalDetail, h.temporalDetailActive);
 			return in;
 		}
 
@@ -585,6 +586,9 @@ namespace Vpv
 			const std::string producerSegment = h.vectorEngine.ProducerStatusSegment();
 			if (!producerSegment.empty())
 				text += (text.empty() ? std::string() : std::string("; ")) + producerSegment;
+			const std::string p3AheadLine = h.vectorEngine.P3AheadStatusLine();   // CFA-3B: the post-present slot's P3, never log-only
+			if (!p3AheadLine.empty())
+				text += (text.empty() ? std::string() : std::string("; ")) + p3AheadLine;
 			return text;
 		}
 	}

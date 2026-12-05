@@ -90,7 +90,14 @@ namespace SettingsFingerprintStructure
 			{ "mode_policy", "NO_ACCEPTED_PROBE", "Bill v1.4.02 output_display profile key (GUI display mode), not a renderer setting" },
 			{ "monitor", "NO_ACCEPTED_PROBE", "Bill v1.4.02 output_display profile key (GUI display mode), not a renderer setting" },
 			{ "restore_previous_mode", "NO_ACCEPTED_PROBE", "Bill v1.4.02 output_display profile key (GUI display mode), not a renderer setting" },
-			{ "downscaler", "FINGERPRINT_UNCHANGED", "Bill v1.4.02 merge: scaling keys belong to the Scaling profile; the probe value resolves to the preset default (re-check in the post-merge batch)" },
+			// SW-CONFIGGUI item 7 (S06 N11), re-checked against Bill 246353416 (C:\dev\vp-bill-246353416): its fingerprint
+			// carries downscaler (LibplaceboVideoRenderer.cpp:1155), so a real value does change it. The probe cannot reach
+			// one: Bill's validator lists the choices on the lines after `key == "downscaler"` (RendererProfileConfig.h:680-689),
+			// which ChoicesFor does not read, and of the generic probes it accepts only "auto" (the default) and "none" (a
+			// removed spelling Bill keeps loadable and reads as Auto). A probe limit, not a live-apply gap.
+			{ "downscaler", "FINGERPRINT_UNCHANGED",
+				"probe limit (re-checked vs Bill 246353416): the multi-line choice list is not read; the accepted generic probes "
+				"auto and none both read as Auto; the fingerprint does carry downscaler" },
 			// Display-metadata (lldv) keys and the zoom crop: their own validator groups.
 			{ "dolby_vision_tunnel", "NO_ACCEPTED_PROBE", "lldv group key (display/DV metadata), not probed through [vprenderer.Default]" },
 			{ "mastering_max_luminance", "NO_ACCEPTED_PROBE", "lldv group key (display/DV metadata), not probed through [vprenderer.Default]" },

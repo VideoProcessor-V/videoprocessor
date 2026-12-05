@@ -204,7 +204,8 @@ P13 for the planes ON THE RENDER DEVICE in the current render frame. Contract: `
 - Post-present slot (CFA-3A P13-AHEAD-VIEWS, owner 2026-12-05 OD:1176): AfterRender keeps the render's plane sets as SLOT-SCOPED sets
   (`SourcePlanes::KeepForSlot`; the same textures, no copy; `SlotScopedCount(host)` counts them), so in the post-present slot
   `Acquire(kP13SourceRing, seq, Gpu, {plane 0})` serves the frame just rendered. They are dropped by `EndSlot(host)` or at the next
-  Begin of a different source seq (a re-render / extra of the same seq keeps them). Queued frames whose early upload is attached
+  Begin (any seq; a re-render gets its planes again through Entrance). `SkeletonModule::OnAfterPresent` calls `EndSlot` right after
+  the spare slot fires; a set is matched on seq and generation (the latest Entrance offer's). Queued frames whose early upload is attached
   (Case (ii)) are served by the memo-owned R16 luma unpack with the slot's GPU context; the texture is accounted against the memo's
   VRAM grant (the ledger's P13 row, `core/ReserveRows.h`).
 - Declines say why: "seq not offered this frame", "plane absent", "RGB source has no luma plane", "no texture", "early upload not

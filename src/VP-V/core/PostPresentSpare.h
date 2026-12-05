@@ -161,6 +161,7 @@ public:
         if (m_promote == w) m_promote = nullptr;
     }
     size_t WorkCount() const { return m_works.size(); }
+    bool Has(const ISpareWork* w) const { return std::find(m_works.begin(), m_works.end(), w) != m_works.end(); }   // CFA-3B: still registered?
 
     // A new source / resync: the next frame key runs again.
     void Reset() { m_lastKey = 0; }

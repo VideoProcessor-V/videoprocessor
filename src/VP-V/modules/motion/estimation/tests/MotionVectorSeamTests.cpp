@@ -8,8 +8,8 @@
 //                   the queue ahead of the frame on screen (0 = on screen now); the 4-argument form keeps today's lead rule
 //   item 6 (MOA-8)  MotionAhead::LeadCapRunFrames(double periodMs), VpMotion::VectorEngine::GlobalPairRunFrames(double periodMs) and
 //                   VpMotion::VectorEngine::ProducerSkipRunFrames(double periodMs): the sustain thresholds from the measured period
-//   item 5 (MOA-7)  NvOpticalFlow::Engine::Registrations() const and NvOpticalFlow::HintedEngine::Registrations() const (the spec
-//                   names Engine's; the hinted engine's is the same seam on the second file the spec names)
+//   item 5 (MOA-7)  NvOpticalFlow::Engine::Registrations() const, on a plain session and (CFA-4: the long pair's second session,
+//                   HintedEngine, is gone; its hinted path is Engine::Open(..., externalHints) / Run(..., hint)) on a hinted one
 //   item 3 (MOA-9 / MOB-2 extras gate) DejudderExtrasGate.h (blue 0c9999bda, signature from the integrator): NoEstimateForFrame,
 //                   NlsRecoveryRedrew, EpochOver and the composite PairStillServes
 // Each test names the old behaviour that fails it and carries its negative control. On the base the file does not compile (the
@@ -18,6 +18,7 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/core/Indicator.h>
+#include <VP-V/core/lib/GeneralRateAssumed.h>
 #include <VP-V/modules/motion/consumers/tests/DejudderDecisionRunnerHost.h>
 #include <VP-V/modules/motion/estimation/DejudderExtrasGate.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
@@ -26,7 +27,6 @@
 #include <VP-V/modules/motion/estimation/ProducerPlan.h>
 #include <VP-V/modules/motion/estimation/VectorDemand.h>
 #include <VP-V/modules/motion/estimation/VectorEngine.h>
-#include <VP-V/modules/motion/estimation/longpair/NvOpticalFlowHinted.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include <d3d11.h>
@@ -37,6 +37,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <string>
@@ -160,6 +161,25 @@ namespace VideoProcessorTest
 		unsigned LeadCapRun(double periodMs) { return MotionAhead::LeadCapRunFrames(periodMs); }
 		unsigned GlobalPairRun(double periodMs) { return VpMotion::VectorEngine::GlobalPairRunFrames(periodMs); }
 		unsigned ProducerSkipRun(double periodMs) { return VpMotion::VectorEngine::ProducerSkipRunFrames(periodMs); }
+
+		// LS-MO-VEC 6 (MOA-8, M3): the visible "rate assumed" site of the sustain thresholds (GeneralRate::NoteFallback).
+		const char* const kSustainSite = "motion sustain thresholds";
+		bool SustainSiteAssumed(double& hz)
+		{
+			for (const GeneralRate::AssumedRate& entry : GeneralRate::AssumedRatesSnapshot())
+				if (entry.site == kSustainSite)
+				{
+					hz = entry.hz;
+					return true;
+				}
+			return false;
+		}
+		void AllThreeAt(double periodMs)
+		{
+			LeadCapRun(periodMs);
+			GlobalPairRun(periodMs);
+			ProducerSkipRun(periodMs);
+		}
 	}
 
 	TEST_CLASS(MotionVectorSeamTests)
@@ -261,6 +281,36 @@ namespace VideoProcessorTest
 			unbound.Invalidate(::MotionValidity::Cause::SettingsChange);
 			Assert::IsTrue(DejudderExtrasGate::EpochOver(unbound, e0), L"control: an epoch move is EpochOver");
 			Assert::IsFalse(DejudderExtrasGate::PairStillServes(unbound, estimated, e0, noNlsRetry, shown), L"control: and holds");
+		}
+
+		// LS-MO-VEC 6 (MOA-8, integrator M3): with no measured period (0, negative, NaN, infinity) the sustain thresholds keep today's
+		// counts at the 60 Hz reference AND say so: the site "motion sustain thresholds" is in GeneralRate::AssumedRatesSnapshot at
+		// 60 Hz (the visible "rate assumed" fallback, never log-only); a measured period clears it.
+		// Old behaviour that fails it: the counts were constants that never read a period, so an unknown rate was never shown (and the
+		// period functions are missing: the seam).
+		// Negative control: measured periods only (24 to 120 Hz) never put the site in the snapshot.
+		TEST_METHOD(AnUnknownPeriodKeepsTheReferenceCountsAndShowsTheRateAssumed)
+		{
+			double hz = 0.0;
+			AllThreeAt(1000.0 / 60.0);   // a measured period first: clears a site left by an earlier test in this process
+			Assert::IsFalse(SustainSiteAssumed(hz), L"plausibility: no site after a measured period");
+			for (const double rate : { 23.976, 24.0, 50.0, 59.94, 60.0, 120.0 })
+			{
+				AllThreeAt(1000.0 / rate);
+				Assert::IsFalse(SustainSiteAssumed(hz), L"control: measured periods only never show the rate assumed");
+			}
+
+			for (const double unknown : { 0.0, -16.0, std::nan(""), std::numeric_limits<double>::infinity() })
+			{
+				Assert::AreEqual(24u, LeadCapRun(unknown), L"M3: an unknown period keeps the reference lead-cap run");
+				Assert::AreEqual(24u, GlobalPairRun(unknown), L"M3: and the reference global-pair run");
+				Assert::AreEqual(48u, ProducerSkipRun(unknown), L"M3: and the reference producer run");
+				Assert::IsTrue(SustainSiteAssumed(hz), L"M3: the unknown period is shown: the site is in AssumedRatesSnapshot");
+				Assert::AreEqual(60.0, hz, 1e-9, L"M3: assuming the 60 Hz reference");
+			}
+
+			AllThreeAt(1000.0 / 24.0);
+			Assert::IsFalse(SustainSiteAssumed(hz), L"M3: a measured period clears the rate-assumed site");
 		}
 
 		// LS-MO-VEC 4 (MOA-6): at engage the walk hands the producer the whole queue in one pass (frames 1..7, the frame on screen and
@@ -426,8 +476,8 @@ namespace VideoProcessorTest
 
 	// LS-MO-VEC 5 (MOA-7): the NvOF registration cache must not hand a NEW texture the registration of a released one that happened to
 	// live at the same address. Hardware only (VP_TEST_GPU=hardware, an NVIDIA GPU with the optical flow engine).
-	// Old behaviour that fails it: Engine::Registered / HintedEngine::Registered look the raw ID3D11Texture2D* up in a map that is
-	// never unregistered (NvOpticalFlow.cpp, longpair/NvOpticalFlowHinted.cpp), so a texture recreated at the same address reuses
+	// Old behaviour that fails it: Engine::Registered (and the former HintedEngine::Registered, now Engine's hinted path) looks the raw
+	// ID3D11Texture2D* up in a map that is never unregistered (NvOpticalFlow.cpp), so a texture recreated at the same address reuses
 	// the old registration (no new registration: the count does not rise; the engine runs on a buffer of a released resource).
 	// Negative control (same engine, same run): the same textures run again register nothing new.
 	// The test needs the allocator to reuse the address; when 256 allocations never do, it FAILS (it cannot judge, and a skip is
@@ -472,42 +522,72 @@ namespace VideoProcessorTest
 				L"MOA-7: the texture recreated at the released one's address gets a fresh registration (exactly one: the others are reused)");
 		}
 
-		BEGIN_TEST_METHOD_ATTRIBUTE(AHintedEngineTextureRecreatedAtTheSameAddressGetsAFreshRegistration)
+		// CFA-4 (tests) port of AHintedEngineTextureRecreatedAtTheSameAddressGetsAFreshRegistration: the long pair's second session
+		// (NvOpticalFlow::HintedEngine) is deleted and its hinted path is now NvOpticalFlow::Engine opened with external hints and run with
+		// a hint texture (continuous = false, the long pair's call). Same intent, mapped: the HINTED session's registration cache must
+		// register a texture recreated at a released one's address afresh - for an input texture (as before) and, new on this path, for
+		// the hint texture. Old behaviour that fails it: the cache keyed by the raw pointer reuses the stale registration (count flat).
+		// Negative control (same engine, same run): the same seven textures run again register nothing new.
+		BEGIN_TEST_METHOD_ATTRIBUTE(AHintedSessionTextureRecreatedAtTheSameAddressGetsAFreshRegistration)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
 		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(AHintedEngineTextureRecreatedAtTheSameAddressGetsAFreshRegistration)
+		TEST_METHOD(AHintedSessionTextureRecreatedAtTheSameAddressGetsAFreshRegistration)
 		{
+			const char* test = "AHintedSessionTextureRecreatedAtTheSameAddressGetsAFreshRegistration";
 			CComPtr<IDXGIAdapter1> nvidia = NvidiaAdapter();
-			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
-					"AHintedEngineTextureRecreatedAtTheSameAddressGetsAFreshRegistration", nvidia != nullptr, "no NVIDIA adapter"))
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, nvidia != nullptr, "no NVIDIA adapter"))
 				return;
 			CComPtr<ID3D11Device> device;
 			CComPtr<ID3D11DeviceContext> context;
 			Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nvidia, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device,
 				nullptr, &context)));
 			const int W = 640, H = 360;
-			NvOpticalFlow::HintedEngine engine;
-			if (!engine.Open(device, context, W, H, NvOpticalFlow::Preset::Fast))
+			NvOpticalFlow::Engine engine;
+			if (!engine.Open(device, context, W, H, NvOpticalFlow::Preset::Fast, true, NvOpticalFlow::SessionKind::Engine, true))
 			{
-				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
-					"AHintedEngineTextureRecreatedAtTheSameAddressGetsAFreshRegistration", false,
-					"the hinted optical flow engine is not available: " + engine.LastError());
+				HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu, test, false,
+					"the optical flow engine with external hints is not available: " + engine.LastError());
 				return;
 			}
+			Assert::IsTrue(engine.ExternalHints(), L"the session was opened with external hints");
 			FlowTextures t;
 			t.Create(device, W, H);
+			const int gw = (W + NvOpticalFlow::Engine::Grid - 1) / NvOpticalFlow::Engine::Grid;
+			const int gh = (H + NvOpticalFlow::Engine::Grid - 1) / NvOpticalFlow::Engine::Grid;
+			CComPtr<ID3D11Texture2D> hint = MakeTexture(device, gw, gh, NvOpticalFlow::Engine::FlowFormat());
+			auto run = [&]() {
+				return engine.Run(t.from, t.to, t.forward, t.backward, t.forwardCost, t.backwardCost, nullptr, false, hint);
+			};
 			Assert::AreEqual(uint64_t(0), engine.Registrations(), L"nothing registered before the first run");
-			Assert::IsTrue(engine.Run(t.from, t.to, nullptr, t.forward, t.backward, t.forwardCost, t.backwardCost), L"the first run");
+			Assert::IsTrue(run(), (L"the first hinted run: " + std::wstring(engine.LastError().begin(), engine.LastError().end())).c_str());
 			const uint64_t afterFirst = engine.Registrations();
-			Assert::AreEqual(uint64_t(6), afterFirst, L"plausibility: six textures (no hint), six registrations");
-			Assert::IsTrue(engine.Run(t.from, t.to, nullptr, t.forward, t.backward, t.forwardCost, t.backwardCost), L"the same again");
+			Assert::AreEqual(uint64_t(7), afterFirst, L"plausibility: six textures and the hint, seven registrations");
+			Assert::IsTrue(run(), L"the same textures again");
 			Assert::AreEqual(afterFirst, engine.Registrations(), L"control: the same textures reused register nothing new");
 
 			if (!RecreateAtTheSameAddress(device, W, H, t.from))
 				Assert::Fail(L"MOA-7: the allocator never reused the released texture's address in 256 tries: the test cannot judge");
-			Assert::IsTrue(engine.Run(t.from, t.to, nullptr, t.forward, t.backward, t.forwardCost, t.backwardCost), L"the run, new texture");
+			Assert::IsTrue(run(), L"the run with the new input texture");
 			Assert::AreEqual(afterFirst + 1, engine.Registrations(),
-				L"MOA-7: the hinted engine registers the texture recreated at the released one's address afresh");
+				L"MOA-7: the hinted session registers the input texture recreated at the released one's address afresh");
+
+			// The hint texture (the hinted path's own extra registration): recreated at its released address, it is registered afresh too.
+			const void* const oldHint = static_cast<const void*>(hint.p);
+			hint.Release();
+			std::vector<CComPtr<ID3D11Texture2D>> others;
+			for (int attempt = 0; attempt < 256 && !hint; ++attempt)
+			{
+				CComPtr<ID3D11Texture2D> h = MakeTexture(device, gw, gh, NvOpticalFlow::Engine::FlowFormat());
+				if (static_cast<const void*>(h.p) == oldHint)
+					hint = h;
+				else
+					others.push_back(h);
+			}
+			if (!hint)
+				Assert::Fail(L"MOA-7: the allocator never reused the released hint texture's address in 256 tries: the test cannot judge");
+			Assert::IsTrue(run(), L"the run with the new hint texture");
+			Assert::AreEqual(afterFirst + 2, engine.Registrations(),
+				L"MOA-7: the hint texture recreated at the released one's address is registered afresh (exactly one more)");
 		}
 	};
 }

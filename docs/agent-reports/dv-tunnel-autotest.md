@@ -20,7 +20,7 @@ owner steps: `docs/VP-dv-tunnel-autotest.md`; owner page for the Apple TV check:
   through VP's own gate / newlldv inference / LLDV metadata resolution (moved to Lib
   headers unchanged).
 - **Tier 2**: dovi_tool 2.3.4 (`D:\tools\dovi_tool`), 37 MIT RPUs (`D:\testclips\dv\`,
-  README), converter `tools/dv_rpu_to_dm.py`, fixtures `test-fixtures/dv-rpu/`; anchors:
+  README), converter `tools/dv_rpu_to_dm.py`, fixtures `src/VP-V/tests/fixtures/dv-rpu/`; anchors:
   dovi_tool's reading through the loop, RPU CRC-32.
 - **Tier 3**: `RawCaptureRecorder` (env `VP_RAW_CAPTURE_PATH`, shortcut `[shortcuts] raw_capture`
   (Ctrl+Alt+W since 2026-10-18; it was Ctrl+Alt+D, the report-a-problem key) or

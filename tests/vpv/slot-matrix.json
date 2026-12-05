@@ -198,6 +198,35 @@
   "missing": []
  },
  {
+  "id": "repair.temporal_detail",
+  "order": 75,
+  "status": "placeholder",
+  "hook_point": "prepass",
+  "control": false,
+  "required": [
+   "placeholder",
+   "isolation",
+   "contract",
+   "chain"
+  ],
+  "tests": {
+   "placeholder": [
+    "byte-identical with temporal_detail off or on the Original pathway (no demand, no allocation, no product read)"
+   ],
+   "isolation": [
+    "TdHostConnection shadow demand and snapshot validity; the P16 / focus / face adapters at two raster sizes"
+   ],
+   "contract": [
+    "the VectorDemand TD want follows the host unit; the slot is ordered before deband"
+   ],
+   "chain": []
+  },
+  "fallback_entry": "Temporal detail: inactive (<reason>)",
+  "missing": [
+   "chain"
+  ]
+ },
+ {
   "id": "repair.deband",
   "order": 80,
   "status": "built",

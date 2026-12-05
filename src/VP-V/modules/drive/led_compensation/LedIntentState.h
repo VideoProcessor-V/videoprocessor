@@ -26,7 +26,7 @@ namespace Vpv
 	struct LedIntentState
 	{
 		mutable std::mutex intentMutex;
-		AmbientAdapt::Settings ambientSettings;               // intentMutex: the filter's taus (enabled/strength unused)
+		AmbientAdapt::Settings ambientSettings;               // intentMutex: the filter settings: reflect, max black, taus
 		AmbientAdapt::Filter ambientFilter;                   // intentMutex
 		RoomLight::HeldState roomLight;                       // room_light product (33): the filter above, published on each reading
 		bool roomLightFeed = false;                           // intentMutex: appearance or led_protect needs the filter fed (the one room_light sensor filter)

@@ -19,6 +19,8 @@
 
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
+#include <VP-V/modules/repair/grain_split/GrainLevelGpu.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuGrainKernel.h>
@@ -613,6 +615,225 @@ namespace GrainSplitV3GpuShared
 		c.worstRatio = r.worstRatio;
 		return c;
 	}
+}
+
+// P-REPAIR B2 (prepair-b2-spec.md s4, R-B2-a / R-B2-d / R-B2-f): the crop split's block lattice is anchored at the rect origin.
+// Picture law: content in picture-relative (u, v) whose grain amplitude is set per 16-px block of the PICTURE by an integer hash
+// class (neighbouring blocks differ in N by far more than 2x), so a one-block or sub-block misindex is visible; bars carry a strong
+// relative-hashed checker so leakage is visible. No expected value is hard-coded: every comparison is GPU vs GPU (another origin)
+// or GPU vs the CPU law on the cut-out.
+namespace GrainSplitB2Ns
+{
+	using namespace GrainSplitV3GpuTestsNs;
+	namespace G = GrainSplit::Gpu;
+
+	inline uint32_t Hash(int x, int y, uint32_t seed)
+	{
+		uint32_t h = seed * 0x9E3779B9u ^ static_cast<uint32_t>(x + 4096) * 0x85EBCA6Bu ^ static_cast<uint32_t>(y + 4096) * 0xC2B2AE35u;
+		h ^= h >> 16; h *= 0x7FEB352Du; h ^= h >> 15; h *= 0x846CA68Bu; h ^= h >> 16;
+		return h;
+	}
+
+	// Integer codes at picture-relative (u, v): inside the picture a ramp + light texture + hashed grain whose amplitude is
+	// {2, 6, 18} codes by 16-px picture block class (bx + 2 by) % 3; outside (bars) a strong 4-px checker with hashed jitter.
+	inline double PictureCode(int u, int v, int pw, int ph, bool chroma, uint32_t seed)
+	{
+		const bool inside = u >= 0 && u < pw && v >= 0 && v < ph;
+		if (!inside)
+		{
+			const bool on = ((((u + 4096) >> 2) ^ ((v + 4096) >> 2)) & 1) != 0;
+			const int jitter = static_cast<int>(Hash(u, v, seed ^ 0xBA5u) % 5u) - 2;
+			return chroma ? (on ? 960.0 : 64.0) + jitter : (on ? 1000.0 : 8.0) + jitter;
+		}
+		static const int kAmp[3] = { 2, 6, 18 };
+		const int amp = kAmp[((u / 16) + 2 * (v / 16)) % 3];
+		const int noise = static_cast<int>(Hash(u, v, seed) % static_cast<uint32_t>(2 * amp + 1)) - amp;
+		const double texture = std::round(5.0 * std::sin(2.0 * kPi * u / 7.0) * std::cos(2.0 * kPi * v / 5.0));
+		const double ramp = chroma ? 512.0 + std::floor((u - v) / 4.0) : 300.0 + std::floor((u + v) / 2.0);
+		return (std::min)(1023.0, (std::max)(0.0, ramp + texture + noise));
+	}
+
+	// The picture placed at plane origin (ox, oy) in a W x H plane (the bars absorb the rest).
+	inline Plane Placed(int W, int H, int ox, int oy, int pw, int ph, bool chroma, uint32_t seed)
+	{
+		Plane p(W, H);
+		for (int y = 0; y < H; ++y)
+			for (int x = 0; x < W; ++x)
+				p.at(x, y) = PictureCode(x - ox, y - oy, pw, ph, chroma, seed);
+		return p;
+	}
+
+	// The picture alone (the rect as its own plane), optionally starting `skipRows` picture rows down.
+	inline Plane CutOut(int pw, int ph, bool chroma, uint32_t seed, int skipRows = 0)
+	{
+		Plane p(pw, ph - skipRows);
+		for (int v = 0; v < p.h; ++v)
+			for (int u = 0; u < pw; ++u)
+				p.at(u, v) = PictureCode(u, v + skipRows, pw, ph, chroma, seed);
+		return p;
+	}
+
+	// RG16: channel 0 = Cb, channel 1 = Cr.
+	inline pl_tex UploadPair(pl_gpu gpu, const Plane& cb, const Plane& cr)
+	{
+		std::vector<uint16_t> data(cb.v.size() * 2);
+		for (size_t i = 0; i < cb.v.size(); ++i)
+		{
+			data[i * 2] = static_cast<uint16_t>(std::lround(cb.v[i] * 64.0));
+			data[i * 2 + 1] = static_cast<uint16_t>(std::lround(cr.v[i] * 64.0));
+		}
+		pl_tex_params p{};
+		p.w = cb.w; p.h = cb.h; p.format = pl_find_named_fmt(gpu, "rg16"); p.sampleable = true; p.initial_data = data.data();
+		return pl_tex_create(gpu, &p);
+	}
+
+	struct Out
+	{
+		int w = 0, h = 0, bw = 0, bh = 0, blkStride = 0;
+		bool compact = false;
+		std::vector<float> a, b, blocks;
+		int lowW = 0, lowH = 0;      // Frame::low (half-res (Gb, G6) in codes; Options::keepLow), downloaded as rgba
+		std::vector<float> low;
+		const float* Low(int qx, int qy) const { return &low[(static_cast<size_t>(qy) * lowW + qx) * 4]; }
+		float Block(int i, int j, int c) const { return blocks[(static_cast<size_t>(j) * blkStride + i) * 4 + c]; }
+		Texel At(int x, int y) const
+		{
+			const size_t i = static_cast<size_t>(y) * w + x;
+			if (!compact) return { a[i * 4], a[i * 4 + 1], a[i * 4 + 2], a[i * 4 + 3] };
+			return { a[i * 4], a[i * 4 + 1], b[i * 4], b[i * 4 + 1] / kCodeUnit };
+		}
+	};
+	struct Result
+	{
+		bool ok = false;
+		std::string error;
+		int n = 0;
+		Out out[2];
+		G::StatsPath statsPath = G::StatsPath::None;   // Splitter::LastStatsPath(), read before Release
+	};
+
+	inline Out Grab(GpuDevice& dev, const G::Frame& f)
+	{
+		Out o;
+		o.w = f.w; o.h = f.h; o.bw = f.bw; o.bh = f.bh;
+		o.compact = G::Compact(&f);
+		o.blkStride = f.blocks ? f.blocks->params.w : 0;
+		o.a = DownloadRGBA(dev.Gpu(), dev.dispatch, f.split);
+		if (o.compact) o.b = DownloadRGBA(dev.Gpu(), dev.dispatch, f.splitB);
+		o.blocks = DownloadRGBA(dev.Gpu(), dev.dispatch, f.blocks);
+		if (f.low)
+		{
+			o.lowW = f.low->params.w;
+			o.lowH = f.low->params.h;
+			o.low = DownloadRGBA(dev.Gpu(), dev.dispatch, f.low);
+		}
+		return o;
+	}
+
+	// One private-Splitter run: Compute on component 0, or (pair) ComputePair on an RG16 CbCr plane.
+	inline Result RunRect(GpuDevice& dev, pl_tex tex, int B, double scale, const G::Options& o, bool pair)
+	{
+		Result r;
+		G::Splitter s;
+		if (pair)
+		{
+			G::Frame cb, cr;
+			r.ok = s.ComputePair(dev.Gpu(), dev.dispatch, tex, kCodeUnit, scale, B, GrainSplit::Params(), o, cb, cr);
+			if (r.ok) { r.out[0] = Grab(dev, cb); r.out[1] = Grab(dev, cr); r.n = 2; }
+		}
+		else
+		{
+			r.ok = s.Compute(dev.Gpu(), dev.dispatch, tex, 0, kCodeUnit, scale, B, GrainSplit::Params(), o);
+			if (r.ok) { r.out[0] = Grab(dev, s.Out()); r.n = 1; }
+		}
+		r.error = s.LastError();
+		r.statsPath = s.LastStatsPath();
+		s.Release(dev.Gpu());
+		return r;
+	}
+
+	inline G::Options RectOptions(Storage storage, bool unit6, bool chroma, int x0, int y0, int x1, int y1)
+	{
+		G::Options o;
+		o.storage = storage;
+		o.unit6SingleG1 = unit6;
+		o.isChroma = chroma;
+		o.activeX0 = x0; o.activeY0 = y0; o.activeX1 = x1; o.activeY1 = y1;
+		return o;
+	}
+
+	struct Diff
+	{
+		size_t blockDiff = 0, blocks = 0, inDiff = 0, in = 0, barDiff = 0, bar = 0;
+	};
+
+	// Run A (picture at (ax, ay)) against run R (picture at (rx, ry)): every block (i, j) and every texel at the same
+	// picture-relative pixel present in both planes (picture and bars), bit for bit.
+	inline Diff CompareShifted(const Out& A, int ax, int ay, const Out& R, int rx, int ry, int pw, int ph)
+	{
+		Diff d;
+		for (int j = 0; j < (std::min)(A.bh, R.bh); ++j)
+			for (int i = 0; i < (std::min)(A.bw, R.bw); ++i)
+			{
+				++d.blocks;
+				for (int c = 0; c < 4; ++c)
+					if (std::memcmp(&A.blocks[(static_cast<size_t>(j) * A.blkStride + i) * 4 + c],
+						&R.blocks[(static_cast<size_t>(j) * R.blkStride + i) * 4 + c], sizeof(float)) != 0) { ++d.blockDiff; break; }
+			}
+		for (int y = 0; y < A.h; ++y)
+		{
+			const int v = y - ay, yr = v + ry;
+			if (yr < 0 || yr >= R.h) continue;
+			for (int x = 0; x < A.w; ++x)
+			{
+				const int u = x - ax, xr = u + rx;
+				if (xr < 0 || xr >= R.w) continue;
+				const size_t ia = (static_cast<size_t>(y) * A.w + x) * 4, ir = (static_cast<size_t>(yr) * R.w + xr) * 4;
+				bool diff = std::memcmp(&A.a[ia], &R.a[ir], 4 * sizeof(float)) != 0;
+				if (!diff && A.compact) diff = std::memcmp(&A.b[ia], &R.b[ir], 4 * sizeof(float)) != 0;
+				const bool inside = u >= 0 && u < pw && v >= 0 && v < ph;
+				if (inside) { ++d.in; if (diff) ++d.inDiff; }
+				else { ++d.bar; if (diff) ++d.barDiff; }
+			}
+		}
+		return d;
+	}
+
+	// The rect [x0, x0 + pw) x [y0, y0 + ph) of a crop run as a whole-plane Product (texels re-indexed to the cut-out, blocks
+	// repacked to row stride bw), so CheckV3Bound holds it to the CPU law on the cut-out (even origins only, as R-B2-d).
+	inline Product CutOutProduct(const Out& o, int x0, int y0, int pw, int ph)
+	{
+		Product g;
+		g.ok = true;
+		g.compact = o.compact;
+		g.w = pw;
+		g.h = ph;
+		g.bw = o.bw;
+		g.bh = o.bh;
+		g.a.resize(static_cast<size_t>(pw) * ph * 4);
+		if (o.compact) g.b.resize(g.a.size());
+		for (int v = 0; v < ph; ++v)
+			for (int u = 0; u < pw; ++u)
+			{
+				const size_t src = (static_cast<size_t>(y0 + v) * o.w + (x0 + u)) * 4, dst = (static_cast<size_t>(v) * pw + u) * 4;
+				std::memcpy(&g.a[dst], &o.a[src], 4 * sizeof(float));
+				if (o.compact) std::memcpy(&g.b[dst], &o.b[src], 4 * sizeof(float));
+			}
+		g.blocks.resize(static_cast<size_t>(o.bw) * o.bh * 4);
+		for (int j = 0; j < o.bh; ++j)
+			std::memcpy(&g.blocks[static_cast<size_t>(j) * o.bw * 4], &o.blocks[static_cast<size_t>(j) * o.blkStride * 4],
+				static_cast<size_t>(o.bw) * 4 * sizeof(float));
+		return g;
+	}
+
+	struct Mode { Storage storage; bool unit6; bool pair; const char* name; };
+	const Mode kModes[] = {
+		{ Storage::Full, false, false, "Full" },
+		{ Storage::Compact, false, false, "Compact" },
+		{ Storage::Full, true, false, "Full unit6" },
+		{ Storage::Compact, true, false, "Compact unit6" },
+		{ Storage::Full, false, true, "pair (CbCr)" },
+	};
 }
 
 TEST_CLASS(GrainSplitV3GpuTests)
@@ -2164,6 +2385,15 @@ public:
 				const std::vector<float> refA = DownloadRGBA(gpu, dev.dispatch, refSplitter.Out().split);
 				const std::vector<float> refB = storage == Storage::Compact ? DownloadRGBA(gpu, dev.dispatch, refSplitter.Out().splitB) : std::vector<float>{};
 				const std::vector<float> refBlocks = DownloadRGBA(gpu, dev.dispatch, refSplitter.Out().blocks);
+				// P-REPAIR B2 (rect-anchored lattice): the cropped blocks are the rect grid ceil(rw/B) x ceil(rh/B) from the rect
+				// origin (they were the plane grid); the split stays plane-sized. Bar pixels map to the edge blocks of that grid.
+				const int rectBw = (cc.ax1 - cc.ax0 + cc.B - 1) / cc.B, rectBh = (cc.ay1 - cc.ay0 + cc.B - 1) / cc.B;
+				Assert::AreEqual(rectBw, refSplitter.Out().bw, L"B2: cropped Unit-5 bw = ceil(rw / B)");
+				Assert::AreEqual(rectBh, refSplitter.Out().bh, L"B2: cropped Unit-5 bh = ceil(rh / B)");
+				Assert::AreEqual(cc.w, refSplitter.Out().w, L"B2: cropped split stays plane width");
+				Assert::AreEqual(cc.h, refSplitter.Out().h, L"B2: cropped split stays plane height");
+				Assert::AreEqual(static_cast<size_t>(rectBw) * static_cast<size_t>(rectBh) * 4u, refBlocks.size(),
+					L"B2: a fresh private Splitter's cropped blocks texture is the rect grid");
 
 				// Same-input negative control (first case): omitting activeRect on the exact same cropped plane alters the output,
 				// proving activeRect clamping/bar exclusion genuinely takes effect on this input.
@@ -2206,6 +2436,8 @@ public:
 				const std::vector<float> gotA = DownloadRGBA(gpu, dev.dispatch, u6Splitter.Out().split);
 				const std::vector<float> gotB = storage == Storage::Compact ? DownloadRGBA(gpu, dev.dispatch, u6Splitter.Out().splitB) : std::vector<float>{};
 				const std::vector<float> gotBlocks = DownloadRGBA(gpu, dev.dispatch, u6Splitter.Out().blocks);
+				Assert::AreEqual(rectBw, u6Splitter.Out().bw, L"B2: cropped Unit-6 bw = ceil(rw / B) after an uncropped run");
+				Assert::AreEqual(rectBh, u6Splitter.Out().bh, L"B2: cropped Unit-6 bh = ceil(rh / B) after an uncropped run");
 
 				Assert::AreEqual(refA.size(), gotA.size(), L"cropped split size");
 				Assert::AreEqual(refB.size(), gotB.size(), L"cropped splitB size");
@@ -2621,5 +2853,361 @@ public:
 		}
 
 		Logger::WriteMessage("Unit-6 lifecycle, WorkingBytes & Unit6ScratchBytes safety: default-OFF, WorkingBytes, Release, Arena, and true->false cleanup verified");
+	}
+
+	// R-B2-a (P-REPAIR B2): translation identity at 0 ULP. The same picture at an off-lattice origin (y0 = 138; x0 = 10) and at an
+	// aligned origin (y0 = 128; x0 = 0) in the same plane: the crop blocks (all four channels) at (i, j), and the split texels at
+	// every picture-relative pixel present in both planes (picture and bars), are bit-identical, in Full, Compact, both unit 6
+	// and the CbCr pair. The grid is the rect grid ceil(rw / B) x ceil(rh / B). Red under the plane-anchored lattice.
+	BEGIN_TEST_METHOD_ATTRIBUTE(B2CropSplitIsTranslationInvariantForEvenShifts)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(B2CropSplitIsTranslationInvariantForEvenShifts)
+	{
+		using namespace GrainSplitB2Ns;
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = dev.Gpu();
+		constexpr int W = 256, H = 320, B = 16;
+		const double scale = B / 16.0;
+		struct Case { int ax, ay, rx, ry, pw, ph; const char* name; };
+		const Case cases[] = {
+			{ 0, 138, 0, 128, 256, 152, "y0 138 vs 128" },
+			{ 10, 128, 0, 128, 168, 152, "x0 10 vs 0" },
+		};
+		for (const Case& cs : cases)
+		{
+			Assert::IsTrue((cs.ax - cs.rx) % 2 == 0 && (cs.ay - cs.ry) % 2 == 0, L"precondition: even shifts (half-plane pairing)");
+			for (const Mode& m : kModes)
+			{
+				pl_tex texA = nullptr, texR = nullptr;
+				if (m.pair)
+				{
+					texA = UploadPair(gpu, Placed(W, H, cs.ax, cs.ay, cs.pw, cs.ph, true, 71u), Placed(W, H, cs.ax, cs.ay, cs.pw, cs.ph, true, 72u));
+					texR = UploadPair(gpu, Placed(W, H, cs.rx, cs.ry, cs.pw, cs.ph, true, 71u), Placed(W, H, cs.rx, cs.ry, cs.pw, cs.ph, true, 72u));
+				}
+				else
+				{
+					texA = UploadLuma(gpu, Placed(W, H, cs.ax, cs.ay, cs.pw, cs.ph, false, 70u));
+					texR = UploadLuma(gpu, Placed(W, H, cs.rx, cs.ry, cs.pw, cs.ph, false, 70u));
+				}
+				Assert::IsNotNull(texA, L"upload A");
+				Assert::IsNotNull(texR, L"upload R");
+				const Result a = RunRect(dev, texA, B, scale, RectOptions(m.storage, m.unit6, m.pair, cs.ax, cs.ay, cs.ax + cs.pw, cs.ay + cs.ph), m.pair);
+				const Result r = RunRect(dev, texR, B, scale, RectOptions(m.storage, m.unit6, m.pair, cs.rx, cs.ry, cs.rx + cs.pw, cs.ry + cs.ph), m.pair);
+				pl_tex_destroy(gpu, &texA);
+				pl_tex_destroy(gpu, &texR);
+				Assert::IsTrue(a.ok, Wide(a.error).c_str());
+				Assert::IsTrue(r.ok, Wide(r.error).c_str());
+				for (int k = 0; k < a.n; ++k)
+				{
+					const Out& A = a.out[k];
+					const Out& R = r.out[k];
+					char tag[160];
+					std::snprintf(tag, sizeof tag, "R-B2-a %s %s plane %d: ", cs.name, m.name, k);
+					const std::wstring wt = Wide(tag);
+					Assert::IsTrue(!A.a.empty() && !A.blocks.empty() && !R.a.empty() && !R.blocks.empty(), (wt + L"downloaded").c_str());
+					Assert::AreEqual((cs.pw + B - 1) / B, A.bw, (wt + L"off-lattice bw = ceil(rw / B)").c_str());
+					Assert::AreEqual((cs.ph + B - 1) / B, A.bh, (wt + L"off-lattice bh = ceil(rh / B)").c_str());
+					Assert::AreEqual(A.bw, R.bw, (wt + L"same grid width at both origins").c_str());
+					Assert::AreEqual(A.bh, R.bh, (wt + L"same grid height at both origins").c_str());
+					const Diff d = CompareShifted(A, cs.ax, cs.ay, R, cs.rx, cs.ry, cs.pw, cs.ph);
+					LogF((std::string(tag) + "blocks %.0f / %.0f differ, picture texels %.0f / %.0f, bar texels %.0f / %.0f").c_str(),
+						double(d.blockDiff), double(d.blocks), double(d.inDiff), double(d.in), double(d.barDiff), double(d.bar));
+					Assert::IsTrue(d.blocks > 0 && d.in > 0 && d.bar > 0, (wt + L"blocks, picture and bar texels compared").c_str());
+					Assert::AreEqual(size_t(0), d.blockDiff, (wt + L"crop block (i, j) is bit-identical at both origins (N, e3, e1, e2)").c_str());
+					Assert::AreEqual(size_t(0), d.inDiff, (wt + L"split at picture pixel (u, v) is bit-identical at both origins").c_str());
+					Assert::AreEqual(size_t(0), d.barDiff, (wt + L"split at bar pixels (same relative position) is bit-identical").c_str());
+					if (k == 0 && !m.pair && m.storage == Storage::Full && !m.unit6)
+					{
+						// Input property (not an expected value): horizontally adjacent picture blocks differ in N by >= 2x, so a
+						// one-block misindex would be visible.
+						int pairs = 0, strong = 0;
+						for (int j = 0; j < R.bh; ++j)
+							for (int i = 0; i + 1 < R.bw; ++i)
+							{
+								const double n0 = R.Block(i, j, 0), n1 = R.Block(i + 1, j, 0);
+								++pairs;
+								if ((std::max)(n0, n1) >= 2.0 * (std::max)((std::min)(n0, n1), kRelFloor)) ++strong;
+							}
+						LogF("  hashed picture: %.0f of %.0f adjacent block pairs differ in N by >= 2x", strong, pairs);
+						Assert::IsTrue(strong * 4 >= pairs, L"control: the hashed picture makes neighbouring blocks differ in N (>= 2x)");
+					}
+				}
+			}
+		}
+	}
+
+	// R-B2-d (P-REPAIR B2): the CPU anchor for even origins. GrainSplit::Compute on the picture cut out of the plane (the rect
+	// as its own plane) agrees with the GPU crop split within the V3GpuMatchesCpuReference budget, texel (u, v) with plane
+	// pixel (x0 + u, y0 + v) and block (i, j) with CPU block (i, j). Negative control: a cut-out 6 rows lower (the old plane
+	// lattice row 144 for y0 = 138) misses the block budget, so the budget sees a lattice shift on this picture.
+	BEGIN_TEST_METHOD_ATTRIBUTE(B2CropSplitMatchesCpuOnTheCutOutAtEvenOrigins)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(B2CropSplitMatchesCpuOnTheCutOutAtEvenOrigins)
+	{
+		using namespace GrainSplitB2Ns;
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = dev.Gpu();
+		constexpr int W = 256, H = 320, B = 16;
+		const double scale = B / 16.0;
+		struct Case { int x0, y0, pw, ph; const char* name; };
+		const Case cases[] = { { 0, 138, 256, 152, "y0 138" }, { 10, 128, 168, 152, "x0 10" } };
+		for (const Case& cs : cases)
+		{
+			Assert::IsTrue(cs.x0 % 2 == 0 && cs.y0 % 2 == 0, L"precondition: even origin (R-B2-d excludes odd origins)");
+			const GrainSplit::Split ref = GrainSplit::Compute(CutOut(cs.pw, cs.ph, false, 70u), scale, B);
+			pl_tex tex = UploadLuma(gpu, Placed(W, H, cs.x0, cs.y0, cs.pw, cs.ph, false, 70u));
+			Assert::IsNotNull(tex, L"upload");
+			for (int st = 0; st < 2; ++st)
+			{
+				const Storage storage = st == 0 ? Storage::Full : Storage::Compact;
+				const Result res = RunRect(dev, tex, B, scale, RectOptions(storage, false, false, cs.x0, cs.y0, cs.x0 + cs.pw, cs.y0 + cs.ph), false);
+				Assert::IsTrue(res.ok, Wide(res.error).c_str());
+				const Out& g = res.out[0];
+				char head[160];
+				std::snprintf(head, sizeof head, "R-B2-d %s %s vs CPU cut-out %dx%d: ", cs.name, GrainSplit::Token(storage), cs.pw, cs.ph);
+				const std::wstring tag = Wide(head);
+				Assert::AreEqual(ref.bw, g.bw, (tag + L"crop grid width = the cut-out's").c_str());
+				Assert::AreEqual(ref.bh, g.bh, (tag + L"crop grid height = the cut-out's").c_str());
+				double worstS = 0, worstSrel = 0, worstBase = 0, worstF = 0;
+				for (int v = 0; v < cs.ph; ++v)
+					for (int u = 0; u < cs.pw; ++u)
+					{
+						const Texel t = g.At(cs.x0 + u, cs.y0 + v);
+						const double r1 = ref.s1.at(u, v), r2 = ref.s2.at(u, v);
+						const double e1 = std::fabs(t.s1 - r1), e2 = std::fabs(t.s2 - r2);
+						if (std::fabs(r1) <= 64.0) worstS = (std::max)(worstS, e1); else worstSrel = (std::max)(worstSrel, e1 / std::fabs(r1));
+						if (std::fabs(r2) <= 64.0) worstS = (std::max)(worstS, e2); else worstSrel = (std::max)(worstSrel, e2 / std::fabs(r2));
+						worstBase = (std::max)(worstBase, std::fabs(t.base - ref.base.at(u, v)));
+						worstF = (std::max)(worstF, std::fabs(t.f - ref.f.at(u, v)));
+					}
+				double worstN = 0, worstE3 = 0, worstE1 = 0, worstE2 = 0;
+				for (int j = 0; j < ref.bh; ++j)
+					for (int i = 0; i < ref.bw; ++i)
+					{
+						const size_t bi = static_cast<size_t>(j) * ref.bw + i;
+						worstN = (std::max)(worstN, Rel(g.Block(i, j, 0), ref.N[bi]));
+						worstE3 = (std::max)(worstE3, Rel(g.Block(i, j, 1), ref.e3[bi]));
+						if (storage == Storage::Compact)
+						{
+							worstE1 = (std::max)(worstE1, Rel(g.Block(i, j, 2), ref.e1[bi]));
+							worstE2 = (std::max)(worstE2, Rel(g.Block(i, j, 3), ref.e2[bi]));
+						}
+					}
+				Logger::WriteMessage(head);
+				LogF("  max |s1,s2| err %.5f codes (|s| <= 64), rel %.2e (|s| > 64), |base| err %.5f codes, |f| err %.6f", worstS, worstSrel, worstBase, worstF);
+				LogF("  block rel err: N %.2e, e3 %.2e, e1 %.2e, e2 %.2e (floor %.0e codes^2)", worstN, worstE3, worstE1, worstE2, kRelFloor);
+				Assert::IsTrue(worstS <= 0.05, (tag + L"|s1|,|s2| error within 0.05 code for |s| <= 64").c_str());
+				Assert::IsTrue(worstSrel <= 1.0 / 1024.0, (tag + L"|s1|,|s2| relative error within 2^-10 above 64 codes").c_str());
+				Assert::IsTrue(worstBase <= 0.05, (tag + L"max |base| error within 0.05 code").c_str());
+				Assert::IsTrue(worstF <= 1.0 / 255.0, (tag + L"max |f| error within 1/255").c_str());
+				Assert::IsTrue(worstN <= 1e-3, (tag + L"N relative error within 1e-3").c_str());
+				Assert::IsTrue(worstE3 <= 1e-3, (tag + L"e3 relative error within 1e-3").c_str());
+				if (storage == Storage::Compact)
+				{
+					Assert::IsTrue(worstE1 <= 1e-3, (tag + L"e1 relative error within 1e-3").c_str());
+					Assert::IsTrue(worstE2 <= 1e-3, (tag + L"e2 relative error within 1e-3").c_str());
+				}
+
+				if (st == 0 && cs.y0 % B != 0)
+				{
+					// Negative control: the plane-lattice cut-out (picture rows from the next plane block edge) misses the budget.
+					const int skip = (B - cs.y0 % B) % B;
+					const GrainSplit::Split mis = GrainSplit::Compute(CutOut(cs.pw, cs.ph, false, 70u, skip), scale, B);
+					double misN = 0;
+					for (int j = 0; j < (std::min)(mis.bh, g.bh); ++j)
+						for (int i = 0; i < (std::min)(mis.bw, g.bw); ++i)
+							misN = (std::max)(misN, Rel(g.Block(i, j, 0), mis.N[static_cast<size_t>(j) * mis.bw + i]));
+					LogF("  negative control: a cut-out %.0f rows lower: N rel err %.2e", skip, misN);
+					Assert::IsTrue(skip == 6, L"precondition: y0 138 is 6 rows above the plane lattice row 144");
+					Assert::IsTrue(misN > 1e-3, (tag + L"negative control: a misaligned cut-out fails the N budget").c_str());
+				}
+			}
+			pl_tex_destroy(gpu, &tex);
+		}
+	}
+
+	// R-B2-f (P-REPAIR B2): the uncropped split does not move. An empty rect (zeros) and the full-plane rect (0, 0, w, h) give
+	// the same bytes (split, splitB, blocks) in Full, Compact, both unit 6 and the CbCr pair, on the plane grid ceil(w / B) x
+	// ceil(h / B). The uncropped bytes and pass texts are pinned by the existing pins (V5ChunkedStatsEqualsUnit4 FNV pins,
+	// WaveP3GpuParityTests::FullShaderFingerprintLockedAgainstDrift, GrainNodeTests); this test adds no pasted value.
+	BEGIN_TEST_METHOD_ATTRIBUTE(B2UncroppedSplitIsTheSameForZerosAndTheFullRect)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(B2UncroppedSplitIsTheSameForZerosAndTheFullRect)
+	{
+		using namespace GrainSplitB2Ns;
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = dev.Gpu();
+		const int sizes[2][3] = { { 257, 143, 16 }, { 320, 180, 32 } };
+		for (const auto& sz : sizes)
+		{
+			const int w = sz[0], h = sz[1], B = sz[2];
+			for (const Mode& m : kModes)
+			{
+				pl_tex tex = m.pair ? UploadPair(gpu, Placed(w, h, 0, 0, w, h, true, 81u), Placed(w, h, 0, 0, w, h, true, 82u))
+					: UploadLuma(gpu, Placed(w, h, 0, 0, w, h, false, 80u));
+				Assert::IsNotNull(tex, L"upload");
+				const Result z = RunRect(dev, tex, B, B / 16.0, RectOptions(m.storage, m.unit6, m.pair, 0, 0, 0, 0), m.pair);
+				const Result f = RunRect(dev, tex, B, B / 16.0, RectOptions(m.storage, m.unit6, m.pair, 0, 0, w, h), m.pair);
+				pl_tex_destroy(gpu, &tex);
+				Assert::IsTrue(z.ok && f.ok, Wide(z.error + f.error).c_str());
+				for (int k = 0; k < z.n; ++k)
+				{
+					const std::wstring tag = Wide(std::string("R-B2-f ") + m.name + " " + std::to_string(w) + "x" + std::to_string(h) + ": ");
+					Assert::AreEqual((w + B - 1) / B, z.out[k].bw, (tag + L"uncropped bw = ceil(w / B)").c_str());
+					Assert::AreEqual((h + B - 1) / B, z.out[k].bh, (tag + L"uncropped bh = ceil(h / B)").c_str());
+					Assert::IsTrue(SameBits(z.out[k].a, f.out[k].a) && SameBits(z.out[k].b, f.out[k].b) && SameBits(z.out[k].blocks, f.out[k].blocks),
+						(tag + L"the full-plane rect is the uncropped split, byte for byte").c_str());
+				}
+			}
+		}
+	}
+
+	// C2 (R3 review s10, P-REPAIR B2: "odd origin = plane phase"). At odd rect origins (13; 21, the 1.85 bar) the crop split's
+	// half-resolution low band (Frame::low = (Gb, G6), Options::keepLow) equals the UNCROPPED split's low band of the same plane at
+	// the same half-res positions, 0 ULP, at every half sample farther than the DOWN / G6 reach from the rect edge: the half
+	// plane pairs plane pixels (2q, 2q + 1) whatever the rect. The reach is derived from the law (GrainSplit::V3HalfRadius of
+	// sigmaBase and sigmaLow at the scale), the compared region from the rect: no pasted numbers. Negative control: the uncropped
+	// low band of the plane moved one full row (a one-half-pixel phase in half-res units: the rect-relative pairing (13, 14))
+	// misses at most of the same points.
+	BEGIN_TEST_METHOD_ATTRIBUTE(B2CropLowBandKeepsThePlaneHalfPhaseAtOddOrigins)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(B2CropLowBandKeepsThePlaneHalfPhaseAtOddOrigins)
+	{
+		using namespace GrainSplitB2Ns;
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = dev.Gpu();
+		constexpr int W = 256, H = 320, B = 16;
+		const double scale = B / 16.0;
+		const GrainSplit::Params params = GrainSplit::Params();
+		// The low band's reach in half-res samples: the base Gaussian and the G6 Gaussian (summed: conservative whether G6 is
+		// taken from the half plane or from Gb).
+		const int reach = GrainSplit::V3HalfRadius(params.sigmaBase * scale) + GrainSplit::V3HalfRadius(params.sigmaLow * scale);
+		LogF("C2: DOWN / G6 reach %.0f half samples", double(reach));
+		const int origins[] = { 13, 21 };
+		const Storage storages[] = { Storage::Full, Storage::Compact };
+		for (int y0 : origins)
+		{
+			Assert::IsTrue(y0 % 2 == 1, L"precondition: an odd origin");
+			const int y1 = H - y0, ph = y1 - y0;
+			const Plane plane = Placed(W, H, 0, y0, W, ph, false, 90u);
+			const Plane moved = Placed(W, H, 0, y0 - 1, W, ph, false, 90u);   // moved(x, y) = plane(x, y + 1)
+			pl_tex tex = UploadLuma(gpu, plane);
+			pl_tex texMoved = UploadLuma(gpu, moved);
+			Assert::IsTrue(tex != nullptr && texMoved != nullptr, L"upload");
+			for (Storage storage : storages)
+			{
+				G::Options crop = RectOptions(storage, false, false, 0, y0, W, y1);
+				crop.keepLow = true;
+				G::Options whole = RectOptions(storage, false, false, 0, 0, 0, 0);
+				whole.keepLow = true;
+				const Result c = RunRect(dev, tex, B, scale, crop, false);
+				const Result u = RunRect(dev, tex, B, scale, whole, false);
+				const Result m = RunRect(dev, texMoved, B, scale, whole, false);
+				Assert::IsTrue(c.ok && u.ok && m.ok, Wide(c.error + u.error + m.error).c_str());
+				const Out& C = c.out[0];
+				const Out& U = u.out[0];
+				const Out& M = m.out[0];
+				char head[160];
+				std::snprintf(head, sizeof head, "C2 origin %d %s: ", y0, GrainSplit::Token(storage));
+				const std::wstring tag = Wide(head);
+				Assert::IsTrue(!C.low.empty() && !U.low.empty() && !M.low.empty(), (tag + L"Frame::low stamped (keepLow)").c_str());
+				Assert::IsTrue(C.lowW == U.lowW && C.lowH == U.lowH && M.lowW == U.lowW && M.lowH == U.lowH,
+					(tag + L"the crop low band is plane-sized (half-res of the plane)").c_str());
+				// Half samples whose pair (2q, 2q + 1) lies inside the rect, then the reach inside that.
+				const int qFirst = (y0 + 1) / 2, qLast = (y1 - 2) / 2;
+				const int qy0 = qFirst + reach, qy1 = qLast - reach;
+				const int qx0 = reach, qx1 = W / 2 - 1 - reach;
+				size_t points = 0, diff = 0, ctlDiff = 0;
+				for (int qy = qy0; qy <= qy1; ++qy)
+					for (int qx = qx0; qx <= qx1; ++qx)
+					{
+						++points;
+						diff += std::memcmp(C.Low(qx, qy), U.Low(qx, qy), 2 * sizeof(float)) != 0 ? 1 : 0;
+						ctlDiff += std::memcmp(C.Low(qx, qy), M.Low(qx, qy), 2 * sizeof(float)) != 0 ? 1 : 0;
+					}
+				LogF((std::string(head) + "%.0f points (half rows %.0f..%.0f): %.0f differ from the uncropped low band; control %.0f").c_str(),
+					double(points), double(qy0), double(qy1), double(diff), double(ctlDiff));
+				Assert::IsTrue(points > 0, (tag + L"the rect has half samples beyond the reach").c_str());
+				Assert::AreEqual(size_t(0), diff, (tag + L"crop low band (Gb, G6) == uncropped low band at the same plane half positions (0 ULP)").c_str());
+				Assert::IsTrue(2 * ctlDiff > points, (tag + L"control: the one-row (half-phase) moved plane's low band differs at most points").c_str());
+			}
+			pl_tex_destroy(gpu, &tex);
+			pl_tex_destroy(gpu, &texMoved);
+		}
+	}
+
+	// C3 (R3 review s10, B2 x P-GRAIN-FASTPATH). A 2160-line crop (block edge and scale from the lane law: LevelGpu::ScaleForHeight,
+	// Gpu::BlockFor) runs the Unit-5 whole-block STATS on the crop lattice: origin 276 (the 4K letterbox bar, off the B lattice)
+	// against 266 (an even shift) gives bit-identical blocks and texels (Full and Compact), Splitter::LastStatsPath() == Whole32
+	// on both. Its Chunked twin (StatsVariant::ChunkedOnly, LastStatsPath() == Chunked) is translation-identical too, and both are
+	// held to the CPU law on the cut-out at the derived FP32 budget (CheckV3Bound).
+	BEGIN_TEST_METHOD_ATTRIBUTE(B2Whole32CropStatsAreRectAnchoredAt2160Lines)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(B2Whole32CropStatsAreRectAnchoredAt2160Lines)
+	{
+		using namespace GrainSplitB2Ns;
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = dev.Gpu();
+		constexpr int W = 256, H = 2160, ya = 276, yr = 266;
+		const double scale = GrainSplit::LevelGpu::ScaleForHeight(H);
+		const int B = G::BlockFor(scale);
+		const GrainSplit::Params params = GrainSplit::Params();
+		const int ph = H - 2 * ya;
+		Assert::IsTrue((ya - yr) % 2 == 0, L"precondition: an even shift");
+		Assert::IsTrue(ya % B != 0, L"precondition: origin 276 is off the plane block lattice");
+		Assert::IsTrue(ExpectedStatsPath(B, scale, params, false) == G::StatsPath::Whole32,
+			L"precondition: the lane law's 2160-line block edge and scale select the Unit-5 Whole32 STATS");
+		pl_tex texA = UploadLuma(gpu, Placed(W, H, 0, ya, W, ph, false, 96u));
+		pl_tex texR = UploadLuma(gpu, Placed(W, H, 0, yr, W, ph, false, 96u));
+		Assert::IsTrue(texA != nullptr && texR != nullptr, L"upload");
+		const Plane cut = CutOut(W, ph, false, 96u);
+		const Storage storages[] = { Storage::Full, Storage::Compact };
+		const G::StatsVariant variants[] = { G::StatsVariant::Auto, G::StatsVariant::ChunkedOnly };
+		for (Storage storage : storages)
+			for (G::StatsVariant variant : variants)
+			{
+				const bool whole32 = variant == G::StatsVariant::Auto;
+				char head[160];
+				std::snprintf(head, sizeof head, "C3 %s %s, origins %d / %d: ", GrainSplit::Token(storage), whole32 ? "Whole32" : "Chunked", ya, yr);
+				const std::wstring tag = Wide(head);
+				G::Options oa = RectOptions(storage, false, false, 0, ya, W, ya + ph);
+				G::Options orr = RectOptions(storage, false, false, 0, yr, W, yr + ph);
+				oa.statsVariant = variant;
+				orr.statsVariant = variant;
+				const Result a = RunRect(dev, texA, B, scale, oa, false);
+				const Result r = RunRect(dev, texR, B, scale, orr, false);
+				Assert::IsTrue(a.ok && r.ok, Wide(a.error + r.error).c_str());
+				const G::StatsPath want = whole32 ? G::StatsPath::Whole32 : G::StatsPath::Chunked;
+				Assert::IsTrue(a.statsPath == want && r.statsPath == want, (tag + L"the cropped run took the expected STATS path").c_str());
+				const Out& A = a.out[0];
+				const Out& R = r.out[0];
+				Assert::AreEqual((W + B - 1) / B, A.bw, (tag + L"bw = ceil(rw / B)").c_str());
+				Assert::AreEqual((ph + B - 1) / B, A.bh, (tag + L"bh = ceil(rh / B)").c_str());
+				const Diff d = CompareShifted(A, 0, ya, R, 0, yr, W, ph);
+				LogF((std::string(head) + "blocks %.0f / %.0f differ, picture texels %.0f / %.0f, bar texels %.0f / %.0f").c_str(),
+					double(d.blockDiff), double(d.blocks), double(d.inDiff), double(d.in), double(d.barDiff), double(d.bar));
+				Assert::IsTrue(d.blocks > 0 && d.in > 0, (tag + L"blocks and picture texels compared").c_str());
+				Assert::AreEqual(size_t(0), d.blockDiff, (tag + L"crop blocks bit-identical at both origins").c_str());
+				Assert::AreEqual(size_t(0), d.inDiff, (tag + L"split at picture pixels bit-identical at both origins").c_str());
+				Assert::AreEqual(size_t(0), d.barDiff, (tag + L"split at bar pixels bit-identical at both origins").c_str());
+				const V3BoundResult bound = CheckV3Bound(cut, scale, B, params, CutOutProduct(A, 0, ya, W, ph));
+				LogF((std::string(head) + "CheckV3Bound on the cut-out: %.0f checked, %.0f violations, worst ratio %.3f").c_str(),
+					double(bound.checked), double(bound.violations), bound.worstRatio);
+				Assert::IsTrue(bound.precondition, Wide(std::string(head) + "bound precondition: " + bound.preconditionMiss).c_str());
+				Assert::IsTrue(bound.checked > 0, (tag + L"the bound checked values").c_str());
+				Assert::AreEqual(size_t(0), bound.violations, Wide(std::string(head) + "within the derived FP32 budget: " + bound.firstViolation).c_str());
+			}
+		pl_tex_destroy(gpu, &texA);
+		pl_tex_destroy(gpu, &texR);
 	}
 };

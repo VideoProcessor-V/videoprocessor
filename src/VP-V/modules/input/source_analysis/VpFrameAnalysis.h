@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // VP frame analysis producer (WP-23 + addendum "one luma decode for everyone"). VP-ONLY.
@@ -35,13 +37,12 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
-
-namespace SourceResolutionMonitor { class Monitor; }   // opaque pointer in LookAheadTap12State (defined in SourceResolutionMonitor.h)
 
 namespace VpFrameAnalysis
 {
@@ -214,7 +215,9 @@ namespace VpFrameAnalysis
 		int how = 0;   // 0 = no sample read yet, 1 = the shared 12-bit decode, 2 = own samples (counted)
 		// The monitor whose look-ahead era the private read is counted in (null: era 0). A re-read after the monitor's era moved
 		// (a discontinuity, a frame-bound change) is a recompute after invalidation, a fresh compute-once cell.
-		const SourceResolutionMonitor::Monitor* monitor = nullptr;
+		// Held as a callable so this Lib-compiled header and VpFrameAnalysis.cpp never include SourceResolutionMonitor.h (it pulls in
+		// libplacebo, which the Lib project has no include path for); the renderer-side SourceAheadWalk.h binds Monitor::LookAheadEra.
+		std::function<uint64_t()> lookAheadEra;
 	};
 	SourceResolutionMonitor::CodedLumaSampler MakeLookAheadSampler(uint64_t sequence, const VpvAnalysisLumaSource& luma,
 		const void* host, LookAheadTap12State& state);

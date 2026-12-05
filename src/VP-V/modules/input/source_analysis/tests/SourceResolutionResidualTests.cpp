@@ -13,6 +13,7 @@
 
 #include <VP-V/core/lib/GeneralRateAssumed.h>
 #include <VP-V/modules/input/source_analysis/FrameQuiet.h>
+#include <VP-V/modules/input/source_analysis/FrameQuietLead.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionDetector.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
 #include <VP-V/modules/scaling/rebase/KernelInverse.h>
@@ -582,49 +583,42 @@ namespace VideoProcessorTest
 			Assert::IsFalse(AssumedSite(site), L"measured again: the site is released");
 		}
 
-		// SR-7 (tier: CPU). Integrator ruling (round 2): FrameQuiet's lead is a pipeline margin in frames (the copy at the end of
-		// frame s, its fence at s + 1 or a few frames later) plus a ms-scale analysis whose time part is kLeadSeconds = 8 / 60 s
-		// (the 60 Hz reference). LeadFrames(rateHz) = clamp(max(8, ceil(kLeadSeconds * rateHz - 1e-9)), 1, Monitor::kHeldCap);
-		// rateHz <= 0: 8 frames and the assumed-rate site "frame quiet lead" (GeneralRate::NoteFallback); LeadFrames() stays 8.
-		// Bars (derived from the rule): never below 8 frames; up to the cap the lead covers kLeadSeconds and is the SHORTEST whole
-		// frame count that does (one frame fewer falls short) unless it is the 8-frame floor; above the cap it is kHeldCap.
-		// Old behaviour that fails it: 8 frames at every rate (8 / 120 s = 66.7 ms < 133.3 ms at 120 Hz; no rate argument, no site).
-		// Negative control: a measured rate first shows no "frame quiet lead" site; measured again after 0 Hz releases it.
+		// SR-7 (tier: CPU). Owner ruling R1 (FIXED TIME, ls-inmo-owner-rulings-spec.md); blue's constants in FrameQuietLead.h:
+		// kDesignRateHz (24000/1001), kDesignLeadFrames (8), kLeadSeconds = kDesignLeadFrames / kDesignRateHz, and
+		// LeadFrames(rateHz) = max(1, round(kLeadSeconds * rateHz)); unmeasured rate: kDesignLeadFrames and the assumed-rate site
+		// "frame quiet lead"; never 0 frames. The held ring Monitor::kHeldCap = MaxLeadFrames() holds the lead at every rate.
+		// Every value below is read from those constants (no literal rate or frame count in an assert).
+		// Bars (derived): rounding to whole frames moves the lead by at most half a frame period, so at every rate the lead in ms is
+		// within 500 / rate ms of 1000 * kLeadSeconds (inside the spec's "within one frame period").
+		// Old behaviour that fails it: 8 frames at every rate (333.7 ms at 23.976 Hz but 133.3 ms at 60 Hz and 66.7 ms at 120 Hz),
+		// a 16-entry held ring; no rate argument, no site. Negative control: a measured rate shows no "frame quiet lead" site;
+		// measuring again after an unmeasured call releases it.
 		TEST_METHOD(SR7LeadFramesCoverTheLeadTimeAcrossRates)
 		{
-			const double kLeadSeconds = 8.0 / 60.0;
-			const uint32_t cap = static_cast<uint32_t>(Monitor::kHeldCap);
+			const double design = FrameQuiet::kDesignRateHz;
+			const unsigned designFrames = static_cast<unsigned>(FrameQuiet::kDesignLeadFrames);
+			const double leadMs = 1000.0 * FrameQuiet::kLeadSeconds;
 			const char* const site = "frame quiet lead";
-			Assert::AreEqual(8u, static_cast<unsigned>(FrameQuiet::LeadFrames()), L"the no-argument lead stays 8 frames");
-			Assert::AreEqual(8u, static_cast<unsigned>(FrameQuiet::LeadFrames(24000.0 / 1001.0)), L"8 frames at 23.976 (floor)");
-			Assert::AreEqual(8u, static_cast<unsigned>(FrameQuiet::LeadFrames(24.0)), L"8 frames at 24 (floor)");
-			Assert::AreEqual(8u, static_cast<unsigned>(FrameQuiet::LeadFrames(60.0)), L"8 frames at 60 (the reference: 8 / 60 s)");
-			Assert::AreEqual(16u, static_cast<unsigned>(FrameQuiet::LeadFrames(120.0)), L"16 frames at 120 (ceil(16 - 1e-9))");
-			Assert::AreEqual(cap, static_cast<uint32_t>(FrameQuiet::LeadFrames(240.0)), L"capped at Monitor::kHeldCap at 240");
-			const double rates[] = { 24000.0 / 1001.0, 24.0, 25.0, 30000.0 / 1001.0, 50.0, 60000.0 / 1001.0, 60.0, 90.0, 100.0, 120.0, 144.0, 240.0 };
-			for (const double rate : rates)
+			Assert::IsTrue(design > 0.0 && designFrames >= 1u, L"fixture: a design rate and a design lead");
+			Assert::AreEqual(designFrames / design, FrameQuiet::kLeadSeconds, 1e-12, L"kLeadSeconds is the design lead at the design rate");
+			Assert::AreEqual(designFrames, static_cast<unsigned>(FrameQuiet::LeadFrames(design)), L"the design lead at the design rate");
+			Assert::IsTrue(static_cast<size_t>(FrameQuiet::MaxLeadFrames()) <= Monitor::kHeldCap, L"the held ring holds the longest lead");
+			for (const double rate : { 24000.0 / 1001.0, 24.0, 25.0, 30000.0 / 1001.0, 50.0, 60000.0 / 1001.0, 60.0, 120.0 })
 			{
 				const uint32_t lead = FrameQuiet::LeadFrames(rate);
+				const double ms = 1000.0 * lead / rate;
 				const std::wstring at = L" at " + std::to_wstring(rate) + L" Hz";
-				const std::string ms = std::to_string(1000.0 * lead / rate);
-				Logger::WriteMessage((std::to_string(rate) + " Hz: " + std::to_string(lead) + " frames, " + ms + " ms\n").c_str());
-				Assert::IsTrue(lead >= 8u, (L"never below 8 frames" + at).c_str());
-				Assert::IsTrue(lead <= cap, (L"never above Monitor::kHeldCap" + at).c_str());
-				if (kLeadSeconds * rate <= static_cast<double>(cap))
-				{
-					Assert::IsTrue(lead / rate >= kLeadSeconds - 1e-9 / rate, (L"the lead covers 8 / 60 s" + at).c_str());
-					Assert::IsTrue(lead == 8u || (lead - 1) / rate < kLeadSeconds - 1e-9 / rate, (L"the shortest covering count" + at).c_str());
-				}
-				else
-				{
-					Assert::AreEqual(cap, lead, (L"at the cap" + at).c_str());
-				}
+				Logger::WriteMessage((std::to_string(rate) + " Hz: " + std::to_string(lead) + " frames, " + std::to_string(ms) + " ms\n").c_str());
+				Assert::IsTrue(lead >= 1u, (L"never 0 frames" + at).c_str());
+				Assert::AreEqual(leadMs, ms, 500.0 / rate + 1e-9, (L"the lead time is constant within half a frame" + at).c_str());
+				Assert::IsTrue(lead <= FrameQuiet::MaxLeadFrames() && lead <= Monitor::kHeldCap, (L"the held ring holds the lead" + at).c_str());
 			}
-			FrameQuiet::LeadFrames(60.0);
+			Assert::IsTrue(FrameQuiet::LeadFrames(1.0) >= 1u, L"never 0 frames (the design lead at 1 Hz rounds to 0)");
+			FrameQuiet::LeadFrames(design);
 			Assert::IsFalse(AssumedSite(site), L"control: a measured rate assumes nothing");
-			Assert::AreEqual(8u, static_cast<unsigned>(FrameQuiet::LeadFrames(0.0)), L"unmeasured: 8 frames");
+			Assert::AreEqual(designFrames, static_cast<unsigned>(FrameQuiet::LeadFrames(0.0)), L"unmeasured: the design lead");
 			Assert::IsTrue(AssumedSite(site), L"unmeasured: \"frame quiet lead\" is shown under \"rate assumed\"");
-			FrameQuiet::LeadFrames(60.0);
+			FrameQuiet::LeadFrames(design);
 			Assert::IsFalse(AssumedSite(site), L"measured again: the site is released");
 		}
 

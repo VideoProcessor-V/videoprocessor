@@ -85,7 +85,7 @@ have their controls on the Proposed retirement tab.
 | Motion | VP's basic matcher (whole-pixel, nothing ahead) | VP's matcher at quarter-pixel | NVIDIA engine + matcher, 4 ahead (shipped) | + split poorly matched blocks |
 | Repair | libplacebo deband only | libplacebo deband only (today's default; breathing reduction and texture restore are off in every tier) | VP's grain-safe debander | as Mid (same Repair keys) |
 | Scaling | no re-base, plain scaling | re-base, plain scaling (shipped) | re-base + hybrid SSIM downscale (w 0.2) | *planned - uses Mid for now (refine net / D not built)* |
-| Output | libplacebo dither | as shipped: the shader list decides (the cinema list loads the sigma-delta) | always VP's sigma-delta | *planned - uses Mid for now (no extra output step yet)* |
+| Output | libplacebo dither | auto: VP's sigma-delta is the VP-V default | always VP's sigma-delta | *planned - uses Mid for now (no extra output step yet)* |
 | Input, Colour, Dynamic Drive | not tiered (paths and set-up, not quality steps) | | | |
 
 Every tiered unit's slider shows all four steps (Classic / Low / Mid / Upper). A step the unit has not
@@ -361,7 +361,7 @@ kept (owner rule). Stage 13 appearance is planned.*
 | `custom_tone_mapping` (beta) | Gamut overflow correction after gamut mapping. | Experimental. | off |
 | `dynamic_target` | Trades some scene brightness for highlight headroom. | Upstream beta option. | on |
 | `fbo_float32` | 32-bit float intermediates (exact highlights, more bandwidth). | Half-float rounds values above white. | auto |
-| Ambient (`ambient_adapt` and 5 more) | Renders to the black that room light leaves visible. | For rooms that are not dark. | off (experimental) |
+| Room light sensor (`ambient_screen_reflect`, `ambient_max_black_nits`, `ambient_tau_up_s`, `ambient_tau_down_s`; `ambient_adapt` and `ambient_adapt_strength` are retired) | Filters the room light sensor into the room_light product that colour appearance and the LED shadow cap (`intent_black = led_protect`) read. | For rooms that are not dark; `ambient_adapt` itself was retired 2026-12-05 and does nothing. | n/a |
 | CAM16 Appearance (`appearance`, `appearance_room`, `appearance_strength`, `appearance_screen_white_nits`, `appearance_screen_white_measured`, `appearance_honour_l11`) | Adapts the picture to room surround (`cinema`, `living_low`, `living_lit`, `auto`) and measured screen white using CAM16 (`colour.appearance`), optionally honouring Dolby Vision L11 content hints. | Replaces gamma boost and room-light adaptation when enabled; stays off until screen white is measured. | off / cinema / 1.0 / 0 / off / off |
 | `intent_black`, `intent_display` | Shadow-loss measure, LED shadow protection, a mapping readout. | Experimental diagnostics. | off |
 

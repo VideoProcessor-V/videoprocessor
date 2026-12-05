@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 // First, before any Qt header: the core headers use "slots" as a name, which Qt defines as a macro.
 #include <VP-V/core/SlotRegistry.h>
 
@@ -1156,7 +1158,10 @@ namespace Vpv
 
 		QString DelaySummary(const Host& host, const Table& table, bool vpvOn)
 		{
-			const std::vector<double> rates = DelayBudget::StandardRates();
+			// CF-U1: no live renderer channel carries measured rates or the refresh to the Config (the status lines
+			// mirror the fallback heading only), so none are passed: the plan uses the labelled reference rates.
+			bool referenceRates = false;
+			const std::vector<double> rates = DelayBudget::LadderRates(std::vector<double>(), referenceRates);
 			const double recommended = DelayBudget::BudgetForFrames(table.recommendedFrames, rates);
 			QString text = QStringLiteral(
 				"<b>Total delay.</b> One value, the same at every frame rate, so your AVR's fixed audio delay always matches. "
@@ -1172,6 +1177,9 @@ namespace Vpv
 					"Shorter settings still work: the look-ahead features fall back to fewer frames.")
 					.arg(Vpv::QueueDefaults::kStandardDelayMs).arg(Vpv::QueueDefaults::kAvrSafeDelayMs);
 			}
+			if (referenceRates)
+				text += QStringLiteral("<br>Planned at the reference rates (VP has not measured a source yet), on the "
+					"reference %1 Hz refresh.").arg(DelayBudget::kReferenceRefreshHz, 0, 'f', 0);
 			// The default queue profile's delay (prefer exact [queue] if present, else the first [queue.*] profile).
 			const QString delayRoot = Q(table.delaySection);
 			QStringList queues = host.profileSections ? host.profileSections(delayRoot) : QStringList();
@@ -1339,9 +1347,10 @@ namespace Vpv
 						"living room. Auto (Light Sensor): follow the room light sensor (with no reading the room is taken as dark and "
 						"Fallbacks engaged says so).\n\n");
 				if (k == "temporal_detail")
-					return QStringLiteral("Default off. Temporal detail v2: library ready (not wired to live renderer yet - connects at Wave 4-6 integration). "
+					return QStringLiteral("Default off. Temporal detail v2: read path wired (shadow); picture pass not connected yet. "
 						"Peak-frame blending that cleans compression banding and softens keyframe pulsing while leaving film grain untouched. "
-						"Toggling this key today stores the setting in your profile but does not yet run in the live renderer or auto-enable the analysis lane. "
+						"Shadow and on demand the analysis lane and read the shared products and show their status; "
+						"the picture pass is not connected, so the picture never changes. "
 						"Original pathway forces off.\n\n");
 				if (k == "td_limit_kappa")
 					return QStringLiteral("Default 1.0 (strict). Sets the output-change limit multiplier kappa in [1.0, 3.0] when the codec transform is unknown "
@@ -1629,6 +1638,10 @@ namespace Vpv
 					"so a flicker in detection does not drop the box for a frame or two." },
 				{ "subtitle_near_bar_px", "Subtitle near-bar distance", 0.0, 200.0, 0, 1.0, 20.0, " source pixels",
 					"Default 20: how close to the black bar subtitle text must be to count as a bar subtitle (0-200 source pixels)." },
+				// FC #10 (motion.estimation): the fast-object clutter-storm ceiling; vetoes are counted as storm in the fast-object diagnostics.
+				{ "fast_object_storm_ceiling", "Fast objects: storm ceiling", 1.0, 32.0, 0, 1.0, 4.0, " blobs",
+					"Default 4: more strong compact bright blobs than this at once count as a clutter storm (confetti, sparks, crowd pan) and "
+					"do not wake or hold the fast-object tracker (1-32). Each veto is counted as storm in the fast-object diagnostics." },
 			};
 			for (const NumberRowSpec& r : kNumberRows)
 				if (std::string(r.key) == key) return &r;
@@ -2733,7 +2746,8 @@ namespace Vpv
 				lutStage->addItem(QStringLiteral("VP"), QStringLiteral("vp"));
 				lutStage->addItem(QStringLiteral("libplacebo"), QStringLiteral("libplacebo"));
 				lutStage->setToolTip(QStringLiteral("Key calibration_lut_stage ([vpv]). Auto uses VP's last colour step while "
-					"Dolby Vision trims or appearance run, else libplacebo. VP applies the LUT after Dynamic Drive, so LED "
+					"Dolby Vision trims or appearance run, or while Dynamic Drive measures (the LED sees target light, not LUT "
+					"codes), else libplacebo. VP applies the LUT after Dynamic Drive, so LED "
 					"measurement sees target light instead of projector codes (design R1)."));
 				lutStageCard.Form()->addRow(QStringLiteral("Calibration LUT runs in"), lutStage);
 				QObject::connect(lutStage, qOverload<int>(&QComboBox::currentIndexChanged), lutStage, [state, lutStage, vpvSec](int i)
@@ -5631,6 +5645,7 @@ bool IsVpvOnlyKey(const QString& key)
         "fade_min_slope",
         "fade_ms",
         "failed",
+        "fast_object_storm_ceiling",
         "fbo_float32",
         "file_av_offset_ms",
         "file_led_holdover_ms",
@@ -5752,6 +5767,7 @@ bool IsVpvOnlyKey(const QString& key)
         "moderate",
         "motion_ahead_frames",
         "motion_engine",
+        "motion_estimate_ahead_spare",
         "motion_history_fixes",
         "motion_preset",
         "motion_preset_box",
@@ -6088,6 +6104,7 @@ bool IsVpvChoiceKey(const QString& key)
         "low_latency_path",
         "motion_ahead_frames",
         "motion_engine",
+        "motion_estimate_ahead_spare",
         "motion_history_fixes",
         "native_rgb_ingest",
         "nls_sampling",
@@ -6191,7 +6208,7 @@ bool VpvRenderingDefault(const QString& key, QString& out)
             { "render_ahead", "off" }, { "dejudder_gate", "auto" }, { "render_ahead_queue_credit", "off" },
             // 2026-10-17: the engine's extras, the grain switches, the DV tunnel restore switch.
             { "optical_flow_global_fallback", "on" }, { "optical_flow_cost_trust", "off" }, { "optical_flow_fb_check", "off" },
-            { "optical_flow_on_demand", "auto" },
+            { "optical_flow_on_demand", "auto" }, { "motion_estimate_ahead_spare", "auto" },
             { "interpolation_grain", "preserve" }, { "dejudder_source_warp_filter", "catmull" },
             { "residual_stabilise_grain_guard", "on" }, { "deband_vp_grain_guard", "on" }, { "deband_grain", "off" }, { "deband_vp_exclusive", "on" },
             { "dv_tunnel_fixes", "on" },

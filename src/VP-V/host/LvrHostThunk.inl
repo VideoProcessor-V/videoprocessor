@@ -137,7 +137,8 @@ namespace
 		PutBill(o, "subtitleBoxTest", s.subtitleBoxTest);
 		PutBill(o, "subtitleCutPasteTest", s.subtitleCutPasteTest);
 		o << "subtitleBoxPadding=" << s.subtitleBoxPadding.sides << ',' << s.subtitleBoxPadding.top << ',' << s.subtitleBoxPadding.bottom << "\n";
-		o << "subtitlePaddingPolicy=" << s.subtitlePaddingPolicy.glyphRelative << ',' << s.subtitlePaddingPolicy.sidesPercent << ',' << s.subtitlePaddingPolicy.topPercent <<
+		o << "subtitlePaddingPolicy=" << s.subtitlePaddingPolicy.glyphRelative << ',' << s.subtitlePaddingPolicy.sidesPercent << ','
+			<< s.subtitlePaddingPolicy.topPercent <<
 			',' << s.subtitlePaddingPolicy.bottomPercent << ',' << s.subtitlePaddingPolicy.minimumHeadroomPixels << "\n";
 		PutBill(o, "subtitleMoveInset", s.subtitleMoveInset);
 		PutBill(o, "subtitleTextReductionPercent", s.subtitleTextReductionPercent);
@@ -158,7 +159,8 @@ namespace
 		PutBill(o, "subtitleCutPasteBackground", s.subtitleCutPasteBackground);
 		{
 			const auto& g = s.subtitleGeneratedGray;
-			o << "subtitleGeneratedGray=" << g.color[0] << ',' << g.color[1] << ',' << g.color[2] << '|' << g.textColor[0] << ',' << g.textColor[1] << ',' << g.textColor[2] <<
+			o << "subtitleGeneratedGray=" << g.color[0] << ',' << g.color[1] << ',' << g.color[2] << '|'
+				<< g.textColor[0] << ',' << g.textColor[1] << ',' << g.textColor[2] <<
 				'|' << g.opacity << ',' << g.blurPixels << ',' << g.maxLuminance << '|' << g.borderColor[0] << ',' << g.borderColor[1] << ',' << g.borderColor[2] << '|' <<
 				g.borderOpacity << ',' << g.borderWidth << "\n";
 		}
@@ -239,6 +241,7 @@ Vpv::HostBridge VpvHostAccess::BuildHostBridge(void* rawImpl)
 	b.displayLut = &h.displayLut;
 	b.displayLutCache = &h.displayLutCache;
 	b.displayLutParsed = &h.displayLutParsed;
+	b.calibrationLutAttached = &h.calibrationLutAttached;
 	b.displayLutPath = &h.displayLutPath;
 	b.displayLutStatus = &h.displayLutStatus;
 	b.formatter = &h.formatter;
@@ -399,11 +402,31 @@ void VpvHostAccess::OnRefreshSwitchDone(HostImpl& h, const StateT& state, bool s
 
 // VPV-GATED
 template<class HostImpl>
+void VpvHostAccess::OnShaderSelection(HostImpl& h, const std::string& selector,
+	const std::vector<ConfiguredShaderRule>& selection)
+{
+	const bool originalPathway = OriginalPathwayOf(h);
+	if (originalPathway)
+		return;
+	OnShaderSelection(static_cast<void*>(&h), selector, selection);
+}
+
+// VPV-GATED
+template<class HostImpl>
 void VpvHostAccess::OnSubtitleWorkerWindow(HostImpl& h, uint64_t failed, uint64_t dropped, uint64_t expired)
 {
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway) return;
 	OnSubtitleWorkerWindow(static_cast<void*>(&h), failed, dropped, expired);
+}
+
+// VPV-GATED
+template<class HostImpl>
+bool VpvHostAccess::TakeDisplayLut(HostImpl& h, pl_frame& target)
+{
+	const bool originalPathway = OriginalPathwayOf(h);
+	if (originalPathway) return false;
+	return TakeDisplayLut(static_cast<void*>(&h), target);
 }
 
 // VPV-GATED
@@ -454,6 +477,29 @@ void VpvHostAccess::OnFrameDequeued(
 	OnFrameDequeued(r, static_cast<const void*>(&state), frame, sourceSequence, frameGeneration);
 }
 
+// Pins Bill's TemporalRenderer::Begin signature: BeginResolvedMotion below mirrors Bill's call argument for argument.
+static_assert(std::is_same<decltype(&TemporalRenderer::Begin),
+	void (TemporalRenderer::*)(const MotionConfig::Settings&, double, double, bool, int,
+		uint64_t, uint64_t, double, bool, bool, bool)>::value,
+	"Bill changed TemporalRenderer::Begin: re-check VPV BeginResolvedMotion");
+
+// VPV-GATED
+template<class VideoStatePtrT>
+bool VpvHostAccess::BeginResolvedMotion(LibplaceboVideoRenderer& r, double captureRateHz, const VideoStatePtrT& state,
+	uint64_t epoch, uint64_t sequence, double pts, bool discontinuity, bool subtitleComposition, bool cadenceRepeat)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway) return false;
+	MotionConfig::Settings resolved;
+	if (!TryResolvedMotionSettings(r, resolved)) return false;
+	const bool interlaced = state && state->displayMode && state->displayMode->IsInterlaced();
+	const int order = state && state->displayMode ? static_cast<int>(state->displayMode->FirstFieldOrder()) : 0;
+	r.m_impl->temporalRenderer.Begin(resolved, captureRateHz,
+		r.m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
+		interlaced, order, epoch, sequence, pts, discontinuity, subtitleComposition, cadenceRepeat);
+	return true;
+}
+
 // VPV-GATED
 template<class VideoStatePtrT, class ConvertedPayloadPtrT>
 void VpvHostAccess::PlanOutputs(LibplaceboVideoRenderer& r, uint64_t sourceSequence, uint64_t frameGeneration,
@@ -481,11 +527,11 @@ template<class HostImpl, class SettingsT>
 void VpvHostAccess::ApplyRenderParameters(HostImpl& h, const SettingsT& settings)
 {
 	const bool originalPathway = OriginalPathwayOf(h);
+	if (originalPathway)
+		return RestoreLockedBillChroma(static_cast<void*>(&h));
 	CaptureBillDeband(
 		static_cast<void*>(&h), settings.debandStrength,
 		settings.deband == decltype(settings.deband)::AUTO);
-	if (originalPathway)
-		return RestoreLockedBillChroma(static_cast<void*>(&h));
 	ApplyRenderParameters(static_cast<void*>(&h), settings.chromaUpscaler);
 }
 

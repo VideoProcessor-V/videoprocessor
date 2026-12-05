@@ -26,7 +26,7 @@ within limits the owner sets. It invents nothing, and pixels change only through
 |---|---|---|
 | 1 | Content intent: parse L11/L5/L6, rule-based `content` variable for when: rules | Small, pays off at once |
 | 2 | Motion intent | Display first, modulation after judging |
-| 3 | Ambient adaptation | Off in the FL35 room; biggest visible gain for living rooms |
+| 3 | Ambient adaptation | RETIRED 2026-12-05 (room light feeds appearance and the LED shadow cap) |
 | 4 | Black intent | Report now; active part waits for the VP curve |
 | 5 | Display intent | Mostly exists via dv_trims; report only |
 
@@ -114,6 +114,11 @@ code after compensation.
 
 ## 4. Ambient adaptation (Light Sense analog, living rooms)
 
+**RETIRED 2026-12-05 (owner 2026-11-12).** The black lift described in this section (`ambient_adapt`, `ambient_adapt_strength`) no
+longer exists: the keys are accepted and do nothing, and the render target black is `sdr_black_nits` exactly. What remains is the
+room light sensor filter (`[ambient]` keys), which publishes the room_light product that colour appearance and the LED shadow cap
+(`intent_black = led_protect`) read. The text below is the historical design.
+
 **Inputs:**
 - AmbientSensor lux, with a new continuous SmoothedLux() (today only a dark/lit state);
 - the display profile;
@@ -136,7 +141,7 @@ code after compensation.
 reference (the signal is display-referred; `sdr_black_nits` is intentionally not applied to SDR
 input: the display's own calibration owns its black). The target-black route above therefore
 cannot reach an SDR picture, so for SDR the rise of the black above the owner's (B_eff - B) is
-applied as the BT.1886 black lift itself (LibplaceboRenderParameters::SdrAmbientLift): on the
+applied as the BT.1886 black lift itself (SdrAmbientLift, deleted 2026-12-05): on the
 owner's display (black B = `sdr_black_nits`, white W = `sdr_target_nits`, exponent g of the
 source transfer) the picture shows as on a display whose black is B_eff,
 `V' = s V + o`, `s = (lw - le) / (lw - lb)`, `o = (le - lb) / (lw - lb)`, `lx = x^(1/g)`. It is
@@ -149,7 +154,7 @@ no adjustment, bit-identical. HDR input keeps the target-black route.
 **LED:** dimming floor raised to B_eff. Dimming below the veil cannot be seen. Peak drive never rises
 automatically.
 
-**Switches:** `ambient_adapt` (off), `ambient_adapt_strength` 0-1 (0), `ambient_max_black_nits`,
+**Switches (historical; `ambient_adapt` and `ambient_adapt_strength` are retired):** `ambient_max_black_nits`,
 `ambient_tau_up_s`, `ambient_tau_down_s`.
 
 **Guards:**
@@ -228,9 +233,7 @@ Items 2-5 are built behind the same group in Config, "Experimental content-adapt
 | | exclusive buttons: Display only / Ease on fast pans / Keep fast pans, ease on slow deliberate shots / Visibility-weighted / Metadata only | `intent_motion_policy` | display, ease_fast, ease_slow, visibility, metadata | display |
 | | Minimum strength scale | `intent_motion_min` | 0.0 - 1.0 | 0.5 |
 | | Shortest shot that changes the scale (s) | `intent_motion_min_shot_s` | 0.5 - 30 | 2.0 |
-| Ambient adaptation | checkbox | `ambient_adapt` | off, on | off |
-| | Strength | `ambient_adapt_strength` | 0.0 - 1.0 | 1.0 |
-| | Screen reflectance (cd/m2 per lux) | `ambient_screen_reflect` | 0.0 - 1.0 | 0.01 |
+| Room light sensor (ambient adaptation retired) | Screen reflectance (cd/m2 per lux) | `ambient_screen_reflect` | 0.0 - 1.0 | 0.01 |
 | | Maximum effective black (nits) | `ambient_max_black_nits` | 0.0 - 10.0 | 1.0 |
 | | Brighten time constant (s) | `ambient_tau_up_s` | 1 - 600 | 15 |
 | | Darken time constant (s) | `ambient_tau_down_s` | 1 - 1800 | 90 |

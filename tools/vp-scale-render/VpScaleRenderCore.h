@@ -999,6 +999,38 @@ namespace VpScaleRenderCore
 		failures += static_cast<int>(backPressureTimeouts + captureTimeouts);   // legacy pictures' waits that gave up
 		CString status;
 		if (VpvCalls::GetSourceResolutionStatus(renderer, status)) CaptureLog(("VpScaleRender: source resolution: " + std::string(CStringA(status).GetString())).c_str());
+		// CF-D C (tools): the PassTimers readout (the cost bench parses these lines) and the 4K route proof, before the renderer stops.
+		// "pass timers begin" ... "pass timers end" brackets the Accumulator::Readout text, each row prefixed "VpScaleRender: timers| ";
+		// "pass timers UNAVAILABLE" means no refresh served the request (the cost mode then fails the pair).
+		{
+			CString timers;
+			if (VpvCalls::InvokeModuleCommand(renderer, "pass_timers", "readout", timers) && !timers.IsEmpty())
+			{
+				CaptureLog("VpScaleRender: pass timers begin");
+				std::istringstream rows(std::string(CStringA(timers).GetString()));
+				std::string row;
+				while (std::getline(rows, row)) CaptureLog(("VpScaleRender: timers| " + row).c_str());
+				CaptureLog("VpScaleRender: pass timers end");
+			}
+			else
+				CaptureLog("VpScaleRender: pass timers UNAVAILABLE (no readout from the renderer)");
+			// Route proof: every "4K route:" status line the renderer logged (it logs on change). applied = lines whose mode is not "off".
+			std::string last;
+			int routeLines = 0, applied = 0;
+			{
+				std::lock_guard<std::mutex> g(LogMutex());
+				for (const std::string& line : LogLines())
+				{
+					const size_t at = line.find("4K route: ");
+					if (at == std::string::npos) continue;
+					last = line.substr(at);
+					++routeLines;
+					if (last.compare(10, 3, "off") != 0) ++applied;
+				}
+			}
+			CaptureLog(("VpScaleRender: route summary: lines=" + std::to_string(routeLines) + " applied=" + std::to_string(applied) +
+				" last=" + (last.empty() ? std::string("none") : last)).c_str());
+		}
 		renderer->Stop();
 		destroy(renderer);
 		DestroyWindow(hwnd);

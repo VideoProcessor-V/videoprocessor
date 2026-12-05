@@ -2,14 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
 // Temporal Detail v2 — Stage TD-S7 (2026-11-23_TD-consolidated-plan.md s3.2 TD-S7, s4.3 Q8):
-// Runtime settings parsing/validation, Original-pathway override, Owner Q8a dependency-plan helpers
-// for Wave 4-6 renderer hookup (NOT wired to live renderer yet), TdProducts::Snapshot builder,
-// and plain-English Ctrl+I / Config status formatting.
+// Runtime settings parsing/validation, Original-pathway override, Owner Q8a dependency-plan helpers,
+// TdProducts::Snapshot builder, and plain-English Ctrl+I / Config status formatting.
 //
-// HONEST STATUS: Temporal detail v2 is library-ready and NOT wired to the live renderer yet
-// (connects at Wave 4-6 integration; TdProducts::kEngineRequestedToday remains false).
-// Dependency-plan helpers here compute what Wave 4-6 will activate; toggling temporal_detail
-// in Config today does NOT run TD in the live renderer or auto-enable the analysis lane yet.
+// HONEST STATUS (FP4): the READ PATH is wired (host/TdHostConnection.h: demand, shared products P15 / P16 / focus / face read per
+// frame, shadow only); the PICTURE PASS (TdV2GpuEngine) is NOT connected, so no picture pixel changes in any mode. The helpers
+// below say "read path wired (shadow); picture pass not connected yet"; the host unit passes `wiredToLiveRenderer` for the shorter wired wording.
 //
 // Keys:
 //   - temporal_detail = off (default) | shadow | on
@@ -303,8 +301,8 @@ namespace TdV2
 		return cfg;
 	}
 
-	// Owner Q8a dependency-plan helper for Wave 4-6 renderer hookup (NOT wired to live renderer yet):
-	// computes which dependencies Wave 4-6 will activate when temporal_detail != off; Original pathway or off leaves both disabled.
+	// Owner Q8a dependency-plan helper: computes which dependencies the read path demands when temporal_detail != off; Original
+	// pathway or off leaves both disabled. `wiredToLiveRenderer` (the host unit passes true) changes only the visible wording.
 	struct TdDependencyActivation
 	{
 		bool enableAnalysisLane = false;
@@ -314,7 +312,8 @@ namespace TdV2
 
 	inline TdDependencyActivation ResolveTdDependencies(
 		const TdV2RuntimeSettings& s,
-		bool originalPathway)
+		bool originalPathway,
+		bool wiredToLiveRenderer = false)
 	{
 		TdDependencyActivation dep;
 		if (originalPathway)
@@ -324,17 +323,24 @@ namespace TdV2
 		}
 		if (s.mode == Mode::Off)
 		{
-			dep.visibleNote = "Temporal detail v2: off (library ready, not wired to live renderer yet)";
+			dep.visibleNote = wiredToLiveRenderer ? "Temporal detail: off"
+				: "Temporal detail v2: off (library ready, not wired to live renderer yet)";
 			return dep;
 		}
 		dep.enableAnalysisLane = true;
 		dep.enableMotionCameraGroup = true;
-		dep.visibleNote = std::string("Temporal detail v2: library ready (not wired to live renderer yet - connects at Wave 4-6 integration); ") +
-			"Wave 4-6 plan for " + ModeToken(s.mode) + ": analysis lane + motion/camera group";
+		if (wiredToLiveRenderer)
+		{
+			dep.visibleNote = std::string("Temporal detail: ") + ModeToken(s.mode) +
+				" - read path wired (analysis lane + motion/camera group demanded), picture pass not connected yet";
+			return dep;
+		}
+		dep.visibleNote = std::string("Temporal detail v2: read path wired (shadow); picture pass not connected yet; ") +
+			"plan for " + ModeToken(s.mode) + ": analysis lane + motion/camera group";
 		return dep;
 	}
 
-	// ---- TdProducts::Snapshot Builder (Wave 4-6 renderer hookup; kEngineRequestedToday remains false today) ----
+	// ---- TdProducts::Snapshot Builder (the host unit fills it with the REAL validity of the shared products it read) ----
 
 	struct LiveTdProductInputs
 	{
@@ -355,6 +361,7 @@ namespace TdV2
 		bool refinedFieldValid = false;
 		bool lateCarried = false;
 		bool lateExpired = false;
+		bool wiredToLiveRenderer = false;   // the host unit sets this; only the wording of statusText changes
 	};
 
 	struct LiveTdProductSnapshot
@@ -423,8 +430,10 @@ namespace TdV2
 			out.statusText = MetaOf(StandInKind::LateCarryExpired).statusText;
 		else if (in.lateCarried)
 			out.statusText = MetaOf(StandInKind::LateCarryActive).statusText;
+		else if (in.wiredToLiveRenderer)
+			out.statusText = std::string("Temporal detail: ") + ModeToken(in.settings.mode) + ", products read, picture pass not connected yet";
 		else
-			out.statusText = std::string("Temporal detail v2: library ready (not wired to live renderer yet - connects at Wave 4-6 integration); snapshot=") + ModeToken(in.settings.mode);
+			out.statusText = std::string("Temporal detail v2: read path wired (shadow); picture pass not connected yet; snapshot=") + ModeToken(in.settings.mode);
 
 		return out;
 	}
@@ -435,7 +444,7 @@ namespace TdV2
 	{
 		TdV2RuntimeSettings settings;
 		bool originalPathway = false;
-		bool wiredToLiveRenderer = false; // Honest default: library ready, not wired to live renderer yet (Wave 4-6 hookup)
+		bool wiredToLiveRenderer = false; // false: long wording; the host unit (FP4) sets true: shorter wording
 		bool transformIdentified8x8 = false; // True only on identified 8x8 AVC/MPEG transform with real encoder prediction
 		bool hasCodecModelPb = false;        // True only when real Field B CodecModel prediction P_B is available
 		TdTier tier = TdTier::Full;
@@ -466,7 +475,7 @@ namespace TdV2
 
 		std::string line = in.wiredToLiveRenderer
 			? (std::string("Temporal detail: ") + ModeToken(in.settings.mode))
-			: (std::string("Temporal detail v2: library ready (not wired to live renderer yet - connects at Wave 4-6 integration); requested=") + ModeToken(in.settings.mode));
+			: (std::string("Temporal detail v2: read path wired (shadow); picture pass not connected yet; requested=") + ModeToken(in.settings.mode));
 		if (activeCellRegime)
 		{
 			line += ", limit: cell (AVC 8x8)";
@@ -477,6 +486,8 @@ namespace TdV2
 			line += ", limit: statistical (transform unknown), kappa=" + kappaOss.str();
 			line += ", mode=" + std::string(ResidualModeToken(in.settings.residualMode)) + " (inactive: transform unknown)";
 		}
+		if (in.wiredToLiveRenderer)
+			line += in.settings.mode == Mode::On ? ", picture pass not connected yet (shadow only)" : ", picture pass not connected";
 		if (in.settings.overlay != OverlayMode::Off)
 			line += ", overlay=" + std::string(OverlayModeToken(in.settings.overlay));
 		line += ", tier=" + std::string(TdTierName(in.tier));

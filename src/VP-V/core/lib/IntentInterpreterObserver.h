@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // The shot-level intent observer (intent interpreter items 2-5, 2026-10-17;
@@ -14,7 +16,7 @@
 //   the active picture's grid codes).
 // The display side (AdvanceDisplay, called with the source frame about to be
 // rendered) crosses the shot boundaries when the picture reaches them: motion
-// intent decides there, once per shot, and ambient adaptation may step there.
+// intent decides there, once per shot.
 //
 // Runs when ANY of intent_content / intent_motion /
 // intent_black / intent_display is on; idle (nothing computed) when all are
@@ -409,7 +411,6 @@ namespace IntentInterpreter
         }
 
         void SetContentField(const IntentField<ContentClass>& f) { Set(&IntentDescriptor::content, f); }
-        void SetAmbientField(const IntentField<float>& f) { Set(&IntentDescriptor::ambientBlackNits, f); }
         void SetBlackField(const IntentField<float>& f) { Set(&IntentDescriptor::shadowStepsBelowBlack, f); }
         void SetDisplayField(const IntentField<float>& f) { Set(&IntentDescriptor::displayCompressionStops, f); }
 

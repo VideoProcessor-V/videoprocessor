@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 // mpv-format shaders whose output changes per render even for the same input (WP-24 audit M2,

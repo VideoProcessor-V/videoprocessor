@@ -21,6 +21,7 @@ namespace Vpv
 	class CalibrationPage final : public ConfigPageHost::IConfigPageProvider
 	{
 	public:
+		const char* ProviderName() const override { return "VP-V calibration page"; }
 		CalibrationPage();
 		~CalibrationPage() override;
 

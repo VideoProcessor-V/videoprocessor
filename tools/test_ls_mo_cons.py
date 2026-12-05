@@ -342,5 +342,42 @@ class ParkedFastObjectCodeIsNotLive(unittest.TestCase):
         self.assertNotIn("DRIFT", out)
 
 
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Item 7 (FC #10, owner ruling R3): fast_object_storm_ceiling sits on VP-V's own Config page.
+# ---------------------------------------------------------------------------------------------------------------------
+def _placement_checker():
+    if _dir not in sys.path:
+        sys.path.insert(0, _dir)   # check_config_placement imports master_settings_common from tools/
+    spec = importlib.util.spec_from_file_location("ls_mo_cons_placement", os.path.join(_dir, "check_config_placement.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class StormCeilingKeyOnTheVpvConfigPage(unittest.TestCase):
+    """The ONE placement table (VpvOrganisation.h Organisation(), read by tools/check_config_placement.py) holds only
+    VP-V's own Config cards, so a key it places is on VP-V's page and never on Bill's. The key must be placed on a
+    Motion card (fast objects are motion.estimation; the checker itself flags a key on two cards), accepted by
+    code, owned by exactly one motion.estimation README row, and raise no placement issue. Base: the key is on no card (red)."""
+
+    def assert_on_vpv_motion_card(self, key, owner_slot):
+        chk = _placement_checker()
+        an, cards, placement, issues = chk.analyse(ROOT)
+        self.assertIn(key, placement, "%s is on no VP-V Config card" % key)
+        card = placement[key]
+        self.assertEqual(card["unit"], "motion", "%s sits on a %s card" % (key, card["unit"]))
+        self.assertTrue(card["text"].startswith("VP-V > "), card["text"])
+        self.assertIn(key, set(an["code"]), "%s is not accepted by code" % key)
+        rows = [r for r in an["rows"] if r["key"] == key]
+        self.assertEqual([r["slot"] for r in rows], [owner_slot], "%s owner rows" % key)
+        self.assertEqual([m for m in issues["error"] + issues["advisory"] if key in m], [])
+
+    def test_storm_ceiling_key_is_on_a_vpv_motion_card(self):
+        self.assert_on_vpv_motion_card("fast_object_storm_ceiling", "motion.estimation")
+
+    def test_negative_control_an_existing_estimation_key_passes_the_same_check(self):
+        self.assert_on_vpv_motion_card("optical_flow_fb_check", "motion.estimation")
+
 if __name__ == "__main__":
     unittest.main()

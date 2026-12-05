@@ -105,6 +105,68 @@ namespace VideoProcessorTest
 				return std::wstring(text, text + std::strlen(text));
 			return std::to_wstring(static_cast<int>(o));
 		}
+
+		// R-H2 / R-M4 (restored from r2/fix-camera 1757b900c; camera fix review 2026-11-28): the shared WARP rig of the GPU worker
+		// tests below.
+		struct GpuRig
+		{
+			Microsoft::WRL::ComPtr<ID3D11Device> dev;
+			Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+			int w = 0, h = 0;
+			double s = 4.0, trueTx = 10.0, bias = 0.6;
+			std::shared_ptr<const std::vector<uint8_t>> luma[6];
+			GpuRig()
+			{
+				const D3D_FEATURE_LEVEL levels[2] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+				HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
+					dev.GetAddressOf(), nullptr, ctx.GetAddressOf());
+				if (FAILED(hr))
+					hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels + 1, 1, D3D11_SDK_VERSION,
+						dev.GetAddressOf(), nullptr, ctx.GetAddressOf());
+				Assert::IsTrue(SUCCEEDED(hr) && dev != nullptr && ctx != nullptr, L"WARP D3D11 device required");
+				const Frame uhd{ 3840, 2160 };
+				w = static_cast<int>(uhd.frameW / s);
+				h = static_cast<int>(uhd.frameH / s);
+				const std::vector<R3Scenes::Wave> waves = R3Scenes::MakeWaves(29, s, 90.0);
+				for (int i = 0; i < 6; ++i)
+				{
+					const std::vector<R3Scenes::Layer> layer(1, R3Scenes::Shifted(waves, trueTx * i, 0.0));
+					const uint64_t dither = static_cast<uint64_t>(10 + i);
+					luma[i] = std::make_shared<const std::vector<uint8_t>>(R3Scenes::To8(R3Scenes::RenderD(w, h, s, layer, 1.0, 0.0, dither, 1.0)));
+				}
+			}
+			CameraLink::CameraFitJob Job(uint64_t seq, uint64_t fromId, uint64_t toId) const
+			{
+				CameraLink::CameraFitJob j = CameraLinkTest::PanJob(seq, trueTx + bias);
+				auto f = std::make_shared<CameraLink::FieldCopy>(*j.field);
+				f->pairFrom = fromId;
+				f->pairTo = toId;
+				f->haveP2 = true;
+				f->p2Epoch = 1;
+				j.field = std::move(f);
+				j.lumaFrom = luma[fromId];
+				j.lumaTo = luma[toId];
+				j.lumaW = w;
+				j.lumaH = h;
+				j.lumaStep = s;
+				return j;
+			}
+			// The WARP adapter's LUID (IDXGIDevice of the WARP device).
+			bool Luid(uint32_t* low, int32_t* high, std::string* name) const
+			{
+				Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+				Microsoft::WRL::ComPtr<IDXGIAdapter> ad;
+				DXGI_ADAPTER_DESC desc = {};
+				if (FAILED(dev.As(&dxgi)) || FAILED(dxgi->GetAdapter(ad.GetAddressOf())) || FAILED(ad->GetDesc(&desc)))
+					return false;
+				*low = desc.AdapterLuid.LowPart;
+				*high = desc.AdapterLuid.HighPart;
+				name->clear();
+				for (const wchar_t* p = desc.Description; *p; ++p)
+					*name += (*p < 128) ? static_cast<char>(*p) : '?';
+				return true;
+			}
+		};
 	}
 
 	TEST_CLASS(CameraPhotometricWiringTests)
@@ -1038,68 +1100,6 @@ namespace VideoProcessorTest
 			warpCtx->ClearState();
 			warpCtx->Flush();
 		}
-
-		// R-H2 / R-M4 (restored from r2/fix-camera 1757b900c; camera fix review 2026-11-28): the shared WARP rig of the GPU worker
-		// tests below.
-		struct GpuRig
-		{
-			Microsoft::WRL::ComPtr<ID3D11Device> dev;
-			Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
-			int w = 0, h = 0;
-			double s = 4.0, trueTx = 10.0, bias = 0.6;
-			std::shared_ptr<const std::vector<uint8_t>> luma[6];
-			GpuRig()
-			{
-				const D3D_FEATURE_LEVEL levels[2] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-				HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
-					dev.GetAddressOf(), nullptr, ctx.GetAddressOf());
-				if (FAILED(hr))
-					hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels + 1, 1, D3D11_SDK_VERSION,
-						dev.GetAddressOf(), nullptr, ctx.GetAddressOf());
-				Assert::IsTrue(SUCCEEDED(hr) && dev != nullptr && ctx != nullptr, L"WARP D3D11 device required");
-				const Frame uhd{ 3840, 2160 };
-				w = static_cast<int>(uhd.frameW / s);
-				h = static_cast<int>(uhd.frameH / s);
-				const std::vector<R3Scenes::Wave> waves = R3Scenes::MakeWaves(29, s, 90.0);
-				for (int i = 0; i < 6; ++i)
-				{
-					const std::vector<R3Scenes::Layer> layer(1, R3Scenes::Shifted(waves, trueTx * i, 0.0));
-					const uint64_t dither = static_cast<uint64_t>(10 + i);
-					luma[i] = std::make_shared<const std::vector<uint8_t>>(R3Scenes::To8(R3Scenes::RenderD(w, h, s, layer, 1.0, 0.0, dither, 1.0)));
-				}
-			}
-			CameraLink::CameraFitJob Job(uint64_t seq, uint64_t fromId, uint64_t toId) const
-			{
-				CameraLink::CameraFitJob j = CameraLinkTest::PanJob(seq, trueTx + bias);
-				auto f = std::make_shared<CameraLink::FieldCopy>(*j.field);
-				f->pairFrom = fromId;
-				f->pairTo = toId;
-				f->haveP2 = true;
-				f->p2Epoch = 1;
-				j.field = std::move(f);
-				j.lumaFrom = luma[fromId];
-				j.lumaTo = luma[toId];
-				j.lumaW = w;
-				j.lumaH = h;
-				j.lumaStep = s;
-				return j;
-			}
-			// The WARP adapter's LUID (IDXGIDevice of the WARP device).
-			bool Luid(uint32_t* low, int32_t* high, std::string* name) const
-			{
-				Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
-				Microsoft::WRL::ComPtr<IDXGIAdapter> ad;
-				DXGI_ADAPTER_DESC desc = {};
-				if (FAILED(dev.As(&dxgi)) || FAILED(dxgi->GetAdapter(ad.GetAddressOf())) || FAILED(ad->GetDesc(&desc)))
-					return false;
-				*low = desc.AdapterLuid.LowPart;
-				*high = desc.AdapterLuid.HighPart;
-				name->clear();
-				for (const wchar_t* p = desc.Description; *p; ++p)
-					*name += (*p < 128) ? static_cast<char>(*p) : '?';
-				return true;
-			}
-		};
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(ALateGpuRefineIsSkippedVisiblyAndNeverQueuesASecondJob)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")

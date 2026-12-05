@@ -13,6 +13,7 @@
 // 64x36 clutter-hotspot auto-mask, session appearance prior, Dormant/Active scheduler, OverloadArbiter
 // budget shedding, and default-OFF / OriginalPathway zero-work invariance.
 #include <VP-V/modules/motion/estimation/fast_objects/tests/FastObjectSynthScenes.h>
+#include <VP-V/modules/motion/estimation/fast_objects/FastObjectSettings.h>
 
 #include <cmath>
 #include <memory>
@@ -4324,7 +4325,8 @@ namespace VideoProcessorTest
 
 		// =========================================================================
 		// LS-MO-CONS item 7 (FC #10, Gemini D6): the dormant storm ceiling is a tracker setting
-		// (FastObjects::Config::stormCeiling, default = today's kMaxDormantScoutClusters / 2 = 4; the VP-V key rides the wiring item)
+		// (FastObjects::Config::stormCeiling, default = today's kMaxDormantScoutClusters / 2 = 4), set from the VP-V key
+		// fast_object_storm_ceiling on VP-V's own Config page (owner ruling R3; key test in RendererHarnessSettingsCpuTests)
 		// and every suppression is counted
 		// (Diagnostics::stormSuppressed), never silent.
 		// Scene: Dormant (3 quiet frames, dormantIdleFrames = 3 as tests (a)-(c)), then N static strong compact specks
@@ -4552,6 +4554,109 @@ namespace VideoProcessorTest
 								(L"alternating-shift P7 clutter stays asleep" + tag).c_str());
 					}
 				}
+		}
+		// =========================================================================
+		// LS-MO-CONS item 7 (FC #10, owner ruling R3): the VP-V key reaches the tracker and the counter is visible.
+		// Contract (integrator, blue e70c43984 / b194f0ed1):
+		//  - FastObjects::ConfigFromSettings(const VpvRenderer::Fields&) (FastObjectSettings.h) starts from Config defaults
+		//    and sets stormCeiling = clamp(fast_object_storm_ceiling, 1, kMaxBlobs); the key's range is [1, kMaxBlobs = 32].
+		//  - Diagnostics::StatusLine() shows ", storm: N vetoes" only when stormSuppressed = N > 0.
+		// Base: neither exists (C3861 / C2039: red).
+		// =========================================================================
+		static const wchar_t* FirstConfigDifference(const FastObjects::Config& a, const FastObjects::Config& b)
+		{
+				if (!(a.enabled == b.enabled)) return L"enabled";
+				if (!(a.originalPathway == b.originalPathway)) return L"originalPathway";
+				if (!(a.enableChromaResidual == b.enableChromaResidual)) return L"enableChromaResidual";
+				if (!(a.enableDormantScheduler == b.enableDormantScheduler)) return L"enableDormantScheduler";
+				if (!(a.enableHotspotAutoMask == b.enableHotspotAutoMask)) return L"enableHotspotAutoMask";
+				if (!(a.enableSessionPrior == b.enableSessionPrior)) return L"enableSessionPrior";
+				if (!(a.enablePerspectiveDepth == b.enablePerspectiveDepth)) return L"enablePerspectiveDepth";
+				if (!(a.enableMaskedRefine == b.enableMaskedRefine)) return L"enableMaskedRefine";
+				if (!(a.enableAreaScaledClutterCap == b.enableAreaScaledClutterCap)) return L"enableAreaScaledClutterCap";
+				if (!(a.enableSteadyMadReuse == b.enableSteadyMadReuse)) return L"enableSteadyMadReuse";
+				if (!(a.evaluationCameraStandIn == b.evaluationCameraStandIn)) return L"evaluationCameraStandIn";
+				if (!(a.evaluationNoiseStandIn == b.evaluationNoiseStandIn)) return L"evaluationNoiseStandIn";
+				if (!(a.enableFastTwoFrameBirth == b.enableFastTwoFrameBirth)) return L"enableFastTwoFrameBirth";
+				if (!(a.enableTileOnlyActiveGpu == b.enableTileOnlyActiveGpu)) return L"enableTileOnlyActiveGpu";
+				if (!(a.enableDormantP7Scout == b.enableDormantP7Scout)) return L"enableDormantP7Scout";
+				if (!(a.enableLargeBallNvofGate == b.enableLargeBallNvofGate)) return L"enableLargeBallNvofGate";
+				if (!(a.enableP8NvofSplit == b.enableP8NvofSplit)) return L"enableP8NvofSplit";
+				if (!(a.enableEpipolarParallaxFilter == b.enableEpipolarParallaxFilter)) return L"enableEpipolarParallaxFilter";
+				if (!(a.enableAssociationTemplateCheck == b.enableAssociationTemplateCheck)) return L"enableAssociationTemplateCheck";
+				if (!(a.enableConfirmedPolarityRelax == b.enableConfirmedPolarityRelax)) return L"enableConfirmedPolarityRelax";
+				if (!(a.maxTracks == b.maxTracks)) return L"maxTracks";
+				if (!(a.maxActiveCells == b.maxActiveCells)) return L"maxActiveCells";
+				if (!(a.activeTileCap == b.activeTileCap)) return L"activeTileCap";
+				if (!(a.dormantIdleFrames == b.dormantIdleFrames)) return L"dormantIdleFrames";
+				if (!(a.dormantIdleSec == b.dormantIdleSec)) return L"dormantIdleSec";
+				if (!(a.dormantHeartbeatFrames == b.dormantHeartbeatFrames)) return L"dormantHeartbeatFrames";
+				if (!(a.dormantHeartbeatSec == b.dormantHeartbeatSec)) return L"dormantHeartbeatSec";
+				if (!(a.dormantSkipAlternateFrames == b.dormantSkipAlternateFrames)) return L"dormantSkipAlternateFrames";
+				if (!(a.seedSigma == b.seedSigma)) return L"seedSigma";
+				if (!(a.growSigma == b.growSigma)) return L"growSigma";
+				if (!(a.lumaFullScale == b.lumaFullScale)) return L"lumaFullScale";
+				if (!(a.lumaBitDepth == b.lumaBitDepth)) return L"lumaBitDepth";
+				if (!(a.quantizationStepOverride == b.quantizationStepOverride)) return L"quantizationStepOverride";
+				if (!(a.minBlobAreaHalfPx == b.minBlobAreaHalfPx)) return L"minBlobAreaHalfPx";
+				if (!(a.maxMinorAxisFrac == b.maxMinorAxisFrac)) return L"maxMinorAxisFrac";
+				if (!(a.maxSpeedWidthFracPerSec == b.maxSpeedWidthFracPerSec)) return L"maxSpeedWidthFracPerSec";
+				if (!(a.coastMaxSec == b.coastMaxSec)) return L"coastMaxSec";
+				if (!(a.hotspotDecaySec == b.hotspotDecaySec)) return L"hotspotDecaySec";
+				if (!(a.minConfidence == b.minConfidence)) return L"minConfidence";
+			return nullptr;
+		}
+
+		TEST_METHOD(StormCeilingSettingMapsIntoTheTrackerConfigClamped)
+		{
+			using namespace FastObjects;
+			const Config defaults;
+			Assert::AreEqual(static_cast<uint32_t>(FastObjectTracker::kMaxDormantScoutClusters / 2u),
+				static_cast<uint32_t>(defaults.stormCeiling), L"the tracker default is today's literal kMaxDormantScoutClusters / 2 = 4");
+			VpvRenderer::Fields fields;
+			using Setting = decltype(fields.fastObjectStormCeiling);
+			const Config fromDefault = ConfigFromSettings(fields);
+			Assert::AreEqual(4u, static_cast<uint32_t>(fromDefault.stormCeiling), L"default setting 4 -> stormCeiling 4");
+			struct Row { int setting; uint32_t want; const wchar_t* what; };
+			const Row rows[] = {
+				{ 6, 6u, L"6 -> 6 (inside [1, kMaxBlobs])" },
+				{ 1, 1u, L"1 -> 1 (lower end)" },
+				{ static_cast<int>(kMaxBlobs), kMaxBlobs, L"kMaxBlobs -> kMaxBlobs (upper end)" },
+				{ 0, 1u, L"0 -> 1 (clamped up)" },
+				{ static_cast<int>(kMaxBlobs) + 1, kMaxBlobs, L"kMaxBlobs + 1 -> kMaxBlobs (clamped down)" } };
+			for (const Row& r : rows)
+			{
+				fields.fastObjectStormCeiling = static_cast<Setting>(r.setting);
+				const Config c = ConfigFromSettings(fields);
+				Assert::AreEqual(r.want, static_cast<uint32_t>(c.stormCeiling), r.what);
+				// Negative control: the mapping sets the ceiling only; every other tracker field keeps its default.
+				const wchar_t* other = FirstConfigDifference(c, defaults);
+				Assert::IsNull(other, (std::wstring(L"field changed by the mapping: ") + (other ? other : L"")).c_str());
+			}
+		}
+
+		TEST_METHOD(StormVetoesShowInTheStatusLineOnlyWhenCounted)
+		{
+			using namespace FastObjects;
+			Diagnostics quiet;
+			quiet.blobCount = 3u;
+			quiet.stormSuppressed = 0u;
+			const std::string base = quiet.StatusLine();
+			Assert::IsTrue(base.find("storm") == std::string::npos, L"no storm text while nothing was vetoed");
+			Diagnostics untouched;
+			untouched.blobCount = 3u;
+			Assert::AreEqual(base, untouched.StatusLine(), L"negative control: a zero counter is today's line");
+			for (const uint32_t n : { 3u, 12u })
+			{
+				Diagnostics d = quiet;
+				d.stormSuppressed = n;
+				const std::string line = d.StatusLine();
+				const std::string part = ", storm: " + std::to_string(n) + " vetoes";
+				const size_t at = line.find(part);
+				Assert::IsTrue(at != std::string::npos, std::wstring(line.begin(), line.end()).c_str());
+				// Only the storm part is added: removing it gives the line without vetoes.
+				Assert::AreEqual(base, line.substr(0, at) + line.substr(at + part.size()), L"the rest of the line is unchanged");
+			}
 		}
 	};
 }

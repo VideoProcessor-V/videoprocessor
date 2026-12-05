@@ -3409,6 +3409,7 @@ namespace TextureRestoreBandFromBaseNs
 				}
 
 			VpSkeleton::SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const uint64_t kSeq = 60u;
 			VpSkeleton::OwnerFill p13Cpu;
 			p13Cpu.frameScoped = true;
@@ -3455,6 +3456,7 @@ namespace TextureRestoreBandFromBaseNs
 
 			// Negative controls for AcquireFineCpuBand: memo=nullptr, seq=0, unregistered memo visibly report fallback.
 			VpSkeleton::SkeletonMemo emptyMemo;
+			emptyMemo.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			const TextureRestore::CpuBandResult fineNull = TextureRestore::AcquireFineCpuBand(fullPlane, W, H, 1.0, nullptr, kSeq);
 			const TextureRestore::CpuBandResult fineUnkeyed = TextureRestore::AcquireFineCpuBand(fullPlane, W, H, 1.0, &memo, 0u);
 			const TextureRestore::CpuBandResult fineUnreg = TextureRestore::AcquireFineCpuBand(fullPlane, W, H, 1.0, &emptyMemo, kSeq);
@@ -3606,7 +3608,7 @@ namespace TextureRestorePtdE4Ns
 				double worstDev = 0.0;
 				int changedFrames = 0;
 				std::string worstText;
-				double minLoud = 1e9;
+				VpvTestSupport::GrainVisibility::SdrPqVisibilityGate visGate;
 				double maxBound = 0.0;
 				double maxOut = 0.0;
 				std::string boundText;
@@ -3688,31 +3690,37 @@ namespace TextureRestorePtdE4Ns
 					}
 					const std::vector<double> l0 = VpvTestSupport::GrainGainProjection::Crop(loud, r0);
 					const std::vector<double> b0 = VpvTestSupport::GrainGainProjection::Crop(bound, r0);
-					for (Transfer tr : { Transfer::SdrBt1886_100, Transfer::PqHdr1000 })
+					const double dists[2][2] = { { kUhdLines, kUhdHeights }, { kHdLines, kHdHeights } };
+					for (int di = 0; di < 2; ++di)
 					{
-						const double dists[2][2] = { { kUhdLines, kUhdHeights }, { kHdLines, kHdHeights } };
-						for (const auto& dd : dists)
+						const double* dd = dists[di];
+						const DualTransferResult vOut = PooledDeltaEBoth(a, s0, cw, chh, dd[0], dd[1]);
+						const DualTransferResult vLoud = PooledDeltaEBoth(l0, s0, cw, chh, dd[0], dd[1]);
+						const DualTransferResult vBound = PooledDeltaEBoth(b0, s0, cw, chh, dd[0], dd[1]);
+						for (Transfer tr : { Transfer::SdrBt1886_100, Transfer::PqHdr1000 })
 						{
-							const VisibilityResult vOut = PooledDeltaE(a, s0, cw, chh, tr, dd[0], dd[1]);
-							const VisibilityResult vLoud = PooledDeltaE(l0, s0, cw, chh, tr, dd[0], dd[1]);
-							const VisibilityResult vBound = PooledDeltaE(b0, s0, cw, chh, tr, dd[0], dd[1]);
+							const bool sdr = tr == Transfer::SdrBt1886_100;
+							const VisibilityResult& o = sdr ? vOut.sdr : vOut.pq;
+							const VisibilityResult& lo = sdr ? vLoud.sdr : vLoud.pq;
+							const VisibilityResult& bo = sdr ? vBound.sdr : vBound.pq;
 							char vt[256];
 							snprintf(vt, sizeof(vt), "E4 TR %s %.0f lines @%.1fH frame %d: p99 dE ITP out %.4f, +10%% grain %.4f, +50%% grain %.4f",
-								TransferName(tr), dd[0], dd[1], t, vOut.p99, vBound.p99, vLoud.p99);
+								TransferName(tr), dd[0], dd[1], t, o.p99, bo.p99, lo.p99);
 							Logger::WriteMessage(vt);
-							if (vLoud.p99 < minLoud)
-								minLoud = vLoud.p99;
-							if (vBound.p99 > maxBound)
+							if (bo.p99 > maxBound)
 							{
-								maxBound = vBound.p99;
+								maxBound = bo.p99;
 								boundText = vt;
 							}
-							if (vOut.p99 > maxOut)
+							if (o.p99 > maxOut)
 							{
-								maxOut = vOut.p99;
+								maxOut = o.p99;
 								outText = vt;
 							}
 						}
+						char where[64];
+						snprintf(where, sizeof(where), "%.0f lines @%.1fH frame %d", dd[0], dd[1], t);
+						visGate.Add(di, where, vOut, vLoud, &vBound);
 					}
 				}
 				// Engagement (fail closed): the stage really ran and changed at least one grainy frame.
@@ -3725,14 +3733,22 @@ namespace TextureRestorePtdE4Ns
 				Logger::WriteMessage(ct);
 				// Lag-1: the output grain is not smoothed over time (3-sigma sampling bound of a correlation estimate, 1/sqrt(n)).
 				Assert::IsTrue(corrOut <= corrIn + 3.0 / std::sqrt(nTile), Wide(ct).c_str());
-				if (!(minLoud >= VpvTestSupport::GrainVisibility::kOneJndDeltaEItp))
-					Assert::Fail(L"E4 visibility measurement is NON-DISCRIMINATING (1.5x grain below 1 JND): no pass claimed");
+				// Train review R3 s9: PQ must discriminate at both distances; the SDR 1.5x control is informational only.
+				Logger::WriteMessage(visGate.SdrControlInfo("E4 TR").c_str());
+				const std::string discFail = visGate.DiscriminationFailure("E4 TR");
+				if (!discFail.empty())
+					Assert::Fail(Wide(discFail).c_str());
 				// The defect: grain amplitude after / source within the owner's +/-10 % (+ 3 se projection noise).
 				Assert::IsTrue(worstDev <= kOwnerGrainGainBound, Wide("E4 grain gain outside +/-10 %: " + worstText).c_str());
 				// Owner rule: the bounded deviation is invisible (calibration: the +10 % bound itself; then the output).
 				Assert::IsTrue(maxBound < VpvTestSupport::GrainVisibility::kOneJndDeltaEItp,
 					Wide("E4: the owner +10% grain bound is visible: " + boundText).c_str());
 				Assert::IsTrue(maxOut < VpvTestSupport::GrainVisibility::kOneJndDeltaEItp, Wide("E4: output grain change visible: " + outText).c_str());
+				// R3 s9 asserts 2 and 3: the PQ leg stands for SDR only if SDR dE <= PQ dE everywhere and SDR's own p99 < 1 JND.
+				const std::string domFail = visGate.DominanceFailure("E4 TR");
+				Assert::IsTrue(domFail.empty(), Wide(domFail).c_str());
+				const std::string sdrFail = visGate.SdrBoundFailure("E4 TR");
+				Assert::IsTrue(sdrFail.empty(), Wide(sdrFail).c_str());
 				module.Release(gpu);
 			}
 		}

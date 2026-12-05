@@ -183,7 +183,21 @@ namespace SourceIdentity
 			explicit DescaleVerifier(const VerifierSettings& s = VerifierSettings()) : s_(s), taps_(TapEntriesFor(s.cacheBytes)) {}
 
 			const VerifierSettings& Settings() const { return s_; }
-			void ClearCache() { cache_.clear(); lru_.clear(); cacheBytes_ = 0; memo_.clear(); memoBytes_ = 0; hdrWs_.Reset(); gnZ_.clear(); gnV_.clear(); gnDz_.clear(); gnPred_.clear(); gnProj_.clear(); gnDw_.clear(); }
+			void ClearCache()
+			{
+				cache_.clear();
+				lru_.clear();
+				cacheBytes_ = 0;
+				memo_.clear();
+				memoBytes_ = 0;
+				hdrWs_.Reset();
+				gnZ_.clear();
+				gnV_.clear();
+				gnDz_.clear();
+				gnPred_.clear();
+				gnProj_.clear();
+				gnDw_.clear();
+			}
 			size_t CachedOperators() const { return cache_.size(); }
 			// Heap bytes of everything this verifier keeps for speed: operators + tap memo + (during a call) the kept solves. After every
 			// Evaluate this is <= cacheBytes (unless ONE operator alone is larger than the budget); the tap memo survives ClearCache.

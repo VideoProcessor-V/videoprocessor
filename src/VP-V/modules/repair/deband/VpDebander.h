@@ -1,3 +1,5 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
 #include <VP-V/modules/repair/RepairStackOrder.h>
@@ -120,6 +122,9 @@ namespace VpDebander
 		unsigned long long JndHits() const;
 		unsigned long long JndFallbacks() const;
 		const std::string& LastJndFallback() const;
+		// M3: non-empty when the last frame read the shared P11 / P12 CROP products of the active picture (the success line).
+		const std::string& LastCropProductNote() const;
+		bool LastCropBandsMissing() const;   // the crop product has no grain-split bands (engages product.debander.crop)
 		unsigned long long EdgeMapHits() const;
 		unsigned long long EdgeMapFallbacks() const;
 		const std::string& LastEdgeMapFallback() const;
@@ -142,7 +147,8 @@ namespace VpDebander
 		bool prevValid = false;                  // weight[1 - curIndex] = weightSequence - 1's
 		uint64_t weightSequence = 0;
 		int weightW[PL_MAX_PLANES] = {}, weightH[PL_MAX_PLANES] = {};
-		std::string error, lastFailureError, lastBandMemoFallback, lastGrainGuardFallback, lastJndFallback, lastEdgeMapFallback, headerScratch;
+		std::string error, lastFailureError, lastBandMemoFallback, lastGrainGuardFallback, lastJndFallback, lastCropNote, lastEdgeMapFallback, headerScratch;
+		bool lastCropBandsMissing = false;
 		std::string cachedBandWeights[PL_MAX_PLANES];
 		std::vector<pl_shader_desc> descScratch;
 		double cachedBandScale[PL_MAX_PLANES] = { -1.0, -1.0, -1.0, -1.0 };
