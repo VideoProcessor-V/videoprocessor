@@ -47,8 +47,10 @@
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Shaders.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2StandIns.h>
+#include "TdV2ChromaFp32ParityBound.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -68,6 +70,7 @@ namespace TdV2GpuWarpNs
 {
 	using namespace TdV2;
 	using namespace TdV2::Gpu;
+	using namespace TdV2ChromaParity;   // P-TD2: OD-26 derived chroma FP32 parity bound (TdV2ChromaFp32ParityBound.h)
 
 	constexpr double kPi = 3.14159265358979323846;
 	constexpr double kGpuCpuParityTol = 1e-3; // 1e-3 of a 10-bit code (plan s3.2 TD-S5)
@@ -284,6 +287,73 @@ namespace TdV2GpuWarpNs
 			}
 		}
 		return n > 0 ? (sumSq / static_cast<double>(n)) : 0.0;
+	}
+
+	using CellWeightArr = std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3>;
+
+	// P-TD2 D2-lean: per luma cell, mean square of (cur - master) over the coded pixels whose sited luma position falls in
+	// that cell (the fixture's KNOWN current-frame error variance sigma_cur^2).
+	static std::vector<double> CellMeanSquareError(const TdV2Plane& cur, const TdV2Plane& master, const SitingSpec& siting,
+	                                               int subX, int subY, int cellPx, int cw, int ch)
+	{
+		const size_t nCells = static_cast<size_t>(cw) * static_cast<size_t>(ch);
+		std::vector<double> sum(nCells, 0.0);
+		std::vector<double> cnt(nCells, 0.0);
+		for (int cy = 0; cy < cur.h; ++cy)
+		{
+			const double ly = siting.CodedToLumaY(static_cast<double>(cy), subY);
+			const int mcy = (std::max)(0, (std::min)(ch - 1, static_cast<int>(std::floor(ly)) / cellPx));
+			for (int cx = 0; cx < cur.w; ++cx)
+			{
+				const double lx = siting.CodedToLumaX(static_cast<double>(cx), subX);
+				const int mcx = (std::max)(0, (std::min)(cw - 1, static_cast<int>(std::floor(lx)) / cellPx));
+				const size_t ci = static_cast<size_t>(mcy) * static_cast<size_t>(cw) + static_cast<size_t>(mcx);
+				const double d = cur.at(cx, cy) - master.at(cx, cy);
+				sum[ci] += d * d;
+				cnt[ci] += 1.0;
+			}
+		}
+		for (size_t i = 0; i < nCells; ++i)
+			sum[i] = cnt[i] > 0.0 ? sum[i] / cnt[i] : 0.0;
+		return sum;
+	}
+
+	// P-TD2 D2-lean (ptd-spec C3 item 2): predicted MSE excess of weight set A over weight set B from the known error
+	// model, per band b and cell: MSE(w) = (1 - sum_k w_k)^2 sigma_cur^2 + sum_k w_k^2 sigma_ref^2 (independent zero-mean
+	// errors). Returns max over bands of mean_cells(MSE(wA) - MSE(wB)); non-finite or negative weights count as 0, as the
+	// engines do. Identical weight arrays give exactly 0.
+	static double PredictedWeightModelExcess(const CellWeightArr& wA, const CellWeightArr& wB, int activeK, int cw, int ch,
+	                                         const std::vector<double>& curErrVar, double refErrVar)
+	{
+		const size_t nCells = static_cast<size_t>(cw) * static_cast<size_t>(ch);
+		auto wAt = [&](const CellWeightArr& w, int b, int k, size_t ci) -> double
+		{
+			const std::vector<double>& v = w[static_cast<size_t>(b)][static_cast<size_t>(k)];
+			if (ci >= v.size())
+				return 0.0;
+			return (std::isfinite(v[ci]) && v[ci] > 0.0) ? v[ci] : 0.0;
+		};
+		auto cellMse = [&](const CellWeightArr& w, int b, size_t ci) -> double
+		{
+			double sumW = 0.0;
+			double refPart = 0.0;
+			for (int k = 0; k < activeK; ++k)
+			{
+				const double wk = wAt(w, b, k, ci);
+				sumW += wk;
+				refPart += wk * wk * refErrVar;
+			}
+			return (1.0 - sumW) * (1.0 - sumW) * curErrVar[ci] + refPart;
+		};
+		double worst = -std::numeric_limits<double>::infinity();
+		for (int b = 0; b < 3; ++b)
+		{
+			double acc = 0.0;
+			for (size_t ci = 0; ci < nCells; ++ci)
+				acc += cellMse(wA, b, ci) - cellMse(wB, b, ci);
+			worst = (std::max)(worst, acc / static_cast<double>(nCells));
+		}
+		return worst;
 	}
 
 	static double MaxAbsPlane(const TdV2Plane& a, const ActiveRect& r)
@@ -7175,7 +7245,10 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				const int cH = lumaH / 2;      // 48
 				const ActiveRect fullLuma = ActiveRect::Full(lumaW, lumaH);
 				// TopLeftType2 maps 4:2:0 coded (cx, cy) -> exact integer luma (2*cx, 2*cy), so 0-motion DPB
-				// anchor canvas sampling on CPU matches GPU coded-grid chromaAnchorUvTex_ 1:1 at K = 3!
+				// anchor canvas sampling on CPU matches GPU coded-grid chromaAnchorUvTex_ 1:1 at K = 3. This holds (P6 tests
+				// writer, TdV2P6OracleTests.cpp test 1). The K=3 CPU/GPU difference the skip sites below used to excuse was the
+				// CPU-only CHR-HIGH-4 anchor held-out veto (TdV2Chroma.cpp), added to the GPU by P-TD2 D1; K=3 parity is now
+				// asserted at the OD-26 derived bound.
 				const SitingSpec siting = SitingSpec::TopLeftType2();
 				const double panX = 1.0;
 				const double panY = -0.5;
@@ -7246,7 +7319,15 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				ChromaEngineGuard sharedChromaGuard(ctx.gpu, MakePreset(Preset::Reference, Mode::On));
 				GpuEngineGuard sharedLumaForChroma(ctx.gpu, MakePreset(Preset::Reference, Mode::On));
 				constexpr double kChromaParityTol = 2e-3;
-				constexpr double kLeanReuseParityTol = 5e-3;
+				// P-TD C3 item 3 / P-TD2 D2-tol: the underived 5e-3 lean parity literal is replaced by the OD-26 derived FP32
+				// bound (DerivedChromaFp32ParityBound above) on this fixture's value range, 4:2:0 coded (cSub 2 x 2), at the
+				// run's K and pooling config. OD-26 quotes ~4.0e-3 codes for 4:2:0, i.e. a tightening of the old 5e-3.
+				// Negative control (Rule 14): a CPU lean run with the prev reference shifted by 100 x bound must leave the bar.
+				const ChromaPlaneStats leanFixtureStats = ChromaStatsOf({ &curCb, &curCr, &prevCb, &prevCr, &nextCb, &nextCr, &ancCb, &ancCr });
+				auto leanReuseParityTol = [&](int k, const Config& cfgK) -> double
+				{
+					return DerivedChromaFp32ParityBound(k, leanFixtureStats, ChromaPooledCellSamples(cfgK, 2, 2));
+				};
 
 				OwnedTex tRecUv(ctx.gpu), tCleanUv(ctx.gpu), tPrevUv(ctx.gpu), tNextUv(ctx.gpu), tAncUv(ctx.gpu);
 				OwnedTex tOutCodedDelta(ctx.gpu), tOutDelivUv(ctx.gpu);
@@ -7412,9 +7493,18 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 						}
 						else
 						{
-							// K=3 GPU uses coded-grid DPB anchor while CPU uses 4:4:4 splatted anchor canvas;
-							// verify K=3 specialized shader compiles/runs cleanly, stays finite, and genuinely
-							// shifts output vs K=2 (non-vacuous TD_REF_K > 2 slot-2 contribution).
+							// P-TD2 D1: the former skip reason ("GPU coded-grid anchor vs CPU 4:4:4 canvas") was wrong. With
+							// TopLeftType2 the canvas reproduces the coded anchor 1:1 at zero motion (P6 tests writer,
+							// TdV2P6OracleTests.cpp test 1); the real K=3 difference was the CPU-only CHR-HIGH-4 anchor held-out
+							// veto (TdV2Chroma.cpp mid-band NCC + coarse mean test), which blue D1 adds to the GPU. K=3 parity is
+							// now asserted at the OD-26 derived bound for K=3 (RED until blue D1 lands, when this anchor trips the
+							// veto in any cell). Kept: finite output and a non-vacuous slot-2 shift vs K=2.
+							const ChromaPlaneStats k3Stats = ChromaStatsOf({ &noisyRecCb, &curCb, &curCr, &prevCb, &prevCr,
+								&nextCb, &nextCr, &ancCb, &ancCr });
+							const double k3Tol = DerivedChromaFp32ParityBound(3, k3Stats, ChromaPooledCellSamples(cCfg, 2, 2));
+							Assert::IsTrue(MaxAbsDiffFull(gOutCb, cpuRes.outputCb) <= k3Tol && MaxAbsDiffFull(gOutCr, cpuRes.outputCr) <= k3Tol,
+								FormatMsg("Chroma reuseOFF K=3 |GPU-CPU| Cb=%.6f Cr=%.6f > derived K=3 bound %.6f",
+									MaxAbsDiffFull(gOutCb, cpuRes.outputCb), MaxAbsDiffFull(gOutCr, cpuRes.outputCr), k3Tol).c_str());
 							AssertAllFinitePlane(gOutCb, L"Chroma reuseOFF K=3 outputCb non-finite");
 							AssertAllFinitePlane(gOutCr, L"Chroma reuseOFF K=3 outputCr non-finite");
 							const TdV2Plane& k2Cb = smoothL4 ? k2OffSmoothCb : k2OffNoSmoothCb;
@@ -7595,8 +7685,13 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 					}
 					else
 					{
-						// K=3 GPU uses coded-grid 4:2:0 DPB anchor while CPU uses 4:4:4 splatted anchor canvas
-						// (matching reuseOFF above); verify finite + activeRefCount == 3 + non-vacuous slot-2 shift vs K=2.
+						// P-TD2 D1 (see the reuseOFF K=3 branch above): the canvas/coded-grid skip reason was wrong; the K=3
+						// difference was the CPU-only CHR-HIGH-4 veto. Parity at the OD-26 derived K=3 bound (RED until blue D1).
+						const double k3Tol = leanReuseParityTol(3, baseCfg);
+						Assert::IsTrue(MaxAbsDiffFull(nonLeanOutCb, cpuReuseRes.outputCb) <= k3Tol &&
+						               MaxAbsDiffFull(nonLeanOutCr, cpuReuseRes.outputCr) <= k3Tol,
+							FormatMsg("Chroma non-lean reuse K=3 |GPU-CPU| Cb=%.6f Cr=%.6f > derived K=3 bound %.6f",
+								MaxAbsDiffFull(nonLeanOutCb, cpuReuseRes.outputCb), MaxAbsDiffFull(nonLeanOutCr, cpuReuseRes.outputCr), k3Tol).c_str());
 						AssertAllFinitePlane(nonLeanOutCb, L"Chroma non-lean reuseLumaWeights K=3 outputCb non-finite");
 						AssertAllFinitePlane(nonLeanOutCr, L"Chroma non-lean reuseLumaWeights K=3 outputCr non-finite");
 						Assert::IsTrue(MaxAbsDiffFull(nonLeanOutCb, k2NonLeanCb) > 1e-3 || MaxAbsDiffFull(nonLeanOutCr, k2NonLeanCr) > 1e-3,
@@ -7604,7 +7699,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 					}
 
 					// (b) Lean reuseLumaWeights = ON (TD_CH_REUSE_LUMA == 1, TD_CH_LEAN_REUSE == 1) on SAME sharedChromaGuard!
-					// Audit A-1 / B-1: verify exact <= 5e-3 GPU-vs-CPU parity WITH enablePerCornerHuber = true against
+					// Audit A-1 / B-1: verify GPU-vs-CPU parity (derived OD-26 bound) WITH enablePerCornerHuber = true against
 					// CPU SC-12 lumaCellDiagC oracle (including explicit wSlot != k slot remapping at K=2 and K=3 Carry shift).
 					Config leanCfg = baseCfg;
 					leanCfg.enableLeanChromaLumaReuse = true;
@@ -7642,14 +7737,31 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 					AssertAllFinitePlane(leanOutCb, L"Lean reuse outCb non-finite");
 					AssertAllFinitePlane(leanOutCr, L"Lean reuse outCr non-finite");
 
+					const double leanTol = leanReuseParityTol(refK, leanCfg);
 					if (refK <= 2)
 					{
-						Assert::IsTrue(MaxAbsDiffFull(leanOutCb, cpuLeanRes.outputCb) <= kLeanReuseParityTol,
-							FormatMsg("Lean reuse (Huber=ON) K=%.0f outCb |GPU-CPU|=%.6f > 5e-3",
-								static_cast<double>(refK), MaxAbsDiffFull(leanOutCb, cpuLeanRes.outputCb)).c_str());
-						Assert::IsTrue(MaxAbsDiffFull(leanOutCr, cpuLeanRes.outputCr) <= kLeanReuseParityTol,
-							FormatMsg("Lean reuse (Huber=ON) K=%.0f outCr |GPU-CPU|=%.6f > 5e-3",
-								static_cast<double>(refK), MaxAbsDiffFull(leanOutCr, cpuLeanRes.outputCr)).c_str());
+						Assert::IsTrue(MaxAbsDiffFull(leanOutCb, cpuLeanRes.outputCb) <= leanTol,
+							FormatMsg("Lean reuse (Huber=ON) K=%.0f outCb |GPU-CPU|=%.6f > derived %.6f",
+								static_cast<double>(refK), MaxAbsDiffFull(leanOutCb, cpuLeanRes.outputCb), leanTol).c_str());
+						Assert::IsTrue(MaxAbsDiffFull(leanOutCr, cpuLeanRes.outputCr) <= leanTol,
+							FormatMsg("Lean reuse (Huber=ON) K=%.0f outCr |GPU-CPU|=%.6f > derived %.6f",
+								static_cast<double>(refK), MaxAbsDiffFull(leanOutCr, cpuLeanRes.outputCr), leanTol).c_str());
+						// D2-tol negative control: the same CPU lean engine fed a prev reference shifted by s = 100 x bound.
+						// A constant shift moves only the L band (M = G_fine - G_base and H = x - G_fine cancel constants), so
+						// the CPU output moves by w_L,prev * s per cell; with s^2 far below the lean Huber knee (9 diagC) the
+						// taper stays 1, and any cell with w_L,prev > 1 % leaves the bar. Proves the bar sees a real change.
+						const double tolShift = 100.0 * leanTol;
+						TdV2Plane prevCbShift = prevCb;
+						for (double& v : prevCbShift.v)
+							v += tolShift;
+						ChromaProcessInput cInShift = cInLean;
+						cInShift.seq = static_cast<uint64_t>(2235 + refK);
+						cInShift.prevPeak = { &prevCbShift, &prevCr, &prevMf, false };
+						TdV2ChromaEngine cpuChShift(leanCfg);
+						const ChromaProcessResult cpuShiftRes = cpuChShift.ProcessFrame(cInShift, nullptr);
+						Assert::IsTrue(MaxAbsDiffFull(leanOutCb, cpuShiftRes.outputCb) > leanTol,
+							FormatMsg("D2-tol negative control K=%.0f: shifted-prev CPU |GPU-CPU| Cb=%.6f must exceed %.6f",
+								static_cast<double>(refK), MaxAbsDiffFull(leanOutCb, cpuShiftRes.outputCb), leanTol).c_str());
 						if (refK == 2)
 						{
 							k2LeanCb = leanOutCb;
@@ -7676,18 +7788,23 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 							Assert::IsTrue(gpuOutRemap.succeeded && gpuOutRemap.usedLeanLumaReuse);
 							TdV2Plane remapOutCb, remapOutCr;
 							Assert::IsTrue(downloadDeliveredUvRGBA32F(tOutDelivUv.tex, cW, cH, remapOutCb, remapOutCr));
-							Assert::IsTrue(MaxAbsDiffFull(remapOutCb, cpuRemapRes.outputCb) <= kLeanReuseParityTol,
-								FormatMsg("Lean reuse remapped wSlot!=k (Huber=ON) outCb |GPU-CPU|=%.6f > 5e-3",
-									MaxAbsDiffFull(remapOutCb, cpuRemapRes.outputCb)).c_str());
-							Assert::IsTrue(MaxAbsDiffFull(remapOutCr, cpuRemapRes.outputCr) <= kLeanReuseParityTol,
-								FormatMsg("Lean reuse remapped wSlot!=k (Huber=ON) outCr |GPU-CPU|=%.6f > 5e-3",
-									MaxAbsDiffFull(remapOutCr, cpuRemapRes.outputCr)).c_str());
+							Assert::IsTrue(MaxAbsDiffFull(remapOutCb, cpuRemapRes.outputCb) <= leanTol,
+								FormatMsg("Lean reuse remapped wSlot!=k (Huber=ON) outCb |GPU-CPU|=%.6f > derived %.6f",
+									MaxAbsDiffFull(remapOutCb, cpuRemapRes.outputCb), leanTol).c_str());
+							Assert::IsTrue(MaxAbsDiffFull(remapOutCr, cpuRemapRes.outputCr) <= leanTol,
+								FormatMsg("Lean reuse remapped wSlot!=k (Huber=ON) outCr |GPU-CPU|=%.6f > derived %.6f",
+									MaxAbsDiffFull(remapOutCr, cpuRemapRes.outputCr), leanTol).c_str());
 						}
 					}
 					else
 					{
-						// K=3 GPU uses coded-grid 4:2:0 DPB anchor while CPU uses 4:4:4 splatted anchor canvas;
-						// verify finite + activeRefCount == 3 + non-vacuous slot-2 anchor shift vs K=2.
+						// P-TD2 D1 (see the reuseOFF K=3 branch above): the canvas/coded-grid skip reason was wrong; the K=3
+						// difference was the CPU-only CHR-HIGH-4 veto. GPU lean vs the (mirrored) CPU lean at the OD-26 derived
+						// K=3 bound (RED until blue D1); non-vacuous slot-2 shift vs K=2 kept.
+						Assert::IsTrue(MaxAbsDiffFull(leanOutCb, cpuLeanRes.outputCb) <= leanTol &&
+						               MaxAbsDiffFull(leanOutCr, cpuLeanRes.outputCr) <= leanTol,
+							FormatMsg("Lean reuse K=3 |GPU-CPU| Cb=%.6f Cr=%.6f > derived K=3 bound %.6f",
+								MaxAbsDiffFull(leanOutCb, cpuLeanRes.outputCb), MaxAbsDiffFull(leanOutCr, cpuLeanRes.outputCr), leanTol).c_str());
 						Assert::IsTrue(MaxAbsDiffFull(leanOutCb, k2LeanCb) > 1e-3 || MaxAbsDiffFull(leanOutCr, k2LeanCr) > 1e-3,
 							L"Lean reuse K=3 slot-2 anchor branch must genuinely shift output vs K=2");
 					}
@@ -7705,10 +7822,64 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 					const double actualMseCr = PlaneMse(leanOutCr, masterCr, interiorCoded);
 					if (refK <= 2)
 					{
-						Assert::IsTrue(actualMseCb <= 1.01 * cpuLeanMseCb + 1e-3 && actualMseCr <= 1.01 * cpuLeanMseCr + 1e-3 &&
-							actualMseCb < noopMseCb && actualMseCr < noopMseCr,
-							FormatMsg("Lean reuse K=%.0f MSE/CPU Cb=%.3f Cr=%.3f",
+						// P-TD C3 item 2 / P-TD2 D2-lean (OD-10): derived lean quality bar against an INDEPENDENT anchor.
+						// The former "MSE <= 1.01 * cpuLean + 1e-3" compared the GPU with a CPU rewritten to mirror lean
+						// (265b1daef); it said nothing about lean being a good repair. Anchor: the untouched CPU NON-lean
+						// engine (cpuReuseRes, enableLeanChromaLumaReuse = false, chroma's own cellDiagC / cellOwnErrU).
+						// Predicted lean excess from the fixture's known error model, per cell and band, weights w over the
+						// K refs: MSE(w) = (1 - sum w)^2 sigma_cur^2 + sum_k w_k^2 sigma_ref^2, sigma_ref^2 = 0.6^2 / 3 (ref
+						// dither U(-0.6, 0.6)), sigma_cur^2 = the cell's mean square of the analytic errCb/errCr.
+						// excess = max_b mean_cells(MSE(w_lean) - MSE(w_nonlean)), computed from the weight arrays actually
+						// handed to each engine. Both modes take the luma role-mapped cell weights (TdV2Chroma.cpp reuseLumaW
+						// block; GPU: the same LastLumaCellWeightsTex), so the excess is 0 by construction: lean changes only
+						// diagC / cellOwnErrU (Huber taper, U3 bound), and that difference is exactly what this bar tests.
+						// Sampling term: 3-sigma error of an MSE estimate over N interior coded px (chi-square, sd sqrt(2/N)).
+						// Bar: leanMse <= nonLeanMse + excess + 3 sqrt(2 / N) nonLeanMse. GPU-vs-mirrored-CPU parity stays above.
+						Assert::IsTrue(cInLean.lumaCellWeights == cInNonLean.lumaCellWeights,
+							L"D2-lean premise: lean and non-lean must be handed the same luma cell weights");
+						const double nInterior = static_cast<double>(interiorCoded.Width()) * static_cast<double>(interiorCoded.Height());
+						const double sampleRel = 3.0 * std::sqrt(2.0 / nInterior);
+						const double refErrVar = 0.6 * 0.6 / 3.0;
+						const double excessCb = PredictedWeightModelExcess(*cInLean.lumaCellWeights, *cInNonLean.lumaCellWeights,
+							refK, cw, ch, CellMeanSquareError(curCb, masterCb, siting, 2, 2, cellPx, cw, ch), refErrVar);
+						const double excessCr = PredictedWeightModelExcess(*cInLean.lumaCellWeights, *cInNonLean.lumaCellWeights,
+							refK, cw, ch, CellMeanSquareError(curCr, masterCr, siting, 2, 2, cellPx, cw, ch), refErrVar);
+						const double nonLeanMseCb = PlaneMse(cpuReuseRes.outputCb, masterCb, interiorCoded);
+						const double nonLeanMseCr = PlaneMse(cpuReuseRes.outputCr, masterCr, interiorCoded);
+						const double barCb = nonLeanMseCb + excessCb + sampleRel * nonLeanMseCb;
+						const double barCr = nonLeanMseCr + excessCr + sampleRel * nonLeanMseCr;
+						Assert::IsTrue(actualMseCb <= barCb,
+							FormatMsg("D2-lean K=%.0f: lean GPU MSE Cb %.4f > non-lean anchor bar %.4f (non-lean %.4f)",
+								static_cast<double>(refK), actualMseCb, barCb, nonLeanMseCb).c_str());
+						Assert::IsTrue(actualMseCr <= barCr,
+							FormatMsg("D2-lean K=%.0f: lean GPU MSE Cr %.4f > non-lean anchor bar %.4f (non-lean %.4f)",
+								static_cast<double>(refK), actualMseCr, barCr, nonLeanMseCr).c_str());
+						// Sanity floor (kept): lean must repair at all.
+						Assert::IsTrue(actualMseCb < noopMseCb && actualMseCr < noopMseCr,
+							FormatMsg("Lean reuse K=%.0f MSE/CPU-lean Cb=%.3f Cr=%.3f",
 								static_cast<double>(refK), actualMseCb / (cpuLeanMseCb + 1e-9), actualMseCr / (cpuLeanMseCr + 1e-9)).c_str());
+						// Negative control (Rule 14): the production CPU lean engine fed a collapsed luma diagC (x 1e-9, at
+						// or below kSolveNumericalFloor) tapers every corner to ~0 (HuberPixelTaper 9 diagC / d^2), i.e. a lean
+						// that hardly repairs; it must violate the same bar.
+						auto collapsedDiagC = cpuLumaRes.lumaCellDiagC;
+						for (auto& band : collapsedDiagC)
+						{
+							for (auto& slot : band)
+							{
+								for (double& v : slot)
+									v *= 1e-9;
+							}
+						}
+						ChromaProcessInput cInBroken = cInLean;
+						cInBroken.seq = static_cast<uint64_t>(2245 + refK);
+						cInBroken.lumaCellDiagC = &collapsedDiagC;
+						TdV2ChromaEngine cpuChBroken(leanCfg);
+						const ChromaProcessResult brokenRes = cpuChBroken.ProcessFrame(cInBroken, nullptr);
+						const double brokenMseCb = PlaneMse(brokenRes.outputCb, masterCb, interiorCoded);
+						const double brokenMseCr = PlaneMse(brokenRes.outputCr, masterCr, interiorCoded);
+						Assert::IsTrue(brokenMseCb > barCb || brokenMseCr > barCr,
+							FormatMsg("D2-lean negative control K=%.0f: collapsed-diagC lean MSE Cb %.4f Cr %.4f must exceed bar Cb %.4f",
+								static_cast<double>(refK), brokenMseCb, brokenMseCr, barCb).c_str());
 						if (refK == 2)
 						{
 							k2LeanMseCb = actualMseCb;
@@ -7717,8 +7888,10 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 					}
 					else
 					{
-						Assert::IsTrue(actualMseCb <= 1.05 * k2LeanMseCb + 1e-3 && actualMseCr <= 1.05 * k2LeanMseCr + 1e-3 &&
-							actualMseCb < noopMseCb && actualMseCr < noopMseCr,
+						// P-TD C3 item 4: the former "K=3 MSE <= 1.05 * K=2 MSE" bar is deleted (underived literal). K=3 adds
+						// the coded-grid DPB anchor while K=2 has none; with the anchor geometry open (audit C4, separate
+						// package) the two MSEs are not comparable. Kept: the no-op sanity floor; k2LeanMse* stays logged.
+						Assert::IsTrue(actualMseCb < noopMseCb && actualMseCr < noopMseCr,
 							FormatMsg("Lean reuse K=3 MSE/K2 Cb=%.3f Cr=%.3f",
 								actualMseCb / (k2LeanMseCb + 1e-9), actualMseCr / (k2LeanMseCr + 1e-9)).c_str());
 					}
@@ -7982,6 +8155,39 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 						finCurCr.at(cx, cy) = mCr - 5.5 * std::sin(2.0 * kPi * (cx - cy + 2) / 9.0);
 					}
 				}
+				// P-TD C3 item 1 (ptd-spec.md): two coded tiles known by construction, far from the NaN cell (0, 0) and outside
+				// the 5x5-cell pooling support (16 coded px) of cleanCodedTiles (x >= 96):
+				//   flat tile   coded [8, 40) x [96, 128): constant picture, cur carries a SMOOTH (period 32 coded px) error;
+				//   detail tile coded [40, 72) x [96, 128): fine detail (luma period 5 px) moving with the pan, cur exact (no error).
+				const ActiveRect flatTileFull{ 8, 96, 40, 128 };
+				const ActiveRect detailTileFull{ 40, 96, 72, 128 };
+				for (int cy = flatTileFull.y0; cy < flatTileFull.y1; ++cy)
+				{
+					const double ly = siting.CodedToLumaY(static_cast<double>(cy), 2);
+					for (int cx = flatTileFull.x0; cx < detailTileFull.x1; ++cx)
+					{
+						const double lx = siting.CodedToLumaX(static_cast<double>(cx), 2);
+						if (cx < flatTileFull.x1)
+						{
+							finPrevCb.at(cx, cy) = 500.0;
+							finPrevCr.at(cx, cy) = 530.0;
+							finNextCb.at(cx, cy) = 500.0;
+							finNextCr.at(cx, cy) = 530.0;
+							finCurCb.at(cx, cy) = 500.0 + 6.0 * std::cos(2.0 * kPi * cx / 32.0);
+							finCurCr.at(cx, cy) = 530.0 - 5.5 * std::sin(2.0 * kPi * cy / 32.0);
+						}
+						else
+						{
+							auto detail = [](double x) { return 512.0 + 20.0 * std::sin(2.0 * kPi * x / 5.0); };
+							finPrevCb.at(cx, cy) = detail(lx);
+							finPrevCr.at(cx, cy) = detail(lx + 1.3);
+							finNextCb.at(cx, cy) = detail(lx - 2.0 * panX);
+							finNextCr.at(cx, cy) = detail(lx - 2.0 * panX + 1.3);
+							finCurCb.at(cx, cy) = detail(lx - panX);
+							finCurCr.at(cx, cy) = detail(lx - panX + 1.3);
+						}
+					}
+				}
 
 				Config chCfg = MakePreset(Preset::Reference, Mode::On);
 				chCfg.enableLongAnchor = false;
@@ -8230,12 +8436,53 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 					}
 					else
 					{
-						// Mode 2 (hasCleanSplit=false): blind unsplit chroma conservatively protects fine detail;
-						// clean tiles already matched cpuFinNoSplitRes <= 2e-3 above — confirm non-zero repair matches CPU.
-						Assert::IsTrue(MaxAbsDiffRect(gOutCb, finCurCb, cleanCodedTiles) > 0.1 ||
-						               MaxAbsDiffRect(gOutCr, finCurCr, cleanCodedTiles) > 0.1 ||
-						               MaxAbsDiffRect(cpuFinNoSplitRes.outputCb, finCurCb, cleanCodedTiles) <= 0.1,
-							L"Chroma K=2 cur_uv NaN unsplit mode must retain CPU clean-tile repair");
+						// Mode 2 (hasCleanSplit=false): P-TD C3 item 1 - the former third disjunct (CPU does not repair) made this
+						// assert unfailable; it is removed. Instead, on tiles known by construction (interiors, 4 coded px margin):
+						//   flat tile: the smooth injected error (amplitudes known analytically) must be repaired by BOTH GPU and CPU
+						//     by more than its measurement floor: the 3-sigma sampling error of an RMS estimate over the N interior
+						//     coded pixels, 3 * rms(err) / sqrt(2 N) (chi-square), so a "repair" is never noise.
+						//   detail tile (no error, exact refs): fine detail protected, |out - cur| <= the chroma parity bound (2e-3),
+						//     and GPU == CPU within the same bound.
+						const ActiveRect flatTile{ 12, 100, 36, 124 };
+						const ActiveRect detailTile{ 44, 100, 68, 124 };
+						constexpr double kTileParity = 2e-3;   // existing chroma parity bound (cleanCodedTiles above)
+						const double nFlat = static_cast<double>(flatTile.Width() * flatTile.Height());
+						auto rmsErr = [&](const TdV2Plane& out, bool cr) -> double
+						{
+							double s = 0.0;
+							size_t n = 0;
+							for (int y = flatTile.y0; y < flatTile.y1; ++y)
+							{
+								for (int x = flatTile.x0; x < flatTile.x1; ++x)
+								{
+									const double master = cr ? 530.0 : 500.0;
+									s += (out.at(x, y) - master) * (out.at(x, y) - master);
+									++n;
+								}
+							}
+							return std::sqrt(s / static_cast<double>(n));
+						};
+						const double errCb = rmsErr(finCurCb, false);
+						const double errCr = rmsErr(finCurCr, true);
+						const double floorCb = 3.0 * errCb / std::sqrt(2.0 * nFlat);
+						const double floorCr = 3.0 * errCr / std::sqrt(2.0 * nFlat);
+						// Negative control (Rule 3): an un-repaired output (out == cur) must fail the floor.
+						Assert::IsFalse(errCb - rmsErr(finCurCb, false) > floorCb, L"C3 negative control: no repair must fail the floor");
+						const double gRemCb = errCb - rmsErr(gOutCb, false);
+						const double gRemCr = errCr - rmsErr(gOutCr, true);
+						const double cRemCb = errCb - rmsErr(cpuFinNoSplitRes.outputCb, false);
+						const double cRemCr = errCr - rmsErr(cpuFinNoSplitRes.outputCr, true);
+						Assert::IsTrue(gRemCb > floorCb && gRemCr > floorCr,
+							FormatMsg("C3 Mode 2 flat tile: GPU removed Cb %.4f Cr %.4f <= floor %.4f / %.4f", gRemCb, gRemCr, floorCb, floorCr).c_str());
+						Assert::IsTrue(cRemCb > floorCb && cRemCr > floorCr,
+							FormatMsg("C3 Mode 2 flat tile: CPU removed Cb %.4f Cr %.4f <= floor %.4f / %.4f", cRemCb, cRemCr, floorCb, floorCr).c_str());
+						Assert::IsTrue(MaxAbsDiffRect(gOutCb, finCurCb, detailTile) <= kTileParity &&
+						               MaxAbsDiffRect(gOutCr, finCurCr, detailTile) <= kTileParity,
+							FormatMsg("C3 Mode 2 detail tile: GPU changed protected fine detail by Cb %.6f Cr %.6f",
+								MaxAbsDiffRect(gOutCb, finCurCb, detailTile), MaxAbsDiffRect(gOutCr, finCurCr, detailTile)).c_str());
+						Assert::IsTrue(MaxAbsDiffRect(gOutCb, cpuFinNoSplitRes.outputCb, detailTile) <= kTileParity &&
+						               MaxAbsDiffRect(gOutCr, cpuFinNoSplitRes.outputCr, detailTile) <= kTileParity,
+							L"C3 Mode 2 detail tile: GPU vs CPU no-split parity <= 2e-3");
 					}
 				}
 			}
