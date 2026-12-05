@@ -512,7 +512,9 @@ namespace MotionValidity
 		}
 		// MOA-4: a stored pair computed in `computeEpoch` (the epoch at compute start; 0 = not recorded) is still servable when no cause
 		// other than a Gap moved the epoch since (a Gap moves it for frames the pair does not span: ahead pairs for the frames after a
-		// gap stay valid, see StreamGeneration). SettingsChange / MotionSourceChange / SmoothMotionMix / RebaseChange refuse it.
+		// gap stay valid, see StreamGeneration). SettingsChange / MotionSourceChange / SmoothMotionMix / RebaseChange refuse it, and so
+		// do CadenceRepeat / DriftDrop / Resync (every non-Gap cause). Deliberately NOT strict Epoch() equality: that would drop the
+		// look-ahead pairs after every gap (decided at the LS-MO-VEC review).
 		bool PairEpochCurrent(uint64_t computeEpoch) const noexcept
 		{
 			return computeEpoch == 0 || lastNonGapEpoch.load(std::memory_order_acquire) <= computeEpoch;
