@@ -1496,11 +1496,15 @@ void VpvHostAccess::OnGpuReleased(void* h)
 	VpvHostStore::DestroyImpl(h);
 }
 
+// VPV-GATED: runs under Bill's m_queueMutex; the early return takes no lock and changes no locking.
 void VpvHostAccess::OnQueueFlush(
 	LibplaceboVideoRenderer& r,
 	uint64_t generation,
 	const char* /*reason*/)
 {
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	rs.m_frameMeta.clear();
 	rs.m_fileSlotGate.Notify();
@@ -1618,10 +1622,14 @@ void VpvHostAccess::OnBacklogDrop(LibplaceboVideoRenderer& r, size_t droppedFram
 		s->dejudderExtras.renderAheadFlushReanchor.store(true, std::memory_order_release);
 }
 
+// VPV-GATED
 void VpvHostAccess::OnStateAccepted(
 	LibplaceboVideoRenderer& r,
 	bool materialSourceTransition)
 {
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	ImplState* s = rs.FindImpl();
 	if (!s)
@@ -3867,8 +3875,12 @@ void VpvHostAccess::BeforeRendererDestroying(LibplaceboVideoRenderer& r) noexcep
 	}
 }
 
+// VPV-GATED
 void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
 {
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	if (ImplState* s = rs.FindImpl())
 	{
@@ -3879,8 +3891,12 @@ void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
 	rs.m_pulldownResetRequested.store(true, std::memory_order_release);
 }
 
+// VPV-GATED
 void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 {
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
 	if (ImplState* s = rs.FindImpl())
 	{
