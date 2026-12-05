@@ -56,6 +56,13 @@ namespace TdV2
 		return AcquireBytes(VpSkeleton::kFaceMask, seq, bytes, FaceMask::kFixedBytes);
 	}
 
+	void TdHostConnection::PublishStatus()
+	{
+		std::lock_guard<std::mutex> lock(statusMutex_);
+		if (statusShown_ != status_)
+			statusShown_ = status_;
+	}
+
 	void TdHostConnection::Withdraw()
 	{
 		if (declaredHost_ == nullptr)
@@ -70,15 +77,16 @@ namespace TdV2
 
 	void TdHostConnection::Release()
 	{
-		if (!active_ && declaredHost_ == nullptr)
+		if (!active_.load() && declaredHost_ == nullptr)
 			return;
 		Withdraw();
-		active_ = false;
+		active_.store(false);
 		mode_ = Mode::Off;
 		input_ = TdHostFrameInput();
 		snapshot_ = LiveTdProductSnapshot();
 		standIns_.Reset();
 		status_.clear();
+		PublishStatus();
 		TdProducts::SetEngineRequested(false);
 	}
 
@@ -207,11 +215,12 @@ namespace TdV2
 		}
 		Vpv::Skeleton::IExternalDemand* demand = f.demand != nullptr ? f.demand : Vpv::Skeleton::Demand();
 		const bool faceWanted = demand != nullptr && f.host != nullptr && demand->FaceMaskWantedOf(f.host);
-		active_ = true;
+		active_.store(true);
 		mode_ = rs.mode;
 		TdProducts::SetEngineRequested(true);
 		standIns_.Reset();
 		EnsureDemand(f, demand, faceWanted);
 		ReadProducts(f, demand, faceWanted, rs);
+		PublishStatus();
 	}
 }

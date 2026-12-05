@@ -30,7 +30,9 @@
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Settings.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2SharedProducts.h>
 
+#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -112,7 +114,7 @@ namespace TdV2
 		// Per picture. Returns at its first statement for temporal_detail off / Original while nothing is declared.
 		void OnFrame(const Frame& f)
 		{
-			if (!active_ && IsOffOrOriginal(f))
+			if (!active_.load(std::memory_order_relaxed) && IsOffOrOriginal(f))
 				return;
 			OnFrameLive(f);
 		}
@@ -120,15 +122,21 @@ namespace TdV2
 		// Withdraws the demand and forgets the frame (GpuReleased / shutdown / TD off). Idempotent.
 		void Release();
 
-		bool Active() const { return active_; }
+		bool Active() const { return active_.load(std::memory_order_relaxed); }
 		Mode CurrentMode() const { return mode_; }
 		// True while the vector engine is wanted for temporal detail (BuildVectorDemandInput: VectorDemand::Consumer::TemporalDetail).
-		bool WantsVectors() const { return active_; }
+		bool WantsVectors() const { return active_.load(std::memory_order_relaxed); }
 		const TdHostFrameInput& LastInput() const { return input_; }
 		const LiveTdProductSnapshot& Snapshot() const { return snapshot_; }
 		const StandInRegistry& StandIns() const { return standIns_; }
-		// The Ctrl+I / Config line ("" while off).
+		// The Ctrl+I / Config line ("" while off). Render thread only; any other thread (the status getter) uses StatusShown().
 		const std::string& StatusLine() const { return status_; }
+		// The same line, copied under a lock: safe from any thread. "" while off, on the Original pathway and after Release.
+		std::string StatusShown() const
+		{
+			std::lock_guard<std::mutex> lock(statusMutex_);
+			return statusShown_;
+		}
 		bool FaceDeclared() const { return faceDeclared_; }
 		unsigned long long DemandDeclarations() const { return declarations_; }
 
@@ -142,7 +150,7 @@ namespace TdV2
 		void Withdraw();
 		void ReadProducts(const Frame& f, Vpv::Skeleton::IExternalDemand* demand, bool faceWanted, const TdV2RuntimeSettings& rs);
 
-		bool active_ = false;
+		std::atomic<bool> active_{ false };   // written by the render thread; WantsVectors may be read from any
 		Mode mode_ = Mode::Off;
 		const void* declaredHost_ = nullptr;
 		Vpv::Skeleton::IExternalDemand* declaredDemand_ = nullptr;
@@ -154,5 +162,8 @@ namespace TdV2
 		LiveTdProductSnapshot snapshot_;
 		StandInRegistry standIns_;
 		std::string status_;
+		mutable std::mutex statusMutex_;
+		std::string statusShown_;   // status_ as last published for other threads (under statusMutex_)
+		void PublishStatus();
 	};
 }

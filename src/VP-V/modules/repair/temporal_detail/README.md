@@ -239,8 +239,22 @@ For the four legacy v1 keys (`temporal_detail_boost`, `temporal_detail_strength`
 and they are not in `VpvSchemaKeys.h`, `slots.json`, the tier table, or the Config editor. The eighteen v2 profile keys
 (four on `VP-V > Repair > Main > Temporal detail` and fourteen modular tuning toggles on
 `VP-V > Repair > Advanced > Temporal detail: tuning`) are declared in `VpvSchemaKeys.h`, `VpvRendererSettings.cpp`, and the
-VP-V Config cards, but Temporal detail v2 is library-ready only and NOT wired to the
-live renderer yet (connects at Wave 4–6 integration; `repair.temporal_detail` remains a draft module outside `slots.json`).
+VP-V Config cards. FP4 wired the READ PATH (see "Host connection (FP4)" below): with `temporal_detail` = shadow | on the host unit
+demands and reads the shared products and shows its status; the PICTURE PASS (`TdV2GpuEngine`) is NOT connected, so no picture
+pixel changes in any mode. `repair.temporal_detail` is a slot of `slots.json` (order 75, before deband, partial).
+
+## Host connection (FP4)
+
+`host/TdHostConnection.{h,cpp}` is the whole renderer connection (the renderer has call sites only: `NoteTemporalDetailHost` at the top of
+`PlanEntrance`, `tdHost.Release()` at `OnGpuReleased`, `tdHost.WantsVectors()` in `VectorDemandInput`, `tdHost.StatusShown()` in the "vp"
+status module). `temporal_detail` off (default) or the Original pathway: `OnFrame` returns at its first statement, nothing is declared,
+allocated or read. Shadow / on: one raising external demand (P15, P16, focus map, face mask only while `face_detect` is on, and the camera
+consumer of TD), `VectorDemand::Consumer::TemporalDetail` wanted, then per picture P15 (`FrameRoleInputFromView`), P16
+(`SharedCodingGridSource` over `CodingEvidence::SummaryRegistry`), the focus map (`FocusCellsFrom`) and the face mask
+(`FaceMaskCellsFrom`) are read into `TdHostFrameInput` (CPU fields of `GpuFrameInput`; cell grids resampled by a derived ratio) and
+`LiveTdProductSnapshot` (real validity). Each absent product engages its named stand-in (`P15FramePattern`, `P16BlockGrid`,
+`FocusMapK32`, `FaceMaskSizeMismatch`); the Ctrl+I line says "picture pass not connected". Focus rule: focus-change cells and defocused
+cells (>= `kDefocusedLevelThreshold`, open owner question Q1, option A) are hard vetoes at the picture pass, once connected.
 
 ## Environment and diagnostics
 
@@ -349,7 +363,7 @@ The active GPU implementation on disk is Temporal Detail v2 in `v2/` (the earlie
   - `TdV2Shaders` and `TdV2ChromaGpu` expose static `Cached*()` accessors for all 20 shader builders (13 luma + 7 chroma, keeping verbatim `Build*()` compatibility) plus geometry/config-keyed composed pass-header caches cleared on `Release()`.
   - Direct GPU writes to non-aliasing export targets for `motion_gate`, `cell_weights`, and `cell_diag_c` (eliminating up to 3 copy dispatches + 3 barriers/frame with automatic copy fallback).
   - Zero-copy `CellMotionField*` and stack `RefSpec` arrays, static physics caching (`GetLumaStaticPhysics`), unified `anchorBarredTex_[0]` `blit_dst` (removing frame-2 `pl_tex_recreate`), GPU `pl_tex_clear`, and `ebPriorIsZeroed_` tracking.
-- **Wiring status:** library-ready and tested standalone (WARP + hardware timing); not yet wired into `EntranceSegment` / `VpvHostAccess` (connects at Wave 4–6 integration; `TdProducts::kEngineRequestedToday` remains `false`).
+- **Wiring status:** library-ready and tested standalone (WARP + hardware timing). FP4: the read path is wired through `host/TdHostConnection` (called from `VpvHostAccess::ImplState::NoteTemporalDetailHost`, once per picture); `TdProducts::EngineRequested()` follows `temporal_detail != off`. The engine (`ProcessFrameGpu`) is still not called: it needs the `td.anchor_refs` ring (a later package), as do the 6-ahead look-ahead option and the render-ahead epoch key.
 
 ## Tests and shaders
 

@@ -32,6 +32,7 @@ namespace VpStatusText
 	constexpr const char* kAppearance = "appearance";   // CF-1 FIX1 SHOULD 5: colour.appearance (OFF included), Ctrl+I
 	constexpr const char* kSceneCuts = "scene_cuts";     // P6-CUTLAW: scene cuts follow U7 (cuts, frames unanswered), Ctrl+I
 	constexpr const char* kBtbWtw = "btb_wtw";           // A2 (OD 11-11 15:09): colour.extended_range kept/clipped + its cost, Ctrl+I
+	constexpr const char* kTemporalDetail = "temporal_detail";   // FP4: the temporal-detail read path (shadow / on only), Ctrl+I
 
 	inline bool IsRendererModule(const char* module)
 	{
@@ -66,6 +67,7 @@ namespace VpStatusText
 		Line<Char> appearance;     // CF-1 FIX1 SHOULD 5: the appearance status ("appearance: off" too); absent from an old renderer
 		Line<Char> btbWtw;         // A2: BTB/WTW kept / not needed / clipped, with its measured cost; empty on the Original pathway
 		Line<Char> sceneCuts;      // P6-CUTLAW: "scene cuts: U7 (N cuts, M frames unanswered)"; absent on the Original pathway
+		Line<Char> temporalDetail; // FP4: "Temporal detail: shadow, ... picture pass not connected ..."; unknown (absent) while off / Original
 	};
 
 	// Renderer side: only the known lines, in a fixed order. A known but empty line is kept
@@ -78,7 +80,7 @@ namespace VpStatusText
 			{ kDejudder, &lines.dejudder }, { kFallbacks, &lines.fallbacks },
 			{ kLedDrive, &lines.ledDrive }, { kSourceResolution, &lines.sourceResolution },
 			{ kResync, &lines.resync }, { kResyncEvents, &lines.resyncEvents }, { kAppearance, &lines.appearance },
-			{ kBtbWtw, &lines.btbWtw }, { kSceneCuts, &lines.sceneCuts } };
+			{ kBtbWtw, &lines.btbWtw }, { kSceneCuts, &lines.sceneCuts }, { kTemporalDetail, &lines.temporalDetail } };
 		for (const auto& item : order)
 			if (item.second->known)
 				ModuleStatusText::Append(text, item.first, item.second->text);
@@ -130,6 +132,8 @@ namespace VpStatusText
 				line = &lines.btbWtw;
 			else if (ModuleStatusText::KeyEquals(entry.key, kSceneCuts))
 				line = &lines.sceneCuts;
+			else if (ModuleStatusText::KeyEquals(entry.key, kTemporalDetail))
+				line = &lines.temporalDetail;
 			if (line && !line->known)
 				line->Set(true, entry.value);
 		}
@@ -208,6 +212,7 @@ namespace VpStatusText
 		std::basic_string<Char> appearance;     // CF-1 FIX1 SHOULD 5: colour.appearance status (OFF shown)
 		std::basic_string<Char> btbWtw;         // A2: BTB/WTW with its measured cost (VP-V pathway only)
 		std::basic_string<Char> sceneCuts;      // P6-CUTLAW: scene cuts follow U7 (VP-V pathway only)
+		std::basic_string<Char> temporalDetail; // FP4: temporal detail read path (shadow / on only; the line carries its own label)
 		std::basic_string<Char> fallbacks;      // "Fallbacks engaged: ..." heading
 	};
 
@@ -239,6 +244,7 @@ namespace VpStatusText
 		add(rows.afterShaders, "Appearance:", lines.appearance);
 		add(rows.afterShaders, "BTB/WTW:", lines.btbWtw);
 		add(rows.afterShaders, "", lines.sceneCuts);   // the line carries its own label
+		add(rows.afterShaders, "", lines.temporalDetail);   // the line carries its own label ("Temporal detail: ...")
 		add(rows.afterShaders, "", lines.fallbacks);   // the heading carries its own label
 		return rows;
 	}
