@@ -1533,7 +1533,8 @@ namespace Tests
 			const FallbackCatalog::Decision on = FallbackCatalog::HdrVetoCutLaw(true, count, why);
 			Assert::IsTrue(on.engaged, L"engaged while the local law decides");
 			Assert::AreEqual(std::string("input.hdr_veto_cut_law"), on.id);
-			Assert::IsTrue(on.reason.find(std::to_string(count)) != std::string::npos, (L"names the count: " + std::wstring(on.reason.begin(), on.reason.end())).c_str());
+			Assert::IsTrue(on.reason.find(std::to_string(count)) != std::string::npos,
+				(L"names the count: " + std::wstring(on.reason.begin(), on.reason.end())).c_str());
 			Assert::IsTrue(on.reason.find(why) != std::string::npos, L"names the reason");
 			const FallbackCatalog::Decision off = FallbackCatalog::HdrVetoCutLaw(false, count, why);
 			Assert::IsFalse(off.engaged, L"released when the shared U7 decision is used");
