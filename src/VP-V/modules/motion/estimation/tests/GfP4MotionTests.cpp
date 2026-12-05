@@ -477,7 +477,8 @@ namespace GfP4MotionTest
 		// allowed.
 		// Not asserted here: P2RecordEndingAt for a gap pair on a fresh state. It does not read the last cause, and
 		// P2CpuFormTests::GapPairAcrossAConfirmedCutIsDeclined pins it SERVING a fresh-engine gap pair; a pair the producer already
-		// computed and a pair still to be computed on demand are different facts (see the report).
+		// computed and a pair still to be computed on demand are different facts. Integrator ruling (LS-MO-VEC round 2): the fresh
+		// case is gate-only; P2RecordEndingAt is NOT required to refuse it. The agreement asserts stay on the cut and real-gap cases.
 		TEST_METHOD(GapPairOnDemandIsRefusedOnAFreshState)
 		{
 			const ConfirmedCutScope scope(&CutNowhere);
