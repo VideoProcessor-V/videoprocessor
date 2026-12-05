@@ -222,7 +222,7 @@ namespace VpStatusAdapterTest
 			// The old StatsData VP fields.
 			struct Stats
 			{
-				CString keyOverrides, room, content, motionIntent, ambientIntent, blackIntent, displayIntent;
+				CString keyOverrides, room, content, motionIntent, blackIntent, displayIntent;
 				CString dejudderStatus, fallbacksStatus;
 			};
 
@@ -237,7 +237,6 @@ namespace VpStatusAdapterTest
 				stats.room = AmbientOverlayLine(d);
 				stats.content = ContentIntentLine(d.content);
 				stats.motionIntent = CString(IntentInterpreter::MotionIntentLine(d.intent.motion).c_str());
-				stats.ambientIntent = CString(IntentInterpreter::AmbientIntentLine(d.intent.ambient).c_str());
 				stats.blackIntent = CString(IntentInterpreter::BlackIntentLine(d.intent.black).c_str());
 				stats.displayIntent = CString(IntentInterpreter::DisplayIntentLine(d.intent.display).c_str());
 				return stats;
@@ -263,7 +262,7 @@ namespace VpStatusAdapterTest
 					afterRule.push_back(line);
 				}
 				const std::pair<LPCTSTR, const CString*> intentLines[] = {
-					{ TEXT("Motion intent:    %-s"), &m_stats.motionIntent }, { TEXT("Ambient:          %-s"), &m_stats.ambientIntent },
+					{ TEXT("Motion intent:    %-s"), &m_stats.motionIntent },
 					{ TEXT("Black:            %-s"), &m_stats.blackIntent }, { TEXT("Display:          %-s"), &m_stats.displayIntent } };
 				for (const auto& intentLine : intentLines)
 				{
@@ -281,7 +280,8 @@ namespace VpStatusAdapterTest
 					afterShaders.push_back(m_stats.fallbacksStatus);
 			}
 
-			// The crash-state block's renderer lines.
+			// The crash-state block's renderer lines. CF-C CLEANUP: the "ambient" key (and the "Ambient:" Ctrl+I row
+			// above) left with the retired ambient_adapt status, so this reference no longer carries them.
 			std::map<std::string, std::string> CrashState(IVideoRenderer* m_videoRenderer, const DialogState& d)
 			{
 				std::map<std::string, std::string> crashState;
@@ -300,7 +300,6 @@ namespace VpStatusAdapterTest
 					rendererLine("source resolution", VpvCalls::GetSourceResolutionStatus(m_videoRenderer, text), text);
 					rendererLine("content", true, ContentIntentLine(d.content));
 					rendererLine("motion intent", true, CString(IntentInterpreter::MotionIntentLine(d.intent.motion).c_str()));
-					rendererLine("ambient", true, CString(IntentInterpreter::AmbientIntentLine(d.intent.ambient).c_str()));
 					rendererLine("black intent", true, CString(IntentInterpreter::BlackIntentLine(d.intent.black).c_str()));
 					rendererLine("display intent", true, CString(IntentInterpreter::DisplayIntentLine(d.intent.display).c_str()));
 				}
@@ -308,7 +307,7 @@ namespace VpStatusAdapterTest
 				{
 					static const char* const kRendererKeys[] = {
 						"de-judder", "fallbacks", "presentation", "render stall", "Dynamic Drive", "source resolution", "content",
-						"motion intent", "ambient", "black intent", "display intent" };
+						"motion intent", "black intent", "display intent" };
 					for (const char* key : kRendererKeys)
 						crashState[key] = std::string("-");
 				}
@@ -455,9 +454,6 @@ namespace VpStatusAdapterTest
 			d.intent.motion.appliedScale = 0.75f;
 			d.intent.motion.source = IntentSource::Inferred;
 			SetText(d.intent.motion.reason, "steady pan");
-			d.intent.ambient.enabled = true;
-			d.intent.ambient.sensorValid = true;
-			d.intent.ambient.smoothedLux = 3.2f;
 			d.intent.black.mode = BlackIntentMode::LedProtect;
 			d.intent.black.valid = true;
 			d.intent.black.stepsBelow = 2;
@@ -607,8 +603,6 @@ namespace VpStatusAdapterTest
 			AssertIdentical(&r, true, d);
 			// Intent: each function off in turn, then black without statistics.
 			d.intent.motion.enabled = false;
-			AssertIdentical(&r, true, d);
-			d.intent.ambient.sensorValid = false;
 			AssertIdentical(&r, true, d);
 			d.intent.black.valid = false;
 			AssertIdentical(&r, true, d);
