@@ -279,9 +279,10 @@ namespace VideoProcessorTest
 		}
 
 		// IN-17: compact GpuWarp correctness check for pointer & host-mapped upload (bit-exact round-trip,
-		// non-blocking pl_buf_poll idle after pl_gpu_finish, and 1-byte mutation negative control).
-		// 4K timing loop moved to CaptureUnpackBenchTests::PinnedUpload4KTimingBench (Category=Bench).
-		TEST_METHOD(PinnedUploadCapabilitiesAndTiming)
+		// non-blocking pl_buf_poll idle after pl_gpu_finish, and 1-byte mutation negative control). No timing here: the
+		// 4K timing loop is CaptureUnpackBenchTests::PinnedUpload4KTimingBench in this file (Category Bench).
+		// LS-IN-CAP L11a: renamed from the stale PinnedUploadCapabilitiesAndTiming (it measures no timing).
+		TEST_METHOD(PinnedUploadRoundTripsBitExactAndMappedBuffersIdle)
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
