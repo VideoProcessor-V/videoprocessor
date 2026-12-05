@@ -882,7 +882,7 @@ struct VpvHostAccess::ImplState
 	std::vector<ConfiguredShaderRule> requestedShaderSelection;
 	std::string requestedShaderSelectorRaw;
 	bool requestedShaderSelectionSet = false;
-	std::string appliedTemporalDither = "auto";
+	std::string appliedTemporalDither;   // empty until the first frame configures the chain
 	std::vector<double> vpPlannedPhases;
 	size_t vpPlannedDrawIndex = 0;
 	uint64_t lastRenderLockedGeneration = 0;

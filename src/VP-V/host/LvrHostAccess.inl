@@ -687,7 +687,8 @@ void VpvHostAccess::ImplState::PublishCustomShaderStatus()
 		textureRestoreLogged,
 		textureRestore.LastP11EnergyFallback(),
 		shaderStatusMutex,
-		activeCustomShaders
+		activeCustomShaders,
+		pipelineSlots.OriginalPathway()
 	};
 	Vpv::RendererHost::PublishCustomShaderStatus(h);
 }

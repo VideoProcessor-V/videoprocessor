@@ -1070,7 +1070,7 @@ namespace Vpv
 			if (key == "temporal_dither")
 				return v == "libplacebo" ? QStringLiteral("Temporal dither off (libplacebo dither only)")
 					: v == "off" ? QStringLiteral("Temporal dither off")
-					: v == "auto" ? QStringLiteral("Temporal dither auto (VP motion-aware on cinema shaders)")
+					: v == "auto" ? QStringLiteral("Temporal dither auto (VP-V default: VP motion-aware sigma-delta)")
 					: v == "sigma_delta" ? QStringLiteral("Temporal dither always on (VP motion-aware)")
 					: QStringLiteral("Temporal dither %1").arg(Q(rawVal.c_str()));
 			QString words = Q(key.c_str()).replace(QLatin1Char('_'), QLatin1Char(' '));
