@@ -264,7 +264,136 @@ namespace VideoProcessorTest
 			Assert::IsTrue(CheckFit(&lf, w, h, B, scale, cu, 0, 99) == FitResult::Stale, L"another frame: Stale");
 			const GrainSplit::Gpu::Frame none;
 			Assert::IsTrue(CheckFit(&none, w, h, B, scale, cu, 0) == FitResult::Missing, L"no product: Missing");
-			Assert::IsTrue(kernel->Fallbacks().size() == 1, L"the storage decision is listed");
+			// P-GRAIN-FASTPATH: Fallbacks() also lists the "grain split unit6" decision (LaneFallbacksCarryUnit6Entry), so the
+			// storage decision is counted by id instead of by the list size.
+			size_t storageEntries = 0;
+			for (const FallbackCatalog::Decision& fd : kernel->Fallbacks())
+				storageEntries += fd.id == "grain split storage" ? 1u : 0u;
+			Assert::IsTrue(storageEntries == 1, L"the storage decision is listed");
+		}
+
+		// P-GRAIN-FASTPATH proof 1 at the kernel: the lane kernel's own Step (GrainSplitKernel::Step, the steps the dispatcher
+		// records) at 3840x2160 takes the Unit-5 32x32 STATS, in the lane form and in the live form, Full and Compact:
+		// GrainSplitKernel::LastStatsPath(live) == Whole32. The 4K lane law (B = BlockSizeFor(2160) = 32, scale 2, 4 x 4
+		// sub-blocks) is asserted first. Before the fix the `ap32 >= 46` gate refused it (r1 = 6, ap32 = 44): Chunked.
+		// Negative control: 1920x1080 (B 16) reports Chunked in both forms.
+		BEGIN_TEST_METHOD_ATTRIBUTE(LaneKernel4KTakesWhole32Stats)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LaneKernel4KTakesWhole32Stats)
+		{
+			using GrainSplit::Gpu::StatsPath;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(gpu->log, gpu);
+			Assert::IsNotNull(dispatch, L"dispatch");
+
+			auto run = [&](int w, int h, Storage storage, StatsPath* lanePath, StatsPath* livePath) {
+				const Dims dims{ uint32_t(w), uint32_t(h) };
+				const std::vector<uint16_t> codes = Codes(w, h, 41u);
+				pl_tex plane = MakeTex(gpu, TexFormat::R16, w, h, true);
+				std::vector<uint16_t> scratch;
+				Assert::IsTrue(VpLaneProducts::UploadTapRows(gpu, plane, ViewOf(codes, w, h, 1), 0, uint32_t(h), scratch), L"upload");
+				VpLaneProducts::GrainSplitKernel kernel(storage);
+				const ProductTexLayout layout = kernel.Layout(dims);
+				std::vector<pl_tex> outs = MakeOutputs(gpu, layout, dims);
+				VpLaneProducts::KernelContext c;
+				c.gpu = gpu;
+				c.dispatch = dispatch;
+				c.id = kP10GrainSplit;
+				c.dims = dims;
+				c.extended = plane;
+				c.tap = plane;
+				for (size_t i = 0; i < outs.size(); ++i)
+					c.out[i] = outs[i];
+				c.outCount = outs.size();
+				for (int form = 0; form < 2; ++form)
+				{
+					c.live = form == 1;
+					c.seq = 11 + uint64_t(form);
+					for (uint32_t s = 0; s < kernel.Steps(dims); ++s)
+						Assert::IsTrue(kernel.Step(c, s), L"kernel step");
+				}
+				*lanePath = kernel.LastStatsPath(false);
+				*livePath = kernel.LastStatsPath(true);
+				for (pl_tex& t : outs) pl_tex_destroy(gpu, &t);
+				kernel.Release(gpu);
+				pl_tex_destroy(gpu, &plane);
+			};
+
+			Assert::IsTrue(RegionEvidence::BlockSizeFor(2160) == 32 && GrainSplit::Params().subBlocks == 4,
+				L"the 4K lane law: B 32 (scale 2), 4 x 4 sub-blocks");
+			Assert::IsTrue(RegionEvidence::BlockSizeFor(1080) == 16, L"the 1080p lane law: B 16");
+			for (Storage storage : { Storage::Full, Storage::Compact })
+			{
+				StatsPath lane = StatsPath::None, live = StatsPath::None;
+				run(3840, 2160, storage, &lane, &live);
+				Assert::IsTrue(lane == StatsPath::Whole32, L"4K lane form: the 32x32 STATS (Whole32)");
+				Assert::IsTrue(live == StatsPath::Whole32, L"4K live form: the 32x32 STATS (Whole32)");
+				run(1920, 1080, storage, &lane, &live);
+				Assert::IsTrue(lane == StatsPath::Chunked && live == StatsPath::Chunked, L"negative control: 1080p (B 16) runs the chunked STATS");
+			}
+			pl_dispatch_destroy(&dispatch);
+		}
+
+		// P-GRAIN-FASTPATH (no silent fallback): GrainSplitKernel::Fallbacks() carries the "grain split unit6" decision (the lane
+		// never requests Unit-6, so it is released), next to exactly one "grain split storage" decision, before any run and after
+		// a WARP run. One merged entry or one per Splitter (lane, live) are both accepted: every one is released.
+		BEGIN_TEST_METHOD_ATTRIBUTE(LaneFallbacksCarryUnit6Entry)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LaneFallbacksCarryUnit6Entry)
+		{
+			auto check = [](const VpLaneProducts::GrainSplitKernel& k, const wchar_t* when) {
+				size_t storage = 0, unit6 = 0, unit6Engaged = 0;
+				for (const FallbackCatalog::Decision& d : k.Fallbacks())
+				{
+					storage += d.id == "grain split storage" ? 1u : 0u;
+					unit6 += d.id == "grain split unit6" ? 1u : 0u;
+					unit6Engaged += d.id == "grain split unit6" && d.engaged ? 1u : 0u;
+				}
+				Assert::IsTrue(storage == 1, (std::wstring(when) + L": one storage decision").c_str());
+				Assert::IsTrue(unit6 >= 1 && unit6 <= 2, (std::wstring(when) + L": the \"grain split unit6\" decision is listed").c_str());
+				Assert::IsTrue(unit6Engaged == 0, (std::wstring(when) + L": released (the lane does not request Unit-6)").c_str());
+			};
+			VpLaneProducts::GrainSplitKernel fresh(Storage::Compact);
+			check(fresh, L"before any run");
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(gpu->log, gpu);
+			Assert::IsNotNull(dispatch, L"dispatch");
+			const int w = 96, h = 64;
+			const Dims dims{ uint32_t(w), uint32_t(h) };
+			const std::vector<uint16_t> codes = Codes(w, h, 43u);
+			pl_tex plane = MakeTex(gpu, TexFormat::R16, w, h, true);
+			std::vector<uint16_t> scratch;
+			Assert::IsTrue(VpLaneProducts::UploadTapRows(gpu, plane, ViewOf(codes, w, h, 1), 0, uint32_t(h), scratch), L"upload");
+			for (Storage storage : { Storage::Full, Storage::Compact })
+			{
+				VpLaneProducts::GrainSplitKernel kernel(storage);
+				std::vector<pl_tex> outs = MakeOutputs(gpu, kernel.Layout(dims), dims);
+				VpLaneProducts::KernelContext c;
+				c.gpu = gpu;
+				c.dispatch = dispatch;
+				c.id = kP10GrainSplit;
+				c.seq = 3;
+				c.dims = dims;
+				c.extended = plane;
+				c.tap = plane;
+				for (size_t i = 0; i < outs.size(); ++i)
+					c.out[i] = outs[i];
+				c.outCount = outs.size();
+				for (uint32_t s = 0; s < kernel.Steps(dims); ++s)
+					Assert::IsTrue(kernel.Step(c, s), L"kernel step");
+				check(kernel, L"after a WARP run");
+				for (pl_tex& t : outs) pl_tex_destroy(gpu, &t);
+				kernel.Release(gpu);
+			}
+			pl_tex_destroy(gpu, &plane);
+			pl_dispatch_destroy(&dispatch);
 		}
 
 		// P6-GRAIN-TESTS item 3 (FP M-12): PassTextFingerprintIsPinned (a duplicate FullShaderFingerprint() pin with no in-test
