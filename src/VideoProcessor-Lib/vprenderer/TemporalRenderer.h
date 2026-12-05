@@ -1197,11 +1197,6 @@ public:
         return RenderProcessed(renderer,source,target,params,epoch);
     }
     const pl_color_space* historyColorOverride = nullptr; // VPV-HOOK
-    bool Render(pl_renderer renderer,const pl_frame& source,const pl_frame& target, // VPV-HOOK
-        pl_render_params& params,uint64_t epoch,const pl_color_space* historyColor) { // VPV-HOOK
-        const auto historyColorScope=Vpv::TemporalHistoryColor::MakeScope(historyColorOverride,historyColor); // VPV-HOOK
-        return Render(renderer,source,target,params,epoch); // VPV-HOOK
-    } // VPV-HOOK
     bool Render(pl_renderer renderer,const pl_frame& source,const pl_frame& target,
         pl_render_params& params,uint64_t epoch=0) {
         lastSubmittedField=PL_FIELD_NONE;

@@ -1860,34 +1860,6 @@
    "expiry": null
   },
   {
-   "id": "TR.h-0007",
-   "file": "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h",
-   "start": 1199,
-   "end": 1204,
-   "anchor": {
-    "symbol": "",
-    "before": [
-     "return RenderProcessed(renderer,source,target,params,epoch);",
-     "}"
-    ],
-    "after": [
-     "bool Render(pl_renderer renderer,const pl_frame& source,const pl_frame& target,"
-    ]
-   },
-   "lines": [
-    "    const pl_color_space* historyColorOverride = nullptr; // VPV-HOOK",
-    "    bool Render(pl_renderer renderer,const pl_frame& source,const pl_frame& target, // VPV-HOOK",
-    "        pl_render_params& params,uint64_t epoch,const pl_color_space* historyColor) { // VPV-HOOK",
-    "        const auto historyColorScope=Vpv::TemporalHistoryColor::MakeScope(historyColorOverride,historyColor); // VPV-HOOK",
-    "        return Render(renderer,source,target,params,epoch); // VPV-HOOK",
-    "    } // VPV-HOOK"
-   ],
-   "text": "const pl_color_space* historyColorOverride = nullptr; bool Render(pl_renderer renderer,const pl_frame& source,const pl_frame& target, pl_render_params& params,uint64_t epoch,const pl_color_space* historyColor) { const auto historyColorScope=Vpv::TemporalHistoryColor::MakeScope(historyColorOverride,historyColor); return Render(renderer,source,target,params,epoch); }",
-   "gate": "unguarded",
-   "seam": null,
-   "expiry": null
-  },
-  {
    "id": "LPE.cpp-0003",
    "file": "src/VideoProcessor-VPRenderer/LibplaceboPluginExports.cpp",
    "start": 48,
@@ -1932,6 +1904,29 @@
     "#endif // VPV-HOOK"
    ],
    "text": "#endif",
+   "gate": "declaration",
+   "seam": null,
+   "expiry": null
+  },
+  {
+   "id": "TR.h-0012",
+   "file": "src/VideoProcessor-Lib/vprenderer/TemporalRenderer.h",
+   "start": 1199,
+   "end": 1199,
+   "anchor": {
+    "symbol": "",
+    "before": [
+     "return RenderProcessed(renderer,source,target,params,epoch);",
+     "}"
+    ],
+    "after": [
+     "bool Render(pl_renderer renderer,const pl_frame& source,const pl_frame& target,"
+    ]
+   },
+   "lines": [
+    "    const pl_color_space* historyColorOverride = nullptr; // VPV-HOOK"
+   ],
+   "text": "const pl_color_space* historyColorOverride = nullptr;",
    "gate": "declaration",
    "seam": null,
    "expiry": null

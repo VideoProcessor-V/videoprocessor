@@ -259,6 +259,7 @@ UI (relayed 2026-11-07). Each row: the test, what his UI does now, and the failu
 - S3 (`PrepareRawPayload`): pure-addition hook. A tagged `else if (!nativeRgbUpload && VpvHostAccess::PrepareRawPayload(...)) {}` branch precedes Bill's `else if (!nativeRgbUpload)`, which is byte-identical to Bill 246353416. PrepareRawPayload is evaluated only when `!nativeRgbUpload`, returns false on Original, and sets formattedContract only when it returns true; no `else` follows Bill's block, so Original control flow is unchanged.
 - S1 (`tunnelRgbFallback`): reduction. The VP-V term `IsExtraTunnelRgbFallback(...)` now comes first so Bill's continuation lines (through `rgbBitAlignment == 2);`) are verbatim; only the first line stays changed. Both operands are pure reads.
 - S8 (`PrefillTargetLocked`): reduction. The `AlphaQueuePolicy::ClampDesiredDepthToCapacity(` line is Bill's text again; first and last lines stay wrapped.
+- In place under grant HOOK-P3-PBILL3-INPLACE (upstream-PR candidate "present interval / motion settings seam"): `vpOwnedSwapchain->Present(1, 0)`, `chain->Present(1, 0)` and the `TemporalRenderer::WillMix(m_impl->activeSettings.motion,` line.
 - S2, S4, S5, S6, S7 and the S1/S8 changed lines stay in place; justification in D:/codex/vp-handover/p3-audit/p-bill-2-spec.md.
 
 ## P-BILL-3: ten more Bill lines restored as guarded pure additions (2026-12-05, branch claude/pbill3)
@@ -269,8 +270,8 @@ UI (relayed 2026-11-07). Each row: the test, what his UI does now, and the failu
 - C4 (`PrefillTargetLocked`): Bill's return statement is verbatim; two tagged lines before it call `TryResolveQueueTarget`, false on Original. Re-entry returns Bill's own expression, so the formula has one copy.
 - C5 (`DebugLog::Log`): Bill's `if (!sink && !GetLoggingEnabled()...)` is verbatim; a tagged `if (!vpvObserver)` before it keeps the crash-log observer fed with logging off.
 - C6, C7 (`TemporalRenderer.h` ProcessSource cache and held branch): Bill's conditions are verbatim; a tagged line before each invalidates an entry recorded with a different history colour (Bill's miss path then reprocesses).
-- C8 (`TemporalRenderer::Render`): Bill's Render is verbatim; a tagged six-argument overload scopes `historyColorOverride` for the call and forwards to it.
-- C9 (cosmetic): the unmarked blank line after `SetPostStallResetTelemetrySuppressedUntil` removed; the `Directory.Build.targets` Import's closing line is tagged (the opening line cannot carry an XML comment inside the element).
+- C8 (`TemporalRenderer::Render`): Bill's Render is verbatim; only the `historyColorOverride` member is added. VP-V callers use `Vpv::TemporalHistoryColor::RenderWithHistoryColor`, which scopes the override around Bill's Render.
+- C9 (cosmetic): the unmarked blank line after `SetPostStallResetTelemetrySuppressedUntil` removed; `Directory.Build.targets` adds a tagged `VpvBuildTargets` property and a tagged Import that uses it.
 - Removed from docs/audit/bill-line-edits.json (10 rows): DebugLog.h sink gate, nativeRgbUpload first and last lines, the Begin first line, the `presentEveryVsync,...Mixing());` line, the two PrefillTargetLocked lines, and three TemporalRenderer.h lines. Six rows remain.
 
 ## Open (not yet a row)

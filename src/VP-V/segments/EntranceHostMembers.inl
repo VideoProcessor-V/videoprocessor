@@ -249,8 +249,8 @@ bool VpvHostAccess::ImplFn::RenderCrossfadeMix(
 		withMix.num_hooks = static_cast<int>(mixed.size());
 		const unsigned long long before = self.crossfadeMixer.Mixed();
 		++self.rebaseFadeRender;
-		ok = self.temporalRenderer.Render(
-				self.renderer, to, destination, withMix, self.pictureProcessingEpoch, historyColor) &&
+		ok = Vpv::TemporalHistoryColor::RenderWithHistoryColor(
+				self.temporalRenderer, self.renderer, to, destination, withMix, self.pictureProcessingEpoch, historyColor) &&
 			self.crossfadeMixer.Mixed() > before;
 		if (!ok)
 			self.crossfadeMixer.DiscardCaptured();
@@ -308,8 +308,8 @@ bool VpvHostAccess::DrawFrame(
 	// it gets the captured picture's own crop (never a re-based one).
 	if (!s.s3Frame.temporalEntrance.runEntrance)
 	{
-		return s.temporalRenderer.Render(
-			s.renderer, frame, destWithToast, parameters, s.pictureProcessingEpoch,
+		return Vpv::TemporalHistoryColor::RenderWithHistoryColor(
+			s.temporalRenderer, s.renderer, frame, destWithToast, parameters, s.pictureProcessingEpoch,
 			s.s3Frame.extendedRangeRelabelled ? &source.color : nullptr);
 	}
 	// Stage B: the picture at this refresh's phase in place of A's planes (a
@@ -397,8 +397,8 @@ bool VpvHostAccess::DrawFrame(
 	else
 		s.ReleaseFallback("crossfade mix");
 	VpvImpl::DrainEntranceBeforeRender(s);
-	return s.temporalRenderer.Render(
-		s.renderer, frame, destWithToast, parameters, s.pictureProcessingEpoch,
+	return Vpv::TemporalHistoryColor::RenderWithHistoryColor(
+		s.temporalRenderer, s.renderer, frame, destWithToast, parameters, s.pictureProcessingEpoch,
 		s.s3Frame.extendedRangeRelabelled ? &source.color : nullptr);
 }
 

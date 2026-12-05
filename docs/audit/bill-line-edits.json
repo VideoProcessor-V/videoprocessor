@@ -16,19 +16,19 @@
   {
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
    "base_line": "                const HRESULT presentResult = vpOwnedSwapchain->Present(1, 0);",
-   "reason": "P-BILL-2: kept in place, see p-bill-2-spec.md (const initialiser or argument of a Bill expression read downstream; a VP-V copy of the downstream Bill code would be the relocation A1 forbids)",
+   "reason": "Kept in place under grant HOOK-P3-PBILL3-INPLACE; upstream-PR candidate \"present interval / motion settings seam\" (P-BILL-2 spec: p-bill-2-spec.md).",
    "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
   },
   {
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
    "base_line": "        const HRESULT result = chain ? chain->Present(1, 0) : E_POINTER;",
-   "reason": "P-BILL-2: kept in place, see p-bill-2-spec.md (const initialiser or argument of a Bill expression read downstream; a VP-V copy of the downstream Bill code would be the relocation A1 forbids)",
+   "reason": "Kept in place under grant HOOK-P3-PBILL3-INPLACE; upstream-PR candidate \"present interval / motion settings seam\" (P-BILL-2 spec: p-bill-2-spec.md).",
    "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
   },
   {
    "file": "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp",
    "base_line": "                const bool currentWillMix=TemporalRenderer::WillMix(m_impl->activeSettings.motion,",
-   "reason": "P-BILL-2: kept in place, see p-bill-2-spec.md (const initialiser or argument of a Bill expression read downstream; a VP-V copy of the downstream Bill code would be the relocation A1 forbids)",
+   "reason": "Kept in place under grant HOOK-P3-PBILL3-INPLACE; upstream-PR candidate \"present interval / motion settings seam\" (P-BILL-2 spec: p-bill-2-spec.md).",
    "approval": "lead 2026-12-05 (P-BILL): in-place wrapped Bill expressions stay and are registered only; owner A1 2026-12-05 06:01 covers the relocations"
   },
   {
