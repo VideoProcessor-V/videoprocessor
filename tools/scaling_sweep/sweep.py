@@ -11,10 +11,12 @@ Read-only on D:\\nn-corpus; writes only under --work.  See README.md.
 """
 import argparse
 import csv
+import hashlib
 import json
 import os
 import re
 import shutil
+import statistics
 import struct
 import subprocess
 import sys
@@ -26,8 +28,8 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 DEFAULT_WORK = r"D:\codex\scaling-sweep"
-DEFAULT_HARNESS = r"D:\codex\videoprocessor\test-eval-harness\tools\eval"
-VP_ROOT = r"D:\codex\videoprocessor\feat-scaling-8b-blend"
+DEFAULT_HARNESS = os.path.join(REPO, "tools", "eval")   # in-tree since the harness merged
+VP_ROOT = REPO   # the built train tree this script lives in
 CANVAS = (3840, 2160)
 SEQ_FRAMES = 24
 STILL_RATE, SEQ_RATE = (24000, 1001), (24, 1)
@@ -49,7 +51,36 @@ GUARDS = ["grain_rms_ratio_Y", "grain_keep_vs_input_Y", "grain_lag1_delta_Y", "g
           "halo_overshoot_Y", "flicker_excess_Y", "ghost_coeff_Y", "smear_Y"]
 GATING = ["psnr_Y", "ssim_Y", "lpips", "halo_overshoot_Y", "grain_rms_ratio_Y", "grain_keep_vs_input_Y",
           "flicker_excess_Y", "ghost_coeff_Y", "smear_Y"]
-SWEEP_NAMES = {1: "downscale", 2: "upscale", 3: "one-axis", 4: "motion"}
+SWEEP_NAMES = {1: "downscale", 2: "upscale", 3: "one-axis", 4: "motion", 5: "m2b", 6: "m3-cost"}
+SWEEP_TOKENS = {"m2b": 5, "m3": 6}   # --sweeps m2b,m3 (CF-D C phase 1: refs/123 M2b motion arm, M3 cost)
+
+# --- CF-D C phase 1 (refs/123 M2b / M3 / M4, N6, N7) -------------------------------------------------------------
+TIERS_JSON = os.path.join(REPO, "docs", "design", "vpv-tiers.json")
+DEFAULT_TIERS = ["Classic", "Low", "Mid"]
+M2B_FORMS = ["up", "down", "route"]
+# M2b point sets (spec Item 5): one parameter varies, the others sit at the middle (index len // 2 of its set).
+M2B_SETS = {"strength": ["0", "0.5", "1.0"], "speed_lo": ["0.05", "0.1", "0.2"], "speed_hi": ["0.3", "0.6"], "floor": ["0", "0.5"]}
+M2B_KEYS = {"strength": "adaptive_motion", "speed_lo": "adaptive_motion_speed_lo", "speed_hi": "adaptive_motion_speed_hi",
+            "floor": "adaptive_motion_floor"}
+M2B_SMOOTH_MS = "250"
+# Metrics (all from tools/eval/eval_metrics.py through eval_harness; nothing is computed here):
+#   shimmer: flicker_excess_Y (flicker_excess: tile-mean temporal variance vs the reference) and ghost_coeff_Y (ghost_coeff:
+#            regression on the motion mask = moving pixels); edge on moving areas: smear_Y (smear: gradient energy ratio out/ref
+#            inside the dilated motion mask, < 1 = softened); grain: grain_keep_vs_input_Y (flat tiles, vs the coded input).
+M2B_METRICS = ["flicker_excess_Y", "ghost_coeff_Y", "smear_Y", "grain_keep_vs_input_Y", "grain_rms_ratio_Y", "halo_overshoot_Y",
+               "ssim_Y", "psnr_Y"]
+# refs/123 N7 item 7: grain keep >= 0.95 on flat tiles (>= 0.90 texture, not scored by the harness), two-sided: mirrored around 1.
+GRAIN_KEEP_FLAT = (0.95, 1.05)
+# "No edge loss" = smear_Y falls by no more than the harness's own tolerance for it (tools/eval/eval_report.py RULES: smear near1, 0.03)
+# or the A/A spread, whichever is larger.
+SMEAR_TOL = 0.03
+# M3 cost: rates and outputs are TOOL geometry lists (the product derives them); ABAB x3 + one A/A run per pair.
+COST_RATES = [24, 30]
+COST_OUTPUTS = [(2560, 1600), (3840, 2160)]
+COST_REPS = 3
+REBASE_FROM = (1920, 1080)   # M2b route / M3 re-based sources: the master is cut to this, then upscaled to the 2160 container
+RECORD_SCHEMA = "cfd-m2b-m4/1"
+DEFAULT_RECORD = r"D:\codex\scaling-sweep\cfd-m2b-m4\record.json"
 
 
 def load_settings():
@@ -153,6 +184,82 @@ def variants_motion(form, best_w):
     return v
 
 
+def load_tier_presets(path=TIERS_JSON):
+    """{tier: {key: value}}: the scaling unit's Classic/Low/Mid presets from the product's tier table (docs/design/vpv-tiers.json)."""
+    with open(path, encoding="utf8") as f:
+        data = json.load(f)
+    unit = next(u for u in data["units"] if u.get("id") == "scaling")
+    return {t: dict(p["set"]) for t, p in unit["presets"].items()}
+
+
+def form_settings(form, tier_set, best_w):
+    """-> (settings, shaders) of one scaling form under a tier preset, before any motion term.
+    up = hybrid upscale; down = hybrid downscale; route = real VP route (upscale_route rebased_only: the re-based picture is
+    upscaled before the output scaler; stage 1 settings = the 8b upscale, then the hybrid downscale when the tier has it on)."""
+    if form == "up":
+        s, sh = up_stage(best_w)
+    elif form == "down":
+        s, sh = down_stage(best_w)
+    else:
+        s, sh = up_stage(best_w)
+        if tier_set.get("adaptive_downscale") == "on":
+            d, dsh = down_stage(best_w)
+            s.update(d)
+            sh = sh + dsh
+        s["upscale_route"] = "rebased_only"
+    s.update(tier_set)
+    return s, list(sh)
+
+
+def m2b_applicable(form, tier_set):
+    """(True, "") or (False, reason): a motion term that has no hybrid stage to adapt, or a route without a re-base, is not swept."""
+    if form == "down" and tier_set.get("adaptive_downscale") != "on":
+        return False, "tier has the hybrid downscale off: no motion term to adapt"
+    if form == "route" and tier_set.get("source_resolution") != "auto":
+        return False, "tier does not re-base (source_resolution native): upscale_route rebased_only has nothing to route"
+    return True, ""
+
+
+def m2b_points():
+    """The M2b 3-point sets: one parameter varies over its set, the others at the middle. -> [dict(id, params, varied)], centre first."""
+    mid = {k: v[len(v) // 2] for k, v in M2B_SETS.items()}
+    pts = {}
+
+    def add(params, varied):
+        pid = "st{strength}_lo{speed_lo}_hi{speed_hi}_fl{floor}".format(**{k: vtag(v) for k, v in params.items()})
+        pts.setdefault(pid, dict(id=pid, params=dict(params), varied=[]))["varied"].append(varied)
+    add(mid, "centre")
+    for k, vals in M2B_SETS.items():
+        for v in vals:
+            add(dict(mid, **{k: v}), k)
+    return list(pts.values())
+
+
+def motion_settings(base, params):
+    s = dict(base)
+    s.update({M2B_KEYS[k]: v for k, v in params.items()})
+    s["adaptive_motion_smooth_ms"] = M2B_SMOOTH_MS
+    return s
+
+
+def variants_m2b(form, tiers, best_w, presets=None):
+    """Per tier: `opt` (adaptive_motion off = the baseline), `aa` (the same settings again: the A/A spread) and one variant per
+    M2b point. Variant ids are `<tier>__<point>`; each variant's baseline is `<tier>__opt`. Tiers where the form does not apply give none."""
+    presets = presets or load_tier_presets()
+    out = []
+    for tier in tiers:
+        tset = presets[tier]
+        if not m2b_applicable(form, tset)[0]:
+            continue
+        base, sh = form_settings(form, tset, best_w)
+        for vid, extra in [("opt", dict(adaptive_motion="off")), ("aa", dict(adaptive_motion="off"))] + \
+                [(p["id"], motion_settings({}, p["params"])) for p in m2b_points()]:
+            v = _V(f"{tier}__{vid}", 5, [(dict(base, **extra), sh)], f"{tier}__opt")
+            v.update(tier=tier, point=vid)
+            out.append(v)
+    return out
+
+
 def camera_expand(variants, key):
     out = []
     for v in variants:
@@ -179,9 +286,9 @@ def geometries(a):
     n_seq = [m[0] for m in MASTERS[:a.n_seq_masters]]
     g = []
 
-    def add(gid, sweep, form, kind, src, out, window=None, masters=None):
+    def add(gid, sweep, form, kind, src, out, window=None, masters=None, **extra):
         g.append(dict(id=gid, sweep=sweep, form=form, kind=kind, src=src, out=out, window=window or out,
-                      pics=make_pics(a, gid, masters or n_still, kind)))
+                      pics=make_pics(a, gid, masters or n_still, kind), **extra))
     for o in ((2560, 1440), (1920, 1080)):
         add(f"s1_down_{o[0]}x{o[1]}", 1, "down", "still", CANVAS, o)
     for s in ((1920, 1080), (2560, 1440), (1280, 720)):
@@ -192,6 +299,12 @@ def geometries(a):
     for m in n_seq:
         add(f"s4_down_{m}", 4, "down", "seq", CANVAS, (2560, 1440), masters=[m])
         add(f"s4_up_{m}", 4, "up", "seq", (1920, 1080), (2560, 1440), masters=[m])
+    for m in n_seq:   # M2b: pans on the master; route = a 1080p picture upscaled into a 2160 container (the re-base must fire)
+        add(f"m2b_up_{m}", 5, "up", "seq", (1920, 1080), (2560, 1440), masters=[m])
+        add(f"m2b_down_{m}", 5, "down", "seq", CANVAS, (2560, 1440), masters=[m])
+        add(f"m2b_route_{m}", 5, "route", "seq", CANVAS, (2560, 1440), masters=[m], rebase_from=REBASE_FROM)
+    for kind, src, extra in (("nat", (1920, 1080), {}), ("rb", CANVAS, dict(rebase_from=REBASE_FROM))):   # M3: one sequence per source kind
+        add(f"m3_{kind}", 6, "route" if extra else "up", "seq", src, COST_OUTPUTS[0], masters=n_seq[:1], **extra)
     return [x for x in g if x["sweep"] in a.sweeps]
 
 
@@ -200,6 +313,10 @@ def geom_variants(a, g):
         v = variants_down()
     elif g["sweep"] in (2, 3):
         v = variants_up(g["sweep"], a.down_w_base)
+    elif g["sweep"] == 5:
+        return variants_m2b(g["form"], a.tiers, a.best_w_base, a.tier_presets)
+    elif g["sweep"] == 6:
+        return []   # M3 jobs are built by Plan.cost_plan, not scored
     else:
         v = variants_motion(g["form"], a.best_w_base)
     if a.camera_model_key and g["sweep"] in (1, 2, 4):
@@ -211,7 +328,7 @@ def geom_variants(a, g):
 def cfg_text(settings, viewport=None):
     kv = dict(S["common"])
     kv.update(settings)
-    kv["source_resolution"] = "native"
+    kv["source_resolution"] = settings.get("source_resolution", "native")   # M2b/M3 tiers set "auto" so the re-base can fire
     body = [f"{k}: {v}" for k, v in kv.items()]
     lines = ["[general]", "persist_profile_selection: false", "[vprenderer]"] + body + ["[vprenderer.Default]"] + body
     if viewport:   # the geometry's screen profile (the first named viewport profile is the default)
@@ -274,8 +391,41 @@ class Plan:
                     self.jobs.append(dict(id=jid, dir=os.path.join(self.work, "vp", jid), geom=g["id"], variant=v["id"], stage=si + 1,
                                           final=last, base=v["base"], feed="stage1" if si == 1 else "delivered",
                                           source=list(route_size(g["src"]) if si == 1 else g["src"]), window=list(window),
-                                          shaders=shaders, hooks=hooks_for(shaders), cfg=cfg_text(settings, g.get("viewport"))))
+                                          shaders=shaders, hooks=hooks_for(shaders), cfg=cfg_text(settings, g.get("viewport")),
+                                          tier=v.get("tier"), point=v.get("point")))
+        self.cost_jobs = self.cost_plan()
         self.check()
+
+    def cost_plan(self):
+        """M3: per tier x rate x output x pair, ABABAB + one extra A (the A/A run). pair `motion` = motion term off (A) / on at the candidate
+        point (B), route off, 1080p source; pair `route` = upscale_route off (A) / rebased_only (B), motion at the candidate, re-based source."""
+        a = self.a
+        jobs = []
+        if 6 not in a.sweeps:
+            return jobs
+        for tier in a.tiers:
+            tset = a.tier_presets[tier]
+            for rate in COST_RATES:
+                for out in COST_OUTPUTS:
+                    for pair in ("motion", "route"):
+                        form = "up" if pair == "motion" else "route"
+                        if not m2b_applicable(form, tset)[0]:
+                            continue
+                        g = self.geom("m3_nat" if pair == "motion" else "m3_rb")
+                        base, sh = form_settings(form, tset, a.best_w_base)
+                        on = motion_settings(base, a.candidate_point)
+                        if pair == "motion":
+                            states = {"A": dict(base, adaptive_motion="off"), "B": on}
+                        else:
+                            states = {"A": dict(on, upscale_route="off"), "B": on}
+                        order = [("A", 1), ("B", 1), ("A", 2), ("B", 2), ("A", 3), ("B", 3), ("AA", 0)]
+                        for state, rep in order:
+                            label = state if state == "AA" else f"{state}{rep}"
+                            jid = f"m3__{tier}__{rate}p__{out[0]}x{out[1]}__{pair}__{label}"
+                            jobs.append(dict(id=jid, dir=os.path.join(self.work, "vp", jid), geom=g["id"], tier=tier, rate=rate, out=list(out),
+                                             pair=pair, label=label, state=state, source=list(g["src"]), window=list(out), shaders=sh,
+                                             hooks=hooks_for(sh), cfg=cfg_text(states["A" if state == "AA" else state])))
+        return jobs
 
     def geom(self, gid):
         return next(g for g in self.geoms if g["id"] == gid)
@@ -305,6 +455,8 @@ class Plan:
             per[sw] = dict(name=SWEEP_NAMES[sw], geometries=len(gs), variants=len({j["variant"] for j in jobs}), jobs=len(jobs),
                            scored_variant_geometries=runs, scored_frames=frames, gpu_h=round(gpu / 3600, 2),
                            score_cpu_h=round((runs * 8 + frames * 3) / 3600, 2))
+            if sw == 6:   # M3: unscored timing runs; every run = start-up + hold + settle
+                per[sw].update(jobs=len(self.cost_jobs), gpu_h=round(len(self.cost_jobs) * (15 + a.cost_hold + a.settle + 2) / 3600, 2))
         return per
 
 
@@ -468,10 +620,12 @@ def prepare_cmd(a, g, pic, master_path, outs):
     sel = f"between(n\\,{pic['frame']}\\,{pic['frame'] + pic['n'] - 1})"
     sw, sh = g["src"]
     ow, oh = g["out"]
+    rb = g.get("rebase_from")   # a re-based source: the master cut to rb (a 1080p picture), then upscaled like a player does (bicubic)
+    to_src = (f"scale={rb[0]}:{rb[1]}:flags=lanczos,scale={sw}:{sh}:flags=bicubic" if rb else f"scale={sw}:{sh}:flags=lanczos")
     fit = (f"scale={CANVAS[0]}:{CANVAS[1]}:force_original_aspect_ratio=increase:flags=lanczos,crop={CANVAS[0]}:{CANVAS[1]}" if g.get("fill") else
            f"scale={CANVAS[0]}:{CANVAS[1]}:force_original_aspect_ratio=decrease:flags=lanczos,pad={CANVAS[0]}:{CANVAS[1]}:(ow-iw)/2:(oh-ih)/2")
     chain = (f"[0:v]select={sel},{fit},format=yuv420p10le,extractplanes=y,split=3[a][b][c];"
-             f"[a]scale={sw}:{sh}:flags=lanczos[s];[b]scale={ow}:{oh}:flags=lanczos[r];[c]scale={ow}:{oh}:flags=bicubic:param0=0:param1=0.5[k]")
+             f"[a]{to_src}[s];[b]scale={ow}:{oh}:flags=lanczos[r];[c]scale={ow}:{oh}:flags=bicubic:param0=0:param1=0.5[k]")
     # ffmpeg 9: -fps_mode is an output option (before each output); extractplanes needs a fixed input format.
     cmd = [a.ffmpeg, "-y", "-v", "error", "-threads", str(a.threads), "-i", master_path, "-filter_complex", chain]
     for label, path in zip("srk", outs):
@@ -531,7 +685,7 @@ def prepare(a, plan):
                 failed.append(f"{g['id']}/{p['tag']}")
                 ok = False
                 continue
-            if a.encode_kbps and g["sweep"] in (2, 4) and g["form"] == "up":
+            if a.encode_kbps and g["sweep"] in (2, 4, 5) and g["form"] == "up":
                 enc, dec = encode_cmds(a, g, p, outs[0])
                 if a.dry_run:
                     print("   ", " ".join(enc), "\n   ", " ".join(dec))
@@ -576,6 +730,12 @@ def wait_quiet(a):
 
 
 def write_jobs(plan):
+    for cj in plan.cost_jobs:
+        os.makedirs(cj["dir"], exist_ok=True)
+        with open(os.path.join(cj["dir"], "render.cfg"), "w", newline=chr(10)) as f:
+            f.write(cj["cfg"])
+        with open(os.path.join(cj["dir"], "job.txt"), "w", newline=chr(10)) as f:
+            f.write(cost_job_text(plan.a, cj, plan.geom(cj["geom"]), plan.work))
     for j in plan.jobs:
         os.makedirs(j["dir"], exist_ok=True)
         with open(os.path.join(j["dir"], "render.cfg"), "w", newline="\n") as f:
@@ -583,7 +743,8 @@ def write_jobs(plan):
         with open(os.path.join(j["dir"], "job.txt"), "w", newline="\n") as f:
             f.write(job_text(plan.a, j, plan.geom(j["geom"]), plan.work))
     with open(os.path.join(plan.work, "plan.json"), "w", newline="\n") as f:
-        json.dump(dict(geoms=plan.geoms, jobs=[{k: v for k, v in j.items() if k != "cfg"} for j in plan.jobs], estimate=plan.estimate()), f, indent=1)
+        json.dump(dict(geoms=plan.geoms, jobs=[{k: v for k, v in j.items() if k != "cfg"} for j in plan.jobs],
+                       cost_jobs=[{k: v for k, v in j.items() if k != "cfg"} for j in plan.cost_jobs], estimate=plan.estimate()), f, indent=1)
 
 
 def export_stage1(plan, j):
@@ -686,7 +847,7 @@ def best_variant(rows):
 
 def report(a, plan):
     out_dir = os.path.join(plan.work, "report")
-    for sw in sorted({g["sweep"] for g in plan.geoms}):
+    for sw in sorted({g["sweep"] for g in plan.geoms} - {6}):
         lines = [f"# Sweep {sw}: {SWEEP_NAMES[sw]}", "",
                  "Mean over the geometry's pictures, candidate vs the sweep's control/baseline (harness protocol `same`, capture luma R10 -> limited codes).",
                  "BTB/WTW rows are not gated here: the R10 capture is full-range RGB, so beyond-limit codes cannot appear (see README).", ""]
@@ -718,13 +879,301 @@ def report(a, plan):
     return 0
 
 
+# ------------------------------------------------------------------------------------ M3 cost (PassTimers live form)
+CLOCK_FIELDS = "clocks.sm,clocks.max.sm,clocks.mem,pstate,temperature.gpu,power.draw,clocks_throttle_reasons.active"
+
+
+def parse_clock_line(line):
+    """One `nvidia-smi --query-gpu=CLOCK_FIELDS --format=csv,noheader,nounits` line -> dict (sm/mem MHz, pstate, temp C, power W, throttle)."""
+    f = [x.strip() for x in line.split(",")]
+    if len(f) < 7:
+        return None
+    return dict(sm_mhz=num(f[0]), sm_max_mhz=num(f[1]), mem_mhz=num(f[2]), pstate=f[3], temp_c=num(f[4]), power_w=num(f[5]), throttle=f[6])
+
+
+def gpu_clocks():
+    """A live clock sample, or None when nvidia-smi is missing (the cost row then says so; a run with no clocks is not trusted)."""
+    try:
+        out = subprocess.run(["nvidia-smi", f"--query-gpu={CLOCK_FIELDS}", "--format=csv,noheader,nounits"], capture_output=True,
+                             text=True, timeout=20).stdout.strip().splitlines()
+        return parse_clock_line(out[0]) if out else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def parse_timers(text):
+    """The LAST PassTimers readout (VP-V/core/PassTimers.h Accumulator::Readout) in a log -> dict(gpu_pass_ms, gpu_group_ms, cpu_work_ms,
+    cpu_wait_ms, gpu_ms = pass + group, rows = [(avg_ms, name)]) or None when the log holds no readout."""
+    i = text.rfind("Timers (GPU passes sampled")
+    if i < 0:
+        return None
+    body = "\n".join(text[i:].splitlines()[:60])
+    tot = {}
+    for label, key in (("GPU pass", "gpu_pass_ms"), ("GPU group", "gpu_group_ms"), ("CPU work", "cpu_work_ms"), ("CPU wait", "cpu_wait_ms")):
+        m = re.search(label + r" total ([0-9.]+) ms avg per timed frame", body)
+        tot[key] = float(m.group(1)) if m else 0.0
+    rows = [(float(m.group(1)), m.group(2).strip()) for m in re.finditer(r"^\s+([0-9.]+) ms avg +[0-9.]+ max \(\d+\)\s+(.*?)\s+[0-9.]+ recent", body, re.M)]
+    tot["gpu_ms"] = tot["gpu_pass_ms"] + tot["gpu_group_ms"]
+    tot["rows"] = rows
+    return tot
+
+
+def cost_job_text(a, cj, g, work):
+    """job.txt of one cost run: the geometry's pan played for `--cost-hold` seconds at the cell's rate, nothing captured."""
+    L = [f"dll {a.renderer_dll}", f"config {os.path.join(cj['dir'], 'render.cfg')}", f"shots {os.path.join(cj['dir'], 'shots')}",
+         f"result {os.path.join(cj['dir'], 'result.txt')}", f"log {os.path.join(cj['dir'], 'vp.log')}",
+         f"source {cj['source'][0]} {cj['source'][1]} {cj['rate']} 1", f"window {cj['window'][0]} {cj['window'][1]}", f"hold {a.cost_hold}"]
+    if cj["shaders"]:
+        L.append("shaders " + " ".join(cj["shaders"]))
+    L.append(f"require_adapter {S['adapter']}")
+    L += [f"require_hook {h}" for h in cj["hooks"]]
+    L += ["nocapture", "motion vectors", f"settle {a.settle}"]
+    L += [f"picture_seq {p['tag']} {src_raw(work, g, p)} {p['n']}" for p in g["pics"]]
+    return "\n".join(L) + "\n"
+
+
+def cost(a, plan):
+    """Runs every cost job once (resumable: cost.json), one at a time, waiting on any other GPU process and never killing one. A
+    clock sample is taken every 5 s once the run is warm and stored with the row (rule: report steady-clock costs)."""
+    env = dict(os.environ, VP_TEST_SHADER_DIR=os.path.dirname(a.renderer_dll), VP_TEST_ADAPTER=S["adapter"])
+    if not a.dry_run:
+        write_jobs(plan)
+    for cj in plan.cost_jobs:
+        out = os.path.join(cj["dir"], "cost.json")
+        job = os.path.join(cj["dir"], "job.txt")
+        if a.dry_run:
+            print(f"    {a.render_tool} {job}")
+            continue
+        if os.path.exists(out):
+            continue
+        wait_quiet(a)
+        t0 = time.time()
+        clocks = [dict(gpu_clocks() or {}, t=0.0, phase="before")]
+        with open(os.path.join(cj["dir"], "run.txt"), "w") as log:
+            proc = subprocess.Popen([a.render_tool, job], env=env, stdout=log, stderr=subprocess.STDOUT)
+            while proc.poll() is None:
+                time.sleep(5)
+                if time.time() - t0 >= 0.5 * a.cost_hold:
+                    clocks.append(dict(gpu_clocks() or {}, t=round(time.time() - t0, 1), phase="run"))
+        try:
+            text = open(os.path.join(cj["dir"], "vp.log"), encoding="utf8", errors="replace").read()
+        except OSError:
+            text = ""
+        with open(out, "w", newline="\n") as f:
+            json.dump(dict(id=cj["id"], rc=proc.returncode, seconds=round(time.time() - t0, 1), clocks=clocks, timers=parse_timers(text)), f, indent=1)
+        print(f"{cj['id']}: rc {proc.returncode}", flush=True)
+    return 0
+
+
+def summarise_cost(runs):
+    """runs = {"A": [ms, ...], "B": [ms, ...], "AA": ms}  (None = no PassTimers readout). ABAB x3 + A/A -> medians, delta (B - A), A/A spread =
+    max(range of the A runs, |A/A run - median A|), and a verdict: measured | within_noise | no_data. A delta inside the spread is NOT a cost."""
+    A, B, aa = runs.get("A") or [], runs.get("B") or [], runs.get("AA")
+    if not A or not B or aa is None or any(x is None for x in A + B):
+        return dict(a_ms=None, b_ms=None, delta_ms=None, aa_spread_ms=None, verdict="no_data")
+    am, bm = statistics.median(A), statistics.median(B)
+    spread = max(max(A) - min(A), abs(aa - am))
+    d = bm - am
+    return dict(a_ms=am, b_ms=bm, delta_ms=d, aa_spread_ms=spread, verdict="measured" if abs(d) > spread else "within_noise")
+
+
+def cost_rows(plan):
+    """Reads cost.json of every cost job -> {(tier, rate, out, pair): summarise_cost(...) + runs + config hashes}."""
+    cells = {}
+    for cj in plan.cost_jobs:
+        key = (cj["tier"], cj["rate"], tuple(cj["out"]), cj["pair"])
+        c = cells.setdefault(key, dict(A=[], B=[], AA=None, runs=[], cfg={}))
+        p = os.path.join(cj["dir"], "cost.json")
+        r = json.load(open(p, encoding="utf8")) if os.path.exists(p) else None
+        ms = r["timers"]["gpu_ms"] if r and r.get("rc") == 0 and r.get("timers") else None
+        if cj["state"] == "AA":
+            c["AA"] = ms
+        else:
+            c[cj["state"]].append(ms)
+        c["cfg"][cj["state"]] = cj["cfg"]
+        c["runs"].append(dict(label=cj["label"], ms=ms, rc=r.get("rc") if r else None, clocks=r.get("clocks") if r else None))
+    out = {}
+    for k, c in cells.items():
+        row = summarise_cost(c)
+        row.update(runs=c["runs"], config_hash=cfg_hash([c["cfg"].get("A", ""), c["cfg"].get("B", "")]))
+        out[k] = row
+    return out
+
+
+# ------------------------------------------------------------------------------------ M2b decision + record
+def cfg_hash(texts):
+    h = hashlib.sha256()
+    for t in texts:
+        h.update(t.encode("utf8"))
+        h.update(b"\0")
+    return h.hexdigest()[:16]
+
+
+def vp_commit_of(path):
+    try:
+        r = subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(path)), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=20)
+        return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def summarise_pair(csv_path):
+    """results.csv -> (candidate means, baseline means, guard fails): the harness already writes both columns (eval_report COLUMNS)."""
+    cand, base, fails = {}, {}, set()
+    with open(csv_path, encoding="utf8", newline="") as f:
+        for r in csv.DictReader(f):
+            for store, col in ((cand, "candidate"), (base, "default")):
+                x = num(r.get(col))
+                if x is not None and x == x and abs(x) != float("inf"):
+                    store.setdefault(r["metric"], []).append(x)
+            if r["flag"] == "FAIL" and r["metric"] in GUARDS:
+                fails.add(r["metric"])
+    mean = (lambda d: {k: sum(v) / len(v) for k, v in d.items()})
+    return mean(cand), mean(base), sorted(fails)
+
+
+def grain_in_band(metrics):
+    """N7 item 7 (flat tiles): grain_keep_vs_input_Y inside the two-sided band; None when the metric is NA."""
+    k = metrics.get("grain_keep_vs_input_Y")
+    return None if k is None else GRAIN_KEEP_FLAT[0] <= k <= GRAIN_KEEP_FLAT[1]
+
+
+def decide_point(base, aa_delta, points):
+    """The M2b rule (refs/123 N6: the motion term is on where it gives less shimmer WITHOUT edge loss).
+    base = metrics of `opt`; aa_delta = |A/A candidate - baseline| per metric (the noise floor); points = [dict(id, params, metrics, fails,
+    complete)]. Gain = drop of flicker_excess_Y vs opt; edge loss = drop of smear_Y vs opt. A point is eligible when it is complete, breaks no
+    guard, keeps grain in the N7 band and loses no more edge than max(A/A spread, SMEAR_TOL). The best eligible point is declared only when its gain
+    exceeds the A/A spread of flicker_excess_Y; otherwise NO winner is declared (and the reason says so)."""
+    sf, ss = aa_delta.get("flicker_excess_Y"), aa_delta.get("smear_Y")
+    if sf is None or ss is None or base.get("flicker_excess_Y") is None or base.get("smear_Y") is None:
+        return dict(declared=False, chosen=None, reason="no A/A spread or no baseline flicker/smear: cannot judge an effect", effect=None, aa_spread=sf)
+    best = None
+    for p in points:
+        m = p["metrics"]
+        if not p.get("complete") or p["fails"] or m.get("flicker_excess_Y") is None or m.get("smear_Y") is None or grain_in_band(m) is False:
+            continue
+        gain = base["flicker_excess_Y"] - m["flicker_excess_Y"]
+        loss = base["smear_Y"] - m["smear_Y"]
+        if loss > max(ss, SMEAR_TOL):
+            continue
+        if best is None or gain > best[0]:
+            best = (gain, p)
+    if best is None:
+        return dict(declared=False, chosen=None, reason="no eligible point (guard FAIL, grain outside the N7 band, edge loss beyond A/A, or incomplete)",
+                    effect=None, aa_spread=sf)
+    gain, p = best
+    if gain <= 0:
+        return dict(declared=False, chosen=None, reason="no point reduces shimmer: motion term off + status (N6)", effect=gain, aa_spread=sf)
+    if gain <= sf:
+        return dict(declared=False, chosen=None, effect=gain, aa_spread=sf,
+                    reason=f"A/A spread {sf:.4g} is not below the best effect {gain:.4g}: NO WINNER DECLARED")
+    return dict(declared=True, chosen=p["id"], params=p["params"], effect=gain, aa_spread=sf, reason="gain above the A/A spread, no edge loss beyond A/A")
+
+
+def m2b_results(plan, tier, form):
+    """Mean over the form's masters of every variant's scored metrics -> (baseline metrics, aa delta, [point dicts], complete flag)."""
+    gs = [g for g in plan.geoms if g["sweep"] == 5 and g["form"] == form]
+    pts = {p["id"]: p for p in m2b_points()}
+    acc = {}
+    for g in gs:
+        for j in [x for x in plan.jobs if x["geom"] == g["id"] and x["final"] and x["variant"].startswith(tier + "__")]:
+            csv_path = os.path.join(plan.work, "score", g["id"], j["variant"], "results.csv")
+            if os.path.exists(csv_path):
+                acc.setdefault(j["variant"].split("__", 1)[1], []).append(summarise_pair(csv_path))
+    nm = len(gs)
+
+    def avg(rows, i):
+        keys = {k for r in rows for k in r[i]}
+        return {k: sum(r[i][k] for r in rows if k in r[i]) / sum(1 for r in rows if k in r[i]) for k in keys}
+    base = avg(acc["opt"], 1) if acc.get("opt") else {}
+    aa = {}
+    if acc.get("aa"):
+        ca, ba = avg(acc["aa"], 0), avg(acc["aa"], 1)
+        aa = {k: abs(ca[k] - ba[k]) for k in ca if k in ba}
+    points = []
+    for pid, rows in acc.items():
+        if pid in ("opt", "aa"):
+            continue
+        m = avg(rows, 0)
+        points.append(dict(id=pid, params=pts[pid]["params"], varied=pts[pid]["varied"], metrics={k: m.get(k) for k in M2B_METRICS},
+                           delta_vs_opt={k: (m[k] - base[k]) if k in m and k in base else None for k in M2B_METRICS},
+                           fails=sorted(set(f for r in rows for f in r[2])), grain_keep_in_band=grain_in_band(m),
+                           complete=len(rows) == nm and bool(acc.get("opt")) and len(acc["opt"]) == nm))
+    return base, aa, sorted(points, key=lambda p: p["id"]), bool(acc.get("opt")) and bool(acc.get("aa")) and nm > 0
+
+
+def build_record(a, plan):
+    presets = a.tier_presets
+    rec = dict(schema=RECORD_SCHEMA, generated=time.strftime("%Y-%m-%d %H:%M:%S"), vp_commit=a.vp_commit or vp_commit_of(a.render_tool),
+               work=plan.work, tiers_source=TIERS_JSON, best_w_base=a.best_w_base,
+               candidate_point=a.candidate_point, tiers={})
+    cells = cost_rows(plan) if plan.cost_jobs else {}
+    for tier in a.tiers:
+        forms = {}
+        for form in M2B_FORMS:
+            ok, why = m2b_applicable(form, presets[tier])
+            if not ok:
+                forms[form] = dict(applicable=False, skipped_reason=why)
+                continue
+            base, aa, points, have = m2b_results(plan, tier, form)
+            cfgs = sorted({(j["variant"], j["cfg"]) for j in plan.jobs if plan.geom(j["geom"])["form"] == form and j.get("tier") == tier
+                           and plan.geom(j["geom"])["sweep"] == 5})
+            forms[form] = dict(applicable=True, config_hash=cfg_hash([f"{v}\n{c}" for v, c in cfgs]), baseline=dict(id=f"{tier}__opt", metrics=base),
+                               aa=dict(id=f"{tier}__aa", spread=aa), points=points,
+                               decision=decide_point(base, aa, points) if have else
+                               dict(declared=False, chosen=None, reason="no scored results (run render and score first)", effect=None, aa_spread=None))
+        rec["tiers"][tier] = dict(preset=presets[tier], forms=forms,
+                                  cost=[dict(rate=k[1], output=list(k[2]), pair=k[3], **{x: v for x, v in row.items()})
+                                        for k, row in sorted(cells.items()) if k[0] == tier],
+                                  chosen={f: forms[f]["decision"]["chosen"] for f in forms if forms[f].get("applicable")
+                                          and forms[f]["decision"]["declared"]})
+    return rec
+
+
+def record_report(rec):
+    L = [f"# CF-D C record ({rec['schema']})", "", f"VP commit {rec['vp_commit']}; generated {rec['generated']}; work {rec['work']}", ""]
+    for tier, t in rec["tiers"].items():
+        L += [f"## Tier {tier}", ""]
+        for form, f in t["forms"].items():
+            if not f["applicable"]:
+                L.append(f"- {form}: not swept ({f['skipped_reason']})")
+                continue
+            d = f["decision"]
+            L.append(f"- {form}: " + (f"CHOSEN {d['chosen']} (gain {d['effect']:.4g} > A/A {d['aa_spread']:.4g})" if d["declared"]
+                                      else f"NO WINNER: {d['reason']}"))
+        for c in t["cost"]:
+            L.append(f"- cost {c['pair']} {c['rate']}p -> {c['output'][0]}x{c['output'][1]}: {c['verdict']}"
+                     + ("" if c["delta_ms"] is None else f" delta {c['delta_ms']:.3f} ms (A/A spread {c['aa_spread_ms']:.3f} ms)"))
+        L.append("")
+    return "\n".join(L) + "\n"
+
+
+def record(a, plan):
+    rec = build_record(a, plan)
+    if a.dry_run:
+        print("   would write", a.record_path, "and", os.path.splitext(a.record_path)[0] + ".md")
+        return 0
+    os.makedirs(os.path.dirname(os.path.abspath(a.record_path)), exist_ok=True)
+    with open(a.record_path, "w", newline="\n") as f:
+        json.dump(rec, f, indent=1)
+    with open(os.path.splitext(a.record_path)[0] + ".md", "w", encoding="utf8", newline="\n") as f:
+        f.write(record_report(rec))
+    print("wrote", a.record_path)
+    return 0
+
+
 # ------------------------------------------------------------------------------------ main
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("stage", choices=["plan", "prepare", "render", "score", "report"])
+    ap.add_argument("stage", choices=["plan", "prepare", "render", "score", "report", "cost", "record"])
     ap.add_argument("--work", default=DEFAULT_WORK)
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--sweeps", default="1,2,3,4", help="comma list of sweeps to include")
+    ap.add_argument("--sweeps", default="1,2,3,4", help="comma list of sweeps: 1-4, m2b (motion arm, 3-point sets), m3 (cost; stage `cost`)")
+    ap.add_argument("--tiers", default=",".join(DEFAULT_TIERS), help="Config tiers (scaling presets of docs/design/vpv-tiers.json) for m2b / m3")
+    ap.add_argument("--candidate-point", default="", help="m3 motion point, e.g. strength=0.5,speed_lo=0.1,speed_hi=0.6,floor=0.5 (default: m2b centre)")
+    ap.add_argument("--cost-hold", type=float, default=35.0, help="m3: seconds each cost run plays (PassTimers reads out every 30 s)")
+    ap.add_argument("--record-path", default=DEFAULT_RECORD, help="stage `record`: the JSON record (a .md report is written beside it)")
+    ap.add_argument("--vp-commit", default="", help="record: VP commit of the build under test (default: git HEAD of the render tool's tree)")
     ap.add_argument("--camera-model-key", default="", help="renderer cfg key; doubles sweeps 1, 2, 4 with KEY: on / off")
     ap.add_argument("--n-masters", type=int, default=3, help="stills: the first N masters")
     ap.add_argument("--n-seq-masters", type=int, default=3, help="sequences (sweep 4): the first N masters")
@@ -744,7 +1193,14 @@ def parse_args(argv=None):
     ap.add_argument("--harness", default=DEFAULT_HARNESS)
     ap.add_argument("--score-python", default=sys.executable, help="python for the harness (LPIPS needs the torch venv, e.g. D:\\hfr\\venv\\Scripts\\python.exe)")
     a = ap.parse_args(argv)
-    a.sweeps = [int(x) for x in a.sweeps.split(",") if x]
+    a.sweeps = [SWEEP_TOKENS[x] if x in SWEEP_TOKENS else int(x) for x in a.sweeps.split(",") if x]
+    a.tier_presets = load_tier_presets()
+    a.tiers = [t for t in a.tiers.split(",") if t]
+    unknown = [t for t in a.tiers if t not in a.tier_presets]
+    if unknown:
+        ap.error(f"unknown tier(s) {unknown}; the tier table has {sorted(a.tier_presets)}")
+    mid = {k: v[len(v) // 2] for k, v in M2B_SETS.items()}
+    a.candidate_point = dict(mid, **dict(kv.split("=") for kv in a.candidate_point.split(",") if kv))
     a.stills = [int(x) for x in a.stills.split(",") if x]
     a.seq_start = {k: int(v) for k, v in (kv.split("=") for kv in a.seq_start.split(",") if kv)}
     return a
@@ -766,24 +1222,27 @@ def main(argv=None):
         print(f"  total GPU ~{round(sum(e['gpu_h'] for e in est.values()), 2)} h (laptop RTX 3050 Ti estimate), score CPU ~{round(sum(e['score_cpu_h'] for e in est.values()), 2)} h")
         for p in plan.problems:
             print("PROBLEM:", p)
-        if a.dry_run:
+        if a.dry_run and plan.jobs:
             print("dry run: nothing written; first job:\n" + job_text(a, plan.jobs[0], plan.geom(plan.jobs[0]["geom"]), plan.work))
+        elif a.dry_run:
+            cj = plan.cost_jobs[0]
+            print("dry run: nothing written; first cost job:" + chr(10) + cost_job_text(a, cj, plan.geom(cj["geom"]), plan.work))
         else:
             os.makedirs(plan.work, exist_ok=True)
             write_jobs(plan)
             print("wrote", os.path.join(plan.work, "plan.json"), "and", len(plan.jobs), "job files")
         return 1 if plan.problems and not a.dry_run else 0
-    if plan.problems and not a.dry_run and a.stage != "report":
+    if plan.problems and not a.dry_run and a.stage not in ("report", "record"):
         print(*["PROBLEM: " + p for p in plan.problems], sep="\n")
         return 1
     if a.stage == "prepare":
         return prepare(a, plan)
-    if a.stage in ("render", "score") and not a.dry_run:
+    if a.stage in ("render", "score", "cost") and not a.dry_run:
         missing = prepared(plan)
         if missing:
             print("PROBLEM: prepare output missing for", ", ".join(missing), "- run prepare first (it must exit 0)")
             return 1
-    return {"render": render, "score": score, "report": report}[a.stage](a, plan)
+    return {"render": render, "score": score, "report": report, "cost": cost, "record": record}[a.stage](a, plan)
 
 
 if __name__ == "__main__":
