@@ -428,6 +428,7 @@ struct VpvHostAccess::ImplState
 	explicit ImplState(const Vpv::HostBridge& billBridge)
 		: bill(billBridge)
 	{
+		ReadRgbCpuFailSeam();
 	}
 
 	~ImplState();
@@ -533,6 +534,29 @@ struct VpvHostAccess::ImplState
 	std::unique_ptr<CDeckLinkRGBToP010VideoFrameFormatter> rgbCpuFormatter;
 	std::string rgbCpuFormatterSignature;
 	std::vector<BYTE> rgbCpuPixels;
+	// "native RGB CPU conversion" row: engaged while a CPU conversion of a raw RGB frame fails, released on the next success.
+	bool rgbCpuConvEngaged = false;
+	bool rgbCpuFalseLogged = false;
+	// Test seam, read once at construction: VP_TEST_RGB_CPU_FAIL = throw:N | false:N (N >= 1); the first N conversions fail.
+	int rgbCpuTestFailMode = 0;   // 0 inert, 1 throw, 2 false
+	int rgbCpuTestFailLeft = 0;
+	void ReadRgbCpuFailSeam()
+	{
+		char v[32]{};
+		if (GetEnvironmentVariableA("VP_TEST_RGB_CPU_FAIL", v, sizeof(v)) == 0 || GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+			return;
+		const std::string text(v);
+		const size_t colon = text.find(':');
+		const std::string kind = text.substr(0, colon);
+		const std::string count = colon == std::string::npos ? std::string() : text.substr(colon + 1);
+		if ((kind != "throw" && kind != "false") || count.empty() || count.size() > 6 ||
+			count.find_first_not_of("0123456789") != std::string::npos || std::stoi(count) < 1)
+		{
+			return;
+		}
+		rgbCpuTestFailLeft = std::stoi(count);
+		rgbCpuTestFailMode = kind == "throw" ? 1 : 2;
+	}
 	std::vector<BYTE> dvFallbackPixels;
 	std::vector<uint32_t> tunnelSdrBgra;
 
@@ -963,6 +987,8 @@ struct VpvHostAccess::ImplState
 		bool bt2020,
 		pl_tex& rgb,
 		pl_tex& luma);
+	void EngageRgbCpuConversionRow();
+	void ReleaseRgbCpuConversionRow();
 	bool UnpackRgbOnCpu(const ConvertedPayload& payload, const VideoState& state);
 	bool UnpackDolbyVisionOnCpu(
 		const ConvertedPayload& payload,

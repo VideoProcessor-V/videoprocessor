@@ -156,6 +156,7 @@ namespace FallbackPlainText
 			{ "capture GPU unpack", "Capture-card frames are being unpacked on the processor instead of the graphics card" },
 			{ "source range override",
 				"Your source range setting is not applied on the processor conversion path; the format's own range is used" },
+			{ "native RGB CPU conversion", "A native RGB capture frame could not be converted on the processor and was dropped" },
 			{ "native RGB GPU unpack", "Native RGB capture frames are being converted on the processor instead of the graphics card" },
 			{ "delay budget", "Playback queue timing was adjusted to stay within the delay budget" },
 			{ "look-ahead", "Playback look-ahead is holding fewer frames than the full design depth" },
