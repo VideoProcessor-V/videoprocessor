@@ -1340,6 +1340,207 @@ namespace VideoProcessorTest
 			Assert::IsFalse(clean.endGated);
 		}
 
+		// RA1-M2 (hardware): with the camera session open vs closed on synthetic frames, verify shared StageSample
+		// timings stay finite and well-formed, cameraPairs advances cleanly, and EnsureSize (resolution changes) +
+		// Stop / Start restart cycles clean up camEventQuery and sessions with zero leaks or violations.
+		BEGIN_TEST_METHOD_ATTRIBUTE(CameraTimingDecoupledAndQueryLifecycleCleanAcrossResizeAndRestart)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CameraTimingDecoupledAndQueryLifecycleCleanAcrossResizeAndRestart)
+		{
+			using namespace NvofCameraStream;
+			using NvOpticalFlow::Sessions;
+			using NvOpticalFlow::SessionKind;
+			const char* test = "CameraTimingDecoupledAndQueryLifecycleCleanAcrossResizeAndRestart";
+			CComPtr<IDXGIAdapter1> nvidia;
+			CComPtr<ID3D11Device> device;
+			if (!NvidiaDeviceOrSkip(test, nvidia, device))
+				return;
+			const uint64_t gpu = Sessions::AdapterKey(device);
+			Assert::IsTrue(gpu != Sessions::kUnknownAdapterKey, L"valid NVIDIA adapter key");
+			Sessions::ResetForTest();
+			VpSkeleton::VramUsers& users = VpSkeleton::VramUsers::Instance();
+			users.ResetForTesting();
+
+			struct ProducerStopGuard
+			{
+				Producer& prod;
+				explicit ProducerStopGuard(Producer& p) : prod(p) {}
+				~ProducerStopGuard() { prod.Stop(); }
+				ProducerStopGuard(const ProducerStopGuard&) = delete;
+				ProducerStopGuard& operator=(const ProducerStopGuard&) = delete;
+			};
+
+			auto vramHeldFor = [&users](uint16_t userId) -> uint64_t {
+				const VpSkeleton::VramUsers::Snapshot snap = users.Take();
+				uint64_t total = 0;
+				for (const auto& h : snap.heldById)
+					if (h.first == userId)
+						total += h.second;
+				return total;
+			};
+
+			auto checkStage = [](const Producer::StageSample& st) {
+				Assert::IsTrue(std::isfinite(st.engineMs) && st.engineMs >= 0.0, L"shared engineMs finite and non-negative");
+				Assert::IsTrue(std::isfinite(st.mapMs) && st.mapMs >= 0.0, L"shared mapMs finite and non-negative");
+				Assert::IsTrue(std::isfinite(st.serviceMs) && st.serviceMs >= st.engineMs + st.mapMs - 1e-9,
+					L"shared serviceMs covers shared engineMs + mapMs");
+				Assert::IsTrue(std::isfinite(st.submitToPublishMs) && st.submitToPublishMs >= 0.0);
+			};
+
+			const Pan pan720(1280, 720, 6, 2, 5150u);
+			const Pan pan540(960, 540, 4, 2, 6260u);
+			const Pan pan720Again(1280, 720, 6, 2, 7370u);
+
+			auto drivePairs = [&](Producer& prod, const Pan& pan, uint64_t gen, int count, bool expectCamera, bool& engineMissing) {
+				prod.Submit(1, gen, pan.Frame(0));
+				int cameraAttached = 0;
+				for (int i = 1; i <= count; ++i)
+				{
+					const uint64_t from = static_cast<uint64_t>(i);
+					const uint64_t to = from + 1;
+					prod.Submit(to, gen, pan.Frame(i));
+					const MotionAhead::FlowPtr flow = WaitPair(prod, from, to);
+					if (!flow)
+					{
+						const std::string err = prod.Error();
+						engineMissing = (gen == 1 && i == 1 && EngineMissing(err));
+						if (!engineMissing)
+							Assert::Fail(Wide("pair " + std::to_string(i) + " gen " + std::to_string(gen) + " failed: " + err).c_str());
+						return 0;
+					}
+					if (expectCamera)
+					{
+						if (flow->camera)
+						{
+							++cameraAttached;
+							const size_t cells = static_cast<size_t>(flow->camera->gridW) * static_cast<size_t>(flow->camera->gridH);
+							Assert::IsTrue(cells > 0 && flow->camera->forward.size() == cells * 2u,
+								L"camera flow payload matches its grid");
+						}
+					}
+					else
+					{
+						Assert::IsTrue(flow->camera == nullptr, L"negative control: camera closed produces no camera flow");
+					}
+				}
+				return cameraAttached;
+			};
+
+			// 1. Camera OPEN across initial 720p run, two EnsureSize resolution changes (720p -> 540p -> 720p),
+			//    and a full Stop() + Start() restart cycle exercising camEventQuery release and recreation.
+			{
+				Producer prod;
+				ProducerStopGuard guard(prod);
+				prod.SetTemporalHints(Producer::HintConsumer::Camera, false);
+				prod.SetTemporalHints(Producer::HintConsumer::Other, true);
+				prod.SetCameraConsumes(true);
+				Assert::IsTrue(prod.Start(device, NvOpticalFlow::Preset::Slow), L"producer started (camera open)");
+
+				bool missing = false;
+				const int camAttached1 = drivePairs(prod, pan720, 1, 6, true, missing);
+				if (missing)
+				{
+					SkipMissing(test, "optical flow engine missing: " + prod.Error());
+					return;
+				}
+				Assert::IsTrue(WaitUntil([&] {
+					const Producer::Stats s = prod.GetStats();
+					return s.pairs >= 6 && s.cameraPairs >= 5;
+				}, 3000));
+				Assert::IsTrue(prod.CameraSession() == CameraState::Open,
+					Wide("phase 1 camera session: " + prod.CameraSessionError()).c_str());
+				Assert::IsTrue(camAttached1 >= 5, L"camera flows attached to published pairs");
+				const Producer::Stats st1 = prod.GetStats();
+				checkStage(st1.lastStage);
+				Assert::IsTrue(st1.stageCount >= 6, L"stage samples recorded");
+				Assert::IsTrue(st1.cameraPairMsSum > 0.0, L"camera timing accumulated separately");
+				Assert::AreEqual(0ull, st1.failures);
+
+				// Resize to 960x540 (triggers EnsureSize releasing and recreating camEventQuery).
+				const unsigned long long camBefore540 = st1.cameraPairs;
+				drivePairs(prod, pan540, 2, 4, true, missing);
+				Assert::IsFalse(missing);
+				Assert::IsTrue(WaitUntil([&] {
+					return prod.GetStats().cameraPairs >= camBefore540 + 3;
+				}, 3000));
+				Assert::IsTrue(prod.CameraSession() == CameraState::Open,
+					Wide("540p resize camera session: " + prod.CameraSessionError()).c_str());
+				const Producer::Stats st2 = prod.GetStats();
+				checkStage(st2.lastStage);
+				Assert::IsTrue(st2.cameraPairs >= camBefore540 + 3, L"cameraPairs advances cleanly after 720p -> 540p EnsureSize");
+				Assert::AreEqual(0ull, st2.failures);
+				Assert::AreEqual(1, Sessions::Open(SessionKind::Engine, gpu));
+				Assert::AreEqual(1, Sessions::Open(SessionKind::Camera, gpu));
+				Assert::AreEqual(0ull, Sessions::Violations());
+
+				// Resize back to 1280x720 (second EnsureSize cycle).
+				const unsigned long long camBefore720 = st2.cameraPairs;
+				drivePairs(prod, pan720Again, 3, 4, true, missing);
+				Assert::IsFalse(missing);
+				Assert::IsTrue(WaitUntil([&] {
+					return prod.GetStats().cameraPairs >= camBefore720 + 3;
+				}, 3000));
+				const Producer::Stats st3 = prod.GetStats();
+				checkStage(st3.lastStage);
+				Assert::IsTrue(st3.cameraPairs >= camBefore720 + 3, L"cameraPairs advances cleanly after 540p -> 720p EnsureSize");
+				Assert::AreEqual(0ull, st3.failures);
+
+				// Stop -> ReleaseEngine releases camEventQuery, sessions, and VRAM declarations cleanly.
+				prod.Stop();
+				Assert::AreEqual(0, Sessions::Open(SessionKind::Engine, gpu), L"engine session closed after Stop");
+				Assert::AreEqual(0, Sessions::Open(SessionKind::Camera, gpu), L"camera session closed after Stop");
+				Assert::AreEqual(0ull, Sessions::Violations());
+				Assert::AreEqual<uint64_t>(0, vramHeldFor(VpSkeleton::kUserNvofProducer), L"producer VRAM withdrawn on Stop");
+				Assert::AreEqual<uint64_t>(0, vramHeldFor(VpSkeleton::kUserNvofCamera), L"camera VRAM withdrawn on Stop");
+
+				// Restart the same Producer instance and verify clean second lifecycle.
+				prod.SetCameraConsumes(true);
+				Assert::IsTrue(prod.Start(device, NvOpticalFlow::Preset::Slow), L"producer restarted cleanly");
+				drivePairs(prod, pan720, 1, 4, true, missing);
+				Assert::IsFalse(missing);
+				Assert::IsTrue(WaitUntil([&] {
+					const Producer::Stats s = prod.GetStats();
+					return s.pairs >= 4 && s.cameraPairs >= 3;
+				}, 3000));
+				const Producer::Stats stRestart = prod.GetStats();
+				checkStage(stRestart.lastStage);
+				Assert::IsTrue(stRestart.cameraPairs >= 3, L"cameraPairs advances cleanly after Stop/Start restart");
+				Assert::AreEqual(0ull, stRestart.failures);
+				prod.Stop();
+				Assert::AreEqual(0, Sessions::Open(SessionKind::Engine, gpu), L"engine session closed after restart Stop");
+				Assert::AreEqual(0, Sessions::Open(SessionKind::Camera, gpu), L"camera session closed after restart Stop");
+				Assert::AreEqual(0ull, Sessions::Violations());
+				Assert::AreEqual<uint64_t>(0, vramHeldFor(VpSkeleton::kUserNvofProducer));
+				Assert::AreEqual<uint64_t>(0, vramHeldFor(VpSkeleton::kUserNvofCamera));
+			}
+
+			// 2. Negative control: camera CLOSED on the exact same 720p frames -> zero cameraPairs / cameraPairMsSum,
+			//    shared lastStage still populated and finite.
+			{
+				Producer off;
+				ProducerStopGuard guard(off);
+				off.SetTemporalHints(Producer::HintConsumer::Other, true);
+				off.SetCameraConsumes(false);
+				Assert::IsTrue(off.Start(device, NvOpticalFlow::Preset::Slow), L"negative control producer started");
+				bool missing = false;
+				drivePairs(off, pan720, 1, 6, false, missing);
+				Assert::IsFalse(missing);
+				Assert::IsTrue(WaitUntil([&] {
+					return off.GetStats().pairs >= 6;
+				}, 3000));
+				const Producer::Stats stOff = off.GetStats();
+				checkStage(stOff.lastStage);
+				Assert::IsTrue(off.CameraSession() == CameraState::NotWanted, L"negative control: camera NotWanted");
+				Assert::AreEqual(0ull, stOff.cameraPairs, L"negative control: zero cameraPairs when camera closed");
+				Assert::AreEqual(0.0, stOff.cameraPairMsSum, L"negative control: zero cameraPairMsSum when camera closed");
+				Assert::AreEqual(0, Sessions::Open(SessionKind::Camera, gpu), L"negative control: no camera session opened");
+				off.Stop();
+				Assert::AreEqual(0, Sessions::Open(SessionKind::Engine, gpu));
+				Assert::AreEqual(0ull, Sessions::Violations());
+			}
+		}
+
 	private:
 		static void RunHardwareSeamAndControl(const char* test, NvofCameraStream::Seam seam, const char* errorWords)
 		{

@@ -439,5 +439,46 @@ namespace MotionValidityTest
 			Assert::AreEqual(kInitial + explicitCount, state.Epoch(),
 				L"every invalidation moved the epoch exactly once");
 		}
+
+		// RA1-M3: PairEpochCurrent(0) fails closed and increments EpochUnstamped() on every call;
+		// a stamped current epoch (negative control) returns true without incrementing EpochUnstamped().
+		BEGIN_TEST_METHOD_ATTRIBUTE(PairEpochCurrentRefusesUnstampedZeroAndCountsIt)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PairEpochCurrentRefusesUnstampedZeroAndCountsIt)
+		{
+			MotionValidity::State state;
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(state.EpochUnstamped()),
+				L"clean state starts with zero unstamped refusals");
+
+			Assert::IsFalse(state.PairEpochCurrent(0), L"unstamped epoch 0 must fail closed");
+			Assert::AreEqual(1ull, static_cast<unsigned long long>(state.EpochUnstamped()),
+				L"first unstamped check increments EpochUnstamped");
+			Assert::IsFalse(state.PairEpochCurrent(0), L"repeated unstamped epoch 0 fails closed");
+			Assert::AreEqual(2ull, static_cast<unsigned long long>(state.EpochUnstamped()),
+				L"second unstamped check increments EpochUnstamped again");
+
+			// Negative control: current stamped epoch succeeds and leaves EpochUnstamped unchanged.
+			const uint64_t current = state.Epoch();
+			Assert::IsTrue(current != 0, L"current epoch is non-zero");
+			Assert::IsTrue(state.PairEpochCurrent(current), L"current stamped epoch is accepted");
+			Assert::AreEqual(2ull, static_cast<unsigned long long>(state.EpochUnstamped()),
+				L"negative control: stamped epoch leaves EpochUnstamped unchanged");
+
+			// Gap invalidation keeps pre-gap stamped pairs valid, while unstamped 0 still fails closed.
+			state.Invalidate(Cause::Gap);
+			Assert::IsTrue(state.PairEpochCurrent(current), L"pre-gap stamped epoch remains valid across Gap");
+			Assert::AreEqual(2ull, static_cast<unsigned long long>(state.EpochUnstamped()));
+			Assert::IsFalse(state.PairEpochCurrent(0), L"unstamped 0 still fails closed after Gap");
+			Assert::AreEqual(3ull, static_cast<unsigned long long>(state.EpochUnstamped()));
+
+			// Non-Gap invalidation refuses an older non-zero epoch without incrementing EpochUnstamped.
+			state.Invalidate(Cause::SettingsChange);
+			Assert::IsFalse(state.PairEpochCurrent(current), L"older non-zero epoch is refused after SettingsChange");
+			Assert::AreEqual(3ull, static_cast<unsigned long long>(state.EpochUnstamped()),
+				L"stale non-zero epoch refusal must not be miscounted as unstamped");
+			Assert::IsTrue(state.PairEpochCurrent(state.Epoch()), L"new current epoch is accepted");
+			Assert::AreEqual(3ull, static_cast<unsigned long long>(state.EpochUnstamped()));
+		}
 	};
 }

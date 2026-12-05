@@ -851,6 +851,78 @@ namespace Tests
 				Assert::IsTrue(d4Valid.produced && d4Valid.record.seq == 2,
 					L"Control: finite seq=4 at lead=2 emits buffered seq=2 normally");
 			}
+
+			// RA1-I2: FrameRoleDetector::PushMissingEvidence(seq) defaults sourceBits to 0 (no invented 10-bit assumption),
+			// closes visibly through AbstainReason::NonFiniteEvidence (Unknown, no kValidRole, nonFiniteEvidence incremented),
+			// and flushes earlier pending frames cleanly in sequence order.
+			BEGIN_TEST_METHOD_ATTRIBUTE(PushMissingEvidenceDefaultZeroSourceBitsClosesNonFiniteAndFlushesPending)
+				TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+			END_TEST_METHOD_ATTRIBUTE()
+			TEST_METHOD(PushMissingEvidenceDefaultZeroSourceBitsClosesNonFiniteAndFlushesPending)
+			{
+				// Feed an 8-bit prefix (zero 10-bit frames anywhere) into two identical lead-2 detectors:
+				// one calls 1-arg PushMissingEvidence(4), the other calls explicit PushMissingEvidence(4, 0).
+				FrameRoleDetector detDefault(2);
+				FrameRoleDetector detExplicitZero(2);
+				for (FrameRoleDetector* d : { &detDefault, &detExplicitZero })
+				{
+					Assert::IsFalse(d->PushAndClassify(MakeEv(1, 0.95, 1.0, 0.0, 0.0, false, false, 8)).produced);
+					Assert::IsFalse(d->PushAndClassify(MakeEv(2, 0.52, 1.0, 0.0, 0.0, false, false, 8)).produced);
+					const auto d3 = d->PushAndClassify(MakeEv(3, 0.91, 1.0, 0.0, 0.0, false, false, 8));
+					Assert::IsTrue(d3.produced && d3.record.seq == 1);
+				}
+
+				const auto missDefault = detDefault.PushMissingEvidence(4);
+				const auto missExplicitZero = detExplicitZero.PushMissingEvidence(4, 0);
+
+				Assert::IsTrue(missDefault.produced, L"missing evidence emits an explicit Unknown record");
+				Assert::AreEqual(static_cast<uint64_t>(4), missDefault.record.seq);
+				Assert::AreEqual(static_cast<uint8_t>(FrameRole::Unknown), missDefault.record.role);
+				Assert::IsTrue((missDefault.record.validityBits & QualityPattern::kValidRole) == 0,
+					L"missing-evidence record must not set kValidRole");
+				Assert::AreEqual(static_cast<uint8_t>(AbstainReason::NonFiniteEvidence),
+					static_cast<uint8_t>(missDefault.abstain));
+				Assert::AreEqual(static_cast<uint64_t>(1), detDefault.Counters().nonFiniteEvidence);
+				Assert::AreEqual(static_cast<uint64_t>(1), detDefault.AbstainCount(AbstainReason::NonFiniteEvidence));
+				Assert::AreEqual(static_cast<uint64_t>(0), detDefault.DroppedRecordCount());
+
+				Assert::AreEqual(static_cast<size_t>(2), missDefault.flushedBeforeCut.size(),
+					L"earlier pending buffered frames 2 and 3 must flush in order");
+				Assert::AreEqual(static_cast<uint64_t>(2), missDefault.flushedBeforeCut[0].record.seq);
+				Assert::AreEqual(static_cast<uint64_t>(3), missDefault.flushedBeforeCut[1].record.seq);
+				Assert::IsTrue(missDefault.flushedBeforeCut[0].produced && missDefault.flushedBeforeCut[1].produced);
+				Assert::IsTrue((missDefault.flushedBeforeCut[0].record.validityBits & QualityPattern::kProvisional) != 0);
+				Assert::IsTrue((missDefault.flushedBeforeCut[1].record.validityBits & QualityPattern::kProvisional) != 0);
+
+				// 1-arg default matches explicit sourceBits=0 identically.
+				Assert::AreEqual(missExplicitZero.record.role, missDefault.record.role);
+				Assert::AreEqual(missExplicitZero.record.validityBits, missDefault.record.validityBits);
+				Assert::AreEqual(static_cast<uint8_t>(missExplicitZero.abstain), static_cast<uint8_t>(missDefault.abstain));
+				Assert::AreEqual(missExplicitZero.flushedBeforeCut.size(), missDefault.flushedBeforeCut.size());
+				Assert::AreEqual(detExplicitZero.Counters().nonFiniteEvidence, detDefault.Counters().nonFiniteEvidence);
+
+				// Causal (lead=0) single-arg PushMissingEvidence closes directly without 10-bit assumption.
+				FrameRoleDetector detCausal(0);
+				const auto missCausal = detCausal.PushMissingEvidence(10);
+				Assert::IsTrue(missCausal.produced);
+				Assert::AreEqual(static_cast<uint64_t>(10), missCausal.record.seq);
+				Assert::AreEqual(static_cast<uint8_t>(FrameRole::Unknown), missCausal.record.role);
+				Assert::AreEqual(static_cast<uint8_t>(AbstainReason::NonFiniteEvidence),
+					static_cast<uint8_t>(missCausal.abstain));
+				Assert::AreEqual(static_cast<uint64_t>(1), detCausal.Counters().nonFiniteEvidence);
+
+				// Negative control: same 8-bit prefix followed by valid 8-bit frame 4 emits seq=2 with zero nonFiniteEvidence.
+				FrameRoleDetector detCtrl(2);
+				detCtrl.PushAndClassify(MakeEv(1, 0.95, 1.0, 0.0, 0.0, false, false, 8));
+				detCtrl.PushAndClassify(MakeEv(2, 0.52, 1.0, 0.0, 0.0, false, false, 8));
+				detCtrl.PushAndClassify(MakeEv(3, 0.91, 1.0, 0.0, 0.0, false, false, 8));
+				const auto validDec = detCtrl.PushAndClassify(MakeEv(4, 0.50, 1.0, 0.0, 0.0, false, false, 8));
+				Assert::IsTrue(validDec.produced && validDec.record.seq == 2);
+				Assert::IsTrue(validDec.flushedBeforeCut.empty());
+				Assert::AreEqual(static_cast<uint64_t>(0), detCtrl.Counters().nonFiniteEvidence,
+					L"negative control: valid 8-bit evidence does not trigger NonFiniteEvidence");
+				Assert::AreEqual(static_cast<uint64_t>(0), detCtrl.AbstainCount(AbstainReason::NonFiniteEvidence));
+			}
 		};
 	}
 }

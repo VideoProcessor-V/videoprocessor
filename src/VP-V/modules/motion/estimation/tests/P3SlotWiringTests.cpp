@@ -625,5 +625,51 @@ namespace P3SlotWiringTest
 			Assert::IsTrue(engine.LaneAheadRegistered(), L"can engage (acquiring) counts as running: registered");
 			Assert::AreEqual<size_t>(1u, spare.Slot().WorkCount());
 		}
+
+		// RA1-M5: exhaustive verification of the 5-argument MatcherRunsForSlot overload across all positive/negative
+		// combinations, with parity against the 6-argument compatibility overload for both pairsExpected values.
+		BEGIN_TEST_METHOD_ATTRIBUTE(FiveArgMatcherRunsForSlotCoversAllCombinationsAndMatchesLegacyOverload)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FiveArgMatcherRunsForSlotCoversAllCombinationsAndMatchesLegacyOverload)
+		{
+			using VpMotion::LaneAhead::MatcherRunsForSlot;
+			const bool bools[] = { false, true };
+			const int caps[] = { 0, 1, 4 };
+			int positiveCount = 0;
+			int negativeCount = 0;
+
+			for (bool present : bools)
+				for (bool engaged : bools)
+					for (bool lowLatency : bools)
+						for (int capacity : caps)
+							for (bool original : bools)
+							{
+								const bool expected = present && engaged && !(lowLatency && capacity == 0) && !original;
+								const bool got5 = MatcherRunsForSlot(present, engaged, lowLatency, capacity, original);
+								Assert::AreEqual(expected, got5, L"5-arg MatcherRunsForSlot must match contract truth table");
+								Assert::AreEqual(got5, MatcherRunsForSlot(present, engaged, false, lowLatency, capacity, original),
+									L"6-arg compatibility overload with pairsExpected=false must match 5-arg");
+								Assert::AreEqual(got5, MatcherRunsForSlot(present, engaged, true, lowLatency, capacity, original),
+									L"6-arg compatibility overload with pairsExpected=true must match 5-arg");
+								if (got5)
+									++positiveCount;
+								else
+									++negativeCount;
+							}
+
+			// Exact truth-table partition over 2 * 2 * 2 * 3 * 2 = 48 states: 5 positive, 43 negative.
+			Assert::AreEqual(5, positiveCount, L"exactly 5 positive combinations in truth table");
+			Assert::AreEqual(43, negativeCount, L"exactly 43 negative combinations in truth table");
+
+			// Explicit single-factor negative controls against a known-positive baseline.
+			Assert::IsTrue(MatcherRunsForSlot(true, true, false, 4, false), L"positive baseline: standard latency");
+			Assert::IsTrue(MatcherRunsForSlot(true, true, true, 1, false), L"positive: low latency with queue ahead capacity > 0");
+			Assert::IsTrue(MatcherRunsForSlot(true, true, false, 0, false), L"positive: capacity 0 outside low latency");
+			Assert::IsFalse(MatcherRunsForSlot(false, true, false, 4, false), L"negative control: absent matcher");
+			Assert::IsFalse(MatcherRunsForSlot(true, false, false, 4, false), L"negative control: not engaged or acquiring");
+			Assert::IsFalse(MatcherRunsForSlot(true, true, true, 0, false), L"negative control: competitive low latency (cap 0)");
+			Assert::IsFalse(MatcherRunsForSlot(true, true, false, 4, true), L"negative control: Original pathway");
+		}
 	};
 }

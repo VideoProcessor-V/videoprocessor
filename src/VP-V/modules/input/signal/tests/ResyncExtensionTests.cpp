@@ -7,6 +7,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <Windows.h>
 #include "CppUnitTest.h"
 
 #include <DebugLog.h>
@@ -20,9 +21,12 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
@@ -976,6 +980,317 @@ namespace Tests
 					}
 				}
 				Assert::AreEqual(faultsBefore, ResyncExtension::ContainedFaults(nullptr));
+			}
+
+			// R7-s10-L1: destroying HostBinding AND freeing/poisoning (PAGE_NOACCESS) heap-allocated Shadow and Drive
+			// inside a FrameSeal subscriber during OnFrame(Begin) on the same thread must return cleanly without touching
+			// freed Shadow/Drive across repeated iterations, and every hook called during/after teardown stays inert.
+			BEGIN_TEST_METHOD_ATTRIBUTE(SameThreadTeardownInsideFrameSealNeverTouchesFreedShadowOrDrive)
+				TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+			END_TEST_METHOD_ATTRIBUTE()
+			TEST_METHOD(SameThreadTeardownInsideFrameSealNeverTouchesFreedShadowOrDrive)
+			{
+				struct ShadowDrivePair
+				{
+					VpResync::Shadow resync;
+					VpResync::Drive resyncDrive;
+				};
+				struct ResetAtExit
+				{
+					~ResetAtExit() { ResyncExtension::ResetLeakedSnapshotsForTest(); }
+				} resetAtExit;
+
+				struct ProtectedHostPage
+				{
+					void* page = nullptr;
+					size_t bytes = 0;
+					ShadowDrivePair* pair = nullptr;
+					bool constructed = false;
+					std::unique_ptr<Vpv::Resync::HostBinding> binding;
+
+					ProtectedHostPage()
+					{
+						SYSTEM_INFO si{};
+						GetSystemInfo(&si);
+						const size_t pageSize = si.dwPageSize > 0 ? static_cast<size_t>(si.dwPageSize) : 4096u;
+						bytes = ((sizeof(ShadowDrivePair) + pageSize - 1u) / pageSize) * pageSize;
+						page = VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+						Assert::IsNotNull(page, L"VirtualAlloc for Shadow/Drive test page");
+						pair = new (page) ShadowDrivePair();
+						constructed = true;
+						binding.reset(new Vpv::Resync::HostBinding(page, pair->resync, pair->resyncDrive));
+						Assert::IsTrue(binding->Registered(), L"HostBinding registered");
+					}
+
+					void TearDownAndProtectNoAccess()
+					{
+						binding.reset();
+						if (constructed)
+						{
+							pair->~ShadowDrivePair();
+							constructed = false;
+						}
+						std::memset(page, 0xDD, bytes);
+						DWORD oldProt = 0;
+						Assert::IsTrue(VirtualProtect(page, bytes, PAGE_NOACCESS, &oldProt) != 0,
+							L"VirtualProtect(PAGE_NOACCESS) arms hardware UAF trap");
+					}
+
+					~ProtectedHostPage()
+					{
+						binding.reset();
+						if (constructed && page)
+						{
+							pair->~ShadowDrivePair();
+							constructed = false;
+						}
+						if (page)
+						{
+							VirtualFree(page, 0, MEM_RELEASE);
+							page = nullptr;
+						}
+					}
+
+					ProtectedHostPage(const ProtectedHostPage&) = delete;
+					ProtectedHostPage& operator=(const ProtectedHostPage&) = delete;
+				};
+
+				ResyncExtension::ResetLeakedSnapshotsForTest();
+				ResyncExtension ext;
+				FakeRenderer live;
+
+				auto invokeAllHooksDead = [&](const void* hostKey, int64_t nextSeq) {
+					const std::vector<std::string> lines = StatusLines(ext, hostKey, RE::StatusKind::Lines);
+					Assert::IsTrue(lines.empty(), L"dead host emits no status lines");
+					(void)StatusLines(ext, hostKey, RE::StatusKind::Fallbacks);
+					RE::IngressContext ic = Frame(hostKey, nextSeq);
+					ext.OnIngress(ic);
+					RE::Context ctx;
+					ctx.host = hostKey;
+					Assert::AreEqual(24.0, ext.OnResolve(RE::Resolve::SourceSignalRate, ctx, 24.0), 1e-12,
+						L"OnResolve returns billValue on dead host");
+					const VpDvResync::Reader::Pending pend = ResyncExtension::TakeDvPending(hostKey);
+					Assert::IsFalse(pend.relatch || pend.hold, L"TakeDvPending is neutral on dead host");
+					std::string reply;
+					Assert::IsTrue(ext.OnCommand(ctx, "resync", "inject full", reply), L"OnCommand handles resync");
+					Assert::AreEqual(std::string("error: no renderer"), reply, L"OnCommand reports dead renderer");
+					const Vpv::Resync::PulldownStep step = Step(hostKey, false);
+					Assert::IsFalse(step.driving || step.reset || step.absorb, L"PulldownResyncStep is neutral on dead host");
+				};
+
+				// Negative control: exact same protected page + subscriber WITHOUT tearing down inside Seal.
+				{
+					ProtectedHostPage ctrl;
+					const void* hostKey = ctrl.page;
+					Apply(ext, hostKey, "on");
+					bool subRan = false;
+					ResyncExtension::SealFor(hostKey)->Subscribe("test-ctrl-keep-alive",
+						[&](const std::shared_ptr<VpIndicator::Indicator>&, uint64_t, VpSeal::FrameSeal::Changed) {
+							subRan = true;
+						});
+					RE::IngressContext c = Frame(hostKey, 1);
+					ext.OnIngress(c);
+					Begin(ext, hostKey, 1);
+					Assert::IsTrue(subRan, L"negative control: FrameSeal subscriber ran");
+					Assert::AreEqual<uint64_t>(0, ResyncExtension::TeardownsInsideSection(),
+						L"negative control: live host teardown count stays 0");
+					Assert::AreEqual<uint64_t>(1, ctrl.pair->resyncDrive.LastSealed(),
+						L"negative control: live host finishes seal bookkeeping");
+					Assert::IsFalse(StatusLines(ext, hostKey, RE::StatusKind::Lines).empty(),
+						L"negative control: live host reports status lines");
+					RE::Context ctx;
+					ctx.host = hostKey;
+					std::string reply;
+					Assert::IsTrue(ext.OnCommand(ctx, "resync", "inject full", reply));
+					Assert::AreEqual(std::string("not armed"), reply, L"negative control: live host answers not armed");
+					Assert::IsTrue(Step(hostKey, false).driving, L"negative control: live host drives pulldown");
+				}
+
+				// Repeated same-thread teardown + PAGE_NOACCESS poisoning inside FrameSeal subscriber.
+				constexpr int kIterations = 5;
+				for (int iter = 0; iter < kIterations; ++iter)
+				{
+					ProtectedHostPage host;
+					const void* hostKey = host.page;
+					Apply(ext, hostKey, "on");
+					bool subRan = false;
+					ResyncExtension::SealFor(hostKey)->Subscribe("test-same-thread-teardown",
+						[&](const std::shared_ptr<VpIndicator::Indicator>&, uint64_t, VpSeal::FrameSeal::Changed) {
+							subRan = true;
+							host.TearDownAndProtectNoAccess();
+							invokeAllHooksDead(hostKey, 2);
+						});
+					RE::IngressContext c = Frame(hostKey, 1);
+					ext.OnIngress(c);
+					// R7-s10-L1: must return cleanly without reading or writing the PAGE_NOACCESS Shadow/Drive page.
+					Begin(ext, hostKey, 1);
+					Assert::IsTrue(subRan, L"teardown subscriber executed inside FrameSeal::Seal");
+					Assert::AreEqual<uint64_t>(static_cast<uint64_t>(iter + 1), ResyncExtension::TeardownsInsideSection(),
+						L"same-thread teardown inside section counted visibly");
+					invokeAllHooksDead(hostKey, 3);
+				}
+
+				bool sawSectionLine = false;
+				const std::string prefix = "resync_teardown_in_section";
+				for (const std::string& line : StatusLines(ext, &live, RE::StatusKind::Fallbacks))
+					if (line.compare(0, prefix.size(), prefix) == 0)
+						sawSectionLine = true;
+				Assert::IsTrue(sawSectionLine, L"Fallbacks shows resync_teardown_in_section");
+				ResyncExtension::ResetLeakedSnapshotsForTest();
+				Assert::AreEqual<uint64_t>(0, ResyncExtension::TeardownsInsideSection());
+			}
+
+			// RA1-I1: holding a reader section open on thread B across the 2 s diagnostic threshold while thread A
+			// destroys HostBinding increments SlowTeardowns() by 1, emits "resync_slow_teardown" in OnStatus(Fallbacks),
+			// and ResetLeakedSnapshotsForTest() clears both. Negative control: fast teardown leaves both clear.
+			BEGIN_TEST_METHOD_ATTRIBUTE(SlowTeardownOverTwoSecondsIsCountedAndShownInFallbacks)
+				TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+			END_TEST_METHOD_ATTRIBUTE()
+			TEST_METHOD(SlowTeardownOverTwoSecondsIsCountedAndShownInFallbacks)
+			{
+				struct ResetAtExit
+				{
+					~ResetAtExit() { ResyncExtension::ResetLeakedSnapshotsForTest(); }
+				} resetAtExit;
+
+				ResyncExtension::ResetLeakedSnapshotsForTest();
+				ResyncExtension ext;
+				FakeRenderer live;
+
+				auto slowLineShown = [&]() {
+					const std::string prefix = "resync_slow_teardown";
+					for (const std::string& line : StatusLines(ext, &live, RE::StatusKind::Fallbacks))
+						if (line.compare(0, prefix.size(), prefix) == 0)
+							return true;
+					return false;
+				};
+
+				Assert::AreEqual<uint64_t>(0, ResyncExtension::SlowTeardowns(), L"clean start: zero slow teardowns");
+				Assert::IsFalse(slowLineShown(), L"clean start: no resync_slow_teardown line");
+
+				// Negative control: fast teardown with no held reader section leaves SlowTeardowns unchanged and emits no line.
+				{
+					VpResync::Shadow fastShadow;
+					VpResync::Drive fastDrive;
+					int fastKey = 0;
+					std::unique_ptr<Vpv::Resync::HostBinding> fastBinding(
+						new Vpv::Resync::HostBinding(&fastKey, fastShadow, fastDrive));
+					Assert::IsTrue(fastBinding->Registered());
+					Apply(ext, &fastKey, "on");
+					RE::IngressContext fc = Frame(&fastKey, 1);
+					ext.OnIngress(fc);
+					Begin(ext, &fastKey, 1);
+					fastBinding.reset();
+					Assert::AreEqual<uint64_t>(0, ResyncExtension::SlowTeardowns(),
+						L"negative control: fast teardown leaves SlowTeardowns at 0");
+					Assert::IsFalse(slowLineShown(), L"negative control: fast teardown emits no resync_slow_teardown line");
+				}
+
+				// Hold a real reader section open on thread B inside a FrameSeal subscriber while thread A destroys HostBinding.
+				VpResync::Shadow shadow;
+				VpResync::Drive drive;
+				int key = 0;
+				std::unique_ptr<Vpv::Resync::HostBinding> binding(new Vpv::Resync::HostBinding(&key, shadow, drive));
+				Assert::IsTrue(binding->Registered());
+				Apply(ext, &key, "on");
+				RE::IngressContext c = Frame(&key, 1);
+				ext.OnIngress(c);
+
+				std::mutex gateMutex;
+				std::condition_variable gateCv;
+				bool inSubscriber = false;
+				bool releaseSubscriber = false;
+				std::atomic<bool> teardownStarted{ false };
+				std::atomic<bool> teardownDone{ false };
+
+				ResyncExtension::SealFor(&key)->Subscribe("test-slow-teardown-gate",
+					[&](const std::shared_ptr<VpIndicator::Indicator>&, uint64_t, VpSeal::FrameSeal::Changed) {
+						{
+							std::lock_guard<std::mutex> lk(gateMutex);
+							inSubscriber = true;
+						}
+						gateCv.notify_all();
+						std::unique_lock<std::mutex> lk(gateMutex);
+						gateCv.wait_for(lk, std::chrono::seconds(10), [&] {
+							return releaseSubscriber;
+						});
+					});
+
+				std::thread readerThread;
+				std::thread teardownThread;
+				struct ThreadGateGuard
+				{
+					std::mutex& m;
+					std::condition_variable& cv;
+					bool& release;
+					std::thread& tA;
+					std::thread& tB;
+					ThreadGateGuard(std::mutex& mtx, std::condition_variable& cond, bool& rel,
+						std::thread& a, std::thread& b)
+						: m(mtx), cv(cond), release(rel), tA(a), tB(b) {}
+					~ThreadGateGuard()
+					{
+						{
+							std::lock_guard<std::mutex> lk(m);
+							release = true;
+						}
+						cv.notify_all();
+						if (tB.joinable())
+							tB.join();
+						if (tA.joinable())
+							tA.join();
+					}
+					ThreadGateGuard(const ThreadGateGuard&) = delete;
+					ThreadGateGuard& operator=(const ThreadGateGuard&) = delete;
+				} threadGuard(gateMutex, gateCv, releaseSubscriber, teardownThread, readerThread);
+
+				readerThread = std::thread([&]() {
+					Begin(ext, &key, 1);
+				});
+
+				{
+					std::unique_lock<std::mutex> lk(gateMutex);
+					Assert::IsTrue(gateCv.wait_for(lk, std::chrono::seconds(5), [&] { return inSubscriber; }),
+						L"reader thread B entered FrameSeal subscriber section");
+				}
+
+				teardownThread = std::thread([&]() {
+					teardownStarted.store(true, std::memory_order_release);
+					binding.reset();
+					teardownDone.store(true, std::memory_order_release);
+				});
+
+				while (!teardownStarted.load(std::memory_order_acquire))
+					std::this_thread::yield();
+
+				// Hold reader section across the 2 s threshold (~2.15 s minimum, bounded wait up to 4 s for scheduler jitter).
+				const auto holdUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(2150);
+				const auto maxWait = std::chrono::steady_clock::now() + std::chrono::milliseconds(4000);
+				while (std::chrono::steady_clock::now() < holdUntil)
+					std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				while (ResyncExtension::SlowTeardowns() == 0 && std::chrono::steady_clock::now() < maxWait)
+					std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+				const bool stillWaitingAtMark = !teardownDone.load(std::memory_order_acquire);
+				{
+					std::lock_guard<std::mutex> lk(gateMutex);
+					releaseSubscriber = true;
+				}
+				gateCv.notify_all();
+				readerThread.join();
+				teardownThread.join();
+
+				Assert::IsTrue(stillWaitingAtMark, L"teardown waited while reader section B remained open");
+				Assert::IsTrue(teardownDone.load(std::memory_order_acquire), L"teardown completed once reader section exited");
+				Assert::AreEqual<uint64_t>(1, ResyncExtension::SlowTeardowns(),
+					L"RA1-I1: slow teardown over 2 s increments SlowTeardowns by 1");
+				Assert::IsTrue(slowLineShown(), L"RA1-I1: OnStatus(Fallbacks) emits resync_slow_teardown line");
+
+				ResyncExtension::ResetLeakedSnapshotsForTest();
+				Assert::AreEqual<uint64_t>(0, ResyncExtension::SlowTeardowns(),
+					L"RA1-I1: ResetLeakedSnapshotsForTest resets SlowTeardowns to 0");
+				Assert::IsFalse(slowLineShown(),
+					L"RA1-I1: ResetLeakedSnapshotsForTest clears resync_slow_teardown line");
 			}
 		};
 

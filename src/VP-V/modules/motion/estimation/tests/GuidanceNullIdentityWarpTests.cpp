@@ -8,6 +8,7 @@
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/modules/motion/estimation/global_model/link/GuidanceCountsRing.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraGuidanceGpu.h>
+#include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
 
 #include <chrono>
 #include <memory>
@@ -2335,6 +2336,91 @@ namespace VideoProcessorTest
 				}
 
 			AssertCleanLibplaceboLog(log, "StillZeroInPlacePreservesMovingHalfPictureAreaAndOobGuardOnNonMultipleOf8Grid");
+		}
+
+		// RA1-M4: mismatched-size or empty-forward external camera flow leaves LastCameraSeed() absent
+		// and populates CameraSeedError() visibly; ReleaseCameraSeed() (via SetCameraSeedWanted(false))
+		// clears CameraSeedError(). Negative control: valid matching-size camera flow populates LastCameraSeed()
+		// with empty CameraSeedError().
+		BEGIN_TEST_METHOD_ATTRIBUTE(MismatchedCameraFlowSetsCameraSeedErrorAndReleaseClearsIt)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MismatchedCameraFlowSetsCameraSeedErrorAndReleaseClearsIt)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			DejudderGpuPlanes a, b;
+			Frames(gpu, a, b);
+
+			auto makeFlow = [](int hw, int hh, bool emptyForward) {
+				auto flow = std::make_shared<MotionAhead::Flow>();
+				flow->halfW = hw;
+				flow->halfH = hh;
+				flow->gridW = (hw + 3) / 4;
+				flow->gridH = (hh + 3) / 4;
+				const size_t n = static_cast<size_t>(flow->gridW) * static_cast<size_t>(flow->gridH) * 2u;
+				if (!emptyForward)
+					flow->forward.assign(n, static_cast<int16_t>(32));
+				flow->backward.assign(n, static_cast<int16_t>(-32));
+				return flow;
+			};
+
+			Dejudder::Settings settings = DejudderTestSettings();
+			settings.opticalFlow = true;
+			settings.opticalFlowCandidate = true;
+			settings.opticalFlowSeed = true;
+			settings.estCandidates = true;
+			settings.opticalFlowCostTrust = false;
+			settings.opticalFlowFbCheck = false;
+			Dejudder::MotionWarp warp(fixture.Log(), gpu, settings);
+
+			const auto shared = makeFlow(kW / 2, kH / 2, false);
+			const auto validCam = makeFlow(kW / 2, kH / 2, false);
+			Dejudder::MotionWarp::SeedState sharedSeed;
+			Dejudder::MotionWarp::SeedState camSeed;
+
+			// Negative control: valid matching-size camera flow populates LastCameraSeed() with empty CameraSeedError().
+			warp.SetCameraSeedWanted(true);
+			warp.SetExternalFlow(shared);
+			warp.SetExternalCameraFlow(validCam);
+			Assert::IsTrue(warp.Estimate(a.planes, b.planes), L"negative control: valid camera flow estimate");
+			Assert::IsTrue(warp.ExternalFlowUsed(), L"shared flow fed the matcher");
+			Assert::IsTrue(warp.LastSeed(sharedSeed), L"shared seed populated");
+			Assert::IsTrue(warp.LastCameraSeed(camSeed), L"negative control: matching camera flow populates LastCameraSeed");
+			Assert::IsNotNull(camSeed.fwd);
+			Assert::IsNotNull(camSeed.bwd);
+			Assert::IsTrue(warp.CameraSeedError().empty(), L"negative control: matching camera flow leaves CameraSeedError empty");
+
+			// Mismatched halfW/halfH camera flow alongside valid shared flow: LastCameraSeed absent, CameraSeedError non-empty.
+			const auto wrongSizeCam = makeFlow(kW / 4, kH / 4, false);
+			warp.SetCameraSeedWanted(true);
+			warp.SetExternalFlow(shared);
+			warp.SetExternalCameraFlow(wrongSizeCam);
+			Assert::IsTrue(warp.Estimate(a.planes, b.planes), L"mismatched-size camera flow keeps shared estimate succeeding");
+			Assert::IsTrue(warp.LastSeed(sharedSeed), L"shared seed remains populated despite camera mismatch");
+			Assert::IsFalse(warp.LastCameraSeed(camSeed), L"RA1-M4: mismatched-size camera flow leaves LastCameraSeed absent");
+			Assert::IsFalse(warp.CameraSeedError().empty(), L"RA1-M4: mismatched-size camera flow sets CameraSeedError");
+			Assert::IsTrue(warp.CameraSeedError().find("size") != std::string::npos,
+				L"RA1-M4: CameraSeedError must mention size mismatch");
+
+			// Empty-forward camera flow (matching dimensions, empty forward vector): LastCameraSeed absent, CameraSeedError set.
+			const auto emptyForwardCam = makeFlow(kW / 2, kH / 2, true);
+			warp.SetCameraSeedWanted(true);
+			warp.SetExternalFlow(shared);
+			warp.SetExternalCameraFlow(emptyForwardCam);
+			Assert::IsTrue(warp.Estimate(a.planes, b.planes), L"empty-forward camera flow keeps shared estimate succeeding");
+			Assert::IsFalse(warp.LastCameraSeed(camSeed), L"RA1-M4: empty-forward camera flow leaves LastCameraSeed absent");
+			Assert::IsFalse(warp.CameraSeedError().empty(), L"RA1-M4: empty-forward camera flow sets CameraSeedError");
+			Assert::IsTrue(warp.CameraSeedError().find("size") != std::string::npos,
+				L"RA1-M4: empty-forward CameraSeedError must mention size mismatch");
+
+			// ReleaseCameraSeed() via SetCameraSeedWanted(false) + Estimate clears CameraSeedError().
+			warp.SetCameraSeedWanted(false);
+			warp.SetExternalFlow(shared);
+			Assert::IsTrue(warp.Estimate(a.planes, b.planes), L"estimate with camSeedWanted=false invokes ReleaseCameraSeed");
+			Assert::IsFalse(warp.LastCameraSeed(camSeed), L"camera seed remains absent after release");
+			Assert::IsTrue(warp.CameraSeedError().empty(), L"RA1-M4: ReleaseCameraSeed must clear CameraSeedError");
 		}
 	};
 }

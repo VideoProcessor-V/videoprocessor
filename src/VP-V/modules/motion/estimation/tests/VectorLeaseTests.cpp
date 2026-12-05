@@ -213,5 +213,95 @@ namespace VideoProcessorTest
 			Assert::AreEqual(3ull, rig.engine.Leases().droppedEpoch, L"the producer stop dropped every lease");
 			Assert::AreEqual(0ull, rig.engine.Leases().live);
 		}
+
+		// RA1-M1: unfed (!fed, no QueueWindowBoard) keeps one lease per stream (shared vs camera),
+		// so CameraFlowOf never evicts the shared FlowOf lease and a stream-local camera miss never evicts shared.
+		BEGIN_TEST_METHOD_ATTRIBUTE(UnfedSingleLeasePerStreamIsolatesSharedAndCamera)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(UnfedSingleLeasePerStreamIsolatesSharedAndCamera)
+		{
+			VpMotion::VectorEngine engine;
+			engine.PublishProducer(std::make_shared<MotionAhead::Producer>());
+			engine.NoteFlowSourceWidth(64);
+			for (uint64_t k = 10; k <= 13; ++k)
+				engine.motionValidity.NoteKept(k);
+
+			std::shared_ptr<MotionAhead::Flow> pair12 = std::const_pointer_cast<MotionAhead::Flow>(FullFlow());
+			std::shared_ptr<MotionAhead::Flow> cam12 = std::const_pointer_cast<MotionAhead::Flow>(FullFlow());
+			for (int16_t& v : cam12->forward)
+				v = static_cast<int16_t>(-v);
+			pair12->camera = cam12;
+
+			const MotionAhead::FlowPtr pair13 = FullFlow();
+			Assert::IsTrue(pair13->camera == nullptr, L"fixture: pair (12, 13) has no camera flow");
+
+			const uint64_t gen = engine.p2Slot->Generation();
+			Assert::IsTrue(engine.p2Slot->Publish(11, 12, gen, pair12));
+			Assert::IsTrue(engine.p2Slot->Publish(12, 13, gen, pair13));
+
+			// 1. Shared FlowOf(12) creates the shared stream lease.
+			VpMotion::FlowView shared12;
+			Assert::IsTrue(engine.FlowOf(12, shared12), L"shared FlowOf(12) succeeds");
+			const float* const shared12Ptr = shared12.x;
+			Assert::IsNotNull(shared12Ptr);
+			Assert::AreEqual(1ull, engine.FlowReads().conversions, L"first shared conversion");
+			Assert::AreEqual(1ull, engine.Leases().live, L"one live shared lease");
+			Assert::AreEqual(0ull, engine.Leases().droppedSingle, L"zero single-lease evictions");
+
+			// 2. CameraFlowOf(12) creates the camera stream lease without evicting shared (11, 12).
+			VpMotion::FlowView camera12;
+			Assert::IsTrue(engine.CameraFlowOf(12, camera12), L"CameraFlowOf(12) succeeds");
+			const float* const camera12Ptr = camera12.x;
+			Assert::IsNotNull(camera12Ptr);
+			Assert::IsTrue(camera12Ptr != shared12Ptr, L"camera lease is distinct from shared lease");
+			Assert::AreEqual(2ull, engine.FlowReads().conversions, L"second conversion for camera stream");
+			Assert::AreEqual(2ull, engine.Leases().live, L"both shared and camera leases live together");
+			Assert::AreEqual(0ull, engine.Leases().droppedSingle, L"camera read must not evict shared lease");
+
+			// 3. Re-reading FlowOf(12) reuses the shared lease (same pointer, zero new conversions).
+			VpMotion::FlowView shared12Again;
+			Assert::IsTrue(engine.FlowOf(12, shared12Again), L"repeated FlowOf(12) succeeds");
+			Assert::IsTrue(shared12Again.x == shared12Ptr, L"reuses shared lease pointer");
+			Assert::AreEqual(2ull, engine.FlowReads().conversions, L"zero new conversions on shared reuse");
+			Assert::AreEqual(2ull, engine.Leases().live);
+			Assert::AreEqual(0ull, engine.Leases().droppedSingle);
+
+			// 4. Negative control / same-stream eviction: FlowOf(13) evicts ONLY shared (11, 12), keeping camera (11, 12).
+			VpMotion::FlowView shared13;
+			Assert::IsTrue(engine.FlowOf(13, shared13), L"FlowOf(13) succeeds");
+			const float* const shared13Ptr = shared13.x;
+			Assert::IsNotNull(shared13Ptr);
+			Assert::AreEqual(3ull, engine.FlowReads().conversions, L"third conversion for shared (12, 13)");
+			Assert::AreEqual(2ull, engine.Leases().live, L"shared (12, 13) + camera (11, 12) remain live");
+			Assert::AreEqual(1ull, engine.Leases().droppedSingle, L"same-stream eviction drops only shared (11, 12)");
+
+			VpMotion::FlowView camera12Again;
+			Assert::IsTrue(engine.CameraFlowOf(12, camera12Again), L"camera (11, 12) survives shared eviction");
+			Assert::IsTrue(camera12Again.x == camera12Ptr, L"camera (11, 12) lease pointer reused intact");
+			Assert::AreEqual(3ull, engine.FlowReads().conversions, L"no reconversion for surviving camera lease");
+
+			// 5. Stream-local miss isolation: CameraFlowOf(13) misses (noPair) without evicting shared (12, 13).
+			VpMotion::FlowView camera13Miss;
+			Assert::IsFalse(engine.CameraFlowOf(13, camera13Miss), L"CameraFlowOf(13) misses when flow->camera is null");
+			Assert::AreEqual(1ull, engine.FlowReads().noPair, L"camera miss counted in noPair");
+			Assert::AreEqual(2ull, engine.Leases().droppedSingle, L"camera miss evicts only camera (11, 12)");
+			Assert::AreEqual(1ull, engine.Leases().live, L"shared (12, 13) survives stream-local camera miss");
+
+			VpMotion::FlowView shared13Again;
+			Assert::IsTrue(engine.FlowOf(13, shared13Again), L"FlowOf(13) still succeeds after camera miss");
+			Assert::IsTrue(shared13Again.x == shared13Ptr, L"shared (12, 13) lease pointer reused intact");
+			Assert::AreEqual(3ull, engine.FlowReads().conversions, L"zero new conversions for surviving shared lease");
+			Assert::AreEqual(1ull, engine.Leases().live);
+			Assert::AreEqual(2ull, engine.Leases().droppedSingle);
+
+			// 6. Negative control (global invalidation): producer stop still clears all leases across streams.
+			engine.PublishProducer(nullptr);
+			VpMotion::FlowView noProd;
+			Assert::IsFalse(engine.CameraFlowOf(13, noProd), L"noProducer returns false");
+			Assert::AreEqual(1ull, engine.FlowReads().noProducer, L"noProducer counted");
+			Assert::AreEqual(0ull, engine.Leases().live, L"global invalidation drops remaining shared lease too");
+			Assert::AreEqual(3ull, engine.Leases().droppedSingle, L"remaining shared lease counted dropped");
+		}
 	};
 }

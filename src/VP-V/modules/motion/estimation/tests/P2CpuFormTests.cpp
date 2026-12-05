@@ -3107,5 +3107,73 @@ namespace VideoProcessorTest
 				}
 			}
 		}
+
+		// RA1-M3: explicit 7-arg Publish with computeEpoch == 0 fails closed in FindCurrent and P2RecordEndingAt
+		// (counted in EpochUnstamped with reason mentioning "unstamped"), while 4-arg Publish stamps the engine epoch;
+		// retaining P2Slot past ~VectorEngine() detaches the epoch source safely (zero UAF).
+		BEGIN_TEST_METHOD_ATTRIBUTE(UnstampedPairEpochFailsClosedAndDetachedSlotSurvivesEngineTeardown)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(UnstampedPairEpochFailsClosedAndDetachedSlotSurvivesEngineTeardown)
+		{
+			VpMotion::VectorEngine engine;
+			engine.PublishProducer(std::make_shared<MotionAhead::Producer>());
+			const uint64_t gen = engine.motionValidity.StreamGeneration();
+			engine.p2Slot->SetGeneration(gen);
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(engine.motionValidity.EpochUnstamped()));
+
+			const MotionAhead::FlowPtr unstampedFlow = MakeFlow(3.0f, true, false);
+			Assert::IsTrue(engine.p2Slot->Publish(10, 11, gen, unstampedFlow, false, VpIndicator::Stamp{}, 0),
+				L"7-arg Publish stores explicit computeEpoch 0 verbatim");
+
+			bool stale = false;
+			const MotionAhead::FlowPtr found = engine.FindCurrent(10, 11, &stale);
+			Assert::IsTrue(found == nullptr, L"FindCurrent refuses unstamped pair (computeEpoch == 0)");
+			Assert::IsTrue(stale, L"FindCurrent marks unstamped pair stale");
+			Assert::AreEqual(1ull, static_cast<unsigned long long>(engine.motionValidity.EpochUnstamped()),
+				L"FindCurrent increments EpochUnstamped");
+
+			VpMotion::P2PairRecord rec;
+			std::string why;
+			Assert::IsFalse(engine.P2RecordEndingAt(11, rec, why), L"P2RecordEndingAt refuses unstamped pair");
+			Assert::IsTrue(Has(why, "unstamped"), L"P2RecordEndingAt reason names unstamped compute epoch");
+			Assert::AreEqual(2ull, static_cast<unsigned long long>(engine.motionValidity.EpochUnstamped()),
+				L"P2RecordEndingAt increments EpochUnstamped");
+
+			// Negative control: 4-arg Publish stamps the engine's current epoch via SetEpochSource and serves cleanly.
+			const MotionAhead::FlowPtr stampedFlow = MakeFlow(6.0f, true, true);
+			Assert::IsTrue(engine.p2Slot->Publish(11, 12, gen, stampedFlow), L"4-arg Publish succeeds");
+			stale = true;
+			const MotionAhead::FlowPtr foundStamped = engine.FindCurrent(11, 12, &stale);
+			Assert::IsTrue(foundStamped == stampedFlow, L"negative control: stamped pair served by FindCurrent");
+			Assert::IsFalse(stale, L"negative control: stamped pair is not stale");
+			why = "prior";
+			Assert::IsTrue(engine.P2RecordEndingAt(12, rec, why), L"negative control: stamped pair served by P2RecordEndingAt");
+			Assert::AreEqual(uint64_t(11), rec.from);
+			Assert::AreEqual(uint64_t(12), rec.to);
+			Assert::AreEqual(2ull, static_cast<unsigned long long>(engine.motionValidity.EpochUnstamped()),
+				L"negative control: stamped pair leaves EpochUnstamped unchanged");
+
+			// Lifetime safety: retain P2Slot past ~VectorEngine(), call 4-arg Publish, verify detached epoch source (0) and no UAF.
+			std::shared_ptr<VpMotion::P2Slot> detached;
+			uint64_t detachedGen = 0;
+			{
+				std::unique_ptr<VpMotion::VectorEngine> temp(new VpMotion::VectorEngine());
+				detached = temp->p2Slot;
+				detachedGen = detached->Generation();
+				Assert::IsTrue(detached != nullptr);
+			}
+			for (uint64_t seq = 20; seq < 24; ++seq)
+			{
+				Assert::IsTrue(detached->Publish(seq, seq + 1, detachedGen, MakeFlow(9.0f, true, false)),
+					L"4-arg Publish on detached P2Slot after ~VectorEngine must not crash or UAF");
+				uint64_t pGen = 99;
+				uint64_t pEpoch = 99;
+				const MotionAhead::FlowPtr stored = detached->Find(seq, seq + 1, pGen, pEpoch);
+				Assert::IsTrue(stored != nullptr, L"pair stored in detached slot");
+				Assert::AreEqual(detachedGen, pGen);
+				Assert::AreEqual(uint64_t(0), pEpoch, L"detached epoch source falls back to 0 without touching freed engine");
+			}
+		}
 	};
 }

@@ -548,5 +548,83 @@ namespace Tests
 			SummaryRegistry::Instance().SetActive(&hostTag, true);
 			Assert::IsFalse(rig.producer.Begin(job));
 		}
+
+		// RA1-I2: RunChunk with a missing summary carrying unknown bit depth (sourceBits == 0) over an 8-bit stream
+		// passes 0 (no 10-bit invention), emits an Unknown record (AbstainReason::NonFiniteEvidence, nonFiniteEvidence
+		// incremented), and flushes earlier pending frames cleanly without drops.
+		BEGIN_TEST_METHOD_ATTRIBUTE(MissingSummaryWithUnknownBitDepthProducesUnknownAndFlushesEarlierFrames)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MissingSummaryWithUnknownBitDepthProducesUnknownAndFlushesEarlierFrames)
+		{
+			auto publishEightBit = [](Rig& rig, uint64_t seq, uint64_t origin, uint64_t period) {
+				SummaryEntry e;
+				e.seq = seq;
+				e.epoch = 0;
+				e.summary.blockiness = (seq - origin) % period == 0 ? 1.0 : 2.0;
+				e.summary.blockiness8 = e.summary.blockiness;
+				e.summary.dominantPeriod = 8.0;
+				e.summary.frameHash32 = HashOf(seq);
+				e.sourceBits = 8;
+				SummaryRegistry::Instance().Publish(rig.host, e);
+			};
+
+			static const int hostMissing = 0;
+			const uint64_t first = 10;
+			const uint64_t missingSeq = 14;
+			Rig rig(&hostMissing, VpSkeleton::kQualityPattern);
+			for (uint64_t s = first; s < missingSeq; ++s)
+				publishEightBit(rig, s, first, 4);
+			// Mark frame 14 missing with sourceBits == 0 (unknown bit depth: exercises RA1-I2 zero-fallback branch).
+			SummaryRegistry::Instance().MarkMissing(&hostMissing, missingSeq, 0, 0);
+			publishEightBit(rig, missingSeq + 1, first, 4);
+			publishEightBit(rig, missingSeq + 2, first, 4);
+			rig.SceneP4(first - 1, missingSeq + 2, true);
+
+			Record r10, r11, r12, r13, r14;
+			Assert::IsTrue(rig.Run(10, true, r10) == VpSkeleton::ChunkResult::Done);
+			Assert::IsTrue(rig.Run(11, false, r11) == VpSkeleton::ChunkResult::Done);
+			Assert::AreEqual(uint64_t(0), rig.producer.Counters().codingEvidenceLate.load());
+			Assert::AreEqual(uint64_t(0), rig.producer.Detector().Counters().nonFiniteEvidence);
+
+			// Job 12 pulls lead-2 frame 14 (missing, sourceBits=0): flushes pending 12 and 13 cleanly and abstains 14.
+			Assert::IsTrue(rig.Run(12, false, r12) == VpSkeleton::ChunkResult::Done);
+			Assert::AreEqual(uint64_t(12), r12.seq);
+			Assert::AreEqual(uint64_t(1), rig.producer.Counters().codingEvidenceLate.load());
+			Assert::AreEqual(uint64_t(1), rig.producer.Detector().Counters().nonFiniteEvidence,
+				L"RA1-I2: missing summary increments nonFiniteEvidence");
+			Assert::AreEqual(uint64_t(1),
+				rig.producer.Detector().AbstainCount(QualityPattern::AbstainReason::NonFiniteEvidence),
+				L"RA1-I2: missing summary abstains with NonFiniteEvidence");
+			Assert::AreEqual(uint64_t(0), rig.producer.Detector().DroppedRecordCount(),
+				L"earlier pending frames flushed cleanly with zero drops");
+
+			Assert::IsTrue(rig.Run(13, false, r13) == VpSkeleton::ChunkResult::Done);
+			Assert::AreEqual(uint64_t(13), r13.seq);
+			Assert::IsTrue((r13.validityBits & QualityPattern::kProvisional) != 0,
+				L"pending frame 13 before missing frame 14 was flushed provisionally");
+
+			Assert::IsTrue(rig.Run(14, false, r14) == VpSkeleton::ChunkResult::Done);
+			Assert::AreEqual(missingSeq, r14.seq);
+			Assert::AreEqual(uint8_t(FrameRole::Unknown), r14.role, L"missing summary produces Unknown role");
+			Assert::IsFalse(HasRole(r14), L"missing summary leaves kValidRole clear");
+
+			// Negative control: identical 8-bit sawtooth where frame 14 is present produces a valid Peak with 0 late / nonFinite.
+			static const int hostCtrl = 0;
+			Rig ctrl(&hostCtrl, VpSkeleton::kQualityPattern);
+			for (uint64_t s = first; s <= missingSeq + 2; ++s)
+				publishEightBit(ctrl, s, first, 4);
+			ctrl.SceneP4(first - 1, missingSeq + 2, true);
+			Record ctrlRec;
+			for (uint64_t s = first; s <= missingSeq; ++s)
+				Assert::IsTrue(ctrl.Run(s, s == first, ctrlRec) == VpSkeleton::ChunkResult::Done);
+			Assert::AreEqual(missingSeq, ctrlRec.seq);
+			Assert::IsTrue(HasRole(ctrlRec), L"negative control: present 8-bit frame 14 has kValidRole");
+			Assert::AreEqual(uint8_t(FrameRole::Peak), ctrlRec.role, L"negative control: frame 14 is a sawtooth Peak");
+			Assert::AreEqual(uint64_t(0), ctrl.producer.Counters().codingEvidenceLate.load());
+			Assert::AreEqual(uint64_t(0), ctrl.producer.Detector().Counters().nonFiniteEvidence);
+			Assert::AreEqual(uint64_t(0),
+				ctrl.producer.Detector().AbstainCount(QualityPattern::AbstainReason::NonFiniteEvidence));
+		}
 	};
 }
