@@ -1372,6 +1372,15 @@ namespace Tests
 		}
 
 	public:
+		// SW-COLOUR S05 N7 (comments only; no bar changed): where the negative-control multipliers come from.
+		// - Unit: kOneJndDeltaEItp = 1 (ITU-R BT.2124: Delta E_ITP = 720 sqrt(dI^2 + dT^2 + dP^2), 1 ~ one JND). Every
+		//   post-T1 leg passes below 1 JND, so a negative control (the pre-T1 mutant of the fix) DISCRIMINATES as soon
+		//   as it exceeds 1 JND; a multiplier above 1 is a magnitude claim and is derived per leg below from the
+		//   scenario's anchors (for greys I ~ PQ(Y), so dE ~ 720 dI). Where no geometric derivation or owner
+		//   specification exists the leg says so (flagged to the integrator, not silently kept).
+		// - Lanes: the VideoProcessor-Test project builds only with VPTestLibplacebo = beta (VP_LIBPLACEBO_BETA is always
+		//   defined; ValidateVpTestLibplacebo errors otherwise), so every "#else ... standard" leg below is not compiled
+		//   in any current lane (dead until a standard-libplacebo test build returns).
 		BEGIN_TEST_METHOD_ATTRIBUTE(FormalDeltaEItpGpuSuiteMeasuresPreVsPostTier1AcrossScenarios)
 		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
@@ -1628,6 +1637,13 @@ namespace Tests
 					cutPreMeanDe += dePre * 0.25;
 					cutPostMeanDe += dePost * 0.25;
 				}
+				// S05 N7 derivation (cut, beta): the mutant keeps the stale 4000-nit detected peak, so the 150-nit scene is
+				// mapped as if it peaked at 4000 nits onto the 150-nit target. Geometric estimate: compressing [0, PQ(4000) =
+				// 0.903] onto [0, PQ(150) = 0.555] maps the 135-nit patch (PQ 0.530) to ~0.326 (~15 nits): dI ~ 0.20,
+				// ~145 JND, while the fix renders it ~identity (< 1 JND). 50 JND (dI > 0.069: the patch rendered below
+				// ~60 nits) is ~1/3 of that estimate, leaving room for the rational curve's shape above a linear
+				// compression.
+				// The standard (#else) leg (3 JND) is dead in the current test build (see the test's header comment).
 #if defined(VP_LIBPLACEBO_BETA)
 				Assert::IsTrue(hadPeakState,
 					L"libplacebo-beta runs peak_detect on DV frames when HDR10+ scene_max is unpopulated");
@@ -1726,6 +1742,11 @@ namespace Tests
 					l9PreMeanDe += dePre / static_cast<double>(kN);
 					l9PostMeanDe += dePost / static_cast<double>(kN);
 				}
+				// S05 N7 (L9): NOT derived from geometry. The mutant's error is libplacebo's perceptual soft-knee compression
+				// of in-gamut P3 colours when the mastering gamut is taken as BT.2020; its constants (deadzone / strength)
+				// are not modelled in this test and no owner specification names a size. Discrimination needs > 1 JND;
+				// the 3x factor is an unsupported magnitude claim, flagged to the integrator (keep, lower to the derived
+				// 1 JND, or model the knee).
 				Assert::IsTrue(l9PreMaxDe > 3.0 * kOneJndDeltaEItp,
 					L"negative control: dropping L9 P3 mastering gamut causes >3.0 JND soft-knee desaturation on P3 display");
 				Assert::IsTrue(l9PostMaxDe < kOneJndDeltaEItp,
@@ -1879,6 +1900,14 @@ namespace Tests
 						l8NaiveAvgMaxDe = (std::max)(l8NaiveAvgMaxDe, DeltaEItpInPrimaries(gpuNaiveAvg.data(), refNits, rawPrim));
 					}
 				}
+				// S05 N7 derivation (L8): decoded trims (code / 4096 + 0.5, saturation vector 1 + (byte - 128) / 256).
+				// - L2 fallback vs the authored P3 L8 reference: slope 0.939 vs 1.064 on t ~ 0.83 (the patch's Y ~ 0.27 x
+				//   peak; PQ ratio at 600 nits) gives dv ~ 0.10, dI ~ 0.10 x PQ(peak) ~ 0.07, ~50 JND before the L8 mid
+				//   contrast, power and chroma terms (L2 has no saturation: 1.0 vs 1.122 x 1.203 = 1.35 on the patch's
+				//   chroma). 8 JND is ~1/6 of the luminance term alone.
+				// - Naive 50/50 P3 / BT.2020 average vs the P3 reference: slope 1.015 vs 1.064 (dI ~ 0.028 x 0.83 ~ 0.023,
+				//   ~17 JND at 600 nits, scaling with PQ(peak)) and chroma gain 1.026 vs 1.35 (-24%). 5 JND is <= 1/3 of
+				//   the luminance term at the lowest tier.
 				Assert::IsTrue(l8PreL2MaxDe > 8.0 * kOneJndDeltaEItp,
 					L"negative control: pre-T1 fallback to L2 on 600-2000n targets diverges by >8.0 JND DeltaE_ITP");
 				Assert::IsTrue(l8NaiveAvgMaxDe > 5.0 * kOneJndDeltaEItp,
@@ -1980,9 +2009,28 @@ namespace Tests
 				pqPixelToNits(outNoL3[1], noL3Mid);
 
 				l3BlindDe = DeltaEItpInPrimaries(noL3Mid, postMid, p3Prim);
+				// S05 N7 derivation (L3-blind): the L3 offsets move the curve's source anchors by avg +180 / 4095 = +0.044
+				// PQ and max -350 / 4095 = -0.085 PQ. The mid patch (Y ~ 39 nits, PQ ~ 0.41) sits just above the 20-nit
+				// average anchor (PQ ~ 0.33), where the curve's output moves by roughly its local slope (~0.3..0.8 on a
+				// 1200 -> 100-nit map) times the anchor shift: dI ~ 0.013..0.035, ~10..25 JND. 3 JND is below the low end
+				// of that estimate.
 				Assert::IsTrue(l3BlindDe > 3.0 * kOneJndDeltaEItp,
 					L"negative control: ignoring L3 scene offsets shifts rendered midtones by >3.0 JND DeltaE_ITP");
 
+				// S05 N7 derivation (fog): the unbounded mutant maps the 0.50-nit scene minimum (PQ 0.116) onto the target
+				// black (0.005 nits, PQ 0.015); the 0.52-nit veil (PQ 0.1174) is only 0.0014 PQ above that minimum, so it
+				// lands within a few thousandths of PQ 0.015 (~0.005-0.01 nits) for any bottom slope below ~10, while the
+				// ideal (static 0.005-nit black) keeps it near its source level. Estimate dI ~ 0.09..0.10: ~65..73 JND.
+				// - > 12 JND (dI > 0.0167: the veil rendered below ~0.34 nits) is ~1/6 of that estimate.
+				// - postVeil > 3 x unbVeil: the 0.05-nit floor (PQ 0.045) leaves the veil ~0.07 PQ above the mapped
+				//   minimum instead of 0.0014, i.e. tens of times brighter at a bottom slope near 1; 3x is far inside.
+				// - fogPostDe < 0.25 x fogUnboundedDe ("removes >= 75% of the crush"): NOT derived. A linear bottom
+				//   segment estimates post ~19 JND vs unbounded ~65 JND (ratio ~0.3), so the bar relies on the rational
+				//   curve's convex bottom; no owner specification states 75%. Flagged to the integrator; the derived
+				//   discriminating requirement is fogPostDe + 1 JND < fogUnboundedDe.
+				// - The standard (#else) GPU fog leg is NON-DISCRIMINATING (PQ min_luma pinned): libplacebo-360 pins the PQ
+				//   shader min_luma to PL_COLOR_HDR_BLACK, so the bounded and the unbounded renders are the same on the
+				//   GPU there and only the CPU ForDm legs test the fix; it is also dead in the current beta-only test build.
 #if defined(VP_LIBPLACEBO_BETA)
 				fogPostDe = DeltaEItpInPrimaries(postVeil, idealVeil, p3Prim);
 				fogUnboundedDe = DeltaEItpInPrimaries(unbVeil, idealVeil, p3Prim);
