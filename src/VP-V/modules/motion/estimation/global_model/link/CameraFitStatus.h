@@ -68,6 +68,11 @@ namespace CameraLink
 		std::atomic<uint64_t> fieldNoField{ 0 };     // the fit had no field to store (pair without a field): P8 has no labels for it
 		std::atomic<uint64_t> fieldNeedBytes{ 0 };   // last undersized miss: bytes the field needed
 		std::atomic<uint64_t> fieldSlotBytes{ 0 };   // last undersized miss: bytes the slot holds
+		// P7 block section (per-block arrays + objects) larger than the P7 slot: NOT written (the record goes out without blocks;
+		// no labels and no guide for that frame)
+		std::atomic<uint64_t> p7BlockTooLarge{ 0 };
+		std::atomic<uint64_t> p7BlockNeedBytes{ 0 }; // last block-section miss: bytes the record needed
+		std::atomic<uint64_t> p7BlockSlotBytes{ 0 }; // last block-section miss: bytes the P7 slot holds
 		std::atomic<uint64_t> guidedRefused{ 0 };    // F2: copies of the guided live field refused by SubmitField (never fitted)
 		std::atomic<uint64_t> seedAbsent{ 0 };       // F2: engine pairs without an optical-flow seed (no fit; camera_fit fallback)
 		// AHEAD FIT (camera_ahead_fit; all stay 0 when it is off). On time = P7 sealed with the frame in the on-time target;
@@ -241,15 +246,17 @@ namespace CameraLink
 	// "camera: fits 120, published 118, late 2, unusable 3, slip 0, queue full 0"
 	inline std::string StatusLine(const FitCounters& c)
 	{
-		char b[1200];
-		std::snprintf(b, sizeof(b), "camera fit: %llu fitted, %llu published, %llu late, %llu not used, %llu slip, %llu timing unknown, %llu queue full, %llu readback dropped, %llu stale lane (refused after a graph rebuild), %llu lane rebinds, %llu fit field too big for its product (no labels for those frames; last need %llu B, slot %llu B), %llu fit field encode failed, %llu fit field without storage, %llu fit field claim refused, %llu fits without a field, %llu refused after stop, %llu epoch resets (numbering restarted: ahead marks and render position reset)",
+		char b[1500];
+		std::snprintf(b, sizeof(b), "camera fit: %llu fitted, %llu published, %llu late, %llu not used, %llu slip, %llu timing unknown, %llu queue full, %llu readback dropped, %llu stale lane (refused after a graph rebuild), %llu lane rebinds, %llu fit field too big for its product (no labels for those frames; last need %llu B, slot %llu B), %llu fit field encode failed, %llu fit field without storage, %llu fit field claim refused, %llu fits without a field, %llu refused after stop, %llu epoch resets (numbering restarted: ahead marks and render position reset)"
+			", %llu P7 block section too big for its slot (no labels, no guide for those frames; last need %llu B, slot %llu B)",
 			(unsigned long long)c.fitted.load(), (unsigned long long)c.published.load(), (unsigned long long)c.late.load(),
 			(unsigned long long)c.unusable.load(), (unsigned long long)c.notFittedSlip.load(),
 			(unsigned long long)c.timingUnknown.load(), (unsigned long long)c.queueFull.load(),
 			(unsigned long long)c.readbackDropped.load(), (unsigned long long)c.staleLane.load(), (unsigned long long)c.rebound.load(),
 			(unsigned long long)c.fieldUndersized.load(), (unsigned long long)c.fieldNeedBytes.load(), (unsigned long long)c.fieldSlotBytes.load(),
 			(unsigned long long)c.fieldEncodeFailed.load(), (unsigned long long)c.fieldNoStorage.load(), (unsigned long long)c.fieldClaimRefused.load(),
-			(unsigned long long)c.fieldNoField.load(), (unsigned long long)c.refusedAfterStop.load(), (unsigned long long)c.epochResets.load());
+			(unsigned long long)c.fieldNoField.load(), (unsigned long long)c.refusedAfterStop.load(), (unsigned long long)c.epochResets.load(),
+			(unsigned long long)c.p7BlockTooLarge.load(), (unsigned long long)c.p7BlockNeedBytes.load(), (unsigned long long)c.p7BlockSlotBytes.load());
 		return b;
 	}
 }

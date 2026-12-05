@@ -87,7 +87,7 @@ namespace CameraLink
 		// read of it. Not set (or a generation that differs from P8's): no field, so no labels.
 		void SetFieldSource(VpSkeleton::LaneLeaseSource source) { m_fieldSource = std::move(source); }
 		// The P7 product's bytes (AnalysisLane/CameraLane Lease(kP7CameraFit)): the P7 slot IS the record's storage for P8's reads (the
-		// seq's existence, the label grid). Not set (or a generation that differs from P8's): no record, so no labels / served absent.
+		// seq's existence, the record with its block arrays). Not set (or a generation that differs from P8's): no record, so no labels / served absent.
 		void SetP7Source(VpSkeleton::LaneLeaseSource source) { m_p7Source = std::move(source); }
 		uint64_t LaneGeneration() const { return m_lease.generation; }
 
@@ -142,10 +142,11 @@ namespace CameraLink
 		// Reads the field's CONTENT from the product slot (stamp gate first, then the slot's ring bytes, then a re-read of the slot so a
 		// recycled ring is never used). False: no field (no labels). No other source exists.
 		bool ReadFitField(const VpSkeleton::LaneLease& lease, uint64_t seq, FieldCopy& out);
-		// P7(seq) from its slot (CameraSmoother::PushFromP7Slot's shape): the slot's ring bytes decoded with DecodeRecordPod, the slot
-		// re-read after the copy so a recycled ring is never used. `blocks` stays null (the POD carries the grid: blockGridW/H). False =
-		// no P7 source, another generation, an unpublished slot or an undecodable record. Render thread.
-		bool ReadP7Record(uint64_t seq, CameraModel::CameraMotion& out) const;
+		// P7(seq) from its slot (CameraLink::ReadP7Slot: the slot's ring bytes decoded with DecodeRecordPod, the slot re-read after the copy so a
+		// recycled ring is never used). withBlocks = true rebuilds `blocks` from the CRD4 block section (what Produce reads); false skips the
+		// allocation (the grid is still in blockGridW/H). False = no P7 source, another generation, an unpublished slot or an undecodable
+		// record. This is P8's only read of P7: no pool, no ICameraLink record call. Render thread.
+		bool ReadP7Record(uint64_t seq, CameraModel::CameraMotion& out, bool withBlocks) const;
 
 		VpSkeleton::LaneLease m_lease;            // render thread only
 		VpSkeleton::LaneLeaseSource m_source;

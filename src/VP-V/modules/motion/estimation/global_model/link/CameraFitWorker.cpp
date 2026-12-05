@@ -836,7 +836,30 @@ namespace CameraLink
 		uint8_t* bytes = m_env.slotBytes ? m_env.slotBytes(ticket.slot)
 			: (lease.bytes ? lease.bytes->Ring(static_cast<size_t>(ticket.slot)) : nullptr);
 		if (bytes)
-			EncodeRecordPod(*fit.record, bytes, kRecordPodMaxBytes);
+		{
+			// The P7 owner's on-time block (CRD4): the facts a consumer needs to judge "on time" from the slot alone (CameraLink.h
+			// OnTimeVerdictOfSlot). They are written HERE, before set->Publish below, so a reader that sees the slot Published sees them.
+			CameraModel::CameraMotion stamped = *fit.record;
+			stamped.onTimeFlags = uint8_t((!countLate ? kOnTimeFlagOnTime : 0) |
+				(job.field && job.field->origin == FieldOrigin::Ahead ? kOnTimeFlagOriginAhead : 0));
+			stamped.p2Epoch = job.field && job.field->haveP2 ? job.field->p2Epoch : 0;
+			const size_t slotBytes = lease.bytes ? lease.bytes->Bytes() : kRecordPodMaxBytes;
+			if (EncodeRecordPod(stamped, bytes, slotBytes) == 0)
+			{
+				// The block section (the per-block arrays + objects) does not fit the product's slot: counted and shown (status line "P7 block
+				// section too big"), never truncated. The record itself still goes out WITHOUT blocks: its pose is valid for P9 and the other
+				// readers; P8 and the guide find no blocks in it and count the frame as unavailable.
+				if (c)
+				{
+					c->p7BlockTooLarge.fetch_add(1, std::memory_order_relaxed);
+					c->p7BlockNeedBytes.store(RecordPodBytesOf(stamped), std::memory_order_relaxed);
+					c->p7BlockSlotBytes.store(slotBytes, std::memory_order_relaxed);
+				}
+				stamped.blocks.reset();
+				stamped.objects.clear();
+				EncodeRecordPod(stamped, bytes, slotBytes);
+			}
+		}
 		// The pool entry is written BEFORE the publish (the seal can accept the instant it is Published) and erased if the
 		// publish turns out late, so a late record is never served.
 		m_env.pool->Put(job.seq, fit.record, ProvenanceOf(job.field.get()), m_env.aheadMode ? &hdr.honoured : nullptr, !countLate);

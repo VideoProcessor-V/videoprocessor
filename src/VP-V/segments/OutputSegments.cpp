@@ -932,7 +932,7 @@ namespace OutputSegments
 				{
 					CameraModel::CameraMotion cam;
 					const double minConfidence = CameraModel::Policy().floor;
-					if (CameraLink::DecodeRecordPod(p7Res.cpu, p7Res.cpuBytes, cam) &&
+					if (CameraLink::DecodeRecordPod(p7Res.cpu, p7Res.cpuBytes, cam, /*withBlocks=*/false) &&
 						cam.valid && CameraModel::ReasonUsable(cam.reason) &&
 						std::isfinite(cam.confidence) && cam.confidence >= minConfidence &&
 						((cam.pairTo == 0 && cam.seq == req.sourceSequence) || cam.pairTo == req.sourceSequence))

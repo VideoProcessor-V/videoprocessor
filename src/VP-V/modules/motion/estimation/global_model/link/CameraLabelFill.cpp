@@ -84,24 +84,18 @@ namespace CameraLink
 		return unreadable();
 	}
 
-	bool CameraLabelFill::ReadP7Record(uint64_t seq, CameraModel::CameraMotion& out) const
+	bool CameraLabelFill::ReadP7Record(uint64_t seq, CameraModel::CameraMotion& out, bool withBlocks) const
 	{
 		if (!m_p7Source)
 			return false;
 		const VpSkeleton::LaneLease pl = m_p7Source();
 		if (!pl.table || !pl.bytes || pl.generation != m_lease.generation)
 			return false;
-		VpSkeleton::SlotSet* p7 = pl.table->Find(VpSkeleton::kP7CameraFit);
-		if (!p7)
+		P7SlotRead r;
+		if (!ReadP7Slot(pl, seq, r, withBlocks, /*withHash=*/false))   // the slot's ring bytes, the slot re-read after the copy (a recycled ring is never used)
 			return false;
-		const VpSkeleton::ReadInfo a = p7->Read(seq, true);
-		if (a.kind != VpSkeleton::ReadInfo::Ring || a.index < 0)
-			return false;
-		const uint8_t* raw = pl.bytes->Ring(static_cast<size_t>(a.index));
-		if (!raw || !DecodeRecordPod(raw, pl.bytes->Bytes(), out))
-			return false;
-		const VpSkeleton::ReadInfo b = p7->Read(seq, true);   // the ring may have been recycled while it was copied
-		return b.kind == VpSkeleton::ReadInfo::Ring && b.index == a.index;
+		out = std::move(r.rec);
+		return true;
 	}
 
 	// The next frame the lane can produce: P7 and its fit field product published (the record is in the P7 slot), P8 slot not yet used, not below the floor.
@@ -125,8 +119,8 @@ namespace CameraLink
 			if (p8->StateOf(s) != VpSkeleton::SlotState::Empty && p8->StateOf(s) != VpSkeleton::SlotState::Released)
 				continue;
 			CameraModel::CameraMotion p7Rec;
-			if (!ReadP7Record(s, p7Rec))
-				continue;
+			if (!ReadP7Record(s, p7Rec, /*withBlocks=*/false) || p7Rec.blockGridW <= 0 || p7Rec.blockGridH <= 0)
+				continue;   // no record in the slot, or one that carries no block grid (the live fill / LabelsFor count that frame)
 			if (pf->StateOf(s) != VpSkeleton::SlotState::Published && pf->StateOf(s) != VpSkeleton::SlotState::Sealed)
 			{
 				// P7 is ready for this frame but its fit field product is not: P8 gets no labels for it. Counted once per frame, by cause.
@@ -167,15 +161,14 @@ namespace CameraLink
 			return;
 		}
 		hdr.honoured = lease.indicator ? lease.indicator->StampOf(seq) : VpIndicator::Stamp();
-		std::shared_ptr<const CameraModel::CameraMotion> rec;
+		CameraModel::CameraMotion rec;                         // P7(seq) decoded from its slot: pose, thresholds and the block arrays
 		FieldCopy& field = m_field;                            // reused decode target (render thread)
-		bool haveField = false;
-		m_link.FitEntryOf(seq, rec);                           // the record only; the field comes from the product slot
-		haveField = rec && ReadFitField(lease, seq, field);    // stamp-gated; a miss is counted by cause (status line)
+		const bool haveRec = ReadP7Record(seq, rec, /*withBlocks=*/true) && rec.blocks;   // the record only; the field comes from the product slot
+		const bool haveField = haveRec && ReadFitField(lease, seq, field);               // stamp-gated; a miss is counted by cause (status line)
 		LabelTarget target;
 		target.live = false;
 		target.index = ticket.slot;
-		if (!rec || !haveField || !m_device.Produce(*rec, &field, target))
+		if (!haveRec || !haveField || !m_device.Produce(rec, &field, target))
 		{
 			pins.Unpin();
 			p8->Abandon(ticket);
@@ -200,20 +193,20 @@ namespace CameraLink
 	{
 		// The live form needs the SEALED P7: a late or rejected fit leaves P8 absent (enabled = 0), never a live fit.
 		// P7 is resolved before P8 within the same seal (topological order), so its slot already says Sealed (a lane result the
-		// seal accepted): Read().kind == Ring. The record itself comes from the pool.
+		// seal accepted): Read().kind == Ring. The record itself comes from that slot (CRD4: pose, thresholds and the block arrays).
 		Rebind();
 		VpSkeleton::SlotSet* p7 = m_lease.table ? m_lease.table->Find(VpSkeleton::kP7CameraFit) : nullptr;
 		const bool p7Sealed = p7 && p7->Read(seq).kind == VpSkeleton::ReadInfo::Ring;
-		std::shared_ptr<const CameraModel::CameraMotion> rec;
+		CameraModel::CameraMotion rec;
 		FieldCopy& field = m_field;   // reused decode target (render thread)
-		bool haveField = false;
+		bool haveRec = false, haveField = false;
 		// The fit field product must be sealed too and carry P7's stamp (it is resolved before P8, like P7): else P8 stays absent (declined, counted).
 		if (p7Sealed)
 		{
-			m_link.FitEntryOf(seq, rec);
-			haveField = rec && ReadFitField(m_lease, seq, field);   // content from the product slot, stamp-gated; a miss is counted by cause
+			haveRec = ReadP7Record(seq, rec, /*withBlocks=*/true) && rec.blocks;   // a record without blocks (older slot, oversize section) declines, counted
+			haveField = haveRec && ReadFitField(m_lease, seq, field);               // content from the product slot, stamp-gated; a miss is counted by cause
 		}
-		if (!rec || !haveField)
+		if (!haveRec || !haveField)
 		{
 			m_counters.declined.fetch_add(1, std::memory_order_relaxed);
 			return false;
@@ -221,7 +214,7 @@ namespace CameraLink
 		LabelTarget target;
 		target.live = true;
 		target.index = liveIndex;
-		if (!m_device.Produce(*rec, &field, target))
+		if (!m_device.Produce(rec, &field, target))
 		{
 			m_counters.declined.fetch_add(1, std::memory_order_relaxed);
 			return false;
@@ -255,9 +248,9 @@ namespace CameraLink
 		}
 		t.index = r.index;
 		const pl_tex tex = m_device.TextureOf(t);
-		// The record is the P7 slot's (CRD3 POD): its block grid sizes the label view; a record without blocks is absent, counted.
+		// The record is the P7 slot's (CRD4 POD): its block grid sizes the label view; a record without a grid is absent, counted.
 		CameraModel::CameraMotion rec;
-		if (!tex || !ReadP7Record(seq, rec) || rec.blockGridW <= 0 || rec.blockGridH <= 0)
+		if (!tex || !ReadP7Record(seq, rec, /*withBlocks=*/false) || rec.blockGridW <= 0 || rec.blockGridH <= 0)
 		{
 			m_counters.absent.fetch_add(1, std::memory_order_relaxed);
 			return false;

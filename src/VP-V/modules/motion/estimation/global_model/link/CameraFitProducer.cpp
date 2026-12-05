@@ -147,7 +147,7 @@ namespace CameraLink
 			return VpSkeleton::ChunkResult::Failed;
 		m_havePending = false;
 		const CameraFitResult r = Fit(m_pending);
-		if (!r.record || !job.out || job.outBytes < kRecordPodMaxBytes)
+		if (!r.record || !job.out || job.outBytes < kRecordPodFixedBytes + kBlockSectionHeaderBytes)
 			return VpSkeleton::ChunkResult::Failed;
 		if (EncodeRecordPod(*r.record, job.out, job.outBytes) == 0)
 			return VpSkeleton::ChunkResult::Failed;

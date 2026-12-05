@@ -207,6 +207,7 @@ namespace CameraLink
 		std::shared_ptr<const CameraModel::CameraMotion> SmoothedRecord(uint64_t seq, bool* smoothedOut = nullptr) const override;
 		std::shared_ptr<const CameraModel::CameraMotion> OnTimeRecord(uint64_t seq, OnTimeCheck check, OnTimeMiss& why) const override;
 		SealVerdict OnTimeSealVerdict(uint64_t seq) const override;
+		bool P2EpochNow(uint64_t& epoch) const override;
 		bool FitEntryOf(uint64_t seq, std::shared_ptr<const CameraModel::CameraMotion>& rec) const override;
 		bool LabelsFor(uint64_t seq, CameraConsumer c, CameraLabelsView& out) override;
 		std::shared_ptr<const CameraModel::GuidanceFrame> GuideFor(uint64_t seq) override;
@@ -289,6 +290,8 @@ namespace CameraLink
 		std::string m_onTimeName;
 		std::function<uint64_t()> m_p2Epoch;
 		std::function<void(AheadCopy&)> m_aheadGlobal;
+		// The owner's own read of P7(seq) from the slot it published into (the on-time target first, then the lag bridge's lane).
+		bool ReadOwnP7Slot(uint64_t seq, P7SlotRead& r) const;
 		bool P2Stale(const PoolEntry& e) const
 		{
 			return e.field.have && e.field.haveP2 && m_p2Epoch && m_p2Epoch() != e.field.p2Epoch;

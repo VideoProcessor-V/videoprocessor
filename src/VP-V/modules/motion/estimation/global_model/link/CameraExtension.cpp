@@ -611,7 +611,17 @@ namespace Vpv
 					return true;
 				};
 				hooks.onRenderThread = [sp]() { return sp->renderThread.load(std::memory_order_relaxed) == std::this_thread::get_id(); };
-				hooks.p7 = st.lane.Source(VpSkeleton::kP7CameraFit);   // the guide reads P7 from its slot (skip confirmation), not the pool
+				// The guide reads camera(N) from the P7 SLOT only (verdict, record, skip confirmation), never the pool. An on-time record is published
+				// into the skeleton lane (the on-time target), a bridged one into the camera graph's own lane: with the ahead fit the primary source is
+				// the on-time lease (per use, a rebuilt lane is followed) and the camera lane is the bridge fallback that names a bridged record.
+				if (st.demand)
+				{
+					Skeleton::IExternalDemand* onTimeDemand = st.demand;
+					hooks.p7 = [onTimeDemand, host]() { return onTimeDemand->LeaseFor(host, VpSkeleton::kP7CameraFit); };
+					hooks.p7Bridge = st.lane.Source(VpSkeleton::kP7CameraFit);
+				}
+				else
+					hooks.p7 = st.lane.Source(VpSkeleton::kP7CameraFit);
 				st.adapter.reset(new CameraLink::CameraGuidanceAdapter(*st.core, gs, hooks));
 				std::unique_ptr<CameraLink::IGuidanceCountsSource> counts;
 				if (st.gpu)
