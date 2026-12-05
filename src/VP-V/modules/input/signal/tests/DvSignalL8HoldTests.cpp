@@ -182,6 +182,40 @@ namespace Tests
 			Assert::AreEqual<uint32_t>(2, t.Runs());
 		}
 
+		// GEM-007 (ported from the retired DvResyncReaderTests::GapBeyondTheHoldIsLostAndListed (b), now on the real
+		// Tracker): a run of rejected pictures with NO metadata held still keeps its span, so a counter gap from dropped
+		// pictures reads as the gap it is, not as the two pictures seen. RunSpan() feeds the static cap
+		// (DvTunnelMetadataExtension::OnPicture) and the resync reader's loss state (DvResyncReader.h).
+		// Green on c9a7edae8 (GEM-007 is in DvMetadataHold.h). It fails under the mutation that moves `m_lastSpan = span`
+		// below the `if (!haveMetadata) return` in Tracker::OnPicture: the no-metadata pictures then never record their
+		// span and RunSpan() reads 0 at both counters. Control: the same counters with metadata held give Held then
+		// Static with the same span (unaffected by that mutation), and an accepted picture ends the run (RunSpan() 0).
+		TEST_METHOD(NoMetadataRunKeepsItsSpanAcrossACounterGap)
+		{
+			using P = DvMetadataHold::Phase;
+			const uint64_t firstCounter = 100, lastCounter = 110;   // the counters of the retired test
+			const uint64_t gapSpan = lastCounter - firstCounter + 1;   // source pictures the run covers, drops included
+			for (const bool haveMetadata : { false, true })
+			{
+				const std::wstring leg = haveMetadata ? L" (control: metadata held)" : L" (no metadata held)";
+				DvMetadataHold::Tracker t;
+				t.SetRate(24.0, 2.0);
+				const uint32_t hold = t.HoldPictures();
+				Assert::IsTrue(hold >= 1 && gapSpan > hold, (L"precondition: the gap is beyond the hold" + leg).c_str());
+				Assert::AreEqual<uint64_t>(0, t.RunSpan(), (L"no run before the first rejection" + leg).c_str());
+				const P first = t.OnPicture(false, haveMetadata, firstCounter);
+				Assert::IsTrue(first == (haveMetadata ? P::Held : P::Own), (L"first rejected picture" + leg).c_str());
+				Assert::AreEqual<uint64_t>(1, t.RunSpan(), (L"the run's first picture: span 1" + leg).c_str());
+				const P last = t.OnPicture(false, haveMetadata, lastCounter);
+				Assert::IsTrue(last == (haveMetadata ? P::Static : P::Own), (L"after the gap" + leg).c_str());
+				Assert::AreEqual<uint64_t>(gapSpan, t.RunSpan(), (L"the run spans the gap, not the pictures seen" + leg).c_str());
+				Assert::AreEqual<uint32_t>(2, t.RejectedPictures(), (L"only two rejected pictures were seen" + leg).c_str());
+				Assert::AreEqual<uint32_t>(1, t.Runs(), (L"one run" + leg).c_str());
+				Assert::IsTrue(t.OnPicture(true, true, lastCounter + 1) == P::Own, (L"an accepted picture" + leg).c_str());
+				Assert::AreEqual<uint64_t>(0, t.RunSpan(), (L"an accepted picture ends the run" + leg).c_str());
+			}
+		}
+
 		TEST_METHOD(StaticKeepsTheTitleAndDropsTheShot)
 		{
 			VpvDolbyVisionMetadata md;
