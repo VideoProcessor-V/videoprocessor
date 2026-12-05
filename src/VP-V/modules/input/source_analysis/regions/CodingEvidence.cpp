@@ -1029,6 +1029,156 @@ namespace CodingEvidence
 				hosts_.erase(it);
 			}
 		}
+		// FP3: the CPU summaries reduced from these grids go with them (every ClearHost site of the P16 outputs is a discontinuity,
+		// teardown or graph rebuild after which a summary of the old epoch must never be read).
+		SummaryRegistry::Instance().ClearHost(host);
+	}
+
+	size_t SummaryRegistry::CapacityPerHost()
+	{
+		return static_cast<size_t>(VpSkeleton::RingWindowFrames(2u, VpSkeleton::kAheadCeiling));
+	}
+
+	SummaryRegistry& SummaryRegistry::Instance()
+	{
+		static SummaryRegistry* const instance = new SummaryRegistry();
+		return *instance;
+	}
+
+	void SummaryRegistry::Publish(const void* host, const SummaryEntry& entry)
+	{
+		std::lock_guard<std::mutex> g(mutex_);
+		std::vector<SummaryEntry>& vec = hosts_[host].entries;
+		bool replaced = false;
+		for (SummaryEntry& e : vec)
+			if (e.seq == entry.seq)
+			{
+				e = entry;
+				replaced = true;
+				break;
+			}
+		if (!replaced)
+		{
+			if (vec.size() >= CapacityPerHost())
+			{
+				// Bounded: the oldest seq goes first (by seq, not by arrival: an ahead frame may publish before an older one).
+				size_t oldest = 0;
+				for (size_t i = 1; i < vec.size(); ++i)
+					if (vec[i].seq < vec[oldest].seq)
+						oldest = i;
+				vec.erase(vec.begin() + static_cast<std::ptrdiff_t>(oldest));
+			}
+			vec.push_back(entry);
+		}
+		if (entry.missing)
+			missing_.fetch_add(1, std::memory_order_relaxed);
+		else
+			published_.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	void SummaryRegistry::MarkMissing(const void* host, uint64_t seq, uint64_t epoch, int sourceBits)
+	{
+		SummaryEntry e;
+		e.seq = seq;
+		e.epoch = epoch;
+		e.sourceBits = sourceBits;
+		e.missing = true;
+		Publish(host, e);
+	}
+
+	bool SummaryRegistry::Find(const void* host, uint64_t seq, uint64_t epoch, SummaryEntry* out) const
+	{
+		std::lock_guard<std::mutex> g(mutex_);
+		const auto it = hosts_.find(host);
+		if (it == hosts_.end())
+			return false;
+		for (const SummaryEntry& e : it->second.entries)
+			if (e.seq == seq && e.epoch == epoch)
+			{
+				if (out)
+					*out = e;
+				return true;
+			}
+		return false;
+	}
+
+	bool SummaryRegistry::FindSeq(const void* host, uint64_t seq, SummaryEntry* out) const
+	{
+		std::lock_guard<std::mutex> g(mutex_);
+		const auto it = hosts_.find(host);
+		if (it == hosts_.end())
+			return false;
+		for (const SummaryEntry& e : it->second.entries)
+			if (e.seq == seq)
+			{
+				if (out)
+					*out = e;
+				return true;
+			}
+		return false;
+	}
+
+	bool SummaryRegistry::NewestSeq(const void* host, uint64_t* seq) const
+	{
+		std::lock_guard<std::mutex> g(mutex_);
+		const auto it = hosts_.find(host);
+		if (it == hosts_.end() || it->second.entries.empty())
+			return false;
+		uint64_t best = it->second.entries.front().seq;
+		for (const SummaryEntry& e : it->second.entries)
+			best = (std::max)(best, e.seq);
+		if (seq)
+			*seq = best;
+		return true;
+	}
+
+	void SummaryRegistry::SetActive(const void* host, bool active)
+	{
+		std::lock_guard<std::mutex> g(mutex_);
+		if (!active)
+		{
+			const auto it = hosts_.find(host);
+			if (it != hosts_.end())
+				it->second.active = false;
+			return;
+		}
+		hosts_[host].active = true;
+	}
+
+	bool SummaryRegistry::Active(const void* host) const
+	{
+		std::lock_guard<std::mutex> g(mutex_);
+		const auto it = hosts_.find(host);
+		return it != hosts_.end() && it->second.active;
+	}
+
+	size_t SummaryRegistry::CountOf(const void* host) const
+	{
+		std::lock_guard<std::mutex> g(mutex_);
+		const auto it = hosts_.find(host);
+		return it == hosts_.end() ? 0u : it->second.entries.size();
+	}
+
+	uint64_t SummaryRegistry::Generation(const void* host) const
+	{
+		std::lock_guard<std::mutex> g(mutex_);
+		const auto it = generations_.find(host);
+		return it == generations_.end() ? 0u : it->second;
+	}
+
+	bool SummaryRegistry::PublishIfCurrent(const void* host, uint64_t generation, const SummaryEntry& entry)
+	{
+		if (Generation(host) != generation)
+			return false;
+		Publish(host, entry);
+		return true;
+	}
+
+	void SummaryRegistry::ClearHost(const void* host)
+	{
+		std::lock_guard<std::mutex> g(mutex_);
+		hosts_.erase(host);
+		++generations_[host];
 	}
 
 	const GpuBlockOutput* GpuOutputOf(const VpSkeleton::AcquireResult& r)
