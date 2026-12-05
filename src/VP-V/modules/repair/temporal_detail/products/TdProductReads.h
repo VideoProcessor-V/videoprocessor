@@ -19,7 +19,8 @@
 //
 // Reset 1 ships the PLACEHOLDER producer: PlaceholderSnapshot() publishes nothing, and kEngineRequestedToday is false (the constant
 // of the unwired build). FP4: the request is now the live setting, EngineRequested() (the host unit sets it to temporal_detail != off
-// and not Original); it is false by default, so with temporal_detail off every call is "not requested" and no status line appears. Reset 2 replaces the placeholder with the engine's snapshot and flips the request
+// and not Original); it is false by default, so with temporal_detail off every call is "not requested" and no status line
+// appears. Reset 2 replaces the placeholder with the engine's snapshot and flips the request
 // to its key; nothing in the consumers changes. Pure functions over plain structs (no clock: `nowUs` is passed in).
 // Header-only, C++14.
 #pragma once

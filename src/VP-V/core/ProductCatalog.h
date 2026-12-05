@@ -433,7 +433,8 @@ inline const std::vector<ConsumerRow>& ConsumerRows()
         r.push_back(MakeRow(31, "temporal detail (focus map)", "VP-V/modules/repair/temporal_detail", PathwayUnit::Repair, 24,
                             { kFocusMap }, own, "product.focus_map"));
         r.back().family = "temporal detail";
-        // FACE-C: the five declared face.mask readers (rows 32-36; each wired later behind its own switch). Rows 32 and 33 (TD luma / chroma) are read by the FP4 host unit (shadow, face_detect on).
+        // FACE-C: the five declared face.mask readers (rows 32-36; each wired later behind its own switch).
+        // Rows 32 and 33 (TD luma / chroma) are read by the FP4 host unit (shadow, face_detect on).
         r.push_back(MakeRow(32, "temporal detail luma (face mask)", "VP-V/modules/repair/temporal_detail", PathwayUnit::Repair, 25,
                             { kFaceMask }, own, "product.face_mask"));
         r.back().family = "temporal detail";
