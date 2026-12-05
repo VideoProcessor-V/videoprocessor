@@ -19,6 +19,8 @@
 
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
+#include <VP-V/modules/repair/grain_split/GrainLevelGpu.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuGrainKernel.h>
@@ -690,6 +692,9 @@ namespace GrainSplitB2Ns
 		int w = 0, h = 0, bw = 0, bh = 0, blkStride = 0;
 		bool compact = false;
 		std::vector<float> a, b, blocks;
+		int lowW = 0, lowH = 0;      // Frame::low (half-res (Gb, G6) in codes; Options::keepLow), downloaded as rgba
+		std::vector<float> low;
+		const float* Low(int qx, int qy) const { return &low[(static_cast<size_t>(qy) * lowW + qx) * 4]; }
 		float Block(int i, int j, int c) const { return blocks[(static_cast<size_t>(j) * blkStride + i) * 4 + c]; }
 		Texel At(int x, int y) const
 		{
@@ -704,6 +709,7 @@ namespace GrainSplitB2Ns
 		std::string error;
 		int n = 0;
 		Out out[2];
+		G::StatsPath statsPath = G::StatsPath::None;   // Splitter::LastStatsPath(), read before Release
 	};
 
 	inline Out Grab(GpuDevice& dev, const G::Frame& f)
@@ -715,6 +721,12 @@ namespace GrainSplitB2Ns
 		o.a = DownloadRGBA(dev.Gpu(), dev.dispatch, f.split);
 		if (o.compact) o.b = DownloadRGBA(dev.Gpu(), dev.dispatch, f.splitB);
 		o.blocks = DownloadRGBA(dev.Gpu(), dev.dispatch, f.blocks);
+		if (f.low)
+		{
+			o.lowW = f.low->params.w;
+			o.lowH = f.low->params.h;
+			o.low = DownloadRGBA(dev.Gpu(), dev.dispatch, f.low);
+		}
 		return o;
 	}
 
@@ -735,6 +747,7 @@ namespace GrainSplitB2Ns
 			if (r.ok) { r.out[0] = Grab(dev, s.Out()); r.n = 1; }
 		}
 		r.error = s.LastError();
+		r.statsPath = s.LastStatsPath();
 		s.Release(dev.Gpu());
 		return r;
 	}
@@ -784,6 +797,33 @@ namespace GrainSplitB2Ns
 			}
 		}
 		return d;
+	}
+
+	// The rect [x0, x0 + pw) x [y0, y0 + ph) of a crop run as a whole-plane Product (texels re-indexed to the cut-out, blocks
+	// repacked to row stride bw), so CheckV3Bound holds it to the CPU law on the cut-out (even origins only, as R-B2-d).
+	inline Product CutOutProduct(const Out& o, int x0, int y0, int pw, int ph)
+	{
+		Product g;
+		g.ok = true;
+		g.compact = o.compact;
+		g.w = pw;
+		g.h = ph;
+		g.bw = o.bw;
+		g.bh = o.bh;
+		g.a.resize(static_cast<size_t>(pw) * ph * 4);
+		if (o.compact) g.b.resize(g.a.size());
+		for (int v = 0; v < ph; ++v)
+			for (int u = 0; u < pw; ++u)
+			{
+				const size_t src = (static_cast<size_t>(y0 + v) * o.w + (x0 + u)) * 4, dst = (static_cast<size_t>(v) * pw + u) * 4;
+				std::memcpy(&g.a[dst], &o.a[src], 4 * sizeof(float));
+				if (o.compact) std::memcpy(&g.b[dst], &o.b[src], 4 * sizeof(float));
+			}
+		g.blocks.resize(static_cast<size_t>(o.bw) * o.bh * 4);
+		for (int j = 0; j < o.bh; ++j)
+			std::memcpy(&g.blocks[static_cast<size_t>(j) * o.bw * 4], &o.blocks[static_cast<size_t>(j) * o.blkStride * 4],
+				static_cast<size_t>(o.bw) * 4 * sizeof(float));
+		return g;
 	}
 
 	struct Mode { Storage storage; bool unit6; bool pair; const char* name; };
@@ -3026,5 +3066,148 @@ public:
 				}
 			}
 		}
+	}
+
+	// C2 (R3 review s10, P-REPAIR B2: "odd origin = plane phase"). At odd rect origins (13; 21, the 1.85 bar) the crop split's
+	// half-resolution low band (Frame::low = (Gb, G6), Options::keepLow) equals the UNCROPPED split's low band of the same plane at
+	// the same half-res positions, 0 ULP, at every half sample farther than the DOWN / G6 reach from the rect edge: the half
+	// plane pairs plane pixels (2q, 2q + 1) whatever the rect. The reach is derived from the law (GrainSplit::V3HalfRadius of
+	// sigmaBase and sigmaLow at the scale), the compared region from the rect: no pasted numbers. Negative control: the uncropped
+	// low band of the plane moved one full row (a one-half-pixel phase in half-res units: the rect-relative pairing (13, 14))
+	// misses at most of the same points.
+	BEGIN_TEST_METHOD_ATTRIBUTE(B2CropLowBandKeepsThePlaneHalfPhaseAtOddOrigins)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(B2CropLowBandKeepsThePlaneHalfPhaseAtOddOrigins)
+	{
+		using namespace GrainSplitB2Ns;
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = dev.Gpu();
+		constexpr int W = 256, H = 320, B = 16;
+		const double scale = B / 16.0;
+		const GrainSplit::Params params = GrainSplit::Params();
+		// The low band's reach in half-res samples: the base Gaussian and the G6 Gaussian (summed: conservative whether G6 is
+		// taken from the half plane or from Gb).
+		const int reach = GrainSplit::V3HalfRadius(params.sigmaBase * scale) + GrainSplit::V3HalfRadius(params.sigmaLow * scale);
+		LogF("C2: DOWN / G6 reach %.0f half samples", double(reach));
+		const int origins[] = { 13, 21 };
+		const Storage storages[] = { Storage::Full, Storage::Compact };
+		for (int y0 : origins)
+		{
+			Assert::IsTrue(y0 % 2 == 1, L"precondition: an odd origin");
+			const int y1 = H - y0, ph = y1 - y0;
+			const Plane plane = Placed(W, H, 0, y0, W, ph, false, 90u);
+			const Plane moved = Placed(W, H, 0, y0 - 1, W, ph, false, 90u);   // moved(x, y) = plane(x, y + 1)
+			pl_tex tex = UploadLuma(gpu, plane);
+			pl_tex texMoved = UploadLuma(gpu, moved);
+			Assert::IsTrue(tex != nullptr && texMoved != nullptr, L"upload");
+			for (Storage storage : storages)
+			{
+				G::Options crop = RectOptions(storage, false, false, 0, y0, W, y1);
+				crop.keepLow = true;
+				G::Options whole = RectOptions(storage, false, false, 0, 0, 0, 0);
+				whole.keepLow = true;
+				const Result c = RunRect(dev, tex, B, scale, crop, false);
+				const Result u = RunRect(dev, tex, B, scale, whole, false);
+				const Result m = RunRect(dev, texMoved, B, scale, whole, false);
+				Assert::IsTrue(c.ok && u.ok && m.ok, Wide(c.error + u.error + m.error).c_str());
+				const Out& C = c.out[0];
+				const Out& U = u.out[0];
+				const Out& M = m.out[0];
+				char head[160];
+				std::snprintf(head, sizeof head, "C2 origin %d %s: ", y0, GrainSplit::Token(storage));
+				const std::wstring tag = Wide(head);
+				Assert::IsTrue(!C.low.empty() && !U.low.empty() && !M.low.empty(), (tag + L"Frame::low stamped (keepLow)").c_str());
+				Assert::IsTrue(C.lowW == U.lowW && C.lowH == U.lowH && M.lowW == U.lowW && M.lowH == U.lowH,
+					(tag + L"the crop low band is plane-sized (half-res of the plane)").c_str());
+				// Half samples whose pair (2q, 2q + 1) lies inside the rect, then the reach inside that.
+				const int qFirst = (y0 + 1) / 2, qLast = (y1 - 2) / 2;
+				const int qy0 = qFirst + reach, qy1 = qLast - reach;
+				const int qx0 = reach, qx1 = W / 2 - 1 - reach;
+				size_t points = 0, diff = 0, ctlDiff = 0;
+				for (int qy = qy0; qy <= qy1; ++qy)
+					for (int qx = qx0; qx <= qx1; ++qx)
+					{
+						++points;
+						diff += std::memcmp(C.Low(qx, qy), U.Low(qx, qy), 2 * sizeof(float)) != 0 ? 1 : 0;
+						ctlDiff += std::memcmp(C.Low(qx, qy), M.Low(qx, qy), 2 * sizeof(float)) != 0 ? 1 : 0;
+					}
+				LogF((std::string(head) + "%.0f points (half rows %.0f..%.0f): %.0f differ from the uncropped low band; control %.0f").c_str(),
+					double(points), double(qy0), double(qy1), double(diff), double(ctlDiff));
+				Assert::IsTrue(points > 0, (tag + L"the rect has half samples beyond the reach").c_str());
+				Assert::AreEqual(size_t(0), diff, (tag + L"crop low band (Gb, G6) == uncropped low band at the same plane half positions (0 ULP)").c_str());
+				Assert::IsTrue(2 * ctlDiff > points, (tag + L"control: the one-row (half-phase) moved plane's low band differs at most points").c_str());
+			}
+			pl_tex_destroy(gpu, &tex);
+			pl_tex_destroy(gpu, &texMoved);
+		}
+	}
+
+	// C3 (R3 review s10, B2 x P-GRAIN-FASTPATH). A 2160-line crop (block edge and scale from the lane law: LevelGpu::ScaleForHeight,
+	// Gpu::BlockFor) runs the Unit-5 whole-block STATS on the crop lattice: origin 276 (the 4K letterbox bar, off the B lattice)
+	// against 266 (an even shift) gives bit-identical blocks and texels (Full and Compact), Splitter::LastStatsPath() == Whole32
+	// on both. Its Chunked twin (StatsVariant::ChunkedOnly, LastStatsPath() == Chunked) is translation-identical too, and both are
+	// held to the CPU law on the cut-out at the derived FP32 budget (CheckV3Bound).
+	BEGIN_TEST_METHOD_ATTRIBUTE(B2Whole32CropStatsAreRectAnchoredAt2160Lines)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(B2Whole32CropStatsAreRectAnchoredAt2160Lines)
+	{
+		using namespace GrainSplitB2Ns;
+		GpuDevice dev;
+		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		pl_gpu gpu = dev.Gpu();
+		constexpr int W = 256, H = 2160, ya = 276, yr = 266;
+		const double scale = GrainSplit::LevelGpu::ScaleForHeight(H);
+		const int B = G::BlockFor(scale);
+		const GrainSplit::Params params = GrainSplit::Params();
+		const int ph = H - 2 * ya;
+		Assert::IsTrue((ya - yr) % 2 == 0, L"precondition: an even shift");
+		Assert::IsTrue(ya % B != 0, L"precondition: origin 276 is off the plane block lattice");
+		Assert::IsTrue(ExpectedStatsPath(B, scale, params, false) == G::StatsPath::Whole32,
+			L"precondition: the lane law's 2160-line block edge and scale select the Unit-5 Whole32 STATS");
+		pl_tex texA = UploadLuma(gpu, Placed(W, H, 0, ya, W, ph, false, 96u));
+		pl_tex texR = UploadLuma(gpu, Placed(W, H, 0, yr, W, ph, false, 96u));
+		Assert::IsTrue(texA != nullptr && texR != nullptr, L"upload");
+		const Plane cut = CutOut(W, ph, false, 96u);
+		const Storage storages[] = { Storage::Full, Storage::Compact };
+		const G::StatsVariant variants[] = { G::StatsVariant::Auto, G::StatsVariant::ChunkedOnly };
+		for (Storage storage : storages)
+			for (G::StatsVariant variant : variants)
+			{
+				const bool whole32 = variant == G::StatsVariant::Auto;
+				char head[160];
+				std::snprintf(head, sizeof head, "C3 %s %s, origins %d / %d: ", GrainSplit::Token(storage), whole32 ? "Whole32" : "Chunked", ya, yr);
+				const std::wstring tag = Wide(head);
+				G::Options oa = RectOptions(storage, false, false, 0, ya, W, ya + ph);
+				G::Options orr = RectOptions(storage, false, false, 0, yr, W, yr + ph);
+				oa.statsVariant = variant;
+				orr.statsVariant = variant;
+				const Result a = RunRect(dev, texA, B, scale, oa, false);
+				const Result r = RunRect(dev, texR, B, scale, orr, false);
+				Assert::IsTrue(a.ok && r.ok, Wide(a.error + r.error).c_str());
+				const G::StatsPath want = whole32 ? G::StatsPath::Whole32 : G::StatsPath::Chunked;
+				Assert::IsTrue(a.statsPath == want && r.statsPath == want, (tag + L"the cropped run took the expected STATS path").c_str());
+				const Out& A = a.out[0];
+				const Out& R = r.out[0];
+				Assert::AreEqual((W + B - 1) / B, A.bw, (tag + L"bw = ceil(rw / B)").c_str());
+				Assert::AreEqual((ph + B - 1) / B, A.bh, (tag + L"bh = ceil(rh / B)").c_str());
+				const Diff d = CompareShifted(A, 0, ya, R, 0, yr, W, ph);
+				LogF((std::string(head) + "blocks %.0f / %.0f differ, picture texels %.0f / %.0f, bar texels %.0f / %.0f").c_str(),
+					double(d.blockDiff), double(d.blocks), double(d.inDiff), double(d.in), double(d.barDiff), double(d.bar));
+				Assert::IsTrue(d.blocks > 0 && d.in > 0, (tag + L"blocks and picture texels compared").c_str());
+				Assert::AreEqual(size_t(0), d.blockDiff, (tag + L"crop blocks bit-identical at both origins").c_str());
+				Assert::AreEqual(size_t(0), d.inDiff, (tag + L"split at picture pixels bit-identical at both origins").c_str());
+				Assert::AreEqual(size_t(0), d.barDiff, (tag + L"split at bar pixels bit-identical at both origins").c_str());
+				const V3BoundResult bound = CheckV3Bound(cut, scale, B, params, CutOutProduct(A, 0, ya, W, ph));
+				LogF((std::string(head) + "CheckV3Bound on the cut-out: %.0f checked, %.0f violations, worst ratio %.3f").c_str(),
+					double(bound.checked), double(bound.violations), bound.worstRatio);
+				Assert::IsTrue(bound.precondition, Wide(std::string(head) + "bound precondition: " + bound.preconditionMiss).c_str());
+				Assert::IsTrue(bound.checked > 0, (tag + L"the bound checked values").c_str());
+				Assert::AreEqual(size_t(0), bound.violations, Wide(std::string(head) + "within the derived FP32 budget: " + bound.firstViolation).c_str());
+			}
+		pl_tex_destroy(gpu, &texA);
+		pl_tex_destroy(gpu, &texR);
 	}
 };
