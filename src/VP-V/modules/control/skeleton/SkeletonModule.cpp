@@ -3949,6 +3949,9 @@ namespace Vpv
 
 		void SkeletonModule::OnQueue(const RE::QueueFacts& f)
 		{
+			// CB-C-6: as OnIngress, the Original pathway runs none of this (no registry / capture-sequence clears, no memo epoch).
+			if (f.host && (Hub::ExtensionHub::Instance().OriginalPathway(f.host) || RecordedPathway(f.host) == 1))
+				return;
 			if (f.host && f.kind != RE::QueueEvent::Drop && f.kind != RE::QueueEvent::BacklogFlush)
 			{
 				VpSkeleton::SceneRecordReader::ClearCaptureSequences(f.host);
@@ -4319,13 +4322,10 @@ namespace Vpv
 				}
 			if (!st || !st->active.load(std::memory_order_acquire) || c.seq <= 0)
 			{
-				// W23-SK-H4 + W4-1: if lane is inactive (e.g. switched live to Original), zero spareSlotMs and disconnect arbiter.
+				// W23-SK-H4 + W4-1: if the lane is inactive, disconnect the arbiter. (The Original pathway never reaches here: the host's
+				// AfterPresent returns before the hub on Original, so the spareSlotMs reset that lived here was dead: CB-C-6.)
 				if (p.presenter != nullptr)
-				{
-					if (p.presenter->originalPathway)
-						p.presenter->spareSlotMs.store(0.0, std::memory_order_release);
 					p.presenter->SyncOverloadState(false, true);
-				}
 				return;
 			}
 			if (st->resetSparePending.exchange(false, std::memory_order_acq_rel))
@@ -4343,16 +4343,6 @@ namespace Vpv
 				p.kind == RE::AfterPresentKind::NoExtras ? VpSkeleton::SpareTrigger::PostPresentNoExtras : VpSkeleton::SpareTrigger::BeforeDequeueWait;
 			const VpSkeleton::SpareReport r = st->budgetFeed.OnAfterPresent(st->spare,
 				Vpv::Skeleton::FactsOf(c, p, trigger, st->timing.lastRenderOnlyMs, st->periodMs), p.presenter);   // S0
-			if (p.presenter != nullptr && p.presenter->originalPathway)
-			{
-				st->overload.Reset();
-				st->lastOverloadSeq = 0;
-				st->lastOverloadFillNotice.clear();
-				p.presenter->SyncOverloadState(false, true);
-				if (st->overload.State().step != st->shownOverloadStep || st->overload.FillLine() != st->shownOverloadFillLine)
-					Refresh(*st);
-				return;
-			}
 			if (r.coreDeferred > 0)
 				st->overload.NoteCoreDeferred(r.coreDeferred);
 			const uint64_t oseq = static_cast<uint64_t>(c.seq);
