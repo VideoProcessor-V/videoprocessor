@@ -38,15 +38,16 @@ namespace Vpv
 		struct Scope
 		{
 			const pl_color_space** slot = nullptr;
+			const pl_color_space* previous = nullptr;
 
 			Scope(const pl_color_space*& target, const pl_color_space* value) noexcept
-				: slot(&target)
+				: slot(&target), previous(target)
 			{
 				target = value;
 			}
 
 			Scope(Scope&& other) noexcept
-				: slot(other.slot)
+				: slot(other.slot), previous(other.previous)
 			{
 				other.slot = nullptr;
 			}
@@ -58,7 +59,7 @@ namespace Vpv
 			~Scope() noexcept
 			{
 				if (slot)
-					*slot = nullptr;
+					*slot = previous;
 			}
 		};
 
