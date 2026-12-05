@@ -9,6 +9,11 @@
 // SourceResolutionMonitor (default settings: consensus off, chain off; AnalyseTilesForTest + AutoFactors on the same planes) and writes
 // every published record (G::Pack bytes), every evaluation detail, the status line, the counters and the monitor's snapshot / factors.
 // The file uses only APIs present at bfd055d1f.
+// P6-SID-EVAL B1: record mode (the env variable set) writes the trace and then FAILS: a recording run compares nothing and is never a pass.
+// P6-SID-EVAL B2: the default trace never latches (every status row "acquiring", every monitor confidence 0), so it covers only the
+// acquisition path. A second script (LatchScript: four 2x 10-bit shots with cuts) reaches the confident reading; its recording
+// golden\sid_w1_latch_trace.txt (VP_SID_W1_LATCH_GOLDEN_RECORD=<file>, recorded from a bfd055d1f build, never from a later tip) must hold
+// confident 2x rows (checked ON THE GOLDEN, so a recording that does not latch fails) and be reproduced byte for byte at every tip.
 #include "pch.h"
 #include "CppUnitTest.h"
 
@@ -86,7 +91,52 @@ namespace Tests
 			planes.push_back(Upscaled(1280, 720, 1920, 1080, 13, 1));        // 3/2, 10-bit
 		}
 
-		inline void RunEstimator(std::ostringstream& o, const std::vector<ChainFx::Plane>& planes)
+		// One shot of a script: the plane shown and its length in source seconds (a cut starts every shot but the first). A plain
+		// aggregate (brace-initialised everywhere).
+		struct Shot
+		{
+			size_t plane;
+			double seconds;
+		};
+
+		const double kEstimatorStep = 0.25;   // source seconds per estimator frame
+		const double kMonitorStep = 0.5;      // source seconds per analysed monitor frame
+
+		// Planes 0 .. count-1 once each, `seconds` per plane.
+		inline std::vector<Shot> EachPlaneFor(size_t count, double seconds)
+		{
+			std::vector<Shot> shots;
+			for (size_t k = 0; k < count; ++k)
+				shots.push_back({ k, seconds });
+			return shots;
+		}
+
+		// The shot index of frame i at `step` seconds per frame (-1 past the end).
+		inline int ShotOfFrame(const std::vector<Shot>& shots, int i, double step, bool& first)
+		{
+			int start = 0;
+			for (size_t s = 0; s < shots.size(); ++s)
+			{
+				const int frames = static_cast<int>(std::lround(shots[s].seconds / step));
+				if (i < start + frames)
+				{
+					first = i == start;
+					return static_cast<int>(s);
+				}
+				start += frames;
+			}
+			return -1;
+		}
+
+		inline int FramesOf(const std::vector<Shot>& shots, double step)
+		{
+			int n = 0;
+			for (const Shot& s : shots)
+				n += static_cast<int>(std::lround(s.seconds / step));
+			return n;
+		}
+
+		inline void RunEstimatorShots(std::ostringstream& o, const std::vector<ChainFx::Plane>& planes, const std::vector<Shot>& shots)
 		{
 			ChainFx::ManualClock clock;
 			C::ChainEstimator est(C::EstimatorSettings(), clock.Fn());
@@ -99,15 +149,18 @@ namespace Tests
 							<< c.linesGated << ',' << c.informative << ',' << c.evJudged << ',' << Num(c.evStat) << '\n';
 			});
 			est.SetMode(C::EstimatorMode::Shadow);
-			const int perShot = 24;   // 6 s per plane at 0.25 s
-			for (int i = 0; i < perShot * static_cast<int>(planes.size()); ++i)
+			const double step = kEstimatorStep;
+			const int frames = FramesOf(shots, step);
+			for (int i = 0; i < frames; ++i)
 			{
-				const double t = 0.25 * i;
+				const double t = step * i;
 				clock.Set(t * 1000.0);
 				const uint64_t seq = static_cast<uint64_t>(i) + 1;
-				if (i > 0 && i % perShot == 0)
+				bool first = false;
+				const int shot = ShotOfFrame(shots, i, step, first);
+				if (i > 0 && first)
 					est.NoteEvent(C::EstimatorEvent::Cut, seq);
-				ChainFx::Feed(est, planes[static_cast<size_t>(i / perShot)], seq, t);
+				ChainFx::Feed(est, planes[shots[static_cast<size_t>(shot)].plane], seq, t);
 				G::Record rec;
 				if (est.Held().ReadLatest(0, rec))
 					o << "R" << seq << ',' << Hex(G::Pack(rec)) << '\n';
@@ -118,15 +171,18 @@ namespace Tests
 			est.Stop();
 		}
 
-		inline void RunMonitor(std::ostringstream& o, const std::vector<ChainFx::Plane>& planes)
+		inline void RunMonitorShots(std::ostringstream& o, const std::vector<ChainFx::Plane>& planes, const std::vector<Shot>& shots)
 		{
 			SourceResolutionMonitor::Monitor mon;
 			const double black = 64.0 / 1023.0;
-			const int perShot = 40;   // 20 s per plane at 0.5 s
-			for (int i = 0; i < perShot * static_cast<int>(planes.size()); ++i)
+			const double step = kMonitorStep;
+			const int frames = FramesOf(shots, step);
+			for (int i = 0; i < frames; ++i)
 			{
-				const ChainFx::Plane& p = planes[static_cast<size_t>(i / perShot)];
-				const double t = 0.5 * i;
+				bool first = false;
+				const int shot = ShotOfFrame(shots, i, step, first);
+				const ChainFx::Plane& p = planes[shots[static_cast<size_t>(shot)].plane];
+				const double t = step * i;
 				const uint64_t seq = static_cast<uint64_t>(i) + 1;
 				const int tile = mon.TileFor(p.h);
 				int base = 0;
@@ -155,51 +211,115 @@ namespace Tests
 			}
 		}
 
+		// The default script: every plane once, in order. Estimator 6 s per plane, monitor 20 s per plane (as recorded at W1).
+		const size_t kDefaultPlanes = 4;
+		const double kDefaultEstimatorShotSeconds = 6.0;
+		const double kDefaultMonitorShotSeconds = 20.0;
 		inline std::string Trace()
 		{
 			std::vector<ChainFx::Plane> planes;
 			Script(planes);
 			std::ostringstream o;
-			RunEstimator(o, planes);
-			RunMonitor(o, planes);
+			RunEstimatorShots(o, planes, EachPlaneFor(planes.size(), kDefaultEstimatorShotSeconds));
+			RunMonitorShots(o, planes, EachPlaneFor(planes.size(), kDefaultMonitorShotSeconds));
 			return o.str();
+		}
+
+		// B2: the latch script. Derivation of why it must latch (W1 code, default settings):
+		//  - c1 = 14.9 nats (the default golden's status rows "of 14.9 nats"; ChainEvidence ComputeThresholds);
+		//  - a shot's evidence is capped at shotCapFraction x c1 = 0.5 x 14.9 = 7.45 and counts once the shot lasted kMinShotDwellSec = 3 s;
+		//  - the two axes agreeing on 960/1920 = 540/1080 add agreementBonus = 2.0. The default golden shows ONE 2x 10-bit shot reaching
+		//    9.4 = 7.45 + 2.0 (its candidate 960 / 540 dips at T ~ -1.17 on every evaluation, so the cap is reached inside the shot);
+		//  - so a SECOND 2x 10-bit shot gives 2 x 7.45 + 2.0 = 16.9 > c1 at its dwell: 6 + 8 + 3 = 17 s. The recent window
+		//    (windowMargin 1.5 x c1 / 1.4 nats x 1 s interval = 16 s) still holds the first 2x shot (closed at 14 s) then.
+		// Four 2x shots of different content (seeds), then a native shot and a 3/2 shot (what the reading does after the 2x scene).
+		const double kLatchShotSeconds = 8.0;
+		inline std::vector<Shot> LatchShots()
+		{
+			const double s = kLatchShotSeconds;
+			return { { 0, 6.0 }, { 1, s }, { 2, s }, { 3, s }, { 4, s }, { 5, s }, { 6, s } };
+		}
+
+		inline void LatchScript(std::vector<ChainFx::Plane>& planes, std::vector<Shot>& shots)
+		{
+			planes.clear();
+			planes.push_back(ChainFx::MakePlane(1920, 1080, 5, 1));            // 0 native 10-bit
+			planes.push_back(Upscaled(960, 540, 1920, 1080, 7, 1));          // 1 2x, 10-bit
+			planes.push_back(Upscaled(960, 540, 1920, 1080, 17, 1));         // 2 2x, 10-bit, other content
+			planes.push_back(Upscaled(960, 540, 1920, 1080, 19, 1));         // 3 2x, 10-bit, other content
+			planes.push_back(Upscaled(960, 540, 1920, 1080, 23, 1));         // 4 2x, 10-bit, other content
+			planes.push_back(ChainFx::MakePlane(1920, 1080, 29, 1));           // 5 native 10-bit, other content
+			planes.push_back(Upscaled(1280, 720, 1920, 1080, 13, 1));        // 6 3/2, 10-bit
+			shots = LatchShots();
+		}
+
+		inline std::string LatchTrace()
+		{
+			std::vector<ChainFx::Plane> planes;
+			std::vector<Shot> shots;
+			LatchScript(planes, shots);
+			std::ostringstream o;
+			RunEstimatorShots(o, planes, shots);
+			RunMonitorShots(o, planes, shots);
+			return o.str();
+		}
+
+		inline std::string GoldenFile(const char* name)
+		{
+			std::string here = __FILE__;
+			const size_t p = here.find_last_of("\\/");
+			return here.substr(0, p) + "\\golden\\" + name;
 		}
 
 		inline std::string GoldenPath()
 		{
-			std::string here = __FILE__;
-			const size_t p = here.find_last_of("\\/");
-			return here.substr(0, p) + "\\golden\\sid_w1_default_trace.txt";
+			return GoldenFile("sid_w1_default_trace.txt");
 		}
-	}
 
-	TEST_CLASS(SidW1GoldenTests)
-	{
-	public:
-		TEST_METHOD(DefaultOffTraceEqualsTheW1BaseRecording)
+		inline std::string LatchGoldenPath()
 		{
-			const std::string trace = SidW1Golden::Trace();
-			char* recBuf = nullptr;
-			size_t recLen = 0;
-			std::string rec;
-			if (_dupenv_s(&recBuf, &recLen, "VP_SID_W1_GOLDEN_RECORD") == 0 && recBuf != nullptr)
-				rec = recBuf;
-			free(recBuf);
-			if (!rec.empty())
-			{
-				std::ofstream out(rec, std::ios::binary);
-				out << trace;
-				Assert::IsTrue(out.good(), L"golden recording written");
-				return;
-			}
-			std::ifstream in(SidW1Golden::GoldenPath(), std::ios::binary);
-			Assert::IsTrue(in.good(), L"golden file present (recorded from a bfd055d1f build)");
+			return GoldenFile("sid_w1_latch_trace.txt");
+		}
+
+		// The value of an environment variable ("" when unset).
+		inline std::string EnvValue(const char* name)
+		{
+			char* buf = nullptr;
+			size_t len = 0;
+			std::string v;
+			if (_dupenv_s(&buf, &len, name) == 0 && buf != nullptr)
+				v = buf;
+			free(buf);
+			return v;
+		}
+
+		// A golden file with CR removed (false when it cannot be read). git (core.autocrlf) may check it out with CRLF; recordings are LF.
+		inline bool ReadGolden(const std::string& path, std::string& text)
+		{
+			std::ifstream in(path, std::ios::binary);
+			if (!in.good())
+				return false;
 			std::ostringstream ss;
 			ss << in.rdbuf();
-			std::string golden = ss.str();
-			// git (core.autocrlf) may check the text file out with CRLF line ends; the recording itself is LF only.
-			golden.erase(std::remove(golden.begin(), golden.end(), '\r'), golden.end());
-			Assert::IsTrue(golden.size() > 1000, L"golden file is a real recording");
+			text = ss.str();
+			text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+			return true;
+		}
+
+		// B1: record mode writes the trace and FAILS (a recording is not a comparison, so it can never count as a pass).
+		inline void RecordAndFail(const std::string& file, const std::string& trace, const std::string& note)
+		{
+			std::ofstream out(file, std::ios::binary);
+			out << trace;
+			out.close();
+			const std::string msg = "RECORD MODE (not a pass): " + std::string(out.good() ? "wrote " : "could NOT write ") + file + note;
+			Logger::WriteMessage(msg.c_str());
+			Assert::Fail(std::wstring(msg.begin(), msg.end()).c_str());
+		}
+
+		// Byte comparison with the first difference logged.
+		inline void AssertSameTrace(const std::string& golden, const std::string& trace, const wchar_t* what)
+		{
 			size_t firstDiff = 0;
 			while (firstDiff < golden.size() && firstDiff < trace.size() && golden[firstDiff] == trace[firstDiff])
 				++firstDiff;
@@ -210,7 +330,103 @@ namespace Tests
 					"\nTIP: " + trace.substr(from, 240)).c_str());
 			}
 			Assert::AreEqual(golden.size(), trace.size(), L"trace length equals the W1 recording");
-			Assert::IsTrue(golden == trace, L"default-OFF trace is byte-identical to the W1 (bfd055d1f) recording");
+			Assert::IsTrue(golden == trace, what);
+		}
+
+		// B2 structural reading of a recorded trace: the estimator's status rows ("S...") that read confident, and those that name the
+		// scripted 2x geometry (ChainStatus: both axes confident name the V rung "540 -> 1080"; one confident axis "H 960 -> 1920" /
+		// "V 540 -> 1080").
+		struct LatchShape
+		{
+			int statusRows = 0;
+			int confidentRows = 0;
+			int confident2xRows = 0;
+		};
+
+		inline LatchShape ReadLatchShape(const std::string& trace)
+		{
+			LatchShape s;
+			std::istringstream in(trace);
+			std::string line;
+			while (std::getline(in, line))
+			{
+				if (line.empty() || line[0] != 'S')
+					continue;
+				++s.statusRows;
+				if (line.find(", confident") == std::string::npos)
+					continue;
+				++s.confidentRows;
+				if (line.find("540 -> 1080") != std::string::npos || line.find("960 -> 1920") != std::string::npos)
+					++s.confident2xRows;
+			}
+			return s;
+		}
+
+		// The bar: at least one whole 2x shot of confident 2x rows (8 s / 0.25 s = 32). Expected ~84 (17 s .. 38 s); the bar still
+		// holds when the latch comes one 2x shot later (at the third shot's dwell, 25 s: 13 s x 4 = 52 rows).
+		inline int MinConfident2xRows()
+		{
+			return static_cast<int>(std::lround(kLatchShotSeconds / kEstimatorStep));
+		}
+	}
+
+	TEST_CLASS(SidW1GoldenTests)
+	{
+	public:
+		TEST_METHOD(DefaultOffTraceEqualsTheW1BaseRecording)
+		{
+			const std::string trace = SidW1Golden::Trace();
+			const std::string rec = SidW1Golden::EnvValue("VP_SID_W1_GOLDEN_RECORD");
+			if (!rec.empty())
+			{
+				SidW1Golden::RecordAndFail(rec, trace, "");
+				return;
+			}
+			std::string golden;
+			Assert::IsTrue(SidW1Golden::ReadGolden(SidW1Golden::GoldenPath(), golden), L"golden file present (recorded from a bfd055d1f build)");
+			Assert::IsTrue(golden.size() > 1000, L"golden file is a real recording");
+			SidW1Golden::AssertSameTrace(golden, trace, L"default-OFF trace is byte-identical to the W1 (bfd055d1f) recording");
+		}
+
+		// B2: the latched / confident path against the W1 recording. Missing golden = FAIL (it is recorded by the train from a bfd055d1f
+		// build; see the commit that added this test for the procedure), never a skip.
+		TEST_METHOD(LatchTraceEqualsTheW1BaseRecording)
+		{
+			const std::string trace = SidW1Golden::LatchTrace();
+			const std::string rec = SidW1Golden::EnvValue("VP_SID_W1_LATCH_GOLDEN_RECORD");
+			if (!rec.empty())
+			{
+				const SidW1Golden::LatchShape s = SidW1Golden::ReadLatchShape(trace);
+				SidW1Golden::RecordAndFail(rec, trace, "; status rows " + std::to_string(s.statusRows) + ", confident " +
+					std::to_string(s.confidentRows) + ", confident 2x " + std::to_string(s.confident2xRows) + " (bar " +
+					std::to_string(SidW1Golden::MinConfident2xRows()) + ")");
+				return;
+			}
+			std::string golden;
+			Assert::IsTrue(SidW1Golden::ReadGolden(SidW1Golden::LatchGoldenPath(), golden),
+				L"golden\\sid_w1_latch_trace.txt present (record it from a bfd055d1f build: VP_SID_W1_LATCH_GOLDEN_RECORD)");
+			const SidW1Golden::LatchShape s = SidW1Golden::ReadLatchShape(golden);
+			Logger::WriteMessage(("latch golden: status rows " + std::to_string(s.statusRows) + ", confident " + std::to_string(s.confidentRows) +
+				", confident 2x " + std::to_string(s.confident2xRows)).c_str());
+			Assert::AreEqual(SidW1Golden::FramesOf(SidW1Golden::LatchShots(), SidW1Golden::kEstimatorStep), s.statusRows,
+				L"latch golden holds one status row per estimator frame of the latch script");
+			Assert::IsTrue(s.confident2xRows >= SidW1Golden::MinConfident2xRows(),
+				L"latch golden reaches the confident 2x reading for at least one whole 2x shot (a non-latching recording fails)");
+			SidW1Golden::AssertSameTrace(golden, trace, L"latch trace is byte-identical to the W1 (bfd055d1f) recording");
+		}
+
+		// B2 control: the structural check on a REAL recording that never latches (the default golden: every status row acquiring /
+		// unsure) finds no confident row, so a latch recording of that shape would fail the bar above.
+		TEST_METHOD(LatchShapeFindsNoConfidentRowInTheAcquisitionOnlyDefaultRecording)
+		{
+			std::string golden;
+			Assert::IsTrue(SidW1Golden::ReadGolden(SidW1Golden::GoldenPath(), golden), L"default golden present");
+			const SidW1Golden::LatchShape s = SidW1Golden::ReadLatchShape(golden);
+			const int rows = SidW1Golden::FramesOf(SidW1Golden::EachPlaneFor(SidW1Golden::kDefaultPlanes, SidW1Golden::kDefaultEstimatorShotSeconds),
+				SidW1Golden::kEstimatorStep);
+			Assert::AreEqual(rows, s.statusRows, L"the default golden holds one status row per estimator frame (4 planes x 6 s at 0.25 s)");
+			Assert::AreEqual(0, s.confidentRows, L"the default (acquisition-only) recording has no confident row");
+			Assert::IsTrue(s.confident2xRows < SidW1Golden::MinConfident2xRows(), L"so it would fail the latch golden's bar");
 		}
 	};
 }
