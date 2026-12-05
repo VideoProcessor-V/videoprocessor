@@ -275,7 +275,8 @@ namespace Vpv
 					timedHold = why;
 				return false;
 			};
-			if (DejudderExtrasGate::NoEstimateForFrame(dejudderEstimatedSequence, f.sourceSequence) && holdKeepsTiming("no motion estimate for this frame")) return false;
+			if (DejudderExtrasGate::NoEstimateForFrame(dejudderEstimatedSequence, f.sourceSequence) &&
+				holdKeepsTiming("no motion estimate for this frame")) return false;
 			if (DejudderExtrasGate::NlsRecoveryRedrew(dejudderExtras.dejudderNlsRetrySequence, f.sourceSequence) &&
 				holdKeepsTiming("NLS hook recovery redrew the frame")) return false;
 			// MotionValidity: the estimate's epoch is over (a discontinuity since).
