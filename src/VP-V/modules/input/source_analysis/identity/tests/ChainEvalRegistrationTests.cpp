@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -993,6 +994,65 @@ namespace Tests
 			(void)judged;
 			DeleteFileA(file.c_str());
 			RemoveDirectoryA(dir.c_str());
+		}
+
+		// LS-IN-SIDT3 C14: an unknown replay variant name (VP_SOURCE_ID_VARIANTS) is an error that is recorded, not silently dropped.
+		// Contract (spec ls-in-sidt-spec.md SIDT3): VariantSettings returns false for an unknown name and appends the name to
+		// UnknownVariantNames() (the registration's namespace, SidChainReg). Base behaviour that fails it: the base has no such list
+		// (the seam does not exist, so this test does not compile against the base) and the caller skips the variant without a trace.
+		// Negative control: every known name (single and "a+b") still registers with exactly the settings it had, and adds nothing.
+		TEST_METHOD(UnknownReplayVariantNameIsAnErrorAndIsListedWhileKnownNamesAreUnchanged)
+		{
+			namespace C = SourceIdentity::Chain;
+			namespace Reg = SidChainReg;
+			const size_t before = Reg::UnknownVariantNames().size();
+
+			C::EstimatorSettings typo;
+			Assert::IsFalse(Reg::VariantSettings("s2x", "reel", typo), L"an unknown name is an error");
+			const std::vector<std::string> afterTypo = Reg::UnknownVariantNames();
+			Assert::AreEqual(before + 1, afterTypo.size(), L"the unknown name is listed once");
+			Assert::AreEqual(std::string("s2x"), afterTypo.back());
+
+			C::EstimatorSettings combo;
+			Assert::IsFalse(Reg::VariantSettings("s2+nrs", "reel", combo), L"a composite with an unknown part is an error");
+			const std::vector<std::string> afterCombo = Reg::UnknownVariantNames();
+			Assert::IsTrue(afterCombo.size() > afterTypo.size(), L"the composite's failure is listed");
+			Assert::IsTrue(afterCombo.back().find("nrs") != std::string::npos, L"the listed name is the unknown part");
+			const size_t afterErrors = afterCombo.size();
+
+			const char* const known[] = { "base", "p3", "floorlive", "eightbit", "rules", "joint", "step", "s2", "s2g2", "hdr", "nsr", "intl",
+				"rank", "ewa", "s2+nsr" };
+			for (const char* name : known)
+			{
+				C::EstimatorSettings s;
+				Assert::IsTrue(Reg::VariantSettings(name, "reel_pq12", s), (std::wstring(L"known variant registers: ") +
+					std::wstring(name, name + std::strlen(name))).c_str());
+			}
+			Assert::AreEqual(afterErrors, Reg::UnknownVariantNames().size(), L"control: known names add nothing to the list");
+
+			// The settings each known name applies are unchanged (spot checks of every branch kind).
+			const C::EstimatorSettings def;
+			C::EstimatorSettings p3;
+			Assert::IsTrue(Reg::VariantSettings("p3", "reel", p3));
+			Assert::IsTrue(p3.conventionDrivenProposals);
+			Assert::AreEqual(def.safetyRules, p3.safetyRules, L"p3 does not switch the safety rules");
+			C::EstimatorSettings joint;
+			Assert::IsTrue(Reg::VariantSettings("joint", "reel", joint));
+			Assert::IsTrue(joint.safetyRules && joint.jointLatch.enabled);
+			Assert::AreEqual(def.stepMark.enabled, joint.stepMark.enabled);
+			C::EstimatorSettings g2;
+			Assert::IsTrue(Reg::VariantSettings("s2g2", "reel", g2));
+			Assert::IsTrue(g2.jointLatch.enabled && g2.stepMark.enabled && g2.conventionDrivenProposals);
+			Assert::IsTrue(g2.jointLatch.holdPolicy == C::JointHoldPolicy::G2_JointOncePerBound);
+			C::EstimatorSettings hdrPq;
+			Assert::IsTrue(Reg::VariantSettings("hdr", "reel_pq12", hdrPq));
+			Assert::IsTrue(hdrPq.hdrNoise.enabled && hdrPq.hdrNoise.transfer == C::HdrTransfer::Pq);
+			C::EstimatorSettings hdrSdr;
+			Assert::IsTrue(Reg::VariantSettings("hdr", "reel", hdrSdr));
+			Assert::IsTrue(hdrSdr.hdrNoise.transfer == C::HdrTransfer::Sdr);
+			C::EstimatorSettings s2nsr;
+			Assert::IsTrue(Reg::VariantSettings("s2+nsr", "reel", s2nsr));
+			Assert::IsTrue(s2nsr.jointLatch.enabled && s2nsr.stepMark.enabled && s2nsr.neuralSr.enabled, L"a+b applies both");
 		}
 	};
 
