@@ -323,6 +323,30 @@ namespace Tests
 				Assert::AreEqual(pqTestY[k], yBack, pqTestY[k] * 1e-11, L"PQ EOTF(OETF(Y)) round-trip must be exact");
 			}
 
+			// B3 (P6-SID-GATE): the round-trip, endpoints and monotonicity above hold for ANY m1/m2/c1-c3, so they are pinned here
+			// against PUBLISHED values, written independently of the production expressions:
+			//   * ITU-R BT.2100-2 Table 4 (SMPTE ST 2084) states the PQ constants as exact decimals:
+			//     m1 = 0.1593017578125, m2 = 78.84375, c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
+			//   * ITU-R BT.2408 places HDR reference white (203 cd/m2) at 58 % PQ signal; the widely published PQ code points are
+			//     100 cd/m2 -> 0.508 and 1000 cd/m2 -> 0.752 (three decimals, so the tolerance is half a unit in the last place).
+			Assert::AreEqual(0.1593017578125, C::kPqM1, 0.0, L"ST 2084 m1");
+			Assert::AreEqual(78.84375, C::kPqM2, 0.0, L"ST 2084 m2");
+			Assert::AreEqual(0.8359375, C::kPqC1, 0.0, L"ST 2084 c1");
+			Assert::AreEqual(18.8515625, C::kPqC2, 0.0, L"ST 2084 c2");
+			Assert::AreEqual(18.6875, C::kPqC3, 0.0, L"ST 2084 c3");
+			const double kPeakNits = 10000.0;   // ST 2084: Y = 1 is 10000 cd/m2
+			Assert::AreEqual(0.508, C::PqOetf(100.0 / kPeakNits), 5e-4, L"PQ(100 cd/m2) = 0.508 (published)");
+			Assert::AreEqual(0.752, C::PqOetf(1000.0 / kPeakNits), 5e-4, L"PQ(1000 cd/m2) = 0.752 (published)");
+			Assert::AreEqual(0.58, C::PqOetf(203.0 / kPeakNits), 5e-3, L"BT.2408: 203 cd/m2 reference white = 58 % PQ");
+			Assert::AreEqual(100.0, C::PqEotf(0.508) * kPeakNits, 0.5, L"PQ EOTF(0.508) = 100 cd/m2 +- 0.5 (0.0005 rounding x ~1 cd/m2 per 0.001)");
+			//   * BT.2100 Table 5 (HLG): a = 0.17883277, b = 1 - 4a = 0.28466892, c = 0.5 - a ln(4a) = 0.55991073 (8 decimals);
+			//     the OETF breakpoint is E = 1/12 -> E' = 0.5 and E = 1 -> E' = 1 (to the 8-decimal rounding of a, b, c).
+			Assert::AreEqual(0.17883277, C::kHlgA, 0.0, L"BT.2100 HLG a");
+			Assert::AreEqual(0.28466892, C::kHlgB, 1e-12, L"BT.2100 HLG b");
+			Assert::AreEqual(0.55991073, C::HlgC(), 5e-9, L"BT.2100 HLG c (published to 8 decimals)");
+			Assert::AreEqual(0.5, C::HlgOetf(1.0 / 12.0), 1e-12, L"BT.2100 HLG OETF(1/12) = 0.5");
+			Assert::AreEqual(1.0, C::HlgOetf(1.0), 1e-8, L"BT.2100 HLG OETF(1) = 1 (to the published rounding)");
+
 			// HLG InvOETF <-> OETF round-trip + exact C0 (1/12) and C1 (1/3) continuity at E' = 0.5:
 			Assert::AreEqual(0.0, C::HlgInvOetf(0.0), 0.0);
 			Assert::AreEqual(1.0, C::HlgInvOetf(1.0), 1e-15);
