@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -489,7 +490,6 @@ namespace Tests
 			// 2. CRITICAL NEGATIVE CONTROL: True Native 4:2:2 over HDMI Yuv422 transport!
 			//    Genuine full-height vertical chroma detail MUST confirm Subsampled422, playerUpsampled=false,
 			//    Native422Confirmed — NEVER misclassified as upsampled 4:2:0!
-			int false420Count = 0;
 			for (int scene = 0; scene < 4; ++scene)
 			{
 				ChromaSampleInput nat422;
@@ -563,9 +563,6 @@ namespace Tests
 				}
 
 				const ChromaChainEstimate estNat = EstimateChromaChain(nat422, EnabledBoxMpeg());
-				if (estNat.origin == ChromaOrigin::Subsampled420 || estNat.playerUpsampled)
-					++false420Count;
-
 				Assert::IsTrue(estNat.valid, L"True native 4:2:2 must be valid");
 				Assert::IsTrue(estNat.origin == ChromaOrigin::Subsampled422, L"True native 4:2:2 must report Subsampled422");
 				Assert::IsFalse(estNat.playerUpsampled, L"True native 4:2:2 must report playerUpsampled=false");
@@ -573,7 +570,6 @@ namespace Tests
 				Assert::IsTrue(estNat.reason == ChromaEstimatorReason::Native422Confirmed);
 				Assert::AreEqual(1, static_cast<int>(estNat.ToProductChromaChain().playerUpsampled));
 			}
-			Assert::AreEqual(0, false420Count);
 
 			// 3. Flat / Achromatic 4:2:2 fail-closed negative control (even with strong vertical luma detail):
 			ChromaSampleInput flat422;
@@ -1146,18 +1142,31 @@ namespace Tests
 			using namespace Sota6ChromaFx;
 			const ChromaEstimatorSettings on = EnabledBoxMpeg();
 
-			// Enum string tables must cover all SID-SOTA-6 additions with non-empty text.
-			Assert::IsTrue(std::strlen(DeliveredChromaSamplingName(DeliveredChromaSampling::Yuv444)) > 0u);
-			Assert::IsTrue(std::strlen(DeliveredChromaSamplingName(DeliveredChromaSampling::Yuv422)) > 0u);
-			Assert::IsTrue(std::strlen(DeliveredChromaSamplingName(DeliveredChromaSampling::Yuv420)) > 0u);
-			Assert::IsTrue(std::strlen(ChromaUpsamplerFamilyName(ChromaUpsamplerFamily::PointNearest)) > 0u);
-			Assert::IsTrue(std::strlen(ChromaUpsamplerFamilyName(ChromaUpsamplerFamily::MpegLinear)) > 0u);
-			Assert::IsTrue(std::strlen(ChromaEstimatorReasonText(ChromaEstimatorReason::Native422Confirmed)) > 0u);
-			Assert::IsTrue(std::strlen(ChromaEstimatorReasonText(ChromaEstimatorReason::Native420Delivered)) > 0u);
-			Assert::IsTrue(std::strlen(ChromaEstimatorReasonText(ChromaEstimatorReason::PointNearestUpsampledConfirmed)) > 0u);
-			Assert::IsTrue(std::strlen(ChromaEstimatorReasonText(ChromaEstimatorReason::MpegLinearUpsampledConfirmed)) > 0u);
-			Assert::IsTrue(std::strlen(ChromaEstimatorReasonText(ChromaEstimatorReason::LumaCoupledChromaCorroborated)) > 0u);
-			Assert::IsTrue(std::strlen(ChromaEstimatorReasonText(ChromaEstimatorReason::LumaCoupledChromaNotSupported)) > 0u);
+			// Enum string tables must cover all SID-SOTA-6 additions with their exact text (LS-IN-SIDT2 B12: a non-empty check
+			// passed on the `default:` "unknown" fallback, so a missing case label could not fail it).
+			// Negative control: an out-of-range value takes the `default:` fallback, and none of the expected texts below is it.
+			const std::string kUnknown("unknown");
+			Assert::AreEqual(kUnknown, std::string(DeliveredChromaSamplingName(static_cast<DeliveredChromaSampling>(99))));
+			Assert::AreEqual(kUnknown, std::string(ChromaUpsamplerFamilyName(static_cast<ChromaUpsamplerFamily>(99))));
+			Assert::AreEqual(kUnknown, std::string(ChromaEstimatorReasonText(static_cast<ChromaEstimatorReason>(999))));
+
+			Assert::AreEqual(std::string("yuv444"), std::string(DeliveredChromaSamplingName(DeliveredChromaSampling::Yuv444)));
+			Assert::AreEqual(std::string("yuv422"), std::string(DeliveredChromaSamplingName(DeliveredChromaSampling::Yuv422)));
+			Assert::AreEqual(std::string("yuv420"), std::string(DeliveredChromaSamplingName(DeliveredChromaSampling::Yuv420)));
+			Assert::AreEqual(std::string("point_nearest"), std::string(ChromaUpsamplerFamilyName(ChromaUpsamplerFamily::PointNearest)));
+			Assert::AreEqual(std::string("mpeg_linear"), std::string(ChromaUpsamplerFamilyName(ChromaUpsamplerFamily::MpegLinear)));
+			Assert::AreEqual(std::string("native 4:2:2 chroma confirmed"),
+				std::string(ChromaEstimatorReasonText(ChromaEstimatorReason::Native422Confirmed)));
+			Assert::AreEqual(std::string("delivered 4:2:0 chroma confirmed (not player-upsampled)"),
+				std::string(ChromaEstimatorReasonText(ChromaEstimatorReason::Native420Delivered)));
+			Assert::AreEqual(std::string("point/nearest-neighbor upsampled chroma confirmed"),
+				std::string(ChromaEstimatorReasonText(ChromaEstimatorReason::PointNearestUpsampledConfirmed)));
+			Assert::AreEqual(std::string("MPEG-2/4 linear FIR upsampled chroma confirmed"),
+				std::string(ChromaEstimatorReasonText(ChromaEstimatorReason::MpegLinearUpsampledConfirmed)));
+			Assert::AreEqual(std::string("luma-coupled chroma grid corroborates luma upscale"),
+				std::string(ChromaEstimatorReasonText(ChromaEstimatorReason::LumaCoupledChromaCorroborated)));
+			Assert::AreEqual(std::string("luma-coupled chroma grid not supported"),
+				std::string(ChromaEstimatorReasonText(ChromaEstimatorReason::LumaCoupledChromaNotSupported)));
 
 			// Missing vertical chroma on Yuv422 must fail closed with InvalidInput.
 			ChromaSampleInput missingV422;
