@@ -524,11 +524,10 @@ namespace LedDrive
 		void Reset(int contrast = 50);
 		// 7c-2, during a bright cut's fade-up: CNTR never above `value` (the
 		// dump point; -1 = no limit; with cntr_pair_predict the module lowers it
-		// with each descent, so CNTR never rises during the fade-up), and the
-		// need raised by `bias` (0.03 = 3%) so a residual descends on the bright side.
+		// with each descent, so CNTR never rises during the fade-up). The pairing's
+		// need is never raised: CNTR is never left above what the frame needs (12-05).
 		void SetCeiling(int value) { ceiling = value; }
 		int Ceiling() const { return ceiling; }
-		void SetBias(double value) { bias = value; }
 		// 7c-3, exit from black: CNTR held at least at `value` until the cut
 		// (-1 = none); raised to it at once, ignoring the up-margin.
 		void SetHold(int value) { hold = value; }
@@ -558,7 +557,6 @@ namespace LedDrive
 		double required = 1.0;
 		int ceiling = -1;
 		int hold = -1;
-		double bias = 0.0;
 	};
 
 	// The gain-shaped fade-up after a bright cut (control policy 3.3 step 3;

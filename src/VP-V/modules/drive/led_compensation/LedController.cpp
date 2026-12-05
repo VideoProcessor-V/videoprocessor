@@ -934,7 +934,7 @@ namespace LedDrive
 		const double software = softwareFirst ? std::max(1.0, vpHeadroom) : 1.0;
 		// The light CNTR is needed for; below 1 when VP's gain has room to
 		// spare (0 with the assist off), so CNTR can always come back to 50.
-		const double need = enabled ? compensation / software * (1.0 + bias) : 0.0;
+		const double need = enabled ? compensation / software : 0.0;
 		required = std::max(1.0, need);
 		// The smallest whole CNTR that supplies it (CNTR never below 50 here).
 		int wanted = 50;

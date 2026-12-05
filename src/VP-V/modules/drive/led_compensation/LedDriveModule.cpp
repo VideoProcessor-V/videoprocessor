@@ -662,7 +662,6 @@ namespace LedDrive
 				seenContrastSends = status.contrastSends;
 				pairing.Reset(50);
 				pairing.SetCeiling(-1);
-				pairing.SetBias(0.0);
 				contrastModel.Reset(1.0);
 				recovery.Stop();
 				pendingRecovery = false;
@@ -1087,7 +1086,6 @@ namespace LedDrive
 		}
 		pairing.Reset(50);
 		pairing.SetCeiling(-1);
-		pairing.SetBias(0.0);
 		pairing.SetHold(-1);
 		recovery.Stop();
 		pendingRecovery = false;
@@ -1271,7 +1269,6 @@ namespace LedDrive
 		{
 			// The fade-up is over: CNTR pairs normally again.
 			pairing.SetCeiling(-1);
-			pairing.SetBias(0.0);
 		}
 		if (holding && !policy.holdGain) holding = false;
 		if (policy.holdGain && !holding)
@@ -1368,8 +1365,8 @@ namespace LedDrive
 		// never above where it is), never to 50 because of the cut: VP's gain
 		// cannot add absolute light. Sent now so it lands with the LED's jump
 		// on the cut frame (CNTR takes the slot ahead of the LPW1). During the
-		// fade-up CNTR never rises; it descends paired as the LED rises, with
-		// recovery_bias_pct.
+		// fade-up CNTR never rises; it descends paired as the LED rises, never
+		// above the unbiased need (recovery_bias_pct is read, no effect: 12-05).
 		if (out.brightCut && (cutSequence == 0 || cutSequence != lastBrightCutSequence))
 		{
 			lastBrightCutSequence = cutSequence;
@@ -1386,7 +1383,6 @@ namespace LedDrive
 				}
 			}
 			pairing.SetCeiling(pairing.Contrast());
-			pairing.SetBias(led.recoveryBiasPct / 100.0);
 			if (led.shapedRecovery)
 			{
 				pendingRecovery = true;
@@ -1403,7 +1399,6 @@ namespace LedDrive
 			recovery.Stop();
 			pendingRecovery = false;
 			pairing.SetCeiling(-1);
-			pairing.SetBias(0.0);
 		}
 		// 7c-3, exit from black: while the picture is black or very dark and a
 		// bright scene is coming, CNTR goes to cut_cntr_level and is held
@@ -1593,7 +1588,6 @@ namespace LedDrive
 		compensator.Reset(led.ledCeiling);
 		pairing.Reset(50);
 		pairing.SetCeiling(-1);
-		pairing.SetBias(0.0);
 		pairing.SetHold(-1);
 		recovery.Stop();
 		pendingRecovery = false;
