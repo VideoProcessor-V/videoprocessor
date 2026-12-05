@@ -45,13 +45,19 @@ namespace Vpv
 			{
 				if (f.kind == RendererExtension::Lifecycle::GpuCreated && ComputeOnce::RefreshFromEnvironment())
 				{
+					bool firstHost = false;
 					{
 						std::lock_guard<std::mutex> lock(activeMutex_);
+						firstHost = activeHosts_.empty();
 						activeHosts_.insert(f.host);
 					}
-					ComputeOnce::Global().Reset();
-					GpuAttribution::Global().Reset();
-					started_ = false;
+					// Process-global registries: a second host's creation must not wipe the survivor's rows.
+					if (firstHost)
+					{
+						ComputeOnce::Global().Reset();
+						GpuAttribution::Global().Reset();
+						started_ = false;
+					}
 				}
 				else if (f.kind == RendererExtension::Lifecycle::GpuReleased || f.kind == RendererExtension::Lifecycle::Shutdown)
 				{
