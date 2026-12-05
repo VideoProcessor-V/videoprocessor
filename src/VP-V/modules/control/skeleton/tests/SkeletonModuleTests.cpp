@@ -30,6 +30,7 @@
 #include <VP-V/modules/control/skeleton/SkeletonAccess.h>
 #include <VP-V/modules/control/skeleton/SkeletonModule.h>
 #include <VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.h>
+#include <VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternProducer.h>
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/output/presentation/RenderAheadPolicy.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
@@ -750,6 +751,8 @@ namespace SkeletonModuleTestsNs
 		TEST_METHOD(TheFrameRolePluginSlotIsInertWithoutAProducer)
 		{
 			Rig rig(Lane("on"));
+			// FP3: the module installs the quality_pattern factory by default; an EMPTY factory is the old "no producer" slot.
+			rig.sk.SetQualityPatternProducerFactory(nullptr);
 			rig.ResyncApply("on");
 			rig.Life(RE::Lifecycle::GpuCreated);
 			for (int64_t s = 1; s <= 4; ++s)
@@ -763,9 +766,16 @@ namespace SkeletonModuleTestsNs
 
 		TEST_METHOD(AFrameRoleProducerIsRegisteredOncePerLaneBeforeTheThreadsStart)
 		{
-			QpTestProducer p15(VpSkeleton::kQualityPattern), p15c(VpSkeleton::kQualityPatternCausal);
+			// FP3: the producers come from a factory, built once per product per lane bundle and owned by it (the test keeps raw pointers).
+			std::vector<const VpSkeleton::ILaneProducer*> made;
+			std::vector<VpSkeleton::ProductId> asked;
 			Rig rig(Lane("on"));
-			rig.sk.SetQualityPatternProducers(&p15, &p15c);
+			rig.sk.SetQualityPatternProducerFactory([&made, &asked](const void*, VpSkeleton::ProductId p) {
+				asked.push_back(p);
+				std::unique_ptr<VpSkeleton::ILaneProducer> u(new QpTestProducer(p));
+				made.push_back(u.get());
+				return u;
+			});
 			rig.ResyncApply("on");
 			rig.Life(RE::Lifecycle::GpuCreated);
 			for (int64_t s = 1; s <= 4; ++s)
@@ -773,14 +783,18 @@ namespace SkeletonModuleTestsNs
 			VpSkeleton::AnalysisLane* lane = rig.sk.LaneOf(rig.Host());
 			Assert::IsNotNull(lane);
 			Assert::AreEqual<size_t>(4, lane->ProducerCount(), L"p1, p4 and the two frame-role producers, each exactly once");
-			Assert::IsTrue(lane->HasProducer(&p15) && lane->HasProducer(&p15c));
+			Assert::AreEqual<size_t>(2, made.size(), L"one producer per product for the one lane bundle");
+			Assert::IsTrue((asked[0] == VpSkeleton::kQualityPattern && asked[1] == VpSkeleton::kQualityPatternCausal)
+				|| (asked[1] == VpSkeleton::kQualityPattern && asked[0] == VpSkeleton::kQualityPatternCausal), L"one P15 and one P15c");
+			Assert::IsTrue(lane->HasProducer(made[0]) && lane->HasProducer(made[1]));
 			Assert::IsTrue(rig.sk.WorkersRunning(rig.Host()), L"the threads started after the registration (RegisterProducer asserts otherwise)");
 			// more frames and a reconfigure do not register them again
 			for (int64_t s = 5; s <= 8; ++s)
 				rig.Frame(s);
 			Assert::AreEqual<size_t>(4, rig.sk.LaneOf(rig.Host())->ProducerCount());
-			// a null second slot is allowed
-			rig.sk.SetQualityPatternProducers(nullptr, nullptr);
+			Assert::AreEqual<size_t>(2, made.size(), L"the factory is not asked again by later frames");
+			// an empty factory is allowed (a lane already running keeps the producers it was built with)
+			rig.sk.SetQualityPatternProducerFactory(nullptr);
 		}
 
 		TEST_METHOD(AnAheadResultIsTheSameBytesAsTheLiveForm)
@@ -6271,6 +6285,126 @@ namespace SkeletonModuleTestsNs
 			Assert::IsNull(gi.gsBlocks);
 			for (size_t i = 0; i < Vpv::Skeleton::DitherNeedGpuInputs::kPrecursors; ++i)
 				Assert::IsNull(gi.precursors[i]);
+		}
+	};
+
+	// FP3 T4 (fp3-spec.md scope 4): the P15 / P15c producers come from a factory, one instance per product per lane bundle, and the module
+	// installs quality_pattern's factory by default. With no consumer of P15 / P15c the lane graph, the P16 GPU demand and the jobs are
+	// those of a module without any factory (TD-off identity). RED on 6bd6f7e0e: no SetQualityPatternProducerFactory / QualityPatternProducer
+	// (the slot took two raw pointers and nothing was installed) - compile-excluded in the red phase.
+	TEST_CLASS(SkeletonQualityPatternFactoryTests)
+	{
+	public:
+		struct NodeFacts
+		{
+			VpSkeleton::ProductId id;
+			uint8_t ring, history, inputCount, lead;
+			uint64_t bufferBytes;
+			bool operator==(const NodeFacts& o) const
+			{
+				return id == o.id && ring == o.ring && history == o.history && inputCount == o.inputCount && lead == o.lead && bufferBytes == o.bufferBytes;
+			}
+		};
+
+		static std::vector<NodeFacts> FactsOf(const VpSkeleton::Graph& g)
+		{
+			std::vector<NodeFacts> out;
+			for (const VpSkeleton::Node& n : g.nodes)
+				out.push_back(NodeFacts{ n.id, n.ring, n.history, n.inputCount, n.lead, n.bufferBytes });
+			return out;
+		}
+
+		// The default factory wrapped only to observe what it builds (the instances ARE the default ones).
+		static SkeletonModule::QualityPatternProducerFactory Observed(std::vector<QualityPattern::QualityPatternProducer*>& made)
+		{
+			return [&made](const void* host, VpSkeleton::ProductId p) {
+				std::unique_ptr<VpSkeleton::ILaneProducer> u = QualityPattern::DefaultProducerFactory()(host, p);
+				QualityPattern::QualityPatternProducer* q = dynamic_cast<QualityPattern::QualityPatternProducer*>(u.get());
+				Assert::IsNotNull(q, L"the default factory builds QualityPatternProducer for P15 / P15c");
+				made.push_back(q);
+				return u;
+			};
+		}
+
+		TEST_METHOD(TheDefaultFactoryLeavesTheLaneOfAModuleWithoutConsumersAsItWas)
+		{
+			std::vector<QualityPattern::QualityPatternProducer*> made;
+			Rig withDefault(Lane("on"));
+			withDefault.sk.SetQualityPatternProducerFactory(Observed(made));
+			Rig without(Lane("on"));
+			without.sk.SetQualityPatternProducerFactory(nullptr);   // negative control: the module as it was before FP3
+			for (Rig* r : { &withDefault, &without })
+			{
+				r->ResyncApply("on");
+				r->Life(RE::Lifecycle::GpuCreated);
+				for (int64_t s = 1; s <= 6; ++s)
+					r->Frame(s);
+			}
+			VpSkeleton::AnalysisLane* a = withDefault.sk.LaneOf(withDefault.Host());
+			VpSkeleton::AnalysisLane* b = without.sk.LaneOf(without.Host());
+			Assert::IsNotNull(a);
+			Assert::IsNotNull(b);
+			const std::shared_ptr<VpSkeleton::LaneState> sa = a->State(), sb = b->State();
+			Assert::IsTrue(sa != nullptr && sb != nullptr && sa->graph.valid && sb->graph.valid);
+			// The graph: the same nodes in the same order with the same rings, histories, inputs, leads and bytes; no P15 / P15c node.
+			Assert::IsTrue(FactsOf(sa->graph) == FactsOf(sb->graph), L"the lane graph is the one of a module without a factory");
+			Assert::IsFalse(sa->graph.Has(VpSkeleton::kQualityPattern) || sa->graph.Has(VpSkeleton::kQualityPatternCausal));
+			// The P16 GPU demand and the P15 summary demand: the same (false: nothing reads P16 / P15 here).
+			Assert::AreEqual(Vpv::Skeleton::SkeletonGpuDispatcher::GpuCodingEvidenceDemand(sb->graph, sb->plan),
+				Vpv::Skeleton::SkeletonGpuDispatcher::GpuCodingEvidenceDemand(sa->graph, sa->plan));
+			Assert::IsFalse(Vpv::Skeleton::SkeletonGpuDispatcher::GpuQualityPatternSummaryDemand(sa->graph, sa->plan));
+			// The producers exist (registered before the threads) but run no job: P15 job count 0.
+			Assert::AreEqual<size_t>(b->ProducerCount() + 2u, a->ProducerCount(), L"the two idle frame-role producers are the only difference");
+			Assert::AreEqual<size_t>(2, made.size());
+			for (const QualityPattern::QualityPatternProducer* q : made)
+			{
+				Assert::IsTrue(a->HasProducer(q));
+				Assert::AreEqual<uint64_t>(0, q->Counters().jobs, L"no consumer: no P15 / P15c job ran");
+				Assert::AreEqual<uint64_t>(0, q->Counters().noSummarySource, L"and none was even begun");
+			}
+		}
+
+		TEST_METHOD(AnExternalP15ConsumerPutsTheNodeInTheGraphAndEachLaneOwnsItsOwnInstances)
+		{
+			std::vector<QualityPattern::QualityPatternProducer*> madeA, madeB;
+			Rig a(Lane("on")), b(Lane("on"));
+			a.sk.SetQualityPatternProducerFactory(Observed(madeA));
+			b.sk.SetQualityPatternProducerFactory(Observed(madeB));
+			VpSkeleton::ConsumerDecl c;
+			c.id = 0x0F15;
+			c.name = "frame pattern reader (test)";
+			VpSkeleton::AddConsume(c, VpSkeleton::kQualityPattern);
+			int owner = 0;
+			for (Rig* r : { &a, &b })
+			{
+				r->ResyncApply("on");
+				r->Life(RE::Lifecycle::GpuCreated);
+				r->sk.SetExternalDemand(r->Host(), &owner, std::vector<VpSkeleton::ConsumerDecl>(1, c), std::vector<VpSkeleton::ProductId>());
+				for (int64_t s = 1; s <= 6; ++s)
+					r->Frame(s);
+			}
+			for (Rig* r : { &a, &b })
+			{
+				const std::shared_ptr<VpSkeleton::LaneState> st = r->sk.LaneOf(r->Host())->State();
+				Assert::IsTrue(st != nullptr && st->graph.valid);
+				Assert::IsTrue(st->graph.Has(VpSkeleton::kQualityPattern) || st->graph.Has(VpSkeleton::kQualityPatternCausal),
+					L"a consumer of P15 puts the frame-role node (or its declared short-queue substitute) in the lane graph");
+				Assert::IsTrue(st->graph.Has(VpSkeleton::kP4SourceStats), L"with its declared U7 input");
+			}
+			// One instance per product per lane bundle, never shared across lanes.
+			Assert::AreEqual<size_t>(2, madeA.size());
+			Assert::AreEqual<size_t>(2, madeB.size());
+			VpSkeleton::AnalysisLane* la = a.sk.LaneOf(a.Host());
+			VpSkeleton::AnalysisLane* lb = b.sk.LaneOf(b.Host());
+			for (size_t i = 0; i < 2; ++i)
+			{
+				Assert::IsTrue(la->HasProducer(madeA[i]) && !la->HasProducer(madeB[i]));
+				Assert::IsTrue(lb->HasProducer(madeB[i]) && !lb->HasProducer(madeA[i]));
+				Assert::IsTrue(madeA[i] != madeB[i]);
+			}
+			Assert::IsTrue(madeA[0]->Product() != madeA[1]->Product());
+			a.sk.ClearExternalDemand(a.Host(), &owner);
+			b.sk.ClearExternalDemand(b.Host(), &owner);
 		}
 	};
 }
