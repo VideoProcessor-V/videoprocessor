@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
-// input.source_analysis/regions: the CROP variant of kP11RegionBlockStats (E3b). An owner fill over the lane kernel's own P11 stats
+// input.source_analysis/regions: the CROP variant of kP11RegionBlockStats (E3b) and, since CF-D A, its FULL-PLANE sized key.
+// An owner fill over the lane kernel's own P11 stats
 // pass (RegionEvidence::StatsPassTapHeaderGlsl / StatsPassTapGlsl, the shader the lane runs), re-anchored on a rect by three runtime
 // text replacements (the base GLSL strings and their pinned fingerprints are untouched): the block grid starts at the rect origin
 // (grid = ceil(rectW / B) x ceil(rectH / B)), a block is clipped to the rect, and every tap clamp-replicates at the rect edge
@@ -11,7 +12,10 @@
 //
 // Product: P11CropProduct (the rect it was made for = the stamp, the block edge, the grid and the six rgba32f terms of the lane layout
 // re_s0..re_s5). Readers MUST compare `rect` with the one they asked for (P11CropMatches) before reading a term. The default key and
-// every non-crop key decline (the lane slot serves those). Visible limits, on the product (`note`): the stats pass runs
+// the DEFAULT key (no size, no crop) declines: the lane slot serves it. The SIZED full-plane key (P11VariantFor(w, h) with no rect: size
+// axis only) is served by the same kernel with the whole-plane rect (no second kernel, no copied text): it answers a reader when no lane
+// slot does (analysis_lane off, the default), so the debander needs no private tensor. The product's stamp is the explicit full rect.
+// Visible limits, on the product (`note`): the stats pass runs
 // with the default display facts (terms 3 zw / 4 z; the tensor, term 1, which the readers use, does not depend on them).
 // E3b-2: the grain-split bands (re_s2 band energies, re_s4.w grain level) come from the P10 CROP blocks of the SAME rect (the E3a
 // owner variant, GrainSplit::Gpu::VariantFor(..., rect), no split of its own): each crop block reads the plane-anchored P10 block that
@@ -101,14 +105,26 @@ namespace Vpv
 		{
 			inline int CellsOf(int extent, int B) { return (extent + B - 1) / B; }
 
-			// The reserve of a crop variant: the R16 tap (2 B/px), the 1 x 1 bands stand-in and the six rgba32f grids.
+			// The rect a sized key asks for: the crop rect, or the whole plane (a sized key without a crop is the full-plane key).
+			inline GrainSplit::Gpu::ActiveRect RectOfSizedKey(const VpSkeleton::VariantKey& v, int w, int h)
+			{
+				GrainSplit::Gpu::ActiveRect r = GrainSplit::Gpu::RectOfKey(v, w, h);
+				if (GrainSplit::Gpu::IsFull(r, w, h))
+				{
+					r.x0 = 0;
+					r.y0 = 0;
+					r.x1 = w;
+					r.y1 = h;
+				}
+				return r;
+			}
+
+			// The reserve of a sized variant (crop or full plane): the R16 tap (2 B/px), the 1 x 1 bands stand-in and the six rgba32f grids.
 			inline uint64_t ReserveFor(const VpSkeleton::VariantKey& v)
 			{
-				if (v.width == 0 || v.height == 0 || !v.HasCrop() || v.plane != 0)
+				if (v.width == 0 || v.height == 0 || v.plane != 0)
 					return 0;
-				const GrainSplit::Gpu::ActiveRect r = GrainSplit::Gpu::RectOfKey(v, int(v.width), int(v.height));
-				if (GrainSplit::Gpu::IsFull(r, int(v.width), int(v.height)))
-					return 0;
+				const GrainSplit::Gpu::ActiveRect r = RectOfSizedKey(v, int(v.width), int(v.height));
 				const int B = RegionEvidence::BlockSizeFor(int(v.height));
 				const uint64_t cells = uint64_t(CellsOf(r.x1 - r.x0, B)) * uint64_t(CellsOf(r.y1 - r.y0, B));
 				return uint64_t(v.width) * v.height * 2u + 16u + cells * 16u * kP11CropTerms;
@@ -145,9 +161,9 @@ namespace Vpv
 				const VpSkeleton::VariantKey& v = req.variant;
 				if (req.gpu == nullptr || req.gpu->Gpu() == nullptr || req.gpu->Dispatch() == nullptr)
 					return Decline(out, "no GPU context");
-				if ((v.Axes() & ~(VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisSize)) != 0u || !v.HasCrop()
+				if ((v.Axes() & ~(VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisSize)) != 0u
 					|| v.width == 0 || v.height == 0)
-					return Decline(out, "only the crop variant of the luma plane (size + crop) is served; the lane slot serves the default");
+					return Decline(out, "only a sized variant of the luma plane (size, with or without a crop) is served; the lane slot serves the default");
 				const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireForm::Gpu);
 				const Vpv::Capture::SourcePlaneSet* facts = Vpv::Capture::SourcePlanes::FactsOf(src);
 				if (!src.Ok() || facts == nullptr || src.gpu.resource == nullptr)
@@ -165,9 +181,7 @@ namespace Vpv
 				const int bitShift = facts->repr.bits.bit_shift;
 				if ((sampleDepth != 0 && sampleDepth != 16) || colorDepth < 8 || colorDepth > 12 || bitShift < 0 || bitShift + colorDepth > 16)
 					return Decline(out, "the source luma has a bit layout the tap pass does not unpack");
-				const GrainSplit::Gpu::ActiveRect rect = GrainSplit::Gpu::RectOfKey(v, w, h);
-				if (GrainSplit::Gpu::IsFull(rect, w, h))
-					return Decline(out, "the crop rect covers the whole plane (ask the default key)");
+				const GrainSplit::Gpu::ActiveRect rect = RectOfSizedKey(v, w, h);
 				const int B = RegionEvidence::BlockSizeFor(h);
 				const int gw = CellsOf(rect.x1 - rect.x0, B), gh = CellsOf(rect.y1 - rect.y0, B);
 				const pl_dispatch dispatch = static_cast<pl_dispatch>(req.gpu->Dispatch());

@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
-// input.source_analysis/regions: the CROP variant of kP12LightLevel (E3b-2). An owner fill computed from the P11 CROP product of the SAME
+// input.source_analysis/regions: the CROP variant of kP12LightLevel (E3b-2) and, since CF-D A, its FULL-PLANE sized key (P12VariantFor(w, h)
+// with no rect: the same kernel with the whole-plane rect, answering a reader when no lane slot does; the default key stays the lane's).
+// An owner fill computed from the P11 product of the SAME
 // rect (regions/P11CropFill.h: it Acquires it through the memo, checks its stamp and reads its terms 0 / 3 / 4). The LAW is the lane's:
 // LightLevelKernel::RunCrop runs the lane's own P12 shader text (LightLevelKernel::HeaderGlsl / BodyGlsl, through the one RunPass the
 // lane's Step also uses) with the lane's LUT, stand-ins and display context; this file holds no second copy of the law. The grids are
@@ -57,14 +59,12 @@ namespace Vpv
 
 		namespace P12CropDetail
 		{
-			// The reserve of a crop variant: the one rgba32f grid (the P11 crop product it reads is reserved by its own owner).
+			// The reserve of a sized variant (crop or full plane): the one rgba32f grid (the P11 product it reads is reserved by its own owner).
 			inline uint64_t ReserveFor(const VpSkeleton::VariantKey& v)
 			{
-				if (v.width == 0 || v.height == 0 || !v.HasCrop() || v.plane != 0)
+				if (v.width == 0 || v.height == 0 || v.plane != 0)
 					return 0;
-				const GrainSplit::Gpu::ActiveRect r = GrainSplit::Gpu::RectOfKey(v, int(v.width), int(v.height));
-				if (GrainSplit::Gpu::IsFull(r, int(v.width), int(v.height)))
-					return 0;
+				const GrainSplit::Gpu::ActiveRect r = P11CropDetail::RectOfSizedKey(v, int(v.width), int(v.height));
 				const int B = RegionEvidence::BlockSizeFor(int(v.height));
 				return uint64_t(P11CropDetail::CellsOf(r.x1 - r.x0, B)) * uint64_t(P11CropDetail::CellsOf(r.y1 - r.y0, B)) * 16u;
 			}
@@ -106,13 +106,11 @@ namespace Vpv
 				const VpSkeleton::VariantKey& v = req.variant;
 				if (req.gpu == nullptr || req.gpu->Gpu() == nullptr || req.gpu->Dispatch() == nullptr)
 					return Decline(out, "no GPU context");
-				if ((v.Axes() & ~(VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisSize)) != 0u || !v.HasCrop()
+				if ((v.Axes() & ~(VpSkeleton::VariantKey::kAxisCrop | VpSkeleton::VariantKey::kAxisSize)) != 0u
 					|| v.width == 0 || v.height == 0 || v.plane != 0)
-					return Decline(out, "only the crop variant of the luma plane (size + crop) is served; the lane slot serves the default");
+					return Decline(out, "only a sized variant of the luma plane (size, with or without a crop) is served; the lane slot serves the default");
 				const int w = int(v.width), h = int(v.height);
-				const GrainSplit::Gpu::ActiveRect rect = GrainSplit::Gpu::RectOfKey(v, w, h);
-				if (GrainSplit::Gpu::IsFull(rect, w, h))
-					return Decline(out, "the crop rect covers the whole plane (ask the default key)");
+				const GrainSplit::Gpu::ActiveRect rect = P11CropDetail::RectOfSizedKey(v, w, h);
 				Skeleton::IExternalDemand* demand =
 					static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
 				VpLaneProducts::LightLevelKernel* kernel = demand != nullptr ? demand->LightLevelKernelOf(req.host) : nullptr;

@@ -1078,8 +1078,70 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			float p10CuCr = static_cast<float>(codeUnit);
 			const float codeScale = static_cast<float>(1.0 / codeUnit);
 			const int nativeH = (std::max)(1, static_cast<int>(std::lround(params.fieldScale * luma->params.h)));
+			const int nativeW = (std::max)(1, static_cast<int>(std::lround((params.fieldScaleX > 0.0 ? params.fieldScaleX : params.fieldScale)
+				* luma->params.w)));
 			const int regionBlock = RegionEvidence::BlockSizeFor(nativeH);
 			std::string p11Why;
+			std::string p12Why;   // why no P12 light level reached the shader (set where a read is declined; read after the acquisitions)
+			GrainSplit::Gpu::ActiveRect fullRect;   // CF-D A: the whole native luma plane, the stamp of the full-plane owner products
+			fullRect.x1 = nativeW;
+			fullRect.y1 = nativeH;
+
+			// CF-D A: when no lane slot answers the default key (analysis_lane off, the default), ask the owner's SIZED full-plane key
+			// (P11VariantFor(w, h), no rect): the same P11 / P12 kernels as the crop variants with the whole-plane rect, computed once
+			// per (frame, key). The product's tensor is read like the lane's (plane position x p11_scale; no crop origin).
+			auto askFullPlaneP11 = [&]() -> bool {
+				memoP11 = params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, params.sequence, VpSkeleton::AcquireForm::Gpu,
+					Vpv::Regions::P11VariantFor(nativeW, nativeH));
+				const Vpv::Regions::P11CropProduct* cp = Vpv::Regions::P11CropOf(memoP11);
+				pl_tex s1 = cp != nullptr ? cp->terms[Vpv::Regions::kP11CropTensorTerm] : nullptr;
+				if (cp == nullptr)
+				{
+					const std::string detail = params.memo->LastCause(VpSkeleton::kP11RegionBlockStats);
+					p11Why = std::string("P11 unavailable (") + VpSkeleton::Token(memoP11.cause) + (detail.empty() ? ")" : ": " + detail + ")");
+				}
+				else if (!Vpv::Regions::P11CropMatches(*cp, fullRect) || cp->block != regionBlock)
+					p11Why = "P11 full-plane product is stamped for another rect or block size (not read)";
+				else if (s1 == nullptr || !s1->params.sampleable || s1->params.w != cp->gw || s1->params.h != cp->gh
+					|| s1->params.format == nullptr || s1->params.format->num_components < 3)
+					p11Why = "P11 full-plane re_s1 texture missing/unusable";
+				else
+				{
+					p11TensorTex = s1;
+					p11Scale[0] = static_cast<float>(static_cast<double>(toField[0]) / (static_cast<double>(regionBlock) * cp->gw));
+					p11Scale[1] = static_cast<float>(static_cast<double>(toField[1]) / (static_cast<double>(regionBlock) * cp->gh));
+					p11Why.clear();
+					return true;
+				}
+				memoP11 = VpSkeleton::AcquireResult();
+				return false;
+			};
+			auto askFullPlaneP12 = [&]() -> bool {
+				memoP12 = params.memo->Acquire(VpSkeleton::kP12LightLevel, params.sequence, VpSkeleton::AcquireForm::Gpu,
+					Vpv::Regions::P12VariantFor(nativeW, nativeH));
+				const Vpv::Regions::P12CropProduct* lp = Vpv::Regions::P12CropOf(memoP12);
+				pl_tex s12 = lp != nullptr ? lp->light : nullptr;
+				if (lp == nullptr)
+				{
+					const std::string detail = params.memo->LastCause(VpSkeleton::kP12LightLevel);
+					p12Why = std::string("P12 unavailable (") + VpSkeleton::Token(memoP12.cause) + (detail.empty() ? ")" : ": " + detail + ")");
+				}
+				else if (!Vpv::Regions::P12CropMatches(*lp, fullRect) || lp->block != regionBlock)
+					p12Why = "P12 full-plane product is stamped for another rect or block size (not read)";
+				else if (s12 == nullptr || !s12->params.sampleable || s12->params.w != lp->gw || s12->params.h != lp->gh
+					|| s12->params.format == nullptr || s12->params.format->num_components < 4)
+					p12Why = "P12 full-plane light-level texture missing/unusable";
+				else
+				{
+					p12LightTex = s12;
+					p12Scale[0] = static_cast<float>(static_cast<double>(toField[0]) / (static_cast<double>(regionBlock) * lp->gw));
+					p12Scale[1] = static_cast<float>(static_cast<double>(toField[1]) / (static_cast<double>(regionBlock) * lp->gh));
+					p12Why.clear();
+					return true;
+				}
+				memoP12 = VpSkeleton::AcquireResult();
+				return false;
+			};
 
 			// Acquire shared P11 (re_s1: structure tensor + lap_e), P12 (light-level visibility V/conf), and kEdgeMap
 			// (3x3 Sobel |G| in 10-bit codes) when memo/sequence are active and uncropped.
@@ -1126,7 +1188,6 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 					}
 					// E3b-2: the P12 crop owner (computed from the P11 crop product of the same rect, its own per-rect one-pole). A decline
 					// keeps the private JND path and says why (never the uncropped product).
-					std::string p12Why;
 					if (!fieldIsLuma)
 						p12Why = "P12 crop variant not asked: the field scale is not 1 (the crop grid is on the luma plane's own pixels)";
 					else
@@ -1227,6 +1288,8 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 						p11Why = std::string("P11 unavailable (") + VpSkeleton::Token(memoP11.cause) + ")";
 						memoP11 = VpSkeleton::AcquireResult();
 					}
+					if (p11TensorTex == nullptr)
+						askFullPlaneP11();
 
 					memoP12 = params.memo->Acquire(VpSkeleton::kP12LightLevel, params.sequence, VpSkeleton::AcquireForm::Gpu);
 					if (memoP12.Ok() && memoP12.gpu.Valid())
@@ -1256,18 +1319,22 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 						}
 						else
 						{
-							++jndFallbacks;
-							if (frameJndFallback.empty())
-								frameJndFallback = "P12 light-level texture missing/unusable";
+							p12Why = "P12 light-level texture missing/unusable";
 							memoP12 = VpSkeleton::AcquireResult();
 						}
 					}
 					else
 					{
+						p12Why = std::string("P12 unavailable (") + VpSkeleton::Token(memoP12.cause) + ")";
+						memoP12 = VpSkeleton::AcquireResult();
+					}
+					if (p12LightTex == nullptr && askFullPlaneP12())
+						++jndHits;
+					else if (p12LightTex == nullptr)
+					{
 						++jndFallbacks;
 						if (frameJndFallback.empty())
-							frameJndFallback = std::string("P12 unavailable (") + VpSkeleton::Token(memoP12.cause) + ")";
-						memoP12 = VpSkeleton::AcquireResult();
+							frameJndFallback = p12Why;
 					}
 
 					memoEdgeMap = params.memo->Acquire(VpSkeleton::kEdgeMap, params.sequence, VpSkeleton::AcquireForm::Gpu);
