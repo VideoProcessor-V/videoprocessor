@@ -55,6 +55,7 @@ enum VramUserId : uint16_t {
     kUserMotionMatcher,        // W2-C1 C1-3: the motion engine's matcher (the de-judder's block searches and pair flow textures; T1, stepped)
     kUserSkeletonMemo,         // GF-P2b S10: the skeleton memo's GPU owner-fill spots (MemoGpuGrant.h); its own id, never the arena's
     kUserDitherNeed,           // W23-4p: dither_need GPU block-pass ping-pong + LUT textures (OutputFinishSegment)
+    kUserNvofCamera,           // P-NVOF-SPLIT (owner decision 2026-12-05): the camera fit's own unhinted NVOF session rings (T1, sheddable, below the producer's fixed T0 user; deliberately NOT in DeclarableVramUsers)
     kUserProductBase = 0x100,  // + ProductId: skeleton lane products
 };
 
