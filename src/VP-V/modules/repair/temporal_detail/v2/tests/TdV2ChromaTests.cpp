@@ -23,6 +23,7 @@
 #include <VP-V/core/RobustStats.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Chroma.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2FrameRole.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2FrameRoleInput.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2GrainQ5.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Metrics.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h>
@@ -2853,7 +2854,10 @@ namespace Tests
 							ev.seq = 1;
 							ev.qualityScore = 0.8;
 							ev.sourceBits = badBits;
-							const auto dec = det.PushAndClassify(ev, &regRole);
+							// FP3: the shared detector counts; TD maps the counters onto its stand-in ledger (TdV2FrameRoleInput.h).
+							QualityPattern::DetectorCounters seenRole{};
+							const auto dec = det.PushAndClassify(ev);
+							EngageFromDetectorCounters(det.Counters(), seenRole, &regRole);
 							Assert::IsTrue(dec.abstain == AbstainReason::NonFiniteEvidence,
 								L"QualityPattern::FrameRoleDetector invalid sourceBits must abstain with NonFiniteEvidence");
 							Assert::AreEqual(static_cast<uint8_t>(QualityPattern::FrameRole::Unknown), dec.record.role);
