@@ -252,6 +252,18 @@ namespace CameraLink
 		std::unique_ptr<FieldReadbackRing> m_ring;
 		pl_gpu m_gpu = nullptr;
 		pl_log m_log = nullptr;
+		// H2 (camera audit 2026-11-28): the render adapter (from the render GPU at OnGpuCreated), read by the fit thread when it makes
+		// the R3 GPU device (CameraFitEnv::renderAdapter). A SHARED state, not this: the env lambda keeps it alive on its own, so a
+		// worker that outlives the core (or a core torn down while the fit thread asks) never reads a freed object.
+		struct RenderAdapterState
+		{
+			std::mutex mutex;
+			bool have = false;
+			uint32_t luidLow = 0;
+			int32_t luidHigh = 0;
+			std::string name;
+		};
+		std::shared_ptr<RenderAdapterState> m_adapterState = std::make_shared<RenderAdapterState>();
 		uint64_t m_lastRequestedField = 0;
 		uint64_t m_lastEra = 0;               // IVectorEngine::FieldEra of the last request
 		std::chrono::steady_clock::time_point m_lastFrameAt;

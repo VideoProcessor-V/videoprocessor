@@ -1137,7 +1137,8 @@ namespace CameraModel
 				return true;
 			}
 			pi->outcome = RefineFellBack(r.status) ? PhotometricOutcome::FellBack
-				: (r.status == RefineStatus::SkippedNoLuma ? PhotometricOutcome::SkippedNoLuma : PhotometricOutcome::SkippedOther);
+				: (r.status == RefineStatus::SkippedNoLuma ? PhotometricOutcome::SkippedNoLuma
+					: (r.status == RefineStatus::SkippedLate ? PhotometricOutcome::SkippedLate : PhotometricOutcome::SkippedOther));
 			return false;
 		}
 

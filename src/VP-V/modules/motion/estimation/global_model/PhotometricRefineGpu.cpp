@@ -878,6 +878,11 @@ namespace CameraModel
 		return true;
 	}
 
+	bool PhotometricRefinerGpu::Pending() const
+	{
+		return m_impl != nullptr && m_impl->pending;
+	}
+
 	RefineResult PhotometricRefinerGpu::Refine(ID3D11DeviceContext* context, const Params& model, const RefineGpuLuma& luma, const Rect& picture,
 		const InlierMask& mask)
 	{

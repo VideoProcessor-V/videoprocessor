@@ -1,6 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 #include "CameraFitWorker.h"
+#include <VP-V/modules/motion/estimation/global_model/CameraTestSeams.h>
 
 #include "AheadFlow.h"
 #include "CameraFitFieldPod.h"
@@ -13,8 +14,11 @@
 #endif
 #include <d3d11.h>
 #include <dxgi.h>
+#include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <cctype>
+#include <thread>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #pragma comment(lib, "d3d11.lib")
@@ -29,66 +33,53 @@ namespace CameraLink
 		std::atomic<int> g_gpuRefinersCreated{ 0 };
 
 #ifdef _WIN32
-		bool CreateWorkerD3d11Device(Microsoft::WRL::ComPtr<ID3D11Device>& outDevice,
-			Microsoft::WRL::ComPtr<ID3D11DeviceContext>& outContext, std::string& why)
+		// H2 (camera audit 2026-11-28): the R3 GPU device is made on the RENDER adapter (matched by LUID), never on the default
+		// adapter (on an Optimus laptop adapter 0 is normally the integrated GPU). Its own device and immediate context: the render
+		// thread owns the render device's immediate context, and the fit thread must never touch it. L2: no test environment variable
+		// is read here (the tests inject gpuDeviceFactory).
+		bool CreateWorkerD3d11Device(uint32_t luidLow, int32_t luidHigh, Microsoft::WRL::ComPtr<ID3D11Device>& outDevice,
+			Microsoft::WRL::ComPtr<ID3D11DeviceContext>& outContext, std::string& adapterName, std::string& why)
 		{
 			const D3D_FEATURE_LEVEL levels[2] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
-			HRESULT hr = E_FAIL;
-			char* envVal = nullptr;
-			size_t envLen = 0;
-			std::string wantAdapter;
-			if (_dupenv_s(&envVal, &envLen, "VP_TEST_ADAPTER") == 0 && envVal)
+			Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+			if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.GetAddressOf()))))
 			{
-				wantAdapter = envVal;
-				free(envVal);
+				why = "cannot create a DXGI factory for the photometric GPU refine";
+				return false;
 			}
-			if (!wantAdapter.empty())
+			Microsoft::WRL::ComPtr<IDXGIAdapter1> ad;
+			// The adapter with that LUID: IDXGIFactory4::EnumAdapterByLuid when present (it also finds the software adapter), else the list.
+			LUID luid = {};
+			luid.LowPart = luidLow;
+			luid.HighPart = luidHigh;
+			Microsoft::WRL::ComPtr<IDXGIFactory4> factory4;
+			Microsoft::WRL::ComPtr<IDXGIAdapter1> byLuid;
+			const bool haveByLuid = SUCCEEDED(factory.As(&factory4))
+				&& SUCCEEDED(factory4->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter1), reinterpret_cast<void**>(byLuid.GetAddressOf())));
+			for (UINT i = 0; haveByLuid ? i == 0 : factory->EnumAdapters1(i, ad.ReleaseAndGetAddressOf()) == S_OK; ++i)
 			{
-				std::string lw = wantAdapter;
-				for (char& ch : lw)
-					ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-				Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
-				if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.GetAddressOf()))))
-				{
-					Microsoft::WRL::ComPtr<IDXGIAdapter1> ad;
-					for (UINT i = 0; factory->EnumAdapters1(i, ad.ReleaseAndGetAddressOf()) == S_OK; ++i)
-					{
-						DXGI_ADAPTER_DESC1 desc = {};
-						ad->GetDesc1(&desc);
-						std::string name;
-						for (const wchar_t* p = desc.Description; *p; ++p)
-							name += (*p < 128) ? static_cast<char>(*p) : '?';
-						std::string ln = name;
-						for (char& ch : ln)
-							ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-						if (ln.find(lw) == std::string::npos)
-							continue;
-						hr = D3D11CreateDevice(ad.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
-							outDevice.ReleaseAndGetAddressOf(), nullptr, outContext.ReleaseAndGetAddressOf());
-						if (FAILED(hr))
-							hr = D3D11CreateDevice(ad.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels + 1, 1, D3D11_SDK_VERSION,
-								outDevice.ReleaseAndGetAddressOf(), nullptr, outContext.ReleaseAndGetAddressOf());
-						break;
-					}
-				}
+				if (haveByLuid)
+					ad = byLuid;
+				DXGI_ADAPTER_DESC1 desc = {};
+				if (FAILED(ad->GetDesc1(&desc)) || desc.AdapterLuid.LowPart != luidLow || desc.AdapterLuid.HighPart != luidHigh)
+					continue;
+				adapterName.clear();
+				for (const wchar_t* p = desc.Description; *p; ++p)
+					adapterName += (*p < 128) ? static_cast<char>(*p) : '?';
+				HRESULT hr = D3D11CreateDevice(ad.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
+					outDevice.ReleaseAndGetAddressOf(), nullptr, outContext.ReleaseAndGetAddressOf());
+				if (FAILED(hr))
+					hr = D3D11CreateDevice(ad.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, levels + 1, 1, D3D11_SDK_VERSION,
+						outDevice.ReleaseAndGetAddressOf(), nullptr, outContext.ReleaseAndGetAddressOf());
 				if (FAILED(hr))
 				{
-					why = "test adapter '" + wantAdapter + "' unavailable for photometric GPU refine";
+					why = "cannot create a D3D11 compute device on the render adapter (" + adapterName + ") for the photometric GPU refine";
 					return false;
 				}
 				return true;
 			}
-			hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2, D3D11_SDK_VERSION,
-				outDevice.ReleaseAndGetAddressOf(), nullptr, outContext.ReleaseAndGetAddressOf());
-			if (FAILED(hr))
-				hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels + 1, 1, D3D11_SDK_VERSION,
-					outDevice.ReleaseAndGetAddressOf(), nullptr, outContext.ReleaseAndGetAddressOf());
-			if (FAILED(hr))
-			{
-				why = "cannot create D3D11 compute device for photometric GPU refine";
-				return false;
-			}
-			return true;
+			why = "the render adapter is not among the DXGI adapters (photometric GPU refine)";
+			return false;
 		}
 #endif
 	}
@@ -183,15 +174,33 @@ namespace CameraLink
 		return m_gpuFailuresSnapshot;
 	}
 
+	std::string CameraFitWorker::PhotoGpuAdapter() const
+	{
+		std::lock_guard<std::mutex> lock(m_gpuStatsMutex);
+		return m_gpuAdapterSnapshot;
+	}
+
 	void CameraFitWorker::EnsureGpuPhotometric()
 	{
 		if (!m_gpuPhoto)
 			m_gpuPhoto.reset(new GpuPhotometricState());
 		if (m_gpuPhoto->attemptedInit)
 			return;
-		m_gpuPhoto->attemptedInit = true;
 		std::string why;
 #ifdef _WIN32
+		// H2: without a test factory the device needs the render adapter; until the render GPU is known nothing is made and the
+		// attempt is retried on the next pair (each such pair is a visible "unavailable" -> CPU reference).
+		uint32_t luidLow = 0;
+		int32_t luidHigh = 0;
+		std::string adapterName;
+		const bool haveRender = !m_env.gpuDeviceFactory && m_env.renderAdapter && m_env.renderAdapter(&luidLow, &luidHigh, &adapterName);
+		if (!m_env.gpuDeviceFactory && !haveRender)
+		{
+			std::lock_guard<std::mutex> lock(m_gpuStatsMutex);
+			m_gpuAdapterSnapshot = "none (the render adapter is not known yet)";
+			return;
+		}
+		m_gpuPhoto->attemptedInit = true;
 		bool haveDevice = false;
 		if (m_env.gpuDeviceFactory)
 		{
@@ -214,9 +223,14 @@ namespace CameraLink
 		}
 		else
 		{
-			haveDevice = CreateWorkerD3d11Device(m_gpuPhoto->device, m_gpuPhoto->context, why);
+			haveDevice = CreateWorkerD3d11Device(luidLow, luidHigh, m_gpuPhoto->device, m_gpuPhoto->context, adapterName, why);
 			if (!haveDevice)
 				m_gpuPhoto->initError = why;
+		}
+		{
+			std::lock_guard<std::mutex> lock(m_gpuStatsMutex);
+			m_gpuAdapterSnapshot = m_env.gpuDeviceFactory ? std::string(haveDevice ? "injected device" : "injected device failed")
+				: (haveDevice ? adapterName + " (the render adapter)" : "none (" + why + ")");
 		}
 		if (haveDevice)
 		{
@@ -302,7 +316,7 @@ namespace CameraLink
 		}
 	}
 
-	bool CameraFitWorker::RunGpuPhotometric(uint64_t fromSeq, uint64_t toSeq, const CameraModel::Params& model,
+	bool CameraFitWorker::RunGpuPhotometric(uint64_t fromSeq, uint64_t toSeq, double budgetSeconds, bool blocking, const CameraModel::Params& model,
 		const CameraModel::LumaPairView& luma, const CameraModel::Rect& picture,
 		const CameraModel::InlierMask& mask, CameraModel::RefineResult& out)
 	{
@@ -313,6 +327,28 @@ namespace CameraLink
 			m_lastPhotoUploadedPlanes.store(0, std::memory_order_release);
 			RecordGpuPhotometricFailure(CameraModel::RefineGpuFailure::Unavailable);
 			return false;
+		}
+		ID3D11DeviceContext* ctx = m_gpuPhoto->context.Get();
+		auto skippedLate = [&]() {
+			out = CameraModel::RefineResult();
+			out.status = CameraModel::RefineStatus::SkippedLate;
+			out.model = model;
+			return true;   // a final answer (counted as the SkippedLate outcome): no CPU fallback
+		};
+		// R-H2: never queue a second job on the render adapter while the last one is still running. A late job is retired (its stale
+		// result discarded) once the GPU has finished it; until then each new pair is skipped without a submission (and without an
+		// upload: the plane cache is dropped, the next submission uploads both planes).
+		if (m_gpuPhoto->refiner->Pending())
+		{
+			CameraModel::RefineResult stale;
+			const bool retired = !CameraModel::CameraTestSeams::TakeGpuCollectNotReady() && m_gpuPhoto->refiner->Collect(ctx, false, &stale);
+			if (!retired)
+			{
+				m_gpuPhoto->upload->InvalidateCache();
+				if (m_env.counters)
+					m_env.counters->photoGpuBusy.fetch_add(1, std::memory_order_relaxed);
+				return skippedLate();
+			}
 		}
 		m_gpuPhoto->upload->Set(luma, fromSeq, toSeq);
 		CameraModel::RefineGpuLuma gpuLuma;
@@ -325,7 +361,26 @@ namespace CameraLink
 			return false;
 		}
 		m_lastPhotoUploadedPlanes.store(m_gpuPhoto->upload->LastUploadedPlanesForTest(), std::memory_order_release);
-		out = m_gpuPhoto->refiner->Refine(m_gpuPhoto->context.Get(), model, gpuLuma, picture, mask);
+		// H2 / R-H2: Submit, then poll within `budgetSeconds` (what is left of this pair's period after the fit, see ProcessJob). A GPU that
+		// has not answered by then would make the one fit thread fall behind the pairs, so R3 is SKIPPED for this pair, visibly
+		// (SkippedLate); the vector model stands, no CPU refine is added, and the job stays pending until it is retired (above).
+		// The poll yields (no sleep: Windows timer granularity would turn a short sleep into 1-15 ms, R-L5). blocking = wait (an injected
+		// test device without a budget override: deterministic results).
+		m_gpuPhoto->refiner->Submit(ctx, model, gpuLuma, picture, mask);
+		auto poll = [&]() { return !CameraModel::CameraTestSeams::TakeGpuCollectNotReady() && m_gpuPhoto->refiner->Collect(ctx, false, &out); };
+		bool collected = poll();
+		if (!collected)
+		{
+			const auto start = std::chrono::steady_clock::now();
+			const auto budget = std::chrono::duration<double>(budgetSeconds);
+			while (!collected && (blocking || std::chrono::steady_clock::now() - start < budget))
+			{
+				std::this_thread::yield();
+				collected = poll();
+			}
+		}
+		if (!collected)
+			return skippedLate();
 		const CameraModel::RefineGpuFailure fail = m_gpuPhoto->refiner->LastFailure();
 		if (fail != CameraModel::RefineGpuFailure::None)
 		{
@@ -339,7 +394,7 @@ namespace CameraLink
 			m_env.counters->photoGpuRuns.fetch_add(1, std::memory_order_relaxed);
 		return true;
 #else
-		(void)fromSeq; (void)toSeq; (void)model; (void)luma; (void)picture; (void)mask; (void)out;
+		(void)fromSeq; (void)toSeq; (void)budgetSeconds; (void)blocking; (void)model; (void)luma; (void)picture; (void)mask; (void)out;
 		m_lastPhotoUploadedPlanes.store(0, std::memory_order_release);
 		RecordGpuPhotometricFailure(CameraModel::RefineGpuFailure::Unavailable);
 		return false;
@@ -641,11 +696,24 @@ namespace CameraLink
 		{
 			const uint64_t fromSeq = job.field ? job.field->pairFrom : 0;
 			const uint64_t toSeq = job.field ? job.field->pairTo : 0;
-			CameraModel::PhotometricInput::RefineHook gpuHook = [this, fromSeq, toSeq](
+			if (job.facts.pairSeconds > 0)
+				m_lastPairSeconds = job.facts.pairSeconds;   // the measured pair period (never a rate literal)
+			// R-H2: the wait budget fits the whole job inside one pair period. At the refine, the fit has spent `elapsed` (field assembly,
+			// RANSAC, the ladder: the bulk of it); the rest after R3 (signals, labels) is bounded by that, so the GPU may take what remains
+			// after reserving it again: pairSeconds - 2 x elapsed (<= 0: one non-blocking poll, no wait). No known period: no wait.
+			// An injected device (the tests' seam) waits (deterministic results) unless gpuCollectBudgetOverrideSeconds is set.
+			const auto jobStart = std::chrono::steady_clock::now();
+			const double period = m_lastPairSeconds;
+			const bool overridden = m_env.gpuCollectBudgetOverrideSeconds >= 0;
+			const bool blocking = m_env.gpuDeviceFactory && !overridden;
+			const double overrideBudget = m_env.gpuCollectBudgetOverrideSeconds;
+			CameraModel::PhotometricInput::RefineHook gpuHook = [this, fromSeq, toSeq, jobStart, period, overridden, blocking, overrideBudget](
 				const CameraModel::Params& model, const CameraModel::LumaPairView& luma,
 				const CameraModel::Rect& picture, const CameraModel::InlierMask& mask,
 				CameraModel::RefineResult& out) -> bool {
-				return RunGpuPhotometric(fromSeq, toSeq, model, luma, picture, mask, out);
+				const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - jobStart).count();
+				const double budget = overridden ? overrideBudget : period - 2.0 * elapsed;
+				return RunGpuPhotometric(fromSeq, toSeq, budget, blocking, model, luma, picture, mask, out);
 			};
 			fit = m_producer.Fit(job, &gpuHook);
 		}

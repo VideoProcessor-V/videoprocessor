@@ -15,8 +15,10 @@
 //
 // Input: one interface (RefineLumaInput). Stage 1 implements the CPU-upload path only (RefineUploadInput: the
 // producer's HalfLuma8 / quarter 8-bit buffer, or full-resolution 10-bit codes from AnalysisLumaSource as R16);
-// the twin / fence inputs (lane\shared EngineLumaGpu) are a later swap behind the same interface. Not wired
-// anywhere yet (no setting, no status line). See README.md "Photometric refinement (R3)".
+// the twin / fence inputs (lane\shared EngineLumaGpu) are a later swap behind the same interface. Wired (CE-R3-GPU-FORM) on the
+// one camera fit thread (link/CameraFitWorker.cpp): its own D3D11 device on the RENDER adapter (H2, camera audit 2026-11-28),
+// Submit + a non-blocking Collect bounded by the pair period (SkippedLate when later), status lines "camera photometric refine"
+// (outcomes, path, GPU failures) and "camera photometric refine GPU" (adapter, late pairs). See README.md "Photometric refinement (R3)".
 #pragma once
 
 #include <cstdint>
@@ -129,6 +131,8 @@ namespace CameraModel
 		bool Submit(ID3D11DeviceContext* context, const Params& model, const RefineGpuLuma& luma, const Rect& picture, const InlierMask& mask);
 		// The result of the last Submit. wait = false returns false while the GPU has not finished (poll again later).
 		bool Collect(ID3D11DeviceContext* context, bool wait, RefineResult* out);
+		// R-H2: a submission is still in flight (its result not collected yet).
+		bool Pending() const;
 		// Submit + Collect(wait).
 		RefineResult Refine(ID3D11DeviceContext* context, const Params& model, const RefineGpuLuma& luma, const Rect& picture, const InlierMask& mask);
 
