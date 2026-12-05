@@ -2322,9 +2322,10 @@ Vpv::UnitCard VpvConfigDialog::buildShaderSettingsCard()
     auto* layout = new QVBoxLayout(body);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(8);
-    auto* profile = new QComboBox;
-    profile->setObjectName(QStringLiteral("vpv.shader.profile"));
-    profile->setAccessibleName(QStringLiteral("Shader profile (vpv.cfg)"));
+    auto* profile = new QListWidget;
+    profile->setObjectName(QStringLiteral("vpv.shader.items"));
+    profile->setAccessibleName(QStringLiteral("Shader profiles (vpv.cfg)"));
+    profile->setMaximumHeight(120);
     auto* glsl = new QLineEdit;
     glsl->setObjectName(QStringLiteral("vpv.shader.glsl_file"));
     glsl->setAccessibleName(QStringLiteral("VP Renderer shader file"));
@@ -2333,7 +2334,13 @@ Vpv::UnitCard VpvConfigDialog::buildShaderSettingsCard()
     none->setObjectName(QStringLiteral("vpv.shader.none"));
     if (vpvDoc_)
         for (const std::string& name : vpvDoc_->SectionNamesWithPrefix("shader.standard"))
-            profile->addItem(QString::fromStdString(name), QString::fromStdString(name));
+        {
+            auto* item = new QListWidgetItem(QString::fromStdString(name));
+            item->setData(Qt::UserRole, QString::fromStdString(name));
+            profile->addItem(item);
+        }
+    if (profile->count() > 0)
+        profile->setCurrentRow(0);
     none->setVisible(profile->count() == 0);
     layout->addWidget(none);
     layout->addWidget(profile);
@@ -2346,7 +2353,10 @@ Vpv::UnitCard VpvConfigDialog::buildShaderSettingsCard()
     args.glsl = glsl;
     args.configPath = [self] { return self && self->hostBridge_.configPath ? self->hostBridge_.configPath() : QString(); };
     args.isRemote = [self] { return !self || self->isRemoteTarget(); };
-    args.currentSection = [profile] { return profile->currentData().toString(); };
+    args.currentSection = [profile]
+    {
+        return profile->currentItem() ? profile->currentItem()->data(Qt::UserRole).toString() : QString();
+    };
     args.isLoading = [] { return false; };
     args.getDocument = [self] { return self && self->loaded_ ? self->vpvDoc_.get() : nullptr; };
     args.getValue = [self](const QString& section, const QString& key)
@@ -2359,9 +2369,10 @@ Vpv::UnitCard VpvConfigDialog::buildShaderSettingsCard()
     ConfigEditorShaderSettings::AttachStandardShaderSettingsPanel(args);
     auto showProfile = [self, profile, glsl]
     {
-        glsl->setText(self ? self->readSidecarValue(profile->currentData().toString(), QStringLiteral("glsl_file")) : QString());
+        const QString section = profile->currentItem() ? profile->currentItem()->data(Qt::UserRole).toString() : QString();
+        glsl->setText(self && !section.isEmpty() ? self->readSidecarValue(section, QStringLiteral("glsl_file")) : QString());
     };
-    QObject::connect(profile, qOverload<int>(&QComboBox::currentIndexChanged), body, [showProfile](int) { showProfile(); });
+    QObject::connect(profile, &QListWidget::currentRowChanged, body, [showProfile](int) { showProfile(); });
     showProfile();
 
     Vpv::UnitCard card;
