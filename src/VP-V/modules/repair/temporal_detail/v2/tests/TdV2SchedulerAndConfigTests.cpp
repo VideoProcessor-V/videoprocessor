@@ -201,7 +201,7 @@ namespace TdV2SchedulerConfigNs
 				L"Negative control: Fill-classed job MUST be GapEligible in CoreFirst");
 
 			// ---- Part B (removed, SW-COREMISC item 7 / OWNER Q1 2026-12-05): it ran AdmissionTable.h Admit(), removed with its tests
-			// (never delivered). OptionalFillIds keeps its check in AdmissionOverloadTests::OptionalFillIdsListsAdmittedFillJobsOnly. ----
+			// (never delivered), with Result and OptionalFillIds (77b14d9e6). ----
 
 			// ---- Part C: Real SpareHost + Row-Splittable Anchor Work + Competing Fill Job ----
 			VpSkeleton::SpareHost host;
