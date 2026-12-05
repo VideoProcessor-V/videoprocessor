@@ -396,8 +396,10 @@ namespace VpMotion
 		const ProducerPlan::DepthOutput plan = ProducerPlan::Depth(depth);
 		if (motionProducer && motionProducer->Running())
 		{
+			// MOA-2: the ahead branch declares the LEAD the walk really takes (MotionAhead::LeadFor, B1: every queued frame, at most
+			// kMaxLead), not the configured depth, so P1 is planned ahead for every frame the walk consumes. The on-demand branch is unchanged.
 			const int rawDemand = plan.ahead.configured > 0
-				? plan.ahead.configured
+				? MotionAhead::LeadFor(plan.ahead.depth, depth.queuedFutureFrames)
 				: (life.onDemandWanted ? VpMotion::kOnDemandMaxLookAhead : 0);
 			if (rawDemand > 0)
 				SyncP1AheadDemand(static_cast<uint8_t>((std::min)(MotionAhead::kMaxLead, rawDemand))); // VPV-FALLBACK motion_lookahead_capped: P1 ahead lead cap reported via FallbackCatalog::MotionLookaheadCapped
@@ -563,6 +565,13 @@ namespace VpMotion
 				producerP1OwnLogged = p1Stats.p1OwnReads;
 				DiagnosticHistory::Global().RecordDecision("vector-engine", "engine luma read directly: P1 not available",
 					static_cast<int64_t>(p1Stats.p1OwnReads), static_cast<int64_t>(p1Stats.p1Reads), 0.0, 0.0);
+				host.PublishStatus(true);
+			}
+			if (p1Stats.p1MissSkipped != producerP1MissLogged)   // MOA-1: a bound P1 missed; the pair was skipped (never silent)
+			{
+				producerP1MissLogged = p1Stats.p1MissSkipped;
+				DiagnosticHistory::Global().RecordDecision("vector-engine", "P1 miss: pair skipped, no private decode",
+					static_cast<int64_t>(p1Stats.p1MissSkipped), static_cast<int64_t>(p1Stats.p1Reads), 0.0, 0.0);
 				host.PublishStatus(true);
 			}
 		}
@@ -2186,6 +2195,8 @@ namespace VpMotion
 			}
 			if (s.p1Released != 0)   // R22: frame invalidated/flushed before or mid-P1 fill; skipped without private decode (never silent)
 				append("P1 flushed/released skips " + std::to_string(s.p1Released));
+			if (s.p1MissSkipped != 0)   // MOA-1: a bound P1 missed (not available at read); the pair is skipped, no private decode
+				append("P1 miss: " + std::to_string(s.p1MissSkipped) + " pair(s) skipped");
 			const MotionAhead::Producer::Stats ps = motionProducer->GetStats();
 			if (ps.behind)
 			{
