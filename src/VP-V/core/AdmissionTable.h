@@ -129,8 +129,8 @@ struct Result {
     uint32_t tdFollowing = 0;              // how many TD products follow their optional readers
     uint32_t tdFollowingOn = 0;            // of those, admitted (with a reader)
     uint32_t tdNotMadeCompetitive = 0;     // competitive: demanded TD products not made (no slot work)
-    // A consumer that demands TD products and runs without them (competitive; games with TD off). Empty = none. The wiring hands it to
-    // FallbackCatalog::SkeletonAdmission and Syncs the Fallbacks registry: Ctrl+I / Config status / one-time notice (rule 5).
+    // A consumer that demands TD products and runs without them (competitive; games with TD off). Empty = none.
+    // Nothing in production calls Admit() yet; its wiring must show this downgrade through a catalog row WITH its caller (rule 5).
     std::string consumerDowngrade;
     double budgetMs = 0.0;                 // the slot budget (RenderBudget law)
     double coreMs = 0.0;                   // measured core cost (unmeasured core counted 0, named in the line)
@@ -381,7 +381,7 @@ inline Result Admit(const AdmissionFacts& f)
         r.line = buf;
         // S3A-COMP (owner answer 2026-11-15 via lead 18): competitive makes NO TD products. A consumer that demands them (TD itself, or
         // another consumer with TD off) runs without them: that downgrade is SHOWN through the existing Fallbacks path (consumerDowngrade
-        // -> FallbackCatalog::SkeletonAdmission -> Ctrl+I / Config status / one-time notice; rule 5), never only in this line.
+        // -> a catalog row added with the Admit() wiring; rule 5), never only in this line.
         for (size_t i = 0; i < kProductCount; ++i)
             if (f.present[i] && r.cls[i] == JobClass::Slice && r.jobbed[i]) ++r.tdNotMadeCompetitive;
         if (r.tdNotMadeCompetitive > 0) {
