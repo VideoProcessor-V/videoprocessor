@@ -31,6 +31,12 @@ REG = "docs/audit/waiver-register.json"
 AUTO = object()
 
 
+def U(n):
+    """One whole new C++ test unit on one line (P-TOOLS T-2: a fixture's side/main edit adds complete TEST_METHOD units,
+    which the add-only rule passes, so the merge tests judge only the MERGE's own change)."""
+    return "TEST_METHOD(Check%s) { Assert::IsTrue(true, L\"%s\"); }" % (n, n)
+
+
 def committed_register():
     """The register as committed at HEAD of this repository (the checker reads the tip commit, never the working tree)."""
     text = subprocess.run(["git", "-C", REPO, "show", "HEAD:" + REG], capture_output=True, text=True, encoding="utf-8",
@@ -440,7 +446,7 @@ class AuditRound2Tests(RegisterRepo):
         self._commit("main edit (add-only)")
 
     def _conflict_merge(self, resolution):
-        self._branch_pair(["CHECK(1);", "CHECK(2);", "CHECK(2b);"], ["CHECK(1);", "CHECK(2);", "CHECK(2a);"])
+        self._branch_pair([U(1), U(2), U("2b")], [U(1), U(2), U("2a")], base_lines=(U(1), U(2)))
         r = subprocess.run(["git", "-C", self.r, "-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff",
                             "--no-commit", "side"], capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0, "expected a conflict")
@@ -448,7 +454,7 @@ class AuditRound2Tests(RegisterRepo):
         return self._commit("resolve conflict")
 
     def test_clean_merge_is_not_flagged(self):
-        self._branch_pair(["CHECK(1);", "CHECK(2);", "CHECK(3);"], ["CHECK(0);", "CHECK(1);", "CHECK(2);"])
+        self._branch_pair([U(1), U(2), U(3)], [U(0), U(1), U(2)], base_lines=(U(1), U(2)))
         self._g("merge", "-q", "--no-ff", "-m", "clean merge", "side")
         rc, out = self._run()
         self.assertEqual(rc, 0, out)
@@ -464,18 +470,18 @@ class AuditRound2Tests(RegisterRepo):
         self.assertIn(self.TEST, out)
 
     def test_conflict_resolved_to_the_first_parents_text_is_not_flagged(self):
-        self._conflict_merge(["CHECK(1);", "CHECK(2);", "CHECK(2b);"])
+        self._conflict_merge([U(1), U(2), U("2b")])
         rc, out = self._run()
         self.assertEqual(rc, 0, out)
 
     def test_conflict_resolved_as_a_union_is_not_flagged(self):
-        self._conflict_merge(["CHECK(1);", "CHECK(2);", "CHECK(2b);", "CHECK(2a);"])
+        self._conflict_merge([U(1), U(2), U("2b"), U("2a")])
         rc, out = self._run()
         self.assertEqual(rc, 0, out)
 
     def test_conflict_resolved_to_the_second_parents_text_loses_a_first_parent_line(self):
-        # the integration line had CHECK(2b); taking the side's text removes it from the integration line
-        merge = self._conflict_merge(["CHECK(1);", "CHECK(2);", "CHECK(2a);"])
+        # the integration line had unit 2b; taking the side's text removes it from the integration line
+        merge = self._conflict_merge([U(1), U(2), U("2a")])
         rc, out = self._run()
         self.assertEqual(rc, 1, out)
         self.assertIn("FLAG %s" % merge[:9], out)
@@ -498,11 +504,11 @@ class AuditRound2Tests(RegisterRepo):
         self.assertIn("FLAG %s merge deletes a test [test] %s: deleted" % (merge2[:9], self.TEST), out)
 
     def test_granted_merge_waives_its_own_resolution(self):
-        self._branch_pair(["CHECK(1);", "CHECK(2);", "CHECK(3);"], ["CHECK(0);", "CHECK(1);", "CHECK(2);"])
+        self._branch_pair([U(1), U(2), U(3)], [U(0), U(1), U(2)], base_lines=(U(1), U(2)))
         self._register_commit(self._granted("WAIVER-MERGE"))
         self._g("merge", "-q", "--no-ff", "--no-commit", "side")
-        self._test_file(["CHECK(0);", "CHECK(1);", "CHECK(3);"])
-        self._commit("reviewed merge\n\nWAIVER-MERGE: resolution drops CHECK(2), granted")
+        self._test_file([U(0), U(1), U(3)])
+        self._commit("reviewed merge\n\nWAIVER-MERGE: resolution drops unit 2, granted")
         self._grant("WAIVER-MERGE")
         rc, out = self._run()
         self.assertEqual(rc, 0, out)
@@ -573,8 +579,8 @@ class PlantedMarkerTests(RegisterRepo):
         self.assertIn("FLAG %s" % merge[:9], out)
 
     def test_clean_merge_of_a_file_with_marker_like_text_is_not_flagged(self):
-        base = ("CHECK(1);", "CHECK(2);", "=======")
-        self._branch_pair(list(base) + ["CHECK(3);"], ["CHECK(0);"] + list(base), base_lines=base)
+        base = (U(1), U(2), "=======")
+        self._branch_pair(list(base) + [U(3)], [U(0)] + list(base), base_lines=base)
         self._g("merge", "-q", "--no-ff", "-m", "clean merge", "side")
         rc, out = self._run()
         self.assertEqual(rc, 0, out)

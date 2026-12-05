@@ -6,6 +6,8 @@
 import io
 import json
 import os
+import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -14,6 +16,34 @@ from xml.sax.saxutils import escape
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import check_ldet_replay as checker  # noqa: E402
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPORT_H = os.path.join("src", "VP-V", "modules", "control", "diagnostics", "ComputeOnceReport.h")
+# P-TOOLS Item 3: an excerpt cut verbatim from a REAL ComputeOnceRealClipAcceptance run (source TRX path and date in its
+# header comment). Every not-instrumented value below is read from it, never typed here.
+REAL_LOG = os.path.join(REPO, "src", "VP-V", "modules", "control", "diagnostics", "tests", "fixtures",
+                        "compute_once_shipping_default_2026-11-29.txt")
+NOT_INSTRUMENTED_LINE_RE = re.compile(r"Compute-once not-instrumented (U\d+) ([A-Za-z0-9_]+):")
+
+
+def _real_log_lines():
+    with open(REAL_LOG, encoding="utf-8") as fh:
+        return fh.read().split("\n")
+
+
+def _real_facts():
+    """Values of the real excerpt: the logged not-instrumented units and the leg's summary fields."""
+    lines = _real_log_lines()
+    units = [m.group(1) for m in (NOT_INSTRUMENTED_LINE_RE.search(l) for l in lines) if m]
+    leg = [l for l in lines if "== compute-once [shipping-default] real clip:" in l]
+    if len(leg) != 1:
+        raise AssertionError("real excerpt: want one [shipping-default] leg line, have %d" % len(leg))
+    summary = dict((k, int(v)) for k, v in re.findall(r"\b([a-z][a-z0-9-]*) (-?\d+)\b", leg[0].split("Compute-once summary", 1)[1]))
+    expected = [l for l in lines if "== compute-once [shipping-default] expected units:" in l][0]
+    return {"units": units, "summary": summary, "expected": expected.split("expected units:", 1)[1].split()[0]}
+
+
+REAL = _real_facts()
 
 
 def _make_trx(test_name, outcome, stdout_text, error_msg=""):
@@ -54,6 +84,10 @@ def _clean_row(clip, dims="1920x1080", rate="24000/1001", hdr="sdr", **overrides
         "gpu-rules-matched": "120",
         "expected": "U3,U6,U7,U10",
         "missing": "none",
+        # P-TOOLS Item 3: the fields the replay row carries since the fix, at the real run's values.
+        "gpu-private-rules-matched": REAL["summary"]["gpu-private-rules-matched"],
+        "not-instrumented": REAL["summary"]["not-instrumented"],
+        "not-instrumented-units": ",".join(REAL["units"]),
     }
     vals.update({k: str(v) for k, v in overrides.items()})
     return "== ldet-replay " + " ".join(f"{k}={v}" for k, v in vals.items())
@@ -70,7 +104,7 @@ class CheckLdetReplayTests(unittest.TestCase):
         try:
             buf = io.StringIO()
             with redirect_stdout(buf):
-                rc = checker.main([path] + extra_args)
+                rc = checker.main([path, "--root", REPO] + extra_args)
             return rc, buf.getvalue()
         finally:
             os.remove(path)
@@ -93,25 +127,12 @@ class CheckLdetReplayTests(unittest.TestCase):
         self.assertEqual(out.count("| PASS |"), 5)
 
     def test_clean_compute_once_acceptance_log_passes(self):
-        log = "\n".join(
-            [
-                "== compute-once [default-chain] real clip: presented yes, 12 report rows; "
-                "Compute-once summary duplicates 0 gpu-unattributed 0 gpu-passes 84 gaps 0 "
-                "hidden-copies 0 gpu-hidden-copies 0 gpu-rules-matched 84 gpu-private-rules-matched 0",
-                "== compute-once [default-chain] AFTER: hidden-copies cpu 0 gpu 0, gaps 0, "
-                "gpu rules matched 84 (private 0), expected units missing: none",
-                "== compute-once real clip: presented yes, 18 report rows; "
-                "Compute-once summary duplicates 0 gpu-unattributed 0 gpu-passes 112 gaps 0 "
-                "hidden-copies 0 gpu-hidden-copies 0 gpu-rules-matched 112 gpu-private-rules-matched 0",
-                "== compute-once AFTER: hidden-copies cpu 0 gpu 0, gaps 0, "
-                "gpu rules matched 112 (private 0), expected units missing: none",
-            ]
-        )
-        rc, out = self._run_on_content(log, suffix=".log", extra_args=["--json"])
+        # P-TOOLS Item 3: the real [shipping-default] leg (7 logged not-instrumented units, summary 7) passes.
+        rc, out = self._run_on_content("\n".join(_real_log_lines()), suffix=".log", extra_args=["--json"])
         self.assertEqual(rc, 0, out)
         data = json.loads(out)
         self.assertTrue(data["ok"])
-        self.assertEqual(len(data["clips"]), 2)
+        self.assertEqual([c["clip"] for c in data["clips"]], ["compute-once:shipping-default"])
 
     def test_negative_control_duplicate_compute_fails_rc1(self):
         stdout = "\n".join(
@@ -397,42 +418,181 @@ class CheckLdetReplayTests(unittest.TestCase):
         self.assertEqual(rc_row, 1, f"ldet-replay gpu-private-rules-matched=1 MUST fail:\n{out_row}")
         self.assertIn("gpu-private-rules-matched=1", out_row)
 
-    def test_negative_control_not_instrumented_above_one_fails_rc1(self):
-        # CC-15: not-instrumented == 1 (U14) passes; not-instrumented > 1 MUST fail closed.
-        log_ok = "\n".join(
-            [
-                "== compute-once [default-chain] real clip: presented yes, 12 report rows; "
-                "Compute-once summary duplicates 0 gpu-unattributed 0 gpu-passes 84 gaps 0 "
-                "hidden-copies 0 gpu-hidden-copies 0 gpu-rules-matched 84 gpu-private-rules-matched 0 not-instrumented 1",
-                "== compute-once [default-chain] AFTER: hidden-copies cpu 0 gpu 0, gaps 0, "
-                "gpu rules matched 84 (private 0), expected units missing: none",
-            ]
-        )
-        rc_ok, out_ok = self._run_on_content(log_ok, suffix=".log")
-        self.assertEqual(rc_ok, 0, f"not-instrumented 1 (U14) MUST pass:\n{out_ok}")
+    def test_count_bar_constant_is_gone(self):
+        # The bar of 1 contradicted ComputeOnceReport::NotInstrumented() (7 units): the declared list replaces it.
+        self.assertFalse(hasattr(checker, "MAX_ALLOWED_NOT_INSTRUMENTED"))
 
-        log_bad = "\n".join(
-            [
-                "== compute-once [default-chain] real clip: presented yes, 12 report rows; "
-                "Compute-once summary duplicates 0 gpu-unattributed 0 gpu-passes 84 gaps 0 "
-                "hidden-copies 0 gpu-hidden-copies 0 gpu-rules-matched 84 gpu-private-rules-matched 0 not-instrumented 2",
-                "== compute-once [default-chain] AFTER: hidden-copies cpu 0 gpu 0, gaps 0, "
-                "gpu rules matched 84 (private 0), expected units missing: none",
-            ]
-        )
-        rc_bad, out_bad = self._run_on_content(log_bad, suffix=".log")
-        self.assertEqual(rc_bad, 1, f"not-instrumented 2 MUST fail:\n{out_bad}")
-        self.assertIn("not-instrumented=2", out_bad)
 
-        trx_bad = _make_trx(
-            "LDETRealClipReplaySuite",
-            "Passed",
-            _clean_row("tos_24p_1080p_sdr", **{"not-instrumented": 2}),
-        )
-        rc_row, out_row = self._run_on_content(trx_bad, suffix=".trx")
-        self.assertEqual(rc_row, 1, f"ldet-replay not-instrumented=2 MUST fail:\n{out_row}")
-        self.assertIn("not-instrumented=2", out_row)
+class NotInstrumentedContractTests(unittest.TestCase):
+    """P-TOOLS Item 3 red contract, on the real excerpt (REAL_LOG) and replay rows built from its values.
+    Mutation proof: at c9a7edae8 a missing gpu-private-rules-matched / not-instrumented field defaults to 0 (fail open),
+    so the missing-field cases are rc 0 there and these tests fail; the 7-unit real log is rc 1 there (bar 1)."""
 
+    def _run(self, text, suffix=".log", root=REPO, extra=()):
+        work = tempfile.mkdtemp()
+        try:
+            path = os.path.join(work, "input" + suffix)
+            with open(path, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = checker.main([path, "--root", root] + list(extra))
+            return rc, buf.getvalue()
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    @staticmethod
+    def _leg_index(lines):
+        return [i for i, l in enumerate(lines) if "== compute-once [shipping-default] real clip:" in l][0]
+
+    @staticmethod
+    def _with_count(lines, count):
+        out = list(lines)
+        i = NotInstrumentedContractTests._leg_index(out)
+        key = " not-instrumented %d" % REAL["summary"]["not-instrumented"]
+        if out[i].count(key) != 1:
+            raise AssertionError("real leg line lacks %r" % key)
+        out[i] = out[i].replace(key, " not-instrumented %d" % count)
+        return out
+
+    def _replay(self, drop=(), **overrides):
+        fields = {
+            "clip": "tos_24p_1080p_sdr", "source": "tos_1920x800_24p", "dims": "1920x1080", "rate": "24000/1001",
+            "hdr": "sdr", "presented": "yes",
+        }
+        for key in ("duplicates", "gpu-unattributed", "gpu-passes", "gaps", "hidden-copies", "gpu-hidden-copies",
+                    "gpu-rules-matched", "gpu-private-rules-matched", "not-instrumented"):
+            fields[key] = str(REAL["summary"][key])
+        fields["not-instrumented-units"] = ",".join(REAL["units"])
+        fields["expected"] = REAL["expected"]
+        fields["missing"] = "none"
+        fields.update({k: str(v) for k, v in overrides.items()})
+        for key in drop:
+            del fields[key]
+        row = "== ldet-replay " + " ".join("%s=%s" % kv for kv in fields.items())
+        return _make_trx("LDETRealClipReplaySuite", "Passed", row)
+
+    def test_the_excerpt_is_the_real_seven_unit_leg(self):
+        self.assertEqual(len(REAL["units"]), 7, REAL["units"])
+        self.assertEqual(REAL["summary"]["not-instrumented"], len(REAL["units"]))
+        self.assertEqual(REAL["summary"]["gpu-private-rules-matched"], 0)
+
+    def test_real_seven_unit_log_passes(self):
+        rc, out = self._run("\n".join(_real_log_lines()))
+        self.assertEqual(rc, 0, out)
+
+    def test_a_declared_unit_absent_from_the_log_fails(self):
+        dropped = REAL["units"][len(REAL["units"]) // 2]
+        lines = [l for l in _real_log_lines() if not re.search(r"Compute-once not-instrumented %s " % dropped, l)]
+        lines = self._with_count(lines, len(REAL["units"]) - 1)
+        rc, out = self._run("\n".join(lines))
+        self.assertEqual(rc, 1, out)
+        self.assertIn(dropped, out)
+
+    def test_an_undeclared_logged_unit_fails(self):
+        lines = _real_log_lines()
+        i = self._leg_index(lines)
+        bogus = "   Compute-once not-instrumented U99 red_fixture_unit: injected by the test (trigger: none)"
+        lines = lines[:i] + [bogus, ""] + lines[i:]
+        lines = self._with_count(lines, len(REAL["units"]) + 1)
+        rc, out = self._run("\n".join(lines))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("U99", out)
+
+    def test_summary_count_that_differs_from_the_logged_lines_fails(self):
+        lines = self._with_count(_real_log_lines(), len(REAL["units"]) - 1)
+        rc, out = self._run("\n".join(lines))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("not-instrumented", out)
+
+    def test_missing_summary_fields_on_a_compute_once_leg_fail(self):
+        for key in ("gpu-private-rules-matched", "not-instrumented"):
+            with self.subTest(field=key):
+                lines = _real_log_lines()
+                i = self._leg_index(lines)
+                token = " %s %d" % (key, REAL["summary"][key])
+                self.assertEqual(lines[i].count(token), 1, token)
+                lines[i] = lines[i].replace(token, "")
+                rc, out = self._run("\n".join(lines))
+                self.assertEqual(rc, 1, out)
+                self.assertIn(key, out)
+
+    def test_gpu_private_rules_matched_one_on_a_leg_fails(self):
+        lines = _real_log_lines()
+        i = self._leg_index(lines)
+        lines[i] = lines[i].replace(" gpu-private-rules-matched 0", " gpu-private-rules-matched 1")
+        rc, out = self._run("\n".join(lines))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("gpu-private-rules-matched", out)
+
+    def test_replay_row_with_the_real_values_passes(self):
+        rc, out = self._run(self._replay(), suffix=".trx")
+        self.assertEqual(rc, 0, out)
+
+    def test_replay_row_missing_a_field_fails(self):
+        for key in ("gpu-private-rules-matched", "not-instrumented", "not-instrumented-units"):
+            with self.subTest(field=key):
+                rc, out = self._run(self._replay(drop=(key,)), suffix=".trx")
+                self.assertEqual(rc, 1, out)
+                self.assertIn(key, out)
+
+    def test_replay_row_gpu_private_rules_matched_one_fails(self):
+        rc, out = self._run(self._replay(**{"gpu-private-rules-matched": 1}), suffix=".trx")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("gpu-private-rules-matched", out)
+
+    def test_replay_row_unit_names_are_compared_with_the_declared_list(self):
+        dropped = REAL["units"][0]
+        fewer = [u for u in REAL["units"] if u != dropped]
+        rc, out = self._run(self._replay(**{"not-instrumented-units": ",".join(fewer), "not-instrumented": len(fewer)}),
+                            suffix=".trx")
+        self.assertEqual(rc, 1, out)
+        self.assertIn(dropped, out)
+        more = REAL["units"] + ["U99"]
+        rc, out = self._run(self._replay(**{"not-instrumented-units": ",".join(more), "not-instrumented": len(more)}),
+                            suffix=".trx")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("U99", out)
+        rc, out = self._run(self._replay(**{"not-instrumented": len(REAL["units"]) - 1}), suffix=".trx")
+        self.assertEqual(rc, 1, out)
+
+    def _root_with_report(self, text):
+        root = tempfile.mkdtemp()
+        if text is not None:
+            path = os.path.join(root, REPORT_H)
+            os.makedirs(os.path.dirname(path))
+            with open(path, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(text)
+        return root
+
+    def test_the_declared_list_is_read_from_the_root(self):
+        with open(os.path.join(REPO, REPORT_H), encoding="utf-8") as fh:
+            header = fh.read()
+        # Undeclare one logged unit whose { "Unn", "name", ... } row is a single line, in a copy of the real header.
+        rows = {}
+        for unit in REAL["units"]:
+            rows[unit] = [l for l in header.split("\n") if re.match(r'\s*\{ "%s", "' % unit, l)]
+            self.assertEqual(len(rows[unit]), 1, "the real header declares %s once" % unit)
+        single = [u for u in REAL["units"] if rows[u][0].rstrip().endswith("},")]
+        self.assertTrue(single, "no single-line NotInstrumented() row")
+        gone = single[-1]
+        root = self._root_with_report(header.replace(rows[gone][0] + "\n", ""))
+        try:
+            rc, out = self._run("\n".join(_real_log_lines()), root=root)
+            self.assertEqual(rc, 1, out)
+            self.assertIn(gone, out)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_an_unparsable_or_missing_declared_list_is_rc2(self):
+        for text in ("// ComputeOnceReport.h without a NotInstrumented() list\n", None):
+            with self.subTest(header="garbage" if text else "missing"):
+                root = self._root_with_report(text)
+                try:
+                    rc, out = self._run("\n".join(_real_log_lines()), root=root)
+                    self.assertEqual(rc, 2, out)
+                finally:
+                    shutil.rmtree(root, ignore_errors=True)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

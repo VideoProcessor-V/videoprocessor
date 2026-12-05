@@ -1332,10 +1332,11 @@ namespace VideoProcessorTest
 		}
 
 		// 7c-3, the module: black on screen, a bright scene coming in the
-		// look-ahead. Before the cut the LED never goes above black_prelift_max
-		// and CNTR goes to cut_cntr_level (59); after the cut the LED goes to
-		// the scene's level and CNTR descends paired.
-		TEST_METHOD(ExitFromBlackPrepositionsContrastAndCapsTheLed)
+		// look-ahead. Before the cut the LED never goes above black_prelift_max;
+		// owner 12-05 (CNTR above need = defect, no exceptions): no CNTR above
+		// black's need (50) lands on a black frame; after the cut the LED goes
+		// to the scene's level and CNTR is never above cut_cntr_level.
+		TEST_METHOD(ExitFromBlackKeepsContrastAtTheNeedAndCapsTheLed)
 		{
 			auto projector = std::make_shared<FakeProjector>();
 			projector->contrast = 50;
@@ -1360,7 +1361,6 @@ namespace VideoProcessorTest
 			for (uint64_t sequence = 1; sequence < cut + 60; ++sequence)
 				module.SubmitPrediction(sequence, builder.Build(Frame(sequence < cut ? 16.0 : 120.0),
 					sequence * FRAME_MS, 0.0, sequence));
-			bool contrastBeforeCut = false;
 			for (uint64_t sequence = 1; sequence < cut + 60; ++sequence)
 			{
 				module.SubmitMeasurement(Frame(sequence < cut ? 16.0 : 120.0), sequence);
@@ -1371,9 +1371,14 @@ namespace VideoProcessorTest
 				if (sequence > 300 && sequence + 5 < cut)
 					Assert::IsTrue(projector->light <= 120,
 						(L"the LED above black_prelift_max while black, sequence " + std::to_wstring(sequence)).c_str());
-				if (sequence < cut && projector->contrast == 59) contrastBeforeCut = true;
+				// Anything written by now lands before the cut frame: it lands on black, whose need is 50.
+				if (sequence * FRAME_MS + port.cntrLatencyMs < cut * FRAME_MS)
+				{
+					std::lock_guard<std::mutex> guard(projector->mutex);
+					Assert::AreEqual(50, projector->contrast,
+						(L"CNTR above black's need lands on black, sequence " + std::to_wstring(sequence)).c_str());
+				}
 			}
-			Assert::IsTrue(contrastBeforeCut, L"CNTR pre-positioned to cut_cntr_level before the cut");
 			Assert::AreEqual(255, projector->light, L"the scene's level after the cut");
 			Assert::IsTrue(module.AssistContrast() <= 59, L"CNTR descends paired after the cut");
 			module.Stop();
