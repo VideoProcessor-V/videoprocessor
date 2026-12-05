@@ -23,6 +23,8 @@ namespace Cam16LutCache
 	bool KeyEqual(const Key& a, const Key& b);
 	Key KeyFromParameters(const AppearanceStage::ParameterList& params, uint64_t deviceEpoch = 0);
 	bool SetTextureSupported();
+	// Exact fallback reason shown when libplacebo lacks pl_mpv_user_shader_set_texture (shared by BindToHook and the host).
+	extern const char* const kSetTextureUnavailableReason;
 
 	class Cache
 	{
