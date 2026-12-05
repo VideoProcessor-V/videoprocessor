@@ -1450,7 +1450,7 @@ bool VpvHostAccess::ReadSceneTestHost(const void* h, uint64_t& billSceneAnalyses
 	ImplState* s = VpvHostStore::FindImpl(h);
 	if (!s)
 		return false;
-	billSceneAnalyses = s->vpv.sourceAnalysis.billSceneAnalyses;
+	billSceneAnalyses = s->vpv.sourceAnalysis.sceneDetector12.AnalysisCount();
 	u7UnknownFallbackEngaged = s->fallbacks.Engaged("input.scene_cut_u7_unknown");
 	return true;
 }
@@ -2505,7 +2505,7 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 
 	auto& sa = s->vpv.sourceAnalysis;
 	// P6-CUTLAW (owner D1): on the VP-V pathway Bill's scene consumers (NLS / crop / subtitle resets) follow U7's confirmed cut
-	// (BillSceneFromU7); Bill's SceneDetector analysis is NOT run here (sa.billSceneAnalyses stays 0) and there is no fallback to it.
+	// (BillSceneFromU7); Bill's SceneDetector analysis is NOT run here (sa.sceneDetector12.AnalysisCount() stays 0) and there is no fallback to it.
 	// The armed flag stays: ConsumeSceneDetectorSentinel resets Bill's own detector when the pathway returns to Original.
 	static_cast<void>(yPixels);
 	static_cast<void>(timingTimestamp);

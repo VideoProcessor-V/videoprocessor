@@ -91,6 +91,8 @@ namespace Vpv
 		uint32_t LastImmediateAverageLumaDifference12() const;
 		bool LastNearBlack() const;
 		uint64_t Generation() const;
+		// Per-instance count of Analyze / Analyze12 calls (never reset): P6-CUTLAW evidence that the VP-V pathway runs none.
+		uint64_t AnalysisCount() const { return m_analysisCount; }
 
 	private:
 		uint8_t m_pendingHardCutFrames = 0;
@@ -101,6 +103,7 @@ namespace Vpv
 		bool m_previousNearBlack = false;
 		uint64_t m_generation = 0;
 		uint64_t m_nextEventId = 0;
+		uint64_t m_analysisCount = 0;
 		uint16_t m_lastAverageLuma12 = 0;
 		uint32_t m_lastImmediateAverageLumaDifference12 = 0;
 		bool m_lastNearBlack = false;

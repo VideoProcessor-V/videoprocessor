@@ -16,6 +16,7 @@
 #include <VP-V/modules/input/queue_timing/CallbackGate.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <mutex>
@@ -638,6 +639,8 @@ VideoProcessorLibplaceboAnalyzeSceneVpvHostForTest(
 		if (answerSize != sizeof(Vpv::Skeleton::SceneAnswer) || resultSize != sizeof(SceneDetectorResult))
 			return -1;
 		if ((frames > 0 && (!answers || !results)) || !billSceneAnalyses || !u7UnknownFallbackEngaged)
+			return -1;
+		if (!std::isfinite(sourceRateHz) || sourceRateHz <= 0.0)
 			return -1;
 		struct TestHost
 		{

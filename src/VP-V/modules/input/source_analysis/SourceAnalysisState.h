@@ -28,8 +28,6 @@ namespace Vpv
 		SceneDetector12 sceneDetector12;
 		bool sceneDetectorSentinelArmed = false;
 		// P6-CUTLAW: the VP-V pathway's scene seam follows U7 (BillSceneFromU7); Bill's analysis is not run there.
-		// billSceneAnalyses counts SceneDetector12::Analyze runs on this host and must stay 0 on VP-V.
-		uint64_t billSceneAnalyses = 0;
 		BillSceneU7State billSceneU7;
 		uint64_t billSceneGeneration = 0;
 		bool billSceneGenerationSet = false;
