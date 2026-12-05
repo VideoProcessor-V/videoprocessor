@@ -2054,8 +2054,14 @@ namespace Tests
 				{
 					const std::wstring n = L" picture " + std::to_wstring(i) + at;
 					dm = chain.Picture(headerless, counter++, black);
-					Assert::IsTrue(dm.requiresBlackFrame && black, (L"header-less: black" + n).c_str());
+					// Presented black from the first picture: Bill's RenderLocked black branch reads requiresBlackFrame
+					// (LibplaceboVideoRenderer.cpp:13252); with the DM still valid that flag means this picture has no
+					// CRC-valid header (VpvDolbyVisionTunnelFormatter.h:108).
+					Assert::IsTrue(dm.requiresBlackFrame, (L"header-less: black" + n).c_str());
 					Assert::AreEqual(i < chain.lossLimit, static_cast<bool>(dm.valid), (L"DM retained until the loss limit" + n).c_str());
+					// The formatter's own zeros (FrameResult::BLACK) follow the DM, not the header (formatter .cpp:1609):
+					// while the DM is retained it still unpacks the picture the renderer then discards. Exact both ways.
+					Assert::AreEqual(!dm.valid, black, (L"formatter zeros exactly when the DM is cleared" + n).c_str());
 					stage.OnTunnelState(true, &dm);
 					Assert::AreEqual(std::string(dm.valid ? kNoHeader : kLost), rows.Reason(kBlackRow), (L"black listed" + n).c_str());
 					Assert::IsFalse(rows.Has(kHeldRow), (L"no held/static claim on a black picture" + n).c_str());

@@ -24,6 +24,7 @@
 #include <VP-V/tests/SettingsTestSupport.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/support/BaselineRenderer.h>
+#include <VP-V/modules/input/signal/VpvDolbyVisionTunnelFormatter.h>   // PKG-INA1: the DM-loss fixture precondition
 
 #include <DisplayMode.h>
 #include <IRenderer.h>
@@ -4506,6 +4507,20 @@ namespace Tests
 			picture.Embed(Tests::DvSender::Packetize(Tests::DvSender::DmBody()));
 			Tests::DvSender::SenderPicture damaged = picture;
 			damaged.CorruptAllCopies(0);
+			{
+				// PKG-INA1 fixture precondition (CPU): after the lock, the production formatter finds no CRC-valid header in
+				// the damaged picture (bit 17 of all three copies flipped: every copy and the 2-of-3 vote fail the CRC), so
+				// requiresBlackFrame is set and RenderLocked must present it black. If this holds and "presenting black" is
+				// missing below, the damaged frames did not reach the formatter after its lock: not a fixture fault.
+				VpvDolbyVisionTunnelFormatter formatter;
+				formatter.OnVideoState(picture.state);
+				formatter.AnalyzeFrame(VideoFrame(picture.input.data(), 1, 0, nullptr));
+				const VpvDolbyVisionMetadata locked = formatter.GetVpvDolbyVisionMetadata();
+				Assert::IsTrue(locked.valid && !locked.requiresBlackFrame, L"precondition: the sender picture locks");
+				formatter.AnalyzeFrame(VideoFrame(damaged.input.data(), 2, 0, nullptr));
+				Assert::IsTrue(formatter.GetVpvDolbyVisionMetadata().requiresBlackFrame,
+					L"precondition: the damaged picture has no CRC-valid header (black after the lock)");
+			}
 			g_harnessDolbyVision = true;
 			g_harnessDvFrames = { picture.input, damaged.input };
 			const std::string settings = "[vprenderer.Default]\ndithering: off\ndeband: off\n";
@@ -4578,6 +4593,21 @@ namespace Tests
 				const wchar_t* name = mode == 0 ? L"loss, CPU" : mode == 1 ? L"loss, GPU" : L"loss, GPU failing";
 				const RunResult r = Run(VideoFrameEncoding::R210, "standard", 12.0, true,
 					std::string(mode == 0 ? "dv_tunnel_gpu_unpack: off\n" : "dv_tunnel_gpu_unpack: on\n") + settings, false, &loss);
+				{
+					// PKG-INA1 diagnosis (written before the checks, so a failing run says where the loss went): how often the
+					// formatter (re)locked, reached its loss limit, left for SDR, and the renderer went black / restored.
+					const char* keys[] = { "Dolby Vision RGB tunnel: CRC-validated", "pictures without usable metadata",
+						"treating source as SDR", "EOS boundary", "Dolby Vision transition: presenting black",
+						"Dolby Vision transition: trusted" };
+					std::string counts = std::string(name, name + wcslen(name)) + ": log counts";
+					for (const char* key : keys)
+					{
+						const auto hits = std::count_if(r.log.begin(), r.log.end(),
+							[key](const std::string& line) { return line.find(key) != std::string::npos; });
+						counts += std::string(" | ") + key + " = " + std::to_string(hits);
+					}
+					Logger::WriteMessage((counts + "\n").c_str());
+				}
 				Assert::IsTrue(r.presented, (std::wstring(name) + L": frames presented\n" + r.Tail()).c_str());
 				Assert::IsTrue(r.Logged("Dolby Vision RGB tunnel: CRC-validated"), (std::wstring(name) + L": the DV lock before the loss window\n" + r.Tail()).c_str());
 				Assert::IsTrue(r.Logged("Dolby Vision transition: presenting black"), (std::wstring(name) + L": black on DM loss\n" + r.Tail()).c_str());
