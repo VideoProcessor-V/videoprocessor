@@ -397,7 +397,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     hookTemplates.sourceFps = nominalSourceRateHz;
     // Owner 2026-12-05: auto is VP's sigma-delta too, so a fresh profile with no shader selection
     // configures the chain on its first frame (appliedTemporalDither starts empty).
-    if (h.vpvSettings.temporalDither != h.appliedTemporalDither)
+    if (!h.pipelineSlots.OriginalPathway() && h.vpvSettings.temporalDither != h.appliedTemporalDither)
     {
         h.appliedTemporalDither = h.vpvSettings.temporalDither;
         const std::vector<ConfiguredShaderRule> effective =
