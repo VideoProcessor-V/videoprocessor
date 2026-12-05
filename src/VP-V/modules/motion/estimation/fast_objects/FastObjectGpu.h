@@ -127,6 +127,10 @@ namespace FastObjects
 		ID3D11ShaderResourceView* cbCrPrevSrv = nullptr;
 		ID3D11ShaderResourceView* cbCrCurSrv = nullptr;
 		ID3D11ShaderResourceView* cbCrNextSrv = nullptr;
+		// Neutral (zero-chroma) level of the packed cbCr SRVs as sampled, in [0,1]: NV12 128/255, P010 32768/65535,
+		// float formats per the caller's convention. Chroma fades keep it fixed: offset = n * (1 - gain). Planar chroma uses 0.
+		// Non-finite or outside [0,1] fails Submit with GpuFailure::InvalidInput.
+		float packedChromaNeutral = 0.5f;
 		int chromaWidth = 0;
 		int chromaHeight = 0;
 

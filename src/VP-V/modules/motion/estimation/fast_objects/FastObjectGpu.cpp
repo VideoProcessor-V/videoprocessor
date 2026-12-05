@@ -63,7 +63,12 @@ cbuffer FastObjectCB : register(b0)
     float4 mapNext0;  // h[0..3]
     float4 mapNext1;  // h[4..7]
     float4 mapNext2;  // h[8], sigmaQ, invChromaW, invChromaH
+    float4 chromaCfg; // x: packedChromaNeutral (0 for planar chroma); chroma fade offset = x * (1 - gain)
 };
+
+// D3: the chroma fade offset keeps the neutral level fixed: (v - n*(1-g)) / g. Luma uses fadeCfg.y/.w.
+#define CHROMA_OFF_PREV (chromaCfg.x * (1.0 - fadeCfg.x))
+#define CHROMA_OFF_NEXT (chromaCfg.x * (1.0 - fadeCfg.z))
 
 SamplerState gPointClamp : register(s0);
 
@@ -370,7 +375,7 @@ void BitonicSort512(uint tid)
 void ComputeChannelMad512(
     Texture2D<float> curTex, Texture2D<float> prevTex,
     int w, int h, float2 invDims, float2 chScale, float2 invChScale,
-    bool hasGuard, bool fadePrev, float quantFloor, uint tid, uint outUavSlot, bool writeCountSlot)
+    bool hasGuard, bool fadePrev, float fadeOffPrev, float quantFloor, uint tid, uint outUavSlot, bool writeCountSlot)
 {
     if (tid == 0u)
         sMadCnt = 0u;
@@ -418,7 +423,7 @@ void ComputeChannelMad512(
             {
                 float curV = curTex.Load(int3(hx, hy, 0));
                 float prevV; float4 qP; int2 bP; float2 fP;
-                SampleBilinFast(prevTex, w, h, invDims, hPrev.x, hPrev.y, fadePrev, fadeCfg.x, fadeCfg.y, prevV, qP, bP, fP);
+                SampleBilinFast(prevTex, w, h, invDims, hPrev.x, hPrev.y, fadePrev, fadeCfg.x, fadeOffPrev, prevV, qP, bP, fP);
                 float d = abs(curV - prevV);
                 if (d > quantFloor)
                 {
@@ -457,7 +462,7 @@ void ComputeChannelMad512(
 void ComputeChannelMad512RG(
     Texture2D<float2> curTex, Texture2D<float2> prevTex, bool useGreen,
     int w, int h, float2 invDims, float2 chScale, float2 invChScale,
-    bool hasGuard, bool fadePrev, float quantFloor, uint tid, uint outUavSlot)
+    bool hasGuard, bool fadePrev, float fadeOffPrev, float quantFloor, uint tid, uint outUavSlot)
 {
     if (tid == 0u)
         sMadCnt = 0u;
@@ -502,7 +507,7 @@ void ComputeChannelMad512RG(
                 float2 curV2 = curTex.Load(int3(hx, hy, 0));
                 float curV = useGreen ? curV2.y : curV2.x;
                 float prevV; float4 qP; int2 bP; float2 fP;
-                SampleBilinFastRG(prevTex, w, h, invDims, hPrev.x, hPrev.y, useGreen, fadePrev, fadeCfg.x, fadeCfg.y, prevV, qP, bP, fP);
+                SampleBilinFastRG(prevTex, w, h, invDims, hPrev.x, hPrev.y, useGreen, fadePrev, fadeCfg.x, fadeOffPrev, prevV, qP, bP, fP);
                 float d = abs(curV - prevV);
                 if (d > quantFloor)
                 {
@@ -580,7 +585,7 @@ void CSComputeMadAndClear(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         {
             float2 lScale = float2(picScale.z, picScale.z);
             float2 lInvScale = float2(picScale.w, picScale.w);
-            ComputeChannelMad512(gLumaCur, gLumaPrev, w, h, invDims, lScale, lInvScale, hasGuard, fadePrev, quantFloor, tid, 0u, true);
+            ComputeChannelMad512(gLumaCur, gLumaPrev, w, h, invDims, lScale, lInvScale, hasGuard, fadePrev, fadeCfg.y, quantFloor, tid, 0u, true);
         }
     }
     else if (chIdx == 1u && hasChroma && needMadChroma)
@@ -588,9 +593,9 @@ void CSComputeMadAndClear(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float2 cScale = float2(picScale.z * (float)w * invCDims.x, picScale.z * (float)h * invCDims.y);
         float2 cInvScale = 1.0 / cScale;
 #if FAST_OBJ_PACKED_CHROMA
-        ComputeChannelMad512RG(gCbCrCur, gCbCrPrev, false, cw, ch, invCDims, cScale, cInvScale, hasGuard, fadePrev, quantFloor, tid, 1u);
+        ComputeChannelMad512RG(gCbCrCur, gCbCrPrev, false, cw, ch, invCDims, cScale, cInvScale, hasGuard, fadePrev, CHROMA_OFF_PREV, quantFloor, tid, 1u);
 #else
-        ComputeChannelMad512(gCbCur, gCbPrev, cw, ch, invCDims, cScale, cInvScale, hasGuard, fadePrev, quantFloor, tid, 1u, false);
+        ComputeChannelMad512(gCbCur, gCbPrev, cw, ch, invCDims, cScale, cInvScale, hasGuard, fadePrev, CHROMA_OFF_PREV, quantFloor, tid, 1u, false);
 #endif
     }
     else if (chIdx == 2u && hasChroma && needMadChroma)
@@ -598,9 +603,9 @@ void CSComputeMadAndClear(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float2 cScale = float2(picScale.z * (float)w * invCDims.x, picScale.z * (float)h * invCDims.y);
         float2 cInvScale = 1.0 / cScale;
 #if FAST_OBJ_PACKED_CHROMA
-        ComputeChannelMad512RG(gCbCrCur, gCbCrPrev, true, cw, ch, invCDims, cScale, cInvScale, hasGuard, fadePrev, quantFloor, tid, 2u);
+        ComputeChannelMad512RG(gCbCrCur, gCbCrPrev, true, cw, ch, invCDims, cScale, cInvScale, hasGuard, fadePrev, CHROMA_OFF_PREV, quantFloor, tid, 2u);
 #else
-        ComputeChannelMad512(gCrCur, gCrPrev, cw, ch, invCDims, cScale, cInvScale, hasGuard, fadePrev, quantFloor, tid, 2u, false);
+        ComputeChannelMad512(gCrCur, gCrPrev, cw, ch, invCDims, cScale, cInvScale, hasGuard, fadePrev, CHROMA_OFF_PREV, quantFloor, tid, 2u, false);
 #endif
     }
 }
@@ -1163,21 +1168,21 @@ void CSResidualAndReduce(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupI
             float4 pQuadCb = float4(sPrevCb[pr0], sPrevCb[pr0 + 1u], sPrevCb[pr0 + 23u], sPrevCb[pr0 + 24u]);
             float prevCb = (pQuadCb.x * (1.0 - pfx) + pQuadCb.y * pfx) * (1.0 - pfy) +
                            (pQuadCb.z * (1.0 - pfx) + pQuadCb.w * pfx) * pfy;
-            if (fadePrev && abs(fadeCfg.x) > 1e-6) prevCb = (prevCb - fadeCfg.y) / fadeCfg.x;
+            if (fadePrev && abs(fadeCfg.x) > 1e-6) prevCb = (prevCb - CHROMA_OFF_PREV) / fadeCfg.x;
             float4 nQuadCb = float4(sNextCb[nr0], sNextCb[nr0 + 1u], sNextCb[nr0 + 23u], sNextCb[nr0 + 24u]);
             float nextCb = (nQuadCb.x * (1.0 - nfx) + nQuadCb.y * nfx) * (1.0 - nfy) +
                            (nQuadCb.z * (1.0 - nfx) + nQuadCb.w * nfx) * nfy;
-            if (fadeNext && abs(fadeCfg.z) > 1e-6) nextCb = (nextCb - fadeCfg.w) / fadeCfg.z;
+            if (fadeNext && abs(fadeCfg.z) > 1e-6) nextCb = (nextCb - CHROMA_OFF_NEXT) / fadeCfg.z;
 
             float curCr = sCurCr[(gtid.y + 1u) * 19u + (gtid.x + 1u)];
             float4 pQuadCr = float4(sPrevCr[pr0], sPrevCr[pr0 + 1u], sPrevCr[pr0 + 23u], sPrevCr[pr0 + 24u]);
             float prevCr = (pQuadCr.x * (1.0 - pfx) + pQuadCr.y * pfx) * (1.0 - pfy) +
                            (pQuadCr.z * (1.0 - pfx) + pQuadCr.w * pfx) * pfy;
-            if (fadePrev && abs(fadeCfg.x) > 1e-6) prevCr = (prevCr - fadeCfg.y) / fadeCfg.x;
+            if (fadePrev && abs(fadeCfg.x) > 1e-6) prevCr = (prevCr - CHROMA_OFF_PREV) / fadeCfg.x;
             float4 nQuadCr = float4(sNextCr[nr0], sNextCr[nr0 + 1u], sNextCr[nr0 + 23u], sNextCr[nr0 + 24u]);
             float nextCr = (nQuadCr.x * (1.0 - nfx) + nQuadCr.y * nfx) * (1.0 - nfy) +
                            (nQuadCr.z * (1.0 - nfx) + nQuadCr.w * nfx) * nfy;
-            if (fadeNext && abs(fadeCfg.z) > 1e-6) nextCr = (nextCr - fadeCfg.w) / fadeCfg.z;
+            if (fadeNext && abs(fadeCfg.z) > 1e-6) nextCr = (nextCr - CHROMA_OFF_NEXT) / fadeCfg.z;
 #else
             int cw = (int)dims.z;
             int ch = (int)dims.w;
@@ -1206,20 +1211,20 @@ void CSResidualAndReduce(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupI
                 float curCb = curCbCr.x;
                 float curCr = curCbCr.y;
                 float prevCb, nextCb, prevCr, nextCr;
-                SampleBilinFastRG(gCbCrPrev, cw, ch, invCDims, chPrev.x, chPrev.y, false, fadePrev, fadeCfg.x, fadeCfg.y, prevCb, qPrevCb, bPrevCb, fPrevCb);
-                SampleBilinFastRG(gCbCrNext, cw, ch, invCDims, chNext.x, chNext.y, false, fadeNext, fadeCfg.z, fadeCfg.w, nextCb, qNextCb, bNextCb, fNextCb);
-                SampleBilinFastRG(gCbCrPrev, cw, ch, invCDims, chPrev.x, chPrev.y, true,  fadePrev, fadeCfg.x, fadeCfg.y, prevCr, qPrevCr, bPrevCr, fPrevCr);
-                SampleBilinFastRG(gCbCrNext, cw, ch, invCDims, chNext.x, chNext.y, true,  fadeNext, fadeCfg.z, fadeCfg.w, nextCr, qNextCr, bNextCr, fNextCr);
+                SampleBilinFastRG(gCbCrPrev, cw, ch, invCDims, chPrev.x, chPrev.y, false, fadePrev, fadeCfg.x, CHROMA_OFF_PREV, prevCb, qPrevCb, bPrevCb, fPrevCb);
+                SampleBilinFastRG(gCbCrNext, cw, ch, invCDims, chNext.x, chNext.y, false, fadeNext, fadeCfg.z, CHROMA_OFF_NEXT, nextCb, qNextCb, bNextCb, fNextCb);
+                SampleBilinFastRG(gCbCrPrev, cw, ch, invCDims, chPrev.x, chPrev.y, true,  fadePrev, fadeCfg.x, CHROMA_OFF_PREV, prevCr, qPrevCr, bPrevCr, fPrevCr);
+                SampleBilinFastRG(gCbCrNext, cw, ch, invCDims, chNext.x, chNext.y, true,  fadeNext, fadeCfg.z, CHROMA_OFF_NEXT, nextCr, qNextCr, bNextCr, fNextCr);
 #else
                 float curCb = gCbCur.Load(int3(chx, chy, 0));
                 float prevCb, nextCb;
-                SampleBilinFast(gCbPrev, cw, ch, invCDims, chPrev.x, chPrev.y, fadePrev, fadeCfg.x, fadeCfg.y, prevCb, qPrevCb, bPrevCb, fPrevCb);
-                SampleBilinFast(gCbNext, cw, ch, invCDims, chNext.x, chNext.y, fadeNext, fadeCfg.z, fadeCfg.w, nextCb, qNextCb, bNextCb, fNextCb);
+                SampleBilinFast(gCbPrev, cw, ch, invCDims, chPrev.x, chPrev.y, fadePrev, fadeCfg.x, CHROMA_OFF_PREV, prevCb, qPrevCb, bPrevCb, fPrevCb);
+                SampleBilinFast(gCbNext, cw, ch, invCDims, chNext.x, chNext.y, fadeNext, fadeCfg.z, CHROMA_OFF_NEXT, nextCb, qNextCb, bNextCb, fNextCb);
 
                 float curCr = gCrCur.Load(int3(chx, chy, 0));
                 float prevCr, nextCr;
-                SampleBilinFast(gCrPrev, cw, ch, invCDims, chPrev.x, chPrev.y, fadePrev, fadeCfg.x, fadeCfg.y, prevCr, qPrevCr, bPrevCr, fPrevCr);
-                SampleBilinFast(gCrNext, cw, ch, invCDims, chNext.x, chNext.y, fadeNext, fadeCfg.z, fadeCfg.w, nextCr, qNextCr, bNextCr, fNextCr);
+                SampleBilinFast(gCrPrev, cw, ch, invCDims, chPrev.x, chPrev.y, fadePrev, fadeCfg.x, CHROMA_OFF_PREV, prevCr, qPrevCr, bPrevCr, fPrevCr);
+                SampleBilinFast(gCrNext, cw, ch, invCDims, chNext.x, chNext.y, fadeNext, fadeCfg.z, CHROMA_OFF_NEXT, nextCr, qNextCr, bNextCr, fNextCr);
 #endif
                 rCb = SamePolarityResidual(curCb - prevCb, curCb - nextCb);
                 rCr = SamePolarityResidual(curCr - prevCr, curCr - nextCr);
@@ -1960,14 +1965,14 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
                 float curCb = gCbCur.Load(int3(hx, hy, 0));
                 float curCr = gCrCur.Load(int3(hx, hy, 0));
 #endif
-                float prevCb = SampleTile16(s16PrevCb[pr0], s16PrevCb[pr0 + 1u], s16PrevCb[pr0 + 21u], s16PrevCb[pr0 + 22u], pfx, pfy, fadePrev, fadeCfg.x, fadeCfg.y);
-                float nextCb = SampleTile16(s16NextCb[nr0], s16NextCb[nr0 + 1u], s16NextCb[nr0 + 21u], s16NextCb[nr0 + 22u], nfx, nfy, fadeNext, fadeCfg.z, fadeCfg.w);
+                float prevCb = SampleTile16(s16PrevCb[pr0], s16PrevCb[pr0 + 1u], s16PrevCb[pr0 + 21u], s16PrevCb[pr0 + 22u], pfx, pfy, fadePrev, fadeCfg.x, CHROMA_OFF_PREV);
+                float nextCb = SampleTile16(s16NextCb[nr0], s16NextCb[nr0 + 1u], s16NextCb[nr0 + 21u], s16NextCb[nr0 + 22u], nfx, nfy, fadeNext, fadeCfg.z, CHROMA_OFF_NEXT);
                 rCb = SamePolarityResidual(curCb - prevCb, curCb - nextCb);
                 float varCb = hasGrain ? diffVar : baseNoise.y;
                 uCb = (rCb != 0.0) ? (rCb * rsqrt(max(varCb * borderVarMul, 1e-24))) : 0.0;
 
-                float prevCr = SampleTile16(s16PrevCr[pr0], s16PrevCr[pr0 + 1u], s16PrevCr[pr0 + 21u], s16PrevCr[pr0 + 22u], pfx, pfy, fadePrev, fadeCfg.x, fadeCfg.y);
-                float nextCr = SampleTile16(s16NextCr[nr0], s16NextCr[nr0 + 1u], s16NextCr[nr0 + 21u], s16NextCr[nr0 + 22u], nfx, nfy, fadeNext, fadeCfg.z, fadeCfg.w);
+                float prevCr = SampleTile16(s16PrevCr[pr0], s16PrevCr[pr0 + 1u], s16PrevCr[pr0 + 21u], s16PrevCr[pr0 + 22u], pfx, pfy, fadePrev, fadeCfg.x, CHROMA_OFF_PREV);
+                float nextCr = SampleTile16(s16NextCr[nr0], s16NextCr[nr0 + 1u], s16NextCr[nr0 + 21u], s16NextCr[nr0 + 22u], nfx, nfy, fadeNext, fadeCfg.z, CHROMA_OFF_NEXT);
                 rCr = SamePolarityResidual(curCr - prevCr, curCr - nextCr);
                 float varCr = hasGrain ? diffVar : baseNoise.z;
                 uCr = (rCr != 0.0) ? (rCr * rsqrt(max(varCr * borderVarMul, 1e-24))) : 0.0;
@@ -2027,14 +2032,14 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
                     float curCb = gCbCur.Load(int3(chx420, chy420, 0));
                     float curCr = gCrCur.Load(int3(chx420, chy420, 0));
 #endif
-                    float prevCb = SampleTile16(s16PrevCb[cpr0], s16PrevCb[cpr0 + 1u], s16PrevCb[cpr0 + 13u], s16PrevCb[cpr0 + 14u], cpfx, cpfy, fadePrev, fadeCfg.x, fadeCfg.y);
-                    float nextCb = SampleTile16(s16NextCb[cnr0], s16NextCb[cnr0 + 1u], s16NextCb[cnr0 + 13u], s16NextCb[cnr0 + 14u], cnfx, cnfy, fadeNext, fadeCfg.z, fadeCfg.w);
+                    float prevCb = SampleTile16(s16PrevCb[cpr0], s16PrevCb[cpr0 + 1u], s16PrevCb[cpr0 + 13u], s16PrevCb[cpr0 + 14u], cpfx, cpfy, fadePrev, fadeCfg.x, CHROMA_OFF_PREV);
+                    float nextCb = SampleTile16(s16NextCb[cnr0], s16NextCb[cnr0 + 1u], s16NextCb[cnr0 + 13u], s16NextCb[cnr0 + 14u], cnfx, cnfy, fadeNext, fadeCfg.z, CHROMA_OFF_NEXT);
                     cRCb = SamePolarityResidual(curCb - prevCb, curCb - nextCb);
                     float varCb = hasGrain ? cDiffVar : baseNoise.y;
                     uCb4 = (cRCb != 0.0) ? (cRCb * rsqrt(max(varCb * cBorderVarMul, 1e-24))) : 0.0;
 
-                    float prevCr = SampleTile16(s16PrevCr[cpr0], s16PrevCr[cpr0 + 1u], s16PrevCr[cpr0 + 13u], s16PrevCr[cpr0 + 14u], cpfx, cpfy, fadePrev, fadeCfg.x, fadeCfg.y);
-                    float nextCr = SampleTile16(s16NextCr[cnr0], s16NextCr[cnr0 + 1u], s16NextCr[cnr0 + 13u], s16NextCr[cnr0 + 14u], cnfx, cnfy, fadeNext, fadeCfg.z, fadeCfg.w);
+                    float prevCr = SampleTile16(s16PrevCr[cpr0], s16PrevCr[cpr0 + 1u], s16PrevCr[cpr0 + 13u], s16PrevCr[cpr0 + 14u], cpfx, cpfy, fadePrev, fadeCfg.x, CHROMA_OFF_PREV);
+                    float nextCr = SampleTile16(s16NextCr[cnr0], s16NextCr[cnr0 + 1u], s16NextCr[cnr0 + 13u], s16NextCr[cnr0 + 14u], cnfx, cnfy, fadeNext, fadeCfg.z, CHROMA_OFF_NEXT);
                     cRCr = SamePolarityResidual(curCr - prevCr, curCr - nextCr);
                     float varCr = hasGrain ? cDiffVar : baseNoise.z;
                     uCr4 = (cRCr != 0.0) ? (cRCr * rsqrt(max(varCr * cBorderVarMul, 1e-24))) : 0.0;
@@ -2189,24 +2194,24 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
                 {
                     float pvTmp; float4 qP; int2 bP; float2 fP;
 #if FAST_OBJ_PACKED_CHROMA
-                    SampleBilinFastRG(gCbCrPrev, w, h, invDims, hPrev.x, hPrev.y, false, fadePrev, fadeCfg.x, fadeCfg.y, pvTmp, qP, bP, fP);
+                    SampleBilinFastRG(gCbCrPrev, w, h, invDims, hPrev.x, hPrev.y, false, fadePrev, fadeCfg.x, CHROMA_OFF_PREV, pvTmp, qP, bP, fP);
                     float bP1 = BilinearCurvFastRG(gCbCrPrev, w, h, invDims, qP, bP, fP, false, fadePrev, fadeCfg.x);
                     float bilinCb = 0.0;
                     if (bP1 > 0.0)
                     {
                         float nvTmp; float4 qN; int2 bN; float2 fN;
-                        SampleBilinFastRG(gCbCrNext, w, h, invDims, hNext.x, hNext.y, false, fadeNext, fadeCfg.z, fadeCfg.w, nvTmp, qN, bN, fN);
+                        SampleBilinFastRG(gCbCrNext, w, h, invDims, hNext.x, hNext.y, false, fadeNext, fadeCfg.z, CHROMA_OFF_NEXT, nvTmp, qN, bN, fN);
                         bilinCb = min(bP1, BilinearCurvFastRG(gCbCrNext, w, h, invDims, qN, bN, fN, false, fadeNext, fadeCfg.z));
                     }
                     float regCb = (regCfg.x > 0.0) ? (regCfg.x * SobelGradDirectRG(gCbCrCur, w, h, hx, hy, false)) : 0.0;
 #else
-                    SampleBilinFast(gCbPrev, w, h, invDims, hPrev.x, hPrev.y, fadePrev, fadeCfg.x, fadeCfg.y, pvTmp, qP, bP, fP);
+                    SampleBilinFast(gCbPrev, w, h, invDims, hPrev.x, hPrev.y, fadePrev, fadeCfg.x, CHROMA_OFF_PREV, pvTmp, qP, bP, fP);
                     float bP1 = BilinearCurvFast(gCbPrev, w, h, invDims, qP, bP, fP, fadePrev, fadeCfg.x);
                     float bilinCb = 0.0;
                     if (bP1 > 0.0)
                     {
                         float nvTmp; float4 qN; int2 bN; float2 fN;
-                        SampleBilinFast(gCbNext, w, h, invDims, hNext.x, hNext.y, fadeNext, fadeCfg.z, fadeCfg.w, nvTmp, qN, bN, fN);
+                        SampleBilinFast(gCbNext, w, h, invDims, hNext.x, hNext.y, fadeNext, fadeCfg.z, CHROMA_OFF_NEXT, nvTmp, qN, bN, fN);
                         bilinCb = min(bP1, BilinearCurvFast(gCbNext, w, h, invDims, qN, bN, fN, fadeNext, fadeCfg.z));
                     }
                     float regCb = (regCfg.x > 0.0) ? (regCfg.x * SobelGradDirect(gCbCur, w, h, hx, hy)) : 0.0;
@@ -2218,24 +2223,24 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
                 {
                     float pvTmp; float4 qP; int2 bP; float2 fP;
 #if FAST_OBJ_PACKED_CHROMA
-                    SampleBilinFastRG(gCbCrPrev, w, h, invDims, hPrev.x, hPrev.y, true, fadePrev, fadeCfg.x, fadeCfg.y, pvTmp, qP, bP, fP);
+                    SampleBilinFastRG(gCbCrPrev, w, h, invDims, hPrev.x, hPrev.y, true, fadePrev, fadeCfg.x, CHROMA_OFF_PREV, pvTmp, qP, bP, fP);
                     float bP1 = BilinearCurvFastRG(gCbCrPrev, w, h, invDims, qP, bP, fP, true, fadePrev, fadeCfg.x);
                     float bilinCr = 0.0;
                     if (bP1 > 0.0)
                     {
                         float nvTmp; float4 qN; int2 bN; float2 fN;
-                        SampleBilinFastRG(gCbCrNext, w, h, invDims, hNext.x, hNext.y, true, fadeNext, fadeCfg.z, fadeCfg.w, nvTmp, qN, bN, fN);
+                        SampleBilinFastRG(gCbCrNext, w, h, invDims, hNext.x, hNext.y, true, fadeNext, fadeCfg.z, CHROMA_OFF_NEXT, nvTmp, qN, bN, fN);
                         bilinCr = min(bP1, BilinearCurvFastRG(gCbCrNext, w, h, invDims, qN, bN, fN, true, fadeNext, fadeCfg.z));
                     }
                     float regCr = (regCfg.x > 0.0) ? (regCfg.x * SobelGradDirectRG(gCbCrCur, w, h, hx, hy, true)) : 0.0;
 #else
-                    SampleBilinFast(gCrPrev, w, h, invDims, hPrev.x, hPrev.y, fadePrev, fadeCfg.x, fadeCfg.y, pvTmp, qP, bP, fP);
+                    SampleBilinFast(gCrPrev, w, h, invDims, hPrev.x, hPrev.y, fadePrev, fadeCfg.x, CHROMA_OFF_PREV, pvTmp, qP, bP, fP);
                     float bP1 = BilinearCurvFast(gCrPrev, w, h, invDims, qP, bP, fP, fadePrev, fadeCfg.x);
                     float bilinCr = 0.0;
                     if (bP1 > 0.0)
                     {
                         float nvTmp; float4 qN; int2 bN; float2 fN;
-                        SampleBilinFast(gCrNext, w, h, invDims, hNext.x, hNext.y, fadeNext, fadeCfg.z, fadeCfg.w, nvTmp, qN, bN, fN);
+                        SampleBilinFast(gCrNext, w, h, invDims, hNext.x, hNext.y, fadeNext, fadeCfg.z, CHROMA_OFF_NEXT, nvTmp, qN, bN, fN);
                         bilinCr = min(bP1, BilinearCurvFast(gCrNext, w, h, invDims, qN, bN, fN, fadeNext, fadeCfg.z));
                     }
                     float regCr = (regCfg.x > 0.0) ? (regCfg.x * SobelGradDirect(gCrCur, w, h, hx, hy)) : 0.0;
@@ -2258,24 +2263,24 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
                     {
                         float pvTmp; float4 qP; int2 bP; float2 fP;
 #if FAST_OBJ_PACKED_CHROMA
-                        SampleBilinFastRG(gCbCrPrev, cw, ch, invCDims, chPrev420.x, chPrev420.y, false, fadePrev, fadeCfg.x, fadeCfg.y, pvTmp, qP, bP, fP);
+                        SampleBilinFastRG(gCbCrPrev, cw, ch, invCDims, chPrev420.x, chPrev420.y, false, fadePrev, fadeCfg.x, CHROMA_OFF_PREV, pvTmp, qP, bP, fP);
                         float bP1 = BilinearCurvFastRG(gCbCrPrev, cw, ch, invCDims, qP, bP, fP, false, fadePrev, fadeCfg.x);
                         float bilinCb = 0.0;
                         if (bP1 > 0.0)
                         {
                             float nvTmp; float4 qN; int2 bN; float2 fN;
-                            SampleBilinFastRG(gCbCrNext, cw, ch, invCDims, chNext420.x, chNext420.y, false, fadeNext, fadeCfg.z, fadeCfg.w, nvTmp, qN, bN, fN);
+                            SampleBilinFastRG(gCbCrNext, cw, ch, invCDims, chNext420.x, chNext420.y, false, fadeNext, fadeCfg.z, CHROMA_OFF_NEXT, nvTmp, qN, bN, fN);
                             bilinCb = min(bP1, BilinearCurvFastRG(gCbCrNext, cw, ch, invCDims, qN, bN, fN, false, fadeNext, fadeCfg.z));
                         }
                         float regCb = (regScaleC > 0.0) ? (regScaleC * SobelGradDirectRG(gCbCrCur, cw, ch, chx420, chy420, false)) : 0.0;
 #else
-                        SampleBilinFast(gCbPrev, cw, ch, invCDims, chPrev420.x, chPrev420.y, fadePrev, fadeCfg.x, fadeCfg.y, pvTmp, qP, bP, fP);
+                        SampleBilinFast(gCbPrev, cw, ch, invCDims, chPrev420.x, chPrev420.y, fadePrev, fadeCfg.x, CHROMA_OFF_PREV, pvTmp, qP, bP, fP);
                         float bP1 = BilinearCurvFast(gCbPrev, cw, ch, invCDims, qP, bP, fP, fadePrev, fadeCfg.x);
                         float bilinCb = 0.0;
                         if (bP1 > 0.0)
                         {
                             float nvTmp; float4 qN; int2 bN; float2 fN;
-                            SampleBilinFast(gCbNext, cw, ch, invCDims, chNext420.x, chNext420.y, fadeNext, fadeCfg.z, fadeCfg.w, nvTmp, qN, bN, fN);
+                            SampleBilinFast(gCbNext, cw, ch, invCDims, chNext420.x, chNext420.y, fadeNext, fadeCfg.z, CHROMA_OFF_NEXT, nvTmp, qN, bN, fN);
                             bilinCb = min(bP1, BilinearCurvFast(gCbNext, cw, ch, invCDims, qN, bN, fN, fadeNext, fadeCfg.z));
                         }
                         float regCb = (regScaleC > 0.0) ? (regScaleC * SobelGradDirect(gCbCur, cw, ch, chx420, chy420)) : 0.0;
@@ -2287,24 +2292,24 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
                     {
                         float pvTmp; float4 qP; int2 bP; float2 fP;
 #if FAST_OBJ_PACKED_CHROMA
-                        SampleBilinFastRG(gCbCrPrev, cw, ch, invCDims, chPrev420.x, chPrev420.y, true, fadePrev, fadeCfg.x, fadeCfg.y, pvTmp, qP, bP, fP);
+                        SampleBilinFastRG(gCbCrPrev, cw, ch, invCDims, chPrev420.x, chPrev420.y, true, fadePrev, fadeCfg.x, CHROMA_OFF_PREV, pvTmp, qP, bP, fP);
                         float bP1 = BilinearCurvFastRG(gCbCrPrev, cw, ch, invCDims, qP, bP, fP, true, fadePrev, fadeCfg.x);
                         float bilinCr = 0.0;
                         if (bP1 > 0.0)
                         {
                             float nvTmp; float4 qN; int2 bN; float2 fN;
-                            SampleBilinFastRG(gCbCrNext, cw, ch, invCDims, chNext420.x, chNext420.y, true, fadeNext, fadeCfg.z, fadeCfg.w, nvTmp, qN, bN, fN);
+                            SampleBilinFastRG(gCbCrNext, cw, ch, invCDims, chNext420.x, chNext420.y, true, fadeNext, fadeCfg.z, CHROMA_OFF_NEXT, nvTmp, qN, bN, fN);
                             bilinCr = min(bP1, BilinearCurvFastRG(gCbCrNext, cw, ch, invCDims, qN, bN, fN, true, fadeNext, fadeCfg.z));
                         }
                         float regCr = (regScaleC > 0.0) ? (regScaleC * SobelGradDirectRG(gCbCrCur, cw, ch, chx420, chy420, true)) : 0.0;
 #else
-                        SampleBilinFast(gCrPrev, cw, ch, invCDims, chPrev420.x, chPrev420.y, fadePrev, fadeCfg.x, fadeCfg.y, pvTmp, qP, bP, fP);
+                        SampleBilinFast(gCrPrev, cw, ch, invCDims, chPrev420.x, chPrev420.y, fadePrev, fadeCfg.x, CHROMA_OFF_PREV, pvTmp, qP, bP, fP);
                         float bP1 = BilinearCurvFast(gCrPrev, cw, ch, invCDims, qP, bP, fP, fadePrev, fadeCfg.x);
                         float bilinCr = 0.0;
                         if (bP1 > 0.0)
                         {
                             float nvTmp; float4 qN; int2 bN; float2 fN;
-                            SampleBilinFast(gCrNext, cw, ch, invCDims, chNext420.x, chNext420.y, fadeNext, fadeCfg.z, fadeCfg.w, nvTmp, qN, bN, fN);
+                            SampleBilinFast(gCrNext, cw, ch, invCDims, chNext420.x, chNext420.y, fadeNext, fadeCfg.z, CHROMA_OFF_NEXT, nvTmp, qN, bN, fN);
                             bilinCr = min(bP1, BilinearCurvFast(gCrNext, cw, ch, invCDims, qN, bN, fN, fadeNext, fadeCfg.z));
                         }
                         float regCr = (regScaleC > 0.0) ? (regScaleC * SobelGradDirect(gCrCur, cw, ch, chx420, chy420)) : 0.0;
@@ -2468,8 +2473,10 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 			float mapNext0[4];
 			float mapNext1[4];
 			float mapNext2[4];
+
+			float chromaCfg[4];
 		};
-		static_assert(sizeof(GpuParamsCB) == 256, "FastObjectCB must be 256 bytes (16-byte aligned)");
+		static_assert(sizeof(GpuParamsCB) == 272, "FastObjectCB must be 272 bytes (16-byte aligned)");
 
 		bool CompareGpuActiveCell(const GpuActiveCell& a, const GpuActiveCell& b)
 		{
@@ -3136,6 +3143,10 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		const float fadeOffPrevF = static_cast<float>(in.fadeOffsetPrev);
 		const float fadeGainNextF = static_cast<float>(in.fadeGainNext);
 		const float fadeOffNextF = static_cast<float>(in.fadeOffsetNext);
+		// D3: planar CPU chroma has neutral n = 0, so its fade offset n * (1 - gain) is 0 (luma offsets never apply to chroma).
+		const float chromaNeutralF = 0.0f;
+		const float chromaOffPrevF = chromaNeutralF * (1.0f - fadeGainPrevF);
+		const float chromaOffNextF = chromaNeutralF * (1.0f - fadeGainNextF);
 		const float baseDiffVarLumaF = static_cast<float>(baseDiffVarLuma);
 		const float baseSigmaLumaF = std::sqrt(std::fmax(baseDiffVarLumaF, 1e-24f));
 		const float invBaseSigmaLumaF = 1.0f / baseSigmaLumaF;
@@ -3333,14 +3344,14 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 						{
 							const size_t cidxC = static_cast<size_t>(p.chy) * static_cast<size_t>(chromaW) + static_cast<size_t>(p.chx);
 							const float curCb = in.cbCur[cidxC];
-							const float prevCb = EvalBilinF32(in.cbPrev, p.cPrevCoord, in.fadePrev, fadeGainPrevF, fadeOffPrevF);
-							const float nextCb = EvalBilinF32(in.cbNext, p.cNextCoord, in.fadeNext, fadeGainNextF, fadeOffNextF);
+							const float prevCb = EvalBilinF32(in.cbPrev, p.cPrevCoord, in.fadePrev, fadeGainPrevF, chromaOffPrevF);
+							const float nextCb = EvalBilinF32(in.cbNext, p.cNextCoord, in.fadeNext, fadeGainNextF, chromaOffNextF);
 							p.rCb = SamePolarityF32(curCb - prevCb, curCb - nextCb);
 							uCb = p.rCb * (hasGrainGrid ? invBaseY : invBaseSigmaCbF) * invBorderSigma;
 
 							const float curCr = in.crCur[cidxC];
-							const float prevCr = EvalBilinF32(in.crPrev, p.cPrevCoord, in.fadePrev, fadeGainPrevF, fadeOffPrevF);
-							const float nextCr = EvalBilinF32(in.crNext, p.cNextCoord, in.fadeNext, fadeGainNextF, fadeOffNextF);
+							const float prevCr = EvalBilinF32(in.crPrev, p.cPrevCoord, in.fadePrev, fadeGainPrevF, chromaOffPrevF);
+							const float nextCr = EvalBilinF32(in.crNext, p.cNextCoord, in.fadeNext, fadeGainNextF, chromaOffNextF);
 							p.rCr = SamePolarityF32(curCr - prevCr, curCr - nextCr);
 							uCr = p.rCr * (hasGrainGrid ? invBaseY : invBaseSigmaCrF) * invBorderSigma;
 						}
@@ -4824,6 +4835,12 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		const bool allPackedChroma =
 			in.cbCrPrevSrv != nullptr && in.cbCrCurSrv != nullptr && in.cbCrNextSrv != nullptr;
 
+		if (!std::isfinite(in.packedChromaNeutral) || in.packedChromaNeutral < 0.0f || in.packedChromaNeutral > 1.0f)
+		{
+			SetFailure(GpuFailure::InvalidInput, "packedChromaNeutral must be finite and within [0, 1]");
+			return false;
+		}
+
 		if (!in.forceLumaOnly && cfg.enableChromaResidual)
 		{
 			if (anyPackedChroma && !allPackedChroma)
@@ -5149,6 +5166,10 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		cb.fadeCfg[1] = static_cast<float>(in.fadeOffsetPrev);
 		cb.fadeCfg[2] = static_cast<float>(in.fadeGainNext);
 		cb.fadeCfg[3] = static_cast<float>(in.fadeOffsetNext);
+		cb.chromaCfg[0] = packedChroma ? in.packedChromaNeutral : 0.0f;
+		cb.chromaCfg[1] = 0.0f;
+		cb.chromaCfg[2] = 0.0f;
+		cb.chromaCfg[3] = 0.0f;
 
 		for (int i = 0; i < 4; ++i) cb.mapPrev0[i] = static_cast<float>(mapToPrev.h[i]);
 		for (int i = 0; i < 4; ++i) cb.mapPrev1[i] = static_cast<float>(mapToPrev.h[4 + i]);
