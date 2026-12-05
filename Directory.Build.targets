@@ -9,5 +9,5 @@
     <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)tools\record_runtime_requirement.ps1&quot; -BinaryPath &quot;$(TargetPath)&quot; -ToolsetVersion &quot;$(VCToolsVersion)&quot;" />
   </Target>
   <Import Project="$(MSBuildThisFileDirectory)src\VP-V\build\Vpv.Directory.Build.targets"
-          Condition="Exists('$(MSBuildThisFileDirectory)src\VP-V\build\Vpv.Directory.Build.targets')" />
+          Condition="Exists('$(MSBuildThisFileDirectory)src\VP-V\build\Vpv.Directory.Build.targets')" /> <!-- VPV-HOOK -->
 </Project>

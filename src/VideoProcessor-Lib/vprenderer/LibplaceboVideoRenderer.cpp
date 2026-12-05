@@ -13296,13 +13296,14 @@ struct LibplaceboVideoRenderer::Impl
 				sourceLuminanceObserved = true;
 			}
 		}
-		const bool nativeRgbUpload = (tunnelRgbFallback ? // VPV-HOOK
+		const bool nativeRgbUpload = tunnelRgbFallback ?
+			VpvHostAccess::IsRawRgbUpload(*this, state, convertedPayload, tunnelRgbFallback) | // VPV-HOOK
 			GetAlphaNativeRgbLayout(state.videoFrameEncoding, nativeRgbLayout) :
+			VpvHostAccess::IsRawRgbUpload(*this, state, convertedPayload, tunnelRgbFallback) | // VPV-HOOK
 			(!state.dolbyVisionTunnel &&
 				videoConversionOverride == VideoConversionOverride::VIDEOCONVERSION_NONE &&
 				AlphaCanUseNativeRgbUpload(state.videoFrameEncoding) &&
-				GetAlphaNativeRgbLayout(state.videoFrameEncoding, nativeRgbLayout))) || // VPV-HOOK
-			VpvHostAccess::IsRawRgbUpload(*this, state, convertedPayload, tunnelRgbFallback); // VPV-HOOK
+				GetAlphaNativeRgbLayout(state.videoFrameEncoding, nativeRgbLayout));
 		const bool nativeRgb8Upload = nativeRgbLayout.bitDepth == 8;
 		const bool nativePlanarUpload = IsNativePlanarUpload(
 			state.videoFrameEncoding, videoConversionOverride, state.dolbyVisionTunnel);
@@ -27199,7 +27200,9 @@ void LibplaceboVideoRenderer::RenderLoop()
                     sourceSubtitleMode==SubtitlePreviewMode::GeneratedGrayBackground;
                 const uint64_t temporalCaptureEpoch=frameGeneration*1315423911ULL+
                     static_cast<uint64_t>(sourceSubtitleMode)+1ULL;
-                m_impl->temporalRenderer.Begin(VpvHostAccess::ResolvedMotionSettings(*this, m_impl->activeSettings.motion),captureRateHz, // VPV-HOOK
+                if (!VpvHostAccess::BeginResolvedMotion(*this, captureRateHz, state, temporalCaptureEpoch, // VPV-HOOK
+                    sourceSequence, sourcePts, frame.IsSourceDiscontinuity(), sourceSubtitleComposition, cadenceRepeat)) // VPV-HOOK
+                m_impl->temporalRenderer.Begin(m_impl->activeSettings.motion,captureRateHz,
                     m_impl->renderLoadDisplayRefreshHz.load(std::memory_order_acquire),
                     state&&state->displayMode&&state->displayMode->IsInterlaced(),
                     state&&state->displayMode?static_cast<int>(state->displayMode->FirstFieldOrder()):0,
@@ -27208,8 +27211,9 @@ void LibplaceboVideoRenderer::RenderLoop()
                 VpvHostAccess::PlanOutputs(*this, sourceSequence, frameGeneration, // VPV-HOOK
                     captureRateHz, state, frame, convertedPayload, queueDepthAfterDequeue, desiredQueueDepth); // VPV-HOOK
                 const bool effectiveRepeatCadence=!m_impl->displayCadenceRecovery.Fallback() &&
+                    VpvHostAccess::KeepsDisplayRepeat(*this, m_impl->activeSettings.presentEveryVsync, m_impl->temporalRenderer.Mixing()) && // VPV-HOOK
                     PresentationConfig::UseRepeatCadence(
-                        m_impl->activeSettings.presentEveryVsync,m_impl->temporalRenderer.Mixing()) && !VpvHostAccess::VpSchedulesRefreshes(*this); // VPV-HOOK
+                        m_impl->activeSettings.presentEveryVsync,m_impl->temporalRenderer.Mixing());
                 const int cadenceOwner=m_impl->temporalRenderer.Mixing()?2:effectiveRepeatCadence?1:0;
                 if (cadenceOwner!=m_impl->displayCadenceOwner) {
                     m_impl->displayCadenceOwner=cadenceOwner;
@@ -27992,9 +27996,11 @@ void LibplaceboVideoRenderer::ClearQueueLocked(const char* reason)
 
 size_t LibplaceboVideoRenderer::PrefillTargetLocked() const
 {
-	return VpvHostAccess::ResolveQueueTarget(*this, m_useFrameQueue ? // VPV-HOOK
+	size_t vpvQueueTarget = 0; // VPV-HOOK
+	if (VpvHostAccess::TryResolveQueueTarget(*this, vpvQueueTarget)) return vpvQueueTarget; // VPV-HOOK
+	return m_useFrameQueue ?
 		AlphaQueuePolicy::ClampDesiredDepthToCapacity(
-			m_frameQueueDesiredDepth, m_frameQueueMaxSize) : 1); // VPV-HOOK
+			m_frameQueueDesiredDepth, m_frameQueueMaxSize) : 1;
 }
 
 
