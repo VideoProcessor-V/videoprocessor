@@ -1932,8 +1932,8 @@ public:
 		ForensicPeakV2Config fCfgOff;
 		fCfgOff.enableForensicGopPeakV2 = false;
 
-		TdV2FrameRoleDetector detForensic(/*leadFrames=*/2, fCfgOn);
-		TdV2FrameRoleDetector detNaiveLegacy(/*leadFrames=*/2, fCfgOff);
+		QualityPattern::FrameRoleDetector detForensic(/*leadFrames=*/2, fCfgOn);
+		QualityPattern::FrameRoleDetector detNaiveLegacy(/*leadFrames=*/2, fCfgOff);
 
 		std::vector<FrameRoleDecision> decForensic, decNaive;
 		for (int t = 0; t < N; ++t)
@@ -1955,7 +1955,7 @@ public:
 				(t > 0) ? rawFrames[t - 1].v.data() : nullptr,
 				(t > 1) ? rawFrames[t - 2].v.data() : nullptr,
 				w, h, 10, nullptr);
-			FrameRoleEvidence evNaive = FrameRoleEvidence::FromCodingGrid(
+			FrameRoleEvidence evNaive = EvidenceFromCodingGrid(
 				static_cast<uint64_t>(t), legacyGrid, /*cutFlag=*/(t == 0), /*fadeFlag=*/false, 10);
 
 			FrameRoleEvidence evFor = evNaive;

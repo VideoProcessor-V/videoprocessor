@@ -723,6 +723,8 @@ private:
     // W6-CARBON HIGH-3: when OverloadArbiter enters FillOff (!optionalFillsAllowed_), optional Fill-class
     // products are also stripped of lane grants so ahead jobs stop immediately.
     void ApplyRegulator(LaneState& st);
+    // CF-C REGULATOR: log the regulator actions recorded since the last call (render thread; nothing new = no work).
+    void DrainRegulatorLedger();
 
     // The ONE CPU live law (seal live fill and Acquire's owner fill): the registered compute of node `n` for frame `seq` with its
     // inputs read from the slots (a lead reads the published result); an input bit set in `missing` stays null, an input the
@@ -795,6 +797,7 @@ private:
     GraphOwner owner_;
     VramGovernor governor_;
     Regulator regulator_;
+    uint64_t ledgerCursor_ = 0;   // regulator actions already written to the log (reset when the regulator is configured)
     std::vector<RegProduct> regProducts_;
     std::vector<ILaneProducer*> producers_;
     IGpuDispatcher* dispatcher_ = nullptr;

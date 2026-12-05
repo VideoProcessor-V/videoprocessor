@@ -277,6 +277,7 @@ namespace Tests
 			Run run;
 			run.mode = "dolby_style";
 			run.trims = false;
+			run.curve = "spline";   // SW-COLOUR SCO-C-4: the configured curve's name matches the configured function below
 			pl_color_map_params params = pl_color_map_default_params;
 			params.tone_mapping_function = &pl_tone_map_spline;
 			std::vector<const pl_hook*> hooks;
@@ -285,20 +286,101 @@ namespace Tests
 			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
 			Assert::IsTrue(params.tone_mapping_function == &DvDolbyStyle::Function(), L"the Dolby-style curve");
 			Assert::IsFalse(reg.Has("DV tone mapping"));
-			// A calibration LUT: bt2390, listed.
+			// A calibration LUT: the configured curve (spline) stays in force, listed (SCO-C-4, owner OQ-2 YES; was bt2390).
 			pl_frame lutTarget = Target(PL_COLOR_TRC_PQ, 100.0f);
 			static const int dummy = 0;
 			lutTarget.lut = reinterpret_cast<const pl_custom_lut*>(&dummy);
 			hooks.clear();
 			run.Frame(stage, image, lutTarget, &dm, params, hooks);
-			Assert::IsTrue(params.tone_mapping_function == &pl_tone_map_bt2390);
+			Assert::IsTrue(params.tone_mapping_function == &pl_tone_map_spline, L"SCO-C-4: the configured curve on the fallback");
 			Assert::IsTrue(reg.Has("DV tone mapping"));
-			Assert::AreEqual(std::string("a calibration LUT is active: bt2390"), reg.engaged["DV tone mapping"]);
+			Assert::AreEqual(std::string("a calibration LUT is active: spline"), reg.engaged["DV tone mapping"]);
 			// libplacebo mode again: the configured curve comes back, the entry goes.
 			run.mode = "libplacebo";
 			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
 			Assert::IsTrue(params.tone_mapping_function == &pl_tone_map_spline);
 			Assert::IsFalse(reg.Has("DV tone mapping"));
+		}
+
+		// SW-COLOUR SCO-C-4 + S05 N11 (owner OQ-2 YES 2026-12-05; Gemini G4; "Original = Bill's"). Contract
+		// (sw-colour-spec.md): when dolby_style is requested but CannotRun gives a reason, pl_tone_map_bt2390 is NOT
+		// installed: the configured libplacebo curve stays in force; the status reads
+		// "DV tone mapping: <curve>[ + trims] (Dolby-style could not run: <reason>)" and the "DV tone mapping" entry reads
+		// "<reason>: <curve>[ + trims]" (DvDolbyStyle::FallbackName(trimsOn, curve)).
+		// Two different configured curves X (spline, mobius), trims off and on, two reasons (a calibration LUT; an HLG
+		// output): the function in force on the fallback is X's own. Fails at e25669215: the function is
+		// &pl_tone_map_bt2390 and the texts name "bt2390" for every X.
+		// Negative controls: each X differs from bt2390 (else the pin could not discriminate); the same stage without the
+		// reason runs the Dolby-style function (so the fallback state is distinguishable from "not asked"); libplacebo
+		// mode afterwards keeps X with nothing listed.
+		TEST_METHOD(DolbyStyleFallbackKeepsTheConfiguredCurveForTwoCurves)
+		{
+			using namespace DvHost;
+			struct Curve
+			{
+				const char* name;
+				const pl_tone_map_function* function;
+			};
+			const Curve curves[] = { { "spline", &pl_tone_map_spline }, { "mobius", &pl_tone_map_mobius } };
+			static const int dummy = 0;
+			for (const Curve& x : curves)
+			{
+				Assert::IsTrue(x.function != &pl_tone_map_bt2390, L"negative control: X is not the old fixed substitute");
+				for (const bool trims : { false, true })
+					for (const bool lutReason : { true, false })
+					{
+						const std::string label = std::string(x.name) + (trims ? " + trims" : "") + (lutReason ? ", LUT" : ", HLG");
+						const std::wstring wlabel(label.begin(), label.end());
+						Registry reg;
+						DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
+						Run run;
+						run.mode = "dolby_style";
+						run.trims = trims;
+						run.curve = x.name;
+						pl_color_map_params params = pl_color_map_default_params;
+						params.tone_mapping_function = x.function;
+						std::vector<const pl_hook*> hooks;
+						const VpvDolbyVisionMetadata dm = TrimmedDm();
+						const pl_frame image = Picture(true);
+
+						// The fallback frame (first frame: the trims shader has not failed yet, so the reason is ours).
+						pl_frame target = Target(lutReason ? PL_COLOR_TRC_PQ : PL_COLOR_TRC_HLG, 100.0f);
+						if (lutReason)
+							target.lut = reinterpret_cast<const pl_custom_lut*>(&dummy);
+						const std::string reason = lutReason ? "a calibration LUT is active" : "unsupported output transfer";
+						const std::string shown = std::string(x.name) + (trims ? " + trims" : "");
+						run.Frame(stage, image, target, &dm, params, hooks);
+						Assert::IsTrue(params.tone_mapping_function == x.function,
+							(L"SCO-C-4: the configured curve is in force on the fallback: " + wlabel).c_str());
+						Assert::IsTrue(reg.Has("DV tone mapping"), (L"the fallback stays listed: " + wlabel).c_str());
+						Assert::AreEqual(reason + ": " + shown, reg.engaged["DV tone mapping"], wlabel.c_str());
+						Assert::AreEqual("DV tone mapping: " + shown + " (Dolby-style could not run: " + reason + ")",
+							stage.ToneStatus(), wlabel.c_str());
+
+						// Negative control: libplacebo mode keeps X, nothing listed.
+						run.mode = "libplacebo";
+						hooks.clear();
+						run.Frame(stage, image, target, &dm, params, hooks);
+						Assert::IsTrue(params.tone_mapping_function == x.function, wlabel.c_str());
+						Assert::IsFalse(reg.Has("DV tone mapping"), wlabel.c_str());
+					}
+
+				// Negative control: without a reason (trims off: no shader needed; PQ output, no LUT) the Dolby-style
+				// function runs, so a fallback frame is distinguishable from the curve running.
+				Registry reg;
+				DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
+				Run run;
+				run.mode = "dolby_style";
+				run.trims = false;
+				run.curve = x.name;
+				pl_color_map_params params = pl_color_map_default_params;
+				params.tone_mapping_function = x.function;
+				std::vector<const pl_hook*> hooks;
+				const VpvDolbyVisionMetadata dm = TrimmedDm();
+				run.Frame(stage, Picture(true), Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+				Assert::IsTrue(params.tone_mapping_function == &DvDolbyStyle::Function());
+				Assert::IsFalse(reg.Has("DV tone mapping"));
+			}
 		}
 
 		// C4 chkfix (N3 fallback coverage, ADR-0001 no silent fallbacks): the Dolby-style curve running without the L1
@@ -357,7 +439,10 @@ namespace Tests
 			Registry reg;
 			DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
 			Run run;
+			// SW-COLOUR SCO-C-4 / S05 N11: a configured curve other than bt2390, so the fallback pins below discriminate.
+			run.curve = "mobius";
 			pl_color_map_params params = pl_color_map_default_params;
+			params.tone_mapping_function = &pl_tone_map_mobius;
 			std::vector<const pl_hook*> hooks;
 			const VpvDolbyVisionMetadata dm = TrimmedDm();
 			const pl_frame image = Picture(true);
@@ -377,13 +462,14 @@ namespace Tests
 			Assert::AreEqual(std::string("DV trims: L2"), stage.TrimsStatus());
 			const DvDolbyStyle::ReferenceConditions& rc = stage.ReferenceConditions();
 			Assert::IsFalse(rc.dolbyStyleCurve);
-			Assert::AreEqual(std::string("bt2390"), rc.curve);
-			// The next frame asks for the Dolby-style curve: the missing trims shader stops it, visibly.
+			Assert::AreEqual(std::string("mobius"), rc.curve);
+			// The next frame asks for the Dolby-style curve: the missing trims shader stops it, visibly; the configured
+			// curve stays in force (SCO-C-4; was bt2390 + trims).
 			run.mode = "dolby_style";
 			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
 			Assert::IsTrue(reg.Has("DV tone mapping"));
-			Assert::AreEqual(std::string("shaders/DV trims.glsl did not load: bt2390 + trims"), reg.engaged["DV tone mapping"]);
-			Assert::IsTrue(params.tone_mapping_function == &pl_tone_map_bt2390);
+			Assert::AreEqual(std::string("shaders/DV trims.glsl did not load: mobius + trims"), reg.engaged["DV tone mapping"]);
+			Assert::IsTrue(params.tone_mapping_function == &pl_tone_map_mobius, L"SCO-C-4: the configured curve on the fallback");
 			// Trims off: the trims entry is released and the status says off.
 			run.trims = false;
 			run.mode = "libplacebo";
@@ -544,6 +630,7 @@ namespace Tests
 			DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
 			Run run;
 			run.mode = "dolby_style";
+			run.curve = "spline";   // SW-COLOUR SCO-C-4: the configured curve's name matches the configured function below
 			pl_color_map_params params = pl_color_map_default_params;
 			params.tone_mapping_function = &pl_tone_map_spline;
 			std::vector<const pl_hook*> hooks;
@@ -553,7 +640,8 @@ namespace Tests
 			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
 			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
 			Assert::IsTrue(reg.Has("DV tone mapping"), L"precondition: the missing shader stops the Dolby-style curve");
-			Assert::IsTrue(params.tone_mapping_function == &pl_tone_map_bt2390);
+			// SCO-C-4 (owner OQ-2 YES): held back = the configured curve (spline) in force, not bt2390.
+			Assert::IsTrue(params.tone_mapping_function == &pl_tone_map_spline);
 			// The device is released: the flag is cleared, so the next frame runs the Dolby-style curve again.
 			stage.ReleaseHooks();
 			run.Frame(stage, image, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);

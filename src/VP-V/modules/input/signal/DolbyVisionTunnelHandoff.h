@@ -50,6 +50,7 @@
 #include <ColorSpace.h>
 #include <VideoState.h>
 #include <VP-V/modules/input/signal/VpvVideoStateMeta.h>
+#include <VP-V/core/lib/GeneralRateLog.h>
 // The GUI defines BLACK as a colour macro (WindowedVideoWindow.h).
 #pragma push_macro("BLACK")
 #undef BLACK
@@ -83,7 +84,10 @@ public:
 	void Reset(const DolbyVisionTunnelHandoffSignal& signal)
 	{
 		m_signal = signal;
-		const double rate = signal.frameRate > 0 ? signal.frameRate : 24000.0 / 1001.0;
+		// IN-A-07: an unmeasured rate is a visible "rate assumed" fallback (the window length is unchanged).
+		static GeneralRate::FallbackNotice fallback;
+		const double rate = GeneralRate::NoteFallback(fallback, signal.frameRate > 0, "DV tunnel hand-off window",
+			24000.0 / 1001.0) ? signal.frameRate : 24000.0 / 1001.0;
 		m_windowPictures = static_cast<uint64_t>((std::max)(1.0, std::ceil(rate * kHandoffSeconds - 1e-9)));
 		m_handedOff = false;
 		m_hasCandidate = false;

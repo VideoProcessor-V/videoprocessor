@@ -1765,7 +1765,8 @@ void VpvConfigDialog::buildStagedQueueCard(QWidget* stagingParent)
                     configured = self->readHostBillFallback(defaultSec, field.key);
             }
             if (configured.isEmpty())
-                configured = Vpv::QueueFallback(original, field.key);
+                configured = Vpv::QueueFallback(original, field.key,
+                    Vpv::QueueOnLowLatencyPath(original, section, self->readSidecarValue(section, QStringLiteral("low_latency_path"))));
 
             field.widget->setProperty("profileSection", section);
             field.widget->setProperty("effectiveValue", configured);

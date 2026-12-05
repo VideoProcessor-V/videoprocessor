@@ -617,7 +617,7 @@
    ],
    "chain": []
   },
-  "fallback_entry": "DV tone mapping: <why>: bt2390[ + trims] | Dolby Vision trims: <state> | SDR tone shape: not applied (<why>)",
+  "fallback_entry": "DV tone mapping: <why>: <configured curve>[ + trims] | Dolby Vision trims: <state> | SDR tone shape: not applied (<why>)",
   "missing": [
    "chain"
   ]

@@ -43,6 +43,10 @@ namespace FastObjects
 	constexpr int kHotspotGridW = 64;                          // 16:9 coarse clutter-hotspot map
 	constexpr int kHotspotGridH = 36;
 	constexpr int kHotspotGridCells = kHotspotGridW * kHotspotGridH;
+	// LS-MO-CONS item 7 (FC #10): the bright clutter-storm ceiling. More than this many strong compact open-air blobs at once is
+	// treated as a storm (confetti, sparks, crowd pan) and does not wake or hold the tracker or promote ball births. 4 is the
+	// "1-4 balls in a busy sports scene" tuning (= kMaxDormantScoutClusters / 2 in FastObjectTracker.h); configurable, default unchanged.
+	constexpr uint32_t kDefaultStormCeiling = 4u;
 	constexpr uint32_t kDormantIdleFrames = static_cast<uint32_t>(VpSkeleton::kAheadCeiling); // Frame CAP of the quiet run (ring-bound)
 	constexpr int kActiveTileSamples = 64;                     // 64x64 working-plane tile = 16x16 active cells of 4x4 samples
 	constexpr uint32_t kDefaultActiveTileCap = 32u;            // 32 tiles x 64x64 = 131,072 samples (~6.3% of 4K half-res)
@@ -53,6 +57,9 @@ namespace FastObjects
 	// VpSkeleton::kAheadCeiling). The second values reproduce the original 6- and 4-frame rules at 60p exactly.
 	constexpr double kWindowBackSec = 0.25;                    // Look-back span (6 f at 24p; the ring caps it at 6 f above 24p)
 	constexpr double kDormantIdleSec = 0.1;                    // Quiet time before Dormant (6 f at 60p, 3 f at 30p, 12 f at 120p)
+	// LS-MO-CONS item 6 (FC #8): history frames a tentative track needs before Stage B confirms it (PushFrame confirms
+	// incrementally at historyCount >= 3). The tentative hold never lasts fewer frames than this, at any rate.
+	constexpr uint32_t kTentativeConfirmationFrames = 3u;
 	constexpr double kDormantHeartbeatSec = 0.08;              // Dormant Q4 luma heartbeat period (4-5 f at 60p, clamped [2, 6])
 	constexpr uint32_t kDormantHeartbeatMinFrames = 2u;        // Never more frequent than every 2nd dormant frame
 	constexpr uint32_t kDormantHeartbeatMaxFrames = 6u;        // Ring-bound ceiling so tiny pucks wake within 6 frames
@@ -631,6 +638,7 @@ namespace FastObjects
 		uint32_t hotspotSuppressedBlobs = 0;
 		uint32_t centroidFallbackTracks = 0;
 		uint32_t clutterOverflowCount = 0;
+		uint32_t stormSuppressed = 0;    // FC #10: cumulative storm vetoes (wake, hold, ball-birth promotion); visible, never silent
 		uint32_t quietFrames = 0;
 		bool clutterOverflow = false;
 		bool causalMode = false;
@@ -781,6 +789,8 @@ namespace FastObjects
 		uint32_t maxTracks = kMaxTracksDefault;                    // Clamped to [1, kMaxTracksHardCap]
 		uint32_t maxActiveCells = kMaxActiveCells;                 // Base clutter overflow floor (256); explicit override disables area scaling
 		uint32_t activeTileCap = kDefaultActiveTileCap;            // M9: max 64x64 active tiles per frame (clamped [1, kMaxActiveTilesHardCap])
+		// FC #10: VP-V key rides the fast-object wiring item (not a key yet); clamped [1, kMaxBlobs]; default = the old literal 4
+		uint32_t stormCeiling = kDefaultStormCeiling;
 		uint32_t dormantIdleFrames = 0;                            // 0 = derive from dormantIdleSec and the measured dt (M4); > 0 = override
 		double dormantIdleSec = kDormantIdleSec;                   // 0.1 s quiet before Dormant
 		uint32_t dormantHeartbeatFrames = 0;                       // M9: 0 = derive from dormantHeartbeatSec & dt (clamped [2, 6]); > 0 = override
@@ -814,6 +824,12 @@ namespace FastObjects
 			return delta * kInvSqrt12;
 		}
 	};
+
+	// FC #10: the effective storm ceiling, computed once for the tracker and the trajectory.
+	inline uint32_t StormCeilingFor(const Config& cfg)
+	{
+		return std::min(std::max(cfg.stormCeiling, 1u), kMaxBlobs);   // VPV-FALLBACK none: config clamp; every storm veto is counted (diag.stormSuppressed)
+	}
 
 	// Exact count of 4x4 half-res cells spanning the active picture rectangle (shared CPU/GPU derivation).
 	inline int ActivePictureCellCount(const CameraModel::Rect& pic, double scale)

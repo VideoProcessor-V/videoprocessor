@@ -406,7 +406,7 @@ namespace CameraLink
 		if (!raw)
 			return false;
 		auto rec = std::make_shared<CameraModel::CameraMotion>();
-		if (!DecodeRecordPod(raw, p7Lease.bytes->Bytes(), *rec))
+		if (!DecodeRecordPod(raw, p7Lease.bytes->Bytes(), *rec, /*withBlocks=*/false))
 			return false;
 		Push(rec);
 		return true;
@@ -554,7 +554,7 @@ namespace CameraLink
 				return decline(std::string("p9_camera_smoothed: P7 unavailable (")
 					+ VpSkeleton::Token(centreRes.cause) + ")");
 			CameraModel::CameraMotion centre;
-			if (!DecodeRecordPod(centreRes.cpu, centreRes.cpuBytes, centre))
+			if (!DecodeRecordPod(centreRes.cpu, centreRes.cpuBytes, centre, /*withBlocks=*/false))
 				return decline("p9_camera_smoothed: P7 record decode failed");
 
 			CameraModel::CameraMotion result = centre;
@@ -615,7 +615,7 @@ namespace CameraLink
 					if (nr.Ok() && nr.cpu != nullptr && nr.cpuBytes > 0)
 					{
 						CameraModel::CameraMotion nrec;
-						if (DecodeRecordPod(nr.cpu, nr.cpuBytes, nrec))
+						if (DecodeRecordPod(nr.cpu, nr.cpuBytes, nrec, /*withBlocks=*/false))
 						{
 							if (idx < kMaxWindow) { windowRecs[idx] = nrec; windowValid[idx] = true; }
 							smoother.Push(nrec);
