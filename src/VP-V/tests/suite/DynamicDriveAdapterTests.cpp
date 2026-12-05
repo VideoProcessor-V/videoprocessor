@@ -3,11 +3,13 @@
 // (every configuration here either keeps the drive off or has the projector slot off).
 #include "pch.h"
 #include "CppUnitTest.h"
+#include <VP-V/core/Indicator.h>
 #include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/modules/drive/led_compensation/DynamicDriveFrame.h>
 #include <VP-V/modules/drive/led_compensation/DynamicDriveHost.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveHoldover.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveModule.h>
+#include <VP-V/modules/drive/led_compensation/LedResyncPolicy.h>
 #include <VP-V/modules/drive/led_measure/LedLookahead.h>
 #include <VP-V/modules/drive/projector_control/SerialPort.h>
 #include <ConfigFile.h>
@@ -23,6 +25,7 @@
 #include <atomic>
 #include <Windows.h>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <fstream>
 #include <functional>
@@ -2095,6 +2098,164 @@ namespace VideoProcessorTest
 				host.Attach(liveCtx);
 				Assert::IsNull(host.Module().get(), L"S2-H3: candidateProjectorAllowedIn=false prevents Attach from starting/keeping module");
 				Assert::IsNull(shared.Module().get(), L"S2-H3: candidateProjectorAllowedIn=false clears shared module");
+			}
+		}
+	};
+
+	// P6-LEDRESYNC: production's resync entry point, DynamicDriveFrame::OnResync (called from the
+	// renderer's core segments), goes through the one LED resync policy VpResync::ApplyToLed:
+	// FULL (priority) -> OnSourceRestart; else TIMING -> ResetPeriodSmoothing; else nothing. The
+	// module is installed the way production installs it (DynamicDriveShared::PublishModule).
+	namespace LedResyncRig
+	{
+		constexpr uint64_t kPredictedSeq = 105;
+
+		// A compensate module behind a fake port, with a stored prediction and a smoothed period from
+		// two 24 fps frames, so a look-ahead restart and a period reset are both observable.
+		inline std::shared_ptr<LedDrive::LedDriveModule> PrimedModule()
+		{
+			auto projector = std::make_shared<FakeProjector>();
+			LedDrive::LedDriveConfig config;
+			config.enabled = true;
+			config.mode = LedDrive::Mode::Compensate;
+			config.cntrAssist = false;
+			LedDrive::ProjectorConfig port;
+			port.protocol = "barco_ascii";
+			auto module = std::make_shared<LedDrive::LedDriveModule>(port, config,
+				[projector] { return std::make_unique<FakePort>(projector); });
+			LedDrive::FrameStats prediction{};
+			prediction.apl = 50.0;
+			module->SubmitPrediction(kPredictedSeq, prediction);
+			module->BeginFrameAt(100, 1000.0, 24.0);
+			module->BeginFrameAt(101, 1041.7, 24.0);
+			return module;
+		}
+
+		inline bool HasPrediction(const LedDrive::LedDriveModule& module)
+		{
+			LedDrive::FrameStats out{};
+			return module.PredictionFor(kPredictedSeq, out);
+		}
+
+		// Records the policy's calls (the same table, without a module).
+		struct Recorder
+		{
+			int restarts = 0;
+			int periodResets = 0;
+			void OnSourceRestart(uint64_t, double) { ++restarts; }
+			void ResetPeriodSmoothing(double) { ++periodResets; }
+		};
+
+		inline VpIndicator::CounterMask MaskOf(bool full, bool timing)
+		{
+			const VpIndicator::CounterMask fullBit = full ? VpIndicator::Bit(VpIndicator::kFull) : 0u;
+			const VpIndicator::CounterMask timingBit = timing ? VpIndicator::Bit(VpIndicator::kTiming) : 0u;
+			return fullBit | timingBit;
+		}
+	}
+
+	TEST_CLASS(DynamicDriveOnResyncTests)
+	{
+	public:
+		TEST_METHOD(WithoutAModuleNothingIsAppliedForAnyCombination)
+		{
+			FrameFixture f;
+			Assert::IsNull(f.frame.Module().get());
+			Assert::IsFalse(f.frame.OnResync(false, false, 10, 24.0));
+			Assert::IsFalse(f.frame.OnResync(true, false, 10, 24.0), L"FULL without a module: false");
+			Assert::IsFalse(f.frame.OnResync(false, true, 10, 24.0), L"TIMING without a module: false");
+			Assert::IsFalse(f.frame.OnResync(true, true, 10, 24.0));
+			// A module published and then cleared: back to nothing, and the old module is not touched.
+			auto module = LedResyncRig::PrimedModule();
+			const uint64_t epoch = module->LookaheadEpoch();
+			const double period = module->FramePeriodMsForTest();
+			f.frame.PublishModule(module);
+			f.frame.Clear();
+			Assert::IsFalse(f.frame.OnResync(true, true, 11, 60.0));
+			Assert::AreEqual(epoch, module->LookaheadEpoch(), L"a cleared module is not restarted");
+			Assert::AreEqual(period, module->FramePeriodMsForTest(), 0.0, L"nor its period reset");
+			Assert::IsTrue(LedResyncRig::HasPrediction(*module));
+		}
+
+		TEST_METHOD(FullRestartsThePublishedModule)
+		{
+			FrameFixture f;
+			auto module = LedResyncRig::PrimedModule();
+			f.frame.PublishModule(module);
+			const uint64_t epoch = module->LookaheadEpoch();
+			Assert::IsTrue(LedResyncRig::HasPrediction(*module));
+			Assert::IsTrue(f.frame.OnResync(true, false, 102, 60.0));
+			Assert::AreEqual(epoch + 1, module->LookaheadEpoch(), L"look-ahead restarted once");
+			Assert::IsFalse(LedResyncRig::HasPrediction(*module), L"old predictions dropped on restart");
+			Assert::IsFalse(module->HaveStatsForTest(), L"gain held until the new source's first measurement");
+			Assert::AreEqual(50, module->PairedContrastForTest(), L"CNTR at its baseline");
+			Assert::AreEqual(1000.0 / 60.0, module->FramePeriodMsForTest(), 1e-9, L"period restarted at the new rate");
+		}
+
+		TEST_METHOD(FullAndTimingRestartsOnce)
+		{
+			FrameFixture f;
+			auto module = LedResyncRig::PrimedModule();
+			f.frame.PublishModule(module);
+			const uint64_t epoch = module->LookaheadEpoch();
+			Assert::IsTrue(f.frame.OnResync(true, true, 102, 50.0));
+			Assert::AreEqual(epoch + 1, module->LookaheadEpoch(), L"FULL|TIMING: one restart");
+			Assert::IsFalse(LedResyncRig::HasPrediction(*module));
+			Assert::AreEqual(20.0, module->FramePeriodMsForTest(), 1e-9);
+		}
+
+		TEST_METHOD(TimingResetsThePeriodAndKeepsTheLookahead)
+		{
+			FrameFixture f;
+			auto module = LedResyncRig::PrimedModule();
+			f.frame.PublishModule(module);
+			const uint64_t epoch = module->LookaheadEpoch();
+			Assert::IsTrue(f.frame.OnResync(false, true, 102, 50.0));
+			Assert::AreEqual(epoch, module->LookaheadEpoch(), L"TIMING does not restart the look-ahead");
+			Assert::IsTrue(LedResyncRig::HasPrediction(*module), L"predictions kept");
+			Assert::AreEqual(20.0, module->FramePeriodMsForTest(), 1e-9, L"period restarted at 50 fps");
+		}
+
+		TEST_METHOD(NeitherFullNorTimingLeavesTheModuleAlone)
+		{
+			FrameFixture f;
+			auto module = LedResyncRig::PrimedModule();
+			f.frame.PublishModule(module);
+			const uint64_t epoch = module->LookaheadEpoch();
+			const double period = module->FramePeriodMsForTest();
+			Assert::IsFalse(f.frame.OnResync(false, false, 102, 50.0));
+			Assert::AreEqual(epoch, module->LookaheadEpoch());
+			Assert::IsTrue(LedResyncRig::HasPrediction(*module));
+			Assert::AreEqual(period, module->FramePeriodMsForTest(), 0.0);
+		}
+
+		// One policy: for every (full, timing) the production entry point does what ApplyToLed decides,
+		// observed on the real module (Restart = look-ahead epoch advances; PeriodReset = epoch kept and
+		// the period re-seeded at the given rate; None = neither), and returns whether it acted.
+		TEST_METHOD(OnResyncMatchesApplyToLedForEveryCombination)
+		{
+			const double hz = 50.0;   // distinct from the primed 24 fps, so a period reset is visible
+			for (int combo = 0; combo < 4; ++combo)
+			{
+				const bool full = (combo & 1) != 0;
+				const bool timing = (combo & 2) != 0;
+				const std::wstring where = std::wstring(L" (full ") + (full ? L"1" : L"0") + L", timing " + (timing ? L"1" : L"0") + L")";
+				LedResyncRig::Recorder recorder;
+				const VpResync::ResyncAction act = VpResync::ApplyToLed(recorder, LedResyncRig::MaskOf(full, timing), 102, hz);
+
+				FrameFixture f;
+				auto module = LedResyncRig::PrimedModule();
+				f.frame.PublishModule(module);
+				const uint64_t epoch = module->LookaheadEpoch();
+				const double period = module->FramePeriodMsForTest();
+				Assert::IsTrue(std::abs(period - 1000.0 / hz) > 1e-6, (L"primed period differs from the reset one" + where).c_str());
+				const bool applied = f.frame.OnResync(full, timing, 102, hz);
+
+				Assert::AreEqual(act != VpResync::ResyncAction::None, applied, (L"OnResync's result" + where).c_str());
+				const bool restarted = module->LookaheadEpoch() != epoch;
+				Assert::AreEqual(act == VpResync::ResyncAction::Restart, restarted, (L"restart" + where).c_str());
+				const double expectedPeriod = act == VpResync::ResyncAction::None ? period : 1000.0 / hz;
+				Assert::AreEqual(expectedPeriod, module->FramePeriodMsForTest(), 1e-9, (L"period" + where).c_str());
 			}
 		}
 	};
