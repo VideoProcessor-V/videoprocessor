@@ -352,6 +352,9 @@ The hook has four parts.
    `#include <VP-V/modules/control/config/config_pages/VpvSection.h>` (the src root is on every project's include path, Directory.Build.targets).
 2. In `createShell()`, after the last `pages_->addWidget(...)`, add the page:
    ```cpp
+   // NOTE (updated 2026-12-05): this snippet shows the superseded in-page hook. Today the VP-V page is
+   // built in the detached VP-V dialog (editor/VpvEditorLifecycle.cpp, MountVpvEntry; Host::upstreamRoot
+   // is the dialog, not pages_), and nothing is added to Bill's navGroup or pages_.
    const int vpvPage = pages_->count();
    {
        Vpv::Host vpvHost;
