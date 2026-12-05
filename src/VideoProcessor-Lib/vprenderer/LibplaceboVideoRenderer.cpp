@@ -28045,5 +28045,4 @@ bool LibplaceboVideoRenderer::GetDolbyVisionLuminanceStatus(
 	status = m_impl->sourceLuminance;
 	return m_impl->sourceLuminanceObserved;
 }
-
 #include <VP-V/host/LvrHostThunk.inl> // VPV-HOOK

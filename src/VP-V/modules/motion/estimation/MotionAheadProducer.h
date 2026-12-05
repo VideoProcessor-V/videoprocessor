@@ -171,6 +171,9 @@ namespace MotionAhead
 		std::shared_ptr<VpMotion::P2Slot> Slot() const { return slot; }
 		using ComputeStampFn = std::function<bool(uint64_t toSeq, VpIndicator::Stamp& out)>;
 		void SetComputeStampSource(ComputeStampFn fn);
+		// MOA-4: the motion-validity epoch read at each pair's compute start (the P2 entry records it; 0 without a source).
+		using ComputeEpochFn = std::function<uint64_t()>;
+		void SetComputeEpochSource(ComputeEpochFn fn);
 		void Stop();
 		bool Running() const { return running.load(std::memory_order_acquire); }
 		// The engine opened and ran at least one pair (the depth decision's "engine").
@@ -182,7 +185,9 @@ namespace MotionAhead
 		// this frame follows a break the sequence does not show (a missed-capture gap,
 		// a film update, a pulldown lock change): no pair with the previous submission
 		// (MotionValidity step 1 F), so the store holds only valid pairs.
-		void Submit(uint64_t sequence, uint64_t generation, const VpvAnalysisLumaSource& luma, bool breakBefore = false);
+		// framesAhead (MOA-6): the frame's own place in the queue (0 = on screen now, 1 = next to be shown; -1 = unknown), see MotionAhead::DeadlineForFrame.
+		void Submit(uint64_t sequence, uint64_t generation, const VpvAnalysisLumaSource& luma, bool breakBefore = false,
+			int framesAhead = MotionAhead::kFramesAheadUnknown);
 		// The engine input size the de-judder searches at (its half size, or a
 		// quarter with the half-size inner matcher); 0 = the frame's half size.
 		void SetTargetSize(int w, int h) {
@@ -498,6 +503,7 @@ namespace MotionAhead
 			bool hinted = false;
 			bool hasComputeStamp = false;
 			VpIndicator::Stamp computeStamp{};
+			uint64_t computeEpoch = 0;   // MOA-4
 			std::shared_ptr<const std::vector<uint8_t>> lumaFrom, lumaTo; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
 			std::chrono::steady_clock::time_point submitTime{};
 			std::chrono::steady_clock::time_point workStartTime{};
@@ -520,6 +526,7 @@ namespace MotionAhead
 			double cameraMs = 0.0;                          // its wall ms (Stats::cameraPairMsSum)
 			bool hasComputeStamp = false;
 			VpIndicator::Stamp computeStamp{};
+			uint64_t computeEpoch = 0;   // MOA-4
 			std::chrono::steady_clock::time_point submitTime{};
 			std::chrono::steady_clock::time_point workStartTime{};
 			StageSample stage;
@@ -596,7 +603,8 @@ namespace MotionAhead
 		std::deque<Job> jobs;
 		OnDemand::Queue requests;           // W2-C5b, under mutex: taken after waiting `jobs` (core first, ProducerJobs.h)
 		RequestStats requestStats;          // under mutex
-		std::atomic<unsigned long long> p1ReadCount{ 0 }, p1OwnReadCount{ 0 }, p1ReleasedCount;   // LumaAtTarget (any caller, mutex may be held); folded into RequestStats by GetRequestStats
+		// LumaAtTarget (any caller, mutex may be held); folded into RequestStats by GetRequestStats
+		std::atomic<unsigned long long> p1ReadCount{ 0 }, p1OwnReadCount{ 0 }, p1ReleasedCount;
 		std::atomic<unsigned long long> p1MissSkippedCount;   // MOA-1 skip count, folded into RequestStats::p1MissSkipped
 		bool requestRunning = false;        // W2-C5b, under mutex: the worker is serving a request now
 		bool requestOwnsGeneration = false; // W2-C5b, worker only: a no-walk request set the slot's generation (no job since)
@@ -624,7 +632,8 @@ namespace MotionAhead
 		}
 		std::atomic<bool> generalRates{ true };
 		std::atomic<bool> hintsCamera{ false };   // camfix R1 (SetTemporalHints, Camera): owner 04:52, default OFF
-		std::atomic<bool> hintsOther{ true };     // camfix R1 (SetTemporalHints, Other): the everyday setting (default ON); governs the shared stream while the camera fit is inactive
+		// camfix R1 (SetTemporalHints, Other): the everyday setting (default ON); governs the shared stream while the camera fit is inactive
+		std::atomic<bool> hintsOther{ true };
 		std::atomic<bool> cameraConsumes{ false };   // the camera fit consumes the pair stream (VectorEngine, each update)
 		// P-NVOF-SPLIT camera session state: written by SetCameraConsumes / FailCameraSessionOpenForTest (any thread) and the worker.
 		mutable std::mutex cameraMutex;                                 // guards cameraState / cameraError
@@ -640,8 +649,11 @@ namespace MotionAhead
 		std::atomic<int> targetW{ 0 }, targetH{ 0 };
 		std::mutex p1Mutex;                                 // guards p1Source (set from the render thread, read by the worker)
 		std::shared_ptr<VpSkeleton::IP1Source> p1Source;
-		mutable std::mutex computeStampMutex;               // B6 M-2: held across computeStampFn call so SetComputeStampSource(nullptr) barriers in-flight worker calls on teardown
+		// B6 M-2: held across computeStampFn call so SetComputeStampSource(nullptr) barriers in-flight worker calls on teardown
+		mutable std::mutex computeStampMutex;
 		ComputeStampFn computeStampFn;
+		ComputeEpochFn computeEpochFn;   // guarded by computeStampMutex
+		uint64_t CaptureComputeEpoch() const;
 		bool CaptureComputeStamp(uint64_t toSeq, VpIndicator::Stamp& out) const;
 		std::vector<uint8_t> quarterBuffer;
 		std::string error;

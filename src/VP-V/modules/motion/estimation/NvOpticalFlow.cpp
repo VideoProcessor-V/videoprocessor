@@ -230,13 +230,23 @@ namespace NvOpticalFlow
 
 	void* Engine::Registered(ID3D11Texture2D* texture)
 	{
-		auto it = registered.find(texture);
+		// MOA-7: keyed by (pointer, texture generation). A different generation at a cached address is a recreated texture: the
+		// old registration names a dead resource, so it is unregistered and the new texture registered afresh.
+		const NvOpticalFlow::TextureKey key(texture, NvOpticalFlow::TextureGeneration(texture));
+		auto it = registered.find(key);
 		if (it != registered.end())
 			return it->second;
+		NV_OF_D3D11_API_FUNCTION_LIST* const f = List(functions);
+		for (auto stale = registered.lower_bound(NvOpticalFlow::TextureKey(texture, 0)); stale != registered.end() && stale->first.first == texture;)
+		{
+			f->nvOFUnregisterResourceD3D11(static_cast<NvOFGPUBufferHandle>(stale->second));
+			stale = registered.erase(stale);
+		}
 		NvOFGPUBufferHandle buffer = nullptr;
-		if (List(functions)->nvOFRegisterResourceD3D11(static_cast<NvOFHandle>(handle), texture, &buffer) != NV_OF_SUCCESS)
+		if (f->nvOFRegisterResourceD3D11(static_cast<NvOFHandle>(handle), texture, &buffer) != NV_OF_SUCCESS)
 			return nullptr;
-		registered[texture] = buffer;
+		++registrations;
+		registered[key] = buffer;
 		return buffer;
 	}
 

@@ -66,7 +66,7 @@ The tree mirrors `docs/design/slots.json`. The master component list is
 | Order | Module | Unit | Status | Folder |
 |---|---|---|---|---|
 | 85 | Shared grain split (`repair.grain_split`) | repair | draft | [repair/grain_split](repair/grain_split/README.md) |
-| 90 | Temporal detail (`repair.temporal_detail`) | repair | draft | [repair/temporal_detail](repair/temporal_detail/README.md) |
+| 90* | Temporal detail (`repair.temporal_detail`) (*MANIFEST label only: no slot in `PipelineSlots.h` yet, and 90 is the order of `repair.texture_restore`; TD's real order is assigned when it connects) | repair | draft | [repair/temporal_detail](repair/temporal_detail/README.md) |
 | 200 | Display mapping owner (`colour.display_mapping`) | colour | draft | [colour/display_mapping](colour/display_mapping/README.md) |
 | 940 | Skeleton activation + GPU memory (`control.skeleton`) | control | draft | [control/skeleton](control/skeleton/README.md) |
 | 945 | Renderer host seam (`control.renderer`) | control | draft | [control/renderer](control/renderer/README.md) |

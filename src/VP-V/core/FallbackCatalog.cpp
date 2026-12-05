@@ -33,6 +33,13 @@ namespace FallbackCatalog
 		return Engaged("retired setting value", "a removed choice in the saved settings runs as its default: " + sessionText);
 	}
 
+	Decision InvalidSettingValues(const std::string& sessionText)
+	{
+		if (sessionText.empty())
+			return Released("invalid setting value");
+		return Engaged("invalid setting value", "a saved value is not recognised, so the setting keeps its previous value: " + sessionText);
+	}
+
 	Decision SceneCutU7Unknown(bool persistent, const std::string& why)
 	{
 		const char* const id = "input.scene_cut_u7_unknown";
@@ -64,6 +71,14 @@ namespace FallbackCatalog
 			drop == DitherDrop::ShaderNotLoaded ? "the shader did not load" : "disabled by libplacebo";
 		return Engaged("dither", std::string("libplacebo dither; sigma-delta dropped: ") + why +
 			(detail.empty() ? std::string() : ": " + detail));
+	}
+
+	Decision OutputEncodingRepairDisabled(bool disabled)
+	{
+		const char* const id = "output.encoding_repair";
+		if (!disabled)
+			return Released(id);
+		return Engaged(id, "output encoding repair disabled by libplacebo");
 	}
 
 	Decision DitherVectorsMatcherField(bool recent)
@@ -107,6 +122,8 @@ namespace FallbackCatalog
 	{
 		if (!preserveRequested || clip == BtbWtwClip::None)
 			return Released("BTB/WTW");
+		if (clip == BtbWtwClip::Refused)
+			return Engaged("BTB/WTW", detail.empty() ? std::string("not kept") : "not kept: " + detail);
 		const char* why = clip == BtbWtwClip::HookFailed ? "clipped: the carry hook was disabled by libplacebo" :
 			clip == BtbWtwClip::FrameMixing ? "clipped: libplacebo's frame mix" :
 			"BTB clipped on mixed refreshes (libplacebo smooth motion; VP's motion engine keeps both)";
@@ -548,12 +565,6 @@ namespace FallbackCatalog
 		return ignored ? Engaged("appearance: L11 reference mode", "room light ignored: reference room (dim, no veil)") : Released("appearance: L11 reference mode");
 	}
 
-	Decision AmbientAdaptReplaced(bool replaced)
-	{
-		return replaced ? Engaged("ambient_adapt: replaced by appearance", "ambient_adapt is off while appearance is on (one owner of the room-light correction)")
-		                : Released("ambient_adapt: replaced by appearance");
-	}
-
 	Decision GammaBoostReplaced(bool replaced)
 	{
 		return replaced ? Engaged("gamma boost: replaced by appearance", "gamma_boost is not applied while appearance is on (one owner of the screen-brightness correction)")
@@ -631,6 +642,12 @@ namespace FallbackCatalog
 			(error.empty() ? std::string() : " (" + error + ")")) : Released("early upload");
 	}
 
+	Decision EarlyUploadReaderDetach(unsigned long long timeouts)
+	{
+		return timeouts > 0 ? Engaged("early upload reader detach",
+			"early upload: reader detach timed out (" + std::to_string(timeouts) + ")") : Released("early upload reader detach");
+	}
+
 	Decision EarlyUploadRenderUploads::Note(unsigned long long nowMs, bool isLate, bool isNoSlot, bool isWaited, unsigned long long windowMs)
 	{
 		if (!started)
@@ -672,10 +689,13 @@ namespace FallbackCatalog
 	{
 		// Statistics consumers unserved only because the pairs are deliberately off (optical flow off / motion_ahead_frames 0) are a
 		// setting, like OpticalFlowOff: named in Ctrl+I (UnservedText / StatusLine), not a Fallbacks entry. A producer fault stays one.
-		const unsigned u = demand.unserved & ~(demand.pairsDeliberatelyOff ? demand.noPairs : 0u);
+		// CFA-2: reuse-only consumers waiting for a vector user are the designed idle state (Ctrl+I status line), never an entry.
+		const unsigned u = demand.unserved & ~demand.reuseOnly & ~(demand.pairsDeliberatelyOff ? demand.noPairs : 0u);
 		if (u == 0)
 			return Released("vector_engine");
-		return Engaged("vector_engine", VectorDemand::UnservedText(demand));
+		VectorDemand::Decision failing = demand;
+		failing.unserved = demand.unserved & ~demand.reuseOnly;   // the idle reuse consumers are named by the status line only
+		return Engaged("vector_engine", VectorDemand::UnservedText(failing));
 	}
 
 	Decision VectorEngineProducer(bool sizeSkipSustained)
@@ -1000,6 +1020,13 @@ namespace FallbackCatalog
 		return Engaged("rate assumed", reason);
 	}
 
+	Decision TemporalDetailNotWired(bool settingOn)
+	{
+		if (!settingOn)
+			return Released("repair.temporal_detail.unwired");
+		return Engaged("repair.temporal_detail.unwired", "temporal detail: not wired in this build");
+	}
+
 	Decision GrainSepRepeatGateOff(bool keyOff, int offered, int judged)
 	{
 		if (keyOff)
@@ -1030,9 +1057,9 @@ namespace FallbackCatalog
 		return Engaged(id, (e ? std::string(e->text) : std::string("reduced form")) + ": " + why);
 	}
 
-	Decision AmbientAdaptLedShadowCapSaved(bool stale)
+	Decision LedShadowCapNoRoomLight(bool noReading)
 	{
-		return stale ? Engaged("room-light: LED shadow cap", "room-light: LED shadow cap uses saved ambient_adapt (off) while ambient_adapt is given back") : Released("room-light: LED shadow cap");
+		return noReading ? Engaged("room-light: LED shadow cap", "LED shadow cap: no room light reading, no ambient raise") : Released("room-light: LED shadow cap");
 	}
 
 	Decision PairGlobalUnavailable(bool unavailable, const std::string& detail)
@@ -1102,7 +1129,6 @@ namespace FallbackCatalog
 	std::vector<std::string> AllIds()
 	{
 		static const char* const kIds[] = {
-			"ambient_adapt: replaced by appearance",
 			"analysis_lane",
 			"analysis_lane_determinism",
 			"analysis_seal_lag_zero",
@@ -1110,6 +1136,7 @@ namespace FallbackCatalog
 			"appearance: calibration LUT",
 			"appearance: L11 reference mode",
 			"appearance: output transfer",
+			"bill settings replaced",
 			"BTB/WTW",
 			"calibration LUT",
 			"calibration LUT: display mapping",
@@ -1135,11 +1162,14 @@ namespace FallbackCatalog
 			"DV display mapping: container",
 			"early upload",
 			"early upload frames",
+			"early upload reader detach",
 			"gamma boost: replaced by appearance",
 			"geometry",
 			"grain_sep.repeat_gate_off",
+			"invalid setting value",
 			"input.hdr_veto_cut_law",
 			"input.hdr_veto_unsupported",
+			"input.scene_cut_u7_unknown",
 			"motion",
 			"motion ahead P1",
 			"motion consumers",
@@ -1151,6 +1181,7 @@ namespace FallbackCatalog
 			"motion_field_ahead",
 			"motion_lookahead_capped",
 			"native readback",
+			"native RGB CPU conversion",
 			"nvof camera session",
 			"nvof sessions",
 			"nvof temporal hints",
@@ -1158,9 +1189,11 @@ namespace FallbackCatalog
 			"output range",
 			"output request",
 			"output scaling",
+			"output.encoding_repair",
 			"presentation",
 			"re-base",
 			"refresh rate",
+			"repair.temporal_detail.unwired",
 			"resync_seal",
 			"resync_storm",
 			"retired setting value",

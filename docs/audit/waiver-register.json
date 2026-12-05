@@ -5656,6 +5656,33 @@
    "finding": "see waiver-grants/WAIVER-P3-INA1-DVRESYNC-ADAPTER.md (Basis)",
    "grant_record": "waiver-grants/WAIVER-P3-INA1-DVRESYNC-ADAPTER.md",
    "status": "granted"
+  },
+  {
+   "id": "WAIVER-P3-TRAIN2-TESTS-BATCH1",
+   "grantor": "coordinator",
+   "date": "2026-12-05",
+   "reason": "Train-2 test edits judged by the independent train reviewer and the coordinator: SOAK-DET C-T6 deletion, P6-CATALOG expectations, P-CAMERA-ACQUIRE ExternalView count, P-MOTION PORT2 key lists, P6-HARNESS run_chain_gate tightening. Condition: stale ExternalView wording fixed before landing.",
+   "finding": "see waiver-grants/WAIVER-P3-TRAIN2-TESTS-BATCH1.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-P3-TRAIN2-TESTS-BATCH1.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-P3-A6-DEBANDYIELD",
+   "grantor": "coordinator",
+   "date": "2026-12-05",
+   "reason": "X4 A-6 deletes the source-scraping DebandYieldTests::HostCallsTheYieldProducer...; backed by the real-host GpuHardware test 0b2263c2e (aboard as 9192c13dd) that fails when RefreshDebandYield moves after the grain block.",
+   "finding": "see waiver-grants/WAIVER-P3-A6-DEBANDYIELD.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-P3-A6-DEBANDYIELD.md",
+   "status": "granted"
+  },
+  {
+   "id": "WAIVER-P3-CFB-LAT-TESTS",
+   "grantor": "coordinator",
+   "date": "2026-12-05",
+   "reason": "CFB-LAT: two existing VP-V Config test expectations follow the owner's 12-05 latency decision (VP-V delay standard derived from DelayBudget; Original keeps Bill's); stricter asserts, no bar loosened.",
+   "finding": "see waiver-grants/WAIVER-P3-CFB-LAT-TESTS.md (Basis)",
+   "grant_record": "waiver-grants/WAIVER-P3-CFB-LAT-TESTS.md",
+   "status": "granted"
   }
  ]
 }

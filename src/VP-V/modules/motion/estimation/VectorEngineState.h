@@ -143,9 +143,10 @@ namespace VpMotion
 		// was found and refused.
 		MotionAhead::FlowPtr FindCurrent(uint64_t from, uint64_t to, bool* stale = nullptr) const
 		{
-			uint64_t pairGeneration = 0;
-			MotionAhead::FlowPtr flow = P2().Find(from, to, pairGeneration);
-			const bool refused = flow && !motionValidity.PairGenerationCurrent(pairGeneration);
+			uint64_t pairGeneration = 0, computeEpoch = 0;
+			MotionAhead::FlowPtr flow = P2().Find(from, to, pairGeneration, computeEpoch);
+			// MOA-4: and only when no setting / source / mix / re-base move happened since the pair's compute start.
+			const bool refused = flow && (!motionValidity.PairGenerationCurrent(pairGeneration) || !motionValidity.PairEpochCurrent(computeEpoch));
 			if (stale)
 				*stale = refused;
 			return refused ? MotionAhead::FlowPtr() : flow;
@@ -156,6 +157,7 @@ namespace VpMotion
 		// Why the look-ahead producer is not there, for the no-pair cause (render thread, set by PlanProducer): the motion_ahead_frames
 		// setting, the low-latency path and the producer's real start error.
 		int motionAheadSetting = -1;           // -1 = not planned yet
+		double motionSourcePeriodMs = 0.0;     // MOA-8: the measured source frame period (PlanProducer), 0 = unknown: sustain thresholds are times at it
 		bool motionLowLatencyNoVectors = false;
 		// W2-C1 (H3Idle): the idle warm-up's last logged transient skip reason (logged once per change; cleared after a warm-up runs).
 		const char* motionWarmSkipLogged = nullptr;

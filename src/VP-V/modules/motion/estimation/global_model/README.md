@@ -352,6 +352,15 @@ mean Huber cost before / after on the same pixels and sigma, correction in sourc
   pairs skipped late" and the Fallbacks decisions `camera.photometric.not_running`, `.gpu_failed`, `.gpu_late`.
 - Determinism: single thread, fixed order, double accumulation, no clocks; the scratch buffers are cost only. Byte-equal
   repeat runs are a test.
+- Grain pre-filter (switch-free, hypothesis R3-GRAIN, unverified): both luma planes are smoothed once per call with the fixed
+  binomial 3x3 kernel ([1 2 1]/4 on each axis, edge-clamped) before anything is differentiated. The candidate gradient magnitudes,
+  the template values and gradients (GX / GY) come from the filtered A, and the residual loop samples the filtered B (bilinear
+  and bicubic). [1 2 1]/4 is the smallest binomial (Gaussian) smoother; on white grain it cuts the gradient-noise variance by
+  the squared-coefficient sum, 3/8 per axis, while a smooth structure's gradient is kept to first order; no tuned constant.
+  Reason: in heavy grain the strongest raw gradients are grain, independent between the two frames, so the selected pixels
+  carry no motion (errors in variables). The filter keeps the exact integer weight sum (16 x the filtered code, exact in
+  float; code scale k / 16), so CPU (`BinomialFilter16`) and GPU (`CSPre`, `kPreHlsl`, run first in `Submit`) are bit-equal.
+  `minGradientCodes`, `targetPixels`, Huber, the verdict and every status rule are unchanged.
 - Cost (CPU, laptop, `PhotometricRefineTests::CostLine`, median of 5): see the TRX `cost ...` lines; recorded in the
   commit and the lane hand-back.
 - GPU form (doc 103 s5 R3-GPU stage 1; doc 91 section D and its line 99 apply as stated above, nothing new decided here):

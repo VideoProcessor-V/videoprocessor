@@ -297,8 +297,9 @@ namespace OutputSegmentsGpuTestsNs
 	};
 
 	// S4-L3: CalibrationLutStage::Hook runs cleanly on D3D11 WARP (TestDeviceParams) and belongs in
-	// Category=GpuWarp (outside the OutputSegmentsGpu* GpuHardware classPrefix in test-categories.json)
-	// so WARP verification runs always execute CalibrationLutStage::Hook::Apply.
+	// Category=GpuWarp, so WARP verification runs always execute CalibrationLutStage::Hook::Apply. The lane comes from
+	// the method's own Category attribute: tools/test-categories.json has no OutputSegmentsGpu* entry (its entry kinds
+	// are class, method and methodPrefix; the classPrefix kind this comment once cited no longer exists - S05 N9).
 	TEST_CLASS(CalibrationLutStageWarpTests)
 	{
 	public:

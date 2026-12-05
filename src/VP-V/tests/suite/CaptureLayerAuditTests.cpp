@@ -13,13 +13,86 @@
 #include <DisplayMode.h>
 #include <VideoFrameEncoding.h>
 
+#include <algorithm>
 #include <cmath>
+#include <fstream>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+// P-LOST A11 (owner Q1 a, tripwire): Bill's EOTF policy filters reserved DeckLink EOTF values before
+// TranslateEOTF. Source scan of Bill's capture device; no edit to Bill's file.
+namespace CaptureLayerAuditEotfScan
+{
+	std::string RepoRoot()
+	{
+		std::string path = __FILE__;
+		std::replace(path.begin(), path.end(), '/', '\');
+		path.resize(path.rfind("\src\\") + 1);
+		return path;
+	}
+
+	std::string ReadSource(const std::string& relative)
+	{
+		std::ifstream file(RepoRoot() + relative, std::ios::binary);
+		return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+	}
+
+	// Code lines (// comments removed) of the text.
+	std::vector<std::string> CodeLines(const std::string& text)
+	{
+		std::vector<std::string> lines;
+		size_t begin = 0;
+		while (begin < text.size())
+		{
+			size_t end = text.find('\n', begin);
+			if (end == std::string::npos)
+				end = text.size();
+			std::string line = text.substr(begin, end - begin);
+			begin = end + 1;
+			const size_t comment = line.find("//");
+			if (comment != std::string::npos)
+				line.resize(comment);
+			lines.push_back(line);
+		}
+		return lines;
+	}
+
+	// Empty when every TranslateEOTF( call reads m_videoEotf and every m_videoEotf assignment takes
+	// BlackMagicDeckLinkEotfPolicy::Observe(...).next.acceptedValue (or the reset to BMD_EOTF_INVALID);
+	// else the first offending line.
+	std::string EotfViolation(const std::string& text, size_t& translateCalls, size_t& policyAssignments)
+	{
+		translateCalls = 0;
+		policyAssignments = 0;
+		const std::vector<std::string> lines = CodeLines(text);
+		bool observed = false;
+		for (const std::string& line : lines)
+		{
+			if (line.find("BlackMagicDeckLinkEotfPolicy::Observe(") != std::string::npos)
+				observed = true;
+			if (line.find("TranslateEOTF(") != std::string::npos)
+			{
+				++translateCalls;
+				if (line.find("TranslateEOTF(m_videoEotf)") == std::string::npos)
+					return line;
+			}
+			const size_t at = line.find("m_videoEotf =");
+			if (at == std::string::npos || line.find("m_videoEotf ==") != std::string::npos)
+				continue;
+			if (line.find("m_videoEotf = BMD_EOTF_INVALID;") != std::string::npos)
+				continue;
+			if (!observed || line.find(".next.acceptedValue;") == std::string::npos)
+				return line;
+			++policyAssignments;
+		}
+		return std::string();
+	}
+}
 
 // Audit 2026-10-16 (capture-card readiness): CPU checks for the capture-layer
 // fixes - DeckLink mode table rates (DCI 29.97 = 30000/1001, DCI 60 present),
@@ -315,6 +388,35 @@ namespace VideoProcessorTest
 			MagewellBackend::SetOriginalPathway(false);
 			Assert::IsTrue(MagewellBackend::IsFaultRecoveryDisabled(),
 				L"VP-V pathway honors explicit fault-recovery disable flag");
+		}
+
+		// P-LOST A11 tripwire: the only TranslateEOTF( call in Bill's DeckLink capture device reads
+		// m_videoEotf, which takes values only from BlackMagicDeckLinkEotfPolicy::Observe (reserved
+		// EOTF 4-7 never reach TranslateEOTF, which throws for them).
+		TEST_METHOD(DeckLinkReservedEotfIsFilteredBeforeTranslate)
+		{
+			using namespace CaptureLayerAuditEotfScan;
+			const std::string text = ReadSource("src\VideoProcessor-Lib\blackmagic_decklink\BlackMagicDeckLinkCaptureDevice.cpp");
+			Assert::IsFalse(text.empty(), L"BlackMagicDeckLinkCaptureDevice.cpp is readable from the repository root");
+			size_t calls = 0;
+			size_t assignments = 0;
+			const std::string violation = EotfViolation(text, calls, assignments);
+			Assert::IsTrue(violation.empty(), std::wstring(violation.begin(), violation.end()).c_str());
+			Assert::AreEqual(size_t{ 1 }, calls, L"exactly one TranslateEOTF( call");
+			Assert::AreEqual(size_t{ 1 }, assignments, L"m_videoEotf is assigned from the policy once");
+
+			// Negative control: a doctored copy with a direct assignment of the raw metadata value.
+			std::string doctored = text;
+			const size_t at = doctored.find("m_videoEotf = eotf.next.acceptedValue;");
+			Assert::IsTrue(at != std::string::npos);
+			doctored.replace(at, std::string("m_videoEotf = eotf.next.acceptedValue;").size(), "m_videoEotf = intValue;");
+			Assert::IsFalse(EotfViolation(doctored, calls, assignments).empty(), L"a direct assignment is caught");
+			// Negative control: a second call that translates the raw value.
+			const std::string raw = "\t\tvideoState->eotf = TranslateEOTF(intValue);\n";
+			Assert::IsFalse(EotfViolation(raw, calls, assignments).empty(), L"a raw TranslateEOTF call is caught");
+			// Contrast: the reset to BMD_EOTF_INVALID and a comparison are not assignments from the card.
+			const std::string reset = "\tm_videoEotf = BMD_EOTF_INVALID;\n\tif (m_videoEotf == BMD_EOTF_INVALID) {}\n";
+			Assert::IsTrue(EotfViolation(reset, calls, assignments).empty());
 		}
 	};
 }

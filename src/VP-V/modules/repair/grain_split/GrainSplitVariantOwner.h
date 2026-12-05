@@ -100,20 +100,6 @@ namespace GrainSplit
 			return k;
 		}
 
-		// The rect a key asks for (zeros = the full plane), clamped into the plane; the single place a Fill reads it.
-		inline ActiveRect RectOfKey(const VpSkeleton::VariantKey& k, int pw, int ph)
-		{
-			ActiveRect r;
-			if (!k.HasCrop() || pw <= 0 || ph <= 0)
-				return r;
-			const int x0 = (std::max)(0, (std::min)(pw - 1, static_cast<int>(k.cropX)));
-			const int y0 = (std::max)(0, (std::min)(ph - 1, static_cast<int>(k.cropY)));
-			const int x1 = (std::max)(x0 + 1, (std::min)(pw, static_cast<int>(k.cropX + k.cropW)));
-			const int y1 = (std::max)(y0 + 1, (std::min)(ph, static_cast<int>(k.cropY + k.cropH)));
-			r.x0 = x0; r.y0 = y0; r.x1 = x1; r.y1 = y1;
-			return IsFull(r, pw, ph) ? ActiveRect{} : r;
-		}
-
 		// The variant key of a chroma split (kP10cGrainSplitChroma) for chroma plane `plane` (1 = Cb, 2 = Cr; any other value
 		// is rejected visibly by ChromaReserveFor / FillChroma). Negative values map to 255 so they never wrap into 1 or 2.
 		inline VpSkeleton::VariantKey ChromaVariantFor(int plane, int w, int h, double scale, int colorDepth,
@@ -299,6 +285,8 @@ namespace GrainSplit
 				const Vpv::Capture::SourcePlaneSet* facts = Vpv::Capture::SourcePlanes::FactsOf(src);
 				if (!src.Ok() || facts == nullptr || src.gpu.resource == nullptr)
 					return Decline(out, "grain split variant: no source plane for the frame (P13: " + memo.LastCause(VpSkeleton::kP13SourceRing) + ")");
+				if (facts->rgb)
+					return Decline(out, "grain split variant: RGB source has no luma plane");
 				const pl_tex plane = static_cast<pl_tex>(src.gpu.resource);
 				if (static_cast<uint32_t>(plane->params.w) != v.width || static_cast<uint32_t>(plane->params.h) != v.height)
 					return Decline(out, "grain split variant: the source plane is not the requested size");
