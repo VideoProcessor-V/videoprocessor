@@ -147,9 +147,10 @@ void VpvHostAccess::ImplState::ReportRenderErrors()
     {
         DebugLog::Log("libplacebo output encoding repair was disabled by libplacebo (the hook failed); "
             "the output encoding is not applied");
-        EngageFallback("output encoding repair",
-            "libplacebo disabled the repair hook: output range / encoding may be wrong after PRE_OUTPUT hooks");
     }
+    // SCO-O-1: the latch stops Needed() re-inserting the repair; the entry is visible in every API build.
+    outputFinish.NoteRepairErrors(hookErrors);
+    SyncFallback(FallbackCatalog::OutputEncodingRepairDisabled(outputFinish.RepairLatch().Disabled()));
     if (outputFinish.NoteDisabledHooks(hookErrors.disabled_hooks, hookErrors.num_disabled_hooks))
         SyncFallback(FallbackCatalog::OcclusionMaskDisabled(true));
     // output.calibration_lut (VP stage, R1): a disabled or failing hook reverts to libplacebo's

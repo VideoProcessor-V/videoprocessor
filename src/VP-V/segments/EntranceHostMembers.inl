@@ -238,7 +238,8 @@ bool VpvHostAccess::ImplFn::RenderCrossfadeMix(
 		// VPV-FALLBACK crossfade-output-repair: OutputEncodingRepair::Needed query; disabled/failed hooks surface via ReportRenderErrors() and crossfadeMixer.Failures()
 		const pl_render_errors errors = pl_renderer_get_errors(self.renderer);
 		if (std::find(mixed.begin(), mixed.end(), self.outputEncodingRepair.Get()) == mixed.end() &&
-			OutputEncodingRepair::Needed(mixed, &errors, destination.lut ? destination.lut_type : PL_LUT_UNKNOWN))
+			OutputEncodingRepair::Needed(mixed, &errors, destination.lut ? destination.lut_type : PL_LUT_UNKNOWN,
+				&self.outputFinish.RepairLatch()))
 		{
 			self.outputEncodingRepair.SetTarget(destination.repr);
 			mixed.insert(mixed.begin(), self.outputEncodingRepair.Get());

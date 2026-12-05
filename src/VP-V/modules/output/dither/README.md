@@ -59,7 +59,12 @@ Chain tests:
 
 ## Known issues / open items
 
-- (none yet)
+- `OutputEncodingRepair` (SCO-O-1) works around a libplacebo 7.360.1 bug and is compiled out by `PL_API_VER >= 377`
+  (the VP-V fork at API 388 applies the output encoding after PRE_OUTPUT hooks itself, so `Needed()` is false there).
+  It is kept for any API < 377 build. In every API build `OutputEncodingRepair::DisabledBy(errors)` and
+  `DisableLatch` are compiled: once libplacebo disables the repair hook (signature 0x56504F5554524550), the latch
+  stops `Needed()` re-inserting it and the "Fallbacks engaged" entry `output.encoding_repair` ("output encoding
+  repair disabled by libplacebo") is shown. The latch is reset when the output segment releases its GPU.
 
 ## How the code works
 

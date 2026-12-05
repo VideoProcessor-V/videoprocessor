@@ -66,6 +66,14 @@ namespace FallbackCatalog
 			(detail.empty() ? std::string() : ": " + detail));
 	}
 
+	Decision OutputEncodingRepairDisabled(bool disabled)
+	{
+		const char* const id = "output.encoding_repair";
+		if (!disabled)
+			return Released(id);
+		return Engaged(id, "output encoding repair disabled by libplacebo");
+	}
+
 	Decision DitherVectorsMatcherField(bool recent)
 	{
 		if (!recent)
@@ -1147,6 +1155,7 @@ namespace FallbackCatalog
 			"output range",
 			"output request",
 			"output scaling",
+			"output.encoding_repair",
 			"presentation",
 			"re-base",
 			"refresh rate",

@@ -414,7 +414,8 @@ VpRepeatReuse::VpContext VpvHostAccess::ImplState::RepeatReuseContext(
 		sourceRebase.Kernel(),
 		DisplayLutSignature(),
 		fallbacks.Heading(),
-		pipelineSlots
+		pipelineSlots,
+		&outputFinish.RepairLatch()
 	};
 	return Vpv::PresentationHost::BuildRepeatReuseContext(h, image, target);
 }
@@ -1108,7 +1109,8 @@ namespace VpvLvrHelpers
 			i.dejudderNextTextures,
 			i.dejudderAhead,
 			i.renderAheadBudgetCredit,
-			&calls
+			&calls,
+			&i.outputFinish.RepairLatch()
 		};
 		return Vpv::Dejudder::PresentExtras(host, i.dejudderExtras, f);
 	}
