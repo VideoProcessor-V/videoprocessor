@@ -16,6 +16,7 @@
 #include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/source_analysis/regions/EdgeMapFill.h>
+#include <VP-V/modules/input/source_analysis/regions/P11CropFill.h>
 #include <VP-V/modules/repair/deband/VpDebander.h>
 #include <VP-V/modules/repair/grain_split/BandMemo.h>
 #include <VP-V/modules/repair/grain_split/BandMemoFill.h>
@@ -300,6 +301,12 @@ namespace VideoProcessorTest
 				d.height = kH;
 				Register(VpSkeleton::kBandMemo, GB::kBandMemoUnit, GB::MakeBandMemoOwnerFill(GB::BandMemoReserveBytes(d), band));
 			}
+			// CF-D A: the debander's split needs the shared P11 too (no private tensor); the production owner serves the crop variants
+			// and the full-plane sized key from this side's P13.
+			void ServeP11()
+			{
+				Register(VpSkeleton::kP11RegionBlockStats, R::kP11CropUnit, R::MakeP11CropOwnerFill());
+			}
 			void ServeP10(int w = kW, int h = kH)
 			{
 				Assert::IsTrue(p10.Register(*memo, w, h) == Reg::Registered, L"P10 variant owner registered");
@@ -424,8 +431,8 @@ namespace VideoProcessorTest
 					++asks[id];
 					if (!answer || sentinel == nullptr)
 						return VpSkeleton::LaneSlotSource::State::Absent;
-					out->gpu.resource = sentinel;
-					out->gpu.view = sentinel;
+					out->gpu.resource = const_cast<void*>(static_cast<const void*>(sentinel));   // pl_tex is const (C2440 without it)
+					out->gpu.view = out->gpu.resource;
 					out->gpu.width = static_cast<uint32_t>(sentinel->params.w);
 					out->gpu.height = static_cast<uint32_t>(sentinel->params.h);
 					return VpSkeleton::LaneSlotSource::State::Present;
