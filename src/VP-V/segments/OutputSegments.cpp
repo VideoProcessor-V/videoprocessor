@@ -1179,6 +1179,20 @@ namespace OutputSegments
 		return true;
 	}
 
+	bool OutputFinishSegment::NoteRepairDisabled(const uint64_t* signatures, int count)
+	{
+		if (repairDisabled || !signatures || count <= 0)
+			return false;
+		const uint64_t repairSignature = repair.Get()->signature;
+		for (int i = 0; i < count; ++i)
+			if (signatures[i] == repairSignature)
+			{
+				repairDisabled = true;
+				return true;
+			}
+		return false;
+	}
+
 	bool OutputFinishSegment::NoteDisabledHooks(const uint64_t* signatures, int count)
 	{
 		if (maskDisabled || !signatures || count <= 0)
