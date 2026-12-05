@@ -317,7 +317,7 @@ namespace SourceIdentity
 				ws.bitRev.assign(n, 0u);
 				VpCore::Radix2Fft::BuildBitReverse(n, ws.bitRev.data());
 
-				// SID fix M4: per-stage twiddles of the shared U27 unit (core/Radix2Fft.h), n - 1 entries.
+				// SID fix M4: per-stage twiddles of the shared U28 unit (core/Radix2Fft.h), n - 1 entries.
 				ws.twRe.assign(n - 1, 0.0);
 				ws.twIm.assign(n - 1, 0.0);
 				VpCore::Radix2Fft::BuildStageTwiddles(n, ws.twRe.data(), ws.twIm.data());
@@ -481,7 +481,7 @@ namespace SourceIdentity
 					for (int segIdx = 0; segIdx < segsPerLine; ++segIdx)
 					{
 						const int segStart = ws.preparedSegStarts[static_cast<size_t>(segIdx)];
-						// Review M5: the shared U27 segment transform (core/Radix2Fft.h).
+						// Review M5: the shared U28 segment transform (core/Radix2Fft.h).
 						VpCore::Radix2Fft::WindowedSegmentSpectrum(line + segStart, fftN, ws.taperWin.data(), static_cast<size_t>(ws.fftN),
 							ws.bitRev.data(), ws.twRe.data(), ws.twIm.data(), ws.re.data(), ws.im.data());
 
@@ -696,7 +696,7 @@ namespace SourceIdentity
 						int coveredEnd = margin;
 						for (int segStart = 0; ; )
 						{
-							// Review M5: the shared U27 segment transform (core/Radix2Fft.h).
+							// Review M5: the shared U28 segment transform (core/Radix2Fft.h).
 							VpCore::Radix2Fft::WindowedSegmentSpectrum(line + segStart, fftN, ws.taperWin.data(), static_cast<size_t>(ws.fftN),
 								ws.bitRev.data(), ws.twRe.data(), ws.twIm.data(), ws.re.data(), ws.im.data());
 							for (size_t k = 0; k < nFft; ++k)
