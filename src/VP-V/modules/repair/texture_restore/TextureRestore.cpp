@@ -5,6 +5,7 @@
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/lib/GeneralRateLog.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
+#include <VP-V/modules/input/source_analysis/regions/P11CropFill.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/repair/grain_split/BandMemo.h>
 #include <VP-V/modules/repair/grain_split/GrainNode.h>
@@ -709,6 +710,23 @@ if (p.x < sz.x && p.y < sz.y) {
 				return false;
 			}
 			pin = params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, params.sequence, VpSkeleton::AcquireForm::Gpu);
+			// CF-D A: no lane slot answered the default key (analysis_lane off): the owner's SIZED full-plane key, the compute the debander
+			// and the detail pulse share (one per (frame, key)). A decline keeps the visible reason of the default key below.
+			GrainSplit::Gpu::ActiveRect fullRect;
+			fullRect.x1 = w;
+			fullRect.y1 = h;
+			bool fullOwner = false;
+			if (!pin.Ok() || !pin.gpu.Valid())
+			{
+				VpSkeleton::AcquireResult sized = params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, params.sequence,
+					VpSkeleton::AcquireForm::Gpu, Vpv::Regions::P11VariantFor(w, h));
+				const Vpv::Regions::P11CropProduct* sp = Vpv::Regions::P11CropOf(sized);
+				if (sp != nullptr && Vpv::Regions::P11CropMatches(*sp, fullRect))
+				{
+					pin = std::move(sized);
+					fullOwner = true;
+				}
+			}
 			if (!pin.Ok() || !pin.gpu.Valid())
 			{
 				why = std::string("P11 unavailable (") + VpSkeleton::Token(pin.cause) + ")";
@@ -717,7 +735,20 @@ if (p.x < sz.x && p.y < sz.y) {
 			}
 			const int p11B = RegionEvidence::BlockSizeFor(h);
 			const RegionEvidence::Grid g = RegionEvidence::MakeGrid(w, h, p11B);
-			VpLaneProducts::P11BandTextures bt = VpLaneProducts::ExtractP11BandTextures(pin);
+			VpLaneProducts::P11BandTextures bt;
+			if (fullOwner)
+			{
+				const Vpv::Regions::P11CropProduct* fp = Vpv::Regions::P11CropOf(pin);
+				if (fp->block != p11B || !fp->bands)
+				{
+					why = "P11 full-plane product has another block size or no grain-split bands (" + fp->note + ")";
+					pin = VpSkeleton::AcquireResult();
+					return false;
+				}
+				bt = Vpv::Regions::BandTexturesOf(*fp);
+			}
+			else
+				bt = VpLaneProducts::ExtractP11BandTextures(pin);
 			if (bt.s2 == nullptr || bt.s2->params.w != g.gw || bt.s2->params.h != g.gh)
 			{
 				why = "P11 re_s2 missing or grid mismatch";
