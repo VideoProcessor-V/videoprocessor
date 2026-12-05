@@ -27,6 +27,7 @@
 
 #include "ChainEstimatorFixtures.h"
 #include "GeometryFixtures.h"
+#include "SidStageTestSupport.h"
 #include "W1DescaleRef.h"
 
 #include <VP-V/modules/input/source_analysis/SourceResolutionDetector.h>
@@ -423,6 +424,39 @@ namespace Tests
 			return c;
 		}
 
+		// One 4K axis observation of `verify` at `tSec` in `shot` (floor 0.29 = the step-1 rounding floor, probe ran).
+		inline C::AxisObservation MakeUhdAxisObservation(const C::VerifyResult* verify, int axisLen, uint32_t shot, int64_t tSec)
+		{
+			C::AxisObservation o;
+			o.verify = verify;
+			o.axisLen = axisLen;
+			o.floorCodes = 0.29;
+			o.probeRan = true;
+			o.shotId = shot;
+			o.timeUs = tSec * 1000000;
+			o.rasterW = kUhdW;
+			o.rasterH = kUhdH;
+			return o;
+		}
+
+		// Pre-step evidence used by the VoidBefore checks: 3 shots x 4 evaluations (t = 0 .. 11 s) of a strongly dipping 960x540
+		// candidate on both axes, enough to cross c1 (the caller asserts it).
+		inline void FeedThreeShotsOf960x540(C::ChainEvidence& ev, const C::VerifyResult& vx, const C::VerifyResult& vy)
+		{
+			C::EvidenceUpdate u;
+			int64_t tSec = 0;
+			for (uint32_t shot = 1; shot <= 3; ++shot)
+			{
+				for (int k = 0; k < 4; ++k, ++tSec)
+				{
+					const C::AxisObservation ox = MakeUhdAxisObservation(&vx, kUhdW, shot, tSec);
+					const C::AxisObservation oy = MakeUhdAxisObservation(&vy, kUhdH, shot, tSec);
+					ev.Submit(0, ox, u);
+					ev.Submit(1, oy, u);
+				}
+			}
+		}
+
 		// A1 (P6-SID-GATE): bar for a ReleasedDetailAbove release, derived from the setting it tests. The joint latch releases once
 		// detail_above has been sustained for detailAboveDebounceSec (ChainJointLatch.h M1); with evaluations every stepSec the release
 		// lands on the first evaluation at or after that, so it is bounded by debounce + one cadence step (3.0 + 1.5 = 4.5 s by default).
@@ -436,6 +470,118 @@ namespace Tests
 		inline int DetailAboveReleaseLoopSteps(double barSec, double stepSec)
 		{
 			return static_cast<int>(std::ceil(barSec / stepSec)) + 2;
+		}
+
+		// ---- A14 (LS-IN-SIDT1): the classical-tracker rig that tests 19 (NewHigh1...) and 21 (CarbonHigh1...) carried as verbatim
+		//      copies (band-frame lambda, Shot 1 tracker lock, crisp latch loop, native 4K release control). Same values, same asserts.
+		namespace SR = SourceResolution;
+		namespace SRM = SourceResolutionMonitor;
+
+		// A FrameReading with flat power `belowPow` below bin 64 and `abovePow` from bin 64 (of 129) on both axes, 8 informative tiles,
+		// the 10-bit uniform quantisation floor (-7.1 dec ~ 7.943e-8).
+		inline SR::FrameReading MakeBandFrame(double ratioVal, double belowPow, double abovePow, double contrastVal, double meanVal, double sigVal)
+		{
+			SR::FrameReading fr;
+			fr.informativeTiles = 8;
+			fr.ratio = ratioVal;
+			fr.ratioH = ratioVal;
+			fr.ratioV = ratioVal;
+			fr.contrast = contrastVal;
+			fr.quantisationFloor = -7.1; // 10-bit uniform floor (~7.943e-8)
+			fr.mean = meanVal;
+			fr.signature = sigVal;
+			fr.verticalPower.assign(129, belowPow);
+			fr.horizontalPower.assign(129, belowPow);
+			for (size_t k = 64; k < 129; ++k)
+			{
+				fr.verticalPower[k] = abovePow;
+				fr.horizontalPower[k] = abovePow;
+			}
+			return fr;
+		}
+
+		struct ClassicalTrackerRig
+		{
+			SR::Tracker trk;
+			SR::Tracker trkH;
+			SR::Tracker trkV;
+			SRM::ClassicalRefDetailSnapshot retained;
+		};
+
+		// Shot 1: lock the three trackers on crisp 1080p->4K (ratio 0.5, DetailAbove(0.5) == -2.0 dec; 3 shots x 8 frames at 0.5 s)
+		// so ReferenceDetail(0.5) is genuinely FINITE (~ -2.0 dec).
+		inline void LockTrackersOnCrisp1080p(ClassicalTrackerRig& rig)
+		{
+			for (int f = 0; f < 24; ++f)
+			{
+				const int shot = f / 8;
+				const SR::FrameReading crispFr = MakeBandFrame(
+					0.5, 1e-3, 1e-5, 0.25, (shot % 2 == 0) ? 0.35 : 0.65, 0.01 * static_cast<double>(f + 1));
+				const double sec = 0.5 * static_cast<double>(f);
+				rig.trk.Update(crispFr, sec);
+				rig.trkH.Update(SR::AxisFrame(crispFr, false), sec);
+				rig.trkV.Update(SR::AxisFrame(crispFr, true), sec);
+			}
+		}
+
+		// The classical fresh input of `fr` through the real monitor wiring (CaptureTrackerReferenceDetails + BuildClassicalFreshForChain).
+		inline C::ClassicalFreshInput FreshFromTrackers(ClassicalTrackerRig& rig, const SR::FrameReading& fr, bool latched, uint64_t seq, int64_t tUs)
+		{
+			const SRM::ClassicalRefDetailSnapshot refs =
+				SRM::CaptureTrackerReferenceDetails(rig.trk, rig.trkH, rig.trkV, kUhdW, kUhdH, latched, &rig.retained);
+			return SRM::BuildClassicalFreshForChain(fr, refs, false, seq, tUs, 1.5);
+		}
+
+		// Latch the estimator at 1920x1080 on crisp Shot 1 (6 evaluations at 1.5 s from t = 0) through the real monitor wiring.
+		inline void LatchOnCrispShot(C::ChainEstimator& est, ChainFx::ManualClock& clk, ClassicalTrackerRig& rig,
+			uint64_t& seq, int64_t& tUs, uint64_t seedBase)
+		{
+			const SR::FrameReading crispSteady = MakeBandFrame(0.5, 1e-3, 1e-5, 0.25, 0.45, 0.50);
+			for (int i = 0; i < 6; ++i, ++seq)
+			{
+				tUs = static_cast<int64_t>(i) * 1500000;
+				clk.Set(static_cast<double>(tUs) / 1000.0);
+				est.SetClassicalFresh(FreshFromTrackers(rig, crispSteady, est.StatusInput().latchNx > 0, seq, tUs));
+				const C::LineSnapshot up = MakeSynthSnapshot(kUhdW, kUhdH, 1920, 1080, kBilinear, 1,
+					seq, tUs, seedBase + seq, i == 0);
+				Assert::IsTrue(est.SubmitLines(up));
+			}
+			Assert::AreEqual(1920, est.StatusInput().latchNx, L"fixture: ChainEstimator latched 1920x1080 on crisp Shot 1");
+			Assert::AreEqual(1080, est.StatusInput().latchNy);
+		}
+
+		// Contrast control: true native 4K (ratio 1.0, above-floor DetailAbove(0.5) ~= -0.50 dec >= ref05 + 0.07, level ~= -3.5 >> -6.6)
+		// through the EXACT SAME wiring MUST release via ReleasedDetailAbove within the debounce + one cadence step (A1 bar).
+		inline void AssertNative4KReleasesWithinDebounce(C::ChainEstimator& est, ChainFx::ManualClock& clk, ClassicalTrackerRig& rig,
+			uint64_t& seq, int64_t& tUs)
+		{
+			const SR::FrameReading native4kFr = MakeBandFrame(1.0, 1e-3, 3.16e-4, 0.25, 0.58, 0.88);
+			const int64_t natStartUs = tUs + 1500000;
+			int64_t natReleaseUs = -1;
+			const double releaseStepSec = 1.5;   // the loop's evaluation cadence (1500000 us below)
+			const double releaseBarSec = DetailAboveReleaseBarSec(est, releaseStepSec);
+			const int releaseLoopSteps = DetailAboveReleaseLoopSteps(releaseBarSec, releaseStepSec);
+			for (int k = 0; k < releaseLoopSteps; ++k, ++seq)
+			{
+				tUs = natStartUs + static_cast<int64_t>(k) * 1500000;
+				clk.Set(static_cast<double>(tUs) / 1000.0);
+				const C::ClassicalFreshInput cfiNat = FreshFromTrackers(rig, native4kFr, true, seq, tUs);
+				Assert::IsTrue(static_cast<bool>(cfiNat.detailAboveAtRatio));
+				Assert::IsTrue(cfiNat.detailAboveAtRatio(0.5, 0.5),
+					L"contrast control: true native 4K above floor reports detailAboveAtRatio(0.5, 0.5) == true");
+				est.SetClassicalFresh(cfiNat);
+				const C::LineSnapshot flatPost = MakeFlatSnapshot(kUhdW, kUhdH, 512, seq, tUs, false);
+				Assert::IsTrue(est.SubmitLines(flatPost));
+				if (natReleaseUs < 0 && est.StatusInput().latchNx == 0)
+				{
+					natReleaseUs = tUs;
+					break;
+				}
+			}
+			Assert::IsTrue(natReleaseUs >= 0, L"contrast control: true native 4K releases 1920x1080 latch");
+			Assert::IsTrue(static_cast<double>(natReleaseUs - natStartUs) / 1e6 <= releaseBarSec,
+				L"contrast control: true native 4K releases via ReleasedDetailAbove within debounce + one cadence step");
+			Assert::IsTrue(est.GetCounters().jointLatch.releasesDetailAbove >= 1);
 		}
 	}
 
@@ -473,16 +619,9 @@ namespace Tests
 			// Opus MED-2: Genuine verbatim W1 (bfd055d1f) DescaleVerifier & PowerProbe reference verification
 			// on the exact test snapshots (proving default-OFF live code + SID-OPT scratch hoisting / workspace cache
 			// match verbatim bfd055d1f W1 byte-for-byte via std::memcmp == 0, NOT self-referenced live-vs-live only).
-			C::DescaleVerifier liveVerifier;
-			W1DescaleRef::DescaleVerifierW1 w1Verifier;
-			C::DescaleVerifier liveProbeVerifier;
-			W1DescaleRef::DescaleVerifierW1 w1ProbeVerifier;
-			C::PowerProbe::Workspace probeWs[2];
-			const C::VerifyOptions defVerifyOpt; // all S3/SID-OPT switches OFF by default
-			Assert::IsFalse(defVerifyOpt.p3TwoPass);
-			const C::ProbeSettings defProbeSet;
+			// A14 (LS-IN-SIDT1): the parity block is SidStageSupport::AssertLiveMatchesW1OnSnapshot, shared with S3 test 7 (same asserts).
+			SidStageSupport::W1ParityRig w1Rig;
 			const int candsAxis[2][3] = { { 960, 1280, 1440 }, { 540, 720, 900 } };
-			bool checkedNegativeControl = false;
 
 			for (int i = 0; i < 6; ++i)
 			{
@@ -505,108 +644,9 @@ namespace Tests
 					L"Stage S2 OFF must stay byte-identical to W1 even when S2 events are posted");
 
 				// Compare live DescaleVerifier & PowerProbe against verbatim bfd055d1f W1 on both axes:
-				const int step = C::DetectStepCodes(snap);
-				const double floorCodes = static_cast<double>(step) / std::sqrt(12.0);
-				for (int axis = 0; axis < 2; ++axis)
-				{
-					C::LineSet ls;
-					Assert::IsTrue(C::ToLineSet(snap, axis, ls));
-
-					C::VerifyResult vrLive, vrW1;
-					Assert::IsTrue(liveVerifier.Evaluate(ls, candsAxis[axis], 3, defVerifyOpt, vrLive));
-					Assert::IsTrue(w1Verifier.Evaluate(ls, candsAxis[axis], 3, defVerifyOpt, vrW1));
-					Assert::IsTrue(W1DescaleRef::MemEq(vrLive.reason, vrW1.reason),
-						L"MED-2: VerifyResult::reason must match verbatim bfd055d1f W1 byte-for-byte");
-					Assert::AreEqual(vrW1.candidates.size(), vrLive.candidates.size());
-
-					int exactCount = 0;
-					for (size_t ci = 0; ci < vrLive.candidates.size(); ++ci)
-					{
-						const C::CandidateResult& a = vrLive.candidates[ci];
-						const C::CandidateResult& b = vrW1.candidates[ci];
-						Assert::AreEqual(b.valid, a.valid);
-						Assert::AreEqual(b.exactDone, a.exactDone);
-						Assert::IsTrue(W1DescaleRef::MemEq(a.reason, b.reason));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.nProposed, b.nProposed));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.n, b.n));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.kernel, b.kernel));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.family, b.family));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.phase, b.phase));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.stat, b.stat));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.coarseStat, b.coarseStat));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.kernelMargin, b.kernelMargin));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.familyMargin, b.familyMargin));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.kernelMask, b.kernelMask));
-						for (int ki = 0; ki < C::kKernelCount; ++ki)
-							Assert::IsTrue(W1DescaleRef::MemEq(a.kernelT[ki], b.kernelT[ki]));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.floorCodes, b.floorCodes));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.baselineMedian, b.baselineMedian));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.lineCount, b.lineCount));
-						Assert::IsTrue(W1DescaleRef::MemEq(a.segCount, b.segCount));
-						Assert::AreEqual(b.lineStat.size(), a.lineStat.size());
-						Assert::AreEqual(b.lineBase.size(), a.lineBase.size());
-						Assert::AreEqual(b.lineRms.size(), a.lineRms.size());
-						Assert::AreEqual(b.segSum.size(), a.segSum.size());
-						Assert::AreEqual(b.segRows.size(), a.segRows.size());
-						Assert::AreEqual(b.segStat.size(), a.segStat.size());
-						Assert::AreEqual(b.segBase.size(), a.segBase.size());
-						for (size_t li = 0; li < a.lineStat.size(); ++li)
-						{
-							Assert::IsTrue(W1DescaleRef::MemEq(a.lineStat[li], b.lineStat[li]));
-							Assert::IsTrue(W1DescaleRef::MemEq(a.lineBase[li], b.lineBase[li]));
-							Assert::IsTrue(W1DescaleRef::MemEq(a.lineRms[li], b.lineRms[li]));
-						}
-						for (size_t si = 0; si < a.segStat.size(); ++si)
-						{
-							Assert::IsTrue(W1DescaleRef::MemEq(a.segSum[si], b.segSum[si]));
-							Assert::IsTrue(W1DescaleRef::MemEq(a.segRows[si], b.segRows[si]));
-							Assert::IsTrue(W1DescaleRef::MemEq(a.segStat[si], b.segStat[si]));
-							Assert::IsTrue(W1DescaleRef::MemEq(a.segBase[si], b.segBase[si]));
-						}
-						if (a.exactDone)
-						{
-							++exactCount;
-							Assert::IsTrue(!a.lineStat.empty() && !a.segStat.empty());
-						}
-					}
-					Assert::IsTrue(exactCount >= 1, L"MED-2: at least one candidate must complete exact stage");
-
-					C::ProbeResult prLive, prW1;
-					Assert::IsTrue(C::PowerProbe::Run(liveProbeVerifier, ls, floorCodes, static_cast<double>(step), defProbeSet, prLive, &probeWs[axis]));
-					Assert::IsTrue(W1DescaleRef::PowerProbeW1::Run(w1ProbeVerifier, ls, floorCodes, static_cast<double>(step), defProbeSet, prW1));
-					Assert::AreEqual(prW1.ran, prLive.ran);
-					Assert::AreEqual(prW1.seen, prLive.seen);
-					Assert::IsTrue(W1DescaleRef::MemEq(prLive.stat, prW1.stat));
-					Assert::IsTrue(W1DescaleRef::MemEq(prLive.gatedLines, prW1.gatedLines));
-					Assert::IsTrue(W1DescaleRef::MemEq(prLive.reason, prW1.reason));
-					Assert::IsTrue(W1DescaleRef::MemEq(prLive.meanCode, prW1.meanCode));
-					Assert::IsTrue(W1DescaleRef::MemEq(prLive.medianLineStd, prW1.medianLineStd));
-					Assert::IsTrue(W1DescaleRef::MemEq(prLive.syntheticAxisLen, prW1.syntheticAxisLen));
-					Assert::IsTrue(W1DescaleRef::MemEq(prLive.syntheticLength, prW1.syntheticLength));
-
-					// Mandatory Rule 3 in-test negative control: 1-ULP perturbation on stat / floorCodes / probe.stat MUST fail memcmp == 0.
-					if (!checkedNegativeControl)
-					{
-						for (size_t ci = 0; ci < vrLive.candidates.size(); ++ci)
-						{
-							if (!vrLive.candidates[ci].exactDone)
-								continue;
-							const double statPerturbed = std::nextafter(vrLive.candidates[ci].stat, vrLive.candidates[ci].stat + 1.0);
-							const double floorPerturbed = std::nextafter(vrLive.candidates[ci].floorCodes, vrLive.candidates[ci].floorCodes + 1.0);
-							const double probePerturbed = std::nextafter(prLive.stat, prLive.stat + 1.0);
-							Assert::IsFalse(W1DescaleRef::MemEq(vrLive.candidates[ci].stat, statPerturbed),
-								L"negative control: 1-ULP perturbation on stat must fail memcmp == 0");
-							Assert::IsFalse(W1DescaleRef::MemEq(vrLive.candidates[ci].floorCodes, floorPerturbed),
-								L"negative control: 1-ULP perturbation on floorCodes must fail memcmp == 0");
-							Assert::IsFalse(W1DescaleRef::MemEq(prLive.stat, probePerturbed),
-								L"negative control: 1-ULP perturbation on PowerProbe stat must fail memcmp == 0");
-							checkedNegativeControl = true;
-							break;
-						}
-					}
-				}
+				SidStageSupport::AssertLiveMatchesW1OnSnapshot(w1Rig, snap, candsAxis);
 			}
-			Assert::IsTrue(checkedNegativeControl, L"MED-2: 1-ULP negative control must have executed");
+			Assert::IsTrue(w1Rig.checkedControls, L"MED-2: the A7 fixture check and input-perturbation control must have executed");
 
 			const C::EstimatorCounters cnt = withS2Calls.GetCounters();
 			Assert::AreEqual(uint64_t(6), cnt.evaluations);
@@ -767,16 +807,31 @@ namespace Tests
 				Assert::AreEqual(720, si.latchNy);
 				Assert::IsTrue(est.GetCounters().r1HarmonicSelections >= 1, L"R1 fundamental-harmonic selection visibly counted");
 
-				// In-test negative control (Rule 3): when 2/3 alias has slightly higher credit than 1/3 fundamental,
-				// naive max-credit picks the WRONG 2560x1440 alias, whereas SelectFundamentalHarmonic picks 1280x720!
+				// Direct SelectFundamentalHarmonic on a competition where the 2/3 alias holds MORE credit than the 1/3 fundamental:
+				// the production rule must still pick 1280x720.
 				std::vector<C::HarmonicCandidate> comp(2);
-				comp[0].nx = 2560; comp[0].Nx = kUhdW; comp[0].ny = 1440; comp[0].Ny = kUhdH;
-				comp[0].creditX = 14.0; comp[0].creditY = 14.0; comp[0].classicalRollOffConfirmed = false; comp[0].detailAbove = false;
-				comp[1].nx = 1280; comp[1].Nx = kUhdW; comp[1].ny = 720; comp[1].Ny = kUhdH;
-				comp[1].creditX = 9.0; comp[1].creditY = 9.0; comp[1].classicalRollOffConfirmed = true; comp[1].detailAbove = false;
+				comp[0].nx = 2560;
+				comp[0].Nx = kUhdW;
+				comp[0].ny = 1440;
+				comp[0].Ny = kUhdH;
+				comp[0].creditX = 14.0;
+				comp[0].creditY = 14.0;
+				comp[0].classicalRollOffConfirmed = false;
+				comp[0].detailAbove = false;
+				comp[1].nx = 1280;
+				comp[1].Nx = kUhdW;
+				comp[1].ny = 720;
+				comp[1].Ny = kUhdH;
+				comp[1].creditX = 9.0;
+				comp[1].creditY = 9.0;
+				comp[1].classicalRollOffConfirmed = true;
+				comp[1].detailAbove = false;
 
+				// A7 (LS-IN-SIDT1): FIXTURE CHECK, not a negative control. It evaluates the test's own arithmetic on the literals above
+				// (it touches no production code), proving only that the competition is the hard case: a max-credit rule would pick the
+				// alias, so the production pick below is not the trivial one.
 				int naiveIdx = (std::min)(comp[0].creditX, comp[0].creditY) >= (std::min)(comp[1].creditX, comp[1].creditY) ? 0 : 1;
-				Assert::AreEqual(2560, comp[static_cast<size_t>(naiveIdx)].nx, L"negative control: naive max-credit picks wrong 2/3 alias");
+				Assert::AreEqual(2560, comp[static_cast<size_t>(naiveIdx)].nx, L"fixture: the alias holds the higher credit (max-credit would pick it)");
 				const auto r1Res = C::SelectFundamentalHarmonic(comp, kUhdW, kUhdH, 7.5);
 				Assert::IsTrue(r1Res.found && r1Res.nx == 1280 && r1Res.ny == 720);
 				Assert::IsTrue(r1Res.reason == C::HarmonicSelectionReason::SelectedFundamentalConfirmed);
@@ -826,16 +881,30 @@ namespace Tests
 					Assert::AreEqual(uint64_t(0), estDirty.GetCounters().jointLatch.entriesJoint);
 				}
 
-				// In-test negative control (Rule 3): detailAbove false sub-harmonic with higher credit fools naive max-credit,
-				// while SelectFundamentalHarmonic rejects it and chooses clean 1920x1080!
+				// Direct SelectFundamentalHarmonic: a detailAbove false sub-harmonic with MORE credit than the clean 1920x1080; the
+				// production rule must reject it and choose 1920x1080.
 				std::vector<C::HarmonicCandidate> comp(2);
-				comp[0].nx = 960; comp[0].Nx = kUhdW; comp[0].ny = 540; comp[0].Ny = kUhdH;
-				comp[0].creditX = 18.0; comp[0].creditY = 18.0; comp[0].classicalRollOffConfirmed = true; comp[0].detailAbove = true;
-				comp[1].nx = 1920; comp[1].Nx = kUhdW; comp[1].ny = 1080; comp[1].Ny = kUhdH;
-				comp[1].creditX = 10.0; comp[1].creditY = 10.0; comp[1].classicalRollOffConfirmed = true; comp[1].detailAbove = false;
+				comp[0].nx = 960;
+				comp[0].Nx = kUhdW;
+				comp[0].ny = 540;
+				comp[0].Ny = kUhdH;
+				comp[0].creditX = 18.0;
+				comp[0].creditY = 18.0;
+				comp[0].classicalRollOffConfirmed = true;
+				comp[0].detailAbove = true;
+				comp[1].nx = 1920;
+				comp[1].Nx = kUhdW;
+				comp[1].ny = 1080;
+				comp[1].Ny = kUhdH;
+				comp[1].creditX = 10.0;
+				comp[1].creditY = 10.0;
+				comp[1].classicalRollOffConfirmed = true;
+				comp[1].detailAbove = false;
 
+				// A7 (LS-IN-SIDT1): FIXTURE CHECK on the literals above (no production code): the sub-harmonic holds the higher credit,
+				// so the production pick below is the non-trivial one.
 				int naiveIdx = (std::min)(comp[0].creditX, comp[0].creditY) >= (std::min)(comp[1].creditX, comp[1].creditY) ? 0 : 1;
-				Assert::AreEqual(960, comp[static_cast<size_t>(naiveIdx)].nx, L"negative control: naive max-credit picks dirty 960x540");
+				Assert::AreEqual(960, comp[static_cast<size_t>(naiveIdx)].nx, L"fixture: the dirty 960x540 holds the higher credit (max-credit would pick it)");
 				const auto r1Res = C::SelectFundamentalHarmonic(comp, kUhdW, kUhdH, 7.5);
 				Assert::IsTrue(r1Res.found && r1Res.nx == 1920 && r1Res.ny == 1080);
 				Assert::IsTrue(r1Res.reason == C::HarmonicSelectionReason::RejectedSubHarmonicDetailAbove);
@@ -877,7 +946,11 @@ namespace Tests
 				Assert::AreEqual(1.0, gatedOn.Current().ratioV, 1e-9, L"OD-1 gate ON blocks classical-alone entry on V");
 				Assert::AreEqual(std::string("would-be (classical only)"), lastOn.field[0].reason);
 				Assert::AreEqual(std::string("would-be (classical only)"), lastOn.field[1].reason);
-				Assert::IsTrue(gatedOn.GetStats().classicalOnlyBlocked >= 26);
+				// A10 (LS-IN-SIDT1): derived count, not a floor. The loop evaluates t = 0 .. 6 s in 0.5 s steps = 13 evaluations. On each one
+				// the only fresh voter is Classical (weight 0.9 >= enterMinWeight, support 1.0 >= enterSupport, 1 voter >= minDistinctVoters)
+				// proposing 0.5 < 1.0 on BOTH axis fields, so every evaluation blocks AxisH and AxisV once: 13 x 2 = 26 (SourceIdConsensus.h,
+				// the OD-1 block). The old ">= 26" admitted extra blocks; a block skipped on even one evaluation now fails.
+				Assert::AreEqual(uint64_t(26), gatedOn.GetStats().classicalOnlyBlocked, L"13 evaluations x 2 axis fields, every one blocked");
 
 				// Non-chain voter (IdNet alone) is also blocked (distinct visible reason, never counted as classicalOnlyBlocked).
 				Consensus idNetOnly;
@@ -924,7 +997,12 @@ namespace Tests
 				Assert::AreEqual(0.5, pOff.LastResult().value.ratioH, 1e-6);
 				Assert::AreEqual(1.0, pOn.LastResult().value.ratioH, 1e-6);
 				Assert::AreEqual(std::string("would-be (classical only)"), pOn.LastResult().field[0].reason);
-				Assert::IsTrue(pOn.ConsensusStats().classicalOnlyBlocked >= 20);
+				// A10 (LS-IN-SIDT1): derived, was ">= 20" (of 28). 14 pushed frames, one consensus evaluation each; the classical resolution vote
+				// (declaredRatio 0.5, confidence 0.9, no geometry source so no chain voter) is the only axis voter and is fresh at its own
+				// frame time, so every evaluation blocks both axis fields: 14 x 2 = 28. Skipping the block on 3 of 14 frames (22, a 21 %
+				// shortfall) passed the old bar and fails this one.
+				Assert::AreEqual(uint64_t(28), pOn.ConsensusStats().classicalOnlyBlocked, L"14 evaluations x 2 axis fields, every one blocked");
+				Assert::AreEqual(uint64_t(0), pOff.ConsensusStats().classicalOnlyBlocked, L"control: gate off, nothing blocked on the same frames");
 
 				// Now test Chain-alone full path with gate ON (classical silent, P14g Geometry::HeldState provides 2 distinct evals).
 				Pipeline pChain;
@@ -1119,62 +1197,92 @@ namespace Tests
 				runPersistentClassicalStale(C::JointHoldPolicy::G2_JointOncePerBound, g2StaleRel, g2StaleCnt);
 				Assert::IsTrue(g2StaleRel > 0 && g2StaleRel <= 180, L"OD-2 G2 rejects stale credit and releases <= 180 s");
 				Assert::AreEqual(uint64_t(0), g2StaleCnt.g2JointRenewals);
+				// A11 (LS-IN-SIDT1): on STALE credit G2 is specified to behave exactly like G1 (ChainJointLatch.h OD-2 (b): no fresh joint
+				// re-proof, no renewal), so (d) cannot tell the two policies apart and is not meant to. The policy-specific contrast is
+				// (e) below: the SAME fresh-credit take under G1 hits the hard bound (releasesHardBound) and never renews, under G2 it
+				// renews instead. Swapping or ignoring holdPolicy fails (e).
 			}
 
 			// (e) OD-2 G2 once-per-bound fresh joint renewal in a long cut-free single-shot true 1080p->4K take:
 			//     Shot stays capped at 0.5*c1 (so ChainReconfirmed cannot fire), while uncapped current-shot credit
 			//     is earned fresh at t = tLatch + 120 s -> G2 renews ONCE, then exhausts at tLatch + 240 s!
+			//     A11 (LS-IN-SIDT1): the same take under G1 is the policy contrast (G1 never renews: it reaches the hard bound).
 			{
-				ChainFx::ManualClock clk;
-				C::EstimatorSettings cfg;
-				cfg.jointLatch.enabled = true;
-				cfg.jointLatch.holdPolicy = C::JointHoldPolicy::G2_JointOncePerBound;
-				cfg.conventionDrivenProposals = true;
-				C::ChainEstimator est(cfg, clk.Fn());
-				est.SetSynchronous(true);
-				est.SetMode(C::EstimatorMode::On);
-				est.SetClassicalFresh(true, 0.5, 0.5, false);
+				struct FreshTakeResult
+				{
+					C::JointLatchCounters afterFirstBound;
+					int latchAfterFirstBound = -1;
+					C::JointLatchCounters afterSecondBound;
+					int latchAfterSecondBound = -1;
+				};
+				auto runFreshCreditTake = [](C::JointHoldPolicy policy, bool throughSecondBound, FreshTakeResult& out) {
+					ChainFx::ManualClock clk;
+					C::EstimatorSettings cfg;
+					cfg.jointLatch.enabled = true;
+					cfg.jointLatch.holdPolicy = policy;
+					cfg.conventionDrivenProposals = true;
+					C::ChainEstimator est(cfg, clk.Fn());
+					est.SetSynchronous(true);
+					est.SetMode(C::EstimatorMode::On);
+					est.SetClassicalFresh(true, 0.5, 0.5, false);
 
-				// Reuse one cached synthetic 1080p->4K snapshot template (updating seq & timeUs) for fast 250-s simulation.
-				const C::LineSnapshot upTemplate = MakeSynthSnapshot(kUhdW, kUhdH, 1920, 1080, kBilinear, 1, 10, 0, 4301u, false);
-				auto feedUpAt = [&](uint64_t seq, int64_t tSec, bool cut) {
-					clk.Set(static_cast<double>(tSec) * 1500.0);
-					C::LineSnapshot snap = upTemplate;
-					snap.seq = seq;
-					snap.timeUs = tSec * 1000000;
-					snap.flags = cut ? C::kEvCut : 0u;
-					snap.cuts = cut ? 1 : 0;
-					snap.eventTimeUs = cut ? snap.timeUs : -1;
-					Assert::IsTrue(est.SubmitLines(snap));
+					// Reuse one cached synthetic 1080p->4K snapshot template (updating seq & timeUs) for fast 250-s simulation.
+					const C::LineSnapshot upTemplate = MakeSynthSnapshot(kUhdW, kUhdH, 1920, 1080, kBilinear, 1, 10, 0, 4301u, false);
+					auto feedUpAt = [&](uint64_t seq, int64_t tSec, bool cut) {
+						clk.Set(static_cast<double>(tSec) * 1500.0);
+						C::LineSnapshot snap = upTemplate;
+						snap.seq = seq;
+						snap.timeUs = tSec * 1000000;
+						snap.flags = cut ? C::kEvCut : 0u;
+						snap.cuts = cut ? 1 : 0;
+						snap.eventTimeUs = cut ? snap.timeUs : -1;
+						Assert::IsTrue(est.SubmitLines(snap));
+					};
+
+					uint64_t seq = 10;
+					int64_t tLatch = -1;
+					for (int s = 0; s <= 10 && tLatch < 0; ++s, ++seq)
+					{
+						feedUpAt(seq, s, s == 0);
+						if (est.StatusInput().latchNx == 1920)
+							tLatch = s;
+					}
+					Assert::IsTrue(tLatch >= 0);
+
+					// One long cut-free shot: step every 5 s up to tLatch + 125 s so fresh current-shot credit arrives right at the 120 s bound!
+					for (int dt = 5; dt <= 125; dt += 5, ++seq)
+						feedUpAt(seq, tLatch + dt, false);
+					out.afterFirstBound = est.GetCounters().jointLatch;
+					out.latchAfterFirstBound = est.StatusInput().latchNx;
+					if (!throughSecondBound)
+						return;
+
+					// Continue cut-free through the SECOND 120 s bound (+245 s) + 65 s ceiling (+310 s):
+					// G2 MUST NOT renew a second time without Chain-alone confirmation!
+					for (int dt = 130; dt <= 315 && est.StatusInput().latchNx != 0; dt += 5, ++seq)
+						feedUpAt(seq, tLatch + dt, false);
+					out.afterSecondBound = est.GetCounters().jointLatch;
+					out.latchAfterSecondBound = est.StatusInput().latchNx;
 				};
 
-				uint64_t seq = 10;
-				int64_t tLatch = -1;
-				for (int s = 0; s <= 10 && tLatch < 0; ++s, ++seq)
-				{
-					feedUpAt(seq, s, s == 0);
-					if (est.StatusInput().latchNx == 1920)
-						tLatch = s;
-				}
-				Assert::IsTrue(tLatch >= 0);
+				FreshTakeResult g2;
+				runFreshCreditTake(C::JointHoldPolicy::G2_JointOncePerBound, true, g2);
+				Assert::AreEqual(1920, g2.latchAfterFirstBound, L"G2 renewed once at 120 s and remained latched");
+				Assert::AreEqual(uint64_t(1), g2.afterFirstBound.g2JointRenewals, L"G2 performed exactly 1 fresh joint renewal");
+				Assert::AreEqual(uint64_t(0), g2.afterFirstBound.releases);
+				// A11: the renewal REPLACES the hard-bound release on the first bound evaluation (ChainJointLatch.h: renewal or Starved).
+				Assert::AreEqual(uint64_t(0), g2.afterFirstBound.releasesHardBound, L"G2: the first bound was renewed, not hard-bound released");
+				Assert::AreEqual(uint64_t(1), g2.afterSecondBound.g2JointRenewals, L"G2 never renews more than once per bound");
+				Assert::AreEqual(0, g2.latchAfterSecondBound, L"exhausted G2 releases by ceiling");
 
-				// One long cut-free shot: step every 5 s up to tLatch + 125 s so fresh current-shot credit arrives right at the 120 s bound!
-				for (int dt = 5; dt <= 125; dt += 5, ++seq)
-					feedUpAt(seq, tLatch + dt, false);
-
-				const C::JointLatchCounters afterFirstBound = est.GetCounters().jointLatch;
-				Assert::AreEqual(1920, est.StatusInput().latchNx, L"G2 renewed once at 120 s and remained latched");
-				Assert::AreEqual(uint64_t(1), afterFirstBound.g2JointRenewals, L"G2 performed exactly 1 fresh joint renewal");
-				Assert::AreEqual(uint64_t(0), afterFirstBound.releases);
-
-				// Continue cut-free through the SECOND 120 s bound (+245 s) + 65 s ceiling (+310 s):
-				// G2 MUST NOT renew a second time without Chain-alone confirmation!
-				for (int dt = 130; dt <= 315 && est.StatusInput().latchNx != 0; dt += 5, ++seq)
-					feedUpAt(seq, tLatch + dt, false);
-
-				const C::JointLatchCounters afterSecondBound = est.GetCounters().jointLatch;
-				Assert::AreEqual(uint64_t(1), afterSecondBound.g2JointRenewals, L"G2 never renews more than once per bound");
-				Assert::AreEqual(0, est.StatusInput().latchNx, L"exhausted G2 releases by ceiling");
+				// A11 policy contrast: the identical fresh-credit take under G1 (only Chain proof resets the bound). Up to the first bound
+				// the two runs are identical (the policy is read only at the bound), so G1 reaches the same bound evaluation and, unable to
+				// renew, enters the hard-bound release path exactly once (a deferred release then has a 60 s ceiling, so the latch may
+				// still read 1920 at +125 s; the counter, incremented on entry, is the policy-specific witness).
+				FreshTakeResult g1;
+				runFreshCreditTake(C::JointHoldPolicy::G1_ChainOnlyHardBound, false, g1);
+				Assert::AreEqual(uint64_t(0), g1.afterFirstBound.g2JointRenewals, L"G1: fresh joint credit never renews the hard bound");
+				Assert::AreEqual(uint64_t(1), g1.afterFirstBound.releasesHardBound, L"G1: the same take reaches the hard-bound release");
 			}
 		}
 
@@ -1199,24 +1307,9 @@ namespace Tests
 				vx.candidates.push_back(MakeSyntheticCandidate(960, 8.0, -1.2, 32, 16, 8.0, 0.3, 8.0, 0.3, 0.25, 16));
 				vy.candidates.push_back(MakeSyntheticCandidate(540, 8.0, -1.2, 32, 16, 8.0, 0.3, 8.0, 0.3, 0.25, 16));
 
-				auto feedPre = [&](C::ChainEvidence& ev) {
-					C::EvidenceUpdate u;
-					int64_t tSec = 0;
-					for (uint32_t shot = 1; shot <= 3; ++shot)
-					{
-						for (int k = 0; k < 4; ++k, ++tSec)
-						{
-							C::AxisObservation ox, oy;
-							ox.verify = &vx; ox.axisLen = kUhdW; ox.floorCodes = 0.29; ox.probeRan = true; ox.shotId = shot; ox.timeUs = tSec * 1000000; ox.rasterW = kUhdW; ox.rasterH = kUhdH;
-							oy.verify = &vy; oy.axisLen = kUhdH; oy.floorCodes = 0.29; oy.probeRan = true; oy.shotId = shot; oy.timeUs = tSec * 1000000; oy.rasterW = kUhdW; oy.rasterH = kUhdH;
-							ev.Submit(0, ox, u);
-							ev.Submit(1, oy, u);
-						}
-					}
-				};
-
-				feedPre(evNoVoid);
-				feedPre(evVoided);
+				// A12 (LS-IN-SIDT1): the packed 8-statement observation lines are now S2Fx::MakeUhdAxisObservation (same fields, same values).
+				FeedThreeShotsOf960x540(evNoVoid, vx, vy);
+				FeedThreeShotsOf960x540(evVoided, vx, vy);
 				Assert::IsTrue(evNoVoid.Summary(0).aboveC1, L"fixture: pre-step 960x540 crossed c1");
 				Assert::IsTrue(evVoided.Summary(0).aboveC1);
 
@@ -1503,7 +1596,22 @@ namespace Tests
 					double appliedOn = 0.0;
 					est.SetEvaluationObserver([&](const C::EvaluationDetail& d) { floorOn = d.empiricalFloorCodes[0]; appliedOn = d.axis[0].floorCodes; });
 					Assert::IsTrue(est.SubmitLines(loopSnap));
-					Assert::IsTrue(floorOn > 0.95 && floorOn < 1.75, L"empirical floor measures true ~1.30 code noise on 8-in-10 link");
+					// A10 (LS-IN-SIDT1): was 0.95 < floor < 1.75 around the stated 1.30 (it admitted -27 % .. +35 %). Now two derived checks:
+					// (1) EXACT: the reported floor equals SidStageSupport::EmpiricalFloorReference on the same snapshot's row lines (an
+					//     independent std::sort implementation of the ChainEdgeStats.h contract, not a call into production), to 1e-12
+					//     relative; any production scaling of the measured floor (10-20 % or far less) fails it.
+					// (2) PHYSICAL: the generator adds Gaussian sigma 1.30 after the upscale and rounds to integer codes (step 1, rounding
+					//     variance 1/12), so the per-sample noise is sqrt(1.30^2 + 1/12) = 1.332 codes; on integer codes the segment MAD of
+					//     the second differences sits on the integer lattice around its continuous value sqrt(6) * 1.332 / 1.4826 = 2.20, so
+					//     the floor lies between the lattice points 2 and 3 mapped back: [1.211, 1.816] (IntegerCodeFloorBracket). This ties
+					//     the reference itself to the generator.
+					const double floorRef = SidStageSupport::EmpiricalFloorReferenceOf(loopSnap, 0, 1.0);
+					Assert::AreEqual(floorRef, floorOn, 1e-12 * floorRef, L"empirical floor equals the independent reference on the same lines");
+					double bracketLo = 0.0;
+					double bracketHi = 0.0;
+					SidStageSupport::IntegerCodeFloorBracket(std::sqrt(1.30 * 1.30 + 1.0 / 12.0), bracketLo, bracketHi);
+					Assert::IsTrue(floorOn >= bracketLo && floorOn <= bracketHi,
+						L"empirical floor lies on the integer-code MAD lattice bracket of the true ~1.33 code loop noise");
 					Assert::IsTrue(floorOn > 3.0 * floorOff, L"empirical floor beats hardcoded step-1 floor by > 3x");
 					// SID fix M7 (guardrail 1): no calibrated depth null for the Live statistic: the measured floor is held to shadow,
 					// the theoretical floor decides, and the hold is counted.
@@ -1546,12 +1654,39 @@ namespace Tests
 			}
 
 			// (b) ChainEvidence::VoidBefore boundary timestamps (negative, 0, INT64_MAX) never crash.
+			// A8 (LS-IN-SIDT1): on EMPTY evidence "!hasBest" held whatever VoidBefore did. The evidence is now seeded first (the 3-shot
+			// 960x540 pre-step evidence of test 6, t = 0 .. 11 s), so the boundaries are judged on real credit:
+			//   - cutoff -1 and 0 lie at or before the first evidence (t = 0): nothing may be voided (the LLR is unchanged, bit for bit);
+			//   - cutoff INT64_MAX lies after all of it: everything must be voided (no best hypothesis, LLR at -inf-like floor).
+			// Fails if VoidBefore stops voiding (the INT64_MAX leg) or voids at or before its cutoff (the -1 / 0 legs).
 			{
-				C::ChainEvidence ev;
+				C::ChainEvidence empty;
+				empty.VoidBefore(-1);
+				empty.VoidBefore(0);
+				empty.VoidBefore((std::numeric_limits<int64_t>::max)());
+				Assert::IsFalse(empty.Summary(0).hasBest, L"fixture: empty evidence stays empty (no crash)");
+
+				C::EvidenceSettings es;
+				es.conventionOnly = true;
+				es.pairPrior = true;
+				C::ChainEvidence ev(es);
+				C::VerifyResult vx, vy;
+				vx.candidates.push_back(MakeSyntheticCandidate(960, 8.0, -1.2, 32, 16, 8.0, 0.3, 8.0, 0.3, 0.25, 16));
+				vy.candidates.push_back(MakeSyntheticCandidate(540, 8.0, -1.2, 32, 16, 8.0, 0.3, 8.0, 0.3, 0.25, 16));
+				FeedThreeShotsOf960x540(ev, vx, vy);
+				Assert::IsTrue(ev.Summary(0).hasBest && ev.Summary(0).aboveC1, L"fixture: seeded evidence has a best hypothesis above c1");
+				const double llrSeeded = ev.LlrAtN(0, 960);
+
 				ev.VoidBefore(-1);
+				Assert::IsTrue(ev.Summary(0).hasBest, L"VoidBefore(-1) voids nothing: all evidence is at t >= 0");
+				Assert::AreEqual(llrSeeded, ev.LlrAtN(0, 960), 0.0, L"VoidBefore(-1) leaves the LLR unchanged");
 				ev.VoidBefore(0);
+				Assert::IsTrue(ev.Summary(0).hasBest, L"VoidBefore(0) voids nothing: the first evidence is AT t = 0, not before it");
+				Assert::AreEqual(llrSeeded, ev.LlrAtN(0, 960), 0.0, L"VoidBefore(0) leaves the LLR unchanged");
 				ev.VoidBefore((std::numeric_limits<int64_t>::max)());
-				Assert::IsFalse(ev.Summary(0).hasBest);
+				Assert::IsFalse(ev.Summary(0).hasBest, L"VoidBefore(INT64_MAX) voids all seeded evidence");
+				Assert::IsFalse(ev.Summary(0).aboveC1);
+				Assert::IsTrue(ev.LlrAtN(0, 960) < -1e8, L"no 960 credit survives VoidBefore(INT64_MAX)");
 			}
 
 			// (c) Real ChainEstimator with NaN / Inf / zero / negative SetClassicalFresh & NoteAbrStepEvent + empty/short LineSnapshot.
@@ -1852,7 +1987,8 @@ namespace Tests
 			//     while 1920x1080 only earns current-shot credit in Shot 2 (jNeed <= open, LlrAtN < c1).
 			//     When classical reports clean 1920x1080 (marking 960x540 detailAbove):
 			//       - If classical jointly supports 1920x1080 (minShotDwellSec = 3.0): enters via EnteredJoint ONLY!
-			//       - If classical is ineligible for joint (minShotDwellSec = 10.0): MUST NOT enter at all!
+			//       - If classical is ineligible for joint (minShotDwellSec = 15.0, (a2) below): MUST NOT enter at all!
+			//     A6 (LS-IN-SIDT1): this line said 10.0; the run passes 15.0 (Shot 2 dwell 9.0 s < 15.0 s).
 			{
 				auto runRejectedSubHarmonic = [](double jointDwellSec, int& outLatchNx, int& outLatchNy, C::EstimatorCounters& outCnt) {
 					ChainFx::ManualClock clk;
@@ -2678,12 +2814,15 @@ namespace Tests
 					est.SetMode(C::EstimatorMode::On);
 
 					int64_t stickyStartUs = -1;
+					int64_t firstStickyUs = -1;   // A10/A19: time of the first evaluation actually fed the sticky detailAbove
 					int64_t releaseUs = -1;
 					for (int i = 0; i < kTotalEvals; ++i)
 					{
 						const int64_t tUs = stream[static_cast<size_t>(i)].timeUs;
 						clk.Set(static_cast<double>(tUs) / 1000.0);
 						const bool feedSticky = (stickyStartUs >= 0);
+						if (feedSticky && firstStickyUs < 0)
+							firstStickyUs = tUs;
 						est.SetClassicalFresh(MakeClassicalFresh(
 							true, 1.0, 1.0, feedSticky ? trackerNative : false, stream[static_cast<size_t>(i)].seq, tUs, 1.5));
 						Assert::IsTrue(est.SubmitLines(stream[static_cast<size_t>(i)]));
@@ -2697,10 +2836,22 @@ namespace Tests
 						}
 					}
 					Assert::IsTrue(stickyStartUs >= 0, L"fixture: latched before turning on sticky detailAbove");
+					Assert::IsTrue(firstStickyUs > stickyStartUs, L"fixture: the sticky detailAbove was fed after the latch");
 					Assert::IsTrue(releaseUs >= 0, L"negative control: sticky detailAbove=true releases Chain-alone latch");
-					const double releaseDelaySec = static_cast<double>(releaseUs - stickyStartUs) / 1e6;
-					Assert::IsTrue(releaseDelaySec <= 6.0,
-						L"negative control: sticky detailAbove=true releases within ~3 s debounce window");
+					// A10 / A19 (LS-IN-SIDT1): the old bar (<= 6.0 s from the LATCH evaluation) was twice the stated 3 s debounce. Derivation:
+					// ChainJointLatch M1 starts the debounce clock at the first evaluation that carries detailAbove (firstStickyUs) and
+					// releases on the first evaluation whose time since then is >= detailAboveDebounceSec (3.0 s, kMinShotDwellSec). This
+					// stream evaluates every 1.5 s (stream[i].timeUs = i * 1.5 s; cuts do not reset the debounce), so the release lands in
+					// [debounce, debounce + one cadence step) after firstStickyUs: here exactly 3.0 s. A debounce 10 % longer (3.3 s) moves
+					// the release to 4.5 s and a removed debounce to 0 s: both fail.
+					const double stickyStepSec = 1.5;   // the stream's evaluation cadence (1500000 us above)
+					const double debounceSec = est.GetJointLatchSettings().detailAboveDebounceSec;
+					Assert::AreEqual(3.0, debounceSec, 1e-12, L"fixture: the stated debounce is 3 s (kMinShotDwellSec)");
+					const double releaseDelaySec = static_cast<double>(releaseUs - firstStickyUs) / 1e6;
+					Assert::IsTrue(releaseDelaySec >= debounceSec - 1e-9,
+						L"negative control: sticky detailAbove=true is debounced for the full 3 s before release");
+					Assert::IsTrue(releaseDelaySec < debounceSec + stickyStepSec - 1e-9,
+						L"negative control: sticky detailAbove=true releases on the first evaluation past the 3 s debounce");
 					Assert::IsTrue(est.GetCounters().jointLatch.releasesDetailAbove >= 1);
 				}
 			}
@@ -3548,9 +3699,14 @@ namespace Tests
 					// TEST-L1: Exact derived ConfidenceOfLlr(llr, c1) — NEVER hardcoded 1.0f when LLR < c1!
 					Assert::IsTrue(rec.applied[a].conf > 0.0f && rec.applied[a].conf < 1.0f,
 						L"L1: Joint entry conf must be derived (< 1.0f when LLR < c1), never hardcoded 1.0f");
-					const float expectedConf = static_cast<float>(C::ConfidenceOfLlr(static_cast<double>(rec.applied[a].llr), c1));
-					Assert::AreEqual(expectedConf, rec.applied[a].conf, 1e-5f,
-						L"TEST-L1: Joint entry conf must equal exact ConfidenceOfLlr(llr, c1)");
+					// A16 (LS-IN-SIDT1): the expected value was production's own ConfidenceOfLlr (a self-oracle: any change to the
+					// ramp moved both sides). Hand-computed from the documented contract instead (ChainReading.h): below c1 the
+					// confidence is the linear ramp llr / c1 (0 at llr <= 0, 1 at llr >= c1). The llr is the published float, so the
+					// expected value is formed in double from it and compared at float resolution (1e-5). Fails if the ramp shape
+					// changes (e.g. sqrt(llr / c1) or a clamp) or the published conf is not derived from the published llr.
+					const double handConf = static_cast<double>(rec.applied[a].llr) / c1;
+					Assert::AreEqual(static_cast<float>(handConf), rec.applied[a].conf, 1e-5f,
+						L"TEST-L1: Joint entry conf equals the hand-computed linear ramp llr / c1");
 				}
 			}
 
@@ -3621,45 +3777,16 @@ namespace Tests
 		TEST_METHOD(NewHigh1MultiShotSofterAndDark1080pHoldWithFiniteRefAndNative4KReleases)
 		{
 			using namespace S2Fx;
-			namespace SR = SourceResolution;
-
-			auto makeBandFrame = [](double ratioVal, double belowPow, double abovePow, double contrastVal,
-				double meanVal, double sigVal) {
-				SR::FrameReading fr;
-				fr.informativeTiles = 8;
-				fr.ratio = ratioVal;
-				fr.ratioH = ratioVal;
-				fr.ratioV = ratioVal;
-				fr.contrast = contrastVal;
-				fr.quantisationFloor = -7.1; // 10-bit uniform floor (~7.943e-8)
-				fr.mean = meanVal;
-				fr.signature = sigVal;
-				fr.verticalPower.assign(129, belowPow);
-				fr.horizontalPower.assign(129, belowPow);
-				for (size_t k = 64; k < 129; ++k)
-				{
-					fr.verticalPower[k] = abovePow;
-					fr.horizontalPower[k] = abovePow;
-				}
-				return fr;
-			};
+			// A14 (LS-IN-SIDT1): the band-frame lambda, the Shot 1 tracker lock, the crisp latch loop and the native 4K release
+			// control are the S2Fx helpers shared with test 21 (same frames, same asserts).
 
 			// Shot 1: Lock Tracker (tracker, trackerH, trackerV) on crisp 1080p->4K (ratio=0.5, DetailAbove(0.5) == -2.0 dec)
 			// so ReferenceDetail(0.5) is genuinely FINITE (~ -2.0 dec).
-			SR::Tracker trk, trkH, trkV;
-			for (int f = 0; f < 24; ++f)
-			{
-				const int shot = f / 8;
-				const SR::FrameReading crispFr = makeBandFrame(
-					0.5, 1e-3, 1e-5, 0.25, (shot % 2 == 0) ? 0.35 : 0.65, 0.01 * static_cast<double>(f + 1));
-				const double sec = 0.5 * static_cast<double>(f);
-				trk.Update(crispFr, sec);
-				trkH.Update(SR::AxisFrame(crispFr, false), sec);
-				trkV.Update(SR::AxisFrame(crispFr, true), sec);
-			}
-			const double ref05 = trk.ReferenceDetail(0.5);
+			ClassicalTrackerRig rig;
+			LockTrackersOnCrisp1080p(rig);
+			const double ref05 = rig.trk.ReferenceDetail(0.5);
 			Assert::IsTrue(std::isfinite(ref05) && ref05 < -1.8, L"fixture: Tracker ReferenceDetail(0.5) is finite (~ -2.0 dec)");
-			Assert::AreEqual(0.5, trk.Ratio(), 0.05, L"fixture: Tracker locked at 0.5 on crisp Shot 1");
+			Assert::AreEqual(0.5, rig.trk.Ratio(), 0.05, L"fixture: Tracker locked at 0.5 on crisp Shot 1");
 
 			// Latch ChainEstimator at 1920x1080 using crisp Shot 1 via real CaptureTrackerReferenceDetails + BuildClassicalFreshForChain.
 			ChainFx::ManualClock clk;
@@ -3671,28 +3798,12 @@ namespace Tests
 			est.SetSynchronous(true);
 			est.SetMode(C::EstimatorMode::On);
 
-			SourceResolutionMonitor::ClassicalRefDetailSnapshot retained;
 			uint64_t seq = 10;
 			int64_t tUs = 0;
-			const SR::FrameReading crispSteady = makeBandFrame(0.5, 1e-3, 1e-5, 0.25, 0.45, 0.50);
-			for (int i = 0; i < 6; ++i, ++seq)
-			{
-				tUs = static_cast<int64_t>(i) * 1500000;
-				clk.Set(static_cast<double>(tUs) / 1000.0);
-				const SourceResolutionMonitor::ClassicalRefDetailSnapshot refs =
-					SourceResolutionMonitor::CaptureTrackerReferenceDetails(trk, trkH, trkV, kUhdW, kUhdH, est.StatusInput().latchNx > 0, &retained);
-				const C::ClassicalFreshInput cfi =
-					SourceResolutionMonitor::BuildClassicalFreshForChain(crispSteady, refs, false, seq, tUs, 1.5);
-				est.SetClassicalFresh(cfi);
-				const C::LineSnapshot up = MakeSynthSnapshot(kUhdW, kUhdH, 1920, 1080, kBilinear, 1,
-					seq, tUs, 99300u + seq, i == 0);
-				Assert::IsTrue(est.SubmitLines(up));
-			}
-			Assert::AreEqual(1920, est.StatusInput().latchNx, L"fixture: ChainEstimator latched 1920x1080 on crisp Shot 1");
-			Assert::AreEqual(1080, est.StatusInput().latchNy);
+			LatchOnCrispShot(est, clk, rig, seq, tUs, 99300u);
 
 			// Shot 2: Softer active-upscale 1080p->4K (ratio = ratioH = ratioV = 0.5, DetailAbove(0.5) ~= -1.40 dec >= ref05 + 0.07!).
-			const SR::FrameReading softerFr = makeBandFrame(0.5, 1e-3, 4e-5, 0.25, 0.52, 0.61);
+			const SR::FrameReading softerFr = MakeBandFrame(0.5, 1e-3, 4e-5, 0.25, 0.52, 0.61);
 			const double softDa = SR::DetailAbove(softerFr, 0.5);
 			Assert::IsTrue(std::isfinite(softDa) && softDa >= ref05 + 0.07,
 				L"negative control: naive (DetailAbove >= ref + 0.07) WOULD falsely fire detailAbove on softer active-upscale Shot 2");
@@ -3700,10 +3811,7 @@ namespace Tests
 			{
 				tUs += 1500000;
 				clk.Set(static_cast<double>(tUs) / 1000.0);
-				const SourceResolutionMonitor::ClassicalRefDetailSnapshot refs =
-					SourceResolutionMonitor::CaptureTrackerReferenceDetails(trk, trkH, trkV, kUhdW, kUhdH, true, &retained);
-				const C::ClassicalFreshInput cfiSoft =
-					SourceResolutionMonitor::BuildClassicalFreshForChain(softerFr, refs, false, seq, tUs, 1.5);
+				const C::ClassicalFreshInput cfiSoft = FreshFromTrackers(rig, softerFr, true, seq, tUs);
 				Assert::IsFalse(cfiSoft.detailAbove, L"NEW-HIGH-1: softer active-upscale 0.5 frame must have detailAbove == false");
 				Assert::IsTrue(static_cast<bool>(cfiSoft.detailAboveAtRatio));
 				Assert::IsFalse(cfiSoft.detailAboveAtRatio(0.5, 0.5),
@@ -3719,7 +3827,7 @@ namespace Tests
 			// Shot 3: Dark noise-floor 1080p->4K (ratio = 1.0, contrast = 0.02, power pinned at quantisationFloor = -7.1
 			// so DetailAbove(0.5) == 0.0 >> ref05 + 0.07, while above-band level == -7.1 < -7.1 + 0.5 = -6.6!).
 			const double qFloorPow = std::pow(10.0, -7.1);
-			const SR::FrameReading darkFr = makeBandFrame(1.0, qFloorPow, qFloorPow, 0.02, 0.07, 0.72);
+			const SR::FrameReading darkFr = MakeBandFrame(1.0, qFloorPow, qFloorPow, 0.02, 0.07, 0.72);
 			double darkLevel = 0.0;
 			const double darkDa = SR::DetailAbove(darkFr, 0.5, &darkLevel);
 			Assert::IsTrue(std::isfinite(darkDa) && darkDa >= ref05 + 0.07,
@@ -3730,10 +3838,7 @@ namespace Tests
 			{
 				tUs += 1500000;
 				clk.Set(static_cast<double>(tUs) / 1000.0);
-				const SourceResolutionMonitor::ClassicalRefDetailSnapshot refs =
-					SourceResolutionMonitor::CaptureTrackerReferenceDetails(trk, trkH, trkV, kUhdW, kUhdH, true, &retained);
-				const C::ClassicalFreshInput cfiDark =
-					SourceResolutionMonitor::BuildClassicalFreshForChain(darkFr, refs, false, seq, tUs, 1.5);
+				const C::ClassicalFreshInput cfiDark = FreshFromTrackers(rig, darkFr, true, seq, tUs);
 				Assert::IsFalse(cfiDark.detailAbove, L"NEW-HIGH-1: dark noise-floor frame must have detailAbove == false");
 				Assert::IsTrue(static_cast<bool>(cfiDark.detailAboveAtRatio));
 				Assert::IsFalse(cfiDark.detailAboveAtRatio(0.5, 0.5),
@@ -3748,36 +3853,7 @@ namespace Tests
 
 			// Contrast control: True native 4K (ratio=1.0, above-floor DetailAbove(0.5) ~= -0.50 dec >= ref05 + 0.07,
 			// level ~= -3.5 >> -6.6) through the EXACT SAME BuildClassicalFreshForChain MUST release within the debounce + one cadence step!
-			const SR::FrameReading native4kFr = makeBandFrame(1.0, 1e-3, 3.16e-4, 0.25, 0.58, 0.88);
-			const int64_t natStartUs = tUs + 1500000;
-			int64_t natReleaseUs = -1;
-			const double releaseStepSec = 1.5;   // the loop's evaluation cadence (1500000 us below)
-			const double releaseBarSec = DetailAboveReleaseBarSec(est, releaseStepSec);
-			const int releaseLoopSteps = DetailAboveReleaseLoopSteps(releaseBarSec, releaseStepSec);
-			for (int k = 0; k < releaseLoopSteps; ++k, ++seq)
-			{
-				tUs = natStartUs + static_cast<int64_t>(k) * 1500000;
-				clk.Set(static_cast<double>(tUs) / 1000.0);
-				const SourceResolutionMonitor::ClassicalRefDetailSnapshot refs =
-					SourceResolutionMonitor::CaptureTrackerReferenceDetails(trk, trkH, trkV, kUhdW, kUhdH, true, &retained);
-				const C::ClassicalFreshInput cfiNat =
-					SourceResolutionMonitor::BuildClassicalFreshForChain(native4kFr, refs, false, seq, tUs, 1.5);
-				Assert::IsTrue(static_cast<bool>(cfiNat.detailAboveAtRatio));
-				Assert::IsTrue(cfiNat.detailAboveAtRatio(0.5, 0.5),
-					L"contrast control: true native 4K above floor reports detailAboveAtRatio(0.5, 0.5) == true");
-				est.SetClassicalFresh(cfiNat);
-				const C::LineSnapshot flatPost = MakeFlatSnapshot(kUhdW, kUhdH, 512, seq, tUs, false);
-				Assert::IsTrue(est.SubmitLines(flatPost));
-				if (natReleaseUs < 0 && est.StatusInput().latchNx == 0)
-				{
-					natReleaseUs = tUs;
-					break;
-				}
-			}
-			Assert::IsTrue(natReleaseUs >= 0, L"contrast control: true native 4K releases 1920x1080 latch");
-			Assert::IsTrue(static_cast<double>(natReleaseUs - natStartUs) / 1e6 <= releaseBarSec,
-				L"contrast control: true native 4K releases via ReleasedDetailAbove within debounce + one cadence step");
-			Assert::IsTrue(est.GetCounters().jointLatch.releasesDetailAbove >= 1);
+			AssertNative4KReleasesWithinDebounce(est, clk, rig, seq, tUs);
 		}
 
 		// 20. NEW-MED-1 (M2 voided classical frame in R1):
@@ -3862,28 +3938,8 @@ namespace Tests
 		TEST_METHOD(CarbonHigh1BlindClassicalSofter1080pHoldsWithFiniteRefAndNative4KReleases)
 		{
 			using namespace S2Fx;
-			namespace SR = SourceResolution;
-
-			auto makeBandFrame = [](double ratioVal, double belowPow, double abovePow, double contrastVal,
-				double meanVal, double sigVal) {
-				SR::FrameReading fr;
-				fr.informativeTiles = 8;
-				fr.ratio = ratioVal;
-				fr.ratioH = ratioVal;
-				fr.ratioV = ratioVal;
-				fr.contrast = contrastVal;
-				fr.quantisationFloor = -7.1; // 10-bit uniform floor (~7.943e-8)
-				fr.mean = meanVal;
-				fr.signature = sigVal;
-				fr.verticalPower.assign(129, belowPow);
-				fr.horizontalPower.assign(129, belowPow);
-				for (size_t k = 64; k < 129; ++k)
-				{
-					fr.verticalPower[k] = abovePow;
-					fr.horizontalPower[k] = abovePow;
-				}
-				return fr;
-			};
+			// A14 (LS-IN-SIDT1): the band-frame lambda, the Shot 1 tracker lock, the crisp latch loop and the native 4K release
+			// control are the S2Fx helpers shared with test 19 (same frames, same asserts).
 
 			// Exact Rule 1 1/f^2 natural-image spectral-slope expectation for bins=129 (half=128) at ratio=0.5:
 			// b0=36, b1=57, a0=74, a1=95 -> -2*log10(sqrt(74*95)/sqrt(36*57)) ~= -0.535 dec; minus 0.07 ~= -0.605 dec.
@@ -3894,24 +3950,15 @@ namespace Tests
 			const double nativeFloor = 0.5;
 
 			// Shot 1: Lock SR::Tracker (trk, trkH, trkV) on crisp 1080p->4K (ratio=0.5, ref05 ~= -2.0 dec).
-			SR::Tracker trk, trkH, trkV;
-			for (int f = 0; f < 24; ++f)
-			{
-				const int shot = f / 8;
-				const SR::FrameReading crispFr = makeBandFrame(
-					0.5, 1e-3, 1e-5, 0.25, (shot % 2 == 0) ? 0.35 : 0.65, 0.01 * static_cast<double>(f + 1));
-				const double sec = 0.5 * static_cast<double>(f);
-				trk.Update(crispFr, sec);
-				trkH.Update(SR::AxisFrame(crispFr, false), sec);
-				trkV.Update(SR::AxisFrame(crispFr, true), sec);
-			}
-			const double ref05 = trk.ReferenceDetail(0.5);
-			const double refH05 = trkH.ReferenceDetail(0.5);
-			const double refV05 = trkV.ReferenceDetail(0.5);
+			ClassicalTrackerRig rig;
+			LockTrackersOnCrisp1080p(rig);
+			const double ref05 = rig.trk.ReferenceDetail(0.5);
+			const double refH05 = rig.trkH.ReferenceDetail(0.5);
+			const double refV05 = rig.trkV.ReferenceDetail(0.5);
 			Assert::IsTrue(std::isfinite(ref05) && ref05 < -1.8, L"fixture: combined ReferenceDetail(0.5) is finite (~ -2.0 dec)");
 			Assert::IsTrue(std::isfinite(refH05) && refH05 < -1.8, L"fixture: horizontal ReferenceDetail(0.5) is finite (~ -2.0 dec)");
 			Assert::IsTrue(std::isfinite(refV05) && refV05 < -1.8, L"fixture: vertical ReferenceDetail(0.5) is finite (~ -2.0 dec)");
-			Assert::AreEqual(0.5, trk.Ratio(), 0.05, L"fixture: Tracker locked at 0.5 on crisp Shot 1");
+			Assert::AreEqual(0.5, rig.trk.Ratio(), 0.05, L"fixture: Tracker locked at 0.5 on crisp Shot 1");
 
 			// Latch ChainEstimator at 1920x1080 via real CaptureTrackerReferenceDetails + BuildClassicalFreshForChain.
 			ChainFx::ManualClock clk;
@@ -3924,32 +3971,16 @@ namespace Tests
 			est.SetSynchronous(true);
 			est.SetMode(C::EstimatorMode::On);
 
-			SourceResolutionMonitor::ClassicalRefDetailSnapshot retained;
 			uint64_t seq = 10;
 			int64_t tUs = 0;
-			const SR::FrameReading crispSteady = makeBandFrame(0.5, 1e-3, 1e-5, 0.25, 0.45, 0.50);
-			for (int i = 0; i < 6; ++i, ++seq)
-			{
-				tUs = static_cast<int64_t>(i) * 1500000;
-				clk.Set(static_cast<double>(tUs) / 1000.0);
-				const SourceResolutionMonitor::ClassicalRefDetailSnapshot refs =
-					SourceResolutionMonitor::CaptureTrackerReferenceDetails(trk, trkH, trkV, kUhdW, kUhdH, est.StatusInput().latchNx > 0, &retained);
-				const C::ClassicalFreshInput cfi =
-					SourceResolutionMonitor::BuildClassicalFreshForChain(crispSteady, refs, false, seq, tUs, 1.5);
-				est.SetClassicalFresh(cfi);
-				const C::LineSnapshot up = MakeSynthSnapshot(kUhdW, kUhdH, 1920, 1080, kBilinear, 1,
-					seq, tUs, 99700u + seq, i == 0);
-				Assert::IsTrue(est.SubmitLines(up));
-			}
-			Assert::AreEqual(1920, est.StatusInput().latchNx, L"fixture: ChainEstimator latched 1920x1080 on crisp Shot 1");
-			Assert::AreEqual(1080, est.StatusInput().latchNy);
+			LatchOnCrispShot(est, clk, rig, seq, tUs, 99700u);
 
 			// Shot 2b — Two blind-classical softer 1080p->4K frames (ratio = ratioH = ratioV = 1.0, classical lost
 			// coherence) that still carry a 20-25x stopband cliff above the quantisation floor:
 			//   Case (a): belowPow = 2e-4, abovePow = 1e-5 -> rawD = -1.301 dec, aboveLevel = -5.0 >= -6.6
 			//   Case (b): belowPow = 1e-3, abovePow = 4e-5 -> rawD = -1.398 dec, aboveLevel = -4.398 >= -6.6
-			const SR::FrameReading softerBlindA = makeBandFrame(1.0, 2e-4, 1e-5, 0.25, 0.42, 0.61);
-			const SR::FrameReading softerBlindB = makeBandFrame(1.0, 1e-3, 4e-5, 0.25, 0.52, 0.73);
+			const SR::FrameReading softerBlindA = MakeBandFrame(1.0, 2e-4, 1e-5, 0.25, 0.42, 0.61);
+			const SR::FrameReading softerBlindB = MakeBandFrame(1.0, 1e-3, 4e-5, 0.25, 0.52, 0.73);
 
 			// Mandatory Rule 3 same-input negative controls: prove that the un-sloped (rawD >= ref + 0.07 &&
 			// aboveLevel >= quantisationFloor + 0.5 && non-dither) baseline DOES falsely fire true on BOTH inputs!
@@ -3984,10 +4015,7 @@ namespace Tests
 			{
 				tUs += 1500000;
 				clk.Set(static_cast<double>(tUs) / 1000.0);
-				const SourceResolutionMonitor::ClassicalRefDetailSnapshot refs =
-					SourceResolutionMonitor::CaptureTrackerReferenceDetails(trk, trkH, trkV, kUhdW, kUhdH, true, &retained);
-				const C::ClassicalFreshInput cfiA =
-					SourceResolutionMonitor::BuildClassicalFreshForChain(softerBlindA, refs, false, seq, tUs, 1.5);
+				const C::ClassicalFreshInput cfiA = FreshFromTrackers(rig, softerBlindA, true, seq, tUs);
 				Assert::IsFalse(cfiA.detailAbove, L"HIGH-1 Case (a): detailAbove must remain false");
 				Assert::IsTrue(static_cast<bool>(cfiA.detailAboveAtRatio));
 				Assert::IsFalse(cfiA.detailAboveAtRatio(0.5, 0.5),
@@ -4007,10 +4035,7 @@ namespace Tests
 			{
 				tUs += 1500000;
 				clk.Set(static_cast<double>(tUs) / 1000.0);
-				const SourceResolutionMonitor::ClassicalRefDetailSnapshot refs =
-					SourceResolutionMonitor::CaptureTrackerReferenceDetails(trk, trkH, trkV, kUhdW, kUhdH, true, &retained);
-				const C::ClassicalFreshInput cfiB =
-					SourceResolutionMonitor::BuildClassicalFreshForChain(softerBlindB, refs, false, seq, tUs, 1.5);
+				const C::ClassicalFreshInput cfiB = FreshFromTrackers(rig, softerBlindB, true, seq, tUs);
 				Assert::IsFalse(cfiB.detailAbove, L"HIGH-1 Case (b): detailAbove must remain false");
 				Assert::IsTrue(static_cast<bool>(cfiB.detailAboveAtRatio));
 				Assert::IsFalse(cfiB.detailAboveAtRatio(0.5, 0.5),
@@ -4032,10 +4057,7 @@ namespace Tests
 			{
 				tUs += 1500000;
 				clk.Set(static_cast<double>(tUs) / 1000.0);
-				const SourceResolutionMonitor::ClassicalRefDetailSnapshot refs =
-					SourceResolutionMonitor::CaptureTrackerReferenceDetails(trk, trkH, trkV, kUhdW, kUhdH, true, &retained);
-				const C::ClassicalFreshInput cfiAbr =
-					SourceResolutionMonitor::BuildClassicalFreshForChain(softerBlindB, refs, false, seq, tUs, 1.5);
+				const C::ClassicalFreshInput cfiAbr = FreshFromTrackers(rig, softerBlindB, true, seq, tUs);
 				Assert::IsFalse(cfiAbr.detailAboveAtRatio(0.5, 0.5),
 					L"HIGH-1 ABR check: blind-classical softer 1080p keeps detailAboveAtRatio(0.5, 0.5) == false");
 				est.SetClassicalFresh(cfiAbr);
@@ -4058,39 +4080,11 @@ namespace Tests
 			// Same-pipeline contrast control: true native 4K (ratio=1.0, rawD ~= -0.50 dec near 1/f^2, above floor)
 			// through the EXACT SAME CaptureTrackerReferenceDetails + BuildClassicalFreshForChain MUST release via
 			// ReleasedDetailAbove within the debounce + one cadence step (4.5 s)!
-			const SR::FrameReading native4kFr = makeBandFrame(1.0, 1e-3, 3.16e-4, 0.25, 0.58, 0.88);
+			const SR::FrameReading native4kFr = MakeBandFrame(1.0, 1e-3, 3.16e-4, 0.25, 0.58, 0.88);
 			const double natRawD = SR::DetailAbove(native4kFr, 0.5);
 			Assert::IsTrue(std::isfinite(natRawD) && natRawD >= expectedNaturalDrop - detailMargin && natRawD >= ref05 + detailMargin,
 				L"contrast fixture: true native 4K rawD (~ -0.50 dec) clears both 1/f^2 slope and ref05 + 0.07");
-			const int64_t natStartUs = tUs + 1500000;
-			int64_t natReleaseUs = -1;
-			const double releaseStepSec = 1.5;   // the loop's evaluation cadence (1500000 us below)
-			const double releaseBarSec = DetailAboveReleaseBarSec(est, releaseStepSec);
-			const int releaseLoopSteps = DetailAboveReleaseLoopSteps(releaseBarSec, releaseStepSec);
-			for (int k = 0; k < releaseLoopSteps; ++k, ++seq)
-			{
-				tUs = natStartUs + static_cast<int64_t>(k) * 1500000;
-				clk.Set(static_cast<double>(tUs) / 1000.0);
-				const SourceResolutionMonitor::ClassicalRefDetailSnapshot refs =
-					SourceResolutionMonitor::CaptureTrackerReferenceDetails(trk, trkH, trkV, kUhdW, kUhdH, true, &retained);
-				const C::ClassicalFreshInput cfiNat =
-					SourceResolutionMonitor::BuildClassicalFreshForChain(native4kFr, refs, false, seq, tUs, 1.5);
-				Assert::IsTrue(static_cast<bool>(cfiNat.detailAboveAtRatio));
-				Assert::IsTrue(cfiNat.detailAboveAtRatio(0.5, 0.5),
-					L"contrast control: true native 4K reports detailAboveAtRatio(0.5, 0.5) == true");
-				est.SetClassicalFresh(cfiNat);
-				const C::LineSnapshot flatPost = MakeFlatSnapshot(kUhdW, kUhdH, 512, seq, tUs, false);
-				Assert::IsTrue(est.SubmitLines(flatPost));
-				if (natReleaseUs < 0 && est.StatusInput().latchNx == 0)
-				{
-					natReleaseUs = tUs;
-					break;
-				}
-			}
-			Assert::IsTrue(natReleaseUs >= 0, L"contrast control: true native 4K releases 1920x1080 latch");
-			Assert::IsTrue(static_cast<double>(natReleaseUs - natStartUs) / 1e6 <= releaseBarSec,
-				L"contrast control: true native 4K releases via ReleasedDetailAbove within debounce + one cadence step");
-			Assert::IsTrue(est.GetCounters().jointLatch.releasesDetailAbove >= 1);
+			AssertNative4KReleasesWithinDebounce(est, clk, rig, seq, tUs);
 		}
 	};
 }
