@@ -197,10 +197,11 @@ namespace VpMotionWarmup
 
 	namespace detail
 	{
-		// A hook that only runs at OUTPUT (the occlusion mask, the quantiser, the repair): the cache goes before them.
+		// A hook that only runs at OUTPUT (the occlusion mask, the quantiser): the cache goes before them. NOT the repair: it ranks
+		// first (OutputHookOrder::Ranks::kEncodingRepair 100 < kDejudderCache 248), so the cache goes after a live repair.
 		inline bool OutputStageOnly(const std::string& name)
 		{
-			if (name == "occlusion_mask" || name == "encoding_repair")
+			if (name == "occlusion_mask")
 				return true;
 			if (name.compare(0, 3, "pl:") != 0)
 				return false;
