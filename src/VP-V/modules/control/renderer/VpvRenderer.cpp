@@ -714,15 +714,36 @@ namespace
 
 // A real SkeletonModule from the default (empty) configuration, lane workers off, as the hub's demand; drives the VP-V or Original
 // host the way the renderer does, frame by frame. Contract: tests/BillSceneU7HostTests.cpp (ADDENDUM 2).
+// Appended trailing parameters (after u7UnknownFallbackEngaged): `void* keys, size_t keysSize` (keysSize == sizeof(LiveHostKeys), else -1;
+// a null `keys` is accepted and skips the report). Layout, 8-byte aligned, 288 bytes:
+//   struct LiveHostKeys {
+//       uint64_t rendererKey;                       // the Bill-side host address (the TestHost); Original: the same object as implKey
+//       uint64_t implKey;                           // the ImplState (the extension host key); Original: == rendererKey
+//       uint64_t skeletonHostKey;                   // the key the module holds host state for (OverloadStateOf != null), 0 = none
+//       char     raiseReasonOnRendererKey[256];     // module.RaiseReasonOf(rendererKey), NUL-terminated
+//       uint32_t externalEntriesOnRendererKey;      // module.ExternalEntriesOf(rendererKey)
+//       uint32_t reserved;                          // 0
+//   };
 extern "C" __declspec(dllexport) int __cdecl
 VideoProcessorLibplaceboAnalyzeSceneLiveHostForTest(
 	const uint16_t* luma, uint32_t width, uint32_t height, size_t frames, double sourceRateHz, int vpvPathway,
 	void* results, size_t resultSize, void* answers, size_t answerSize, char* raiseReason, size_t raiseReasonSize,
-	size_t* externalEntries, uint64_t* billSceneAnalyses, int* u7UnknownFallbackEngaged)
+	size_t* externalEntries, uint64_t* billSceneAnalyses, int* u7UnknownFallbackEngaged, void* keys, size_t keysSize)
 {
 	namespace RE = RendererExtension;
+	struct LiveHostKeys
+	{
+		uint64_t rendererKey;
+		uint64_t implKey;
+		uint64_t skeletonHostKey;
+		char raiseReasonOnRendererKey[256];
+		uint32_t externalEntriesOnRendererKey;
+		uint32_t reserved;
+	};
 	try
 	{
+		if (keys && keysSize != sizeof(LiveHostKeys))
+			return -1;
 		const bool vpv = vpvPathway != 0;
 		if (resultSize != sizeof(SceneDetectorResult) || (vpv && answerSize != sizeof(Vpv::Skeleton::SceneAnswer)))
 			return -1;
@@ -839,6 +860,26 @@ VideoProcessorLibplaceboAnalyzeSceneLiveHostForTest(
 		std::memcpy(raiseReason, reason.data(), n);
 		raiseReason[n] = '\0';
 		*externalEntries = module.ExternalEntriesOf(key);
+		if (keys)
+		{
+			LiveHostKeys report = {};
+			const void* rendererKey = &host;
+			report.rendererKey = reinterpret_cast<uint64_t>(rendererKey);
+			report.implKey = reinterpret_cast<uint64_t>(key);
+			// The host the module itself holds state for (it creates it from the lifecycle events it was sent), not copied from implKey.
+			const void* seen[] = { key, rendererKey };
+			for (const void* candidate : seen)
+				if (module.OverloadStateOf(candidate) != nullptr)
+				{
+					report.skeletonHostKey = reinterpret_cast<uint64_t>(candidate);
+					break;
+				}
+			const std::string rendererReason = module.RaiseReasonOf(rendererKey);
+			const size_t m = (std::min)(rendererReason.size(), sizeof(report.raiseReasonOnRendererKey) - 1);
+			std::memcpy(report.raiseReasonOnRendererKey, rendererReason.data(), m);
+			report.externalEntriesOnRendererKey = static_cast<uint32_t>(module.ExternalEntriesOf(rendererKey));
+			std::memcpy(keys, &report, sizeof(report));
+		}
 		if (vpv)
 		{
 			bool engaged = false;
