@@ -96,7 +96,8 @@ namespace FallbackCatalog
 		None,           // BTB and WTW both carried
 		HookFailed,     // libplacebo disabled the carry hook (latched for the session)
 		FrameMixing,    // a late restore cannot follow libplacebo's frame mix (ForTemporal)
-		MixClipsBtb     // libplacebo smooth motion: mixed refreshes clip BTB (WTW kept)
+		MixClipsBtb,    // libplacebo smooth motion: mixed refreshes clip BTB (WTW kept)
+		Refused         // the carry is refused for this source/target (detail = ExtendedRange::Describe text)
 	};
 	Decision BtbWtw(bool preserveRequested, BtbWtwClip clip, const std::string& detail = std::string());
 
