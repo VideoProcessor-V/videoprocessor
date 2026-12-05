@@ -254,6 +254,13 @@ UI (relayed 2026-11-07). Each row: the test, what his UI does now, and the failu
 | CAMFIX-R2-QUANTUM | `GlobalModelFit.cpp` (pair precision, robust scale, competitor filter); `link/FieldCopy.h` `SeedToSourceGrid`; `link/AheadFlow.h` | NVOF fields declare `quantumPx` (0.25 engine px); precision >= the quantum, robust scale = 1.4826 x MAD, a competitor must be separated by max(3 sigma, 2 quanta). Applies to the LIVE seed-path fit as well as the ahead fit: fewer `Ambiguous` records (4K 480 px/s 115/117 -> 0). Fit cost, 4K 480 ahead median / p95 ms: 24p 12.44 / 26.94 -> 7.49 / 9.88, 59.94p 7.66 / 11.37 -> 7.58 / 9.84 (one run each). | `quantumPx = 0` (no NVOF field) keeps the previous fit exactly | camera-fit behaviour change (VP-V) |
 | CAMFIX-R4-E1 | `matcher/DejudderWarp.cpp` camera-guided E1 | E1 never runs on a seeded field; when planned it is counted and shown ("E1 skip idle"), as the narrow-idle line. | camera guidance off: no E1 pass | visible skip |
 
+## P-BILL-2: LibplaceboVideoRenderer.cpp Bill lines restored (2026-12-05, branch claude/p-bill-2)
+
+- S3 (`PrepareRawPayload`): pure-addition hook. A tagged `else if (!nativeRgbUpload && VpvHostAccess::PrepareRawPayload(...)) {}` branch precedes Bill's `else if (!nativeRgbUpload)`, which is byte-identical to Bill 246353416. PrepareRawPayload is evaluated only when `!nativeRgbUpload`, returns false on Original, and sets formattedContract only when it returns true; no `else` follows Bill's block, so Original control flow is unchanged.
+- S1 (`tunnelRgbFallback`): reduction. The VP-V term `IsExtraTunnelRgbFallback(...)` now comes first so Bill's continuation lines (through `rgbBitAlignment == 2);`) are verbatim; only the first line stays changed. Both operands are pure reads.
+- S8 (`PrefillTargetLocked`): reduction. The `AlphaQueuePolicy::ClampDesiredDepthToCapacity(` line is Bill's text again; first and last lines stay wrapped.
+- S2, S4, S5, S6, S7 and the S1/S8 changed lines stay in place; justification in D:/codex/vp-handover/p3-audit/p-bill-2-spec.md.
+
 ## Open (not yet a row)
 
 (e2) and (e3) items are in the sweep note, section 5: `D:\codex\videoprocessor\skeleton-notes\divergence-sweep-firstpass.md`. They become rows only after the owner decides revert, gate, or register.

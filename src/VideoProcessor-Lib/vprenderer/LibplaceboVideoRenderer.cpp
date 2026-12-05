@@ -13244,13 +13244,13 @@ struct LibplaceboVideoRenderer::Impl
 		const int height = static_cast<int>(state.displayMode->FrameHeight());
 		DolbyVisionLuminanceStatus frameDvLuminance;
 		AlphaNativeRgbLayout nativeRgbLayout;
-		const bool tunnelRgbFallback = (state.dolbyVisionTunnel && // VPV-HOOK
+		const bool tunnelRgbFallback = VpvHostAccess::IsExtraTunnelRgbFallback(*this, state, convertedPayload) || // VPV-HOOK
+			state.dolbyVisionTunnel && // VPV-HOOK
 			DolbyVisionTunnelEncodingSupported(state.videoFrameEncoding) &&
 			convertedPayload && !convertedPayload->dolby.valid &&
 			convertedPayload->dolby.allowSdrFallback &&
 			(convertedPayload->dolby.rgbBitAlignment == 1 ||
-				convertedPayload->dolby.rgbBitAlignment == 2)) || // VPV-HOOK
-			VpvHostAccess::IsExtraTunnelRgbFallback(*this, state, convertedPayload); // VPV-HOOK
+				convertedPayload->dolby.rgbBitAlignment == 2);
 		const bool tunnelActive =
 			state.dolbyVisionTunnel && !tunnelRgbFallback;
 		// A tunnel frame without a valid packet is the SDR picture it carries,
@@ -13330,8 +13330,11 @@ struct LibplaceboVideoRenderer::Impl
 			uvPixels = view.uv;
 			formattedContract = { VideoFrameSampleRange::LIMITED, 10, 6 };
 		}
-		else if (!nativeRgbUpload && !VpvHostAccess::PrepareRawPayload( // VPV-HOOK
+		else if (!nativeRgbUpload && VpvHostAccess::PrepareRawPayload( // VPV-HOOK
 			*this, state, convertedPayload, formattedContract)) // VPV-HOOK
+		{ // VPV-HOOK: VP-V raw payload; PrepareRawPayload has set formattedContract
+		} // VPV-HOOK
+		else if (!nativeRgbUpload)
 		{
 			if (!convertedPayload || convertedPayload->pixels.empty())
 				return false;
@@ -27990,7 +27993,7 @@ void LibplaceboVideoRenderer::ClearQueueLocked(const char* reason)
 size_t LibplaceboVideoRenderer::PrefillTargetLocked() const
 {
 	return VpvHostAccess::ResolveQueueTarget(*this, m_useFrameQueue ? // VPV-HOOK
-		AlphaQueuePolicy::ClampDesiredDepthToCapacity( // VPV-HOOK
+		AlphaQueuePolicy::ClampDesiredDepthToCapacity(
 			m_frameQueueDesiredDepth, m_frameQueueMaxSize) : 1); // VPV-HOOK
 }
 
