@@ -439,6 +439,151 @@ namespace Tests
 				Assert::IsFalse(leakLineShown(), L"reset for the following tests");
 			}
 
+			// LS-IN-CAP item 5, R7 M1 (a): a HostBinding torn down FROM INSIDE a reader section on the same thread. The section
+			// cannot finish before the teardown returns, so the destructor waits only for OTHER threads' sections and parks the
+			// state; ResyncExtension::TeardownsInsideSection() counts it and the Fallbacks status shows a line beginning
+			// "resync_teardown_in_section"; LeakedSnapshotsAtTeardown is unchanged (it is not a stored copy).
+			// The section is a real one, not a stand-in: the thread-local record is private to ResyncExtension.cpp, so raising
+			// inSection by hand would not be on that record. ResyncExtension::OnFrame (Begin) takes the host's state through
+			// SnapshotFor (a Section) and calls the FrameSeal subscribers inside it, so a subscriber that destroys the binding is
+			// a teardown inside a section on the render thread.
+			// Fail, never hang: the frame runs on a worker thread; if it has not returned within kTeardownLimit (5 s, derived as in
+			// the methods above) the worker is detached - everything it touches is owned by a shared_ptr it holds - and the test
+			// FAILS. ResetLeakedSnapshotsForTest clears both counters before and after.
+			// RED on the base: TeardownsInsideSection / ResetLeakedSnapshotsForTest do not exist (and the base destructor would
+			// spin forever on the frame's own copy).
+			TEST_METHOD(HostBindingTeardownInsideItsOwnSectionReturnsAndIsCountedNotLeaked)
+			{
+				constexpr std::chrono::milliseconds kTeardownLimit(5000);
+				ResyncExtension statusExt;
+				FakeRenderer live;
+				auto lineShown = [&](const std::string& prefix)
+				{
+					for (const std::string& line : StatusLines(statusExt, &live, RE::StatusKind::Fallbacks))
+						if (line.compare(0, prefix.size(), prefix) == 0)
+							return true;
+					return false;
+				};
+				ResyncExtension::ResetLeakedSnapshotsForTest();
+				struct ResetAtExit { ~ResetAtExit() { ResyncExtension::ResetLeakedSnapshotsForTest(); } } resetAtExit;   // also when an assert throws
+				Assert::IsFalse(lineShown("resync_teardown_in_section"), L"clean start: no teardown-in-section line");
+
+				struct Rig
+				{
+					ResyncExtension ext;
+					VpResync::Shadow shadow;
+					VpResync::Drive drive;
+					int key = 0;
+					std::unique_ptr<Vpv::Resync::HostBinding> binding;
+					std::atomic<int> tornInCallback{ 0 };
+					std::atomic<bool> returned{ false };
+				};
+				std::shared_ptr<Rig> rig = std::make_shared<Rig>();
+				rig->binding.reset(new Vpv::Resync::HostBinding(&rig->key, rig->shadow, rig->drive));
+				Assert::IsTrue(rig->binding->Registered());
+				Apply(rig->ext, &rig->key, "on");
+				VpSeal::FrameSeal* seal = ResyncExtension::SealFor(&rig->key);
+				Assert::IsNotNull(seal, L"the host's FrameSeal");
+				Rig* raw = rig.get();
+				seal->Subscribe("ls-in-cap teardown inside section", [raw](const std::shared_ptr<VpIndicator::Indicator>&, uint64_t, VpSeal::FrameSeal::Changed)
+				{
+					if (raw->tornInCallback.fetch_add(1) == 0)
+						raw->binding.reset();   // the teardown, inside OnFrame's section, on this thread
+				});
+				for (int64_t s = 1; s <= 2; ++s)
+				{
+					RE::IngressContext c = Frame(&rig->key, s);
+					rig->ext.OnIngress(c);
+				}
+				const uint64_t leakedBefore = ResyncExtension::LeakedSnapshotsAtTeardown();
+				const uint64_t insideBefore = ResyncExtension::TeardownsInsideSection();
+				std::thread frame([rig]()
+				{
+					RE::FrameContext c;
+					c.host = &rig->key;
+					c.phase = RE::FramePhase::Begin;
+					c.seq = 1;
+					rig->ext.OnFrame(c);
+					rig->returned.store(true, std::memory_order_release);
+				});
+				const auto deadline = std::chrono::steady_clock::now() + kTeardownLimit;
+				while (!rig->returned.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				const bool inTime = rig->returned.load(std::memory_order_acquire);
+				if (inTime)
+					frame.join();
+				else
+					frame.detach();   // it owns `rig`; the test fails below instead of hanging
+				Assert::IsTrue(inTime, L"a teardown from inside its own section must return (it cannot wait for itself)");
+				Assert::AreEqual(1, rig->tornInCallback.load(), L"the subscriber ran inside the frame's section and tore the binding down");
+				Assert::IsTrue(rig->binding == nullptr, L"the binding is gone");
+				Assert::AreEqual<uint64_t>(insideBefore + 1, ResyncExtension::TeardownsInsideSection(), L"counted as a teardown inside a section");
+				Assert::IsTrue(lineShown("resync_teardown_in_section"), L"and shown (resync_teardown_in_section ...)");
+				Assert::AreEqual<uint64_t>(leakedBefore, ResyncExtension::LeakedSnapshotsAtTeardown(), L"not counted as a leaked stored copy");
+				Assert::IsTrue(ResyncExtension::LookupFor(&rig->key) == nullptr, L"unregistered");
+				ResyncExtension::ResetLeakedSnapshotsForTest();
+				Assert::IsFalse(lineShown("resync_teardown_in_section"), L"reset for the following tests");
+			}
+
+			// LS-IN-CAP item 5, R7 M1 (b): sections that END just before or while the teardown runs leave no stored copy, so
+			// nothing is counted. ~Section releases its strong reference BEFORE it lowers inSection; the reverse order lets the
+			// destructor see inSection == 0 while the section's reference is still alive and count a false leak.
+			// Deterministic part: one public call (StormHeld, a section) on another thread, joined, then the teardown.
+			// Race part: kRounds bindings, each torn down while a reader thread keeps entering and leaving sections through
+			// StormHeld(host); every round's leak delta must be 0 (a wrong order shows as a count > 0 in a round where the race hits;
+			// a stress check: it can pass on a wrong order when the race never hits, never fail on a right one).
+			// kRounds = 200: each round is a few microseconds of teardown against a reader looping without sleeps.
+			// Negative control: the same rounds count nothing for teardowns inside a section either.
+			// RED on the base: ResetLeakedSnapshotsForTest / TeardownsInsideSection do not exist.
+			TEST_METHOD(SectionsEndedBeforeOrDuringTeardownCountNoLeak)
+			{
+				constexpr int kRounds = 200;
+				ResyncExtension::ResetLeakedSnapshotsForTest();
+				struct ResetAtExit { ~ResetAtExit() { ResyncExtension::ResetLeakedSnapshotsForTest(); } } resetAtExit;   // also when an assert throws
+				const uint64_t leakedBefore = ResyncExtension::LeakedSnapshotsAtTeardown();
+				const uint64_t insideBefore = ResyncExtension::TeardownsInsideSection();
+				{
+					VpResync::Shadow shadow;
+					VpResync::Drive drive;
+					int key = 0;
+					std::unique_ptr<Vpv::Resync::HostBinding> binding(new Vpv::Resync::HostBinding(&key, shadow, drive));
+					std::thread reader([&key]() { (void)ResyncExtension::StormHeld(&key); });
+					reader.join();
+					binding.reset();
+					Assert::AreEqual<uint64_t>(leakedBefore, ResyncExtension::LeakedSnapshotsAtTeardown(),
+						L"a section that ended before the teardown is no leak");
+				}
+				int leakyRounds = 0;
+				for (int round = 0; round < kRounds; ++round)
+				{
+					VpResync::Shadow shadow;
+					VpResync::Drive drive;
+					int key = 0;
+					std::unique_ptr<Vpv::Resync::HostBinding> binding(new Vpv::Resync::HostBinding(&key, shadow, drive));
+					std::atomic<bool> stop{ false }, started{ false };
+					std::thread reader([&]()
+					{
+						while (!stop.load(std::memory_order_acquire))
+						{
+							(void)ResyncExtension::StormHeld(&key);
+							started.store(true, std::memory_order_release);
+						}
+					});
+					while (!started.load(std::memory_order_acquire))
+						std::this_thread::yield();
+					const uint64_t before = ResyncExtension::LeakedSnapshotsAtTeardown();
+					binding.reset();
+					stop.store(true, std::memory_order_release);
+					reader.join();
+					if (ResyncExtension::LeakedSnapshotsAtTeardown() != before)
+						++leakyRounds;
+				}
+				Assert::AreEqual(0, leakyRounds, L"sections ending during the teardown never count a stored-copy leak");
+				Assert::AreEqual<uint64_t>(leakedBefore, ResyncExtension::LeakedSnapshotsAtTeardown());
+				Assert::AreEqual<uint64_t>(insideBefore, ResyncExtension::TeardownsInsideSection(),
+					L"negative control: no teardown ran inside a section of its own thread");
+			}
+
 			TEST_METHOD(SignalRateIsBillsValueUnlessDriving)
 			{
 				ResyncExtension ext;
