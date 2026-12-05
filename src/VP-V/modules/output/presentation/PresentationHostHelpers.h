@@ -147,6 +147,7 @@ namespace Vpv
 			uint64_t displayLutSignature = 0;
 			std::string fallbacksHeading;
 			const PipelineSlots::Registry& pipelineSlots;
+			const OutputEncodingRepair::DisableLatch* repairLatch = nullptr;   // SCO-O-1
 		};
 
 		VpRepeatReuse::VpContext BuildRepeatReuseContext(const RepeatReuseHost& h,
