@@ -86,6 +86,19 @@ namespace
 		return next < 0 ? text.mid(at) : text.mid(at, next - at + 1);
 	}
 
+	bool ownedByBillsWindow(ConfigEditorWindow& window, const QString& name)
+	{
+		for (QObject* object : window.findChildren<QObject*>(name))
+		{
+			QObject* p = object;
+			while (p && !qobject_cast<QDialog*>(p) && p != &window)
+				p = p->parent();
+			if (p == &window)
+				return true;
+		}
+		return false;
+	}
+
 	void selectDialogPage(QDialog& dlg, const char* name)
 	{
 		VpvConfigEditorAccess::SelectDialogPage(dlg, QString::fromLatin1(name));
@@ -444,7 +457,7 @@ namespace
 	void testLedDrivePageAndLiveSwitches()
 	{
 		QTemporaryDir dir;
-		const QString path = writeSplit(dir, "[vprenderer.First]\nquality: high\n"
+		const QString path = writeSplit(dir, "[vprenderer.First]\nquality: high\n[vprenderer.Second]\nquality: high\n"
 			"[vprenderer.zoom]\nlabel: Off (whole picture)\nautomatic_crop: false\n"
 			"[vprenderer.zoom.black_bars]\nlabel: Black bars removed\nautomatic_crop: true\n"
 			"[shader.standard]\ntype: multi\nlabel: Off\n"
@@ -525,27 +538,26 @@ namespace
 		require(!method->isEnabled(), "Switching the experiment off did not grey out its options");
 		saveVpv(dlg);
 		require(readText(vpv).contains("ftb_custom_dim: off"), "Switching the experiment off was not saved");
-		// Live switches: visible buttons next to Bill's shader and zoom lists (BILL-WINDOW + the VP-V live-toggle hook).
-		window.selectPage(static_cast<int>(Vpv::ConfigPageDirectory::BillPageNames().indexOf(QStringLiteral("Standard shaders"))));
+		// Live switch (rule 32: no per-feature hook in Bill's files): the VP-V dialog's "Use in VP" button beside its profile
+		// picker selects the shown renderer profile in the running VP; Bill's window gains no live switch.
+		auto* picker = requireControl<QComboBox>(dlg, Vpv::ObjectName(QStringLiteral("profile")));
+		auto* liveSwitch = requireControl<QPushButton>(dlg, QStringLiteral("vpv.profile.live_toggle"));
+		require(picker->count() >= 2, "the VP-V profile picker does not list both renderer profiles");
+		const QString first = picker->itemData(0).toString();
+		const QString second = picker->itemData(1).toString();
+		picker->setCurrentIndex(1);
 		QCoreApplication::processEvents();
-		auto* shaders = requireControl<QListWidget>(window, QStringLiteral("config.shader.standard.items"));
-		require(selectSection(shaders, QStringLiteral("shader.standard.sigma_delta")), "Shader fixture missing");
-		auto* shaderSwitch = requireControl<QPushButton>(window, QStringLiteral("config.shader.standard.live_toggle"));
-		window.setActiveProfileStatusForTesting({}, {}, {}, {}, {});
+		window.setActiveProfileStatusForTesting({}, first, {}, {}, {});
 		QCoreApplication::processEvents();
-		require(shaderSwitch->text() == QStringLiteral("Switch on in VP"), "An inactive shader does not offer Switch on in VP");
-		window.setActiveProfileStatusForTesting({}, {}, {}, {}, { QStringLiteral("shader.standard.sigma_delta") });
+		require(liveSwitch->text() == QStringLiteral("Use in VP") && liveSwitch->isEnabled(),
+			("An inactive renderer profile does not offer Use in VP: " + S(liveSwitch->text())).c_str());
+		window.setActiveProfileStatusForTesting({}, second, {}, {}, {});
 		QCoreApplication::processEvents();
-		require(shaderSwitch->text() == QStringLiteral("Switch off in VP"), "An active shader does not offer Switch off in VP");
-		auto* zoomProfiles = requireControl<QListWidget>(window, QStringLiteral("config.vprenderer.zoom.profiles"));
-		require(selectSection(zoomProfiles, QStringLiteral("vprenderer.zoom.black_bars")), "Zoom fixture missing");
-		auto* zoomSwitch = requireControl<QPushButton>(window, QStringLiteral("config.vprenderer.zoom.live_toggle"));
-		window.setActiveProfileStatusForTesting({}, {}, {}, {}, {}, true, QStringLiteral("vprenderer.zoom"));
-		QCoreApplication::processEvents();
-		require(zoomSwitch->text() == QStringLiteral("Use in VP") && zoomSwitch->isEnabled(), "An inactive zoom profile does not offer Use in VP");
-		window.setActiveProfileStatusForTesting({}, {}, {}, {}, {}, true, QStringLiteral("vprenderer.zoom.black_bars"));
-		QCoreApplication::processEvents();
-		require(zoomSwitch->text() == QStringLiteral("In use in VP") && !zoomSwitch->isEnabled(), "The active zoom profile is not shown as in use");
+		require(liveSwitch->text() == QStringLiteral("In use in VP") && !liveSwitch->isEnabled(),
+			("The active renderer profile is not shown as in use: " + S(liveSwitch->text())).c_str());
+		for (const char* name : { "vpv.profile.live_toggle", "config.shader.standard.live_toggle", "config.vprenderer.zoom.live_toggle",
+				"config.vprenderer.live_toggle" })
+			require(!ownedByBillsWindow(window, QString::fromLatin1(name)), (std::string("Bill's window gained a live switch: ") + name).c_str());
 	}
 
 	void testAdvancedLedSettingsMatchTheParser()
@@ -1401,25 +1413,38 @@ namespace
 		require(!withVpv.contains("dejudder_strength"), "A VP-V key leaked into VideoProcessor.cfg");
 	}
 
+	// #53 / #54 (rule 32): the standard-shader settings panel and the VP add-ons list live on the VP-V dialog's Output >
+	// Advanced card "Shader settings (VP-V shaders)" (objects vpv.shader.*), bound to the [shader.standard.*] profiles of
+	// vpv.cfg. API assumed (round 3): vpv.shader.items (list, item data = section), vpv.shader.addons,
+	// vpv.shader.setting.<param>, vpv.shader.settings_note.
+	QListWidget* vpvShaderList(QDialog& dlg)
+	{
+		auto* items = requireControl<QListWidget>(dlg, QStringLiteral("vpv.shader.items"));
+		auto* output = requireControl<QWidget>(dlg, Vpv::ObjectName(QStringLiteral("output")));
+		require(output->isAncestorOf(items), "the VP-V shader list is not on the Output unit");
+		return items;
+	}
+
 	void testShaderAddonsList()
 	{
-		// Owner 2026-10-16: selecting a shader VP adds to lists VP's add-ons for it (Bill's Standard shaders page + hook).
+		// Owner 2026-10-16: selecting a shader VP adds to lists VP's add-ons for it (cost, motion, recommended).
 		QTemporaryDir dir;
-		const QString path = writeSplit(dir, "[shader.standard]\ntype: multi\nlabel: Off\n"
+		const QString path = writePair(dir, "[general]\nrenderer: VP Renderer\n",
+			"[shader.standard]\ntype: multi\nlabel: Off\n"
 			"[shader.standard.ssim]\nshader_type: custom\nlabel: SSimDownscaler\nstage: post_resize\norder: 20\nglsl_file: SSimDownscaler.glsl\n"
 			"[shader.standard.invert]\nshader_type: custom\nlabel: Invert\nstage: post_resize\norder: 30\nglsl_file: Invert.glsl\n");
 		ConfigEditorWindow window(path, 0, true);
-		(void)openVpv(window);
-		auto* items = requireControl<QListWidget>(window, QStringLiteral("config.shader.standard.items"));
-		auto* addons = requireControl<QLabel>(window, QStringLiteral("config.shader.standard.addons"));
-		require(rowOfText(items, QStringLiteral("SSimDownscaler")) >= 0 && rowOfText(items, QStringLiteral("Invert")) >= 0, "shader items listed");
-		items->setCurrentRow(rowOfText(items, QStringLiteral("SSimDownscaler")));
-		QCoreApplication::processEvents();
+		QDialog& dlg = openVpv(window);
+		QListWidget* items = vpvShaderList(dlg);
+		auto* addons = requireControl<QLabel>(dlg, QStringLiteral("vpv.shader.addons"));
+		require(selectSection(items, QStringLiteral("shader.standard.ssim")), "the SSimDownscaler profile of vpv.cfg is not listed");
 		require(!addons->isHidden() && addons->text().contains(QStringLiteral("SSIM / faithful blend")) &&
-			addons->text().contains(QStringLiteral("Grain map from motion")), ("SSimDownscaler does not list its add-ons: " + S(addons->text().left(200))).c_str());
-		items->setCurrentRow(rowOfText(items, QStringLiteral("Invert")));
-		QCoreApplication::processEvents();
+			addons->text().contains(QStringLiteral("Grain map from motion")),
+			("SSimDownscaler does not list its add-ons: " + S(addons->text().left(200))).c_str());
+		require(selectSection(items, QStringLiteral("shader.standard.invert")), "the Invert profile of vpv.cfg is not listed");
 		require(addons->isHidden(), "a shader without VP add-ons shows the list");
+		for (const char* name : { "vpv.shader.addons", "vpv.shader.items", "config.shader.standard.addons" })
+			require(!ownedByBillsWindow(window, QString::fromLatin1(name)), (std::string("Bill's window gained: ") + name).c_str());
 	}
 
 	void testShaderSettingsComeFromTheShaderFile()
@@ -1433,70 +1458,72 @@ namespace
 			"//!PARAM bits\n//!DESC Output bits\n//!TYPE DEFINE\n//!MINIMUM 8\n//!MAXIMUM 10\n10\n\n"
 			"//!HOOK OUTPUT\n//!BIND HOOKED\nvec4 hook() { return HOOKED_tex(HOOKED_pos); }\n");
 		writeBytes(dir.filePath(QStringLiteral("shaders/Plain.glsl")), "//!HOOK OUTPUT\n//!BIND HOOKED\nvec4 hook() { return HOOKED_tex(HOOKED_pos); }\n");
-		const QString path = writeSplit(dir, "[vprenderer.First]\nquality: high\n[shader.standard]\ntype: multi\nlabel: Off\n"
+		const QString path = writePair(dir, "[general]\nrenderer: VP Renderer\n[vprenderer.First]\nquality: high\n",
+			"[shader.standard]\ntype: multi\nlabel: Off\n"
 			"[shader.standard.dither]\nshader_type: custom\nlabel: Test dither\nglsl_file: Test dither.glsl\nparam_noise_amplitude: 0.3\n"
 			"[shader.standard.plain]\nshader_type: custom\nlabel: Plain\nglsl_file: Plain.glsl\n");
+		const QString vpv = vpvPathFor(path);
+		const QByteArray hostBefore = readBytes(path);
 		ConfigEditorWindow window(path, 0, true);
-		(void)openVpv(window);
-		window.selectPage(static_cast<int>(Vpv::ConfigPageDirectory::BillPageNames().indexOf(QStringLiteral("Standard shaders"))));
-		auto* shaders = requireControl<QListWidget>(window, QStringLiteral("config.shader.standard.items"));
+		QDialog& dlg = openVpv(window);
+		QListWidget* shaders = vpvShaderList(dlg);
 		require(selectSection(shaders, QStringLiteral("shader.standard.dither")), "dither shader missing");
-		auto* noise = requireControl<QDoubleSpinBox>(window, QStringLiteral("config.shader.standard.setting.noise_amplitude"));
+		auto* noise = requireControl<QDoubleSpinBox>(dlg, QStringLiteral("vpv.shader.setting.noise_amplitude"));
 		require(std::abs(noise->value() - 0.3) < 1e-9, "The configured value is not shown");
 		require(std::abs(noise->maximum() - 0.5) < 1e-9 && noise->minimum() == 0.0, "The shader's range is not used");
-		require(requireControl<QSpinBox>(window, QStringLiteral("config.shader.standard.setting.bits"))->value() == 10, "The shader's default is not shown");
-		auto* motion = requireControl<QCheckBox>(window, QStringLiteral("config.shader.standard.setting.motion"));
+		require(requireControl<QSpinBox>(dlg, QStringLiteral("vpv.shader.setting.bits"))->value() == 10, "The shader's default is not shown");
+		auto* motion = requireControl<QCheckBox>(dlg, QStringLiteral("vpv.shader.setting.motion"));
 		require(!motion->isChecked(), "The on/off setting does not show its default (off)");
-		requireControl<QDoubleSpinBox>(window, QStringLiteral("config.shader.standard.setting.strength"));
+		requireControl<QDoubleSpinBox>(dlg, QStringLiteral("vpv.shader.setting.strength"));
 		motion->setChecked(true);
 		noise->setValue(0.2);
 		QCoreApplication::processEvents();
-		saveBill(window);
-		require(readText(path).contains("param_noise_amplitude: 0.2"), "The shader setting was not saved");
-		require(readText(path).contains("param_motion: 1"), "The tick box did not save 1");
+		saveVpv(dlg);
+		const QByteArray saved = sectionBlock(readText(vpv), "[shader.standard.dither]");
+		require(saved.contains("param_noise_amplitude: 0.2"), "The shader setting was not saved to vpv.cfg");
+		require(saved.contains("param_motion: 1"), "The tick box did not save 1");
+		require(readBytes(path) == hostBefore, "the VP-V shader save changed VideoProcessor.cfg");
 		require(selectSection(shaders, QStringLiteral("shader.standard.plain")), "plain shader missing");
-		require(requireControl<QLabel>(window, QStringLiteral("config.shader.standard.settings_note"))->text().contains(QStringLiteral("no adjustable settings")),
+		require(requireControl<QLabel>(dlg, QStringLiteral("vpv.shader.settings_note"))->text().contains(QStringLiteral("no adjustable settings")),
 			"A shader without settings does not say so");
+		for (const char* name : { "vpv.shader.setting.noise_amplitude", "config.shader.standard.setting.noise_amplitude",
+				"config.shader.standard.settings_note" })
+			require(!ownedByBillsWindow(window, QString::fromLatin1(name)), (std::string("Bill's window gained: ") + name).c_str());
 	}
 
+	// #55 (rule 32): the VP-V dialog's Save / Apply checks vpv.cfg's [shortcuts] laid over a read-only copy of Bill's
+	// document (ShortcutIssues): a duplicate of Bill's fixed shortcut or an invalid chord in a VP-V shortcut blocks the
+	// save with the reason; a non-conflicting VP-V shortcut saves (negative control). Bill's window gains no check.
 	void testShortcutConflictsBlockApply()
 	{
-		// Audit 2026-10-16: duplicate or invalid shortcuts block Apply with the reason; a corrected one re-enables it.
-		QTemporaryDir directory;
-		const QString path = copyDeployedFixture(directory);
-		ConfigEditorWindow window(path, 0, true);
-		(void)openVpv(window);
-		window.show();
-		QCoreApplication::processEvents();
-		QPushButton* apply = requireControl<QPushButton>(window, QStringLiteral("applyConfiguration"));
-		QLabel* status = requireControl<QLabel>(window, QStringLiteral("configurationStatus"));
-		QLineEdit* capture1 = requireControl<QLineEdit>(window, QStringLiteral("config.shortcuts.capture_1"));
-		capture1->setText(QStringLiteral("Ctrl+2"));
-		QCoreApplication::processEvents();
-		require(!apply->isEnabled(), "A duplicate fixed shortcut left Apply enabled");
-		require(status->text().contains(QStringLiteral("must be unique")), "A duplicate fixed shortcut did not say why Apply is blocked");
-		require(capture1->property("invalid").toBool(), "A duplicate fixed shortcut was not marked");
-		capture1->setText(QStringLiteral("Ctrl+"));
-		QCoreApplication::processEvents();
-		require(!apply->isEnabled(), "A shortcut that cannot be canonicalised left Apply enabled");
-		require(status->text().contains(QStringLiteral("not a valid shortcut")), "An invalid shortcut did not say why Apply is blocked");
-		capture1->setText(QStringLiteral("Ctrl+9"));
-		QCoreApplication::processEvents();
-		require(apply->isEnabled() && !capture1->property("invalid").toBool(), "A corrected shortcut did not re-enable Apply");
-		QLineEdit* queueShortcut = requireControl<QLineEdit>(window, QStringLiteral("config.queue.shortcut"));
-		queueShortcut->setText(QStringLiteral("Ctrl+I"));
-		QCoreApplication::processEvents();
-		require(!apply->isEnabled(), "A profile shortcut taking a fixed shortcut left Apply enabled");
-		require(status->text().contains(QStringLiteral("already the fixed shortcut")), "A profile shortcut clash did not say why Apply is blocked");
-		queueShortcut->setText(QStringLiteral("A"));
-		QCoreApplication::processEvents();
-		require(apply->isEnabled(), "A profile shortcut paired with a render.N chord blocked Apply");
-		queueShortcut->setText(QStringLiteral("ctrl+alt+q"));
-		QCoreApplication::processEvents();
-		saveBill(window);
-		const QByteArray saved = readBytes(path);
-		require(saved.contains("capture_1: Ctrl+9") && saved.contains("shortcut: Ctrl+Alt+Q"), "Corrected shortcuts were not saved");
-		require(queueShortcut->text() == QStringLiteral("Ctrl+Alt+Q"), "The shortcut field did not show the saved canonical spelling");
+		const QByteArray host = "[general]\nrenderer: VP Renderer\n[shortcuts]\nfullscreen_toggle: Ctrl+Alt+F\n";
+		const auto attempt = [&host](const QByteArray& vpvShortcut, QString& status) -> bool
+		{
+			QTemporaryDir dir;
+			const QByteArray vpvBefore = QByteArray("[shortcuts]\nstate_report: ") + vpvShortcut + "\n[general]\nfile_av_offset_ms: 5\n";
+			const QString path = writePair(dir, host, vpvBefore);
+			const QByteArray hostBefore = readBytes(path);
+			ConfigEditorWindow window(path, 0, true);
+			QDialog& dlg = openVpv(window);
+			requireControl<QSpinBox>(dlg, QStringLiteral("config.general.file_av_offset_ms"))->setValue(9);
+			QCoreApplication::processEvents();
+			const bool saved = VpvConfigEditorAccess::SaveVpvDialog(dlg, &status);
+			QCoreApplication::processEvents();
+			require(readBytes(path) == hostBefore, "the VP-V save attempt changed VideoProcessor.cfg");
+			if (!saved)
+				require(readBytes(vpvPathFor(path)) == vpvBefore, "a blocked VP-V save still wrote vpv.cfg");
+			require(!ownedByBillsWindow(window, QStringLiteral("vpv.shortcut_issues")), "Bill's window gained a VP-V shortcut check");
+			return saved;
+		};
+		QString status;
+		require(!attempt("Ctrl+Alt+F", status), "A VP-V shortcut duplicating Bill's fixed shortcut did not block the save");
+		require(status.contains(QStringLiteral("state_report")) && status.contains(QStringLiteral("fixed shortcut")),
+			("The blocked save does not say why: " + S(status)).c_str());
+		status.clear();
+		require(!attempt("Ctrl+", status), "An invalid VP-V shortcut did not block the save");
+		require(status.contains(QStringLiteral("not a valid shortcut")), ("The invalid shortcut does not say why: " + S(status)).c_str());
+		status.clear();
+		require(attempt("Ctrl+Alt+Q", status), ("Negative control: a non-conflicting VP-V shortcut did not save: " + S(status)).c_str());
 	}
 
 	// ---- load migrations on both files (#26 #42) ---------------------------------------------------------------

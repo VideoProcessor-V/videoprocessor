@@ -17,7 +17,7 @@
 //  1  Bill queue controls greyed where VP-V owns them (3038)                BILL-WINDOW  Restored2
 //  2  Cancel runs every load migration (10926)                              BOTH FILES   Restored2
 //  3  Dynamic Drive alias section kept (11717)                              DIALOG       Restored2
-//  4  Dynamic Drive page and live switches (2552)                           DIALOG+BILL  Restored2
+//  4  Dynamic Drive page and live switches (2552)                           DIALOG       Restored2
 //  5  Original queue page and presets are Bill's (2991)                     BILL-WINDOW  Restored2
 //  6  UTF-8 BOM and equals separator (10993)                                BOTH FILES   Restored2
 //  7  active-picture lookahead automatic when absent (2925)                 DIALOG       Restored2
@@ -67,14 +67,17 @@
 // 51  save asks when the file changed on disk (10765)                       BOTH FILES   Restored2
 // 52  separated profiles keep a Tone Mapping profile under quality
 //     retirement (lambda, 6071)                                             BILL-WINDOW  Restored2
-// 53  shader add-ons list (1949)                                            BILL-WINDOW  Restored2
-// 54  shader settings come from the shader file (3134)                      BILL-WINDOW  Restored2
-// 55  shortcut conflicts block Apply (7180)                                 BILL-WINDOW  Restored2
+// 53  shader add-ons list (1949)                                            DIALOG       Restored2
+// 54  shader settings come from the shader file (3134)                      DIALOG       Restored2
+// 55  shortcut conflicts block Apply (7180)                                 DIALOG       Restored2
 // 56  temporal dither buttons (2013)                                        DIALOG       here
 // 57  unfocused number boxes ignore the wheel (11937)                       DIALOG       here
 // 58  unsaved edits ask on close and exit (11793)                           BOTH FILES   Restored2
 //
 // Port notes (where the c9a7 / end-state architecture changes HOW, not WHAT, a test checks):
+// - Round 3 (rule 32, no per-feature hooks in Bill's files): #4's live switch, #53 / #54's shader panel and #55's
+//   shortcut check live in the VP-V dialog (vpv.profile.live_toggle, vpv.shader.*, the dialog's Save); each test also
+//   asserts Bill's window gained none of them.
 // - VP-V toggles (vpv-tiers.json "toggles", K::Toggle rows) are reached through their ONE control: the VP-V card
 //   control "vpv.<unit>.<key>" (or, once H3 lands, whichever single widget carries the key). Their checkbox-over-a-
 //   hidden-combo rows (intent_content.check, intent_motion.check, ambient_adapt.check) and the interpolation radio
