@@ -842,6 +842,37 @@ namespace ComputeOnceTestsNs
 			Assert::AreEqual<uint64_t>(0, GpuAttribution::Global().Passes());
 		}
 
+		// RED without f3d322c3c: GpuCreated of a second host resets the registries while the first host is still active.
+		TEST_METHOD(GpuCreatedOfASecondHostKeepsTheFirstHostsRegistries)
+		{
+			using namespace ModuleHosts;
+			EnabledScope on;
+			Vpv::Diagnostics::ComputeOnceModule module;
+			int hostA = 0;
+			int hostB = 0;
+			Lifecycle(module, RendererExtension::Lifecycle::GpuCreated, &hostA);
+			RecordActivity();
+			Lifecycle(module, RendererExtension::Lifecycle::GpuCreated, &hostB);
+			Assert::AreEqual<size_t>(1, ComputeOnce::Global().Rows().size(), L"A is active: B's GpuCreated keeps A's rows");
+			Assert::AreEqual<uint64_t>(1, GpuAttribution::Global().Passes(), L"A is active: B's GpuCreated keeps A's GPU attribution");
+			Lifecycle(module, RendererExtension::Lifecycle::GpuReleased, &hostA);
+			Lifecycle(module, RendererExtension::Lifecycle::GpuReleased, &hostB);
+		}
+
+		// Negative control: with no active host, a GpuCreated starts a fresh session (the registries reset).
+		TEST_METHOD(GpuCreatedWithNoActiveHostResetsTheRegistries)
+		{
+			using namespace ModuleHosts;
+			EnabledScope on;
+			Vpv::Diagnostics::ComputeOnceModule module;
+			int host = 0;
+			RecordActivity();   // left over from an earlier session
+			Lifecycle(module, RendererExtension::Lifecycle::GpuCreated, &host);
+			Assert::AreEqual<size_t>(0, ComputeOnce::Global().Rows().size(), L"the first active host's GpuCreated resets");
+			Assert::AreEqual<uint64_t>(0, GpuAttribution::Global().Passes());
+			Lifecycle(module, RendererExtension::Lifecycle::GpuReleased, &host);
+		}
+
 		// Negative control (passes on e25669215): one active host; its teardown resets both registries.
 		TEST_METHOD(TeardownOfTheOnlyActiveHostResetsTheRegistries)
 		{
