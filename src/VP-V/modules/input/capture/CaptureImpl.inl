@@ -549,6 +549,7 @@ bool VpvHostAccess::ImplState::UnpackRgbPayload(
 	const double uploadCpuStart = PassTimerHook::Hook::NowMs();
 	EarlyTake take;
 	const pl_tex early = VpvImpl::EarlyTexture(*this, payload, slot, &take);
+	drawRgbRange = GpuRgbUnpack::ParseRange(vpvSettings.sourceRange);
 	bool unpacked = rgbUnpack->Unpack(
 		raw->rawEncoding,
 		bt2020,
@@ -559,7 +560,8 @@ bool VpvHostAccess::ImplState::UnpackRgbPayload(
 		rgb,
 		luma,
 		false,
-		early);
+		early,
+		drawRgbRange);
 	if (slot)
 		earlyUpload->Used(*slot);
 	VpvImpl::BookUploadTimers(*this, early, take, uploadCpuStart);
@@ -573,7 +575,10 @@ bool VpvHostAccess::ImplState::UnpackRgbPayload(
 			width,
 			height,
 			rgb,
-			luma);
+			luma,
+			false,
+			nullptr,
+			drawRgbRange);
 	}
 	return rgbUnpack->FinishSession(
 		unpacked,

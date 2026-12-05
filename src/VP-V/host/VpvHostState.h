@@ -841,6 +841,7 @@ struct VpvHostAccess::ImplState
 	bool drawUploadAttempted = false;
 	bool drawUploadReused = false;
 	bool drawUploadedRgbRaw = false;
+	RangeOverride drawRgbRange = RangeOverride::Auto;
 	bool drawNativeRgbUpload = false;
 	bool lastLossless422Upload = false;
 	bool lastRawFullRange = false;

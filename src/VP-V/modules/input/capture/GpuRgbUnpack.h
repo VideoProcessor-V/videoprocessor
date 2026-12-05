@@ -7,6 +7,7 @@
 #include <video_frame_formatter/IVideoFrameFormatter.h>
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <string>
 
@@ -32,9 +33,23 @@
 //         formatter writes (its integer coefficients and rounding; 10-bit
 //         code << 6; R12 full range, R210 limited), so the matcher sees the
 //         same values as on the converted path.
+// The user's source_range override as the unpack sees it.
+enum class RangeOverride : uint8_t { Auto, Full, Limited };
+
 class GpuRgbUnpack
 {
 public:
+	// The rgb texture as libplacebo must read it: levels, color depth and shift (sample depth is always 16).
+	struct TextureRepr
+	{
+		bool full;
+		int colorDepth;
+		int bitShift;
+	};
+	static RangeOverride ParseRange(const std::string& sourceRange)
+	{
+		return sourceRange == "full" ? RangeOverride::Full : sourceRange == "limited" ? RangeOverride::Limited : RangeOverride::Auto;
+	}
 	GpuRgbUnpack(pl_log log, pl_gpu gpu);
 	~GpuRgbUnpack();
 	GpuRgbUnpack(const GpuRgbUnpack&) = delete;
@@ -68,6 +83,15 @@ public:
 			return 4;
 		return encoding == VideoFrameEncoding::R210 ? 0 : 6;
 	}
+	// One place for what the kernel wrote. r210 under Full stores the raw codes (v << 6, depth 10 / shift 6);
+	// every other case is the format's own texel law, with the override flipping levels only.
+	static TextureRepr Repr(VideoFrameEncoding encoding, RangeOverride range)
+	{
+		if (encoding == VideoFrameEncoding::R210 && range == RangeOverride::Full)
+			return { true, 10, 6 };
+		const bool full = range == RangeOverride::Auto ? FullRange(encoding) : range == RangeOverride::Full;
+		return { full, ColorDepth(encoding), BitShift(encoding) };
+	}
 	static VideoFrameFormatterOutputContract Contract(VideoFrameEncoding encoding)
 	{
 		VideoFrameFormatterOutputContract contract{};
@@ -85,7 +109,8 @@ public:
 	// lumaOnly: the matcher's luma alone (rgb untouched; the de-judder's next
 	// and ahead frames, which need no picture).
 	bool Unpack(VideoFrameEncoding encoding, bool bt2020, const void* data, size_t rowBytes, int width, int height,
-		pl_tex& rgb, pl_tex& luma, bool lumaOnly = false, pl_tex uploaded = nullptr);
+		pl_tex& rgb, pl_tex& luma, bool lumaOnly = false, pl_tex uploaded = nullptr,
+		RangeOverride range = RangeOverride::Auto);
 	bool FinishSession(bool unpacked, VideoFrameEncoding encoding, int width, int height,
 		bool& logged, std::atomic<bool>& failed, const std::function<void(const char*, const std::string&)>& engageFallback) const;
 	// uploaded: the raw frame already on the GPU (EarlyUpload, rgba8, rowBytes / 4
