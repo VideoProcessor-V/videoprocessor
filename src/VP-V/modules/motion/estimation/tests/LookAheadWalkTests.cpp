@@ -84,10 +84,11 @@ namespace LookAheadWalkTest
 			int lead = -1;   // B1: the last lead the walk handed over (SetLead), -1 = never
 			unsigned long long LastSubmitted() const { return last; }
 			void SetLead(int l) { lead = l; }
-			void Submit(unsigned long long seq, unsigned long long, const AnalysisLumaSource&, bool) { submitted.fetch_add(1, std::memory_order_relaxed); lastSubmittedSeq.store(seq, std::memory_order_relaxed); }
+			void Submit(unsigned long long seq, unsigned long long, const AnalysisLumaSource&, bool, int = 0) { submitted.fetch_add(1, std::memory_order_relaxed); lastSubmittedSeq.store(seq, std::memory_order_relaxed); }
 		};
 		struct FakeMonitor
 		{
+			unsigned long long LookAheadEra() const { return 0; }
 			template <class F> void LookAheadFrame(unsigned long long, int, int, F&&, int, int, int, int) {}
 		};
 		struct Prepared { AnalysisLumaSource source; };

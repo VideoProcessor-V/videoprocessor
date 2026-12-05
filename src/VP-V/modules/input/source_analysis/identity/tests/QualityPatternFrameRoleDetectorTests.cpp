@@ -17,6 +17,7 @@
 #endif
 #include "CppUnitTest.h"
 
+#include <VP-V/core/RobustStats.h>
 #include <VP-V/modules/input/source_analysis/identity/quality_pattern/FrameRoleDetector.h>
 
 #include <cmath>

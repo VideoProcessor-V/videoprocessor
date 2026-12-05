@@ -14,6 +14,7 @@
 // CPU classes: textures are plain structs (no device). GPU class: WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture);
 // it skips (says SKIP) only when no D3D11 device can be made.
 #include "pch.h"
+#include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/core/QueueWindow.h>
 #include <VP-V/core/SkeletonAcquire.h>
@@ -422,9 +423,12 @@ namespace SourcePlanesSlotTestsNs
 		TEST_METHOD(QueuedP010LumaServedInTheSlotExactlyAndShortGrantDeclinedByName)
 		{
 			TargetLutGpuFixture fixture;
-			if (!fixture.Create())
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Gpu,
+				"QueuedP010LumaServedInTheSlotExactlyAndShortGrantDeclinedByName",
+				fixture.Create(),
+				"no D3D11 device for the CFA-3A slot GPU test"))
 			{
-				Logger::WriteMessage("SKIP: no D3D11 device for the CFA-3A slot GPU test\n");
 				return;
 			}
 			const int w = 66, hgt = 36;   // a width not a multiple of 4 texels' worth of P010, as SourceUnpackGpuTests

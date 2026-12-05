@@ -106,6 +106,7 @@ namespace LookAheadAt4095TestsNs
 	struct FakeMonitor
 	{
 		Seen* seen = nullptr;
+		unsigned long long LookAheadEra() const { return 0; }
 		template <class F> void LookAheadFrame(unsigned long long sequence, int, int, F&& f, int, int, int, int)
 		{
 			Visit(sequence, f, std::is_same<typename std::decay<F>::type, SourceResolutionMonitor::CodedLumaSampler>());
