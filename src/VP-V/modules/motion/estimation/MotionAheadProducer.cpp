@@ -383,6 +383,7 @@ namespace MotionAhead
 	void Producer::FailCameraSession(const std::string& why)
 	{
 		SetCameraSessionState(CameraSessionState::Failed, why);
+		// VPV-FALLBACK nvof camera session: shown by VectorEngine (FallbackCatalog::NvofCameraSession); this line only logs the cause
 		DebugLog::Log("Motion ahead: the camera fit's own optical-flow session is unavailable: %s", why.c_str());
 	}
 
