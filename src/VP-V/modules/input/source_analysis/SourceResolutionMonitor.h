@@ -191,6 +191,13 @@ namespace SourceResolutionMonitor
 		int64_t timeUs,
 		double analysisIntervalSec);
 
+	// U7 demand-driven (owner 2026-12-05 10:18): whether the latch can use U7 cuts for this source_resolution selection. Only "auto"
+	// latches (AutoFactors, latch fixes, fades); "native" and the fixed factors never do, so they raise nothing.
+	inline bool LatchUsesU7(const std::string& selection)
+	{
+		return selection == "auto";
+	}
+
 	class Monitor
 	{
 	public:

@@ -281,8 +281,8 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 		// estimate runs, or the de-judder policy reached its pair check (the matcher estimates, with or without optical flow and in games
 		// low latency). synthesisOnly is NOT used (DecideForHost sets it before its low-latency check). Competitive low latency, smooth
 		// motion and settled-off never reach PairCheck: nothing is raised.
-		vectorEngine.SyncSceneDemand(this, !pipelineSlots.OriginalPathway() && (vectorDemand.producer || vectorDemand.estimate ||
-			outcome == VpMotion::DecisionOutcome::PairCheck));
+		vectorEngine.SyncSceneDemand(this, !pipelineSlots.OriginalPathway() && VpMotion::MotionCutVetoWanted(vectorDemand, outcome,
+			lowLatencyQueueActive.load(std::memory_order_acquire), queueAheadCapacity.load(std::memory_order_acquire)));
 		// GF-P4 S4: the settled-off branch (de-judder off, 60p / video rate, smooth motion, low latency, native RGB, Original): no estimate
 		// runs, so the matcher builds no pyramid of its own. Its row (synced only in RunDejudderEstimate) is released here, never left
 		// engaged. A transient NoEstimate (cadence repeat, the same frame) keeps the row as the last estimate set it.

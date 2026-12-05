@@ -29,6 +29,17 @@ namespace VpMotion
 	// Where the decision returned (or continues: PairCheck = the pair validity check and the estimate).
 	enum class DecisionOutcome { SettledOff, ReleaseBranch, NoEstimate, PairCheck };
 
+	// U7 demand-driven (owner 2026-12-05 10:18): whether the motion cut veto should hold the frame-analysis store raise. True when the
+	// producer or the estimate runs, or the de-judder policy reached its pair check (the matcher estimates, with or without optical flow,
+	// games low latency included). Never in competitive low latency (lowLatency with no queue ahead): it is motion-free, and the decision's
+	// synthesisOnly flag (set before DecideForHost's low-latency check) is deliberately not read. The Original pathway is the caller's gate.
+	inline bool MotionCutVetoWanted(const VectorDemand::Decision& d, DecisionOutcome outcome, bool lowLatency, int queueAheadCapacity)
+	{
+		if (lowLatency && queueAheadCapacity <= 0)
+			return false;
+		return d.producer || d.estimate || outcome == DecisionOutcome::PairCheck;
+	}
+
 	// GF-P4 S4: release estimate-scoped fallback rows unconditionally whenever the policy takes ReleaseBranch
 	// (no estimate runs on ReleaseBranch, so matcher-owned rows must never stay engaged).
 	template<class SyncFn>
