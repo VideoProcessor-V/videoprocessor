@@ -17,6 +17,7 @@
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuProducts.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 #include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
+#include <VP-V/modules/input/source_analysis/regions/CodingEvidenceSummaryReadback.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidenceGlsl.h>
 #include "../../regions/tests/RegionEvidenceSynthetic.h"
@@ -1563,6 +1564,113 @@ namespace VideoProcessorTest
 				VpUnit::CodingEvidence::MeasureTile(&norm[size_t(pic.top) * w + pic.left], w, n, 1023);
 			Assert::IsTrue(onFrame.blockiness > 1.5, L"the CPU law reads the planted blocking on the frame grid");
 			Assert::IsTrue(onRect.blockiness < onFrame.blockiness, L"a rect-anchored tile misses it (the old GPU law)");
+		}
+	};
+
+	// FP3 T3 (fp3-spec.md scope 2): the per-frame CPU summary of the fused P16 grids is read back without waiting and reduced ONCE with
+	// the existing ReduceGpuBlocks into CodingEvidence::SummaryRegistry. RED on 6bd6f7e0e (no SetSummaryDemand / SummaryRegistry: the
+	// lane has no CPU P16 summary; compile-excluded in the red phase). GPU harness (WARP unless VP_TEST_GPU=hardware).
+	TEST_CLASS(LaneGpuP16SummaryWarpTests)
+	{
+	public:
+		// The registry summary of each frame == ReduceGpuBlocks of that frame's own u6 / u7 grids, field for field (exact: the same
+		// function on the same floats). Frames differ (distinct hashes) so a summary filed under the wrong seq fails. The drain bound is
+		// derived: a frame not published within SummaryReadback::WaitFrames() later frames is marked missing by design, never waited for.
+		BEGIN_TEST_METHOD_ATTRIBUTE(P16SummaryInTheRegistryIsReduceGpuBlocksOfTheSameGrids)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P16SummaryInTheRegistryIsReduceGpuBlocksOfTheSameGrids)
+		{
+			using VpUnit::CodingEvidence::GpuFrameSummary;
+			using VpUnit::CodingEvidence::SummaryEntry;
+			using VpUnit::CodingEvidence::SummaryRegistry;
+			P16Gate::GateRig r;
+			r.Init(kW, kH, true);
+			r.kernel->SetSummaryDemand(true);   // what the dispatcher sets when a P15 / P15c node is in the graph
+			Assert::IsTrue(r.kernel->SummaryWanted());
+			const FrameData f = MakeFrame();
+			const RegionEvidence::Rect full{ 0, 0, kW, kH };
+			auto codesOf = [&](int k)
+			{
+				std::vector<uint16_t> c = f.codes;
+				for (uint16_t& v : c)
+					v = uint16_t((std::min)(1023, int(v) + 5 * k));   // a distinct picture per frame (distinct hash)
+				return c;
+			};
+			const int kFrames = 3;
+			const uint64_t first = 61u;
+			std::vector<GpuFrameSummary> expected;
+			std::vector<uint64_t> epochs;
+			for (int k = 0; k < kFrames; ++k)
+			{
+				Assert::IsTrue(r.Step(first + uint64_t(k), codesOf(k), full));
+				VpUnit::CodingEvidence::GpuBlockOutput p16{};
+				Assert::IsTrue(r.kernel->LastP16Output(&p16));
+				const std::vector<float> blk = Download<float>(r.fixture.Gpu(), static_cast<pl_tex>(p16.blockTex), 4);
+				const std::vector<float> per = Download<float>(r.fixture.Gpu(), static_cast<pl_tex>(p16.periodTex), 4);
+				Assert::AreEqual(size_t(p16.gridW) * p16.gridH * 4u, blk.size(), L"fixture: the grid texture is gridW x gridH");
+				expected.push_back(VpUnit::CodingEvidence::ReduceGpuBlocks(blk.data(), per.data(), int(p16.gridW), int(p16.gridH),
+					int(p16.width), int(p16.height), p16.blockSize, p16.rectLeft, p16.rectTop, p16.rectRight, p16.rectBottom, p16.sourceBits));
+				epochs.push_back(p16.epoch);
+			}
+			Assert::IsTrue(expected[0].frameHash32 != expected[1].frameHash32 && expected[1].frameHash32 != expected[2].frameHash32,
+				L"fixture: the frames are distinct pictures");
+			// Later frames drive the non-blocking poll; at most WaitFrames() of them (past that a frame is late by definition).
+			SummaryRegistry& reg = SummaryRegistry::Instance();
+			auto allIn = [&]()
+			{
+				for (int k = 0; k < kFrames; ++k)
+					if (!reg.FindSeq(&r.host, first + uint64_t(k), nullptr))
+						return false;
+				return true;
+			};
+			const size_t drain = VpUnit::CodingEvidence::SummaryReadback::WaitFrames();
+			for (size_t d = 0; d < drain && !allIn(); ++d)
+				Assert::IsTrue(r.Step(first + uint64_t(kFrames) + d, codesOf(0), full));
+			for (int k = 0; k < kFrames; ++k)
+			{
+				SummaryEntry e;
+				Assert::IsTrue(reg.Find(&r.host, first + uint64_t(k), epochs[size_t(k)], &e), L"published under (host, seq, epoch)");
+				Assert::IsFalse(e.missing, L"a summary, not a missing mark");
+				const GpuFrameSummary& x = expected[size_t(k)];
+				const GpuFrameSummary& g = e.summary;
+				Assert::AreEqual(x.blockiness8, g.blockiness8);
+				Assert::AreEqual(x.blockiness12, g.blockiness12);
+				Assert::AreEqual(x.blockiness16, g.blockiness16);
+				Assert::AreEqual(x.blockiness24, g.blockiness24);
+				Assert::AreEqual(x.blockiness48, g.blockiness48);
+				Assert::AreEqual(x.blockiness, g.blockiness);
+				Assert::AreEqual(x.dominantPeriod, g.dominantPeriod);
+				Assert::AreEqual(x.bandEdges, g.bandEdges);
+				Assert::AreEqual(x.flatBlocks, g.flatBlocks);
+				Assert::AreEqual(x.totalSubBlocks, g.totalSubBlocks);
+				Assert::AreEqual(x.frameHash32, g.frameHash32, L"the frame's own grids (not a neighbour's)");
+			}
+			Assert::IsNotNull(r.kernel->Summary());
+			Assert::IsTrue(r.kernel->Summary()->Counters().published >= uint64_t(kFrames));
+			VpUnit::CodingEvidence::SummaryRegistry::Instance().ClearHost(&r.host);
+		}
+
+		// Negative control: P16 runs (a GPU coding consumer) but no P15 / P15c wants the summary (the dispatcher's default for every graph
+		// without such a node): nothing is read back, allocated or published.
+		BEGIN_TEST_METHOD_ATTRIBUTE(WithoutAFrameRoleNodeNoP16SummaryIsReadBack)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(WithoutAFrameRoleNodeNoP16SummaryIsReadBack)
+		{
+			P16Gate::GateRig r;
+			r.Init(kW, kH, true);
+			Assert::IsFalse(r.kernel->SummaryWanted(), L"the configured graph holds no P15 / P15c node");
+			const FrameData f = MakeFrame();
+			const RegionEvidence::Rect full{ 0, 0, kW, kH };
+			const size_t frames = VpUnit::CodingEvidence::SummaryReadback::WaitFrames() + 1u;
+			for (size_t k = 0; k < frames; ++k)
+				Assert::IsTrue(r.Step(71u + k, f.codes, full));
+			VpUnit::CodingEvidence::GpuBlockOutput p16{};
+			Assert::IsTrue(r.kernel->LastP16Output(&p16), L"P16 itself is made");
+			Assert::IsNull(r.kernel->Summary(), L"no readback object");
+			Assert::AreEqual(size_t(0), VpUnit::CodingEvidence::SummaryRegistry::Instance().CountOf(&r.host), L"nothing published");
+			Assert::IsFalse(VpUnit::CodingEvidence::SummaryRegistry::Instance().Active(&r.host));
 		}
 	};
 }
