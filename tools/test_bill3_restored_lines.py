@@ -574,6 +574,73 @@ def begin_resolved_motion_problem(code, helper_body):
     return None
 
 
+def split_args(text):
+    """Top-level comma split of a squeezed argument list (no surrounding parentheses; () and [] nest)."""
+    out, depth, cur = [], 0, ""
+    for ch in text:
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    out.append(cur)
+    return out
+
+
+def call_args(code, name):
+    """Squeezed argument list of the first call `name(...)` in squeezed code, split at top level."""
+    at = code.index(name + "(") + len(name) + 1
+    depth = 1
+    for j in range(at, len(code)):
+        if code[j] == "(":
+            depth += 1
+        elif code[j] == ")":
+            depth -= 1
+            if depth == 0:
+                return split_args(code[at:j])
+    raise AssertionError("unbalanced call %s" % name)
+
+
+def raw_param_names(lines):
+    """Parameter names of the definition starting at lines[0] (whitespace kept, so `uint64_t epoch` -> epoch)."""
+    text = " ".join(code_only(ln) for ln in lines)
+    inner = text[text.index("(") + 1:text.index("{")]
+    inner = inner[:inner.rindex(")")]
+    return [re.search(r"(\w+)\s*$", p).group(1) for p in inner.split(",") if p.strip()]
+
+
+def begin_argument_mismatches(bill_begin_args, guard_args, params, body):
+    """[(index, vpv_expr, bill_expr)] for every Begin argument after the motion settings that does not reproduce Bill's.
+
+    BeginResolvedMotion's own Begin arguments are expanded back to the host's expressions: a local
+    (`const T x = expr;`) becomes its initializer, a parameter becomes the guard's argument at the same position, and
+    the renderer parameter bound to `*this` drops its `r.` prefix. The result must equal Bill's argument token for
+    token (whitespace-free); argument 0 is the resolved motion settings, the one intended difference."""
+    if len(params) != len(guard_args):
+        return [(-1, "%d parameters" % len(params), "%d guard arguments" % len(guard_args))]
+    bind = dict(zip(params, guard_args))
+    locals_ = dict(re.findall(r"const(?:bool|int|auto|double|uint64_t|size_t)(\w+)=([^;]+);", body))
+    vpv = call_args(body, "temporalRenderer.Begin")
+    if len(vpv) != len(bill_begin_args):
+        return [(-1, "%d Begin arguments" % len(vpv), "Bill's %d" % len(bill_begin_args))]
+    bad = []
+    for i in range(1, len(vpv)):
+        expr = locals_.get(vpv[i], vpv[i])
+        for name, arg in bind.items():
+            if arg == "*this":
+                expr = re.sub(r"\b%s\." % re.escape(name), "", expr)
+                expr = re.sub(r"\b%s\b" % re.escape(name), "*this", expr)
+            else:
+                expr = re.sub(r"(?<![\w.>])%s\b" % re.escape(name), lambda _m, a=arg: a, expr)
+        if expr != bill_begin_args[i]:
+            bad.append((i, expr, bill_begin_args[i]))
+    return bad
+
+
 class VpvSideContract(unittest.TestCase):
 
     def test_seam_declares_the_three_entry_points(self):
@@ -647,6 +714,54 @@ class VpvSideContract(unittest.TestCase):
             self.assertIsNotNone(begin_resolved_motion_problem(helper, {"TryResolved": broken}.get),
                                  "%s is caught" % why)
         self.assertIsNotNone(begin_resolved_motion_problem(helper, {}.get), "an unknown helper is caught")
+
+    def begin_argument_inputs(self):
+        bill = squeeze(region(bill_lines(LVR), SITE["C2"]))
+        bill_args = call_args(bill, "temporalRenderer.Begin")
+        rw = region(read_work(LVR), SITE["C2"])
+        guard = squeeze([ln for ln in rw if is_hook(ln)])
+        self.assertIn("BeginResolvedMotion(", guard, "C2: the LVR guard calls BeginResolvedMotion")
+        guard_args = call_args(guard, "BeginResolvedMotion")
+        _, lines, s, e = host_definition("BeginResolvedMotion")
+        code = squeeze(lines[s:e + 1])
+        brace = code.index("{")
+        return bill_args, guard_args, raw_param_names(lines[s:e + 1]), code[brace + 1:-1]
+
+    def test_begin_resolved_motion_copies_every_bill_argument(self):
+        # R4: every argument BeginResolvedMotion hands to Begin, the tail included (epoch, sequence, pts,
+        # discontinuity, subtitle composition, cadence repeat), traced back through its parameters to the guard's
+        # arguments in LVR.cpp, equals Bill's Begin argument token for token (Bill's text read from git).
+        bill_args, guard_args, params, body = self.begin_argument_inputs()
+        self.assertEqual(len(bill_args), 11, "Bill's Begin takes 11 arguments at 246353416: %r" % bill_args)
+        self.assertEqual(begin_argument_mismatches(bill_args, guard_args, params, body), [],
+                         "BeginResolvedMotion must reproduce Bill's Begin arguments 1..%d" % (len(bill_args) - 1))
+
+    def test_begin_resolved_motion_argument_negative_controls(self):
+        bill_args, guard_args, params, body = self.begin_argument_inputs()
+        self.assertEqual(begin_argument_mismatches(bill_args, guard_args, params, body), [], "control: the tree passes")
+        begin = "temporalRenderer.Begin("
+        at = body.index(begin) + len(begin)
+        vpv = call_args(body, "temporalRenderer.Begin")
+        original = ",".join(vpv)
+        for i, j in ((6, 7), (8, 10), (5, 9)):
+            swapped = list(vpv)
+            swapped[i], swapped[j] = swapped[j], swapped[i]
+            mutated = body[:at] + ",".join(swapped) + body[at + len(original):]
+            got = begin_argument_mismatches(bill_args, guard_args, params, mutated)
+            self.assertEqual(sorted(k for k, _, _ in got), [i, j], "Begin arguments %d and %d swapped are caught" % (i, j))
+        for i, j in ((4, 5), (6, 7)):
+            swapped = list(guard_args)
+            swapped[i], swapped[j] = swapped[j], swapped[i]
+            self.assertTrue(begin_argument_mismatches(bill_args, swapped, params, body),
+                            "guard arguments %d and %d swapped in LVR.cpp are caught" % (i, j))
+        local = re.search(r"constint(\w+)=", body)
+        self.assertTrue(local, "the order local")
+        wrong_order = body.replace("FirstFieldOrder()):0", "FirstFieldOrder()):1", 1)
+        self.assertNotEqual(wrong_order, body)
+        self.assertTrue(begin_argument_mismatches(bill_args, guard_args, params, wrong_order),
+                        "a changed field-order default is caught")
+        tail = body[:at] + original.replace(",cadenceRepeat", ",false") + body[at + len(original):]
+        self.assertTrue(begin_argument_mismatches(bill_args, guard_args, params, tail), "a dropped cadenceRepeat is caught")
 
     def test_begin_signature_pinned_by_static_assert(self):
         hits = [text for _, text in vpv_sources() if BEGIN_ASSERT_MESSAGE in text]
