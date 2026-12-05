@@ -182,7 +182,7 @@ namespace LedDrive
 	std::string BringToKnownState(IProjectorDriver& driver, int ledCeiling, bool resetDimMode = false,
 		bool alwaysSetContrast = false, int* preVpLight = nullptr);
 
-	// SCO-D-6 (OQ-3): the level every exit/idle/disable restore returns the LED to.
+	// SCO-D-6 (OQ-3): the level exit/disable restores return the LED to.
 	// The pre-VP light when the projector reported it at takeover; else the
 	// ceiling, with a status line saying so.
 	struct RestoreChoice
@@ -192,6 +192,10 @@ namespace LedDrive
 		std::string status;
 	};
 	RestoreChoice ChooseRestoreLevel(int preVpLight, int ledCeiling);
+	// RA2-L4: idle restores while VP-V still drives the projector never exceed
+	// led_ceiling; clamps a known pre-VP light above led_ceiling with a visible
+	// status note so the drive stays within the user's configured ceiling.
+	RestoreChoice ChooseIdleRestoreLevel(int preVpLight, int ledCeiling);
 
 	// Clean exit, disable or switch to log_only: light back to the ceiling.
 	// restoreContrast: CNTR back to 50 as well, after the light (mode: script

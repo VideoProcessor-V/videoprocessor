@@ -160,6 +160,15 @@ namespace LedDrive
 		return { ledCeiling, false, "restored to led_ceiling (pre-VP level unknown)" };
 	}
 
+	RestoreChoice ChooseIdleRestoreLevel(int preVpLight, int ledCeiling)
+	{
+		if (preVpLight < 0)
+			return { ledCeiling, false, "restored to led_ceiling (pre-VP level unknown)" };
+		if (preVpLight > ledCeiling)
+			return { ledCeiling, true, "idle restore clamped to led_ceiling (pre-VP level above ceiling)" };
+		return { preVpLight, true, std::string() };
+	}
+
 	bool RestoreFullLight(IProjectorDriver& driver, int ledCeiling, bool resetDimMode, bool restoreContrast,
 		RestoreOutcome* outcome, bool beginShutdown)
 	{

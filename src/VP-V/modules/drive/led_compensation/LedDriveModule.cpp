@@ -1577,13 +1577,13 @@ namespace LedDrive
 	// engaged), CNTR to 50 when it is or may be elsewhere, the LED to the
 	// ceiling; the controller and models start again from there, waiting for
 	// a fresh measurement.
-	// SCO-D-6: the level every restore returns to (the pre-VP light, else the ceiling), recorded for the status
-	// line and the "LED restore" fallback entry. Mutex held.
+	// SCO-D-6 / RA2-L4: the level idle restores return to while VP-V still drives (the pre-VP light clamped to
+	// led_ceiling, else led_ceiling), recorded for the status line and the "LED restore" fallback entry. Mutex held.
 	RestoreChoice LedDriveModule::NoteRestoreChoiceLocked()
 	{
-		const RestoreChoice choice = ChooseRestoreLevel(preVpLight, led.ledCeiling);
+		const RestoreChoice choice = ChooseIdleRestoreLevel(preVpLight, led.ledCeiling);
 		restoreStatus = choice.status;
-		if (choice.preVpKnown)
+		if (choice.status.empty())
 			fallbacks.Release(kRestoreFallbackId);
 		else
 			fallbacks.Engage(kRestoreFallbackId, choice.status);
@@ -1917,8 +1917,9 @@ namespace LedDrive
 					if (compensating && applyGain)
 					{
 						RestoreIdleCompensateLocked();
-						DebugLog::Log("Dynamic Drive: no video for %d s; LED back to %d, CNTR 50 (led_idle_restore_s)",
-							current.idleRestoreS, modelledLevel);
+						DebugLog::Log("Dynamic Drive: no video for %d s; LED back to %d, CNTR 50 (led_idle_restore_s)%s%s",
+							current.idleRestoreS, modelledLevel,
+							restoreStatus.empty() ? "" : "; ", restoreStatus.c_str());
 					}
 					else if (current.mode == Mode::Script && applyGain)
 						restoreScriptIdle = true;
@@ -1988,9 +1989,12 @@ namespace LedDrive
 				// the projector at 51 while the script believed 50).
 				const DriverStatus status = driver->Status();
 				int idleLevel = current.ledCeiling;
+				std::string idleStatus;
 				{
 					std::lock_guard<std::mutex> guard(mutex);
-					idleLevel = NoteRestoreChoiceLocked().level;   // SCO-D-6: pre-VP level, else the ceiling
+					const RestoreChoice choice = NoteRestoreChoiceLocked();   // SCO-D-6 / RA2-L4: pre-VP clamped to ceiling
+					idleLevel = choice.level;
+					idleStatus = choice.status;
 				}
 				// Bug hunt 2: a pending resend counts only while the port has not
 				// seen the value since (the driver's reopen resync may have
@@ -2018,9 +2022,10 @@ namespace LedDrive
 				}
 				sendsDone = clock->Now();
 				if (idleRetries == 0)
-					DebugLog::Log("Dynamic Drive: no video for %d s; LED back to %d%s, CNTR 50%s (led_idle_restore_s)",
+					DebugLog::Log("Dynamic Drive: no video for %d s; LED back to %d%s, CNTR 50%s (led_idle_restore_s)%s%s",
 						current.idleRestoreS, idleLevel, light ? "" : " (not confirmed)",
-						contrast ? "" : " (not confirmed)");
+						contrast ? "" : " (not confirmed)",
+						idleStatus.empty() ? "" : "; ", idleStatus.c_str());
 				else if (!retry)
 					DebugLog::Log("Dynamic Drive: idle restore written after %d more attempt(s) (led_idle_restore_s)",
 						idleRetries);

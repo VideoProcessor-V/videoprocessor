@@ -159,8 +159,9 @@ namespace LedDrive
 		// refused while video plays; led_idle_restore_s acts on it.
 		double MsSinceLastFrame() const;
 		DriverStatus ProjectorStatus() const;
-		// SCO-D-6: "" while the restore will return the LED to its pre-VP level (or has not run);
-		// "restored to led_ceiling (pre-VP level unknown)" when the projector could not report one.
+		// SCO-D-6 / RA2-L4: "" while the restore returns to the pre-VP level unclamped (or has not run);
+		// "restored to led_ceiling (pre-VP level unknown)" when the projector could not report one;
+		// "idle restore clamped to led_ceiling (pre-VP level above ceiling)" when an idle restore clamped.
 		// Also engaged as the "LED restore" entry of FallbackEntries(). Any thread.
 		std::string RestoreStatus() const;
 		int Ticks() const;
@@ -307,7 +308,7 @@ namespace LedDrive
 		static constexpr const char* kCutJudgeAheadFallbackId = "LED look-ahead cut judge";
 		// GEM-192: engaged when terminator: auto received no reply and downgraded to unacknowledged script bytes.
 		static constexpr const char* kFramingFallbackId = "projector framing";
-		// SCO-D-6: engaged when the exit/idle/disable restore went to led_ceiling because the pre-VP level was unknown.
+		// SCO-D-6 / RA2-L4: engaged when a restore went to led_ceiling (pre-VP unknown, or idle restore clamped).
 		static constexpr const char* kRestoreFallbackId = "LED restore";
 
 	private:
@@ -357,7 +358,7 @@ namespace LedDrive
 		bool stoppedConfirmed = true;    // restoreConfirmed as the last Stop() saw it
 		int preVpLight = -1;             // SCO-D-6: the LED level the projector reported at takeover (-1 unknown)
 		std::string restoreStatus;       // SCO-D-6: see RestoreStatus()
-		RestoreChoice NoteRestoreChoiceLocked();   // SCO-D-6: idle restore level + status (mutex held)
+		RestoreChoice NoteRestoreChoiceLocked();   // SCO-D-6 / RA2-L4: clamped idle restore level + status (mutex held)
 
 		uint64_t configGeneration = 0;
 		StatsBuilder statsBuilder;
