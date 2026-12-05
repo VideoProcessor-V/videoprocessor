@@ -349,15 +349,17 @@ inline const std::vector<ConsumerRow>& ConsumerRows()
         r.push_back(MakeRow(16, "light-level users", "VP-V/modules/repair", PathwayUnit::Repair, 50,
                             { kP12LightLevel, kP11RegionBlockStats }, own, "product.light_level"));
         // Scaling
+        // The P13 read (render-time source pl_frame, CflModule::Apply) is re-declared with its flag when the module gets a renderer
+        // call site: CflModule has no production caller today (P6-CATALOG, SCO-S-1; the row is in UnwiredConsumers()).
         r.push_back(MakeRow(11, "chroma from luma", "VP-V/modules/scaling/chroma_upscale", PathwayUnit::Scaling, 10,
-                            { kP10GrainSplit, kP10cGrainSplitChroma, kP13SourceRing }, lower, "product.chroma_cfl", false,
+                            { kP10GrainSplit, kP10cGrainSplitChroma }, lower, "product.chroma_cfl", false,
                             { kSourceGeometry }));
-        // Row 3 declares only what the module reads today (X8): no skeleton Acquire of P4, P10 or P11 exists in
-        // scaling/output. P4 is not read at all; P10 N and P11 S0/S4 reach the grain pass only through
-        // AdaptiveDownscaleStage::Host::grainSource, which no host supplies yet (the private Laplacian runs, visibly).
-        // The P10 / P11 reads are declared again with the module's own Acquire wiring (REBASE-ON-CA, C5+A).
+        // Row 3 declares what the module reads today (X8): the grain level P10g, acquired through the skeleton
+        // (AdaptiveDownscaleStage.cpp: host.acquire or the frame memo, AcquireForm::Gpu) and fed to the blend through SetGrainLevel;
+        // no private Laplacian pass runs (AdaptiveDownscale.cpp G9). When P10g is absent the module uses the configured grain_floor,
+        // visible through the existing upscale / downscale fallback. P4, P10 N and P11 S0/S4 are not read.
         r.push_back(MakeRow(3, "adaptive downscale (grain map)", "VP-V/modules/scaling/output/AdaptiveDownscale",
-                            PathwayUnit::Scaling, 20, {}, own,
+                            PathwayUnit::Scaling, 20, { kP10gGrainLevel }, own,
                             "product.adaptive_downscale", false, { kSourceIdentity, kSourceGeometry }));
         // Drive and output
         r.push_back(MakeRow(5, "LED look-ahead", "VP-V/modules/drive/led_measure", PathwayUnit::Drive, 10, { kP4SourceStats },
@@ -668,9 +670,6 @@ inline const std::vector<ConsumerFlag>& ConsumerFlags()
           "pixel evidence = the SourceFrameTap view (modules/input/source_analysis/identity/chain/ChainEstimator.cpp UpdateTap)" },
         { uint16_t(kCatalogConsumerIdBase + 8), kP4SourceStats, FlagKind::ViewIsActual, "D8",
           "APL / cut / fade fed from P4 via SourceResolutionMonitor (input/source_analysis/identity/SourceIdPipeline.h sample.apl / sample.cut)" },
-        // Chroma from luma reads the source frame's planes as the render-time pl_frame of the same frame (a view of P13's data).
-        { uint16_t(kCatalogConsumerIdBase + 11), kP13SourceRing, FlagKind::ViewIsActual, "C9b",
-          "render-time source pl_frame (scaling/chroma_upscale/ChromaCflGpu.cpp CflModule::Apply)" },
         // The debander declares P3 and reads the live matcher field at render through its Params (a view of P3's data).
         { uint16_t(kCatalogConsumerIdBase + 2), kP3AnalysisField, FlagKind::ViewIsActual, "C9b",
           "live matcher field read at render (repair/deband/VpDebander.cpp Params.field / grainError, filled by segments/EntrancePlanner.inl LiveFieldInto)" },
@@ -735,6 +734,9 @@ inline const std::vector<UnwiredConsumer>& UnwiredConsumers()
         { uint16_t(kCatalogConsumerIdBase + 25), "TD", "no renderer call site (engine reserved)" },
         { uint16_t(kCatalogConsumerIdBase + 26), "TD", "no renderer call site" },
         // L-FOCUS: the temporal-detail focus read path (row 31) is DECLARED ONLY. Wiring waits for the owner's focus rule review.
+        // P6-CATALOG (SCO-S-1): the chroma modules are placeholders (scaling/chroma_upscale: CflModule, BasicChroma); nothing in the renderer calls them.
+        { uint16_t(kCatalogConsumerIdBase + 11), "chroma from luma", "no renderer call site (placeholder module: scaling/chroma_upscale)" },
+        { uint16_t(kCatalogConsumerIdBase + 21), "chroma upscale (TD read path)", "no renderer call site (placeholder module: scaling/chroma_upscale)" },
         { uint16_t(kCatalogConsumerIdBase + 31), "TD focus rule", "no renderer call site (declared read path only)" },
         // FACE-C: declared face.mask readers (rows 32-36), each wired later behind its own switch.
         { uint16_t(kCatalogConsumerIdBase + 32), "TD face (luma)", "no renderer call site (declared read path only; waits for the TD v2 face-mask wiring)" },
