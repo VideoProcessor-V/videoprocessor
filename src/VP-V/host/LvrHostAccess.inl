@@ -3988,6 +3988,14 @@ std::string VpvHostAccess::DescribeStagedVpvSettings(
 	return VpvRendererSettings::Describe(ext, motionFingerprint, m, rule);
 }
 
+std::wstring VpvHostAccess::ResolveScreenshotDirectory(std::wstring defaultDir)
+{
+	std::wstring overrideDir;
+	if (VpDiagnostics::TestFolderOverride(VpDiagnostics::TestFolder::Screenshots, overrideDir))
+		return overrideDir;
+	return defaultDir;
+}
+
 // =========================================================================
 // 11. Refactored RendererState .inl Imports
 // =========================================================================
