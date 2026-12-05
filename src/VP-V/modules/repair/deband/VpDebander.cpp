@@ -609,6 +609,21 @@ vec4 p10_base_dual_at(vec2 sp, ivec2 hi, float cu0, float cu1)
 	unsigned long long Module::EdgeMapFallbacks() const { return edgeMapFallbacks; }
 	const std::string& Module::LastEdgeMapFallback() const { return lastEdgeMapFallback; }
 
+	bool Module::HoldsTextures() const
+	{
+		if (weightDummy)
+			return true;
+		for (int s = 0; s < kSlots; ++s)
+			for (int p = 0; p < PL_MAX_PLANES; ++p)
+				if (out[s][p] || guard[s][p] || splitHalf[s][p] || splitTmp[s][p] || splitLow[s][p] || splitTensor[s][p])
+					return true;
+		for (int i = 0; i < 2; ++i)
+			for (int p = 0; p < PL_MAX_PLANES; ++p)
+				if (weight[i][p])
+					return true;
+		return false;
+	}
+
 	void Module::Release(pl_gpu gpu)
 	{
 		for (int s = 0; s < kSlots; ++s)

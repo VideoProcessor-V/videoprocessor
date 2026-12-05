@@ -57,6 +57,8 @@ namespace VpDebander
 		// textures, so the frame a lower slot returned stays valid).
 		bool Apply(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const Params& params, pl_frame& out, int slot = 0);
 		void Release(pl_gpu gpu);
+		// True while any GPU texture this module owns is allocated (FeatureTextureIdle's "holds").
+		bool HoldsTextures() const;
 		// A motion discontinuity (MotionValidity, plan step 1 E): the hold weights
 		// belong to the frames before it; the next frame starts a new hold run.
 		// A missed-capture gap keeps the sequence contiguous, so the sequence

@@ -473,6 +473,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 		luma ? luma->params.w : 0, nativeHeight,
 		target.crop, targetLuma ? targetLuma->params.w : 0, targetLuma ? targetLuma->params.h : 0,
 		temporal, renderImage.crop, &vpvSettings.adaptive, route4kFrameSeconds, route4kWBase);
+	NoteRepairTextureIdle(d3d11 ? d3d11->gpu : nullptr);
 }
 }
 

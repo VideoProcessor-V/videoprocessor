@@ -204,6 +204,33 @@ void VpvHostAccess::ImplState::EvaluateIntentBlackDisplay(
 		display);
 }
 
+// ---- 2b'. P6-IDLE: the repair stack's idle texture release ---------------
+// Called once per picture at the end of PlanEntrance, after the run flags are decided. A module is "active" while it runs this
+// frame, or while its switch is on (its history/hold state must not be dropped under a feature that is on); only after a
+// switch-off, or a deband threshold that stays 0, does the Releaser free the textures. Release() gives every module the same
+// state as after a GPU teardown, so its next run is a first frame (history restart) exactly as after a fresh start.
+void VpvHostAccess::ImplState::NoteRepairTextureIdle(pl_gpu gpu)
+{
+	if (!vpvSettings.efficiencyFixes || !gpu)
+		return;
+	const double now = std::chrono::duration<double>(SteadyClock::now().time_since_epoch()).count();
+	if (debanderIdle.Note(debandThreshold > 0.0, debander.HoldsTextures(), now))
+	{
+		debander.Release(gpu);
+		DebugLog::Log("VP deband: idle, textures released (%llu so far)", static_cast<unsigned long long>(debanderIdle.Releases()));
+	}
+	if (detailPulseIdle.Note(detailPulseRuns || vpvSettings.detailPulseStabilise, detailPulse.HoldsTextures(), now))
+	{
+		detailPulse.Release(gpu);
+		DebugLog::Log("Detail pulse stabilise: idle, textures released (%llu so far)", static_cast<unsigned long long>(detailPulseIdle.Releases()));
+	}
+	if (textureRestoreIdle.Note(textureRestoreRuns || vpvSettings.textureRestore, textureRestore.HoldsTextures(), now))
+	{
+		textureRestore.Release(gpu);
+		DebugLog::Log("Texture restore: idle, textures released (%llu so far)", static_cast<unsigned long long>(textureRestoreIdle.Releases()));
+	}
+}
+
 // ---- 2c. Presentation, render-ahead & repeat-reuse forwarding -----------
 
 double VpvHostAccess::ImplState::RenderAheadNow()

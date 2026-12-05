@@ -814,6 +814,9 @@ struct VpvHostAccess::ImplState
 	PassTimerHook::Hook passTimerHook;
 	GpuSpanTimers entranceSpans;
 	FeatureTextureIdle::Releaser extendedRangeIdle;
+	// P6-IDLE: the repair stack's textures, released after the feature has been off/idle (efficiencyFixes).
+	FeatureTextureIdle::Releaser debanderIdle, detailPulseIdle, textureRestoreIdle;
+	void NoteRepairTextureIdle(pl_gpu gpu);
 	FallbackCatalog::LookAheadFailures motionAheadFailures = FallbackCatalog::MotionAheadWorker();
 	FallbackCatalog::LookAheadFailures sourceAheadFailures =
 		FallbackCatalog::SourceResolutionWorker();
