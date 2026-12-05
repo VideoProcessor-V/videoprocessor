@@ -39,14 +39,19 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	}
 	if (outputMerger && (settings.pipelineOriginalPathway || !settings.outputSegmentsMerged)) outputMerger->Configure(pipelineSlots, false, 30, fallbacks);
 	if (!settings.frameAnalysisStore || settings.pipelineOriginalPathway) ReleaseFallback(FrameAnalysis::kFallbackId);
-	if (!pipelineSlots.Runs(PipelineSlots::Id::RepairDeband)) ReleaseFallback("product.debander");
+	if (!pipelineSlots.Runs(PipelineSlots::Id::RepairDeband))
+	{
+		ReleaseFallback("product.debander");
+		ReleaseFallback("product.debander.extra");
+	}
 	if (settings.pipelineOriginalPathway || settings.upscaleRoute == "off" || !pipelineSlots.Runs(PipelineSlots::Id::ScalingRoute4k)) entrance.ResetRoute4k();
 	if (settings.pipelineOriginalPathway)
 	{
 		VpMotion::ReleaseVpTimeline(dejudderPolicy, [this](const char* what) { VpvImpl::LogVpTimeline(*this, what); });
 		motionAheadFailures = FallbackCatalog::MotionAheadWorker();
 		for (const char* id : { "timeline", "calibration LUT BTB/WTW", "delay budget", "look-ahead", "motion look-ahead worker", "occlusion mask", "calibration LUT stage",
-			"calibration LUT slope", "temporal entrance", "libplacebo", "picture precision", "product.debander", "product.detail_pulse", "product.texture_restore",
+			"calibration LUT slope", "temporal entrance", "libplacebo", "picture precision", "product.debander", "product.debander.extra", "product.detail_pulse",
+			"product.texture_restore",
 			"queue analysis floor", "motion.u7_scene", "motion.pair_global_unavailable", "motion ahead P1" }) ReleaseFallback(id);
 		vectorEngine.motionAheadP1BypassShown = false;
 		vectorEngine.motionAheadP1WaitSeq = 0;

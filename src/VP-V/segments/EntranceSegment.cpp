@@ -1383,6 +1383,7 @@ namespace EntranceSegment
 		if (!(debandThreshold() > 0.0))
 		{
 			host.ReleaseFallback("product.debander");
+			host.ReleaseFallback("product.debander.extra");
 			return;
 		}
 		VpDebander::Module& debander = *b.debander;
@@ -1450,14 +1451,22 @@ namespace EntranceSegment
 		pl_frame debanded{};
 		if (run.path == Path::Extra)
 		{
-			// The same debander per frame on an extra.
+			// The same debander per frame on an extra, on B's own products: the extra's pixels are B's
+			// (run.pictureSequence), so P10/P11/P12/kEdgeMap/kBandMemo are acquired for B, never A's (DB-2).
+			const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
+			p.sequence = run.pictureSequence;
+			p.memo = cf.Valid() ? Vpv::Skeleton::MemoForHost(cf.host, run.pictureSequence).memo.get() : nullptr;
 			if (debander.Apply(gpu, dispatch, frame, p, debanded, 1))
 			{
 				frame = debanded;
 				run.debandRan = true;
+				syncDebandProductFallback("product.debander.extra");
 			}
 			else
+			{
 				logDebandFailure();
+				host.ReleaseFallback("product.debander.extra");
+			}
 			return;
 		}
 		// Hunt 3 (crossfade lead): the path being left keeps VP's debander (its crossfade slot),
