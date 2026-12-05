@@ -85,6 +85,7 @@ namespace FallbackPlainText
 			{ "motion_lookahead_capped", "The motion look-ahead covers fewer frames than its depth asks for" },
 			{ "motion ahead P1", "Motion look-ahead skipped frames whose shared P1 analysis was not ready in time" },
 			{ "motion_field_ahead", "The motion look-ahead field ring dropped or overwrote ahead pairs" },
+			{ "bill settings replaced", "VP-V is using its own choice in place of an explicit chroma upscaler or dithering setting from the player configuration" },
 			{ "composed vectors", "Motion followed across several frames reaches fewer frames than asked; the steps that use it work from fewer frames" },
 			{ "source resolution look-ahead", "Some frames had their source resolution judged on arrival only" },
 			{ "source_stats_walk", "Source statistics look-ahead walk is paused" },

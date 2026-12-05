@@ -1008,6 +1008,7 @@ namespace FallbackCatalog
 			"appearance: calibration LUT",
 			"appearance: L11 reference mode",
 			"appearance: output transfer",
+			"bill settings replaced",
 			"BTB/WTW",
 			"calibration LUT",
 			"calibration LUT: display mapping",
