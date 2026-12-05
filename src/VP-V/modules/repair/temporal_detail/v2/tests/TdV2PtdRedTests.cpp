@@ -446,6 +446,74 @@ namespace TdV2PtdRedNs
 	{
 	public:
 		// =========================================================================
+		// C6: decorrelated grain -> restored fine-band retention >= 0.98 per guarded cell (CPU) + GPU parity.
+		// RED at c9a7edae8: the linear std-dev law assumes corr(inH, outH) = 1 and under-restores decorrelated grain.
+		// =========================================================================
+		BEGIN_TEST_METHOD_ATTRIBUTE(Ptd_C6_DecorrelatedGrainRetentionMeetsGuardBarCpuAndWarp)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Ptd_C6_DecorrelatedGrainRetentionMeetsGuardBarCpuAndWarp)
+		{
+			WarpCtx ctx;
+			struct Case
+			{
+				double sigma;
+				int bits;
+			};
+			// Grain RMS 2 / 4 / 8 codes at 10-bit and the 8-code grain at 12-bit (x DepthScale(12) = 4).
+			const Case cases[] = { { 2.0, 10 }, { 4.0, 10 }, { 8.0, 10 }, { 32.0, 12 } };
+			for (const Case& cs : cases)
+			{
+				const DecorrelatedFixture f = MakeDecorrelatedFixture(4, 4, cs.sigma, cs.bits, 6100u + static_cast<uint32_t>(cs.sigma));
+				const Config cfg = DecorrelatedConfig(cs.bits, true);
+				const FrameProcessInput in = MakeDecorrelatedInput(f, cs.bits);
+				TdV2ReferenceEngine cpu(cfg);
+				StandInRegistry si;
+				const FrameProcessResult r = cpu.ProcessFrame(in, &si);
+
+				// Engagement (fail closed): fusion ran with both refs, the guard intervened on every cell.
+				const size_t numCells = static_cast<size_t>(f.cellsW * f.cellsH);
+				Fmt("C6 sigma %.1f: refs %.0f, guard cells %.0f, fused RMSE %.4f", cs.sigma, static_cast<double>(r.activeRefCount),
+					static_cast<double>(r.guardViolationCells), Rmse(r.outputClean, f.receivedY));
+				Assert::AreEqual(static_cast<size_t>(2), r.activeRefCount, L"C6: both decorrelated refs must be fused");
+				Assert::IsTrue(si.IsActive(StandInKind::GrainGuardW4c), L"C6: Layer-4 guard must run");
+				Assert::AreEqual(numCells, r.guardViolationCells, L"C6: every cell must be a guarded (violating) cell");
+				// candOut = outputClean + ownGrain; ownGrain = receivedY - cleanY = 0 here.
+				const TdV2Plane candOut = r.outputClean;
+				const double fused = Rmse(candOut, f.receivedY);
+				Assert::IsTrue(fused > 0.25 * cs.sigma, Fmt("C6 non-vacuity: fusion changed the picture by only %.4f codes", fused).c_str());
+
+				const double dMeas = MeasureBandBias(f.grain);
+				const double bar = kRetentionStd * (1.0 - dMeas);
+				const RetentionField rf = MeasureRetention(f.receivedY, candOut, r.outputY, f.cellsW, f.cellsH, f.cellPx);
+				double worst = 1e9;
+				double worstNoGuard = 1e9;
+				for (size_t ci = 0; ci < numCells; ++ci)
+				{
+					worst = (std::min)(worst, rf.rho[ci]);
+					worstNoGuard = (std::min)(worstNoGuard, rf.rhoNoGuard[ci]);
+				}
+				Fmt("C6 sigma %.1f (%.0f-bit): d_meas %.5f (spec H(H) bias %.4f, logged only)", cs.sigma, cs.bits, dMeas,
+					SpecIdempotenceBias(f.grain));
+				// Negative control (Rule 3): with the add-back removed the measurement must see the loss.
+				Assert::IsTrue(worstNoGuard < bar,
+					Fmt("C6 negative control: no add-back retention %.4f must be below the bar %.4f", worstNoGuard, bar).c_str());
+				Assert::IsTrue(worst >= bar,
+					Fmt("C6 sigma %.1f: worst guarded-cell retention %.4f < 0.98 * (1 - d_meas) = %.4f (linear law under-restores)",
+						cs.sigma, worst, bar).c_str());
+
+				// GPU parity on WARP (existing derived bound).
+				GpuEng g(ctx.gpu, cfg);
+				StandInRegistry gsi;
+				const GpuProcessResult gr = RunGpu(ctx, g, in, &gsi);
+				Assert::AreEqual(r.guardViolationCells, gr.guardViolationCells, L"C6: guard cell count CPU vs GPU");
+				const double par = MaxAbsDiff(r.outputY, gr.outputY);
+				Assert::IsTrue(par <= kGpuCpuParityTol * DepthScale(cs.bits),
+					Fmt("C6: GPU vs CPU outputY %.6f > parity bound %.6f", par, kGpuCpuParityTol * DepthScale(cs.bits)).c_str());
+			}
+		}
+
+		// =========================================================================
 		// C8: no split -> no carry, anchor or bank writes; frame t+1 carries no foreign grain G_t. CPU + WARP.
 		// RED at c9a7edae8: curClean = receivedY (grain included) seeds carry/anchor and feeds frame t+1.
 		// =========================================================================
