@@ -224,6 +224,9 @@ namespace Vpv
 			// W23-4p (G-T1): render-thread GPU P10/P11 product reader and display-facts sync for live dither_need.
 			DitherNeedGpuInputs ReadDitherNeedGpuInputs(const void* host, uint64_t seq) const override;
 			void SyncDitherNeedDisplayFacts(const void* host, const DitherNeedDisplayFacts& facts) override;
+			// CB-C-5: how many no-lane GPU re-plans PlanNoLaneGpu actually computed (a frame whose need, VRAM version and lane binds are
+			// unchanged returns before the plan and does not count). Any thread.
+			uint64_t NoLanePlanRecomputes() const { return noLanePlanRecomputes_.load(std::memory_order_relaxed); }
 			VpLaneProducts::LightLevelKernel* LightLevelKernelOf(const void* host) override;
 			// X2: per-host seal observer (called after OnRenderStart + memo->OnSeal, zero locks held) and external live-fill hook
 			// stored directly on HostRecord (P-04). Null = 0 callbacks, 0 allocations. Any thread.
@@ -384,6 +387,7 @@ namespace Vpv
 			mutable std::mutex externalMutex_;
 			std::vector<ExternalEntry> external_;
 			std::atomic<uint64_t> externalVersion_{ 0 };
+			std::atomic<uint64_t> noLanePlanRecomputes_{ 0 };   // CB-C-5
 			std::vector<std::pair<const void*, uint64_t>> externalErasures_;   // GF-P2b S3 / P-04: per host address, bounded 64-entry LRU under externalMutex_ (never erased on GpuReleased)
 			// 15c-c8: bumped whenever the set of raising entries (or a reason) changes; a host's Begin compares it with the version its
 			// last Reconcile applied (raiseSeen_) and reconciles on the render thread. The pathway each host last reported at

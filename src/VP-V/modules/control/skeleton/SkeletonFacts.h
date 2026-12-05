@@ -170,6 +170,22 @@ namespace Vpv
 			double llSdrToneHeadroom = 0.0, llSdrToneKneeStart = 0.75, llSdrToneKneeStrength = 0.5;
 			std::string llToneMapping = "auto", llQuality = "high";
 		};
+		// CB-C-4: exact field-by-field equality (strings in full, doubles compared by value; two NaNs count as equal so a NaN fact
+		// does not read as a change every frame). Replaces a fixed-size snprintf key whose tail (the tone-mapping / quality strings)
+		// was truncated and collided.
+		inline bool SameDisplayFactsKey(const DitherNeedDisplayFacts& a, const DitherNeedDisplayFacts& b)
+		{
+			const auto same = [](double x, double y) { return x == y || (x != x && y != y); };
+			return a.regionTransfer == b.regionTransfer && a.llContextKind == b.llContextKind && a.llTransfer == b.llTransfer &&
+				a.llFullRange == b.llFullRange && a.llSdrToneKnee == b.llSdrToneKnee && same(a.sdrWhiteNits, b.sdrWhiteNits) &&
+				same(a.displayPeakNits, b.displayPeakNits) && same(a.displayBlackNits, b.displayBlackNits) &&
+				same(a.ambientNits, b.ambientNits) && same(a.weber, b.weber) && same(a.sdrGamma, b.sdrGamma) &&
+				same(a.llSourcePeakNits, b.llSourcePeakNits) && same(a.llSourceMinNits, b.llSourceMinNits) &&
+				same(a.llDynamicPeakNits, b.llDynamicPeakNits) && same(a.llSdrTargetNits, b.llSdrTargetNits) &&
+				same(a.llSdrBlackNits, b.llSdrBlackNits) && same(a.llGammaPower, b.llGammaPower) &&
+				same(a.llSdrToneHeadroom, b.llSdrToneHeadroom) && same(a.llSdrToneKneeStart, b.llSdrToneKneeStart) &&
+				same(a.llSdrToneKneeStrength, b.llSdrToneKneeStrength) && a.llToneMapping == b.llToneMapping && a.llQuality == b.llQuality;
+		}
 
 		struct IExternalDemand
 		{

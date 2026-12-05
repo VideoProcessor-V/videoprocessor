@@ -135,6 +135,11 @@ namespace Vpv
 			constexpr uint64_t kEarlyRefreshFrames = 8;
 			constexpr uint64_t kRefreshEvery = 16;
 			constexpr uint64_t kReconfigureMinFrames = 60;
+			// CB-B-4: the least frames between two shortfall-driven VRAM re-plans (vramReplan). The VRAM governor re-plans once per Configure poll
+			// (kReconfigureMinFrames: a producer re-sizing its textures must not rebuild the graph every frame) and its headroom reacts over
+			// kHeadroomDwellWindows such polls; a stepped user frees its texture on its own schedule, so a re-plan sooner than one governor
+			// poll can only see the same held bytes again. The gap is therefore one governor poll.
+			constexpr uint64_t kVramReplanMinGapFrames = kReconfigureMinFrames;
 			using VpSkeleton::kLeadWindowSeconds;     // source time the lane-lead feed keeps its lowest value over (core/QueueFrames.h)
 			using VpSkeleton::kLeadPeakHoldSeconds;   // the lane lead's best value is held this long, then decays to the lead in use
 			constexpr size_t kFactsRing = 64;           // engine-field facts kept (frames)
@@ -792,7 +797,8 @@ namespace Vpv
 			bool raisedWantsGpu = false;
 			VpSkeleton::LaneSettings::Mode configuredLaneMode = VpSkeleton::LaneSettings::Mode::Off;
 			bool shownEntranceLiveDriven = false;
-			std::string lastDisplayFactsKey;
+			DitherNeedDisplayFacts lastDisplayFacts;   // CB-C-4: the last facts applied (compared field by field, no formatted key)
+			bool haveDisplayFacts = false;
 			VpMotion::IVectorEngine* engine = nullptr;   // this renderer's engine; dropped at Teardown (valid until the renderer goes)
 			FeedCounters feed;
 			// The scene product's counters (W1-C7): written by the render thread (seal) and by any SceneOf caller, so atomic and relaxed.
@@ -1188,7 +1194,7 @@ namespace Vpv
 				st.dispatcher.reset();
 				st.dispatcherGpu = nullptr;
 				st.entranceLiveDriven.store(false, std::memory_order_release);
-				st.lastDisplayFactsKey.clear();
+				st.haveDisplayFacts = false;
 			}
 
 			// 70b G5: the dispatcher exists only while the lane is wanted AND mode == on AND a pl_gpu was given. Shadow, Off,
@@ -1374,6 +1380,8 @@ namespace Vpv
 			bool planned = false;
 			bool plannedGpuPresent = false;
 			uint64_t plannedNeed = 0, plannedVramVersion = 0, plannedBinds = 0;
+			uint64_t plannedNeedVersion = 0;               // CB-C-5: SkeletonMemo::GpuNeedVersion() the last no-lane plan was made for
+			std::vector<uint64_t> needLevels;              // CB-C-5: the reused buffer GpuNeedLevelsInto fills each frame (no per-frame allocation)
 			uint32_t framesSincePlan = 0;
 			VpSkeleton::MemoGpuGrant grant;
 			std::string cardWhy;
@@ -1740,18 +1748,22 @@ namespace Vpv
 			VpSkeleton::SkeletonMemo& memo = *mh->memo;
 			const void* const gpu = rec->plGpu.load(std::memory_order_acquire);
 			const bool gpuPresent = gpu != nullptr;
-			const std::vector<uint64_t> levels = memo.GpuNeedLevels();   // QKP B (amendment M6): one level per ahead-ladder step
+			// QKP B (amendment M6): one level per ahead-ladder step; CB-C-5: into the host's reused buffer, with the memo's need version.
+			const uint64_t needVersion = memo.GpuNeedLevelsInto(mh->needLevels);
+			const std::vector<uint64_t>& levels = mh->needLevels;
 			const uint64_t need = levels.empty() ? 0u : levels.front();
 			const uint64_t vramVersion = VpSkeleton::VramUsers::Instance().Version();
 			const uint64_t binds = memo.LaneBinds();
 			++mh->framesSincePlan;
-			if (mh->planned && mh->plannedGpuPresent == gpuPresent && mh->plannedNeed == need
+			if (mh->planned && mh->plannedGpuPresent == gpuPresent && mh->plannedNeedVersion == needVersion && mh->plannedNeed == need
 				&& mh->plannedVramVersion == vramVersion && mh->plannedBinds == binds
 				&& mh->framesSincePlan < kNoLaneReplanFrames)
 				return;
+			noLanePlanRecomputes_.fetch_add(1, std::memory_order_relaxed);
 			mh->planned = true;
 			mh->plannedGpuPresent = gpuPresent;
 			mh->plannedNeed = need;
+			mh->plannedNeedVersion = needVersion;
 			mh->plannedVramVersion = vramVersion;
 			mh->plannedBinds = binds;
 			mh->framesSincePlan = 0;
@@ -2143,7 +2155,17 @@ namespace Vpv
 					}
 					// Step 3: join worker bundle & release dispatcher while rec->d3d11Device is still readable.
 					if (const std::shared_ptr<HostState> st = std::atomic_load(&rec->lane))
+					{
+						// CB-C-3: the next GpuCreated builds a new HostState and hooks the seal again, so drop this cycle's hooks by name
+						// (the weak references would otherwise pile up one provider + subscriber per cycle).
+						if (st->sealHooked)
+							if (const std::shared_ptr<Resync::HostResync> hr = Resync::ResyncExtension::LookupFor(f.host))
+							{
+								hr->seal.RemoveProvider(kName);
+								hr->seal.Unsubscribe(kName);
+							}
 						Teardown(st, false, true);
+					}
 				}
 				// Step 4: drop unified HostRecord slot, external demand, and raiseSeen_ LAST (externalErasures_ kept bounded, never erased here).
 				records_.Remove(f.host, true);
@@ -2509,7 +2531,7 @@ namespace Vpv
 			st->raisedWantsGpu = false;
 			st->entranceLiveDriven.store(false, std::memory_order_release);
 			st->shownEntranceLiveDriven = false;
-			st->lastDisplayFactsKey.clear();
+			st->haveDisplayFacts = false;
 			st->feedRingCount = 0;
 			// W23-SK-H4: clear spare-slot state and budget on teardown / switch to Original so zero stale budget survives.
 			st->spare.Reset();
@@ -2882,17 +2904,12 @@ namespace Vpv
 			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			if (!st || !st->dispatcher)
 				return;
-			// Change-only key so LightLevelKernel's LUT generation only bumps when display facts actually change (POD1-M7: zero per-frame heap alloc).
-			char keyBuf[384];
-			std::snprintf(keyBuf, sizeof(keyBuf), "%d|%.3f|%.3f|%.4f|%.4f|%.4f|%.3f|%d|%d|%.2f|%.3f|%.2f|%.2f|%.4f|%d|%.3f|%d|%.3f|%.3f|%.3f|%s|%s",
-				facts.regionTransfer, facts.sdrWhiteNits, facts.displayPeakNits, facts.displayBlackNits, facts.ambientNits,
-				facts.weber, facts.sdrGamma, facts.llContextKind, facts.llFullRange ? 1 : 0, facts.llSourcePeakNits,
-				facts.llSourceMinNits, facts.llDynamicPeakNits, facts.llSdrTargetNits, facts.llSdrBlackNits, facts.llTransfer,
-				facts.llGammaPower, facts.llSdrToneKnee ? 1 : 0, facts.llSdrToneHeadroom, facts.llSdrToneKneeStart,
-				facts.llSdrToneKneeStrength, facts.llToneMapping.c_str(), facts.llQuality.c_str());
-			if (st->lastDisplayFactsKey == keyBuf)
+			// Change-only so LightLevelKernel's LUT generation only bumps when display facts actually change (POD1-M7: zero per-frame heap alloc;
+			// CB-C-4: a field-by-field comparison, not a size-limited formatted key).
+			if (st->haveDisplayFacts && SameDisplayFactsKey(st->lastDisplayFacts, facts))
 				return;
-			st->lastDisplayFactsKey.assign(keyBuf);
+			st->lastDisplayFacts = facts;
+			st->haveDisplayFacts = true;
 
 			if (VpLaneProducts::IProductKernel* k11 = st->dispatcher->KernelOf(VpSkeleton::kP11RegionBlockStats))
 			{
@@ -3952,6 +3969,9 @@ namespace Vpv
 
 		void SkeletonModule::OnQueue(const RE::QueueFacts& f)
 		{
+			// CB-C-6: as OnIngress, the Original pathway runs none of this (no registry / capture-sequence clears, no memo epoch).
+			if (f.host && (Hub::ExtensionHub::Instance().OriginalPathway(f.host) || RecordedPathway(f.host) == 1))
+				return;
 			if (f.host && f.kind != RE::QueueEvent::Drop && f.kind != RE::QueueEvent::BacklogFlush)
 			{
 				VpSkeleton::SceneRecordReader::ClearCaptureSequences(f.host);
@@ -4322,13 +4342,10 @@ namespace Vpv
 				}
 			if (!st || !st->active.load(std::memory_order_acquire) || c.seq <= 0)
 			{
-				// W23-SK-H4 + W4-1: if lane is inactive (e.g. switched live to Original), zero spareSlotMs and disconnect arbiter.
+				// W23-SK-H4 + W4-1: if the lane is inactive, disconnect the arbiter. (The Original pathway never reaches here: the host's
+				// AfterPresent returns before the hub on Original, so the spareSlotMs reset that lived here was dead: CB-C-6.)
 				if (p.presenter != nullptr)
-				{
-					if (p.presenter->originalPathway)
-						p.presenter->spareSlotMs.store(0.0, std::memory_order_release);
 					p.presenter->SyncOverloadState(false, true);
-				}
 				return;
 			}
 			if (st->resetSparePending.exchange(false, std::memory_order_acq_rel))
@@ -4346,16 +4363,6 @@ namespace Vpv
 				p.kind == RE::AfterPresentKind::NoExtras ? VpSkeleton::SpareTrigger::PostPresentNoExtras : VpSkeleton::SpareTrigger::BeforeDequeueWait;
 			const VpSkeleton::SpareReport r = st->budgetFeed.OnAfterPresent(st->spare,
 				Vpv::Skeleton::FactsOf(c, p, trigger, st->timing.lastRenderOnlyMs, st->periodMs), p.presenter);   // S0
-			if (p.presenter != nullptr && p.presenter->originalPathway)
-			{
-				st->overload.Reset();
-				st->lastOverloadSeq = 0;
-				st->lastOverloadFillNotice.clear();
-				p.presenter->SyncOverloadState(false, true);
-				if (st->overload.State().step != st->shownOverloadStep || st->overload.FillLine() != st->shownOverloadFillLine)
-					Refresh(*st);
-				return;
-			}
 			if (r.coreDeferred > 0)
 				st->overload.NoteCoreDeferred(r.coreDeferred);
 			const uint64_t oseq = static_cast<uint64_t>(c.seq);
@@ -4595,7 +4602,9 @@ namespace Vpv
 			const uint64_t vramVersion = VpSkeleton::VramUsers::Instance().Version();
 			const bool vramMoved = b->configuredVramVersion != vramVersion && b->framesSinceConfigure >= kReconfigureMinFrames;
 			const uint64_t extVersion = externalVersion_.load(std::memory_order_acquire);
-			const bool extMoved = b->configuredExtVersion != extVersion || st.vramReplan;   // external demand changed, or the shortfall did: re-plan at once (rare)
+			// external demand changed: re-plan at once (rare); the shortfall moved: re-plan, but at most once per kVramReplanMinGapFrames (CB-B-4)
+			const bool extMoved = b->configuredExtVersion != extVersion
+				|| (st.vramReplan && b->framesSinceConfigure >= kVramReplanMinGapFrames);
 			// GEM-W1A S1, restored by GF-P2b MUST-4 (GV AMEND 1): the memo's GPU need follows its window (re-derived every frame) and its
 			// lazily registered GPU fills (P1 GPU / edge map register at Entrance, after the first Begin's Configure), neither in QueueShape.
 			// A bound lane is planned only here (PlanNoLaneGpu returns early), so a moved need re-plans, rate-limited like vramMoved (as the
@@ -4646,7 +4655,21 @@ namespace Vpv
 				if (wiring.dispatcher != nullptr)
 					ownHeld += wiring.dispatcher->AllocatedBytes() + wiring.dispatcher->GraveyardBytes();
 				tier.ownUsageBytes = ownHeld;
-				tier.transientBytes = st.vramShortfall;
+				// CB-B-4: a user the last plan stepped down that still holds more than its grant is HELD at that level (VramUser::holdLevel):
+				// its held bytes count once inside the plan, not again as transient pressure that sheds it (or others) a second time.
+				uint64_t heldUsed = 0;
+				if (const std::shared_ptr<const VpSkeleton::GovernorPlan> prevPlan = b->lane.CurrentGovernorPlan())
+					for (VpSkeleton::VramUser& u : tier.otherUsers)
+						for (const std::pair<uint16_t, uint64_t>& h : declared.heldById)
+							if (h.first == u.id)
+								if (const VpSkeleton::UserGrant* g = prevPlan->Find(u.id))
+									if (g->reduced && g->bytes < h.second)
+									{
+										u.holdLevel = g->level;
+										u.heldBytes = h.second;
+										heldUsed += h.second - g->bytes;
+									}
+				tier.transientBytes = st.vramShortfall > heldUsed ? st.vramShortfall - heldUsed : 0u;
 				st.vramShortfallUsed = st.vramShortfall;
 				st.vramReplan = false;
 				GraphSettings gs;

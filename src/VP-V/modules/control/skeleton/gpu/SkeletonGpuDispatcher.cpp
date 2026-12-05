@@ -216,6 +216,9 @@ namespace Vpv
 			if (rebuildTextures)
 			{
 				NotePeakBytes();
+				// K#12 (PERF-6) + W23-SK-B1: an old product's texture is dropped here, before replacements are allocated, so peak VRAM
+				// stays <= max(old, new). When an external Acquire reader still holds its keepAlive (use_count > 1) or the old jobs are
+				// not joined, it moves to m_graveyard so its pl_tex stays valid until released.
 				auto releaseOldProduct = [&](ProductState& oldPs) {
 					if (oldPs.tex)
 					{
@@ -286,6 +289,8 @@ namespace Vpv
 
 					ProductState& ps = m_products[n.id];
 					ps.history = n.history;
+					// W23-SK-M2: preserve the measured per-product GPU cost across same-dims graph re-plans so the gap scheduler
+					// never loses its measured cost history on non-size reconfigures.
 					if (!sizeChanged && oldIt != oldProducts.end())
 					{
 						ps.cost = oldIt->second.cost;
