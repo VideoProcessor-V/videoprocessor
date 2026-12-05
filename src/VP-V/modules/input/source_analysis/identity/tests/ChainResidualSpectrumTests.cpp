@@ -1303,18 +1303,17 @@ namespace Tests
 				std::copy(up.begin(), up.end(), lsGauss.Line(li));
 			}
 
+			// LS-IN-SIDT3 C16: the former second call (fit2) and its 1e-12 comparisons with fit1 were deleted: the same pure function on the
+			// same input cannot disagree, so they could not fail. The fit is judged against the INDEPENDENT reference below (a direct-basis
+			// least-squares descale written in this test, with the fitted kernel, the true Gaussian and a flat box), which fails if the fitted
+			// knots or the reported fitRms are wrong.
 			const SeparableKernelFitResult fit1 = FitSeparableKernel(lsGauss, kLatentN, 0.0, kFloor10Bit, on);
-			const SeparableKernelFitResult fit2 = FitSeparableKernel(lsGauss, kLatentN, 0.0, kFloor10Bit, on);
-			Assert::IsTrue(fit1.valid && fit2.valid);
+			Assert::IsTrue(fit1.valid);
 			Assert::IsTrue(fit1.rSquared > 0.95);
-			Assert::IsTrue(std::fabs(fit1.fitRms - fit2.fitRms) < 1e-12);
 			Assert::AreEqual(fit1.knotDistances.size(), fit1.knotWeights.size());
 			Assert::IsTrue(fit1.knotDistances.size() >= 3u);
 			for (size_t k = 0; k < fit1.knotDistances.size(); ++k)
-			{
-				Assert::IsTrue(std::fabs(fit1.knotWeights[k] - fit2.knotWeights[k]) < 1e-12);
 				Assert::IsTrue(std::fabs(fit1.EvaluateKernel(fit1.knotDistances[k]) - fit1.knotWeights[k]) < 1e-12);
-			}
 
 			// Independent naive direct-basis LS residual evaluation using any symmetric kernel function.
 			auto evalDirectBasisRms = [&](const LineSet& ls, int candN, int halfSup, auto kernelFn) -> double {
