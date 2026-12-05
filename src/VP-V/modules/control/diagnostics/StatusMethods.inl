@@ -178,6 +178,14 @@ bool VpvHostAccess::RendererState::GetModuleStatus(
 				const CString btbWtw(
 					impl->extendedRange.StatusShown(&impl->passTimerHook).c_str());
 				lines.btbWtw.Set(true, btbWtw.GetString());
+				// P6-CUTLAW: the scene seam follows U7 on this pathway; shown once the seam has run
+				const auto& sa = impl->vpv.sourceAnalysis;
+				if (sa.statusSeen.load(std::memory_order_relaxed))
+				{
+					const CString sceneCuts(BillSceneCutsStatusText(
+						sa.statusU7Cuts.load(std::memory_order_relaxed), sa.statusUnanswered.load(std::memory_order_relaxed)).c_str());
+					lines.sceneCuts.Set(true, sceneCuts.GetString());
+				}
 			}
 			std::vector<std::string> extensionLines;
 			RendererExtension::CollectStatusLines(

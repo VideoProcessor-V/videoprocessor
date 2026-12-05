@@ -65,6 +65,10 @@ namespace FallbackCatalog
 	// `sessionText` = RetiredChoice::SessionText(): empty releases the entry.
 	Decision RetiredSettingValues(const std::string& sessionText);
 
+	// ---- input.scene_cut_u7_unknown: U7 cannot answer the scene seam for over 1 s of source time (P6-CUTLAW) ----
+	// On the VP-V pathway Bill's NLS / crop / subtitle resets follow U7; with no answer they see no cuts. `why` is U7's own reason.
+	Decision SceneCutU7Unknown(bool persistent, const std::string& why);
+
 	// ---- output.dither: dither need (dither_need = auto) ----------------------------------------
 	Decision DitherNeed(bool requested, const std::string& missing);
 	Decision DitherNeedInactive(bool requested, const std::string& reason);

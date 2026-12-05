@@ -9,9 +9,14 @@
 #include <VideoProcessor-VPRenderer/version.h>
 #include <VP-V/abi/RendererAbiBridge.h>
 #include <VP-V/abi/VpBuildIdentity.h>
+#include <VP-V/core/hub/HubQuery.h>
 #include <VP-V/host/VpvAnalyzeScene.h>
+#include <VP-V/modules/control/skeleton/SkeletonFacts.h>
+#include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/queue_timing/CallbackGate.h>
 
+#include <atomic>
+#include <cmath>
 #include <cstring>
 #include <exception>
 #include <mutex>
@@ -555,6 +560,122 @@ VideoProcessorLibplaceboAnalyzeSceneUnregisteredHostForTest(
 			host, result, false, source, nullptr, 0, 0, size_t{ 0 }, uint64_t{ 0 }, int64_t{ 0 }, uint64_t{ 0 }, state, true);
 		std::memcpy(out, &result, sizeof(result));
 		return vpvHandled ? 1 : 0;
+	}
+	catch (...)
+	{
+		return -1;
+	}
+}
+
+namespace
+{
+	// P6-CUTLAW: answers SceneOf(owner, seq) from a fixed table for the one registered store owner; everything else defaults.
+	class FixedSceneDemand final : public Vpv::Skeleton::IExternalDemand
+	{
+	public:
+		FixedSceneDemand(const void* owner, const Vpv::Skeleton::SceneAnswer* answers, size_t count)
+			: owner_(owner), answers_(answers), count_(count)
+		{
+		}
+		void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&,
+			const std::vector<VpSkeleton::ProductId>&) override
+		{
+		}
+		void ClearExternalDemand(const void*, const void*) override {}
+		Vpv::Skeleton::SceneAnswer SceneOf(const void* host, uint64_t seq) const override
+		{
+			if (host != owner_ || seq == 0 || seq > count_)
+				return Vpv::Skeleton::SceneAnswer();
+			return answers_[seq - 1];
+		}
+
+	private:
+		const void* owner_;
+		const Vpv::Skeleton::SceneAnswer* answers_;
+		size_t count_;
+	};
+
+	std::atomic<Vpv::Skeleton::IExternalDemand*>& FixedDemandSlot()
+	{
+		static std::atomic<Vpv::Skeleton::IExternalDemand*> slot{ nullptr };
+		return slot;
+	}
+
+	void* FixedDemandQuery(const char* iid)
+	{
+		const bool wanted = iid != nullptr && std::strcmp(iid, Vpv::Skeleton::kExternalDemandQueryId) == 0;
+		return wanted ? static_cast<void*>(FixedDemandSlot().load()) : nullptr;
+	}
+
+	// Registers the host, the store owner and the hub query for one export call; undoes all of it on scope exit.
+	struct SceneTestScope
+	{
+		const void* host = nullptr;
+		const void* owner = nullptr;
+		bool hostRegistered = false;
+		bool ownerRegistered = false;
+		Vpv::Hub::QueryFn previousQuery = nullptr;
+		bool queryInstalled = false;
+		~SceneTestScope()
+		{
+			if (queryInstalled)
+				Vpv::Hub::QuerySlot().store(previousQuery, std::memory_order_release);
+			FixedDemandSlot().store(nullptr);
+			if (ownerRegistered)
+				VpFrameAnalysis::SourceFrameTap::SetStore(owner, nullptr);
+			if (hostRegistered)
+				VpvHostAccess::UnregisterSceneTestHost(host);
+		}
+	};
+}
+
+extern "C" __declspec(dllexport) int __cdecl
+VideoProcessorLibplaceboAnalyzeSceneVpvHostForTest(
+	const void* answers, size_t answerSize, size_t frames, double sourceRateHz,
+	void* results, size_t resultSize, uint64_t* billSceneAnalyses, int* u7UnknownFallbackEngaged)
+{
+	try
+	{
+		if (answerSize != sizeof(Vpv::Skeleton::SceneAnswer) || resultSize != sizeof(SceneDetectorResult))
+			return -1;
+		if ((frames > 0 && (!answers || !results)) || !billSceneAnalyses || !u7UnknownFallbackEngaged)
+			return -1;
+		if (!std::isfinite(sourceRateHz) || sourceRateHz <= 0.0)
+			return -1;
+		struct TestHost
+		{
+			SceneDetector sceneDetector;
+		} host;
+		static char storeTag;
+		SceneTestScope scope;
+		scope.host = &host;
+		scope.owner = &host;
+		if (!VpvHostAccess::RegisterSceneTestHost(&host, sourceRateHz))
+			return -1;
+		scope.hostRegistered = true;
+		VpFrameAnalysis::SourceFrameTap::SetStore(&host, reinterpret_cast<FrameAnalysis::Store*>(&storeTag));
+		scope.ownerRegistered = true;
+		if (VpFrameAnalysis::SourceFrameTap::StoreOwners().size() != 1)
+			return -1;
+		FixedSceneDemand demand(&host, static_cast<const Vpv::Skeleton::SceneAnswer*>(answers), frames);
+		FixedDemandSlot().store(&demand);
+		scope.previousQuery = Vpv::Hub::QuerySlot().exchange(&FixedDemandQuery, std::memory_order_acq_rel);
+		scope.queryInstalled = true;
+		SceneDetectorResult* out = static_cast<SceneDetectorResult*>(results);
+		const ValidAnalysisSourceStub source;
+		const VideoState state;
+		bool allTrue = true;
+		for (size_t i = 0; i < frames; ++i)
+		{
+			const bool handled = VpvHostAccess::AnalyzeScene(host, out[i], false, source, nullptr, 0, 0, size_t{ 0 },
+				uint64_t{ i + 1 }, int64_t{ 0 }, uint64_t{ 0 }, state, true);
+			allTrue = allTrue && handled;
+		}
+		bool engaged = false;
+		if (!VpvHostAccess::ReadSceneTestHost(&host, *billSceneAnalyses, engaged))
+			return -1;
+		*u7UnknownFallbackEngaged = engaged ? 1 : 0;
+		return allTrue ? 1 : 0;
 	}
 	catch (...)
 	{

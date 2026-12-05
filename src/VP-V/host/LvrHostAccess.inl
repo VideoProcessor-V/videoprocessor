@@ -62,7 +62,10 @@
 #include <VP-V/core/OriginalPathway.h>
 #include <VP-V/core/lib/ShortcutDefaults.h>
 #include <VP-V/host/VpvHostState.h>
+#include <VP-V/host/VpvSceneTestHost.h>
 #include <VP-V/modules/control/config/VpvProfileQueueAdvice.h>
+#include <VP-V/modules/control/skeleton/SceneRecordReader.h>
+#include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
 #include <VP-V/modules/control/config/VpvSettingsDump.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/modules/control/config/config_pages/VpvDitherChoices.h>
@@ -1527,6 +1530,59 @@ bool VpvHostAccess::ConsumeSceneDetectorSentinel(void* h) noexcept
 	return false;
 }
 
+namespace
+{
+	std::map<const void*, std::unique_ptr<VpvSceneTestHost>>& SceneTestHosts()
+	{
+		static std::map<const void*, std::unique_ptr<VpvSceneTestHost>> hosts;
+		return hosts;
+	}
+}
+
+bool VpvHostAccess::RegisterSceneTestHost(const void* h, double sourceRateHz) noexcept
+{
+	try
+	{
+		if (!h || VpvHostStore::FindImpl(h))
+			return false;
+		std::unique_ptr<VpvSceneTestHost> dummies(new VpvSceneTestHost());
+		std::unique_ptr<ImplState> impl(new ImplState(dummies->Bridge()));
+		impl->pulldownFilmHz = sourceRateHz;
+		{
+			std::lock_guard<std::mutex> lock(VpvHostStore::StoreMutex());
+			VpvHostStore::ImplMap()[h] = std::move(impl);
+		}
+		SceneTestHosts()[h] = std::move(dummies);
+		return true;
+	}
+	catch (...)
+	{
+		return false;
+	}
+}
+
+bool VpvHostAccess::ReadSceneTestHost(const void* h, uint64_t& billSceneAnalyses, bool& u7UnknownFallbackEngaged) noexcept
+{
+	ImplState* s = VpvHostStore::FindImpl(h);
+	if (!s)
+		return false;
+	billSceneAnalyses = s->vpv.sourceAnalysis.sceneDetector12.AnalysisCount();
+	u7UnknownFallbackEngaged = s->fallbacks.Engaged("input.scene_cut_u7_unknown");
+	return true;
+}
+
+void VpvHostAccess::UnregisterSceneTestHost(const void* h) noexcept
+{
+	VpvHostStore::DestroyImpl(h);
+	try
+	{
+		SceneTestHosts().erase(h);
+	}
+	catch (...)
+	{
+	}
+}
+
 // VPV-GATED
 void VpvHostAccess::OnBacklogDrop(LibplaceboVideoRenderer& r, size_t droppedFrames)
 {
@@ -2573,27 +2629,25 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 	const auto& analysisSource = *static_cast<const AnalysisLumaSource*>(analysisSourcePtr);
 
 	auto& sa = s->vpv.sourceAnalysis;
-	static const uint16_t kSentinel = 0x8000u;
-	const SceneDetectorResult probe = s->sceneDetector.Analyze({
-		&kSentinel,
-		1,
-		1,
-		sizeof(uint16_t),
-		0,
-		0,
-		sceneDetectorGeneration,
-		1,
-		true,
-		nullptr
-	});
-	const bool billReset = !sa.sceneDetectorSentinelArmed ||
-		probe.status == SceneDetectorStatus::Warming;
+	// P6-CUTLAW (owner D1): on the VP-V pathway Bill's scene consumers (NLS / crop / subtitle resets) follow U7's confirmed cut
+	// (BillSceneFromU7); Bill's SceneDetector analysis is NOT run here (sa.sceneDetector12.AnalysisCount() stays 0) and there is no fallback to it.
+	// The armed flag stays: ConsumeSceneDetectorSentinel resets Bill's own detector when the pathway returns to Original.
+	static_cast<void>(yPixels);
+	static_cast<void>(timingTimestamp);
+	static_cast<void>(enabled);
 	sa.sceneDetectorSentinelArmed = true;
-	if (billReset)
-		sa.sceneDetector12.Reset(sceneDetectorGeneration);
-	sa.sceneDetector12.ApplyResyncMask(
+	const bool resyncFull = sa.sceneDetector12.ApplyResyncMask(
 		VpResync::TakeIfDriving(s->resync, s->resyncDrive, VpResync::Reader::SceneDetector),
 		sceneDetectorGeneration);
+	if (resyncFull || !sa.billSceneGenerationSet || sa.billSceneGeneration != sceneDetectorGeneration)
+	{
+		sa.billSceneGeneration = sceneDetectorGeneration;
+		sa.billSceneGenerationSet = true;
+		sa.billSceneU7.lastNearBlack = false;
+		sa.billSceneU7.havePrevious = false;
+		sa.billSceneU7.cooldownFrames = 0;
+		sa.billSceneUnansweredRun = 0;
+	}
 	VpvAnalysisLumaSource vpvSource(analysisSource);
 	vpvSource.limitedDomain = s->vpvSettings.sourceCodingFixes && !originalPathway;
 	vpvSource.fullRangeYuv = vpvSource.limitedDomain &&
@@ -2618,18 +2672,31 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 	{
 		frameDuration100ns = static_cast<uint64_t>(state.displayMode->FrameDuration());
 	}
-	return sa.sceneDetector12.Analyze({
-		reinterpret_cast<const uint16_t*>(yPixels),
-		static_cast<size_t>(width),
-		static_cast<size_t>(height),
-		p010RowBytes,
-		sourceSequence,
-		timingTimestamp,
-		sceneDetectorGeneration,
-		frameDuration100ns,
-		enabled,
-		&analysisSource
-	}, s, &vpvSource);
+
+	// U7's answer for this frame (the ONE registered store owner, as SceneRecordReader::AcquireCut) and the shared P4 record.
+	Vpv::Skeleton::SceneAnswer answer;
+	answer.why = "no skeleton module";
+	const std::vector<const void*> owners = VpFrameAnalysis::SourceFrameTap::StoreOwners();
+	if (owners.size() != 1)
+		answer.why = owners.empty() ? "no store owner" : "renderer ambiguous";
+	else if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
+		answer = demand->SceneOf(owners[0], sourceSequence);
+	VpUnit::SourceStats::Record stats;
+	const bool haveStats = answer.known && VpSkeleton::SceneRecordReader::AcquireSourceStats(sourceSequence, stats, nullptr);
+	const bool darkFractionMet = haveStats && BillSceneDarkFractionMet(stats.hist, VpUnit::SourceStats::kHistBins, stats.pixelCount);
+	const uint32_t mean12 = haveStats ? (stats.mean >> 4) : 0u;
+	const SceneDetectorResult result = BillSceneFromU7(answer, haveStats, mean12, darkFractionMet, haveStats ? stats.pixelCount : 0u,
+		frameDuration100ns, sourceSequence, sceneDetectorGeneration, sa.billSceneU7);
+
+	// No silent fallback: unanswered frames are shown (status line) and, past 1 s of source time at the measured rate, a Fallbacks entry.
+	sa.billSceneUnansweredRun = answer.known ? 0 : sa.billSceneUnansweredRun + 1;
+	const double persistFrames = rateHz > 0.0 ? rateHz : 1.0e7 / static_cast<double>((std::max)(uint64_t{ 1 }, frameDuration100ns));
+	const bool persistent = static_cast<double>(sa.billSceneUnansweredRun) > persistFrames;
+	s->SyncFallback(FallbackCatalog::SceneCutU7Unknown(persistent, answer.why != nullptr ? answer.why : "scene unknown"));
+	sa.statusU7Cuts.store(sa.billSceneU7.u7Cuts, std::memory_order_relaxed);
+	sa.statusUnanswered.store(sa.billSceneU7.unknownFrames, std::memory_order_relaxed);
+	sa.statusSeen.store(true, std::memory_order_relaxed);
+	return result;
 }
 
 void VpvHostAccess::RestoreLockedBillChroma(void* h)

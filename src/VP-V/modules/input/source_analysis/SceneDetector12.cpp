@@ -124,6 +124,7 @@ namespace Vpv
 	SceneDetector12Result SceneDetector12::Analyze12(const SceneDetectorInput& input, const void* host,
 		const VpvAnalysisLumaSource* vpvSource)
 	{
+		++m_analysisCount;
 		SceneDetector12Result out;
 		SceneDetectorResult& result = out.result;
 		result.sourceSequence = input.sourceSequence;
