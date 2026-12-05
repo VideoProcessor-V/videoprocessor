@@ -577,13 +577,14 @@ namespace MotionAhead
 		// CloseCameraSession releases the engine, its textures and its VRAM declaration (the readback copies stay until EnsureSize).
 		bool EnsureCameraSession(int halfW, int halfH);
 		void CloseCameraSession(bool drain);
+		static std::unique_ptr<NvOpticalFlow::Engine> MakeEngine();   // the one factory of NVOF sessions (shared and camera)
 		bool CameraVramRefused(uint64_t bytes, std::string& why);
 		bool ForcedCameraFailure(std::string& why) const;   // a test seam forces the open to fail (why = its words)
 		void ApplyForcedCameraStateLocked();                 // under cameraMutex, camera wanted
 		void ReevaluateForcedCameraState();
-		void FailCameraSession(const std::string& why);
+		void FailCameraSession(const std::string& why, bool bySeam = false);
 		void RestartCameraSessionState();
-		void SetCameraSessionState(CameraSessionState state, const std::string& why);
+		void SetCameraSessionState(CameraSessionState state, const std::string& why, bool bySeam = false);
 		// The camera hint chain: the camera engine's last pair ended at `(hintSequence, hintGeneration)` of its own.
 		void NoteCameraRan(uint64_t toSeq, uint64_t generation) { camHintSequence = toSeq; camHintGeneration = generation; }
 		bool MapAndForwardStagingSet(int setIndex, double engineMs);
@@ -641,6 +642,7 @@ namespace MotionAhead
 		mutable std::mutex cameraMutex;                                 // guards cameraState / cameraError
 		CameraSessionState cameraState = CameraSessionState::NotWanted;
 		std::string cameraError;
+		bool cameraFailedBySeam = false;   // the Failed state was forced by a test seam (FailCameraSessionOpenForTest / ForceCameraVramShortForTest)
 		std::atomic<bool> failCameraOpenForTest{ false };
 		std::atomic<bool> forceCameraVramShort{ false };
 		std::atomic<bool> cpuOnlyForTest{ false };   // StartForTest: no device, so a "session" is simulated (Open at once unless forced to fail)

@@ -271,11 +271,21 @@ namespace MotionAhead
 	}
 
 	// ---- P-NVOF-SPLIT (owner decision 2026-12-05): the camera stream's own NVOF session ------------------------------------------
-	void Producer::SetCameraSessionState(CameraSessionState state, const std::string& why)
+	// The ONE construction site of an NVOF session in this file. The producer is the sole owner of NVOF sessions (rule 21, one motion
+	// source); the camera stream's session is its sub-session by owner decision P-NVOF-SPLIT 2026-12-05. The kind is passed at Open
+	// (SessionKind::Engine for the shared stream, ::Camera for the camera stream), so the runtime guard NvOpticalFlow::Sessions still
+	// counts them apart and bounds them to one Engine and one Camera per GPU.
+	std::unique_ptr<NvOpticalFlow::Engine> Producer::MakeEngine()
+	{
+		return std::make_unique<NvOpticalFlow::Engine>();
+	}
+
+	void Producer::SetCameraSessionState(CameraSessionState state, const std::string& why, bool bySeam)
 	{
 		std::lock_guard<std::mutex> lock(cameraMutex);
 		cameraState = state;
 		cameraError = why;
+		cameraFailedBySeam = bySeam && state == CameraSessionState::Failed;
 	}
 
 	Producer::CameraSessionState Producer::CameraSession() const
@@ -300,6 +310,7 @@ namespace MotionAhead
 		if (!on)
 		{
 			cameraState = CameraSessionState::NotWanted;   // the worker closes the session (engine, textures, VRAM) at its next pair
+			cameraFailedBySeam = false;
 			return;
 		}
 		// A false -> true change is a retry point (Producer.h): a failed open is tried again here, never every frame.
@@ -331,9 +342,11 @@ namespace MotionAhead
 		{
 			cameraState = CameraSessionState::Failed;
 			cameraError = why;
+			cameraFailedBySeam = true;
 		}
 		else
 		{
+			cameraFailedBySeam = false;
 			cameraError.clear();
 			cameraState = cpuOnlyForTest.load(std::memory_order_acquire) ? CameraSessionState::Open : CameraSessionState::Opening;
 		}
@@ -363,10 +376,10 @@ namespace MotionAhead
 		{
 			cameraState = CameraSessionState::Failed;
 			cameraError = why;
+			cameraFailedBySeam = true;
 		}
-		else if (cameraState == CameraSessionState::Failed && (cameraError == "forced by test" ||
-			cameraError == "video memory (VRAM) refused it: forced short by test"))
-			ApplyForcedCameraStateLocked();
+		else if (cameraState == CameraSessionState::Failed && cameraFailedBySeam)
+			ApplyForcedCameraStateLocked();   // the seam that caused the failure is off: forgotten (retry point d)
 	}
 
 	// Start / StartForTest: the camera state follows what is wanted now, a failed open is forgotten (the retry point for a re-plan).
@@ -377,14 +390,17 @@ namespace MotionAhead
 		std::lock_guard<std::mutex> lock(cameraMutex);
 		cameraError.clear();
 		if (!cameraConsumes.load(std::memory_order_acquire))
+		{
 			cameraState = CameraSessionState::NotWanted;
+			cameraFailedBySeam = false;
+		}
 		else
 			ApplyForcedCameraStateLocked();
 	}
 
-	void Producer::FailCameraSession(const std::string& why)
+	void Producer::FailCameraSession(const std::string& why, bool bySeam)
 	{
-		SetCameraSessionState(CameraSessionState::Failed, why);
+		SetCameraSessionState(CameraSessionState::Failed, why, bySeam);
 		// VPV-FALLBACK nvof camera session: shown by VectorEngine (FallbackCatalog::NvofCameraSession); this line only logs the cause
 		DebugLog::Log("Motion ahead: the camera fit's own optical-flow session is unavailable: %s", why.c_str());
 	}
@@ -455,7 +471,7 @@ namespace MotionAhead
 		cameraTriedH = halfH;
 		if (forced)
 		{
-			FailCameraSession(forcedWhy);
+			FailCameraSession(forcedWhy, true);
 			return false;
 		}
 		// Bytes this session holds in video memory: its forward / backward flow and cost textures. NvOpticalFlow::RingBytes (MV7) is the
@@ -474,8 +490,12 @@ namespace MotionAhead
 		bool outOfMemory = false;
 		auto make = [&](DXGI_FORMAT format, bool staging, CComPtr<ID3D11Texture2D>& tex) {
 			D3D11_TEXTURE2D_DESC desc{};
-			desc.Width = static_cast<UINT>(gw); desc.Height = static_cast<UINT>(gh);
-			desc.MipLevels = 1; desc.ArraySize = 1; desc.Format = format; desc.SampleDesc.Count = 1;
+			desc.Width = static_cast<UINT>(gw);
+			desc.Height = static_cast<UINT>(gh);
+			desc.MipLevels = 1;
+			desc.ArraySize = 1;
+			desc.Format = format;
+			desc.SampleDesc.Count = 1;
 			desc.Usage = staging ? D3D11_USAGE_STAGING : D3D11_USAGE_DEFAULT;
 			desc.BindFlags = staging ? 0 : (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
 			desc.CPUAccessFlags = staging ? D3D11_CPU_ACCESS_READ : 0;
@@ -501,7 +521,7 @@ namespace MotionAhead
 			FailCameraSession(outOfMemory ? "video memory (VRAM) refused it: cannot create its textures" : "cannot create its textures");
 			return false;
 		}
-		cameraEngine = std::make_unique<NvOpticalFlow::Engine>();
+		cameraEngine = MakeEngine();
 		if (!cameraEngine->Open(device, context, halfW, halfH, preset, true, NvOpticalFlow::SessionKind::Camera))
 		{
 			const std::string why2 = cameraEngine->LastError();
@@ -951,7 +971,9 @@ namespace MotionAhead
 			{
 				if (publishGate.Accept(item.generation, item.fromSeq, item.toSeq))
 				{
-					slot->Publish(item.fromSeq, item.toSeq, item.generation, item.flow, item.hasComputeStamp, item.computeStamp, item.computeEpoch);   // P2: ordered publish
+					// P2: ordered publish
+					slot->Publish(item.fromSeq, item.toSeq, item.generation, item.flow, item.hasComputeStamp, item.computeStamp,
+						item.computeEpoch);
 					const auto published = std::chrono::steady_clock::now();
 					item.stage.voteMs = voteMs;
 					item.stage.extrasMs = flowExtrasMs;
@@ -1441,7 +1463,7 @@ namespace MotionAhead
 		bool opened = false;
 		for (int attempt = 0; attempt < 2 && !opened; ++attempt)
 		{
-			engine = std::make_unique<NvOpticalFlow::Engine>();
+			engine = MakeEngine();   // the producer's one engine factory (rule 21; P-NVOF-SPLIT)
 			opened = engine->Open(device, context, halfW, halfH, preset, true, NvOpticalFlow::SessionKind::Engine, longPairHintsWanted);
 			if (opened || !longPairHintsWanted)
 				break;
@@ -2389,7 +2411,11 @@ namespace MotionAhead
 				havePrevious = true;
 				previousSequence = rq.to;
 				previousGeneration = rq.generation;
-				previousLuma = cameraOpen ? std::make_shared<const std::vector<uint8_t>>(lumaBuffer) : nullptr; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
+				using Luma8 = std::vector<uint8_t>; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
+				if (cameraOpen)
+					previousLuma = std::make_shared<const Luma8>(lumaBuffer);
+				else
+					previousLuma.reset();
 			}
 			else
 			{

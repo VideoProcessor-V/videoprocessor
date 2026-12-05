@@ -198,7 +198,7 @@ ACCESSOR = {
     "kP4SourceStats": r"SourceStats|\bsourceStats\b",
     # gate-15a-X8-row13-P2: + the engine-view reads of the producer's pair. NOT the MotionAhead::Flow type (a private producer
     # constructing its own Flow would satisfy the accessor).
-    "kP2VectorPair": r"VectorPair|\bP2\b|MotionIntent|\bSetExternalFlow\s*\(|\bFlowOf\s*\(|\bSeedFieldOf\s*\(|\bFlowView\b",
+    "kP2VectorPair": r"VectorPair|\bP2\b|MotionIntent|\bSetExternalFlow\s*\(|\b(?:Camera)?FlowOf\s*\(|\b(?:Camera)?SeedFieldOf\s*\(|\bFlowView\b",
     "kP1HalfLuma": r"HalfLuma",
 }
 _ENUM_RE = re.compile(r"\b(k[A-Z]\w+)\b")

@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -504,18 +505,33 @@ namespace VpMotion
 				motionCameraGateWhy.clear();
 			const int shown = (hs.cameraOn ? 1 : 0) | (hs.otherOn ? 2 : 0) | (hs.cameraActive ? 4 : 0) | (hs.inForce ? 8 : 0) |
 				(static_cast<int>(hs.camera) << 4);
-			if (shown != motionHintsShown)
+			// MO-22: the camera stream's mean cost per pair, shown on the same entry; resynced only when it moved by >= 0.1 ms.
+			double cameraMs = 0.0;
+			if (producer && hs.cameraActive && hs.camera == MotionAhead::CameraSessionState::Open)
+			{
+				const MotionAhead::Producer::Stats st = producer->GetStats();
+				cameraMs = st.cameraPairs > 0 ? st.cameraPairMsSum / static_cast<double>(st.cameraPairs) : 0.0;
+			}
+			const bool costMoved = (cameraMs > 0.0) != (motionCameraMsShown > 0.0) || std::fabs(cameraMs - motionCameraMsShown) >= 0.1;
+			if (shown != motionHintsShown || costMoved)
 			{
 				motionHintsShown = shown;
+				motionCameraMsShown = cameraMs;
 				host.SyncFallback(FallbackCatalog::NvofTemporalHints(hs.cameraActive, hs.inForce, hs.cameraOn, hs.otherOn,
-					hs.camera == MotionAhead::CameraSessionState::Failed));
+					hs.camera == MotionAhead::CameraSessionState::Failed, cameraMs));
 			}
-			const std::string sessionKey = sessionFailed ? sessionError : std::string();
-			if (sessionFailed != motionCameraSessionShown || sessionKey != motionCameraSessionShownError)
+			// A camera seed the matcher could not make (its conversion failed) is shown on the same entry: the camera fit does not
+			// gate on it (the ahead pair may still serve), but the cause is never log-only.
+			const std::string seedError = (producer && cameraWanted && !cameraGatedBase && !sessionFailed && matcher_) ?
+				matcher_->LiveCameraSeedError() : std::string();
+			const bool entryShown = sessionFailed || !seedError.empty();
+			const std::string entryError = sessionFailed ? sessionError :
+				(seedError.empty() ? std::string() : "the camera seed could not be made: " + seedError);
+			if (entryShown != motionCameraSessionShown || entryError != motionCameraSessionShownError)
 			{
-				motionCameraSessionShown = sessionFailed;
-				motionCameraSessionShownError = sessionKey;
-				host.SyncFallback(FallbackCatalog::NvofCameraSession(cameraWanted && !cameraGatedBase, !sessionFailed, sessionError));
+				motionCameraSessionShown = entryShown;
+				motionCameraSessionShownError = entryError;
+				host.SyncFallback(FallbackCatalog::NvofCameraSession(cameraWanted && !cameraGatedBase, !entryShown, entryError));
 			}
 		}
 		// Batch B (plan-motion-engine-switch.md (b)): optical-flow pairs are EXPECTED when the optical-flow producer is configured and
@@ -1573,12 +1589,15 @@ namespace VpMotion
 	// stream is wanted this never answers from the matcher's shared seed (made from the hinted pair): the matcher converts the pair's
 	// camera flow into its own seed textures by the same law (MotionWarp::OpticalFlowBlocks, the pair's camera Flow handed with
 	// SetExternalCameraFlow) and SeedFieldFrom builds the SeedField from that, with the same validity, epoch and trust rules as
-	// SeedFieldOf. A pair with no camera seed (no camera pair, no session, a skipped pair) = false, never the shared seed.
+	// SeedFieldOf. A pair with no camera seed (no camera pair, no session, a skipped pair) = false, never the shared seed; with no camera stream in play (no producer, the fit gated or off) it is always false.
 	bool VectorEngine::CameraSeedFieldOf(uint64_t pairTo, SeedField& out) const
 	{
 		const std::shared_ptr<MotionAhead::Producer> producer = LoopProducer();
 		if (!producer || !producer->CameraConsumes())
-			return SeedFieldOf(pairTo, out);   // the camera stream is not in play (the fit is gated or off): unchanged
+		{
+			out = SeedField();   // no camera stream (no producer, or the fit is gated / off): no camera seed, never the shared hinted one
+			return false;
+		}
 		return SeedFieldFrom(pairTo, true, out);
 	}
 

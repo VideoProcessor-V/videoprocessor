@@ -160,8 +160,11 @@ namespace FallbackCatalog
 	// P-NVOF-SPLIT (owner decision 2026-12-05): `inForce` is the SHARED stream's hints state (everyday setting; never changed by the camera
 	// fit); `cameraActive` = the camera fit consumes pairs, which then run in their OWN session (hinted only when `cameraOn`, the
 	// diagnostic setting); `cameraUnavailable` = that session could not open (the NvofCameraSession entry names why).
-	std::string NvofTemporalHintsText(bool cameraActive, bool inForce, bool cameraOn, bool otherOn, bool cameraUnavailable = false);
-	Decision NvofTemporalHints(bool cameraActive, bool inForce, bool cameraOn, bool otherOn, bool cameraUnavailable = false);
+	// cameraMsPerPair: the camera stream's mean ms per pair (Stats::cameraPairMsSum / cameraPairs); <= 0 = no number (no camera pair yet).
+		std::string NvofTemporalHintsText(bool cameraActive, bool inForce, bool cameraOn, bool otherOn, bool cameraUnavailable = false,
+			double cameraMsPerPair = 0.0);
+	Decision NvofTemporalHints(bool cameraActive, bool inForce, bool cameraOn, bool otherOn, bool cameraUnavailable = false,
+			double cameraMsPerPair = 0.0);
 	// P-NVOF-SPLIT: the camera fit's own optical-flow session. Absent while the camera fit is not wanted or the session is open (or still
 	// opening); engaged with the error when it could not open / died (the camera fit is gated, the shared stream is untouched).
 	Decision NvofCameraSession(bool wanted, bool open, const std::string& error);

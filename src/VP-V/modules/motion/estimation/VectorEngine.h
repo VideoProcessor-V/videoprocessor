@@ -98,6 +98,8 @@ namespace VpMotion
 			out = Seed();
 			return false;
 		}
+		// P-NVOF-SPLIT: why the last Estimate could not make the camera stream's seed ("" = no failure; shown with the camera entry).
+		virtual std::string LiveCameraSeedError() const { return std::string(); }
 		// Y1b: the matcher's SNAPSHOT of the pair before the live one (captured by SnapshotForWarp ahead of an ahead estimate) and the A of the
 		// pair it holds; null / 0 = none or the snapshot lease was lost (the implementer counts that: motion snapshot fallback). Defaults: none.
 		virtual pl_tex SnapField() const { return nullptr; }

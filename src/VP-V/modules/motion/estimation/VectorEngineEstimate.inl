@@ -367,6 +367,7 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 			vectorEngine.motionLastSharedEpoch = motionShadowEpoch;
 		}
 		// P-NVOF-SPLIT: the same pair's camera-stream flow, for the camera seed (only while the camera fit consumes pairs).
+		dejudder->SetCameraSeedWanted(vectorEngine.motionProducer->CameraConsumes());
 		dejudder->SetExternalCameraFlow(flow && vectorEngine.motionProducer->CameraConsumes() ?
 			std::shared_ptr<const MotionAhead::Flow>(flow->camera) : std::shared_ptr<const MotionAhead::Flow>());
 		dejudder->SetExternalFlow(std::move(flow));
@@ -418,7 +419,8 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 	VpMotion::MatcherSkeletonMemoScope<Dejudder::MotionWarp> memoScope(*dejudder,
 		vectorEstimate.motionEngineWarming ? std::shared_ptr<VpSkeleton::SkeletonMemo>() : vectorEngine.SkeletonMemoFor(bSequence), bSequence);
 	const bool motionEstimated = vectorEngine.Estimate(aSequence, bSequence, ahead, dejudderSourceHz, motionShadowEpoch,
-		!vectorEstimate.motionEngineWarming, *dejudder, [&]() { return dejudder->Estimate(sa, sb, maskSlot, adaptiveGrainMapWanted && vpvSettings.vectorDemand); },
+		!vectorEstimate.motionEngineWarming, *dejudder,
+		[&]() { return dejudder->Estimate(sa, sb, maskSlot, adaptiveGrainMapWanted && vpvSettings.vectorDemand); },
 		[this](const FallbackCatalog::Decision& decision) { SyncFallback(decision); });
 	memoScope.Release();
 	if (!vectorEstimate.motionEngineWarming) Vpv::MotionHost::SyncEstimatorFallbacks(*dejudder, [this](const FallbackCatalog::Decision& decision) { SyncFallback(decision); });

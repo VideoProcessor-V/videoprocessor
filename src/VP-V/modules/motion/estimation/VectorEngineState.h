@@ -166,6 +166,7 @@ namespace VpMotion
 		// for Ctrl+I, refreshed every 5 s by PlanProducer. Render thread.
 		std::string motionStandingLine;
 		bool motionStandingHookSeen = false;   // the host has set ProducerInputs::dejudderCanEngage at least once
+		double motionCameraMsShown = 0.0;      // MO-22: camera stream ms/pair last shown on the hints entry (0 = none); resync at >= 0.1 ms
 		// camfix R1 + audit MUST 1: hints state last shown (bit 0 camera setting on, bit 1 everyday setting on, bit 2 camera fit
 		// active, bit 3 in force on, bits 4-5 the camera session state (P-NVOF-SPLIT); released default 10), synced on change only.
 		int motionHintsShown = 10;

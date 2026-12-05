@@ -845,6 +845,8 @@ namespace Dejudder
 		bool OpticalFlowBlocks(const MotionAhead::Flow& ahead, pl_tex outForward, pl_tex outBackward, const OfTargets& t);
 		bool FlowFitsPair(const MotionAhead::Flow* ahead) const;
 		bool CameraSeedSearch();   // the camera stream's pair into camSearch (the bridge's camera seed)
+		void ReleaseCameraSeed();  // free the camera seed's textures and withdraw their VRAM declaration
+		bool camSeedWanted = false;
 		bool opticalFlowFailed = false;   // logged once; the searches from then on
 		// The pair computed ahead (P2) lands in these D3D11 textures (the flow, written by the CPU), shared with libplacebo.
 		// SK-MV: no engine here and so no input / cost textures and no engine session (doc 83 MV2).
@@ -918,6 +920,9 @@ namespace Dejudder
 		// P-NVOF-SPLIT (owner decision 2026-12-05): the same pair's camera-stream flow (null = none / camera off). Estimate converts it
 		// into the camera seed (LastCameraSeed) by the same law as the shared seed; for that Estimate only.
 		void SetExternalCameraFlow(std::shared_ptr<const MotionAhead::Flow> flow) { externalCameraFlow = std::move(flow); }
+		// The camera fit consumes pairs (set each Estimate by the engine). Off: the next Estimate frees the camera seed's textures and
+		// withdraws their VRAM declaration (not only the destructor); on: they are made on the first camera pair as before.
+		void SetCameraSeedWanted(bool wanted) { camSeedWanted = wanted; }
 		const std::string& CameraSeedError() const { return camSeedError.empty() && inner ? inner->CameraSeedError() : camSeedError; }
 		// L-B4 (BBP-B B3): the shared luma pyramid read seam (null = the matcher builds its own, as before). The engine sets it;
 		// Estimate reads the levels it needs from the product, and on a product that is not served builds its own pyramid through

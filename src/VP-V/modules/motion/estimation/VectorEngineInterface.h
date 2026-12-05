@@ -224,7 +224,8 @@ namespace VpMotion
 		// P-NVOF-SPLIT (owner decision 2026-12-05): the camera fit's bridge seed (EnsureLive's sizing and the per-frame NoteField / readback
 		// request read ONLY this, never SeedFieldOf). Same signature and rules as SeedFieldOf. Default: SeedFieldOf (fakes, one stream).
 		// VectorEngine, while the camera stream is in play, answers from the camera stream only: the matcher's seed made from the
-		// pair's camera flow by the same conversion as the shared seed; false (none) for a pair without one, never the shared hinted seed.
+		// pair's camera flow by the same conversion as the shared seed; false (none) for a pair without one, and also when the camera stream
+		// is not in play (no producer, the fit gated or off): never the shared hinted seed.
 		virtual bool CameraSeedFieldOf(uint64_t pairTo, SeedField& out) const { return SeedFieldOf(pairTo, out); }
 		virtual bool GlobalFromEngine() const = 0;
 		virtual bool EngineGlobal(uint64_t seq, GlobalVec& out) const = 0;
