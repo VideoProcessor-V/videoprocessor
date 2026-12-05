@@ -1126,6 +1126,7 @@ namespace FallbackCatalog
 			"grain_sep.repeat_gate_off",
 			"input.hdr_veto_cut_law",
 			"input.hdr_veto_unsupported",
+			"input.scene_cut_u7_unknown",
 			"motion",
 			"motion ahead P1",
 			"motion consumers",
