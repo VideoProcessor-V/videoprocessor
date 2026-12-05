@@ -9,7 +9,7 @@
 
 #include <VP-V/core/Ramp.h>
 #include <VP-V/core/RobustStats.h>
-#include <VP-V/modules/repair/grain_split/GrainSplit.h>
+#include <VP-V/modules/input/source_analysis/AnalysisAxis10.h>
 
 #include <limits>
 
@@ -25,13 +25,13 @@ namespace QualityPattern
 
 	namespace
 	{
-		// Maximum integer code at `bits` (1023 at 10-bit, 4095 at 12-bit); 0 for an invalid depth. The code scale relative to ten bits is
-		// grain_split's one DepthScale law (2^(bits-10)); 1024 * DepthScale = 2^bits.
+		// Maximum integer code at `bits` (1023 at 10-bit, 4095 at 12-bit); 0 for an invalid depth. The code maximum is the
+		// analysis-domain owner's (2^bits - 1 for 1..16 bits, the P13 lane range); 17..24 bits now fail closed.
 		double PeakCodeForBits(int bits)
 		{
-			if (bits <= 0 || bits > 24)
+			if (bits <= 0 || bits > 16)
 				return 0.0;
-			return 1024.0 * GrainSplit::DepthScale(bits) - 1.0;
+			return static_cast<double>(Vpv::AnalysisDomain::CodeMaximum(bits));
 		}
 	}
 

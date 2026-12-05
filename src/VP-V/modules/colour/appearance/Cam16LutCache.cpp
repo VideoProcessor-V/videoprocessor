@@ -1,6 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 #include <VP-V/modules/colour/appearance/Cam16LutCache.h>
+#include <VP-V/modules/colour/appearance/Cam16.h>
 
 #include <libplacebo/shaders/custom.h>
 
@@ -462,8 +463,6 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 			return d < 0.0 ? -v : v;
 		}
 
-		double Ecc(double h) { return 0.25 * (std::cos(h + 2.0) + 3.8); }
-
 		void CamForward(const SideModel& s, const double xyz[3], double jmh[3])
 		{
 			double r[3];
@@ -479,7 +478,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 				h += 2.0 * kPi;
 			const double J = 100.0 * std::pow((std::max)(aa / (std::max)(s.aw, 1e-12), 0.0), s.cz);
 			const double denom = ra + ga + 1.05 * ba;
-			const double t = std::fabs(denom) > 1e-12 ? (50000.0 / 13.0 * s.nc * s.nbb * Ecc(h) * std::sqrt(a * a + b * b)) / denom : 0.0;
+			const double t = std::fabs(denom) > 1e-12 ? (50000.0 / 13.0 * s.nc * s.nbb * Cam16::Eccentricity(h) * std::sqrt(a * a + b * b)) / denom : 0.0;
 			const double C = std::pow((std::max)(t, 0.0), 0.9) * std::sqrt(J / 100.0) * s.t;
 			jmh[0] = J;
 			jmh[1] = C * s.flq;
@@ -492,7 +491,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 			const double jr = (std::max)(J, 0.0) / 100.0;
 			const double k = std::sqrt(jr) * s.t;
 			const double t = (k > 1e-12 && C > 0.0) ? std::pow(C / k, 1.0 / 0.9) : 0.0;
-			const double et = Ecc(h);
+			const double et = Cam16::Eccentricity(h);
 			const double aa = s.aw * std::pow(jr, 1.0 / (std::max)(s.cz, 1e-12));
 			const double p1 = t > 1e-12 ? (50000.0 / 13.0 * s.nc * s.nbb * et) / t : 0.0;
 			const double p2 = aa / (std::max)(s.nbb, 1e-12) + 0.305;
