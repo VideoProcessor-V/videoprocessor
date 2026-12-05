@@ -405,6 +405,9 @@ namespace TdV2
 		// Pass 4 telemetry (Rule 4 visible off-state / mask observability):
 		bool realTimeLmOnlyActive = false;
 		size_t fastObjectMaskedCells = 0;
+		// P-TD C8/C8b (owner 12-05 O2): no upstream split this frame.
+		size_t noSplitCarrySkips = 0;            // carry/anchor/bank writes suppressed this frame
+		bool noSplitFineBandUntouched = false;   // fine band left untouched (per-frame L+M-only behaviour)
 	};
 
 	// ---- Corner-Tapered Spatial-Only Bilinear Weight Interpolation (Zero New Constants) ----

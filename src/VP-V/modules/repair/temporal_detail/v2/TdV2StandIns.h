@@ -69,6 +69,8 @@ namespace TdV2
 		RealTimeLmOnlyActive,
 		FastObjectMaskActive,
 		AnchorHomographyChainAbsent,
+		NoSplitCarryAndBankSkipped,   // P-TD C8: no upstream split -> carry/anchor/bank writes suppressed
+		NoSplitFineBandUntouched,     // P-TD C8b (owner 12-05 O2): no upstream split -> fine band left untouched
 		Count
 	};
 
@@ -180,7 +182,11 @@ namespace TdV2
 			{ StandInKind::FastObjectMaskActive, "td.mask.fast_object",
 			  "upstream fast-object hard-0 veto mask active", "Motion-gate velocity classification" },
 			{ StandInKind::AnchorHomographyChainAbsent, "td.dpb.anchor_homography_absent",
-			  "anchor: no P7 step chain - camera cells on vectors", "Consecutive P7 camera step homography chain" }
+			  "anchor: no P7 step chain - camera cells on vectors", "Consecutive P7 camera step homography chain" },
+			{ StandInKind::NoSplitCarryAndBankSkipped, "td.nosplit.carry_bank_skipped",
+			  "no upstream split: carry and bank not written", "Upstream P10g grain split (clean plane)" },
+			{ StandInKind::NoSplitFineBandUntouched, "td.nosplit.fine_band_untouched",
+			  "no upstream split: fine band untouched", "Upstream P10g grain split (clean plane)" }
 		};
 		const size_t idx = static_cast<size_t>(kind);
 		if (idx < static_cast<size_t>(StandInKind::Count))

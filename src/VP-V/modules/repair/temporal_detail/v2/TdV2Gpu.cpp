@@ -1288,6 +1288,20 @@ namespace Gpu
 		if (!hasClean && standIns != nullptr)
 			standIns->Engage(StandInKind::P10gGrainSeparator, "no upstream P10g split supplied");
 
+		// P-TD C8/C8b (owner 12-05 O2): no upstream split -> receivedY (grain included) is NOT written to carry/anchor/bank,
+		// the existing carry is invalidated and the fine band stays untouched (per-frame L+M-only).
+		const bool carryWritesAllowed = hasClean;
+		if (!hasClean)
+		{
+			out.noSplitFineBandUntouched = true;
+			hasCarry_ = false;
+			if (standIns != nullptr)
+			{
+				standIns->Engage(StandInKind::NoSplitFineBandUntouched, "TdV2GpuEngine::ProcessFrameGpu no split: fine band untouched");
+				standIns->Engage(StandInKind::NoSplitCarryAndBankSkipped, "TdV2GpuEngine::ProcessFrameGpu no split: carry/bank skipped");
+			}
+		}
+
 		const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R32F);
 		const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG32F);
 		const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RGBA32F);
@@ -1535,8 +1549,10 @@ namespace Gpu
 		// callers NEVER allocate wasted full-res outYTex_ / outCleanTex_ / outDeltaTex_ dummy textures!
 		auto runZeroCopyPassthrough = [&](float mapsLightGain) -> bool
 		{
-			const bool needCarrySeed = !in.isPulldownRepeat &&
+			const bool needCarrySeed = !in.isPulldownRepeat && carryWritesAllowed &&
 				(!cfg_.enablePhaseATileEarlyOut || cfg_.enableCarryForward || cfg_.enableAnchoredCarry);
+			if (!carryWritesAllowed && !in.isPulldownRepeat)
+				++out.noSplitCarrySkips; // P-TD C8: carry not seeded with grain-bearing receivedY
 			if (needCarrySeed && !Detail::EnsureTex(gpu, carryCleanTex_, w, h, fmtR32, true, true, true, false))
 			{
 				ResetCarry(gpu);
@@ -1642,7 +1658,9 @@ namespace Gpu
 				carryW_ = w;
 				carryH_ = h;
 			}
-			if (in.isConfirmedPeak && cfg_.enableAnchoredCarry && !isFadeActive && !in.isPulldownRepeat)
+						if (!carryWritesAllowed && in.isConfirmedPeak && cfg_.enableAnchoredCarry && !isFadeActive)
+				++out.noSplitCarrySkips; // P-TD C8: anchor/bank not re-seeded without a split
+			if (in.isConfirmedPeak && cfg_.enableAnchoredCarry && !isFadeActive && !in.isPulldownRepeat && carryWritesAllowed)
 			{
 				if (Detail::EnsureTex(gpu, anchorCleanTex_, w, h, fmtR32, true, true, false, false))
 				{
@@ -1823,6 +1841,8 @@ namespace Gpu
 		out.dpbKalmanUpdatedCells = oc.dpbKalmanUpdatedCells;
 		out.fadeFrozenBank = out.fadeFrozenBank || oc.fadeFrozenBank;
 		out.realTimeLmOnlyActive = oc.realTimeLmOnlyActive;
+		out.noSplitCarrySkips += oc.noSplitCarrySkips;
+		out.noSplitFineBandUntouched = out.noSplitFineBandUntouched || oc.noSplitFineBandUntouched;
 		out.fastObjectMaskedCells = oc.fastObjectMaskedCells;
 		out.lumaActiveRefCount = lastLumaActiveRefCount_;
 		for (int i = 0; i < 3; ++i)
@@ -2017,6 +2037,20 @@ namespace Gpu
 			if (standIns != nullptr)
 				standIns->Engage(StandInKind::P10gGrainSeparator, "no upstream P10g split supplied");
 			res.outputClean = in.receivedY;
+		}
+
+		// P-TD C8/C8b (owner 12-05 O2): no upstream split -> receivedY (grain included) is NOT written to carry/anchor/bank,
+		// the existing carry is invalidated and the fine band stays untouched (per-frame L+M-only).
+		const bool carryWritesAllowed = hasCleanSplit;
+		if (!hasCleanSplit)
+		{
+			res.noSplitFineBandUntouched = true;
+			hasCarry_ = false;
+			if (standIns != nullptr)
+			{
+				standIns->Engage(StandInKind::NoSplitFineBandUntouched, "TdV2GpuEngine::ProcessFrame no split: fine band untouched");
+				standIns->Engage(StandInKind::NoSplitCarryAndBankSkipped, "TdV2GpuEngine::ProcessFrame no split: carry/bank skipped");
+			}
 		}
 
 		const TdV2Plane& curCleanPlane = hasCleanSplit ? in.cleanY : in.receivedY;
@@ -2251,7 +2285,7 @@ namespace Gpu
 		// MEDIUM-1: Never overwrite carryCleanTex_ on a 3:2 pulldown repeat!
 		if (refCount == 0)
 		{
-			if (!in.isPulldownRepeat)
+			if (!in.isPulldownRepeat && carryWritesAllowed)
 			{
 				if (!Detail::EnsureTex(gpu, carryCleanTex_, w, h, fmtR32, true, true, true, false) ||
 				    !Detail::UploadPlaneR32F(gpu, carryCleanTex_, curCleanPlane))
@@ -2280,7 +2314,9 @@ namespace Gpu
 				if (res.faceMaskedCells > 0 && standIns != nullptr)
 					standIns->Engage(StandInKind::FaceNonRigidMask);
 			}
-			if (in.isConfirmedPeak && cfg_.enableAnchoredCarry && !isFadeActive && !in.isPulldownRepeat)
+						if (!carryWritesAllowed && in.isConfirmedPeak && cfg_.enableAnchoredCarry && !isFadeActive)
+				++res.noSplitCarrySkips; // P-TD C8: anchor/bank not re-seeded without a split
+			if (in.isConfirmedPeak && cfg_.enableAnchoredCarry && !isFadeActive && !in.isPulldownRepeat && carryWritesAllowed)
 			{
 				if (Detail::EnsureTex(gpu, anchorCleanTex_, w, h, fmtR32, true, true, true, false) &&
 				    Detail::UploadPlaneR32F(gpu, anchorCleanTex_, curCleanPlane))
@@ -2342,18 +2378,27 @@ namespace Gpu
 				res.tdMaps[ci] = TdMapsView::Block{};
 				res.tdMaps[ci].f[TdMapsView::kLightGain] = 1.0f;
 			}
-			if (!Detail::EnsureTex(gpu, carryCleanTex_, w, h, fmtR32, true, true, true, false) ||
-			    !Detail::UploadPlaneR32F(gpu, carryCleanTex_, curCleanPlane))
+			if (carryWritesAllowed)
 			{
-				const bool hadCarry = hasCarry_;
-				ResetCarry(gpu);
-				res.carryReset = res.carryReset || hadCarry;
-				return failVisible("TdV2GpuEngine carry seed upload failed on invalid A2 stats", StandInKind::GpuDispatchFailed);
+				if (!Detail::EnsureTex(gpu, carryCleanTex_, w, h, fmtR32, true, true, true, false) ||
+				    !Detail::UploadPlaneR32F(gpu, carryCleanTex_, curCleanPlane))
+				{
+					const bool hadCarry = hasCarry_;
+					ResetCarry(gpu);
+					res.carryReset = res.carryReset || hadCarry;
+					return failVisible("TdV2GpuEngine carry seed upload failed on invalid A2 stats", StandInKind::GpuDispatchFailed);
+				}
+				hasCarry_ = true;
+				carryW_ = w;
+				carryH_ = h;
 			}
-			hasCarry_ = true;
-			carryW_ = w;
-			carryH_ = h;
-			if (in.isConfirmedPeak && cfg_.enableAnchoredCarry && !isFadeActive && !in.isPulldownRepeat)
+			else
+			{
+				++res.noSplitCarrySkips; // P-TD C8: no upstream split -> carry not seeded with grain-bearing receivedY
+			}
+						if (!carryWritesAllowed && in.isConfirmedPeak && cfg_.enableAnchoredCarry && !isFadeActive)
+				++res.noSplitCarrySkips; // P-TD C8: anchor/bank not re-seeded without a split
+			if (in.isConfirmedPeak && cfg_.enableAnchoredCarry && !isFadeActive && !in.isPulldownRepeat && carryWritesAllowed)
 			{
 				if (Detail::EnsureTex(gpu, anchorCleanTex_, w, h, fmtR32, true, true, true, false) &&
 				    Detail::UploadPlaneR32F(gpu, anchorCleanTex_, curCleanPlane))
@@ -2530,6 +2575,8 @@ namespace Gpu
 		res.dpbKalmanUpdatedCells = oc.dpbKalmanUpdatedCells;
 		res.fadeFrozenBank = res.fadeFrozenBank || oc.fadeFrozenBank;
 		res.realTimeLmOnlyActive = oc.realTimeLmOnlyActive;
+		res.noSplitCarrySkips += oc.noSplitCarrySkips;
+		res.noSplitFineBandUntouched = res.noSplitFineBandUntouched || oc.noSplitFineBandUntouched;
 		res.fastObjectMaskedCells = oc.fastObjectMaskedCells;
 		res.tdMaps = std::move(oc.tdMaps);
 
@@ -3059,6 +3106,9 @@ namespace Gpu
 			}
 		}
 
+		// P-TD C8/C8b (owner 12-05 O2): without an upstream split no carry/anchor/bank write happens and the fine band is untouched.
+		const bool carryWritesAllowed = p.hasCleanSplit;
+		const bool lmOnlyThisFrame = cfg_.realTimeLmOnly || !p.hasCleanSplit;
 		const bool phaseAEarlyOut = cfg_.enablePhaseATileEarlyOut;
 		const bool needCarryClean = !phaseAEarlyOut || cfg_.enableCarryForward || cfg_.enableAnchoredCarry;
 		const bool needOutClean = (p.outCleanTex != nullptr) || !phaseAEarlyOut || (p.isConfirmedPeak && cfg_.enableAnchoredCarry);
@@ -3362,8 +3412,9 @@ namespace Gpu
 		const float uHasFastObjMask = hasFastObjMask ? 1.0f : 0.0f;
 		const float uEnableTrajDilation = cfg_.enableTrajectoryMotionDilation ? 1.0f : 0.0f;
 		const float uSkipFineInBokeh = BokehFineRuleActive(cfg_) ? 1.0f : 0.0f;
-		const float uRealTimeLmOnly = cfg_.realTimeLmOnly ? 1.0f : 0.0f;
-		oc.realTimeLmOnlyActive = cfg_.realTimeLmOnly;
+		const float uRealTimeLmOnly = lmOnlyThisFrame ? 1.0f : 0.0f;
+		oc.realTimeLmOnlyActive = lmOnlyThisFrame;
+		oc.noSplitFineBandUntouched = !p.hasCleanSplit;
 		if (cfg_.realTimeLmOnly && standIns != nullptr)
 			standIns->Engage(StandInKind::RealTimeLmOnlyActive, "TdV2GpuEngine RealTime L+M-only tier active (H-band untouched)");
 
@@ -5115,7 +5166,7 @@ namespace Gpu
 		// ---- PASS 3A: Spatial-Only Weight Interpolation + 3-Sigma Huber Taper + Honest Output Limit (TD-U3) ----
 		// Hardware-profiled RTX 3050 Ti optimal: separate p3_blend_bound (2,468 B default-OFF LDS = 100% SM occupancy!)
 		// + p4_fused_apply_guard (6,856 B LDS when sameCleanRec = 4 WGs/SM!) — zero 22x22 halo blend duplication!
-		const bool runSmoothGuard = cfg_.enableSmoothLayer4Guard && cfg_.ModifiesPixels() && !cfg_.realTimeLmOnly;
+		const bool runSmoothGuard = cfg_.enableSmoothLayer4Guard && cfg_.ModifiesPixels() && !lmOnlyThisFrame;
 		{
 			const bool enableDpbEnvClamp = cfg_.enableDpbDetailBankV2 && cfg_.enableDpbNeighborhoodEnvelopeClamp;
 			const float uEnableDpbEnvClamp = enableDpbEnvClamp ? 1.0f : 0.0f;
@@ -5287,7 +5338,9 @@ namespace Gpu
 
 		// ---- PASS 4 (Speedup 4 + Speedup #4b + M1 + Fable L-3 + Pass 4 realTimeLmOnly): Fused Recompose + Layer-4 Guard ----
 		const bool p4WriteOutClean = needOutClean && (dstOutClean != nullptr);
-		const bool p4WriteCarryClean = !p.isPulldownRepeat && needCarryClean && (carryCleanTex_ != nullptr);
+		const bool p4WriteCarryClean = !p.isPulldownRepeat && needCarryClean && carryWritesAllowed && (carryCleanTex_ != nullptr);
+		if (!carryWritesAllowed && !p.isPulldownRepeat && needCarryClean)
+			++oc.noSplitCarrySkips; // P-TD C8: carry not written with grain-bearing receivedY
 		const size_t p4HdrIdx = (sameCleanRec ? 1u : 0u) | (p4WriteOutClean ? 2u : 0u) | (p4WriteCarryClean ? 4u : 0u);
 		// P-TD C1: scratch is a refBandsMH slot (never curBandsMH or bandRing_) when dstOutDelta == sc.deltaScratch so Pass 4 can
 		// read curBandsMH with zero aliasing. Invariant: after P4 the only reader of refBandsMH is the Kalman update at
@@ -5296,7 +5349,7 @@ namespace Gpu
 		pl_tex p4SmoothTex = (dstOutDelta == sc.deltaScratch && compactBands && !useNorm16Bands && sc.refBandsMH[p4ScratchSlot] != nullptr)
 			? sc.refBandsMH[p4ScratchSlot]
 			: sc.deltaScratch;
-		if (cfg_.realTimeLmOnly)
+		if (lmOnlyThisFrame)
 		{
 			// Pass 4 (Workstream 4 / Owner Option 4): H-band is untouched -> skip Layer-4 G_fine blur & smooth guard!
 			std::string& lmHdr = coreHeaderCache_.lmHdr[p4HdrIdx];
@@ -5449,6 +5502,14 @@ namespace Gpu
 			if (coreFadeActive)
 			{
 				oc.fadeFrozenBank = true;
+			}
+			else if (!carryWritesAllowed)
+			{
+				// P-TD C8: no upstream split -> bank and anchor frozen (counted); anchor age continues so it expires normally.
+				if (!p.isPulldownRepeat)
+					++oc.noSplitCarrySkips;
+				if (hasAnchor_ && !p.isPulldownRepeat)
+					++anchorAgeFrames_;
 			}
 			else if (!p.isPulldownRepeat && Detail::EnsureTex(gpu, anchorCleanTex_, w, h, fmtR32, true, true, false, false))
 			{

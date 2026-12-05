@@ -5632,6 +5632,12 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 					standIns->Engage(StandInKind::CadenceSuspendedFade, "TdV2ChromaGpuEngine U7 fade froze chroma anchor bank");
 				return true;
 			}
+			if (in.isAnchorFrame && !in.isPulldownRepeat && effFadeKeep > 0.0 && !isFadeActive && !in.hasCleanSplit)
+			{
+				++out.noSplitCarrySkips; // P-TD C8: chroma anchor snapshot not written without a grain-free split
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::NoSplitCarryAndBankSkipped, "TdV2ChromaGpuEngine no chroma split: anchor not written");
+			}
 			if (in.isAnchorFrame && !in.isPulldownRepeat && effFadeKeep > 0.0 && !isFadeActive &&
 			    in.hasCleanSplit && snapshotSrcTex != nullptr)
 			{
@@ -6116,10 +6122,15 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		out.fastObjectMaskedCells = cpuFastObjMasked;
 		if (hasFastObjMask && standIns != nullptr)
 			standIns->Engage(StandInKind::FastObjectMaskActive, "TdV2ChromaGpuEngine fastObjectMask hard-0 veto active");
-		const bool realTimeLmOnly = cfg_.realTimeLmOnly;
+		// P-TD C8/C8b (owner 12-05 O2): without an upstream chroma split the fine band stays untouched (per-frame L+M-only).
+		const bool chromaSplitAvailable = (in.hasCleanSplit && in.cleanUvTex != nullptr);
+		const bool realTimeLmOnly = cfg_.realTimeLmOnly || !chromaSplitAvailable;
 		const float uRealTimeLmOnly = realTimeLmOnly ? 1.0f : 0.0f;
 		out.realTimeLmOnlyActive = realTimeLmOnly;
-		if (realTimeLmOnly && standIns != nullptr)
+		out.noSplitFineBandUntouched = !chromaSplitAvailable;
+		if (!chromaSplitAvailable && standIns != nullptr)
+			standIns->Engage(StandInKind::NoSplitFineBandUntouched, "TdV2ChromaGpuEngine no chroma split: fine band untouched");
+		if (cfg_.realTimeLmOnly && standIns != nullptr)
 			standIns->Engage(StandInKind::RealTimeLmOnlyActive, "TdV2ChromaGpuEngine realTimeLmOnly L+M tier active (H untouched, Layer-4 skipped)");
 
 		const ChromaStaticPhysics& phys = GetChromaStaticPhysics();
@@ -7600,6 +7611,8 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 		res.fadeFrozenAnchor = gOut.fadeFrozenAnchor;
 		res.pulldownRepeatSkipped = gOut.pulldownRepeatSkipped;
 		res.realTimeLmOnlyActive = gOut.realTimeLmOnlyActive;
+		res.noSplitCarrySkips = gOut.noSplitCarrySkips;
+		res.noSplitFineBandUntouched = gOut.noSplitFineBandUntouched;
 		res.fastObjectMaskedCells = gOut.fastObjectMaskedCells;
 		res.scratchShort = gOut.scratchShort;
 		res.lastError = gOut.lastError;

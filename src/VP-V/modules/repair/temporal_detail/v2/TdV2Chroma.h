@@ -634,6 +634,9 @@ namespace TdV2
 		bool pulldownRepeatSkipped = false;
 		bool realTimeLmOnlyActive = false;
 		size_t fastObjectMaskedCells = 0;
+		// P-TD C8/C8b (owner 12-05 O2): no upstream split this frame.
+		size_t noSplitCarrySkips = 0;            // carry/anchor/bank writes suppressed this frame
+		bool noSplitFineBandUntouched = false;   // fine band left untouched (per-frame L+M-only behaviour)
 	};
 
 	// ---- Stage TD-S4 Coded-Grid Chroma Recovery Engine ----

@@ -284,6 +284,9 @@ namespace Gpu
 		bool pulldownRepeatSkipped = false;      // s3.5: 3:2 pulldown repeat skipped anchor update
 		bool realTimeLmOnlyActive = false;       // Pass 4 SC-11: true when realTimeLmOnly L+M tier skipped H & Layer-4
 		size_t fastObjectMaskedCells = 0;        // Pass 4: cells vetoed by fastObjectMask
+		// P-TD C8/C8b (owner 12-05 O2): no upstream split this frame.
+		size_t noSplitCarrySkips = 0;            // carry/anchor/bank writes suppressed this frame
+		bool noSplitFineBandUntouched = false;   // fine band left untouched (per-frame L+M-only behaviour)
 		bool scratchShort = false;
 		bool succeeded = false;
 		std::string lastError;
@@ -329,6 +332,9 @@ namespace Gpu
 		bool pulldownRepeatSkipped = false;      // s3.5: 3:2 pulldown repeat skipped anchor update
 		bool realTimeLmOnlyActive = false;       // Pass 4 SC-11: true when realTimeLmOnly L+M tier skipped H & Layer-4
 		size_t fastObjectMaskedCells = 0;        // Pass 4: cells vetoed by fastObjectMask
+		// P-TD C8/C8b (owner 12-05 O2): no upstream split this frame.
+		size_t noSplitCarrySkips = 0;            // carry/anchor/bank writes suppressed this frame
+		bool noSplitFineBandUntouched = false;   // fine band left untouched (per-frame L+M-only behaviour)
 		bool scratchShort = false;
 		bool succeeded = false;
 		std::string lastError;

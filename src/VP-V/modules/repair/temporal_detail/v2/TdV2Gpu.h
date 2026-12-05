@@ -117,6 +117,9 @@ namespace Gpu
 		bool pulldownRepeatSkipped = false;      // s3.5: 3:2 pulldown repeat skipped age/bank advance
 		bool realTimeLmOnlyActive = false;       // Pass 4: RealTime L+M-only tier active (H-band untouched)
 		size_t fastObjectMaskedCells = 0;        // Pass 4: fast-object mask hard-zeroed cells
+		// P-TD C8/C8b (owner 12-05 O2): no upstream split this frame.
+		size_t noSplitCarrySkips = 0;            // carry/anchor/bank writes suppressed this frame
+		bool noSplitFineBandUntouched = false;   // fine band left untouched (per-frame L+M-only behaviour)
 		bool succeeded = false;
 		std::string lastError;
 	};
@@ -319,6 +322,9 @@ namespace Gpu
 		bool pulldownRepeatSkipped = false;      // s3.5: 3:2 pulldown repeat skipped age/bank advance
 		bool realTimeLmOnlyActive = false;       // Pass 4: RealTime L+M-only tier active (H-band untouched)
 		size_t fastObjectMaskedCells = 0;        // Pass 4: fast-object mask hard-zeroed cells
+		// P-TD C8/C8b (owner 12-05 O2): no upstream split this frame.
+		size_t noSplitCarrySkips = 0;            // carry/anchor/bank writes suppressed this frame
+		bool noSplitFineBandUntouched = false;   // fine band left untouched (per-frame L+M-only behaviour)
 		bool succeeded = false;
 		std::string lastError;
 		std::vector<TdMapsView::Block> tdMaps;
@@ -840,6 +846,9 @@ namespace Gpu
 			bool fadeFrozenBank = false;
 			bool realTimeLmOnlyActive = false;
 			size_t fastObjectMaskedCells = 0;
+			// P-TD C8/C8b (owner 12-05 O2): no upstream split this frame.
+			size_t noSplitCarrySkips = 0;            // carry/anchor/bank writes suppressed this frame
+			bool noSplitFineBandUntouched = false;   // fine band left untouched (per-frame L+M-only behaviour)
 			std::vector<TdMapsView::Block> tdMaps;
 		};
 
