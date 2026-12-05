@@ -608,6 +608,7 @@ namespace TdV2
 		size_t activeRefCount = 0;
 		size_t guardViolationCells = 0;
 		size_t guardUnreachableCells = 0; // P-TD C6: cells whose 0.98 energy bar add-back cannot reach (f = 1, visible)
+		size_t anchorHeldOutVetoCells = 0; // P-TD2 D1: anchor-ref cells vetoed by the CHR-HIGH-4 held-out structure check
 		size_t cflFallbackCells = 0;
 		size_t faceMaskedCells = 0;
 		size_t focusVetoCells = 0;

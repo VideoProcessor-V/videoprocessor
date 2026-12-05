@@ -2758,7 +2758,7 @@ namespace TdV2
 				const BandWhiteNoiseGains hGains = ComputeBandWhiteNoiseGains();
 				const double dScaleH = DepthScale(cfg_.sourceBits);
 				const double bQuantH = (dScaleH * dScaleH) / 12.0;
-				const double midFloorH = 2.0 * hGains.mid * bQuantH;
+				const double midFloorH = kAnchorHeldOutMidFloorFactor * hGains.mid * bQuantH;
 				const double effKH = ClampPixelBoundKappa(cfg_.pixelBoundKappa);
 				for (int cy = 0; cy < res.cellsH; ++cy)
 				{
@@ -2807,7 +2807,7 @@ namespace TdV2
 							{
 								const double ncc = cov / std::sqrt(vC * vA);
 								const double nEffM = EffectiveSamplesForBand(1, static_cast<double>(cnt));
-								const double nccMin = (std::min)(0.5, std::sqrt(kHuberKneeSq) / std::sqrt(nEffM));
+								const double nccMin = (std::min)(kAnchorHeldOutNccCap, std::sqrt(kHuberKneeSq) / std::sqrt(nEffM));
 								if (!std::isfinite(ncc) || ncc < nccMin)
 									ok = false;
 							}
@@ -2820,6 +2820,7 @@ namespace TdV2
 							wr.motionGate.gateL[ci] = 0.0;
 							wr.motionGate.gateMH[ci] = 0.0;
 							wr.motionGate.gateH[ci] = 0.0;
+							++res.anchorHeldOutVetoCells; // P-TD2 D1: Cb-only veto count (GPU mirror: anchorHeldOutVetoCells)
 						}
 					}
 				}

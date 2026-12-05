@@ -135,6 +135,13 @@ namespace Gpu
 		extern const char* const kPassChromaCounterSummaryHeader;
 		extern const char* const kPassChromaCounterSummary;
 
+		// ---- P-TD2 D1: GPU mirror of the CPU CHR-HIGH-4 anchor held-out veto (Cb only, like the CPU) + its cell counter ----
+		extern const char* const kPassChromaAnchorVetoHeader;
+		extern const char* const kPassChromaAnchorVeto;
+		extern const char* const kPassChromaGateCopy;
+		extern const char* const kPassChromaAnchorVetoCountHeader;
+		extern const char* const kPassChromaAnchorVetoCount;
+
 		// ---- Pillar-2 Speedup #2 + BLOCKER-2: 100% GPU-Resident 32-Slot Chroma Rolling-Median A2ePriorHistory ----
 		extern const char* const kPassChromaEbHistoryUpdate;
 	} // namespace ChromaShaders
@@ -265,6 +272,7 @@ namespace Gpu
 		int dispatchCount = 0;
 		size_t guardViolationCells = 0;
 		size_t guardUnreachableCells = 0; // P-TD C6: cells whose 0.98 energy bar add-back cannot reach (f = 1, visible)
+		size_t anchorHeldOutVetoCells = 0; // P-TD2 D1: anchor-ref cells vetoed by the CHR-HIGH-4 held-out structure check
 		size_t focusVetoCells = 0;
 		size_t faceMaskedCells = 0;
 		size_t nonFiniteCells = 0;
@@ -314,6 +322,7 @@ namespace Gpu
 		int dispatchCount = 0;
 		size_t guardViolationCells = 0;
 		size_t guardUnreachableCells = 0; // P-TD C6: cells whose 0.98 energy bar add-back cannot reach (f = 1, visible)
+		size_t anchorHeldOutVetoCells = 0; // P-TD2 D1: anchor-ref cells vetoed by the CHR-HIGH-4 held-out structure check
 		size_t focusVetoCells = 0;
 		size_t faceMaskedCells = 0;
 		size_t nonFiniteCells = 0;
@@ -686,6 +695,8 @@ namespace Gpu
 			std::string c4GeomSitedHdr;
 			std::array<std::string, 4> c4Hdr;
 			std::string csumHdr;
+			std::string anchorVetoHdr;
+			std::string anchorVetoCountHdr;
 
 			void Clear() { *this = ChromaCoreHeaderCache{}; }
 		};

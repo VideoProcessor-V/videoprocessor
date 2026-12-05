@@ -40,6 +40,11 @@ namespace TdV2
 	// Huber pixel outlier knee: r = d^2 / C_kk > 3^2 = 9 (standard 3-sigma Gaussian tail P(|z| > 3) = 0.27%, refs/111:255).
 	constexpr double kHuberKneeSq = 9.0;
 
+	// CHR-HIGH-4 anchor held-out veto (CPU TdV2Chroma.cpp and GPU TdV2ChromaGpu.cpp share these):
+	// mid-band NCC floor cap (a coarse "same structure" bar) and the mid-variance floor factor (2 * gainMid * quant variance).
+	constexpr double kAnchorHeldOutNccCap = 0.5;
+	constexpr double kAnchorHeldOutMidFloorFactor = 2.0;
+
 	// Pixel-domain band bound multiplier kappa_c when codec transform is unknown (TD-U3 / Owner D3):
 	// strict default 1.0, adjustable range [1.0, 3.0].
 	constexpr double kPixelBoundKappaMin = 1.0;
