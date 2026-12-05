@@ -866,6 +866,11 @@ namespace VideoProcessorTest
 			settings.opticalFlowCandidate = true;
 			settings.opticalFlowSeed = true;
 			settings.estCandidates = true;
+			// Both engine-weight inputs off (explicitly, independent of their defaults): the matcher then creates no weight texture
+			// (MotionWarp::UploadEngineWeights returns before creating its R32F blocks texture), so the camera weight texture holds
+			// nothing and the VRAM total below is exact.
+			settings.opticalFlowCostTrust = false;
+			settings.opticalFlowFbCheck = false;
 			state.dejudder.reset(new Dejudder::MotionWarp(fixture.Log(), plgpu, settings));
 			Dejudder::MotionWarp& warp = *state.dejudder;
 
@@ -1024,9 +1029,16 @@ namespace VideoProcessorTest
 			Logger::WriteMessage(differsFromShared ? "camera seed differs from the shared seed on the sampled texels\n"
 				: "camera seed equals the shared seed on the sampled texels (clean pan)\n");
 
-			// VRAM: kUserNvofCamera is a sheddable user holding the camera ring and both camera seed textures.
-			const uint64_t ring = static_cast<uint64_t>(cam.gridW) * static_cast<uint64_t>(cam.gridH) * (2u * (4u + 1u));
+			// VRAM: kUserNvofCamera is a sheddable user holding, while the camera seed is made: the producer's camera ring (flow + cost,
+			// both directions: 2 x grid x (4 + 1) B), the two camera seed textures (read above: w x h x texel size each), and the
+			// matcher's two uploaded camera flow fields (the engine's flow layout at the engine grid: NvOpticalFlow::Engine::FlowFormat()
+			// R16G16_SINT, 4 B per 4 x 4 half-size px cell, gridW x gridH each). The camera weight texture is absent here (both weight
+			// inputs off, see the settings above), so the total is exact; it is never below ring + seed textures.
+			const uint64_t grid = static_cast<uint64_t>(cam.gridW) * static_cast<uint64_t>(cam.gridH);
+			const uint64_t ring = grid * (2u * (4u + 1u));
 			const uint64_t seedBytes = 2u * static_cast<uint64_t>(seed.fwd->params.w) * seed.fwd->params.h * seed.fwd->params.format->texel_size;
+			Assert::IsTrue(NvOpticalFlow::Engine::FlowFormat() == DXGI_FORMAT_R16G16_SINT, L"premise: the engine flow texel is 4 B");
+			const uint64_t camFlowBytes = 2u * grid * 4u;
 			const auto cameraHeld = [&users](bool& sheddable) {
 				const VpSkeleton::VramUsers::Snapshot s = users.Take();
 				uint64_t held = 0;
@@ -1042,8 +1054,10 @@ namespace VideoProcessorTest
 			bool sheddable = false;
 			const uint64_t openHeld = cameraHeld(sheddable);
 			Assert::IsTrue(sheddable, L"kUserNvofCamera is sheddable, never the producer's fixed T0");
-			Assert::AreEqual<uint64_t>(ring + seedBytes, openHeld, Wide("kUserNvofCamera holds the ring + the camera seed textures (derived " +
-				std::to_string(ring + seedBytes) + " B)").c_str());
+			Assert::IsTrue(openHeld >= ring + seedBytes, Wide("kUserNvofCamera holds at least the ring + the camera seed textures (" +
+				std::to_string(openHeld) + " < " + std::to_string(ring + seedBytes) + " B)").c_str());
+			Assert::AreEqual<uint64_t>(ring + seedBytes + camFlowBytes, openHeld, Wide("kUserNvofCamera holds the ring + the camera seed "
+				"textures + the uploaded camera flow fields (derived " + std::to_string(ring + seedBytes + camFlowBytes) + " B)").c_str());
 			Assert::IsTrue(users.Take().unpopulated.empty(), L"no active user is undeclared");
 
 			// (b) The camera stops: the session closes at the producer's next pair; the next Estimate frees the camera seed.
