@@ -241,6 +241,8 @@ namespace SourceResolutionMonitor
 		static std::string NotReadReason(const pl_frame& source);
 		// Any thread: what came before no longer describes the source.
 		void Discontinuity(const char* cause);
+		// Test seam: exactly Discontinuity(cause), calling inWindow() just before autoReset is stored (epoch and cause already published).
+		void DiscontinuityWithWindowForTest(const char* cause, const std::function<void()>& inWindow);
 
 		// ---- Frame-bound mode (resync Q3; default off = the behaviour before, exactly) ----
 		// On: the decision for render sequence s (AutoFactor / AutoFactors renderSequence) uses only
@@ -962,6 +964,7 @@ namespace SourceResolutionMonitor
 		std::atomic<unsigned long long> aheadReWalkFrames{ 0 };
 		std::atomic<const char*> aheadReWalkCause{ nullptr };
 		void BeginAheadEra(uint64_t newEpoch);
+		void DiscontinuityImpl(const char* cause, const std::function<void()>* inWindow);   // the one Discontinuity body
 		void NoteAheadReWalk();
 		std::string ReWalkCauseText() const;
 		double aheadLastMean = -1.0;
