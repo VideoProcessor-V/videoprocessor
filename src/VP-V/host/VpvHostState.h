@@ -131,6 +131,7 @@
 #include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscaleStage.h>
 #include <VP-V/modules/scaling/output/DownscaleLight.h>
+#include <VP-V/modules/scaling/geometry/NlsRetryHooks.h>
 #include <VP-V/modules/scaling/output/NlsMaskMapping.h>
 #include <VP-V/modules/scaling/rebase/EntranceGpuDrain.h>
 #include <VP-V/modules/scaling/rebase/KernelInverse.h>
@@ -246,6 +247,20 @@ struct VpvQueuedFrameMeta
 	bool filePaused = false;
 	bool fileMotionOff = false;
 	bool fileDiscontinuity = false;
+};
+
+// What the last VP-V upload attempt put into plane 0 (A-1): Bill's SourceUploadBatch::Restore re-labels a repeated
+// output with its default repr, so FinishUploadedImageRepr re-applies this when the restored texture matches.
+struct VpvUploadedRepr
+{
+	bool valid = false;
+	pl_tex tex0 = nullptr;
+	int planes = 0;
+	bool rgbRaw = false;
+	VideoFrameEncoding rgbEncoding = VideoFrameEncoding::UNKNOWN;
+	GpuRgbUnpack::RangeOverride rgbRange = GpuRgbUnpack::RangeOverride::Auto;
+	bool cpuFallback = false;
+	VideoFrameFormatterOutputContract cpuContract{};
 };
 
 struct VpvHostAccess::ImplState
@@ -415,6 +430,7 @@ struct VpvHostAccess::ImplState
 	explicit ImplState(const Vpv::HostBridge& billBridge)
 		: bill(billBridge)
 	{
+		ReadRgbCpuFailSeam();
 	}
 
 	~ImplState();
@@ -520,6 +536,29 @@ struct VpvHostAccess::ImplState
 	std::unique_ptr<CDeckLinkRGBToP010VideoFrameFormatter> rgbCpuFormatter;
 	std::string rgbCpuFormatterSignature;
 	std::vector<BYTE> rgbCpuPixels;
+	// "native RGB CPU conversion" row: engaged while a CPU conversion of a raw RGB frame fails, released on the next success.
+	bool rgbCpuConvEngaged = false;
+	bool rgbCpuFalseLogged = false;
+	// Test seam, read once at construction: VP_TEST_RGB_CPU_FAIL = throw:N | false:N (N >= 1); the first N conversions fail.
+	int rgbCpuTestFailMode = 0;   // 0 inert, 1 throw, 2 false
+	int rgbCpuTestFailLeft = 0;
+	void ReadRgbCpuFailSeam()
+	{
+		char v[32]{};
+		if (GetEnvironmentVariableA("VP_TEST_RGB_CPU_FAIL", v, sizeof(v)) == 0 || GetLastError() == ERROR_ENVVAR_NOT_FOUND)
+			return;
+		const std::string text(v);
+		const size_t colon = text.find(':');
+		const std::string kind = text.substr(0, colon);
+		const std::string count = colon == std::string::npos ? std::string() : text.substr(colon + 1);
+		if ((kind != "throw" && kind != "false") || count.empty() || count.size() > 6 ||
+			count.find_first_not_of("0123456789") != std::string::npos || std::stoi(count) < 1)
+		{
+			return;
+		}
+		rgbCpuTestFailLeft = std::stoi(count);
+		rgbCpuTestFailMode = kind == "throw" ? 1 : 2;
+	}
 	std::vector<BYTE> dvFallbackPixels;
 	std::vector<uint32_t> tunnelSdrBgra;
 
@@ -780,6 +819,7 @@ struct VpvHostAccess::ImplState
 	void NoteEncodingRepairActive(const pl_color_repr& targetRepr);
 	CustomHookChain::Chain sdrToneShape{ GlslHookLoader() };
 	FallbackStatus::Registry fallbacks;
+	uint64_t retiredChoiceSynced = ~uint64_t(0); // D11: RetiredChoice::SessionGeneration() last synced (never equal at first)
 	uint64_t rateAssumedSynced = ~uint64_t(0);   // P6-RATE: GeneralRate::AssumedRatesGeneration() last synced
 	DvHostStage dvStage{
 		GlslHookLoader(),
@@ -790,6 +830,7 @@ struct VpvHostAccess::ImplState
 	bool sdrToneShapeConfigured = false;
 	int sdrToneShapeLogged = -1;
 	std::vector<const pl_hook*> frameHooks;
+	Vpv::NlsRetry::Hooks nlsRetryHooks;
 	std::vector<std::pair<const pl_hook*, PipelineSlots::Id>> frameSlotHooks;
 	struct S3FrameState
 	{
@@ -842,7 +883,7 @@ struct VpvHostAccess::ImplState
 	std::vector<ConfiguredShaderRule> requestedShaderSelection;
 	std::string requestedShaderSelectorRaw;
 	bool requestedShaderSelectionSet = false;
-	std::string appliedTemporalDither = "auto";
+	std::string appliedTemporalDither;   // empty until the first frame configures the chain
 	std::vector<double> vpPlannedPhases;
 	size_t vpPlannedDrawIndex = 0;
 	uint64_t lastRenderLockedGeneration = 0;
@@ -860,6 +901,7 @@ struct VpvHostAccess::ImplState
 	bool drawUploadedRgbRaw = false;
 	bool drawRgbCpuFallback = false;
 	bool vpUploadedRgbCpuFallback = false;
+	VpvUploadedRepr vpUploadedRepr;
 	VideoFrameFormatterOutputContract drawRgbCpuContract{};
 	GpuRgbUnpack::RangeOverride drawRgbRange = GpuRgbUnpack::RangeOverride::Auto;
 	std::string unknownSourceRangeLogged;
@@ -948,6 +990,8 @@ struct VpvHostAccess::ImplState
 		bool bt2020,
 		pl_tex& rgb,
 		pl_tex& luma);
+	void EngageRgbCpuConversionRow();
+	void ReleaseRgbCpuConversionRow();
 	bool UnpackRgbOnCpu(const ConvertedPayload& payload, const VideoState& state);
 	bool UnpackDolbyVisionOnCpu(
 		const ConvertedPayload& payload,

@@ -26,18 +26,16 @@ namespace Vpv
 	struct LedIntentState
 	{
 		mutable std::mutex intentMutex;
-		AmbientAdapt::Settings ambientSettings;               // intentMutex
+		AmbientAdapt::Settings ambientSettings;               // intentMutex: the filter's taus (enabled/strength unused)
 		AmbientAdapt::Filter ambientFilter;                   // intentMutex
 		RoomLight::HeldState roomLight;                       // room_light product (33): the filter above, published on each reading
-		bool roomLightFeed = false;                           // intentMutex: the appearance stage needs the filter fed even with ambient_adapt off
-		double ambientAppliedBlackNits = 0.0;                 // intentMutex: B_eff rendered now (0 = off)
+		bool roomLightFeed = false;                           // intentMutex: appearance or led_protect needs the filter fed (the one room_light sensor filter)
 		BlackIntentStatus blackIntentStatus;                  // intentMutex
 		DisplayIntentStatus displayIntentStatus;              // intentMutex
 		BlackIntentMode intentBlackPublished = BlackIntentMode::Off;   // intentMutex
 		bool intentDisplayPublished = false;                  // intentMutex
-		IntentInterpreter::AmbientApplyState ambientApply;    // render thread
-		uint64_t ambientCutsSeen = 0;                         // render thread
 		IntentInterpreter::LedIntentLimits ledIntentLimitsSent;   // render thread
+		bool ledShadowCapNoRoomLight = false;                 // render thread: led_protect on but room_light has no usable record
 		int blackIntentLogged = -1;                           // render thread: steps below last logged
 		std::string displayIntentLogged;                      // render thread
 	};

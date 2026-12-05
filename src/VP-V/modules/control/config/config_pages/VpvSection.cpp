@@ -11,6 +11,8 @@
 #include "VpvTierTable.generated.h"
 
 #include <VP-V/core/DelayBudgetLadder.h>
+#include <VP-V/modules/input/queue_timing/QueueDefaults.h>
+#include "VpvQueueRows.h"
 #include <VP-V/modules/colour/appearance/AppearanceStatus.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h>
 
@@ -1068,7 +1070,7 @@ namespace Vpv
 			if (key == "temporal_dither")
 				return v == "libplacebo" ? QStringLiteral("Temporal dither off (libplacebo dither only)")
 					: v == "off" ? QStringLiteral("Temporal dither off")
-					: v == "auto" ? QStringLiteral("Temporal dither auto (VP motion-aware on cinema shaders)")
+					: v == "auto" ? QStringLiteral("Temporal dither auto (VP-V default: VP motion-aware sigma-delta)")
 					: v == "sigma_delta" ? QStringLiteral("Temporal dither always on (VP motion-aware)")
 					: QStringLiteral("Temporal dither %1").arg(Q(rawVal.c_str()));
 			QString words = Q(key.c_str()).replace(QLatin1Char('_'), QLatin1Char(' '));
@@ -1152,7 +1154,7 @@ namespace Vpv
 			return line;
 		}
 
-		QString DelaySummary(const Host& host, const Table& table)
+		QString DelaySummary(const Host& host, const Table& table, bool vpvOn)
 		{
 			const std::vector<double> rates = DelayBudget::StandardRates();
 			const double recommended = DelayBudget::BudgetForFrames(table.recommendedFrames, rates);
@@ -1161,6 +1163,15 @@ namespace Vpv
 				"<b>Recommended: %1 ms</b> (4 queued frames at 23.976p, the slowest rate, on a %2 Hz display; VP plans with "
 				"the display refresh it measures, so a faster display needs less). Shorter settings still work: the "
 				"look-ahead features fall back to 3 or 2 frames.").arg(recommended, 0, 'f', 0).arg(DelayBudget::kReferenceRefreshHz, 0, 'f', 0);
+			if (vpvOn)
+			{
+				// CFB-LAT: VP-V states the decided standard and the AVR-safe ceiling (Original keeps the text above).
+				text = QStringLiteral(
+					"<b>Total delay.</b> One value, the same at every frame rate, so your AVR's fixed audio delay always matches. "
+					"Standard: <b>%1 ms</b> (VP-V default). AVR-safe: %2 ms, for AVRs that cap audio delay at %2 ms. "
+					"Shorter settings still work: the look-ahead features fall back to fewer frames.")
+					.arg(Vpv::QueueDefaults::kStandardDelayMs).arg(Vpv::QueueDefaults::kAvrSafeDelayMs);
+			}
 			// The default queue profile's delay (prefer exact [queue] if present, else the first [queue.*] profile).
 			const QString delayRoot = Q(table.delaySection);
 			QStringList queues = host.profileSections ? host.profileSections(delayRoot) : QStringList();
@@ -1171,12 +1182,17 @@ namespace Vpv
 				for (const QString& q : queues)
 					if (q.compare(delayRoot, Qt::CaseInsensitive) == 0) { baselineQueue = q; break; }
 			}
-			const QString stored = host.value ? host.value(baselineQueue, Q(table.delayKey)).trimmed() : QString();
+			QString stored = host.value ? host.value(baselineQueue, Q(table.delayKey)).trimmed() : QString();
+			// CFB-LAT: on VP-V an unset delay is the standard (the same fallback the Config row shows).
+			const bool isDefault = vpvOn && stored.isEmpty();
+			if (isDefault)
+				stored = Vpv::QueueFallback(false, QStringLiteral("target_latency_ms"));
 			bool ok = false;
 			const double budget = stored.toDouble(&ok);
 			if (!ok || budget <= 0.0)
 				return text + QStringLiteral("<br>Not set on Input > Main (uses Target frames on the Queue page).");
-			text += QStringLiteral("<br>Input > Main \u2014 Target delay: <b>%1 ms</b>:").arg(budget, 0, 'f', 0);
+			text += QStringLiteral("<br>Input > Main \u2014 Target delay: <b>%1 ms</b>%2:").arg(budget, 0, 'f', 0)
+				.arg(isDefault ? QStringLiteral(" (default)") : QString());
 			text += QStringLiteral("<table cellspacing=6><tr><th align=left>Rate</th><th>Frames</th><th>Padding</th>"
 				"<th align=left>Look-ahead</th></tr>");
 			for (double fps : rates)
@@ -1758,8 +1774,8 @@ namespace Vpv
 			return state->Get("pipeline_slots_off");
 		}
 
-		// Mirrors VpvRendererSettings::PostLoad (lines 1055-1062): colour.appearance replaces ambient_adapt
-		// and gamma boost / saturation only when appearance == "on", parsed appearance_strength > 0.0
+		// Mirrors VpvRendererSettings::PostLoad (lines 1055-1062): colour.appearance replaces
+		// the gamma boost / saturation steps only when appearance == "on", parsed appearance_strength > 0.0
 		// (default 1.0 when unset or out of [0, 1]), on the VP-V pathway, and colour.appearance is not
 		// listed in pipeline_slots_off.
 		bool IsAppearanceActive(const std::shared_ptr<State>& state)
@@ -2223,7 +2239,7 @@ namespace Vpv
 								return;
 							}
 							status->setText(QString::fromStdString(AppearanceStatus::ConfigLine(
-								appOn, on("appearance_screen_white_measured"), appActive && on("ambient_adapt"))));
+								appOn, on("appearance_screen_white_measured"))));
 						});
 						break;
 					}
@@ -2398,9 +2414,12 @@ namespace Vpv
 				{ "camera_use_filler", "Use in the occlusion filler (not yet wired)", "Key camera_use_filler. Not yet wired in downstream modules (disabled).", true },
 				{ "camera_use_dejudder", "Use in the de-judder", "Key camera_use_dejudder.", false },
 				{ "camera_use_drive", "Use in Dynamic Drive (pan damping)", "Key camera_use_drive. Enables P7 camera pan-energy damping in LED Dynamic Drive (default off).", false },
-				{ "camera_fit_water_exclude", "Fit: leave out water blocks", "Key camera_fit_water_exclude. Water-like blocks are left out of the camera fit. Default off.", false },
-				{ "camera_fit_dyn_texture", "Fit: dynamic-texture veto", "Key camera_fit_dyn_texture. A water-like whole-frame field is never a usable camera. Default off.", false },
-				{ "camera_fit_static_camera", "Fit: static-camera hypothesis", "Key camera_fit_static_camera. A static background that explains the picture border better demotes the fit. Default off.", false },
+				{ "camera_fit_water_exclude", "Fit: leave out water blocks",
+					"Key camera_fit_water_exclude. Water-like blocks are left out of the camera fit. Default off.", false },
+				{ "camera_fit_dyn_texture", "Fit: dynamic-texture veto",
+					"Key camera_fit_dyn_texture. A water-like whole-frame field is never a usable camera. Default off.", false },
+				{ "camera_fit_static_camera", "Fit: static-camera hypothesis",
+					"Key camera_fit_static_camera. A static background that explains the picture border better demotes the fit. Default off.", false },
 			};
 			const QString camSection = QStringLiteral("vpv.camera");
 			CardBox card = MakeCard(ObjectName(QStringLiteral("developer.card.camera_debug")), QStringLiteral("Camera diagnostics (experimental, developer)"),
@@ -2679,7 +2698,7 @@ namespace Vpv
 				delay->setObjectName(ObjectName(QStringLiteral("input.delay")));
 				delay->setTextFormat(Qt::RichText);
 				delayCard.Add(delay);
-				state->refreshers.push_back([delay](const std::shared_ptr<State>& state) { delay->setText(DelaySummary(state->host, TierTable())); });
+				state->refreshers.push_back([delay](const std::shared_ptr<State>& state) { delay->setText(DelaySummary(state->host, TierTable(), state->vpvOn)); });
 			}
 			if (unit.id == std::string("output"))
 			{
@@ -5991,7 +6010,6 @@ bool IsVpvChoiceKey(const QString& key)
         "adaptive_motion",
         "adaptive_upscale",
         "adaptive_upscale_superres_scale",
-        "ambient_adapt",
         "appearance",
         "appearance_honour_l11",
         "appearance_room",
@@ -6189,7 +6207,7 @@ bool VpvRenderingDefault(const QString& key, QString& out)
             { "detail_pulse_stabilise", "off" }, { "detail_pulse_fast", "on" }, { "texture_restore", "off" },
             { "cut_soft_reset", "on" },   // C5 batch B (owner 2026-11-15 08:35 U7 Q4): default on, high bar
             // Intent remainder (2026-10-17): all experimental, default off.
-            { "intent_motion", "off" }, { "intent_motion_policy", "display" }, { "ambient_adapt", "off" },
+            { "intent_motion", "off" }, { "intent_motion_policy", "display" },
             { "appearance", "off" }, { "appearance_honour_l11", "on" }, { "appearance_screen_white_measured", "off" }, { "appearance_room", "cinema" },   // CF-1 CAM-4
             { "intent_black", "off" }, { "intent_display", "off" },
             // W4 profile-defaults-parity (GEM-033, defaults verified against VpvRendererFields.h / AdaptiveDownscale.h):

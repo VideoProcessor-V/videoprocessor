@@ -13,6 +13,18 @@
 //   - REP-05 + REP-15 + REP-06a + P3-OPPORTUNITY-2: BandMemoFill shmem parity on odd dims, TextureRestore
 //     fused HALF+LOWH + tiled LOWV + crop-uniform + localSplit low reuse + ArenaRequests parity vs
 //     TextureRestoreModel::P11CpuModel, and VpDebander !SPLIT corner-reuse border edge-stop & SPLIT shmem crop parity.
+//
+// OD-10 design decisions on the TextureRestore CPU oracles (owner rule OD-10: one untouched reference, never aligned to the
+// GPU), recorded by SW-REPAIR S03 N11:
+//   - 1c55a58a3 (WAVE-P3 tests): the cropped localSplit parity oracle changed from TextureRestoreModel::P11CpuModel to
+//     TextureRestoreModel::Model. localSplit's block edge is TilePx(scale) = 16 (Model's ingestion), while P11CpuModel
+//     ingests the P11 block grid RegionEvidence::BlockSizeFor(H) = 8: the oracle follows the law of the path under test.
+//     The uncropped P11 path (Part A of TextureRestoreFusedShmemCropUniformAndLocalSplitParity) keeps P11CpuModel.
+//   - 024be68f6 (WAVE-P3 tests): the CPU input was border-replicated to mimic the GPU's PIC_LO / PIC_HI clamp, i.e. the
+//     reference was aligned to the GPU, and it still failed (31 vs 27 pixels over 0.5 code at cropB). Superseded by
+//     P6-GRAIN-TESTS f3d009580: the reference gets the untouched frames; the replicated run only sizes the ring allowance.
+//   Both parity bounds of that test are derived (R16 quantisation + the FP32 chain), never fitted: Part A per pixel against
+//   P11CpuModel, Part B interior / ring against Model.
 #include "pch.h"
 #include "CppUnitTest.h"
 
@@ -2034,20 +2046,93 @@ namespace WaveP3GpuParityTestsNs
 			const Image fineFrame = CoarseQuantize8x8(baseScene, 4.0);
 			const Image coarseFrame = CoarseQuantize8x8(baseScene, 24.0);
 
-			auto assertParityVsCpu = [&](const Image& gpuImg, const Image& cpuImg, const char* label) {
+			// SW-REPAIR S03 N11 (rest): Part A's GPU vs P11CpuModel bound, DERIVED per pixel. It was "worst <= 2.0 codes and at most
+			// 0.1 % of the pixels over 0.5 code", not derived (the same P11CpuModel is held to <= 1.0 code by TextureRestoreTests'
+			// TextureRestoreP11ReS4BitExactAndAbsentNeutralFallback). P11CpuModel is the float32 / R16 mirror of the shipped shader
+			// (TextureRestoreModel.h): it reads the same R16 input, ingests the same P11 statistics (P11TestMemoRig and the model run
+			// GrainSplit::Compute with the default law on the same image; the rig uploads them as float32) and rounds its own output
+			// to R16. Its stated approximation is float precision, so the bound is R16 quantisation plus the FP32 chain:
+			//   qOut   = 1.1 / 64 code: BOTH outputs are R16 (one unorm step = 1/64 code); the model rounds to nearest (0.5 step) and
+			//            the GPU store is within the D3D11 float -> unorm tolerance (0.6 step).
+			//   FP32   = Part B's interior terms (full derivation at Part B, u = 2^-24, M = 1023 codes): eExpr = 8 u M (1 + 3 cap), the
+			//            band errors (cap - 1) (2 eD1 + eD2) (same tap counts n1, n2: the fused HALF + LOWH / LOWV low band), and the
+			//            gain / Wiener-share term deltaS (cap (|dd1| + |dd2|) + 2 (cap - 1) |dd1|) with deltaS = 1e-3, Part B's
+			//            relative statistics precision. Here both sides start from the SAME statistics up to the float32 upload
+			//            (relative 2^-24), so 1e-3 is an upper bound on the relative error of the gains, not a fit.
+			//   dd1 / dd2 = Y - G1 and G1 - L2 of the input (TextureRestoreModel::MakeBands, double): the band amplitudes the gains
+			//            multiply. cap = EffectiveCap(kCapA), the cap Part A runs with.
+			//   Assumed, not bounded (as in Part B): identical tile-level discrete decisions (restart flags); a flip is a real
+			//   GPU-vs-reference difference and is reported here, never absorbed.
+			// Negative control (perturbed output): the GPU output with one code added, away from the reference, at the pixel of the
+			// smallest bound must exceed the bound there (precondition: that bound is below half a code).
+			const double kCapA = 1.6;
+			const double trScaleA = TextureRestore::Scale(static_cast<double>(H));
+			auto derivedBoundA = [&](double dd1, double dd2) {
+				const double cap = TextureRestore::EffectiveCap(kCapA);
+				const double u = 1.0 / 16777216.0, M = 1023.0;
+				const double n1 = 2.0 * TextureRestore::Radius1(trScaleA) + 1.0;
+				const double n2 = 2.0 * TextureRestore::HalfRadius(TextureRestore::kSigma2 * trScaleA) + 1.0;
+				const double eY = 3.0 * u * M;
+				const double eG1 = eY + 2.0 * (n1 + 2.0) * u * M;
+				const double eLow = eY + 4.0 * u * M + 2.0 * (n2 + 2.0) * u * M + 6.0 * u * M + u * M;
+				const double eD1 = eY + eG1 + 2.0 * u * M;
+				const double eD2 = eG1 + eLow + 2.0 * u * M;
+				const double eExpr = 8.0 * u * M * (1.0 + 3.0 * cap);
+				const double qOut = 1.1 / 64.0;
+				const double deltaS = 1e-3;
+				const double a1 = std::fabs(dd1), a2 = std::fabs(dd2);
+				return qOut + eExpr + (cap - 1.0) * (2.0 * eD1 + eD2) + deltaS * (cap * (a1 + a2) + 2.0 * (cap - 1.0) * a1);
+			};
+			struct ParityA
+			{
+				size_t violations = 0;
+				double worst = 0.0, minBound = 1.0e9;
+				int minX = 0, minY = 0;
+				std::string first;
+			};
+			auto parityVsCpu = [&](const Image& gpuImg, const Image& cpuImg, const Image& inImg) {
 				Assert::AreEqual(cpuImg.v.size(), gpuImg.v.size());
-				double worst = 0.0;
-				int overHalf = 0;
-				for (size_t i = 0; i < cpuImg.v.size(); ++i)
-				{
-					const double d = std::fabs(gpuImg.v[i] - cpuImg.v[i]);
-					worst = (std::max)(worst, d);
-					if (d > 0.5) ++overHalf;
-				}
-				Assert::IsTrue(worst <= 2.0,
-					Wide(std::string(label) + ": worst GPU vs P11CpuModel diff=" + std::to_string(worst) + " codes").c_str());
-				Assert::IsTrue(overHalf <= static_cast<int>(cpuImg.v.size() / 1000u),
-					Wide(std::string(label) + ": >0.5-code pixels=" + std::to_string(overHalf)).c_str());
+				const TextureRestoreModel::Bands b = TextureRestoreModel::MakeBands(inImg, trScaleA);
+				ParityA r;
+				for (int y = 0; y < H; ++y)
+					for (int x = 0; x < W; ++x)
+					{
+						const double g1 = b.g1.at(x, y);
+						const double bound = derivedBoundA(inImg.at(x, y) - g1, g1 - TextureRestoreModel::LowAt(b.low2, x, y));
+						const double d = std::fabs(gpuImg.at(x, y) - cpuImg.at(x, y));
+						r.worst = (std::max)(r.worst, d);
+						if (bound < r.minBound)
+						{
+							r.minBound = bound;
+							r.minX = x;
+							r.minY = y;
+						}
+						if (!(d <= bound) && r.violations++ == 0)
+						{
+							char where[160];
+							std::snprintf(where, sizeof where, "(%d,%d) gpu %.6f ref %.6f diff %.6f bound %.6f", x, y, gpuImg.at(x, y),
+								cpuImg.at(x, y), d, bound);
+							r.first = where;
+						}
+					}
+				return r;
+			};
+			auto assertParityVsCpu = [&](const Image& gpuImg, const Image& cpuImg, const Image& inImg, const char* label) {
+				const ParityA r = parityVsCpu(gpuImg, cpuImg, inImg);
+				char line[200];
+				std::snprintf(line, sizeof line, "%s: worst %.6f codes, %zu over the derived bound (smallest bound %.6f)\n", label, r.worst,
+					r.violations, r.minBound);
+				Logger::WriteMessage(line);
+				Assert::AreEqual(static_cast<size_t>(0), r.violations,
+					Wide(std::string(label) + ": GPU vs P11CpuModel within the derived R16 + FP32 bound; first " + r.first).c_str());
+
+				// Negative control: +1 code away from the reference at the pixel of the smallest bound.
+				Assert::IsTrue(r.minBound < 0.5, Wide(std::string(label) + ": control precondition, smallest bound < 0.5 code").c_str());
+				Image perturbed = gpuImg;
+				const double resid = gpuImg.at(r.minX, r.minY) - cpuImg.at(r.minX, r.minY);
+				perturbed.at(r.minX, r.minY) += resid >= 0.0 ? 1.0 : -1.0;
+				Assert::IsTrue(parityVsCpu(perturbed, cpuImg, inImg).violations > 0u,
+					Wide(std::string(label) + ": negative control, a 1-code perturbation must exceed the derived bound").c_str());
 			};
 
 			// Part A: Uncropped P11 path (private + ScratchArena via ArenaRequests + ApplyForeign).
@@ -2074,7 +2159,10 @@ namespace WaveP3GpuParityTestsNs
 					pl_tex inTex = (step == 0) ? tFine.tex : tCoarse.tex;
 
 					TextureRestore::Params pp;
-					pp.cap = 1.6; pp.colorDepth = 10; pp.sourceHz = 24.0; pp.sequence = seq;
+					pp.cap = kCapA;
+					pp.colorDepth = 10;
+					pp.sourceHz = 24.0;
+					pp.sequence = seq;
 					pp.sceneReader = &NoCutSceneReader;
 					pp.memo = &p11Rig.memo;
 					TextureRestore::Params pa = pp;
@@ -2092,7 +2180,7 @@ namespace WaveP3GpuParityTestsNs
 					const Image gpuA = DownloadR16AsTenBitCodes(gpu, dev.dispatch, outA.planes[0].texture);
 					const Image cpuOut = cpuModel.Frame(inImg, pp);
 					Assert::IsTrue(gpuP.v == gpuA.v, L"arena-backed fused/tiled TextureRestore is bit-identical to private");
-					assertParityVsCpu(gpuP, cpuOut, step == 0 ? "uncropped P11 frame 1" : "uncropped P11 frame 2");
+					assertParityVsCpu(gpuP, cpuOut, inImg, step == 0 ? "uncropped P11 frame 1" : "uncropped P11 frame 2");
 				}
 				Assert::AreEqual(uint64_t(0), arena.Exhausted());
 				Assert::AreEqual(uint64_t(0), arena.Shed());

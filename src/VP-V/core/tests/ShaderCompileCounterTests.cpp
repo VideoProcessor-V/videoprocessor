@@ -10,7 +10,8 @@
 //     void FrameEnd(pl_cache cache, unsigned long long sourceSeq);      // render thread, frame end
 //     void WorkerJobBegin(pl_cache cache);                              // preparation worker, any thread
 //     void WorkerJobEnd(pl_cache cache);                                // preparation worker, any thread
-//     Stats Snapshot() const;   // renderCompiles, ambiguousCompiles, objects, lastGrowthSeq
+//     Stats Snapshot() const;   // renderCompiles, ambiguousCompiles, objects, lastGrowthSeq, workerCompiles
+//     void AdoptWorkerCache(pl_cache shared, const uint8_t* data, size_t size);   // spec 5d S2b, between windows
 //
 // Growth inside a frame window (new objects, or a changed signature without a negative object delta)
 // is a render-thread compile. Growth in a window that overlaps a worker job goes to ambiguousCompiles.
@@ -71,6 +72,15 @@ namespace VideoProcessorTest
 				return false;
 			pl_cache_set(cache, &obj);
 			return true;
+		}
+
+		// pl_cache_save of a whole cache (the worker's published blob).
+		inline std::vector<uint8_t> Save(pl_cache cache)
+		{
+			std::vector<uint8_t> blob(pl_cache_save(cache, nullptr, 0));
+			const size_t written = pl_cache_save(cache, blob.data(), blob.size());
+			blob.resize(written);
+			return blob;
 		}
 
 		struct CacheOwner
@@ -257,7 +267,9 @@ namespace VideoProcessorTest
 			Assert::IsTrue(counter.Snapshot().renderCompiles >= 1, L"after the worker job, render compiles count again");
 		}
 
-		TEST_METHOD(WorkerJobBetweenFramesIsNeitherRenderNorAmbiguous)
+		// Spec 5d SHOULD (a tightening of the original "neither"): growth between windows while a shared-cache
+		// worker job ran cannot be attributed, so it is ambiguous, never silently dropped.
+		TEST_METHOD(WorkerJobBetweenFramesIsAmbiguousNotRender)
 		{
 			using namespace ShaderCompileCounterTestDetail;
 			CacheOwner owner;
@@ -273,10 +285,111 @@ namespace VideoProcessorTest
 			Assert::AreEqual(2, pl_cache_objects(owner.cache), L"precondition: the worker compiled between frames");
 			const ShaderCompileCounter::Stats stats = counter.Snapshot();
 			Assert::AreEqual(0ull, static_cast<unsigned long long>(stats.renderCompiles),
-				L"the window starts at FrameBegin: growth between frames is not a render compile");
-			Assert::AreEqual(0ull, static_cast<unsigned long long>(stats.ambiguousCompiles),
-				L"a worker job that did not overlap any frame window is not ambiguous");
+				L"a worker job overlapped the gap: its growth is not charged to the render thread");
+			Assert::IsTrue(stats.ambiguousCompiles >= 1, L"growth between windows with a worker job in the gap is ambiguous");
 			Assert::AreEqual(2, static_cast<int>(stats.objects));
+		}
+
+		// Spec 5d SHOULD: render-thread work between windows (idle keeper, a dequeued frame without AfterRender) is a
+		// render compile when no worker job touched the gap.
+		TEST_METHOD(GrowthBetweenFramesWithoutWorkerIsRender)
+		{
+			using namespace ShaderCompileCounterTestDetail;
+			CacheOwner owner;
+			ShaderCompileCounter counter;
+			counter.FrameBegin(owner.cache);
+			counter.FrameEnd(owner.cache, 1);
+			Insert(owner.cache, 0x8301, 32);
+			counter.FrameBegin(owner.cache);
+			counter.FrameEnd(owner.cache, 2);
+			Assert::AreEqual(1, pl_cache_objects(owner.cache), L"precondition: something compiled between the windows");
+			const ShaderCompileCounter::Stats stats = counter.Snapshot();
+			Assert::IsTrue(stats.renderCompiles >= 1, L"growth between windows without a worker is render-thread work");
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(stats.ambiguousCompiles));
+
+			// Negative control on the same counter: a quiet gap adds nothing.
+			const auto counted = stats.renderCompiles;
+			counter.FrameBegin(owner.cache);
+			counter.FrameEnd(owner.cache, 3);
+			Assert::IsTrue(counter.Snapshot().renderCompiles == counted, L"a quiet gap is not growth");
+		}
+
+		// Spec 5d SHOULD: a FrameBegin while a window is still open closes the old window first, so its growth is
+		// counted, not lost to the new baseline.
+		TEST_METHOD(FrameBeginOnAnOpenWindowClosesItFirst)
+		{
+			using namespace ShaderCompileCounterTestDetail;
+			CacheOwner owner;
+			ShaderCompileCounter counter;
+			counter.FrameBegin(owner.cache);
+			Insert(owner.cache, 0x8401, 32);
+			counter.FrameBegin(owner.cache);   // the previous frame never reached FrameEnd
+			counter.FrameEnd(owner.cache, 2);
+			Assert::IsTrue(counter.Snapshot().renderCompiles >= 1, L"the unclosed window's compile is not lost");
+		}
+
+		// Spec 5d S2b: the worker compiles into a PRIVATE cache; the render thread adopts its saved blob between
+		// windows. Adopted objects are worker compiles, never render or ambiguous.
+		TEST_METHOD(AdoptedWorkerCacheCountsAsWorkerNeverRender)
+		{
+			using namespace ShaderCompileCounterTestDetail;
+			CacheOwner shared;
+			CacheOwner privateCache;
+			Insert(privateCache.cache, 0x9001, 48);
+			Insert(privateCache.cache, 0x9002, 48);
+			const std::vector<uint8_t> blob = Save(privateCache.cache);
+			ShaderCompileCounter counter;
+			counter.FrameBegin(shared.cache);
+			counter.FrameEnd(shared.cache, 1);
+
+			counter.AdoptWorkerCache(shared.cache, blob.data(), blob.size());
+			counter.FrameBegin(shared.cache);
+			counter.FrameEnd(shared.cache, 2);
+			Assert::AreEqual(2, pl_cache_objects(shared.cache), L"precondition: the blob's objects were loaded");
+			const ShaderCompileCounter::Stats stats = counter.Snapshot();
+			Assert::AreEqual(2ull, static_cast<unsigned long long>(stats.workerCompiles), L"adopted objects are worker compiles");
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(stats.renderCompiles), L"adoption is never render");
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(stats.ambiguousCompiles), L"adoption is never ambiguous");
+		}
+
+		TEST_METHOD(CompileAfterAdoptionInTheSameWindowIsStillRender)
+		{
+			using namespace ShaderCompileCounterTestDetail;
+			CacheOwner shared;
+			CacheOwner privateCache;
+			Insert(privateCache.cache, 0x9101, 48);
+			const std::vector<uint8_t> blob = Save(privateCache.cache);
+			ShaderCompileCounter counter;
+			counter.AdoptWorkerCache(shared.cache, blob.data(), blob.size());
+			counter.FrameBegin(shared.cache);
+			Insert(shared.cache, 0x9102, 48);   // a shader the worker did not warm
+			counter.FrameEnd(shared.cache, 1);
+			const ShaderCompileCounter::Stats stats = counter.Snapshot();
+			Assert::AreEqual(1ull, static_cast<unsigned long long>(stats.workerCompiles));
+			Assert::IsTrue(stats.renderCompiles >= 1, L"a compile after adoption is still a render compile (the counter stays the judge)");
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(stats.ambiguousCompiles));
+		}
+
+		TEST_METHOD(ReadoptingPresentObjectsAddsNothing)
+		{
+			using namespace ShaderCompileCounterTestDetail;
+			CacheOwner shared;
+			CacheOwner privateCache;
+			Insert(privateCache.cache, 0x9201, 48);
+			Insert(privateCache.cache, 0x9202, 48);
+			const std::vector<uint8_t> blob = Save(privateCache.cache);
+			ShaderCompileCounter counter;
+			counter.AdoptWorkerCache(shared.cache, blob.data(), blob.size());
+			const ShaderCompileCounter::Stats first = counter.Snapshot();
+			Assert::AreEqual(2ull, static_cast<unsigned long long>(first.workerCompiles));
+			counter.AdoptWorkerCache(shared.cache, blob.data(), blob.size());
+			counter.FrameBegin(shared.cache);
+			counter.FrameEnd(shared.cache, 1);
+			const ShaderCompileCounter::Stats again = counter.Snapshot();
+			Assert::AreEqual(2, pl_cache_objects(shared.cache), L"precondition: nothing new to load");
+			Assert::AreEqual(2ull, static_cast<unsigned long long>(again.workerCompiles), L"re-adopting present objects adds 0");
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(again.renderCompiles));
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(again.ambiguousCompiles));
 		}
 
 		TEST_METHOD(NullCacheIsSafeAndCountsNothing)

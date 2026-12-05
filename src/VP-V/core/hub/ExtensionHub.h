@@ -96,6 +96,15 @@ namespace Vpv
 			// Start-up only. Fixed order = fan-out order.
 			void AddModule(std::unique_ptr<ISkeletonModule> module);
 			size_t ModuleCount() const { return modules_.size(); }
+			// The registered modules' Name()s in fan-out order (start-up registration only, so no lock; diagnostics and tests).
+			std::vector<std::string> ModuleNames() const
+			{
+				std::vector<std::string> names;
+				names.reserve(modules_.size());
+				for (const auto& m : modules_)
+					names.emplace_back(m->Name());
+				return names;
+			}
 			void ResetModulesForTesting();
 			// Host bookkeeping (diagnostics and tests).
 			size_t LiveHostCount() const;

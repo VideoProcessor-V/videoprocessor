@@ -36,5 +36,9 @@ namespace Vpv
 		std::atomic<uint64_t> statusU7Cuts{ 0 };
 		std::atomic<uint64_t> statusUnanswered{ 0 };
 		std::atomic<bool> statusSeen{ false };
+		// P6-CUTLAW (prod): the raising U7 demand this seam declared (OutputSegments EnsureDemand pattern); droppable with its helpers.
+		bool billSceneDemandActive = false;
+		const void* billSceneDemandHost = nullptr;
+		uint64_t billSceneDemandErasures = 0;
 	};
 }

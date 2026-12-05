@@ -56,7 +56,10 @@ namespace Ambient
 		void Run();
 		void SetStatus(const std::string& value);
 		bool WaitStop(int ms);
+		void StopWorker();   // Stop's body; the caller holds lifecycle
 
+		// SCO-C-7: Start() and Stop() each run as a whole under this lock (never taken by Run or the data accessors).
+		std::mutex lifecycle;
 		mutable std::mutex mutex;
 		std::condition_variable wake;
 		std::thread worker;

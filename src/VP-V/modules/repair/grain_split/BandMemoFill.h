@@ -22,6 +22,7 @@
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/repair/grain_split/BandMemo.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
 
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/custom.h>
@@ -51,6 +52,21 @@ namespace Vpv
 			if (luma.width == 0 || luma.height == 0)
 				return 0;
 			return uint64_t(luma.width) * uint64_t(luma.height) * 4u * 2u;
+		}
+
+		// The CROP variant's key (E3b): `base` (its width x height = the plane's own size, which the crop needs) with the rect written
+		// exactly (cropX/Y = x0/y0, cropW/H = its size); a full rect drops the crop (the full-plane key). The GPU product is the
+		// WHOLE plane, valid inside the rect (taps clamp-replicate at the rect edge), exactly 0 outside; the CPU product is rect-sized.
+		inline VpSkeleton::VariantKey BandMemoVariantFor(VpUnit::BandMemo::BandKey base, const GrainSplit::Gpu::ActiveRect& rect)
+		{
+			base.cropX = base.cropY = base.cropW = base.cropH = 0u;
+			if (!GrainSplit::Gpu::IsFull(rect, int(base.width), int(base.height)))
+			{
+				VpSkeleton::VariantKey rk;
+				GrainSplit::Gpu::ApplyRectToKey(rk, rect, int(base.width), int(base.height));
+				base.cropX = rk.cropX; base.cropY = rk.cropY; base.cropW = rk.cropW; base.cropH = rk.cropH;
+			}
+			return VpUnit::BandMemo::ToVariant(base);
 		}
 
 		// Fill/decline accounting surfaced on StatusKind::Fallbacks (Rule 4: no silent fallbacks).
@@ -195,16 +211,50 @@ for (int s = 0; s < BM_TR / 16; s++) {
 )GLSL";
 			}
 
-			// One compute pass: `body` over `in` (sampled, clamp, nearest) into `dst` (storage r32f).
+			// One compute pass: `body` over `in` (sampled, clamp, nearest) into `dst` (storage r32f). `rect` non-null = the crop
+			// variant's text (CropText), which reads its ivec4 uniform bm_rect.
 			inline bool BandPass(const VpSkeleton::OwnerFillRequest& req, pl_tex in, pl_tex dst, const std::string& header, const char* body, const char* name,
-				int groupsX, int groupsY, size_t shmem = 0)
+				int groupsX, int groupsY, size_t shmem = 0, const GrainSplit::Gpu::ActiveRect* rect = nullptr)
 			{
 				const pl_shader_desc desc[2] = {
 					VpvGpu::Sampled("bm_src", in),
 					VpvGpu::Storage("bm_out", dst)
 				};
+				const int rc[4] = { rect ? rect->x0 : 0, rect ? rect->y0 : 0, rect ? rect->x1 : 0, rect ? rect->y1 : 0 };
+				const pl_shader_var vars[1] = { { pl_var_ivec4("bm_rect"), rc, true } };
 				return VpvGpu::Pass(static_cast<pl_dispatch>(req.gpu->Dispatch()), name, header, body,
-					desc, 2, nullptr, 0, groupsX, groupsY, shmem);
+					desc, 2, rect ? vars : nullptr, rect ? 1 : 0, groupsX, groupsY, shmem);
+			}
+
+			// The crop variant's GLSL from the full-plane text: every tap clamps into the rect bm_rect = (x0, y0, x1, y1) instead of the
+			// plane, and every store writes 0 outside the rect. A pattern that is not found appends #error (the pass fails visibly).
+			inline std::string CropText(std::string s)
+			{
+				static const char* const kPairs[][2] = {
+					{ "ivec2 hi = textureSize(src, 0) - ivec2(1);", "ivec2 hi = bm_rect.zw - ivec2(1);" },
+					{ "ivec2 hi = textureSize(bm_src, 0) - ivec2(1);", "ivec2 hi = bm_rect.zw - ivec2(1);" },
+					{ "clamp(q + ivec2(i, 0), ivec2(0), hi)", "clamp(q + ivec2(i, 0), bm_rect.xy, hi)" },
+					{ "clamp(q + ivec2(0, i), ivec2(0), hi)", "clamp(q + ivec2(0, i), bm_rect.xy, hi)" },
+					{ "ivec2(0), hi);", "bm_rect.xy, hi);" },
+					{ "vec4(acc, 0.0, 0.0, 1.0)",
+						"vec4((all(greaterThanEqual(q, bm_rect.xy)) && all(lessThan(q, bm_rect.zw))) ? acc : 0.0, 0.0, 0.0, 1.0)" },
+					{ "vec4(vpu_band_from_base_across(bm_src, bm_q).x, 0.0, 0.0, 1.0)",
+						"vec4((all(greaterThanEqual(bm_q, bm_rect.xy)) && all(lessThan(bm_q, bm_rect.zw)))"
+						" ? vpu_band_from_base_across(bm_src, bm_q).x : 0.0, 0.0, 0.0, 1.0)" },
+					{ "vec4(vpu_band_from_base_down(bm_src, bm_q).x, 0.0, 0.0, 1.0)",
+						"vec4((all(greaterThanEqual(bm_q, bm_rect.xy)) && all(lessThan(bm_q, bm_rect.zw)))"
+						" ? vpu_band_from_base_down(bm_src, bm_q).x : 0.0, 0.0, 0.0, 1.0)" },
+				};
+				for (const auto& pr : kPairs)
+				{
+					size_t at = s.find(pr[0]);
+					while (at != std::string::npos)
+					{
+						s.replace(at, std::char_traits<char>::length(pr[0]), pr[1]);
+						at = s.find(pr[0], at + std::char_traits<char>::length(pr[1]));
+					}
+				}
+				return s;
 			}
 		}
 
@@ -213,7 +263,7 @@ for (int s = 0; s < BM_TR / 16; s++) {
 			using VK = VpSkeleton::VariantKey;
 			VpSkeleton::OwnerFill f;
 			f.variantAxes = uint32_t(VK::kAxisPlane) | uint32_t(VK::kAxisSize) | uint32_t(VK::kAxisScale) | uint32_t(VK::kAxisSigma)
-				| uint32_t(VK::kAxisStage) | uint32_t(VK::kAxisParam0) | uint32_t(VK::kAxisParam1);
+				| uint32_t(VK::kAxisStage) | uint32_t(VK::kAxisCrop) | uint32_t(VK::kAxisParam0) | uint32_t(VK::kAxisParam1);
 			f.reserveBytes = reserveBytes;
 			f.frameScoped = true;
 			f.fill = [counters](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out) {
@@ -221,8 +271,6 @@ for (int s = 0; s < BM_TR / 16; s++) {
 				VpUnit::BandMemo::BandKey key;
 				if (!VpUnit::BandMemo::FromVariant(req.variant, &key))
 					return Detail::Decline(out, c, "the key is not a band key (outside the codec)");
-				if (key.cropW != 0u || key.cropH != 0u)
-					return Detail::Decline(out, c, "GPU band memo serves full planes only (crop axis is CPU-only)");
 				if (key.edge != VpUnit::BandFromBase::EdgeMode::Replicate)
 					return Detail::Decline(out, c, "a Reflect edge has no GPU form");
 				if (key.plane != 0 || key.pipelineStage != 0)
@@ -268,6 +316,16 @@ for (int s = 0; s < BM_TR / 16; s++) {
 					return Detail::Decline(out, c, why);
 				if (!req.gpu->Allocate(shape, out.gpu, why))
 					return Detail::Decline(out, c, why);
+				// E3b: a crop key = the rect (from the key only); the product is the whole plane, 0 outside the rect.
+				GrainSplit::Gpu::ActiveRect rectStore;
+				const bool crop = key.cropW != 0u && key.cropH != 0u;
+				if (crop)
+				{
+					rectStore = GrainSplit::Gpu::RectOfKey(req.variant, int(shape.w), int(shape.h));
+					if (GrainSplit::Gpu::IsFull(rectStore, int(shape.w), int(shape.h)))
+						return Detail::Decline(out, c, "crop rect covers the whole plane (ask the full-plane key)");
+				}
+				const GrainSplit::Gpu::ActiveRect* const rect = crop ? &rectStore : nullptr;
 				const pl_tex mid = static_cast<pl_tex>(scratch.resource);
 				const pl_tex dst = static_cast<pl_tex>(out.gpu.resource);
 				const std::vector<double> taps = VpUnit::BandMemo::TapsOf(key);
@@ -278,18 +336,21 @@ for (int s = 0; s < BM_TR / 16; s++) {
 				const bool useTiledAcross = (radius >= 1 && acrossCap > 64u && uint64_t(radius) <= (acrossCap - 64u) / 2u);
 				const uint64_t downCap = maxShmem / (sizeof(float) * 16u);
 				const bool useTiledDown = (radius >= 1 && downCap > 64u && uint64_t(radius) <= (downCap - 64u) / 2u);
+				const auto text = [crop](const std::string& s) { return crop ? Detail::CropText(s) : s; };
+				const std::string acrossBody = text(useTiledAcross ? Detail::TiledAcrossBodyGlsl() : VpUnit::BandMemo::AcrossBodyGlsl());
+				const std::string downBody = text(useTiledDown ? Detail::TiledDownBodyGlsl() : VpUnit::BandMemo::DownBodyGlsl());
 				const bool okAcross = useTiledAcross
-					? Detail::BandPass(req, in, mid, baseHeader + Detail::TiledAcrossHeaderGlsl(), Detail::TiledAcrossBodyGlsl(),
+					? Detail::BandPass(req, in, mid, text(baseHeader + Detail::TiledAcrossHeaderGlsl()), acrossBody.c_str(),
 						"VP-V band memo across", (mid->params.w + 63) / 64, (mid->params.h + 3) / 4,
-						sizeof(float) * 4u * static_cast<size_t>(64 + 2 * radius))
-					: Detail::BandPass(req, in, mid, baseHeader, VpUnit::BandMemo::AcrossBodyGlsl(),
-						"VP-V band memo across", (mid->params.w + 15) / 16, (mid->params.h + 15) / 16, 0);
+						sizeof(float) * 4u * static_cast<size_t>(64 + 2 * radius), rect)
+					: Detail::BandPass(req, in, mid, text(baseHeader), acrossBody.c_str(),
+						"VP-V band memo across", (mid->params.w + 15) / 16, (mid->params.h + 15) / 16, 0, rect);
 				const bool okDown = okAcross && (useTiledDown
-					? Detail::BandPass(req, mid, dst, baseHeader + Detail::TiledDownHeaderGlsl(), Detail::TiledDownBodyGlsl(),
+					? Detail::BandPass(req, mid, dst, text(baseHeader + Detail::TiledDownHeaderGlsl()), downBody.c_str(),
 						"VP-V band memo down", (dst->params.w + 15) / 16, (dst->params.h + 63) / 64,
-						sizeof(float) * 16u * static_cast<size_t>(64 + 2 * radius))
-					: Detail::BandPass(req, mid, dst, baseHeader, VpUnit::BandMemo::DownBodyGlsl(),
-						"VP-V band memo down", (dst->params.w + 15) / 16, (dst->params.h + 15) / 16, 0));
+						sizeof(float) * 16u * static_cast<size_t>(64 + 2 * radius), rect)
+					: Detail::BandPass(req, mid, dst, text(baseHeader), downBody.c_str(),
+						"VP-V band memo down", (dst->params.w + 15) / 16, (dst->params.h + 15) / 16, 0, rect));
 				if (!okDown)
 				{
 					out.gpu = VpSkeleton::GpuMemoHandle();

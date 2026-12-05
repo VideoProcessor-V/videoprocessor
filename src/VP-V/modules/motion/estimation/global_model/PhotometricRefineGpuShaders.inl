@@ -13,7 +13,7 @@ cbuffer RefineCB : register(b0)
 {
 	uint gW, gH, gUseMask, gGridW;
 	uint gBicubic, gNGeo, gNPar, gFade;
-	uint gTarget, gMinPixels, gMaxIter, gUnit;
+	uint gTarget, gMinPixels, gMaxIter, gReserved;
 	uint gNumGroups, gCandUntiled, gPad1, gPad2;
 	double gS, gInvS;
 	double gInv2S, gK;
@@ -30,8 +30,10 @@ struct PtGeom
 	uint2 X, Y, T, GX, GY;
 };
 
-Texture2D<uint> tA : register(t0);
-Texture2D<uint> tB : register(t1);
+// t0 / t1 (the raw luma) are read only by CSPre (kPreHlsl). Everything here reads the binomial 3x3 pre-filtered planes it wrote:
+// 16 x the filtered code as an exact float, and gK is the code scale / 16 (host side).
+StructuredBuffer<float> tFA : register(t6);
+StructuredBuffer<float> tFB : register(t7);
 StructuredBuffer<int> sColBx : register(t2);
 StructuredBuffer<int> sRowBy : register(t3);
 StructuredBuffer<uint> sCell : register(t4);
@@ -105,8 +107,9 @@ double SqrtD(double x)
 	y = y * (1.5L - 0.5L * x * y * y);
 	return x * y;
 }
-double CodeA(int x, int y) { return ToD(tA.Load(int3(x, y, 0))); }
-double CodeB(int x, int y) { return ToD(tB.Load(int3(x, y, 0))); }
+uint FiltA(int x, int y) { return (uint)tFA[(uint)y * gW + (uint)x]; }
+double CodeA(int x, int y) { return (double)tFA[(uint)y * gW + (uint)x]; }
+double CodeB(int x, int y) { return (double)tFB[(uint)y * gW + (uint)x]; }
 
 void Keys(double t, out double w0, out double w1, out double w2, out double w3)
 {
@@ -211,7 +214,7 @@ void CSCand(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
 					int sx = ox + (int)tx;
 					int sy = oy + (int)ty;
 					gsTile[ty][tx] = (sx >= 0 && sy >= 0 && sx < (int)gW && sy < (int)gH)
-						? tA.Load(int3(sx, sy, 0)) : 0u;
+						? FiltA(sx, sy) : 0u;
 				}
 				GroupMemoryBarrierWithGroupSync();
 				uint i = gid.x * 64u + tid.x + 16u * xa, j = gid.y * 64u + tid.y + 16u * ya;
@@ -225,16 +228,9 @@ void CSCand(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
 						{
 							uint l = gsTile[tid.y + 1u][tid.x], r = gsTile[tid.y + 1u][tid.x + 2u];
 							uint t = gsTile[tid.y][tid.x + 1u], d = gsTile[tid.y + 2u][tid.x + 1u];
-							if (gUnit != 0)
-							{
-								uint mag = (r > l ? r - l : l - r) + (d > t ? d - t : t - d);
-								if (ToD(mag) >= gMinGrad) bin = min(4095u, mag * 4u);
-							}
-							else
-							{
-								precise double mag = ToD((r > l ? r - l : l - r) + (d > t ? d - t : t - d)) * gK;   // integer sum, one multiply (= CandidateGradientCodes)
-								if (mag >= gMinGrad) bin = (uint)FloorD(min(4095.0L, mag * 4.0L));
-							}
+							// integer sum, one multiply (= CandidateGradientCodes)
+							precise double mag = ToD((r > l ? r - l : l - r) + (d > t ? d - t : t - d)) * gK;
+							if (mag >= gMinGrad) bin = (uint)FloorD(min(4095.0L, mag * 4.0L));
 							if (bin != 0xFFFFu) InterlockedAdd(gsCandHist[bin], 1u);
 						}
 					}
@@ -256,18 +252,10 @@ void CSCand(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
 					int bx2 = sColBx[i2], by2 = sRowBy[j2];
 					if (bx2 >= 0 && by2 >= 0 && (gUseMask == 0 || sCell[(uint)by2 * gGridW + (uint)bx2] != 0))
 					{
-						uint l2 = tA.Load(int3(i2 - 1, j2, 0)), r2 = tA.Load(int3(i2 + 1, j2, 0));
-						uint t2 = tA.Load(int3(i2, j2 - 1, 0)), d2 = tA.Load(int3(i2, j2 + 1, 0));
-						if (gUnit != 0)
-						{
-							uint mag2 = (r2 > l2 ? r2 - l2 : l2 - r2) + (d2 > t2 ? d2 - t2 : t2 - d2);
-							if (ToD(mag2) >= gMinGrad) bin2 = min(4095u, mag2 * 4u);
-						}
-						else
-						{
-							precise double mag2 = ToD((r2 > l2 ? r2 - l2 : l2 - r2) + (d2 > t2 ? d2 - t2 : t2 - d2)) * gK;
-							if (mag2 >= gMinGrad) bin2 = (uint)FloorD(min(4095.0L, mag2 * 4.0L));
-						}
+						uint l2 = FiltA((int)i2 - 1, (int)j2), r2 = FiltA((int)i2 + 1, (int)j2);
+						uint t2 = FiltA((int)i2, (int)j2 - 1), d2 = FiltA((int)i2, (int)j2 + 1);
+						precise double mag2 = ToD((r2 > l2 ? r2 - l2 : l2 - r2) + (d2 > t2 ? d2 - t2 : t2 - d2)) * gK;
+						if (mag2 >= gMinGrad) bin2 = (uint)FloorD(min(4095.0L, mag2 * 4.0L));
 						if (bin2 != 0xFFFFu) InterlockedAdd(gsCandHist[bin2], 1u);
 					}
 				}
@@ -862,3 +850,38 @@ void CSFinal(uint gi : SV_GroupIndex)
 }
 )HLSL"
 };
+
+// The binomial 3x3 pre-filter pass (hypothesis R3-GRAIN, unverified), compiled apart from the kernels above so its UAV registers
+// (u0, u1: the two filtered planes) do not collide with theirs. Same integer weight sum and edge clamp as the CPU reference
+// (PhotometricRefine.cpp BinomialFilter16): 16 x ([1 2 1] (x) [1 2 1] / 16) * code, exact in float (at most 16 x 65535 < 2^24).
+static const char* const kPreHlsl =
+R"HLSL(
+cbuffer RefineCB : register(b0)
+{
+	uint gW, gH;
+};
+Texture2D<uint> tA : register(t0);
+Texture2D<uint> tB : register(t1);
+RWStructuredBuffer<float> uFiltA : register(u0);
+RWStructuredBuffer<float> uFiltB : register(u1);
+
+uint RowSum(Texture2D<uint> t, int xa, int x, int xb, int y)
+{
+	return t.Load(int3(xa, y, 0)) + 2u * t.Load(int3(x, y, 0)) + t.Load(int3(xb, y, 0));
+}
+uint Binomial16(Texture2D<uint> t, int x, int y)
+{
+	int xa = max(x - 1, 0), xb = min(x + 1, (int)gW - 1);
+	int ya = max(y - 1, 0), yb = min(y + 1, (int)gH - 1);
+	return RowSum(t, xa, x, xb, ya) + 2u * RowSum(t, xa, x, xb, y) + RowSum(t, xa, x, xb, yb);
+}
+
+[numthreads(16, 16, 1)]
+void CSPre(uint3 dt : SV_DispatchThreadID)
+{
+	if (dt.x >= gW || dt.y >= gH) return;
+	uint o = dt.y * gW + dt.x;
+	uFiltA[o] = (float)Binomial16(tA, (int)dt.x, (int)dt.y);
+	uFiltB[o] = (float)Binomial16(tB, (int)dt.x, (int)dt.y);
+}
+)HLSL";

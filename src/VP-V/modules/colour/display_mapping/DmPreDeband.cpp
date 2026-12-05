@@ -95,8 +95,8 @@ namespace DmPreDeband
 		if (!in.tapAvailable)
 		{
 			d.fallbackEngaged = true;
-			d.reason = "D5 12-bit tap absent (no private decode)";
-			d.status = "DV deband: off (D5 12-bit tap absent; no private decode)";
+			d.reason = "source depth below 12 bits (no 12-bit decode tap)";
+			d.status = "DV deband: off (source depth below 12 bits; no 12-bit decode tap)";
 			return d;
 		}
 		if (!in.qualityAvailable || !std::isfinite(in.effectiveBits) || !std::isfinite(in.bitrateQuality))

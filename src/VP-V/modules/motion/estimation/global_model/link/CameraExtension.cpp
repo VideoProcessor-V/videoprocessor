@@ -265,7 +265,9 @@ namespace Vpv
 				// provenance is unknown: refused and counted (aheadEpochRace), never stamped with a guess.
 				const uint64_t e0 = engine.FieldEra();
 				VpMotion::FlowView v;
-				if (!engine.FlowOf(seq, v))
+				// P-NVOF-SPLIT (owner decision 2026-12-05): the camera fit reads its OWN optical-flow pair (CameraFlowOf: its own unhinted
+				// session), never the shared hinted one the de-judder reads; a pair without a camera stream is NoPair, shown.
+				if (!engine.CameraFlowOf(seq, v))
 					return CameraLink::AheadRefusal::NoPair;
 				const uint64_t e1 = engine.FieldEra();
 				if (e0 != e1)
@@ -545,7 +547,7 @@ namespace Vpv
 			VpMotion::SeedField sf;
 			if (latest == 0)
 				return false;
-			if (!engine->SeedFieldOf(latest, sf) || sf.sourceGridW <= 0 || sf.sourceGridH <= 0)
+			if (!engine->CameraSeedFieldOf(latest, sf) || sf.sourceGridW <= 0 || sf.sourceGridH <= 0)   // P-NVOF-SPLIT: camera stream only
 			{
 				st.seedProblem = sf.absence == VpMotion::SeedAbsence::Skipped ? CameraLink::kSeedSkippedText : CameraLink::kSeedAbsentText;
 				return false;
@@ -640,7 +642,17 @@ namespace Vpv
 					return true;
 				};
 				hooks.onRenderThread = [sp]() { return sp->renderThread.load(std::memory_order_relaxed) == std::this_thread::get_id(); };
-				hooks.p7 = st.lane.Source(VpSkeleton::kP7CameraFit);   // the guide reads P7 from its slot (skip confirmation), not the pool
+				// The guide reads camera(N) from the P7 SLOT only (verdict, record, skip confirmation), never the pool. An on-time record is published
+				// into the skeleton lane (the on-time target), a bridged one into the camera graph's own lane: with the ahead fit the primary source is
+				// the on-time lease (per use, a rebuilt lane is followed) and the camera lane is the bridge fallback that names a bridged record.
+				if (st.demand)
+				{
+					Skeleton::IExternalDemand* onTimeDemand = st.demand;
+					hooks.p7 = [onTimeDemand, host]() { return onTimeDemand->LeaseFor(host, VpSkeleton::kP7CameraFit); };
+					hooks.p7Bridge = st.lane.Source(VpSkeleton::kP7CameraFit);
+				}
+				else
+					hooks.p7 = st.lane.Source(VpSkeleton::kP7CameraFit);
 				st.adapter.reset(new CameraLink::CameraGuidanceAdapter(*st.core, gs, hooks));
 				std::unique_ptr<CameraLink::IGuidanceCountsSource> counts;
 				if (st.gpu)
@@ -709,12 +721,12 @@ namespace Vpv
 				for (uint64_t s = first; s <= latest && latest != 0; ++s)
 				{
 					VpMotion::SeedField sf;   // F2: a frame has a fit input only when its pair has a seed
-					if (engine->SeedFieldOf(s, sf))
+					if (engine->CameraSeedFieldOf(s, sf))
 						st.lane.NoteField(s);
 				}
 				{
 					VpMotion::SeedField sf;
-					if (latest != 0 && !engine->SeedFieldOf(latest, sf))
+					if (latest != 0 && !engine->CameraSeedFieldOf(latest, sf))
 						st.seedProblem = sf.absence == VpMotion::SeedAbsence::Skipped ? CameraLink::kSeedSkippedText : CameraLink::kSeedAbsentText;
 					else if (latest != 0)
 						st.seedProblem.clear();
