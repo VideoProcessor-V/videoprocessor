@@ -539,6 +539,7 @@ if (b.x < size.x && b.y < size.y) {
 
 	pl_hook_res Cache::Run(void* priv, const pl_hook_params* params)
 	{
+		const GpuAttribution::OwnerScope ownerScope("dejudder_cache");
 		return static_cast<Cache*>(priv)->Apply(params);
 	}
 
@@ -576,9 +577,8 @@ if (b.x < size.x && b.y < size.y) {
 		}
 		else
 		{
-			// W23-IR-M4: ensure cache compute pass is attributed when ComputeOnce profiling is enabled.
-			if (::ComputeOnce::Enabled())
-				GpuAttribution::Watch(params->dispatch, "dejudder_cache");
+			// W23-IR-M4: the cache pass is attributed by Cache::Run's OwnerScope (Watch() on params->dispatch would replace
+			// libplacebo's own callback for the rest of the frame).
 			const pl_shader_desc all[2] = { Sampled("src", src), Storage(tex) };
 			if (!Compute(params->dispatch, "VideoProcessor de-judder: cache A at PRE_OUTPUT", nullptr,
 				COPY_BODY, all, 2, nullptr, 0, w, h))

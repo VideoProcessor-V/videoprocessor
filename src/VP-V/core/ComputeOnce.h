@@ -181,6 +181,14 @@ namespace ComputeOnce
 		uint64_t calls = 0;
 		std::vector<Caller> callers;
 	};
+	// Frames walked again after a reset, per site (the look-ahead re-walk): visible, so the recompute is never silent.
+	struct ReWalkRow
+	{
+		std::string site;
+		uint64_t eras = 0;       // resets that were followed by at least one re-walked frame
+		uint64_t frames = 0;     // re-walked frames, all eras
+		std::string lastCause;
+	};
 
 	namespace detail
 	{
@@ -209,7 +217,9 @@ namespace ComputeOnce
 	class Registry
 	{
 	public:
-		void Note(const std::string& unit, const std::string& variant, int64_t seq, const Caller& caller)
+		// `era` (default 0 = none): a cell noted again in a DIFFERENT era starts fresh (the recompute after an invalidation is not
+		// a second consumer); a second note in the SAME era stays a duplicate. The row, its counts and callers are unchanged.
+		void Note(const std::string& unit, const std::string& variant, int64_t seq, const Caller& caller, uint64_t era = 0)
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			if (seq < 0) {
@@ -237,6 +247,11 @@ namespace ComputeOnce
 			++row.calls;
 			detail::AddCaller(row.callers, caller);
 			Cell& cell = cells_[CellKey(rk, seq)];
+			if (cell.era != era)
+			{
+				cell.era = era;
+				cell.calls = 0;
+			}
 			if (++cell.calls == 1) {
 				++row.frames;
 				cell.first = caller;
@@ -268,9 +283,28 @@ namespace ComputeOnce
 				out.push_back(kv.second);
 			return out;
 		}
+		void NoteReWalk(const std::string& site, const char* cause, bool newEra)
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			ReWalkRow& r = reWalks_[site];
+			r.site = site;
+			if (newEra)
+				++r.eras;
+			++r.frames;
+			r.lastCause = cause ? cause : "";
+		}
+		std::vector<ReWalkRow> ReWalks() const
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			std::vector<ReWalkRow> out;
+			for (const auto& kv : reWalks_)
+				out.push_back(kv.second);
+			return out;
+		}
 		void Reset()
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
+			reWalks_.clear();
 			rows_.clear();
 			cells_.clear();
 			rowNewest_.clear();
@@ -289,6 +323,7 @@ namespace ComputeOnce
 		struct Cell
 		{
 			uint32_t calls = 0;
+			uint64_t era = 0;
 			Caller first;
 		};
 		void Prune()
@@ -306,6 +341,7 @@ namespace ComputeOnce
 		std::map<CellKey, Cell> cells_;
 		std::map<RowKey, int64_t> rowNewest_;
 		std::map<std::string, GapRow> gaps_;
+		std::map<std::string, ReWalkRow> reWalks_;
 		int64_t newest_ = -1;
 	};
 
@@ -318,7 +354,8 @@ namespace ComputeOnce
 
 	// ---- the entry-point calls (only reached when Enabled()) ---------------------------------------------------------
 	// Kept out of line: inlined, its std::string temporaries give every caller a frame, a security cookie and spills even when off.
-	__declspec(noinline) inline void Note(const char* unit, int64_t seq, uint64_t variant, const char* privateSite, const void* returnAddress)
+	__declspec(noinline) inline void Note(const char* unit, int64_t seq, uint64_t variant, const char* privateSite, const void* returnAddress,
+		uint64_t era = 0)
 	{
 		if (!Enabled()) return;
 		Caller c;
@@ -327,7 +364,12 @@ namespace ComputeOnce
 		c.context = t.context;
 		c.contextId = t.contextId;
 		const std::string v = privateSite ? std::string("private:") + privateSite : detail::HexVariant(variant);
-		Global().Note(unit ? unit : "?", v, seq, c);
+		Global().Note(unit ? unit : "?", v, seq, c, era);
+	}
+	inline void NoteReWalk(const char* site, const char* cause, bool newEra)
+	{
+		if (Enabled())
+			Global().NoteReWalk(site ? site : "?", cause, newEra);
 	}
 	inline int64_t CurrentSeq() { return Current().seq; }
 }
@@ -340,3 +382,6 @@ namespace ComputeOnce
 	do { if (::ComputeOnce::Enabled()) ::ComputeOnce::Note((unit), ::ComputeOnce::CurrentSeq(), 0, (site), _ReturnAddress()); } while (0)
 #define VPV_COMPUTE_ONCE_PRIVATE_AT(unit, seq, site) \
 	do { if (::ComputeOnce::Enabled()) ::ComputeOnce::Note((unit), static_cast<int64_t>(seq), 0, (site), _ReturnAddress()); } while (0)
+// As above, plus the era of the cell: a re-read after an invalidation (a new era) starts a fresh cell, a second read in the same era is a duplicate.
+#define VPV_COMPUTE_ONCE_PRIVATE_AT_ERA(unit, seq, site, era) \
+	do { if (::ComputeOnce::Enabled()) ::ComputeOnce::Note((unit), static_cast<int64_t>(seq), 0, (site), _ReturnAddress(), (era)); } while (0)

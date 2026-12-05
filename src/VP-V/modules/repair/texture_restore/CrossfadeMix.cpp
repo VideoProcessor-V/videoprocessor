@@ -1,5 +1,6 @@
 #include <pch.h>
 #include <VP-V/modules/repair/texture_restore/CrossfadeMix.h>
+#include <VP-V/core/GpuAttribution.h>
 
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/custom.h>
@@ -130,6 +131,7 @@ color.rgb = cf_from_at(gl_FragCoord.xy) * (1.0 - cf_weight) + color.rgb * cf_wei
 	// the stage is left as it was (the scratch target's output is never shown).
 	pl_hook_res Mixer::RunCapture(void* priv, const pl_hook_params* params)
 	{
+		const GpuAttribution::OwnerScope ownerScope("crossfade_mix");
 		Mixer* self = static_cast<Mixer*>(priv);
 		if (!params->tex)
 			return Failure();
@@ -160,6 +162,7 @@ color.rgb = cf_from_at(gl_FragCoord.xy) * (1.0 - cf_weight) + color.rgb * cf_wei
 	// (the texture form: libplacebo rejects an inline PRE_OUTPUT hook, ExtendedRange.cpp).
 	pl_hook_res Mixer::RunMix(void* priv, const pl_hook_params* params)
 	{
+		const GpuAttribution::OwnerScope ownerScope("crossfade_mix");
 		Mixer* self = static_cast<Mixer*>(priv);
 		if (!params->tex)
 			return Failure();

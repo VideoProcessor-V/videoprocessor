@@ -5,8 +5,13 @@
 // COMPUTE-ONCE detector 3 (refs/129 addendum 2026-11-13; interface D:\codex\vp-handover\lead7\iface-L-DET.md section 2):
 // every GPU pass is attributed to an owning product. A pass is a list of steps (libplacebo's pl_shader_info::steps: the
 // friendly names of its operations; a VP pass names its own). Each step is matched against the rule table (substring,
-// case-sensitive, first rule wins); a step no rule matches takes the dispatch's default owner (GpuAttributionPl.h Watch),
-// and with no default owner it is UNATTRIBUTED: hidden work, listed with the pass's GPU time.
+// case-sensitive, first rule wins). Precedence when the pass has a default owner (a Watch()ed dispatch, or an OwnerScope
+// around a VP render hook): PrivateCopy rules (seed and lane) and lane AddRule Owner rows still match first, but the SEED
+// Owner rows (libplacebo's own step names and the render-hook labels) do NOT override the default owner; the pass goes to
+// it. Without a default owner the seed Owner rows apply as before. A step no rule matches takes the default owner, and with
+// no default owner it is UNATTRIBUTED: hidden work, listed with the pass's GPU time. The one exception is libplacebo's
+// "(unknown shader)" description of a 0-step pass: with no rule, no default owner and no scope it is charged to the visible
+// row pathway:libplacebo_undescribed (and counted), not to the alarm list.
 // Kind::PrivateCopy marks a step that recomputes a shared unit (a hidden copy), listed under that unit.
 //
 // Fed only while ComputeOnce::Enabled() (the PassTimerHook info_callback inside pl_render_image and the pl_dispatch
@@ -30,6 +35,7 @@ namespace GpuAttribution
 		std::string owner;     // a ProductCatalog token, or "pathway:<name>"
 		Kind kind = Kind::Owner;
 		std::string unit;      // PrivateCopy: the shared unit recomputed (a bare "U<n>" id)
+		bool seed = false;     // a SeedRules() row: an Owner seed row never overrides a pass's default owner
 		mutable uint64_t hits = 0;   // passes charged by this rule (the report's non-vacuity rows; under the registry mutex)
 	};
 
@@ -43,20 +49,21 @@ namespace GpuAttribution
 			"colorspace conversion", "dithering", "error diffusion", "debanding", "deinterlacing", "frame mixing", "merging planes",
 			"overlay", "draw border", "peak detection", "film grain", "ICC 3DLUT", "custom 1DLUT", "custom 3DLUT", "distortion",
 			"cone distortion", "reshaping", "feature extraction", "blur downscale pass", "blur upscale pass", "oversample",
-			"bicubic", "bilinear", "nearest", "hermite", "gaussian",
-			"(unknown shader)" }; // libplacebo-388 pl_shader_finalize fallback for internal pl_render_image passes with 0 sh_describe steps
+			"bicubic", "bilinear", "nearest", "hermite", "gaussian" };
 		std::vector<Rule> rules;
 		for (const char* p : kPathway)
 		{
 			Rule r;
 			r.pattern = p;
 			r.owner = "pathway:libplacebo_render";
+			r.seed = true;
 			rules.push_back(r);
 		}
 		// VP render-pass hooks inside pl_render_image (PassTimerHook has no per-hook defaultOwner)
 		// and stage-level VP passes sharing the entrance dispatch (W23-IR-M4).
 		// Note: kPrivate rules are inserted AFTER kOwned at rules.begin(), so private-copy rules
-		// always retain strictly higher priority than kOwned.
+		// always retain strictly higher priority than kOwned. Owners of watched dispatches keep their Watch() names:
+		// the labels of those dispatches (capture, readback copy, interpolator) have no rows here (B-P4).
 		static const char* const kOwned[][2] = {
 			{ "VP extended range:", "extended_range" }, { "VP crossfade:", "crossfade_mix" },
 			{ "VP Dolby-style DV curve", "dv_display_mapping" },
@@ -70,15 +77,11 @@ namespace GpuAttribution
 			{ "VideoProcessor Nonlinear Stretch", "nls" },
 			{ "VideoProcessor NLS+", "nls" },
 			{ "VideoProcessor debug output stamp", "debug_frame_stamp" },
-			{ "VideoProcessor native readback copy", "native_readback" },
 			{ "VideoProcessor source resolution tiles", "source_resolution" },
 			{ "VideoProcessor adaptive ", "adaptive_scaling" },
 			{ "VideoProcessor chroma upscale", "chroma_cfl" },
 			{ "VideoProcessor basic chroma upscale", "basic_chroma" },
 			{ "VideoProcessor 4K route:", "route_4k" },
-			{ "VideoProcessor re-base:", "source_rebase" },
-			{ "VideoProcessor interpolator:", "dejudder_interp" },
-			{ "VideoProcessor capture:", "gpu_capture_unpack" },
 			{ "VideoProcessor de-judder: cache A", "dejudder_cache" },
 			{ "VideoProcessor occlusion mask", "occlusion_mask" },
 			{ "VideoProcessor deband", "deband" },
@@ -89,11 +92,18 @@ namespace GpuAttribution
 			Rule r;
 			r.pattern = p[0];
 			r.owner = p[1];
+			r.seed = true;
 			rules.insert(rules.begin(), r);
 		}
 		// VP passes that recompute a shared unit privately (hidden copies, tools/check_shared_units.py ids).
 		static const char* const kPrivate[][3] = {
 			{ "motion (D1", "dejudder", "U10" },
+			// The own private motion search on the presented OUTPUT picture (OutputDomainSearchGlsl.h, DitherVectorSource step 4
+			// OwnSearch). It measures the output domain, a different signal from U3's source-domain half luma, so all three
+			// passes are U22 (motion_engine_instance). The broad "VideoProcessor sigma-delta" Owner prefix must not shadow them.
+			{ "VideoProcessor sigma-delta: quarter-resolution luma", "temporal_sigma_delta", "U22" },
+			{ "VideoProcessor sigma-delta: coarse (1/16) luma", "temporal_sigma_delta", "U22" },
+			{ "VideoProcessor sigma-delta: block motion search", "temporal_sigma_delta", "U22" },
 			{ "deband: grain split", "deband", "U1" },
 			{ "deband: grain guard", "deband", "U5" },   // VpDebander.cpp GUARD_BODY pass (refs/126 s3: the one REAL U5 site)
 			{ "adaptive downscale: measure", "adaptive_downscale", "U5" },   // MEASURE_BODY flat-pixel energy, also the U4 edge term (refs/126 s4 X5)
@@ -108,6 +118,7 @@ namespace GpuAttribution
 			r.owner = p[1];
 			r.kind = Kind::PrivateCopy;
 			r.unit = p[2];
+			r.seed = true;
 			rules.insert(rules.begin(), r);
 		}
 		return rules;
@@ -120,7 +131,38 @@ namespace GpuAttribution
 			static thread_local const char* unit = nullptr;
 			return unit;
 		}
+		inline const char*& ScopeOwner()
+		{
+			static thread_local const char* owner = nullptr;
+			return owner;
+		}
 	}
+
+	// The owner of the VP C++ render hook running on this thread (a string literal). libplacebo runs the pass callbacks of
+	// pl_render_image synchronously inside pl_dispatch_finish/compute, so the passes a hook dispatches while the scope is open
+	// are charged to it (NoteRenderPass), without touching the renderer's own dispatch callback.
+	class OwnerScope
+	{
+	public:
+		// Off (compute-once disabled): one relaxed flag load, no thread-local access.
+		explicit OwnerScope(const char* owner)
+			: active_(owner != nullptr && ComputeOnce::Enabled())
+			, prev_(active_ ? detail::ScopeOwner() : nullptr)
+		{
+			if (active_)
+				detail::ScopeOwner() = owner;
+		}
+		~OwnerScope()
+		{
+			if (active_)
+				detail::ScopeOwner() = prev_;
+		}
+		OwnerScope(const OwnerScope&) = delete;
+		OwnerScope& operator=(const OwnerScope&) = delete;
+	private:
+		bool active_;
+		const char* prev_;
+	};
 
 	// Scoped thread-local suppression of PrivateCopy charging for a named shared unit (e.g. warm-up pre-compile
 	// of a shader whose pass stays attributed to its owner without being counted as a hidden private copy).
@@ -142,6 +184,10 @@ namespace GpuAttribution
 	private:
 		const char* prev_;
 	};
+
+	// libplacebo-388 pl_shader_finalize names a pass with no sh_describe step "(unknown shader)".
+	static constexpr const char* kUndescribedDescription = "(unknown shader)";
+	static constexpr const char* kUndescribedOwner = "pathway:libplacebo_undescribed";
 
 	class Registry
 	{
@@ -172,11 +218,17 @@ namespace GpuAttribution
 			{
 				// A pass naming no step: only its description (or nothing) identifies it.
 				const std::string step = description && description[0] ? description : "(unnamed pass)";
-				const Rule* r = Match(step);
+				const Rule* r = Match(step, defaultOwner != nullptr);
 				if (r)
 					Charge(*r, step, description, ns, owner);
 				else if (defaultOwner)
 					owner = defaultOwner;
+				else if (description && std::string(description) == kUndescribedDescription)
+				{
+					owner = kUndescribedOwner;
+					++undescribedPasses_;
+					undescribedNs_ += ns;
+				}
 				else
 				{
 					AddStep(unattributed_, step, std::string(), std::string(), description, ns);
@@ -186,7 +238,7 @@ namespace GpuAttribution
 			for (int i = 0; i < n; ++i)
 			{
 				const std::string step = steps[i] ? steps[i] : "";
-				const Rule* r = Match(step);
+				const Rule* r = Match(step, defaultOwner != nullptr);
 				if (r)
 					Charge(*r, step, description, ns, owner);
 				else if (defaultOwner)
@@ -239,6 +291,14 @@ namespace GpuAttribution
 			std::lock_guard<std::mutex> lock(mutex_);
 			return passes_;
 		}
+		uint64_t UndescribedPasses() const {
+			std::lock_guard<std::mutex> lock(mutex_);
+			return undescribedPasses_;
+		}
+		uint64_t UndescribedNs() const {
+			std::lock_guard<std::mutex> lock(mutex_);
+			return undescribedNs_;
+		}
 		uint64_t UnattributedPasses() const {
 			std::lock_guard<std::mutex> lock(mutex_);
 			return unattributedPasses_;
@@ -261,7 +321,7 @@ namespace GpuAttribution
 			owners_.clear();
 			unattributed_.clear();
 			private_.clear();
-			passes_ = unattributedPasses_ = frames_ = 0;
+			passes_ = unattributedPasses_ = undescribedPasses_ = undescribedNs_ = frames_ = 0;
 			for (const Rule& r : rules_)
 				r.hits = 0;
 		}
@@ -274,11 +334,16 @@ namespace GpuAttribution
 				out.push_back(kv.second);
 			return out;
 		}
-		const Rule* Match(const std::string& step) const
+		// A seed Owner row is skipped when the pass has a default owner (the default owner wins over it, B-P1).
+		const Rule* Match(const std::string& step, bool hasDefaultOwner) const
 		{
 			for (const Rule& r : rules_)
+			{
+				if (hasDefaultOwner && r.seed && r.kind == Kind::Owner)
+					continue;
 				if (!r.pattern.empty() && step.find(r.pattern) != std::string::npos)
 					return &r;
+			}
 			return nullptr;
 		}
 		void Charge(const Rule& r, const std::string& step, const char* description, uint64_t ns, std::string& owner)
@@ -315,7 +380,7 @@ namespace GpuAttribution
 		std::map<std::string, OwnerRow> owners_;
 		std::map<std::string, StepRow> unattributed_;
 		std::map<std::string, StepRow> private_;
-		uint64_t passes_ = 0, unattributedPasses_ = 0, frames_ = 0;
+		uint64_t passes_ = 0, unattributedPasses_ = 0, undescribedPasses_ = 0, undescribedNs_ = 0, frames_ = 0;
 	};
 
 	namespace detail
