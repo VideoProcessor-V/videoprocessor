@@ -23,7 +23,7 @@ Verifies:
      methods (Vpv::Renderer::*) and generic VP-V classes pass cleanly.
   9. Lexer hygiene: comments, block comments, strings, C++11 raw strings, and
      digit separators never forge statements or violations.
- 10. OVERLONG-SEAM-LINE exact 180-char boundary, comment/log-string exemptions,
+ 10. OVERLONG-SEAM-LINE exact 160-char boundary (rule 13), comment/log-string exemptions,
      and code-stuffed log call rejection.
  11. End-to-end git repo CLI: clean Stage-C seam + XML <Import> + regraft-landed.json
      + exact budget passes --enforce (exit 0); budget overrun exits 1; --base
@@ -361,17 +361,24 @@ class StatementCounterUnitTests(unittest.TestCase):
         self.assertEqual(res["exec_stmts"], 3)
 
     def test_09_overlong_seam_line_boundary_and_exemptions(self):
-        # Exactly 180 chars of code -> PASS
-        pad_180 = "    VpvHostAccess::Call(" + "a" * (180 - len("    VpvHostAccess::Call();")) + ");"
-        self.assertEqual(len(pad_180), 180)
-        res_180 = gate.analyze_cpp_text("void f() {\n" + pad_180 + "\n}\n", "Bill.cpp", target_lines={2})
-        self.assertEqual(res_180["violations"], [])
+        # SW-TOOLS T-23: the bar is OPERATING-RULES rule 13's "line packing: > 160 chars" (was 180, which let a
+        # 161..180-char seam line through the gate that rule 13 forbids).
+        # Exactly 160 chars of code -> PASS
+        pad_160 = "    VpvHostAccess::Call(" + "a" * (160 - len("    VpvHostAccess::Call();")) + ");"
+        self.assertEqual(len(pad_160), 160)
+        res_160 = gate.analyze_cpp_text("void f() {\n" + pad_160 + "\n}\n", "Bill.cpp", target_lines={2})
+        self.assertEqual(res_160["violations"], [])
 
-        # 181 chars of code -> FAIL OVERLONG-SEAM-LINE
-        pad_181 = "    VpvHostAccess::Call(" + "a" * (181 - len("    VpvHostAccess::Call();")) + ");"
-        self.assertEqual(len(pad_181), 181)
-        res_181 = gate.analyze_cpp_text("void f() {\n" + pad_181 + "\n}\n", "Bill.cpp", target_lines={2})
-        self.assertEqual([v["gate"] for v in res_181["violations"]], ["OVERLONG-SEAM-LINE"])
+        # 161 chars of code -> FAIL OVERLONG-SEAM-LINE
+        pad_161 = "    VpvHostAccess::Call(" + "a" * (161 - len("    VpvHostAccess::Call();")) + ");"
+        self.assertEqual(len(pad_161), 161)
+        res_161 = gate.analyze_cpp_text("void f() {\n" + pad_161 + "\n}\n", "Bill.cpp", target_lines={2})
+        self.assertEqual([v["gate"] for v in res_161["violations"]], ["OVERLONG-SEAM-LINE"])
+
+        # The old bar's band (161..180) fails too.
+        pad_180 = "    VpvHostAccess::Call(" + "a" * (180 - len("    VpvHostAccess::Call();")) + ");"
+        res_180 = gate.analyze_cpp_text("void f() {\n" + pad_180 + "\n}\n", "Bill.cpp", target_lines={2})
+        self.assertEqual([v["gate"] for v in res_180["violations"]], ["OVERLONG-SEAM-LINE"])
 
         # >180 char pure comment line -> EXEMPT
         long_comment = "    // " + "x" * 220
@@ -1295,6 +1302,53 @@ class StatementCounterUnitTests(unittest.TestCase):
         ):
             res_5 = gate.analyze_cpp_text(bad_5, "Bill.cpp", target_lines={2})
             self.assertIn("COMMA-OR-TERNARY-STUFFING", [v["gate"] for v in res_5["violations"]], bad_5)
+
+
+class RealTreeHookLinesWithinTheRuleBar(unittest.TestCase):
+    """SW-TOOLS T-23 + L-3 on the real tree. Rule 13 counts a line over 160 characters as line packing, comment included
+    (the checker's own OVERLONG-SEAM-LINE measures the code without its trailing comment, so it cannot see this).
+    VideoProcessorApp.cpp:1394 at e25669215 is a 169-character VPV-HOOK line (157 of code + " // VPV-HOOK"); it is wrapped
+    over lines of <= 160 characters, keeping the marker on the statement."""
+
+    BAR = 160   # OPERATING-RULES rule 13: "no line packing (> 160 chars ...)"
+    ROOT = os.path.dirname(HERE)
+    APP = os.path.join(ROOT, "src", "VideoProcessor-GUI", "VideoProcessorApp.cpp")
+
+    def bill_sources(self):
+        vpv = os.path.join(self.ROOT, "src", "VP-V")
+        for base, dirs, files in os.walk(os.path.join(self.ROOT, "src")):
+            dirs[:] = [d for d in dirs if d not in ("x64", "Debug", "Release", ".vs") and os.path.join(base, d) != vpv]
+            for name in files:
+                if name.endswith((".cpp", ".h", ".hpp", ".inl")):
+                    yield os.path.join(base, name)
+
+    def test_every_vpv_hook_line_in_bill_files_is_within_the_bar(self):
+        over = []
+        for path in self.bill_sources():
+            with open(path, encoding="utf-8-sig", errors="replace") as fh:
+                for no, line in enumerate(fh, 1):
+                    text = line.rstrip("\r\n")
+                    if "VPV-HOOK" in text and len(text) > self.BAR:
+                        over.append("%s:%d (%d chars)" % (os.path.relpath(path, self.ROOT), no, len(text)))
+        self.assertEqual(over, [])
+
+    def test_the_wrapped_crash_state_hook_keeps_its_marker_and_statement(self):
+        with open(self.APP, encoding="utf-8-sig") as fh:
+            text = fh.read()
+        start = text.find("const CrashState::ScopedSession crashState(")
+        self.assertGreaterEqual(start, 0, "the crash-state hook statement is gone")
+        line_start = text.rfind("\n", 0, start) + 1
+        end = text.find(";", start)
+        line_end = text.find("\n", end)
+        span = text[line_start:line_end].split("\n")
+        self.assertTrue(any("// VPV-HOOK" in line for line in span), span)
+        for line in span:
+            self.assertLessEqual(len(line.rstrip("\r")), self.BAR, line)
+        # The statement itself is unchanged apart from line breaks and indentation.
+        code = " ".join(part.split("//")[0].strip() for part in span)
+        self.assertEqual(" ".join(code.replace("( ", "(").split()),
+                         "const CrashState::ScopedSession crashState(!cpuCheckRequested && !avx2ProbeRequested, VERSION_DESCRIBE, "
+                         "VERSION_BRANCH, VERSION_URL, VERSION_DIRTY != 0);")
 
 
 class StatementGateEndToEndGitTests(unittest.TestCase):
