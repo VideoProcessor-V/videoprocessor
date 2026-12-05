@@ -184,6 +184,95 @@ namespace
 		return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
 	}
 
+	// R5-M1: source text of RequireStallFreeLatencyWindow (VirtualHdmiSoakCommon.h), split into the signature (from the
+	// function name to the opening brace) and the body (between the braces). Empty strings when not found.
+	struct StallFreeWindowSource
+	{
+		std::string signature;
+		std::string body;
+	};
+
+	StallFreeWindowSource ExtractStallFreeWindowSource(const std::string& text)
+	{
+		StallFreeWindowSource out;
+		const size_t name = text.find("& RequireStallFreeLatencyWindow(");
+		if (name == std::string::npos)
+			return out;
+		const size_t lineStart = text.rfind('\n', name);
+		const size_t open = text.find('{', name);
+		if (open == std::string::npos)
+			return out;
+		size_t depth = 0;
+		for (size_t i = open; i < text.size(); ++i)
+		{
+			if (text[i] == '{')
+				++depth;
+			else if (text[i] == '}' && --depth == 0u)
+			{
+				out.signature = text.substr(lineStart == std::string::npos ? 0u : lineStart + 1u, open - lineStart);
+				out.body = text.substr(open + 1u, i - open - 1u);
+				break;
+			}
+		}
+		return out;
+	}
+
+	size_t CountOccurrences(const std::string& text, const std::string& token)
+	{
+		size_t n = 0;
+		for (size_t at = text.find(token); at != std::string::npos; at = text.find(token, at + token.size()))
+			++n;
+		return n;
+	}
+
+	// Returns why the helper could filter, return a subset, or let a non-pass verdict through ("" = sound). The rule:
+	// - signature takes the window by const reference and returns a const reference (so it can only hand back the
+	//   caller's own vector, never a filtered copy);
+	// - the verdict comes from EvaluateLatencyWindow over exactly `samples`;
+	// - an unconditional Assert::IsTrue(v.Passed(), ...) statement, before the single return;
+	// - the only return is `return samples;`;
+	// - no nested block, loop or filtering/copying construct in the body.
+	std::string StallFreeWindowDefect(const StallFreeWindowSource& src)
+	{
+		if (src.signature.empty() || src.body.empty())
+			return "RequireStallFreeLatencyWindow not found";
+		if (src.signature.find("inline const std::vector<LatencySample>& RequireStallFreeLatencyWindow(") == std::string::npos)
+			return "must return the caller's window by const reference";
+		if (src.signature.find("(const std::vector<LatencySample>& samples,") == std::string::npos)
+			return "must take the window by const reference as `samples`";
+		const std::string& b = src.body;
+		if (b.find("const SoakInvariants::LatencyGaugeVerdict v =") == std::string::npos ||
+			b.find("SoakInvariants::EvaluateLatencyWindow(samples, spec, legName,") == std::string::npos)
+			return "verdict v must come from EvaluateLatencyWindow over samples";
+		const std::string assertCall = "Assert::IsTrue(v.Passed(),";
+		if (CountOccurrences(b, assertCall) != 1u)
+			return "exactly one Assert::IsTrue(v.Passed(), ...) required";
+		if (CountOccurrences(b, "return") != 1u || CountOccurrences(b, "return samples;") != 1u)
+			return "the only return must be `return samples;`";
+		const size_t assertAt = b.find(assertCall);
+		if (assertAt > b.find("return samples;"))
+			return "the Assert must precede the return";
+		// The Assert must be its own statement: the previous non-blank text must end a statement (';').
+		const size_t prev = b.find_last_not_of(" \t\r\n", assertAt == 0u ? 0u : assertAt - 1u);
+		if (assertAt == 0u || prev == std::string::npos || b[prev] != ';')
+			return "the Assert must be unconditional (its own statement)";
+		for (const char* banned : { "{", "for (", "while (", "push_back", "erase", "remove_if", "copy_if", "Fresh", "std::vector<",
+			"else", "?", "try", "catch", "goto" })
+		{
+			if (b.find(banned) != std::string::npos)
+				return std::string("forbidden construct in the body: ") + banned;
+		}
+		return std::string();
+	}
+
+	std::string ReplaceOnce(std::string text, const std::string& from, const std::string& to)
+	{
+		const size_t at = text.find(from);
+		if (at != std::string::npos)
+			text.replace(at, from.size(), to);
+		return text;
+	}
+
 	bool LatencyMessageContains(const std::string& haystack, const char* needle)
 	{
 		return haystack.find(needle) != std::string::npos;
@@ -1443,6 +1532,48 @@ namespace VideoProcessorTest
 			Assert::IsTrue(allSources.find("FreshLatencyGaugeSamples") == std::string::npos, L"stale filter must not be used");
 			for (const std::string& name : windowNames)
 				Assert::IsTrue(allSources.find(name) != std::string::npos, LatencyWide(name + " is not used by any soak phase").c_str());
+		}
+
+		// R5-M1: pins the BODY of SoakCommon::RequireStallFreeLatencyWindow. A source rule, not a call: the helper lives in
+		// VirtualHdmiSoakCommon.h (renderer/Logger dependencies, compiled into the GPU soak TU) and its failure path is a
+		// CppUnitTest Assert, which records the failure in the framework before unwinding, so a CPU test cannot catch it
+		// and still pass. The const-reference signature plus `return samples;` is the source form of "returns the caller's
+		// own object". Negative controls: each forbidden edit applied to the REAL body text must be rejected.
+		TEST_METHOD(StallFreeLatencyWindowBodyAssertsAndNeverFilters)
+		{
+			const StallFreeWindowSource real = ExtractStallFreeWindowSource(ReadHarnessSource("VirtualHdmiSoakCommon.h"));
+			Assert::IsFalse(real.body.empty(), L"RequireStallFreeLatencyWindow body not found in VirtualHdmiSoakCommon.h");
+			const std::string defect = StallFreeWindowDefect(real);
+			Assert::IsTrue(defect.empty(), LatencyWide("RequireStallFreeLatencyWindow: " + defect + "\nbody:" + real.body).c_str());
+
+			const std::string assertStmt = "Assert::IsTrue(v.Passed(), WideOf(v.message).c_str());";
+			Assert::IsTrue(real.body.find(assertStmt) != std::string::npos, L"premise: mutations below edit the real Assert");
+			struct Mutation { const char* what; StallFreeWindowSource src; };
+			const std::vector<Mutation> mutations = {
+				{ "log only, Assert removed", { real.signature, ReplaceOnce(real.body, assertStmt, "") } },
+				{ "Assert skipped on a stall", { real.signature, ReplaceOnce(real.body, assertStmt,
+					"if (v.kind != SoakInvariants::LatencyGaugeVerdictKind::Stall)\n\t\t\t" + assertStmt) } },
+				{ "Assert weakened", { real.signature, ReplaceOnce(real.body, "Assert::IsTrue(v.Passed(),",
+					"Assert::IsTrue(v.Passed() || v.freshCount > 0u,") } },
+				{ "returns a filtered subset", { real.signature, ReplaceOnce(real.body, "return samples;",
+					"return SoakInvariants::FreshLatencyGaugeSamples(samples);") } },
+				{ "filters before returning", { real.signature, ReplaceOnce(real.body, "return samples;",
+					"static std::vector<LatencySample> kept;\n\t\tfor (const LatencySample& s : samples)\n\t\t\tif (s.fresh)\n"
+					"\t\t\t\tkept.push_back(s);\n\t\treturn kept;") } },
+				{ "early return before the Assert", { real.signature, ReplaceOnce(real.body, assertStmt,
+					"if (v.kind == SoakInvariants::LatencyGaugeVerdictKind::Stall)\n\t\t\treturn samples;\n\t\t" + assertStmt) } },
+				{ "verdict over another window", { real.signature, ReplaceOnce(real.body, "EvaluateLatencyWindow(samples,",
+					"EvaluateLatencyWindow(std::vector<LatencySample>{},") } },
+				{ "returns by value", { ReplaceOnce(real.signature, "inline const std::vector<LatencySample>& Require",
+					"inline std::vector<LatencySample> Require"), real.body } },
+			};
+			for (const Mutation& m : mutations)
+			{
+				Assert::IsTrue(m.src.body != real.body || m.src.signature != real.signature,
+					LatencyWide(std::string("mutation did not apply: ") + m.what).c_str());
+				Assert::IsFalse(StallFreeWindowDefect(m.src).empty(),
+					LatencyWide(std::string("negative control accepted: ") + m.what).c_str());
+			}
 		}
 	};
 }
