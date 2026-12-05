@@ -4,6 +4,7 @@
 #include "VpvRenderingProfileSections.h"
 #include "VpvConfigFormApi.h"
 #include <DisplayRuleExpression.h>
+#include <VP-V/modules/output/dither/TemporalDitherDefault.h>
 
 #include <QAction>
 #include <QBoxLayout>
@@ -1973,7 +1974,7 @@ namespace Vpv
         form = addCollapsibleSection(QStringLiteral("temporalDither"), QStringLiteral("Temporal dither"),
             // audit 2026-10-16: VP's temporal choice loads the sigma-delta itself.
             QStringLiteral("Which dither runs, and how VP's motion-aware dither (sigma-delta) uses the de-judder's motion. "
-                "Choosing VP's dither loads it whatever the shader list says. ") +
+                "Auto (the VP-V default) and VP's own choice load it whatever the shader list says. ") +
             QString::fromLatin1(kGpuCostLegend), false);
         // Owner 2026-10-16: the dither as one choice - Off, libplacebo's, or VP's temporal sigma-delta
         // (mutually exclusive buttons; the drop-down holds the value). Not set: as before, the shader
@@ -1981,7 +1982,7 @@ namespace Vpv
         auto* temporalDither = addChoice(QStringLiteral("Dither"), QStringLiteral("temporal_dither"),
             { QStringLiteral("auto"), QStringLiteral("off"), QStringLiteral("libplacebo"), QStringLiteral("sigma_delta") });
         // One "Not set" (the unspecified item); an explicit auto is Auto (audit 2026-10-17).
-        temporalDither->setItemText(temporalDither->findData(QStringLiteral("auto")), QStringLiteral("Auto (the shader list decides)"));
+        temporalDither->setItemText(temporalDither->findData(QStringLiteral("auto")), QStringLiteral("Auto (VP-V default: VP's sigma-delta)"));
         temporalDither->setItemText(temporalDither->findData(QStringLiteral("off")), QStringLiteral("Off"));
         temporalDither->setItemText(temporalDither->findData(QStringLiteral("libplacebo")), QStringLiteral("libplacebo"));
         temporalDither->setItemText(temporalDither->findData(QStringLiteral("sigma_delta")), QStringLiteral("VP's motion-aware dither (sigma-delta)"));   // audit 2026-10-16
@@ -1994,8 +1995,10 @@ namespace Vpv
             auto* group = new QButtonGroup(ditherButtons);
             group->setExclusive(true);
             struct Choice { const char* value; const char* label; const char* tip; };
-            static const Choice choices[] = {
-                { "auto", "Auto", "As before: the shader list and the Dithering setting decide." },
+            static const std::string autoNote = std::string("VP's temporal sigma-delta runs (") +
+                TemporalDitherDefault::kReason + "). Choose libplacebo for libplacebo's dither.";
+            const Choice choices[] = {
+                { "auto", "Auto", autoNote.c_str() },
                 { "off", "Off", "No dither at all (libplacebo's off, the sigma-delta not loaded)." },
                 { "libplacebo", "libplacebo", "libplacebo's own dither, with the Dithering method on the Processing section "
                     "(Auto = blue noise; Off there = none). The sigma-delta is left out even if the shader list selects it." },
@@ -2044,7 +2047,7 @@ namespace Vpv
                         set = true;
                     }
                 const bool autoMode = !set || v == QStringLiteral("auto");
-                note->setText(autoMode ? QStringLiteral("Auto: the shader list and the Dithering setting decide (as before).") : QString());
+                note->setText(autoMode ? QString::fromStdString(autoNote) : QString());
                 note->setVisible(autoMode);
                 markChoiceButtons(temporalDither, QList<QRadioButton*>(radios.begin(), radios.end()), unset);
             };
