@@ -7,6 +7,7 @@
 // VP-V state and .inl bodies compile inside src/VP-V/host/VpvHostImpl.cpp.
 
 #include <VP-V/host/VpvHostBridge.h>
+#include <VP-V/host/VpvAnalyzeScene.h>
 
 #include <locale>
 #include <ostream>
@@ -26,12 +27,6 @@ namespace
 		return VpvHostAccess::IsRendererOriginalPathway(r);
 	}
 
-	template<class HostImpl>
-	inline bool OriginalPathwayOf(const HostImpl& h) noexcept
-	{
-		return VpvHostAccess::IsOriginalPathway(static_cast<const void*>(&h));
-	}
-
 	double MonitorDisplayConfigHzFromLvr(HWND window)
 	{
 		const std::wstring device = DisplayDeviceNameForWindow(window);
@@ -48,16 +43,6 @@ namespace
 			return 0.0;
 		}
 		return ExtractDisplayConfigRefreshHz(paths[match], modes.data(), modeCount);
-	}
-
-	// Original pathway: apply a pending detector-reset sentinel, then hand the frame to Bill's own
-	// scene-detector lines (always false: the caller's Bill block runs).
-	template<class HostImpl>
-	inline bool SceneSentinelResetThenBill(HostImpl& h, uint64_t sceneDetectorGeneration)
-	{
-		if (VpvHostAccess::ConsumeSceneDetectorSentinel(static_cast<void*>(&h)))
-			h.sceneDetector.Reset(sceneDetectorGeneration);
-		return false;
 	}
 
 	struct VpvTestSettingsLoadScope
@@ -467,34 +452,6 @@ bool VpvHostAccess::PrepareRawPayload(
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway) return false;
 	return PrepareRawPayload(static_cast<void*>(&h), state, static_cast<const void*>(&convertedPayload), formattedContract);
-}
-
-// VPV-GATED
-template<class HostImpl, class AnalysisSourceT>
-bool VpvHostAccess::AnalyzeScene(
-	HostImpl& h,
-	SceneDetectorResult& out,
-	bool cadenceRepeat,
-	const AnalysisSourceT& analysisSource,
-	// PRECISION-OK 119#1: byte-addressable pointer to 16-bit P010 luma rows (p010RowBytes)
-	const uint8_t* yPixels,
-	int width,
-	int height,
-	size_t p010RowBytes,
-	uint64_t sourceSequence,
-	int64_t timingTimestamp,
-	uint64_t sceneDetectorGeneration,
-	const VideoState& state,
-	bool enabled)
-{
-	const bool originalPathway = OriginalPathwayOf(h);
-	if (originalPathway)
-		return SceneSentinelResetThenBill(h, sceneDetectorGeneration);
-	out = AnalyzeScene(
-		static_cast<void*>(&h), cadenceRepeat, static_cast<const void*>(&analysisSource),
-		yPixels, width, height, p010RowBytes, sourceSequence, timingTimestamp,
-		sceneDetectorGeneration, state, enabled);
-	return true;
 }
 
 // VPV-GATED
