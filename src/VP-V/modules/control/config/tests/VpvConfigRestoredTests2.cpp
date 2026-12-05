@@ -322,7 +322,8 @@ namespace
 		// CFB-LAT: By time from Off starts at the standard delay (DelayBudget::Inputs().budgetMs), not 200 ms.
 		require(latency->value() == static_cast<int>(std::lround(DelayBudget::Inputs().budgetMs)), "By time did not start at the standard delay");
 		saveVpv(dlg);
-		require(sectionBlock(readText(vpv), "[queue.Timed]").contains("target_latency_ms: 200"), "the time target not saved");
+		const QByteArray startSaved = "target_latency_ms: " + QByteArray::number(static_cast<int>(std::lround(DelayBudget::Inputs().budgetMs)));
+		require(sectionBlock(readText(vpv), "[queue.Timed]").contains(startSaved), "the time target (the standard) not saved");
 	}
 
 	void testQueueTargetDelayIsOnTheQueuePage()
@@ -483,6 +484,61 @@ namespace
 		require(selectSection(profiles, QStringLiteral("queue.timed")), "Timed missing");
 		require(delay->value() == 300, "control: an explicit Target delay is not shown");
 		require(readBytes(path) == hostBefore && readBytes(vpv) == vpvBefore, "showing the standard wrote a file");
+	}
+
+	// CFB-LAT (reviewer MEDIUM): a queue on VP's low-latency path sends no delay budget, so with no delay of its own its
+	// Target delay row shows Off (By frames, Bill's Target frames live) - for the Low_Latency name default and for an explicit
+	// low_latency_path: on. A plain variant with no target of its own still shows the inherited standard; the Original
+	// pathway shows Off everywhere with Bill's Target frames live. Fails on blue 602390d22: the low-latency queues show the
+	// standard (QueueFallback gives it to every unset queue). On 953515e85 it fails at the plain variant (shows Off).
+	void testCfbLatLowLatencyQueuesShowTheDelayOff()
+	{
+		const int standard = cfbStandardDelayMs();
+		const QByteArray queues = "[vprenderer.First]\nquality: high\n[queue.Normal]\nqueue_size: 32\ntarget_frames: 5\n"
+			"[queue.Low_Latency]\nqueue_size: 2\n[queue.Fast]\nqueue_size: 2\nlow_latency_path: on\n[queue.Plain]\nqueue_size: 8\n";
+		{
+			QTemporaryDir dir;
+			const QString path = writeSplit(dir, queues);
+			const QString vpv = vpvPathFor(path);
+			const QByteArray hostBefore = readBytes(path);
+			const QByteArray vpvBefore = readBytes(vpv);
+			ConfigEditorWindow window(path, 0, true);
+			QDialog& dlg = openVpv(window);
+			QListWidget* profiles = billQueueProfiles(window);
+			auto* delay = requireControl<QSpinBox>(dlg, QStringLiteral("config.queue.target_latency_ms"));
+			auto* byFrames = requireControl<QRadioButton>(dlg, QStringLiteral("config.queue.target_mode.frames"));
+			auto* target = requireControl<QSpinBox>(window, QStringLiteral("config.queue.target_frames"));
+			for (const char* section : { "queue.low_latency", "queue.fast" })
+			{
+				require(selectSection(profiles, QString::fromLatin1(section)), (std::string(section) + " missing").c_str());
+				require(delay->value() == 0 && delay->text() == QStringLiteral("Off"),
+					("VP-V: the low-latency queue " + std::string(section) + " shows a delay it never sends: " +
+						std::to_string(delay->value())).c_str());
+				require(byFrames->isChecked(), ("VP-V: the low-latency queue " + std::string(section) + " is not shown By frames").c_str());
+				require(target->isEnabled(), ("VP-V: Bill's Target frames greyed on the low-latency queue " + std::string(section)).c_str());
+			}
+			// Control: a plain variant with no target of its own inherits the standard (fails on 953515e85: Off).
+			require(selectSection(profiles, QStringLiteral("queue.plain")), "Plain missing");
+			require(delay->value() == standard,
+				("VP-V: a plain variant does not show the inherited standard: " + std::to_string(delay->value())).c_str());
+			require(readBytes(path) == hostBefore && readBytes(vpv) == vpvBefore, "VP-V: showing the queues wrote a file");
+		}
+		{
+			// Original (passes on every tree): Bill's queue, VP-V's delay off and Off for every queue.
+			QTemporaryDir dir;
+			const QString path = writeSplit(dir, QByteArray("[vpv]\npipeline_original_pathway: on\n") + queues);
+			ConfigEditorWindow window(path, 0, true);
+			QDialog& dlg = openVpv(window);
+			QListWidget* profiles = billQueueProfiles(window);
+			auto* delay = requireControl<QSpinBox>(dlg, QStringLiteral("config.queue.target_latency_ms"));
+			auto* target = requireControl<QSpinBox>(window, QStringLiteral("config.queue.target_frames"));
+			for (const char* section : { "queue.normal", "queue.low_latency", "queue.fast", "queue.plain" })
+			{
+				require(selectSection(profiles, QString::fromLatin1(section)), (std::string(section) + " missing (Original)").c_str());
+				require(!delay->isEnabled() && delay->value() == 0, ("Original: VP-V's Target delay live or set on " + std::string(section)).c_str());
+				require(target->isEnabled(), ("Original: Bill's Target frames greyed on " + std::string(section)).c_str());
+			}
+		}
 	}
 
 	// GUARD (passes on old and new code): on the Original pathway nothing VP-V supplies a fallback and Bill's queue row
@@ -2376,5 +2432,6 @@ int RunVpvRestoredConfigTests(
 	// CFB-LAT (cf-b-spec.md Job 1; not part of the 58 restored tests).
 	failures += run("CFB-LAT: VP-V Target delay shows the standard when unset", testCfbLatVpvTargetDelayShowsTheStandardWhenUnset);
 	failures += run("CFB-LAT: Original queue rows stay Bill's when the delay is unset", testCfbLatOriginalQueueRowsStayBillsWhenUnset);
+	failures += run("CFB-LAT: low-latency queues show the Target delay Off", testCfbLatLowLatencyQueuesShowTheDelayOff);
 	return failures;
 }
