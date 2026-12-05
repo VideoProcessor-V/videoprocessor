@@ -246,6 +246,8 @@ namespace VideoProcessorTest
 				Assert::IsFalse(DejudderExtrasGate::NoEstimateForFrame(estimated, shown), L"the frame shown was estimated");
 				Assert::IsFalse(DejudderExtrasGate::NlsRecoveryRedrew(noNlsRetry, shown), L"no NLS recovery redraw");
 				Assert::IsFalse(DejudderExtrasGate::EpochOver(validity, e), L"plausibility: the epoch form alone sees nothing");
+				Assert::AreEqual(settingsChange, DejudderExtrasGate::SpanStampChanged(validity, estimated, e),
+					L"MOA-9 / MOB-2: the stamp form over (10, 11] sees the settings stamp, and only it");
 				const bool serves = DejudderExtrasGate::PairStillServes(validity, estimated, e, noNlsRetry, shown);
 				if (settingsChange)
 					Assert::IsFalse(serves, L"MOA-9 / MOB-2: a settings stamp in the pair's span holds the extras in the same epoch");
