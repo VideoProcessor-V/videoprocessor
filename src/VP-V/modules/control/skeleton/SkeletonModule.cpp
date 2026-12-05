@@ -1307,7 +1307,7 @@ namespace Vpv
 			{
 				switch (code)
 				{
-				case SceneVetoCode::StoreOff: return "frame-analysis store off (frame_analysis_store=false)";
+				case SceneVetoCode::StoreOff: return "frame-analysis store off (frame_analysis_store=false, no consumer demand)";
 				case SceneVetoCode::MultiRenderer: return "more than one renderer (the scene seam carries no renderer key)";
 				case SceneVetoCode::SeamUnbound: return "scene seam not bound to the skeleton";
 				case SceneVetoCode::On:
@@ -2466,7 +2466,9 @@ namespace Vpv
 					st.faceTapOn = false;
 				}
 				std::atomic_store(&st.face, std::shared_ptr<FaceMask::Producer>());
-				prod->Stop();   // joins the worker before the replacement exists
+				// Retired, not joined: a detector stuck in Open must not stall the render thread. The old owner fill holds its own shared_ptr
+				// (valid until ReplaceOwnerFill below swaps it in this call); the stopped producer answers pending / declines meanwhile.
+				FaceMask::Retire(std::move(prod));
 				prod.reset();
 			}
 			// An open that failed only because the adapter was unknown / not found (LUID unchanged) is retried here, at each reconcile
@@ -2478,7 +2480,7 @@ namespace Vpv
 				FaceMask::DetectorConfig cfg;
 				cfg.backend = FaceMask::Backend::DirectMl;
 				cfg.adapterLuid = luid;
-				prod = std::make_shared<FaceMask::Producer>(cfg, true);
+				prod = std::make_shared<FaceMask::Producer>(cfg, true, faceDetectorFactory_);
 				std::atomic_store(&st.face, prod);
 			}
 			if (!st.faceTapOn)
@@ -2967,6 +2969,14 @@ namespace Vpv
 				lc.dynamicPeakNits = facts.llDynamicPeakNits;
 				light->SetSettings(ls, lc);
 			}
+		}
+
+		VpLaneProducts::LightLevelKernel* SkeletonModule::LightLevelKernelOf(const void* host)
+		{
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
+			if (!st || !st->dispatcher)
+				return nullptr;
+			return static_cast<VpLaneProducts::LightLevelKernel*>(st->dispatcher->KernelOf(VpSkeleton::kP12LightLevel));
 		}
 
 		void SkeletonModule::SetSealObserver(const void* host, SealObserver observer)

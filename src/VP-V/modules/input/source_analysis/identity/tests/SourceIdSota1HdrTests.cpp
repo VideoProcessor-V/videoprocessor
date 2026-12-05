@@ -11,6 +11,7 @@
 //   2. Sota1HighContrastPqAndHlg10BitAnd12BitUpscaledEdgesBeatNaiveAndNativeAbstains
 //   3. Sota1DarkToeClampHighlightCeilingNonFiniteWorkspaceReuseOriginalAndW1BitIdentity
 //   4. Sota1HighContrastNativeHdrPowerProbeSeenAndConfirmsNativeCoded
+//   5. Sota1W1SharedKernelBankAndRobustStatsMatchHandDerivedPins (LS-IN-SIDT2 B17)
 #include "pch.h"
 #include "CppUnitTest.h"
 
@@ -604,7 +605,10 @@ namespace Tests
 				}
 			}
 			Assert::IsTrue(foundHdr, L"ChainEstimator hdrNoise=true must judge exact n=1920 in ChainEvidence");
-			Assert::IsTrue(!foundNaive || evHdr1920 < evNaive1920 - 0.25,
+			// LS-IN-SIDT2 B9: the comparison is unconditional. `!foundNaive || ...` skipped it whenever the naive run stopped reporting
+			// a judged 1920 candidate, so the improvement claim could pass with nothing compared.
+			Assert::IsTrue(foundNaive, L"negative control: the naive code-space run must also judge n ~= 1920 in ChainEvidence");
+			Assert::IsTrue(evHdr1920 < evNaive1920 - 0.25,
 				L"ChainEvidence::Judge evStat on HDR PQ stream must reflect Gauss-Markov linearized WLS improvement over naive code-space descale");
 			Assert::IsTrue(recHdr.measured[0].llr > recNaive.measured[0].llr ||
 				(recHdr.applied[0].state == G::LatchState::Latched && recHdr.applied[0].n == 1920),
@@ -834,6 +838,20 @@ namespace Tests
 			const double perturbed = std::nextafter(vrLive.candidates[0].stat, vrLive.candidates[0].stat + 1.0);
 			Assert::IsFalse(W1DescaleRef::MemEq(vrLive.candidates[0].stat, perturbed),
 				L"negative control: 1-ULP drift must fail W1DescaleRef::MemEq");
+
+			// LS-IN-SIDT2 B16: mutated-verifier control. The whole live-vs-W1 comparison passes on the real pair and FAILS against a
+			// W1 verifier whose arithmetic was changed by one setting (epsCodes doubled: the numerical floor added in quadrature to
+			// every line's rms, so every lineStat / floorCodes moves), on the same input. This shows the comparison detects a real
+			// verifier change, which the 1-ULP control above (MemEq on a hand-made value) cannot.
+			const wchar_t* realMismatch = W1DescaleRef::FirstVerifyMismatch(vrLive, vrW1);
+			Assert::IsTrue(realMismatch == nullptr, realMismatch);
+			C::VerifierSettings mutVs = defVs;
+			mutVs.epsCodes = 2.0 * defVs.epsCodes;
+			W1DescaleRef::DescaleVerifierW1 w1MutVer(mutVs);
+			C::VerifyResult vrMut;
+			Assert::IsTrue(w1MutVer.Evaluate(lsH, candsW1, 2, defOpt, vrMut));
+			Assert::IsTrue(W1DescaleRef::FirstVerifyMismatch(vrLive, vrMut) != nullptr,
+				L"negative control: a verifier with epsCodes doubled must fail the live-vs-W1 comparison");
 		}
 
 		// 4. SOTA1-HIGH-1 regression: high-contrast native HDR10 PQ stream confirms NativeCoded with probeSeen == true
@@ -1062,6 +1080,76 @@ namespace Tests
 				Assert::IsTrue(est.StatusLine().find("native, confident") != std::string::npos);
 				est.Stop();
 			}
+		}
+
+		// 5. LS-IN-SIDT2 B17: W1DescaleRef copies DescaleVerifier / PowerProbe but calls the LIVE KernelBank and RobustStats, so the
+		//    W1 bit-identity checks (test 3, Sota5 test 3) cannot see a drift of that shared code: live and W1 drift together. This
+		//    pins the shared primitives the W1 copy calls to hand-derived IEEE-754 bit patterns (W1DescaleRef::SharedPins, where each
+		//    value is derived), with negative controls showing each pin tells the plausible drift (median rule, summation order,
+		//    tap order) from the real value.
+		TEST_METHOD(Sota1W1SharedKernelBankAndRobustStatsMatchHandDerivedPins)
+		{
+			using namespace Sota1HdrFx;
+			namespace P = W1DescaleRef::SharedPins;
+
+			// KernelBank table and the representative kernels of the W1 coarse scan / baseline.
+			Assert::AreEqual(P::kKernelCountPin, C::kKernelCount);
+			int repCount = 0;
+			const int* reps = C::RepresentativeKernels(repCount);
+			Assert::AreEqual(4, repCount);
+			for (int i = 0; i < 4; ++i)
+				Assert::AreEqual(P::kRepresentativePins[i], reps[i], L"RepresentativeKernels drifted");
+
+			// TapWeights, exact cases (hex).
+			double wBil[2] = {};
+			C::TapWeights(0, 0.25, wBil);
+			for (int s = 0; s < 2; ++s)
+				Assert::AreEqual(P::kBilinearQuarterBits[s], P::Bits(wBil[s]), L"bilinear TapWeights(t = 0.25) drifted");
+			double wCrQ[4] = {};
+			C::TapWeights(1, 0.25, wCrQ);
+			for (int s = 0; s < 4; ++s)
+				Assert::AreEqual(P::kCatmullRomQuarterBits[s], P::Bits(wCrQ[s]), L"bicubic 0/0.5 TapWeights(t = 0.25) drifted");
+			double wCrH[4] = {};
+			C::TapWeights(1, 0.5, wCrH);
+			for (int s = 0; s < 4; ++s)
+				Assert::AreEqual(P::kCatmullRomHalfBits[s], P::Bits(wCrH[s]), L"bicubic 0/0.5 TapWeights(t = 0.5) drifted");
+			// Negative control: the mirrored position t = 0.75 gives the taps in reverse order, which the pin rejects.
+			double wBilMirror[2] = {};
+			C::TapWeights(0, 0.75, wBilMirror);
+			Assert::AreNotEqual(P::kBilinearQuarterBits[0], P::Bits(wBilMirror[0]), L"negative control: tap order is pinned");
+
+			// TapWeights, closed forms (tolerance): lanczos2 (index 4) and spline16 (index 7) at t = 0.5.
+			double wL2[4] = {};
+			C::TapWeights(4, 0.5, wL2);
+			double wS16[4] = {};
+			C::TapWeights(7, 0.5, wS16);
+			for (int s = 0; s < 4; ++s)
+			{
+				Assert::AreEqual(P::kLanczos2Half[s], wL2[s], P::kClosedFormTolerance, L"lanczos2 TapWeights(t = 0.5) left its closed form");
+				Assert::AreEqual(P::kSpline16Half[s], wS16[s], P::kClosedFormTolerance, L"spline16 TapWeights(t = 0.5) left its closed form");
+			}
+
+			// RobustStats medians.
+			const double odd5[5] = { 5.0, 1.0, 4.0, 2.0, 3.0 };
+			const double even4[4] = { 0.5, 7.0, 1.25, 2.0 };
+			Assert::AreEqual(P::kMedianOddBits, P::Bits(RobustStats::MedianOf(odd5, 5)));
+			Assert::AreEqual(P::kMedianEvenBits, P::Bits(RobustStats::MedianOf(even4, 4)), L"MedianOf default rule drifted");
+			// Negative control: the other median rule gives another value, which the even pin rejects.
+			Assert::AreNotEqual(P::kMedianEvenBits, P::Bits(RobustStats::MedianOf(even4, 4, RobustStats::MedianRule::Upper)),
+				L"negative control: the median rule is pinned");
+
+			// RobustStats trimmed means, at the verifier's default trim fraction.
+			const double trimDefault = C::VerifierSettings().trimFraction;
+			Assert::AreEqual(0.2, trimDefault, 0.0, L"fixture: the pins assume the default trimFraction 0.2");
+			const double eight[8] = { 0.5, 7.0, 1.25, -40.0, 3.0, 2.0, 9.0, 1000.0 };
+			Assert::AreEqual(P::kTrimmedMean8Bits, P::Bits(RobustStats::TrimmedMeanOf(eight, 8, trimDefault)), L"TrimmedMeanOf drifted");
+			const double big = 9007199254740992.0;   // 2^53
+			const double orderProbe[4] = { big, 1.0, 1.0, -big };
+			Assert::AreEqual(P::kTrimmedMeanAscendingBits, P::Bits(RobustStats::TrimmedMeanOf(orderProbe, 4, 0.0)),
+				L"TrimmedMeanOf no longer sums in ascending order");
+			// Negative control: the same values summed in descending order give another value, which the pin rejects.
+			const double descending = ((big + 1.0) + 1.0) + -big;
+			Assert::AreNotEqual(P::kTrimmedMeanAscendingBits, P::Bits(descending / 4.0), L"negative control: the summation order is pinned");
 		}
 	};
 }

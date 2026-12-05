@@ -164,6 +164,29 @@ namespace FallbackPlainTextTest
 			Assert::AreEqual(std::string("A processing step was switched off: __unknown_heading_id__"), unknown);
 		}
 
+		// SW-DRIVE R4 MEDIUM: the runtime id LedDriveModule::kRestoreFallbackId
+		// (src/VP-V/modules/drive/led_compensation/LedDriveModule.h) has its own plain sentence.
+		// The literal is used here: that header pulls in the projector driver, LED controller and measurement modules.
+		// Fails on 7e3460057: FallbackPlainText.h has no "LED restore" row, so Sentence() returns "".
+		TEST_METHOD(LedRestoreHasItsOwnSentence)
+		{
+			const std::string id = "LED restore";
+			const std::string expected = "The projector LED could not be returned to its level from before VP started, "
+				"so it was set to the configured LED ceiling";
+			Assert::AreEqual(expected, std::string(FallbackPlainText::Sentence(id)), L"LED restore has its own sentence");
+
+			const std::string reason = "restored to led_ceiling (pre-VP level unknown)";
+			const std::string notice = FallbackNoticeText(id, reason);
+			const std::string unknownPrefix = "A processing step was switched off:";
+			Assert::IsTrue(notice.compare(0, unknownPrefix.size(), unknownPrefix) != 0, L"LED restore fell through to the default");
+			const std::string suffix = " (" + reason + ")";
+			Assert::IsTrue(notice.size() > suffix.size(), L"notice longer than its reason");
+			Assert::IsTrue(notice.compare(notice.size() - suffix.size(), suffix.size(), suffix) == 0, L"reason appended in brackets");
+
+			// Negative control (see also UnknownIdUsesTheDefaultSentence): a near-miss id has no sentence.
+			Assert::AreEqual(std::string(""), std::string(FallbackPlainText::Sentence("LED restored")), L"near-miss id is unmapped");
+		}
+
 		TEST_METHOD(UnknownIdUsesTheDefaultSentence)
 		{
 			// Mandatory negative control: an unregistered sentinel id must fall through to the generic template.

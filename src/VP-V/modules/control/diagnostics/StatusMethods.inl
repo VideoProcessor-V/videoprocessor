@@ -285,20 +285,6 @@ bool VpvHostAccess::RendererState::GetIntentStatus(IntentStatus& status) const
 	status.motion = impl->vpv.motion.intent.intentInterpreter->MotionStatus();
 	auto& ledIntent = impl->vpv.led.intent;
 	std::lock_guard<std::mutex> guard(ledIntent.intentMutex);
-	const double ownerBlack = impl->sdrBlackNits;
-	const double appliedBlack = ledIntent.ambientAppliedBlackNits > 0.0 ?
-		ledIntent.ambientAppliedBlackNits : ownerBlack;
-	AmbientAdapt::FillStatus(
-		ledIntent.ambientSettings,
-		ledIntent.ambientFilter,
-		ownerBlack,
-		appliedBlack,
-		status.ambient);
-	status.ambient.enabled = ledIntent.ambientSettings.enabled;
-	if (status.ambient.enabled && !status.ambient.sensorValid)
-		CopyIntentText(status.ambient.reason, "no room reading (detector off or lost)");
-	else if (status.ambient.enabled && !(ledIntent.ambientSettings.strength > 0.0))
-		CopyIntentText(status.ambient.reason, "strength 0");
 	if (ledIntent.intentBlackPublished != BlackIntentMode::Off)
 	{
 		status.black = ledIntent.blackIntentStatus;
@@ -309,7 +295,7 @@ bool VpvHostAccess::RendererState::GetIntentStatus(IntentStatus& status) const
 		status.display = ledIntent.displayIntentStatus;
 		status.display.enabled = true;
 	}
-	return status.motion.enabled || status.ambient.enabled ||
+	return status.motion.enabled ||
 		status.black.mode != BlackIntentMode::Off || status.display.enabled;
 }
 
@@ -322,7 +308,7 @@ void VpvHostAccess::RendererState::SetAmbientLux(
 		return;
 	auto& ledIntent = impl->vpv.led.intent;
 	std::lock_guard<std::mutex> guard(ledIntent.intentMutex);
-	if (!ledIntent.ambientSettings.enabled && !ledIntent.roomLightFeed)
+	if (!ledIntent.roomLightFeed)
 		return;
 	if (valid && std::isfinite(lux))
 		ledIntent.ambientFilter.AddReading(lux < 0.0 ? 0.0 : lux, nowSeconds);

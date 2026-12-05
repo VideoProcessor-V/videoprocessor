@@ -332,6 +332,14 @@ namespace CustomHookChain
             });
     }
 
+    bool Chain::QuantizerLoaded() const
+    {
+        return std::any_of(entries.begin(), entries.end(), [](const Entry& entry)
+            {
+                return entry.quantizer && entry.hook && !entry.loadFailed && !entry.runtimeFailed;
+            });
+    }
+
     bool Chain::QuantizerParameter(const char* name, double& value) const
     {
         if (!name) return false;

@@ -19,11 +19,11 @@ Delta 13's SDR tone shape and headroom, and the (non-certified) DV trims; first 
 | Key | Section | Type | Range / values | Default | Config placement | Original (Bill) | Fallbacks / status | Tiers |
 |---|---|---|---|---|---|---|---|---|
 | `dv_tone_mapping` | profile ([vprenderer.Default] and matching profiles) | enum | libplacebo, dolby_style | libplacebo | VP-V > Colour > Main > Display mapping | Original pathway sets `libplacebo` (ADR-0019) | Dolby Vision tone mapping: libplacebo's curve, or dolby_style (approximate: a Dolby-style curve from the scene metadata with the trims in ICtCp; not certified) | same on all (not tiered) |
-| `dv_trims` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | on | VP-V > Colour > Main > Display mapping | Original pathway sets `off` (ADR-0019) | VP applies the Dolby Vision L2 trims for the display's peak after libplacebo's tone mapping (shaders\DV trims.glsl; a non-certified reimplementation). status line: DV tone mapping: <why>: bt2390[ + trims] | same on all (not tiered) |
+| `dv_trims` | profile ([vprenderer.Default] and matching profiles) | bool | on, off | on | VP-V > Colour > Main > Display mapping | Original pathway sets `off` (ADR-0019) | VP applies the Dolby Vision L2 trims for the display's peak after libplacebo's tone mapping (shaders\DV trims.glsl; a non-certified reimplementation). status line: DV tone mapping: <why>: <configured curve>[ + trims] | same on all (not tiered) |
 | `sdr_contrast_recovery` | profile ([vprenderer.Default] and matching profiles) | string | auto, off, or a number 0.0 - 2.0 | auto | VP-V > Colour > Advanced > SDR tone shape: values | n/a (VP-only): unchanged by the Original pathway | Contrast recovery used with the SDR tone shape: auto follows the profile's (libplacebo's) value | same on all (not tiered) |
 | `sdr_knee_start` | profile ([vprenderer.Default] and matching profiles) | float | 0.5 - 0.99 | 0.80 | VP-V > Colour > Advanced > SDR tone shape: values | n/a (VP-only): unchanged by the Original pathway | Where the highlight knee starts (share of the encoded range) | same on all (not tiered) |
 | `sdr_knee_strength` | profile ([vprenderer.Default] and matching profiles) | float | 0.0 - 1.0 | 0.5 | VP-V > Colour > Advanced > SDR tone shape: values | n/a (VP-only): unchanged by the Original pathway | How strong the knee is | same on all (not tiered) |
-| `sdr_tone_shape` | profile ([vprenderer.Default] and matching profiles) | enum | off, knee | off | VP-V > Colour > Main > SDR tone shape | Original pathway sets `off` (ADR-0019) | SDR tone shape: a soft highlight knee for SDR sources on a projector (the shape tone-mapped HDR has); creates nothing above the master's white. status line: DV tone mapping: <why>: bt2390[ + trims] | same on all (not tiered) |
+| `sdr_tone_shape` | profile ([vprenderer.Default] and matching profiles) | enum | off, knee | off | VP-V > Colour > Main > SDR tone shape | Original pathway sets `off` (ADR-0019) | SDR tone shape: a soft highlight knee for SDR sources on a projector (the shape tone-mapped HDR has); creates nothing above the master's white. status line: DV tone mapping: <why>: <configured curve>[ + trims] | same on all (not tiered) |
 | `sdr_white_headroom` | profile ([vprenderer.Default] and matching profiles) | float | 0.0 - 0.5 | 0 | VP-V > Colour > Advanced > SDR tone shape: values | n/a (VP-only): unchanged by the Original pathway | Where reference white sits below peak (share of the range left as headroom) | same on all (not tiered) |
 
 
@@ -33,8 +33,8 @@ Delta 13's SDR tone shape and headroom, and the (non-certified) DV trims; first 
 
 ## Fallbacks
 
-- "Fallbacks engaged" entries: `SDR tone shape: not applied (<why>)` (call site in WP-4's patch), `DV tone mapping: <why>: bt2390[ + trims]`, `Dolby Vision trims: <state>`
-- Behaviour: a shader failure skips the stage; the Dolby-style curve falls back to bt2390 (+ the luminance trims).
+- "Fallbacks engaged" entries: `SDR tone shape: not applied (<why>)` (call site in WP-4's patch), `DV tone mapping: <why>: <configured curve>[ + trims]`, `Dolby Vision trims: <state>`
+- Behaviour: a shader failure skips the stage; the Dolby-style curve falls back to the configured libplacebo curve (+ the luminance trims).
 
 ## Net fingerprint / upstream
 
@@ -82,7 +82,7 @@ LLDV from the Apple TV, compared with `tools/dv_compare/dv_pair_compare.py`.
   (scene max -> target max) from L1 and the user's target; no expansion (a scene that fits is
   untouched). The trims then run in ICtCp (`dv_space = 1`). Status: "DV tone mapping: Dolby-style
   (approx.)". When it cannot run (calibration LUT, unsupported output transfer, the slot off):
-  "Fallbacks engaged: DV tone mapping" and bt2390 + the luminance trims.
+  "Fallbacks engaged: DV tone mapping" and the configured libplacebo curve + the luminance trims.
 - `DvDolbyStyle::ReferenceConditions`: per DV picture, the trim level, the selected /
   interpolated trim target (min / max nits), the mastering display (L6, else the DM source range),
   L9 primaries index, L11 content type + reference mode, and which curve ran - the input a later
@@ -143,7 +143,7 @@ settings reader, `LibplaceboVideoRenderer.cpp`, until WP-18):
 `dv_trims off`, `dv_tone_mapping libplacebo`.
 
 **Fallbacks a user sees** ("Fallbacks engaged", Ctrl+I / Config status / Ctrl+Alt+D, one-time notice):
-- `DV tone mapping: <why>: bt2390[ + trims]` - Dolby-style requested on a DV picture but it cannot
+- `DV tone mapping: <why>: <configured curve>[ + trims]` - Dolby-style requested on a DV picture but it cannot
   run (calibration LUT, unsupported output transfer, the slot off, the trims shader missing).
 - `Dolby Vision trims: <state>` - trims on, a DV picture with DM, but the trim cannot act (a
   calibration LUT, an output transfer other than PQ / gamma / BT.1886 / sRGB, the shader missing,
@@ -226,7 +226,7 @@ Code moves into this folder only when this slot is touched (opportunistic until 
 - VP-V page, Colour tab: not tiered (libplacebo does the colour in every tier; the cheaper combined HDR->SDR LUT for Classic/Low is not yet implemented.).
 - Listed under the tier: `sdr_tone_shape`.
 - Plain-language guide: [docs/settings/VP-settings-reference.md#6-colour](../../../../../docs/settings/VP-settings-reference.md#6-colour).
-- Fallback entry ("Fallbacks engaged"): `DV tone mapping: <why>: bt2390[ + trims] | Dolby Vision trims: <state> | SDR tone shape: not applied (<why>)`.
+- Fallback entry ("Fallbacks engaged"): `DV tone mapping: <why>: <configured curve>[ + trims] | Dolby Vision trims: <state> | SDR tone shape: not applied (<why>)`.
 
 ## Tests
 

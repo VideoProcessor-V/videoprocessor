@@ -8,6 +8,11 @@
 //      NO FastTrimmedMeanSmall, NO SID-OPT scratch hoisting, NO p3TwoPass).
 //   - W1DescaleRef::PowerProbeW1: verbatim bfd055d1f SourceIdentity::Chain::PowerProbe
 //     (NO PowerProbe::Workspace caching).
+//   - W1DescaleRef::SharedPins (LS-IN-SIDT2 B17): the copies above still call the LIVE shared code (KernelBank: Kernel,
+//     TapWeights, TapMemo, DescaleOperator, RepresentativeKernels; core RobustStats: MedianOf, TrimmedMeanOf), so a drift in that
+//     shared code moves live AND W1 together and the live-vs-W1 memcmp cannot see it. SharedPins holds IEEE-754 bit patterns of
+//     those shared primitives for fixed inputs, derived by hand (exact dyadic arithmetic), never by running production; the test
+//     Sota1W1SharedKernelBankAndRobustStatsMatchHandDerivedPins checks them.
 //
 // Pure C++14, header-only, /W4 clean, zero name collisions with SourceIdentity::Chain::DescaleVerifier or PowerProbe.
 #include <VP-V/core/RobustStats.h>
@@ -65,6 +70,120 @@ namespace W1DescaleRef
 	inline bool MemEq(const T& a, const T& b)
 	{
 		return std::memcmp(&a, &b, sizeof(T)) == 0;
+	}
+
+	// LS-IN-SIDT2 B17: hand-derived bit patterns of the shared primitives W1 calls (see the file header). Every value below is a
+	// short dyadic fraction or an IEEE-754 round-to-nearest of an exact rational, derived from the formulas cited, NOT recorded from
+	// a production run. Every intermediate of the exact cases is itself a short dyadic number, so any correct evaluation order gives
+	// these bits; the one rounded value (kTrimmedMean8Bits) was also checked with Python's float (an independent IEEE implementation).
+	// Lanczos and spline weights involve std::sin or a rounded tridiagonal solve, whose last bits depend on the library and the
+	// operation order, so they are pinned to their CLOSED FORMS within a tolerance instead (kLanczos2Half / kSpline16Half), not as hex.
+	namespace SharedPins
+	{
+		inline uint64_t Bits(double v)
+		{
+			uint64_t u = 0;
+			std::memcpy(&u, &v, sizeof(u));
+			return u;
+		}
+
+		// KernelBank::RepresentativeKernels: the W1 coarse scan and baseline use bilinear (0), bicubic 0/0.5 (1), lanczos3 (5),
+		// spline36 (8), out of kKernelCount = 10 kernels.
+		constexpr int kKernelCountPin = 10;
+		constexpr int kRepresentativePins[4] = { 0, 1, 5, 8 };
+
+		// TapWeights(0 = bilinear, t = 0.25): taps at x = t - (s - (r - 1)) = 0.25, -0.75 (r = 1); 1 - |x| = 0.75, 0.25; sum 1.
+		constexpr uint64_t kBilinearQuarterBits[2] = { 0x3FE8000000000000ull, 0x3FD0000000000000ull };   // 0.75, 0.25
+
+		// TapWeights(1 = bicubic B/C = 0/0.5, Catmull-Rom, t = 0.25): x = 1.25, 0.25, -0.75, -1.75 (r = 2). With B = 0, C = 0.5:
+		//   |x| < 1:  (9|x|^3 - 15|x|^2 + 6) / 6           -> 0.25: 5.203125 / 6 = 0.8671875;  0.75: 1.359375 / 6 = 0.2265625
+		//   |x| < 2:  (-3|x|^3 + 15|x|^2 - 24|x| + 12) / 6  -> 1.25: -0.421875 / 6 = -0.0703125; 1.75: -0.140625 / 6 = -0.0234375
+		// = (-9, 111, 29, -3) / 128 (the textbook Catmull-Rom weights at t = 1/4); the sum is exactly 1, so normalising changes nothing.
+		constexpr uint64_t kCatmullRomQuarterBits[4] = {
+			0xBFB2000000000000ull,   // -0.0703125
+			0x3FEBC00000000000ull,   //  0.8671875
+			0x3FCD000000000000ull,   //  0.2265625
+			0xBF98000000000000ull    // -0.0234375
+		};
+
+		// TapWeights(1, t = 0.5): x = 1.5, 0.5, -0.5, -1.5 -> (-0.375, 3.375, 3.375, -0.375) / 6 = (-1, 9, 9, -1) / 16.
+		constexpr uint64_t kCatmullRomHalfBits[4] = {
+			0xBFB0000000000000ull,   // -0.0625
+			0x3FE2000000000000ull,   //  0.5625
+			0x3FE2000000000000ull,   //  0.5625
+			0xBFB0000000000000ull    // -0.0625
+		};
+
+		// Closed forms (tolerance, not hex). Lanczos2 at t = 0.5: L(0.5) = sinc(0.5) sinc(0.25) = 4 sqrt(2) / pi^2 and
+		// L(1.5) = sinc(1.5) sinc(0.75) = -sqrt(2) / (2.25 pi^2); normalised (sum = 2 sqrt(2) / pi^2 x 32 / 9) they are exactly
+		// 36 / 64 = 0.5625 and -4 / 64 = -0.0625. Spline16 at t = 0.5 (natural cubic spline through 4 nodes, value at the middle
+		// of the centre interval; solved with exact fractions): (-3, 23, 23, -3) / 40.
+		constexpr double kLanczos2Half[4] = { -0.0625, 0.5625, 0.5625, -0.0625 };
+		constexpr double kSpline16Half[4] = { -0.075, 0.575, 0.575, -0.075 };
+		constexpr double kClosedFormTolerance = 1e-14;   // a few ulps of values below 1 (2.2e-16 each), far below any formula change
+
+		// RobustStats::MedianOf (default MeanOfMiddle): odd { 5, 1, 4, 2, 3 } -> 3; even { 0.5, 7, 1.25, 2 } -> sorted
+		// 0.5, 1.25, 2, 7 -> 0.5 x (1.25 + 2) = 1.625 (MedianRule::Upper would give 2).
+		constexpr uint64_t kMedianOddBits = 0x4008000000000000ull;    // 3.0
+		constexpr uint64_t kMedianEvenBits = 0x3FFA000000000000ull;   // 1.625
+
+		// RobustStats::TrimmedMeanOf with the verifier's default trimFraction 0.2 on n = 8:
+		//   { 0.5, 7, 1.25, -40, 3, 2, 9, 1000 }: k = floor(0.2 x 8) = floor(1.6) = 1 drops -40 and 1000; the six kept values sum
+		//   exactly to 22.75 (dyadic partial sums); 22.75 / 6 = 91 / 24 = 3.791666..., round-to-nearest = 0x400E555555555555
+		//   (binary 1.1110010101..., the 53rd-bit tail 0101... is below one half, so it rounds down).
+		constexpr uint64_t kTrimmedMean8Bits = 0x400E555555555555ull;
+		// Ascending summation order (RobustStats.h: "ascending summation order") with trim 0 on { 2^53, 1, 1, -2^53 }: sorted
+		// -2^53, 1, 1, 2^53; partial sums -2^53 + 1, -2^53 + 2, 2 are all exact (|x| <= 2^53), so the mean is 2 / 4 = 0.5.
+		// (Descending order would give 2^53 + 1 -> 2^53 (ties to even), + 1 -> 2^53, - 2^53 -> 0.)
+		constexpr uint64_t kTrimmedMeanAscendingBits = 0x3FE0000000000000ull;   // 0.5
+	}
+
+	template <typename T>
+	inline bool VecMemEq(const std::vector<T>& a, const std::vector<T>& b)
+	{
+		if (a.size() != b.size())
+			return false;
+		for (size_t i = 0; i < a.size(); ++i)
+			if (!MemEq(a[i], b[i]))
+				return false;
+		return true;
+	}
+
+	// LS-IN-SIDT2 B16: the whole live-vs-W1 verifier comparison as one function, so a test can show that it detects a REAL verifier
+	// change (a mutated verifier), not only that MemEq sees a hand-made 1-ULP difference. Returns nullptr when every compared field
+	// of every candidate is bit-identical, else the name of the first field that differs.
+	inline const wchar_t* FirstVerifyMismatch(const VerifyResult& a, const VerifyResult& b)
+	{
+		if (!MemEq(a.reason, b.reason))
+			return L"reason";
+		if (a.candidates.size() != b.candidates.size())
+			return L"candidate count";
+		for (size_t ci = 0; ci < a.candidates.size(); ++ci)
+		{
+			const CandidateResult& x = a.candidates[ci];
+			const CandidateResult& y = b.candidates[ci];
+			if (!MemEq(x.n, y.n))
+				return L"n";
+			if (!MemEq(x.kernel, y.kernel))
+				return L"kernel";
+			if (!MemEq(x.phase, y.phase))
+				return L"phase";
+			if (!MemEq(x.stat, y.stat))
+				return L"stat";
+			if (!MemEq(x.coarseStat, y.coarseStat))
+				return L"coarseStat";
+			if (!MemEq(x.floorCodes, y.floorCodes))
+				return L"floorCodes";
+			if (!MemEq(x.baselineMedian, y.baselineMedian))
+				return L"baselineMedian";
+			if (!VecMemEq(x.lineStat, y.lineStat))
+				return L"lineStat";
+			if (!VecMemEq(x.lineBase, y.lineBase))
+				return L"lineBase";
+			if (!VecMemEq(x.lineRms, y.lineRms))
+				return L"lineRms";
+		}
+		return nullptr;
 	}
 
 	// Verbatim bfd055d1f DescaleVerifier (git show bfd055d1f:src/VP-V/modules/input/source_analysis/identity/chain/DescaleVerifier.h).

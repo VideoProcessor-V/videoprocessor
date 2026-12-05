@@ -38,10 +38,38 @@ namespace VideoProcessorTest
 {
 	namespace
 	{
-		// Exact PixelRect -> sorted disjoint horizontal Span conversion matching
-		// LedLookahead.cpp FullCoveragePeak (pixel centre at (x + 0.5, y + 0.5)).
+		// S05 N15 (SW-DRIVE): the masked pixels of row y as sorted, disjoint spans, by brute force: every pixel's
+		// centre (x + 0.5, y + 0.5) tested with PixelRect::Contains (LedMeasurement.h: "a pixel is masked when its
+		// centre lies inside"), masked runs collected left to right. It replaces a copy of FullCoveragePeak's own
+		// ceil-and-walk span code (LedLookahead.cpp), so the oracle no longer shares that code's edge arithmetic.
+		// The union of maskCount rectangles crosses a row in at most maskCount runs (each rectangle is one
+		// interval of the row), so outSpans (MAX_MASK_RECTS entries) always has room.
 		int CollectRowSpans(int y, int width, const PixelRect* masks, int maskCount,
 			AreaPeakAccumulator::Span* outSpans)
+		{
+			int count = 0;
+			int runStart = -1;
+			for (int x = 0; x <= width; ++x)
+			{
+				bool masked = false;
+				for (int m = 0; x < width && m < maskCount && !masked; ++m)
+					masked = masks[m].Contains(static_cast<double>(x) + 0.5, static_cast<double>(y) + 0.5);
+				if (masked && runStart < 0)
+					runStart = x;
+				if (!masked && runStart >= 0)
+				{
+					outSpans[count++] = AreaPeakAccumulator::Span{ runStart, x };
+					runStart = -1;
+				}
+			}
+			return count;
+		}
+
+		// S05 N15 negative control: a span-edge mutant of FullCoveragePeak's span code - the mask edges taken as
+		// floor(x0) .. floor(x1) with no centre test, so a pixel whose centre lies left of a fractional left edge
+		// (x0 = 10.7: pixel 10, centre 10.5) is wrongly masked, and one whose centre lies inside a fractional right
+		// edge (x1 = 30.7: pixel 30, centre 30.5) is wrongly left in.
+		int MutantRowSpans(int y, int width, const PixelRect* masks, int maskCount, AreaPeakAccumulator::Span* outSpans)
 		{
 			int count = 0;
 			for (int m = 0; m < maskCount; ++m)
@@ -49,33 +77,12 @@ namespace VideoProcessorTest
 				const PixelRect& r = masks[m];
 				if (!(y + 0.5 >= r.y0 && y + 0.5 < r.y1))
 					continue;
-				int x0 = (std::max)(0, (std::min)(width, static_cast<int>(std::ceil(r.x0 - 0.5))));
-				int x1 = (std::max)(0, (std::min)(width, static_cast<int>(std::ceil(r.x1 - 0.5))));
-				while (x0 > 0 && r.Contains(static_cast<double>(x0 - 1) + 0.5, static_cast<double>(y) + 0.5))
-					--x0;
-				while (x0 < x1 && !r.Contains(static_cast<double>(x0) + 0.5, static_cast<double>(y) + 0.5))
-					++x0;
-				while (x1 < width && r.Contains(static_cast<double>(x1) + 0.5, static_cast<double>(y) + 0.5))
-					++x1;
-				while (x1 > x0 && !r.Contains(static_cast<double>(x1 - 1) + 0.5, static_cast<double>(y) + 0.5))
-					--x1;
+				const int x0 = (std::max)(0, (std::min)(width, static_cast<int>(std::floor(r.x0))));
+				const int x1 = (std::max)(0, (std::min)(width, static_cast<int>(std::floor(r.x1))));
 				if (x1 > x0)
 					outSpans[count++] = AreaPeakAccumulator::Span{ x0, x1 };
 			}
-			std::sort(outSpans, outSpans + count,
-				[](const AreaPeakAccumulator::Span& a, const AreaPeakAccumulator::Span& b)
-				{
-					return a.x0 < b.x0;
-				});
-			int merged = 0;
-			for (int i = 0; i < count; ++i)
-			{
-				if (merged > 0 && outSpans[i].x0 <= outSpans[merged - 1].x1)
-					outSpans[merged - 1].x1 = (std::max)(outSpans[merged - 1].x1, outSpans[i].x1);
-				else
-					outSpans[merged++] = outSpans[i];
-			}
-			return merged;
+			return count;
 		}
 
 		// Feed `rowLimit` rows of a synthetic 10-bit (optionally shifted) frame into `acc`.
@@ -1002,6 +1009,86 @@ namespace VideoProcessorTest
 				Assert::AreEqual<size_t>(0u, queue.Pending());
 				Assert::AreEqual<size_t>(0u, queue.Flush(), L"extra Flush() after clean drain must return 0");
 			}
+		}
+
+		// S05 N15 (SW-DRIVE): production's FullCoveragePeak builds each row's masked spans with its own ceil-and-walk
+		// code (LedLookahead.cpp); this checks those spans pixel by pixel against the definition. Frame 48 x 16 filling
+		// its screen: AreaPeakGrid's boxes are one pixel (max(1, 48 / 854) = 1), so the peak is the brightest unmasked
+		// pixel, 16 + 219 v, and a box whose pixel is masked has no area and is skipped. Every case is a dark frame
+		// (8-bit code 40) with ONE bright pixel (code 235) beside or on an edge of one mask with fractional edges, so
+		// the peak is bright exactly when that pixel's centre is outside the mask (PixelRect::Contains).
+		// Reference: brute force over every pixel, the value through Sample() and the table (FullCoveragePeak's own
+		// per-pixel definition). Bar 1e-3 codes: production sums float32 values (relative error 2^-24), x 219 is
+		// under 2e-5 codes; a wrong edge pixel moves the peak by 195 codes (235 vs 40).
+		// GREEN at the base (a gap test: no span defect is known). Negative control (rule 14): an accumulator fed the
+		// span-edge mutant's spans (MutantRowSpans) misses at least one case, so an edge error in production's spans
+		// is visible to this comparison.
+		TEST_METHOD(FullCoveragePeakMasksExactlyThePixelsWhoseCentreLiesInside)
+		{
+			const int width = 48, height = 16;
+			LumaValueTable table{};
+			for (int code = 0; code < LUMA_CODES; ++code)
+				table[code] = static_cast<float>((std::max)(0.0, (std::min)((code - 64) / 876.0, 1.0)));
+			const double fractions[] = { 0.0, 0.3, 0.5, 0.7 };
+			struct Probe { int x, y; };
+			int cases = 0, brightOutside = 0, brightMasked = 0, mutantMisses = 0;
+			for (const double f0 : fractions)
+				for (const double f1 : fractions)
+				{
+					PixelRect mask;
+					mask.x0 = 10.0 + f0;
+					mask.x1 = 30.0 + f1;
+					mask.y0 = 4.0 + f0;
+					mask.y1 = 11.0 + f1;
+					// Both sides of each of the four edges.
+					const Probe probes[] = { { 9, 8 }, { 10, 8 }, { 11, 8 }, { 29, 8 }, { 30, 8 }, { 31, 8 },
+						{ 20, 3 }, { 20, 4 }, { 20, 5 }, { 20, 10 }, { 20, 11 }, { 20, 12 } };
+					for (const Probe& probe : probes)
+					{
+						const SyntheticP010Frame frame(width, height, [&](int x, int y) -> double
+							{
+								return x == probe.x && y == probe.y ? 235.0 : 40.0;
+							});
+						double best = -1.0;
+						for (int y = 0; y < height; ++y)
+							for (int x = 0; x < width; ++x)
+							{
+								if (mask.Contains(x + 0.5, y + 0.5))
+									continue;
+								AnalysisLumaSample sample;
+								Assert::IsTrue(frame.luma.Sample(x, y, sample));
+								best = (std::max)(best, static_cast<double>(table[(std::min)(static_cast<int>(sample.luma), LUMA_CODES - 1)]));
+							}
+						const double expected = 16.0 + 219.0 * best;
+						const double got = FullCoveragePeak(frame.luma, 0, 0, width, height, table, width, height, &mask, 1);
+						const bool outside = !mask.Contains(probe.x + 0.5, probe.y + 0.5);
+						brightOutside += outside ? 1 : 0;
+						brightMasked += outside ? 0 : 1;
+						++cases;
+						const std::wstring at = L"mask x " + std::to_wstring(mask.x0) + L".." + std::to_wstring(mask.x1) + L" y " +
+							std::to_wstring(mask.y0) + L".." + std::to_wstring(mask.y1) + L", bright pixel (" +
+							std::to_wstring(probe.x) + L"," + std::to_wstring(probe.y) + L"): production " + std::to_wstring(got) +
+							L", per-pixel reference " + std::to_wstring(expected);
+						Assert::AreEqual(expected, got, 1e-3, at.c_str());
+
+						// The control: the same accumulator fed per-row spans from the mutant (lanes shift 6 index the
+						// 10-bit table directly), against the same accumulator fed the brute-force spans.
+						AreaPeakAccumulator::Span spans[MAX_MASK_RECTS];
+						AreaPeakAccumulator exact(width, height, width, height), mutant(width, height, width, height);
+						for (int y = 0; y < height; ++y)
+						{
+							const uint16_t* row = frame.planes.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
+							const int exactCount = CollectRowSpans(y, width, &mask, 1, spans);
+							exact.AddRow(row, 6, table.data(), exactCount > 0 ? spans : nullptr, exactCount, true);
+							const int mutantCount = MutantRowSpans(y, width, &mask, 1, spans);
+							mutant.AddRow(row, 6, table.data(), mutantCount > 0 ? spans : nullptr, mutantCount, true);
+						}
+						mutantMisses += std::abs(exact.Result() - mutant.Result()) > 1e-3 ? 1 : 0;
+					}
+				}
+			Assert::AreEqual(16 * 12, cases);
+			Assert::IsTrue(brightOutside > 0 && brightMasked > 0, L"the cases put the bright pixel on both sides of the edges");
+			Assert::IsTrue(mutantMisses > 0, L"negative control: the span-edge mutant must miss at least one case");
 		}
 	};
 }

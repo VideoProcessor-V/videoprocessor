@@ -172,6 +172,23 @@ namespace VectorEngineTest
 			in.wants[static_cast<int>(c)] = true;
 			return in;
 		}
+		// CFA-2 (owner OD:1176 / OD:814): only the owner's users start the engine (VectorDemand::Starts); a reuse-only want alone is
+		// idle (Reason::ReuseOnly). These host tests exercise the engine's own machinery (entries, state, fallback, counters), so the
+		// generic consumer is a starter in the grain map's domain (source field): the hybrid scalers' residual stabilise.
+		const VectorDemand::Consumer kStarter = VectorDemand::Consumer::ResidualStabilise;
+		// A reuse-only want served because the de-judder / hiccup synthesis demand runs the producer (Input::synthesisRunsProducer).
+		VectorDemand::Input Running(VectorDemand::Input in)
+		{
+			in.synthesisRunsProducer = true;
+			return in;
+		}
+		// A starter plus a second want (the statistics consumer without pairs beside a served starter).
+		VectorDemand::Input StarterAnd(VectorDemand::Consumer c)
+		{
+			VectorDemand::Input in = OneConsumer(kStarter);
+			in.wants[static_cast<int>(c)] = true;
+			return in;
+		}
 	}
 
 	TEST_CLASS(VectorEngineTests)
@@ -189,7 +206,7 @@ namespace VectorEngineTest
 			VectorEngine engine;
 			FakeHost host;
 			VectorEngine::UpdateFacts facts;   // vector_demand setting off
-			engine.UpdateVectorEngine(OneConsumer(VectorDemand::Consumer::GrainMap), facts, host);
+			engine.UpdateVectorEngine(OneConsumer(kStarter), facts, host);
 			Assert::AreEqual(0, host.publishes);
 			Assert::AreEqual<size_t>(0, host.fallbackIds.size());
 			Assert::IsTrue(engine.vectorDemand.mode != VectorDemand::Mode::Off, L"the decision is still made");
@@ -226,7 +243,7 @@ namespace VectorEngineTest
 			FakeHost host;
 			VectorEngine::UpdateFacts facts;
 			facts.vectorDemandSetting = true;
-			const VectorDemand::Input in = OneConsumer(VectorDemand::Consumer::GrainMap);
+			const VectorDemand::Input in = OneConsumer(kStarter);
 			engine.UpdateVectorEngine(in, facts, host);
 			Assert::AreEqual(1, host.publishes, L"first line is new");
 			// T1 (plan 58 B3): the fourth entry, "vector producer" (the look-ahead's restarts), joins the three.
@@ -252,12 +269,12 @@ namespace VectorEngineTest
 			FakeHost host;
 			VectorEngine::UpdateFacts facts;
 			facts.vectorDemandSetting = true;
-			VectorDemand::Input in = OneConsumer(VectorDemand::Consumer::DetailPulse);
+			VectorDemand::Input in = OneConsumer(kStarter);   // CFA-2: was DetailPulse (reuse-only: idle alone)
 			in.interlaced = true;
 			engine.UpdateVectorEngine(in, facts, host);
 			VectorDemand::MotionEngineStatus st = engine.State();
 			Assert::IsTrue(st.state == VectorDemand::MotionEngineState::Off && st.reason == VectorDemand::MotionEngineReason::Interlaced, L"interlaced: off");
-			Assert::AreEqual(1u << static_cast<int>(VectorDemand::Consumer::DetailPulse), st.affected, L"the unserved consumer is affected");
+			Assert::AreEqual(1u << static_cast<int>(kStarter), st.affected, L"the unserved consumer is affected");
 			Assert::AreEqual(1ull, static_cast<unsigned long long>(st.frame));
 			Assert::AreEqual(std::string("motion engine"), host.fallbackIds[4]);
 			Assert::IsTrue(host.fallbackEngaged[4], L"the motion engine entry is engaged");
@@ -265,10 +282,10 @@ namespace VectorEngineTest
 			in.interlaced = false;
 			engine.UpdateVectorEngine(in, facts, host);
 			st = engine.State();
-			Assert::IsTrue(engine.vectorDemand.Serves(VectorDemand::Consumer::DetailPulse) && engine.vectorDemand.producer, L"served, the producer wanted");
+			Assert::IsTrue(engine.vectorDemand.Serves(kStarter) && engine.vectorDemand.producer, L"served, the producer wanted");
 			Assert::IsTrue(st.state == VectorDemand::MotionEngineState::Degraded, L"degraded until the producer runs");
 			Assert::IsFalse(st.Has(VectorDemand::MotionEngineReason::NoStarter), L"NoStarter is never derived");
-			Assert::AreEqual(1u << static_cast<int>(VectorDemand::Consumer::DetailPulse), st.affected, L"served by a degraded engine: affected");
+			Assert::AreEqual(1u << static_cast<int>(kStarter), st.affected, L"served by a degraded engine: affected");
 			Assert::AreEqual(2ull, static_cast<unsigned long long>(st.frame));
 			Assert::AreEqual<size_t>(10, host.fallbackIds.size());
 			Assert::AreEqual(std::string("motion engine"), host.fallbackIds[9]);
@@ -288,8 +305,8 @@ namespace VectorEngineTest
 				VectorEngine::UpdateFacts facts;
 				facts.vectorDemandSetting = true;
 				facts.opticalFlow = false;
-				engine.UpdateVectorEngine(OneConsumer(VectorDemand::Consumer::GrainMap), facts, host);
-				Assert::IsTrue(engine.vectorDemand.Serves(VectorDemand::Consumer::GrainMap), L"optical flow off: still served");
+				engine.UpdateVectorEngine(OneConsumer(kStarter), facts, host);
+				Assert::IsTrue(engine.vectorDemand.Serves(VectorDemand::Consumer::ResidualStabilise), L"optical flow off: still served");
 				Assert::IsTrue(engine.vectorDemand.matcherFallback && engine.vectorDemand.estimate, L"optical flow off: the matcher fallback");
 				Assert::IsTrue(engine.vectorDemand.pairsDeliberatelyOff, L"optical flow off: deliberate");
 				const VectorDemand::MotionEngineStatus st = engine.State();
@@ -298,8 +315,9 @@ namespace VectorEngineTest
 				Assert::IsFalse(host.fallbackEngaged[0], L"served by the fallback: no vector_engine entry");
 				Assert::IsTrue(VectorDemand::StatusLine(engine.vectorDemand).find("matcher fallback") != std::string::npos, L"named in Ctrl+I");
 
-				engine.UpdateVectorEngine(OneConsumer(VectorDemand::Consumer::SourceMonitorPan), facts, host);
-				Assert::IsTrue(engine.vectorDemand.reason == VectorDemand::Reason::NoPairs, L"statistics alone: no pairs");
+				// CFA-2: was the statistics consumer alone (idle since CFA-2): beside the starter it is named unserved for want of pairs.
+				engine.UpdateVectorEngine(StarterAnd(VectorDemand::Consumer::SourceMonitorPan), facts, host);
+				Assert::AreEqual(1u << static_cast<int>(VectorDemand::Consumer::SourceMonitorPan), engine.vectorDemand.noPairs, L"statistics: no pairs");
 				Assert::IsFalse(FallbackCatalog::VectorEngine(engine.vectorDemand).engaged, L"deliberate: named in Ctrl+I, not an entry");
 				Assert::IsTrue(VectorDemand::StatusLine(engine.vectorDemand).find("source monitor without vectors") != std::string::npos);
 			}
@@ -309,13 +327,13 @@ namespace VectorEngineTest
 				VectorEngine::UpdateFacts facts;
 				facts.vectorDemandSetting = true;
 				engine.motionProducerStartFailed = true;   // NVOF did not start (a fault, not a setting)
-				engine.UpdateVectorEngine(OneConsumer(VectorDemand::Consumer::GrainMap), facts, host);
+				engine.UpdateVectorEngine(OneConsumer(kStarter), facts, host);
 				Assert::IsTrue(engine.vectorDemand.matcherFallback, L"failed start: the matcher fallback");
 				Assert::IsFalse(engine.vectorDemand.pairsDeliberatelyOff, L"failed start: not deliberate");
 				const VectorDemand::MotionEngineStatus st = engine.State();
 				Assert::IsTrue(st.state == VectorDemand::MotionEngineState::Degraded && st.Has(VectorDemand::MotionEngineReason::NvofUnavailable));
 				Assert::IsTrue(host.fallbackEngaged[4], L"failed start: the motion engine entry is engaged");
-				engine.UpdateVectorEngine(OneConsumer(VectorDemand::Consumer::SourceMonitorPan), facts, host);
+				engine.UpdateVectorEngine(StarterAnd(VectorDemand::Consumer::SourceMonitorPan), facts, host);   // CFA-2: beside the starter
 				const FallbackCatalog::Decision f = FallbackCatalog::VectorEngine(engine.vectorDemand);
 				Assert::IsTrue(f.engaged, L"failed start: the unserved statistics consumer is an entry");
 				Assert::IsTrue(f.reason.find("source monitor without vectors (no optical-flow pairs") != std::string::npos);
@@ -326,7 +344,7 @@ namespace VectorEngineTest
 				VectorEngine::UpdateFacts facts;
 				facts.vectorDemandSetting = true;
 				engine.motionAheadSetting = 0;   // motion_ahead_frames 0: no producer pairs by the setting
-				engine.UpdateVectorEngine(OneConsumer(VectorDemand::Consumer::GrainMap), facts, host);
+				engine.UpdateVectorEngine(OneConsumer(kStarter), facts, host);
 				Assert::IsTrue(engine.vectorDemand.matcherFallback && engine.vectorDemand.pairsDeliberatelyOff, L"ahead 0: deliberate fallback");
 			}
 			{
@@ -334,7 +352,7 @@ namespace VectorEngineTest
 				FakeHost host;
 				VectorEngine::UpdateFacts facts;
 				facts.vectorDemandSetting = true;
-				engine.UpdateVectorEngine(OneConsumer(VectorDemand::Consumer::GrainMap), facts, host);
+				engine.UpdateVectorEngine(OneConsumer(kStarter), facts, host);
 				Assert::IsFalse(engine.vectorDemand.matcherFallback || engine.vectorDemand.estimate, L"pairs expected (not planned yet): no fallback");
 			}
 		}
@@ -345,15 +363,15 @@ namespace VectorEngineTest
 			FakeHost host;
 			VectorEngine::UpdateFacts facts;
 			facts.vectorDemandSetting = true;
-			engine.UpdateVectorEngine(OneConsumer(VectorDemand::Consumer::GrainMap), facts, host);
+			engine.UpdateVectorEngine(OneConsumer(kStarter), facts, host);
 			host.fallbackIds.clear();
 			facts.vectorDemandSetting = false;
-			engine.UpdateVectorEngine(OneConsumer(VectorDemand::Consumer::GrainMap), facts, host);
+			engine.UpdateVectorEngine(OneConsumer(kStarter), facts, host);
 			Assert::AreEqual<size_t>(5, host.fallbackIds.size());
 			for (bool engaged : host.fallbackEngaged)
 				Assert::IsFalse(engaged, L"released");
 			host.fallbackIds.clear();
-			engine.UpdateVectorEngine(OneConsumer(VectorDemand::Consumer::GrainMap), facts, host);
+			engine.UpdateVectorEngine(OneConsumer(kStarter), facts, host);
 			Assert::AreEqual<size_t>(0, host.fallbackIds.size(), L"released once");
 		}
 
@@ -365,11 +383,11 @@ namespace VectorEngineTest
 			FakeHost host;
 			VectorEngine::UpdateFacts facts;
 			facts.vectorDemandSetting = true;
-			engine.UpdateVectorEngine(OneConsumer(VectorDemand::Consumer::GrainMap), facts, host);   // a line is logged
+			engine.UpdateVectorEngine(OneConsumer(kStarter), facts, host);   // a line is logged
 			host.SyncFallback(FallbackCatalog::VectorProducer(true, true, 2, "no device"));   // the entry engages
 			Assert::IsTrue(host.fallbackEngaged.back(), L"engaged");
 			facts.vectorDemandSetting = false;
-			engine.UpdateVectorEngine(OneConsumer(VectorDemand::Consumer::GrainMap), facts, host);
+			engine.UpdateVectorEngine(OneConsumer(kStarter), facts, host);
 			int last = -1;
 			for (size_t i = 0; i < host.fallbackIds.size(); ++i)
 				if (host.fallbackIds[i] == "vector producer")
@@ -381,7 +399,8 @@ namespace VectorEngineTest
 		TEST_METHOD(GlobalPairMissIsSustainedOnlyAfter24InARowAndNeedsAServedConsumer)
 		{
 			VectorEngine engine;
-			engine.vectorDemand = VectorDemand::DecideForHost(OneConsumer(VectorDemand::Consumer::SourceMonitorPan));
+			// CFA-2: the statistics consumer is served while the producer runs (here for the synthesis demand).
+			engine.vectorDemand = VectorDemand::DecideForHost(Running(OneConsumer(VectorDemand::Consumer::SourceMonitorPan)));
 			for (int i = 0; i < 23; ++i)
 				engine.NoteGlobalPair(false);
 			Assert::IsFalse(engine.vectorGlobalMissSustained);
@@ -392,7 +411,7 @@ namespace VectorEngineTest
 			Assert::IsTrue(engine.vectorGlobalMissSustained, L"23 hits do not release it");
 			engine.NoteGlobalPair(true);
 			Assert::IsFalse(engine.vectorGlobalMissSustained);
-			engine.vectorDemand = VectorDemand::DecideForHost(OneConsumer(VectorDemand::Consumer::GrainMap));
+			engine.vectorDemand = VectorDemand::DecideForHost(OneConsumer(kStarter));
 			for (int i = 0; i < 30; ++i)
 				engine.NoteGlobalPair(false);
 			Assert::IsFalse(engine.vectorGlobalMissSustained, L"no statistics consumer served: counters stay clear");
@@ -421,7 +440,8 @@ namespace VectorEngineTest
 		{
 			VectorEngine engine;
 			FakeHost host;
-			engine.vectorDemand = VectorDemand::DecideForHost(OneConsumer(VectorDemand::Consumer::SourceMonitorPan));
+			// CFA-2: served (the synthesis demand runs the producer) but no producer running here.
+			engine.vectorDemand = VectorDemand::DecideForHost(Running(OneConsumer(VectorDemand::Consumer::SourceMonitorPan)));
 			VectorEngine::ServeFacts serve;
 			engine.ServeStatistics(10, 11, 1920, 1080, serve, host);
 			Assert::AreEqual(0, host.monitorMotions);
@@ -481,9 +501,9 @@ namespace VectorEngineTest
 			FakeHost host;
 			VectorEngine::UpdateFacts facts;
 			facts.vectorDemandSetting = true;
-			engine.UpdateVectorEngine(OneConsumer(VectorDemand::Consumer::GrainMap), facts, host);
+			engine.UpdateVectorEngine(OneConsumer(kStarter), facts, host);
 			Assert::IsFalse(engine.State().Has(VectorDemand::MotionEngineReason::Resync), L"first refresh: no resync");
-			engine.UpdateVectorEngine(OneConsumer(VectorDemand::Consumer::GrainMap), facts, host);
+			engine.UpdateVectorEngine(OneConsumer(kStarter), facts, host);
 			Assert::IsFalse(engine.State().Has(VectorDemand::MotionEngineReason::Resync), L"same epoch: no resync");
 		}
 
@@ -494,7 +514,7 @@ namespace VectorEngineTest
 			FakeHost host;
 			VectorEngine::UpdateFacts facts;
 			facts.vectorDemandSetting = true;
-			const VectorDemand::Input in = OneConsumer(VectorDemand::Consumer::GrainMap);
+			const VectorDemand::Input in = OneConsumer(kStarter);
 			engine.UpdateVectorEngine(in, facts, host);
 			engine.motionValidity.Invalidate(MotionValidity::Cause::Resync);
 			engine.UpdateVectorEngine(in, facts, host);
@@ -514,7 +534,7 @@ namespace VectorEngineTest
 			FakeHost host;
 			VectorEngine::UpdateFacts facts;
 			facts.vectorDemandSetting = true;
-			const VectorDemand::Input in = OneConsumer(VectorDemand::Consumer::GrainMap);
+			const VectorDemand::Input in = OneConsumer(kStarter);
 			engine.NoteVramRelease(true);
 			engine.UpdateVectorEngine(in, facts, host);
 			VectorDemand::MotionEngineStatus st = engine.State();
@@ -692,7 +712,7 @@ namespace VectorEngineTest
 
 		// W1-C4 audit MUST 2 (WAIVER-C4-01): while the demand decides, the render-time estimate's feed is gated by its Serves,
 		// exactly as the statistics feed: for each served combination the sequence equals the old statistics feed with those gates;
-		// serving both (the default: source_resolution auto, intent active) equals the old ungated estimate feed call for call.
+		// serving both (source_resolution auto, intent active, a running producer: CFA-2) equals the old ungated estimate feed call for call.
 		TEST_METHOD(TheEstimateFeedFollowsTheDemandWhileItDecides)
 		{
 			using C = VectorDemand::Consumer;
@@ -721,13 +741,15 @@ namespace VectorEngineTest
 					}
 			});
 			Assert::IsTrue(differing > 0, L"a consumer the demand does not serve is no longer fed on the estimate path");
-			// The real decision with both consumers wanted (the default settings: vector_demand on, source_resolution auto) serves both.
-			VectorDemand::Input in = OneConsumer(C::SourceMonitorPan);
+			// The real decision with both consumers wanted and the producer running (vector_demand on, source_resolution auto, the de-judder) serves both.
+			// CFA-2 (OD:1176): the source monitor and intent are reuse-only; served while the de-judder's synthesis demand runs the
+			// producer (the default configuration without a vector user leaves both idle: VectorDemandStartersTests).
+			VectorDemand::Input in = Running(OneConsumer(C::SourceMonitorPan));
 			in.wants[static_cast<int>(C::MotionIntent)] = true;
 			in.wants[static_cast<int>(C::DejudderExtras)] = true;
 			const VectorDemand::Decision decided = VectorDemand::DecideForHost(in);
 			Assert::IsTrue(MotionRecord::EstimateGate(decided, C::SourceMonitorPan) && MotionRecord::EstimateGate(decided, C::MotionIntent),
-				L"defaults: both gates open, the estimate feed is unchanged");
+				L"producer running: both gates open, the estimate feed is unchanged");
 			VectorDemand::Input interlaced = in;
 			interlaced.interlaced = true;
 			const VectorDemand::Decision unserved = VectorDemand::DecideForHost(interlaced);
@@ -763,7 +785,7 @@ namespace VectorEngineTest
 			FakeHost host;
 			VectorEngine::UpdateFacts facts;
 			facts.vectorDemandSetting = true;
-			const VectorDemand::Input in = OneConsumer(VectorDemand::Consumer::GrainMap);
+			const VectorDemand::Input in = OneConsumer(kStarter);
 			auto update = [&]() { engine.vectorStatsTick = 0; engine.UpdateVectorEngine(in, facts, host); };
 
 			const uint64_t from = decisionsWritten();
@@ -835,7 +857,7 @@ namespace VectorEngineTest
 				Assert::IsTrue(engine.p2Slot->Publish(from, to, engine.motionValidity.StreamGeneration(), flow));
 			};
 			auto makeDemand = [&](bool lowLatency, int aheadCap) {
-				VectorDemand::Input in = OneConsumer(VectorDemand::Consumer::SourceMonitorPan);
+				VectorDemand::Input in = Running(OneConsumer(VectorDemand::Consumer::SourceMonitorPan));   // CFA-2: served while the producer runs
 				in.lowLatency = lowLatency;
 				in.queueAheadCapacity = aheadCap;
 				return VectorDemand::DecideForHost(in);

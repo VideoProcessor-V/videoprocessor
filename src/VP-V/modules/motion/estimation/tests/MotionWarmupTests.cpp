@@ -517,3 +517,130 @@ namespace MotionWarmupTest
 		}
 	};
 }
+
+// soak-shader train-2 review S2 (spec 5d): the warm-up key holds the hooks de-judder WILL submit once engaged,
+// not the previous frame's chain. Contract (blue c5d6181a8, ruled by the integrator):
+//   struct EngagedFacts { extrasConfigured, warpRendered, interpolationOff, nlsMapped, repairNeeded };
+//   std::vector<std::string> EngagedHooks(const std::vector<std::string>& live, const EngagedFacts&);
+// cache = extrasConfigured && warpRendered && interpolationOff && nlsMapped (DejudderCacheStage::Register);
+// the repair is added when cache && repairNeeded (the caller asks OutputEncodingRepair::Needed). The engaged
+// chain is in OutputHookOrder order: encoding repair (rank 100) < de-judder cache (248) < OUTPUT-stage hooks
+// (300); nothing is duplicated.
+namespace MotionWarmupEngagedHooksTest
+{
+	inline VpMotionWarmup::EngagedFacts Engageable(bool repairNeeded)
+	{
+		VpMotionWarmup::EngagedFacts facts;
+		facts.extrasConfigured = true;
+		facts.warpRendered = true;
+		facts.interpolationOff = true;
+		facts.nlsMapped = true;
+		facts.repairNeeded = repairNeeded;
+		return facts;
+	}
+
+	inline std::wstring Join(const std::vector<std::string>& hooks)
+	{
+		std::string text;
+		for (const std::string& h : hooks)
+			text += (text.empty() ? "" : ",") + h;
+		return std::wstring(text.begin(), text.end());
+	}
+
+	using List = std::vector<std::string>;
+}
+
+namespace MotionWarmupTest
+{
+	TEST_CLASS(MotionWarmupEngagedHooksTests)
+	{
+	public:
+		TEST_METHOD(EngageableChainGetsTheRepairThenTheCacheBeforeOutputHooks)
+		{
+			using namespace MotionWarmupEngagedHooksTest;
+			const VpMotionWarmup::EngagedFacts facts = Engageable(true);
+			const List fromEmpty = VpMotionWarmup::EngagedHooks({}, facts);
+			Assert::IsTrue(fromEmpty == List{ "encoding_repair", "dejudder_cache" }, (L"no live hooks: got " + Join(fromEmpty)).c_str());
+			const List withMask = VpMotionWarmup::EngagedHooks({ "occlusion_mask" }, facts);
+			Assert::IsTrue(withMask == List{ "encoding_repair", "dejudder_cache", "occlusion_mask" },
+				(L"live occlusion mask (OUTPUT stage) stays after the cache: got " + Join(withMask)).c_str());
+		}
+
+		TEST_METHOD(RepairNotNeededGivesTheCacheOnly)
+		{
+			using namespace MotionWarmupEngagedHooksTest;
+			const VpMotionWarmup::EngagedFacts facts = Engageable(false);
+			const List fromEmpty = VpMotionWarmup::EngagedHooks({}, facts);
+			Assert::IsTrue(fromEmpty == List{ "dejudder_cache" }, (L"repairNeeded=false: got " + Join(fromEmpty)).c_str());
+			const List withMask = VpMotionWarmup::EngagedHooks({ "occlusion_mask" }, facts);
+			Assert::IsTrue(withMask == List{ "dejudder_cache", "occlusion_mask" }, (L"repairNeeded=false, mask: got " + Join(withMask)).c_str());
+		}
+
+		TEST_METHOD(NoCacheUnlessEveryCacheConditionHolds)
+		{
+			using namespace MotionWarmupEngagedHooksTest;
+			std::vector<std::pair<std::wstring, VpMotionWarmup::EngagedFacts>> cases;
+			{
+				VpMotionWarmup::EngagedFacts f = Engageable(true);
+				f.extrasConfigured = false;
+				cases.push_back({ L"extras not configured", f });
+			}
+			{
+				VpMotionWarmup::EngagedFacts f = Engageable(true);
+				f.warpRendered = false;
+				cases.push_back({ L"warp_rendered off", f });
+			}
+			{
+				VpMotionWarmup::EngagedFacts f = Engageable(true);
+				f.interpolationOff = false;
+				cases.push_back({ L"interpolating", f });
+			}
+			{
+				VpMotionWarmup::EngagedFacts f = Engageable(true);
+				f.nlsMapped = false;
+				cases.push_back({ L"NLS shader without a map", f });
+			}
+			for (const auto& c : cases)
+			{
+				const List empty = VpMotionWarmup::EngagedHooks({}, c.second);
+				Assert::IsTrue(empty.empty(), (c.first + L": nothing added, got " + Join(empty)).c_str());
+				const List live = VpMotionWarmup::EngagedHooks({ "occlusion_mask" }, c.second);
+				Assert::IsTrue(live == List{ "occlusion_mask" }, (c.first + L": the live chain unchanged, got " + Join(live)).c_str());
+			}
+		}
+
+		TEST_METHOD(NothingIsDuplicatedWhenAlreadyLive)
+		{
+			using namespace MotionWarmupEngagedHooksTest;
+			const List live = { "encoding_repair", "dejudder_cache", "occlusion_mask" };
+			const List out = VpMotionWarmup::EngagedHooks(live, Engageable(true));
+			Assert::IsTrue(out == live, (L"an engaged live chain is returned as is: got " + Join(out)).c_str());
+		}
+
+		// No re-key at engagement: the list (and the key) from the chain before engagement equals the one from the
+		// chain once engaged, where the repair (rank 100) and the cache (rank 248) are live in OutputHookOrder order.
+		// Case 3: another PRE_OUTPUT hook (e.g. the LED measurement) already brought the repair before engagement.
+		TEST_METHOD(SameListAndKeyBeforeAndAfterEngagement)
+		{
+			using namespace MotionWarmupEngagedHooksTest;
+			const VpMotionWarmup::EngagedFacts facts = Engageable(true);
+			const std::vector<std::pair<List, List>> chains = {
+				{ {}, { "encoding_repair", "dejudder_cache" } },
+				{ { "occlusion_mask" }, { "encoding_repair", "dejudder_cache", "occlusion_mask" } },
+				{ { "encoding_repair", "occlusion_mask" }, { "encoding_repair", "dejudder_cache", "occlusion_mask" } },
+			};
+			for (const auto& chain : chains)
+			{
+				const List before = VpMotionWarmup::EngagedHooks(chain.first, facts);
+				const List after = VpMotionWarmup::EngagedHooks(chain.second, facts);
+				Assert::IsTrue(before == after, (L"before engagement " + Join(before) + L" vs once engaged " + Join(after)).c_str());
+				VpMotionWarmup::Contract pre = YuvContract();
+				pre.hooks = before;
+				VpMotionWarmup::Contract post = YuvContract();
+				post.hooks = after;
+				Assert::AreEqual(VpMotionWarmup::MakeKey(pre), VpMotionWarmup::MakeKey(post),
+					(L"the warm-up key must not change at engagement: " + Join(before)).c_str());
+			}
+		}
+	};
+}

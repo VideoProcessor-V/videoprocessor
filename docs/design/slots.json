@@ -1585,7 +1585,7 @@
       "planned_keys": [],
       "tiers": "not tiered",
       "fallback": {
-        "entry": "DV tone mapping: <why>: bt2390[ + trims] | Dolby Vision trims: <state> | SDR tone shape: not applied (<why>)",
+        "entry": "DV tone mapping: <why>: <configured curve>[ + trims] | Dolby Vision trims: <state> | SDR tone shape: not applied (<why>)",
         "behaviour": "A shader failure skips the stage; the Dolby-style curve falls back to bt2390 (+ the luminance trims). SDR tone shape entry: call site in WP-4's silent-fallbacks patch."
       },
       "upstream": [
@@ -2318,8 +2318,7 @@
           "intent_content": "off",
           "intent_motion": "off",
           "intent_display": "off",
-          "intent_black": "off",
-          "ambient_adapt": "off"
+          "intent_black": "off"
         }
       },
       "zone": "host",
