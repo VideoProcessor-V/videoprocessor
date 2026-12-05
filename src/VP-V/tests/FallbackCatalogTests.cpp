@@ -146,6 +146,24 @@ namespace FallbackCatalogTest
 			Assert::IsTrue(Has(mix, "BTB clipped") && Has(mix, "smooth motion"));
 		}
 
+		// SW-COLOUR SCO-C-6 contract (sw-colour-spec.md): BtbWtwClip::Refused is appended after MixClipsBtb;
+		// BtbWtw(true, Refused, detail) engages the "BTB/WTW" entry with a reason containing `detail` (the refusal's
+		// Describe text). Fails at e25669215: the enumerator does not exist (compile).
+		// Negative controls: preserve off promises nothing (released); the refusal text is not one of the clip texts.
+		TEST_METHOD(BtbWtwRefusedEngagesAndNamesTheRefusal)
+		{
+			Assert::AreEqual(static_cast<int>(BtbWtwClip::MixClipsBtb) + 1, static_cast<int>(BtbWtwClip::Refused),
+				L"Refused is appended after MixClipsBtb");
+			const std::string detail = "off: HDR source tone/gamut mapped to the output";
+			const Decision refused = BtbWtw(true, BtbWtwClip::Refused, detail);
+			Assert::IsTrue(refused.engaged, L"a refusal clips BTB/WTW: engaged");
+			Assert::AreEqual(std::string("BTB/WTW"), refused.id);
+			Assert::IsTrue(Has(refused, detail.c_str()), L"the reason names the refusal");
+			Assert::IsFalse(Has(refused, "hook was disabled") || Has(refused, "frame mix") || Has(refused, "smooth motion"),
+				L"a refusal is not worded as one of the clip kinds");
+			Assert::IsFalse(BtbWtw(false, BtbWtwClip::Refused, detail).engaged, L"preserve off: nothing promised");
+		}
+
 		TEST_METHOD(RebaseFactorsAreOneWhenTheRebaseDoesNotRun)
 		{
 			const RebaseFactors off = EffectiveRebaseFactors(false, 2.0, 2.0);
