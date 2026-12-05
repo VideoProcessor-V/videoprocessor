@@ -25,6 +25,7 @@
 #pragma once
 
 #include <VP-V/core/ScratchArena.h>
+#include <VP-V/core/VariantKey.h>
 #include <VP-V/modules/control/skeleton/PlTexBackend.h>
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 
@@ -34,6 +35,7 @@
 
 #include <VP-V/core/FallbackCatalog.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
@@ -75,6 +77,36 @@ namespace GrainSplit
 			if (af || bf)
 				return af && bf;
 			return a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1;
+		}
+
+		// The rect a key asks for (zeros = the full plane), clamped into the plane; the single place a Fill reads it.
+		inline ActiveRect RectOfKey(const VpSkeleton::VariantKey& k, int pw, int ph)
+		{
+			ActiveRect r;
+			if (!k.HasCrop() || pw <= 0 || ph <= 0)
+				return r;
+			const int x0 = (std::max)(0, (std::min)(pw - 1, static_cast<int>(k.cropX)));
+			const int y0 = (std::max)(0, (std::min)(ph - 1, static_cast<int>(k.cropY)));
+			const int x1 = (std::max)(x0 + 1, (std::min)(pw, static_cast<int>(k.cropX + k.cropW)));
+			const int y1 = (std::max)(y0 + 1, (std::min)(ph, static_cast<int>(k.cropY + k.cropH)));
+			r.x0 = x0; r.y0 = y0; r.x1 = x1; r.y1 = y1;
+			return IsFull(r, pw, ph) ? ActiveRect{} : r;
+		}
+
+		// Writes `rect` into a key's crop fields (exactly x0, y0, x1 - x0, y1 - y0, clamped into w x h); nothing when the rect is the
+		// full plane, so a full-plane rect never makes a second spot (Canonical() drops it the same way). Shared by every crop builder.
+		inline void ApplyRectToKey(VpSkeleton::VariantKey& k, const ActiveRect& rect, int w, int h)
+		{
+			if (IsFull(rect, w, h))
+				return;
+			const int x0 = (std::max)(0, rect.x0);
+			const int y0 = (std::max)(0, rect.y0);
+			const int x1 = (std::min)(w, rect.x1);
+			const int y1 = (std::min)(h, rect.y1);
+			k.cropX = static_cast<uint32_t>(x0);
+			k.cropY = static_cast<uint32_t>(y0);
+			k.cropW = static_cast<uint32_t>((std::max)(0, x1 - x0));
+			k.cropH = static_cast<uint32_t>((std::max)(0, y1 - y0));
 		}
 
 		// The product of one frame of one plane (valid until the next Compute of the same Splitter).

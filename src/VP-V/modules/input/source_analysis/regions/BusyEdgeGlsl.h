@@ -94,6 +94,23 @@ void em_store(ivec2 p, float r, float e) { imageStore(em_out, p, vec4(r, 0.0, 0.
 )GLSL";
 	}
 
+	// The CROP variant's tap and store (E3b; P-REPAIR kAxisCrop): the DEFAULT variant's source tap, clamp-replicating at the edge of
+	// the rect em_rect = (x0, y0, x1, y1) in luma pixels, so the Sobel of a rect pixel never reads outside the rect; the store writes
+	// the whole plane and puts exactly 0 outside the rect. Extra uniform: ivec4 em_rect. Same body (EdgeMapBodyGlsl).
+	inline std::string EdgeMapCropHeaderGlsl()
+	{
+		return R"GLSL(
+shared float em_tile[324];
+ivec2 em_size() { return textureSize(em_src, 0); }
+float em_tap(ivec2 p) { return texelFetch(em_src, clamp(p, em_rect.xy, em_rect.zw - ivec2(1)), 0).x * em_scale; }
+void em_store(ivec2 p, float r, float e)
+{
+    bool inside = p.x >= em_rect.x && p.y >= em_rect.y && p.x < em_rect.z && p.y < em_rect.w;
+    imageStore(em_out, p, vec4(inside ? r : 0.0, 0.0, 0.0, 1.0));
+}
+)GLSL";
+	}
+
 	// The STAGE variant's tap and store (CB slice 18 S2b; design-EDGEMAP-DOMAIN-AXIS rev 2 s2a): the tap is the measure luma
 	// ad_luma (VpMeasure::MeasureLumaGlsl, regions/MeasureDomainGlsl.h: 8-bit reference codes, clamped to the WHOLE stage texture),
 	// prepended by the caller after its AD_KW / AD_HDR defines; RG32F: R = |G|, G = the tap of the pixel itself (the measure luma
